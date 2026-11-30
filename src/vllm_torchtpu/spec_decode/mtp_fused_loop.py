@@ -19,7 +19,7 @@ which ``support_torch_compile`` cannot read.
 """
 
 import inspect
-from typing import Any, Protocol
+from typing import Any, Protocol, cast
 
 import torch
 from torch import nn
@@ -28,6 +28,8 @@ from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.sequence import IntermediateTensors
 
 from vllm_torchtpu import envs
+from vllm_torchtpu.runner import greedy_top_tokens
+from vllm_torchtpu.spec_decode.mtp_loop_model import decode_rows_count
 from vllm_torchtpu.spec_decode.shard_argmax import greedy_draft_token
 
 
@@ -49,6 +51,7 @@ class _MtpFusedLoop(nn.Module):
         mtp: MtpDraftModel,
         num_steps: int,
         use_mk: bool = False,
+        top_tokens: bool = False,
     ) -> None:
         super().__init__()
         # Own compile-cache folder, as in MtpLoopStepModel.
@@ -56,6 +59,9 @@ class _MtpFusedLoop(nn.Module):
         self.mtp = mtp
         self.num_steps = num_steps
         self.use_mk = use_mk
+        # VLLM_TPU_DRAFT_TOP_TOKENS: each step's token is the vocabulary-parallel
+        # argmax of the MTP module's own LM head.
+        self.top_tokens = top_tokens
 
     def forward(
         self,
@@ -68,9 +74,27 @@ class _MtpFusedLoop(nn.Module):
     ) -> tuple[torch.Tensor, ...]:
         """`positions` and `seq_lens` are step 1's. Returns the K-1 draft
         tokens, one [p] int32 tensor per step."""
+        if envs.VLLM_TPU_MK_MTP_PERSISTENT:
+            mk_pers = getattr(getattr(self.mtp, "model", None), "mk_persistent", None)
+            if mk_pers is not None:
+                return mk_pers(
+                    input_ids,
+                    positions,
+                    hidden_states,
+                    seq_lens,
+                    num_steps=self.num_steps,
+                )
         return _loop_steps(
-            self.mtp, self.num_steps, self.use_mk, input_ids, positions,
-            hidden_states, seq_lens, intermediate_tensors, inputs_embeds,
+            self.mtp,
+            self.num_steps,
+            self.use_mk,
+            input_ids,
+            positions,
+            hidden_states,
+            seq_lens,
+            intermediate_tensors,
+            inputs_embeds,
+            top_tokens=self.top_tokens,
         )
 
 
@@ -82,8 +106,10 @@ def _loop_steps(
     positions: torch.Tensor,
     hidden_states: torch.Tensor,
     seq_lens: torch.Tensor,
-    intermediate_tensors: IntermediateTensors | None,
-    inputs_embeds: torch.Tensor | None,
+    intermediate_tensors: IntermediateTensors | None = None,
+    inputs_embeds: torch.Tensor | None = None,
+    *,
+    top_tokens: bool = False,
 ) -> tuple[torch.Tensor, ...]:
     """The fused loop's body: draft steps 1..`num_steps` from step 1's
     `positions` and `seq_lens` (bumped in place between steps). Shared by
@@ -121,9 +147,71 @@ def _loop_steps(
             last_hidden, hidden_states = out
         else:
             last_hidden = hidden_states = out
-        input_ids = greedy_draft_token(mtp, last_hidden)
+        if top_tokens:
+            input_ids = greedy_top_tokens.top_token_ids(
+                cast(nn.Module, mtp), last_hidden
+            )
+        else:
+            input_ids = greedy_draft_token(mtp, last_hidden)
         tokens.append(input_ids)
     return tuple(tokens)
+
+
+class _MtpCheckFusedLoop(_MtpFusedLoop):
+    """The VLLM_TPU_MTP_DRAFT_CHECK reference copy. Its own ``forward``
+    gives it its own AOT artifact key (the forward's qualified name)."""
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        seq_lens: torch.Tensor,
+        intermediate_tensors: IntermediateTensors | None = None,
+        inputs_embeds: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, ...]:
+        return super().forward(
+            input_ids,
+            positions,
+            hidden_states,
+            seq_lens,
+            intermediate_tensors,
+            inputs_embeds,
+        )
+
+
+def build_mtp_fused_loop(
+    *,
+    vllm_config: VllmConfig,
+    prefix: str,
+    mtp: MtpDraftModel,
+    num_steps: int,
+    dynamic_arg_dims: dict,
+    use_mk: bool = False,
+    top_tokens: bool = False,
+    reference: bool = False,
+) -> nn.Module:
+    """Compile `_MtpFusedLoop` with the draft's own dynamic dims (Qwen3.5's
+    MTP marks positions -1, DeepSeek's 0), so both programs specialise the
+    token dimension the same way."""
+    # Keep only the draft dims the loop's forward takes: a draft-only
+    # argument (e.g. Qwen4ExpMTP's `draft_rows`) makes support_torch_compile
+    # reject the loop, which then silently falls back to per-step dispatch.
+    loop_args = inspect.signature(_MtpFusedLoop.forward).parameters
+    dims = {k: v for k, v in dict(dynamic_arg_dims).items() if k in loop_args}
+    base = _MtpCheckFusedLoop if reference else _MtpFusedLoop
+    cls = support_torch_compile(dynamic_arg_dims=dims)(
+        type("MtpFusedLoop", (base,), {})
+    )
+    with set_current_vllm_config(vllm_config):
+        return cls(
+            vllm_config=vllm_config,
+            prefix=prefix,
+            mtp=mtp,
+            num_steps=num_steps,
+            use_mk=use_mk,
+            top_tokens=top_tokens,
+        )
 
 
 def mk_draft_rows_ok(inner: Any, rows: int, rows_per_request: int) -> bool:
@@ -189,29 +277,203 @@ def loop_compile_config(vllm_config: VllmConfig, max_num_reqs: int, max_t: int):
     return cfg, sizes, cap
 
 
-def build_mtp_fused_loop(
+class _MtpFusedAllSteps(nn.Module):
+    """An MTP draft's step 0 (row-selected) + head + loop steps 1..K-1 as ONE
+    compiled XLA program (``VLLM_TPU_FUSED_DRAFT_ALL_STEPS``).
+
+    Folds step 0 (at ``draft_rows``), the step-0 position carry gather, the
+    step-0 greedy token proposal, the functional step-1 metadata transition
+    (``seq_lens = step0_seq_lens + 1 - num_rejected``,
+    ``query_start_loc = loop_qsl``), all ``K - 1`` loop steps, and the final
+    ``[R, K]`` token stack into a single host dispatch.
+
+    Keeping only the single token-bucket dynamic symbol ``T`` (matching
+    ``MtpStep0DecodeRows`` / ``MtpStep0CapacityRows``) avoids multi-symbol
+    Dynamo specialization hazards across buckets ``16..384+``. Each variant
+    defines its own ``forward`` so vLLM's AOT cache keys them separately.
+    """
+
+    def __init__(
+        self,
+        *,
+        vllm_config: VllmConfig,
+        prefix: str = "",
+        mtp: MtpDraftModel,
+        num_steps: int,
+        tokens_per_request: int = 0,
+        top_tokens: bool = False,
+    ) -> None:
+        super().__init__()
+        self.prefix = prefix
+        self.mtp = mtp
+        self.num_steps = num_steps
+        self.tokens_per_request = tokens_per_request
+        self.top_tokens = top_tokens
+
+    def _propose_token(self, last_hidden: torch.Tensor) -> torch.Tensor:
+        if self.top_tokens:
+            return greedy_top_tokens.top_token_ids(
+                cast(nn.Module, self.mtp), last_hidden
+            )
+        return greedy_draft_token(self.mtp, last_hidden)
+
+    @staticmethod
+    def _unwrap(out: Any) -> tuple[torch.Tensor, torch.Tensor]:
+        if isinstance(out, (list, tuple)) and len(out) == 1:
+            out = out[0]
+        if isinstance(out, (list, tuple)):
+            return out[0], out[1]
+        return out, out
+
+    def _run_all_steps(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        rows: torch.Tensor,
+        step0_seq_lens: torch.Tensor,
+        num_rejected: torch.Tensor,
+        loop_qsl: torch.Tensor,
+    ) -> tuple[torch.Tensor]:
+        # Step 0: writes QSA caches for all T tokens, updates carried shared
+        # selection rows (when VLLM_TPU_QSA_DRAFT_SHARED_SELECTION=1), and
+        # evaluates the MTP layer at the R selected rows.
+        out0 = type(self.mtp).forward(
+            self.mtp,
+            input_ids,
+            positions,
+            hidden_states,
+            None,
+            None,
+            spec_step_idx=0,
+            draft_rows=rows,
+        )
+        last_hidden, loop_hidden = self._unwrap(out0)
+        tok = self._propose_token(last_hidden)
+        tokens = [tok]
+
+        # Position carry for the R evaluated rows (handles both 1-D [T] and
+        # 2-D mrope [3, T], matching Eagle3Proposer._draft_gather_positions).
+        loop_positions = torch.index_select(
+            positions, positions.ndim - 1, rows.clamp_min(0)
+        )
+        # Functional step 1..K-1 seq_lens (matches _loop_step_attn_inputs with
+        # seq_lens_delta=1..K-1; step 0's forward-context metadata stays untouched).
+        cur_seq_lens = step0_seq_lens + 1 - num_rejected
+
+        for step_idx in range(1, self.num_steps):
+            loop_positions = loop_positions + 1
+            if step_idx > 1:
+                cur_seq_lens = cur_seq_lens + 1
+            out = type(self.mtp).forward(
+                self.mtp,
+                tok,
+                loop_positions,
+                loop_hidden,
+                None,
+                None,
+                spec_step_idx=step_idx,
+                draft_rows=None,
+                query_start_loc=loop_qsl,
+                seq_lens=cur_seq_lens,
+            )
+            last_hidden, loop_hidden = self._unwrap(out)
+            tok = self._propose_token(last_hidden)
+            tokens.append(tok)
+
+        return (torch.stack(tokens, dim=1),)
+
+
+class _MtpFusedAllStepsDecodeRows(_MtpFusedAllSteps):
+    """``draft_rows`` is token-length (dynamic dim 0); evaluates its first
+    ``decode_rows_count(T, tokens_per_request)`` rows across all K steps."""
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        draft_rows: torch.Tensor,
+        step0_seq_lens: torch.Tensor,
+        num_rejected: torch.Tensor,
+        loop_qsl: torch.Tensor,
+    ) -> tuple[torch.Tensor]:
+        rows = draft_rows[
+            : decode_rows_count(draft_rows.shape[0], self.tokens_per_request)
+        ]
+        return self._run_all_steps(
+            input_ids,
+            positions,
+            hidden_states,
+            rows,
+            step0_seq_lens,
+            num_rejected,
+            loop_qsl,
+        )
+
+
+class _MtpFusedAllStepsCapacityRows(_MtpFusedAllSteps):
+    """``draft_rows`` has static length ``capacity``; evaluates all ``capacity``
+    rows across all K steps."""
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        draft_rows: torch.Tensor,
+        step0_seq_lens: torch.Tensor,
+        num_rejected: torch.Tensor,
+        loop_qsl: torch.Tensor,
+    ) -> tuple[torch.Tensor]:
+        return self._run_all_steps(
+            input_ids,
+            positions,
+            hidden_states,
+            draft_rows,
+            step0_seq_lens,
+            num_rejected,
+            loop_qsl,
+        )
+
+
+def build_mtp_fused_all_steps(
     *,
     vllm_config: VllmConfig,
     prefix: str,
     mtp: MtpDraftModel,
     num_steps: int,
     dynamic_arg_dims: dict,
-    use_mk: bool = False,
+    tokens_per_request: int = 0,
+    top_tokens: bool = False,
 ) -> nn.Module:
-    """Compile `_MtpFusedLoop` with the draft's own dynamic dims (Qwen3.5's
-    MTP marks positions -1, DeepSeek's 0), so both programs specialise the
-    token dimension the same way."""
-    # Keep only the draft dims the loop's forward takes: a draft-only
-    # argument (e.g. Qwen4ExpMTP's `draft_rows`) makes support_torch_compile
-    # reject the loop, which then silently falls back to per-step dispatch.
-    loop_args = inspect.signature(_MtpFusedLoop.forward).parameters
-    dims = {k: v for k, v in dict(dynamic_arg_dims).items() if k in loop_args}
-    cls = support_torch_compile(dynamic_arg_dims=dims)(
-        type("MtpFusedLoop", (_MtpFusedLoop,), {})
+    """Compile ``_MtpFusedAllStepsDecodeRows`` (``tokens_per_request`` > 0) or
+    ``_MtpFusedAllStepsCapacityRows`` with the draft's own token dynamic dims,
+    plus ``draft_rows`` dim 0 when it is token-length."""
+    base: type[_MtpFusedAllSteps] = (
+        _MtpFusedAllStepsDecodeRows
+        if tokens_per_request > 0
+        else _MtpFusedAllStepsCapacityRows
     )
-    with set_current_vllm_config(vllm_config):
-        return cls(vllm_config=vllm_config, prefix=prefix, mtp=mtp, num_steps=num_steps,
-                   use_mk=use_mk)
+    fwd_args = inspect.signature(base.forward).parameters
+    dims = {
+        k: v
+        for k, v in dict(dynamic_arg_dims).items()
+        if k in ("input_ids", "positions", "hidden_states") and k in fwd_args
+    }
+    if tokens_per_request > 0:
+        dims["draft_rows"] = 0
+    cls = support_torch_compile(dynamic_arg_dims=dims)(
+        type(base.__name__.lstrip("_"), (base,), {})
+    )
+    return cls(
+        vllm_config=vllm_config,
+        prefix=prefix,
+        mtp=mtp,
+        num_steps=num_steps,
+        tokens_per_request=tokens_per_request,
+        top_tokens=top_tokens,
+    )
 
 
 class _MkDraftStep0(nn.Module):

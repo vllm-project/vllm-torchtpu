@@ -206,31 +206,81 @@ def compute_hbm_budget(devices: Any, gpu_memory_utilization: float) -> HbmBudget
     )
 
 
+def _call_hbm_reserve_estimator(
+    module_path: str | None, class_name: str | None, vllm_config: Any
+) -> int:
+    if not class_name or not module_path or class_name == "TPUMultiConnector":
+        return 0
+    try:
+        mod = importlib.import_module(module_path)
+        cls = getattr(mod, class_name)
+    except (ImportError, AttributeError):
+        return 0
+    estimator = getattr(cls, "estimate_hbm_reserve_bytes", None)
+    if estimator is None:
+        return 0
+    return int(estimator(vllm_config))
+
+
+def _estimate_connector_entry_hbm_reserve(
+    connector_name: str | None,
+    connector_module_path: str | None,
+    extra: Mapping[str, Any] | None,
+    vllm_config: Any,
+    *,
+    check_connector_cls: bool,
+) -> int:
+    extra = extra or {}
+    reserve = _call_hbm_reserve_estimator(
+        extra.get("spec_module_path"), extra.get("spec_name"), vllm_config
+    )
+    if check_connector_cls and reserve == 0:
+        reserve = _call_hbm_reserve_estimator(
+            connector_module_path, connector_name, vllm_config
+        )
+    return reserve
+
+
 def estimate_kv_connector_hbm_reserve(vllm_config: Any) -> int:
     """Return HBM allocated after profiling by the configured KV connector.
 
-    Offloading specs can advertise an estimate_hbm_reserve_bytes classmethod
-    through the same metadata used by vLLM's spec factory. Keep this lookup
-    shared so worker budgeting and runner block-count overrides cannot
-    disagree about the available KV-cache memory.
+    Offloading specs and connectors (including TPUMultiConnector children when
+    ``VLLM_TPU_MULTI_CONNECTOR_HBM_RESERVE=1``) can advertise an
+    ``estimate_hbm_reserve_bytes`` classmethod. Keep this lookup shared so
+    worker budgeting, unified-pool sizing, and runner overrides agree.
     """
     kv_tc = vllm_config.kv_transfer_config
     if kv_tc is None:
         return 0
-    extra = kv_tc.kv_connector_extra_config or {}
-    spec_name = extra.get("spec_name")
-    spec_module_path = extra.get("spec_module_path")
-    if not spec_name or not spec_module_path:
-        return 0
-    try:
-        spec_module = importlib.import_module(spec_module_path)
-        spec_cls = getattr(spec_module, spec_name)
-    except (ImportError, AttributeError):
-        return 0
-    estimator = getattr(spec_cls, "estimate_hbm_reserve_bytes", None)
-    if estimator is None:
-        return 0
-    return int(estimator(vllm_config))
+    extra = getattr(kv_tc, "kv_connector_extra_config", None) or {}
+    multi_enabled = bool(getattr(envs, "VLLM_TPU_MULTI_CONNECTOR_HBM_RESERVE", False))
+    children = extra.get("connectors") if multi_enabled else None
+    if children:
+        total = 0
+        for child in children:
+            if isinstance(child, Mapping):
+                c_name = child.get("kv_connector")
+                c_mod = child.get("kv_connector_module_path")
+                c_extra = child.get("kv_connector_extra_config") or {}
+            else:
+                c_name = getattr(child, "kv_connector", None)
+                c_mod = getattr(child, "kv_connector_module_path", None)
+                c_extra = getattr(child, "kv_connector_extra_config", None) or {}
+            total += _estimate_connector_entry_hbm_reserve(
+                c_name,
+                c_mod,
+                c_extra,
+                vllm_config,
+                check_connector_cls=True,
+            )
+        return total
+    return _estimate_connector_entry_hbm_reserve(
+        getattr(kv_tc, "kv_connector", None),
+        getattr(kv_tc, "kv_connector_module_path", None),
+        extra,
+        vllm_config,
+        check_connector_cls=multi_enabled,
+    )
 
 
 def get_padded_head_dim(head_dim: int) -> int:

@@ -21,7 +21,6 @@ from typing import Any
 
 import jax
 import jax.numpy as jnp
-
 from vllm_torchtpu.kernels import sorted_search
 from jax import lax
 from jax.experimental import pallas as pl
@@ -29,8 +28,10 @@ from jax.experimental import xla_metadata
 from jax.experimental.pallas import tpu as pltpu
 from jax.sharding import PartitionSpec as P
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.kernels.deepseek_v4.sparsecore_topk import (
     BITS_NEG_INF,
+    sc_topk_padded_rows,
     sparsecore_topk,
     sparsecore_topk_dcp_merge,
 )
@@ -61,6 +62,39 @@ DEFAULT_BUFFER_COUNT = config.DEFAULT_BUFFER_COUNT
 DEFAULT_VMEM_LIMIT_BYTES = 100 * 1024 * 1024
 DCP_AXIS_NAME = "dcp"
 _DEFAULT_TOPK_BACKEND = SparseCoreTopK()
+
+# q38 GLUEPKG IXSEL-ALIAS: (rows, padded rows, columns, k) already logged.
+_Q38_PADDED_ROWS_LOGGED: set = set()
+
+
+def _log_padded_rows(rows: int, padded: int, cols: int, k: int) -> None:
+    """q38 GLUEPKG IXSEL-ALIAS trace-time engagement line: one INFO line per
+    distinct shape and process (log only; a compile-cache hit prints nothing,
+    see ``log_padded_rows_bind`` for the bind-time line)."""
+    key = (rows, padded, cols, k)
+    if key in _Q38_PADDED_ROWS_LOGGED:
+        return
+    _Q38_PADDED_ROWS_LOGGED.add(key)
+    logger.info(
+        "q38 GLUEPKG IXSEL engaged: StreamIndex scores allocated padded %d -> %d rows "
+        "(%d positions, k %d); the SparseCore top-k reads them without a row pad "
+        "(VLLM_TPU_QSA_INDEXER_PADDED_ROWS)",
+        rows, padded, cols, k,
+    )
+
+
+def log_padded_rows_bind(layer_prefix: str) -> str | None:
+    """q38 GLUEPKG IXSEL-ALIAS bind-time line: once per QSA layer bind and
+    process when VLLM_TPU_QSA_INDEXER_PADDED_ROWS=1 (silent otherwise)."""
+    if not envs.VLLM_TPU_QSA_INDEXER_PADDED_ROWS:
+        return None
+    logger.info(
+        "q38 GLUEPKG IXSEL bound: decision=ARMED layer=%s (one-chunk StreamIndex "
+        "scores that the SparseCore top-k would pad are allocated padded; "
+        "VLLM_TPU_QSA_INDEXER_PADDED_ROWS=1; bind time, prints on a warm compile cache)",
+        layer_prefix,
+    )
+    return "ARMED"
 
 cp_local_to_global = metadata.cp_local_to_global
 cp_local_length = metadata.cp_local_length
@@ -204,7 +238,6 @@ class _BlockedPrefillConfig:
         )
 
 
-
 _STEP_FLAGS_LOGGED = False
 
 
@@ -222,6 +255,7 @@ def _log_step_flags_once(dense_step, tail_skip, bq_sz, bkv_p):
             "(first traced kernel: bq %d, bkv_p %d)",
             bool(dense_step), tail_skip, bq_sz, bkv_p,
         )
+
 
 def kernel(
     # Prefetch
@@ -253,9 +287,16 @@ def kernel(
     interleave_c: int = 1,
     chunk_idx: int = 0,
     components: indexing.StreamIndexComponents | None = None,
+    score_rows: int | None = None,
 ):
-    """Executes the n-buffered Pallas scoring pipeline for StreamIndex Top-K."""
+    """Executes the n-buffered Pallas scoring pipeline for StreamIndex Top-K.
+
+    ``score_rows`` (q38 GLUEPKG IXSEL-ALIAS): the output holds more rows than
+    the chunk (the SparseCore top-k's padded row count); the chunk is its first
+    ``score_rows`` rows, and the rows past it are never written.
+    """
     scores_hbm_ref = score_refs[-1]
+    chunk_rows = scores_hbm_ref.shape[0] if score_rows is None else score_rows
     buffer_cnt = buffer_count
     # One-token blocks already use the decode expression.
     per_token_scores = (
@@ -308,6 +349,14 @@ def kernel(
 
     max_num_seqs = seq_lens_ref.shape[0]
     num_page_indices = page_indices_ref.shape[0]
+
+    # q38 IDXX KEYB-A (port of L11 c65fd4543): lanes per storage row the KV
+    # copies move (0: the whole row).
+    key_lanes = 0 if components is None else components.key_lanes
+    if seq_along_lane and key_lanes:
+        raise ValueError("key_lanes needs the HEAD_ALONG_SUBLANE layout")
+    if key_lanes >= cache_kv_hbm_ref.shape[-1]:
+        key_lanes = 0  # the whole row: the plain copies
 
     table_expansion = (1, 1, 0) if components is None else components.table_expansion
     if seq_along_lane and table_expansion != (1, 1, 0):
@@ -373,7 +422,7 @@ def kernel(
                 pl.BoundedSlice(seq_batch_size),
                 bkv_sz_per_kv_packing,
                 kv_packing,
-                cache_kv_hbm_ref.shape[-1],
+                key_lanes or cache_kv_hbm_ref.shape[-1],
             ),
             lambda p_id: (seq_tile(p_id), 0, bkv_block(p_id), 0),
             pipeline_mode=pl.Buffered(buffer_count=buffer_cnt, use_lookahead=True),
@@ -391,7 +440,7 @@ def kernel(
         use_lookahead=True,
         bq_sz=bq_sz,
         seq_batch_size=seq_batch_size,
-        chunk_tokens=scores_hbm_ref.shape[0],
+        chunk_tokens=chunk_rows,
         chunk_idx=chunk_idx,
     )
     weights_alloc = bref_override.StreamIndexQBufferedRef.input(
@@ -401,7 +450,7 @@ def kernel(
         use_lookahead=True,
         bq_sz=bq_sz,
         seq_batch_size=seq_batch_size,
-        chunk_tokens=scores_hbm_ref.shape[0],
+        chunk_tokens=chunk_rows,
         chunk_idx=chunk_idx,
     )
     if seq_along_lane:
@@ -447,6 +496,7 @@ def kernel(
                 if tail_skip
                 else None
             ),
+            lanes=key_lanes,
         )
     o_alloc = bref_override.StreamIndexOBufferedRef.output(
         spec=out_spec,
@@ -1343,10 +1393,15 @@ def _effective_row_lengths(
         "decode_passes",
         "hoist_step_metadata",
         "tile_aligned_scores",
+        "score_scheduling_group_id",
+        "topk_scheduling_group_id",
+        "score_sublane_align",
+        "early_exit_select",
+        "scheduling_group_base",
         "short_num_queries_per_block",
         "short_num_kv_pages_per_block",
-        "short_components",
         "sc2_overlap",
+        "short_components",
     ),
 )
 def streamindex_topk(
@@ -1380,23 +1435,28 @@ def streamindex_topk(
     decode_passes: bool = True,
     hoist_step_metadata: bool = False,
     tile_aligned_scores: bool = False,
+    score_scheduling_group_id: int | None = None,
+    topk_scheduling_group_id: int | None = None,
+    carry: Any = None,
+    score_sublane_align: int = 1,
+    early_exit_select: bool = False,
+    scheduling_group_base: int | None = None,
     short_seq_end: jax.Array | None = None,
     short_num_queries_per_block: int | None = None,
     short_num_kv_pages_per_block: int | None = None,
     short_components: indexing.StreamIndexComponents | None = None,
     sc2_overlap: bool | None = None,
-) -> jax.Array | tuple[jax.Array, jax.Array]:
+) -> Any:
     """StreamIndex Top-K retrieval.
 
-    ``tile_aligned_scores=True`` rounds each token's score rows up to a whole
-    (8, 128) int32 tile. The HBM scores are then the row-major flat array the
-    SparseCore top-k reads, so handing them over is a bitcast instead of a
-    relayout copy; the padding is past every ``row_lengths`` and never read.
+    ``score_sublane_align`` rounds each token's score row up to a multiple of
+    that many 128-lane sublanes (8 for int32 tiles), so the flat view the
+    SparseCore top-k reads is a bitcast of the kernel's output instead of a
+    relayout copy. The extra columns are never written or selected.
 
     ``hoist_step_metadata=True`` builds the step-level metadata (and the pass
-    schedules of a single-chunk call) outside the early-exit ``lax.cond``, and
-    each pass schedule without the empty-pass ``lax.cond``, so XLA can CSE
-    them across the layers of a step.
+    schedules of a single-chunk call) outside the early-exit ``lax.cond``, so
+    XLA can CSE them across the layers of a step.
 
     ``decode_passes=False`` emits only the mixed pass. The caller must then pass
     ``distribution = [0, 0, n]``, so the mixed pass covers every sequence; this
@@ -1464,16 +1524,38 @@ def streamindex_topk(
       topk_backend: Static selector for the score-bit buffers. The default keeps
         SparseCore selection and chunk overlap. A backend without overlap uses
         the same scoring chunks without cross-engine scheduling annotations.
+      score_scheduling_group_id: XLA scheduling group of the scoring kernels of
+        a single-chunk call without early exit, for pairing them with work on
+        another engine (an earlier call's SparseCore top-k).
+      topk_scheduling_group_id: XLA scheduling group of the top-k of a
+        single-chunk call without early exit, for TensorCore work the caller
+        runs while the SparseCore selects.
+      carry: Arrays passed through an optimization barrier together with the
+        scores, so an in-place update the caller applies to the returned
+        `carry` (e.g. a cache write into the buffer behind `cache_kv`) follows
+        every scoring read of `cache_kv` without a copy. Single-chunk calls
+        without early exit only.
 
     Returns:
       Top-K indices (rank-local when `cp_size > 1`, global compressed positions
       when `cp_size == 1`), or `(indices, scores)` if `return_scores`. Unfilled
-      slots are `-1` with score `-inf`.
+      slots are `-1` with score `-inf`. With `carry`, `(that result, carry)`.
     """
     # Scale factors for the FP8 index cache format are packed directly inside
     # `cache_kv`, keeping HBM transactions fused.
 
     kv_layout = KVLayout.parse(kv_layout)
+    pinned = (
+        score_scheduling_group_id is not None
+        or topk_scheduling_group_id is not None
+        or carry is not None
+    )
+    if pinned and enable_early_exit:
+        # The top-k would sit inside the lax.cond branch, where XLA cannot
+        # schedule the caller's ops, and `carry` cannot leave the branch.
+        raise ValueError(
+            "score/topk scheduling groups and carry need enable_early_exit=False."
+        )
 
     if cp_size < 1:
         raise ValueError(f"cp_size must be >= 1, got {cp_size}.")
@@ -1491,6 +1573,20 @@ def streamindex_topk(
     if enable_early_exit and return_scores:
         raise NotImplementedError(
             "return_scores is not supported with enable_early_exit."
+        )
+    if early_exit_select and (
+        enable_early_exit or return_scores or carry is not None or cp_size > 1
+    ):
+        raise ValueError(
+            "early_exit_select replaces enable_early_exit's cond: it needs "
+            "enable_early_exit=False, no return_scores, no carry and cp_size 1."
+        )
+    if scheduling_group_base is not None and (
+        not early_exit_select or scheduling_group_base < 1
+    ):
+        raise ValueError(
+            "scheduling_group_base needs early_exit_select and a positive base, "
+            f"got {scheduling_group_base}."
         )
     interleave_c = interleave_size // compression_ratio if cp_size > 1 else 1
 
@@ -1541,6 +1637,18 @@ def streamindex_topk(
     if components is not None:
         components.keys.validate(cache_kv, head_dim, kv_layout)
         components.schedule.validate(compression_ratio)
+    # q38 IDXX KEYB-A (port of L11 c65fd4543).
+    key_lanes = 0 if components is None else components.key_lanes
+    if key_lanes and (
+        kv_layout != KVLayout.HEAD_ALONG_SUBLANE
+        or key_lanes % 128
+        or not head_dim <= key_lanes <= cache_kv.shape[-1]
+    ):
+        raise ValueError(
+            "key_lanes must be a multiple of 128 between the query width"
+            f" ({head_dim}) and the storage width ({cache_kv.shape[-1]}) on the"
+            f" HEAD_ALONG_SUBLANE layout, got {key_lanes} on {kv_layout}"
+        )
 
     if kv_layout == KVLayout.SEQ_ALONG_LANE:
         total_num_pages, kv_sublane_groups, kv_packing, page_size = cache_kv.shape
@@ -1562,10 +1670,8 @@ def streamindex_topk(
         page_size = page_size_per_kv_packing * (
             kv_packing if components is None else components.keys.packing
         )
-    pages_per_seq = (
-        page_indices.shape[0]
-        // max_num_seqs
-        * (1 if components is None else components.table_expansion[0])
+    pages_per_seq = page_indices.shape[0] // max_num_seqs * (
+        1 if components is None else components.table_expansion[0]
     )
 
     for bkv_p in num_kv_pages_per_blocks:
@@ -1575,9 +1681,12 @@ def streamindex_topk(
                 f"bkv_sz ({page_size} * {bkv_p} = {bkv_sz}) must be a multiple of 128."
             )
 
-    num_sublanes_total = max(
-        align_to(pages_per_seq, bkv_p) * page_size // 128
-        for bkv_p in num_kv_pages_per_blocks
+    num_sublanes_total = align_to(
+        max(
+            align_to(pages_per_seq, bkv_p) * page_size // 128
+            for bkv_p in num_kv_pages_per_blocks
+        ),
+        score_sublane_align,
     )
     if tile_aligned_scores:
         num_sublanes_total = align_to(num_sublanes_total, 8)
@@ -1613,6 +1722,7 @@ def streamindex_topk(
         chunk_tokens=None,
         scheduling_group_id=None,
         chunk_idx=0,
+        out_rows=None,
         pass_components=None,
     ):
         max_num_tokens, num_q_heads, head_dim = q.shape
@@ -1661,6 +1771,8 @@ def streamindex_topk(
         input_output_aliases = {num_flat_prefetches + 3: 0} if aliased else {}
 
         layout_tag = "" if kv_layout == KVLayout.HEAD_ALONG_SUBLANE else "-sal"
+        if key_lanes and key_lanes < cache_kv.shape[-1]:
+            layout_tag += f"-l{key_lanes}"
         eff_components = components if pass_components is None else pass_components
         short_tag = "-short" if pass_components is not None else ""
         scope_name = (
@@ -1686,6 +1798,8 @@ def streamindex_topk(
                     interleave_c=interleave_c,
                     chunk_idx=chunk_idx,
                     components=eff_components,
+                    # q38 GLUEPKG IXSEL-ALIAS: only when the output is padded.
+                    **({"score_rows": chunk_tokens} if out_rows is not None else {}),
                 ),
                 grid_spec=pltpu.PrefetchScalarGridSpec(
                     num_scalar_prefetch=num_scalar_prefetch,
@@ -1700,7 +1814,11 @@ def streamindex_topk(
                     disable_bounds_checks=True,
                 ),
                 out_shape=jax.ShapeDtypeStruct(
-                    shape=(chunk_tokens, num_sublanes_total, 128),
+                    shape=(
+                        chunk_tokens if out_rows is None else out_rows,
+                        num_sublanes_total,
+                        128,
+                    ),
                     dtype=out_dtype,
                 ),
                 input_output_aliases=input_output_aliases,
@@ -1823,6 +1941,7 @@ def streamindex_topk(
         chunk_tokens,
         out_dtype,
         scheduling_group_id,
+        out_rows=None,
     ):
         """Scores for one window of the flat token axis, in a private buffer."""
         # `scores=None`: no -inf pre-fill. It would write all of HBM scores, and
@@ -1849,6 +1968,7 @@ def streamindex_topk(
                 chunk_tokens=chunk_tokens,
                 out_dtype=out_dtype,
                 scheduling_group_id=scheduling_group_id,
+                **({"out_rows": out_rows} if out_rows is not None else {}),
                 **spec,
             )
         assert scores is not None
@@ -1891,6 +2011,13 @@ def streamindex_topk(
     chunk_starts = (
         (None,) if num_chunks == 1 else tuple(m * chunk_len for m in range(num_chunks))
     )
+    if pinned and num_chunks > 1:
+        raise ValueError(
+            "score/topk scheduling groups and carry cover single-chunk calls; "
+            "chunk_tokens pairs the chunks itself."
+        )
+    # `carry` after its optimization barrier with the scores.
+    carried = []
 
     def _passes(decode_batch_end):
         return tuple(
@@ -1911,6 +2038,23 @@ def streamindex_topk(
         _passes(step_meta[0]) if step_meta is not None and num_chunks == 1 else None
     )
 
+    def _padded_score_rows(rows):
+        """q38 GLUEPKG IXSEL-ALIAS: ``(rows, padded)`` when the key is on, the
+        backend is the SparseCore top-k and it would pad ``rows`` score rows to
+        a whole wave; else None (the stock buffer)."""
+        if not envs.VLLM_TPU_QSA_INDEXER_PADDED_ROWS:
+            return None
+        if not isinstance(topk_backend, SparseCoreTopK):
+            return None
+        cols = num_sublanes_total * 128
+        if cols < k:
+            return None  # the column pad below would copy the buffer anyway
+        padded = sc_topk_padded_rows(rows, cols, k, topk_backend.bounded_copy)
+        if padded == rows:
+            return None
+        _log_padded_rows(rows, padded, cols, k)
+        return rows, padded
+
     def _common_path(_):
         decode_batch_end, eff_row_lengths = (
             step_meta if step_meta is not None else _step_metadata()
@@ -1920,7 +2064,17 @@ def streamindex_topk(
         # pair to annotate and takes the `None` branch below both times.
         group_base = 0
         if num_chunks > 1 and topk_backend.overlaps_scoring:
-            group_base = config.reserve_scheduling_group_ids(num_chunks - 1)
+            if scheduling_group_base is not None:
+                # q38 PSTEP-IDX: the layer's own static range (see docstring).
+                if num_chunks - 1 > config.LAYER_SCHEDULING_GROUP_STRIDE:
+                    raise ValueError(
+                        f"{num_chunks} chunks need {num_chunks - 1} scheduling "
+                        "groups, more than a layer's range of "
+                        f"{config.LAYER_SCHEDULING_GROUP_STRIDE}."
+                    )
+                group_base = scheduling_group_base
+            else:
+                group_base = config.reserve_scheduling_group_ids(num_chunks - 1)
 
         from vllm_torchtpu import envs as _si_envs
 
@@ -1943,8 +2097,15 @@ def streamindex_topk(
                 if m < num_chunks - 1 and topk_backend.overlaps_scoring
                 else None
             )
+            if num_chunks == 1:
+                # The caller's pairing (both None unless it asked).
+                tc_group = score_scheduling_group_id
+                sc_group = topk_scheduling_group_id
 
             start = m * chunk_len
+            # q38 GLUEPKG IXSEL-ALIAS (VLLM_TPU_QSA_INDEXER_PADDED_ROWS): None
+            # unless the SparseCore top-k pads this chunk's rows.
+            live = _padded_score_rows(chunk_len) if num_chunks == 1 else None
             scores = _scores_for_chunk(
                 passes,
                 m,
@@ -1952,7 +2113,21 @@ def streamindex_topk(
                 chunk_len,
                 out_dtype,
                 tc_group,
+                **({"out_rows": live[1]} if live is not None else {}),
             )
+            if carry is not None:
+                # Single chunk (checked above): these are the last scores, so
+                # the returned carry is ordered after every scoring kernel. The
+                # scores cross the barrier flat, the form the SparseCore reads
+                # (a bitcast of the kernel's output): in the [rows, positions]
+                # shape the barrier gives them a layout that costs two
+                # SparseCore relayouts per top-k. The top-k takes the barrier's
+                # scores output, so the barrier (and its ordering) stays live.
+                flat, carry_out = jax.lax.optimization_barrier(
+                    (scores.reshape(-1), carry)
+                )
+                scores = flat.reshape(scores.shape)
+                carried.append(carry_out)
             if use_sc2_overlap and m >= 2:
                 # Tie chunk m-2's stage-2 outputs ahead of chunk m's stage-1
                 # top-k so SC stage 2 overlaps TC scoring instead of trailing
@@ -1961,11 +2136,7 @@ def streamindex_topk(
                 if return_scores:
                     flat_s, topk_idxs[m - 2], topk_scores_list[m - 2] = (
                         jax.lax.optimization_barrier(
-                            (
-                                scores.reshape(-1),
-                                topk_idxs[m - 2],
-                                topk_scores_list[m - 2],
-                            )
+                            (scores.reshape(-1), topk_idxs[m - 2], topk_scores_list[m - 2])
                         )
                     )
                 else:
@@ -1973,7 +2144,7 @@ def streamindex_topk(
                         (scores.reshape(-1), topk_idxs[m - 2])
                     )
                 scores = flat_s.reshape(scores.shape)
-            scores = scores.reshape(chunk_len, -1)
+            scores = scores.reshape(chunk_len if live is None else live[1], -1)
             if scores.shape[1] < k:
                 scores = jnp.pad(
                     scores,
@@ -1987,6 +2158,7 @@ def streamindex_topk(
                 row_lengths=eff_row_lengths[start : start + chunk_len],
                 scheduling_group_id=sc_group,
                 return_scores=return_scores,
+                **({"live_rows": chunk_len} if live is not None else {}),
             )
             if return_scores:
                 assert isinstance(selected, tuple)
@@ -2038,8 +2210,17 @@ def streamindex_topk(
         s_idx = jnp.arange(k, dtype=jnp.int32)[None, :]
         return jnp.where(s_idx <= max_valid_idx[:, None], s_idx, -1)
 
+    if early_exit_select:
+        # The cond below, as a select: both results are int32 [T, k], and the
+        # predicate is the cond's own.
+        return jnp.where(
+            jnp.max(seq_lens) // compression_ratio <= k,
+            _fast_path(None),
+            _common_path(None),
+        )
     if not enable_early_exit:
-        return _common_path(None)
+        result = _common_path(None)
+        return result if carry is None else (result, carried[0])
     return jax.lax.cond(
         jnp.max(seq_lens) // compression_ratio <= k,
         _fast_path,

@@ -15,6 +15,15 @@
 
 from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import MultiConnector
 
+from vllm_torchtpu import envs as tpu_envs
+
+
+def _pure_producer(connector) -> bool:
+    """A child configured ``kv_role="kv_producer"``: it hands KV off and never
+    reports external tokens to load (the PD prefill's Raiden child)."""
+    config = getattr(connector, "_kv_transfer_config", None)
+    return getattr(config, "kv_role", None) == "kv_producer"
+
 
 class TPUMultiConnector(MultiConnector):
     """MultiConnector combining TPURaidenConnector (disaggregation) with
@@ -27,6 +36,18 @@ class TPUMultiConnector(MultiConnector):
     the connector is instantiated, so children injected at init time would
     be invisible to them.
     """
+
+    @property
+    def supports_divergent_local_hybrid_hits(self) -> bool:
+        """With ``VLLM_TPU_OFFLOAD_DIVERGENT_HITS=1``, ignore pure ``kv_producer``
+        children (which never load) when checking divergent hybrid-hit support.
+        Flag off keeps upstream ``MultiConnector`` behavior."""
+        if not tpu_envs.VLLM_TPU_OFFLOAD_DIVERGENT_HITS:
+            return super().supports_divergent_local_hybrid_hits
+        loaders = [c for c in self._connectors if not _pure_producer(c)]
+        return bool(loaders) and all(
+            c.supports_divergent_local_hybrid_hits for c in loaders
+        )
 
     def register_runner(self, runner) -> None:
         # torchtpu extension unknown to upstream MultiConnector: forward it to
@@ -62,3 +83,36 @@ class TPUMultiConnector(MultiConnector):
                 )
             index = child_index
         return index
+
+    @classmethod
+    def estimate_hbm_reserve_bytes(cls, vllm_config) -> int:
+        """Sum child HBM reserves when VLLM_TPU_MULTI_CONNECTOR_HBM_RESERVE is on."""
+        if not tpu_envs.VLLM_TPU_MULTI_CONNECTOR_HBM_RESERVE:
+            return 0
+        from vllm_torchtpu.utils import estimate_kv_connector_hbm_reserve
+
+        return estimate_kv_connector_hbm_reserve(vllm_config)
+
+    def get_finished_count(self) -> int | None:
+        """The one report count every child's completions need, else an error.
+
+        The executor's KVOutputAggregator applies a single expected count to
+        finished_sending and finished_recving alike. A child returning None
+        (or 0, the TPU connector's legacy marker) counts on every worker
+        reporting, i.e. the world size. Upstream returns None whenever any
+        child does, which silently imposes the world size on a child that
+        expects fewer reports (its requests would then never finish). Here
+        the children must agree after that normalization; a PD producer of
+        PP stages (one report per stage) and the Raiden offload connector
+        (one echo per worker) both count world-size reports.
+        """
+        world = int(self._vllm_config.parallel_config.world_size)
+        counts = {c.get_finished_count() or world for c in self._connectors}
+        if len(counts) > 1:
+            raise ValueError(
+                "TPUMultiConnector children expect different numbers of "
+                f"completion reports per request ({sorted(counts)}, world "
+                f"size {world}); the executor applies one count to all"
+            )
+        count = counts.pop() if counts else None
+        return None if count == world else count

@@ -159,6 +159,7 @@ class _MqWriter:
         "oob",
         "none_frame",
         "none_key",
+        "static_frames",
         "fast",
         "fallback",
     )
@@ -171,6 +172,7 @@ class _MqWriter:
         self.oob = False
         self.none_frame: bytes | None = None
         self.none_key: Any = None
+        self.static_frames: dict[Any, bytes] = {}
         self.fast = 0
         self.fallback = 0
 
@@ -201,6 +203,7 @@ class _MqWriter:
             self.pickler = pickler
             self.base_table = dict(base)
             self.none_frame = None
+            self.static_frames.clear()
         return self.pickler
 
     def dumps(self, obj: Any, shm_broadcast: Any) -> bytes | None:
@@ -262,12 +265,18 @@ def _load_shm_broadcast() -> Any:
 
 
 def lean_enqueue(
-    mq: Any, obj: Any, timeout: float | None = None, none_status: Any = None
+    mq: Any,
+    obj: Any,
+    timeout: float | None = None,
+    none_status: Any = None,
+    static_key: Any = None,
 ) -> None:
     """``MessageQueue.enqueue(obj, timeout)`` with the same bytes on the ring.
 
     ``none_status``: when set, ``obj`` is ``(none_status, None)`` and its frame
     is served from a cache.
+    ``static_key``: optional cache key for fixed static RPC frames (e.g.
+    broadcast ``("sample_tokens", (None,), {}, None)``).
     """
     shm_broadcast = _shm_broadcast or _load_shm_broadcast()
     orig = shm_broadcast.MessageQueue.enqueue
@@ -276,7 +285,11 @@ def lean_enqueue(
         return orig(mq, obj, timeout)
     try:
         frame = None
-        if none_status is not None:
+        if static_key is not None:
+            # Valid while the pickler (and so the dispatch table) is.
+            w._ensure_pickler(shm_broadcast)
+            frame = w.static_frames.get(static_key)
+        elif none_status is not None:
             # Valid while the pickler (and so the dispatch table) is.
             w._ensure_pickler(shm_broadcast)
             if w.none_frame is not None and w.none_key is none_status:
@@ -288,7 +301,10 @@ def lean_enqueue(
                 w.fallback += 1
                 return orig(mq, obj, timeout)
             frame = _frame(payload)
-            if none_status is not None:
+            if static_key is not None:
+                if len(w.static_frames) < 16:
+                    w.static_frames[static_key] = frame
+            elif none_status is not None:
                 w.none_frame = frame
                 w.none_key = none_status
         if not _write_fast(mq, frame, shm_broadcast):
@@ -496,3 +512,113 @@ def patch_output_path_lean() -> None:
             "replicates; response writes use the original enqueue"
         )
     wrap_worker_proc(WorkerProc, use_lean_mq)
+# --------------------------------------------------------------------------
+# (3) EngineCore -> Worker RPC broadcast (VLLM_TPU_BROADCAST_LEAN)
+# --------------------------------------------------------------------------
+
+_BC_CLS_MARK = "_tpu_broadcast_lean"
+_BC_MQ_MARK = "_tpu_broadcast_lean_mq"
+_BC_SAMPLE_NONE = object()
+_BC_SAMPLE_R0 = object()
+_BC_DRAFT_NONE = object()
+_BC_DRAFT_R0 = object()
+
+
+def _broadcast_static_key(obj: Any) -> Any:
+    """Return a cache key for fixed 0-payload collective_rpc broadcast tuples."""
+    if type(obj) is not tuple or len(obj) != 4:
+        return None
+    method, args, kwargs, rank = obj
+    if type(kwargs) is not dict or kwargs or type(args) is not tuple:
+        return None
+    if method == "sample_tokens" and len(args) == 1 and args[0] is None:
+        if rank is None:
+            return _BC_SAMPLE_NONE
+        if type(rank) is int and rank == 0:
+            return _BC_SAMPLE_R0
+    elif method == "take_draft_token_ids" and len(args) == 0:
+        if type(rank) is int and rank == 0:
+            return _BC_DRAFT_R0
+        if rank is None:
+            return _BC_DRAFT_NONE
+    return None
+
+
+def wrap_broadcast_mq(mq: Any) -> bool:
+    """Bind a lean ``enqueue`` on a single ``rpc_broadcast_mq`` instance.
+
+    Intentionally mutates only the instance dict (never ``MessageQueue.enqueue``
+    on the class) so ``mq_sources_match()`` remains True and ``fanin_late``
+    ``collective_rpc`` source hashing stays untouched.
+    """
+    if mq is None or mq.__dict__.get(_BC_MQ_MARK):
+        return False
+
+    def _lean_broadcast_enqueue(obj: Any, timeout: float | None = None) -> None:
+        return lean_enqueue(
+            mq, obj, timeout, static_key=_broadcast_static_key(obj)
+        )
+
+    mq.enqueue = _lean_broadcast_enqueue
+    mq.__dict__[_BC_MQ_MARK] = True
+    return True
+
+
+def wrap_multiproc_executor_broadcast(cls: type) -> bool:
+    """Wrap ``MultiprocExecutor._init_executor`` to bind lean broadcast enqueue
+    on ``self.rpc_broadcast_mq`` after creation (without touching
+    ``MultiprocExecutor.collective_rpc``)."""
+    if getattr(cls, _BC_CLS_MARK, False):
+        return False
+    orig = cls.__dict__.get("_init_executor")
+    if orig is None:
+        return False
+
+    @functools.wraps(orig)
+    def _init_executor_lean_broadcast(self, *args: Any, **kwargs: Any):
+        res = orig(self, *args, **kwargs)
+        mq = getattr(self, "rpc_broadcast_mq", None)
+        if mq is not None:
+            wrap_broadcast_mq(mq)
+        return res
+
+    cls._init_executor = _init_executor_lean_broadcast
+    setattr(cls, _BC_CLS_MARK, True)
+    logger.info(
+        "VLLM_TPU_BROADCAST_LEAN installed on %s._init_executor (pid %d)",
+        cls.__name__,
+        os.getpid(),
+    )
+    return True
+
+
+def broadcast_enabled() -> bool:
+    from vllm_torchtpu import envs
+
+    try:
+        return bool(getattr(envs, "VLLM_TPU_BROADCAST_LEAN", False))
+    except Exception:
+        return False
+
+
+def patch_broadcast_lean() -> None:
+    """patch_registry callback (_ENGINE); a no-op unless
+    VLLM_TPU_BROADCAST_LEAN is set."""
+    if not broadcast_enabled():
+        return
+    try:
+        from vllm.v1.executor.multiproc_executor import MultiprocExecutor
+    except Exception as exc:  # pragma: no cover - vLLM shape differs
+        logger.info(
+            "VLLM_TPU_BROADCAST_LEAN: MultiprocExecutor unavailable (%s)", exc
+        )
+        return
+    if getattr(MultiprocExecutor, _BC_CLS_MARK, False):
+        return
+    if not mq_sources_match():
+        logger.info(
+            "VLLM_TPU_BROADCAST_LEAN: MessageQueue differs from the vLLM source "
+            "this replicates; broadcast uses the original enqueue"
+        )
+        return
+    wrap_multiproc_executor_broadcast(MultiprocExecutor)

@@ -86,6 +86,15 @@ class TPUWorker(WorkerBase):
         from vllm_torchtpu.distributed.pp_push import widen_message_rings
 
         widen_message_rings(vllm_config)
+        if (
+            getattr(envs, "VLLM_TPU_PP_LAST_ASYNC_OUTPUT", False)
+            and vllm_config.parallel_config.pipeline_parallel_size > 1
+        ):
+            from vllm_torchtpu.runner.pp_last_async_output import (
+                install_worker_output_thread,
+            )
+
+            install_worker_output_thread()
 
         super().__init__(
             vllm_config=vllm_config,
@@ -508,10 +517,15 @@ class TPUWorker(WorkerBase):
         # accounting misses those bytes. Ask the active connector how much
         # to reserve and subtract from the KV-cache budget. Returns 0 if no
         # connector needs a reserve. The connector owns the size formula.
+        # The pipeline ring hand-off allocates its buffers after profile_run
+        # too (0 with the wave).
         kv_connector_hbm_reserve = utils.estimate_kv_connector_hbm_reserve(
             self.vllm_config
         )
-        local_available = budget.available - kv_connector_hbm_reserve
+        pp_handoff_hbm_reserve = self.model_runner.pp_handoff_hbm_reserve_bytes()
+        local_available = (
+            budget.available - kv_connector_hbm_reserve - pp_handoff_hbm_reserve
+        )
         # A model adapter that owns its cache (Qwen4Exp's unified pool) can
         # report the bytes its cache may take, e.g. after profiling on a
         # scratch pool and with graph-time pool copies reserved.
@@ -520,6 +534,19 @@ class TPUWorker(WorkerBase):
         sized = adapter_budget() if callable(adapter_budget) else None
         if isinstance(sized, int):
             local_available = sized
+            if pp_handoff_hbm_reserve:
+                # The adapter sized its pool from HBM before the ring's buffers
+                # exist. The pool may take at most what is left once they are
+                # reserved; a pool already capped below that (for example by
+                # QWEN4_EXP_MAX_POOL_BYTES) keeps its size, so the ring does not
+                # change the pool, and with it the compiled programs, of a
+                # capped configuration.
+                local_available = min(
+                    sized,
+                    budget.available
+                    - kv_connector_hbm_reserve
+                    - pp_handoff_hbm_reserve,
+                )
         # Same budget as an earlier start with the same compile hash, so the
         # KV block count and the backbone compile hash do not move with HBM
         # measurement noise and a restored compile cache is used. Before the
@@ -533,6 +560,7 @@ class TPUWorker(WorkerBase):
         total_hbm_limit_cap_gb = round(budget.cap / utils.GBYTES, 2)
         total_hbm_used_gb = round(budget.total_used / utils.GBYTES, 2)
         kv_connector_hbm_reserve_gb = round(kv_connector_hbm_reserve / utils.GBYTES, 2)
+        pp_handoff_hbm_reserve_gb = round(pp_handoff_hbm_reserve / utils.GBYTES, 2)
         total_hbm_avail_gb = round(available / utils.GBYTES, 2)
         logger.info(
             "Memory statistics | "
@@ -540,17 +568,21 @@ class TPUWorker(WorkerBase):
             "total_hbm_limit_cap_gb=%rGiB | "
             "total_hbm_used_gb=%rGiB | "
             "kv_connector_hbm_reserve_gb=%rGiB | "
+            "pp_handoff_hbm_reserve_gb=%rGiB | "
             "total_hbm_avail_gb=%rGiB",
             total_hbm_limit_gb,
             total_hbm_limit_cap_gb,
             total_hbm_used_gb,
             kv_connector_hbm_reserve_gb,
+            pp_handoff_hbm_reserve_gb,
             total_hbm_avail_gb,
         )
 
         if available <= 0:
             raise ValueError(
-                f"{total_hbm_used_gb=}GiB exceeds "
+                f"{total_hbm_used_gb=}GiB plus the HBM reserved after the "
+                f"memory profile ({kv_connector_hbm_reserve_gb=}GiB, "
+                f"{pp_handoff_hbm_reserve_gb=}GiB) exceeds "
                 f"{total_hbm_limit_cap_gb=}GiB by "
                 f"{-total_hbm_avail_gb}GiB. Please consider "
                 f"increasing --gpu-memory-utilization from "
@@ -780,13 +812,6 @@ class TPUWorker(WorkerBase):
         # executables, KV bookkeeping); freezing it keeps a gen-2 collection
         # from scanning those objects mid-step.
         freeze_gc_heap()
-        if envs.VLLM_TPU_GC_THRESHOLD:
-            import gc
-
-            gc.set_threshold(
-                *(int(v) for v in envs.VLLM_TPU_GC_THRESHOLD.split(","))
-            )
-            logger.info("GC thresholds after warmup: %s", gc.get_threshold())
         maybe_attach_gc_debug_callback()
         from vllm_torchtpu.runner.compile_watch import (
             install_post_warmup_compile_log,
@@ -799,7 +824,7 @@ class TPUWorker(WorkerBase):
         from vllm_torchtpu import stall_watchdog
 
         stall_watchdog.arm()
-        if envs.VLLM_TPU_PY_SAMPLER_S > 0:
+        if os.environ.get("VLLM_TPU_PY_SAMPLER_S"):
             from vllm_torchtpu.runner import py_sampler
 
             # Called on the step thread, which the sampler then watches.
@@ -808,11 +833,6 @@ class TPUWorker(WorkerBase):
             from vllm_torchtpu.worker import cpu_pinning
 
             cpu_pinning.apply(self.rank, self.local_rank)
-        if envs.VLLM_TPU_ENVS_FREEZE:
-            # Last: the environment is final once warmup is over.
-            envs.freeze_reads()
-            if self.rank == 0:
-                logger.info("VLLM_TPU_ENVS_FREEZE: env reads are kept after warmup")
         return CompilationTimes(language_model=compilation_time, encoder=0.0)
 
     def reload_kernels(self, modules: list[str] | None = None) -> dict:
@@ -894,3 +914,9 @@ class TPUWorker(WorkerBase):
         if metadata is None:
             return None
         return {_get_kv_connector_handshake_metadata_key(metadata): metadata}
+
+
+# VLLM_TPU_STARTUP_TRACE=1: Perfetto slices for the startup path (see startup_trace).
+from vllm_torchtpu import startup_trace as _startup_trace  # noqa: E402
+
+_startup_trace.install_worker(TPUWorker)

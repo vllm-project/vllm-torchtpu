@@ -7,27 +7,30 @@ from typing import TYPE_CHECKING, cast
 
 import torch
 from vllm.forward_context import set_forward_context
+from vllm.sequence import IntermediateTensors
 
 from vllm_torchtpu import envs
+from vllm_torchtpu.compilation.direct_dispatch import tpu_compile
 from vllm_torchtpu.core import l6_ab as _l6_ab
 from vllm_torchtpu.kv_cache_materializer import LayerKVCache
-from vllm_torchtpu.layers.core.attention_metadata import (
-    AttentionMetadata,
-    stage_h2d_upload,
-)
+from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
+from vllm_torchtpu.runner.h2d_staging import stage_h2d_upload
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     set_vllm_model_wrapper_context,
 )
 from vllm_torchtpu.utils import synchronize_tensors
 
+from . import ple_offload
 from .cache import Qwen4ExpCache
 from .config import (
+    QSA_LAYER_TYPES,
     first_qsa_layer_index,
     mtp_layer_prefixes,
     num_speculative_tokens,
     use_unified_pool,
 )
+from .pp import stage_layers
 
 if TYPE_CHECKING:
     from .pooled_cache import Qwen4ExpPooledCache
@@ -217,8 +220,12 @@ class Qwen4ExpAdapter:
         self.pooled = use_unified_pool()
         self.config = runner.model_config.hf_text_config
         self.block_size = runner.cache_config.block_size
-        self.attention_prefix = (
-            f"model.layers.{first_qsa_layer_index(self.config.layer_types)}"
+        # Every QSA layer reads the same main/compressed block tables (one
+        # scheduler group each); take them from this pipeline stage's first
+        # QSA attention layer, whose metadata the stage builds.
+        stage = stage_layers(runner.vllm_config)
+        self.attention_prefix = "model.layers.%d" % next(
+            i for i in stage if self.config.layer_types[i] in QSA_LAYER_TYPES
         )
         self.cache: Qwen4ExpCache | Qwen4ExpPooledCache | None = None
         self.token_store = None
@@ -234,6 +241,20 @@ class Qwen4ExpAdapter:
         self._current_rows: dict[str, int] = {}
 
     def bind_model(self, model):
+        self._host_ple = None
+        if ple_offload.host_ids_enabled():
+            # VLLM_TPU_PLE_HOST_IDS: this stage's host-offloaded PLE layer, if any.
+            for module in model.modules():
+                index = getattr(module, "host_ple_index", None)
+                if index is not None:
+                    self._host_ple = module.layers[index].ple
+                    break
+            logger.info(
+                "PLE host ids: %s",
+                "on for %s" % self._host_ple.prefix
+                if self._host_ple is not None
+                else "no host PLE layer on this stage",
+            )
         if self.pooled:
             from .pooled_cache import Qwen4ExpPooledCache
 
@@ -315,13 +336,65 @@ class Qwen4ExpAdapter:
             # once its comparisons are done, it runs exactly like `1`).
             self.token_store = batch.token_ids_cpu_tensor
         else:
-            self.token_store = batch.token_ids_cpu_tensor.to(
-                self.runner.device, non_blocking=True
-            )
+            # The upload reads its host memory until the transfer completes,
+            # and the next step's _update_states rewrites token_ids_cpu_tensor
+            # before the runner's input staging fence orders this upload.
+            source = batch.token_ids_cpu_tensor
+            if envs.VLLM_TPU_TOKEN_STORE_CHECK:
+                self._check_token_store_upload()
+            if envs.VLLM_TPU_TOKEN_STORE_UPLOAD_COPY:
+                source = self._token_store_copy(source)
+            self.token_store = source.to(self.runner.device, non_blocking=True)
+            if envs.VLLM_TPU_TOKEN_STORE_CHECK:
+                stats = self._token_store_stats()
+                if stats["taken"] < envs.VLLM_TPU_TOKEN_STORE_CHECK:
+                    stats["taken"] += 1
+                    self._token_store_last = (source.clone(), self.token_store)
         if self.spec_window:
             self._previous_rows, self._current_rows = self._current_rows, {}
             self._recent.reverse()
         return self.token_store
+
+    def _token_store_copy(self, source):
+        """VLLM_TPU_TOKEN_STORE_UPLOAD_COPY: ``source`` copied into one of two
+        host buffers, used in turn. A buffer is rewritten two steps after its
+        upload, after the next step's input staging fence wait has ordered it."""
+        copies = self.__dict__.setdefault("_token_store_copies", [None, None])
+        turn = self.__dict__.get("_token_store_turn", 0)
+        self._token_store_turn = 1 - turn
+        copy = copies[turn]
+        if copy is None or copy.shape != source.shape or copy.dtype != source.dtype:
+            copy = copies[turn] = torch.empty_like(source)
+        copy.copy_(source)
+        return copy
+
+    def _token_store_stats(self):
+        return self.__dict__.setdefault(
+            "_token_store_check", {"taken": 0, "checks": 0, "bad_steps": 0, "bad_entries": 0}
+        )
+
+    def _check_token_store_upload(self):
+        """VLLM_TPU_TOKEN_STORE_CHECK: the previous step's token store, read
+        back from the device, against the host copy taken at its upload."""
+        last = self.__dict__.pop("_token_store_last", None)
+        if last is None:
+            return
+        host, dev = last
+        bad = int((dev.cpu() != host).sum())
+        stats = self._token_store_stats()
+        stats["checks"] += 1
+        stats["bad_steps"] += bad > 0
+        stats["bad_entries"] += bad
+        if (bad and stats["bad_steps"] <= 20) or (
+            stats["checks"] == envs.VLLM_TPU_TOKEN_STORE_CHECK
+        ):
+            logger.info(
+                "TOKEN_STORE_CHECK checks=%d bad_steps=%d bad_entries=%d last_bad=%d",
+                stats["checks"],
+                stats["bad_steps"],
+                stats["bad_entries"],
+                bad,
+            )
 
     def _recent_buffers(self, device):
         """(previous step's record, this step's record)."""
@@ -463,7 +536,53 @@ class Qwen4ExpAdapter:
             main_block_table=tables[0],
             compressed_block_table=tables[1],
         )
+        host_ple = self.__dict__.get("_host_ple")
+        if host_ple is not None:
+            self._stash_host_ple_ids(host_ple, snapshot, rows)
         return kwargs
+
+    def _is_pd_producer(self) -> bool:
+        """Whether this engine is a prefill-only PD producer (never runs
+        speculative decode verification; host token store is always final)."""
+        cfg = getattr(self.runner, "vllm_config", None)
+        if cfg is None:
+            return False
+        from .config import pd_transfer_config
+
+        transfer = pd_transfer_config(cfg)
+        return transfer is not None and transfer.kv_role == "kv_producer"
+
+    def _stash_host_ple_ids(self, ple, snapshot, rows):
+        """VLLM_TPU_PLE_HOST_IDS: compute this chunk's PLE table rows on the host
+        from the host arrays its device inputs were uploaded from (input_ids_cpu,
+        query_start_loc_cpu, seq_lens_cpu and the token store's host tensor) and
+        stash them for host_lookup (ple_offload). Steps outside the supported
+        shape stash nothing, and host_lookup copies the device ids as before."""
+        ple_offload.clear_host_ids()  # never leave an earlier step's ids behind
+        runner = self.runner
+        if (
+            snapshot.row_start != 0
+            or snapshot.num_requests != runner.input_batch.num_reqs  # one chunk only
+            or (self.spec_window and not self._is_pd_producer())
+            or runner.scheduler_config.async_scheduling
+            or envs.VLLM_TPU_PLE_HOST_FAST_LOOKUP
+            or envs.VLLM_TPU_PLE_HOST_OVERLAP
+        ):
+            return
+        qsl = runner.query_start_loc_cpu[: rows + 1]
+        seq = runner.seq_lens_cpu[:rows]
+        context = (seq - (qsl[1:] - qsl[:-1])).to(torch.int64)
+        store = runner.input_batch.token_ids_cpu_tensor
+        row_ids = torch.arange(rows, dtype=torch.int64) + snapshot.row_start
+        row_ids = row_ids.clamp(max=store.shape[0] - 1)
+        history = ngram_context_from_store(
+            store, row_ids, context, self.config.eos_token_id, self.config.ngram_size
+        )
+        ids = ple.host_ids(
+            runner.input_ids_cpu[: snapshot.num_tokens], qsl, history, qsl[-1:]
+        )
+        if ids is not None:
+            ple_offload.stash_host_ids(ple.prefix, ids)
 
     def _block_tables(self, snapshot, rows):
         attention = f"{self.attention_prefix}.self_attn"
@@ -622,6 +741,8 @@ class Qwen4ExpAdapter:
     def _finish_prep_fold(self, snapshot, folded):
         """``_prepare_inputs_fused``'s result from the folded prep program's
         outputs: only the block tables are left to read."""
+        if self.__dict__.get("_host_ple") is not None:
+            ple_offload.clear_host_ids()  # host ids: eager prep only
         assert folded["ids"] is snapshot.input_ids
         assert folded["row_start"] == snapshot.row_start
         assert folded["num_requests"] == snapshot.num_requests
@@ -642,6 +763,8 @@ class Qwen4ExpAdapter:
     def _prepare_inputs_fused(self, snapshot):
         """VLLM_TPU_QWEN4_FUSED_PREP: ``prepare_inputs`` with its device work in
         one compiled program (``fused_step_inputs``) fed by at most two uploads."""
+        if self.__dict__.get("_host_ple") is not None:
+            ple_offload.clear_host_ids()  # host ids: eager prep only
         runner = self.runner
         ctx = runner._attn_metadata_builder_ctx
         starts = ctx.query_start_loc
@@ -751,9 +874,7 @@ class Qwen4ExpAdapter:
     def _fused_fn(self):
         fn = getattr(self, "_fused", None)
         if fn is None:
-            fn = self._fused = torch.compile(
-                fused_step_inputs, backend="tpu", fullgraph=True, dynamic=False
-            )
+            fn = self._fused = tpu_compile(fused_step_inputs)
         return fn
 
     def precompile_fused_inputs(self, num_tokens_paddings, rows_options):
@@ -844,10 +965,17 @@ class Qwen4ExpAdapter:
             )
 
     def dummy_run(
-        self, num_tokens, num_reqs, profile_prefix=None, *, dp_lockstep=False
+        self,
+        num_tokens,
+        num_reqs,
+        profile_prefix=None,
+        *,
+        dp_lockstep=False,
+        through_handoff=False,
     ):
         runner = self.runner
         if dp_lockstep:
+            assert not through_handoff
             return self._idle_run(num_tokens, num_reqs)
         assert runner.input_batch.num_reqs == 0, (
             "S1 dummy calls require no live requests"
@@ -961,6 +1089,7 @@ class Qwen4ExpAdapter:
             num_tokens,
             profile_prefix,
             active_rows=active,
+            through_handoff=through_handoff,
         )
 
     def _idle_run(self, num_tokens, num_reqs):
@@ -1018,9 +1147,23 @@ class Qwen4ExpAdapter:
         *,
         dp_lockstep=False,
         active_rows=0,
+        through_handoff=False,
     ):
         runner = self.runner
         assert self.cache is not None
+        # Pipeline stages, as the generic runner's _dummy_run: a hand-off
+        # forward takes its input from the previous stage and passes its
+        # output on; otherwise a later stage runs on stand-in streams.
+        intermediate_tensors = None
+        if through_handoff:
+            assert runner._pp_wave is not None and profile_prefix is None
+            intermediate_tensors = runner._pp_wave.start_forward(num_tokens)
+        elif not runner._pp_is_first:
+            intermediate_tensors = runner._pp_intermediate_tensors(
+                num_tokens,
+                zeros=profile_prefix is None,
+                random=profile_prefix is not None,
+            )
         per_layer = (
             cast("Qwen4ExpPooledCache", self.cache).dummy_metadata(
                 metadata, active_rows
@@ -1039,10 +1182,37 @@ class Qwen4ExpAdapter:
                 mesh=runner.mesh, vllm_config=runner.vllm_config
             ),
         ):
+            if profile_prefix is not None and intermediate_tensors is not None:
+                # The inputs reach the device before the clock starts.
+                synchronize_tensors(list(intermediate_tensors.tensors.values()))
             started = time.perf_counter()
             out, _ = runner.forward_model(
-                input_ids=ids, positions=positions, model_kwargs=kwargs
+                input_ids=ids,
+                positions=positions,
+                intermediate_tensors=intermediate_tensors,
+                model_kwargs=kwargs,
             )
+            if isinstance(out, IntermediateTensors):
+                tensors = list(out.tensors.values())
+                if through_handoff:
+                    # Leaves padded to the hand-off buffer, without waiting,
+                    # as between serving steps.
+                    runner._pp_wave.end_forward(
+                        runner._pp_outgoing_tensors(out.tensors, num_tokens),
+                        num_tokens,
+                    )
+                    synchronize_tensors(None, wait=False)
+                    return None
+                # A stage before the last produces no logits.
+                synchronize_tensors(tensors)
+                runner._hidden_states_dtype = tensors[0].dtype
+                return (
+                    (time.perf_counter() - started) * 1000
+                    if profile_prefix is not None
+                    else None
+                )
+            if through_handoff:
+                runner._pp_wave.end_forward(None, num_tokens)
             if dp_lockstep and runner.parallel_config.tensor_parallel_size > 1:
                 # Match the generic runner's idle-DP protocol. The LM head
                 # has a TP collective even when this DP has no live tokens;

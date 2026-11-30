@@ -1341,6 +1341,11 @@ class TestWave20AdaptCarryPureHost(unittest.TestCase):
         stubs["vllm_torchtpu.utils"].synchronize_tensors = lambda *a, **k: None
         stubs["vllm_torchtpu.models.vllm.qwen4_exp.ple_offload"].clear_host_ids = lambda: None
         stubs["vllm_torchtpu.models.vllm.qwen4_exp.cache"].Qwen4ExpCache = object
+        stubs["vllm_torchtpu.models.vllm.qwen4_exp.config"].QSA_LAYER_TYPES = (
+            "full_attention",
+            "qwen_sparse_attention",
+            "indexed_attention",
+        )
         stubs["vllm_torchtpu.models.vllm.qwen4_exp.config"].first_qsa_layer_index = lambda *a: 0
         stubs["vllm_torchtpu.models.vllm.qwen4_exp.config"].mtp_layer_prefixes = lambda *a: ()
         stubs["vllm_torchtpu.models.vllm.qwen4_exp.config"].num_speculative_tokens = lambda *a: 3

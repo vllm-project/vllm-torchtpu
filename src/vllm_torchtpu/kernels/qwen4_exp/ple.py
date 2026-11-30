@@ -8,6 +8,10 @@ import jax.numpy as jnp
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.megakernel_runtime.qwen38_io_lean import io_lean
+from vllm_torchtpu.kernels.qwen4_exp.history_rows import (
+    gather_history_rows,
+    history_row_kernel_enabled,
+)
 
 
 def compact_rows(table, ids, *, head_dim: int):
@@ -54,6 +58,7 @@ def resident_lookup_raw(
     head_dim: int,
     chunk_tokens: int = 8,
     owned_pct: int = 0,
+    skip_empty: bool = False,
 ):
     """Owner-masked integer bits [T,heads*head_dim]: INT8/FP8 or INT16/BF16.
 
@@ -70,9 +75,7 @@ def resident_lookup_raw(
     this shard owns. A chunk's owned ids are compacted to the front of a buffer
     of ``owned_pct`` percent of its ids (rounded up to 8), gathered, and
     scattered back; a chunk owning more than that takes the full masked gather.
-    The vocab split gives each of the TP shards about 1/TP of the ids, and the
-    SparseCore gather costs per index, so the masked gather spends most of its
-    time fetching row 0 for ids another shard owns. Bit-identical either way.
+    Bit-identical either way.
     """
     token_count, heads = ids.shape
     embedding_dim = heads * head_dim
@@ -86,12 +89,29 @@ def resident_lookup_raw(
     )
     start = jnp.asarray(vocab_start, jnp.int32).reshape(())
 
+    def _gather_rows(local):
+        # Fast direct gather when each row aligns to a single table segment.
+        if skip_empty and head_dim == table.shape[-1]:
+            return table[local.astype(jnp.int32)]
+        return compact_rows(table, local, head_dim=head_dim)
+
     def gather(chunk):
         owned = (chunk >= start) & (chunk < start + local_rows)
-        local = jnp.where(owned, chunk - start, 0)
-        bits = compact_rows(table, local, head_dim=head_dim)
-        bits = jnp.where(owned[..., None], bits, jnp.zeros((), table.dtype))
-        return jax.lax.bitcast_convert_type(bits, carrier)
+
+        def _do_gather(_):
+            local = jnp.where(owned, chunk - start, 0)
+            bits = _gather_rows(local)
+            bits = jnp.where(owned[..., None], bits, jnp.zeros((), table.dtype))
+            return jax.lax.bitcast_convert_type(bits, carrier)
+
+        if not skip_empty:
+            return _do_gather(None)
+        return jax.lax.cond(
+            jnp.any(owned),
+            _do_gather,
+            lambda _: jnp.zeros(chunk.shape + (head_dim,), carrier),
+            None,
+        )
 
     def gather_owned(chunk):
         flat = chunk.reshape(-1)
@@ -154,10 +174,7 @@ def resident_lookup(
 
 
 def shifted_rows(x, distance: int):
-    """``x[clip(t - distance, 0, T - 1)]`` for every row ``t`` of ``x`` [T, C], with a
-    static ``distance >= 0``: row 0 repeated ``min(distance, T)`` times, then the
-    first ``T - distance`` rows. Pure data movement, so XLA can fuse it into its
-    consumer instead of issuing a gather."""
+    """`x[clip(t - distance, 0, T - 1)]` as static data movement (`VLLM_TPU_MK_IO_LEAN=pleconv`)."""
     token_count = x.shape[0]
     assert distance >= 0, distance
     if distance == 0:
@@ -205,12 +222,17 @@ def short_conv(
     # VLLM_TPU_PLE_CONV_HISTORY_FAST: request-owned history starts at packed
     # position zero, so taps read history only for each request's first rows.
     fast_history = request_owned_history and envs.VLLM_TPU_PLE_CONV_HISTORY_FAST
-    # VLLM_TPU_MK_IO_LEAN=pleconv: each tap's rows of this step as a static shift
-    # (`shifted_rows`) instead of a gather at clipped indices; the same rows. Only up to
-    # VLLM_TPU_MK_IO_LEAN_PLECONV_MAX_ROWS rows (slower on larger stock decode steps).
+    row_kernel = history_row_kernel_enabled()
+
+    def history_at(slot, pos):
+        # history[slot, pos] for in-range slot and pos, broadcast together.
+        if row_kernel:
+            return gather_history_rows(history, slot * state_len + pos)
+        return history[slot, pos]
+
     static_shift = io_lean("pleconv", rows=token_count)
 
-    def gathers_history_per_token(distance):  # the branch below that reads `history[req]`
+    def gathers_history_per_token(distance):
         return not (fast_history and distance == 0) and not (
             fast_history and state_len and distance > 0 and requests * distance < token_count
         )
@@ -219,12 +241,10 @@ def short_conv(
     per_token = [d for d in distances if gathers_history_per_token(d)]
     merged_past = {}
     if static_shift and state_len and len(per_token) > 1:
-        # pleconv: those taps' history rows in ONE gather ([taps, T] indices), the
-        # same rows as one gather per tap.
         cols = jnp.stack(
             [jnp.clip(relative - d + state_len, 0, state_len - 1) for d in per_token]
         )
-        rows = history[safe_slots[req][None, :], cols]
+        rows = history_at(safe_slots[req][None, :], cols)
         merged_past = {d: rows[k] for k, d in enumerate(per_token)}
     accum = jnp.zeros((token_count, channels), jnp.float32)
     for tap in range(weight.shape[-1]):
@@ -247,7 +267,7 @@ def short_conv(
             # O(R*distance*C) elements instead of one history row per token.
             # Inactive scatter destinations are out of bounds and dropped.
             offsets = jnp.arange(distance, dtype=jnp.int32)
-            past = history[safe_slots[:, None], state_len - distance + offsets]
+            past = history_at(safe_slots[:, None], state_len - distance + offsets)
             past = jnp.where(has_initial_states[:, None, None], past, 0)
             destinations = starts[:-1, None] + offsets
             lengths = starts[1:] - starts[:-1]
@@ -262,9 +282,9 @@ def short_conv(
             if distance in merged_past:
                 past = merged_past[distance]
             elif state_len:
-                past = history[
+                past = history_at(
                     safe_slots[req], jnp.clip(position + state_len, 0, state_len - 1)
-                ]
+                )
             else:
                 past = jnp.zeros_like(x)
             past = jnp.where(has_initial_states[req, None], past, 0)
@@ -279,9 +299,9 @@ def short_conv(
 
     lengths = starts[1:] - starts[:-1]
     positions = lengths[:, None] - state_len + jnp.arange(state_len)[None, :]
-    past = history[
+    past = history_at(
         safe_slots[:, None], jnp.clip(positions + state_len, 0, state_len - 1)
-    ]
+    )
     past = jnp.where(has_initial_states[:, None, None], past, 0)
     current = x[jnp.clip(starts[:-1, None] + positions, 0, token_count - 1)]
     updated = jnp.where((positions >= 0)[..., None], current, past)

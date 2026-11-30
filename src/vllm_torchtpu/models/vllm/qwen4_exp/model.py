@@ -14,7 +14,9 @@
 """Checkpoint-native text backbone with explicit TPU state/input ownership."""
 
 import math
-from collections.abc import Iterable, Sequence
+import time
+from collections import Counter
+from collections.abc import Iterable, Iterator, Sequence
 from functools import partial
 from pathlib import Path
 from typing import Any, cast
@@ -41,10 +43,17 @@ from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.interfaces import (
     HasInnerState,
     IsHybrid,
+    SupportsPP,
 )
 from vllm.model_executor.models.qwen3_next import Qwen3NextMLP, Qwen3NextSparseMoeBlock
-from vllm.model_executor.models.utils import AutoWeightsLoader, WeightsMapper
+from vllm.model_executor.models.utils import (
+    AutoWeightsLoader,
+    PPMissingLayer,
+    WeightsMapper,
+    is_pp_missing_parameter,
+)
 from vllm.model_executor.parameter import BasevLLMParameter
+from vllm.sequence import IntermediateTensors
 from vllm.v1.kv_cache_interface import MambaSpec
 
 from vllm_torchtpu import envs
@@ -55,8 +64,10 @@ from vllm_torchtpu.kernels.qwen4_exp.hc_prefill_policy import HcPrefillMode
 from vllm_torchtpu.layers.adapter.custom_ops.gdn_attention_op import (
     GdnStepMetadataCache,
 )
+from vllm_torchtpu.layers.adapter.custom_ops.rows_update_op import update_rows_
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.model_loader_patches import expert_mapping_cache_stats
 
 from . import sequence_parallel as sp
 from .config import (
@@ -67,6 +78,7 @@ from .config import (
 )
 from .gdn import Qwen4ExpGatedDeltaNetAttention
 from .hyperconnection import GatedResidual, HyperConnectionConfig
+from .layer_digest import digest as layer_digest
 from .parallel import PLEParallel
 from .pd_identity import LoadedWeightIdentity
 from .ple import PLEInputs, merged_embed_all_reduce
@@ -76,6 +88,7 @@ from .ple_host import shared_ple_options
 from .ple_storage import SharedPLEOptions
 from .pool_layout import POOLED_GDN_CONV_STATE_DTYPE
 from .pooled_ple import Qwen4ExpPooledPLE
+from .pp import is_first_stage, is_last_stage, pipeline_size, stage_layers
 from .qsa import QSAMetadata, Qwen4ExpQSA
 
 logger = init_logger(__name__)
@@ -106,6 +119,55 @@ def _parameter_storage_key(parameter):
         parameter.shape,
         parameter.stride(),
     )
+
+
+logger = init_logger(__name__)
+
+
+class _LoadTimes:
+    """Wall time of one load_weights pass by tensor family, logged per rank."""
+
+    def __init__(self) -> None:
+        self.start = time.perf_counter()
+        self.seconds: Counter[str] = Counter()
+        self.tensors: Counter[str] = Counter()
+        self.read_bytes = 0
+
+    def read(
+        self, weights: Iterable[tuple[str, torch.Tensor]]
+    ) -> Iterator[tuple[str, torch.Tensor]]:
+        """Yields ``weights``, adding the time spent producing them."""
+        source = iter(weights)
+        while True:
+            start = time.perf_counter()
+            item = next(source, None)
+            self.seconds["read"] += time.perf_counter() - start
+            if item is None:
+                return
+            self.read_bytes += item[1].numel() * item[1].element_size()
+            yield item
+
+    def add(self, family: str, start: float) -> None:
+        self.seconds[family] += time.perf_counter() - start
+        self.tensors[family] += 1
+
+    def log(self, identity: LoadedWeightIdentity | None) -> None:
+        families = ", ".join(
+            f"{family} {self.seconds[family]:.1f} s ({count})"
+            for family, count in sorted(self.tensors.items())
+        )
+        logger.info(
+            "Qwen4Exp load_weights took %.1f s: reading %.1f s (%.1f GiB, "
+            "waiting for digests %.1f s), %s, finalize %.1f s; expert "
+            "mappings %s",
+            time.perf_counter() - self.start,
+            self.seconds["read"],
+            self.read_bytes / 2**30,
+            0.0 if identity is None else identity.wait_seconds,
+            families,
+            self.seconds["finalize"],
+            expert_mapping_cache_stats(),
+        )
 
 
 def moe_weights_mapper():
@@ -274,6 +336,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
             if raw_layer_type == "linear_attention"
             else "full_attention"
         )
+        self.layer_index = index
         if self.layer_type == "linear_attention":
             self.linear_attn = Qwen4ExpGatedDeltaNetAttention(
                 t,
@@ -402,6 +465,9 @@ class Qwen4ExpDecoderLayer(nn.Module):
         ple_raw_embeddings=None,
         sequence_parallel=False,
         sp_pad=0,
+        combine_from=None,
+        defer_combine=False,
+        pre_mixed=None,
         gdn_step_metadata_cache=None,
         replicated_token_shard=False,
         sp_microbatch=None,
@@ -415,27 +481,50 @@ class Qwen4ExpDecoderLayer(nn.Module):
         rows; only the real rows enter collectives, attention and the MoE.
         ``replicated_token_shard``: the replicated prefill graph of
         VLLM_TPU_QSA_PREFILL_REPLICATED_TOKEN_SHARD; QSA runs the
-        token-sharded indexer."""
+        token-sharded indexer.
+
+        ``combine_from``: the previous layer's deferred mlp combine,
+        ``(hc, block_output, residuals)``, in place of ``hidden``; it runs as
+        ``hc.combine_mix`` into this layer's attn mix (a layer without PLE).
+        ``defer_combine``: return this layer's mlp combine inputs,
+        ``(block_output, residuals)``, instead of its output."""
         num_tokens = input_ids.shape[0] if sequence_parallel else None
         rows = (
             num_tokens // sp.tp_world_size()
             if sp_pad and num_tokens is not None
             else None
         )
-        hidden = self.apply_ple(
-            hidden,
-            input_ids,
-            query_start_loc,
-            ngram_context,
-            state_slots,
-            context_lens,
-            ple_raw_embeddings,
-            sequence_parallel=sequence_parallel,
-            sp_pad=sp_pad,
-        )
-        block, residual = self.attn_hyper_connection.mix(hidden)
+        if pre_mixed is not None:
+            assert self.ple is None and not sequence_parallel
+            block, residual = pre_mixed
+        elif combine_from is not None:
+            assert self.ple is None and not sequence_parallel
+            prev_hc, prev_output, prev_residual = combine_from
+            block, residual = prev_hc.combine_mix(
+                prev_output,
+                prev_residual,
+                self.attn_hyper_connection,
+                prefill_fused=getattr(envs, "TPU_QWEN4_HC_PREFILL_COMPARE", False),
+                prefill_fold=getattr(envs, "TPU_QWEN4_HC_PREFILL_FOLD", False),
+            )
+        else:
+            hidden = self.apply_ple(
+                hidden,
+                input_ids,
+                query_start_loc,
+                ngram_context,
+                state_slots,
+                context_lens,
+                ple_raw_embeddings,
+                sequence_parallel=sequence_parallel,
+                sp_pad=sp_pad,
+            )
+            block, residual = self.attn_hyper_connection.mix(hidden)
         if sp_pad:
             block = sp.unpad(block, rows)
+        # VLLM_TPU_LAYER_DIGEST (debug, layer_digest.py): one digest per point.
+        digest_buf = getattr(self, "_layer_digest", None)
+        digests = None
         if sequence_parallel and sp_microbatch is not None:
             block = self._attention_in_halves(
                 block,
@@ -450,59 +539,145 @@ class Qwen4ExpDecoderLayer(nn.Module):
                 sp_microbatch,
                 gdn_step_metadata_cache,
             )
+            if digest_buf is not None:
+                digests = [layer_digest(block)]
+            block, residual = self.attn_hyper_connection.combine_mix(
+                sp.pad_shard(block, sp_pad), residual, self.mlp_hyper_connection
+            )
         else:
             if sequence_parallel:
                 block = sp.gather(block, num_tokens)
-            if self.layer_type == "linear_attention":
-                block = sp.reduce(
-                    self.linear_attn(block, gdn_step_metadata_cache), sequence_parallel
+            digests = [layer_digest(block)] if digest_buf is not None else None
+            from vllm_torchtpu.layers.adapter import fused_oproj_ar_hc as _foah
+
+            if (
+                not replicated_token_shard
+                and _foah.can_run_fused(
+                    self,
+                    residual,
+                    sequence_parallel=sequence_parallel,
+                    sp_pad=sp_pad,
+                    digests=digests,
                 )
+            ):
+                if self.layer_type == "linear_attention":
+                    attn_out = self.linear_attn(
+                        block, gdn_step_metadata_cache, skip_out_proj=True
+                    )
+                else:
+                    attn_out = self.self_attn.attend_with_indices(
+                        block,
+                        positions,
+                        QSAMetadata(
+                            query_start_loc,
+                            context_lens,
+                            state_slots,
+                            main_block_table,
+                            compressed_block_table,
+                        ),
+                        project_shares=getattr(self.self_attn, "_proj_merge", False),
+                        decode_token_shard=getattr(
+                            self.self_attn, "decode_token_shard", False
+                        ),
+                    )[0]
+                block, residual = _foah.run_fused(self, attn_out, residual)
             else:
-                block = self.self_attn.forward_with_indices(
-                    block,
-                    positions,
-                    QSAMetadata(
-                        query_start_loc,
-                        context_lens,
-                        state_slots,
-                        main_block_table,
-                        compressed_block_table,
-                    ),
-                    reduce=False,
-                    replicated_indexer=(
-                        sequence_parallel and envs.VLLM_TPU_QSA_INDEXER_SHARD_SKIP_SP
-                    ),
-                    token_shard=(
-                        (sequence_parallel and envs.VLLM_TPU_QSA_INDEXER_TOKEN_SHARD)
-                        or (
-                            replicated_token_shard
-                            and self.self_attn.replicated_token_shard
-                        )
-                    ),
-                    decode_token_shard=(
-                        not sequence_parallel and self.self_attn.decode_token_shard
-                    ),
-                )[0]
-                block = sp.reduce(block, sequence_parallel)
-        block, residual = self.attn_hyper_connection.combine_mix(
-            sp.pad_shard(block, sp_pad), residual, self.mlp_hyper_connection
-        )
+                if self.layer_type == "linear_attention":
+                    block = sp.reduce(
+                        self.linear_attn(block, gdn_step_metadata_cache),
+                        sequence_parallel,
+                    )
+                else:
+                    block = self.self_attn.forward_with_indices(
+                        block,
+                        positions,
+                        QSAMetadata(
+                            query_start_loc,
+                            context_lens,
+                            state_slots,
+                            main_block_table,
+                            compressed_block_table,
+                        ),
+                        reduce=False,
+                        replicated_indexer=(
+                            sequence_parallel and envs.VLLM_TPU_QSA_INDEXER_SHARD_SKIP_SP
+                        ),
+                        token_shard=(
+                            (sequence_parallel and envs.VLLM_TPU_QSA_INDEXER_TOKEN_SHARD)
+                            or (
+                                replicated_token_shard
+                                and getattr(
+                                    self.self_attn, "replicated_token_shard", False
+                                )
+                            )
+                        ),
+                        decode_token_shard=(
+                            not sequence_parallel
+                            and getattr(self.self_attn, "decode_token_shard", False)
+                        ),
+                    )[0]
+                    block = sp.reduce(block, sequence_parallel)
+                if digests is not None:
+                    digests.append(layer_digest(block))
+                block, residual = self.attn_hyper_connection.combine_mix(
+                    sp.pad_shard(block, sp_pad), residual, self.mlp_hyper_connection
+                )
         # GDN may leave padded rows unwritten; MoE dispatch requires finite inputs.
         if sequence_parallel:
             valid_tokens = sp.shard(valid_tokens[:, None])[:, 0]
         if sp_pad:
             block = sp.unpad(block, rows)
-        from vllm_torchtpu.layers.adapter.fused_moe_decode import kernel_masks_padding
+        from vllm_torchtpu.layers.adapter.fused_moe_decode import (
+            fused_moe_decode_hc,
+            fused_moe_decode_hc_mode,
+            kernel_masks_padding,
+        )
 
         # FUSED_MOE_DECODE_KERNEL_PADDING_MASK: the armed MoE op zeroes the
         # rows past the padding mask's real-row count itself.
         if sequence_parallel or not kernel_masks_padding(self.mlp):
             block = torch.where(valid_tokens[:, None], block, 0)
+        hc_mode = (
+            fused_moe_decode_hc_mode(self)
+            if (
+                not sequence_parallel
+                and not sp_pad
+                and digests is None
+                and (sp.pcp_world_size() == 1 or self._moe_owns_pcp)
+            )
+            else None
+        )
+        if (
+            hc_mode is not None
+            and isinstance(residual, tuple)
+            and len(residual) == 2
+            and residual[1] is not None
+            and residual[1].shape[-1] == self.mlp_hyper_connection.hc_count
+            and residual[1].dtype == torch.float32
+            and block.dtype == torch.bfloat16
+            and residual[0].dtype == torch.bfloat16
+        ):
+            return fused_moe_decode_hc(self, block, residual[0], residual[1])
         if sequence_parallel:
             moe = self._sequence_parallel_moe(block, num_tokens)
+        elif sp.pcp_world_size() > 1 and not self._moe_owns_pcp:
+            # PCP: experts are split over the group, whose MoE runner takes
+            # each rank's own rows (sequence_parallel.pcp_shard). A fused EP
+            # kernel instead takes the replicated step, as under TP (its
+            # token replica groups span the PCP group, ep_mesh).
+            moe = sp.pcp_gather(self.mlp(sp.pcp_shard(block)), block.shape[0])
         else:
             moe = self.mlp(block)
-        return self.mlp_hyper_connection.combine(sp.pad_shard(moe, sp_pad), residual)
+        if defer_combine:
+            if digests is not None:
+                digests += [layer_digest(moe), layer_digest(residual)]
+                update_rows_(digest_buf, torch.stack(digests))
+            return sp.pad_shard(moe, sp_pad), residual
+        out = self.mlp_hyper_connection.combine(sp.pad_shard(moe, sp_pad), residual)
+        if digests is not None:
+            digests += [layer_digest(moe), layer_digest(out)]
+            update_rows_(digest_buf, torch.stack(digests))
+        return out
 
     def apply_ple(
         self,
@@ -517,6 +692,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
         sp_pad=0,
         ple_combined_raw=None,
         lean=False,
+        unified_decode=False,
     ):
         """``hidden`` plus this layer's per-layer embedding (unchanged without PLE).
 
@@ -565,24 +741,32 @@ class Qwen4ExpDecoderLayer(nn.Module):
             prefill_ckpt=prefill_ckpt,
             combined_raw=ple_combined_raw,
             lean=lean,
+            unified_decode=unified_decode,
         )
         return hidden + sp.pad_shard(addend, sp_pad)
+
+    @property
+    def _moe_owns_pcp(self) -> bool:
+        """Whether this layer's routed experts run a fused EP kernel (armed
+        per layer at weight loading), which takes the step replicated over
+        the PCP group and owns the exchange; vLLM's runner then skips its
+        explicit PCP all-gather / reduce-scatter."""
+        routed = getattr(getattr(self.mlp, "experts", None), "routed_experts", None)
+        method = getattr(routed, "quant_method", None)
+        if method is None:
+            return False
+        from vllm_torchtpu.kernels.experimental.adaptive_fused_moe.vllm_adapter import (
+            adaptive_fused_moe_supported,
+        )
+        from vllm_torchtpu.layers.adapter.fused_moe_ep import fused_moe_ep_supported
+
+        return fused_moe_ep_supported(method) or adaptive_fused_moe_supported(method)
 
     def _attention_in_halves(
         self, block, positions, metadata, plan, gdn_step_metadata_cache
     ):
         """The attention side of a sequence-parallel layer, token half by token
-        half (VLLM_TPU_SP_MICROBATCH_OVERLAP): this rank's rows of the summed
-        attention output, as ``sp.reduce`` of the whole step's would give.
-
-        ``block`` is this rank's (unpadded) shard, rows of half A then half B
-        (``sequence_parallel``). Half ``g``'s all-gather depends only on its
-        own rows and half A's reduce-scatter only on A's output, so the
-        SparseCore can gather B and reduce A while the TensorCore computes the
-        other half. Every all-gather is issued before the first core. The
-        cores run in token order: B's GDN resumes from the state A wrote, and
-        B's queries attend the keys A wrote (``sp.MicroBatchPlan``).
-        """
+        half (VLLM_TPU_SP_MICROBATCH_OVERLAP)."""
         gathered = [
             sp.all_gather_rows(part) for part in sp.group_rows(block, plan.groups)
         ]
@@ -711,6 +895,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
         "input_ids": 0,
         "positions": 0,
         "inputs_embeds": 0,
+        "intermediate_tensors": 0,
         "valid_tokens": 0,
     }
 )
@@ -726,8 +911,17 @@ class Qwen4ExpBackbone(nn.Module):
         # Row multiple the sequence-parallel graph pads its HC streams to;
         # set by Qwen4ExpForCausalLM with QWEN4_EXP_PREFILL_SP_PAD_HC.
         self.sp_pad_rows = 0
-        self.embed_tokens = VocabParallelEmbedding(t.vocab_size, t.hidden_size)
-        if io_lean("ple"):
+        # Pipeline stages: this worker builds only its own decoder layers
+        # (the rest are PPMissingLayer placeholders, so every layer keeps its
+        # global index and name); the first stage embeds, the last mixes.
+        self.stage = stage_layers(cfg)
+        self.first_stage, self.last_stage = is_first_stage(cfg), is_last_stage(cfg)
+        self.embed_tokens = (
+            VocabParallelEmbedding(t.vocab_size, t.hidden_size)
+            if self.first_stage
+            else PPMissingLayer()
+        )
+        if self.first_stage and io_lean("ple"):
             # VLLM_TPU_MK_IO_LEAN=ple: the embedding's shard bounds in int32, read by
             # the megakernel programs' lookup (`_embed_part`). A buffer, so every TP
             # rank compiles the same program.
@@ -749,16 +943,17 @@ class Qwen4ExpBackbone(nn.Module):
         self.layers = nn.ModuleList(
             [
                 Qwen4ExpDecoderLayer(cfg, i, f"model.layers.{i}")
+                if i in self.stage
+                else PPMissingLayer()
                 for i in range(t.num_hidden_layers)
             ]
         )
         self.host_ple_index = next(
             (
                 i
-                for i, layer in enumerate(
-                    cast(Sequence[Qwen4ExpDecoderLayer], self.layers)
-                )
-                if layer.ple is not None and layer.ple.cpu_offload
+                for i in self.stage
+                if (ple := cast(Qwen4ExpDecoderLayer, self.layers[i]).ple) is not None
+                and ple.cpu_offload
             ),
             None,
         )
@@ -767,7 +962,7 @@ class Qwen4ExpBackbone(nn.Module):
         # request-owned KV, ring and tags remain separate for every layer.
         attentions = [
             layer.self_attn
-            for layer in self.layers
+            for layer in (cast(Qwen4ExpDecoderLayer, self.layers[i]) for i in self.stage)
             if layer.layer_type == "full_attention"
         ]
         for attention in attentions[1:]:
@@ -776,12 +971,52 @@ class Qwen4ExpBackbone(nn.Module):
         hc_up_tile = int(qwen_cfg.get("hc_prefill_up_tile", 0))
         hc_norm_tile = int(qwen_cfg.get("hc_prefill_norm_tile", 0))
         hc_full_tile = _hc_prefill_mode_arg(qwen_cfg, "hc_prefill_full_tile", None)
-        self.hyper_connection_mixer = GatedResidual(
-            hc_config(t),
-            use_combine=False,
-            prefill_up_tile=hc_up_tile,
-            prefill_norm_tile=hc_norm_tile,
-            prefill_full_tile=hc_full_tile,
+        self.hyper_connection_mixer = (
+            GatedResidual(
+                hc_config(t),
+                use_combine=False,
+                prefill_up_tile=hc_up_tile,
+                prefill_norm_tile=hc_norm_tile,
+                prefill_full_tile=hc_full_tile,
+            )
+            if self.last_stage
+            else PPMissingLayer()
+        )
+        self.hidden_width = self.hc_count * t.hidden_size
+        if getattr(envs, "TPU_QWEN4_HC_PREFILL_FOLD", False):
+            # Engagement line (static counts only): layers whose mlp combine
+            # runs as the next layer's attn-mix prologue at whole-tile prefill
+            # steps. The last layer's combine stays separate (stage hand-off,
+            # or the final mixer, which has no injection gate).
+            stage = list(self.stage)
+            folded = [
+                index
+                for index, following in zip(stage, stage[1:])
+                if cast(Qwen4ExpDecoderLayer, self.layers[following]).ple is None
+            ]
+            logger.info(
+                "q38 HC PREFILL FOLD: on; stage layers %s; mlp combines folded "
+                "after layers %s (%d)",
+                stage,
+                folded,
+                len(folded),
+            )
+
+    def make_empty_intermediate_tensors(
+        self, batch_size: int, dtype: torch.dtype, device: torch.device
+    ) -> IntermediateTensors:
+        # The multi-stream hidden state [T, hc_count * H] crosses stages
+        # before the final mixer collapses it. The TPU hand-off
+        # (distributed/pp_wave.py) sends hidden_states + residual as one
+        # tensor and hands the next stage a zero residual; this model has no
+        # separate residual, so it rides as zeros and the sum is exact.
+        return IntermediateTensors(
+            {
+                key: torch.zeros(
+                    (batch_size, self.hidden_width), dtype=dtype, device=device
+                )
+                for key in ("hidden_states", "residual")
+            }
         )
 
     def forward(
@@ -789,6 +1024,7 @@ class Qwen4ExpBackbone(nn.Module):
         input_ids,
         positions,
         inputs_embeds=None,
+        intermediate_tensors: IntermediateTensors | None = None,
         *,
         query_start_loc,
         ngram_context,
@@ -806,6 +1042,7 @@ class Qwen4ExpBackbone(nn.Module):
             positions,
             inputs_embeds,
             sequence_parallel=False,
+            intermediate_tensors=intermediate_tensors,
             query_start_loc=query_start_loc,
             ngram_context=ngram_context,
             state_slots=state_slots,
@@ -822,6 +1059,7 @@ class Qwen4ExpBackbone(nn.Module):
         inputs_embeds,
         *,
         sequence_parallel: bool,
+        intermediate_tensors: IntermediateTensors | None = None,
         query_start_loc,
         ngram_context,
         state_slots,
@@ -843,7 +1081,7 @@ class Qwen4ExpBackbone(nn.Module):
             ple_inputs = PLEInputs(input_ids, query_start_loc, ngram_context)
             if (
                 envs.VLLM_TPU_PLE_HOST_OVERLAP
-                and self.host_ple_index > 0
+                and self.host_ple_index > self.stage.start
                 and not sequence_parallel
                 # The replicated prefill graph's token-shard all-gathers keep
                 # the single boundary too.
@@ -860,25 +1098,48 @@ class Qwen4ExpBackbone(nn.Module):
                 ple_raw_embeddings = ple.lookup_for_model(
                     ple_inputs, query_start_loc[-1:]
                 )
-        hidden = inputs_embeds
-        if hidden is None and not (sequence_parallel and self._sp_embed_rs()):
-            hidden = self.embed_tokens(input_ids)
         num_tokens = input_ids.shape[0]
         sp_pad = self.sp_pad_rows if sequence_parallel else 0
         # VLLM_TPU_SP_MICROBATCH_OVERLAP: the step's token halves.
         sp_microbatch = None
-        if sequence_parallel:
-            sp.check_divisible(num_tokens)
-            if sp.microbatch_groups() > 1:
-                sp_microbatch = sp.MicroBatchPlan(
-                    num_tokens, sp.microbatch_groups(), sp.fold_align_grid()
+        if self.first_stage:
+            hidden = inputs_embeds
+            if hidden is None and not (sequence_parallel and self._sp_embed_rs()):
+                hidden = self.embed_tokens(input_ids)
+            if sequence_parallel:
+                sp.check_divisible(num_tokens)
+                if sp.microbatch_groups() > 1:
+                    sp_microbatch = sp.MicroBatchPlan(
+                        num_tokens, sp.microbatch_groups(), sp.fold_align_grid()
+                    )
+                    sp.check_divisible(num_tokens, sp_microbatch.groups)
+                hidden = (
+                    self._sp_embed_shard(input_ids)
+                    if hidden is None
+                    else sp.shard(hidden)
                 )
-                sp.check_divisible(num_tokens, sp_microbatch.groups)
-            hidden = (
-                self._sp_embed_shard(input_ids) if hidden is None else sp.shard(hidden)
-            )
-        rows = hidden.shape[0]
-        hidden = sp.pad_shard(hidden.repeat(1, self.hc_count), sp_pad)
+            assert hidden is not None
+            rows = hidden.shape[0]
+            hidden = sp.pad_shard(hidden.repeat(1, self.hc_count), sp_pad)
+        else:
+            # A later stage resumes from the previous stage's streams (TP1
+            # stages: no sequence-parallel sharding to undo).
+            assert intermediate_tensors is not None and not sequence_parallel
+            hidden = intermediate_tensors["hidden_states"]
+            rows = hidden.shape[0]
+        # TPU_QWEN4_HC_DECODE_FOLD / TPU_QWEN4_HC_PREFILL_COMPARE /
+        # TPU_QWEN4_HC_PREFILL_FOLD (q38 PSTEP-HC L3): a layer hands its mlp
+        # combine to the next attn mix (or the final mixer) unless the next
+        # layer adds its PLE embedding to the combined streams first.
+        fold = (
+            getattr(envs, "TPU_QWEN4_HC_DECODE_FOLD", False)
+            or getattr(envs, "TPU_QWEN4_HC_PREFILL_COMPARE", False)
+            or getattr(envs, "TPU_QWEN4_HC_PREFILL_FOLD", False)
+        ) and not sequence_parallel
+        from vllm_torchtpu.layers.adapter.fused_moe_decode import (
+            fused_moe_decode_hc_mode,
+        )
+
         # One step-metadata memo for every GDN layer of this forward.
         gdn_step_metadata_cache = (
             GdnStepMetadataCache()
@@ -886,10 +1147,24 @@ class Qwen4ExpBackbone(nn.Module):
             or envs.VLLM_TPU_GDN_STEP_KERNEL_METADATA
             else None
         )
-        for index, layer in enumerate(self.layers):
+        stage = list(self.stage)
+        pending = None
+        pre_mixed = None
+        for position, index in enumerate(stage):
+            layer = self.layers[index]
             if ple_token is not None and index == self.host_ple_index:
                 ple_raw_embeddings = ple.lookup_finish(ple_token, ple_inputs, hidden)
-            hidden = layer(
+            if position + 1 < len(stage):
+                following = cast(Qwen4ExpDecoderLayer, self.layers[stage[position + 1]])
+                defer = fold and following.ple is None
+            else:
+                defer = fold and self.last_stage
+            layer_hc_mode = (
+                fused_moe_decode_hc_mode(layer)
+                if (not sequence_parallel and not sp_pad)
+                else None
+            )
+            output = layer(
                 hidden,
                 positions.to(torch.int64),
                 input_ids.to(torch.int64),
@@ -903,11 +1178,40 @@ class Qwen4ExpBackbone(nn.Module):
                 ple_raw_embeddings,
                 sequence_parallel=sequence_parallel,
                 sp_pad=sp_pad,
+                combine_from=pending,
+                defer_combine=defer,
+                pre_mixed=pre_mixed,
                 gdn_step_metadata_cache=gdn_step_metadata_cache,
                 replicated_token_shard=replicated_token_shard,
                 sp_microbatch=sp_microbatch,
             )
-        mixed = self.hyper_connection_mixer.mix(hidden)[0]
+            if layer_hc_mode == "combine_mix" and isinstance(output, tuple) and len(output) == 2 and isinstance(output[1], tuple):
+                # FUSED_MOE_DECODE_FUSE_HC already ran mlp_hc.combine + next_hc.mix:
+                # output is (next_mixed, (h_next, next_inj)).
+                pre_mixed, pending, hidden = output, None, None
+            elif layer_hc_mode == "combine_only" and not isinstance(output, tuple):
+                pre_mixed, pending, hidden = None, None, output
+            elif defer:
+                pre_mixed, pending, hidden = None, (layer.mlp_hyper_connection, *output), None
+            else:
+                pre_mixed, pending, hidden = None, None, output
+        if not self.last_stage:
+            return IntermediateTensors(
+                {"hidden_states": hidden, "residual": torch.zeros_like(hidden)}
+            )
+        if pre_mixed is not None:
+            mixed, (hidden, _) = pre_mixed
+        elif pending is not None:
+            last_hc, last_output, last_residual = pending
+            mixed, (hidden, _) = last_hc.combine_mix(
+                last_output,
+                last_residual,
+                self.hyper_connection_mixer,
+                prefill_fused=False,
+                prefill_fold=envs.TPU_QWEN4_HC_PREFILL_FOLD,
+            )
+        else:
+            mixed = self.hyper_connection_mixer.mix(hidden)[0]
         if sp_pad:
             mixed, hidden = sp.unpad(mixed, rows), sp.unpad(hidden, rows)
         if sequence_parallel:
@@ -1090,6 +1394,8 @@ class Qwen4ExpBackbone(nn.Module):
         ple_raw = self._megakernel_host_ple(input_ids, query_start_loc, ngram_context)
         positions64 = positions.to(torch.int64)
         ids64 = input_ids.to(torch.int64)
+        # The segment megakernels walk every decoder layer in one program.
+        assert len(self.stage) == len(self.layers), "megakernels need PP1"
         lean = io_lean("ple")
         head_groups = getattr(segment_call, "head_groups", None)
         head_set = getattr(segment_call, "mk_head_set", None)
@@ -1231,6 +1537,8 @@ class Qwen4ExpBackbone(nn.Module):
         ple_raw = self._megakernel_host_ple(input_ids, query_start_loc, ngram_context)
         ids64 = input_ids.to(torch.int64)
         positions64 = positions.to(torch.int64)
+        # The segment megakernels walk every decoder layer in one program.
+        assert len(self.stage) == len(self.layers), "megakernels need PP1"
         lean = io_lean("ple")
         merged = self._merged_head_embed(
             input_ids, ids64, query_start_loc, ngram_context, segment_call.head_groups,
@@ -1240,18 +1548,32 @@ class Qwen4ExpBackbone(nn.Module):
         embedding = self._mk_embed(input_ids, lean) if merged is None else merged[0]
         hidden = embedding.repeat(1, self.hc_count)
         layers = cast(Sequence[Qwen4ExpDecoderLayer], self.layers)
+        # When whole_program covers buckets up to 128 (wholerows>=128 / MK_PHASE_ALIAS=1),
+        # avoid <128 / >=128 tile guards in PLE, layer 47 HC, and the final mixer so a trace
+        # at B=16 does not emit s<=127 and reject whole_b128.
+        unified_hc = bool(getattr(whole, "buckets", ())) and max(whole.buckets) >= 128
+        first_whole = int(getattr(whole, "first_layer", 3))
         for h, group in enumerate(segment_call.head_groups):
             hidden = layers[group[0]].apply_ple(
-                hidden, ids64, query_start_loc, ngram_context, state_slots, context_lens,
+                hidden,
+                ids64,
+                query_start_loc,
+                ngram_context,
+                state_slots,
+                context_lens,
                 ple_raw if group[0] == self.host_ple_index else None,
                 ple_combined_raw=combined.get(group[0]),
                 lean=lean,
+                unified_decode=unified_hc,
             )
-            hidden = segment_call.head(h, hidden)
+            if group[0] < first_whole:
+                hidden = segment_call.head(h, hidden)
         hidden = whole(hidden, positions, query_start_loc, context_lens)
         if getattr(whole, "tail", False):  # VLLM_TPU_MK_WHOLE_L47: L47 ran in the call
             assert not with_pre_last, "wholecheck needs the stock last QSA layer"
-            mixed = self.hyper_connection_mixer.mix(hidden, small_rows=True)[0]
+            mixed = self.hyper_connection_mixer.mix(
+                hidden, small_rows=True, unified_decode=unified_hc
+            )[0]
             if self.emit_mtp_hidden:
                 return mixed, hidden
             return mixed
@@ -1267,13 +1589,17 @@ class Qwen4ExpBackbone(nn.Module):
         )
         cap = getattr(segment_call, "attention_rows", 0)  # as forward_segments
         in_kernel = bool(cap) and int(hidden.shape[0]) <= cap
-        block, _ = last.attn_hyper_connection.mix(hidden, small_rows=True)
+        block, _ = last.attn_hyper_connection.mix(
+            hidden, small_rows=True, unified_decode=unified_hc
+        )
         if in_kernel:
             attention = last.self_attn.select_for_kernel(block, positions64, metadata)
         else:
             attention = last.self_attn.attend(block, positions64, metadata)
         hidden = segment_call(len(qsa_layers) - 1, hidden, attention)
-        mixed = self.hyper_connection_mixer.mix(hidden, small_rows=True)[0]
+        mixed = self.hyper_connection_mixer.mix(
+            hidden, small_rows=True, unified_decode=unified_hc
+        )[0]
         if with_pre_last:  # `wholecheck` shadow: also the residual entering the last QSA layer
             return mixed, pre_last
         if self.emit_mtp_hidden:
@@ -1394,16 +1720,9 @@ class Qwen4ExpBackboneSP(nn.Module):
     }
 )
 class Qwen4ExpBackboneRP(nn.Module):
-    """The replicated backbone's prefill graph with the token-sharded QSA
-    indexer (VLLM_TPU_QSA_PREFILL_REPLICATED_TOKEN_SHARD).
-
-    Like ``Qwen4ExpBackboneSP``: a compiled module of its own over the
-    backbone's layers, holding the backbone without registering it. The
-    router sends it the non-sequence-parallel buckets that
-    ``sequence_parallel.replicated_token_shard_eligible`` admits; the layers
-    run as in ``Qwen4ExpBackbone`` except that each QSA layer indexes this
-    rank's 1/TP of the step's rows and all-gathers the selection, so the
-    graph holds an all-gather the decode buckets must not pay.
+    """The replicated backbone's prefill / req-sharded decode graph with the
+    token-sharded QSA indexer (VLLM_TPU_QSA_PREFILL_REPLICATED_TOKEN_SHARD /
+    VLLM_TPU_QSA_DECODE_INDEXER_REQ_SHARD).
     """
 
     _backbone: Any
@@ -1644,7 +1963,7 @@ class Qwen4ExpSegmentCutModel(nn.Module):
         )
 
 
-class Qwen4ExpForCausalLM(nn.Module, HasInnerState, IsHybrid):
+class Qwen4ExpForCausalLM(nn.Module, HasInnerState, IsHybrid, SupportsPP):
     requires_raw_input_tokens = True
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_prefix={"model.language_model.": "model."}
@@ -1661,6 +1980,7 @@ class Qwen4ExpForCausalLM(nn.Module, HasInnerState, IsHybrid):
         self._pd_weight_identity_enabled = pd_transfer_enabled(vllm_config)
         self.pd_loaded_weight_identity: str | None = None
         self.pd_loaded_ple_identity: str | None = None
+        self.pd_loaded_weight_records: dict | None = None
         self.pd_gdn_qk_pair_layout = envs.TPU_GDN_CONV_QK_PAIR_LAYOUT
         self.config = vllm_config.model_config.hf_text_config
         self.model = Qwen4ExpBackbone(vllm_config)
@@ -1669,9 +1989,7 @@ class Qwen4ExpForCausalLM(nn.Module, HasInnerState, IsHybrid):
         tp_size = sp.tp_world_size()
         sp_eligible = None
         if sp.enabled(tp_size):
-            self.model_sp = Qwen4ExpBackboneSP(
-                vllm_config=vllm_config, backbone=self.model
-            )
+            self.model_sp = Qwen4ExpBackboneSP(backbone=self.model)
             rows = sp.shard_rows(
                 hc.sp_tile_alignment
                 for hc in self.model.modules()
@@ -1699,10 +2017,6 @@ class Qwen4ExpForCausalLM(nn.Module, HasInnerState, IsHybrid):
             sp.replicated_token_shard_eligible(1 << 30, tp_size, max_num_seqs)
             or decode_req_shard
         ):
-            # VLLM_TPU_QSA_PREFILL_REPLICATED_TOKEN_SHARD: a third graph for
-            # the replicated prefill buckets, with the token-sharded indexer.
-            # VLLM_TPU_QSA_DECODE_INDEXER_REQ_SHARD sends it the large decode /
-            # verify buckets too.
             self.model_rp = Qwen4ExpBackboneRP(
                 vllm_config=vllm_config, backbone=self.model
             )
@@ -1728,18 +2042,69 @@ class Qwen4ExpForCausalLM(nn.Module, HasInnerState, IsHybrid):
                     tp_size,
                     rows_per_request,
                 )
-            logger.info_once(
-                "QSA token-sharded replicated prefill graph on "
-                "(VLLM_TPU_QSA_PREFILL_REPLICATED_TOKEN_SHARD): buckets of >= %d "
-                "rows outside the SP graph, divisible by TP %d, > %d rows per rank",
-                envs.VLLM_TPU_QSA_PREFILL_REPLICATED_TOKEN_SHARD_MIN_TOKENS,
-                tp_size,
-                max_num_seqs,
+            if sp.replicated_token_shard_enabled():
+                logger.info_once(
+                    "QSA token-sharded replicated prefill graph on "
+                    "(VLLM_TPU_QSA_PREFILL_REPLICATED_TOKEN_SHARD): buckets of >= %d "
+                    "rows outside the SP graph take the token-sharded replicated graph",
+                    envs.VLLM_TPU_QSA_PREFILL_REPLICATED_TOKEN_SHARD_MIN_TOKENS,
+                )
+        self.lm_head = (
+            ParallelLMHead(
+                self.config.vocab_size, self.config.hidden_size, prefix="lm_head"
             )
-        self.lm_head = ParallelLMHead(
-            self.config.vocab_size, self.config.hidden_size, prefix="lm_head"
+            if self.model.last_stage
+            else PPMissingLayer()
         )
         self.logits_processor = LogitsProcessor(self.config.vocab_size)
+        self._pp_size = pipeline_size(vllm_config)
+        if self._pp_size > 1 and self.model_sp is not None:
+            raise NotImplementedError("Qwen4Exp pipeline stages run TP1, without SP")
+
+    def _call_backbone(self, input_ids, positions, inputs_embeds, **kwargs):
+        if (
+            envs.VLLM_TPU_MODEL_DIRECT_EXEC
+            and self._pp_size == 1
+            and self.model.host_ple_index is None
+        ):
+            direct = self.__dict__.get("_backbone_direct_exec")
+            if direct is None:
+                from vllm_torchtpu.compilation.direct_exec import DirectExec
+
+                direct = DirectExec(
+                    self.model,
+                    "qwen4_backbone",
+                    snapshot=envs.VLLM_TPU_DIRECT_EXEC_SNAPSHOT,
+                )
+                self.__dict__["_backbone_direct_exec"] = direct
+            return direct(input_ids, positions, inputs_embeds, **kwargs)
+        return self.model(input_ids, positions, inputs_embeds, **kwargs)
+
+    def make_empty_intermediate_tensors(
+        self, batch_size: int, dtype: torch.dtype, device: torch.device
+    ) -> IntermediateTensors:
+        return self.model.make_empty_intermediate_tensors(batch_size, dtype, device)
+
+    @staticmethod
+    def _sp_microbatch_rows(vllm_config, tp_size, rows):
+        """Decide VLLM_TPU_SP_MICROBATCH_OVERLAP before any trace, and the row
+        multiple of a shard under it."""
+        if not envs.VLLM_TPU_SP_MICROBATCH_OVERLAP:
+            return rows
+        scheduler_cfg = getattr(vllm_config, "scheduler_config", None)
+        max_num_seqs = int(getattr(scheduler_cfg, "max_num_seqs", 0) or 0)
+        decode_rows = max_num_seqs * (num_speculative_tokens(vllm_config) + 1)
+        groups = sp.MICROBATCH_GROUPS
+        mb_rows = math.lcm(rows, groups * sp.ROW_ALIGNMENT)
+        first_half = sp.min_tokens(tp_size, mb_rows) // groups
+        if decode_rows > first_half:
+            sp.block_microbatch(
+                f"up to {decode_rows} decode/verify rows do not fit in the first "
+                f"half ({first_half} rows) of the smallest sequence-parallel bucket"
+            )
+        if not sp.microbatch_enabled():
+            return rows
+        return mb_rows
 
     @staticmethod
     def _sp_microbatch_rows(vllm_config, tp_size, rows):
@@ -1776,7 +2141,7 @@ class Qwen4ExpForCausalLM(nn.Module, HasInnerState, IsHybrid):
     def forward(self, input_ids, positions, inputs_embeds=None, **kwargs):
         # The route reads the padded bucket size outside both compiled graphs.
         if self.model_sp is None and self.model_rp is None:
-            return self.model(input_ids, positions, inputs_embeds, **kwargs)
+            return self._call_backbone(input_ids, positions, inputs_embeds, **kwargs)
         if self.model_sp is not None:
             serves_sp = bucket_filter.assigned(self.model_sp)
             assert serves_sp is not None
@@ -1805,7 +2170,7 @@ class Qwen4ExpForCausalLM(nn.Module, HasInnerState, IsHybrid):
         serves_main = bucket_filter.assigned(self.model)
         assert serves_main is not None
         with bucket_filter.serving(serves_main):
-            return self.model(input_ids, positions, inputs_embeds, **kwargs)
+            return self._call_backbone(input_ids, positions, inputs_embeds, **kwargs)
 
     def embed_input_ids(self, input_ids):
         return self.model.embed_tokens(input_ids)
@@ -1879,6 +2244,8 @@ class Qwen4ExpForCausalLM(nn.Module, HasInnerState, IsHybrid):
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         self.pd_loaded_weight_identity = None
         self.pd_loaded_ple_identity = None
+        self.pd_loaded_weight_records = None
+        times = _LoadTimes()
         identity = LoadedWeightIdentity() if self._pd_weight_identity_enabled else None
         if identity is not None:
             weights = identity.observe(weights)
@@ -1895,7 +2262,7 @@ class Qwen4ExpForCausalLM(nn.Module, HasInnerState, IsHybrid):
             }
         )
         layers = cast(Sequence[Qwen4ExpDecoderLayer], self.model.layers)
-        moe_loaders = [AutoWeightsLoader(layer.mlp) for layer in layers]
+        moe_loaders = {i: AutoWeightsLoader(layers[i].mlp) for i in self.model.stage}
         # Exactly the Qwen3.5 checkpoint projection mapping. HC remains
         # separate checkpoint-native parameters (no NVIDIA packed-HC mapper).
         gdn_map = {
@@ -1904,12 +2271,17 @@ class Qwen4ExpForCausalLM(nn.Module, HasInnerState, IsHybrid):
             "in_proj_b.weight": ("in_proj_ba.weight", 0),
             "in_proj_a.weight": ("in_proj_ba.weight", 1),
         }
-        for original, weight in weights:
+
+        def load_one(original: str, weight: torch.Tensor) -> str:
+            """Loads one checkpoint tensor; returns its family for load timing."""
             if original.startswith(("model.visual.", "mtp.")):
-                continue
+                return "skipped"
             name = next(iter(self.hf_to_vllm_mapper.apply([(original, weight)])))[0]
             if name in source:
                 raise ValueError(f"Duplicate checkpoint tensor {original}")
+            # Another pipeline stage's layer, embedding, mixer or LM head.
+            if is_pp_missing_parameter(name, self):
+                return "skipped"
             source.add(name)
             if name.startswith("model.layers."):
                 _, _, idx, family, relative = name.split(".", 4)
@@ -1932,28 +2304,35 @@ class Qwen4ExpForCausalLM(nn.Module, HasInnerState, IsHybrid):
                         loaded.update(
                             f"model.layers.{idx}.mlp.{target}" for target in targets
                         )
-                    continue
+                    return "experts" if relative.startswith("experts.") else "mlp"
                 if family == "ple":
                     assert layer.ple is not None
                     layer.ple.load_checkpoint([(relative, weight)])
-                    continue
+                    return "ple"
                 if family == "self_attn":
                     layer.self_attn.load_weights([(relative, weight)])
-                    continue
+                    return "attention"
                 if family == "linear_attn" and relative in gdn_map:
                     mapped, shard = gdn_map[relative]
                     target = f"model.layers.{idx}.linear_attn.{mapped}"
                     param = parameters[target]
                     cast(BasevLLMParameter, param).weight_loader(param, weight, shard)
                     loaded.add(target)
-                    continue
+                    return "gdn"
             if name not in parameters:
                 raise ValueError(f"Unknown Qwen4Exp checkpoint tensor {original}")
             param = parameters[name]
             loader = getattr(param, "weight_loader", default_weight_loader)
             loader(param, weight)
             loaded.add(name)
-        for i, layer in enumerate(layers):
+            return "other"
+
+        for original, weight in times.read(weights):
+            start = time.perf_counter()
+            times.add(load_one(original, weight), start)
+        finalize_start = time.perf_counter()
+        for i in self.model.stage:
+            layer = layers[i]
             verify_moe_checkpoint(
                 layer.mlp, f"model.layers.{i}.mlp.", source, moe_mapper, f"layer{i}"
             )
@@ -1989,6 +2368,9 @@ class Qwen4ExpForCausalLM(nn.Module, HasInnerState, IsHybrid):
         if identity is not None:
             self.pd_loaded_weight_identity = identity.finish()
             self.pd_loaded_ple_identity = identity.finish(name_fragment=".ple.")
+            self.pd_loaded_weight_records = identity.records()
+        times.seconds["finalize"] += time.perf_counter() - finalize_start
+        times.log(identity)
         for module in self.modules():
             if isinstance(module, GatedResidual) and module.use_mix:
                 module.transpose_up_weight()

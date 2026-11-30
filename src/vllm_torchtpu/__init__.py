@@ -17,8 +17,13 @@
 import vllm_torchtpu.env_override  # noqa: F401
 from vllm_torchtpu import envs
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.offload import tier_x2_sidecar as _tier_x2_sidecar
 
 logger = init_logger(__name__)
+
+# TIER-X2 sidecars (the global registry on the prefill pod, the host store nodes on the decode
+# pod): inert unless the pod's environment names them (Q38X2_REGISTRY_PORT / Q38X2_NODES).
+_tier_x2_sidecar.maybe_start()
 
 
 def _patch_vllm_compact_mamba_streaming_input() -> None:
@@ -100,7 +105,9 @@ def _patch_vllm_hybrid_kv_load_failure_recovery() -> None:
         total_affected_tokens = 0
         blocks_to_evict: set[int] = set()
         marked_invalid_block_ids: set[int] = set()
-        null_block_id = self.kv_cache_manager.block_pool.null_block.block_id
+        block_pool = getattr(self.kv_cache_manager, "block_pool", None)
+        null_block = getattr(block_pool, "null_block", None)
+        null_block_id = getattr(null_block, "block_id", 0)
         for request in requests:
             req_id = request.request_id
             req_block_ids_per_group = self.kv_cache_manager.get_block_ids(req_id)
@@ -130,9 +137,81 @@ def _patch_vllm_hybrid_kv_load_failure_recovery() -> None:
     Scheduler._update_requests_with_invalid_blocks = (
         _hybrid_update_requests_with_invalid_blocks
     )
+
+    original_handle = getattr(Scheduler, "_handle_invalid_blocks", None)
+    if original_handle is not None:
+
+        @wraps(original_handle)
+        def _hybrid_handle_invalid_blocks(
+            self,
+            invalid_block_ids: set[int],
+            num_scheduled_tokens: dict[str, int],
+        ) -> set[str]:
+            if len(self.kv_cache_config.kv_cache_groups) <= 1:
+                return original_handle(
+                    self, invalid_block_ids, num_scheduled_tokens
+                )
+
+            recompute = getattr(self, "recompute_kv_load_failures", True)
+            should_fail = not recompute
+            waiting_pool = getattr(self, "kv_holding_waiting", None)
+            if waiting_pool is None:
+                waiting_pool = getattr(self, "waiting", ())
+            async_load_reqs = [
+                req
+                for req in waiting_pool
+                if getattr(getattr(req, "status", None), "name", None)
+                == "WAITING_FOR_REMOTE_KVS"
+            ]
+            async_failed_req_ids, num_failed_tokens, _ = (
+                self._update_requests_with_invalid_blocks(
+                    async_load_reqs,
+                    invalid_block_ids,
+                    num_scheduled_tokens,
+                    evict_blocks=False,
+                )
+            )
+            running_reqs = getattr(self, "running", ())
+            sync_failed_req_ids, sync_failed_tokens, _ = (
+                self._update_requests_with_invalid_blocks(
+                    running_reqs,
+                    invalid_block_ids,
+                    num_scheduled_tokens,
+                    evict_blocks=False,
+                )
+            )
+            total_failed_requests = len(async_failed_req_ids) + len(
+                sync_failed_req_ids
+            )
+            total_failed_tokens = num_failed_tokens + sync_failed_tokens
+            if not total_failed_requests:
+                return set()
+            if should_fail:
+                all_failed_req_ids = async_failed_req_ids | sync_failed_req_ids
+                logger.error(
+                    "Failing %d request(s) due to hybrid KV load failure "
+                    "(failure_policy=fail, %d tokens affected). Request IDs: %s",
+                    total_failed_requests,
+                    total_failed_tokens,
+                    all_failed_req_ids,
+                )
+                return all_failed_req_ids
+            logger.warning(
+                "Recovered from hybrid KV load failure: "
+                "%d request(s) rescheduled (%d tokens affected).",
+                total_failed_requests,
+                total_failed_tokens,
+            )
+            failed_recving_set = getattr(self, "failed_recving_kv_req_ids", None)
+            if failed_recving_set is not None:
+                failed_recving_set |= async_failed_req_ids
+            return sync_failed_req_ids
+
+        Scheduler._handle_invalid_blocks = _hybrid_handle_invalid_blocks
+
     Scheduler._tpu_hybrid_kv_load_failure_patch = True
     logger.info(
-        "Applied TPU patch: hybrid KV cache load failure recovery (vLLM #50388)."
+        "Applied TPU patch: hybrid KV cache load failure recovery (vLLM #50388 + _handle_invalid_blocks)."
     )
 
 
@@ -158,6 +237,8 @@ def _patch_vllm_mamba_split_scheduler_block_size() -> None:
 
     @wraps(original_split)
     def split_with_scheduler_block_size(self, *args, **kwargs):
+        from vllm_torchtpu.distributed.pcp import pcp_splits_tokens
+
         physical_cache_config = self.cache_config
         if physical_cache_config.block_size == self.block_size or (
             # Partial hash hits (QSA DCP fine prefix): Mamba states are
@@ -173,9 +254,18 @@ def _patch_vllm_mamba_split_scheduler_block_size() -> None:
         # and the upstream implementation contains no callback or await point.
         self.cache_config = scheduler_cache_config
         try:
-            return original_split(self, *args, **kwargs)
+            aligned = original_split(self, *args, **kwargs)
         finally:
             self.cache_config = physical_cache_config
+        if aligned > 0 or pcp_splits_tokens(self.vllm_config):
+            return aligned
+        # A model that keeps whole steps under PCP (qwen4_exp) still prefers
+        # the logical block: a prefix hit stops at a multiple of its split
+        # main KV's block, so a Mamba state cached between two of them is
+        # never reusable (PP4 x PCP2: prefill hit rate 38% against PP8's 81%,
+        # j-9284a969-2e73-45d2-972f). Where that would clip the chunk to zero
+        # tokens, fall back to the physical block rather than stall.
+        return original_split(self, *args, **kwargs)
 
     split_with_scheduler_block_size._tpu_scheduler_block_size_patch = True
     Scheduler._mamba_block_aligned_split = split_with_scheduler_block_size
@@ -503,6 +593,125 @@ def _patch_vllm_compile_all_ranges() -> None:
 
             compile_entry(self, range_entry)
 
+    _claim_calls = [0]
+
+    def compile_claimed(self) -> bool:
+        """VLLM_TPU_PEER_REPLAY_CLAIMS=1: list scheduling over the host's ranks.
+
+        Each rank repeatedly claims the biggest range nobody has claimed (an
+        O_EXCL file named by range under a directory named by this subgraph's
+        fingerprint) and compiles it; once every range is claimed, it replays
+        the ranges its peers claimed. Only ranks tracing the same graph share
+        a claim directory, so nobody waits on another process group's (or
+        pipeline stage's) artifact, and no collective is needed, so ranks that
+        trace different numbers of subgraphs cannot deadlock. A static deal
+        gave local rank 0 the biggest range of every trace plus the smallest:
+        230 s of its own compiles and 123 s waiting while peers idled
+        (j-a822771a-613e-4e8d-a790). False if the subgraph cannot be claimed
+        (no fingerprint or cache dir): the caller then deals statically.
+
+        Claims live under <cache hash>/peer_claims/<engine pid>, the workers'
+        common parent, so a later engine never sees an earlier one's claims.
+        """
+        import time
+
+        from vllm_torchtpu.compilation.tpu_compiler import (
+            PEER_WAIT_S,
+            _graph_fingerprint,
+            replay_only_from,
+            wait_for_peer_artifact,
+        )
+
+        try:
+            cache_dir = self.vllm_backend.compiler_manager.compiler.cache_dir
+        except AttributeError:
+            cache_dir = None
+        fingerprint = _graph_fingerprint(self.graph)
+        if not cache_dir or fingerprint is None:
+            return False
+        rank_dir, prefix = os.path.split(os.path.normpath(cache_dir))
+        # One claim dir per compile_all_ranges call: a later trace of a subgraph
+        # can have the same code (fingerprint) as an earlier one, and must not
+        # see that trace's claims (j-3adcdb72-d241-4af7-a564: a rank waited an
+        # hour on its own earlier claim). Ranks tracing one graph make these
+        # calls in the same order, so they still meet in the same dir.
+        _claim_calls[0] += 1
+        claim_dir = os.path.join(
+            os.path.dirname(rank_dir),
+            "peer_claims",
+            str(os.getppid()),
+            prefix,
+            fingerprint[:24],
+            str(_claim_calls[0]),
+        )
+        os.makedirs(claim_dir, exist_ok=True)
+        try:
+            import torch.distributed as dist
+
+            me = dist.get_rank() if dist.is_initialized() else int(
+                os.environ.get("RANK", "0")
+            )
+        except Exception:  # noqa: BLE001
+            me = int(os.environ.get("RANK", "0"))
+
+        def claim_path(entry) -> str:
+            r = entry.compile_range
+            return os.path.join(claim_dir, f"{r.start}_{r.end}")
+
+        pending = [e for e in self.range_entries.values() if not e.compiled]
+        pending.sort(key=lambda e: e.compile_range.end, reverse=True)
+        claimed_by_peer = []
+        own = 0
+        while pending:
+            entry = pending.pop(0)
+            if entry.compiled:
+                continue
+            try:
+                fd = os.open(claim_path(entry), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            except FileExistsError:
+                claimed_by_peer.append(entry)
+                continue
+            with os.fdopen(fd, "w") as f:
+                f.write(str(me))
+            own += 1
+            with replay_only_from({me}):
+                compile_entry(self, entry)
+        # Every remaining range is a peer's: replay it once its owner saves it.
+        for entry in sorted(claimed_by_peer, key=lambda e: e.compile_range.end):
+            if entry.compiled:
+                continue
+            owner = -1
+            # The claimant writes its rank right after creating the file.
+            for _ in range(50):
+                try:
+                    with open(claim_path(entry)) as f:
+                        owner = int(f.read().strip() or -1)
+                except (OSError, ValueError):
+                    owner = -1
+                if owner >= 0:
+                    break
+                time.sleep(0.1)
+            if owner == me:
+                # Never wait on this rank's own claim: compile it here.
+                with replay_only_from({me}):
+                    compile_entry(self, entry)
+                continue
+            allowed = {owner} if owner >= 0 else None
+            # Bounded: an owner compiles a few ranges, not an hour of them; past
+            # this the range is compiled here rather than waited on.
+            claim_wait = float(os.environ.get("VLLM_TPU_PEER_CLAIM_WAIT_S", "600"))
+            with replay_only_from(allowed), wait_for_peer_artifact(
+                min(PEER_WAIT_S, claim_wait) if owner >= 0 else 0.0
+            ):
+                compile_entry(self, entry)
+        logger.info(
+            "Peer replay claims: compiled %d, replayed or rebuilt %d (%s)",
+            own,
+            len(claimed_by_peer),
+            claim_dir,
+        )
+        return True
+
     def compile_all_ranges(self) -> None:
         """Compile all range entries for this piecewise subgraph up front."""
         assert self.graph is not None, (
@@ -541,11 +750,41 @@ def _patch_vllm_compile_all_ranges() -> None:
             wait_for_peer_artifact,
         )
 
+        if os.environ.get("VLLM_TPU_PEER_REPLAY_CLAIMS", "0") in ("1", "true"):
+            # Without claims, fall back to the rotated order, which never waits
+            # on a peer: the static deal below can hang a pipeline leg.
+            if not compile_claimed(self):
+                compile_rotated(self, local_rank)
+            return
+
         ranks = ranks_per_host()
         # Unknown: assume a full host, but do not wait on owners that may not
         # exist; a range nobody saved yet is then compiled here.
         wait_s = PEER_WAIT_S if ranks is not None and local_rank < ranks else 0.0
         ranks = ranks or 8
+        # The owner slot this rank answers to, among `ranks` owners.
+        my_slot = local_rank
+        allowed: set[int] | None = None
+
+        # VLLM_TPU_PEER_REPLAY_GROUPS=1: deal the ranges only among the ranks
+        # that trace this rank's graph (same fingerprint), so every owner's
+        # artifact is one this rank can replay. Without it a DCP4 decode under
+        # TP8 deals half its ranges to the other DCP group's ranks, whose
+        # artifacts it must refuse, and compiles them again.
+        if os.environ.get("VLLM_TPU_PEER_REPLAY_GROUPS", "0") in ("1", "true"):
+            from vllm_torchtpu.compilation.tpu_compiler import replay_peer_group
+
+            peers = replay_peer_group(self.graph)
+            if peers:
+                locals_ = [lr for _, lr in peers]
+                if local_rank in locals_:
+                    ranks = len(peers)
+                    my_slot = locals_.index(local_rank)
+                    allowed = {r for r, _ in peers}
+                    wait_s = PEER_WAIT_S if ranks > 1 else 0.0
+                    logger.info(
+                        "Peer replay group: local ranks %s (%d owners)", locals_, ranks
+                    )
 
         # Biggest first, dealt out in a snake: local rank 0 starts on the
         # biggest range, which takes far longer than the others and so bounds
@@ -558,17 +797,20 @@ def _patch_vllm_compile_all_ranges() -> None:
         for i, range_entry in enumerate(entries):
             turn, slot = divmod(i, ranks)
             owner = slot if turn % 2 == 0 else ranks - 1 - slot
-            if owner == local_rank:
+            if owner == my_slot:
                 mine.append(range_entry)
             else:
                 # In the order the owners finish them: by turn, small first.
                 others.append((turn, range_entry.compile_range.end, range_entry))
 
-        for range_entry in mine:
-            compile_entry(self, range_entry)
-        with wait_for_peer_artifact(wait_s):
-            for _, _, range_entry in sorted(others, key=lambda o: o[:2]):
+        from vllm_torchtpu.compilation.tpu_compiler import replay_only_from
+
+        with replay_only_from(allowed):
+            for range_entry in mine:
                 compile_entry(self, range_entry)
+            with wait_for_peer_artifact(wait_s):
+                for _, _, range_entry in sorted(others, key=lambda o: o[:2]):
+                    compile_entry(self, range_entry)
 
     if envs.TPU_PARALLEL_PRECOMPILE:
         PiecewiseBackend.compile_all_ranges = compile_all_ranges
@@ -713,9 +955,9 @@ def _run_engine_core_with_tpu_patches(*args, **kwargs):
     patch_registry.apply("engine_core")
     from vllm_torchtpu.core.pp_chunk_scheduler import patch_engine_core_for_pp_chunks
     from vllm_torchtpu.core.pp_lazy_step import patch_engine_core_for_lazy_push
-    from vllm_torchtpu.distributed.pp_push import patch_executor_for_pp_wave
+    from vllm_torchtpu.distributed.pp_push import patch_executor_for_pp_handoff
 
-    patch_executor_for_pp_wave(kwargs.get("vllm_config"))
+    patch_executor_for_pp_handoff(kwargs.get("vllm_config"))
     patch_engine_core_for_pp_chunks(kwargs.get("vllm_config"))
     patch_engine_core_for_lazy_push(kwargs.get("vllm_config"))
 
@@ -918,8 +1160,11 @@ def _patch_vllm_hybrid_pcp_block_sizes() -> None:
         # Specs describe physical, rank-local pages. Capacity admission and
         # auto-fit run before the coordinator converts them to logical PCP
         # pages, so account for context sharding here as well as for DCP.
+        # Qwen4Exp's specs are already logical (see resolve below).
+        from vllm_torchtpu.models.vllm.qwen4_exp.offload import is_qwen4_exp
+
         parallel = vllm_config.parallel_config
-        cp_size = max(
+        cp_size = 1 if is_qwen4_exp(vllm_config) else max(
             parallel.prefill_context_parallel_size,
             parallel.decode_context_parallel_size,
         )
@@ -1003,24 +1248,42 @@ def _patch_vllm_hybrid_pcp_block_sizes() -> None:
         if not _is_attention_mamba_hybrid(groups):
             return original_resolve(kv_cache_config, vllm_config)
 
-        group_block_sizes = [
-            _effective_block_size(group.kv_cache_spec, pcp) for group in groups
-        ]
+        from vllm_torchtpu.models.vllm.qwen4_exp.offload import is_qwen4_exp
+
+        if is_qwen4_exp(vllm_config):
+            # Qwen4Exp's specs already state logical blocks under PCP: its
+            # main KV entries cover PCP pages (pool_layout, like main-KV
+            # DCP), and everything else is replicated per rank, not split.
+            group_block_sizes = [group.kv_cache_spec.block_size for group in groups]
+        else:
+            group_block_sizes = [
+                _effective_block_size(group.kv_cache_spec, pcp) for group in groups
+            ]
         scheduler_block_size = math.lcm(*group_block_sizes)
+        # Hash only over prefix-cacheable groups, as upstream's resolver does
+        # (Qwen4Exp's 4-token raw ring is not one); other models keep every
+        # group.
+        hashing_sizes = group_block_sizes
+        if is_qwen4_exp(vllm_config):
+            hashing_sizes = [
+                size
+                for group, size in zip(groups, group_block_sizes)
+                if getattr(group.kv_cache_spec, "prefix_cacheable", True)
+            ] or group_block_sizes
 
         connector_enabled = vllm_config.kv_transfer_config is not None
         if not (cache_config.enable_prefix_caching or connector_enabled):
             hash_block_size = scheduler_block_size
         elif cache_config.prefix_match_unit is None:
-            hash_block_size = math.gcd(*group_block_sizes)
+            hash_block_size = math.gcd(*hashing_sizes)
         else:
             hash_block_size = cache_config.prefix_match_unit
-            if any(bs % hash_block_size != 0 for bs in group_block_sizes):
+            if any(bs % hash_block_size != 0 for bs in hashing_sizes):
                 raise ValueError(
                     f"Invalid prefix_match_unit={hash_block_size}; all logical "
                     "PCP KV cache group block sizes must be divisible by "
                     "prefix_match_unit. Got "
-                    f"block sizes={group_block_sizes}."
+                    f"block sizes={hashing_sizes}."
                 )
 
         logger.info(
@@ -2062,6 +2325,39 @@ def _patch_vllm_block_pool_lifo_free() -> None:
     logger.info("Applied LIFO free-block patch (pre-vllm#48017 order) to BlockPool")
 
 
+def _patch_vllm_kv_cache_group_size() -> None:
+    """Size uniform-page KV cache groups by TPU_KV_CACHE_GROUP_SIZE_RULE.
+
+    Replaces kv_cache_utils._get_kv_cache_groups_uniform_page_size with the
+    same bucketing and strided split, sizing groups by kv_cache_group_size.
+    """
+    import vllm.v1.core.kv_cache_utils as kcu
+
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.kv_group_size import kv_cache_group_size, kv_cache_layer_buckets
+
+    if getattr(kcu, "_tpu_group_size_patch", False):
+        return
+    rule = getattr(envs, "TPU_KV_CACHE_GROUP_SIZE_RULE", "gcd")
+
+    def _get_kv_cache_groups_uniform_page_size(kv_cache_spec):
+        # Same bucketing as upstream, plus the q38_kv_bucket boundary (kv_cache_layer_buckets).
+        layer_buckets = kv_cache_layer_buckets(kv_cache_spec)
+        group_size = kv_cache_group_size([len(b) for b in layer_buckets], rule)
+        grouped_layers = []
+        for layers in layer_buckets:
+            # Strided split (layers[i::num_groups]) as upstream, so a pipeline
+            # stage's layers spread over the groups instead of padding them.
+            num_groups = kcu.cdiv(len(layers), group_size)
+            for i in range(num_groups):
+                grouped_layers.append(layers[i::num_groups])
+        return kcu.create_kv_cache_group_specs(kv_cache_spec, grouped_layers)
+
+    kcu._get_kv_cache_groups_uniform_page_size = _get_kv_cache_groups_uniform_page_size
+    kcu._tpu_group_size_patch = True
+    logger.info("Applied TPU patch: KV cache group size rule %s", rule)
+
+
 def _patch_vllm_same_step_prefix_hits() -> None:
     """Keep prefix-cache hits off blocks the current step has not written.
 
@@ -2247,3 +2543,52 @@ def _patch_vllm_vocab_parallel_embedding() -> None:
         "Applied TPU patch: register shard index bounds as buffers in "
         "VocabParallelEmbedding"
     )
+
+
+
+def _patch_vllm_backend_retry_clean() -> None:
+    """Roll back VllmBackend.inductor_config mutations if compilation fails before completion.
+
+    VllmBackend.__call__ calls configure_post_pass() (which inserts
+    'pre_grad_custom_pass' and '_cache_config_ignore_prefix' into
+    self.inductor_config) before PiecewiseCompileInterpreter runs, and only sets
+    self._called = True at the very end. When a first compile raises (e.g.
+    spec-decode warmup retry with VLLM_DISABLE_COMPILE_CACHE=1 where DirectExec
+    falls back to prog(*args, **kwargs)), a subsequent retry enters
+    VllmBackend.__call__ on the same instance and trips
+    'assert pre_grad_pass_key not in self.inductor_config'.
+    """
+    import functools
+
+    from vllm.compilation.backends import VllmBackend
+
+    original_call = VllmBackend.__call__
+    if getattr(original_call, "_tpu_backend_retry_clean_patch", False):
+        return
+
+    _SENTINEL = object()
+
+    @functools.wraps(original_call)
+    def patched_call(self, *args, **kwargs):
+        if getattr(self, "_called", False):
+            return original_call(self, *args, **kwargs)
+        cfg = self.inductor_config
+        prev_pre = cfg.get("pre_grad_custom_pass", _SENTINEL)
+        prev_ign = cfg.get("_cache_config_ignore_prefix", _SENTINEL)
+        try:
+            return original_call(self, *args, **kwargs)
+        except BaseException:
+            if not getattr(self, "_called", False):
+                if prev_pre is _SENTINEL:
+                    cfg.pop("pre_grad_custom_pass", None)
+                else:
+                    cfg["pre_grad_custom_pass"] = prev_pre
+                if prev_ign is _SENTINEL:
+                    cfg.pop("_cache_config_ignore_prefix", None)
+                else:
+                    cfg["_cache_config_ignore_prefix"] = prev_ign
+            raise
+
+    patched_call._tpu_backend_retry_clean_patch = True
+    VllmBackend.__call__ = patched_call
+    logger.info("Applied TPU patch: VllmBackend retry-clean inductor_config rollback.")

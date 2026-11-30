@@ -26,10 +26,12 @@ chain. With the flag off nothing here is constructed.
 from __future__ import annotations
 
 import operator
+import types
 from typing import Any
 
 import torch
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
@@ -97,9 +99,13 @@ class _Entry:
         "marks",
         "flat",
         "take_idx",
+        "held_versions",
     )
 
     def call(self, args: tuple) -> Any:
+        for x, hv in self.held_versions:
+            if getattr(x, "_version", 0) != hv:
+                return None
         for i, v in self.ints:
             if args[i] != v:
                 return None
@@ -214,6 +220,8 @@ class _Interceptor:
         self.int_idx: tuple[int, ...] = ()
         # DirectExec snapshot building: (key, args) of the calls seen while set.
         self.capture: list | None = None
+        self.last_result: Any = None
+        self._bid_name: str = "" 
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self.orig, name)
@@ -232,18 +240,37 @@ class _Interceptor:
         if key is None or not all(type(args[i]) is int for i in self.int_idx):
             self.owner.stats["fallback"] += 1
             return self.orig(*args)
+        owner_cap = self.owner._active_capture
+        cap_idx = None
         if self.capture is not None:
             self.capture.append((key, args))
+        if owner_cap is not None:
+            cap_idx = len(owner_cap)
+            owner_cap.append([self, key, args, None])
         entry = self.entries.get(key)
         if entry is None:
-            return self._record(key, args)
-        if type(entry) is _Entry:
+            out = self._record(key, args)
+            if self.capture is not None:
+                self.last_result = out
+            if cap_idx is not None:
+                owner_cap[cap_idx][3] = out
+            return out
+        if type(entry) in (_Entry, _MultiEntry):
             out = entry.call(args)
             if out is not None:
                 self.owner.stats["direct"] += 1
+                if self.capture is not None:
+                    self.last_result = out
+                if cap_idx is not None:
+                    owner_cap[cap_idx][3] = out
                 return out
         self.owner.stats["fallback"] += 1
-        return self.orig(*args)
+        out = self.orig(*args)
+        if self.capture is not None:
+            self.last_result = out
+        if cap_idx is not None:
+            owner_cap[cap_idx][3] = out
+        return out
 
     def _layout(self, args: tuple) -> None:
         self.k0 = next(
@@ -268,6 +295,14 @@ class _Interceptor:
                 len(entry.copies),
                 len(entry.out_items),
             )
+        elif type(entry) is _MultiEntry:
+            logger.info(
+                "direct exec %s: recorded multi-leaf bucket %s (%d leaves, %d operands)",
+                self.owner.name,
+                key[2:],
+                len(entry.steps),
+                len(args),
+            )
         else:
             stats["unsupported"] += 1
             logger.warning(
@@ -279,10 +314,16 @@ class _Interceptor:
         return result
 
     @staticmethod
-    def _build(args, leaf_calls, copies, versions, result, bad) -> Any:
+    def _build(args, leaf_calls, copies, versions, result, bad, *, allow_held: bool = False) -> Any:
         if bad:
             return _Unsupported(", ".join(sorted(set(bad))))
         if len(leaf_calls) != 1:
+            if len(leaf_calls) > 1 and (
+                envs.VLLM_TPU_DIRECT_EXEC_SNAPSHOT or getattr(envs, "VLLM_TPU_DIRECT_EXEC_AOT_FIX", False)
+            ):
+                return _MultiEntry.build(
+                    args, leaf_calls, copies, versions, result, bad, allow_held=allow_held
+                )
             return _Unsupported(f"{len(leaf_calls)} executable calls, need 1")
         exe, a, k, outs = leaf_calls[0]
         runner = getattr(exe, "_fast_runner", None)
@@ -305,10 +346,17 @@ class _Interceptor:
                 out_pos.setdefault(id(x), i)
         take_idx = []
         consts = []
+        held_versions = []
         for p, x in enumerate(operands):
             if isinstance(x, torch.Tensor):
+                if _is_unsafe_storage_view(x):
+                    return _Unsupported(f"runner operand {p} is a storage view")
                 i = arg_pos.get(id(x))
                 if i is None:
+                    if allow_held:
+                        consts.append((p, x))
+                        held_versions.append((x, getattr(x, "_version", 0)))
+                        continue
                     return _Unsupported(f"runner operand {p} is not a call argument")
                 take_idx.append(i)
             elif type(x) in _CONSTANT_TYPES:
@@ -384,7 +432,211 @@ class _Interceptor:
         e.marks = marks
         e.flat = not boxed and not consts and len(take_idx) > 1
         e.take_idx = tuple(take_idx)
+        e.held_versions = tuple(held_versions)
         return e
+
+
+
+class _MultiEntry:
+    """One bucket's multi-leaf record (when a compiled subgraph runs >1 leaf executables)."""
+
+    __slots__ = (
+        "steps",
+        "ints",
+        "dups",
+        "out_kind",
+        "out_items",
+        "marks",
+        "held_versions",
+    )
+
+    @staticmethod
+    def _rebuild_multi(spec: tuple, step_outs: list, args: Any) -> Any:
+        typ, sub = spec
+        items = []
+        for kind, idx in sub:
+            if kind == 0:
+                s_i, o_i = idx
+                items.append(step_outs[s_i][o_i])
+            elif kind == 1:
+                items.append(args[idx])
+            elif kind == 2:
+                items.append(idx)
+            else:
+                items.append(_MultiEntry._rebuild_multi(idx, step_outs, args))
+        return typ(items)
+
+    @staticmethod
+    def build(args, leaf_calls, copies, versions, result, bad, *, allow_held: bool = False) -> Any:
+        if bad:
+            return _Unsupported(", ".join(sorted(set(bad))))
+        arg_pos: dict[int, int] = {}
+        dups = []
+        for i, x in enumerate(args):
+            if isinstance(x, torch.Tensor):
+                j = arg_pos.setdefault(id(x), i)
+                if j != i:
+                    dups.append((i, j))
+
+        prior_outs: dict[int, tuple[int, int]] = {}
+        held_versions = []
+        fed_args: set[int] = set()
+        copied_args: set[int] = set()
+        steps = []
+
+        copies_by_step: dict[int, list[tuple[Any, Any]]] = {}
+        for dst, src, extra, n_leaf in copies:
+            if extra or n_leaf < 1 or n_leaf > len(leaf_calls):
+                return _Unsupported("copy_ outside valid leaf step epilogue")
+            copies_by_step.setdefault(n_leaf - 1, []).append((dst, src))
+
+        for s_idx, (exe, a, k, outs) in enumerate(leaf_calls):
+            runner = getattr(exe, "_fast_runner", None)
+            if runner is None or k.get("output_shapes"):
+                return _Unsupported(f"step {s_idx} executable has no fast runner")
+            if not isinstance(outs, (list, tuple)):
+                return _Unsupported(f"step {s_idx} runner returned {type(outs).__name__}")
+            boxed = len(a) == 1 and type(a[0]) is list
+            operands = a[0] if boxed else a
+            op_specs = []
+            for p, x in enumerate(operands):
+                if isinstance(x, torch.Tensor):
+                    if id(x) in prior_outs:
+                        op_specs.append(("o", *prior_outs[id(x)]))
+                    elif id(x) in arg_pos:
+                        if _is_unsafe_storage_view(x):
+                            return _Unsupported(f"step {s_idx} operand {p} is a storage view")
+                        ai = arg_pos[id(x)]
+                        op_specs.append(("a", ai))
+                        fed_args.add(ai)
+                    elif allow_held:
+                        op_specs.append(("h", x))
+                        held_versions.append((x, getattr(x, "_version", 0)))
+                    else:
+                        return _Unsupported(
+                            f"step {s_idx} operand {p} is neither an argument nor prior output"
+                        )
+                elif type(x) in _CONSTANT_TYPES:
+                    op_specs.append(("v", x))
+                else:
+                    return _Unsupported(f"step {s_idx} operand {p} is a {type(x).__name__}")
+
+            for oi, t in enumerate(outs):
+                if isinstance(t, torch.Tensor):
+                    prior_outs[id(t)] = (s_idx, oi)
+
+            step_copies = []
+            for dst, src in copies_by_step.get(s_idx, ()):
+                ai = arg_pos.get(id(dst))
+                src_ref = prior_outs.get(id(src)) if isinstance(src, torch.Tensor) else None
+                if ai is None or src_ref is None:
+                    return _Unsupported("multi-leaf copy_ source/dest unresolvable")
+                step_copies.append((ai, src_ref))
+                copied_args.add(ai)
+
+            steps.append((runner, boxed, tuple(op_specs), tuple(step_copies)))
+
+        for i, v in versions.items():
+            if args[i]._version != v and i not in copied_args and i not in fed_args:
+                return _Unsupported(f"argument {i} changed in place outside runners")
+
+        if isinstance(result, torch.Tensor):
+            out_kind, items = None, [result]
+        elif type(result) in (tuple, list):
+            out_kind, items = type(result), list(result)
+        else:
+            return _Unsupported(f"result is a {type(result).__name__}")
+
+        marks = []
+
+        def resolve_out(x, pos, top):
+            if isinstance(x, torch.Tensor):
+                if id(x) in prior_outs:
+                    it = (0, prior_outs[id(x)])
+                elif id(x) in arg_pos:
+                    it = (1, arg_pos[id(x)])
+                else:
+                    return f"output {pos} is neither a runner output nor an argument"
+                extra_attrs = set(x.__dict__) - {_MARK_ATTR}
+                if extra_attrs:
+                    return f"output {pos} carries {sorted(extra_attrs)}"
+                if _MARK_ATTR in x.__dict__:
+                    if not top:
+                        return f"output {pos} is a nested marked tensor"
+                    marks.append((pos, frozenset(getattr(x, _MARK_ATTR))))
+                return it
+            if type(x) in _CONSTANT_TYPES:
+                return (2, x)
+            if type(x) in (tuple, list):
+                sub = []
+                for j, y in enumerate(x):
+                    r = resolve_out(y, f"{pos}.{j}", False)
+                    if type(r) is str:
+                        return r
+                    sub.append(r)
+                return (3, (type(x), tuple(sub)))
+            return f"output {pos} is a {type(x).__name__}"
+
+        out_items = []
+        for pos, x in enumerate(items):
+            r = resolve_out(x, pos, True)
+            if type(r) is str:
+                return _Unsupported(r)
+            out_items.append(r)
+
+        e = _MultiEntry()
+        e.steps = tuple(steps)
+        e.ints = tuple((i, x) for i, x in enumerate(args) if type(x) in (int, bool, float))
+        e.dups = tuple(dups)
+        e.out_kind = out_kind
+        e.out_items = tuple(out_items)
+        e.marks = tuple(marks)
+        e.held_versions = tuple(held_versions)
+        return e
+
+    def call(self, args: tuple) -> Any:
+        for x, hv in self.held_versions:
+            if getattr(x, "_version", 0) != hv:
+                return None
+        for i, v in self.ints:
+            if args[i] != v:
+                return None
+        for i, j in self.dups:
+            if args[i] is not args[j]:
+                return None
+        step_outs: list[Any] = []
+        for runner, boxed, op_specs, step_copies in self.steps:
+            ops = [
+                step_outs[spec[1]][spec[2]]
+                if spec[0] == "o"
+                else (args[spec[1]] if spec[0] == "a" else spec[1])
+                for spec in op_specs
+            ]
+            outs = runner((ops,)) if boxed else runner(tuple(ops))
+            step_outs.append(outs)
+            for ai, (s_src, o_src) in step_copies:
+                args[ai].copy_(step_outs[s_src][o_src])
+        items = []
+        for kind, idx in self.out_items:
+            if kind == 0:
+                items.append(step_outs[idx[0]][idx[1]])
+            elif kind == 1:
+                items.append(args[idx])
+            elif kind == 2:
+                items.append(idx)
+            else:
+                items.append(_MultiEntry._rebuild_multi(idx, step_outs, args))
+        for pos, dims in self.marks:
+            t = items[pos]
+            if hasattr(t, _MARK_ATTR):
+                getattr(t, _MARK_ATTR).update(dims)
+            else:
+                setattr(t, _MARK_ATTR, set(dims))
+        if self.out_kind is tuple:
+            return tuple(items)
+        if self.out_kind is list:
+            return items
+        return items[0]
 
 
 class DirectExec:
@@ -412,25 +664,123 @@ class DirectExec:
             "snapshot": 0,
             "snapshot_miss": 0,
         }
+        self.fallback_reasons: dict[str, int] = {}
+        self._logged_fallbacks: set[str] = set()
         self._fn_obj: Any = None
         self._fn: Any = None
         self._bid = ""
         self._skip_decorator = False
         self._interceptor: _Interceptor | None = None
+        self._extra_interceptors: list[tuple[str, _Interceptor]] = []
+        self._active_capture: list | None = None
         self._snaps: dict[tuple, Any] = {}
         self._snap_seen: dict[tuple, Any] = {}
         self._tree: _ModuleTree | None = None
+        _DIRECT_EXECS[id(self)] = self
+
+    def _note_fallback(self, reason: str, fn_obj: Any = None) -> None:
+        self.stats["module"] += 1
+        self.fallback_reasons[reason] = self.fallback_reasons.get(reason, 0) + 1
+        if getattr(envs, "VLLM_TPU_DIRECT_EXEC_AOT_FIX", False) and (
+            self.stats["module"] >= 2 and reason not in self._logged_fallbacks
+        ):
+            self._logged_fallbacks.add(reason)
+            prog = self.program
+            logger.warning(
+                "direct exec %s: module fallback (%s) [aot_fn=%s, bytecode=%s, "
+                "guard_check=%s, do_not_compile=%s, module_calls=%d]",
+                self.name,
+                reason,
+                prog.__dict__.get("aot_compiled_fn") is not None,
+                prog.__dict__.get("_compiled_bytecode") is not None,
+                getattr(fn_obj, "_guard_check_enabled", None),
+                getattr(prog, "do_not_compile", None),
+                self.stats["module"],
+            )
+
+    def _resolve_bytecode_target(self, prog: Any, bc: Any) -> tuple[Any, str] | None:
+        """VLLM_TPU_DIRECT_EXEC_AOT_FIX: resolve bytecode-hook target when
+        `aot_compiled_fn` is absent (`VLLM_USE_AOT_COMPILE=0` / `VLLM_DISABLE_COMPILE_CACHE=1`)."""
+        orig_fn = getattr(type(prog), "forward", None)
+        if orig_fn is None:
+            orig_fn = getattr(prog, "forward", None)
+        g = getattr(orig_fn, "__globals__", None)
+        if g is None or bc is None:
+            return None
+        cands = [
+            n
+            for n in getattr(bc, "co_names", ())
+            if n.startswith("__compiled_fn_") and callable(g.get(n))
+        ]
+        if not cands:
+            return None
+        if len(cands) > 1 and not envs.VLLM_TPU_DIRECT_EXEC_SNAPSHOT:
+            return None
+        bid = cands[0] if len(cands) == 1 else tuple(cands)
+        raw_closure = getattr(orig_fn, "__closure__", None)
+        n_free = len(getattr(bc, "co_freevars", ()) or ())
+        closure = (
+            raw_closure
+            if (n_free > 0 and raw_closure is not None and len(raw_closure) == n_free)
+            else None
+        )
+        fn = types.FunctionType(
+            bc,
+            g,
+            getattr(orig_fn, "__name__", "forward"),
+            getattr(orig_fn, "__defaults__", None),
+            closure,
+        )
+        kwdefs = getattr(orig_fn, "__kwdefaults__", None)
+        if kwdefs:
+            fn.__kwdefaults__ = kwdefs
+        return fn, bid
+
+    def _install_bytecode(self, prog: Any, bc: Any, fn: Any, bid: Any) -> None:
+        self._fn_obj = bc
+        self._fn = fn
+        self._snaps, self._snap_seen, self._tree = {}, {}, None
+        g = fn.__globals__
+        bids = (bid,) if isinstance(bid, str) else tuple(bid)
+        self._bid = bids[0]
+        self._extra_interceptors = []
+        for idx, b_name in enumerate(bids):
+            orig = g[b_name]
+            if isinstance(orig, _Interceptor):
+                orig = orig.orig
+            ic = g[b_name] = _Interceptor(orig, self)
+            ic._bid_name = b_name
+            if idx == 0:
+                self._interceptor = ic
+            else:
+                self._extra_interceptors.append((b_name, ic))
+        cc = self.program.vllm_config.compilation_config
+        mode = getattr(cc, "cudagraph_mode", None)
+        partition = bool(
+            mode is not None
+            and mode.has_piecewise_cudagraphs()
+            and getattr(cc, "use_inductor_graph_partition", False)
+        )
+        self._skip_decorator = not partition
+        logger.info(
+            "direct exec %s: installed on bytecode global %s (decorator %s)",
+            self.name,
+            bid,
+            "skipped" if self._skip_decorator else "kept",
+        )
 
     def _install(self, fn_obj: Any) -> None:
         self._fn_obj = fn_obj
         self._fn = fn_obj.fn
         self._snaps, self._snap_seen, self._tree = {}, {}, None
+        self._extra_interceptors = []
         g = fn_obj.fn.__globals__
         bid = self._bid = fn_obj._artifacts.backend_id
         orig = g[bid]
         if isinstance(orig, _Interceptor):
             orig = orig.orig
         self._interceptor = g[bid] = _Interceptor(orig, self)
+        self._interceptor._bid_name = bid
         cc = self.program.vllm_config.compilation_config
         mode = getattr(cc, "cudagraph_mode", None)
         # The decorator enters maybe_use_cudagraph_partition_wrapper around the
@@ -441,6 +791,20 @@ class DirectExec:
             and getattr(cc, "use_inductor_graph_partition", False)
         )
         self._skip_decorator = not partition
+        if (
+            getattr(envs, "VLLM_TPU_DIRECT_EXEC_AOT_FIX", False)
+            and getattr(fn_obj, "_guard_check_enabled", False)
+            and not getattr(
+                getattr(cc, "dynamic_shapes_config", None), "evaluate_guards", True
+            )
+            and hasattr(fn_obj, "disable_guard_check")
+        ):
+            fn_obj.disable_guard_check()
+            logger.info(
+                "direct exec %s: VLLM_TPU_DIRECT_EXEC_AOT_FIX disabled AOT guard check on %s",
+                self.name,
+                bid,
+            )
         logger.info(
             "direct exec %s: installed on %s (decorator %s)",
             self.name,
@@ -450,30 +814,80 @@ class DirectExec:
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         prog = self.program
-        fn_obj = prog.__dict__.get("aot_compiled_fn")
-        if fn_obj is None or prog.do_not_compile:
-            self.stats["module"] += 1
+        if getattr(prog, "do_not_compile", False):
+            self._note_fallback("do_not_compile")
             return prog(*args, **kwargs)
-        if fn_obj is not self._fn_obj:
+        fn_obj = prog.__dict__.get("aot_compiled_fn")
+        is_bytecode = False
+        if fn_obj is None:
+            if getattr(envs, "VLLM_TPU_DIRECT_EXEC_AOT_FIX", False):
+                bc = prog.__dict__.get("_compiled_bytecode")
+                if bc is not None:
+                    if bc is not self._fn_obj:
+                        resolved = self._resolve_bytecode_target(prog, bc)
+                        if resolved is None:
+                            self._note_fallback("no_bytecode_backend_id")
+                            return prog(*args, **kwargs)
+                        fn, bid = resolved
+                        self._install_bytecode(prog, bc, fn, bid)
+                    is_bytecode = True
+                else:
+                    self._note_fallback("no_aot_or_bytecode")
+                    return prog(*args, **kwargs)
+            else:
+                self._note_fallback("no_aot_compiled_fn")
+                return prog(*args, **kwargs)
+        elif fn_obj is not self._fn_obj:
             self._install(fn_obj)
-        elif self._fn.__globals__.get(self._bid) is not self._interceptor:
-            # The backend was re-bound: put the interceptor back, and drop its
-            # records unless the backend is the one they were made through.
-            g, ic = self._fn.__globals__, self._interceptor
-            cur = g[self._bid]
-            if isinstance(cur, _Interceptor):  # another DirectExec's
-                cur = cur.orig
-            if cur is not ic.orig:
-                ic.orig, ic.entries, ic.k0 = cur, {}, None
-                self._snaps, self._snap_seen = {}, {}
-            g[self._bid] = ic
-        if (
-            not self._skip_decorator
-            or fn_obj._guard_check_enabled
-            or torch.compiler.is_compiling()
-            or _skip_compiled()
-        ):
-            self.stats["module"] += 1
+        g_ns = self._fn.__globals__
+        for b_name, ic_obj in ((self._bid, self._interceptor), *self._extra_interceptors):
+            if ic_obj is not None and g_ns.get(b_name) is not ic_obj:
+                cur = g_ns[b_name]
+                if isinstance(cur, _Interceptor):  # another DirectExec's
+                    cur = cur.orig
+                if cur is not ic_obj.orig:
+                    ic_obj.orig, ic_obj.entries, ic_obj.k0 = cur, {}, None
+                    self._snaps, self._snap_seen = {}, {}
+                g_ns[b_name] = ic_obj
+        if not self._skip_decorator:
+            self._note_fallback("partition_decorator", fn_obj)
+            return prog(*args, **kwargs)
+        if not is_bytecode and getattr(fn_obj, "_guard_check_enabled", False):
+            if (
+                getattr(envs, "VLLM_TPU_DIRECT_EXEC_AOT_FIX", False)
+                and not getattr(
+                    getattr(
+                        getattr(prog, "vllm_config", None),
+                        "compilation_config",
+                        None,
+                    ),
+                    "evaluate_guards",
+                    False,
+                )
+                and not getattr(
+                    getattr(
+                        getattr(
+                            getattr(prog, "vllm_config", None),
+                            "compilation_config",
+                            None,
+                        ),
+                        "dynamic_shapes_config",
+                        None,
+                    ),
+                    "evaluate_guards",
+                    True,
+                )
+                and hasattr(fn_obj, "disable_guard_check")
+            ):
+                fn_obj.disable_guard_check()
+            else:
+                self._note_fallback("guard_check_enabled", fn_obj)
+                return prog(*args, **kwargs)
+        if torch.compiler.is_compiling():
+            self._note_fallback("is_compiling", fn_obj)
+            return prog(*args, **kwargs)
+        if _skip_compiled():
+            self._note_fallback("skip_compiled", fn_obj)
             return prog(*args, **kwargs)
         if self.snapshot:
             return self._snapshot_call(prog, args, kwargs)
@@ -485,7 +899,7 @@ class DirectExec:
             snap = self._snaps.get(sig)
         except TypeError:
             return self._fn(prog, *args, **kwargs)
-        if type(snap) is _Snapshot:
+        if type(snap) in (_Snapshot, _MultiSnapshot):
             out = snap.call(flat)
             if out is not None:
                 self.stats["snapshot"] += 1
@@ -498,7 +912,10 @@ class DirectExec:
         ic = self._interceptor
         assert ic is not None
         cap: list = []
+        owner_cap: list = []
         ic.capture = cap
+        ic.last_result = None
+        self._active_capture = owner_cap
         # One walk of the module tree per install, redone when any of its dicts
         # changed since (the walk would be stale).
         tree = self._tree
@@ -509,16 +926,55 @@ class DirectExec:
             out = self._fn(prog, *args, **kwargs)
         finally:
             ic.capture = None
-        self._observe(sig, flat, cap, tree, before)
+            last_res = ic.last_result
+            ic.last_result = None
+            self._active_capture = None
+        self._observe(sig, flat, cap, tree, before, out, last_res, owner_cap)
         return out
 
-    def _observe(self, sig, flat, cap, tree, before) -> None:
+    def _observe(self, sig, flat, cap, tree, before, out=None, last_res=None, owner_cap=None) -> None:
         """Two calls of one call signature, seen through the interceptor, make
         a snapshot when every runner operand resolves the same way in both."""
         ic = self._interceptor
-        if len(cap) != 1:
-            return self._snap_unsupported(sig, f"{len(cap)} backend calls")
-        key, bc_args = cap[0]
+        ocap = owner_cap if owner_cap else (
+            [(ic, k, ba, last_res) for (k, ba) in cap] if cap else []
+        )
+        if not ocap:
+            return self._snap_unsupported(sig, "0 backend calls")
+        single_fast = (
+            len(ocap) == 1
+            and ocap[0][0] is ic
+            and type(ic.entries.get(ocap[0][1])) is _Entry
+        )
+        if not single_fast:
+            if not envs.VLLM_TPU_DIRECT_EXEC_SNAPSHOT:
+                if len(ocap) != 1:
+                    return self._snap_unsupported(sig, f"{len(ocap)} backend calls")
+                return self._snap_unsupported(sig, "the bucket has no direct record")
+            if tree.versions() != before:
+                return self._snap_unsupported(sig, "the call changed module state")
+            built = _MultiSnapshot.build(ocap, flat, tree, sig, out)
+            if type(built) is _Unsupported:
+                return self._snap_unsupported(sig, built.reason)
+            prev = self._snap_seen.get(sig)
+            if prev is None:
+                self._snap_seen[sig] = built
+                return None
+            del self._snap_seen[sig]
+            if prev.identity() != built.identity():
+                return self._snap_unsupported(sig, "a held operand changed between calls")
+            self._snaps[sig] = built
+            logger.info(
+                "direct exec %s: multi-snapshot (%d backend calls, %d leaf steps; "
+                "%d guarded dicts, %d guarded list slots)",
+                self.name,
+                len(ocap),
+                len(built.leaf_steps),
+                len(built.dicts),
+                len(built.elems),
+            )
+            return None
+        key, bc_args = ocap[0][1], ocap[0][2]
         entry = ic.entries.get(key)
         if type(entry) is not _Entry:
             return self._snap_unsupported(sig, "the bucket has no direct record")
@@ -527,6 +983,22 @@ class DirectExec:
         built = _Snapshot.build(entry, bc_args, flat, tree, sig)
         if type(built) is _Unsupported:
             return self._snap_unsupported(sig, built.reason)
+        if out is not last_res:
+            if (
+                isinstance(last_res, (tuple, list))
+                and len(last_res) == 1
+                and out is last_res[0]
+            ):
+                built.out_kind = None
+            elif (
+                isinstance(out, (tuple, list))
+                and type(out) is type(last_res)
+                and len(out) == len(last_res)
+                and all(a is b for a, b in zip(out, last_res))
+            ):
+                pass
+            else:
+                return self._snap_unsupported(sig, "outer function reshaped backend output")
         prev = self._snap_seen.get(sig)
         if prev is None:
             self._snap_seen[sig] = built
@@ -537,12 +1009,14 @@ class DirectExec:
         self._snaps[sig] = built
         logger.info(
             "direct exec %s: snapshot for bucket %s (%d runner operands: %d from "
-            "the call, %d held; %d guarded dicts, %d guarded list slots)",
+            "the call, %d from attn_metadata, %d held; %d guarded dicts, "
+            "%d guarded list slots)",
             self.name,
             key[2:],
             len(built.template),
             len(built.dyn),
-            len(built.template) - len(built.dyn) - len(entry.consts),
+            len(built.md_dyn),
+            len(built.template) - len(built.dyn) - len(built.md_dyn) - len(entry.consts),
             len(built.dicts),
             len(built.elems),
         )
@@ -576,6 +1050,20 @@ def _skip_compiled() -> bool:
 
 # --------------------------------------------------------------------------
 # Call signatures shared by the snapshot and by DirectCall.
+
+
+def _is_unsafe_storage_view(t: Any) -> bool:
+    """Return True if *t* aliases a non-zero offset or smaller slice of a base tensor."""
+    so_fn = getattr(t, "storage_offset", None)
+    if callable(so_fn) and so_fn() != 0:
+        return True
+    base = getattr(t, "_base", None)
+    if base is not None:
+        numel_fn = getattr(t, "numel", None)
+        b_numel_fn = getattr(base, "numel", None)
+        if callable(numel_fn) and callable(b_numel_fn) and int(numel_fn()) < int(b_numel_fn()):
+            return True
+    return False
 
 _TENSOR = object()
 
@@ -725,12 +1213,108 @@ class _ModuleTree:
         return list(dicts.values()), elems
 
 
+def _get_attn_metadata() -> Any:
+    """Current forward context's `attn_metadata`, or None when unavailable."""
+    global _FC
+    if _FC is None:
+        from vllm import forward_context
+
+        _FC = forward_context
+    if not _FC.is_forward_context_available():
+        return None
+    return _FC.get_forward_context().attn_metadata
+
+
+def _iter_obj_attrs(obj: Any):
+    """Yield `(attr, val)` for dict and slotted attributes of `obj`."""
+    d = getattr(obj, "__dict__", None)
+    if isinstance(d, dict):
+        yield from d.items()
+    for cls in type(obj).__mro__:
+        slots = cls.__dict__.get("__slots__")
+        if not slots:
+            continue
+        if isinstance(slots, str):
+            slots = (slots,)
+        for s in slots:
+            if s == "__dict__":
+                continue
+            try:
+                yield s, getattr(obj, s)
+            except AttributeError:
+                pass
+
+
+def _index_attn_metadata(md: Any) -> dict[int, list[tuple]]:
+    """Map `id(tensor) -> [spec, ...]` over `get_forward_context().attn_metadata`.
+
+    Deduplicates repeated layer entries pointing to the same metadata object
+    and records all distinct metadata specs sharing a tensor so `_Snapshot.call`
+    verifies cross-group alias stability.
+    """
+    out: dict[int, list[tuple]] = {}
+    if md is None:
+        return out
+    if isinstance(md, dict):
+        seen_meta: set[int] = set()
+        for layer_name, meta in md.items():
+            if isinstance(meta, torch.Tensor):
+                out.setdefault(id(meta), []).append(("md", layer_name, None, None))
+                continue
+            if meta is None or id(meta) in seen_meta:
+                continue
+            seen_meta.add(id(meta))
+            for attr, val in _iter_obj_attrs(meta):
+                if isinstance(val, torch.Tensor):
+                    out.setdefault(id(val), []).append(("ma", layer_name, attr, None))
+                elif isinstance(val, (list, tuple)):
+                    for k, elem in enumerate(val):
+                        if isinstance(elem, torch.Tensor):
+                            out.setdefault(id(elem), []).append(
+                                ("mi", layer_name, attr, k)
+                            )
+    else:
+        for attr, val in _iter_obj_attrs(md):
+            if isinstance(val, torch.Tensor):
+                out.setdefault(id(val), []).append(("sa", attr, None, None))
+            elif isinstance(val, (list, tuple)):
+                for k, elem in enumerate(val):
+                    if isinstance(elem, torch.Tensor):
+                        out.setdefault(id(elem), []).append(("si", attr, k, None))
+    return out
+
+
+def _read_md_spec(md: Any, spec: tuple) -> Any:
+    """Read one tensor from `md` according to `spec`, or None on lookup miss."""
+    kind, k1, k2, k3 = spec
+    if kind == "md":
+        return md.get(k1) if isinstance(md, dict) else None
+    if kind == "ma":
+        if not isinstance(md, dict):
+            return None
+        meta = md.get(k1)
+        return None if meta is None else getattr(meta, k2, None)
+    if kind == "mi":
+        if not isinstance(md, dict):
+            return None
+        meta = md.get(k1)
+        seq = None if meta is None else getattr(meta, k2, None)
+        return seq[k3] if isinstance(seq, (list, tuple)) and k3 < len(seq) else None
+    if kind == "sa":
+        return getattr(md, k1, None)
+    if kind == "si":
+        seq = getattr(md, k1, None)
+        return seq[k2] if isinstance(seq, (list, tuple)) and k2 < len(seq) else None
+    return None
+
+
 class _Snapshot:
     """One call signature's runner operands without the bytecode: a template
     of the operands with the held tensors and constants in place, the slots
-    filled from the call's own tensors, and the guards proving the held ones
-    are still what the bytecode would read (dict version tags along every path
-    from the module, identity of list slots)."""
+    filled from the call's own tensors and `attn_metadata`, and the guards
+    proving the held ones are still what the bytecode would read (dict version
+    tags along every path from the module, identity of list slots, and
+    shape/dtype/stride/device checks on `attn_metadata` tensors)."""
 
     __slots__ = (
         "runner",
@@ -738,6 +1322,10 @@ class _Snapshot:
         "flat",
         "template",
         "dyn",
+        "md_specs",
+        "md_aliases",
+        "md_dyn",
+        "md_dups",
         "dicts",
         "versions",
         "elems",
@@ -756,6 +1344,10 @@ class _Snapshot:
         call_pos: dict[int, int] = {}
         for j, t in enumerate(flat):
             call_pos.setdefault(id(t), j)
+        attn_pos = _index_attn_metadata(_get_attn_metadata())
+        md_spec_idx: dict[tuple, int] = {}
+        md_specs: list[tuple[tuple, tuple]] = []
+        md_aliases: list[tuple[int, tuple]] = []
         dicts: dict[int, dict] = {}
         elems: list = []
         held_ids = []
@@ -765,6 +1357,19 @@ class _Snapshot:
             j = call_pos.get(id(x))
             if j is not None:
                 return ("c", j)
+            specs = attn_pos.get(id(x))
+            if specs and isinstance(x, torch.Tensor):
+                spec = specs[0]
+                meta = (tuple(x.shape), x.dtype, tuple(x.stride()), x.device)
+                key = (spec, meta)
+                idx = md_spec_idx.get(key)
+                if idx is None:
+                    idx = len(md_specs)
+                    md_spec_idx[key] = idx
+                    md_specs.append((spec, meta))
+                    for extra in specs[1:]:
+                        md_aliases.append((idx, extra))
+                return ("m", idx)
             g = tree.guards_for(x)
             if g is None:
                 return None
@@ -774,16 +1379,11 @@ class _Snapshot:
             held_ids.append(id(x))
             return ("h", x)
 
-        # Integer operands of the bytecode must be fixed by the signature: the
-        # dynamic dims are sizes of the call's tensors, which the signature holds.
-        sizes = {d for t in flat for d in t.shape}
-        for i, v in entry.ints:
-            if type(v) is not int or v not in sizes:
-                return _Unsupported(f"bytecode integer operand {i}={v} not a call size")
         n_ops = entry.n_in + len(entry.consts)
         const_at = dict(entry.consts)
         template: list = [None] * n_ops
         dyn = []
+        md_dyn = []
         it = iter(entry.take_idx)
         for p in range(n_ops):
             if p in const_at:
@@ -795,15 +1395,32 @@ class _Snapshot:
                 x = bc_args[i]
                 return _Unsupported(
                     f"operand {i} ({tuple(x.shape)} {x.dtype}) is neither a call "
-                    "argument nor held by the module tree"
+                    "argument, attn_metadata tensor, nor held by the module tree"
                 )
             if r[0] == "c":
                 dyn.append((p, r[1]))
+            elif r[0] == "m":
+                md_dyn.append((p, r[1]))
             else:
                 template[p] = r[1]
+        # Integer operands of the bytecode must be fixed by the signature or by
+        # shape-guarded attn_metadata tensors.
+        sizes = {d for t in flat for d in t.shape}
+        for _, meta in md_specs:
+            sizes.update(meta[0])
+        for i, v in entry.ints:
+            if type(v) is not int or v not in sizes:
+                return _Unsupported(f"bytecode integer operand {i}={v} not a call size")
+        md_dups = []
         for i, j in entry.dups:
             if bc_args[i] is not bc_args[j]:
                 return _Unsupported("duplicate operands differ")
+            ri = resolve(i)
+            rj = resolve(j)
+            if ri is None or rj is None:
+                return _Unsupported(f"duplicate operand ({i}, {j}) is not resolvable")
+            if ri != rj and (ri[0] == "m" or rj[0] == "m"):
+                md_dups.append((ri, rj))
         copies = []
         for ai, oi in entry.copies:
             r = resolve(ai)
@@ -827,6 +1444,10 @@ class _Snapshot:
         sn.flat = not entry.boxed and not entry.consts
         sn.template = template
         sn.dyn = dyn
+        sn.md_specs = tuple(md_specs)
+        sn.md_aliases = tuple(md_aliases)
+        sn.md_dyn = tuple(md_dyn)
+        sn.md_dups = tuple(md_dups)
         sn.dicts = list(dicts.values())
         sn.versions = tuple(dict_version(d) for d in sn.dicts)
         sn.elems = elems
@@ -839,7 +1460,14 @@ class _Snapshot:
         return sn
 
     def identity(self) -> tuple:
-        return (self.held_ids, tuple(self.dyn), len(self.template))
+        return (
+            self.held_ids,
+            tuple(self.dyn),
+            self.md_specs,
+            self.md_aliases,
+            self.md_dyn,
+            len(self.template),
+        )
 
     def call(self, flat: list) -> Any:
         from torch._C._dynamo.guards import dict_version
@@ -851,9 +1479,35 @@ class _Snapshot:
                 return None
         if len({id(t) for t in flat}) != self.n_unique:
             return None
+        md_vals: list[Any] = []
+        if self.md_specs:
+            md = _get_attn_metadata()
+            if md is None:
+                return None
+            for spec, (exp_shape, exp_dtype, exp_stride, exp_device) in self.md_specs:
+                t = _read_md_spec(md, spec)
+                if (
+                    not isinstance(t, torch.Tensor)
+                    or tuple(t.shape) != exp_shape
+                    or t.dtype != exp_dtype
+                    or tuple(t.stride()) != exp_stride
+                    or t.device != exp_device
+                ):
+                    return None
+                md_vals.append(t)
+            for m_i, extra_spec in self.md_aliases:
+                if _read_md_spec(md, extra_spec) is not md_vals[m_i]:
+                    return None
+            for (ka, va), (kb, vb) in self.md_dups:
+                ta = flat[va] if ka == "c" else (md_vals[va] if ka == "m" else va)
+                tb = flat[vb] if kb == "c" else (md_vals[vb] if kb == "m" else vb)
+                if ta is not tb:
+                    return None
         ops = self.template.copy()
         for p, j in self.dyn:
             ops[p] = flat[j]
+        for p, m_i in self.md_dyn:
+            ops[p] = md_vals[m_i]
         if self.flat:
             outs = self.runner(tuple(ops))
         elif self.boxed:
@@ -861,16 +1515,374 @@ class _Snapshot:
         else:
             outs = self.runner(tuple(ops))
         for (kind, src), oi in self.copies:
-            (flat[src] if kind == "c" else src).copy_(outs[oi])
+            dst = flat[src] if kind == "c" else (md_vals[src] if kind == "m" else src)
+            dst.copy_(outs[oi])
         items = []
         for kind, idx in self.out_items:
             if kind == 0:
                 items.append(outs[idx])
             elif kind == 1:
                 k, src = idx
-                items.append(flat[src] if k == "c" else src)
+                items.append(
+                    flat[src] if k == "c" else (md_vals[src] if k == "m" else src)
+                )
             else:
                 items.append(idx)
+        for pos, dims in self.marks:
+            t = items[pos]
+            if hasattr(t, _MARK_ATTR):
+                getattr(t, _MARK_ATTR).update(dims)
+            else:
+                setattr(t, _MARK_ATTR, set(dims))
+        if self.out_kind is tuple:
+            return tuple(items)
+        if self.out_kind is list:
+            return items
+        return items[0]
+
+
+
+
+class _MultiSnapshot:
+    """Multi-leaf / multi-backend snapshot bypassing Dynamo bytecode when
+    `VLLM_TPU_DIRECT_EXEC_SNAPSHOT=1` sees >1 leaf executables or graph-broken
+    `__compiled_fn_*` calls across one module invocation."""
+
+    __slots__ = (
+        "leaf_steps",
+        "md_specs",
+        "md_aliases",
+        "md_dups",
+        "dicts",
+        "versions",
+        "elems",
+        "n_unique",
+        "out_kind",
+        "out_items",
+        "marks",
+        "held_ids",
+        "step_sigs",
+    )
+
+    @staticmethod
+    def build(ocap: list, flat: list, tree: _ModuleTree, sig, out: Any) -> Any:
+        from torch._C._dynamo.guards import dict_version
+
+        call_pos: dict[int, int] = {}
+        for j, t in enumerate(flat):
+            call_pos.setdefault(id(t), j)
+        attn_pos = _index_attn_metadata(_get_attn_metadata())
+        md_spec_idx: dict[tuple, int] = {}
+        md_specs: list[tuple[tuple, tuple]] = []
+        md_aliases: list[tuple[int, tuple]] = []
+        dicts: dict[int, dict] = {}
+        elems: list = []
+        held_ids: list[int] = []
+        md_dups = []
+        prior_call_outs: dict[int, tuple[int, int]] = {}
+        # Global sequential leaf steps built across all backend calls in ocap:
+        # each leaf step = (runner, boxed, op_specs, leaf_copies)
+        leaf_steps: list[tuple] = []
+        step_sigs: list[tuple] = []
+
+        def resolve_val(x):
+            if id(x) in prior_call_outs:
+                s_i, o_i = prior_call_outs[id(x)]
+                return ("o", s_i, o_i)
+            j = call_pos.get(id(x))
+            if j is not None:
+                return ("c", j)
+            specs = attn_pos.get(id(x))
+            if specs and isinstance(x, torch.Tensor):
+                spec = specs[0]
+                meta = (tuple(x.shape), x.dtype, tuple(x.stride()), x.device)
+                key = (spec, meta)
+                idx = md_spec_idx.get(key)
+                if idx is None:
+                    idx = len(md_specs)
+                    md_spec_idx[key] = idx
+                    md_specs.append((spec, meta))
+                    for extra in specs[1:]:
+                        md_aliases.append((idx, extra))
+                return ("m", idx)
+            g = tree.guards_for(x)
+            if g is None:
+                return None
+            for d in g[0]:
+                dicts[id(d)] = d
+            elems.extend(g[1])
+            held_ids.append(id(x))
+            return ("h", x)
+
+        last_entry_out_items = None
+        last_entry_out_kind = None
+        last_entry_marks: tuple = ()
+        last_call_res = None
+
+        for ic_obj, key, bc_args, cap_res in ocap:
+            entry = ic_obj.entries.get(key)
+            if type(entry) not in (_Entry, _MultiEntry):
+                return _Unsupported("a backend call has no direct record")
+
+            # Resolve each bc_arg referenced by this entry into a global spec:
+            resolved_bc: dict[int, Any] = {}
+
+            def res_arg(ai: int):
+                if ai not in resolved_bc:
+                    r = resolve_val(bc_args[ai])
+                    resolved_bc[ai] = r
+                return resolved_bc[ai]
+
+            for i, j in entry.dups:
+                if bc_args[i] is not bc_args[j]:
+                    return _Unsupported("duplicate operands differ")
+                ri, rj = res_arg(i), res_arg(j)
+                if ri is None or rj is None:
+                    return _Unsupported(f"duplicate operand ({i}, {j}) is not resolvable")
+                if ri != rj and (ri[0] == "m" or rj[0] == "m"):
+                    md_dups.append((ri, rj))
+
+            base_step = len(leaf_steps)
+
+            if type(entry) is _Entry:
+                n_ops = entry.n_in + len(entry.consts)
+                const_at = dict(entry.consts)
+                op_specs: list[Any] = [None] * n_ops
+                it = iter(entry.take_idx)
+                for p in range(n_ops):
+                    if p in const_at:
+                        op_specs[p] = ("v", const_at[p])
+                    else:
+                        r = res_arg(next(it))
+                        if r is None:
+                            return _Unsupported(f"operand {p} is not resolvable")
+                        op_specs[p] = r
+                leaf_copies = []
+                for ai, oi in entry.copies:
+                    r = res_arg(ai)
+                    if r is None:
+                        return _Unsupported(f"mutated operand {ai} is not resolvable")
+                    leaf_copies.append((r, (base_step, oi)))
+                leaf_steps.append(
+                    (entry.runner, entry.boxed, tuple(op_specs), tuple(leaf_copies))
+                )
+                step_sigs.append(tuple(op_specs))
+
+                def map_out(it_spec):
+                    k, idx = it_spec
+                    if k == 0:
+                        return (0, (base_step, idx))
+                    if k == 1:
+                        r = res_arg(idx)
+                        return None if r is None else (1, r)
+                    if k == 2:
+                        return (2, idx)
+                    typ, sub = idx
+                    mapped = []
+                    for sub_it in sub:
+                        mr = map_out(sub_it)
+                        if mr is None:
+                            return None
+                        mapped.append(mr)
+                    return (3, (typ, tuple(mapped)))
+
+            else:
+                for local_s, (runner, boxed, op_specs_l, step_copies_l) in enumerate(entry.steps):
+                    op_specs_g = []
+                    for sp in op_specs_l:
+                        if sp[0] == "o":
+                            op_specs_g.append(("o", base_step + sp[1], sp[2]))
+                        elif sp[0] == "a":
+                            r = res_arg(sp[1])
+                            if r is None:
+                                return _Unsupported(f"step {local_s} operand {sp[1]} unresolvable")
+                            op_specs_g.append(r)
+                        elif sp[0] == "h":
+                            g_res = tree.guards_for(sp[1])
+                            if g_res is None:
+                                return _Unsupported("held weight not guarded on module tree")
+                            for d in g_res[0]:
+                                dicts[id(d)] = d
+                            elems.extend(g_res[1])
+                            held_ids.append(id(sp[1]))
+                            op_specs_g.append(("h", sp[1]))
+                        else:
+                            op_specs_g.append(sp)
+                    leaf_copies = []
+                    for ai, (s_src, o_src) in step_copies_l:
+                        r = res_arg(ai)
+                        if r is None:
+                            return _Unsupported(f"mutated operand {ai} unresolvable")
+                        leaf_copies.append((r, (base_step + s_src, o_src)))
+                    leaf_steps.append(
+                        (runner, boxed, tuple(op_specs_g), tuple(leaf_copies))
+                    )
+                    step_sigs.append(tuple(op_specs_g))
+
+                def map_out(it_spec):
+                    k, idx = it_spec
+                    if k == 0:
+                        return (0, (base_step + idx[0], idx[1]))
+                    if k == 1:
+                        r = res_arg(idx)
+                        return None if r is None else (1, r)
+                    if k == 2:
+                        return (2, idx)
+                    typ, sub = idx
+                    mapped = []
+                    for sub_it in sub:
+                        mr = map_out(sub_it)
+                        if mr is None:
+                            return None
+                        mapped.append(mr)
+                    return (3, (typ, tuple(mapped)))
+
+            mapped_outs = []
+            for it_spec in entry.out_items:
+                mr = map_out(it_spec)
+                if mr is None:
+                    return _Unsupported("returned backend operand is not resolvable")
+                mapped_outs.append(mr)
+
+            # Register returned tensors of this backend call so downstream backend calls can reference them.
+            if entry.out_kind is None and isinstance(cap_res, torch.Tensor):
+                if mapped_outs[0][0] == 0:
+                    prior_call_outs[id(cap_res)] = mapped_outs[0][1]
+            elif isinstance(cap_res, (tuple, list)) and len(cap_res) == len(mapped_outs):
+                for t_out, mr in zip(cap_res, mapped_outs):
+                    if isinstance(t_out, torch.Tensor) and mr[0] == 0:
+                        prior_call_outs[id(t_out)] = mr[1]
+
+            last_entry_out_items = tuple(mapped_outs)
+            last_entry_out_kind = entry.out_kind
+            last_entry_marks = tuple(entry.marks)
+            last_call_res = cap_res
+
+        assert last_entry_out_items is not None
+        out_kind = last_entry_out_kind
+        out_items = last_entry_out_items
+        if out is not last_call_res:
+            if (
+                isinstance(last_call_res, (tuple, list))
+                and len(last_call_res) == 1
+                and out is last_call_res[0]
+            ):
+                out_kind = None
+            elif (
+                isinstance(out, (tuple, list))
+                and type(out) is type(last_call_res)
+                and len(out) == len(last_call_res)
+                and all(a is b for a, b in zip(out, last_call_res))
+            ):
+                pass
+            else:
+                return _Unsupported("outer function reshaped backend output")
+
+        sn = _MultiSnapshot()
+        sn.leaf_steps = tuple(leaf_steps)
+        sn.md_specs = tuple(md_specs)
+        sn.md_aliases = tuple(md_aliases)
+        sn.md_dups = tuple(md_dups)
+        sn.dicts = list(dicts.values())
+        sn.versions = tuple(dict_version(d) for d in sn.dicts)
+        sn.elems = elems
+        sn.n_unique = len({id(t) for t in flat})
+        sn.out_kind = out_kind
+        sn.out_items = out_items
+        sn.marks = last_entry_marks
+        sn.held_ids = tuple(held_ids)
+        sn.step_sigs = tuple(step_sigs)
+        return sn
+
+    def identity(self) -> tuple:
+        return (
+            self.held_ids,
+            self.md_specs,
+            self.md_aliases,
+            tuple(
+                tuple((sp[0], sp[1]) if sp[0] != "h" else ("h", id(sp[1])) for sp in ss)
+                for ss in self.step_sigs
+            ),
+        )
+
+    @staticmethod
+    def _rebuild_out(spec: tuple, step_outs: list, flat: list, md_vals: list) -> Any:
+        typ, sub = spec
+        items = []
+        for kind, idx in sub:
+            if kind == 0:
+                items.append(step_outs[idx[0]][idx[1]])
+            elif kind == 1:
+                k, src = idx
+                items.append(flat[src] if k == "c" else (md_vals[src] if k == "m" else src))
+            elif kind == 2:
+                items.append(idx)
+            else:
+                items.append(_MultiSnapshot._rebuild_out(idx, step_outs, flat, md_vals))
+        return typ(items)
+
+    def call(self, flat: list) -> Any:
+        from torch._C._dynamo.guards import dict_version
+
+        if tuple(map(dict_version, self.dicts)) != self.versions:
+            return None
+        for lst, j, t in self.elems:
+            if len(lst) <= j or lst[j] is not t:
+                return None
+        if len({id(t) for t in flat}) != self.n_unique:
+            return None
+        md_vals: list[Any] = []
+        if self.md_specs:
+            md = _get_attn_metadata()
+            if md is None:
+                return None
+            for spec, (exp_shape, exp_dtype, exp_stride, exp_device) in self.md_specs:
+                t = _read_md_spec(md, spec)
+                if (
+                    not isinstance(t, torch.Tensor)
+                    or tuple(t.shape) != exp_shape
+                    or t.dtype != exp_dtype
+                    or tuple(t.stride()) != exp_stride
+                    or t.device != exp_device
+                ):
+                    return None
+                md_vals.append(t)
+            for m_i, extra_spec in self.md_aliases:
+                if _read_md_spec(md, extra_spec) is not md_vals[m_i]:
+                    return None
+            for (ka, va), (kb, vb) in self.md_dups:
+                ta = flat[va] if ka == "c" else (md_vals[va] if ka == "m" else va)
+                tb = flat[vb] if kb == "c" else (md_vals[vb] if kb == "m" else vb)
+                if ta is not tb:
+                    return None
+        step_outs: list[Any] = []
+        for runner, boxed, op_specs, leaf_copies in self.leaf_steps:
+            ops = [
+                step_outs[sp[1]][sp[2]]
+                if sp[0] == "o"
+                else (
+                    flat[sp[1]]
+                    if sp[0] == "c"
+                    else (md_vals[sp[1]] if sp[0] == "m" else sp[1])
+                )
+                for sp in op_specs
+            ]
+            outs = runner((ops,)) if boxed else runner(tuple(ops))
+            step_outs.append(outs)
+            for (dk, d_src), (s_src, o_src) in leaf_copies:
+                dst = flat[d_src] if dk == "c" else (md_vals[d_src] if dk == "m" else d_src)
+                dst.copy_(step_outs[s_src][o_src])
+        items = []
+        for kind, idx in self.out_items:
+            if kind == 0:
+                items.append(step_outs[idx[0]][idx[1]])
+            elif kind == 1:
+                k, src = idx
+                items.append(flat[src] if k == "c" else (md_vals[src] if k == "m" else src))
+            elif kind == 2:
+                items.append(idx)
+            else:
+                items.append(_MultiSnapshot._rebuild_out(idx, step_outs, flat, md_vals))
         for pos, dims in self.marks:
             t = items[pos]
             if hasattr(t, _MARK_ATTR):
@@ -919,10 +1931,13 @@ class DirectCall:
     changes while serving.
     """
 
-    def __init__(self, fn: Any, name: str, unmark: bool = True) -> None:
+    def __init__(
+        self, fn: Any, name: str, unmark: bool = True, allow_held: bool = False
+    ) -> None:
         self.fn = fn
         self.name = name
         self.unmark = unmark
+        self.allow_held = allow_held
         self.entries: dict[tuple, Any] = {}
         self.tries: dict[tuple, int] = {}
         self.stats = {"direct": 0, "record": 0, "fallback": 0, "unsupported": 0}
@@ -939,6 +1954,9 @@ class DirectCall:
             uniq = {id(t): t for t in flat}
             n_unique = len(uniq)
             gargs = flat if n_unique == len(flat) else list(uniq.values())
+            if any(_is_unsafe_storage_view(t) for t in gargs):
+                self.stats["fallback"] += 1
+                return self.fn(*args, **kwargs)
             for c in cands:
                 if c.n_unique == n_unique and c.guards.check(*gargs):
                     out = c.entry.call(flat)
@@ -972,8 +1990,10 @@ class DirectCall:
             # This call compiled; record the next one.
             self.tries[sig] = self.tries.get(sig, 0) + 1
             return result
-        entry = _Interceptor._build(flat_r, leaf_calls, copies, versions, result, bad)
-        if type(entry) is not _Entry:
+        entry = _Interceptor._build(
+            flat_r, leaf_calls, copies, versions, result, bad, allow_held=self.allow_held
+        )
+        if type(entry) not in (_Entry, _MultiEntry):
             self.stats["unsupported"] += 1
             self.tries[sig] = _MAX_TRIES
             if cands is None:
@@ -999,25 +2019,48 @@ class DirectCall:
             # A signature recorded before whose guards did not hold this time.
             self.tries[sig] = self.tries.get(sig, 0) + 1
         cands.append(c)
-        logger.info(
-            "direct exec %s: recorded a call shape (%d tensors, %d runner "
-            "operands, %d epilogue copies, %d outputs)",
-            self.name,
-            len(flat),
-            entry.n_in + len(entry.consts),
-            len(entry.copies),
-            len(entry.out_items),
-        )
+        if type(entry) is _Entry:
+            logger.info(
+                "direct exec %s: recorded a call shape (%d tensors, %d runner "
+                "operands, %d epilogue copies, %d outputs)",
+                self.name,
+                len(flat),
+                entry.n_in + len(entry.consts),
+                len(entry.copies),
+                len(entry.out_items),
+            )
+        else:
+            logger.info(
+                "direct exec %s: recorded a multi-leaf call shape (%d tensors, %d leaves, %d outputs)",
+                self.name,
+                len(flat),
+                len(entry.steps),
+                len(entry.out_items),
+            )
         return result
 
 
 _DIRECT_CALLS: dict[int, DirectCall] = {}
+_DIRECT_EXECS: dict[int, DirectExec] = {}
 
 
-def direct_call(fn: Any, name: str) -> DirectCall:
+def direct_call(fn: Any, name: str, *, allow_held: bool = False) -> DirectCall:
     """The process's one `DirectCall` for `fn` (records are shared by the
     warmup and the serving call sites)."""
     d = _DIRECT_CALLS.get(id(fn))
-    if d is None or d.fn is not fn:
-        d = _DIRECT_CALLS[id(fn)] = DirectCall(fn, name)
+    if d is None or d.fn is not fn or d.allow_held != allow_held:
+        d = _DIRECT_CALLS[id(fn)] = DirectCall(fn, name, allow_held=allow_held)
     return d
+
+
+def direct_exec_telemetry() -> dict[str, dict[str, Any]]:
+    """Snapshot of per-wrapper `DirectExec` and `DirectCall` counters."""
+    out: dict[str, dict[str, Any]] = {}
+    for d in _DIRECT_EXECS.values():
+        out[f"exec:{d.name}:{id(d)}"] = {
+            **d.stats,
+            "fallback_reasons": dict(d.fallback_reasons),
+        }
+    for c in _DIRECT_CALLS.values():
+        out[f"call:{c.name}:{id(c)}"] = dict(c.stats)
+    return out

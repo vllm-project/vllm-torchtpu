@@ -228,6 +228,71 @@ def replicated_token_shard_eligible(
     )
 
 
+def _token_sharded_replicated_graph_allowed(flag: str) -> bool:
+    """The guards shared by every route into ``Qwen4ExpBackboneRP``."""
+    if envs.VLLM_TPU_QSA_COMPRESSED_DCP:
+        return False
+    from vllm_torchtpu.models.vllm.qwen4_exp.hyperconnection import (
+        sparse_core_all_gather_offload,
+    )
+
+    if sparse_core_all_gather_offload():
+        logger.warning_once(
+            "%s is ignored while the SparseCore all-gather offload is on (its "
+            "selection all-gather halts a SparseCore).",
+            flag,
+        )
+        return False
+    return True
+
+
+def replicated_token_shard_enabled() -> bool:
+    """VLLM_TPU_QSA_PREFILL_REPLICATED_TOKEN_SHARD, unless it cannot run here."""
+    if not envs.VLLM_TPU_QSA_PREFILL_REPLICATED_TOKEN_SHARD:
+        return False
+    return _token_sharded_replicated_graph_allowed(
+        "VLLM_TPU_QSA_PREFILL_REPLICATED_TOKEN_SHARD"
+    )
+
+
+def decode_req_shard_enabled() -> bool:
+    """VLLM_TPU_QSA_DECODE_INDEXER_REQ_SHARD, unless it cannot run here."""
+    if not envs.VLLM_TPU_QSA_DECODE_INDEXER_REQ_SHARD:
+        return False
+    return _token_sharded_replicated_graph_allowed("VLLM_TPU_QSA_DECODE_INDEXER_REQ_SHARD")
+
+
+def decode_req_shard_eligible(
+    num_tokens: int, tp_size: int, rows_per_request: int
+) -> bool:
+    """Whether a decode / verify bucket outside the sequence-parallel graph
+    takes ``Qwen4ExpBackboneRP`` for the request-sharded decode indexer
+    (VLLM_TPU_QSA_DECODE_INDEXER_REQ_SHARD)."""
+    if not (tp_size > 1 and decode_req_shard_enabled()):
+        return False
+    per_rank, rest = divmod(num_tokens, tp_size)
+    return (
+        num_tokens >= int(envs.VLLM_TPU_QSA_DECODE_INDEXER_REQ_SHARD_MIN_ROWS)
+        and rest == 0
+        and per_rank % max(rows_per_request, 1) == 0
+    )
+
+
+def replicated_token_shard_eligible(
+    num_tokens: int, tp_size: int, max_num_seqs: int
+) -> bool:
+    """Whether a bucket outside the sequence-parallel graph takes the
+    replicated backbone with the token-sharded QSA indexer
+    (VLLM_TPU_QSA_PREFILL_REPLICATED_TOKEN_SHARD, ``Qwen4ExpBackboneRP``)."""
+    if not (tp_size > 1 and replicated_token_shard_enabled()):
+        return False
+    return (
+        num_tokens >= int(envs.VLLM_TPU_QSA_PREFILL_REPLICATED_TOKEN_SHARD_MIN_TOKENS)
+        and num_tokens % tp_size == 0
+        and num_tokens // tp_size > max_num_seqs
+    )
+
+
 def min_tokens(tp_size: int, rows: int = ROW_ALIGNMENT) -> int:
     """Smallest bucket of the sequence-parallel graph."""
     return max(
@@ -391,6 +456,7 @@ def reduce_scatter_rows(x: torch.Tensor) -> torch.Tensor:
 
 def chunk_rows(x: torch.Tensor) -> torch.Tensor:
     """This rank's contiguous rows of a replicated tensor."""
+
     return sequence_parallel_chunk(x)
 
 
@@ -421,7 +487,45 @@ def reduce(x: torch.Tensor, sequence_parallel: bool) -> torch.Tensor:
         if groups == 1:
             return reduce_scatter_rows(x)
         return torch.cat([reduce_scatter_rows(p) for p in group_rows(x, groups)])
+    # q38 AR-FIX (VLLM_TPU_DECODE_TP_AR, default off): the decode TP8 all-reduce as one Pallas call.
+    from vllm_torchtpu.layers.adapter import tp_ar_decode
+
+    if tp_ar_decode.use_kernel(x):
+        return tp_ar_decode.kernel_all_reduce(x)
     return tensor_model_parallel_all_reduce(x)
+
+
+def pcp_world_size() -> int:
+    """Prefill-context-parallel group size (1 without PCP)."""
+    from vllm_torchtpu.distributed.pcp import get_pcp_world_size
+
+    return get_pcp_world_size()
+
+
+def pcp_shard(x: torch.Tensor) -> torch.Tensor:
+    """This PCP rank's contiguous rows of a step-wide [tokens, ...] tensor.
+
+    Under PCP qwen4_exp runs every step's tokens on every rank of the group;
+    vLLM's MoE runner, with experts split over the group, all-gathers each
+    rank's own rows and reduce-scatters the result back (__init__.py
+    ``_patch_moe_explicit_pcp_collectives``), so the MoE takes this shard.
+    """
+    from vllm_torchtpu.distributed.pcp import get_pcp_rank
+
+    size = pcp_world_size()
+    # Zero rows up to a multiple of the group (buckets need not divide by
+    # it); pcp_gather(...).narrow(0, 0, tokens) drops them again.
+    x = pad_shard(x, size)
+    rows = x.shape[0] // size
+    return x.narrow(0, get_pcp_rank() * rows, rows)
+
+
+def pcp_gather(x: torch.Tensor, num_tokens) -> torch.Tensor:
+    """All PCP ranks' shards back as the step's ``num_tokens`` rows, in token
+    order (the padding :func:`pcp_shard` added dropped)."""
+    from vllm_torchtpu.distributed.pcp import all_gather_equal_tokens
+
+    return all_gather_equal_tokens(x, dim=0).narrow(0, 0, num_tokens)
 
 
 class MicroBatchPlan:
@@ -683,3 +787,4 @@ def gdn_fold_halves(starts, seq_lens, distribution, ckpt_offsets, rows, grid: in
         prefix_rows=prefix,
     )
     return [half_a, half_b]
+

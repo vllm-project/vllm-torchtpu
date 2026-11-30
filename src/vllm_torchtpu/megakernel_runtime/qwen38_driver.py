@@ -2371,9 +2371,9 @@ class Qwen38SegmentDriver:
         # (None = not computed yet). Nothing between here and the call changes its
         # inputs (rows, n_req, the runner's host token counts).
         eligible: bool | None = None
-        if self.whole_program is not None and self.whole_above == "stock":
-            from vllm_torchtpu.runner import l6_mk as _l6_mk
+        from vllm_torchtpu.runner import l6_mk as _l6_mk
 
+        if self.whole_program is not None and self.whole_above == "stock":
             mkc = _l6_mk.mkctx_on(self)
             eligible = (
                 _l6_mk.whole_eligible(self, runner, n_req, rows)
@@ -2504,8 +2504,6 @@ class Qwen38SegmentDriver:
                     if envs.VLLM_TPU_MK_WHOLE_DIRECT_EXEC
                     else self.whole_program
                 )
-                from vllm_torchtpu.runner import l6_mk as _l6_mk
-
                 mkc = _l6_mk.mkctx_on(self)
                 if mkc:
                     _l6_mk.note_whole()

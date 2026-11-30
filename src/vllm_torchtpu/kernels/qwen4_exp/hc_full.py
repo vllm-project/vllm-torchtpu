@@ -109,36 +109,49 @@ def _kernel(
     down_dma.start()
     up_dma.start()
 
-    def wait_norm_output(slot):
+    num_full = tokens // token_tile
+    remainder = tokens % token_tile
+
+    def rows_of(ref, parity, rows):
+        return ref.at[parity] if rows == token_tile else ref.at[parity, pl.ds(0, rows)]
+
+    def wait_norm_output(slot, rows=token_tile):
         """Wait for the slot's last ``norm`` (or gate projection) output copy."""
         out_vm = proj_vm if inject else norm_vm
-        pltpu.make_async_copy(
-            out_vm.at[slot], out_vm.at[slot], norm_sems.at[slot]
-        ).wait()
+        ref = rows_of(out_vm, slot, rows)
+        pltpu.make_async_copy(ref, ref, norm_sems.at[slot]).wait()
 
-    def input_copies(step, slot):
-        rows = pl.ds(step * token_tile, token_tile)
-        copies = [pltpu.make_async_copy(x_hbm.at[rows], x_vm.at[slot], x_sems.at[slot])]
+    def input_copies(step, slot, rows=token_tile):
+        hbm_rows = pl.ds(step * token_tile, rows)
+        copies = [
+            pltpu.make_async_copy(
+                x_hbm.at[hbm_rows], rows_of(x_vm, slot, rows), x_sems.at[slot]
+            )
+        ]
         if combine:
             copies.append(
                 pltpu.make_async_copy(
-                    block_hbm.at[rows], block_vm.at[slot], block_sems.at[slot]
+                    block_hbm.at[hbm_rows],
+                    rows_of(block_vm, slot, rows),
+                    block_sems.at[slot],
                 )
             )
             copies.append(
                 pltpu.make_async_copy(
-                    gates_hbm.at[rows], gates_vm.at[slot], gates_sems.at[slot]
+                    gates_hbm.at[hbm_rows],
+                    rows_of(gates_vm, slot, rows),
+                    gates_sems.at[slot],
                 )
             )
         return copies
 
-    for copy in input_copies(0, 0):
+    for copy in input_copies(0, 0, token_tile if num_full else remainder):
         copy.start()
 
-    def combine_rows(parity):
+    def combine_rows(parity, rows=token_tile):
         """x tile <- bf16(residual + block * gate) per branch (the gated residual)."""
 
-        def rows(index, carry):
+        def _rows(index, carry):
             offset = pl.ds(index * 32, 32)
             block = block_vm[parity, offset, :].astype(jnp.float32)
             gates = gates_vm[parity, offset, :]
@@ -150,53 +163,57 @@ def _kernel(
                 ).astype(jnp.bfloat16)
             return carry
 
-        jax.lax.fori_loop(0, token_tile // 32, rows, jnp.int32(0))
+        jax.lax.fori_loop(0, rows // 32, _rows, jnp.int32(0))
 
-    tiles = tokens // token_tile
     uses_bf16ep = norm_impl.startswith("bf16ep")
 
-    def one_step(step, parity, weight, first=False):
-        # The previous step started this input copy. Wait at its first read.
-        for copy in input_copies(step, parity):
+    def one_step(step, parity, rows=token_tile):
+        for copy in input_copies(step, parity, rows):
             copy.wait()
 
         if combine:
 
             @pl.when(step >= 1)
             def _wait_prior_combined_output():
-                # The next input copy reuses the slot the previous step wrote out.
                 pltpu.make_async_copy(
                     x_vm.at[1 - parity],
                     x_vm.at[1 - parity],
                     combined_sems.at[1 - parity],
                 ).wait()
 
-        @pl.when(step + 1 < tiles)
+        @pl.when(step + 1 < num_full)
         def _start_next_input():
             for copy in input_copies(step + 1, 1 - parity):
                 copy.start()
 
+        if remainder and rows == token_tile:
+
+            @pl.when(step + 1 == num_full)
+            def _start_partial_input():
+                for copy in input_copies(step + 1, 1 - parity, remainder):
+                    copy.start()
+
         if combine:
-            combine_rows(parity)
+            combine_rows(parity, rows)
             pltpu.make_async_copy(
-                x_vm.at[parity],
-                combined_hbm.at[pl.ds(step * token_tile, token_tile)],
+                rows_of(x_vm, parity, rows),
+                combined_hbm.at[pl.ds(step * token_tile, rows)],
                 combined_sems.at[parity],
             ).start()
 
-        if first:
+        @pl.when(step == 0)
+        def _wait_weight():
             weight_dma.wait()
-            if not uses_bf16ep:
-                weight = weight_vm[...].astype(jnp.float32)
 
         @pl.when(step >= 2)
         def _wait_prior_norm_output():
             wait_norm_output(parity)
 
-        step_rows = norm_rows_per_step(norm_impl, token_tile)
+        step_rows = norm_rows_per_step(norm_impl, rows)
 
         def normalize_rows(index, carry):
             offset = index * step_rows
+            weight = None if uses_bf16ep else weight_vm[...].astype(jnp.float32)
             for branch in range(branches):
                 start = branch * hidden
                 xb = x_vm[parity, pl.ds(offset, step_rows), pl.ds(start, hidden)]
@@ -218,16 +235,17 @@ def _kernel(
                 )
             return carry
 
-        jax.lax.fori_loop(0, token_tile // step_rows, normalize_rows, jnp.int32(0))
-        norm = norm_vm[parity]
+        jax.lax.fori_loop(0, rows // step_rows, normalize_rows, jnp.int32(0))
+        norm = norm_vm[parity] if rows == token_tile else norm_vm[parity, pl.ds(0, rows)]
         if not inject:
             pltpu.make_async_copy(
-                norm_vm.at[parity],
-                norm_hbm.at[pl.ds(step * token_tile, token_tile)],
+                rows_of(norm_vm, parity, rows),
+                norm_hbm.at[pl.ds(step * token_tile, rows)],
                 norm_sems.at[parity],
             ).start()
 
-        if first:
+        @pl.when(step == 0)
+        def _wait_down():
             down_dma.wait()
             if inject:
                 inject_dma.wait()
@@ -239,16 +257,20 @@ def _kernel(
             preferred_element_type=jnp.float32,
         ).astype(jnp.bfloat16)
         if inject:
-            proj_vm[parity] = down[:, lowrank:]
+            if rows == token_tile:
+                proj_vm[parity] = down[:, lowrank:]
+            else:
+                proj_vm[parity, pl.ds(0, rows)] = down[:, lowrank:]
             pltpu.make_async_copy(
-                proj_vm.at[parity],
-                norm_hbm.at[pl.ds(step * token_tile, token_tile)],
+                rows_of(proj_vm, parity, rows),
+                norm_hbm.at[pl.ds(step * token_tile, rows)],
                 norm_sems.at[parity],
             ).start()
             down = down[:, :lowrank]
         gate = jax.nn.silu(down.astype(jnp.float32) / branches).astype(jnp.bfloat16)
 
-        if first:
+        @pl.when(step == 0)
+        def _wait_up():
             up_dma.wait()
 
         # Match the BF16 up Linear output before NVIDIA's FP32 sigmoid/mix.
@@ -274,40 +296,41 @@ def _kernel(
                 mixed_vm.at[parity], mixed_vm.at[parity], mixed_sems.at[parity]
             ).wait()
 
-        mixed_vm[parity] = (mixed / branches).astype(jnp.bfloat16)
+        if rows == token_tile:
+            mixed_vm[parity] = (mixed / branches).astype(jnp.bfloat16)
+        else:
+            mixed_vm[parity, pl.ds(0, rows)] = (mixed / branches).astype(jnp.bfloat16)
         pltpu.make_async_copy(
-            mixed_vm.at[parity],
-            mixed_hbm.at[pl.ds(step * token_tile, token_tile)],
+            rows_of(mixed_vm, parity, rows),
+            mixed_hbm.at[pl.ds(step * token_tile, rows)],
             mixed_sems.at[parity],
         ).start()
-        return weight
-
-    # Peel the first pair so weight waits/cast are static first-tile work.
-    # Down/up waits stay at their first reads, overlapping normalization.
-    weight = one_step(0, 0, None, first=True)
-    if tiles > 1:
-        one_step(1, 1, weight)
 
     def step_pair(pair, carry):
-        one_step(2 * pair, 0, weight)
-        one_step(2 * pair + 1, 1, weight)
+        one_step(2 * pair, 0)
+        one_step(2 * pair + 1, 1)
         return carry
 
-    jax.lax.fori_loop(1, tiles // 2, step_pair, jnp.int32(0))
-    if tiles > 1 and tiles % 2:
-        one_step(tiles - 1, 0, weight)
-    # A one-tile call never started parity 1; do not wait its semaphore.
-    for parity in range(min(tiles, 2)):
-        wait_norm_output(parity)
+    jax.lax.fori_loop(0, num_full // 2, step_pair, jnp.int32(0))
+    if num_full % 2:
+        one_step(jnp.int32(num_full - 1), 0)
+    if remainder:
+        one_step(jnp.int32(num_full), num_full % 2, remainder)
+    total_tiles = num_full + (1 if remainder else 0)
+    last_rows = {parity: token_tile for parity in range(2)}
+    if remainder:
+        last_rows[num_full % 2] = remainder
+    for parity in range(min(total_tiles, 2)):
+        wait_norm_output(parity, last_rows[parity])
         pltpu.make_async_copy(
-            mixed_vm.at[parity], mixed_vm.at[parity], mixed_sems.at[parity]
+            rows_of(mixed_vm, parity, last_rows[parity]),
+            rows_of(mixed_vm, parity, last_rows[parity]),
+            mixed_sems.at[parity],
         ).wait()
     if combine:
-        last = (tiles - 1) % 2
-        pltpu.make_async_copy(
-            x_vm.at[last], x_vm.at[last], combined_sems.at[last]
-        ).wait()
-
+        last_parity = (total_tiles - 1) % 2
+        ref = rows_of(x_vm, last_parity, last_rows[last_parity])
+        pltpu.make_async_copy(ref, ref, combined_sems.at[last_parity]).wait()
 
 def _pallas_mix(
     x,
@@ -323,6 +346,8 @@ def _pallas_mix(
     token_tile,
     up_t,
     hardware=None,
+    interpret=False,
+    partial=False,
     norm_impl="vpu",
 ):
     """The full mix over ``x`` (``extra``: (block, gates) to combine into it first).
@@ -341,7 +366,7 @@ def _pallas_mix(
     if (
         tokens == 0
         or lowrank == 0
-        or tokens % token_tile
+        or (tokens % 32 or token_tile % 32 if partial else tokens % token_tile)
         or width != branches * hidden
         or weight.shape != (width,)
         or down.shape != (lowrank, width)
@@ -431,6 +456,7 @@ def _pallas_mix(
         ),
         out_shape=tuple(out_shape),
         compiler_params=pltpu.CompilerParams(vmem_limit_bytes=vmem_bytes),
+        interpret=interpret,
         # Two GEMMs at two FLOPs/MAC; normalization, SiLU and branch mixing.
         # Count each logical rsqrt/sigmoid as one transcendental operation.
         # Weights are read once; input and outputs once per token. These
@@ -462,6 +488,8 @@ def _pallas_mix(
         "up_t",
         "hardware",
         "up_transposed",
+        "interpret",
+        "partial",
         "norm_impl",
     ),
 )
@@ -479,6 +507,8 @@ def _full_mix(
     up_t=False,
     hardware=None,
     up_transposed=False,
+    interpret=False,
+    partial=False,
     norm_impl="vpu",
 ):
     """``up_t``/``up_transposed``: ``up`` is [low rank, width]. ``inject``: the
@@ -496,6 +526,8 @@ def _full_mix(
         token_tile=token_tile,
         up_t=up_t or up_transposed,
         hardware=hardware,
+        interpret=interpret,
+        partial=partial,
         norm_impl=norm_impl,
     )
 
@@ -510,6 +542,8 @@ def _full_mix(
         "up_t",
         "hardware",
         "up_transposed",
+        "interpret",
+        "partial",
         "norm_impl",
     ),
 )
@@ -529,6 +563,8 @@ def _combine_full_mix(
     up_t=False,
     hardware=None,
     up_transposed=False,
+    interpret=False,
+    partial=False,
     norm_impl="vpu",
 ):
     """``_full_mix(gated_residual(residual, block, gates), ...)`` in one kernel.
@@ -549,5 +585,7 @@ def _combine_full_mix(
         token_tile=token_tile,
         up_t=up_t or up_transposed,
         hardware=hardware,
+        interpret=interpret,
+        partial=partial,
         norm_impl=norm_impl,
     )

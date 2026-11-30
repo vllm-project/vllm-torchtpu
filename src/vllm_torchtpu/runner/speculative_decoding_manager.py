@@ -10,7 +10,8 @@ import torch
 from vllm.v1.outputs import DraftTokenIds
 from vllm.v1.spec_decode.ngram_proposer import NgramProposer
 
-from vllm_torchtpu.layers.core.attention_metadata import stage_h2d_upload
+from vllm_torchtpu import envs
+from vllm_torchtpu.runner.h2d_staging import stage_h2d_upload
 from vllm_torchtpu.spec_decode.dflash import DFlashProposer
 from vllm_torchtpu.spec_decode.utils import DraftStepTokens
 
@@ -50,17 +51,42 @@ class SpecDecodeMetadata:
     # scheduling execute_model re-sources the drafts from the device and
     # uploads this only for a chunk with nothing substituted.
     deferred_draft_token_ids_cpu: np.ndarray | None = None
+    # Lazy fallback specification `(runner, draft_pos_idx, padded_logits_length)`
+    # used when VLLM_TPU_PREP_PINGPONG defers host draft extraction until
+    # `upload_deferred_draft_token_ids` is actually called.
+    deferred_draft_token_ids_spec: tuple[TPUModelRunner, np.ndarray, int] | None = None
 
-    def upload_deferred_draft_token_ids(self, runner: TPUModelRunner) -> torch.Tensor:
+    def upload_deferred_draft_token_ids(
+        self, device_or_runner: torch.device | TPUModelRunner
+    ) -> torch.Tensor:
         """Upload the deferred host drafts through `stage_h2d_upload`.
 
         The runner then owns the host array until a staging fence covers the
         copy, independent of how long this metadata object stays alive.
         """
-        assert self.deferred_draft_token_ids_cpu is not None
-        return stage_h2d_upload(
-            runner, torch.from_numpy(self.deferred_draft_token_ids_cpu)
+        runner_arg = (
+            device_or_runner if hasattr(device_or_runner, "device") else None
         )
+        if self.deferred_draft_token_ids_cpu is not None:
+            host = torch.from_numpy(self.deferred_draft_token_ids_cpu)
+            if runner_arg is not None:
+                return stage_h2d_upload(runner_arg, host)
+            return host.to(device_or_runner, non_blocking=True)
+        assert self.deferred_draft_token_ids_spec is not None
+        runner, draft_pos_idx, padded_logits_length = (
+            self.deferred_draft_token_ids_spec
+        )
+        ensure = getattr(runner, "_ensure_input_ids_cpu", None)
+        if ensure is not None:
+            ensure()
+        all_token_ids = runner.input_ids_cpu.numpy()
+        draft_token_ids = all_token_ids[draft_pos_idx]
+        padded_draft_token_ids = np.zeros(padded_logits_length, dtype=np.int32)
+        padded_draft_token_ids[: draft_token_ids.shape[0]] = draft_token_ids
+        host = torch.from_numpy(padded_draft_token_ids)
+        if runner_arg is not None:
+            return stage_h2d_upload(runner_arg, host)
+        return host.to(device_or_runner, non_blocking=True)
 
 
 class SpeculativeDecodingManager:
@@ -85,9 +111,12 @@ class SpeculativeDecodingManager:
         # step at steady state. Only draft_token_ids carries per-step values.
         self._meta_cache_key: tuple | None = None
         self._meta_cache: SpecDecodeMetadata | None = None
-        # (logits_indices, target_logits_indices, padded_logits_length) from
-        # the cached build — needed to re-extract draft_token_ids on a hit.
-        self._meta_cache_np: tuple[np.ndarray, np.ndarray, int] | None = None
+        # (logits_indices, target_logits_indices, padded_logits_length,
+        # draft_pos_idx) from the cached build — needed to re-extract
+        # draft_token_ids on a hit.
+        self._meta_cache_np: (
+            tuple[np.ndarray, np.ndarray, int, np.ndarray] | None
+        ) = None
 
     def take_draft_token_ids(self) -> DraftTokenIds | None:
         if self._staged_draft_copy is not None:
@@ -288,16 +317,40 @@ class SpeculativeDecodingManager:
             cu_num_scheduled_tokens.tobytes(),
             padded_num_reqs,
         )
+        lazy_draft = bool(defer_draft_token_ids and envs.VLLM_TPU_PREP_PINGPONG)
         if cache_key == self._meta_cache_key:
             assert self._meta_cache is not None
             assert self._meta_cache_np is not None
-            logits_indices, target_logits_indices, padded_logits_length = (
-                self._meta_cache_np
-            )
+            (
+                logits_indices,
+                target_logits_indices,
+                padded_logits_length,
+                draft_pos_idx,
+            ) = self._meta_cache_np
+            if lazy_draft:
+                return SpecDecodeMetadata(
+                    draft_token_ids=None,
+                    draft_lengths=self._meta_cache.draft_lengths,
+                    draft_lengths_cpu=self._meta_cache.draft_lengths_cpu,
+                    target_logits_indices=self._meta_cache.target_logits_indices,
+                    bonus_logits_indices=self._meta_cache.bonus_logits_indices,
+                    final_logits_indices=self._meta_cache.final_logits_indices,
+                    segment_ids=self._meta_cache.segment_ids,
+                    group_indices=self._meta_cache.group_indices,
+                    deferred_draft_token_ids_cpu=None,
+                    deferred_draft_token_ids_spec=(
+                        self.runner,
+                        draft_pos_idx,
+                        padded_logits_length,
+                    ),
+                )
             # draft_token_ids depends on this step's input_ids_cpu content —
             # always re-extracted and re-transferred.
+            ensure = getattr(self.runner, "_ensure_input_ids_cpu", None)
+            if ensure is not None:
+                ensure()
             all_token_ids = self.runner.input_ids_cpu.numpy()
-            draft_token_ids = all_token_ids[logits_indices[target_logits_indices + 1]]
+            draft_token_ids = all_token_ids[draft_pos_idx]
             padded_draft_token_ids = np.zeros(padded_logits_length, dtype=np.int32)
             padded_draft_token_ids[: draft_token_ids.shape[0]] = draft_token_ids
             return SpecDecodeMetadata(
@@ -360,9 +413,16 @@ class SpeculativeDecodingManager:
             f"logits_indices length {logits_indices.shape[0]}"
         )
 
-        # Compute the draft token ids for validation.
-        all_token_ids = self.runner.input_ids_cpu.numpy()
-        draft_token_ids = all_token_ids[logits_indices[target_logits_indices + 1]]
+        draft_pos_idx = logits_indices[target_logits_indices + 1]
+        if lazy_draft:
+            draft_token_ids = None
+        else:
+            # Compute the draft token ids for validation.
+            ensure = getattr(self.runner, "_ensure_input_ids_cpu", None)
+            if ensure is not None:
+                ensure()
+            all_token_ids = self.runner.input_ids_cpu.numpy()
+            draft_token_ids = all_token_ids[draft_pos_idx]
 
         # Padding
         from vllm_torchtpu.runner.tpu_runner import _get_padded_token_len
@@ -382,8 +442,10 @@ class SpeculativeDecodingManager:
         padded_num_draft_tokens = np.zeros(padded_num_reqs, dtype=np.int32)
         padded_num_draft_tokens[: num_draft_tokens.shape[0]] = num_draft_tokens
 
-        padded_draft_token_ids = np.zeros(padded_logits_length, dtype=np.int32)
-        padded_draft_token_ids[: draft_token_ids.shape[0]] = draft_token_ids
+        padded_draft_token_ids: np.ndarray | None = None
+        if draft_token_ids is not None:
+            padded_draft_token_ids = np.zeros(padded_logits_length, dtype=np.int32)
+            padded_draft_token_ids[: draft_token_ids.shape[0]] = draft_token_ids
 
         padded_target_logits_indices = np.zeros(padded_logits_length, dtype=np.int32)
         padded_target_logits_indices[: target_logits_indices.shape[0]] = (
@@ -407,12 +469,14 @@ class SpeculativeDecodingManager:
         padded_group_indices = np.zeros(padded_logits_length, dtype=np.int32)
         padded_group_indices[: group_indices.shape[0]] = group_indices
 
+        # CPU -> TPU copy (keep host arrays alive until staging fence retires).
         metadata = SpecDecodeMetadata(
             draft_token_ids=(
                 None
                 if defer_draft_token_ids
                 else stage_h2d_upload(
-                    self.runner, torch.from_numpy(padded_draft_token_ids)
+                    self.runner,
+                    torch.from_numpy(cast(np.ndarray, padded_draft_token_ids)),
                 )
             ),
             draft_lengths=stage_h2d_upload(
@@ -435,7 +499,14 @@ class SpeculativeDecodingManager:
                 self.runner, torch.from_numpy(padded_group_indices)
             ),
             deferred_draft_token_ids_cpu=(
-                padded_draft_token_ids if defer_draft_token_ids else None
+                padded_draft_token_ids
+                if (defer_draft_token_ids and not lazy_draft)
+                else None
+            ),
+            deferred_draft_token_ids_spec=(
+                (self.runner, draft_pos_idx, padded_logits_length)
+                if lazy_draft
+                else None
             ),
         )
         # draft_lengths_cpu aliases the caller's array; copy so a later caller
@@ -447,5 +518,6 @@ class SpeculativeDecodingManager:
             logits_indices,
             target_logits_indices,
             padded_logits_length,
+            draft_pos_idx,
         )
         return metadata

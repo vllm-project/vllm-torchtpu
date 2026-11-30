@@ -30,7 +30,12 @@ def _kernel(residual_ref, block_ref, gates_ref, output_ref, *, branches, hidden)
 
 @functools.cache
 def gated_residual_fn(
-    branches: int, hidden: int, token_tile: int, hardware: HcHardware | None = None
+    branches: int,
+    hidden: int,
+    token_tile: int,
+    hardware: HcHardware | None = None,
+    partial: bool = False,
+    interpret=False,
 ) -> Callable[[jax.Array, jax.Array, jax.Array], jax.Array]:
     """Build a tiled residual merge with BF16 inputs/output and FP32 gates.
 
@@ -48,14 +53,14 @@ def gated_residual_fn(
     """
     if branches <= 0 or hidden <= 0 or hidden % 128:
         raise ValueError("Residual branches must be positive and width 128-aligned")
-    if token_tile <= 0:
+    if token_tile <= 0 or (partial and token_tile % 128):
         raise ValueError("Residual token tile must be positive")
 
     def core(residual: jax.Array, block: jax.Array, gates: jax.Array) -> jax.Array:
         tokens = residual.shape[0]
         if (
             tokens == 0
-            or tokens % token_tile
+            or (tokens % 16 if partial else tokens % token_tile)
             or residual.shape != (tokens, branches * hidden)
             or block.shape != (tokens, hidden)
             or gates.shape != (tokens, branches)
@@ -73,7 +78,7 @@ def gated_residual_fn(
             )
         return pl.pallas_call(
             functools.partial(_kernel, branches=branches, hidden=hidden),
-            grid=(tokens // token_tile,),
+            grid=(pl.cdiv(tokens, token_tile),),
             in_specs=(
                 pl.BlockSpec(
                     (token_tile, branches * hidden),
@@ -107,6 +112,7 @@ def gated_residual_fn(
                 )
                 + residual.size * residual.dtype.itemsize,
             ),
+            interpret=interpret,
             name=f"gated_residual_b{branches}_h{hidden}_m{token_tile}",
         )(residual, block, gates)
 

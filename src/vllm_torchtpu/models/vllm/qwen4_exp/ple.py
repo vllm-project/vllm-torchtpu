@@ -180,17 +180,25 @@ def ngram_ids(
     ``_ple_ngram_ids_kernel``, reading in-step predecessors as static shifts.
     """
     tokens = input_ids.long()
-    # `narrow_context` (VLLM_TPU_MK_IO_LEAN=ple): gather the int32 context, then
-    # widen the gathered tokens (the same values as widening first).
-    context = ngram_context if narrow_context else ngram_context.long()
     num_tokens = tokens.shape[0]
-    context_len = context.shape[-1]
+    context_len = ngram_context.shape[-1]
 
     # Walk predecessors from newest to oldest. Everything behind an EOS reads
     # as EOS, which is how the reference resets the n-gram history.
     eos = torch.full_like(tokens, eos_token_id)
     crossed = torch.zeros_like(tokens, dtype=torch.bool)
     mixed = tokens * multipliers[0]
+    # Keep first FX use of `multipliers` ahead of `ngram_context` on both sides
+    # of `narrow_context` (io_lean("ple")): an eager `ngram_context.long()` above
+    # would lift `ngram_context` before `layer_multipliers` in >= 128 traces
+    # while < 128 traces lift `layer_multipliers` first.
+    context = ngram_context if narrow_context else ngram_context.long()
+    # Keep first FX use of `multipliers` ahead of `ngram_context` on both sides
+    # of `narrow_context` (io_lean("ple") and num_tokens < 128): an eager
+    # `ngram_context.long()` above would lift `ngram_context` before
+    # `layer_multipliers` in >= 128 traces while < 128 traces lift
+    # `layer_multipliers` first.
+    context = ngram_context if narrow_context else ngram_context.long()
     blocks = []
     for shift in range(1, context_len + 1):
         from_step = F.pad(tokens, (shift, 0))[:num_tokens]
@@ -496,8 +504,16 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         ngram_context: torch.Tensor,
         request: torch.Tensor,
         chunk_pos: torch.Tensor,
+        *,
+        unified_decode: bool = False,
     ) -> torch.Tensor:
-        ids = self.compute_ids(input_ids, ngram_context, request, chunk_pos)
+        ids = self.compute_ids(
+            input_ids,
+            ngram_context,
+            request,
+            chunk_pos,
+            unified_decode=unified_decode,
+        )
         return self.ngram_embedding(ids).flatten(-2)
 
     def compute_ids(
@@ -508,6 +524,7 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         chunk_pos: torch.Tensor,
         *,
         lean: bool = False,
+        unified_decode: bool = False,
     ) -> torch.Tensor:
         """Hash rows independently of resident or host table lookup.
 
@@ -520,12 +537,22 @@ class Qwen4ExpNGramEmbedding(nn.Module):
                 f"request; ngram_size={self.ngram_size} needs "
                 f"{self.ngram_size - 1}."
             )
+        from vllm_torchtpu.megakernel_runtime.qwen38_io_lean import io_lean
+
+        use_lean = lean or (
+            io_lean("ple")
+            and (
+                input_ids.shape[0] <= 128
+                if unified_decode
+                else False
+            )
+        )
         consts = getattr(self, "_hash_constants", None)
-        if lean and ngram_context.dtype == torch.int64:
+        if use_lean and ngram_context.dtype == torch.int64:
             # Token ids (EOS included) are below the vocabulary size, < 2**31: the
             # int32 copy is exact and the gathers below read one word per token.
             ngram_context = ngram_context.to(torch.int32)
-        if (envs.VLLM_TPU_MK_PLE_TRIM or lean) and consts is not None:
+        if (envs.VLLM_TPU_MK_PLE_TRIM or use_lean) and consts is not None:
             # Built at trace time: HLO constants rather than int64 operands (nothing to
             # split per step), with the stock path's vectorized per-head remainder.
             multipliers, sizes, offsets = (
@@ -547,7 +574,7 @@ class Qwen4ExpNGramEmbedding(nn.Module):
             offsets,
             eos_token_id=self.eos_token_id,
             heads_per_ngram=self.heads_per_ngram,
-            narrow_context=ngram_context.dtype == torch.int32 and lean,
+            narrow_context=ngram_context.dtype == torch.int32 and use_lean,
         )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
@@ -703,6 +730,8 @@ class Qwen4ExpPLELayer(nn.Module):
         hidden_states: torch.Tensor,
         inputs: PLEInputs,
         conv_windows: torch.Tensor,
+        *,
+        unified_decode: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Returns the term to add to the hc_count * hidden_size residual, and
         each request's new conv window (see dilated_short_conv)."""
@@ -712,9 +741,20 @@ class Qwen4ExpPLELayer(nn.Module):
                 f"PLE got {inputs.input_ids.shape[0]} input ids for "
                 f"{num_tokens} hidden states."
             )
-        request, chunk_pos = token_requests(inputs.query_start_loc, num_tokens)
+        from vllm_torchtpu.megakernel_runtime.qwen38_io_lean import io_lean
+
+        request, chunk_pos = token_requests(
+            inputs.query_start_loc,
+            num_tokens,
+            compare=io_lean("ple")
+            and (num_tokens <= 128 if unified_decode else num_tokens < 128),
+        )
         embeddings = self.ple_embedding(
-            inputs.input_ids, inputs.ngram_context, request, chunk_pos
+            inputs.input_ids,
+            inputs.ngram_context,
+            request,
+            chunk_pos,
+            unified_decode=unified_decode,
         )
         gated_value = self.gated_values(hidden_states, embeddings)
         conv_output, new_windows = dilated_short_conv(

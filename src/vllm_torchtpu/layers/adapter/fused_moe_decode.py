@@ -73,7 +73,11 @@ from vllm_torchtpu.kernels.experimental.fused_moe_decode import (
 )
 from vllm_torchtpu.kernels.experimental.fused_moe_decode.fused_moe_decode_kernel import (
     ROUTED_BLOCK,
+    _hc_lowrank_pad,
     ar2d_applies,
+    hc_combine_jax,
+    hc_combine_mix_jax,
+    hc_epilogue_vmem_bytes,
     routed_tile_rows,
 )
 from vllm_torchtpu.layers.adapter import token_padding
@@ -222,9 +226,13 @@ def _layer(
     routed_scale=1.0,
     fold="off",
     routed_min=0,
+    routed_pipe=False,
+    adaptive_tile32=False,
     ar2d_min=0,
+    ar2d_any16=False,
     exact_width=False,
     padding_mask=False,
+    vmem_fit_ring=False,
 ):
     """Per-rank body of the op: the kernel up to `max_tokens`, GMM MoE above.
     An ungated layer still passes its placeholder shared_gate_weight operand
@@ -259,29 +267,48 @@ def _layer(
         )
     # Trace-time, once per token bucket: the evidence that the kernel serves
     # this shape, and in which mode (the kernel's name carries it too).
+    m = x.shape[0] + (-x.shape[0]) % 16
+    routed_cand = (
+        (
+            (ROUTED_BLOCK, routed_tile_rows(m), "table", True, routed_pipe, adaptive_tile32)
+            if (routed_pipe or adaptive_tile32)
+            else (ROUTED_BLOCK, routed_tile_rows(m))
+        )
+        if fold != "off" and 0 < routed_min <= m
+        else None
+    )
     ib, nb = plan_weight_ring(
-        x.shape[0] + (-x.shape[0]) % 16,
+        m,
         x.shape[1],
         w2.shape[1],
         shared_w2.shape[0],
         w2.shape[0],
         n_ranks,
         w1.dtype,
+        vmem_fit_ring=vmem_fit_ring,
+        routed=routed_cand,
+        ar2d_min_tokens=ar2d_min,
+        ar2d_any16=ar2d_any16,
     )
-    m = x.shape[0] + (-x.shape[0]) % 16
-    routed = (
-        (ROUTED_BLOCK, routed_tile_rows(m))
-        if fold != "off" and ib is None and 0 < routed_min <= m
-        else None
+    routed = routed_cand if ib is None else None
+    ar2d = ar2d_applies(
+        m, x.shape[1], n_ranks, ar2d_min, whole_experts=ib is None, any16=ar2d_any16
     )
-    ar2d = ar2d_applies(m, x.shape[1], n_ranks, ar2d_min, whole_experts=ib is None)
     logger.info(
         "Fused MoE decode kernel traced for %d tokens (%s, ring %d, %s, %s)",
         x.shape[0],
         "whole experts" if ib is None else f"blocked ib={ib}",
         nb,
-        "dense" if routed is None else f"routed block {routed[0]} tile {routed[1]}",
-        "AR2D exchange" if ar2d else "all-to-all exchange",
+        "dense"
+        if routed is None
+        else (
+            f"routed block {routed[0]} tile {routed[1]}"
+            + (" pipe" if routed_pipe else "")
+            + (" tile32" if adaptive_tile32 else "")
+        ),
+        ("AR2D-any16 exchange" if ar2d_any16 and m % 64 else "AR2D exchange")
+        if ar2d
+        else "all-to-all exchange",
     )
     if fold != "off":
         # Operands as stored: per-call reshapes are XLA ops of their own.
@@ -306,8 +333,10 @@ def _layer(
             gate_in_kernel=fold == "kernel",
             routed=routed,
             ar2d_min_tokens=ar2d_min,
+            ar2d_any16=ar2d_any16,
             exact_width=exact_width,
             valid_rows=padding_mask,
+            vmem_fit_ring=vmem_fit_ring,
         )
     assert not padding_mask, "padding_mask needs fold"
     return _kernel_body(
@@ -328,7 +357,9 @@ def _layer(
         expert_start=start,
         routed_scale=routed_scale,
         ar2d_min_tokens=ar2d_min,
+        ar2d_any16=ar2d_any16,
         exact_width=exact_width,
+        vmem_fit_ring=vmem_fit_ring,
     )
 
 
@@ -344,8 +375,12 @@ def _build_op(
 ):
     fold = envs.FUSED_MOE_DECODE_KERNEL_FOLD
     routed_min = envs.FUSED_MOE_DECODE_KERNEL_ROUTED_MIN_TOKENS
+    routed_pipe = envs.FUSED_MOE_DECODE_KERNEL_ROUTED_PIPE
+    adaptive_tile32 = envs.FUSED_MOE_DECODE_KERNEL_ADAPTIVE_TILE32
     ar2d_min = envs.FUSED_MOE_DECODE_KERNEL_AR2D_MIN_TOKENS
+    ar2d_any16 = envs.FUSED_MOE_DECODE_KERNEL_AR2D_ANY16
     exact_width = envs.FUSED_MOE_DECODE_EXACT_WIDTH
+    vmem_fit_ring = envs.FUSED_MOE_DECODE_KERNEL_VMEM_FIT_RING
     key = (
         id(mesh),
         n_ranks,
@@ -356,9 +391,13 @@ def _build_op(
         routed_scale,
         fold,
         routed_min,
+        routed_pipe,
+        adaptive_tile32,
         ar2d_min,
+        ar2d_any16,
         exact_width,
         padding_mask,
+        vmem_fit_ring,
     )
     op = _OPS.get(key)
     if op is not None:
@@ -374,9 +413,13 @@ def _build_op(
         routed_scale=routed_scale,
         fold=fold,
         routed_min=routed_min,
+        routed_pipe=routed_pipe,
+        adaptive_tile32=adaptive_tile32,
         ar2d_min=ar2d_min,
+        ar2d_any16=ar2d_any16,
         exact_width=exact_width,
         padding_mask=padding_mask,
+        vmem_fit_ring=vmem_fit_ring,
     )
 
     # torch_tpu infers static arguments from annotations: every operand is a
@@ -686,8 +729,14 @@ def _check_vmem(max_tokens: int, layer, i_s: int, n_ranks: int) -> None:
     weight_dtype = jnp.dtype(str(layer.w13_weight.dtype).removeprefix("torch."))
     m = max_tokens + (-max_tokens) % 16
     routed_min = envs.FUSED_MOE_DECODE_KERNEL_ROUTED_MIN_TOKENS
+    routed_pipe = envs.FUSED_MOE_DECODE_KERNEL_ROUTED_PIPE
+    adaptive_tile32 = envs.FUSED_MOE_DECODE_KERNEL_ADAPTIVE_TILE32
     routed = (
-        (ROUTED_BLOCK, routed_tile_rows(m))
+        (
+            (ROUTED_BLOCK, routed_tile_rows(m), "table", True, routed_pipe, adaptive_tile32)
+            if (routed_pipe or adaptive_tile32)
+            else (ROUTED_BLOCK, routed_tile_rows(m))
+        )
         if envs.FUSED_MOE_DECODE_KERNEL_FOLD != "off" and 0 < routed_min <= m
         else None
     )
@@ -701,6 +750,8 @@ def _check_vmem(max_tokens: int, layer, i_s: int, n_ranks: int) -> None:
         weight_dtype,
         routed=routed,
         ar2d_min_tokens=envs.FUSED_MOE_DECODE_KERNEL_AR2D_MIN_TOKENS,
+        ar2d_any16=envs.FUSED_MOE_DECODE_KERNEL_AR2D_ANY16,
+        vmem_fit_ring=envs.FUSED_MOE_DECODE_KERNEL_VMEM_FIT_RING,
     )
     have = pltpu.get_tpu_info().vmem_capacity_bytes
     if need > have:
@@ -872,6 +923,8 @@ def arm_fused_moe_decode(
         runner._forward_entry = runner._select_forward()
         object.__setattr__(runner, _RUNNER_ARMED_ATTR, True)
         object.__setattr__(runner, _PADDING_MASK_ATTR, padding_mask)
+        object.__setattr__(runner, "_fmd_routed_scale", routed_scale)
+        object.__setattr__(runner, "_fmd_shared_gated", shared_gated)
         armed += 1
     # Every rank logs: the evidence that all ranks armed the same layers.
     logger.info(
@@ -927,6 +980,617 @@ def fused_moe_decode(
     )
 
 
+
+
+# ---------------------------------------------------------------------------
+# FUSED_MOE_DECODE_FUSE_HC (Wave 8A DD1): fuse post-MoE HC combine / combine_mix
+# into fused_moe_decode's epilogue on Qwen4ExpDecoderLayer.
+
+_HC_OP_ATTR = "_fmd_hc_op"
+_HC_MODE_ATTR = "_fmd_hc_mode"
+_HC_NEXT_INJ_ATTR = "_fmd_hc_next_inject"
+_HC_BRANCHES_ATTR = "_fmd_hc_branches"
+_HC_BUFFERS_CMIX = ("_fmd_hc_w", "_fmd_hc_down", "_fmd_hc_up_t")
+_HC_BUFFERS_CMIX_INJ = ("_fmd_hc_w", "_fmd_hc_down", "_fmd_hc_up_t", "_fmd_hc_injw")
+_HC_OPS: dict[tuple, Any] = {}
+
+
+def fused_moe_decode_hc_mode(decoder_layer: Any) -> str | None:
+    """'combine_mix', 'combine_only', or None when FUSED_MOE_DECODE_FUSE_HC is not armed."""
+    return getattr(decoder_layer, _HC_MODE_ATTR, None)
+
+
+def _layer_hc(
+    rank,
+    x,
+    w1,
+    w2,
+    w1_scale,
+    w2_scale,
+    shared_w1,
+    shared_w1_scale,
+    shared_w2,
+    shared_w2_scale,
+    shared_gate_weight,
+    tw,
+    ti,
+    h_prev,
+    prev_inj,
+    *hc_weights,
+    n_ranks,
+    topk,
+    expert_parallel,
+    max_tokens,
+    shared_gated=True,
+    routed_scale=1.0,
+    fold="kernel",
+    routed_min=0,
+    routed_pipe=False,
+    adaptive_tile32=False,
+    ar2d_min=0,
+    ar2d_any16=False,
+    exact_width=False,
+    padding_mask=False,
+    vmem_fit_ring=False,
+    hc_mode="combine_mix",
+    hc_branches=4,
+    hc_lowrank_pad=384,
+    hc_eps=1e-6,
+    hc_next_inject=True,
+):
+    """Per-rank body of the HC-fused MoE decode op: Pallas kernel up to
+    `max_tokens`, GMM MoE + pure-JAX HC fallback above (same graph signature)."""
+    start = rank[0, 1] if expert_parallel else None
+    if x.shape[0] > max_tokens:
+        if padding_mask:
+            keep = (jnp.arange(x.shape[0]) < rank[0, 2])[:, None]
+            x = jnp.where(keep, x, jnp.zeros_like(x))
+            tw = jnp.where(keep, tw, jnp.zeros_like(tw))
+        moe_out = _gmm_layer(
+            x,
+            w1,
+            w2,
+            w1_scale,
+            w2_scale,
+            shared_w1,
+            shared_w1_scale,
+            shared_w2,
+            shared_w2_scale,
+            shared_gate_weight,
+            tw,
+            ti,
+            start,
+            topk=topk,
+            shared_gated=shared_gated,
+            routed_scale=routed_scale,
+        )
+        if hc_mode == "combine_only":
+            return hc_combine_jax(h_prev, moe_out, prev_inj, branches=hc_branches)
+        hc_w, hc_down, hc_up_t = hc_weights[0], hc_weights[1], hc_weights[2]
+        hc_injw = hc_weights[3] if hc_next_inject else None
+        mixed, h_next, next_inj = hc_combine_mix_jax(
+            h_prev,
+            moe_out,
+            prev_inj,
+            hc_w,
+            hc_down,
+            hc_up_t,
+            hc_injw,
+            branches=hc_branches,
+            eps=hc_eps,
+        )
+        return (mixed, h_next, next_inj) if hc_next_inject else (mixed, h_next)
+
+    m = x.shape[0] + (-x.shape[0]) % 16
+    routed_cand = (
+        (
+            (ROUTED_BLOCK, routed_tile_rows(m), "table", True, routed_pipe, adaptive_tile32)
+            if (routed_pipe or adaptive_tile32)
+            else (ROUTED_BLOCK, routed_tile_rows(m))
+        )
+        if fold != "off" and 0 < routed_min <= m
+        else None
+    )
+    routed = routed_cand if routed_cand is not None and m % ROUTED_BLOCK == 0 else None
+    return _kernel_body(
+        rank,
+        x,
+        w1,
+        w2,
+        w1_scale,
+        w2_scale,
+        shared_w1,
+        shared_w1_scale,
+        shared_w2,
+        shared_w2_scale,
+        shared_gate_weight if shared_gated else None,
+        tw,
+        ti,
+        n_ranks=n_ranks,
+        expert_start="rank" if expert_parallel else None,
+        routed_scale=routed_scale,
+        fold=True,
+        gate_in_kernel=fold == "kernel",
+        routed=routed,
+        ar2d_min_tokens=ar2d_min,
+        ar2d_any16=ar2d_any16,
+        exact_width=exact_width,
+        valid_rows=padding_mask,
+        vmem_fit_ring=True,
+        hc_config=(hc_mode, hc_branches, hc_lowrank_pad, hc_eps, hc_next_inject),
+        hc_args=(h_prev, prev_inj, *hc_weights),
+    )
+
+
+def _build_hc_op(
+    mesh,
+    n_ranks: int,
+    topk: int,
+    expert_parallel: bool,
+    max_tokens: int,
+    shared_gated: bool,
+    routed_scale: float,
+    padding_mask: bool,
+    hc_mode: str,
+    hc_branches: int,
+    hc_lowrank_pad: int,
+    hc_eps: float,
+    hc_next_inject: bool,
+):
+    fold = envs.FUSED_MOE_DECODE_KERNEL_FOLD
+    routed_min = envs.FUSED_MOE_DECODE_KERNEL_ROUTED_MIN_TOKENS
+    routed_pipe = envs.FUSED_MOE_DECODE_KERNEL_ROUTED_PIPE
+    adaptive_tile32 = envs.FUSED_MOE_DECODE_KERNEL_ADAPTIVE_TILE32
+    ar2d_min = envs.FUSED_MOE_DECODE_KERNEL_AR2D_MIN_TOKENS
+    ar2d_any16 = envs.FUSED_MOE_DECODE_KERNEL_AR2D_ANY16
+    exact_width = envs.FUSED_MOE_DECODE_EXACT_WIDTH
+    vmem_fit_ring = envs.FUSED_MOE_DECODE_KERNEL_VMEM_FIT_RING
+    key = (
+        id(mesh),
+        n_ranks,
+        topk,
+        expert_parallel,
+        max_tokens,
+        shared_gated,
+        routed_scale,
+        fold,
+        routed_min,
+        routed_pipe,
+        adaptive_tile32,
+        ar2d_min,
+        ar2d_any16,
+        exact_width,
+        padding_mask,
+        vmem_fit_ring,
+        hc_mode,
+        hc_branches,
+        hc_lowrank_pad,
+        hc_eps,
+        hc_next_inject,
+    )
+    op = _HC_OPS.get(key)
+    if op is not None:
+        return op
+    spec = PartitionSpec(EP_AXIS_NAME)
+    rep = PartitionSpec()
+    local = functools.partial(
+        _layer_hc,
+        n_ranks=n_ranks,
+        topk=topk,
+        expert_parallel=expert_parallel,
+        max_tokens=max_tokens,
+        shared_gated=shared_gated,
+        routed_scale=routed_scale,
+        fold=fold,
+        routed_min=routed_min,
+        routed_pipe=routed_pipe,
+        adaptive_tile32=adaptive_tile32,
+        ar2d_min=ar2d_min,
+        ar2d_any16=ar2d_any16,
+        exact_width=exact_width,
+        padding_mask=padding_mask,
+        vmem_fit_ring=vmem_fit_ring,
+        hc_mode=hc_mode,
+        hc_branches=hc_branches,
+        hc_lowrank_pad=hc_lowrank_pad,
+        hc_eps=hc_eps,
+        hc_next_inject=hc_next_inject,
+    )
+    # Per-rank MoE operands (sharded on axis 0) + replicated gate + sharded tw/ti/rank
+    # + replicated HC inputs/weights (identical on every TP rank).
+    base_in = (spec,) * 9 + (rep, spec, spec, spec)
+    name = f"pallas::fused_moe_decode_hc_{hc_mode}" + (
+        f"_{len(_HC_OPS)}" if _HC_OPS else ""
+    )
+
+    if hc_mode == "combine_only":
+        in_specs = base_in + (rep, rep)
+        out_specs = rep
+
+        def fn(
+            x: jax.Array,
+            w1: jax.Array,
+            w2: jax.Array,
+            w1_scale: jax.Array,
+            w2_scale: jax.Array,
+            shared_w1: jax.Array,
+            shared_w1_scale: jax.Array,
+            shared_w2: jax.Array,
+            shared_w2_scale: jax.Array,
+            shared_gate_weight: jax.Array,
+            tw: jax.Array,
+            ti: jax.Array,
+            rank: jax.Array,
+            h_prev: jax.Array,
+            prev_inj: jax.Array,
+        ) -> jax.Array:
+            body = jax.shard_map(
+                lambda *a: local(a[12], *a[:12], a[13], a[14]),
+                mesh=mesh,
+                in_specs=in_specs,
+                out_specs=out_specs,
+                check_vma=False,
+            )
+            return body(
+                x, w1, w2, w1_scale, w2_scale,
+                shared_w1, shared_w1_scale, shared_w2, shared_w2_scale,
+                shared_gate_weight, tw, ti.astype(jnp.int32), rank,
+                h_prev, prev_inj,
+            )
+
+        op = jax_op(name, fn, mesh=mesh, input_partition_specs=in_specs, output_partition_specs=out_specs)
+        op.register_fake(lambda x, *a: torch.empty_like(a[12]))
+    elif hc_next_inject:
+        in_specs = base_in + (rep, rep, rep, rep, rep, rep)
+        out_specs = (rep, rep, rep)
+
+        def fn(
+            x: jax.Array,
+            w1: jax.Array,
+            w2: jax.Array,
+            w1_scale: jax.Array,
+            w2_scale: jax.Array,
+            shared_w1: jax.Array,
+            shared_w1_scale: jax.Array,
+            shared_w2: jax.Array,
+            shared_w2_scale: jax.Array,
+            shared_gate_weight: jax.Array,
+            tw: jax.Array,
+            ti: jax.Array,
+            rank: jax.Array,
+            h_prev: jax.Array,
+            prev_inj: jax.Array,
+            hc_w: jax.Array,
+            hc_down: jax.Array,
+            hc_up_t: jax.Array,
+            hc_injw: jax.Array,
+        ) -> tuple[jax.Array, jax.Array, jax.Array]:
+            body = jax.shard_map(
+                lambda *a: local(a[12], *a[:12], a[13], a[14], a[15], a[16], a[17], a[18]),
+                mesh=mesh,
+                in_specs=in_specs,
+                out_specs=out_specs,
+                check_vma=False,
+            )
+            return body(
+                x, w1, w2, w1_scale, w2_scale,
+                shared_w1, shared_w1_scale, shared_w2, shared_w2_scale,
+                shared_gate_weight, tw, ti.astype(jnp.int32), rank,
+                h_prev, prev_inj, hc_w, hc_down, hc_up_t, hc_injw,
+            )
+
+        op = jax_op(name, fn, mesh=mesh, input_partition_specs=in_specs, output_partition_specs=out_specs)
+        op.register_fake(lambda x, *a: (torch.empty_like(x), torch.empty_like(a[12]), torch.empty_like(a[13])))
+    else:
+        in_specs = base_in + (rep, rep, rep, rep, rep)
+        out_specs = (rep, rep)
+
+        def fn(
+            x: jax.Array,
+            w1: jax.Array,
+            w2: jax.Array,
+            w1_scale: jax.Array,
+            w2_scale: jax.Array,
+            shared_w1: jax.Array,
+            shared_w1_scale: jax.Array,
+            shared_w2: jax.Array,
+            shared_w2_scale: jax.Array,
+            shared_gate_weight: jax.Array,
+            tw: jax.Array,
+            ti: jax.Array,
+            rank: jax.Array,
+            h_prev: jax.Array,
+            prev_inj: jax.Array,
+            hc_w: jax.Array,
+            hc_down: jax.Array,
+            hc_up_t: jax.Array,
+        ) -> tuple[jax.Array, jax.Array]:
+            body = jax.shard_map(
+                lambda *a: local(a[12], *a[:12], a[13], a[14], a[15], a[16], a[17]),
+                mesh=mesh,
+                in_specs=in_specs,
+                out_specs=out_specs,
+                check_vma=False,
+            )
+            return body(
+                x, w1, w2, w1_scale, w2_scale,
+                shared_w1, shared_w1_scale, shared_w2, shared_w2_scale,
+                shared_gate_weight, tw, ti.astype(jnp.int32), rank,
+                h_prev, prev_inj, hc_w, hc_down, hc_up_t,
+            )
+
+        op = jax_op(name, fn, mesh=mesh, input_partition_specs=in_specs, output_partition_specs=out_specs)
+        op.register_fake(lambda x, *a: (torch.empty_like(x), torch.empty_like(a[12])))
+
+    _HC_OPS[key] = op
+    return op
+
+
+def _pack_hc_weights(next_hc: Any, branches: int, hidden: int, next_inject: bool):
+    """Pre-pack next_hc's weights into contiguous owned buffers for HBM DMA
+    (no torch views -> zero per-step execute_as_strided copies)."""
+    # hc_norm.weight [branches * H] -> [16, H] BF16 (16-sublane BF16 tile aligned)
+    w_raw = next_hc.hc_norm.weight.data.reshape(branches, hidden)
+    hc_w = torch.zeros((16, hidden), dtype=torch.bfloat16, device=w_raw.device)
+    hc_w[:branches].copy_(w_raw)
+
+    # down [lowrank, branches * H] -> [branches, lowrank_pad, H] BF16
+    down_raw = next_hc.input_mix_weight_down.weight.data
+    lowrank = int(down_raw.shape[0])
+    lr_pad = _hc_lowrank_pad(lowrank)
+    hc_down = torch.zeros(
+        (branches, lr_pad, hidden), dtype=torch.bfloat16, device=down_raw.device
+    )
+    hc_down[:, :lowrank, :].copy_(
+        down_raw.reshape(lowrank, branches, hidden).transpose(0, 1)
+    )
+
+    # up [branches * H, lowrank] -> [branches, lowrank_pad, H] BF16
+    up_raw = next_hc.input_mix_weight_up.weight.data
+    hc_up_t = torch.zeros(
+        (branches, lr_pad, hidden), dtype=torch.bfloat16, device=up_raw.device
+    )
+    hc_up_t[:, :lowrank, :].copy_(
+        up_raw.reshape(branches, hidden, lowrank).transpose(1, 2)
+    )
+
+    # Fresh host-round-trip-free owned contiguous tensors (created via torch.zeros).
+    if not next_inject:
+        return lr_pad, (hc_w, hc_down, hc_up_t)
+
+    # block_inject_weight [branches, branches * H] -> [branches (src b), 16 (dst j), H]
+    inj_raw = next_hc.block_inject_weight.weight.data
+    hc_injw = torch.zeros(
+        (branches, 16, hidden), dtype=torch.bfloat16, device=inj_raw.device
+    )
+    hc_injw[:, :branches, :].copy_(
+        inj_raw.reshape(branches, branches, hidden).transpose(0, 1)
+    )
+    return lr_pad, (hc_w, hc_down, hc_up_t, hc_injw)
+
+
+def _hc_eligible(next_hc: Any, branches: int, hidden: int) -> bool:
+    if next_hc is None:
+        return False
+    cfg = getattr(next_hc, "config", None)
+    if not getattr(cfg, "hc_per_branch_norm", False):
+        return False
+    if getattr(next_hc, "hc_count", 0) != branches or getattr(next_hc, "hidden_size", 0) != hidden:
+        return False
+    w = getattr(getattr(next_hc, "hc_norm", None), "weight", None)
+    down = getattr(getattr(next_hc, "input_mix_weight_down", None), "weight", None)
+    up = getattr(getattr(next_hc, "input_mix_weight_up", None), "weight", None)
+    if w is None or down is None or up is None:
+        return False
+    if w.dtype != torch.bfloat16 or down.dtype != torch.bfloat16 or up.dtype != torch.bfloat16:
+        return False
+    if hasattr(next_hc, "block_inject_weight"):
+        iw = getattr(next_hc.block_inject_weight, "weight", None)
+        if iw is None or iw.dtype != torch.bfloat16:
+            return False
+    return True
+
+
+def arm_fused_moe_decode_hc(model: torch.nn.Module) -> int:
+    """Arm FUSED_MOE_DECODE_FUSE_HC on eligible Qwen4ExpDecoderLayer modules of
+    the target model (after arm_fused_moe_decode has armed their MoE runners)."""
+    if not (envs.FUSED_MOE_DECODE_KERNEL and envs.FUSED_MOE_DECODE_FUSE_HC):
+        return 0
+    if envs.FUSED_MOE_DECODE_KERNEL_FOLD == "off":
+        logger.info("FUSED_MOE_DECODE_FUSE_HC skipped: requires FUSED_MOE_DECODE_KERNEL_FOLD != off")
+        return 0
+    backbone = getattr(model, "model", None)
+    layers = getattr(backbone, "layers", None)
+    stage = getattr(backbone, "stage", None)
+    if layers is None or stage is None:
+        return 0
+    stage_list = list(stage)
+    try:
+        mesh = build_ep_mesh()
+    except Exception:
+        return 0
+    n_ranks = mesh.shape[EP_AXIS_NAME]
+    max_tokens = envs.FUSED_MOE_DECODE_KERNEL_MAX_TOKENS
+    armed_cmix = 0
+    armed_comb = 0
+    for pos, idx in enumerate(stage_list):
+        dec = layers[idx]
+        mlp = getattr(dec, "mlp", None)
+        mlp_hc = getattr(dec, "mlp_hyper_connection", None)
+        runner = getattr(mlp, "experts", None)
+        if (
+            mlp is None
+            or mlp_hc is None
+            or runner is None
+            or not getattr(runner, _RUNNER_ARMED_ATTR, False)
+            or getattr(mlp, "replicate_shared_expert", False)
+            or getattr(runner, "_fse_fuse_gate", False)
+            or getattr(runner, "do_naive_dispatch_combine", False)
+            or getattr(runner, "routed_input_transform", None) is not None
+            or getattr(runner, "routed_output_transform", None) is not None
+            or int(getattr(runner.moe_config, "pcp_size", 1)) != 1
+            or not hasattr(mlp_hc, "block_inject_weight")
+        ):
+            continue
+        layer = runner.routed_experts
+        qm = runner._quant_method
+        branches = int(mlp_hc.hc_count)
+        hidden = int(mlp_hc.hidden_size)
+        if hidden % 512 or branches != 4:
+            continue
+        if pos + 1 < len(stage_list):
+            following = layers[stage_list[pos + 1]]
+            if getattr(following, "ple", None) is None:
+                hc_mode = "combine_mix"
+                next_hc = getattr(following, "attn_hyper_connection", None)
+            else:
+                hc_mode = "combine_only"
+                next_hc = None
+        elif getattr(backbone, "last_stage", False):
+            hc_mode = "combine_mix"
+            next_hc = getattr(backbone, "hyper_connection_mixer", None)
+        else:
+            hc_mode = "combine_only"
+            next_hc = None
+
+        if hc_mode == "combine_mix" and not _hc_eligible(next_hc, branches, hidden):
+            hc_mode = "combine_only"
+            next_hc = None
+
+        next_inject = bool(next_hc is not None and hasattr(next_hc, "block_inject_weight"))
+        if hc_mode == "combine_mix":
+            lr_pad, packed = _pack_hc_weights(next_hc, branches, hidden, next_inject)
+            eps = float(next_hc.hc_norm.variance_epsilon)
+            buf_names = _HC_BUFFERS_CMIX_INJ if next_inject else _HC_BUFFERS_CMIX
+            for bname, buf in zip(buf_names, packed):
+                layer.register_buffer(bname, buf, persistent=False)
+        else:
+            lr_pad = 0
+            eps = 1e-6
+
+        shared_gated = bool(
+            getattr(runner, "_fmd_shared_gated", getattr(mlp, "shared_expert_gate", None) is not None)
+        )
+        routed_scale = float(getattr(runner, "_fmd_routed_scale", 1.0))
+        expert_parallel = bool(runner.moe_config.moe_parallel_config.use_ep)
+        padding_mask = fused_moe_decode_masks_padding(qm)
+        op = _build_hc_op(
+            mesh,
+            n_ranks,
+            layer.moe_config.experts_per_token,
+            expert_parallel,
+            max_tokens,
+            shared_gated,
+            routed_scale,
+            padding_mask,
+            hc_mode,
+            branches,
+            lr_pad,
+            eps,
+            next_inject,
+        )
+        setattr(dec, _HC_OP_ATTR, op)
+        setattr(dec, _HC_MODE_ATTR, hc_mode)
+        setattr(dec, _HC_NEXT_INJ_ATTR, next_inject)
+        setattr(dec, _HC_BRANCHES_ATTR, branches)
+        if hc_mode == "combine_mix":
+            armed_cmix += 1
+        else:
+            armed_comb += 1
+    total = armed_cmix + armed_comb
+    if total:
+        logger.info(
+            "Armed FUSED_MOE_DECODE_FUSE_HC on %d layers (%d combine_mix, %d combine_only, up to %d tokens)",
+            total,
+            armed_cmix,
+            armed_comb,
+            max_tokens,
+        )
+    return total
+
+
+def fused_moe_decode_hc(
+    decoder_layer: Any,
+    x: torch.Tensor,
+    h_prev: torch.Tensor,
+    prev_inj: torch.Tensor,
+):
+    """Run armed MoE + fused HC epilogue on `decoder_layer`.
+
+    Returns:
+      - combine_only: h_next [T, hc*H]
+      - combine_mix (next_inject=True): (next_mixed [T, H], (h_next [T, hc*H], next_inj [T, hc]))
+      - combine_mix (next_inject=False): (next_mixed [T, H], (h_next [T, hc*H], None))
+    """
+    from vllm_torchtpu.layers.adapter import moe_routing
+
+    runner = decoder_layer.mlp.experts
+    layer = runner.routed_experts
+    qm = runner._quant_method
+    if runner.gate is not None:
+        router_logits, _ = runner.gate(x)
+    else:
+        router_logits, _ = decoder_layer.mlp.gate(x)
+    topk_weights, topk_ids = moe_routing.route(layer, x, router_logits)
+    if envs.TPU_MOE_SKIP_PADDED_TOKENS and not fused_moe_decode_masks_padding(qm):
+        topk_ids, topk_weights = token_padding.zero_routing_weights_for_padding(
+            topk_ids, topk_weights, is_local_tensor=False
+        )
+    shared_w1, shared_w1_scale, shared_w2, shared_w2_scale, shared_gate_weight = (
+        getattr(layer, name) for name in _SHARED_BUFFERS
+    )
+    rank = _RANK_BUFFER
+    if fused_moe_decode_masks_padding(qm):
+        count = token_padding.local_valid_count(x.shape[0])
+        rank = torch.cat([rank, count.view(1, 1)], dim=1)
+    op = getattr(decoder_layer, _HC_OP_ATTR)
+    hc_mode = getattr(decoder_layer, _HC_MODE_ATTR)
+    next_inject = getattr(decoder_layer, _HC_NEXT_INJ_ATTR)
+    if hc_mode == "combine_only":
+        return op(
+            x,
+            layer.w13_weight,
+            layer.w2_weight,
+            layer.w13_weight_scale_inv,
+            layer.w2_weight_scale_inv,
+            shared_w1,
+            shared_w1_scale,
+            shared_w2,
+            shared_w2_scale,
+            shared_gate_weight,
+            topk_weights,
+            topk_ids,
+            rank,
+            h_prev,
+            prev_inj,
+        )
+    buf_names = _HC_BUFFERS_CMIX_INJ if next_inject else _HC_BUFFERS_CMIX
+    hc_bufs = tuple(getattr(layer, name) for name in buf_names)
+    res = op(
+        x,
+        layer.w13_weight,
+        layer.w2_weight,
+        layer.w13_weight_scale_inv,
+        layer.w2_weight_scale_inv,
+        shared_w1,
+        shared_w1_scale,
+        shared_w2,
+        shared_w2_scale,
+        shared_gate_weight,
+        topk_weights,
+        topk_ids,
+        rank,
+        h_prev,
+        prev_inj,
+        *hc_bufs,
+    )
+    if next_inject:
+        mixed, h_next, next_inj = res
+        return mixed, (h_next, next_inj)
+    mixed, h_next = res
+    return mixed, (h_next, None)
+
+
 def arm_runner_models(model_runner: Any) -> int:
     """Arm the target model and, when it is a separate module, the drafter's
     model (the MTP layer). Called once after the drafter has loaded, when every
@@ -938,6 +1602,8 @@ def arm_runner_models(model_runner: Any) -> int:
         "target model",
         padding_mask=envs.FUSED_MOE_DECODE_KERNEL_PADDING_MASK,
     )
+    if armed and envs.FUSED_MOE_DECODE_FUSE_HC:
+        arm_fused_moe_decode_hc(model_runner.model)
     # Read the attribute, not the runner's `_async_drafter` property: that
     # property asserts a drafter exists, so it raises for runs without
     # speculative decoding instead of returning a default.

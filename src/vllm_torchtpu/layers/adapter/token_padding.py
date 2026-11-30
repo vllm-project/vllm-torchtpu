@@ -62,8 +62,12 @@ class TokenPaddingState:
             self._last_key = key
         host = torch.zeros(self.local_padding_mask.shape[0], dtype=torch.bool)
         host[local_valid_tokens:local_padded_tokens] = True
-        # Synchronous copy since the host tensor is temporary.
-        self.local_padding_mask.copy_(host)
+        # Non-blocking: since torch_tpu 0.3.0 a blocking host-to-device copy
+        # waits for the forward still in flight, stalling every decode step,
+        # while a non-blocking one keeps its source alive until the transfer
+        # completes, so a temporary is safe. Writing on the device instead
+        # (zero_, a slice fill) would compile a program per padding length.
+        self.local_padding_mask.copy_(host, non_blocking=True)
         if "_preflat_base" in self.__dict__:
             self._preflat_base_key = key
 

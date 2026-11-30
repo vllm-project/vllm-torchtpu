@@ -29,7 +29,7 @@ class BF16KeyReader:
         if layout != KVLayout.HEAD_ALONG_SUBLANE or cache.ndim != 4:
             raise ValueError("BF16 index keys require a four-dimensional HEAD cache")
         if cache.dtype == jnp.bfloat16:
-            if cache.shape[2:] != (2, width):
+            if cache.shape[2] != 2 or cache.shape[-1] < width or cache.shape[-1] % 128:
                 raise ValueError(
                     "native BF16 index keys require [pages, rows, 2, width]"
                 )
@@ -108,6 +108,7 @@ def qsa_indexing(
     coalesce_entries: bool = False,
     dense_step: bool = False,
     tail_skip: int = 0,
+    key_lanes: int = 0,
 ) -> StreamIndexComponents:
     return StreamIndexComponents(
         BF16KeyReader(),
@@ -117,4 +118,5 @@ def qsa_indexing(
         coalesce_entries,
         dense_step,
         tail_skip,
+        key_lanes,
     )

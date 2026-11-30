@@ -28,11 +28,27 @@ same one and stays in lockstep through the collectives inside the specialized
 region. The decision has to come from a tensor shape: that is what leaves a
 guard behind. A branch on some other python value is guarded outside the
 ShapeEnv, vLLM drops that guard, and nothing here can see it.
+
+Token-count decisions are half-open: ``tokens < B`` or ``tokens >= B`` with B a
+compile size, so a trace's upper bounds sit one below a compile size and only
+its lower bounds sit on one. An inclusive upper bound at a compile size
+(``tokens <= B``) next to another decision's ``tokens >= B`` pins the trace at
+B to that single value: torch replaces the token count with the constant, the
+trace's graph drops the token-count SymInt inputs, and the other traces'
+buckets can no longer be handed to it (j-037e02fd).
+
+Slicing a persistent buffer by the token count (``buf[:tokens]``) leaves the
+inclusive bound ``tokens <= len(buf)``. A buffer sized to the token budget puts
+that bound on the largest compile size, and pins the trace at the largest
+bucket whenever a ``tokens >= B`` gate sits at the budget (j-b03d84bd: budget
+512 against the fused HC mix's ``tokens < 512`` gate). Buffers sliced by the
+token count therefore hold one row past the largest bucket.
 """
 
 from __future__ import annotations
 
 import contextlib
+import operator
 import os
 import re
 from collections.abc import Callable, Iterator
@@ -60,11 +76,18 @@ class ShapeSpecializationError(RuntimeError):
 # ---------------------------------------------------------------------------
 
 
-def _placeholder_values(graph: fx.GraphModule) -> list[Any]:
-    values = []
+def _placeholder_nodes(graph: fx.GraphModule) -> list[fx.Node]:
+    nodes = []
     for node in graph.graph.nodes:
         if node.op != "placeholder":
             break
+        nodes.append(node)
+    return nodes
+
+
+def _placeholder_values(graph: fx.GraphModule) -> list[Any]:
+    values = []
+    for node in _placeholder_nodes(graph):
         value = node.meta.get("example_value", node.meta.get("val"))
         if value is not None:
             values.append(value)
@@ -153,11 +176,6 @@ def _signature(graph: fx.GraphModule) -> tuple:
         return (str(value.dtype), dims)
 
     return tuple(shape(value) for value in _placeholder_values(graph))
-
-
-# One compiled range can serve many decoder layers, so a layer index in a state
-# path is not part of the state's identity.
-_MODULE_INDEX = re.compile(r"_modules_\d+_")
 
 
 def _identities(graph: fx.GraphModule) -> tuple:
@@ -285,6 +303,255 @@ def symint_permutation(
     return perm
 
 
+# One compiled range can serve many decoder layers, so a layer index in a state
+# path is not part of the state's identity when matching across layers.
+_MODULE_INDEX = re.compile(r"_modules_\d+_")
+
+
+def _normalize_source(source: str) -> str:
+    return _MODULE_INDEX.sub("_modules_#_", source)
+
+
+def _sources_match_positionally(old_srcs: tuple, new_srcs: tuple) -> bool:
+    if len(old_srcs) != len(new_srcs):
+        return False
+    if old_srcs == new_srcs:
+        return True
+    # Layer-index normalization is only safe for per-layer graphs where every
+    # sourced placeholder has a unique normalized path (no cross-layer collisions).
+    old_non_none = [s for s in old_srcs if s is not None]
+    new_non_none = [s for s in new_srcs if s is not None]
+    if len(old_non_none) != len(new_non_none):
+        return False
+    old_norm = [_normalize_source(s) for s in old_non_none]
+    new_norm = [_normalize_source(s) for s in new_non_none]
+    if len(set(old_norm)) != len(old_norm) or len(set(new_norm)) != len(new_norm):
+        return False
+    return all(
+        (o is None and n is None)
+        or (
+            o is not None
+            and n is not None
+            and _normalize_source(o) == _normalize_source(n)
+        )
+        for o, n in zip(old_srcs, new_srcs)
+    )
+
+
+def _tensor_source(node: fx.Node) -> str | None:
+    """A trace-independent name for a tensor graph input, or None for an intermediate.
+
+    Dynamo names lifted inputs after their source (parameters/buffers carry
+    ``_parameters_`` / ``_buffers_``, forward args/locals start with ``l_`` /
+    ``L_``, and every Dynamo tensor placeholder carries ``meta["tensor_dict"]``
+    or ``meta["grapharg"]``). ``split_module`` copies parent placeholder meta
+    into every subgraph that takes them, while split-boundary intermediates
+    carry the producing node's creation-order name (e.g. ``getitem_7``) and
+    inline lifted constants carry creation-order ``_lifted_tensor_constant*``
+    names; both get ``None`` and stay fixed by position.
+    """
+    grapharg = node.meta.get("grapharg")
+    source = getattr(grapharg, "source", None)
+    if source is not None:
+        name = source.name  # a property in recent torch, a method before
+        return str(name() if callable(name) else name)
+    target = str(node.target)
+    if target.startswith("_lifted_tensor_constant"):
+        return None
+    if (
+        "tensor_dict" in node.meta
+        or "_parameters_" in target
+        or "_buffers_" in target
+        or target.startswith(("l_", "L_"))
+    ):
+        return target
+    return None
+
+
+def _tensor_sources(graph: fx.GraphModule) -> tuple:
+    """Per placeholder (aligned with :func:`_signature`): :func:`_tensor_source`
+    for a tensor graph input, else None."""
+    sources = []
+    for node in _placeholder_nodes(graph):
+        value = node.meta.get("example_value", node.meta.get("val"))
+        if value is None:
+            continue
+        sources.append(
+            _tensor_source(node) if isinstance(value, torch.Tensor) else None
+        )
+    return tuple(sources)
+
+
+def _match_sourced_tensors(
+    old_indices: list[int],
+    new_indices: list[int],
+    old_sig: tuple,
+    new_sig: tuple,
+    old_srcs: tuple,
+    new_srcs: tuple,
+) -> dict[int, int] | None:
+    """Match sourced tensor placeholders 1-to-1 by ``(source, dtype_and_shape)``.
+
+    Tries exact source names first (required when one graph spans multiple
+    decoder layers whose normalized names collide); falls back to
+    layer-index-normalized names only when they remain unique on both sides.
+    """
+    if len(old_indices) != len(new_indices):
+        return None
+    for normalize in (False, True):
+        old_keys = [
+            (
+                _normalize_source(old_srcs[i]) if normalize else old_srcs[i],
+                old_sig[i],
+            )
+            for i in old_indices
+        ]
+        new_keys = [
+            (
+                _normalize_source(new_srcs[i]) if normalize else new_srcs[i],
+                new_sig[i],
+            )
+            for i in new_indices
+        ]
+        if (
+            len(set(old_keys)) == len(old_keys)
+            and len(set(new_keys)) == len(new_keys)
+            and set(old_keys) == set(new_keys)
+        ):
+            new_by_key = dict(zip(new_keys, new_indices))
+            return {o: new_by_key[k] for o, k in zip(old_indices, old_keys)}
+    return None
+
+
+def placeholder_permutation(
+    old: tuple[tuple, tuple, tuple],
+    new: tuple[tuple, tuple, tuple],
+) -> list[int] | None:
+    """For each input of the old trace, where it sits among the new one's.
+
+    ``old`` and ``new`` are ``(signature, symint_sources, tensor_sources)``
+    tuples. Handles both:
+    - SymInt placeholder reordering (matched 1-to-1 by ShapeEnv root source,
+      as in :func:`symint_permutation`), and
+    - Named Dynamo tensor graph-input reordering (lifted parameters, buffers,
+      and forward args matched 1-to-1 by ``(tensor_source, dtype_and_shape)``).
+
+    Unsourced placeholders (e.g. split-subgraph intermediate activations) are
+    never reordered: they must keep their relative count, order, and
+    ``(dtype, shape)`` across both traces. Returns ``None`` unless every
+    placeholder matches unambiguously.
+    """
+    (old_sig, old_sym, old_tsrc), (new_sig, new_sym, new_tsrc) = old, new
+    if len(old_sig) != len(new_sig):
+        return None
+    if (
+        len(old_sym) != len(old_sig)
+        or len(new_sym) != len(new_sig)
+        or len(old_tsrc) != len(old_sig)
+        or len(new_tsrc) != len(new_sig)
+    ):
+        return None
+
+    old_ints = [i for i, v in enumerate(old_sig) if v == "SymInt"]
+    new_ints = [i for i, v in enumerate(new_sig) if v == "SymInt"]
+    if len(old_ints) != len(new_ints):
+        return None
+
+    perm = [-1] * len(old_sig)
+
+    # 1. Match SymInt placeholders.
+    if old_ints:
+        if old_ints == new_ints and all(old_sym[i] == new_sym[i] for i in old_ints):
+            for o in old_ints:
+                perm[o] = o
+        else:
+            keys = [old_sym[i] for i in old_ints]
+            new_by_key = {new_sym[i]: i for i in new_ints}
+            if (
+                any(key is None for key in keys)
+                or None in new_by_key
+                or len(set(keys)) != len(keys)
+                or len(new_by_key) != len(new_ints)
+                or set(keys) != set(new_by_key)
+            ):
+                return None
+            for o in old_ints:
+                perm[o] = new_by_key[old_sym[o]]
+
+    # 2. Match non-SymInt placeholders.
+    old_rest = [i for i, v in enumerate(old_sig) if v != "SymInt"]
+    new_rest = [i for i, v in enumerate(new_sig) if v != "SymInt"]
+    if len(old_rest) != len(new_rest):
+        return None
+
+    if [old_sig[i] for i in old_rest] == [
+        new_sig[i] for i in new_rest
+    ] and _sources_match_positionally(
+        tuple(old_tsrc[i] for i in old_rest),
+        tuple(new_tsrc[i] for i in new_rest),
+    ):
+        for o, n in zip(old_rest, new_rest):
+            perm[o] = n
+    else:
+        old_sourced = [i for i in old_rest if old_tsrc[i] is not None]
+        new_sourced = [i for i in new_rest if new_tsrc[i] is not None]
+        old_unsourced = [i for i in old_rest if old_tsrc[i] is None]
+        new_unsourced = [i for i in new_rest if new_tsrc[i] is None]
+        if len(old_unsourced) != len(new_unsourced) or [
+            old_sig[i] for i in old_unsourced
+        ] != [new_sig[i] for i in new_unsourced]:
+            return None
+        if not old_sourced:
+            return None
+        matched = _match_sourced_tensors(
+            old_sourced, new_sourced, old_sig, new_sig, old_tsrc, new_tsrc
+        )
+        if matched is None:
+            return None
+        for o, n in zip(old_unsourced, new_unsourced):
+            perm[o] = n
+        for o, n in matched.items():
+            perm[o] = n
+
+    if sorted(perm) != list(range(len(old_sig))):
+        return None
+    return perm
+
+
+def _format_input_diffs(
+    old_sig: tuple,
+    new_sig: tuple,
+    old_sym: tuple,
+    new_sym: tuple,
+    old_tsrc: tuple,
+    new_tsrc: tuple,
+    max_shown: int = 8,
+) -> str:
+    """Concise summary of differing placeholders for handover refusal logs."""
+    diffs = []
+    for i in range(min(len(old_sig), len(new_sig))):
+        sig_diff = old_sig[i] != new_sig[i]
+        tsrc_diff = old_tsrc[i] != new_tsrc[i]
+        sym_diff = (
+            old_sig[i] == "SymInt"
+            and new_sig[i] == "SymInt"
+            and old_sym[i] != new_sym[i]
+        )
+        if sig_diff or tsrc_diff or sym_diff:
+            o_label = old_tsrc[i] if old_tsrc[i] is not None else old_sym[i]
+            n_label = new_tsrc[i] if new_tsrc[i] is not None else new_sym[i]
+            o_desc = f"{o_label}:{old_sig[i]}" if o_label is not None else f"{old_sig[i]}"
+            n_desc = f"{n_label}:{new_sig[i]}" if n_label is not None else f"{new_sig[i]}"
+            diffs.append(f"idx {i}: {o_desc} vs {n_desc}")
+    shown = "; ".join(diffs[:max_shown])
+    if len(diffs) > max_shown:
+        shown += f"; ... ({len(diffs) - max_shown} more)"
+    return (
+        f"len={len(old_sig)} vs {len(new_sig)}, num_diffs={len(diffs)}"
+        + (f" [{shown}]" if shown else "")
+    )
+
+
 def graph_signature(graph: fx.GraphModule) -> tuple:
     """:func:`_signature` and :func:`_identities`, for callers outside this
     module.
@@ -314,7 +581,8 @@ class BucketExecutables:
 
     def __init__(self) -> None:
         self._runnables: dict[
-            tuple[str | None, str], tuple[Callable[..., Any], tuple, tuple, tuple]
+            tuple[str | None, str],
+            tuple[Callable[..., Any], tuple, tuple, tuple, tuple, bool],
         ] = {}
         self.refused: set[int] = set()
         self.traces = 0
@@ -325,35 +593,70 @@ class BucketExecutables:
         found = self._runnables.get((cache_dir, key))
         if found is None:
             return None
-        runnable, signature, sources, identities = found
+        runnable, signature, sources, tensor_sources, identities, all_valued = found
+        new_nodes = _placeholder_nodes(graph)
         new_signature = _signature(graph)
-        if signature == new_signature:
-            _check_identities(key, identities, _identities(graph), None)
-            return runnable
         new_sources = _symint_sources(graph)
-        perm = symint_permutation((signature, sources), (new_signature, new_sources))
+        new_tensor_sources = _tensor_sources(graph)
+        new_identities = _identities(graph)
+        new_all_valued = len(new_nodes) == len(new_signature)
+        if (
+            signature == new_signature
+            and sources == new_sources
+            and _sources_match_positionally(tensor_sources, new_tensor_sources)
+        ):
+            _check_identities(key, identities, new_identities, None)
+            return runnable
+        perm = (
+            placeholder_permutation(
+                (signature, sources, tensor_sources),
+                (new_signature, new_sources, new_tensor_sources),
+            )
+            if (all_valued and new_all_valued)
+            else None
+        )
         if perm is not None:
-            _check_identities(key, identities, _identities(graph), perm)
+            _check_identities(key, identities, new_identities, perm)
+            if all(o == n for o, n in enumerate(perm)):
+                return runnable
             moved = [
-                (o, n, sources[o]) if sources[o] is not None else (o, n)
+                (o, n, sources[o] if sources[o] is not None else tensor_sources[o])
+                if (sources[o] is not None or tensor_sources[o] is not None)
+                else (o, n)
                 for o, n in enumerate(perm)
                 if o != n
             ]
+            shown = moved[:8]
+            suffix = f" (+{len(moved) - 8} more)" if len(moved) > 8 else ""
             logger.info(
-                "[shape-variants] %s adopted by trace %d with SymInt placeholders "
-                "permuted (old index <- new index[, source]): %s",
+                "[shape-variants] %s adopted by trace %d with %d of %d "
+                "placeholders permuted (old index <- new index[, source]): %s%s",
                 key,
                 self.traces,
-                moved,
+                len(moved),
+                len(perm),
+                shown,
+                suffix,
             )
+            # Non-identity permutation always has len(perm) >= 2, so itemgetter
+            # returns a tuple.
+            reorder = operator.itemgetter(*perm)
 
             def adopted(*args: Any, **kwargs: Any) -> Any:
-                return runnable(*[args[n] for n in perm], **kwargs)
+                return runnable(*reorder(args), **kwargs)
 
             return adopted
+        diff_summary = _format_input_diffs(
+            signature,
+            new_signature,
+            sources,
+            new_sources,
+            tensor_sources,
+            new_tensor_sources,
+        )
         raise ShapeSpecializationError(
             f"{key} was compiled by another trace of this model whose "
-            f"inputs differ ({signature} vs {new_signature}). The "
+            f"inputs differ ({diff_summary}). The "
             "graph is split, so its subgraph boundaries move with the "
             "specialization and a bucket cannot be handed between traces; "
             "unset TPU_KERNEL_ITER_MODE to serve this model."
@@ -366,11 +669,15 @@ class BucketExecutables:
         graph: fx.GraphModule,
         runnable: Callable[..., Any],
     ) -> None:
+        nodes = _placeholder_nodes(graph)
+        signature = _signature(graph)
         self._runnables[(cache_dir, key)] = (
             runnable,
-            _signature(graph),
+            signature,
             _symint_sources(graph),
+            _tensor_sources(graph),
             _identities(graph),
+            len(nodes) == len(signature),
         )
 
     def needs_retrace(self, size: int) -> bool:

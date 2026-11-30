@@ -35,7 +35,6 @@ Derived from moe_dense_expert.py, which targets i % 512 == 0 (EP layouts).
 """
 
 import functools
-from typing import Any, cast
 
 import jax
 import jax.numpy as jnp
@@ -125,8 +124,10 @@ def _kernel(
     ar2d=False,
     ar2d_delay_ns=None,
     ar2d_partial_ref=None,
+    m_ar=None,
     exact_width=False,
     valid_rows=False,
+    hc=None,
 ):
     """One rank's MoE block. Shapes use m tokens (padded to 16), h hidden, i
     and i_s the routed and shared intermediate sizes of this rank's slice, E
@@ -219,6 +220,14 @@ def _kernel(
         keep = lax.broadcasted_iota(jnp.int32, (m, 1), 0) < rank_ref[0, 2]
     if ar2d:
         ar2d_refs, routed_refs = routed_refs[:8], routed_refs[8:]
+    hc_refs = ()
+    if hc is not None:
+        n_routed = (
+            0
+            if routed is None
+            else (8 if routed[2] == "scan" else (12 if routed[2] == "hbm" else 11))
+        )
+        hc_refs, routed_refs = routed_refs[n_routed:], routed_refs[:n_routed]
     qmax = float(jnp.finfo(weight_dtype).max)
     # Column chunk each rank reduces: h padded to n_ranks lanes of 128, so every
     # chunk is lane aligned (Qwen3.8-Flash: h 2560 over 8 ranks pads to 3072).
@@ -251,11 +260,16 @@ def _kernel(
     for copy in shared_copies:
         copy.start()
 
-    acc_ref[...] = jnp.zeros((m, h), jnp.float32)
+    m_ex = m if m_ar is None else m_ar
+    acc_ref[...] = jnp.zeros((m_ex, h), jnp.float32)
     # K blocks lead xs_ref so each block's scales are one contiguous [m, 128]
     # plane (as in moe_dense_expert.py); K between tokens and lanes relayouts.
+    adaptive_tile32 = False
     if routed is not None:
-        block, tile_rows, lists, store_all, pipeline = routed
+        if len(routed) == 6:
+            block, tile_rows, lists, store_all, pipeline, adaptive_tile32 = routed
+        else:
+            block, tile_rows, lists, store_all, pipeline = routed
         xqf_ref, xqt_f32, xq_t, xs_t, c_t, gm_ref, list_ref, grp_ref = routed_refs[:8]
         if lists != "scan":
             tab_v, tab_s, tab_sem = routed_refs[8:11]
@@ -409,7 +423,10 @@ def _kernel(
                 part = part * ms
                 acc2 = part if acc2 is None else acc2 + part
             if store is None:
-                acc_ref[:, n : n + _N_CHUNK] += acc2 * w2_scale[:, n : n + _N_CHUNK]
+                if m_ex != m:
+                    acc_ref[:m, n : n + _N_CHUNK] += acc2 * w2_scale[:, n : n + _N_CHUNK]
+                else:
+                    acc_ref[:, n : n + _N_CHUNK] += acc2 * w2_scale[:, n : n + _N_CHUNK]
             else:
                 store(n, acc2 * w2_scale[:, n : n + _N_CHUNK])
 
@@ -435,7 +452,10 @@ def _kernel(
                 # A zero row's term is a signed zero, and acc holds +0 there
                 # (the shared expert adds first), so +0 is the same sum.
                 term = jnp.where(keep, term, 0.0)
-            acc_ref[:, n : n + _N_CHUNK] += term
+            if m_ex != m:
+                acc_ref[:m, n : n + _N_CHUNK] += term
+            else:
+                acc_ref[:, n : n + _N_CHUNK] += term
 
     # Prime the weight ring: start the weight transfers of the first
     # min(units, nb) ring units (active experts, or their blocks) into slots
@@ -539,15 +559,100 @@ def _kernel(
     def tile_matmul(slot, buf):
         return first_matmul(w1_ring.at[slot], xq_t.at[buf], xs_t.at[buf])
 
+    use_adaptive_tile32 = (
+        routed is not None
+        and adaptive_tile32
+        and tile_rows == 64
+        and tile_rows % (2 * block) == 0
+    )
+
+    if use_adaptive_tile32:
+        half_rows = tile_rows // 2
+        half_tb = half_rows // block
+        full_tb = tile_rows // block
+
+        def tile_srcs_half(n_blocks, block_at, t):
+            return [
+                pl.multiple_of(
+                    block_at(jnp.minimum(t * full_tb + j, n_blocks - 1)) * block, block
+                )
+                for j in range(half_tb)
+            ]
+
+        def gather_half(srcs, buf):
+            for j, src in enumerate(srcs):
+                rows_j = slice(j * block, (j + 1) * block)
+                xqt_f32[buf, rows_j, :] = xqf_ref[pl.ds(src, block), :]
+                xs_t[buf, :, rows_j, :] = xs_ref[:, pl.ds(src, block), :]
+                c_t[buf, rows_j, :] = coeff_ref[pl.ds(src, block), :]
+            xq_t[buf, :half_rows, :] = xqt_f32[buf, :half_rows, :].astype(weight_dtype)
+
+        def tile_matmul_half(slot, buf):
+            return first_matmul(
+                w1_ring.at[slot],
+                xq_t.at[buf, pl.ds(0, half_rows)],
+                xs_t.at[buf, :, pl.ds(0, half_rows)],
+            )
+
+        def finish_half(acc1, slot, e, n_blocks, srcs, t, buf):
+            tile_slot = lax.broadcasted_iota(jnp.int32, (half_rows, 1), 0) // block
+            tile_cols = lax.broadcasted_iota(jnp.int32, (half_rows, c_t.shape[-1]), 1)
+            coeff = jnp.sum(
+                jnp.where(tile_cols == e, c_t[buf, :half_rows, :], 0.0),
+                axis=1,
+                keepdims=True,
+            )
+            coeff = jnp.where(t * full_tb + tile_slot < n_blocks, coeff, 0.0)
+
+            def store(n, value):
+                for j, dst in enumerate(srcs):
+                    if store_all:
+                        acc_ref[pl.ds(dst, block), n : n + _N_CHUNK] += value[
+                            j * block : (j + 1) * block, :
+                        ]
+                        continue
+
+                    @pl.when(t * full_tb + j < n_blocks)
+                    def add(j=j, dst=dst):
+                        acc_ref[pl.ds(dst, block), n : n + _N_CHUNK] += value[
+                            j * block : (j + 1) * block, :
+                        ]
+
+            accumulate(
+                acc1,
+                coeff,
+                w1_scale_ring[slot],
+                w2_ring.at[slot],
+                w2_scale_ring[slot],
+                store=store,
+            )
+
     def expert_tiles(step, e, n_blocks, block_at, first, buf):
         """Tiles first.. of expert `step`, serially, in tile buffer buf."""
         slot = step % nb
         tb = tile_rows // block
 
         def tile(t, carry):
-            srcs = tile_srcs(n_blocks, block_at, t)
-            gather(srcs, buf)
-            finish(tile_matmul(slot, buf), slot, e, n_blocks, srcs, t, buf)
+            if use_adaptive_tile32:
+                rem = n_blocks - t * tb
+
+                @pl.when(rem <= half_tb)
+                def run_half():
+                    srcs = tile_srcs_half(n_blocks, block_at, t)
+                    gather_half(srcs, buf)
+                    finish_half(
+                        tile_matmul_half(slot, buf), slot, e, n_blocks, srcs, t, buf
+                    )
+
+                @pl.when(rem > half_tb)
+                def run_full():
+                    srcs = tile_srcs(n_blocks, block_at, t)
+                    gather(srcs, buf)
+                    finish(tile_matmul(slot, buf), slot, e, n_blocks, srcs, t, buf)
+            else:
+                srcs = tile_srcs(n_blocks, block_at, t)
+                gather(srcs, buf)
+                finish(tile_matmul(slot, buf), slot, e, n_blocks, srcs, t, buf)
             return carry
 
         lax.fori_loop(first, (n_blocks + tb - 1) // tb, tile, 0)
@@ -596,11 +701,46 @@ def _kernel(
                     for copy in transfers(nxt):
                         copy.wait()
 
-                e_n, n_n, at_n = expert_blocks(jnp.minimum(nxt, units - 1))
+                nxt_idx = jnp.minimum(nxt, units - 1)
+                e_n, n_n, at_n = expert_blocks(nxt_idx)
                 gather(tile_srcs(n_n, at_n, 0), nxt % 2)
-                acc1_next = tile_matmul(nxt % nb, nxt % 2)
+                acc1_next = tile_matmul(nxt_idx % nb, nxt % 2)
                 e, n_blocks, block_at = expert_blocks(step)
-                finish(acc1, slot, e, n_blocks, tile_srcs(n_blocks, block_at, 0), 0, buf)
+                if use_adaptive_tile32:
+
+                    @pl.when(n_blocks <= half_tb)
+                    def finish_first_half():
+                        finish_half(
+                            acc1[:half_rows, :],
+                            slot,
+                            e,
+                            n_blocks,
+                            tile_srcs_half(n_blocks, block_at, 0),
+                            0,
+                            buf,
+                        )
+
+                    @pl.when(n_blocks > half_tb)
+                    def finish_first_full():
+                        finish(
+                            acc1,
+                            slot,
+                            e,
+                            n_blocks,
+                            tile_srcs(n_blocks, block_at, 0),
+                            0,
+                            buf,
+                        )
+                else:
+                    finish(
+                        acc1,
+                        slot,
+                        e,
+                        n_blocks,
+                        tile_srcs(n_blocks, block_at, 0),
+                        0,
+                        buf,
+                    )
                 expert_tiles(step, e, n_blocks, block_at, 1, buf)
 
                 @pl.when(step + nb < units)
@@ -688,6 +828,13 @@ def _kernel(
         all_to_all_sum(lambda d: acc_bf16.at[d], out_ref)
         return
 
+    # FUSED_MOE_DECODE_FUSE_HC (Wave 8A DD1): start async HBM prefetches for
+    # the HC epilogue before entering the ICI all-reduce barrier so the first
+    # branch of h_prev + HC weights land for free behind ICI latency.
+    hc_prefetches = None
+    if hc is not None:
+        hc_prefetches = _hc_epilogue_prefetch(hc, hc_refs, m, h)
+
     if ar2d:
         _ar2d_exchange(
             me,
@@ -705,13 +852,9 @@ def _kernel(
             h,
             ar2d_delay_ns,
             ar2d_partial_ref,
+            m_ar=m_ex,
         )
-        return
-
-    # TP attention, all-reduce: all-to-all + local sum over column chunks (rank
-    # d keeps columns [d * chunk, (d + 1) * chunk) of every token), then an
-    # all-gather of the reduced chunks.
-    if exact_width and h // 128 >= n_ranks:
+    elif exact_width and h // 128 >= n_ranks:
         # Balanced ownership of the h // 128 lane tiles: rank r keeps
         # tiles(r) = base + (r < extra) tiles from tile r * base + min(r, extra)
         # (Qwen3.8-Flash: 3, 3, 3, 3, 2, 2, 2, 2 tiles of 128), the same columns
@@ -769,31 +912,477 @@ def _kernel(
 
         for copy in scatter:
             copy.wait_send()
-        return
-    if hp != h:
-        acc_bf16[:, h:] = jnp.zeros((m, hp - h), acc_bf16.dtype)
-        acc_bf16[:, :h] = acc_ref[...].astype(acc_bf16.dtype)
     else:
-        acc_bf16[...] = acc_ref[...].astype(acc_bf16.dtype)
-    all_to_all_sum(lambda d: acc_bf16.at[:, pl.ds(d * chunk, chunk)], red)
-    col = pl.multiple_of(me * chunk, chunk)
-    gather = [
-        pltpu.make_async_remote_copy(
-            red,
-            out_ref.at[:, pl.ds(col, chunk)],
-            ag_send.at[d],
-            ag_recv,
-            device_id=(jnp.int32(d),),
-            device_id_type=pl.DeviceIdType.MESH,
-        )
-        for d in range(n_ranks)
-    ]
-    for copy in gather:
-        copy.start()
-    pltpu.make_async_copy(out_ref, out_ref, ag_recv).wait()
-    for copy in gather:
-        copy.wait_send()
+        if hp != h:
+            acc_bf16[:, h:] = jnp.zeros((m, hp - h), acc_bf16.dtype)
+            acc_bf16[:, :h] = acc_ref[...].astype(acc_bf16.dtype)
+        else:
+            acc_bf16[...] = acc_ref[...].astype(acc_bf16.dtype)
+        all_to_all_sum(lambda d: acc_bf16.at[:, pl.ds(d * chunk, chunk)], red)
+        col = pl.multiple_of(me * chunk, chunk)
+        gather = [
+            pltpu.make_async_remote_copy(
+                red,
+                out_ref.at[:, pl.ds(col, chunk)],
+                ag_send.at[d],
+                ag_recv,
+                device_id=(jnp.int32(d),),
+                device_id_type=pl.DeviceIdType.MESH,
+            )
+            for d in range(n_ranks)
+        ]
+        for copy in gather:
+            copy.start()
+        pltpu.make_async_copy(out_ref, out_ref, ag_recv).wait()
+        for copy in gather:
+            copy.wait_send()
 
+    if hc is not None:
+        _hc_epilogue_run(hc, hc_refs, hc_prefetches, out_ref, acc_ref, m, h)
+
+
+
+# ---------------------------------------------------------------------------
+# FUSED_MOE_DECODE_FUSE_HC (Wave 8A DD1): lossless HyperConnection epilogue
+# inside fused_moe_decode.
+#
+# Immediately after the TP all-reduce lands the reduced [m, H] MoE output in
+# out_ref[:, :H] (still in VMEM), runs either:
+#   - hc_mode="combine_only": h_next = bf16(f32(h_prev) + f32(moe) * prev_inj)
+#     (for layers immediately preceding a PLE layer).
+#   - hc_mode="combine_mix": combine + per-branch RMSNorm + next_hc low-rank
+#     down/SiLU/up mix + optional next_inj gate (44-46 non-PLE layers + layer 47
+#     into hyper_connection_mixer).
+# Every expression and BF16 rounding boundary reproduces hc_decode.py /
+# GatedResidual.{combine,mix} exactly. Weight & h_prev DMAs start ahead of the
+# ICI all-reduce barrier, and Phase B2 reuses dead acc_ref [m, H] f32 in
+# r_chunk-row pieces so declared VMEM stays <= 54.5 MiB even at T=448.
+
+
+def _hc_row_chunk(m: int) -> int:
+    """Row chunk height dividing m (16, 32, or 64) for streaming HC HBM stores
+    and Phase B2 up-projection."""
+    if m % 64 == 0:
+        return 64
+    if m % 32 == 0:
+        return 32
+    return 16
+
+
+def _hc_lowrank_pad(lowrank: int) -> int:
+    """Pad lowrank to a multiple of 128 so every HC VMEM buffer is (8, 128) aligned."""
+    return -(-int(lowrank) // 128) * 128
+
+
+def hc_epilogue_vmem_bytes(
+    m: int,
+    h: int,
+    branches: int,
+    lowrank_pad: int,
+    hc_mode: str,
+    next_inject: bool,
+    hc_wb: int = 2,
+) -> int:
+    """Extra VMEM bytes declared by the fused HC epilogue for `m` padded rows."""
+    bf16, f32 = 2, 4
+    r_chunk = _hc_row_chunk(m)
+    prev_inj_b = m * 128 * f32
+    stage_b = 2 * r_chunk * h * bf16
+    if hc_mode == "combine_only":
+        return prev_inj_b + stage_b
+    norm_b = m * (branches * h) * bf16
+    w_ring_b = hc_wb * lowrank_pad * h * bf16
+    hc_w_b = 16 * h * bf16
+    inj_b = (branches * 16 * h * bf16 + m * 128 * f32) if next_inject else 0
+    return prev_inj_b + stage_b + norm_b + w_ring_b + hc_w_b + inj_b
+
+
+def _unpack_hc_refs(hc, hc_refs):
+    """Unpack (prev_inj_vm, h_prev_hbm, hc_w_hbm, hc_down_hbm, hc_up_t_hbm,
+    hc_injw_hbm, h_next_hbm, next_inj_vm, scratch_tuple)."""
+    hc_mode, branches, lowrank_pad, eps, next_inject, hc_wb = hc
+    idx = 0
+    prev_inj_vm = hc_refs[idx]; idx += 1
+    h_prev_hbm = hc_refs[idx]; idx += 1
+    if hc_mode == "combine_mix":
+        hc_w_hbm = hc_refs[idx]; idx += 1
+        hc_down_hbm = hc_refs[idx]; idx += 1
+        hc_up_t_hbm = hc_refs[idx]; idx += 1
+        hc_injw_hbm = hc_refs[idx] if next_inject else None
+        if next_inject:
+            idx += 1
+    else:
+        hc_w_hbm = hc_down_hbm = hc_up_t_hbm = hc_injw_hbm = None
+    h_next_hbm = hc_refs[idx]; idx += 1
+    next_inj_vm = hc_refs[idx] if (hc_mode == "combine_mix" and next_inject) else None
+    if next_inj_vm is not None:
+        idx += 1
+    scratch = hc_refs[idx:]
+    want_scr = 2 if hc_mode == "combine_only" else (6 if next_inject else 5)
+    if len(scratch) != want_scr:
+        raise ValueError(
+            f"_unpack_hc_refs({hc_mode}, next_inject={next_inject}): "
+            f"expected {want_scr} scratch refs, got {len(scratch)} "
+            f"(total hc_refs={len(hc_refs)})"
+        )
+    return (
+        prev_inj_vm,
+        h_prev_hbm,
+        hc_w_hbm,
+        hc_down_hbm,
+        hc_up_t_hbm,
+        hc_injw_hbm,
+        h_next_hbm,
+        next_inj_vm,
+        scratch,
+    )
+
+
+def _hc_epilogue_prefetch(hc, hc_refs, m, h):
+    """Start async HBM->VMEM DMAs for HC weights and branch 0 of h_prev ahead
+    of the ICI all-reduce barrier."""
+    hc_mode, branches, lowrank_pad, eps, next_inject, hc_wb = hc
+    (
+        _prev_inj_vm,
+        h_prev_hbm,
+        hc_w_hbm,
+        hc_down_hbm,
+        _hc_up_t_hbm,
+        hc_injw_hbm,
+        _h_next_hbm,
+        _next_inj_vm,
+        scratch,
+    ) = _unpack_hc_refs(hc, hc_refs)
+    r_chunk = _hc_row_chunk(m)
+    if hc_mode == "combine_only":
+        hc_stage, hc_sem = scratch
+        c0 = pltpu.make_async_copy(
+            h_prev_hbm.at[pl.ds(0, r_chunk), pl.ds(0, h)],
+            hc_stage.at[0],
+            hc_sem.at[0],
+        )
+        c0.start()
+        return (c0,)
+    if next_inject:
+        norm_vm, hc_stage, hc_w_ring, hc_w_vm, hc_injw_vm, hc_sem = scratch
+    else:
+        norm_vm, hc_stage, hc_w_ring, hc_w_vm, hc_sem = scratch
+        hc_injw_vm = None
+    c_h0 = pltpu.make_async_copy(
+        h_prev_hbm.at[:, pl.ds(0, h)],
+        norm_vm.at[:, pl.ds(0, h)],
+        hc_sem.at[0],
+    )
+    c_w = pltpu.make_async_copy(hc_w_hbm, hc_w_vm, hc_sem.at[8])
+    c_d0 = pltpu.make_async_copy(hc_down_hbm.at[0], hc_w_ring.at[0], hc_sem.at[6])
+    c_h0.start()
+    c_w.start()
+    c_d0.start()
+    c_inj = None
+    if next_inject:
+        c_inj = pltpu.make_async_copy(hc_injw_hbm, hc_injw_vm, hc_sem.at[9])
+        c_inj.start()
+    return (c_h0, c_w, c_d0, c_inj)
+
+
+def _hc_epilogue_run(hc, hc_refs, prefetches, out_ref, acc_ref, m, h):
+    """Execute the fused HC combine / combine_mix epilogue after out_ref[:, :h]
+    holds the all-reduced MoE output."""
+    hc_mode, branches, lowrank_pad, eps, next_inject, hc_wb = hc
+    (
+        prev_inj_vm,
+        h_prev_hbm,
+        _hc_w_hbm,
+        hc_down_hbm,
+        hc_up_t_hbm,
+        _hc_injw_hbm,
+        h_next_hbm,
+        next_inj_vm,
+        scratch,
+    ) = _unpack_hc_refs(hc, hc_refs)
+    f32, bf16 = jnp.float32, out_ref.dtype
+    r_chunk = _hc_row_chunk(m)
+    n_chunks = m // r_chunk
+
+    def lane_col(vals, col):
+        lanes = lax.broadcasted_iota(jnp.int32, vals.shape, 1)
+        return jnp.sum(jnp.where(lanes == col, vals, 0.0), axis=1, keepdims=True)
+
+    if hc_mode == "combine_only":
+        hc_stage, hc_sem = scratch
+        # Double-buffered load into hc_stage[0..1] (sem 0..1) and in-place
+        # store back to h_next_hbm (sem 2..3). Wait load -> compute -> store ->
+        # wait store before reusing slot.
+        total = branches * n_chunks
+        pending_load = [prefetches[0], None]
+        pending_store = [None, None]
+        for idx in range(total):
+            b = idx // n_chunks
+            ci = idx % n_chunks
+            r0 = ci * r_chunk
+            s = idx % 2
+            pending_load[s].wait()
+            # Start prefetch of next chunk into the other slot if free.
+            if idx + 1 < total:
+                nb_i = (idx + 1) // n_chunks
+                nc_i = (idx + 1) % n_chunks
+                ns = (idx + 1) % 2
+                if pending_store[ns] is not None:
+                    pending_store[ns].wait()
+                    pending_store[ns] = None
+                cp_in = pltpu.make_async_copy(
+                    h_prev_hbm.at[pl.ds(nc_i * r_chunk, r_chunk), pl.ds(nb_i * h, h)],
+                    hc_stage.at[ns],
+                    hc_sem.at[ns],
+                )
+                cp_in.start()
+                pending_load[ns] = cp_in
+            h_prev_c = hc_stage[s].astype(f32)
+            block_c = out_ref[pl.ds(r0, r_chunk), pl.ds(0, h)].astype(f32)
+            inj_c = lane_col(prev_inj_vm[pl.ds(r0, r_chunk), :], b)
+            hc_stage[s] = (h_prev_c + block_c * inj_c).astype(bf16)
+            cp_out = pltpu.make_async_copy(
+                hc_stage.at[s],
+                h_next_hbm.at[pl.ds(r0, r_chunk), pl.ds(b * h, h)],
+                hc_sem.at[2 + s],
+            )
+            cp_out.start()
+            pending_store[s] = cp_out
+        for st in pending_store:
+            if st is not None:
+                st.wait()
+        return
+
+    # combine_mix
+    if next_inject:
+        norm_vm, hc_stage, hc_w_ring, hc_w_vm, hc_injw_vm, hc_sem = scratch
+    else:
+        norm_vm, hc_stage, hc_w_ring, hc_w_vm, hc_sem = scratch
+        hc_injw_vm = None
+    c_h0, c_w, c_d0, c_inj = prefetches
+    c_w.wait()
+    if next_inject:
+        c_inj.wait()
+    hc_w_all = hc_w_vm[...].astype(f32)  # [8, h], rows 0..branches-1 are branch weights
+
+    # Phase A: stream h_prev branch-by-branch into norm_vm[:, b*h:(b+1)*h],
+    # combine with moe_out (still in out_ref[:, :h]), async store h_next via
+    # hc_stage[0..1], RMSNorm in 32-row pieces (exact hc_decode.py order), and
+    # accumulate next_inj into next_inj_vm[:, :branches].
+    h_loads = [c_h0] + [None] * (branches - 1)
+    pending_stores = [None, None]
+    sub_rows = 32 if r_chunk == 64 else r_chunk
+    n_sub = r_chunk // sub_rows
+    for b in range(branches):
+        h_loads[b].wait()
+        if b + 1 < branches:
+            cp_hb = pltpu.make_async_copy(
+                h_prev_hbm.at[:, pl.ds((b + 1) * h, h)],
+                norm_vm.at[:, pl.ds((b + 1) * h, h)],
+                hc_sem.at[b + 1],
+            )
+            cp_hb.start()
+            h_loads[b + 1] = cp_hb
+        w_b = hc_w_all[b : b + 1, :]  # [1, h]
+        injw_b = hc_injw_vm[b].astype(f32) if next_inject else None  # [8, h]
+        for ci in range(n_chunks):
+            g_idx = b * n_chunks + ci
+            s = g_idx % 2
+            if pending_stores[s] is not None:
+                pending_stores[s].wait()
+                pending_stores[s] = None
+            r0 = ci * r_chunk
+            for si in range(n_sub):
+                rs = r0 + si * sub_rows
+                ds_r = pl.ds(rs, sub_rows)
+                ds_s = pl.ds(si * sub_rows, sub_rows)
+                blk = out_ref[ds_r, pl.ds(0, h)].astype(f32)
+                pinj = lane_col(prev_inj_vm[ds_r, :], b)
+                h_val = (
+                    norm_vm[ds_r, pl.ds(b * h, h)].astype(f32) + blk * pinj
+                ).astype(bf16)
+                hc_stage[s, ds_s, :] = h_val
+                v32 = h_val.astype(f32)
+                var = jnp.sum(v32 * v32, axis=-1, keepdims=True) / h
+                norm_b = (v32 * lax.rsqrt(var + eps) * (1.0 + w_b)).astype(bf16)
+                norm_vm[ds_r, pl.ds(b * h, h)] = norm_b
+                if next_inject:
+                    n32 = norm_b.astype(f32)
+                    lanes128 = lax.broadcasted_iota(jnp.int32, (sub_rows, 128), 1)
+                    part = jnp.zeros((sub_rows, 128), f32)
+                    for j in range(branches):
+                        iw = injw_b[j : j + 1, :]
+                        col_j = jnp.sum(n32 * iw, axis=1, keepdims=True)
+                        part = jnp.where(lanes128 == j, col_j, part)
+                    if b == 0:
+                        next_inj_vm[ds_r, :] = part
+                    else:
+                        acc_inj = next_inj_vm[ds_r, :] + part
+                        if b == branches - 1:
+                            acc_inj = acc_inj.astype(bf16).astype(f32)
+                            acc_inj = 2.0 * jax.nn.sigmoid(acc_inj / branches)
+                        next_inj_vm[ds_r, :] = acc_inj
+            cp_st = pltpu.make_async_copy(
+                hc_stage.at[s],
+                h_next_hbm.at[pl.ds(r0, r_chunk), pl.ds(b * h, h)],
+                hc_sem.at[4 + s],
+            )
+            cp_st.start()
+            pending_stores[s] = cp_st
+
+    # Phase B1 + B2: stream all 4 down branches then all 4 up_t branches through
+    # hc_w_ring[0..hc_wb-1], reading every weight from HBM exactly once.
+    def start_w(step):
+        slot = step % hc_wb
+        src = (
+            hc_down_hbm.at[step]
+            if step < branches
+            else hc_up_t_hbm.at[step - branches]
+        )
+        cp = pltpu.make_async_copy(src, hc_w_ring.at[slot], hc_sem.at[6 + slot])
+        cp.start()
+        return cp
+
+    w_copies = [c_d0] + [None] * (hc_wb - 1)
+    nt = (((1,), (1,)), ((), ()))
+    nn = (((1,), (0,)), ((), ()))
+
+    # Phase B1: down projection over all m rows, summed across branches in f32.
+    down_acc = None
+    for b in range(branches):
+        slot = b % hc_wb
+        w_copies[slot].wait()
+        if hc_wb > 1:
+            nxt = b + 1
+            w_copies[nxt % hc_wb] = start_w(nxt)
+        part = lax.dot_general(
+            norm_vm[:, pl.ds(b * h, h)],
+            hc_w_ring[slot],
+            dimension_numbers=nt,
+            preferred_element_type=f32,
+        )
+        down_acc = part if down_acc is None else down_acc + part
+        if hc_wb == 1:
+            w_copies[0] = start_w(b + 1)
+
+    gate = (down_acc.astype(bf16) / branches).astype(bf16)
+    gate = jax.nn.silu(gate.astype(f32)).astype(bf16)
+
+    # Phase B2: up_t projection + sigmoid * norm + mean in r_chunk-row pieces,
+    # reusing dead acc_ref [m, h] f32 and writing final mixed into out_ref[:, :h].
+    for b in range(branches):
+        step = branches + b
+        slot = step % hc_wb
+        w_copies[slot].wait()
+        if hc_wb > 1 and step + 1 < 2 * branches:
+            w_copies[(step + 1) % hc_wb] = start_w(step + 1)
+        w_up = hc_w_ring[slot]
+        for ci in range(n_chunks):
+            r0 = ci * r_chunk
+            ds_r = pl.ds(r0, r_chunk)
+            logits = (
+                lax.dot_general(
+                    gate[r0 : r0 + r_chunk, :],
+                    w_up,
+                    dimension_numbers=nn,
+                    preferred_element_type=f32,
+                )
+                .astype(bf16)
+                .astype(f32)
+            )
+            weighted = jax.nn.sigmoid(logits) * norm_vm[
+                ds_r, pl.ds(b * h, h)
+            ].astype(f32)
+            if b == 0:
+                acc_ref[ds_r, :] = weighted
+            else:
+                acc_ref[ds_r, :] = acc_ref[ds_r, :] + weighted
+            if b == branches - 1:
+                out_ref[ds_r, pl.ds(0, h)] = (acc_ref[ds_r, :] / branches).astype(bf16)
+        if hc_wb == 1 and step + 1 < 2 * branches:
+            w_copies[0] = start_w(step + 1)
+
+    # Ensure the final h_next HBM stores have completed before returning.
+    for st in pending_stores:
+        if st is not None:
+            st.wait()
+
+
+def hc_combine_jax(h_prev, moe_out, prev_inj, *, branches: int):
+    """Pure-JAX reference for combine_only (used as >max_tokens fallback)."""
+    h = moe_out.shape[-1]
+    f32 = jnp.float32
+    parts = [
+        (
+            h_prev[:, b * h : (b + 1) * h].astype(f32)
+            + moe_out.astype(f32) * prev_inj[:, b : b + 1].astype(f32)
+        ).astype(h_prev.dtype)
+        for b in range(branches)
+    ]
+    return jnp.concatenate(parts, axis=-1)
+
+
+def hc_combine_mix_jax(
+    h_prev,
+    moe_out,
+    prev_inj,
+    hc_w,
+    hc_down,
+    hc_up_t,
+    hc_injw=None,
+    *,
+    branches: int,
+    eps: float,
+):
+    """Pure-JAX reference for combine_mix (used as >max_tokens fallback).
+
+    Weight layouts match the fused kernel's pre-packed buffers:
+      hc_w [8, H], hc_down [branches, lowrank_pad, H],
+      hc_up_t [branches, lowrank_pad, H], hc_injw [branches, 8, H] or None.
+    """
+    f32, bf16 = jnp.float32, h_prev.dtype
+    h = moe_out.shape[-1]
+    h_next = hc_combine_jax(h_prev, moe_out, prev_inj, branches=branches)
+    norms = []
+    for b in range(branches):
+        v = h_next[:, b * h : (b + 1) * h].astype(f32)
+        var = jnp.mean(v * v, axis=-1, keepdims=True)
+        n = (v * lax.rsqrt(var + eps) * (1.0 + hc_w[b : b + 1, :].astype(f32))).astype(
+            bf16
+        )
+        norms.append(n)
+    down_acc = None
+    for b in range(branches):
+        p = lax.dot_general(
+            norms[b], hc_down[b], (((1,), (1,)), ((), ())), preferred_element_type=f32
+        )
+        down_acc = p if down_acc is None else down_acc + p
+    gate = (down_acc.astype(bf16) / branches).astype(bf16)
+    gate = jax.nn.silu(gate.astype(f32)).astype(bf16)
+    mixed = None
+    for b in range(branches):
+        logits = (
+            lax.dot_general(
+                gate, hc_up_t[b], (((1,), (0,)), ((), ())), preferred_element_type=f32
+            )
+            .astype(bf16)
+            .astype(f32)
+        )
+        w_n = jax.nn.sigmoid(logits) * norms[b].astype(f32)
+        mixed = w_n if mixed is None else mixed + w_n
+    mixed = (mixed / branches).astype(bf16)
+    next_inj = None
+    if hc_injw is not None:
+        inj_cols = []
+        for j in range(branches):
+            s = None
+            for b in range(branches):
+                t = norms[b].astype(f32) * hc_injw[b, j : j + 1, :].astype(f32)
+                s = t if s is None else s + t
+            inj_cols.append(jnp.sum(s, axis=-1, keepdims=True))
+        inj_logits = jnp.concatenate(inj_cols, axis=-1).astype(bf16).astype(f32)
+        next_inj = 2.0 * jax.nn.sigmoid(inj_logits / branches)
+    return mixed, h_next, next_inj
 
 # The AR2D exchange (_ar2d_exchange): its streams, each with its own send and
 # receive semaphore, and the one shape it serves.
@@ -805,18 +1394,28 @@ _AR2D_HIDDEN = 2560
 _DELAY_STEP_NS = 50_000
 
 
-def ar2d_applies(m, h, n_ranks, min_tokens, scatter_rows=False, whole_experts=True):
+def ar2d_rows(m, any16=False):
+    """Row count used inside the AR2D exchange: m rounded up to a multiple of
+    64 when `any16` is True, else m unchanged."""
+    return -(-m // 64) * 64 if any16 else m
+
+
+def ar2d_applies(
+    m, h, n_ranks, min_tokens, scatter_rows=False, whole_experts=True, any16=False
+):
     """Whether an m-row call (m padded to 16) runs the AR2D exchange in place of
     the all-to-all + all-gather: FUSED_MOE_DECODE_KERNEL_AR2D_MIN_TOKENS set and
     at most m, 8 ranks, hidden 2560, the TP all-reduce output, whole experts,
-    and m / 4 a multiple of 16 so every copied region is whole bf16 tiles."""
+    and m a multiple of 64 (or any multiple of 16 when `any16=True`, which pads
+    exchange scratch to ar2d_rows(m, True) and slices [:m] on final writeout)."""
+    row_ok = (m % 16 == 0) if any16 else (m % 64 == 0)
     return (
         0 < min_tokens <= m
         and n_ranks == _AR2D_RANKS
         and h == _AR2D_HIDDEN
         and not scatter_rows
         and whole_experts
-        and m % 64 == 0
+        and row_ok
     )
 
 
@@ -833,7 +1432,7 @@ def _ar2d_scratch(m, h, wire):
 
 def _ar2d_exchange(
     me, barrier, n_ranks, acc_ref, a, s1_recv, af, out_ref, ssem, rsem, bufs, m, h,
-    delay_ns, partial_ref,
+    delay_ns, partial_ref, m_ar=None,
 ):
     """The TP all-reduce of acc_ref [m, h] f32 into out_ref[:, :h] over the
     chip mate (me ^ 1) and the two neighbours (me ^ 2, me ^ 4), me the mesh
@@ -866,7 +1465,8 @@ def _ar2d_exchange(
     r1x, r1y, b0, b1, r2y, r2x, b0f, b1f = bufs
     f32, bf16 = jnp.float32, a.dtype
     half, part = h // 2, h // 4
-    rh, rq = m // 2, m // 4
+    m_ex = m if m_ar is None else m_ar
+    rh, rq = m_ex // 2, m_ex // 4
     c, yb, xb = me % 2, (me // 2) % 2, me // 4
     idx = {name: k for k, name in enumerate(AR2D_STREAMS)}
 
@@ -907,7 +1507,7 @@ def _ar2d_exchange(
     pl.semaphore_wait(barrier, n_ranks)
     a[...] = acc_ref[...].astype(bf16)
     if partial_ref is not None:
-        partial_ref[...] = acc_ref[...]
+        partial_ref[...] = acc_ref[:m, :] if m_ex != m else acc_ref[...]
     own = pl.multiple_of(c * half, 128)
     mate = pl.multiple_of((1 - c) * half, 128)
 
@@ -980,11 +1580,12 @@ def _ar2d_exchange(
     for d in d_r4:
         d.wait_recv()
 
-    d_s3 = copy(af, out_ref.at[:, pl.ds(own, half)], "s3", me ^ 1)
+    af_out = af.at[pl.ds(0, m), :] if m_ex != m else af
+    d_s3 = copy(af_out, out_ref.at[:, pl.ds(own, half)], "s3", me ^ 1)
     d_s3.start()
 
     def store_own(c0):
-        out_ref[:, c0 : c0 + half] = af[...]
+        out_ref[:, c0 : c0 + half] = af[:m, :] if m_ex != m else af[...]
 
     per_half(store_own)
     d_s3.wait_recv()
@@ -1044,25 +1645,46 @@ def _folded_kernel(
     the output is bitwise the same; only rows past `tokens`, which no caller
     reads, differ.
     """
-    refs_any: Any = refs
-    gate_ref, refs_any = (refs_any[0], refs_any[1:]) if gate else (None, refs_any)
+    gate_ref, refs = (refs[0], refs[1:]) if gate else (None, refs)
+    hc = kwargs.get("hc")
+    hc_prev_inj = None
+    if hc is not None:
+        hc_prev_inj, refs = refs[0], refs[1:]
     # The routed mode's "hbm" block lists take a second, HBM output as the
     # staging buffer of their copy into SMEM.
     routed = kwargs.get("routed")
     staged = routed is not None and routed[2] == "hbm"
-    hbm, out_ref = refs_any[:8], refs_any[8]
+    hbm, refs = refs[:8], refs[8:]
+    hc_hbm = ()
+    if hc is not None:
+        hc_mode, _br, _lr, _eps, hc_inj, _wb = hc
+        n_hc_hbm = 1 if hc_mode == "combine_only" else (5 if hc_inj else 4)
+        hc_hbm, refs = refs[:n_hc_hbm], refs[n_hc_hbm:]
+    out_ref, refs = refs[0], refs[1:]
     if ar2d_partials:
         # Test-only second output: the rank's bf16 partial (see _ar2d_exchange).
-        kwargs["ar2d_partial_ref"], refs_any = refs_any[9], refs_any[:9] + refs_any[10:]
-    tab_hbm, scratch = (refs_any[9], refs_any[10:]) if staged else (None, refs_any[9:])
+        kwargs["ar2d_partial_ref"], refs = refs[0], refs[1:]
+    tab_hbm, refs = (refs[0], refs[1:]) if staged else (None, refs)
+    hc_outs = ()
+    if hc is not None:
+        hc_mode, _br, _lr, _eps, hc_inj, _wb = hc
+        n_hc_out = 2 if (hc_mode == "combine_mix" and hc_inj) else 1
+        hc_outs, refs = refs[:n_hc_out], refs[n_hc_out:]
+    scratch = refs
     pad = m - tokens
-    xpad_ref: Any = None
     if pad:
-        *scratch_list, coeff_ref, shared_gate_ref, xpad_ref = scratch
+        *scratch, coeff_ref, shared_gate_ref, xpad_ref = scratch
     else:
-        *scratch_list, coeff_ref, shared_gate_ref = scratch
+        *scratch, coeff_ref, shared_gate_ref = scratch
+    hc_scratch = ()
+    if hc is not None:
+        hc_mode, _br, _lr, _eps, hc_inj, _wb = hc
+        n_hc_scr = 2 if hc_mode == "combine_only" else (6 if hc_inj else 5)
+        hc_scratch, scratch = scratch[-n_hc_scr:], scratch[:-n_hc_scr]
     if staged:
-        scratch_list = [*scratch_list, tab_hbm]
+        scratch = [*scratch, tab_hbm]
+    if hc is not None:
+        scratch = [*scratch, hc_prev_inj, *hc_hbm, *hc_outs, *hc_scratch]
     f32 = jnp.float32
     h = x_ref.shape[1]
     if pad:
@@ -1111,14 +1733,12 @@ def _folded_kernel(
     if gate is None:
         g = jnp.ones((m, 1), f32)
     elif gate == "xla":
-        assert gate_ref is not None
         g = gate_ref[...]
         if pad:
             g = jnp.concatenate([g, jnp.ones((pad, 1), f32)], axis=0)
     else:
         # w_g repeated over 128 rows, so the MXU returns the gate already
         # broadcast over lanes (an N=1 dot does not lower).
-        assert gate_ref is not None
         wg = gate_ref[...].astype(x_ref.dtype)
         wg = wg if wg.shape[0] == 1 else wg.T
         g = jax.nn.sigmoid(
@@ -1135,7 +1755,7 @@ def _folded_kernel(
         g = jnp.where(keep, g, 0.5)
     shared_gate_ref[...] = jnp.broadcast_to(g, (m, 128))
 
-    cast(Any, _kernel)(
+    _kernel(
         _ActiveBits(groups),
         rank_ref,
         x_src,
@@ -1143,7 +1763,7 @@ def _folded_kernel(
         shared_gate_ref,
         *hbm,
         out_ref,
-        *scratch_list,
+        *scratch,
         m=m,
         experts=experts,
         folded=True,
@@ -1222,6 +1842,9 @@ def _weight_ring_depth(h, i, weight_dtype):
 # measured (1-256), its deeper ring keeping more of the expert in flight.
 _I_BLOCKS = (256, 128)
 _VMEM_RESERVE = 8 << 20
+# Headroom reserved for Mosaic compiler scratch when whole-expert ring depth
+# adapts to large token counts (FUSED_MOE_DECODE_KERNEL_VMEM_FIT_RING).
+_WHOLE_VMEM_HEADROOM = 12 << 20
 
 
 def _unit_bytes(h, width, wt):
@@ -1229,7 +1852,9 @@ def _unit_bytes(h, width, wt):
     return 3 * h * width * wt + (2 * width + h) * 4
 
 
-def _token_side_bytes(m, h, i_s, experts, n_ranks, wt, ar2d=False):
+def _token_side_bytes(
+    m, h, i_s, experts, n_ranks, wt, ar2d=False, ar2d_any16=False
+):
     """Everything the call declares but the routed weight ring: the shared
     expert (counted at 2 bytes per weight, its widest dtype) and the
     token-proportional buffers. ar2d: the exchange's buffers are the AR2D
@@ -1237,6 +1862,7 @@ def _token_side_bytes(m, h, i_s, experts, n_ranks, wt, ar2d=False):
     f32, bf16 = 4, 2
     shared = _unit_bytes(h, i_s, max(wt, bf16))
     hp = _padded_hidden(h, n_ranks)
+    m_ar = ar2d_rows(m, ar2d_any16) if ar2d else m
     if ar2d:
         part = h // 4
         exchange = (
@@ -1261,19 +1887,38 @@ def _token_side_bytes(m, h, i_s, experts, n_ranks, wt, ar2d=False):
         + hp * bf16  # output
         + h * wt  # quantized hidden
         + (h // _Q_BLOCK) * 128 * f32  # per-block row scales, over lanes
-        + h * f32  # accumulator
+    ) + m_ar * (
+        h * f32  # accumulator
         + exchange
     )
     return shared + rows
 
 
-def plan_weight_ring(m, h, i, i_s, experts, n_ranks, weight_dtype, i_block=None):
+def plan_weight_ring(
+    m,
+    h,
+    i,
+    i_s,
+    experts,
+    n_ranks,
+    weight_dtype,
+    i_block=None,
+    *,
+    vmem_fit_ring=False,
+    routed=None,
+    ar2d_min_tokens=0,
+    ar2d_any16=False,
+    hc_extra_bytes=0,
+):
     """(ib, nb) for `m` padded tokens: the block width (None for whole
     experts) and the ring depth, chosen at trace time.
 
     Whole experts, depth _weight_ring_depth, whenever three whole-expert slots
     alone fit VMEM: the decision depends on the expert's size only, so small
     experts (Qwen3.5, GLM-5.2 at TP) never switch mode with the token count.
+    When `vmem_fit_ring=True`, the whole-expert ring depth shrinks down to 3
+    at large token counts so declared VMEM stays >= _WHOLE_VMEM_HEADROOM below
+    capacity (bitwise identical output; unblocks m=448/512 on v7x).
     Otherwise (or when i_block forces it) each expert streams in blocks of ib
     intermediate columns, ib the first of _I_BLOCKS narrower than and dividing
     i, the ring as deep as fits beside the token-side buffers (3 to
@@ -1284,7 +1929,30 @@ def plan_weight_ring(m, h, i, i_s, experts, n_ranks, weight_dtype, i_block=None)
     if i_block is None:
         widths = [w for w in _I_BLOCKS if w < i and i % w == 0]
         if 3 * _unit_bytes(h, i, wt) <= capacity or not widths:
-            return None, _weight_ring_depth(h, i, weight_dtype)
+            nb_default = _weight_ring_depth(h, i, weight_dtype)
+            if not vmem_fit_ring:
+                return None, nb_default
+            ar2d = ar2d_applies(
+                m,
+                h,
+                n_ranks,
+                ar2d_min_tokens,
+                whole_experts=True,
+                any16=ar2d_any16,
+            )
+            tok = _token_side_bytes(
+                m, h, i_s, experts, n_ranks, wt, ar2d=ar2d, ar2d_any16=ar2d_any16
+            )
+            extra = (
+                0
+                if routed is None
+                else _routed_bytes(
+                    m, h, routed[1], wt, 2 if len(routed) > 4 and routed[4] else 1
+                )
+            )
+            free = capacity - _WHOLE_VMEM_HEADROOM - tok - extra - hc_extra_bytes
+            fit_nb = free // _unit_bytes(h, i, wt)
+            return None, max(3, min(nb_default, fit_nb))
     elif i % i_block or i_block % 128:
         raise ValueError(f"i_block {i_block} must divide i={i} in lanes of 128")
     else:
@@ -1299,6 +1967,7 @@ def plan_weight_ring(m, h, i, i_s, experts, n_ranks, weight_dtype, i_block=None)
             - _VMEM_RESERVE
             - live
             - _token_side_bytes(m, h, i_s, experts, n_ranks, wt)
+            - hc_extra_bytes
         )
         return free // _unit_bytes(h, w, wt)
 
@@ -1326,17 +1995,50 @@ def routed_tile_rows(m):
 
 
 def vmem_bytes(
-    tokens, h, i, i_s, experts, n_ranks, weight_dtype, routed=None, ar2d_min_tokens=0
+    tokens,
+    h,
+    i,
+    i_s,
+    experts,
+    n_ranks,
+    weight_dtype,
+    routed=None,
+    ar2d_min_tokens=0,
+    ar2d_any16=False,
+    vmem_fit_ring=False,
+    hc_extra_bytes=0,
 ):
     """VMEM the call declares for `tokens` rows: its VMEM operands, output and
     scratch (compiler temporaries excluded). The weight ring takes about half
     of VMEM, so the token-proportional buffers bound the rows one call takes.
-    routed: the (block, tile_rows) the call runs with, None for dense.
-    ar2d_min_tokens: FUSED_MOE_DECODE_KERNEL_AR2D_MIN_TOKENS (see ar2d_applies)."""
+    routed: the (block, tile_rows, ...) the call runs with, None for dense.
+    ar2d_min_tokens: FUSED_MOE_DECODE_KERNEL_AR2D_MIN_TOKENS (see ar2d_applies).
+    ar2d_any16: FUSED_MOE_DECODE_KERNEL_AR2D_ANY16 (see ar2d_applies).
+    vmem_fit_ring: FUSED_MOE_DECODE_KERNEL_VMEM_FIT_RING (see plan_weight_ring)."""
     m = tokens + (-tokens) % 16
     wt = jnp.dtype(weight_dtype).itemsize
-    ib, nb = plan_weight_ring(m, h, i, i_s, experts, n_ranks, weight_dtype)
-    ar2d = ar2d_applies(m, h, n_ranks, ar2d_min_tokens, whole_experts=ib is None)
+    ib, nb = plan_weight_ring(
+        m,
+        h,
+        i,
+        i_s,
+        experts,
+        n_ranks,
+        weight_dtype,
+        vmem_fit_ring=vmem_fit_ring,
+        routed=routed,
+        ar2d_min_tokens=ar2d_min_tokens,
+        ar2d_any16=ar2d_any16,
+        hc_extra_bytes=hc_extra_bytes,
+    )
+    ar2d = ar2d_applies(
+        m,
+        h,
+        n_ranks,
+        ar2d_min_tokens,
+        whole_experts=ib is None,
+        any16=ar2d_any16,
+    )
     extra = (
         0
         if routed is None
@@ -1344,8 +2046,9 @@ def vmem_bytes(
     )
     return (
         nb * _unit_bytes(h, i if ib is None else ib, wt)
-        + _token_side_bytes(m, h, i_s, experts, n_ranks, wt, ar2d)
+        + _token_side_bytes(m, h, i_s, experts, n_ranks, wt, ar2d, ar2d_any16)
         + extra
+        + hc_extra_bytes
     )
 
 
@@ -1374,10 +2077,14 @@ def fused_moe_decode(
     gate_in_kernel=False,
     routed=None,
     ar2d_min_tokens=0,
+    ar2d_any16=False,
     ar2d_delay_ns=None,
     ar2d_partials=False,
     exact_width=False,
     valid_rows=False,
+    vmem_fit_ring=False,
+    hc_config=None,
+    hc_args=None,
 ):
     """Per-rank body; call inside shard_map over the TP mesh.
 
@@ -1478,12 +2185,6 @@ def fused_moe_decode(
     experts, i, _ = w2.shape
     pad = (-tokens) % 16
     m = tokens + pad
-    expert_parallel = False
-    gate: str | None = None
-    gate_operands: list[Any] = []
-    active: Any = None
-    coeff: Any = None
-    shared_gate: Any = None
     if routed is not None:
         if not fold or rows is not None or i_block is not None:
             raise ValueError("routed needs fold, the all-reduce output and whole experts")
@@ -1527,22 +2228,68 @@ def fused_moe_decode(
         )
     i_s = shared_w2.shape[0]
     weight_dtype = w1.dtype
-    ib, nb = plan_weight_ring(m, h, i, i_s, experts, n_ranks, weight_dtype, i_block)
+    hc_spec = None
+    hc_extra_bytes = 0
+    if hc_config is not None:
+        if not fold or rows is not None:
+            raise ValueError("hc_config requires fold=True and TP all-reduce output")
+        hc_mode, hc_branches, hc_lowrank_pad, hc_eps, hc_next_inject = hc_config
+        hc_wb = 0
+        if hc_mode == "combine_mix":
+            hc_wb = 2
+            b2 = hc_epilogue_vmem_bytes(
+                m, h, hc_branches, hc_lowrank_pad, hc_mode, hc_next_inject, hc_wb=2
+            )
+            tot2 = vmem_bytes(
+                tokens, h, i, i_s, experts, n_ranks, weight_dtype,
+                routed=routed, ar2d_min_tokens=ar2d_min_tokens,
+                ar2d_any16=ar2d_any16, vmem_fit_ring=True, hc_extra_bytes=b2,
+            )
+            if tot2 > _vmem_capacity() - (9 << 20):
+                hc_wb = 1
+        hc_extra_bytes = hc_epilogue_vmem_bytes(
+            m, h, hc_branches, hc_lowrank_pad, hc_mode, hc_next_inject, hc_wb=hc_wb
+        )
+        hc_spec = (hc_mode, hc_branches, hc_lowrank_pad, float(hc_eps), bool(hc_next_inject), hc_wb)
+    ib, nb = plan_weight_ring(
+        m,
+        h,
+        i,
+        i_s,
+        experts,
+        n_ranks,
+        weight_dtype,
+        i_block,
+        vmem_fit_ring=vmem_fit_ring or (hc_spec is not None),
+        routed=routed,
+        ar2d_min_tokens=ar2d_min_tokens,
+        ar2d_any16=ar2d_any16,
+        hc_extra_bytes=hc_extra_bytes,
+    )
     if routed is not None:
-        routed = tuple(routed) + ("table", True, False)[len(routed) - 2 :]
-        block, tile_rows, lists, store_all, pipeline = routed
+        routed = tuple(routed) + ("table", True, False, False)[len(routed) - 2 :]
+        block, tile_rows, lists, store_all, pipeline, adaptive_tile32 = routed
         if ib is not None or m % block or tile_rows % block or tile_rows % 32:
             raise ValueError(f"routed {routed} does not fit m={m} or blocked mode {ib}")
         if lists == "table":
             lists = "vmem"
-            routed = (block, tile_rows, lists, store_all, pipeline)
+            routed = (block, tile_rows, lists, store_all, pipeline, adaptive_tile32)
         if lists not in ("scan", "vmem", "hbm") or (pipeline and lists == "scan"):
             raise ValueError(f"routed lists {lists!r} (pipeline {pipeline})")
     w = i if ib is None else ib  # ring slot width
     hp = _padded_hidden(h, n_ranks)
     chunk = hp // n_ranks
     out_cols = h
-    ar2d = ar2d_applies(m, h, n_ranks, ar2d_min_tokens, rows is not None, ib is None)
+    ar2d = ar2d_applies(
+        m,
+        h,
+        n_ranks,
+        ar2d_min_tokens,
+        rows is not None,
+        ib is None,
+        any16=ar2d_any16,
+    )
+    m_ar = ar2d_rows(m, ar2d_any16) if ar2d else m
     if ar2d_delay_ns is not None and (not ar2d or len(ar2d_delay_ns) != n_ranks):
         raise ValueError(f"ar2d_delay_ns needs an AR2D call and {n_ranks} delays")
     if ar2d_partials and not (ar2d and fold):
@@ -1552,7 +2299,11 @@ def fused_moe_decode(
         exact_width = exact_width and h // 128 >= n_ranks
     if ar2d:
         out_rows, wire, out_cols = m, hidden.dtype, h if exact_width else hp
-        acc_bf16_shape, recv_shape, red_shape = (m, h), (m, h // 2), (m, h // 2)
+        acc_bf16_shape, recv_shape, red_shape = (
+            (m_ar, h),
+            (m_ar, h // 2),
+            (m_ar, h // 2),
+        )
     elif rows is None:
         out_rows, wire, out_cols = m, hidden.dtype, h if exact_width else hp
         acc_bf16_shape, recv_shape, red_shape = (
@@ -1578,7 +2329,7 @@ def fused_moe_decode(
         pltpu.VMEM((1, h), jnp.float32),
         pltpu.VMEM((m, h), weight_dtype),
         pltpu.VMEM((h // _Q_BLOCK, m, 128), jnp.float32),
-        pltpu.VMEM((m, h), jnp.float32),
+        pltpu.VMEM((m_ar, h), jnp.float32),
         pltpu.VMEM(acc_bf16_shape, wire),
         pltpu.VMEM(recv_shape, wire),
         pltpu.VMEM(red_shape, wire),
@@ -1591,7 +2342,7 @@ def fused_moe_decode(
         pltpu.SemaphoreType.DMA(()),
     ]
     if ar2d:
-        scratch_shapes += _ar2d_scratch(m, h, wire)
+        scratch_shapes += _ar2d_scratch(m_ar, h, wire)
     if routed is not None:
         ngroups = -(-(m // block) // 16)
         nbt = 2 if pipeline else 1  # tile buffers
@@ -1638,11 +2389,49 @@ def fused_moe_decode(
         kernel_kwargs["routed"] = tuple(routed)
     if ar2d:
         kernel_kwargs["ar2d"] = True
+        if m_ar != m:
+            kernel_kwargs["m_ar"] = m_ar
         kernel_kwargs["ar2d_delay_ns"] = (
             None if ar2d_delay_ns is None else tuple(int(t) for t in ar2d_delay_ns)
         )
     if exact_width and rows is None:
         kernel_kwargs["exact_width"] = True
+    hc_hbm_operands: tuple = ()
+    hc_vmem_operands: list = []
+    if hc_spec is not None:
+        hc_mode, hc_branches, hc_lowrank_pad, _eps, hc_next_inject, hc_wb = hc_spec
+        h_prev, prev_inj = hc_args[0], hc_args[1]
+        if pad:
+            h_prev = jnp.pad(h_prev, ((0, pad), (0, 0)))
+        prev_inj_pad = jnp.pad(
+            prev_inj.astype(jnp.float32),
+            ((0, pad), (0, 128 - hc_branches)),
+        )
+        hc_vmem_operands = [prev_inj_pad]
+        r_chunk = _hc_row_chunk(m)
+        if hc_mode == "combine_only":
+            hc_hbm_operands = (h_prev,)
+            scratch_shapes += [
+                pltpu.VMEM((2, r_chunk, h), hidden.dtype),
+                pltpu.SemaphoreType.DMA((4,)),
+            ]
+        else:
+            hc_w, hc_down, hc_up_t = hc_args[2], hc_args[3], hc_args[4]
+            hc_hbm_operands = (
+                (h_prev, hc_w, hc_down, hc_up_t, hc_args[5])
+                if hc_next_inject
+                else (h_prev, hc_w, hc_down, hc_up_t)
+            )
+            scratch_shapes += [
+                pltpu.VMEM((m, hc_branches * h), hidden.dtype),
+                pltpu.VMEM((2, r_chunk, h), hidden.dtype),
+                pltpu.VMEM((hc_wb, hc_lowrank_pad, h), hidden.dtype),
+                pltpu.VMEM((16, h), hidden.dtype),
+            ]
+            if hc_next_inject:
+                scratch_shapes.append(pltpu.VMEM((hc_branches, 16, h), hidden.dtype))
+            scratch_shapes.append(pltpu.SemaphoreType.DMA((10,)))
+        kernel_kwargs["hc"] = hc_spec
     if fold:
         scratch_shapes += [
             pltpu.VMEM((m, experts + (-experts) % 128), jnp.float32),
@@ -1661,8 +2450,8 @@ def fused_moe_decode(
             **kernel_kwargs,
         )
         num_scalar_prefetch = 1
-        vmem_operands = [hidden, topk_weights, topk_ids, *gate_operands]
-        operands = (rank.astype(jnp.int32), *vmem_operands, *weights)
+        vmem_operands = [hidden, topk_weights, topk_ids, *gate_operands, *hc_vmem_operands]
+        operands = (rank.astype(jnp.int32), *vmem_operands, *weights, *hc_hbm_operands)
     else:
         kernel = functools.partial(_kernel, **kernel_kwargs)
         num_scalar_prefetch = 2
@@ -1679,6 +2468,7 @@ def fused_moe_decode(
         else f"-rb_{routed[0]}-rt_{routed[1]}-rl_{routed[2]}"
         + ("-sa" if routed[3] else "")
         + ("-pp" if routed[4] else "")
+        + ("-t32" if routed[5] else "")
     )
     out_shape = jax.ShapeDtypeStruct((out_rows, out_cols), wire)
     out_specs = pl.BlockSpec(memory_space=pltpu.VMEM)
@@ -1690,15 +2480,30 @@ def fused_moe_decode(
     if staged:
         outs.append(jax.ShapeDtypeStruct((tab_rows, lanes_e), jnp.int32))
         specs.append(pl.BlockSpec(memory_space=pltpu.HBM))
+    hc_out_start = len(outs)
+    if hc_spec is not None:
+        hc_mode, hc_branches, _lrp, _eps, hc_next_inject, _wb = hc_spec
+        outs.append(jax.ShapeDtypeStruct((m, hc_branches * h), hidden.dtype))
+        specs.append(pl.BlockSpec(memory_space=pltpu.HBM))
+        if hc_mode == "combine_mix" and hc_next_inject:
+            outs.append(jax.ShapeDtypeStruct((m, 128), jnp.float32))
+            specs.append(pl.BlockSpec(memory_space=pltpu.VMEM))
     if len(outs) > 1:
         out_shape, out_specs = tuple(outs), tuple(specs)
-    out = pl.pallas_call(
+    hc_tag = ""
+    if hc_spec is not None:
+        hc_tag = (
+            "-hc_comb"
+            if hc_spec[0] == "combine_only"
+            else ("-hc_cmix_inj" if hc_spec[4] else "-hc_cmix")
+        )
+    raw_out = pl.pallas_call(
         kernel,
         out_shape=out_shape,
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=num_scalar_prefetch,
             in_specs=[pl.BlockSpec(memory_space=pltpu.VMEM)] * len(vmem_operands)
-            + [pl.BlockSpec(memory_space=pltpu.HBM)] * 8,
+            + [pl.BlockSpec(memory_space=pltpu.HBM)] * (8 + len(hc_hbm_operands)),
             out_specs=out_specs,
             scratch_shapes=scratch_shapes,
         ),
@@ -1710,14 +2515,29 @@ def fused_moe_decode(
         f"-e_{experts}-m_{m}-h_{h}"
         f"-i_{i}-is_{i_s}{'' if shared_w1.dtype == weight_dtype else '_bf16'}"
         f"-n_{n_ranks}-buffers_{nb}{f'-ib_{ib}' if ib else ''}"
-        f"{routed_tag}{'-ar2d' if ar2d else ''}{'-vr' if valid_rows else ''}",
+        f"{routed_tag}{('-ar2d16' if m_ar != m else '-ar2d') if ar2d else ''}{'-vr' if valid_rows else ''}{hc_tag}",
         interpret=pltpu.InterpretParams() if interpret else False,
     )(*operands)
     partials = None
-    if ar2d_partials:
-        partials = out[1]
-    if staged or ar2d_partials:
-        out = out[0]
+    if len(outs) > 1:
+        out = raw_out[0]
+        if ar2d_partials:
+            partials = raw_out[1]
+    else:
+        out = raw_out
+    if hc_spec is not None:
+        hc_mode, hc_branches, _lrp, _eps, hc_next_inject, _wb = hc_spec
+        h_next = raw_out[hc_out_start]
+        h_next = h_next[:tokens] if pad else h_next
+        if hc_mode == "combine_only":
+            return h_next
+        if hp != h and not exact_width:
+            out = out[:, :h]
+        mixed = out[:tokens] if pad else out
+        if hc_next_inject:
+            next_inj = raw_out[hc_out_start + 1][:tokens, :hc_branches]
+            return (mixed, h_next, next_inj)
+        return (mixed, h_next)
     if partials is not None:
         return (out[:, :h][:tokens], partials)
     if rows is not None:

@@ -17,7 +17,6 @@ result row to the shard that owns its token, so the layer needs no dense
 combine reduce-scatter."""
 
 import functools
-import os
 import threading
 from typing import cast
 
@@ -61,9 +60,22 @@ QCHUNK = 512
 # which is why this is a handful of heights and not one per ROWBLK -- and the
 # top rung is always tile_m, so a full tile is unchanged.
 HEIGHT_RUNGS = 4
-# MOE_ADAPTIVE_PREFILL_RUNGS=1: emit the tail-tile height rungs on prefill-sized builds too (a
-# routed expert spans several tiles there, but its last tile still rounds up to a full height).
-PREFILL_RUNGS = os.environ.get("MOE_ADAPTIVE_PREFILL_RUNGS", "0") == "1"
+
+
+def _prefill_rungs() -> bool:
+    """Evaluate MOE_ADAPTIVE_PREFILL_RUNGS dynamically at trace/build time."""
+    from vllm_torchtpu import envs
+
+    return bool(envs.MOE_ADAPTIVE_PREFILL_RUNGS)
+
+
+def _combine_landed() -> bool:
+    """Evaluate MOE_ADAPTIVE_COMBINE_LANDED dynamically at trace/build time."""
+    from vllm_torchtpu import envs
+
+    return bool(envs.MOE_ADAPTIVE_COMBINE_LANDED)
+
+
 # DMA priority the weight refills take, so that they stay off the in-order
 # queue the token gather issues on.
 WEIGHT_DMA_PRIORITY = 1
@@ -158,7 +170,7 @@ def tile_height_rungs(tile_m, rows_alloc, g_local, ep):
         HEIGHT_RUNGS < 2
         or step % ROWBLK
         or step * HEIGHT_RUNGS != tile_m
-        or (rows_alloc > ep * g_local * tile_m and not PREFILL_RUNGS)
+        or (rows_alloc > ep * g_local * tile_m and not _prefill_rungs())
     ):
         return (tile_m,)
     return tuple(range(step, tile_m + 1, step))
@@ -1935,7 +1947,7 @@ def build_fused_ep_moe_kernel(**kwargs):
     the size is logged on every insert so a boot that is accumulating
     programs says so, rather than being read off host memory afterwards.
     """
-    key = tuple(sorted(kwargs.items()))
+    key = tuple(sorted(kwargs.items())) + (("prefill_rungs", _prefill_rungs()),)
     fn = _BUILD_CACHE.get(key)
     if fn is None:
         with _BUILD_CACHE_LOCK:
@@ -1996,9 +2008,9 @@ COMBINE_PARITIES = 4
 # more lead keeps descriptors in flight across it. Must divide the rotation:
 # 0 < COMBINE_LEAD < COMBINE_PARITIES.
 COMBINE_LEAD = 2
-# MOE_ADAPTIVE_COMBINE_LANDED=1 (default off): land the whole arrival buffer in VMEM with a few
-# contiguous DMAs and reduce from there (see landed_call), where it fits in this share of VMEM.
-COMBINE_LANDED = os.environ.get("MOE_ADAPTIVE_COMBINE_LANDED", "0") == "1"
+# MOE_ADAPTIVE_COMBINE_LANDED=1 (default off): land the whole arrival buffer
+# in VMEM with a few contiguous DMAs and reduce from there (see landed_call),
+# where it fits in this share of VMEM.
 COMBINE_LAND_CHUNKS = 8
 COMBINE_LAND_VMEM_FRACTION = 0.85
 
@@ -2177,12 +2189,16 @@ def _build_combine_kernel(*, t_local, topk, hidden, lane_blocks, wire_dtype, out
             for c in range(nch):
                 lo, hi = bounds[c], bounds[c + 1]
                 pltpu.make_async_copy(
-                    arr_hbm.at[pl.ds(lo, hi - lo)], land_vm.at[pl.ds(lo, hi - lo)], land_sems.at[c]
+                    arr_hbm.at[pl.ds(lo, hi - lo)],
+                    land_vm.at[pl.ds(lo, hi - lo)],
+                    land_sems.at[c],
                 ).start(priority=c % 2)
             for c in range(nch):
                 lo, hi = bounds[c], bounds[c + 1]
                 pltpu.make_async_copy(
-                    arr_hbm.at[pl.ds(lo, hi - lo)], land_vm.at[pl.ds(lo, hi - lo)], land_sems.at[c]
+                    arr_hbm.at[pl.ds(lo, hi - lo)],
+                    land_vm.at[pl.ds(lo, hi - lo)],
+                    land_sems.at[c],
                 ).wait()
 
             def reduce_token(base, i):
@@ -2211,11 +2227,13 @@ def _build_combine_kernel(*, t_local, topk, hidden, lane_blocks, wire_dtype, out
 
                 lax.fori_loop(0, tb // COMBINE_CHUNK, one_chunk, jnp.int32(0))
                 for g in range(groups):
-                    out_vm[parity, pl.ds(g * gt, gt)] = tile_vm[pl.ds(g * gt, gt)].reshape(
-                        gt, hidden
-                    )
+                    out_vm[parity, pl.ds(g * gt, gt)] = tile_vm[
+                        pl.ds(g * gt, gt)
+                    ].reshape(gt, hidden)
                 pltpu.make_async_copy(
-                    out_vm.at[parity], out_hbm.at[pl.ds(step * tb, tb)], out_sems.at[parity]
+                    out_vm.at[parity],
+                    out_hbm.at[pl.ds(step * tb, tb)],
+                    out_sems.at[parity],
                 ).start()
 
             def step_group(sg, carry):
@@ -2225,7 +2243,9 @@ def _build_combine_kernel(*, t_local, topk, hidden, lane_blocks, wire_dtype, out
 
             lax.fori_loop(0, steps // COMBINE_PARITIES, step_group, jnp.int32(0))
             for p in range(COMBINE_PARITIES):
-                pltpu.make_async_copy(out_vm.at[p], out_vm.at[p], out_sems.at[p]).wait()
+                pltpu.make_async_copy(
+                    out_vm.at[p], out_vm.at[p], out_sems.at[p]
+                ).wait()
 
         c = pl.pallas_call(
             kernel,
@@ -2263,7 +2283,7 @@ def _build_combine_kernel(*, t_local, topk, hidden, lane_blocks, wire_dtype, out
                 f"{pos.shape} and coef {coef.shape}"
             )
         use = call
-        if COMBINE_LANDED:
+        if _combine_landed():
             use = landed_call(arrivals.shape[0]) or call
         return use(pos.astype(jnp.int32).reshape(-1), coef.reshape(-1), arrivals)
 

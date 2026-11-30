@@ -18,9 +18,12 @@ physical core with another worker's hot thread. After warmup:
              processes off all workers' step cores. A watcher re-pins threads
              the step thread spawns later (they inherit its single CPU).
 
-The served HOSTPHASES logs show why: the slowest rank's host loop sets the
-step time, and the slow rank changes every few thousand steps with every one
-of its phases ~15% slower (an SMT sibling or a migration, not one hot phase).
+``physical_cores`` intersects the node's ``cpulist`` with the process's initial
+CPU affinity mask (``os.sched_getaffinity(0)``) so container cpuset limits are
+honored. On multi-tenant sub-host TPU slices whose containers share host NUMA
+node CPUs without cpuset partitioning, ``node_peers`` indexes slots across all
+host TPU PCI functions on that NUMA node so co-located slices select disjoint
+CPU slices and step cores.
 
 VLLM_TPU_CPU_PIN_MIGRATE=1 also moves the worker's private pages to its node
 (migrate_pages) and prefers the node for the step thread's allocations.
@@ -39,6 +42,8 @@ from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
 
+_INITIAL_CPUS: set[int] | None = None
+
 
 def _read(path: str) -> str:
     with open(path) as f:
@@ -54,6 +59,16 @@ def _cpulist(text: str) -> list[int]:
         elif part:
             cpus.append(int(part))
     return cpus
+
+
+def allowed_cpus() -> set[int] | None:
+    """Initial CPU affinity mask of this process before worker pinning."""
+    if _INITIAL_CPUS is not None:
+        return _INITIAL_CPUS
+    try:
+        return os.sched_getaffinity(0)
+    except (AttributeError, OSError):
+        return None
 
 
 def _group_devices(group: str) -> list[tuple[int, str]]:
@@ -82,25 +97,87 @@ def my_chip_devices() -> list[tuple[int, str]]:
 
 
 def all_chip_devices() -> list[tuple[int, str]]:
-    """(node, PCI address) of every TPU vfio group on the host."""
+    """(node, PCI address) of every TPU vfio group visible to this container."""
     devices = set()
     for path in glob.glob("/dev/vfio/[0-9]*"):
         devices.update(_group_devices(os.path.basename(path)))
     return sorted(devices)
 
 
+def host_chip_devices(
+    visible: list[tuple[int, str]] | None = None,
+) -> list[tuple[int, str]]:
+    """(node, PCI address) of every host PCI function matching visible TPUs."""
+    base = all_chip_devices() if visible is None else visible
+    ids: set[tuple[str, str]] = set()
+    for _, bdf in base:
+        try:
+            ids.add(
+                (
+                    _read(f"/sys/bus/pci/devices/{bdf}/vendor"),
+                    _read(f"/sys/bus/pci/devices/{bdf}/device"),
+                )
+            )
+        except OSError:
+            continue
+    if not ids:
+        return base
+    devices = set(base)
+    for dev in glob.glob("/sys/bus/pci/devices/*"):
+        try:
+            key = (_read(f"{dev}/vendor"), _read(f"{dev}/device"))
+            if key in ids:
+                devices.add((int(_read(f"{dev}/numa_node")), os.path.basename(dev)))
+        except (OSError, ValueError):
+            continue
+    return sorted(devices)
+
+
+def node_peers(node: int) -> list[tuple[int, str]]:
+    """Peer TPU devices sharing ``node``'s usable CPU pool with this worker."""
+    visible = all_chip_devices()
+    vfio_peers = [d for d in visible if d[0] == node]
+    try:
+        raw_node_cpus = set(
+            _cpulist(_read(f"/sys/devices/system/node/node{node}/cpulist"))
+        )
+    except (OSError, ValueError):
+        return vfio_peers
+    allowed = allowed_cpus()
+    if allowed is not None and raw_node_cpus and not (raw_node_cpus <= allowed):
+        return vfio_peers
+    host_peers = [d for d in host_chip_devices(visible) if d[0] == node]
+    return host_peers if len(host_peers) > len(vfio_peers) else vfio_peers
+
+
 def physical_cores(node: int) -> list[tuple[int, ...]]:
-    """The node's physical cores, each as its sorted SMT sibling tuple."""
-    cores = []
-    for cpu in _cpulist(_read(f"/sys/devices/system/node/node{node}/cpulist")):
+    """The node's usable physical cores, each as its sorted SMT sibling tuple."""
+    node_cpus = _cpulist(_read(f"/sys/devices/system/node/node{node}/cpulist"))
+    allowed = allowed_cpus()
+    if allowed is not None:
+        node_cpus = [cpu for cpu in node_cpus if cpu in allowed]
+    cores: list[tuple[int, ...]] = []
+    seen: set[tuple[int, ...]] = set()
+    for cpu in node_cpus:
         sib = tuple(
-            _cpulist(
+            c
+            for c in _cpulist(
                 _read(f"/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list")
             )
+            if allowed is None or c in allowed
         )
-        if sib not in cores:
+        if sib and sib not in seen:
+            seen.add(sib)
             cores.append(sib)
     return sorted(cores)
+
+
+def skip_cpus() -> set[int]:
+    """CPUs named by VLLM_TPU_CPU_PIN_SKIP_CPUS (empty when unset)."""
+    from vllm_torchtpu import envs
+
+    text = getattr(envs, "VLLM_TPU_CPU_PIN_SKIP_CPUS", "").strip()
+    return set(_cpulist(text)) if text else set()
 
 
 def plan(
@@ -109,14 +186,32 @@ def plan(
     slot: int,
     slots: int,
     reserve: int,
+    skip: set[int] | None = None,
 ) -> set[int]:
-    """CPUs for the ``slot``-th of ``slots`` workers on ``node``."""
+    """CPUs for the ``slot``-th of ``slots`` workers on ``node``.
+
+    In ``slice`` mode, any physical core holding a CPU in ``skip`` (default:
+    ``VLLM_TPU_CPU_PIN_SKIP_CPUS``) is removed after cores per slot is fixed,
+    so every slice keeps its size and shifts past the skipped cores (dropping
+    their SMT siblings as well). Empty ``skip`` (default) preserves the exact
+    previous plan.
+    """
     cores = physical_cores(node)
     if mode == "numa":
         return {cpu for core in cores for cpu in core}
     usable = cores[: max(slots, len(cores) - reserve)]
     per = max(1, len(usable) // slots)
-    mine = usable[slot * per : (slot + 1) * per]
+    skip = skip_cpus() if skip is None else skip
+    if skip:
+        remaining = [core for core in cores if not set(core) & skip]
+        if len(remaining) < slots * per:
+            raise ValueError(
+                f"node {node} keeps {len(remaining)} physical cores after "
+                f"VLLM_TPU_CPU_PIN_SKIP_CPUS for {slots} slots of {per}"
+            )
+        mine = remaining[slot * per : (slot + 1) * per]
+    else:
+        mine = usable[slot * per : (slot + 1) * per]
     return {cpu for core in mine for cpu in core}
 
 
@@ -129,15 +224,12 @@ def step_cores(node: int, slots: int) -> list[tuple[int, ...]]:
 
 
 def _all_step_cpus() -> set[int]:
-    """Every CPU (with SMT siblings) of every node's step cores."""
-    per_node: dict[int, int] = {}
-    for node, _ in all_chip_devices():
-        if node >= 0:
-            per_node[node] = per_node.get(node, 0) + 1
+    """Every CPU (with SMT siblings) of every active node's step cores."""
+    nodes = sorted({node for node, _ in all_chip_devices() if node >= 0})
     return {
         cpu
-        for node, slots in per_node.items()
-        for core in step_cores(node, slots)
+        for node in nodes
+        for core in step_cores(node, max(1, len(node_peers(node))))
         for cpu in core
     }
 
@@ -154,7 +246,7 @@ def _pin_process(pid: int, cpus: set[int]) -> int:
             os.sched_setaffinity(int(task), cpus)
             pinned += 1
         except OSError:
-            pass
+            continue
     return pinned
 
 
@@ -202,7 +294,7 @@ def _repin_new_threads(main_tid: int, others: set[int], period: float) -> None:
                 if os.sched_getaffinity(tid) != others:
                     os.sched_setaffinity(tid, others)
             except OSError:
-                pass
+                continue
         seen = now
 
 
@@ -267,7 +359,7 @@ def pin_all_threads(cpus: set[int]) -> int:
             os.sched_setaffinity(int(task), cpus)
             pinned += 1
         except OSError:
-            pass
+            continue
     return pinned
 
 
@@ -301,15 +393,70 @@ def _probe(interval: float, rank: int) -> None:
         )
 
 
+IRQ_DUMP_FILES = ("/proc/interrupts", "/proc/softirqs")
+IRQ_DUMP_CHUNK = 4000
+
+
+def irq_dump_lines(
+    rank: int,
+    seq: int,
+    paths: tuple[str, ...] = IRQ_DUMP_FILES,
+    chunk: int = IRQ_DUMP_CHUNK,
+    now: float | None = None,
+) -> list[str]:
+    """Read-only, log-only 'CPU IRQ DUMP' lines (gzip + base64 chunks)."""
+    import base64
+    import gzip
+    import hashlib
+
+    t = time.time() if now is None else now
+    out = []
+    for path in paths:
+        try:
+            with open(path, "rb") as f:
+                raw = f.read()
+        except OSError as exc:
+            out.append(
+                f"CPU IRQ DUMP rank={rank} seq={seq} t={t:.3f} src={path} UNREADABLE {exc}"
+            )
+            continue
+        b64 = base64.b64encode(gzip.compress(raw, 6, mtime=0)).decode()
+        parts = [b64[i : i + chunk] for i in range(0, len(b64), chunk)] or [""]
+        md5 = hashlib.md5(raw).hexdigest()
+        for i, part in enumerate(parts):
+            out.append(
+                f"CPU IRQ DUMP rank={rank} seq={seq} t={t:.3f} src={path} "
+                f"part={i + 1}/{len(parts)} bytes={len(raw)} md5={md5} b64={part}"
+            )
+    return out
+
+
+def _irq_dump(interval: float, rank: int) -> None:
+    seq = 0
+    while True:
+        for line in irq_dump_lines(rank, seq):
+            logger.info("%s", line)
+        seq += 1
+        time.sleep(interval)
+
+
 def apply(rank: int, local_rank: int) -> None:
     from vllm_torchtpu import envs
 
+    global _INITIAL_CPUS
     mode = envs.VLLM_TPU_CPU_PIN
     if envs.VLLM_TPU_CPU_PROBE_S > 0:
         threading.Thread(
             target=_probe,
             args=(envs.VLLM_TPU_CPU_PROBE_S, rank),
             name="cpu-probe",
+            daemon=True,
+        ).start()
+    if getattr(envs, "VLLM_TPU_CPU_IRQ_DUMP_S", 0.0) > 0 and rank == 0:
+        threading.Thread(
+            target=_irq_dump,
+            args=(getattr(envs, "VLLM_TPU_CPU_IRQ_DUMP_S", 0.0), rank),
+            name="cpu-irq-dump",
             daemon=True,
         ).start()
     if mode == "off":
@@ -323,10 +470,12 @@ def apply(rank: int, local_rank: int) -> None:
     if len(nodes) != 1 or min(nodes) < 0:
         logger.warning("CPU pin skipped: rank %d chip devices %s", rank, mine)
         return
+    if _INITIAL_CPUS is None:
+        _INITIAL_CPUS = allowed_cpus()
     node = nodes.pop()
-    # Slot = this worker's device among the node's TPU devices, so the workers
-    # sharing a node split its cores whatever their local ranks are.
-    peers = [d for d in all_chip_devices() if d[0] == node]
+    # Slot = this worker's device among the node's peer TPU devices, so workers
+    # sharing a node split its usable cores whatever their local ranks are.
+    peers = node_peers(node)
     slots = max(1, len(peers))
     slot = peers.index(mine[0]) if mine[0] in peers else local_rank % slots
     if mode == "core":
@@ -334,6 +483,17 @@ def apply(rank: int, local_rank: int) -> None:
     else:
         cpus = plan(mode, node, slot, slots, envs.VLLM_TPU_CPU_PIN_RESERVE)
         n = pin_all_threads(cpus)
+        if mode == "slice":
+            skipped = skip_cpus()
+            if skipped:
+                logger.info(
+                    "CPU pin skip: rank %d node %d VLLM_TPU_CPU_PIN_SKIP_CPUS=%s; "
+                    "plan holds none of them: %s",
+                    rank,
+                    node,
+                    sorted(skipped),
+                    not (cpus & skipped),
+                )
         logger.info(
             "CPU pin: rank %d local_rank %d node %d mode %s slot %d/%d "
             "cpus %s (%d threads)",
@@ -372,15 +532,20 @@ def _apply_core(rank: int, local_rank: int, node: int, slot: int, slots: int):
     ).start()
     ancestors = []
     if local_rank == 0:
-        everything = set(range(os.cpu_count() or 1))
+        allowed = allowed_cpus()
+        everything = (
+            set(allowed) if allowed is not None else set(range(os.cpu_count() or 1))
+        )
         try:
-            everything = {
+            host_all = {
                 cpu
                 for p in glob.glob("/sys/devices/system/node/node[0-9]*")
                 for cpu in _cpulist(_read(f"{p}/cpulist"))
             }
+            if host_all:
+                everything = host_all if allowed is None else (host_all & allowed)
         except OSError:
-            pass
+            everything = everything
         rest = everything - reserved
         for pid in _vllm_ancestors():
             ancestors.append((pid, _pin_process(pid, rest)))
@@ -399,4 +564,3 @@ def _apply_core(rank: int, local_rank: int, node: int, slot: int, slots: int):
         len(others),
         ancestors,
     )
-

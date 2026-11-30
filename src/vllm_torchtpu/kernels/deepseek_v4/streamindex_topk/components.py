@@ -64,3 +64,6 @@ class StreamIndexComponents:
     # keys of its sequence (one sequence per tile; 0 fetches whole blocks).
     # The skipped keys are masked.
     tail_skip: int = 0
+    # q38 IDXX KEYB-A (VLLM_TPU_QSA_INDEXER_KEY_LANES): > 0 copies only
+    # the first `key_lanes` lanes of every storage row (0: the whole row).
+    key_lanes: int = 0

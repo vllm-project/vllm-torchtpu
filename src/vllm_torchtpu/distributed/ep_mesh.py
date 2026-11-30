@@ -40,6 +40,7 @@ from vllm_torchtpu.distributed.mesh_utils import (
     _collect_rank_to_device_id,
     _get_current_global_rank,
     _get_tpu_global_device_id,
+    device_chip_coords,
     get_pipeline_stage,
     get_stage_mesh,
 )
@@ -80,6 +81,12 @@ def ep_token_replica_groups(
         if is_sequence_parallel
         else tuple(int(r) for r in parallel_state.get_tp_group().ranks)
     )
+    if not is_sequence_parallel and _pcp_replicates_tokens():
+        # A model that keeps whole steps under PCP (qwen4_exp) holds the same
+        # tokens on every rank of the TP x PCP block, which is the EP group
+        # when DP is 1.
+        replicas = ranks
+        logger.info_once("EP token replicas span the PCP group: %s", replicas)
     device_ids = ep_device_ids()
     assert device_ids is not None
     key = (ranks, device_ids, replicas)
@@ -114,6 +121,22 @@ def ep_token_replica_groups(
     )
     _TOKEN_GROUP_CACHE[key] = groups
     return groups
+
+
+def _pcp_replicates_tokens() -> bool:
+    """Whether PCP ranks hold identical step tokens (``pcp_splits_tokens``
+    false) and the EP group is exactly the TP x PCP block (DP 1)."""
+    from vllm.config import get_current_vllm_config
+
+    from vllm_torchtpu.distributed.pcp import pcp_splits_tokens
+
+    config = get_current_vllm_config()
+    parallel = config.parallel_config
+    return (
+        parallel.prefill_context_parallel_size > 1
+        and parallel.data_parallel_size == 1
+        and not pcp_splits_tokens(config)
+    )
 
 
 def get_ep_group() -> Any | None:
@@ -324,11 +347,13 @@ def build_ep_mesh(axis_name: str = EP_AXIS_NAME) -> Any | None:
         )
     mesh = Mesh(np.asarray([by_id[d] for d in device_ids]), axis_names=(axis_name,))
     logger.info(
-        "Built EP mesh | axis=%s | size=%d | device_ids=%s | ep_rank_order=%s",
+        "Built EP mesh | axis=%s | size=%d | device_ids=%s | ep_rank_order=%s"
+        " | coords=%s",
         axis_name,
         len(device_ids),
         list(device_ids),
         order,
+        device_chip_coords(mesh.devices.flat),
     )
     _MESH_CACHE[cache_key] = mesh
     return mesh

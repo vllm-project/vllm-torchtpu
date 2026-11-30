@@ -7,6 +7,7 @@ No allocation or device initialization takes place here.
 """
 
 import math
+import os
 from dataclasses import dataclass, field, replace
 from typing import Any
 
@@ -43,6 +44,40 @@ def pack_compressed_k_enabled() -> bool:
     return envs.QWEN4_EXP_PACK_COMPRESSED_K
 
 
+MERGE_COMPRESSED_K_ENV = "QWEN4_EXP_MERGE_COMPRESSED_K"
+
+# ``compressed_owners`` slot of a merged layer; bound as ``-cols * N`` once the
+# pool's scheduler block count ``N`` is known (``Qwen4ExpPoolLayout``).
+MERGED_COMPRESSED_SLOT = -1
+
+
+def merge_compressed_k_enabled() -> bool:
+    """Whether each QSA layer's compressed keys live in its main KV carrier.
+
+    Off by default. ``QWEN4_EXP_MERGE_COMPRESSED_K=1`` drops the
+    compressed-key cache groups: a layer's keys for block ``c`` sit in a
+    region appended after the carrier's ``N`` scheduler pages and are
+    addressed through the layer's main KV block table; see
+    ``pooled_cache_specs``.
+    """
+    value = os.environ.get(MERGE_COMPRESSED_K_ENV, "0").strip().lower()
+    return value in ("1", "true", "yes", "on")
+
+
+PCP_SPLIT_COMPRESSED_K_ENV = "QWEN4_EXP_PCP_SPLIT_COMPRESSED_K"
+
+
+def pcp_split_compressed_k_enabled() -> bool:
+    """Whether a PCP group splits its merged compressed keys by page owner.
+
+    Needs ``QWEN4_EXP_MERGE_COMPRESSED_K=1``. Each rank keeps (and scores)
+    only the keys of the pages it owns: one column of the key region per
+    main-KV block ID instead of ``pcp`` columns.
+    """
+    value = os.environ.get(PCP_SPLIT_COMPRESSED_K_ENV, "0").strip().lower()
+    return value in ("1", "true", "yes", "on")
+
+
 PACK_MAIN_KV_ENV = "QWEN4_EXP_PACK_MAIN_KV"
 
 
@@ -76,6 +111,42 @@ def main_kv_dcp() -> int:
     return max(value, 1)
 
 
+MAIN_KV_DCP_ENV = "VLLM_TPU_QSA_MAIN_KV_DCP"
+PCP_INTERLEAVE_ENV = "QWEN4_EXP_PCP_INTERLEAVE"
+
+
+def pcp_interleave() -> int:
+    """Tokens per main-KV ownership unit under prefill context parallelism.
+
+    A PCP group splits main KV by token like main-KV DCP, but a TP1 stage's
+    page (3,200 rows) is too long to be one rank's share of a paired prefill
+    KV tile, so units of this many tokens alternate over the ranks instead
+    (``qsa_rpa.dcp_owner_row``). 128 by default: a 256-token tile at PCP2.
+    """
+    value = int(os.environ.get(PCP_INTERLEAVE_ENV, "128"))
+    if value <= 0 or value % 128:
+        raise ValueError(f"{PCP_INTERLEAVE_ENV} must be a positive multiple of 128")
+    return value
+
+
+def main_kv_dcp() -> int:
+    """Decode-context-parallel size of the QSA main KV (1 when off).
+
+    ``VLLM_TPU_QSA_MAIN_KV_DCP=2``: the two TP ranks sharing a KV head
+    (``tp_rank // 2``) split each request's main KV by token. One main-KV
+    block-table entry then covers ``2 * B`` tokens; token ``t`` lives on pair
+    rank ``(t // B) % 2`` at row ``t % B`` of that entry's page, so each rank
+    stores half of the span in an unchanged page. 0 and 1 mean off. This is
+    not vLLM's ``decode_context_parallel_size``, which stays 1.
+    """
+    from vllm_torchtpu import envs
+
+    value = envs.VLLM_TPU_QSA_MAIN_KV_DCP
+    if value not in (0, 1, 2, 4):
+        raise ValueError(f"{MAIN_KV_DCP_ENV} must be 0, 1, 2 or 4, got {value}")
+    return max(value, 1)
+
+
 @dataclass(frozen=True)
 class Qwen4ExpPoolLayout:
     block_size: int
@@ -100,9 +171,18 @@ class Qwen4ExpPoolLayout:
     # them per page. MTP draft main KV keeps ``block_size`` unless
     # VLLM_TPU_QSA_MTP_KV_DCP splits it too.
     main_dcp: int = 1
+    # Tokens per ownership unit of the main-KV split (0 = one page: main-KV
+    # DCP); PCP uses pcp_interleave().
+    main_dcp_interleave: int = 0
     # Main KV owner groups whose block size is scaled (the draft's with
     # VLLM_TPU_QSA_MTP_KV_DCP).
     main_dcp_owners: tuple[str, ...] = field(default=())
+    # QWEN4_EXP_MERGE_COMPRESSED_K: compressed keys live in a region of each
+    # main KV carrier after its scheduler pages (``merged_compressed_slot``).
+    merged_compressed: bool = False
+    # QWEN4_EXP_PCP_SPLIT_COMPRESSED_K: merged keys split over the PCP ranks
+    # by page owner (one region column per block ID per rank).
+    split_compressed: bool = False
 
     def compressed_owner(self, attention_prefix: str) -> tuple[str, int]:
         """Cache owner name and in-page slot of a QSA layer's compressed keys."""
@@ -134,8 +214,49 @@ class Qwen4ExpPoolLayout:
     def compressed_physical_pages(self):
         return self.page_bytes // self.compressed_kernel_bytes
 
+    @property
+    def compressed_columns_per_page(self) -> int:
+        """Blocks' worth of one layer's compressed keys that fill a page."""
+        return self.compressed_physical_pages // self.main_kernel_pages
 
-def pooled_cache_specs(cfg):
+    @property
+    def merged_key_span(self) -> int:
+        """Pool pages of tokens one main-KV block ID covers, so columns of keys
+        per ID in the merged region: ``main_dcp`` (2 under PCP2), else 1."""
+        if not self.merged_compressed or self.split_compressed:
+            return 1
+        return max(1, int(self.main_dcp))
+
+    def compressed_region_pages(self, num_blocks: int) -> int:
+        """Pages a merged carrier appends after ``num_blocks`` scheduler pages."""
+        if not self.merged_compressed:
+            return 0
+        return -(-num_blocks * self.merged_key_span // self.compressed_columns_per_page)
+
+    def merged_compressed_slot(self, num_blocks: int) -> int:
+        """``compressed_slot`` of a merged layer in a pool of ``num_blocks``
+        scheduler pages: region ``cols * N`` and the ID's span, encoded by
+        ``pooled_qsa.merged_compressed_slot``."""
+        from vllm_torchtpu.kernels.qwen4_exp.pooled_qsa import merged_compressed_slot
+
+        assert self.merged_compressed
+        return merged_compressed_slot(
+            self.compressed_columns_per_page * num_blocks, self.merged_key_span
+        )
+
+
+def pooled_cache_specs(
+    cfg,
+    *,
+    tp: int | None = None,
+    main_dcp: int | None = None,
+    pack_compressed: bool | None = None,
+    merge_compressed: bool | None = None,
+    main_interleave: int | None = None,
+    split_compressed: bool | None = None,
+    draft_prefix_cacheable: bool | None = None,
+    pack_main: bool | None = None,
+):
     """Derive uniform physical pages without widening compressed-key coverage.
 
     Increasing a compressed page's *logical* span merely to fill the pool
@@ -166,7 +287,13 @@ def pooled_cache_specs(cfg):
     KV keep ``B``, so prefix hashing and the draft are unchanged.
     ``VLLM_TPU_QSA_MTP_KV_DCP`` gives the draft's main KV groups ``2 * B`` too.
     """
-    specs = native_cache_specs(cfg)
+    # ``tp`` / ``main_dcp`` / ``pack_compressed`` / ``pack_main`` /
+    # ``draft_prefix_cacheable`` describe another engine (a PD peer's
+    # geometry, pd_staging); by default this engine's (config.native_cache_specs).
+    tp = cfg.parallel_config.tensor_parallel_size if tp is None else tp
+    if pack_main is None:
+        pack_main = pack_main_kv_enabled()
+    specs = native_cache_specs(cfg, tp, draft_prefix_cacheable=draft_prefix_cacheable)
     text = cfg.model_config.hf_text_config
     main: Any = specs[
         f"model.layers.{first_qsa_layer_index(text.layer_types)}.self_attn"
@@ -205,7 +332,27 @@ def pooled_cache_specs(cfg):
     packed_slots = page_bytes // (block_size // QSA_BLOCK_SIZE * compressed_bytes)
     compressed_names = [name for name in specs if name.endswith(".compressed_k")]
     owners: list[tuple[str, str, int]] = []
-    if pack_compressed_k_enabled() and packed_slots > 1:
+    if pack_compressed is None:
+        pack_compressed = pack_compressed_k_enabled()
+    merged = merge_compressed_k_enabled() if merge_compressed is None else merge_compressed
+    if merged:
+        if pack_compressed or pack_main:
+            raise ValueError(
+                f"{MERGE_COMPRESSED_K_ENV}=1 replaces {PACK_COMPRESSED_K_ENV} and "
+                f"is not combined with {PACK_MAIN_KV_ENV}"
+            )
+        if page_bytes % (block_size // QSA_BLOCK_SIZE * compressed_bytes):
+            raise ValueError(
+                "Qwen4Exp merged compressed keys need a page of whole blocks of keys"
+            )
+        # Each layer's keys ride its own main KV block table (one block ID per
+        # token span for both); the slot is bound once the pool size is known.
+        owners = [
+            (prefix, prefix, MERGED_COMPRESSED_SLOT)
+            for prefix in (name.removesuffix(".compressed_k") for name in compressed_names)
+        ]
+        packed_slots = 1
+    elif pack_compressed and packed_slots > 1:
         # Consecutive QSA layers (the MTP draft's last) share one owner
         # group; one block table and one page lifetime cover all of them,
         # since compressed keys of every layer track the same token span.
@@ -218,7 +365,7 @@ def pooled_cache_specs(cfg):
     else:
         packed_slots = 1
     main_owners: list[tuple[str, str, int]] = []
-    if pack_main_kv_enabled():
+    if pack_main:
         packing = 4 if main.dtype == torch.float8_e4m3fn else 2
         if main.num_kv_heads != 1 or packing * main.num_head_slots != 4:
             raise ValueError(
@@ -237,13 +384,46 @@ def pooled_cache_specs(cfg):
                 (name, owner, slot)
                 for slot, name in enumerate(targets[start : start + 2])
             )
-    dcp = main_kv_dcp()
+    # PCP: the group splits main KV by token (main-KV DCP over the PCP ranks,
+    # in pcp_interleave() units); everything else stays replicated.
+    # ``main_dcp`` with ``main_interleave`` describes a PCP peer (pd_staging).
+    pcp = int(getattr(cfg.parallel_config, "prefill_context_parallel_size", 1) or 1)
+    interleave = main_interleave or 0
+    if pcp > 1 and main_dcp is None:
+        if main_kv_dcp() > 1 or tp != 1:
+            raise ValueError(f"PCP replaces {MAIN_KV_DCP_ENV} and runs TP1 stages")
+        main_dcp, interleave = pcp, pcp_interleave()
+        if block_size % interleave:
+            raise ValueError(
+                f"{PCP_INTERLEAVE_ENV}={interleave} must divide the {block_size}-token page"
+            )
+    dcp = main_kv_dcp() if main_dcp is None else main_dcp
+    if merged and dcp > 1 and not interleave:
+        # PCP (an interleaved main-KV split) keeps replicated keys: each main-KV ID
+        # spans `pcp` pages and owns that many columns of the region.
+        raise ValueError(f"{MERGE_COMPRESSED_K_ENV}=1 is not combined with {MAIN_KV_DCP_ENV}")
     draft_attention = {prefix + ".self_attn" for prefix in mtp_layer_prefixes(cfg)}
     paired_away = {name for name, owner, _ in main_owners if name != owner}
     dcp_owners: tuple[str, ...] = ()
-    if dcp > 1:
+    if dcp > 1 and interleave:
+        from vllm_torchtpu.kernels.qwen4_exp.block_sparse_gqa_prefill import (
+            PAIRED_KV_TILES,
+        )
+
+        if dcp * interleave not in PAIRED_KV_TILES or main.dtype != torch.float8_e4m3fn:
+            raise ValueError(
+                f"PCP{dcp} with {PCP_INTERLEAVE_ENV}={interleave} needs a {dcp * interleave}-token "
+                f"paired prefill tile ({PAIRED_KV_TILES}) and an FP8 main KV cache"
+            )
+        draft = {prefix + ".self_attn" for prefix in mtp_layer_prefixes(cfg)}
+        dcp_owners = tuple(
+            name
+            for name in specs
+            if name.endswith(".self_attn") and name not in draft and name not in paired_away
+        )
+    elif dcp > 1:
         p = cfg.parallel_config
-        if p.tensor_parallel_size < 2 or p.tensor_parallel_size % dcp:
+        if tp < 2 or tp % dcp:
             raise ValueError(
                 f"{MAIN_KV_DCP_ENV}={dcp} splits a KV head's main KV over TP rank "
                 f"pairs; needs an even tensor_parallel_size >= 2, got "
@@ -267,13 +447,12 @@ def pooled_cache_specs(cfg):
                 f"kernel's {PAIRED_KV_TILES} and an FP8 main KV cache; got "
                 f"{main.dtype}"
             )
-
         # VLLM_TPU_QSA_MTP_KV_DCP: the draft's main KV splits like the target's.
         split_draft = bool(envs.VLLM_TPU_QSA_MTP_KV_DCP)
         # VLLM_TPU_QSA_COMPRESSED_DCP: compressed keys too. Their groups hold
         # the draft's keys as well (packed), so the draft must be split.
-        split_compressed = bool(envs.VLLM_TPU_QSA_COMPRESSED_DCP)
-        if split_compressed and not split_draft:
+        split_compressed_dcp = bool(envs.VLLM_TPU_QSA_COMPRESSED_DCP)
+        if split_compressed_dcp and not split_draft:
             raise ValueError(
                 "VLLM_TPU_QSA_COMPRESSED_DCP needs VLLM_TPU_QSA_MTP_KV_DCP: the "
                 "MTP draft writes compressed keys into the split groups"
@@ -285,7 +464,7 @@ def pooled_cache_specs(cfg):
             and (split_draft or name not in draft_attention)
             and name not in paired_away
         )
-        if split_compressed:
+        if split_compressed_dcp:
             dcp_owners += tuple(
                 name for name in specs if name.endswith(".compressed_k")
             )
@@ -303,12 +482,21 @@ def pooled_cache_specs(cfg):
         compressed_owners=tuple(owners),
         main_owners=tuple(main_owners),
         main_dcp=dcp,
+        main_dcp_interleave=interleave,
         main_dcp_owners=dcp_owners,
+        merged_compressed=merged,
+        split_compressed=bool(
+            merged and interleave and (
+                pcp_split_compressed_k_enabled() if split_compressed is None else split_compressed
+            )
+        ),
     )
     # Members other than their group's owner get no scheduler group.
     packed_away = {prefix + ".compressed_k" for prefix, owner, _ in owners} - {
         owner for _, owner, _ in owners
     }
+    # Merged: owners are the main KV caches themselves, so every
+    # ``.compressed_k`` spec drops out (above) and no group is planned for it.
     packed_away |= {name for name, owner, _ in main_owners if name != owner}
     pooled: dict[str, KVCacheSpec] = {}
     # Upstream uses one persistent Mamba state block per request without APC.
@@ -374,10 +562,15 @@ def check_packed_compressed_groups(layout: Qwen4ExpPoolLayout, groups) -> None:
     Members address slots of their owner's pages, so two owners sharing one
     group (one block ID per token span) would overwrite each other's slots.
     """
+    if layout.merged_compressed:
+        # Merged keys sit in the owner layer's own carrier slot, never shared.
+        compressed = set()
+    else:
+        compressed = {owner for _, owner, _ in layout.compressed_owners}
     for kind, owners, env in (
         (
             "compressed keys",
-            {owner for _, owner, _ in layout.compressed_owners},
+            compressed,
             PACK_COMPRESSED_K_ENV,
         ),
         ("main KV", {owner for _, owner, _ in layout.main_owners}, PACK_MAIN_KV_ENV),

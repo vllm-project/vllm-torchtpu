@@ -28,12 +28,15 @@ def host_lookup(
     table = layer.ple_embedding.ngram_embedding
     assert isinstance(table, HostPLETable)
     if not envs.VLLM_TPU_PLE_HOST_TIMING:
-        raw = table.lookup_host(ids.cpu())
+        host_ids = take_host_ids(prefix, ids)
+        raw = table.lookup_host(ids.cpu() if host_ids is None else host_ids)
         return raw.reshape(dp_size, local_tokens, embedding_dim).to(
             ids.device, non_blocking=raw.is_pinned()
         )
     t0 = time.perf_counter()
-    host_ids = ids.cpu()
+    host_ids = take_host_ids(prefix, ids)
+    if host_ids is None:
+        host_ids = ids.cpu()
     t1 = time.perf_counter()
     raw = table.lookup_host(host_ids)
     t2 = time.perf_counter()
@@ -43,6 +46,74 @@ def host_lookup(
     t3 = time.perf_counter()
     _timing_record(ids.numel(), t1 - t0, t2 - t1, t3 - t2)
     return out
+
+
+# VLLM_TPU_PLE_HOST_IDS=1: the step's table rows ("ids") are computed on the host
+# from the host copies of the step's inputs (Qwen4ExpAdapter stashes them before the
+# forward, ``stash_host_ids``), with the same integer arithmetic as the device graph.
+# ``host_lookup`` then reads them instead of copying the device ids back (-8.0..9.3 ms
+# per back-to-back stage-0 step). Every compiled program is unchanged.
+# VLLM_TPU_PLE_HOST_IDS_CHECK=N compares the first N host ids with a blocking copy of
+# the device ids and logs the count that differed.
+_host_ids: dict[str, torch.Tensor] = {}
+_host_ids_stats = {"used": 0, "fallback": 0, "checked": 0, "bad": 0}
+
+
+def host_ids_enabled() -> bool:
+    return bool(envs.VLLM_TPU_PLE_HOST_IDS)
+
+
+def _host_ids_check_budget() -> int:
+    return int(envs.VLLM_TPU_PLE_HOST_IDS_CHECK)
+
+
+def stash_host_ids(prefix: str, ids: torch.Tensor) -> None:
+    _host_ids[prefix] = ids
+
+
+def clear_host_ids() -> None:
+    _host_ids.clear()
+
+
+def take_host_ids(prefix: str, ids: torch.Tensor) -> torch.Tensor | None:
+    """The stashed host ids for this lookup, or None (then the caller copies
+    the device ids). A stash is used once; one whose shape or dtype does not
+    match the device ids is dropped and counted as a fallback."""
+    host = _host_ids.pop(prefix, None)
+    if host is None:
+        return None
+    st = _host_ids_stats
+    if tuple(host.shape) != tuple(ids.shape) or host.dtype != ids.dtype:
+        st["fallback"] += 1
+        if st["fallback"] <= 3:
+            logger.warning(
+                "PLE host ids: stash %s %s does not match device ids %s %s; "
+                "copying the device ids",
+                tuple(host.shape),
+                host.dtype,
+                tuple(ids.shape),
+                ids.dtype,
+            )
+        return None
+    budget = _host_ids_check_budget()
+    if st["checked"] < budget:
+        st["checked"] += 1
+        if not torch.equal(host, ids.cpu()):
+            st["bad"] += 1
+        if st["checked"] == budget:
+            logger.warning(
+                "PLE host ids check: %d of %d host ids differed from the device ids",
+                st["bad"],
+                budget,
+            )
+    st["used"] += 1
+    if st["used"] in (1, 1000) or st["used"] % 10000 == 0:
+        logger.info(
+            "PLE host ids: %d lookups used host ids (%d fallbacks)",
+            st["used"],
+            st["fallback"],
+        )
+    return host
 
 
 _timing = {"n": 0, "rows": 0, "d2h": 0.0, "take": 0.0, "h2d": 0.0}

@@ -13,6 +13,8 @@ from vllm.v1.outputs import (
 )
 
 from vllm_torchtpu import envs
+from vllm_torchtpu.runner import gc_at_waits
+from vllm_torchtpu.runner import kvl_inwait
 
 INVALID_TOKEN_ID = -1
 
@@ -173,8 +175,10 @@ class AsyncTPUCopyState:
         # Pinned ring reads race the device-to-host copy once TOKEN_PADDING_REUSE drops
         # the per-step host-to-device barrier (c32 GSM8K 0.14 with both on, 0.968 with
         # pinned off), so the pinned ring is only used without padding reuse.
-        pinned = (envs.VLLM_TPU_PINNED_TOKEN_COPY
-                  and not envs.VLLM_TPU_TOKEN_PADDING_REUSE)
+        pinned = (
+            envs.VLLM_TPU_PINNED_TOKEN_COPY
+            and not envs.VLLM_TPU_TOKEN_PADDING_REUSE
+        )
         if pinned:
             chunks_cpu = [
                 _pinned_buffer(t).copy_(t, non_blocking=True) for t in chunks_tpu
@@ -220,6 +224,10 @@ class AsyncTPUCopyState:
                 self._wait()
 
     def _wait(self) -> None:
+        if kvl_inwait.ACTIVE:
+            kvl_inwait.at_copy_wait(self.copy_ready_event)
+        if gc_at_waits.ENABLED and gc_at_waits.event_pending(self.copy_ready_event):
+            gc_at_waits.collect_due()
         self.copy_ready_event.synchronize()
         self.chunks_tpu = None
         self._spec_logprobs_tpu = None
@@ -261,6 +269,10 @@ class AsyncPreResults:
     # it does not count proposals for the next step. Bootstrap/non-spec: 0 or
     # absent entry (None for an entirely non-spec result).
     num_draft_per_req: dict[int, int] | None = None
+    # Input chunks of this step. `req_id_to_index_copy` positions count the
+    # padded rows of earlier chunks; `num_draft_per_req` keys and the sampled
+    # copy's rows agree with them only for a single chunk.
+    num_chunks: int = 1
 
     def wait_for_copy(self) -> torch.Tensor | None:
         if self.copy_state is None:
@@ -304,6 +316,17 @@ class AsyncTPUModelRunnerOutput(AsyncModelRunnerOutput):
             if envs.VLLM_TPU_HOST_TOKEN_LISTS:
                 valid_sampled_token_ids = valid_token_lists(selected_token_ids)
                 gen_lens = [len(seq) for seq in valid_sampled_token_ids]
+            elif envs.VLLM_TPU_NONOUTPUT_RANK_LEAN_REPLY:
+                arr = selected_token_ids.numpy()
+                valid_mask = arr != INVALID_TOKEN_ID
+                gen_lens = valid_mask.sum(axis=1).tolist()
+                flat = arr[valid_mask].tolist()
+                valid_sampled_token_ids = []
+                off = 0
+                for g in gen_lens:
+                    end = off + g
+                    valid_sampled_token_ids.append(flat[off:end])
+                    off = end
             else:
                 valid_mask = selected_token_ids != INVALID_TOKEN_ID
                 gen_lens = valid_mask.sum(dim=1).tolist()

@@ -194,6 +194,8 @@ def gdn_attention_pooled_core_tpu(
     seq_lens: jax.Array,
     slot_read_offsets: jax.Array | None = None,
     ckpt_indices: jax.Array | None = None,
+    stacked_state_indices: jax.Array | None = None,
+    layer_row: jax.Array | None = None,
     *,
     mesh: jax.sharding.Mesh,
     n_kq: int,
@@ -206,6 +208,8 @@ def gdn_attention_pooled_core_tpu(
     conv_state_dtype: jnp.dtype = jnp.bfloat16,
     num_spec_tokens: int = 0,
     conv_weight_kmajor: bool = False,
+    window_log: bool = False,
+    window_factored: bool = False,
     step_metadata: tuple[jax.Array, ...] | None = None,
     prefill_ckpt: tuple[jax.Array, ...] | None = None,
     packed_metadata: jax.Array | None = None,
@@ -227,6 +231,8 @@ def gdn_attention_pooled_core_tpu(
         seq_lens,
         slot_read_offsets,
         ckpt_indices,
+        stacked_state_indices,
+        layer_row,
         n_kq=n_kq,
         n_v=n_v,
         d_k=d_k,
@@ -238,6 +244,8 @@ def gdn_attention_pooled_core_tpu(
         mesh=mesh,
         num_spec_tokens=num_spec_tokens,
         conv_weight_kmajor=conv_weight_kmajor,
+        window_log=window_log,
+        window_factored=window_factored,
         step_metadata=step_metadata,
         prefill_ckpt=prefill_ckpt,
         packed_metadata=packed_metadata,
@@ -436,6 +444,16 @@ class GdnStepMetadataCache:
         return value
 
 
+# Prefixes of every GDN layer built with the pooled op, the rows of the stacks
+# VLLM_TPU_GDN_LEAN_GLUE passes to each layer's kernels.
+_POOLED_GDN_PREFIXES: set[str] = set()
+
+
+def stacked_gdn_prefixes(attn_metadata) -> list[str]:
+    """The pooled GDN layers of this forward, in stack row order."""
+    return sorted(p for p in _POOLED_GDN_PREFIXES if p in attn_metadata)
+
+
 def _half_step(
     sp_half,
     attn_metadata,
@@ -493,6 +511,14 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
     # Class-level defaults support test/mock instances constructed without `__init__`.
     _bm_kernel: bool = False
     _pooled_conv_state_dtype: torch.dtype = torch.bfloat16
+    # Subclasses whose _prepare_pooled_gdn_input narrows a whole qkvz
+    # projection set this; VLLM_TPU_GDN_PREFILL_QKV_FROM_PROJ then hands the
+    # pooled op in_proj_qkvz's output instead of a copied q|k|v slice.
+    pooled_qkvz_input: bool = False
+    # Whether this layer's pooled state may run the GDN window log
+    # (VLLM_TPU_GDN_WINDOW_LOG); the model's config validation admits it.
+    window_log_supported: bool = False
+    _pooled_pass_qkvz: bool = False
     _bm_region: tuple[int, BlockMajorPoolLayout] | None = None
 
     # Narrowed to the layer that _create_conv1d installs.
@@ -563,9 +589,16 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
             self._build_pooled_gdn_op(kernel_metadata="layer") if step_kmeta else None
         )
         # Built here, not on first use: registering a custom op while dynamo
-        # traces the forward is an error.
+        # traces the forward is an error (37b960ea9a).
         self.gdn_step_metadata_op = (
             _gdn_step_metadata_op() if self.gdn_pooled_hoisted_op is not None else None
+        )
+        _POOLED_GDN_PREFIXES.add(self.prefix)
+        self._pooled_pass_qkvz = bool(
+            envs.VLLM_TPU_GDN_PREFILL_QKV_FROM_PROJ
+            and type(self).pooled_qkvz_input
+            and self.tp_size == 1
+            and hasattr(self, "in_proj_qkvz")
         )
         pcp_enabled = self._pcp_streaming_enabled()
         self._pcp_streaming_configured = pcp_enabled
@@ -584,6 +617,40 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
         """Binds this layer to its region index within the merged block-major pool."""
         assert self._bm_kernel, "pooled ops were built for per-region pools"
         self._bm_region = (pool_index, layout)
+
+    def _stacked_slot_rows(
+        self, state_indices: torch.Tensor, slot_read_offsets: torch.Tensor | None
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        """Every pooled GDN layer's state indices of the step, stacked
+        [layers, max_reqs], and this layer's row (VLLM_TPU_GDN_LEAN_GLUE).
+
+        Each layer builds the same stack from the forward context, so the
+        read-offset gather, the PER_SEQ roll and the kernels' SMEM operands
+        are one computation a step (XLA merges the identical ops) and each
+        kernel reads its row. (None, None) when the flag is off, without
+        speculative decoding, or with the block-major pool, whose per-layer
+        id mapping the stack does not apply.
+        """
+        if (
+            not envs.VLLM_TPU_GDN_LEAN_GLUE
+            or slot_read_offsets is None
+            or self._bm_kernel
+        ):
+            return None, None
+        attn_metadata = get_forward_context().attn_metadata
+        prefixes = stacked_gdn_prefixes(attn_metadata)
+        stacked = torch.stack(
+            [attn_metadata[p].mamba_state_indices.to(torch.int32) for p in prefixes]
+        )
+        if stacked.shape[-1] != state_indices.shape[0]:
+            raise RuntimeError(
+                f"GDN layers disagree on the request count: {tuple(stacked.shape)} "
+                f"vs {tuple(state_indices.shape)}"
+            )
+        row = torch.full(
+            (1,), prefixes.index(self.prefix), dtype=torch.int32, device=stacked.device
+        )
+        return stacked, row
 
     def _bm_state_ids(self, ids: torch.Tensor) -> torch.Tensor:
         if not self._bm_kernel:
@@ -665,9 +732,13 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
         if spec is None:
             return None
         assert isinstance(spec, MambaSpec)
+        from vllm_torchtpu.distributed.pcp import pcp_splits_tokens
+
+        # A model whose PCP ranks all run every head (qwen4_exp) keeps the
+        # whole state per rank; only the head-split PCP layout shrinks it.
         return _localize_gdn_mamba_spec_for_pcp(
             spec,
-            _get_pcp_size(vllm_config),
+            _get_pcp_size(vllm_config) if pcp_splits_tokens(vllm_config) else 1,
             num_kq_heads=self.tp_head_geometry.local_num_kq_heads,
             num_v_heads=self.tp_head_geometry.local_num_v_heads,
             d_k=self.head_k_dim,
@@ -744,8 +815,14 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
         vllm_context = get_vllm_model_wrapper_context()
         if vllm_context.vllm_config is None:
             return False
-        parallel_config = cast(VllmConfig, vllm_context.vllm_config).parallel_config
-        return parallel_config.prefill_context_parallel_size > 1
+        from vllm_torchtpu.distributed.pcp import pcp_splits_tokens
+
+        vllm_config = cast(VllmConfig, vllm_context.vllm_config)
+        # A model that keeps whole steps under PCP (Qwen4Exp) runs the plain op.
+        return (
+            vllm_config.parallel_config.prefill_context_parallel_size > 1
+            and pcp_splits_tokens(vllm_config)
+        )
 
     def _build_gdn_op(self, *, pcp_streaming: bool = False):
         local_num_v_heads = self.num_v_heads // self.tp_size
@@ -950,6 +1027,21 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
                 max_tokens, max_seqs, num_spec_tokens
             )
 
+        # The window log replaces checkpoints 1..K with the draft operands
+        # in checkpoint block 0; every pooled call of the engine runs it.
+        window_log = bool(envs.VLLM_TPU_GDN_WINDOW_LOG)
+        window_factored = bool(envs.VLLM_TPU_GDN_WINDOW_FACTORED)
+        if window_factored and not window_log:
+            raise ValueError(
+                "VLLM_TPU_GDN_WINDOW_FACTORED refused: it needs VLLM_TPU_GDN_WINDOW_LOG"
+            )
+        if window_log and (not type(self).window_log_supported or num_spec_tokens < 1):
+            raise ValueError(
+                f"VLLM_TPU_GDN_WINDOW_LOG refused: {type(self).__name__} with "
+                f"{num_spec_tokens} speculative tokens does not run the GDN "
+                "window log"
+            )
+
         # Written out rather than functools.partial so pool_block_tokens is
         # read per call instead of at build time; pallas.jax_op requires a
         # fully annotated signature, so the operands are spelled out.
@@ -968,6 +1060,8 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
             seq_lens,
             slot_read_offsets,
             ckpt_indices,
+            stacked_state_indices=None,
+            layer_row=None,
             step_metadata=None,
             prefill_ckpt=None,
             packed_metadata=None,
@@ -993,6 +1087,8 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
                 seq_lens,
                 slot_read_offsets,
                 ckpt_indices,
+                stacked_state_indices,
+                layer_row,
                 mesh=mesh,
                 n_kq=n_kq,
                 n_v=local_num_v_heads,
@@ -1010,6 +1106,8 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
                 conv_state_dtype=conv_state_dtype,
                 num_spec_tokens=num_spec_tokens,
                 conv_weight_kmajor=conv_weight_kmajor,
+                window_log=window_log,
+                window_factored=window_factored,
                 step_metadata=step_metadata,
                 prefill_ckpt=prefill_ckpt,
                 packed_metadata=packed_metadata,
@@ -1036,6 +1134,8 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
             seq_lens: jax.Array,
             slot_read_offsets: jax.Array | None = None,
             ckpt_indices: jax.Array | None = None,
+            stacked_state_indices: jax.Array | None = None,
+            layer_row: jax.Array | None = None,
         ) -> tuple[jax.Array, jax.Array]:
             return run(
                 mixed_qkv,
@@ -1052,6 +1152,8 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
                 seq_lens,
                 slot_read_offsets,
                 ckpt_indices,
+                stacked_state_indices,
+                layer_row,
             )
 
         # VLLM_TPU_GDN_HOIST_METADATA: the step's `gdn_step_metadata` outputs
@@ -1318,6 +1420,8 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
                 conv_state_dtype,
                 num_spec_tokens,
                 conv_weight_kmajor,
+                window_log,
+                bool(envs.VLLM_TPU_GDN_LEAN_GLUE),
             ),
             build_step_kmeta_op if kernel_metadata == "step" else build_op,
         )
@@ -1344,23 +1448,29 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
             seq_lens: torch.Tensor,
             slot_read_offsets: torch.Tensor | None = None,
             ckpt_indices: torch.Tensor | None = None,
-            *step_metadata: torch.Tensor,
+            *extra_args: torch.Tensor | None,
         ) -> torch.Tensor:
             # Hoisted: `slot_read_offsets` / `ckpt_indices` are the step's
             # read offsets / int32 checkpoint ids, followed by the rolled
             # per-sequence inputs (see gdn_step_metadata). Checkpoint variant:
             # followed by the checkpoint offsets and blocks (and state rows).
-            assert len(step_metadata) == (
-                5
-                if hoisted
-                else 3
-                if prefill_state_rows
-                else 2
-                if prefill_ckpt
-                else 1
-                if kernel_metadata == "layer"
-                else 0
-            )
+            if hoisted:
+                assert len(extra_args) == 5
+                tail: tuple[torch.Tensor | None, ...] = extra_args
+            elif prefill_state_rows:
+                assert len(extra_args) == 3
+                tail = extra_args
+            elif prefill_ckpt:
+                assert len(extra_args) == 2
+                tail = extra_args
+            elif kernel_metadata == "layer":
+                assert len(extra_args) == 1
+                tail = extra_args
+            else:
+                assert len(extra_args) <= 2
+                stacked_state_indices = extra_args[0] if len(extra_args) > 0 else None
+                layer_row = extra_args[1] if len(extra_args) > 1 else None
+                tail = (stacked_state_indices, layer_row)
             new_rec, outputs = gdn_jax_op(
                 mixed_qkv,
                 b,
@@ -1376,7 +1486,7 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
                 seq_lens,
                 slot_read_offsets,
                 ckpt_indices,
-                *step_metadata,
+                *tail,
             )
 
             # Plain donation + copy_ writeback (aliased in-place by XLA).
@@ -1604,7 +1714,12 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
         )
 
     def _apply_output_projection(
-        self, core_attn_out: torch.Tensor, z: torch.Tensor, num_tokens: int
+        self,
+        core_attn_out: torch.Tensor,
+        z: torch.Tensor,
+        num_tokens: int,
+        *,
+        skip_out_proj: bool = False,
     ) -> torch.Tensor:
         local_num_v_heads = self.num_v_heads // self.tp_size
         core_attn_out = core_attn_out.view(
@@ -1612,11 +1727,18 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
         )
         core_attn_out = self.norm(core_attn_out, z)
         core_attn_out = rearrange(core_attn_out, "... h d -> ... (h d)")
+        if skip_out_proj:
+            return core_attn_out
         output, _ = self.out_proj(core_attn_out)
         return output
 
     def _forward_fused_pooled_pcp(
-        self, hidden_states: torch.Tensor, state_pool: torch.Tensor, attn_metadata
+        self,
+        hidden_states: torch.Tensor,
+        state_pool: torch.Tensor,
+        attn_metadata,
+        *,
+        skip_out_proj: bool = False,
     ) -> torch.Tensor:
         """Run the mandatory fused path for an allocated pooled PCP call."""
         if not is_pcp_streaming_attention_metadata(attn_metadata):
@@ -1655,12 +1777,16 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
         num_tokens = hidden_states.size(0)
         if core_attn_out.shape[0] != num_tokens:
             raise RuntimeError("GDN op returned an incompatible output shape.")
-        return self._apply_output_projection(core_attn_out, z, num_tokens)
+        return self._apply_output_projection(
+            core_attn_out, z, num_tokens, skip_out_proj=skip_out_proj
+        )
 
     def forward(
         self,
         hidden_states: torch.Tensor,
         gdn_step_metadata_cache: GdnStepMetadataCache | None = None,
+        *,
+        skip_out_proj: bool = False,
         sp_half: tuple[Any, int] | None = None,
     ) -> torch.Tensor:
         """``sp_half=(plan, g)``: ``hidden_states`` is token half ``g`` of a
@@ -1680,6 +1806,7 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
                 hidden_states,
                 kv_cache[0],
                 attn_metadata,
+                skip_out_proj=skip_out_proj,
             )
 
         # ============================================================
@@ -1785,6 +1912,12 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
                         prefill_ckpt[0] if fold_half else None,
                     )
                 ckpt_indices = mamba_ckpt_of(attn_metadata)
+                stacked_state_indices, layer_row = (
+                    self._stacked_slot_rows(state_indices, slot_read_offsets)
+                    if sp_half is None and prefill_ckpt is None
+                    else (None, None)
+                )
+                qkv_input = mixed_qkvz if self._pooled_pass_qkvz else mixed_qkv
                 step_metadata: tuple[torch.Tensor, ...] = ()
                 pooled_op = self.gdn_pooled_op
                 prefix_rows = 0
@@ -1821,17 +1954,19 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
                         prefix_rows = step_key.prefix_rows
                         plan, g = sp_half
                         mixed_qkv, b, a = plan.fold_inputs(self, g, mixed_qkv, b, a)
+                        qkv_input = mixed_qkv
                 elif (
                     gdn_step_metadata_cache is not None
                     and self.gdn_pooled_kmeta_op is not None
                     and self.gdn_kernel_metadata_op is not None
                     and sp_half is None
+                    and stacked_state_indices is None
                 ):
                     # VLLM_TPU_GDN_STEP_KERNEL_METADATA: the first layer of the
                     # group builds both segments' kernel metadata; every layer
                     # passes it to its op.
                     kmeta_inputs = (
-                        mixed_qkv,
+                        qkv_input,
                         b,
                         a,
                         recurrent_state,
@@ -1859,6 +1994,7 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
                     and self.gdn_step_metadata_op is not None
                     and slot_read_offsets is not None
                     and ckpt_indices is not None
+                    and stacked_state_indices is None
                 ):
                     # VLLM_TPU_GDN_HOIST_METADATA: the read-offset gather, the
                     # int32 casts and the PER_SEQ roll once per step and group.
@@ -1878,8 +2014,12 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
                     )
                     step_metadata = tuple(rest)
                     pooled_op = self.gdn_pooled_hoisted_op
+                else:
+                    step_metadata = (stacked_state_indices, layer_row)
                 core_attn_out = pooled_op(
-                    mixed_qkv,
+                    # The contiguous projection: no q|k|v slice copy at the op
+                    # boundary (the op narrows it; see pooled_qkvz_input).
+                    qkv_input,
                     b,
                     a,
                     recurrent_state,
@@ -2012,4 +2152,6 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
         # ============================================================
         # Part 3: Output Projection
         # ============================================================
-        return self._apply_output_projection(core_attn_out, z, num_tokens)
+        return self._apply_output_projection(
+            core_attn_out, z, num_tokens, skip_out_proj=skip_out_proj
+        )

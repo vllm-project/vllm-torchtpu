@@ -31,7 +31,7 @@ Enable with:
 import threading
 import time
 from itertools import islice
-from typing import cast
+from typing import Any, cast
 
 import numpy as np
 
@@ -158,6 +158,18 @@ _TIER_PREEMPTED = 1
 _TIER_NORMAL = 2
 
 
+def _erased_probe(connector: Any) -> Any | None:
+    """The scheduler-side connector (or sub-connector) that reports erased
+    host-tier block hashes (`take_erased_block_hashes`), or None."""
+    if connector is None:
+        return None
+    members = getattr(connector, "sub_connectors", None)
+    for member in [connector] if members is None else members:
+        if callable(getattr(member, "take_erased_block_hashes", None)):
+            return member
+    return None
+
+
 class PrefixAwareScheduler(AsyncScheduler):
     """Admit ready requests prioritizing fewest uncached prompt tokens."""
 
@@ -175,6 +187,8 @@ class PrefixAwareScheduler(AsyncScheduler):
     # VLLM_TPU_TAIL_HOLD_STEPS (core/tail_hold.py); None: off.
     _tail_hold: TailHold | None = None
     _tail_hold_now: frozenset[str] = frozenset()
+    _paw_probe: Any = None
+    _paw_external_cache: dict[str, tuple[int, int, int, int]] | None = None
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
@@ -199,6 +213,8 @@ class PrefixAwareScheduler(AsyncScheduler):
             else None
         )
         self._tail_hold_now = frozenset()
+        self._paw_probe = _erased_probe(getattr(self, "connector", None))
+        self._paw_external_cache = None
 
         logger.info("PrefixAwareScheduler ACTIVE (window=%d)", self.WINDOW)
 
@@ -239,7 +255,39 @@ class PrefixAwareScheduler(AsyncScheduler):
             self._promote_warmest(queue)
         return queue
 
+    def _drop_erased_external_warmth(self) -> None:
+        """Forget cached connector warmth that covers host blocks the
+        connector has since erased (exclusive host tier), so admission and
+        sibling hold do not count on a load that would miss. A connector
+        without `take_erased_block_hashes` never erases: nothing to do."""
+        take = getattr(self._paw_probe, "take_erased_block_hashes", None)
+        cache = self._paw_external_cache
+        if take is None:
+            return
+        erased = take()
+        if erased is not None and not erased:
+            return
+        if not cache:
+            return
+        if erased is None:
+            cache.clear()
+            return
+        reqs = getattr(self, "requests", None) or {}
+        hash_bs = int(getattr(self, "hash_block_size", 0) or self.block_size)
+        for req_id, (local, _, external, _) in list(cache.items()):
+            if external <= 0:
+                continue
+            request = reqs.get(req_id)
+            if request is None:
+                del cache[req_id]
+                continue
+            lo = local // hash_bs
+            hi = (local + external) // hash_bs + 1
+            if not erased.isdisjoint(request.block_hashes[lo:hi]):
+                del cache[req_id]
+
     def schedule(self, throttle_prefills: bool = False):
+        self._drop_erased_external_warmth()
         if self._hp_every:
             out = self._schedule_timed(throttle_prefills)
         else:

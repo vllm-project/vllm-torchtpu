@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""D2 union-dense QSA prefill with the union gather fused into the kernel.
+"""D2 union-dense QSA prefill with the union gather fused into the kernel (P-ATTN).
 
 Served only through ``union_walk_prefill`` behind VLLM_TPU_QSA_PREFILL_UNION_WALK
 (default off). The D2 prototype (``qsa_union_prefill``) writes
@@ -35,8 +35,10 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.kernels.experimental.batched_rpa import utils
 from vllm_torchtpu.kernels.qwen4_exp import block_sparse_gqa_prefill as bsp
+from vllm_torchtpu.kernels.qwen4_exp import qsa_glueb as glueb
 from vllm_torchtpu.kernels.qwen4_exp import qsa_union_prefill as up
 from vllm_torchtpu.kernels.qwen4_exp.prefill_tiles import (
     PAIRED_PAGE_VMEM_MIB,
@@ -90,9 +92,9 @@ def _kernel(
     piece_width: int = 0,
     first_width: int = 0,
 ):
-    # window (a TPU run hedge): at most two windows of ``window`` group copies in
+    # window (i1b hedge): at most two windows of ``window`` group copies in
     # flight per tile buffer; issuing window k waits for one window's bytes.
-    # coalesce (a TPU run): copies of 1..coalesce physically contiguous union groups,
+    # coalesce (i1b): copies of 1..coalesce physically contiguous union groups,
     # from a per-block piece list: rows [0, piece_width) hold each piece's
     # source pool row, then ``first_width`` rows of per-tile first-piece
     # indices, then each piece's (destination group | size class << 16).
@@ -583,8 +585,8 @@ def union_dense_attention(
 
 
 # ---------------------------------------------------------------------------
-# a TPU run: the union walked inside the kernel. No union list, ranks or virtual
-# bitset are built in XLA (a TPU run: XLA gathers/scatters cost ~10-15 ns per element
+# i1c: the union walked inside the kernel. No union list, ranks or virtual
+# bitset are built in XLA (i1b: XLA gathers/scatters cost ~10-15 ns per element
 # and the union-list step was the plan's main term). The kernel stages the
 # group's union words in SMEM and, per tile, takes the next ``kv_tile / ratio``
 # set bits with the scalar core: each is a union group (in rank order, so the
@@ -596,6 +598,72 @@ def union_dense_attention(
 # De Bruijn table: lowest set bit of a 32-bit word without a count-zeros op.
 _DEBRUIJN = np.asarray([0, 1, 28, 2, 29, 14, 24, 3, 30, 22, 20, 15, 25, 17, 4, 8,
                         31, 27, 13, 23, 21, 19, 16, 7, 26, 12, 18, 6, 11, 5, 10, 9], np.int32)
+
+
+# q38 PSTEP-WALKRING R4XB (union_walk_kernel(walk_ring=R), R in {3, 4}; gathered walk only; default 0 = off): the gathered
+# walk's tiles stream through an R-slot ring of VMEM tile buffers (KV + lines, one DMA semaphore per slot) that continues
+# across grid blocks. The grid is ("arbitrary",): one core walks the blocks in order, so the ring's SMEM state carries from
+# block g to block g + 1. Tiles take ring positions in walk order (block by block, tile by tile); position k lives in slot
+# k mod R, so a slot holds at most one tile in flight and a tile's own semaphore counts its KV and line bytes. At most R
+# tiles are in flight: a block's prologue (before the query prep) issues its first min(count, R) tiles minus those the
+# previous block already issued; after each tile's compute the freed position is refilled with the next unissued tile of
+# this block (t + R) or, once this block is fully issued, of the next block (its tile t + R - count when count >= R), never
+# beyond the next block's own count and never past the last block, so no DMA is outstanding at exit. Same tiles, same
+# order, same per-tile compute on the same bytes (the gathered inputs are read-only): bitwise the double-buffered walk.
+# The two functions below are the whole schedule; ``_walk_kernel`` passes Pallas primitives (pl.when, lax.fori_loop, the
+# DMA issue / wait, compute_tile), and the CPU proof's DMA-protocol checker passes host stand-ins to the same code.
+# ``state`` (SMEM int32[4], carried across grid steps): [0] ring slot of this block's tile 0, [1] how many of this block's
+# tiles (a prefix) the previous block already issued, [2] this block's tiles issued, [3] the next block's tiles issued.
+def _ring_slot(position, slots):
+    """The ring slot of ``position``: position mod slots (a mask for 4 slots)."""
+    return position & 3 if slots == 4 else position % slots
+
+
+def walk_ring_prologue(state, *, block, count, slots, issue, when, minimum, maximum, **_):
+    """R4XB block prologue: issue this block's tiles [state[1], min(count, slots)), tile t into slot state[0] + t."""
+
+    @when(block == 0)
+    def _():
+        state[0] = 0
+        state[1] = 0
+
+    slot0, ahead = state[0], state[1]
+    for tile in range(slots):
+
+        @when((tile >= ahead) & (tile < count))
+        def _(tile=tile):
+            issue(block, tile, _ring_slot(slot0 + tile, slots))
+
+    state[2] = maximum(ahead, minimum(count, slots))
+    state[3] = 0
+
+
+def walk_ring_loop(state, *, block, nblocks, count, next_count, slots, issue, wait, compute, when, loop, **_):
+    """R4XB tile loop: per tile wait its slot, compute it, then refill the ring with the next unissued tile (this block's,
+    then the next block's, at most ``next_count`` of them); at exit record the next block's first slot and how many of its
+    tiles are in flight."""
+    slot0 = state[0]
+
+    def step(tile, slot):
+        wait(slot)
+        compute(tile, slot)
+        own, ahead = state[2], state[3]
+
+        @when(own < count)
+        def _():
+            issue(block, own, _ring_slot(slot0 + own, slots))
+            state[2] = own + 1
+
+        @when((own >= count) & (block + 1 < nblocks) & (ahead < next_count))
+        def _():
+            issue(block + 1, ahead, _ring_slot(slot0 + count + ahead, slots))
+            state[3] = ahead + 1
+
+        return _ring_slot(slot + 1, slots)
+
+    loop(0, count, step, slot0)
+    state[0] = _ring_slot(slot0 + count, slots)
+    state[1] = state[3]
 
 
 def _walk_kernel(
@@ -652,19 +720,77 @@ def _walk_kernel(
     listed_lines_ref=None,
     runs_refs=None,
     run_sizes=(),
+    stage_ubits: bool = True,
+    mask_view: bool = False,
+    vguard_lean: bool = False,
+    walk_pipe: bool = False,
+    pipe_refs=None,
+    dot16: bool = False,
+    vguard_none: bool = False,
+    bf16_softmax: bool = False,
+    fos: int = 0,
+    lean_tile: bool = False,
+    row_strips: int = 0,
+    remat_max: bool = False,
     lse_ref=None,
     kv_head_offset: int = 0,
+    flat_out: bool = False,
+    walk_ring: int = 0,
+    ring_refs=None,
 ):
-    # lse_ref (DCP, ``union_walk_prefill(dcp=...)``): also write each row's
-    #   natural-log score sum, ``max + log(mass)`` (-inf for a row with no
-    #   visible key), [query_block, query_heads]; ``output_ref`` is then f32.
-    # kv_head_offset: read this layer's KV head after that many other heads of
-    #   each cache row (the second layer of a paired main KV page).
+    # walk_ring (q38 PSTEP-WALKRING R4XB, gathered walk only; default 0 = off): the R-slot cross-block tile ring (see
+    # ``walk_ring_prologue``); ring_refs = (KV ring [R, kv_tile, ...], line ring [R, rows, width], DMA semaphores [R],
+    # SMEM ring state int32[4]). The double buffers kv0 / kv1 / line0 / line1 are then not allocated (their arguments
+    # alias the rings and are never read).
+    # q38 PSTEP-QSA bitwise register-pressure variants (gathered walk only; default off; the served math and op order per row):
+    #   row_strips = n: each KV head's [rows, keys] score block runs as n row strips (whole q-heads, the full key range per
+    #   strip), so each row sees the same select / max / exp / sum / P.V on the same operands; only the live block shrinks.
+    #   remat_max: the tile max comes from a first QK pass in BF16 operands (on TPU Mosaic's FP32 dot is one BF16 pass, M T83m:
+    #   the same scores), and the served FP32 QK is recomputed for the exponent pass, so the score block need not stay live
+    #   across the max. Both are TPU bitwise questions (the reduction trees are the compiler's).
+    # lse_ref (WALK-FOS fos=2 guard / harness): per row and query head, max + log(mass) (-inf for a row with no mass).
+    # q38 PSTEP-QSA WALK-FOS (gathered walk only; default off; NOT bitwise, an accuracy-gated numerics change).
+    #   Port of MM KERN-MM P17 R-B and HUNT-ATTN L-A / L-B (q38mm block_sparse_gqa_prefill.py, credited) to the union walk
+    #   tile. bf16_softmax (R-B): BF16 queries and keys on the MXU (qk16 operands), the masked scores rounded to BF16, the
+    #   row max / subtraction / exp in packed BF16, BF16 probabilities into the P.V dot with BF16 values; the online state
+    #   (max, mass, accumulator) stays FP32. fos (needs bf16_softmax): 1 = lag-1 offset (exp against the carried max,
+    #   rescale after P.V); 2 = static offset 0 (no row max, no rescale; the caller must re-run the exact walk when a row
+    #   overflows or loses all its mass). lean_tile (needs bf16_softmax; L-B): the FP8 keys and values go to the MXU as
+    #   weights without the FP32 decode; the packed words of unwritten ranks are zeroed first (PSTEP-FOSNAN: the served
+    #   `written` select's products; without it T66a's chunk-end tail slots of the torch.empty FP8 pool gave NaN logits).
+    # vguard_none (q38 UNION-BUILD, gathered walk only): no value guard at all (QA-1's vguard_lean keeps the `written` select).
+    #   Every live union rank's token is below the group's longest length (the union holds only groups some row of the group
+    #   sees), so `written` is true on every rank whose probability can be non-zero; the ranks it can turn off are padding
+    #   ranks past the union, whose probabilities are exactly 0 and whose gathered rows are finite pool rows (word 0 of the
+    #   group's page row). So on a pool whose read rows are finite (QA-1's precondition) the PV dot sees the same products:
+    #   bitwise. A non-finite value in a row the walk reads would reach the PV dot, as under vguard_lean.
+    # dot16 (q38 UNION-BUILD, gathered walk only; union_walk_kernel(dot16=True)): both MXU dots take BF16 operands, as qk16 for
+    #   QK (queries cast once per block, keys decoded straight to BF16) and for PV the values decoded straight to BF16 and the
+    #   probabilities cast to BF16 at the dot. Mosaic's FP32 x FP32 dot here is one BF16 pass with round-to-nearest operands
+    #   (M, T83m precision probe: QK f32 == bf16 and PV f32 == bf16(P) x bf16(V), bitwise), so the products and the f32
+    #   accumulation are the served ones: bitwise by that measurement (re-checked on TPU per arm). FP8 E4M3 values are exact
+    #   in BF16, the value guard selects the same values; the softmax mass keeps the FP32 probabilities, as served.
+    # walk_pipe (q38 UNION-BUILD, gathered walk only; union_walk_kernel(walk_pipe=True)): the tile loop software-pipelined.
+    #   Each tile's work is split in two stages with the served math unchanged: stage A = mask, decode, value guard and the
+    #   masked QK scores (compute_tile up to the score select), stage B = the online softmax, PV and the state update (the
+    #   rest of compute_tile). One loop step runs stage A of tile t + 1 and stage B of tile t in one basic block, so the
+    #   MXU / VPU work of the two tiles can overlap; stage A's scores and values wait in VMEM (``pipe_refs`` = scores and
+    #   values of slot 0 and slot 1). The state still sees tile 0, 1, ... in order and every op is the served op on the
+    #   same operands: bitwise the served walk (a TPU measurement, as every schedule-only change). DMA depth unchanged
+    #   (tile j in buffer j % 2, refilled with tile j + 2 after its stage A).
+    # mask_view / vguard_lean (q38 QA-1, gathered walk only; union_walk_kernel(mask_view=..., vguard_lean=...)):
+    #   mask_view: the tile's select on a [q_heads_per_kv, rows, keys] view of the scores, with no materialized
+    #     [q_heads_per_kv * rows, keys] mask. The same select of the same scores: bitwise.
+    #   vguard_lean: the value guard keeps only `written` (no isfinite). Bitwise on a finite pool: every gathered row
+    #     is a written pool row (union ranks; padding ranks gather word 0 of the group's page row), so isfinite is
+    #     always true there. A non-finite pool value would reach the PV dot unguarded.
+    # stage_ubits=False (union_walk_kernel(lean_gathered=True)): the gathered walk never reads the union words
+    #   (``start_tile_gathered`` takes its masks from the gathered lines), so the per-group HBM -> SMEM copy is skipped.
     # runs_refs (step 4, with listed_lines_ref): (counts in HBM, entries in HBM,
     #   their SMEM copies, DMA semaphore); per tile, the union's pool-contiguous
     #   runs cut into pieces of ``run_sizes`` groups (largest first), one list per
     #   size: entry = (pool group << 9) | tile slot. Each size's pieces are one
-    #   loop of static-size copies, so no branch per copy (a TPU run: branchy size
+    #   loop of static-size copies, so no branch per copy (i1j: branchy size
     #   dispatch lost to the per-group walk). The pieces fill each tile exactly.
     # listed_lines_ref (with listed_refs): the tiles' mask lines precomputed in
     #   HBM (``union_gather_reference``'s lines layout); each tile's lines are
@@ -688,7 +814,7 @@ def _walk_kernel(
     # walk_runs (fast walk only; 0 = off): one DMA per run of consecutive set
     #   bits of the current word instead of one per union group (see
     #   ``start_tile_runs``). Same tile rows, lines and order.
-    # Lowering fallbacks (a TPU run, if a TPU run's Mosaic lowering fails), same output:
+    # Lowering fallbacks (i1d, if i1c's Mosaic lowering fails), same output:
     # scan_list: no scalar while loop; a branch-free fori_loop lists the
     #   group's non-zero words at block start, and the walk steps through it.
     # line_matmul: one mask line per union group (integer-indexed row store)
@@ -703,12 +829,30 @@ def _walk_kernel(
     groups_per_tile = kv_tile // ratio
     width = bits_ref.shape[2]
 
-    stage = pltpu.make_async_copy(
-        ubits_hbm_ref.at[pl.ds(pl.multiple_of(block * words_padded, _LIST_ALIGN), words_padded)],
-        ubits_ref,
-        list_sem,
-    )
-    stage.start()
+    if walk_ring:
+        # R4XB: the ring prologue issues this block's first tiles before the query prep and the state init.
+        ring_kv, ring_lines, ring_sems, ring_state = ring_refs
+        ring_rows = ring_lines.shape[1]
+        ring_ops = dict(slots=walk_ring, when=pl.when, loop=lax.fori_loop, minimum=jnp.minimum, maximum=jnp.maximum)
+
+        def ring_issue(at_block, tile, slot):
+            gathered_kv, gathered_lines = gathered_refs
+            at = at_block * gathered_cap_tiles + tile
+            with jax.named_scope("walk_issue") if scopes else contextlib.nullcontext():
+                pltpu.make_async_copy(gathered_kv.at[pl.ds(at * kv_tile, kv_tile)], ring_kv.at[slot],
+                                      ring_sems.at[slot]).start()
+                pltpu.make_async_copy(gathered_lines.at[pl.ds(at * ring_rows, ring_rows)], ring_lines.at[slot],
+                                      ring_sems.at[slot]).start()
+
+        walk_ring_prologue(ring_state, block=block, count=count, issue=ring_issue, **ring_ops)
+
+    if stage_ubits:
+        stage = pltpu.make_async_copy(
+            ubits_hbm_ref.at[pl.ds(pl.multiple_of(block * words_padded, _LIST_ALIGN), words_padded)],
+            ubits_ref,
+            list_sem,
+        )
+        stage.start()
     if physw_hbm_ref is not None:
         physw_stage = pltpu.make_async_copy(
             physw_hbm_ref.at[pl.ds(pl.multiple_of(block * words_padded, _LIST_ALIGN), words_padded)],
@@ -724,11 +868,12 @@ def _walk_kernel(
     )
     score_scale = sm_scale * k_scale
     q = q * score_scale
-    if qk16:
+    if qk16 or dot16 or bf16_softmax:
         q = q.astype(jnp.bfloat16)  # lossless: BF16 values times a power of two
     positions = lengths_ref[:, 0] - 1
     row = jnp.arange(kv_tile, dtype=jnp.int32)
-    max_ref[...] = jnp.full(max_ref.shape, -jnp.inf, jnp.float32)
+    max_ref[...] = (jnp.zeros(max_ref.shape, jnp.float32) if fos == 2  # WALK-FOS V2: the offset is a constant 0
+                    else jnp.full(max_ref.shape, -jnp.inf, jnp.float32))
     mass_ref[...] = jnp.zeros(mass_ref.shape, jnp.float32)
     accumulator_ref[...] = jnp.zeros(accumulator_ref.shape, jnp.float32)
     # Walk state: current word, its bits not yet taken, groups issued so far.
@@ -736,7 +881,8 @@ def _walk_kernel(
     state_ref[1] = 0
     state_ref[2] = 0
     state_ref[3] = 0
-    stage.wait()
+    if stage_ubits:
+        stage.wait()
     if physw_hbm_ref is not None:
         physw_stage.wait()
     if listed_refs is not None:
@@ -802,7 +948,7 @@ def _walk_kernel(
         return jnp.maximum(word, 0), bit
 
     def start_tile_fast(kv_ref, line_ref, sem_ref):
-        # a TPU run: the walk state rides in loop carries (no SMEM round trip per
+        # i1e: the walk state rides in loop carries (no SMEM round trip per
         # group), and a word's pool row comes from the per-word base table
         # (a word is 32 groups = 128 tokens, inside one page), so a group's
         # address is one add instead of a division and a table load.
@@ -1042,7 +1188,7 @@ def _walk_kernel(
         lax.fori_loop(0, groups_per_tile // _ISSUE_UNROLL, issue, None)
 
     def sc(name):
-        # in-kernel phase markers (profiling): Mosaic trace scopes, visible on the "XLA TraceMe" line only
+        # in-kernel phase markers (P-ATTN profile arm): Mosaic trace scopes, visible on the "XLA TraceMe" line only
         # with LIBTPU_INIT_ARGS=--xla_enable_custom_call_region_trace=true. Off (0) = the same program.
         return jax.named_scope(name) if scopes else contextlib.nullcontext()
 
@@ -1054,12 +1200,16 @@ def _walk_kernel(
                 rows = line_ref.shape[0]
                 pltpu.make_async_copy(lines_hbm.at[pl.ds(0, rows)], line_ref, sem_ref).wait()
 
-    def split_kv(kv_ref):
+    def split_kv(kv_ref, keep=None):
         cache_words = kv_ref.bitcast(jnp.uint32).reshape(-1, head_dim)
         pairs = []
         head_axes = kv_ref.shape[1]
         for head_axis in range(head_axes):
             words_ = utils.strided_load(cache_words, head_axis, kv_tile * head_axes, head_axes)
+            if keep is not None:
+                # WALK-FOS lean tile (PSTEP-FOSNAN fix): the packed K / V words of unwritten ranks are zeroed before the
+                # FP8 words reach the MXU (see compute_tile).
+                words_ = jnp.where(keep, words_, jnp.zeros_like(words_))
             pairs.extend(
                 utils.convert_to_target_bitwidth(
                     words_, target_bitwidth=32 // packing, kv_dtype=kv_ref.dtype
@@ -1090,95 +1240,368 @@ def _walk_kernel(
         decode_scope = sc("decode")
         decode_scope.__enter__()
         key_values = []
-        for key, value in split_kv(kv_ref)[kv_head_offset : kv_head_offset + kv_heads]:
-            key = key.astype(jnp.bfloat16 if qk16 else jnp.float32)  # FP8 E4M3 is exact in BF16
-            value = value.astype(jnp.float32)
+        # WALK-FOS lean tile (PSTEP-FOSNAN fix of T66a j-91b6d83f's NaN logits): the served walk zeroes the values of
+        # unwritten ranks (`written`, the vguard_lean select). Without it, a chunk whose last length is not a multiple of
+        # the ratio (T66a's probe: 3,199 rows ending at 35,199) reads its tail group's never-written slots, which hold
+        # whatever the FP8 pool's bytes are (the pool is torch.empty, kv_cache_materializer.py); an E4M3 NaN code there
+        # gives 0 x NaN = NaN in the P.V dot for every row of the query group while the mass stays finite, so the fos=2
+        # lse guard cannot see it. lean_tile therefore zeroes the packed words of unwritten ranks (K and V; the keys there
+        # are never visible), the same products as the served select on any pool.
+        lean_keep = written if (bf16_softmax and lean_tile) else None
+        for key, value in split_kv(kv_ref, keep=lean_keep)[kv_head_offset : kv_head_offset + kv_heads]:
+            if bf16_softmax:
+                # WALK-FOS: lean_tile feeds the FP8 words to the MXU without the decode (unwritten ranks zeroed above);
+                # otherwise BF16 keys (qk16's exact operands) and BF16 values under the served value guard.
+                if not lean_tile:
+                    key = key.astype(jnp.bfloat16)
+                    value = value.astype(jnp.bfloat16)
+                    if not lean:
+                        key = jnp.where(jnp.isfinite(key.astype(jnp.float32)) & written, key, 0)
+                    if vguard_lean or vguard_none:
+                        value = value if vguard_none else jnp.where(written, value, 0)
+                    else:
+                        value = jnp.where(jnp.isfinite(value.astype(jnp.float32)) & written, value, 0)
+                key_values.append((key, value))
+                continue
+            key = key.astype(jnp.bfloat16 if qk16 or dot16 else jnp.float32)  # FP8 E4M3 is exact in BF16
+            value = value.astype(jnp.bfloat16 if dot16 else jnp.float32)
             if not lean:
                 key = jnp.where(jnp.isfinite(key) & written, key, 0)
-            value = jnp.where(jnp.isfinite(value) & written, value, 0)
+            if vguard_none:
+                pass
+            elif vguard_lean:
+                value = jnp.where(written, value, 0)
+            else:
+                value = jnp.where(jnp.isfinite(value) & written, value, 0)
             key_values.append((key, value))
         decode_scope.__exit__(None, None, None)
         rows = query_block * q_heads_per_kv
-        with sc("mask_bcast"):
-            row_visible = jnp.broadcast_to(
-                visible[None, :, :], (q_heads_per_kv, query_block, kv_tile)
-            ).reshape(rows, kv_tile)
+        if not mask_view:
+            with sc("mask_bcast"):
+                row_visible = jnp.broadcast_to(
+                    visible[None, :, :], (q_heads_per_kv, query_block, kv_tile)
+                ).reshape(rows, kv_tile)
         for head, (key, value) in enumerate(key_values):
             m = max_ref[0, head, :]
             mass = mass_ref[0, head, :]
             acc = accumulator_ref[0, head, :, :]
             query = q[head].reshape(rows, head_dim)
+            if row_strips and not bf16_softmax:
+                # Bitwise variant: n row strips of whole q-heads, each over the full key range (served per-row ops).
+                strip = rows // row_strips
+                for st in range(0, rows, strip):
+                    sl = slice(st, st + strip)
+                    score = lax.dot(query[sl], key, dimension_numbers=(([1], [1]), ([], [])),
+                                    preferred_element_type=jnp.float32)
+                    if mask_view:
+                        score = jnp.where(visible[None, :, :], score.reshape(strip // query_block, query_block, kv_tile),
+                                          -jnp.inf).reshape(strip, kv_tile)
+                    else:
+                        score = jnp.where(row_visible[sl], score, -jnp.inf)
+                    ms = m[sl]
+                    next_m = jnp.maximum(ms, jnp.max(score, axis=1))
+                    finite_m = jnp.where(jnp.isneginf(next_m), 0.0, next_m)
+                    prob = jnp.exp(score - finite_m[:, None])
+                    alpha = jnp.where(jnp.isneginf(next_m), 1.0, jnp.exp(ms - next_m))
+                    weighted = lax.dot(prob, value, dimension_numbers=(([1], [0]), ([], [])),
+                                       preferred_element_type=jnp.float32)
+                    max_ref[0, head, sl] = next_m
+                    mass_ref[0, head, sl] = mass[sl] * alpha + jnp.sum(prob, axis=1)
+                    accumulator_ref[0, head, sl, :] = acc[sl] * alpha[:, None] + weighted
+                continue
+            if remat_max and not bf16_softmax:
+                # Bitwise variant (TPU): the max pass on BF16-operand scores, the served FP32 QK recomputed after it.
+                s_max = lax.dot(query.astype(jnp.bfloat16), key.astype(jnp.bfloat16),
+                                dimension_numbers=(([1], [1]), ([], [])), preferred_element_type=jnp.float32)
+                if mask_view:
+                    s_max = jnp.where(visible[None, :, :], s_max.reshape(q_heads_per_kv, query_block, kv_tile),
+                                      -jnp.inf).reshape(rows, kv_tile)
+                else:
+                    s_max = jnp.where(row_visible, s_max, -jnp.inf)
+                pre_m = jnp.maximum(m, jnp.max(s_max, axis=1))
             with sc("qk"):
                 score = lax.dot(
                     query, key, dimension_numbers=(([1], [1]), ([], [])),
                     preferred_element_type=jnp.float32,
                 )
+            if bf16_softmax:
+                # WALK-FOS (port of MM's R-B / L-A, credited): masked scores in BF16; online state in FP32.
+                ninf16 = jnp.asarray(-jnp.inf, jnp.bfloat16)
+                if mask_view:
+                    s16 = jnp.where(visible[None, :, :],
+                                    score.reshape(q_heads_per_kv, query_block, kv_tile).astype(jnp.bfloat16),
+                                    ninf16).reshape(rows, kv_tile)
+                else:
+                    s16 = jnp.where(row_visible, score.astype(jnp.bfloat16), ninf16)
+                if fos == 2:
+                    p16 = jnp.exp(s16)  # static offset 0: no row max (the caller guards overflow / lost mass)
+                elif fos == 1:
+                    off = jnp.where(jnp.isneginf(m), 0.0, m)  # lag-1: the carried max only
+                    p16 = jnp.exp(s16 - off.astype(jnp.bfloat16)[:, None])
+                else:
+                    next_m = jnp.maximum(m, jnp.max(s16, axis=1).astype(jnp.float32))
+                    finite_m = jnp.where(jnp.isneginf(next_m), 0.0, next_m)
+                    p16 = jnp.exp(s16 - finite_m.astype(jnp.bfloat16)[:, None])
+                    alpha = jnp.where(jnp.isneginf(next_m), 1.0, jnp.exp(m - next_m))
+                weighted = lax.dot(p16, value, dimension_numbers=(([1], [0]), ([], [])),
+                                   preferred_element_type=jnp.float32)
+                row_sum = jnp.sum(p16.astype(jnp.float32), axis=1)
+                if fos == 2:
+                    mass_ref[0, head, :] = mass + row_sum
+                    accumulator_ref[0, head, :, :] = acc + weighted
+                elif fos == 1:
+                    next_m = jnp.maximum(m, jnp.max(s16, axis=1).astype(jnp.float32))
+                    alpha = jnp.where(jnp.isneginf(next_m), 1.0, jnp.exp(off - next_m))
+                    max_ref[0, head, :] = next_m
+                    mass_ref[0, head, :] = (mass + row_sum) * alpha
+                    accumulator_ref[0, head, :, :] = (acc + weighted) * alpha[:, None]
+                else:
+                    max_ref[0, head, :] = next_m
+                    mass_ref[0, head, :] = mass * alpha + row_sum
+                    accumulator_ref[0, head, :, :] = acc * alpha[:, None] + weighted
+                continue
             with sc("softmax"):
-                score = jnp.where(row_visible, score, -jnp.inf)
-                next_m = jnp.maximum(m, jnp.max(score, axis=1))
+                if mask_view:
+                    score = jnp.where(
+                        visible[None, :, :], score.reshape(q_heads_per_kv, query_block, kv_tile), -jnp.inf
+                    ).reshape(rows, kv_tile)
+                else:
+                    score = jnp.where(row_visible, score, -jnp.inf)
+                next_m = pre_m if (remat_max and not bf16_softmax) else jnp.maximum(m, jnp.max(score, axis=1))
                 finite_m = jnp.where(jnp.isneginf(next_m), 0.0, next_m)
                 prob = jnp.exp(score - finite_m[:, None])
                 alpha = jnp.where(jnp.isneginf(next_m), 1.0, jnp.exp(m - next_m))
             with sc("pv"):
                 weighted = lax.dot(
-                    prob, value, dimension_numbers=(([1], [0]), ([], [])),
+                    prob.astype(jnp.bfloat16) if dot16 else prob, value, dimension_numbers=(([1], [0]), ([], [])),
                     preferred_element_type=jnp.float32,
                 )
                 max_ref[0, head, :] = next_m
                 mass_ref[0, head, :] = mass * alpha + jnp.sum(prob, axis=1)
                 accumulator_ref[0, head, :, :] = acc * alpha[:, None] + weighted
 
-    @pl.when(count > 0)
-    def prefetch_first():
-        start_tile(kv0_ref, line0_ref, sem0_ref)
+    def stage_a_prep(tile, kv_ref, line_ref):
+        # walk_pipe: compute_tile's mask and decode (same ops, same order).
+        logical = tile * kv_tile
+        if line_matmul:
+            lines = line_ref[...].T[:query_block, :].astype(jnp.float32)
+            expand = (
+                lax.broadcasted_iota(jnp.int32, (groups_per_tile, kv_tile), 1) // ratio
+                == lax.broadcasted_iota(jnp.int32, (groups_per_tile, kv_tile), 0)
+            ).astype(jnp.float32)
+            visible = lax.dot(lines, expand, preferred_element_type=jnp.float32) != 0
+        else:
+            visible = line_ref[...].T[:query_block, :] != 0
+        visible &= logical + row[None, :] <= positions[:, None]
+        written = logical + lax.broadcasted_iota(jnp.int32, (kv_tile, head_dim), 0) < jnp.max(
+            lengths_ref[:, 0]
+        )
+        key_values = []
+        for key, value in split_kv(kv_ref)[:kv_heads]:
+            key = key.astype(jnp.bfloat16 if qk16 or dot16 else jnp.float32)
+            value = value.astype(jnp.bfloat16 if dot16 else jnp.float32)
+            if not lean:
+                key = jnp.where(jnp.isfinite(key) & written, key, 0)
+            if vguard_none:
+                pass
+            elif vguard_lean:
+                value = jnp.where(written, value, 0)
+            else:
+                value = jnp.where(jnp.isfinite(value) & written, value, 0)
+            key_values.append((key, value))
+        rows = query_block * q_heads_per_kv
+        row_visible = None
+        if not mask_view:
+            row_visible = jnp.broadcast_to(
+                visible[None, :, :], (q_heads_per_kv, query_block, kv_tile)
+            ).reshape(rows, kv_tile)
+        return key_values, visible, row_visible
 
-    @pl.when(count > 1)
-    def prefetch_second():
-        start_tile(kv1_ref, line1_ref, sem1_ref)
+    def stage_a_head(prep, head):
+        # walk_pipe: one KV head's masked QK scores (compute_tile's ops); returns (score, value).
+        key_values, visible, row_visible = prep
+        key, value = key_values[head]
+        rows = query_block * q_heads_per_kv
+        query = q[head].reshape(rows, head_dim)
+        score = lax.dot(
+            query, key, dimension_numbers=(([1], [1]), ([], [])),
+            preferred_element_type=jnp.float32,
+        )
+        if mask_view:
+            score = jnp.where(
+                visible[None, :, :], score.reshape(q_heads_per_kv, query_block, kv_tile), -jnp.inf
+            ).reshape(rows, kv_tile)
+        else:
+            score = jnp.where(row_visible, score, -jnp.inf)
+        return score, value
 
-    def pair_step(pair, _):
-        tile = pair * 2
-        wait_tile(kv0_ref, sem0_ref, line0_ref)
-        compute_tile(tile, kv0_ref, line0_ref)
+    def stage_a(tile, kv_ref, line_ref):
+        # walk_pipe: compute_tile up to the masked scores (same ops, same order); returns [(score, value)] per KV head.
+        prep = stage_a_prep(tile, kv_ref, line_ref)
+        return [stage_a_head(prep, head) for head in range(kv_heads)]
 
-        @pl.when(tile + 2 < count)
-        def prefetch_next_even():
-            start_tile(kv0_ref, line0_ref, sem0_ref)
+    def stage_b(staged):
+        for head, (score, value) in enumerate(staged):
+            stage_b_head(head, score, value)
 
-        wait_tile(kv1_ref, sem1_ref, line1_ref)
-        compute_tile(tile + 1, kv1_ref, line1_ref)
-
-        @pl.when(tile + 3 < count)
-        def prefetch_next_odd():
-            start_tile(kv1_ref, line1_ref, sem1_ref)
-
-        return None
-
-    lax.fori_loop(0, count // 2, pair_step, None)
-
-    @pl.when(count % 2 != 0)
-    def consume_odd():
-        wait_tile(kv0_ref, sem0_ref, line0_ref)
-        compute_tile(count - 1, kv0_ref, line0_ref)
-
-    heads = []
-    for head in range(kv_heads):
+    def stage_b_head(head, score, value):
+        # walk_pipe: the rest of compute_tile for one KV head (online softmax, PV, state), same ops.
+        m = max_ref[0, head, :]
         mass = mass_ref[0, head, :]
         acc = accumulator_ref[0, head, :, :]
-        heads.append(
-            (acc * (v_scale / jnp.where(mass == 0, 1, mass))[:, None])
-            .reshape(q_heads_per_kv, query_block, head_dim)
-            .transpose(1, 0, 2)
+        next_m = jnp.maximum(m, jnp.max(score, axis=1))
+        finite_m = jnp.where(jnp.isneginf(next_m), 0.0, next_m)
+        prob = jnp.exp(score - finite_m[:, None])
+        alpha = jnp.where(jnp.isneginf(next_m), 1.0, jnp.exp(m - next_m))
+        weighted = lax.dot(
+            prob.astype(jnp.bfloat16) if dot16 else prob, value, dimension_numbers=(([1], [0]), ([], [])),
+            preferred_element_type=jnp.float32,
         )
-    output_ref[...] = jnp.concatenate(heads, axis=1).astype(output_ref.dtype)
-    if lse_ref is not None:
-        lses = []
+        max_ref[0, head, :] = next_m
+        mass_ref[0, head, :] = mass * alpha + jnp.sum(prob, axis=1)
+        accumulator_ref[0, head, :, :] = acc * alpha[:, None] + weighted
+
+    if walk_pipe:
+        s_slots, v_slots = (pipe_refs[0], pipe_refs[1]), (pipe_refs[2], pipe_refs[3])
+
+        def put(slot, staged):
+            for head, (score, value) in enumerate(staged):
+                s_slots[slot][head] = score
+                v_slots[slot][head] = value
+
+        def take(slot):
+            return [(s_slots[slot][head], v_slots[slot][head]) for head in range(kv_heads)]
+
+        @pl.when(count > 0)
+        def pipe_start_first():
+            start_tile(kv0_ref, line0_ref, sem0_ref)
+
+        @pl.when(count > 1)
+        def pipe_start_second():
+            start_tile(kv1_ref, line1_ref, sem1_ref)
+
+        @pl.when(count > 0)
+        def pipe_stage_a_first():
+            wait_tile(kv0_ref, sem0_ref, line0_ref)
+            put(0, stage_a(0, kv0_ref, line0_ref))
+
+        @pl.when(count > 2)
+        def pipe_start_third():
+            start_tile(kv0_ref, line0_ref, sem0_ref)
+
+        def half(t, kv_ref, line_ref, sem_ref, a_slot, b_slot):
+            # stage A of tile t + 1 (in kv_ref) and stage B of tile t (slot b_slot) in one block; then refill kv_ref with
+            # tile t + 3 (tiles start in order: start_tile_gathered counts them). walk_pipe == 2: the two stages are
+            # interleaved per KV head in program order (decode of t + 1, then per head: QK of t + 1, softmax / PV of t).
+            wait_tile(kv_ref, sem_ref, line_ref)
+            if walk_pipe == 2:
+                prep = stage_a_prep(t + 1, kv_ref, line_ref)
+                for head in range(kv_heads):
+                    score_next, value_next = stage_a_head(prep, head)
+                    stage_b_head(head, s_slots[b_slot][head], v_slots[b_slot][head])
+                    s_slots[a_slot][head] = score_next
+                    v_slots[a_slot][head] = value_next
+            else:
+                staged = stage_a(t + 1, kv_ref, line_ref)
+                stage_b(take(b_slot))
+                put(a_slot, staged)
+
+            @pl.when(t + 3 < count)
+            def pipe_refill():
+                start_tile(kv_ref, line_ref, sem_ref)
+
+        def pipe_pair(pair, _):
+            t = pair * 2
+            half(t, kv1_ref, line1_ref, sem1_ref, 1, 0)
+            half(t + 1, kv0_ref, line0_ref, sem0_ref, 0, 1)
+            return None
+
+        halves = jnp.maximum(count - 1, 0)
+        lax.fori_loop(0, halves // 2, pipe_pair, None)
+
+        @pl.when((count >= 2) & (halves % 2 == 1))
+        def pipe_last_half():
+            half(halves - 1, kv1_ref, line1_ref, sem1_ref, 1, 0)
+
+        @pl.when((count > 0) & ((count - 1) % 2 == 0))
+        def pipe_last_even():
+            stage_b(take(0))
+
+        @pl.when((count > 0) & ((count - 1) % 2 == 1))
+        def pipe_last_odd():
+            stage_b(take(1))
+
+    if walk_ring:
+        nblocks = pl.num_programs(0)
+        walk_ring_loop(
+            ring_state, block=block, nblocks=nblocks, count=count,
+            next_count=tiles_ref[jnp.minimum(block + 1, nblocks - 1)], issue=ring_issue,
+            wait=lambda slot: wait_tile(ring_kv.at[slot], ring_sems.at[slot], ring_lines.at[slot]),
+            compute=lambda tile, slot: compute_tile(tile, ring_kv.at[slot], ring_lines.at[slot]), **ring_ops,
+        )
+    elif not walk_pipe:
+        @pl.when(count > 0)
+        def prefetch_first():
+            start_tile(kv0_ref, line0_ref, sem0_ref)
+
+        @pl.when(count > 1)
+        def prefetch_second():
+            start_tile(kv1_ref, line1_ref, sem1_ref)
+
+        def pair_step(pair, _):
+            tile = pair * 2
+            wait_tile(kv0_ref, sem0_ref, line0_ref)
+            compute_tile(tile, kv0_ref, line0_ref)
+
+            @pl.when(tile + 2 < count)
+            def prefetch_next_even():
+                start_tile(kv0_ref, line0_ref, sem0_ref)
+
+            wait_tile(kv1_ref, sem1_ref, line1_ref)
+            compute_tile(tile + 1, kv1_ref, line1_ref)
+
+            @pl.when(tile + 3 < count)
+            def prefetch_next_odd():
+                start_tile(kv1_ref, line1_ref, sem1_ref)
+
+            return None
+
+        lax.fori_loop(0, count // 2, pair_step, None)
+
+        @pl.when(count % 2 != 0)
+        def consume_odd():
+            wait_tile(kv0_ref, sem0_ref, line0_ref)
+            compute_tile(count - 1, kv0_ref, line0_ref)
+
+    if flat_out:
+        # q38 PSTEP-QCHAIN E4: the [rows, query heads * D] block o_proj reads; query head h = head * q_heads_per_kv + i is
+        # state rows [i * query_block, (i + 1) * query_block) of its KV head (the same values as the 3-D store below).
         for head in range(kv_heads):
-            m = max_ref[0, head, :]
             mass = mass_ref[0, head, :]
-            lse = jnp.where(mass > 0, m + jnp.log(jnp.where(mass > 0, mass, 1)), -jnp.inf)
-            lses.append(lse.reshape(q_heads_per_kv, query_block).T)
-        lse_ref[...] = jnp.concatenate(lses, axis=1)
+            acc = accumulator_ref[0, head, :, :]
+            val = (acc * (v_scale / jnp.where(mass == 0, 1, mass))[:, None]).astype(output_ref.dtype)
+            for i in range(q_heads_per_kv):
+                h = head * q_heads_per_kv + i
+                output_ref[:, h * head_dim:(h + 1) * head_dim] = val[i * query_block:(i + 1) * query_block, :]
+    else:
+        heads = []
+        for head in range(kv_heads):
+            mass = mass_ref[0, head, :]
+            acc = accumulator_ref[0, head, :, :]
+            heads.append(
+                (acc * (v_scale / jnp.where(mass == 0, 1, mass))[:, None])
+                .reshape(q_heads_per_kv, query_block, head_dim)
+                .transpose(1, 0, 2)
+            )
+        output_ref[...] = jnp.concatenate(heads, axis=1).astype(output_ref.dtype)
+    if lse_ref is not None:
+        # [1, kv_heads, q_heads_per_kv * query_block] in the state's own layout (row = q-head * query_block + row): Mosaic
+        # cannot reshape a 1-D state row to [q_heads_per_kv, query_block] (CEN2 j-3f53f369: 'unsupported shape cast');
+        # the wrapper moves it to [rows, query heads] (lse_rows).
+        for head in range(kv_heads):
+            mass = mass_ref[0, head, :]
+            lse_ref[0, head, :] = jnp.where(mass == 0, -jnp.inf,
+                                            max_ref[0, head, :] + jnp.log(jnp.where(mass == 0, 1.0, mass)))
 
 
 def _walk_kernel_per_group(
@@ -1258,6 +1681,15 @@ def _walk_kernel_gathered(
     **options,
 ):
     """``_walk_kernel`` reading pre-gathered union tiles (``union_walk_kernel(gathered=...)``)."""
+    if options.pop("emit_lse", False):  # WALK-FOS: the second output (per-row, per-head lse) precedes the scratch refs
+        options = dict(options, lse_ref=scratch[0])
+        scratch = scratch[1:]
+    if options.get("walk_pipe"):  # the last 4 scratch buffers: pipelined scores / values, slots 0 and 1
+        scratch, options = scratch[:-4], dict(options, pipe_refs=scratch[-4:])
+    if options.get("walk_ring"):  # R4XB: line ring, KV ring, ring semaphores, ring state in place of the double buffers
+        line_ring, kv_ring, ring_sems, ring_state = scratch[4:8]
+        scratch = (*scratch[:4], line_ring, line_ring, kv_ring, kv_ring, ring_sems, ring_sems, *scratch[8:])
+        options = dict(options, ring_refs=(kv_ring, line_ring, ring_sems, ring_state))
     _walk_kernel(
         tiles_ref, usize_ref, table_ref, debruijn_ref, physw_ref, query_ref, bits_ref, lengths_ref,
         ubits_hbm_ref, cache_ref, output_ref, *scratch,
@@ -1544,15 +1976,43 @@ def union_walk_kernel(query, bits, ubits, usize, vlengths, pool, page_table_row,
                       union_cap, kv_tile, ratio=4, k_scale=1.0, v_scale=1.0, lean=False,
                       scan_list=False, line_matmul=False, fast_walk=False, scopes=0, walk_runs=0,
                       qk16=False, gathered=None, listed=None, listed_lines=None, run_tables=None,
+                      group_offset=0, lean_gathered=False, mask_view=False, vguard_lean=False, walk_pipe=False,
+                      dot16=False, vguard_none=False, bf16_softmax=False, fos=0, lean_tile=False, row_strips=0,
+                      remat_max=False, emit_lse=False, inplace_out=None, flat_out=False, walk_ring=0,
                       return_lse=False, kv_head_offset=0):
     """The walking kernel alone, on a precomputed ``union_bits_plan`` (ungated bf16 output).
 
-    ``return_lse`` (per-group page rows, bit-scan fast walk only): returns
-    ``(out f32, lse f32 [T, query_heads])``, ``out`` normalized and ungated,
-    ``lse`` the natural log of the scaled scores' sum (-inf for a row with no
-    visible key): the DCP partial contract of ``block_sparse_gqa_attention``.
-    ``kv_head_offset`` (same paths): read the KV head after that many other
-    heads of each cache row (a paired main KV page's second layer).
+    ``inplace_out`` (q38 PSTEP-QCHAIN E4; the in-place lean gathered walk only): ``(total_groups, out, lse)``. The call
+    writes its groups' rows ``[group_offset, group_offset + ngroups)`` of a ``total_groups``-group output (and lse), in
+    place into ``out`` / ``lse`` when they are given (aliased: the rows of other calls are kept) or into a fresh buffer
+    whose other rows stay unwritten; the per-row values are the kernel's own, so the chunk outputs need no
+    concatenation. ``flat_out`` (E4, with ``inplace_out``): the output is ``[rows, query heads * D]`` (o_proj's layout).
+
+    ``walk_ring`` (q38 PSTEP-WALKRING R4XB; 0 = off, 3 or 4 slots; gathered walk without walk_pipe): the tile ring
+    continued across grid blocks (see ``walk_ring_prologue``); same tiles, order and compute: bitwise the double-buffered
+    walk. The kernel name gains ``_ring<R>``.
+
+    ``bf16_softmax`` / ``fos`` / ``lean_tile`` (q38 PSTEP-QSA WALK-FOS; gathered walk only; default off; NOT bitwise): the
+    port of MM's R-B / L-A / L-B softmax and tile restructure (see ``_walk_kernel``). The kernel name gains ``_rb`` /
+    ``_fos1`` / ``_fos2`` / ``_lt``.
+
+    ``walk_pipe`` (q38 UNION-BUILD; gathered walk only; see ``_walk_kernel``): the software-pipelined tile loop (stage A of
+    tile t + 1 beside stage B of tile t), the served per-tile math unchanged; 16 MiB more VMEM scratch at G64 / KV1024.
+    The kernel name gains ``_pipe``.
+
+    ``mask_view`` / ``vguard_lean`` (q38 QA-1; gathered walk only; see ``_walk_kernel``): bitwise on a finite pool.
+    The kernel name gains ``_mv`` / ``_vg``.
+
+    ``lean_gathered`` (an in-place gathered walk only, ``bits=None``): ``ubits`` and ``page_table_row`` may be None.
+    The gathered walk reads neither (C: ``start_tile_gathered`` takes its masks from the gathered lines; the union words
+    and the per-word pool bases feed only the walk-issue paths), so no union-word slab is padded or staged per group
+    and no per-word pool bases are built; the group count comes from ``usize``. Bitwise the in-place gathered walk.
+
+    ``group_offset`` (static; gathered only): ``query`` and ``vlengths`` are a larger plan's whole rows, and this call
+    walks its groups ``[group_offset, group_offset + ngroups)`` (``ngroups`` = ``ubits.shape[0]``): the blocks are
+    read in place instead of from sliced copies. ``bits`` may be None with ``gathered``: the gathered walk takes its
+    masks from the gathered lines and never reads the bitset (C: ``start_tile_gathered``), so no per-group bitset
+    block is staged. With either, the output holds this call's rows only.
 
     ``gathered`` (SparseCore union gather, step 1): ``(gathered KV, gathered
     lines)`` from ``union_gather_reference`` (or the SparseCore kernels, same
@@ -1591,16 +2051,58 @@ def union_walk_kernel(query, bits, ubits, usize, vlengths, pool, page_table_row,
     if run_tables is not None and (listed_lines is None or listed is not None or gathered is not None or walk_runs
                                    or scan_list or not fast_walk):
         raise ValueError("run tables need listed_lines and replace the listed walk, the gather and walk_runs")
+    if lean_gathered and (gathered is None or bits is not None):
+        raise ValueError("lean_gathered needs the in-place gathered walk (gathered tiles, bits=None)")
+    if (mask_view or vguard_lean) and gathered is None:
+        raise ValueError("mask_view / vguard_lean (QA-1) apply to the gathered walk only")
+    if walk_pipe and gathered is None:
+        raise ValueError("walk_pipe (the pipelined tile loop) applies to the gathered walk only")
+    if vguard_none and gathered is None:
+        raise ValueError("vguard_none applies to the gathered walk only")
+    if dot16 and (gathered is None or math.frexp(query.shape[-1] ** -0.5 * k_scale)[0] != 0.5):
+        raise ValueError("dot16 applies to the gathered walk with a power-of-two score scale (exactness)")
+    if bf16_softmax and (gathered is None or walk_pipe or math.frexp(query.shape[-1] ** -0.5 * k_scale)[0] != 0.5):
+        raise ValueError("bf16_softmax (WALK-FOS) needs the gathered walk, no walk_pipe and a power-of-two score scale")
+    if fos not in (0, 1, 2) or ((fos or lean_tile) and not bf16_softmax):
+        raise ValueError("fos must be 0, 1 or 2, and fos / lean_tile need bf16_softmax")
+    if (row_strips or remat_max or emit_lse) and (gathered is None or walk_pipe):
+        raise ValueError("row_strips / remat_max / emit_lse need the gathered walk without walk_pipe")
+    if row_strips and (row_strips < 0 or (query.shape[1] // (2 if query.shape[1] == 24 else 1)) % row_strips
+                       or bf16_softmax or remat_max):
+        raise ValueError("row_strips must divide the query heads per KV head (whole q-heads per strip), "
+                         "without bf16_softmax or remat_max")
+    if remat_max and bf16_softmax:
+        raise ValueError("remat_max applies to the served (FP32) softmax only")
+    if walk_pipe not in (False, True, 0, 1, 2):
+        raise ValueError("walk_pipe: 0 (off), 1 (stage A beside stage B) or 2 (interleaved per KV head)")
+    walk_pipe = int(walk_pipe)
+    if walk_ring not in (0, 3, 4) or (walk_ring and (gathered is None or walk_pipe)):
+        raise ValueError("walk_ring (R4XB) must be 0, 3 or 4, and 3 / 4 need the gathered walk without walk_pipe")
+    if (group_offset or bits is None) and gathered is None:
+        raise ValueError("group_offset and bits=None need the gathered walk")
+    in_place = bool(group_offset) or bits is None
     tokens, query_heads, head_dim = query.shape
     pages, page_size, head_axis, packing, cache_dim = pool.shape
     kv_heads = 2 if query_heads == 24 else 1
-    ngroups, words = ubits.shape
+    if lean_gathered:   # never read by the gathered walk (see the docstring): no union words, no page row
+        ngroups, words = usize.shape[0], _LIST_ALIGN
+        page_table_row = jnp.zeros((1,), jnp.int32)
+    else:
+        ngroups, words = ubits.shape
+    if in_place and ((group_offset + ngroups) * group > tokens or vlengths.shape[0] != tokens):
+        raise ValueError("group_offset: query and vlengths must hold the walked groups' rows")
+    if bits is None:
+        bits = jnp.zeros((1, 8, 128), jnp.int32)  # never read by the gathered walk (see the docstring)
     words_padded = _cdiv(words, _LIST_ALIGN) * _LIST_ALIGN
     cap_tiles = _cdiv(union_cap * ratio, kv_tile)
     tiles = jnp.minimum(_cdiv(usize * ratio, kv_tile), cap_tiles).astype(jnp.int32)
     q_heads_per_kv = query_heads // kv_heads
     state_shape = (1, kv_heads, group * q_heads_per_kv)
     width = bits.shape[2]
+    if in_place and bits.shape[0] != 1:
+        raise ValueError("an in-place gathered walk takes bits=None")
+    bits_block, bits_index = ((1, bits.shape[1], width), lambda b, *_: (0, 0, 0)) if in_place else (
+        (1, words, width), lambda b, *_: (b, 0, 0))
     word_tokens = 32 * ratio
     if fast_walk and page_size % word_tokens:
         raise ValueError("the fast walk needs pages that hold whole 32-group words")
@@ -1622,14 +2124,17 @@ def union_walk_kernel(query, bits, ubits, usize, vlengths, pool, page_table_row,
             **({"kv_head_offset": kv_head_offset} if kv_head_offset else {}),
         )
     # Pool row of each word's first token (a word never straddles a page here).
-    word_start = jnp.arange(words, dtype=jnp.int32) * word_tokens
-    physw = (
-        page_table_row.astype(jnp.int32)[
-            jnp.minimum(word_start // page_size, page_table_row.shape[0] - 1)
-        ]
-        * page_size
-        + word_start % page_size
-    )
+    if lean_gathered:
+        physw = jnp.zeros((8,), jnp.int32)  # never read by the gathered walk
+    else:
+        word_start = jnp.arange(words, dtype=jnp.int32) * word_tokens
+        physw = (
+            page_table_row.astype(jnp.int32)[
+                jnp.minimum(word_start // page_size, page_table_row.shape[0] - 1)
+            ]
+            * page_size
+            + word_start % page_size
+        )
     ids_extra, ids_scratch, ids_args = _listed_operands(listed, ngroups, cap_tiles * (kv_tile // ratio))
     run_sizes = ()
     if run_tables is not None:
@@ -1650,8 +2155,24 @@ def union_walk_kernel(query, bits, ubits, usize, vlengths, pool, page_table_row,
         ids_scratch = [pltpu.SMEM((counts_w,), jnp.int32), pltpu.SMEM((entries_w,), jnp.int32),
                        pltpu.SemaphoreType.DMA]
         ids_args = [counts_flat, entries_flat]
+    alias_args, alias_specs, aliases, out_groups = (), [], {}, None
+    if flat_out and inplace_out is None:
+        raise ValueError("flat_out (q38 PSTEP-QCHAIN E4) needs inplace_out")
+    if inplace_out is not None:
+        if not (lean_gathered and in_place) or listed_lines is not None or run_tables is not None or ids_args:
+            raise ValueError("inplace_out (q38 PSTEP-QCHAIN E4) needs the in-place lean gathered walk")
+        out_groups, out_buf, lse_buf = inplace_out
+        if (group_offset + ngroups) > out_groups or (lse_buf is not None and not emit_lse) or (
+                out_buf is not None and out_buf.ndim != (2 if flat_out else 3)):
+            raise ValueError("inplace_out: the call's groups must lie inside the output, and an lse buffer needs emit_lse")
+        base_operands = 5 + 5 + (2 if gathered is not None else 0)
+        for k, buf in enumerate(b for b in (out_buf, lse_buf) if b is not None):
+            aliases[base_operands + k] = k  # out_buf -> output 0, lse_buf -> output 1
+        alias_args = tuple(b for b in (out_buf, lse_buf) if b is not None)
+        alias_specs = [pl.BlockSpec(memory_space=pltpu.HBM)] * len(alias_args)  # aliased, never read: left in HBM
     return pl.pallas_call(
-        functools.partial(
+        (lambda f, n: f if not n else functools.wraps(f)(
+            lambda *refs: f(*refs[:base_operands], *refs[base_operands + n:])))(functools.partial(
             _walk_kernel, ratio=ratio, kv_tile=kv_tile, head_dim=head_dim, sm_scale=head_dim**-0.5,
             packing=packing, kv_heads=kv_heads, q_heads_per_kv=q_heads_per_kv, query_block=group,
             k_scale=k_scale, v_scale=v_scale, words=words, words_padded=words_padded,
@@ -1675,35 +2196,62 @@ def union_walk_kernel(query, bits, ubits, usize, vlengths, pool, page_table_row,
             q_heads_per_kv=q_heads_per_kv, query_block=group, k_scale=k_scale, v_scale=v_scale,
             words=words, words_padded=words_padded, page_size=page_size, lean=lean,
             line_matmul=line_matmul, fast_walk=True, scopes=scopes, qk16=qk16,
-            gathered_cap_tiles=cap_tiles,
-        ),
+            gathered_cap_tiles=cap_tiles, **({"stage_ubits": False} if lean_gathered else {}),
+            **({"mask_view": True} if mask_view else {}), **({"vguard_lean": True} if vguard_lean else {}),
+            **({"walk_pipe": walk_pipe} if walk_pipe else {}), **({"dot16": True} if dot16 else {}),
+            **({"vguard_none": True} if vguard_none else {}),
+            **({"bf16_softmax": True} if bf16_softmax else {}), **({"fos": int(fos)} if fos else {}),
+            **({"lean_tile": True} if lean_tile else {}), **({"row_strips": int(row_strips)} if row_strips else {}),
+            **({"remat_max": True} if remat_max else {}), **({"emit_lse": True} if emit_lse else {}),
+            **({"flat_out": True} if flat_out else {}),
+            **({"walk_ring": int(walk_ring)} if walk_ring else {}),
+        ), len(alias_args)),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=5,
             grid=(ngroups,),
             in_specs=[
-                pl.BlockSpec((group, query_heads, head_dim), lambda b, *_: (b, 0, 0)),
-                pl.BlockSpec((1, words, width), lambda b, *_: (b, 0, 0)),
-                pl.BlockSpec((group, 1), lambda b, *_: (b, 0)),
+                pl.BlockSpec((group, query_heads, head_dim), (lambda b, *_: (b + group_offset, 0, 0)) if group_offset
+                             else (lambda b, *_: (b, 0, 0))),
+                pl.BlockSpec(bits_block, bits_index),
+                pl.BlockSpec((group, 1), (lambda b, *_: (b + group_offset, 0)) if group_offset
+                             else (lambda b, *_: (b, 0))),
                 pl.BlockSpec(memory_space=pltpu.HBM),
                 pl.BlockSpec(memory_space=pltpu.HBM),
             ] + ([pl.BlockSpec(memory_space=pltpu.HBM)] * 2 if gathered is not None else []) + ids_extra
-            + ([pl.BlockSpec(memory_space=pltpu.HBM)] if listed_lines is not None else []),
-            out_specs=pl.BlockSpec((group, query_heads, head_dim), lambda b, *_: (b, 0, 0)),
+            + ([pl.BlockSpec(memory_space=pltpu.HBM)] if listed_lines is not None else []) + alias_specs,
+            out_specs=((pl.BlockSpec((group, query_heads, head_dim), lambda b, *_: (b, 0, 0)),
+                       pl.BlockSpec((1, kv_heads, group * q_heads_per_kv), lambda b, *_: (b, 0, 0))) if emit_lse
+            else pl.BlockSpec((group, query_heads, head_dim), lambda b, *_: (b, 0, 0))) if out_groups is None
+            else ((_e4_out_spec(group, query_heads, head_dim, group_offset, flat_out),
+                   pl.BlockSpec((1, kv_heads, group * q_heads_per_kv), lambda b, *_: (b + group_offset, 0, 0)))
+                  if emit_lse else _e4_out_spec(group, query_heads, head_dim, group_offset, flat_out)),
             scratch_shapes=[
                 pltpu.SMEM((words_padded,), jnp.int32),
                 pltpu.SemaphoreType.DMA,
                 pltpu.SMEM((4,), jnp.int32),
                 pltpu.SMEM((words_padded if scan_list else 8,), jnp.int32),
-                pltpu.VMEM((kv_tile // ratio if line_matmul else kv_tile, width), jnp.int32),
-                pltpu.VMEM((kv_tile // ratio if line_matmul else kv_tile, width), jnp.int32),
-                pltpu.VMEM((kv_tile, head_axis, packing, head_dim), pool.dtype),
-                pltpu.VMEM((kv_tile, head_axis, packing, head_dim), pool.dtype),
-                pltpu.SemaphoreType.DMA,
-                pltpu.SemaphoreType.DMA,
+                *([
+                    pltpu.VMEM((kv_tile // ratio if line_matmul else kv_tile, width), jnp.int32),
+                    pltpu.VMEM((kv_tile // ratio if line_matmul else kv_tile, width), jnp.int32),
+                    pltpu.VMEM((kv_tile, head_axis, packing, head_dim), pool.dtype),
+                    pltpu.VMEM((kv_tile, head_axis, packing, head_dim), pool.dtype),
+                    pltpu.SemaphoreType.DMA,
+                    pltpu.SemaphoreType.DMA,
+                ] if not walk_ring else [   # R4XB: line ring, KV ring, one DMA semaphore per slot, SMEM ring state
+                    pltpu.VMEM((walk_ring, kv_tile // ratio if line_matmul else kv_tile, width), jnp.int32),
+                    pltpu.VMEM((walk_ring, kv_tile, head_axis, packing, head_dim), pool.dtype),
+                    pltpu.SemaphoreType.DMA((walk_ring,)),
+                    pltpu.SMEM((4,), jnp.int32),
+                ]),
                 pltpu.VMEM(state_shape, jnp.float32),
                 pltpu.VMEM(state_shape, jnp.float32),
                 pltpu.VMEM((*state_shape, head_dim), jnp.float32),
-            ] + ids_scratch,
+            ] + ids_scratch + ([
+                pltpu.VMEM((kv_heads, group * q_heads_per_kv, kv_tile), jnp.float32),
+                pltpu.VMEM((kv_heads, group * q_heads_per_kv, kv_tile), jnp.float32),
+                pltpu.VMEM((kv_heads, kv_tile, head_dim), jnp.bfloat16 if dot16 else jnp.float32),
+                pltpu.VMEM((kv_heads, kv_tile, head_dim), jnp.bfloat16 if dot16 else jnp.float32),
+            ] if walk_pipe else []),
         ),
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary",),
@@ -1711,12 +2259,27 @@ def union_walk_kernel(query, bits, ubits, usize, vlengths, pool, page_table_row,
             * 1024**2,
             disable_bounds_checks=True,
         ),
-        out_shape=jax.ShapeDtypeStruct(query.shape, jnp.bfloat16),
+        out_shape=((jax.ShapeDtypeStruct((ngroups * group, query_heads, head_dim) if in_place else query.shape,
+                                         jnp.bfloat16),
+                    jax.ShapeDtypeStruct((ngroups if in_place else query.shape[0] // group, kv_heads,
+                                          group * q_heads_per_kv), jnp.float32))
+                   if emit_lse else jax.ShapeDtypeStruct((ngroups * group, query_heads, head_dim) if in_place
+                                                         else query.shape, jnp.bfloat16)) if out_groups is None
+        else ((jax.ShapeDtypeStruct(_e4_out_dims(out_groups * group, query_heads, head_dim, flat_out), jnp.bfloat16),
+               jax.ShapeDtypeStruct((out_groups, kv_heads, group * q_heads_per_kv), jnp.float32))
+              if emit_lse else jax.ShapeDtypeStruct(_e4_out_dims(out_groups * group, query_heads, head_dim, flat_out),
+                                                    jnp.bfloat16)),
+        **({"input_output_aliases": aliases} if aliases else {}),
         name=f"qsa_union_walk_g{group}_kv{kv_tile}" + ("_lean" if lean else "")
         + ("_list" if scan_list else "") + ("_mm" if line_matmul else "") + ("_fast" if fast_walk else "")
         + ("_sc" if scopes else "") + (f"_runs{walk_runs}" if walk_runs else "")
         + ("_gathered" if gathered is not None else "") + ("_listed" if listed is not None else "")
-        + ("_lines" if listed_lines is not None else "") + ("_runs" if run_tables is not None else ""),
+        + ("_lines" if listed_lines is not None else "") + ("_runs" if run_tables is not None else "")
+        + ("_glean" if lean_gathered else "") + ("_mv" if mask_view else "") + ("_vg" if vguard_lean else "")
+        + ("_pipe" if walk_pipe == 1 else "_pipe2" if walk_pipe == 2 else "") + ("_d16" if dot16 else "")
+        + ("_vn" if vguard_none else "") + ("_rb" if bf16_softmax else "") + (f"_fos{int(fos)}" if fos else "")
+        + ("_lt" if lean_tile else "") + (f"_rs{int(row_strips)}" if row_strips else "") + ("_rm" if remat_max else "")
+        + ("_lse" if emit_lse else "") + (f"_ring{int(walk_ring)}" if walk_ring else ""),
     )(
         tiles,
         usize.astype(jnp.int32),
@@ -1726,21 +2289,33 @@ def union_walk_kernel(query, bits, ubits, usize, vlengths, pool, page_table_row,
         query.astype(jnp.bfloat16),
         bits,
         vlengths[:, None],
-        jnp.pad(ubits, ((0, 0), (0, words_padded - words))).reshape(-1),
+        jnp.zeros((words_padded,), jnp.int32) if lean_gathered
+        else jnp.pad(ubits, ((0, 0), (0, words_padded - words))).reshape(-1),
         pool.reshape(pages * page_size, head_axis, packing, head_dim),
         *(() if gathered is None else gathered),
         *ids_args,
         *(() if listed_lines is None else (listed_lines,)),
+        *alias_args,
     )
+
+
+def _e4_out_dims(rows, query_heads, head_dim, flat):
+    """q38 PSTEP-QCHAIN E4: the walk output's dims (2-D [rows, heads * D] = o_proj's layout, or the served 3-D)."""
+    return (rows, query_heads * head_dim) if flat else (rows, query_heads, head_dim)
+
+
+def _e4_out_spec(group, query_heads, head_dim, group_offset, flat):
+    """q38 PSTEP-QCHAIN E4: the in-place output block of grid step b (the call's group b + group_offset)."""
+    if flat:
+        return pl.BlockSpec((group, query_heads * head_dim), lambda b, *_: (b + group_offset, 0))
+    return pl.BlockSpec((group, query_heads, head_dim), lambda b, *_: (b + group_offset, 0, 0))
 
 
 def _union_walk_kernel_per_group(query, bits, ubits, tiles, usize, vlengths, pool, page_rows, *,
                                  group, kv_tile, ratio, k_scale, v_scale, lean, line_matmul,
                                  words_padded, walk_runs=0, qk16=False, listed=None, cap_tiles=0,
                                  return_lse=False, kv_head_offset=0):
-    """``union_walk_kernel``'s fast walk with ``page_rows[g]`` as query group g's page row.
-
-    ``return_lse`` / ``kv_head_offset``: see ``union_walk_kernel`` (no listed walk)."""
+    """``union_walk_kernel``'s fast walk with ``page_rows[g]`` as query group g's page row."""
     tokens, query_heads, head_dim = query.shape
     pages, page_size, head_axis, packing, cache_dim = pool.shape
     kv_heads = 2 if query_heads == 24 else 1
@@ -1900,23 +2475,7 @@ def _served_prefill(query, gate, blocks, lengths, table, cache, starts, *, kv_he
 
 
 def dcp_local_selection(blocks, lengths, *, rank, world, page_size, ratio):
-    """Main-KV DCP: (blocks, lengths) renumbered into this rank's owned group space.
-
-    A DCP table entry covers ``world * page_size`` tokens; token t is owned by
-    rank ``(t // page_size) % world`` at row ``t % page_size`` of entry
-    ``t // (world * page_size)``. Owned group g (``G = page_size // ratio``
-    groups per page) gets the local id ``(g // G // world) * G + g % G``: local
-    token ``4 * id`` then sits at entry ``id * 4 // page_size``, row
-    ``id * 4 % page_size``, i.e. the replicated addressing of a ``page_size``-token
-    entry, and local ids keep the global order of the owned groups.
-
-    Unowned selections become -1. A row's local length is ``4 * L`` plus its
-    ``length % ratio`` partial tail when the tail group is owned, where ``L`` is
-    the number of owned groups below the tail group: so the union walk's
-    virtual causal rank of the tail, ``L``, counts exactly the owned union ids
-    below it, and an owned id above the tail stays masked. A row that owns
-    nothing below its tail may get length 0 (no key: out 0, lse -inf).
-    """
+    """Main-KV DCP: (blocks, lengths) renumbered into this rank's owned group space."""
     groups_per_page = page_size // ratio
     rank = jnp.asarray(rank, jnp.int32).reshape(-1)[0]
     safe = jnp.maximum(blocks, 0)
@@ -1950,37 +2509,144 @@ def _empty_partials(shape):
     return jnp.zeros(shape, jnp.float32), jnp.full(shape[:2], -jnp.inf, jnp.float32)
 
 
+def _precheck_union_route(
+    walk_blocks,
+    walk_lengths,
+    starts,
+    route,
+    skip_route,
+    *,
+    tokens: int,
+    union_cap: int,
+    groups_cap: int,
+    ratio: int,
+    page_size: int,
+    sc_bitset: bool,
+    union_alpha: float,
+    precheck_stride: int,
+    precheck_cost,
+    precheck_active: bool = False,
+):
+    """Sampled 128-row pre-plan guard deciding union walk vs skip route."""
+    from vllm_torchtpu.kernels.qwen4_exp.qsa_union_plan import union_bits_plan
+
+    sample_rows = 128 * precheck_stride
+    nblocks = tokens // sample_rows
+    n_samples = min(nblocks, 4) if nblocks else 0
+    if not n_samples:
+        return route
+    if precheck_active:
+        nblocks_active = jnp.maximum(
+            1, (starts[-1] + sample_rows - 1) // sample_rows
+        ).astype(jnp.int32)
+        if n_samples > 1:
+            sample = jnp.unique(
+                (jnp.arange(n_samples, dtype=jnp.int32) * nblocks_active) // n_samples,
+                size=n_samples,
+                fill_value=0,
+            )
+            scale_blocks = nblocks_active.astype(jnp.float32) / jnp.maximum(
+                1.0,
+                jnp.sum(
+                    jnp.concatenate([jnp.ones((1,), jnp.bool_), sample[1:] != sample[:-1]])
+                ).astype(jnp.float32),
+            )
+        else:
+            sample = jnp.zeros((1,), dtype=jnp.int32)
+            scale_blocks = nblocks_active.astype(jnp.float32)
+    else:
+        sample = jnp.linspace(0, nblocks - 1, n_samples, dtype=jnp.int32)
+        scale_blocks = float(nblocks)
+    sampled_blocks = walk_blocks[: nblocks * sample_rows].reshape(
+        nblocks, sample_rows, -1
+    )[sample]
+    sampled_blocks = sampled_blocks.reshape(-1, walk_blocks.shape[1])
+    sampled_lengths = walk_lengths[: nblocks * sample_rows].reshape(
+        nblocks, sample_rows
+    )[sample].reshape(-1)
+    _, sampled_ubits, sampled_usize, _ = union_bits_plan(
+        sampled_blocks,
+        sampled_lengths,
+        group=128,
+        union_cap=union_cap,
+        groups_cap=groups_cap,
+        ratio=ratio,
+        bitset="sparsecore" if sc_bitset else "tensorcore",
+    )
+    sampled_visible = jnp.max(
+        ((sampled_lengths + ratio - 1) // ratio).reshape(-1, 128), axis=1
+    )
+    sparse = jnp.max(sampled_usize) <= union_cap
+    if union_alpha:
+        sparse &= jnp.all(
+            sampled_usize.astype(jnp.float32)
+            <= union_alpha * sampled_visible.astype(jnp.float32)
+        )
+    if precheck_cost:
+        walk_fixed, walk_per_group, sparse_fixed, sparse_per_page = precheck_cost
+        tiles_per_block = sample_rows // 128
+        words = sampled_ubits.shape[1]
+        words_per_page = page_size // (ratio * 32)
+        per_block = lax.bitcast_convert_type(sampled_ubits, jnp.uint32).reshape(
+            n_samples, tiles_per_block, words
+        )
+        pages_or = lax.reduce(per_block, np.uint32(0), lax.bitwise_or, (1,))
+        pages_or = jnp.pad(pages_or, ((0, 0), (0, (-words) % words_per_page)))
+        per_block_pages = jnp.sum(
+            jnp.any(pages_or.reshape(n_samples, -1, words_per_page) != 0, axis=2),
+            axis=1,
+            dtype=jnp.int32,
+        )
+        per_block_groups = jnp.sum(
+            sampled_usize.reshape(n_samples, tiles_per_block), axis=1, dtype=jnp.int32
+        )
+        if precheck_active:
+            mean_groups = jnp.mean(per_block_groups.astype(jnp.float32))
+            mean_pages = jnp.mean(per_block_pages.astype(jnp.float32))
+            scale = (sample_rows / 1024.0) * scale_blocks
+            walk_cost = walk_fixed * scale + walk_per_group * (mean_groups * scale_blocks)
+            sparse_cost = sparse_fixed * scale + sparse_per_page * (mean_pages * scale_blocks)
+        else:
+            scale = sample_rows / 1024.0 * n_samples
+            walk_cost = walk_fixed * scale + walk_per_group * jnp.sum(
+                per_block_groups, dtype=jnp.float32
+            )
+            sparse_cost = sparse_fixed * scale + sparse_per_page * jnp.sum(
+                per_block_pages, dtype=jnp.float32
+            )
+        sparse &= walk_cost < sparse_cost
+    return jnp.where(sparse, route, skip_route)
+
+
 def union_walk_prefill(query, gate, blocks, lengths, table, cache, starts, *, kv_heads, ratio,
                        k_scale=1.0, v_scale=1.0, group=128, kv_tile=1024, union_cap, min_context,
                        lean, walk_runs=0, union_alpha=0.0, share_bits=False, qk16=False, listed=None,
                        run_tables=False, max_run=8, lazy_share=False, gathered=None, gather_chunks=4,
                        gather_growth=1.0, compact_reqs=0, compact_copy_method="vmem", sc_bitset=False,
+                       in_place=False, sc_bits_plan=False, gathered_lean=False, mask_view=False, vguard_lean=False,
+                       align_gather=False, walk_pipe=False, dot16=False, vguard_none=False, bf16_softmax=False, fos=0,
+                       lean_tile=False, row_strips=0, remat_max=False, walk_ring=0,
+                       non_dcp_precheck_stride=0, non_dcp_precheck_cost=None,
+                       precheck_active=False, active_prefix=False,
                        dcp=None, return_lse=False, kv_head_offset=0, precheck_stride=0, precheck_cost=None):
     """D2 union-walk attention for a packed prefill step; ``(gated bf16 output, cache)``.
 
-    ``dcp=(rank int32[1], world)`` with ``return_lse`` (VLLM_TPU_QSA_PREFILL_UNION_DCP,
-    main-KV DCP): the walk attends only this rank's owned groups
-    (``dcp_local_selection``; ``table`` is the DCP table, ``world * page``
-    tokens per entry) and returns ``(out f32, lse, cache)`` with
-    ``block_sparse_gqa_attention(dcp=..., return_lse=True)``'s contract:
-    ``out`` normalized over the owned keys and not gated, ``lse`` [T, heads]
-    natural log, (0, -inf) for a row that owns no key. Its fallbacks (short
-    context, cap, alpha) take that DCP block-sparse call. Bit-scan walk only:
-    no listed / run_tables / gathered / compact_reqs / share_bits.
-    ``kv_head_offset`` (DCP only): a paired main KV page's second layer.
-    ``precheck_stride`` (DCP only, with ``union_alpha``; 0 = off): before the
-    plan, build the union of every ``precheck_stride``-th 128-row tile of the
-    step's rows as they arrive (``union_bits_plan`` on those rows only) and
-    send the whole step to the DCP block-sparse call, without the full plan,
-    when any sampled tile's owned union exceeds ``union_alpha`` times its
-    owned visible groups (or ``union_cap``). Tiles the sample misses are still
-    caught by the full plan's alpha check. The sample is every
-    ``precheck_stride``-th 1024-row block (one block at 8K rows for 8).
-    ``precheck_cost`` (with ``precheck_stride``): ``(walk_fixed, walk_per_group,
-    sparse_fixed, sparse_per_page)`` in ms per 1024-row block: the sampled
-    blocks take the walk only when ``walk_fixed + walk_per_group * union
-    groups`` is below ``sparse_fixed + sparse_per_page * owned pages the
-    block's union touches`` (the block-sparse kernel's tiles).
+    q38 PSTEP-WALKRING R4XB (default 0 = off): ``walk_ring`` (3 or 4) reaches the gathered walk kernel only, the fos=2
+    guard's exact re-run included (the cross-block tile ring; bitwise; see ``walk_ring_prologue``); one engagement line
+    per trace.
+
+    q38 PSTEP-QSA WALK-FOS (default off; NOT bitwise): ``bf16_softmax`` / ``fos`` / ``lean_tile`` reach the gathered walk
+    kernel only (see ``_walk_kernel``). PROTOTYPE: fos=2 has no overflow fallback here yet (census / numerics smoke only).
+
+    q38 UNION-BUILD (default off): ``vguard_none`` (no value guard; bitwise on finite read rows, QA-1's precondition; see
+    ``_walk_kernel``) and ``dot16`` reach the gathered walk kernel only (BF16 operands for both dots; bitwise per
+    the T83m precision probe: Mosaic's f32 dot is one BF16 pass; see ``_walk_kernel``). ``walk_pipe`` reaches the gathered
+    walk kernel only (the software-pipelined tile loop,
+    the served per-tile math unchanged; see ``_walk_kernel``); one engagement line per trace.
+
+    q38 QA-1 (all default off): ``mask_view`` / ``vguard_lean`` reach the gathered walk kernel only (bitwise on a
+    finite pool; see ``_walk_kernel``). ``align_gather`` (PA-0) builds the group-aligned layout by an inverse row
+    gather instead of a fill + scatter (the same rows and fills: bit-identical).
 
     Same contract as ``block_sparse_gqa_attention`` without ``return_lse``.
     ``table`` holds one page row per query row and ``starts`` the request
@@ -2020,14 +2686,14 @@ def union_walk_prefill(query, gate, blocks, lengths, table, cache, starts, *, kv
     blocks) instead of building it again. The fallback output is bitwise the
     served call's; the walk's per-request output is unchanged. Precondition:
     no row selects its own partial tail group (the indexer selects complete
-    groups; none in the replayed steps). For such a row the plan drops the
+    groups; none in the Job B dumps). For such a row the plan drops the
     duplicate tail entry while the served bitset adds that bit twice.
     A step whose served tiles are not paired 128/256-row tiles the group
     divides (e.g. Q256/KV128) runs as with share_bits off, with a one-time
     warning per (rows, group, tiles).
 
     ``lazy_share`` (with ``share_bits``): the walk aligns requests to ``group``, not the served query block, so a
-    step whose requests are already group-aligned keeps the identity layout (a TPU run, M: share_bits' 256-row alignment
+    step whose requests are already group-aligned keeps the identity layout (i1s, M: share_bits' 256-row alignment
     cost 0.83-1.20 ms on 128-aligned steps). Only a cap/alpha fallback builds the served-aligned layout, with the
     plan's bitset moved to it and regrouped (``_lazy_served``); the served call still skips its own bitset build.
     The fallback output is bitwise the served call's; the walk is bitwise the unshared walk.
@@ -2036,11 +2702,22 @@ def union_walk_prefill(query, gate, blocks, lengths, table, cache, starts, *, kv
     tiles, in ``gather_chunks`` chunks of whole query groups. Each chunk's tiles are gathered (the SparseCore
     gather with the dead-tile skip, or the XLA reference gather) from the list the listed walk would use, then
     attended; a chunk's gather does not depend on the previous chunk's attention, so the SparseCore gather overlaps
-    TensorCore attention (a TPU run, M: 74% of the gather hidden). a TPU run (M): 0.755-0.803x the listed-walk stack on 8 packed
+    TensorCore attention (i1s, M: 74% of the gather hidden). i1t (M): 0.755-0.803x the int-2 stack on 8 packed
     steps, bitwise. Bitwise the walk.
 
     ``sc_bitset``: the plan's per-row bitset built on the SparseCore (``union_bits_plan(bitset="sparsecore")``,
     the same bits; TPU only) instead of the TensorCore. The rest of the plan is unchanged.
+
+    ``in_place`` (with ``gathered="sparsecore"``): each gather/walk chunk reads the plan's bits, queries and lengths in
+    place instead of from sliced copies (``_gathered_chunks``); bitwise the sliced form.
+
+    ``gathered_lean`` (with ``in_place``; ignored without it): the in-place gathered walk takes no union words and no
+    page rows, which it never reads, so the per-chunk union-word slices, their padding, the per-word pool bases and the
+    per-group union-word staging are gone (``union_walk_kernel(lean_gathered=True)``); bitwise the in-place walk.
+
+    ``sc_bits_plan`` (with ``sc_bitset``; ignored without it): the SparseCore bitset kernel writes the plan layout itself
+    (``union_bits_plan(bitset="sparsecore_plan")``), so no TensorCore regroup; the group's lanes are the same bits and
+    lanes >= group are unwritten (every reader takes ``[:group]`` / ``[:query_block]``); bitwise the walk.
 
     ``qk16``: ``union_walk_kernel``'s single-pass BF16 QK (exact operands;
     power-of-two score scales only). Bitwise identity with the FP32 dot
@@ -2066,6 +2743,75 @@ def union_walk_prefill(query, gate, blocks, lengths, table, cache, starts, *, kv
         raise ValueError("the union walk needs paired KV tiles (256-2048) and 4-token groups")
     if 128 % group or group < 8:
         raise ValueError("query groups must divide 128")
+    if dcp is not None:
+        if not return_lse:
+            raise ValueError("the DCP union walk returns the (out, lse) partials: pass return_lse=True")
+        if listed is not None or run_tables or gathered or compact_reqs or share_bits:
+            raise ValueError("the DCP union walk supports the bit-scan walk only (no listed, run_tables, "
+                             "gathered, compact_reqs or share_bits)")
+        if kv_head_offset < 0 or kv_head_offset + kv_heads > 2:
+            raise ValueError("KV head offset exceeds the cache row's two head slots")
+    elif return_lse or kv_head_offset:
+        raise ValueError("return_lse / kv_head_offset require dcp=")
+    # Under DCP the selection, lengths and groups_cap live in the rank's owned (local) group space
+    # (``dcp_local_selection``): table entry j holds one owned page, so the walk's addressing is the
+    # replicated one on ``page_size``-token entries. ``lengths`` stays global for routing and masking.
+    walk_blocks, walk_lengths = blocks, lengths
+    if dcp is not None:
+        walk_blocks, walk_lengths = dcp_local_selection(
+            blocks, lengths, rank=dcp[0], world=int(dcp[1]), page_size=page_size, ratio=ratio
+        )
+    if active_prefix and dcp is None and tokens >= 2048 and tokens % 1024 == 0:
+        step_unit = 1024
+        nblocks = tokens // step_unit
+        tiers = sorted({0, max(1, nblocks // 4) * step_unit, max(1, nblocks // 2) * step_unit, tokens})
+        if len(tiers) > 1:
+            tier_idx = jnp.sum(starts[-1] > jnp.asarray(tiers[:-1], jnp.int32))
+            is_flat_gate = gate.ndim == 2
+            hd_flat = query_heads * head_dim
+
+            def _run_tier(sub_len: int):
+                if sub_len == 0:
+                    if is_flat_gate:
+                        return jnp.zeros((tokens // 8, 8, hd_flat), jnp.bfloat16)
+                    return jnp.zeros(query.shape, jnp.bfloat16)
+                row_valid = jnp.arange(sub_len, dtype=jnp.int32) < starts[-1]
+                sub_lengths = jnp.where(row_valid, lengths[:sub_len], 0)
+                sub_starts = jnp.minimum(starts, sub_len)
+                sub_gate = gate[:sub_len]
+                out_sub, _ = union_walk_prefill(
+                    query[:sub_len], sub_gate, blocks[:sub_len], sub_lengths,
+                    table[:sub_len], cache, sub_starts,
+                    kv_heads=kv_heads, ratio=ratio, k_scale=k_scale, v_scale=v_scale,
+                    group=group, kv_tile=kv_tile, union_cap=union_cap, min_context=min_context,
+                    lean=lean, walk_runs=walk_runs, union_alpha=union_alpha, share_bits=share_bits,
+                    qk16=qk16, listed=listed, run_tables=run_tables, max_run=max_run,
+                    lazy_share=lazy_share, gathered=gathered, gather_chunks=gather_chunks,
+                    gather_growth=gather_growth, compact_reqs=compact_reqs,
+                    compact_copy_method=compact_copy_method, sc_bitset=sc_bitset,
+                    in_place=in_place, sc_bits_plan=sc_bits_plan, gathered_lean=gathered_lean,
+                    mask_view=mask_view, vguard_lean=vguard_lean, align_gather=align_gather,
+                    walk_pipe=walk_pipe, dot16=dot16, vguard_none=vguard_none,
+                    bf16_softmax=bf16_softmax, fos=fos, lean_tile=lean_tile,
+                    row_strips=row_strips, remat_max=remat_max, walk_ring=walk_ring,
+                    non_dcp_precheck_stride=non_dcp_precheck_stride,
+                    non_dcp_precheck_cost=non_dcp_precheck_cost,
+                    precheck_active=precheck_active, active_prefix=False,
+                )
+                if sub_len == tokens:
+                    return out_sub
+                if is_flat_gate:
+                    pad_blocks = (tokens - sub_len) // 8
+                    return jnp.pad(out_sub, ((0, pad_blocks), (0, 0), (0, 0)), constant_values=0)
+                pad = tokens - sub_len
+                return jnp.pad(out_sub, ((0, pad), (0, 0), (0, 0)), constant_values=0)
+
+            out_tiered = lax.switch(
+                tier_idx,
+                [functools.partial(lambda n, _: _run_tier(n), n) for n in tiers],
+                None,
+            )
+            return out_tiered, cache
     if listed not in (None, "reference", "sparsecore"):
         raise ValueError("listed: None, 'reference' (XLA list) or 'sparsecore' (union_sc_list)")
     if run_tables and listed is None:
@@ -2077,24 +2823,6 @@ def union_walk_prefill(query, gate, blocks, lengths, table, cache, starts, *, kv
     if gathered and (listed is None or run_tables or int(gather_chunks) < 1 or not float(gather_growth) >= 1.0):
         raise ValueError("gathered needs listed='reference' or 'sparsecore' (the list), no run_tables, chunks >= 1, "
                          "growth >= 1")
-    if (return_lse or kv_head_offset) and dcp is None:
-        raise ValueError("union walk return_lse / kv_head_offset are the DCP route's (pass dcp=)")
-    if dcp is not None:
-        if not return_lse:
-            raise ValueError("the DCP union walk returns the (out, lse) partials: pass return_lse=True")
-        if listed is not None or run_tables or gathered or compact_reqs or share_bits:
-            raise ValueError("the DCP union walk supports the bit-scan walk only (no listed, run_tables, "
-                             "gathered, compact_reqs or share_bits)")
-        if kv_head_offset < 0 or kv_head_offset + kv_heads > 2:
-            raise ValueError("KV head offset exceeds the cache row's two head slots")
-    # Under DCP the selection, lengths and groups_cap live in the rank's owned (local) group space
-    # (``dcp_local_selection``): table entry j holds one owned page, so the walk's addressing is the
-    # replicated one on ``page_size``-token entries. ``lengths`` stays global for routing and masking.
-    walk_blocks, walk_lengths = blocks, lengths
-    if dcp is not None:
-        walk_blocks, walk_lengths = dcp_local_selection(
-            blocks, lengths, rank=dcp[0], world=int(dcp[1]), page_size=page_size, ratio=ratio
-        )
     groups_cap = table.shape[1] * page_size // ratio
     served_options = dict(kv_heads=kv_heads, ratio=ratio, k_scale=k_scale, v_scale=v_scale)
     # Trace-time record for the host-side D2 engagement count (VLLM_TPU_QSA_PREFILL_UNION_COUNT): the walk is
@@ -2134,11 +2862,70 @@ def union_walk_prefill(query, gate, blocks, lengths, table, cache, starts, *, kv
         }
     )
 
+    qa1 = {**({"mask_view": True} if mask_view else {}), **({"vguard_lean": True} if vguard_lean else {}),
+           **({"walk_pipe": int(walk_pipe)} if walk_pipe else {}), **({"dot16": True} if dot16 else {}),
+           **({"vguard_none": True} if vguard_none else {}), **({"bf16_softmax": True} if bf16_softmax else {}),
+           **({"fos": int(fos)} if fos else {}), **({"lean_tile": True} if lean_tile else {}),
+           **({"row_strips": int(row_strips)} if row_strips else {}), **({"remat_max": True} if remat_max else {})}
+    if (bf16_softmax or fos or lean_tile or row_strips or remat_max) and not gathered:
+        raise ValueError("bf16_softmax / fos / lean_tile (WALK-FOS) and row_strips / remat_max need the gathered walk")
+    if vguard_none and not gathered:
+        raise ValueError("vguard_none needs the gathered walk")
+    # q38 PSTEP-QCHAIN E4: a [rows, heads * D] gate (qsa_qchain.e4_gate_2d) asks for o_proj's 2-D output layout.
+    flat = gate.ndim == 2
+    flat_kw = {}
+    if flat:
+        from vllm_torchtpu.kernels.qwen4_exp import qsa_qchain
+
+        if (not qsa_qchain.engaged(4) or gate.shape != (len(query), query.shape[1] * query.shape[2])
+                or len(query) % 8):
+            raise ValueError("a 2-D gate is the q38 PSTEP-QCHAIN E4 form only")
+        if gathered and in_place and gathered_lean:
+            flat_kw = {"flat_out": True}
+
+    hd = query.shape[1] * query.shape[2]
+
+    def _fl(f):
+        return lambda: _e4_v8(f(), hd)
+
+    levers = {"mask_view": mask_view, "vguard_lean": vguard_lean, "align_gather": align_gather, "qk16": qk16,
+              "dot16": dot16, "vguard_none": vguard_none, "walk_pipe": int(walk_pipe)}
+    if bf16_softmax or fos or lean_tile or row_strips or remat_max:   # q38 PSTEP-QSA keys join the line only when set
+        levers.update(bf16_softmax=bf16_softmax, fos=int(fos), lean_tile=lean_tile, row_strips=int(row_strips),
+                      remat_max=remat_max)
+    if any(levers.values()):
+        # q38 UNION-BUILD engagement marker: one line per trace on every rank (logger.info, not info_once).
+        _engagement_log("QSA union walk levers traced for %d-row steps (group %d, KV tile %d, gathered %s): %s",
+                        int(tokens), int(group), int(kv_tile), gathered,
+                        " ".join("%s=%d" % (k, int(bool(v)) if k not in ("walk_pipe", "fos", "row_strips") else int(v))
+                                 for k, v in levers.items()))
+    if dot16:
+        if not gathered:
+            raise ValueError("dot16 needs the gathered walk (gathered='reference' or 'sparsecore')")
+        _engagement_log("QSA union walk: BF16-operand dots (dot16) traced for %d-row steps", int(tokens))
+    if walk_pipe:
+        if not gathered:
+            raise ValueError("walk_pipe needs the gathered walk (gathered='reference' or 'sparsecore')")
+        _engagement_log("QSA union walk: pipelined tile loop (walk_pipe %d) traced for %d-row steps (group %d, KV tile %d)",
+                        int(walk_pipe), int(tokens), int(group), int(kv_tile))
+    if walk_ring:
+        if walk_ring not in (3, 4) or not gathered or walk_pipe:
+            raise ValueError("walk_ring (R4XB) must be 3 or 4 and needs the gathered walk without walk_pipe")
+        qa1["walk_ring"] = int(walk_ring)
+        # q38 PSTEP-WALKRING engagement marker: one line per trace on every rank (logger.info, not info_once).
+        _engagement_log("q38 PSTEP-WALKRING: R4XB walk ring %d traced for %d-row steps (group %d, KV tile %d, gathered %s)",
+                        int(walk_ring), int(tokens), int(group), int(kv_tile), gathered)
+
     def walk(max_tokens):
         """(ungated bf16 output in the original row order, whether every union fits)."""
         if max_tokens is None:
             # Every request already starts on a group boundary.
-            layout = query, walk_blocks, walk_lengths, table
+            wb = (
+                jnp.where((walk_lengths > 0)[:, None], walk_blocks, -1)
+                if (envs.VLLM_TPU_QSA_PREFILL_FLAT_DCP and dcp is None)
+                else walk_blocks
+            )
+            layout = query, wb, walk_lengths, table
             back = None
         else:
             req = sorted_search.searchsorted(starts[1:], jnp.arange(tokens), side="right")
@@ -2147,16 +2934,36 @@ def union_walk_prefill(query, gate, blocks, lengths, table, cache, starts, *, kv
             valid = jnp.arange(tokens) < starts[-1]
             slots = jnp.where(valid, offsets[req] + positions, max_tokens)
 
-            def align(array, fill):
-                shape = (max_tokens, *array.shape[1:])
-                return jnp.full(shape, fill, array.dtype).at[slots].set(array, mode="drop")
+            if align_gather:
+                source, hit = align_gather_source(starts, offsets, max_tokens)
+
+                def align(array, fill):
+                    return align_rows_gather(array, fill, source, hit)
+            else:
+                def align(array, fill):
+                    shape = (max_tokens, *array.shape[1:])
+                    return jnp.full(shape, fill, array.dtype).at[slots].set(array, mode="drop")
 
             layout = align(query, 0), align(walk_blocks, -1), align(walk_lengths, 0), align(table, 0)
             back = jnp.minimum(slots, max_tokens - 1)
         aligned_query, aligned_blocks, aligned_lengths, aligned_table = layout
+        compact_pre = None
+        from vllm_torchtpu.kernels.qwen4_exp import qsa_qchain  # q38 PSTEP-QCHAIN (lazy: no line shift above)
+
+        if compact_reqs and qsa_qchain.engaged(2):
+            # q38 PSTEP-QCHAIN E2: the compact pool plan and copy read only the layout's lengths / page rows and the
+            # pool, not the selection: traced here, outside the plan-dependent conditionals, they need not wait for
+            # the bits plan. The same ops on the same values.
+            compact_pre = compact_plan(
+                aligned_lengths, aligned_table, starts if max_tokens is None else offsets, group=group,
+                reqs=int(compact_reqs), tokens_per_entry=page_size)
+            compact_pre = (*compact_pre, compact_copy(cache, compact_pre[0], compact_pre[1], method=compact_copy_method))
+            qsa_qchain.log_engaged(2, tokens, "compact plan + copy outside the plan conditionals (reqs %d, layout %s)"
+                                   % (int(compact_reqs), "direct" if max_tokens is None else int(max_tokens)))
         bits, ubits, usize, vlengths = union_bits_plan(
             aligned_blocks, aligned_lengths, group=group, union_cap=union_cap,
-            groups_cap=groups_cap, ratio=ratio, bitset="sparsecore" if sc_bitset else "tensorcore",
+            groups_cap=groups_cap, ratio=ratio,
+            bitset=("sparsecore_plan" if sc_bits_plan else "sparsecore") if sc_bitset else "tensorcore",
         )
         fits = jnp.max(usize) <= union_cap
         if union_alpha:
@@ -2190,6 +2997,8 @@ def union_walk_prefill(query, gate, blocks, lengths, table, cache, starts, *, kv
                     aligned_query, bits, ubits, usize, vlengths, cache, page_rows, rows, ids, gathered=gathered,
                     chunks=int(gather_chunks), growth=float(gather_growth), group=group, union_cap=union_cap,
                     kv_tile=kv_tile, ratio=ratio, k_scale=k_scale, v_scale=v_scale, lean=lean, qk16=qk16,
+                    in_place=in_place, **({"lean_gathered": True} if gathered_lean and in_place else {}), **qa1,
+                    **flat_kw,
                 )
             if run_tables:
                 # Step 4: run tables + precomputed lines (XLA builders, or the SparseCore kernels).
@@ -2232,19 +3041,26 @@ def union_walk_prefill(query, gate, blocks, lengths, table, cache, starts, *, kv
             # The SparseCore takes at most 16 GiB per tensor: gather from a per-step compact pool of the step's first
             # compact_reqs requests' pages (whole-page copies); a step with more requests takes the listed walk on
             # the full pool, which is the gathered walk bit for bit.
-            pairs, count, compact_rows, fits_c = compact_plan(
-                aligned_lengths, aligned_table, starts if max_tokens is None else offsets, group=group,
-                reqs=int(compact_reqs), tokens_per_entry=page_size)
+            if compact_pre is None:
+                pairs, count, compact_rows, fits_c = compact_plan(
+                    aligned_lengths, aligned_table, starts if max_tokens is None else offsets, group=group,
+                    reqs=int(compact_reqs), tokens_per_entry=page_size)
+            else:
+                pairs, count, compact_rows, fits_c, _ = compact_pre
 
             def compact_branch():
                 _COMPACT_RAN.append(int(tokens))  # trace-time record (tests)
-                pool_c = compact_copy(cache, pairs, count, method=compact_copy_method)
+                if compact_pre is None:
+                    pool_c = compact_copy(cache, pairs, count, method=compact_copy_method)
+                else:
+                    pool_c = compact_pre[4]
                 rows, ids = listing(compact_rows)
                 return _gathered_chunks(
                     aligned_query, bits, ubits, usize, vlengths, cache, page_rows, rows, ids, gathered=gathered,
                     chunks=int(gather_chunks), growth=float(gather_growth), group=group, union_cap=union_cap,
                     kv_tile=kv_tile, ratio=ratio, k_scale=k_scale, v_scale=v_scale, lean=lean, qk16=qk16,
-                    gather_pool=pool_c,
+                    gather_pool=pool_c, in_place=in_place, **({"lean_gathered": True} if gathered_lean and in_place else {}),
+                    **qa1, **flat_kw,
                 )
 
             def listed_branch():
@@ -2255,7 +3071,7 @@ def union_walk_prefill(query, gate, blocks, lengths, table, cache, starts, *, kv
                     v_scale=v_scale, lean=lean, fast_walk=True, qk16=qk16, listed=ids,
                 )
 
-            return lax.cond(fits_c, compact_branch, listed_branch)
+            return lax.cond(fits_c, compact_branch, listed_branch if not flat_kw else _fl(listed_branch))
 
         if lazy:
             def served_lazy():
@@ -2266,8 +3082,8 @@ def union_walk_prefill(query, gate, blocks, lengths, table, cache, starts, *, kv
                     identity=back is None,
                 )
 
-            raw = lax.cond(fits, kernel, served_lazy)
-            return (raw if back is None else raw[back]), jnp.ones((), bool)
+            raw = lax.cond(fits, kernel, served_lazy) if not flat else lax.cond(fits, _fl(kernel), _fl(served_lazy))
+            return (raw if back is None else _rows(raw, back)), jnp.ones((), bool)
         if share_bits:
             def served_aligned():
                 # The served call on this very layout (block_sparse_gqa_attention's aligned or padded branch),
@@ -2281,25 +3097,84 @@ def union_walk_prefill(query, gate, blocks, lengths, table, cache, starts, *, kv
                     block_bits=shared,
                 )
 
-            raw = lax.cond(fits, kernel, served_aligned)
+            raw = lax.cond(fits, kernel, served_aligned) if not flat else lax.cond(
+                fits, _fl(kernel), _fl(served_aligned))
             # Either branch produced this step's ungated output: no outer fallback needed.
-            return (raw if back is None else raw[back]), jnp.ones((), bool)
+            return (raw if back is None else _rows(raw, back)), jnp.ones((), bool)
+        if flat_dcp:
+            if flat:
+                def walked_flat_d():
+                    r = _fl(kernel)()
+                    r = r if back is None else _rows(r, back)
+                    x = (
+                        bf16(r).astype(jnp.float32)
+                        * bf16(jax.nn.sigmoid(_e4_v8(gate, hd).astype(jnp.float32))).astype(jnp.float32)
+                    )
+                    return bf16(glueb.fold_mask(live8_fold, x) if fold_flat else x)
+
+                return lax.cond(fits, walked_flat_d, served_flat_direct)
+
+            def walked_rep_d():
+                r = kernel()
+                r = r if back is None else r[back]
+                x = (
+                    bf16(r).astype(jnp.float32)
+                    * bf16(jax.nn.sigmoid(gate.astype(jnp.float32))).astype(jnp.float32)
+                )
+                return bf16(glueb.fold_mask(live_fold, x) if fold_3d else x)
+
+            return lax.cond(fits, walked_rep_d, served_rep_direct)
         if dcp is not None:
             raw = lax.cond(fits, kernel, lambda: _empty_partials(aligned_query.shape))
             return (raw if back is None else jax.tree.map(lambda x: x[back], raw)), fits
-        raw = lax.cond(fits, kernel, lambda: jnp.zeros(aligned_query.shape, jnp.bfloat16))
-        return (raw if back is None else raw[back]), fits
+        raw = lax.cond(fits, kernel, lambda: jnp.zeros(aligned_query.shape, jnp.bfloat16)) if not flat else lax.cond(
+            fits, _fl(kernel), _fl(lambda: jnp.zeros(aligned_query.shape, jnp.bfloat16)))
+        return (raw if back is None else _rows(raw, back)), fits
+
+    def _rows(raw, back):
+        if not flat:
+            return raw[back]
+        return _e4_v8(raw.reshape(-1, hd)[back], hd)  # q38 PSTEP-QCHAIN E4: the row move on [rows, heads * D]
+
+    flat_dcp = bool(envs.VLLM_TPU_QSA_PREFILL_FLAT_DCP) and not lazy and not share_bits and dcp is None
+    fold_3d = bool(glueb.epi_fold()) if not flat else False
+    live_fold = (lengths > 0)[:, None, None]
+    fold_flat = bool(glueb.epi_fold()) if flat else False
+    live8_fold = (lengths > 0).reshape(-1, 8, 1)
+
+    def served_rep_direct():
+        output, _ = _served_prefill(
+            query, gate, blocks, lengths, table, cache, starts, **served_options
+        )
+        return glueb.fold_mask(live_fold, output) if fold_3d else output
+
+    def served_flat_direct():
+        output, _ = _served_prefill(
+            query, gate.reshape(query.shape), blocks, lengths, table, cache, starts, **served_options
+        )
+        output = _e4_v8(output, hd)
+        return glueb.fold_mask(live8_fold, output) if fold_flat else output
 
     def skip():
         if dcp is not None:
             return _empty_partials(query.shape), jnp.zeros((), bool)
+        if flat_dcp:
+            return served_flat_direct() if flat else served_rep_direct()
+        if flat:
+            return jnp.zeros((len(query) // 8, 8, hd), jnp.bfloat16), jnp.zeros((), bool)
         return jnp.zeros(query.shape, jnp.bfloat16), jnp.zeros((), bool)
 
     branches = [functools.partial(walk, n) for n in sizes]
     route = jnp.sum(offsets[-1] > jnp.asarray(sizes[:-1], jnp.int32))
     if tokens % align == 0:
         branches.insert(0, functools.partial(walk, None))
-        route = jnp.where(jnp.all(real % align == 0), 0, route + 1)
+        if flat_dcp:
+            aligned_ok = jnp.all((offsets[:-1] == starts[:-1]) | (real == 0)) & (
+                offsets[-1] <= tokens
+            )
+        else:
+            aligned_ok = jnp.all(real % align == 0)
+        route = jnp.where(aligned_ok, 0, route + 1)
     branches.append(skip)
     route = jnp.where(jnp.max(lengths) >= min_context, route, len(branches) - 1)
     if dcp is not None and precheck_stride and (union_alpha or precheck_cost) and tokens % 128 == 0:
@@ -2321,8 +3196,6 @@ def union_walk_prefill(query, gate, blocks, lengths, table, cache, starts, *, kv
                 sampled_usize.astype(jnp.float32) <= union_alpha * sampled_visible.astype(jnp.float32)
             )
         if precheck_cost:
-            # Modelled per 1024-row block (8K chunk, 74K context, TPU7x): walk = fixed + per union group;
-            # block-sparse = fixed + per (1024-row block, owned page) it touches.
             walk_fixed, walk_per_group, sparse_fixed, sparse_per_page = precheck_cost
             tiles_per_block = sample_rows // 128
             words = sampled_ubits.shape[1]
@@ -2339,6 +3212,39 @@ def union_walk_prefill(query, gate, blocks, lengths, table, cache, starts, *, kv
             sparse_cost = sparse_fixed * scale + sparse_per_page * pages_touched.astype(jnp.float32)
             sparse &= walk_cost < sparse_cost
         route = jnp.where(sparse, route, len(branches) - 1)
+    if (
+        dcp is None
+        and non_dcp_precheck_stride
+        and (union_alpha or non_dcp_precheck_cost)
+        and tokens % 128 == 0
+    ):
+        wb_precheck = (
+            jnp.where((lengths > 0)[:, None], blocks, -1)
+            if flat_dcp
+            else blocks
+        )
+        route = _precheck_union_route(
+            wb_precheck,
+            lengths,
+            starts,
+            route,
+            len(branches) - 1,
+            tokens=tokens,
+            union_cap=union_cap,
+            groups_cap=groups_cap,
+            ratio=ratio,
+            page_size=page_size,
+            sc_bitset=sc_bitset,
+            union_alpha=union_alpha,
+            precheck_stride=non_dcp_precheck_stride,
+            precheck_cost=non_dcp_precheck_cost,
+            precheck_active=precheck_active,
+        )
+    if flat_dcp:
+        output = lax.switch(route, branches)
+        if flat:
+            return (output if fold_flat else jnp.where(live8_fold, output, 0)), cache
+        return (output if fold_3d else jnp.where(live_fold, output, 0)), cache
     raw, fits = lax.switch(route, branches)
     if dcp is not None:
         def served_dcp():
@@ -2361,6 +3267,49 @@ def union_walk_prefill(query, gate, blocks, lengths, table, cache, starts, *, kv
                                     **served_options)
         return output
 
+    if flat:
+        # q38 PSTEP-QCHAIN E4: walked() on the walk output and the gate in the [rows / 8, 8, heads * D] view of o_proj's
+        # 2-D layout; the served call's output and gate are reshaped inside its branch only.
+        gate8 = _e4_v8(gate, hd)
+        live8 = (lengths > 0).reshape(-1, 8, 1)
+        fold = glueb.epi_fold()
+        if fold:
+            # q38 PSTEP-QGLUE (E4 + G3 composed): GLUEB G3's inner lengths > 0 mask in the flat view, before walked8()'s
+            # final RNE (bf16 of 0 is 0: the same bits) and inside served_flat(); no outer select.
+            glueb.engaged("G3", "union walk output mask folded into walked / served, E4 flat view (%d rows)", int(tokens))
+
+        def walked8():
+            x = (bf16(raw).astype(jnp.float32)
+                 * bf16(jax.nn.sigmoid(gate8.astype(jnp.float32))).astype(jnp.float32))
+            return bf16(glueb.fold_mask(live8, x) if fold else x)
+
+        def served_flat():
+            output, _ = _served_prefill(query, gate.reshape(query.shape), blocks, lengths, table, cache, starts,
+                                        **served_options)
+            output = _e4_v8(output, hd)
+            return glueb.fold_mask(live8, output) if fold else output
+
+        output = lax.cond(fits, walked8, served_flat)
+        if fold:
+            return output, cache
+        return jnp.where(live8, output, 0), cache
+    if glueb.epi_fold():
+        # q38 PSTEP-GLUEB G3 (VLLM_TPU_QSA_PREFILL_EPI_FOLD, default off): the lengths > 0 mask inside each branch, before
+        # walked()'s final RNE (bf16 of 0 is 0, so the same bits), where it fuses into the gate RNE; no outer select.
+        glueb.engaged("G3", "union walk output mask folded into walked / served (%d rows)", int(tokens))
+        live = (lengths > 0)[:, None, None]
+
+        def walked_folded():
+            return bf16(glueb.fold_mask(
+                live,
+                bf16(raw).astype(jnp.float32)
+                * bf16(jax.nn.sigmoid(gate.astype(jnp.float32))).astype(jnp.float32),
+            ))
+
+        def served_folded():
+            return glueb.fold_mask(live, served())
+
+        return lax.cond(fits, walked_folded, served_folded), cache
     output = lax.cond(fits, walked, served)
     return jnp.where((lengths > 0)[:, None, None], output, 0), cache
 
@@ -2372,12 +3321,13 @@ def union_walk_prefill(query, gate, blocks, lengths, table, cache, starts, *, kv
 # on the host, and (c) every query group's union fits union_cap, known only on the device. (c) is not observed here,
 # so the count is "D2 eligible steps": an upper bound on walk steps, exact when no union can exceed the cap (e.g.
 # short-context steps such as GSM8K's, whose unions are far below 12,288 groups).
+_FOS_GUARD_TRACED = []  # q38 PSTEP-QSA WALK-FOS: rows of each traced fos=2 guard (tests)
 _WALK_TRACED = {}  # step rows -> min_context, recorded when union_walk_prefill is traced
 _ENGAGEMENT = {"steps": 0, "eligible": 0}
 
 
 def compact_plan(aligned_lengths, aligned_table, bounds, *, group, reqs, tokens_per_entry):
-    """The per-step compact pool for the SparseCore gather (the SparseCore takes at most 16 GiB per tensor, and
+    """The per-step compact pool for the SparseCore gather (FR4: the SparseCore takes at most 16 GiB per tensor, and
     a 60 GiB staging pool makes each pool tensor 32.2 GB).
 
     Request r < ``reqs`` owns compact pages [r * P, r * P + P) (P = the page-table width); its first ``need_r`` pages
@@ -2482,7 +3432,7 @@ def compact_copy(pool, pairs, count, *, inflight=8, method="vmem"):
     """The compact pool: ``pool[pairs[i, 0]]`` copied to page ``pairs[i, 1]`` for the first ``count`` pairs; other
     pages are left unwritten (the list never points at them). Every method moves bytes exactly (no FP8 conversion):
 
-    ``dma``: whole-page HBM-to-HBM DMAs, ``inflight`` at a time (a TPU run: about 0.095 ms per 3.28 MB page);
+    ``dma``: whole-page HBM-to-HBM DMAs, ``inflight`` at a time (i2b j-950efc5d: about 0.095 ms per 3.28 MB page);
     ``vmem``: whole pages staged through two VMEM buffers, DMA only, a dynamic loop over the live pages;
     ``pipe``: a Pallas pipeline over all slots (one page per step, copied as 32-bit words); slots past ``count``
     repeat the last live page's indices, so the pipeline fetches and writes nothing new for them.
@@ -2547,7 +3497,7 @@ def gather_chunk_bounds(ngroups, chunks, growth=1.0):
     ``growth`` 1 (default): ``ceil(ngroups / chunks)`` groups per chunk (the last ones may be shorter or absent).
     ``growth`` > 1: ``min(chunks, ngroups)`` chunks, chunk k about ``growth**k`` times chunk 0 (at least 1 group each),
     so the first gather, which the TensorCore waits for, is small, and each later gather hides under the walk of
-    the chunk before it while ``growth`` stays below the walk-to-gather time ratio per group (a TPU run xprof at TP1:
+    the chunk before it while ``growth`` stays below the walk-to-gather time ratio per group (i1x xprof at TP1:
     1.085 ms walk against about 0.6 ms gather per K = 8 chunk, so about 1.8).
     """
     if growth == 1.0:
@@ -2564,28 +3514,163 @@ def gather_chunk_bounds(ngroups, chunks, growth=1.0):
     return list(zip(cuts[:-1], cuts[1:]))
 
 
+def lse_rows(lse, group):
+    """The walk kernel's lse output [groups, kv_heads, q_heads_per_kv * group] as [groups * group, query heads] (the output's
+    head order: kv head * q_heads_per_kv + q head)."""
+    ngroups, kv_heads, width = lse.shape
+    qh = width // group
+    return lse.reshape(ngroups, kv_heads, qh, group).transpose(0, 3, 1, 2).reshape(ngroups * group, kv_heads * qh)
+
+
 def _gathered_chunks(query, bits, ubits, usize, vlengths, cache, page_rows, rows, ids, *, gathered, chunks, group,
-                     union_cap, kv_tile, ratio, k_scale, v_scale, lean, qk16, growth=1.0, gather_pool=None):
+                     union_cap, kv_tile, ratio, k_scale, v_scale, lean, qk16, growth=1.0, gather_pool=None,
+                     in_place=False, lean_gathered=False, mask_view=False, vguard_lean=False, walk_pipe=False,
+                     dot16=False, vguard_none=False, bf16_softmax=False, fos=0, lean_tile=False, row_strips=0,
+                     remat_max=False, flat_out=False, walk_ring=0):
     """``union_walk_prefill(gathered=...)``: per chunk of whole query groups, gather the chunk's union tiles from
-    the list (``rows``/``ids``), then run the walk-free kernel on them; outputs concatenated in group order."""
+    the list (``rows``/``ids``), then run the walk-free kernel on them; outputs concatenated in group order.
+    ``flat_out`` (q38 PSTEP-QCHAIN E4): the output is [rows, heads * D]."""
     ngroups = ubits.shape[0]
     source = cache if gather_pool is None else gather_pool  # the gather's pool (``rows`` index it); the kernel reads tiles
-    outs = []
-    for g0, g1 in gather_chunk_bounds(ngroups, chunks, growth):
-        sl, rs = slice(g0, g1), slice(g0 * group, g1 * group)
-        if gathered == "sparsecore":
-            from vllm_torchtpu.kernels.qwen4_exp.qsa_union_sc_gather import union_sc_gather
+    # in_place (VLLM_TPU_QSA_PREFILL_UNION_IN_PLACE): the walk reads the plan's queries and lengths in place (a static
+    # chunk offset) instead of from per-chunk sliced copies and stages no unused bitset block; the SparseCore gather
+    # reads the plan's bits in place too (the XLA reference gather keeps its slice). Bitwise the sliced form.
+    in_place = bool(in_place)
+    # lean_gathered (VLLM_TPU_QSA_PREFILL_UNION_GATHERED_LEAN, with in_place): the in-place gathered walk takes no union
+    # words and no page rows, which it never reads (union_walk_kernel(lean_gathered=True)). Bitwise the in-place walk.
+    if lean_gathered and not in_place:
+        raise ValueError("lean_gathered needs in_place")
+    qa1 = {**({"mask_view": True} if mask_view else {}), **({"vguard_lean": True} if vguard_lean else {}),
+           **({"walk_pipe": int(walk_pipe)} if walk_pipe else {}), **({"dot16": True} if dot16 else {}),
+           **({"vguard_none": True} if vguard_none else {}), **({"bf16_softmax": True} if bf16_softmax else {}),
+           **({"fos": int(fos)} if fos else {}), **({"lean_tile": True} if lean_tile else {}),
+           **({"row_strips": int(row_strips)} if row_strips else {}), **({"remat_max": True} if remat_max else {})}
+    if walk_ring:   # R4XB: every walk call of the chunk loop, the fos=2 guard's exact re-run included (``served`` keeps it)
+        qa1["walk_ring"] = int(walk_ring)
+    from vllm_torchtpu.kernels.qwen4_exp import qsa_qchain  # q38 PSTEP-QCHAIN (lazy: no line shift above)
 
-            tiles = union_sc_gather(source, bits[sl], rows[sl], ids[sl], ratio=ratio, line_matmul=True,
-                                    usize=usize[sl], kv_tile=kv_tile)
-        else:
-            tiles = union_gather_reference(source, bits[sl], rows[sl], ids[sl], ratio=ratio, line_matmul=True)
-        outs.append(union_walk_kernel(
-            query[rs], bits[sl], ubits[sl], usize[sl], vlengths[rs], cache, page_rows[sl], group=group,
-            union_cap=union_cap, kv_tile=kv_tile, ratio=ratio, k_scale=k_scale, v_scale=v_scale, lean=lean,
-            fast_walk=True, qk16=qk16, line_matmul=True, gathered=tiles,
-        ))
-    return jnp.concatenate(outs, axis=0)
+    walk_out = in_place and lean_gathered and qsa_qchain.engaged(4)
+    if flat_out and not walk_out:
+        raise ValueError("flat_out (q38 PSTEP-QCHAIN E4) needs the in-place lean gathered walk with E4 engaged")
+
+    def run(qa):
+        """The chunk loop with walk options ``qa``: (outputs, per-row lse or None)."""
+        emit = bool(qa.get("emit_lse"))
+        outs, lses = [], []
+        if walk_out:
+            # q38 PSTEP-QCHAIN E4: every chunk writes its rows in place into one output (and lse) buffer; no concatenate.
+            buf_o = buf_l = None
+            for g0, g1 in gather_chunk_bounds(ngroups, chunks, growth):
+                sl = slice(g0, g1)
+                if gathered == "sparsecore":
+                    from vllm_torchtpu.kernels.qwen4_exp.qsa_union_sc_gather import union_sc_gather
+
+                    tiles = union_sc_gather(source, bits, rows[sl], ids[sl], ratio=ratio, line_matmul=True,
+                                            usize=usize[sl], kv_tile=kv_tile, bits_group_offset=g0)
+                else:
+                    tiles = union_gather_reference(source, bits[sl], rows[sl], ids[sl], ratio=ratio, line_matmul=True)
+                res = union_walk_kernel(
+                    query, None, None, usize[sl], vlengths, cache, None, group=group,
+                    union_cap=union_cap, kv_tile=kv_tile, ratio=ratio, k_scale=k_scale, v_scale=v_scale, lean=lean,
+                    fast_walk=True, qk16=qk16, line_matmul=True, gathered=tiles, group_offset=g0, lean_gathered=True,
+                    inplace_out=(ngroups, buf_o, buf_l), **({"flat_out": True} if flat_out else {}), **qa,
+                )
+                buf_o, buf_l = res if emit else (res, None)
+            qsa_qchain.log_engaged(4, ngroups * group, "walk chunks written in place (%d groups, lse %d, flat %d)"
+                                   % (int(ngroups), int(emit), int(bool(flat_out))))
+            return buf_o, (lse_rows(buf_l, group) if emit else None)
+        for g0, g1 in gather_chunk_bounds(ngroups, chunks, growth):
+            sl, rs = slice(g0, g1), slice(g0 * group, g1 * group)
+            if gathered == "sparsecore":
+                from vllm_torchtpu.kernels.qwen4_exp.qsa_union_sc_gather import union_sc_gather
+
+                tiles = union_sc_gather(source, bits if in_place else bits[sl], rows[sl], ids[sl], ratio=ratio,
+                                        line_matmul=True, usize=usize[sl], kv_tile=kv_tile,
+                                        **({"bits_group_offset": g0} if in_place else {}))
+            else:
+                tiles = union_gather_reference(source, bits[sl], rows[sl], ids[sl], ratio=ratio, line_matmul=True)
+            if in_place and lean_gathered:
+                res = (union_walk_kernel(
+                    query, None, None, usize[sl], vlengths, cache, None, group=group,
+                    union_cap=union_cap, kv_tile=kv_tile, ratio=ratio, k_scale=k_scale, v_scale=v_scale, lean=lean,
+                    fast_walk=True, qk16=qk16, line_matmul=True, gathered=tiles, group_offset=g0, lean_gathered=True,
+                    **qa,
+                ))
+                outs.append(res[0] if emit else res)
+                lses.append(res[1] if emit else None)
+                continue
+            if in_place:
+                res = (union_walk_kernel(
+                    query, None, ubits[sl], usize[sl], vlengths, cache, page_rows[sl], group=group,
+                    union_cap=union_cap, kv_tile=kv_tile, ratio=ratio, k_scale=k_scale, v_scale=v_scale, lean=lean,
+                    fast_walk=True, qk16=qk16, line_matmul=True, gathered=tiles, group_offset=g0, **qa,
+                ))
+                outs.append(res[0] if emit else res)
+                lses.append(res[1] if emit else None)
+                continue
+            res = (union_walk_kernel(
+                query[rs], bits[sl], ubits[sl], usize[sl], vlengths[rs], cache, page_rows[sl], group=group,
+                union_cap=union_cap, kv_tile=kv_tile, ratio=ratio, k_scale=k_scale, v_scale=v_scale, lean=lean,
+                fast_walk=True, qk16=qk16, line_matmul=True, gathered=tiles, **qa,
+            ))
+            outs.append(res[0] if emit else res)
+            lses.append(res[1] if emit else None)
+        return jnp.concatenate(outs, axis=0), (lse_rows(jnp.concatenate(lses, axis=0), group) if emit else None)
+
+    if qa1.get("fos") == 2:
+        # WALK-FOS V2 guard (port of MM HUNT-ATTN L-A V2's, credited): a static offset of 0 is exact while every live row's
+        # logits stay inside the exp range. A live row whose lse is non-finite or outside (-80, 80) (overflow, near-overflow
+        # of the f32 mass or accumulator, or lost mass) re-runs the whole call on the served walk, so V2 never returns a
+        # non-finite or empty row. ``vlengths`` holds the plan's rows in group order (the outputs' rows).
+        out, lse = run(dict(qa1, emit_lse=True))
+        live = (vlengths if in_place else vlengths[: out.shape[0]])[: out.shape[0]] > 0
+        bad = jnp.any(live[:, None] & ~((lse > -80.0) & (lse < 80.0)))
+        served = {k: v for k, v in qa1.items() if k not in ("bf16_softmax", "fos", "lean_tile")}
+        _FOS_GUARD_TRACED.append(int(out.shape[0]))  # trace-time record (tests)
+        if flat_out:
+            # q38 PSTEP-QCHAIN E4: [rows / 8, 8, heads * D], the walk's own (8, 128)-tiled bytes (a bitcast), so XLA keeps
+            # the post-walk conditionals and merges on that tiling instead of retiling a 2-D array to (16, 128).
+            return _e4_v8(lax.cond(bad, lambda: run(served)[0], lambda: out))
+        return lax.cond(bad, lambda: run(served)[0], lambda: out)
+    if flat_out:
+        return _e4_v8(run(qa1)[0])
+    return run(qa1)[0]
+
+
+def _e4_v8(x, width=None):
+    """q38 PSTEP-QCHAIN E4: a [rows, width] or [rows, heads, D] array as the [rows / 8, 8, width] view (a view already in
+    that form passes through). ``width`` defaults to a 2-D array's last dim."""
+    if width is None:
+        if x.ndim != 2:
+            raise ValueError("_e4_v8 needs the width of a 3-D array")
+        width = x.shape[1]
+    if x.ndim == 3 and tuple(x.shape[1:]) == (8, width):
+        return x
+    return x.reshape(x.shape[0] // 8, 8, width)
+
+
+def align_gather_source(starts, offsets, max_tokens):
+    """PA-0 (q38 QA-1, ``union_walk_prefill(align_gather=True)``): the inverse of the walk layout's row scatter.
+
+    The scatter puts row ``t`` of request ``r`` (``starts[r] <= t < starts[r + 1]``) at aligned slot
+    ``offsets[r] + t - starts[r]`` and drops rows past ``starts[-1]``; every other slot keeps the fill. Here each
+    aligned slot ``s < max_tokens`` finds its request ``r`` (the first with ``offsets[r + 1] > s``; empty requests
+    are skipped) and position ``p = s - offsets[r]``; it holds row ``starts[r] + p`` when ``r`` is a request and
+    ``p < starts[r + 1] - starts[r]``, else the fill. Returns ``(source int32[max_tokens], hit bool[max_tokens])``.
+    """
+    real = starts[1:] - starts[:-1]
+    slot = jnp.arange(max_tokens, dtype=jnp.int32)
+    slot_req = sorted_search.searchsorted(offsets[1:], slot, side="right")
+    slot_req_c = jnp.minimum(slot_req, real.shape[0] - 1)
+    slot_pos = slot - offsets[slot_req_c]
+    hit = (slot_req < real.shape[0]) & (slot_pos < real[slot_req_c])
+    return jnp.where(hit, starts[slot_req_c] + slot_pos, 0).astype(jnp.int32), hit
+
+
+def align_rows_gather(array, fill, source, hit):
+    """``array``'s rows at ``source`` where ``hit``, else ``fill``: the scatter's aligned array, bit for bit."""
+    taken = jnp.take(array, source, axis=0, mode="clip")  # every source is in bounds
+    return jnp.where(hit.reshape((-1,) + (1,) * (array.ndim - 1)), taken, jnp.asarray(fill, array.dtype))
 
 
 _WALK_ALIGN = {}  # step rows -> (walk layout alignment, lazy_share), recorded at trace time (tests)
@@ -2630,7 +3715,7 @@ def _lazy_served(query, blocks, lengths, table, starts, offsets, real, bits, lay
 
     ``identity`` (the walk ran on the original rows): when every request is also served-aligned, the original rows
     are the served layout, so the served call runs on them directly with the plan's bitset regrouped, as share_bits
-    does (a TPU run, M: building the padded layout there cost +1.28 ms on an aligned step).
+    does (i1u, M: building the padded layout there cost +1.28 ms on an aligned step).
     """
     tokens = query.shape[0]
     nreq = starts.shape[0] - 1
@@ -2659,7 +3744,7 @@ def _lazy_served(query, blocks, lengths, table, starts, offsets, real, bits, lay
             return jnp.full((size, *array.shape[1:]), fill, array.dtype).at[slots].set(array, mode="drop")
 
         # Each plan group straight into its served block's lane slot, only its own lanes and the served words
-        # (a TPU run, M: the zero-filled 128-lane scatter plus the regroup cost +0.31-0.68 ms on misaligned fallbacks).
+        # (i1v, M: the zero-filled 128-lane scatter plus the regroup cost +0.31-0.68 ms on misaligned fallbacks).
         per = served_qb // group
         target = jnp.where(g_live, s_off[g_req] // group + g_local, size // group)
         words_s = _served_words(groups_cap=groups_cap, ratio=ratio, served_kt=served_kt)
