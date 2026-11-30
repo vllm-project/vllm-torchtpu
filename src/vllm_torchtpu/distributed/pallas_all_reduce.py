@@ -50,6 +50,7 @@ from vllm.distributed import parallel_state
 
 import vllm_torchtpu.envs as envs
 from vllm_torchtpu.distributed.ep_mesh import build_ep_mesh, ep_mesh_index, get_ep_group
+from vllm_torchtpu.kernels.collectives import ag_matmul_e4m3 as agm
 from vllm_torchtpu.kernels.collectives import qar_all_reduce as qar
 from vllm_torchtpu.kernels.collectives import qar_reduce_scatter as qrs
 from vllm_torchtpu.kernels.collectives import tp_all_reduce as kernel
@@ -75,6 +76,8 @@ class _Armed:
     rs_op: Any = None
     # Small 32-bit all-gather op (TPU_TP_PALLAS_SMALL_ALL_GATHER), or None.
     gather_op: Any = None
+    # e4m3 row all-gather + matmul op (TPU_MINIMAX_M3_SP_CMM "ag"), or None.
+    agmm_op: Any = None
     # The op's mesh and byte cap, for kernels that run over the same mesh
     # (`armed_for`).
     mesh: Any = None
@@ -84,6 +87,7 @@ class _Armed:
 _ARMED: _Armed | None = None
 _QAR_TRACED: set[int] = set()
 _QRS_TRACED: set[int] = set()
+_AGMM_TRACED: set[tuple[int, int]] = set()
 
 
 def _qdq(x: jax.Array) -> jax.Array:
@@ -348,6 +352,73 @@ def _make_rs_op(mesh, min_rows: int, hier: bool = False):
     )
     op.register_fake(lambda x, rank: x.new_empty((x.shape[0] // n, x.shape[1])))
     return op
+
+
+def _agmm_body(axis: str, min_rows: int, tab: np.ndarray):
+    def body(q, scale, w, w_scale, rank):
+        rows, k = q.shape
+        n = w.shape[1]
+        scales = lax.all_gather(scale.astype(jnp.float32), axis, tiled=True)
+        ws = jnp.broadcast_to(w_scale.astype(jnp.float32).reshape(1, -1), (1, n))
+        # Static per bucket: decided at trace time inside the op.
+        if rows * agm._N >= min_rows and agm.applies(rows, k, n):
+            if (rows, n) not in _AGMM_TRACED:
+                _AGMM_TRACED.add((rows, n))
+                logger.warning("tp_ag_matmul: ag_matmul_e4m3 lowered for [%d, %d] x [%d, %d]",
+                               rows * agm._N, k, k, n)
+            return agm.ag_matmul(q, scales, w, ws, rank.reshape(-1)[0], tab)
+        return agm.ag_matmul_ref(q, scales, w, ws, axis)
+
+    return body
+
+
+def _make_agmm_op(mesh, min_rows: int):
+    axis = mesh.axis_names[0]
+    n = int(mesh.size)
+    body = _agmm_body(axis, min_rows, agm.layout_table(_qar_devices(mesh)))
+    specs = (P(axis),) * 5
+    sharded = jax.shard_map(body, mesh=mesh, in_specs=specs, out_specs=P(axis),
+                            check_vma=False)
+
+    def fn(q, scale, w, w_scale, rank):
+        args = (q, scale, w, w_scale, rank)
+        return sharded(
+            *(jax.device_put(a, NamedSharding(mesh, s)) for a, s in zip(args, specs))
+        )
+
+    # pyrefly: ignore[no-matching-overload]
+    op = pallas.jax_op(
+        "pallas::tp_ag_matmul_e4m3",
+        fn,
+        mesh=mesh,
+        input_partition_specs=specs,
+        output_partition_specs=P(axis),
+    )
+    op.register_fake(lambda q, scale, w, w_scale, rank: q.new_empty(
+        (q.shape[0] * n, w.shape[1]), dtype=torch.bfloat16))
+    return op
+
+
+def _agmm_selftest(op, rank, n: int, hidden: int, device, rows: int = 256,
+                   cols: int = 256) -> dict:
+    """One fused all-gather + matmul of known e4m3 rows (every rank's, from one
+    seed) with this rank's weight block: rel L2 against the f64 product (a
+    misplaced row block shows)."""
+    me = int(rank.reshape(-1)[0].item())
+    rng = np.random.default_rng(97)
+    q = np.clip(rng.standard_normal((n * rows, hidden)) * 64, -448, 448).astype(np.float32)
+    s = (np.exp(rng.standard_normal((n * rows, 1))) / 448).astype(np.float32)
+    w = np.clip(rng.standard_normal((n, hidden, cols)) * 32, -448, 448).astype(np.float32)
+    ws = np.exp2(rng.integers(-12, -6, (n, cols))).astype(np.float32)
+    q8 = torch.from_numpy(q).to(torch.float8_e4m3fn)
+    w8 = torch.from_numpy(w[me]).to(torch.float8_e4m3fn)
+    out = op(q8[me * rows:(me + 1) * rows].to(device), torch.from_numpy(
+        s[me * rows:(me + 1) * rows]).to(device), w8.to(device),
+        torch.from_numpy(ws[me]).to(device), rank).float().cpu().numpy()
+    exact = (q8.float().numpy().astype(np.float64) @ w8.float().numpy().astype(np.float64)
+             ) * s * ws[me]
+    rel = float(np.linalg.norm(out - exact) / np.linalg.norm(exact))
+    return dict(rank=me, rel=rel)
 
 
 def _qrs_selftest(op, rank, n: int, hidden: int, device, rows: int) -> dict:
@@ -622,6 +693,24 @@ def arm(hidden: int, device: torch.device) -> bool:
                 raise RuntimeError("tp_all_gather_small: self-test failed")
             logger.info("tp_all_gather_small: armed (TPU_TP_PALLAS_SMALL_ALL_GATHER);"
                         " self-test passed")
+    agmm_op = None
+    if "ag" in _cmm_sites():
+        if not rank_ordered or n != 8:
+            logger.warning("tp_ag_matmul: not armed: %d ranks, rank ordered %s", n,
+                           rank_ordered)
+        else:
+            test_op = _make_agmm_op(mesh, 0)
+            seen = _gather(_agmm_selftest(test_op, rank, n, hidden, device))
+            if max(r["rel"] for r in seen) >= 0.01:
+                raise RuntimeError(f"ag_matmul_e4m3: self-test failed: {seen}")
+            agmm_op = _make_agmm_op(mesh, envs.TPU_MINIMAX_M3_SP_CMM_MIN_TOKENS)
+            logger.info(
+                "tp_ag_matmul: TPU_MINIMAX_M3_SP_CMM=%s: e4m3 all-gather fused with the qkv"
+                " matmul (ag_matmul_e4m3) on SP steps of >= %d tokens"
+                " (TPU_MINIMAX_M3_SP_CMM_MIN_TOKENS); self-test passed: %s",
+                envs.TPU_MINIMAX_M3_SP_CMM, envs.TPU_MINIMAX_M3_SP_CMM_MIN_TOKENS,
+                [round(r["rel"], 5) for r in seen],
+            )
     _ARMED = _Armed(
         ranks=tuple(int(r) for r in tp.ranks),
         op=op,
@@ -629,6 +718,7 @@ def arm(hidden: int, device: torch.device) -> bool:
         rank_ordered=rank_ordered,
         rs_op=rs_op,
         gather_op=gather_op,
+        agmm_op=agmm_op,
         mesh=mesh,
         max_bytes=max_bytes,
     )
@@ -678,6 +768,29 @@ def reduce_scatter(ranks, x: torch.Tensor) -> torch.Tensor | None:
     if x.dtype != torch.bfloat16 or x.dim() != 2:
         return None
     return armed.rs_op(x, armed.rank)
+
+
+def _cmm_sites() -> set[str]:
+    return {t.strip() for t in envs.TPU_MINIMAX_M3_SP_CMM.split(",") if t.strip()}
+
+
+def ag_matmul_armed(ranks) -> bool:
+    """Whether the e4m3 all-gather + matmul op is armed for the group of
+    `ranks` (TPU_MINIMAX_M3_SP_CMM "ag")."""
+    armed = _ARMED
+    return armed is not None and armed.agmm_op is not None and tuple(ranks) == armed.ranks
+
+
+def ag_matmul(ranks, q: torch.Tensor, scale: torch.Tensor, w: torch.Tensor,
+              w_scale: torch.Tensor) -> torch.Tensor | None:
+    """bf16(all_gather(q) @ w * all_gather(scale) * w_scale) with the armed
+    fused op: q e4m3 [R, K] this rank's rows, scale f32 [R, 1], w e4m3 [K, N]
+    this rank's block, w_scale its per-channel scale; None when not armed.
+    Steps below the op's minimum gather and multiply with XLA inside the op,
+    so every bucket traces the same graph."""
+    if not ag_matmul_armed(ranks):
+        return None
+    return _ARMED.agmm_op(q, scale, w, w_scale, _ARMED.rank)
 
 
 def armed_rank(ranks) -> torch.Tensor | None:

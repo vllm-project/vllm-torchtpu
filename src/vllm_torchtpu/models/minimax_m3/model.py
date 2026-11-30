@@ -47,7 +47,7 @@ from vllm_torchtpu.compilation import shape_variants
 from vllm_torchtpu.distributed import pallas_all_reduce
 from vllm_torchtpu.layers.adapter import token_padding
 from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.models.minimax_m3 import norm_hoist, quant, sp_o_proj
+from vllm_torchtpu.models.minimax_m3 import norm_hoist, quant, sp_cmm, sp_o_proj
 from vllm_torchtpu.models.minimax_m3.attention import MiniMaxM3SparseAttention
 from vllm_torchtpu.models.minimax_m3.kernels import msa_attention_lse, sp_norm
 from vllm_torchtpu.models.minimax_m3.moe import MiniMaxM3MLP, MiniMaxM3MoE
@@ -197,10 +197,13 @@ class MiniMaxM3DecoderLayer(nn.Module):
         update: torch.Tensor | None,
         fp8: bool,
         e4m3_out: bool = False,
+        shard_rows: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor | tuple[torch.Tensor, torch.Tensor]]:
         """(shard + update, all-gathered norm(shard + update)): one fused pass
         over the shard when it feeds an e4m3 gather and an update is pending.
-        ``e4m3_out`` returns the gathered e4m3 rows and their scales."""
+        ``e4m3_out`` returns the gathered e4m3 rows and their scales;
+        ``shard_rows`` (with fp8) the un-gathered ones as `sp_cmm.ShardRows`,
+        for a consumer that gathers them itself (TPU_MINIMAX_M3_SP_CMM)."""
         fused = envs.TPU_MINIMAX_M3_SP_FUSED_NORM and _fits_sp_norm(shard)
         if update is not None and fp8 and fused:
             weight = norm_hoist.gemma_weight(norm)
@@ -212,6 +215,8 @@ class MiniMaxM3DecoderLayer(nn.Module):
             if not fp8:
                 return shard, tensor_model_parallel_all_gather(normed, 0)
             q, scale = _quantize_rows(normed)
+        if shard_rows:
+            return shard, sp_cmm.ShardRows(q, scale)
         q, scale = _gather_rows_e4m3(q, scale)
         if e4m3_out:
             return shard, (q, scale)
@@ -236,18 +241,23 @@ class MiniMaxM3DecoderLayer(nn.Module):
                 attn = self.self_attn(positions, normed)
                 shard = _reduce_scatter_rows(attn + hidden_states / self.tp_size)
         else:
-            gather = (
-                self._norm_gather_pieces
-                if envs.TPU_MINIMAX_M3_SP_ATTN_PIECES
-                else self._norm_gather
-            )
-            shard, normed = gather(
-                self.input_layernorm,
-                shard,
-                update,
-                envs.TPU_MINIMAX_M3_SP_FP8_ATTN_GATHER,
-                envs.TPU_MINIMAX_M3_SP_E4M3_QKV,
-            )
+            if envs.TPU_MINIMAX_M3_SP_ATTN_PIECES:
+                shard, normed = self._norm_gather_pieces(
+                    self.input_layernorm,
+                    shard,
+                    update,
+                    envs.TPU_MINIMAX_M3_SP_FP8_ATTN_GATHER,
+                    envs.TPU_MINIMAX_M3_SP_E4M3_QKV,
+                )
+            else:
+                shard, normed = self._norm_gather(
+                    self.input_layernorm,
+                    shard,
+                    update,
+                    envs.TPU_MINIMAX_M3_SP_FP8_ATTN_GATHER,
+                    envs.TPU_MINIMAX_M3_SP_E4M3_QKV,
+                    shard_rows=sp_cmm.ag_applies(self.self_attn),
+                )
             layer_input = shard
             if sp_o_proj.applies(o_proj):
                 attn = self.self_attn(positions, normed, project=False)

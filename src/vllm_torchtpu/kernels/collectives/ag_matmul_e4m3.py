@@ -87,7 +87,8 @@ def _tile(dim: int, choices) -> int:
 
 
 @functools.cache
-def _fused_call(r: int, k: int, n: int, interpret=None):
+def _fused_call(r: int, k: int, n: int, interpret=None, compute: bool = True,
+                comm: bool = True, priority: int = 0):
     """(rank [1], tab [6, 8], q [r, k] e4m3, scale [8 r, 1] f32, w [k, n] e4m3,
     w_scale [1, n] f32) -> out [8 r, n] bf16 (first output)."""
     h2 = r // 2
@@ -116,8 +117,10 @@ def _fused_call(r: int, k: int, n: int, interpret=None):
             return tab_ref[OWNER, lax.rem(p + 8, 4) * 2 + c]
 
         def remote(src, dst, ssem, rsem, dev):
-            return pltpu.make_async_remote_copy(src, dst, ssem, rsem, device_id=(dev,),
-                                                device_id_type=_MESH)
+            if not comm:  # matmuls only (microbenchmarks)
+                return _NoCopy()
+            return _Remote(pltpu.make_async_remote_copy(src, dst, ssem, rsem, device_id=(dev,),
+                                                        device_id_type=_MESH), priority)
 
         def rows(block, half):
             """Row slice of block ``block``: half 0 / 1 (h2 rows) or 2 (all)."""
@@ -141,6 +144,8 @@ def _fused_call(r: int, k: int, n: int, interpret=None):
         def matmul(src, src_row0, block, half):
             """out rows of (block, half) from src rows starting at row tile
             src_row0."""
+            if not compute:  # transfers only (microbenchmarks)
+                return
             nrows = r if half == 2 else h2
             out_row0 = block * (r // tm) + (h2 // tm if half == 1 else 0)
 
@@ -242,6 +247,36 @@ def _fused_call(r: int, k: int, n: int, interpret=None):
     )
 
 
+class _NoCopy:
+    def start(self):
+        pass
+
+    def wait_recv(self):
+        pass
+
+    def wait_send(self):
+        pass
+
+
+class _Remote:
+    """A remote copy descriptor started at a fixed DMA priority."""
+
+    def __init__(self, copy, priority: int):
+        self.copy, self.priority = copy, priority
+
+    def start(self):
+        if self.priority:
+            self.copy.start(priority=self.priority)
+        else:
+            self.copy.start()
+
+    def wait_recv(self):
+        self.copy.wait_recv()
+
+    def wait_send(self):
+        self.copy.wait_send()
+
+
 def _sib_in(remote, xg, rows, sib_send, sib_recv, sib, step, b_cw, b_cc):
     """Wait for the sibling's forwards of its ring step ``step``: the top half
     of block b_cw and the bottom half of b_cc (the sibling's core index)."""
@@ -251,7 +286,8 @@ def _sib_in(remote, xg, rows, sib_send, sib_recv, sib, step, b_cw, b_cc):
 
 
 def ag_matmul(q: jax.Array, scale: jax.Array, w: jax.Array, w_scale: jax.Array,
-              me: jax.Array, tab: np.ndarray, interpret=None) -> jax.Array:
+              me: jax.Array, tab: np.ndarray, interpret=None, compute: bool = True,
+              comm: bool = True, priority: int = 0) -> jax.Array:
     """Fused call (TPU; ``interpret`` for CPU tests): q [R, K] e4m3 (this
     rank's rows), scale [8 R, 1] f32 (all rows, rank order), w [K, N] e4m3,
     w_scale [N] -> bf16 [8 R, N]. Call under shard_map over the 1-D mesh whose
@@ -262,7 +298,7 @@ def ag_matmul(q: jax.Array, scale: jax.Array, w: jax.Array, w_scale: jax.Array,
         raise ValueError(f"ag_matmul_e4m3: shard [{r}, {k}] x [{k}, {n}] not tiled")
     rank = me.reshape(1).astype(jnp.int32)
     ws = w_scale.reshape(1, n).astype(F32)
-    return _fused_call(r, k, n, interpret)(rank, jnp.asarray(tab), q, scale.astype(F32),
+    return _fused_call(r, k, n, interpret, compute, comm, priority)(rank, jnp.asarray(tab), q, scale.astype(F32),
                                            w, ws)[0]
 
 
