@@ -492,7 +492,7 @@ def test_packed_copy_gives_the_stock_results(
         assert np.array_equal(a.view(np.int32), b.view(np.int32)), name
 
 
-@pytest.mark.parametrize("num_logprobs", [-1, 0])
+@pytest.mark.parametrize("num_logprobs", [-1, 0, 3])
 def test_packed_copy_fills_the_engine_output(tpu_events, num_logprobs):
     packed, tokens, positions, logprobs = _packed(8, num_logprobs, seed=1)
     out = AsyncTPUModelRunnerOutput(
@@ -511,9 +511,12 @@ def test_packed_copy_fills_the_engine_output(tpu_events, num_logprobs):
     if logprobs is None:
         assert out.logprobs is None
     else:
-        assert out.logprobs.logprob_token_ids.tolist() == (
-            logprobs.logprob_token_ids[:3].tolist()
-        )
+        want = LogprobsTensors(
+            logprobs.logprob_token_ids[:3],
+            logprobs.logprobs[:3],
+            logprobs.selected_token_ranks[:3],
+        ).tolists()
+        _assert_same_logprobs_lists(out.logprobs, want)
 
 
 def test_a_wrong_position_echo_fails_every_wait(tpu_events):
@@ -543,7 +546,41 @@ def test_expected_positions_are_taken_at_dispatch(tpu_events):
     host = positions.copy()
     copy_state = AsyncTPUCopyState.from_packed(packed, PackedLayout(8, -1), 8, host)
     host += 1
+    # wait() raises DeviceDecodeInvariantError if the state kept `host`
+    # itself rather than the positions as they were at dispatch.
     copy_state.wait()
+
+
+def test_packed_copy_is_recorded_after_it_starts_and_keeps_its_source(tpu_events):
+    packed, _, positions, _ = _packed(8, 0, seed=5)
+    calls = []
+    tpu_events.record.side_effect = lambda: calls.append("event.record")
+
+    def copy_to_host(*args, **kwargs):
+        calls.append(("to", args, kwargs))
+        return packed
+
+    # The device buffer: its copy to the host lands as `packed`.
+    source = MagicMock()
+    source.to.side_effect = copy_to_host
+    copy_state = AsyncTPUCopyState.from_packed(
+        source, PackedLayout(8, 0), 6, positions[:6]
+    )
+    # The copy is issued before the event is recorded, so the wait on that
+    # event covers it. The device buffer stays alive until then.
+    assert calls == [("to", ("cpu",), {"non_blocking": True}), "event.record"]
+    assert copy_state.packed_cpu is packed
+    assert copy_state._packed_tpu is source
+    tpu_events.synchronize.assert_not_called()
+    copy_state.wait()
+    tpu_events.synchronize.assert_called_once_with()
+    assert copy_state._packed_tpu is None
+    # One expected position per request, and no more requests than rows.
+    for num_reqs, expected in ((6, positions[:5]), (9, np.zeros(9, np.int32))):
+        with pytest.raises(AssertionError):
+            AsyncTPUCopyState.from_packed(
+                packed, PackedLayout(8, 0), num_reqs, expected
+            )
 
 
 def test_wait_rejects_a_buffer_of_another_layout(tpu_events):
