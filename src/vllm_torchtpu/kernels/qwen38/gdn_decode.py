@@ -243,6 +243,12 @@ def _prep_kernel(gi_ref, n_ref, *refs):
     _wy_body(q_scr, k_scr, v_scr, gg, bb, xs_ref, yv_ref, kw_ref, e3_ref)
 
 
+def _hbm(x: jax.Array) -> jax.Array:
+    """XLA-staged into VMEM whole, the conv / b|a stacks gave wrong verify outputs and
+    cost a stack copy each way per layer; the BlockSpecs fetch one layer from HBM."""
+    return pltpu.with_memory_space_constraint(x, pltpu.HBM)
+
+
 def prep(
     xq: jax.Array,
     xk: jax.Array,
@@ -323,8 +329,8 @@ def prep(
         w["A_log"],
         w["dt_bias"],
         xs[3],
-        conv,
-        ba,
+        _hbm(conv),
+        _hbm(ba),
     )
     return conv, ba, xs_, yv, kw, e3.reshape(bl, hv)
 
