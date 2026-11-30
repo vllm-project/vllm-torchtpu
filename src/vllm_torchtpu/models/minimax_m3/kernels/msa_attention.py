@@ -230,12 +230,23 @@ def _bitcast_slots(rows_per_page: int, packing: int) -> jax.Array:
     return slots[:, :1]  # [S, 1]
 
 
+# The largest 4-bit cache scale `_fp4_page` reads as written: a scale is a
+# Hadamard-rotated head vector's max |x| / 7 (K after its per-head norm, V
+# raw; 0.4-7.4 in a served c48 warmup's pages). The bound keeps a masked
+# slot's score far below `msa_attention_lse._MASK_BIAS` and 7 * scale finite.
+_FP4_SCALE_MAX = 2.0**16
+
+
 def _fp4_page(kv_ref, scale_ref, k_row, v_row):
     """4-bit page (uint8 ``[1, S / 8, 4, 2D]``, `msa_fp4`) -> unscaled bf16
     rows ``[S, 2D]`` in slot order, and its K / V scales (scale-page rows
     `k_row` / `v_row`, static ints or run-time scalars) as ``[1, S]`` lane
-    vectors. An unwritten slot's scale may be any bits: non-finite reads 0
-    (int4 data itself has no NaN code)."""
+    vectors. An unwritten slot's scale (past a page's newest token, or a
+    stale ring slot past a group's pages) may be any bits: anything but a
+    finite scale of at most `_FP4_SCALE_MAX` reads 0, so its products with
+    the int4 rows stay finite where p = 0 meets them (a huge finite scale
+    overflows v * scale to inf, and 0 * inf is NaN). int4 data has no NaN
+    code."""
     words = kv_ref.bitcast(jnp.uint32)[0, :, 0, :]
     rows = pltpu.bitcast(words, jnp.int4).astype(jnp.bfloat16)
     if isinstance(k_row, int):  # static rows
@@ -244,11 +255,11 @@ def _fp4_page(kv_ref, scale_ref, k_row, v_row):
     else:  # rows picked at run time (one kernel for every KV head)
         sk = scale_ref[0, pl.ds(k_row, 1), :]
         sv = scale_ref[0, pl.ds(v_row, 1), :]
-    return (
-        rows,
-        jnp.where(jnp.isfinite(sk), sk, 0.0),
-        jnp.where(jnp.isfinite(sv), sv, 0.0),
-    )
+
+    def written(scale):
+        return jnp.where(jnp.abs(scale) <= _FP4_SCALE_MAX, scale, 0.0)  # NaN: False
+
+    return rows, written(sk), written(sv)
 
 
 def page_tokens(kv_cache) -> int:

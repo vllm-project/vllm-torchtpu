@@ -712,7 +712,7 @@ def _kernel(
                     seen = jnp.max(limit)
                 if fp4:
                     # Stale or unwritten slots hold finite int4 values and
-                    # scales that `_fp4_page` reads as 0 when non-finite, so
+                    # scales that `_fp4_page` reads as 0 unless bounded, so
                     # their p = 0 contributes nothing.
                     if fp4_rows == "head":
                         k_row = 2 * head_ref[0]

@@ -192,9 +192,11 @@ def test_fits_only_shapes_the_kernel_takes(num_tokens, num_heads, head_dim, want
     assert msa_page_attention.fits(num_tokens, 49152, num_heads, head_dim) == want
 
 
-def test_page_major_fp4_unwritten_slots_any_scale(monkeypatch):
-    """Slots past a page's newest token may hold any scale bits (tiny, huge):
-    they meet p = 0, and the outputs stay finite and equal the reference."""
+@pytest.mark.parametrize("page_major", [True, False])
+def test_fp4_unwritten_slots_any_scale(page_major, monkeypatch):
+    """Slots past a page's newest token may hold any scale bits: they meet
+    p = 0, and the outputs stay finite and equal the reference (page-major and
+    tile-major kernels)."""
     _setup(monkeypatch, 12, 4, 2048)
     rng = np.random.default_rng(13)
     q, _, _, table, keys, local_key, local_limit = lse_test._inputs(
@@ -214,11 +216,30 @@ def test_page_major_fp4_unwritten_slots_any_scale(monkeypatch):
             if len(free):
                 keys[t, free[0]] = newest
     page = table[newest]
-    scales[page, 0, written:] = 1e30  # K
-    scales[page, 1, written:] = 1e-42  # V: a reciprocal would overflow
+    scales[page, 0, written:] = 3e38  # K
+    scales[page, 1, written:] = 3e38  # V: 7 * 3e38 overflows to inf
     want = lse_test._reference(
         np.asarray(q.astype(jnp.float32)), rows, keys, local_key, local_limit, table, 0
     )
-    got = _run(q, kv, keys, local_key, local_limit, table, scales)
+    if page_major:
+        got = _run(q, kv, keys, local_key, local_limit, table, scales)
+    else:  # the tile-major kernel reads the same pages
+        monkeypatch.setattr(msa_attention_lse, "PAGE_MAJOR", "off")
+        out, lse = msa_attention_lse.msa_sparse_attention_lse(
+            q.transpose(1, 0, 2),
+            kv,
+            jnp.asarray(keys),
+            jnp.asarray(local_key),
+            jnp.asarray(local_limit),
+            jnp.asarray(table),
+            sm_scale=lse_test.SCALE,
+            block_q=32,
+            pages_per_step=32,
+            scale_cache=jnp.asarray(scales),
+            head_major=True,
+            q_head_major=True,
+            interpret=True,
+        )
+        got = (out.transpose(1, 0, 2), lse.T)
     assert np.isfinite(np.asarray(got[0].astype(jnp.float32))).all()
     lse_test._check(got, want)
