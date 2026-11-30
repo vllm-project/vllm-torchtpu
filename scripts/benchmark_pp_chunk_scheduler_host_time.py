@@ -18,12 +18,15 @@ vLLM ``KVCacheManager`` shaped like a Qwen3.5-397B-A17B PP8 prefill leg (one
 full-attention and three Mamba "align" groups, 2,176-token blocks, 128-token
 prefix hashes, 8,675 blocks), with the prefix-cache patches an engine applies
 at start. It fills the waiting queue with 150 and 600 requests from
-multi-turn conversations (prompts of 1K to 131K tokens; about 60% of the
-conversations have their prefix cached) and, on each of 20 steps, times what
-the scheduler runs before vLLM's own waiting loop: the waiting-queue sort,
-the warmest-first promotion and the pending-work estimate of the step
-limit. Between steps it caches a new prefix, so the prefix-hit memo works
-under cache changes. vLLM's waiting loop is not timed.
+multi-turn conversations (prompts of 1K to 131K tokens). About 60% of the
+conversations get their prefix cached, the sort window's first, as long as
+the cached prefixes fit in 80% of the pool, so none is evicted during the
+run; the run fails if fewer than 40% of the sort window's requests hit the
+cache at its start or its end. On each of 20 steps it times what the
+scheduler runs before vLLM's own waiting loop: the waiting-queue sort, the
+warmest-first promotion and the pending-work estimate of the step limit.
+Between steps it caches a new prefix, so the prefix-hit memo works under
+cache changes. vLLM's waiting loop is not timed.
 
 Configurations: ``main`` (no option), ``quadratic`` (``quadratic_cost``) and
 ``entries`` (``quadratic_cost``, ``prefix_aware`` and
@@ -71,6 +74,19 @@ HASH_BLOCK = 128
 NUM_BLOCKS = 8675
 MAX_MODEL_LEN = 262144
 BUCKETS = [2176, 4352, 6528, 8192]
+# One full-attention and three Mamba groups; caching a prompt keeps a block
+# per BLOCK tokens in each.
+NUM_GROUPS = 4
+# The requests the waiting-queue sort orders.
+SORT_WINDOW = TpuPipelineChunkScheduler._PAW_SORT_WINDOW
+# The cached conversation prefixes fill at most this share of the pool; the
+# rest takes the prefixes cached between steps without evicting them.
+SEED_POOL_SHARE = 0.8
+# The share of the sort window that must hit the cache, at the start and at
+# the end of a run, for the run to count. About 60% of the conversations are
+# cached, and a prefix shorter than one block (1,024 tokens) cannot hit, so
+# about half of the window hits.
+MIN_WINDOW_HIT_RATE = 0.4
 CONFIGS = {
     "main": {},
     "quadratic": {"quadratic_cost": True},
@@ -183,15 +199,17 @@ def _scheduler(kvm: KVCacheManager, options: dict) -> TpuPipelineChunkScheduler:
 
 
 def _workload(rng: random.Random, n: int):
-    """``n`` waiting requests from ``n / 2`` conversations: each request
-    extends its conversation's prefix by a new turn; about 60% of the
-    conversations have their prefix cached."""
+    """``n`` waiting requests from ``n / 2`` conversations, each extending its
+    conversation's prefix by a new turn, and the prefixes to cache: about 60%
+    of the conversations, in the order their requests wait (the sort
+    window's first), while their blocks fit SEED_POOL_SHARE of the pool."""
     lengths = [1024, 4096, 16384, 32768, 65536, 98304, 131072 - 4096]
     conversations = []
     for c in range(max(n // 2, 1)):
         base = (c + 1) * 10_000_000
         conversations.append([base + i for i in range(rng.choice(lengths))])
     requests, cached = [], []
+    budget = int(SEED_POOL_SHARE * NUM_BLOCKS)
     now = time.time()
     for i in range(n):
         prefix = conversations[i % len(conversations)]
@@ -199,8 +217,29 @@ def _workload(rng: random.Random, n: int):
         turn = [900_000_000 + i * 10_000 + j for j in range(turn_len)]
         requests.append((f"r{i}", prefix + turn, now - rng.uniform(0, 20)))
         if i < len(conversations) and rng.random() < 0.6:
-            cached.append((f"seed{i}", prefix))
+            blocks = NUM_GROUPS * -(-len(prefix) // BLOCK)
+            if blocks <= budget:
+                budget -= blocks
+                cached.append((f"seed{i}", prefix))
     return requests, cached
+
+
+def _window_hit_rate(kvm: KVCacheManager, waiting: FCFSRequestQueue) -> float:
+    """The share of the sort window's requests with a prefix hit."""
+    window = list(waiting)[:SORT_WINDOW]
+    hits = sum(
+        kvm.coordinator.find_longest_cache_hit(r.block_hashes, r.num_tokens - 1)[1] > 0
+        for r in window
+    )
+    return hits / len(window)
+
+
+def _check_window(rate: float, waiting: int, when: str) -> None:
+    if rate < MIN_WINDOW_HIT_RATE:
+        raise SystemExit(
+            f"waiting={waiting}: {rate:.0%} of the sort window hits the cache at "
+            f"the {when} of the run, under the {MIN_WINDOW_HIT_RATE:.0%} floor"
+        )
 
 
 def _summary(seconds: list[float]) -> dict:
@@ -217,11 +256,15 @@ def run(name: str, waiting: int, steps: int) -> dict:
     kvm = _manager()
     rng = random.Random(waiting)
     requests, cached = _workload(rng, waiting)
-    for request_id, token_ids in cached:
+    # The sort window's prefixes are cached last, so they are the last a full
+    # pool would evict.
+    for request_id, token_ids in reversed(cached):
         _cache_prompt(kvm, request_id, token_ids)
     scheduler = _scheduler(kvm, CONFIGS[name])
     for request_id, token_ids, arrival in requests:
         scheduler.waiting.add_request(_request(request_id, token_ids, arrival))
+    hit_rate_start = _window_hit_rate(kvm, scheduler.waiting)
+    _check_window(hit_rate_start, waiting, "start")
     times: dict[str, list[float]] = {
         "sort": [],
         "promotion": [],
@@ -229,6 +272,8 @@ def run(name: str, waiting: int, steps: int) -> dict:
         "total": [],
     }
     for step in range(steps):
+        # What TpuPipelineChunkScheduler.schedule() runs before vLLM's waiting
+        # loop, in its order; keep the two in step.
         scheduler._step_wall_time = time.time()
         if scheduler._memo_xstep:
             scheduler._memo_trim_log()
@@ -246,16 +291,20 @@ def run(name: str, waiting: int, steps: int) -> dict:
         times["promotion"].append(t2 - t1)
         times["pending"].append(t3 - t2)
         times["total"].append(t3 - t0)
-        # The cache changes between steps: a new prefix is cached, evicting
-        # others when the pool is full.
+        # The cache changes between steps: a new prefix is cached.
         length = rng.choice([2176, 8704, 21760])
         base = 700_000_000 + (step + 1) * 100_000
         _cache_prompt(kvm, f"x{step}", [base + j for j in range(length)])
+    hit_rate_end = _window_hit_rate(kvm, scheduler.waiting)
+    _check_window(hit_rate_end, waiting, "end")
     result = {key: _summary(value) for key, value in times.items()}
     result.update(
         config=name,
         waiting=waiting,
         steps=steps,
+        cached_prefixes=len(cached),
+        window_hit_rate_start=hit_rate_start,
+        window_hit_rate_end=hit_rate_end,
         memo_hits=getattr(scheduler, "_memo_hits", 0),
         memo_computes=getattr(scheduler, "_memo_computes", 0),
     )
@@ -287,7 +336,9 @@ def main() -> None:
                 f"sort p50 {r['sort']['p50_ms']:6.2f} "
                 f"promotion p50 {r['promotion']['p50_ms']:6.2f} "
                 f"pending p50 {r['pending']['p50_ms']:6.2f} | "
-                f"memo hits {r['memo_hits']} computes {r['memo_computes']}",
+                f"memo hits {r['memo_hits']} computes {r['memo_computes']} | "
+                f"window hits {r['window_hit_rate_start']:.0%} / "
+                f"{r['window_hit_rate_end']:.0%}",
                 flush=True,
             )
     if args.json:
