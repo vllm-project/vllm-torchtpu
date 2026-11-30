@@ -20,9 +20,11 @@ another compiled program can trace the same math without a runner.
 import torch
 from vllm.v1.outputs import LogprobsTensors
 
-from vllm_torchtpu.layers.adapter.sample.top_k_top_p import apply_top_k_top_p
-
-SAMPLING_EPS = 1e-5
+from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
+    SAMPLING_EPS,
+    apply_top_k_top_p,
+    gumbel_noise_from_uniform,
+)
 
 
 def apply_temperature(logits: torch.Tensor, temperatures: torch.Tensor) -> torch.Tensor:
@@ -57,11 +59,7 @@ def sample_from_logits_impl(
         # No request sets top-k/top-p: skip the two 32-step vocabulary
         # bisections (separate graph, warmed in the precompile).
         masked_logits = scaled_logits
-    u_clamped = torch.clamp(
-        u, min=torch.finfo(u.dtype).tiny, max=1.0 - torch.finfo(u.dtype).eps
-    )
-    gumbel_noise = -torch.log(-torch.log(u_clamped))
-    noisy_logits = masked_logits + gumbel_noise
+    noisy_logits = masked_logits + gumbel_noise_from_uniform(u)
     final_logits = torch.where(is_greedy, logits, noisy_logits)
     return torch.argmax(final_logits, dim=-1, keepdim=True)
 
