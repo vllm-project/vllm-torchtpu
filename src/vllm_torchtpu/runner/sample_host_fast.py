@@ -18,7 +18,11 @@ sample_tokens path. Each lever leaves token ids and RNG streams unchanged.
 import functools
 import os
 
-LEVERS = ("padmask", "draftbt", "params", "prev", "static")
+# "1" / "all" turn these on.
+BASE_LEVERS = ("padmask", "draftbt", "params", "prev", "static")
+# Program folds: named explicitly only ("1,gluefold,kvfold").
+FOLD_LEVERS = ("gluefold", "kvfold")
+LEVERS = BASE_LEVERS + FOLD_LEVERS
 
 
 @functools.lru_cache(maxsize=8)
@@ -26,16 +30,20 @@ def _parse(raw: str) -> frozenset[str]:
     raw = raw.strip().lower()
     if raw in ("", "0", "false", "off", "no"):
         return frozenset()
-    if raw in ("1", "true", "on", "yes", "all"):
-        return frozenset(LEVERS)
-    levers = frozenset(x.strip() for x in raw.split(",") if x.strip())
+    levers: set[str] = set()
+    for x in raw.split(","):
+        x = x.strip()
+        if x in ("1", "true", "on", "yes", "all"):
+            levers.update(BASE_LEVERS)
+        elif x:
+            levers.add(x)
     unknown = levers - set(LEVERS)
     if unknown:
         raise ValueError(
             f"TPU_SAMPLE_HOST_FAST: unknown levers {sorted(unknown)}; "
             f"expected 0, 1/all or a comma list of {LEVERS}"
         )
-    return levers
+    return frozenset(levers)
 
 
 def enabled(lever: str) -> bool:

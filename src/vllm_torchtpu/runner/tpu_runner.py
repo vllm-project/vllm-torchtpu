@@ -3300,18 +3300,50 @@ class TPUModelRunner(GPUModelRunner):
         src_len = self.max_num_reqs * (
             1 + self.speculative_config.num_speculative_tokens
         )
-        src, spec_num_rejected = spec_substitution_glue(
-            nt_chunk,
-            drafts_chunk,
-            md.draft_lengths,
-            rows,
-            None if bucketed else num_reqs,
-            src_len,
-            rejected_len,
-        )
+        # TPU_SAMPLE_HOST_FAST gluefold: the drafter already ran this glue in
+        # its forward's program, on these very drafts.
+        drafter = getattr(self, "drafter", None)
+        folded = getattr(drafter, "folded_glue", None)
+        if folded is not None:
+            drafter.folded_glue = None
+        if folded is not None and folded[0] is drafts_chunk and bucketed:
+            src, spec_num_rejected = folded[1], folded[2]
+        else:
+            src, spec_num_rejected = spec_substitution_glue(
+                nt_chunk,
+                drafts_chunk,
+                md.draft_lengths,
+                rows,
+                None if bucketed else num_reqs,
+                src_len,
+                rejected_len,
+            )
         num_draft_per_req = {r: int(md.draft_lengths_cpu[r]) for r in range(num_reqs)}
         next_token_indices = {r: r for r in range(num_reqs)}
         return [src], next_token_indices, spec_num_rejected, num_draft_per_req
+
+    def _glue_fold_request(self, next_tokens_per_chunk, state) -> tuple | None:
+        """TPU_SAMPLE_HOST_FAST gluefold: ``(num_draft, rows, src_len,
+        rejected_len)`` for the drafter to run `_fused_spec_substitution`'s
+        glue inside its forward, when this step takes that path with a
+        bucketed drafter; else None."""
+        if not (
+            envs.TPU_SPEC_GLUE_FUSION
+            and len(next_tokens_per_chunk) == 1
+            and state.spec_decode_metadata_list[0] is not None
+            and getattr(getattr(self, "drafter", None), "bucketed_drafts", False)
+        ):
+            return None
+        assert self.speculative_config is not None
+        rows = next_tokens_per_chunk[0].shape[0]
+        rejected_len = self._spec_glue_rejected_len()
+        if rows > rejected_len:
+            return None
+        src_len = self.max_num_reqs * (
+            1 + self.speculative_config.num_speculative_tokens
+        )
+        md = state.spec_decode_metadata_list[0]
+        return (md.draft_lengths, rows, src_len, rejected_len)
 
     def _assemble_async_prefill_bootstrap(
         self, drafts, combined_selected_tokens, combined_real_lens
@@ -5946,6 +5978,14 @@ class TPUModelRunner(GPUModelRunner):
             and not self._is_dspark_pd_producer
         ):
             if is_spec_step:
+                if (
+                    is_async
+                    and sample_host_fast.enabled("gluefold")
+                    and isinstance(self.drafter, DFlashProposer)
+                ):
+                    self.drafter.glue_fold_request = self._glue_fold_request(
+                        next_tokens_per_chunk, state
+                    )
                 with self._stage_timing.stage("draft_propose"):
                     eagle3_drafts = self.spec_decode_manager.propose_draft_token_ids(
                         sampled_token_ids=None,
@@ -6093,6 +6133,10 @@ class TPUModelRunner(GPUModelRunner):
                 ) = self._assemble_async_spec_substitution(
                     eagle3_drafts, next_tokens_per_chunk, state
                 )
+                if getattr(self.drafter, "folded_glue", None) is not None:
+                    # gluefold result not taken this step: hold no device
+                    # tensors past the step.
+                    self.drafter.folded_glue = None
             elif self._is_async_drafter and next_tokens_tpu_chunks:
                 # Prefill / pure-non-spec eagle3 bootstrap: the non-spec sampling
                 # branch parked a stride-1 source (sampled token only). Rebuild
@@ -8192,6 +8236,13 @@ class TPUModelRunner(GPUModelRunner):
                 # request would otherwise compile new graphs. Warm those
                 # through the real two-phase spec-decode path.
                 self._warmup_spec_decode()
+            finish_fold_warmup = getattr(
+                getattr(self, "drafter", None), "finish_fold_warmup", None
+            )
+            if callable(finish_fold_warmup):
+                # TPU_SAMPLE_HOST_FAST folds: serving takes only shapes
+                # compiled up to here.
+                finish_fold_warmup()
 
     def _check_draft_buckets(self) -> None:
         """Refuses to start a producer whose draft lacks a target bucket.

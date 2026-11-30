@@ -49,7 +49,7 @@ def test_flag_parse(monkeypatch):
         assert not any(sample_host_fast.enabled(x) for x in sample_host_fast.LEVERS)
     for raw in ("1", "all", "ALL"):
         monkeypatch.setenv(FLAG, raw)
-        assert all(sample_host_fast.enabled(x) for x in sample_host_fast.LEVERS)
+        assert all(sample_host_fast.enabled(x) for x in sample_host_fast.BASE_LEVERS)
     monkeypatch.setenv(FLAG, "prev, padmask")
     assert sample_host_fast.enabled("prev") and sample_host_fast.enabled("padmask")
     assert not sample_host_fast.enabled("draftbt")
@@ -558,3 +558,284 @@ def test_static_padded_len_and_layer_names(monkeypatch):
     proposer._dp_lockstep_sharded()
     assert len(calls) == 2
 
+
+
+# ------------------------------------------------------- gluefold / kvfold
+
+import dataclasses  # noqa: E402
+
+from vllm_torchtpu.runner import tpu_runner_async_output as tao  # noqa: E402
+from vllm_torchtpu.spec_decode import dflash as dflash_mod  # noqa: E402
+from vllm_torchtpu.spec_decode.utils import DraftChunkInputs  # noqa: E402
+
+_K = 7
+
+
+def _eager(fn):
+    return torch.compile(backend="eager", fullgraph=True, dynamic=False)(fn)
+
+
+def _orig(fn):
+    return fn._torchdynamo_orig_callable
+
+
+@dataclasses.dataclass
+class _MD:
+    block_tables: torch.Tensor
+    seq_lens: torch.Tensor
+    kind: str = "all"
+
+
+class _ToyDrafter(DFlashProposer):
+    """The real builder and fold programs around toy KV-update / forward
+    bodies (float math, an in-place KV write), compiled with the eager
+    backend so CPU can trace them the way Dynamo traces the TPU ones."""
+
+    _tpu_build_dflash_inputs_next_tokens = _eager(
+        _orig(DFlashProposer._tpu_build_dflash_inputs_next_tokens)
+    )
+
+    @_eager
+    def _tpu_precompute_and_update_kv_cache(self, hidden_states, positions, md):
+        h = hidden_states[0]
+        upd = torch.sin(h * positions[:, None].float()) + md[0].block_tables[:1].float()
+        self.kv_cache[: h.shape[0]] += upd
+        return (h.sum(0),)
+
+    @_eager
+    def _dflash_forward_and_sample(self, input_ids, positions, block_size):
+        n = input_ids.shape[0] // block_size
+        x = (
+            input_ids.view(n, block_size).float() * 1.7
+            + torch.cos(positions.view(n, block_size).float())
+            + self.kv_cache[:n, :block_size]
+        ).cumsum(1)
+        drafts = (x[:, 1:].abs() * 1000).long() % 150000
+        return drafts, x
+
+
+def _toy_drafter(monkeypatch):
+    monkeypatch.setattr(
+        DFlashProposer,
+        "_dflash_forward_sample_glue",
+        _eager(_orig(DFlashProposer._dflash_forward_sample_glue)),
+    )
+    monkeypatch.setattr(
+        DFlashProposer,
+        "_tpu_kv_update_and_build_inputs",
+        _eager(_orig(DFlashProposer._tpu_kv_update_and_build_inputs)),
+    )
+    import contextlib
+
+    for name in ("set_forward_context", "set_vllm_model_wrapper_context"):
+        monkeypatch.setattr(
+            dflash_mod, name, lambda *a, **k: contextlib.nullcontext()
+        )
+    p = object.__new__(_ToyDrafter)
+    p.speculative_config = SimpleNamespace(num_speculative_tokens=_K)
+    p.vllm_config = None
+    p.mask_token_id = 5
+    p._max_model_len = 1 << 20
+    p._draft_replicated = True
+    p._draft_has_moe_cache = False
+    p._draft_reads_padding_mask_cache = False
+    p._zero_draft_lengths_cache = {}
+    p._static_attn_tensors_cache = {}
+    p._draft_attn_layer_names = {"d0"}
+    layer = SimpleNamespace(self_attn=SimpleNamespace(attn=SimpleNamespace(layer_name="d0")))
+    p.draft_model = SimpleNamespace(model=SimpleNamespace(layers=[layer]))
+    p.kv_cache = torch.zeros(512, 32)
+    p.runner = SimpleNamespace(
+        device=torch.device("cpu"),
+        input_batch=SimpleNamespace(num_reqs=1),
+        mesh=None,
+        max_num_reqs=64,
+        num_tokens_paddings=[8, 16, 32, 64, 128, 256],
+        num_reqs_max_model_len=64,
+        num_reqs_most_model_len=None,
+        _dp_lockstep_enabled=lambda: False,
+        _dp_num_tokens_across_dp=lambda n: None,
+        _dp_step_num_chunks=0,
+    )
+    p._build_draft_attn_metadata = lambda chunk, padded_len, seq_lens: {}
+    return p
+
+
+def _toy_step(rng, n):
+    rows = max(8, 1 << (n - 1).bit_length())
+    bs = _K + 1
+    T = max(8, 1 << (n * bs - 1).bit_length())
+    qsl = [min(i, n) * bs for i in range(rows + 1)]
+    pos = torch.zeros(T, dtype=torch.int32)
+    for r in range(n):
+        base = rng.randint(10, 5000)
+        pos[r * bs : (r + 1) * bs] = torch.arange(base, base + bs, dtype=torch.int32)
+    nt = _rejection_rows(rng, rows, _K, n, False)
+    draft_lengths = torch.tensor([_K] * n + [0] * (rows - n), dtype=torch.int32)
+    chunk = DraftChunkInputs(
+        input_ids=None,
+        position_ids=pos,
+        query_start_loc_np=np.array(qsl[: n + 1], dtype=np.int32),
+        attn_ctx=SimpleNamespace(
+            query_start_loc=torch.tensor(qsl, dtype=torch.int32),
+            use_max_model_len=True,
+            position_ids_override=None,
+            staged_block_tables=None,
+            request_distribution=torch.tensor([n, n, n], dtype=torch.int32),
+            num_reqs=n,
+            start_index=0,
+        ),
+        start_index=0,
+        num_reqs=n,
+        aux_hidden_states=[torch.randn(T, 32, generator=torch.Generator().manual_seed(n))],
+        draft_lengths=draft_lengths,
+    )
+    chunk.attn_metadata = {
+        "d0": _MD(
+            block_tables=torch.arange(rows * 4, dtype=torch.int32),
+            seq_lens=torch.ones(rows, dtype=torch.int32),
+        )
+    }
+    md = SimpleNamespace(draft_lengths=draft_lengths, draft_lengths_cpu=draft_lengths.numpy())
+    return chunk, nt, md, rows
+
+
+def _glue_runner(drafter):
+    runner = object.__new__(TPUModelRunner)
+    runner.drafter = drafter
+    runner.speculative_config = SimpleNamespace(num_speculative_tokens=_K)
+    runner.max_num_reqs = 64
+    runner.num_reqs_paddings = [8, 16, 32, 64]
+    runner._log_spec_glue_once = lambda *a: None
+    return runner
+
+
+@pytest.mark.parametrize("levers", ["gluefold", "kvfold", "gluefold,kvfold"])
+def test_folds_bitwise(monkeypatch, levers):
+    monkeypatch.setenv("TPU_SPEC_GLUE_FUSION", "1")
+    monkeypatch.setattr(tao, "spec_substitution_glue", _eager(tao._spec_substitution_glue_impl))
+    torch._dynamo.config.recompile_limit = 256
+    drafters = {raw: _toy_drafter(monkeypatch) for raw in ("0", levers)}
+    calls = {"glue": 0, "kv": 0}
+    on = drafters[levers]
+    real_glue, real_kv = on._dflash_forward_sample_glue, on._tpu_kv_update_and_build_inputs
+    on._dflash_forward_sample_glue = lambda *a: calls.__setitem__("glue", calls["glue"] + 1) or real_glue(*a)
+    on._tpu_kv_update_and_build_inputs = lambda *a: calls.__setitem__("kv", calls["kv"] + 1) or real_kv(*a)
+    on.begin_fold_warmup()  # every shape may fold
+    rng = random.Random(21)
+    steps = 0
+    for n in [1, 4, 16, 4, 3, 9, 16, 1, 7, 4]:
+        seed = rng.random()
+        outs = []
+        for raw, d in drafters.items():
+            monkeypatch.setenv(FLAG, raw)
+            chunk, nt, md, rows = _toy_step(random.Random(seed), n)
+            d.runner.input_batch.num_reqs = n
+            d.draft_chunks = [chunk]
+            runner = _glue_runner(d)
+            state = SimpleNamespace(spec_decode_metadata_list=[md], num_reqs_list=[n])
+            if "gluefold" in raw:
+                d.glue_fold_request = runner._glue_fold_request([nt], state)
+                assert d.glue_fold_request is not None
+            drafts = d.propose(
+                None, [], None, None, return_device=True, next_tokens_per_chunk=[nt]
+            )
+            src, idx, rej, ndraft = runner._fused_spec_substitution(
+                drafts[0], nt, n, md, True
+            )
+            outs.append((drafts[0], src[0], rej, d.kv_cache.clone(), idx, ndraft))
+        (d0, s0, r0, k0, i0, n0), (d1, s1, r1, k1, i1, n1) = outs
+        assert d0.dtype == d1.dtype and torch.equal(d0, d1)
+        assert torch.equal(s0, s1) and torch.equal(r0, r1)
+        assert torch.equal(k0, k1)
+        assert i0 == i1 and n0 == n1
+        steps += 1
+    assert calls["glue"] == (steps if "gluefold" in levers else 0)
+    assert calls["kv"] == (steps if "kvfold" in levers else 0)
+
+
+def test_fold_gate_serves_only_warmed_shapes(monkeypatch, caplog):
+    monkeypatch.setenv("TPU_SPEC_GLUE_FUSION", "1")
+    monkeypatch.setattr(tao, "spec_substitution_glue", _eager(tao._spec_substitution_glue_impl))
+    monkeypatch.setenv(FLAG, "gluefold,kvfold")
+    d = _toy_drafter(monkeypatch)
+    folded = []
+    real = d._tpu_kv_update_and_build_inputs
+    d._tpu_kv_update_and_build_inputs = lambda *a: folded.append(1) or real(*a)
+
+    def run(n):
+        chunk, nt, md, rows = _toy_step(random.Random(n), n)
+        d.runner.input_batch.num_reqs = n
+        d.draft_chunks = [chunk]
+        runner = _glue_runner(d)
+        state = SimpleNamespace(spec_decode_metadata_list=[md], num_reqs_list=[n])
+        d.glue_fold_request = runner._glue_fold_request([nt], state)
+        d.propose(None, [], None, None, return_device=True, next_tokens_per_chunk=[nt])
+        return d.folded_glue is not None
+
+    # Before any warmup: nothing is recorded, nothing folds.
+    assert not run(4) and not folded
+    d.begin_fold_warmup()
+    assert run(4) and len(folded) == 1
+    d.finish_fold_warmup()
+    assert run(4) and len(folded) == 2  # warmed shape
+    assert not run(16) and len(folded) == 2  # not warmed: unfolded
+    assert not run(16)
+
+
+def _served_runner(max_seqs):
+    """c4 / c16 geometry: token buckets incl. TPU_TOKEN_BUCKET_EXTRA, K=7."""
+    pads = sorted(
+        {4, 8, 16, 24, 32, 48, 64, 96, 128, 256, 384, 512, 1024, 1536, 2048, 2560,
+         3072, 4096, 5120, 6144, 7168, 8192}
+    )
+    max_num_reqs = max(8, max_seqs)
+    num_reqs_paddings = sorted(
+        {min(max(8, 1 << (n - 1).bit_length()), max_num_reqs) for n in range(1, max_num_reqs + 1)}
+    )
+    runner = SimpleNamespace(
+        num_tokens_paddings=pads,
+        num_reqs_max_model_len=max_num_reqs,
+        num_reqs_most_model_len=None,
+        most_model_len=None,
+        max_num_reqs=max_num_reqs,
+        num_reqs_paddings=num_reqs_paddings,
+        scheduler_config=SimpleNamespace(max_num_seqs=max_seqs),
+    )
+    runner._spec_glue_rejected_len = lambda: max(num_reqs_paddings)
+    return runner
+
+
+@pytest.mark.parametrize("max_seqs,served", [(4, 4), (16, 16), (64, 16)])
+def test_glue_fold_warm_shapes_cover_served_buckets(monkeypatch, max_seqs, served):
+    from vllm_torchtpu.runner.tpu_runner import _get_padded_num_reqs_with_upper_limit
+
+    monkeypatch.setenv("TPU_DRAFT_BUCKET_STEP", "32")
+    p = object.__new__(DFlashProposer)
+    p.speculative_config = SimpleNamespace(num_speculative_tokens=_K)
+    p.runner = _served_runner(max_seqs)
+    pairs = set(p.glue_fold_warm_shapes())
+    # Every request count a single-chunk spec step can carry: the draft
+    # bucket propose pads to and the verify rows the sampler pads to.
+    for n in range(1, max_seqs + 1):
+        runtime = (
+            p._get_padded_len(n * p.block_size),
+            _get_padded_num_reqs_with_upper_limit(n, p.runner.max_num_reqs),
+        )
+        assert runtime in pairs, (n, runtime, sorted(pairs))
+    assert any(rows >= served for _, rows in pairs)
+    # The precompile warms each pair (x use_max variants) through the
+    # gluefold program and records the key the runtime gate checks.
+    seen = []
+    p._dummy_draft_forward = lambda **kw: seen.append((kw["num_tokens"], kw["glue"][2]))
+    p.runner.device = torch.device("cpu")
+    p._precompile_glue_fold()
+    assert sorted(seen) == sorted(pairs)
+
+
+def test_flag_parse_folds_explicit(monkeypatch):
+    monkeypatch.setenv(FLAG, "1")
+    assert not sample_host_fast.enabled("gluefold") and not sample_host_fast.enabled("kvfold")
+    monkeypatch.setenv(FLAG, "1,gluefold")
+    assert sample_host_fast.enabled("gluefold") and sample_host_fast.enabled("prev")
+    assert not sample_host_fast.enabled("kvfold")
