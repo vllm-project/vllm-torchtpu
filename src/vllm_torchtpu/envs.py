@@ -380,6 +380,8 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_MSA_PREFILL_FP8_OPT: str = ""
     TPU_MINIMAX_M3_MSA_MAX_FREE: bool = False
     TPU_MINIMAX_M3_MSA_MXU_MASK: bool = False
+    TPU_MINIMAX_M3_MSA_MXU_PAGE_HITS: bool = False
+    TPU_MINIMAX_M3_MSA_DECODE_G24: bool = False
     TPU_MINIMAX_M3_KV4_SHARED_SCALES: bool = False
     TPU_SPEC_VERIFY_COARSE_PAD: bool = False
     TPU_SAMPLING_METADATA_FIXED_SHAPE_COPIES: bool = False
@@ -2618,6 +2620,22 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Ignored without max-free. Default off.
     "TPU_MINIMAX_M3_MSA_MXU_MASK": env_bool(
         "TPU_MINIMAX_M3_MSA_MXU_MASK", default=False
+    ),
+    # MSA attention (`msa_attention_lse._kernel`): streamed 4-bit groups
+    # (decode, and 4-bit prefill calls without a page cache) count each
+    # page's token matches in one bf16 matmul instead of a cross-lane max
+    # per page, and the table-row wait branches on the window once. Same
+    # masks. Default off.
+    "TPU_MINIMAX_M3_MSA_MXU_PAGE_HITS": env_bool(
+        "TPU_MINIMAX_M3_MSA_MXU_PAGE_HITS", default=False
+    ),
+    # MSA decode attention of 8-token tiles (`msa_dcp`, and the fused DCP
+    # decode call): 24-page groups at step widths 8 / 16 for every batch
+    # (default: 16-page groups up to 128 tokens, 32-page ones above), and
+    # the groups of a multi-group tile at the full width only (decode calls
+    # of `msa_attention_lse._chunked_call` too). Not bitwise. Default off.
+    "TPU_MINIMAX_M3_MSA_DECODE_G24": env_bool(
+        "TPU_MINIMAX_M3_MSA_DECODE_G24", default=False
     ),
     # MiniMax M3 MSA cross-layer block-selection reuse (IndexCache) on
     # decode-sized steps under DCP (`models.minimax_m3.index_reuse`): the
