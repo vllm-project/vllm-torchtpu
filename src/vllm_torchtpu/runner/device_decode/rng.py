@@ -74,8 +74,8 @@ def counter_uniform_impl(
     `seed_lo` and `seed_hi` [rows] are the int32 bit patterns of the low and
     high words of each row's 64-bit seed; `pos` [rows] int32 is the position
     the row samples at. Equal to vLLM's `murmur3_uniform32(seed, pos, token)`.
-    Plain torch ops, which the decode head and the stock path's noise program
-    compile into their own programs.
+    Plain torch ops, which a caller compiles into its own program, as the
+    decode head does.
     """
     for name, words in (("seed_lo", seed_lo), ("seed_hi", seed_hi), ("pos", pos)):
         if words.dtype != torch.int32:

@@ -246,11 +246,13 @@ def null_row(slots):
 
 
 class Spy:
-    """Counts the H2D uploads and write programs DecodeSlots issues."""
+    """Counts the H2D uploads and write programs DecodeSlots issues, and keeps
+    a copy of each program's staged rows."""
 
     def __init__(self, monkeypatch, runner):
         self.runner = runner
         self.programs = []
+        self.staged = []
         for name in (
             "_write_scalar_rows_impl",
             "_write_block_rows_impl",
@@ -260,6 +262,7 @@ class Spy:
 
             def spy(*args, _name=name, _original=original):
                 self.programs.append((_name, args[0].shape))
+                self.staged.append(args[0].clone())
                 return _original(*args)
 
             monkeypatch.setattr(slots_mod, name, spy)
@@ -440,6 +443,9 @@ def test_block_growth_rewrites_only_the_grown_row(monkeypatch):
     assert spy.programs == [("_write_block_rows_impl", (8 * (1 + 8),))]
     batch = runner.input_batch
     row, slot = batch.req_id_to_index["b"], slots.slot_of("b")
+    # Only b's row is staged; the padding rows target the null slot.
+    null = slots.config.null_slot
+    assert spy.staged[0].view(8, 9)[:, 0].tolist() == [slot] + [null] * 7
     expected = torch.zeros(8, dtype=torch.int32)
     expected[:4] = batch.block_table[0].get_cpu_tensor()[row, :4]
     assert torch.equal(slots.block_tables[0][slot], expected)
@@ -564,6 +570,24 @@ def test_plan_follows_the_stock_discard_rule(monkeypatch):
     ]
 
 
+def test_plan_of_a_later_chunk_starts_at_chunk_index_0(monkeypatch):
+    """A chunk of batch rows [1, 3) fills plan rows from 0; its row without a
+    slot stays on the null slot like the padding."""
+    runner = make_runner(monkeypatch)
+    sched = Scheduler(runner)
+    slots = make_slots(runner)
+    output = sched.step(new={r: SamplingParams() for r in "abc"})
+    sync(slots, runner, output)
+    req_ids = runner.input_batch.req_ids
+    slots._free_slot(req_ids[2])
+    plan = slots.plan_stock_chunk(runner, output, 1, 3, 8)
+    null = slots.config.null_slot
+    assert plan.slots.tolist() == [slots.slot_of(req_ids[1])] + [null] * 7
+    assert plan.positions.tolist() == [39] + [0] * 7
+    assert plan.produced.tolist() == [True] + [False] * 7
+    assert plan.new_num_computed.tolist() == [40] + [0] * 7
+
+
 def _decoding(monkeypatch, **kwargs):
     """Two requests prefilled on the stock path, at their first decode step."""
     runner = make_runner(monkeypatch, **kwargs)
@@ -577,6 +601,7 @@ def _decoding(monkeypatch, **kwargs):
     return runner, sched, slots, output
 
 
+@pytest.mark.parametrize("widths", [(8,), (8, 8)])
 @pytest.mark.parametrize(
     "case, reason",
     [
@@ -587,8 +612,8 @@ def _decoding(monkeypatch, **kwargs):
         ("stale_blocks", MIRROR_MISMATCH),
     ],
 )
-def test_mismatch_reason(monkeypatch, case, reason):
-    runner, _, slots, _ = _decoding(monkeypatch)
+def test_mismatch_reason(monkeypatch, case, reason, widths):
+    runner, _, slots, _ = _decoding(monkeypatch, widths=widths)
     batch = runner.input_batch
     row = batch.req_id_to_index["b"]
     if case == "no_slot":
@@ -599,7 +624,8 @@ def test_mismatch_reason(monkeypatch, case, reason):
         # A KV load failure discarded tokens behind the slot's back.
         batch.num_computed_tokens_cpu[row] -= 1
     elif case == "stale_blocks":
-        batch.block_table[0].append_row([77], row)
+        # With two groups, only the second one goes stale.
+        batch.block_table[-1].append_row([77], row)
     assert slots.mismatch_reason(runner, 2) == reason
     assert slots.last_mismatch_req_id == (None if reason is None else "b")
 
@@ -625,13 +651,17 @@ def test_unassigned_compact_mamba_slot_is_a_mismatch(monkeypatch):
     assert spy.programs == []
 
 
-def test_note_device_step_advances_only_the_mirror(monkeypatch):
+@pytest.mark.parametrize("num_rows", [2, 8])
+def test_note_device_step_advances_only_the_mirror(monkeypatch, num_rows):
+    """The live rows, or the whole mapping with its null-slot padding: the
+    null slot's mirror stays at its neutral values."""
     runner, sched, slots, _ = _decoding(monkeypatch)
     before = device_state(slots)
     idx = slots.idx_mapping_host(runner.input_batch.req_ids[:2])
-    slots.note_device_step(idx[:2])
+    slots.note_device_step(idx[:num_rows])
     for got, want in zip(device_state(slots), before):
         assert torch.equal(got, want)
+    assert slots._scalars[slots.config.null_slot, slots_mod._COL_NUM_COMPUTED] == 0
     sched.step(run="ab")
     assert slots.mismatch_reason(runner, 2) is None
 
