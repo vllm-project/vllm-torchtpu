@@ -6346,6 +6346,11 @@ class TPUModelRunner(GPUModelRunner):
             from vllm_torchtpu.distributed import pallas_all_reduce
 
             pallas_all_reduce.arm(self.model_config.get_hidden_size(), self.device)
+        if envs.TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS > 0:
+            # After the Pallas all-reduce: Kernel A runs over its mesh and rank.
+            from vllm_torchtpu.models.minimax_m3 import mega_moe
+
+            mega_moe.arm(self.model)
         if envs.TPU_DRAFT_DCP_PAIR_MERGE and self._is_async_drafter:
             # After the Pallas all-reduce: the exchange runs over its mesh.
             from vllm_torchtpu.layers.adapter.cp_draft_attention import (

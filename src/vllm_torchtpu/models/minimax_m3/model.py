@@ -47,7 +47,7 @@ from vllm_torchtpu.compilation import shape_variants
 from vllm_torchtpu.distributed import pallas_all_reduce
 from vllm_torchtpu.layers.adapter import token_padding
 from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.models.minimax_m3 import norm_hoist, quant, sp_o_proj
+from vllm_torchtpu.models.minimax_m3 import mega_moe, norm_hoist, quant, sp_o_proj
 from vllm_torchtpu.models.minimax_m3.attention import MiniMaxM3SparseAttention
 from vllm_torchtpu.models.minimax_m3.kernels import msa_attention_lse, sp_norm
 from vllm_torchtpu.models.minimax_m3.moe import MiniMaxM3MLP, MiniMaxM3MoE
@@ -141,6 +141,10 @@ class MiniMaxM3DecoderLayer(nn.Module):
         if attn_rs:
             with self._layer_owned_reductions():
                 return self._attn_rs(positions, hidden_states, residual)
+        if mega_moe.applies(self, hidden_states.shape[0]):
+            # TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS: o_proj all-reduce through the
+            # MoE output in one kernel.
+            return mega_moe.forward(self, positions, hidden_states, residual, index_reuse)
         if index_reuse is None:
             hidden_states = self.self_attn(positions, hidden_states)
         else:

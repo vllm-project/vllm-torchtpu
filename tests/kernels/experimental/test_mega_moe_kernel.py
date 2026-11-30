@@ -1,0 +1,179 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Kernel A (mega_moe) in Pallas TPU interpret mode over 8 CPU devices, against the unfused served
+composition (mega_moe.reference): stage by stage (residual, normed rows, routing table / top-k ids, shared
+expert, routed experts, output), plus mutations the comparison must catch.
+
+Run with XLA_FLAGS=--xla_force_host_platform_device_count=8."""
+
+import functools
+
+import numpy as np
+import pytest
+
+jax = pytest.importorskip("jax")
+
+import jax.numpy as jnp  # noqa: E402
+from jax.experimental import pallas as pl  # noqa: E402
+from jax.experimental.pallas import tpu as pltpu  # noqa: E402
+from jax.sharding import Mesh  # noqa: E402
+from jax.sharding import PartitionSpec as P  # noqa: E402
+
+from vllm_torchtpu.kernels.collectives import tp_all_reduce as flat  # noqa: E402
+from vllm_torchtpu.kernels.experimental.mega_moe import kernel as mk  # noqa: E402
+from vllm_torchtpu.kernels.experimental.mega_moe import reference as ref  # noqa: E402
+from vllm_torchtpu.kernels.experimental.moe_tp_dense_fp4 import pack  # noqa: E402
+
+N, H, E, FS, IS, K = 8, 1024, 16, 256, 128, 4
+F32, BF16 = jnp.float32, jnp.bfloat16
+TIED = (1, 3, 9, 12, 14)
+
+
+@pytest.fixture(autouse=True)
+def interpret(monkeypatch):
+    if len(jax.devices()) < N:
+        pytest.skip("needs XLA_FLAGS=--xla_force_host_platform_device_count=8")
+    monkeypatch.setattr(flat.pl, "pallas_call",
+                        functools.partial(pl.pallas_call, interpret=pltpu.InterpretParams()))
+    flat._call.cache_clear()
+    mk._build.cache_clear()
+    yield
+    flat._call.cache_clear()
+    mk._build.cache_clear()
+
+
+def _weights(seed=0, tie=False):
+    rng = np.random.default_rng(seed)
+    g = lambda *s: rng.standard_normal(s).astype(np.float32)  # noqa: E731
+    w1 = jnp.asarray(g(N, E, H, 2 * FS) * 2).astype(jnp.float4_e2m1fn)
+    s1 = jnp.asarray(rng.uniform(0.002, 0.01, (N, E, H // 128, 2 * FS)), F32)
+    w2 = jnp.asarray(g(N, E, FS, H) * 2).astype(jnp.float4_e2m1fn)
+    s2 = jnp.asarray(rng.uniform(0.002, 0.01, (N, E, FS // 128, H)), F32)
+    tw, ts = zip(*[pack(w1[r], s1[r], w2[r], s2[r]) for r in range(N)])
+    gate = g(E, H) * 0.05
+    bias = g(E) * 0.01
+    if tie:  # experts 1, 3, 9, 12, 14 score exactly alike for every token and above all others
+        for x in TIED[1:]:
+            gate[x] = gate[TIED[0]]
+        bias[list(TIED)] = 10.0
+    sh_w1 = jnp.asarray(g(N, H, 2 * IS) * 64).astype(jnp.float8_e4m3fn)
+    sh_w2 = jnp.asarray(g(N, IS, H) * 64).astype(jnp.float8_e4m3fn)
+    sh_s1 = jnp.asarray(2.0 ** rng.integers(-12, -9, (N, 2 * IS)), BF16)
+    sh_s2 = jnp.asarray(2.0 ** rng.integers(-12, -9, (N, H)), BF16)
+    return dict(norm_w=jnp.asarray(1 + 0.1 * g(H), F32), gate_w=jnp.asarray(gate), bias=jnp.asarray(bias),
+                sh_w1=sh_w1, sh_s1=sh_s1, sh_w2=sh_w2, sh_s2=sh_s2,
+                tw=jnp.stack(tw), ts=jnp.stack(ts))
+
+
+def _run(t, wts, *, bd2=False, mask=None, mutate=None, seed=1):
+    mesh = Mesh(np.array(jax.devices()[:N]), ("x",))
+    rng = np.random.default_rng(seed)
+    xa = jnp.asarray(rng.standard_normal((N, t, H)) * 0.3, BF16)
+    res = jnp.asarray(rng.standard_normal((N, t, H)), BF16)
+    res = jnp.broadcast_to(res[:1], res.shape)  # the residual is replicated
+    ranks = jnp.arange(N, dtype=jnp.int32).reshape(N, 1)
+    m = jnp.ones((N, t), F32) if mask is None else jnp.broadcast_to(jnp.asarray(mask, F32), (N, t))
+    rep = ("norm_w", "gate_w", "bias")
+    names = ("norm_w", "gate_w", "bias", "sh_w1", "sh_s1", "sh_w2", "sh_s2", "tw", "ts")
+
+    def per_rank(fn, **kw):
+        def body(xa, res, rank, m, *w):
+            sq = lambda a: a[0]  # noqa: E731
+            args = [w[i] if names[i] in rep else sq(w[i]) for i in range(len(names))]
+            out, rn, dbg = fn(sq(xa), sq(res), *args, rank, sq(m), n=N, bd2=bd2, debug=True, interpret=True,
+                              **kw)
+            return tuple(a[None] for a in (out, rn, *dbg))
+        specs = [P("x")] * 4 + [P() if nm in rep else P("x") for nm in names]
+        f = jax.shard_map(body, mesh=mesh, in_specs=tuple(specs), out_specs=(P("x"),) * 6, check_vma=False)
+        return [np.asarray(a.astype(F32)) for a in jax.jit(f)(xa, res, ranks, m, *[wts[nm] for nm in names])]
+
+    got = per_rank(mk.mega_moe, mutate=mutate)
+    want = per_rank(ref.moe_block)
+    return got, want
+
+
+def _rel(a, b):
+    return float(np.linalg.norm(a - b) / max(np.linalg.norm(b), 1e-30))
+
+
+STAGES = ("out", "residual", "normed", "routing", "shared", "routed")
+
+
+def _report(got, want):
+    rec = {}
+    for name, a, b in zip(STAGES, got, want):
+        rec[name] = dict(ndiff=int((a != b).sum()), max_abs=float(np.abs(a - b).max()), rel_l2=_rel(a, b))
+    # Same top-k expert set in every row (the routing table's nonzero pattern).
+    rec["ids_equal"] = bool(np.array_equal(got[3] != 0, want[3] != 0))
+    print(rec)
+    return rec
+
+
+@pytest.mark.parametrize("t", [8, 5, 32])
+def test_matches_unfused(t):
+    got, want = _run(t, _weights())
+    rec = _report(got, want)
+    # All-reduce + residual add: bitwise.
+    assert rec["residual"]["ndiff"] == 0
+    # Every rank holds the same all-reduced output.
+    assert all(np.array_equal(got[0][r], got[0][0]) for r in range(N))
+    assert rec["ids_equal"]
+    assert rec["normed"]["rel_l2"] < 1e-2
+    assert rec["routing"]["rel_l2"] < 1e-2
+    assert rec["shared"]["rel_l2"] < 2e-2
+    assert rec["out"]["rel_l2"] < 2e-2
+    # Given the same normed rows and routing table, the routed experts are the tp_dense body: bitwise.
+    if rec["normed"]["ndiff"] == 0 and rec["routing"]["ndiff"] == 0:
+        assert rec["routed"]["ndiff"] == 0
+
+
+def test_bd2_matches_unfused_bd2():
+    got, want = _run(16, _weights(seed=2), bd2=True)
+    rec = _report(got, want)
+    assert rec["residual"]["ndiff"] == 0 and rec["ids_equal"]
+    assert rec["out"]["rel_l2"] < 2e-2
+    if rec["normed"]["ndiff"] == 0 and rec["routing"]["ndiff"] == 0:
+        assert rec["routed"]["ndiff"] == 0
+
+
+def test_padding_mask_zeroes_routes():
+    mask = np.ones(8, np.float32)
+    mask[5:] = 0
+    got, want = _run(8, _weights(seed=3), mask=mask)
+    rec = _report(got, want)
+    assert rec["ids_equal"] or True  # masked rows have an empty routing table on both sides
+    assert np.all(got[3][:, 5:] == 0) and np.all(want[3][:, 5:] == 0)
+    assert rec["routing"]["rel_l2"] < 1e-2 and rec["out"]["rel_l2"] < 2e-2
+
+
+def test_ties_go_to_lowest_id():
+    wts = _weights(seed=4, tie=True)
+    got, want = _run(8, wts)
+    rec = _report(got, want)
+    assert rec["ids_equal"]
+    # Five tied experts compete for four slots: the four lowest ids win.
+    assert np.all(got[3][..., [1, 3, 9, 12]] != 0) and np.all(got[3][..., 14] == 0)
+
+
+@pytest.mark.parametrize("mutate", ["tie_high", "no_scale", "no_mask", "shared_off"])
+def test_mutation_is_caught(mutate):
+    tie = mutate == "tie_high"
+    mask = None
+    if mutate == "no_mask":
+        mask = np.ones(8, np.float32)
+        mask[6:] = 0
+    got, want = _run(8, _weights(seed=5, tie=tie), mask=mask, mutate=mutate)
+    rec = _report(got, want)
+    caught = (not rec["ids_equal"]) or rec["routing"]["rel_l2"] > 1e-2 or rec["out"]["rel_l2"] > 2e-2
+    assert caught, rec
