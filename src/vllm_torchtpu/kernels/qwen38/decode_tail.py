@@ -133,13 +133,22 @@ def top1(
 
 
 def accept(
-    draft: jax.Array, g: jax.Array, accept_u: jax.Array, rates: jax.Array | None
+    draft: jax.Array,
+    g: jax.Array,
+    accept_u: jax.Array,
+    rates: jax.Array | None,
+    n_cap: jax.Array | None = None,
+    forced: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     """draft [B, K] verified drafts, g [B, VERIFY] target greedy tokens. rates None:
     greedy (draft j accepted iff it equals g[:, j]); else synthetic (iff accept_u <
-    rates[j]). Returns (accepted tokens 1 .. VERIFY, next token g[n]) [B]."""
+    rates[j]). n_cap [B] in 1 .. VERIFY caps the accepted tokens; forced [B] accepts
+    exactly n_cap (prompt tokens fed as drafts). Returns (accepted tokens 1 .. VERIFY,
+    next token g[n]) [B]."""
     ok = draft == g[:, :K] if rates is None else accept_u < rates[None]
     n = jnp.sum(jnp.cumprod(ok.astype(jnp.int32), 1), 1)
+    if n_cap is not None:
+        n = jnp.where(forced, n_cap - 1, jnp.minimum(n, n_cap - 1))
     return n + 1, jnp.take_along_axis(g, n[:, None], 1)[:, 0]
 
 
@@ -264,6 +273,8 @@ def tail_body(
     rates: jax.Array | None,
     bad: jax.Array,
     bf16_logits: bool,
+    n_cap: jax.Array | None = None,
+    forced: jax.Array | None = None,
 ) -> tuple[StepOut, jax.Array, jax.Array]:
     """Everything after the backbone, inside the shard_map: h_v / x_v / sel_v the
     backbone's lm_head input, pre-mixer streams and last QSA selection [Bl * VERIFY,
@@ -273,7 +284,7 @@ def tail_body(
         g, top = top1(h_v, tail["lm_head"], bf16_logits)
     g = g.reshape(-1, VERIFY)
     with jax.named_scope("accept"):
-        acc, nxt = accept(ids[:, 1:], g, accept_u, rates)
+        acc, nxt = accept(ids[:, 1:], g, accept_u, rates, n_cap, forced)
         n = acc - 1
         col = jnp.arange(VERIFY, dtype=jnp.int32)[None]
         shifted = jnp.concatenate([ids[:, 1:], g[:, K:]], 1)
@@ -318,6 +329,8 @@ def _body(
     accept_u: jax.Array,
     rates: jax.Array | None,
     bad: jax.Array,
+    n_cap: jax.Array | None,
+    forced: jax.Array | None,
     bf16_logits: bool,
 ) -> tuple[StepOut, dict[str, jax.Array]]:
     bb = fast_decode.backbone(weights, state, ids, ple_e, ctx, n_acc, bad, full=True)
@@ -336,6 +349,8 @@ def _body(
         rates,
         bad,
         bf16_logits,
+        n_cap,
+        forced,
     )
     return out, dict(bb.state, mtp_kv=kv)
 
@@ -351,10 +366,15 @@ def full_step(
     accept_u: jax.Array,
     rates: jax.Array | None,
     bf16_logits: bool = True,
+    n_cap: jax.Array | None = None,
+    forced: jax.Array | None = None,
 ) -> tuple[StepOut, dict[str, jax.Array]]:
     """Under the caller's mesh. state: decode_layout's plus tail_state_specs'; rates
-    None: greedy acceptance; bf16_logits: see top1. The drafter writes positions up to
-    ctx + VERIFY + 1."""
+    None: greedy acceptance; bf16_logits: see top1; n_cap / forced [B] (replicated,
+    both or neither): see accept. The drafter writes positions up to ctx + VERIFY +
+    1."""
+    if (n_cap is None) != (forced is None):
+        raise ValueError("full_step: pass n_cap and forced together")
     layers = weights["hc"]["norm"].shape[0]
     batch = ids.shape[0]
     max_len = state["kv"].shape[2] * SP_PAGE // D.slots_of(batch)
@@ -365,13 +385,30 @@ def full_step(
     wspec = layout.weight_specs(None, layers, weights["moe"]["router"].shape[-1])
     tspec = tail_weight_specs(None, tail["mtp"]["moe"]["router"].shape[-1])
     bad = D.check_step(ctx, n_acc, ids, max_len) | jnp.any(ctx > max_len - VERIFY - 2)
+    if n_cap is not None:
+        bad = bad | jnp.any((n_cap < 1) | (n_cap > VERIFY))
     rep = P()
     out_spec = StepOut(P(AX), rep, rep, rep, rep)
     rate_spec = None if rates is None else rep
+    cap_spec = None if n_cap is None else rep
     f = jax.shard_map(
         functools.partial(_body, bf16_logits=bf16_logits),
-        in_specs=(wspec, tspec, sspec, rep, P(AX), P(AX), P(AX), rep, rate_spec, rep),
+        in_specs=(wspec, tspec, sspec, rep, P(AX), P(AX), P(AX), rep, rate_spec, rep)
+        + (cap_spec, cap_spec),
         out_specs=(out_spec, sspec),
         check_vma=False,
     )
-    return f(weights, tail, state, ids, ple_e, ctx, n_acc, accept_u, rates, bad)
+    return f(
+        weights,
+        tail,
+        state,
+        ids,
+        ple_e,
+        ctx,
+        n_acc,
+        accept_u,
+        rates,
+        bad,
+        n_cap,
+        forced,
+    )
