@@ -868,7 +868,12 @@ class MlaDsparkDraft:
         return self._ops[key]
 
     def compilation_calls(
-        self, control: Any, spec_alone: bool, spec_shapes, state_bank=None
+        self,
+        control: Any,
+        spec_alone: bool,
+        spec_shapes,
+        state_bank=None,
+        post_states=None,
     ) -> list:
         from vllm_torchtpu.megakernel.compilation import CompileCall
 

@@ -611,3 +611,25 @@ def test_dp2_draft_state_of_a_taken_stack_is_refused(monkeypatch):
     draft._own_ring(second[0])
     with pytest.raises(RuntimeError, match="another state took"):
         draft._own_ring(second[0])
+
+
+@pytest.mark.parametrize("kind", [DsparkDraft, MlaDsparkDraft])
+def test_both_drafts_take_the_decoders_compilation_call(kind):
+    """The decoder's precompile passes its draft keywords to either draft class
+    (``draft_class`` picks it by checkpoint), so neither rejects one at init."""
+    import ast
+    import inspect
+    import textwrap
+
+    tree = ast.parse(textwrap.dedent(inspect.getsource(KimiDecoder)))
+    (call,) = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "compilation_calls"
+        and ast.unparse(node.func.value) == "self.draft"
+    ]
+    keywords = {keyword.arg: None for keyword in call.keywords}
+    assert {"state_bank", "post_states"} <= set(keywords)
+    inspect.signature(kind.compilation_calls).bind(None, None, False, (), **keywords)

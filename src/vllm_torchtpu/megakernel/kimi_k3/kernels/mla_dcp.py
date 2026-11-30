@@ -1986,9 +1986,11 @@ class DcpAttention:
         tails()
 
     def _sequence_chunks(self) -> bool:
-        """Whether each chunk holds one shared sequence, so a chunk's steps are all its first row's."""
+        """Whether each chunk holds one shared sequence, so a chunk's steps are all its first row's. Not at the
+        DCP32 B2x8 verify, where holding the row and count spills the stack past its VMEM."""
         return (self.shared and chunked(self.batch, self.force_chunked)
-                and chunk_layout(self.batch, self.heads, chunk_rows=self.chunk_rows)[0] == self.sequence_rows)
+                and chunk_layout(self.batch, self.heads, chunk_rows=self.chunk_rows)[0] == self.sequence_rows
+                and not (self.cache_verify_rows and two_sequences_of_eight(self.batch, self.sequence_rows)))
 
     def _attend_pipeline(self, first, end, base, *, peel=False, row=None):
         """Steps ``first .. end - 1`` of a chunk whose state rows start at row
