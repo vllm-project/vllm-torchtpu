@@ -66,10 +66,22 @@ def kda_state_dtype(vllm_config: VllmConfig) -> tuple[torch.dtype, torch.dtype]:
     slots that costs more than the fused kernel saves.
     ``VllmGatedDeltaNetAttention.get_state_dtype`` declares fp32 for the same
     reason.
+
+    Raises:
+        NotImplementedError: ``mamba_ssm_cache_dtype`` is neither ``auto``
+            nor ``float32``; the KDA kernels keep the recurrent state in
+            fp32 only.
     """
+    ssm_cache_dtype = vllm_config.cache_config.mamba_ssm_cache_dtype
+    if ssm_cache_dtype not in ("auto", "float32"):
+        raise NotImplementedError(
+            f"KDA keeps its recurrent state in float32; got "
+            f"mamba_ssm_cache_dtype={ssm_cache_dtype!r}. Use 'auto' or 'float32'."
+        )
     _, recurrent_dtype = MambaStateDtypeCalculator.kda_state_dtype(
         vllm_config.model_config.dtype,
         vllm_config.cache_config.mamba_cache_dtype,
+        ssm_cache_dtype,
     )
     return torch.float32, recurrent_dtype
 
@@ -178,14 +190,24 @@ class KdaAttention(nn.Module, MambaBase):
     ) -> None:
         super().__init__()
         supports_pooled = beta_scale == 1.0 and head_v_dim == head_k_dim
-        if not supports_pooled and unified_kv_layout_enabled_for_architecture(
-            vllm_config.model_config.architecture
-        ):
-            raise NotImplementedError(
-                "The unified KV pool supports KDA only with beta_scale=1 and "
-                "equal key and value head sizes; run with "
-                "TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL=0"
+        # TODO: Support beta_scale != 1 and head_v_dim != head_k_dim in the
+        # pooled KDA op (build_kimi_pooled_kda_op) and its unified-pool state
+        # layout, which handle only beta = sigmoid(b) and value heads as wide
+        # as key heads. Until then such models must run without the unified
+        # KV pool and therefore without prefix caching, which needs the pool
+        # on hybrid models.
+        if not supports_pooled:
+            model_config = vllm_config.model_config
+            architecture = (
+                model_config.architecture if model_config is not None else None
             )
+            if unified_kv_layout_enabled_for_architecture(architecture):
+                raise NotImplementedError(
+                    "The unified KV pool supports KDA only with beta_scale=1 and "
+                    "equal key and value head sizes; run with "
+                    "TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL=0 and "
+                    "--no-enable-prefix-caching"
+                )
         self.prefix = prefix
         self.vllm_config = vllm_config
         self.tp_size = get_tensor_model_parallel_world_size()

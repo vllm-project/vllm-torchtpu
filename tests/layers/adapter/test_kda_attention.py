@@ -35,18 +35,38 @@ pytestmark = pytest.mark.usefixtures("cpu_model_tests")
 HIDDEN, HEADS, HEAD_K, HEAD_V, CONV = 16, 2, 4, 8, 3
 
 
-def test_kda_state_dtype_reads_model_and_cache_config() -> None:
+def _state_dtype_config(mamba_ssm_cache_dtype: str) -> SimpleNamespace:
+    return SimpleNamespace(
+        model_config=SimpleNamespace(dtype=torch.bfloat16),
+        cache_config=SimpleNamespace(
+            mamba_cache_dtype="auto", mamba_ssm_cache_dtype=mamba_ssm_cache_dtype
+        ),
+    )
+
+
+@pytest.mark.parametrize("mamba_ssm_cache_dtype", ["auto", "float32"])
+def test_kda_state_dtype_reads_model_and_cache_config(
+    mamba_ssm_cache_dtype: str,
+) -> None:
     """`kda_state_dtype` returns the storage dtypes for a KDA layer's two
     state tensors. The conv state is always fp32 (the fused conv1d kernel
     needs it), regardless of the model dtype or `mamba_cache_dtype`; the
-    recurrent state follows vLLM's usual KDA rule."""
-    vllm_config = SimpleNamespace(
-        model_config=SimpleNamespace(dtype=torch.bfloat16),
-        cache_config=SimpleNamespace(mamba_cache_dtype="auto"),
+    recurrent state is fp32, the only dtype the KDA kernels keep it in."""
+    conv_dtype, recurrent_dtype = kda_attention.kda_state_dtype(
+        _state_dtype_config(mamba_ssm_cache_dtype)
     )
-    conv_dtype, recurrent_dtype = kda_attention.kda_state_dtype(vllm_config)
     assert conv_dtype == torch.float32
     assert recurrent_dtype == torch.float32
+
+
+@pytest.mark.parametrize("mamba_ssm_cache_dtype", ["bfloat16", "float16"])
+def test_kda_state_dtype_rejects_narrow_recurrent_state(
+    mamba_ssm_cache_dtype: str,
+) -> None:
+    """A narrower `mamba_ssm_cache_dtype` fails instead of being silently
+    stored as fp32."""
+    with pytest.raises(NotImplementedError, match=mamba_ssm_cache_dtype):
+        kda_attention.kda_state_dtype(_state_dtype_config(mamba_ssm_cache_dtype))
 
 
 def test_load_a_log_flattens_legacy_layout_and_shards_by_rank(
@@ -84,12 +104,22 @@ class _RecordingLinear(nn.Module):
         self.has_bias = bias
 
 
+_MODEL_CONFIG = SimpleNamespace(architecture="Olmo35ForCausalLM")
+
+
 @pytest.fixture
-def build_kda(monkeypatch: pytest.MonkeyPatch):
+def pool_architectures() -> list[str | None]:
+    """The architectures `build_kda`'s unified-pool check was asked about."""
+    return []
+
+
+@pytest.fixture
+def build_kda(monkeypatch: pytest.MonkeyPatch, pool_architectures):
     """Build the real `KdaAttention` with stand-in linears and ops.
 
-    Returns `build(unified_pool=False, **layer_kwargs) -> (layer, context,
-    dispatched_op_kwargs)`.
+    Returns `build(unified_pool=False, model_config=..., **layer_kwargs) ->
+    (layer, context, dispatched_op_kwargs)`. The pooled op builder raises
+    unless `pooled_op` is set, in which case it returns it.
     """
     for name in (
         "ColumnParallelLinear",
@@ -107,21 +137,36 @@ def build_kda(monkeypatch: pytest.MonkeyPatch):
         op_kwargs.update(kwargs)
         return lambda *args: None
 
+    pooled = {}
+
     def build_pooled(*args, **kwargs):
-        raise AssertionError("the pooled op does not support this configuration")
+        if "op" not in pooled:
+            raise AssertionError("the pooled op does not support this configuration")
+        return pooled["op"]
 
     monkeypatch.setattr(kda_attention, "build_kimi_dispatched_kda_op", build_dispatched)
     monkeypatch.setattr(kda_attention, "build_kimi_pooled_kda_op", build_pooled)
 
-    def build(unified_pool: bool = False, **layer_kwargs):
+    def build(
+        unified_pool: bool = False,
+        model_config=_MODEL_CONFIG,
+        pooled_op=None,
+        **layer_kwargs,
+    ):
+        def unified_pool_enabled(architecture):
+            pool_architectures.append(architecture)
+            return unified_pool
+
         monkeypatch.setattr(
             kda_attention,
             "unified_kv_layout_enabled_for_architecture",
-            lambda architecture: unified_pool,
+            unified_pool_enabled,
         )
+        if pooled_op is not None:
+            pooled["op"] = pooled_op
         context = {}
         vllm_config = SimpleNamespace(
-            model_config=SimpleNamespace(architecture="Olmo35ForCausalLM"),
+            model_config=model_config,
             speculative_config=None,
             quant_config=None,
             compilation_config=SimpleNamespace(static_forward_context=context),
@@ -202,8 +247,35 @@ def test_unified_pool_is_rejected_before_allocation(
 ) -> None:
     """A configuration the pooled op cannot run fails at construction with
     the fix, before any weight, op or forward-context entry exists."""
-    with pytest.raises(NotImplementedError, match="UNIFIED_BLOCK_POOL=0"):
+    with pytest.raises(
+        NotImplementedError,
+        match="UNIFIED_BLOCK_POOL=0 and --no-enable-prefix-caching",
+    ):
         build_kda(unified_pool=True, head_v_dim=head_v_dim, beta_scale=beta_scale)
+
+
+def test_unified_pool_builds_the_pooled_op_for_supported_kda(build_kda) -> None:
+    """With equal head sizes and beta_scale=1 the unified pool is accepted
+    and the pooled op is built (Kimi K3's configuration)."""
+    pooled_op = object()
+
+    layer, context, op_kwargs = build_kda(
+        unified_pool=True, head_v_dim=HEAD_K, beta_scale=1.0, pooled_op=pooled_op
+    )
+
+    assert layer.pooled_kda_op is pooled_op
+    assert op_kwargs["beta_scale"] == 1.0
+    assert context["model.layers.0.mixer"] is layer
+
+
+def test_missing_model_config_checks_the_pool_without_an_architecture(
+    build_kda, pool_architectures
+) -> None:
+    """Without a model config the unified-pool check gets no architecture
+    instead of raising AttributeError."""
+    build_kda(model_config=None)
+
+    assert pool_architectures == [None]
 
 
 def _bare_layer(head_k_dim: int, head_v_dim: int) -> KdaAttention:

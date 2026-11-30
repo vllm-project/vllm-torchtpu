@@ -21,6 +21,7 @@ without either, as OLMo 3.5 routes.
 from __future__ import annotations
 
 import zlib
+from collections.abc import Callable
 from types import SimpleNamespace
 
 import pytest
@@ -104,6 +105,102 @@ def test_softmax_latent_moe_without_bias_or_norm(
     output_transform = fused_moe_args["routed_output_transform"]
     assert output_transform.norm is None
     assert output_transform.up_proj is layer.routed_expert_up_proj
+
+
+def _build_moe(
+    monkeypatch: pytest.MonkeyPatch, fused_moe: Callable[..., object], **kwargs
+) -> LatentMoE:
+    """A full-width `LatentMoE` whose experts `fused_moe(**kwargs)` builds."""
+    monkeypatch.setattr(latent_moe, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(latent_moe, "GateLinear", _Gate)
+    monkeypatch.setattr(latent_moe, "FusedMoEFactory", fused_moe)
+    options = dict(
+        hidden_size=4,
+        num_experts=3,
+        top_k=2,
+        intermediate_size=128,
+        hidden_act="silu",
+        quant_config=None,
+        prefix="model.layers.1.moe",
+        shared_experts=None,
+        scoring_func="sigmoid",
+        renormalize=True,
+        routed_scaling_factor=1.0,
+        use_score_correction_bias=False,
+    )
+    options.update(kwargs)
+    return LatentMoE(**options)
+
+
+class _Gate(nn.Module):
+    """A dense router with fixed weights, standing in for vLLM's GateLinear."""
+
+    def __init__(self, *, input_size: int, output_size: int, **kwargs) -> None:
+        super().__init__()
+        del kwargs
+        self.input_size = input_size
+        self.weight = nn.Parameter(
+            torch.arange(output_size * input_size, dtype=torch.float32).view(
+                output_size, input_size
+            )
+        )
+
+    def forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, None]:
+        return hidden_states @ self.weight.T, None
+
+
+def test_score_correction_bias_is_fp32_under_bf16_default_dtype(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The correction bias is fp32 even when the model is built under a bf16
+    default dtype, so fp32 checkpoint biases load without truncation; the
+    runner gets that same parameter."""
+    fused_moe_args = {}
+
+    def fake_fused_moe(**kwargs):
+        fused_moe_args.update(kwargs)
+        return SimpleNamespace(routed_experts=None)
+
+    default_dtype = torch.get_default_dtype()
+    torch.set_default_dtype(torch.bfloat16)
+    try:
+        layer = _build_moe(monkeypatch, fake_fused_moe, use_score_correction_bias=True)
+    finally:
+        torch.set_default_dtype(default_dtype)
+
+    bias = layer.gate.e_score_correction_bias
+    assert bias.dtype == torch.float32
+    assert fused_moe_args["e_score_correction_bias"] is bias
+    loaded = torch.tensor([1.0 + 2**-20, -3e-4, 0.125])
+    bias.data.copy_(loaded)
+    torch.testing.assert_close(bias.data, loaded, rtol=0, atol=0)
+
+
+def test_forward_routes_full_width_logits_to_the_experts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`forward` scores the full-width tokens with the gate and hands the
+    experts those tokens and the gate's logits; the experts' output comes
+    back as [tokens, hidden]."""
+    received = {}
+
+    class Experts:
+        def __call__(self, *, hidden_states, router_logits):
+            received.update(hidden_states=hidden_states, router_logits=router_logits)
+            return hidden_states * 3
+
+    layer = _build_moe(monkeypatch, lambda **_: Experts())
+    hidden_states = torch.arange(8, dtype=torch.float32).view(2, 4)
+
+    output = layer(hidden_states)
+
+    torch.testing.assert_close(received["hidden_states"], hidden_states)
+    torch.testing.assert_close(
+        received["router_logits"], hidden_states @ layer.gate.weight.detach().T
+    )
+    assert received["router_logits"].shape == (2, 3)
+    assert output.shape == (2, 4)
+    torch.testing.assert_close(output, hidden_states * 3)
 
 
 def test_dummy_router_without_bias_draws_only_fan_in_weights(monkeypatch) -> None:

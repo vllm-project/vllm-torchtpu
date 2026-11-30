@@ -21,6 +21,7 @@ import pytest
 import torch
 from torch import nn
 from vllm.config import DeviceConfig, VllmConfig, set_current_vllm_config
+from vllm.distributed import get_tensor_model_parallel_world_size
 
 from vllm_torchtpu.layers.adapter import gated_mlp
 from vllm_torchtpu.layers.adapter.gated_mlp import GatedMLP, SituAndMul
@@ -97,3 +98,35 @@ def test_sequence_parallel_call_uses_the_given_token_collectives() -> None:
 def test_unsupported_activation_is_rejected() -> None:
     with pytest.raises(ValueError, match="Unsupported gated MLP activation 'gelu'"):
         GatedMLP(4, 6, "gelu")
+
+
+@pytest.mark.usefixtures("dist_ctx")
+def test_tp_group_shards_vllm_linears_by_the_group_rank() -> None:
+    """With `tp_group`, vLLM's merged-column and row-parallel linears take
+    their rank and size from that group, not the (single-rank) TP group:
+    rank 1 of 2 holds half of each projection and its weight loaders keep
+    rank 1's slice. Outside construction vLLM's TP rank is unchanged."""
+    tp_group = SimpleNamespace(rank_in_group=1, world_size=2)
+    hidden, intermediate = 4, 6
+    with set_current_vllm_config(VllmConfig(device_config=DeviceConfig(device="cpu"))):
+        mlp = GatedMLP(hidden, intermediate, "silu", tp_group=tp_group)
+
+    gate_up, down = mlp.gate_up_proj, mlp.down_proj
+    assert (gate_up.tp_rank, gate_up.tp_size) == (1, 2)
+    assert gate_up.output_partition_sizes == [3, 3]
+    assert gate_up.weight.shape == (6, hidden)
+    assert (down.tp_rank, down.tp_size) == (1, 2)
+    assert down.input_size_per_partition == 3
+    assert down.weight.shape == (hidden, 3)
+    assert get_tensor_model_parallel_world_size() == 1
+
+    gate = torch.arange(intermediate * hidden, dtype=torch.float32)
+    gate = gate.view(intermediate, hidden)
+    up = gate + 100
+    gate_up.weight.weight_loader(gate_up.weight, gate, 0)
+    gate_up.weight.weight_loader(gate_up.weight, up, 1)
+    torch.testing.assert_close(gate_up.weight.data, torch.cat((gate[3:], up[3:])))
+    down_weight = torch.arange(hidden * intermediate, dtype=torch.float32)
+    down_weight = down_weight.view(hidden, intermediate)
+    down.weight.weight_loader(down.weight, down_weight)
+    torch.testing.assert_close(down.weight.data, down_weight[:, 3:])

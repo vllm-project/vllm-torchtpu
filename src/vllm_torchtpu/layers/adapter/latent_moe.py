@@ -114,7 +114,11 @@ class LatentMoE(nn.Module):
         )
         self.use_score_correction_bias = use_score_correction_bias
         if use_score_correction_bias:
-            self.gate.e_score_correction_bias = nn.Parameter(torch.zeros(num_experts))
+            # fp32 whatever the model dtype, as the router adds it to fp32
+            # scores; a bf16 parameter would truncate fp32 checkpoint biases.
+            self.gate.e_score_correction_bias = nn.Parameter(
+                torch.zeros(num_experts, dtype=torch.float32)
+            )
 
         # Replicated by default; sharded across a chip's cores under
         # TPU_LATENT_PROJ_INTRA_CHIP_TP. These two are a latent model's

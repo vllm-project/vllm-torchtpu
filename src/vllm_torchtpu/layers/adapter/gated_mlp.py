@@ -42,10 +42,14 @@ class TokenCollectives(Protocol):
 
 
 class SituAndMul(nn.Module):
-    """The SITU gated activation.
+    """The SITU gated activation, computed in the input dtype.
 
-    Keep this implementation local because released vLLM versions do not
-    expose ``SituAndMul`` from their generic activation module.
+    vLLM v0.33.0 has the same activation as
+    ``vllm.model_executor.layers.activation.SituAndMul``, but its native path
+    upcasts to float32 and casts the product back. This copy keeps the
+    activation-dtype math Kimi K3's dense and shared-expert MLPs have always
+    run, so reusing the layer does not change Kimi K3's output; moving to
+    vLLM's op is a separate numerics change.
     """
 
     def __init__(self, beta: float, linear_beta: float | None) -> None:
