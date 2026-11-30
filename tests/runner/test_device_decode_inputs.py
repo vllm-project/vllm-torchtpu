@@ -351,6 +351,10 @@ def run_stock(runner, num_reqs, previous=None, sampled=None):
 
 
 def run_device(runner, slots, num_reqs, prefill_ckpt_offsets):
+    # The builders read runner.position_ids. Clear what run_stock left there,
+    # so the metadata can only come from the device inputs.
+    runner.input_ids = None
+    runner.position_ids = None
     idx_mapping = torch.from_numpy(
         slots.idx_mapping_host(runner.input_batch.req_ids[:num_reqs])
     )
@@ -362,6 +366,8 @@ def run_device(runner, slots, num_reqs, prefill_ckpt_offsets):
     metadata = build_decode_attention_metadata(
         runner, inputs, shape, prefill_ckpt_offsets
     )
+    assert runner.input_ids is inputs.input_ids
+    assert runner.position_ids is inputs.positions
     return inputs, metadata, shape, geometry, idx_mapping
 
 
@@ -589,6 +595,46 @@ def test_precompile_prepare_runs_every_shape(geometry_name, monkeypatch):
         torch.equal(a, b)
         for a, b in zip(before, (slots.num_computed, slots.last_token))
     )
+
+
+def _guard_signature(args):
+    """What the compiled program's guards see of each argument: a tensor's
+    shape, dtype and stride, None, or the static value."""
+
+    def signature(arg):
+        if isinstance(arg, torch.Tensor):
+            return ("tensor", tuple(arg.shape), arg.dtype, arg.stride())
+        if isinstance(arg, tuple):
+            return tuple(signature(a) for a in arg)
+        return arg
+
+    return tuple(signature(a) for a in args)
+
+
+@pytest.mark.parametrize("geometry_name", list(GEOMETRIES))
+def test_serving_calls_the_prepare_program_as_warmup_did(geometry_name, monkeypatch):
+    """A 9-request serving step passes the prepare program the arguments
+    precompile_prepare warmed for its program key: no None where serving
+    passes a tensor, and the same shapes, dtypes, strides and static values."""
+    geometry = GEOMETRIES[geometry_name]
+    runner = make_runner(geometry)
+    last_tokens = add_decoding_requests(runner, geometry, 9)
+    slots, _, _ = ready_slots(runner, last_tokens)
+    calls = []
+    original = inputs_mod._prepare_decode_impl
+
+    def spy(*args):
+        calls.append(_guard_signature(args))
+        return original(*args)
+
+    monkeypatch.setattr(inputs_mod, "_prepare_decode_impl", spy)
+    shapes = DecodeShape.all_decode_shapes(runner)
+    keys = precompile_prepare(runner, slots, WalkGeometry.from_runner(runner), shapes)
+    warmed = dict(zip(keys, calls, strict=True))
+    calls.clear()
+    stock = run_stock(runner, 9)
+    _, _, shape, _, _ = run_device(runner, slots, 9, stock["prefill_ckpt_offsets"])
+    assert calls == [warmed[shape.program_key]]
 
 
 @pytest.mark.parametrize("geometry_name", list(GEOMETRIES))
