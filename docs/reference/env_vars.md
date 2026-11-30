@@ -34,6 +34,8 @@ All environment variables read by `vllm-torchtpu` are declared and validated in 
 | `TPU_DCP_MLA_TOKEN_SPLIT_MIN_TOKENS` | `1024` | Smallest padded token bucket that takes `TPU_DCP_MLA_TOKEN_SPLIT`. |
 | `TPU_DCP_LSE_MERGE_A2A` | `False` | Uses all-to-all LSE merge for Decode Context Parallelism when token count is below `TPU_DCP_LSE_MERGE_A2A_MAX_TOKENS` (`32`). |
 | `TPU_DCP_MERGE_CHUNKED` | `0` | Splits the Decode Context Parallelism reduce-scatter LSE merge of backbone buckets of at least `TPU_DCP_MERGE_CHUNKED_MIN_TOKENS` (`1024`) tokens into this many token chunks, so each chunk's reduce-scatter overlaps the next chunk's compute (`0`/`1` disables). |
+| `TPU_LSE_RESCALE_RIGHT_SIZE` | `False` | Sizes the scoped VMEM limit of the head-major LSE rescale kernel in the Decode Context Parallelism merge to its blocks, at the padded token counts in `TPU_LSE_RESCALE_RIGHT_SIZE_TOKENS`, instead of reserving 3/4 of VMEM, so XLA can prefetch the following `o_proj` weight into VMEM while it runs. Same result bits; other token counts keep 3/4 of VMEM. Off by default: measured faster only at 64 tokens, on GLM-5.2 NVFP4 DCP8 decode with `TPU_DCP_MLA_OUT_VMEM_MAX_TOKENS=64`. |
+| `TPU_LSE_RESCALE_RIGHT_SIZE_TOKENS` | `64` | Comma-separated padded token counts that `TPU_LSE_RESCALE_RIGHT_SIZE` applies to. Read only when that flag is on. |
 | `TPU_TOKEN_BUCKET_EXTRA` | `[]` | Comma-separated list of additional token padding bucket sizes to precompile. |
 | `TPU_TOKEN_BUCKET_LINEAR` | `False` | Uses linearly spaced token compilation buckets instead of exponential buckets. |
 

@@ -183,7 +183,7 @@ def lse_rescale_quantize(
 # Every other token count keeps 3/4 of VMEM. These helpers sit after the kernels
 # so that no line above them moves: with `sized` empty the lowered program is the
 # one without them, debug locations included.
-LSE_RESCALE_RIGHT_SIZE_TOKENS = (64, 80)  # the default list of the setting
+LSE_RESCALE_RIGHT_SIZE_TOKENS = (64,)  # the default list of the setting
 
 
 def _sized_tokens(sized: str) -> tuple[int, ...]:
