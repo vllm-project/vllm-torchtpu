@@ -55,7 +55,12 @@ def fused_transpose_broadcast(x: jax.Array, src_dim: int, dst_dim: int) -> jax.A
 
 
 def _pack_v_head_pairs(x: jax.Array, v_per_kq_head: int) -> jax.Array:
-    """Packs the two V-head halves of each KQ head group along the lane axis."""
+    """Packs sibling V-head halves along the last axis.
+
+    Requires an even `v_per_kq_head` dividing `x.shape[0]`. Maps
+    `[num_v_heads, ..., d_v]` to `[num_v_heads // 2, ..., 2 * d_v]`, pairing
+    head `g * v_per_kq_head + j` with `g * v_per_kq_head + v_per_kq_head // 2 + j`.
+    """
     half_v = v_per_kq_head // 2
     group_starts = range(0, x.shape[0], v_per_kq_head)
     first_half = jnp.concat([x[s : s + half_v] for s in group_starts], axis=0)
@@ -66,7 +71,7 @@ def _pack_v_head_pairs(x: jax.Array, v_per_kq_head: int) -> jax.Array:
 
 
 def _unpack_v_head_pairs(x_pairs: jax.Array, v_per_kq_head: int) -> jax.Array:
-    """Unpacks V-head pairs from the lane axis back to the head axis."""
+    """Unpacks `[num_v_heads // 2, ..., 2 * d_v]` back to `[num_v_heads, ..., d_v]`."""
     half_v = v_per_kq_head // 2
     first_half, second_half = jnp.split(x_pairs, 2, axis=-1)
     heads = []
@@ -79,15 +84,17 @@ def _dot_kq_with_v_heads(
     kq_operand: jax.Array,  # [num_kq_heads, ...]
     v_operand: jax.Array,  # [num_v_heads, ..., v_head_dim]
     dimension_numbers: jax.lax.DotDimensionNumbers,
+    *,
+    pair_v_heads: bool,
 ) -> jax.Array:
     """Contracts a per-KQ-head operand with a per-V-head operand.
 
-    When the number of V heads per KQ head is even and v_head_dim % 128 == 0,
-    V heads are packed in pairs along the lane axis so each matmul fills
-    2 * v_head_dim MXU columns; otherwise V heads are contracted individually.
+    Assumes axis 0 is the batch/head axis in `dimension_numbers` and the
+    trailing axis of `v_operand` (`v_head_dim`) is non-contracting. When
+    `pair_v_heads` is True, packs sibling V heads in pairs along that trailing
+    axis so each matmul fills `2 * v_head_dim` MXU columns.
     """
     v_per_kq_head = v_operand.shape[0] // kq_operand.shape[0]
-    pair_v_heads = v_per_kq_head % 2 == 0 and v_operand.shape[-1] % 128 == 0
     kq_repeats = v_per_kq_head // 2 if pair_v_heads else v_per_kq_head
     kq_operand = jnp.repeat(kq_operand, kq_repeats, axis=0)
     if pair_v_heads:
@@ -169,7 +176,12 @@ def chunked_gdn_per_seq(
     # [num_kq_heads, 2 * chunk, kq_head_dim]
     merged_kq = jnp.concat([k_large, q_large], axis=1)
     # [num_v_heads, 2 * chunk, v_head_dim]
-    kq_state = _dot_kq_with_v_heads(merged_kq, state_prev, (((2,), (1,)), ((0,), (0,))))
+    kq_state = _dot_kq_with_v_heads(
+        merged_kq,
+        state_prev,
+        (((2,), (1,)), ((0,), (0,))),
+        pair_v_heads=cfg.pair_v_heads,
+    )
 
     # [num_v_heads, chunk, v_head_dim]
     k_state, q_state = jnp.split(kq_state, 2, axis=1)
@@ -192,7 +204,12 @@ def chunked_gdn_per_seq(
     # [num_v_heads, chunk, v_head_dim]
     u_ws_gated = u_ws * gating_backward
     # [num_v_heads, kq_head_dim, v_head_dim]
-    state_new = _dot_kq_with_v_heads(k_large, u_ws_gated, (((1,), (1,)), ((0,), (0,))))
+    state_new = _dot_kq_with_v_heads(
+        k_large,
+        u_ws_gated,
+        (((1,), (1,)), ((0,), (0,))),
+        pair_v_heads=cfg.pair_v_heads,
+    )
 
     # [num_v_heads, kq_head_dim, v_head_dim]
     state_updated = state_prev * gating_last
@@ -296,85 +313,6 @@ def chunked_gdn(
     # Single checkpoint per sequence, laid out like the recurrent path.
     state = jnp.stack(state_list, axis=0)[:, jnp.newaxis]
     return out, state
-
-
-def recurrent_gdn_per_seq(
-    q_compact: jax.Array,  # [num_kq_heads, chunk, 1, kq_head_dim]
-    k_compact: jax.Array,  # [num_kq_heads, chunk, 1, kq_head_dim]
-    k_compact_t: jax.Array,  # [num_kq_heads, chunk, kq_head_dim, 1]
-    v_compact: jax.Array,  # [num_v_heads, chunk, 1, v_head_dim]
-    gating_log: jax.Array,  # [num_v_heads, chunk, 1, 1]
-    beta: jax.Array,  # [num_v_heads, chunk, 1, 1]
-    state: jax.Array,  # [num_v_heads, kq_head_dim, v_head_dim]
-    cfgs: config.GDNConfig,
-) -> tuple[jax.Array, jax.Array]:
-    """Perform recurrent GDN over input [num_heads, chunk, 1, head_dim].
-
-    The returned state stacks the post-token state of the last
-    `cfgs.window_size` window positions ([window_size, num_v_heads,
-    kq_head_dim, v_head_dim]); with `window_size == 1` that is just the final
-    state.
-    """
-
-    out_list = []
-    state_list = []
-    for c_idx in range(cfgs.chunk_size):
-        # [num_v_heads, 1, kq_head_dim]
-        q_curr = q_compact[:, c_idx]
-        q_curr = jnp.repeat(q_curr, cfgs.v_per_kq_head, axis=0)
-        k_curr = k_compact[:, c_idx]
-        k_curr = jnp.repeat(k_curr, cfgs.v_per_kq_head, axis=0)
-
-        # [num_v_heads, 1, v_head_dim]
-        v_curr = v_compact[:, c_idx]
-
-        # [num_v_heads, kq_head_dim, 1]
-        k_curr_t = k_compact_t[:, c_idx]
-        k_curr_t = jnp.repeat(k_curr_t, cfgs.v_per_kq_head, axis=0)
-
-        # [num_v_heads, 1, 1]
-        beta_curr = beta[:, c_idx]
-        gating_curr = gating_log[:, c_idx]
-
-        # [num_v_heads, kq_head_dim, v_head_dim]
-        state_updated = state * gating_curr
-
-        # [num_v_heads, 1, v_head_dim]
-        v_updated = jax.lax.dot(
-            k_curr,
-            state_updated,
-            dimension_numbers=(((2,), (1,)), ((0,), (0,))),
-            preferred_element_type=jnp.float32,
-        ).astype(cfgs.dtypes.compute)
-
-        # [num_v_heads, 1, v_head_dim]
-        v_diff = v_curr - v_updated
-        v_new = beta_curr * v_diff
-
-        # [num_v_heads, kq_head_dim, v_head_dim]
-        # NOTE: Multiplication with k_curr_t needs to be deferred as much as
-        # possible as it expands the dimension size by kq_head_dim.
-        state_new = k_curr_t * v_new
-        # [num_v_heads, kq_head_dim, v_head_dim]
-        state = state_updated + state_new
-
-        # [num_v_heads, 1, v_head_dim]
-        out = jax.lax.dot(
-            q_curr,
-            state,
-            dimension_numbers=(((2,), (1,)), ((0,), (0,))),
-            preferred_element_type=jnp.float32,
-        ).astype(cfgs.dtypes.compute)
-
-        out_list.append(out[:, 0, :])
-        # NOTE: Rows past real_sizes are masked out by the caller, so the state
-        # stops changing there and trailing checkpoints simply repeat the state
-        # of the last real token. Checkpoints of the positions dropped here are
-        # dead code the compiler eliminates.
-        if c_idx >= cfgs.chunk_size - cfgs.window_size:
-            state_list.append(state)
-
-    return jnp.stack(out_list, axis=0), jnp.stack(state_list, axis=0)
 
 
 class _RecurrentStep(NamedTuple):
@@ -557,10 +495,9 @@ def _run_multi_token_recurrent(
 ) -> jax.Array:
     """Runs multi-token recurrent steps per sequence across all value heads.
 
-    Uses the two-dot `recurrent_gdn_per_seq` update (`k @ S_updated`, rank-1
-    state update, then `q @ S`) one sequence at a time so peak live state stays
-    O(num_v_heads) instead of O(seq_tile_size * num_v_heads) while keeping
-    verify outputs numerically identical to `recurrent_gdn_per_seq`.
+    Uses a single fused `[k, q] @ S_updated` contraction plus a rank-1
+    `(q · k) * v_new` output correction per sequence and token step so peak
+    live state stays O(num_v_heads) instead of O(seq_tile_size * num_v_heads).
 
     Args:
         steps: Precomputed per-token recurrent inputs.
@@ -586,27 +523,38 @@ def _run_multi_token_recurrent(
         seq_out_list: list[jax.Array] = []
         for c_idx, step in enumerate(steps):
             state_updated = state_s * step.gating[s]
-            k_curr = jnp.repeat(step.k[s], cfg.v_per_kq_head, axis=0)
-            v_updated = jax.lax.dot_general(
-                k_curr,
+            kq_curr = jnp.repeat(
+                jnp.concat([step.k[s], step.q[s]], axis=1),
+                cfg.v_per_kq_head,
+                axis=0,
+            )
+            kq_proj = jax.lax.dot_general(
+                kq_curr,
                 state_updated,
                 dimension_numbers=seq_dot_dims,
                 preferred_element_type=jnp.float32,
             ).astype(cfg.dtypes.compute)
+            v_updated = kq_proj[:, :1, :]
+            out_decayed = kq_proj[:, 1:, :]
             v_new = step.beta[s] * (step.v[s] - v_updated)
+            qk_dot = jnp.repeat(
+                jnp.sum(
+                    step.q[s].astype(jnp.float32) * step.k[s].astype(jnp.float32),
+                    axis=-1,
+                    keepdims=True,
+                ),
+                cfg.v_per_kq_head,
+                axis=0,
+            )
+            out_s = (
+                out_decayed.astype(jnp.float32) + qk_dot * v_new.astype(jnp.float32)
+            ).astype(cfg.dtypes.compute)
             k_curr_t = jnp.repeat(
                 fused_transpose_broadcast(step.k[s : s + 1], src_dim=3, dst_dim=2)[0],
                 cfg.v_per_kq_head,
                 axis=0,
             )
             state_s = state_updated + k_curr_t * v_new
-            q_curr = jnp.repeat(step.q[s], cfg.v_per_kq_head, axis=0)
-            out_s = jax.lax.dot_general(
-                q_curr,
-                state_s,
-                dimension_numbers=seq_dot_dims,
-                preferred_element_type=jnp.float32,
-            ).astype(cfg.dtypes.compute)
             seq_out_list.append(out_s[:, 0, :])
             if c_idx >= ckpt_base:
                 w_idx = c_idx - ckpt_base
