@@ -548,3 +548,17 @@ def test_assign_op_signature_resolves():
 
     hints = typing.get_type_hints(rx._assign_jax)
     assert hints["ep"] is int and hints["slots"] is int
+
+
+def test_kernel_maps_large_batches_to_native_copies():
+    jnp = pytest.importorskip("jax.numpy")
+    from vllm_torchtpu.kernels.moe_replica_assign import replica_assign
+
+    plan = rx.compute_placement(128, 8, 2, list(range(0, 48, 2)))
+    tokens = rx.MAX_ROUTES // 4 + 1
+    rng = np.random.default_rng(1)
+    ids = rng.integers(-1, 128, size=(tokens, 4)).astype(np.int32)
+    want = [plan.native_physical(e) if e >= 0 else -1 for e in ids.reshape(-1)]
+    table = jnp.asarray(rx.copies_table(plan).numpy())
+    old = replica_assign(jnp.asarray(ids), table, ep=8, slots=plan.slots_total)
+    assert np.asarray(old).reshape(-1).tolist() == want

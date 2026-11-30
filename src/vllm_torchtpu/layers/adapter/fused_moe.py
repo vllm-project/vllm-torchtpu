@@ -159,6 +159,7 @@ def _build_fused_moe_custom_op(
     use_ep: bool,
     skip_padded_tokens: bool,
     rhs_quant_dtype=None,
+    native_experts: int | None = None,
 ):
     kernel_instance_id = _allocate_kernel_instance_id()
     op_name = f"pallas::fused_moe_kernel_{kernel_instance_id}"
@@ -183,6 +184,7 @@ def _build_fused_moe_custom_op(
         onehot_moe_permute_threshold=resolve_onehot_permute_threshold(),
         rhs_quant_dtype=rhs_quant_dtype,
         skip_padded_tokens=skip_padded_tokens,
+        native_experts=native_experts,
     )
 
     fused_moe_kernel_impl = pallas.jax_op(op_name, wrapped_fn)
@@ -194,7 +196,14 @@ def _build_fused_moe_custom_op(
 
     fused_moe_kernel_impl.register_fake(_fake_fused_moe)
 
-    cache_key = (topk, activation, use_ep, rhs_quant_dtype, skip_padded_tokens)
+    cache_key = (
+        topk,
+        activation,
+        use_ep,
+        rhs_quant_dtype,
+        skip_padded_tokens,
+        native_experts,
+    )
     _fused_moe_kernel_cache[cache_key] = fused_moe_kernel_impl
     return fused_moe_kernel_impl
 
@@ -206,10 +215,18 @@ def _get_fused_moe_custom_op(
     use_ep: bool,
     rhs_quant_dtype=None,
     skip_padded_tokens: bool | None = None,
+    native_experts: int | None = None,
 ):
     if skip_padded_tokens is None:
         skip_padded_tokens = envs.TPU_MOE_SKIP_PADDED_TOKENS
-    cache_key = (topk, activation, use_ep, rhs_quant_dtype, skip_padded_tokens)
+    cache_key = (
+        topk,
+        activation,
+        use_ep,
+        rhs_quant_dtype,
+        skip_padded_tokens,
+        native_experts,
+    )
     kernel = _fused_moe_kernel_cache.get(cache_key)
     if kernel is not None:
         return kernel
@@ -219,6 +236,7 @@ def _get_fused_moe_custom_op(
         use_ep=use_ep,
         rhs_quant_dtype=rhs_quant_dtype,
         skip_padded_tokens=skip_padded_tokens,
+        native_experts=native_experts,
     )
 
 
@@ -229,6 +247,7 @@ def prebuild_fused_moe_kernel(
     use_ep: bool,
     rhs_quant_dtype=None,
     skip_padded_tokens: bool | None = None,
+    native_experts: int | None = None,
 ) -> None:
     """Prebuild and cache fused MoE custom op outside compile-time tracing."""
     _get_fused_moe_custom_op(
@@ -237,6 +256,7 @@ def prebuild_fused_moe_kernel(
         use_ep=use_ep,
         rhs_quant_dtype=rhs_quant_dtype,
         skip_padded_tokens=skip_padded_tokens,
+        native_experts=native_experts,
     )
 
 
@@ -255,6 +275,7 @@ def fused_moe_gmm(
     activation: str,
     rhs_quant_dtype=None,
     skip_padded_tokens: bool | None = None,
+    native_experts: int | None = None,
 ) -> torch.Tensor:
     """Fused MoE forward pass with precomputed routing.
 
@@ -275,6 +296,7 @@ def fused_moe_gmm(
         use_ep=use_ep,
         rhs_quant_dtype=rhs_quant_dtype,
         skip_padded_tokens=skip_padded_tokens,
+        native_experts=native_experts,
     )
     if experts_start is None:
         # The compiled program for use_ep=False never reads this operand
@@ -309,10 +331,19 @@ def _get_fused_moe_shared_custom_op(
     rhs_quant_dtype=None,
     skip_padded_tokens: bool | None = None,
     tp_dense: bool = False,
+    native_experts: int | None = None,
 ):
     if skip_padded_tokens is None:
         skip_padded_tokens = envs.TPU_MOE_SKIP_PADDED_TOKENS
-    cache_key = (topk, activation, use_ep, rhs_quant_dtype, skip_padded_tokens, tp_dense)
+    cache_key = (
+        topk,
+        activation,
+        use_ep,
+        rhs_quant_dtype,
+        skip_padded_tokens,
+        tp_dense,
+        native_experts,
+    )
     op = _fused_moe_shared_kernel_cache.get(cache_key)
     if op is not None:
         return op
@@ -326,6 +357,7 @@ def _get_fused_moe_shared_custom_op(
         onehot_moe_permute_threshold=resolve_onehot_permute_threshold(),
         rhs_quant_dtype=rhs_quant_dtype,
         skip_padded_tokens=skip_padded_tokens,
+        native_experts=native_experts,
     )
     op = pallas.jax_op(f"pallas::fused_moe_shared_kernel_{kernel_instance_id}", wrapped_fn)
 
@@ -355,6 +387,7 @@ def _fused_moe_plain_func(
     onehot_moe_permute_threshold: int = 0,
     rhs_quant_dtype: jnp.dtype | None = None,
     skip_padded_tokens: bool = False,
+    native_experts: int | None = None,
 ) -> jax.Array:
     """`fused_moe_func` without its shared-expert operands: the op's schema
     comes from this signature, and unbound Tensor keywords (shared_act, ...)
@@ -377,6 +410,7 @@ def _fused_moe_plain_func(
         onehot_moe_permute_threshold=onehot_moe_permute_threshold,
         rhs_quant_dtype=rhs_quant_dtype,
         skip_padded_tokens=skip_padded_tokens,
+        native_experts=native_experts,
     )
 
 
@@ -399,6 +433,7 @@ def _fused_moe_shared_func(
     onehot_moe_permute_threshold: int = 0,
     rhs_quant_dtype: jnp.dtype | None = None,
     skip_padded_tokens: bool = False,
+    native_experts: int | None = None,
 ) -> jax.Array:
     """The shared-in-combine op's function (annotated: jax_op builds the op
     schema from these annotations)."""
@@ -423,6 +458,7 @@ def _fused_moe_shared_func(
         shared_act=shared_act,
         shared_w=shared_w,
         shared_scale=shared_scale,
+        native_experts=native_experts,
     )
 
 
@@ -447,6 +483,7 @@ def _fused_moe_shared_tp_dense_func(
     onehot_moe_permute_threshold: int = 0,
     rhs_quant_dtype: jnp.dtype | None = None,
     skip_padded_tokens: bool = False,
+    native_experts: int | None = None,
 ) -> jax.Array:
     """`_fused_moe_shared_func` for a layer that also holds the TP-dense
     decode copy (TPU_MOE_TP_DENSE_FP4_MAX_TOKENS). The copy is taken and not
@@ -475,6 +512,7 @@ def _fused_moe_shared_tp_dense_func(
         onehot_moe_permute_threshold=onehot_moe_permute_threshold,
         rhs_quant_dtype=rhs_quant_dtype,
         skip_padded_tokens=skip_padded_tokens,
+        native_experts=native_experts,
     )
 
 
@@ -500,6 +538,7 @@ def fused_moe_gmm_shared(
     rhs_quant_dtype=None,
     skip_padded_tokens: bool | None = None,
     tp_dense: tuple[torch.Tensor, torch.Tensor] | None = None,
+    native_experts: int | None = None,
 ) -> torch.Tensor:
     """``fused_moe_gmm`` (no biases) plus the shared expert's down projection
     ``bf16(shared_act @ bf16(shared_w)) * shared_scale``, added with the
@@ -515,6 +554,7 @@ def fused_moe_gmm_shared(
         rhs_quant_dtype=rhs_quant_dtype,
         skip_padded_tokens=skip_padded_tokens,
         tp_dense=tp_dense is not None,
+        native_experts=native_experts,
     )
     if experts_start is None:
         experts_start = torch.zeros((), dtype=torch.int32, device=hidden_states.device)

@@ -45,9 +45,8 @@ so a rank's time follows the number of distinct experts it computes, and the
 all-reduce after the layer waits for the busiest rank. For batches of at most
 ``MAX_ROUTES`` routes, ``kernels/moe_replica_assign.py`` sends every touched
 expert *whole* to one copy (single-copy experts first, then each replicated
-one to its least-loaded copy), so no expert's weights are read twice. Larger
-batches (prefill) use the native copies and compute exactly as without
-replicas.
+one to its least-loaded copy), so no expert's weights are read twice. Larger batches (prefill) use the native
+copies, computed arithmetically, and compute exactly as without replicas.
 
 The placement (which experts are replicated, which rank holds each copy) is
 identical on all ranks and reaches the compiled graph only as buffers, so a
@@ -67,6 +66,7 @@ import jax
 import torch
 
 from vllm_torchtpu import envs
+from vllm_torchtpu.kernels import moe_replica_assign as _assign_kernels
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
@@ -74,8 +74,9 @@ logger = init_logger(__name__)
 # Fixed at import, like the other MoE selectors: they decide the traced graph.
 SLOTS_PER_RANK: int = int(envs.VLLM_TPU_MOE_REDUNDANT_EXPERTS)
 ENABLED: bool = SLOTS_PER_RANK > 0
-# Batches above this many routes (T * top_k) use the native copies.
-MAX_ROUTES: int = 2048
+# Batches above this many routes (T * top_k) use the native copies; the
+# grouped-matmul combine relies on the same cap (fused_moe_func native_experts).
+MAX_ROUTES: int = _assign_kernels.MAX_ROUTES
 # Rounds of load-lowering moves after the greedy copy assignment.
 REFINE: int = int(envs.TPU_MOE_REPLICA_ASSIGN_REFINE) if ENABLED else 0
 # Leaner assignment kernel on a load-time flat table (same assignment).
@@ -645,6 +646,12 @@ def num_physical(layer: Any) -> int | None:
     return getattr(layer, "_rx_num_physical", None)
 
 
+def native_experts(layer: Any) -> int | None:
+    """Local experts before the layer's replica slots, or None without a placement."""
+    plan: LayerPlacement | None = getattr(layer, "_rx_plan", None)
+    return None if plan is None else plan.local_native
+
+
 def copies_table(plan: LayerPlacement) -> torch.Tensor:
     """``[E, 1 + max copies]`` physical slot ids per logical expert.
 
@@ -680,6 +687,8 @@ def to_physical(
         # Zero-weight rows are skipped by the grouped matmul; they must not
         # count as load (and stay skipped: -1 is outside every rank's range).
         ids = torch.where(topk_weights != 0, topk_ids, torch.full_like(topk_ids, -1))
+    # Every bucket calls the same op with the same buffers (one traced graph
+    # serves all buckets); above MAX_ROUTES the op returns native copies.
     if FAST and ids.device.type == "tpu":
         return _get_assign_fast_op()(
             ids.to(torch.int32), layer._rx_copies_flat, plan.num_logical, plan.ep
