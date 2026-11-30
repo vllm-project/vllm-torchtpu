@@ -456,9 +456,8 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
         hf_config = getattr(
             getattr(vllm_config, "model_config", None), "hf_config", None
         )
-        self.topk_op = self._build_streamidx_op(
-            glm52_prefill=getattr(hf_config, "model_type", None) == "glm_moe_dsa"
-        )
+        is_glm = getattr(hf_config, "model_type", None) == "glm_moe_dsa"
+        self.topk_op = self._build_streamidx_op(glm52_prefill=is_glm)
 
         parallel_config = getattr(vllm_config, "parallel_config", None)
         max_model_len = getattr(
@@ -476,7 +475,9 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
             assert parallel_config is not None
             self.interleave_size = parallel_config.cp_kv_cache_interleave_size
             self.topk_op_dcp = self._build_streamidx_dcp_op(
-                dcp_size, self.interleave_size
+                dcp_size,
+                self.interleave_size,
+                glm_dcp_block_selector=(is_glm and envs.TPU_GLM_DCP_BLOCK_TOPK),
             )
         if self.pcp_kv_gather:
             self.topk_op_pcp_prefill = self._build_pcp_prefill_topk_op(
@@ -587,7 +588,13 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
         self._streamidx_op = op
         return op
 
-    def _build_streamidx_dcp_op(self, dcp_size: int, interleave_size: int):
+    def _build_streamidx_dcp_op(
+        self,
+        dcp_size: int,
+        interleave_size: int,
+        *,
+        glm_dcp_block_selector: bool = False,
+    ):
         """The DCP twin of `_build_streamidx_op`.
 
         DCP shards the KV cache and leaves the *queries*
@@ -663,6 +670,7 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 num_queries_per_block=queries_per_block,
                 kv_layout=kv_layout,
                 chunk_tokens=chunk_tokens,
+                glm_dcp_block_selector=glm_dcp_block_selector,
                 local_window=(
                     envs.TPU_DCP_INDEXER_LOCAL_WINDOW if q.shape[0] <= 128 else 0
                 ),
