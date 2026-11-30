@@ -510,7 +510,7 @@ def _pick_routes_by_sorted_lanes(scores_vmem, probabilities, selected_expert_cou
 PICK_TIE_PART_ORDER = (0, 3, 6, 1, 4, 2, 5)
 
 
-def _pick_routes_by_lane_order(scores_vmem, probabilities, selected_expert_count, after_selection):
+def _pick_routes_by_lane_order(scores_vmem, probabilities, selected_expert_count, after_selection, picked=None):
     """``_pick_routes_by_lane``'s picks from each lane's seven scores ordered once.
 
     Every lane ranks its seven parts once (higher score first, ties in
@@ -520,7 +520,8 @@ def _pick_routes_by_lane_order(scores_vmem, probabilities, selected_expert_count
     tree's values exactly and feed the same 128-lane argmax; the winning lane
     drops its part by a 3-bit shift. No pick recomputes a lane's maximum, masks
     a score or stores one, as the row-major picks do for all seven parts of
-    every lane.
+    every lane. ``picked`` (a list): receives the seven parts' masks of the
+    picked experts.
     """
     part_count = len(PICK_TIE_PART_ORDER)
     scores = [scores_vmem[:, pl.ds(part * 128, 128)] for part in range(part_count)]
@@ -566,6 +567,12 @@ def _pick_routes_by_lane_order(scores_vmem, probabilities, selected_expert_count
             group_lanes, group_probabilities = [], []
             part_codes = jnp.zeros(lane.shape, jnp.float32)
         after_selection(selection)
+    if picked is not None:
+        # After c picks a lane's order lies in [7, 8) << 3 (7 - c), so its part of rank r was picked iff r < c.
+        rank_of = dict(zip(PICK_TIE_PART_ORDER, ranks, strict=True))
+        picked.extend(
+            order < jnp.left_shift(jnp.int32(7), 3 * (part_count - rank_of[part])) for part in range(part_count)
+        )
     return routes
 
 
@@ -653,9 +660,10 @@ def _route_hidden_states(
     probability_totals = jnp.zeros((batch_size,), jnp.float32)
     route_slots = jnp.arange(selected_expert_count)[None, :]
     final_parts = [] if replicas else None
+    lane_order_masks = [] if replicas else None
     if lane_order_picks:
         lane_routes = _pick_routes_by_lane_order(
-            routing_scores_vmem, uncorrected_probabilities, selected_expert_count, after_selection
+            routing_scores_vmem, uncorrected_probabilities, selected_expert_count, after_selection, lane_order_masks
         )
     elif lane_picks:
         lane_routes = _pick_routes_by_lane(
@@ -746,7 +754,9 @@ def _route_hidden_states(
         return routes
     picked = []  # the picks are the -inf scores
     for k in range(7):
-        if final_parts:
+        if lane_order_masks:
+            picked.append(lane_order_masks[k])
+        elif final_parts:
             picked.append(final_parts[k] == -jnp.inf)
         elif lane_routes is not None:  # these picks leave the scores as they were: match the winners
             picked.append(functools.reduce(jnp.logical_or, [winners[:, None] == lane + k * 128 for winners, _ in lane_routes]))

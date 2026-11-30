@@ -46,7 +46,8 @@ def _argmax_tree_picks(scores, probabilities):
 def _scores(data, rows):
     """Corrected router scores: random, coarsely rounded (ties within and
     across lanes), forced (+1e4 on 16 experts, as the bench replay), a lane
-    holding a row's top-7 tied, and signed zeros."""
+    holding a row's top-7 tied, signed zeros, and a lane whose parts 1-6 win
+    while its part 0 is left last."""
     rng = np.random.default_rng(len(data))
     probabilities = 1 / (1 + np.exp(-3 * rng.standard_normal((rows, 896))))
     scores = probabilities + 0.05 * rng.standard_normal((1, 896))
@@ -66,6 +67,10 @@ def _scores(data, rows):
     if data == "zeros":
         scores[:] = 0.0
         scores[:, ::3] = -0.0
+    if data == "six_won":
+        for row, row_scores in enumerate(scores):
+            row_scores[row % 128 + 128 :: 128] = 50.0
+            row_scores[row % 128] = -50.0
     return scores.astype(np.float32), probabilities.astype(np.float32)
 
 
@@ -97,6 +102,7 @@ def _picks(picker, scores, probabilities):
     [
         decode_megakernel._pick_routes_by_sorted_lanes,
         decode_megakernel._pick_routes_by_lane,
+        decode_megakernel._pick_routes_by_lane_order,
     ],
 )
 def test_route_picks_match_the_argmax_tree(picker, data):
@@ -106,3 +112,30 @@ def test_route_picks_match_the_argmax_tree(picker, data):
     ids, picked = map(np.asarray, _picks(picker, scores, probabilities))
     np.testing.assert_array_equal(ids, want_ids)
     assert np.array_equal(picked.view(np.uint32), want_probabilities.view(np.uint32))
+
+
+@pytest.mark.parametrize(
+    "data", ["random", "ties", "forced", "lane_ties", "zeros", "six_won"]
+)
+def test_lane_order_masks_mark_exactly_the_picked_experts(data):
+    scores, probabilities = _scores(data, rows=24)
+    want_ids, _ = _argmax_tree_picks(scores, probabilities)
+    rows = len(scores)
+
+    def kernel(scores_ref, probabilities_ref, masks_ref, workspace):
+        workspace[:, :896] = scores_ref[...]
+        masks = []
+        decode_megakernel._pick_routes_by_lane_order(
+            workspace, probabilities_ref[...], TOP_K, lambda selection: None, masks
+        )
+        masks_ref[...] = jnp.concatenate(masks, axis=1).astype(jnp.int32)
+
+    masks = pl.pallas_call(
+        kernel,
+        out_shape=jax.ShapeDtypeStruct((rows, 896), jnp.int32),
+        scratch_shapes=[pltpu.VMEM((rows, 1024), jnp.float32)],
+        interpret=True,
+    )(scores, probabilities)
+    want = np.zeros((rows, 896), bool)
+    np.put_along_axis(want, want_ids, True, axis=1)
+    np.testing.assert_array_equal(np.asarray(masks) != 0, want)
