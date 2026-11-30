@@ -10,11 +10,10 @@ import jax.numpy as jnp
 import torch
 from jax.experimental import xla_metadata
 
-from vllm_torchtpu.kernels.deepseek_v41 import (
-    indexer,
-)
+from vllm_torchtpu.kernels.deepseek_v41 import indexer
 from vllm_torchtpu.kernels.deepseek_v41.index_selection import (
     block_topk,
+    grouped_decode,
     publication,
     streaming_topk,
 )
@@ -137,6 +136,16 @@ def paged_fp8_indexer(
             score_width,
         )
         return selected, candidates
+    plan = None
+    if stage_cache and query_start_loc is not None and unordered and not sparse_logits:
+        plans = stage_cache.get("indexer_group_plans")
+        if (
+            plans is not None
+            and topk == 512
+            and score_width == (1 << 20 if candidate_write else 1 << 19)
+            and (not candidate_write or (block_size, candidates.shape[1]) == (8, 2048))
+        ):
+            plan = plans[int(candidate_write)]
     if query_start_loc is None:
         # Padding requests (-1) trail the batch and count as the last request.
         last = page_table.shape[0] - 1
@@ -144,7 +153,7 @@ def paged_fp8_indexer(
         bounds = torch.arange(last + 2, device=requests.device, dtype=owners.dtype)
         query_start_loc = (owners[:, None] < bounds).sum(0)
     assert _select_op is not None
-    return _select_op(
+    selected, published = _select_op(
         q,
         cache.banks,
         page_table.int(),
@@ -161,7 +170,9 @@ def paged_fp8_indexer(
         sparse_logits,
         unordered,
         score_width,
+        plan,
     )
+    return selected, published if candidate_write or plan is None else candidates
 
 
 def initialize_fp8_indexer() -> None:
@@ -197,6 +208,7 @@ def initialize_fp8_indexer() -> None:
         sparse_logits,
         unordered,
         score_width,
+        group_plan=None,
     ):
         return (
             page_table.new_empty((q.shape[0], min(topk, score_width))),
@@ -229,24 +241,22 @@ def initialize_fp8_indexer() -> None:
         return q.new_empty((q.shape[0], min(topk, context_width)), dtype=torch.int32)
 
     _query_op = _register(
-        "pallas::dsv41_packed_fp8_quantize_query", _quantize_query, fake_query, 4, 0
+        "pallas::dsv41_packed_fp8_quantize_query", _quantize_query, fake_query
     )
     _write_op = _register(
-        "pallas::dsv41_packed_fp8_write", _write, fake_write, 4, 1, (0,)
+        "pallas::dsv41_packed_fp8_write", _write, fake_write, donate=(0,)
     )
-    _read_op = _register("pallas::dsv41_packed_fp8_read", _read, fake_read, 2, 1)
+    _read_op = _register("pallas::dsv41_packed_fp8_read", _read, fake_read)
     _select_op = _register(
-        "pallas::dsv41_packed_fp8_select", select_fp8_indexer_jax, fake_select, 9, 7
+        "pallas::dsv41_packed_fp8_select", select_fp8_indexer_jax, fake_select
     )
     _prepare_op = _register(
-        "pallas::dsv41_packed_fp8_prepare_candidates", _prepare, fake_prepare, 4, 3
+        "pallas::dsv41_packed_fp8_prepare_candidates", _prepare, fake_prepare
     )
     _prepared_select_op = _register(
         "pallas::dsv41_packed_fp8_select_prepared",
         _select_from_prepared_candidates,
         fake_prepared,
-        4,
-        4,
     )
 
 
@@ -408,7 +418,7 @@ def _score_and_select_candidates(
                 scheduling_group_id=group,
             )
 
-        selected = indexer.pipeline_score_topk_unrolled(
+        selected = indexer.pipeline_score_topk(
             num_queries // query_chunk_size,
             lambda tile: tile * query_chunk_size,
             score,
@@ -417,6 +427,7 @@ def _score_and_select_candidates(
                 dst, src, tile * query_chunk_size, axis=0
             ),
             jnp.full((num_queries, k), -1, jnp.int32),
+            bounded=False,
         )
     else:
         scores = score(jnp.int32(0), None)
@@ -452,6 +463,7 @@ def _select_fp8_indexer_jax(
     unordered: bool,
     score_width: int,
     *,
+    group_plan: jax.Array | None = None,
     prefill_chunk_rows: int | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     layout = PackedFP8Layout(*layout_args)
@@ -525,17 +537,13 @@ def _select_fp8_indexer_jax(
     query_tile = PACKED_FP8_MQA_CONFIG.query_tile
     capacity = (width + key_tile - 1) // key_tile * key_tile
     pages = page_table[:, : (width + layout.page_size - 1) // layout.page_size]
-    pages = jnp.pad(
-        pages,
-        ((0, 0), (0, capacity // layout.page_size - pages.shape[1])),
-        constant_values=-1,
-    )
 
     rows = prefill_chunk_rows or min(
         max(tokens, query_tile),
         max(query_tile, _INDEX_UNTILED_SCORE_ELEMENTS // capacity),
     )
-    stream_select = (
+    grouped = group_plan is not None
+    stream_select = grouped or (
         unordered
         and not sparse_logits
         and streaming_topk.is_supported(
@@ -549,7 +557,7 @@ def _select_fp8_indexer_jax(
     serial_padding = -tokens % rows
     # The bounded publisher pipeline can use its own row stride even when
     # the serial path would need padding.
-    use_pipeline = (
+    use_pipeline = grouped or (
         stream_select
         and chunk_rows <= rows
         and tokens % chunk_rows == 0
@@ -559,23 +567,23 @@ def _select_fp8_indexer_jax(
     # Callers group each request's queries contiguously in ascending request
     # order; padding requests (-1) trail them. Clamping padding to the last
     # request keeps that order, which the pipelined path relies on.
-    safe_requests = jnp.where(
-        requests >= 0,
-        jnp.minimum(requests, page_table.shape[0] - 1),
-        page_table.shape[0] - 1,
-    )
     valid_requests = (requests >= 0) & (requests < page_table.shape[0])
+    safe_requests = jnp.where(valid_requests, requests, page_table.shape[0] - 1)
+    if grouped:
+        valid_requests &= jnp.arange(tokens) < query_start_loc[-1]
     lengths = jnp.where(valid_requests, jnp.clip(lengths, 0, width), 0)
     inputs = (q, weights, lengths, candidates, safe_requests)
-    inputs = tuple(
-        jnp.pad(x, ((0, padded - tokens),) + ((0, 0),) * (x.ndim - 1)) for x in inputs
-    )
     if query_start_loc.shape != (page_table.shape[0] + 1,):
         raise ValueError("query_start_loc needs one entry per page-table row, plus one")
-    # Trailing padding rows belong to the last request, as in safe_requests.
     query_offsets = jnp.minimum(query_start_loc.astype(jnp.int32), tokens)
-    query_offsets = query_offsets.at[-1].set(tokens)
+    if not grouped:
+        # Trailing padding rows belong to the last request, as in safe_requests.
+        query_offsets = query_offsets.at[-1].set(tokens)
     if padded > tokens:
+        inputs = tuple(
+            jnp.pad(x, ((0, padded - tokens),) + ((0, 0),) * (x.ndim - 1))
+            for x in inputs
+        )
         # Tile padding rows own request 0, after its rows once sorted.
         query_offsets = query_offsets.at[1:].add(padded - tokens)
     select_topk = functools.partial(
@@ -588,7 +596,9 @@ def _select_fp8_indexer_jax(
     )
     maxima_block = block_size if publish_rows else _BLOCK_TOPK_BLOCK
     selection_block = None
-    if use_pipeline and prefill_chunk_rows is None:
+    if grouped:
+        selection_block = 16 if width == 1 << 20 else maxima_block
+    elif use_pipeline and prefill_chunk_rows is None:
         # Fold pairs only if the native maxima do not fit SparseCore VMEM.
         sizes = (maxima_block, 2 * maxima_block) if publish_rows else (maxima_block,)
         selection_block = next(
@@ -606,9 +616,8 @@ def _select_fp8_indexer_jax(
             ),
             None,
         )
-    pool = banks[0] if len(banks) == 1 else banks
 
-    def score(start, rows, inputs, *, pipelined, group=None):
+    def score(start, rows, inputs, *, pipelined, group=None, **window):
         """Score `rows` queries from `start`; decode tiles share the inputs."""
         shared = pipelined and prefill_chunk_rows is None
         queries, row_weights, row_lengths = (
@@ -621,7 +630,7 @@ def _select_fp8_indexer_jax(
         scorer = fp8_paged_mqa_logits.__wrapped__ if pipelined else fp8_paged_mqa_logits
         scores = scorer(
             queries,
-            pool,
+            banks,
             row_weights.astype(jnp.float32),
             row_lengths,
             pages,
@@ -638,6 +647,7 @@ def _select_fp8_indexer_jax(
             # The scorer holds every score; reducing them there saves block
             # top-k a SparseCore pass over the whole visible row.
             block_maxima=maxima_block if selection_block is not None else 0,
+            **window,
         )
         if group is None:
             return scores
@@ -689,14 +699,13 @@ def _select_fp8_indexer_jax(
     if not use_pipeline:
         return select_serial()
 
-    def select(tile, scores, group):
-        row_lengths = jax.lax.dynamic_slice_in_dim(
-            inputs[2], tile * chunk_rows, chunk_rows
-        )
+    def select(scores, row_lengths, group=None, live_rows=None):
         block_scores = None
         if selection_block is not None:
             scores, maxima = scores
-            fused_publish = publish_rows and selection_block == maxima_block
+            fused_publish = publish_rows and (
+                grouped or selection_block == maxima_block
+            )
             selected = block_topk.block_topk(
                 scores,
                 row_lengths,
@@ -705,6 +714,8 @@ def _select_fp8_indexer_jax(
                 publish=candidates.shape[1] if fused_publish else 0,
                 maxima=maxima,
                 maxima_block=maxima_block,
+                publish_maxima=grouped and publish_rows,
+                live_rows=live_rows,
                 scheduling_group_id=group,
             )
             if fused_publish:
@@ -735,31 +746,31 @@ def _select_fp8_indexer_jax(
         )
         return jax.tree.map(update, output, selected)
 
-    # Grouped requests need neither sorting nor output reordering, so no
-    # runtime branch to the serial path: a branch costs an overlay load at its
-    # entry. Score tiles may split a request; the kernel resumes it mid-group.
-    output = jnp.full((tokens, topk), -1, jnp.int32)
-    if publish_rows:
-        output = (output, jnp.full(candidates.shape, -1, jnp.int32))
-    pipeline = (
-        indexer.pipeline_score_topk_bounded
-        if prefill_chunk_rows is not None or publish_rows
-        else indexer.pipeline_score_topk_unrolled
-    )
-    selected = pipeline(
-        padded // chunk_rows,
-        lambda tile: tile * chunk_rows,
-        lambda start, group: score(
-            start,
-            chunk_rows,
-            inputs,
-            pipelined=True,
-            group=group,
-        ),
-        select,
-        write,
-        output,
-    )
+    def score_tile(start, rows, group=None, **window):
+        return score(start, rows, inputs, pipelined=True, group=group, **window)
+
+    if group_plan is not None:
+        selected = grouped_decode.pipeline(
+            score_tile, select, inputs[2], group_plan, valid_requests
+        )
+    else:
+        # Fixed tiles may resume mid-request without sorting the batch.
+        output = jnp.full((tokens, topk), -1, jnp.int32)
+        if publish_rows:
+            output = (output, jnp.full(candidates.shape, -1, jnp.int32))
+        selected = indexer.pipeline_score_topk(
+            padded // chunk_rows,
+            lambda tile: tile * chunk_rows,
+            lambda start, group: score_tile(start, chunk_rows, group),
+            lambda tile, scores, group: select(
+                scores,
+                jax.lax.dynamic_slice_in_dim(inputs[2], tile * chunk_rows, chunk_rows),
+                group,
+            ),
+            write,
+            output,
+            bounded=prefill_chunk_rows is not None or publish_rows,
+        )
     published = candidates
     if publish_rows:
         selected, published = selected
@@ -789,6 +800,7 @@ def select_fp8_indexer_jax(
     sparse_logits: bool,
     unordered: bool,
     score_width: int,
+    group_plan: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     """Select exact FP8 scores with a bounded, overlapped prefill working set."""
     arguments = (
@@ -808,6 +820,8 @@ def select_fp8_indexer_jax(
         sparse_logits,
         unordered,
     )
+    if group_plan is not None:
+        return _select_fp8_indexer_jax(*arguments, score_width, group_plan=group_plan)
     layout = PackedFP8Layout(*layout_args)
     width = paged_mqa_key_tile(
         score_width, layout.page_size, PACKED_FP8_MQA_CONFIG.key_tile

@@ -64,7 +64,7 @@ class _DenseKernel:
         self.out = outputs[0]
         # Optional per-row maxima of each `block` keys, written beside scores.
         self.block, self.maxima_out = block, outputs[1] if block else None
-        self.offsets, self.lengths, query_start = smem
+        self.offsets, self.lengths, query_start, live_rows, self.group_breaks = smem
         self.config, self.layout, self.reuse_keys = config, layout, reuse_keys
         self.mxu_size, self.sublanes = info.mxu_column_size, info.num_sublanes
         self.q, weights, self.pool, self.table = inputs
@@ -81,7 +81,9 @@ class _DenseKernel:
         self.keys = pltpu.annotate(keys, no_store=True)
         self.tokens, self.heads, self.dim = self.q.shape
         self.begin = query_start[()]
-        self.end = self.begin + self.out.shape[0]
+        self.end = self.begin + (
+            self.out.shape[0] if live_rows is None else live_rows[()]
+        )
         self.q_tile, self.key_tile = config.query_tile, config.key_tile
         self.page_count = self.table.shape[-1]
         self.tile_pages = self.key_tile // layout.page_size
@@ -164,7 +166,9 @@ class _DenseKernel:
         pltpu.make_async_copy(src, src, self.read_sem.at[slot]).wait()
 
     def next_query(self, query):
-        return _next_query_tile(query, self.offsets, self.q_tile, self.end)
+        return _next_query_tile(
+            query, self.offsets, self.q_tile, self.end, self.group_breaks
+        )
 
     def row_ids(self, query):
         last = self.tokens - 1
@@ -437,9 +441,14 @@ class _QueryBlock:
         return self.following, self.lookahead, self.farthest, tiles, step, base, ready
 
 
-def _kernel(static, offsets, lengths, query_start, inputs, *refs):
-    """Score query tiles against paged K; refs are the outputs, then scratch."""
-    _DenseKernel((offsets, lengths, query_start), inputs, refs, *static).run()
+def _kernel(static, emit_next_start, smem, inputs, *refs):
+    dense = _DenseKernel(smem, inputs, refs, *static)
+    if smem[3] is None:
+        dense.run()
+    else:
+        pl.when(dense.end > dense.begin)(dense.run)
+    if emit_next_start:
+        refs[-2][0] = dense.end
 
 
 @jax.jit(
@@ -450,6 +459,7 @@ def _kernel(static, offsets, lengths, query_start, inputs, *refs):
         "query_count",
         "reuse_keys",
         "block_maxima",
+        "emit_next_start",
     )
 )
 def fp8_paged_mqa_logits(
@@ -466,9 +476,12 @@ def fp8_paged_mqa_logits(
     cache_layout: PackedFP8Layout | None = None,
     query_start: jax.Array | int = 0,
     query_count: int | None = None,
+    live_rows: jax.Array | None = None,
+    group_breaks: jax.Array | None = None,
     reuse_keys: bool = False,
     block_maxima: int = 0,
-) -> jax.Array | tuple[jax.Array, jax.Array]:
+    emit_next_start: bool = False,
+) -> jax.Array | tuple[jax.Array, ...]:
     """Return FP32 scores for the query window; invalid scored positions are -inf.
 
     Args:
@@ -484,6 +497,9 @@ def fp8_paged_mqa_logits(
         cache_layout: Shared cache placement; None means tightly packed pages.
         query_start: First query to read from the full input arrays and offsets.
         query_count: Output rows; defaults to the full query batch.
+        live_rows: Runtime number of rows to score within query_count.
+        group_breaks: Packed row positions of original score-tile boundaries.
+        emit_next_start: Append the next slot's cursor as a score dependency.
         reuse_keys: Keep a single complete K tile resident across query groups
             belonging to the same request. Multi-tile outputs retain prefetching.
         block_maxima: Also return FP32 [query rows, cdiv(max_model_len, b)]
@@ -516,10 +532,15 @@ def fp8_paged_mqa_logits(
         raise ValueError(
             f"Block maxima need a power-of-two size dividing {PAGE_RECORDS}"
         )
+    if emit_next_start and (live_rows is None or not block):
+        raise ValueError("A score cursor requires live rows and block maxima")
     if tokens == 0 or width == 0:
         scores = jnp.empty((tokens, max_model_len), jnp.float32)
         if block:
             maxima = jnp.empty((tokens, pl.cdiv(max_model_len, block)), jnp.float32)
+            if emit_next_start:
+                assert live_rows is not None
+                return scores, maxima, jnp.asarray(query_start + live_rows, jnp.int32)
             return scores, maxima
         return scores
     info = cast(pltpu.TpuInfo, pltpu.get_tpu_info())
@@ -557,8 +578,13 @@ def fp8_paged_mqa_logits(
     hbm, vmem = (pl.BlockSpec(memory_space=s) for s in (pltpu.HBM, pltpu.VMEM))
     inputs = (q, weights * q_scale, banks, table)
     reuse_keys = reuse_keys and width == config.key_tile
-    kernel = partial(_kernel, (config, info, layout, reuse_keys, block))
+    start = jnp.asarray(query_start, jnp.int32)
+    smem = (query_start_loc, context_lens, start, live_rows, group_breaks)
+    kernel = partial(
+        _kernel, (config, info, layout, reuse_keys, block), emit_next_start
+    )
     out_shape = jax.ShapeDtypeStruct((tokens, width), jnp.float32)
+    out_specs = hbm
     if block:
         out_shape = (
             out_shape,
@@ -566,14 +592,18 @@ def fp8_paged_mqa_logits(
                 (tokens, width // key_tile * maxima_tile), jnp.float32
             ),
         )
+        out_specs = (hbm, hbm)
+        if emit_next_start:
+            out_shape += (jax.ShapeDtypeStruct((1,), jnp.int32),)
+            out_specs += (pl.BlockSpec(memory_space=pltpu.SMEM),)
     result = pl.pallas_call(
         kernel,
         out_shape=out_shape,
         grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=3,
+            num_scalar_prefetch=1,
             grid=(1,),
             in_specs=((hbm, vmem, tuple(hbm for _ in banks), hbm),),
-            out_specs=(hbm, hbm) if block else hbm,
+            out_specs=out_specs,
             scratch_shapes=(scratch,),
         ),
         compiler_params=pltpu.CompilerParams(
@@ -582,10 +612,11 @@ def fp8_paged_mqa_logits(
             disable_bounds_checks=True,
         ),
         name="fp8_paged_mqa_logits_dense",
-    )(query_start_loc, context_lens, jnp.asarray(query_start, jnp.int32), inputs)
-    if block:
-        scores, maxima = result
-        maxima = maxima.reshape(tokens, -1, maxima_tile)[..., : key_tile // block]
-        maxima = maxima.reshape(tokens, width // block)
-        return scores[:, :max_model_len], maxima[:, : pl.cdiv(max_model_len, block)]
-    return result[:, :max_model_len]
+    )(smem, inputs)
+    if not block:
+        return result[:, :max_model_len]
+    scores, maxima = result[:2]
+    maxima = maxima.reshape(tokens, -1, maxima_tile)[..., : key_tile // block]
+    maxima = maxima.reshape(tokens, width // block)
+    outputs = scores[:, :max_model_len], maxima[:, : pl.cdiv(max_model_len, block)]
+    return (*outputs, result[2][0]) if emit_next_start else outputs

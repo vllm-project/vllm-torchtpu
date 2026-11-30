@@ -3,7 +3,7 @@
 """Typed DSV41 serving policy at vLLM's out-of-tree configuration boundary."""
 
 import os
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, fields, replace
 from enum import StrEnum
 from typing import TYPE_CHECKING
 
@@ -34,16 +34,21 @@ class DeepseekV41Config:
     # name, a path or a gs:// URI (vllm_torchtpu/expert_placement.py). None
     # keeps the checkpoint's contiguous expert blocks.
     expert_layout: str | None = None
+    dynamic_indexer_groups: bool = False
 
     @classmethod
     def parse(cls, value: dict) -> "DeepseekV41Config":
-        unknown = value.keys() - {"execution", "moe", "expert_layout"}
+        unknown = value.keys() - {field.name for field in fields(cls)}
         if unknown:
             raise ValueError(f"Unknown deepseek_v41 config fields: {sorted(unknown)}")
         layout = value.get("expert_layout")
         if layout is not None and not isinstance(layout, str):
             raise TypeError("deepseek_v41.expert_layout must be a string or null")
+        dynamic_groups = value.get("dynamic_indexer_groups", False)
+        if not isinstance(dynamic_groups, bool):
+            raise TypeError("deepseek_v41.dynamic_indexer_groups must be a boolean")
         return cls(
+            dynamic_indexer_groups=dynamic_groups,
             execution=ExecutionMode(value.get("execution", "full")),
             moe=MoEBackend(value.get("moe", "gmm")),
             expert_layout=layout or None,
@@ -88,6 +93,8 @@ class DeepseekV41Config:
         if resolved["expert_layout"] is None:
             # Absent and null read the same; keep the published form minimal.
             del resolved["expert_layout"]
+        if not self.dynamic_indexer_groups:
+            del resolved["dynamic_indexer_groups"]
         config.additional_config["deepseek_v41"] = resolved
         logger.info("[DSV41] resolved serving policy: %s", resolved)
 

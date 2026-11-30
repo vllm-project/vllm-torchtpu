@@ -58,11 +58,13 @@ _active_stage_attn_cache: dict[Any, Any] | None = None
 
 
 @contextlib.contextmanager
-def stage_attention_cache_scope():
+def stage_attention_cache_scope(indexer_group_plans: torch.Tensor | None = None):
     """Share addressing and selected global KV payloads across stage layers."""
     global _active_stage_attn_cache
     prev = _active_stage_attn_cache
     _active_stage_attn_cache = {}
+    if indexer_group_plans is not None:
+        _active_stage_attn_cache["indexer_group_plans"] = indexer_group_plans
     try:
         with gathered_kv_cache_scope():
             yield

@@ -627,6 +627,7 @@ def test_forward_stage_decoder_and_encoder_paths(monkeypatch: pytest.MonkeyPatch
             return hidden, None, None, None, out_pre, None
 
     model = SimpleNamespace(
+        _indexer_scheduler=None,
         _ced_boundary=2,
         start_layer=0,
         end_layer=4,
@@ -744,6 +745,7 @@ def test_forward_stage_pipeline_parallel_and_aux_hidden_states(
             return hidden, None, None, None, pre, prev
 
     model = SimpleNamespace(
+        _indexer_scheduler=None,
         _ced_boundary=2,
         start_layer=0,
         end_layer=2,

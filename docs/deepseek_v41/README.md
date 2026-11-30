@@ -30,7 +30,26 @@ enum has no TPU fused-EP entry. Leave `--moe-backend=auto` for this model.
 | `deepseek_v41.execution` | `full`, `ced` | `full` |
 | `deepseek_v41.moe` | `gmm`, `fused_ep_w4a8` | `gmm` |
 | `deepseek_v41.expert_layout` | a shipped layout name, a path or a `gs://` URI | unset (the checkpoint's contiguous expert blocks) |
+| `deepseek_v41.dynamic_indexer_groups` | `true`, `false` | `false` |
 | `engram_config.cpu_offload` | `false`, `true` | `false` (legacy TPU default) |
+
+On v7x with TP=1 and a 1M context limit, dynamic grouping uses an FP8 indexer
+for the 512K compressed and 1M candidate-publishing score widths. Each group
+can hold all rows in the runner's current query bucket. The group count allows
+a chunk-sized split with spare rows at whole-request boundaries.
+Grouped decode uses chunk-aligned buckets and request counts whose maximum
+query rows also align to the chunk. Each bucket reuses its graph when the
+group boundaries change. The first step targets one chunk's worth of requests
+per group. The host computes both plans during the forward pass for use on
+the next step. Both layers keep request order and split by request count.
+They evaluate tuned cuts and larger first groups with a balanced tail using
+the same two-stage score/select model. L14 counts compressed KV keys and L20 counts full KV
+keys. Both use the busiest SparseCore lane and one v7x timing coefficient
+per 32-row select wave. Layers that consume published candidates use the
+prepared sparse indexer. Short batches can be slower than the default static
+path. For 48-request batches at the 512K score width, the static path uses
+different score tile boundaries and an unordered selector. Enabling dynamic
+grouping can change which tokens are selected near the top-512 cutoff.
 
 `fused_ep_w4a8` explicitly selects FP4 weights with FP8 activations; selecting
 it is a numeric choice, not a layout optimization. It requires EP and supported

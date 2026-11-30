@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Upstream V4.1 model assembly with TPU device operations."""
 
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from functools import cached_property, partial
 from itertools import islice
@@ -24,7 +25,7 @@ from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v41.deepseek_v41_mhc_op im
 )
 from vllm_torchtpu.layers.adapter.quantization.deepseek_v41 import DeepseekV41MoE
 from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.utils import synchronize_tensors
+from vllm_torchtpu.utils import get_device_name, synchronize_tensors
 
 from ..common.mhc import (
     collapse,
@@ -68,6 +69,7 @@ logger = init_logger(__name__)
 
 if TYPE_CHECKING:
     from ..common.host_transfer import EngramHashDownload, PreparedEngramUpload
+    from .indexer_scheduler import IndexerScheduler
 
 
 @dataclass
@@ -99,6 +101,10 @@ def _ced_config(
     assert hf_config is not None
     ced_boundary = hf_config.num_hidden_layers // 2
     return ced_enabled, ced_boundary
+
+
+def _first_attention_metadata(metadata):
+    return next(iter(metadata.values()), None) if isinstance(metadata, dict) else None
 
 
 def _with_window_starts(context, first, positions, reuse=None):
@@ -408,6 +414,8 @@ class _StepHashes:
 
 
 class DeepseekV41Model(upstream.DeepseekV4Model):
+    _indexer_scheduler: "IndexerScheduler | None" = None
+
     # Encoder layer whose host Engram staging overlaps the encoder head on
     # device; derived from host placement. None runs one encoder graph.
     _engram_split_layer: int | None = None
@@ -740,25 +748,39 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
         inputs_embeds=None,
         lookback_token_ids=None,
     ):
-        if not self._raw_dma_enabled:
-            return self._forward_impl(
+        scope = nullcontext()
+        if self._indexer_scheduler is not None:
+            context = upstream.get_forward_context()
+            first = _first_attention_metadata(context.attn_metadata)
+            plans = self._indexer_scheduler.advance(
+                getattr(first, "seq_lens_cpu", None),
+                getattr(first, "query_start_loc_cpu", None),
+                positions.shape[0],
+                positions.device,
+            )
+            scope = override_forward_context(
+                replace(
+                    context,
+                    additional_kwargs={
+                        **context.additional_kwargs,
+                        "indexer_group_plans": plans,
+                    },
+                )
+            )
+        if self._raw_dma_enabled:
+            self._current_host_inputs = None
+            self._prefetched_uploads = None
+        with scope:
+            output = self._forward_impl(
                 input_ids,
                 positions,
                 intermediate_tensors,
                 inputs_embeds,
                 lookback_token_ids,
             )
-        self._current_host_inputs = None
-        self._prefetched_uploads = None
-        output = self._forward_impl(
-            input_ids,
-            positions,
-            intermediate_tensors,
-            inputs_embeds,
-            lookback_token_ids,
-        )
-        self._record_engram_consumers(self.start_layer, self.end_layer, output)
-        self._prefetch_next_prompt()
+        if self._raw_dma_enabled:
+            self._record_engram_consumers(self.start_layer, self.end_layer, output)
+            self._prefetch_next_prompt()
         return output
 
     def _record_engram_consumers(self, start: int, end: int, output) -> None:
@@ -842,9 +864,7 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
         if self._ced_enabled or getattr(self, "_prefix_replay", False):
             context = upstream.get_forward_context()
             metadata = context.attn_metadata
-            first = (
-                next(iter(metadata.values())) if isinstance(metadata, dict) else None
-            )
+            first = _first_attention_metadata(metadata)
             # Upload window bounds before Engram's blocking hash D2H.
             encoder_context = _with_window_starts(
                 context,
@@ -1047,6 +1067,14 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
                 "token_padding_mask": decoder_padding,
             },
         )
+        if self._indexer_scheduler is not None and plan is not None:
+            decoder_context.additional_kwargs["indexer_group_plans"] = (
+                self._indexer_scheduler.replay(
+                    plan.query_start_loc,
+                    decoder_positions.shape[0],
+                    decoder_positions.device,
+                )
+            )
         with override_forward_context(decoder_context):
             output = self.decoder_stage(
                 decoder_ids,
@@ -1289,7 +1317,12 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
             if stage_sp:
                 aux_hidden = upstream.sp_all_gather(aux_hidden)[:full_num_tokens]
             aux_hidden_by_layer[start_layer] = aux_hidden
-        with stage_attention_cache_scope():
+        group_plans = (
+            upstream.get_forward_context().additional_kwargs.get("indexer_group_plans")
+            if self._indexer_scheduler is not None
+            else None
+        )
+        with stage_attention_cache_scope(group_plans):
             for idx, layer in enumerate(
                 islice(self.layers, start_layer, end_layer),
                 start=start_layer,
@@ -1449,6 +1482,18 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
             vllm_config, warn_prefix_caching=True, fallback_config=self.config
         )
         self._prefix_replay = prefix_replay_enabled(vllm_config)
+        if DeepseekV41Config.from_vllm_config(vllm_config).dynamic_indexer_groups:
+            from .indexer_scheduler import IndexerScheduler
+
+            if (
+                vllm_config.parallel_config.tensor_parallel_size != 1
+                or vllm_config.model_config.max_model_len != 1 << 20
+                or get_device_name() != "TPU v7"
+            ):
+                raise ValueError(
+                    "Dynamic indexer groups require v7x, TP=1 and 1M max_model_len"
+                )
+            self._indexer_scheduler = IndexerScheduler()
         self._ced_window = self.layers[self._ced_boundary].attn.window_size
         self._ced_compile_sizes = tuple(
             n

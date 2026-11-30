@@ -32,6 +32,12 @@ class PagedMQAConfig:
 # TPU v7, H32/D128, transposed packed FP8 pages.
 PACKED_FP8_MQA_CONFIG = PagedMQAConfig(6, 65536, 10, 4)
 PACKED_FP8_PREPARED_MQA_CONFIG = PagedMQAConfig(2, 32768, 12, 6)
+
+V7X_SPARSE_CORE = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1).sparse_core
+assert V7X_SPARSE_CORE is not None
+# Cost in 64K score-tile equivalents per SparseCore selection wave.
+GROUPED_DECODE_SELECT_WAVE_COST = 16
+
 # Query pairs per gathered-scorer iteration; they share one MXU issue window.
 PACKED_FP8_PREPARED_PAIRS = 2
 

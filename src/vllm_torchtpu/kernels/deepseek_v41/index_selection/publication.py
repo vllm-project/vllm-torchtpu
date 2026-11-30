@@ -52,6 +52,16 @@ class Radix:
         counts, last = plsc.scan_count(digits, mask=bits > ORDERED_NEG_INF)
         plsc.addupdate_scatter(self.histogram, [digits], counts, mask=last)
 
+    def prepare(self, dest, chunks, values, unroll=4):
+        """Stage ordered bits and seed their top-byte histogram."""
+        self.clear()
+
+        @plsc.parallel_loop(0, chunks, unroll=unroll)
+        def stage(i):
+            bits = _ordered_bits(values(i))
+            dest[pl.ds(i * self.lanes, self.lanes)] = bits.view(dest.dtype)
+            self.add(bits)
+
     def pivot(self, quota):
         """The bucket holding the quota-th largest counted key."""
         histogram, lanes = self.histogram, self.lanes
@@ -102,6 +112,12 @@ class Radix:
         floor = jnp.uint32(ORDERED_NEG_INF + 1)
         gate = jnp.where(keep_all, floor, jnp.maximum(lower, floor))
         return total, lower, gate, remaining, done
+
+    def select(self, values, chunks, destination, ids=None):
+        quota = destination.shape[0]
+        cutoff = self.threshold(values, chunks, quota)
+        self.emit(values, chunks, quota, cutoff, destination, ids)
+        return jnp.minimum(cutoff[0], quota)
 
     def emit(self, values, chunks, quota, selection, destination, ids=None):
         """Write `ids(i)` (default: positions) of the selected keys, -1 after."""
@@ -296,18 +312,15 @@ def publish_candidates(
             length = jnp.clip(pl.cdiv(tokens, block_size), 0, width)
             last = (tokens - 1) // block_size
             chunks = pl.cdiv(length, lanes)
-            radix.clear()
 
-            @plsc.parallel_loop(0, chunks, unroll=8)
-            def prepare(i):
+            def block_values(i):
                 positions = radix.positions(i)
                 values = jnp.where(
                     positions == last, jnp.inf, keys[pl.ds(i * lanes, lanes)]
                 )
-                bits = _ordered_bits(jnp.where(positions < length, values, -jnp.inf))
-                keys[pl.ds(i * lanes, lanes)] = bits.view(jnp.float32)
-                radix.add(bits)
+                return jnp.where(positions < length, values, -jnp.inf)
 
+            radix.prepare(keys, chunks, block_values, unroll=8)
             selection = radix.threshold(keys, chunks, k)
 
             @pl.when(row_id > first)

@@ -3,7 +3,6 @@
 """Top-K selection and torch op registration shared by the V4.1 indexers."""
 
 import functools
-from typing import Any, cast
 
 import jax
 import jax.numpy as jnp
@@ -81,6 +80,7 @@ def _sparsecore_top_k(
     value by lowest index), ascending (score order for ``k > 4096``), ``-1``
     suffix-padded; ``-inf`` and columns ``>= lengths`` are never selected.
     """
+
     from jax.sharding import PartitionSpec as P
 
     from vllm_torchtpu.kernels.deepseek_v4.sparsecore_topk import (
@@ -281,8 +281,7 @@ def select_indices_jax(
     return selected, published
 
 
-def _register(name, function, fake, arrays, statics, donate=()):
-    from jax.sharding import PartitionSpec as P
+def _register(name, function, fake, donate=()):
     from torch_tpu._internal import pallas
 
     from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
@@ -294,7 +293,6 @@ def _register(name, function, fake, arrays, statics, donate=()):
         function,
         donate_argnums=donate,
         mesh=get_pallas_op_mesh(),
-        input_partition_specs=cast(Any, (P(),) * arrays + (None,) * statics),
     )
     op.register_fake(fake)
     return op

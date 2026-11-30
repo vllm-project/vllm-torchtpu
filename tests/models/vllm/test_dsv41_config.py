@@ -61,6 +61,7 @@ def test_policy_round_trips_to_worker_and_config_hash_input(execution, moe):
         {"moe": "adaptive"},
         {"tile": 48},
         {"execution": True},
+        {"dynamic_indexer_groups": "false"},
         {"engram": "gpu"},
         {"engram_transfer": "copy"},
         {"engram_transfer": "raw_dma"},
@@ -69,6 +70,13 @@ def test_policy_round_trips_to_worker_and_config_hash_input(execution, moe):
 def test_rejects_unknown_or_mistyped_options(policy):
     with pytest.raises((ValueError, TypeError)):
         verify_and_update_config(config(**policy))
+
+
+def test_dynamic_groups_round_trip_to_worker():
+    cfg = config(dynamic_indexer_groups=True)
+    verify_and_update_config(cfg)
+    assert cfg.additional_config["deepseek_v41"]["dynamic_indexer_groups"] is True
+    assert DeepseekV41Config.from_vllm_config(cfg).dynamic_indexer_groups
 
 
 def test_defaults_are_explicit_and_do_not_enable_approximation():

@@ -958,6 +958,30 @@ class TestModelForward:
         assert res.shape == (4, 64)
         model.full_stage.assert_called_once()
 
+    def test_decode_scheduler_publishes_step_plans_to_forward_context(self) -> None:
+        from vllm.forward_context import get_forward_context, override_forward_context
+
+        from vllm_torchtpu.models.vllm.deepseek_v41.v2.indexer_scheduler import (
+            IndexerScheduler,
+        )
+
+        model = self._create_model(ced_enabled=False)
+        model._indexer_scheduler = IndexerScheduler()
+        bounds = tuple(range(0, 97, 6))
+        meta = SimpleNamespace(seq_lens_cpu=(4096,) * 16, query_start_loc_cpu=bounds)
+        context = _FakeForwardCtx(attn_metadata={"layer_0": meta})
+
+        def stage(*args, **kwargs):
+            plans = get_forward_context().additional_kwargs["indexer_group_plans"]
+            assert plans.tolist() == [[0, 96, 96]] * 2
+            return args[1]
+
+        model.full_stage = stage
+        positions = torch.arange(96)
+        with override_forward_context(context):
+            assert model.forward(positions, positions) is positions
+            assert "indexer_group_plans" not in get_forward_context().additional_kwargs
+
     def test_forward_offload_engram_mega_moe_int64(self) -> None:
         model = self._create_model(
             ced_enabled=False, cpu_offload=True, use_native_mega_moe=True

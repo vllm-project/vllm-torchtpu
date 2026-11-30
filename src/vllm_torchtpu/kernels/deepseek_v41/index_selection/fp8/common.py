@@ -18,8 +18,11 @@ class QueryTile(NamedTuple):
     page_row: jax.Array
 
 
-def _next_query_tile(query, offsets, tile_size, end):
+def _next_query_tile(query, offsets, tile_size, end, breaks=None):
     start = query.start + query.count
+    if breaks is not None:
+        for i in range(breaks.shape[0]):
+            end = jnp.where(start < breaks[i], jnp.minimum(end, breaks[i]), end)
     request = lax.while_loop(
         lambda r: (r < offsets.shape[0] - 2) & (start >= offsets[r + 1]),
         lambda r: r + 1,

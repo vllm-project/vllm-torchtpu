@@ -130,3 +130,58 @@ def test_given_maxima_match_reduced(
     given = run(maxima=jnp.asarray(maxima), maxima_block=maxima_block)
     for a, b in zip(jax.tree.leaves(reduced), jax.tree.leaves(given)):
         np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
+
+
+def test_folded_publication_selects_tokens_from_fine_blocks():
+    """Folded 1M selection uses the 8-key IDs and stable FP32 cutoff ties."""
+    if jax.default_backend() != "tpu":
+        pytest.skip("SparseCore top-k requires TPU")
+    width = 1 << 20
+    lengths = np.array(
+        [0, 1, 513, 16385, width // 2 - 1, width // 2 + 9, width], np.int32
+    )
+    rows = len(lengths)
+    if not is_supported(rows, width, K, 16, True, BLOCK, PUBLISH):
+        pytest.skip("Folded 1M publication requires enough SparseCore VMEM")
+    rng = np.random.default_rng(73)
+    scores = rng.integers(-4, 5, (rows, width)).astype(np.float32)
+    # Spread the top blocks across both slices and both halves of each parent.
+    scores[-1] = rng.normal(size=width)
+    scores[-1, -BLOCK:] = -np.inf
+    scores[4] = -np.inf
+    scores[5, ::3] = -0.0
+    scores[np.arange(width)[None, :] >= lengths[:, None]] = -np.inf
+    maxima = _block_maxima(scores)
+    live = (lengths + BLOCK - 1) // BLOCK
+    maxima[np.arange(width // BLOCK)[None, :] >= live[:, None]] = np.nan
+    selected, published = map(
+        np.asarray,
+        block_topk(
+            jnp.asarray(scores),
+            jnp.asarray(lengths),
+            k=K,
+            block_size=16,
+            maxima=jnp.asarray(maxima),
+            maxima_block=BLOCK,
+            publish=PUBLISH,
+            publish_maxima=True,
+        ),
+    )
+
+    def expected(values, count):
+        ids = np.flatnonzero(values > -np.inf)
+        ranked = np.lexsort((ids, np.signbit(values[ids]), -values[ids]))
+        result = np.full(count, -1, np.int32)
+        winners = ids[ranked[:count]]
+        result[: len(winners)] = np.sort(winners)
+        return result
+
+    for row, blocks in enumerate(live):
+        if blocks:
+            maxima[row, blocks - 1] = np.inf
+        np.testing.assert_array_equal(
+            published[row], expected(maxima[row, :blocks], PUBLISH)
+        )
+        np.testing.assert_array_equal(
+            selected[row], expected(scores[row, : lengths[row]], K)
+        )

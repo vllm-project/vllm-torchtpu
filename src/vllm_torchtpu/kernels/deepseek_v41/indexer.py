@@ -1,13 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Bounded query tiles for V4.1's native FP8 index cache.
-
-The query-tile lifetime follows the SGLang-JAX DSA indexer/paged-score pattern:
-retain a tile's scores until selection completes, then reuse the score buffer.
-Unlike a BF16 cache scorer, this kernel reads four FP8 keys per native int32 row and
-reads E8M0 scale words from the separate companion array. Selection reuses
-vllm-torchtpu's existing SparseCore top-k, not a full-context XLA sort.
-"""
+"""Schedule scoring and top-k for fixed-size FP8 indexer query tiles."""
 
 from collections.abc import Callable
 from typing import Any
@@ -18,64 +11,39 @@ from jax import lax
 
 from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import config
 
-QUERY_TILE = 32
-KEY_TILE = 128
-HEAD_DIM = 128
 
-
-def pipeline_score_topk_unrolled(
+def pipeline_score_topk(
     num_tiles: int,
     prepare: Callable[[jax.Array], Any],
-    score: Callable[[Any, int | None], jax.Array],
-    select: Callable[[jax.Array, jax.Array, int | None], Any],
+    score: Callable[[Any, int | None], Any],
+    select: Callable[[jax.Array, Any, int | None], Any],
     write: Callable[[jax.Array, Any, Any], Any],
     output: Any,
+    *,
+    bounded: bool,
 ) -> Any:
-    """Leave independent score/selection tiles available to the scheduler.
+    """Score and select each fixed tile, optionally limiting score lifetimes.
 
-    Use for tuned small-query batches; score lifetimes are not bounded here.
+    Small decode batches can expose independent tiles to XLA. Bounded batches
+    pair next-tile scoring with current selection and use a loop for long runs.
     """
     if num_tiles < 1:
         raise ValueError("The score/top-k pipeline requires at least one tile")
-    for tile in range(num_tiles):
-        index = jnp.int32(tile)
-        scores = score(prepare(index), None)
-        selected = select(index, scores, None)
-        output = write(index, selected, output)
-    return output
-
-
-def pipeline_score_topk_bounded(
-    num_tiles: int,
-    prepare: Callable[[jax.Array], Any],
-    score: Callable[[Any, int | None], jax.Array],
-    select: Callable[[jax.Array, jax.Array, int | None], Any],
-    write: Callable[[jax.Array, Any, Any], Any],
-    output: Any,
-) -> Any:
-    """Bound score lifetime and pair next-tile scoring with current selection.
-
-    Callbacks accept an optional scheduling group after their data arguments.
-    Each pair gets a program-unique group so the compiler keeps TensorCore
-    scoring between SparseCore selection start and completion.
-    """
-    if num_tiles < 1:
-        raise ValueError("The score/top-k pipeline requires at least one tile")
+    if not bounded:
+        for tile in range(num_tiles):
+            index = jnp.int32(tile)
+            scores = score(prepare(index), None)
+            output = write(index, select(index, scores, None), output)
+        return output
     if num_tiles > 16:
-        return pipeline_score_topk(
-            num_tiles,
-            prepare,
-            lambda prepared: score(prepared, None),
-            lambda tile, scores: select(tile, scores, None),
-            write,
-            output,
-        )
+        return _pipeline_loop(num_tiles, prepare, score, select, write, output)
 
     group_base = (
         config.reserve_scheduling_group_ids(num_tiles - 1) if num_tiles > 1 else 0
     )
     # Gate current scores and next preparation on the previous selection
     # so unrolling does not extend every score buffer's lifetime.
+    # Each pair shares a program-unique scheduling group for TPU overlap.
     with jax.named_scope("DSV41ScoreTopKBoundedPipeline"):
         current = score(prepare(jnp.int32(0)), None)
         previous = None
@@ -97,37 +65,30 @@ def pipeline_score_topk_bounded(
         return write(last, select(last, current, None), output)
 
 
-def pipeline_score_topk(num_tiles, prepare, score, select, write, output):
-    """Order TensorCore scoring and SparseCore selection across two query tiles.
+def _pipeline_loop(num_tiles, prepare, score, select, write, output):
+    """Alternate score buffers in a two-tile loop body."""
+    first = score(prepare(jnp.int32(0)), None)
 
-    The barrier gates score-buffer reuse on selection completion, before
-    output scatter. Physical execution overlap depends on the compiler.
-    """
-    first = score(prepare(jnp.int32(0)))
-
-    def advance(tile, state):
-        current, result = state
-        following = score(prepare(tile + 1))
-        return following, write(tile, select(tile, current), result)
+    def pair_tiles(tile, prepared, current):
+        return score(prepared, None), select(tile, current, None)
 
     def body(pair, state):
         tile = 2 * pair
         current, result = state
-        following = score(prepare(tile + 1))
-        selected = select(tile, current)
+        following, selected = pair_tiles(tile, prepare(tile + 1), current)
         prepared, selected = lax.optimization_barrier((prepare(tile + 2), selected))
-        replacement = score(prepared)
-        following_selected = select(tile + 1, following)
+        replacement = score(prepared, None)
+        following_selected = select(tile + 1, following, None)
         result = write(tile, selected, result)
         result = write(tile + 1, following_selected, result)
         return replacement, result
 
     pairs = (num_tiles - 1) // 2
     with jax.named_scope("DSV41ScoreTopKPipeline"):
-        state = lax.fori_loop(0, pairs, body, (first, output))
+        last, result = lax.fori_loop(0, pairs, body, (first, output))
         if 2 * pairs < num_tiles - 1:
-            state = advance(jnp.int32(2 * pairs), state)
-        last, result = state
-        return write(
-            jnp.int32(num_tiles - 1), select(jnp.int32(num_tiles - 1), last), result
-        )
+            tile = jnp.int32(2 * pairs)
+            last, selected = pair_tiles(tile, prepare(tile + 1), last)
+            result = write(tile, selected, result)
+        tile = jnp.int32(num_tiles - 1)
+        return write(tile, select(tile, last, None), result)

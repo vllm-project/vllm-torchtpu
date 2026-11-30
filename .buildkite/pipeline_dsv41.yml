@@ -177,6 +177,7 @@ steps:
             tests/scripts/test_dsv41_check_summary.py
             tests/scripts/test_dsv41_decode_worker_capture.py
             tests/scripts/test_dsv41_decode_accounting.py
+            tests/scripts/test_dsv41_indexer_schedule.py
             tests/scripts/test_dsv41_serve_recipe.py
             tests/scripts/test_dsv41_multihost_ci.py
             -q --junitxml=perf_eval_results/dsv41-benchmark-cpu.xml
