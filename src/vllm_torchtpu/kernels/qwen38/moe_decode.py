@@ -19,7 +19,8 @@ with their picks and row scales in one transfer. A sort of the picks by local ex
 order. One kernel per layer streams this device's expert weights through a VMEM ring
 (NSLOT - 1 experts in flight); each step gathers its expert's rows from the
 VMEM-resident tokens, runs the expert and adds the weighted rows
-into a per-token f32 accumulator. The partial sums are reduce-scattered to the owners.
+into a per-token f32 accumulator. The partial sums are reduce-scattered to the owners in
+bf16.
 """
 
 from __future__ import annotations
@@ -61,6 +62,7 @@ def _expert_kernel(
     w13s_hbm,
     w2_hbm,
     w2s_hbm,
+    o_ref,
     acc_ref,
     xb,
     x32,
@@ -152,6 +154,14 @@ def _expert_kernel(
     def _():
         jax.lax.fori_loop(1, (n + tm - 1) // tm, tile, 0)
 
+    @pl.when(e == e_loc - 1)
+    def _():
+        def narrow(r, c):
+            o_ref[pl.ds(r * 16, 16)] = acc_ref[pl.ds(r * 16, 16)].astype(BF16)
+            return c
+
+        jax.lax.fori_loop(0, acc_ref.shape[0] // 16, narrow, 0)
+
 
 def expert_pass(
     meta: jax.Array,
@@ -162,8 +172,8 @@ def expert_pass(
     w: dict[str, jax.Array],
     e_loc: int,
 ) -> jax.Array:
-    """Weighted outputs of this device's experts per token, f32 [T, H] (local partial
-    sums). meta int32 [layer, counts, offsets]; key int32 [T * topk] sorted picks; tw
+    """Weighted outputs of this device's experts per token, bf16 [T, H] (local partial
+    sums, accumulated in f32). meta int32 [layer, counts, offsets]; key int32 [T * topk] sorted picks; tw
     f32 [T, topk] router weights; xs f32 [T] row scales of x; x int32 [T / PACK, H + 128]
     the gathered route payloads; w: layer-stacked moe weights (scales as [L, slots, 1, N])."""
     t, topk = tw.shape
@@ -184,6 +194,7 @@ def expert_pass(
             in_specs=[anyb] * 5,
             out_specs=pl.BlockSpec((t, C.H), lambda e, *_: (0, 0)),
             scratch_shapes=[
+                pltpu.VMEM((t, C.H), F32),
                 pltpu.VMEM((t // PACK, C.H), jnp.int32),
                 pltpu.VMEM((t, C.H), F32),
                 ring(w["w13"]),
@@ -195,7 +206,7 @@ def expert_pass(
                 pltpu.VMEM((TM, C.H), F32),
             ],
         ),
-        out_shape=jax.ShapeDtypeStruct((t, C.H), F32),
+        out_shape=jax.ShapeDtypeStruct((t, C.H), BF16),
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary",),
             vmem_limit_bytes=_VMEM_LIMIT,
@@ -287,7 +298,8 @@ def moe_decode(
         [jnp.asarray(li, jnp.int32)[None], counts, jnp.cumsum(counts) - counts]
     )
     part = expert_pass(meta, key, tw, xs, pay, w, e_loc)
-    routed = bf16(jax.lax.psum_scatter(part, AX, scatter_dimension=0, tiled=True))
+    # bf16 wire: the summed rows are fp8 wire rows already (3 mantissa bits)
+    routed = jax.lax.psum_scatter(part, AX, scatter_dimension=0, tiled=True)
     sgu = wmm(m_in, w["sw13"], li, F32)
     sh = bf16(jax.nn.silu(sgu[:, : C.SHARED_FF]) * sgu[:, C.SHARED_FF :])
     gate = jax.nn.sigmoid(wmv(m_in, w["sgate"], li))[:, None]
