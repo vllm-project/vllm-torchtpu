@@ -18,7 +18,39 @@ from unittest import mock
 import jax.numpy as jnp
 import pytest
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.kernels.ragged_paged_attention.v3 import kernel as rpa_v3
+
+
+def test_shared_prefix_decode_env_default_and_block_sizes():
+    assert envs.VLLM_TPU_ENABLE_SHARED_PREFIX_DECODE is False
+    with mock.patch.object(rpa_v3, "get_tpu_version", return_value=7):
+        for kv_dtype, page_size in [
+            (jnp.bfloat16, 800),
+            (jnp.bfloat16, 1024),
+            (jnp.float8_e4m3fn, 1600),
+            (jnp.float8_e4m3fn, 1792),
+        ]:
+            d = rpa_v3.get_default_block_sizes(
+                jnp.bfloat16,
+                kv_dtype,
+                12,
+                2,
+                256,
+                page_size,
+                16,
+                16,
+                100,
+                case=rpa_v3.RpaCase.DECODE,
+                share_decode_prefix=True,
+            )
+            assert d["bq_sz"] == 1
+            assert d["bq_csz"] == 1
+            assert d["bkv_sz"] % page_size == 0
+            assert d["bkv_sz"] % d["bkv_csz"] == 0
+            assert (d["bkv_csz"] % page_size == 0) or (
+                d["bkv_csz"] % min(page_size, 128) == 0
+            )
 
 
 @pytest.mark.parametrize(

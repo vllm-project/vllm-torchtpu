@@ -352,6 +352,10 @@ def _ragged_paged_attention_kernel_loop(
     l_ref,  # [actual_num_kv_heads, bq_sz * num_q_heads_per_kv_head, 128],
     m_ref,  # [actual_num_kv_heads, bq_sz * num_q_heads_per_kv_head, 128],
     acc_ref,  # [actual_num_kv_heads, bq_sz * num_q_heads_per_kv_head, head_dim],
+    bq_all_ref=None,
+    l_all_ref=None,
+    m_all_ref=None,
+    acc_all_ref=None,
     *,
     use_causal_mask: bool = True,
     skip_kv_mask: bool = False,
@@ -417,6 +421,57 @@ def _ragged_paged_attention_kernel_loop(
     share_bq_bo = bo_x2_ref.shape != bq_x2_ref.shape
     if share_bq_bo:
         bo_x2_ref = bq_x2_ref
+
+    if bq_all_ref is not None:
+        min_shared_pages = max(1, bkv_csz // page_size)
+
+        @pl.when(seq_idx == start_seq_idx)
+        def _detect_shared_prefix_pages():
+            last_seq = jnp.maximum(num_seqs - 1, 0)
+            can_share = (
+                (num_seqs >= 2)
+                & (num_seqs <= max_num_tokens)
+                & (kv_lens_ref[0] > min_shared_pages * page_size)
+                & (kv_lens_ref[last_seq] > min_shared_pages * page_size)
+                & (
+                    page_indices_ref[min_shared_pages - 1]
+                    == page_indices_ref[last_seq * pages_per_seq + min_shared_pages - 1]
+                )
+            )
+
+            @pl.when(can_share)
+            def _scan_shared_pages():
+                sem_ids_ref[3] = (kv_lens_ref[0] - 1) // page_size
+
+                @pl.loop(1, num_seqs)
+                def _min_kv_loop(s):
+                    sem_ids_ref[3] = jnp.minimum(
+                        sem_ids_ref[3], (kv_lens_ref[s] - 1) // page_size
+                    )
+
+                @pl.loop(0, sem_ids_ref[3])
+                def _check_p_loop(p):
+                    p0 = page_indices_ref[p]
+
+                    @pl.loop(1, num_seqs)
+                    def _check_s_loop(s):
+                        sem_ids_ref[3] = jnp.where(
+                            page_indices_ref[s * pages_per_seq + p] == p0,
+                            sem_ids_ref[3],
+                            jnp.minimum(sem_ids_ref[3], p),
+                        )
+
+                shared_p = (
+                    sem_ids_ref[3]
+                    if page_size % 128 == 0
+                    else (sem_ids_ref[3] // min_shared_pages) * min_shared_pages
+                )
+                sem_ids_ref[3] = jnp.where(shared_p >= min_shared_pages, shared_p, 0)
+
+        shared_pages = sem_ids_ref[3]
+    else:
+        shared_pages = 0
+    shared_kv_len = shared_pages * page_size
 
     q_start = cu_q_lens_ref[seq_idx]
     q_end = cu_q_lens_ref[seq_idx + 1]
@@ -590,8 +645,8 @@ def _ragged_paged_attention_kernel_loop(
             cache_hbm_shape[0] * cache_hbm_shape[1], *cache_hbm_shape[2:]
         )
         kv_len = kv_lens_ref[seq_idx]
-        kv_len_start = bkv_idx * bkv_sz
-        kv_p_start = bkv_idx * bkv_p
+        kv_len_start = shared_kv_len + bkv_idx * bkv_sz
+        kv_p_start = shared_pages + bkv_idx * bkv_p
         q_start = cu_q_lens_ref[seq_idx]
         q_end = cu_q_lens_ref[seq_idx + 1]
         q_len = q_end - q_start
@@ -676,11 +731,11 @@ def _ragged_paged_attention_kernel_loop(
     def _update_kv_cache(seq_idx, bkv_sem_idx, offset, update_sz, *, wait=False):
         sem = sems.at[3, bkv_sem_idx]
         vmem_ref = bkv_x2_ref.at[bkv_sem_idx, :, :num_kv_heads_x2_per_kv_packing]
-        bkv_id = offset // bkv_sz
+        bkv_id = (offset - shared_kv_len) // bkv_sz
         kv_p_start = offset // page_size
         kv_p_end = cdiv(offset + update_sz, page_size)
         ignore = offset % page_size
-        p_ignore = kv_p_start - bkv_id * bkv_p
+        p_ignore = (kv_p_start - shared_pages) - bkv_id * bkv_p
         page_indices_offset = seq_idx * pages_per_seq + kv_p_start
 
         cache_hbm_shape = updated_kv_cache_hbm_ref.shape
@@ -1291,7 +1346,32 @@ def _ragged_paged_attention_kernel_loop(
             )
 
             # Re-initialize l, m, acc before bkv loop.
-            if num_bq_chunks <= max_unrolled_init_chunks:
+            if bq_all_ref is not None:
+
+                @pl.when(shared_pages == 0)
+                def _init_zero_decode():
+                    l_ref[...] = jnp.full_like(l_ref, 0.0)
+                    m_ref[...] = jnp.full_like(m_ref, -jnp.inf)
+                    acc_ref[...] = jnp.full_like(acc_ref, 0.0)
+
+                @pl.when(shared_pages > 0)
+                def _init_from_shared_decode():
+                    s_slice = pl.ds(
+                        seq_idx * num_q_heads_per_kv_head, num_q_heads_per_kv_head
+                    )
+                    d_slice = pl.ds(0, num_q_heads_per_kv_head)
+                    for kh in range(actual_num_kv_heads):
+                        l_ref.at[kh, d_slice][...] = l_all_ref.at[kh, s_slice][
+                            ...
+                        ].astype(l_ref.dtype)
+                        m_ref.at[kh, d_slice][...] = m_all_ref.at[kh, s_slice][
+                            ...
+                        ].astype(m_ref.dtype)
+                        acc_ref.at[kh, d_slice][...] = acc_all_ref.at[kh, s_slice][
+                            ...
+                        ].astype(acc_ref.dtype)
+
+            elif num_bq_chunks <= max_unrolled_init_chunks:
                 l_ref[...] = jnp.full_like(l_ref, 0.0)
                 m_ref[...] = jnp.full_like(m_ref, -jnp.inf)
                 acc_ref[...] = jnp.full_like(acc_ref, 0.0)
@@ -1328,7 +1408,7 @@ def _ragged_paged_attention_kernel_loop(
                 effective_kv_len = jnp.minimum(kv_len, processed_q_len + actual_bq_sz)
             else:
                 effective_kv_len = kv_len
-            end_bkv_idx = cdiv(effective_kv_len, bkv_sz)
+            end_bkv_idx = cdiv(effective_kv_len - shared_kv_len, bkv_sz)
 
             if bq_x2_ref.shape[0] > 1:
                 # Prefetch next bq
@@ -1350,7 +1430,7 @@ def _ragged_paged_attention_kernel_loop(
                 next_seq_idx, _, next_bkv_idx, next_bkv_sem_idx = get_next_bkv_ids(
                     seq_idx, bq_idx, bkv_idx, bkv_sem_idx, num_bkv=end_bkv_idx
                 )
-                processed_kv_len = bkv_idx * bkv_sz
+                processed_kv_len = shared_kv_len + bkv_idx * bkv_sz
 
                 # Prefetch next bkv
                 @pl.when(next_seq_idx < end_seq_idx)
@@ -1446,7 +1526,8 @@ def _ragged_paged_attention_kernel_loop(
                     )
 
             bkv_idx_of_first_mask = (
-                processed_q_len if use_causal_mask else effective_kv_len
+                (processed_q_len if use_causal_mask else effective_kv_len)
+                - shared_kv_len
             ) // bkv_sz
             unmasked_end_bkv_idx = jnp.clip(
                 bkv_idx_of_first_mask, start_bkv_idx, end_bkv_idx
@@ -1530,10 +1611,167 @@ def _ragged_paged_attention_kernel_loop(
 
     @pl.when(seq_idx == start_seq_idx)
     def prologue():
-        start_fetch_bq(seq_idx=start_seq_idx, bq_idx=0, bq_sem_idx=0)
-        start_fetch_bkv(
-            seq_idx=start_seq_idx, bkv_idx=cur_seq_start_bkv_idx, bkv_sem_idx=0
-        )
+        if bq_all_ref is not None:
+
+            @pl.when(shared_pages == 0)
+            def _prologue_no_shared():
+                start_fetch_bq(seq_idx=start_seq_idx, bq_idx=0, bq_sem_idx=0)
+                start_fetch_bkv(
+                    seq_idx=start_seq_idx,
+                    bkv_idx=cur_seq_start_bkv_idx,
+                    bkv_sem_idx=0,
+                )
+
+            @pl.when(shared_pages > 0)
+            def _prologue_shared():
+                cache_hbm_shape = kv_cache_hbm_ref.shape
+                cache_hbm_ref = kv_cache_hbm_ref.reshape(
+                    cache_hbm_shape[0] * cache_hbm_shape[1], *cache_hbm_shape[2:]
+                )
+
+                def _fetch_shared_bkv(sb_idx, sem_idx, num_p, *, wait=False):
+                    sem = sems.at[0, sem_idx]
+                    vmem_ref = bkv_x2_ref.at[
+                        sem_idx, :, :num_kv_heads_x2_per_kv_packing
+                    ]
+                    if not wait:
+                        for i in range(bkv_p):
+
+                            @pl.when(i < num_p)
+                            def _copy_shared_page():
+                                _async_copy(
+                                    cache_hbm_ref.at[
+                                        pl.ds(
+                                            page_indices_ref[sb_idx * bkv_p + i]
+                                            * page_size,
+                                            page_size,
+                                        )
+                                    ],
+                                    vmem_ref.at[pl.ds(i * page_size, page_size)],
+                                    sem,
+                                    wait=False,
+                                )
+                    else:
+                        dst = vmem_ref.at[pl.ds(0, num_p * page_size)]
+                        _async_copy(src=dst, dst=dst, sem=sem, wait=True)
+
+                total_shared_blks = cdiv(shared_pages, bkv_p)
+                first_num_p = jnp.minimum(shared_pages, bkv_p)
+                _fetch_shared_bkv(0, 0, first_num_p, wait=False)
+
+                q_all_sem = sems.at[1, 1]
+                _async_copy(
+                    q_hbm_ref.at[:, pl.ds(0, max_num_tokens)],
+                    bq_all_ref.at[0, :, pl.ds(0, max_num_tokens)],
+                    q_all_sem,
+                    wait=False,
+                )
+                _async_copy(
+                    q_hbm_ref.at[:, pl.ds(0, max_num_tokens)],
+                    bq_all_ref.at[0, :, pl.ds(0, max_num_tokens)],
+                    q_all_sem,
+                    wait=True,
+                )
+                l_all_ref[...] = jnp.full_like(l_all_ref, 0.0)
+                m_all_ref[...] = jnp.full_like(m_all_ref, -jnp.inf)
+                acc_all_ref[...] = jnp.full_like(acc_all_ref, 0.0)
+
+                @pl.loop(0, total_shared_blks, unroll=False)
+                def _shared_bkv_loop(sb_idx):
+                    bkv_sem_idx = sem_ids_ref[1]
+                    next_bkv_sem_idx = lax.select(bkv_sem_idx == 0, 1, 0)
+                    sem_ids_ref[1] = next_bkv_sem_idx
+                    cur_num_p = jnp.minimum(shared_pages - sb_idx * bkv_p, bkv_p)
+                    is_last_sb = sb_idx + 1 == total_shared_blks
+
+                    @pl.when(jnp.logical_not(is_last_sb))
+                    def _prefetch_next_sb():
+                        next_num_p = jnp.minimum(
+                            shared_pages - (sb_idx + 1) * bkv_p, bkv_p
+                        )
+                        _fetch_shared_bkv(
+                            sb_idx + 1, next_bkv_sem_idx, next_num_p, wait=False
+                        )
+
+                    @pl.when(is_last_sb)
+                    def _prefetch_phase2_first():
+                        start_fetch_bkv(
+                            seq_idx=start_seq_idx,
+                            bkv_idx=0,
+                            bkv_sem_idx=next_bkv_sem_idx,
+                        )
+
+                    _fetch_shared_bkv(sb_idx, bkv_sem_idx, cur_num_p, wait=True)
+
+                    cur_num_loops = (cur_num_p * page_size) // bkv_csz
+
+                    @pl.when(cur_num_loops == bkv_sz // bkv_csz)
+                    def _shared_full_bkv():
+                        _run_attention_loop(
+                            range(bkv_sz // bkv_csz),
+                            bkv_sem_idx,
+                            0,
+                            sb_idx * bkv_sz,
+                            shared_kv_len,
+                            q_vmem_ref=bq_all_ref,
+                            q_buf_sz=max_num_tokens,
+                            cur_bq_sz=max_num_tokens,
+                            cur_bq_csz=max_num_tokens,
+                            l_vmem_ref=l_all_ref,
+                            m_vmem_ref=m_all_ref,
+                            acc_vmem_ref=acc_all_ref,
+                            use_causal_mask=False,
+                            skip_kv_mask=True,
+                        )
+
+                    @pl.when(cur_num_loops < bkv_sz // bkv_csz)
+                    def _shared_partial_bkv():
+                        pl.loop(0, cur_num_loops, unroll=False)(
+                            lambda idx: _run_attention_loop(
+                                (idx,),
+                                bkv_sem_idx,
+                                0,
+                                sb_idx * bkv_sz,
+                                shared_kv_len,
+                                q_vmem_ref=bq_all_ref,
+                                q_buf_sz=max_num_tokens,
+                                cur_bq_sz=max_num_tokens,
+                                cur_bq_csz=max_num_tokens,
+                                l_vmem_ref=l_all_ref,
+                                m_vmem_ref=m_all_ref,
+                                acc_vmem_ref=acc_all_ref,
+                                use_causal_mask=False,
+                                skip_kv_mask=True,
+                            )
+                        )
+                        if page_size % 8 == 0:
+                            rem_p_start = cur_num_loops * (bkv_csz // page_size)
+                            pl.loop(rem_p_start, cur_num_p, unroll=False)(
+                                lambda p_idx: _run_attention_loop(
+                                    (p_idx,),
+                                    bkv_sem_idx,
+                                    0,
+                                    sb_idx * bkv_sz,
+                                    shared_kv_len,
+                                    q_vmem_ref=bq_all_ref,
+                                    q_buf_sz=max_num_tokens,
+                                    cur_bq_sz=max_num_tokens,
+                                    cur_bq_csz=max_num_tokens,
+                                    l_vmem_ref=l_all_ref,
+                                    m_vmem_ref=m_all_ref,
+                                    acc_vmem_ref=acc_all_ref,
+                                    use_causal_mask=False,
+                                    skip_kv_mask=True,
+                                    step_bkv_csz=page_size,
+                                )
+                            )
+
+                start_fetch_bq(seq_idx=start_seq_idx, bq_idx=0, bq_sem_idx=0)
+        else:
+            start_fetch_bq(seq_idx=start_seq_idx, bq_idx=0, bq_sem_idx=0)
+            start_fetch_bkv(
+                seq_idx=start_seq_idx, bkv_idx=cur_seq_start_bkv_idx, bkv_sem_idx=0
+            )
 
     @pl.when(jnp.logical_and(start_seq_idx <= seq_idx, seq_idx < end_seq_idx))
     def pipeline():
@@ -1976,6 +2214,7 @@ def get_default_block_sizes(
     pages_per_seq,
     *,
     case: RpaCase = RpaCase.MIXED,
+    share_decode_prefix: bool = False,
 ):
     """Get (bq, bkv_sz, bq_csz, bkv_csz) by some heuristic formulas.
 
@@ -2012,7 +2251,9 @@ def get_default_block_sizes(
                 bq_sz = 1
                 bq_csz = 1
                 decode_vmem_target_bytes = (
-                    14 * 1024 * 1024 if kv_packing >= 4 else 16 * 1024 * 1024
+                    13 * 1024 * 1024
+                    if (share_decode_prefix and kv_packing <= 2)
+                    else (14 * 1024 * 1024 if kv_packing >= 4 else 16 * 1024 * 1024)
                 )
                 peak_bkv = (
                     decode_vmem_target_bytes
@@ -2082,6 +2323,7 @@ def get_default_block_sizes(
         "k_scale",
         "v_scale",
         "chunk_prefill_size",
+        "share_decode_prefix",
         "d_block_sizes",
         "p_block_sizes",
         "m_block_sizes",
@@ -2116,6 +2358,7 @@ def ragged_paged_attention(
     v_scale: float | None = None,
     # Kernel optimization params.
     chunk_prefill_size: int | None = None,
+    share_decode_prefix: bool = False,
     # Kernel tuning params for decode, prefill, and mixed cases.
     # Each case takes a tuple of (bq_sz, bkv_sz, bq_csz, bkv_csz).
     # - bq_sz: the block size for the query fetching.
@@ -2299,30 +2542,74 @@ def ragged_paged_attention(
             num_q_bufs == 1 and 4 * single_buf_vmem_bytes > 3 * vmem_limit_bytes
         )
 
+        tpu_info = pltpu.get_tpu_info()
+        mxu_col_size = tpu_info.mxu_column_size
+        num_sublanes = tpu_info.num_sublanes
+        aligned_q_per_kv = align_to(num_q_heads_per_kv_head, num_sublanes)
+        pad_q_for_shared = aligned_q_per_kv != num_q_heads_per_kv_head
+        orig_q_packing_dim = num_q_heads_per_kv_head_per_q_packing
+        aligned_q_packing_dim = aligned_q_per_kv // q_packing
+        shared_decode_vmem_bytes = cdiv(
+            (actual_num_kv_heads * max_num_tokens * aligned_q_per_kv * head_dim)
+            * (32 // q_packing)
+            + (
+                actual_num_kv_heads
+                * max_num_tokens
+                * aligned_q_per_kv
+                * (2 * 128 + head_dim)
+            )
+            * 32,
+            8,
+        )
+        enable_shared_decode = (
+            share_decode_prefix
+            and case == RpaCase.DECODE
+            and sliding_window is None
+            and max_num_tokens * aligned_q_per_kv <= mxu_col_size
+            and 4 * (double_buf_vmem_bytes + shared_decode_vmem_bytes)
+            <= 3 * vmem_limit_bytes
+        )
+        if enable_shared_decode and pad_q_for_shared:
+            q_exec = jnp.pad(
+                q,
+                (
+                    (0, 0),
+                    (0, 0),
+                    (0, aligned_q_packing_dim - orig_q_packing_dim),
+                    (0, 0),
+                    (0, 0),
+                ),
+                constant_values=0,
+            )
+            eff_q_per_kv = aligned_q_per_kv
+        else:
+            q_exec = q
+            eff_q_per_kv = num_q_heads_per_kv_head
+
         bkv_double_buf = pltpu.VMEM(
             (2, bkv_sz, bkv_stride, *kv_cache.shape[3:]),
             kv_cache.dtype,
         )
 
         bq_double_buf = pltpu.VMEM(
-            (num_q_bufs, actual_num_kv_heads, bq_sz, *q.shape[2:]),
-            q.dtype,
+            (num_q_bufs, actual_num_kv_heads, bq_sz, *q_exec.shape[2:]),
+            q_exec.dtype,
         )
 
         bo_double_buf = (
-            pltpu.VMEM((1, 1, 1, 1, 1, head_dim), q.dtype)
+            pltpu.VMEM((1, 1, 1, 1, 1, head_dim), q_exec.dtype)
             if share_bq_bo
             else bq_double_buf
         )
 
         l_scratch = pltpu.VMEM(
-            (actual_num_kv_heads, bq_sz * num_q_heads_per_kv_head, 128),
+            (actual_num_kv_heads, bq_sz * eff_q_per_kv, 128),
             acc_dtype,
         )
         m_scratch = l_scratch
 
         acc_scratch = pltpu.VMEM(
-            (actual_num_kv_heads, bq_sz * num_q_heads_per_kv_head, head_dim),
+            (actual_num_kv_heads, bq_sz * eff_q_per_kv, head_dim),
             acc_dtype,
         )
 
@@ -2337,13 +2624,39 @@ def ragged_paged_attention(
             m_scratch,
             acc_scratch,
         ]
+        if enable_shared_decode:
+            bq_all_scratch = pltpu.VMEM(
+                (1, actual_num_kv_heads, max_num_tokens, *q_exec.shape[2:]),
+                q_exec.dtype,
+            )
+            l_all_scratch = pltpu.VMEM(
+                (actual_num_kv_heads, max_num_tokens * eff_q_per_kv, 128),
+                jnp.float32,
+            )
+            m_all_scratch = l_all_scratch
+            acc_all_scratch = pltpu.VMEM(
+                (actual_num_kv_heads, max_num_tokens * eff_q_per_kv, head_dim),
+                jnp.float32,
+            )
+            scratch_shapes.extend(
+                [
+                    bq_all_scratch,
+                    l_all_scratch,
+                    m_all_scratch,
+                    acc_all_scratch,
+                ]
+            )
+            case_init_sem_ids = jnp.zeros((4,), jnp.int32)
+        else:
+            case_init_sem_ids = init_sem_ids
+
         scalar_prefetches = (
             kv_lens,
             # TODO(jevinjiang): can we use ragged page_indices to save some smem?
             page_indices,
             cu_q_lens,
             distribution,
-            init_sem_ids,
+            case_init_sem_ids,
             init_bo_ids,
             init_bkv_update_ids,
         )
@@ -2394,12 +2707,12 @@ def ragged_paged_attention(
                 disable_semaphore_checks=disable_semaphore_checks,
             ),
             out_shape=[
-                pltpu.HBM(shape=q.shape, dtype=q.dtype),
+                pltpu.HBM(shape=q_exec.shape, dtype=q_exec.dtype),
                 pltpu.HBM(shape=kv_cache.shape, dtype=kv_cache.dtype),
             ]
             if tpu_version >= 7
             else [
-                jax.ShapeDtypeStruct(shape=q.shape, dtype=q.dtype),
+                jax.ShapeDtypeStruct(shape=q_exec.shape, dtype=q_exec.dtype),
                 jax.ShapeDtypeStruct(shape=kv_cache.shape, dtype=kv_cache.dtype),
             ],
             input_output_aliases={7: 0, 9: 1},
@@ -2409,19 +2722,22 @@ def ragged_paged_attention(
         if tpu_version >= 7:
             # jit to color the memory since the q, kv are just preprocessed.
             @jax.jit
-            def run(scalar_prefetches, q, kv, kv_cache):
+            def run(scalar_prefetches, q_in, kv, kv_cache):
                 return kernel(
                     *scalar_prefetches,
-                    pltpu.with_memory_space_constraint(q, pltpu.HBM),
+                    pltpu.with_memory_space_constraint(q_in, pltpu.HBM),
                     pltpu.with_memory_space_constraint(kv, pltpu.HBM),
                     pltpu.with_memory_space_constraint(kv_cache, pltpu.HBM),
                 )
         else:
             # TODO: v6 has issues with pinning aliased memory.
-            def run(scalar_prefetches, q, kv, kv_cache):
-                return kernel(*scalar_prefetches, q, kv, kv_cache)
+            def run(scalar_prefetches, q_in, kv, kv_cache):
+                return kernel(*scalar_prefetches, q_in, kv, kv_cache)
 
-        return run(scalar_prefetches, q, kv, kv_cache)
+        q_out, kv_cache = run(scalar_prefetches, q_exec, kv, kv_cache)
+        if enable_shared_decode and pad_q_for_shared:
+            q_out = q_out[:, :, :orig_q_packing_dim]
+        return q_out, kv_cache
 
     def _prepare_block_sizes(block_sizes, case):
         if block_sizes is None:
@@ -2436,6 +2752,7 @@ def ragged_paged_attention(
                 max_num_seqs,
                 pages_per_seq,
                 case=case,
+                share_decode_prefix=share_decode_prefix,
             )
         return {
             "bq_sz": block_sizes[0],
@@ -2495,6 +2812,7 @@ def ragged_paged_attention(
         "k_scale",
         "v_scale",
         "chunk_prefill_size",
+        "share_decode_prefix",
         "d_block_sizes",
         "p_block_sizes",
         "m_block_sizes",

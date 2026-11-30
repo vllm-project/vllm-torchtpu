@@ -489,6 +489,12 @@ def sharded_ragged_paged_attention(
         if attention_chunk_size is not None:
             block_kwargs["p_block_sizes"] = _capped(rpa_default.RpaCase.PREFILL)
 
+    extra_rpa_kwargs: dict[str, Any] = {}
+    if func is ragged_paged_attention:
+        extra_rpa_kwargs["share_decode_prefix"] = (
+            envs.VLLM_TPU_ENABLE_SHARED_PREFIX_DECODE
+        )
+
     def _ragged_paged_attention(*args):
         return func(
             *args,
@@ -503,6 +509,7 @@ def sharded_ragged_paged_attention(
             **layout_kwargs,
             **block_kwargs,
             **rpa_kwargs,
+            **extra_rpa_kwargs,
         )
 
     if not shard:
@@ -600,6 +607,7 @@ def attention_bundled(
             q_scale=q_scale,
             k_scale=k_scale,
             v_scale=v_scale,
+            share_decode_prefix=envs.VLLM_TPU_ENABLE_SHARED_PREFIX_DECODE,
         )
         return new_bundle, output
 
