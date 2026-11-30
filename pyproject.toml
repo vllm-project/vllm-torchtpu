@@ -100,20 +100,6 @@ benchmarking = [
     "runai-model-streamer[gcs]>=0.17",
 ]
 
-# vLLM-Omni optional dependency. vllm-omni keeps major.minor aligned with vLLM.
-# Does not install with the pinned vLLM (0.34); kept until the omni code is
-# removed, as omni support moves to vllm-omni-torchtpu.
-omni = [
-    "vllm-omni==0.32.0rc1",
-    # vllm-omni pulls torchaudio through s3tokenizer. The PyPI torchaudio is a
-    # CUDA build that fails to load libcudart, and transformers imports
-    # torchaudio whenever it is installed, so every vLLM import would fail.
-    # Take the CPU build instead (see [tool.uv.sources]). 2.11.0 is the newest
-    # torchaudio release; it declares no torch requirement and imports against
-    # torch 2.13.0.
-    "torchaudio==2.11.0",
-]
-
 [project.entry-points."vllm.platform_plugins"]
 # Standard vLLM out-of-tree platform plugin discovery. The function returns
 # the dotted class path when this platform should activate, else None. See
@@ -135,13 +121,6 @@ vllm = [
     # Note: we **intentionally** build vllm from source, see README.
     # Keep vllm_test_utils on the same upstream tag below.
     "vllm @ git+https://github.com/vllm-project/vllm.git@v0.34.0",
-]
-
-# Git source for the `omni` extra's vllm-omni==0.32.0rc1, which is not on PyPI.
-# Like the extra, it does not install with the pinned vLLM and goes away with
-# the omni code.
-omni-git = [
-    "vllm-omni @ git+https://github.com/vllm-project/vllm-omni.git@v0.32.0rc1",
 ]
 
 # Required for running tests
@@ -323,4 +302,3 @@ explicit = true
 [tool.uv.sources]
 torch = { index = "pytorch-cpu" }
 torchvision = { index = "pytorch-cpu" }
-torchaudio = { index = "pytorch-cpu" }
