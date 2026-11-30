@@ -702,7 +702,19 @@ def _class_candidates(
         picks[0].shape[0] + cols[1],
         cols[0],
     )
-    packed = jnp.concatenate(picks, axis=0)[col.reshape(-1)]  # [G * T, 2 * topk]
+    if "pk" in msa_indexer.k17_opt():
+        # K17 "pk": gather each class's picks by its own column and select,
+        # instead of concatenating both classes' worst-case-width picks first
+        # (a copy of f32[74,496, 32] per layer at c48, 3x that with 4,096-row
+        # large tiles). Same values.
+        large = msa_indexer.lookup(plan.is_large, seq_of_token)[None]
+        packed = jnp.where(
+            jnp.broadcast_to(large, col.shape).reshape(-1)[:, None],
+            picks[1][cols[1].reshape(-1)],
+            picks[0][cols[0].reshape(-1)],
+        )
+    else:
+        packed = jnp.concatenate(picks, axis=0)[col.reshape(-1)]  # [G * T, 2 * topk]
     return (
         packed.reshape(num_heads, num_tokens, -1)
         .transpose(1, 0, 2)

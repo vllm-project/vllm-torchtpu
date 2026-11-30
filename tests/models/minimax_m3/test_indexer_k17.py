@@ -85,3 +85,22 @@ def test_cn_bitwise(dcp, g, monkeypatch):
     for r in range(dcp):
         for a, b in zip(caches[r], ref_caches[r]):
             np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
+
+
+@pytest.mark.parametrize("dcp,g", [(2, 1), (4, 2)], ids=["dcp2", "dcp4"])
+def test_pk_sub_bitwise(dcp, g, monkeypatch):
+    """K17 "pk" (per-class picks gather) with "sub128" in 512-row tiles vs the
+    served 128-row tiles: same candidates."""
+    monkeypatch.setattr(t, "Q_LENS", [1100, 1, 3])
+    monkeypatch.setattr(t, "CTX_LENS", [1300, 40, 300])
+    rng, num_tokens, meta = t._setup(60 + g, dcp)
+    layer = t._layer(rng, num_tokens, dcp, g, "fp4")
+    monkeypatch.setenv(OPT, "unpair+chunk16")
+    monkeypatch.setenv(BQ, "128")
+    monkeypatch.delenv(ENV, raising=False)
+    _, ref = t._full(layer, meta, dcp)
+    monkeypatch.setenv(BQ, "512")
+    monkeypatch.setenv(ENV, "sub128+pk")
+    jax.clear_caches()
+    _, cands = t._full(layer, meta, dcp)
+    np.testing.assert_array_equal(np.asarray(cands), np.asarray(ref))

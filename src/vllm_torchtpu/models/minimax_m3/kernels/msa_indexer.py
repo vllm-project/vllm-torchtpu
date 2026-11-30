@@ -347,7 +347,8 @@ def prefill_opt() -> PrefillOpt:
 
 
 # TPU_MINIMAX_M3_INDEXER_K17 items. "cn": the large class's candidates read only each row
-# block's scan width of the scores (`msa_dcp._candidates_kernel_cn`). "sub<N>" (N a multiple of 128; with a
+# block's scan width of the scores (`msa_dcp._candidates_kernel_cn`). "pk": the
+# two tile classes' picks gathered per class, not concatenated first. "sub<N>" (N a multiple of 128; with a
 # TPU_MINIMAX_M3_KV4_INDEXER_LARGE_BLOCK_Q tile of a multiple of N rows): each
 # page group is fetched once per tile and scored against the tile's N-row
 # sub-tiles in a loop, the same dots as N-row tiles (bitwise): fewer page DMAs,
@@ -356,7 +357,7 @@ def prefill_opt() -> PrefillOpt:
 # and f32 sums per score. "probe_*": timing probes, wrong scores (bench only):
 # nomm (no matmul), half (half the query columns), k256 (contraction 2 D, same
 # matmul count), rowmax (one max over the chunk's rows), nowait (no page DMA).
-_K17_ITEMS = ("cb", "cn", "probe_nomm", "probe_half", "probe_k256", "probe_rowmax", "probe_nowait")
+_K17_ITEMS = ("cb", "cn", "pk", "probe_zk", "probe_nomm", "probe_half", "probe_k256", "probe_rowmax", "probe_nowait")
 _K17_LOGGED = False
 
 
@@ -555,6 +556,9 @@ def _k17_probe(items, q, page_keys, num_pages) -> jax.Array:
             axis=0,
         )  # [n, D]
         return jnp.concatenate([m] * (block_q // m.shape[1]), axis=1)
+    if "probe_zk" in items:
+        zero = jnp.zeros((), jnp.bfloat16)
+        return _chunk_maxima_unpaired(q, lambda j: page_keys(j) * zero, num_pages)
     if "probe_half" in items:
         m = _chunk_maxima_unpaired(q[: block_q // 2], page_keys, num_pages)
         return jnp.concatenate([m, m], axis=1)
