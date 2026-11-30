@@ -99,6 +99,7 @@ layers after model load when `USE_MOE_TP_DECODE_NVFP4_KERNEL=1` and
 | `TPU_MOE_TP_DECODE_FAST` | `1` | Uses packed-key top-k routing, vector active-expert compaction, and peeled 4-slot ring scheduling (bitwise identical to `0`). |
 | `TPU_MOE_TP_DECODE_HBM_OPERANDS` | `drafter` | Pins large weight operands to HBM on armed layers (`''`, `'0'`, `'drafter'`, or `'all'`). |
 | `ENABLE_EXPERT_PARALLEL` / `TPU_MOE_EP_TP_SIZE` | `false` / unset | Configures `EP x TP` sharding (`ep_size * tp_size == n_ranks`, e.g. `EP2xTP4` with `TPU_MOE_EP_TP_SIZE=4`). |
+| `TPU_MOE_TP_DECODE_SMALL_AR` | `0` | In the `m = 16` bucket, the in-kernel all-reduce sends 3-4 valid rows (the c1 decode step) as a one-shot of those rows alone, summed in rank order (bitwise identical to `0`). Takes effect only where the fold covers fewer than 4 rows (e.g. 8 ranks at hidden 6144); other buckets and row counts are unchanged. Kernel names gain `-small_4`. |
 
 ## Flag precedence
 

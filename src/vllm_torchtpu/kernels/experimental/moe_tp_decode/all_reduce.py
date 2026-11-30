@@ -51,6 +51,15 @@ piece's sum waits for an earlier piece's all-gather. Every element gets the
 same sum and lands in the same place, so the output bits are the same. The
 fold path (one lane group per chunk) stays serial.
 
+Small one-shot (spec.small_rows, TPU_MOE_TP_DECODE_SMALL_AR): in the bucket of
+tile_rows rows, fold_rows < n_valid <= small_rows (the c1 decode step's 3-4
+valid rows) skip the reduce-scatter and all-gather: every rank stores its
+valid rows in its own slot of a [n, small_rows, h] buffer, copies them to the
+same slot of every other rank's buffer, and sums the n slots in rank order in
+f32, rounded once to bf16 -- the sum every other path computes, so the same
+bits. It moves (n - 1) x small_rows rows per rank instead of the full path's
+two-shot over tile_rows rows.
+
 n_valid must be the same on every rank (one replicated value). The barrier
 semaphore gets one signal from every rank at entry and is waited for n
 signals before each path's first remote copy, so every peer's buffers are
@@ -74,6 +83,9 @@ VMEM_FRACTION = 0.75
 _MESH = pl.DeviceIdType.MESH
 # `standalone` asks for this multiple of its planned bytes.
 _STANDALONE_HEADROOM = 2.0
+# Valid rows of the c1 decode step (one request, 1 + 3 MTP tokens): the most the
+# small one-shot takes.
+SMALL_ROWS = 4
 
 
 def tiled_bytes(shape, dtype, info) -> int:
@@ -111,6 +123,7 @@ class AllReduceSpec:
     lanes: int
     pair_rows: int = 0  # 0, tile_rows or m: fewest rows gathered by chip pairs
     piece_rows: int = 0  # 0 or fewest rows exchanged by lane-group piece
+    small_rows: int = 0  # 0, or the most valid rows the small one-shot takes
 
     @property
     def chunk(self) -> int:
@@ -140,12 +153,21 @@ class AllReduceSpec:
 
 
 def make_spec(
-    n: int, m: int, h: int, pair_rows: int = 0, piece_rows: int = 0
+    n: int,
+    m: int,
+    h: int,
+    pair_rows: int = 0,
+    piece_rows: int = 0,
+    *,
+    small_ar: bool = False,
 ) -> AllReduceSpec:
     """pair_rows: the trim and full paths that exchange at least this many
     rows all-gather by chip pairs (0: none). piece_rows: the trim and full
     paths that exchange at least this many rows exchange by lane-group piece
-    (0: none; none when a chunk is one lane group)."""
+    (0: none; none when a chunk is one lane group). small_ar: the small one-shot
+    for n_valid in (fold_rows, SMALL_ROWS], in the tile_rows bucket only (a
+    larger bucket never holds so few valid rows, and its VMEM plan stays as
+    it is)."""
     info = pltpu.get_tpu_info()
     if not supported(n, m, h, info):
         raise ValueError(
@@ -170,7 +192,11 @@ def make_spec(
             f"the piece exchange needs at most {n} lane groups per chunk, not "
             f"{lane_groups}"
         )
-    return AllReduceSpec(n, m, h, tile_rows, info.num_lanes, pair_rows, piece_rows)
+    lo = tile_rows // lane_groups if lane_groups >= 2 else 0
+    small_rows = SMALL_ROWS if small_ar and m == tile_rows and lo < SMALL_ROWS else 0
+    return AllReduceSpec(
+        n, m, h, tile_rows, info.num_lanes, pair_rows, piece_rows, small_rows
+    )
 
 
 def kernel_name(spec: AllReduceSpec) -> str:
@@ -179,6 +205,8 @@ def kernel_name(spec: AllReduceSpec) -> str:
         name += f"-pairs_{spec.pair_rows}"
     if spec.piece_rows:
         name += f"-pieces_{spec.piece_rows}"
+    if spec.small_rows:
+        name += f"-small_{spec.small_rows}"
     return name
 
 
@@ -206,7 +234,18 @@ def check_chip_pairs(places) -> None:
 
 def _scratch_names(spec: AllReduceSpec) -> tuple[str, ...]:
     fold = ("q",) if spec.fold else ()
-    return ("recv", "red", *fold, "rs_send", "rs_recv", "ag_send", "ag_recv", "loc")
+    small = ("small",) if spec.small_rows else ()
+    return (
+        "recv",
+        "red",
+        *fold,
+        "rs_send",
+        "rs_recv",
+        "ag_send",
+        "ag_recv",
+        "loc",
+        *small,
+    )
 
 
 def scratch_shapes(spec: AllReduceSpec) -> list:
@@ -229,6 +268,7 @@ def scratch_shapes(spec: AllReduceSpec) -> list:
         *[pltpu.SemaphoreType.DMA((n,)) for _ in range(3)],
         pltpu.SemaphoreType.DMA((ag_recv,)),
         pltpu.SemaphoreType.DMA((2,)),
+        *([pltpu.VMEM((n, spec.small_rows, spec.h), BF16)] if spec.small_rows else []),
     ]
 
 
@@ -241,6 +281,9 @@ def vmem_bytes(spec: AllReduceSpec, info) -> int:
     if spec.fold:
         block = (spec.tile_rows, h // spec.lane_groups)
         total += t(block, BF16) + (spec.lane_groups + 1) * t(block, F32)
+    if spec.small_rows:
+        rows = spec.small_rows
+        total += t((n, rows, h), BF16) + 2 * t((rows, h), F32)
     return total
 
 
@@ -590,6 +633,29 @@ def _exchange_pairs_pieces(spec, me, buf, rows, cols, s):
         copy.wait_send()
 
 
+def _small_one_shot(spec, me, nv, partial, out_ref, s, barrier):
+    """The small one-shot (see the module docstring): my valid rows into slot
+    `me` of every rank's buffer, then the f32 sum of the n slots in rank
+    order, rounded once; rows >= nv come out +0."""
+    rows, n, m = spec.small_rows, spec.n, spec.m
+    buf = s["small"]
+    buf.at[me][...] = _masked(partial, nv, rows, BF16)
+    pl.semaphore_wait(barrier, n)
+    sends = _send_all(
+        spec, me, lambda t: buf.at[me], lambda q: buf.at[q], s["rs_send"], s["rs_recv"]
+    )
+    _recv_all(spec, me, lambda q: buf.at[q], s["rs_recv"])
+    total = _sum_slots(lambda q: buf[q], n).astype(BF16)
+    row = lax.broadcasted_iota(jnp.int32, total.shape, 0)
+    out_ref[pl.ds(0, rows), :] = jnp.where(row < nv, total.astype(F32), 0.0).astype(
+        out_ref.dtype
+    )
+    if m > rows:
+        out_ref[pl.ds(rows, m - rows), :] = jnp.zeros((m - rows, spec.h), out_ref.dtype)
+    for copy in sends:
+        copy.wait_send()
+
+
 def _run_path(spec, kind, me, nv, partial, out_ref, s, barrier):
     """One row path (fold / trim / full): stage, barrier wait, exchange."""
     m, h, tr = spec.m, spec.h, spec.tile_rows
@@ -658,6 +724,13 @@ def epilogue(spec: AllReduceSpec, rank, n_valid, partial, out_ref, scr) -> None:
             _run_path(spec, "fold", rank, nv, partial, out_ref, s, barrier)
 
         lo = spec.fold_rows
+    if spec.small_rows:
+
+        @pl.when((nv > lo) & (nv <= spec.small_rows))
+        def _small_path():
+            _small_one_shot(spec, rank, nv, partial, out_ref, s, barrier)
+
+        lo = spec.small_rows
     if tr < m:
 
         @pl.when((nv > lo) & (nv <= tr))
@@ -727,10 +800,13 @@ def selftest_inputs(spec: AllReduceSpec) -> np.ndarray:
 
 
 def selftest_row_counts(spec: AllReduceSpec) -> list[int]:
-    """One n_valid per row path: full, fold, trim (where they exist), zero."""
+    """One n_valid per row path: full, fold, small one-shot, trim (where they
+    exist), zero."""
     counts = [spec.m]
     if spec.fold:
         counts.append(spec.fold_rows)
+    if spec.small_rows:
+        counts.append(spec.small_rows)
     if spec.tile_rows < spec.m:
         counts.append(spec.tile_rows)
     return [*counts, 0]

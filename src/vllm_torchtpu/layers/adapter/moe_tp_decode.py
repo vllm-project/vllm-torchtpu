@@ -129,7 +129,7 @@ _E0_BUFFERS: dict[tuple[str, int], torch.Tensor] = {}
 _ROTATED_PLACES: dict[Any, list | None] = {}
 # (rows, hidden, chip-pair rows, piece rows) of every all-reduce the
 # self-test has passed, across the TP decode MoE adapters.
-_SELFTESTED_BUCKETS: set[tuple[int, int, int, int]] = set()
+_SELFTESTED_BUCKETS: set[tuple[int, ...]] = set()
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1078,19 +1078,27 @@ def _e0_tensor(device: torch.device, experts_start: int) -> torch.Tensor:
 
 
 def _selftest(
-    topo: _Topology, buckets, device, ag_pairs: int = 0, pieces: int = 0
+    topo: _Topology,
+    buckets,
+    device,
+    ag_pairs: int = 0,
+    pieces: int = 0,
+    *,
+    small_ar: bool = False,
 ) -> list[tuple[int, int, int]]:
     """Run the kernel's all-reduce alone for every armed (rows, hidden) and row
-    path through the op's mesh and rank operand, with the kernel's chip-pair
-    and piece settings; returns this rank's failing (rows, hidden, n_valid).
-    Collective: every rank makes the same calls."""
+    path through the op's mesh and rank operand, with the kernel's chip-pair,
+    piece and small one-shot settings; returns this rank's failing (rows,
+    hidden, n_valid). Collective: every rank makes the same calls."""
     n_ranks = int(topo.mesh.size)
     rank = _rank_tensor(device, topo.mesh_index)
     failures = []
     faulthandler.dump_traceback_later(SELFTEST_TIMEOUT_S, exit=True)
     try:
         for m, h in buckets:
-            spec = all_reduce.make_spec(n_ranks, m, h, ag_pairs, pieces)
+            spec = all_reduce.make_spec(
+                n_ranks, m, h, ag_pairs, pieces, small_ar=small_ar
+            )
             op = _selftest_op(topo.mesh, spec)
             x = all_reduce.selftest_inputs(spec)
             mine = torch.from_numpy(x[topo.mesh_index]).to(torch.bfloat16).to(device)
@@ -1255,6 +1263,9 @@ def _arm_layers(
     ).hexdigest()[:16]
     mesh_index = -1 if isinstance(topo, str) else topo.mesh_index
     _check_ranks_agree(dict(sig=sig, mesh_index=mesh_index, armed=len(plan)))
+    # The NVFP4 op's small one-shot (TPU_MOE_TP_DECODE_SMALL_AR); the FP8 op has
+    # none.
+    small_ar = any(getattr(adm.statics, "small_ar", False) for _, adm in plan)
     if plan and ag_pairs > 0:
         assert not isinstance(topo, str)
         places = _chip_places(topo)
@@ -1273,20 +1284,32 @@ def _arm_layers(
         assert not isinstance(topo, str)
         if topo.mesh not in _ROTATED_PLACES:
             _ROTATED_PLACES[topo.mesh] = _rotated_places(topo)
+    # A bucket is covered per (rows, hidden, chip pairs, pieces), and per small
+    # one-shot when an armed op asks for it; without it the keys are unchanged.
+    small_key = (True,) if small_ar else ()
     uncovered = [
-        b for b in buckets if (*b, ag_pairs, pieces) not in _SELFTESTED_BUCKETS
+        b
+        for b in buckets
+        if (*b, ag_pairs, pieces, *small_key) not in _SELFTESTED_BUCKETS
     ]
     if plan and uncovered:
         assert not isinstance(topo, str)
         device = plan[0][0].routed_experts.w13_weight.device
-        failures = _selftest(topo, uncovered, device, ag_pairs, pieces)
+        # Without the small one-shot, the self-test call is unchanged.
+        failures = (
+            _selftest(topo, uncovered, device, ag_pairs, pieces, small_ar=True)
+            if small_ar
+            else _selftest(topo, uncovered, device, ag_pairs, pieces)
+        )
         seen = _gather(dict(mesh_index=topo.mesh_index, failures=failures))
         if any(s["failures"] for s in seen):
             raise RuntimeError(
                 f"{log_tag}: the all-reduce self-test failed (per rank: mesh "
                 f"index, failing (rows, hidden, n_valid)): {seen}"
             )
-        _SELFTESTED_BUCKETS.update((*b, ag_pairs, pieces) for b in uncovered)
+        _SELFTESTED_BUCKETS.update(
+            (*b, ag_pairs, pieces, *small_key) for b in uncovered
+        )
     for runner, adm in plan:
         assert not isinstance(topo, str)
         layer = runner.routed_experts

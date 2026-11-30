@@ -52,6 +52,7 @@ _OPS: dict[tuple, Any] = {}
 class _OpStatics(fp8_decode._OpStatics):
     split_meta: bool = True
     w2_n_chunk: int = 2048
+    small_ar: bool = False
 
 
 def moe_tp_decode_nvfp4_supported(quant_method: Any) -> bool:
@@ -148,6 +149,8 @@ def _admit(
         build_statics=lambda base, _rnr, _hid, _topk, _scales, _shared: _OpStatics(
             **base,
             split_meta=bool(envs.TPU_MOE_TP_DECODE_SPLIT_META),
+            # The all-reduce's small one-shot in the 16-row bucket (same bits).
+            small_ar=bool(envs.TPU_MOE_TP_DECODE_SMALL_AR),
         ),
         proposed_routed=proposed_routed,
         pre_load=pre_load,
@@ -207,6 +210,7 @@ def _op_body(
             topk=statics.topk,
             n_ranks=n_ranks,
             w2_n_chunk=statics.w2_n_chunk,
+            small_ar=statics.small_ar,
         ),
         decode_fn=lambda x, scores, bias, n_valid, rank, *weights_and_e0: (
             kernel.moe_tp_decode_nvfp4(
@@ -223,6 +227,7 @@ def _op_body(
                 hbm_operands=statics.hbm_operands,
                 split_meta=statics.split_meta,
                 w2_n_chunk=statics.w2_n_chunk,
+                small_ar=statics.small_ar,
             )
         ),
         above_fn=above_fn,

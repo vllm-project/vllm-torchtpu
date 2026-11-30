@@ -4660,3 +4660,52 @@ def test_c1_pre_load_admission_preserves_block16_and_bit_exact_fallback(monkeypa
         setattr(s_mlp.down_proj, flipped_attr, True)
     assert adapter.arm(_Model(r_online)) == 1
     assert adapter.moe_tp_decode_nvfp4_supported(r_online._quant_method) is True
+
+
+@pytest.mark.parametrize("small_ar", [False, True])
+def test_op_body_hands_small_ar_to_the_kernel(monkeypatch, small_ar):
+    """TPU_MOE_TP_DECODE_SMALL_AR: the op's statics.small_ar reaches the
+    kernel call in the op body's decode path (traced on CPU with the kernel
+    replaced by a recorder), and it is False when the switch is off."""
+    from vllm_torchtpu.layers.adapter import moe_tp_decode_nvfp4 as adapter
+
+    monkeypatch.setattr(pltpu, "get_tpu_info", _tpu7x)
+    seen = []
+
+    def recorder(x, *args, **kwargs):
+        seen.append(kwargs.get("small_ar"))
+        return jnp.zeros(x.shape, jnp.bfloat16)
+
+    monkeypatch.setattr(kernel, "moe_tp_decode_nvfp4", recorder)
+    monkeypatch.setattr(kernel, "can_use_moe_tp_decode_nvfp4", lambda *a, **k: True)
+    cfg = SMALL_TP8
+    statics = adapter._OpStatics(
+        topk=cfg["topk"],
+        routed_scale=ROUTED_SCALE,
+        activation="silu",
+        use_sparse_core=False,
+        onehot_threshold=0,
+        use_ep=False,
+        router_bias=False,
+        fast=True,
+        small_ar=small_ar,
+    )
+    mesh = Mesh(np.asarray(jax.devices()[:1]), ("d",))
+    specs = (P("d"), P("d"), P(), P()) + (P("d"),) * 10
+    body = adapter._op_body(statics, N_RANKS, "d")
+    fn = jax.shard_map(
+        body, mesh=mesh, in_specs=specs, out_specs=P("d"), check_vma=False
+    )
+    sds = jax.ShapeDtypeStruct
+    shps = _shapes(4, cfg)
+    args = (
+        shps[0],
+        shps[1],
+        shps[2],
+        sds((64,), jnp.bool_),
+        *shps[3:],
+        sds((1, 1), jnp.int32),
+        sds((1, 1), jnp.int32),
+    )
+    jax.eval_shape(fn, *args)
+    assert seen and all(v is small_ar for v in seen), seen
