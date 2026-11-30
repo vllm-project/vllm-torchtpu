@@ -14,11 +14,13 @@
 """Out-of-tree (OOT) custom operator layers and wrappers for
 Multi-Head Latent Attention (MLA)."""
 
+from functools import partial
 from typing import Any, ClassVar, cast
 
 import jax
 import jax.numpy as jnp
 import torch
+from jax.experimental.pallas import tpu as pltpu
 from torch.nn import Parameter
 from torch.tpu import pallas
 from vllm.config import CacheConfig, get_current_vllm_config_or_none
@@ -47,12 +49,14 @@ from vllm_torchtpu.distributed.dcp import get_dcp_group, get_or_create_dcp_mesh
 from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import (
     DCP_AXIS_NAME,
     KVLayout,
+    cache_page_size,
     coalesced_kv_append,
     coalesced_kv_append_dcp,
     cp_rank_as_data,
     get_kv_cache_shape,
     indexer_kv_layout,
     kv_cache_append,
+    select_with_prefill_page_window,
     streamindex_topk,
     streamindex_topk_dcp,
 )
@@ -95,6 +99,39 @@ STREAMIDX_KV_PAGES_PER_BLOCK = (2, 2, 2)
 STREAMIDX_QUERIES_PER_BLOCK = (1, 128, 128)
 # MIXED-pass KV pages per block for small buckets when only the bq knob is set.
 STREAMIDX_SMALL_BUCKET_DEFAULT_BKVP = 8
+# Validated TPU7x envelope for narrowing StreamIndex's score width on short
+# prefill steps (64 pages x 1,024 tokens = 65,536 tokens). Restricted to the
+# measured chip generation and serving geometry until full-model A/B coverage
+# exists for other generations and page/bucket shapes.
+STREAMIDX_PREFILL_WINDOW_PAGES = 64
+STREAMIDX_PREFILL_WINDOW_PAGE_SIZE = 1024
+STREAMIDX_PREFILL_WINDOW_TOPK = 2048
+STREAMIDX_PREFILL_WINDOW_BUCKETS = (256, 1024)
+
+
+def _uses_prefill_page_window(
+    *,
+    num_tokens: int,
+    topk: int,
+    kv_layout: KVLayout,
+    cache_kv: jax.Array,
+    kv_pages_per_block: tuple[int, int, int],
+) -> bool:
+    """Whether a StreamIndex call falls in the validated TPU7x page-window envelope."""
+    if not (
+        topk == STREAMIDX_PREFILL_WINDOW_TOPK
+        and num_tokens in STREAMIDX_PREFILL_WINDOW_BUCKETS
+        and kv_layout == KVLayout.SEQ_ALONG_LANE
+        and kv_pages_per_block == STREAMIDX_KV_PAGES_PER_BLOCK
+    ):
+        return False
+    if cache_page_size(cache_kv, kv_layout) != STREAMIDX_PREFILL_WINDOW_PAGE_SIZE:
+        return False
+    try:
+        chip_version = pltpu.get_tpu_info().chip_version
+    except ValueError:
+        return False
+    return chip_version == pltpu.ChipVersion.TPU_7X
 
 
 def _streamidx_block_sizes(
@@ -530,14 +567,17 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
             kv_pages_per_block, queries_per_block = _streamidx_block_sizes(
                 q.shape[0], *small_bucket
             )
-            topk_indices = streamindex_topk(
+            chunk_slot = streamidx_config.chunked_scheduling_group_slot(
+                scheduling_group_slot, q.shape[0], chunk_tokens
+            )
+            select = partial(
+                streamindex_topk,
                 q,
                 weights,
                 cache_kv,
                 seq_lens,
-                page_indices,
-                cu_q_lens,
-                distribution,
+                cu_q_lens=cu_q_lens,
+                distribution=distribution,
                 k=topk,
                 compression_ratio=1,
                 num_kv_pages_per_block=kv_pages_per_block,
@@ -545,10 +585,36 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 enable_early_exit=STREAMIDX_ENABLE_EARLY_EXIT,
                 kv_layout=kv_layout,
                 chunk_tokens=chunk_tokens,
-                scheduling_group_slot=streamidx_config.chunked_scheduling_group_slot(
-                    scheduling_group_slot, q.shape[0], chunk_tokens
-                ),
+                scheduling_group_slot=chunk_slot,
             )
+            if _uses_prefill_page_window(
+                num_tokens=q.shape[0],
+                topk=topk,
+                kv_layout=kv_layout,
+                cache_kv=cache_kv,
+                kv_pages_per_block=kv_pages_per_block,
+            ):
+                select_window = None
+                if chunk_slot is not None:
+                    window_slot = (
+                        streamidx_config.MAX_SCHEDULING_GROUP_SLOT - chunk_slot
+                    )
+                    assert window_slot > chunk_slot, (
+                        f"chunk scheduling slot {chunk_slot} overlaps paired "
+                        f"window slot {window_slot}"
+                    )
+                    select_window = partial(select, scheduling_group_slot=window_slot)
+                topk_indices = select_with_prefill_page_window(
+                    select,
+                    page_indices,
+                    seq_lens,
+                    distribution,
+                    page_size=cache_page_size(cache_kv, kv_layout),
+                    window_pages=STREAMIDX_PREFILL_WINDOW_PAGES,
+                    select_window=select_window,
+                )
+            else:
+                topk_indices = select(page_indices)
             return cache_kv, topk_indices
 
         jax_op = pallas.jax_op(op_name, _streamidx_topk_jax, donate_argnums=(2,))
@@ -1107,8 +1173,8 @@ class VllmTPUMLAAttention(MLAAttention):
         )
 
         if original_mla_get_backend is not None:
-            mla_attention.get_mla_prefill_backend = (
-                lambda config: TPUDummyMLAPrefillBackend
+            mla_attention.get_mla_prefill_backend = lambda config: (
+                TPUDummyMLAPrefillBackend
             )
         if original_selector_get_backend is not None:
             selector.get_mla_prefill_backend = lambda config: TPUDummyMLAPrefillBackend
