@@ -433,7 +433,10 @@ class Qwen3_5MoeForCausalLM(nn.Module):
             m.shared_expert.down_proj = TpuRowParallelLinear(
                 shared_intermediate_size, hidden_size, tp_size=tp_size
             )
-            m.experts = RoutedExperts(
+            # Mirror VllmMoERunner, which nests RoutedExperts at
+            # mlp.experts.routed_experts.
+            m.experts = nn.Module()
+            m.experts.routed_experts = RoutedExperts(
                 num_experts=num_experts,
                 hidden_size=hidden_size,
                 intermediate_size=moe_intermediate_size,
@@ -523,7 +526,10 @@ def build_qwen2_hf_weights(
     g = torch.Generator().manual_seed(seed)
     hd = hidden_size // num_heads
     q_d, kv_d = num_heads * hd, num_kv_heads * hd
-    r = lambda *s: torch.randn(s, generator=g, dtype=torch.bfloat16)  # noqa: E731
+
+    def r(*s: int) -> torch.Tensor:
+        return torch.randn(s, generator=g, dtype=torch.bfloat16)
+
     w = {
         "model.embed_tokens.weight": r(vocab_size, hidden_size),
         "model.layers.0.input_layernorm.weight": r(hidden_size),

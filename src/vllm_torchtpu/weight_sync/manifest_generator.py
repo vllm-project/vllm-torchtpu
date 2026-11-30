@@ -14,22 +14,25 @@
 """Model-agnostic ``weight_mapping`` manifest generator via layer reflection.
 
 Walks ``model.named_parameters(remove_duplicate=False)`` and dispatches each
-parameter by its exact owning vLLM/TorchTPU module class, resolving HF source
-keys via ``hf_to_vllm_mapper`` and ``packed_modules_mapping``. Fails closed
-with ``NotImplementedError`` on unsupported layers, quantization, PP/PCP/DCP > 1,
+parameter by its exact owning vLLM/TorchTPU module class (plus 1D head-sharded
+``A_log``/``dt_bias`` leaf names), resolving HF source keys via
+``hf_to_vllm_mapper`` and ``packed_modules_mapping``. Fails closed with
+``NotImplementedError`` on unsupported layers, quantization, PP/PCP/DCP > 1,
 EPLB, LoRA, speculative decoding, DP vocab parallel, custom expert placement,
-active vision/MTP, or unclaimed parameters. Pure PyTorch only (zero JAX imports).
+active vision/MTP, or unclaimed parameters. No top-level JAX imports (``utils``
+is imported lazily in ``_resolve_parallel`` only when ``parallel_config`` is
+supplied).
 """
 
 from __future__ import annotations
 
 import json
-import os
 from collections.abc import Callable
 from typing import Any
 
 import torch
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.rl.weight_conversion import (
     SCHEMA_VERSION,
     TMP_KEY_PREFIX,
@@ -273,8 +276,6 @@ def _check_supported(
         if int(getattr(eplb_cfg, "num_redundant_experts", 0) or 0) > 0:
             raise NotImplementedError("EPLB redundant experts are not supported.")
 
-    from vllm_torchtpu import envs
-
     if envs.TPU_EXPERT_PLACEMENT:
         raise NotImplementedError(
             f"TPU_EXPERT_PLACEMENT={envs.TPU_EXPERT_PLACEMENT!r} is not supported."
@@ -374,8 +375,7 @@ def _resolve_parallel(
 
         dp = int(get_dp_size(parallel_config))
     else:
-        # Mirrors utils.get_dp_size() without importing utils/JAX on CPU hosts.
-        dp = int(os.environ.get("TORCH_TPU_DP_SIZE", "0") or 0) or 1
+        dp = 1
 
     if ep_size is not None:
         ep = int(ep_size)
@@ -408,6 +408,12 @@ def _resolve_parallel(
 def _make_to_hf_key(model: torch.nn.Module) -> Callable[[str], str]:
     """Invert vLLM's ``hf_to_vllm_mapper`` prefixes (with VLM fallback)."""
     mapper = getattr(model, "hf_to_vllm_mapper", None)
+    for attr in ("orig_to_new_substr", "orig_to_new_suffix"):
+        if getattr(mapper, attr, None):
+            raise NotImplementedError(
+                f"hf_to_vllm_mapper.{attr} is not supported; "
+                "only orig_to_new_prefix can be inverted safely."
+            )
     prefixes = getattr(mapper, "orig_to_new_prefix", None)
     inv_prefixes: list[tuple[str, str]] = (
         [(new, orig) for orig, new in prefixes.items() if new and new != orig]
@@ -642,9 +648,14 @@ def _gdn_rule(
             # Already split into one HF tensor per segment
             src_keys = [to_hf(f"{pfx}{s}.{leaf}") for s in packed_leaves]
             seg_s = sizes
-        else:
+        elif not packed_leaves:
             # Single fused HF tensor (e.g. conv1d)
             src_keys, seg_s = [to_hf(name)], [sum(sizes)]
+        else:
+            raise NotImplementedError(
+                f"Unsupported packed_modules_mapping {packed_leaves!r} for "
+                f"GDN parameter {name!r} with {len(sizes)} segments."
+            )
         return _fused_col_rules(
             name, src_keys, seg_s, [1] * len(src_keys), 1, tail, flipped=flipped
         )
@@ -662,13 +673,18 @@ def _gdn_rule(
     elif packed_leaves and len(packed_leaves) == len(sizes):
         # One HF tensor per segment; pass straight into _fused_col_rules
         seg_inputs = [to_hf(f"{pfx}{s}.{leaf}") for s in packed_leaves]
-    else:
+    elif not packed_leaves:
         # Single fused HF tensor (e.g. conv1d): split into segments for TP
         raw = [f"{TMP_KEY_PREFIX}{name}:raw{i}" for i in range(len(sizes))]
         rules.append(
             _rule([to_hf(name)], raw, [{"split": {"axis": 0, "sizes": sizes}}])
         )
         seg_inputs = raw
+    else:
+        raise NotImplementedError(
+            f"Unsupported packed_modules_mapping {packed_leaves!r} for "
+            f"GDN parameter {name!r} with {len(sizes)} segments."
+        )
     rules.extend(
         _fused_col_rules(name, seg_inputs, sizes, reps, layer_tp, tail, flipped=flipped)
     )
@@ -881,6 +897,10 @@ def generate_manifest_dict(
     expert_axis_grouped: bool = True,
 ) -> dict[str, Any]:
     """Generate a validated ``weight_mapping`` manifest dict for ``model``."""
+    if parallel_config is None and vllm_config is not None:
+        parallel_config = getattr(vllm_config, "parallel_config", None)
+    if model_config is None and vllm_config is not None:
+        model_config = getattr(vllm_config, "model_config", None)
     _check_supported(model, parallel_config, model_config, vllm_config=vllm_config)
     tp, _, ep = _resolve_parallel(model, parallel_config, tp_size, dp_size, ep_size)
     to_hf = _make_to_hf_key(model)

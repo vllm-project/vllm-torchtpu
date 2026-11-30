@@ -118,7 +118,26 @@ def test_qwen2_dense_parity_and_roundtrip(
 
     # Bit-exact parity across every TP rank via contiguous slicing
     kv_rep = max(1, tp_size // num_kv_heads)
+    pad_vocab = padded_vocab - 64
+    embed_global = hf["model.embed_tokens.weight"]
+    if pad_vocab > 0:
+        embed_global = torch.cat(
+            [embed_global, torch.zeros(pad_vocab, 64, dtype=embed_global.dtype)], dim=0
+        )
+    lm_head_global = None
+    if not tie_word_embeddings:
+        lm_head_global = hf["lm_head.weight"]
+        if pad_vocab > 0:
+            lm_head_global = torch.cat(
+                [
+                    lm_head_global,
+                    torch.zeros(pad_vocab, 64, dtype=lm_head_global.dtype),
+                ],
+                dim=0,
+            )
+
     for r in range(tp_size):
+        coords = {"tp": (r, tp_size)}
         q_w = hf["model.layers.0.self_attn.q_proj.weight"].chunk(tp_size, dim=0)[r]
         k_w = hf["model.layers.0.self_attn.k_proj.weight"].chunk(
             tp_size // kv_rep, dim=0
@@ -131,9 +150,49 @@ def test_qwen2_dense_parity_and_roundtrip(
             "model.layers.0.self_attn.qkv_proj.weight",
             converted["model.layers.0.self_attn.qkv_proj.weight"],
             rules["model.layers.0.self_attn.qkv_proj.weight"]["sharding"],
-            {"tp": (r, tp_size)},
+            coords,
         )
         assert torch.equal(act_qkv, ref_qkv)
+
+        # Equal-width fused-column fast path (gate_up_proj)
+        g_w = hf["model.layers.0.mlp.gate_proj.weight"].chunk(tp_size, dim=0)[r]
+        u_w = hf["model.layers.0.mlp.up_proj.weight"].chunk(tp_size, dim=0)[r]
+        ref_gu = torch.cat([g_w, u_w], dim=0).transpose(0, 1).contiguous()
+        act_gu = slice_tensor_for_shard(
+            "model.layers.0.mlp.gate_up_proj.weight",
+            converted["model.layers.0.mlp.gate_up_proj.weight"],
+            rules["model.layers.0.mlp.gate_up_proj.weight"]["sharding"],
+            coords,
+        )
+        assert torch.equal(act_gu, ref_gu)
+
+        # Row-parallel flipped projections (o_proj, down_proj -> sharded [tp, None])
+        for row_k in (
+            "model.layers.0.self_attn.o_proj.weight",
+            "model.layers.0.mlp.down_proj.weight",
+        ):
+            ref_row = hf[row_k].chunk(tp_size, dim=1)[r].transpose(0, 1).contiguous()
+            act_row = slice_tensor_for_shard(
+                row_k, converted[row_k], rules[row_k]["sharding"], coords
+            )
+            assert torch.equal(act_row, ref_row)
+
+        # Vocab-parallel embedding (and untied lm_head), including right padding
+        act_emb = slice_tensor_for_shard(
+            "model.embed_tokens.weight",
+            converted["model.embed_tokens.weight"],
+            rules["model.embed_tokens.weight"]["sharding"],
+            coords,
+        )
+        assert torch.equal(act_emb, embed_global.chunk(tp_size, dim=0)[r])
+        if lm_head_global is not None:
+            act_lm = slice_tensor_for_shard(
+                "lm_head.weight",
+                converted["lm_head.weight"],
+                rules["lm_head.weight"]["sharding"],
+                coords,
+            )
+            assert torch.equal(act_lm, lm_head_global.chunk(tp_size, dim=0)[r])
 
 
 @pytest.mark.parametrize(
@@ -174,30 +233,42 @@ def test_qwen35_moe_2d_parity_and_roundtrip(
     rules = _rule_map(manifest)
 
     # Independent per-(ep, moe_tp)-rank value parity for RoutedExperts w13 & w2
-    w13 = converted["model.layers.0.mlp.experts.w13_weight"]
-    w2 = converted["model.layers.0.mlp.experts.w2_weight"]
+    # (nested under mlp.experts.routed_experts to match VllmMoERunner).
+    w13_key = "model.layers.0.mlp.experts.routed_experts.w13_weight"
+    w2_key = "model.layers.0.mlp.experts.routed_experts.w2_weight"
+    assert (
+        rules[w13_key]["source_keys"][0]
+        == "model.layers.0.mlp.experts.0.gate_proj.weight"
+    )
+    assert (
+        rules[w2_key]["source_keys"][0]
+        == "model.layers.0.mlp.experts.0.down_proj.weight"
+    )
+    w13 = converted[w13_key]
+    w2 = converted[w2_key]
     num_e, inter_total, hidden = 4, 192, 64
     e_per_ep = num_e // ep_size
     unpadded = inter_total // moe_tp_size
     aligned = ((unpadded + 127) // 128) * 128
     pad_amt = aligned - unpadded
+    routed0 = model.model.layers[0].mlp.experts.routed_experts
     for ep_r in range(ep_size):
         for mtp_r in range(moe_tp_size):
             coords = {"ep": (ep_r, ep_size), "moe_tp": (mtp_r, moe_tp_size)}
             local_w13 = slice_tensor_for_shard(
-                "model.layers.0.mlp.experts.w13_weight",
+                w13_key,
                 w13,
-                rules["model.layers.0.mlp.experts.w13_weight"]["sharding"],
+                rules[w13_key]["sharding"],
                 coords,
             )
             local_w2 = slice_tensor_for_shard(
-                "model.layers.0.mlp.experts.w2_weight",
+                w2_key,
                 w2,
-                rules["model.layers.0.mlp.experts.w2_weight"]["sharding"],
+                rules[w2_key]["sharding"],
                 coords,
             )
-            assert local_w13.shape == model.model.layers[0].mlp.experts.w13_weight.shape
-            assert local_w2.shape == model.model.layers[0].mlp.experts.w2_weight.shape
+            assert local_w13.shape == routed0.w13_weight.shape
+            assert local_w2.shape == routed0.w2_weight.shape
             # Reference per VllmUnquantizedFusedMoEMethod PWAL:
             # slice per (ep_r, mtp_r), right-pad each half to 128, transpose.
             ref_w13_list, ref_w2_list = [], []
@@ -279,7 +350,9 @@ def test_qwen35_moe_canonical_3d_stacked_roundtrip() -> None:
     manifest = json.loads(manifest_json)
     assert manifest["expert_axis_grouped"] is True
 
-    w13_rule = _rule_map(manifest)["model.layers.0.mlp.experts.w13_weight"]
+    w13_rule = _rule_map(manifest)[
+        "model.layers.0.mlp.experts.routed_experts.w13_weight"
+    ]
     assert w13_rule["source_keys"] == [
         "model.layers.0.mlp.experts.gate_proj.weight",
         "model.layers.0.mlp.experts.up_proj.weight",
@@ -297,7 +370,7 @@ def test_qwen35_moe_canonical_3d_stacked_roundtrip() -> None:
     _assert_round_trip(manifest_json, hf_3d)
 
 
-@pytest.mark.parametrize("tp_size", [1, 2])
+@pytest.mark.parametrize("tp_size", [1, 2, 4])
 def test_gdn_interleaved_ba_parity_and_roundtrip(tp_size: int) -> None:
     m = nn.Module()
     m.in_proj_ba = GdnInterleavedColumnParallelLinear(
@@ -417,8 +490,8 @@ def test_model_agnostic_reflection_and_config_edge_cases(
 
     # Cross-layer MoE stripe disagreement raises ValueError
     m_bad = Qwen3_5MoeForCausalLM(tp_size=2, ep_size=2, moe_tp_size=1)
-    m_bad.model.layers[1].mlp.experts.moe_config.ep_size = 1
-    m_bad.model.layers[1].mlp.experts.w13_weight = nn.Parameter(
+    m_bad.model.layers[1].mlp.experts.routed_experts.moe_config.ep_size = 1
+    m_bad.model.layers[1].mlp.experts.routed_experts.w13_weight = nn.Parameter(
         torch.zeros(4, 64, 512, dtype=torch.bfloat16), requires_grad=False
     )
     with pytest.raises(ValueError, match="MoE stripes"):
@@ -431,7 +504,7 @@ def test_model_agnostic_reflection_and_config_edge_cases(
     m_sq = Qwen3_5MoeForCausalLM(
         hidden_size=128, num_experts=2, moe_intermediate_size=128
     )
-    exp = m_sq.model.layers[0].mlp.experts
+    exp = m_sq.model.layers[0].mlp.experts.routed_experts
     exp.w13_weight = nn.Parameter(
         torch.zeros(2, 256, 128, dtype=torch.bfloat16), requires_grad=False
     )
@@ -440,12 +513,26 @@ def test_model_agnostic_reflection_and_config_edge_cases(
     )
     exp.quant_method = UnquantizedFusedMoEMethod()
     w2_rule = _rule_map(generate_manifest_dict(m_sq))[
-        "model.layers.0.mlp.experts.w2_weight"
+        "model.layers.0.mlp.experts.routed_experts.w2_weight"
     ]
     assert all("transpose" not in op for op in w2_rule["ops"])
     exp.quant_method = None
     with pytest.raises(NotImplementedError, match="ambiguous square"):
         generate_manifest(m_sq)
+
+    # Passing only vllm_config still extracts parallel_config and model_config
+    vc_only = SimpleNamespace(
+        parallel_config=SimpleNamespace(pipeline_parallel_size=2),
+        model_config=None,
+    )
+    with pytest.raises(NotImplementedError, match="PP"):
+        generate_manifest(Qwen2ForCausalLM(), vllm_config=vc_only)
+    vc_quant = SimpleNamespace(
+        parallel_config=None,
+        model_config=SimpleNamespace(quantization="fp8"),
+    )
+    with pytest.raises(NotImplementedError, match="Quantization"):
+        generate_manifest(Qwen2ForCausalLM(), vllm_config=vc_quant)
 
     # Optional submodules set to None are skipped cleanly
     m_opt = Qwen3_5MoeForCausalLM(num_experts=2, moe_intermediate_size=64)
@@ -544,14 +631,14 @@ def test_fail_closed_model_and_runtime_guards(monkeypatch: pytest.MonkeyPatch) -
 
     # RoutedExperts bias, swigluoai, non-divisible TP
     m_bias = Qwen3_5MoeForCausalLM(num_experts=2, moe_intermediate_size=64)
-    m_bias.model.layers[0].mlp.experts = RoutedExperts(
+    m_bias.model.layers[0].mlp.experts.routed_experts = RoutedExperts(
         num_experts=2, hidden_size=64, intermediate_size=64, has_bias=True
     )
     with pytest.raises(NotImplementedError, match="bias"):
         generate_manifest(m_bias)
 
     m_swi = Qwen3_5MoeForCausalLM(num_experts=2, moe_intermediate_size=64)
-    m_swi.model.layers[0].mlp.experts.activation = "swigluoai"
+    m_swi.model.layers[0].mlp.experts.routed_experts.activation = "swigluoai"
     with pytest.raises(NotImplementedError, match="swigluoai"):
         generate_manifest(m_swi)
 
@@ -560,7 +647,7 @@ def test_fail_closed_model_and_runtime_guards(monkeypatch: pytest.MonkeyPatch) -
     with pytest.raises(ValueError, match="evenly divisible"):
         generate_manifest(m_div, tp_size=4)
 
-    # Quantized GDN modules
+    # Quantized GDN modules & unexpected packed_modules_mapping length
     m_gdn = nn.Module()
     proj = GdnColumnParallelLinear(
         input_size=16, num_k_heads=2, num_v_heads=2, d_k=4, d_v=4, include_z=True
@@ -570,6 +657,21 @@ def test_fail_closed_model_and_runtime_guards(monkeypatch: pytest.MonkeyPatch) -
     with pytest.raises(NotImplementedError, match="Quantized method"):
         generate_manifest(m_gdn)
 
+    m_gdn_pack = nn.Module()
+    m_gdn_pack.packed_modules_mapping = {"in_proj_qkvz": ["a", "b", "c"]}
+    m_gdn_pack.in_proj_qkvz = GdnColumnParallelLinear(
+        input_size=16, num_k_heads=2, num_v_heads=2, d_k=4, d_v=4, include_z=True
+    )
+    with pytest.raises(NotImplementedError, match="packed_modules_mapping"):
+        generate_manifest(m_gdn_pack)
+
+    # hf_to_vllm_mapper substr/suffix fail closed
+    for mapper_attr in ("orig_to_new_substr", "orig_to_new_suffix"):
+        m_map = Qwen2ForCausalLM()
+        m_map.hf_to_vllm_mapper = SimpleNamespace(**{mapper_attr: {"a": "b"}})
+        with pytest.raises(NotImplementedError, match=mapper_attr):
+            generate_manifest(m_map)
+
     # Runtime guards: _tpu_dp_vocab, placement, fused shared, env var
     m_vocab = Qwen2ForCausalLM()
     m_vocab.model.embed_tokens._tpu_dp_vocab = True
@@ -577,12 +679,16 @@ def test_fail_closed_model_and_runtime_guards(monkeypatch: pytest.MonkeyPatch) -
         generate_manifest(m_vocab)
 
     m_place = Qwen3_5MoeForCausalLM(num_experts=2, moe_intermediate_size=64)
-    m_place.model.layers[0].mlp.experts.expert_placement_strategy = "round_robin"
+    m_place.model.layers[
+        0
+    ].mlp.experts.routed_experts.expert_placement_strategy = "round_robin"
     with pytest.raises(NotImplementedError, match="expert_placement_strategy"):
         generate_manifest(m_place)
 
     m_fused = Qwen3_5MoeForCausalLM(num_experts=2, moe_intermediate_size=64)
-    m_fused.model.layers[0].mlp.experts.expert_map_manager = SimpleNamespace(
+    m_fused.model.layers[
+        0
+    ].mlp.experts.routed_experts.expert_map_manager = SimpleNamespace(
         num_fused_shared_experts=1
     )
     with pytest.raises(NotImplementedError, match="fused shared experts"):
