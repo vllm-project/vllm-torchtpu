@@ -1685,6 +1685,7 @@ def streamindex_topk(
         "kv_layout",
         "chunk_tokens",
         "dcp_axis_name",
+        "local_window",
         "a2a_merge",
         "scheduling_group_slot",
     ),
@@ -1711,6 +1712,7 @@ def streamindex_topk_dcp(
     kv_layout: KVLayout | str = KVLayout.HEAD_ALONG_SUBLANE,
     chunk_tokens: int | None = None,
     dcp_axis_name: str = DCP_AXIS_NAME,
+    local_window: int = 0,
     a2a_merge: bool = False,
     scheduling_group_slot: int | None = None,
 ) -> jax.Array:
@@ -1779,6 +1781,8 @@ def streamindex_topk_dcp(
         query-token axis, which is orthogonal to the KV axis DCP shards, so the
         two compose.
       dcp_axis_name: name of the DCP mesh axis.
+      local_window: optional rank-local token capacity for the shorter scoring
+        path. A batch exceeding this capacity uses the full page table.
       a2a_merge: merge over the token axis with an `all_to_all` instead of over
         the candidate axis with an `all_gather`; see above. Same result.
       scheduling_group_slot: forwarded to `streamindex_topk`; see there.
@@ -1823,30 +1827,61 @@ def streamindex_topk_dcp(
         dcp_rank = cp_rank_as_data(dcp_axis_name, dcp_size)
         local_page_indices = jnp.mod(page_indices, jnp.int32(cache_kv.shape[0]))
 
-        idxs, scores = streamindex_topk(
-            q,
-            indexer_weights,
-            cache_kv,
-            seq_lens,
-            local_page_indices,
-            cu_q_lens,
-            distribution,
-            k=k,
-            compression_ratio=compression_ratio,
-            num_kv_pages_per_block=num_kv_pages_per_block,
-            num_queries_per_block=num_queries_per_block,
-            buffer_count=buffer_count,
-            vmem_limit_bytes=vmem_limit_bytes,
-            decode_req_batch_size=decode_req_batch_size,
-            enable_early_exit=False,
-            kv_layout=kv_layout,
-            chunk_tokens=chunk_tokens,
-            cp_size=dcp_size,
-            cp_rank=dcp_rank,
-            interleave_size=interleave_size,
-            return_scores=True,
-            scheduling_group_slot=scheduling_group_slot,
+        def score(table):
+            return streamindex_topk(
+                q,
+                indexer_weights,
+                cache_kv,
+                seq_lens,
+                table,
+                cu_q_lens,
+                distribution,
+                k=k,
+                compression_ratio=compression_ratio,
+                num_kv_pages_per_block=num_kv_pages_per_block,
+                num_queries_per_block=num_queries_per_block,
+                buffer_count=buffer_count,
+                vmem_limit_bytes=vmem_limit_bytes,
+                decode_req_batch_size=decode_req_batch_size,
+                enable_early_exit=False,
+                kv_layout=kv_layout,
+                chunk_tokens=chunk_tokens,
+                cp_size=dcp_size,
+                cp_rank=dcp_rank,
+                interleave_size=interleave_size,
+                return_scores=True,
+                scheduling_group_slot=scheduling_group_slot,
+            )
+
+        # Page tables use rank-local page ordinals with a separate row per
+        # request. Narrow all rows together and retain the original stride on
+        # the full-length path. Cache writes and candidate exchange stay shared.
+        page_size = (
+            cache_kv.shape[-1]
+            if KVLayout.parse(kv_layout) == KVLayout.SEQ_ALONG_LANE
+            else cache_kv.shape[1] * cache_kv.shape[2]
         )
+        pages = local_window // page_size
+        pages_per_seq, remainder = divmod(local_page_indices.size, seq_lens.size)
+        if (
+            compression_ratio == 1
+            and k <= pages * page_size
+            and not remainder
+            and 0 < pages < pages_per_seq
+        ):
+            table = local_page_indices.reshape(seq_lens.size, pages_per_seq)
+            # Only complete interleave stripes are counted, so even the rank
+            # owning the partial final stripe fits this page-table prefix.
+            max_global_tokens = (
+                pages * page_size // interleave_size * interleave_size * dcp_size
+            )
+            idxs, scores = lax.cond(
+                jnp.max(seq_lens) <= max_global_tokens,
+                lambda: score(table[:, :pages].reshape(-1)),
+                lambda: score(local_page_indices),
+            )
+        else:
+            idxs, scores = score(local_page_indices)
 
         if a2a_merge:
             # Stage 1. Rank `j` collects every rank's scores for token block

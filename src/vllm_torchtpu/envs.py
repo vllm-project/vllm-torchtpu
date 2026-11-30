@@ -112,6 +112,7 @@ if TYPE_CHECKING:
     TPU_MOE_ROUTER_TOPK: str = "rowmax"
     TPU_MOE_EP_HIER_RS: str = "off"
     TPU_MOE_EP_HIER_RS_FP8_STATIC_SCALE: float | None = None
+    TPU_GLM52_SGL_MOE_DECODE: bool = False
     USE_MOE_FUSED_EP_KERNEL: bool = False
     MOE_FUSED_EP_KERNEL_IMPL: str | None = None
     MOE_FUSED_EP_ENABLE_W4A8: bool = False
@@ -140,6 +141,7 @@ if TYPE_CHECKING:
     VLLM_TPU_RELOAD_COMPILED_EXECUTABLE: bool = False
     TPU_STREAMIDX_CHUNK_TOKENS: int | None = None
     TPU_SPEC_STATIC_VERIFY: bool = True
+    TPU_DCP_INDEXER_LOCAL_WINDOW: int = 0
     TPU_DCP_INDEXER_A2A_MERGE: bool = False
     TPU_DCP_INDEXER_A2A_MIN_TOKENS: int = 64
     TPU_STREAMIDX_SMALL_BUCKET_BQ: int | None = None
@@ -900,6 +902,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # program, instead of bracketing the per-rank compute with vLLM's
     # all-gather and reduce-scatter. The transport then overlaps the matmuls;
     # the reduce-scatter it replaces is otherwise fully exposed.
+    "TPU_GLM52_SGL_MOE_DECODE": env_bool("TPU_GLM52_SGL_MOE_DECODE"),
     "USE_MOE_FUSED_EP_KERNEL": lambda: (
         environment_variables["MOE_FUSED_EP_KERNEL_IMPL"]() is not None
         or env_bool("USE_MOE_FUSED_EP_KERNEL")()
@@ -1037,6 +1040,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_SPEC_STATIC_VERIFY": env_bool("TPU_SPEC_STATIC_VERIFY", default=True),
     # Merge the DCP indexer candidates with an all-to-all over the token axis
     # instead of an all-gather over the candidate axis. Same result.
+    "TPU_DCP_INDEXER_LOCAL_WINDOW": env_nonnegative_int(
+        "TPU_DCP_INDEXER_LOCAL_WINDOW", 0
+    ),
     "TPU_DCP_INDEXER_A2A_MERGE": env_bool("TPU_DCP_INDEXER_A2A_MERGE", default=False),
     # Smallest padded token bucket that takes the all-to-all merge when
     # TPU_DCP_INDEXER_A2A_MERGE is on. The bucket is static, so each compiled

@@ -230,6 +230,40 @@ def _build_op(
         # bf16 gate output -- which is what the model's gate matmul produces --
         # fails inside the kernel on a dtype mismatch. Widen at the boundary;
         # softmax runs in f32 on this path anyway.
+        # The SGL decode tile is tuned for 24 distinct verify rows per EP rank.
+        # Leave prefill, different placements and other routers on the native op.
+        if (
+            envs.TPU_GLM52_SGL_MOE_DECODE
+            and weight_format == "fp8"
+            and activation == "silu"
+            and scoring_fn == "sigmoid"
+            and topk == 8
+            and has_score_bias
+            and not has_hash_ids
+            and sorted_gather is None
+            and mesh.size == 32
+            and w1.shape == (256, 6144, 4096)
+            and x.shape == (48 * 32, 6144)
+            and token_replica_groups
+            and all(len(group) == 2 for group in token_replica_groups)
+        ):
+            from vllm_torchtpu.kernels.experimental.glm52_moe.decode import decode
+
+            return decode(
+                x,
+                w1,
+                w2,
+                w1_scale,
+                w2_scale,
+                gating,
+                rank,
+                bias_kw["score_bias"],
+                mesh=mesh,
+                groups=token_replica_groups,
+                mesh_ep_ranks=mesh_expert_order,
+                scale=routed_scaling_factor,
+                renormalize=renormalize,
+            )
         return fused_ep_moe_v2(
             x,
             w1,

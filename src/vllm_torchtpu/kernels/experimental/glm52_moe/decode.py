@@ -1,0 +1,84 @@
+"""GLM-5.2 24-row SGL-JAX verify kernel on TorchTPU's one-axis EP mesh."""
+
+import jax
+import jax.numpy as jnp
+from jax.sharding import PartitionSpec as P
+
+from vllm_torchtpu.kernels.experimental.glm52_moe.kernel import (
+    FusedMoEBlockConfig,
+    fused_ep_moe_v2,
+)
+from vllm_torchtpu.kernels.fused_moe.v2.layer import _relabel_expert_ids_to_mesh_order
+from vllm_torchtpu.kernels.fused_moe.v2.token_parallel import TokenReplicaLayout
+
+
+def decode(
+    x,
+    w13,
+    w2,
+    s13,
+    s2,
+    logits,
+    rank,
+    bias,
+    *,
+    mesh,
+    groups,
+    scale,
+    renormalize,
+    mesh_ep_ranks=None,
+):
+    (axis,) = mesh.axis_names
+    ep = mesh.shape[axis]
+    layout = TokenReplicaLayout.create(
+        ep=ep, input_rows=x.shape[0] // ep, groups=groups
+    )
+    shard = P(axis)
+
+    @jax.shard_map(
+        mesh=mesh,
+        in_specs=(shard, shard, shard, P()),
+        out_specs=(shard, shard, shard),
+        check_vma=False,
+    )
+    def prepare(rows, gate, rank_buffer, correction):
+        me = rank_buffer[0, 0]
+        rows = layout.split(rows, me)
+        gate = layout.split(gate, me, fill_value=-jnp.inf)
+        scores = jax.nn.sigmoid(gate.astype(jnp.float32))
+        _, ids = jax.lax.top_k(scores + correction, 8)
+        weights = jnp.take_along_axis(scores, ids, axis=-1)
+        ids = _relabel_expert_ids_to_mesh_order(
+            ids, g_local=w13.shape[0] // ep, mesh_ep_ranks=mesh_ep_ranks
+        )
+        if renormalize:
+            weights = weights / jnp.maximum(weights.sum(-1, keepdims=True), 1e-20)
+        valid = jnp.any(jnp.isfinite(gate), axis=-1, keepdims=True)
+        return rows, jnp.where(valid, weights * scale, 0), jnp.where(valid, ids, -1)
+
+    rows, weights, ids = prepare(x, logits, rank, bias)
+    gate_s, up_s = jnp.split(s13.astype(jnp.float32)[:, None, None, :], 2, axis=-1)
+    out = fused_ep_moe_v2(
+        mesh,
+        rows,
+        w13,
+        w2,
+        None,
+        weights,
+        ids,
+        8,
+        rank=rank,
+        w1_scale=gate_s,
+        w2_scale=s2.astype(jnp.float32)[:, None, None, :],
+        w3_scale=up_s,
+        enable_act_quant=True,
+        direct_scaled_dot=True,
+        dp_axis_name=axis,
+        block_config=FusedMoEBlockConfig(bt=24, bf=1024, btc=40, bse=512, bts=40),
+    )
+
+    @jax.shard_map(mesh=mesh, in_specs=shard, out_specs=shard, check_vma=False)
+    def restore(local):
+        return layout.restore(local.reshape(layout.local_rows, x.shape[-1]), axis)
+
+    return restore(out)
