@@ -16,6 +16,7 @@ from __future__ import annotations
 import contextlib
 import copy
 import time
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 import numpy as np
@@ -28,10 +29,15 @@ from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.model_loader import get_model_loader
 
 from vllm_torchtpu.compilation.decorators import tpu_compile
+from vllm_torchtpu.distributed.dcp import get_dcp_group
 from vllm_torchtpu.layers.adapter import token_padding
 from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackendImpl
 from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v4.deepseek_v4_indexer import (
     static_verify_q_len,
+)
+from vllm_torchtpu.layers.adapter.draft_dcp_attention import (
+    DraftDcpAttention,
+    DraftDcpAttentionProvider,
 )
 from vllm_torchtpu.layers.core.attention_metadata import (
     AttentionMetadata,
@@ -90,6 +96,21 @@ class TpuContextKVFromAuxList:
         draft_md_tuple: tuple[AttentionMetadata, ...],
     ) -> tuple[torch.Tensor, ...] | list[torch.Tensor] | torch.Tensor:
         raise NotImplementedError
+
+
+def draft_context_kv_writer(draft_model: object) -> Callable[..., Any] | None:
+    """The drafter's own context K/V writer, or None when the generic path of
+    `DFlashProposer._tpu_precompute_and_update_kv_cache` writes it (through
+    each layer's `forward`). One test for the dispatch and the load-time
+    check of a DCP-sharded drafter (`_require_draft_owned_context_kv`)."""
+    # Only opt into TPU-specific hooks; upstream methods with a similar name
+    # may call GPU custom ops. Other drafts use the generic path.
+    tpu_precompute = getattr(draft_model, "tpu_precompute_and_store_context_kv", None)
+    if callable(tpu_precompute):
+        return tpu_precompute
+    if getattr(type(draft_model), "owns_context_kv", False):
+        return cast(Any, draft_model).precompute_and_store_context_kv
+    return None
 
 
 class DFlashProposer:
@@ -367,7 +388,74 @@ class DFlashProposer:
                 attn_impl.use_causal_mask = layer_causal_list[i]
                 attn_impl.chunk_prefill_size = prefill_stage_size
                 attn_impl.kv_replicated_over_dcp = dcp > 1
+                sharded = (
+                    self._draft_dcp_attention(attn_obj, attn_impl, dcp)
+                    if dcp > 1
+                    else None
+                )
+                if sharded is not None:
+                    self._require_draft_owned_context_kv()
+                    dcp_group = get_dcp_group()
+                    assert dcp_group is not None, "DCP group is not initialized"
+                    attn_impl.enable_sharded_draft_dcp(
+                        attn_obj,
+                        impl=sharded,
+                        dcp=dcp,
+                        dcp_rank=dcp_group.rank_in_group,
+                        kv_head_replicas=self._draft_kv_head_replicas(),
+                    )
                 attn_impl.initialize_kernel(attn_obj)
+            if dcp > 1 and isinstance(self.draft_model, DraftDcpAttentionProvider):
+                self.draft_model.prepare_sharded_context_kv(
+                    get_dcp_group(), dcp, self._draft_kv_head_replicas()
+                )
+
+    def _draft_dcp_attention(
+        self,
+        attn_obj: torch.nn.Module,
+        attn_impl: PallasAttentionBackendImpl,
+        dcp: int,
+    ) -> DraftDcpAttention | None:
+        """The drafter's attention for this layer when its KV stays
+        DCP-sharded like the target's, or None to keep it whole on every
+        rank (the default; see `DraftDcpAttentionProvider`)."""
+        sharded = None
+        if isinstance(self.draft_model, DraftDcpAttentionProvider):
+            sharded = self.draft_model.make_draft_dcp_attention(
+                attn_obj,
+                attn_impl,
+                dcp=dcp,
+                kv_head_replicas=self._draft_kv_head_replicas(),
+                max_query_len=self.block_size,
+            )
+        logger.info_once(
+            "Draft KV under DCP: %s (draft=%s, sliding_window=%s, causal=%s)",
+            "sharded" if sharded is not None else "replicated",
+            type(self.draft_model).__name__,
+            attn_impl.sliding_window,
+            attn_impl.use_causal_mask,
+        )
+        return sharded
+
+    def _require_draft_owned_context_kv(self) -> None:
+        """A DCP-sharded draft layer's context K/V goes through
+        `write_sharded_draft_kv`, which only a drafter writing its own context
+        K/V calls (`draft_context_kv_writer`). The generic path writes
+        through `forward`, which a sharded layer routes to
+        `DraftDcpAttention.forward` (that never writes): reject it at load."""
+        if draft_context_kv_writer(self.draft_model) is not None:
+            return
+        raise NotImplementedError(
+            f"{type(self.draft_model).__name__} returns a DraftDcpAttention but "
+            "does not write its own context K/V (tpu_precompute_and_store_"
+            "context_kv or owns_context_kv)"
+        )
+
+    def _draft_kv_head_replicas(self) -> int:
+        """Tensor-parallel ranks per draft KV head."""
+        tp = self.vllm_config.parallel_config.tensor_parallel_size
+        kv_heads = self.speculative_config.draft_model_config.get_total_num_kv_heads()
+        return max(1, tp // kv_heads)
 
     def _load_draft_model(self) -> None:
         logger.info("Loading DFlash draft model...")
@@ -1119,11 +1207,6 @@ class DFlashProposer:
             return self.draft_model.tpu_precompute_and_store_context_kv(
                 aux, positions, draft_md_tuple
             )
-        # Only opt into TPU-specific hooks; upstream methods with a similar
-        # name may call GPU custom ops. Other drafts use the TPU path below.
-        tpu_precompute = getattr(
-            self.draft_model, "tpu_precompute_and_store_context_kv", None
-        )
         if isinstance(hidden_states, (list, tuple)):
             target_hidden = (
                 hidden_states[0]
@@ -1133,12 +1216,11 @@ class DFlashProposer:
         else:
             target_hidden = hidden_states
 
-        if callable(tpu_precompute):
-            return tpu_precompute(target_hidden, positions, draft_md_tuple)
-        if getattr(type(self.draft_model), "owns_context_kv", False):
-            return self.draft_model.precompute_and_store_context_kv(
-                target_hidden, positions, draft_md_tuple
-            )
+        # A drafter that writes its own context K/V; others use the TPU path
+        # below.
+        writer = draft_context_kv_writer(self.draft_model)
+        if writer is not None:
+            return writer(target_hidden, positions, draft_md_tuple)
 
         # Collapse the concatenated aux hidden states to the draft's width.
         # `combine_hidden_states` is the modern spelling; bare `fc` is what

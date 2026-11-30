@@ -97,6 +97,7 @@ from vllm_torchtpu.layers.adapter.cp_mla_attention import (
     all_gather_q_nope_pe_heads,
     merge_lse_partials_scatter_heads,
 )
+from vllm_torchtpu.layers.adapter.draft_dcp_attention import DraftDcpAttention
 from vllm_torchtpu.layers.adapter.pcp_kv_gather import is_pcp_kv_gather_metadata
 from vllm_torchtpu.layers.core.attention_interface import (
     attention,
@@ -1047,6 +1048,13 @@ class PallasAttentionBackendImpl(AttentionImpl):
         # attends like a non-DCP layer, over pages of block_size * dcp tokens
         # that line up with the DCP-sharded layers' logical blocks.
         self.kv_replicated_over_dcp = False
+        # Set by a drafter whose KV is DCP-sharded like the target's
+        # (`enable_sharded_draft_dcp`): the drafter's implementation then
+        # writes the context K/V and attends, and `initialize_kernel` builds
+        # no kernel for the layer. Off by default.
+        self.sharded_draft_dcp: DraftDcpAttention | None = None
+        # KV heads per row of that sharded cache.
+        self.sharded_draft_dcp_kv_heads = 0
         self.rpa_dcp_cache_kernel = None  # CACHE_ONLY pass, returns (out, lse)
         self.rpa_dcp_new_kernel = None  # NEW_TOKENS_ONLY pass, returns (out, lse)
         # Block-major bundled kernel and pre-allocated layer index. Initialized by
@@ -1354,6 +1362,57 @@ class PallasAttentionBackendImpl(AttentionImpl):
         self._kernel_config_cache[config_key] = rpa_kernel_impl
         return rpa_kernel_impl
 
+    def enable_sharded_draft_dcp(
+        self,
+        layer: AttentionLayer,
+        *,
+        impl: DraftDcpAttention,
+        dcp: int,
+        dcp_rank: int,
+        kv_head_replicas: int,
+    ) -> None:
+        """Keep this drafter layer's KV DCP-sharded like the target's instead
+        of whole on every rank; ``impl`` writes its context K/V and attends.
+
+        The cache rows hold every KV head of the DCP group
+        (``max(1, dcp // kv_head_replicas)``). The rank is a buffer of
+        `layer`, so every rank traces one program.
+        """
+        if self.num_kv_heads != 1:
+            # The group's rows hold one KV head per `kv_head_replicas` ranks;
+            # several local KV heads per rank would not fit them.
+            raise NotImplementedError(
+                "sharded draft DCP needs one local KV head per rank, got "
+                f"{self.num_kv_heads}"
+            )
+        # Not whole on every rank: the KV is sharded like the target's.
+        self.kv_replicated_over_dcp = False
+        self.sharded_draft_dcp_kv_heads = max(1, dcp // kv_head_replicas)
+        cast(torch.nn.Module, layer).register_buffer(
+            "draft_dcp_rank",
+            torch.tensor([dcp_rank], dtype=torch.int32, device=layer._k_scale.device),
+            persistent=False,
+        )
+        self.sharded_draft_dcp = impl
+
+    def write_sharded_draft_kv(
+        self,
+        layer: AttentionLayer,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        kv_cache: torch.Tensor,
+        attn_metadata: AttentionMetadata,
+    ) -> None:
+        """Write the drafter's context K/V into its DCP-sharded cache."""
+        assert self.sharded_draft_dcp is not None
+        self.sharded_draft_dcp.write(
+            cast(torch.nn.Module, layer),
+            key.view(key.shape[0], self.num_kv_heads, self.head_size),
+            value.view(value.shape[0], self.num_kv_heads, self.head_size),
+            kv_cache,
+            attn_metadata,
+        )
+
     def _run_dcp_forward(
         self,
         layer: AttentionLayer,
@@ -1543,6 +1602,10 @@ class PallasAttentionBackendImpl(AttentionImpl):
         and after the mesh is available via the model wrapper context, but
         before forward().
         """
+        if self.sharded_draft_dcp is not None:
+            # The drafter's implementation writes and attends for this layer
+            # (`enable_sharded_draft_dcp`): no RPA kernel runs for it.
+            return
         q_scale = k_scale = v_scale = None
         if self.kv_cache_quantized_dtype:
             k_scale_value = layer._k_scale_float
@@ -1725,6 +1788,24 @@ class PallasAttentionBackendImpl(AttentionImpl):
         key = key.view(k_len, self.num_kv_heads, self.head_size)
         value = value.view(k_len, self.num_kv_heads, self.head_size)
         assert key.shape == value.shape
+        if self.sharded_draft_dcp is not None:
+            # The drafter's implementation reads its sharded cache (rows of
+            # `sharded_draft_dcp_kv_heads` KV heads) itself: it gets q/k/v at
+            # head_size, before the page-width padding below, which is sized
+            # from this layer's own KV heads.
+            outputs = self.sharded_draft_dcp.forward(
+                cast(torch.nn.Module, layer),
+                query,
+                key,
+                value,
+                kv_cache,
+                attn_metadata,
+            )
+            if query_dim == 2:
+                outputs = outputs.reshape(q_len, self.num_heads * self.head_size)
+            if output is not None:
+                output.copy_(outputs)
+            return outputs
 
         # A layer whose head_size is narrower than the page it writes into —
         # a DFlash draft layer sharing the target's unified pool, whose page
