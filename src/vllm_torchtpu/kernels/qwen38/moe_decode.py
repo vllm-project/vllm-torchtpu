@@ -35,14 +35,14 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.qwen38 import config as C
-from vllm_torchtpu.kernels.qwen38.baseline_kernels.moe.kernel import (
+from vllm_torchtpu.kernels.qwen38.config import BF16, F32, FP8
+from vllm_torchtpu.kernels.qwen38.gdn_decode import stream_mm
+from vllm_torchtpu.kernels.qwen38.layout import AX
+from vllm_torchtpu.kernels.qwen38.moe.kernel import (
     expert_ffn_fp8,
     rowquant_fp8,
     wire_row_and_scale,
 )
-from vllm_torchtpu.kernels.qwen38.config import BF16, F32, FP8
-from vllm_torchtpu.kernels.qwen38.gdn_decode import stream_mm
-from vllm_torchtpu.kernels.qwen38.layout import AX
 from vllm_torchtpu.kernels.qwen38.numerics import bf16
 
 NSLOT = (

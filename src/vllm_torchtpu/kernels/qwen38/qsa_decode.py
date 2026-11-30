@@ -32,12 +32,12 @@ from jax.experimental.pallas import tpu as pltpu
 from vllm_torchtpu.kernels.qwen38 import config as C
 from vllm_torchtpu.kernels.qwen38 import decode_layout as D
 from vllm_torchtpu.kernels.qwen38 import layout
-from vllm_torchtpu.kernels.qwen38.baseline_kernels.streamindex_topk import topk_backend
 from vllm_torchtpu.kernels.qwen38.config import BF16, F32, FP8
 from vllm_torchtpu.kernels.qwen38.decode_layout import VERIFY, Geom
 from vllm_torchtpu.kernels.qwen38.gdn_decode import stream_mm, stream_mm_rows
 from vllm_torchtpu.kernels.qwen38.layout import SP_PAGE
 from vllm_torchtpu.kernels.qwen38.numerics import bf16, gemma_rms, rope, to_fp8
+from vllm_torchtpu.kernels.qwen38.qsa_select.streamindex_topk import topk_backend
 
 GCH = 32  # selected groups per KV chunk (128 tokens)
 NCH = (
