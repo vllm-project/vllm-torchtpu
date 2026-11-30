@@ -505,17 +505,17 @@ def expert_plan(
 
 
 def moe_decode(
-    m_in: jax.Array, w: dict[str, jax.Array], li: int | jax.Array
+    m_in: jax.Array, w: dict[str, jax.Array], li: int | jax.Array, dev: jax.Array
 ) -> jax.Array:
     """m_in [Tl, H] bf16 this device's tokens; w layer-stacked (sgate as [L, 1, H],
-    expert scales as [L, slots, 1, N]). Returns bf16 [Tl, H]: routed + shared."""
+    expert scales as [L, slots, 1, N]); dev int32 [] this device's index along AX.
+    Returns bf16 [Tl, H]: routed + shared."""
     nd = jax.lax.axis_size(AX)
     e_loc = w["router"].shape[-1] // nd
     r = wmm(m_in, w["router"], li, BF16).astype(F32)
     pay = route_payload(m_in, jax.nn.softmax(r, -1), C.TOPK)
     pay = jax.lax.all_gather(pay, AX, tiled=True)
-    d = jax.lax.axis_index(AX).astype(jnp.int32)
-    meta, key = expert_plan(pay, li, d, e_loc, C.TOPK)
+    meta, key = expert_plan(pay, li, dev, e_loc, C.TOPK)
     tw, xs = unpack_words(pay, C.TOPK)
     tw = tw / jnp.sum(tw, -1, keepdims=True)  # on [T, TOPK], as the reference rounds it
     routed = expert_pass(meta, key, tw, xs, pay, w, e_loc, nd)[: m_in.shape[0]]

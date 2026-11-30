@@ -27,6 +27,7 @@ import dataclasses
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jax.sharding import Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
 
@@ -98,13 +99,20 @@ def input_specs(mesh: Mesh | None, batch: int) -> dict[str, jax.ShapeDtypeStruct
     """ids [B, VERIFY] (replicated: the column-sharded embedding needs every id); ple_e:
     looked-up PLE rows (host side, as in prefill); ctx: committed length = position of
     the first verify token; n_acc: accepted tokens of the logged previous step (0 ..
-    VERIFY)."""
+    VERIFY); dev: device_ids."""
     return {
+        "dev": _s(mesh, (C.NDEV,), jnp.int32, P(AX)),
         "ids": _s(mesh, (batch, VERIFY), jnp.int32, P()),
         "ple_e": _s(mesh, (batch * VERIFY, C.H), BF16, P(AX)),
         "ctx": _s(mesh, (batch,), jnp.int32, P(AX)),
         "n_acc": _s(mesh, (batch,), jnp.int32, P(AX)),
     }
+
+
+def device_ids(mesh: Mesh) -> jax.Array:
+    """arange(NDEV) sharded P(AX), built on host: the step's device index as data
+    (axis_index / traced sharded iotas lower to partition-id; torch_tpu rejects it)."""
+    return jax.device_put(np.arange(C.NDEV, dtype=np.int32), NamedSharding(mesh, P(AX)))
 
 
 # Per-device views (inside a shard_map): caches flattened to pages

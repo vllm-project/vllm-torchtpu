@@ -115,14 +115,14 @@ def tail_input_specs(
 
 
 def top1(
-    h: jax.Array, lm_head: jax.Array, bf16_logits: bool
+    h: jax.Array, lm_head: jax.Array, bf16_logits: bool, dev: jax.Array
 ) -> tuple[jax.Array, jax.Array]:
     """Greedy token of every device's rows h [Tl, H] against the local vocab shard
     [VOCAB_PAD / NDEV, H], lowest id on ties; bf16_logits rounds the logits as served
     (f32: ties from accumulation order vanish). Returns (ids int32 [T], max logit f32
-    [T]), replicated."""
+    [T]), replicated. dev int32 []: this device's index along AX."""
     hg = jax.lax.all_gather(h, AX, tiled=True)
-    base = jax.lax.axis_index(AX).astype(jnp.int32) * lm_head.shape[0]
+    base = dev * lm_head.shape[0]
     m, i = shard_top1(hg, lm_head, base, C.VOCAB, bf16_logits)
     words = jnp.stack([jax.lax.bitcast_convert_type(m, jnp.int32), i], -1)
     words = jax.lax.all_gather(words, AX)  # [NDEV, T, 2]
@@ -215,11 +215,13 @@ def mtp_layer(
     kv: jax.Array,
     w: dict,
     embed: jax.Array,
+    dev: jax.Array,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """One drafter pass. x_hid [R, HS] this device's rows' previous hidden (R = Bl * n),
     ids [NDEV * R] every device's input tokens, kv_pos [R] their positions; rows [Bl]
     the row continued per sequence (None: R = Bl); sel [Bl, 512] its groups; kv
-    flat_pages drafter cache. Returns (hidden x [Bl, HS], lm_head input [Bl, H], kv)."""
+    flat_pages drafter cache; dev: as in top1. Returns (hidden x [Bl, HS], lm_head
+    input [Bl, H], kv)."""
     bl = sel.shape[0]
     n = x_hid.shape[0] // bl
     geom = Geom(bl, kv.shape[0] // bl, 0)
@@ -232,7 +234,7 @@ def mtp_layer(
         inj = None if inj is None else inj[rows]
     out = _attend(a_in, w["qsa"], kv, geom, kv_pos, sel)
     x, m_in, inj_m = hc_decode.combine_mix(x, out, inj, w["hc"], (0, 1))
-    moe = moe_decode(m_in, w["moe"], 0)
+    moe = moe_decode(m_in, w["moe"], 0, dev)
     x, h, _ = hc_decode.combine_mix(x, moe, inj_m, w["final"])
     if x is None:
         raise ValueError("mtp_layer: final combine returned no hidden")
@@ -275,13 +277,16 @@ def tail_body(
     bf16_logits: bool,
     n_cap: jax.Array | None = None,
     forced: jax.Array | None = None,
+    *,
+    dev: jax.Array,
 ) -> tuple[StepOut, jax.Array, jax.Array]:
     """Everything after the backbone, inside the shard_map: h_v / x_v / sel_v the
     backbone's lm_head input, pre-mixer streams and last QSA selection [Bl * VERIFY,
-    ...]. Returns (outputs, new mtp_kv, drafter lm_head inputs [K, Bl, H])."""
+    ...]; dev int32 []: this device's index along AX. Returns (outputs, new mtp_kv,
+    drafter lm_head inputs [K, Bl, H])."""
     bl = ctx.shape[0]
     with jax.named_scope("logits"):
-        g, top = top1(h_v, tail["lm_head"], bf16_logits)
+        g, top = top1(h_v, tail["lm_head"], bf16_logits, dev)
     g = g.reshape(-1, VERIFY)
     with jax.named_scope("accept"):
         acc, nxt = accept(ids[:, 1:], g, accept_u, rates, n_cap, forced)
@@ -289,8 +294,7 @@ def tail_body(
         col = jnp.arange(VERIFY, dtype=jnp.int32)[None]
         shifted = jnp.concatenate([ids[:, 1:], g[:, K:]], 1)
         shifted = jnp.where(col == n[:, None], g, shifted)
-        d = jax.lax.axis_index(AX).astype(jnp.int32)
-        n_loc = jax.lax.dynamic_slice_in_dim(n, d * bl, bl)
+        n_loc = jax.lax.dynamic_slice_in_dim(n, dev * bl, bl)
         rows = jnp.arange(bl, dtype=jnp.int32) * VERIFY + n_loc
         sel = sel_v[rows]
         sel = jnp.where(sel >= 0, sel, -1)
@@ -298,15 +302,17 @@ def tail_body(
     w = dict(tail["mtp"], moe=_decode_moe(tail["mtp"]["moe"]))
     kv = D.flat_pages(mtp_kv)
     with jax.named_scope("mtp1"):
-        x, h1, kv = mtp_layer(x_v, shifted.reshape(-1), pos, rows, sel, kv, w, embed)
-        d1, t1 = top1(h1, tail["lm_head"], bf16_logits)
+        x, h1, kv = mtp_layer(
+            x_v, shifted.reshape(-1), pos, rows, sel, kv, w, embed, dev
+        )
+        d1, t1 = top1(h1, tail["lm_head"], bf16_logits, dev)
     p2 = ctx + n_loc + 1
     with jax.named_scope("mtp2"):
-        x, h2, kv = mtp_layer(x, d1, p2, None, sel, kv, w, embed)
-        d2, t2 = top1(h2, tail["lm_head"], bf16_logits)
+        x, h2, kv = mtp_layer(x, d1, p2, None, sel, kv, w, embed, dev)
+        d2, t2 = top1(h2, tail["lm_head"], bf16_logits, dev)
     with jax.named_scope("mtp3"):
-        _, h3, kv = mtp_layer(x, d2, p2 + 1, None, sel, kv, w, embed)
-        d3, t3 = top1(h3, tail["lm_head"], bf16_logits)
+        _, h3, kv = mtp_layer(x, d2, p2 + 1, None, sel, kv, w, embed, dev)
+        d3, t3 = top1(h3, tail["lm_head"], bf16_logits, dev)
     tokens = jnp.where(bad, -1, jnp.stack([nxt, d1, d2, d3], 1))
     out = StepOut(
         layout.poison(h_v, bad),
@@ -331,9 +337,11 @@ def _body(
     bad: jax.Array,
     n_cap: jax.Array | None,
     forced: jax.Array | None,
+    dev: jax.Array,
     bf16_logits: bool,
 ) -> tuple[StepOut, dict[str, jax.Array]]:
-    bb = fast_decode.backbone(weights, state, ids, ple_e, ctx, n_acc, bad, full=True)
+    d = dev[0]
+    bb = fast_decode.backbone(weights, state, ids, ple_e, ctx, n_acc, bad, True, d)
     if bb.x is None or bb.sel is None:
         raise ValueError("backbone(full=True) returned no hidden / selection")
     out, kv, _ = tail_body(
@@ -351,6 +359,7 @@ def _body(
         bf16_logits,
         n_cap,
         forced,
+        dev=d,
     )
     return out, dict(bb.state, mtp_kv=kv)
 
@@ -368,11 +377,13 @@ def full_step(
     bf16_logits: bool = True,
     n_cap: jax.Array | None = None,
     forced: jax.Array | None = None,
+    *,
+    dev: jax.Array,
 ) -> tuple[StepOut, dict[str, jax.Array]]:
     """Under the caller's mesh. state: decode_layout's plus tail_state_specs'; rates
     None: greedy acceptance; bf16_logits: see top1; n_cap / forced [B] (replicated,
-    both or neither): see accept. The drafter writes positions up to ctx + VERIFY +
-    1."""
+    both or neither): see accept; dev: decode_layout.device_ids. The drafter writes
+    positions up to ctx + VERIFY + 1."""
     if (n_cap is None) != (forced is None):
         raise ValueError("full_step: pass n_cap and forced together")
     layers = weights["hc"]["norm"].shape[0]
@@ -394,7 +405,7 @@ def full_step(
     f = jax.shard_map(
         functools.partial(_body, bf16_logits=bf16_logits),
         in_specs=(wspec, tspec, sspec, rep, P(AX), P(AX), P(AX), rep, rate_spec, rep)
-        + (cap_spec, cap_spec),
+        + (cap_spec, cap_spec, P(AX)),
         out_specs=(out_spec, sspec),
         check_vma=False,
     )
@@ -411,4 +422,5 @@ def full_step(
         bad,
         n_cap,
         forced,
+        dev,
     )
