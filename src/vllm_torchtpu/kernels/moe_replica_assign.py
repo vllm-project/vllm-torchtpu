@@ -579,7 +579,132 @@ def replica_assign(
     return out.reshape(num_tokens, topk)
 
 
+# ---------------------------------------------------------------------------
+# Moves from the native assignment (TPU_MOE_REPLICA_ASSIGN_MOVES)
+# ---------------------------------------------------------------------------
+
+
 def _native(ids: jax.Array, *, local: int, slots: int) -> jax.Array:
     """Native physical slots of logical ids (rank ``id // local``, ``slots``
     physical slots per rank); negative ids stay ``-1``."""
     return jnp.where(ids >= 0, ids // local * slots + ids % local, -1)
+
+
+def moves_table(rep_logical, rep_physical, ep: int, slots: int) -> list[int]:
+    """Flat ``[2 * ep * slots]`` (logical, physical) copy pairs in move order:
+    redundant slot ``j`` of every rank before slot ``j + 1`` of any.
+
+    ``rep_logical[r * slots + j]`` / ``rep_physical[...]`` describe redundant
+    slot ``j`` of rank ``r``.
+    """
+    out: list[int] = []
+    for j in range(slots):
+        for r in range(ep):
+            i = r * slots + j
+            out += [int(rep_logical[i]), int(rep_physical[i])]
+    return out
+
+
+def _moves_kernel(
+    hit_ref, mv_ref, out_ref, load_ref, *, num_experts, ep, local, slots, k
+):
+    for r in range(ep):
+        load_ref[r] = 0
+
+    def native(e, _):
+        h = e // local
+        out_ref[e] = h * slots + e % local
+        load_ref[h] = load_ref[h] + jnp.where(hit_ref[e] > 0, 1, 0)
+        return 0
+
+    lax.fori_loop(0, num_experts, native, 0, unroll=8)
+
+    def move(i, _):
+        e = mv_ref[2 * i]
+        p = mv_ref[2 * i + 1]
+        h = e // local
+        r = p // slots
+
+        @pl.when(jnp.logical_and(hit_ref[e] > 0, load_ref[h] > load_ref[r] + 1))
+        def _():
+            load_ref[h] = load_ref[h] - 1
+            load_ref[r] = load_ref[r] + 1
+            out_ref[e] = p
+
+        return 0
+
+    lax.fori_loop(0, k, move, 0)
+
+
+def _moves_reference(hit, moves, *, num_experts, ep, local, slots):
+    e = jnp.arange(num_experts, dtype=jnp.int32)
+    choice = (e // local) * slots + e % local
+    load = jnp.zeros((ep,), jnp.int32).at[e // local].add((hit > 0).astype(jnp.int32))
+    for i in range(moves.shape[0] // 2):
+        x, p = moves[2 * i], moves[2 * i + 1]
+        h, r = x // local, p // slots
+        mv = jnp.logical_and(hit[x] > 0, load[h] > load[r] + 1)
+        load = load.at[h].add(-mv.astype(jnp.int32)).at[r].add(mv.astype(jnp.int32))
+        choice = jnp.where(mv, choice.at[x].set(p), choice)
+    return choice
+
+
+@functools.partial(
+    jax.jit, static_argnames=("num_experts", "ep", "local", "slots", "interpret")
+)
+def replica_moves(
+    ids: jax.Array,
+    moves: jax.Array,
+    *,
+    num_experts: int,
+    ep: int,
+    local: int,
+    slots: int,
+    interpret: bool = False,
+) -> jax.Array:
+    """Physical slot ids ``[T, K]`` for logical routed ids ``[T, K]``.
+
+    Every touched expert starts on its native copy, which gives each rank a
+    load of one per distinct expert it reads. ``moves`` (`moves_table`) is
+    then walked once in order: a touched expert moves to the copy it lists
+    when the copy's rank carries at least two experts fewer than the
+    expert's home rank. An expert moves whole, so no expert's weights are
+    read twice, and the result is a function of the routed ids alone,
+    identical on every rank. The per-step work is one pass over the experts
+    and the copies, not over the routes; the routes are mapped through the
+    resulting table by one-hot selection. Negative ids come back as ``-1``;
+    above ``MAX_ROUTES`` routes every id maps to its native copy. A move
+    always debits the expert's home rank, so every expert may have at
+    most one copy (as ``moe_redundant`` placements guarantee).
+    """
+    num_tokens, topk = ids.shape
+    if num_tokens * topk > MAX_ROUTES:
+        return _native(ids.astype(jnp.int32), local=local, slots=slots)
+    flat = ids.reshape(-1).astype(jnp.int32)
+    onehot = flat[:, None] == jnp.arange(num_experts, dtype=jnp.int32)[None, :]
+    hit = jnp.any(onehot, axis=0).astype(jnp.int32)
+    moves = moves.astype(jnp.int32)
+    if jax.default_backend() != "tpu" and not interpret:
+        table = _moves_reference(
+            hit, moves, num_experts=num_experts, ep=ep, local=local, slots=slots
+        )
+    else:
+        smem = pl.BlockSpec(memory_space=pltpu.SMEM)
+        table = pl.pallas_call(
+            functools.partial(
+                _moves_kernel,
+                num_experts=num_experts,
+                ep=ep,
+                local=local,
+                slots=slots,
+                k=moves.shape[0] // 2,
+            ),
+            out_shape=jax.ShapeDtypeStruct((num_experts,), jnp.int32),
+            in_specs=[smem, smem],
+            out_specs=smem,
+            scratch_shapes=[pltpu.SMEM((ep,), jnp.int32)],
+            interpret=interpret,
+            name="moe_replica_moves",
+        )(hit, moves)
+    phys = jnp.sum(jnp.where(onehot, table[None, :], 0), axis=1, dtype=jnp.int32)
+    return jnp.where(flat >= 0, phys, -1).reshape(num_tokens, topk)
