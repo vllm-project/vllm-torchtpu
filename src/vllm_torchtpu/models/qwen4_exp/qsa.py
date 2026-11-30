@@ -28,6 +28,7 @@ from transformers import Qwen3NextConfig, Qwen4ExpTextConfig
 from vllm.config import CacheConfig, ModelConfig
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.attention import Attention
+from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
@@ -103,8 +104,14 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention):
         self.norm_eps = config.rms_norm_eps
 
     def forward(
-        self, positions: torch.Tensor, hidden_states: torch.Tensor
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor | QuantizedActivation,
     ) -> torch.Tensor:
+        # Upstream's signature also accepts a pre-quantized input. The Qwen4Exp
+        # decoder layer passes the unquantized hyper-connection mix, which the
+        # QSA indexer needs.
+        assert isinstance(hidden_states, torch.Tensor)
         qkv, _ = self.qkv_proj(hidden_states)
         q, k, v, gate = self._project_qkv_gate(qkv, positions)
         # Bring-up trade-off: self.attn populates main_pool and supplies dense_out
