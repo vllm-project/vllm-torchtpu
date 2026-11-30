@@ -626,14 +626,17 @@ class MiniMaxM3Model(nn.Module):
         kernels' limit (`msa_attention_lse.configure_max_free`). Off: no-op."""
         if not envs.TPU_MINIMAX_M3_MSA_MAX_FREE:
             return
-        bounds = [
-            layer.self_attn.score_bound()
+        attns = [
+            layer.self_attn
             for layer in self.layers
             if isinstance(getattr(layer, "self_attn", None), MiniMaxM3SparseAttention)
         ]
-        if not bounds:
+        if not attns:
             return
-        msa_attention_lse.configure_max_free(max(bounds))  # logs the bound
+        msa_attention_lse.configure_max_free(  # logs the bounds
+            max(a.score_bound() for a in attns),
+            bf16_query_bound=max(a.score_bound(fp8_queries=False) for a in attns),
+        )
 
 
 class MiniMaxM3SparseForCausalLM(nn.Module):
