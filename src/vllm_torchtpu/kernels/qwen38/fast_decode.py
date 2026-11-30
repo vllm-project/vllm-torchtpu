@@ -28,7 +28,7 @@ from jax.sharding import PartitionSpec as P
 from vllm_torchtpu.kernels.qwen38 import config as C
 from vllm_torchtpu.kernels.qwen38 import decode_layout as D
 from vllm_torchtpu.kernels.qwen38 import gdn_decode as GD
-from vllm_torchtpu.kernels.qwen38 import hc_kernel, layout
+from vllm_torchtpu.kernels.qwen38 import hc_decode, layout
 from vllm_torchtpu.kernels.qwen38.config import BF16, F32
 from vllm_torchtpu.kernels.qwen38.decode_layout import VERIFY, Geom
 from vllm_torchtpu.kernels.qwen38.layout import AX
@@ -212,7 +212,7 @@ def _layer(
     pi = li // C.QSA_EVERY
     pend = c.pend or (None, None)
     with jax.named_scope("hc"):
-        x, a_in, inj_a = hc_kernel.combine_mix(c.x, *pend, weights["hc"], (li, 0))
+        x, a_in, inj_a = hc_decode.combine_mix(c.x, *pend, weights["hc"], (li, 0))
     if C.is_qsa(j):
         with jax.named_scope("qsa"):
             out, kv, kc, kr_p, sel = qsa_decode_sel(
@@ -228,7 +228,7 @@ def _layer(
             )
         c = c._replace(conv=cv, ba=ba, ssm=ss)
     with jax.named_scope("hc"):
-        x, m_in, inj_m = hc_kernel.combine_mix(x, out, inj_a, weights["hc"], (li, 1))
+        x, m_in, inj_m = hc_decode.combine_mix(x, out, inj_a, weights["hc"], (li, 1))
     with jax.named_scope("moe"):
         moe = moe_decode(m_in, weights["moe"], li)
     return c._replace(x=x, pend=(moe, inj_m))
@@ -309,7 +309,7 @@ def backbone(
         raise ValueError(f"{nl} layers: no MoE output to combine")
     moe_out, inj = c.pend
     with jax.named_scope("hc"):
-        xf, h, _ = hc_kernel.combine_mix(
+        xf, h, _ = hc_decode.combine_mix(
             c.x, moe_out, inj, weights["final"], emit_x=full
         )
     new = dict(
