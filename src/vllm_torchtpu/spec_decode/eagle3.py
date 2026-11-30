@@ -2838,19 +2838,24 @@ class Eagle3Proposer:
                     synchronize_tensors(self._draft_gather_rows(ids, pos, hidden, idx))
 
     def _precompile_draft_gather_carries(self) -> None:
-        """Warm step 0's carry gather on every (T, p) it can take: T a token
-        bucket, p a loop bucket no larger than T.
+        """Warm step 0's carry gather at every token bucket T and every loop
+        bucket p <= T.
 
         Nothing else reaches every pair: the real spec warmup batches only the
         request-padding buckets, so a step with, say, 3 requests (p = 4)
-        compiled this gather while serving. A draft model that returns one
-        tensor passes it as both `hidden` and `last_hidden`, and the compiled
-        region is keyed on that aliasing, so both forms are warmed.
+        compiled this gather while serving. (Under DP lockstep p is padded to
+        the batch maximum and can exceed T; those pairs are not warmed.)
+
+        The compiled region is keyed on whether `hidden` and `last_hidden` are
+        one tensor. An MTP draft returns one tensor and passes it as both
+        (`_unwrap_model_out`), so for MTP only the aliased form is warmed, with
+        one buffer per bucket; other drafts return two tensors.
         """
         runner = self.runner
         max_loop_bucket = self._max_loop_bucket()
         idx_sizes = [t for t in runner.num_tokens_paddings if t <= max_loop_bucket]
         hidden_size = self._draft_hidden_size()
+        aliased = self.speculative_config.method == "mtp"
         with runner._precompile_timed("drafter gather_carries"):
             for num_tokens in runner.num_tokens_paddings:
                 pos = torch.zeros(
@@ -2860,15 +2865,14 @@ class Eagle3Proposer:
                 hidden = torch.zeros(
                     (num_tokens, hidden_size), dtype=runner._hidden_states_dtype
                 ).to(runner.device)
-                last_hidden = torch.zeros_like(hidden)
+                last_hidden = hidden if aliased else torch.zeros_like(hidden)
                 for p in idx_sizes:
                     if p > num_tokens:
                         continue
                     idx = torch.zeros(p, dtype=torch.int64).to(runner.device)
-                    for second in (hidden, last_hidden):
-                        synchronize_tensors(
-                            self._draft_gather_carries(hidden, pos, second, idx)
-                        )
+                    synchronize_tensors(
+                        self._draft_gather_carries(hidden, pos, last_hidden, idx)
+                    )
 
     def _precompile_compute_logits(self) -> None:
         from vllm_torchtpu.runner.tpu_runner import _get_padded_token_len

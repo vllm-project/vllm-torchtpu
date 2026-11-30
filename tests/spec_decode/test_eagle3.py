@@ -687,14 +687,16 @@ def test_chunk_loop_inputs_slices_async_rejected_to_kernel_width():
     assert query_start_loc.tolist() == [0, 1, 2, 2, 2]
 
 
+@pytest.mark.parametrize("method", ["mtp", "eagle3"])
 def test_precompile_draft_gather_carries_covers_every_token_and_loop_bucket(
-    monkeypatch,
+    monkeypatch, method
 ):
     """Step 0's carry gather is warmed at every (token bucket, loop bucket)
-    pair with p <= T, in both the aliased form (a draft returning one tensor)
-    and the distinct one, since the real spec warmup batches only the
-    request-padding buckets."""
-    proposer = _make_proposer(draft_tp=1, method="mtp")
+    pair with p <= T, since the real spec warmup batches only the
+    request-padding buckets. An MTP draft passes one tensor as both hidden
+    inputs, so only that aliased form is warmed for it; other drafts get the
+    distinct form."""
+    proposer = _make_proposer(draft_tp=1, method=method)
     proposer.runner = SimpleNamespace(
         num_tokens_paddings=[4, 8, 16, 32, 64],
         max_num_reqs=24,
@@ -733,15 +735,66 @@ def test_precompile_draft_gather_carries_covers_every_token_and_loop_bucket(
 
     # The largest loop bucket for 24 requests is 32.
     expected = {
-        (t, p, aliased)
+        (t, p, method == "mtp")
         for t in (4, 8, 16, 32, 64)
         for p in (4, 8, 16, 32)
         if p <= t
-        for aliased in (True, False)
     }
-    assert {c[:3] for c in calls} == expected
-    assert len(calls) == len(expected)
+    assert [c[:3] for c in calls] == sorted(expected, key=lambda c: (c[0], c[1]))
     assert {c[3:] for c in calls} == {(torch.int32, torch.int64, torch.bfloat16)}
+
+
+def test_prepare_draft_inputs_device_seed_padded_matches_exact():
+    """The runner may hand the drafter the sampler's padded output whole as
+    the bootstrap device seed (one chunk). The drafter reads only its
+    requests' rows, so the seeds equal those from an exact-length seed,
+    including a request in partial prefill in the middle of the chunk."""
+    device = torch.device("cpu")
+    req_ids = ["r0", "r1", "r2"]
+    proposer = _make_proposer(draft_tp=1, method="mtp")
+    proposer.runner = SimpleNamespace(
+        input_batch=SimpleNamespace(req_ids=req_ids),
+        device=device,
+        requests={
+            rid: SimpleNamespace(num_computed_tokens=0, get_token_id=lambda i: 300 + i)
+            for rid in req_ids
+        },
+        num_tokens_paddings=[16, 32],
+        _dp_lockstep_enabled=lambda: False,
+    )
+    seeds = []
+
+    def record(input_ids, last_token_indices, next_token_ids):
+        seeds.append(next_token_ids.tolist())
+        return input_ids
+
+    proposer._draft_seed_input_ids = record
+
+    def run(device_seed):
+        chunk = _make_chunk(
+            input_ids=torch.arange(16, dtype=torch.int32),
+            position_ids=torch.arange(16, dtype=torch.int32),
+            query_start_loc_np=np.array([0, 2, 5, 7], dtype=np.int32),
+            start_index=0,
+            num_reqs=3,
+            device=device,
+        )
+        proposer._prepare_draft_inputs(
+            chunk,
+            sampled_token_ids=None,
+            discard_sampled_tokens_req_indices=[1],
+            num_rejected_tokens_np=None,
+            # r1's next prompt token is the one at 0 computed + 3 scheduled.
+            scheduler_output=SimpleNamespace(num_scheduled_tokens={"r1": 3}),
+            device_seed=device_seed,
+        )
+        return seeds.pop()
+
+    exact = run(torch.tensor([101, 999, 103], dtype=torch.int32))
+    padded = run(torch.tensor([101, 999, 103, -7, -7, -7, -7, -7], dtype=torch.int32))
+    assert exact == padded
+    assert exact[:3] == [101, 303, 103]
+    assert set(exact[3:]) == {103}
 
 
 def test_propose_delegates_carry_aggregation_after_gather():
