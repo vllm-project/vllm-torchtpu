@@ -42,6 +42,7 @@ from vllm_torchtpu.distributed.kv_transfer.raiden_pd_validation import (
 )
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.moe_reference_parity import get_moe_reference_parity
+from vllm_torchtpu.models.parallel_requirements import requires_dp_collectives
 from vllm_torchtpu.platforms.pcp_validation import PcpStaticSupportValidator
 from vllm_torchtpu.platforms.pp_validation import validate_pipeline_parallel_config
 from vllm_torchtpu.platforms.tpu_block_size_utils import (
@@ -619,9 +620,8 @@ def _register_tpu_kv_connectors() -> None:
     exception in the AsyncLLM output handler, causing HTTP 500 errors on
     subsequent requests.
 
-    Invoked from check_and_update_config() in every process that builds a VllmConfig
-    (including the API server). Defers imports lazily until connector names
-    are accessed.
+    Applied at platform, engine-core and worker startup, including spawned
+    workers that receive an existing VllmConfig. Connector imports remain lazy.
     """
     global _tpu_kv_connectors_registered
     if _tpu_kv_connectors_registered:
@@ -638,6 +638,10 @@ def _register_tpu_kv_connectors() -> None:
             "TPURaidenConnector",
         )
     for name, module_path in (
+        (
+            "Qwen4ExpRaidenConnector",
+            "vllm_torchtpu.models.qwen4_exp.pd_connector",
+        ),
         (
             "TPUMultiConnector",
             "vllm_torchtpu.distributed.kv_transfer.tpu_multi_connector",
@@ -1076,7 +1080,6 @@ class TpuPlatform(Platform):
         patch_registry.apply(
             "platform_activation", model_config=vllm_config.model_config
         )
-        _register_tpu_kv_connectors()
         # Apply before VllmConfig is pickled so EngineCore and all workers see
         # the same setting.
         apply_eagle_block_drop_override(vllm_config)
@@ -1161,11 +1164,19 @@ class TpuPlatform(Platform):
             # Engines built in this process (VLLM_ENABLE_V1_MULTIPROCESSING=0)
             # get the hand-off's engine side here; engine-core processes
             # install it again on their side.
-            from vllm_torchtpu.distributed.pp_engine import (
-                patch_executor_for_pp_buffered,
-            )
 
-            patch_executor_for_pp_buffered(vllm_config)
+            if envs.TPU_PP_HANDOFF == "buffered":
+                from vllm_torchtpu.distributed.pp_engine import (
+                    patch_executor_for_pp_buffered,
+                )
+
+                patch_executor_for_pp_buffered(vllm_config)
+            else:
+                from vllm_torchtpu.distributed.pp_push import (
+                    patch_executor_for_pp_handoff,
+                )
+
+                patch_executor_for_pp_handoff(vllm_config)
             _configure_pipeline_chunks(vllm_config)
 
         from vllm.config import CompilationMode
@@ -1220,6 +1231,7 @@ class TpuPlatform(Platform):
         compilation_config.pass_config.fuse_norm_quant = False
         compilation_config.pass_config.fuse_act_quant = False
         compilation_config.pass_config.fuse_attn_quant = False
+        compilation_config.pass_config.fuse_rope_kvcache_cat_mla = False
         compilation_config.pass_config.eliminate_noops = False
 
         # Set compile_sizes to match the token padding buckets used by
@@ -1420,9 +1432,9 @@ class TpuPlatform(Platform):
                 os.environ.setdefault(
                     "TORCH_TPU_DP_MASTER_PORT", str(portpicker.pick_unused_port())
                 )
-                if parallel_config.enable_expert_parallel:
-                    # EP's expert-combine collective genuinely spans every
-                    # DP*TP worker, so torch_tpu needs one shared slice
+                if requires_dp_collectives(vllm_config):
+                    # EP or a DP-sharded model embedding spans all
+                    # DP*TP workers, so torch_tpu needs one shared slice
                     # across all of them; the worker spawn shim exposes a
                     # DP-adjusted chip ordinal to TorchTPU for physical
                     # binding.
@@ -1526,6 +1538,7 @@ class TpuPlatform(Platform):
                 "DecodeBenchConnector",
                 "TPUConnector",
                 "TPURaidenConnector",
+                "Qwen4ExpRaidenConnector",
                 "TPUMultiConnector",
                 "TPURaidenOffloadingConnector",
             }

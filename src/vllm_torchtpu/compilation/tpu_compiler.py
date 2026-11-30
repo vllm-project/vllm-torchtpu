@@ -48,7 +48,12 @@ from vllm.config.utils import CompileFactors, Range
 
 from vllm_torchtpu import envs, utils
 from vllm_torchtpu.compilation import executable_reload, shape_variants
-from vllm_torchtpu.compilation.graph_fingerprint import _graph_fingerprint
+from vllm_torchtpu.compilation.graph_fingerprint import (  # noqa: F401 (re-export)
+    _RANK_DEPENDENT_OPS,
+    _graph_fingerprint,
+    _rank_salt,
+    mark_rank_dependent,
+)
 from vllm_torchtpu.distributed.ep_mesh import ep_device_placement_key
 from vllm_torchtpu.gdn_pool_layout import prefill_checkpoint_enabled
 from vllm_torchtpu.logger import init_logger
@@ -106,6 +111,41 @@ _PROCESS_START = time.time()
 
 _peer_wait = threading.local()
 
+def graph_is_rank_dependent(graph: fx.GraphModule) -> bool:
+    """Whether `graph` (or a submodule) calls a rank-dependent op: its artifacts are salted
+    with the rank, so no peer ever replays them and waiting for a peer's is pointless."""
+    try:
+        return any(
+            _rank_salt(module.code)
+            for _, module in graph.named_modules()
+            if isinstance(module, fx.GraphModule)
+        )
+    except Exception:
+        return False
+
+
+def agree_all_ranks(ok: bool) -> bool:
+    """True only if every rank passes `ok` (a MIN all-reduce on the world CPU group).
+
+    Lets the ranks fail a rank-dependent compile together: a rank that failed alone would leave
+    its peers running an SPMD program it never joins, or waiting on an artifact it never saves
+    (w04 j-05391f11: one rank's VMEM OOM left the other seven idle ~62 min).
+    """
+    import torch.distributed as dist
+
+    if not (dist.is_available() and dist.is_initialized()) or dist.get_world_size() == 1:
+        return ok
+    group = None
+    try:
+        from vllm.distributed.parallel_state import get_world_group
+
+        group = get_world_group().cpu_group
+    except Exception:
+        pass
+    flag = torch.tensor([1 if ok else 0], dtype=torch.int32)
+    dist.all_reduce(flag, op=dist.ReduceOp.MIN, group=group)
+    return bool(flag.item())
+
 
 @contextlib.contextmanager
 def wait_for_peer_artifact(timeout_s: float):
@@ -120,6 +160,54 @@ def wait_for_peer_artifact(timeout_s: float):
         yield
     finally:
         _peer_wait.timeout_s = 0.0
+
+
+def replay_peer_group(graph: fx.GraphModule) -> list[tuple[int, int]] | None:
+    """The (global rank, local rank) pairs of this host whose `graph` has this
+    rank's fingerprint, in local-rank order: the ranks that can replay each
+    other's artifacts. A collective over the world CPU group, so every rank
+    must call it for the same subgraph; None if that is not possible.
+
+    Ranks in different process groups trace different code even with
+    rank-agnostic inputs, since a collective names its group in the graph
+    (a DCP4 decode under TP8 has two DCP groups, so two fingerprints). Dealing
+    ranges over all ranks of the host then makes about half the owners the
+    wrong group's, whose artifacts never match; dealing them within the group
+    makes every owner's artifact replayable.
+    """
+    import torch.distributed as dist
+
+    if not (dist.is_available() and dist.is_initialized()):
+        return None
+    try:
+        from vllm.distributed.parallel_state import get_world_group
+
+        group = get_world_group().cpu_group
+        fingerprint = _graph_fingerprint(graph)
+        if fingerprint is None:
+            return None
+        local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+        host = os.uname().nodename
+        mine = (dist.get_rank(), local_rank, host, fingerprint)
+        gathered: list[Any] = [None] * dist.get_world_size(group)
+        dist.all_gather_object(gathered, mine, group=group)
+    except Exception as e:  # noqa: BLE001 - grouping is an optimization only
+        logger.warning("[TpuCompilerAdaptor] peer grouping unavailable: %s", e)
+        return None
+    peers = sorted(
+        (r, lr) for r, lr, h, fp in gathered if h == host and fp == fingerprint
+    )
+    return sorted(peers, key=lambda p: p[1])
+
+
+@contextlib.contextmanager
+def replay_only_from(global_ranks: set[int] | None):
+    """Within this block, `compile` replays only artifacts saved by these ranks."""
+    _peer_wait.peer_ranks = global_ranks
+    try:
+        yield
+    finally:
+        _peer_wait.peer_ranks = None
 
 
 def _deserialize_entry(entry: Any) -> Callable[..., Any]:
@@ -165,6 +253,9 @@ _TPU_COMPILE_ENV_IGNORED = {
     "USE_PHASED_PROFILER",
     # Raiden KV-transfer orchestration/identity only; consumed at serving time
     # by the KV connector and never affect the compiled graph.
+    # TPU_RAIDEN_ADVERTISE_HOST is the pod IP in the P/D recipes, so hashing it
+    # gives every pod its own cache directory and no archive ever loads.
+    "TPU_RAIDEN_ADVERTISE_HOST",
     "TPU_RAIDEN_CONTROLLER_ADDRESS",
     "TPU_RAIDEN_ENGINE_ID",
     "TPU_RAIDEN_JOB_NAME",
@@ -192,6 +283,78 @@ _TPU_COMPILE_ENV_IGNORED = {
     "TPU_P2P_WAIT_PULL_TIMEOUT",
     "TPU_RAIDEN_INLINE_LOAD",
     "TPU_RAIDEN_POOL_STAGING_LEASES",
+    # Host staging arena size on a Qwen PD producer (host memory only).
+    "QWEN4_EXP_PD_STAGING_LEASES",
+    # Which host buffer an unfenced upload copies from, and the staged
+    # block-table readback check: host-side only.
+    "VLLM_TPU_UNFENCED_UPLOAD_PRIVATE",
+    "VLLM_TPU_BLOCK_TABLE_STAGE_CHECK",
+    "VLLM_TPU_TOKEN_STORE_UPLOAD_COPY",
+    "VLLM_TPU_TOKEN_STORE_CHECK",
+    # When a staged Qwen PD decode runs its (unchanged) repack program.
+    "QWEN4_EXP_PD_SYNC_REPACK",
+    "QWEN4_EXP_PD_SYNC_REPACK_AB_S",
+    # When a staged decode's released staging pages may be reused (host-only).
+    "QWEN4_EXP_PD_STAGING_QUARANTINE_STEPS",
+    # Whether a TP1 pipeline producer ships its MTP draft's KV and the staged
+    # decode lands it (q38 F2): admission and host-side staging indices only;
+    # the producer's draft itself is keyed by its speculative config.
+    "QWEN4_EXP_PD_DRAFT_KV",
+    # How much of each load's draft KV a staged decode zero-fills (q38 F2-3's
+    # forced-gap arm): host-side repack indices only.
+    "QWEN4_EXP_PD_DRAFT_KV_FORCE_GAP",
+    # Whether a staged decode admits F2's draft KV with split compressed keys
+    # (q38 BLSTACK-R): admission only, the staging plan's rows are the same.
+    "QWEN4_EXP_PD_DRAFT_KV_SPLIT_KEYS",
+    # Where a staged decode's compressed keys land (once per host, then a
+    # landing all-gather): adds shape-keyed landing programs, changes none.
+    "QWEN4_EXP_PD_SHARED_COMPRESSED",
+    # A staged decode's read-back check of split compressed keys: adds one
+    # shape-keyed read program, changes none.
+    "QWEN4_EXP_PD_VERIFY_SPLIT_KEYS",
+    # Host-side Stage-3 admission collectives (same decisions; q38 D-MK).
+    "QWEN4_EXP_PD_BATCHED_ADMISSION",
+    "QWEN4_EXP_PD_BATCHED_ADMISSION_AB_PASSES",
+    "QWEN4_EXP_PD_BATCHED_ADMISSION_CHECK",
+    # Host-side staged admission and repack indices (same pages and rows);
+    # its one-upload repack programs are keyed by their own graphs.
+    "QWEN4_EXP_PD_FAST_ADMIT",
+    # Stage-3 load submit after the forward dispatch (same submits).
+    "QWEN4_EXP_PD_DEFER_LOAD_SUBMIT",
+    # Per-step host phase logging (runner/host_phases.py).
+    "VLLM_TPU_HOST_PHASES",
+    # Last pipeline stage replies from the output thread (host only;
+    # runner/pp_last_async_output.py).
+    "VLLM_TPU_PP_LAST_ASYNC_OUTPUT",
+    # Engine-core KV cache bookkeeping shortcut (core/kv_decode_fast_path.py).
+    "VLLM_TPU_KV_DECODE_FAST_PATH",
+    # q38 SEED-SPEC (runner/l6_seedspec.py): whether the block-edge GDN seed
+    # waits for the previous step's copy; the seed rows, their programs and
+    # every model program are the same.
+    "VLLM_TPU_L6_SEED_SPEC",
+    # Engine-core cap on remote KV loads started a pass (core/kv_load_pacing.py).
+    "VLLM_TPU_KV_LOAD_STARTS_PER_STEP",
+    # New-request prompt arrays (core/prompt_token_array.py).
+    "VLLM_TPU_PROMPT_TOKEN_ARRAY",
+    # Garbage collections at waits (runner/gc_at_waits.py).
+    "VLLM_TPU_GC_AT_WAITS",
+    # API-server reasoning-token count (reasoning_count.py).
+    "VLLM_TPU_REASONING_COUNT_FAST",
+    # Engine-core gen2 collection policy (runner/gc_at_waits.py).
+    "VLLM_TPU_GC_FREEZE",
+    "VLLM_TPU_GC_UNTRACK_TOKEN_LISTS",
+    "VLLM_TPU_GC_GEN2_THRESHOLD",
+    "VLLM_TPU_GC_GEN2_PERIOD_S",
+    "VLLM_TPU_GC_CENSUS",
+    # Host NUMA page migration after warmup (worker/cpu_pinning.py).
+    "VLLM_TPU_CPU_PIN_MIGRATE",
+    # Host timeline and py-spy windows (runner/host_admit_probe.py).
+    "VLLM_TPU_HOSTADMIT_PROBE",
+    "VLLM_TPU_HOSTADMIT_PYSPY",
+    "VLLM_TPU_HOSTADMIT_PYSPY_RANKS",
+    "VLLM_TPU_HOSTADMIT_EVENTS",
+    # Per-step token-bucket counts (runner/step_buckets.py).
+    "VLLM_TPU_LOG_STEP_BUCKETS",
     "TPU_RAIDEN_STAGE3_DEFERRED_SUBMIT",
     "TPU_RAIDEN_STAGE3_REGISTRATION_WAIT_S",
     "TPU_RAIDEN_STAGE3_STATUS_PROBE_S",
@@ -204,6 +367,31 @@ _TPU_COMPILE_ENV_IGNORED = {
     # The depth of the hand-off between pipeline stages: it runs outside the
     # compiled forwards, which take the same inputs at any depth.
     "TPU_PP_HANDOFF_DEPTH",
+    # Engine-side timing of the pipeline pushes; the workers' programs are
+    # the same either way.
+    "TPU_PP_LAZY_PUSH",
+    # The hand-off between pipeline stages and its depth: it runs outside
+    # the compiled forwards, which take the same inputs either way.
+    "TPU_PP_HANDOFF",
+    "TPU_PP_RING_DEPTH",
+    # Engine-side queue depth and the ring's host-side byte check: the
+    # compiled forwards are the same either way.
+    "TPU_PP_EXTRA_STEPS_IN_FLIGHT",
+    "TPU_PP_RING_VERIFY",
+    "TPU_PP_RING_VERIFY_MUTANT",
+    # Startup-only host barrier before the hand-off warmup: the compiled
+    # forwards are the same either way.
+    "TPU_PP_WARMUP_BARRIER",
+    # The same barrier before each prompt length of the MTP prefill warmup.
+    "TPU_PP_MTP_WARMUP_BARRIER",
+    # The chunk scheduler's spread (engine side): it changes which buckets
+    # steps use, not the compiled programs.
+    "TPU_PP_SPREAD_MAX_PREFIX",
+    # The chunk scheduler's waiting order (engine side): it changes which
+    # requests a step carries, not the compiled programs.
+    "TPU_PP_WARM_FIRST",
+    "TPU_PP_WARM_FIRST_AGING",
+    "TPU_PP_WARM_FIRST_TIER",
     # Startup and host-side knobs: ports, two raiden startup checks, the
     # raiden offload storage tier, offload retry and drain limits, a
     # weight-load sync cadence, a debug log switch, and the local-rank
@@ -224,9 +412,25 @@ _TPU_COMPILE_ENV_IGNORED = {
     "TORCH_TPU_MP_RENDEZVOUS_PORT",
     "TPU_LOCAL_RANK_OFFSET",
     "TPU_SHARDED_LOAD_SYNC_EVERY",
+    # Draft safetensors index shard filter: weight-load time only.
+    "VLLM_TPU_DRAFT_LOAD_INDEXED_SHARDS",
     "VLLM_TPU_DEBUG_PCP_LAYOUT",
     "VLLM_TPU_OFFLOAD_SAVE_RETRIES",
     "VLLM_TPU_OFFLOAD_WAIT_TIMEOUT_S",
+    "VLLM_TPU_OFFLOAD_TIER_CLASSES",
+    "VLLM_TPU_OFFLOAD_TIER_CLASS_RATIO",
+    "VLLM_TPU_OFFLOAD_TIER_CHECK",
+    "VLLM_TPU_OFFLOAD_TIER_KEY_ROWS",
+    "VLLM_TPU_OFFLOAD_FP4",
+    "VLLM_TPU_OFFLOAD_FP4_SLOTS",
+    "VLLM_TPU_OFFLOAD_FP4_GDN",
+    "VLLM_TPU_OFFLOAD_FP4_GDN_SLOTS",
+    "VLLM_TPU_OFFLOAD_DIVERGENT_HITS",
+    "VLLM_TPU_OFFLOAD_TIER_EVICT_POLICY",
+    "VLLM_TPU_OFFLOAD_TIER_SLRU_PROBATION_FRAC",
+    "VLLM_TPU_OFFLOAD_TIER_SKIP_SUPERSEDED",
+    "VLLM_TPU_ARRIVAL_TOUCH",
+    "TPU_PP_WARM_FIRST_WINDOW",
     # Affects only scheduler prefix-cache hit length and runtime GDN checkpoint
     # offsets.
     "VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP",
@@ -234,6 +438,12 @@ _TPU_COMPILE_ENV_IGNORED = {
     # num_gpu_blocks are the same either way, only the block ids differ.
     "TPU_SKIP_MAMBA_SCHEDULER_BLOCKS",
     "TORCH_TPU_TIER2_COMPILATION_CACHE",
+    # Scheduler prefix-cache block lifetime only.
+    "VLLM_TPU_MAMBA_CHECKPOINT_RETENTION",
+    "VLLM_TPU_MAMBA_DECODE_CHECKPOINT",
+    "VLLM_TPU_MAMBA_PIN_HIT_CHECKPOINT",
+    # Scheduler-side lookup log only.
+    "VLLM_TPU_PREFIX_LOOKUP_LOG",
     "TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT",
     # Reloads newly compiled executables from their serialized artifact to drop
     # compile-only host metadata without changing the artifact bytes.
@@ -313,6 +523,8 @@ _RUNTIME_CACHE_KEY_PATHS = (
     "vllm_torchtpu/models/vllm/kimi_k3/layers.py",
     # Qwen4Exp PLE state and QSA custom ops.
     "vllm_torchtpu/models/qwen4_exp/ops",
+    # Model-owned pooled cache geometry changes graph argument extents.
+    "vllm_torchtpu/models/qwen4_exp/pool_layout.py",
 )
 
 # vLLM-Omni diffusion code, dropped from the hashed set above. Diffusion
@@ -324,6 +536,11 @@ _RUNTIME_CACHE_KEY_EXCLUDED_PATHS = (
     "vllm_torchtpu/kernels/diffusion_attention",
     "vllm_torchtpu/omni/attention.py",
     "vllm_torchtpu/omni/rope.py",
+    # q38 oxpd form (Q38_OXPD_FORM=1, see vllm_torchtpu/__init__.py): a second
+    # copy of the package that this form never imports. No hashed path above
+    # contains it, so listing it changes no hash; it keeps the importer scans
+    # (test_runtime_hash_excluded_kernels_stay_omni_only) off that copy.
+    "vllm_torchtpu/_forms",
 )
 
 # Model directories may hold copy-on-write specializations of the reference
@@ -433,6 +650,16 @@ def _tpu_compile_env_factors() -> dict[str, Any]:
             logger.warning(
                 "Skipping TPU compile environment variable %s: %s", name, exc
             )
+    # q38 AR-FIX decode TP all-reduce kernel (models/qwen4_exp/exp/layers/adapter/tp_ar_decode.py; BLSTACK-H8 port onto Benliang Wang's
+    # d523c2ce0): not registered in envs.py, so the loop above never sees it; it keys the cache only when set. Import
+    # only when the flag is set (q38 INT-4, ffd6a8c81): compile_factors() is {} whenever it is empty, so unset leaves
+    # the factors unchanged and imports nothing.
+    if os.environ.get("VLLM_TPU_DECODE_TP_AR", "").strip():
+        from vllm_torchtpu.models.qwen4_exp.exp.kernels.collectives import (
+            tp8_ar_decode_fn,
+        )
+
+        factors.update(tp8_ar_decode_fn.compile_factors())
     return factors
 
 
@@ -467,6 +694,8 @@ def compute_tpu_compilation_hash(vllm_config: VllmConfig) -> str:
         "kv_cache": {
             "gpu_memory_utilization": cache_config.resolved_gpu_memory_utilization,
             "num_gpu_blocks": cache_config.num_gpu_blocks,
+            "enable_prefix_caching": cache_config.enable_prefix_caching,
+            "mamba_cache_mode": cache_config.mamba_cache_mode,
         },
         # The GDN op traces with prefill checkpoint operands or with constant
         # None inputs depending on this gate. Its inputs (prefix_match_unit,
@@ -540,6 +769,31 @@ def _ensure_tuple_output(graph: fx.GraphModule) -> tuple[fx.GraphModule, bool]:
     return graph, True
 
 
+def code_layout_overrides(size: int | None) -> dict[str, str]:
+    """The XLA options of one bucket's program: without shared code functions
+    when the bucket is at most TPU_NO_CODE_FUNCTIONS_MAX_TOKENS tokens."""
+    limit = envs.TPU_NO_CODE_FUNCTIONS_MAX_TOKENS
+    if size is None or limit <= 0 or size > limit:
+        return {}
+    return {"xla_tpu_enable_deduplicated_calls": "DISABLED"}
+
+
+def code_layout_options(size: int | None):
+    """A context that compiles one bucket's program with its code layout
+    options (code_layout_overrides); an empty context when it has none."""
+    overrides = code_layout_overrides(size)
+    if not overrides:
+        return contextlib.nullcontext()
+    from torch_tpu._internal.compiler_options import custom_compiler_options
+
+    logger.info(
+        "[TpuCompilerAdaptor] Compiling the %d-token program with %s",
+        size,
+        overrides,
+    )
+    return custom_compiler_options(overrides)
+
+
 def _single_size(compile_range: Range) -> int | None:
     """The token bucket a compile range pins, or None for a size range."""
     return compile_range.start if compile_range.is_single_size() else None
@@ -585,6 +839,7 @@ class TpuCompilerAdaptor(CompilerInterface):
         self,
         graph: fx.GraphModule,
         example_inputs: list[Any],
+        size: int | None = None,
     ) -> tuple[Callable[..., Any], Any | None]:
         """Compile `graph` with TpuBackend, and grab its serializable entry.
 
@@ -624,8 +879,19 @@ class TpuCompilerAdaptor(CompilerInterface):
         from vllm_torchtpu.kernels import scheduling_groups
 
         scheduling_groups.reset_scheduling_group_ids()
-        with torch._guards.tracing(tracing_ctx):
-            compiled_fn = _tpu_backend(graph, example_inputs)
+        # The Qwen3.8 streamindex fork keeps its own scheduling-group counter.
+        from vllm_torchtpu.models.qwen4_exp.exp.kernels.streamindex_topk import (
+            config as q38_streamindex_config,
+        )
+
+        q38_streamindex_config.reset_scheduling_group_ids()
+        # The adaptor caches its own artifacts: bypass the shared backend cache.
+        _backend_bypass.on = True
+        try:
+            with torch._guards.tracing(tracing_ctx), code_layout_options(size):
+                compiled_fn = _tpu_backend(graph, example_inputs)
+        finally:
+            _backend_bypass.on = False
 
         # Read `serialize` off the object TpuBackend returned, before any
         # wrapping: the unwrap below replaces it with a plain closure that does
@@ -705,6 +971,7 @@ class TpuCompilerAdaptor(CompilerInterface):
         example_inputs: list[Any],
         was_wrapped: bool,
         fingerprint: str | None,
+        size: int | None = None,
     ) -> tuple[Callable[..., Any], bool]:
         """Compile `graph`, save its entry to `save_path`, and rebuild its runnable.
 
@@ -715,7 +982,7 @@ class TpuCompilerAdaptor(CompilerInterface):
         fallback recompile is needed.
         """
         with executable_reload.track_compilation() as compile_tracker:
-            compiled_fn, entry = self._run_backend(graph, example_inputs)
+            compiled_fn, entry = self._run_backend(graph, example_inputs, size)
 
         def save(target_entry: Any | None, target_graph: fx.GraphModule) -> bool:
             assert key is not None and save_path is not None
@@ -796,7 +1063,7 @@ class TpuCompilerAdaptor(CompilerInterface):
         # Recompile from the caller's graph: TpuBackend mutates the graph it
         # compiles, so `graph` is no longer a pristine input.
         fallback_graph, _ = _ensure_tuple_output(copy.deepcopy(orig_graph))
-        compiled_fn, entry = self._run_backend(fallback_graph, example_inputs)
+        compiled_fn, entry = self._run_backend(fallback_graph, example_inputs, size)
         if saved:
             assert save_path is not None
             saved = save(entry, fallback_graph)
@@ -997,7 +1264,22 @@ class TpuCompilerAdaptor(CompilerInterface):
         do not trace the same program and waiting on would not help.
         """
         deadline = time.monotonic() + getattr(_peer_wait, "timeout_s", 0.0)
-        paths = self._peer_paths(key)
+        allowed = getattr(_peer_wait, "peer_ranks", None)
+
+        def candidates() -> list[str]:
+            paths = self._peer_paths(key)
+            if allowed is None:
+                return paths
+            # replay_only_from: only ranks known to trace this rank's graph,
+            # so no other process group's artifact is unpickled and refused.
+            out = []
+            for p in paths:
+                m = re.search(r"rank_(\d+)_\d+", p)
+                if m is not None and int(m.group(1)) in allowed:
+                    out.append(p)
+            return out
+
+        paths = candidates()
         while not paths and time.monotonic() < deadline:
             failed = self._peer_failed(key, fingerprint)
             if failed is not None:
@@ -1008,11 +1290,14 @@ class TpuCompilerAdaptor(CompilerInterface):
                 )
                 return None
             time.sleep(_PEER_POLL_S)
-            paths = self._peer_paths(key)
-        if not paths:
-            return None
-        compiled_fn = self._replay(paths[0], graph, was_wrapped, fingerprint)
-        return None if compiled_fn is None else (compiled_fn, paths[0])
+            paths = candidates()
+        # Try each peer's artifact, not just the first: with peers in other
+        # process groups, the first path can be one this rank must refuse.
+        for path in paths:
+            compiled_fn = self._replay(path, graph, was_wrapped, fingerprint)
+            if compiled_fn is not None:
+                return compiled_fn, path
+        return None
 
     @staticmethod
     def _link_artifact(src: str, dst: str) -> bool:
@@ -1140,6 +1425,7 @@ class TpuCompilerAdaptor(CompilerInterface):
             example_inputs=example_inputs,
             was_wrapped=was_wrapped,
             fingerprint=fingerprint,
+            size=size,
         )
         handle = (key, save_path, was_wrapped) if saved else None
 
@@ -1220,6 +1506,7 @@ class TpuCompilerAdaptor(CompilerInterface):
                 example_inputs=example_inputs,
                 was_wrapped=was_wrapped,
                 fingerprint=fingerprint,
+                size=_single_size(compile_range),
             )
 
         if was_wrapped:
@@ -1231,3 +1518,103 @@ class TpuCompilerAdaptor(CompilerInterface):
         if size is not None:
             shape_variants.remember(self.cache_dir, key, graph, compiled_fn)
         return compiled_fn
+
+
+# --- Host-shared artifacts for plain backend="tpu" compiles -------------------
+
+_backend_bypass = threading.local()
+
+
+def install_shared_backend_cache() -> None:
+    """VLLM_TPU_SHARED_BACKEND_CACHE=<dir>: share plain `torch.compile(backend="tpu")`
+    compiles (the sampler / rejection-sampler / verify warmups) across the ranks
+    of a host, as peer replay shares the piecewise backbone's.
+
+    Those graphs reach TpuBackend directly, not through TpuCompilerAdaptor, so
+    every rank lowered and compiled every one of them (~19 s per rejection
+    sampler bucket on each of 8 ranks, in any order, j-a822771a-613e-4e8d-a790).
+    Here each compile is keyed by the graph's fingerprint, its example inputs'
+    shapes/dtypes/strides and the compile environment; the first rank to compile
+    a key saves TpuBackend's bundled entry under <dir>, and any rank meeting the
+    key later rebuilds the runnable from it instead of lowering and compiling.
+    With the sweep rotated per rank (VLLM_TPU_PRECOMPILE_ROTATE_SPEC_VERIFY) the
+    ranks then compile different buckets first and load the rest.
+
+    The scheduling-group counter is reset per compile, as `_run_backend` does
+    for the backbone, so a graph's program (and key) does not depend on what
+    the process compiled before. Rank-dependent graphs fingerprint per rank and
+    are never shared. Compiles that go through TpuCompilerAdaptor bypass this.
+    """
+    root = os.environ.get("VLLM_TPU_SHARED_BACKEND_CACHE", "")
+    if not root or getattr(TpuBackend, "_vllm_shared_cache", False):
+        return
+    root = os.path.expandvars(root)
+    try:
+        os.makedirs(root, exist_ok=True)
+    except OSError as e:
+        logger.warning("[shared-backend-cache] disabled, cannot create %s: %s", root, e)
+        return
+    try:
+        base = json.dumps(
+            {
+                "torch": torch.__version__,
+                "torch_tpu": importlib_metadata.version("torch-tpu"),
+                "libtpu": importlib_metadata.version("libtpu"),
+                "env": _tpu_compile_env_factors(),
+            },
+            sort_keys=True,
+            default=str,
+        )
+    except Exception as e:  # noqa: BLE001
+        logger.warning("[shared-backend-cache] disabled: %s", e)
+        return
+    original = TpuBackend.__call__
+
+    def key_for(gm, example_inputs) -> str | None:
+        fingerprint = _graph_fingerprint(gm)
+        if fingerprint is None:
+            return None
+        sig = []
+        for t in example_inputs:
+            if isinstance(t, torch.Tensor):
+                sig.append((tuple(int(d) for d in t.shape), str(t.dtype), tuple(int(s) for s in t.stride())))
+            else:
+                sig.append(repr(t))
+        return hashlib.sha256(f"{base}|{fingerprint}|{sig}".encode()).hexdigest()[:40]
+
+    def call(self, gm, example_inputs, *args, **kwargs):
+        if getattr(_backend_bypass, "on", False):
+            return original(self, gm, example_inputs, *args, **kwargs)
+        try:
+            key = key_for(gm, example_inputs)
+        except Exception:  # noqa: BLE001 - sharing is an optimization only
+            key = None
+        path = os.path.join(root, f"{key}.pkl") if key else None
+        if path and os.path.exists(path):
+            try:
+                with open(path, "rb") as f:
+                    entry = pickle.load(f)
+                fn = _deserialize_entry(entry)
+                logger.debug("[shared-backend-cache] loaded %s", key)
+                return fn
+            except Exception as e:  # noqa: BLE001
+                logger.warning("[shared-backend-cache] could not load %s: %s", path, e)
+        from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import config
+
+        config.reset_scheduling_group_ids()
+        out = original(self, gm, example_inputs, *args, **kwargs)
+        serialize = getattr(out, "serialize", None)
+        if path and serialize is not None and not os.path.exists(path):
+            try:
+                entry = serialize()
+                tmp = f"{path}.{os.getpid()}.tmp"
+                with open(tmp, "wb") as f:
+                    pickle.dump(entry, f)
+                os.replace(tmp, path)
+            except Exception as e:  # noqa: BLE001
+                logger.warning("[shared-backend-cache] could not save %s: %s", key, e)
+        return out
+
+    TpuBackend.__call__ = call
+    TpuBackend._vllm_shared_cache = True
+    logger.info("[shared-backend-cache] plain backend='tpu' compiles shared via %s", root)

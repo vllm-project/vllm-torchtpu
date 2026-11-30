@@ -47,7 +47,12 @@ _FULL_ATTENTION_LAYER_TYPES = [
 # KV transfer connectors that register each stage's own layers: the
 # disaggregation connector with the stage's peer, the offloading connector
 # with the offload controller.
-_RAIDEN_CONNECTORS = (*RAIDEN_PD_CONNECTOR_NAMES, "TPURaidenOffloadingConnector")
+_RAIDEN_CONNECTORS = (
+    *RAIDEN_PD_CONNECTOR_NAMES,
+    "TPURaidenOffloadingConnector",
+    # Qwen4Exp's model-owned subclass of TPURaidenConnector.
+    "Qwen4ExpRaidenConnector",
+)
 
 
 def _non_raiden_connectors(kv_transfer_config: Any) -> list[str]:
@@ -86,13 +91,6 @@ def _stage_without_full_attention(vllm_config: Any) -> str | None:
 # would otherwise be ignored and the pipeline would run differently from what
 # the deployment asked for.
 _REMOVED_PIPELINE_ENVS = {
-    "TPU_PP_HANDOFF": (
-        "the buffered point-to-point hand-off is the only one. Unset it."
-    ),
-    "TPU_PP_RING_DEPTH": "set TPU_PP_HANDOFF_DEPTH instead.",
-    "TPU_PP_LAZY_PUSH": (
-        "it timed the pushes of the removed lockstep hand-off. Unset it."
-    ),
     "TPU_PP_DYNAMIC_CHUNKS": (
         "set TPU_PP_LONE_PROMPT_CHUNKS and TPU_PP_EQUAL_COST_CHUNKS instead."
     ),
@@ -103,9 +101,10 @@ def validate_pipeline_parallel_config(vllm_config: Any) -> None:
     """Reject configurations the TPU pipeline-parallel path does not serve.
 
     Raises NotImplementedError naming the unsupported feature, and
-    ValueError for a removed pipeline env var that is still set or a
-    buffered hand-off depth below one or deeper than a device's receive
-    flags allow.
+    ValueError for a removed pipeline env var that is still set, or a
+    hand-off depth (TPU_PP_HANDOFF_DEPTH for the buffered hand-off,
+    TPU_PP_RING_DEPTH for the ring) below one or deeper than a device's
+    receive flags allow.
     """
     parallel_config = vllm_config.parallel_config
     if parallel_config.pipeline_parallel_size <= 1:
@@ -202,20 +201,40 @@ def validate_pipeline_parallel_config(vllm_config: Any) -> None:
             f"Pipeline parallelism on TPU does not support {unsupported} yet.{remedy}"
         )
     from vllm_torchtpu import envs
+    if envs.TPU_PP_HANDOFF == "buffered":
+        if envs.TPU_PP_HANDOFF_DEPTH < 1:
+            # A stage queues at most this many forwards for the next one; with
+            # none it could hand nothing on.
+            raise ValueError(
+                f"TPU_PP_HANDOFF_DEPTH must be at least 1, got {envs.TPU_PP_HANDOFF_DEPTH}."
+            )
+        # Counts the activations and, for a model whose layers share a top-k
+        # index table, that table; the hand-off checks again with the
+        # tensors the model hands on.
+        from vllm_torchtpu.distributed.pp_buffered import check_buffered_receives
 
-    if envs.TPU_PP_HANDOFF_DEPTH < 1:
-        # A stage queues at most this many forwards for the next one; with
-        # none it could hand nothing on.
-        raise ValueError(
-            f"TPU_PP_HANDOFF_DEPTH must be at least 1, got {envs.TPU_PP_HANDOFF_DEPTH}."
+        hf_config = vllm_config.model_config.hf_text_config
+        carried = 2 if getattr(hf_config, "index_topk", None) is not None else 1
+        check_buffered_receives(
+            parallel_config.pipeline_parallel_size, envs.TPU_PP_HANDOFF_DEPTH, carried
         )
-    # Counts the activations and, for a model whose layers share a top-k
-    # index table, that table; the hand-off checks again with the
-    # tensors the model hands on.
-    from vllm_torchtpu.distributed.pp_buffered import check_buffered_receives
 
-    hf_config = vllm_config.model_config.hf_text_config
-    carried = 2 if getattr(hf_config, "index_topk", None) is not None else 1
-    check_buffered_receives(
-        parallel_config.pipeline_parallel_size, envs.TPU_PP_HANDOFF_DEPTH, carried
-    )
+    from vllm_torchtpu.distributed.pp_push import ring_handoff
+
+    if ring_handoff():
+        if envs.TPU_PP_RING_DEPTH < 1:
+            # A stage queues at most this many forwards for the next one; with
+            # none it could hand nothing on.
+            raise ValueError(
+                f"TPU_PP_RING_DEPTH must be at least 1, got {envs.TPU_PP_RING_DEPTH}."
+            )
+        # Counts the activations and, for a model whose layers share a top-k
+        # index table, that table; the ring checks again with the tensors
+        # the model hands on.
+        from vllm_torchtpu.distributed.pp_ring import check_ring_receives
+
+        hf_config = vllm_config.model_config.hf_text_config
+        carried = 2 if getattr(hf_config, "index_topk", None) is not None else 1
+        check_ring_receives(
+            parallel_config.pipeline_parallel_size, envs.TPU_PP_RING_DEPTH, carried
+        )

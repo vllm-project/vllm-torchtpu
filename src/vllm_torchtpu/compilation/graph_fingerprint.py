@@ -28,6 +28,29 @@ logger = init_logger(__name__)
 # weights rather than constants, by dtype and shape.
 _FINGERPRINT_MAX_NUMEL = 1 << 16
 
+
+# Op-name fragments whose lowering depends on the calling rank although the
+# traced graph does not (e.g. a JAX callable over the TP mesh whose program is
+# specialised to the rank's mesh position). A graph calling one is
+# fingerprinted with the rank, so no other rank replays its artifact.
+# vLLM's sequence_parallel_chunk slices this rank's rows (tp_rank * chunk)
+# inside the custom op, so prefill sequence parallelism is one from the start.
+_RANK_DEPENDENT_OPS: set[str] = {"sequence_parallel_chunk"}
+
+
+def mark_rank_dependent(op_fragment: str) -> None:
+    """Never replay a graph whose code mentions `op_fragment` across ranks."""
+    _RANK_DEPENDENT_OPS.add(op_fragment)
+
+
+def _rank_salt(code: str) -> str:
+    if not any(fragment in code for fragment in _RANK_DEPENDENT_OPS):
+        return ""
+    import torch.distributed as dist
+
+    rank = dist.get_rank() if dist.is_available() and dist.is_initialized() else 0
+    return f"\nrank-dependent:{rank}"
+
 _GROUP_ARG_NAMES = frozenset({"group_name", "group"})
 
 _SYMMETRIC_COLLECTIVE_SCHEMAS = frozenset(
@@ -156,7 +179,8 @@ def _graph_fingerprint(graph: fx.GraphModule) -> str | None:
             if not isinstance(module, fx.GraphModule):
                 continue
             h.update(
-                f"{name}\n{_normalized_module_code(module, canonical_by_raw)}".encode()
+                f"{name}\n{_normalized_module_code(module, canonical_by_raw)}"
+                f"{_rank_salt(module.code)}".encode()
             )
             for node in module.graph.nodes:
                 if node.op != "get_attr":

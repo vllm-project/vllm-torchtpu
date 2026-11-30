@@ -693,6 +693,8 @@ class TestTpuPlatform:
         else:
             raiden_pd_env(TPU_USE_RAIDEN_KV_CACHE_MANAGER=None)
             kv_role = "kv_both"
+        # This test mocks lifecycle callbacks and checks config validation only.
+        tpu_platform._register_tpu_kv_connectors()
         vllm_config.kv_transfer_config = KVTransferConfig(
             kv_connector=connector_name, kv_role=kv_role
         )
@@ -1083,6 +1085,8 @@ class TestTpuPlatform:
         pool_env,
         expect_error,
     ):
+        # This test mocks lifecycle callbacks and checks the pool requirement.
+        tpu_platform._register_tpu_kv_connectors()
         vllm_config.model_config.is_hybrid = is_hybrid
         vllm_config.cache_config.block_size = 256
         vllm_config.cache_config.cache_dtype = "auto"
@@ -1601,6 +1605,7 @@ def test_config_hook_registers_tpu_kv_connectors_by_name():
 
     for name in (
         "TPURaidenConnector",
+        "Qwen4ExpRaidenConnector",
         "TPUMultiConnector",
         "TPURaidenOffloadingConnector",
     ):
@@ -1619,18 +1624,36 @@ def _device_left_unset():
     return patch.object(TpuPlatform, "uses_host_device_handling", return_value=True)
 
 
+@pytest.mark.parametrize("splitting_ops", [None, [], ["test::host_boundary"]])
+@pytest.mark.parametrize("kernel_iteration", [False, True])
 @patch("vllm_torchtpu.patch_registry.apply")
 @patch("vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env")
-def test_check_and_update_config_accepts_a_config_without_a_model(
-    mock_prepare_env, mock_apply_patches
+def test_check_and_update_config_preserves_declared_splitting_ops(
+    mock_prepare_env, mock_apply_patches, monkeypatch, splitting_ops, kernel_iteration
 ):
+    monkeypatch.setenv("TPU_KERNEL_ITER_MODE", str(int(kernel_iteration)))
+    expected = list(splitting_ops or [])
+    if kernel_iteration:
+        expected.extend(
+            f"pallas::{prefix}_{i}"
+            for prefix in ("rpa_kernel", "rpa_kernel_batched")
+            for i in range(64)
+        )
     with _device_left_unset():
-        vllm_config = VllmConfig()
+        vllm_config = VllmConfig(
+            compilation_config=CompilationConfig(splitting_ops=splitting_ops)
+        )
 
     assert vllm_config.model_config is None
     assert vllm_config.parallel_config.is_moe_model is None
-    # The hook reached its end rather than short-circuiting.
-    assert vllm_config.compilation_config.splitting_ops == []
+    assert vllm_config.compilation_config.splitting_ops == expected
+    TpuPlatform.check_and_update_config(vllm_config)
+    assert vllm_config.compilation_config.splitting_ops == expected
+    # Explicit boundaries affect upstream fusion defaults before this hook.
+    # The resulting configuration must initialize compilation on TPU too.
+    from vllm.compilation.passes.pass_manager import PostGradPassManager
+
+    PostGradPassManager().configure(vllm_config)
 
 
 @pytest.mark.parametrize("splitting_ops", [None, [], ["test::host_boundary"]])

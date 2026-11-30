@@ -89,12 +89,17 @@ PATCHES = (
     Patch("vllm_torchtpu:_patch_vllm_disable_compile_ranges", _ACTIVE),
     Patch("vllm_torchtpu:_patch_vllm_piecewise_backend", _ACTIVE),
     Patch("vllm_torchtpu:_patch_vllm_reset_compile_wrapper", _ACTIVE),
+    Patch("vllm_torchtpu:_patch_vllm_bucket_filter", _ACTIVE),
     # MoE routing and collectives.
     Patch("vllm_torchtpu:_patch_sequence_parallel_moe_admission", _ACTIVE),
     Patch("vllm_torchtpu:_patch_expert_map_host_lookup", _ACTIVE),
     Patch("vllm_torchtpu:_patch_moe_explicit_pcp_collectives", _ACTIVE),
     # KV cache, scheduling, and offloading.
     Patch("vllm_torchtpu:_patch_vllm_compact_mamba_streaming_input", _ACTIVE),
+    Patch(
+        "vllm_torchtpu.platforms.tpu_platform:_register_tpu_kv_connectors",
+        _ENGINE,
+    ),
     Patch(
         "vllm_torchtpu:_patch_vllm_hybrid_pcp_block_sizes",
         _ENGINE,
@@ -113,7 +118,39 @@ PATCHES = (
     Patch("vllm_torchtpu:_patch_vllm_hybrid_kv_load_failure_recovery", _ENGINE),
     Patch("vllm_torchtpu:_patch_vllm_abort_on_preemption", _ENGINE),
     Patch("vllm_torchtpu:_patch_vllm_raiden_pd_completion", _ENGINE),
+    Patch("vllm_torchtpu:_patch_vllm_kv_cache_group_size", _ENGINE),
     Patch("vllm_torchtpu:_patch_vllm_same_step_prefix_hits", _ENGINE),
+    Patch(
+        "vllm_torchtpu.core.mamba_checkpoint_retention:"
+        "patch_mamba_checkpoint_retention",
+        _ENGINE,
+    ),
+    Patch(
+        "vllm_torchtpu.core.divergent_hybrid_hits:patch_divergent_hybrid_hits",
+        _ENGINE,
+    ),
+    # Admission-path host timeline (inert unless VLLM_TPU_HOSTADMIT_PROBE).
+    Patch("vllm_torchtpu.runner.host_admit_probe:patch_engine_core", ("engine_core",)),
+    # Victim host-tier policy hooks (inert unless the policy is on), after the
+    # LIFO free patch and retention so they wrap the final free paths.
+    Patch("vllm_torchtpu.offload.victim:patch_block_pool_victims", _ENGINE),
+    # Per-request prefix lookup line (inert unless VLLM_TPU_PREFIX_LOOKUP_LOG).
+    Patch("vllm_torchtpu.offload.lookup_log:patch_prefix_lookup_log", _ENGINE),
+    # Pin the cached prefix of waiting requests (inert unless VLLM_TPU_PIN_WAITING_PREFIX).
+    Patch("vllm_torchtpu.core.pin_waiting_prefix:patch_pin_waiting_prefix", _ENGINE),
+    # Refresh cached prefix LRU on arrival (inert unless VLLM_TPU_ARRIVAL_TOUCH).
+    Patch("vllm_torchtpu.core.arrival_touch:patch_arrival_touch", _ENGINE),
+    # After every patch of the KV cache manager, its groups and the block
+    # pool: it checks the functions it encodes as they are installed.
+    Patch("vllm_torchtpu.core.kv_decode_fast_path:patch_kv_decode_fast_path", _ENGINE),
+    Patch("vllm_torchtpu.core.kv_load_pacing:patch_kv_load_pacing", _ENGINE),
+    # Host admission costs (inert unless their flags are on).
+    Patch(
+        "vllm_torchtpu.core.prompt_token_array:patch_prompt_token_array",
+        ("engine_core",),
+    ),
+    Patch("vllm_torchtpu.runner.gc_at_waits:patch_gc_at_waits", _ENGINE),
+    Patch("vllm_torchtpu.runner.gc_at_waits:patch_engine_core_gc", ("engine_core",)),
     Patch("vllm_torchtpu:_patch_vllm_kimi_kda_layer_counts", _ACTIVE),
     # Process setup and runner validation.
     Patch("vllm_torchtpu:_patch_multiproc_worker_global_rank_env", _ACTIVE),
@@ -131,12 +168,17 @@ PATCHES = (
         _ACTIVE,
     ),
     Patch(
+        "vllm_torchtpu.model_loader_patches:patch_draft_indexed_shard_loading",
+        _ACTIVE,
+    ),
+    Patch(
         "vllm_torchtpu.model_loader_patches:patch_default_model_loader_page_cache",
         _ACTIVE,
     ),
     Patch("vllm_torchtpu.model_loader_patches:patch_moe_expert_write_staging", _ACTIVE),
     Patch("vllm_torchtpu.model_loader_patches:patch_expert_placement_routers", _ACTIVE),
     Patch("vllm_torchtpu.model_loader_patches:patch_attn_out_relayout_tags", _ACTIVE),
+    Patch("vllm_torchtpu.model_loader_patches:patch_expert_mapping_cache", _ACTIVE),
     Patch("vllm_torchtpu:_patch_vllm_vocab_parallel_embedding", _ACTIVE),
     Patch(
         "vllm_torchtpu.layers.adapter.dp_vocab_parallel:register_logits_processor",
@@ -160,6 +202,10 @@ PATCHES = (
         "vllm_torchtpu.platforms.tpu_platform:_patch_api_server_kernel_reload_endpoint",
         _ACTIVE,
     ),
+    # API-server prompt tokenization (VLLM_TPU_SEGMENT_TOKENIZE).
+    Patch("vllm_torchtpu.segment_tokenize:patch_renderer_segment_tokenize", _ACTIVE),
+    # API-server reasoning-token count (VLLM_TPU_REASONING_COUNT_FAST).
+    Patch("vllm_torchtpu.reasoning_count:patch_reasoning_count_fast", _ACTIVE),
     # Model-specific patches.
     # Append patches for new models here with
     # stages=("platform_activation", "model_load") and model_config=True.

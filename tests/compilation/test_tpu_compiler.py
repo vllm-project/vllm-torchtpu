@@ -91,6 +91,7 @@ class TestTpuCompilerCache:
         *,
         max_num_seqs=16,
         num_gpu_blocks=1024,
+        enable_prefix_caching=False,
         mamba_cache_mode="none",
         prefix_match_unit=None,
     ):
@@ -99,6 +100,7 @@ class TestTpuCompilerCache:
                 resolved_gpu_memory_utilization=0.9,
                 num_gpu_blocks=num_gpu_blocks,
                 num_gpu_blocks_override=None,
+                enable_prefix_caching=enable_prefix_caching,
                 mamba_cache_mode=mamba_cache_mode,
                 mamba_block_size=3072,
                 prefix_match_unit=prefix_match_unit,
@@ -132,9 +134,17 @@ class TestTpuCompilerCache:
             different_kv = compute_tpu_compilation_hash(
                 self._config(num_gpu_blocks=2048)
             )
+            different_prefix = compute_tpu_compilation_hash(
+                self._config(enable_prefix_caching=True)
+            )
+            different_mamba = compute_tpu_compilation_hash(
+                self._config(mamba_cache_mode="align")
+            )
 
         assert base != different_batch
         assert base != different_kv
+        assert base != different_prefix
+        assert base != different_mamba
 
     def test_tpu_hash_covers_gdn_prefill_checkpoint_gate_only(self):
         """The hash follows prefill_checkpoint_enabled, not its raw inputs."""
@@ -478,6 +488,7 @@ class TestTpuCompilerCache:
             "TPU_KV_RESHARD_TRANSPORT",
             "TPU_KV_TRANSFER_PORT",
             "TPU_P2P_WAIT_PULL_TIMEOUT",
+            "TPU_RAIDEN_ADVERTISE_HOST",
             "TPU_RAIDEN_INLINE_LOAD",
             "TPU_RAIDEN_POOL_STAGING_LEASES",
             "TPU_RAIDEN_STAGE3_DEFERRED_SUBMIT",
@@ -1587,3 +1598,56 @@ def test_compile_factors_carry_the_tpu_compilation_hash(monkeypatch):
     factors = tpu_compiler.TpuCompilerAdaptor().compile_factors(object())
 
     assert factors == {"tpu": "tpu-hash"}
+
+def _fingerprint_at_rank(monkeypatch, fn, rank):
+    import torch.distributed as dist
+    from torch import fx
+
+    from vllm_torchtpu.compilation import tpu_compiler
+
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_rank", lambda *a, **k: rank)
+    return tpu_compiler._graph_fingerprint(fx.symbolic_trace(fn))
+
+
+def test_a_graph_slicing_this_ranks_rows_is_never_replayed_by_another_rank(
+    monkeypatch,
+):
+    # sequence_parallel_chunk reads the TP rank inside the op: the graph code
+    # is the same on every rank, the lowered program is not. Peer replay of
+    # it served every rank another rank's shard (GSM8K 2% with prefill SP).
+    import torch
+    import vllm.model_executor.models.utils  # noqa: F401  registers the op
+
+    def sharded(x):
+        return torch.ops.vllm.sequence_parallel_chunk_impl(x) * 2
+
+    def replicated(x):
+        return x * 2
+
+    assert _fingerprint_at_rank(monkeypatch, sharded, 0) != _fingerprint_at_rank(
+        monkeypatch, sharded, 1
+    )
+    assert _fingerprint_at_rank(monkeypatch, replicated, 0) == _fingerprint_at_rank(
+        monkeypatch, replicated, 1
+    )
+
+
+def test_code_layout_overrides_disabled_by_default_and_bounded(monkeypatch):
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.compilation import tpu_compiler
+
+    assert envs.TPU_NO_CODE_FUNCTIONS_MAX_TOKENS == 0
+    assert tpu_compiler.code_layout_overrides(4) == {}
+    assert tpu_compiler.code_layout_overrides(None) == {}
+
+    monkeypatch.setattr(envs, "TPU_NO_CODE_FUNCTIONS_MAX_TOKENS", 64, raising=False)
+    assert tpu_compiler.code_layout_overrides(None) == {}
+    assert tpu_compiler.code_layout_overrides(64) == {
+        "xla_tpu_enable_deduplicated_calls": "DISABLED"
+    }
+    assert tpu_compiler.code_layout_overrides(16) == {
+        "xla_tpu_enable_deduplicated_calls": "DISABLED"
+    }
+    assert tpu_compiler.code_layout_overrides(65) == {}
+    assert tpu_compiler.code_layout_overrides(256) == {}

@@ -40,6 +40,21 @@ same one and stays in lockstep through the collectives inside the specialized
 region. The decision has to come from a tensor shape: that is what leaves a
 guard behind. A branch on some other python value is guarded outside the
 ShapeEnv, vLLM drops that guard, and nothing here can see it.
+
+Token-count decisions are half-open: ``tokens < B`` or ``tokens >= B`` with B a
+compile size, so a trace's upper bounds sit one below a compile size and only
+its lower bounds sit on one. An inclusive upper bound at a compile size
+(``tokens <= B``) next to another decision's ``tokens >= B`` pins the trace at
+B to that single value: torch replaces the token count with the constant, the
+trace's graph drops the token-count SymInt inputs, and the other traces'
+buckets can no longer be handed to it (j-037e02fd).
+
+Slicing a persistent buffer by the token count (``buf[:tokens]``) leaves the
+inclusive bound ``tokens <= len(buf)``. A buffer sized to the token budget puts
+that bound on the largest compile size, and pins the trace at the largest
+bucket whenever a ``tokens >= B`` gate sits at the budget (j-b03d84bd: budget
+512 against the fused HC mix's ``tokens < 512`` gate). Buffers sliced by the
+token count therefore hold one row past the largest bucket.
 """
 
 from __future__ import annotations
@@ -52,6 +67,7 @@ import sympy
 import torch
 import torch.fx as fx
 
+from vllm_torchtpu.compilation import bucket_filter
 from vllm_torchtpu.logger import init_logger
 
 if TYPE_CHECKING:
@@ -168,6 +184,78 @@ def _signature(graph: fx.GraphModule) -> tuple:
     return tuple(shape(value) for value in _placeholder_values(graph))
 
 
+def _symint_sources(graph: fx.GraphModule) -> tuple:
+    """Per placeholder: where a SymInt's value comes from, else None.
+
+    Aligned with :func:`_signature`. Symbol names are allocation order within
+    one trace's ShapeEnv (the token count is ``s16`` in one trace and ``s72``
+    in the next), so a SymInt is identified by the Dynamo source of its root
+    symbol instead -- ``L['input_ids'].size()[0]`` in every trace of the same
+    forward -- together with its expression in that root. The expression is
+    resolved through the ShapeEnv's replacements first, so a derived or
+    guard-introduced symbol maps to the root it stands for. A SymInt that does
+    not resolve to exactly one sourced root symbol maps to None, which only
+    ever matches by position.
+    """
+    env = trace_shape_env(graph)
+    root_name = sympy.Symbol("root", integer=True)
+
+    def source(value: Any) -> Any:
+        if not isinstance(value, torch.SymInt) or env is None:
+            return None
+        expr = env.replace(value.node.expr)
+        free = expr.free_symbols
+        if len(free) != 1:
+            return None
+        (root,) = free
+        sources = env.var_to_sources.get(root)
+        if not sources:
+            return None
+        name = sources[0].name  # a property in recent torch, a method before
+        return (name() if callable(name) else name, str(expr.subs(root, root_name)))
+
+    return tuple(source(value) for value in _placeholder_values(graph))
+
+
+def symint_permutation(
+    old: tuple[tuple, tuple], new: tuple[tuple, tuple]
+) -> list[int] | None:
+    """For each input of the old trace, where it sits among the new one's.
+
+    Two traces of one split graph can take the same inputs and differ only in
+    where a SymInt placeholder sits: FX orders a subgraph's placeholders by first
+    use, and a specialized branch can first touch the token count later. Returns
+    None unless that is the only difference: every non-SymInt input in the same
+    order, and the SymInts matched one to one by source (see
+    :func:`_symint_sources`).
+    """
+    (old_sig, old_srcs), (new_sig, new_srcs) = old, new
+    if len(old_sig) != len(new_sig):
+        return None
+    old_rest = [i for i, v in enumerate(old_sig) if v != "SymInt"]
+    new_rest = [i for i, v in enumerate(new_sig) if v != "SymInt"]
+    if [old_sig[i] for i in old_rest] != [new_sig[i] for i in new_rest]:
+        return None
+    old_ints = [i for i, v in enumerate(old_sig) if v == "SymInt"]
+    new_ints = [i for i, v in enumerate(new_sig) if v == "SymInt"]
+    keys = [old_srcs[i] for i in old_ints]
+    new_by_key = {new_srcs[i]: i for i in new_ints}
+    if (
+        any(key is None for key in keys)
+        or None in new_by_key
+        or len(set(keys)) != len(keys)
+        or len(new_by_key) != len(new_ints)
+        or set(keys) != set(new_by_key)
+    ):
+        return None
+    perm = [0] * len(old_sig)
+    for o, n in zip(old_rest, new_rest):
+        perm[o] = n
+    for o in old_ints:
+        perm[o] = new_by_key[old_srcs[o]]
+    return perm
+
+
 def graph_signature(graph: fx.GraphModule) -> tuple:
     """:func:`_signature`, for callers outside this module.
 
@@ -195,7 +283,7 @@ class BucketExecutables:
 
     def __init__(self) -> None:
         self._runnables: dict[
-            tuple[str | None, str], tuple[Callable[..., Any], tuple]
+            tuple[str | None, str], tuple[Callable[..., Any], tuple, tuple]
         ] = {}
         self.refused: set[int] = set()
         self.traces = 0
@@ -206,19 +294,40 @@ class BucketExecutables:
         found = self._runnables.get((cache_dir, key))
         if found is None:
             return None
-        runnable, signature = found
-        if signature != _signature(graph):
-            raise ShapeSpecializationError(
-                f"{key} was compiled by another trace of this model whose "
-                f"inputs differ ({signature} vs {_signature(graph)}). The "
-                "graph is split, so its subgraph boundaries move with the "
-                "specialization and a bucket cannot be handed between traces. "
-                "The split comes from compilation_config.splitting_ops "
-                "(boundaries declared by the model's config hook or the "
-                "caller, or the RPA boundaries TPU_KERNEL_ITER_MODE adds); "
-                "drop those boundaries to serve this model."
+        runnable, signature, sources = found
+        new_signature = _signature(graph)
+        if signature == new_signature:
+            return runnable
+        new_sources = _symint_sources(graph)
+        perm = symint_permutation((signature, sources), (new_signature, new_sources))
+        if perm is not None:
+            moved = [
+                (o, n, sources[o]) if sources[o] is not None else (o, n)
+                for o, n in enumerate(perm)
+                if o != n
+            ]
+            logger.info(
+                "[shape-variants] %s adopted by trace %d with SymInt placeholders "
+                "permuted (old index <- new index[, source]): %s",
+                key,
+                self.traces,
+                moved,
             )
-        return runnable
+
+            def adopted(*args: Any, **kwargs: Any) -> Any:
+                return runnable(*[args[n] for n in perm], **kwargs)
+
+            return adopted
+        raise ShapeSpecializationError(
+            f"{key} was compiled by another trace of this model whose "
+            f"inputs differ ({signature} vs {new_signature}). The "
+            "graph is split, so its subgraph boundaries move with the "
+            "specialization and a bucket cannot be handed between traces. "
+            "The split comes from compilation_config.splitting_ops "
+            "(boundaries declared by the model's config hook or the "
+            "caller, or the RPA boundaries TPU_KERNEL_ITER_MODE adds); "
+            "drop those boundaries to serve this model."
+        )
 
     def put(
         self,
@@ -227,7 +336,11 @@ class BucketExecutables:
         graph: fx.GraphModule,
         runnable: Callable[..., Any],
     ) -> None:
-        self._runnables[(cache_dir, key)] = (runnable, _signature(graph))
+        self._runnables[(cache_dir, key)] = (
+            runnable,
+            _signature(graph),
+            _symint_sources(graph),
+        )
 
     def needs_retrace(self, size: int) -> bool:
         """Whether a graph refused this bucket and no trace has built it yet.
@@ -321,7 +434,9 @@ def aot_cache_tag() -> str | None:
     return f"trace{_session.traces}" if _session is not None else None
 
 
-def retrace(model: torch.nn.Module, vllm_config: VllmConfig) -> None:
+def retrace(
+    model: torch.nn.Module, vllm_config: VllmConfig, size: int | None = None
+) -> None:
     """Give the model's compiled modules a fresh, untraced torch.compile wrapper.
 
     ``VllmBackend`` refuses a second call ("VllmBackend can only be called
@@ -334,17 +449,17 @@ def retrace(model: torch.nn.Module, vllm_config: VllmConfig) -> None:
     puts a wrapper wherever it is applied, which for a per-layer model is every
     decoder layer, and the wrappers are what hold the bytecode hooks that have
     to be dropped before they are replaced.
+
+    With ``size``, only the wrappers serving that bucket are replaced (see
+    compilation/bucket_filter): a model routing buckets to two compiled modules
+    retraces one without dropping the other's graph, which the ladder may
+    already be past.
     """
     from vllm.compilation.wrapper import (
         TorchCompileWithNoGuardsWrapper,
         reset_compile_wrapper,
     )
     from vllm.config import set_current_vllm_config
-
-    if _session is not None:
-        _session.traces += 1
-        # The refusals belong to the traces being replaced.
-        _session.refused.clear()
 
     wrappers = (
         [model]
@@ -353,6 +468,18 @@ def retrace(model: torch.nn.Module, vllm_config: VllmConfig) -> None:
             m for m in model.modules() if isinstance(m, TorchCompileWithNoGuardsWrapper)
         ]
     )
+    if size is not None:
+        wrappers = [w for w in wrappers if bucket_filter.module_serves(w, size)]
+
+    if _session is not None:
+        _session.traces += 1
+        # The refusals belong to the traces being replaced.
+        _session.refused = {
+            refused
+            for refused in _session.refused
+            if not any(bucket_filter.module_serves(w, refused) for w in wrappers)
+        }
+
     for wrapper in wrappers:
         wrapper.cleanup()  # drop its bytecode hook before replacing it
 
@@ -363,7 +490,8 @@ def retrace(model: torch.nn.Module, vllm_config: VllmConfig) -> None:
     config = vllm_config.compilation_config
     saved = (config.cache_dir, config.local_cache_dir)
     with set_current_vllm_config(vllm_config):
-        reset_compile_wrapper(model)
+        for wrapper in wrappers:
+            reset_compile_wrapper(wrapper)
     config.cache_dir, config.local_cache_dir = saved
 
 
