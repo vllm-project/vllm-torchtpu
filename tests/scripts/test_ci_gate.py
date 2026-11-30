@@ -13,10 +13,14 @@
 # limitations under the License.
 """Unit tests for .buildkite/release/ci_gate.py."""
 
+import importlib
 import importlib.util
 import pathlib
+import sys
 import unittest
+from unittest import mock
 
+_BUILDKITE = pathlib.Path(__file__).resolve().parents[2] / ".buildkite"
 _SCRIPT = (
     pathlib.Path(__file__).resolve().parents[2]
     / ".buildkite"
@@ -124,6 +128,27 @@ class TestCiGate(unittest.TestCase):
             step(10, "v7x-unit-tests-general-nightly", "success"),
         ]
         self.assertEqual(ci_gate.check(SHA, statuses), (f"{BUILDS}10", None))
+
+    def test_v7x_later_in_the_step_name_rejected(self) -> None:
+        # A green perf-only nightly build: its step is named after the label
+        # "Perf/Eval: Nightly general suite (TPU v7x-8)", which has "v7x-" in
+        # it but does not start with it.
+        statuses = [
+            build(10, "success"),
+            step(10, "perf-slash-eval-nightly-general-suite-tpu-v7x-8", "success"),
+        ]
+        url, reason = ci_gate.check(SHA, statuses)
+        self.assertIsNone(url)
+        self.assertIn("no nightly v7x step ran", reason)
+
+    def test_v7x_step_is_the_verified_generation(self) -> None:
+        # The nightly report follows VERIFIED_TPU_GENERATION (bootstrap.py
+        # verified-key-prefix); this gate has to count that generation's steps.
+        if "tpu_generations" not in sys.modules:
+            self.addCleanup(sys.modules.pop, "tpu_generations", None)
+        with mock.patch.object(sys, "path", [str(_BUILDKITE / "scripts"), *sys.path]):
+            gens = importlib.import_module("tpu_generations")
+        self.assertEqual(ci_gate.V7X_STEP, f"{gens.VERIFIED_TPU_GENERATION.name}-")
 
     def test_no_build_rejected(self) -> None:
         url, reason = ci_gate.check(SHA, [])
