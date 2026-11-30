@@ -70,12 +70,19 @@ def _runner(seen, speculative=False):
         num_reqs_paddings=PADDINGS,
         num_tokens_paddings=VERIFY_PADDINGS,
         device=torch.device("cpu"),
+        model_config=SimpleNamespace(max_logprobs=5),
         _hidden_states_dtype=torch.float32,
         _precompile_timed=lambda name: contextlib.nullcontext(),
         _dummy_logits=logits,
         _topk_candidate_blocks=lambda: 0,
         sample_from_logits_func=lambda logits, *args, **kwargs: logits,
         gather_logprobs=lambda logits, ids: SimpleNamespace(logprobs=logits),
+        gather_logprobs_for_token_ids=lambda logits, *args: SimpleNamespace(
+            logprobs=logits
+        ),
+        gather_logprobs_with_token_ids=lambda logits, *args: SimpleNamespace(
+            logprobs=logits
+        ),
         structured_decoding_manager=manager,
         speculative_config=(
             SimpleNamespace(num_speculative_tokens=3) if speculative else None
@@ -230,6 +237,23 @@ def test_rotated_sweeps_hold_no_collective():
         runner,
         logits,
         torch.zeros(n, 1, dtype=torch.int64),
+    )
+    graphs += _trace(
+        TPUModelRunner.gather_logprobs_for_token_ids,
+        runner,
+        logits,
+        torch.zeros(n, 1, dtype=torch.int64),
+        torch.zeros(n * 32, dtype=torch.int32),
+        torch.ones(n * 33, dtype=torch.bool),
+    )
+    graphs += _trace(
+        TPUModelRunner.gather_logprobs_with_token_ids,
+        runner,
+        logits,
+        torch.zeros(n, 1, dtype=torch.int64),
+        torch.zeros(n * 32, dtype=torch.int32),
+        torch.ones(n * 33, dtype=torch.bool),
+        torch.zeros(n, dtype=torch.bool),
     )
     manager = SimpleNamespace(vocab_size=vocab)
     manager._structured_decode = lambda *a: (

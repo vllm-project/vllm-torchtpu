@@ -820,6 +820,13 @@ def test_qwen35_mtp_logprobs_greedy(
     _assert_no_spec_divergence) are not compared, but most must match.
     """
     sampling = SamplingParams(temperature=0, max_tokens=64, ignore_eos=True, logprobs=1)
+    requested_ids = [10, 20, 30]
+    custom_sampling = SamplingParams(
+        temperature=0,
+        max_tokens=64,
+        ignore_eos=True,
+        logprob_token_ids=requested_ids,
+    )
     prompts = get_mtp_test_prompts()
     kwargs = {
         "max_model_len": 256,
@@ -832,12 +839,14 @@ def test_qwen35_mtp_logprobs_greedy(
     with monkeypatch.context():
         with _engine(QWEN35_MTP_MODEL, None, kwargs) as ref_engine:
             ref_outputs = ref_engine.generate_outputs(prompts, sampling)
+            ref_custom_outputs = ref_engine.generate_outputs(prompts, custom_sampling)
         with _engine(
             QWEN35_MTP_MODEL,
             _qwen35_mtp_speculative_config(num_speculative_tokens=2),
             kwargs,
         ) as spec_engine:
             spec_outputs = spec_engine.generate_outputs(prompts, sampling)
+            spec_custom_outputs = spec_engine.generate_outputs(prompts, custom_sampling)
 
     compared = 0
     for ref_output, spec_output in zip(ref_outputs, spec_outputs):
@@ -854,6 +863,39 @@ def test_qwen35_mtp_logprobs_greedy(
             assert ref_top == spec_top, (pos, ref_top, spec_top)
     assert compared > len(prompts) // 2, (
         f"only {compared}/{len(prompts)} outputs matched the reference text"
+    )
+
+    compared_custom = 0
+    for ref_output, spec_output in zip(ref_custom_outputs, spec_custom_outputs):
+        ref_comp = ref_output.outputs[0]
+        spec_comp = spec_output.outputs[0]
+        assert ref_comp.logprobs is not None and spec_comp.logprobs is not None
+        assert len(ref_comp.logprobs) == len(ref_comp.token_ids)
+        assert len(spec_comp.logprobs) == len(spec_comp.token_ids)
+        if list(ref_comp.token_ids) != list(spec_comp.token_ids):
+            continue
+        compared_custom += 1
+        for pos, (token_id, ref_entry, spec_entry) in enumerate(
+            zip(ref_comp.token_ids, ref_comp.logprobs, spec_comp.logprobs)
+        ):
+            expected_keys = set(requested_ids) | {token_id}
+            assert set(ref_entry.keys()) == expected_keys, (pos, ref_entry)
+            assert set(spec_entry.keys()) == expected_keys, (pos, spec_entry)
+            for tid in expected_keys:
+                # Sampled tokens sit near the top logit (1 bf16 ULP = 0.125);
+                # arbitrary deep-tail IDs (e.g. logprob ~ -15) combine bf16
+                # rounding on both the tail logit and logsumexp across verify
+                # vs. plain decode matmuls.
+                tol = 0.125 if tid == token_id else 0.5
+                assert abs(ref_entry[tid].logprob - spec_entry[tid].logprob) <= tol, (
+                    pos,
+                    tid,
+                    ref_entry[tid].logprob,
+                    spec_entry[tid].logprob,
+                )
+    assert compared_custom > len(prompts) // 2, (
+        f"only {compared_custom}/{len(prompts)} custom logprob_token_ids outputs "
+        "matched the reference text"
     )
 
 
