@@ -343,7 +343,7 @@ def _attn_kernel(g_ref, n_ref, q_ref, gate_ref, kv_hbm, o_ref, *scratch) -> None
         return sub // 2 == head, tok, tok // C.COMPRESS
 
     full_mask, mini_mask = masks(tokens(0)), masks(tokens(NCH))
-    qs = [q_ref[j] * C.HD**-0.5 for j in range(RB)]  # exact: fp8 values, a power of 2
+    qs = [q_ref[j].astype(BF16) * C.HD**-0.5 for j in range(RB)]  # exact: a power of 2
 
     def scores(j: int, c: int) -> jax.Array:
         k, _ = split(bufs[j][c], tokens(c))
@@ -434,12 +434,15 @@ def sparse_attention(
     counts: jax.Array,
     kv: jax.Array,
 ) -> jax.Array:
-    """q8 (fp8-rounded) / gate bf16 [rows, NQ, HD]; first / counts from chunk_lists; kv
+    """q8 (fp8 values) / gate bf16 [rows, NQ, HD]; first / counts from chunk_lists; kv
     flat_pages [pages, SP_PAGE, 1, KV_SLOTS, HD]. Returns bf16(bf16(o) *
     sigmoid(gate))."""
     rows = q8.shape[0]
     if first.shape[1:] != (NG,) or counts.shape[1:] != (2,):
         raise ValueError(f"sparse_attention: lists {first.shape} / {counts.shape}")
+    # e4m3 into the kernel: excess precision let XLA drop a fused to_fp8(q).astype(BF16)
+    # round trip (unrounded q, ~2 % off per layer, fusion-dependent)
+    q8 = q8.astype(FP8)
     if kv.shape[2:] != (1, C.KV_SLOTS, C.HD):
         raise ValueError(f"sparse_attention: kv {kv.shape}")
     if rows % RB:  # whole steps: repeat the last row
