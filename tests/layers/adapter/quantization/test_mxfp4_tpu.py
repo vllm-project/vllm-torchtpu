@@ -15,18 +15,30 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from vllm.config import VllmConfig
+from vllm.config.vllm import set_current_vllm_config
+from vllm.model_executor.layers.activation import SwigluOAIAndMul
 from vllm.model_executor.layers.fused_moe import FusedMoEConfig, FusedMoEFactory
 
-from vllm_torchtpu.layers.adapter.quantization.mxfp4 import VllmDeepseekV4Mxfp4MoEMethod
+from vllm_torchtpu.layers.adapter.quantization.mxfp4 import (
+    VllmDeepseekV4Mxfp4MoEMethod,
+    VllmGptOssMxfp4Config,
+    VllmMxfp4MoEMethod,
+)
+from vllm_torchtpu.layers.core.quantization import dequantize_mxfp4_packed
 
 pytestmark = pytest.mark.tpu_test
 
 
-def _build_layer_and_method(device):
+def _build_layer_and_method(
+    device,
+    method_cls=VllmDeepseekV4Mxfp4MoEMethod,
+    intermediate_size=2048,
+    activation="silu",
+):
     num_experts = 8
     top_k = 2
     hidden_size = 512
-    intermediate_size = 2048
 
     from vllm.model_executor.layers.fused_moe.activation import MoEActivation
     from vllm.model_executor.layers.fused_moe.config import (
@@ -56,7 +68,7 @@ def _build_layer_and_method(device):
         intermediate_size_per_partition=intermediate_size,
         num_local_experts=num_experts,
         num_logical_experts=num_experts,
-        activation=MoEActivation.SILU,
+        activation=MoEActivation(activation),
         device=device,
         routing_method=RoutingMethodType.DeepseekV4,
         moe_parallel_config=moe_parallel_config,
@@ -127,7 +139,7 @@ def _build_layer_and_method(device):
             tp_size=1,
             dp_size=1,
             pcp_size=1,
-            activation="silu",
+            activation=activation,
             has_bias=True,
         )
         if hasattr(layer, "routed_experts"):
@@ -145,7 +157,7 @@ def _build_layer_and_method(device):
 
         layer.custom_routing_function = _dummy_routing_fn
 
-        method = VllmDeepseekV4Mxfp4MoEMethod(moe_config)
+        method = method_cls(moe_config)
         if "quant_method" in layer._modules:
             del layer._modules["quant_method"]
         layer.quant_method = method
@@ -189,6 +201,68 @@ def _build_layer_and_method(device):
         )
 
         return layer, method
+
+
+def _build_gpt_oss_layer_and_method(device):
+    """gpt-oss MoE shape: intermediate 2880 is not a multiple of 128 lanes."""
+    return _build_layer_and_method(
+        device,
+        method_cls=VllmMxfp4MoEMethod,
+        intermediate_size=2880,
+        activation="swigluoai",
+    )
+
+
+def test_gpt_oss_mxfp4_loads_all_experts_in_one_call(device):
+    """vLLM's gpt-oss loader passes every expert at once, without shard ids."""
+    layer, _ = _build_gpt_oss_layer_and_method(device)
+    layer.quant_config = VllmGptOssMxfp4Config()
+    for name in ("w13_weight", "w13_bias"):
+        param = getattr(layer, name)
+        checkpoint = torch.rand_like(param.data, dtype=torch.float32).to(param.dtype)
+        layer.weight_loader(
+            param, checkpoint, f"experts.{name}", shard_id=None, expert_id=None
+        )
+        torch.testing.assert_close(param.data, checkpoint)
+
+
+def test_unaligned_intermediate_forward_matches_reference(device):
+    """Lane padding of the intermediate dim must not change the MoE output."""
+    layer, method = _build_gpt_oss_layer_and_method(device)
+    for name in ("w13_weight_scale", "w2_weight_scale"):
+        # e8m0 scales 2^-9..2^-4 keep activations inside swigluoai's clamp.
+        scale = getattr(layer, name)
+        scale.data = torch.randint(118, 124, scale.shape, dtype=torch.uint8).to(device)
+    w13 = dequantize_mxfp4_packed(
+        layer.w13_weight.data.cpu(), layer.w13_weight_scale.data.cpu()
+    )
+    w2 = dequantize_mxfp4_packed(
+        layer.w2_weight.data.cpu(), layer.w2_weight_scale.data.cpu()
+    )
+    b13 = layer.w13_bias.data.cpu().float()
+    b2 = layer.w2_bias.data.cpu().float()
+
+    method.process_weights_after_loading(layer)
+    assert layer.w2_weight.shape[1] == 2944
+
+    num_tokens, hidden_size, top_k = 16, 512, 2
+    x = torch.randn(num_tokens, hidden_size, dtype=torch.bfloat16)
+    router_logits = torch.randn(num_tokens, 8, dtype=torch.bfloat16)
+    out = method.apply_monolithic(layer, x.to(device), router_logits.to(device))
+
+    topk_weights, topk_ids = layer.custom_routing_function(
+        x, router_logits, top_k, True
+    )
+    with set_current_vllm_config(VllmConfig()):
+        swigluoai = SwigluOAIAndMul()
+    ref = torch.zeros(num_tokens, hidden_size)
+    for k in range(top_k):
+        e = topk_ids[:, k].long()
+        h = torch.einsum("th,tnh->tn", x.float(), w13[e]) + b13[e]
+        y = torch.einsum("ti,thi->th", swigluoai.forward_native(h), w2[e]) + b2[e]
+        ref += topk_weights[:, k : k + 1].float() * y
+    rel_err = (out.cpu().float() - ref).norm() / ref.norm()
+    assert rel_err < 2e-2, f"relative error {rel_err:.4f}"
 
 
 class TestMxfp4MoETPU:

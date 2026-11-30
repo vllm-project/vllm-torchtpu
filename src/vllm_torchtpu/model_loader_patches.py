@@ -896,10 +896,13 @@ class ExpertParamStager:
                 self.flush(oldest)
             key = (tuple(param.shape), param.dtype)
             free = self._pool.get(key)
+            # Zeroed: the stand-in replaces the whole parameter, and rows the
+            # loader never writes (rounded-up intermediate padding) must stay
+            # zero as create_weights allocated them.
             buffer = (
-                free.pop()
+                free.pop().zero_()
                 if free
-                else torch.empty(param.shape, dtype=param.dtype, device="cpu")
+                else torch.zeros(param.shape, dtype=param.dtype, device="cpu")
             )
             # The stand-in keeps the parameter's class and attributes so the
             # loader's dispatch on them (is_transposed, quant flags) holds.
@@ -931,8 +934,10 @@ class ExpertParamStager:
         device = param.data.device
         per_row = max(1, host[0].numel() * host.element_size())
         step = max(1, _UPLOAD_CHUNK_BYTES // per_row)
+        # copy=True: the buffer is pooled and reused, so the parameter must
+        # not alias it (a same-device .to() would).
         chunks = [
-            host[start : start + step].to(device)
+            host[start : start + step].to(device, copy=True)
             for start in range(0, host.shape[0], step)
         ]
         param.data = torch.cat(chunks, dim=0) if len(chunks) > 1 else chunks[0]
