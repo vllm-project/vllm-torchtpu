@@ -43,7 +43,10 @@ queue.
 
 For an aggregated engine, ``hybrid_state_retention`` keeps the GDN state
 snapshots a later turn hits on (core/hybrid_retention.py, through
-core/retention_scheduler.py).
+core/retention_scheduler.py). With ``prefix_aware_levers`` on, the prefill
+shaping options (``prefill_chunk_cap``, ``srpf_running``, ``admission_tiers``;
+see core/prefill_shaping.py) cap prefill chunks against the step's decoders,
+order running prefills and tier the ranking.
 
 Enable with:
     --scheduler-cls vllm_torchtpu.core.prefix_aware_scheduler.PrefixAwareScheduler
@@ -70,7 +73,7 @@ from vllm.v1.core.sched.request_queue import (
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.request import Request, RequestStatus
 
-from vllm_torchtpu.core import prefix_change_log, scheduler_options
+from vllm_torchtpu.core import prefill_shaping, prefix_change_log, scheduler_options
 from vllm_torchtpu.core.hybrid_retention import (
     HybridStateRetention,
     pinned_block_cap,
@@ -474,6 +477,10 @@ class PrefixAwareScheduler(
     # Set by __init__ from tpu_scheduler.prefix_aware_levers, on an engine
     # that is not a KV consumer only.
     _levers_switch = False
+    # Prefill shaping, off unless __init__ reads the options.
+    _srpf_running = False
+    _admission_tiers = False
+    _chunk_cap: prefill_shaping.PrefillChunkCap | None = None
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
@@ -514,6 +521,7 @@ class PrefixAwareScheduler(
         self._decode_throttle_switch = options.decode_inflight_throttle
         if options.hybrid_state_retention:
             self._init_retention()
+        self._init_prefill_shaping(options)
         self._memo_xstep = False
         if self._levers_on():
             self._enable_memo_xstep()
@@ -540,7 +548,8 @@ class PrefixAwareScheduler(
         if self._is_kv_consumer:
             logger.info(
                 "PrefixAwareScheduler: %s.prefix_aware_levers adds nothing on a "
-                "KV consumer, which runs the levers anyway.",
+                "KV consumer, which runs the levers anyway. The prefill shaping "
+                "options still need it.",
                 scheduler_options.SECTION,
             )
             return
@@ -776,6 +785,68 @@ class PrefixAwareScheduler(
             base, max(min_reserved, per_seq_reserved * (num_running + num_inflight))
         )
 
+    # ------------------------------------------------------------------
+    # Prefill shaping (options prefill_chunk_cap, srpf_running and
+    # admission_tiers; core/prefill_shaping.py). schedule() starts each step
+    # with _begin_prefill_shaping_step; the chunk cap sizes prefill chunks in
+    # _mamba_block_aligned_split (or, without the Mamba alignment,
+    # _reserve_prefill_lookahead, which vLLM calls after it schedules encoder
+    # inputs, so a request with encoder inputs is not capped there); the
+    # tiers rank in _rank_window.
+    # ------------------------------------------------------------------
+
+    def _init_prefill_shaping(
+        self, options: scheduler_options.SchedulerOptions
+    ) -> None:
+        self._srpf_running = options.srpf_running
+        self._admission_tiers = options.admission_tiers
+        if options.prefill_chunk_cap:
+            self._chunk_cap = prefill_shaping.PrefillChunkCap(
+                prefill_shaping.ChunkCapLimits.derive(
+                    self.max_num_scheduled_tokens, self.max_num_running_reqs
+                ),
+                self._get_block_size(),
+            )
+        if options.prefill_chunk_cap or options.srpf_running or options.admission_tiers:
+            logger.info(
+                "PrefixAwareScheduler: prefill shaping ACTIVE (chunk_cap=%s, "
+                "srpf_running=%s, admission_tiers=%s)",
+                self._chunk_cap.limits if self._chunk_cap is not None else None,
+                self._srpf_running,
+                self._admission_tiers,
+            )
+
+    def _begin_prefill_shaping_step(self) -> None:
+        if self._admission_tiers:
+            # vLLM's schedule() starts the KV cache manager's step after the
+            # promotion ranks the window. Until then the Mamba managers'
+            # blocks-cached-this-step set and the same-step patch's unwritten
+            # set still hold the last step's blocks, which make the block
+            # count answer "does not fit" and shorten the prefix hit. Starting
+            # the step here makes the same clears earlier; vLLM's call then
+            # finds them empty.
+            self.kv_cache_manager.new_step_starts()
+        if self._chunk_cap is not None:
+            self._chunk_cap.begin_step(self.running)
+
+    def _cap_prefill_chunk(
+        self, request: Request, start: int, num_new_tokens: int
+    ) -> int:
+        """The chunk cap's chunk. Any request in either waiting queue counts
+        as waiting, a KV load in flight included."""
+        assert self._chunk_cap is not None
+        capped = self._chunk_cap.cap(
+            request,
+            start,
+            num_new_tokens,
+            has_waiting=bool(self.waiting) or bool(self.kv_holding_waiting),
+        )
+        if capped == 0 < num_new_tokens and self.need_mamba_block_aligned_split:
+            # A 0 from the Mamba split ends vLLM's waiting loop; without the
+            # split vLLM skips the request and keeps scanning.
+            self._note_waiting_stop(request, "chunk_cap0")
+        return capped
+
     def _note_waiting_stop(self, request: Request, reason: str) -> None:
         """Records why the waiting loop stopped at ``request`` (first stop of
         the step wins; running requests are ignored)."""
@@ -819,6 +890,7 @@ class PrefixAwareScheduler(
 
     def schedule(self, *args, **kwargs):
         self._retention_begin_step()
+        self._begin_prefill_shaping_step()
         if not self._levers_on():
             # Without the levers: the warmest-first admission alone, unless
             # tpu_scheduler.promote_warmest=false asks for FCFS admission.
@@ -828,7 +900,13 @@ class PrefixAwareScheduler(
         # Decoders first, prefills in their order: a prefill ahead of a
         # decoder can leave it no tokens, and preemption takes the last
         # prefill before any decoder.
-        decoding, prefilling = run_decoders_first(self.running, _is_decoding)
+        # srpf_running orders the prefills fewest remaining prefill tokens
+        # first (it needs the levers, so it always runs here).
+        decoding, prefilling = run_decoders_first(
+            self.running,
+            _is_decoding,
+            prefill_shaping.remaining_prefill_tokens if self._srpf_running else None,
+        )
         self._step_wait_event = None
         waiting_at_start = len(self.waiting)
         if getattr(self, "_memo_xstep", False):
@@ -889,12 +967,12 @@ class PrefixAwareScheduler(
     def _waiting_loop_stop_reason(self, out, waiting_at_start: int) -> str:
         """Names what ended vLLM's waiting loop on this step.
 
-        ``align0`` / ``lookahead0``: the chunk of the request at the head came
-        out 0 tokens (the Mamba block-aligned split, the MTP lookahead
-        reserve). Otherwise ``idle`` (nothing was waiting), ``preempted`` (the
-        loop did not run), ``max_running``, ``budget`` (no token budget left),
-        ``drained`` (every waiting request was admitted or skipped) or
-        ``other``.
+        ``align0`` / ``lookahead0`` / ``chunk_cap0``: the chunk of the request
+        at the head came out 0 tokens (the Mamba block-aligned split, the MTP
+        lookahead reserve, the prefill chunk cap's step total). Otherwise
+        ``idle`` (nothing was waiting), ``preempted`` (the loop did not run),
+        ``max_running``, ``budget`` (no token budget left), ``drained`` (every
+        waiting request was admitted or skipped) or ``other``.
         """
         event = getattr(self, "_step_wait_event", None)
         if event is not None:
@@ -991,7 +1069,7 @@ class PrefixAwareScheduler(
         num_new_local_computed_tokens: int = 0,
         num_external_computed_tokens: int = 0,
     ) -> int:
-        if self._retention is None:
+        if self._retention is None and self._chunk_cap is None:
             aligned = super()._mamba_block_aligned_split(
                 request,
                 num_new_tokens,
@@ -1004,6 +1082,11 @@ class PrefixAwareScheduler(
                 + num_new_local_computed_tokens
                 + num_external_computed_tokens
             )
+            if self._chunk_cap is not None:
+                # The cap runs first, so the split's block alignment and the
+                # retention stops apply to the capped chunk.
+                num_new_tokens = self._cap_prefill_chunk(request, start, num_new_tokens)
+            # vLLM's block-aligned split alone when there is no retention.
             aligned = self._retention_split(
                 request,
                 start,
@@ -1013,6 +1096,8 @@ class PrefixAwareScheduler(
             )
         if aligned <= 0:
             self._note_waiting_stop(request, "align0")
+        if self._chunk_cap is not None:
+            self._chunk_cap.record(request, aligned)
         return aligned
 
     def _reserve_prefill_lookahead(
@@ -1030,11 +1115,28 @@ class PrefixAwareScheduler(
             if cap is not None:
                 self.max_num_active_reqs = cap
             return 0
+        if (
+            self._chunk_cap is not None
+            and not self.need_mamba_block_aligned_split
+            # vLLM has already scheduled encoder inputs for the whole chunk.
+            and not request.has_encoder_inputs
+        ):
+            num_new_tokens = self._cap_prefill_chunk(
+                request, num_computed_tokens, num_new_tokens
+            )
+            if num_new_tokens <= 0:
+                return 0
         reserved = super()._reserve_prefill_lookahead(
             request, num_computed_tokens, num_new_tokens
         )
         if reserved <= 0:
             self._note_waiting_stop(request, "lookahead0")
+        if self._chunk_cap is not None:
+            if request.has_encoder_inputs and not self.need_mamba_block_aligned_split:
+                # Not capped, but later prefills of the step count it.
+                self._chunk_cap.count(request, num_computed_tokens, reserved)
+            else:
+                self._chunk_cap.record(request, reserved)
         return reserved
 
     def _get_num_free_blocks(self) -> int | None:
@@ -1091,4 +1193,71 @@ class PrefixAwareScheduler(
     def _rank_window(
         self, window: list[Request]
     ) -> list[tuple[tuple[int, float, float], int]]:
-        return [self._rank_and_warmth(r) for r in window]
+        ranked = [self._rank_and_warmth(r) for r in window]
+        if not self._admission_tiers:
+            return ranked
+        # admission_tiers: the head first, then the rest of the window ranked
+        # against the free blocks when the head does not fit them.
+        try:
+            free_blocks_for_fit = self._free_blocks_for_fit(window[0])
+            tiered = []
+            for i, (request, ((_, cold_tokens, arrival), warmth)) in enumerate(
+                zip(window, ranked, strict=True)
+            ):
+                fits = (
+                    i > 0
+                    and free_blocks_for_fit is not None
+                    and warmth > 0
+                    and self._blocks_to_admit(request) <= free_blocks_for_fit
+                )
+                tier = prefill_shaping.admission_tier(request, warmth, fits)
+                tiered.append(((tier, cold_tokens, arrival), warmth))
+        except Exception:
+            logger.exception(
+                "PrefixAwareScheduler: admission tiers failed; turning them off."
+            )
+            self._admission_tiers = False
+            return ranked
+        return tiered
+
+    def _free_blocks_for_fit(self, head: Request) -> int | None:
+        """The free blocks when admitting ``head`` takes more of them than are
+        free (``_blocks_to_admit``), else None. None on a KV consumer, where
+        the pipeline chunk scheduler's fit tier is off too: a decode leg's
+        waiting requests hold their KV blocks or wait for a remote load."""
+        if self._is_kv_consumer:
+            return None
+        free_blocks = self._get_num_free_blocks()
+        if free_blocks is not None and free_blocks < self._blocks_to_admit(head):
+            return free_blocks
+        return None
+
+    def _blocks_to_admit(self, request: Request) -> int:
+        """Blocks admitting all of ``request``'s uncached prompt takes from the
+        free blocks, counted as ``KVCacheManager.allocate_slots()`` counts
+        them: the coordinator's count over every KV cache group (the prefix
+        hit's blocks that sit in the free queue and the speculative lookahead
+        slots included), plus the watermark once a request is running. The
+        pipeline chunk scheduler's fit tier counts the same way; see its
+        ``_blocks_to_admit`` for why ``apply_admission_cap`` is set and how a
+        request that holds KV blocks is counted."""
+        kvm = self.kv_cache_manager
+        if self._holds_kv_blocks(request):
+            warmth, hit_blocks = request.num_computed_tokens, None
+        else:
+            warmth, hit_blocks = self._prefix_hit(request)
+        if hit_blocks is None:
+            hit_blocks = kvm.empty_kv_cache_blocks.blocks
+        num_tokens = min(request.num_tokens, self.max_model_len)
+        blocks = kvm.coordinator.get_num_blocks_to_allocate(
+            request_id=request.request_id,
+            num_tokens=min(num_tokens + self.num_lookahead_tokens, self.max_model_len),
+            new_computed_blocks=hit_blocks,
+            num_encoder_tokens=0,
+            total_computed_tokens=warmth,
+            num_local_computed_tokens=warmth,
+            num_tokens_main_model=num_tokens,
+            apply_admission_cap=True,
+            prefill_end=prefill_shaping.prefill_end(request),
+        )
+        return blocks + (kvm.watermark_blocks if self.running else 0)

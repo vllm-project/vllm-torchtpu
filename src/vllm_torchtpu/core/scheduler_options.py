@@ -82,6 +82,60 @@ class SchedulerOptions:
     scheduler (PP > 1) reads ``tpu_pp_scheduler.hybrid_state_retention``
     instead."""
 
+    prefill_chunk_cap: bool = False
+    """Cap prefill chunks against the step's decoders
+    (``PrefixAwareScheduler``; needs ``prefix_aware_levers``). With at least
+    three quarters of ``max_num_seqs`` (counted up to 16) requests decoding,
+    a cold prefill (more prompt tokens left than the token budget) takes at
+    most a quarter of the budget (at least 512) minus the decode tokens, but
+    at least a block, and a step's later prefills fill it only up to half the
+    budget (at least 1024). A running cold prefill is capped with fewer
+    decoders too while any
+    request waits (one whose KV load is in flight included). A request
+    resumed from preemption counts as a prefill until it has replayed its
+    output. A budget of 8192 and 16 or more sequences give 2048 / 4096
+    tokens from 12 decoders. Bounds the decoders' step time, at the cost of
+    more steps per long prompt. The pipeline chunk scheduler (PP > 1) does
+    not read it, nor the two options below."""
+
+    srpf_running: bool = False
+    """Schedule running prefills fewest remaining prefill tokens first (a
+    resumed request's replayed output included), behind the decoding requests
+    (``PrefixAwareScheduler``; needs ``prefix_aware_levers``). A resumed
+    request past its prompt stays among the decoders, as the levers'
+    decoders-first order puts it."""
+
+    admission_tiers: bool = False
+    """Rank waiting requests in four tiers (``PrefixAwareScheduler``; needs
+    ``prefix_aware_levers``): when the head does not fit the free blocks,
+    warm requests that do; then preempted requests; then warm ones; then
+    cold ones; fewest uncached tokens first within a tier. A request's
+    blocks are counted as vLLM's ``allocate_slots`` counts them, against the
+    free blocks plus the retention's pinned ones; a KV consumer ranks without
+    the fit tier. Needs ``promote_warmest`` (the default). Costs a block count
+    for the head, and one for each warm request of the window while the head
+    does not fit."""
+
+    def __post_init__(self) -> None:
+        shaping = {
+            "prefill_chunk_cap": self.prefill_chunk_cap,
+            "srpf_running": self.srpf_running,
+            "admission_tiers": self.admission_tiers,
+        }
+        needs_levers = [name for name, on in shaping.items() if on]
+        if needs_levers and not self.prefix_aware_levers:
+            raise ValueError(
+                f"additional_config.{SECTION}.{needs_levers[0]} shapes the "
+                "prefills of the prefix-aware levers; also set "
+                f"{SECTION}.prefix_aware_levers to true"
+            )
+        if self.admission_tiers and not self.promote_warmest:
+            raise ValueError(
+                f"additional_config.{SECTION}.admission_tiers ranks the "
+                f"warmest-first promotion, which {SECTION}.promote_warmest=false "
+                "turns off"
+            )
+
 
 def parse(raw: Any) -> SchedulerOptions:
     """The ``tpu_scheduler`` section as options; None gives the defaults.
