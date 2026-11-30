@@ -405,8 +405,11 @@ def decode_opt() -> DecodeOpt:
 # scores (bench only): nodma (no page copies or waits), nocomp (no dots or
 # maxima; the copies still run). "one": the decode tiles' whole work list in
 # one grid step (an in-kernel loop), same scores bit for bit. "cw":
-# `msa_dcp.local_candidates` picks a scan width on decode batches too.
-_K21_ITEMS = ("one", "cw", "probe_nodma", "probe_nocomp")
+# `msa_dcp.local_candidates` picks a scan width on decode batches too; "ct":
+# decode batches take its transposed (lane-aligned row block) picks;
+# "tw<N>": a decode step whose requests fit N block-table columns scores
+# over those only (`msa_dcp.decode_candidates`).
+_K21_ITEMS = ("one", "cw", "ct", "probe_nodma", "probe_nocomp")
 _K21_LOGGED = False
 
 
@@ -419,6 +422,8 @@ def decode_k21() -> frozenset:
     spec = envs.TPU_MINIMAX_M3_INDEXER_DECODE_K21
     items = frozenset(filter(None, (x.strip() for x in spec.replace("+", ",").split(","))))
     for item in items:
+        if item.startswith("tw") and item[2:].isdigit() and int(item[2:]) % 128 == 0:
+            continue
         if item not in _K21_ITEMS:
             raise ValueError(
                 f"TPU_MINIMAX_M3_INDEXER_DECODE_K21: unknown item {item!r} in {spec!r}"
@@ -427,6 +432,12 @@ def decode_k21() -> frozenset:
         _K21_LOGGED = True
         logger.info("TPU_MINIMAX_M3_INDEXER_DECODE_K21=%s on: %s", spec, sorted(items))
     return items
+
+
+def decode_table_widths() -> list[int]:
+    """K21 ``tw<N>`` items: block-table widths (multiples of 128) a decode
+    step's indexer narrows to when every request fits, ascending."""
+    return sorted(int(x[2:]) for x in decode_k21() if x.startswith("tw"))
 
 
 # Folded 4-bit and fp8 tiles of up to this many rows score transposed

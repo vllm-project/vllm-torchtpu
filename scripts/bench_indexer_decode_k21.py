@@ -30,6 +30,7 @@ arm's.
 """
 
 import argparse
+import functools
 import glob
 import os
 import statistics
@@ -178,12 +179,15 @@ def main():
                 ).reshape(g * T, 1, -1)
 
             def chain_fn(q, idx):
-                s = scores_fn(q, idx)
-                cs, cb = msa_dcp.local_candidates(
-                    s, jnp.tile(pos, g), block_size=PAGE, topk=A.topk, init_blocks=0,
+                # As msa_write_and_candidates_dcp's decode branch.
+                cand = functools.partial(
+                    msa_dcp.local_candidates, block_size=PAGE, topk=A.topk, init_blocks=0,
                     local_blocks=1, rank=rank, dcp=A.dcp, interpret=A.smoke,
                 )  # fmt: skip
-                return msa_dcp.pack_candidates(cs, cb)
+                return msa_dcp.decode_candidates(
+                    msa_fp4.rotate_queries(q), idx, lens, tb, cu, nseq, pos, cand,
+                    block_size=PAGE, interpret=A.smoke,
+                )  # fmt: skip
 
             def kernel_fn(q, idx):
                 q = msa_fp4.rotate_queries(q)

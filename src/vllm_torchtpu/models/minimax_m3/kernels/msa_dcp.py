@@ -345,6 +345,19 @@ def local_candidates(
     # `block_rows` rows mostly of padding: the kernel's topk passes scan every
     # row of the block.
     block_rows = min(block_rows, max(8, -(-num_tokens // 8) * 8))
+    if (
+        not pretransposed
+        and num_tokens <= _MIN_CANDIDATE_TOKENS
+        and "ct" in msa_indexer.decode_k21()
+    ):
+        # K21 "ct": a decode batch in lane-aligned row blocks, so it takes
+        # the transposed picks (VPU reductions) instead of the row-major ones
+        # (lane reductions on the XLU); padding rows are dropped.
+        block_rows = min(
+            max(block_rows, _TRANSPOSED_ROWS),
+            -(-num_tokens // _TRANSPOSED_ROWS) * _TRANSPOSED_ROWS,
+        )
+        block_rows = -(-block_rows // _TRANSPOSED_ROWS) * _TRANSPOSED_ROWS
     if pretransposed:
         block_rows = -(-block_rows // _TRANSPOSED_ROWS) * _TRANSPOSED_ROWS
     pad = -num_tokens % block_rows
@@ -851,39 +864,103 @@ def msa_write_and_candidates_dcp(
         if fp4:
             return kv_cache, index_cache, scale_cache, packed
         return kv_cache, index_cache, packed
-    if num_heads == 1:
-        scores = msa._block_scores(
-            index_q,
-            index_cache,
-            local_lens,
-            block_tables,
-            cu_q_lens,
-            distribution[2],
-            interpret,
-            scale_cache,
-            scale_row,
-        )
-    else:
-        # All heads in one pass over this rank's index pages: [G, T, P],
-        # head-major rows for the selection.
-        scores = msa.partial_block_scores(
-            index_q,
-            index_cache,
-            local_lens,
-            block_tables,
-            cu_q_lens,
-            distribution[2],
-            shards=1,
-            interpret=interpret,
-            scale_cache=scale_cache,
-            scale_row=scale_row,
-        ).reshape(num_heads * num_tokens, 1, -1)
-    cand_scores, cand_blocks = candidates(scores, jnp.tile(pos, num_heads))
-    packed = pack_candidates(cand_scores, cand_blocks)  # [G * T, 2 * topk]
+    packed = decode_candidates(
+        index_q,
+        index_cache,
+        local_lens,
+        block_tables,
+        cu_q_lens,
+        distribution[2],
+        pos,
+        candidates,
+        block_size=block_size,
+        interpret=interpret,
+        scale_cache=scale_cache,
+        scale_row=scale_row,
+    )  # [G * T, 2 * topk]
     packed = packed.reshape(num_heads, num_tokens, -1).transpose(1, 0, 2)
     if fp4:
         return kv_cache, index_cache, scale_cache, packed.reshape(num_tokens, -1)
     return kv_cache, index_cache, packed.reshape(num_tokens, -1)
+
+
+def decode_candidates(
+    index_q,
+    index_cache,
+    local_lens,
+    block_tables,
+    cu_q_lens,
+    num_seqs,
+    pos,
+    candidates,
+    *,
+    block_size,
+    interpret=False,
+    scale_cache=None,
+    scale_row=None,
+):
+    """A decode step's packed local candidates ``[G * T, 2 * topk]`` of all
+    ``G`` index heads (``index_q [T, G, D]``, rotated for a 4-bit cache),
+    head-major rows; `candidates` is `local_candidates` with its keywords.
+
+    K21 ``tw<N>`` (TPU_MINIMAX_M3_INDEXER_DECODE_K21): when every request's
+    local pages fit the first ``N`` block-table columns, score and pick over
+    those columns only (the kernel's scalar-prefetched table, its output
+    and the gather / picks over it shrink from the table's full width).
+    Columns past a request's pages are never read or visible: same picks.
+    """
+    num_tokens, num_heads, _ = index_q.shape
+    max_num_seqs = local_lens.shape[0]
+    pages_per_seq = block_tables.shape[0] // max_num_seqs
+
+    def run(tables):
+        if num_heads == 1:
+            scores = msa._block_scores(
+                index_q,
+                index_cache,
+                local_lens,
+                tables,
+                cu_q_lens,
+                num_seqs,
+                interpret,
+                scale_cache,
+                scale_row,
+            )
+        else:
+            # All heads in one pass over this rank's index pages: [G, T, P],
+            # head-major rows for the selection.
+            scores = msa.partial_block_scores(
+                index_q,
+                index_cache,
+                local_lens,
+                tables,
+                cu_q_lens,
+                num_seqs,
+                shards=1,
+                interpret=interpret,
+                scale_cache=scale_cache,
+                scale_row=scale_row,
+            ).reshape(num_heads * num_tokens, 1, -1)
+        cand_scores, cand_blocks = candidates(scores, jnp.tile(pos, num_heads))
+        return pack_candidates(cand_scores, cand_blocks)
+
+    widths = [w for w in msa_indexer.decode_table_widths() if w < pages_per_seq]
+    if not widths:
+        return run(block_tables)
+    need = jnp.max(-(-local_lens // block_size))
+
+    def narrow(w):
+        return lambda: run(
+            block_tables.reshape(max_num_seqs, pages_per_seq)[:, :w].reshape(-1)
+        )
+
+    # Two-branch conds, the narrowest test outermost.
+    def nest(i):
+        if i == len(widths):
+            return lambda: run(block_tables)
+        return lambda: jax.lax.cond(need <= widths[i], narrow(widths[i]), nest(i + 1))
+
+    return nest(0)()
 
 
 # ---- Decode indexer split over the DCP groups (TPU_MINIMAX_M3_MSA_INDEX_SPLIT)

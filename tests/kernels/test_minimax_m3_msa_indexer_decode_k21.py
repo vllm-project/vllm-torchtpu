@@ -95,11 +95,12 @@ def test_decode_k21_parse(monkeypatch):
         msa_indexer.decode_k21()
 
 
-def test_decode_k21_cw_same_candidates(monkeypatch):
+@pytest.mark.parametrize("k21,T", [("cw", 32), ("ct", 24), ("ct+cw", 48)])
+def test_decode_k21_candidates_same(monkeypatch, k21, T):
     from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp
 
     rng = np.random.default_rng(0)
-    T, P = 32, 1024
+    P = 1024
     # Coarse values: many ties (broken toward the lower block).
     scores = jnp.asarray(rng.integers(0, 6, (T, 1, P)).astype(np.float32))
     pos = jnp.asarray(rng.integers(0, 128 * 4 * 300, T).astype(np.int32))
@@ -113,6 +114,37 @@ def test_decode_k21_cw_same_candidates(monkeypatch):
         )  # fmt: skip
         return np.asarray(s), np.asarray(b)
 
-    base, got = run(""), run("cw")
+    base, got = run(""), run(k21)
     np.testing.assert_array_equal(got[0].view(np.uint32), base[0].view(np.uint32))
     np.testing.assert_array_equal(got[1], base[1])
+
+
+def test_decode_k21_tw_same_candidates(monkeypatch):
+    from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp
+
+    ctx = [128 * 150, 128 * 33 + 1, 128 * 260 + 77]
+    args, cu = _case(7, ctx, 4, 600, 8)
+    _, cache, seq_lens, bt, cu_j, num = args
+    T = 8 * len(ctx)
+    q = jax.random.normal(jax.random.PRNGKey(3), (T, 2, D), jnp.float32).astype(
+        jnp.bfloat16
+    )
+    _, pos, _ = msa.token_positions(T, seq_lens, cu_j)
+
+    def run(k21):
+        monkeypatch.setenv("TPU_MINIMAX_M3_INDEXER_DECODE_OPT", "noclamp+lanes")
+        monkeypatch.setenv("TPU_MINIMAX_M3_INDEXER_DECODE_K21", k21)
+        jax.clear_caches()
+        cand = functools.partial(
+            msa_dcp.local_candidates, block_size=S, topk=16, init_blocks=1,
+            local_blocks=1, rank=0, dcp=4, interpret=True,
+        )  # fmt: skip
+        return np.asarray(
+            msa_dcp.decode_candidates(
+                q, cache, seq_lens, bt, cu_j, num, pos, cand, block_size=S,
+                interpret=True,
+            )  # fmt: skip
+        )
+
+    base, got = run(""), run("tw384+tw128")
+    np.testing.assert_array_equal(got.view(np.uint32), base.view(np.uint32))
