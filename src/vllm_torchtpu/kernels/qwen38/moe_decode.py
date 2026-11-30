@@ -75,8 +75,8 @@ def _expert_kernel(
     fused: bool,
 ) -> None:
     """Grid step j: the j-th picked local expert (later steps idle until the last one).
-    li, d: [1] layer, device. fused: xp, pp are this device's tokens and router logits
-    as route_inputs lays them out; step 0 routes them (_route_kernel) into loc, sends
+    li, d: [1] layer, device. fused: r holds this device's router logits (m holds its
+    rows); step 0 routes them (_route_kernel) into loc, sends
     every device its words (gathered in wv, then the SMEM wd) and then its fp8 tokens
     (gathered in xb), plans on the words and starts the first expert weights before
     the tokens arrive. Else x_hbm holds the all-gathered route payloads (fp8 tokens in
@@ -88,7 +88,7 @@ def _expert_kernel(
     this device once its last local pick is added; the last step sums the owner's slots
     in device order."""
     it = iter(refs)
-    xp_ref, pp_ref = (next(it), next(it)) if fused else (None, None)
+    r_ref = next(it) if fused else None
     x_hbm = None if fused else next(it)
     w13_hbm, w13s_hbm, w2_hbm, w2s_hbm, m_ref, y_ref, sg_hbm, o_ref = (
         next(it) for _ in range(8)
@@ -99,7 +99,9 @@ def _expert_kernel(
     (xt_scr, y_scr, wd, sg_v, wv, key_v, meta_v, key_s, meta_s, plan_sems) = (
         next(it) for _ in range(10)
     )
-    loc, s_scr, gsems = (next(it) for _ in range(3)) if fused else (None,) * 3
+    loc, s_scr, gsems, xpad, ppad = (
+        (next(it) for _ in range(5)) if fused else (None,) * 5
+    )
     j = pl.program_id(0)
     layer = li_ref[0]
     me = d_ref[0]
@@ -153,7 +155,15 @@ def _expert_kernel(
         @pl.when(j == 0)
         def _():
             pltpu.make_async_copy(sg_hbm.at[layer], sg_v, sems.at[4, 2]).start()
-            _route_kernel(xp_ref, pp_ref, loc, s_scr, k=topk, n_tok=n_tok)
+            # this device's rows and logits, padded to tl rows (no picks: -inf)
+            xpad[...] = jnp.zeros(xpad.shape, xpad.dtype)
+            xpad[pl.ds(0, n_tok)] = m_ref[...]
+            ppad[...] = jnp.full(ppad.shape, -jnp.inf, F32)
+            ne = r_ref.shape[1]
+            for c in range(ppad.shape[0]):  # 128-lane slabs: strided loads need them
+                w = min(128, ne - c * 128)
+                ppad[c, pl.ds(0, n_tok), pl.ds(0, w)] = r_ref[:, c * 128 : c * 128 + w]
+            _route_kernel(xpad, ppad, loc, s_scr, k=topk, n_tok=n_tok)
             nsend[0] = 0
 
             def zero(r, c):
@@ -401,7 +411,8 @@ def _expert_kernel(
 
 
 def expert_pass(
-    route: tuple[jax.Array, ...],
+    route: jax.Array,
+    fused: bool,
     li: int | jax.Array,
     dev: jax.Array,
     w: dict[str, jax.Array],
@@ -413,15 +424,19 @@ def expert_pass(
 ) -> jax.Array:
     """MoE output of this device's tokens m_in bf16 [Tl, H]: every device's experts
     weighted and summed (f32), plus the shared expert's y f32 [Tl, H] gated by
-    sigmoid(m_in . sgate). route: (xp, pp), route_inputs of m_in and its router
-    logits (fused: the kernel routes and gathers), or (x,), the all-gathered
+    sigmoid(m_in . sgate). route: fused, m_in's f32 router logits [Tl, E] (rows all
+    -inf: padding tokens; the kernel routes and gathers), else the all-gathered
     route_payload int32 [T / PACK, H + 128]; li: the layer; dev int32 []: this
     device's index; w: layer-stacked moe weights (scales [L, slots, N], sgate [L, 1,
     H])."""
-    fused = len(route) == 2
-    t = route[0].shape[0] * (nd if fused else PACK)
-    if t % (8 * nd) or (fused and route[1].shape[0] != route[0].shape[0]):
-        raise ValueError(f"route operands {[a.shape for a in route]} on {nd} devices")
+    if fused:
+        t = padded_tokens(route.shape[0]) * nd
+        if route.shape[0] != m_in.shape[0] or route.dtype != F32:
+            raise ValueError(f"expert_pass: logits {route.shape} for rows {m_in.shape}")
+    else:
+        t = route.shape[0] * PACK
+    if t % (8 * nd) or 2 * PACK * topk + PACK > 128:
+        raise ValueError(f"expert_pass: {t} tokens, top-{topk} on {nd} devices")
     if t * topk > LAST:
         raise ValueError(f"{t} tokens x {topk} picks do not fit {PICK_BITS} key bits")
     anyb = pl.BlockSpec(memory_space=pl.ANY)
@@ -460,9 +475,7 @@ def expert_pass(
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=2,
             grid=(e_loc,),
-            in_specs=([full(a) for a in route] if fused else [anyb])
-            + [anyb] * 4
-            + [rows, rows, anyb],
+            in_specs=[full(route) if fused else anyb] + [anyb] * 4 + [rows, rows, anyb],
             out_specs=rows,
             scratch_shapes=[
                 pltpu.VMEM((t * RW, 128), F32),
@@ -492,6 +505,8 @@ def expert_pass(
                     pltpu.VMEM((t // nd // PACK, C.H + 128), jnp.int32),
                     pltpu.VMEM((t // nd, 128), F32),
                     pltpu.SemaphoreType.DMA((4, 2)),
+                    pltpu.VMEM((t // nd, C.H), BF16),
+                    pltpu.VMEM((-(-route.shape[1] // 128), t // nd, 128), F32),
                 ]
                 if fused
                 else []
@@ -508,7 +523,7 @@ def expert_pass(
     )(
         jnp.asarray(li, jnp.int32).reshape(1),  # [1] operands: no stack op
         dev.reshape(1),
-        *route,
+        route,
         w["w13"],
         w["w13_s"],
         w["w2"],
@@ -520,12 +535,13 @@ def expert_pass(
 
 
 def _route_kernel(x_ref, p_ref, o_ref, s_scr, *, k: int, n_tok: int) -> None:
-    """p_ref: router logits (softmaxed here), token PACK * i + q in row q * rows +
-    i. One row per PACK tokens: x's fp8 bytes (the expert kernel's rowquant), then the
-    words of token PACK * i + q: indices in lanes q * k + j, top-k values over their
-    sum (f32 bits) in (PACK + q) * k + j, row scale bits in 2 * PACK * k + q. Top-k
-    as lax.top_k: descending, ties to the lower index. Pad tokens (n_tok and up, or
-    logits all -inf) pick expert E, which no device owns."""
+    """p_ref: router logits (softmaxed here) of x's rows as [E / 128, rows, 128]
+    lane slabs. One row per PACK tokens:
+    x's fp8 bytes (the expert kernel's rowquant), then the words of token PACK * i +
+    q: indices in lanes q * k + j, top-k values over their sum (f32 bits) in (PACK +
+    q) * k + j, row scale bits in 2 * PACK * k + q. Top-k as lax.top_k: descending,
+    ties to the lower index. Pad tokens (n_tok and up, or logits all -inf) pick
+    expert E, which no device owns."""
     h = x_ref.shape[1]
     rows = o_ref.shape[0]
     xq, xs = rowquant_fp8(x_ref[...])
@@ -533,7 +549,9 @@ def _route_kernel(x_ref, p_ref, o_ref, s_scr, *, k: int, n_tok: int) -> None:
     o_ref[:, :h] = pltpu.bitcast(xq, jnp.int32)
     o_ref[:, h:] = jnp.zeros((rows, o_ref.shape[1] - h), jnp.int32)
     for q in range(PACK):
-        r = p_ref[pl.ds(q * rows, rows), :]  # router logits; -inf rows: padding
+        r = jnp.concatenate(  # logits of tokens PACK * i + q; -inf rows: padding
+            [p_ref[c, pl.ds(q, rows, stride=PACK)] for c in range(p_ref.shape[0])], 1
+        )
         mx = jnp.max(r, axis=-1, keepdims=True)
         ex = jnp.exp(r - mx)
         p = jnp.where(mx == -jnp.inf, -1.0, ex / jnp.sum(ex, axis=-1, keepdims=True))
@@ -570,7 +588,9 @@ def route_payload(x: jax.Array, p: jax.Array, k: int) -> jax.Array:
     t = padded_tokens(n)
     x = jnp.pad(x, ((0, t - n), (0, 0)))
     p = jnp.pad(p, ((0, t - n), (0, 0)))
-    p = p.reshape(t // PACK, PACK, -1).swapaxes(0, 1).reshape(t, -1)
+    lanes = -(-p.shape[1] // 128) * 128  # 128-lane slabs, as _route_kernel reads
+    p = jnp.pad(p, ((0, 0), (0, lanes - p.shape[1])), constant_values=-jnp.inf)
+    p = p.reshape(t, -1, 128).swapaxes(0, 1)
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
     return pl.pallas_call(
         functools.partial(_route_kernel, k=k, n_tok=n),
@@ -580,21 +600,6 @@ def route_payload(x: jax.Array, p: jax.Array, k: int) -> jax.Array:
         scratch_shapes=[pltpu.VMEM((t, 128), F32)],
         name="moe_decode_route",
     )(x, p)
-
-
-def route_inputs(x: jax.Array, p: jax.Array, k: int) -> tuple[jax.Array, jax.Array]:
-    """_route_kernel's operands for bf16 tokens x [n, H] and f32 router logits p [n,
-    E] (rows all -inf: padding tokens, no picks): both padded to TOK_PAD rows, p's
-    token PACK * i + q in row q * rows + i."""
-    n, h = x.shape
-    if x.dtype != BF16 or p.dtype != F32:
-        raise ValueError(f"route_inputs takes bf16 x, f32 p; got {x.dtype}, {p.dtype}")
-    if 2 * PACK * k + PACK > 128:
-        raise ValueError(f"top-{k} does not fit the payload layout")
-    t = padded_tokens(n)
-    x = jnp.pad(x, ((0, t - n), (0, 0)))
-    p = jnp.pad(p, ((0, t - n), (0, 0)))
-    return x, p.reshape(t // PACK, PACK, -1).swapaxes(0, 1).reshape(t, -1)
 
 
 def padded_tokens(n: int) -> int:
@@ -732,10 +737,11 @@ def moe_decode(
     r, sgu = stream_mm(m_in, (w["router"], w["sw13"]), li, F32)
     r = r.astype(BF16).astype(F32)
     r = jnp.where(live[:, None], r, -jnp.inf)
-    if padded_tokens(m_in.shape[0]) <= FUSE_MAX_ROWS:
-        route = route_inputs(m_in, r, C.TOPK)
+    fused = padded_tokens(m_in.shape[0]) <= FUSE_MAX_ROWS
+    if fused:
+        route = r
     else:  # many rows: the SparseCore all-gather beats in-kernel remote DMA
-        route = (jax.lax.all_gather(route_payload(m_in, r, C.TOPK), AX, tiled=True),)
+        route = jax.lax.all_gather(route_payload(m_in, r, C.TOPK), AX, tiled=True)
     sh = bf16(jax.nn.silu(sgu[:, : C.SHARED_FF]) * sgu[:, C.SHARED_FF :])
     (y,) = stream_mm(sh, (w["sw2"],), li, F32)
-    return expert_pass(route, li, dev, w, e_loc, nd, C.TOPK, m_in, y)
+    return expert_pass(route, fused, li, dev, w, e_loc, nd, C.TOPK, m_in, y)
