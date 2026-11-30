@@ -38,7 +38,6 @@ from transformers import Qwen3_5MoeTextConfig
 from vllm import SamplingParams
 from vllm.transformers_utils.config import mrope_num_dims, uses_mrope
 from vllm.v1.core.sched.output import NewRequestData, SchedulerOutput
-from vllm.v1.worker.gpu_input_batch import CachedRequestState
 
 from vllm_torchtpu.runner.device_decode import controller as controller_mod
 from vllm_torchtpu.runner.device_decode import inputs as inputs_mod
@@ -56,6 +55,7 @@ from vllm_torchtpu.runner.device_decode.slots import (
     num_reqs_padding,
 )
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+from vllm_torchtpu.runner.vllm_v1.worker.gpu_input_batch import CachedRequestState
 
 VERIFY_FLAG = "VLLM_TPU_DEVICE_DECODE_VERIFY"
 
