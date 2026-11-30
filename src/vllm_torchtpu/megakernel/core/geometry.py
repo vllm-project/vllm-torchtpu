@@ -174,8 +174,12 @@ class ModelGeometry:
                 f"L={self.L} must be divisible by att_every={self.att_every}",
             ),
             (
-                self.ROT >= 0 and self.ROT % 2 == 0 and R >= 1 and (R & (R - 1) == 0),
-                f"ROT={self.ROT} must be even and R={R} a power of 2",
+                0 < self.ROT <= self.HD
+                and self.ROT % 2 == 0
+                and R >= 1
+                and (R & (R - 1) == 0),
+                f"ROT={self.ROT} must be a positive even integer <= HD ({self.HD}) "
+                f"and R={R} a power of 2",
             ),
             (
                 self.NH >= 1
@@ -202,19 +206,19 @@ class ModelGeometry:
             e_slots=self.e_slots,
         )
         if not (self.E % 128 == 0 and self.E <= 1024 and self.nh(R) <= 8):
-            raise MegakernelConfigError(
-                f"Invalid E={self.E}, H={self.H}, nh={self.nh(R)}"
-            )
+            raise MegakernelConfigError(f"Invalid E={self.E}, nh={self.nh(R)}")
         cx = cache_exec(ex)
         if cx.paged_kv and not (
             cx.page_size == 128
+            and ex.ctx > 0
             and ex.ctx % cx.page_size == 0
             and cx.num_pages >= 1
             and resolved_max_pages_per_seq(ex) >= ex.ctx // cx.page_size
         ):
+            max_p = resolved_max_pages_per_seq(ex) if cx.page_size > 0 else None
             raise MegakernelConfigError(
                 f"Invalid paged_kv config: page_size={cx.page_size}, ctx={ex.ctx}, "
-                f"num_pages={cx.num_pages}, max_pages={resolved_max_pages_per_seq(ex)}"
+                f"num_pages={cx.num_pages}, max_pages={max_p}"
             )
         for n in (self.H, self.HD, ir, isr):
             if n <= 0 or n % 128 != 0:
