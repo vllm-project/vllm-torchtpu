@@ -9,7 +9,7 @@
 | Method (`--quantization`) | Weight Dtype | Activation Dtype | Supported Layers | Notes |
 | :--- | :--- | :--- | :--- | :--- |
 | *(auto from checkpoint)* / `fp8` | `float8_e4m3fn` | `float8_e4m3fn` or `bf16` | Linear, Fused MoE, Attention KV | Supports static per-tensor, per-channel, and 2D block-wise FP8 checkpoints (e.g., `Qwen3.5-*-FP8`, `Qwen3-Coder-*-FP8`). |
-| `compressed-tensors` | `fp8` (`W8A8`), `int4` (`W4A8`, `W4A16`), `mxfp4` | `fp8` or `bf16` | Linear, Fused MoE | Automatically selected for Hugging Face checkpoints with `quantization_config.quant_method == "compressed-tensors"`. |
+| `compressed-tensors` | `fp8` (`W8A8`), `int8` (`W8A8`), `int4` (`W4A8`, `W4A16`), `mxfp4` | `fp8`, `int8` or `bf16` | Linear, Fused MoE | Automatically selected for Hugging Face checkpoints with `quantization_config.quant_method == "compressed-tensors"`. `int8` `W8A8` means static symmetric per-channel INT8 weights with dynamic per-token INT8 activations (e.g., `amd/gemma-4-26B-A4B-it-w8a8-llmcompressor`); it runs as `int8` and keeps the checkpoint values unless `REQUANTIZE_WEIGHT_DTYPE` / `MOE_REQUANTIZE_WEIGHT_DTYPE` pick another format. |
 | `mxfp4` | `fp4` (`e2m1`) + `e8m0` block scales (block size 32) | `bf16` / `fp8` | Linear, Fused MoE | Used by `openai/gpt-oss-120b`, `openai/gpt-oss-20b`, and MXFP4 MoE checkpoints. |
 | `nvfp4` | `fp4` (`e2m1`) + `fp8` block scales | `bf16` / `fp8` | Linear, Fused MoE | Supported for NVFP4 checkpoints (e.g., `Qwen3-30B-A3B-NVFP4`, `Qwen3-Coder-480B-A35B-NVFP4`). |
 | `awq` | `int4` (packed) | `bf16` | Linear | Weight-only 4-bit AWQ checkpoints. |
@@ -45,10 +45,10 @@ For checkpoints whose native block granularity or weight dtype is not optimal fo
 | Environment Variable | Default | Description |
 | :--- | :--- | :--- |
 | `ENABLE_QUANTIZED_MATMUL_KERNEL` | `0` | Enables the dedicated Pallas quantized matmul kernel for linear layers. |
-| `REQUANTIZE_WEIGHT_DTYPE` | `"float8_e4m3fn"` | Target weight dtype when requantizing linear weights at load time. |
+| `REQUANTIZE_WEIGHT_DTYPE` | `"float8_e4m3fn"` | Target weight dtype when requantizing linear weights at load time. When unset, a compressed-tensors per-channel `int8` `W8A8` checkpoint runs as `int8` instead. |
 | `REQUANTIZE_BLOCK_SIZE` | `None` | Target subchannel block size when requantizing linear weights at load time. |
 | `TPU_FP8_LINEAR_W8A16_MAX_ROWS` | `0` | Opt-in. FP8 linear steps whose padded token bucket (from `compile_sizes`) has at most this many rows skip activation quantization and run bf16 activations against the FP8 weights (W8A16). Speeds up small decode steps on v7x; applies to the per-channel path with FP8 weights only, so the blockwise kernel path and `REQUANTIZE_WEIGHT_DTYPE=int8` are unaffected. |
-| `MOE_REQUANTIZE_WEIGHT_DTYPE` | `"float8_e4m3fn"` | Target weight dtype for MoE expert weights (set to `fp4` with `MOE_FUSED_EP_ENABLE_W4A8=1` for W4A8 MoE execution). |
+| `MOE_REQUANTIZE_WEIGHT_DTYPE` | `"float8_e4m3fn"` | Target weight dtype for MoE expert weights (set to `fp4` with `MOE_FUSED_EP_ENABLE_W4A8=1` for W4A8 MoE execution). When unset, a compressed-tensors per-channel `int8` `W8A8` checkpoint runs as `int8` instead. |
 | `MOE_REQUANTIZE_BLOCK_SIZE` | `None` | Target block size (e.g., `512`) for load-time MoE weight requantization. |
 
 ### Example: Requantizing MoE Experts to W4A8 at Load Time

@@ -580,7 +580,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "REQUANTIZE_BLOCK_SIZE": lambda: int(block_size)
     if (block_size := os.getenv("REQUANTIZE_BLOCK_SIZE")) is not None
     else None,
-    # Runtime dtype for dense linear weight requantization.
+    # Runtime dtype for dense linear weight requantization. When unset, a
+    # channel-wise W8A8 INT8 compressed-tensors checkpoint runs as int8 and
+    # every other checkpoint as float8_e4m3fn.
     "REQUANTIZE_WEIGHT_DTYPE": lambda: os.getenv(
         "REQUANTIZE_WEIGHT_DTYPE", "float8_e4m3fn"
     ),
@@ -597,7 +599,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_FP8_LINEAR_W8A16_MAX_ROWS": env_nonnegative_int(
         "TPU_FP8_LINEAR_W8A16_MAX_ROWS", 0
     ),
-    # Specify dtype for quantized MoE weights
+    # Specify dtype for quantized MoE weights. When unset, a channel-wise W8A8
+    # INT8 compressed-tensors checkpoint runs as int8 and every other
+    # checkpoint as float8_e4m3fn.
     "MOE_REQUANTIZE_WEIGHT_DTYPE": lambda: os.getenv(
         "MOE_REQUANTIZE_WEIGHT_DTYPE", "float8_e4m3fn"
     ),
@@ -1365,6 +1369,24 @@ def use_raiden_glm_admission() -> bool:
     """True when Raiden KV-cache manager and GLM Stage-3 admission are both enabled."""
     mod = sys.modules[__name__]
     return bool(mod.TPU_USE_RAIDEN_KV_CACHE_MANAGER and mod.TPU_RAIDEN_GLM_ADMISSION)
+
+
+def is_requantize_weight_dtype_explicit() -> bool:
+    """True when REQUANTIZE_WEIGHT_DTYPE was explicitly set.
+
+    When it is unset, a checkpoint can pick the dense runtime format (a
+    channel-wise INT8 compressed-tensors checkpoint runs as int8).
+    """
+    return "REQUANTIZE_WEIGHT_DTYPE" in os.environ
+
+
+def is_moe_requantize_weight_dtype_explicit() -> bool:
+    """True when MOE_REQUANTIZE_WEIGHT_DTYPE was explicitly set.
+
+    When it is unset, a checkpoint can pick the MoE runtime format (a
+    channel-wise INT8 compressed-tensors checkpoint runs as int8).
+    """
+    return "MOE_REQUANTIZE_WEIGHT_DTYPE" in os.environ
 
 
 def is_indexer_kv_cache_mode_explicit() -> bool:
