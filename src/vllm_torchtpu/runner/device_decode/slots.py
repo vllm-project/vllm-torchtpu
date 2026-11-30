@@ -124,8 +124,8 @@ class SlotConfig:
     def device_bytes(self) -> int:
         """The HBM the slot tensors of `DecodeSlots` take: one row per slot
         of the scalar columns and of every group's block table, all 4-byte."""
-        return 4 * self.num_slots * (
-            _NUM_DEVICE_SCALAR_TENSORS + sum(self.group_widths)
+        return (
+            4 * self.num_slots * (_NUM_DEVICE_SCALAR_TENSORS + sum(self.group_widths))
         )
 
     @staticmethod
