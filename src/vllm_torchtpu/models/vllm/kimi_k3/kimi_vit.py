@@ -60,6 +60,10 @@ def _materialize_vision_qkv(
     return qkv, output[1]
 
 
+# TODO(https://github.com/google-pytorch/torch_tpu/issues/7249): remove
+# this hook once the TPU compiler builds the eager patch projection fused with
+# the table's bilinear resize on the 162x104 and 306x216 grids, which
+# test_vision_tower_runs_eagerly_on_grids_that_aborted_the_compiler checks.
 def _materialize_pos_embeds(
     module: MoonVision3dPatchEmbed,
     args: tuple[Any, ...],
