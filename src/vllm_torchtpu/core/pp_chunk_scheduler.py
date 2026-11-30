@@ -34,6 +34,9 @@ A step holds at most ``Capabilities.max_step_seqs`` requests when that is
 below ``--max-num-seqs``, so the requests running beyond it fill steps while
 earlier last chunks cross the stages.
 
+``TPU_PP_PREFILL_ORDER=remaining`` hands each step's prefill tokens to the
+shortest remaining prefill first instead of in arrival order.
+
 ``TPU_PP_STEP_LOG=1`` logs every step: its requests' chunks, the running and
 waiting queues, and when its output returns.
 """
@@ -43,6 +46,7 @@ import math
 import time
 from typing import Any, cast
 
+from vllm.v1.core.sched.request_queue import FCFSRequestQueue, SchedulingPolicy
 from vllm.v1.core.sched.scheduler import Scheduler
 
 from vllm_torchtpu import envs
@@ -52,6 +56,10 @@ from vllm_torchtpu.logger import init_logger
 logger = init_logger(__name__)
 
 SCHEDULER_CLS = "vllm_torchtpu.core.pp_chunk_scheduler.TpuPipelineChunkScheduler"
+# A hit lookup walks the request's block hashes: reuse it this long while it waits.
+_HIT_REFRESH_S = 2.0
+# Seconds after which a request goes ahead in arrival order under the remaining order.
+_ORDER_AGE_S = 20.0
 
 
 def uses_dynamic_chunks(vllm_config: Any) -> bool:
@@ -81,6 +89,7 @@ def step_member_cap(vllm_config: Any) -> int | None:
 
 class TpuPipelineChunkScheduler(Scheduler):
     _member_cap: int | None = None
+    _order_remaining = False
     _step_log = False
     _log_id = 0
 
@@ -104,6 +113,14 @@ class TpuPipelineChunkScheduler(Scheduler):
         self._step_members: set[str] = set()
         self._step_log = envs.TPU_PP_STEP_LOG
         self._log_ids: dict[int, int] = {}
+        self._order_remaining = envs.TPU_PP_PREFILL_ORDER == "remaining"
+        if self._order_remaining and self.policy != SchedulingPolicy.FCFS:
+            raise ValueError(
+                "TPU_PP_PREFILL_ORDER=remaining needs --scheduling-policy fcfs"
+            )
+        self._hits: dict[str, tuple[int, float]] = {}
+        if self._order_remaining:
+            logger.info("Pipeline chunk scheduler: shortest remaining prefill first")
         if self._member_cap is not None:
             logger.info(
                 "Pipeline chunk scheduler: %d requests a step, %d running",
@@ -172,6 +189,8 @@ class TpuPipelineChunkScheduler(Scheduler):
         self._step_rows = 0
         self._seeded = set()
         self._step_members = set()
+        if self._order_remaining:
+            self._order_by_remaining_prefill()
         self._step_limit = self._pending_step_limit()
         # Every running request past its prefill with a token left to
         # compute takes it this step; count them before the loop sizes any
@@ -187,6 +206,46 @@ class TpuPipelineChunkScheduler(Scheduler):
         if self._step_log:
             self._log_step(output)
         return output
+
+    def _remaining_prefill(self, request: Any, now: float) -> int:
+        """Prompt tokens a request still has to compute: exact once it runs,
+        else the prompt minus its prefix-cache hit, looked up again after
+        ``_HIT_REFRESH_S``."""
+        if request.num_computed_tokens:
+            return max(_prefill_end(request) - request.num_computed_tokens, 0)
+        if not self.kv_cache_manager.prefix_cache_lookup_enabled(request):
+            return _prefill_end(request)
+        hit, seen = self._hits.get(request.request_id, (0, -math.inf))
+        if now - seen > _HIT_REFRESH_S:
+            _, hit, _ = self.kv_cache_manager.coordinator.find_longest_cache_hit(
+                request.block_hashes, request.num_tokens - 1
+            )
+            self._hits[request.request_id] = (hit, now)
+        return max(_prefill_end(request) - hit, 0)
+
+    def _order_by_remaining_prefill(self) -> None:
+        """Hands the step's tokens to the shortest remaining prefill first, in
+        the running and the waiting queue; a request older than
+        ``_ORDER_AGE_S`` goes ahead in arrival order. Preemption still takes
+        the running queue's last request, now the youngest longest prefill."""
+        now = time.time()
+
+        def key(request: Any) -> tuple[float, ...]:
+            if now - request.arrival_time > _ORDER_AGE_S:
+                return (0, request.arrival_time)
+            return (1, self._remaining_prefill(request, now), request.arrival_time)
+
+        self.running.sort(key=key)
+        waiting = cast(FCFSRequestQueue, self.waiting)
+        ordered = sorted(waiting, key=key)
+        waiting.clear()
+        waiting.extend(ordered)
+        waiting_ids = {request.request_id for request in ordered}
+        self._hits = {
+            request_id: hit
+            for request_id, hit in self._hits.items()
+            if request_id in waiting_ids
+        }
 
     def _log_step(self, output: Any) -> None:
         """One line per step: tokens, modelled ms, queues and each member as

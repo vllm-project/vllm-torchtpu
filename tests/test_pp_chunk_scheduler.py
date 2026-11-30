@@ -554,3 +554,64 @@ def test_the_step_log_names_each_member_and_the_step_returning(monkeypatch):
     assert " n=4096 est=- run=0 wait=0 kvw=0 " in lines[0]
     assert lines[0].endswith("m=4096@0/12288:req-000a")
     assert lines[1].startswith("PP done 1 ")
+
+
+def _arriving(computed: int, prompt: int, req_id: str, arrival: float):
+    request = _request(computed, prompt, req_id)
+    request.arrival_time = arrival
+    request.block_hashes = (req_id,)
+    return request
+
+
+def _scheduled_order(running, waiting, hits, order_remaining=True):
+    """The running and waiting queues as the base scheduler sees them, at
+    t = 100 s, with ``hits`` the prefix-cache hit of each waiting request."""
+    scheduler = _scheduler(running=running, waiting=waiting)
+    scheduler._order_remaining = order_remaining
+    scheduler._hits = {}
+
+    def lookup(hashes, _num_tokens):
+        return (), hits[hashes[0]], 0
+
+    scheduler.kv_cache_manager = SimpleNamespace(
+        prefix_cache_lookup_enabled=lambda request: True,
+        coordinator=SimpleNamespace(find_longest_cache_hit=lookup),
+    )
+    with (
+        patch.object(pp_chunk_scheduler.time, "time", return_value=100.0),
+        patch.object(Scheduler, "schedule", return_value=_EMPTY_STEP),
+    ):
+        scheduler.schedule()
+    return (
+        [r.request_id for r in scheduler.running],
+        [r.request_id for r in scheduler.waiting],
+    )
+
+
+def _queues():
+    running = [
+        _arriving(8192, 50000, "run_long", 90.0),
+        _arriving(4096, 6000, "run_short", 91.0),
+    ]
+    waiting = [_arriving(0, 9000, "cold", 92.0), _arriving(0, 60000, "cached", 93.0)]
+    return running, waiting, {"cold": 0, "cached": 58000}
+
+
+def test_remaining_order_runs_the_shortest_remaining_prefill_first():
+    order = _scheduled_order(*_queues())
+    assert order == (["run_short", "run_long"], ["cached", "cold"])
+
+
+def test_the_arrival_order_leaves_the_queues_alone():
+    order = _scheduled_order(*_queues(), order_remaining=False)
+    assert order == (["run_long", "run_short"], ["cold", "cached"])
+
+
+def test_remaining_order_sends_a_request_past_the_age_first():
+    waiting = [
+        _arriving(0, 100000, "long", 95.0),
+        _arriving(0, 9000, "short", 98.0),
+        _arriving(0, 200000, "old", 70.0),
+    ]
+    order = _scheduled_order([], waiting, {"long": 0, "short": 0, "old": 0})
+    assert order == ([], ["old", "short", "long"])

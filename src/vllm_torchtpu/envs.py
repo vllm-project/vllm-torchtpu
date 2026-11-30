@@ -110,6 +110,7 @@ if TYPE_CHECKING:
     TPU_PP_HANDOFF: str = "ring"
     TPU_PP_RING_DEPTH: int = 2
     TPU_PP_STEP_LOG: bool = False
+    TPU_PP_PREFILL_ORDER: str = "arrival"
     TPU_ROPE_CACHE_TRUNCATE: bool = False
     TPU_ROPE_CACHE_ROW_MAJOR: bool = False
     TPU_MOE_HASH_TABLE_ROW_MAJOR: bool = False
@@ -824,6 +825,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Log each pipeline chunk scheduler step: its requests, chunks and
     # queue lengths, and when its output returns.
     "TPU_PP_STEP_LOG": env_bool("TPU_PP_STEP_LOG", default=False),
+    # Prefill order of the pipeline chunk scheduler (FCFS): "arrival" or "remaining"
+    # (shortest remaining prefill first: less queueing, longer tail TTFT at overload).
+    "TPU_PP_PREFILL_ORDER": env_with_choices(
+        "TPU_PP_PREFILL_ORDER", "arrival", ["arrival", "remaining"]
+    ),
     # Enable pre-compile rotation to speed up the startup time.
     "TPU_PARALLEL_PRECOMPILE": env_bool("TPU_PARALLEL_PRECOMPILE", default=False),
     # Under TPU_PARALLEL_PRECOMPILE, take a subgraph's ranges biggest first,
