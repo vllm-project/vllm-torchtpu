@@ -131,7 +131,7 @@ def _fused_call(r: int, k: int, n: int, interpret=None, compute: bool = True,
     align = int(np.gcd(hp, 256))
 
     def kernel(rank_ref, tab_ref, q_ref, s_ref, w_hbm, ws_ref, out, xg, w_vmem,
-               w_sem, ring_send, ring_recv, sib_send, sib_recv):
+               w_sem, own_sem, ring_send, ring_recv, sib_send, sib_recv):
         me = rank_ref[0]
         core = tab_ref[CORE, me]
         pos = tab_ref[POS, me]
@@ -234,6 +234,11 @@ def _fused_call(r: int, k: int, n: int, interpret=None, compute: bool = True,
                          sib_send.at[0], sib_recv.at[0], sib)
         own_sib.start()
         sends.append(own_sib)
+        # Own rows into the gathered buffer too (the other consumers of the
+        # gather read it; the matmul reads them from q_ref).
+        own_local = pltpu.make_async_copy(
+            q_ref, xg.at[pl.ds(pl.multiple_of(me * r, align), r)], own_sem)
+        own_local.start()
         started = []
 
         def start_through(last):
@@ -287,6 +292,7 @@ def _fused_call(r: int, k: int, n: int, interpret=None, compute: bool = True,
                 c.wait_send()
         for c in sends:
             c.wait_send()
+        own_local.wait()
 
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
@@ -304,6 +310,7 @@ def _fused_call(r: int, k: int, n: int, interpret=None, compute: bool = True,
             out_specs=[hbm, hbm],
             scratch_shapes=[
                 pltpu.VMEM((k, n), E4M3),
+                pltpu.SemaphoreType.DMA(()),
                 pltpu.SemaphoreType.DMA(()),
                 pltpu.SemaphoreType.DMA((2 * nsend,)), pltpu.SemaphoreType.DMA((2 * nsend,)),
                 pltpu.SemaphoreType.DMA((1 + 2 * nsend,)),

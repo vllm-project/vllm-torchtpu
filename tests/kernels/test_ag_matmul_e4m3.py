@@ -103,7 +103,8 @@ def test_fused_interpret_matches_xla(tpu7x, r, k, n, pieces, window):
     assert got.shape == (8 * 8 * r, n)
     # bf16 output of the same f32 products; only the K accumulation order
     # can differ: at most 1 bf16 ulp per element.
-    np.testing.assert_allclose(got, ref, rtol=2 ** -7, atol=0)
+    # (atol: a near-zero sum can differ by more than 1 ulp of itself.)
+    np.testing.assert_allclose(got, ref, rtol=2 ** -7, atol=1e-6 * np.abs(ref).max())
     # Every row block is in place (a misplaced block would differ by O(1)).
     blk = got.reshape(8, 8, r, n)
     want = ref.reshape(8, 8, r, n)
