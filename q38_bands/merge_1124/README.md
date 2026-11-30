@@ -32,9 +32,13 @@ coverage run tpucov3 j-bb072340-2900-4cca-81f2, verdict `COV-PASS new=0 fw=FW-CO
 
 ## Your defaults do not change
 
-- With `Q38_FORM` and `Q38_PROXY_FORM` unset, the package and the proxy run exactly as on `caojx/qwen38-flash-1124-2`.
-- Two of your files are edited, and only to add the selectors: `src/vllm_torchtpu/__init__.py` (the form gate) and
-  `examples/disagg/toy_proxy_server.py` (a gate right after its imports). Everything else is new files.
+- With `Q38_FORM` and `Q38_PROXY_FORM` unset, the package and the proxy run exactly as on `caojx/qwen38-flash-1124-2`,
+  except the GDN v3 LOG-conv / BATCHED-metadata correctness fix (`aae3e349b3`), which changes the main-package kernel
+  with no env key and changes the `kernels/` compile-cache key; reproduce Jiaxin's earlier points from
+  `caojx/qwen38-flash-1124-2`.
+- Two of your files are edited only to add the selectors: `src/vllm_torchtpu/__init__.py` (the form gate) and
+  `examples/disagg/toy_proxy_server.py` (a gate right after its imports). The GDN fix above edits two more
+  (`kernels/gdn/v3/wrapper.py`, `kernels/gdn/v3/metadata.py`). Everything else is new files.
 - `Q38_OXPD_FORM=1` still selects the w3 oxpd form, with the same log line.
 
 ## The two selector keys
@@ -115,8 +119,9 @@ living form, one per lineage, env-keyed and default-off, so the team builds on o
 
 | Form | Lineage | Package tree (git) | Lever keys (all default off) |
 |---|---|---|---|
-| `Q38_FORM=b1` | SB1-1 `17739744d1` + QGLUE-1 B1 `10f346d259` + SB1-2 no-GDN `00f9aa3066` + SERVE HD rider `3d12a2ccb6` + R4XB walk ring `70664cdd56` (port `fec8a2526a`) (clean merges) | `b00a4e8bf6` | QGLUE-1: `VLLM_TPU_QSA_QCHAIN=1`, `VLLM_TPU_QSA_QCHAIN_EDITS=124`, `VLLM_TPU_QSA_PREFILL_RING_PRODUCER=1`, `VLLM_TPU_QSA_PREFILL_EPI_FOLD=1`; SB1-1's stack keys as in its row above; SB1-2: `VLLM_TPU_QSA_DECODE_FUSED_UNION=1`, `VLLM_TPU_QSA_INDEXER_PADDED_ROWS=1`, `VLLM_TPU_PD_GATHER_BULK=1`, `VLLM_TPU_PD_STAGING_FOLD=1`, `VLLM_TPU_GC_WORKER=2600`, `VLLM_TPU_GC_WORKER_LOG=1`, `VLLM_TPU_KVL_INWAIT=1` (the PD / GC / KVL keys are deliberately outside the compile key: their runs prove a cold compile); HD rider: `VLLM_TPU_HD_STAGE_CPU=1`, `VLLM_TPU_HD_REQVEC=1` only (`VLLM_TPU_HD_MARKS` and `VLLM_TPU_HD_AB` unset; host-only, compile-ignored); R4XB: `VLLM_TPU_QSA_PREFILL_UNION_WALK_RING=3` or `4` (0 = off; registered and in the compile key, so `b1` compile caches miss once after this lands) |
-| `Q38_FORM=hix` | HIX H `cfbd1689c1` (`q38-hix700-s3a-h`: S3a = S2 stack + PREGATE (flag off) + MKH + H2 + KV-SCALE-GUARD v2, then MESHGUARD, SIDE-FIX, T1 fix, D-b, PLE-WINMASK), its `_forms/oxpd` package byte for byte | `a559582f70` | H's served decode env (194 items, with `Q38_FORM=hix` in place of `Q38_OXPD_FORM=1`); proxy `Q38_PROXY_FORM=opener` (the served proxy map holds blob `0532c97577`) |
+| `Q38_FORM=b1` | SB1-1 `17739744d1` + QGLUE-1 B1 `10f346d259` + SB1-2 no-GDN `00f9aa3066` + SERVE HD rider `3d12a2ccb6` + R4XB walk ring `70664cdd56` (port `fec8a2526a`) + SERVE r0pin `37da395355` (clean merges) + the GDN LOG-conv fix (CORE `b35a4bc3c2` + F1 hand-port; no key) | `a5ef57de53` | QGLUE-1: `VLLM_TPU_QSA_QCHAIN=1`, `VLLM_TPU_QSA_QCHAIN_EDITS=124`, `VLLM_TPU_QSA_PREFILL_RING_PRODUCER=1`, `VLLM_TPU_QSA_PREFILL_EPI_FOLD=1`; SB1-1's stack keys as in its row above; SB1-2: `VLLM_TPU_QSA_DECODE_FUSED_UNION=1`, `VLLM_TPU_QSA_INDEXER_PADDED_ROWS=1`, `VLLM_TPU_PD_GATHER_BULK=1`, `VLLM_TPU_PD_STAGING_FOLD=1`, `VLLM_TPU_GC_WORKER=2600`, `VLLM_TPU_GC_WORKER_LOG=1`, `VLLM_TPU_KVL_INWAIT=1` (the PD / GC / KVL keys are deliberately outside the compile key: their runs prove a cold compile); HD rider: `VLLM_TPU_HD_STAGE_CPU=1`, `VLLM_TPU_HD_REQVEC=1` only (`VLLM_TPU_HD_MARKS` and `VLLM_TPU_HD_AB` unset; host-only, compile-ignored); R4XB: `VLLM_TPU_QSA_PREFILL_UNION_WALK_RING=3` or `4` (0 = off; registered and in the compile key, so `b1` compile caches miss once after this lands) ; r0pin arm c (decode only): `VLLM_TPU_CPU_PIN_RESERVE=24`, `VLLM_TPU_CPU_PIN_SKIP_CPUS=0-23` with `VLLM_TPU_CPU_PIN=slice` (RESERVE, SKIP_CPUS and `VLLM_TPU_CPU_IRQ_DUMP_S` are compile-ignored) |
+| `Q38_FORM=hix` | HIX H `cfbd1689c1` (`q38-hix700-s3a-h`: S3a = S2 stack + PREGATE (flag off) + MKH + H2 + KV-SCALE-GUARD v2, then MESHGUARD, SIDE-FIX, T1 fix, D-b, PLE-WINMASK), its `_forms/oxpd` package byte for byte, + the HIX bundle `7eebc74eef` (7 commits, every key default off) | `42d3fdde6e` | H's served decode env (194 items, with `Q38_FORM=hix` in place of `Q38_OXPD_FORM=1`); proxy `Q38_PROXY_FORM=opener` (the served proxy map holds blob `0532c97577`) |
+| `Q38_FORM=b3` | STKTREE L3S `7321c4e60e` = QGLUE-1 B3 `7fd4624a18` + SB3-1 / B3STACK `fe809505ac` (clean merge; no PLE) | `5793ea2980` | QGLUE-1 B3 and SB3-1 keys as in their lineages (all default off) |
 
 - `hix` disclosures:
   - `VLLM_TPU_MK_GDN_SIDECAR` stays default off and is **NOT SERVABLE at MK buckets 8:16**: the one-trace bucket-8
@@ -144,6 +149,23 @@ living form, one per lineage, env-keyed and default-off, so the team builds on o
   - **Exos:** see Notes. `hix` runs on Exos from this branch only after the recipe patches the selected form.
   - DSIG for the hix form: U; required (a DSIG row or a counted 0-ShapeSpecializationError served log) before any
     dash-bound hix car.
+  - HIX bundle (port of `q38-hix-bundle-t1` `7eebc74eef` = H + 7 commits by HIX-GLUE / HIX-KERN / HIX-STACK; every key
+    default off): GLUE SL `VLLM_TPU_HXG_SINK_LAYOUT` (`59a1eabb05`), GLUE GM `VLLM_TPU_HXG_GDN_META` (`f6bc73c528`), GLUE
+    PF0 `VLLM_TPU_HXG_PLE_ONE` (`aacc8156e5`), KERN K3 `VLLM_TPU_MK_KERN_ROUTE_VEC` with the K3-MOSAIC fix (`1eb39a0040`,
+    `5584d10fd3`), KERN K8 `VLLM_TPU_MK_KERN_REC_SKIP` (`7eebc74eef`). KERN K1 (sidecar prefetch) and K6 (stock-order FP8
+    KV) come in the same commits, default off and NOT part of the measured set. Served A/B T44f (DEV, read of record
+    read2 j-e603e15b): KEEP-BUNDLE. Not proven on this branch yet: a CPU proof (keys-off identity, hash pair, engagement
+    and a mutant per member, SERVED-COMPILE one-trace buckets 8:16 with DSIG and FORM-SELECT) and a confirmation A/B on
+    this tree come before any dash car. The bundle tests under `tests_oxpd/` (`test_hxg_*`, `q38_hixk8`, `q38_hixkern`)
+    need `Q38_FORM=hix`.
+- `b3` disclosures:
+  - Member evidence (not re-run here): QGLUE-1 B3 bitwise row bw-b3 j-9664d862 PASS; SB3-1 union rec3 j-51cfff2a PASS of
+    record; first device proof of the form gate T46l (A `Q38_FORM=k_sup`, B `Q38_FORM=b3`, gate line on every container).
+  - SB3-1 greedy-probe flag: no dash car carries SB3-1 before its exact-form GSM8K + LongBench gate pair passes of record.
+  - The SB3-1 one-trace SERVED-COMPILE leg has not been run yet.
+  - E1001 `CompileTimeScopedVmemOom` retry lines are form-level on `b3` cold compiles (descriptive).
+  - Every lever key is default off, so `Q38_FORM` unset and every other form are byte-unchanged by this form.
+  - **Exos:** see Notes. `b3` runs on Exos from this branch only after the recipe patches the selected form.
 - QGLUE-1 in `b1`: a device STEP cut of record; no served gain shown at B1 c212 (within the measured A/A noise floor:
   span 2.34 ms, Mtok/$ ~1.5 %).
 - HD rider disclosure (SERVE car 1, DEV, 1200 s): KEEP-FOR-BUILD on the host cycle only (max-over-ranks p50 non-wait cycle
@@ -156,11 +178,41 @@ living form, one per lineage, env-keyed and default-off, so the team builds on o
   defect in its JID leg, re-judged by r4xrj) and r4xkh j-d8a0970a FAIL (superseded by r4xkh2) stand of record. Served:
   SERVED-CARRY NOT-SHOWN (T45o). It is re-applied here onto SB1-2 + HD by offsets only (SB1-2 touched `envs.py` and
   `qsa_rpa.py` in other hunks; `qsa_union_dense.py` is untouched by SB1-2).
+- r0pin arm c disclosure (DEV, 1200 s; decode only): with `VLLM_TPU_CPU_PIN=slice`, `VLLM_TPU_CPU_PIN_RESERVE=24` and
+  `VLLM_TPU_CPU_PIN_SKIP_CPUS=0-23` the decode slices skip node-0 CPUs 0-23 (the NIC IRQ cores) and their SMT siblings;
+  `VLLM_TPU_CPU_PIN_ENGINE` must stay unset (node 0 keeps no reserve cores, so `reserved` raises SlicePinError) and
+  `VLLM_TPU_CPU_IRQ_DUMP_S` (a log-only probe) stays unset. Served (r0sw t1 T45z, one window, arms a j-d6d3e68a,
+  c j-b6b9524c, a2 j-2eb52d6e): decode period -1.322 ms vs the control mean (A/A spread 0.155), Mtok/$ 279.19 vs
+  271.91 / 273.81 (+2.3 %, A/A 1.90).
+  - Measured on the SB1-1 stack (r0pin tree `37da395355` = b1 with SB1-1 record keys, QGLUE-1 off), NOT on b1 + SB1-2 +
+    HD rider. The interaction with SB1-2's GC_WORKER / KVL_INWAIT and the HD rider's host-side REQVEC is U. A 3600 s
+    canonical confirmation A/B (A = pushed b1 form, B = A + arm c, A/A arm) is ruled and is built by SERVE; it runs
+    after the SB1-2 FINAL reads.
+  - 1200 s DEV only: Mtok/$ +2.3 % is not comparable to 3600 s points (DUR-COMPARE).
+  - Residual: node-0 decode ranks still do about 0.60 ms more host work per step than node-1 ranks after arm c (X47
+    0.600, NODE 0.608; descriptive; cause under a 0-chip SERVE lane).
+  - Default GKE TPU host layout only (224 CPUs, 2 NUMA nodes x 56 cores, SMT sibling = cpu + 112); on any other layout
+    the strict slice checks fail closed (SlicePinError), they do not pin wrongly. Exos hosts: U.
+  - One-time `b1` compile-hash change: `VLLM_TPU_CPU_PIN_RESERVE` moves into `_TPU_COMPILE_ENV_IGNORED` (it is read
+    only by `cpu_pinning.py`, after compile), so every `b1` car after this lands has a new TPU compile hash, keys set or
+    not, and the first one compiles cold under a shared cache tag (on the pre-SB1-2 base: `d526f005fe` ->
+    `d05d2b3d81`, CPU job ab2 j-cc9c93cd).
+- GDN (a) disclosure (no key): the `b1` form carries the GDN v3 LOG-conv / BATCHED-metadata correctness fix (GDN-FIX CORE
+  `b35a4bc3c2` in `compute_g1.py` + `wrapper.py`, F1 `d4f63efc18` hand-ported to `metadata.py`; the same fix as the main
+  package's `aae3e349b3`, plus the factored-tile conv-log store in `compute_g1.py`). Every `b1` car after this runs it:
+  the `b1` compile files hash changes, so `b1` compile caches miss once, and a dash-bound `b1` car on this package needs
+  its own exact-form cold gates. The frozen forms keep the defect exactly as their points ran it, so no posted point
+  changes. TPU coverage: tpucov-b1 COV-PASS (fix `1d0b2e5a06` vs base `2c7b97818b`; the `b1` `kernels/gdn/v3` files here
+  are byte-identical to the ones it tested).
 - `b1` is a merge that has not yet run on a device: no served car stacks QGLUE-1 with SB1-1 on `b1` before one device
   bitwise check on `b1`.
-- To work on a lineage: branch from `caojx/qwen38-flash-1124`, edit `src/vllm_torchtpu/_forms/<form>/vllm_torchtpu/`,
-  and run with `Q38_FORM=<form>`. Register every new key in that form's `envs.py`, so it enters the compile key.
-- Dash-bound full runs run from a pushed commit of `caojx/qwen38-flash-1124` only.
+- To work on a lineage: branch from `shriharim/qwen38-flash-1125` (the q38 team branch; `caojx/qwen38-flash-1124`
+  at `bbffe86acf` and `shriharim/q38-merge-1124` at `892c501154` hold the same history up to those commits and no
+  longer move), edit `src/vllm_torchtpu/_forms/<form>/vllm_torchtpu/`, and run with `Q38_FORM=<form>`. Register
+  every new key in that form's `envs.py`, so it enters the compile key.
+- Dash-bound full runs run from a pushed commit of `shriharim/qwen38-flash-1125` only.
+- Syncs with `caojx/qwen38-flash-1124-2` land on `shriharim/qwen38-flash-1125` by merge, not rebase, so the branch
+  only moves by fast-forward.
 - A living form runs its own package: it does not get changes made to the main package (for example
   `VLLM_TPU_SHARED_BACKEND_CACHE`). Folding the living forms into the main package is the planned convergence step.
 
