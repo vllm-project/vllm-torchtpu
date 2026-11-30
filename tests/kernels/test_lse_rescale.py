@@ -13,8 +13,8 @@
 # limitations under the License.
 """Pallas `lse_rescale_head_major` and `lse_rescale_quantize` vs the XLA
 expressions they replace, and the VMEM limit `lse_rescale_head_major` asks for
-with `sized` empty and set (TPU_LSE_RESCALE_RIGHT_SIZE and its token list are
-read at the call site; test_lse_rescale_call_sites.py covers that)."""
+with `right_size` off and on (TPU_LSE_RESCALE_RIGHT_SIZE is read at the call
+site; test_lse_rescale_call_sites.py covers that)."""
 
 import json
 import re
@@ -24,9 +24,9 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from vllm_torchtpu.kernels import lse_rescale
 from vllm_torchtpu.kernels.lse_rescale import (
     LSE_RESCALE_RIGHT_SIZE_TOKENS,
-    _sized_tokens,
     lse_rescale_head_major,
     lse_rescale_quantize,
 )
@@ -53,13 +53,13 @@ def _partial(tokens, heads, dim, ranks=4):
 
 
 @pytest.mark.tpu_test
-@pytest.mark.parametrize("sized", ["", "64", "64,80"])
+@pytest.mark.parametrize("right_size", [False, True])
 @pytest.mark.parametrize("out_dtype", ["bfloat16", "float32"])
 @pytest.mark.parametrize("heads,dim", [(64, 512), (16, 128), (8, 128), (4, 64)])
 @pytest.mark.parametrize("tokens", [1, 4, 15, 16, 64, 80, 200, 4096])
-def test_matches_reference(tokens, heads, dim, out_dtype, sized):
+def test_matches_reference(tokens, heads, dim, out_dtype, right_size):
     output, lse, merged = _partial(tokens, heads, dim)
-    got = lse_rescale_head_major(output, lse, merged, out_dtype, sized)
+    got = lse_rescale_head_major(output, lse, merged, out_dtype, right_size)
     got = np.asarray(got, np.float32)
     want = np.asarray(_reference(output, lse, merged, out_dtype), np.float32)
     assert got.shape == (heads, tokens, dim)
@@ -115,7 +115,9 @@ TPU7X = jax.sharding.AbstractMesh(
 )
 
 
-def _scoped_vmem_bytes(tokens, heads=64, dim=512, out_dtype="bfloat16", sized=""):
+def _scoped_vmem_bytes(
+    tokens, heads=64, dim=512, out_dtype="bfloat16", right_size=False
+):
     """The scoped VMEM size in the lowered call's tpu_custom_call config."""
     sds = jax.ShapeDtypeStruct
     with jax.sharding.use_abstract_mesh(TPU7X):
@@ -126,7 +128,7 @@ def _scoped_vmem_bytes(tokens, heads=64, dim=512, out_dtype="bfloat16", sized=""
                 sds((tokens, heads), jnp.float32),
                 sds((tokens, heads), jnp.float32),
                 out_dtype,
-                sized,
+                right_size,
             )
             .lower(lowering_platforms=("tpu",))
         )
@@ -146,49 +148,33 @@ def test_token_set_is_the_decode_buckets():
     assert LSE_RESCALE_RIGHT_SIZE_TOKENS == (64,)
 
 
-@pytest.mark.parametrize(
-    "sized,want",
-    [("", ()), ("64", (64,)), ("64,80", (64, 80)), (" 80 ,64,64", (64, 80)), (",", ())],
-)
-def test_sized_tokens_parse(sized, want):
-    assert _sized_tokens(sized) == want
-
-
-def test_sized_tokens_rejects_a_non_integer():
-    with pytest.raises(ValueError):
-        _sized_tokens("abc")
-
-
 @pytest.mark.parametrize("tokens", [1, 4, 16, 48, 64, 80, 96, 128, 256, 4096])
-def test_vmem_limit_sized_empty_is_three_quarters(tokens):
-    # `sized` empty (the default, and the call with the flag off): every call
+def test_vmem_limit_off_is_three_quarters(tokens):
+    # right_size off (the default, and the call with the flag off): every call
     # reserves 3/4 of TPU7x's 64 MiB, as before.
     assert _scoped_vmem_bytes(tokens) == 48 << 20
 
 
 @pytest.mark.parametrize(
-    "sized,tokens,mib",
-    [
-        ("64,80", 48, 48),
-        ("64,80", 64, 36),
-        ("64,80", 80, 44),
-        ("64,80", 96, 48),
-        ("64,80", 128, 48),
-        ("64,80", 4096, 48),
-        ("64", 64, 36),
-        ("64", 80, 48),
-        ("64", 48, 48),
-        ("48,64", 48, 28),
-        ("48,64", 64, 36),
-        ("48,64", 80, 48),
-    ],
+    "tokens,mib", [(48, 48), (64, 36), (80, 48), (96, 48), (128, 48), (4096, 48)]
 )
-def test_vmem_limit_at_the_decode_shapes(sized, tokens, mib):
+def test_vmem_limit_at_the_decode_shapes(tokens, mib):
     # 64 heads x 512 lanes, bf16 in and out (the GLM-5.2 DCP decode): 128 KiB
-    # a token, one block of up to 128 tokens on TPU7x (64 MiB of VMEM). A token
-    # count in `sized` asks for 4 x the in + out block + 4 MiB instead of
-    # 48 MiB; every other token count keeps 48 MiB.
-    assert _scoped_vmem_bytes(tokens, sized=sized) == mib << 20
+    # a token, one block of up to 128 tokens on TPU7x (64 MiB of VMEM). With
+    # right_size on, a token count in the table asks for 4 x the in + out block
+    # + 4 MiB instead of 48 MiB; every other token count keeps 48 MiB.
+    assert _scoped_vmem_bytes(tokens, right_size=True) == mib << 20
+
+
+@pytest.mark.parametrize("tokens,mib", [(48, 28), (64, 36), (80, 44), (96, 48)])
+def test_vmem_limit_follows_the_table(monkeypatch, tokens, mib):
+    # The sized limit at other table entries, as a later entry would get it.
+    monkeypatch.setattr(lse_rescale, "LSE_RESCALE_RIGHT_SIZE_TOKENS", (48, 64, 80))
+    jax.clear_caches()
+    try:
+        assert _scoped_vmem_bytes(tokens, right_size=True) == mib << 20
+    finally:
+        jax.clear_caches()
 
 
 def _padded(rows, cols, itemsize):
@@ -197,19 +183,24 @@ def _padded(rows, cols, itemsize):
     return -(-rows // sublanes) * sublanes * -(-cols // 128) * 128 * itemsize
 
 
-@pytest.mark.parametrize("sized", ["64", "64,80"])
 @pytest.mark.parametrize("out_dtype", ["bfloat16", "float32"])
 @pytest.mark.parametrize("heads,dim", [(64, 512), (16, 128), (8, 128), (4, 64)])
 @pytest.mark.parametrize("tokens", [1, 4, 15, 16, 64, 80, 200, 4096])
-def test_vmem_limit_covers_the_padded_blocks(tokens, heads, dim, out_dtype, sized):
-    # The shapes test_matches_reference runs on TPU, `sized` set. The limit is
-    # never more than 3/4 of VMEM (48 MiB, the unsized limit); it is less only at
-    # the token counts in `sized`, and there it still holds two buffers of the
+def test_vmem_limit_covers_the_padded_blocks(
+    monkeypatch, tokens, heads, dim, out_dtype
+):
+    # The shapes test_matches_reference runs on TPU, right_size on, with every
+    # one of these token counts in the table. The limit is never more than 3/4
+    # of VMEM (48 MiB, the unsized limit), and it still holds two buffers of the
     # tile-padded partial and result blocks and a whole-block relayout.
-    limit = _scoped_vmem_bytes(tokens, heads, dim, out_dtype, sized)
-    if tokens not in _sized_tokens(sized):
-        assert limit == 48 << 20
-        return
+    monkeypatch.setattr(
+        lse_rescale, "LSE_RESCALE_RIGHT_SIZE_TOKENS", (1, 4, 15, 16, 64, 80, 200, 4096)
+    )
+    jax.clear_caches()
+    try:
+        limit = _scoped_vmem_bytes(tokens, heads, dim, out_dtype, right_size=True)
+    finally:
+        jax.clear_caches()
     out_itemsize = jnp.dtype(out_dtype).itemsize
     row_bytes = heads * dim * (2 + out_itemsize)
     tile = 8 * 4 // min(2, out_itemsize)

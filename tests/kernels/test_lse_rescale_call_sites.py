@@ -11,16 +11,18 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""TPU_LSE_RESCALE_RIGHT_SIZE and TPU_LSE_RESCALE_RIGHT_SIZE_TOKENS are read at
-the two call sites of the `lse_rescale_head_major` op (`dcp_comm._sized`) and
-reach the kernel as its `sized` argument (the whole list, flag on); the kernel
-module reads no settings and sizes a call only if its static token count is
-listed. Covers the op's schema and fake, what each call site passes, that both
-call sites trace fullgraph with a dynamic token dim (as the backbone precompile
-traces them), the setting's parsing, and that no other call site exists."""
+"""TPU_LSE_RESCALE_RIGHT_SIZE is read at the two call sites of the
+`lse_rescale_head_major` op (`dcp_comm._right_size_args`) and reaches the
+kernel as its `right_size` argument; the kernel module reads no settings and
+sizes a call only if its static token count is in its table. Covers the op's
+schema and fake, what each call site passes, that both call sites trace
+fullgraph with a dynamic token dim (as the backbone precompile traces them),
+and that no other call site exists."""
 
+import ast
 import pathlib
 import re
+import textwrap
 import types
 
 import pytest
@@ -32,47 +34,23 @@ from vllm_torchtpu.distributed import dcp_comm
 from vllm_torchtpu.kernels import lse_rescale
 from vllm_torchtpu.layers.adapter import cp_mla_attention as cp_mla
 
-FLAG, TOKENS = "TPU_LSE_RESCALE_RIGHT_SIZE", "TPU_LSE_RESCALE_RIGHT_SIZE_TOKENS"
+FLAG = "TPU_LSE_RESCALE_RIGHT_SIZE"
 SRC = pathlib.Path(dcp_comm.__file__).resolve().parents[1]
+SITES = ("distributed/dcp_comm.py", "layers/adapter/cp_mla_attention.py")
 
 
-def _settings(monkeypatch, flag, tokens):
-    for name, value in ((FLAG, flag), (TOKENS, tokens)):
-        if value is None:
-            monkeypatch.delenv(name, raising=False)
-        else:
-            monkeypatch.setenv(name, value)
+def _flag(monkeypatch, value):
+    if value is None:
+        monkeypatch.delenv(FLAG, raising=False)
+    else:
+        monkeypatch.setenv(FLAG, value)
 
 
-@pytest.mark.parametrize(
-    "tokens,want",
-    [(None, [64]), ("", [64]), (",", [64]), ("64", [64]), ("64,80", [64, 80])],
-)
-def test_token_list_default_and_values(monkeypatch, tokens, want):
-    _settings(monkeypatch, "1", tokens)
-    got = envs.TPU_LSE_RESCALE_RIGHT_SIZE_TOKENS
-    assert got == want
-
-
-def test_token_list_default_is_the_kernel_constant(monkeypatch):
-    _settings(monkeypatch, "1", None)
-    default = tuple(envs.TPU_LSE_RESCALE_RIGHT_SIZE_TOKENS)
-    assert default == lse_rescale.LSE_RESCALE_RIGHT_SIZE_TOKENS
-
-
-@pytest.mark.parametrize("tokens", ["0", "-4", "abc"])
-def test_token_list_rejects_bad_values(monkeypatch, tokens):
-    _settings(monkeypatch, "1", tokens)
-    with pytest.raises(ValueError):
-        _ = envs.TPU_LSE_RESCALE_RIGHT_SIZE_TOKENS
-
-
-def test_settings_are_registered_and_compile_keyed():
+def test_setting_is_registered_and_compile_keyed():
     from vllm_torchtpu.compilation.tpu_compiler import _TPU_COMPILE_ENV_IGNORED
 
-    for name in (FLAG, TOKENS):
-        assert name in envs.environment_variables
-        assert name not in _TPU_COMPILE_ENV_IGNORED
+    assert FLAG in envs.environment_variables
+    assert FLAG not in _TPU_COMPILE_ENV_IGNORED
 
 
 def test_kernel_module_reads_no_settings():
@@ -81,12 +59,12 @@ def test_kernel_module_reads_no_settings():
     assert not [i for i in imports if "envs" in i], imports
 
 
-def test_op_schema_has_sized_with_an_empty_default():
+def test_op_schema_has_right_size_defaulting_to_false():
     schema = str(torch.ops.pallas.lse_rescale_head_major.default._schema)
-    assert re.search(r"str sized=\"\"", schema), schema
+    assert re.search(r"bool right_size=False", schema), schema
 
 
-@pytest.mark.parametrize("extra", [(), ("64",)])
+@pytest.mark.parametrize("extra", [(), (True,)])
 def test_op_fake_with_four_and_five_arguments(extra):
     with FakeTensorMode():
         output = torch.empty((64, 64, 512), dtype=torch.bfloat16)
@@ -94,6 +72,12 @@ def test_op_fake_with_four_and_five_arguments(extra):
         got = dcp_comm._lse_rescale_head_major(output, lse, lse, "bfloat16", *extra)
     assert tuple(got.shape) == (64, 64, 512)
     assert got.dtype == torch.bfloat16
+
+
+@pytest.mark.parametrize("flag,want", [(None, ()), ("0", ()), ("1", (True,))])
+def test_right_size_args_reads_the_flag(monkeypatch, flag, want):
+    _flag(monkeypatch, flag)
+    assert dcp_comm._right_size_args() == want
 
 
 class _Recorder:
@@ -130,37 +114,10 @@ def _lse(tokens):
 
 
 @pytest.mark.parametrize(
-    "flag,tokens,rows,want",
-    [
-        (None, None, 64, ()),
-        ("0", "64", 64, ()),
-        ("0", "abc", 64, ()),
-        ("1", None, 64, ("64",)),
-        ("1", None, 80, ("64",)),
-        ("1", None, 48, ("64",)),
-        ("1", "64", 64, ("64",)),
-        ("1", "64", 80, ("64",)),
-        ("1", "80,64,64", 80, ("64,80",)),
-        ("1", "48,64", 48, ("48,64",)),
-    ],
+    "flag,rows,want", [(None, 64, ()), ("1", 64, (True,)), ("1", 80, (True,))]
 )
-def test_sized_reads_the_settings_not_the_shape(monkeypatch, flag, tokens, rows, want):
-    _settings(monkeypatch, flag, tokens)
-    assert dcp_comm._sized(_lse(rows)) == want
-
-
-def test_sized_bad_tokens_with_the_flag_on_raises(monkeypatch):
-    _settings(monkeypatch, "1", "abc")
-    with pytest.raises(ValueError):
-        dcp_comm._sized(_lse(64))
-
-
-@pytest.mark.parametrize(
-    "flag,tokens,rows,want",
-    [(None, None, 64, ()), ("1", "64", 64, ("64",)), ("1", "64", 80, ("64",))],
-)
-def test_cp_lse_ag_out_rs_tpu_branch(monkeypatch, flag, tokens, rows, want):
-    _settings(monkeypatch, flag, tokens)
+def test_cp_lse_ag_out_rs_tpu_branch(monkeypatch, flag, rows, want):
+    _flag(monkeypatch, flag)
     rec = _Recorder()
     monkeypatch.setattr(dcp_comm, "_lse_rescale_head_major", rec)
     out = torch.zeros((rows, 8, 16), dtype=torch.bfloat16)
@@ -171,11 +128,10 @@ def test_cp_lse_ag_out_rs_tpu_branch(monkeypatch, flag, tokens, rows, want):
 
 
 @pytest.mark.parametrize(
-    "flag,tokens,rows,want",
-    [(None, None, 64, ()), ("1", "64", 64, ("64",)), ("1", "64", 80, ("64",))],
+    "flag,rows,want", [(None, 64, ()), ("1", 64, (True,)), ("1", 80, (True,))]
 )
-def test_cp_mla_heads_major_tpu_branch(monkeypatch, flag, tokens, rows, want):
-    _settings(monkeypatch, flag, tokens)
+def test_cp_mla_heads_major_tpu_branch(monkeypatch, flag, rows, want):
+    _flag(monkeypatch, flag)
     rec = _Recorder()
     monkeypatch.setattr(dcp_comm, "_lse_rescale_head_major", rec)
     out = torch.zeros((rows, 8, 16), dtype=torch.bfloat16)
@@ -187,29 +143,37 @@ def test_cp_mla_heads_major_tpu_branch(monkeypatch, flag, tokens, rows, want):
     assert len(rec.calls) == 1
 
 
-def test_the_op_is_called_at_the_two_call_sites_with_sized():
-    # The op is called directly (no wrapper frame in its call stack) at exactly
-    # the two call sites the tests above cover, each passing *_sized(<lse>).
-    calls = []
+def _op_calls(text):
+    """The `x = _lse_rescale_head_major(...)` statements in a module's source."""
+    return [
+        node
+        for node in ast.walk(ast.parse(text))
+        if isinstance(node, ast.Assign)
+        and isinstance(node.value, ast.Call)
+        and isinstance(node.value.func, ast.Name)
+        and node.value.func.id == "_lse_rescale_head_major"
+    ]
+
+
+def test_the_op_is_called_at_the_two_call_sites_with_right_size():
+    # Exactly the two call sites the tests above cover call the op, each with
+    # four positional arguments and then *_right_size_args().
+    sites = []
     for path in SRC.rglob("*.py"):
-        for n, line in enumerate(path.read_text().splitlines(), 1):
-            if re.search(r"(?<![\w.])_lse_rescale_head_major\(", line):
-                calls.append((str(path.relative_to(SRC)), line.strip()))
-    assert sorted(f for f, _ in calls) == [
-        "distributed/dcp_comm.py",
-        "layers/adapter/cp_mla_attention.py",
-    ], calls
-    assert all(re.search(r"\*_sized\(lse(_f32)?\)\)$", line) for _, line in calls), (
-        calls
-    )
+        for node in _op_calls(path.read_text()):
+            sites.append(str(path.relative_to(SRC)))
+            args = node.value.args
+            assert len(args) == 5, ast.dump(node.value)
+            assert isinstance(args[4], ast.Starred), ast.dump(node.value)
+            assert ast.unparse(args[4].value) == "_right_size_args()"
+    assert sorted(sites) == sorted(SITES), sites
 
 
 # The backbone precompile traces the forward with torch.compile(fullgraph=True)
 # and the token dim dynamic. A token-dependent branch or str() in a call site
-# cannot trace there (jobSRV c24 crashed at startup on exactly that), so each
-# call site's own line is compiled that way here, with a stand-in op that
-# records the `sized` value it receives.
-_SEEN: list[str] = []
+# cannot trace there, so each call site's own statement is compiled that way
+# here, with a stand-in op that records the `right_size` value it receives.
+_SEEN: list[bool] = []
 
 
 @torch.library.custom_op("dp104_test::lse_rescale_record", mutates_args=())
@@ -218,66 +182,61 @@ def _record_op(
     lse: torch.Tensor,
     merged_lse: torch.Tensor,
     out_dtype: str,
-    sized: str = "",
+    right_size: bool = False,
 ) -> torch.Tensor:
-    _SEEN.append(sized)
+    _SEEN.append(right_size)
     return output.transpose(0, 1).to(getattr(torch, out_dtype)).contiguous()
 
 
 @_record_op.register_fake
-def _(output, lse, merged_lse, out_dtype, sized=""):
+def _(output, lse, merged_lse, out_dtype, right_size=False):
     tokens, heads, dim = output.shape
     return output.new_empty((heads, tokens, dim), dtype=getattr(torch, out_dtype))
 
 
-def _call_site_line(relpath):
-    lines = [
-        line.strip()
-        for line in (SRC / relpath).read_text().splitlines()
-        if re.search(r"(?<![\w.])_lse_rescale_head_major\(", line)
-    ]
-    assert len(lines) == 1, lines
-    return lines[0]
+def _call_site_stmt(relpath):
+    text = (SRC / relpath).read_text()
+    (node,) = _op_calls(text)
+    segment = ast.get_source_segment(text, node)
+    return textwrap.dedent(" " * node.col_offset + segment), node.targets[0].id
 
 
-def _sized_dynamo(lse):
-    return lse * 2, dcp_comm._sized(lse)
-
-
-@pytest.mark.parametrize("flag,tokens,want", [("0", "64", ()), ("1", "64", ("64",))])
-def test_sized_traces_fullgraph_with_a_dynamic_token_dim(
-    monkeypatch, flag, tokens, want
+@pytest.mark.parametrize("flag,want", [("0", ()), ("1", (True,))])
+def test_right_size_args_traces_fullgraph_with_a_dynamic_token_dim(
+    monkeypatch, flag, want
 ):
-    _settings(monkeypatch, flag, tokens)
+    _flag(monkeypatch, flag)
     torch._dynamo.reset()
     lse = _lse(64)
     torch._dynamo.mark_dynamic(lse, 0)
-    _, got = torch.compile(_sized_dynamo, fullgraph=True, backend="eager")(lse)
+
+    def fn(lse):
+        return lse * 2, dcp_comm._right_size_args()
+
+    _, got = torch.compile(fn, fullgraph=True, backend="eager")(lse)
     assert got == want
 
 
 @pytest.mark.parametrize(
     "site,args",
     [
-        ("distributed/dcp_comm.py", ("output", "lse", "merged_lse", "wire")),
-        (
-            "layers/adapter/cp_mla_attention.py",
-            ("output", "lse_f32", "merged_lse", "name"),
-        ),
+        (SITES[0], ("output", "lse", "merged_lse", "wire_dtype")),
+        (SITES[1], ("output", "lse_f32", "merged_lse", "name")),
     ],
 )
-@pytest.mark.parametrize(
-    "flag,tokens,want",
-    [("0", "64", ""), ("1", "64", "64"), ("1", "64,80", "64,80")],
-)
+@pytest.mark.parametrize("flag,want", [("0", False), ("1", True)])
 def test_call_site_traces_fullgraph_with_a_dynamic_token_dim(
-    monkeypatch, site, args, flag, tokens, want
+    monkeypatch, site, args, flag, want
 ):
-    _settings(monkeypatch, flag, tokens)
-    target, expr = _call_site_line(site).split(" = ", 1)
-    src = f"def site({', '.join(args)}):\n    {target} = {expr}\n    return {target}\n"
-    scope = {"_lse_rescale_head_major": _record_op, "_sized": dcp_comm._sized}
-    exec(src, scope)  # the call site's own line, verbatim
+    _flag(monkeypatch, flag)
+    stmt, target = _call_site_stmt(site)
+    src = f"def site({', '.join(args)}):\n{textwrap.indent(stmt, '    ')}\n"
+    src += f"    return {target}\n"
+    scope = {
+        "_lse_rescale_head_major": _record_op,
+        "_right_size_args": dcp_comm._right_size_args,
+    }
+    exec(src, scope)  # the call site's own statement, verbatim
     torch._dynamo.reset()
     compiled = torch.compile(scope["site"], fullgraph=True, backend="eager")
     _SEEN.clear()

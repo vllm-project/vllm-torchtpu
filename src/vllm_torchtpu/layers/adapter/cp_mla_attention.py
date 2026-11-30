@@ -807,10 +807,15 @@ def _weighted_reduce_scatter_heads_major(
     """
     wire = torch.bfloat16 if envs.TPU_DCP_MERGE_RS_BF16 == 1 else rs_dtype
     if output.device.type == "tpu":
-        from vllm_torchtpu.distributed.dcp_comm import _lse_rescale_head_major, _sized
+        from vllm_torchtpu.distributed.dcp_comm import (
+            _lse_rescale_head_major,
+            _right_size_args,
+        )
 
         name = str(wire or torch.float32).removeprefix("torch.")
-        x = _lse_rescale_head_major(output, lse_f32, merged_lse, name, *_sized(lse_f32))
+        x = _lse_rescale_head_major(
+            output, lse_f32, merged_lse, name, *_right_size_args()
+        )
     else:
         w = torch.exp(lse_f32 - merged_lse).transpose(0, 1).unsqueeze(-1)
         x = output.transpose(0, 1).to(torch.float32) * w
