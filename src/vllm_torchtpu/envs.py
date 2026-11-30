@@ -105,6 +105,7 @@ if TYPE_CHECKING:
     TPU_ENABLE_GDN_DYNAMIC_TILING: bool = False
     TPU_GDN_PREFILL_CHECKPOINT: bool = True
     TPU_GDN_PREFILL_MODE: str | None = None
+    TPU_GDN_RECURRENT_STATE_FORMAT: str | None = None
     TPU_MOE_SKIP_PADDED_TOKENS: bool = False
     TPU_MOE_HIERARCHICAL_EP: bool = False
     TPU_MOE_ROUTER_TOPK: str = "rowmax"
@@ -525,6 +526,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "TPU_GDN_PREFILL_MODE",
         None,
         ["sequential", "block_doubling_bf16", "block_doubling_fp8"],
+    ),
+    # Override GDN v3 recurrent state storage format. Unset (None) infers "f32"
+    # or "bf16" from mamba_ssm_cache_dtype. Set "fp8" to pack recurrent state
+    # into 1-byte float8_e4m3fn with per-column power-of-two scales (~3.88x
+    # smaller than float32, ~1.94x smaller than bfloat16). Opt-in only: 4-bit
+    # mantissa quantization is lossy and must be gated by model-level evals.
+    # Not supported for KDA, sequential prefill, PCP, or Raiden KV transfer.
+    "TPU_GDN_RECURRENT_STATE_FORMAT": env_with_choices(
+        "TPU_GDN_RECURRENT_STATE_FORMAT",
+        None,
+        ["f32", "bf16", "fp8"],
     ),
     # Register the DeepSeek-V4 tokenizer that honors continue_final_message.
     # Off by default so tokenizer behavior matches stock vLLM; the DSv4

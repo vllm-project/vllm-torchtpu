@@ -658,3 +658,33 @@ def test_deepseek_v32_indexer_backend_and_spec_normalizer_raiden_glm_fallback(
     )["indexer"]
     assert norm_dsv4.state_content_bytes == 132
     assert norm_dsv4.page_size_bytes == 256 * 132
+
+
+def test_hybrid_specs_preserve_packed_fp8_int32_mamba_spec() -> None:
+    # Qwen 3.8 TP=1 packed FP8 state: conv (3, 1, 12288) fp32 = 147,456 B +
+    # packed FP8 SSM (2112, 128) int32 = 1,081,344 B -> 1,228,800 B total.
+    attention_spec = FullAttentionSpec(
+        block_size=1536,
+        num_kv_heads=2,
+        head_size=256,
+        dtype=torch.float8_e4m3fn,
+        page_size_padded=None,
+    )
+    mamba_spec = MambaSpec(
+        block_size=1536,
+        shapes=[(3, 1, 12288), (2112, 128)],
+        dtypes=[torch.float32, torch.int32],
+        page_size_padded=None,
+    )
+    assert mamba_spec.real_page_size_bytes == 147_456 + 1_081_344
+
+    normalized = normalize_kv_cache_specs_for_tpu(
+        {"attn": attention_spec, "mamba": mamba_spec},
+        torch.float8_e4m3fn,
+        enable_unified_kv_layout=True,
+        attention_backend=PallasAttentionBackend,
+    )
+
+    assert tuple(normalized["mamba"].dtypes) == (torch.float32, torch.int32)
+    assert normalized["mamba"].page_size_bytes == normalized["attn"].page_size_bytes
+    assert normalized["mamba"].page_size_bytes >= mamba_spec.real_page_size_bytes

@@ -2255,3 +2255,32 @@ def test_check_and_update_config_warns_for_single_rank_reload_without_caches(
 
     joined = "\n".join(call.args[0] for call in warn.call_args_list)
     assert "TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT" in joined
+
+
+def test_validate_gdn_recurrent_state_format_rejects_non_qwen_and_pcp(monkeypatch):
+    from vllm_torchtpu.platforms.tpu_platform import (
+        _validate_gdn_recurrent_state_format,
+    )
+
+    monkeypatch.setenv("TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", "0")
+    monkeypatch.setenv("TPU_GDN_RECURRENT_STATE_FORMAT", "fp8")
+
+    kimi_cfg = SimpleNamespace(
+        model_config=SimpleNamespace(architecture="KimiK3ForConditionalGeneration"),
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=1),
+    )
+    with pytest.raises(NotImplementedError, match="Qwen GDN architectures"):
+        _validate_gdn_recurrent_state_format(kimi_cfg)
+
+    qwen_pcp_cfg = SimpleNamespace(
+        model_config=SimpleNamespace(architecture="Qwen4ExpForCausalLM"),
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=2),
+    )
+    with pytest.raises(NotImplementedError, match="prefill context parallelism"):
+        _validate_gdn_recurrent_state_format(qwen_pcp_cfg)
+
+    qwen_ok_cfg = SimpleNamespace(
+        model_config=SimpleNamespace(architecture="Qwen4ExpForCausalLM"),
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=1),
+    )
+    _validate_gdn_recurrent_state_format(qwen_ok_cfg)

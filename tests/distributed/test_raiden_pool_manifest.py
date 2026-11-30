@@ -1360,3 +1360,37 @@ def test_kimi_manifest_rejects_a_pool_it_cannot_describe(shape, itemsize, dtype,
     pool = FakeTensor(shape, itemsize, dtype=dtype)
     with pytest.raises(rpm.ManifestError, match=match):
         kimi_pool_manifest(3, pool=pool)
+
+
+def test_gdn_manifest_rejects_packed_fp8_recurrent_state(monkeypatch):
+    monkeypatch.setenv("TPU_GDN_RECURRENT_STATE_FORMAT", "fp8")
+    named = _qwen35_materialization(
+        fa_shape=(256, 256, 1, 4, 256),
+        fa_esz=1,
+        fa_dtype="torch.float8_e4m3fn",
+        conv_shape=(16, 3, 1, 12288),
+        conv_esz=4,
+        ssm_shape=(16, 64, 128, 128),
+        ssm_esz=4,
+    )
+    groups = _qwen35_groups(named, block_size=4096, num_kv_heads=2, head_size=256)
+    with pytest.raises(rpm.ManifestError, match="TPU_GDN_RECURRENT_STATE_FORMAT='fp8'"):
+        rpm.build_qwen35_pool_manifest(
+            named_kv_caches=named,
+            kv_cache_groups=groups,
+            raw_tensors=(),
+            gdn_geometry=PCP8_GEOMETRY,
+        )
+
+    pool, bm_named, bm_groups, bm_geometry, bm_layout = _block_major_fixture()
+    with pytest.raises(rpm.ManifestError, match="TPU_GDN_RECURRENT_STATE_FORMAT='fp8'"):
+        rpm.build_qwen35_pool_manifest(
+            named_kv_caches=bm_named,
+            kv_cache_groups=bm_groups,
+            raw_tensors=(pool,),
+            gdn_geometry=bm_geometry,
+            mamba_group_ordinal_by_layer={
+                name: 0 for name in bm_named if "linear_attn" in name
+            },
+            block_major=bm_layout,
+        )

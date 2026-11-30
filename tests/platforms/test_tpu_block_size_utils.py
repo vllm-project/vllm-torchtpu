@@ -535,3 +535,55 @@ def test_hybrid_gdn_pcp_rejects_non_sharding_shape_calculator(vllm_config):
         update_tpu_block_size_and_slot_config(
             vllm_config, FakeBatchedRPAAttentionBackend
         )
+
+
+def test_fp8_recurrent_state_shrinks_qwen_block_size_and_ssm_bytes(
+    vllm_config, monkeypatch
+):
+    monkeypatch.setenv("TPU_GDN_RECURRENT_STATE_FORMAT", "fp8")
+    _configure_hybrid(vllm_config)
+
+    _update(vllm_config)
+
+    # n_v=16, d_k=d_v=128: packed FP8 SSM = 528 * 128 * 4 = 270,336 B (264 tok)
+    # + conv = 3 * 4096 * 4 = 49,152 B (64 tok pow2) = 328 tok -> 512 (vs 1280 f32).
+    assert vllm_config.cache_config.block_size == 512
+    assert vllm_config.cache_config.mamba_block_size == 512
+    assert vllm_config.cache_config.mamba_page_size_padded == 512 * 1024
+
+    # Qwen 3.8 64-head single-rank geometry: 4,194,304 -> 1,081,344 SSM bytes.
+    vllm_config.model_config.architecture = "Qwen4ExpForCausalLM"
+    vllm_config.model_config.hf_text_config = SimpleNamespace(
+        linear_num_key_heads=16,
+        linear_num_value_heads=64,
+        linear_key_head_dim=128,
+        linear_value_head_dim=128,
+        linear_conv_kernel_dim=4,
+    )
+    with patch(
+        "vllm.model_executor.models.ModelRegistry.resolve_model_cls",
+        return_value=(FakeConfiguredGdnModel, None),
+    ):
+        layout = _hybrid_mamba_state_layout(vllm_config, 1024)
+    assert layout is not None
+    assert layout.ssm_bytes == 1_081_344
+    assert layout.conv_bytes == 3 * 12288 * 4
+
+
+def test_fp8_recurrent_state_rejects_pcp_and_non_qwen_hybrid(vllm_config, monkeypatch):
+    monkeypatch.setenv("TPU_GDN_RECURRENT_STATE_FORMAT", "fp8")
+    _configure_hybrid(vllm_config)
+    vllm_config.parallel_config.prefill_context_parallel_size = 2
+    with pytest.raises(NotImplementedError, match="prefill context parallelism"):
+        _update(vllm_config)
+
+    vllm_config.parallel_config.prefill_context_parallel_size = 1
+    vllm_config.model_config.architecture = "KimiLinearForCausalLM"
+    with (
+        patch(
+            "vllm.model_executor.models.ModelRegistry.resolve_model_cls",
+            return_value=(FakeKimiLinearModel, None),
+        ),
+        pytest.raises(NotImplementedError, match="Qwen GDN architectures"),
+    ):
+        _hybrid_mamba_state_layout(vllm_config, 2560)

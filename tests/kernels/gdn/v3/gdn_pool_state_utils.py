@@ -38,6 +38,8 @@ import math
 import jax
 import jax.numpy as jnp
 
+from vllm_torchtpu.kernels.gdn.v3 import recurrent_state as recurrent_state_lib
+
 # One granule is a row of 128 uint32 lanes, the unit the kernel moves state in.
 GRANULE = 512
 WORDS_PER_GRANULE = GRANULE // 4
@@ -110,21 +112,46 @@ def unpack_bf16_rows(words):
     return rows.reshape(*words.shape[:-2], words.shape[-2] * 2, words.shape[-1])
 
 
-def recurrent_granules(recurrent_shape, recurrent_dtype=jnp.float32) -> int:
+def recurrent_granules(
+    recurrent_shape,
+    recurrent_dtype=jnp.float32,
+    *,
+    recurrent_state_format: str | None = None,
+) -> int:
     """Granules taken by one recurrent state, i.e. where the conv state starts."""
+    if recurrent_state_format == "fp8":
+        num_v_heads, d_k, d_v = recurrent_shape
+        return recurrent_state_lib.slot_granules(
+            recurrent_state_lib.RecurrentStateFormat.FP8,
+            num_v_heads,
+            d_k,
+            d_v,
+            WORDS_PER_GRANULE,
+        )
     nbytes = math.prod(recurrent_shape) * jnp.dtype(recurrent_dtype).itemsize
     assert nbytes % GRANULE == 0, (recurrent_shape, recurrent_dtype)
     return nbytes // GRANULE
 
 
-def _recurrent_words(recurrent, recurrent_dtype):
+def _recurrent_words(recurrent, recurrent_dtype, recurrent_state_format=None):
+    if recurrent_state_format == "fp8":
+        return recurrent_state_lib.pack_state(recurrent, "fp8")
     if jnp.dtype(recurrent_dtype) == jnp.bfloat16:
         return pack_bf16_rows(recurrent)
     assert jnp.dtype(recurrent_dtype) == jnp.float32, recurrent_dtype
     return jnp.asarray(recurrent, jnp.float32).view(jnp.uint32)
 
 
-def write_states(pool, ssm, conv, idx, *, split, recurrent_dtype=jnp.float32):
+def write_states(
+    pool,
+    ssm,
+    conv,
+    idx,
+    *,
+    split,
+    recurrent_dtype=jnp.float32,
+    recurrent_state_format: str | None = None,
+):
     """Place recurrent and conv states of the states named by `idx`.
 
     `ssm` is `[len(idx), num_v_heads, d_k, d_v]` and `conv` is
@@ -134,11 +161,20 @@ def write_states(pool, ssm, conv, idx, *, split, recurrent_dtype=jnp.float32):
 
     def build(pool, ssm, conv, idx):
         words = state_words(pool, split)
-        words = put_words(words, idx, 0, _recurrent_words(ssm, recurrent_dtype))
         words = put_words(
             words,
             idx,
-            recurrent_granules(ssm.shape[1:], recurrent_dtype),
+            0,
+            _recurrent_words(ssm, recurrent_dtype, recurrent_state_format),
+        )
+        words = put_words(
+            words,
+            idx,
+            recurrent_granules(
+                ssm.shape[1:],
+                recurrent_dtype,
+                recurrent_state_format=recurrent_state_format,
+            ),
             jnp.asarray(conv, jnp.float32),
         )
         return words_to_pool(words, pool)
@@ -147,7 +183,14 @@ def write_states(pool, ssm, conv, idx, *, split, recurrent_dtype=jnp.float32):
 
 
 def read_states(
-    pool, idx, *, split, recurrent_shape, conv_shape, recurrent_dtype=jnp.float32
+    pool,
+    idx,
+    *,
+    split,
+    recurrent_shape,
+    conv_shape,
+    recurrent_dtype=jnp.float32,
+    recurrent_state_format: str | None = None,
 ):
     """Read back `(ssm, conv)` of the states named by `idx`.
 
@@ -157,7 +200,16 @@ def read_states(
 
     def take(pool, idx):
         words = state_words(pool, split)
-        if jnp.dtype(recurrent_dtype) == jnp.bfloat16:
+        if recurrent_state_format == "fp8":
+            num_v_heads, d_k, d_v = recurrent_shape
+            packed_rows = recurrent_state_lib.packed_rows(
+                recurrent_state_lib.RecurrentStateFormat.FP8, num_v_heads, d_k
+            )
+            packed = take_words(words, idx, 0, (packed_rows, d_v), jnp.uint32)
+            ssm = recurrent_state_lib.unpack_state(
+                packed, "fp8", n_v=num_v_heads, d_k=d_k
+            )
+        elif jnp.dtype(recurrent_dtype) == jnp.bfloat16:
             num_v_heads, d_k, d_v = recurrent_shape
             packed = take_words(words, idx, 0, (num_v_heads, d_k // 2, d_v), jnp.uint32)
             ssm = unpack_bf16_rows(packed)
@@ -166,7 +218,11 @@ def read_states(
         conv = take_words(
             words,
             idx,
-            recurrent_granules(recurrent_shape, recurrent_dtype),
+            recurrent_granules(
+                recurrent_shape,
+                recurrent_dtype,
+                recurrent_state_format=recurrent_state_format,
+            ),
             conv_shape,
             jnp.float32,
         )

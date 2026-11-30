@@ -287,3 +287,119 @@ def test_gdn_prefill_mode_env_rejects_unknown_value(monkeypatch):
     monkeypatch.setenv("TPU_GDN_PREFILL_MODE", "not_a_mode")
     with pytest.raises(ValueError, match="TPU_GDN_PREFILL_MODE"):
         _ = gdn_attention.tpu_envs.TPU_GDN_PREFILL_MODE
+
+
+@pytest.mark.parametrize(
+    "env_value, expected_fmt, expected_dtype",
+    [
+        (None, None, jnp.dtype(jnp.float32)),
+        ("f32", "f32", jnp.dtype(jnp.float32)),
+        ("bf16", "bf16", jnp.dtype(jnp.bfloat16)),
+        ("fp8", "fp8", jnp.dtype(jnp.uint32)),
+    ],
+)
+def test_pooled_local_forwards_recurrent_state_format_env(
+    monkeypatch, env_value, expected_fmt, expected_dtype
+):
+    if env_value is None:
+        monkeypatch.delenv("TPU_GDN_RECURRENT_STATE_FORMAT", raising=False)
+    else:
+        monkeypatch.setenv("TPU_GDN_RECURRENT_STATE_FORMAT", env_value)
+
+    seen = {}
+
+    def fake_kernel(*args, **kwargs):
+        seen["recurrent_state_format"] = kwargs["recurrent_state_format"]
+        seen["recurrent_dtype"] = kwargs["recurrent_dtype"]
+        return args[3], jnp.zeros((NUM_TOKENS, 4), jnp.bfloat16)
+
+    monkeypatch.setattr(gdn_attention.gdn_v3_wrapper, "fused_conv1d_gdn", fake_kernel)
+    inputs = _pooled_inputs()
+    gdn_attention.run_jax_gdn_attention_pooled_local(
+        inputs["j_mixed_qkv"],
+        inputs["j_b"],
+        inputs["j_a"],
+        inputs["recurrent_state"],
+        inputs["j_conv_weight"],
+        None,
+        inputs["j_A_log"],
+        inputs["j_dt_bias"],
+        inputs["query_start_loc"],
+        inputs["state_indices"],
+        inputs["distribution"],
+        inputs["seq_lens"],
+        None,
+        None,
+        None,
+        None,
+        n_kq=2,
+        n_v=2,
+        d_k=4,
+        d_v=4,
+        kernel_size=4,
+        pool_block_tokens=4,
+    )
+    assert seen["recurrent_state_format"] == expected_fmt
+    assert seen["recurrent_dtype"] == expected_dtype
+
+
+def test_gdn_recurrent_state_format_env_rejects_unknown_value(monkeypatch):
+    monkeypatch.setenv("TPU_GDN_RECURRENT_STATE_FORMAT", "int4")
+    with pytest.raises(ValueError, match="TPU_GDN_RECURRENT_STATE_FORMAT"):
+        _ = gdn_attention.tpu_envs.TPU_GDN_RECURRENT_STATE_FORMAT
+
+
+def test_run_jax_gdn_attention_fp8_rejects_tp_gt_1_and_pcp(monkeypatch):
+    monkeypatch.setattr(gdn_attention, "get_mesh_shape_product", lambda _m, _a: 2)
+    with pytest.raises(NotImplementedError, match="tp_size == 1"):
+        gdn_attention.run_jax_gdn_attention(
+            jnp.zeros((NUM_TOKENS, 16), jnp.bfloat16),
+            jnp.zeros((NUM_TOKENS, 2), jnp.bfloat16),
+            jnp.zeros((NUM_TOKENS, 2), jnp.bfloat16),
+            jnp.zeros((6, 3, 16), jnp.float32),
+            jnp.zeros((6, 10, 4), jnp.int32),
+            jnp.zeros((16, 1, 4), jnp.bfloat16),
+            None,
+            jnp.zeros((2,), jnp.float32),
+            jnp.zeros((2,), jnp.float32),
+            jnp.array([1, 2, 3, 0], jnp.int32),
+            jnp.array([0, 1, 2, 8, 8], jnp.int32),
+            jnp.array([2, 2, 3], jnp.int32),
+            jnp.array([10, 20, 8191, 0], jnp.int32),
+            n_kq=2,
+            n_v=2,
+            d_k=4,
+            d_v=4,
+            kernel_size=4,
+            mesh=_model_mesh(),
+            recurrent_state_format="fp8",
+        )
+
+    monkeypatch.setenv("TPU_GDN_RECURRENT_STATE_FORMAT", "fp8")
+    pcp_mesh = Mesh(np.asarray(jax.devices()[:1]).reshape(1, 1), ("pcp", "tp"))
+    with pytest.raises(NotImplementedError, match="TPU_GDN_RECURRENT_STATE_FORMAT"):
+        gdn_attention.run_jax_gdn_attention_pooled_pcp_prefill_projection(
+            jnp.zeros((NUM_TOKENS, 8), jnp.bfloat16),
+            jnp.zeros((32, 8), jnp.bfloat16),
+            None,
+            jnp.zeros((NUM_TOKENS, 2), jnp.bfloat16),
+            jnp.zeros((NUM_TOKENS, 2), jnp.bfloat16),
+            jnp.zeros((6, 4, 2, 8), jnp.bfloat16),
+            jnp.zeros((24, 1, 4), jnp.bfloat16),
+            None,
+            jnp.zeros((2,), jnp.float32),
+            jnp.zeros((2,), jnp.float32),
+            jnp.array([1, 2, 3, 0], jnp.int32),
+            jnp.array([0, 1, 2, 8, 8], jnp.int32),
+            jnp.array([0, 0, 3], jnp.int32),
+            jnp.array([10, 20, 8191, 0], jnp.int32),
+            n_kq=2,
+            n_v=2,
+            d_k=4,
+            d_v=4,
+            kernel_size=4,
+            pool_block_tokens=4,
+            pcp_size=1,
+            interleave_size=4,
+            mesh=pcp_mesh,
+        )
