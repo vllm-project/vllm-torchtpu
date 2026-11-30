@@ -85,10 +85,24 @@ def _skips_topk(hf_config: Any, layer: int) -> bool:
     return max(layer - offset + 1, 0) % freq != 0
 
 
+def _dcp_small_bucket_variants_on(vllm_config: Any) -> bool:
+    """Whether DCP small-bucket variants that break such a stage's warmup run."""
+    from vllm_torchtpu import envs
+
+    dcp = getattr(vllm_config.parallel_config, "decode_context_parallel_size", 1) or 1
+    return dcp > 1 and bool(
+        envs.TPU_DCP_MLA_SEND_LAYOUT
+        or envs.TPU_MLA_FUSED_SMALL_A2A
+        or envs.TPU_INDEXER_QB_OVERLAP
+    )
+
+
 def _stage_starting_on_shared_topk(vllm_config: Any) -> str | None:
     """Describe the first stage starting on a top-k-reusing layer, or None."""
     from vllm.distributed.utils import get_pp_indices
 
+    if not _dcp_small_bucket_variants_on(vllm_config):
+        return None
     hf_config = vllm_config.model_config.hf_text_config
     if not hasattr(hf_config, "index_topk"):
         return None
@@ -241,11 +255,12 @@ def validate_pipeline_parallel_config(vllm_config: Any) -> None:
             "gives every stage a full-attention layer."
         )
     elif stage := _stage_starting_on_shared_topk(vllm_config):
-        # The DCP sparse-MLA kernels do not compile on such a stage.
+        # DCP small-bucket variants fail to compile on such a stage.
         unsupported = f"a stage starting on a layer that reuses the top-k ({stage})"
         remedy = (
             " Choose a VLLM_PP_LAYER_PARTITION that starts every stage on a layer"
-            " with its own indexer."
+            " with its own indexer, or set TPU_DCP_MLA_SEND_LAYOUT=0,"
+            " TPU_MLA_FUSED_SMALL_A2A=0 and TPU_INDEXER_QB_OVERLAP=0."
         )
     elif _legacy_ray_executor():
         # The pipeline's hand-off pushes go through the executor hook that
