@@ -160,6 +160,13 @@ class RepetitionPenaltyTracker:
         self._prune(penalized)
         return True
 
+    def has_placeholder_in_prev_async_step(
+        self, input_batch: InputBatch, in_flight_req_ids: Collection[str]
+    ) -> bool:
+        """Whether a request with a penalty has a placeholder from the previous
+        async step. ``in_flight_req_ids`` are the requests that step sampled."""
+        return not input_batch.repetition_penalties_reqs.isdisjoint(in_flight_req_ids)
+
     def apply(
         self,
         logits: torch.Tensor,

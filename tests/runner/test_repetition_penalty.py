@@ -207,6 +207,13 @@ class TestTracker:
         assert not tracker.begin_step(_batch({"b": (1.0, [])}, ["b"]))
         assert tracker._seen == {}
 
+    def test_has_placeholder_in_prev_async_step_counts_penalized_requests_only(self):
+        tracker = _tracker(vocab_size=8)
+        batch = _batch({"a": (1.5, []), "b": (1.0, [])}, ["a", "b"])
+        assert tracker.has_placeholder_in_prev_async_step(batch, {"a": 0})
+        assert not tracker.has_placeholder_in_prev_async_step(batch, {"b": 1})
+        assert not tracker.has_placeholder_in_prev_async_step(batch, {})
+
 
 @pytest.mark.usefixtures("eager")
 class TestScalingMath:
