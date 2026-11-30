@@ -59,15 +59,12 @@ HIST = C.CONV_K - 1 + VERIFY  # conv history rows: committed, then the log
 _LANES = 128
 
 
-def _conv_kernel(gi_ref, n_ref, xq_ref, xk_ref, xv_ref, cq_ref, ck_ref, cv_ref, *rest):
-    """One sequence: causal conv + silu of the log windows (history rows) and of the
-    verify windows (committed rows n_acc .. n_acc + 2, then the new rows), l2norm of q
-    and k per head, the new history [committed; new] in place; decay and beta of the
-    log and new tokens (dead log tokens: 0) and the new b | a rows in place."""
-    del gi_ref  # read by the layer BlockSpecs
-    al_ref, dt_ref, ban_ref, h_ref, ba_ref = rest[:5]
-    q_ref, k_ref, v_ref, g_ref, b_ref, ho_ref, bao_ref, scr = rest[5:]
-    n = n_ref[pl.program_id(0)]
+def _conv_gates(n, xs_refs, cw_refs, al_ref, dt_ref, ban_ref, h_ref, ba_ref, outs, scr):
+    """Causal conv + silu of the log windows (history rows) and of the verify windows
+    (committed rows n .. n + 2, then the new rows) into outs = (q [VERIFY, KEY_DIM], k
+    [N, KEY_DIM], v [N, VAL_DIM], new history, new b | a), q and k l2-normed per head.
+    Returns decay and beta [N, HV] (dead log tokens: 0)."""
+    q_ref, k_ref, v_ref, ho_ref, bao_ref = outs
     nk = C.CONV_K
     off = 8  # verify rows start on a sublane tile
     scr[pl.ds(0, HIST), :] = h_ref[...].astype(F32)
@@ -76,7 +73,7 @@ def _conv_kernel(gi_ref, n_ref, xq_ref, xk_ref, xv_ref, cq_ref, ck_ref, cv_ref, 
         c3 = jnp.where(n == i, scr[pl.ds(i, nk - 1), :], c3)
     scr[pl.ds(off, nk - 1), :] = c3
     col = 0
-    for x_ref in (xq_ref, xk_ref, xv_ref):
+    for x_ref in xs_refs:
         d = x_ref.shape[-1]
         scr[pl.ds(off + nk - 1, VERIFY), pl.ds(col, d)] = x_ref[...].astype(F32)
         col += d
@@ -96,6 +93,7 @@ def _conv_kernel(gi_ref, n_ref, xq_ref, xk_ref, xv_ref, cq_ref, ck_ref, cv_ref, 
         return yf.reshape(VERIFY, d).astype(BF16)
 
     kd = C.KEY_DIM
+    cq_ref, ck_ref, cv_ref = cw_refs
     q_ref[...] = conv(cq_ref, 0, off, True)
     for o_ref, cw_ref, col, l2 in (
         (k_ref, ck_ref, kd, True),
@@ -110,11 +108,107 @@ def _conv_kernel(gi_ref, n_ref, xq_ref, xk_ref, xv_ref, cq_ref, ck_ref, cv_ref, 
     live = (live < n) | (live >= VERIFY)
     a_ = ba[:, C.HV :] + dt_ref[...].astype(F32)
     g = -jnp.exp(al_ref[...]) * jax.nn.softplus(a_)
-    g_ref[...] = jnp.where(live, g, 0.0)
-    b_ref[...] = jnp.where(live, jax.nn.sigmoid(ba[:, : C.HV]), 0.0)
+    return jnp.where(live, g, 0.0), jnp.where(live, jax.nn.sigmoid(ba[:, : C.HV]), 0.0)
 
 
-def conv_prep(
+def _rows(x: jax.Array, s: int) -> jax.Array:
+    """Row s of x broadcast over its rows."""
+    return jnp.broadcast_to(x[s : s + 1], x.shape)
+
+
+def _lane(x: jax.Array, h: int, width: int) -> jax.Array:
+    """Lane h of x broadcast over width lanes."""
+    return jnp.broadcast_to(x[:, h : h + 1], (x.shape[0], width))
+
+
+def _mm_cols(a: list[jax.Array], b: list[jax.Array]) -> list[jax.Array]:
+    """A @ B for per-head N x N matrices held as columns [N rows, HV lanes]."""
+    return [sum(a[s] * _rows(b[r], s) for s in range(N)) for r in range(N)]
+
+
+def _wy_body(q_ref, k_ref, v_ref, gg, bb, xs_ref, yv_ref, kw_ref, e3_ref) -> None:
+    """wy_coefs for one sequence, heads on lanes: matrices as N columns [N, HV] (row t,
+    lane h), the Gram by MXU per k head, X and YV by lane-broadcast coefficients."""
+    hv, dk = C.HV, C.DK
+    t = jax.lax.broadcasted_iota(jnp.int32, (N, hv), 0)
+    grp = jax.lax.broadcasted_iota(jnp.int32, (N + VERIFY, hv), 1) // REP
+    gcol = [jnp.zeros((N + VERIFY, hv), F32) for _ in range(N)]  # [k rows; q rows]
+    for g in range(C.HK):
+        cols = pl.ds(g * dk, dk)
+        kg = k_ref[:, cols]
+        kqg = jnp.concatenate([kg, q_ref[:, cols]], 0)
+        gram = jax.lax.dot_general(kqg, kg, _NT, preferred_element_type=F32)
+        for s in range(N):
+            gcol[s] = jnp.where(grp == g, _lane(gram, s, hv), gcol[s])
+        kl = k_ref[pl.ds(0, VERIFY), cols]
+        kw_ref[g] = jnp.concatenate([kl, kl, kl], 0)
+    cum = sum(jnp.where(t >= s, _rows(gg, s), 0.0) for s in range(N))
+    e = jnp.exp(cum)
+    dec = [jnp.exp(cum - _rows(cum, s)) for s in range(N)]
+    a = [jnp.where(t > s, gcol[s][:N] * dec[s] * bb, 0.0) for s in range(N)]
+    eye = [(t == s).astype(F32) for s in range(N)]
+    a2 = _mm_cols(a, a)
+    p = _mm_cols([i - x for i, x in zip(eye, a)], [i + x for i, x in zip(eye, a2)])
+    tinv = _mm_cols(p, [i + x for i, x in zip(eye, _mm_cols(a2, a2))])
+    m1 = [tinv[s] * _rows(bb, s) for s in range(N)]
+    gm = [-m1[s] * _rows(e, s) for s in range(N)]
+    w = jnp.exp(_rows(cum, VERIFY - 1) - cum)[:VERIFY]
+    tq = t[:VERIFY] + VERIFY
+    qm = [
+        jnp.where(s <= tq, gcol[s][N:] * dec[s][VERIFY:] * dk**-0.5, 0.0)
+        for s in range(N)
+    ]
+
+    def coef(m: list[jax.Array]) -> list[jax.Array]:
+        return [
+            jnp.concatenate(
+                [w * m[s][:VERIFY], sum(qm[u] * m[s][u : u + 1] for u in range(N))], 0
+            )
+            for s in range(N)
+        ]
+
+    cr, cv = coef(gm), coef(m1)
+    dq = jnp.concatenate([jnp.zeros((VERIFY, hv), F32), e[VERIFY:] * dk**-0.5], 0)
+    e3_ref[...] = e[VERIFY - 1 : VERIFY]
+    for h in range(hv):
+        g = h // REP
+        kg = k_ref[:, pl.ds(g * dk, dk)].astype(F32)
+        qg = jnp.concatenate(
+            [jnp.zeros((VERIFY, dk), F32), q_ref[:, pl.ds(g * dk, dk)].astype(F32)], 0
+        )
+        vh = v_ref[:, pl.ds(h * C.DV, C.DV)].astype(F32)
+        x = _lane(dq, h, dk) * qg
+        yv = jnp.zeros((N, C.DV), F32)
+        for s in range(N):
+            x = x + _lane(cr[s], h, dk) * _rows(kg, s)
+            yv = yv + _lane(cv[s], h, C.DV) * _rows(vh, s)
+        xs_ref[h] = _x_cat(x)
+        yv_ref[h] = yv
+
+
+def _prep_kernel(gi_ref, n_ref, *refs):
+    """One sequence: _conv_gates, then wy_coefs in VMEM."""
+    del gi_ref  # read by the layer BlockSpecs
+    xs_refs, cw_refs = refs[0:3], refs[3:6]
+    al_ref, dt_ref, ban_ref, h_ref, ba_ref = refs[6:11]
+    xs_ref, yv_ref, kw_ref, e3_ref, ho_ref, bao_ref = refs[11:17]
+    scr, q_scr, k_scr, v_scr = refs[17:]
+    gg, bb = _conv_gates(
+        n_ref[pl.program_id(0)],
+        xs_refs,
+        cw_refs,
+        al_ref,
+        dt_ref,
+        ban_ref,
+        h_ref,
+        ba_ref,
+        (q_scr, k_scr, v_scr, ho_ref, bao_ref),
+        scr,
+    )
+    _wy_body(q_scr, k_scr, v_scr, gg, bb, xs_ref, yv_ref, kw_ref, e3_ref)
+
+
+def prep(
     xq: jax.Array,
     xk: jax.Array,
     xv: jax.Array,
@@ -125,17 +219,17 @@ def conv_prep(
     ba: jax.Array,
     n_acc: jax.Array,
 ) -> tuple[jax.Array, ...]:
-    """xq, xk [Bl * VERIFY, KEY_DIM], xv [Bl * VERIFY, VAL_DIM], ba_new [Bl * VERIFY, 2
-    HV] projections; w: layer-stacked conv_q, conv_k, conv_v [L, CONV_K, D], A_log [L,
-    1, HV] f32 and dt_bias [L, 1, HV]; conv [L, Bl, HIST, CONV_DIM] histories and ba
-    [L, Bl, VERIFY, 2 HV] logged b | a, layer gi replaced in place by the committed
-    rows + new rows and by ba_new. Returns (conv, ba, verify q [Bl, VERIFY, KEY_DIM],
-    log + verify k [Bl, N, KEY_DIM], log + verify v [Bl, N, VAL_DIM], decay g and beta
-    [Bl, N, HV] f32), q and k l2-normed per head."""
+    """Conv, gates and WY coefficients of one GDN layer in one kernel. xq, xk [Bl *
+    VERIFY, KEY_DIM], xv [Bl * VERIFY, VAL_DIM], ba_new [Bl * VERIFY, 2 HV]
+    projections; w: layer-stacked conv_q, conv_k, conv_v [L, CONV_K, D], A_log [L, 1,
+    HV] f32 and dt_bias [L, 1, HV]; conv [L, Bl, HIST, CONV_DIM] histories and ba [L,
+    Bl, VERIFY, 2 HV] logged b | a, layer gi replaced in place by the committed rows +
+    new rows and by ba_new. Returns (conv, ba, xs, yv, kw, e3) with xs, yv, kw, e3 as
+    wy_coefs returns them."""
     bl = n_acc.shape[0]
 
     def per_seq(*shape: int) -> pl.BlockSpec:
-        return pl.BlockSpec((None,) + shape, lambda b, gi, n: (b, 0, 0))
+        return pl.BlockSpec((None,) + shape, lambda b, gi, n: (b,) + (0,) * len(shape))
 
     def layer(*shape: int) -> pl.BlockSpec:
         return pl.BlockSpec((None,) + shape, lambda b, gi, n: (gi[0], 0, 0))
@@ -145,7 +239,7 @@ def conv_prep(
             (None, None) + a.shape[2:], lambda b, gi, n: (gi[0], b, 0, 0)
         )
 
-    kd, vd, hv = C.KEY_DIM, C.VAL_DIM, C.HV
+    kd, vd, hv, dk = C.KEY_DIM, C.VAL_DIM, C.HV, C.DK
     xs = [x.reshape(bl, VERIFY, -1) for x in (xq, xk, xv, ba_new)]
     in_specs = [per_seq(VERIFY, kd), per_seq(VERIFY, kd), per_seq(VERIFY, vd)]
     in_specs += [layer(C.CONV_K, kd), layer(C.CONV_K, kd), layer(C.CONV_K, vd)]
@@ -156,26 +250,34 @@ def conv_prep(
         stack(conv),
         stack(ba),
     ]
-    out_specs = [per_seq(VERIFY, kd), per_seq(N, kd), per_seq(N, vd)]
-    out_specs += [per_seq(N, hv), per_seq(N, hv), stack(conv), stack(ba)]
-    f32 = functools.partial(jax.ShapeDtypeStruct, dtype=F32)
-    b16 = functools.partial(jax.ShapeDtypeStruct, dtype=BF16)
-    out_shape = [b16((bl, VERIFY, kd)), b16((bl, N, kd)), b16((bl, N, vd))]
-    out_shape += [f32((bl, N, hv)), f32((bl, N, hv))]
+    out_shape = [
+        jax.ShapeDtypeStruct((bl, hv, 2 * N, 2 * dk), BF16),
+        jax.ShapeDtypeStruct((bl, hv, N, C.DV), F32),
+        jax.ShapeDtypeStruct((bl, C.HK, 3 * VERIFY, dk), BF16),
+        jax.ShapeDtypeStruct((bl, 1, hv), F32),
+    ]
+    out_specs = [per_seq(*o.shape[1:]) for o in out_shape] + [stack(conv), stack(ba)]
     out_shape += [jax.ShapeDtypeStruct(a.shape, a.dtype) for a in (conv, ba)]
-    q, k, v, g, beta, conv, ba = pl.pallas_call(
-        _conv_kernel,
+    xs_, yv, kw, e3, conv, ba = pl.pallas_call(
+        _prep_kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=2,
             grid=(bl,),
             in_specs=in_specs,
             out_specs=out_specs,
-            scratch_shapes=[pltpu.VMEM((16, C.CONV_DIM), F32)],
+            scratch_shapes=[
+                pltpu.VMEM((16, C.CONV_DIM), F32),
+                pltpu.VMEM((VERIFY, kd), BF16),
+                pltpu.VMEM((N, kd), BF16),
+                pltpu.VMEM((N, vd), BF16),
+            ],
         ),
         out_shape=out_shape,
-        input_output_aliases={11: 5, 12: 6},
-        compiler_params=pltpu.CompilerParams(dimension_semantics=("arbitrary",)),
-        name="gdn_decode_conv",
+        input_output_aliases={11: 4, 12: 5},
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=("arbitrary",), vmem_limit_bytes=48 * 2**20
+        ),
+        name="gdn_decode_prep",
     )(
         jnp.asarray(gi, jnp.int32).reshape(1),
         n_acc.astype(jnp.int32),
@@ -189,7 +291,7 @@ def conv_prep(
         conv,
         ba,
     )
-    return conv, ba, q, k, v, g, beta
+    return conv, ba, xs_, yv, kw, e3.reshape(bl, hv)
 
 
 def _x_cat(x: jax.Array) -> jax.Array:
@@ -231,12 +333,18 @@ def wy_coefs(
     qm = jnp.where(ti[VERIFY:, None] >= ti[None, :], qm, 0.0)  # [Bl, HV, VERIFY, N]
     cr = jnp.concatenate([w * gm[..., :VERIFY, :], _mm8(qm, gm)], 2)  # [Bl, HV, N, N]
     cv = jnp.concatenate([w * m1[..., :VERIFY, :], _mm8(qm, m1)], 2)
-    cr5 = cr.reshape(bl, C.HK, REP, N, N)
-    x = jnp.einsum("bgrts,bsgk->bgrtk", cr5, kk.astype(F32), precision=_HI)
-    x = x.reshape(bl, C.HV, N, C.DK)
-    dq = (e[..., VERIFY:] * C.DK**-0.5)[..., None]
-    qv = heads(jnp.moveaxis(q, 1, 2)).astype(F32)  # [Bl, HV, VERIFY, DK]
-    x = x.at[:, :, VERIFY:].add(dq * qv)
+    # q as VERIFY more contraction columns: X = [Cr | diag(dq)] @ [kk; q] in one dot
+    dq = jnp.eye(VERIFY, dtype=F32) * (e[..., VERIFY:, None] * C.DK**-0.5)
+    crq = jnp.concatenate(
+        [cr, jnp.pad(dq, ((0, 0), (0, 0), (VERIFY, 0), (0, 0)))], -1
+    )  # [Bl, HV, N, N + VERIFY]
+    kq = jnp.concatenate([kk, q], 1).astype(F32)  # [Bl, N + VERIFY, HK, DK]
+    x = jnp.einsum(
+        "bgrts,bsgk->bgrtk",
+        crq.reshape(bl, C.HK, REP, N, N + VERIFY),
+        kq,
+        precision=_HI,
+    ).reshape(bl, C.HV, N, C.DK)
     yv = jnp.einsum("bhts,bshv->bhtv", cv, vv.astype(F32), precision=_HI)
     kl = jnp.moveaxis(kk[:, :VERIFY], 1, 2)
     return (
@@ -247,11 +355,17 @@ def wy_coefs(
     )
 
 
-def _state_heads(e3_ref, xs_ref, yv_ref, kw_ref, s_ref, so_ref) -> list[jax.Array]:
-    """One sequence: Y = X S^T + YV, S' = e S + W^T K. S streams through the MXU as
-    the [S_hi | S_lo] LHS against a 2N-column X (a 128 x 128 stationary S costs 16
-    weight pushes per pass). Returns each head's verify rows o of Y."""
+NC = 4  # state DMA chunks per sequence: one DMA each way is too few for HBM rate
+_SLOTS = 3
+
+
+def _state_heads(e3_ref, xs_ref, yv_ref, kw_ref, s_ref, done) -> list[jax.Array]:
+    """One sequence: Y = X S^T + YV, S' = e S + W^T K written over S in s_ref; done(c)
+    after chunk c's heads. S streams through the MXU as the [S_hi | S_lo] LHS against
+    a 2N-column X (a 128 x 128 stationary S costs 16 weight pushes per pass). Returns
+    each head's verify rows o of Y."""
     b = pl.program_id(0)
+    hv = s_ref.shape[0]
 
     def chunk(h: int) -> jax.Array:
         s = s_ref[h]
@@ -266,31 +380,97 @@ def _state_heads(e3_ref, xs_ref, yv_ref, kw_ref, s_ref, so_ref) -> list[jax.Arra
     # All heads' S passes first: the MXU runs them back to back instead of waiting out
     # each head's result latency before its update matmul (smaller groups measured
     # slower despite the spills).
-    ys = [chunk(h) for h in range(s_ref.shape[0])]
+    ys = [chunk(h) for h in range(hv)]
     for h, y in enumerate(ys):
         u = _split3(y[:VERIFY], 0)
         upd = jax.lax.dot_general(u, kw_ref[h // REP], _TN, preferred_element_type=F32)
-        so_ref[h] = e3_ref[b, h] * s_ref[h] + upd
+        s_ref[h] = e3_ref[b, h] * s_ref[h] + upd
+        if (h + 1) % (hv // NC) == 0:
+            done((h + 1) // (hv // NC) - 1)
     return [y[VERIFY:] for y in ys]
 
 
-def _state_kernel(gi_ref, e3_ref, xs_ref, yv_ref, kw_ref, s_ref, o_ref, so_ref):
-    del gi_ref  # read by the state BlockSpecs
-    for h, o in enumerate(_state_heads(e3_ref, xs_ref, yv_ref, kw_ref, s_ref, so_ref)):
-        o_ref[h] = o
+def _state_dma(gi_ref, s_hbm, so_hbm, sbuf, sems, body) -> None:
+    """Sequence b's state through VMEM slot b % 3 in NC chunked DMAs each way: reads
+    of b + 1 and writes of b - 1 run under b's compute."""
+    b, nb = pl.program_id(0), pl.num_programs(0)
+    hc = sbuf.shape[1] // NC
+    li = gi_ref[0]
+
+    def copy(bb, c: int, out: bool) -> pltpu.AsyncCopyDescriptor:
+        sl = bb % _SLOTS
+        vm, hbm = sbuf.at[sl, pl.ds(c * hc, hc)], (so_hbm if out else s_hbm)
+        hbm = hbm.at[li, bb, pl.ds(c * hc, hc)]
+        src, dst = (vm, hbm) if out else (hbm, vm)
+        return pltpu.make_async_copy(src, dst, sems.at[int(out), sl, c])
+
+    def each(bb, out: bool, start: bool) -> None:
+        for c in range(NC):
+            cp = copy(bb, c, out)
+            cp.start() if start else cp.wait()
+
+    @pl.when(b == 0)
+    def _():
+        each(0, False, True)
+
+    @pl.when(b >= 2)
+    def _():
+        each(b - 2, True, False)  # frees slot (b + 1) % 3
+
+    @pl.when(b + 1 < nb)
+    def _():
+        each(b + 1, False, True)
+
+    each(b, False, False)
+    body(sbuf.at[b % _SLOTS], lambda c: copy(b, c, True).start())
+
+    @pl.when(b == nb - 1)
+    def _():
+        each(b, True, False)
+
+        @pl.when(b >= 1)
+        def _():
+            each(b - 1, True, False)
+
+
+def _state_kernel(
+    gi_ref, e3_ref, xs_ref, yv_ref, kw_ref, s_hbm, o_ref, so_hbm, sbuf, sems
+):
+    def body(s_ref, done):
+        for h, o in enumerate(
+            _state_heads(e3_ref, xs_ref, yv_ref, kw_ref, s_ref, done)
+        ):
+            o_ref[h] = o
+
+    _state_dma(gi_ref, s_hbm, so_hbm, sbuf, sems, body)
 
 
 def _state_gated_kernel(
-    gi_ref, e3_ref, xs_ref, yv_ref, kw_ref, s_ref, z_ref, nw_ref, o_ref, so_ref
+    gi_ref,
+    e3_ref,
+    xs_ref,
+    yv_ref,
+    kw_ref,
+    s_hbm,
+    z_ref,
+    nw_ref,
+    o_ref,
+    so_hbm,
+    sbuf,
+    sems,
 ):
     """_state_kernel with y = rmsnorm(o) * norm * sigmoid(z) as the output."""
-    del gi_ref
-    for h, o in enumerate(_state_heads(e3_ref, xs_ref, yv_ref, kw_ref, s_ref, so_ref)):
-        o = o.astype(BF16).astype(F32)
-        o = o * jax.lax.rsqrt(jnp.mean(o * o, -1, keepdims=True) + C.EPS)
-        cols = pl.ds(h * C.DV, C.DV)
-        zg = jax.nn.sigmoid(z_ref[:, cols].astype(F32))
-        o_ref[:, cols] = (o * nw_ref[...].astype(F32) * zg).astype(o_ref.dtype)
+
+    def body(s_ref, done):
+        os_ = _state_heads(e3_ref, xs_ref, yv_ref, kw_ref, s_ref, done)
+        for h, o in enumerate(os_):
+            o = o.astype(BF16).astype(F32)
+            o = o * jax.lax.rsqrt(jnp.mean(o * o, -1, keepdims=True) + C.EPS)
+            cols = pl.ds(h * C.DV, C.DV)
+            zg = jax.nn.sigmoid(z_ref[:, cols].astype(F32))
+            o_ref[:, cols] = (o * nw_ref[...].astype(F32) * zg).astype(o_ref.dtype)
+
+    _state_dma(gi_ref, s_hbm, so_hbm, sbuf, sems, body)
 
 
 def state_update(
@@ -303,10 +483,13 @@ def state_update(
     gate: tuple[jax.Array, jax.Array] | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     """ssm [L, Bl, HV, DV, DK] f32, layer gi updated in place (aliased). gate: (z [Bl,
-    VERIFY, VAL_DIM], norm [1, DV]) for the gated output y [Bl, VERIFY, VAL_DIM] bf16;
-    None: raw verify outputs o [Bl, HV, VERIFY, DV] f32. Returns (ssm, y or o)."""
+    VERIFY, VAL_DIM], layer-stacked norm [L, 1, DV]) for the gated output y [Bl,
+    VERIFY, VAL_DIM] bf16; None: raw verify outputs o [Bl, HV, VERIFY, DV] f32.
+    Returns (ssm, y or o)."""
     _, bl, hv, dv, dk = ssm.shape
-    st = pl.BlockSpec((None, None, hv, dv, dk), lambda b, m: (m[0], b, 0, 0, 0))
+    if hv % NC:
+        raise ValueError(f"state_update: {hv} heads in {NC} DMA chunks")
+    st = pl.BlockSpec(memory_space=pl.ANY)
 
     def blk(a: jax.Array) -> pl.BlockSpec:
         return pl.BlockSpec((None,) + a.shape[1:], lambda b, m: (b, 0, 0, 0))
@@ -319,7 +502,7 @@ def state_update(
     else:
         extra = gate
         y_spec = pl.BlockSpec((None, VERIFY, hv * dv), lambda b, m: (b, 0, 0))
-        in_specs += [y_spec, pl.BlockSpec((1, dv), lambda b, m: (0, 0))]
+        in_specs += [y_spec, pl.BlockSpec((None, 1, dv), lambda b, m: (m[0], 0, 0))]
         o_spec = y_spec
         o_shape = jax.ShapeDtypeStruct((bl, VERIFY, hv * dv), BF16)
     o, ssm = pl.pallas_call(
@@ -329,6 +512,10 @@ def state_update(
             grid=(bl,),
             in_specs=in_specs,
             out_specs=[o_spec, st],
+            scratch_shapes=[
+                pltpu.VMEM((_SLOTS, hv, dv, dk), F32),
+                pltpu.SemaphoreType.DMA((2, _SLOTS, NC)),
+            ],
         ),
         out_shape=[o_shape, jax.ShapeDtypeStruct(ssm.shape, ssm.dtype)],
         input_output_aliases={5: 1},

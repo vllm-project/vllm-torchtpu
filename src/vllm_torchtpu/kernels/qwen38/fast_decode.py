@@ -96,13 +96,14 @@ def delta_chunk(
 
 def gdn_weights(w: dict[str, jax.Array]) -> dict[str, jax.Array]:
     """Per-step views gdn_decode takes: b / a projections lane-dense [L, HV, H], gate
-    parameters as [L, 1, HV]."""
+    parameters [L, 1, HV] and the output norm [L, 1, DV]."""
     return dict(
         w,
         wb_t=jnp.swapaxes(w["wb"], 1, 2),
         wa_t=jnp.swapaxes(w["wa"], 1, 2),
         A_log=w["A_log"][:, None, :],
         dt_bias=w["dt_bias"][:, None, :],
+        norm=w["norm"][:, None, :],
     )
 
 
@@ -121,14 +122,10 @@ def gdn_decode(
     bl = n_acc.shape[0]
     names = ("wq", "wk", "wv", "wz", "wb_t", "wa_t")
     xq, xk, xv, z, b, a = GD.stream_mm(a_in, tuple(w[n] for n in names), gi)
-    conv, ba, q, kk, vv, gg, bb = GD.conv_prep(
+    conv, ba, xs, yv, kw, e3 = GD.prep(
         xq, xk, xv, jnp.concatenate([b, a], -1), w, gi, conv, ba, n_acc
     )
-    q = q.reshape(bl, VERIFY, C.HK, C.DK)
-    kk = kk.reshape(bl, GD.N, C.HK, C.DK)
-    vv = vv.reshape(bl, GD.N, C.HV, C.DV)
-    xs, yv, kw, e3 = GD.wy_coefs(q, kk, vv, gg, bb)
-    gate = (z.reshape(bl, VERIFY, C.VAL_DIM), w["norm"][gi].reshape(1, C.DV))
+    gate = (z.reshape(bl, VERIFY, C.VAL_DIM), w["norm"])
     ssm, y = GD.state_update(ssm, gi, xs, yv, kw, e3, gate)
     y = y.reshape(bl * VERIFY, C.VAL_DIM)
     return GD.stream_mm_rows(y, (w["wout"],), gi)[0], conv, ba, ssm
