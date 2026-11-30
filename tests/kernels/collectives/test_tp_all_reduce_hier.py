@@ -220,3 +220,13 @@ def test_flag_default_off(monkeypatch):
     monkeypatch.delenv("TPU_TP_PALLAS_ALL_REDUCE_HIER_ROWS", raising=False)
     assert par.envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_ROWS == 0
     assert par._hier_table(None, 8, 6144) is None
+
+
+def test_cost_estimate_states_the_call_duration():
+    # XLA reads the call's time from its flops: 96 rows should price at the
+    # fitted ~22 us, and the price should grow with the payload.
+    rows = (48, 96, 160)
+    flops = [hier._cost_estimate(r * 6144 * 2).flops for r in rows]
+    us = [f / hier._PEAK_FLOPS_PER_US for f in flops]
+    assert 14 < us[0] < us[1] < us[2]
+    assert abs(us[1] - 22.0) < 1.5
