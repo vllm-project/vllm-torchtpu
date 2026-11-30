@@ -41,6 +41,9 @@ import re
 from typing import Any
 
 from vllm_torchtpu import envs
+from vllm_torchtpu.logger import init_logger
+
+logger = init_logger(__name__)
 
 _BUILTIN_DIR = os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "moe_placements"
