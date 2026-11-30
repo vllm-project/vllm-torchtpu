@@ -537,7 +537,10 @@ def test_walk_geometry_is_the_serving_walk(geometry_name):
         (int(off), MAX_NUM_REQS, width) for off, width in zip(offsets, walk.widths)
     )
     unified = bool(geometry.mamba) and geometry.pool == "unified"
-    assert walk.mamba_gids == (tuple(range(1, num_groups)) if unified else ())
+    # Entry i is group i: the unified pool derives every mamba group's indices.
+    assert tuple(entry for entry, _, _, _ in walk.mamba_geom) == (
+        tuple(range(1, num_groups)) if unified else ()
+    )
     assert walk.compact_mamba == (bool(geometry.mamba) and not unified)
     assert walk.single_table == (num_groups == 1)
     assert walk.ckpt_window == 1
