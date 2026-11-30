@@ -22,8 +22,10 @@
 #
 # Usage: disagg_benchmark.sh [--prefill-chips=N --decode-chips=N] [--check-args]
 # The physical chips of each engine, which the manifest states beside the
-# engines it sizes; each published row divides its throughput by their sum.
-# --check-args stops after the argument checks, which is how
+# engines it sizes. Each published row divides output throughput by the decode
+# chips, input throughput by the prefill chips, and total throughput by their
+# sum. --check-args stops after the argument checks and prints the
+# parse_gke_results.py command that publishes each cell, which is how
 # tests/scripts/test_disagg_benchmark.py runs them.
 
 set -e
@@ -56,8 +58,17 @@ if [ -n "${prefill_chips+set}" ]; then
     chip_args+=("$flag")
   done
 fi
+# Sets parser_cmd to the command that publishes one result file under a record
+# id. publish_result runs it and --check-args prints it, so the tests read the
+# command that writes the rows.
+build_parser_cmd() {
+  parser_cmd=(python3 /workspace/vllm-torchtpu/.buildkite/scripts/parse_gke_results.py
+    "$1" "$2" "${chip_args[@]}")
+}
 if [ "$check_args" -eq 1 ]; then
-  echo "Arguments are valid; parse_gke_results.py gets: ${chip_args[*]}"
+  build_parser_cmd RESULT_FILE RECORD_ID
+  echo "Arguments are valid; each cell is published with:"
+  printf '%s\n' "${parser_cmd[@]}"
   exit 0
 fi
 
@@ -147,8 +158,8 @@ publish_result() {
   # Not fatal on its own - the artifact is already up - but
   # the step goes red at the end so a silent gap in the
   # table cannot pass.
-  python3 /workspace/vllm-torchtpu/.buildkite/scripts/parse_gke_results.py \
-    "$path" "${record_base}-${name%.json}" "${chip_args[@]}" \
+  build_parser_cmd "$path" "${record_base}-${name%.json}"
+  "${parser_cmd[@]}" \
     || { echo "WARNING: BigQuery insert failed for $name"; publish_failed=1; }
 }
 

@@ -16,6 +16,10 @@
 Every run passes --check-args, which makes the script exit once its arguments
 are checked, or an argument the script rejects before that point. PATH is an
 empty directory, so the script can start nothing but shell builtins.
+
+--check-args prints the parse_gke_results.py command from the same helper
+publish_result runs, so the chip flags asserted here are the ones each
+published row gets.
 """
 
 import pathlib
@@ -46,28 +50,39 @@ def _check_args(tmp_path, *args) -> tuple[int, str]:
     return proc.returncode, proc.stdout + proc.stderr
 
 
+def _publish_output(*chip_args) -> str:
+    """What --check-args prints: the command publish_result runs for a cell,
+    one argument per line, with placeholders for the file and record id."""
+    argv = [
+        "python3",
+        "/workspace/vllm-torchtpu/.buildkite/scripts/parse_gke_results.py",
+        "RESULT_FILE",
+        "RECORD_ID",
+        *chip_args,
+    ]
+    return "Arguments are valid; each cell is published with:\n" + "".join(
+        f"{arg}\n" for arg in argv
+    )
+
+
 @pytest.mark.parametrize(
     ("args", "forwarded"),
     [
-        ([], ""),
+        ([], []),
         (
             ["--prefill-chips=4", "--decode-chips=4"],
-            "--prefill-chips=4 --decode-chips=4",
+            ["--prefill-chips=4", "--decode-chips=4"],
         ),
         (
             ["--decode-chips=2", "--prefill-chips=16"],
-            "--prefill-chips=16 --decode-chips=2",
+            ["--prefill-chips=16", "--decode-chips=2"],
         ),
     ],
 )
 def test_chip_flags_are_both_absent_or_both_positive_integers(
     tmp_path, args, forwarded
 ):
-    """Checks --check-args flag validation and formatted chip_args output."""
-    assert _check_args(tmp_path, *args) == (
-        0,
-        f"Arguments are valid; parse_gke_results.py gets: {forwarded}\n",
-    )
+    assert _check_args(tmp_path, *args) == (0, _publish_output(*forwarded))
 
 
 def test_the_manifest_runs_the_script_with_arguments_it_accepts(tmp_path):
