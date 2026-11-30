@@ -87,6 +87,7 @@ def transport():
     sync = types.SimpleNamespace(
         synchronize=lambda tensors, wait: events.append(("sync", wait, tensors))
     )
+    envs = types.SimpleNamespace(VLLM_TPU_ENGRAM_ROUND_TRIP_TRIM=False)
     module = load_nodes(
         SOURCE / "common/host_transfer.py",
         {
@@ -105,6 +106,7 @@ def transport():
             dataclass=dataclass,
             cached_property=cached_property,
             sync=sync,
+            envs=envs,
             tpu_torch_compile=layout,
             raw_transfer=types.SimpleNamespace(
                 RawHostBuffer=HostBuffer, PreparedTorchRawTransfer=Transfer
@@ -118,6 +120,7 @@ def transport():
         return original_host_words(buffer, num_words)
 
     original_host_words.__globals__["_host_words"] = host_words
+    module.envs = envs
     return module, events, layout
 
 
@@ -512,3 +515,57 @@ def test_prediction_excludes_decode_and_short_tail(prompt_inputs):
     )
     assert module.next_prompt_inputs(runner, 2, decode) is None
     assert not current.matches(decode)
+
+
+class _DeviceHashes:
+    device = torch.device("xla:0")
+    dtype = torch.int32
+
+    def __init__(self, values):
+        self.data = values
+        self.shape = values.shape
+        self.ndim = values.ndim
+
+    def numel(self):
+        return self.data.numel()
+
+
+def _consumer_syncs(events):
+    return [[id(t) for t in event[2]] for event in events if event[0] == "sync"]
+
+
+def _used_slot(module, consumers):
+    slot = module.PreparedEngramUpload(4, torch.device("cpu"))
+    slot.acquire().fill_(17)
+    slot.start()
+    slot.activate()
+    slot.record_consumers(consumers)
+    return slot
+
+
+@pytest.mark.parametrize("trim", [False, True])
+def test_hash_download_waits_recorded_consumers_once(transport, trim):
+    # With the trim on, the download's sync also waits every recorded consumer
+    # (each tensor once), so those slots reuse without a synchronize; a slot
+    # recorded after the download still waits its own consumers.
+    module, events, _ = transport
+    module.envs.VLLM_TPU_ENGRAM_ROUND_TRIP_TRIM = trim
+    shared, own, later = torch.tensor([1]), torch.tensor([2]), torch.tensor([3])
+    first = _used_slot(module, [shared])
+    second = _used_slot(module, [shared, own])
+    hashes = _DeviceHashes(torch.arange(48, dtype=torch.int32).view(3, 2, 8))
+    events.clear()
+    out = module.EngramHashDownload().copy_to_host(hashes)
+    assert torch.equal(out, hashes.data)
+    waited = [hashes, shared, own] if trim else [hashes]
+    assert _consumer_syncs(events) == [[id(t) for t in waited]]
+    third = _used_slot(module, [later])
+    events.clear()
+    for slot in (first, second, third):
+        slot.acquire().fill_(29)
+        slot.start()
+        slot.wait()
+        assert slot.device.tolist() == [29] * 4
+    reused = [[id(later)]] if trim else [[id(shared)], [id(shared), id(own)]]
+    assert _consumer_syncs(events) == reused + ([] if trim else [[id(later)]])
+    assert not module.PreparedEngramUpload.unwaited

@@ -200,6 +200,7 @@ if TYPE_CHECKING:
     TPU_GC_POLICY: str = "freeze"
     TPU_GC_COLLECT_EVERY: int = 500
     TPU_GC_TRACE: bool = False
+    VLLM_TPU_ENGRAM_ROUND_TRIP_TRIM: bool = False
 
 
 def env_with_choices(
@@ -1261,6 +1262,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # engine core (generation, duration, wall-clock ns), to line stalls up
     # with collections in the step records. Independent of TPU_GC_POLICY.
     "TPU_GC_TRACE": env_bool("TPU_GC_TRACE", default=False),
+    # Host Engram round trip: copy rows of small steps on the calling thread and
+    # wait slot consumers inside the hash download's device sync. Same bytes.
+    "VLLM_TPU_ENGRAM_ROUND_TRIP_TRIM": env_bool("VLLM_TPU_ENGRAM_ROUND_TRIP_TRIM"),
 }
 
 

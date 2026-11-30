@@ -17,6 +17,8 @@ from torch_tpu._internal import sync
 from torch_tpu._internal.compile import tpu_torch_compile
 from tpu_sync.api.torch import raw_transfer
 
+from vllm_torchtpu import envs
+
 
 def _physical_words(tensor: torch.Tensor) -> int:
     layout = tpu_torch_compile.get_device_layout_if_materialized(tensor)
@@ -66,6 +68,10 @@ def _hash_layout(
 class PreparedEngramUpload:
     """One immutable device allocation, its host storage and consumer lifetime."""
 
+    # Slots with consumers recorded since the last hash download, by id; that
+    # download's device sync waits for them (VLLM_TPU_ENGRAM_ROUND_TRIP_TRIM).
+    unwaited: dict[int, "PreparedEngramUpload"] = {}
+
     def __init__(self, num_words: int, device: torch.device) -> None:
         probe = torch.arange(num_words, dtype=torch.int32, device="cpu")
         probe.bitwise_xor_(0x13579BDF)
@@ -91,6 +97,7 @@ class PreparedEngramUpload:
             with torch.profiler.record_function("engram::slot_consumer_wait"):
                 sync.synchronize(tensors=self.consumers, wait=True)
             self.consumers = []
+        PreparedEngramUpload.unwaited.pop(id(self), None)
 
     def start(self) -> None:
         if self.needs_consumer:
@@ -115,6 +122,8 @@ class PreparedEngramUpload:
                 raise ValueError("Engram slot reuse requires a consumer output")
             self.consumers = tensors
             self.needs_consumer = False
+            if envs.VLLM_TPU_ENGRAM_ROUND_TRIP_TRIM:
+                PreparedEngramUpload.unwaited[id(self)] = self
 
     def copy_from(self, words: torch.Tensor) -> None:
         if words.shape != self.host_words.shape:
@@ -154,7 +163,15 @@ class EngramHashDownload:
             return torch.empty(hashes.shape, dtype=hashes.dtype, device="cpu")
         if hashes.dtype != torch.int32:
             raise TypeError("Engram raw hash download requires int32 hashes")
-        sync.synchronize(tensors=[hashes], wait=True)
+        slots = list(PreparedEngramUpload.unwaited.values())
+        # Wait recorded slot consumers in this same sync, so their slots reuse
+        # without one more before the upload. Earlier forwards enqueued them
+        # ahead of these hashes in the in-order queue: no added device wait.
+        consumers = {id(t): t for slot in slots for t in slot.consumers}
+        sync.synchronize(tensors=[hashes, *consumers.values()], wait=True)
+        for slot in slots:
+            slot.consumers = []
+        PreparedEngramUpload.unwaited.clear()
         layout = tpu_torch_compile.get_device_layout_if_materialized(hashes)
         if layout is None:
             raise RuntimeError(
