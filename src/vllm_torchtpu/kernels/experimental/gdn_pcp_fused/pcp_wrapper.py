@@ -49,7 +49,9 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.experimental.gdn_pcp_fused import (
+    TPU_TILE_ROWS,
     config,
+    fused_qkvz_pcp_dma_row_alignment,
     kernel,
     memory_ref,
     pcp_metadata,
@@ -71,7 +73,7 @@ class _ProjectionConfig:
     kq_replication_factor: int
 
 
-_TPU_TILE_ROWS = 8
+_TPU_TILE_ROWS = TPU_TILE_ROWS
 _TPU_TILE_COLUMNS = 128
 
 
@@ -1517,7 +1519,7 @@ def fused_qkvz_projection_pcp_gdn(
         )
     if comm_chunk_size <= 0:
         raise ValueError("comm_chunk_size must be positive.")
-    dma_row_alignment = 8 * (4 // hidden_states.dtype.itemsize)
+    dma_row_alignment = fused_qkvz_pcp_dma_row_alignment(hidden_states.dtype.itemsize)
     if comm_chunk_size % dma_row_alignment != 0:
         raise ValueError(
             "comm_chunk_size must align to the TPU VMEM row tile: "
@@ -1680,7 +1682,9 @@ def fused_qkvz_projection_pcp_gdn(
     conv_weight = conv_weight.swapaxes(0, 2).astype(jnp.float32)
     conv_bias = None if conv_bias is None else conv_bias.astype(jnp.float32)
 
-    num_lanes = pltpu.get_tpu_info().num_lanes
+    tpu_info = pltpu.get_tpu_info()
+    num_lanes = tpu_info.num_lanes
+    mxu_column_size = int(tpu_info.mxu_column_size)
     aligned_num_v_heads = pl.cdiv(local_n_v, num_lanes) * num_lanes
     num_v_padding = aligned_num_v_heads - local_n_v
     b = jnp.pad(b, ((0, 0), (0, num_v_padding))).reshape(
@@ -1708,6 +1712,8 @@ def fused_qkvz_projection_pcp_gdn(
         kq_head_dim=d_k,
         v_head_dim=d_v,
         is_shared=True,
+        num_lanes=num_lanes,
+        mxu_column_size=mxu_column_size,
     )
     receive_group_stride = _qkv_receive_group_stride(comm_chunk_size, tile_size)
 
