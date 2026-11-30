@@ -100,12 +100,19 @@ def test_unsupported_activation_is_rejected() -> None:
         GatedMLP(4, 6, "gelu")
 
 
-@pytest.mark.usefixtures("dist_ctx")
-def test_tp_group_shards_vllm_linears_by_the_group_rank() -> None:
+def test_tp_group_shards_vllm_linears_by_the_group_rank(monkeypatch, request) -> None:
     """With `tp_group`, vLLM's merged-column and row-parallel linears take
     their rank and size from that group, not the (single-rank) TP group:
     rank 1 of 2 holds half of each projection and its weight loaders keep
     rank 1's slice. Outside construction vLLM's TP rank is unchanged."""
+    from vllm.platforms import current_platform
+
+    # CPU CI has no TPU device registered with PyTorch; keep the Gloo group
+    # on CPU (as tests/models/vllm/test_dsv4_model.py does). Without this the
+    # world group fails half-built and breaks later tests in the session.
+    monkeypatch.setattr(current_platform, "device_name", "cpu")
+    monkeypatch.setattr(current_platform, "device_type", "cpu")
+    request.getfixturevalue("dist_ctx")
     tp_group = SimpleNamespace(rank_in_group=1, world_size=2)
     hidden, intermediate = 4, 6
     with set_current_vllm_config(VllmConfig(device_config=DeviceConfig(device="cpu"))):
