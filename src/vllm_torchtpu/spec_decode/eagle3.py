@@ -2110,6 +2110,9 @@ class Eagle3Proposer:
         positions_carry, token = self._carry_and_token_body(
             positions, indices, last_hidden[:rows]
         )
+        if envs.VLLM_TPU_DRAFT_CARRY_POSITIONS_NEXT:
+            # The fused loop's step-1 positions (`_loop_step1_positions`).
+            return positions_carry, token, hidden[:rows].clone(), positions_carry + 1
         return positions_carry, token, hidden[:rows].clone()
 
     def _carry_and_token_body(
@@ -2422,14 +2425,16 @@ class Eagle3Proposer:
                     and untrimmed[2] == last_token_indices.shape[0]
                 ):
                     with set_model_tag("eagle_head"):
-                        positions_carry, fused_token0, hidden_carry = (
-                            self._draft_rows_carry_token_fresh(
-                                positions,
-                                last_token_indices,
-                                untrimmed[0],
-                                untrimmed[1],
-                            )
+                        carry_out = self._draft_rows_carry_token_fresh(
+                            positions,
+                            last_token_indices,
+                            untrimmed[0],
+                            untrimmed[1],
                         )
+                    positions_carry, fused_token0, hidden_carry = carry_out[:3]
+                    if len(carry_out) == 4:
+                        # VLLM_TPU_DRAFT_CARRY_POSITIONS_NEXT
+                        positions_next_per_chunk[id(chunk)] = carry_out[3]
                     if not getattr(self, "_carry_rows_fresh_logged", False):
                         self._carry_rows_fresh_logged = True
                         logger.info(
