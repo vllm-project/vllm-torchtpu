@@ -44,7 +44,7 @@ class TokenCollectives(Protocol):
 class SituAndMul(nn.Module):
     """The SITU gated activation, computed in the input dtype.
 
-    vLLM v0.33.0 has the same activation as
+    vLLM has the same activation as
     ``vllm.model_executor.layers.activation.SituAndMul``, but its native path
     upcasts to float32 and casts the product back. This copy keeps the
     activation-dtype math Kimi K3's dense and shared-expert MLPs have always
