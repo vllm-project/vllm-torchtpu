@@ -20,8 +20,9 @@
 #
 # A step only v7x can run uses `if: *v7x_only` (or *nightly_v7x_only), so
 # v6e's upload leaves it out: it goes through run_multihost.sh, whose topology
-# and JobSets assume 4-chip v7x hosts; it needs native fp4; or a kernel it runs
-# is validated on v7x only (Qwen3.5 GDN prefill with PCP > 1, see
+# and JobSets assume 4-chip v7x hosts; it needs native fp4; it puts a whole
+# model replica on one device, more than a v6e chip's 32 GB of HBM holds; or a
+# kernel it runs is validated on v7x only (Qwen3.5 GDN prefill with PCP > 1, see
 # _VALIDATED_PCP_RAGGED_EXCHANGE_CHIPS in
 # src/vllm_torchtpu/layers/core/gdn_attention.py; Kimi-K3, two cores per chip).
 # Every step that sets TPU_ACCELERATOR_TYPE takes it from the generation, never
@@ -152,10 +153,11 @@ steps:
           - .buildkite/kubernetes/run.sh bash ./scripts/vllm/integration/run_qwen35_block_major_disagg_offload.sh
 
       # Nightly only: pipeline parallelism behind a P/D boot that dominates
-      # the step.
+      # the step. v7x only: its decode engine (TP=1, DP=4) puts one
+      # Qwen3.5-35B FP8 replica on each device, more than a v6e chip's 32 GB.
       - label: "Integration: Nightly qwen35-pp4-disagg-offload"
         key: "integration_nightly_qwen35_pp4_disagg_offload"
-        if: 'build.env("NIGHTLY") == "1"'
+        if: *nightly_v7x_only
         env:
           SHAPE: *shape_multi
           TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL: "1"
