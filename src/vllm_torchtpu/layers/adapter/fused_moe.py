@@ -308,16 +308,17 @@ def _get_fused_moe_shared_custom_op(
     use_ep: bool,
     rhs_quant_dtype=None,
     skip_padded_tokens: bool | None = None,
+    tp_dense: bool = False,
 ):
     if skip_padded_tokens is None:
         skip_padded_tokens = envs.TPU_MOE_SKIP_PADDED_TOKENS
-    cache_key = (topk, activation, use_ep, rhs_quant_dtype, skip_padded_tokens)
+    cache_key = (topk, activation, use_ep, rhs_quant_dtype, skip_padded_tokens, tp_dense)
     op = _fused_moe_shared_kernel_cache.get(cache_key)
     if op is not None:
         return op
     kernel_instance_id = _allocate_kernel_instance_id()
     wrapped_fn = functools.partial(
-        _fused_moe_shared_func,
+        _fused_moe_shared_tp_dense_func if tp_dense else _fused_moe_shared_func,
         topk=topk,
         activation=activation,
         use_ep=use_ep,
@@ -425,6 +426,58 @@ def _fused_moe_shared_func(
     )
 
 
+def _fused_moe_shared_tp_dense_func(
+    hidden_states: jax.Array,
+    w1: jax.Array,
+    w2: jax.Array,
+    w1_scale: jax.Array | None,
+    w2_scale: jax.Array | None,
+    topk_weights: jax.Array,
+    topk_ids: jax.Array,
+    experts_start: jax.Array | None,
+    shared_act: jax.Array,
+    shared_w: jax.Array,
+    shared_scale: jax.Array,
+    tp_dense_w: jax.Array,
+    tp_dense_s: jax.Array,
+    topk: int = 1,
+    activation: str = "silu",
+    use_ep: bool = False,
+    use_sparse_core: bool = True,
+    onehot_moe_permute_threshold: int = 0,
+    rhs_quant_dtype: jnp.dtype | None = None,
+    skip_padded_tokens: bool = False,
+) -> jax.Array:
+    """`_fused_moe_shared_func` for a layer that also holds the TP-dense
+    decode copy (TPU_MOE_TP_DENSE_FP4_MAX_TOKENS). The copy is taken and not
+    read: the small-bucket trace's MoE op consumes it right after
+    experts_start, so this op does too, and both traces' subgraphs take the
+    same inputs in the same order -- otherwise the warmup cannot hand the small
+    buckets to this (>= SHARED_IN_COMBINE_MIN_TOKENS) trace, which is the one
+    left live (ShapeSpecializationError at startup)."""
+    del tp_dense_w, tp_dense_s
+    return _fused_moe_shared_func(
+        hidden_states,
+        w1,
+        w2,
+        w1_scale,
+        w2_scale,
+        topk_weights,
+        topk_ids,
+        experts_start,
+        shared_act,
+        shared_w,
+        shared_scale,
+        topk=topk,
+        activation=activation,
+        use_ep=use_ep,
+        use_sparse_core=use_sparse_core,
+        onehot_moe_permute_threshold=onehot_moe_permute_threshold,
+        rhs_quant_dtype=rhs_quant_dtype,
+        skip_padded_tokens=skip_padded_tokens,
+    )
+
+
 def prebuild_fused_moe_shared_kernel(**kwargs) -> None:
     """Build the shared-in-combine op outside a traced forward."""
     _get_fused_moe_shared_custom_op(**kwargs)
@@ -446,11 +499,14 @@ def fused_moe_gmm_shared(
     activation: str,
     rhs_quant_dtype=None,
     skip_padded_tokens: bool | None = None,
+    tp_dense: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor:
     """``fused_moe_gmm`` (no biases) plus the shared expert's down projection
     ``bf16(shared_act @ bf16(shared_w)) * shared_scale``, added with the
     roundings of the separate add (the routed scale is applied to the routing
-    weights, so the routed output enters the sum unscaled)."""
+    weights, so the routed output enters the sum unscaled). ``tp_dense``: the
+    layer's TP-dense decode copy (packed weights, scales), passed through
+    unread (`_fused_moe_shared_tp_dense_func`)."""
     use_ep = experts_start is not None
     op = _get_fused_moe_shared_custom_op(
         topk=topk,
@@ -458,6 +514,7 @@ def fused_moe_gmm_shared(
         use_ep=use_ep,
         rhs_quant_dtype=rhs_quant_dtype,
         skip_padded_tokens=skip_padded_tokens,
+        tp_dense=tp_dense is not None,
     )
     if experts_start is None:
         experts_start = torch.zeros((), dtype=torch.int32, device=hidden_states.device)
@@ -473,4 +530,5 @@ def fused_moe_gmm_shared(
         shared_act,
         shared_w,
         shared_scale,
+        *(tp_dense or ()),
     )

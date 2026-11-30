@@ -534,6 +534,7 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
                     topk=layer.moe_config.experts_per_token,
                     activation=activation_str,
                     use_ep=layer.moe_config.moe_parallel_config.use_ep,
+                    tp_dense=moe_tp_dense.active(layer),
                 )
 
         if self._use_adaptive_fused_moe:
@@ -695,6 +696,10 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
             shared_scale=shared_scale,
             topk=layer.moe_config.experts_per_token,
             activation=activation_str,
+            # Same subgraph inputs as apply_monolithic's TP-dense op.
+            tp_dense=(
+                (layer._tpd_w, layer._tpd_s) if moe_tp_dense.active(layer) else None
+            ),
         )
 
 
