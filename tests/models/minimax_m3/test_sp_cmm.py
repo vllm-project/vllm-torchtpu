@@ -13,8 +13,9 @@
 # limitations under the License.
 """TPU_MINIMAX_M3_SP_CMM ("ag"): the SP layer hands attention its
 un-gathered e4m3 rows, qkv_proj gathers them inside the fused op, and the
-step's output is bit for bit the unfused path's; the op's size routing and
-gates."""
+step's output is bit for bit the unfused path's; "ffn": the FFN input's
+gather runs fused with the MLP's gate_up, the FFN gets the gathered rows and
+the precomputed gate_up, same bits; the op's size routing and gates."""
 
 import types
 
@@ -29,6 +30,7 @@ from vllm_torchtpu.distributed import pallas_all_reduce  # noqa: E402
 from vllm_torchtpu.models.minimax_m3 import attention as attn_mod  # noqa: E402
 from vllm_torchtpu.models.minimax_m3 import model as mm  # noqa: E402
 from vllm_torchtpu.models.minimax_m3 import sp_cmm  # noqa: E402
+from vllm_torchtpu.models.minimax_m3.moe import MiniMaxM3MLP  # noqa: E402
 
 jnp = pytest.importorskip("jax.numpy")
 
@@ -67,6 +69,89 @@ def test_ag_matches_unfused_bitwise(tp, monkeypatch):
             torch.testing.assert_close(ga, wa, rtol=0, atol=0)
     # Layers 1-3 (layer 0's attention input is the full embedding).
     assert calls == [(base.T // base.TP, base.H)] * 3
+
+
+def _cmm_ffn_gather(tp, calls):
+    """The fused op's stand-in: rows and scales gathered in rank order, the
+    gate_up of them by the unfused e4m3 path, left on the mlp."""
+
+    def gather(mlp, rows):
+        q, s = tp.all_gather(rows.q, 0), tp.all_gather(rows.scale, 0)
+        lin = mlp.gate_up_proj
+        mlp.__dict__[sp_cmm.GATE_UP_ATTR] = lin.quant_method.apply_e4m3_rows(lin, q, s)
+        if tp.rank == 0:
+            calls.append(tuple(rows.q.shape))
+        return q, s
+
+    return gather
+
+
+def test_ffn_matches_unfused_bitwise(tp, monkeypatch):
+    """Dense layers (the stand-in MoE has no shared expert): same bits, the
+    precomputed gate_up consumed, nothing left on the mlp."""
+    base._set_env(monkeypatch, **base._TARGET)
+    want, _ = base._forward(tp, monkeypatch, "full", aux=(0, 2, 4))
+    calls: list = []
+    taken: list = []
+    take = sp_cmm.take_gate_up
+    monkeypatch.setattr(envs, "TPU_MINIMAX_M3_SP_CMM", "ffn", raising=False)
+    monkeypatch.setattr(sp_cmm, "ffn_mlp",
+                        lambda ffn: ffn if isinstance(ffn, MiniMaxM3MLP) else None)
+    monkeypatch.setattr(sp_cmm, "ffn_gather", _cmm_ffn_gather(tp, calls))
+    monkeypatch.setattr(sp_cmm, "take_gate_up",
+                        lambda mlp, rows: (lambda o: taken.append(o is not None) or o)(
+                            take(mlp, rows)))
+    got, models = base._forward(tp, monkeypatch, "full", aux=(0, 2, 4))
+    for g, w in zip(got, want):
+        torch.testing.assert_close(g[0], w[0], rtol=0, atol=0)
+        for ga, wa in zip(g[1], w[1]):
+            torch.testing.assert_close(ga, wa, rtol=0, atol=0)
+    # Dense layers 0 and 2 on every rank.
+    assert calls == [(base.T // base.TP, base.H)] * 2
+    assert taken == [True] * (2 * base.TP)
+    for m in models:
+        for layer in m.layers:
+            if not layer.is_moe_layer:
+                assert sp_cmm.GATE_UP_ATTR not in layer.mlp.__dict__
+
+
+def test_ffn_mlp_gates(monkeypatch):
+    def lin(dtype=torch.float8_e4m3fn):
+        return types.SimpleNamespace(gate_up_proj=types.SimpleNamespace(
+            weight=torch.zeros((4, 4), dtype=dtype),
+            quant_method=types.SimpleNamespace(apply_e4m3_rows=lambda *a: None)))
+
+    dense = lin()
+    moe = types.SimpleNamespace(shared_experts=lin())
+    monkeypatch.setattr(sp_cmm, "get_tp_group", lambda: types.SimpleNamespace(ranks=[0, 1]))
+    monkeypatch.setattr(pallas_all_reduce, "ag_matmul_gathered_armed", lambda ranks: True)
+    on = dict(TPU_MINIMAX_M3_SP_CMM="ag,ffn", TPU_MINIMAX_M3_SP_E4M3_QKV=True,
+              TPU_MINIMAX_M3_SP_FP8_GATHER=True, TPU_MINIMAX_M3_SP_E4M3_SHARED=True)
+    for key, value in on.items():
+        monkeypatch.setattr(envs, key, value, raising=False)
+    assert sp_cmm.ffn_mlp(dense) is dense
+    assert sp_cmm.ffn_mlp(moe) is moe.shared_experts
+    for key, off in (("TPU_MINIMAX_M3_SP_CMM", "ag"), ("TPU_MINIMAX_M3_SP_E4M3_QKV", False),
+                     ("TPU_MINIMAX_M3_SP_FP8_GATHER", False)):
+        monkeypatch.setattr(envs, key, off, raising=False)
+        assert sp_cmm.ffn_mlp(dense) is None, key
+        monkeypatch.setattr(envs, key, on[key], raising=False)
+    monkeypatch.setattr(envs, "TPU_MINIMAX_M3_SP_E4M3_SHARED", False, raising=False)
+    assert sp_cmm.ffn_mlp(moe) is None
+    assert sp_cmm.ffn_mlp(dense) is dense
+    assert sp_cmm.ffn_mlp(lin(torch.bfloat16)) is None
+    monkeypatch.setattr(pallas_all_reduce, "ag_matmul_gathered_armed", lambda ranks: False)
+    assert sp_cmm.ffn_mlp(dense) is None
+
+
+def test_take_gate_up_consumes_matching_rows():
+    mlp = torch.nn.Module()
+    mlp.__dict__[sp_cmm.GATE_UP_ATTR] = torch.zeros((8, 4))
+    assert sp_cmm.take_gate_up(mlp, 4) is None
+    assert sp_cmm.GATE_UP_ATTR not in mlp.__dict__
+    mlp.__dict__[sp_cmm.GATE_UP_ATTR] = torch.zeros((8, 4))
+    assert sp_cmm.take_gate_up(mlp, 8).shape == (8, 4)
+    assert sp_cmm.take_gate_up(mlp, 8) is None
 
 
 def test_ag_applies_gates(monkeypatch):
@@ -149,6 +234,22 @@ def test_ag_matmul_gate(monkeypatch):
     assert pallas_all_reduce.ag_matmul([0, 2], q, q, q, q) is None
 
 
+def test_gathered_op_body_returns_rows_and_scales(monkeypatch):
+    """The gathering op's body (below the minimum: XLA) returns the product,
+    the gathered rows and the gathered scales."""
+    monkeypatch.setattr(pallas_all_reduce.lax, "all_gather", lambda x, *a, **k: x)
+    agm = pallas_all_reduce.agm
+    monkeypatch.setattr(agm, "ag_matmul_ref", lambda *a, **k: "out")
+    body = pallas_all_reduce._agmm_body("x", 1 << 30, object(), gathered=True)
+    q = jnp.zeros((256, 6144), jnp.float8_e4m3fn)
+    out, rows, scales = body(q, jnp.ones((256, 1), jnp.float32),
+                             jnp.zeros((6144, 768), jnp.float8_e4m3fn),
+                             jnp.zeros((768,), jnp.float32), jnp.zeros((1, 1), jnp.int32))
+    assert out == "out" and rows is q and scales.shape == (256, 1)
+
+
 def test_env_default_off():
     assert envs.TPU_MINIMAX_M3_SP_CMM == ""
     assert envs.TPU_MINIMAX_M3_SP_CMM_MIN_TOKENS == 4096
+    assert envs.TPU_MINIMAX_M3_SP_CMM_PIECES == 1
+    assert envs.TPU_MINIMAX_M3_SP_CMM_WINDOW == 0

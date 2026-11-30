@@ -289,6 +289,23 @@ class MiniMaxM3DecoderLayer(nn.Module):
             if envs.TPU_MINIMAX_M3_SP_FFN_GATHER_PIECES
             else 1
         )
+        mlp = sp_cmm.ffn_mlp(ffn) if n == 1 else None
+        if mlp is not None:
+            # TPU_MINIMAX_M3_SP_CMM "ffn": the gather runs fused with the
+            # gate_up of `mlp`, which the FFN then finds precomputed.
+            shard, rows = self._norm_gather(
+                self.post_attention_layernorm,
+                shard,
+                update,
+                True,
+                shard_rows=True,
+            )
+            gathered = sp_cmm.ffn_gather(mlp, rows)
+            try:
+                out = ffn(gathered)
+            finally:
+                sp_cmm.drop_gate_up(mlp)
+            return shard, _reduce_scatter_rows(out)
         gather = self._norm_gather_pieces if n > 1 else self._norm_gather
         shard, gathered = gather(
             self.post_attention_layernorm,

@@ -96,6 +96,8 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_SP_QRS_MIN_TOKENS: int = 2048
     TPU_MINIMAX_M3_SP_CMM: str = ""
     TPU_MINIMAX_M3_SP_CMM_MIN_TOKENS: int = 4096
+    TPU_MINIMAX_M3_SP_CMM_PIECES: int = 1
+    TPU_MINIMAX_M3_SP_CMM_WINDOW: int = 0
     TPU_MINIMAX_M3_FP8_CAST_MIN_ROWS: int = 0
     TPU_MINIMAX_M3_FP8_CAST_SKIP: str = "shared_experts.gate_up_proj"
     TPU_MINIMAX_M3_FP8_CAST_IN_TORCH: bool = False
@@ -1047,11 +1049,20 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # matmul of each row block as it lands) on SP steps of at least
     # TPU_MINIMAX_M3_SP_CMM_MIN_TOKENS tokens. Needs TPU_MINIMAX_M3_SP_E4M3_QKV,
     # TPU_MINIMAX_M3_SP_FP8_ATTN_GATHER and the Pallas all-reduce armed on a
-    # rank-ordered tpu7x 2x2x1 TP8 group. Empty (default): unchanged.
+    # rank-ordered tpu7x 2x2x1 TP8 group. "ffn" does the same for the FFN
+    # input's gather and the e4m3 gate_up of the shared expert (MoE layers,
+    # needs TPU_MINIMAX_M3_SP_E4M3_SHARED) or of the dense MLP; the router and
+    # the routed experts take the gathered rows the call also returns.
+    # Empty (default): unchanged.
     "TPU_MINIMAX_M3_SP_CMM": env_str("TPU_MINIMAX_M3_SP_CMM", ""),
     "TPU_MINIMAX_M3_SP_CMM_MIN_TOKENS": env_nonnegative_int(
         "TPU_MINIMAX_M3_SP_CMM_MIN_TOKENS", 4096
     ),
+    # ag_matmul_e4m3 row pieces per half shard (each piece's matmul starts
+    # while the next is in flight: a shorter tail after the last transfer)
+    # and ring sends in flight per direction (0: all pieces of a step).
+    "TPU_MINIMAX_M3_SP_CMM_PIECES": env_nonnegative_int("TPU_MINIMAX_M3_SP_CMM_PIECES", 1),
+    "TPU_MINIMAX_M3_SP_CMM_WINDOW": env_nonnegative_int("TPU_MINIMAX_M3_SP_CMM_WINDOW", 0),
     # MiniMax-M3 e4m3 linears: token buckets of at least this many rows cast
     # the bf16 activations to e4m3 unscaled (clamped to +-448; no abs-max
     # pass) and run the matmul fp8 x fp8 on the MXU with f32 accumulation.

@@ -27,6 +27,7 @@ from vllm.model_executor.layers.quantization import QuantizationConfig
 
 import vllm_torchtpu.envs as envs
 from vllm_torchtpu.kernels.megablox import tc_combine
+from vllm_torchtpu.models.minimax_m3 import sp_cmm
 
 # The checkpoint config may omit swiglu_beta; SwiGLU-OAI's up-bias is 1.
 _DEFAULT_SWIGLU_BETA = 1.0
@@ -101,6 +102,11 @@ class MiniMaxM3MLP(nn.Module):
         """``act_fn(gate_up_proj(x))``: the down projection's input."""
         x = cat_rows(x)
         if isinstance(x, tuple):
+            gate_up = sp_cmm.take_gate_up(self, x[0].shape[0])
+            if gate_up is not None:
+                # Computed with the FFN input's gather (TPU_MINIMAX_M3_SP_CMM
+                # "ffn"): the same e4m3 product of these rows.
+                return self.act_fn(gate_up)
             e4m3_apply = getattr(self.gate_up_proj.quant_method, "apply_e4m3_rows", None)
             if e4m3_apply is None:
                 gate_up, _ = self.gate_up_proj((x[0].float() * x[1]).to(torch.bfloat16))
