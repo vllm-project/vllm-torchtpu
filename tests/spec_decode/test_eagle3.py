@@ -3272,3 +3272,40 @@ def test_seed_loop_base_guards(monkeypatch):
     assert proposer._seed_loop_base(chunk(good), False) is None
     assert proposer._seed_loop_base(chunk(torch.zeros(4, dtype=torch.int32)), True) is None
     assert proposer._seed_loop_base(chunk(torch.zeros(8, dtype=torch.int64)), True) is None
+
+
+def test_carry_positions_next_matches_eager_add(monkeypatch):
+    """VLLM_TPU_DRAFT_CARRY_POSITIONS_NEXT: the step-0 carry program's extra
+    output is `positions_carry + 1`, which `_loop_step1_positions` hands to the
+    fused loop instead of the eager add (same values); the first three outputs
+    are unchanged, and a padded carry still takes the eager add."""
+    import vllm_torchtpu.spec_decode.eagle3 as e3
+
+    raw = e3.Eagle3Proposer._draft_rows_carry_token_fresh.__wrapped__
+    raw = getattr(raw, "_torchdynamo_orig_callable", raw)
+    proposer = _make_proposer(draft_tp=1, method="mtp")
+
+    def body(positions, indices, last_hidden):
+        idx = indices.clamp_min(0)
+        return torch.index_select(positions, 0, idx), last_hidden.sum(-1).to(torch.int32)
+
+    proposer._carry_and_token_body = body
+    positions = torch.arange(40, 72, dtype=torch.int32)
+    indices = torch.tensor([3, 7, 11, -1], dtype=torch.int64)
+    last_hidden = torch.randn(8, 4)
+    hidden = torch.randn(8, 4)
+    monkeypatch.setenv("VLLM_TPU_DRAFT_CARRY_POSITIONS_NEXT", "0")
+    off = raw(proposer, positions, indices, last_hidden, hidden)
+    monkeypatch.setenv("VLLM_TPU_DRAFT_CARRY_POSITIONS_NEXT", "1")
+    on = raw(proposer, positions, indices, last_hidden, hidden)
+    assert len(off) == 3 and len(on) == 4
+    for a, b in zip(off, on[:3]):
+        assert a.dtype == b.dtype and torch.equal(a, b)
+    carry = on[0]
+    eager = e3.Eagle3Proposer._loop_step1_positions(None, carry, carry)
+    folded = e3.Eagle3Proposer._loop_step1_positions(on[3], carry, carry)
+    assert folded is on[3]
+    assert folded.dtype == eager.dtype and torch.equal(folded, eager)
+    padded = _maybe_pad_dim0(carry, 8)
+    out = e3.Eagle3Proposer._loop_step1_positions(on[3], carry, padded)
+    assert out is not on[3] and torch.equal(out, padded + 1)
