@@ -305,11 +305,11 @@ steps:
 
       # Qwen3.5-397B as one prefill and one decode engine with KV transfer between
       # them, fronted by vllm-router on a chipless client pod that runs both the
-      # speed cells and the unified run_eval_flow.sh accuracy gates. Its pods
-      # load their results into BigQuery (BQ_UPLOAD), in the same table and
-      # through the same parse_gke_results.py as before, tagged runner=kube by
-      # CI_RUNNER. It holds eight chips on 2x2x1, so it queues with the v7x-8
-      # steps rather than taking chips from them.
+      # speed cells and the run_eval_flow.sh accuracy gates. Its pods load their
+      # results into BigQuery (BQ_UPLOAD), in the same table and through the same
+      # parse_gke_results.py as before, tagged runner=kube by CI_RUNNER. It holds
+      # eight chips on 2x2x1, so it queues with the v7x-8 steps rather than taking
+      # chips from them.
       - label: "Perf/Eval: Nightly Qwen3.5-397B 1P1D P/D benchmark"
         <<: *perf_step
         if: *nightly_v7x_only

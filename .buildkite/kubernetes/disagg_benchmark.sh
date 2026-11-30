@@ -83,6 +83,7 @@ mkdir -p "$ARTIFACTS_DIR"
 ARTIFACTS_DIR="$(cd "$ARTIFACTS_DIR" && pwd)"
 export ARTIFACTS_DIR
 
+# JobSet's per-pod DNS; ${WORKLOAD_NAME} is unique to this run.
 prefill_host="${PREFILL_HOST:-${WORKLOAD_NAME}-prefill-0-0.${WORKLOAD_NAME}}"
 decode_host="${DECODE_HOST:-${WORKLOAD_NAME}-decode-0-0.${WORKLOAD_NAME}}"
 engine_port="${ENGINE_PORT:-8000}"
@@ -95,6 +96,12 @@ case "$proxy_kind" in
     exit 2
     ;;
 esac
+# run_eval_flow.sh refuses an empty --eval-suites, but only after the speed
+# cells have run for hours; refuse it before the health wait instead.
+if [ -n "${DISAGG_EVAL_SUITES+set}" ] && [ -z "${DISAGG_EVAL_SUITES//[[:space:],]/}" ]; then
+  echo "ERROR: DISAGG_EVAL_SUITES cannot be empty (use 'none' to run no accuracy suites)" >&2
+  exit 2
+fi
 
 proxy_pid=""
 # shellcheck disable=SC2317  # invoked by the EXIT trap
@@ -113,6 +120,8 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+# The proxy is backgrounded, so its death cannot fail the script by itself and
+# surfaces hours later as a benchmark whose requests all failed.
 require_proxy() {
   kill -0 "$proxy_pid" 2>/dev/null && return 0
   echo "ERROR: the proxy (pid $proxy_pid) exited; nothing can reach the engines."
@@ -120,6 +129,10 @@ require_proxy() {
 }
 
 echo "Waiting for prefill ($prefill_host:$engine_port) and decode ($decode_host:$engine_port) servers..."
+# Bounded wait: a server whose engine dies during startup can leave its API
+# process (and /health) hanging forever. -f so an error status is not read as
+# healthy, and -m so a hung connection cannot stretch an iteration past the ten
+# seconds this count assumes.
 health_tries=0
 until curl -fsS -m 10 "http://${prefill_host}:${engine_port}/health" \
   && curl -fsS -m 10 "http://${decode_host}:${engine_port}/health"; do
@@ -178,6 +191,8 @@ bench_results_dir="${BENCHMARK_RESULTS_DIR:-/tmp/benchmark_results}"
 mkdir -p "$bench_results_dir"
 model="Qwen/Qwen3.5-397B-A17B-FP8"
 
+# One record id for the whole sweep, suffixed per cell, so a night's rows can be
+# selected together.
 record_base="kube-vllm-torchtpu-run-$(date +%Y%m%d-%H%M%S)"
 publish_failed=0
 
@@ -187,9 +202,17 @@ publish_result() {
   local name
   name=$(basename "$path")
 
+  # The artifact first, and unconditionally: it is the only copy that survives a
+  # BigQuery outage. Uploaded once. Buildkite adds a second artifact rather than
+  # replacing one of the same name, so a retry pass shows up as a duplicate
+  # rather than a correction.
   (cd "$(dirname "$path")" && buildkite-agent artifact upload "$name") \
     || { echo "WARNING: could not upload $name"; publish_failed=1; }
 
+  # A cell whose requests failed describes a broken serving path, not a
+  # measurement: stop rather than spend the remaining hours measuring the same
+  # breakage. The result is single-line JSON with one top-level "failed", so a
+  # grep is enough.
   if grep -q -E '"failed": *[1-9]' "$path"; then
     echo "ERROR: $name recorded failed requests: $(grep -oE '"(completed|failed)": *[0-9]+' "$path" | tr '\n' ' ')"
     exit 1
@@ -199,14 +222,16 @@ publish_result() {
     echo "BigQuery upload is off for this lane; $name is an artifact only."
     return 0
   fi
-  # Not fatal on its own - the artifact is already up - but
-  # the step goes red at the end so a silent gap in the
-  # table cannot pass.
+  # Not fatal on its own, since the artifact is already up, but the step goes
+  # red at the end so a silent gap in the table cannot pass.
   build_parser_cmd "$path" "${record_base}-${name%.json}"
   "${parser_cmd[@]}" \
     || { echo "WARNING: BigQuery insert failed for $name"; publish_failed=1; }
 }
 
+# Client flags mirror tpu_benchmark_daily's bench_all.sh and
+# bench_prefill_ttft.sh; changing one here makes this lane's numbers
+# incomparable with those.
 run_cell() {
   local filename=$1 concurrency=$2 input_len=$3 output_len=$4 num_prompts=$5 pmetrics=$6
   local path="$bench_results_dir/$filename"
@@ -234,6 +259,8 @@ run_cell() {
     --append-result \
     --result-file="$path"
 
+  # Per cell rather than at the end, so a sweep that runs out its deadline still
+  # yields the cells that finished.
   publish_result "$path"
   sleep 10
 }
@@ -246,12 +273,16 @@ disagg_perf_suites="${DISAGG_PERF_SUITES:-none}"
 # to run_eval_flow.sh; setting DISAGG_PERF_SUITES (e.g. bench_serve) delegates
 # both speed and accuracy to run_eval_flow.sh without duplicating TPU time.
 if [ -z "$disagg_perf_suites" ] || [ "$disagg_perf_suites" = "none" ]; then
+  # Warms the prefill + transfer + decode path before any measured cell.
   run_cell "pd_disagg_decode_smoke_c8_i8192_o32.json" 8 8192 32 8 "ttft,tpot,itl,e2el"
 
+  # Prefill throughput sweep (bench_all.sh).
   for c in 8 16 32 64 128 256; do
     run_cell "pd_disagg_prefill_c${c}_i8192_o1.json" "$c" 8192 1 512 "ttft,e2el"
   done
 
+  # Single-request TTFT sweep (bench_prefill_ttft.sh). Longer inputs than these
+  # exceed the servers' 66560 max-model-len.
   for ilen in 8192 16384 32768 65536; do
     run_cell "pd_disagg_ttft_c1_i${ilen}_o1.json" 1 "$ilen" 1 16 "ttft,e2el"
   done
@@ -299,6 +330,8 @@ if [ "$run_eval_flow" = "1" ]; then
   ) || eval_rc=$?
 fi
 
+# A sweep whose numbers are missing from the table looks identical to a sweep
+# that never ran.
 if [ "$publish_failed" -ne 0 ]; then
   echo "ERROR: the benchmark completed but at least one result was not published."
   exit 1

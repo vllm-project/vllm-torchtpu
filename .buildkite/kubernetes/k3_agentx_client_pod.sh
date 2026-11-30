@@ -19,9 +19,12 @@
 # own because aiperf's replay is the measurement, and on an engine host it would
 # be loading the machine it is timing.
 #
-# In order: resolve both heads from WORKLOAD_NAME, wait for both /health, start
-# the proxy, read the cases out of the serve config, run agentx_client.sh against
-# the proxy, upload the results.
+# In order: resolve both heads from WORKLOAD_NAME, read the cases out of the
+# serve config, wait for both /health, start the proxy, run agentx_client.sh
+# against the proxy, run the post-replay evals, run run_eval_flow.sh for the
+# config's EVAL_SUITES, upload the results. K3_PERF_SUITES=bench_serve (or all)
+# replaces the AgentX replay with run_eval_flow.sh's bench_serve cells, so that
+# run has no replay and no replay GSM8K probe.
 #
 # Two jobs, the shape InferenceX gives a Kimi K3 agentic row
 # (infx/evals/EVALS.md). AGENTX_EVAL_JOB=0: the replay ladder, then the
@@ -57,7 +60,15 @@
 #   is then the eval-only job),
 #   AGENTX_EVAL_SMOKE=1 (the evals as a link check, not a result: 20 GSM8K
 #   questions in place of the split, the verifier's two-case suite in place
-#   of the full one), AGENTX_SKIP_POST_EVAL=1 (throughput: replay only).
+#   of the full one, and no run_eval_flow.sh suites), AGENTX_SKIP_POST_EVAL=1
+#   (throughput: replay only, no post-replay evals or run_eval_flow.sh
+#   suites), AGENTX_SKIP_REPLAY=1 (no AgentX replay).
+# run_eval_flow.sh, after the replay and its post-eval:
+#   K3_EVAL_SUITES   its --eval-suites; default the config's EVAL_SUITES
+#   K3_PERF_SUITES   bench_serve, all or none (default); anything but none
+#                    runs run_eval_flow.sh's speed cells in place of the replay
+#   K3_BASELINE_CONFIG  its --baseline-config; default kimi-k3-tp32-ep
+# Tests also override IX_DIR, PORT, PROXY_PORT, PREFILL_HOST and DECODE_HOST.
 set -uo pipefail
 
 REPO_DIR="${REPO_DIR:-/workspace/vllm-torchtpu}"
@@ -114,7 +125,7 @@ _cfg=$(
         "PRECISION=${AGENTX_PRECISION:-}" \
         "POST_EVAL_SUITES=${_post:--}" \
         "EVAL_JOB_SUITES=${_evaljob}" \
-        "PROXY=${AGENTX_PROXY:-toy}" \
+        "PROXY=${AGENTX_PROXY:-router}" \
         "CONC_LIST=${AGENTX_CONC_LIST:-}" \
         "SPEC_METHOD=${AGENTX_SPEC_METHOD:-none}" \
         "GSM8K_LIMIT=${AGENTX_GSM8K_LIMIT:-}" \
@@ -131,9 +142,9 @@ while IFS='=' read -r _k _v; do
     printf -v "CFG_${_k}" '%s' "$_v"
 done <<< "$_cfg"
 unset _k _v
-# What fronts the pair: the toy proxy (examples/disagg) or vllm-router in
-# its prefill/decode mode (AGENTX_PROXY=router in the config; the image
-# carries the binary). Same two-hop protocol either way.
+# What fronts the pair: vllm-router in its prefill/decode mode (the default;
+# the image carries the binary) or the toy proxy (examples/disagg,
+# AGENTX_PROXY=toy). Same two-hop protocol either way.
 case "$CFG_PROXY" in toy|router) ;; *) log "FATAL: $CONFIG sets AGENTX_PROXY='$CFG_PROXY'; expected toy or router"; exit 2 ;; esac
 for _req in CFG_MODEL_PREFIX CFG_PRECISION; do
     [ -n "${!_req}" ] || { log "FATAL: $CONFIG declares no AGENTX_${_req#CFG_}"; exit 2; }
@@ -198,6 +209,12 @@ POST_EVAL_SUITES="$CFG_POST_EVAL_SUITES"
 # verifier's two-case suite.
 SMOKE="${AGENTX_EVAL_SMOKE:-0}"
 case "$SMOKE" in 0|1) ;; *) log "FATAL: AGENTX_EVAL_SMOKE must be 0 or 1, not '$SMOKE'"; exit 2 ;; esac
+# run_eval_flow.sh's accuracy suites. A smoke promises minutes and a replay-only
+# run promises throughput, so neither runs them.
+FLOW_EVAL_SUITES="${K3_EVAL_SUITES:-${CFG_EVAL_SUITES:-}}"
+if [ "$SMOKE" = 1 ] || [ "${AGENTX_SKIP_POST_EVAL:-0}" = 1 ]; then
+    FLOW_EVAL_SUITES=none
+fi
 K3_PERF_SUITES_EFFECTIVE="${K3_PERF_SUITES:-none}"
 K3_RUN_BENCH_SERVE=0
 if [ -n "${K3_PERF_SUITES+set}" ]; then
@@ -244,9 +261,12 @@ cleanup() {
             || log "ERROR: results were produced but could not be uploaded"
     fi
 }
-# TERM as well as EXIT: a cancelled build does not run an EXIT trap, and the
-# results of the points that did finish are worth having.
-trap cleanup EXIT INT TERM
+# A cancelled build sends TERM, which skips an EXIT trap unless the script exits
+# on it. Exiting runs cleanup once, so the points that did finish are uploaded,
+# and the script does not resume into the evals on a terminating pod.
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # wait_health <url> <what>: the engines stream 1.5 TB and compile, so the bound
 # is hours. 4 h by default; AGENTX_READY_WAIT_MIN overrides it.
@@ -306,12 +326,8 @@ if ! timeout 120 bash -c "until curl -sf -o /dev/null http://127.0.0.1:${PROXY_P
     exit 1
 fi
 
-# --server-url is the proxy, so every request takes the prefill-then-decode path,
-# and the model card comes from its /v1/models. --engine-url is where /metrics is
-# read instead: the proxy has none, and the queue depth and preemption counters
-# are one engine's.
 run_unified_eval_flow() {
-    local eval_suites="${K3_EVAL_SUITES:-${CFG_EVAL_SUITES:-}}"
+    local eval_suites="$FLOW_EVAL_SUITES"
     local perf_suites="${1:-none}"
     local baseline_cfg="${K3_BASELINE_CONFIG:-kimi-k3-tp32-ep}"
     if { [ -z "$eval_suites" ] || [ "$eval_suites" = "none" ]; } \
@@ -334,6 +350,10 @@ run_unified_eval_flow() {
         bash "$REPO_DIR/scripts/vllm/benchmarking/run_eval_flow.sh" "${flow_args[@]}"
 }
 
+# --server-url is the proxy, so every request takes the prefill-then-decode path,
+# and the model card comes from its /v1/models. --engine-url is where /metrics is
+# read instead: the proxy has none, and the queue depth and preemption counters
+# are one engine's.
 if [ "$EVAL_ONLY" = 1 ]; then
     # At the top of the ladder: InferenceX evaluates a multi-node deployment at
     # its highest concurrency of 16 or more, else its highest.
@@ -353,7 +373,7 @@ if [ "$EVAL_ONLY" = 1 ]; then
         ${AGENTX_GCS_ROOT:+--gcs-root "$AGENTX_GCS_ROOT"}
     rc=$?
     log "the AgentX eval client finished with rc=$rc"
-    if [ -n "${K3_EVAL_SUITES:-}" ] && [ "${SMOKE:-0}" = "0" ]; then
+    if [ -n "${K3_EVAL_SUITES:-}" ]; then
         flow_rc=0
         run_unified_eval_flow "none" || flow_rc=$?
         [ "$rc" -ne 0 ] || rc=$flow_rc
@@ -363,8 +383,7 @@ fi
 
 rc=0
 if [ "$K3_RUN_BENCH_SERVE" = 0 ] && [ "${AGENTX_SKIP_REPLAY:-0}" != "1" ]; then
-    _effective_eval_suites="${K3_EVAL_SUITES:-${CFG_EVAL_SUITES:-}}"
-    _norm_eval_suites=",${_effective_eval_suites//[[:space:]]/},"
+    _norm_eval_suites=",${FLOW_EVAL_SUITES//[[:space:]]/},"
     _replay_gsm8k_limit="$GSM8K_LIMIT"
     if [ -z "${AGENTX_GSM8K_LIMIT+set}" ] \
         && { [[ "$_norm_eval_suites" == *",gsm8k,"* ]] || [[ "$_norm_eval_suites" == *",all,"* ]]; }; then
@@ -408,7 +427,8 @@ fi
 if [ "$POST_EVAL_SUITES" != "-" ]; then
     # InferenceX's post-eval for a Kimi K3 point: the tool-call schema suite
     # on the pair the ladder just ran on, after the replay so it never
-    # shares the window.
+    # shares the window. A dead pair fails here on its own; a failed point
+    # does not skip the suite, since the schema verdict is still worth having.
     log "running the post-replay evals ($POST_EVAL_SUITES) against the proxy"
     bash "$IX_DIR/agentx_eval_client.sh" \
         --server-url "http://127.0.0.1:$PROXY_PORT" \
