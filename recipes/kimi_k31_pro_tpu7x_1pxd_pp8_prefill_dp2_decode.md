@@ -10,14 +10,15 @@ This recipe serves Kimi-K3.1-Pro with one prefill instance on a TPU7x 2x4x4 slic
 | 4D c300 | 300 | 4 | 96 |
 | 3D c300 DSpark | 300 | 3 | 80 |
 | 3D c240 DSpark, v2 prefill MoE (with #117 merged) | 240 | 3 | 80 |
+| 3D c236 DSpark | 236 | 3 | 80 |
 
-The servers without a draft run the same commands; only the number of decodes and the benchmark concurrency differ. 3D c300 DSpark adds the draft and the changes in [3D c300 with DSpark](#3d-c300-with-dspark). 3D c240 DSpark, v2 prefill MoE builds on it with the changes in [3D c240 with DSpark and the v2 prefill MoE](#3d-c240-with-dspark-and-the-v2-prefill-moe).
+The servers without a draft run the same commands; only the number of decodes and the benchmark concurrency differ. 3D c300 DSpark adds the draft and the changes in [3D c300 with DSpark](#3d-c300-with-dspark). 3D c240 DSpark, v2 prefill MoE builds on it with the changes in [3D c240 with DSpark and the v2 prefill MoE](#3d-c240-with-dspark-and-the-v2-prefill-moe). 3D c236 DSpark builds on 3D c300 DSpark with the changes in [3D c236 with DSpark](#3d-c236-with-dspark).
 
 **Hardware:** one 2x4x4 slice for the prefill and one 2x2x4 slice per decode. Each prefill host needs 512 GiB of host memory for the prefill's KV store, and each decode host needs 384 GiB for its store node.
 
 The setup follows the [README](README.md) and the PP4 recipe. This page lists only what changes.
 
-**DSpark draft:** the prefill can load the DSpark draft (`"draft":"$DSPARK_DIR"` in its loader config, as in the PP4 recipe) for decodes that speculate with DSpark. The last stage holds 6 of the ring's 15 KDA layers (84 to 90). It writes those slots to their draft rows as PP4 does. The other 9 slots go to the pool of layer 92 at the request's state blocks. The decodes read the ring from there when `TPU_RAIDEN_TRANSFER_PARALLELISM=64`. Both roles need `TPU_RAIDEN_POOL_TAGS_PER_LAYER=1` (set by the PP4 recipe). The two DSpark servers use it; the other reference numbers are without the draft.
+**DSpark draft:** the prefill can load the DSpark draft (`"draft":"$DSPARK_DIR"` in its loader config, as in the PP4 recipe) for decodes that speculate with DSpark. The last stage holds 6 of the ring's 15 KDA layers (84 to 90). It writes those slots to their draft rows as PP4 does. The other 9 slots go to the pool of layer 92 at the request's state blocks. The decodes read the ring from there when `TPU_RAIDEN_TRANSFER_PARALLELISM=64`. Both roles need `TPU_RAIDEN_POOL_TAGS_PER_LAYER=1` (set by the PP4 recipe). The DSpark servers use it; the other reference numbers are without the draft.
 
 ## Prefill
 
@@ -64,6 +65,14 @@ This server needs #117 merged. It is the 3D c300 DSpark server with these change
 - Each decode runs the PP4 recipe's c64 decode command: DSpark at `--max-num-seqs 32`, 7 drafts at 1 or 2 requests and 3 at 3 to 32 (`[[1,2,7],[3,32,3]]` in `SPEC_CFG`).
 - The benchmark runs at concurrency 240.
 
+## 3D c236 with DSpark
+
+The 3D c300 DSpark server with these changes:
+
+- The prefill hands each step's tokens to the shortest remaining prefill first: `export TPU_PP_PREFILL_ORDER=remaining` in its environment.
+- Each decode runs the PP4 recipe's c64 decode command (DSpark at `--max-num-seqs 32` with `[[1,2,7],[3,32,3]]`, hot-expert replicas and narrow passes at the B16x4, B24x4 and B32x4 verifies, 27.5 GiB of KV cache) and exports the four [serve-path switches](#serve-path-switches).
+- The benchmark runs at concurrency 236.
+
 ## Serve-path switches
 
 Four decode switches, off by default, take host work off the decode's step loop at high P/D concurrency. Each decode adds them to its environment; the prefill and the store nodes ignore them:
@@ -83,7 +92,7 @@ Measured with one-hour AgentX runs of a 3D DSpark build with decodes at 32 reque
 | 200 | 13,564.2 -> 13,745.4 (+1.3%) | 112.20 -> 116.69 | 5.25 -> 5.10 |
 | 260 | 15,596.8 -> 15,925.1 (+2.1%) | 107.30 -> 113.20 | 13.38 -> 12.80 |
 
-That build is not one of the servers above (a different decode build, no v2 prefill MoE): their commands stay without the switches, and their reference numbers were measured without them.
+That build is not one of the servers above: its decodes predate 3D c236 DSpark's. Of the servers above only 3D c236 DSpark runs with the switches; the others' commands stay without them, and their reference numbers were measured without them.
 
 ## Reference numbers
 
@@ -97,10 +106,13 @@ Measured results of the one-hour AgentX benchmark with each server. Columns are 
 | 4D c300 | 27,436 | 15.43 | 41.6 | 55.00 | 985,539 | 10,266.0 |
 | 3D c300 DSpark | 26,889 | 15.35 | 34.3 | 58.38 | 963,409 | 12,042.6 |
 | 3D c240 DSpark, v2 prefill MoE (with #117 merged) | 31,324 | 8.85 | 106.9 | 25.80 | 1,245,095 | 15,563.7 |
+| 3D c236 DSpark | 32,560 | 5.80 | 121.3 | 23.24 | 1,310,835 | 16,385.4 |
 
 The runs without a draft served 4ede8ec1 (#107) with #108 and #109, one run per server. The 3D c300 DSpark run served 32242943 (#113) with #108, this change and #116; a second run gave 11,989.2 tok/s per chip (P90 TTFT 16.07 s). None had failed requests.
 
 The 3D c240 DSpark, v2 prefill MoE run served 4cff65128 (#142) with #117 merged. It had no failed requests. The prefill served 95.8% of the queried prompt tokens from its HBM prefix cache and 0.3% from the host store, and computed 3.9%.
+
+The 3D c236 DSpark run served f8762da0 (#156) with the narrow passes and the B24x4 deferred KDA write (#155), the serve-path switches (#160), the shortest-remaining-prefill order (#163) and the lane-order replica masks (#162). It had no failed requests. The prefill served 94.7% of the queried prompt tokens from its HBM prefix cache and 0.3% from the host store, and computed 5.0%.
 
 | Server | P50 TTFT (s) | P50 TPOT (ms) |
 |---|---|---|
@@ -110,5 +122,6 @@ The 3D c240 DSpark, v2 prefill MoE run served 4cff65128 (#142) with #117 merged.
 | 4D c300 | 7.00 | 20.9 |
 | 3D c300 DSpark | 5.65 | 22.9 |
 | 3D c240 DSpark, v2 prefill MoE (with #117 merged) | 3.04 | 8.8 |
+| 3D c236 DSpark | 2.31 | 7.6 |
 
-The prefill admits up to about 7.5 requests a second (4D c300: 7.56). Three decodes nearly match it (3D c300: 7.06), so 3D gives the most tokens per chip; a fourth decode lowers TPOT to 21 ms at 10% fewer tokens per chip. A 3D run at c340 served 7.42 requests a second, 11,446.3 tok/s per chip, with P90 TTFT 22.62 s: past the prefill's limit. The 3D c240 DSpark, v2 prefill MoE run served 8.63 requests a second.
+The prefill admits up to about 7.5 requests a second (4D c300: 7.56). Three decodes nearly match it (3D c300: 7.06), so 3D gives the most tokens per chip; a fourth decode lowers TPOT to 21 ms at 10% fewer tokens per chip. A 3D run at c340 served 7.42 requests a second, 11,446.3 tok/s per chip, with P90 TTFT 22.62 s: past the prefill's limit. The 3D c240 DSpark, v2 prefill MoE run served 8.63 requests a second, and the 3D c236 DSpark run 8.99.
