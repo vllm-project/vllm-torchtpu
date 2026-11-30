@@ -1044,7 +1044,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MINIMAX_M3_SP_QRS_MIN_TOKENS": env_nonnegative_int(
         "TPU_MINIMAX_M3_SP_QRS_MIN_TOKENS", 2048
     ),
-    # Sequence-parallel collective matmuls, a comma list: "ag" runs the
+    # Sequence-parallel collective matmuls, a list separated by "," "/" or "+": "ag" runs the
     # attention input's e4m3 all-gather fused with the qkv matmul
     # (kernels/collectives/ag_matmul_e4m3.py: ring + d2d transfers, the
     # matmul of each row block as it lands) on SP steps of at least

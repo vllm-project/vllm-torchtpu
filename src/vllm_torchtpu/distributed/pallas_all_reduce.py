@@ -33,6 +33,7 @@ reduce-scatter op for the sequence-parallel steps (`reduce_scatter`): steps of
 payload), smaller ones XLA's reduce-scatter (psum_scatter) over the same mesh.
 """
 
+import re
 import dataclasses
 import faulthandler
 import os
@@ -800,7 +801,7 @@ def reduce_scatter(ranks, x: torch.Tensor) -> torch.Tensor | None:
 
 
 def _cmm_sites() -> set[str]:
-    return {t.strip() for t in envs.TPU_MINIMAX_M3_SP_CMM.split(",") if t.strip()}
+    return {t.strip() for t in re.split(r"[,/+]", envs.TPU_MINIMAX_M3_SP_CMM) if t.strip()}
 
 
 def ag_matmul_armed(ranks) -> bool:
