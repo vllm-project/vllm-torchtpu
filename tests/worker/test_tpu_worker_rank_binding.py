@@ -26,6 +26,7 @@ from types import SimpleNamespace
 import pytest
 from vllm.config import ParallelConfig
 
+from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
 from vllm_torchtpu.worker import tpu_rank_binding as binding
 
 
@@ -453,3 +454,170 @@ def test_executor_slice_binding_rejects_pcp():
 
     with pytest.raises(NotImplementedError, match="context parallelism"):
         binding.get_tpu_worker_binding(pc, rank=1, local_rank=1, env=env)
+
+
+def _one_device_engine_config(**kwargs):
+    """An engine that runs no collective: one device, so TP=1 and no PCP."""
+    return _parallel_config(
+        world_size=1,
+        local_world_size=1,
+        tensor_parallel_size=1,
+        prefill_context_parallel_size=1,
+        enable_expert_parallel=False,
+        **kwargs,
+    )
+
+
+def _slice_addresses(num_devices):
+    return ",".join(f"localhost:{29500 + i}" for i in range(num_devices))
+
+
+def _one_device_topology(monkeypatch, available):
+    monkeypatch.setattr(
+        TpuPlatform, "has_tpu_topology", classmethod(lambda cls, world_size: available)
+    )
+
+
+@pytest.mark.parametrize(
+    ("num_addresses", "offset", "num_workers", "expected"),
+    [
+        # No list from a launcher, or a list of the server's own size: the
+        # server's workers are the slice.
+        (0, 0, 8, 8),
+        (8, 0, 8, 8),
+        # Two servers share an 8-device slice: 7 replicas, then 1 engine.
+        (8, 0, 7, 8),
+        (8, 7, 1, 8),
+        # Two servers with a slice each, the second one placed at device 4.
+        (4, 4, 4, 4),
+        # A list that cannot hold this server at its offset is not its slice.
+        (8, 2, 7, 7),
+    ],
+)
+def test_host_slice_size(num_addresses, offset, num_workers, expected):
+    env = {"TPU_LOCAL_RANK_OFFSET": str(offset)}
+    if num_addresses:
+        env["TORCH_TPU_SLICEBUILDER_ADDRESSES"] = _slice_addresses(num_addresses)
+
+    assert binding.get_host_slice_size(num_workers, env) == expected
+
+
+def test_dense_dp_without_one_device_topology_bootstraps_the_dp_slice(monkeypatch):
+    """TP=1 replicas on a dual-core TPU: each is one rank of the DP-wide slice.
+
+    TorchTPU cannot bootstrap one device of a dual-core chip alone, so the
+    replica takes RANK/WORLD_SIZE of the whole slice. It still runs no
+    collective, so vLLM keeps a world of this one engine.
+    """
+    _one_device_topology(monkeypatch, available=False)
+    env = {"TORCH_TPU_SLICEBUILDER_ADDRESSES": _slice_addresses(8)}
+
+    for dp_rank in range(8):
+        pc = _one_device_engine_config(
+            data_parallel_size=8, data_parallel_index=dp_rank
+        )
+        b = binding.get_tpu_worker_binding(pc, rank=0, local_rank=0, env=env)
+
+        assert b.host_slice
+        assert b.as_env() == {
+            "RANK": str(dp_rank),
+            "LOCAL_RANK": str(dp_rank),
+            "WORLD_SIZE": "8",
+            "LOCAL_WORLD_SIZE": "8",
+        }
+        assert (b.init_rank, b.init_world_size, b.init_local_rank) == (0, 1, 0)
+
+
+def test_dense_dp_with_one_device_topology_stays_replica_local(monkeypatch):
+    """Where one device is a valid slice, each replica keeps its own slice."""
+    _one_device_topology(monkeypatch, available=True)
+    pc = _one_device_engine_config(data_parallel_size=8, data_parallel_index=3)
+
+    b = binding.get_tpu_worker_binding(
+        pc,
+        rank=0,
+        local_rank=0,
+        env={"TORCH_TPU_SLICEBUILDER_ADDRESSES": _slice_addresses(8)},
+    )
+
+    assert not b.host_slice
+    assert b.world_size == 1
+    assert b.native_local_rank == 3
+
+
+@pytest.mark.parametrize("one_device_topology", [True, False])
+def test_servers_that_share_a_slice_take_disjoint_ranks(
+    monkeypatch, one_device_topology
+):
+    """7 replicas at offset 0 and one engine at offset 7 fill an 8-device slice.
+
+    The launcher's address list decides this, on any TPU generation.
+    """
+    _one_device_topology(monkeypatch, available=one_device_topology)
+    addresses = _slice_addresses(8)
+    bindings = [
+        binding.get_tpu_worker_binding(
+            _one_device_engine_config(data_parallel_size=7, data_parallel_index=k),
+            rank=0,
+            local_rank=0,
+            env={
+                "TORCH_TPU_SLICEBUILDER_ADDRESSES": addresses,
+                "TPU_LOCAL_RANK_OFFSET": "0",
+            },
+        )
+        for k in range(7)
+    ]
+    bindings.append(
+        binding.get_tpu_worker_binding(
+            _one_device_engine_config(data_parallel_size=1, data_parallel_index=0),
+            rank=0,
+            local_rank=0,
+            env={
+                "TORCH_TPU_SLICEBUILDER_ADDRESSES": addresses,
+                "TPU_LOCAL_RANK_OFFSET": "7",
+            },
+        )
+    )
+
+    assert all(b.host_slice for b in bindings)
+    assert [b.rank for b in bindings] == list(range(8))
+    assert [b.local_rank for b in bindings] == list(range(8))
+    assert {b.world_size for b in bindings} == {8}
+    assert {b.init_world_size for b in bindings} == {1}
+
+
+def test_single_engine_without_a_shared_slice_keeps_the_default_binding(monkeypatch):
+    """One TP=1 engine alone needs no slice, whatever the TPU generation."""
+    _one_device_topology(monkeypatch, available=False)
+    pc = _one_device_engine_config(data_parallel_size=1, data_parallel_index=0)
+
+    b = binding.get_tpu_worker_binding(pc, rank=0, local_rank=0, env={})
+
+    assert not b.host_slice
+    assert b.world_size == 1
+
+
+def test_expert_parallel_dp_does_not_use_the_host_slice_binding(monkeypatch):
+    """EP couples the engines, so they keep the unified EP world."""
+    _one_device_topology(monkeypatch, available=False)
+    pc = _one_device_engine_config(
+        data_parallel_size=8, data_parallel_index=3, data_parallel_rank_local=3
+    )
+    pc.enable_expert_parallel = True
+
+    b = binding.get_tpu_worker_binding(pc, rank=0, local_rank=0, env={})
+
+    assert not b.host_slice
+    assert b.as_env()["RANK"] == "3"
+    assert b.init_world_size == 1
+
+
+def test_host_slice_rejects_a_rank_outside_the_slice(monkeypatch):
+    """An offset without the shared address list would bind past the slice."""
+    _one_device_topology(monkeypatch, available=False)
+    pc = _one_device_engine_config(data_parallel_size=8, data_parallel_index=7)
+
+    with pytest.raises(ValueError, match="TORCH_TPU_SLICEBUILDER_ADDRESSES"):
+        binding.get_tpu_worker_binding(
+            pc, rank=0, local_rank=0, env={"TPU_LOCAL_RANK_OFFSET": "1"}
+        )
