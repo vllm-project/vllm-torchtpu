@@ -624,10 +624,11 @@ def test_configless_lm_eval_run_uses_results_model_name_without_engine_flags(
     returncode, rows = _upload(monkeypatch, capsys, results_dir)
 
     assert returncode == 0
+    # No config.json: the model is the lm_eval result's model_name.
     assert rows == [
         {
             **_ACCURACY_ROW,
-            "model_id": _GKE_MODEL,
+            "model_id": _GRID_MODEL,
             "config": _BASE_CONFIG,
         }
     ]
