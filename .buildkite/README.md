@@ -56,8 +56,8 @@ include them. Both use the CI image built by `pipeline_build.yml`. On PR builds,
 `bootstrap.py` uploads stage 0 (`pipeline_build.yml`, `pipeline_cpu.yml` and
 `pipeline_build_wheels.yml`) followed by a `wait` and an `upload-stages` step that
 uploads the TPU lanes (`tests`, `integration`, `verify`, plus `perf` with
-`run-perf-eval` or `run-full-ci`) only after every stage-0 step (both image
-builds, including `-omni`, the CPU checks and the test wheels) passes. Retrying a
+`run-perf-eval` or `run-full-ci`) only after every stage-0 step (the image
+builds, the CPU checks and the test wheels) passes. Retrying a
 failed stage-0 step in Buildkite releases the `wait` once the retry passes and
 runs the uploader step. The `oncall-fix` label raises job and Kueue workload
 priority without changing the suite. A `NIGHTLY=1` build on `main` runs at the

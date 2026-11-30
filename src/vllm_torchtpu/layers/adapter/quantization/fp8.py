@@ -103,6 +103,7 @@ from vllm_torchtpu.layers.adapter.pipelined_fused_moe import (
 from vllm_torchtpu.layers.adapter.quantization.configs import (
     VllmQuantConfig,
     VllmQuantLinearConfig,
+    should_quantize_on_load,
 )
 from vllm_torchtpu.layers.adapter.quantization.online_fp8 import (
     OnlineFp8Policy,
@@ -752,11 +753,10 @@ class VllmFp8Config(Fp8Config, VllmQuantConfig):
                 fused_mapping=self.packed_modules_mapping,
             ):
                 from vllm_torchtpu.layers.adapter.quantization.unquantized import (
-                    VllmUnquantizedFusedMoEMethod,
+                    VllmUnquantizedConfig,
                 )
 
-                moe_config = self.get_moe_config(layer)
-                return VllmUnquantizedFusedMoEMethod(moe_config)
+                return VllmUnquantizedConfig.get_quant_method(self, layer, prefix)
             moe_config = self.get_moe_config(layer)
             return VllmFp8MoEMethodTPU(self, moe_config)
 
@@ -767,10 +767,10 @@ class VllmFp8Config(Fp8Config, VllmQuantConfig):
                 fused_mapping=self.packed_modules_mapping,
             ):
                 from vllm_torchtpu.layers.adapter.quantization.unquantized import (
-                    VllmUnquantizedLinearMethod,
+                    VllmUnquantizedConfig,
                 )
 
-                return VllmUnquantizedLinearMethod()
+                return VllmUnquantizedConfig.get_quant_method(self, layer, prefix)
             return VllmFp8LinearMethodTPU(self, self.get_linear_config(layer))
 
         if isinstance(layer, Attention):
@@ -1131,8 +1131,12 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
         x: torch.Tensor,
         router_logits: torch.Tensor,
         input_ids: torch.Tensor | None = None,
+        x_scale: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Forward pass using TPU-native GMM kernel with FP8 weights."""
+        # vLLM passes x_scale only for input it quantized before the PCP
+        # gather, which this method does not request.
+        assert x_scale is None, "TPU FP8 MoE takes unquantized input"
         layer = cast("TpuRoutedExperts", layer)
         activation_str = self._tpu_activation_str
         assert activation_str is not None, (
@@ -1798,6 +1802,15 @@ def resolve_online_fp8(
     if not isinstance(layer, LinearBase):
         raise ValueError(f"Online FP8 target is not a supported Linear: {prefix}")
     if not isinstance(base_method, UnquantizedLinearMethod):
+        if (
+            isinstance(base_method, VllmFp8LinearMethodTPU)
+            and not base_method.quant_config.is_checkpoint_fp8_serialized
+            and should_quantize_on_load(prefix)
+        ):
+            raise ValueError(
+                f"Online FP8 target {prefix} is already quantized on load by "
+                "QUANTIZE_ON_LOAD_PREFIXES; select it with only one of the two"
+            )
         raise ValueError(
             f"Online FP8 target {prefix} already has checkpoint "
             f"method {type(base_method).__name__}"
