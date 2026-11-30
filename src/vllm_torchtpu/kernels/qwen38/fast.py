@@ -14,7 +14,7 @@
 """Fast prefill: one shard_map over the 8-device axis.
 
 Residual stream (HC, 4 x 2560) is sequence-parallel (T/8 tokens per device). QSA runs
-sequence-parallel with the q38mm baseline's kernels (all heads per device on its own
+sequence-parallel (qsa_select / qsa_attention: all heads per device on its own
 tokens, replicated KV; see qsa_local). GDN is context-parallel: each device runs all
 heads over its own tokens; the recurrent state of each head group passes device to
 device in a wavefront (gdn_cp_wave).
@@ -38,25 +38,11 @@ from jax.sharding import Mesh
 from jax.sharding import PartitionSpec as P
 
 from vllm_torchtpu.kernels.qwen38 import config as C
-from vllm_torchtpu.kernels.qwen38 import hc_kernel, layout, ple_kernel, qsa_proj
-from vllm_torchtpu.kernels.qwen38.baseline_kernels import dcp_select
-from vllm_torchtpu.kernels.qwen38.baseline_kernels.block_sparse_gqa_prefill import (
-    block_sparse_gqa_prefill,
-)
-from vllm_torchtpu.kernels.qwen38.baseline_kernels.fused_dcp_blocks import (
-    dcp_keep_lists,
-)
-from vllm_torchtpu.kernels.qwen38.baseline_kernels.indexer_components import (
-    qsa_indexing,
-)
-from vllm_torchtpu.kernels.qwen38.baseline_kernels.moe import layer as moe_fused
-from vllm_torchtpu.kernels.qwen38.baseline_kernels.sparsecore_topk import BITS_NEG_INF
-from vllm_torchtpu.kernels.qwen38.baseline_kernels.streamindex_topk import (
-    streamindex_topk as sit,
-)
-from vllm_torchtpu.kernels.qwen38.baseline_kernels.streamindex_topk import topk_backend
-from vllm_torchtpu.kernels.qwen38.baseline_kernels.streamindex_topk.metadata import (
-    cp_local_to_global,
+from vllm_torchtpu.kernels.qwen38 import (
+    hc_kernel,
+    layout,
+    ple_kernel,
+    qsa_proj,
 )
 from vllm_torchtpu.kernels.qwen38.config import BF16, F32
 from vllm_torchtpu.kernels.qwen38.layout import (
@@ -67,6 +53,7 @@ from vllm_torchtpu.kernels.qwen38.layout import (
     check_ids,
     poison,
 )
+from vllm_torchtpu.kernels.qwen38.moe import layer as moe_fused
 from vllm_torchtpu.kernels.qwen38.moe_combine import SharedTail
 from vllm_torchtpu.kernels.qwen38.numerics import (
     bf16,
@@ -75,6 +62,25 @@ from vllm_torchtpu.kernels.qwen38.numerics import (
     mm,
     rope,
     to_fp8,
+)
+from vllm_torchtpu.kernels.qwen38.qsa_attention import qsa_compact
+from vllm_torchtpu.kernels.qwen38.qsa_attention.block_sparse_gqa_prefill import (
+    block_sparse_gqa_prefill,
+)
+from vllm_torchtpu.kernels.qwen38.qsa_select.dcp_merge import (
+    EMPTY,
+    dcp_keep_lists,
+)
+from vllm_torchtpu.kernels.qwen38.qsa_select.indexer_components import (
+    qsa_indexing,
+)
+from vllm_torchtpu.kernels.qwen38.qsa_select.sparsecore_topk import BITS_NEG_INF
+from vllm_torchtpu.kernels.qwen38.qsa_select.streamindex_topk import (
+    streamindex_topk as sit,
+)
+from vllm_torchtpu.kernels.qwen38.qsa_select.streamindex_topk import topk_backend
+from vllm_torchtpu.kernels.qwen38.qsa_select.streamindex_topk.metadata import (
+    cp_local_to_global,
 )
 from vllm_torchtpu.kernels.qwen38.stacked_mm import fixed_layer, wmm, wmm_many, wmv
 
@@ -1060,6 +1066,7 @@ IDX_BQ = 512  # queries per indexer scoring block
 
 SP_QUERY_BLOCK = 256  # attention query rows per block
 SP_QUERY_TILE = 32
+QSA_COMPACT_TILES = 250  # sampled-row tile union from which the compact kernel runs
 
 
 def _sc_backend() -> topk_backend.SparseCoreTopK:
@@ -1096,7 +1103,7 @@ def _select_shard(
     page_indices: jax.Array,
 ):
     """Local top-512 of this DCP rank's owned groups (kc pages page_indices) for its
-    pair's token shard (the baseline's _dcp_topk).
+    pair's token shard.
 
     qi_pair [rows, NIDX, DIDX]: queries of the shard, the request's last rows up to
     seq_len.
@@ -1136,7 +1143,7 @@ def _select_shard(
     gid = jnp.where(
         filled,
         cp_local_to_global(idx, rank, C.DCP, C.DCP_PAGE // C.COMPRESS),
-        dcp_select.EMPTY,
+        EMPTY,
     )
     if bits.dtype != jnp.int32:
         bits = jax.lax.bitcast_convert_type(bits.astype(F32), jnp.int32)
@@ -1148,8 +1155,8 @@ def _select_sp_split(
     qi: jax.Array, kc: jax.Array, seq_len, layer: int, kpages: jax.Array
 ) -> jax.Array:
     """Top-512 global group ids of this device's rows qi [rows, NIDX, DIDX] (the
-    request's last rows up to seq_len) over the indexer cache pages kpages of kc, as the
-    baseline's two DCP halves on one device: SparseCore rows over each half of the
+    request's last rows up to seq_len) over the indexer cache pages kpages of kc, as
+    two DCP halves on one device: SparseCore rows over each half of the
     groups (owned kc pages of DCP rank h via page_indices: half-length rows, no
     cooperative subcores), merged by the dcp_keep_lists rule. Returns [Tl, 1024]: each
     half's winners ascending in its own 512 columns, -1 holes."""
@@ -1254,37 +1261,70 @@ def qsa_local(
         c0 // layout.SP_PAGE + win.off(kv),
     )[None]
     sel = _select_sp_split(qi, kc[0], c0 + (d + 1) * tl, layer, kpages)
+    # The q projection must not wait for the SparseCore bitset: XLA otherwise moves it
+    # there, out of the top-k window it fills.
+    sel, q8, gate = jax.lax.optimization_barrier((sel, q8, gate))
     table = jnp.broadcast_to(vpages, (tl, pages))
-    # q and gate stay [rows, NQ * HD] and the attention kernel applies the gate, so no
-    # relayout copies of q, gate or the output.
-    o = block_sparse_gqa_prefill(
-        q8.reshape(tl, C.NQ, C.HD),
-        sel,
-        pos_l + 1,
-        table,
-        kv[0],
-        ratio=C.COMPRESS,
-        kv_heads=C.NKV,
-        query_block=SP_QUERY_BLOCK,
-        kv_tile=layout.SP_PAGE,
-        bf16_io=True,
-        query_tile=SP_QUERY_TILE,
-        selection_runs=2,  # the split halves' ascending runs
-        gate=gate,
-        out_weight=None if dyn_wo else w["wo"],
+    ow = None if dyn_wo else w["wo"]
+    groups = pages * layout.SP_PAGE // C.COMPRESS
+
+    # q and gate stay [rows, NQ * HD] and the attention kernels apply the gate, so no
+    # relayout copies of q, gate or the output. q8 is reshaped inside the cond branches:
+    # outside, it costs two relayout copies.
+    def tiles(exact: bool = False, out_weight: jax.Array | None = ow) -> jax.Array:
+        return block_sparse_gqa_prefill(
+            q8.reshape(tl, C.NQ, C.HD),
+            sel,
+            pos_l + 1,
+            table,
+            kv[0],
+            ratio=C.COMPRESS,
+            kv_heads=C.NKV,
+            query_block=SP_QUERY_BLOCK,
+            kv_tile=layout.SP_PAGE,
+            bf16_io=True,
+            query_tile=SP_QUERY_TILE,
+            selection_runs=2,  # the split halves' ascending runs
+            gate=gate,
+            out_weight=out_weight,
+            exact=exact,
+        )
+
+    def compact(_) -> jax.Array:
+        y = qsa_compact.attend(
+            q8,
+            gate,
+            sel,
+            pos_l + 1,
+            kv[0],
+            win.off(kv) * layout.SP_PAGE,
+            groups,
+            lambda: tiles(True, None),
+        )
+        return (
+            y if ow is None else jnp.dot(y, ow, preferred_element_type=F32).astype(BF16)
+        )
+
+    # Two exact kernels, chosen by structure: the compact one where the selections
+    # scatter over enough tiles that the tile kernel would walk nearly every tile.
+    o = jax.lax.cond(
+        qsa_compact.scattered(sel, groups, QSA_COMPACT_TILES),
+        compact,
+        lambda _: tiles(),
+        None,
     )
     out = wmm(o, wstk["wo"], li, BF16, hbm_out=True) if dyn_wo else o
     return out, kv, kc
 
 
 # --------------------------------------------------------------------------------------
-# MoE: reused q38mm-baseline fused EP kernels (fp8 row all-gather, push to token owners,
+# MoE: fused EP kernels (moe/: fp8 row all-gather, push to token owners,
 # combine)
 
 
 @shared_trace
 def moe_local(m_in, w, layer: int | jax.Array, rows: tuple[jax.Array, jax.Array]):
-    """Routed experts: the q38mm baseline's fused EP kernel (fp8 rows all-gathered, each
+    """Routed experts: the fused EP kernel (fp8 rows all-gathered, each
     expert's rows pushed back to their token's shard, then combined); w is layer-stacked
     and the kernel indexes the layer (no weight copy). rows: quant_dense_rows(m_in)."""
     ep = jax.lax.axis_size(AX)

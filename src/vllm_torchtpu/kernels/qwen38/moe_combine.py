@@ -30,7 +30,7 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-from vllm_torchtpu.kernels.qwen38.baseline_kernels.moe import host
+from vllm_torchtpu.kernels.qwen38.moe import host
 
 LANES = 128
 TB = 64  # tokens per output step

@@ -126,19 +126,7 @@ def reserve_scheduling_group_ids(count: int) -> int:
     return first
 
 
-def reset_scheduling_group_ids() -> None:
-    """Restarts the ids at 1, for the start of a new compiled program.
-
-    Ids only need to be unique within one program, so the next program can
-    reuse them; resetting makes a program's ids, and so its cache key, the same
-    whatever this process compiled before.
-    """
-    global _scheduling_group_ids
-    with _scheduling_group_ids_lock:
-        _scheduling_group_ids = itertools.count(1)
-
-
-# Slot ids (from the main tree's scheduling_groups.py): slot s owns [SLOT_ID_BASE + s *
+# Slot ids (from kernels/scheduling_groups.py): slot s owns [SLOT_ID_BASE + s *
 # MAX_IDS_PER_SLOT, + MAX_IDS_PER_SLOT), clear of the counter's ids.
 SLOT_ID_BASE = 1 << 20
 MAX_IDS_PER_SLOT = 1 << 16

@@ -20,8 +20,9 @@ prefix count of the token-by-expert pick matrix down the tokens, read at its exp
 Sorted-list place, arrival row and arrival mirror element are that rank plus per-slot
 tables of this shard's own counts; only the mirror element also needs other shards'
 counts (mirror_positions, after the exchange).
-Picks match the baseline select on scores, except that a NaN row picks experts 0..topk-1
-(the baseline picks expert 0 topk times; such a chunk is poisoned anyway).
+Picks match the adaptive_fused_moe router select on scores, except that a NaN row
+picks experts 0..topk-1 (that select picks expert 0 topk times; such a chunk is
+poisoned anyway).
 """
 
 from __future__ import annotations
@@ -39,7 +40,7 @@ from vllm_torchtpu.kernels.qwen38.layout import DIAG_XOR
 
 LANES = 128
 ROWS = 256  # tokens per block
-NEG = -3.0e38  # the baseline select's NaN score
+NEG = -3.0e38  # the router select's NaN score
 INT_MIN = -(2**31)
 HI = -65536  # 0xFFFF0000
 _NT = (((1,), (1,)), ((), ()))
@@ -142,7 +143,7 @@ def _sort_desc(k: list[jax.Array]) -> list[jax.Array]:
 def _select_exact(
     sc: jax.Array, lane_e: jax.Array, lane: jax.Array, topk: int
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """The baseline select on f32 scores [R, E] (max, then lowest expert at it); NaN
+    """The router select on f32 scores [R, E] (max, then lowest expert at it); NaN
     reads as NEG and a picked expert as -inf, so a NaN row picks experts 0, 1, ...
     Returns (scores, experts) at lanes < topk and the picked mask."""
     e = sc.shape[1]
@@ -209,7 +210,7 @@ def _route_kernel(
     # exclusive count + the earlier blocks' counts, per expert). Picks key on the bf16
     # logit (one reduction a pick); the scores of the top topk + 1 by logit must then
     # strictly fall wherever the logits do, else two distinct logits share a score and
-    # the block redoes the baseline's select on scores.
+    # the block redoes the router select on scores.
     for b in range(nb):
         xcp[b].wait()
         r = pl.ds(b * ROWS, ROWS)

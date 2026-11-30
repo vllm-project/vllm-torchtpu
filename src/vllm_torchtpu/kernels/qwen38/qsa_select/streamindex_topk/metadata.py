@@ -21,8 +21,6 @@ import jax.numpy as jnp
 from jax import lax
 from jax.experimental import pallas as pl
 
-from ..tpu_info import tpu_info as _tpu_info
-
 # --------------------------------------------------------------------------- #
 # Context-parallel helpers.
 # --------------------------------------------------------------------------- #
@@ -109,33 +107,6 @@ class MetadataRef:
 def next_power_of_2(x):
     assert x > 0
     return 1 << (x - 1).bit_length()
-
-
-def generate_max_steps(
-    num_seqs: int,
-    max_pages_per_seq: int,
-) -> int:
-    """Calculates upper bound on max_steps based on TPU SMEM capacity."""
-    fixed_bytes = (
-        num_seqs  # seq_lens (int32 per seq)
-        + (num_seqs + 1)  # cu_q_lens (int32 prefix sum array)
-        + (num_seqs * max_pages_per_seq)  # page_indices block table (int32 per page)
-        + 11  # num_steps and other scalar inputs
-    ) * 4  # 4 bytes per int32 element
-
-    tpu_info = _tpu_info()
-    smem_limit_bytes = tpu_info.smem_capacity_bytes - (32 * 1024)
-    smem_limit_bytes //= 2  # Use half of the SMEM for metadata.
-    available_bytes = max(0, smem_limit_bytes - fixed_bytes)
-
-    # MetadataRef contains 3 int32 arrays (batch_tile_idx, bq_idx, bkv_idx)
-    # = 12 bytes per step
-    bytes_per_step = 12
-    max_steps_ub = available_bytes // bytes_per_step
-
-    num_lanes = tpu_info.num_lanes
-    max_steps_ub = max(1, max_steps_ub // num_lanes) * num_lanes
-    return max_steps_ub
 
 
 def compute_batched_seq_metadata(
@@ -268,7 +239,7 @@ def compute_batched_seq_metadata(
             max_q_lens = jnp.max(q_lens_all, axis=-1)
             s_num_bq = jnp.maximum(1, pl.cdiv(max_q_lens, bq_sz)).astype(jnp.int32)
             if skip_empty_seqs:
-                # q38mm-kernidx F2: a tile with no query rows gets no block
+                # A tile with no query rows gets no block
                 # (and so no KV walk), as in the chunked schedule below.
                 s_num_bq = jnp.where(max_q_lens > 0, s_num_bq, 0).astype(jnp.int32)
 

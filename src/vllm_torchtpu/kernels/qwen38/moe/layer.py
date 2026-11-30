@@ -13,10 +13,10 @@
 # limitations under the License.
 """Serving layer for the fused expert-parallel MoE kernel.
 
-q38jax: the baseline's adaptive_fused_moe shard_map body (local_fn) as a
+adaptive_fused_moe's shard_map body (local_fn) as a
 function called inside the caller's shard_map, FP8 format only, singleton
 token-replica groups (sequence-parallel input), identity mesh order, no
-Pallas plan/gather (Q38MM_MOE_PL_GATHER off in the job).
+Pallas plan/gather.
 """
 
 import dataclasses
@@ -28,7 +28,8 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-from vllm_torchtpu.kernels.qwen38.baseline_kernels.moe.host import (
+from vllm_torchtpu.kernels.qwen38.layout import MOE_DIAG
+from vllm_torchtpu.kernels.qwen38.moe.host import (
     HIDDEN_LANE_BLOCK,
     ROWBLK,
     ShardRoutingTables,
@@ -46,13 +47,12 @@ from vllm_torchtpu.kernels.qwen38.baseline_kernels.moe.host import (
     shard_transport_tables_in_blocks,
     token_gather_window_rows,
 )
-from vllm_torchtpu.kernels.qwen38.baseline_kernels.moe.kernel import (
+from vllm_torchtpu.kernels.qwen38.moe.kernel import (
     _quant_apply,
     _row_scale,
     _store_dense_rows,
     build_fused_ep_moe_kernel,
 )
-from vllm_torchtpu.kernels.qwen38.layout import MOE_DIAG
 from vllm_torchtpu.kernels.qwen38.moe_combine import SharedTail, vmem_combine
 from vllm_torchtpu.kernels.qwen38.moe_dispatch import assemble_slab, sort_by_slot
 from vllm_torchtpu.kernels.qwen38.moe_route import (
@@ -333,7 +333,7 @@ def fused_moe_local(
     topk_weights = route.weights[:, :topk]
     row_routes = (
         route.weights[:, topk : topk + 1] > 0
-    )  # finite scores (see the baseline select)
+    )  # finite scores (see the router select)
     if renormalize:
         denom = topk_weights.sum(axis=-1, keepdims=True)
         topk_weights = topk_weights / jnp.where(row_routes, denom, 1.0)

@@ -28,8 +28,8 @@ from jax.experimental.pallas import tpu as pltpu
 
 # The layout constants this kernel is built against, and the host module
 # whose accounting decides what it may declare.
-from vllm_torchtpu.kernels.qwen38.baseline_kernels.moe import host
-from vllm_torchtpu.kernels.qwen38.baseline_kernels.moe.host import (
+from vllm_torchtpu.kernels.qwen38.moe import host
+from vllm_torchtpu.kernels.qwen38.moe.host import (
     FP4,
     FP8,
     FP8_MAX,
@@ -44,7 +44,7 @@ logger = logging.getLogger(__name__)
 
 
 def swigluoai(gate, up, *, alpha=1.702, limit=7.0):
-    """q38jax: copied from the baseline megablox/gmm_v2.py (GPT-OSS activation)."""
+    """From megablox/gmm_v2.py (GPT-OSS activation)."""
     gate = jnp.clip(gate, max=limit)
     up = jnp.clip(up, min=-limit, max=limit)
     glu = gate * jax.nn.sigmoid(alpha * gate)
@@ -52,8 +52,6 @@ def swigluoai(gate, up, *, alpha=1.702, limit=7.0):
 
 
 DN = (((1,), (0,)), ((), ()))
-# The single-axis mesh name the layer's shard_map uses.
-AXIS = "d"
 # Columns of the intermediate the requantization does at a time. Chunking
 # it keeps the live bf16 intermediate down; the width is a tuned choice.
 QCHUNK = 512
@@ -69,7 +67,7 @@ HEIGHT_RUNGS = 4
 # DMA priority the weight refills take, so that they stay off the in-order
 # queue the token gather issues on.
 WEIGHT_DMA_PRIORITY = 1
-# q38jax: the dense wire's local copies (row gather, commit, own-run hop) share that
+# The dense wire's local copies (row gather, commit, own-run hop) share that
 # queue too, off queue 0 where the remote pushes drain at link speed.
 LOCAL_DMA_PRIORITY = 1
 # The collective this kernel's barrier and remote copies belong to. Shared
@@ -137,10 +135,10 @@ def _apply_act(gate, up, act_fn):
     )
 
 
-# q38jax early push: experts of at least this many tiles push each (expert, dest) run as
+# early push: experts of at least this many tiles push each (expert, dest) run as
 # soon as its last tile is committed.
 EARLY_PUSH_MIN_TILES = 8
-# q38jax dense wire: a token row [lane blocks, 128] fp8 travels as row_words = lane
+# dense wire: a token row [lane blocks, 128] fp8 travels as row_words = lane
 # blocks / 4 u32 rows of 128 lanes, word (m, l) = lane blocks 4m..4m+3 at lane l (low
 # byte first), so a run of token rows is ONE contiguous DMA chunk (the [rows, 20, 128]
 # fp8 layout pads each row to a 32-block tile and moves it as its own chunk). The expert
@@ -182,6 +180,7 @@ def _byte_transpose(words, k):
             v = lax.shift_right_logical(v, jnp.uint32(-sh))
         v = v & jnp.uint32(0xFF << (8 * j))
         out = v if out is None else out | v
+    assert out is not None
     return out
 
 
@@ -595,7 +594,7 @@ def _build_fused_ep_moe_kernel(
 ):
     """Build the pallas_call and the function that invokes it.
 
-    q38jax: stacked_layers takes layer-stacked weights/scales [L, G, ...] plus a scalar
+    Stacked_layers takes layer-stacked weights/scales [L, G, ...] plus a scalar
     layer index, so one program serves every layer with no per-layer weight slice copy.
     expert_replicas: the G slots hold G / expert_replicas experts' worth of rows
     (mirrored weights, layer.balanced_slots); the mode heuristics below size on that,
@@ -746,9 +745,9 @@ def _build_fused_ep_moe_kernel(
     # This subsumes the deferred commit drain the same bound used to select:
     # deferring a wait one visit is worth nothing once the wait is gone.
     push_from_vmem = ragged_rows_alloc <= ep * g_rows * tile_m
-    if push_mode in ("vmem", "slab"):  # q38jax: explicit override
+    if push_mode in ("vmem", "slab"):  # Explicit override
         push_from_vmem = push_mode == "vmem"
-    # q38jax dense wire: rows gathered by straight-line DMAs from a full SMEM token
+    # dense wire: rows gathered by straight-line DMAs from a full SMEM token
     # table inside the compute block (their descriptor issue rides in slots the FFN
     # leaves empty), and every row buffer in dense u32 rows. Ships through the slab,
     # never from VMEM.
@@ -788,7 +787,7 @@ def _build_fused_ep_moe_kernel(
         #     tests/kernels/fused_moe/test_fused_ep_moe_v2_tables.py; that test
         #     is what keeps this derivation honest if recv_base ever changes to
         #     track true lengths.
-        # q38jax: contrib takes the slab layout, so the d-major contrib offsets go
+        # Contrib takes the slab layout, so the d-major contrib offsets go
         # unread.
         # Then the row-unit push table, from shard_push_tables_in_rows; all five ride
         # one operand.
@@ -1480,7 +1479,7 @@ def _build_fused_ep_moe_kernel(
                         wait_commits(parity, pending)
 
                     if early_push:
-                        # q38jax: tiles <= t - 2 are committed now (this
+                        # Tiles <= t - 2 are committed now (this
                         # parity's guard, and the other's one tile earlier);
                         # push the runs whose last block landed in tile t - 2
                         # instead of after the whole expert, so a hot

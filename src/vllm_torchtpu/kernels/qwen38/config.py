@@ -37,14 +37,14 @@ TOPK_BLOCKS = BUDGET // COMPRESS  # 512
 SEL = BUDGET + COMPRESS - 1  # 2048 selected + up to 3 open-group tokens
 KV_ROW = COMPRESS * NKV * HD  # one KV cache row: a group of 4 tokens
 
-# QSA parallel layout (the q38mm baseline's): 8 devices, 3 q heads each; devices
+# QSA parallel layout: 8 devices, 3 q heads each; devices
 # 4j..4j+3 hold kv head j, split into 2 context-parallel (DCP) pairs (2i, 2i+1). Token t
 # of a DCP pair lives on pair rank (t // DCP_PAGE) % 2, page t // (2 * DCP_PAGE), row t
 # % DCP_PAGE.
 NDEV = 8
 DCP = 2
 DCP_PAGE = 512
-# fp8 slots of a cache row: K, V, then 2 zero slots (the baseline pairs 2 layers there)
+# fp8 slots of a cache row: K, V, then 2 zero slots (2 layers can share a row)
 KV_SLOTS = 4
 KC_PAGE = 32  # compressed keys per indexer page ([16, 2, KC_LANES] bf16)
 KC_LANES = 128  # = DIDX: unpadded bf16 keys

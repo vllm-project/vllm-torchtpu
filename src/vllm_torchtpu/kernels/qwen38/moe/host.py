@@ -74,10 +74,6 @@ TOKEN_GATHER_TILES_PER_WINDOW = 1
 TOKEN_GATHER_DMA_ALIGNMENT = HIDDEN_LANE_BLOCK
 # The share of the chip's VMEM the kernel may claim.
 VMEM_FRACTION = 0.98
-# The routing tables pack an arrival position and an alignment slot into
-# one word as position * this + slot, so the slot field is this wide and
-# the alignment slots a mesh needs have to fit under it.
-ALIGNMENT_SLOT_FIELD = 64
 
 
 def pow2_shift(m, what):
@@ -109,8 +105,6 @@ def pow2_shift(m, what):
 # shift or a mask; left as a division, they cost that plus the fixup a
 # signed division owes, which this compiler emits and cannot fold away.
 ROWBLK_SHIFT = pow2_shift(ROWBLK, "ROWBLK")
-SLOT_FIELD_SHIFT = pow2_shift(ALIGNMENT_SLOT_FIELD, "ALIGNMENT_SLOT_FIELD")
-SLOT_FIELD_MASK = ALIGNMENT_SLOT_FIELD - 1
 # out_vm and its scale mirror are double-buffered: one tile computes into
 # one parity while the previous tile's commit drains out of the other.
 OUT_PARITIES = 2
@@ -135,11 +129,6 @@ def align_up(v, m):
 def token_gather_window_rows(tile_m):
     """Int32 rows in one aligned HBM-to-SMEM token-gather window."""
     return TOKEN_GATHER_TILES_PER_WINDOW * tile_m + TOKEN_GATHER_DMA_ALIGNMENT
-
-
-def token_gather_smem_bytes(tile_m):
-    """Fixed scalar-memory footprint of the two token-gather windows."""
-    return 2 * token_gather_window_rows(tile_m) * jnp.dtype(jnp.int32).itemsize
 
 
 def mirror_run_tiles(run_start, run_rows, tile_m):
@@ -315,19 +304,6 @@ def weight_form(weight_format):
         ) from None
 
 
-def weight_format_of_dtype(dtype):
-    """The format carrying this weight element type, or None.
-
-    This is the one place a format is DERIVED rather than named, so it is
-    also the one place the enum is constructed from something outside it;
-    everything downstream carries the member this returns.
-    """
-    for weight_format, form in WEIGHT_FORMS.items():
-        if jnp.dtype(form.weight_dtype) == jnp.dtype(dtype):
-            return WeightFormat(weight_format)
-    return None
-
-
 def ragged_stride_bound(num_tokens, topk, e_total, capacity):
     """Per-shard slab rows the no-drop worst case needs: every routed row
     landing on one shard, the row-block alignment padding and one
@@ -352,254 +328,16 @@ def ragged_stride_bound(num_tokens, topk, e_total, capacity):
     return align_up(num_tokens * topk + (ROWBLK - 1) * e_total + capacity, capacity)
 
 
-def gather_clamp_bounds(T):
-    """The (low, high) token numbers the routing gather table is clipped to.
-
-    A function rather than an expression inside build_routing_tables so the
-    bound has a witness: the interesting value is T = 0, which the table
-    builder refuses before it gets here, so nothing that goes through the
-    builder can check what this returns there.
-
-    Both bounds matter, and the upper one has to be floored at zero to say
-    anything at all. At T = 0 the natural bound is T - 1 = -1, and numpy --
-    which jax follows -- makes a lower bound above the upper bound yield the
-    UPPER bound, so clipping to (0, -1) returns -1 for every entry: the one
-    line that exists to keep the gather in bounds is what puts it out of
-    them, and bounds checks are off by construction so nothing downstream
-    re-checks. At every T the builder accepts this is the identical pair it
-    always was.
-    """
-    return 0, max(T - 1, 0)
-
-
-class RoutingTables(NamedTuple):
-    """Where every routed (token, expert) pair computes, and where it lands.
-
-    One shard's kernel operands are cut from these by the three shard_
-    functions below, which is why the whole set is replicated rather than
-    sharded.
-    """
-
-    # [T, K]: the arrival row each token's k-th selection comes back on.
-    arrival_row: jax.Array
-    # [T, K]: the arrival MIRROR element that row's scale comes back in.
-    mirror_row: jax.Array
-    # [E, ep]: mirror sublanes one (expert, dest) push carries.
-    run_tiles: jax.Array
-    # [T * K]: the slab row each routed pair computes on.
-    slab_row: jax.Array
-    # [E, ep]: true rows of expert e whose tokens shard d owns.
-    run_rows: jax.Array
-    # [E, ep]: the same runs, each padded up to a whole ROWBLK.
-    run_rows_aligned: jax.Array
-    # [E, ep]: where each padded run starts inside its expert's slab.
-    run_start_aligned: jax.Array
-    # [source, g, dest]: rows one (expert, dest) push carries.
-    region_rows: jax.Array
-    # [dest, source, g]: the arrival row that push lands on.
-    recv_base: jax.Array
-    # [dest]: arrival rows a shard receives, its own rows included.
-    recv_rows: jax.Array
-    # [E]: padded rows per expert.
-    expert_rows_aligned: jax.Array
-    # [E]: where each expert's slab starts.
-    expert_base: jax.Array
-    # Slab rows one shard is allocated.
-    rows_alloc: int
-
-    @property
-    def pair_grid(self):
-        """(tokens, selections) the plan was built over."""
-        return self.arrival_row.shape
-
-
-def _lookup_per_pair(table, expert_blocks, bins):
-    """``table[b, expert_blocks[b, i]]`` -- one value per routed pair.
-
-    The one-hot select-and-sum spelling is deliberate. At the served shape,
-    lowering this lookup as a gather cuts FLOPs but increases device traffic
-    by more than an order of magnitude.
-    """
-    return jnp.sum(
-        jnp.where(
-            expert_blocks[:, :, None] == bins[None, None, :], table[:, None, :], 0
-        ),
-        axis=2,
-    )
-
-
-def _refuse_bad_plan_args(T, K, *, e_total, ep, t_local, block, tile_m):
-    """Argument checks shared by the replicated and sharded plan builders."""
-    n = T * K
-    if T < 1:
-        raise ValueError(
-            "the routing tables need at least one token; an empty batch "
-            "builds a gather table with no in-bounds row to clamp to"
-        )
-    if e_total % ep:
-        raise ValueError(
-            f"expert count {e_total} is not divisible by the expert-parallel width {ep}"
-        )
-    if (ROWBLK - 1) * (ep - 1) >= ALIGNMENT_SLOT_FIELD:
-        raise ValueError(
-            f"ep={ep} needs up to {(ROWBLK - 1) * (ep - 1)} alignment slots "
-            f"and the routing tables pack them into {ALIGNMENT_SLOT_FIELD}; "
-            f"widths up to {1 + (ALIGNMENT_SLOT_FIELD - 1) // (ROWBLK - 1)} "
-            "are representable"
-        )
-    max_pos = n + (ROWBLK - 1) * e_total
-    if max_pos * ALIGNMENT_SLOT_FIELD >= 2**31:
-        raise ValueError(
-            f"the routing tables would carry up to {max_pos} arrival rows "
-            f"per shard, and packing one alongside a {ALIGNMENT_SLOT_FIELD}"
-            f"-wide alignment slot holds {2**31 // ALIGNMENT_SLOT_FIELD}: "
-            f"past that the two fields corrupt each other silently"
-        )
-    if n % block:
-        raise ValueError(
-            f"the {n} routed pairs are not a whole number of "
-            f"{block}-pair routing blocks"
-        )
-    if (t_local * K) % block:
-        raise ValueError(
-            f"this shard's {t_local * K} routed pairs are not a "
-            f"whole number of {block}-pair routing blocks"
-        )
-    if tile_m % ROWBLK:
-        raise ValueError(
-            f"tile height {tile_m} is not a whole number of {ROWBLK}-row blocks"
-        )
-
-
-def build_routing_tables(
-    topk_idx, *, e_total, ep, t_local, block, tile_m, shard_stride
-):
-    """Assign every routed (token, expert) pair the slab row it computes on."""
-    # topk_idx [T, K] i32 expert ids, all-gathered. Rows order by expert then
-    # by owning shard, each run padded to ROWBLK.
-    T, K = topk_idx.shape
-    n = T * K
-    g_local = e_total // ep
-    _refuse_bad_plan_args(
-        T, K, e_total=e_total, ep=ep, t_local=t_local, block=block, tile_m=tile_m
-    )
-    expert_of_pair = topk_idx.reshape(-1).astype(jnp.int32)
-    n_blocks = n // block
-    expert_blocks = expert_of_pair.reshape(n_blocks, block)
-    bins = jnp.arange(e_total, dtype=jnp.int32)
-
-    block_hist = jnp.sum(
-        (expert_blocks[:, :, None] == bins[None, None, :]).astype(jnp.int32), axis=1
-    )  # [n_blocks, E]
-    block_off = jnp.cumsum(block_hist, axis=0) - block_hist  # excl over blocks
-    base_per_slot = _lookup_per_pair(
-        block_off, expert_blocks, bins
-    )  # [n_blocks, block]
-    eq = expert_blocks[:, :, None] == expert_blocks[:, None, :]
-    tri = jnp.tril(jnp.ones((block, block), dtype=jnp.bool_), k=-1)
-    rank = jnp.sum((eq & tri[None]).astype(jnp.int32), axis=2)
-    pair_rank = (base_per_slot + rank).reshape(-1)  # [n] rank in its expert
-
-    blocks_per_dest = (t_local * K) // block
-    rows_by_dest = block_hist.reshape(ep, blocks_per_dest, e_total).sum(axis=1)
-    run_rows = rows_by_dest.T  # [E, ep]
-    run_start = jnp.cumsum(run_rows, axis=1) - run_rows  # excl over d
-
-    # Rounding up to a whole block: one add and one mask, where the
-    # negate-divide-negate spelling owed a signed division's fixup.
-    run_rows_aligned = (run_rows + (ROWBLK - 1)) & jnp.int32(-ROWBLK)
-    run_start_aligned = jnp.cumsum(run_rows_aligned, axis=1) - run_rows_aligned
-    slot_shift = run_start_aligned - run_start  # slot = pair_rank + shift
-
-    # Ragged expert slabs: shard s owns rows [s*stride, (s+1)*stride).
-    expert_rows_aligned = run_rows_aligned.sum(axis=1)  # [E] 8-aligned
-    if shard_stride % tile_m:
-        raise ValueError(
-            f"the per-shard slab stride {shard_stride} is not a "
-            f"whole number of {tile_m}-row tiles"
-        )
-    rows_by_shard = expert_rows_aligned.reshape(ep, g_local)
-    local_base = jnp.cumsum(rows_by_shard, axis=1) - rows_by_shard  # [s, G]
-    expert_base = (
-        local_base + (jnp.arange(ep, dtype=jnp.int32)[:, None] * shard_stride)
-    ).reshape(e_total)
-    rows_alloc = ep * shard_stride
-
-    # Every push is per expert, so a receive region is one (source, expert)
-    # run: region_rows is run_rows_aligned read as [source, expert, dest].
-    region_rows = run_rows_aligned.reshape(ep, g_local, ep)  # [s, g, d]
-    rows_per_dest = region_rows.transpose(2, 0, 1).reshape(ep, ep * g_local)
-    recv_base = (jnp.cumsum(rows_per_dest, axis=1) - rows_per_dest).reshape(
-        ep, ep, g_local
-    )  # [d, s, g]
-    recv_rows = rows_per_dest.sum(axis=1)  # [d] incl. self
-
-    pos_shift = recv_base.transpose(1, 2, 0).reshape(e_total, ep) - run_start
-    dest_of_block = (jnp.arange(n_blocks, dtype=jnp.int32) * block) // (t_local * K)
-
-    # One packed pass over both shifts; the ragged expert base needs its
-    # own select-sum because its value range is too wide for the word.
-    packed = pos_shift * ALIGNMENT_SLOT_FIELD + slot_shift
-    packed_blocks = jnp.take(packed.T, dest_of_block, axis=0)  # [n_blocks, E]
-    packed_sel = _lookup_per_pair(packed_blocks, expert_blocks, bins).reshape(-1)
-    base_of_pair = _lookup_per_pair(
-        jnp.broadcast_to(expert_base[None, :], (n_blocks, e_total)), expert_blocks, bins
-    ).reshape(-1)
-    # Unpacking the two fields of the packed word: the position is the
-    # high part and the slot is the low part, which is a shift and a mask.
-    pos = pair_rank + jnp.right_shift(packed_sel, SLOT_FIELD_SHIFT)
-    slot = pair_rank + (packed_sel & SLOT_FIELD_MASK)
-
-    # The mirror position: the pair's offset within its run, past the lane
-    # its source tile's sublane starts on. Its own select-sum -- the packed
-    # word above is full.
-    run_tiles = mirror_run_tiles(run_start_aligned, run_rows_aligned, tile_m)
-    shift = pow2_shift(tile_m, "tile_m")
-    rb = recv_base.transpose(1, 2, 0).reshape(e_total, ep)
-    mirror_shift = (
-        (jnp.right_shift(rb, shift) + 2 * jnp.arange(e_total, dtype=jnp.int32)[:, None])
-        * tile_m
-        + (run_start_aligned & (tile_m - 1))
-        - run_start
-    )
-    mirror_blocks = jnp.take(mirror_shift.T, dest_of_block, axis=0)
-    mirror_row = pair_rank + _lookup_per_pair(
-        mirror_blocks, expert_blocks, bins
-    ).reshape(-1)
-
-    slab_row = base_of_pair + slot  # always < total
-
-    return RoutingTables(
-        arrival_row=pos.reshape(T, K),
-        mirror_row=mirror_row.reshape(T, K),
-        run_tiles=run_tiles,
-        slab_row=slab_row,
-        run_rows=run_rows,
-        run_rows_aligned=run_rows_aligned,
-        run_start_aligned=run_start_aligned,
-        region_rows=region_rows,
-        recv_base=recv_base,
-        recv_rows=recv_rows,
-        expert_rows_aligned=expert_rows_aligned,
-        expert_base=expert_base,
-        rows_alloc=rows_alloc,
-    )
-
-
 class ShardRoutingTables(NamedTuple):
     """One shard's complementary slices of the routing plan.
 
-    ``pos`` contains only this shard's token rows. ``slab_row`` contains a
-    live row only for this shard's experts and an out-of-range sentinel for
-    every other pair. The remaining small tables are shared with
-    ``RoutingTables`` and are reconstructed from an ``[ep, e_total]`` count
-    table.
+    pos contains only this shard's token rows. The small tables are
+    reconstructed from an [ep, e_total] count table.
     """
 
     pos: jax.Array
     mirror_pos: jax.Array
     run_tiles: jax.Array
-    slab_row: jax.Array | None
     run_rows: jax.Array
     run_rows_aligned: jax.Array
     run_start_aligned: jax.Array
@@ -668,7 +406,6 @@ def routing_tables_from_counts(
         pos=pos,
         mirror_pos=mirror_pos,
         run_tiles=mirror_run_tiles(c.run_start_aligned, c.run_rows_aligned, tile_m),
-        slab_row=None,
         **c._asdict(),
         rows_alloc=ep * shard_stride,
         n_tokens=n_tokens,
@@ -683,71 +420,6 @@ def shard_expert_slabs(routing, me, *, e_total, ep):
     base_g = lax.dynamic_slice(routing.expert_base, (me * g_local,), (g_local,))
     base = base_g - base_g[0]
     return rows.astype(jnp.int32), base.astype(jnp.int32)
-
-
-def local_slab_rows(routing, me, *, shard_stride):
-    """`routing.slab_row` rebased onto shard `me`'s own slab.
-
-    A pair that computes on another shard is sent past the end of this
-    shard's slab, so a scatter through this index carrying mode="drop"
-    writes only the rows this shard will read. The off-shard pairs are
-    dropped rather than accumulated onto a sink row, because every shard but
-    one owns most of the pairs and a sink would take (ep - 1) / ep of them
-    as write conflicts on a single row.
-
-    The index is never negative: a row below this shard's slab is mapped to
-    shard_stride, not to a negative offset, because jax indexing wraps a
-    negative index around the destination instead of dropping it.
-    """
-    if routing.slab_row is None:
-        raise ValueError(
-            "local_slab_rows: the routing plan was built without gathered pairs"
-        )
-    base = me * shard_stride
-    return jnp.where(
-        routing.slab_row < base, jnp.int32(shard_stride), routing.slab_row - base
-    )
-
-
-def shard_token_gather(routing, me, *, shard_stride, rows=None):
-    """The token number each of shard `me`'s slab rows computes, [stride].
-
-    `rows` is the destination slab row of each routed pair, which is derived
-    here when the caller does not hold it already; passing it in keeps both
-    slab scatters on one index.
-
-    The scatter runs against this shard's slab alone rather than against the
-    replicated ep-wide slab followed by a slice, which built seven eighths
-    of its result to discard it. What the kernel receives is unchanged.
-
-    The kernel fetches an input row by this table value with bounds checks
-    off, so the one index that reaches memory is clamped here rather than
-    trusted. An expert id outside [0, e_total) would land two pairs on one
-    row and sum their token numbers; the acceptance check refuses a gating
-    width that could produce one, and this is the backstop for it. Clipped
-    on BOTH sides, to the bounds gather_clamp_bounds names -- see there for
-    why the upper one is floored at zero. build_routing_tables refuses T = 0
-    before any of this; the clip is written so that it would hold on its own.
-    """
-    T, K = routing.pair_grid
-    # The token number of each routed pair is a counted repeat, not a
-    # division: pair i belongs to token i // K, which is the token index
-    # broadcast K times. K is the selection width and need not be a power
-    # of two, so this is the spelling that removes the division rather
-    # than the one that shifts it.
-    token_of_pair = jnp.broadcast_to(
-        jnp.arange(T, dtype=jnp.int32)[:, None], (T, K)
-    ).reshape(-1)
-    row = (
-        local_slab_rows(routing, me, shard_stride=shard_stride)
-        if rows is None
-        else rows
-    )
-    gather_lo, gather_hi = gather_clamp_bounds(T)
-    scattered = (
-        jnp.zeros((shard_stride,), jnp.int32).at[row].add(token_of_pair, mode="drop")
-    )
-    return jnp.clip(scattered, jnp.int32(gather_lo), jnp.int32(gather_hi))
 
 
 def expert_visit_list(rows, g_local):
@@ -965,7 +637,7 @@ def shard_count_vector(routing, expert_rows, me, *, e_total, ep):
 
 
 def tpu_info():
-    """q38jax: the device record, or TPU7x's when compiling on a CPU host against a TPU
+    """The device record, or TPU7x's when compiling on a CPU host against a TPU
     target."""
     if _tpu_info_mod.is_tpu_device():
         return pltpu.get_tpu_info()
@@ -975,27 +647,6 @@ def tpu_info():
 def vmem_limit():
     """VMEM budget for the kernel, read from this generation's capacity."""
     return int(tpu_info().vmem_capacity_bytes * VMEM_FRACTION)
-
-
-# The oldest chip generation this kernel has been built and measured on.
-# Everything below reads its geometry off the device record, so an earlier
-# generation produces a kernel that compiles and runs and has never been
-# correctness-checked or timed anywhere. The number is written down here
-# rather than at the serving adapter, because it is a statement about what
-# this kernel has been run on.
-MIN_GENERATION = 7
-
-
-def chip_generation(info=None):
-    """The generation of the chip this build is for.
-
-    Read off the same device record the VMEM accounting reads, so a host
-    with no chip to name raises here the way it raises there, and one
-    guard in the caller answers for both.
-    """
-    if info is None:
-        info = tpu_info()
-    return info.generation
 
 
 def array_vmem_bytes(shape, dtype, info):

@@ -18,7 +18,7 @@ Each weight column block is [nn normed head lanes | nr raw lanes] (wq: one head'
 gate], wk: both k heads, widx: [4 iq heads | k_raw]); the kernel writes the normed part
 roped and the raw part as is, both bf16, so neither the f32 projection nor a norm / rope
 pass goes through HBM.
-The baseline tree has no fused projection prologue to reuse: its QSA runs XLA gemma_norm
+The repo has no fused projection prologue to reuse: qwen4_exp's QSA runs XLA gemma_norm
 / main_rope, and its index RoPE kernel (rope only, Triton FMA rounding contract) neither
 projects nor normalizes, nor matches the reference's rope rounding.
 """

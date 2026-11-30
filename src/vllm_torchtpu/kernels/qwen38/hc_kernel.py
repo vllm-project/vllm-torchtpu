@@ -30,10 +30,10 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.qwen38 import config as C
-from vllm_torchtpu.kernels.qwen38.baseline_kernels.moe.host import HIDDEN_LANE_BLOCK
-from vllm_torchtpu.kernels.qwen38.baseline_kernels.moe.kernel import FP8_PER_WORD
-from vllm_torchtpu.kernels.qwen38.baseline_kernels.moe.layer import quant_dense_tile
 from vllm_torchtpu.kernels.qwen38.config import BF16, F32
+from vllm_torchtpu.kernels.qwen38.moe.host import HIDDEN_LANE_BLOCK
+from vllm_torchtpu.kernels.qwen38.moe.kernel import FP8_PER_WORD
+from vllm_torchtpu.kernels.qwen38.moe.layer import quant_dense_tile
 
 _VMEM_LIMIT = 60 * 1024 * 1024
 _NT = (((1,), (1,)), ((), ()))  # a @ b.T: wd / wi arrive transposed (see combine_mix)
