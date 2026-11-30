@@ -38,12 +38,13 @@ from vllm_torchtpu.kernels.qwen38 import fast_decode, hc_kernel, layout
 from vllm_torchtpu.kernels.qwen38.config import BF16, F32, FP8
 from vllm_torchtpu.kernels.qwen38.decode_layout import VERIFY, Geom
 from vllm_torchtpu.kernels.qwen38.layout import AX, SP_PAGE
+from vllm_torchtpu.kernels.qwen38.lm_head_top1 import shard_top1
 from vllm_torchtpu.kernels.qwen38.moe_decode import moe_decode
 from vllm_torchtpu.kernels.qwen38.numerics import bf16, gemma_rms, mm, rope, to_fp8
 from vllm_torchtpu.kernels.qwen38.qsa_decode import chunk_lists, sparse_attention
 
 K = VERIFY - 1  # draft tokens per step
-VOCAB_PAD = C.NDEV * 243 * 128  # 248832: 128-lane vocab shards
+VOCAB_PAD = C.NDEV * 27 * 1152  # 248832: whole lm_head_top1 tiles per shard
 
 
 def _s(
@@ -121,17 +122,8 @@ def top1(
     (f32: ties from accumulation order vanish). Returns (ids int32 [T], max logit f32
     [T]), replicated."""
     hg = jax.lax.all_gather(h, AX, tiled=True)
-    vl = lm_head.shape[0]
-    lg = jax.lax.dot_general(
-        hg, lm_head, (((1,), (1,)), ((), ())), preferred_element_type=F32
-    )
-    if bf16_logits:
-        lg = bf16(lg).astype(F32)
-    base = jax.lax.axis_index(AX).astype(jnp.int32) * vl
-    col = base + jax.lax.iota(jnp.int32, vl)
-    lg = jnp.where(col[None] < C.VOCAB, lg, -jnp.inf)
-    m = jnp.max(lg, -1)
-    i = jnp.argmax(lg, -1).astype(jnp.int32) + base
+    base = jax.lax.axis_index(AX).astype(jnp.int32) * lm_head.shape[0]
+    m, i = shard_top1(hg, lm_head, base, C.VOCAB, bf16_logits)
     words = jnp.stack([jax.lax.bitcast_convert_type(m, jnp.int32), i], -1)
     words = jax.lax.all_gather(words, AX)  # [NDEV, T, 2]
     vals = jax.lax.bitcast_convert_type(words[..., 0], F32)
