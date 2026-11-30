@@ -427,16 +427,7 @@ class DecodeSlots:
         live = plan.slots != self.config.null_slot
         self._scalars[plan.slots[live], _COL_NUM_COMPUTED] = plan.new_num_computed[live]
         self._ready[plan.slots[live]] = plan.produced[live]
-        plan_dev = plan.to_device(runner)
-        fn = _write_back_compiled if plan_dev.device.type == "tpu" else _write_back_impl
-        with torch.no_grad():
-            fn(
-                plan_dev,
-                sampled,
-                self.num_computed,
-                self.last_token,
-                self.config.null_slot,
-            )
+        self._write_back(plan.to_device(runner), sampled)
 
     def precompile(self, runner: Any) -> list[tuple]:
         """Runs every write program once per request bucket on all-null rows,
@@ -457,18 +448,24 @@ class DecodeSlots:
                 keys.append(block_write_key(gid, num_rows))
             plan = np.zeros((num_rows, 4), dtype=np.int32)
             plan[:, 0] = null_slot
-            fn = _write_back_compiled if device.type == "tpu" else _write_back_impl
-            with torch.no_grad():
-                fn(
-                    # As `StockChunkPlan.to_device`: a view of a flat upload.
-                    torch.from_numpy(plan.reshape(-1)).to(device).view(num_rows, 4),
-                    torch.zeros((num_rows, 1), dtype=torch.int64).to(device),
-                    self.num_computed,
-                    self.last_token,
-                    null_slot,
-                )
+            self._write_back(
+                # As `StockChunkPlan.to_device`: a view of a flat upload.
+                torch.from_numpy(plan.reshape(-1)).to(device).view(num_rows, 4),
+                torch.zeros((num_rows, 1), dtype=torch.int64).to(device),
+            )
             keys.append(write_back_key(num_rows))
         return keys
+
+    def _write_back(self, plan: torch.Tensor, sampled: torch.Tensor) -> None:
+        fn = _write_back_compiled if plan.device.type == "tpu" else _write_back_impl
+        with torch.no_grad():
+            fn(
+                plan,
+                sampled,
+                self.num_computed,
+                self.last_token,
+                self.config.null_slot,
+            )
 
     def _write_scalar_rows(self, staged: torch.Tensor) -> None:
         fn = (
