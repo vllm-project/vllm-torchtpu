@@ -879,11 +879,14 @@ def _kernel(
         """Waits for `copy_rows` of `group`."""
         if windows:
             pl.when(fits)(row_copy(slot, 0, window).wait)
-        count = jnp.where(fits, 0, work_count_ref[group])
-        n = 1
-        while n <= pages_per_step:
-            pl.when((count & n) != 0)(row_copy(slot, 0, n * _TABLE_ROW).wait)
-            n *= 2
+
+        @pl.when(jnp.logical_not(fits))
+        def _rows():  # one wait per set bit of the row count
+            count = work_count_ref[group]
+            n = 1
+            while n <= pages_per_step:
+                pl.when((count & n) != 0)(row_copy(slot, 0, n * _TABLE_ROW).wait)
+                n *= 2
 
     def row_page(slot, g, key, fits, start):
         word = page_table_lib.word_index(page_table_ref, key)
@@ -1411,6 +1414,11 @@ def _kernel(
             local_limit = local_limit_ref[...]
             keys, values, masks, k_scales, v_scales = [], [], [], [], []
             limits = []
+            # Streamed 4-bit groups take every page's token matches from one
+            # MXU pass (below) instead of a cross-lane max per page, whose
+            # serial XLU chain set the decode step's critical path.
+            mxu_hits = fp4 and not cached
+            pages = []
             for g in range(width):
                 if from_bf16:
                     entry = work_page_ref[msa_attention._slot(meta, pages_per_step, g)]
@@ -1419,14 +1427,18 @@ def _kernel(
                     kv_ref, scale_ref = None, scale_buf_ref.at[slot]
                 else:
                     page, kv_ref, scale_ref = group_page(g)
-                # 0/1 and slot-count maxima in f32: an int32 cross-lane max
-                # lowers to two serial f32 passes (high and low 16 bits).
-                hit = jnp.max(
-                    (selected == page).astype(jnp.float32), axis=1, keepdims=True
-                )
-                limit = jnp.where(local_page == page, local_limit, page_size)
-                limit = jnp.where((page >= 0) & (hit > 0), limit, 0)  # [Bq, 1]
-                seen = jnp.max(limit.astype(jnp.float32)).astype(jnp.int32)
+                pages.append(page)
+                if not mxu_hits:
+                    # 0/1 and slot-count maxima in f32: an int32 cross-lane max
+                    # lowers to two serial f32 passes (high and low 16 bits).
+                    hit = jnp.max(
+                        (selected == page).astype(jnp.float32), axis=1, keepdims=True
+                    )
+                    limit = jnp.where(local_page == page, local_limit, page_size)
+                    limit = jnp.where((page >= 0) & (hit > 0), limit, 0)  # [Bq, 1]
+                    seen = jnp.max(limit.astype(jnp.float32)).astype(jnp.int32)
+                    masks.append(slots < limit)  # [Bq, S]
+                    limits.append(limit)
                 if fp4:
                     # Stale or unwritten slots hold finite int4 values and
                     # scales that `_fp4_page` reads as 0 when non-finite, so
@@ -1481,8 +1493,24 @@ def _kernel(
                     values.append(rows[:, head_dim:])
                 if not fp4:
                     keys.append(rows[:, :head_dim])
-                masks.append(slots < limit)  # [Bq, S]
-                limits.append(limit)
+            if mxu_hits:
+                # Matches of each token's selection, per page and already
+                # broadcast over its slots ([W * Bq, S]; 0/1 terms and counts
+                # are exact in bf16 / f32).
+                hits = jax.lax.dot_general(
+                    jnp.concatenate(
+                        [(selected == page).astype(jnp.bfloat16) for page in pages]
+                    ),
+                    jnp.ones((selected.shape[1], page_size), jnp.bfloat16),
+                    (((1,), (0,)), ((), ())),
+                    preferred_element_type=jnp.float32,
+                )
+                for g, page in enumerate(pages):
+                    hit = hits[g * block_q : (g + 1) * block_q]
+                    limit = jnp.where(local_page == page, local_limit, page_size)
+                    limit = jnp.where((page >= 0) & (hit > 0), limit, 0)
+                    masks.append(slots < limit)  # [Bq, S]
+                    limits.append(limit)
             k = jnp.concatenate(keys, axis=0)
             v = jnp.concatenate(values, axis=0)
             token_mask = jnp.concatenate(masks, axis=1)
