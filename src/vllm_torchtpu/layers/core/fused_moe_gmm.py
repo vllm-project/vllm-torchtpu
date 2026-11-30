@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import dataclasses
 import functools
 
 import jax
@@ -23,7 +24,12 @@ from vllm_torchtpu.kernels.experimental.moe_dense_expert import (
     can_use_dense_expert,
     dense_expert_moe,
 )
-from vllm_torchtpu.kernels.megablox.gmm_v2 import get_packing_factor, gmm_v2
+from vllm_torchtpu.kernels.megablox.gmm_v2 import (
+    calculate_tiling,
+    get_packing_factor,
+    gmm_mlp_v2,
+    gmm_v2,
+)
 from vllm_torchtpu.kernels.megablox.moe_onehot_unpermute import (
     blockwise_onehot_unpermute,
     can_use_blockwise_onehot_unpermute,
@@ -38,6 +44,7 @@ from vllm_torchtpu.kernels.sparse_core.ragged_gather_reduce_v3 import (
     ragged_gather_reduce as ragged_gather_reduce_v3,
 )
 from vllm_torchtpu.kernels.sparse_core.ragged_gather_reduce_v3 import (
+    packed_gather_words,
     token_block_alignment,
 )
 from vllm_torchtpu.kernels.sparse_core.ragged_gather_v2 import ragged_gather_v2
@@ -85,6 +92,13 @@ _COUNTING_SORT_BLOCK = 512
 # Ragged permute keeps the packed sort so SparseCore gather overlap is
 # unchanged, and past one block the scatter costs more than that sort.
 _COUNTING_SORT_SCATTER_MAX_ROWS = _COUNTING_SORT_BLOCK
+# The non-EP path has 513 buckets (512 experts plus the sentinel), so its
+# counting sort takes the next block size up.
+_NONEP_COUNTING_SORT_BLOCK = 1024
+# Largest gather source table measured in VMEM on v7x: a bf16[3200, 2560]
+# source carries S(1) in the aa1 prefill xprof and gathers at ~4.2 ns per row;
+# bf16[6400, 2560] stays in HBM and gathers at ~36 ns per row.
+_NONEP_GATHER_SOURCE_BYTES = 3200 * 2560 * 2
 
 
 def resolve_onehot_permute_threshold() -> int:
@@ -197,6 +211,50 @@ def quantize_to_native_fp4_kmajor(
     return packed, scale
 
 
+@functools.lru_cache(maxsize=None)
+def tiling_with_tile_m(tile_m: int):
+    """gmm_v2's default tiling with ``tile_m`` rows per m-tile (one cached
+    function per value, so it is a stable static argument). A tile boundary
+    inside an expert's rows streams that expert's weights once more, so
+    larger m-tiles stream fewer weight bytes. The bucket base grows with the
+    tile to keep at most four row buckets. Only the m-tiling changes: every
+    row is computed exactly as before."""
+
+    def tiling(dims, lhs_cfgs, rhs_cfgs, vmem_limit_bytes, fuse_act=None):
+        t = calculate_tiling(dims, lhs_cfgs, rhs_cfgs, vmem_limit_bytes, fuse_act)
+        tm = min(tile_m, align_to_multiple(dims.size_m, t.bucket_base))
+        if tm == t.tile_m or tm % t.bucket_base:
+            return t
+        return dataclasses.replace(
+            t, tile_m=tm, bucket_base=max(t.bucket_base, tm // 4)
+        )
+
+    return tiling
+
+
+@functools.lru_cache(maxsize=None)
+def tiling_with_bucket(tile_m: int, bucket: int):
+    """tiling_with_tile_m(tile_m) (default tiling when 0) with a row-bucket
+    base of ``bucket`` rows when it is finer than the default and divides the
+    m-tile. A visit computes its m-tile's rows rounded up to a bucket; at
+    prefill sizes an expert has ~125 rows, so with the default 128-row base
+    most visits compute 256 rows. Every row is computed exactly as before
+    (rows are independent), only fewer padding rows are."""
+    base_tiling = tiling_with_tile_m(tile_m) if tile_m else calculate_tiling
+
+    def tiling(dims, lhs_cfgs, rhs_cfgs, vmem_limit_bytes, fuse_act=None):
+        t = base_tiling(dims, lhs_cfgs, rhs_cfgs, vmem_limit_bytes, fuse_act)
+        if not bucket or bucket >= t.bucket_base or t.tile_m % bucket:
+            return t
+        return dataclasses.replace(t, bucket_base=bucket)
+
+    return tiling
+
+
+def align_to_multiple(x: int, a: int) -> int:
+    return -(-x // a) * a
+
+
 def gmm_wrapper(
     lhs,
     rhs,
@@ -208,6 +266,13 @@ def gmm_wrapper(
     fuse_act=None,
     preferred_element_type=None,
     rhs_quant_dtype=None,
+    n_window=None,
+    tile_m=0,
+    hoist_lhs_quant=False,
+    rhs_split=1,
+    experts_per_visit=1,
+    pack_out=False,
+    bucket=0,
 ):
     # fp4 weights: keep bf16 activations. Quantizing activations to fp8 collapses
     # fp4 accuracy (error compounds across MoE layers) with no decode speedup
@@ -228,11 +293,52 @@ def gmm_wrapper(
         preferred_element_type=preferred_element_type,
         maybe_quantize_lhs=not is_fp4_weight,
         rhs_quant_dtype=rhs_quant_dtype,
+        n_window=n_window,
+        **({"tile_info": tiling_with_bucket(tile_m, bucket)} if bucket
+           else {"tile_info": tiling_with_tile_m(tile_m)} if tile_m else {}),
+        **({"hoist_lhs_quant": True} if hoist_lhs_quant else {}),
+        **({"rhs_split": rhs_split} if rhs_split > 1 else {}),
+        **({"experts_per_visit": experts_per_visit} if experts_per_visit > 1 else {}),
+        **({"pack_out": True} if pack_out else {}),
+    )
+
+
+def mlp_wrapper(
+    x,
+    w1,
+    w1_scale,
+    w2,
+    w2_scale,
+    group_sizes,
+    *,
+    fuse_act,
+    rhs_quant_dtype=None,
+    tile_m=0,
+    bucket=0,
+    experts_per_visit=1,
+    pack_out=False,
+):
+    """Both non-EP GMMs as one fused expert-MLP kernel (gmm_v2.gmm_mlp_v2,
+    TPU_MOE_NONEP_FUSED_MLP): bit-identical to gmm_wrapper(gmm_wrapper(x, w1,
+    fuse_act), w2) with the same tiling. Raises ValueError where the two GMMs'
+    tilings cannot share one pipeline (the caller falls back)."""
+    tile_info = (
+        tiling_with_bucket(tile_m, bucket) if bucket
+        else tiling_with_tile_m(tile_m) if tile_m else None
+    )
+    return gmm_mlp_v2(
+        x, w1, w2, group_sizes, w1_scale, w2_scale,
+        fuse_act=fuse_act,
+        tile_info1=tile_info,
+        tile_info2=tile_info,
+        rhs_quant_dtype=rhs_quant_dtype,
+        pack_out=pack_out,
+        experts_per_visit=experts_per_visit,
     )
 
 
 def _counting_sort_positions(
-    sort_keys: jax.Array, num_buckets: int
+    sort_keys: jax.Array, num_buckets: int, block: int = _COUNTING_SORT_BLOCK
 ) -> tuple[jax.Array | None, jax.Array | None]:
     """Stable counting sort: row -> its position in the sorted order.
 
@@ -244,7 +350,7 @@ def _counting_sort_positions(
     fall out of the same histogram, which is exactly `group_sizes`.
     """
     m = sort_keys.shape[0]
-    block = min(_COUNTING_SORT_BLOCK, m)
+    block = min(block, m)
     if num_buckets > block:
         # XLA miscompiles the rank matmul here on jaxlib 0.10.2 + libtpu
         # 0.0.44.1: under jit the positions come back not a permutation. Only
@@ -338,8 +444,17 @@ def prepare_routed_gmm_inputs(
     onehot_moe_permute_threshold: int = 0,
     skip_padded_tokens: bool = False,
     row_info: jax.Array | None = None,
+    nonep_permute: str = "sorts",
+    nonep_gather: str = "xla",
+    nonep_gather_cols: int = 0,
+    nonep_gather_chunk: int = 16384,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
     """Prepare the local-only routing layout using already-local expert ids.
+
+    ``nonep_permute`` and ``nonep_gather`` select how the non-EP path above the
+    single-sort row cap builds its permutation and gathers the routed rows
+    (``TPU_MOE_NONEP_PERMUTE``, ``TPU_MOE_NONEP_GATHER``). Every choice gives
+    bitwise the same outputs.
 
     With ``skip_padded_tokens=True`` the valid mask also drops the padded rows'
     routes. With ``row_info`` (BF16 MoE: a 1-element int32 array holding the
@@ -422,6 +537,43 @@ def prepare_routed_gmm_inputs(
         and (argsort_revert_indices is None or not packable)
         else None
     )
+    sorted_key_counts: jax.Array | None = None
+    # The whole-expert path above the single-sort cap: one argsort for the
+    # forward permutation, then either a second argsort (its inverse) and a
+    # packed sort (the token ids), or the token ids by division, or the
+    # inverse and the group sizes from the counting sort.
+    if (
+        not use_ep
+        and not ragged_permute
+        and not single_sort
+        and nonep_permute != "sorts"
+        # Main's counting-sort scatter already built the token order.
+        and token_indices_sorted is None
+        and argsort_revert_indices is None
+    ):
+        if sorted_indices is None:
+            sorted_indices = jnp.argsort(sort_keys)
+        # jnp.argsort is stable, so this is the packed sort's token order.
+        token_indices_sorted = sorted_indices // topk
+        if nonep_permute == "two_sorts":
+            # Group sizes from the sorted keys: bucket boundaries by binary
+            # search instead of a [rows, experts] one-hot reduction. Invalid
+            # rows carry the sentinel key, which sorts after every expert.
+            bounds = jnp.searchsorted(
+                sort_keys[sorted_indices],
+                jnp.arange(local_num_experts + 1, dtype=sort_keys.dtype),
+                side="left",
+            ).astype(jnp.int32)
+            sorted_key_counts = bounds[1:] - bounds[:-1]
+        if nonep_permute == "counting":
+            argsort_revert_indices, bucket_counts = _counting_sort_positions(
+                sort_keys, local_num_experts + 1, block=_NONEP_COUNTING_SORT_BLOCK
+            )
+            if bucket_counts is None:
+                raise ValueError(
+                    "the counting sort needs a block of at least "
+                    f"{local_num_experts + 1} rows"
+                )
 
     if argsort_revert_indices is not None:
         group_sizes_local = bucket_counts[:local_num_experts]
@@ -433,11 +585,14 @@ def prepare_routed_gmm_inputs(
             )
         else:
             argsort_revert_indices = jnp.argsort(sorted_indices)
-        topk_indices_for_count = jnp.where(valid_mask, topk_indices_flat, 0)
-        group_sizes_local = jax.nn.one_hot(
-            topk_indices_for_count, local_num_experts, dtype=jnp.int32
-        ) * valid_mask[:, None].astype(jnp.int32)
-        group_sizes_local = group_sizes_local.sum(axis=0)
+        if sorted_key_counts is not None:
+            group_sizes_local = sorted_key_counts
+        else:
+            topk_indices_for_count = jnp.where(valid_mask, topk_indices_flat, 0)
+            group_sizes_local = jax.nn.one_hot(
+                topk_indices_for_count, local_num_experts, dtype=jnp.int32
+            ) * valid_mask[:, None].astype(jnp.int32)
+            group_sizes_local = group_sizes_local.sum(axis=0)
 
     if token_indices_sorted is None:
         if packable:
@@ -487,6 +642,32 @@ def prepare_routed_gmm_inputs(
                 jnp.array([0], dtype=jnp.int32),
                 valid_count[None],
             )
+    elif not use_ep and nonep_gather in ("sc", "sc_padded"):
+        # "sc_padded" keeps the kernel's whole row blocks (64,000 routed rows
+        # come back as 65,536): the GMMs visit only rows inside expert groups
+        # and the combine reads rows by index, so the extra rows are never read,
+        # and the trimming copy (1.2 ms per 6,400-token stage step in screen1)
+        # goes away. The rows that are read are the same.
+        x = ragged_gather_v2(
+            hidden_states_local,
+            token_indices_sorted,
+            jnp.array([0], dtype=jnp.int32),
+            jnp.array([token_indices_sorted.shape[0]], dtype=jnp.int32),
+            trim_rows=nonep_gather == "sc",
+        )
+    elif not use_ep and nonep_gather == "xla_colchunk":
+        x = column_chunked_gather(
+            hidden_states_local,
+            token_indices_sorted,
+            nonep_gather_cols
+            or auto_gather_cols(
+                hidden_states_local.shape[0],
+                hidden_states_local.shape[1],
+                hidden_states_local.dtype.itemsize,
+            ),
+        )
+    elif not use_ep and nonep_gather == "xla_chunked":
+        x = chunked_gather(hidden_states_local, token_indices_sorted, nonep_gather_chunk)
     else:
         x = hidden_states_local[token_indices_sorted]
     return (
@@ -497,6 +678,95 @@ def prepare_routed_gmm_inputs(
         valid_mask,
         token_indices_sorted,
     )
+
+
+def auto_gather_cols(num_rows: int, hidden: int, itemsize: int, lanes: int = 128) -> int:
+    """Widest column block for ``column_chunked_gather`` whose source table fits
+    the measured VMEM size: ``hidden`` itself when the whole table fits,
+    otherwise the widest multiple of ``lanes`` dividing ``hidden`` that does
+    (``lanes`` at the least)."""
+    if num_rows * hidden * itemsize <= _NONEP_GATHER_SOURCE_BYTES:
+        return hidden
+    for cols in range(hidden - lanes, lanes - 1, -lanes):
+        if hidden % cols == 0 and num_rows * cols * itemsize <= _NONEP_GATHER_SOURCE_BYTES:
+            return cols
+    return lanes
+
+
+def chunked_gather(x: jax.Array, indices: jax.Array, chunk: int) -> jax.Array:
+    """``x[indices]`` as a concatenation of gathers of at most ``chunk`` rows."""
+    n = indices.shape[0]
+    if n <= chunk:
+        return x[indices]
+    pieces = [x[indices[start : start + chunk]] for start in range(0, n, chunk)]
+    return jnp.concatenate(pieces, axis=0)
+
+
+def column_chunked_gather(x: jax.Array, indices: jax.Array, cols: int) -> jax.Array:
+    """``x[indices]`` gathered per block of ``cols`` columns, concatenated along
+    the columns, so each gather reads a source table of ``cols`` columns."""
+    hidden = x.shape[1]
+    if hidden <= cols:
+        return x[indices]
+    pieces = [x[:, start : start + cols][indices] for start in range(0, hidden, cols)]
+    return jnp.concatenate(pieces, axis=1)
+
+
+def _local_ragged_combine_eligible(
+    num_rows: int,
+    width: int,
+    dtype: jnp.dtype,
+    *,
+    use_sparse_core: bool,
+    use_ep: bool,
+    topk: int,
+    num_routes: int,
+    onehot_moe_permute_threshold: int,
+    num_tokens: int,
+    packed: bool = False,
+) -> bool:
+    """Whether the non-EP combine of a [num_rows, width] expert output runs on
+    the destination-major SparseCore kernel (ragged_gather_reduce_v3)."""
+    if not (
+        # Local SparseCore path; route-pair metadata needs at least two routes.
+        use_sparse_core
+        and not use_ep
+        and topk >= 2
+        # TensorCore combine handles top-8 batches.
+        and topk != 8
+        # Honor the configured SparseCore dispatch cutoff.
+        and num_routes > onehot_moe_permute_threshold
+        # BF16 kernel input.
+        and dtype == jnp.bfloat16
+        # Packed source-index capacity.
+        and num_rows <= 1 << 20
+    ):
+        return False
+    try:
+        tpu_info = pltpu.get_tpu_info()
+    except ValueError:
+        # get_tpu_info raises for unsupported device kinds (e.g. CPU hosts).
+        return False
+    # Main gates the SparseCore kernels on validated chips (#2516).
+    sc_info = get_sparse_core_info(tpu_info)
+    # Lane-aligned width, 16-lane SparseCore, and v3's own cutoff (two BF16
+    # buffers use at least 60% of VMEM).
+    if (
+        sc_info is None
+        or sc_info.num_lanes != 16
+        or width % tpu_info.num_lanes != 0
+        or num_rows * width * 4 < tpu_info.vmem_capacity_bytes * 0.6
+    ):
+        return False
+    # The kernel pads destination tokens to one 64-token block per SparseCore
+    # row partition: require at least one full block and padding of at most
+    # half the batch.
+    alignment = token_block_alignment(width, tpu_info, packed)
+    if packed and packed_gather_words(width, tpu_info) % tpu_info.num_lanes:
+        # partition offsets must be lane-tile aligned (mb7: 320 words failed to compile)
+        return False
+    padded_tokens = -(-num_tokens // alignment) * alignment
+    return num_tokens >= alignment and padded_tokens * 2 <= num_tokens * 3
 
 
 def moe_gmm(
@@ -520,8 +790,22 @@ def moe_gmm(
     use_sparse_core: bool,
     onehot_moe_permute_threshold: int = 0,
     rhs_quant_dtype: jnp.dtype | None = None,
+    nonep_combine_split: int = 1,
+    nonep_gmm_tile_m: int = 0,
+    nonep_gmm_hoist_quant: bool = False,
+    nonep_gmm2_rhs_split: int = 1,
+    nonep_gmm_experts_per_visit: int = 1,
+    nonep_combine_packed: bool = False,
+    nonep_gmm_bucket: int = 0,
+    nonep_gmm2_experts_per_visit: int = 0,
+    nonep_fused_mlp: bool = False,
 ) -> jax.Array:
     """Run grouped GEMM for routed tokens and reduce back to tokens.
+
+    ``nonep_combine_split`` > 1 (``TPU_MOE_NONEP_COMBINE_SPLIT``) runs the
+    second GMM and the SparseCore combine per block of output columns, so each
+    block's combine can run on the SparseCores while the TensorCore computes
+    the next block. Every column is computed and reduced exactly as unsplit.
 
     The valid-mask gating below is a no-op for non-EP runs without
     padded-token skipping (mask is all True); with skipping it also zeroes
@@ -530,79 +814,187 @@ def moe_gmm(
     EP uses SparseCore ragged_gather + ragged_gather_reduce for token movement.
     """
     group_offset = jnp.array([0], dtype=jnp.int32)
+    # m-tile override of the non-EP GMMs (TPU_MOE_NONEP_GMM_TILE_M); 0 = default.
+    tile_m = 0 if use_ep else nonep_gmm_tile_m
+    hoist = nonep_gmm_hoist_quant and not use_ep
+    # gmm2's weight tile as this many concurrent column-part DMAs (non-EP).
+    rhs_split = 1 if use_ep else nonep_gmm2_rhs_split
+    # Consecutive experts per gmm_v2 pipeline step in both GMMs (non-EP: all
+    # groups local, no group offset).
+    epv = 1 if use_ep else nonep_gmm_experts_per_visit
+    # gmm2's own experts per step (TPU_MOE_NONEP_GMM2_EXPERTS_PER_VISIT); 0 =
+    # gmm1's. gmm2's per-expert weight block is half gmm1's, so it streams
+    # slower; more experts per step give it larger blocks.
+    epv2 = epv if use_ep or not nonep_gmm2_experts_per_visit else nonep_gmm2_experts_per_visit
+    # Finer row buckets for both non-EP GMMs (TPU_MOE_NONEP_GMM_BUCKET); 0 = default.
+    bucket = 0 if use_ep else nonep_gmm_bucket
 
-    gmm1_res = gmm_wrapper(
-        x,
-        w1,
-        w1_scale,
-        w1_bias,
-        group_sizes,
-        group_offset,
-        zero_initialize=False,
-        fuse_act=activation,
-        rhs_quant_dtype=rhs_quant_dtype,
+    # TPU_MOE_NONEP_FUSED_MLP: both GMMs in one kernel (one weight step of w1 +
+    # w2 per expert visit), bit-identical to the two calls below.
+    fused_mlp = (
+        nonep_fused_mlp
+        and not use_ep
+        and activation is not None
+        and w1_bias is None
+        and w2_bias is None
+        and rhs_split == 1
+        and not hoist
+        and nonep_combine_split == 1
+        and epv2 == epv
+        and get_packing_factor(w1.dtype, rhs_quant_dtype) == 1
+        and get_packing_factor(w2.dtype, rhs_quant_dtype) == 1
+        and jax.dtypes.itemsize_bits(w1.dtype) == 8
     )
-    packing_factor = get_packing_factor(w2.dtype, rhs_quant_dtype)
-    gmm1_res = gmm1_res[:, : w2.shape[1] * packing_factor]
+    if fused_mlp:
+        # shapes only; gmm2 below runs both GMMs from x
+        gmm1_res = jax.ShapeDtypeStruct((x.shape[0], w2.shape[1]), x.dtype)
+    else:
+        gmm1_res = gmm_wrapper(
+            x,
+            w1,
+            w1_scale,
+            w1_bias,
+            group_sizes,
+            group_offset,
+            zero_initialize=False,
+            fuse_act=activation,
+            rhs_quant_dtype=rhs_quant_dtype,
+            tile_m=tile_m,
+            hoist_lhs_quant=hoist,
+            experts_per_visit=epv,
+            bucket=bucket,
+        )
+        packing_factor = get_packing_factor(w2.dtype, rhs_quant_dtype)
+        gmm1_res = gmm1_res[:, : w2.shape[1] * packing_factor]
 
     topk_weights = topk_weights_flat.reshape((num_tokens, topk))
     valid_mask = valid_mask_flat.reshape((num_tokens, topk))
 
-    gmm2_res = gmm_wrapper(
-        gmm1_res,
-        w2,
-        w2_scale,
-        w2_bias,
-        group_sizes,
-        group_offset,
-        zero_initialize=False,
-        preferred_element_type=x.dtype,
-        rhs_quant_dtype=rhs_quant_dtype,
+    combine_kw = dict(
+        use_sparse_core=use_sparse_core,
+        use_ep=use_ep,
+        topk=topk,
+        num_routes=argsort_revert_indices.size,
+        onehot_moe_permute_threshold=onehot_moe_permute_threshold,
+        num_tokens=num_tokens,
     )
-    # The destination-major kernel packs source indices into 20 bits and
-    # processes 16-lane SparseCore tiles.
-    use_local_ragged_combine = (
-        # Local SparseCore path; route-pair metadata needs at least two routes.
-        use_sparse_core
-        and not use_ep
-        and topk >= 2
-        # TensorCore combine handles top-8 batches.
-        and topk != 8
-        # Honor the configured SparseCore dispatch cutoff.
-        and argsort_revert_indices.size > onehot_moe_permute_threshold
-        # BF16 kernel input.
-        and gmm2_res.dtype == jnp.bfloat16
-        # Packed source-index capacity.
-        and gmm2_res.shape[0] <= 1 << 20
-    )
-    if use_local_ragged_combine:
-        try:
-            tpu_info = pltpu.get_tpu_info()
-        except ValueError:
-            # get_tpu_info raises for unsupported device kinds (e.g. CPU hosts).
-            tpu_info = None
-        sc_info = get_sparse_core_info(tpu_info)
-        # Lane-aligned width, 16-lane SparseCore, and v3's own cutoff (two
-        # BF16 buffers use at least 60% of VMEM).
-        if (
-            sc_info is not None
-            and sc_info.num_lanes == 16
-            and gmm2_res.shape[-1] % tpu_info.num_lanes == 0
-            and gmm2_res.size * 4 >= tpu_info.vmem_capacity_bytes * 0.6
-        ):
-            # The kernel pads destination tokens to one 64-token block per
-            # SparseCore row partition: require at least one full block and
-            # padding of at most half the batch.
-            alignment = token_block_alignment(gmm2_res.shape[-1], tpu_info)
-            padded_tokens = -(-num_tokens // alignment) * alignment
-            if num_tokens >= alignment and padded_tokens * 2 <= num_tokens * 3:
-                return ragged_gather_reduce_v3(
-                    gmm2_res,
+    size_n = w2.shape[-1]
+    split_width = size_n // nonep_combine_split if nonep_combine_split > 1 else 0
+    if (
+        split_width
+        and size_n % nonep_combine_split == 0
+        and w2_bias is None
+        and get_packing_factor(w2.dtype, rhs_quant_dtype) == 1
+        and _local_ragged_combine_eligible(
+            gmm1_res.shape[0], split_width, x.dtype, **combine_kw
+        )
+    ):
+        blocks = []
+        for start in range(0, size_n, split_width):
+            block = gmm_wrapper(
+                gmm1_res,
+                w2,
+                w2_scale,
+                w2_bias,
+                group_sizes,
+                group_offset,
+                zero_initialize=False,
+                preferred_element_type=x.dtype,
+                rhs_quant_dtype=rhs_quant_dtype,
+                n_window=(start, split_width),
+                tile_m=tile_m,
+                hoist_lhs_quant=hoist,
+                rhs_split=rhs_split,
+                experts_per_visit=epv2,
+                bucket=bucket,
+            )
+            blocks.append(
+                ragged_gather_reduce_v3(
+                    block,
                     argsort_revert_indices,
                     topk_weights_flat,
                     valid_mask_flat,
                     reduce_group_size=topk,
                 ).astype(x.dtype)
+            )
+        return jnp.concatenate(blocks, axis=1)
+
+    # TPU_MOE_NONEP_COMBINE_PACKED: gmm2 stores each row's bf16 column pairs
+    # (j, j + hidden / 2) as whole 32-bit words (gmm_v2 pack_out) and the
+    # SparseCore combine gathers single rows instead of row pairs: half the
+    # gather bytes, the same values and sums.
+    packed = (
+        nonep_combine_packed
+        and not use_ep
+        and w2_bias is None
+        and rhs_split == 1
+        and x.dtype == jnp.bfloat16
+        and get_packing_factor(w2.dtype, rhs_quant_dtype) == 1
+        and (size_n // 2) % 128 == 0
+        and _local_ragged_combine_eligible(
+            gmm1_res.shape[0], size_n, x.dtype, packed=True, **combine_kw
+        )
+    )
+    gmm2_res = None
+    if fused_mlp:
+        try:
+            gmm2_res = mlp_wrapper(
+                x, w1, w1_scale, w2, w2_scale, group_sizes,
+                fuse_act=activation,
+                rhs_quant_dtype=rhs_quant_dtype,
+                tile_m=tile_m,
+                bucket=bucket,
+                experts_per_visit=epv,
+                pack_out=packed,
+            )
+            logger.info_once("MoE expert GMMs run as one fused expert-MLP kernel.")
+        except ValueError as e:
+            # e.g. small batches whose two GMM tilings differ: the two-kernel path
+            logger.info_once("Fused expert MLP not applicable here (%s); two GMM kernels.", e)
+            gmm1_res = gmm_wrapper(
+                x, w1, w1_scale, w1_bias, group_sizes, group_offset,
+                zero_initialize=False, fuse_act=activation, rhs_quant_dtype=rhs_quant_dtype,
+                tile_m=tile_m, hoist_lhs_quant=hoist, experts_per_visit=epv, bucket=bucket,
+            )[:, : w2.shape[1] * get_packing_factor(w2.dtype, rhs_quant_dtype)]
+    if gmm2_res is None:
+        gmm2_res = gmm_wrapper(
+            gmm1_res,
+            w2,
+            w2_scale,
+            w2_bias,
+            group_sizes,
+            group_offset,
+            zero_initialize=False,
+            preferred_element_type=x.dtype,
+            rhs_quant_dtype=rhs_quant_dtype,
+            tile_m=tile_m,
+            hoist_lhs_quant=hoist,
+            rhs_split=rhs_split,
+            experts_per_visit=epv2,
+            pack_out=packed,
+            bucket=bucket,
+        )
+    if packed:
+        return ragged_gather_reduce_v3(
+            gmm2_res,
+            argsort_revert_indices,
+            topk_weights_flat,
+            valid_mask_flat,
+            reduce_group_size=topk,
+            x_packed=True,
+        ).astype(x.dtype)
+    # The destination-major kernel packs source indices into 20 bits and
+    # processes 16-lane SparseCore tiles.
+    if _local_ragged_combine_eligible(
+        gmm2_res.shape[0], gmm2_res.shape[-1], gmm2_res.dtype, **combine_kw
+    ):
+        return ragged_gather_reduce_v3(
+            gmm2_res,
+            argsort_revert_indices,
+            topk_weights_flat,
+            valid_mask_flat,
+            reduce_group_size=topk,
+        ).astype(x.dtype)
     if use_ep and use_sparse_core:
         if argsort_revert_indices.size <= onehot_moe_permute_threshold:
             # Use onehot + matmul for unpermutation, which can be faster
@@ -738,6 +1130,19 @@ def moe_gmm_rows(
         "skip_padded_tokens",
         "topk_weights_float32",
         "return_rows",
+        "nonep_permute",
+        "nonep_gather",
+        "nonep_gather_cols",
+        "nonep_gather_chunk",
+        "nonep_combine_split",
+        "nonep_gmm_tile_m",
+        "nonep_gmm_hoist_quant",
+        "nonep_gmm2_rhs_split",
+        "nonep_gmm_experts_per_visit",
+        "nonep_combine_packed",
+        "nonep_gmm_bucket",
+        "nonep_gmm2_experts_per_visit",
+        "nonep_fused_mlp",
     ),
 )
 def fused_moe_func(
@@ -761,6 +1166,19 @@ def fused_moe_func(
     skip_padded_tokens: bool = False,
     topk_weights_float32: bool = False,
     return_rows: bool = False,
+    nonep_permute: str = "sorts",
+    nonep_gather: str = "xla",
+    nonep_gather_cols: int = 0,
+    nonep_gather_chunk: int = 16384,
+    nonep_combine_split: int = 1,
+    nonep_gmm_tile_m: int = 0,
+    nonep_gmm_hoist_quant: bool = False,
+    nonep_gmm2_rhs_split: int = 1,
+    nonep_gmm_experts_per_visit: int = 1,
+    nonep_combine_packed: bool = False,
+    nonep_gmm_bucket: int = 0,
+    nonep_gmm2_experts_per_visit: int = 0,
+    nonep_fused_mlp: bool = False,
 ) -> jax.Array:
     """Run MoE with precomputed expert ids and weights.
 
@@ -872,6 +1290,10 @@ def fused_moe_func(
         onehot_moe_permute_threshold=onehot_moe_permute_threshold,
         skip_padded_tokens=skip_padded_tokens,
         row_info=row_info,
+        nonep_permute=nonep_permute,
+        nonep_gather=nonep_gather,
+        nonep_gather_cols=nonep_gather_cols,
+        nonep_gather_chunk=nonep_gather_chunk,
     )
     x = jnp.pad(x, ((0, 0), (0, padded_hidden_size - hidden_size)))
     if return_rows:
@@ -912,5 +1334,14 @@ def fused_moe_func(
         use_sparse_core=use_sparse_core,
         onehot_moe_permute_threshold=onehot_moe_permute_threshold,
         rhs_quant_dtype=rhs_quant_dtype,
+        nonep_combine_split=nonep_combine_split,
+        nonep_gmm_tile_m=nonep_gmm_tile_m,
+        nonep_gmm_hoist_quant=nonep_gmm_hoist_quant,
+        nonep_gmm2_rhs_split=nonep_gmm2_rhs_split,
+        nonep_gmm_experts_per_visit=nonep_gmm_experts_per_visit,
+        nonep_combine_packed=nonep_combine_packed,
+        nonep_gmm_bucket=nonep_gmm_bucket,
+        nonep_gmm2_experts_per_visit=nonep_gmm2_experts_per_visit,
+        nonep_fused_mlp=nonep_fused_mlp,
     )
     return x[:num_tokens, :hidden_size]

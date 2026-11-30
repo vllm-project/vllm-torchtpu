@@ -40,7 +40,23 @@ with the kernel off: a shared expert gated by sigmoid(x . w_g) (Qwen3.5,
 ``runner.routed_scaling_factor`` (GLM-5.2: 2.5) scales the ROUTED output only,
 before the shared output is added (``_maybe_apply_routed_scale_to_output``);
 the op applies it the same way, and arming sets the runner's factor to 1.0,
-since the runner would otherwise scale the op's shared + routed sum.
+since the runner would otherwise scale the op's shared + routed sum. A shared
+expert the checkpoint leaves unquantized (Qwen3.8-Flash: BF16, TP slice of 80)
+is served in BF16, its slice zero-padded to 128 at arming.
+
+An armed layer takes precedence over the adaptive fused EP kernel
+(MOE_FUSED_EP_KERNEL_IMPL=adaptive) in VllmFp8MoEMethodTPU.apply_monolithic.
+Arming logs, per model, how many layers it declined and why.
+
+With ``FUSED_MOE_DECODE_KERNEL_PADDING_MASK=1`` the target model's armed
+layers also take over the two padded-row masks around them: the decoder
+layer's zeroing of the MoE input (``kernel_masks_padding``) and
+``zero_routing_weights_for_padding``. The op takes this rank's real-row count
+from the TPU_MOE_SKIP_PADDED_TOKENS mask as a third column of its rank operand;
+the kernel reads rows from that count on as zero hidden states with zero route
+weights, and above the token cap the GMM path masks them in XLA first. In the
+ALL sequence layout (DP 1, PCP 1) the count equals the decoder layer's
+``query_start_loc[-1]``, so the output is bitwise the masked layer's.
 
 Every rank must arm the same layers: the kernel's collectives start at entry,
 and a rank serving a layer with the GMM path leaves its peers waiting. Arming
@@ -66,6 +82,12 @@ from vllm_torchtpu.kernels.experimental.fused_moe_decode import (
     plan_weight_ring,
     vmem_bytes,
 )
+from vllm_torchtpu.kernels.experimental.fused_moe_decode.fused_moe_decode_kernel import (
+    ROUTED_BLOCK,
+    ar2d_applies,
+    routed_tile_rows,
+)
+from vllm_torchtpu.layers.adapter import token_padding
 from vllm_torchtpu.layers.adapter.linear_common import _quantized_matmul_jax
 from vllm_torchtpu.layers.core.fused_moe_gmm import (
     fused_moe_func,
@@ -77,6 +99,8 @@ logger = init_logger(__name__)
 
 FUSED_MOE_DECODE_OP_ATTR = "_fused_moe_decode_op"
 _RUNNER_ARMED_ATTR = "_fused_moe_decode_armed"
+# On an armed runner and its quant method: the op masks the padded rows itself.
+_PADDING_MASK_ATTR = "_fused_moe_decode_padding_mask"
 # The shared expert's tensors become non-persistent buffers of the routed layer,
 # so they stay module state Dynamo traces like any weight (a tensor reached
 # through a plain attribute makes traces of the same graph disagree on inputs).
@@ -100,6 +124,20 @@ _RANK_BUFFER_INDEX: int | None = None
 
 def fused_moe_decode_supported(quant_method: Any) -> bool:
     return getattr(quant_method, FUSED_MOE_DECODE_OP_ATTR, None) is not None
+
+
+def fused_moe_decode_masks_padding(quant_method: Any) -> bool:
+    """Whether the armed op zeroes padded rows' route weights itself
+    (FUSED_MOE_DECODE_KERNEL_PADDING_MASK)."""
+    return getattr(quant_method, _PADDING_MASK_ATTR, False)
+
+
+def kernel_masks_padding(moe_block: Any) -> bool:
+    """Whether the MoE block's runner (its `experts`, as vLLM's MoE blocks name
+    the MoERunner) is armed with FUSED_MOE_DECODE_KERNEL_PADDING_MASK, so the
+    caller may pass padded rows unmasked. The runner is then the block's only
+    consumer of its input: arming requires the runner to own the shared expert."""
+    return getattr(getattr(moe_block, "experts", None), _PADDING_MASK_ATTR, False)
 
 
 def _gmm_layer(
@@ -145,15 +183,23 @@ def _gmm_layer(
     )
     if routed_scale != 1.0:
         routed = routed * routed_scale
-    # Qwen2MoeMLP.forward: FP8 gate_up / down linears, SiluAndMul, and the
-    # sigmoid of the replicated expert_gate linear (DeepseekV2MLP: no gate).
+    # Qwen2MoeMLP.forward: FP8 (or, unquantized in the checkpoint, BF16)
+    # gate_up / down linears, SiluAndMul, and the sigmoid of the replicated
+    # expert_gate linear (DeepseekV2MLP: no gate).
     i_s = shared_w2.shape[0]
-    gate_up = _quantized_matmul_jax(x, shared_w1, shared_w1_scale.reshape(-1))
-    shared = _quantized_matmul_jax(
-        jax.nn.silu(gate_up[:, :i_s]) * gate_up[:, i_s:],
-        shared_w2,
-        shared_w2_scale.reshape(-1),
-    )
+    if shared_w1.dtype == jnp.bfloat16:
+        gate_up = jnp.dot(x, shared_w1)
+        shared = jnp.dot(
+            (jax.nn.silu(gate_up[:, :i_s]) * gate_up[:, i_s:]).astype(x.dtype),
+            shared_w2,
+        )
+    else:
+        gate_up = _quantized_matmul_jax(x, shared_w1, shared_w1_scale.reshape(-1))
+        shared = _quantized_matmul_jax(
+            jax.nn.silu(gate_up[:, :i_s]) * gate_up[:, i_s:],
+            shared_w2,
+            shared_w2_scale.reshape(-1),
+        )
     if shared_gated:
         shared = (
             jax.nn.sigmoid(
@@ -185,12 +231,25 @@ def _layer(
     max_tokens,
     shared_gated=True,
     routed_scale=1.0,
+    fold="off",
+    routed_min=0,
+    ar2d_min=0,
+    exact_width=False,
+    padding_mask=False,
 ):
     """Per-rank body of the op: the kernel up to `max_tokens`, GMM MoE above.
     An ungated layer still passes its placeholder shared_gate_weight operand
-    (fixed op arity); shared_gated=False ignores it."""
+    (fixed op arity); shared_gated=False ignores it. With fold, kernel calls of
+    at least routed_min padded rows (0: none) run the kernel's routed mode.
+    padding_mask (needs fold): rank is [1, 3], rank[0, 2] the real-row count;
+    rows from it on are computed as zero hidden states with zero route weights."""
     start = rank[0, 1] if expert_parallel else None
     if x.shape[0] > max_tokens:
+        if padding_mask:
+            # The decoder layer's mask and zero_routing_weights_for_padding.
+            keep = (jnp.arange(x.shape[0]) < rank[0, 2])[:, None]
+            x = jnp.where(keep, x, jnp.zeros_like(x))
+            tw = jnp.where(keep, tw, jnp.zeros_like(tw))
         return _gmm_layer(
             x,
             w1,
@@ -220,12 +279,48 @@ def _layer(
         n_ranks,
         w1.dtype,
     )
+    m = x.shape[0] + (-x.shape[0]) % 16
+    routed = (
+        (ROUTED_BLOCK, routed_tile_rows(m))
+        if fold != "off" and ib is None and 0 < routed_min <= m
+        else None
+    )
+    ar2d = ar2d_applies(m, x.shape[1], n_ranks, ar2d_min, whole_experts=ib is None)
     logger.info(
-        "Fused MoE decode kernel traced for %d tokens (%s, ring %d)",
+        "Fused MoE decode kernel traced for %d tokens (%s, ring %d, %s, %s)",
         x.shape[0],
         "whole experts" if ib is None else f"blocked ib={ib}",
         nb,
+        "dense" if routed is None else f"routed block {routed[0]} tile {routed[1]}",
+        "AR2D exchange" if ar2d else "all-to-all exchange",
     )
+    if fold != "off":
+        # Operands as stored: per-call reshapes are XLA ops of their own.
+        return _kernel_body(
+            rank,
+            x,
+            w1,
+            w2,
+            w1_scale,
+            w2_scale,
+            shared_w1,
+            shared_w1_scale,
+            shared_w2,
+            shared_w2_scale,
+            shared_gate_weight if shared_gated else None,
+            tw,
+            ti,
+            n_ranks=n_ranks,
+            expert_start="rank" if expert_parallel else None,
+            routed_scale=routed_scale,
+            fold=True,
+            gate_in_kernel=fold == "kernel",
+            routed=routed,
+            ar2d_min_tokens=ar2d_min,
+            exact_width=exact_width,
+            valid_rows=padding_mask,
+        )
+    assert not padding_mask, "padding_mask needs fold"
     return _kernel_body(
         rank[0, :1],
         x,
@@ -243,6 +338,8 @@ def _layer(
         n_ranks=n_ranks,
         expert_start=start,
         routed_scale=routed_scale,
+        ar2d_min_tokens=ar2d_min,
+        exact_width=exact_width,
     )
 
 
@@ -254,7 +351,12 @@ def _build_op(
     max_tokens: int,
     shared_gated: bool = True,
     routed_scale: float = 1.0,
+    padding_mask: bool = False,
 ):
+    fold = envs.FUSED_MOE_DECODE_KERNEL_FOLD
+    routed_min = envs.FUSED_MOE_DECODE_KERNEL_ROUTED_MIN_TOKENS
+    ar2d_min = envs.FUSED_MOE_DECODE_KERNEL_AR2D_MIN_TOKENS
+    exact_width = envs.FUSED_MOE_DECODE_EXACT_WIDTH
     key = (
         id(mesh),
         n_ranks,
@@ -263,6 +365,11 @@ def _build_op(
         max_tokens,
         shared_gated,
         routed_scale,
+        fold,
+        routed_min,
+        ar2d_min,
+        exact_width,
+        padding_mask,
     )
     op = _OPS.get(key)
     if op is not None:
@@ -276,6 +383,11 @@ def _build_op(
         max_tokens=max_tokens,
         shared_gated=shared_gated,
         routed_scale=routed_scale,
+        fold=fold,
+        routed_min=routed_min,
+        ar2d_min=ar2d_min,
+        exact_width=exact_width,
+        padding_mask=padding_mask,
     )
 
     # torch_tpu infers static arguments from annotations: every operand is a
@@ -350,20 +462,91 @@ def _shared_mlp_is_ungated_silu(mlp) -> bool:
     )
 
 
-def _shared_slice(runner) -> tuple | None:
-    """This rank's shared-expert tensors in the kernel's layout, or None. The
-    last entry, the gate weight, is None for an ungated shared expert."""
+def pad_shared_intermediate(
+    w1: torch.Tensor, w2: torch.Tensor, i_pad: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Zero-pad a shared-expert slice's intermediate size to i_pad: w1 [h, 2 i_s]
+    (gate | up) to [h, 2 i_pad] (gate | 0 | up | 0), w2 [i_s, h] to [i_pad, h].
+    Exact: a padded column has gate = up = 0, so SiLU(0) * 0 = 0 meets a zero
+    row of w2. The kernel slices gate and up at lane-aligned offsets only
+    (Qwen3.8-Flash at TP8: i_s = 640 / 8 = 80, padded to 128)."""
+    h, two_i_s = w1.shape
+    i_s = two_i_s // 2
+    if i_pad == i_s:
+        return w1, w2
+    pad1 = w1.new_zeros((h, i_pad - i_s))
+    w1 = torch.cat([w1[:, :i_s], pad1, w1[:, i_s:], pad1], dim=1).contiguous()
+    w2 = torch.cat([w2, w2.new_zeros((i_pad - i_s, w2.shape[1]))], dim=0)
+    return w1, w2.contiguous()
+
+
+def _is_flipped_bf16_linear(linear) -> bool:
+    """An unquantized linear stored K-major ([in, out]) by
+    VllmUnquantizedLinearMethod: BF16 weight, no scale, no bias."""
+    from vllm_torchtpu.layers.adapter.linear_common import WEIGHT_FLIPPED_ATTR
+
+    weight = getattr(linear, "weight", None)
+    return (
+        weight is not None
+        and weight.dtype == torch.bfloat16
+        and weight.dim() == 2
+        and getattr(linear, WEIGHT_FLIPPED_ATTR, False)
+        and getattr(linear, "weight_scale", None) is None
+        and getattr(linear, "weight_scale_inv", None) is None
+        and getattr(linear, "bias", None) is None
+    )
+
+
+def _shared_slice(runner, why: list | None = None) -> tuple | None:
+    """This rank's shared-expert tensors in the kernel's layout, or None (with
+    the reason appended to `why`). The last entry, the gate weight, is None for
+    an ungated shared expert.
+
+    Two storage layouts: FP8 per-channel (K-major weight, 1-D scale), handed
+    over as stored; or BF16 (unquantized in the checkpoint, Qwen3.8-Flash),
+    copied with its intermediate zero-padded to a multiple of 128 and unit
+    scales the kernel ignores."""
+    why = [] if why is None else why
     shared = getattr(runner, "_shared_experts", None)
     mlp = getattr(shared, "_layer", None)
     if mlp is None:
+        why.append("no shared expert module")
         return None
     gate_up = getattr(mlp, "gate_up_proj", None)
     down = getattr(mlp, "down_proj", None)
     gate = getattr(mlp, "expert_gate", None)
     if gate_up is None or down is None:
+        why.append(f"shared expert {type(mlp).__name__} has no gate_up/down_proj")
         return None
     if gate is None and not _shared_mlp_is_ungated_silu(mlp):
+        why.append(f"ungated shared expert {type(mlp).__name__} not DeepseekV2MLP")
         return None
+    shared_gate_weight = None if gate is None else getattr(gate, "weight", None)
+    if gate is not None and (
+        shared_gate_weight is None
+        or getattr(gate, "bias", None) is not None
+        or shared_gate_weight.dim() != 2
+        or 1 not in tuple(shared_gate_weight.shape)
+    ):
+        why.append(
+            "shared expert gate not a bias-free [1, h] / [h, 1] linear: "
+            f"{None if shared_gate_weight is None else tuple(shared_gate_weight.shape)}"
+        )
+        return None
+    if _is_flipped_bf16_linear(gate_up) and _is_flipped_bf16_linear(down):
+        w1, w2 = gate_up.weight.data, down.weight.data
+        i_s = w2.shape[0]
+        if tuple(w1.shape) != (w2.shape[1], 2 * i_s):
+            why.append(f"BF16 shared expert shapes {tuple(w1.shape)} {tuple(w2.shape)}")
+            return None
+        w1, w2 = pad_shared_intermediate(w1, w2, -(-i_s // 128) * 128)
+        return (
+            w1,
+            torch.ones(w1.shape[1], dtype=torch.float32, device=w1.device),
+            w2,
+            torch.ones(w2.shape[1], dtype=torch.float32, device=w1.device),
+            None if shared_gate_weight is None else shared_gate_weight.data,
+        )
     shared_w1, shared_w1_scale = (
         getattr(gate_up, "weight", None),
         getattr(gate_up, "weight_scale", None),
@@ -378,6 +561,10 @@ def _shared_slice(runner) -> tuple | None:
         or shared_w2 is None
         or shared_w2_scale is None
     ):
+        why.append(
+            "shared expert neither FP8 with weight_scale nor flipped BF16 "
+            f"(gate_up {getattr(shared_w1, 'dtype', None)})"
+        )
         return None
     # Per-channel FP8 linears are stored K-major ([in, out]) with a 1-D scale.
     if (
@@ -385,14 +572,10 @@ def _shared_slice(runner) -> tuple | None:
         or shared_w2_scale.dim() != 1
         or shared_w1.dtype != torch.float8_e4m3fn
     ):
-        return None
-    shared_gate_weight = None if gate is None else getattr(gate, "weight", None)
-    if gate is not None and (
-        shared_gate_weight is None
-        or getattr(gate, "bias", None) is not None
-        or shared_gate_weight.dim() != 2
-        or shared_gate_weight.shape[0] != 1
-    ):
+        why.append(
+            f"shared expert FP8 scales not per-channel ({shared_w1.dtype}, "
+            f"scale {tuple(shared_w1_scale.shape)} / {tuple(shared_w2_scale.shape)})"
+        )
         return None
     # Hand over the parameters themselves, never torch views of them: a view
     # passed to the op is re-materialized by an eager as_strided program on
@@ -407,9 +590,19 @@ def _shared_slice(runner) -> tuple | None:
     )
 
 
-def _admit(runner, n_ranks: int) -> tuple[tuple, bool, float] | None:
+def _admit(
+    runner, n_ranks: int, why: list | None = None
+) -> tuple[tuple, bool, float] | None:
     """(shared-expert tensors, expert_parallel, routed scale) for an eligible
-    layer, else None."""
+    layer, else None, with the reason appended to `why`."""
+    why = [] if why is None else why
+    result = _admit_checked(runner, n_ranks, why)
+    if result is None and not why:
+        why.append("unknown")
+    return result
+
+
+def _admit_checked(runner, n_ranks: int, why: list) -> tuple[tuple, bool, float] | None:
     from vllm.distributed import get_tensor_model_parallel_world_size
 
     from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8MoEMethodTPU
@@ -425,10 +618,20 @@ def _admit(runner, n_ranks: int) -> tuple[tuple, bool, float] | None:
         sharded_ok = par.tp_size == n_ranks
     # TP attention over the whole mesh: every rank holds every token and one
     # shared-expert slice, and MoERunner runs no DP/PCP collective after the op.
-    sharded_ok = sharded_ok and get_tensor_model_parallel_world_size() == n_ranks
-    if not isinstance(qm, VllmFp8MoEMethodTPU) or not sharded_ok:
+    tp_world = get_tensor_model_parallel_world_size()
+    sharded_ok = sharded_ok and tp_world == n_ranks
+    if not isinstance(qm, VllmFp8MoEMethodTPU):
+        why.append(f"quant method {type(qm).__name__}")
+        return None
+    if not sharded_ok:
+        why.append(
+            f"parallelism (use_ep {expert_parallel}, ep {par.ep_size}, dp "
+            f"{par.dp_size}, moe tp {par.tp_size}, tp world {tp_world}, mesh "
+            f"{n_ranks})"
+        )
         return None
     if qm._tpu_activation_str != "silu":
+        why.append(f"activation {qm._tpu_activation_str}")
         return None
     if qm._tpu_topk_weights_float32:
         # The kernel rounds the top-k weights to bfloat16.
@@ -436,23 +639,30 @@ def _admit(runner, n_ranks: int) -> tuple[tuple, bool, float] | None:
     if getattr(layer, "w13_bias", None) is not None or (
         getattr(layer, "w2_bias", None) is not None
     ):
+        why.append("expert bias")
         return None
     if getattr(cfg, "is_sequence_parallel", False) or getattr(
         cfg, "skip_final_all_reduce", False
     ):
+        why.append("sequence parallel / skip_final_all_reduce")
         return None
     if (
         runner.routed_input_transform is not None
         or runner.routed_output_transform is not None
     ):
+        why.append("routed input/output transform")
         return None
     if runner.shared_expert_gate is not None:
+        # The gate lives on the runner only when the model fuses or replicates
+        # its shared expert outside the runner; not served.
+        why.append("runner-level shared_expert_gate")
         return None
     routed_scale = float(getattr(runner, "routed_scaling_factor", 1.0))
     if routed_scale != 1.0 and getattr(cfg, "in_dtype", None) == torch.float16:
         # FP16: vLLM divides the shared output instead; not mirrored here.
+        why.append("routed scale under FP16")
         return None
-    shared = _shared_slice(runner)
+    shared = _shared_slice(runner, why)
     if shared is None:
         return None
     shared_w1, _, shared_w2, _, shared_gate_weight = shared
@@ -461,18 +671,24 @@ def _admit(runner, n_ranks: int) -> tuple[tuple, bool, float] | None:
     e, h, two_i = w1.shape
     i = two_i // 2
     i_s = shared_w2.shape[0]  # the shared expert is a TP slice, even under EP
+    # The kernel pads the all-reduce chunk (h / n_ranks) to whole lanes itself.
     if (
         w1.dtype != torch.float8_e4m3fn
         or tuple(w2.shape) != (e, i, h)
         or tuple(w1_scale.shape) != (e, 1, 1, two_i)
         or tuple(w2_scale.shape) != (e, 1, 1, h)
         or i % 128
-        or h % (n_ranks * 128)
+        or h % 512
         or i_s % 128
         or i_s > i
         or tuple(shared_w1.shape) != (h, 2 * i_s)
         or (shared_gate_weight is not None and shared_gate_weight.numel() != h)
     ):
+        why.append(
+            f"shapes (w13 {tuple(w1.shape)} {w1.dtype}, w2 {tuple(w2.shape)}, "
+            f"scales {tuple(w1_scale.shape)} / {tuple(w2_scale.shape)}, shared w1 "
+            f"{tuple(shared_w1.shape)}, i_s {i_s})"
+        )
         return None
     return shared, expert_parallel, routed_scale
 
@@ -482,7 +698,24 @@ def _check_vmem(max_tokens: int, layer, i_s: int, n_ranks: int) -> None:
     as a Mosaic VMEM error when the first bucket above it compiles."""
     e, h, two_i = layer.w13_weight.shape
     weight_dtype = jnp.dtype(str(layer.w13_weight.dtype).removeprefix("torch."))
-    need = vmem_bytes(max_tokens, h, two_i // 2, i_s, e, n_ranks, weight_dtype)
+    m = max_tokens + (-max_tokens) % 16
+    routed_min = envs.FUSED_MOE_DECODE_KERNEL_ROUTED_MIN_TOKENS
+    routed = (
+        (ROUTED_BLOCK, routed_tile_rows(m))
+        if envs.FUSED_MOE_DECODE_KERNEL_FOLD != "off" and 0 < routed_min <= m
+        else None
+    )
+    need = vmem_bytes(
+        max_tokens,
+        h,
+        two_i // 2,
+        i_s,
+        e,
+        n_ranks,
+        weight_dtype,
+        routed=routed,
+        ar2d_min_tokens=envs.FUSED_MOE_DECODE_KERNEL_AR2D_MIN_TOKENS,
+    )
     have = pltpu.get_tpu_info().vmem_capacity_bytes
     if need > have:
         raise ValueError(
@@ -513,8 +746,29 @@ def _check_same_arming_on_every_rank(signature: tuple, what: str) -> None:
         )
 
 
-def arm_fused_moe_decode(model: torch.nn.Module, what: str = "model") -> int:
+def _padding_mask_declined() -> str | None:
+    """Why FUSED_MOE_DECODE_KERNEL_PADDING_MASK cannot apply, or None."""
+    if envs.FUSED_MOE_DECODE_KERNEL_FOLD == "off":
+        return "needs FUSED_MOE_DECODE_KERNEL_FOLD"
+    if not envs.TPU_MOE_SKIP_PADDED_TOKENS or token_padding._padding_state is None:
+        return "needs TPU_MOE_SKIP_PADDED_TOKENS=1 (the real-row count is its mask's)"
+    from vllm.distributed.parallel_state import get_dp_group
+
+    from vllm_torchtpu.distributed.pcp import get_pcp_group
+
+    for name, group in (("DP", get_dp_group()), ("PCP", get_pcp_group())):
+        if group is not None and int(group.world_size) > 1:
+            # zero_routing_weights_for_padding gathers the ranks' masks there.
+            return f"{name} {int(group.world_size)} > 1"
+    return None
+
+
+def arm_fused_moe_decode(
+    model: torch.nn.Module, what: str = "model", padding_mask: bool = False
+) -> int:
     """Arm every eligible MoE layer of `model`; returns how many were armed.
+    padding_mask: the layers also mask padded rows themselves
+    (FUSED_MOE_DECODE_KERNEL_PADDING_MASK), where _padding_mask_declined allows.
 
     Collective over the EP group when EP is on: every rank must call it."""
     if not envs.FUSED_MOE_DECODE_KERNEL:
@@ -539,10 +793,27 @@ def arm_fused_moe_decode(model: torch.nn.Module, what: str = "model") -> int:
             f"FUSED_MOE_DECODE_KERNEL_MAX_TOKENS={max_tokens}: must be >= 1."
         )
     plan = []
+    rejected: dict[str, int] = {}
     for runner in runners if mesh is not None else ():
-        admitted = _admit(runner, n_ranks)
+        why: list = []
+        admitted = _admit(runner, n_ranks, why)
         if admitted is not None:
             plan.append((runner, *admitted))
+        else:
+            reason = "; ".join(why)
+            rejected[reason] = rejected.get(reason, 0) + 1
+            logger.debug(
+                "Fused MoE decode kernel: %s not armed: %s",
+                getattr(runner, "layer_name", "?"),
+                reason,
+            )
+    for reason, count in rejected.items():
+        logger.info(
+            "Fused MoE decode kernel declined %d MoE layer(s) of the %s: %s",
+            count,
+            what,
+            reason,
+        )
     signature = (
         n_ranks,
         tuple(
@@ -551,6 +822,15 @@ def arm_fused_moe_decode(model: torch.nn.Module, what: str = "model") -> int:
         ),
     )
     _check_same_arming_on_every_rank(signature, what)
+    if padding_mask and plan:
+        declined = _padding_mask_declined()
+        if declined is not None:
+            logger.info(
+                "Fused MoE decode kernel: padding mask not taken over for the %s: %s",
+                what,
+                declined,
+            )
+            padding_mask = False
     armed = 0
     for runner, shared, expert_parallel, routed_scale in plan:
         layer = runner.routed_experts
@@ -593,8 +873,10 @@ def arm_fused_moe_decode(model: torch.nn.Module, what: str = "model") -> int:
                 max_tokens,
                 shared_gated,
                 routed_scale,
+                padding_mask,
             ),
         )
+        setattr(runner._quant_method, _PADDING_MASK_ATTR, padding_mask)
         for name, tensor in zip(_SHARED_BUFFERS, shared):
             layer.register_buffer(name, tensor, persistent=False)
         runner._shared_experts = None
@@ -603,12 +885,13 @@ def arm_fused_moe_decode(model: torch.nn.Module, what: str = "model") -> int:
         runner.routed_scaling_factor = 1.0
         runner._forward_entry = runner._select_forward()
         object.__setattr__(runner, _RUNNER_ARMED_ATTR, True)
+        object.__setattr__(runner, _PADDING_MASK_ATTR, padding_mask)
         armed += 1
     # Every rank logs: the evidence that all ranks armed the same layers.
     logger.info(
         "Armed the fused MoE decode kernel on %d of %d MoE layers of the %s "
         "(ep_mesh_index %s, experts_start %s, %d ranks, shared gate %s, "
-        "routed_scale %s, up to %d tokens; GMM MoE above)",
+        "routed_scale %s, up to %d tokens; GMM MoE above; padding mask %s)",
         armed,
         len(runners),
         what,
@@ -618,6 +901,7 @@ def arm_fused_moe_decode(model: torch.nn.Module, what: str = "model") -> int:
         sorted({s[2] for s in signature[1]}),
         sorted({s[3] for s in signature[1]}),
         max_tokens,
+        "in the op" if padding_mask and armed else "outside",
     )
     return armed
 
@@ -635,6 +919,11 @@ def fused_moe_decode(
         getattr(layer, name) for name in _SHARED_BUFFERS
     )
     op = getattr(quant_method, FUSED_MOE_DECODE_OP_ATTR)
+    rank = _RANK_BUFFER
+    if fused_moe_decode_masks_padding(quant_method):
+        # The same two ops in every layer, so XLA's CSE leaves one per step.
+        count = token_padding.local_valid_count(x.shape[0])
+        rank = torch.cat([rank, count.view(1, 1)], dim=1)
     return op(
         x,
         layer.w13_weight,
@@ -648,20 +937,26 @@ def fused_moe_decode(
         shared_gate_weight,
         topk_weights,
         topk_ids,
-        _RANK_BUFFER,
+        rank,
     )
 
 
 def arm_runner_models(model_runner: Any) -> int:
     """Arm the target model and, when it is a separate module, the drafter's
     model (the MTP layer). Called once after the drafter has loaded, when every
-    module has its final weight layout."""
-    armed = arm_fused_moe_decode(model_runner.model, "target model")
-    # `drafter` only: the runner's `_async_drafter` is the same object behind an
-    # isinstance assert, which raises (not AttributeError, so getattr's default
-    # does not catch it) without a DFlash/Eagle3 drafter: no spec decoding, or
-    # n-gram. Every model-backed TPU proposer keeps its module in draft_model.
-    draft = getattr(getattr(model_runner, "drafter", None), "draft_model", None)
+    module has its final weight layout. The drafter keeps the padded-row masks
+    outside the op: its row-evaluated forwards mask by row index, and its
+    padding mask is the target step's unless VLLM_TPU_MTP_DRAFT_PADDING_MASK."""
+    armed = arm_fused_moe_decode(
+        model_runner.model,
+        "target model",
+        padding_mask=envs.FUSED_MOE_DECODE_KERNEL_PADDING_MASK,
+    )
+    # Read the attribute, not the runner's `_async_drafter` property: that
+    # property asserts a drafter exists, so it raises for runs without
+    # speculative decoding instead of returning a default.
+    drafter = getattr(model_runner, "drafter", None)
+    draft = getattr(drafter, "draft_model", None) or getattr(drafter, "model", None)
     if isinstance(draft, torch.nn.Module) and draft is not model_runner.model:
         armed += arm_fused_moe_decode(draft, "draft model")
     return armed

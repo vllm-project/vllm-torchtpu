@@ -24,6 +24,7 @@ import jax
 import jax.numpy as jnp
 from jax import lax
 
+import vllm_torchtpu.envs as envs
 from vllm_torchtpu.kernels.experimental.adaptive_fused_moe.host import (
     HIDDEN_LANE_BLOCK,
     MAX_ROUTING_BLOCK,
@@ -51,6 +52,8 @@ from vllm_torchtpu.kernels.experimental.adaptive_fused_moe.host import (
     weight_format_of_dtype,
 )
 from vllm_torchtpu.kernels.experimental.adaptive_fused_moe.kernel import (
+    _combine_landed,
+    _prefill_rungs,
     build_fused_ep_moe_kernel,
     rowquant_fp8,
 )
@@ -68,6 +71,11 @@ from vllm_torchtpu.kernels.fused_moe.v2.kernel import (
     combine_uses_kernel,
 )
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.models.qwen4_exp.exp.kernels.experimental.adaptive_fused_moe.sc_slab_scatter import (
+    SC_MIN_PAIRS,
+    sc_slab_scatter_available,
+    sc_slab_tables,
+)
 
 logger = init_logger(__name__)
 
@@ -473,12 +481,16 @@ def adaptive_fused_moe(
             # The rows go on the wire as they arrived. There is no scale to
             # carry, so nothing downstream builds or ships one.
             q_l, row_scale_l = rows_bf16, None
-        q_g = lax.all_gather(
-            q_l.reshape(t_local, hidden // HIDDEN_LANE_BLOCK, HIDDEN_LANE_BLOCK),
-            ax,
-            axis=0,
-            tiled=True,
-        )
+        q_rows = q_l.reshape(t_local, hidden // HIDDEN_LANE_BLOCK, HIDDEN_LANE_BLOCK)
+        if envs.MOE_ADAPTIVE_AG_LEAD_AXIS:
+            # Gathered over a new leading axis, XLA lands the rows in the
+            # row-major layout the kernel reads; tiled on the token axis it
+            # gathers in {2,0,1} and relayouts the whole block afterwards.
+            q_g = lax.all_gather(q_rows[None], ax, axis=0, tiled=True).reshape(
+                T, *q_rows.shape[1:]
+            )
+        else:
+            q_g = lax.all_gather(q_rows, ax, axis=0, tiled=True)
 
         scores = jax.nn.softmax(gate_l, axis=-1)
         select_rows = MAX_ROUTING_BLOCK
@@ -504,6 +516,19 @@ def adaptive_fused_moe(
             denom = topk_weights.sum(axis=-1, keepdims=True)
             topk_weights = topk_weights / jnp.where(row_routes, denom, 1.0)
         topk_weights = jnp.where(row_routes, topk_weights, 0.0)
+        skip_unrouted = envs.MOE_ADAPTIVE_SKIP_UNROUTED
+        if skip_unrouted:
+            # MOE_ADAPTIVE_SKIP_UNROUTED: a row that routes nowhere (token
+            # padding, NaN-masked by the adapter; split fill, -inf) takes the
+            # out-of-range expert id `e_total` on every slot instead of expert
+            # 0. The histograms compare against `arange(e_total)` and the slab
+            # row of an id no shard owns is the off-shard drop row, so such a
+            # row is neither counted, pushed, gathered nor computed. Without
+            # this, padding rows all land on one expert per layer and the
+            # whole step waits for it (~1.4 ms/layer at ~65% padding).
+            topk_idx = jnp.where(
+                row_routes, topk_idx, jnp.asarray(e_total, topk_idx.dtype)
+            )
         # A count of the masked rows would be the other half of this: an
         # incident today is degraded output against a completely clean log.
         # It is not added here because the only in-trace channel for it,
@@ -574,40 +599,60 @@ def adaptive_fused_moe(
         # either way; only the queue moves.
         if t_local >= AGQ_MIN_LOCAL_TOKENS:
             slab_row, q_g = lax.optimization_barrier((slab_row, q_g))
-        token_gather = shard_token_gather(
-            routing, me, shard_stride=ragged_stride, rows=slab_row
-        )
-        # The kernel DMA-aligns each logical expert window down by as much as
-        # 127 int32 rows and always copies a full fixed window. Pad after the
-        # scatter (rather than enlarging its destination) so the off-shard
-        # sentinel remains out of range and cannot write a live padding row.
-        token_gather = jnp.pad(token_gather, (0, token_gather_window_rows(capacity)))
-        # The activation row scale, scattered onto the slab row each routed
-        # pair computes on. It exists only where the rows were quantized.
-        #
-        # The slab is built flat and handed over in the dense lane-block
-        # view, which is the same bytes in the same order and so costs
-        # nothing. A column would cost a copy of the whole slab: [rows, 1]
-        # is padded out to a full lane block on the way to the kernel, and
-        # that copy is the largest single piece of glue above a thousand
-        # rows. The kernel rebuilds the column a tile at a time instead.
-        #
-        # The scatter runs the length of the view rather than of the slab.
-        # Those extra elements are past the slab's last row, so a pair the
-        # rebase sent past the end lands on one of them instead of being
-        # dropped; nothing reads them, and the slab's own rows are the same
-        # either way.
-        if form.quantized_activations:
-            scale_bits = jnp.repeat(cast(jax.Array, scale_bits_g), topk)
-            scale_rows = act_scale_slab_rows(ragged_stride)
-            scale_slab = lax.bitcast_convert_type(
-                jnp.zeros((scale_rows * HIDDEN_LANE_BLOCK,), jnp.int32)
-                .at[slab_row]
-                .add(scale_bits, mode="drop"),
-                jnp.float32,
-            ).reshape(scale_rows, HIDDEN_LANE_BLOCK)
+        if (
+            envs.MOE_ADAPTIVE_SC_SLAB_SCATTER
+            and T * topk >= SC_MIN_PAIRS
+            and sc_slab_scatter_available()
+        ):
+            # MOE_ADAPTIVE_SC_SLAB_SCATTER: both slab tables from one
+            # SparseCore scatter, the same values on every row read below.
+            token_gather, scale_slab = sc_slab_tables(
+                slab_row,
+                scale_bits_g if form.quantized_activations else None,
+                n_tokens=T,
+                topk=topk,
+                shard_stride=ragged_stride,
+                window_rows=token_gather_window_rows(capacity),
+                scale_rows=act_scale_slab_rows(ragged_stride),
+                fused_gather=bool(envs.MOE_ADAPTIVE_SC_FUSED_GATHER),
+            )
         else:
-            scale_slab = None
+            token_gather = shard_token_gather(
+                routing, me, shard_stride=ragged_stride, rows=slab_row
+            )
+            # The kernel DMA-aligns each logical expert window down by as much as
+            # 127 int32 rows and always copies a full fixed window. Pad after the
+            # scatter (rather than enlarging its destination) so the off-shard
+            # sentinel remains out of range and cannot write a live padding row.
+            token_gather = jnp.pad(
+                token_gather, (0, token_gather_window_rows(capacity))
+            )
+            # The activation row scale, scattered onto the slab row each routed
+            # pair computes on. It exists only where the rows were quantized.
+            #
+            # The slab is built flat and handed over in the dense lane-block
+            # view, which is the same bytes in the same order and so costs
+            # nothing. A column would cost a copy of the whole slab: [rows, 1]
+            # is padded out to a full lane block on the way to the kernel, and
+            # that copy is the largest single piece of glue above a thousand
+            # rows. The kernel rebuilds the column a tile at a time instead.
+            #
+            # The scatter runs the length of the view rather than of the slab.
+            # Those extra elements are past the slab's last row, so a pair the
+            # rebase sent past the end lands on one of them instead of being
+            # dropped; nothing reads them, and the slab's own rows are the same
+            # either way.
+            if form.quantized_activations:
+                scale_bits = jnp.repeat(cast(jax.Array, scale_bits_g), topk)
+                scale_rows = act_scale_slab_rows(ragged_stride)
+                scale_slab = lax.bitcast_convert_type(
+                    jnp.zeros((scale_rows * HIDDEN_LANE_BLOCK,), jnp.int32)
+                    .at[slab_row]
+                    .add(scale_bits, mode="drop"),
+                    jnp.float32,
+                ).reshape(scale_rows, HIDDEN_LANE_BLOCK)
+            else:
+                scale_slab = None
         expert_rows, slab_base = shard_expert_slabs(routing, me, e_total=e_total, ep=ep)
         recv_rows = align_up(t_local * topk + (ROWBLK - 1) * e_total, ROWBLK)
         # The bias tables are per expert and per output channel on every
@@ -659,6 +704,10 @@ def adaptive_fused_moe(
         combined = _combine_arrivals(
             arrivals, arrival_scales, pos, mirror_pos, topk_weights, x_l.dtype
         )
+        if skip_unrouted:
+            # An unrouted row's slots point at no arrival of its own; its
+            # output is defined as zero (the real rows are untouched).
+            combined = jnp.where(row_routes, combined, jnp.zeros((), combined.dtype))
         return token_layout.restore(combined, ax)
 
     # The biases ride the same expert-axis sharding as the weights they
@@ -704,6 +753,11 @@ def adaptive_fused_moe(
         gating.dtype,
         has_w1_bias and w1_bias.dtype,
         has_w2_bias and w2_bias.dtype,
+        _prefill_rungs(),
+        _combine_landed(),
+        bool(envs.MOE_ADAPTIVE_SKIP_UNROUTED),
+        bool(envs.MOE_ADAPTIVE_SC_SLAB_SCATTER),
+        bool(envs.MOE_ADAPTIVE_SC_FUSED_GATHER),
     )
     sm = _LAYER_SM_CACHE.get(key)
     if sm is None:

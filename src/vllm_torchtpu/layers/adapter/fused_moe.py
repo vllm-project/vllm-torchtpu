@@ -239,6 +239,20 @@ def _build_fused_moe_custom_op(
         skip_padded_tokens=skip_padded_tokens,
         topk_weights_float32=topk_weights_float32,
         return_rows=return_rows,
+        # Token movement of the whole-expert (non-EP) path; envs.TPU_MOE_NONEP_*.
+        nonep_permute=envs.TPU_MOE_NONEP_PERMUTE.lower(),
+        nonep_gather=envs.TPU_MOE_NONEP_GATHER.lower(),
+        nonep_gather_cols=envs.TPU_MOE_NONEP_GATHER_COLS,
+        nonep_gather_chunk=envs.TPU_MOE_NONEP_GATHER_CHUNK,
+        nonep_combine_split=int(envs.TPU_MOE_NONEP_COMBINE_SPLIT),
+        nonep_gmm_tile_m=int(envs.TPU_MOE_NONEP_GMM_TILE_M),
+        nonep_gmm_hoist_quant=envs.TPU_MOE_NONEP_GMM_HOIST_QUANT,
+        nonep_gmm2_rhs_split=int(envs.TPU_MOE_NONEP_GMM2_RHS_SPLIT),
+        nonep_gmm_experts_per_visit=int(envs.TPU_MOE_NONEP_GMM_EXPERTS_PER_VISIT),
+        nonep_combine_packed=envs.TPU_MOE_NONEP_COMBINE_PACKED,
+        nonep_gmm_bucket=int(envs.TPU_MOE_NONEP_GMM_BUCKET),
+        nonep_gmm2_experts_per_visit=int(envs.TPU_MOE_NONEP_GMM2_EXPERTS_PER_VISIT),
+        nonep_fused_mlp=envs.TPU_MOE_NONEP_FUSED_MLP,
     )
 
     fused_moe_kernel_impl = pallas.jax_op(op_name, wrapped_fn)
