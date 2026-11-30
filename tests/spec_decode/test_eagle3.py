@@ -608,7 +608,7 @@ def test_draft_seed_ops_ignore_request_count_and_partial_prefill(seed_source):
     count within a bucket and whether or not a request is in partial
     prefill; the compiled scatter itself is precompiled per bucket."""
     device = torch.device("cpu")
-    req_ids = [f"r{i}" for i in range(8)]
+    req_ids = [f"r{i}" for i in range(9)]
     proposer = _make_proposer(draft_tp=1, method="mtp")
     proposer.runner = SimpleNamespace(
         input_batch=SimpleNamespace(req_ids=req_ids),
@@ -640,7 +640,7 @@ def test_draft_seed_ops_ignore_request_count_and_partial_prefill(seed_source):
             ),
         )
         kwargs = (
-            {"device_seed": torch.arange(100, 108, dtype=torch.int32)}
+            {"device_seed": torch.arange(100, 109, dtype=torch.int32)}
             if seed_source == "device_seed"
             else {"next_tokens_device": torch.full((8, 4), 7, dtype=torch.int32)}
         )
@@ -663,6 +663,8 @@ def test_draft_seed_ops_ignore_request_count_and_partial_prefill(seed_source):
     baseline = seed_ops(5, [])
     assert seed_ops(6, []) == baseline
     assert seed_ops(6, [6]) == baseline
+    # A chunk that fills the sampler width runs the same ops as a padded one.
+    assert seed_ops(8, []) == baseline
 
 
 def test_chunk_loop_inputs_slices_async_rejected_to_kernel_width():

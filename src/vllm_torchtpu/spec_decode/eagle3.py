@@ -1650,8 +1650,10 @@ class Eagle3Proposer:
                 per-chunk on-device rejection-sampler output, passed to each
                 chunk's ``_prepare_draft_inputs`` so the draft seed is read
                 from device instead of the host ``sampled_token_ids``.
-            device_seed: prefill / non-spec step (sync and async) —
-                ``[total_reqs]`` device tensor of the just-sampled tokens.
+            device_seed: prefill / non-spec step (sync and async) — device
+                tensor of the just-sampled tokens, one row per request in
+                batch order; it may run past the last request (with one
+                chunk, the runner passes the sampler's padded output whole).
 
         Returns (sync) a list of length num_reqs, each inner list holding K
         draft tokens; or (return_device) the ``[num_reqs, K]`` device tensor.
@@ -2162,23 +2164,25 @@ class Eagle3Proposer:
             next_token_ids = torch.where(
                 overrides != INVALID_TOKEN_ID, overrides, next_token_ids
             )
-            if width > num_reqs:
-                # Padding rows repeat the last real request's seed position and
-                # token (after its partial-prefill override, so the duplicate
-                # scatter writes the same value), and report no rejections.
-                # num_reqs enters as a value, not a shape.
-                n_dev = torch.tensor(num_reqs, dtype=torch.int64, device=runner.device)
-                valid = torch.arange(width, device=runner.device) < n_dev
-                last = (n_dev - 1).view(1)
-                last_token_indices = torch.where(
-                    valid, last_token_indices, last_token_indices.index_select(0, last)
-                )
-                next_token_ids = torch.where(
-                    valid, next_token_ids, next_token_ids.index_select(0, last)
-                )
-                num_rejected_out = torch.where(
-                    valid, num_rejected_out, torch.zeros_like(num_rejected_out)
-                )
+            # Padding rows repeat the last real request's seed position and
+            # token (after its partial-prefill override, so the duplicate
+            # scatter writes the same value), and report no rejections.
+            # num_reqs enters as a value, not a shape, and the mask runs even
+            # when the chunk fills its width, so every request count in a
+            # width bucket shares one program: the one the bucket-sized
+            # warmup batches compile.
+            n_dev = torch.tensor(num_reqs, dtype=torch.int64, device=runner.device)
+            valid = torch.arange(width, device=runner.device) < n_dev
+            last = (n_dev - 1).view(1)
+            last_token_indices = torch.where(
+                valid, last_token_indices, last_token_indices.index_select(0, last)
+            )
+            next_token_ids = torch.where(
+                valid, next_token_ids, next_token_ids.index_select(0, last)
+            )
+            num_rejected_out = torch.where(
+                valid, num_rejected_out, torch.zeros_like(num_rejected_out)
+            )
         elif device_seed is not None:
             # On-device prefill bootstrap: seed from the device sampled tokens
             # (no D2H). num_rejected stays 0 (num_rejected_tokens_np is None ->

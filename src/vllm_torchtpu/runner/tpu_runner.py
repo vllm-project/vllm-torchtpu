@@ -5019,15 +5019,21 @@ class TPUModelRunner(GPUModelRunner):
             else:
                 # Seed = the just-sampled tokens, kept on-device (no D2H):
                 # propose takes the sync seed path but reads the seed from
-                # `device_seed`.
-                device_seed = torch.cat(
-                    [
-                        sel.view(-1)[:n]
-                        for sel, n in zip(
-                            combined_selected_tokens, combined_selected_tokens_real_lens
-                        )
-                    ]
-                )
+                # `device_seed`. One chunk hands over the sampler's padded
+                # output whole: the drafter gathers only its first num_reqs
+                # rows, so no op has the exact request count as a shape.
+                if len(combined_selected_tokens) == 1:
+                    device_seed = combined_selected_tokens[0].view(-1)
+                else:
+                    device_seed = torch.cat(
+                        [
+                            sel.view(-1)[:n]
+                            for sel, n in zip(
+                                combined_selected_tokens,
+                                combined_selected_tokens_real_lens,
+                            )
+                        ]
+                    )
                 with self._stage_timing.stage("draft_propose"):
                     eagle3_drafts = self.spec_decode_manager.propose_draft_token_ids(
                         sampled_token_ids=[],
