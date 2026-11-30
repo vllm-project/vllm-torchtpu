@@ -21,6 +21,22 @@ class _PendingTiming:
     end_recorded: threading.Event = field(default_factory=threading.Event)
 
 
+class UnreadStageTiming:
+    """Times nothing: stands in for RunnerStageTiming when no KV connector
+    would read the samples (TPU_STAGE_TIMING_WITH_CONNECTOR_ONLY)."""
+
+    def host_stage(self, stage: str) -> contextlib.nullcontext:
+        return contextlib.nullcontext()
+
+    def stage(self, stage: str) -> contextlib.nullcontext:
+        return contextlib.nullcontext()
+
+    def take_samples(
+        self,
+    ) -> tuple[list[tuple[str, str, float]], list[tuple[str, str, float]]]:
+        return [], []
+
+
 class RunnerStageTiming:
     MAX_IN_FLIGHT_DEVICE_TIMINGS = 1024
 

@@ -200,6 +200,7 @@ if TYPE_CHECKING:
     TPU_GC_POLICY: str = "freeze"
     TPU_GC_COLLECT_EVERY: int = 500
     TPU_GC_TRACE: bool = False
+    TPU_STAGE_TIMING_WITH_CONNECTOR_ONLY: bool = False
 
 
 def env_with_choices(
@@ -1261,6 +1262,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # engine core (generation, duration, wall-clock ns), to line stalls up
     # with collections in the step records. Independent of TPU_GC_POLICY.
     "TPU_GC_TRACE": env_bool("TPU_GC_TRACE", default=False),
+    # The runner records device events around its stages only when a KV
+    # connector exists: its stats are the timings' only reader.
+    "TPU_STAGE_TIMING_WITH_CONNECTOR_ONLY": env_bool(
+        "TPU_STAGE_TIMING_WITH_CONNECTOR_ONLY"
+    ),
 }
 
 
