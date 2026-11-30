@@ -125,6 +125,8 @@ class AsyncTPUCopyState:
     # int32 [num_reqs]: each request's input position as the host saw it at
     # dispatch, which the buffer's position echo must repeat.
     expected_positions: np.ndarray | None = None
+    # The buffer's logprobs, unpacked by `wait()` with its tokens.
+    _packed_logprobs: LogprobsLists | None = None
 
     @classmethod
     def from_packed(
@@ -199,16 +201,21 @@ class AsyncTPUCopyState:
         self.copy_ready_event.synchronize()
         if self.packed_layout is not None:
             # Before `completed`, so every later wait() fails the same way.
-            self._check_position_echo()
+            self._unpack_packed()
         self.chunks_tpu = None
         self._logprobs_tpu = None
         self._packed_tpu = None
         self.completed = True
 
-    def _check_position_echo(self) -> None:
-        assert self.packed_cpu is not None and self.expected_positions is not None
+    def _unpack_packed(self) -> None:
+        """Unpacks the landed buffer through its layout, checks the position
+        echo, and keeps the tokens and logprobs."""
+        assert self.packed_layout is not None and self.packed_cpu is not None
+        assert self.expected_positions is not None
         expected = self.expected_positions
-        echo = self.packed_cpu[: len(expected), 1].numpy()
+        tokens, echo, logprobs = self.packed_layout.unpack(
+            self.packed_cpu, len(expected)
+        )
         bad = np.flatnonzero(echo != expected)
         if bad.size:
             row = int(bad[0])
@@ -220,15 +227,13 @@ class AsyncTPUCopyState:
                 "VLLM_TPU_DEVICE_DECODE to serve on the stock decode path, and "
                 "report this."
             )
+        self._sampled_token_ids_cpu = tokens
+        self._packed_logprobs = logprobs
 
     def packed_logprobs(self) -> LogprobsLists | None:
         """The logprobs of a device-decode step, after `wait()`."""
-        if self.packed_layout is None:
-            return None
-        assert self.packed_cpu is not None and self.expected_positions is not None
-        num_reqs = len(self.expected_positions)
-        _, _, logprobs = self.packed_layout.unpack(self.packed_cpu, num_reqs)
-        return logprobs
+        assert self.completed or self.packed_layout is None
+        return self._packed_logprobs
 
     @property
     def sampled_token_ids_cpu(self) -> torch.Tensor:
@@ -237,11 +242,9 @@ class AsyncTPUCopyState:
         Performed lazily after `wait()`; trims each bucketed chunk to its real
         length on the host (no device recompile).
         """
-        if self._sampled_token_ids_cpu is None and self.packed_layout is not None:
-            assert self.packed_cpu is not None and self.expected_positions is not None
-            num_reqs = len(self.expected_positions)
-            self._sampled_token_ids_cpu = self.packed_cpu[:num_reqs, :1].to(torch.int64)
         if self._sampled_token_ids_cpu is None:
+            # wait() keeps a device-decode step's tokens.
+            assert self.packed_layout is None, "device-decode copy read before wait()"
             trimmed = [t[:n] for t, n in zip(self.chunks_cpu, self.chunk_real_lens)]
             if len(trimmed) == 1:
                 self._sampled_token_ids_cpu = trimmed[0]

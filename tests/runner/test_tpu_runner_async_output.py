@@ -546,6 +546,20 @@ def test_expected_positions_are_taken_at_dispatch(tpu_events):
     copy_state.wait()
 
 
+def test_wait_rejects_a_buffer_of_another_layout(tpu_events):
+    """wait() reads the buffer through its layout, so a buffer of another
+    dtype or width fails the step, on every wait, before a token is read."""
+    packed, _, positions, _ = _packed(8, -1, seed=6)
+    for buffer, layout in (
+        (packed.long(), PackedLayout(8, -1)),
+        (packed, PackedLayout(8, 0)),
+    ):
+        copy_state = AsyncTPUCopyState.from_packed(buffer, layout, 8, positions)
+        for _ in range(2):
+            with pytest.raises(ValueError, match="expected int32"):
+                copy_state.wait()
+
+
 def test_get_output_hands_each_requests_sampled_tokens_to_routed_experts():
     """Routed experts get each request's sampled tokens, and an empty list for
     a partial prefill whose token was discarded."""
