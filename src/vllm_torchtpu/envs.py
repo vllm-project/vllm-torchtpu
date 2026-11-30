@@ -207,6 +207,9 @@ if TYPE_CHECKING:
     TPU_HOST_STAGE_TIMING_HOST_ONLY: bool = False
     TPU_HOST_TOKEN_PADDING_REUSE: bool = False
     TPU_HOST_SAMPLING_PARAMS_REUSE: bool = False
+    # --- sample_tokens host path (TPU_SAMPLE_HOST_FAST) ---
+    TPU_SAMPLE_HOST_FAST: str = ""
+    # --- end sample_tokens host path ---
     TPU_HOST_SKIP_GUARD_EVAL_AFTER_STEPS: int = 0
     TPU_HOST_KEEP_INPUT_MUTATIONS: int = 0
     TPU_DSPARK_MARKOV_KERNEL: bool = False
@@ -1632,6 +1635,23 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_HOST_SAMPLING_PARAMS_REUSE": env_bool(
         "TPU_HOST_SAMPLING_PARAMS_REUSE", default=False
     ),
+    # --- sample_tokens host path (TPU_SAMPLE_HOST_FAST) ---
+    # Exact host-side cuts on the spec-decode sample_tokens RPC (sampler /
+    # drafter / spec glue). "" or "0" = off; "1" or "all" = every lever; or a
+    # comma list of levers (see runner/sample_host_fast.py LEVERS):
+    #   padmask  skip the drafter's token-padding-mask H2D when the draft
+    #            has no MoE layer (nothing in it reads the mask)
+    #   draftbt  draft attention reads the target walk's already-uploaded
+    #            block tables of the draft groups instead of re-uploading them
+    #   params   cheaper sampling-params reuse key / top-k candidates check
+    #            (numpy views, cached per unchanged top-k values)
+    #   prev     _modify_prev_results splits the accepted tokens in Python
+    #            instead of five small eager torch ops
+    #   static   cache per-step-constant drafter host values (draft bucket
+    #            list, draft layer names, DP lockstep flag)
+    # Token ids and RNG streams are unchanged by every lever.
+    "TPU_SAMPLE_HOST_FAST": env_str("TPU_SAMPLE_HOST_FAST", ""),
+    # --- end sample_tokens host path ---
     # After this many consecutive execute_model steps with no new Dynamo
     # graph, set torch.compiler stance skip_guard_eval_unsafe: Dynamo then
     # runs only the guards that ever told its cache entries apart. A later

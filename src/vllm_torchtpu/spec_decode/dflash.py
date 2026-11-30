@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import os
 from typing import TYPE_CHECKING, cast
 
 import numpy as np
@@ -38,6 +39,7 @@ from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     set_vllm_model_wrapper_context,
 )
+from vllm_torchtpu.runner import sample_host_fast
 from vllm_torchtpu.runner.tpu_runner_async_output import INVALID_TOKEN_ID
 from vllm_torchtpu.spec_decode.utils import (
     DraftChunkInputs,
@@ -443,6 +445,27 @@ class DFlashProposer:
         return buckets
 
     def _get_padded_len(self, target_len: int) -> int:
+        if sample_host_fast.enabled("static"):
+            # The bucket list is a function of these alone; a decode step
+            # asks for the same few lengths over and over.
+            key = (
+                id(self.runner.num_tokens_paddings),
+                len(self.runner.num_tokens_paddings),
+                self._max_chunk_reqs(),
+                os.environ.get("TPU_DRAFT_BUCKET_STEP"),
+            )
+            cache = getattr(self, "_padded_len_cache", None)
+            if cache is None or cache[0] != key:
+                cache = self._padded_len_cache = (key, {})
+            padded = cache[1].get(target_len)
+            if padded is None:
+                padded = cache[1][target_len] = self._get_padded_len_uncached(
+                    target_len
+                )
+            return padded
+        return self._get_padded_len_uncached(target_len)
+
+    def _get_padded_len_uncached(self, target_len: int) -> int:
         paddings = self._draft_token_paddings()
         for p in paddings:
             if p >= target_len:
@@ -465,10 +488,14 @@ class DFlashProposer:
         request_distribution: torch.Tensor,
         position_ids_override: torch.Tensor | None,
         padded_num_reqs: int,
+        staged_block_tables: dict | None = None,
     ) -> dict:
         """Build the draft layers' attention metadata. The real path and
         the dummies share this so they dispatch the identical programs.
-        No mamba fields: DFlash drafters are attention-only."""
+        No mamba fields: DFlash drafters are attention-only.
+
+        ``staged_block_tables`` (TPU_SAMPLE_HOST_FAST=draftbt) hands the
+        build already-uploaded per-group tables, skipping its staging walk."""
         runner = self.runner
         assert self._draft_attn_layer_names is not None, (
             "load_model() must run before draft attention metadata is built"
@@ -483,6 +510,10 @@ class DFlashProposer:
             request_distribution=request_distribution,
             position_ids_override=position_ids_override,
         )
+        if staged_block_tables is not None:
+            runner._attn_metadata_builder_ctx.staged_block_tables = (
+                staged_block_tables
+            )
         try:
             # Only the draft layers' KV cache groups. The full build walks
             # every group in the deployment and we would discard all but
@@ -522,7 +553,56 @@ class DFlashProposer:
             request_distribution=request_distribution,
             position_ids_override=chunk_ctx.position_ids_override,
             padded_num_reqs=padded_num_reqs,
+            staged_block_tables=(
+                self._target_staged_draft_tables(chunk, padded_num_reqs)
+                if sample_host_fast.enabled("draftbt")
+                else None
+            ),
         )
+
+    def _target_staged_draft_tables(
+        self, chunk: DraftChunkInputs, padded_num_reqs: int
+    ) -> dict | None:
+        """The draft groups' block tables for a draft walk of
+        ``padded_num_reqs`` rows, cut from the target walk's upload of the
+        same step (TPU_SAMPLE_HOST_FAST=draftbt); None to stage as usual.
+
+        The target walk staged every group's rows ``[start_index,
+        start_index + num_reqs)`` from the same CPU block tables, at the same
+        width (same ``use_max_model_len``), zero-filled past ``num_reqs``,
+        as ``[target_padded_rows * width]``. Its first ``padded_num_reqs``
+        rows are therefore exactly what the draft walk would upload, provided
+        the target padded at least as many rows."""
+        ctx = chunk.attn_ctx
+        target_tables = ctx.staged_block_tables
+        if (
+            not target_tables
+            or ctx.position_ids_override is not None
+            or ctx.num_reqs != chunk.num_reqs
+            or ctx.start_index != chunk.start_index
+            or self._draft_attn_layer_names is None
+        ):
+            return None
+        out: dict = {}
+        for group_list in self.runner.attn_groups:
+            for group in group_list:
+                if not any(n in self._draft_attn_layer_names for n in group.layer_names):
+                    continue
+                builder = group.metadata_builders[0]
+                gid = builder.kv_cache_group_id
+                if gid in out:
+                    continue
+                if builder.is_mamba_group:
+                    return None
+                src = target_tables.get(gid)
+                if src is None or src.dim() != 1:
+                    return None
+                _, width = builder._block_table_geometry(ctx)
+                need = padded_num_reqs * width
+                if width <= 0 or src.numel() < need or src.numel() % width:
+                    return None
+                out[gid] = src if src.numel() == need else src[:need]
+        return out or None
 
     def _prepare_dflash_inputs(
         self,
@@ -631,7 +711,11 @@ class DFlashProposer:
         the draft's KV through it would corrupt the cache silently instead of
         failing.
         """
-        if hasattr(self.draft_model, "get_draft_kv_cache_layer_names"):
+        cached_names = getattr(self, "_draft_kv_layer_names_cache", None)
+        if cached_names is not None and sample_host_fast.enabled("static"):
+            # Model-static.
+            layer_names = cached_names
+        elif hasattr(self.draft_model, "get_draft_kv_cache_layer_names"):
             layer_names = self.draft_model.get_draft_kv_cache_layer_names()
         else:
             assert self.draft_model is not None
@@ -639,6 +723,8 @@ class DFlashProposer:
                 getattr(layer.self_attn.attn, "layer_name", None)
                 for layer in self.draft_model.model.layers
             ]
+        if sample_host_fast.enabled("static"):
+            self._draft_kv_layer_names_cache = tuple(layer_names)
         draft_md_list = []
         for layer_name in layer_names:
             md = attn_metadata.get(layer_name) if layer_name else None
@@ -778,7 +864,14 @@ class DFlashProposer:
             )
             # The padding mask still describes the target's last chunk; a
             # MoE draft layer would skip real draft rows past its valid count.
-            token_padding.mark_padding(chunk.num_reqs * block_size, padded_len)
+            # TPU_SAMPLE_HOST_FAST=padmask: only MoE layers read the mask, so
+            # a MoE-free draft skips the rewrite (and its synchronous H2D);
+            # the target's next update then finds its own rows still there.
+            if not (
+                sample_host_fast.enabled("padmask")
+                and not self._draft_reads_padding_mask()
+            ):
+                token_padding.mark_padding(chunk.num_reqs * block_size, padded_len)
 
             with (
                 # Precomputed so set_forward_context does not run its
@@ -788,7 +881,12 @@ class DFlashProposer:
                     draft_attn_metadata,
                     self.vllm_config,
                     num_tokens=padded_len,
-                    num_tokens_across_dp=runner._dp_num_tokens_across_dp(padded_len),
+                    num_tokens_across_dp=(
+                        None
+                        if sample_host_fast.enabled("static")
+                        and not self._dp_lockstep_enabled()
+                        else runner._dp_num_tokens_across_dp(padded_len)
+                    ),
                 ),
                 set_vllm_model_wrapper_context(
                     mesh=self.runner.mesh, vllm_config=self.vllm_config
@@ -1050,12 +1148,45 @@ class DFlashProposer:
             num_tokens=self._dp_draft_bucket(), use_max_model_len=True, sync=False
         )
 
+    def _draft_reads_padding_mask(self) -> bool:
+        """Whether any draft layer may read the token padding mask: only MoE
+        routing does (token_padding.zero_routing_weights_for_padding /
+        mask_router_logits_for_padding). Model-static, cached; conservative:
+        True with no draft model, a MoE draft, or any module whose class name
+        says MoE / experts."""
+        cached = getattr(self, "_draft_reads_padding_mask_cache", None)
+        if cached is None:
+            model = self.draft_model
+            cached = (
+                model is None
+                or _draft_has_moe_layers(model)
+                or any(
+                    "moe" in type(m).__name__.lower()
+                    or "expert" in type(m).__name__.lower()
+                    for m in model.modules()
+                )
+            )
+            self._draft_reads_padding_mask_cache = cached
+        return cached
+
+    def _dp_lockstep_enabled(self) -> bool:
+        """runner._dp_lockstep_enabled(), a function of the static parallel
+        config; cached under TPU_SAMPLE_HOST_FAST=static."""
+        if not sample_host_fast.enabled("static"):
+            return self.runner._dp_lockstep_enabled()
+        cached = getattr(self, "_dp_lockstep_enabled_cache", None)
+        if cached is None:
+            cached = self._dp_lockstep_enabled_cache = bool(
+                self.runner._dp_lockstep_enabled()
+            )
+        return cached
+
     def _dp_lockstep_sharded(self) -> bool:
         """True when the draft emits cross-DP collectives under EP-DP
         lockstep: it is TP-sharded, or it carries expert-parallel MoE
         layers. A replicated, MoE-free draft is entirely rank-local and
         takes no part in the lockstep pairing (as in Eagle3Proposer)."""
-        if not self.runner._dp_lockstep_enabled():
+        if not self._dp_lockstep_enabled():
             return False
         if not self._draft_replicated:
             return True

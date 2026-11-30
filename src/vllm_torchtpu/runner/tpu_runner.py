@@ -167,6 +167,7 @@ from vllm_torchtpu.platforms.pcp_validation import PcpStaticSupportValidator
 from vllm_torchtpu.platforms.tpu_block_size_utils import unified_kv_layout_enabled
 from vllm_torchtpu.runner import greedy_top_tokens
 from vllm_torchtpu.runner import min_tokens as min_tokens_mask
+from vllm_torchtpu.runner import sample_host_fast
 from vllm_torchtpu.runner import utils as runner_utils
 from vllm_torchtpu.runner.kernel_block_table import install_kernel_block_tables
 from vllm_torchtpu.runner.kv_cache_manager import KVCacheManager
@@ -378,6 +379,27 @@ def _fit_verify_rows(t: torch.Tensor, rows: int) -> torch.Tensor:
         return t[:rows]
     pad = [0, 0] * (t.dim() - 1) + [0, rows - n]
     return torch.nn.functional.pad(t, pad)
+
+
+def _sampling_params_np(batch) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """(temperature, top_k, top_p) numpy views of the input batch's CPU
+    sampling tensors (vLLM's InputBatch keeps them as ``*_cpu``)."""
+    temps = getattr(batch, "temperature_cpu", None)
+    top_k = getattr(batch, "top_k_cpu", None)
+    top_p = getattr(batch, "top_p_cpu", None)
+    if (
+        not isinstance(temps, np.ndarray)
+        or not isinstance(top_k, np.ndarray)
+        or not isinstance(top_p, np.ndarray)
+        # Only while the views still alias the tensors.
+        or temps.ctypes.data != batch.temperature_cpu_tensor.data_ptr()
+        or top_k.ctypes.data != batch.top_k_cpu_tensor.data_ptr()
+        or top_p.ctypes.data != batch.top_p_cpu_tensor.data_ptr()
+    ):
+        temps = batch.temperature_cpu_tensor.numpy()
+        top_k = batch.top_k_cpu_tensor.numpy()
+        top_p = batch.top_p_cpu_tensor.numpy()
+    return temps, top_k, top_p
 
 
 def _verify_rows_uniform(
@@ -3000,6 +3022,13 @@ class TPUModelRunner(GPUModelRunner):
 
         if max_gen_len == 1:
             valid_sampled_token_ids = pre_next_tokens_cpu.tolist()
+        elif sample_host_fast.enabled("prev"):
+            # One tolist and a Python filter instead of ne/sum/nonzero-index/
+            # split/tolist eager ops: the same lists of valid ids, in order.
+            valid_sampled_token_ids = [
+                [tok for tok in row if tok != INVALID_TOKEN_ID]
+                for row in pre_next_tokens_cpu.tolist()
+            ]
         else:
             valid_mask = pre_next_tokens_cpu != INVALID_TOKEN_ID
             gen_lens = valid_mask.sum(dim=1).tolist()
@@ -9497,17 +9526,35 @@ class TPUModelRunner(GPUModelRunner):
             # bounded, and it keeps the host sources alive while their
             # non-blocking uploads may still read them.
             batch = self.input_batch
-            reuse_key = (
-                padded_num_reqs,
-                num_active_reqs,
-                dtype,
-                str(device),
-                batch.temperature_cpu_tensor[cur_start_idx:cur_end_idx]
-                .numpy()
-                .tobytes(),
-                batch.top_k_cpu_tensor[cur_start_idx:cur_end_idx].numpy().tobytes(),
-                batch.top_p_cpu_tensor[cur_start_idx:cur_end_idx].numpy().tobytes(),
-            )
+            if sample_host_fast.enabled("params"):
+                # Same bytes through the batch's numpy views: no torch slice
+                # dispatches.
+                temps_np, top_k_np, top_p_np = _sampling_params_np(batch)
+                reuse_key = (
+                    padded_num_reqs,
+                    num_active_reqs,
+                    dtype,
+                    str(device),
+                    temps_np[cur_start_idx:cur_end_idx].tobytes(),
+                    top_k_np[cur_start_idx:cur_end_idx].tobytes(),
+                    top_p_np[cur_start_idx:cur_end_idx].tobytes(),
+                )
+            else:
+                reuse_key = (
+                    padded_num_reqs,
+                    num_active_reqs,
+                    dtype,
+                    str(device),
+                    batch.temperature_cpu_tensor[cur_start_idx:cur_end_idx]
+                    .numpy()
+                    .tobytes(),
+                    batch.top_k_cpu_tensor[cur_start_idx:cur_end_idx]
+                    .numpy()
+                    .tobytes(),
+                    batch.top_p_cpu_tensor[cur_start_idx:cur_end_idx]
+                    .numpy()
+                    .tobytes(),
+                )
             prev = self._sampling_params_reuse
             if prev is not None and prev[0] == reuse_key:
                 return prev[1]
@@ -9671,9 +9718,25 @@ class TPUModelRunner(GPUModelRunner):
         num_blocks = self._topk_candidate_blocks()
         if num_blocks == 0 or grammar_output is not None:
             return 0
-        top_k = self.input_batch.top_k_cpu_tensor[cur_start_idx:cur_end_idx]
-        if not bool(((top_k >= 1) & (top_k <= num_blocks // 2)).all()):
-            return 0
+        if sample_host_fast.enabled("params"):
+            # Same test on the batch's numpy view, cached while the chunk's
+            # top-k values repeat (steady decode).
+            top_k_np = _sampling_params_np(self.input_batch)[1][
+                cur_start_idx:cur_end_idx
+            ]
+            key = (num_blocks, top_k_np.tobytes())
+            cached = getattr(self, "_topk_candidates_ok_cache", None)
+            if cached is not None and cached[0] == key:
+                ok = cached[1]
+            else:
+                ok = bool(((top_k_np >= 1) & (top_k_np <= num_blocks // 2)).all())
+                self._topk_candidates_ok_cache = (key, ok)
+            if not ok:
+                return 0
+        else:
+            top_k = self.input_batch.top_k_cpu_tensor[cur_start_idx:cur_end_idx]
+            if not bool(((top_k >= 1) & (top_k <= num_blocks // 2)).all()):
+                return 0
         logger.info_once(
             "Sampler top-k filters vocab to %d candidate blocks of %d logits.",
             num_blocks,
