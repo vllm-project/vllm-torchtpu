@@ -374,22 +374,6 @@ def _substitute_placeholder_token(
 logger = init_logger(__name__)
 
 
-def _spec_warmup_all_token_ids(
-    req_ids: list[str], num_computed_tokens: list[int]
-) -> dict[str, list[int]]:
-    """Build complete synthetic token histories for async cached requests."""
-    assert len(req_ids) == len(num_computed_tokens), (
-        "spec-decode warmup request IDs and computed-token counts must align: "
-        f"requests={len(req_ids)}, counts={len(num_computed_tokens)}"
-    )
-    # The current sampled token is not computed yet, so the complete sequence
-    # contains num_computed + 1 tokens at scheduler handoff.
-    return {
-        req_id: [0] * (num_computed + 1)
-        for req_id, num_computed in zip(req_ids, num_computed_tokens)
-    }
-
-
 @contextmanager
 def _suspend_kv_transfer_group() -> Iterator[None]:
     """Hide the process-global connector during worker-local warmup."""
@@ -418,10 +402,10 @@ def _build_kv_connector_output(
 ) -> KVConnectorOutput:
     """Build a connector output across the vLLM 0.23 API boundary.
 
-    ``failed_recving`` needs vLLM >= 0.31 (the pin is v0.33.0).
+    ``failed_recving`` needs vLLM >= 0.31.
     ``invalid_block_group_index`` is passed only when ``KVConnectorOutput``
-    has it. v0.33.0 does not, so it rejects block-level load failures on
-    multi-group KV layouts; connectors for those layouts must report failed
+    has it. The pinned vLLM's does not, so it rejects block-level load failures
+    on multi-group KV layouts; connectors for those layouts must report failed
     requests through ``failed_recving``.
     """
     kwargs: dict[str, Any] = {
@@ -2601,10 +2585,11 @@ class TPUModelRunner(GPUModelRunner):
         input_batch._tpu_spec_room_guard = True
 
     def _update_states(self, scheduler_output: "SchedulerOutput") -> Any:
-        invalidated_req_ids = (
-            scheduler_output.finished_req_ids
-            | (scheduler_output.preempted_req_ids or set())
-            | scheduler_output.scheduled_cached_reqs.resumed_req_ids
+        # A resumed request was reported in preempted_req_ids in an earlier
+        # step (vLLM schedules no waiting request in a step that preempts), so
+        # it is already dropped.
+        invalidated_req_ids = scheduler_output.finished_req_ids | (
+            scheduler_output.preempted_req_ids or set()
         )
         for req_id in invalidated_req_ids:
             self._mamba_state_pos.pop(req_id, None)
@@ -3654,7 +3639,6 @@ class TPUModelRunner(GPUModelRunner):
                 self._cache_encoder_output(
                     mm_hash,
                     output,
-                    scheduler_output.ec_manager_metadata,
                     scheduler_output.free_encoder_mm_hashes,
                 )
 
@@ -3714,6 +3698,18 @@ class TPUModelRunner(GPUModelRunner):
         if self.scheduler_config.async_scheduling:
             self._flush_disjoint_async_results()
         if scheduler_output.total_num_scheduled_tokens == 0:
+            if (
+                self.scheduler_config.async_scheduling
+                and self._pre_async_results is not None
+            ):
+                # No sample_tokens() follows a zero-token step, so settle the
+                # previous step's results now. A request this step left out can
+                # return later, after vLLM has rolled its rejected drafts out of
+                # num_computed_tokens and num_output_tokens; results still
+                # pending then would subtract them again. No forward overlaps
+                # the wait here.
+                self._modify_prev_results()
+                self._pre_async_results = None
             if not has_kv_transfer_group():
                 return EMPTY_MODEL_RUNNER_OUTPUT
             # Even for a zero-token step and if DP lockstep is enabled, we must
@@ -5207,8 +5203,6 @@ class TPUModelRunner(GPUModelRunner):
         with self._stage_timing.host_stage("output_assembly"):
             model_runner_output = ModelRunnerOutput(
                 req_ids=req_ids,
-                # Snapshot of the req_id_to_index for the VLLM scheduler.
-                req_id_to_index=dict(self.input_batch.req_id_to_index),
                 sampled_token_ids=[],  # Filled in AsyncTPUModelRunnerOutput get_output
                 logprobs=logprobs,
                 prompt_logprobs_dict={req_id: None for req_id in req_ids},
@@ -6242,11 +6236,6 @@ class TPUModelRunner(GPUModelRunner):
                     arange,
                 )
                 synchronize_tensors(out)
-                out = self.structured_decoding_manager.pin_invalid_draft_tokens(
-                    torch.zeros((num_tokens,), dtype=torch.bool).to(self.device),
-                    torch.zeros((num_tokens,), dtype=torch.int32).to(self.device),
-                )
-                synchronize_tensors(out)
                 logger.info("  -- target_logits_length: %d", num_tokens)
 
     def _precompile_sample_from_logits(self) -> None:
@@ -6968,6 +6957,7 @@ class TPUModelRunner(GPUModelRunner):
                 block_ids=tuple(block_ids_per_group),
                 num_computed_tokens=0,
                 lora_request=None,
+                prefill_token_ids=[0] * P,
             )
             scheduler_output = SchedulerOutput.make_empty()
             scheduler_output.scheduled_new_reqs = [request]
@@ -7316,6 +7306,7 @@ class TPUModelRunner(GPUModelRunner):
                         ),
                         num_computed_tokens=0,
                         lora_request=None,
+                        prefill_token_ids=[0] * P,
                     )
                 )
             # Prefill in chunks that respect the pre-allocated host token buffers.
@@ -7335,12 +7326,9 @@ class TPUModelRunner(GPUModelRunner):
             # ---- decode all R together: real nr=R propose + verify + sample ---
             nct = [P] * R
             for t in range(n_decode):
-                all_token_ids = _spec_warmup_all_token_ids(rids, nct)
                 creq = CachedRequestData(
                     req_ids=list(rids),
-                    resumed_req_ids=set(),
                     new_token_ids=[],
-                    all_token_ids=all_token_ids,
                     new_block_ids=[None] * R,
                     num_computed_tokens=list(nct),
                     num_output_tokens=[t + 1] * R,
@@ -7420,6 +7408,7 @@ class TPUModelRunner(GPUModelRunner):
                 block_ids=block_ids,
                 num_computed_tokens=0,
                 lora_request=None,
+                prefill_token_ids=[0] * P,
             )
             so = SchedulerOutput.make_empty()
             so.scheduled_new_reqs = [new_req]
@@ -7431,12 +7420,9 @@ class TPUModelRunner(GPUModelRunner):
             cur = d.draft_token_ids[0] if d and d.draft_token_ids else [0] * K
             # ---- decode steps (real propose + verify + sampling) ----
             for t, nct in enumerate(decode_ncts):
-                all_token_ids = _spec_warmup_all_token_ids([rid], [nct])
                 creq = CachedRequestData(
                     req_ids=[rid],
-                    resumed_req_ids=set(),
                     new_token_ids=[],
-                    all_token_ids=all_token_ids,
                     new_block_ids=[None],
                     num_computed_tokens=[nct],
                     num_output_tokens=[t + 1],
@@ -7726,7 +7712,7 @@ class TPUModelRunner(GPUModelRunner):
         Groups whose kernel block is smaller than their manager block get a
         `KernelBlockTable`, so the block tables hold the kernel block ids TPU
         attention reads. `kernel_block_sizes` is required; its `None` default
-        only matches the vLLM 0.33.0 base signature.
+        only matches the base `GPUModelRunner` signature.
         """
         if kernel_block_sizes is None:
             raise ValueError("kernel_block_sizes is required on TPU")

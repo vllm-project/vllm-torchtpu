@@ -497,7 +497,9 @@ class TPUWorker(WorkerBase):
         # VLLM directive of the percentage of HBM memory the model executor can use
         self.model_runner.profile_run(self.model_runner.max_num_tokens)
 
-        gpu_memory_utilization = self.cache_config.gpu_memory_utilization
+        # gpu_memory_utilization is None when unset; the resolved value applies
+        # its default.
+        gpu_memory_utilization = self.cache_config.resolved_gpu_memory_utilization
         budget = utils.compute_hbm_budget(self.devices, gpu_memory_utilization)
 
         # Some KV connectors allocate HBM AFTER profile_run completes — e.g.,
