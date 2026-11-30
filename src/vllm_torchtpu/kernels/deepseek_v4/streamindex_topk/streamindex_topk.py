@@ -37,6 +37,7 @@ from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import (
     bref_override,
     config,
     dcp_sc_compact,
+    glm_dcp_block_topk,
     metadata,
     streaming_topk,
 )
@@ -1094,6 +1095,7 @@ def select_with_glm52_prefill_window[T](
         "interleave_size",
         "return_scores",
         "stream_long_glm_prefill",
+        "glm_dcp_block_selector",
         "uniform_q_len",
         "scheduling_group_slot",
     ),
@@ -1125,6 +1127,7 @@ def streamindex_topk(
     interleave_size: int = 1,
     return_scores: bool = False,
     stream_long_glm_prefill: bool = False,
+    glm_dcp_block_selector: bool = False,
     uniform_q_len: int | None = None,
     scheduling_group_slot: int | None = None,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
@@ -1631,7 +1634,16 @@ def streamindex_topk(
                     constant_values=BITS_NEG_INF,
                 )
 
-            if return_scores:
+            if (
+                return_scores
+                and glm_dcp_block_selector
+                and glm_dcp_block_topk.is_supported(scores.shape, k)
+            ):
+                chunk_topk_idxs, chunk_topk_scores = glm_dcp_block_topk.select(
+                    scores, eff_row_lengths[start : start + chunk_len], sc_group
+                )
+                topk_scores_list.append(chunk_topk_scores)
+            elif return_scores:
                 chunk_topk_idxs, chunk_topk_scores = sparsecore_topk(
                     scores,
                     k,
@@ -1727,6 +1739,7 @@ def streamindex_topk(
         "chunk_tokens",
         "dcp_axis_name",
         "local_window",
+        "glm_dcp_block_selector",
         "a2a_merge",
         "scheduling_group_slot",
     ),
@@ -1754,6 +1767,7 @@ def streamindex_topk_dcp(
     chunk_tokens: int | None = None,
     dcp_axis_name: str = DCP_AXIS_NAME,
     local_window: int = 0,
+    glm_dcp_block_selector: bool = False,
     a2a_merge: bool = False,
     scheduling_group_slot: int | None = None,
 ) -> jax.Array:
@@ -1824,6 +1838,8 @@ def streamindex_topk_dcp(
       dcp_axis_name: name of the DCP mesh axis.
       local_window: optional rank-local token capacity for the shorter scoring
         path. A batch exceeding this capacity uses the full page table.
+      glm_dcp_block_selector: enable the exact block selector for the measured
+        GLM DCP2 verify shape on the full-width branch.
       a2a_merge: merge over the token axis with an `all_to_all` instead of over
         the candidate axis with an `all_gather`; see above. Same result.
       scheduling_group_slot: forwarded to `streamindex_topk`; see there.
@@ -1868,7 +1884,7 @@ def streamindex_topk_dcp(
         dcp_rank = cp_rank_as_data(dcp_axis_name, dcp_size)
         local_page_indices = jnp.mod(page_indices, jnp.int32(cache_kv.shape[0]))
 
-        def score(table):
+        def score(table, *, use_blocks=False):
             return streamindex_topk(
                 q,
                 indexer_weights,
@@ -1891,6 +1907,7 @@ def streamindex_topk_dcp(
                 cp_rank=dcp_rank,
                 interleave_size=interleave_size,
                 return_scores=True,
+                glm_dcp_block_selector=use_blocks,
                 scheduling_group_slot=scheduling_group_slot,
             )
 
@@ -1919,7 +1936,21 @@ def streamindex_topk_dcp(
             idxs, scores = lax.cond(
                 jnp.max(seq_lens) <= max_global_tokens,
                 lambda: score(table[:, :pages].reshape(-1)),
-                lambda: score(local_page_indices),
+                lambda: score(
+                    local_page_indices,
+                    use_blocks=(
+                        glm_dcp_block_selector
+                        and dcp_size == 2
+                        and interleave_size == 4
+                        and not a2a_merge
+                        and local_window == 49152
+                        and q.shape == (48, 32, 128)
+                        and seq_lens.size == 8
+                        and pages_per_seq == 512
+                        and page_size == 1024
+                        and KVLayout.parse(kv_layout) == KVLayout.SEQ_ALONG_LANE
+                    ),
+                ),
             )
         else:
             idxs, scores = score(local_page_indices)
