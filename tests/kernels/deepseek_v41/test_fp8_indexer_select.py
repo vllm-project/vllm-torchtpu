@@ -2,10 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Packed FP8 decode selection: ragged groups, padding rows, short batches."""
 
+from functools import partial
+
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.deepseek_v41.index_selection.fp8.cache import (
     PAGE_ROWS,
@@ -125,3 +128,61 @@ def test_ragged_requests_select_top_scores(short):
         kth = np.sort(scores[row, : lengths[row]])[-TOPK]
         tolerance = 2e-2 * np.abs(scores[row, : lengths[row]]).max()
         assert scores[row, ids].min() >= kth - tolerance
+
+
+def test_1m_publisher_uses_folded_block_topk():
+    """C48 K5 keeps the grouped path even when its serial tiles would pad."""
+    if jax.default_backend() != "tpu" or pltpu.get_tpu_info().generation != 7:
+        pytest.skip("C48 folded block selection requires TPU v7")
+    width, requests, queries, count, block = 1 << 20, 48, 6, 2048, 8
+    rows = requests * queries
+    layout = PackedFP8Layout(1, page_size=PAGE)
+    layout_args = (layout.pages, layout.page_stride, layout.page_offset, PAGE)
+    pool = _pack(jnp.ones((PAGE, 128), jnp.bfloat16), layout)
+    table = jnp.zeros((requests, width // PAGE), jnp.int32)
+    q = jnp.ones((rows, 32, 128), jnp.float8_e4m3fn)
+    weights = jnp.ones((rows, 32), jnp.float32)
+    lengths = jnp.tile(
+        jnp.array([0, 1, 511, 512, 8192, count * block + 1], jnp.int32), requests
+    )
+    request_ids = jnp.repeat(jnp.arange(requests, dtype=jnp.int32), queries)
+    offsets = jnp.arange(requests + 1, dtype=jnp.int32) * queries
+    candidate_ids = jnp.full((rows, count), -1, jnp.int32)
+    select = jax.jit(
+        partial(
+            select_fp8_indexer_jax,
+            layout_args=layout_args,
+            topk=TOPK,
+            block_size=block,
+            candidate_write=True,
+            sparse_logits=False,
+            unordered=True,
+            score_width=width,
+        )
+    )
+    args = (
+        q,
+        (pool,),
+        table,
+        weights,
+        lengths,
+        candidate_ids,
+        request_ids,
+        lengths.max().reshape(1),
+        offsets,
+    )
+    lowered = select.lower(*args)
+    assert 'kernel_name = "block_topk"' in lowered.as_text()
+    selected, published = map(np.asarray, lowered.compile()(*args))
+    for length, selected_row, published_row in zip(
+        lengths.tolist(), selected, published
+    ):
+        valid = selected_row[selected_row >= 0]
+        assert valid.size == np.unique(valid).size == min(TOPK, length)
+        assert np.all(valid < length)
+        blocks = -(-length // block)
+        winners = np.arange(min(count, blocks))
+        if blocks > count:
+            winners[-1] = blocks - 1
+        np.testing.assert_array_equal(published_row[: winners.size], winners)
+        assert np.all(published_row[winners.size :] == -1)
