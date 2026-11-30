@@ -2096,6 +2096,7 @@ class TPURaidenConnectorWorker:
         self._stage3_draining_sends: dict[str, str] = {}
         self._stage3_draining_send_since: dict[str, float] = {}
         self._stage3_draining_send_logged: set[str] = set()
+        self._stage3_cancel_send_error_logged: set[str] = set()
         self._stage3_cancelled_sends: set[str] = set()
         # req_id -> next registry status probe time (Unix seconds).
         self._stage3_status_probe_next: dict[str, float] = {}
@@ -2122,6 +2123,7 @@ class TPURaidenConnectorWorker:
         self._stage3_draining_cancelled_loads: dict[str, int | None] = {}
         self._stage3_draining_cancelled_load_since: dict[str, float] = {}
         self._stage3_draining_cancelled_load_logged: set[str] = set()
+        self._stage3_cancel_receive_error_logged: set[str] = set()
         self._stage3_draining_load_recancel: set[str] = set()
         # Cached native Stage-3 DMA drain bindings resolved once per engine
         # instance:
@@ -4324,15 +4326,19 @@ class TPURaidenConnectorWorker:
         self._stage3_draining_cancelled_loads.pop(req_id, None)
         self._stage3_draining_cancelled_load_since.pop(req_id, None)
         self._stage3_draining_cancelled_load_logged.discard(req_id)
+        self._stage3_cancel_receive_error_logged.discard(req_id)
         self._stage3_draining_load_recancel.discard(req_id)
 
     def _clear_stage3_draining_send(self, req_id: str) -> None:
         self._stage3_draining_sends.pop(req_id, None)
         self._stage3_draining_send_since.pop(req_id, None)
         self._stage3_draining_send_logged.discard(req_id)
+        self._stage3_cancel_send_error_logged.discard(req_id)
         self._stage3_cancelled_sends.discard(req_id)
 
-    def _cancel_stage3_receive(self, engine: Any, uuid: int | None) -> bool | None:
+    def _cancel_stage3_receive(
+        self, engine: Any, uuid: int | None, req_id: str
+    ) -> bool | None:
         """Cancels an armed/pending native receive.
 
         Returns True iff DMA is already settled, False if cancel was accepted
@@ -4350,9 +4356,14 @@ class TPURaidenConnectorWorker:
         try:
             return bool(cancel_fn(int(uuid)))
         except Exception as exc:  # pylint: disable=broad-except
-            logger.error(
-                "Stage-3 cancel_receive failed for uuid=%d: %s", int(uuid), exc
-            )
+            if req_id not in self._stage3_cancel_receive_error_logged:
+                self._stage3_cancel_receive_error_logged.add(req_id)
+                logger.error(
+                    "Stage-3 cancel_receive failed for req_id=%s uuid=%d: %s",
+                    req_id,
+                    int(uuid),
+                    exc,
+                )
             return None
 
     def _is_stage3_receive_settled(self, engine: Any, uuid: int | None) -> bool:
@@ -4371,7 +4382,7 @@ class TPURaidenConnectorWorker:
         submit_pending = (
             req_id in self._stage3_inflight_submits or req_id in self._stage3_tp_submits
         )
-        cancel_settled = self._cancel_stage3_receive(engine, uuid)
+        cancel_settled = self._cancel_stage3_receive(engine, uuid, req_id)
         settled = cancel_settled is True and self._is_stage3_receive_settled(
             engine, uuid
         )
@@ -4386,7 +4397,7 @@ class TPURaidenConnectorWorker:
             self._stage3_draining_load_recancel.add(req_id)
         return False
 
-    def _cancel_stage3_send(self, engine: Any, uuid: int) -> bool | None:
+    def _cancel_stage3_send(self, engine: Any, uuid: int, req_id: str) -> bool | None:
         """Cancels an armed/pending native send.
 
         Returns True iff D2H/push is already settled, False if cancel was
@@ -4404,7 +4415,14 @@ class TPURaidenConnectorWorker:
         try:
             return bool(cancel_send_fn(int(uuid)))
         except Exception as exc:  # pylint: disable=broad-except
-            logger.error("Stage-3 cancel_send failed for uuid=%d: %s", int(uuid), exc)
+            if req_id not in self._stage3_cancel_send_error_logged:
+                self._stage3_cancel_send_error_logged.add(req_id)
+                logger.error(
+                    "Stage-3 cancel_send failed for req_id=%s uuid=%d: %s",
+                    req_id,
+                    int(uuid),
+                    exc,
+                )
             return None
 
     def _is_stage3_send_settled(self, engine: Any, uuid: int) -> bool:
@@ -4733,7 +4751,9 @@ class TPURaidenConnectorWorker:
                     outcome in ("cancelled", "failed")
                     and req_id not in self._stage3_cancelled_sends
                 ):
-                    cancel_settled = self._cancel_stage3_send(engine, registration.uuid)
+                    cancel_settled = self._cancel_stage3_send(
+                        engine, registration.uuid, req_id
+                    )
                     if cancel_settled is None:
                         settled = False
                     else:
@@ -6211,7 +6231,8 @@ class TPURaidenConnectorWorker:
                     ):
                         if (
                             req_id in self._stage3_draining_load_recancel
-                            and self._cancel_stage3_receive(engine, uuid) is not None
+                            and self._cancel_stage3_receive(engine, uuid, req_id)
+                            is not None
                         ):
                             self._stage3_draining_load_recancel.discard(req_id)
                         if (

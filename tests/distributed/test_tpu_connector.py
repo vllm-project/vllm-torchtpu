@@ -9250,37 +9250,39 @@ class TestStage3DmaDrainSafety:
         worker._stage3_send_outcomes["send-err"] = "failed"
         worker._stage3_send_outcomes["send-ok"] = "done"
 
-        # Poll 1: cancel_send(751) raising RuntimeError must log an error, keep
-        # send-err parked in _stage3_draining_sends, and still report send-ok.
+        # Poll 1: cancel_send(751) raising RuntimeError must log an error once,
+        # keep send-err parked in _stage3_draining_sends, and still report send-ok.
         with patch(f"{_MOD}.logger.error") as err_log:
             assert worker.get_finished() == ({"send-ok"}, set())
-        assert cancel_send_calls == [751]
-        assert any(
-            "Stage-3 cancel_send failed" in call.args[0]
-            for call in err_log.call_args_list
-        )
-        assert worker._stage3_draining_sends == {"send-err": "failed"}
-        results1 = worker.take_pd_send_results()
-        assert results1 is not None
-        assert results1.outcomes == {"send-ok": RaidenSendOutcome.SUCCESS}
+            assert cancel_send_calls == [751]
+            assert err_log.call_count == 1
+            assert "Stage-3 cancel_send failed" in err_log.call_args.args[0]
+            assert worker._stage3_draining_sends == {"send-err": "failed"}
+            assert "send-err" in worker._stage3_cancel_send_error_logged
+            results1 = worker.take_pd_send_results()
+            assert results1 is not None
+            assert results1.outcomes == {"send-ok": RaidenSendOutcome.SUCCESS}
 
-        # Poll 2: even when is_send_settled(751) is True, a raised cancel_send
-        # must keep send-err parked until a cancel call succeeds (to poison
-        # late windowed sub-plans).
-        settled_by_uuid[751] = True
-        assert worker.get_finished() == (set(), set())
-        assert cancel_send_calls == [751, 751]
-        assert worker._stage3_draining_sends == {"send-err": "failed"}
-        assert "send-err" not in worker._stage3_cancelled_sends
+            # Poll 2: even when is_send_settled(751) is True, a raised cancel_send
+            # must keep send-err parked until a cancel call succeeds (to poison
+            # late windowed sub-plans), and must not log a duplicate error.
+            settled_by_uuid[751] = True
+            assert worker.get_finished() == (set(), set())
+            assert cancel_send_calls == [751, 751]
+            assert err_log.call_count == 1
+            assert worker._stage3_draining_sends == {"send-err": "failed"}
+            assert "send-err" not in worker._stage3_cancelled_sends
 
-        # Poll 3: once cancel_send(751) succeeds, send-err retires as SEND_FAILURE.
-        fail_cancel_751[0] = False
-        assert worker.get_finished() == ({"send-err"}, set())
+            # Poll 3: once cancel_send(751) succeeds, send-err retires as
+            # SEND_FAILURE and clears the log-once tracker.
+            fail_cancel_751[0] = False
+            assert worker.get_finished() == ({"send-err"}, set())
         assert cancel_send_calls == [751, 751, 751]
         results2 = worker.take_pd_send_results()
         assert results2 is not None
         assert results2.outcomes == {"send-err": RaidenSendOutcome.SEND_FAILURE}
         assert worker._stage3_draining_sends == {}
+        assert worker._stage3_cancel_send_error_logged == set()
 
         # Also verify _construct_raiden_transfer_engine pre-warms Stage-3 drain APIs
         # at engine construction time (covering the cold-engine path).
@@ -9452,27 +9454,35 @@ class TestStage3DmaDrainSafety:
         worker._stage3_controller_accepted.add("dst-settled-err")
         worker._stage3_pending_controller_failures["dst-settled-err"] = 0.0
 
-        # Poll 1 (_cancel_or_drain_stage3_load): cancel raises -> parked despite
-        # is_receive_settled(805) == True.
-        assert worker.get_finished() == (set(), set())
-        assert engine.cancel_receive_calls == [805]
-        assert worker._stage3_draining_cancelled_loads == {"dst-settled-err": 805}
-        assert "dst-settled-err" in worker._stage3_draining_load_recancel
-        assert worker.get_block_ids_with_load_errors() == set()
+        # Poll 1 (_cancel_or_drain_stage3_load): cancel raises -> logs once and
+        # stays parked despite is_receive_settled(805) == True.
+        with patch(f"{_MOD}.logger.error") as err_log:
+            assert worker.get_finished() == (set(), set())
+            assert engine.cancel_receive_calls == [805]
+            assert err_log.call_count == 1
+            assert "Stage-3 cancel_receive failed" in err_log.call_args.args[0]
+            assert worker._stage3_draining_cancelled_loads == {"dst-settled-err": 805}
+            assert "dst-settled-err" in worker._stage3_draining_load_recancel
+            assert "dst-settled-err" in worker._stage3_cancel_receive_error_logged
+            assert worker.get_block_ids_with_load_errors() == set()
 
-        # Poll 2 (_poll_finished recancel retry): cancel raises again -> still
-        # parked despite is_receive_settled(805) == True.
-        assert worker.get_finished() == (set(), set())
-        assert engine.cancel_receive_calls == [805, 805]
-        assert worker._stage3_draining_cancelled_loads == {"dst-settled-err": 805}
-        assert "dst-settled-err" in worker._stage3_draining_load_recancel
-        assert worker.get_block_ids_with_load_errors() == set()
+            # Poll 2 (_poll_finished recancel retry): cancel raises again ->
+            # still parked despite is_receive_settled(805) == True, without
+            # logging a duplicate error.
+            assert worker.get_finished() == (set(), set())
+            assert engine.cancel_receive_calls == [805, 805]
+            assert err_log.call_count == 1
+            assert worker._stage3_draining_cancelled_loads == {"dst-settled-err": 805}
+            assert "dst-settled-err" in worker._stage3_draining_load_recancel
+            assert worker.get_block_ids_with_load_errors() == set()
 
-        # Poll 3: cancel_receive succeeds -> settles and reports failed blocks.
-        assert worker.get_finished() == (set(), {"dst-settled-err"})
+            # Poll 3: cancel_receive succeeds -> settles, reports failed blocks,
+            # and clears the log-once tracker.
+            assert worker.get_finished() == (set(), {"dst-settled-err"})
         assert engine.cancel_receive_calls == [805, 805, 805]
         assert worker._stage3_draining_cancelled_loads == {}
         assert worker._stage3_draining_load_recancel == set()
+        assert worker._stage3_cancel_receive_error_logged == set()
         assert worker.get_block_ids_with_load_errors() == {7}
 
     def test_missing_drain_apis_warns_once_and_caches_per_engine(self, monkeypatch):
