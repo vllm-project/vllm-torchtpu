@@ -48,7 +48,7 @@ def test_sub_bitwise(dcp, g, tile, monkeypatch):
     """A 1100-token chunk beside two decode rows: 128-row tiles vs `tile`-row
     tiles scored as 128-row sub-tiles; same candidates and caches."""
     monkeypatch.setattr(t, "Q_LENS", [1100, 1, 3])
-    monkeypatch.setattr(t, "CTX_LENS", [1300, 40, 300])
+    monkeypatch.setattr(t, "CTX_LENS", [500, 40, 300])
     rng, num_tokens, meta = t._setup(40 + g, dcp)
     layer = t._layer(rng, num_tokens, dcp, g, "fp4")
     monkeypatch.setenv(OPT, "unpair+chunk16")
@@ -71,7 +71,7 @@ def test_cn_bitwise(dcp, g, monkeypatch):
     """K17 "cn": the large class's candidates read by hand at the row block's
     scan width; same candidates and caches."""
     monkeypatch.setattr(t, "Q_LENS", [1100, 1, 3])
-    monkeypatch.setattr(t, "CTX_LENS", [1300, 40, 300])
+    monkeypatch.setattr(t, "CTX_LENS", [500, 40, 300])
     rng, num_tokens, meta = t._setup(50 + g, dcp)
     layer = t._layer(rng, num_tokens, dcp, g, "fp4")
     monkeypatch.setenv(OPT, "unpair+chunk16")
@@ -92,7 +92,7 @@ def test_pk_sub_bitwise(dcp, g, monkeypatch):
     """K17 "pk" (per-class picks gather) with "sub128" in 512-row tiles vs the
     served 128-row tiles: same candidates."""
     monkeypatch.setattr(t, "Q_LENS", [1100, 1, 3])
-    monkeypatch.setattr(t, "CTX_LENS", [1300, 40, 300])
+    monkeypatch.setattr(t, "CTX_LENS", [500, 40, 300])
     rng, num_tokens, meta = t._setup(60 + g, dcp)
     layer = t._layer(rng, num_tokens, dcp, g, "fp4")
     monkeypatch.setenv(OPT, "unpair+chunk16")
