@@ -188,6 +188,9 @@ _SET = set()
 
 
 def apply_arm(kv, base_env, base_pps):
+    # Inner jitted kernels (block_scores, msa_write_and_candidates_dcp) read the
+    # env at trace time: drop their cached traces between arms.
+    jax.clear_caches()
     for k in _SET | {OPT, BQ}:
         os.environ.pop(k, None)
         if k in base_env:

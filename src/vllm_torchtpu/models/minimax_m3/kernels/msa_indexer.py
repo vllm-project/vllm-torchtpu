@@ -346,6 +346,31 @@ def prefill_opt() -> PrefillOpt:
     return opt
 
 
+# TPU_MINIMAX_M3_INDEXER_K17 items. "cb": the unpaired chunk dot as one dot
+# per 256-column block of the query tile (`_chunk_maxima_cb`), same products
+# and f32 sums per score. "probe_*": timing probes, wrong scores (bench only):
+# nomm (no matmul), half (half the query columns), k256 (contraction 2 D, same
+# matmul count), rowmax (one max over the chunk's rows), nowait (no page DMA).
+_K17_ITEMS = ("cb", "probe_nomm", "probe_half", "probe_k256", "probe_rowmax", "probe_nowait")
+_K17_LOGGED = False
+
+
+def k17_opt() -> tuple[str, ...]:
+    """Parse `TPU_MINIMAX_M3_INDEXER_K17` (through envs, at trace time)."""
+    global _K17_LOGGED
+    from vllm_torchtpu import envs
+
+    spec = envs.TPU_MINIMAX_M3_INDEXER_K17
+    items = tuple(filter(None, (x.strip() for x in spec.replace("+", ",").split(","))))
+    for item in items:
+        if item not in _K17_ITEMS:
+            raise ValueError(f"TPU_MINIMAX_M3_INDEXER_K17: unknown item {item!r} in {spec!r}")
+    if items and not _K17_LOGGED:
+        _K17_LOGGED = True
+        logger.info("TPU_MINIMAX_M3_INDEXER_K17=%s on: MSA indexer prefill tiles.", spec)
+    return items
+
+
 def decode_opt() -> DecodeOpt:
     """Parse `TPU_MINIMAX_M3_INDEXER_DECODE_OPT` (read through envs, at trace
     time): comma-separated ``issue``, ``slots<N>``, ``quad``."""
@@ -484,6 +509,55 @@ def _chunk_maxima_unpaired(q, page_keys, num_pages, scale_cols=None) -> jax.Arra
             [scale_cols[:, p : p + 1] for p in range(num_pages)], axis=0
         )
     return jnp.max(s.reshape(num_pages, page_size, q.shape[0]), axis=1)
+
+
+def _chunk_maxima_cb(q, page_keys, num_pages, block=256) -> jax.Array:
+    """`_chunk_maxima_unpaired` as one dot per `block`-column block of the
+    query tile: each score is the same D-term MXU dot."""
+    keys = jnp.concatenate([page_keys(j) for j in range(num_pages)], axis=0)
+    page_size = keys.shape[0] // num_pages
+    out = []
+    for c in range(0, q.shape[0], block):
+        s = jax.lax.dot_general(
+            keys,
+            q[c : c + block],
+            (((1,), (1,)), ((), ())),
+            preferred_element_type=jnp.float32,
+        )  # [num_pages * S, block]
+        out.append(jnp.max(s.reshape(num_pages, page_size, -1), axis=1))
+    return jnp.concatenate(out, axis=1) if len(out) > 1 else out[0]
+
+
+def _k17_probe(items, q, page_keys, num_pages) -> jax.Array:
+    """Timing probes of `TPU_MINIMAX_M3_INDEXER_K17` (wrong scores)."""
+    block_q = q.shape[0]
+    if "probe_nomm" in items:
+        m = jnp.concatenate(
+            [
+                jnp.max(page_keys(j).astype(jnp.float32), axis=0, keepdims=True)
+                for j in range(num_pages)
+            ],
+            axis=0,
+        )  # [n, D]
+        return jnp.concatenate([m] * (block_q // m.shape[1]), axis=1)
+    if "probe_half" in items:
+        m = _chunk_maxima_unpaired(q[: block_q // 2], page_keys, num_pages)
+        return jnp.concatenate([m, m], axis=1)
+    if "probe_k256" in items:
+        return _chunk_maxima_unpaired(
+            jnp.concatenate([q, q], axis=1),
+            lambda j: jnp.concatenate([page_keys(j)] * 2, axis=1),
+            num_pages,
+        )
+    if "probe_rowmax" in items:
+        keys = jnp.concatenate([page_keys(j) for j in range(num_pages)], axis=0)
+        s = jax.lax.dot_general(
+            keys, q, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32
+        )
+        return jnp.broadcast_to(jnp.max(s, axis=0, keepdims=True), (num_pages, block_q))
+    if "cb" in items:
+        return _chunk_maxima_cb(q, page_keys, num_pages)
+    return _chunk_maxima_unpaired(q, page_keys, num_pages)
 
 
 # Keys enter the MXU as fp8 in the transposed path: fp8 caches as stored and
@@ -700,6 +774,7 @@ def _kernel_v3(
     lane_maxima=False,
     unpaired=False,
     max_chunk=0,
+    k17=(),
 ):
     """`_kernel_v2` with the pages fetched by a hand-written DMA ring of
     `_RING_SLOTS` groups: one scalar address per page and no copy for pages
@@ -765,6 +840,8 @@ def _kernel_v3(
         """Wait for the slot's `live` page copies: the slot's semaphore counts
         their bytes, so one wait per set bit of `live` waits for them all
         (a wait per page cost two serial bundles each)."""
+        if "probe_nowait" in k17:
+            return
         live = jnp.minimum(live, pages_per_step)
         if fast_issue:
             full = live >= pages_per_step
@@ -787,6 +864,8 @@ def _kernel_v3(
         """Start the copies of a group's `pages` that are below its `live`
         pages, alternate pages on the second DMA queue (priority 1). With
         `full` (static) every page is live: no predicates."""
+        if "probe_nowait" in k17:
+            return
         # The group's table run, set up once for all its page reads.
         run = page_table_lib.run_start(block_tables_ref, base) if run_safe else None
         if full:
@@ -970,12 +1049,15 @@ def _kernel_v3(
             k = pltpu.bitcast(w, cache_ref.dtype)
             return k if fp8_q else k.astype(jnp.bfloat16)
 
-        m = (_chunk_maxima_unpaired if unpaired else _chunk_maxima)(
-            q_pair,
-            page_keys,
-            chunk,
-            scale_cols if folded and (fp8_q or token_scores) else None,
-        )
+        if unpaired and k17 and not (folded and (fp8_q or token_scores)):
+            m = _k17_probe(k17, q_pair, page_keys, chunk)
+        else:
+            m = (_chunk_maxima_unpaired if unpaired else _chunk_maxima)(
+                q_pair,
+                page_keys,
+                chunk,
+                scale_cols if folded and (fp8_q or token_scores) else None,
+            )
         if row_scale is not None:
             m = m * row_scale.T
         if transposed:
@@ -1353,6 +1435,7 @@ def _class_scores(
                 and not (dopt.tail or dopt.quad or dopt.token_scores or fp8_q),
                 unpaired=popt.unpair,
                 max_chunk=popt.chunk,
+                k17=k17_opt() if popt.unpair else (),
             ),
             grid_spec=pltpu.PrefetchScalarGridSpec(
                 num_scalar_prefetch=4,
