@@ -24,6 +24,7 @@ sequence's last accepted row; passes 2 and 3 run one row per sequence.
 
 from __future__ import annotations
 
+import functools
 from typing import NamedTuple
 
 import jax
@@ -112,16 +113,20 @@ def tail_input_specs(
 # Logits and acceptance
 
 
-def top1(h: jax.Array, lm_head: jax.Array) -> tuple[jax.Array, jax.Array]:
+def top1(
+    h: jax.Array, lm_head: jax.Array, bf16_logits: bool
+) -> tuple[jax.Array, jax.Array]:
     """Greedy token of every device's rows h [Tl, H] against the local vocab shard
-    [VOCAB_PAD / NDEV, H]: bf16 logits, lowest id on ties. Returns (ids int32 [T],
-    max logit f32 [T]), replicated."""
+    [VOCAB_PAD / NDEV, H], lowest id on ties; bf16_logits rounds the logits as served
+    (f32: ties from accumulation order vanish). Returns (ids int32 [T], max logit f32
+    [T]), replicated."""
     hg = jax.lax.all_gather(h, AX, tiled=True)
     vl = lm_head.shape[0]
     lg = jax.lax.dot_general(
         hg, lm_head, (((1,), (1,)), ((), ())), preferred_element_type=F32
     )
-    lg = bf16(lg).astype(F32)
+    if bf16_logits:
+        lg = bf16(lg).astype(F32)
     base = jax.lax.axis_index(AX).astype(jnp.int32) * vl
     col = base + jax.lax.iota(jnp.int32, vl)
     lg = jnp.where(col[None] < C.VOCAB, lg, -jnp.inf)
@@ -265,13 +270,14 @@ def _body(
     accept_u: jax.Array,
     rates: jax.Array | None,
     bad: jax.Array,
+    bf16_logits: bool,
 ) -> tuple[StepOut, dict[str, jax.Array]]:
     bl = ctx.shape[0]
     bb = fast_decode.backbone(weights, state, ids, ple_e, ctx, n_acc, bad, full=True)
     if bb.x is None or bb.sel is None:
         raise ValueError("backbone(full=True) returned no hidden / selection")
     with jax.named_scope("logits"):
-        g, top = top1(bb.h, tail["lm_head"])
+        g, top = top1(bb.h, tail["lm_head"], bf16_logits)
     g = g.reshape(-1, VERIFY)
     with jax.named_scope("accept"):
         acc, nxt = accept(ids[:, 1:], g, accept_u, rates)
@@ -290,14 +296,14 @@ def _body(
     embed = weights["embed"]
     with jax.named_scope("mtp1"):
         x, h, kv = mtp_layer(bb.x, shifted.reshape(-1), pos, rows, sel, kv, w, embed)
-        d1, t1 = top1(h, tail["lm_head"])
+        d1, t1 = top1(h, tail["lm_head"], bf16_logits)
     p2 = ctx + n_loc + 1
     with jax.named_scope("mtp2"):
         x, h, kv = mtp_layer(x, d1, p2, None, sel, kv, w, embed)
-        d2, t2 = top1(h, tail["lm_head"])
+        d2, t2 = top1(h, tail["lm_head"], bf16_logits)
     with jax.named_scope("mtp3"):
         _, h, kv = mtp_layer(x, d2, p2 + 1, None, sel, kv, w, embed)
-        d3, t3 = top1(h, tail["lm_head"])
+        d3, t3 = top1(h, tail["lm_head"], bf16_logits)
     tokens = jnp.where(bad, -1, jnp.stack([nxt, d1, d2, d3], 1))
     out = StepOut(
         layout.poison(bb.h, bad),
@@ -319,9 +325,11 @@ def full_step(
     n_acc: jax.Array,
     accept_u: jax.Array,
     rates: jax.Array | None,
+    bf16_logits: bool = True,
 ) -> tuple[StepOut, dict[str, jax.Array]]:
     """Under the caller's mesh. state: decode_layout's plus tail_state_specs'; rates
-    None: greedy acceptance. The drafter writes positions up to ctx + VERIFY + 1."""
+    None: greedy acceptance; bf16_logits: see top1. The drafter writes positions up to
+    ctx + VERIFY + 1."""
     layers = weights["hc"]["norm"].shape[0]
     batch = ids.shape[0]
     max_len = state["kv"].shape[2] * SP_PAGE // D.slots_of(batch)
@@ -336,7 +344,7 @@ def full_step(
     out_spec = StepOut(P(AX), rep, rep, rep, rep)
     rate_spec = None if rates is None else rep
     f = jax.shard_map(
-        _body,
+        functools.partial(_body, bf16_logits=bf16_logits),
         in_specs=(wspec, tspec, sspec, rep, P(AX), P(AX), P(AX), rep, rate_spec, rep),
         out_specs=(out_spec, sspec),
         check_vma=False,
