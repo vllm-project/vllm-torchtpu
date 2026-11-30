@@ -131,6 +131,13 @@ def hp_prefill_kernel_kwargs() -> dict:
         k16_slots = msa_attention_lse._k16_int(msa_attention_lse.k16_levers(), "k", 0)
         if k16_slots:
             kw["page_cache_slots"] = k16_slots
+        # K19 "bq<N>": head-parallel tiles of N tokens (smaller page unions).
+        k19_bq = next(
+            (int(x[6:]) for x in msa_attention_lse.k19_levers() if x.startswith("k19:bq")),
+            0,
+        )
+        if k19_bq:
+            kw["block_q"] = k19_bq
     if not _hp_config_logged:
         _hp_config_logged = True
         init_logger(__name__).warning(
