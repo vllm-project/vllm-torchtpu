@@ -977,12 +977,6 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
             requests = first.seq_lens.shape[0] if first is not None else 1
             replay_starts = positions.new_zeros(requests)
             indices = None
-            decoder_padding = (
-                torch.arange(positions.shape[0], device=positions.device)
-                >= first.query_start_loc[-1]
-                if first is not None
-                else torch.zeros_like(positions, dtype=torch.bool)
-            )
         else:
             num_tokens = positions.shape[0]
             if (
@@ -1022,9 +1016,6 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
                 # pyrefly: ignore[unbound-name]
                 for key, value in metadata.items()
             }
-            decoder_padding = torch.arange(
-                plan.padded_num_tokens, device=positions.device
-            ) >= len(plan.indices)
         decoder_context = replace(
             context,
             dp_metadata=(
@@ -1040,12 +1031,18 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
                 else None
             ),
             attn_metadata=decoder_metadata,
-            is_padding=decoder_padding,
+            # The decoder stage derives its own padding mask in-graph from
+            # `query_start_loc[-1]` (token_padding.local_padding_rows), so this
+            # context carries neither an eager mask tensor nor a persistent
+            # one: no host allocation and no H2D copy per step. With
+            # TPU_MOE_SKIP_PADDED_TOKENS=0 the consumers see no mask either.
+            is_padding=None,
             additional_kwargs={
-                **context.additional_kwargs,
-                "deepseek_v41_replay_starts": replay_starts,
-                "token_padding_mask": decoder_padding,
-            },
+                key: value
+                for key, value in context.additional_kwargs.items()
+                if key != "token_padding_mask"
+            }
+            | {"deepseek_v41_replay_starts": replay_starts},
         )
         with override_forward_context(decoder_context):
             output = self.decoder_stage(
