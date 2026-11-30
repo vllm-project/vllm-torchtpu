@@ -382,6 +382,17 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
             self.q_norm = GemmaRMSNorm(self.head_dim, eps=config.rms_norm_eps)
             self.k_norm = GemmaRMSNorm(self.head_dim, eps=config.rms_norm_eps)
             self.indexer = _Indexer(config, prefix + ".indexer")
+            if envs.VLLM_TPU_QSA_LOAD_FP8:
+                from .quant import enable_fp8_projection
+
+                for _proj in (
+                    self.q_proj,
+                    self.k_proj,
+                    self.v_proj,
+                    self.o_proj,
+                    self.indexer.index_qk_proj,
+                ):
+                    enable_fp8_projection(_proj)
         self.register_buffer(
             "rope_cache",
             make_rope_cache(

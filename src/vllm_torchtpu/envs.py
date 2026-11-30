@@ -529,6 +529,9 @@ if TYPE_CHECKING:
     VLLM_TPU_L6_FAST_COMMIT: str = ""
     VLLM_TPU_L6_FAST_COMMIT_CHECK: int = 0
     VLLM_TPU_L6_DRAFT_PREP_FAST: str = ""
+    VLLM_TPU_ROUTER_TOPK_FAST: bool = False
+    VLLM_TPU_QSA_LOAD_FP8: bool = False
+    VLLM_TPU_GDN_PREFILL_TRI_BLOCK_16: bool = False
 
 
 def env_with_choices(
@@ -3255,6 +3258,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_L6_FAST_COMMIT": env_str("VLLM_TPU_L6_FAST_COMMIT", ""),
     "VLLM_TPU_L6_FAST_COMMIT_CHECK": env_int("VLLM_TPU_L6_FAST_COMMIT_CHECK", 0),
     "VLLM_TPU_L6_DRAFT_PREP_FAST": env_str("VLLM_TPU_L6_DRAFT_PREP_FAST", ""),
+    # Packed BF16 softmax-free router top-k (kernels/router_topk.py, default off).
+    "VLLM_TPU_ROUTER_TOPK_FAST": env_bool("VLLM_TPU_ROUTER_TOPK_FAST"),
+    # Load-time per-channel FP8 quantization for QSA projections (W8A8 prefill / W8A16 <=64).
+    "VLLM_TPU_QSA_LOAD_FP8": env_bool("VLLM_TPU_QSA_LOAD_FP8", default=False),
+    # Select tri_block=16 in prefill GDN solve (halves triangular solve dot chain at chunk=128).
+    "VLLM_TPU_GDN_PREFILL_TRI_BLOCK_16": env_bool("VLLM_TPU_GDN_PREFILL_TRI_BLOCK_16", default=False),
 }
 
 
