@@ -113,7 +113,9 @@ steps:
         config:
           # General suite (every perf build)
           - "qwen3.5-35b-fp8-tp4-ep"
-        run: ["A"]
+        # Job A (one run) passed with the cache off; three runs from one
+        # build are the --calibrate inputs.
+        run: ["1", "2", "3"]
     timeout_in_minutes: 1440
     agents:
       queue: "kube"
