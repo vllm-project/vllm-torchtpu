@@ -132,6 +132,7 @@ steps:
           - >-
             .buildkite/kubernetes/run.sh python -m pytest
             tests/kernels/deepseek_v41/test_fp8_candidate_metadata.py
+            tests/kernels/deepseek_v41/test_fp8_indexer_select.py
             tests/models/vllm/test_dsv41_v2_attn_kernels_indexer.py
             -q --junitxml=perf_eval_results/dsv41-candidate-metadata.xml
 

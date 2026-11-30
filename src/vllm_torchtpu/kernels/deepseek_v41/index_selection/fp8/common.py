@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Query grouping and packed head reductions shared by FP8 MQA kernels."""
+"""Shared launch, query grouping, and head reductions for FP8 MQA kernels."""
 
+from abc import ABC, abstractmethod
 from functools import partial, reduce
 from typing import NamedTuple, cast
 
@@ -10,6 +11,13 @@ import jax.numpy as jnp
 from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
+
+from .cache import PAGE_RECORDS, PAGE_ROWS, PackedFP8Layout
+
+DENSE_STATIC_ARGS = ("cache_layout", "max_model_len", "query_size", "query_count") + (
+    "reuse_keys",
+    "block_maxima",
+)
 
 
 class QueryTile(NamedTuple):
@@ -94,11 +102,33 @@ def _weighted_selector(selector, weights, rows, *, sublanes):
     return (selector.astype(jnp.float32) * expanded).astype(jnp.bfloat16)
 
 
+def _paired_operands(x, plan, heads, *, features=False):
+    width = x.shape[-1] if features else 0
+    low = jnp.pad(x, ((0, 0), (0, width)))
+    high = jnp.pad(x, ((0, 0), (width, 0)))
+
+    def ordered(left, right):
+        start, end = right.start * heads, right.stop * heads
+        rows = jnp.concatenate((low[: left * heads], high[start:end]))
+        order = rows.reshape(-1, 2, heads // 2, rows.shape[-1]).transpose(2, 1, 0, 3)
+        return order.reshape(rows.shape).astype(x.dtype if features else jnp.bfloat16)
+
+    return tuple(ordered(left, right) for _, left, right in plan)
+
+
+def _paired_scores(products, weights, heads, sublanes):
+    """Reduce two sublane vectors at a time, then fold each query's partial sums."""
+    p = products.reshape(-1, 2 * sublanes, products.shape[-1])
+    w = jnp.broadcast_to(weights.reshape(*p.shape[:2], 1), p.shape)
+    total = reduce(jnp.add, p.astype(jnp.float32) * w.astype(jnp.float32))
+    rows = products.shape[0] // heads
+    return reduce(jnp.add, jnp.split(total, total.shape[0] // rows))
+
+
 def _reduce_on_mxu(fragment, stage, count, *, every, drain=0):
     """Every `every`-th fragment, and the first `drain` drain stages, use the MXU."""
-    if stage < count:
-        return fragment % every == every - 1
-    return stage - count < drain
+    periodic = (stage < count) & (fragment % every == every - 1)
+    return periodic | ((stage >= count) & (stage - count < drain))
 
 
 def _reduce_heads(products, weights, selector, *, sublanes, use_mxu):
@@ -118,25 +148,206 @@ def _reduce_heads(products, weights, selector, *, sublanes, use_mxu):
         total = reduce(jnp.add, list(rows.reshape(groups, 2 * sublanes, width)))
         packed = pltpu.bitcast(total, jnp.uint32)
         summed = unpack(packed, index=0) + unpack(packed, index=1)
-        offset = sublanes // 2
-        while offset >= count:
-            summed = summed + pltpu.roll(summed, offset, axis=0)
-            offset //= 2
-        values = (
-            summed
-            if values is None
-            else jnp.where(jnp.arange(sublanes)[:, None] < start, values, summed)
-        )
+        for bit in reversed(range((sublanes // count).bit_length() - 1)):
+            summed += pltpu.roll(summed, count << bit, axis=0)
+        if values is not None:
+            summed = jnp.where(jnp.arange(sublanes)[:, None] < start, values, summed)
+        values = summed
     return cast(jax.Array, values)[:queries]
 
 
-def _dma_rows(src, dst, sem, count, wait=False, src_start=0, dst_start=0):
+def _dma_rows(src, dst, sem, count, wait=False, src_start=0, dst_start=0, size=None):
+    cols = slice(None) if size is None else pl.ds(0, size)
     for local in range(min(src.shape[0], dst.shape[0])):
 
         @pl.when(local < count)
         def copy(local=local):
-            source = src.at[pl.ds(src_start + local, 1)]
-            target = dst.at[pl.ds(dst_start + local, 1)]
+            source = src.at[pl.ds(src_start + local, 1), cols]
+            target = dst.at[pl.ds(dst_start + local, 1), cols]
             completion = sem.at[local] if sem.shape else sem
             dma = pltpu.make_async_copy(source, target, completion)
             (dma.wait if wait else dma.start)()
+
+
+def _dense_page_table(
+    table, layout, first_bank_rows, length, key_tile, lanes, row_shift=None
+):
+    """Encode bank-local page addresses and pack lane-aligned tables for SMEM."""
+    tile_pages = key_tile // layout.page_size
+    pages = pl.cdiv(length, key_tile) * tile_pages
+    ids = table[:, :pages]
+    ids = jnp.pad(ids, ((0, 0), (0, pages - ids.shape[1])), constant_values=-1)
+    valid = (ids >= 0) & (ids < layout.pages)
+    # Spread invalid reads so repeated accesses to page zero do not serialize.
+    safe = jnp.where(valid, ids, jnp.arange(pages) % layout.pages)
+    rows = layout.page_offset + safe * layout.page_stride
+    bank = (rows >= first_bank_rows).astype(jnp.int32)
+    rows = rows - bank * first_bank_rows
+    valid_bit = valid.astype(jnp.int32) << 1
+    if row_shift is None:
+        record = (rows << 2) | valid_bit | bank
+    else:
+        record = (bank << 31) | (rows << row_shift) | valid_bit
+    prefix = jnp.min(jnp.where(valid, pages, jnp.arange(pages)), axis=1)
+    record = record.reshape(len(ids), -1, tile_pages)
+    pad = pl.cdiv(tile_pages, lanes) * lanes - tile_pages
+    return jnp.pad(record, ((0, 0), (0, 0), (0, pad))), prefix
+
+
+def _dense_cache(kv_cache, cache_layout):
+    banks = kv_cache if isinstance(kv_cache, tuple) else (kv_cache,)
+    rows = tuple(bank.shape[0] for bank in banks)
+    layout = cache_layout or PackedFP8Layout(sum(rows) // PAGE_ROWS)
+    layout.validate(rows)
+    if layout.page_size % PAGE_RECORDS:
+        raise ValueError(f"Dense FP8 pages must contain whole {PAGE_RECORDS}-key parts")
+    return banks, layout
+
+
+class DenseKernel:
+    """Buffers, DMA semaphores and query bounds shared by the dense scorers."""
+
+    def __init__(self, smem, inputs, refs, config, info, layout, block):
+        self.config, self.layout, self.block = config, layout, block
+        self.q, weights, self.pool, self.table = inputs
+        self.out, *extra, (buffers, semaphores) = refs
+        self.queries, keys, self.scores = buffers[:3]
+        self.counts, self.pages, self.padding = buffers[3:6]
+        self.read_sem, self.write_sem, self.q_sem, self.page_sem, self.pad_sem = (
+            semaphores[:5]
+        )
+        if block:
+            self.maxima, self.maxima_out, self.maxima_sem = (
+                buffers[6],
+                extra[0],
+                semaphores[5],
+            )
+        self.weights = pltpu.annotate(weights, no_store=True)
+        self.keys = pltpu.annotate(keys, no_store=True)
+        self.tokens, self.heads, self.dim = self.q.shape
+        self.lengths, self.begin = smem[1], smem[2][()]
+        self.end = self.begin + self.out.shape[0]
+        self.q_tile, self.key_tile = config.query_tile, config.key_tile
+        self.query_bounds = smem[0], self.q_tile, self.end
+        self.page_count = self.table.shape[-1]
+        self.tiles = self.out.shape[1] // self.key_tile
+        self.mxu_size, self.sublanes = info.mxu_column_size, info.num_sublanes
+        self.fragments = self.key_tile // self.mxu_size
+        self.parts, self.lanes = layout.page_size // PAGE_RECORDS, info.num_lanes
+        owners = jnp.repeat(jnp.arange(self.q_tile), self.heads)[:, None]
+        self.head_rows = _head_order(owners, self.q_tile, self.sublanes)
+
+    def head_selector(self, rows):
+        return (jnp.arange(self.q_tile)[:, None] == rows).astype(jnp.bfloat16)
+
+    def next_query(self, query):
+        return _next_query_tile(query, *self.query_bounds)
+
+    def page_record(self, i, slot):
+        # Flat SMEM saves scalar address work in masked tiles.
+        return self.pages[slot * self.page_count + i]
+
+
+class DenseQueryBlock(ABC):
+    """Shared page-table and output ring for a group of query rows."""
+
+    def __init__(self, kernel, state):
+        self.k = kernel
+        self.step, self.tile_base, self.ready = state[-3:]
+        self.q_slot = self.step & 1
+
+    @abstractmethod
+    def owner(self, future) -> tuple:
+        """Return request row and local tile, followed by any prefetch metadata."""
+
+    def page_slot(self, tile):
+        return (self.tile_base + tile) & 3
+
+    def output_slot(self, tile):
+        return 2 * self.q_slot + (tile & 1)
+
+    def load_table(self, future, wait=False):
+        k = self.k
+        row, tile = self.owner(future)[:2]
+        slot = self.page_slot(future)
+        dst = k.pages.at[pl.ds(slot * k.page_count, k.page_count)]
+        dma = pltpu.make_async_copy(k.table.at[row, tile], dst, k.page_sem.at[slot])
+        (dma.wait if wait else dma.start)()
+
+
+class DenseOutput(NamedTuple):
+    """Shape of a dense query window and optional indexer outputs."""
+
+    rows: int
+    length: int
+    block: int
+
+    def empty_result(self):
+        tokens, length, block = self
+        if block and (block < 0 or block & (block - 1) or PAGE_RECORDS % block):
+            raise ValueError(
+                f"block_maxima must be a power of two dividing {PAGE_RECORDS}"
+            )
+        if tokens and length:
+            return None
+        scores = jnp.empty((tokens, length), jnp.float32)
+        return (scores, scores[:, ::block]) if block else scores
+
+
+def _call_dense(kernel_type, static, smem, inputs, output, *, write_shape, name):
+    """Launch a dense scorer and trim its lane-aligned outputs."""
+    config, info = static[:2]
+    tokens, max_model_len, block = output
+    q, _, banks, table = inputs
+    tile, key_tile = config.query_tile, config.key_tile
+    heads, dim = q.shape[1:]
+    width = table.shape[1] * key_tile
+    key_rows = key_tile // PAGE_RECORDS * PAGE_ROWS
+    lanes = info.num_lanes
+    maxima_tile = pl.cdiv(key_tile, block * lanes) * lanes if block else 0
+    buffers = (
+        pltpu.VMEM((2 * tile, heads, dim), q.dtype),
+        pltpu.VMEM((config.key_buffers, key_rows, dim), jnp.int32),
+        pltpu.VMEM((4, tile, key_tile), jnp.float32),
+        pltpu.SMEM((8,), jnp.int32),
+        pltpu.SMEM((4 * table.shape[-1],), jnp.int32),
+        pltpu.VMEM((tile, key_tile), jnp.float32),
+    )
+    sems = ((config.key_buffers,), write_shape, (2,), (4,), (2,))
+    if block:
+        buffers += (pltpu.VMEM((4, tile, maxima_tile), jnp.float32),)
+        sems += (write_shape,)
+    hbm, vmem = (pl.BlockSpec(memory_space=s) for s in (pltpu.HBM, pltpu.VMEM))
+
+    columns = (width, table.shape[1] * maxima_tile) if block else (width,)
+    outputs = tuple(jax.ShapeDtypeStruct((tokens, n), jnp.float32) for n in columns)
+    out_specs = (hbm,) * len(columns)
+    scratch = (buffers, tuple(pltpu.SemaphoreType.DMA(s) for s in sems))
+
+    def kernel(metadata, inputs, *refs):
+        scorer = kernel_type(metadata, inputs, refs, *static)
+        scorer.run()
+
+    result = pl.pallas_call(
+        kernel,
+        out_shape=outputs if block else outputs[0],
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1,
+            grid=(1,),
+            in_specs=((hbm, vmem, (hbm,) * len(banks), hbm),),
+            out_specs=out_specs if block else hbm,
+            scratch_shapes=(scratch,),
+        ),
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=("parallel",),
+            vmem_limit_bytes=info.vmem_capacity_bytes,
+            disable_bounds_checks=True,
+        ),
+        name=name,
+    )(smem, inputs)
+    if block:
+        scores, maxima = result[:2]
+        maxima = maxima.reshape(tokens, -1, maxima_tile)[..., : key_tile // block]
+        maxima = maxima.reshape(tokens, width // block)
+        return scores[:, :max_model_len], maxima[:, : pl.cdiv(max_model_len, block)]
+    return result[:, :max_model_len]

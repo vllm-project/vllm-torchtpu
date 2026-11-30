@@ -29,7 +29,7 @@ from vllm_torchtpu.layers.adapter.linear_common import (
 from vllm_torchtpu.layers.core import table_lookup
 from vllm_torchtpu.utils import synchronize_tensors
 
-from . import csa2_adapter, indexer_fp8, preprocess_ops
+from . import csa2_adapter, preprocess_ops
 from .attention_kernels import (
     gathered_kv_cache_scope,
     paged_attention,
@@ -445,9 +445,9 @@ class DeepseekV41Indexer(upstream.DeepseekV4Indexer):
             else rotary_emb.cos_sin_cache
         )
         q = _value(self.wq_b(qr)).reshape(-1, self.n_head, self.head_dim)
-        operation = indexer_fp8._query_op
-        assert operation is not None
-        q, weights = operation(q, positions, table, indexer_weights)
+        q, weights = torch.ops.pallas.dsv41_packed_fp8_quantize_query(
+            q, positions, table, indexer_weights
+        )
         return q, None, weights
 
 

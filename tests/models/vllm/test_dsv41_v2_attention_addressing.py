@@ -187,7 +187,8 @@ def test_visible_top_k_matches_full(bound, rows):
     scores[:, bound:] = -np.inf
     scores = jnp.asarray(scores)
     got = _visible_top_k(scores, k, jnp.int32(bound))
-    expected = jnp.sort(jax.lax.top_k(scores, k)[1], axis=-1)
+    ids = jnp.sort(jax.lax.top_k(scores, k)[1], axis=-1)
+    expected = jnp.where(jnp.take_along_axis(scores, ids, axis=1) > -jnp.inf, ids, -1)
     np.testing.assert_array_equal(np.asarray(got), np.asarray(expected))
 
 

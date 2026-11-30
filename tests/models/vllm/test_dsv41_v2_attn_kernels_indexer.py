@@ -32,7 +32,7 @@ from vllm_torchtpu.models.vllm.deepseek_v41.v2.indexer_select import (
     _sparsecore_top_k,
     _threshold_top_k,
     _visible_top_k,
-    select_indices_jax,
+    select_indices_from_scores,
 )
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     set_vllm_model_wrapper_context,
@@ -86,7 +86,7 @@ class TestPadCompactedRecordsAndFp8Attention:
 
 
 class TestSelectIndicesJax:
-    """Comprehensive tests for select_indices_jax line and branch coverage."""
+    """Comprehensive tests for select_indices_from_scores line and branch coverage."""
 
     def test_validation_errors(self):
         scores = jnp.zeros((4, 64), dtype=jnp.float32)
@@ -96,7 +96,7 @@ class TestSelectIndicesJax:
         with pytest.raises(
             ValueError, match="Positive top-k, score width and block size required"
         ):
-            select_indices_jax(
+            select_indices_from_scores(
                 scores,
                 lengths,
                 candidates,
@@ -109,7 +109,7 @@ class TestSelectIndicesJax:
         with pytest.raises(
             ValueError, match="Positive top-k, score width and block size required"
         ):
-            select_indices_jax(
+            select_indices_from_scores(
                 scores,
                 lengths,
                 candidates,
@@ -123,7 +123,7 @@ class TestSelectIndicesJax:
             ValueError,
             match="Candidate sources must not use sparse logits",
         ):
-            select_indices_jax(
+            select_indices_from_scores(
                 scores,
                 lengths,
                 candidates,
@@ -134,7 +134,7 @@ class TestSelectIndicesJax:
             )
 
         with pytest.raises(ValueError, match="Candidate rows must match query rows"):
-            select_indices_jax(
+            select_indices_from_scores(
                 scores,
                 lengths,
                 candidates[:2],
@@ -145,7 +145,7 @@ class TestSelectIndicesJax:
             )
 
         with pytest.raises(ValueError, match="Candidate rows must match query rows"):
-            select_indices_jax(
+            select_indices_from_scores(
                 scores,
                 lengths,
                 candidates.flatten(),
@@ -163,7 +163,7 @@ class TestSelectIndicesJax:
         lengths = jnp.array([32, 64, 128, 16], dtype=jnp.int32)
         candidates = jnp.full((count, 4), -1, dtype=jnp.int32)
 
-        selected, published = select_indices_jax(
+        selected, published = select_indices_from_scores(
             scores,
             lengths,
             candidates,
@@ -194,7 +194,7 @@ class TestSelectIndicesJax:
                 jnp.arange(k, dtype=jnp.int32), (s.shape[0], k)
             ),
         ) as mock_sc:
-            sel_sc, pub_sc = select_indices_jax(
+            sel_sc, pub_sc = select_indices_from_scores(
                 sc_scores,
                 sc_lengths,
                 sc_candidates,
@@ -220,7 +220,7 @@ class TestSelectIndicesJax:
         )
 
         # 1) batch_max > topk: filtering is active
-        selected, published = select_indices_jax(
+        selected, published = select_indices_from_scores(
             scores,
             lengths,
             candidates,
@@ -235,7 +235,7 @@ class TestSelectIndicesJax:
         assert selected.shape == (count, 16)
 
         # 2) batch_max <= topk: short-context bypass allows all visible blocks
-        selected_bypass, _ = select_indices_jax(
+        selected_bypass, _ = select_indices_from_scores(
             scores,
             lengths,
             candidates,
@@ -256,7 +256,7 @@ class TestSelectIndicesJax:
         candidates = jnp.zeros((count, 4), dtype=jnp.int32)
 
         # candidate_write=True should bypass because candidates buffer covers all blocks
-        selected, published = select_indices_jax(
+        selected, published = select_indices_from_scores(
             scores,
             lengths,
             candidates,
@@ -268,7 +268,7 @@ class TestSelectIndicesJax:
         assert published is candidates
 
     def test_unordered_compaction_and_edge_values(self):
-        # Test -inf, NaN, and +0.0 / -0.0 tie breaking in select_indices_jax
+        # Test -inf, NaN, and +0.0 / -0.0 tie breaking in select_indices_from_scores
         count = 2
         scores = jnp.array(
             [
@@ -281,7 +281,7 @@ class TestSelectIndicesJax:
         candidates = jnp.zeros((count, 2), dtype=jnp.int32)
 
         # unordered=True
-        sel_unord, _ = select_indices_jax(
+        sel_unord, _ = select_indices_from_scores(
             scores,
             lengths,
             candidates,
@@ -300,7 +300,7 @@ class TestSelectIndicesJax:
             assert np.all(pad_idx == -1)
 
         # unordered=False: ascending logical order
-        sel_ord, _ = select_indices_jax(
+        sel_ord, _ = select_indices_from_scores(
             scores,
             lengths,
             candidates,

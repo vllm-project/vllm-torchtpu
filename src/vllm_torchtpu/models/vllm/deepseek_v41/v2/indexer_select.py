@@ -1,21 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Top-K selection and torch op registration shared by the V4.1 indexers."""
+"""Top-k from materialized V4.1 scores and candidate block publication."""
 
 import functools
-from typing import Any, cast
 
 import jax
 import jax.numpy as jnp
 
 from vllm_torchtpu.kernels.deepseek_v41.index_selection import (
     publication,
+    streaming_topk,
 )
-
-# Decode-shaped batches (few queries per request row) skip query tiling in
-# `paged_indexer_jax` while their full [queries, context] FP32 score buffer
-# stays within this many elements (512 MiB), keeping grouped scoring intact.
-_INDEX_UNTILED_SCORE_ELEMENTS = 1 << 27
 
 
 def _compact_selected(records: jax.Array) -> jax.Array:
@@ -48,9 +43,7 @@ def _threshold_top_k(scores: jax.Array, k: int) -> jax.Array:
     rows = scores.shape[0]
     # No -0.0 -> +0.0 folding: top_k ranks +0.0 above -0.0 (TPU and CPU), as
     # does the order-preserving key below.
-    bits = jax.lax.bitcast_convert_type(scores, jnp.int32)
-    key = jnp.where(bits < 0, bits ^ jnp.int32(0x7FFFFFFF), bits) ^ jnp.int32(-(2**31))
-    key = jax.lax.bitcast_convert_type(key, jnp.uint32)
+    key = streaming_topk._ordered_bits(scores)
 
     def bisect(bit, threshold):
         candidate = threshold | (jnp.uint32(1) << (31 - bit).astype(jnp.uint32))
@@ -75,11 +68,9 @@ def _sparsecore_top_k(
     lengths: jax.Array,
     scheduling_group_id: int | None = None,
 ) -> jax.Array:
-    """V4's SparseCore top-k (`kernels/deepseek_v4/sparsecore_topk.py`).
+    """Select visible IDs in ascending order with -1 suffix padding.
 
-    Same set as ``jax.lax.top_k`` over the finite scores (ties at the k-th
-    value by lowest index), ascending (score order for ``k > 4096``), ``-1``
-    suffix-padded; ``-inf`` and columns ``>= lengths`` are never selected.
+    Use the V4 SparseCore kernel for supported K and standard top_k otherwise.
     """
     from jax.sharding import PartitionSpec as P
 
@@ -96,7 +87,7 @@ def _sparsecore_top_k(
             jnp.arange(scores.shape[1]) < lengths[:, None], scores, -jnp.inf
         )
         values, ids = jax.lax.top_k(masked, k)
-        return jnp.where(values > -jnp.inf, ids, -1)
+        return _compact_selected(jnp.where(values > -jnp.inf, ids, -1))
     select = functools.partial(
         sparsecore_topk, k=k, scheduling_group_id=scheduling_group_id
     )
@@ -121,19 +112,10 @@ def _visible_top_k(
     lengths: jax.Array | None = None,
     unordered: bool = False,
 ) -> jax.Array:
-    """Ascending ``jax.lax.top_k(scores, k)`` indices when columns ``>= bound``
-    are ``-inf``.
+    """Select within the smallest bucket covering bound, or stream unordered rows.
 
-    Selects only within a static power-of-two bucket of columns covering
-    ``bound`` (the full width otherwise). Exact: buckets hold at least ``k``
-    columns, so ``-inf`` ties still resolve to the lowest indices. Large
-    selections use `_threshold_top_k`; small ones (decode) sort.
-
-    ``unordered`` callers (which re-sort and drop ``-1``) accept the finite
-    top-k set in any order, ``-1`` padded instead of ``-inf`` columns; large
-    selections then run on SparseCore over the full width, bounded by
-    ``lengths`` instead of buckets (no SparseCore op inside `lax.switch`).
-    Small decode query batches stay unpadded to avoid extra subcore waves.
+    Ordered IDs ascend by column. Masked scores become -1; unordered rows put
+    that padding at the end. Input columns beyond each visible length are -inf.
     """
     width = scores.shape[1]
     if (
@@ -158,14 +140,18 @@ def _visible_top_k(
         bucket *= 2
     buckets.append(width)
     if len(buckets) == 1:
-        return select(width, scores)
-    branch = jnp.searchsorted(jnp.asarray(buckets[:-1]), bound, side="left")
-    return jax.lax.switch(
-        branch, [functools.partial(select, b) for b in buckets], scores
-    )
+        ids = select(width, scores)
+    else:
+        branch = jnp.searchsorted(jnp.asarray(buckets[:-1]), bound, side="left")
+        ids = jax.lax.switch(
+            branch, [functools.partial(select, b) for b in buckets], scores
+        )
+    values = jnp.take_along_axis(scores, ids, axis=1)
+    ids = jnp.where(values > -jnp.inf, ids, -1)
+    return _compact_selected(ids) if unordered else ids
 
 
-def _publish_candidate_blocks(
+def publish_candidate_blocks(
     scores,
     lengths,
     count,
@@ -179,8 +165,7 @@ def _publish_candidate_blocks(
 
     Rows ascend with -1 suffix padding, so FP8 candidate metadata skips its sort.
     """
-    rows, width = scores.shape
-    lengths = jnp.clip(lengths, 0, width)
+    lengths = jnp.clip(lengths, 0, scores.shape[1])
     if block_scores is None:
         block_scores = publication.candidate_block_scores(
             scores, lengths, block_size=block_size
@@ -211,7 +196,7 @@ def _publish_candidate_blocks(
     return jnp.pad(published, ((0, 0), (0, count - cand_k)), constant_values=-1)
 
 
-def select_indices_jax(
+def select_indices_from_scores(
     scores: jax.Array,
     lengths: jax.Array,
     candidates: jax.Array,
@@ -221,6 +206,8 @@ def select_indices_jax(
     sparse_logits: bool,
     unordered: bool = False,
     batch_max: jax.Array | None = None,
+    *,
+    start: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     """Source publishes candidates without filtering its own selection.
 
@@ -234,67 +221,35 @@ def select_indices_jax(
         raise ValueError("Positive top-k, score width and block size required")
     if candidate_write and sparse_logits:
         raise ValueError("Candidate sources must not use sparse logits")
-    if candidates.ndim != 2 or candidates.shape[0] != count:
+    if candidates.ndim != 2 or (start is None and candidates.shape[0] != count):
         raise ValueError("Candidate rows must match query rows")
     lengths = jnp.clip(lengths.reshape(count), 0, width)
     batch_max = (
         lengths.max() if batch_max is None else jnp.clip(batch_max.max(), 0, width)
     )
-    logical = jnp.arange(width)[None, :]
-    visible = logical < lengths[:, None]
-    scores = jnp.where(visible, scores, -jnp.inf)
+    scores = jnp.where(jnp.arange(width) < lengths[:, None], scores, -jnp.inf)
     published = candidates
-    # When the candidate buffer covers every block, publication/filtering are
-    # identities. Keep the caller's buffer untouched in this static case.
-    if (candidate_write or sparse_logits) and candidates.shape[1] * block_size < width:
+    limited = candidates.shape[1] * block_size < width
+    if candidate_write and limited:
+        published = publish_candidate_blocks(
+            scores, lengths, candidates.shape[1], block_size, unordered
+        )
+    elif sparse_logits and limited:
+        if start is not None:
+            candidates = jnp.take(
+                candidates,
+                start + jnp.arange(count),
+                axis=0,
+                mode="fill",
+                fill_value=-1,
+            )
         blocks = (width + block_size - 1) // block_size
-        if candidate_write:
-            published = _publish_candidate_blocks(
-                scores, lengths, candidates.shape[1], block_size, unordered
-            )
-        else:
-            # One extra column absorbs invalid candidate IDs; no 3-D membership
-            # tensor and no dependence on the order of candidate IDs.
-            padded_blocks = ((blocks + 128) // 128) * 128
-            valid = (candidates >= 0) & (candidates < blocks)
-            ids = jnp.where(valid, candidates, blocks)
-            membership = (
-                jnp.zeros((count, padded_blocks), jnp.int32)
-                .at[jnp.arange(count)[:, None], ids]
-                .add(1)
-            )
-            allowed = jnp.broadcast_to(
-                membership[:, :blocks, None] > 0, (count, blocks, block_size)
-            ).reshape(count, blocks * block_size)[:, :width]
-            # Match the upstream batch-wide short-context bypass.
-            scores = jnp.where(allowed | (batch_max <= topk), scores, -jnp.inf)
-    # Ascending: preserves V4.1's logical, hence attention accumulation, order.
-    k = min(topk, width)
-    indices = _visible_top_k(scores, k, lengths.max(), lengths, unordered)
-    if unordered and width >= 2048 and width % 16 == 0 and k % 16 == 0:
-        return _compact_selected(indices.astype(jnp.int32)), published
-    values = jnp.take_along_axis(scores, jnp.maximum(indices, 0), axis=1)
-    valid = (indices >= 0) & (values > -jnp.inf)
-    selected = jnp.where(valid, indices, -1).astype(jnp.int32)
-    if unordered:
-        selected = _compact_selected(selected)
-    return selected, published
-
-
-def _register(name, function, fake, arrays, statics, donate=()):
-    from jax.sharding import PartitionSpec as P
-    from torch_tpu._internal import pallas
-
-    from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
-        get_pallas_op_mesh,
-    )
-
-    op = pallas.jax_op(
-        name,
-        function,
-        donate_argnums=donate,
-        mesh=get_pallas_op_mesh(),
-        input_partition_specs=cast(Any, (P(),) * arrays + (None,) * statics),
-    )
-    op.register_fake(fake)
-    return op
+        # One extra column absorbs invalid IDs; align the scatter rows to 128.
+        ids = jnp.where((candidates >= 0) & (candidates < blocks), candidates, blocks)
+        membership = jnp.zeros((count, (blocks // 128 + 1) * 128), jnp.int32)
+        membership = membership.at[jnp.arange(count)[:, None], ids].add(1)
+        allowed = jnp.repeat(membership[:, :blocks] > 0, block_size, axis=1)[:, :width]
+        scores = jnp.where(allowed | (batch_max <= topk), scores, -jnp.inf)
+    return _visible_top_k(
+        scores, min(topk, width), lengths.max(), lengths, unordered
+    ), published

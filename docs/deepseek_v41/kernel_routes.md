@@ -11,10 +11,11 @@ power-of-two scale, 132 bytes per token) in transposed native pages. Upstream's
 
 `kernels/deepseek_v41/index_selection/fp8/tuned.py` owns the measured paged
 MQA tiles and pipeline depths. `index_selection/tuned_block_sizes.py` keeps
-the streaming top-k and candidate publication tables.
+the streaming top-k table.
 
 - Dense layers score the whole compressed context with the paged FP8 MQA
-  logits kernel, then select with streaming or block-maximum top-k.
+  logits v2 kernel (`fp8/dense_logits_v2.py`), then select with streaming or
+  block-maximum top-k.
 - Candidate consumers gather the published candidate blocks once per stage
   and score only those keys. Candidate membership is never discarded.
 

@@ -7,12 +7,13 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from vllm_torchtpu.kernels.deepseek_v41.index_selection import publication
 from vllm_torchtpu.kernels.deepseek_v41.index_selection.fp8 import candidates
 from vllm_torchtpu.kernels.deepseek_v41.index_selection.fp8.cache import (
     PackedFP8Layout,
 )
 from vllm_torchtpu.models.vllm.deepseek_v41.v2.indexer_select import (
-    _publish_candidate_blocks,
+    publish_candidate_blocks,
 )
 
 BLOCK, PER_QUERY = 8, 2048
@@ -149,7 +150,25 @@ def test_publication_ascends(rows, width, count):
     rng = np.random.default_rng(11)
     scores = jnp.asarray(rng.normal(size=(rows, width)), jnp.float32)
     lengths = jnp.asarray(rng.integers(0, width + 1, rows), jnp.int32)
-    published = _publish_candidate_blocks(scores, lengths, count, BLOCK, True)
+    published = publish_candidate_blocks(scores, lengths, count, BLOCK, True)
     for row in np.asarray(published):
         live = row[row >= 0]
         assert np.all(row[live.size :] == -1) and np.all(np.diff(live) > 0)
+
+
+def test_visible_block_scores_match_masked_reduction():
+    width, rows = 65536, 8
+    rng = np.random.default_rng(11)
+    lengths = rng.integers(1, width, rows, dtype=np.int32)
+    lengths[:4] = (0, BLOCK, BLOCK + 1, width)
+    scores = rng.normal(size=(rows, width)).astype(np.float32)
+    scores[np.arange(width)[None, :] >= lengths[:, None]] = -np.inf
+    maxima = scores.reshape(rows, -1, BLOCK).max(-1)
+    blocks = np.arange(maxima.shape[1])[None, :]
+    live = (lengths[:, None] + BLOCK - 1) // BLOCK
+    expected = np.where(blocks == live - 1, np.inf, maxima)
+    maxima[blocks >= live] = np.nan
+    actual = publication.visible_block_scores(
+        jnp.asarray(maxima), jnp.asarray(lengths), block_size=BLOCK
+    )
+    np.testing.assert_array_equal(np.asarray(actual), expected)
