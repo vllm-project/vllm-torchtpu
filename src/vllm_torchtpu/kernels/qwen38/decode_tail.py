@@ -37,11 +37,16 @@ from vllm_torchtpu.kernels.qwen38 import decode_layout as D
 from vllm_torchtpu.kernels.qwen38 import fast_decode, hc_decode, layout
 from vllm_torchtpu.kernels.qwen38.config import BF16, F32, FP8
 from vllm_torchtpu.kernels.qwen38.decode_layout import VERIFY, Geom
+from vllm_torchtpu.kernels.qwen38.gdn_decode import stream_mm
 from vllm_torchtpu.kernels.qwen38.layout import AX, SP_PAGE
 from vllm_torchtpu.kernels.qwen38.lm_head_top1 import shard_top1
 from vllm_torchtpu.kernels.qwen38.moe_decode import moe_decode
 from vllm_torchtpu.kernels.qwen38.numerics import bf16, gemma_rms, mm, rope, to_fp8
-from vllm_torchtpu.kernels.qwen38.qsa_decode import chunk_lists, sparse_attention
+from vllm_torchtpu.kernels.qwen38.qsa_decode import (
+    chunk_lists,
+    kv_write,
+    sparse_attention,
+)
 
 K = VERIFY - 1  # draft tokens per step
 VOCAB_PAD = C.NDEV * 27 * 1152  # 248832: whole lm_head_top1 tiles per shard
@@ -183,7 +188,8 @@ def _write_kv(
     k = rope(bf16(gemma_rms(k, w["k_norm"][0])), pos)
     v = bf16(mm(a_in, w["wv"][0])).reshape(r, C.NKV, C.HD)
     page, prow = geom.kv_page(0, slot, pos)
-    return kv.at[page, prow].set(layout.kv_rows_sp(to_fp8(k), to_fp8(v)))
+    # in place: a one-row scatter becomes a DUS that copies the whole cache
+    return kv_write(kv, layout.kv_rows_sp(to_fp8(k), to_fp8(v)), page, prow)
 
 
 def _attend(
@@ -197,7 +203,9 @@ def _attend(
     """One row per local sequence a_in [Bl, H] at pos [Bl] over the groups sel [Bl,
     512] (valid first, then -1) plus its open group."""
     bl = a_in.shape[0]
-    q_all = mm(a_in, w["wq"][0]).reshape(bl, C.NQ, 2, C.HD)
+    # weight stream: for one row per device XLA relayouts wq first
+    (q_all,) = stream_mm(a_in, (w["wq"],), 0, F32)
+    q_all = q_all.reshape(bl, C.NQ, 2, C.HD)
     q8 = to_fp8(rope(bf16(gemma_rms(bf16(q_all[:, :, 0]), w["q_norm"][0])), pos))
     gate = bf16(q_all[:, :, 1])
     base = geom.kv_page(0, jnp.arange(bl, dtype=jnp.int32), jnp.zeros_like(pos))[0]
