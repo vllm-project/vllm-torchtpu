@@ -103,17 +103,7 @@ steps:
       setup:
         config:
           # General suite (every perf build)
-          - "qwen3-coder-30b-fp8-tp8-ep"
           - "qwen3.5-35b-fp8-tp4-ep"
-          - "gemma-4-31b-fp8-dp4-tp2-multimodal"
-          - "gemma-4-26b-fp8-dp4-tp2-multimodal"
-          # Nightly general suite
-          - "qwen3-coder-30b-tp8-ep"
-          - "qwen3.5-35b-fp8-dp8-ep"
-          - "qwen3.5-35b-fp8-dp4-tp2-ep"
-          - "qwen3.5-35b-fp8-tp8-ep"
-          # Nightly, own step
-          - "qwen3-32b-tp8-offload-prefix"
         run: ["1", "2", "3"]
     timeout_in_minutes: 1440
     agents:
