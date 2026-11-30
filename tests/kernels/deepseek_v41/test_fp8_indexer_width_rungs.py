@@ -51,9 +51,10 @@ def _pack(keys, layout):
     return jnp.asarray(pool.reshape(-1, 128))
 
 
-def _select(monkeypatch, rungs, tile_split=False):
+def _select(monkeypatch, rungs, tile_split=False, tile_topk=False):
     monkeypatch.setenv("TPU_DEEPSEEK_V41_INDEXER_WIDTH_RUNGS", rungs)
     monkeypatch.setenv("TPU_DEEPSEEK_V41_INDEXER_TILE_SPLIT", "1" if tile_split else "0")
+    monkeypatch.setenv("TPU_DEEPSEEK_V41_INDEXER_TILE_TOPK", "1" if tile_topk else "0")
     rng = np.random.default_rng(5)
     layout = PackedFP8Layout(640, page_size=PAGE)
     keys = jax.random.normal(jax.random.key(7), (layout.pages * PAGE, 128), jnp.bfloat16)
@@ -111,3 +112,12 @@ def test_per_tile_scoring_selects_the_same_records(monkeypatch, rungs):
     full, lengths = _select(monkeypatch, "")
     split, _ = _select(monkeypatch, rungs, tile_split=True)
     _assert_same_records(full, split, lengths)
+
+
+def test_tile_topk_selects_the_same_records(monkeypatch):
+    """Per-tile top-k plus an exact merge selects the full-width record set."""
+    if jax.default_backend() != "tpu":
+        pytest.skip("Packed FP8 selection requires TPU")
+    full, lengths = _select(monkeypatch, "")
+    merged, _ = _select(monkeypatch, "", tile_split=True, tile_topk=True)
+    _assert_same_records(full, merged, lengths)

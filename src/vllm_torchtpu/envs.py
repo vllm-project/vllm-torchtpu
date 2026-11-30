@@ -28,6 +28,7 @@ if TYPE_CHECKING:
     TPU_DEEPSEEK_V41_REUSE_WINDOW_STARTS: bool = True
     TPU_DEEPSEEK_V41_INDEXER_WIDTH_RUNGS: list[int] = []
     TPU_DEEPSEEK_V41_INDEXER_TILE_SPLIT: bool = False
+    TPU_DEEPSEEK_V41_INDEXER_TILE_TOPK: bool = False
     TPU_DEEPSEEK_V41_MHC_RESIDENT_GATES: bool = True
     TPU_DEEPSEEK_V41_MHC_EARLY_PREP: bool = True
     TPU_DEEPSEEK_V41_MHC_SHIFTED_T16: bool = True
@@ -616,6 +617,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # of once per 6-query tile. Bit-identical scores. Default off until measured.
     "TPU_DEEPSEEK_V41_INDEXER_TILE_SPLIT": env_bool(
         "TPU_DEEPSEEK_V41_INDEXER_TILE_SPLIT", default=False
+    ),
+    # With TPU_DEEPSEEK_V41_INDEXER_TILE_SPLIT: select each key tile's top-k
+    # on its own scores and merge the per-tile winners with one small exact
+    # top-k, instead of concatenating the tile scores to the full width first.
+    # Same selected record set (ties at the k-th score may resolve to other
+    # equal-score records, as unordered selection already allows).
+    "TPU_DEEPSEEK_V41_INDEXER_TILE_TOPK": env_bool(
+        "TPU_DEEPSEEK_V41_INDEXER_TILE_TOPK", default=False
     ),
     "TPU_DEEPSEEK_V41_INDEXER_WIDTH_RUNGS": lambda: [
         int(v)
