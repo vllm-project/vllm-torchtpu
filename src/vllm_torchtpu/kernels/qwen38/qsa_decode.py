@@ -464,6 +464,40 @@ def sparse_attention(
     )(first.reshape(-1), counts.reshape(-1), q8, gate, kv_rows)
 
 
+def _kv_write_kernel(dst, rows, kv_in, kv, sem):
+    del kv_in  # aliased to kv
+    copies = [
+        pltpu.make_async_copy(rows.at[i], kv.at[dst[2 * i], dst[2 * i + 1]], sem)
+        for i in range(rows.shape[0])
+    ]
+    for cp in copies:
+        cp.start()
+    for cp in copies:
+        cp.wait()
+
+
+def kv_write(
+    kv: jax.Array, rows: jax.Array, page: jax.Array, row: jax.Array
+) -> jax.Array:
+    """kv [P, SP_PAGE, ...] with rows [n, ...] written at (page, row) [n], one DMA each,
+    in place. Pages are clamped into the cache like the scatter this replaces."""
+    dst = jnp.stack([jnp.clip(page, 0, kv.shape[0] - 1), row], 1).reshape(-1)
+    hbm = pl.BlockSpec(memory_space=pltpu.HBM)
+    return pl.pallas_call(
+        _kv_write_kernel,
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1,
+            grid=(1,),
+            in_specs=[hbm, hbm],
+            out_specs=hbm,
+            scratch_shapes=[pltpu.SemaphoreType.DMA],
+        ),
+        out_shape=jax.ShapeDtypeStruct(kv.shape, kv.dtype),
+        input_output_aliases={2: 0},
+        name="qsa_decode_kv_write",
+    )(dst, rows, kv)
+
+
 def qsa_decode(
     a_in: jax.Array,
     wq: dict[str, jax.Array],
@@ -495,7 +529,7 @@ def qsa_decode(
     qi = bf16(rope(bf16(gemma_rms(qi_raw, w["iq_norm"])), pos))
     k_raw = bf16(idx[:, C.NIDX * C.DIDX :]).reshape(bl, VERIFY, C.DIDX)
     page, prow = geom.kv_page(li, slot, pos)
-    kv = kv.at[page, prow].set(layout.kv_rows_sp(to_fp8(k), to_fp8(v)))
+    kv = kv_write(kv, layout.kv_rows_sp(to_fp8(k), to_fp8(v)), page, prow)
     kc_new = open_group_key(k_raw, kr, ctx, n_acc, w["ik_norm"])
     g0 = ctx // C.COMPRESS
     kpage = geom.kc_base(li, jnp.arange(bl, dtype=jnp.int32)) + g0 // C.KC_PAGE
