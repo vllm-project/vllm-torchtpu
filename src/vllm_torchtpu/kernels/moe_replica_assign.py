@@ -606,34 +606,43 @@ def moves_table(rep_logical, rep_physical, ep: int, slots: int) -> list[int]:
 
 
 def _moves_kernel(
-    hit_ref, mv_ref, out_ref, load_ref, *, num_experts, ep, local, slots, k
+    hit_ref,
+    load_ref,
+    mv_ref,
+    ids_ref,
+    out_ref,
+    ld_ref,
+    *,
+    num_experts,
+    ep,
+    local,
+    slots,
+    k,
 ):
+    # The move chain on the scalar core; the table and the route map on vectors.
+    # Unrolled: k = ep * slots copies is a few dozen at most.
     for r in range(ep):
-        load_ref[r] = 0
-
-    def native(e, _):
-        h = e // local
-        out_ref[e] = h * slots + e % local
-        load_ref[h] = load_ref[h] + jnp.where(hit_ref[e] > 0, 1, 0)
-        return 0
-
-    lax.fori_loop(0, num_experts, native, 0, unroll=8)
-
-    def move(i, _):
+        ld_ref[r] = load_ref[r]
+    moves = []
+    for i in range(k):
         e = mv_ref[2 * i]
         p = mv_ref[2 * i + 1]
         h = e // local
         r = p // slots
-
-        @pl.when(jnp.logical_and(hit_ref[e] > 0, load_ref[h] > load_ref[r] + 1))
-        def _():
-            load_ref[h] = load_ref[h] - 1
-            load_ref[r] = load_ref[r] + 1
-            out_ref[e] = p
-
-        return 0
-
-    lax.fori_loop(0, k, move, 0)
+        mv = jnp.logical_and(hit_ref[e] > 0, ld_ref[h] > ld_ref[r] + 1)
+        d = jnp.where(mv, 1, 0)
+        ld_ref[h] = ld_ref[h] - d
+        ld_ref[r] = ld_ref[r] + d
+        moves.append((mv, e, p))
+    lane = lax.broadcasted_iota(jnp.int32, (1, num_experts), 1)
+    table = (lane // local) * slots + lane % local
+    for mv, e, p in moves:
+        table = jnp.where(jnp.logical_and(mv, lane == e), p, table)
+    ids = ids_ref[...]
+    phys = jnp.sum(
+        jnp.where(ids == lane, table, 0), axis=1, keepdims=True, dtype=jnp.int32
+    )
+    out_ref[...] = jnp.where(ids >= 0, phys, -1)
 
 
 def _moves_reference(hit, moves, *, num_experts, ep, local, slots):
@@ -670,9 +679,10 @@ def replica_moves(
     when the copy's rank carries at least two experts fewer than the
     expert's home rank. An expert moves whole, so no expert's weights are
     read twice, and the result is a function of the routed ids alone,
-    identical on every rank. The per-step work is one pass over the experts
-    and the copies, not over the routes; the routes are mapped through the
-    resulting table by one-hot selection. Negative ids come back as ``-1``;
+    identical on every rank. Per step, one XLA fusion counts the hits and
+    each rank's load, and one kernel walks the copies on the scalar core and
+    maps the routes through the resulting table by one-hot selection; nothing
+    loops over the routes. Negative ids come back as ``-1``;
     above ``MAX_ROUTES`` routes every id maps to its native copy. A move
     always debits the expert's home rank, so every expert may have at
     most one copy (as ``moe_redundant`` placements guarantee).
@@ -680,31 +690,33 @@ def replica_moves(
     num_tokens, topk = ids.shape
     if num_tokens * topk > MAX_ROUTES:
         return _native(ids.astype(jnp.int32), local=local, slots=slots)
-    flat = ids.reshape(-1).astype(jnp.int32)
-    onehot = flat[:, None] == jnp.arange(num_experts, dtype=jnp.int32)[None, :]
-    hit = jnp.any(onehot, axis=0).astype(jnp.int32)
+    flat = ids.reshape(-1, 1).astype(jnp.int32)
+    hit = jnp.any(flat == jnp.arange(num_experts, dtype=jnp.int32)[None, :], axis=0)
+    load = hit.reshape(ep, local).sum(1, dtype=jnp.int32)
+    hit = hit.astype(jnp.int32)
     moves = moves.astype(jnp.int32)
     if jax.default_backend() != "tpu" and not interpret:
         table = _moves_reference(
             hit, moves, num_experts=num_experts, ep=ep, local=local, slots=slots
         )
-    else:
-        smem = pl.BlockSpec(memory_space=pltpu.SMEM)
-        table = pl.pallas_call(
-            functools.partial(
-                _moves_kernel,
-                num_experts=num_experts,
-                ep=ep,
-                local=local,
-                slots=slots,
-                k=moves.shape[0] // 2,
-            ),
-            out_shape=jax.ShapeDtypeStruct((num_experts,), jnp.int32),
-            in_specs=[smem, smem],
-            out_specs=smem,
-            scratch_shapes=[pltpu.SMEM((ep,), jnp.int32)],
-            interpret=interpret,
-            name="moe_replica_moves",
-        )(hit, moves)
-    phys = jnp.sum(jnp.where(onehot, table[None, :], 0), axis=1, dtype=jnp.int32)
-    return jnp.where(flat >= 0, phys, -1).reshape(num_tokens, topk)
+        phys = table[jnp.maximum(flat, 0)]
+        return jnp.where(flat >= 0, phys, -1).reshape(num_tokens, topk)
+    smem = pl.BlockSpec(memory_space=pltpu.SMEM)
+    vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+    out = pl.pallas_call(
+        functools.partial(
+            _moves_kernel,
+            num_experts=num_experts,
+            ep=ep,
+            local=local,
+            slots=slots,
+            k=moves.shape[0] // 2,
+        ),
+        out_shape=jax.ShapeDtypeStruct(flat.shape, jnp.int32),
+        in_specs=[smem, smem, smem, vmem],
+        out_specs=vmem,
+        scratch_shapes=[pltpu.SMEM((ep,), jnp.int32)],
+        interpret=interpret,
+        name="moe_replica_moves",
+    )(hit, load, moves, flat)
+    return out.reshape(num_tokens, topk)
