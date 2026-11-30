@@ -1287,7 +1287,7 @@ def test_sequence_parallel_moe_chunks_by_the_sharded_fixed_buckets():
             "fused_moe_gmm",
             side_effect=lambda hidden_states, **kw: hidden_states * 2.0,
         ),
-        pfm.fixed_moe_collection_chunks([16, 32, 64, 512, 4096]),
+        pfm.fixed_moe_collection_chunks([32, 64, 512, 4096]),
     ):
         out = pipelined_fused_moe_gmm(
             hidden_states=hidden_states,
@@ -1306,7 +1306,7 @@ def test_sequence_parallel_moe_chunks_by_the_sharded_fixed_buckets():
         )
 
     torch.testing.assert_close(out, hidden_states * 2.0)
-    # Shards [2, 4, 8, 64, 512]: 512 * 8 / 2048 = 2 chunks. The unsharded
+    # Shards [4, 8, 64, 512]: 512 * 8 / 2048 = 2 chunks. The unsharded
     # buckets would give 4096 * 8 / 2048 = 16.
     assert len([c for c in ep_group.call_log if c[0] == "reduce_scatter"]) == 2
 
@@ -1367,11 +1367,33 @@ def test_fixed_chunk_buckets_scales_for_sequence_parallel_moe(monkeypatch):
 
     monkeypatch.setattr(envs, "TPU_MOE_COLLECTION_CHUNK_SIZE", 2048)
     monkeypatch.setattr(pfm, "get_tp_group", lambda: _MockCollectiveGroup(8, 0))
-    # Unsharded step buckets B=[16, 32, ..., 4096] at DP=1, TP=8, EP=8:
-    # local shard lengths are [2, 4, ..., 512], max global = 4096 -> 2 chunks.
-    with pfm.fixed_moe_collection_chunks([16, 32, 64, 512, 4096]):
+    # Unsharded step buckets B=[32, 64, ..., 4096] at DP=1, TP=8, EP=8:
+    # local shard lengths are [4, 8, ..., 512], max global = 4096 -> 2 chunks.
+    with pfm.fixed_moe_collection_chunks([32, 64, 512, 4096]):
         assert pfm.collection_chunks(512, 8, is_sequence_parallel=True) == (2, 256)
-        assert pfm.collection_chunks(2, 8, is_sequence_parallel=True) == (2, 1)
+        assert pfm.collection_chunks(4, 8, is_sequence_parallel=True) == (2, 2)
+
+
+def test_sequence_parallel_fixed_chunks_never_split_a_shard_into_single_rows(
+    monkeypatch,
+):
+    """A one-row chunk pins the draft's single trace to the bucket it was
+    traced at, so the smallest shard keeps at least two rows per chunk."""
+    from vllm_torchtpu.layers.adapter import pipelined_fused_moe as pfm
+
+    monkeypatch.setattr(envs, "TPU_MOE_COLLECTION_CHUNK_SIZE", 256)
+    monkeypatch.setattr(pfm, "get_tp_group", lambda: _MockCollectiveGroup(8, 0))
+    # Shards [2, 4, ..., 128]: 4 chunks are needed at the top, but the
+    # 2-row shard only splits into 1-row chunks, so nothing is chunked.
+    with pfm.fixed_moe_collection_chunks([16, 32, 64, 128, 256, 512, 1024]):
+        assert pfm.collection_chunks(2, 8, is_sequence_parallel=True) == (1, 2)
+        assert pfm.collection_chunks(128, 8, is_sequence_parallel=True) == (1, 128)
+    # Shards [8, 16, 128]: 4 chunks leave the smallest shard 2 rows each.
+    with pfm.fixed_moe_collection_chunks([64, 128, 1024]):
+        assert pfm.collection_chunks(8, 8, is_sequence_parallel=True) == (4, 2)
+    assert pfm.fixed_chunk_count([8, 16, 128], 8, 64, min_chunk_rows=2) == 4
+    assert pfm.fixed_chunk_count([8, 16, 128], 8, 64) == 8
+    assert pfm.fixed_chunk_count([3, 9], 8, 8, min_chunk_rows=2) == 1
 
     # A bucket that does not split evenly across TP never reaches here:
     # `_configure_sequence_parallel_moe` drops it from the compile sizes.
@@ -1379,8 +1401,9 @@ def test_fixed_chunk_buckets_scales_for_sequence_parallel_moe(monkeypatch):
         pfm.collection_chunks(2, 8, is_sequence_parallel=True)
 
     # DP=2, TP=4, EP=8: scaling uses tp_size (4), not parallel_size (8), so
-    # local shard lengths are [4, 8, ..., 1024] and max global = 8192 -> 4 chunks.
+    # local shard lengths are [4, 8, ..., 1024]. Max global = 8192 needs 4
+    # chunks; 2 is the most that leaves the 4-row shard 2 rows per chunk.
     monkeypatch.setattr(pfm, "get_tp_group", lambda: _MockCollectiveGroup(4, 0))
     with pfm.fixed_moe_collection_chunks([16, 32, 64, 512, 4096]):
-        assert pfm.collection_chunks(1024, 8, is_sequence_parallel=True) == (4, 256)
-        assert pfm.collection_chunks(4, 8, is_sequence_parallel=True) == (4, 1)
+        assert pfm.collection_chunks(1024, 8, is_sequence_parallel=True) == (2, 512)
+        assert pfm.collection_chunks(4, 8, is_sequence_parallel=True) == (2, 2)

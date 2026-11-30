@@ -63,23 +63,27 @@ def fixed_moe_collection_chunks(buckets: Sequence[int]):
 
 
 def fixed_chunk_count(
-    buckets: Sequence[int], parallel_size: int, chunk_size: int
+    buckets: Sequence[int],
+    parallel_size: int,
+    chunk_size: int,
+    min_chunk_rows: int = 1,
 ) -> int:
     """Chunk count that keeps every gather at or under ``chunk_size``.
 
-    Every bucket must split into equal chunks, so the count is the smallest
-    common divisor of the buckets that is at least what the largest bucket
-    needs. When no common divisor is that large, the greatest one is used
-    and the largest bucket's gather exceeds ``chunk_size``.
+    Every bucket must split into equal chunks of at least ``min_chunk_rows``
+    rows, so the count is the smallest such common divisor of the buckets
+    that is at least what the largest bucket needs. When none is that large,
+    the greatest one is used and the largest bucket's gather exceeds
+    ``chunk_size``.
     """
     if chunk_size <= 0 or parallel_size <= 1 or not buckets:
         return 1
     needed = -(-max(buckets) * parallel_size // chunk_size)
     common = math.gcd(*buckets)
-    count = needed
-    while count < common and common % count:
-        count += 1
-    return min(count, common)
+    counts = [c for c in range(1, common // min_chunk_rows + 1) if common % c == 0]
+    if not counts:
+        return 1
+    return next((c for c in counts if c >= needed), counts[-1])
 
 
 def collection_chunks(
@@ -88,6 +92,7 @@ def collection_chunks(
     """Chunk count and local chunk size for this rank's ``seq_len`` tokens."""
     if _fixed_chunk_buckets is not None and parallel_size > 1:
         buckets: Sequence[int] = _fixed_chunk_buckets
+        min_chunk_rows = 1
         if is_sequence_parallel:
             # `_fixed_chunk_buckets` holds unsharded per-DP-rank step buckets B;
             # under sequence-parallel MoE each TP rank owns B // tp_size rows.
@@ -97,8 +102,15 @@ def collection_chunks(
             # that split evenly across TP.
             assert all(b % tp_size == 0 for b in buckets), (buckets, tp_size)
             buckets = [b // tp_size for b in buckets]
+            # The smallest shard is a couple of rows. A one-row chunk makes
+            # the trace specialize the gather's reshape to that bucket, and
+            # the draft has one trace for every bucket.
+            min_chunk_rows = 2
         num_chunks = fixed_chunk_count(
-            buckets, parallel_size, envs.TPU_MOE_COLLECTION_CHUNK_SIZE
+            buckets,
+            parallel_size,
+            envs.TPU_MOE_COLLECTION_CHUNK_SIZE,
+            min_chunk_rows,
         )
         return num_chunks, seq_len // num_chunks
     return calculate_moe_chunks(
