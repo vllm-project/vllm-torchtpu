@@ -95,7 +95,16 @@ steps:
   # perf_eval_results/<config>/ artifacts are one --calibrate input.
   # qwen3-0.6b-tp1 (one chip) is already calibrated.
   # -----------------------------------------------------------------
-  - label: ":stopwatch: Calibrate {{matrix.config}} on v6e (run {{matrix.run}})"
+  # Job A: qwen3.5-35b-fp8-tp4-ep with torch_tpu's Tier-2/Tier-3 compilation
+  # cache off. Builds 2836 (1 of 3) and 3680 (3 of 3) aborted in libtpu while
+  # compiling the profile graph: "Check failed: client_devices.size() >=
+  # num_addressable_devices (1 vs. 2)" under torch_tpu::GetFromTier2Cache /
+  # GetFromTier3OrCompile. A pass here points at the shared cache, and is a
+  # usable third calibration run: the cache only shortens startup, and
+  # VLLM_TPU_RELOAD_COMPILED_EXECUTABLE (the one setting that recompiles while
+  # serving without it) is off by default. The variables are exported inside
+  # the pod because common.sh's FORWARD does not carry TORCH_TPU_*.
+  - label: ":stopwatch: Calibrate {{matrix.config}} on v6e (run {{matrix.run}}, Tier-2 cache off)"
     key: calibrate_v6e
     if: 'build.env("K3_PD_CONFIG") == null'
     depends_on: build_docker
@@ -104,7 +113,7 @@ steps:
         config:
           # General suite (every perf build)
           - "qwen3.5-35b-fp8-tp4-ep"
-        run: ["1", "2", "3"]
+        run: ["A"]
     timeout_in_minutes: 1440
     agents:
       queue: "kube"
@@ -118,7 +127,11 @@ steps:
       BENCHMARK_WARMUP_RUNS: "1"
       ARTIFACTS_DIR: "perf_eval_results"
     commands:
-      - .buildkite/kubernetes/run.sh bash ./scripts/vllm/benchmarking/run_eval_flow.sh --config {{matrix.config}} --perf-suites bench_serve --eval-suites none --skip-perf-check
+      - |
+        .buildkite/kubernetes/run.sh bash -c '
+          export TORCH_TPU_TIER2_COMPILATION_CACHE=disabled
+          export TORCH_TPU_INTERNAL_TIER2_COMPILATION_CACHE=disabled
+          bash ./scripts/vllm/benchmarking/run_eval_flow.sh --config {{matrix.config}} --perf-suites bench_serve --eval-suites none --skip-perf-check'
 
   # -----------------------------------------------------------------
   # Kimi-K3 megakernel AgentX, on a build that sets K3_PD_CONFIG
