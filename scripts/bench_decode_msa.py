@@ -796,8 +796,12 @@ def main():
             row["score_us"] = per_layer(None, "score")
         outs = {}
         for name in args.variants.split(","):
-            row[f"{name}_us"] = per_layer(VARIANTS[name], "all")
-            prog = program(mesh, args.layers, VARIANTS[name], dcp=dcp, g=g, what="all",
+            # "<variant>@<spec>": TPU_MINIMAX_M3_MSA_PREFILL_K16=<spec> while
+            # its programs trace ("." for "+"; the levers also reach decode calls).
+            base, _, k16 = name.partition("@")
+            os.environ["TPU_MINIMAX_M3_MSA_PREFILL_K16"] = k16.replace(".", "+") or "0"
+            row[f"{name}_us"] = per_layer(VARIANTS[base], "all")
+            prog = program(mesh, args.layers, VARIANTS[base], dcp=dcp, g=g, what="all",
                            interpret=interpret)  # fmt: skip
             outs[name] = np.asarray(prog(*make())[0])
         names = list(outs)

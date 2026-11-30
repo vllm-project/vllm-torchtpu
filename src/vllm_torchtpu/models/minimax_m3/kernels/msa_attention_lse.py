@@ -424,6 +424,9 @@ K16_ENV = "TPU_MINIMAX_M3_MSA_PREFILL_K16"
 #   t<N>: split width bodies run their last N pages as their own chunk.
 #   pp (with pw): software-pipelined page loop (chunk i + 1's scores beside
 #     chunk i's p @ v).
+#   pc: the levers apply to page cache calls only (head-parallel prefill,
+#     `k<N>`'s calls); without it they also reach decode and other 4-bit calls
+#     (`_attention_call`), whose code they change too (same values).
 _K16_DEFAULT = "rls+one+k2560"
 K16_HP_WIDTHS = tuple(range(4, 64, 4))
 
@@ -440,12 +443,22 @@ def k16_levers(spec: str | None = None) -> frozenset:
         spec = _K16_DEFAULT
     levers = {x.strip() for x in spec.split("+") if x.strip()}
     for x in levers:
-        if x not in ("pw", "pp", "pg", "one", "w4", "rl2", "rls", "pv1", "nop", "nopd") and not re.fullmatch(
+        if x not in ("pw", "pp", "pg", "one", "w4", "rl2", "rls", "pv1", "nop", "nopd", "pc") and not re.fullmatch(
             r"[cuatsrk]\d+", x
         ):
             raise ValueError(f"{K16_ENV}={spec!r}: unknown lever {x!r}")
     _proof(K16_ENV, f"MSA prefill attention K16 levers {sorted(levers)}")
     return frozenset({"k16"} | {"k16:" + x for x in levers})
+
+
+def _call_k16_levers(fp4: bool, cache_size: int) -> frozenset:
+    """`k16_levers` of one `_attention_call`: none for 8-bit pages, and with
+    "pc" none for calls without a page cache (decode and the rest keep the
+    incumbent code; only head-parallel prefill takes the levers)."""
+    k16 = k16_levers() if fp4 else frozenset()
+    if "k16:pc" in k16 and not cache_size:
+        return frozenset()
+    return k16
 
 
 def _k16_int(precision: frozenset, key: str, default: int) -> int:
@@ -1997,7 +2010,7 @@ def _attention_call(
     scale_inputs = (scale_cache,) if fp4 else ()
     # K16 "r<N>": 4-bit calls prefetch N groups ahead (page cache calls that
     # stream use the cache's flat buffer, so no more VMEM up to its size).
-    k16 = k16_levers() if fp4 else frozenset()
+    k16 = _call_k16_levers(fp4, cache_size)
     ring = 1 + (_k16_int(k16, "r", _FP4_PREFETCH) if fp4 else 1)
     # `pair` (decode, streamed): two running groups + two in flight.
     pair = bool(pair) and not cache_size and not transposed and row_split == 1
@@ -2086,7 +2099,7 @@ def _attention_call(
             tiles_per_head=tiles_per_head,
             precision=(precision if fp4 else precision & frozenset(_FP8_LEVERS))
             | max_free_levers()
-            | (k1_levers() | k16_levers() if fp4 else frozenset()),
+            | (k1_levers() | k16 if fp4 else frozenset()),
             pair=pair,
             **({"fp4_rows": scale_rows} if fp4 else {}),
         ),

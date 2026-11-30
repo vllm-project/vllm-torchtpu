@@ -67,6 +67,18 @@ def _same(a, b):
     return a[0].tobytes() == b[0].tobytes() and a[1].tobytes() == b[1].tobytes()
 
 
+def test_pc_page_cache_calls_only(monkeypatch):
+    monkeypatch.setenv(ENV, "rls+one+k2560+pc")
+    on = {"k16", "k16:rls", "k16:one", "k16:k2560", "k16:pc"}
+    assert msa_attention_lse._call_k16_levers(True, 2560) == on
+    assert msa_attention_lse._call_k16_levers(True, 0) == frozenset()
+    assert msa_attention_lse._call_k16_levers(False, 2560) == frozenset()
+    monkeypatch.setenv(ENV, "1")
+    assert msa_attention_lse._call_k16_levers(True, 0) == {
+        "k16", "k16:rls", "k16:one", "k16:k2560"
+    }
+
+
 def test_off_and_rls_bitwise(served):
     args, sc = make(64, 0)
     served(None)
