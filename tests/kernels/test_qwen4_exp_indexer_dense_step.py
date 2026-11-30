@@ -55,7 +55,7 @@ from vllm_torchtpu.models.qwen4_exp.exp.kernels.indexer_components import (  # n
 )
 
 sit = importlib.import_module(
-    "vllm_torchtpu.kernels.deepseek_v4.streamindex_topk.streamindex_topk"
+    "vllm_torchtpu.models.qwen4_exp.exp.kernels.streamindex_topk.streamindex_topk"
 )
 
 RATIO, TOPK_GROUPS, PAGE, DCP, SLOT = 4, 512, 512, 4, 3

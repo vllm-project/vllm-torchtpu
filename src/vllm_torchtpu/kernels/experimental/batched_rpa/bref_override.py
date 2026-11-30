@@ -13,6 +13,7 @@
 # limitations under the License.
 import abc
 import dataclasses
+import functools
 from typing import Any, cast
 
 import jax
@@ -337,16 +338,59 @@ class KVBufferedRefHeadAlongSublane(_BypassRef):
         #     packing, page_size)
         kv_cache_hbm_flat = kv_cache_hbm.reshape(-1, *kv_cache_hbm.shape[2:])
 
+        page_size = self.cfgs.serve.page_size
         for b in range(self.cfgs.batch_size):
-            for i in range(self.cfgs.bkv_p_cache):
-                p_idx, dst_off, sz = schedule_ref.get_dma_kv_cache(block_idx, b, i)
-                sz = jnp.where(is_no_op, 0, sz)
-                src_off = p_idx * self.cfgs.serve.page_size
-                pltpu.make_async_copy(
-                    kv_cache_hbm_flat.at[pl.ds(src_off, sz)],
-                    vmem_dst.at[b, pl.ds(dst_off, sz)],
-                    sem,
-                ).start()
+            if not self.cfgs.serve.lean_kv_fetch:
+                for i in range(self.cfgs.bkv_p_cache):
+                    p_idx, dst_off, sz = schedule_ref.get_dma_kv_cache(block_idx, b, i)
+                    sz = jnp.where(is_no_op, 0, sz)
+                    src_off = p_idx * page_size
+                    pltpu.make_async_copy(
+                        kv_cache_hbm_flat.at[pl.ds(src_off, sz)],
+                        vmem_dst.at[b, pl.ds(dst_off, sz)],
+                        sem,
+                    ).start()
+            else:
+                # Lean per-page fetch: a tile's cache pages land at i * page_size,
+                # so the destination offset is not loaded; the schedule carries
+                # each page's physical id and size. compact_kv_schedule also uses
+                # this path: the schedule keeps per-page physical ids.
+                def lean_fetch(b=b):
+                    for i in range(self.cfgs.bkv_p_cache):
+                        p_idx = schedule_ref.dma_kv_cache[block_idx, b, i, 0]
+                        sz = schedule_ref.dma_kv_cache[block_idx, b, i, 2]
+                        sz = jnp.where(is_no_op, 0, sz)
+                        src_off = p_idx * page_size
+                        pltpu.make_async_copy(
+                            kv_cache_hbm_flat.at[pl.ds(src_off, sz)],
+                            vmem_dst.at[b, pl.ds(i * page_size, sz)],
+                            sem,
+                        ).start()
+
+                if not self.cfgs.serve.fast_kv_fetch:
+                    lean_fetch()
+                else:
+                    # The fetch is bound by scalar work per DMA. A full tile
+                    # (its last page is full, so every page is) moves page_size
+                    # tokens per page: no size loads, selects or clamps. Other
+                    # tiles take the lean path.
+                    pages = self.cfgs.bkv_p_cache
+                    last = schedule_ref.dma_kv_cache[block_idx, b, pages - 1, 2]
+                    full = (last == page_size) & jnp.logical_not(is_no_op)
+
+                    @pl.when(full)
+                    def _full_tile(b=b):
+                        for i in range(pages):
+                            p_idx = schedule_ref.dma_kv_cache[block_idx, b, i, 0]
+                            pltpu.make_async_copy(
+                                kv_cache_hbm_flat.at[
+                                    pl.ds(p_idx * page_size, page_size)
+                                ],
+                                vmem_dst.at[b, pl.ds(i * page_size, page_size)],
+                                sem,
+                            ).start()
+
+                    pl.when(jnp.logical_not(full))(lean_fetch)
 
             # Contiguous fetch for new KV
             dma_entry_0 = schedule_ref.dma_kv_new[block_idx, b, 0]
@@ -369,6 +413,8 @@ class KVBufferedRefHeadAlongSublane(_BypassRef):
         slot: int | jax.Array,
         total_steps: int | jax.Array,
     ):
+        if self.cfgs.serve.read_only_cache:
+            return
         is_no_op, block_idx = _step_guard(step, total_steps)
         kv_out_ref, _, schedule_ref = self.dst_ref
         assert self.sem_sends is not None
@@ -424,6 +470,8 @@ class KVBufferedRefHeadAlongSublane(_BypassRef):
         slot: int | jax.Array,
         total_steps: int | jax.Array,
     ):
+        if self.cfgs.serve.read_only_cache:
+            return
         is_no_op, block_idx = _step_guard(step, total_steps)
         _, _, schedule_ref = self.dst_ref
         assert self.sem_sends is not None
@@ -439,6 +487,55 @@ class KVBufferedRefHeadAlongSublane(_BypassRef):
             flat_src.at[pl.ds(0, wait_lanes), :],
             flat_src.at[pl.ds(0, wait_lanes), :],
             sem,
+        ).wait()
+
+
+@dataclasses.dataclass(frozen=True)
+class SelectionFetch:
+    """Fetches each lane-tile's selection words into a slot of VMEM.
+
+    ``selection_hbm`` is [sequences * tiles_per_seq, bkv // 128, 128]: tile
+    ``k`` of sequence ``s`` is row ``s * tiles_per_seq + k``. ``window`` is
+    [NUM_INPUT_SLOTS, batch, bkv // 128, 128] and ``sems`` one DMA semaphore a
+    slot. With selection_word_rows both carry a unit dim before the last
+    ([..., bkv // 128, 1, 128]); the copies are the same. A lane with no task
+    (s_idx -1) fetches nothing.
+    """
+
+    selection_hbm: jax.Ref
+    schedule_ref: Any
+    window: jax.Ref
+    sems: jax.Ref
+    tiles_per_seq: int
+    cfgs: configs.RpaConfigs
+
+    def _lane_rows(self, block_idx, b, is_no_op):
+        s_idx = self.schedule_ref.s_idx[block_idx, b]
+        rows = jnp.where(jnp.logical_or(is_no_op, s_idx < 0), 0, 1)
+        tile = jnp.maximum(s_idx, 0) * self.tiles_per_seq
+        return tile + self.schedule_ref.k_idx[block_idx, b], rows
+
+    def copy_in(self, step, slot, total_steps):
+        is_no_op, block_idx = _step_guard(step, total_steps)
+        for b in range(self.cfgs.batch_size):
+            tile, rows = self._lane_rows(block_idx, b, is_no_op)
+            pltpu.make_async_copy(
+                self.selection_hbm.at[pl.ds(tile, rows)],
+                self.window.at[slot, pl.ds(b, rows)],
+                self.sems.at[slot],
+            ).start()
+
+    def wait_in(self, step, slot, total_steps):
+        # Every copy moves one [bkv // 128, 128] row, so one wait over the
+        # lanes that issued covers them all.
+        is_no_op, block_idx = _step_guard(step, total_steps)
+        rows = 0
+        for b in range(self.cfgs.batch_size):
+            rows += self._lane_rows(block_idx, b, is_no_op)[1]
+        pltpu.make_async_copy(
+            self.window.at[slot, pl.ds(0, rows)],
+            self.window.at[slot, pl.ds(0, rows)],
+            self.sems.at[slot],
         ).wait()
 
 

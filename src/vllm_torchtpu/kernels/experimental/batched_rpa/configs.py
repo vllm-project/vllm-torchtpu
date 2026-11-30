@@ -182,6 +182,40 @@ class ServingConfigs:
                 "mask_invalid_v",
                 self.kv_layout == KVLayout.SEQ_ALONG_LANE,
             )
+    # HEAD_ALONG_SUBLANE cache fetch with one SMEM load per page instead of
+    # three: a tile's pages are consecutive page-table entries landing at
+    # i * page_size, so only the first index and each size are read.
+    lean_kv_fetch: bool = False
+    # With lean_kv_fetch: full tiles fetch with static page sizes and page ids
+    # read at static offsets of the tile's page-table slice.
+    fast_kv_fetch: bool = False
+    # HEAD_ALONG_SUBLANE with one KV head: attend the K/V pair at this head
+    # slot of each packed cache row (either layer of a paired page) and unpack
+    # only that pair. None unpacks every pair and attends the leading heads.
+    # The fetch still moves whole rows.
+    kv_slot: int | None = None
+    # Read-only HEAD_ALONG_SUBLANE decode: the schedule keeps one KV-cache entry
+    # per lane-tile (first page-table index, tokens) instead of one per page;
+    # the fetch derives each page's size. Shrinks the SMEM schedule by the
+    # pages per KV block, which admits larger KV blocks.
+    compact_kv_schedule: bool = False
+    # With compact_kv_schedule: issue a lane-tile's page DMAs in groups of this
+    # many pages, each group only when the tile has a token in it, so the pages
+    # past the tile's last one cost no zero-size DMAs. 0 issues every slot.
+    kv_skip_group: int = 0
+    # Read-only decode: a per-token word of query bits replaces the causal,
+    # window and scope masks. Query j of a sequence attends key t when bit j of
+    # the word for t is set. Each lane-tile fetches its words beside its KV.
+    selection_mask: bool = False
+    # With selection_mask: the words arrive as [sequences * tiles_per_seq,
+    # bkv // 128, 1, 128], each 128-word row its own (1, 128) tile, which is a
+    # flat int32 array's layout; [..., bkv // 128, 128] pads each lane-tile's
+    # rows to eight sublanes, so a flat source needs a relayout.
+    selection_word_rows: bool = False
+    # Read-only decode (skip_kv_update): the kernel neither writes nor returns
+    # the KV cache, so a caller can run it inside a conditional that must not
+    # return the cache (XLA would copy the whole pool).
+    read_only_cache: bool = False
 
     @property
     def max_decode_bkv_p_new(self) -> int:
@@ -282,10 +316,12 @@ class RpaConfigs:
         # Per step per batch item:
         # s_idx, q_idx, k_idx, is_last_k, do_writeback: 5 * 4 = 20
         # dma_q: 2 * 4 = 8
-        # dma_kv_cache: bkv_p_cache * 3 * 4 = 12 * bkv_p_cache
+        # dma_kv_cache: kv_schedule_entries * 3 * 4
         # dma_kv_new: bkv_p_new * self.dma_kv_new_size * 4
         bytes_per_step = (
-            28 + 12 * self.bkv_p_cache + 4 * self.dma_kv_new_size * self.bkv_p_new
+            28
+            + 12 * self.kv_schedule_entries
+            + 4 * self.dma_kv_new_size * self.bkv_p_new
         )
         bytes_per_step *= self.block.batch_size
         # Add 20 bytes for the 5 total_wait fields (total_wait_kv_in,
@@ -331,6 +367,13 @@ class RpaConfigs:
         if self.mode == RpaCase.PREFILL:
             return 0
         return self.bkv_p
+
+    @property
+    def kv_schedule_entries(self) -> int:
+        """KV-cache DMA entries per lane-step in the schedule."""
+        if self.serve.compact_kv_schedule and self.bkv_p_cache:
+            return 1
+        return self.bkv_p_cache
 
     @property
     def bkv_p_new(self) -> int:
@@ -495,6 +538,14 @@ class RpaConfigs:
             self.serve.packing_kv,
             self.aligned_kv_head_dim,
         )
+
+    @property
+    def selection_vmem_shape(self) -> tuple[int, ...]:
+        """One lane-tile's selection words per batch lane, 128 tokens a row."""
+        num_lanes = pltpu.get_tpu_info().num_lanes
+        if self.serve.selection_word_rows:
+            return (self.block.batch_size, self.block.bkv_sz // num_lanes, 1, num_lanes)
+        return (self.block.batch_size, self.block.bkv_sz // num_lanes, num_lanes)
 
     @property
     def dma_kv_new_size(self) -> int:

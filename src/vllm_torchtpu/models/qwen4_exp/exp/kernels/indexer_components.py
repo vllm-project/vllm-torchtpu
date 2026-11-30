@@ -10,11 +10,13 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk.components import (
+from vllm_torchtpu.models.qwen4_exp.exp.kernels.streamindex_topk.components import (
     StreamIndexComponents,
 )
-from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk.config import KVLayout
-from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk.metadata import MetadataRef
+from vllm_torchtpu.models.qwen4_exp.exp.kernels.streamindex_topk.config import KVLayout
+from vllm_torchtpu.models.qwen4_exp.exp.kernels.streamindex_topk.metadata import (
+    MetadataRef,
+)
 
 
 @dataclass(frozen=True)

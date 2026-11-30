@@ -244,7 +244,7 @@ class RpaSchedule:
                 (effective_max_steps, cfgs.batch_size, 2)
             ),
             dma_kv_cache=SmemWrapper.create_shape_dtype(
-                (effective_max_steps, cfgs.batch_size, cfgs.bkv_p_cache, 3)
+                (effective_max_steps, cfgs.batch_size, cfgs.kv_schedule_entries, 3)
             ),
             dma_kv_new=SmemArrayOfStructs.create_shape_dtype(
                 (
@@ -331,7 +331,7 @@ def _mask_out_steps(
     schedule_smem.dma_q[step, b_idx, 0] = 0
     schedule_smem.dma_q[step, b_idx, 1] = 0
 
-    for i in range(schedule_smem.cfgs.bkv_p_cache):
+    for i in range(schedule_smem.cfgs.kv_schedule_entries):
         schedule_smem.dma_kv_cache[step, b_idx, i, 0] = 0
         schedule_smem.dma_kv_cache[step, b_idx, i, 1] = 0
         schedule_smem.dma_kv_cache[step, b_idx, i, 2] = 0
@@ -412,7 +412,7 @@ def _compute_waits(
         # KV IN
         kv_in_tokens = 0
         for b in range(cfgs.batch_size):
-            for i in range(cfgs.bkv_p_cache):
+            for i in range(cfgs.kv_schedule_entries):
                 _, _, sz = schedule.get_dma_kv_cache(step, b, i)
                 kv_in_tokens += sz
             for i in range(cfgs.bkv_p_new):
@@ -961,21 +961,35 @@ def generate_rpa_metadata(
     computer_cls: type[BaseMetadataComputer] = BaseMetadataComputer,
     extra_scalars: Sequence[jax.Array] = (),
     interpret=False,
+    hbm_outputs: bool = False,
 ) -> RpaSchedule:
-    """Generates RPA metadata schedule using the specified computer_cls."""
+    """Generates RPA metadata schedule using the specified computer_cls.
+
+    ``hbm_outputs`` types the array outputs as HBM. ``out_specs``' memory space
+    only shapes the kernel's view of an output; where XLA allocates the buffer
+    follows the out_shape aval, and an untyped one may land in VMEM, from which
+    XLA copies it to HBM for the RPA kernel. ``actual_steps`` stays untyped:
+    the RPA kernel reads it through SMEM.
+    """
     if pad := cfgs.page_window_slot_len - cfgs.page_window_entries:
         page_indices = jnp.pad(page_indices, (0, pad))
     schedule_shaped_dtype = computer_cls.get_rpa_schedule(cfgs)
     schedule_hbm = computer_cls.get_rpa_schedule(
         cfgs, multiplier=cfgs.max_schedule_size_multiplier
     )
+    out_shape = schedule_hbm
+    if hbm_outputs:
+        out_shape = jax.tree.map(
+            lambda x: pltpu.HBM(x.shape, x.dtype) if np.prod(x.shape) > 1 else x,
+            schedule_hbm,
+        )
     return pl.pallas_call(
         functools.partial(
             rpa_metadata_schedule_kernel,
             cfgs=cfgs,
             computer_cls=computer_cls,
         ),
-        out_shape=schedule_hbm,
+        out_shape=out_shape,
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=6,
             in_specs=[pl.BlockSpec(memory_space=pltpu.HBM)],

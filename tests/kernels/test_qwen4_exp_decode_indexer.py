@@ -87,7 +87,9 @@ def test_decode_batch_boundary_preserves_idle_tail_and_page_ownership(batch, tie
 @pytest.mark.tpu_test
 def test_streamindex_bf16_cache_preserves_scores_and_selection():
     """Reusing FP8 unpacking on BF16 bytes corrupts QSA retrieval scores."""
-    from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import streamindex_topk
+    from vllm_torchtpu.models.qwen4_exp.exp.kernels.streamindex_topk import (
+        streamindex_topk,
+    )
 
     q, cache, lengths, table = _inputs()
     ids, scores = streamindex_topk(
@@ -133,7 +135,9 @@ def test_streamindex_bf16_pool_view_matches_native_cache(carrier, ties):
     from jax.experimental import pallas as pl
     from jax.experimental.pallas import tpu as pltpu
 
-    from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import streamindex_topk
+    from vllm_torchtpu.models.qwen4_exp.exp.kernels.streamindex_topk import (
+        streamindex_topk,
+    )
 
     query, cache, lengths, table = _inputs(batch=9)
     if ties:
@@ -186,7 +190,9 @@ def test_pooled_decode_uses_logical_width_without_changing_selection(batch, ties
     """Real owner geometry and mixed decode contexts retain padded-path winners."""
     import jax
 
-    from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import streamindex_topk
+    from vllm_torchtpu.models.qwen4_exp.exp.kernels.streamindex_topk import (
+        streamindex_topk,
+    )
     from vllm_torchtpu.models.qwen4_exp.exp.kernels.pooled_qsa import select_blocks
 
     rng = np.random.default_rng(53)
@@ -248,7 +254,9 @@ def test_bf16_view_wider_storage_preserves_score_bits_and_owner(carrier, ties, p
     from jax.experimental import pallas as pl
     from jax.experimental.pallas import tpu as pltpu
 
-    from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import streamindex_topk
+    from vllm_torchtpu.models.qwen4_exp.exp.kernels.streamindex_topk import (
+        streamindex_topk,
+    )
 
     rng = np.random.default_rng(53)
     batch, pages, width = (3 if prefill else 9), 24, 256

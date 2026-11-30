@@ -14,13 +14,13 @@ from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.kernels.deepseek_v4.sparsecore_topk import BITS_NEG_INF
-from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk.topk_backend import (
+from vllm_torchtpu.models.qwen4_exp.exp.kernels.streamindex_topk.topk_backend import (
     SparseCoreTopK,
 )
-from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import (
+from vllm_torchtpu.models.qwen4_exp.exp.kernels.streamindex_topk import (
     config as streamindex_config,
 )
-from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import (
+from vllm_torchtpu.models.qwen4_exp.exp.kernels.streamindex_topk import (
     cp_local_to_global,
     streamindex_topk,
 )

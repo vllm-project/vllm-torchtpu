@@ -793,6 +793,9 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
 
     _use_adaptive_fused_moe: bool = False
     _adaptive_fused_moe_op: torch.library.CustomOpDef | None = None
+    # Token-sharded variant for models that run sequence-parallel prefill
+    # (qwen4_exp, QWEN4_EXP_PREFILL_SP_MOE=1); see qwen4_exp.sequence_parallel.
+    _adaptive_fused_moe_op_sp: torch.library.CustomOpDef | None = None
 
     def __init__(
         self,
@@ -1012,7 +1015,13 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
         layer = cast("TpuRoutedExperts", layer)
         assert not self.moe.has_bias, "TPU FP8 MoE path does not support bias."
 
-        self._use_adaptive_fused_moe = envs.MOE_FUSED_EP_KERNEL_IMPL == "adaptive"
+        # The adaptive fused EP kernel serves expert-parallel layers only; a
+        # layer that holds every expert (a TP1 pipeline stage) keeps the
+        # grouped-matmul path.
+        self._use_adaptive_fused_moe = (
+            envs.MOE_FUSED_EP_KERNEL_IMPL == "adaptive"
+            and layer.moe_config.moe_parallel_config.use_ep
+        )
         activation_str = self._set_tpu_activation(layer)
 
         is_fp8_serialized = self.quant_config.is_checkpoint_fp8_serialized
@@ -1087,6 +1096,23 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
                 renormalize=layer.renormalize,
                 activation=activation_str,
             )
+            if (
+                envs.QWEN4_EXP_PREFILL_SP
+                and envs.QWEN4_EXP_PREFILL_SP_MOE
+                and not layer.moe_config.moe_parallel_config.is_sequence_parallel
+            ):
+                self._adaptive_fused_moe_op_sp = (
+                    adaptive_moe.prebuild_adaptive_fused_moe(
+                        layer,
+                        topk=layer.moe_config.experts_per_token,
+                        renormalize=layer.renormalize,
+                        activation=activation_str,
+                        sequence_parallel=True,
+                    )
+                )
+            adaptive_moe.cache_channel_scales_2d(
+                layer, layer.w13_weight_scale_inv, layer.w2_weight_scale_inv
+            )
             return
         prebuild_fused_moe_kernel(
             topk_weights_float32=self._tpu_topk_weights_float32,
@@ -1142,18 +1168,41 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
         assert activation_str is not None, (
             "[moe] process_weights_after_loading did not run for this layer"
         )
+        from vllm_torchtpu.layers.adapter.fused_moe_decode import (
+            fused_moe_decode,
+            fused_moe_decode_masks_padding,
+            fused_moe_decode_supported,
+        )
+
+        if fused_moe_decode_supported(self):
+            # Armed layer (arm_fused_moe_decode, which also takes precedence
+            # over the adaptive fused EP kernel): replicated tokens in, the
+            # all-reduced shared + routed sum out; above the token cap the
+            # same op runs the GMM MoE. With FUSED_MOE_DECODE_KERNEL_PADDING_MASK
+            # the op zeroes the padded rows' weights itself.
+            topk_weights, topk_ids = moe_routing.route(layer, x, router_logits)
+            if envs.TPU_MOE_SKIP_PADDED_TOKENS and not fused_moe_decode_masks_padding(
+                self
+            ):
+                topk_ids, topk_weights = token_padding.zero_routing_weights_for_padding(
+                    topk_ids, topk_weights, is_local_tensor=False
+                )
+            return fused_moe_decode(self, layer, x, topk_weights, topk_ids)
         # The fused EP kernel takes this rank's own tokens and returns this
         # rank's own tokens: it routes, exchanges, computes and combines inside
         # one program. Keyed on the same predicate `supports_internal_mk` uses,
         # so ownership and the path that exercises it cannot disagree.
         if self._use_adaptive_fused_moe:
+            w1_scale, w2_scale = adaptive_moe.runtime_channel_scales(
+                layer, layer.w13_weight_scale_inv, layer.w2_weight_scale_inv
+            )
             return adaptive_moe.run_adaptive_fused_moe(
                 self,
                 x,
                 layer.w13_weight,
                 layer.w2_weight,
-                layer.w13_weight_scale_inv,
-                layer.w2_weight_scale_inv,
+                w1_scale,
+                w2_scale,
                 router_logits,
             )
 
@@ -1238,17 +1287,6 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
         }
         if owns_collectives:
             return pipelined_fused_moe_gmm(**kwargs)
-
-        from vllm_torchtpu.layers.adapter.fused_moe_decode import (
-            fused_moe_decode,
-            fused_moe_decode_supported,
-        )
-
-        if fused_moe_decode_supported(self):
-            # Armed layer: the runner no longer runs the shared expert or the
-            # all-reduce, so this returns the reduced shared + routed sum.
-            return fused_moe_decode(self, layer, x, topk_weights, topk_ids)
-
         return fused_moe_gmm(**kwargs)
 
 

@@ -22,10 +22,10 @@ from jax.experimental.pallas import tpu as pltpu
 from vllm_torchtpu.models.qwen4_exp.exp.kernels import pooled_qsa
 
 streamindex = importlib.import_module(
-    "vllm_torchtpu.kernels.deepseek_v4.streamindex_topk.streamindex_topk"
+    "vllm_torchtpu.models.qwen4_exp.exp.kernels.streamindex_topk.streamindex_topk"
 )
 bref_override = importlib.import_module(
-    "vllm_torchtpu.kernels.deepseek_v4.streamindex_topk.bref_override"
+    "vllm_torchtpu.models.qwen4_exp.exp.kernels.streamindex_topk.bref_override"
 )
 
 RATIO = 4
@@ -536,7 +536,7 @@ def test_mixed_only_lowers_without_decode_passes(monkeypatch):
 def test_sc_bounded_copy_flag_selects_the_backend(monkeypatch, bounded):
     """VLLM_TPU_QSA_INDEXER_SC_BOUNDED_COPY hands the decode/verify indexer a
     bounded-copy SparseCore selector; off keeps streamindex's default."""
-    from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk.topk_backend import (
+    from vllm_torchtpu.models.qwen4_exp.exp.kernels.streamindex_topk.topk_backend import (
         SparseCoreTopK,
     )
 
@@ -568,7 +568,7 @@ def test_sc_bounded_copy_flag_selects_the_backend(monkeypatch, bounded):
 @pytest.mark.parametrize("bounded", [False, True])
 def test_prefill_sc_bounded_copy_flag_selects_the_backend(monkeypatch, bounded):
     """VLLM_TPU_QSA_PREFILL_SC_BOUNDED_COPY does the same for prefill steps."""
-    from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk.topk_backend import (
+    from vllm_torchtpu.models.qwen4_exp.exp.kernels.streamindex_topk.topk_backend import (
         SparseCoreTopK,
     )
 

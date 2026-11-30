@@ -18,7 +18,7 @@ from vllm_torchtpu.models.qwen4_exp.exp.kernels.block_sparse_gqa_prefill import 
 from vllm_torchtpu.models.qwen4_exp.exp.kernels.indexer_components import qsa_indexing
 
 streamindex = importlib.import_module(
-    "vllm_torchtpu.kernels.deepseek_v4.streamindex_topk.streamindex_topk"
+    "vllm_torchtpu.models.qwen4_exp.exp.kernels.streamindex_topk.streamindex_topk"
 )
 
 

@@ -26,7 +26,9 @@ import numpy as np
 import pytest
 from jax.experimental.pallas import tpu as pltpu
 
-from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import metadata as idx_meta
+from vllm_torchtpu.models.qwen4_exp.exp.kernels.streamindex_topk import (
+    metadata as idx_meta,
+)
 from vllm_torchtpu.kernels.experimental.batched_rpa import configs, kernel, wrapper
 from vllm_torchtpu.models.qwen4_exp.exp.kernels import qsa_rpa, qsa_union_meta
 

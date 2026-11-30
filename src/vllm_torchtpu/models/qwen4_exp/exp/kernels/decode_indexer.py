@@ -7,7 +7,7 @@ import jax
 import jax.numpy as jnp
 from jax.experimental.pallas import tpu as pltpu
 
-from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import streamindex_topk
+from vllm_torchtpu.models.qwen4_exp.exp.kernels.streamindex_topk import streamindex_topk
 from vllm_torchtpu.models.qwen4_exp.exp.kernels.indexer_components import qsa_indexing
 
 

@@ -25,7 +25,7 @@ from vllm.config import VllmConfig
 
 from vllm_torchtpu import envs as tpu_envs
 from vllm_torchtpu.gdn_pool_layout import (
-    DEFAULT_POOLED_GDN_CONV_STATE_DTYPE,
+    KDA_POOLED_CONV_STATE_DTYPE,
     derive_pooled_gdn_state_layout,
     pooled_gdn_conv_state_bytes,
     pooled_gdn_ssm_state_bytes,
@@ -427,8 +427,8 @@ def _pooled_kda_core(
     # dtypes gdn_pool_layout fixes for every reader of pool bytes (block
     # sizing, the Raiden manifest), so an fp8 pool still holds fp32 conv rows,
     # the only conv dtype the fused kernel accepts.
-    conv_dtype = jnp.dtype(DEFAULT_POOLED_GDN_CONV_STATE_DTYPE.removeprefix("torch."))
-    conv_elem_bytes = pooled_gdn_state_itemsize(DEFAULT_POOLED_GDN_CONV_STATE_DTYPE)
+    conv_dtype = jnp.dtype(KDA_POOLED_CONV_STATE_DTYPE.removeprefix("torch."))
+    conv_elem_bytes = pooled_gdn_state_itemsize(KDA_POOLED_CONV_STATE_DTYPE)
     tok_bytes = math.prod(pool.shape[2:]) * jnp.dtype(pool.dtype).itemsize
     layout = derive_pooled_gdn_state_layout(
         ssm_bytes=pooled_gdn_ssm_state_bytes(
@@ -679,7 +679,7 @@ def build_kimi_pooled_kda_op(
     # build_kimi_dispatched_kda_op). A pooled program cached from the unfused
     # era would otherwise be served stale.
     op_name = f"pallas::kimi_pooled_kda_fused_{prefix.replace('.', '_')}"
-    op_name += f"_conv_{DEFAULT_POOLED_GDN_CONV_STATE_DTYPE.removeprefix('torch.')}"
+    op_name += f"_conv_{KDA_POOLED_CONV_STATE_DTYPE.removeprefix('torch.')}"
     if num_spec_tokens:
         op_name += f"_window{num_spec_tokens + 1}"
     if conv_shard_heads is not None:
