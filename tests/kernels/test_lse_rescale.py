@@ -143,7 +143,7 @@ def _scoped_vmem_bytes(tokens, heads=64, dim=512, out_dtype="bfloat16", sized=""
 
 
 def test_token_set_is_the_decode_buckets():
-    assert LSE_RESCALE_RIGHT_SIZE_TOKENS == (64, 80)
+    assert LSE_RESCALE_RIGHT_SIZE_TOKENS == (64,)
 
 
 @pytest.mark.parametrize(

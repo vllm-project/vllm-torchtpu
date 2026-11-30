@@ -45,7 +45,8 @@ def _settings(monkeypatch, flag, tokens):
 
 
 @pytest.mark.parametrize(
-    "tokens,want", [(None, [64, 80]), ("", [64, 80]), (",", [64, 80]), ("64", [64])]
+    "tokens,want",
+    [(None, [64]), ("", [64]), (",", [64]), ("64", [64]), ("64,80", [64, 80])],
 )
 def test_token_list_default_and_values(monkeypatch, tokens, want):
     _settings(monkeypatch, "1", tokens)
@@ -134,9 +135,9 @@ def _lse(tokens):
         (None, None, 64, ()),
         ("0", "64", 64, ()),
         ("0", "abc", 64, ()),
-        ("1", None, 64, ("64,80",)),
-        ("1", None, 80, ("64,80",)),
-        ("1", None, 48, ("64,80",)),
+        ("1", None, 64, ("64",)),
+        ("1", None, 80, ("64",)),
+        ("1", None, 48, ("64",)),
         ("1", "64", 64, ("64",)),
         ("1", "64", 80, ("64",)),
         ("1", "80,64,64", 80, ("64,80",)),
