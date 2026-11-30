@@ -148,6 +148,8 @@ _OP_COUNTER = 0
 
 
 def _torch_dtype_to_jax(dt: torch.dtype) -> Any:
+    if dt == getattr(torch, "float4_e2m1fn_x2", None):  # q38 FP4MK: two e2m1 per byte
+        return jnp.float4_e2m1fn
     if dt == torch.float8_e4m3fn:
         return jnp.float8_e4m3fn
     if dt == torch.bfloat16:
@@ -233,7 +235,10 @@ def _build_global_avals(
 
     def _global_sds(t: torch.Tensor) -> jax.ShapeDtypeStruct:
         dt = _torch_dtype_to_jax(t.dtype)
-        return jax.ShapeDtypeStruct((r_cnt * int(t.shape[0]),) + tuple(t.shape[1:]), dt)
+        tail = tuple(t.shape[1:])
+        if dt == jnp.float4_e2m1fn:  # q38 FP4MK: torch packs two e2m1 values per byte
+            tail = tail[:-1] + (2 * int(tail[-1]),)
+        return jax.ShapeDtypeStruct((r_cnt * int(t.shape[0]),) + tail, dt)
 
     return [
         jax.ShapeDtypeStruct((b_tok,), jnp.int32),

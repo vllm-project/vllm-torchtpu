@@ -33,6 +33,7 @@ from ...decls import (
 )
 from ...errors import MegakernelConfigError
 from ...exec_spec import ExecSpec
+from ... import pool_alias  # q38 FP4MK
 from ...ops import BF16, F32, FP8, I32, rnd, rup
 from ...spec import Block, ExtraInput, SmallField, WeightDecl
 from .context import MoEEmit
@@ -169,6 +170,8 @@ class MoEBlock(Block):
         ir = g.I // ex.R if moe_tp else g.I
         ew = e_slots if e_slots > 0 else (g.E if moe_tp else er)
         layout_e = "stacked" if ex.stack_e else "per_layer"
+        # q38 FP4MK: VLLM_TPU_FP4_DECODE_EXPERTS=1 streams the routed experts as fp4 (e2m1)
+        edt = jnp.float4_e2m1fn if pool_alias.fp4_decode_experts() else FP8
         return [
             WeightDecl("router", K=g.H, N=g.E, dtype=BF16, stream_ring="static"),
             WeightDecl("sh13", K=g.H, N=2 * isr, dtype=FP8, stream_ring="static"),
@@ -177,7 +180,7 @@ class MoEBlock(Block):
                 "e13",
                 K=g.H,
                 N=2 * ir,
-                dtype=FP8,
+                dtype=edt,
                 stream_ring="dynamic",
                 layout=layout_e,
                 lead_dims=(ew,),
@@ -186,7 +189,7 @@ class MoEBlock(Block):
                 "e2",
                 K=ir,
                 N=g.H,
-                dtype=FP8,
+                dtype=edt,
                 stream_ring="dynamic",
                 layout=layout_e,
                 lead_dims=(ew,),

@@ -27,6 +27,7 @@ installed lazily and idempotently on first call to `view()`.
 
 import dataclasses
 import math
+import os
 
 import jax.numpy as jnp
 from jax import tree_util
@@ -51,7 +52,7 @@ def _lower(ref, transform, aval, block_shape):
         return _original(ref, transform, aval, block_shape)
     transform._validate_shape(tuple(block_shape))
     original_type = ir.MemRefType(ref.type)
-    bits = aval.dtype.itemsize * 8
+    bits = dtype_bits(aval.dtype)
     packing = 32 // bits
     rows = 8 * packing
     columns = (transform.shape[-1] + 127) // 128
@@ -92,9 +93,30 @@ def _install() -> None:
         _installed = True
 
 
+def dtype_bits(dtype) -> int:
+    """q38 FP4MK: storage bits per element. float4_e2m1fn is 4 (numpy reports itemsize 1)."""
+    dtype = jnp.dtype(dtype)
+    return 4 if dtype == jnp.dtype(jnp.float4_e2m1fn) else dtype.itemsize * 8
+
+
+FP4_EXPERTS_ENV = "VLLM_TPU_FP4_DECODE_EXPERTS"
+
+
+def fp4_decode_experts() -> bool:
+    """q38 FP4MK: the ONE reader of VLLM_TPU_FP4_DECODE_EXPERTS (default off). When 1, the
+    megakernel declares the routed experts e13 / e2 as fp4 (e2m1) and the runtime requantizes
+    them at pack time (megakernel_runtime/weight_collector.py)."""
+    value = os.environ.get(FP4_EXPERTS_ENV, "").strip()
+    if value in ("", "0"):
+        return False
+    if value == "1":
+        return True
+    raise ValueError(f"{FP4_EXPERTS_ENV}={value!r}: must be unset, 0 or 1")
+
+
 def storage_size(shape, dtype):
     """Bytes occupied by `(8, 128)`-tiled layout (rounding up the two minor dims)."""
-    bits = dtype.itemsize * 8
+    bits = dtype_bits(dtype)
     packing = 32 // bits
     rows = 8 * packing
     row_tiles = (shape[-2] + rows - 1) // rows
@@ -110,12 +132,12 @@ def view(ref, shape, dtype):
     The returned view must be fully overwritten before it is read.
     """
     shape, dtype = tuple(shape), jnp.dtype(dtype)
-    nbytes = math.prod(shape) * dtype.itemsize
+    nbytes = math.prod(shape) * dtype_bits(dtype) // 8
     if storage_size(shape, dtype) != nbytes:
         raise ValueError(
             f"pool_alias.view{shape} {dtype.name} pads to "
             f"{storage_size(shape, dtype)} bytes but aliases only {nbytes}; pad "
-            f"shape[-2] to a multiple of {32 // dtype.itemsize} and shape[-1] to a "
+            f"shape[-2] to a multiple of {256 // dtype_bits(dtype)} and shape[-1] to a "
             "multiple of 128"
         )
     _install()

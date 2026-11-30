@@ -815,6 +815,10 @@ def _tpu_compile_env_factors() -> dict[str, Any]:
 
         factors.update(tp8_ar_decode_fn.compile_factors())
     # q38 INT-4 end
+    # q38 FP4MK (= FP4D's key; megakernel/pool_alias.py fp4_decode_experts): unregistered, so it
+    # keys the cache only when set; unset leaves the factors unchanged.
+    if os.environ.get("VLLM_TPU_FP4_DECODE_EXPERTS", "").strip():
+        factors["VLLM_TPU_FP4_DECODE_EXPERTS"] = os.environ["VLLM_TPU_FP4_DECODE_EXPERTS"].strip()
     return factors
 
 

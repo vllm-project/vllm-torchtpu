@@ -427,7 +427,27 @@ def build_scratch(
     else:
         scratch["dpool"] = pltpu.VMEM((NBD * BROWS, 128), U8)
         phase_map["dpool"] = "persistent"
-        if p.dynamic_kinds:
+        # q38 FP4MK: fp4 (e2m1) expert kinds stream into typed per-kind rings on TPU too (no
+        # u8 -> 4-bit pool alias); the u8 epool stays for any other dynamic kind or a KVE borrow.
+        fp4_kinds = [k for k in p.dynamic_kinds if pool_alias.dtype_bits(vdtype[k]) == 4]
+        for k in fp4_kinds:
+            # q38 MKFP4VMEM: Mosaic / XLA allocate a typed float4_e2m1fn VMEM scratch at ONE byte
+            # per element (T32e fp4mk-c64 / -c16: f4e2m1fn[12,640,2560] = 18.75M, 'Ran out of memory
+            # in memory space vmem' on 8/8 ranks), so two typed fp4 rings cost 2x the FP8 epool. Hold
+            # each slab as packed uint32 words, 8 e2m1 per word along K (the FP4D fused-MoE layout):
+            # [K, N] fp4 -> [K // 8, N] u32, i.e. 4 bits per element as the planner (ebank // 2) assumes.
+            k_t, n_t = vshape[k][-2], vshape[k][-1]
+            if k_t % 64 or n_t % 128:
+                raise MegakernelConfigError(
+                    f"q38 MKFP4VMEM: fp4 expert tile {kinds_tile_str(k, vshape[k])} does not pack to "
+                    "uint32 words (K % 64 == 0 and N % 128 == 0 needed: 8 e2m1 per word x 8 sublanes)"
+                )
+            scratch["ering_" + k] = pltpu.VMEM(
+                (NBE,) + tuple(vshape[k][:-2]) + (k_t // 8, n_t), jnp.uint32
+            )
+            phase_map["ering_" + k] = "persistent"
+        kve_e = [bp for bp in block_plans.values() if getattr(bp, "KVE", False)]
+        if p.dynamic_kinds and (len(fp4_kinds) < len(p.dynamic_kinds) or kve_e):
             scratch["epool"] = pltpu.VMEM((NBE * EBROWS, 128), U8)
             phase_map["epool"] = "persistent"
 
@@ -457,7 +477,7 @@ def build_scratch(
         if hasattr(v, "shape"):
             ms_str = str(getattr(v, "memory_space", "")).upper()
             if "VMEM" in ms_str:
-                vmem_bytes += math.prod(v.shape) * jnp.dtype(v.dtype).itemsize
+                vmem_bytes += _nbytes(v.shape, v.dtype)
                 vmem_shapes[k] = (tuple(v.shape), v.dtype)
             elif "SMEM" in ms_str:
                 smem_bytes += math.prod(v.shape) * jnp.dtype(v.dtype).itemsize
@@ -467,7 +487,7 @@ def build_scratch(
     if vmem_bytes > vmem_limit_bytes:
         breakdown = sorted(
             (
-                (math.prod(sh) * jnp.dtype(dt).itemsize, k, sh, dt)
+                (_nbytes(sh, dt), k, sh, dt)
                 for k, (sh, dt) in vmem_shapes.items()
             ),
             reverse=True,
@@ -569,11 +589,21 @@ MIN_RING_DEPTH = 2
 _PROBE_VMEM_MIB = 1 << 20
 
 
+def kinds_tile_str(kind: str, shape: Any) -> str:
+    """q38 MKFP4VMEM: `kind[K, N]` for error text."""
+    return f"{kind}{list(shape)}"
+
+
+def _nbytes(shape: Any, dtype: Any) -> int:
+    """q38 FP4MK: dense bytes of `shape` x `dtype`; 4-bit dtypes count half a byte."""
+    return math.prod(shape) * pool_alias.dtype_bits(dtype) // 8
+
+
 def _ring_bytes(core_plan: CorePlan) -> tuple[int, int]:
     """Allocated `(dense, expert)` weight-ring VMEM bytes of `core_plan`."""
     dense = expert = 0
     for k, (sh, dt) in core_plan.vmem_shapes.items():
-        nbytes = math.prod(sh) * jnp.dtype(dt).itemsize
+        nbytes = _nbytes(sh, dt)
         if k == "dpool" or k.startswith("dring_"):
             dense += nbytes
         elif k == "epool" or k.startswith("ering_"):

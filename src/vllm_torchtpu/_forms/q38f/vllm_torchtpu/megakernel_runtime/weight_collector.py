@@ -33,12 +33,13 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from contextlib import suppress
+import os  # q38 FP4MK
 from typing import Any
 
 import torch
 import torch.nn.functional as F
 
-from vllm_torchtpu.megakernel import planner
+from vllm_torchtpu.megakernel import planner, pool_alias
 from vllm_torchtpu.megakernel.blocks.gdn import GDNBlock
 from vllm_torchtpu.megakernel.exec_spec import ExecSpec
 from vllm_torchtpu.megakernel.models import qwen35
@@ -544,6 +545,126 @@ def pack_smalls_layer(
     return torch.cat(parts, dim=0).view(1, smalls_stride).contiguous()
 
 
+FP4MK_ENGAGED = "q38 FP4MK FP4_DECODE_EXPERTS engaged"
+_F4X2 = getattr(torch, "float4_e2m1fn_x2", None)
+_FP4MK_STATE = {"layers": 0}
+_FP4MK_NATIVE_OP: Any = None  # q38 FP4MK-ASFIX: the jax_op, built on first TPU use
+
+
+def _fp4mk_need_own(out: torch.Tensor, src: torch.Tensor, what: str) -> None:
+    """q38 FP4MK-ASFIX v1.1: fail-closed own-buffer guard. `out` must NOT share `src`'s storage (a dtype view
+    `src.view(dtype)` does; on CPU it is a non-differentiable view whose `_is_view()` is False, so only the storage
+    compare catches it), must not be a view, and must start at storage offset 0 and be contiguous."""
+    _need(
+        out.untyped_storage().data_ptr() != src.untyped_storage().data_ptr(),
+        f"{what} shares its storage with its source (a view), want its own buffer",
+    )
+    _need(
+        not out._is_view() and out.storage_offset() == 0 and out.is_contiguous(),
+        f"{what} must be its own contiguous buffer (not a view, storage offset 0)",
+    )
+
+
+def fp4mk_native(q: torch.Tensor) -> torch.Tensor:
+    """q38 FP4MK-ASFIX: the e2m1 codes `q` (uint8 `[EW, K, N // 2]`) as a `float4_e2m1fn_x2` tensor of the same
+    shape backed by its OWN buffer. `q.view(float4_e2m1fn_x2)` is a dtype view, and torch_tpu re-materializes a
+    view as a tt_jit as_strided program before every forward (utils.fresh_buffer): ~103 ms per decode step in
+    T32v J-f (q38-cpu-mkfp4xp-rd j-955b7422). Fail-closed: a contiguous buffer that does not share `q`'s storage
+    and whose bytes equal `q`."""
+    global _FP4MK_NATIVE_OP
+    if q.device.type == "tpu":
+        if _FP4MK_NATIVE_OP is None:
+            from torch_tpu._internal import pallas
+
+            # q38 FP4MK-ASFIX v1.2: the JAX function lives in fp4mk_native_op.py, a module WITHOUT `from __future__
+            # import annotations`, so its jax.Array annotations are real objects. torch_tpu's jax_op accepts only
+            # jax.Array / POD annotations (T33q c16-f j-5473cd73: 'Invalid signature for JAX function: (w_u8: Any) -> Any').
+            from vllm_torchtpu.megakernel_runtime.fp4mk_native_op import fp4mk_native_jax
+
+            _FP4MK_NATIVE_OP = pallas.jax_op("pallas::q38_fp4mk_native", fp4mk_native_jax)
+        out = _FP4MK_NATIVE_OP(q)
+    else:
+        out = torch.empty(tuple(q.shape), dtype=_F4X2, device=q.device)
+        out.view(torch.uint8).copy_(q)
+    _need(
+        out.dtype == _F4X2 and tuple(out.shape) == tuple(q.shape),
+        f"fp4mk_native: got {out.dtype} {tuple(out.shape)}, want {_F4X2} {tuple(q.shape)}",
+    )
+    _fp4mk_need_own(out, q, "fp4mk_native: the fp4 expert weight")
+    _need(bool(torch.equal(out.view(torch.uint8), q)), "fp4mk_native: fp4 bytes differ from the e2m1 codes")
+    return out
+
+
+def fp4mk_codes(y: torch.Tensor) -> torch.Tensor:
+    """q38 FP4MK: e2m1 codes (uint8; sign in bit 3) of f32 `y` already clipped to +-6, round to
+    nearest even (ties: 0.25 -> 0, 0.75 -> 1, 1.25 -> 1, 1.75 -> 2, 2.5 -> 2, 3.5 -> 4, 5 -> 4)."""
+    a = y.abs()
+    mag = (
+        (a > 0.25).to(torch.uint8)
+        + (a >= 0.75).to(torch.uint8)
+        + (a > 1.25).to(torch.uint8)
+        + (a >= 1.75).to(torch.uint8)
+        + (a > 2.5).to(torch.uint8)
+        + (a >= 3.5).to(torch.uint8)
+        + (a > 5.0).to(torch.uint8)
+    )
+    return mag + torch.signbit(y).to(torch.uint8) * 8
+
+
+def fp4mk_requant(
+    w8: torch.Tensor, s8: torch.Tensor, chunk: int = 16
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """q38 FP4MK: FP8 experts `[EW, K, N]` with per-output-channel scales (EW * N values) ->
+    (uint8 `[EW, K, N // 2]`, e2m1 codes packed two per byte along N, element 2j in the low
+    nibble; f32 scales `[EW, N]`). Rule = FP4D's `_fp4_requant_local` / the fused kernel's
+    `quantize_to_native_fp4_kmajor(block=K)`: f = w8 * s8 in f32, scale = max|f| over K / 6,
+    q = e2m1(clip(f * (1 / scale), -6, 6)) (scale 0 -> 0). K is the rank-local K."""
+    ew, k, n = (int(d) for d in w8.shape)
+    s = s8.reshape(ew, n).float()
+    q_out = torch.empty((ew, k, n // 2), dtype=torch.uint8, device=w8.device)
+    s_out = torch.empty((ew, n), dtype=torch.float32, device=w8.device)
+    for e0 in range(0, ew, chunk):
+        e1 = min(ew, e0 + chunk)
+        f = w8[e0:e1].float() * s[e0:e1, None, :]
+        scale = f.abs().amax(dim=1) / 6.0
+        inv = torch.where(scale == 0, torch.zeros_like(scale), 1.0 / scale)
+        y = torch.clamp(f * inv[:, None, :], -6.0, 6.0)
+        c = fp4mk_codes(y)
+        q_out[e0:e1] = c[..., 0::2] + c[..., 1::2] * 16
+        s_out[e0:e1] = scale
+    return q_out, s_out
+
+
+def _fp4mk_requant_experts(experts: Any) -> None:
+    """q38 FP4MK: replace the FusedMoE module's FP8 w13 / w2 (and their scales) by fp4 ones in
+    place, which frees the FP8 HBM. Idempotent: a second pack sees fp4 and returns."""
+    _need(_F4X2 is not None, "VLLM_TPU_FP4_DECODE_EXPERTS=1 needs torch.float4_e2m1fn_x2")
+    from vllm_torchtpu.utils import fresh_buffer  # q38 FP4MK-ASFIX: own scale buffers (lazy import, as driver.py)
+    if experts.w13_weight.dtype == _F4X2:
+        return
+    shapes = []
+    for name in ("w13", "w2"):
+        w = getattr(experts, f"{name}_weight")
+        s_name = f"{name}_weight_scale_inv"
+        if getattr(experts, s_name, None) is None:
+            s_name = f"{name}_weight_scale"
+        s_raw = getattr(experts, s_name)
+        q, s = fp4mk_requant(w.data, s_raw.data)
+        shapes.append(f"{name} {tuple(w.shape)} -> {tuple(q.shape)}")
+        setattr(experts, f"{name}_weight", torch.nn.Parameter(fp4mk_native(q), requires_grad=False))
+        s_own = fresh_buffer(s.reshape(s_raw.shape))
+        _fp4mk_need_own(s_own, s, s_name)
+        _need(bool(torch.equal(s_own, s.reshape(s_raw.shape))), f"{s_name}: values differ after fresh_buffer")
+        setattr(experts, s_name, torch.nn.Parameter(s_own, requires_grad=False))
+    _FP4MK_STATE["layers"] += 1
+    if _FP4MK_STATE["layers"] == 1:
+        print(
+            f"{FP4MK_ENGAGED} form={os.environ.get('Q38_FORM', '?')} first layer requantized "
+            f"FP8 -> FP4 e2m1 (float4_e2m1fn_x2): {'; '.join(shapes)}; q38 FP4MK-ASFIX own buffers",
+            flush=True,
+        )
+
+
 def pack_expert_views_layer(
     mlp: Any,
     g: qwen35.Qwen35Geometry,
@@ -558,6 +679,8 @@ def pack_expert_views_layer(
     `data_ptr()` and `storage_offset() == 0` with zero duplicate HBM.
     """
     experts = get_routed_experts(mlp)
+    if pool_alias.fp4_decode_experts():  # q38 FP4MK
+        _fp4mk_requant_experts(experts)
     w13 = experts.w13_weight
     w2 = experts.w2_weight
     ew = g.EW(ex.R)
@@ -577,8 +700,9 @@ def pack_expert_views_layer(
     else:
         t13 = g.H // tk_e13
         t2 = ir // tk_e2
-        e13_view = w13.view(ew, t13, tk_e13, 2 * ir)
-        e2_view = w2.view(ew, t2, tk_e2, g.H)
+        pk = 2 if w13.dtype == _F4X2 else 1  # q38 FP4MK: two e2m1 values per byte along N
+        e13_view = w13.view(ew, t13, tk_e13, 2 * ir // pk)
+        e2_view = w2.view(ew, t2, tk_e2, g.H // pk)
     _need(
         e13_view.data_ptr() == w13.data_ptr() and e2_view.data_ptr() == w2.data_ptr(),
         "expert views must share storage with w13_weight / w2_weight",

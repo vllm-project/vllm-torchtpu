@@ -296,7 +296,15 @@ def plan(
             shared_widths[buf_name] = max(shared_widths.get(buf_name, 0), req_w)
 
     tk = {
-        k: k_tile(K, N, dt, tiles.ebank if k in dynamic_kinds else tiles.bank)
+        # q38 FP4MK: an fp4 expert kind gets half an expert bank (two typed fp4 rings = one epool)
+        k: k_tile(
+            K,
+            N,
+            dt,
+            (tiles.ebank // 2 if pool_alias.dtype_bits(dt) == 4 else tiles.ebank)
+            if k in dynamic_kinds
+            else tiles.bank,
+        )
         for k, (K, N, dt) in kinds.items()
     }
     nt = {k: kinds[k][0] // tk[k] for k in kinds}
