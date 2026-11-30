@@ -43,7 +43,6 @@ from vllm_torchtpu.kernels.qwen38.config import BF16, F32, FP8
 from vllm_torchtpu.kernels.qwen38.gdn_decode import stream_mm
 from vllm_torchtpu.kernels.qwen38.layout import AX
 from vllm_torchtpu.kernels.qwen38.numerics import bf16
-from vllm_torchtpu.kernels.qwen38.stacked_mm import wmv
 
 NSLOT = (
     3  # weight ring slots: the blockspec double buffer does not overlap DMA with MXU
@@ -69,6 +68,9 @@ def _expert_kernel(
     w13s_hbm,
     w2_hbm,
     w2s_hbm,
+    m_ref,
+    y_ref,
+    sg_hbm,
     o_ref,
     acc_ref,
     recv_ref,
@@ -84,11 +86,13 @@ def _expert_kernel(
     xt_scr,
     y_scr,
     wd,
+    sg_v,
     *,
     e_loc: int,
     topk: int,
     tm: int,
     nd: int,
+    tl: int,
 ) -> None:
     """Grid step j: the j-th picked local expert (later steps idle until the last one).
     meta: counts, offsets, then at META: layer, rows to receive, device, LIVE, LIST;
@@ -103,7 +107,6 @@ def _expert_kernel(
     layer = meta_ref[META]
     me = meta_ref[META + 2]
     live = meta_ref[LIVE]
-    tl = o_ref.shape[0]
     mask = LAST - 1
 
     def copies(i: jax.Array | int) -> list:
@@ -138,6 +141,7 @@ def _expert_kernel(
         xc.start()
         wc = pltpu.make_async_copy(x_hbm.at[:, pl.ds(C.H, 128)], wd, sems.at[4, 1])
         wc.start()
+        pltpu.make_async_copy(sg_hbm.at[layer], sg_v, sems.at[4, 2]).start()
         for i in range(min(NSLOT - 1, e_loc)):
 
             @pl.when(i < live)
@@ -267,9 +271,15 @@ def _expert_kernel(
             return c
 
         jax.lax.fori_loop(0, blk // 32, combine, 0)
+        # + the shared expert y [Tl, H] times sigmoid(m_in . sgate[layer])
+        pltpu.make_async_copy(sg_hbm.at[layer], sg_v, sems.at[4, 2]).wait()
+        g = m_ref[...].astype(F32) * sg_v[...].astype(F32)
+        gate = jax.nn.sigmoid(jnp.sum(g, axis=-1, keepdims=True))
+        n = o_ref.shape[0]
         for m in range(RW):
-            rows = recv_ref[pl.ds(m, tl, stride=RW)]
-            o_ref[:, m * 128 : (m + 1) * 128] = rows.astype(BF16)
+            sl = slice(m * 128, (m + 1) * 128)
+            rows = recv_ref[pl.ds(m, n, stride=RW)].astype(BF16).astype(F32)
+            o_ref[:, sl] = (rows + y_ref[:, sl] * gate).astype(BF16)
 
 
 def expert_pass(
@@ -280,10 +290,14 @@ def expert_pass(
     e_loc: int,
     nd: int,
     topk: int,
+    m_in: jax.Array,
+    y: jax.Array,
 ) -> jax.Array:
-    """Routed output of this device's tokens, bf16 [T / nd, H]: every device's experts
-    weighted and summed (f32). meta, key: expert_plan; x int32 [T / PACK, H + 128] the
-    gathered route payloads; w: layer-stacked moe weights (scales [L, slots, N])."""
+    """MoE output of this device's tokens m_in bf16 [Tl, H]: every device's experts
+    weighted and summed (f32), plus the shared expert's y f32 [Tl, H] gated by
+    sigmoid(m_in . sgate). meta, key: expert_plan; x int32 [T / PACK, H + 128] the
+    gathered route payloads; w: layer-stacked moe weights (scales [L, slots, N],
+    sgate [L, 1, H])."""
     t = x.shape[0] * PACK
     if x.shape[1] != C.H + 128 or t % (8 * nd):
         raise ValueError(f"payload {x.shape} does not match {t} tokens on {nd} devices")
@@ -297,13 +311,19 @@ def expert_pass(
     def scale_ring(a: jax.Array) -> pltpu.VMEM:
         return pltpu.VMEM((NSLOT, 1) + a.shape[2:], a.dtype)
 
+    rows = pl.BlockSpec(m_in.shape, lambda e, *_: (0, 0))
+    if m_in.shape[0] > t // nd or y.shape != m_in.shape:
+        raise ValueError(f"expert_pass: rows {m_in.shape} / {y.shape} for {t // nd}")
+
     return pl.pallas_call(
-        functools.partial(_expert_kernel, e_loc=e_loc, topk=topk, tm=TM, nd=nd),
+        functools.partial(
+            _expert_kernel, e_loc=e_loc, topk=topk, tm=TM, nd=nd, tl=t // nd
+        ),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=2,
             grid=(e_loc,),
-            in_specs=[anyb] * 5,
-            out_specs=pl.BlockSpec((t // nd, C.H), lambda e, *_: (0, 0)),
+            in_specs=[anyb] * 5 + [rows, rows, anyb],
+            out_specs=rows,
             scratch_shapes=[
                 pltpu.VMEM((t * RW, 128), F32),
                 pltpu.VMEM((t * RW, 128), F32),
@@ -319,9 +339,10 @@ def expert_pass(
                 pltpu.VMEM((TM, C.H), F32),
                 pltpu.VMEM((TM * RW, 128), F32),
                 pltpu.SMEM((t // PACK, 128), jnp.int32),
+                pltpu.VMEM((1, C.H), w["sgate"].dtype),
             ],
         ),
-        out_shape=jax.ShapeDtypeStruct((t // nd, C.H), BF16),
+        out_shape=jax.ShapeDtypeStruct(m_in.shape, BF16),
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary",),
             vmem_limit_bytes=_VMEM_LIMIT,
@@ -329,7 +350,7 @@ def expert_pass(
             collective_id=COLLECTIVE_ID,
         ),
         name="moe_decode_experts",
-    )(meta, key, x, w["w13"], w["w13_s"], w["w2"], w["w2_s"])
+    )(meta, key, x, w["w13"], w["w13_s"], w["w2"], w["w2_s"], m_in, y, w["sgate"])
 
 
 def _route_kernel(x_ref, p_ref, o_ref, s_scr, *, k: int, n_tok: int) -> None:
@@ -564,8 +585,6 @@ def moe_decode(
     pay = route_payload(m_in, p, C.TOPK)
     pay = jax.lax.all_gather(pay, AX, tiled=True)
     meta, key = expert_plan(pay, li, dev, e_loc, C.TOPK)
-    routed = expert_pass(meta, key, pay, w, e_loc, nd, C.TOPK)[: m_in.shape[0]]
     sh = bf16(jax.nn.silu(sgu[:, : C.SHARED_FF]) * sgu[:, C.SHARED_FF :])
     (y,) = stream_mm(sh, (w["sw2"],), li, F32)
-    gate = jax.nn.sigmoid(wmv(m_in, w["sgate"], li))[:, None]
-    return bf16(routed.astype(F32) + y * gate)
+    return expert_pass(meta, key, pay, w, e_loc, nd, C.TOPK, m_in, y)
