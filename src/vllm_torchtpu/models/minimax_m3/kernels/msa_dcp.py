@@ -284,6 +284,27 @@ def _candidates_kernel_cn(
     )  # fmt: skip
 
 
+def _candidates_kernel_pp(
+    rank_ref, widths_ref, scores_ref, pos_ref, packed_ref, s_buf, b_buf, *, topk, **kw
+):
+    """K20 "pp": `_candidates_kernel_t` (pretransposed), its picks written
+    token-major and packed as `pack_candidates` does: row ``r`` of the
+    ``[rows, 128]`` block is ``scores | blocks as f32 | 0``."""
+    _candidates_kernel_t(
+        rank_ref, widths_ref, scores_ref, pos_ref, s_buf, b_buf,
+        topk=topk, pretransposed=True, **kw,
+    )  # fmt: skip
+    rows = s_buf.shape[1]
+    packed_ref[...] = jnp.concatenate(
+        [
+            s_buf[...],
+            b_buf[...].astype(jnp.float32),
+            jnp.zeros((packed_ref.shape[1] - 2 * topk, rows), jnp.float32),
+        ],
+        axis=0,
+    ).T
+
+
 # Scan widths step by this many pretransposed columns up to
 # `_FINE_WIDTH_LIMIT`, then by 128.
 _FINE_WIDTH_STEP = 32
@@ -335,6 +356,7 @@ def _scan_widths(num_cols: int, pretransposed: bool) -> list[int]:
         "dcp",
         "block_rows",
         "interpret",
+        "packed",
     ),
 )
 def local_candidates(
@@ -350,7 +372,8 @@ def local_candidates(
     block_rows: int = msa_select.DEFAULT_BLOCK_ROWS,
     live_rows: jax.Array | None = None,
     interpret: bool = False,
-) -> tuple[jax.Array, jax.Array]:
+    packed: bool = False,
+) -> tuple[jax.Array, jax.Array] | jax.Array:
     """This rank's top-k ``(scores [T, topk] f32, blocks [T, topk] i32)``.
 
     With `live_rows` (a traced count), only the row blocks holding rows
@@ -416,6 +439,7 @@ def local_candidates(
         and num_tokens % block_rows == 0
     )
     scratch = []
+    packed = packed and pretransposed and transposed and not narrow and 2 * topk <= 128
     if transposed:
         kernel = functools.partial(_candidates_kernel_t, pretransposed=pretransposed)
         if narrow:
@@ -433,7 +457,20 @@ def local_candidates(
         pos_spec = pl.BlockSpec((block_rows, 1), lambda i: (i, 0))
         out_spec = pl.BlockSpec((block_rows, topk), lambda i: (i, 0))
         out_dims = (num_tokens + pad, topk)
-    picked_scores, picked_blocks = tight_vmem.pallas_call(
+    out_specs, out_shape = [out_spec, out_spec], [
+        jax.ShapeDtypeStruct(out_dims, jnp.float32),
+        jax.ShapeDtypeStruct(out_dims, jnp.int32),
+    ]
+    if packed:
+        # K20 "pp": one token-major packed output (`_candidates_kernel_pp`).
+        kernel = _candidates_kernel_pp
+        scratch = [
+            pltpu.VMEM((topk, block_rows), jnp.float32),
+            pltpu.VMEM((topk, block_rows), jnp.int32),
+        ]
+        out_specs = pl.BlockSpec((block_rows, 128), lambda i: (i, 0))
+        out_shape = jax.ShapeDtypeStruct((num_tokens + pad, 128), jnp.float32)
+    picked = tight_vmem.pallas_call(
         functools.partial(
             kernel,
             block_size=block_size,
@@ -460,11 +497,8 @@ def local_candidates(
             ),
             pos_spec,
         ],
-        out_specs=[out_spec, out_spec],
-        out_shape=[
-            jax.ShapeDtypeStruct(out_dims, jnp.float32),
-            jax.ShapeDtypeStruct(out_dims, jnp.int32),
-        ],
+        out_specs=out_specs,
+        out_shape=out_shape,
         scratch_shapes=scratch,
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("parallel",) if live_rows is None else ("arbitrary",),
@@ -473,6 +507,9 @@ def local_candidates(
         interpret=interpret,
         name="minimax_m3_msa_dcp_candidates",
     )(rank_array(rank), row_widths, s, p)
+    if packed:
+        return picked  # [T + pad, 128]: rows past `live_rows` unset
+    picked_scores, picked_blocks = picked
     if transposed:
         picked_scores, picked_blocks = picked_scores.T, picked_blocks.T
     return picked_scores[:num_tokens], picked_blocks[:num_tokens]
@@ -667,6 +704,7 @@ def _class_candidates(
     q_lens = cu_q_lens[1:] - cu_q_lens[:-1]
     max_num_seqs = q_lens.shape[0]
     seq_of_token = jnp.minimum(seq_id, max_num_seqs - 1)
+    pp = "pp" in msa_indexer.k20_opt()
     picks, cols = [], []
     for scored, block_q, transposed in (
         (plan.small(), plan.small_block_q, not plan.token_major),
@@ -682,12 +720,18 @@ def _class_candidates(
         # A class's scores are padded to its worst-case tile count (the large
         # class: 66 tiles of 512 at 8K tokens for ~14 real ones); pick in
         # its live tiles only.
-        s, b = candidates(
-            scored.scores if transposed else scored.scores[:, None, :],
-            col_pos,
-            live_rows=scored.num_tiles * block_q,
-        )
-        picks.append(pack_candidates(s, b))
+        if pp and transposed:
+            # [columns, 128] packed rows (or a pair if the kernel cannot).
+            out = candidates(
+                scored.scores, col_pos, live_rows=scored.num_tiles * block_q, packed=True
+            )
+        else:
+            out = candidates(
+                scored.scores if transposed else scored.scores[:, None, :],
+                col_pos,
+                live_rows=scored.num_tiles * block_q,
+            )
+        picks.append(pack_candidates(*out) if isinstance(out, tuple) else out)
         # Each head's and token's column in this class (`_class_scores`).
         start = msa_indexer.lookup(scored.tile_start, seq_of_token)[None]
         off = rows - start
@@ -702,7 +746,17 @@ def _class_candidates(
         picks[0].shape[0] + cols[1],
         cols[0],
     )
-    if "pk" in msa_indexer.k17_opt():
+    if pp:
+        # K20 "pp": each class's live rows gathered by its own column, then
+        # selected; nothing relayouts a class's worst-case width.
+        width = 2 * candidates.keywords["topk"]
+        large = msa_indexer.lookup(plan.is_large, seq_of_token)[None]
+        packed = jnp.where(
+            jnp.broadcast_to(large, col.shape).reshape(-1)[:, None],
+            picks[1][cols[1].reshape(-1)][:, :width],
+            picks[0][cols[0].reshape(-1)][:, :width],
+        )
+    elif "pk" in msa_indexer.k17_opt():
         # K17 "pk": gather each class's picks by its own column and select,
         # instead of concatenating both classes' worst-case-width picks first
         # (a copy of f32[74,496, 32] per layer at c48, 3x that with 4,096-row

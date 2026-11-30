@@ -387,6 +387,47 @@ def k17_opt() -> tuple[str, ...]:
     return items
 
 
+# TPU_MINIMAX_M3_INDEXER_K20 items (the large prefill class of kernel v3, all
+# bitwise unless "probe_"): "fb": bodies specialised on a full ahead group
+# start its page copies unpredicated (no branch per page); "fw": a full group
+# waits for its pages with one wait (else one per set bit of its live count);
+# "r<N>": N page groups in the DMA ring (default 3); "sp": with K17 "sub",
+# each sub-tile starts its share of the ahead group's copies (not all in the
+# first); "sk": with K17 "sub", sub-tiles past the tile's last live query row
+# are not scored (their columns are never read); "cr": a full group whose
+# pages are one ascending run of cache pages is fetched by one copy; "pp": the
+# large class's candidates come out of the pick kernel packed token-major
+# (``[columns, 128]``, `msa_dcp.local_candidates`), so the picks glue gathers
+# live rows instead of relayouting the worst-case width. Probes: "probe_cg"
+# (one copy of a group's 64 pages from its first page: wrong pages),
+# "probe_lw" (wait for a group's pages after scoring them).
+_K20_ITEMS = ("fb", "fw", "sp", "sk", "cr", "pp", "probe_cg", "probe_lw")
+_K20_LOGGED = False
+
+
+def k20_opt() -> tuple[str, ...]:
+    """Parse `TPU_MINIMAX_M3_INDEXER_K20` (through envs, at trace time)."""
+    global _K20_LOGGED
+    from vllm_torchtpu import envs
+
+    spec = envs.TPU_MINIMAX_M3_INDEXER_K20
+    items = tuple(filter(None, (x.strip() for x in spec.replace("+", ",").split(","))))
+    for item in items:
+        if item not in _K20_ITEMS and not (item[:1] == "r" and item[1:].isdigit() and int(item[1:]) >= 2):
+            raise ValueError(f"TPU_MINIMAX_M3_INDEXER_K20: unknown item {item!r} in {spec!r}")
+    if items and not _K20_LOGGED:
+        _K20_LOGGED = True
+        logger.info("TPU_MINIMAX_M3_INDEXER_K20=%s on: MSA indexer prefill tiles.", spec)
+    return items
+
+
+def _k20_ring(items, default: int) -> int:
+    for item in items:
+        if item[:1] == "r" and item[1:].isdigit():
+            return int(item[1:])
+    return default
+
+
 def decode_opt() -> DecodeOpt:
     """Parse `TPU_MINIMAX_M3_INDEXER_DECODE_OPT` (read through envs, at trace
     time): comma-separated ``issue``, ``slots<N>``, ``quad``."""
@@ -794,6 +835,10 @@ def _kernel_v3(
     unpaired=False,
     max_chunk=0,
     k17=(),
+    k20=(),
+    num_seqs=0,
+    aux_tiles=-1,
+    aux_runs=-1,
 ):
     """`_kernel_v2` with the pages fetched by a hand-written DMA ring of
     `_RING_SLOTS` groups: one scalar address per page and no copy for pages
@@ -818,7 +863,10 @@ def _kernel_v3(
     page_size = _page_tokens(rows, cache_ref.dtype)
     chunk = _v3_chunk(pages_per_step, block_q, page_size, max_chunk)
     num_keys = page_table_lib.num_keys(block_tables_ref)
-    pages_per_seq = num_keys // seq_pages_ref.shape[0]
+    # K20: `seq_pages_ref` may carry per-tile live sub-tiles (from `aux_tiles`)
+    # and per-group run flags (from `aux_runs`) after its `num_seqs` entries.
+    pages_per_seq = num_keys // (num_seqs or seq_pages_ref.shape[0])
+    num_cache_pages = cache_ref.shape[0]
     step, num_steps = pl.program_id(0), pl.num_programs(0)
     # The pages as 32-bit words: a dense VMEM layout, so each key vreg is one
     # load (a packed [S / p, p, D] page tiles VMEM in (p, D) tiles).
@@ -861,7 +909,22 @@ def _kernel_v3(
         (a wait per page cost two serial bundles each)."""
         if "probe_nowait" in k17:
             return
+        if "probe_cg" in k20:
+            fake_copy(pages_per_step, slot).wait()
+            return
         live = jnp.minimum(live, pages_per_step)
+        if "fw" in k20:
+            full = live >= pages_per_step
+            pl.when(full)(fake_copy(pages_per_step, slot).wait)
+
+            @pl.when(jnp.logical_not(full))
+            def _():
+                n = 1
+                while n <= pages_per_step:
+                    pl.when((live & n) != 0)(fake_copy(n, slot).wait)
+                    n *= 2
+
+            return
         if fast_issue:
             full = live >= pages_per_step
             pl.when(full)(fake_copy(pages_per_step, slot).wait)
@@ -887,6 +950,32 @@ def _kernel_v3(
             return
         # The group's table run, set up once for all its page reads.
         run = page_table_lib.run_start(block_tables_ref, base) if run_safe else None
+
+        def group_copy():
+            """One copy of the group's `pages_per_step` pages from its first."""
+            first = jnp.minimum(page(base, 0, run), num_cache_pages - pages_per_step)
+            pltpu.make_async_copy(
+                words.at[pl.ds(first, pages_per_step)], buf.at[slot], sems.at[slot]
+            ).start()
+
+        if "probe_cg" in k20:
+            if 0 in pages:
+                group_copy()
+            return
+        if aux_runs >= 0:
+            # K20 "cr": a full group of one ascending page run (flag computed
+            # outside) is one copy, started with the group's first share; the
+            # slot's semaphore counts the same bytes.
+            one_run = seq_pages_ref[aux_runs + base // pages_per_step] != 0
+            if 0 in pages:
+                pl.when(one_run)(group_copy)
+            many = jnp.logical_not(one_run)
+            for g in pages:
+                cond = many if full else many & (g < live)
+                pl.when(cond)(
+                    functools.partial(copy(base, g, slot, run).start, priority=g % 2)
+                )
+            return
         if full:
             for g in pages:
                 copy(base, g, slot, run).start(priority=g % 2)
@@ -968,6 +1057,7 @@ def _kernel_v3(
         sub_rows = 0
     if sub_rows:
         tail = 0
+    spread = bool(sub_rows) and "sp" in k20 and pages_per_step % (block_q // sub_rows) == 0
     # The ahead group's descriptors, spread over the first chunks' page pairs
     # (in one chunk they crowd its scalar slots, in all chunks they issue
     # late: both slower, benches j-9956cd34 / j-2e0b290e).
@@ -986,6 +1076,7 @@ def _kernel_v3(
         q_sub=None,
         col0=None,
         issue_when=None,
+        issue_fn=None,
     ):
         """Score pages ``[first, first + size)`` (default a chunk), issuing
         the ahead group's descriptors `share` among the first page pairs of
@@ -994,6 +1085,8 @@ def _kernel_v3(
         size = chunk if size is None else size
 
         def issue(j):
+            if issue_fn is not None:
+                return issue_fn(j)
             j += pair_off
             if j < chunk // 2:
                 go = functools.partial(
@@ -1129,6 +1222,10 @@ def _kernel_v3(
         o_ref[rows_, lanes] = jnp.where(hit, m, o_ref[rows_, lanes])
 
     share = per_pair * (chunk // 2)
+    if spread:
+        per_sub = pages_per_step // (block_q // sub_rows)
+        sub_pair = -(-per_sub // (issue_chunks * (chunk // 2)))
+
     tail_split = (
         0 < tail < chunk
         and chunk % tail == 0
@@ -1141,7 +1238,17 @@ def _kernel_v3(
         """Score the group's first `scored` chunks; the rest are past the
         request's last page (their scores are never read) and only issue
         their share of the ahead group's descriptors."""
-        wait_pages(live, slot)
+        def issue_sp(k, c, j):
+            """K20 "sp": sub-tile `k`'s pages of the ahead group for chunk
+            `c`'s page pair `j`."""
+            lo = k * per_sub + (c * (chunk // 2) + j) * sub_pair
+            hi = (k + 1) * per_sub
+            pages = range(min(lo, hi), min(lo + sub_pair, hi))
+            if len(pages):
+                start(next_base, next_live, pages, (slot + ahead) % slots, next_full)
+
+        if "probe_lw" not in k20:
+            wait_pages(live, slot)
         done = []
         acc = jnp.zeros((block_q, pages_per_step), jnp.float32) if lane_maxima else None
         if defer:
@@ -1160,6 +1267,23 @@ def _kernel_v3(
                         min(c * share, pages_per_step),
                         min((c + 1) * share, pages_per_step),
                     )
+                    if spread:
+                        # K20 "sp": sub-tile k starts the ahead group's
+                        # pages [k, k + 1) * pages_per_step / sub-tiles.
+                        def issue_r(j, c=c):
+                            if c < issue_chunks and j < chunk // 2:
+                                for k in range(block_q // sub_rows):
+                                    pl.when(r == k)(functools.partial(issue_sp, k, c, j))
+
+                        if c < scored:
+                            score_chunk(
+                                slot, c * chunk, (), next_full,
+                                q_sub=q_r, col0=row, issue_fn=issue_r,
+                            )  # fmt: skip
+                        else:
+                            for j in range(chunk // 2):
+                                issue_r(j)
+                        continue
                     if c < scored:
                         score_chunk(
                             slot, c * chunk, pages, next_full,
@@ -1174,7 +1298,23 @@ def _kernel_v3(
                         )  # fmt: skip
                 return carry
 
-            jax.lax.fori_loop(0, block_q // sub_rows, sub_tile, 0)
+            num_sub = block_q // sub_rows
+            if "sk" in k20 and aux_tiles >= 0:
+                # K20 "sk": only the tile's sub-tiles holding live rows.
+                live_sub = seq_pages_ref[aux_tiles + (work_ref[step] >> _TILE_SHIFT)]
+                live_sub = jnp.clip(live_sub, 1, num_sub)
+            else:
+                live_sub = num_sub
+            jax.lax.fori_loop(0, live_sub, sub_tile, 0)
+            if spread and live_sub is not num_sub:
+                # Sub-tiles not scored still start their share.
+                for k in range(1, num_sub):
+                    for c in range(num_chunks):
+                        if c < issue_chunks:
+                            for j in range(chunk // 2):
+                                pl.when(live_sub <= k)(functools.partial(issue_sp, k, c, j))
+            if "probe_lw" in k20:
+                wait_pages(live, slot)
             return
         for c in range(num_chunks):
             pages = range(
@@ -1218,6 +1358,8 @@ def _kernel_v3(
                 axis=1,
             ) if len(done) * chunk < pages_per_step else jnp.concatenate(done, axis=1)
             o_ref[pl.ds(row0, block_q), pl.ds(col0, pages_per_step)] = blk
+        if "probe_lw" in k20:
+            wait_pages(live, slot)
 
     # One straight-line body per slot and count of scored chunks, so that a
     # chunk's matmuls overlap the previous chunk's maxima.
@@ -1465,6 +1607,33 @@ def _class_scores(
                 or out_shape.shape[0] * out_shape.shape[1] * 4 > (8 << 20)
             ):
                 dopt = dopt._replace(defer=False)
+        k20 = k20_opt() if popt.unpair else ()
+        if k20:
+            dopt = dopt._replace(
+                slots=_k20_ring(k20, dopt.slots), full=dopt.full or "fb" in k20
+            )
+        seq_pages_arg, aux = seq_pages, {}
+        sub = _k17_sub_rows(k17_opt()) if popt.unpair else 0
+        if "sk" in k20 and sub and block_q % sub == 0 and block_q > sub:
+            # Live sub-tiles of each tile: rows up to its request's end.
+            seq_end = lookup(cu_q_lens[1:], tile_seq)
+            tile_live = jnp.clip(seq_end - tile_row0, 1, block_q)
+            aux["aux_tiles"] = seq_pages_arg.shape[0]
+            seq_pages_arg = jnp.concatenate(
+                [seq_pages_arg, (-(-tile_live // sub)).astype(jnp.int32)]
+            )
+        if "cr" in k20 and pages_per_seq % pages_per_step == 0:
+            # A group is one ascending page run of live pages.
+            t = block_tables.reshape(max_num_seqs, -1, pages_per_step)
+            run = jnp.all(t[..., 1:] - t[..., :-1] == 1, axis=-1)
+            ends = (jnp.arange(t.shape[1], dtype=jnp.int32) + 1) * pages_per_step
+            run &= ends[None, :] <= seq_pages[:, None]
+            aux["aux_runs"] = seq_pages_arg.shape[0]
+            seq_pages_arg = jnp.concatenate(
+                [seq_pages_arg, run.reshape(-1).astype(jnp.int32)]
+            )
+        if aux:
+            aux["num_seqs"] = max_num_seqs
         defer_scratch = []
         if dopt.defer:
             out_specs = pl.BlockSpec(out_shape.shape, lambda w, *_: (0, 0))
@@ -1501,6 +1670,8 @@ def _class_scores(
                 unpaired=popt.unpair,
                 max_chunk=popt.chunk,
                 k17=k17_opt() if popt.unpair else (),
+                k20=k20,
+                **aux,
             ),
             grid_spec=pltpu.PrefetchScalarGridSpec(
                 num_scalar_prefetch=4,
@@ -1520,7 +1691,7 @@ def _class_scores(
             compiler_params=params,
             interpret=interpret,
             name="minimax_m3_msa_block_scores",
-        )(work, tile_info, table, seq_pages, q_rows, index_cache)
+        )(work, tile_info, table, seq_pages_arg, q_rows, index_cache)
     else:
         kernel_fn = _KERNELS[kernel]
         if fp4:
