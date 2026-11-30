@@ -31,6 +31,14 @@ def _number(value) -> float | None:
     return value
 
 
+def _throughput(value) -> float | None:
+    """`value` when it is a finite number that is not negative, else None."""
+    value = _number(value)
+    if value is None or value < 0:
+        return None
+    return value
+
+
 def _positive_int(value) -> int | None:
     """`value` when it is a positive integer (excluding bool), else None."""
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
@@ -90,24 +98,24 @@ def derived_metrics(
 
     `tpot_ms` maps a statistic name (median, p90, p99) to that statistic of
     the time per output token; each becomes "<stat>_intvty", so p90_intvty is
-    the interactivity at the P90 token latency. A number that cannot be
-    computed is left out rather than guessed, and the element is empty when
-    nothing can be.
+    the interactivity at the P90 token latency.
+
+    A number that cannot be computed is left out rather than guessed. That
+    covers a chip count that is missing or not a positive integer, a
+    throughput that is missing, negative or not finite, an input throughput
+    that would come out negative, and a time per output token that is not a
+    positive finite number. The element is empty when nothing can be computed.
     """
     out = {}
-    output_tput = _number(output_tput)
-    total_tput = _number(total_tput)
+    output_tput = _throughput(output_tput)
+    total_tput = _throughput(total_tput)
     total_chips = None
     prefill_denom = None
     decode_denom = None
     if prefill_chips is not None or decode_chips is not None:
         p = _positive_int(prefill_chips)
         d = _positive_int(decode_chips)
-        if (
-            p is not None
-            and d is not None
-            and (chips is None or _positive_int(chips) == p + d)
-        ):
+        if p is not None and d is not None:
             total_chips = p + d
             prefill_denom = p
             decode_denom = d
@@ -121,7 +129,11 @@ def derived_metrics(
             out["output_tput_per_chip"] = output_tput / decode_denom
         if total_tput is not None:
             out["total_tput_per_chip"] = total_tput / total_chips
-        if output_tput is not None and total_tput is not None:
+        if (
+            output_tput is not None
+            and total_tput is not None
+            and total_tput >= output_tput
+        ):
             out["input_tput_per_chip"] = (total_tput - output_tput) / prefill_denom
         if out:
             out = {"num_chips": total_chips, **out}
@@ -132,12 +144,9 @@ def derived_metrics(
     return out
 
 
-def bench_derived_metrics(
-    data: dict, chips=None, *, prefill_chips=None, decode_chips=None
-) -> dict:
-    """derived_metrics for a `vllm bench serve` payload."""
+def bench_derived_metrics(data: dict, *, prefill_chips=None, decode_chips=None) -> dict:
+    """derived_metrics for a `vllm bench serve` payload of a disaggregated run."""
     return derived_metrics(
-        chips=chips,
         prefill_chips=prefill_chips,
         decode_chips=decode_chips,
         output_tput=data.get("output_throughput"),

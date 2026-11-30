@@ -538,16 +538,21 @@ def test_derived_metrics_ignores_non_finite_values_and_invalid_chips():
         )
         == {}
     )
-    assert (
-        bench_metrics.derived_metrics(
-            chips=10,
-            prefill_chips=4,
-            decode_chips=4,
-            output_tput=100.0,
-            total_tput=200.0,
-        )
-        == {}
-    )
+
+
+def test_derived_metrics_leaves_out_negative_throughput():
+    # Output below zero is left out, and input, which needs it, with it.
+    assert bench_metrics.derived_metrics(chips=4, output_tput=-5.0, total_tput=0.0) == {
+        "num_chips": 4,
+        "total_tput_per_chip": 0.0,
+    }
+    # Total below output would make input throughput negative.
+    assert bench_metrics.derived_metrics(
+        chips=4, output_tput=200.0, total_tput=100.0
+    ) == {"num_chips": 4, "output_tput_per_chip": 50.0, "total_tput_per_chip": 25.0}
+    assert bench_metrics.derived_metrics(
+        prefill_chips=4, decode_chips=4, output_tput=100.0, total_tput=-1.0
+    ) == {"num_chips": 8, "output_tput_per_chip": 25.0}
 
 
 def test_speculative_decoding_acceptance_is_kept_when_the_bench_reports_it(
