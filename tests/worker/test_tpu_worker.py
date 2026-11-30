@@ -655,6 +655,7 @@ def test_out_of_memory_error_shows_the_routed_experts_reserve(monkeypatch):
         lora_slot_write=0,
         pp_handoff=0,
         routed_experts=2 * utils.GBYTES,
+        device_decode=0,
     )
 
     with pytest.raises(ValueError) as error:
@@ -695,7 +696,11 @@ def test_out_of_memory_error_shows_the_device_decode_reserve(monkeypatch):
     )
     monkeypatch.setattr(utils, "compute_hbm_budget", lambda *_: budget)
     worker.model_runner.post_profile_hbm_reserves.return_value = utils.HbmReserves(
-        kv_connector=0, lora_slot_write=0, pp_handoff=0, device_decode=2 * utils.GBYTES
+        kv_connector=0,
+        lora_slot_write=0,
+        pp_handoff=0,
+        routed_experts=0,
+        device_decode=2 * utils.GBYTES,
     )
 
     with pytest.raises(ValueError) as error:
