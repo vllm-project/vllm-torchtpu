@@ -3163,3 +3163,112 @@ def test_rows_fresh_warmup_covers_carry_width(monkeypatch):
     # (and at H for drafts whose aux output is the lm-head input itself).
     assert seen["fresh"] == {(H, H), (H, W)}
     assert seen["rows"] == {(H, H), (H, W)}
+
+
+@pytest.mark.parametrize("width,num_rows,p", [(8, 8, 4), (4, 8, 4), (8, 4, 8)])
+def test_async_seed_inputs_loop_seq_lens_bitwise(width, num_rows, p):
+    """VLLM_TPU_DRAFT_SEED_LOOP_SEQ_LENS: the seed program with `seq_lens` returns
+    the same five outputs as without it, plus `(seq_lens + 1) - rejected` equal
+    (int32, bitwise) to the eager loop-metadata add/subtract."""
+    from vllm_torchtpu.spec_decode.eagle3 import _async_seed_inputs_impl
+
+    g = torch.Generator().manual_seed(width * 100 + num_rows * 10 + p)
+    k = 3
+    nt = torch.randint(0, 1000, (width, k + 1), generator=g, dtype=torch.int32)
+    for r in range(width):
+        nt[r, 1 + r % (k + 1):] = -1  # INVALID_TOKEN_ID tail: 0..k accepted
+    nd = torch.full((width,), k, dtype=torch.int32)
+    qsl = torch.arange(num_rows + 1, dtype=torch.int32) * (k + 1)
+    n = torch.tensor(min(width, num_rows) - 1, dtype=torch.int64)
+    ids = torch.arange(32, dtype=torch.int32)
+    seq_lens = torch.randint(1, 100000, (num_rows,), generator=g, dtype=torch.int32)
+    base = _async_seed_inputs_impl(nt, nd, qsl, n, ids, p, num_rows, None)
+    out = _async_seed_inputs_impl(nt, nd, qsl, n, ids, p, num_rows, None, seq_lens)
+    assert len(base) == 5 and len(out) == 6
+    for a, b in zip(base, out[:5]):
+        assert a.dtype == b.dtype and torch.equal(a, b)
+    eager = (seq_lens + 1) - base[4]
+    assert out[5].dtype == torch.int32 == eager.dtype
+    assert torch.equal(out[5], eager)
+
+
+@pytest.mark.parametrize("order", [("dec_a", "final", "dec_b"), ("dec_b", "dec_a")])
+def test_seed_loop_seq_lens_matches_eager_loop_metadata(monkeypatch, order):
+    """Flag on vs off: the loop's step-1 seq_lens from `_loop_step_attn_inputs`
+    is the seed program's output (no eager add/sub) and value-identical to the
+    eager build; it is used once, and a later build is eager again."""
+    import vllm_torchtpu.spec_decode.eagle3 as e3
+
+    device = torch.device("cpu")
+    monkeypatch.setattr(e3, "_fused_seed_device", lambda _t: True)
+    monkeypatch.setenv("VLLM_TPU_FUSED_ASYNC_DRAFT_SEED", "1")
+    monkeypatch.setenv("VLLM_TPU_DRAFT_SEED_FUSED", "1")
+    monkeypatch.setenv("VLLM_TPU_DRAFT_SEED_EXTRAS", "1")
+    monkeypatch.setenv("VLLM_TPU_FUSED_DRAFT_SEED_PARTIAL", "1")
+    make_chunk, runner, sched, discard, nt = _mixed_seed_case(order, device)
+    seq_lens = torch.tensor([71, 5, 900, 33, 0, 0, 0, 0], dtype=torch.int32)
+    loop_qsl = torch.arange(9, dtype=torch.int32)
+    loop_rd = torch.tensor([len(order)] * 3, dtype=torch.int32)
+
+    def run(flag):
+        monkeypatch.setenv("VLLM_TPU_DRAFT_SEED_LOOP_SEQ_LENS", "1" if flag else "0")
+        proposer = _make_proposer(draft_tp=1, method="mtp")
+        proposer.runner = runner
+        proposer._draft_rows = True
+        chunk = make_chunk()
+        chunk.attn_ctx.seq_lens = seq_lens.clone()
+        proposer._prepare_draft_inputs(
+            chunk,
+            sampled_token_ids=None,
+            discard_sampled_tokens_req_indices=discard,
+            num_rejected_tokens_np=None,
+            scheduler_output=sched,
+            next_tokens_device=nt,
+        )
+        rej = proposer._loop_rejected_dev(chunk, None, True)
+        assert rej is proposer._seed_extras[id(chunk)][1]
+        seeded = proposer._seed_loop_seq_lens.get(id(chunk))
+        subs = {"n": 0}
+        orig_sub = torch.Tensor.__sub__
+
+        def counting_sub(a, b):
+            subs["n"] += 1
+            return orig_sub(a, b)
+
+        with mock.patch.object(torch.Tensor, "__sub__", counting_sub):
+            first = proposer._loop_step_attn_inputs(chunk, 1, None, rej, loop_qsl, loop_rd)
+        again = proposer._loop_step_attn_inputs(chunk, 1, None, rej, loop_qsl, loop_rd)
+        return seeded, first, again, subs["n"], chunk, rej
+
+    off_seeded, off_first, off_again, off_subs, _, off_rej = run(False)
+    on_seeded, on_first, on_again, on_subs, on_chunk, on_rej = run(True)
+    assert off_seeded is None and off_subs == 1
+    assert on_seeded is not None and on_subs == 0
+    assert on_first[0] is on_seeded[1]
+    assert torch.equal(on_rej, off_rej)
+    assert on_first[0].dtype == off_first[0].dtype == torch.int32
+    assert torch.equal(on_first[0], off_first[0])
+    assert torch.equal(on_first[0], (seq_lens + 1) - off_rej)
+    assert on_first[1] is loop_qsl and on_first[2] is loop_rd
+    # Consumed once: the second build is the eager one (a fresh tensor).
+    assert on_again[0] is not on_first[0]
+    assert torch.equal(on_again[0], off_again[0])
+    # Seq_lens untouched by the seed program.
+    assert torch.equal(on_chunk.attn_ctx.seq_lens, seq_lens)
+
+
+def test_seed_loop_base_guards(monkeypatch):
+    proposer = _make_proposer(draft_tp=1, method="mtp")
+    proposer.runner = SimpleNamespace(num_reqs_max_model_len=8, num_reqs_most_model_len=8)
+
+    def chunk(t):
+        return SimpleNamespace(attn_ctx=SimpleNamespace(seq_lens=t, use_max_model_len=False))
+
+    good = torch.zeros(8, dtype=torch.int32)
+    monkeypatch.setenv("VLLM_TPU_DRAFT_SEED_LOOP_SEQ_LENS", "0")
+    assert proposer._seed_loop_base(chunk(good), True) is None
+    monkeypatch.setenv("VLLM_TPU_DRAFT_SEED_LOOP_SEQ_LENS", "1")
+    assert proposer._seed_loop_base(chunk(good), True) is good
+    assert proposer._seed_loop_base(chunk(good), False) is None
+    assert proposer._seed_loop_base(chunk(torch.zeros(4, dtype=torch.int32)), True) is None
+    assert proposer._seed_loop_base(chunk(torch.zeros(8, dtype=torch.int64)), True) is None
