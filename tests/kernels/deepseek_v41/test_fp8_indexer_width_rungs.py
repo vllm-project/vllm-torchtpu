@@ -11,7 +11,8 @@ records (1M tokens at compress ratio 2): with rungs "1,2,3,4,6,8" it scores
 196,608 records (3 key tiles) instead of 524,288.
 
 `TPU_DEEPSEEK_V41_INDEXER_TILE_SPLIT=1` scores such a multi-tile chunk one
-65,536-record key tile per kernel call and concatenates the scores. Each call
+65,536-record key tile per kernel call, each writing its columns of one score
+buffer in place. Each call
 runs the same arithmetic on its tile, so the selected records must not change
 either, at the full width (8 tiles) or at a narrowed width (3 tiles).
 
@@ -78,10 +79,9 @@ def _inputs():
     return layout, pool, jnp.asarray(table.astype(np.int32)), q, weights, lengths
 
 
-def _select(monkeypatch, rungs, tile_split=False, tile_topk=False):
+def _select(monkeypatch, rungs, tile_split=False):
     monkeypatch.setenv("TPU_DEEPSEEK_V41_INDEXER_WIDTH_RUNGS", rungs)
     monkeypatch.setenv("TPU_DEEPSEEK_V41_INDEXER_TILE_SPLIT", "1" if tile_split else "0")
-    monkeypatch.setenv("TPU_DEEPSEEK_V41_INDEXER_TILE_TOPK", "1" if tile_topk else "0")
     layout, pool, table, q, weights, lengths = _inputs()
     requests = jnp.zeros((TOKENS,), jnp.int32)
     offsets = jnp.asarray([0, TOKENS], jnp.int32)
@@ -167,11 +167,42 @@ def test_per_tile_scoring_selects_the_same_records(monkeypatch, rungs):
     _assert_same_records([full, split])
 
 
-def test_tile_topk_selects_the_same_records(monkeypatch):
-    """Per-tile top-k plus an exact merge selects the full-width record set."""
+def test_windowed_tile_calls_match_one_call():
+    """Four one-tile calls that fill one buffer in place equal one 4-tile call.
+
+    Each call scores one 65,536-record key tile with its lengths shifted to
+    the tile's first record and writes its columns of a [TOKENS, 262,144]
+    buffer through `out`; the result must equal the scores of a single call
+    over the 262,144-record width, bit for bit, including the -inf columns
+    past each query's length.
+    """
     if jax.default_backend() != "tpu":
-        pytest.skip("Packed FP8 selection requires TPU")
-    full = _select(monkeypatch, "")
-    merged = _select(monkeypatch, "", tile_split=True, tile_topk=True)
-    narrowed = _select(monkeypatch, "1,2,3,4,6,8", tile_split=True, tile_topk=True)
-    _assert_same_records([full, merged, narrowed])
+        pytest.skip("Packed FP8 scoring requires TPU")
+    layout, pool, table, q, weights, lengths = _inputs()
+    tile, width = 65536, 262144
+    common = dict(
+        query_start_loc=jnp.asarray([0, TOKENS], jnp.int32),
+        q_scale=jnp.ones_like(weights),
+        query_size=PACKED_FP8_MQA_CONFIG.query_tile,
+        cache_layout=layout,
+    )
+    whole = fp8_paged_mqa_logits(
+        q, pool, weights, lengths, table, max_model_len=width, **common
+    )
+    scores = None
+    for t in range(width // tile):
+        pages = table[:, t * tile // PAGE : (t + 1) * tile // PAGE]
+        scores = fp8_paged_mqa_logits(
+            q,
+            pool,
+            weights,
+            jnp.clip(lengths - t * tile, 0, tile),
+            pages,
+            max_model_len=tile,
+            reuse_keys=True,
+            out=scores,
+            out_width=width if scores is None else None,
+            out_column=t * tile,
+            **common,
+        )
+    np.testing.assert_array_equal(np.asarray(scores), np.asarray(whole))

@@ -600,7 +600,9 @@ def _select_fp8_indexer_jax(
     # resident across all query tiles of the request (the kernel's reuse_keys
     # mode), so K is read once per chunk. The scores, and so the selection,
     # are bit-identical: each call runs the same per-fragment arithmetic on
-    # its tile, with the lengths shifted to the tile's first record.
+    # its tile, with the lengths shifted to the tile's first record. Each call
+    # writes its tile's columns of one [rows, capacity] buffer in place, so no
+    # concatenation copies the scores again.
     tile_count = capacity // key_tile
     split_key_tiles = (
         envs.TPU_DEEPSEEK_V41_INDEXER_TILE_SPLIT
@@ -610,44 +612,37 @@ def _select_fp8_indexer_jax(
         and capacity % key_tile == 0
     )
 
-    # With TPU_DEEPSEEK_V41_INDEXER_TILE_TOPK the pipelined path keeps the
-    # tile scores apart: each tile gets its own SparseCore top-k and a small
-    # exact merge picks the chunk's records (see select below). This removes
-    # the [rows, capacity] concatenation, and the scheduling group then tags
-    # every tile's scorer call, so scoring overlaps the previous selection.
-    tile_topk = split_key_tiles and envs.TPU_DEEPSEEK_V41_INDEXER_TILE_TOPK
-
     def _score_key_tiles(
-        scorer,
-        queries,
-        row_weights,
-        row_lengths,
-        offsets,
-        first,
-        rows,
-        keep_tiles=False,
+        scorer, queries, row_weights, row_lengths, offsets, first, rows, group
     ):
         tile_pages = key_tile // layout.page_size
-        parts = []
+        scores = None
         for t in range(tile_count):
-            parts.append(
-                scorer(
-                    queries,
-                    pool,
-                    row_weights.astype(jnp.float32),
-                    jnp.clip(row_lengths - t * key_tile, 0, key_tile),
-                    pages[:, t * tile_pages : (t + 1) * tile_pages],
-                    query_start_loc=offsets,
-                    max_model_len=key_tile,
-                    q_scale=jnp.ones_like(row_weights, dtype=jnp.float32),
-                    query_size=query_tile,
-                    cache_layout=layout,
-                    query_start=first,
-                    query_count=rows,
-                    reuse_keys=True,
-                )
+            scores = scorer(
+                queries,
+                pool,
+                row_weights.astype(jnp.float32),
+                jnp.clip(row_lengths - t * key_tile, 0, key_tile),
+                pages[:, t * tile_pages : (t + 1) * tile_pages],
+                query_start_loc=offsets,
+                max_model_len=key_tile,
+                q_scale=jnp.ones_like(row_weights, dtype=jnp.float32),
+                query_size=query_tile,
+                cache_layout=layout,
+                query_start=first,
+                query_count=rows,
+                reuse_keys=True,
+                out=scores,
+                out_width=capacity if scores is None else None,
+                out_column=t * key_tile,
             )
-        return tuple(parts) if keep_tiles else jnp.concatenate(parts, axis=1)
+            if group is not None:
+                # Every tile call joins the pair's scheduling group, so all of
+                # them may run between the previous selection's start and end.
+                scores = xla_metadata.set_xla_metadata(
+                    scores, _scheduling_group_id=group
+                )
+        return scores
 
     def score(start, rows, inputs, *, pipelined, group=None):
         """Scores of `rows` queries from `start`; decode tiles share the inputs."""
@@ -669,7 +664,7 @@ def _select_fp8_indexer_jax(
                 query_offsets if shared else jnp.clip(query_offsets - start, 0, rows),
                 start if shared else 0,
                 rows,
-                keep_tiles=tile_topk and pipelined,
+                group,
             )
         else:
             scores = scorer(
@@ -753,8 +748,6 @@ def _select_fp8_indexer_jax(
                 publish=candidates.shape[1] if publish_rows else 0,
                 scheduling_group_id=group,
             )
-        if isinstance(scores, tuple):
-            return _select_tile_topk(scores, row_lengths, group)
         selected = select_topk(
             scores, valid_lengths=row_lengths, scheduling_group_id=group
         )
@@ -768,32 +761,6 @@ def _select_fp8_indexer_jax(
                 scheduling_group_id=group,
             )
         return selected
-
-    def _select_tile_topk(tile_scores, row_lengths, group):
-        """Exact top-k of a chunk from per-key-tile top-k results.
-
-        The chunk's top-k records are a subset of the union of every tile's
-        own top-k, so a top-k over the union (topk x tiles candidates per
-        row) selects the same record set as one top-k over the concatenated
-        scores. Example: 4 tiles of 65,536 records and topk 512 give 2,048
-        candidates per row. Records past a row's length score -inf in their
-        tile and come back as -1, so they never enter the merge.
-        """
-        ids, values = [], []
-        for t, part in enumerate(tile_scores):
-            local = select_topk(
-                part,
-                valid_lengths=jnp.clip(row_lengths - t * key_tile, 0, key_tile),
-                scheduling_group_id=group,
-            )[:, :topk]
-            live = local >= 0
-            picked = jnp.take_along_axis(part, jnp.maximum(local, 0), axis=1)
-            values.append(jnp.where(live, picked, -jnp.inf))
-            ids.append(jnp.where(live, local + t * key_tile, -1))
-        values, ids = jnp.concatenate(values, axis=1), jnp.concatenate(ids, axis=1)
-        best, order = jax.lax.top_k(values, topk)
-        merged = jnp.take_along_axis(ids, order, axis=1)
-        return jnp.where(best > -jnp.inf, merged, -1)
 
     def write(tile, selected, output):
         update = functools.partial(

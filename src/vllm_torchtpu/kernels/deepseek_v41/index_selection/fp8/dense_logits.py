@@ -49,8 +49,13 @@ def _pick(future, ends, values):
 class _DenseKernel:
     """Refs and static tiling of one call."""
 
-    def __init__(self, smem, inputs, refs, config, info, layout, reuse_keys):
+    def __init__(
+        self, smem, inputs, refs, config, info, layout, reuse_keys, width, column
+    ):
         self.out, scratch = refs
+        # This call scores `width` key columns and writes them at output
+        # columns [column, column + width); see fp8_paged_mqa_logits(out=...).
+        self.width, self.column = width, column
         self.offsets, self.lengths, query_start = smem
         self.config, self.layout, self.reuse_keys = config, layout, reuse_keys
         self.mxu_size, self.sublanes = info.mxu_column_size, info.num_sublanes
@@ -70,7 +75,7 @@ class _DenseKernel:
         self.q_tile, self.key_tile = config.query_tile, config.key_tile
         self.page_count = self.table.shape[-1]
         self.tile_pages = self.key_tile // layout.page_size
-        self.tiles = self.out.shape[1] // self.key_tile
+        self.tiles = self.width // self.key_tile
         self.fragments = self.key_tile // self.mxu_size
         # Partial tiles whose rows all end in the first half score only that
         # half; four-fragment steps keep the -inf fills lane-aligned.
@@ -104,7 +109,7 @@ class _DenseKernel:
             src = self.scores.at[slot]
             _dma_rows(src, src, self.write_sem.at[slot], self.counts[slot], wait=True)
         src = self.padding.at[pl.ds(0, 1)]
-        dst = self.out.at[pl.ds(0, 1), pl.ds(0, self.key_tile)]
+        dst = self.out.at[pl.ds(0, 1), pl.ds(self.column, self.key_tile)]
         row = pltpu.make_async_copy(src, dst, self.pad_sem.at[pair])
         lax.fori_loop(0, self.counts[6 + pair], lambda i, _: row.wait(), None)
 
@@ -157,7 +162,7 @@ class _DenseKernel:
 
     def live_tiles(self, query):
         limit = reduce(jnp.maximum, self.row_lengths(query), jnp.int32(0))
-        return pl.cdiv(jnp.minimum(limit, self.out.shape[1]), self.key_tile)
+        return pl.cdiv(jnp.minimum(limit, self.width), self.key_tile)
 
     def query_block(self, state):
         return _QueryBlock(self, state).run()
@@ -210,7 +215,7 @@ class _QueryBlock:
     def publish(self, tile, wait=False):
         k, slot = self.k, self.output_slot(tile)
         src, sem = k.scores.at[slot], k.write_sem.at[slot]
-        dst = k.out.at[:, pl.ds(tile * k.key_tile, k.key_tile)]
+        dst = k.out.at[:, pl.ds(k.column + tile * k.key_tile, k.key_tile)]
         _dma_rows(src, dst, sem, self.query.count, wait, dst_start=self.first_row)
 
     def owner(self, future):
@@ -350,7 +355,7 @@ class _QueryBlock:
         # Unscored tiles copy from a constant -inf buffer, so their writes
         # need not wait for the scored tiles' writes to drain.
         k = self.k
-        dst = k.out.at[:, pl.ds(tile * k.key_tile, k.key_tile)]
+        dst = k.out.at[:, pl.ds(k.column + tile * k.key_tile, k.key_tile)]
         sem = k.pad_sem.at[self.q_slot]
         _dma_rows(k.padding, dst, sem, self.query.count, dst_start=self.first_row)
 
@@ -404,8 +409,15 @@ class _QueryBlock:
 
 
 def _kernel(static, offsets, lengths, query_start, inputs, *refs):
-    """Score query tiles against paged K; refs are the outputs, then scratch."""
-    _DenseKernel((offsets, lengths, query_start), inputs, refs, *static).run()
+    """Score query tiles against paged K; refs are the outputs, then scratch.
+
+    With an aliased output buffer the first ref is that buffer's input view,
+    which the kernel does not read: it writes through the output ref.
+    """
+    *static, aliased = static
+    _DenseKernel(
+        (offsets, lengths, query_start), inputs, refs[aliased:], *static
+    ).run()
 
 
 @jax.jit(
@@ -415,6 +427,8 @@ def _kernel(static, offsets, lengths, query_start, inputs, *refs):
         "query_size",
         "query_count",
         "reuse_keys",
+        "out_width",
+        "out_column",
     )
 )
 def fp8_paged_mqa_logits(
@@ -432,6 +446,9 @@ def fp8_paged_mqa_logits(
     query_start: jax.Array | int = 0,
     query_count: int | None = None,
     reuse_keys: bool = False,
+    out: jax.Array | None = None,
+    out_width: int | None = None,
+    out_column: int = 0,
 ) -> jax.Array:
     """Return FP32 scores for the query window, with invalid positions set to -inf.
 
@@ -450,6 +467,19 @@ def fp8_paged_mqa_logits(
         query_count: Output rows; defaults to the full query batch.
         reuse_keys: Keep a single complete K tile resident across query groups
             belonging to the same request. Multi-tile outputs retain prefetching.
+        out: Optional FP32 [query_count, W] buffer that the call updates in
+            place (input/output aliasing): it writes its scores, `max_model_len`
+            columns rounded up to whole key tiles, at columns
+            [out_column, ...) and leaves the other columns as they are.
+        out_width: Without `out`, the width W of a new output buffer whose
+            columns outside this call's window are left unwritten, for later
+            calls to fill through `out`. Default: no window, the call's width.
+        out_column: Static first output column of this call's scores; a
+            multiple of the key tile. Example: four calls of one 65,536-record
+            key tile each, at out_column 0, 65,536, 131,072 and 196,608, fill
+            a [rows, 262,144] buffer with the scores of one 262,144-wide call,
+            reading each K tile once per call (reuse_keys) and without a
+            concatenation.
     """
     tokens, heads, dim = q.shape
     tokens = tokens if query_count is None else query_count
@@ -498,15 +528,30 @@ def fp8_paged_mqa_logits(
     hbm, vmem = (pl.BlockSpec(memory_space=s) for s in (pltpu.HBM, pltpu.VMEM))
     inputs = (q, weights * q_scale, banks, table)
     reuse_keys = reuse_keys and width == config.key_tile
-    kernel = partial(_kernel, (config, info, layout, reuse_keys))
-    out_shape = jax.ShapeDtypeStruct((tokens, width), jnp.float32)
+    windowed = out is not None or out_width is not None
+    full_width = out.shape[1] if out is not None else (out_width or width)
+    if out_column % config.key_tile or out_column + width > full_width:
+        raise ValueError("The score window must hold whole key tiles in the output")
+    if out is not None and out.shape != (tokens, full_width):
+        raise ValueError("The aliased score buffer needs one row per query")
+    aliased = int(out is not None)
+    kernel = partial(
+        _kernel, (config, info, layout, reuse_keys, width, out_column, aliased)
+    )
+    out_shape = jax.ShapeDtypeStruct((tokens, full_width), jnp.float32)
+    extra_inputs, extra_specs, aliases = (), (), {}
+    if aliased:
+        # Flat operand index of `out`: 3 scalar-prefetch operands, then q,
+        # weights, the K banks and the page table.
+        extra_inputs, extra_specs = (out,), (hbm,)
+        aliases = {3 + 3 + len(banks): 0}
     result = pl.pallas_call(
         kernel,
         out_shape=out_shape,
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=3,
             grid=(1,),
-            in_specs=((hbm, vmem, tuple(hbm for _ in banks), hbm),),
+            in_specs=((hbm, vmem, tuple(hbm for _ in banks), hbm), *extra_specs),
             out_specs=hbm,
             scratch_shapes=(scratch,),
         ),
@@ -515,6 +560,13 @@ def fp8_paged_mqa_logits(
             vmem_limit_bytes=info.vmem_capacity_bytes,
             disable_bounds_checks=True,
         ),
+        input_output_aliases=aliases,
         name="fp8_paged_mqa_logits_dense",
-    )(query_start_loc, context_lens, jnp.asarray(query_start, jnp.int32), inputs)
-    return result[:, :max_model_len]
+    )(
+        query_start_loc,
+        context_lens,
+        jnp.asarray(query_start, jnp.int32),
+        inputs,
+        *extra_inputs,
+    )
+    return result if windowed else result[:, :max_model_len]
