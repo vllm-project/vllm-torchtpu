@@ -723,3 +723,179 @@ def stream_mm_rows(
             name="gdn_stream_mm_rows",
         )(jnp.asarray(gi, jnp.int32).reshape(1), x, *ws)
     )
+
+
+TP_COLLECTIVE_ID = (
+    7  # barrier semaphore id (MoE 0, GDN 3, moe_xchg 4, KV push 5, MoE 6)
+)
+
+
+def _tp_kernel(m_ref, x_ref, *refs, seg, nl: int, tn: int, nbuf: int, nd: int):
+    """stream_mm_tp: x rows all-gathered by remote DMA while the first chunks of this
+    device's weight block load and the nl local weights run on this device's rows;
+    each owner's rows pushed back chunk by chunk."""
+    nw = max(i for i, _ in seg) + 1
+    w_hbm, l_hbm = refs[:nw], refs[nw : nw + nl]
+    outs, l_outs = refs[nw + nl : 2 * nw + nl], refs[2 * nw + nl : 2 * (nw + nl)]
+    xall, buf, stage, out, sems, xs, ys = refs[2 * (nw + nl) : 2 * (nw + nl) + 7]
+    l_bufs, l_sems = refs[2 * (nw + nl) + 7 : -1], refs[-1]
+    li, me = m_ref[0], m_ref[1]
+    tl, sw = x_ref.shape[0], stage.shape[2]
+    nc = sw // tn
+
+    def copy(c: int, d: int) -> pltpu.AsyncCopyDescriptor:
+        i, c0 = seg[d]
+        return pltpu.make_async_copy(
+            w_hbm[i].at[li, :, pl.ds(c0 + c * tn, tn)],
+            buf.at[c % nbuf],
+            sems.at[c % nbuf],
+        )
+
+    def start(c: int) -> None:
+        for d in range(nd):
+            pl.when(me == d)(lambda d=d: copy(c, d).start())
+
+    def push(src, dst, sem, d) -> pltpu.AsyncCopyDescriptor:
+        return pltpu.make_async_remote_copy(
+            src,
+            dst,
+            sem.at[0],
+            sem.at[1],
+            device_id=(d,),
+            device_id_type=pl.DeviceIdType.MESH,
+        )
+
+    l_cp = [
+        pltpu.make_async_copy(w.at[li], b, l_sems.at[n])
+        for n, (w, b) in enumerate(zip(l_hbm, l_bufs))
+    ]
+    for cp in l_cp:
+        cp.start()
+    xall[me] = x_ref[...]
+    barrier = pltpu.get_barrier_semaphore()  # peers push only into a live kernel
+    for d in range(nd):
+        pl.semaphore_signal(
+            barrier,
+            inc=1,
+            device_id=(jnp.int32(d),),
+            device_id_type=pl.DeviceIdType.MESH,
+        )
+    pl.semaphore_wait(barrier, nd)
+    peers = [(me + k) % nd for k in range(1, nd)]
+    xc = [push(x_ref, xall.at[me], xs, d) for d in peers]
+    for cp in xc:
+        cp.start()
+    for c in range(min(nbuf - 1, nc)):
+        start(c)
+    for cp, b, o in zip(l_cp, l_bufs, l_outs):
+        cp.wait()
+        y = jax.lax.dot_general(x_ref[...], b[...], _NT, preferred_element_type=F32)
+        o[...] = y.astype(o.dtype)
+    for cp in xc:
+        cp.wait_recv()
+    x = xall[...].reshape(nd * tl, x_ref.shape[1])
+    yc = []
+    for c in range(nc):
+        copy(c, 0).wait()
+        if c + nbuf - 1 < nc:
+            start(c + nbuf - 1)
+        y = jnp.dot(x, buf[c % nbuf], preferred_element_type=F32)
+        cols = pl.ds(c * tn, tn)
+        stage[:, :, cols] = y.reshape(nd, tl, tn).astype(stage.dtype)
+        out[me, :, cols] = stage[me, :, cols]
+        for d in peers:
+            cp = push(stage.at[d, :, cols], out.at[me, :, cols], ys, d)
+            cp.start()
+            yc.append(cp)
+    for cp in yc:
+        cp.wait_recv()
+    for d, (i, c0) in enumerate(seg):
+        outs[i][:, pl.ds(c0, sw)] = out[d]
+    for cp in xc + yc:
+        cp.wait_send()
+
+
+def stream_mm_tp(
+    x: jax.Array,
+    ws: tuple[jax.Array, ...],
+    gi: int | jax.Array,
+    me: jax.Array,
+    nd: int,
+    out_dtype=BF16,
+    tn: int = 512,
+    nbuf: int = 5,
+    loc: tuple[jax.Array, ...] = (),
+) -> tuple[jax.Array, ...]:
+    """stream_mm for small decode batches: the [L, K, N] weights' columns, concatenated,
+    in nd contiguous blocks; device me (of the nd on the mesh axis) streams block me for
+    every device's rows x [Tl, K] (remote DMA both ways), so each device reads 1 / nd of
+    the replicated weights. loc: small lane-dense [L, N, K] weights read whole for this
+    device's rows while x is exchanged. Returns this device's rows [Tl, N] per weight,
+    then per loc weight."""
+    tl, k = x.shape
+    ns = [w.shape[2] for w in ws]
+    sw = sum(ns) // nd
+    if (
+        any(w.shape[1] != k or n % sw for w, n in zip(ws, ns))
+        or sw % tn
+        or any(w.shape[2] != k for w in loc)
+    ):
+        raise ValueError(f"stream_mm_tp: x {x.shape}, w {[w.shape for w in ws]} / {nd}")
+    seg = tuple((i, c0) for i, n in enumerate(ns) for c0 in range(0, n, sw))
+    m = jnp.stack([jnp.asarray(gi, jnp.int32), jnp.asarray(me, jnp.int32)])
+    return tuple(
+        pl.pallas_call(
+            functools.partial(
+                _tp_kernel, seg=seg, nl=len(loc), tn=tn, nbuf=nbuf, nd=nd
+            ),
+            grid_spec=pltpu.PrefetchScalarGridSpec(
+                num_scalar_prefetch=1,
+                grid=(1,),
+                in_specs=[pl.BlockSpec((tl, k), lambda j, m: (0, 0))]
+                + [pl.BlockSpec(memory_space=pl.ANY)] * (len(ws) + len(loc)),
+                out_specs=[
+                    pl.BlockSpec((tl, n), lambda j, m: (0, 0))
+                    for n in ns + [w.shape[1] for w in loc]
+                ],
+                scratch_shapes=[
+                    pltpu.VMEM((nd, tl, k), x.dtype),
+                    pltpu.VMEM((nbuf, k, tn), ws[0].dtype),
+                    pltpu.VMEM((nd, tl, sw), out_dtype),
+                    pltpu.VMEM((nd, tl, sw), out_dtype),
+                    pltpu.SemaphoreType.DMA((nbuf,)),
+                    pltpu.SemaphoreType.DMA((2,)),
+                    pltpu.SemaphoreType.DMA((2,)),
+                ]
+                + [pltpu.VMEM(w.shape[1:], w.dtype) for w in loc]
+                + [pltpu.SemaphoreType.DMA((max(len(loc), 1),))],
+            ),
+            out_shape=[
+                jax.ShapeDtypeStruct((tl, n), out_dtype)
+                for n in ns + [w.shape[1] for w in loc]
+            ],
+            compiler_params=pltpu.CompilerParams(
+                dimension_semantics=("arbitrary",),
+                vmem_limit_bytes=48 * 2**20,
+                collective_id=TP_COLLECTIVE_ID,
+            ),
+            name="stream_mm_tp",
+        )(m, x, *ws, *loc)
+    )
+
+
+TP_MAX_ROWS = (
+    8  # decode rows per device (B <= 16) whose in-projection runs stream_mm_tp
+)
+
+
+def in_proj(
+    a_in: jax.Array, w: dict[str, jax.Array], gi: int | jax.Array, dev: jax.Array
+) -> tuple[jax.Array, ...]:
+    """q, k, v, z, b, a projections of GDN layer gi for this device's rows a_in [Tl, H].
+    Up to TP_MAX_ROWS rows the weight read, not the rows, dominates: each device then
+    streams 1 / NDEV of wq / wk / wv / wz (stream_mm_tp; dev: this device's index)."""
+    big = tuple(w[n] for n in ("wq", "wk", "wv", "wz"))
+    ba = (w["wb_t"], w["wa_t"])
+    if a_in.shape[0] > TP_MAX_ROWS:
+        return stream_mm(a_in, big + ba, gi)
+    return stream_mm_tp(a_in, big, gi, dev, C.NDEV, loc=ba)

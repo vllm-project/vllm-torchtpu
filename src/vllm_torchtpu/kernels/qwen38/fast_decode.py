@@ -115,13 +115,14 @@ def gdn_decode(
     ba: jax.Array,
     ssm: jax.Array,
     n_acc: jax.Array,
+    dev: jax.Array,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     """GDN layer gi of stacked weights w (gdn_weights), stacked conv histories conv [L,
     Bl, HIST, CONV_DIM], logged b | a ba [L, Bl, VERIFY, 2 HV] and states ssm [L, Bl,
-    HV, DV, DK]. Returns (out [T, H], conv, ba, ssm with layer gi updated in place)."""
+    HV, DV, DK]; dev: this device's index. Returns (out [T, H], conv, ba, ssm with
+    layer gi updated in place)."""
     bl = n_acc.shape[0]
-    names = ("wq", "wk", "wv", "wz", "wb_t", "wa_t")
-    xq, xk, xv, z, b, a = GD.stream_mm(a_in, tuple(w[n] for n in names), gi)
+    xq, xk, xv, z, b, a = GD.in_proj(a_in, w, gi, dev)
     conv, ba, xs, yv, kw, e3 = GD.prep(
         xq, xk, xv, jnp.concatenate([b, a], -1), w, gi, conv, ba, n_acc
     )
@@ -226,7 +227,7 @@ def _layer(
         gi = (C.QSA_EVERY - 1) * pi + j
         with jax.named_scope("gdn"):
             out, cv, ba, ss = gdn_decode(
-                a_in, weights["gdn"], gi, c.conv, c.ba, c.ssm, n_acc
+                a_in, weights["gdn"], gi, c.conv, c.ba, c.ssm, n_acc, dev
             )
         c = c._replace(conv=cv, ba=ba, ssm=ss)
     with jax.named_scope("hc"):
