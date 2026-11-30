@@ -247,7 +247,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--timeout",
         default=str(DEFAULT_TIMEOUT_SEC),
-        help="Upstream request timeout in seconds (default: 1800).",
+        help="Upstream request timeout in seconds (default: %(default)s).",
     )
     args = parser.parse_args(argv)
     try:
