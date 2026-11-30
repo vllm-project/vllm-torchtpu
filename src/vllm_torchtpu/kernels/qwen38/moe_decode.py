@@ -50,7 +50,7 @@ NSLOT = (
 )
 TM = 16  # rows per expert tile (32 measured slower at B=128 too)
 PACK = 4  # fp8 token rows per int32 payload row
-TOK_PAD = 32  # per-device token granularity of the payload and plan layouts
+TOK_PAD = 8  # per-device token granularity of the payload and plan layouts
 PICK_BITS = 14  # sort key = local expert << PICK_BITS | LAST | flat pick index
 LAST = 1 << (PICK_BITS - 1)  # the token's last local pick: its partial sum is complete
 RW = C.H // 128  # sublanes of an f32 token row in the [T * RW, 128] accumulator
