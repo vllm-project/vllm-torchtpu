@@ -73,7 +73,13 @@ Use it when all of these hold:
   `scatter_rows=True` (see below).
 - The MoE is TP-sharded, or EP with `ep_size == mesh size`.
 - Weights are FP8 with per-channel scales, the activation is SiLU, and there
-  are no expert biases.
+  are no expert biases. This covers both the routed experts and the shared
+  expert. On a BF16 checkpoint, quantize both on load with
+  `QUANTIZE_ON_LOAD_PREFIXES`, naming each module as the model does:
+  `experts,shared_expert` for Qwen3.5 / Qwen3-Next, and
+  `experts,shared_experts` for DeepSeek-style models such as GLM-5.2. With
+  only `experts`, the shared expert stays BF16, every layer is declined, and
+  the load log warns about it.
 - The shared expert has a sigmoid gate (Qwen3.5) or is an ungated
   `DeepseekV2MLP` (GLM-5.2). The activation dtype is not FP16 when
   `routed_scaling_factor` is not 1, and there are no routed input/output

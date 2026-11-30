@@ -384,7 +384,18 @@ def _shared_slice(runner) -> tuple | None:
         shared_w1_scale.dim() != 1
         or shared_w2_scale.dim() != 1
         or shared_w1.dtype != torch.float8_e4m3fn
+        or shared_w2.dtype != torch.float8_e4m3fn
     ):
+        logger.warning_once(
+            "Fused MoE decode kernel: the shared expert is not FP8 with "
+            "per-channel scales (gate_up %s, scale dim %d), so its layers keep "
+            "the GMM path. On a BF16 checkpoint, quantize it on load: add the "
+            "shared expert's module name to QUANTIZE_ON_LOAD_PREFIXES "
+            "(Qwen3.5: experts,shared_expert; DeepSeek/GLM: "
+            "experts,shared_experts).",
+            str(shared_w1.dtype),
+            shared_w1_scale.dim(),
+        )
         return None
     shared_gate_weight = None if gate is None else getattr(gate, "weight", None)
     if gate is not None and (
@@ -426,7 +437,15 @@ def _admit(runner, n_ranks: int) -> tuple[tuple, bool, float] | None:
     # TP attention over the whole mesh: every rank holds every token and one
     # shared-expert slice, and MoERunner runs no DP/PCP collective after the op.
     sharded_ok = sharded_ok and get_tensor_model_parallel_world_size() == n_ranks
-    if not isinstance(qm, VllmFp8MoEMethodTPU) or not sharded_ok:
+    if not isinstance(qm, VllmFp8MoEMethodTPU):
+        logger.warning_once(
+            "Fused MoE decode kernel: routed experts use %s, not FP8, so their "
+            "layers keep the GMM path. On a BF16 checkpoint, add the routed "
+            "experts to QUANTIZE_ON_LOAD_PREFIXES (e.g. experts).",
+            type(qm).__name__,
+        )
+        return None
+    if not sharded_ok:
         return None
     if qm._tpu_activation_str != "silu":
         return None

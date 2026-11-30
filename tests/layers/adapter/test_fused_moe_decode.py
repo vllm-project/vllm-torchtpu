@@ -148,6 +148,78 @@ def test_admission_declines_silu_bf16(monkeypatch):
     assert bridge._admit(runner, 2) is None
 
 
+def _linear_after_load(n_out, n_in, *, quantize_on_load):
+    """A BF16 checkpoint linear after process_weights_after_loading: FP8 per
+    channel when QUANTIZE_ON_LOAD_PREFIXES matched it, else flipped BF16."""
+    from vllm_torchtpu.layers.adapter.quantization.fp8 import (
+        VllmFp8Config,
+        VllmFp8LinearMethodTPU,
+    )
+    from vllm_torchtpu.layers.adapter.quantization.unquantized import (
+        VllmUnquantizedLinearMethod,
+    )
+
+    layer = torch.nn.Module()
+    weight = torch.randn(n_out, n_in).to(torch.bfloat16)
+    layer.weight = torch.nn.Parameter(weight, requires_grad=False)
+    if quantize_on_load:
+        method = VllmFp8LinearMethodTPU(
+            VllmFp8Config(
+                is_checkpoint_fp8_serialized=False, activation_scheme="dynamic"
+            )
+        )
+    else:
+        method = VllmUnquantizedLinearMethod()
+    method.process_weights_after_loading(layer)
+    return layer
+
+
+class Qwen2MoeMLP(torch.nn.Module):
+    """Qwen3.5's shared expert (vLLM's Qwen2MoeMLP): gate_up -> SiluAndMul ->
+    down, scaled by sigmoid(expert_gate(x)). expert_gate is built with
+    quant_config=None, so it stays vLLM's [1, H] BF16 ReplicatedLinear."""
+
+    def __init__(self, h, i_s, *, quantize_on_load):
+        super().__init__()
+        self.gate_up_proj = _linear_after_load(
+            2 * i_s, h, quantize_on_load=quantize_on_load
+        )
+        self.down_proj = _linear_after_load(h, i_s, quantize_on_load=quantize_on_load)
+        self.expert_gate = SimpleNamespace(
+            weight=torch.zeros((1, h), dtype=torch.bfloat16), bias=None
+        )
+        self.act_fn = SiluAndMul.__new__(SiluAndMul)
+
+
+@pytest.mark.parametrize("quantize_on_load", [True, False])
+def test_qwen35_admission_needs_shared_expert_quantized_on_load(
+    monkeypatch, quantize_on_load
+):
+    """BF16 Qwen3.5 checkpoint, QUANTIZE_ON_LOAD_PREFIXES=experts,shared_expert:
+    the shared expert comes out of loading as K-major FP8 with 1-D scales and
+    the layer is armed. With only `experts` it stays BF16 and is declined."""
+    import vllm.distributed
+
+    monkeypatch.setattr(
+        vllm.distributed, "get_tensor_model_parallel_world_size", lambda: 2
+    )
+    h, i_s = 256, 128
+    runner = _glm_runner(Qwen2MoeMLP(h, i_s, quantize_on_load=quantize_on_load))
+    runner.routed_scaling_factor = 1.0
+    admitted = bridge._admit(runner, 2)
+    if not quantize_on_load:
+        assert admitted is None
+        return
+    assert admitted is not None
+    shared, expert_parallel, routed_scale = admitted
+    w1s, s1s, w2s, s2s, gate = shared
+    assert w1s.dtype == torch.float8_e4m3fn and tuple(w1s.shape) == (h, 2 * i_s)
+    assert w2s.dtype == torch.float8_e4m3fn and tuple(w2s.shape) == (i_s, h)
+    assert tuple(s1s.shape) == (2 * i_s,) and tuple(s2s.shape) == (h,)
+    assert tuple(gate.shape) == (1, h)
+    assert expert_parallel and routed_scale == 1.0
+
+
 def test_admission_declines_topk_weights_float32(monkeypatch):
     """The kernel rounds the top-k weights to bfloat16; under
     tpu_moe_topk_weights_float32 the layer keeps gmm_v2's float32 combine."""

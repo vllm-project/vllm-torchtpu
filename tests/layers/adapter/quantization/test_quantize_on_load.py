@@ -163,3 +163,50 @@ class TestUnquantizedConfigQuantizeOnLoadDispatch:
                 moe_layer, prefix="model.layers.0.mlp.experts"
             )
         assert isinstance(method, VllmUnquantizedFusedMoEMethod)
+
+    @pytest.mark.parametrize(
+        "env, shared",
+        [
+            # Qwen3.5 / Qwen3-Next: Qwen3NextSparseMoeBlock names it shared_expert.
+            ("experts,shared_expert", "shared_expert"),
+            # DeepSeek-V2/V3, GLM: DeepseekV2MoE names it shared_experts.
+            ("experts,shared_experts", "shared_experts"),
+        ],
+    )
+    def test_experts_and_shared_expert_are_both_quantized(
+        self, monkeypatch, linear_layer, moe_layer, env, shared
+    ):
+        """What FUSED_MOE_DECODE_KERNEL needs on a BF16 checkpoint: FP8 routed
+        experts and an FP8 per-channel shared expert, while the shared-expert
+        gate and attention stay BF16."""
+        monkeypatch.setenv("QUANTIZE_ON_LOAD_PREFIXES", env)
+        cfg = VllmUnquantizedConfig()
+        mlp = "model.language_model.layers.3.mlp"
+        with set_current_vllm_config(
+            VllmConfig(device_config=DeviceConfig(device="cpu"))
+        ):
+            moe_method = cfg.get_quant_method(moe_layer, prefix=f"{mlp}.experts")
+        assert isinstance(moe_method, VllmFp8MoEMethodTPU)
+        for proj in ("gate_up_proj", "down_proj"):
+            method = cfg.get_quant_method(linear_layer, prefix=f"{mlp}.{shared}.{proj}")
+            assert isinstance(method, VllmFp8LinearMethodTPU)
+            assert not method.quant_config.is_checkpoint_fp8_serialized
+        for prefix in (
+            f"{mlp}.shared_expert_gate",
+            "model.language_model.layers.3.self_attn.qkv_proj",
+        ):
+            method = cfg.get_quant_method(linear_layer, prefix=prefix)
+            assert isinstance(method, VllmUnquantizedLinearMethod)
+
+    def test_shared_experts_does_not_match_qwen_shared_expert(
+        self, monkeypatch, linear_layer
+    ):
+        """Matching is exact per dotted component: the DeepSeek spelling leaves
+        Qwen3.5's shared expert BF16, and the fused decode kernel then declines
+        every layer."""
+        monkeypatch.setenv("QUANTIZE_ON_LOAD_PREFIXES", "experts,shared_experts")
+        cfg = VllmUnquantizedConfig()
+        method = cfg.get_quant_method(
+            linear_layer, prefix="model.layers.0.mlp.shared_expert.down_proj"
+        )
+        assert isinstance(method, VllmUnquantizedLinearMethod)
