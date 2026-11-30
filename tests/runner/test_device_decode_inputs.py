@@ -24,9 +24,9 @@ from unittest.mock import MagicMock
 import numpy as np
 import pytest
 import torch
+from device_decode_test_utils import admitted, decode_output
 from runner_input_test_utils import _make_runner
 from vllm import SamplingParams
-from vllm.v1.core.sched.output import NewRequestData, SchedulerOutput
 from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec
 
 from vllm_torchtpu.gdn_pool_layout import PrefillCheckpointUnits
@@ -240,32 +240,6 @@ def add_decoding_requests(runner, geometry, num_reqs, *, async_mode=False):
         if runner._has_mamba_state:
             runner._mamba_slot_by_req_id[req_id] = 2 * i + 1
     return last_tokens
-
-
-def decode_output(req_ids):
-    return SimpleNamespace(
-        total_num_scheduled_tokens=len(req_ids),
-        num_scheduled_tokens={req_id: 1 for req_id in req_ids},
-        scheduled_spec_decode_tokens={},
-    )
-
-
-def admitted(req_ids):
-    output = SchedulerOutput.make_empty()
-    output.scheduled_new_reqs = [
-        NewRequestData(
-            req_id=req_id,
-            prompt_token_ids=None,
-            mm_features=[],
-            sampling_params=None,
-            pooling_params=None,
-            block_ids=(),
-            num_computed_tokens=0,
-            lora_request=None,
-        )
-        for req_id in req_ids
-    ]
-    return output
 
 
 def ready_slots(runner, last_tokens):

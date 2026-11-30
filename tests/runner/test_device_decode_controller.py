@@ -25,6 +25,7 @@ from device_decode_test_utils import (
     FLAG,
     MAX_LOGPROBS,
     MAX_NUM_REQS,
+    VERIFY_FLAG,
     SimEngine,
     enable_device_decode,
     make_runner,
@@ -59,9 +60,6 @@ from vllm_torchtpu.runner.kernel_block_table import install_kernel_block_tables
 from vllm_torchtpu.runner.thinking_budget_tracker import ThinkingBudgetTracker
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.runner.tpu_runner_async_output import DeviceDecodeInvariantError
-
-VERIFY_FLAG = "VLLM_TPU_DEVICE_DECODE_VERIFY"
-
 
 def test_the_flag_creates_the_controller(monkeypatch):
     runner = make_runner(monkeypatch)

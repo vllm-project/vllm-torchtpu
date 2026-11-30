@@ -27,17 +27,19 @@ from device_decode_test_utils import (
     HIDDEN,
     MAX_MODEL_LEN,
     MAX_NUM_REQS,
+    VERIFY_FLAG,
     VOCAB,
     FakeModel,
     SimEngine,
     SimScheduler,
+    admitted,
+    decode_output,
     enable_device_decode,
     make_runner,
 )
 from transformers import Qwen3_5MoeTextConfig
 from vllm import SamplingParams
 from vllm.transformers_utils.config import mrope_num_dims, uses_mrope
-from vllm.v1.core.sched.output import NewRequestData, SchedulerOutput
 
 from vllm_torchtpu.runner.device_decode import controller as controller_mod
 from vllm_torchtpu.runner.device_decode import inputs as inputs_mod
@@ -56,8 +58,6 @@ from vllm_torchtpu.runner.device_decode.slots import (
 )
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.runner.vllm_v1.worker.gpu_input_batch import CachedRequestState
-
-VERIFY_FLAG = "VLLM_TPU_DEVICE_DECODE_VERIFY"
 
 # A tiny Qwen3.5 text config with an M-RoPE section. vLLM's `uses_mrope`
 # counts it as M-RoPE, so the runner stages three rows of positions, as it
@@ -185,24 +185,6 @@ def add_decoding_requests(runner, prompts, num_outputs):
         runner.input_batch.add_request(state)
 
 
-def admitted(req_ids):
-    output = SchedulerOutput.make_empty()
-    output.scheduled_new_reqs = [
-        NewRequestData(
-            req_id=req_id,
-            prompt_token_ids=None,
-            mm_features=[],
-            sampling_params=None,
-            pooling_params=None,
-            block_ids=(),
-            num_computed_tokens=0,
-            lora_request=None,
-        )
-        for req_id in req_ids
-    ]
-    return output
-
-
 def decode_ready_slots(runner):
     """Slots for the batch's requests, as the stock step that sampled each
     request's last token leaves them."""
@@ -230,14 +212,6 @@ def decode_ready_slots(runner):
     sampled = torch.tensor([s.output_token_ids[-1] for s in states] + [0] * pad)
     slots.write_back_stock_chunk(runner, plan, sampled.reshape(num_rows, 1))
     return slots
-
-
-def decode_output(req_ids):
-    return SimpleNamespace(
-        total_num_scheduled_tokens=len(req_ids),
-        num_scheduled_tokens={req_id: 1 for req_id in req_ids},
-        scheduled_spec_decode_tokens={},
-    )
 
 
 def test_the_slot_config_follows_the_runner_positions(monkeypatch):

@@ -53,6 +53,7 @@ from vllm_torchtpu.runner.vllm_v1.worker import gpu_model_runner
 from vllm_torchtpu.runner.vllm_v1.worker.gpu_input_batch import InputBatch
 
 FLAG = "VLLM_TPU_DEVICE_DECODE"
+VERIFY_FLAG = "VLLM_TPU_DEVICE_DECODE_VERIFY"
 MAX_NUM_REQS = 16
 TOKEN_PADDINGS = (16, 32, 64)
 BLOCK = 16
@@ -296,6 +297,36 @@ def enable_device_decode(monkeypatch, runner):
         runner._device_decode.initialize_and_precompile()
     assert runner._device_decode.enabled, runner._device_decode.disabled_reason
     return runner._device_decode
+
+
+def decode_output(req_ids):
+    """The scheduler output fields the stock `_prepare_inputs` reads for a
+    pure-decode step of `req_ids`."""
+    return SimpleNamespace(
+        total_num_scheduled_tokens=len(req_ids),
+        num_scheduled_tokens={req_id: 1 for req_id in req_ids},
+        scheduled_spec_decode_tokens={},
+    )
+
+
+def admitted(req_ids):
+    """A scheduler output that admits `req_ids` as new requests, which
+    `DecodeSlots.sync_from_runner` allocates slots for."""
+    output = SchedulerOutput.make_empty()
+    output.scheduled_new_reqs = [
+        NewRequestData(
+            req_id=req_id,
+            prompt_token_ids=None,
+            mm_features=[],
+            sampling_params=None,
+            pooling_params=None,
+            block_ids=(),
+            num_computed_tokens=0,
+            lora_request=None,
+        )
+        for req_id in req_ids
+    ]
+    return output
 
 
 def spy_token_substitutions(monkeypatch) -> list[tuple]:
