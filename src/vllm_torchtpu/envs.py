@@ -235,6 +235,7 @@ if TYPE_CHECKING:
     VLLM_TPU_ENGRAM_GATHER_THREADS: int = 2
     VLLM_TPU_PACKED_PROMPT_IDS: bool = False
     VLLM_TPU_ENGINE_ARRAY_PROMPT: bool = False
+    VLLM_TPU_STAGE_FAST_CALL: bool = False
 
 
 def env_with_choices(
@@ -1535,6 +1536,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # int32 array as its prompt instead of a list (core/packed_prompt_ids.py).
     # Same ids. A rollout switch like the one above.
     "VLLM_TPU_ENGINE_ARRAY_PROMPT": env_bool("VLLM_TPU_ENGINE_ARRAY_PROMPT"),
+    # Workers: call a compiled stage's program with its parameters and buffers read
+    # once instead of re-gathering every graph input through Dynamo's bytecode on
+    # each call (compilation/stage_fast_call.py). Same program, same inputs.
+    "VLLM_TPU_STAGE_FAST_CALL": env_bool("VLLM_TPU_STAGE_FAST_CALL"),
 }
 
 
