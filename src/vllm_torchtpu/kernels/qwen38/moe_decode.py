@@ -27,6 +27,7 @@ local pick is added; the owner sums the partials in device order.
 from __future__ import annotations
 
 import functools
+from typing import Any
 
 import jax
 import jax.numpy as jnp
@@ -49,6 +50,7 @@ NSLOT = (
 )
 TM = 16  # rows per expert tile (32 measured slower at B=128 too)
 PACK = 4  # fp8 token rows per int32 payload row
+FUSE_MAX_ROWS = 32  # per-device MoE rows up to which the kernel routes and gathers
 TOK_PAD = 8  # per-device token granularity of the payload and plan layouts
 PICK_BITS = 14  # sort key = local expert << PICK_BITS | LAST | flat pick index
 LAST = 1 << (PICK_BITS - 1)  # the token's last local pick: its partial sum is complete
@@ -63,53 +65,41 @@ _VMEM_LIMIT = 60 * 2**20
 def _expert_kernel(
     li_ref,
     d_ref,
-    x_hbm,
-    w13_hbm,
-    w13s_hbm,
-    w2_hbm,
-    w2s_hbm,
-    m_ref,
-    y_ref,
-    sg_hbm,
-    o_ref,
-    acc_ref,
-    recv_ref,
-    xb,
-    x32,
-    w13_v,
-    w13s_v,
-    w2_v,
-    w2s_v,
-    sems,
-    psems,
-    nsend,
-    xt_scr,
-    y_scr,
-    wd,
-    sg_v,
-    wv,
-    key_v,
-    meta_v,
-    key_s,
-    meta_s,
-    plan_sems,
-    *,
+    *refs,
     e_loc: int,
     topk: int,
     tm: int,
     nd: int,
     tl: int,
+    n_tok: int,
+    fused: bool,
 ) -> None:
     """Grid step j: the j-th picked local expert (later steps idle until the last one).
-    li, d: [1] layer, device. x_hbm: the gathered route payloads, fp8 tokens packed PACK
-    rows per int32 row in lanes [0, H), their words (route kernel) in [H, H + 128),
-    copied to the SMEM wd. Step 0 runs the plan (_plan_kernel) on the words into SMEM:
-    meta (counts, offsets, then at META: layer, rows to receive, device, LIVE, LIST)
-    and key (picks sorted by local expert, low bits the flat pick index).
+    li, d: [1] layer, device. fused: xp, pp are this device's tokens and router logits
+    as route_inputs lays them out; step 0 routes them (_route_kernel) into loc, sends
+    every device its words (gathered in wv, then the SMEM wd) and then its fp8 tokens
+    (gathered in xb), plans on the words and starts the first expert weights before
+    the tokens arrive. Else x_hbm holds the all-gathered route payloads (fp8 tokens in
+    lanes [0, H), words in [H, H + 128)). The plan (_plan_kernel) fills the SMEM meta
+    (counts, offsets, then at META: layer, rows to receive, device, LIVE, LIST) and key
+    (picks sorted by local expert, low bits the flat pick index).
 
     A token's f32 partial sum (RW rows of acc_ref) goes to its owner's recv_ref slot of
     this device once its last local pick is added; the last step sums the owner's slots
     in device order."""
+    it = iter(refs)
+    xp_ref, pp_ref = (next(it), next(it)) if fused else (None, None)
+    x_hbm = None if fused else next(it)
+    w13_hbm, w13s_hbm, w2_hbm, w2s_hbm, m_ref, y_ref, sg_hbm, o_ref = (
+        next(it) for _ in range(8)
+    )
+    (acc_ref, recv_ref, xb, x32, w13_v, w13s_v, w2_v, w2s_v, sems, psems, nsend) = (
+        next(it) for _ in range(11)
+    )
+    (xt_scr, y_scr, wd, sg_v, wv, key_v, meta_v, key_s, meta_s, plan_sems) = (
+        next(it) for _ in range(10)
+    )
+    loc, s_scr, gsems = (next(it) for _ in range(3)) if fused else (None,) * 3
     j = pl.program_id(0)
     layer = li_ref[0]
     me = d_ref[0]
@@ -147,64 +137,165 @@ def _expert_kernel(
             device_id_type=pl.DeviceIdType.MESH,
         )
 
-    @pl.when(j == 0)
-    def _():
-        xc = pltpu.make_async_copy(x_hbm.at[:, pl.ds(0, C.H)], xb, sems.at[4, 0])
-        xc.start()
-        wc = pltpu.make_async_copy(x_hbm.at[:, pl.ds(C.H, 128)], wd, sems.at[4, 1])
-        wc.start()
-        pltpu.make_async_copy(sg_hbm.at[layer], sg_v, sems.at[4, 2]).start()
-        vc = pltpu.make_async_copy(x_hbm.at[:, pl.ds(C.H, 128)], wv, plan_sems.at[0])
-        vc.start()
-        vc.wait()
-        _plan_kernel(li_ref, d_ref, wv, key_v, meta_v, k=topk, e_loc=e_loc, tl=tl)
-        to_smem = [
-            pltpu.make_async_copy(key_v, key_s, plan_sems.at[1]),
-            pltpu.make_async_copy(meta_v, meta_s, plan_sems.at[2]),
-        ]
-        for c in to_smem:
-            c.start()
-        for c in to_smem:
-            c.wait()
-        live = meta_ref(LIVE)
-        for i in range(min(NSLOT - 1, e_loc)):
+    if fused:
+        rl = tl // PACK  # payload rows per device
 
-            @pl.when(i < live)
-            def _(i: int = i) -> None:
-                for c in copies(i):
-                    c.start()
-
-        nsend[0] = 0
-
-        def zero(r, c):
-            acc_ref[pl.ds(r * 64, 64)] = jnp.zeros((64, 128), F32)
-            return c
-
-        jax.lax.fori_loop(0, acc_ref.shape[0] // 64, zero, 0)
-
-        def zero_recv(r, c):
-            recv_ref[pl.ds(r * 64, 64)] = jnp.zeros((64, 128), F32)
-            return c
-
-        jax.lax.fori_loop(0, recv_ref.shape[0] // 64, zero_recv, 0)
-        barrier = pltpu.get_barrier_semaphore()  # peers push only into zeroed slots
-        for i in range(nd):
-            pl.semaphore_signal(
-                barrier,
-                inc=1,
-                device_id=(jnp.int32(i),),
+        def gather(src: Any, dst: Any, k: int, d: int) -> Any:
+            return pltpu.make_async_remote_copy(
+                src,
+                dst.at[pl.ds(me * rl, rl)],
+                gsems.at[k, 0],
+                gsems.at[k, 1],
+                device_id=(jnp.int32(d),),
                 device_id_type=pl.DeviceIdType.MESH,
             )
-        pl.semaphore_wait(barrier, nd)
-        xc.wait()
-        wc.wait()
 
-        def widen(r, c):
-            xq = pltpu.bitcast(xb[pl.ds(r * 8, 8)], FP8)
-            x32[pl.ds(r * 32, 32)] = xq.astype(F32)
-            return c
+        @pl.when(j == 0)
+        def _():
+            pltpu.make_async_copy(sg_hbm.at[layer], sg_v, sems.at[4, 2]).start()
+            _route_kernel(xp_ref, pp_ref, loc, s_scr, k=topk, n_tok=n_tok)
+            nsend[0] = 0
 
-        jax.lax.fori_loop(0, xb.shape[0] // 8, widen, 0)
+            def zero(r, c):
+                acc_ref[pl.ds(r * 64, 64)] = jnp.zeros((64, 128), F32)
+                return c
+
+            jax.lax.fori_loop(0, acc_ref.shape[0] // 64, zero, 0)
+
+            def zero_recv(r, c):
+                recv_ref[pl.ds(r * 64, 64)] = jnp.zeros((64, 128), F32)
+                return c
+
+            jax.lax.fori_loop(0, recv_ref.shape[0] // 64, zero_recv, 0)
+            # peers write into this kernel's buffers (gathers, zeroed partial-sum slots)
+            barrier = pltpu.get_barrier_semaphore()
+            for i in range(nd):
+                pl.semaphore_signal(
+                    barrier,
+                    inc=1,
+                    device_id=(jnp.int32(i),),
+                    device_id_type=pl.DeviceIdType.MESH,
+                )
+            pl.semaphore_wait(barrier, nd)
+            # all-gather in two waves: words (the plan needs them), then the tokens
+            parts = ((loc.at[:, pl.ds(C.H, 128)], wv), (loc.at[:, pl.ds(0, C.H)], xb))
+            own = [
+                pltpu.make_async_copy(
+                    src, dst.at[pl.ds(me * rl, rl)], gsems.at[2 + k, 0]
+                )
+                for k, (src, dst) in enumerate(parts)
+            ]
+            for k, (src, dst) in enumerate(parts):
+                own[k].start()
+                for d in range(nd):
+
+                    @pl.when(me != d)
+                    def _(
+                        src: Any = src, dst: Any = dst, k: int = k, d: int = d
+                    ) -> None:
+                        gather(src, dst, k, d).start()
+
+            def gathered(k: int) -> None:
+                own[k].wait()
+                src, dst = parts[k]
+                for _ in range(nd - 1):
+                    gather(src, dst, k, 0).wait_recv()
+
+            gathered(0)
+            wc = pltpu.make_async_copy(wv, wd, plan_sems.at[0])
+            wc.start()
+            _plan_kernel(li_ref, d_ref, wv, key_v, meta_v, k=topk, e_loc=e_loc, tl=tl)
+            to_smem = [
+                pltpu.make_async_copy(key_v, key_s, plan_sems.at[1]),
+                pltpu.make_async_copy(meta_v, meta_s, plan_sems.at[2]),
+            ]
+            for c in to_smem:
+                c.start()
+            for c in to_smem:
+                c.wait()
+            live = meta_ref(LIVE)
+            for i in range(min(NSLOT - 1, e_loc)):
+
+                @pl.when(i < live)
+                def _(i: int = i) -> None:
+                    for c in copies(i):
+                        c.start()
+
+            gathered(1)
+            wc.wait()
+            for k, (src, dst) in enumerate(parts):
+                for _ in range(nd - 1):
+                    gather(src, dst, k, 0).wait_send()
+
+            def widen(r, c):
+                xq = pltpu.bitcast(xb[pl.ds(r * 8, 8)], FP8)
+                x32[pl.ds(r * 32, 32)] = xq.astype(F32)
+                return c
+
+            jax.lax.fori_loop(0, xb.shape[0] // 8, widen, 0)
+
+    else:
+
+        @pl.when(j == 0)
+        def _():
+            xc = pltpu.make_async_copy(x_hbm.at[:, pl.ds(0, C.H)], xb, sems.at[4, 0])
+            xc.start()
+            wc = pltpu.make_async_copy(x_hbm.at[:, pl.ds(C.H, 128)], wd, sems.at[4, 1])
+            wc.start()
+            pltpu.make_async_copy(sg_hbm.at[layer], sg_v, sems.at[4, 2]).start()
+            vc = pltpu.make_async_copy(
+                x_hbm.at[:, pl.ds(C.H, 128)], wv, plan_sems.at[0]
+            )
+            vc.start()
+            vc.wait()
+            _plan_kernel(li_ref, d_ref, wv, key_v, meta_v, k=topk, e_loc=e_loc, tl=tl)
+            to_smem = [
+                pltpu.make_async_copy(key_v, key_s, plan_sems.at[1]),
+                pltpu.make_async_copy(meta_v, meta_s, plan_sems.at[2]),
+            ]
+            for c in to_smem:
+                c.start()
+            for c in to_smem:
+                c.wait()
+            live = meta_ref(LIVE)
+            for i in range(min(NSLOT - 1, e_loc)):
+
+                @pl.when(i < live)
+                def _(i: int = i) -> None:
+                    for c in copies(i):
+                        c.start()
+
+            nsend[0] = 0
+
+            def zero(r, c):
+                acc_ref[pl.ds(r * 64, 64)] = jnp.zeros((64, 128), F32)
+                return c
+
+            jax.lax.fori_loop(0, acc_ref.shape[0] // 64, zero, 0)
+
+            def zero_recv(r, c):
+                recv_ref[pl.ds(r * 64, 64)] = jnp.zeros((64, 128), F32)
+                return c
+
+            jax.lax.fori_loop(0, recv_ref.shape[0] // 64, zero_recv, 0)
+            barrier = pltpu.get_barrier_semaphore()  # peers push only into zeroed slots
+            for i in range(nd):
+                pl.semaphore_signal(
+                    barrier,
+                    inc=1,
+                    device_id=(jnp.int32(i),),
+                    device_id_type=pl.DeviceIdType.MESH,
+                )
+            pl.semaphore_wait(barrier, nd)
+            xc.wait()
+            wc.wait()
+
+            def widen(r, c):
+                xq = pltpu.bitcast(xb[pl.ds(r * 8, 8)], FP8)
+                x32[pl.ds(r * 32, 32)] = xq.astype(F32)
+                return c
+
+            jax.lax.fori_loop(0, xb.shape[0] // 8, widen, 0)
 
     live = meta_ref(LIVE)
 
@@ -310,7 +401,7 @@ def _expert_kernel(
 
 
 def expert_pass(
-    x: jax.Array,
+    route: tuple[jax.Array, ...],
     li: int | jax.Array,
     dev: jax.Array,
     w: dict[str, jax.Array],
@@ -322,12 +413,15 @@ def expert_pass(
 ) -> jax.Array:
     """MoE output of this device's tokens m_in bf16 [Tl, H]: every device's experts
     weighted and summed (f32), plus the shared expert's y f32 [Tl, H] gated by
-    sigmoid(m_in . sgate). x int32 [T / PACK, H + 128] the gathered route payloads;
-    li: the layer; dev int32 []: this device's index; w: layer-stacked moe weights
-    (scales [L, slots, N], sgate [L, 1, H])."""
-    t = x.shape[0] * PACK
-    if x.shape[1] != C.H + 128 or t % (8 * nd):
-        raise ValueError(f"payload {x.shape} does not match {t} tokens on {nd} devices")
+    sigmoid(m_in . sgate). route: (xp, pp), route_inputs of m_in and its router
+    logits (fused: the kernel routes and gathers), or (x,), the all-gathered
+    route_payload int32 [T / PACK, H + 128]; li: the layer; dev int32 []: this
+    device's index; w: layer-stacked moe weights (scales [L, slots, N], sgate [L, 1,
+    H])."""
+    fused = len(route) == 2
+    t = route[0].shape[0] * (nd if fused else PACK)
+    if t % (8 * nd) or (fused and route[1].shape[0] != route[0].shape[0]):
+        raise ValueError(f"route operands {[a.shape for a in route]} on {nd} devices")
     if t * topk > LAST:
         raise ValueError(f"{t} tokens x {topk} picks do not fit {PICK_BITS} key bits")
     anyb = pl.BlockSpec(memory_space=pl.ANY)
@@ -338,24 +432,37 @@ def expert_pass(
     def scale_ring(a: jax.Array) -> pltpu.VMEM:
         return pltpu.VMEM((NSLOT, 1) + a.shape[2:], a.dtype)
 
-    prow = x.shape[0]
+    prow = t // PACK
     if prow * topk * PACK > LAST or 3 * PACK * topk > 128 or 2 * e_loc > META:
         raise ValueError(f"{prow} payload rows x top-{topk} do not fit the expert plan")
     if LIST + e_loc > 2 * META or (t // nd) % 8:
         raise ValueError(f"{e_loc} local experts / {t // nd} rows do not fit the plan")
     _, fold = _fold3_rows(prow)
-    rows = pl.BlockSpec(m_in.shape, lambda e, *_: (0, 0))
+
+    def full(a: jax.Array) -> pl.BlockSpec:
+        return pl.BlockSpec(a.shape, lambda e, *_: (0, 0))
+
+    rows = full(m_in)
     if m_in.shape[0] > t // nd or y.shape != m_in.shape:
         raise ValueError(f"expert_pass: rows {m_in.shape} / {y.shape} for {t // nd}")
 
     return pl.pallas_call(
         functools.partial(
-            _expert_kernel, e_loc=e_loc, topk=topk, tm=TM, nd=nd, tl=t // nd
+            _expert_kernel,
+            e_loc=e_loc,
+            topk=topk,
+            tm=TM,
+            nd=nd,
+            tl=t // nd,
+            n_tok=m_in.shape[0],
+            fused=fused,
         ),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=2,
             grid=(e_loc,),
-            in_specs=[anyb] * 5 + [rows, rows, anyb],
+            in_specs=([full(a) for a in route] if fused else [anyb])
+            + [anyb] * 4
+            + [rows, rows, anyb],
             out_specs=rows,
             scratch_shapes=[
                 pltpu.VMEM((t * RW, 128), F32),
@@ -379,7 +486,16 @@ def expert_pass(
                 pltpu.SMEM((fold, 128), jnp.int32),
                 pltpu.SMEM((1, 2 * META), jnp.int32),
                 pltpu.SemaphoreType.DMA((3,)),
-            ],
+            ]
+            + (
+                [
+                    pltpu.VMEM((t // nd // PACK, C.H + 128), jnp.int32),
+                    pltpu.VMEM((t // nd, 128), F32),
+                    pltpu.SemaphoreType.DMA((4, 2)),
+                ]
+                if fused
+                else []
+            ),
         ),
         out_shape=jax.ShapeDtypeStruct(m_in.shape, BF16),
         compiler_params=pltpu.CompilerParams(
@@ -392,7 +508,7 @@ def expert_pass(
     )(
         jnp.asarray(li, jnp.int32).reshape(1),  # [1] operands: no stack op
         dev.reshape(1),
-        x,
+        *route,
         w["w13"],
         w["w13_s"],
         w["w2"],
@@ -464,6 +580,21 @@ def route_payload(x: jax.Array, p: jax.Array, k: int) -> jax.Array:
         scratch_shapes=[pltpu.VMEM((t, 128), F32)],
         name="moe_decode_route",
     )(x, p)
+
+
+def route_inputs(x: jax.Array, p: jax.Array, k: int) -> tuple[jax.Array, jax.Array]:
+    """_route_kernel's operands for bf16 tokens x [n, H] and f32 router logits p [n,
+    E] (rows all -inf: padding tokens, no picks): both padded to TOK_PAD rows, p's
+    token PACK * i + q in row q * rows + i."""
+    n, h = x.shape
+    if x.dtype != BF16 or p.dtype != F32:
+        raise ValueError(f"route_inputs takes bf16 x, f32 p; got {x.dtype}, {p.dtype}")
+    if 2 * PACK * k + PACK > 128:
+        raise ValueError(f"top-{k} does not fit the payload layout")
+    t = padded_tokens(n)
+    x = jnp.pad(x, ((0, t - n), (0, 0)))
+    p = jnp.pad(p, ((0, t - n), (0, 0)))
+    return x, p.reshape(t // PACK, PACK, -1).swapaxes(0, 1).reshape(t, -1)
 
 
 def padded_tokens(n: int) -> int:
@@ -600,8 +731,11 @@ def moe_decode(
     # router and shared gate-up in one weight stream (an N=1 sgate does not lower there)
     r, sgu = stream_mm(m_in, (w["router"], w["sw13"]), li, F32)
     r = r.astype(BF16).astype(F32)
-    pay = route_payload(m_in, jnp.where(live[:, None], r, -jnp.inf), C.TOPK)
-    pay = jax.lax.all_gather(pay, AX, tiled=True)
+    r = jnp.where(live[:, None], r, -jnp.inf)
+    if padded_tokens(m_in.shape[0]) <= FUSE_MAX_ROWS:
+        route = route_inputs(m_in, r, C.TOPK)
+    else:  # many rows: the SparseCore all-gather beats in-kernel remote DMA
+        route = (jax.lax.all_gather(route_payload(m_in, r, C.TOPK), AX, tiled=True),)
     sh = bf16(jax.nn.silu(sgu[:, : C.SHARED_FF]) * sgu[:, C.SHARED_FF :])
     (y,) = stream_mm(sh, (w["sw2"],), li, F32)
-    return expert_pass(pay, li, dev, w, e_loc, nd, C.TOPK, m_in, y)
+    return expert_pass(route, li, dev, w, e_loc, nd, C.TOPK, m_in, y)
