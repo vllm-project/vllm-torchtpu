@@ -66,8 +66,6 @@ from vllm_torchtpu.models.minimax_m3.kernels import page_table as page_table_lib
 _NEG_INF = float("-inf")
 # The fewest tokens for which `local_candidates` picks a width per row block.
 _MIN_CANDIDATE_TOKENS = 1024
-# Tiles of TPU_MINIMAX_M3_MSA_PREFILL_PAIRS's union-inflation threshold.
-_PAIRS_TILE = 16
 
 # Up to this many tokens (`msa_attention.SMALL_BATCH_TOKENS` is the non-DCP
 # limit; every decode bucket) an 8-token verify group fills an attention tile
@@ -1211,7 +1209,7 @@ def _attend_selected(
         num_heads=num_heads,
         prefill=num_tokens >= _MIN_CANDIDATE_TOKENS,
     )
-    threshold = envs.TPU_MINIMAX_M3_MSA_PREFILL_PAIRS
+    threshold = msa_prefill_pairs.threshold()
     if scale_cache is None or num_tokens < _MIN_CANDIDATE_TOKENS or not threshold:
         return tiles(q, kv_cache, keys, scale_cache, args)
     msa_attention_lse._proof(
@@ -1229,7 +1227,9 @@ def _attend_selected(
     # Page-major attention costs per selected pair, the tiles per page of
     # each tile's union: steps whose tokens share most pages keep the tiles.
     return jax.lax.cond(
-        msa_attention_lse.union_inflation(keys, _PAIRS_TILE, threshold),
+        msa_attention_lse.union_inflation(
+            keys, msa_prefill_pairs.PAIR_BLOCK, threshold
+        ),
         lambda ops: pairs(*ops),
         lambda ops: tiles(*ops),
         (q, kv_cache, keys, scale_cache, args),

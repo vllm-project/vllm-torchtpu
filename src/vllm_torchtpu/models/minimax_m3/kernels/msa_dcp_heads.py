@@ -1011,9 +1011,7 @@ def pairs_or_tiles(
     results) of token-major ``q``, or the page-major kernel when the
     selections' 16-token tiles hold more than TPU_MINIMAX_M3_MSA_PREFILL_PAIRS
     times the pages their tokens select (as `msa_dcp._attend_selected`)."""
-    from vllm_torchtpu import envs
-
-    threshold = envs.TPU_MINIMAX_M3_MSA_PREFILL_PAIRS
+    threshold = msa_prefill_pairs.threshold()
     msa_attention_lse._proof(
         "TPU_MINIMAX_M3_MSA_PREFILL_PAIRS",
         "head-parallel MSA prefill attention page-major in calls whose 16-token "
@@ -1026,7 +1024,9 @@ def pairs_or_tiles(
         )
 
     return jax.lax.cond(
-        msa_attention_lse.union_inflation(keys[:, None], 16, threshold),
+        msa_attention_lse.union_inflation(
+            keys[:, None], msa_prefill_pairs.PAIR_BLOCK, threshold
+        ),
         pairs,
         lambda ops: attend(*ops),
         (q, kv, keys, local, limit, page_table),
@@ -1197,9 +1197,7 @@ def _head_parallel_attend(
             interpret=interpret,
         )
         block_q = attend.keywords["block_q"]
-        from vllm_torchtpu import envs
-
-        if envs.TPU_MINIMAX_M3_MSA_PREFILL_PAIRS:
+        if msa_prefill_pairs.threshold():
             attend = functools.partial(
                 pairs_or_tiles,
                 attend,
