@@ -66,8 +66,12 @@ class TokenPaddingState:
         """Write this rank's token padding mask."""
         host = torch.zeros(self.local_padding_mask.shape[0], dtype=torch.bool)
         host[local_valid_tokens:local_padded_tokens] = True
-        # Synchronous copy since the host tensor is temporary.
-        self.local_padding_mask.copy_(host)
+        # Non-blocking: since torch_tpu 0.3.0 a blocking host-to-device copy
+        # waits for the forward still in flight, stalling every decode step,
+        # while a non-blocking one keeps its source alive until the transfer
+        # completes, so a temporary is safe. Writing on the device instead
+        # (zero_, a slice fill) would compile a program per padding length.
+        self.local_padding_mask.copy_(host, non_blocking=True)
 
     def get_local_padding_mask(self, num_tokens: int) -> torch.Tensor:
         return self.local_padding_mask[:num_tokens]
