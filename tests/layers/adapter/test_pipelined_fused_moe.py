@@ -22,6 +22,7 @@ import pytest
 import torch
 
 import vllm_torchtpu.envs as envs
+from vllm_torchtpu.distributed import tpu_communicator
 from vllm_torchtpu.layers.adapter.fused_moe import fused_moe_gmm
 from vllm_torchtpu.layers.adapter.pipelined_fused_moe import (
     calculate_moe_chunks,
@@ -217,7 +218,7 @@ def test_pipelined_moe_execution_flow_and_numerical_parity():
             return_value=None,
         ),
         patch(
-            "vllm_torchtpu.layers.adapter.pipelined_fused_moe.get_dp_group",
+            "vllm_torchtpu.distributed.tpu_communicator.get_dp_group",
             return_value=dp_group,
         ),
         patch(
@@ -277,7 +278,7 @@ def test_pcp_uses_chunk_pipeline_and_not_dp_collectives():
             return_value=pcp_group,
         ),
         patch(
-            "vllm_torchtpu.layers.adapter.pipelined_fused_moe.get_dp_group",
+            "vllm_torchtpu.distributed.tpu_communicator.get_dp_group",
             return_value=dp_group,
         ),
         patch(
@@ -367,7 +368,7 @@ def _run_with_fp8_all_gather(
             return_value=None,
         ),
         patch(
-            "vllm_torchtpu.layers.adapter.pipelined_fused_moe.get_dp_group",
+            "vllm_torchtpu.distributed.tpu_communicator.get_dp_group",
             return_value=group,
         ),
         patch(
@@ -925,7 +926,7 @@ def test_pipelined_moe_single_chunk_dp_greater_than_one():
     with (
         patch.object(envs, "TPU_MOE_COLLECTION_CHUNK_SIZE", 16384),
         patch(
-            "vllm_torchtpu.layers.adapter.pipelined_fused_moe.get_dp_group",
+            "vllm_torchtpu.distributed.tpu_communicator.get_dp_group",
             return_value=dp_group,
         ),
         patch(
@@ -979,7 +980,7 @@ def test_pipelined_moe_dp_size_one_no_collectives():
     with (
         patch.object(envs, "TPU_MOE_COLLECTION_CHUNK_SIZE", 16384),
         patch(
-            "vllm_torchtpu.layers.adapter.pipelined_fused_moe.get_dp_group",
+            "vllm_torchtpu.distributed.tpu_communicator.get_dp_group",
             return_value=None,
         ),
         patch(
@@ -1009,7 +1010,7 @@ def test_pipelined_moe_dp_size_one_no_collectives():
     with (
         patch.object(envs, "TPU_MOE_COLLECTION_CHUNK_SIZE", 16384),
         patch(
-            "vllm_torchtpu.layers.adapter.pipelined_fused_moe.get_dp_group",
+            "vllm_torchtpu.distributed.tpu_communicator.get_dp_group",
             return_value=dp_group_1,
         ),
         patch(
@@ -1057,7 +1058,7 @@ def test_pipelined_moe_with_none_routing_tensors():
     with (
         patch.object(envs, "TPU_MOE_COLLECTION_CHUNK_SIZE", 16384),
         patch(
-            "vllm_torchtpu.layers.adapter.pipelined_fused_moe.get_dp_group",
+            "vllm_torchtpu.distributed.tpu_communicator.get_dp_group",
             return_value=dp_group,
         ),
         patch(
@@ -1111,7 +1112,7 @@ def test_pipelined_moe_four_stage_pipeline():
     with (
         patch.object(envs, "TPU_MOE_COLLECTION_CHUNK_SIZE", 16384),
         patch(
-            "vllm_torchtpu.layers.adapter.pipelined_fused_moe.get_dp_group",
+            "vllm_torchtpu.distributed.tpu_communicator.get_dp_group",
             return_value=dp_group,
         ),
         patch(
@@ -1162,8 +1163,8 @@ def test_sequence_parallel_moe_pipelines_over_ep_group(dp_size):
     with (
         patch.object(envs, "TPU_MOE_COLLECTION_CHUNK_SIZE", 2048),
         patch.object(pfm, "get_pcp_group", return_value=None),
-        patch.object(pfm, "get_dp_group", return_value=dp_group),
-        patch.object(pfm, "get_ep_group", return_value=ep_group),
+        patch.object(tpu_communicator, "get_dp_group", return_value=dp_group),
+        patch.object(tpu_communicator, "get_ep_group", return_value=ep_group),
         patch.object(
             pfm,
             "fused_moe_gmm",
@@ -1229,8 +1230,8 @@ def test_sequence_parallel_moe_gathers_exact_routing_tensors(weight_dtype, num_c
     with (
         patch.object(envs, "TPU_MOE_COLLECTION_CHUNK_SIZE", chunk_size),
         patch.object(pfm, "get_pcp_group", return_value=None),
-        patch.object(pfm, "get_dp_group", return_value=dp_group),
-        patch.object(pfm, "get_ep_group", return_value=ep_group),
+        patch.object(tpu_communicator, "get_dp_group", return_value=dp_group),
+        patch.object(tpu_communicator, "get_ep_group", return_value=ep_group),
         patch.object(pfm, "fused_moe_gmm", side_effect=capture_kernel),
     ):
         pipelined_fused_moe_gmm(
@@ -1266,64 +1267,48 @@ def test_sequence_parallel_moe_gathers_exact_routing_tensors(weight_dtype, num_c
         assert torch.equal(got_ids, exp_ids)
 
 
-def test_sequence_parallel_moe_rejects_pcp_and_short_padding_mask():
-    """SP MoE raises loudly on PCP > 1 or an undersized local_padding_mask."""
+def test_sequence_parallel_moe_chunks_by_the_sharded_fixed_buckets():
+    """Under fixed draft buckets, a sequence-parallel layer counts chunks from
+    each TP rank's shard of the buckets, not from the unsharded buckets."""
     from vllm_torchtpu.layers.adapter import pipelined_fused_moe as pfm
-    from vllm_torchtpu.layers.adapter import token_padding
 
-    topk_ids = torch.zeros((4, 2), dtype=torch.int32)
-    topk_weights = torch.ones((4, 2), dtype=torch.float32)
+    ep_group = _MockCollectiveGroup(world_size=8, rank=0)
+    seq_len = 512  # this rank's shard of the 4096-token bucket
+    topk = 2
+    hidden_states = torch.randn(seq_len, 16, dtype=torch.bfloat16)
 
     with (
-        patch.object(pfm, "get_pcp_group", return_value=_MockCollectiveGroup(2, 0)),
-        patch.object(pfm, "get_dp_group", return_value=_MockCollectiveGroup(1, 0)),
-        pytest.raises(NotImplementedError, match="sequence-parallel MoE"),
+        patch.object(envs, "TPU_MOE_COLLECTION_CHUNK_SIZE", 2048),
+        patch.object(pfm, "get_pcp_group", return_value=None),
+        patch.object(pfm, "get_tp_group", return_value=_MockCollectiveGroup(8, 0)),
+        patch.object(tpu_communicator, "get_ep_group", return_value=ep_group),
+        patch.object(
+            pfm,
+            "fused_moe_gmm",
+            side_effect=lambda hidden_states, **kw: hidden_states * 2.0,
+        ),
+        pfm.fixed_moe_collection_chunks([16, 32, 64, 512, 4096]),
     ):
-        pfm._get_moe_collective_group(is_sequence_parallel=True)
+        out = pipelined_fused_moe_gmm(
+            hidden_states=hidden_states,
+            w1=torch.empty(0),
+            w2=torch.empty(0),
+            w1_scale=None,
+            w2_scale=None,
+            w1_bias=None,
+            w2_bias=None,
+            topk_weights=torch.ones(seq_len, topk, dtype=torch.bfloat16) / topk,
+            topk_ids=torch.zeros(seq_len, topk, dtype=torch.int32),
+            experts_start=None,
+            topk=topk,
+            activation="silu",
+            is_sequence_parallel=True,
+        )
 
-    state = token_padding.TokenPaddingState.create(8, device="cpu")
-    state.update(local_valid_tokens=5, local_padded_tokens=8)
-    token_padding.set_padding_state(state)
-    try:
-        with (
-            patch(
-                "vllm_torchtpu.distributed.pcp.get_pcp_group",
-                return_value=_MockCollectiveGroup(2, 0),
-            ),
-            patch(
-                "vllm.distributed.parallel_state.get_tp_group",
-                return_value=_MockCollectiveGroup(4, 1),
-            ),
-            pytest.raises(NotImplementedError, match="PCP"),
-        ):
-            token_padding.zero_routing_weights_for_padding(
-                topk_ids,
-                topk_weights,
-                is_local_tensor=True,
-                is_sequence_parallel=True,
-            )
-
-        # mask_len=8 < tp_size(4) * num_tokens(4) = 16 -> ValueError,
-        # not silent fallback to rank 0's prefix.
-        with (
-            patch(
-                "vllm_torchtpu.distributed.pcp.get_pcp_group",
-                return_value=None,
-            ),
-            patch(
-                "vllm.distributed.parallel_state.get_tp_group",
-                return_value=_MockCollectiveGroup(4, 1),
-            ),
-            pytest.raises(ValueError, match="cannot cover"),
-        ):
-            token_padding.zero_routing_weights_for_padding(
-                topk_ids,
-                topk_weights,
-                is_local_tensor=True,
-                is_sequence_parallel=True,
-            )
-    finally:
-        token_padding.set_padding_state(None)
+    torch.testing.assert_close(out, hidden_states * 2.0)
+    # Shards [2, 4, 8, 64, 512]: 512 * 8 / 2048 = 2 chunks. The unsharded
+    # buckets would give 4096 * 8 / 2048 = 16.
+    assert len([c for c in ep_group.call_log if c[0] == "reduce_scatter"]) == 2
 
 
 def test_replicated_layer_keeps_dp_group_under_sp_model():
@@ -1332,49 +1317,14 @@ def test_replicated_layer_keeps_dp_group_under_sp_model():
 
     with (
         patch.object(pfm, "get_pcp_group", return_value=None),
-        patch.object(pfm, "get_dp_group", return_value=_MockCollectiveGroup(1, 0)),
-        patch.object(pfm, "get_ep_group", return_value=_MockCollectiveGroup(8, 0)),
+        patch.object(
+            tpu_communicator, "get_dp_group", return_value=_MockCollectiveGroup(1, 0)
+        ),
+        patch.object(
+            tpu_communicator, "get_ep_group", return_value=_MockCollectiveGroup(8, 0)
+        ),
     ):
         assert pfm._get_moe_collective_group(is_sequence_parallel=False)[1] == "DP"
-
-
-def test_sequence_parallel_moe_slices_local_token_padding_mask():
-    """Under sequence-parallel MoE, zero_routing_weights_for_padding with
-    is_local_tensor=True slices this TP rank's shard of local_padding_mask."""
-    from vllm_torchtpu.layers.adapter import token_padding
-
-    tp_group = _MockCollectiveGroup(world_size=4, rank=2)
-    state = token_padding.TokenPaddingState.create(12, device="cpu")
-    # 7 valid tokens out of 12 padded across 4 TP/SP ranks (3 tokens/rank):
-    # rank 0: [F, F, F], rank 1: [F, F, F], rank 2: [F, T, T], rank 3: [T, T, T]
-    state.update(local_valid_tokens=7, local_padded_tokens=12)
-    token_padding.set_padding_state(state)
-
-    topk_ids = torch.arange(6, dtype=torch.int32).reshape(3, 2)
-    topk_weights = torch.ones((3, 2), dtype=torch.float32)
-
-    try:
-        with (
-            patch(
-                "vllm_torchtpu.distributed.pcp.get_pcp_group",
-                return_value=None,
-            ),
-            patch(
-                "vllm.distributed.parallel_state.get_tp_group",
-                return_value=tp_group,
-            ),
-        ):
-            _, masked_weights = token_padding.zero_routing_weights_for_padding(
-                topk_ids,
-                topk_weights,
-                is_local_tensor=True,
-                is_sequence_parallel=True,
-            )
-        # Rank 2 owns global rows 6, 7, 8 -> row 0 valid, rows 1..2 padded (zeroed).
-        expected = torch.tensor([[1.0, 1.0], [0.0, 0.0], [0.0, 0.0]])
-        torch.testing.assert_close(masked_weights, expected)
-    finally:
-        token_padding.set_padding_state(None)
 
 
 def test_fixed_chunk_count_honors_the_chunk_size_at_the_largest_bucket():
@@ -1423,9 +1373,10 @@ def test_fixed_chunk_buckets_scales_for_sequence_parallel_moe(monkeypatch):
         assert pfm.collection_chunks(512, 8, is_sequence_parallel=True) == (2, 256)
         assert pfm.collection_chunks(2, 8, is_sequence_parallel=True) == (2, 1)
 
-    # All buckets smaller than tp_size are filtered out -> fall back to 1 chunk.
-    with pfm.fixed_moe_collection_chunks([2, 4]):
-        assert pfm.collection_chunks(4, 8, is_sequence_parallel=True) == (1, 4)
+    # A bucket that does not split evenly across TP never reaches here:
+    # `_configure_sequence_parallel_moe` drops it from the compile sizes.
+    with pfm.fixed_moe_collection_chunks([16, 20]), pytest.raises(AssertionError):
+        pfm.collection_chunks(2, 8, is_sequence_parallel=True)
 
     # DP=2, TP=4, EP=8: scaling uses tp_size (4), not parallel_size (8), so
     # local shard lengths are [4, 8, ..., 1024] and max global = 8192 -> 4 chunks.

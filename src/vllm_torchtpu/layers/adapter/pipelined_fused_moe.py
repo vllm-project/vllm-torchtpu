@@ -24,12 +24,13 @@ from collections.abc import Sequence
 from typing import cast
 
 import torch
-from vllm.distributed.parallel_state import get_dp_group, get_ep_group, get_tp_group
+from vllm.distributed.parallel_state import get_tp_group
 
 import vllm_torchtpu.envs as envs
 from vllm_torchtpu.distributed.collectives import quantized_all_gather
 from vllm_torchtpu.distributed.hier_reduce_scatter import moe_combine_reduce_scatter
 from vllm_torchtpu.distributed.pcp import get_pcp_group
+from vllm_torchtpu.distributed.tpu_communicator import moe_collective_group
 from vllm_torchtpu.layers.adapter.fused_moe import fused_moe_gmm
 from vllm_torchtpu.logger import init_logger
 
@@ -92,8 +93,10 @@ def collection_chunks(
             # under sequence-parallel MoE each TP rank owns B // tp_size rows.
             tp_group = get_tp_group()
             tp_size = int(tp_group.world_size) if tp_group is not None else 1
-            if tp_size > 1:
-                buckets = [b // tp_size for b in _fixed_chunk_buckets if b >= tp_size]
+            # `_configure_sequence_parallel_moe` keeps only the compile sizes
+            # that split evenly across TP.
+            assert all(b % tp_size == 0 for b in buckets), (buckets, tp_size)
+            buckets = [b // tp_size for b in buckets]
         num_chunks = fixed_chunk_count(
             buckets, parallel_size, envs.TPU_MOE_COLLECTION_CHUNK_SIZE
         )
@@ -155,30 +158,20 @@ def calculate_moe_chunks(
 def _get_moe_collective_group(is_sequence_parallel: bool = False):
     """Select the collective group whose expert shards the kernel combines."""
     pcp_group = get_pcp_group()
-    dp_group = get_dp_group()
     pcp_size = int(pcp_group.world_size) if pcp_group is not None else 1
-    dp_size = int(dp_group.world_size) if dp_group is not None else 1
-
-    if pcp_size > 1 and dp_size > 1:
-        raise NotImplementedError(
-            "MoE collective chunking does not yet support simultaneous "
-            f"PCP ({pcp_size}) and DP ({dp_size})."
-        )
-    if pcp_size > 1 and is_sequence_parallel:
-        raise NotImplementedError(
-            "MoE collective chunking does not yet support simultaneous "
-            f"PCP ({pcp_size}) and sequence-parallel MoE."
-        )
     if pcp_size > 1:
+        dp_group = moe_collective_group(is_sequence_parallel=False)
+        if dp_group is not None:
+            raise NotImplementedError(
+                "MoE collective chunking does not yet support simultaneous "
+                f"PCP ({pcp_size}) and DP ({int(dp_group.world_size)})."
+            )
+        # Sequence-parallel MoE with PCP is rejected at startup
+        # (`_configure_sequence_parallel_moe`).
         return pcp_group, "PCP"
-    if is_sequence_parallel:
-        # Sequence-parallel MoE shards each DP rank's tokens across TP, so
-        # naive dispatch/combine (TpuDeviceCommunicator._moe_group) all-gathers
-        # and reduce-scatters over the EP group (= DP * TP).
-        ep_group = get_ep_group()
-        if ep_group is not None and int(ep_group.world_size) > 1:
-            return ep_group, "EP"
-    return dp_group, "DP"
+    # The naive dispatch and combine (TpuDeviceCommunicator) use the same rule.
+    group = moe_collective_group(is_sequence_parallel)
+    return group, "EP" if is_sequence_parallel else "DP"
 
 
 @torch.compiler.assume_constant_result

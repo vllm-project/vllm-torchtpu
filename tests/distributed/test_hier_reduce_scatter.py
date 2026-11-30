@@ -380,7 +380,9 @@ def test_communicator_combine_routes_through_dispatcher(monkeypatch):
     )
     comm = object.__new__(tpu_communicator.TpuDeviceCommunicator)
     group = _Group()
-    comm._moe_group = lambda is_sequence_parallel: group
+    monkeypatch.setattr(
+        tpu_communicator, "moe_collective_group", lambda is_sequence_parallel: group
+    )
     x = torch.zeros(64, HIDDEN, dtype=torch.bfloat16)
     comm.combine(x)
     assert len(calls) == 1 and calls[0][0] is group and calls[0][1] is x
