@@ -1898,6 +1898,13 @@ def _patch_vllm_force_v1_runner_tpu() -> None:
     logger.info("Applied TPU patch: force V1 model runner semantics on TPU.")
 
 
+if envs.TPU_HOST_SKIP_GUARD_EVAL_AFTER_STEPS > 0:
+    # Before any torch.compile decorator in this package runs (see host_path).
+    from vllm_torchtpu.runner.host_path import install_skip_guard_recompile_fallback
+
+    install_skip_guard_recompile_fallback()
+
+
 if "proxy" in envs.JAX_PLATFORMS:
     logger.info("Running vLLM on TPU via Pathways proxy.")
     # Must run pathwaysutils.initialize() before any JAX operations

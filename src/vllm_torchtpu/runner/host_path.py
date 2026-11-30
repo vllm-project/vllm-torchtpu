@@ -22,6 +22,84 @@ import torch
 logger = logging.getLogger(__name__)
 
 
+_SKIP_GUARD_RECOMPILE_MSG = "Recompilation triggered with skip_guard_eval_unsafe"
+# Calls that cache-missed under the stance and were retried without it.
+recompile_fallbacks = 0
+
+
+def _missed_at_own_frame(exc: BaseException, wrapper_code) -> bool:
+    """True if the cache miss was raised entering the wrapped function's own frame.
+
+    Dynamo raises the stance error from the frame-evaluation hook before the
+    frame runs, so when the missing frame is the compiled function itself the
+    traceback ends in `compile_wrapper` and nothing has executed: the call can
+    be retried. A miss in a nested frame (a resume frame after a graph break)
+    ends deeper, after part of the function already ran, and is re-raised.
+    """
+    tb = exc.__traceback__
+    last = None
+    while tb is not None:
+        last = tb
+        tb = tb.tb_next
+    return last is not None and last.tb_frame.f_code is wrapper_code
+
+
+def install_skip_guard_recompile_fallback() -> None:
+    """Retry a stance cache miss once without the stance instead of raising.
+
+    `skip_guard_eval_unsafe` makes any later recompile raise. A served run
+    that meets a shape after arming (j-b0c46c2a: `_substitute_placeholder_token`
+    at a token bucket not seen in the first 2000 steps) then dies. This wraps
+    every `torch.compile`d callable created after the call: when the wrapped
+    function's own frame cache-misses under the stance, it runs that one call
+    with the stance off (Dynamo compiles the new entry) and keeps the stance
+    for the rest. Must run before the decorated modules are imported.
+    """
+    import functools
+
+    from torch._dynamo import eval_frame
+
+    ctx_cls = eval_frame._TorchDynamoContext
+    if getattr(ctx_cls, "_tpu_skip_guard_fallback", False):
+        return
+    orig_call = ctx_cls.__call__
+
+    def __call__(self, fn):
+        wrapped = orig_call(self, fn)
+        if isinstance(wrapped, torch.nn.Module) or not callable(wrapped):
+            return wrapped
+        code = getattr(wrapped, "__code__", None)
+        if code is None:
+            return wrapped
+
+        @functools.wraps(wrapped)
+        def fallback(*args, **kwargs):
+            global recompile_fallbacks
+            try:
+                return wrapped(*args, **kwargs)
+            except RuntimeError as exc:
+                if _SKIP_GUARD_RECOMPILE_MSG not in str(exc) or not (
+                    _missed_at_own_frame(exc, code)
+                ):
+                    raise
+            with torch.compiler.set_stance("default", skip_guard_eval_unsafe=False):
+                result = wrapped(*args, **kwargs)
+            recompile_fallbacks += 1
+            logger.warning(
+                "TPU_HOST_SKIP_GUARD_EVAL_AFTER_STEPS: %s cache-missed under "
+                "skip_guard_eval_unsafe; compiled it with the stance off "
+                "(fallback #%d).",
+                getattr(fn, "__qualname__", fn),
+                recompile_fallbacks,
+            )
+            return result
+
+        return fallback
+
+    ctx_cls.__call__ = __call__
+    ctx_cls._tpu_skip_guard_fallback = True
+
+
 def _dynamo_graph_count() -> int:
     from torch._dynamo.utils import counters
 

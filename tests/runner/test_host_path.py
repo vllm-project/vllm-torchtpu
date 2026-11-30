@@ -278,6 +278,80 @@ def test_guard_skipper_keeps_compiled_outputs(restore_stance):
     assert owner.step(torch.randn(32, 5), torch.arange(32)).shape == (32,)
 
 
+@pytest.fixture
+def skip_guard_fallback(monkeypatch):
+    from torch._dynamo import eval_frame
+
+    ctx_cls = eval_frame._TorchDynamoContext
+    monkeypatch.setattr(ctx_cls, "__call__", ctx_cls.__call__)
+    monkeypatch.setattr(ctx_cls, "_tpu_skip_guard_fallback", False, raising=False)
+    monkeypatch.setattr(host_path, "recompile_fallbacks", 0)
+    host_path.install_skip_guard_recompile_fallback()
+    yield
+
+
+def test_skip_guard_fallback_compiles_cold_shape_and_stays_armed(
+    skip_guard_fallback, restore_stance
+):
+    """With the fallback, a cold specialization under the stance compiles once
+    with the stance off and returns the right value; the stance stays armed and
+    the new entry is then served under it."""
+    torch._dynamo.reset()
+
+    @torch.compile(backend="eager", fullgraph=True, dynamic=False)
+    def f(x):
+        return (x * 2.0).sum(-1)
+
+    for n in (4, 8):
+        f(torch.randn(n, 3))
+    torch.compiler.set_stance("default", skip_guard_eval_unsafe=True)
+    x = torch.randn(16, 3)
+    torch.testing.assert_close(f(x), (x * 2.0).sum(-1))
+    assert host_path.recompile_fallbacks == 1
+    assert eval_frame_stance_armed()
+    y = torch.randn(16, 3)
+    torch.testing.assert_close(f(y), (y * 2.0).sum(-1))
+    assert host_path.recompile_fallbacks == 1
+
+
+def test_skip_guard_fallback_reraises_other_errors(skip_guard_fallback, restore_stance):
+    torch._dynamo.reset()
+
+    @torch.compile(backend="eager", fullgraph=True, dynamic=False)
+    def g(x):
+        if x.shape[0] > 100:
+            raise RuntimeError("model error")
+        return x + 1
+
+    g(torch.zeros(4))
+    torch.compiler.set_stance("default", skip_guard_eval_unsafe=False)
+    with pytest.raises(Exception, match="model error"):
+        g(torch.zeros(200))
+    assert host_path.recompile_fallbacks == 0
+
+
+def test_skip_guard_fallback_reraises_nested_frame_miss(restore_stance):
+    """A miss raised below the wrapped function's own frame is not retried."""
+
+    def inner():
+        raise RuntimeError(host_path._SKIP_GUARD_RECOMPILE_MSG + " (nested)")
+
+    def wrapper():
+        inner()
+
+    try:
+        wrapper()
+    except RuntimeError as exc:
+        assert not host_path._missed_at_own_frame(exc, wrapper.__code__)
+        assert host_path._missed_at_own_frame(exc, inner.__code__)
+
+
+def eval_frame_stance_armed() -> bool:
+    from torch._dynamo import eval_frame
+
+    return eval_frame._is_skip_guard_eval_unsafe_stance()
+
+
 def test_runner_ticks_guard_skipper_only_when_pending():
     src = inspect.getsource(inspect.unwrap(TPUModelRunner.execute_model))
     assert "if self._guard_eval_skipper.pending:" in src
