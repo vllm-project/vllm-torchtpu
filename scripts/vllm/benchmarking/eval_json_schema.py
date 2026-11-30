@@ -100,6 +100,19 @@ def _reject_json_constant(token: str) -> Any:
     raise ValueError(f"Non-standard JSON constant {token!r}")
 
 
+# ECMA-262 class escapes as Python character-class members.
+_ECMA_WHITESPACE = (
+    "\\t\\n\\v\\f\\r \\u00a0\\u1680\\u2000-\\u200a"
+    "\\u2028\\u2029\\u202f\\u205f\\u3000\\ufeff"
+)
+_ECMA_CLASS_ESCAPES = {"d": "0-9", "w": "A-Za-z0-9_", "s": _ECMA_WHITESPACE}
+_ECMA_NEGATED_CLASS_ESCAPES = {
+    "D": _ECMA_CLASS_ESCAPES["d"],
+    "W": _ECMA_CLASS_ESCAPES["w"],
+    "S": _ECMA_CLASS_ESCAPES["s"],
+}
+
+
 def _translate_ecma_pattern(pattern: str) -> str:
     """Translate ECMA-262 regex constructs that differ from Python ``re``.
 
@@ -110,10 +123,16 @@ def _translate_ecma_pattern(pattern: str) -> str:
       newline never satisfies end-of-string.
     - Unescaped ``.`` outside character classes excludes every ECMA-262 line
       terminator (``\\n``, ``\\r``, U+2028, U+2029), not only ``\\n``.
-    - Unescaped ``\\d``/``\\w`` (inside and outside character classes) and
-      ``\\D``/``\\W`` (outside character classes) become their ECMA-262 ASCII
-      equivalents. ``\\D`` or ``\\W`` inside a character class raises
-      ``ValueError`` so an unsupported constraint is never silently weakened.
+    - Unescaped ``\\d``/``\\w``/``\\s`` (inside and outside character classes)
+      and ``\\D``/``\\W``/``\\S`` (outside character classes) become their
+      ECMA-262 sets: ASCII digits and word characters, and ECMA-262
+      WhiteSpace plus LineTerminator (Python's ``\\s`` also accepts
+      U+001C-U+001F and U+0085, and misses U+FEFF). ``\\D``, ``\\W`` or
+      ``\\S`` inside a character class raises ``ValueError`` so an
+      unsupported constraint is never silently weakened.
+    - Inside a character class, a ``-`` next to a class escape is a literal
+      in ECMA-262 (``[+-\\d]`` is ``+``, ``-`` or a digit), so it is escaped
+      instead of letting the expanded set form a range.
     """
     out: list[str] = []
     in_char_class = False
@@ -124,14 +143,23 @@ def _translate_ecma_pattern(pattern: str) -> str:
         ch = pattern[i]
         if ch == "\\" and i + 1 < n:
             nxt = pattern[i + 1]
-            if nxt == "d":
-                out.append("0-9" if in_char_class else "[0-9]")
-            elif nxt == "w":
-                out.append("A-Za-z0-9_" if in_char_class else "[A-Za-z0-9_]")
-            elif nxt in ("D", "W"):
+            if nxt in _ECMA_CLASS_ESCAPES:
+                members = _ECMA_CLASS_ESCAPES[nxt]
+                if not in_char_class:
+                    out.append(f"[{members}]")
+                else:
+                    # A "-" right before the escape would start a range.
+                    if out and out[-1] == "-" and i - 1 > char_class_start:
+                        out[-1] = r"\-"
+                    out.append(members)
+                    # So would a "-" right after it, unless it closes the class.
+                    if i + 3 < n and pattern[i + 2] == "-" and pattern[i + 3] != "]":
+                        out.append(r"\-")
+                        i += 1
+            elif nxt in _ECMA_NEGATED_CLASS_ESCAPES:
                 if in_char_class:
                     raise ValueError(f"Unsupported escape \\{nxt} inside [...]")
-                out.append("[^0-9]" if nxt == "D" else "[^A-Za-z0-9_]")
+                out.append(f"[^{_ECMA_NEGATED_CLASS_ESCAPES[nxt]}]")
             else:
                 out.append(pattern[i : i + 2])
             i += 2

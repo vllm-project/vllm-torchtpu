@@ -243,6 +243,11 @@ def test_validator_reports_the_first_violation(schema, value, error):
             id="negated_word_inside_char_class",
         ),
         pytest.param(
+            {"pattern": r"^[\S]+$"},
+            r"Unsupported escape \S inside [...]",
+            id="negated_whitespace_inside_char_class",
+        ),
+        pytest.param(
             {"pattern": 123},
             "pattern at # must be a string",
             id="non_string_pattern",
@@ -431,6 +436,25 @@ def test_validator_enforces_ecma_end_anchor_without_trailing_newline(
             ("é", "٣", "-!"),
             ("a", "0", "_"),
             id="non_word_outside_char_class_is_ascii",
+        ),
+        pytest.param(
+            r"^[\w\d\s]{1,16}$",
+            ("Remus Lupin", "a\tb", "x\ufeffy"),
+            ("Remus\x1c", "a\x1fb", "a\x85b"),
+            id="whitespace_is_the_ecma_set",
+        ),
+        pytest.param(r"^\S+$", ("ab", "\x1c"), ("a b", "\ufeff"), id="non_whitespace"),
+        pytest.param(
+            r"^[+-\d]+$",
+            ("5", "+-5"),
+            (",", "*"),
+            id="hyphen_before_class_escape_is_literal",
+        ),
+        pytest.param(
+            r"^[\d-z]$",
+            ("-", "z", "7"),
+            ("q", "a"),
+            id="hyphen_after_class_escape_is_literal",
         ),
         pytest.param(
             r"^\\d$",
