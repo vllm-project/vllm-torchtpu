@@ -442,6 +442,8 @@ def k16_levers(spec: str | None = None) -> frozenset:
     if spec == "1":
         spec = _K16_DEFAULT
     levers = {x.strip() for x in spec.split("+") if x.strip()}
+    if "1" in levers:  # "1+pc": the default levers plus the others
+        levers = (levers - {"1"}) | set(_K16_DEFAULT.split("+"))
     for x in levers:
         if x not in ("pw", "pp", "pg", "one", "w4", "rl2", "rls", "pv1", "nop", "nopd", "pc") and not re.fullmatch(
             r"[cuatsrk]\d+", x

@@ -800,6 +800,7 @@ def main():
             # its programs trace ("." for "+"; the levers also reach decode calls).
             base, _, k16 = name.partition("@")
             os.environ["TPU_MINIMAX_M3_MSA_PREFILL_K16"] = k16.replace(".", "+") or "0"
+            jax.clear_caches()  # the env is read at trace time: no cached trace
             row[f"{name}_us"] = per_layer(VARIANTS[base], "all")
             prog = program(mesh, args.layers, VARIANTS[base], dcp=dcp, g=g, what="all",
                            interpret=interpret)  # fmt: skip
