@@ -282,10 +282,10 @@ def precompile_head(
     runner: Any, variants: Iterable[SamplerVariant], row_paddings: Iterable[int]
 ) -> list[tuple]:
     """Compile the head for every (rows, variant) and return their registry
-    keys. Called from `_precompile_sampling_subgraphs`, as the stock sampler
-    programs are: in the profile run, when there is one, the memory probe
-    sees the programs' HBM before the KV cache is sized. Dummy slot tensors
-    have the slots' shapes and dtypes; idx_mapping is all null slots."""
+    keys. Run it where the stock sampler programs compile, so that in the
+    profile run the memory probe sees the programs' HBM before the KV cache
+    is sized. Dummy slot tensors have the slots' shapes and dtypes;
+    idx_mapping is all null slots."""
     variants = list(variants)
     null_slot = runner.max_num_reqs
     keys = []
