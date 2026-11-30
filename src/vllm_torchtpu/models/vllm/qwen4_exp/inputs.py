@@ -9,6 +9,7 @@ import torch
 from vllm.forward_context import set_forward_context
 
 from vllm_torchtpu import envs
+from vllm_torchtpu.core import l6_ab as _l6_ab
 from vllm_torchtpu.kv_cache_materializer import LayerKVCache
 from vllm_torchtpu.layers.core.attention_metadata import (
     AttentionMetadata,
@@ -466,11 +467,26 @@ class Qwen4ExpAdapter:
 
     def _block_tables(self, snapshot, rows):
         attention = f"{self.attention_prefix}.self_attn"
-        return [
-            # Metadata uses the genuine native group table, never state slots.
-            snapshot.attention_metadata[name].block_tables.reshape(rows, -1)
+        # Metadata uses the genuine native group table, never state slots.
+        sources = [
+            snapshot.attention_metadata[name].block_tables
             for name in (self._main_owner(attention), self._compressed_owner(attention))
         ]
+        if not _l6_ab.on("steady"):
+            return [table.reshape(rows, -1) for table in sources]
+        # Wave 20 L6-STEADY: identical source tensors give identical views; skip reshapes.
+        prev = self.__dict__.get("_l6_steady_tables")
+        if (
+            prev is not None
+            and prev[0] == rows
+            and prev[1] is sources[0]
+            and prev[2] is sources[1]
+        ):
+            _l6_ab.note("steady", "tbl_reuse")
+            return list(prev[3])
+        views = [table.reshape(rows, -1) for table in sources]
+        self._l6_steady_tables = (rows, sources[0], sources[1], tuple(views))
+        return views
 
     def _host_upload(self, array):
         """Upload a small host array, owned by the runner until a staging
@@ -553,14 +569,25 @@ class Qwen4ExpAdapter:
         repeating it is harmless); ``prepare_inputs`` then takes the folded
         outputs (``_finish_prep_fold``)."""
         rows = starts.shape[0] - 1
-        scalars, previous, current, window, store = self._fused_host_args(
-            row_start, num_requests, rows, self.token_store
-        )
+        staged = None
+        if _l6_ab.on("adcarry"):
+            from vllm_torchtpu.runner import adapt_carry as _adapt_carry
+
+            staged = _adapt_carry.fused_host_args(
+                self, row_start, num_requests, rows, self.token_store
+            )
+        if staged is not None:
+            scalars_dev, previous, current, window, store = staged
+        else:
+            scalars, previous, current, window, store = self._fused_host_args(
+                row_start, num_requests, rows, self.token_store
+            )
+            scalars_dev = self._scalars_upload(scalars)
         tensors = (
             starts,
             starts if self.pooled else state_indices,
             store,
-            self._scalars_upload(scalars),
+            scalars_dev,
             previous,
             current,
         )
@@ -619,9 +646,20 @@ class Qwen4ExpAdapter:
         ctx = runner._attn_metadata_builder_ctx
         starts = ctx.query_start_loc
         rows = starts.shape[0] - 1
-        scalars, previous, current, window, store = self._fused_host_args(
-            snapshot.row_start, snapshot.num_requests, rows, snapshot.token_store
-        )
+        staged = None
+        if _l6_ab.on("adcarry"):
+            from vllm_torchtpu.runner import adapt_carry as _adapt_carry
+
+            staged = _adapt_carry.fused_host_args(
+                self, snapshot.row_start, snapshot.num_requests, rows, snapshot.token_store
+            )
+        if staged is not None:
+            scalars_dev, previous, current, window, store = staged
+        else:
+            scalars, previous, current, window, store = self._fused_host_args(
+                snapshot.row_start, snapshot.num_requests, rows, snapshot.token_store
+            )
+            scalars_dev = self._scalars_upload(scalars)
         state_indices = starts if self.pooled else ctx.mamba_state_indices
         check = envs.VLLM_TPU_QWEN4_FUSED_PREP_CHECK
         reference = None
@@ -637,7 +675,7 @@ class Qwen4ExpAdapter:
             seq_lens,
             state_indices,
             store,
-            self._scalars_upload(scalars),
+            scalars_dev,
             previous,
             current,
             snapshot.input_ids,

@@ -2372,7 +2372,14 @@ class Qwen38SegmentDriver:
         # inputs (rows, n_req, the runner's host token counts).
         eligible: bool | None = None
         if self.whole_program is not None and self.whole_above == "stock":
-            eligible = self._whole_eligible(runner, n_req, rows)
+            from vllm_torchtpu.runner import l6_mk as _l6_mk
+
+            mkc = _l6_mk.mkctx_on(self)
+            eligible = (
+                _l6_mk.whole_eligible(self, runner, n_req, rows)
+                if mkc
+                else self._whole_eligible(runner, n_req, rows)
+            )
         if eligible is False:
             # Above `wholerows` or past `wholecap`: stock, not the segment program,
             # which only
@@ -2485,7 +2492,7 @@ class Qwen38SegmentDriver:
                 out = self._whole_shadow_step(runner, input_ids, positions, kw, rows, real, n_req)
             elif (
                 eligible
-                if lean and eligible is not None
+                if (lean or _l6_mk.mkctx_on(self)) and eligible is not None
                 else self._whole_eligible(runner, n_req, rows)
             ):
                 self.whole_calls += 1
@@ -2497,12 +2504,20 @@ class Qwen38SegmentDriver:
                     if envs.VLLM_TPU_MK_WHOLE_DIRECT_EXEC
                     else self.whole_program
                 )
-                with self._whole_contexts(runner):
+                from vllm_torchtpu.runner import l6_mk as _l6_mk
+
+                mkc = _l6_mk.mkctx_on(self)
+                if mkc:
+                    _l6_mk.note_whole()
+                with (_l6_mk.whole_contexts(self, runner) if mkc else self._whole_contexts(runner)):
                     out = whole_call(
                         input_ids=input_ids, positions=positions, **kw
                     )
                 runner._mk_whole_step = True
-                from . import qwen38_wholestep_call as wsc
+                if mkc:
+                    wsc = _l6_mk.wsc_module()
+                else:
+                    from . import qwen38_wholestep_call as wsc
 
                 if (
                     wsc.union_stats_on()

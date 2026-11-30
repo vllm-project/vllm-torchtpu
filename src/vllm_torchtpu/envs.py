@@ -508,6 +508,27 @@ if TYPE_CHECKING:
     QWEN4_EXP_POOL_HEADROOM_BYTES: int = 6 * 1024**3
     QWEN4_EXP_PACK_COMPRESSED_K: bool = False
     QWEN4_EXP_PACK_MAIN_KV: bool = False
+    VLLM_TPU_L6_SEED_SPEC: str = ""
+    VLLM_TPU_L6_CHECK_STEPS: int = 0
+    VLLM_TPU_L6_ENVS_CACHE: str = ""
+    VLLM_TPU_L6_ENVS_CACHE_CHECK: int = 0
+    VLLM_TPU_L6_MK_CTX: str = ""
+    VLLM_TPU_L6_MK_CTX_CHECK: int = 0
+    VLLM_TPU_L6_PREP_TRIMS: str = ""
+    VLLM_TPU_L6_PREP_TRIMS_CHECK: int = 0
+    VLLM_TPU_L6_STEADY_STEP: str = ""
+    VLLM_TPU_L6_STEADY_STEP_CHECK: int = 0
+    VLLM_TPU_L6_SETUP_FREE: str = ""
+    VLLM_TPU_L6_SETUP_FREE_CHECK: int = 0
+    VLLM_TPU_L6_ADAPT_CARRY: str = ""
+    VLLM_TPU_L6_ADAPT_CARRY_CHECK: int = 0
+    VLLM_TPU_L6_FAST_FWD_CTX: str = ""
+    VLLM_TPU_L6_MTP_ALL_STEPS_FAST: str = ""
+    VLLM_TPU_L6_STEADY_PREP: str = ""
+    VLLM_TPU_L6_STEADY_PREP_CHECK: int = 0
+    VLLM_TPU_L6_FAST_COMMIT: str = ""
+    VLLM_TPU_L6_FAST_COMMIT_CHECK: int = 0
+    VLLM_TPU_L6_DRAFT_PREP_FAST: str = ""
 
 
 def env_with_choices(
@@ -3209,6 +3230,31 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "QWEN4_EXP_PACK_COMPRESSED_K", default=False
     ),
     "QWEN4_EXP_PACK_MAIN_KV": env_bool("QWEN4_EXP_PACK_MAIN_KV", default=False),
+    # SEED-SPEC (runner/l6_seedspec.py): block-edge GDN seed without the copy wait.
+    "VLLM_TPU_L6_SEED_SPEC": env_str("VLLM_TPU_L6_SEED_SPEC", ""),
+    # Wave 20 pure-host L6 decode host-diet stack (all default-OFF, compile-ignored;
+    # zero new compiled TPU programs).
+    "VLLM_TPU_L6_CHECK_STEPS": env_int("VLLM_TPU_L6_CHECK_STEPS", 0),
+    "VLLM_TPU_L6_ENVS_CACHE": env_str("VLLM_TPU_L6_ENVS_CACHE", ""),
+    "VLLM_TPU_L6_ENVS_CACHE_CHECK": env_int("VLLM_TPU_L6_ENVS_CACHE_CHECK", 0),
+    "VLLM_TPU_L6_MK_CTX": env_str("VLLM_TPU_L6_MK_CTX", ""),
+    "VLLM_TPU_L6_MK_CTX_CHECK": env_int("VLLM_TPU_L6_MK_CTX_CHECK", 0),
+    "VLLM_TPU_L6_PREP_TRIMS": env_str("VLLM_TPU_L6_PREP_TRIMS", ""),
+    "VLLM_TPU_L6_PREP_TRIMS_CHECK": env_int("VLLM_TPU_L6_PREP_TRIMS_CHECK", 0),
+    "VLLM_TPU_L6_STEADY_STEP": env_str("VLLM_TPU_L6_STEADY_STEP", ""),
+    "VLLM_TPU_L6_STEADY_STEP_CHECK": env_int("VLLM_TPU_L6_STEADY_STEP_CHECK", 0),
+    "VLLM_TPU_L6_SETUP_FREE": env_str("VLLM_TPU_L6_SETUP_FREE", ""),
+    "VLLM_TPU_L6_SETUP_FREE_CHECK": env_int("VLLM_TPU_L6_SETUP_FREE_CHECK", 0),
+    "VLLM_TPU_L6_ADAPT_CARRY": env_str("VLLM_TPU_L6_ADAPT_CARRY", ""),
+    "VLLM_TPU_L6_ADAPT_CARRY_CHECK": env_int("VLLM_TPU_L6_ADAPT_CARRY_CHECK", 0),
+    "VLLM_TPU_L6_FAST_FWD_CTX": env_str("VLLM_TPU_L6_FAST_FWD_CTX", ""),
+    "VLLM_TPU_L6_MTP_ALL_STEPS_FAST": env_str("VLLM_TPU_L6_MTP_ALL_STEPS_FAST", ""),
+    # Wave 21 pure-host L6 extensions (all default-OFF, compile-ignored):
+    "VLLM_TPU_L6_STEADY_PREP": env_str("VLLM_TPU_L6_STEADY_PREP", ""),
+    "VLLM_TPU_L6_STEADY_PREP_CHECK": env_int("VLLM_TPU_L6_STEADY_PREP_CHECK", 0),
+    "VLLM_TPU_L6_FAST_COMMIT": env_str("VLLM_TPU_L6_FAST_COMMIT", ""),
+    "VLLM_TPU_L6_FAST_COMMIT_CHECK": env_int("VLLM_TPU_L6_FAST_COMMIT_CHECK", 0),
+    "VLLM_TPU_L6_DRAFT_PREP_FAST": env_str("VLLM_TPU_L6_DRAFT_PREP_FAST", ""),
 }
 
 

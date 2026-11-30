@@ -174,6 +174,13 @@ from vllm_torchtpu.runner.speculative_decoding_manager import (
     SpeculativeDecodingManager,
 )
 from vllm_torchtpu.runner.stage_timing import RunnerStageTiming
+from vllm_torchtpu.core import l6_ab as _l6_ab
+from vllm_torchtpu.core import l6_envcache as _l6_envcache
+from vllm_torchtpu.runner import fast_forward_context as _ffc
+from vllm_torchtpu.runner import l6_ptrims as _l6_ptrims
+from vllm_torchtpu.runner import l6_seedspec as _l6_seedspec
+from vllm_torchtpu.runner import l6_steady as _l6_steady
+from vllm_torchtpu.runner import l6_steady_prep as _l6_sp
 from vllm_torchtpu.runner import steady_decode_metadata as steady_md
 from vllm_torchtpu.runner.tpu_pooling import (
     StaticPoolerChunkOutput,
@@ -2762,7 +2769,7 @@ class TPUModelRunner(GPUModelRunner):
             return
         # NOTE: setup current batch's metadata for kv connector.
         # Verified with TPURaidenConnector, TPUConnector, OffloadingConnector
-        with set_forward_context(None, self.vllm_config):
+        with (_ffc.fast_set_forward_context if _ffc.enabled() else set_forward_context)(None, self.vllm_config):
             # Raiden overlap: block the worker main thread on the KV load only
             # in inline mode. In the default async mode the load (network pull
             # + DMA H2D into the cache) runs entirely on the Raiden C++
@@ -3219,6 +3226,14 @@ class TPUModelRunner(GPUModelRunner):
         effective_num_reqs_padded = (
             num_reqs_padded if num_reqs_padded is not None else num_reqs
         )
+        steady_active = _l6_ab.ACTIVE and _l6_steady.on(self)
+        steady_attempt = (
+            _l6_steady.am_try(self, ctx, effective_num_reqs_padded)
+            if steady_active
+            else None
+        )
+        if steady_attempt is not None and steady_attempt[0] == "fast":
+            return steady_attempt[1], None
 
         if ctx.staged_block_tables is None:
             # One batched H2D for every group's block table (zero-filled for
@@ -3233,6 +3248,10 @@ class TPUModelRunner(GPUModelRunner):
         ):
             fast = self._build_attention_metadata_staged(ctx)
             if fast is not None:
+                if steady_active:
+                    _l6_steady.am_record(
+                        self, ctx, effective_num_reqs_padded, fast, steady_attempt
+                    )
                 return fast, None
         common = SimpleNamespace(num_reqs=effective_num_reqs_padded)
         per_layer_attn_metadata: dict[str, AttentionMetadata] = {}
@@ -3246,6 +3265,10 @@ class TPUModelRunner(GPUModelRunner):
                 )
                 for layer_name in group.layer_names:
                     per_layer_attn_metadata[layer_name] = built
+        if steady_active:
+            _l6_steady.am_record(
+                self, ctx, effective_num_reqs_padded, per_layer_attn_metadata, steady_attempt
+            )
         return per_layer_attn_metadata, None
 
     def _build_attention_metadata_staged(self, ctx):
@@ -3539,6 +3562,15 @@ class TPUModelRunner(GPUModelRunner):
         condense/swap reordering automatically because the map is keyed on the
         stable req_id, not the moving persistent-batch position.
         """
+        sp_active = _l6_ab.ACTIVE and _l6_sp.sp_on(self)
+        mamba_attempt = None
+        if sp_active:
+            mamba_attempt = _l6_sp.mamba_try(
+                self, start_index, num_reqs, target_num_reqs
+            )
+            if mamba_attempt is not None and mamba_attempt[0] == "fast":
+                return mamba_attempt[1]
+
         # A scheduling gap does not release the request's recurrent state.
         # Preemption/resume invalidation is handled by _update_states.
         live_req_ids = self.requests.keys()
@@ -3546,6 +3578,7 @@ class TPUModelRunner(GPUModelRunner):
             if req_id not in live_req_ids:
                 self._free_mamba_slots.append(self._mamba_slot_by_req_id.pop(req_id))
                 self._mamba_offset_seeded.discard(req_id)
+                _l6_sp.bump_mamba_ver(self)
 
         req_ids = self.input_batch.req_ids
         num_live = max(0, min(num_reqs, len(req_ids) - start_index))
@@ -3559,6 +3592,7 @@ class TPUModelRunner(GPUModelRunner):
                 # preempted owners release their slots in _update_states.
                 slot = self._free_mamba_slots.pop()
                 self._mamba_slot_by_req_id[req_id] = slot
+                _l6_sp.bump_mamba_ver(self)
             slots.append(slot)
         memo = None
         if envs.VLLM_TPU_MAMBA_INDICES_REUSE or envs.VLLM_TPU_STEADY_DECODE_METADATA:
@@ -3567,6 +3601,10 @@ class TPUModelRunner(GPUModelRunner):
             memo = self.__dict__.setdefault("_mamba_indices_memo", {})
             hit = memo.get(target_num_reqs)
             if hit is not None and hit[0] == slots:
+                if sp_active:
+                    _l6_sp.mamba_record(
+                        self, start_index, num_live, target_num_reqs, hit[1], mamba_attempt
+                    )
                 return hit[1]
         # Per-call buffer: draft steps rebuild this between fences, so a
         # shared scratch could be refilled while an upload is in flight.
@@ -3576,6 +3614,10 @@ class TPUModelRunner(GPUModelRunner):
         dev = stage_h2d_upload(self, indices)
         if memo is not None:
             memo[target_num_reqs] = (slots, dev)
+        if sp_active:
+            _l6_sp.mamba_record(
+                self, start_index, num_live, target_num_reqs, dev, mamba_attempt
+            )
         return dev
 
     def _build_mamba_copy_plan(
@@ -3796,10 +3838,16 @@ class TPUModelRunner(GPUModelRunner):
             else None
         )
         sampled_cpu: torch.Tensor | None = None
+        # q38 SEEDSPEC (runner/l6_seedspec.py): resolve pending block-edge
+        # columns from the landed copy before reading any column below.
+        _l6_seedspec.resolve(self, previous)
+        seedspec_pend = self.__dict__.get("_seedspec_pending")
         for i in range(num_reqs):
             row = start_index + i
             req_id = req_ids[row]
             assert req_id is not None
+            if seedspec_pend and req_id in seedspec_pend:
+                _l6_seedspec.settle(self, req_id, previous)
             computed = int(num_computed[row])
             scheduled = scheduler_output.num_scheduled_tokens[req_id]
             end_position = computed + scheduled - 1
@@ -3813,7 +3861,12 @@ class TPUModelRunner(GPUModelRunner):
                 # Host positions assume every previous draft was accepted.
                 # Only near a block edge can the correction change the seed
                 # destination; reuse the pending sampling copy in that case.
-                if end_position // col_stride != (end_position - drafts) // col_stride:
+                if end_position // col_stride != (end_position - drafts) // col_stride and not (
+                    sampled_cpu is None
+                    and _l6_seedspec.edge(
+                        self, req_id, previous, previous_row, drafts, end_position, col_stride
+                    )
+                ):
                     if sampled_cpu is None:
                         sampled_cpu = previous.wait_for_copy()
                         assert sampled_cpu is not None
@@ -4660,6 +4713,7 @@ class TPUModelRunner(GPUModelRunner):
             slot = self._mamba_slot_by_req_id.pop(req_id, None)
             if slot is not None:
                 self._free_mamba_slots.append(slot)
+                _l6_sp.bump_mamba_ver(self)
         self._mamba_offset_seeded.difference_update(invalidated_req_ids)
         if self._pre_async_results is not None and invalidated_req_ids:
             # These results belong to freed KV state, including a finished ID
@@ -4732,8 +4786,18 @@ class TPUModelRunner(GPUModelRunner):
         pre_next_tokens_cpu = pre_next_tokens_cpu[: len(pre_req_ids)]
         max_gen_len = pre_next_tokens_cpu.shape[-1]
 
+        fc_commit = (
+            _l6_ab.ACTIVE
+            and _l6_sp.fc_on(self)
+            and max_gen_len > 1
+            and pre_next_tokens_cpu.device.type == "cpu"
+        )
         if max_gen_len == 1:
             valid_sampled_token_ids = pre_next_tokens_cpu.tolist()
+        elif fc_commit:
+            valid_sampled_token_ids = _l6_sp.fc_extract_tokens(
+                self, pre_next_tokens_cpu, INVALID_TOKEN_ID
+            )
         elif envs.VLLM_TPU_HOST_TOKEN_LISTS:
             valid_sampled_token_ids = valid_token_lists(pre_next_tokens_cpu)
         else:
@@ -4746,6 +4810,16 @@ class TPUModelRunner(GPUModelRunner):
         for i in pre_discard_sampled_tokens_req_indices:
             valid_sampled_token_ids[i].clear()
 
+        batch_write = (
+            fc_commit and isinstance(self.input_batch.token_ids_cpu, np.ndarray)
+        )
+        hd_rows: list[int] = []
+        hd_cols: list[int] = []
+        hd_vals: list[int] = []
+        req_id_to_index = self.input_batch.req_id_to_index
+        num_tokens_no_spec = self.input_batch.num_tokens_no_spec
+        token_ids_cpu = self.input_batch.token_ids_cpu
+        token_limit = token_ids_cpu.shape[1]
         for pre_req_idx, req_state, seq_len, req_id in pre_request_seq_lens:
             sampled_ids = valid_sampled_token_ids[pre_req_idx]
             if not sampled_ids:
@@ -4768,30 +4842,40 @@ class TPUModelRunner(GPUModelRunner):
                 f"{n_placeholder} optimistic placeholders -- output_token_ids "
                 "rollback would drop the wrong elements"
             )
-            del req_state.output_token_ids[-n_placeholder:]
-            req_state.output_token_ids.extend(sampled_ids)
+            if fc_commit and n_placeholder > 0:
+                req_state.output_token_ids[-n_placeholder:] = sampled_ids
+            else:
+                del req_state.output_token_ids[-n_placeholder:]
+                req_state.output_token_ids.extend(sampled_ids)
 
-            if req_id not in self.input_batch.req_id_to_index:
+            if req_id not in req_id_to_index:
                 continue
 
-            req_idx = self.input_batch.req_id_to_index[req_id]
+            req_idx = req_id_to_index[req_id]
 
             # num_tokens_no_spec was advanced to (start_tok_idx + n_placeholder)
             # optimistically; roll back the over-count (= num_rejected) so it
             # reflects the real committed length (start_idx + len(sampled_ids)).
-            end_idx = self.input_batch.num_tokens_no_spec[req_idx]
+            end_idx = num_tokens_no_spec[req_idx]
             start_idx = end_idx - n_placeholder
             end_tok_idx = start_idx + len(sampled_ids)
-            self.input_batch.num_tokens_no_spec[req_idx] = end_tok_idx
+            num_tokens_no_spec[req_idx] = end_tok_idx
 
-            target_slice = slice(start_idx, end_tok_idx)
             # The committed tokens must fit within token_ids_cpu
             # ([num_reqs, max_model_len]); writing past the end is a sizing bug.
-            assert end_tok_idx <= self.input_batch.token_ids_cpu.shape[1], (
+            assert end_tok_idx <= token_limit, (
                 f"req {req_id}: write end {end_tok_idx} exceeds max_model_len "
-                f"{self.input_batch.token_ids_cpu.shape[1]}"
+                f"{token_limit}"
             )
-            self.input_batch.token_ids_cpu[req_idx, target_slice] = sampled_ids
+            if batch_write and start_idx >= 0:
+                n_s = end_tok_idx - start_idx
+                hd_rows.extend([req_idx] * n_s)
+                hd_cols.extend(range(start_idx, end_tok_idx))
+                hd_vals.extend(sampled_ids)
+                continue
+            token_ids_cpu[req_idx, start_idx:end_tok_idx] = sampled_ids
+        if batch_write and hd_rows:
+            token_ids_cpu[hd_rows, hd_cols] = hd_vals
 
     def _update_placeholder(
         self,
@@ -4801,12 +4885,19 @@ class TPUModelRunner(GPUModelRunner):
         num_draft_per_req: dict[int, int] | None = None,
     ):
         placeholder_req_id_to_index: dict[str, int] = {}
-        discard_set = set(discard_sampled_tokens_req_indices)
+        discard_set = (
+            set(discard_sampled_tokens_req_indices)
+            if discard_sampled_tokens_req_indices
+            else ()
+        )
+        fc_active = _l6_ab.ACTIVE and _l6_sp.fc_on(self)
+        req_id_to_index = self.input_batch.req_id_to_index
+        num_tokens_no_spec = self.input_batch.num_tokens_no_spec
         for req_idx, req_state, _seq_len, req_id in request_seq_lens:
             if req_idx in discard_set:
                 continue
 
-            actual_idx = self.input_batch.req_id_to_index[req_id]
+            actual_idx = req_id_to_index[req_id]
             assert actual_idx == req_idx, (req_id, actual_idx, req_idx)
 
             # Async spec: optimistically advance by 1 (bonus) + num_draft;
@@ -4814,11 +4905,14 @@ class TPUModelRunner(GPUModelRunner):
             # draft acceptance is sampled from the device.
             n_draft = num_draft_per_req.get(req_idx, 0) if num_draft_per_req else 0
             n_new = 1 + n_draft
-            start_tok_idx = self.input_batch.num_tokens_no_spec[actual_idx]
+            start_tok_idx = num_tokens_no_spec[actual_idx]
             end_idx = start_tok_idx + n_new
-            self.input_batch.num_tokens_no_spec[actual_idx] = end_idx
+            num_tokens_no_spec[actual_idx] = end_idx
 
-            req_state.output_token_ids.extend([0] * n_new)
+            if fc_active:
+                req_state.output_token_ids.extend(_l6_sp.placeholder_zeros(n_new))
+            else:
+                req_state.output_token_ids.extend([0] * n_new)
 
             next_token_index = next_token_indices[req_idx]
             placeholder_req_id_to_index[req_state.req_id] = next_token_index
@@ -5481,7 +5575,11 @@ class TPUModelRunner(GPUModelRunner):
         assert self._pre_async_results.spec_decode_num_rejected_tokens is not None
         src = self._pre_async_results.next_tokens_tpu
         cur, pre = subst_indices
-        identity = np.arange(num_tokens, dtype=np.int32)
+        identity = (
+            _l6_sp._identity_arange(num_tokens)
+            if _l6_sp.sp_on(self)
+            else np.arange(num_tokens, dtype=np.int32)
+        )
         if (
             np.array_equal(cur, identity)
             and np.array_equal(pre, identity)
@@ -5624,49 +5722,84 @@ class TPUModelRunner(GPUModelRunner):
         assert start_index < num_reqs
         self._wait_input_staging_fence()
 
-        # Get the number of scheduled tokens for each request.
-        use_max_model_len = self.most_model_len is None
-        num_scheduled_tokens_per_req = []
-        max_num_scheduled_tokens_all_reqs = 0
-        end_index = start_index
-
-        # Use either most_model_len or max_model_len depending on request size.
-        for i in range(start_index, num_reqs):
-            req_id = self.input_batch.req_ids[i]
-            assert req_id is not None
-            num_tokens = scheduler_output.num_scheduled_tokens[req_id]
-            if (
-                not use_max_model_len
-                and self.most_model_len is not None
-                and num_tokens > self.most_model_len
-            ):
-                use_max_model_len = True
-            num_scheduled_tokens_per_req.append(num_tokens)
-        if use_max_model_len:
-            if len(num_scheduled_tokens_per_req) > self.num_reqs_max_model_len:
-                num_scheduled_tokens_per_req = num_scheduled_tokens_per_req[
-                    : self.num_reqs_max_model_len
-                ]
-                end_index = start_index + self.num_reqs_max_model_len
-            else:
-                end_index = num_reqs
-        else:
-            assert self.num_reqs_most_model_len is not None
-            if len(num_scheduled_tokens_per_req) > self.num_reqs_most_model_len:
-                num_scheduled_tokens_per_req = num_scheduled_tokens_per_req[
-                    : self.num_reqs_most_model_len
-                ]
-                end_index = start_index + self.num_reqs_most_model_len
-            else:
-                end_index = num_reqs
-        max_num_scheduled_tokens_all_reqs = max(num_scheduled_tokens_per_req)
-        num_scheduled_tokens_per_req = np.array(
-            num_scheduled_tokens_per_req, dtype=np.int32
+        sp_on = _l6_sp.sp_on(self)
+        sp_sched_attempt = (
+            _l6_sp.sched_try(
+                self, scheduler_output, start_index, num_reqs, rpa_num_decode_reqs
+            )
+            if sp_on
+            else None
         )
-        total_num_scheduled_tokens = sum(num_scheduled_tokens_per_req)
-        assert max_num_scheduled_tokens_all_reqs > 0
+        sp_fast_sched = (
+            sp_sched_attempt is not None and sp_sched_attempt[0] == "fast"
+        )
+        if sp_fast_sched:
+            _sp_sched_c = sp_sched_attempt[1]
+            use_max_model_len = _sp_sched_c.use_max
+            num_scheduled_tokens_per_req = _sp_sched_c.nsched_np
+            max_num_scheduled_tokens_all_reqs = _sp_sched_c.max_nsched
+            total_num_scheduled_tokens = _sp_sched_c.total_toks
+            end_index = _sp_sched_c.end_index
+            num_reqs = len(num_scheduled_tokens_per_req)
+        else:
+            ib_num_reqs = num_reqs
+            # Get the number of scheduled tokens for each request.
+            use_max_model_len = self.most_model_len is None
+            num_scheduled_tokens_per_req = []
+            max_num_scheduled_tokens_all_reqs = 0
+            end_index = start_index
 
-        num_reqs = len(num_scheduled_tokens_per_req)
+            # Use either most_model_len or max_model_len depending on request size.
+            for i in range(start_index, num_reqs):
+                req_id = self.input_batch.req_ids[i]
+                assert req_id is not None
+                num_tokens = scheduler_output.num_scheduled_tokens[req_id]
+                if (
+                    not use_max_model_len
+                    and self.most_model_len is not None
+                    and num_tokens > self.most_model_len
+                ):
+                    use_max_model_len = True
+                num_scheduled_tokens_per_req.append(num_tokens)
+            if use_max_model_len:
+                if len(num_scheduled_tokens_per_req) > self.num_reqs_max_model_len:
+                    num_scheduled_tokens_per_req = num_scheduled_tokens_per_req[
+                        : self.num_reqs_max_model_len
+                    ]
+                    end_index = start_index + self.num_reqs_max_model_len
+                else:
+                    end_index = num_reqs
+            else:
+                assert self.num_reqs_most_model_len is not None
+                if len(num_scheduled_tokens_per_req) > self.num_reqs_most_model_len:
+                    num_scheduled_tokens_per_req = num_scheduled_tokens_per_req[
+                        : self.num_reqs_most_model_len
+                    ]
+                    end_index = start_index + self.num_reqs_most_model_len
+                else:
+                    end_index = num_reqs
+            max_num_scheduled_tokens_all_reqs = max(num_scheduled_tokens_per_req)
+            num_scheduled_tokens_per_req = np.array(
+                num_scheduled_tokens_per_req, dtype=np.int32
+            )
+            total_num_scheduled_tokens = sum(num_scheduled_tokens_per_req)
+            assert max_num_scheduled_tokens_all_reqs > 0
+
+            num_reqs = len(num_scheduled_tokens_per_req)
+            if sp_on:
+                _l6_sp.sched_record(
+                    self,
+                    scheduler_output,
+                    start_index,
+                    ib_num_reqs,
+                    rpa_num_decode_reqs,
+                    end_index,
+                    use_max_model_len,
+                    num_scheduled_tokens_per_req,
+                    max_num_scheduled_tokens_all_reqs,
+                    total_num_scheduled_tokens,
+                    attempt=sp_sched_attempt,
+                )
 
         # VLLM_TPU_STEADY_DECODE_METADATA: None on every step it does not
         # recognize as a repeat of the previous one (full rebuild).
@@ -5689,6 +5822,8 @@ class TPUModelRunner(GPUModelRunner):
 
         if self.uses_mrope:
             self._calc_mrope_positions(scheduler_output)
+
+        l6pt = _l6_ptrims.begin(self) if _l6_ab.ACTIVE else None
 
         # Fast path for decode-only: all requests have exactly 1 token.
         if max_num_scheduled_tokens_all_reqs == 1:
@@ -5715,52 +5850,66 @@ class TPUModelRunner(GPUModelRunner):
             )
         else:
             # General path: mixed prefill + decode.
-            if steady is not None and steady.req_indices is not None:
-                # Same per-request token counts as the previous step.
-                req_indices, arange = steady.req_indices, steady.arange
-            else:
-                # Get request indices.
-                req_indices = np.repeat(
-                    self.arange_np[start_index : start_index + num_reqs],
+            if l6pt is not None:
+                req_indices = _l6_ptrims.tokens(
+                    self,
+                    l6pt,
+                    start_index,
+                    num_reqs,
                     num_scheduled_tokens_per_req,
+                    total_num_scheduled_tokens,
+                )
+                arange = None
+            else:
+                if steady is not None and steady.req_indices is not None:
+                    # Same per-request token counts as the previous step.
+                    req_indices, arange = steady.req_indices, steady.arange
+                else:
+                    # Get request indices.
+                    req_indices = np.repeat(
+                        self.arange_np[start_index : start_index + num_reqs],
+                        num_scheduled_tokens_per_req,
+                    )
+
+                    # Get batched arange.
+                    # E.g., [2, 5, 3] -> [0, 1, 0, 1, 2, 3, 4, 0, 1, 2]
+                    arange = np.concatenate(
+                        [self.arange_np[:n] for n in num_scheduled_tokens_per_req]
+                    )
+
+                # Get positions.
+                positions_np = self.positions_np[:total_num_scheduled_tokens]
+                np.add(
+                    self.input_batch.num_computed_tokens_cpu[req_indices],
+                    arange,
+                    out=positions_np,
                 )
 
-                # Get batched arange.
-                # E.g., [2, 5, 3] -> [0, 1, 0, 1, 2, 3, 4, 0, 1, 2]
-                arange = np.concatenate(
-                    [self.arange_np[:n] for n in num_scheduled_tokens_per_req]
+                # Get token indices.
+                token_indices = (
+                    positions_np + req_indices * self.input_batch.token_ids_cpu.shape[1]
                 )
 
-            # Get positions.
-            positions_np = self.positions_np[:total_num_scheduled_tokens]
-            np.add(
-                self.input_batch.num_computed_tokens_cpu[req_indices],
-                arange,
-                out=positions_np,
-            )
-
-            # Get token indices.
-            token_indices = (
-                positions_np + req_indices * self.input_batch.token_ids_cpu.shape[1]
-            )
-
-            torch.index_select(
-                self.input_batch.token_ids_cpu_tensor.flatten(),
-                0,
-                torch.from_numpy(token_indices),
-                out=self.input_ids_cpu[:total_num_scheduled_tokens],
-            )
+                torch.index_select(
+                    self.input_batch.token_ids_cpu_tensor.flatten(),
+                    0,
+                    torch.from_numpy(token_indices),
+                    out=self.input_ids_cpu[:total_num_scheduled_tokens],
+                )
 
         # Prepare the attention metadata.
         if steady is None:
-            self.query_start_loc_np[0] = 0
-            np.cumsum(
-                num_scheduled_tokens_per_req,
-                out=self.query_start_loc_np[1 : num_reqs + 1],
-            )
-            # Keep padded entries equal to the last valid location so padded
-            # requests have zero length instead of a negative q_len.
-            self.query_start_loc_np[num_reqs + 1 :] = self.query_start_loc_np[num_reqs]
+            if sp_fast_sched:
+                _l6_sp.sched_apply_qsl(self, sp_sched_attempt[1])
+            else:
+                self.query_start_loc_np[0] = 0
+                np.cumsum(
+                    num_scheduled_tokens_per_req,
+                    out=self.query_start_loc_np[1 : num_reqs + 1],
+                )
+                # Keep padded entries equal to the last valid location so padded
+                # requests have zero length instead of a negative q_len.
+                self.query_start_loc_np[num_reqs + 1 :] = self.query_start_loc_np[num_reqs]
         # else: only this method writes the buffer, and the previous call (the
         # cached step, same token counts) left exactly these values in it.
         steady_hit = steady is not None
@@ -5781,7 +5930,8 @@ class TPUModelRunner(GPUModelRunner):
             num_scheduled_tokens_per_req,
             zero_padded=envs.VLLM_TPU_ZERO_PADDED_SEQ_LENS,
         )
-        self._check_attention_schedule(
+        if not sp_fast_sched:
+            self._check_attention_schedule(
             num_reqs,
             num_scheduled_tokens_per_req,
             max(0, min(rpa_num_decode_reqs - start_index, num_reqs)),
@@ -5911,6 +6061,18 @@ class TPUModelRunner(GPUModelRunner):
                 )
                 if steady_hit and steady.subtract_key == subtract_key:
                     subtract_idx = steady.subtract_idx
+            rej_attempt = None
+            if subtract_idx is None and sp_on:
+                rej_attempt = _l6_sp.rej_try(
+                    self,
+                    start_index,
+                    num_reqs,
+                    target_num_reqs,
+                    padded_total_num_scheduled_tokens,
+                    num_scheduled_tokens_per_req,
+                )
+                if rej_attempt is not None and rej_attempt[0] == "fast":
+                    subtract_idx = rej_attempt[1].subtract_idx
             if subtract_idx is None:
                 seq_idx_np = np.full(target_num_reqs, -1, dtype=np.int32)
                 pos_idx_np = np.full(
@@ -5933,6 +6095,19 @@ class TPUModelRunner(GPUModelRunner):
                         "rejected_pos_idx", torch.from_numpy(pos_idx_np)
                     ),
                 )
+                if sp_on:
+                    _l6_sp.rej_record(
+                        self,
+                        start_index,
+                        num_reqs,
+                        target_num_reqs,
+                        padded_total_num_scheduled_tokens,
+                        num_scheduled_tokens_per_req,
+                        seq_idx_np,
+                        pos_idx_np,
+                        subtract_idx,
+                        attempt=rej_attempt,
+                    )
                 if steady is not None:
                     steady.subtract_key = subtract_key
                     steady.subtract_idx = subtract_idx
@@ -6128,12 +6303,22 @@ class TPUModelRunner(GPUModelRunner):
                 request_distribution, mamba_request_distribution = reused
             else:
                 combined = self._combined_request_distribution_cpu
-                combined[0] = chunk_num_decode
-                combined[1] = chunk_num_decode
-                combined[2] = num_reqs
-                combined[3] = chunk_num_windowed
-                combined[4] = chunk_num_windowed
-                combined[5] = num_reqs
+                if l6pt is not None:
+                    _l6_ptrims.comb(
+                        self,
+                        l6pt,
+                        combined,
+                        chunk_num_decode,
+                        chunk_num_windowed,
+                        num_reqs,
+                    )
+                else:
+                    combined[0] = chunk_num_decode
+                    combined[1] = chunk_num_decode
+                    combined[2] = num_reqs
+                    combined[3] = chunk_num_windowed
+                    combined[4] = chunk_num_windowed
+                    combined[5] = num_reqs
                 if fast_subst:
                     if (
                         not hasattr(self, "_cached_comb_dev")
@@ -6216,6 +6401,14 @@ class TPUModelRunner(GPUModelRunner):
             ),
             steady_hit=steady_hit,
         )
+        if _l6_ab.ACTIVE and _l6_steady.on(self):
+            _l6_steady.attach_seq_lens_bound(
+                self,
+                self._attn_metadata_builder_ctx,
+                start_index,
+                num_reqs,
+                num_scheduled_tokens_per_req,
+            )
         slot_mappings = self.empty_slot_mappings
         per_layer_attn_metadata, _unused_spec_decode_common_attn_metadata = (
             self._build_attention_metadata(
@@ -6723,6 +6916,8 @@ class TPUModelRunner(GPUModelRunner):
                 "State error: sample_tokens() must be called "
                 "after execute_model() returns None."
             )
+        _l6_ab.begin_step()
+        _l6_envcache.on_step()
         if host_phases.enabled():
             self._host_phases_begin_step(scheduler_output)
         if envs.VLLM_TPU_QSA_PREFILL_UNION_PROBE:
@@ -6769,12 +6964,20 @@ class TPUModelRunner(GPUModelRunner):
                         f"num_prompt_tokens={num_prompt}. "
                         "Set SamplingParams(max_tokens=1) at the service entry."
                     )
-        num_decode_reqs, num_windowed_reqs = self._reorder_batch_for_rpa(
-            scheduler_output
-        )
-        local_num_chunks, local_max_chunk_reqs = self._count_input_chunks(
-            scheduler_output
-        )
+        if not (_l6_ab.ACTIVE and _l6_sp.sp_on(self)):
+            _l6_sp.sp_drop(self)
+        if _l6_ab.ACTIVE and _l6_steady.on(self):
+            num_decode_reqs, num_windowed_reqs, local_num_chunks, local_max_chunk_reqs = (
+                _l6_steady.reorder_and_count(self, scheduler_output)
+            )
+        else:
+            _l6_steady.drop(self)
+            num_decode_reqs, num_windowed_reqs = self._reorder_batch_for_rpa(
+                scheduler_output
+            )
+            local_num_chunks, local_max_chunk_reqs = self._count_input_chunks(
+                scheduler_output
+            )
         self._dp_target_bucket, target_num_chunks = self._dp_coordinated_step(
             scheduler_output.total_num_scheduled_tokens,
             local_num_chunks,
@@ -9238,7 +9441,7 @@ class TPUModelRunner(GPUModelRunner):
             self.maybe_select_dummy_loras(
                 self.lora_config, np.array([num_tokens], dtype=np.int32)
             ),
-            set_forward_context(
+            (_ffc.fast_set_forward_context if _ffc.enabled() else set_forward_context)(
                 per_layer_attn_metadata,
                 self.vllm_config,
                 num_tokens=num_tokens if dp_lockstep else 0,

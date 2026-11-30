@@ -38,6 +38,8 @@ from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
 )
 from vllm_torchtpu.platforms.pcp_validation import PcpStaticSupportValidator
 from vllm_torchtpu.runner import host_phases
+from vllm_torchtpu.core import l6_ab as _l6_ab
+from vllm_torchtpu.runner import fast_forward_context as _ffc
 from vllm_torchtpu.spec_decode.utils import (
     DraftChunkInputs,
     DraftStepTokens,
@@ -1069,7 +1071,7 @@ class Eagle3Proposer:
             loop, warm_attr = self._mtp_fused_loop_mk, "_mtp_fused_loop_mk_warm"
         with (
             set_model_tag("eagle_head"),
-            set_forward_context(
+            (_ffc.fast_set_forward_context if _ffc.enabled() else set_forward_context)(
                 attn_metadata,
                 self.draft_vllm_config,
                 num_tokens=num_tokens,
@@ -1240,7 +1242,7 @@ class Eagle3Proposer:
         num_tokens = input_ids.shape[0]
         with (
             set_model_tag("eagle_head"),
-            set_forward_context(
+            (_ffc.fast_set_forward_context if _ffc.enabled() else set_forward_context)(
                 attn_metadata,
                 self.draft_vllm_config,
                 num_tokens=num_tokens,
@@ -1452,7 +1454,7 @@ class Eagle3Proposer:
         # its own starts / seq_lens from the arguments and the shared block tables.
         with (
             set_model_tag("eagle_head"),
-            set_forward_context(
+            (_ffc.fast_set_forward_context if _ffc.enabled() else set_forward_context)(
                 loop_md,
                 self.draft_vllm_config,
                 num_tokens=width,
@@ -2655,22 +2657,26 @@ class Eagle3Proposer:
         runner = self.runner
         num_reqs = chunk.num_reqs
         start = chunk.start_index
+        dp_fast = _l6_ab.ACTIVE and _l6_ab.on("draftprep")
 
-        query_start_loc_np = chunk.query_start_loc_np[: num_reqs + 1]
-        orig_num_tokens_per_req = query_start_loc_np[1:] - query_start_loc_np[:-1]
+        if next_tokens_device is None or not dp_fast:
+            query_start_loc_np = chunk.query_start_loc_np[: num_reqs + 1]
+            orig_num_tokens_per_req = query_start_loc_np[1:] - query_start_loc_np[:-1]
 
-        # Per-request rejection count (chunk's slice of the batch array).
-        if num_rejected_tokens_np is None:
-            num_rejected_np = np.zeros(num_reqs, dtype=np.int32)
-        else:
-            num_rejected_np = num_rejected_tokens_np[start : start + num_reqs].astype(
-                np.int32, copy=False
-            )
-            # Clamp to orig-1, not orig: a request always retains at least the
-            # bonus token, so at most orig-1 drafts can be rejected. Clamping to
-            # orig would let last_token_indices fall to qsl[i]-1 (=-1 for the
-            # first request, wrapping to the last padded row).
-            num_rejected_np = np.minimum(num_rejected_np, orig_num_tokens_per_req - 1)
+            # Per-request rejection count (chunk's slice of the batch array).
+            if num_rejected_tokens_np is None:
+                num_rejected_np = np.zeros(num_reqs, dtype=np.int32)
+            else:
+                num_rejected_np = num_rejected_tokens_np[start : start + num_reqs].astype(
+                    np.int32, copy=False
+                )
+                # Clamp to orig-1, not orig: a request always retains at least the
+                # bonus token, so at most orig-1 drafts can be rejected. Clamping to
+                # orig would let last_token_indices fall to qsl[i]-1 (=-1 for the
+                # first request, wrapping to the last padded row).
+                num_rejected_np = np.minimum(
+                    num_rejected_np, orig_num_tokens_per_req - 1
+                )
 
         # Eagle3 input shift (mirrors vLLM eagle's set_inputs_first_pass), then
         # patch each request's last accepted slot with next_token below.
@@ -2684,19 +2690,23 @@ class Eagle3Proposer:
 
         # Last-token index per request = end of the accepted prefix (where
         # the bonus token actually lives), not the original last verify slot.
-        last_token_indices_np = (
-            query_start_loc_np[1 : num_reqs + 1].astype(np.int64)
-            - 1
-            - num_rejected_np.astype(np.int64)
-        )
         # The async (next_tokens_device) path recomputes last_token_indices
         # fully on-device below, only the sync / device_seed paths consume this H2D.
         if next_tokens_device is None:
+            last_token_indices_np = (
+                query_start_loc_np[1 : num_reqs + 1].astype(np.int64)
+                - 1
+                - num_rejected_np.astype(np.int64)
+            )
             last_token_indices = torch.from_numpy(last_token_indices_np).to(
                 runner.device
             )
 
-        discard_set = set(discard_sampled_tokens_req_indices)
+        discard_set = (
+            set(discard_sampled_tokens_req_indices)
+            if discard_sampled_tokens_req_indices
+            else ()
+        )
         req_ids = runner.input_batch.req_ids[start : start + num_reqs]
         if next_tokens_device is not None:
             # Async path: derive the seed token, the seed *position*
@@ -2710,18 +2720,27 @@ class Eagle3Proposer:
             nt = next_tokens_device
             # Partial-prefill (discard) requests have no sampled token; the
             # eager path below seeds them from the host request state.
-            ov_i = [i for i in range(num_reqs) if start + i in discard_set]
+            ov_i = [i for i in range(num_reqs) if start + i in discard_set] if discard_set else []
             # num_draft is read on-device from the chunk's draft_lengths
             # snapshot; draft_lengths is None for a chunk with no spec metadata.
             if chunk.draft_lengths is not None:
                 num_draft_full = chunk.draft_lengths
             else:
-                num_draft_np = np.zeros(width, dtype=np.int64)
-                num_draft_np[:num_reqs] = [
-                    len(scheduler_output.scheduled_spec_decode_tokens.get(rid, ()))
-                    for rid in req_ids
-                ]
-                num_draft_full = torch.from_numpy(num_draft_np).to(runner.device)
+                sched_spec = scheduler_output.scheduled_spec_decode_tokens
+                if dp_fast and not sched_spec:
+                    # Common case when draft_lengths is None without spec tokens.
+                    n_dev = self.__dict__.get("_dp_zero_ndraft")
+                    if n_dev is None or n_dev[0] != width:
+                        n_dev = (width, torch.zeros(width, dtype=torch.int64, device=runner.device))
+                        self._dp_zero_ndraft = n_dev
+                    num_draft_full = n_dev[1]
+                else:
+                    num_draft_np = np.zeros(width, dtype=np.int64)
+                    num_draft_np[:num_reqs] = [
+                        len(sched_spec.get(rid, ()))
+                        for rid in req_ids
+                    ]
+                    num_draft_full = torch.from_numpy(num_draft_np).to(runner.device)
             # VLLM_TPU_FUSED_DRAFT_SEED_PARTIAL: the partial-prefill seeds
             # enter the fused programs as an override vector, so a mixed step
             # keeps them. Always passed while the flag is on (all -1 without a
@@ -2734,6 +2753,22 @@ class Eagle3Proposer:
                 seed_override = self._seed_override(
                     ov_i, req_ids, scheduler_output, width
                 )
+            if (not ov_i or seed_override is not None) and envs.VLLM_TPU_FUSED_ASYNC_DRAFT_SEED:
+                if dp_fast:
+                    nr_cache = self.__dict__.get("_l6_dp_nr_dev")
+                    if nr_cache is None:
+                        nr_cache = self._l6_dp_nr_dev = {}
+                    n_dev = nr_cache.get(num_reqs)
+                    if n_dev is None:
+                        n_dev = nr_cache[num_reqs] = self._device_constant(
+                            ("num_reqs", num_reqs),
+                            lambda: torch.tensor(num_reqs, dtype=torch.int64),
+                        )
+                else:
+                    n_dev = self._device_constant(
+                        ("num_reqs", num_reqs),
+                        lambda: torch.tensor(num_reqs, dtype=torch.int64),
+                    )
             if (
                 (not ov_i or seed_override is not None)
                 and envs.VLLM_TPU_FUSED_ASYNC_DRAFT_SEED
@@ -2751,10 +2786,7 @@ class Eagle3Proposer:
                     nt,
                     num_draft_full,
                     chunk.attn_ctx.query_start_loc,
-                    self._device_constant(
-                        ("num_reqs", num_reqs),
-                        lambda: torch.tensor(num_reqs, dtype=torch.int64),
-                    ),
+                    n_dev,
                     chunk.input_ids,
                     self._loop_bucket(num_reqs),
                     self._draft_rows_len(chunk) if extras else 0,
@@ -2798,10 +2830,7 @@ class Eagle3Proposer:
                         nt,
                         num_draft_full,
                         chunk.attn_ctx.query_start_loc,
-                        self._device_constant(
-                            ("num_reqs", num_reqs),
-                            lambda: torch.tensor(num_reqs, dtype=torch.int64),
-                        ),
+                        n_dev,
                         seed_override,
                     )
                 )
@@ -3603,7 +3632,7 @@ class Eagle3Proposer:
             if serves is not None
             else contextlib.nullcontext(),
             set_model_tag("eagle_head"),
-            set_forward_context(
+            (_ffc.fast_set_forward_context if _ffc.enabled() else set_forward_context)(
                 attn_metadata,
                 self.draft_vllm_config,
                 num_tokens=num_tokens,
