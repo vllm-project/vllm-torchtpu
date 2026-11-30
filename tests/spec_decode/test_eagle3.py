@@ -29,6 +29,7 @@ from vllm_torchtpu.layers.core.sequence_layout import (
     SequenceLayoutKind,
     SequenceLayoutPlan,
 )
+from vllm_torchtpu.spec_decode import eagle3 as eagle3_mod
 from vllm_torchtpu.spec_decode import utils as spec_decode_utils
 from vllm_torchtpu.spec_decode.eagle3 import (
     INVALID_TOKEN_ID,
@@ -1314,6 +1315,149 @@ def test_async_draft_seed_precompile_is_off_without_the_region():
     )
     proposer._async_draft_seed = mock.Mock(side_effect=AssertionError("called"))
     proposer._precompile_async_draft_seed()
+
+
+def _shadow_proposer(every):
+    proposer = _async_seed_proposer([f"r{i}" for i in range(24)], torch.device("cpu"))
+    proposer._async_seed_shadow_every = every
+    return proposer
+
+
+def _run_seed_cases(proposer, widths=(8, 16, 24)):
+    """_prepare_draft_inputs' async path at every request count of each width,
+    with and without spec metadata and a partial-prefill request; returns the
+    number of region calls."""
+    req_ids = [f"r{i}" for i in range(24)]
+    calls = 0
+    for width in widths:
+        for num_reqs in range(max(1, width - 7), width + 1):
+            for discard in ([], [num_reqs - 1]):
+                for meta in (True, False):
+                    dl = torch.full((width,), 3, dtype=torch.int32) if meta else None
+                    chunk, kwargs = _async_seed_inputs(
+                        req_ids, width, num_reqs, discard, dl, torch.device("cpu")
+                    )
+                    proposer._prepare_draft_inputs(chunk, **kwargs)
+                    calls += 1
+    return calls
+
+
+def test_async_seed_shadow_is_off_by_default():
+    """VLLM_TPU_ASYNC_DRAFT_SEED_SHADOW_EVERY defaults to 0: no shadow check,
+    no extra eager run of the body."""
+    proposer = _async_seed_proposer([f"r{i}" for i in range(24)], torch.device("cpu"))
+    assert proposer._async_seed_shadow_every == 0
+    body_calls = []
+
+    def region(*args):
+        body_calls.append(1)
+        return _async_draft_seed_body(*args)
+
+    proposer._async_draft_seed = region
+    with mock.patch(
+        "vllm_torchtpu.spec_decode.eagle3._async_draft_seed_body",
+        side_effect=AssertionError("the shadow must not run when off"),
+    ):
+        calls = _run_seed_cases(proposer, widths=(8,))
+    assert len(body_calls) == calls
+    assert proposer._async_seed_shadow_checks == 0
+
+
+def _logged(mock_method):
+    return [c.args[0] % c.args[1:] for c in mock_method.call_args_list]
+
+
+@pytest.mark.parametrize("every", [1, 3])
+def test_async_seed_shadow_checks_every_n_with_zero_mismatches(every):
+    """With the shadow on, every N-th region call is checked against the eager
+    body, across all three width buckets, and a correct region reports zero
+    mismatches."""
+    proposer = _shadow_proposer(every)
+    proposer._async_draft_seed = lambda *args: _async_draft_seed_body(*args)
+    with (
+        mock.patch.object(eagle3_mod.logger, "info") as info,
+        mock.patch.object(eagle3_mod.logger, "warning") as warning,
+    ):
+        calls = _run_seed_cases(proposer)
+    assert proposer._async_seed_shadow_checks == calls // every
+    assert proposer._async_seed_shadow_mismatches == 0
+    assert set(proposer._async_seed_shadow_by_width) == {8, 16, 24}
+    assert sum(proposer._async_seed_shadow_by_width.values()) == calls // every
+    assert any(
+        m.startswith("async draft seed shadow: checks 1, mismatches 0")
+        for m in _logged(info)
+    ), _logged(info)
+    assert not [m for m in _logged(warning) if "MISMATCH" in m]
+
+
+def test_async_seed_shadow_detects_a_perturbed_region():
+    """Positive control: a region whose draft input ids differ in one row is
+    reported as a mismatch on every check, with the differing row."""
+    proposer = _shadow_proposer(1)
+
+    def bad_region(*args):
+        ids, lti, rej = _async_draft_seed_body(*args)
+        ids = ids.clone()
+        ids[5] += 1
+        return ids, lti, rej
+
+    proposer._async_draft_seed = bad_region
+    with mock.patch.object(eagle3_mod.logger, "warning") as warning:
+        calls = _run_seed_cases(proposer, widths=(16,))
+    assert proposer._async_seed_shadow_checks == calls
+    assert proposer._async_seed_shadow_mismatches == calls
+    msgs = [m for m in _logged(warning) if "async draft seed shadow MISMATCH" in m]
+    assert len(msgs) == calls
+    assert "first differing rows of draft_input_ids: [5]" in msgs[0], msgs[0]
+
+
+@pytest.mark.parametrize("every", [0, 1])
+def test_async_seed_call_site_compiles_fullgraph_static_with_shadow(every):
+    """With the shadow on, the call site still compiles fullgraph with static
+    shapes, and the shadow adds no compiled graph.
+
+    It runs `_prepare_draft_inputs`' async path with the region compiled as
+    served: torch.compile(fullgraph=True, dynamic=False) behind
+    _static_shape_args, on a CPU recording backend. chunk.input_ids and
+    next_tokens are marked dynamic on dim 0. It runs once with the shadow off
+    (0) and once on, checking every call (1).
+
+    Checks:
+    - every compiled graph has only concrete int input shapes;
+    - the shadow adds no compiled graph: it runs on the host, after the region
+      returns, and the graph count matches the off run;
+    - with the shadow on, every call is checked with zero mismatches.
+    """
+    orig = Eagle3Proposer._async_draft_seed.__wrapped__._torchdynamo_orig_callable
+    graphs = {}
+    for mode in (0, every):
+        torch._dynamo.reset()
+        seen = []
+        compiled = _static_shape_args(
+            torch.compile(
+                orig, backend=_recording_backend(seen), fullgraph=True, dynamic=False
+            )
+        )
+        proposer = _shadow_proposer(mode)
+        proposer._async_draft_seed = functools.partial(compiled, proposer)
+        req_ids = [f"r{i}" for i in range(24)]
+        n = 0
+        for width in (8, 16, 24):
+            for num_reqs in (1, width):
+                chunk, kwargs = _async_seed_inputs(
+                    req_ids, width, num_reqs, [num_reqs - 1], None, torch.device("cpu")
+                )
+                torch._dynamo.mark_dynamic(chunk.input_ids, 0)
+                torch._dynamo.mark_dynamic(kwargs["next_tokens_device"], 0)
+                proposer._prepare_draft_inputs(chunk, **kwargs)
+                n += 1
+        assert seen and not _has_symint(seen), seen
+        graphs[mode] = len(seen)
+        if mode:
+            assert proposer._async_seed_shadow_checks == n
+            assert proposer._async_seed_shadow_mismatches == 0
+    assert graphs[every] == graphs[0], graphs
+    torch._dynamo.reset()
 
 
 def test_chunk_loop_inputs_slices_async_rejected_to_kernel_width():

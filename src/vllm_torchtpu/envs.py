@@ -306,6 +306,7 @@ if TYPE_CHECKING:
     VLLM_TPU_DETOK_PRIME_TOKENS: int = 32
     VLLM_TPU_FUSED_DRAFT_LOOP: bool = False
     VLLM_TPU_ASYNC_DRAFT_SEED_REGION: bool = False
+    VLLM_TPU_ASYNC_DRAFT_SEED_SHADOW_EVERY: int = 0
     TPU_SAMPLER_TOPK_CANDIDATES: int = 0
     VLLM_TPU_MTP_FUSED_INDEXSHARE: bool = True
     TPU_MTP_TOPK_INPLACE: bool = True
@@ -2225,6 +2226,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # torch-tpu's deferred fusion may split into many single-op programs.
     # Values are identical either way.
     "VLLM_TPU_ASYNC_DRAFT_SEED_REGION": env_bool("VLLM_TPU_ASYNC_DRAFT_SEED_REGION"),
+    # Debug check for VLLM_TPU_ASYNC_DRAFT_SEED_REGION (0 = off). Every N-th
+    # async draft seed call that runs the compiled region also runs the same
+    # body eagerly on the same inputs, on the host side, and compares the draft
+    # input ids, the seed positions and the rejected counts bit for bit. Each
+    # check blocks on up to three host reads, one per output compared, so leave
+    # it off for timing.
+    "VLLM_TPU_ASYNC_DRAFT_SEED_SHADOW_EVERY": env_nonnegative_int(
+        "VLLM_TPU_ASYNC_DRAFT_SEED_SHADOW_EVERY", 0
+    ),
     # Non-greedy sampling filters the vocab to this many 128-logit blocks,
     # ranked by block max, before running top-k (and any subsequent top-p).
     # 0 searches the full vocab. Used only when every active request has

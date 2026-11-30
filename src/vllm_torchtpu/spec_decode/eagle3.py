@@ -250,6 +250,13 @@ class Eagle3Proposer:
         # seed scatter run as one compiled region (_async_draft_seed) instead
         # of eager ops.
         self._async_draft_seed_region = bool(envs.VLLM_TPU_ASYNC_DRAFT_SEED_REGION)
+        # VLLM_TPU_ASYNC_DRAFT_SEED_SHADOW_EVERY: host-side every-N bitwise check
+        # of that region against its eager body (0 = off).
+        self._async_seed_shadow_every = int(envs.VLLM_TPU_ASYNC_DRAFT_SEED_SHADOW_EVERY)
+        self._async_seed_shadow_calls = 0
+        self._async_seed_shadow_checks = 0
+        self._async_seed_shadow_mismatches = 0
+        self._async_seed_shadow_by_width: dict[int, int] = {}
         logger.info(
             "%s draft parallelism: %s (draft_tp=%s).",
             self.speculative_config.method,
@@ -1684,6 +1691,63 @@ class Eagle3Proposer:
             (last_token_indices,), next_token_ids.to(input_ids.dtype)
         )
 
+    def _async_seed_shadow(
+        self,
+        region_out: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+        seed_args: tuple[torch.Tensor, ...],
+        num_reqs: int,
+    ) -> None:
+        """VLLM_TPU_ASYNC_DRAFT_SEED_SHADOW_EVERY: on every N-th call, rerun
+        the region's body eagerly on the same inputs and compare the three
+        outputs bit for bit (integer ops, so equality is exact).
+
+        Host-side only: called from `_prepare_draft_inputs` after the compiled
+        region returns, never inside a traced region. Each check blocks on one
+        host read per output compared, up to three.
+        """
+        self._async_seed_shadow_calls += 1
+        if self._async_seed_shadow_calls % self._async_seed_shadow_every:
+            return
+        ref = _async_draft_seed_body(*seed_args)
+        names = ("draft_input_ids", "last_token_indices", "num_rejected")
+        bad = [
+            name
+            for name, got, want in zip(names, region_out, ref)
+            if got.dtype != want.dtype
+            or got.shape != want.shape
+            or not bool(torch.equal(got, want))
+        ]
+        self._async_seed_shadow_checks += 1
+        width = int(seed_args[1].shape[0])
+        by_width = self._async_seed_shadow_by_width
+        by_width[width] = by_width.get(width, 0) + 1
+        if bad:
+            self._async_seed_shadow_mismatches += 1
+            got, want = region_out[names.index(bad[0])], ref[names.index(bad[0])]
+            rows = []
+            if got.shape == want.shape:
+                rows = (got != want).nonzero().flatten()[:8].tolist()
+            logger.warning(
+                "async draft seed shadow MISMATCH: width %d, num_reqs %d, outputs %s, "
+                "first differing rows of %s: %s (checks %d, mismatches %d, "
+                "checks by width %s)",
+                width,
+                num_reqs,
+                bad,
+                bad[0],
+                rows,
+                self._async_seed_shadow_checks,
+                self._async_seed_shadow_mismatches,
+                dict(sorted(by_width.items())),
+            )
+        elif self._async_seed_shadow_checks % 100 == 1:
+            logger.info(
+                "async draft seed shadow: checks %d, mismatches %d, checks by width %s",
+                self._async_seed_shadow_checks,
+                self._async_seed_shadow_mismatches,
+                dict(sorted(by_width.items())),
+            )
+
     @_static_shape_args
     @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
     def _async_draft_seed(
@@ -2260,16 +2324,23 @@ class Eagle3Proposer:
             else:
                 overrides = torch.from_numpy(overrides_np).to(runner.device)
                 num_reqs_dev = torch.from_numpy(num_reqs_np).to(runner.device)
-            draft_input_ids, last_token_indices, num_rejected_out = (
-                self._async_draft_seed(
-                    chunk.input_ids,
-                    next_tokens_device,
-                    num_draft,
-                    chunk.attn_ctx.query_start_loc,
-                    overrides,
-                    num_reqs_dev,
-                )
+            seed_args = (
+                chunk.input_ids,
+                next_tokens_device,
+                num_draft,
+                chunk.attn_ctx.query_start_loc,
+                overrides,
+                num_reqs_dev,
             )
+            draft_input_ids, last_token_indices, num_rejected_out = (
+                self._async_draft_seed(*seed_args)
+            )
+            if self._async_seed_shadow_every:
+                self._async_seed_shadow(
+                    (draft_input_ids, last_token_indices, num_rejected_out),
+                    seed_args,
+                    num_reqs,
+                )
             # Pad just the gather index; the region already ran the seed
             # scatter at the sampler's padded request width.
             gather_indices = _maybe_pad_dim0(last_token_indices[:p], p)
