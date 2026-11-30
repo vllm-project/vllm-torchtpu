@@ -81,6 +81,7 @@ def test_should_populate_dp_metadata_and_clamp_idle_logits_indices_in_dummy_run(
     seen_dp_metadata = []
     seen_batch_descriptors = []
     seen_logits_shapes = []
+    seen_indices = []
     seen_logits_pairs = []
 
     def fake_forward_model(
@@ -94,6 +95,7 @@ def test_should_populate_dp_metadata_and_clamp_idle_logits_indices_in_dummy_run(
 
     def fake_compute_selected_logits(hidden_states, logits_indices):
         seen_logits_shapes.append(tuple(logits_indices.shape))
+        seen_indices.append(logits_indices)
         seen_logits_pairs.append((hidden_states.shape[0], logits_indices.shape[0]))
         return torch.zeros((logits_indices.shape[0], 16), dtype=torch.bfloat16)
 
@@ -143,6 +145,9 @@ def test_should_populate_dp_metadata_and_clamp_idle_logits_indices_in_dummy_run(
         )
         assert seen_logits_shapes[-1] == (expected_logits_reqs,)
         assert seen_logits_pairs[-1] in precompiled_grid
+
+    assert seen_indices[-1] is seen_indices[-2]
+    assert torch.count_nonzero(seen_indices[-1]).item() == 0
 
     # 3. Non-lockstep configuration (dp_size=1, enable_ep=False) keeps
     # dp_metadata=None while still passing num_tokens to set_forward_context

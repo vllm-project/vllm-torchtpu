@@ -177,6 +177,7 @@ def _make_runner(
     )
     runner._cached_query_start_loc = None
     runner._cached_logits_indices = None
+    runner._idle_logits_indices = {}
     runner._cached_request_distribution = None
     runner._h2d_reuse = {}
     runner._upload_unless_unchanged = types.MethodType(
