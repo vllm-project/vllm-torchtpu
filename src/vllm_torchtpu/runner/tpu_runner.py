@@ -1336,6 +1336,7 @@ class TPUModelRunner(GPUModelRunner):
         self._dp_token_counts: dict[int, torch.Tensor] = {}
         self._cached_query_start_loc: torch.Tensor | None = None
         self._cached_logits_indices: torch.Tensor | None = None
+        self._idle_logits_indices: dict[int, torch.Tensor] = {}
         self._cached_request_distribution: torch.Tensor | None = None
         # Last upload per `_upload_unless_unchanged` slot:
         # (key, device tensor, host source).
@@ -7891,17 +7892,20 @@ class TPUModelRunner(GPUModelRunner):
                     if self._dp_vocab_logits
                     else self._prompt_logprob_rows_per_call(num_tokens)
                 )
-                # Build on CPU and transfer to the device, matching
-                # _precompile_compute_selected_logits, so the first idle step
-                # does not compile an eager device-side zeros XLA graph.
-                _idx = stage_h2d_upload(
-                    self,
-                    torch.zeros(
-                        logits_num_reqs,
-                        dtype=torch.int32,
-                    ),
-                )
-                _ = self.compute_selected_logits(out, _idx)
+                # Idle ranks always select row zero. Keep one read-only tensor
+                # per request bucket so later steps can queue the logits op
+                # without re-uploading after the forward.
+                indices = self._idle_logits_indices.get(logits_num_reqs)
+                if indices is None:
+                    indices = stage_h2d_upload(
+                        self,
+                        torch.zeros(
+                            logits_num_reqs,
+                            dtype=torch.int32,
+                        ),
+                    )
+                    self._idle_logits_indices[logits_num_reqs] = indices
+                _ = self.compute_selected_logits(out, indices)
             if not dp_lockstep:
                 synchronize_tensors(out)
             elapsed_ms = (time.perf_counter() - started) * 1000.0
