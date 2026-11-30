@@ -435,12 +435,14 @@ def _kernel(
             )
         return carry
 
-    jax.lax.fori_loop(0, chunk // 128, finish, 0)
     out_copy = pltpu.make_async_copy(
-        out_vmem, out_hbm.at[:, pl.ds(chunk_id * chunk, chunk), :], copy_sems.at[0]
+        out_vmem, out_hbm.at[:, pl.ds(chunk_id * chunk, chunk), :], copy_sems.at[2]
     )
+    # The previous chunk's output copy ran under this chunk's blocks.
+    pl.when(chunk_id > 0)(out_copy.wait)
+    jax.lax.fori_loop(0, chunk // 128, finish, 0)
     out_copy.start()
-    out_copy.wait()
+    pl.when(chunk_id == pl.num_programs(0) - 1)(out_copy.wait)
 
 
 @functools.partial(
@@ -539,7 +541,7 @@ def msa_sparse_attention_lse_pairs(
             pltpu.SMEM((_DEPTH * PAIR_BLOCK,), jnp.int32),
             pltpu.SMEM((_DEPTH * PAIR_BLOCK,), jnp.int32),
             pltpu.SemaphoreType.DMA((2, _RING)),
-            pltpu.SemaphoreType.DMA((2,)),
+            pltpu.SemaphoreType.DMA((3,)),
         ],
     )
     out, lse = pl.pallas_call(
