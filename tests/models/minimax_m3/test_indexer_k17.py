@@ -64,3 +64,24 @@ def test_sub_bitwise(dcp, g, tile, monkeypatch):
     for r in range(dcp):
         for a, b in zip(caches[r], ref_caches[r]):
             np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
+
+
+@pytest.mark.parametrize("dcp,g", [(2, 1), (4, 2)], ids=["dcp2", "dcp4"])
+def test_cn_bitwise(dcp, g, monkeypatch):
+    """K17 "cn": the large class's candidates read by hand at the row block's
+    scan width; same candidates and caches."""
+    monkeypatch.setattr(t, "Q_LENS", [1100, 1, 3])
+    monkeypatch.setattr(t, "CTX_LENS", [1300, 40, 300])
+    rng, num_tokens, meta = t._setup(50 + g, dcp)
+    layer = t._layer(rng, num_tokens, dcp, g, "fp4")
+    monkeypatch.setenv(OPT, "unpair+chunk16")
+    monkeypatch.setenv(BQ, "256")
+    monkeypatch.delenv(ENV, raising=False)
+    ref_caches, ref = t._full(layer, meta, dcp)
+    monkeypatch.setenv(ENV, "cn")
+    jax.clear_caches()
+    caches, cands = t._full(layer, meta, dcp)
+    np.testing.assert_array_equal(np.asarray(cands), np.asarray(ref))
+    for r in range(dcp):
+        for a, b in zip(caches[r], ref_caches[r]):
+            np.testing.assert_array_equal(np.asarray(a), np.asarray(b))

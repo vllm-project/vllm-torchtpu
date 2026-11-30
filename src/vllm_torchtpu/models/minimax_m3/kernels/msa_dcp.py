@@ -255,6 +255,35 @@ def _candidates_kernel_t(
         pl.when(width_now == width)(functools.partial(select, width))
 
 
+def _candidates_kernel_cn(
+    rank_ref, widths_ref, scores_hbm, pos_ref, score_out_ref, block_out_ref,
+    buf, sem, *, widths, **kw,
+):
+    """K17 "cn": `_candidates_kernel_t` (pretransposed) on a row block whose
+    scores are copied by hand, only its scan width's columns (``[width,
+    rows]``), instead of a pipelined ``[num_cols, rows]`` block (the whole
+    padded height). Same picks: the select reads only ``[:width]``."""
+    i = pl.program_id(0)
+    rows = buf.shape[1]
+    width_now = widths_ref[i]
+    for width in widths:
+
+        def fetch(width=width):
+            c = pltpu.make_async_copy(
+                scores_hbm.at[pl.ds(0, width), pl.ds(pl.multiple_of(i * rows, rows), rows)],
+                buf.at[pl.ds(0, width)],
+                sem.at[0],
+            )
+            c.start()
+            c.wait()
+
+        pl.when(width_now == width)(fetch)
+    _candidates_kernel_t(
+        rank_ref, widths_ref, buf, pos_ref, score_out_ref, block_out_ref,
+        widths=widths, pretransposed=True, **kw,
+    )  # fmt: skip
+
+
 # Scan widths step by this many pretransposed columns up to
 # `_FINE_WIDTH_LIMIT`, then by 128.
 _FINE_WIDTH_STEP = 32
@@ -378,8 +407,23 @@ def local_candidates(
         w = jnp.asarray(widths, jnp.int32)
         row_widths = jnp.min(jnp.where(w >= needed[:, None], w, num_cols), axis=1)
     transposed = block_rows % _TRANSPOSED_ROWS == 0
+    narrow = (
+        "cn" in msa_indexer.k17_opt()
+        and pretransposed
+        and transposed
+        and len(widths) > 1
+        and live_rows is not None
+        and num_tokens % block_rows == 0
+    )
+    scratch = []
     if transposed:
         kernel = functools.partial(_candidates_kernel_t, pretransposed=pretransposed)
+        if narrow:
+            kernel = _candidates_kernel_cn
+            scratch = [
+                pltpu.VMEM((num_cols, block_rows), jnp.float32),
+                pltpu.SemaphoreType.DMA((1,)),
+            ]
         pos_spec = pl.BlockSpec((1, block_rows), lambda i: (0, i))
         p = p.T
         out_spec = pl.BlockSpec((topk, block_rows), lambda i: (0, i))
@@ -408,7 +452,9 @@ def local_candidates(
             pl.BlockSpec(memory_space=pltpu.SMEM),
             pl.BlockSpec(memory_space=pltpu.SMEM),
             (
-                pl.BlockSpec((num_cols, block_rows), lambda i: (0, i))
+                pl.BlockSpec(memory_space=pl.ANY)
+                if narrow
+                else pl.BlockSpec((num_cols, block_rows), lambda i: (0, i))
                 if pretransposed
                 else pl.BlockSpec((block_rows, num_cols), lambda i: (i, 0))
             ),
@@ -419,6 +465,7 @@ def local_candidates(
             jax.ShapeDtypeStruct(out_dims, jnp.float32),
             jax.ShapeDtypeStruct(out_dims, jnp.int32),
         ],
+        scratch_shapes=scratch,
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("parallel",) if live_rows is None else ("arbitrary",),
             vmem_limit_bytes=msa_select._VMEM_LIMIT_BYTES,

@@ -151,6 +151,46 @@ def timed(fn, make_args, iters):
     return statistics.median(samples) * 1e3
 
 
+def _stat_value(st):
+    for f in ("double_value", "uint64_value", "int64_value", "str_value"):
+        if st.HasField(f):
+            return getattr(st, f)
+    return None
+
+
+def op_stats(trace_dir, names=("block_scores", "dcp_candidates", "copy")):
+    """Per-op xprof stats (bytes accessed etc.) of the first event of each op
+    whose name contains one of `names`: {op: {stat: value}}."""
+    from vllm_torchtpu.tools import xplane_pb2
+
+    out = {}
+    for path in glob.glob(os.path.join(trace_dir, "**", "*.xplane.pb"), recursive=True):
+        space = xplane_pb2.XSpace()
+        with open(path, "rb") as f:
+            space.ParseFromString(f.read())
+        for plane in space.planes:
+            if not plane.name.startswith("/device:TPU:0"):
+                continue
+            sm = {k: v.name for k, v in plane.stat_metadata.items()}
+            for line in plane.lines:
+                if line.name != "XLA Ops":
+                    continue
+                for ev in line.events:
+                    md = plane.event_metadata[ev.metadata_id]
+                    name = md.name.split(" = ")[0].lstrip("%")
+                    if name in out or not any(n in name for n in names):
+                        continue
+                    d = {"_dur_us": ev.duration_ps / 1e6}
+                    for st in list(md.stats) + list(ev.stats):
+                        v = _stat_value(st)
+                        if v is not None and not isinstance(v, str):
+                            d[sm.get(st.metadata_id, st.metadata_id)] = v
+                        elif isinstance(v, str) and len(v) < 120:
+                            d[sm.get(st.metadata_id, st.metadata_id)] = v
+                    out[name] = d
+    return out
+
+
 def op_sums(trace_dir, layers):
     from vllm_torchtpu.tools import xplane_pb2
 
@@ -265,6 +305,9 @@ def main():
                               f"us/layer", flush=True)  # fmt: skip
                         for n_, t in top[:6]:
                             print(f"OPS   {t:8.1f}  {n_[:100]}", flush=True)
+                        if os.environ.get("K17_OPSTATS"):
+                            for n_, st_ in op_stats(d).items():
+                                print(f"STATS {case} {name} {n_[:60]}: {st_}", flush=True)
             scores, nt, bq = large_scores(interpret)(
                 iq, final[1], local, tables, cu, num_seqs
             )

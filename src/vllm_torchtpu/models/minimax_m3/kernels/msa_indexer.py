@@ -346,7 +346,8 @@ def prefill_opt() -> PrefillOpt:
     return opt
 
 
-# TPU_MINIMAX_M3_INDEXER_K17 items. "sub<N>" (N a multiple of 128; with a
+# TPU_MINIMAX_M3_INDEXER_K17 items. "cn": the large class's candidates read only each row
+# block's scan width of the scores (`msa_dcp._candidates_kernel_cn`). "sub<N>" (N a multiple of 128; with a
 # TPU_MINIMAX_M3_KV4_INDEXER_LARGE_BLOCK_Q tile of a multiple of N rows): each
 # page group is fetched once per tile and scored against the tile's N-row
 # sub-tiles in a loop, the same dots as N-row tiles (bitwise): fewer page DMAs,
@@ -355,7 +356,7 @@ def prefill_opt() -> PrefillOpt:
 # and f32 sums per score. "probe_*": timing probes, wrong scores (bench only):
 # nomm (no matmul), half (half the query columns), k256 (contraction 2 D, same
 # matmul count), rowmax (one max over the chunk's rows), nowait (no page DMA).
-_K17_ITEMS = ("cb", "probe_nomm", "probe_half", "probe_k256", "probe_rowmax", "probe_nowait")
+_K17_ITEMS = ("cb", "cn", "probe_nomm", "probe_half", "probe_k256", "probe_rowmax", "probe_nowait")
 _K17_LOGGED = False
 
 
