@@ -57,10 +57,8 @@ def reduce_shard(part: Any, raw: Any, axis: str) -> tuple[Any, Any]:
     raw_b = _bytes(raw)
     nbytes = raw_b.shape[0]
     if n > MERGE_MAX_ROWS:
-        # The raw bytes as int32 words (one owner per word), not a narrow-type sum.
-        assert nbytes % 4 == 0, (raw.dtype, raw.shape)
-        words = lax.psum(lax.bitcast_convert_type(raw_b.reshape(-1, 4), jnp.int32), axis)
-        return lax.psum(part, axis), _from_bytes(_bytes(words), raw)
+        # Unmerged: the raw rows summed in their own dtype, as `PLEParallel.combine` does.
+        return lax.psum(part, axis), lax.psum(raw, axis)
     lanes = jnp.pad(raw_b.astype(part.dtype), (0, -nbytes % width)).reshape(-1, width)
     out = lax.psum(jnp.concatenate([part, lanes]), axis)
     tail = out[n:].reshape(-1)[:nbytes].astype(jnp.uint8)
