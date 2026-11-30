@@ -1356,7 +1356,23 @@ def _get_msa_dcp_fp4_op(
         "TPU_MINIMAX_M3_DCP_QCAND_GATHER_MAX_TOKENS) off",
     )
     write_op = am_select_op = am_given_op = None
-    if reuse:
+    # TPU_MINIMAX_M3_HP_EXCHANGE_OVERLAP_INDEXER: head-parallel steps write
+    # (write_op) and run the indexer inside the attention op, under the page
+    # exchange.
+    indexed_op = None
+    if kv_heads > 1 and msa_dcp_heads.exchange_overlap_indexer():
+        indexed_op = _get_msa_dcp_heads_indexed_op(
+            sm_scale,
+            topk,
+            init_blocks,
+            local_blocks,
+            dcp,
+            kv_head_replicas,
+            decode_rows,
+            suffix,
+            scale_row0=scale_row0,
+        )
+    if reuse or indexed_op is not None:
         write_op = _get_msa_dcp_write_op(
             dcp, suffix, True, **({"scale_row0": scale_row0} if scale_row0 else {})
         )
@@ -1520,6 +1536,55 @@ def _get_msa_dcp_fp4_op(
             )
             parts = tp_group.all_gather(parts.unsqueeze(0), dim=0)
             candidates = split_merge_op(parts, dcp_rank, dcp_lane)
+        elif (
+            indexed_op is not None
+            and index_reuse is None
+            and score_hm_op is None
+            and q_all is None
+            and q_dec is None
+            and not msa_dcp_heads.uses_dcp_attention(
+                q.shape[0], metadata.seq_lens.shape[0], decode_rows
+            )
+        ):
+            # Head-parallel step: the writes alone, then the indexer inside
+            # the attention op (under the page exchange). The same caches,
+            # candidates and output bits as the scoring op's path.
+            k, v, index_q = gather_group_kv(
+                k, v, index_q, group, dcp, kv_head_replicas, dcp_rank
+            )
+            new_kv_cache, new_index_cache, new_scale_cache, q = write_op(
+                k,
+                v,
+                index_k,
+                kv_cache,
+                index_cache,
+                scale_cache,
+                metadata.seq_lens,
+                metadata.block_tables,
+                metadata.query_start_loc,
+                dcp_rank,
+                q.contiguous(),
+            )
+            kv_cache.copy_(new_kv_cache)
+            index_cache.copy_(new_index_cache)
+            scale_cache.copy_(new_scale_cache)
+            logger.info_once(
+                "MiniMax M3 DCP: head-parallel steps run the indexer under the "
+                "page exchange (%s)",
+                msa_dcp_heads.OVERLAP_INDEXER_ENV,
+            )
+            return indexed_op(
+                dcp_rank,
+                q,
+                kv_cache,
+                scale_cache,
+                index_q.contiguous(),
+                index_cache,
+                metadata.seq_lens,
+                metadata.block_tables,
+                metadata.query_start_loc,
+                metadata.request_distribution,
+            )
         else:
             kvq = None
             if score_hm_op is not None:
@@ -2097,6 +2162,89 @@ def _get_msa_dcp_heads_op(
         )
     else:
         op.register_fake(lambda dcp_rank, q, *args: torch.empty_like(q))
+    return op
+
+
+def _get_msa_dcp_heads_indexed_op(
+    sm_scale: float,
+    topk: int,
+    init_blocks: int,
+    local_blocks: int,
+    dcp: int,
+    kv_head_replicas: int,
+    decode_rows: int,
+    suffix: str,
+    scale_row0: int = 0,
+) -> Callable[..., torch.Tensor]:
+    """`_get_msa_dcp_heads_op` that also runs the indexer
+    (`msa_dcp_heads.attend_and_merge_indexed`,
+    TPU_MINIMAX_M3_HP_EXCHANGE_OVERLAP_INDEXER): it takes the group's index
+    queries and the index cache in place of the candidates, after the
+    write-only scoring op."""
+    from jax.sharding import NamedSharding, PartitionSpec
+
+    from vllm_torchtpu.distributed.dcp import DCP_AXIS_NAME, get_or_create_dcp_mesh
+
+    mesh = get_or_create_dcp_mesh()
+    sharded, replicated = PartitionSpec(DCP_AXIS_NAME), PartitionSpec()
+    specs = (sharded,) * 6 + (replicated,) * 4
+    body = jax.shard_map(
+        functools.partial(
+            _at_scale_row(msa_dcp_heads.attend_and_merge_indexed, 3, scale_row0),
+            axis=DCP_AXIS_NAME,
+            dcp=dcp,
+            kv_head_replicas=kv_head_replicas,
+            sm_scale=sm_scale,
+            topk=topk,
+            init_blocks=init_blocks,
+            local_blocks=local_blocks,
+            decode_rows=decode_rows,
+            rs_out_precision=envs.TPU_DCP_RS_OUT_PRECISION,
+        ),
+        mesh=mesh,
+        in_specs=specs,
+        out_specs=sharded,
+        check_vma=False,
+    )
+
+    # torch_tpu reads the operand types from these annotations.
+    def _attend_jax(
+        dcp_rank: jax.Array,
+        q: jax.Array,
+        kv_cache: jax.Array,
+        scale_cache: jax.Array,
+        index_q: jax.Array,
+        index_cache: jax.Array,
+        seq_lens: jax.Array,
+        block_tables: jax.Array,
+        query_start_loc: jax.Array,
+        request_distribution: jax.Array,
+    ) -> jax.Array:
+        args = (
+            dcp_rank,
+            q,
+            kv_cache,
+            scale_cache,
+            index_q,
+            index_cache,
+            seq_lens,
+            block_tables,
+            query_start_loc,
+            request_distribution,
+        )
+        return body(
+            *(jax.device_put(a, NamedSharding(mesh, s)) for a, s in zip(args, specs))
+        )
+
+    # pyrefly: ignore[no-matching-overload]
+    op = pallas.jax_op(
+        f"pallas::minimax_m3_msa_dcp_heads_attend_ix_{suffix}_r{decode_rows}",
+        _attend_jax,
+        mesh=mesh,
+        input_partition_specs=specs,
+        output_partition_specs=(sharded,),
+    )
+    op.register_fake(lambda dcp_rank, q, *args: torch.empty_like(q))
     return op
 
 
