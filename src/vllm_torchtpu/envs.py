@@ -364,6 +364,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_DCP_EXCHANGE_IN_FLIGHT: int = 8
     TPU_MINIMAX_M3_DCP_EXCHANGE_DIRECT: bool = False
     TPU_MINIMAX_M3_DCP_EXCHANGE_ASYNC: bool = False
+    TPU_MINIMAX_M3_HP_EXCHANGE_OVERLAP_INDEXER: bool = False
     TPU_MINIMAX_M3_DCP_EXCHANGE_SCALES: bool = False
     TPU_MINIMAX_M3_MSA_PAGE_CACHE_SORT: str = ""
     TPU_MINIMAX_M3_MSA_PAGE_CACHE_WIDTHS: str = ""
@@ -2487,10 +2488,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MINIMAX_M3_DCP_EXCHANGE_ASYNC": env_bool(
         "TPU_MINIMAX_M3_DCP_EXCHANGE_ASYNC", default=False
     ),
+    # OVERLAP_INDEXER=1: on a head-parallel step the scoring op only writes
+    # and the attention op runs the indexer, with the first round's page
+    # copies started ahead of it and retired right before the attention (the
+    # ASYNC start / wait pair, scale rows riding along with SCALES=1). Same
+    # candidates and output bits.
+    "TPU_MINIMAX_M3_HP_EXCHANGE_OVERLAP_INDEXER": env_bool(
+        "TPU_MINIMAX_M3_HP_EXCHANGE_OVERLAP_INDEXER", default=False
+    ),
     # SCALES=1: the (synchronous) page exchange also copies each live page's
     # K/V scale rows of the destination's KV head by remote DMA, in place of
     # the XLA gather + all-to-all + all-gather + pad of the whole page
-    # buffer's scales. Same values (bit-exact); ignored with ASYNC=1.
+    # buffer's scales. Same values (bit-exact); with ASYNC=1 the rows ride
+    # the asynchronous copies.
     "TPU_MINIMAX_M3_DCP_EXCHANGE_SCALES": env_bool(
         "TPU_MINIMAX_M3_DCP_EXCHANGE_SCALES", default=False
     ),
