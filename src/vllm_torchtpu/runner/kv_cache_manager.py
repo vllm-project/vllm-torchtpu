@@ -162,7 +162,11 @@ def dcp_replicated_page_tokens(
     dcp = vllm_config.parallel_config.decode_context_parallel_size
     if dcp > 1 and isinstance(attn_module, Attention):
         impl = cast("Attention", attn_module).impl
-        if isinstance(impl, PallasAttentionBackendImpl) and impl.kv_replicated_over_dcp:
+        if (
+            isinstance(impl, PallasAttentionBackendImpl)
+            and impl.kv_replicated_over_dcp
+            and impl.sharded_draft_dcp is None
+        ):
             return block_size * dcp
     return block_size
 
@@ -170,11 +174,12 @@ def dcp_replicated_page_tokens(
 def _reject_dcp_draft_layout(
     layer_name: str, *, hma_enabled: bool, has_mamba: bool, unified_kv_layout: bool
 ) -> None:
-    """A drafter layer kept whole on every rank under DCP gets an exact spec
-    in the target's single KV cache group and its own page size. The hybrid
-    KV cache manager (several groups), Mamba layers and the unified KV layout
-    (which allocates ``block_size``-token pages for every layer) do not keep
-    that layout: reject them at startup."""
+    """A drafter layer under DCP (kept whole on every rank, or DCP-sharded
+    through `enable_sharded_draft_dcp`) gets an exact spec in the target's
+    single KV cache group and its own page size. The hybrid KV cache manager
+    (several groups), Mamba layers and the unified KV layout (which allocates
+    ``block_size``-token pages for every layer) do not keep that layout:
+    reject them at startup."""
     if hma_enabled or has_mamba or unified_kv_layout:
         raise NotImplementedError(
             f"Draft layer {layer_name} under decode context parallelism needs "
@@ -523,6 +528,40 @@ class KVCacheManager:
                         attn_module.head_size,
                         self.runner.kv_cache_dtype,
                     )
+                    impl = attn_module.impl
+                    if (
+                        isinstance(impl, PallasAttentionBackendImpl)
+                        and impl.sharded_draft_dcp is not None
+                    ):
+                        _reject_dcp_draft_layout(
+                            layer_name,
+                            hma_enabled=hma_enabled,
+                            has_mamba=has_mamba,
+                            unified_kv_layout=self.runner._unified_kv_layout,
+                        )
+                        # A drafter's KV sharded over DCP like the target's
+                        # (`enable_sharded_draft_dcp`): block_size-token pages
+                        # holding every KV head of the DCP group. Exact spec;
+                        # full attention as vLLM's sliding-window manager
+                        # rejects DCP (the window is applied on read).
+                        kv_heads = impl.sharded_draft_dcp_kv_heads
+                        kv_cache_spec[layer_name] = FullAttentionSpec(
+                            block_size=block_size,
+                            num_kv_heads=kv_heads,
+                            head_size=attn_module.head_size,
+                            dtype=self.runner.kv_cache_dtype,
+                            page_size_padded=cast(
+                                "type[_TpuKVCacheBackend]", backend_cls
+                            ).get_kv_cache_page_size_bytes(
+                                block_size,
+                                kv_heads,
+                                attn_module.head_size,
+                                self.runner.kv_cache_dtype,
+                            ),
+                            sliding_window=attn_module.sliding_window,
+                        )
+                        dcp_replicated_layers.add(layer_name)
+                        continue
                     page_tokens = dcp_replicated_page_tokens(
                         attn_module, block_size, self.runner.vllm_config
                     )
