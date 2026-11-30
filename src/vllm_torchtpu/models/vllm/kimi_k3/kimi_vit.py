@@ -82,7 +82,8 @@ def _materialize_pos_embeds(
     """
     if kwargs.get("pos_embeds") is not None:
         return None
-    pos_embeds = module.pos_emb.get_pos_embeds(args[1])
+    grid_thws = args[1] if len(args) > 1 else kwargs["grid_thws"]
+    pos_embeds = module.pos_emb.get_pos_embeds(grid_thws)
     materialized = _materialized(pos_embeds)
     if materialized is not None:
         pos_embeds = materialized
