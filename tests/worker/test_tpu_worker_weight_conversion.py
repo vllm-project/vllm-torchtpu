@@ -15,10 +15,7 @@
 
 from __future__ import annotations
 
-import importlib.util
 import json
-import sys
-import types
 from contextlib import ExitStack, contextmanager
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -35,66 +32,8 @@ from vllm_torchtpu.rl.weight_installer import (
     slice_tensor_for_shard,
     stage_converted_weights,
 )
-
-
-def _import_tpu_worker():
-    """Import TPUWorker on CPU dev hosts without torch_tpu, restoring sys.modules."""
-    if importlib.util.find_spec("torch_tpu") is not None:
-        from vllm_torchtpu.worker import tpu_worker as tw_mod
-
-        return tw_mod.TPUWorker, tw_mod
-
-    import vllm.platforms as _vllm_platforms
-
-    had_platform = hasattr(_vllm_platforms, "_current_platform")
-    prev_platform = getattr(_vllm_platforms, "_current_platform", None)
-    had_tw = "vllm_torchtpu.worker.tpu_worker" in sys.modules
-    stubbed: list[str] = []
-    try:
-        if prev_platform is None:
-            from vllm.platforms.interface import UnspecifiedPlatform
-
-            _vllm_platforms._current_platform = UnspecifiedPlatform()
-        for name in (
-            "torch_tpu",
-            "torch_tpu._internal",
-            "torch_tpu._internal.profiler",
-            "torch_tpu._internal.sync",
-            "vllm_torchtpu.layers",
-            "vllm_torchtpu.layers.adapter",
-            "vllm_torchtpu.layers.adapter.attention",
-            "vllm_torchtpu.runner",
-            "vllm_torchtpu.runner.tpu_pooling",
-            "vllm_torchtpu.runner.tpu_runner",
-        ):
-            if name not in sys.modules:
-                m = types.ModuleType(name)
-                if name.endswith(("layers", "adapter", "runner")):
-                    m.__path__ = []
-                sys.modules[name] = m
-                stubbed.append(name)
-        sys.modules["torch_tpu._internal.profiler"].TpuProfilerConfig = object
-        sys.modules["torch_tpu._internal.sync"].synchronize = lambda *a, **kw: None
-        sys.modules[
-            "vllm_torchtpu.layers.adapter.attention"
-        ].TPU_STR_DTYPE_TO_TORCH_DTYPE = {}
-        sys.modules[
-            "vllm_torchtpu.runner.tpu_pooling"
-        ].compute_pooling_kv_cache_cap_bytes = lambda *a, **kw: None
-        sys.modules["vllm_torchtpu.runner.tpu_runner"].TPUModelRunner = object
-        from vllm_torchtpu.worker import tpu_worker as tw_mod
-
-        return tw_mod.TPUWorker, tw_mod
-    finally:
-        for name in stubbed:
-            sys.modules.pop(name, None)
-        if not had_tw:
-            sys.modules.pop("vllm_torchtpu.worker.tpu_worker", None)
-        if had_platform:
-            _vllm_platforms._current_platform = prev_platform
-
-
-TPUWorker, _TW_MOD = _import_tpu_worker()
+from vllm_torchtpu.worker import tpu_worker as _TW_MOD
+from vllm_torchtpu.worker.tpu_worker import TPUWorker
 
 
 @contextmanager
@@ -430,6 +369,51 @@ def test_apply_converted_weights_tpu_sync_and_fresh_buffer() -> None:
         mock_fb.assert_called_once_with(fake_shard)
         fake_param_data.copy_.assert_called_once_with(fresh)
         mock_sync.assert_called_once_with([fake_param_data], wait=True)
+
+    # Real RPC path: non-contiguous CPU shard -> TPU param.data skips
+    # fresh_buffer, copies contiguous CPU tensor, and still syncs TPU param.
+    cpu_shard = torch.arange(32, dtype=torch.bfloat16).reshape(8, 4).t()
+    assert not cpu_shard.is_contiguous()
+    fake_tpu_param_data = MagicMock(spec=torch.Tensor)
+    fake_tpu_param_data.device = SimpleNamespace(type="tpu")
+    fake_tpu_param = SimpleNamespace(data=fake_tpu_param_data)
+    with (
+        _mock_parallel_state(),
+        patch(
+            "vllm_torchtpu.rl.weight_installer.stage_converted_weights",
+            return_value=[(fake_tpu_param, cpu_shard)],
+        ),
+        patch.object(_TW_MOD.utils, "fresh_buffer") as mock_fb,
+        patch.object(_TW_MOD.utils, "synchronize_tensors") as mock_sync,
+    ):
+        _make_worker(model).apply_converted_weights({"w": cpu_shard}, manifest_json=m)
+        mock_fb.assert_not_called()
+        fake_tpu_param_data.copy_.assert_called_once()
+        copied = fake_tpu_param_data.copy_.call_args.args[0]
+        assert copied.is_contiguous()
+        assert torch.equal(copied, cpu_shard)
+        mock_sync.assert_called_once_with([fake_tpu_param_data], wait=True)
+
+
+def test_resolve_sharding_coords_non_ep_dp_fallback() -> None:
+    """Non-EP dense DP > 1 reads pc.data_parallel_index when _dp_size == 1."""
+    worker = _make_worker(nn.Module(), tp_size=2, dp_size=1, enable_ep=False)
+    worker.parallel_config.data_parallel_index = 1
+    with (
+        _mock_parallel_state(tp_size=2, tp_rank=1),
+        patch.object(_TW_MOD.utils, "get_dp_size", return_value=2),
+    ):
+        coords = _TW_MOD._resolve_sharding_coords(worker)
+    assert coords == ShardingCoords(
+        tp_rank=1,
+        tp_size=2,
+        dp_rank=1,
+        dp_size=2,
+        ep_rank=0,
+        ep_size=1,
+        moe_tp_rank=1,
+        moe_tp_size=2,
+    )
 
 
 @pytest.mark.parametrize(

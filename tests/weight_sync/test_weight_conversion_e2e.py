@@ -113,10 +113,7 @@ def _extract_tokens_and_logprobs(
         if completion.logprobs:
             for tok_id, step_lp in zip(token_ids, completion.logprobs):
                 if step_lp and tok_id in step_lp:
-                    entry = step_lp[tok_id]
-                    chosen_logprobs.append(
-                        float(entry.logprob if hasattr(entry, "logprob") else entry)
-                    )
+                    chosen_logprobs.append(float(step_lp[tok_id].logprob))
         extracted.append((token_ids, chosen_logprobs))
     return extracted
 
@@ -139,6 +136,10 @@ def compare_generation_outputs(
             f"  baseline : {base_toks}\n"
             f"  converted: {conv_toks}"
         )
+        assert base_lps and len(base_lps) == len(base_toks), (
+            f"Prompt {idx}: expected {len(base_toks)} baseline logprobs, "
+            f"got {len(base_lps)}"
+        )
         assert len(base_lps) == len(conv_lps), (
             f"Prompt {idx}: logprob count mismatch: {len(base_lps)} vs {len(conv_lps)}"
         )
@@ -153,10 +154,7 @@ def compare_generation_outputs(
 
 def _shutdown_llm(llm: Any) -> None:
     """Explicitly shut down vLLM's engine core before releasing references."""
-    engine = getattr(llm, "llm_engine", None)
-    engine_core = getattr(engine, "engine_core", None)
-    if engine_core is not None and hasattr(engine_core, "shutdown"):
-        engine_core.shutdown()
+    llm.llm_engine.engine_core.shutdown()
 
 
 def run_e2e_parity(
@@ -173,6 +171,8 @@ def run_e2e_parity(
     """Run baseline vs dummy+converted-weights E2E parity check on TPU."""
     from vllm import LLM, SamplingParams
     from vllm.distributed import cleanup_dist_env_and_memory
+
+    from tests.tpu_release import wait_for_tpu_release
 
     test_prompts = prompts or DEFAULT_PROMPTS
     sampling_params = SamplingParams(
@@ -203,6 +203,7 @@ def run_e2e_parity(
         del baseline_llm
         gc.collect()
         cleanup_dist_env_and_memory()
+        wait_for_tpu_release()
 
     # 2. Protocol path: dummy init -> get_weight_mapping_manifest ->
     #    from_hf -> apply_converted_weights
@@ -235,6 +236,7 @@ def run_e2e_parity(
         del rl_llm
         gc.collect()
         cleanup_dist_env_and_memory()
+        wait_for_tpu_release()
 
     compare_generation_outputs(
         baseline_results,
@@ -247,7 +249,7 @@ def run_e2e_parity(
 @pytest.mark.spawns_tpu_workers
 @pytest.mark.skipif(
     not _HAS_TORCH_TPU,
-    reason="TPU hardware / torch_tpu is required for Tier 2 E2E test",
+    reason="torch_tpu package is not installed",
 )
 @pytest.mark.parametrize("tensor_parallel_size", [1, 2])
 def test_qwen2_5_weight_conversion_e2e(tensor_parallel_size: int) -> None:
