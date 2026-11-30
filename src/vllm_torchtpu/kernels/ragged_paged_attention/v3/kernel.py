@@ -1081,9 +1081,9 @@ def _ragged_paged_attention_kernel_loop(
             l = broadcast_minor(l_ref[...], acc.shape)  # noqa
             out = (
                 acc * pl.reciprocal(l, approx=True)
-                if (l.dtype == jnp.float32 and out_dtype != jnp.float32)
+                if (l.dtype == jnp.float32 and bo_x2_ref.dtype != jnp.float32)
                 else lax.div(acc, l)
-            ).astype(out_dtype)
+            ).astype(bo_x2_ref.dtype)
 
             # Wait for previous bo to be fully sent before storing new bo.
             bo_sem_idx = sem_ids_ref[2]
@@ -1817,15 +1817,21 @@ def ragged_paged_attention(
 
         bo_double_buf = bq_double_buf
 
+        acc_dtype = (
+            jnp.float32
+            if (case == RpaCase.DECODE or bkv_csz < 800)
+            else out_dtype
+        )
+
         l_scratch = pltpu.VMEM(
             (actual_num_kv_heads, bq_sz * num_q_heads_per_kv_head, 128),
-            out_dtype,
+            acc_dtype,
         )
         m_scratch = l_scratch
 
         acc_scratch = pltpu.VMEM(
             (actual_num_kv_heads, bq_sz * num_q_heads_per_kv_head, head_dim),
-            out_dtype,
+            acc_dtype,
         )
 
         scratch_shapes = [
