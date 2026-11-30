@@ -138,6 +138,9 @@ def test_gathered_rows_returned(tpu7x):
 
 
 def test_pieces_for():
+    assert agm.pieces_for(1024, 0) == 4  # auto: 128-row pieces
+    assert agm.pieces_for(512, 0) == 2
+    assert agm.pieces_for(128, 0) == 1
     assert agm.pieces_for(1024, 4) == 4
     assert agm.pieces_for(128, 4) == 2  # 64-row halves: whole 32-row tiles
     assert agm.pieces_for(64, 4) == 1

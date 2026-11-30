@@ -59,10 +59,13 @@ _N = 8
 # e4m3 sublane tile: a half shard keeps whole (32, 128) tiles.
 ROW_ALIGN = 64
 _VMEM_LIMIT = 100 * 1024 * 1024
-# Row pieces per half shard and ring sends in flight per direction (0: all of
-# a step's pieces at once); see `_fused_call`.
-PIECES = 1
+# Row pieces per half shard (0: auto) and ring sends in flight per direction
+# (0: all of a step's pieces at once); see `_fused_call`. Auto pieces are 128
+# rows (exos qkv N=1280, us: 8k 1/2/4/8 pieces 274.5/257.2/247.6/363.7, 4k
+# 1/2/4 153.7/139.7/188.6; XLA 296 / 159).
+PIECES = 0
 WINDOW = 0
+AUTO_PIECE_ROWS = 128
 
 
 def layout_table(devices: Sequence) -> np.ndarray:
@@ -91,10 +94,11 @@ def _tile(dim: int, choices) -> int:
 
 
 def pieces_for(rows: int, pieces: int) -> int:
-    """The largest piece count <= ``pieces`` that splits a half shard of
-    ``rows // 2`` rows into whole 32-row e4m3 tiles."""
+    """Row pieces per half shard of ``rows // 2`` rows: ``pieces`` (0: one
+    piece per AUTO_PIECE_ROWS rows), lowered until every piece keeps whole
+    32-row e4m3 tiles."""
     h2 = rows // 2
-    p = max(1, pieces)
+    p = max(1, h2 // AUTO_PIECE_ROWS) if pieces <= 0 else pieces
     while p > 1 and h2 % (p * 32):
         p -= 1
     return p

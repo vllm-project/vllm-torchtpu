@@ -251,5 +251,5 @@ def test_gathered_op_body_returns_rows_and_scales(monkeypatch):
 def test_env_default_off():
     assert envs.TPU_MINIMAX_M3_SP_CMM == ""
     assert envs.TPU_MINIMAX_M3_SP_CMM_MIN_TOKENS == 4096
-    assert envs.TPU_MINIMAX_M3_SP_CMM_PIECES == 1
+    assert envs.TPU_MINIMAX_M3_SP_CMM_PIECES == 0
     assert envs.TPU_MINIMAX_M3_SP_CMM_WINDOW == 0

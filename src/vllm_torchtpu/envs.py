@@ -96,7 +96,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_SP_QRS_MIN_TOKENS: int = 2048
     TPU_MINIMAX_M3_SP_CMM: str = ""
     TPU_MINIMAX_M3_SP_CMM_MIN_TOKENS: int = 4096
-    TPU_MINIMAX_M3_SP_CMM_PIECES: int = 1
+    TPU_MINIMAX_M3_SP_CMM_PIECES: int = 0
     TPU_MINIMAX_M3_SP_CMM_WINDOW: int = 0
     TPU_MINIMAX_M3_FP8_CAST_MIN_ROWS: int = 0
     TPU_MINIMAX_M3_FP8_CAST_SKIP: str = "shared_experts.gate_up_proj"
@@ -1059,9 +1059,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "TPU_MINIMAX_M3_SP_CMM_MIN_TOKENS", 4096
     ),
     # ag_matmul_e4m3 row pieces per half shard (each piece's matmul starts
-    # while the next is in flight: a shorter tail after the last transfer)
-    # and ring sends in flight per direction (0: all pieces of a step).
-    "TPU_MINIMAX_M3_SP_CMM_PIECES": env_nonnegative_int("TPU_MINIMAX_M3_SP_CMM_PIECES", 1),
+    # while the next is in flight: a shorter tail after the last transfer;
+    # 0: 128-row pieces) and ring sends in flight per direction (0: all
+    # pieces of a step).
+    "TPU_MINIMAX_M3_SP_CMM_PIECES": env_nonnegative_int("TPU_MINIMAX_M3_SP_CMM_PIECES", 0),
     "TPU_MINIMAX_M3_SP_CMM_WINDOW": env_nonnegative_int("TPU_MINIMAX_M3_SP_CMM_WINDOW", 0),
     # MiniMax-M3 e4m3 linears: token buckets of at least this many rows cast
     # the bf16 activations to e4m3 unscaled (clamped to +-448; no abs-max
