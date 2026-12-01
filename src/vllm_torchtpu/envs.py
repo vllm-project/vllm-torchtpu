@@ -115,6 +115,8 @@ if TYPE_CHECKING:
     USE_MOE_FUSED_EP_KERNEL: bool = False
     MOE_FUSED_EP_KERNEL_IMPL: str | None = None
     MOE_FUSED_EP_ENABLE_W4A8: bool = False
+    MOE_ADAPTIVE_COMBINE_LANDED: bool = False
+    MOE_ADAPTIVE_PREFILL_RUNGS: bool = False
     MOE_FUSED_EP_KERNEL_MIN_TOKENS: int = 1024
     MOE_FUSED_EP_V2_SHARDED_PLAN: bool = False
     MOE_FUSED_EP_SORTED_GATHER: bool = False
@@ -212,6 +214,24 @@ if TYPE_CHECKING:
     VLLM_TPU_MEGAKERNEL: str = ""
     VLLM_TPU_EXPERIMENTAL_USE_RUST: bool = False
     VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY: str = ""
+    VLLM_TPU_REASONING_COUNT_SKIP_TOOLS: bool = False
+    VLLM_TPU_SEGMENT_TOKENIZE: bool = False
+    VLLM_TPU_SEGMENT_TOKENIZE_CACHE_TOKENS: int = 33554432
+    VLLM_TPU_SEGMENT_TOKENIZE_VERIFY: bool = False
+    VLLM_TPU_ENVS_FREEZE: bool = False
+    VLLM_TPU_GIL_SWITCH_INTERVAL_US: int = 0
+    VLLM_TPU_LOG_POST_WARMUP_COMPILES: bool = False
+    VLLM_TPU_STALL_WATCHDOG_S: float = 0.0
+    VLLM_TPU_LOOP_LAG_WATCHDOG_S: float = 30.0
+    VLLM_TPU_FREEZE_PYSPY_S: float = 120.0
+    VLLM_TPU_KV_BUDGET_PIN_TOLERANCE: float = 0.0
+    VLLM_TPU_QSA_DCP_FINE_PREFIX: bool = False
+    VLLM_TPU_QSA_DCP_FINE_PREFIX_SEQ_TAIL: bool = False
+    VLLM_TPU_QSA_DCP_FINE_PREFIX_CONNECTOR: bool = False
+    VLLM_TPU_KV_COORD_TAIL_SCAN: bool = False
+    VLLM_TPU_KV_COORD_GROUP_REPLAY: bool = False
+    VLLM_TPU_PAW_SKIP_FULL: bool = False
+    VLLM_TPU_SPLIT_DIRECT_CALL: bool = False
 
 
 def env_with_choices(
@@ -912,6 +932,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Opt in to NVFP4 W4A8 in fused EP MoE v2. Requires the fused EP switch
     # above; defaults off so enabling fused EP alone preserves NVFP4 W4A16.
     "MOE_FUSED_EP_ENABLE_W4A8": env_bool("MOE_FUSED_EP_ENABLE_W4A8"),
+    # Fused EP MoE arrival combine (kernels/fused_moe/v2 combine kernel): land
+    # the whole arrival buffer in VMEM with a few contiguous DMAs and reduce
+    # from there, where it fits, instead of one DMA per arrival row.
+    # Bit-identical output. Default off.
+    "MOE_ADAPTIVE_COMBINE_LANDED": env_bool("MOE_ADAPTIVE_COMBINE_LANDED"),
+    # Adaptive fused EP MoE: emit the tail-tile height rungs on prefill-sized
+    # builds too (a routed expert spans several tiles there, but its last tile
+    # still rounds up to a full height). Default off.
+    "MOE_ADAPTIVE_PREFILL_RUNGS": env_bool("MOE_ADAPTIVE_PREFILL_RUNGS"),
     # Largest node-wide token count, out of the scheduler's cap, at or above
     # which the fused kernel is armed for the whole deployment. Decided once at
     # weight load, not per step: a per-step choice would need the token count
@@ -1368,6 +1397,93 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY": env_str(
         "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY", default=""
     ),
+    # API server: count a streamed response's reasoning tokens without
+    # re-parsing its tool calls (core/reasoning_count_patch.py). The full
+    # re-parse is quadratic in tool-argument length and freezes the server.
+    "VLLM_TPU_REASONING_COUNT_SKIP_TOOLS": env_bool(
+        "VLLM_TPU_REASONING_COUNT_SKIP_TOOLS"
+    ),
+    # API server: tokenize a prompt by its chat-template segments with a cache
+    # of segment tokenizations (segment_tokenize.py); multi-turn prompts then
+    # re-tokenize only their new segments.
+    "VLLM_TPU_SEGMENT_TOKENIZE": env_bool("VLLM_TPU_SEGMENT_TOKENIZE"),
+    # Token budget of that cache (~12 B/token: id pointers plus piece text).
+    "VLLM_TPU_SEGMENT_TOKENIZE_CACHE_TOKENS": env_int(
+        "VLLM_TPU_SEGMENT_TOKENIZE_CACHE_TOKENS", 33554432
+    ),
+    # Shadow-check segment tokenization against the full path on every
+    # request (logs mismatches, serves the full result).
+    "VLLM_TPU_SEGMENT_TOKENIZE_VERIFY": env_bool("VLLM_TPU_SEGMENT_TOKENIZE_VERIFY"),
+    # After warmup, the first read of each variable in a worker stores its value
+    # as a module attribute, so later reads skip the lazy parse
+    # (freeze_reads). Default off.
+    "VLLM_TPU_ENVS_FREEZE": env_bool("VLLM_TPU_ENVS_FREEZE"),
+    # sys.setswitchinterval in every vLLM process, in microseconds (0: keep
+    # Python's 5000). A shorter interval lets a thread waiting for the GIL
+    # (the step thread behind a host-side helper) take it sooner.
+    "VLLM_TPU_GIL_SWITCH_INTERVAL_US": env_nonnegative_int(
+        "VLLM_TPU_GIL_SWITCH_INTERVAL_US", 0
+    ),
+    # Log one WARNING per torch.compile compile after warmup (runner/compile_watch.py).
+    "VLLM_TPU_LOG_POST_WARMUP_COMPILES": env_bool(
+        "VLLM_TPU_LOG_POST_WARMUP_COMPILES", default=False
+    ),
+    # Dump all processes' stacks when no step starts for N s with live
+    # requests (stall_watchdog.py; read directly there, registered here).
+    "VLLM_TPU_STALL_WATCHDOG_S": env_float("VLLM_TPU_STALL_WATCHDOG_S", 0.0),
+    # With the stall watchdog on: dump the API server's stacks when its event
+    # loop blocks for N s (stall_watchdog.py; read directly there).
+    "VLLM_TPU_LOOP_LAG_WATCHDOG_S": env_float("VLLM_TPU_LOOP_LAG_WATCHDOG_S", 30.0),
+    # With the stall watchdog on: an out-of-process monitor runs py-spy dump
+    # --native on the API server and its children when a heartbeat or progress
+    # stops for N s (freeze_spy.py; read directly there; 0 disables).
+    "VLLM_TPU_FREEZE_PYSPY_S": env_float("VLLM_TPU_FREEZE_PYSPY_S", 120.0),
+    # Reuse the KV byte budget an earlier start with the same compile hash
+    # recorded (under VLLM_CACHE_ROOT) when it fits and is within this
+    # fraction of the measured budget, so the KV block count, and with it the
+    # backbone compile hash, is stable across restarts and a restored compile
+    # cache is actually read. 0 disables. Unset: the additional_config
+    # tpu_kv_budget_pin_tolerance value, default 0 (worker/kv_budget_pin.py).
+    "VLLM_TPU_KV_BUDGET_PIN_TOLERANCE": env_float(
+        "VLLM_TPU_KV_BUDGET_PIN_TOLERANCE", 0.0
+    ),
+    # With blocks split over ranks inside the model (Qwen3.8's main-KV DCP):
+    # prefix-cache hits at the hash unit (B) instead of the D*B scheduler block,
+    # with copy-on-write of a partially hit block
+    # (vllm_torchtpu/__init__.py _patch_vllm_qsa_dcp_fine_prefix_hits).
+    "VLLM_TPU_QSA_DCP_FINE_PREFIX": env_bool("VLLM_TPU_QSA_DCP_FINE_PREFIX"),
+    # With it: at request free, also register partial entries at the hash
+    # boundaries inside the request's last block (next turns resuming past the
+    # previous output), not only at the prompt's last boundary.
+    "VLLM_TPU_QSA_DCP_FINE_PREFIX_SEQ_TAIL": env_bool(
+        "VLLM_TPU_QSA_DCP_FINE_PREFIX_SEQ_TAIL"
+    ),
+    # With it: keep VLLM_TPU_QSA_DCP_FINE_PREFIX on when the KV connector is a
+    # CPU offloading one. Off: any KV connector turns the fine hits off.
+    "VLLM_TPU_QSA_DCP_FINE_PREFIX_CONNECTOR": env_bool(
+        "VLLM_TPU_QSA_DCP_FINE_PREFIX_CONNECTOR"
+    ),
+    # Scheduler: count a Mamba prefix hit's evictable blocks from its tail
+    # (the hit is [null] * k + [state]) instead of scanning every entry
+    # (core/kv_coord_replay.py). Exact. Host-only.
+    "VLLM_TPU_KV_COORD_TAIL_SCAN": env_bool(
+        "VLLM_TPU_KV_COORD_TAIL_SCAN", default=False
+    ),
+    # Scheduler: in the hybrid KV cache coordinator, run one Mamba "align"
+    # group of each same-spec set first and skip the others for a request
+    # when that call changed nothing and their per-request state is verified
+    # identical (core/kv_coord_replay.py). Exact. Host-only.
+    "VLLM_TPU_KV_COORD_GROUP_REPLAY": env_bool(
+        "VLLM_TPU_KV_COORD_GROUP_REPLAY", default=False
+    ),
+    # PrefixAwareScheduler: skip the warmth scoring (one prefix-cache lookup
+    # per waiting request, every step) when no seat is free and the whole
+    # queue fits the window; the admission order is unchanged.
+    "VLLM_TPU_PAW_SKIP_FULL": env_bool("VLLM_TPU_PAW_SKIP_FULL"),
+    # Every TorchTPU-compiled graph calls its split GraphModule and compiled
+    # pieces' forward directly when no nn.Module hook could run
+    # (compilation/split_direct_call.py).
+    "VLLM_TPU_SPLIT_DIRECT_CALL": env_bool("VLLM_TPU_SPLIT_DIRECT_CALL"),
 }
 
 
@@ -1400,6 +1516,43 @@ def enable_envs_cache() -> None:
     # Cache all environment variables
     for key in environment_variables:
         __getattr__(key)
+
+
+_freeze_hooks: list[Callable[[], None]] = []
+
+
+def register_freeze_hook(hook: Callable[[], None]) -> None:
+    """Run `hook` from freeze_reads (e.g. a model directory's own env module)."""
+    if hook not in _freeze_hooks:
+        _freeze_hooks.append(hook)
+
+
+def freeze_reads() -> None:
+    """VLLM_TPU_ENVS_FREEZE: from now on, the first read of a variable stores
+    its value as a module attribute, so later reads never reach __getattr__.
+
+    Values are computed lazily, on the same read that computed them before:
+    a variable that is never read is never parsed, and a malformed value
+    raises where it raised before. Call it once the process has finished
+    setting its environment (a worker after warmup). Registered freeze hooks
+    run too.
+    """
+    global __getattr__
+    for hook in _freeze_hooks:
+        hook()
+    if getattr(__getattr__, "_tpu_frozen", False):
+        return
+    module = sys.modules[__name__]
+
+    def _getattr_and_keep(name: str) -> Any:
+        if name in environment_variables:
+            value = environment_variables[name]()
+            setattr(module, name, value)
+            return value
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+    _getattr_and_keep._tpu_frozen = True  # type: ignore[attr-defined]
+    __getattr__ = _getattr_and_keep
 
 
 def __dir__() -> list[str]:

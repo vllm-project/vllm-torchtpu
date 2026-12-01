@@ -34,6 +34,9 @@ from vllm.v1.pool.late_interaction_runner import LateInteractionRunner
 
 import vllm_torchtpu as plugin
 from vllm_torchtpu import patch_registry, utils
+from vllm_torchtpu.runner import model_runner_registry
+from vllm_torchtpu.runner.model_adapters import ModelAdapter
+from vllm_torchtpu.runner.model_runner_registry import register_model_runner
 from vllm_torchtpu.runner.routed_experts import RoutedExpertsCapture
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.worker import cpu_pinning, tpu_worker
@@ -711,7 +714,10 @@ def _ep_dp_worker(monkeypatch, dp_size, expert_parallel, local, peer):
         t.clamp_(max=peer)
 
     monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
+    # No KV budget pin: the measured budget is the one under test.
+    monkeypatch.setenv("VLLM_TPU_KV_BUDGET_PIN_TOLERANCE", "0")
     worker = TPUWorker.__new__(TPUWorker)
+    worker.local_rank = 0
     worker.cache_config = SimpleNamespace(
         kv_cache_memory_bytes=None,
         resolved_gpu_memory_utilization=0.9,
@@ -722,7 +728,7 @@ def _ep_dp_worker(monkeypatch, dp_size, expert_parallel, local, peer):
     )
     worker.vllm_config = SimpleNamespace(kv_transfer_config=None)
     worker.devices = []
-    worker.model_runner = MagicMock(is_pooling_model=False)
+    worker.model_runner = MagicMock(is_pooling_model=False, model_adapter=None)
     # No KV connector, no LoRA and no buffered hand-off, so nothing is reserved.
     worker.model_runner.post_profile_hbm_reserves.return_value = utils.HbmReserves(
         kv_connector=0, lora_slot_write=0, pp_handoff=0, routed_experts=0
@@ -783,6 +789,40 @@ def test_determine_available_memory_reserves_the_pp_hand_off_buffers(monkeypatch
     )
 
     assert worker.determine_available_memory() == 6 * utils.GBYTES
+
+
+@pytest.mark.parametrize(
+    "sized, expected",
+    [
+        # None keeps the measured budget (7 GiB minus the 1 GiB reserve).
+        (None, 6),
+        # The adapter's number is the budget as is.
+        (5, 5),
+        (20, 20),
+    ],
+)
+def test_determine_available_memory_takes_the_model_adapter_budget(
+    monkeypatch, sized, expected
+):
+    """A model adapter that owns its cache may size it itself; its number
+    replaces the measured budget."""
+    worker = _ep_dp_worker(
+        monkeypatch, dp_size=1, expert_parallel=False, local=7 * utils.GBYTES, peer=0
+    )
+    worker.model_runner.post_profile_hbm_reserves.return_value = utils.HbmReserves(
+        kv_connector=utils.GBYTES, lora_slot_write=0, pp_handoff=0, routed_experts=0
+    )
+
+    class Adapter(ModelAdapter):
+        bind_model = begin_step = prepare_inputs = dummy_run = None
+        get_kv_cache_spec = initialize_kv_cache = None
+
+        def kv_cache_memory_budget(self):
+            return None if sized is None else sized * utils.GBYTES
+
+    worker.model_runner.model_adapter = Adapter()
+
+    assert worker.determine_available_memory() == expected * utils.GBYTES
 
 
 def test_out_of_memory_error_shows_the_lora_reserve(monkeypatch):
@@ -1303,3 +1343,81 @@ def _run_spawn_probes():
 
 if __name__ == "__main__":
     _run_spawn_probes()
+
+
+_RUNNER_ARCH = "ToyRunnerForCausalLM"
+
+
+class _OwnedRunner(TPUModelRunner):
+    """A model-owned runner class; built in place of TPUModelRunner."""
+
+
+def _init_device_worker(monkeypatch, architecture):
+    """A `_build_worker` worker whose `init_device` runs on CPU: distributed
+    init stubbed as in tests_omni/worker/test_tpu_ar_worker.py and the runner
+    constructor recording its arguments."""
+    vllm_config = _make_vllm_config()
+    vllm_config.parallel_config = ParallelConfig()
+    vllm_config.model_config.architecture = architecture
+    worker = _build_worker(vllm_config)
+    # Set by the WorkerBase.__init__ that _build_worker skips.
+    worker.distributed_init_method = "tcp://127.0.0.1:29500"
+    worker.is_driver_worker = True
+    worker.devices = [torch.device("cpu")]
+    for name, stub in (
+        ("init_distributed_environment", lambda **_: None),
+        ("ensure_model_parallel_initialized", lambda **_: None),
+        (
+            "get_pp_group",
+            lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True),
+        ),
+        ("vllm_utils.report_usage_stats", lambda *_: None),
+    ):
+        monkeypatch.setattr(f"vllm_torchtpu.worker.tpu_worker.{name}", stub)
+
+    def record_init(self, vllm_config, device, *, profiler_rank, profiler_world_size):
+        self.init_args = (vllm_config, device, profiler_rank, profiler_world_size)
+
+    monkeypatch.setattr(TPUModelRunner, "__init__", record_init)
+    return worker
+
+
+@pytest.mark.parametrize("registered", [False, True])
+def test_init_device_builds_the_registered_runner_for_its_architecture(
+    monkeypatch, registered
+):
+    """init_device builds the runner class registered for the model's
+    architecture, else the worker's model_runner_cls, with the same args."""
+    monkeypatch.setattr(model_runner_registry, "_RUNNERS", {})
+    if registered:
+        register_model_runner(_OwnedRunner, _RUNNER_ARCH)
+    worker = _init_device_worker(monkeypatch, _RUNNER_ARCH)
+    with patch.dict(os.environ):
+        worker.init_device()
+    runner = worker.model_runner
+    assert type(runner) is (_OwnedRunner if registered else TPUModelRunner)
+    assert runner.init_args == (
+        worker.vllm_config,
+        torch.device("cpu"),
+        worker.profile_rank,
+        worker.profile_world_size,
+    )
+
+
+def test_init_device_keeps_the_default_runner_for_other_architectures(monkeypatch):
+    monkeypatch.setattr(model_runner_registry, "_RUNNERS", {})
+    register_model_runner(_OwnedRunner, _RUNNER_ARCH)
+    worker = _init_device_worker(monkeypatch, "OtherForCausalLM")
+    with patch.dict(os.environ):
+        worker.init_device()
+    assert type(worker.model_runner) is TPUModelRunner
+
+
+def test_init_device_rejects_a_registered_runner_of_another_class(monkeypatch):
+    """A registered class that does not subclass model_runner_cls fails in
+    init_device, before anything is built."""
+    monkeypatch.setattr(model_runner_registry, "_RUNNERS", {})
+    register_model_runner(SimpleNamespace, _RUNNER_ARCH)
+    worker = _init_device_worker(monkeypatch, _RUNNER_ARCH)
+    with patch.dict(os.environ), pytest.raises(TypeError, match="does not subclass"):
+        worker.init_device()
