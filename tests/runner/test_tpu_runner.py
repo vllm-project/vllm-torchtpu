@@ -206,6 +206,7 @@ def test_pd_producer_only_builds_draft_context(producer, consumer, needed):
             scheduler_config=SimpleNamespace(async_scheduling=False),
         ),
     )
+    runner._reaches_prompt_tail = TPUModelRunner._reaches_prompt_tail.__get__(runner)
     output = SimpleNamespace(num_scheduled_tokens={"0": 2048})
     assert TPUModelRunner._needs_draft_proposals(runner, output) is needed
 
@@ -2697,13 +2698,14 @@ class TestInputStagingFence:
         group.layer_names = ["attn.0"]
         runner.attn_groups = [[group]]
 
-        for dp_lockstep in (False, True, False):
+        for run, dp_lockstep in enumerate((False, True, False)):
             TPUModelRunner._dummy_run(
                 runner, num_tokens=16, num_reqs=4, num_blocks=4, dp_lockstep=dp_lockstep
             )
-            # Only this run's staged table is still held, by its own fence.
+            # The first run stages the null block table, held only by its own
+            # fence; later runs reuse it on device and hold no host source.
             assert runner._unfenced_h2d_sources == []
-            assert len(runner._fenced_h2d_sources) == 1
+            assert len(runner._fenced_h2d_sources) == (1 if run == 0 else 0)
             assert runner._input_staging_fence is _FakeTpuEvent.instances[-1]
         assert len(_FakeTpuEvent.instances) == 3
         assert all(fence.synchronized == 1 for fence in _FakeTpuEvent.instances[:-1])
@@ -3496,6 +3498,7 @@ def test_runner_sampling_paths_draw_float32_uniform_noise(monkeypatch):
         _sampler_topk_candidates=lambda start, end, grammar: 0,
         sample_from_logits_func=fake_sample_from_logits,
         speculative_config=SimpleNamespace(num_speculative_tokens=1),
+        drafter=None,
     )
     spec_runner.rejection_sampler = MagicMock(side_effect=fake_rejection_sampler)
     spec_runner.rejection_sampler.synthetic_mode = False

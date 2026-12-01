@@ -28,6 +28,7 @@ def test_decode_captures_scheduled_drafts_and_native_prepare_shapes():
         execute_model=lambda scheduler: None,
         sample_tokens=lambda: None,
         _dp_coordinated_step=lambda *args, **kwargs: None,
+        _dp_end_step=lambda: None,
         drafter=SimpleNamespace(_prepare_dflash_inputs=prepare, block_size=5),
     )
     recorder = Recorder(runner, DECODE_SCENARIO, 0)
