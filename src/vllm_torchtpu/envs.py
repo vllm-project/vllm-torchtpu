@@ -216,6 +216,7 @@ if TYPE_CHECKING:
     VLLM_TPU_SRPT_ATTN_TILE_TOKENS: int = 32
     TPU_FUSED_ADD_RMSNORM_MIN_TOKENS: int = 0
     TPU_FUSED_ADD_RMSNORM_QUANT: bool = False
+    TPU_FP8_LINEAR_PALLAS_SITES: str = ""
 
 
 def env_with_choices(
@@ -1329,6 +1330,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # own quantization. Bit-identical. No effect when
     # TPU_FUSED_ADD_RMSNORM_MIN_TOKENS is 0: the runner logs a warning.
     "TPU_FUSED_ADD_RMSNORM_QUANT": env_bool("TPU_FUSED_ADD_RMSNORM_QUANT"),
+    # Comma-separated layer-prefix suffixes, matched on a "." boundary, for
+    # example "self_attn.o_proj". A matched per-channel FP8 dense linear that
+    # fp8_skinny.supports_weight() accepts (a TUNED shape, TPU v7x) runs calls of
+    # at most 16 rows on the fp8_skinny Pallas kernel and other calls on XLA.
+    # Outputs differ slightly from XLA (float32 accumulation). A matched width
+    # that is not a multiple of 128 keeps a zero-padded weight copy (16.5 MB more
+    # per layer for [6144, 2624]). Empty, the default, keeps XLA for every linear.
+    "TPU_FP8_LINEAR_PALLAS_SITES": env_str("TPU_FP8_LINEAR_PALLAS_SITES", ""),
 }
 
 

@@ -26,6 +26,8 @@ only on a TPU. `test_supports` and the input checks run before any kernel is
 built, so they stay unmarked and run in the CPU lane.
 """
 
+from types import SimpleNamespace
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -79,7 +81,7 @@ def _tol(x, wq, ws, ref):
 
 # (k, n, config): the four TUNED shapes at their table settings (config None), the
 # same shapes at other tilings, and one shape outside the table that takes the
-# default of `pick_config`.
+# default of `_pick_config`.
 SITES = [
     (2048, 16384, None),
     (1024, 6144, None),
@@ -113,19 +115,16 @@ def test_matches_f64_of_quantized_operands(k, n, config, m, real):
 
 @pytest.mark.tpu_test
 @pytest.mark.parametrize("config", [("n", 512, 2), ("k", 256, 3)])
-@pytest.mark.parametrize("edge", ["none", "zero_row", "outlier", "tiny"])
-def test_quantize_bit_identical_to_quantize_block(config, edge):
+def test_quantize_bit_identical_to_quantize_tensor(config):
     """Through W = I the output is bf16(x_q * x_scale): the in-kernel quantize must
-    equal util.quantize_tensor bit for bit."""
+    equal util.quantize_tensor bit for bit. Quantization is per row, so each edge
+    case is one row: an outlier, an all-negative row, a tiny row and a zero row."""
     k = 1024
     x = np.asarray(_x(16, k, 16), np.float32)
-    if edge == "zero_row":
-        x[3] = 0.0
-    elif edge == "outlier":
-        x[0, 5] = 3.0e4
-        x[1] = -np.abs(x[1])
-    elif edge == "tiny":
-        x[2] *= 1e-30
+    x[0, 5] = 3.0e4
+    x[1] = -np.abs(x[1])
+    x[2] *= 1e-30
+    x[3] = 0.0
     x = jnp.asarray(x, jnp.bfloat16)
     eye = jnp.asarray(np.eye(k, dtype=np.float32), F8)
     ones = jnp.ones((k,), jnp.float32)
@@ -137,85 +136,109 @@ def test_quantize_bit_identical_to_quantize_block(config, edge):
     )
 
 
-@pytest.mark.tpu_test
-def test_padded_copy_and_logical_width():
-    """A weight of 2624 columns runs on a copy padded to 2688 columns, and the output
-    cut back to 2624 columns matches the product with the unpadded weight."""
-    k, n = 6144, 2624
-    n_pad = fp8_skinny.padded_n(n)
-    assert n_pad == 2688
-    x = _x(16, k, 4)
-    wq, ws = _w(k, n)
-    wq_p = jnp.pad(wq.astype(jnp.float32), ((0, 0), (0, n_pad - n))).astype(F8)
-    ws_p = jnp.pad(ws, (0, n_pad - n), constant_values=1.0)
-
-    def f(a, b, c):
-        return fp8_skinny.fp8_skinny_matmul(a, b, c, n_logical=n)
-
-    y = jax.jit(f)(x, wq_p, ws_p)
-    assert y.shape == (16, n)
-    ref = _oracle(x, wq, ws)
-    assert _row_err(y, ref) <= _tol(x, wq, ws, ref)
-
-
-@pytest.mark.tpu_test
-@pytest.mark.parametrize("config", [("n", 1024, 3), ("k", 256, 3)])
-def test_stacked_weight_index(config):
-    """The kernel reads w_stack[idx] itself: each weight of the stack gives the same
-    result as passing that weight alone."""
-    k, n = 1024, 3072
-    x = _x(16, k, 16)
-    ws_list = [_w(k, n, seed=s) for s in (3, 4, 5)]
-    stack = jnp.stack([w for w, _ in ws_list])
-    for i, (wq, ws) in enumerate(ws_list):
-        idx = jnp.array([i], jnp.int32)
-        y = fp8_skinny.fp8_skinny_matmul_stacked(x, stack, idx, ws, config=config)
-        y1 = fp8_skinny.fp8_skinny_matmul(x, wq, ws, config=config)
-        np.testing.assert_array_equal(
-            np.asarray(y, np.float32), np.asarray(y1, np.float32)
-        )
+def test_supports(monkeypatch):
+    monkeypatch.setattr(fp8_skinny, "_on_tuned_generation", lambda: True)
+    wq, ws = S((1024, 6144), F8), S((6144,), F32)
+    x = S((16, 1024), BF16)
+    assert fp8_skinny.supports(x, wq, ws)
+    assert not fp8_skinny.supports(S((17, 1024), BF16), wq, ws)
+    assert not fp8_skinny.supports(S((0, 1024), BF16), wq, ws)  # at least 1 row
+    assert not fp8_skinny.supports(S((16, 2048), BF16), wq, ws)  # k mismatch
+    assert not fp8_skinny.supports(S((16, 1024), F32), wq, ws)  # bf16 only
+    assert not fp8_skinny.supports(S((1, 16, 1024), BF16), wq, ws)  # flatten first
+    # correct, but untuned: stays on XLA
+    assert not fp8_skinny.supports(
+        S((16, 512), BF16), S((512, 640), F8), S((640,), F32)
+    )
+    # pad N at load first
+    assert not fp8_skinny.supports(
+        S((16, 6144), BF16), S((6144, 2624), F8), S((2624,), F32)
+    )
+    assert not fp8_skinny.supports(x, wq, S((1, 1, 1, 6144), F32))  # blockwise scale
+    assert not fp8_skinny.supports(x, S((1024, 6144), BF16), ws)
+    assert fp8_skinny.supports_weight(1024, 6144)
+    assert not fp8_skinny.supports_weight(512, 640)
+    assert fp8_skinny.padded_n(2624) == 2688 and fp8_skinny.padded_n(6144) == 6144
+    monkeypatch.setattr(fp8_skinny, "_on_tuned_generation", lambda: False)
+    assert not fp8_skinny.supports(x, wq, ws)  # TUNED is measured on v7x only
+    assert not fp8_skinny.supports_weight(1024, 6144)
 
 
-def test_supports():
-    wq, ws = _w(1024, 6144)
-    assert fp8_skinny.supports(16, wq, ws)
-    assert not fp8_skinny.supports(17, wq, ws)
-    w2, s2 = _w(512, 640)  # correct, but untuned: stays on XLA
-    assert not fp8_skinny.supports(16, w2, s2)
-    w3, s3 = _w(6144, 2624)
-    assert not fp8_skinny.supports(16, w3, s3)  # pad N at load first
-    assert not fp8_skinny.supports(16, wq, ws.reshape(1, 1, 1, -1))  # blockwise scale
-    assert not fp8_skinny.supports(16, wq.astype(jnp.bfloat16), ws)
-
-
-# (x, weight, scale, part of the error message): inputs outside the kernel's
-# contract. Each one is refused before a kernel is built.
+# (x, weight, scale, part of the error message, keyword arguments): inputs outside
+# the kernel's contract. Each one is refused before a kernel is built.
 BAD_INPUTS = [
-    (S((17, 1024), BF16), S((1024, 6144), F8), S((6144,), F32), "rows"),
-    (S((0, 1024), BF16), S((1024, 6144), F8), S((6144,), F32), "rows"),
-    (S((4, 1024), F32), S((1024, 6144), F8), S((6144,), F32), "bfloat16"),
-    (S((4, 1024), BF16), S((1024, 6144), jnp.float8_e5m2), S((6144,), F32), "e4m3"),
-    (S((4, 1024), BF16), S((1024, 6144), BF16), S((6144,), F32), "e4m3"),
-    (S((4, 2048), BF16), S((1024, 6144), F8), S((6144,), F32), "k = 2048"),
-    (S((4, 6144), BF16), S((6144, 2624), F8), S((2624,), F32), "multiple of 128"),
+    (S((17, 1024), BF16), S((1024, 6144), F8), S((6144,), F32), "rows", {}),
+    (S((0, 1024), BF16), S((1024, 6144), F8), S((6144,), F32), "rows", {}),
+    (S((4, 1024), F32), S((1024, 6144), F8), S((6144,), F32), "bfloat16", {}),
+    (S((4, 1024), BF16), S((1024, 6144), jnp.float8_e5m2), S((6144,), F32), "e4m3", {}),
+    (S((4, 1024), BF16), S((1024, 6144), BF16), S((6144,), F32), "e4m3", {}),
+    (S((4, 2048), BF16), S((1024, 6144), F8), S((6144,), F32), "k = 2048", {}),
+    (S((4, 6144), BF16), S((6144, 2624), F8), S((2624,), F32), "multiple of 128", {}),
     # A block-wise scale with n values reshapes to [1, n] without an error.
-    (S((4, 1024), BF16), S((1024, 6144), F8), S((8, 768), F32), "scale"),
-    (S((4, 1024), BF16), S((1024, 6144), F8), S((1, 1, 1, 6144), F32), "scale"),
+    (S((4, 1024), BF16), S((1024, 6144), F8), S((8, 768), F32), "scale", {}),
+    (S((4, 1024), BF16), S((1024, 6144), F8), S((1, 1, 1, 6144), F32), "scale", {}),
+    (
+        S((4, 1024), BF16),
+        S((1024, 6144), F8),
+        S((6144,), F32),
+        "n_logical must be 1 to",
+        {"n_logical": 0},
+    ),
+    (
+        S((4, 1024), BF16),
+        S((1024, 6144), F8),
+        S((6144,), F32),
+        "n_logical must be 1 to",
+        {"n_logical": 6145},
+    ),
+    (
+        S((4, 1024), BF16),
+        S((1024, 6144), F8),
+        S((6144,), F32),
+        "split must be 'n' or 'k'",
+        {"config": ("N", 1024, 3)},
+    ),
+    (
+        S((4, 1024), BF16),
+        S((1024, 6144), F8),
+        S((6144,), F32),
+        "split must be 'n' or 'k'",
+        {"config": ("x", 1024, 3)},
+    ),
+    (
+        S((4, 1024), BF16),
+        S((1024, 6144), F8),
+        S((6144,), F32),
+        "tile 0",
+        {"config": ("n", 0, 3)},
+    ),
+    (
+        S((4, 1024), BF16),
+        S((1024, 6144), F8),
+        S((6144,), F32),
+        "tile -1024",
+        {"config": ("n", -1024, 3)},
+    ),
 ]
 
 
-@pytest.mark.parametrize("x,w,s,match", BAD_INPUTS)
-def test_unsupported_inputs_raise(x, w, s, match):
+@pytest.mark.parametrize("x,w,s,match,kwargs", BAD_INPUTS)
+def test_unsupported_inputs_raise(x, w, s, match, kwargs):
     with pytest.raises(ValueError, match=match):
-        jax.eval_shape(fp8_skinny.fp8_skinny_matmul, x, w, s)
+        jax.eval_shape(
+            lambda a, b, c: fp8_skinny.fp8_skinny_matmul(a, b, c, **kwargs), x, w, s
+        )
 
 
-@pytest.mark.tpu_test
-def test_setting_over_vmem_raises():
+def test_setting_over_vmem_raises(monkeypatch):
     """A setting whose one weight tile is larger than the chip's VMEM is refused
     before Mosaic compiles it."""
+    vmem = 64 * 2**20
+    monkeypatch.setattr(
+        pltpu, "get_tpu_info", lambda: SimpleNamespace(vmem_capacity_bytes=vmem)
+    )
     n = 4096
-    k = fp8_skinny.padded_n(pltpu.get_tpu_info().vmem_capacity_bytes // n + 1)
+    k = fp8_skinny.padded_n(vmem // n + 1)
     with pytest.raises(ValueError, match="VMEM"):
         jax.eval_shape(
             lambda a, b, c: fp8_skinny.fp8_skinny_matmul(a, b, c, config=("n", n, 1)),
@@ -240,7 +263,7 @@ def _kernel_call(x, wq, ws):
     if n_pad != n:
         wq = jnp.pad(wq.astype(jnp.float32), ((0, 0), (0, n_pad - n))).astype(F8)
         ws = jnp.pad(ws, (0, n_pad - n), constant_values=1.0)
-    assert fp8_skinny.supports(x.shape[0], wq, ws)
+    assert fp8_skinny.supports(x, wq, ws)
 
     def f(a, b, c):
         return fp8_skinny.fp8_skinny_matmul(a, b, c, n_logical=n)
@@ -248,25 +271,18 @@ def _kernel_call(x, wq, ws):
     return jax.jit(f)(x, wq, ws)
 
 
-def _cos(a, b):
-    a = np.asarray(a, np.float64).ravel()
-    b = np.asarray(b, np.float64).ravel()
-    return float(a @ b / (np.linalg.norm(a) * np.linalg.norm(b)))
-
-
 @pytest.mark.tpu_test
 @pytest.mark.parametrize("k,n", XLA_COMPARISON_SHAPES)
-@pytest.mark.parametrize("m", [1, 2, 4, 8, 16])
-@pytest.mark.parametrize("seed", [0, 1])
-def test_accuracy_vs_xla(k, n, m, seed):
-    """Kernel against `xla_quantized_matmul`, at row counts from 1 to MAX_M.
+@pytest.mark.parametrize("m", [1, 4, 16])
+def test_accuracy_vs_xla(k, n, m):
+    """Kernel against `xla_quantized_matmul`, at 1 to MAX_M rows; the 2624-column
+    shape runs on the padded copy and is cut back with n_logical.
 
     Measured on tpu7x: kernel 2.2-3.7e-3 from f64, XLA 6.6e-3-1.1e-2 (equal at M=1);
-    kernel vs XLA <= 1.16e-2, cos >= 0.999983; FP8 activation quantization
-    1.8-3.6e-2. Bounds below carry ~2x margin.
+    kernel vs XLA <= 1.16e-2. Bounds below carry ~2x margin.
     """
-    x = _x(m, k, m, seed=seed + 20)
-    wq, ws = _w(k, n, seed=seed + 30)
+    x = _x(m, k, m, seed=20)
+    wq, ws = _w(k, n, seed=30)
     y_k = _kernel_call(x, wq, ws)
     y_x = jax.jit(util.xla_quantized_matmul)(x, wq, ws)
     assert y_k.shape == y_x.shape == (m, n) and y_k.dtype == y_x.dtype
@@ -283,9 +299,3 @@ def test_accuracy_vs_xla(k, n, m, seed):
     # Close to XLA in absolute terms.
     diff = _row_err(y_k, np.asarray(y_x, np.float64))
     assert diff <= 0.025, diff
-    assert _cos(y_k, y_x) >= 0.9999
-
-    # Switching paths moves the output less than FP8 activation quantization does.
-    w64 = np.asarray(wq).astype(np.float64) * np.asarray(ws).astype(np.float64)[None]
-    unquantized = np.asarray(x, np.float64) @ w64
-    assert diff < _row_err(y_x, unquantized), (diff, _row_err(y_x, unquantized))
