@@ -133,6 +133,15 @@ def _versioned_subclass(base: type) -> type:
     return _Versioned
 
 
+def _host_array(block_table: Any) -> np.ndarray:
+    """The numpy view of `block_table`'s host tensor, made once per tensor."""
+    cpu = block_table.get_cpu_tensor()
+    cached = block_table.__dict__.get("_bt_host")
+    if cached is None or cached[0] is not cpu:
+        cached = block_table._bt_host = (cpu, cpu.numpy())
+    return cached[1]
+
+
 def ensure_tracked(block_table: Any) -> int:
     """Install row-version tracking on `block_table`; return its identity token.
 
@@ -276,12 +285,18 @@ class BlockTableDeltaStager:
                     if not 0 <= r < num_reqs or hi <= lo:
                         continue
                     if source is None:
-                        source = bt.get_cpu_tensor().numpy()
-                    new_row = source[row, lo:hi]
+                        source = _host_array(bt)
                     base = st.offset + r * tnb
-                    layout.mirror[base + lo : base + hi] = new_row
-                    idx.extend(range(base + lo, base + hi))
-                    vals.extend(new_row.tolist())
+                    if hi - lo == 1:  # one new block: skip the slice round trip
+                        value = int(source[row, lo])
+                        layout.mirror[base + lo] = value
+                        idx.append(base + lo)
+                        vals.append(value)
+                    else:
+                        new_row = source[row, lo:hi]
+                        layout.mirror[base + lo : base + hi] = new_row
+                        idx.extend(range(base + lo, base + hi))
+                        vals.extend(new_row.tolist())
                     st.versions[r] = bt._row_version[row]
                     st.nblocks[r] = last
                 st.mutations = mutations

@@ -446,9 +446,10 @@ def test_append_only_walk_reads_the_append_log(builders, monkeypatch):
     stager = runner._block_table_delta_stager
     for b in builders:
         b.bt.append_row([9], 0)
-    got = _stage(runner, 2, [13, 3, 0, 0], 4)
+        b.bt.append_row([10, 12], 1)
+    got = _stage(runner, 2, [13, 11, 0, 0], 4)
     assert stager.num_logged == len(builders)
-    want = _reference(builders, 2, [13, 3, 0, 0], 4, 0)
+    want = _reference(builders, 2, [13, 11, 0, 0], 4, 0)
     assert all(torch.equal(got[g], want[g]) for g in want)
     builders[0].bt.clear_row(1)  # a rewrite: that group diffs its rows
     for b in builders[1:]:
