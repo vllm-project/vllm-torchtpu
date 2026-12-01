@@ -182,3 +182,90 @@ def test_windowed_tile_calls_match_one_call():
             **common,
         )
     np.testing.assert_array_equal(np.asarray(scores), np.asarray(whole))
+
+
+# A CED decoder replay: 128 rows (one prompt's last sliding window) of one
+# request at a 120,000-token context, against the decoder source layer's
+# full width of 1,048,576 records (1M tokens at compress ratio 1).
+DEC_ROWS, DEC_WIDTH, DEC_CONTEXT, DEC_CANDIDATES = 128, 1048576, 120000, 64
+
+
+def _select_decoder(monkeypatch, small_batch_rungs, candidate_write):
+    monkeypatch.setenv("TPU_DEEPSEEK_V41_INDEXER_WIDTH_RUNGS", "1,2,3,4,6,8")
+    monkeypatch.setenv(
+        "TPU_DEEPSEEK_V41_INDEXER_SMALL_BATCH_RUNGS", "1" if small_batch_rungs else "0"
+    )
+    rng = np.random.default_rng(11)
+    layout = PackedFP8Layout(640, page_size=PAGE)
+    keys = jax.random.normal(jax.random.key(3), (layout.pages * PAGE, 128), jnp.bfloat16)
+    pool = _pack(keys, layout)
+    table = jnp.asarray(
+        rng.permutation(np.arange(DEC_WIDTH // PAGE) % layout.pages)[None, :].astype(
+            np.int32
+        )
+    )
+    q = jnp.asarray(rng.normal(size=(DEC_ROWS, 32, 128)), jnp.float8_e4m3fn)
+    weights = jnp.asarray(rng.uniform(0.01, 0.1, (DEC_ROWS, 32)), jnp.float32)
+    lengths = jnp.asarray(DEC_CONTEXT - DEC_ROWS + 1 + np.arange(DEC_ROWS), jnp.int32)
+    requests = jnp.zeros((DEC_ROWS,), jnp.int32)
+    candidates = jnp.full(
+        (DEC_ROWS, DEC_CANDIDATES if candidate_write else 0), -1, jnp.int32
+    )
+    layout_args = (layout.pages, layout.page_stride, layout.page_offset, PAGE)
+    select = jax.jit(
+        lambda q, w, n, c: select_fp8_indexer_jax(
+            q,
+            (pool,),
+            table,
+            w,
+            n,
+            c,
+            requests,
+            n.max().reshape(1),
+            jnp.asarray([0, DEC_ROWS], jnp.int32),
+            layout_args,
+            TOPK,
+            8,
+            candidate_write,
+            False,
+            True,
+            DEC_WIDTH,
+        )
+    )
+    selected, published = select(q, weights, lengths, candidates)
+    scores = fp8_paged_mqa_logits(
+        q,
+        pool,
+        weights,
+        lengths,
+        table,
+        query_start_loc=jnp.asarray([0, DEC_ROWS], jnp.int32),
+        max_model_len=131072,
+        q_scale=jnp.ones_like(weights),
+        query_size=PACKED_FP8_MQA_CONFIG.query_tile,
+        cache_layout=layout,
+    )
+    return np.asarray(selected), np.asarray(published), np.asarray(scores)
+
+
+@pytest.mark.parametrize("candidate_write", [False, True])
+def test_small_batch_narrowed_width_selects_records_of_equal_scores(
+    monkeypatch, candidate_write
+):
+    """The decoder-replay batch selects records of the same scores at 131,072
+    records (2 key tiles) as at the full 1,048,576, and publishes the same
+    candidate blocks. Selected ids are compared through their scores, because
+    tied scores make any of the tied records a valid pick."""
+    if jax.default_backend() != "tpu":
+        pytest.skip("Packed FP8 selection requires TPU")
+    full_sel, full_pub, scores = _select_decoder(monkeypatch, False, candidate_write)
+    narrow_sel, narrow_pub, _ = _select_decoder(monkeypatch, True, candidate_write)
+    rows = np.arange(DEC_ROWS)[:, None]
+
+    def picked(sel):
+        assert (sel >= 0).all() and (sel < DEC_CONTEXT).all()
+        return np.sort(scores[rows, sel], axis=1)
+
+    np.testing.assert_array_equal(picked(narrow_sel), picked(full_sel))
+    if candidate_write:
+        np.testing.assert_array_equal(np.sort(narrow_pub, 1), np.sort(full_pub, 1))

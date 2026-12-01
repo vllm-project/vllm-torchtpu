@@ -801,6 +801,42 @@ def _select_fp8_indexer_jax(
     return jnp.where(short, visible, selected), published
 
 
+def _select_small_batch_narrowed(arguments, key_tile, capacity, score_width):
+    """Score a small batch at the narrowest width that holds its longest context.
+
+    The chunked-prefill narrowing below needs several query chunks and no
+    candidate publication. A CED decoder replay (128 to 1,024 rows, the
+    last sliding window of each finishing prompt) and its candidate-source
+    layer (DeepSeek-V4.1 ``compress_ratio`` 1, so ``score_width`` is the
+    whole 1,048,576-token model length) fit neither: they scored every
+    record of the full width, about 8x the live context at a 120k-token
+    prompt. Records past a row's length score -inf and are never selected
+    or published, so a width that holds the longest live context selects
+    the same records (up to the order of tied scores, which the unordered
+    selection does not fix). The widths are the key-tile multiples listed in
+    TPU_DEEPSEEK_V41_INDEXER_WIDTH_RUNGS (default 1, 2, 4, 8); the full width
+    stays the last branch. Example: key tile 65,536, rungs 1,2,4,8 and a
+    longest context of 120,000 tokens score 131,072 records, not 1,048,576.
+    """
+    (q, banks, page_table, weights, lengths, candidates, requests, *_rest) = arguments
+    live = (requests >= 0) & (requests < page_table.shape[0])
+    longest = jnp.where(live, lengths, 0).max()
+    widths = sorted(
+        {
+            key_tile * n
+            for n in envs.TPU_DEEPSEEK_V41_INDEXER_WIDTH_RUNGS or (1, 2, 4, 8)
+        }
+        & set(range(key_tile, capacity, key_tile))
+    )
+    if not widths:
+        return _select_fp8_indexer_jax(*arguments, score_width)
+    index = jnp.sum(longest > jnp.asarray(widths, jnp.int32)).astype(jnp.int32)
+    branches = [
+        functools.partial(_select_fp8_indexer_jax, *arguments, w) for w in widths
+    ] + [functools.partial(_select_fp8_indexer_jax, *arguments, score_width)]
+    return jax.lax.switch(index, branches)
+
+
 def select_fp8_indexer_jax(
     q: jax.Array,
     banks: tuple[jax.Array, ...],
@@ -846,6 +882,16 @@ def select_fp8_indexer_jax(
         PACKED_FP8_MQA_CONFIG.query_tile,
         _INDEX_UNTILED_SCORE_ELEMENTS // max(capacity, 1),
     )
+    if (
+        envs.TPU_DEEPSEEK_V41_INDEXER_SMALL_BATCH_RUNGS
+        and (chunk >= q.shape[0] or candidate_write)
+        and width < score_width
+        and not sparse_logits
+        and unordered
+        and topk <= width
+        and jax.default_backend() == "tpu"
+    ):
+        return _select_small_batch_narrowed(arguments, width, capacity, score_width)
     if (
         width >= score_width
         or chunk >= q.shape[0]
