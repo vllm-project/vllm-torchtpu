@@ -722,6 +722,42 @@ def kv_early_poll_refusals(transfer_config: Any, connector: Any) -> list[str]:
     return why
 
 
+def kv_consumer_defer_refusals(transfer_config: Any, connector: Any) -> list[str]:
+    """Why VLLM_TPU_PD_CONSUMER_DEFER keeps the early previous-results wait
+    with this KV connector (empty: the wait may follow the draft launch, as it
+    does with no connector). sample_tokens keeps the early wait whenever a KV
+    connector exists, for the connector's save after the drafter. A pure KV
+    consumer (kv_role kv_consumer: a consumer and not a producer) on a Raiden
+    PD connector has no save there: its wait_for_save and save_kv_layer are
+    TPUConnector's no-ops, and KV leaves an engine only on a producer
+    (start_load_kv -> process_send_load). A producer, kv_both, an offloading
+    connector or a connector that overrides either save hook keeps the early
+    wait (q38 CDEFER)."""
+    from vllm_torchtpu.distributed.kv_transfer.tpu_connector import (
+        TPUConnector,
+        TPURaidenConnector,
+    )
+
+    why = []
+    if (
+        transfer_config is None
+        or not transfer_config.is_kv_consumer
+        or transfer_config.is_kv_producer
+    ):
+        why.append("only on a KV consumer that is not also a producer")
+    if not isinstance(connector, TPURaidenConnector):
+        why.append(
+            "only with a Raiden PD consumer connector, not "
+            + type(connector).__name__
+        )
+    else:
+        if type(connector).wait_for_save is not TPUConnector.wait_for_save:
+            why.append(type(connector).__name__ + " has a save path (wait_for_save)")
+        if type(connector).save_kv_layer is not TPUConnector.save_kv_layer:
+            why.append(type(connector).__name__ + " has a save path (save_kv_layer)")
+    return why
+
+
 def _build_kv_connector_output(
     *,
     finished_sending: set[str] | None,
@@ -1664,6 +1700,31 @@ class TPUModelRunner(GPUModelRunner):
         before."""
         self.maybe_wait_for_kv_save()
         self._kv_early_poll_result = self.get_finished_kv_transfers(scheduler_output)
+
+    def _pd_consumer_defer(self) -> bool:
+        """VLLM_TPU_PD_CONSUMER_DEFER engaged on this runner (q38 CDEFER): the
+        previous-results wait follows the draft launch on a pure KV consumer
+        with no save path (kv_consumer_defer_refusals). Decided once, at the
+        first step that asks; sample_tokens asks only with a KV connector
+        present. The same on every rank: the key and the KV transfer config
+        are. A refusal keeps the stock early wait and logs why, once."""
+        on = self.__dict__.get("_pd_consumer_defer_on")
+        if on is None:
+            connector = get_kv_transfer_group()
+            why = kv_consumer_defer_refusals(
+                self.vllm_config.kv_transfer_config, connector
+            )
+            on = not why
+            logger.info(
+                "q38 CDEFER engaged=%d connector=%s%s",
+                int(on),
+                type(connector).__name__,
+                " (previous-results wait after the draft launch)"
+                if on
+                else " (early wait kept: " + "; ".join(why) + ")",
+            )
+            self._pd_consumer_defer_on = on
+        return on
 
     def kv_connector_no_forward(
         self, scheduler_output, vllm_config
@@ -6010,11 +6071,19 @@ class TPUModelRunner(GPUModelRunner):
         # draft reads depends on the rollback it feeds (the draft seeds on
         # device; host tokens are read for partial prefills only, i.e. from
         # the prompt), so wait after the launch instead. With a KV connector
-        # keep the early wait: the save below relies on it.
+        # keep the early wait: the save below relies on it. q38 CDEFER
+        # (VLLM_TPU_PD_CONSUMER_DEFER, default off): a pure KV consumer whose
+        # connector has no save path (kv_consumer_defer_refusals) defers too.
+        # Its save below is TPUConnector's no-op, and the deferred load submit,
+        # the early poll, the save and the poll keep their places relative to
+        # the wait; only the draft launch moves ahead of it.
         defer_prev_wait = (
             self.scheduler_config.async_scheduling
             and envs.VLLM_TPU_DEFER_PREV_RESULTS_WAIT
-            and not has_kv_transfer_group()
+            and (
+                not has_kv_transfer_group()
+                or (envs.VLLM_TPU_PD_CONSUMER_DEFER and self._pd_consumer_defer())
+            )
         )
         host_phases.mark("token_d2h_bookkeeping")
         if envs.QWEN4_EXP_PD_DEFER_LOAD_SUBMIT or envs.QWEN4_EXP_PD_LANDX_DEFER_REPACK:

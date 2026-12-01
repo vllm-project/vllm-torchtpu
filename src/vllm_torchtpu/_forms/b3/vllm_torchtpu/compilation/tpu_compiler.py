@@ -313,6 +313,11 @@ _TPU_COMPILE_ENV_IGNORED = {
     # before the previous-results wait instead of after the drafter): host
     # order only; every program and input is the same.
     "QWEN4_EXP_PD_EARLY_POLL",
+    # Whether a pure PD consumer launches its draft before the previous-results
+    # wait (q38 CDEFER, runner kv_consumer_defer_refusals): host order only;
+    # every program and input is the same. Ignored, so the key, set or unset,
+    # leaves the env factors and so every compile cache key unchanged.
+    "VLLM_TPU_PD_CONSUMER_DEFER",
     # Per-step host phase logging (runner/host_phases.py).
     "VLLM_TPU_HOST_PHASES",
     # q38 L4 D98 / X-H14-D98R direct cache-entry dispatch, guard memo, GLOBAL_STATE guard
