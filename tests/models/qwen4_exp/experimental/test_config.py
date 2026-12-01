@@ -107,6 +107,27 @@ def test_ssm_dtype_uses_checkpoint_default_and_preserves_explicit_override(
     assert model_config.gdn_cache_spec(cfg).dtypes == (torch.float32, expected)
 
 
+@pytest.mark.parametrize("user", [None, False, True])
+def test_config_hook_defaults_cpu_pinning_on_and_keeps_user_choice(monkeypatch, user):
+    from vllm.config import CacheConfig
+
+    from vllm_torchtpu.models.qwen4_exp.experimental import config as model_config
+    from vllm_torchtpu.worker import cpu_pinning
+
+    cfg = config()
+    cfg.model_config.multimodal_config = None
+    cfg.parallel_config.ubatch_size = 1
+    cfg.cache_config = CacheConfig(
+        block_size=128, enable_prefix_caching=False, gpu_memory_utilization=0.9
+    )
+    if user is not None:
+        cfg.additional_config[cpu_pinning.KEY] = user
+    monkeypatch.setattr(model_config, "use_unified_pool", lambda: False)
+    monkeypatch.setattr(model_config, "native_cache_capacity", lambda cfg: 32)
+    model_config.TPUQwen4ExpConfig.verify_and_update_config(cfg)
+    assert cpu_pinning.enabled(cfg) is (True if user is None else user)
+
+
 @pytest.mark.parametrize(
     "override,expected", [(None, True), (True, True), (False, False)]
 )

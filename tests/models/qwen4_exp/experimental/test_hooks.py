@@ -59,9 +59,6 @@ def test_register_takes_over_qwen4_exp_architectures(monkeypatch):
             "vllm_torchtpu.runner.model_adapters.register_model_adapter"
         ) as model_adapter,
         mock.patch(
-            "vllm_torchtpu.worker.cpu_pinning.register_cpu_pinning"
-        ) as cpu_pinning,
-        mock.patch(
             "vllm_torchtpu.spec_decode.proposer_registry.register_draft_proposer"
         ) as draft_proposer,
         mock.patch(
@@ -80,7 +77,6 @@ def test_register_takes_over_qwen4_exp_architectures(monkeypatch):
     assert set(registered) == {*hooks.QWEN4_EXP_ARCHITECTURES, "Qwen4ExpMTP"}
     assert set(config_map) == set(hooks.QWEN4_EXP_ARCHITECTURES)
     assert cache_key.call_args.args == ("qwen4_exp",)
-    assert cpu_pinning.call_args.args == ("numa", *hooks.QWEN4_EXP_ARCHITECTURES)
     adapter_archs, make_adapter = model_adapter.call_args.args
     assert set(adapter_archs) == set(hooks.QWEN4_EXP_ARCHITECTURES)
     assert make_adapter is hooks._make_adapter

@@ -89,11 +89,6 @@ def register() -> None:
 
     _install_block_table_version()
 
-    # Served on every agentx config: each worker pinned to its chip's node.
-    from vllm_torchtpu.worker.cpu_pinning import register_cpu_pinning
-
-    register_cpu_pinning("numa", *QWEN4_EXP_ARCHITECTURES)
-
     # The MTP draft runs on this directory's copy of the EAGLE/MTP proposer.
     from vllm_torchtpu.spec_decode.proposer_registry import register_draft_proposer
 
