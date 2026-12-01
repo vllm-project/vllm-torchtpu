@@ -45,6 +45,7 @@ from vllm_torchtpu.roofline import (
     count_layer_types,
     dtypes_from_hf_config,
     from_hf_config,
+    offloaded_host_table_params,
     param_counts,
     pass_costs,
     pp_stage_layer_scale,
@@ -682,13 +683,22 @@ def test_audit_hf_config_locked_fixtures_tier0_and_param_parity(
         router=1.0,
         lm_head=1.0,
     )
+    empty_kv = SeqKvLayout(seqs_per_dp=0, context=0)
     hbm_unit = hbm_breakdown_per_core_bytes(
         audit.geometry,
         unit_dtypes,
         Parallel(tp=1, pp=1, ep=1),
-        SeqKvLayout(seqs_per_dp=0, context=0),
+        empty_kv,
     )
-    assert abs(audit.param_counts.total_params - hbm_unit.weights) <= _UNIT_BYTE_TOL
+    offloaded_host_tables = offloaded_host_table_params(
+        audit.geometry, empty_kv.host_table_residency
+    )
+    assert (
+        abs(
+            (audit.param_counts.total_params - offloaded_host_tables) - hbm_unit.weights
+        )
+        <= _UNIT_BYTE_TOL
+    )
     assert (
         0.0
         < audit.param_counts.active_params_per_token

@@ -50,6 +50,12 @@ from .constants import (
     UNKNOWN_THINK_TIME_WARNING,
 )
 from .crossover import prune_sweep_candidates, sweep_prefix_hit_crossovers
+from .geometry import (
+    HostTableResidency,
+    balanced_pp_stage_ranges,
+    draft_layer_geometry,
+    slice_geometry_layers,
+)
 from .memory import (
     HbmBreakdown,
     KvFitInput,
@@ -59,7 +65,14 @@ from .memory import (
     kv_bytes_per_core_parts,
     kv_capacity_and_hit_rate,
 )
-from .modules import Dtypes, Parallel, StepShape
+from .modules import (
+    Dtypes,
+    Parallel,
+    StepShape,
+    draft_kv_dtypes,
+    draft_parallel_for_geometry,
+    kv_group_for_tp,
+)
 from .occupancy import ExpertActivationModel
 from .partition import (
     PpStageOptions,
@@ -97,7 +110,7 @@ from .step import (
     UnpaddedFloorOptions,
     spec_cycle_floor,
     step_floor,
-    unpadded_strict_resource_buckets,
+    unpadded_strict_resource_buckets_with_pcie,
 )
 
 if TYPE_CHECKING:
@@ -237,6 +250,15 @@ def build_example_scenario(
             if overrides_val.kv_offload_gb is None
             else overrides_val.kv_offload_gb
         ),
+        execution=base.execution
+        if overrides_val.execution is None
+        else overrides_val.execution,
+        host_table_residency=base.host_table_residency
+        if overrides_val.host_table_residency is None
+        else overrides_val.host_table_residency,
+        prefill_draft=base.prefill_draft
+        if overrides_val.prefill_draft is None
+        else overrides_val.prefill_draft,
     )
 
 
@@ -287,6 +309,7 @@ class SolveOptions:
     activation_model: ExpertActivationModel = field(
         default_factory=ExpertActivationModel
     )
+    draft_config_source: str | None = None
 
     def __post_init__(self) -> None:
         """Validate non-negative physical constraint overrides."""
@@ -399,11 +422,7 @@ def valid_kv_splits_for_tp(geometry: ModelGeometry, tp: int) -> tuple[int, ...]:
     has_kv = geometry.num_kv_heads > 0 or geometry.kv_lora_rank > 0
     if not has_kv:
         return (1,)
-    kv_group = (
-        max(1, tp // geometry.num_kv_heads)
-        if geometry.num_kv_heads > 0 and geometry.kv_lora_rank == 0
-        else tp
-    )
+    kv_group = kv_group_for_tp(geometry, tp)
     return _divisors(kv_group) if kv_group > 1 else (1,)
 
 
@@ -775,45 +794,78 @@ def _count_disagg_ratio_slots(
 _SOLVER_CACHE_MAXSIZE: Final[int] = 8192
 
 
+def _scen_kv(scenario: TrafficScenario, seqs: int, ctx: int) -> SeqKvLayout:
+    """Build SeqKvLayout carrying scenario host-table residency and KV offload."""
+    return SeqKvLayout(
+        seqs,
+        ctx,
+        host_table_residency=scenario.host_table_residency,
+        kv_offload_enabled=scenario.kv_offload_gb > 0.0,
+    )
+
+
 @lru_cache(maxsize=_SOLVER_CACHE_MAXSIZE)
 def _hbm_linear_terms(
     geometry: ModelGeometry,
     dtypes: Dtypes,
     parallel: Parallel,
-    ctx_full: int,
+    layout: SeqKvLayout,
     chip: ChipSpec,
 ) -> tuple[float, float, float]:
     """Return (weight_bytes, kv_bytes_per_seq, state_bytes_per_seq) on one core."""
     if parallel.pp <= 1:
+        layout_zero = SeqKvLayout(
+            0,
+            0,
+            host_table_residency=layout.host_table_residency,
+            kv_offload_enabled=layout.kv_offload_enabled,
+        )
         bd0 = hbm_breakdown_per_core_bytes(
-            geometry, dtypes, parallel, SeqKvLayout(0, 0), chip=chip
+            geometry, dtypes, parallel, layout_zero, chip=chip
         )
         bd1 = hbm_breakdown_per_core_bytes(
-            geometry, dtypes, parallel, SeqKvLayout(1, ctx_full), chip=chip
+            geometry, dtypes, parallel, layout, chip=chip
         )
         return (bd0.weights, bd1.kv, bd1.state)
     even_cap = max(1, math.ceil(geometry.num_layers / parallel.pp))
+    pp_opts_even = PpStageOptions(
+        max_stage_layers=even_cap,
+        include_mtp_kv=layout.include_mtp_kv,
+        host_table_residency=layout.host_table_residency,
+        kv_offload_enabled=layout.kv_offload_enabled,
+    )
     pp_part, _bd, _last_b, pp_feas = pp_stage_breakdowns(
         geometry,
         dtypes,
         parallel,
-        (ctx_full, 1),
-        options=PpStageOptions(max_stage_layers=even_cap),
+        (layout.context, 1),
+        options=pp_opts_even,
         chip=chip,
+    )
+    pp_opts = PpStageOptions(
+        include_mtp_kv=layout.include_mtp_kv,
+        host_table_residency=layout.host_table_residency,
+        kv_offload_enabled=layout.kv_offload_enabled,
     )
     if not pp_feas or not pp_part:
         pp_part, _bd, _last_b, pp_feas = pp_stage_breakdowns(
             geometry,
             dtypes,
             parallel,
-            (ctx_full, 1),
-            options=PpStageOptions(),
+            (layout.context, 1),
+            options=pp_opts,
             chip=chip,
         )
     if not pp_feas or not pp_part:
         return (math.inf, 0.0, 0.0)
     per_stage = pp_stage_per_stage_breakdowns(
-        geometry, dtypes, parallel, (ctx_full, 1), pp_part, chip=chip
+        geometry,
+        dtypes,
+        parallel,
+        (layout.context, 1),
+        pp_part,
+        options=pp_opts,
+        chip=chip,
     )
     return (
         max(bd.weights for bd in per_stage),
@@ -1010,6 +1062,8 @@ class _PrefillOption:
     pp_stage_partition: tuple[int, ...] | None = None
     state_per_seq_b: float | None = None
     alt_sp: _PrefillOption | None = None
+    offload_kv_bytes_per_tok: float | None = None
+    offload_fixed_kv_per_seq_b: float | None = None
 
 
 @dataclass(frozen=True)
@@ -1028,6 +1082,8 @@ class _DisaggDecodeState:
     pp_stage_partition: tuple[int, ...] | None = None
     pp_part_opt: tuple[int, ...] | None = None
     alt_sp: _DisaggDecodeState | None = None
+    offload_kv_bytes_per_tok: float | None = None
+    offload_fixed_kv_per_seq_b: float | None = None
 
 
 @dataclass(frozen=True)
@@ -1043,6 +1099,8 @@ class _MixedPointBounds:
     state_per_seq_b: float | None = None
     pp_stage_partition: tuple[int, ...] | None = None
     pp_part_opt: tuple[int, ...] | None = None
+    offload_kv_bytes_per_tok: float | None = None
+    offload_fixed_kv_per_seq_b: float | None = None
 
 
 @dataclass(frozen=True)
@@ -1353,25 +1411,18 @@ class _BoundDecodeInput:
     shared_prefix_tokens: int = 0
 
 
-def _shared_prefix_tokens(scenario: TrafficScenario) -> int:
-    """Return rounded shared-prefix token count for one scenario."""
-    return round(scenario.prefix_hit_rate * scenario.isl)
-
-
-def _resolve_spec_k(
-    geometry: ModelGeometry,
-    scenario: TrafficScenario,
-    spec_k: int | None = None,
-) -> int:
-    """Resolve effective speculative draft step count without touching estimates."""
-    if spec_k is not None:
-        return spec_k
-    if scenario.spec_tokens is not None:
-        return scenario.spec_tokens
-    effective_accept_len = max(1.0, scenario.accept_len)
-    if effective_accept_len > 1.0:
-        return max(geometry.mtp_layers, math.ceil(effective_accept_len) - 1)
-    return 0
+def _swa_shared_priv_kv(
+    sliding_window: int,
+    swa_per_token: float,
+    shared_tokens: float,
+    avg_priv_tokens: float,
+) -> tuple[float, float]:
+    """Split fixed sliding-window KV bytes per sequence into shared and private."""
+    if sliding_window <= 0 or swa_per_token <= 0.0:
+        return 0.0, 0.0
+    priv_swa = min(avg_priv_tokens, float(sliding_window))
+    shared_swa = max(0.0, min(shared_tokens, float(sliding_window) - priv_swa))
+    return shared_swa * swa_per_token, priv_swa * swa_per_token
 
 
 def _resolve_decode_pp_stages(
@@ -1381,15 +1432,20 @@ def _resolve_decode_pp_stages(
     include_mtp_kv: bool,
 ) -> tuple[tuple[int, ...], tuple[HbmBreakdown, ...]] | None:
     """Resolve contiguous PP partition and per-stage HBM breakdowns at c=1."""
+    scenario = eval_context.scenario
+    kv_offload = scenario.kv_offload_gb > 0.0
+    pp_opts = PpStageOptions(
+        include_mtp_kv=include_mtp_kv,
+        host_table_residency=scenario.host_table_residency,
+        kv_offload_enabled=kv_offload,
+    )
     even_cap = max(1, math.ceil(eval_context.geometry.num_layers / parallel.pp))
     pp_part, hbm_bd, _last_b, pp_feas = pp_stage_breakdowns(
         eval_context.geometry,
         eval_context.dtypes,
         parallel,
         (eval_context.ctx_full, 1),
-        options=PpStageOptions(
-            max_stage_layers=even_cap, include_mtp_kv=include_mtp_kv
-        ),
+        options=replace(pp_opts, max_stage_layers=even_cap),
         chip=eval_context.chip,
     )
     if not pp_feas or hbm_bd.total > eval_context.hbm_limit_b:
@@ -1398,7 +1454,7 @@ def _resolve_decode_pp_stages(
             eval_context.dtypes,
             parallel,
             (eval_context.ctx_full, 1),
-            options=PpStageOptions(include_mtp_kv=include_mtp_kv),
+            options=pp_opts,
             chip=eval_context.chip,
         )
     if not pp_feas or not pp_part:
@@ -1409,7 +1465,7 @@ def _resolve_decode_pp_stages(
         parallel,
         (eval_context.ctx_full, 1),
         pp_part,
-        options=PpStageOptions(include_mtp_kv=include_mtp_kv),
+        options=pp_opts,
         chip=eval_context.chip,
     )
     return pp_part, per_stage
@@ -1423,39 +1479,63 @@ def _stage_steady_state_cap(
 ) -> int:
     """Compute steady-state HBM sequence cap for one pipeline stage."""
     w_stage_b, state_stage_b = stage_static_b
-    h_rate = eval_context.scenario.prefix_hit_rate
-    shared_toks = h_rate * float(eval_context.scenario.isl)
-    avg_priv_toks = (1.0 - h_rate) * float(eval_context.scenario.isl) + (
-        float(_decode_tokens(eval_context.scenario.osl)) / 2.0
+    dtypes = eval_context.dtypes
+    chip = eval_context.chip
+    scenario = eval_context.scenario
+    h_rate = scenario.prefix_hit_rate
+    shared_toks = h_rate * float(scenario.isl)
+    avg_priv_toks = (1.0 - h_rate) * float(scenario.isl) + (
+        float(_decode_tokens(scenario.osl)) / 2.0
     )
-    include_mtp_kv = eval_context.spec_k > 0
+    include_mtp_kv = eval_context.spec_k > 0 and stage_geom.draft is None
     full_kv_per_tok, _ = kv_bytes_per_core_parts(
         stage_geom,
-        dtypes=eval_context.dtypes,
+        dtypes=dtypes,
         parallel=par1,
         ctx_tokens=0,
         physical=False,
         include_mtp_kv=include_mtp_kv,
-        chip=eval_context.chip,
+        chip=chip,
+        kv_offload_enabled=False,
     )
+    shared_kv = shared_toks * full_kv_per_tok
+    avg_priv_kv = avg_priv_toks * full_kv_per_tok
+    draft = stage_geom.draft
     if stage_geom.sliding_window > 0:
-        _, swa_per_tok = kv_bytes_per_core_parts(
-            stage_geom,
-            eval_context.dtypes,
+        target_geom = (
+            replace(stage_geom, draft=None) if draft is not None else stage_geom
+        )
+        _, target_swa_per_tok = kv_bytes_per_core_parts(
+            target_geom,
+            dtypes,
             par1,
             1,
             physical=False,
-            include_mtp_kv=include_mtp_kv,
-            chip=eval_context.chip,
+            chip=chip,
+            kv_offload_enabled=False,
         )
-        swa_win = float(stage_geom.sliding_window)
-        priv_swa = min(avg_priv_toks, swa_win)
-        shared_swa = max(0.0, min(shared_toks, swa_win - priv_swa))
-        shared_kv = shared_toks * full_kv_per_tok + shared_swa * swa_per_tok
-        avg_priv_kv = avg_priv_toks * full_kv_per_tok + priv_swa * swa_per_tok
-    else:
-        shared_kv = shared_toks * full_kv_per_tok
-        avg_priv_kv = avg_priv_toks * full_kv_per_tok
+        target_shared_swa_b, target_priv_swa_b = _swa_shared_priv_kv(
+            target_geom.sliding_window, target_swa_per_tok, shared_toks, avg_priv_toks
+        )
+        shared_kv += target_shared_swa_b
+        avg_priv_kv += target_priv_swa_b
+    if draft is not None:
+        draft_geom = draft_layer_geometry(stage_geom)
+        if draft_geom.sliding_window > 0:
+            _, draft_swa_per_tok = kv_bytes_per_core_parts(
+                draft_geom,
+                draft_kv_dtypes(stage_geom, dtypes),
+                draft_parallel_for_geometry(draft_geom, par1),
+                1,
+                physical=False,
+                chip=chip,
+                kv_offload_enabled=False,
+            )
+            draft_shared_swa_b, draft_priv_swa_b = _swa_shared_priv_kv(
+                draft_geom.sliding_window, draft_swa_per_tok, shared_toks, avg_priv_toks
+            )
+            shared_kv += draft_shared_swa_b
+            avg_priv_kv += draft_priv_swa_b
     avail = eval_context.hbm_limit_b - w_stage_b - shared_kv
     if avail < 0.0:
         return 0
@@ -1474,25 +1554,31 @@ def _steady_state_batch_cap_phys(
     geometry = eval_context.geometry
     dtypes = eval_context.dtypes
     chip = eval_context.chip
+    scenario = eval_context.scenario
     include_mtp_kv = eval_context.spec_k > 0
     if parallel.pp <= 1:
         w_base_phys = hbm_breakdown_per_core_bytes(
             geometry,
             dtypes,
             parallel,
-            SeqKvLayout(0, 0, include_mtp_kv=include_mtp_kv),
+            _scen_kv(scenario, 0, 0),
             chip=chip,
         ).weights
         state_phys = hbm_breakdown_per_core_bytes(
             geometry,
             dtypes,
             parallel,
-            SeqKvLayout(1, 0, include_mtp_kv=include_mtp_kv),
+            replace(_scen_kv(scenario, 1, 0), include_mtp_kv=include_mtp_kv),
             chip=chip,
         ).state
         return _stage_steady_state_cap(
             eval_context, geometry, parallel, (w_base_phys, state_phys)
         )
+    pp_opts = PpStageOptions(
+        include_mtp_kv=include_mtp_kv,
+        host_table_residency=scenario.host_table_residency,
+        kv_offload_enabled=scenario.kv_offload_gb > 0.0,
+    )
     if pp_part is None:
         resolved = _resolve_decode_pp_stages(
             eval_context, parallel, include_mtp_kv=include_mtp_kv
@@ -1507,7 +1593,7 @@ def _steady_state_batch_cap_phys(
             parallel,
             (0, 1),
             pp_part,
-            options=PpStageOptions(include_mtp_kv=include_mtp_kv),
+            options=pp_opts,
             chip=chip,
         )
     par1 = replace(parallel, pp=1)
@@ -1548,6 +1634,8 @@ def _eval_bound_decode_floor(bound_in: _BoundDecodeInput, batch: int) -> StepFlo
                 context=bound_in.ctx_mid,
                 spec_k=bound_in.spec_k,
                 shared_prefix_tokens=bound_in.shared_prefix_tokens,
+                execution=bound_in.scenario.execution,
+                host_table_residency=bound_in.scenario.host_table_residency,
             ),
             opts,
         )
@@ -1559,6 +1647,8 @@ def _eval_bound_decode_floor(bound_in: _BoundDecodeInput, batch: int) -> StepFlo
             batch=batch,
             context=bound_in.ctx_mid,
             shared_prefix_tokens=bound_in.shared_prefix_tokens,
+            execution=bound_in.scenario.execution,
+            host_table_residency=bound_in.scenario.host_table_residency,
         ),
         opts,
     )
@@ -1586,10 +1676,17 @@ def _eval_pp_bound_decode_cycle(
     mm_b = max(sf_mb.matmul_bound_s, sf_full.matmul_bound_s / pp_f)
     vec_b = max(sf_mb.vector_bound_s, sf_full.vector_bound_s / pp_f)
     coll_b = max(sf_mb.coll_bound_s, sf_full.coll_bound_s / pp_f)
+    pcie_s = max(sf_mb.pcie_s, sf_full.pcie_s / pp_f)
     hard_s = max(
-        sf_mb.hard_floor_s, sf_full.hard_floor_s / pp_f, hbm_b, mm_b, vec_b, coll_b
+        sf_mb.hard_floor_s,
+        sf_full.hard_floor_s / pp_f,
+        hbm_b,
+        mm_b,
+        vec_b,
+        coll_b,
+        pcie_s,
     )
-    env_s = max(sf_mb.envelope_floor_s, sf_full.envelope_floor_s / pp_f)
+    env_s = max(sf_mb.envelope_floor_s, sf_full.envelope_floor_s / pp_f, pcie_s)
     return replace(
         sf_mb,
         hard_floor_s=hard_s,
@@ -1598,6 +1695,7 @@ def _eval_pp_bound_decode_cycle(
         matmul_bound_s=mm_b,
         vector_bound_s=vec_b,
         coll_bound_s=coll_b,
+        pcie_s=pcie_s,
     )
 
 
@@ -1670,6 +1768,8 @@ def _disagg_kv_xfer_floor_s(
             eff_isl_floor,
             physical_kv_layout=False,
             include_mtp_kv=(spec_k > 0),
+            host_table_residency=scenario.host_table_residency,
+            kv_offload_enabled=scenario.kv_offload_gb > 0.0,
         ),
     )
 
@@ -1743,6 +1843,9 @@ def _eval_bound_prefill_floor(
         state_writes=0,
         prefill_tokens=scenario.isl,
         prefix_hit_rate=scenario.prefix_hit_rate,
+        execution=scenario.execution,
+        host_table_residency=scenario.host_table_residency,
+        prefill_draft=scenario.prefill_draft,
     )
     floor_opts = FloorOptions(
         dtypes=dtypes,
@@ -1754,13 +1857,15 @@ def _eval_bound_prefill_floor(
         hbm_limit_b = opts.get("hbm_limit_b")
         if hbm_limit_b is None:
             hbm_limit_b = float(chip.hbm_bytes)
-        spec_k = _resolve_spec_k(geometry, scenario, opts.get("spec_k"))
+        spec_k = resolve_spec_k(geometry, scenario, opts.get("spec_k"))
         stage_info = _resolve_prefill_pp_breakdown_for(
             (geometry, dtypes, chip),
             pref_par,
             scenario.isl,
             spec_k=spec_k,
             hbm_limit_b=hbm_limit_b,
+            host_table_residency=scenario.host_table_residency,
+            kv_offload_enabled=scenario.kv_offload_gb > 0.0,
         )
         if stage_info is not None:
             pp_part = stage_info[1]
@@ -1784,7 +1889,7 @@ def bound_ttft_ms(
     floor_result = _eval_bound_prefill_floor(geometry, dtypes, chip, scenario, opts)
     pref_topo = opts.get("prefill_topo")
     decode_topo = opts.get("decode_topo")
-    spec_k = _resolve_spec_k(geometry, scenario, opts.get("spec_k"))
+    spec_k = resolve_spec_k(geometry, scenario, opts.get("spec_k"))
     xfer_s = (
         _disagg_kv_xfer_floor_s(
             (geometry, dtypes, chip),
@@ -1809,7 +1914,7 @@ def envelope_ttft_ms(
     floor_result = _eval_bound_prefill_floor(geometry, dtypes, chip, scenario, opts)
     pref_topo = opts.get("prefill_topo")
     decode_topo = opts.get("decode_topo")
-    spec_k = _resolve_spec_k(geometry, scenario, opts.get("spec_k"))
+    spec_k = resolve_spec_k(geometry, scenario, opts.get("spec_k"))
     xfer_s = (
         _disagg_kv_xfer_floor_s(
             (geometry, dtypes, chip),
@@ -1823,17 +1928,17 @@ def envelope_ttft_ms(
     return (floor_result.envelope_floor_s + xfer_s) * UNIT_MILLIS_PER_SECOND
 
 
-def _eval_unpadded_prefill_buckets(
+def _eval_unpadded_prefill_buckets_with_pcie(
     bound_in: _BoundDecodeInput,
     pref_par: Parallel,
     pref_topo: SliceTopology,
     *,
     zero_weights: bool,
-) -> tuple[float, float, float, LinkCutLoad]:
-    """Return unpadded prefill (hbm, matmul, vector, LinkCutLoad) buckets."""
+) -> tuple[float, float, float, LinkCutLoad, float]:
+    """Return unpadded prefill (hbm, matmul, vector, LinkCutLoad, pcie_s)."""
     scenario = bound_in.scenario
     if scenario.isl <= 0:
-        return (0.0, 0.0, 0.0, LinkCutLoad())
+        return (0.0, 0.0, 0.0, LinkCutLoad(), 0.0)
     eff_isl_floor = max(
         1,
         math.floor((1.0 - scenario.prefix_hit_rate) * float(scenario.isl)),
@@ -1843,39 +1948,104 @@ def _eval_unpadded_prefill_buckets(
         if eff_isl_floor < scenario.isl
         else 0.0
     )
+    pre_shape = StepShape(
+        batch=0,
+        rows_per_seq=1,
+        context=0,
+        prefill_tokens=scenario.isl,
+        prefix_hit_rate=eff_hit_rate,
+        execution=scenario.execution,
+        host_table_residency=scenario.host_table_residency,
+        prefill_draft=scenario.prefill_draft,
+    )
+    unp_opts = UnpaddedFloorOptions(
+        dtypes=bound_in.dtypes,
+        topology=pref_topo,
+        zero_weights=zero_weights,
+    )
+    if (
+        pref_par.pp > 1
+        and scenario.execution == "ced"
+        and bound_in.geometry.sparse_attn is not None
+        and bound_in.geometry.sliding_window > 0
+        and bound_in.geometry.num_layers > 0
+    ):
+        par1 = replace(pref_par, pp=1)
+        best_hbm, best_mm, best_vec, best_pcie = 0.0, 0.0, 0.0, 0.0
+        best_load = LinkCutLoad()
+        best_coll = -1.0
+        stage_ranges = balanced_pp_stage_ranges(
+            bound_in.geometry.num_layers, pref_par.pp
+        )
+        last_stage_idx = len(stage_ranges) - 1
+        for stage_idx, (start_layer, end_layer) in enumerate(stage_ranges):
+            stage_geom = slice_geometry_layers(
+                bound_in.geometry, start_layer, end_layer
+            )
+            stage_unp_opts = replace(
+                unp_opts,
+                include_embed=(stage_idx == 0),
+                include_lm_head=(stage_idx == last_stage_idx),
+            )
+            sh_s, sm_s, sv_s, s_load, sp_s = unpadded_strict_resource_buckets_with_pcie(
+                stage_geom,
+                bound_in.chip,
+                par1,
+                pre_shape,
+                stage_unp_opts,
+            )
+            best_hbm = max(best_hbm, sh_s)
+            best_mm = max(best_mm, sm_s)
+            best_vec = max(best_vec, sv_s)
+            best_pcie = max(best_pcie, sp_s)
+            s_coll = eval_link_subset_bound_s(s_load, bound_in.chip, pref_topo)
+            if s_coll > best_coll:
+                best_coll = s_coll
+                best_load = s_load
+        return (best_hbm, best_mm, best_vec, best_load, best_pcie)
     eval_par = replace(pref_par, pp=1) if pref_par.pp > 1 else pref_par
-    hbm_s, mm_s, vec_s, load = unpadded_strict_resource_buckets(
+    hbm_s, mm_s, vec_s, load, pcie_s = unpadded_strict_resource_buckets_with_pcie(
         bound_in.geometry,
         bound_in.chip,
         eval_par,
-        StepShape(
-            batch=0,
-            rows_per_seq=1,
-            context=0,
-            prefill_tokens=scenario.isl,
-            prefix_hit_rate=eff_hit_rate,
-        ),
-        UnpaddedFloorOptions(
-            dtypes=bound_in.dtypes,
-            topology=pref_topo,
-            zero_weights=zero_weights,
-        ),
+        pre_shape,
+        unp_opts,
     )
     if pref_par.pp > 1:
         inv_pp = 1.0 / float(pref_par.pp)
-        return (hbm_s * inv_pp, mm_s * inv_pp, vec_s * inv_pp, load.scaled(inv_pp))
+        return (
+            hbm_s * inv_pp,
+            mm_s * inv_pp,
+            vec_s * inv_pp,
+            load.scaled(inv_pp),
+            pcie_s * inv_pp,
+        )
+    return (hbm_s, mm_s, vec_s, load, pcie_s)
+
+
+def _eval_unpadded_prefill_buckets(
+    bound_in: _BoundDecodeInput,
+    pref_par: Parallel,
+    pref_topo: SliceTopology,
+    *,
+    zero_weights: bool,
+) -> tuple[float, float, float, LinkCutLoad]:
+    """Return unpadded prefill (hbm, matmul, vector, LinkCutLoad) buckets."""
+    hbm_s, mm_s, vec_s, load, _pcie_s = _eval_unpadded_prefill_buckets_with_pcie(
+        bound_in, pref_par, pref_topo, zero_weights=zero_weights
+    )
     return (hbm_s, mm_s, vec_s, load)
 
 
-def _eval_unpadded_decode_buckets(
+def _eval_unpadded_decode_buckets_with_pcie(
     bound_in: _BoundDecodeInput,
     replica_batch_cap: int,
-) -> tuple[float, float, float, LinkCutLoad]:
-    """Return PP-aware unpadded decode (hbm, matmul, vector, LinkCutLoad) buckets."""
+) -> tuple[float, float, float, LinkCutLoad, float]:
+    """Return PP-aware unpadded decode (hbm, matmul, vector, LinkCutLoad, pcie_s)."""
     eff_batch = max(1, replica_batch_cap)
     pp = bound_in.decode_par.pp
     if pp <= 1:
-        return unpadded_strict_resource_buckets(
+        return unpadded_strict_resource_buckets_with_pcie(
             bound_in.geometry,
             bound_in.chip,
             bound_in.decode_par,
@@ -1885,6 +2055,8 @@ def _eval_unpadded_decode_buckets(
                 context=bound_in.ctx_mid,
                 state_writes=1,
                 shared_prefix_tokens=bound_in.shared_prefix_tokens,
+                execution=bound_in.scenario.execution,
+                host_table_residency=bound_in.scenario.host_table_residency,
             ),
             UnpaddedFloorOptions(
                 dtypes=bound_in.dtypes,
@@ -1901,22 +2073,26 @@ def _eval_unpadded_decode_buckets(
         spec_k=bound_in.spec_k,
         zero_weights=False,
     )
-    hbm_mb, mm_mb, vec_mb, load_mb = unpadded_strict_resource_buckets(
-        bound_in.geometry,
-        bound_in.chip,
-        par_pp1,
-        StepShape(
-            batch=floor_mb,
-            rows_per_seq=bound_in.spec_k + 1,
-            context=bound_in.ctx_mid,
-            state_writes=1,
-            shared_prefix_tokens=bound_in.shared_prefix_tokens,
-        ),
-        opts,
+    hbm_mb, mm_mb, vec_mb, load_mb, pcie_mb = (
+        unpadded_strict_resource_buckets_with_pcie(
+            bound_in.geometry,
+            bound_in.chip,
+            par_pp1,
+            StepShape(
+                batch=floor_mb,
+                rows_per_seq=bound_in.spec_k + 1,
+                context=bound_in.ctx_mid,
+                state_writes=1,
+                shared_prefix_tokens=bound_in.shared_prefix_tokens,
+                execution=bound_in.scenario.execution,
+                host_table_residency=bound_in.scenario.host_table_residency,
+            ),
+            opts,
+        )
     )
     if floor_mb == eff_batch:
-        return (hbm_mb, mm_mb, vec_mb, load_mb)
-    hbm_f, mm_f, vec_f, load_f = unpadded_strict_resource_buckets(
+        return (hbm_mb, mm_mb, vec_mb, load_mb, pcie_mb)
+    hbm_f, mm_f, vec_f, load_f, pcie_f = unpadded_strict_resource_buckets_with_pcie(
         bound_in.geometry,
         bound_in.chip,
         par_pp1,
@@ -1926,6 +2102,8 @@ def _eval_unpadded_decode_buckets(
             context=bound_in.ctx_mid,
             state_writes=1,
             shared_prefix_tokens=bound_in.shared_prefix_tokens,
+            execution=bound_in.scenario.execution,
+            host_table_residency=bound_in.scenario.host_table_residency,
         ),
         opts,
     )
@@ -1940,7 +2118,19 @@ def _eval_unpadded_decode_buckets(
         max(mm_mb, mm_f * inv_pp),
         max(vec_mb, vec_f * inv_pp),
         scaled_load_f if coll_f > coll_mb else load_mb,
+        max(pcie_mb, pcie_f * inv_pp),
     )
+
+
+def _eval_unpadded_decode_buckets(
+    bound_in: _BoundDecodeInput,
+    replica_batch_cap: int,
+) -> tuple[float, float, float, LinkCutLoad]:
+    """Return PP-aware unpadded decode (hbm, matmul, vector, LinkCutLoad) buckets."""
+    hbm_s, mm_s, vec_s, load, _pcie_s = _eval_unpadded_decode_buckets_with_pcie(
+        bound_in, replica_batch_cap
+    )
+    return (hbm_s, mm_s, vec_s, load)
 
 
 @lru_cache(maxsize=_SOLVER_CACHE_MAXSIZE)
@@ -1952,22 +2142,24 @@ def _mixed_capacity_unit_rate(
     dec_steps = _decode_steps_per_req(
         bound_in.scenario.osl, bound_in.effective_accept_len
     )
-    pre_hbm, pre_mm, pre_vec, pre_load = _eval_unpadded_prefill_buckets(
-        bound_in,
-        bound_in.decode_par,
-        bound_in.decode_topo,
-        zero_weights=True,
+    pre_hbm, pre_mm, pre_vec, pre_load, pre_pcie = (
+        _eval_unpadded_prefill_buckets_with_pcie(
+            bound_in,
+            bound_in.decode_par,
+            bound_in.decode_topo,
+            zero_weights=True,
+        )
     )
     if dec_steps <= 0.0:
         pre_coll = eval_link_subset_bound_s(
             pre_load, bound_in.chip, bound_in.decode_topo
         )
-        req_time_s = max(pre_hbm, pre_mm, pre_vec, pre_coll)
+        req_time_s = max(pre_hbm, pre_mm, pre_vec, pre_coll, pre_pcie)
         if req_time_s <= 0.0:
             return math.inf
         return float(max(1, bound_in.decode_par.dp)) / max(_CAP_DENOM_EPS, req_time_s)
-    dec_hbm, dec_mm, dec_vec, dec_load = _eval_unpadded_decode_buckets(
-        bound_in, replica_batch_cap
+    dec_hbm, dec_mm, dec_vec, dec_load, dec_pcie = (
+        _eval_unpadded_decode_buckets_with_pcie(bound_in, replica_batch_cap)
     )
     dec_scale = dec_steps / float(max(1, replica_batch_cap))
     comb_load = pre_load.add(dec_load.scaled(dec_scale))
@@ -1979,6 +2171,7 @@ def _mixed_capacity_unit_rate(
         pre_mm + dec_scale * dec_mm,
         pre_vec + dec_scale * dec_vec,
         coll_req_s,
+        pre_pcie + dec_scale * dec_pcie,
     )
     return float(max(1, bound_in.decode_par.dp)) / max(_CAP_DENOM_EPS, req_time_s)
 
@@ -2005,11 +2198,13 @@ def _disagg_capacity_work_bound(
     dec_steps = _decode_steps_per_req(
         bound_in.scenario.osl, bound_in.effective_accept_len
     )
-    pre_hbm, pre_mm, pre_vec, pre_load = _eval_unpadded_prefill_buckets(
-        bound_in, pref_par, pref_topo, zero_weights=True
+    pre_hbm, pre_mm, pre_vec, pre_load, pre_pcie = (
+        _eval_unpadded_prefill_buckets_with_pcie(
+            bound_in, pref_par, pref_topo, zero_weights=True
+        )
     )
     pre_coll = eval_link_subset_bound_s(pre_load, bound_in.chip, pref_topo)
-    pre_time = max(pre_hbm, pre_mm, pre_vec, pre_coll)
+    pre_time = max(pre_hbm, pre_mm, pre_vec, pre_coll, pre_pcie)
     prefill_capacity_rate = (
         float(max(1, prefill_instances * pref_par.dp)) / max(_CAP_DENOM_EPS, pre_time)
         if pre_time > 0.0
@@ -2031,6 +2226,8 @@ def _disagg_capacity_work_bound(
             max(0, eff_isl_floor),
             physical_kv_layout=False,
             include_mtp_kv=(bound_in.spec_k > 0),
+            host_table_residency=bound_in.scenario.host_table_residency,
+            kv_offload_enabled=bound_in.scenario.kv_offload_gb > 0.0,
         ),
     )
     dcn_capacity_rate = _dcn_pool_capacity_rate(
@@ -2042,12 +2239,12 @@ def _disagg_capacity_work_bound(
     )
     if dec_steps <= 0.0:
         return min(prefill_capacity_rate, dcn_capacity_rate)
-    dec_hbm, dec_mm, dec_vec, dec_load = _eval_unpadded_decode_buckets(
-        bound_in, replica_batch_cap
+    dec_hbm, dec_mm, dec_vec, dec_load, dec_pcie = (
+        _eval_unpadded_decode_buckets_with_pcie(bound_in, replica_batch_cap)
     )
     dec_coll = eval_link_subset_bound_s(dec_load, bound_in.chip, bound_in.decode_topo)
     dec_scale = dec_steps / float(max(1, replica_batch_cap))
-    dec_time = dec_scale * max(dec_hbm, dec_mm, dec_vec, dec_coll)
+    dec_time = dec_scale * max(dec_hbm, dec_mm, dec_vec, dec_coll, dec_pcie)
     decode_capacity_rate = float(
         max(1, decode_instances * bound_in.decode_par.dp)
     ) / max(_CAP_DENOM_EPS, dec_time)
@@ -2450,6 +2647,8 @@ def _eval_decode_floor(
                 context=eval_context.ctx_mid,
                 spec_k=eval_context.spec_k,
                 shared_prefix_tokens=shared_tok,
+                execution=eval_context.scenario.execution,
+                host_table_residency=eval_context.scenario.host_table_residency,
             ),
             opts,
         )
@@ -2463,6 +2662,8 @@ def _eval_decode_floor(
                     batch=batch,
                     context=eval_context.ctx_mid,
                     shared_prefix_tokens=shared_tok,
+                    execution=eval_context.scenario.execution,
+                    host_table_residency=eval_context.scenario.host_table_residency,
                 ),
                 opts,
             ),
@@ -2478,6 +2679,8 @@ def _eval_decode_floor(
                 batch=batch,
                 context=eval_context.ctx_mid,
                 shared_prefix_tokens=shared_tok,
+                execution=eval_context.scenario.execution,
+                host_table_residency=eval_context.scenario.host_table_residency,
             ),
             opts,
         )
@@ -2658,7 +2861,8 @@ def _eval_pp_decode_floor_times(
         full_floor_mb.vector_bound_s, full_batch_floor.vector_bound_s / pp_f
     )
     coll_b_s = max(full_floor_mb.coll_bound_s, full_batch_floor.coll_bound_s / pp_f)
-    hard_cycle_s = max(hbm_b_s, matmul_b_s, vector_b_s, coll_b_s)
+    pcie_b_s = max(full_floor_mb.pcie_s, full_batch_floor.pcie_s / pp_f)
+    hard_cycle_s = max(hbm_b_s, matmul_b_s, vector_b_s, coll_b_s, pcie_b_s)
     floor_times = FloorTimes(
         hbm_ms=stage_floor.hbm_s * UNIT_MILLIS_PER_SECOND,
         matmul_ms=stage_floor.matmul_s * UNIT_MILLIS_PER_SECOND,
@@ -2753,6 +2957,9 @@ def _prefill_step_floor(
         state_writes=0,
         prefill_tokens=eval_context.scenario.isl,
         prefix_hit_rate=prefix_hit_rate,
+        execution=eval_context.scenario.execution,
+        host_table_residency=eval_context.scenario.host_table_residency,
+        prefill_draft=eval_context.scenario.prefill_draft,
     )
     floor_opts = FloorOptions(
         dtypes=eval_context.dtypes,
@@ -2784,8 +2991,14 @@ def _clamp_resident_batch(
     pp_part: tuple[int, ...] | None = None,
 ) -> tuple[int, HbmBreakdown] | None:
     """Decrease resident batch until HBM usage fits within hbm_limit_b."""
-    resident_batch = b_start
     include_mtp_kv = eval_context.spec_k > 0
+    scenario = eval_context.scenario
+    kv_offload = scenario.kv_offload_gb > 0.0
+    pp_opts = PpStageOptions(
+        include_mtp_kv=include_mtp_kv,
+        host_table_residency=scenario.host_table_residency,
+        kv_offload_enabled=kv_offload,
+    )
 
     def _bd_for_batch(batch_size: int) -> HbmBreakdown:
         """Compute peak stage or full-model HBM breakdown for ``batch_size``."""
@@ -2796,7 +3009,7 @@ def _clamp_resident_batch(
                 parallel,
                 (eval_context.ctx_full, batch_size),
                 pp_part,
-                options=PpStageOptions(include_mtp_kv=include_mtp_kv),
+                options=pp_opts,
                 chip=eval_context.chip,
             )
         return hbm_breakdown_per_core_bytes(
@@ -2807,15 +3020,42 @@ def _clamp_resident_batch(
                 batch_size,
                 eval_context.ctx_full,
                 include_mtp_kv=include_mtp_kv,
+                host_table_residency=scenario.host_table_residency,
+                kv_offload_enabled=kv_offload,
             ),
             chip=eval_context.chip,
         )
 
+    limit = eval_context.hbm_limit_b
+    if parallel.pp <= 1:
+        w_bytes, kv_per_seq, state_per_seq = _hbm_linear_terms(
+            eval_context.geometry,
+            eval_context.dtypes,
+            parallel,
+            SeqKvLayout(
+                1,
+                eval_context.ctx_full,
+                include_mtp_kv=include_mtp_kv,
+                host_table_residency=scenario.host_table_residency,
+                kv_offload_enabled=kv_offload,
+            ),
+            eval_context.chip,
+        )
+        per_seq = kv_per_seq + state_per_seq
+        if w_bytes + per_seq > limit:
+            return None
+        resident_batch = (
+            min(b_start, max(1, int((limit - w_bytes) // per_seq)))
+            if per_seq > 0.0
+            else b_start
+        )
+    else:
+        resident_batch = b_start
     hbm_bd = _bd_for_batch(resident_batch)
-    while resident_batch > 1 and hbm_bd.total > eval_context.hbm_limit_b:
+    while resident_batch > 1 and hbm_bd.total > limit:
         resident_batch -= 1
         hbm_bd = _bd_for_batch(resident_batch)
-    if hbm_bd.total > eval_context.hbm_limit_b:
+    if hbm_bd.total > limit:
         return None
     return resident_batch, hbm_bd
 
@@ -2841,6 +3081,9 @@ def _prefill_stage_step_floor(
         state_writes=0,
         prefill_tokens=eval_context.scenario.isl,
         prefix_hit_rate=hit_rate,
+        execution=eval_context.scenario.execution,
+        host_table_residency=eval_context.scenario.host_table_residency,
+        prefill_draft=eval_context.scenario.prefill_draft,
     )
     opts = FloorOptions(
         dtypes=eval_context.dtypes,
@@ -2862,6 +3105,9 @@ def _resolve_prefill_pp_breakdown_cached(
     isl: int,
     spec_k: int,
     hbm_limit_b: float | None,
+    host_table_residency: HostTableResidency = "auto",
+    *,
+    kv_offload_enabled: bool = False,
 ) -> tuple[HbmBreakdown, tuple[int, ...] | None, tuple[int, ...] | None] | None:
     """Memoized prefill stage HBM breakdown and contiguous PP layer partition."""
     geometry, dtypes, chip = model_spec
@@ -2871,19 +3117,28 @@ def _resolve_prefill_pp_breakdown_cached(
             geometry,
             dtypes,
             parallel,
-            SeqKvLayout(1, isl, include_mtp_kv=include_mtp_kv),
+            SeqKvLayout(
+                1,
+                isl,
+                include_mtp_kv=include_mtp_kv,
+                host_table_residency=host_table_residency,
+                kv_offload_enabled=kv_offload_enabled,
+            ),
             chip=chip,
         )
         return (hbm_bd, None, None)
     even_cap = max(1, math.ceil(geometry.num_layers / parallel.pp))
+    pp_opts = PpStageOptions(
+        include_mtp_kv=include_mtp_kv,
+        host_table_residency=host_table_residency,
+        kv_offload_enabled=kv_offload_enabled,
+    )
     pp_part, hbm_bd, _last_b, pp_feas = pp_stage_breakdowns(
         geometry,
         dtypes,
         parallel,
         (isl, 1),
-        options=PpStageOptions(
-            max_stage_layers=even_cap, include_mtp_kv=include_mtp_kv
-        ),
+        options=replace(pp_opts, max_stage_layers=even_cap),
         chip=chip,
     )
     if not pp_feas or (hbm_limit_b is not None and hbm_bd.total > hbm_limit_b):
@@ -2892,7 +3147,7 @@ def _resolve_prefill_pp_breakdown_cached(
             dtypes,
             parallel,
             (isl, 1),
-            options=PpStageOptions(include_mtp_kv=include_mtp_kv),
+            options=pp_opts,
             chip=chip,
         )
     if not pp_feas or not pp_part:
@@ -2908,10 +3163,18 @@ def _resolve_prefill_pp_breakdown_for(
     *,
     spec_k: int = 0,
     hbm_limit_b: float | None = None,
+    host_table_residency: HostTableResidency = "auto",
+    kv_offload_enabled: bool = False,
 ) -> tuple[HbmBreakdown, tuple[int, ...] | None, tuple[int, ...] | None] | None:
     """Resolve prefill stage HBM breakdown and contiguous PP layer partition."""
     return _resolve_prefill_pp_breakdown_cached(
-        model_spec, parallel, isl, spec_k, hbm_limit_b
+        model_spec,
+        parallel,
+        isl,
+        spec_k,
+        hbm_limit_b,
+        host_table_residency,
+        kv_offload_enabled=kv_offload_enabled,
     )
 
 
@@ -2926,6 +3189,8 @@ def _resolve_prefill_pp_breakdown(
         eval_context.scenario.isl,
         spec_k=eval_context.spec_k,
         hbm_limit_b=eval_context.hbm_limit_b,
+        host_table_residency=eval_context.scenario.host_table_residency,
+        kv_offload_enabled=eval_context.scenario.kv_offload_gb > 0.0,
     )
 
 
@@ -2942,11 +3207,13 @@ def _build_prefill_option(
     if hbm_bd.total > eval_context.hbm_limit_b:
         return None
     include_mtp_kv = eval_context.spec_k > 0
+    scenario = eval_context.scenario
+    kv_offload = scenario.kv_offload_gb > 0.0
     prefill_floor = _prefill_stage_step_floor(
         eval_context,
         topology,
         parallel,
-        eval_context.scenario.prefix_hit_rate,
+        scenario.prefix_hit_rate,
         pp_part,
     )
     pp_factor = 1.0 + float(parallel.pp - 1) / float(max(1, eval_context.n_chunks))
@@ -2960,9 +3227,13 @@ def _build_prefill_option(
             eval_context.geometry,
             eval_context.dtypes,
             parallel,
-            (eval_context.scenario.isl, 1),
+            (scenario.isl, 1),
             pp_part,
-            options=PpStageOptions(include_mtp_kv=include_mtp_kv),
+            options=PpStageOptions(
+                include_mtp_kv=include_mtp_kv,
+                host_table_residency=scenario.host_table_residency,
+                kv_offload_enabled=kv_offload,
+            ),
             chip=eval_context.chip,
         )
         pref_w_base_b = max(stage_bd.weights for stage_bd in per_stage)
@@ -2971,9 +3242,23 @@ def _build_prefill_option(
             eval_context.geometry,
             eval_context.dtypes,
             parallel,
-            (pp_part, eval_context.scenario.isl),
+            (pp_part, scenario.isl),
             include_mtp_kv=include_mtp_kv,
             chip=eval_context.chip,
+            kv_offload_enabled=False,
+        )
+        pref_off_kv_per_tok, pref_off_fixed_kv_b = (
+            pp_stage_kv_parts(
+                eval_context.geometry,
+                eval_context.dtypes,
+                parallel,
+                (pp_part, scenario.isl),
+                include_mtp_kv=include_mtp_kv,
+                chip=eval_context.chip,
+                kv_offload_enabled=True,
+            )
+            if kv_offload
+            else (pref_kv_per_tok, pref_fixed_kv_b)
         )
     else:
         pref_w_base_b = hbm_bd.total - hbm_bd.kv - hbm_bd.state
@@ -2982,9 +3267,23 @@ def _build_prefill_option(
             eval_context.geometry,
             eval_context.dtypes,
             parallel,
-            eval_context.scenario.isl,
+            scenario.isl,
             include_mtp_kv=include_mtp_kv,
             chip=eval_context.chip,
+            kv_offload_enabled=False,
+        )
+        pref_off_kv_per_tok, pref_off_fixed_kv_b = (
+            kv_bytes_per_core_parts(
+                eval_context.geometry,
+                eval_context.dtypes,
+                parallel,
+                scenario.isl,
+                include_mtp_kv=include_mtp_kv,
+                chip=eval_context.chip,
+                kv_offload_enabled=True,
+            )
+            if kv_offload
+            else (pref_kv_per_tok, pref_fixed_kv_b)
         )
     pref_offload_b = _offload_bytes_per_core(
         eval_context.scenario.kv_offload_gb, topology.num_cores
@@ -3005,6 +3304,8 @@ def _build_prefill_option(
         offload_b_per_core=pref_offload_b,
         pp_stage_partition=pp_part,
         state_per_seq_b=pref_state_b,
+        offload_kv_bytes_per_tok=pref_off_kv_per_tok,
+        offload_fixed_kv_per_seq_b=pref_off_fixed_kv_b,
     )
 
 
@@ -3151,6 +3452,9 @@ def _eval_pure_chunk_step_floor(
             state_writes=0,
             prefill_tokens=round(mix_span),
             prefix_hit_rate=avg_prior / mix_span if mix_span > 0.0 else 0.0,
+            execution=eval_context.scenario.execution,
+            host_table_residency=eval_context.scenario.host_table_residency,
+            prefill_draft=eval_context.scenario.prefill_draft,
         ),
     )
 
@@ -3219,6 +3523,8 @@ def _eval_mixed_step_floors(
                 context=eval_context.ctx_mid,
                 state_writes=1,
                 shared_prefix_tokens=shared_tok,
+                execution=eval_context.scenario.execution,
+                host_table_residency=eval_context.scenario.host_table_residency,
             ),
             decode_rows,
         )
@@ -3237,6 +3543,9 @@ def _eval_mixed_step_floors(
             prefill_tokens=mix_pre_total,
             prefix_hit_rate=mix_hit_rate,
             shared_prefix_tokens=shared_tok,
+            execution=eval_context.scenario.execution,
+            host_table_residency=eval_context.scenario.host_table_residency,
+            prefill_draft=eval_context.scenario.prefill_draft,
         ),
         decode_rows,
     )
@@ -3510,6 +3819,8 @@ def _cached_kv_fit(
         pool_spec.kv_bytes_per_tok,
         pool_spec.fixed_kv_per_seq_b,
         pool_spec.state_per_seq_b,
+        pool_spec.offload_kv_bytes_per_tok,
+        pool_spec.offload_fixed_kv_per_seq_b,
     )
     cached = eval_context.kv_fit_cache.get(kv_key)
     if cached is not None:
@@ -3530,6 +3841,8 @@ def _cached_kv_fit(
             kv_working_set_turns=eval_context.scenario.kv_working_set_turns,
             fixed_kv_per_seq_bytes=pool_spec.fixed_kv_per_seq_b,
             state_per_seq_bytes=pool_spec.state_per_seq_b,
+            offload_kv_per_tok_bytes=pool_spec.offload_kv_bytes_per_tok,
+            offload_fixed_kv_per_seq_bytes=pool_spec.offload_fixed_kv_per_seq_b,
         ),
         chip=eval_context.chip,
     )
@@ -3555,12 +3868,37 @@ def _offload_pcie_read_s(
         pool_spec,
         offload_b_per_core=0.0,
     )
+    kv_tok_pcie = pool_spec.kv_bytes_per_tok
+    fixed_seq_pcie = pool_spec.fixed_kv_per_seq_b
+    draft = eval_context.geometry.draft
+    if draft is not None and draft.skip_draft_kv_on_offload:
+        if pool_spec.offload_kv_bytes_per_tok is not None:
+            kv_tok_pcie = pool_spec.offload_kv_bytes_per_tok
+        if pool_spec.offload_fixed_kv_per_seq_b is not None:
+            fixed_seq_pcie = pool_spec.offload_fixed_kv_per_seq_b
+        if (
+            pool_spec.offload_kv_bytes_per_tok is None
+            or pool_spec.offload_fixed_kv_per_seq_b is None
+        ):
+            draft_geom = draft_layer_geometry(eval_context.geometry)
+            draft_lin, draft_fix = kv_bytes_per_core_parts(
+                draft_geom,
+                draft_kv_dtypes(eval_context.geometry, eval_context.dtypes),
+                draft_parallel_for_geometry(draft_geom, parallel),
+                batch_spec[2],
+                physical=False,
+                chip=eval_context.chip,
+            )
+            if pool_spec.offload_kv_bytes_per_tok is None:
+                kv_tok_pcie = max(0.0, kv_tok_pcie - draft_lin)
+            if pool_spec.offload_fixed_kv_per_seq_b is None:
+                fixed_seq_pcie = max(0.0, fixed_seq_pcie - draft_fix)
     return _pcie_read_s(
         eval_context,
-        pool_spec.kv_bytes_per_tok,
+        kv_tok_pcie,
         eff_hit_rate,
         h_hbm_only,
-        fixed_kv_per_seq_b=pool_spec.fixed_kv_per_seq_b,
+        fixed_kv_per_seq_b=fixed_seq_pcie,
     )
 
 
@@ -3875,6 +4213,8 @@ class _DecodeCapacityProfile:
     state_per_seq_b: float | None = None
     pp_stage_partition: tuple[int, ...] | None = None
     pp_part_opt: tuple[int, ...] | None = None
+    offload_kv_bytes_core: float | None = None
+    offload_fixed_kv_per_seq_b: float | None = None
 
 
 def _decode_capacity_profile(
@@ -3883,19 +4223,27 @@ def _decode_capacity_profile(
 ) -> _DecodeCapacityProfile:
     """Compute base weights, HBM batch limit, and logical KV byte components."""
     include_mtp_kv = eval_context.spec_k > 0
+    scenario = eval_context.scenario
+    kv_offload = scenario.kv_offload_gb > 0.0
     if parallel.pp <= 1:
         w_base_b = hbm_footprint_per_core_bytes(
             eval_context.geometry,
             eval_context.dtypes,
             parallel,
-            SeqKvLayout(0, 0),
+            _scen_kv(scenario, 0, 0),
             chip=eval_context.chip,
         )
         hbm_c1 = hbm_footprint_per_core_bytes(
             eval_context.geometry,
             eval_context.dtypes,
             parallel,
-            SeqKvLayout(1, eval_context.ctx_full, include_mtp_kv=include_mtp_kv),
+            SeqKvLayout(
+                1,
+                eval_context.ctx_full,
+                include_mtp_kv=include_mtp_kv,
+                host_table_residency=scenario.host_table_residency,
+                kv_offload_enabled=kv_offload,
+            ),
             chip=eval_context.chip,
         )
         per_seq_b = hbm_c1 - w_base_b
@@ -3912,6 +4260,21 @@ def _decode_capacity_profile(
             physical=False,
             include_mtp_kv=include_mtp_kv,
             chip=eval_context.chip,
+            kv_offload_enabled=False,
+        )
+        off_kv_core, off_fixed_kv_b = (
+            kv_bytes_per_core_parts(
+                eval_context.geometry,
+                eval_context.dtypes,
+                parallel,
+                eval_context.ctx_full,
+                physical=False,
+                include_mtp_kv=include_mtp_kv,
+                chip=eval_context.chip,
+                kv_offload_enabled=True,
+            )
+            if kv_offload
+            else (kv_bytes_core, fixed_kv_per_seq_b)
         )
         return _DecodeCapacityProfile(
             w_base_b=w_base_b,
@@ -3919,6 +4282,8 @@ def _decode_capacity_profile(
             kv_bytes_core=kv_bytes_core,
             fixed_kv_per_seq_b=fixed_kv_per_seq_b,
             hbm_c1=hbm_c1,
+            offload_kv_bytes_core=off_kv_core,
+            offload_fixed_kv_per_seq_b=off_fixed_kv_b,
         )
     resolved = _resolve_decode_pp_stages(
         eval_context, parallel, include_mtp_kv=include_mtp_kv
@@ -3954,6 +4319,20 @@ def _decode_capacity_profile(
         (pp_part, eval_context.ctx_full),
         include_mtp_kv=include_mtp_kv,
         chip=eval_context.chip,
+        kv_offload_enabled=False,
+    )
+    off_kv_core, off_fixed_kv_b = (
+        pp_stage_kv_parts(
+            eval_context.geometry,
+            eval_context.dtypes,
+            parallel,
+            (pp_part, eval_context.ctx_full),
+            include_mtp_kv=include_mtp_kv,
+            chip=eval_context.chip,
+            kv_offload_enabled=True,
+        )
+        if kv_offload
+        else (kv_bytes_core, fixed_kv_per_seq_b)
     )
     pp_part_opt = pp_part if len(set(pp_part)) > 1 else None
     return _DecodeCapacityProfile(
@@ -3965,6 +4344,8 @@ def _decode_capacity_profile(
         state_per_seq_b=state_per_seq_b,
         pp_stage_partition=pp_part,
         pp_part_opt=pp_part_opt,
+        offload_kv_bytes_core=off_kv_core,
+        offload_fixed_kv_per_seq_b=off_fixed_kv_b,
     )
 
 
@@ -4027,6 +4408,8 @@ def _collect_mixed_fitting_modes(
                     state_per_seq_b=profile.state_per_seq_b,
                     pp_stage_partition=profile.pp_stage_partition,
                     pp_part_opt=profile.pp_part_opt,
+                    offload_kv_bytes_per_tok=profile.offload_kv_bytes_core,
+                    offload_fixed_kv_per_seq_b=profile.offload_fixed_kv_per_seq_b,
                 ),
             )
         )
@@ -4535,6 +4918,8 @@ def _build_decode_pool_states(
                         state_per_seq_b=profile.state_per_seq_b,
                         pp_stage_partition=profile.pp_stage_partition,
                         pp_part_opt=profile.pp_part_opt,
+                        offload_kv_bytes_per_tok=profile.offload_kv_bytes_core,
+                        offload_fixed_kv_per_seq_b=profile.offload_fixed_kv_per_seq_b,
                     )
                 )
             if not fitting:
@@ -4590,6 +4975,8 @@ def _cached_disagg_kv_xfer_s(
             max(0, uncached_tokens),
             physical_kv_layout=False,
             include_mtp_kv=include_mtp_kv,
+            host_table_residency=eval_context.scenario.host_table_residency,
+            kv_offload_enabled=eval_context.scenario.kv_offload_gb > 0.0,
         ),
     )
     eval_context.xfer_cache[xfer_key] = xfer_s
@@ -4960,11 +5347,13 @@ def _prefill_unit_capacity_rate(
 
     def _one_rate(opt: _PrefillOption) -> float:
         """Return unpadded prefill request capacity ceiling for one option."""
-        pre_hbm, pre_mm, pre_vec, pre_load = _eval_unpadded_prefill_buckets(
-            bound_in, opt.parallel, opt.topology, zero_weights=True
+        pre_hbm, pre_mm, pre_vec, pre_load, pre_pcie = (
+            _eval_unpadded_prefill_buckets_with_pcie(
+                bound_in, opt.parallel, opt.topology, zero_weights=True
+            )
         )
         pre_coll = eval_link_subset_bound_s(pre_load, eval_context.chip, opt.topology)
-        pre_time = max(pre_hbm, pre_mm, pre_vec, pre_coll)
+        pre_time = max(pre_hbm, pre_mm, pre_vec, pre_coll, pre_pcie)
         return (
             float(max(1, opt.parallel.dp)) / max(_CAP_DENOM_EPS, pre_time)
             if pre_time > 0.0
@@ -4995,12 +5384,12 @@ def _decode_unit_capacity_rate(
         eval_context.decode_unit_cap_cache[cache_key] = math.inf
         return math.inf
     bound_in = _context_to_bound_input(eval_context, dec.topology, dec.parallel)
-    dec_hbm, dec_mm, dec_vec, dec_load = _eval_unpadded_decode_buckets(
-        bound_in, replica_batch_cap
+    dec_hbm, dec_mm, dec_vec, dec_load, dec_pcie = (
+        _eval_unpadded_decode_buckets_with_pcie(bound_in, replica_batch_cap)
     )
     dec_coll = eval_link_subset_bound_s(dec_load, eval_context.chip, dec.topology)
     dec_scale = dec_steps / float(max(1, replica_batch_cap))
-    dec_time = dec_scale * max(dec_hbm, dec_mm, dec_vec, dec_coll)
+    dec_time = dec_scale * max(dec_hbm, dec_mm, dec_vec, dec_coll, dec_pcie)
     rate = float(max(1, dec.parallel.dp)) / max(_CAP_DENOM_EPS, dec_time)
     eval_context.decode_unit_cap_cache[cache_key] = rate
     return rate
@@ -6058,6 +6447,7 @@ def solve_serving_plan(
             if point.slo_verdict == SLO_VERDICT_RULED_OUT
         ),
         sweep_candidates=pruned_sweep,
+        draft_config_source=eff_opts.draft_config_source,
     )
     sweep_topos = (
         eff_opts.topologies
