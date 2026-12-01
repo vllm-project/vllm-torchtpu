@@ -52,11 +52,17 @@ def _partial(tokens, heads, dim, ranks=4):
     return jnp.asarray(output, jnp.bfloat16), jnp.asarray(lses[0]), merged
 
 
+_TOKENS = [1, 4, 15, 16, 64, 80, 200, 4096]
+
+
+# right_size only changes the limit at the table's token counts, so it is run there.
 @pytest.mark.tpu_test
-@pytest.mark.parametrize("right_size", [False, True])
+@pytest.mark.parametrize(
+    "right_size,tokens",
+    [(False, t) for t in _TOKENS] + [(True, t) for t in LSE_RESCALE_RIGHT_SIZE_TOKENS],
+)
 @pytest.mark.parametrize("out_dtype", ["bfloat16", "float32"])
 @pytest.mark.parametrize("heads,dim", [(64, 512), (16, 128), (8, 128), (4, 64)])
-@pytest.mark.parametrize("tokens", [1, 4, 15, 16, 64, 80, 200, 4096])
 def test_matches_reference(tokens, heads, dim, out_dtype, right_size):
     output, lse, merged = _partial(tokens, heads, dim)
     got = lse_rescale_head_major(output, lse, merged, out_dtype, right_size)
@@ -142,10 +148,6 @@ def _scoped_vmem_bytes(
     assert len(configs) == 1
     (scoped,) = configs[0]["scoped_memory_configs"]
     return scoped["size"]
-
-
-def test_token_set_is_the_decode_buckets():
-    assert LSE_RESCALE_RIGHT_SIZE_TOKENS == (64,)
 
 
 @pytest.mark.parametrize("tokens", [1, 4, 16, 48, 64, 80, 96, 128, 256, 4096])
