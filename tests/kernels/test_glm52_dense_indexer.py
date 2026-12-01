@@ -242,6 +242,7 @@ def test_mla_attention_op_glm_dense_v2_dispatch_and_fallback(monkeypatch):
             pass
 
     monkeypatch.setattr(mla_attention_op.pallas, "jax_op", _FakeJaxOp)
+    monkeypatch.setattr(mla_attention_op, "pcp_streaming_jax_op", _FakeJaxOp)
     monkeypatch.setattr(
         mla_attention_op,
         "_resolve_indexer_kv_cache_mode",
