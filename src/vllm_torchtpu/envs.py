@@ -140,6 +140,7 @@ if TYPE_CHECKING:
     MOE_FUSED_EP_PUSH_LIGHT_PREPUSH: int = 2
     MOE_FUSED_EP_PUSH_SINGLE_BARRIER: bool = True
     MOE_FUSED_EP_PUSH_SPLIT_EXCHANGE: bool = True
+    MOE_FUSED_EP_PUSH_SHARED_CHIP_SPLIT: bool = False
     MOE_FUSED_EP_PUSH_EARLY_SCALE_SCATTER: int = 2
     MOE_FUSED_EP_PUSH_ONEHOT_SCALE_SLAB: bool = True
     MOE_FUSED_EP_PUSH_PAIR_KERNEL: bool = True
@@ -1148,6 +1149,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # gate_up projection between them.
     "MOE_FUSED_EP_PUSH_SPLIT_EXCHANGE": env_bool(
         "MOE_FUSED_EP_PUSH_SPLIT_EXCHANGE", default=True
+    ),
+    # MOE_FUSED_EP_KERNEL_IMPL=push with the in-op FP8 shared expert, on a host
+    # whose chips have two cores in the EP mesh: in steps of 16, 32 or 64
+    # tokens a shard, each chip's two cores split the shared expert's
+    # gate_up projection (shared_expert.fp8_swiglu_gate_up_pair), each
+    # streaming half of w13. Same outputs; every shard must run the same step
+    # size, as the push layer's collectives already require.
+    "MOE_FUSED_EP_PUSH_SHARED_CHIP_SPLIT": env_bool(
+        "MOE_FUSED_EP_PUSH_SHARED_CHIP_SPLIT", default=False
     ),
     # MOE_FUSED_EP_KERNEL_IMPL=push with the in-op shared expert: the
     # activation scale-slab scatter (a SparseCore offload) is not held behind

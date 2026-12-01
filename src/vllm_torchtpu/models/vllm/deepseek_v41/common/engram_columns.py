@@ -28,6 +28,8 @@ import jax
 import jax.numpy as jnp
 from jax.sharding import PartitionSpec as P
 
+from vllm_torchtpu.distributed.ep_mesh import Groups, mesh_chip_groups
+from vllm_torchtpu.distributed.ep_mesh import chip_groups as chip_groups
 from vllm_torchtpu.kernels.quantized_matmul.util import quantize_tensor
 from vllm_torchtpu.layers.adapter.linear_common import _quantized_matmul_jax
 from vllm_torchtpu.logger import init_logger
@@ -43,22 +45,6 @@ MAX_SHARDED_ROWS = 32
 # Bytes after a row's FP8 values in the row exchange: its float32 scale,
 # padded to a whole 128-byte tile.
 _ROW_TAIL = 128
-
-Groups = tuple[tuple[int, ...], ...]
-
-
-def chip_groups(devices) -> Groups:
-    """Mesh indices of the devices on each chip, ascending, chips in order."""
-    chips: dict[tuple[int, ...], list[int]] = {}
-    for index, device in enumerate(devices):
-        chips.setdefault(tuple(device.coords), []).append(index)
-    groups = tuple(tuple(group) for _, group in sorted(chips.items()))
-    if len({len(group) for group in groups}) != 1 or len(groups[0]) < 2:
-        raise ValueError(
-            "A split over each chip's cores needs >= 2 devices on every chip, "
-            f"got {groups}"
-        )
-    return groups
 
 
 def _exchange(x: jax.Array, groups: Groups) -> jax.Array:
@@ -142,15 +128,7 @@ def ep_mesh_and_chip_groups():
     mesh = build_ep_mesh(axis_name=_AXIS)
     if mesh is None:
         raise RuntimeError("A split over each chip's cores needs an EP mesh")
-    devices = list(mesh.devices.flat)
-    # TorchTPU bridge devices do not expose coordinates; resolve their ids
-    # against the runtime's physical devices, as moe_preprocessing does.
-    if not hasattr(devices[0], "coords"):
-        from torch_tpu._internal.distributed import tpu_distributed
-
-        physical = {d.id: d for d in tpu_distributed.global_device_attributes()}
-        devices = [physical[d.id] for d in devices]
-    return mesh, chip_groups(devices)
+    return mesh, mesh_chip_groups(mesh)
 
 
 def column_slice(rank: int) -> tuple[int, int]:

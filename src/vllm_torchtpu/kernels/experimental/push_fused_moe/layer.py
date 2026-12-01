@@ -116,7 +116,12 @@ from vllm_torchtpu.kernels.fused_moe.v2.token_parallel import TokenReplicaLayout
 from vllm_torchtpu.kernels.quantized_matmul.shared_expert import (
     fp8_swiglu_down,
     fp8_swiglu_gate_up,
+    fp8_swiglu_gate_up_pair,
     fp8_swiglu_mlp,
+    fp8_swiglu_mlp_pair,
+)
+from vllm_torchtpu.kernels.quantized_matmul.shared_expert import (
+    is_pair_supported as shared_expert_pair_supported,
 )
 from vllm_torchtpu.kernels.quantized_matmul.shared_expert import (
     is_supported as shared_expert_fused,
@@ -398,6 +403,7 @@ def fused_ep_moe_push(
     shared_expert=None,
     shared_limit=None,
     shared_output_scale=None,
+    shared_chip_pairs=None,
 ):
     """Run one MoE layer through the push-dispatch fused EP kernel.
 
@@ -476,6 +482,11 @@ def fused_ep_moe_push(
     `shared + routed * shared_output_scale` (in the output dtype, each op
     rounded, as the MoE runner combines the two), the add done inside the
     combine (see kernel.fold_scaled_add).
+
+    `shared_chip_pairs`, the mesh indices of each chip's two cores, splits a
+    decode-sized step's shared-expert gate_up projection between the cores of
+    each chip (`shared_expert.fp8_swiglu_gate_up_pair`): same outputs, half of
+    w13 streamed per core.
     """
     del preprocess_topology
     form = weight_form(weight_format)
@@ -564,6 +575,18 @@ def fused_ep_moe_push(
                 f"mesh_ep_ranks must be a permutation of range({ep}); got "
                 f"{mesh_ep_ranks}"
             )
+    chip_pair_ids = None
+    if shared_chip_pairs is not None:
+        shared_chip_pairs = tuple(tuple(int(r) for r in g) for g in shared_chip_pairs)
+        if any(len(g) != 2 for g in shared_chip_pairs) or sorted(
+            r for g in shared_chip_pairs for r in g
+        ) != list(range(ep)):
+            raise ValueError(
+                f"shared_chip_pairs must pair up the {ep} shards: {shared_chip_pairs}"
+            )
+        # [the mate's index, this shard's half] per shard.
+        mates = {r: (g[1 - h], h) for g in shared_chip_pairs for h, r in enumerate(g)}
+        chip_pair_ids = tuple(mates[r] for r in range(ep))
     g_local = e_total // ep
     if T % ep or gating.shape != (T, e_logical):
         raise ValueError(
@@ -1217,6 +1240,18 @@ def fused_ep_moe_push(
             and shared_l is not None
             and not shared_expert_fused(x_l, *shared_l)
         )
+        # Every shard runs the same step size, so both cores of a chip take
+        # the same branch.
+        pair_shared = (
+            shared_chip_pairs is not None
+            and shared_l is not None
+            and shared_expert_pair_supported(x_l, *shared_l)
+        )
+        gate_up, mlp = fp8_swiglu_gate_up, fp8_swiglu_mlp
+        if pair_shared:
+            ids = jnp.asarray(chip_pair_ids, jnp.int32)[rank_l[0, 0]]
+            gate_up = functools.partial(fp8_swiglu_gate_up_pair, ids=ids)
+            mlp = functools.partial(fp8_swiglu_mlp_pair, ids=ids)
         if shared_l is not None:
             assert shared_limit is not None
             w13, s13, w2, s2 = shared_l
@@ -1224,7 +1259,7 @@ def fused_ep_moe_push(
                 shared_fn = functools.partial(fp8_swiglu_down, w2=w2, s2=s2)
             else:
                 shared_fn = functools.partial(
-                    fp8_swiglu_mlp, w13=w13, s13=s13, w2=w2, s2=s2, limit=shared_limit
+                    mlp, w13=w13, s13=s13, w2=w2, s2=s2, limit=shared_limit
                 )
         if exchange_row_gather:
             # The sorted rows are copied by the exchange kernel itself.
@@ -1258,9 +1293,7 @@ def fused_ep_moe_push(
                 # The shared expert's gate_up runs while the rows are in flight.
                 shared_in, handle = lax.optimization_barrier((shared_in, handle))
                 with jax.named_scope("moe_shared_expert"):
-                    shared_in = fp8_swiglu_gate_up(
-                        shared_in, w13, s13, limit=shared_limit
-                    )
+                    shared_in = gate_up(shared_in, w13, s13, limit=shared_limit)
                 shared_in, handle = lax.optimization_barrier((shared_in, handle))
                 exchange, q_sorted, *pre_tables, exchange_slab = done(
                     handle, q_l, seg_start
@@ -1413,6 +1446,7 @@ def fused_ep_moe_push(
         bool(pair_kernel),
         bool(wide_pair_kernel),
         bool(decode_combine),
+        shared_chip_pairs,
     )
     returns_shared = has_shared and shared_output_scale is None
     out_specs = (
