@@ -27,7 +27,6 @@ import torch
 
 from vllm_torchtpu.layers.adapter import token_padding
 from vllm_torchtpu.layers.adapter.token_padding import TokenPaddingState
-from vllm_torchtpu.layers.core import attention_metadata as am
 from vllm_torchtpu.layers.core.attention_metadata import (
     AttentionMetadataBuilderContext,
     stage_block_table_uploads,
@@ -247,7 +246,11 @@ def _bt_runner(groups):
     for gid, names, width, most in groups:
         table = _BlockTable(32, width, rng)
         attn_groups.append(
-            [SimpleNamespace(layer_names=names, metadata_builders=[_Builder(gid, table, most)])]
+            [
+                SimpleNamespace(
+                    layer_names=names, metadata_builders=[_Builder(gid, table, most)]
+                )
+            ]
         )
     return SimpleNamespace(
         attn_groups=attn_groups,
@@ -309,7 +312,9 @@ def test_draft_tables_cut_from_target_walk_bitwise(
         start = rng.randint(0, 32 - num_reqs)
         use_max = rng.random() < 0.5
         target_rows = max(8, 1 << (num_reqs - 1).bit_length())
-        draft_rows = rng.choice([num_reqs, target_rows, target_rows + 2, max(num_reqs, 3)])
+        draft_rows = rng.choice(
+            [num_reqs, target_rows, target_rows + 2, max(num_reqs, 3)]
+        )
         # The blocks of some requests change between steps.
         for g in runner.attn_groups:
             t = g[0].metadata_builders[0]._table.cpu
@@ -318,7 +323,9 @@ def test_draft_tables_cut_from_target_walk_bitwise(
         stage_block_table_uploads(runner, target_ctx, target_rows)
         draft_ctx = _ctx(num_reqs, start, use_max)
         stage_block_table_uploads(runner, draft_ctx, draft_rows, gids=draft_gids)
-        chunk = SimpleNamespace(attn_ctx=target_ctx, num_reqs=num_reqs, start_index=start)
+        chunk = SimpleNamespace(
+            attn_ctx=target_ctx, num_reqs=num_reqs, start_index=start
+        )
         cut = proposer._target_staged_draft_tables(chunk, draft_rows)
         if draft_rows > target_rows:
             assert cut is None
@@ -380,9 +387,7 @@ def test_build_draft_attn_metadata_uses_cut_tables(monkeypatch):
     proposer._static_attn_tensors_cache = {}
     target_ctx = _ctx(3, 2, True)
     real_stage(runner, target_ctx, 8)
-    chunk = SimpleNamespace(
-        attn_ctx=target_ctx, num_reqs=3, start_index=2
-    )
+    chunk = SimpleNamespace(attn_ctx=target_ctx, num_reqs=3, start_index=2)
     out = {}
     for raw in ("0", "draftbt"):
         monkeypatch.setenv(FLAG, raw)
@@ -463,7 +468,9 @@ def _padmask_proposer(draft_model):
         (None, "padmask", True),
     ],
 )
-def test_padmask_skips_only_moe_free_drafts(monkeypatch, model, raw, expect_draft_write):
+def test_padmask_skips_only_moe_free_drafts(
+    monkeypatch, model, raw, expect_draft_write
+):
     monkeypatch.setenv(FLAG, raw)
     monkeypatch.setenv("TPU_HOST_TOKEN_PADDING_REUSE", "1")
     import contextlib
@@ -495,7 +502,9 @@ def test_padmask_skips_only_moe_free_drafts(monkeypatch, model, raw, expect_draf
     try:
         for _ in range(5):
             token_padding.mark_padding(3, 16)  # target step
-            proposer.propose([], [], None, None, return_device=True, device_seed=[torch.zeros(2)])
+            proposer.propose(
+                [], [], None, None, return_device=True, device_seed=[torch.zeros(2)]
+            )
     finally:
         token_padding.set_padding_state(None)
     # Flag off / MoE: target and drafter rewrite the mask every step; with
@@ -549,7 +558,9 @@ def test_static_padded_len_and_layer_names(monkeypatch):
         assert proposer._build_draft_layer_metadata(md) == (md["d0"],)
 
     calls = []
-    proposer.runner = SimpleNamespace(_dp_lockstep_enabled=lambda: calls.append(1) or False)
+    proposer.runner = SimpleNamespace(
+        _dp_lockstep_enabled=lambda: calls.append(1) or False
+    )
     proposer._draft_replicated = False
     for _ in range(3):
         assert proposer._dp_lockstep_sharded() is False
@@ -557,7 +568,6 @@ def test_static_padded_len_and_layer_names(monkeypatch):
     monkeypatch.setenv(FLAG, "0")
     proposer._dp_lockstep_sharded()
     assert len(calls) == 2
-
 
 
 # ------------------------------------------------------------- gluefold
@@ -621,7 +631,10 @@ def _geometry(max_seqs, pads=None, most=False):
     pads = pads or [8, 16, 32, 64, 128, 256]
     max_num_reqs = max(8, max_seqs)
     num_reqs_paddings = sorted(
-        {_get_padded_num_reqs_with_upper_limit(n, max_num_reqs) for n in range(1, max_num_reqs + 1)}
+        {
+            _get_padded_num_reqs_with_upper_limit(n, max_num_reqs)
+            for n in range(1, max_num_reqs + 1)
+        }
     )
     runner = SimpleNamespace(
         device=torch.device("cpu"),
@@ -661,7 +674,9 @@ def _toy_drafter(monkeypatch):
     p._zero_draft_lengths_cache = {}
     p._static_attn_tensors_cache = {}
     p._draft_attn_layer_names = {"d0"}
-    layer = SimpleNamespace(self_attn=SimpleNamespace(attn=SimpleNamespace(layer_name="d0")))
+    layer = SimpleNamespace(
+        self_attn=SimpleNamespace(attn=SimpleNamespace(layer_name="d0"))
+    )
     p.draft_model = SimpleNamespace(model=SimpleNamespace(layers=[layer]))
     p.kv_cache = torch.zeros(512, 32)
     p.runner = _geometry(16)
@@ -695,7 +710,9 @@ def _toy_step(rng, n):
         ),
         start_index=0,
         num_reqs=n,
-        aux_hidden_states=[torch.randn(T, 32, generator=torch.Generator().manual_seed(n))],
+        aux_hidden_states=[
+            torch.randn(T, 32, generator=torch.Generator().manual_seed(n))
+        ],
         draft_lengths=draft_lengths,
     )
     chunk.attn_metadata = {
@@ -704,7 +721,9 @@ def _toy_step(rng, n):
             seq_lens=torch.ones(rows, dtype=torch.int32),
         )
     }
-    md = SimpleNamespace(draft_lengths=draft_lengths, draft_lengths_cpu=draft_lengths.numpy())
+    md = SimpleNamespace(
+        draft_lengths=draft_lengths, draft_lengths_cpu=draft_lengths.numpy()
+    )
     return chunk, nt, md, rows
 
 
@@ -726,7 +745,9 @@ def test_gluefold_bitwise_and_replaces(monkeypatch, nt_dtype):
     forward never runs there); int64 next tokens (not the warmed dtype)
     take zero glue inputs plus the separate glue program."""
     monkeypatch.setenv("TPU_SPEC_GLUE_FUSION", "1")
-    monkeypatch.setattr(tao, "spec_substitution_glue", _eager(tao._spec_substitution_glue_impl))
+    monkeypatch.setattr(
+        tao, "spec_substitution_glue", _eager(tao._spec_substitution_glue_impl)
+    )
     torch._dynamo.config.recompile_limit = 256
     drafters = {raw: _toy_drafter(monkeypatch) for raw in ("0", "1+gluefold")}
     on = drafters["1+gluefold"]
@@ -824,8 +845,30 @@ def _precompile_counts(monkeypatch, max_seqs, pads, most, flag):
 
 # c4 / c16 served geometry: token buckets incl. TPU_TOKEN_BUCKET_EXTRA.
 _SERVED_PADS = sorted(
-    {4, 8, 16, 24, 32, 48, 64, 96, 128, 256, 384, 512, 1024, 1536, 2048, 2560,
-     3072, 4096, 5120, 6144, 7168, 8192}
+    {
+        4,
+        8,
+        16,
+        24,
+        32,
+        48,
+        64,
+        96,
+        128,
+        256,
+        384,
+        512,
+        1024,
+        1536,
+        2048,
+        2560,
+        3072,
+        4096,
+        5120,
+        6144,
+        7168,
+        8192,
+    }
 )
 
 
@@ -833,7 +876,9 @@ _SERVED_PADS = sorted(
 @pytest.mark.parametrize("most", [False, True])
 def test_gluefold_replaces_plain_forward_executables(monkeypatch, max_seqs, most):
     off, seen_off = _precompile_counts(monkeypatch, max_seqs, _SERVED_PADS, most, "1")
-    on, seen_on = _precompile_counts(monkeypatch, max_seqs, _SERVED_PADS, most, "1+gluefold")
+    on, seen_on = _precompile_counts(
+        monkeypatch, max_seqs, _SERVED_PADS, most, "1+gluefold"
+    )
     counts = on.draft_forward_executables()
     # Replacement: one program per (bucket, variant) either way.
     assert len(seen_off["plain"]) == counts["unfolded_off"] and not seen_off["folded"]
@@ -860,3 +905,25 @@ def test_flag_parse_folds_explicit(monkeypatch):
     assert sample_host_fast.enabled("gluefold") and sample_host_fast.enabled("prev")
     monkeypatch.setenv(FLAG, "1+gluefold+kvfold")  # kvfold: accepted, ignored
     assert sample_host_fast.enabled("gluefold")
+
+
+def test_logs_levers_on_and_first_use_once(monkeypatch, caplog):
+    import logging
+
+    from vllm_torchtpu.runner import sample_host_fast as shf
+
+    shf._parse.cache_clear()
+    monkeypatch.setattr(shf, "_HIT", set())
+    monkeypatch.setenv("TPU_SAMPLE_HOST_FAST", "1+gluefold")
+    with caplog.at_level(logging.INFO, logger=shf.logger.name):
+        assert shf.enabled("draftbt")
+        assert shf.enabled("draftbt")
+        assert shf.enabled("gluefold")
+        assert not shf.enabled("kvfold")
+    text = caplog.text
+    assert text.count("levers on") == 1
+    assert "'gluefold'" in text and "'padmask'" in text
+    assert text.count("lever draftbt reached") == 1
+    assert text.count("lever gluefold reached") == 1
+    assert "lever kvfold reached" not in text
+    shf._parse.cache_clear()

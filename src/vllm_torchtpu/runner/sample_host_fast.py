@@ -16,8 +16,12 @@ sample_tokens path. Each lever leaves token ids and RNG streams unchanged.
 """
 
 import functools
-import re
 import os
+import re
+
+from vllm_torchtpu.logger import init_logger
+
+logger = init_logger(__name__)
 
 # "1" / "all" turn these on.
 BASE_LEVERS = ("padmask", "draftbt", "params", "prev", "static")
@@ -47,7 +51,14 @@ def _parse(raw: str) -> frozenset[str]:
             f"TPU_SAMPLE_HOST_FAST: unknown levers {sorted(unknown)}; "
             f"expected 0, 1/all or a comma list of {LEVERS}"
         )
-    return frozenset(levers)
+    levers = frozenset(levers)
+    if levers:
+        logger.info("TPU_SAMPLE_HOST_FAST=%r: levers on %s", raw, sorted(levers))
+    return levers
+
+
+# Levers already reported as reached, so each one logs once per process.
+_HIT: set[str] = set()
 
 
 def enabled(lever: str) -> bool:
@@ -55,4 +66,8 @@ def enabled(lever: str) -> bool:
 
     Reads os.environ directly (one dict lookup) rather than through envs'
     per-call parsing; the parse is cached per raw value."""
-    return lever in _parse(os.environ.get("TPU_SAMPLE_HOST_FAST", ""))
+    on = lever in _parse(os.environ.get("TPU_SAMPLE_HOST_FAST", ""))
+    if on and lever not in _HIT:
+        _HIT.add(lever)
+        logger.info("TPU_SAMPLE_HOST_FAST: lever %s reached (first use)", lever)
+    return on
