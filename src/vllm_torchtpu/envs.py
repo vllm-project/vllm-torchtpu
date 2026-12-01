@@ -342,6 +342,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_DCP_MERGE_A2A_MAX_TOKENS: int = 0
     TPU_MINIMAX_M3_DCP_QCAND_GATHER_MAX_TOKENS: int = 0
     TPU_MINIMAX_M3_DCP_FUSED_DECODE_MAX_TOKENS: int = 0
+    TPU_MINIMAX_M3_DCP_FUSED_DECODE_REUSE: bool = False
     TPU_MINIMAX_M3_MSA_WRITE_RUNS_IN_KERNEL_MAX_TOKENS: int = 0
     TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MAX_TOKENS: int = 0
     TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MIN_TOKENS: int = 0
@@ -2305,6 +2306,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # 0 (default) keeps the unfused program.
     "TPU_MINIMAX_M3_DCP_FUSED_DECODE_MAX_TOKENS": env_nonnegative_int(
         "TPU_MINIMAX_M3_DCP_FUSED_DECODE_MAX_TOKENS", 0
+    ),
+    # With MSA index reuse (TPU_MINIMAX_M3_MSA_INDEX_REUSE_DECODE) on 4-bit
+    # caches, Full and Shared layers' decode steps of at most
+    # TPU_MINIMAX_M3_DCP_FUSED_DECODE_MAX_TOKENS rows also take the fused DCP
+    # attention call (selection "return" / "given"); otherwise reuse keeps
+    # the unfused attend+merge op whatever the fused cap. Bitwise (the fused
+    # call repeats the unfused arithmetic). Default off.
+    "TPU_MINIMAX_M3_DCP_FUSED_DECODE_REUSE": env_bool(
+        "TPU_MINIMAX_M3_DCP_FUSED_DECODE_REUSE"
     ),
     # MiniMax M3 MSA cache writes of at most this many tokens find their token
     # runs inside the write kernel (a scalar pass over the tokens' pages and

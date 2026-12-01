@@ -104,6 +104,14 @@ def test_fused_matches_unfused_bitwise_wide_groups_shared_max_free():
     _run("fp4", ctx, "0", "0", "shared,maxfree")
 
 
+@pytest.mark.parametrize("kind,ctx", [("fp4", "5000,3000,700"), ("fp8", "6000,2600")])
+def test_fused_matches_unfused_bitwise_index_reuse(kind, ctx):
+    """TPU_MINIMAX_M3_DCP_FUSED_DECODE_REUSE: selection "return" (Full layer:
+    output and merged selection) and "given" (Shared layer) match the
+    unfused attend+merge bit for bit."""
+    _run(kind, ctx, "8", "0", "reuse,maxfree")
+
+
 def test_eligible():
     e = msa_dcp_fused.eligible
     assert e(8, 32, dcp=2, kv_heads=1)

@@ -1378,6 +1378,33 @@ def _get_msa_dcp_fp4_op(
         am_given_op = _get_msa_dcp_attend_merge_op(
             sm_scale, topk, dcp, True, suffix, "given", scale_row0=scale_row0
         )
+    fused_select_op = fused_given_op = None
+    if (
+        am_given_op is not None
+        and fused_op is not None
+        and envs.TPU_MINIMAX_M3_DCP_FUSED_DECODE_REUSE
+    ):
+        fused_select_op = _get_msa_dcp_attend_merge_op(
+            sm_scale, topk, dcp, True, suffix, "return", fused=True,
+            scale_row0=scale_row0,
+        )
+        fused_given_op = _get_msa_dcp_attend_merge_op(
+            sm_scale, topk, dcp, True, suffix, "given", fused=True,
+            scale_row0=scale_row0,
+        )
+        logger.info_once(
+            "MiniMax M3 DCP decode: MSA index reuse steps of <= %d tokens run the "
+            "fused attention call (TPU_MINIMAX_M3_DCP_FUSED_DECODE_REUSE=1)",
+            min(fused_max, msa_dcp_fused.MAX_TOKENS),
+        )
+
+    def _fused_reuse(unfused, fused, num_tokens):
+        """The fused reuse op for a step of `num_tokens` rows when eligible."""
+        if fused is not None and msa_dcp_fused.eligible(
+            num_tokens, fused_max, dcp=dcp, kv_heads=kv_heads
+        ):
+            return fused
+        return unfused
 
     def op(
         q: torch.Tensor,
@@ -1430,7 +1457,7 @@ def _get_msa_dcp_fp4_op(
             kv_cache.copy_(new_kv_cache)
             index_cache.copy_(new_index_cache)
             scale_cache.copy_(new_scale_cache)
-            return am_given_op(
+            return _fused_reuse(am_given_op, fused_given_op, k.shape[0])(
                 dcp_rank,
                 q,
                 kv_cache,
@@ -1553,7 +1580,9 @@ def _get_msa_dcp_fp4_op(
         index_cache.copy_(new_index_cache)
         scale_cache.copy_(new_scale_cache)
         if index_reuse is not None and am_select_op is not None:
-            out, index_reuse["selected"] = am_select_op(
+            out, index_reuse["selected"] = _fused_reuse(
+                am_select_op, fused_select_op, k.shape[0]
+            )(
                 dcp_rank,
                 q,
                 kv_cache,
@@ -1831,8 +1860,11 @@ def _get_msa_dcp_attend_merge_op(
             f"selection must be one of {msa_dcp.SELECTIONS}, got {selection!r}"
         )
     two = selection == "return"
-    if fused and selection != "candidates":
-        raise ValueError("the fused DCP attention takes candidates, not a selection")
+    if fused and selection != "candidates" and not envs.TPU_MINIMAX_M3_DCP_FUSED_DECODE_REUSE:
+        raise ValueError(
+            "the fused DCP attention takes a selection only with "
+            "TPU_MINIMAX_M3_DCP_FUSED_DECODE_REUSE=1"
+        )
     from jax.sharding import NamedSharding, PartitionSpec
 
     from vllm_torchtpu.distributed.dcp import DCP_AXIS_NAME, get_or_create_dcp_mesh

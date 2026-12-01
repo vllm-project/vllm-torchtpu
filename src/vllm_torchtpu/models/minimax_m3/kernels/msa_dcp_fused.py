@@ -138,24 +138,20 @@ def _device(axis, device, interpret):
     return device if interpret else {axis: device}
 
 
-def _kernel(*refs, fp4: bool, **kwargs):
+def _kernel(*refs, fp4: bool, selection: str = "candidates", **kwargs):
     """`_body` with the 4-bit-only refs (scale pages, hadamard, scale page
-    buffers) absent for 8/16-bit caches."""
-    if fp4:
-        return _body(*refs, **kwargs)
-    prefetch, inputs, out, scratch = refs[:4], refs[4:10], refs[10], refs[11:]
-    return _body(
-        *prefetch,
-        *inputs,
-        None,
-        None,
-        out,
-        *scratch[:16],
-        None,
-        None,
-        *scratch[16:],
-        **kwargs,
-    )
+    buffers) absent for 8/16-bit caches, and the selection output present
+    only for selection "return"."""
+    n_in = 8 if fp4 else 6
+    n_out = 2 if selection == "return" else 1
+    prefetch, inputs = refs[:4], refs[4 : 4 + n_in]
+    outs, scratch = refs[4 + n_in : 4 + n_in + n_out], refs[4 + n_in + n_out :]
+    if not fp4:
+        inputs = (*inputs, None, None)
+        scratch = (*scratch[:16], None, None, *scratch[16:])
+    sel_out = outs[1] if n_out == 2 else None
+    return _body(*prefetch, *inputs, outs[0], *scratch, sel_out_ref=sel_out,
+                 selection=selection, **kwargs)
 
 
 def _body(
@@ -203,7 +199,15 @@ def _body(
     topk: int,
     interpret: bool,
     scale_row0: int = 0,
+    selection: str = "candidates",
+    sel_out_ref=None,  # [T, topk] i32, selection "return"
 ):
+    """``selection`` (MSA index reuse, `msa_dcp.SELECTIONS`): "candidates"
+    as served; "return" also writes the merged selection to `sel_out_ref`
+    (a Full layer); "given": `cand_ref` is the merged selection ``[T, topk]``
+    int32, the same on both ranks, attended as it is (a Shared layer: no
+    candidate exchange, no merge)."""
+    given = selection == "given"
     num_heads, num_tokens, head_dim = q_ref.shape
     tiles, groups_per_tile, offsets, _ = _layout(num_tokens, topk)
     pages_per_step = _pages_per_step(num_tokens)
@@ -234,24 +238,32 @@ def _body(
         other,
         interpret,
     ).start()
-    _remote(
-        cand_ref,
-        cand_all.at[me],
-        send_sem.at[1],
-        recv_sem.at[1],
-        axis,
-        other,
-        interpret,
-    ).start()
+    if not given:
+        _remote(
+            cand_ref,
+            cand_all.at[me],
+            send_sem.at[1],
+            recv_sem.at[1],
+            axis,
+            other,
+            interpret,
+        ).start()
     q_all[mine_heads] = q_ref[...]
-    cand_all[me] = cand_ref[...]
+    if not given:
+        cand_all[me] = cand_ref[...]
     _wait(q_all.at[theirs], recv_sem.at[0])
-    _wait(cand_all.at[other], recv_sem.at[1])
+    if not given:
+        _wait(cand_all.at[other], recv_sem.at[1])
 
     # 2. The global selection, this rank's page keys of it (as
     # `msa_dcp._attend_selected`), and the work list.
-    msa_dcp._merge_kernel(cand_all, sel_ref, topk=topk)
+    if given:
+        sel_ref[...] = cand_ref[...]
+    else:
+        msa_dcp._merge_kernel(cand_all, sel_ref, topk=topk)
     sel = sel_ref[...]
+    if sel_out_ref is not None:
+        sel_out_ref[...] = sel
     base = base_ref[...]
     mine = (sel >= 0) & ((sel & 1) == me) & (base >= 0)
     keys = jnp.where(mine, base + (sel >> 1), -1)
@@ -371,7 +383,8 @@ def _body(
             merged = (merged * (1.0 / head_dim)).astype(o_ref.dtype)
         o_ref[:, h * head_dim : (h + 1) * head_dim] = merged
     _wait(q_ref, send_sem.at[0])
-    _wait(cand_ref, send_sem.at[1])
+    if not given:
+        _wait(cand_ref, send_sem.at[1])
     _wait(recv_o, send_sem.at[2])
     _wait(part_lse, send_sem.at[3])
 
@@ -392,15 +405,19 @@ def fused_attend_and_merge(
     sm_scale: float,
     topk: int,
     interpret: bool = False,
-) -> jax.Array:
-    """`msa_dcp.attend_and_merge` (selection "candidates", DCP 2, one KV
-    head) in one Pallas call: the same arguments inside a ``shard_map`` over
+    selection: str = "candidates",
+) -> jax.Array | tuple[jax.Array, jax.Array]:
+    """`msa_dcp.attend_and_merge` (DCP 2, one KV head; any of
+    `msa_dcp.SELECTIONS`: "return" also returns the merged selection
+    ``[T, 1, topk]`` int32, "given" takes it as `candidates`) in one Pallas call: the same arguments inside a ``shard_map`` over
     `axis`, this rank's head-major ``q [Hl, T, D]`` (rotated, with the
     `scale_cache` and `hadamard` of a 4-bit cache) and packed ``candidates
     [T, 2 * topk]`` -> its heads' merged (unrotated) output ``[T, Hl * D]``,
     bitwise equal to the unfused program's."""
     if dcp != 2:
         raise ValueError(f"the fused DCP attention pairs two ranks, got dcp={dcp}")
+    if selection not in msa_dcp.SELECTIONS:
+        raise ValueError(f"selection must be one of {msa_dcp.SELECTIONS}, got {selection!r}")
     num_heads, num_tokens, head_dim = q.shape
     if num_tokens % _BLOCK_Q or num_tokens > MAX_TOKENS:
         raise ValueError(
@@ -444,7 +461,7 @@ def fused_attend_and_merge(
         num_scalar_prefetch=4,
         grid=(1,),
         in_specs=[vmem] * 5 + ([hbm, hbm, vmem] if fp4 else [hbm]),
-        out_specs=vmem,
+        out_specs=(vmem, vmem) if selection == "return" else vmem,
         scratch_shapes=[
             pltpu.VMEM((group_heads, num_tokens, head_dim), q.dtype),
             pltpu.VMEM((2, num_tokens, 2 * topk), jnp.float32),
@@ -475,10 +492,18 @@ def fused_attend_and_merge(
             pltpu.SemaphoreType.DMA((1,)),
         ],
     )
-    return tight_vmem.pallas_call(
+    out_shape = jax.ShapeDtypeStruct((num_tokens, num_heads * head_dim), q.dtype)
+    if selection == "return":
+        out_shape = (out_shape, jax.ShapeDtypeStruct((num_tokens, topk), jnp.int32))
+    if selection == "given":
+        cand_in = candidates.reshape(num_tokens, topk).astype(jnp.int32)
+    else:
+        cand_in = candidates.astype(jnp.float32)
+    res = tight_vmem.pallas_call(
         functools.partial(
             _kernel,
             fp4=fp4,
+            selection=selection,
             axis=axis,
             sm_scale=sm_scale,
             topk=topk,
@@ -486,7 +511,7 @@ def fused_attend_and_merge(
             **({"scale_row0": scale_row0} if scale_row0 else {}),
         ),
         grid_spec=grid_spec,
-        out_shape=jax.ShapeDtypeStruct((num_tokens, num_heads * head_dim), q.dtype),
+        out_shape=out_shape,
         compiler_params=pltpu.CompilerParams(
             collective_id=_COLLECTIVE_ID,
             vmem_limit_bytes=_VMEM_LIMIT_BYTES,
@@ -500,10 +525,14 @@ def fused_attend_and_merge(
         jnp.zeros((2,), jnp.int32),
         jnp.zeros((1,), jnp.int32),
         q,
-        candidates.astype(jnp.float32),
+        cand_in,
         local_page[:, None],
         local_limit[:, None],
         base[:, None],
         kv_cache,
         *((scale_cache, hadamard.astype(q.dtype)) if fp4 else ()),
     )
+    if selection == "return":
+        out, sel = res
+        return out, sel[:, None, :]
+    return res
