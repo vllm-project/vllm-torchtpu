@@ -11,9 +11,13 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Shared-core interface implementations for experimental Qwen3.8-Flash."""
+"""Shared-core interface implementations for experimental Qwen3.8-Flash.
 
-import os
+`models/qwen4_exp.register()` registers the architectures, the MTP draft and
+the runner subclass by path without importing this package (the model
+directory contract). The runner subclass calls `register_runtime()` before the
+shared runner builds anything, in every process that serves the model.
+"""
 
 from . import plan
 
@@ -21,20 +25,6 @@ QWEN4_EXP_ARCHITECTURES = (
     "Qwen4ExpForCausalLM",
     "Qwen4ExpForConditionalGeneration",
 )
-
-_PKG = "vllm_torchtpu.models.qwen4_exp.experimental"
-_MODEL = f"{_PKG}.model:Qwen4ExpForCausalLM"
-_MTP_MODEL = f"{_PKG}.mtp:Qwen4ExpMTP"
-_RUNNER = f"{_PKG}.runner.runner:Qwen38Runner"
-
-
-def enabled() -> bool:
-    """Whether this directory serves the Qwen4Exp architectures."""
-    # owner: dongruizi, remove-by: when models/vllm/qwen4_exp is retired
-    selector = os.environ.get(  # experimental-env-read: migration selector
-        "VLLM_TPU_QWEN38_FLASH_EXPERIMENTAL", "0"
-    )
-    return selector in ("1", "true", "True")
 
 
 def _make_adapter(runner):
@@ -52,32 +42,13 @@ def _make_draft_proposer(runner, vllm_config):
     return Eagle3Proposer(runner, vllm_config)
 
 
-def register() -> None:
-    """Register the experimental model for the Qwen4Exp architectures.
+def register_runtime() -> None:
+    """Register the runner-side extensions of the experimental model.
 
-    Called through `models/qwen4_exp.register()` by the shared model
-    registration, after the default registrations. A no-op unless the
-    migration selector is set.
+    Called by `Qwen38Runner.__init__` before `TPUModelRunner.__init__`, which
+    selects the adapter and draft proposer and later computes the compile
+    hash. Idempotent.
     """
-    if not enabled():
-        return
-    from vllm.model_executor.models import ModelRegistry
-    from vllm.model_executor.models.config import MODELS_CONFIG_MAP
-
-    from .config import (
-        TPUQwen4ExpConfig,
-    )
-
-    for arch in QWEN4_EXP_ARCHITECTURES:
-        ModelRegistry.register_model(arch, _MODEL)
-        MODELS_CONFIG_MAP[arch] = TPUQwen4ExpConfig
-    # Upstream's speculative config maps qwen4_exp to this MTP architecture.
-    ModelRegistry.register_model("Qwen4ExpMTP", _MTP_MODEL)
-    # The worker builds this directory's runner subclass for these architectures.
-    from vllm_torchtpu.runner.model_runner_registry import register_model_runner
-
-    register_model_runner(_RUNNER, *QWEN4_EXP_ARCHITECTURES)
-
     from vllm_torchtpu.compilation.tpu_compiler import register_compile_cache_key
 
     # The runner hands this model its inputs and cache through the adapter.

@@ -14,7 +14,7 @@
 """Qwen3.8-Flash runner: `TPUModelRunner` with the model's step changes.
 
 Registered for the Qwen4Exp architectures through `register_model_runner`
-(see `hooks.register()`); every other model keeps `TPUModelRunner`. The
+(see `models/qwen4_exp.register()`); every other model keeps `TPUModelRunner`. The
 overrides are copies of the runner methods with these changes applied, so the
 served programs and their order are those of the PR code:
 
@@ -284,6 +284,11 @@ class Qwen38Runner(TPUModelRunner):
     """`TPUModelRunner` with the Qwen3.8-Flash step changes (module docstring)."""
 
     def __init__(self, *args, **kwargs):
+        # The adapter, draft proposer and compile cache key this model needs
+        # are selected inside TPUModelRunner.__init__.
+        from vllm_torchtpu.models.qwen4_exp.experimental import hooks
+
+        hooks.register_runtime()
         super().__init__(*args, **kwargs)
         # #2723: stage timings are recorded only with a KV connector sink.
         self._stage_timing = SinkStageTiming(int(self._stage_timing._rank))

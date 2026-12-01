@@ -14,6 +14,7 @@
 """Tests for the TPU Qwen4Exp (Qwen3.8 Flash Next) text model."""
 
 from types import SimpleNamespace
+from unittest import mock
 
 import pytest
 import torch
@@ -33,6 +34,7 @@ from vllm_torchtpu.models.qwen4_exp.experimental.hyperconnection import (
     HyperConnectionConfig,
 )
 from vllm_torchtpu.models.vllm import register_models
+from vllm_torchtpu.runner import model_runner_registry
 
 HIDDEN = 16
 HC = 4
@@ -54,17 +56,19 @@ def test_qwen4_exp_is_registered(arch, monkeypatch):
     monkeypatch.setitem(
         ModelRegistry.models, "Qwen4ExpMTP", ModelRegistry.models.get("Qwen4ExpMTP")
     )
-    # The migration selector makes this directory take over the Qwen4Exp
-    # architectures after the default registrations.
-    monkeypatch.setenv("VLLM_TPU_QWEN38_FLASH_EXPERIMENTAL", "1")
+    monkeypatch.setattr(model_runner_registry, "_RUNNERS", {})
+    # The model directory serves the Qwen4Exp architectures with this tier,
+    # after the default registrations.
     register_models()
-    from vllm_torchtpu.models.qwen4_exp.experimental import hooks
+    import vllm_torchtpu.models.qwen4_exp as pkg
 
-    hooks.register()
+    pkg.register()
     assert (
         ModelRegistry.models[arch].load_model_cls() is qwen4_model.Qwen4ExpForCausalLM
     )
-    assert MODELS_CONFIG_MAP[arch] is TPUQwen4ExpConfig
+    with mock.patch.object(TPUQwen4ExpConfig, "verify_and_update_config") as verify:
+        MODELS_CONFIG_MAP[arch].verify_and_update_config("cfg")
+    verify.assert_called_once_with("cfg")
     assert arch in POOLED_GDN_ARCHITECTURES
 
 

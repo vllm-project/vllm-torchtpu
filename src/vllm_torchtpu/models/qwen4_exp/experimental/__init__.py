@@ -13,8 +13,7 @@
 # limitations under the License.
 """Experimental-tier Qwen3.8-Flash-Next implementation.
 
-Model-owned kernels, ops and layers. Nothing outside this package imports
-it at this commit; the registration hook that selects it
-(`hooks.register`, behind VLLM_TPU_QWEN38_FLASH_EXPERIMENTAL=1) is added
-by #2895.
+Model-owned kernels, ops and layers. It serves the Qwen4Exp architectures:
+`models/qwen4_exp.register()` names its model, MTP draft and runner by path,
+and the runner registers the rest (`hooks.register_runtime`).
 """

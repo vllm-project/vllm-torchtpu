@@ -19,7 +19,7 @@ for this model. Copied from `layers/core/attention_metadata.py` and
 `TPUModelRunner._build_attention_metadata` with these changes applied:
 
 - #2606 block tables: reuse unchanged uploads and skip re-packing by version
-  (`_install_block_table_version`, installed from `hooks.register()`);
+  (`_install_block_table_version`, installed from `hooks.register_runtime()`);
 - #2721 staged walk: one batched gather per mamba geometry class;
 - #3217 cache the staged walk's per-group entries;
 - #2649 build per-group attention metadata inline
