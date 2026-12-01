@@ -279,6 +279,11 @@ if TYPE_CHECKING:
     TPU_PARALLEL_PRECOMPILE: bool = False
     TPU_PRECOMPILE_BIGGEST_FIRST: bool = False
     TPU_PRECOMPILE_PEER_REPLAY: bool = False
+    TPU_ARTIFACT_STORE: bool = False
+    TPU_HELPER_COMPILE_CACHE: bool = False
+    VLLM_TPU_Q38_STARTUP_SKIP_PROFILE: bool = False
+    VLLM_TPU_Q38_STARTUP_PARALLEL_SPAWN: bool = False
+    VLLM_TPU_Q38_STARTUP_RELOAD_SAVED: bool = False
     TPU_STREAMIDX_CHUNK_TOKENS: int | None = None
     TPU_DCP_INDEXER_A2A_MERGE: bool = False
     TPU_DCP_INDEXER_A2A_MIN_TOKENS: int = 64
@@ -2351,6 +2356,31 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # per host and the others wait for its artifact. Off compiles every bucket
     # on every rank, sharing only through the Tier-2 cache.
     "TPU_PRECOMPILE_PEER_REPLAY": env_bool("TPU_PRECOMPILE_PEER_REPLAY", default=False),
+    # Also keep each compiled bucket in a store keyed by what decides the
+    # program (TPU compilation hash, vLLM's config hash, graph fingerprint,
+    # concrete inputs), not by vLLM's cache directory hash, and replay from it
+    # when that directory misses (see TpuCompilerAdaptor._store_path). Off by
+    # default: the key leaves out vLLM's env vars and traced-file contents, so
+    # its safety rests on custom ops baking in only config values, and the
+    # store has no eviction yet.
+    "TPU_ARTIFACT_STORE": env_bool("TPU_ARTIFACT_STORE", default=False),
+    # Keep the runner's helper graphs (logits, sampling, logprobs, placeholder
+    # substitution) in <VLLM_CACHE_ROOT>/tpu_helper_cache, so a later start, and
+    # under TPU_PRECOMPILE_PEER_REPLAY another rank of the host, replays them
+    # instead of lowering and compiling each shape again; see
+    # compilation/helper_cache.py. Off by default and with VLLM_DISABLE_COMPILE_CACHE.
+    "TPU_HELPER_COMPILE_CACHE": env_bool("TPU_HELPER_COMPILE_CACHE", default=False),
+    # q38 STARTUP-1 (port of silkyarora/disagg-1116startup-all; each default
+    # off, so an unset key runs the parent form's code). All three are in
+    # tpu_compiler's compile-key ignore set: none changes a compiled program.
+    # #2685: skip the profile run when every rank's KV block count is already
+    # pinned (num_gpu_blocks_override, e.g. by compact-mamba sizing).
+    "VLLM_TPU_Q38_STARTUP_SKIP_PROFILE": env_bool("VLLM_TPU_Q38_STARTUP_SKIP_PROFILE", default=False),
+    # #2833: spawn multiproc workers under a lock with enlarged spawn pipes and
+    # per-spawn (restored) binding env, so they import in parallel.
+    "VLLM_TPU_Q38_STARTUP_PARALLEL_SPAWN": env_bool("VLLM_TPU_Q38_STARTUP_PARALLEL_SPAWN", default=False),
+    # #3371: run a freshly compiled bucket from the artifact it just saved.
+    "VLLM_TPU_Q38_STARTUP_RELOAD_SAVED": env_bool("VLLM_TPU_Q38_STARTUP_RELOAD_SAVED", default=False),
     # Token-axis chunk size for the GLM-5.2 / DSv4 StreamIndex top-k kernel.
     # Cutting the flat token axis into `chunk_tokens`-sized pieces lets each
     # chunk's SparseCore top-k overlap the next chunk's TensorCore scoring.
