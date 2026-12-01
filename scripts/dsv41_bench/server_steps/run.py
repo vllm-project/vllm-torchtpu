@@ -120,6 +120,11 @@ def main() -> None:
     parser.add_argument("--head-address")
     parser.add_argument("--rounds", type=int)
     parser.add_argument("--profile", action="store_true")
+    parser.add_argument(
+        "--peer-replay",
+        action="store_true",
+        help="Share compiled buckets within this cold start",
+    )
     args = parser.parse_args()
     multihost = args.scenario == "decode_dp16"
     worker = multihost and args.host_rank == 1
@@ -176,6 +181,14 @@ def main() -> None:
         TORCH_TPU_TIER2_COMPILATION_CACHE="disabled",
         TORCH_TPU_INTERNAL_TIER2_COMPILATION_CACHE="disabled",
     )
+    if args.peer_replay:
+        env.update(
+            TPU_PARALLEL_PRECOMPILE="1",
+            TPU_PRECOMPILE_PEER_REPLAY="1",
+            VLLM_DISABLE_COMPILE_CACHE="0",
+            TORCHINDUCTOR_FORCE_DISABLE_CACHES="0",
+            TORCHINDUCTOR_CACHE_DIR=str(Path(compiler_scratch.name) / "inductor"),
+        )
     env["KV_BYTES"] = "auto"
     env["MOE_FUSED_EP_PREPROCESS_BACKEND"] = "topology" if decode else "native"
     # Steady target verification is exactly local_concurrency * (K + 1) rows;
@@ -265,7 +278,7 @@ def main() -> None:
     manifest = {
         "scenario": args.scenario,
         "compile_sizes": buckets,
-        "cache_mode": "disabled",
+        "cache_mode": "cold peer replay" if args.peer_replay else "disabled",
         "serialization": "enabled",
         "engram_transfer": "raw_dma",
         "tier2": "disabled (public and internal)",

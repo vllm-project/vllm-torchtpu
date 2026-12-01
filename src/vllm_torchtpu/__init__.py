@@ -360,10 +360,19 @@ def _patch_vllm_disable_compile_ranges() -> None:
 
 
 def _patch_vllm_compile_all_ranges() -> None:
-    """Patch vllm compile all ranges to support compilation rotation.
+    """Patch vllm compile all ranges so the ranks of a host split the ranges.
 
-    Compilation rotation allows vllm to compile multiple sizes at the same time,
-    which greatly reduce the vllm startup time.
+    With TPU_PRECOMPILE_PEER_REPLAY=1, each range is compiled by one rank of
+    the host, its owner; every other rank replays the artifact the owner saves
+    to vLLM's compile cache instead of tracing and compiling the range again
+    (see TpuCompilerAdaptor.compile). Startup then takes about as long as the
+    slowest single range instead of the sum over ranges. Peer replay needs
+    vLLM's compile cache: VLLM_DISABLE_COMPILE_CACHE=1 with the flag on fails
+    at startup (TpuPlatform.check_and_update_config), and a cache disabled any
+    other way makes the flag fall back here with a warning.
+
+    Off, the default, each rank compiles every range itself, starting on a
+    different one, and the ranks share only through the Tier-2 cache.
     """
     import os
     from collections import deque
@@ -374,16 +383,69 @@ def _patch_vllm_compile_all_ranges() -> None:
         get_fake_args_from_graph,
     )
 
-    def compile_all_ranges(self) -> None:
-        """Compile all range entries for this piecewise subgraph up front."""
-        assert self.graph is not None, (
-            "Cannot compile without a graph. "
-            "When loading from cache/AOT artifacts, "
-            "compile_all_ranges should not be called."
+    def host_slot() -> tuple[int, int] | None:
+        """(ranks splitting the ranges on this host, this rank's slot among
+        them), or None to opt out: compile every range here, waiting on no one.
+
+        With DP > 1 (or several nodes) vLLM's world group spans every DP rank
+        (world_size_across_dp), so world_size // nodes counts all the ranks of
+        the host, whatever the TP size; dense DP replicas and elastic EP keep a
+        world group per engine and so split only within it. The slot is the
+        host-local rank, LOCAL_RANK less the TPU_LOCAL_RANK_OFFSET the worker
+        binding adds to it. Owners are dealt to slots 0..count-1 and a rank
+        waits for every owner, so a slot outside that range opts out rather
+        than leave a range owned by a slot no process holds.
+        """
+        try:
+            from vllm.distributed.parallel_state import (
+                get_node_count,
+                get_world_group,
+            )
+
+            world_size = get_world_group().world_size
+            nodes = get_node_count()
+            slot = int(os.environ["LOCAL_RANK"]) - envs.TPU_LOCAL_RANK_OFFSET
+        except Exception:
+            return None
+        if nodes <= 0 or world_size % nodes:
+            return None
+        count = world_size // nodes
+        if count <= 1 or not 0 <= slot < count:
+            return None
+        return count, slot
+
+    def compile_entry(self, range_entry) -> None:
+        self._log_compile_start(range_entry.compile_range)
+
+        if range_entry.compile_range.is_single_size():
+            args_list = create_concrete_args(
+                self.graph, range_entry.compile_range.start
+            )
+        else:
+            args_list = get_fake_args_from_graph(self.graph)
+
+        range_entry.runnable = self.vllm_backend.compiler_manager.compile(
+            self.graph,
+            args_list,
+            self.vllm_backend.inductor_config,
+            self.compilation_config,
+            compile_range=range_entry.compile_range,
+            graph_index=self.piecewise_compile_index,
+            num_graphs=self.total_piecewise_compiles,
+            is_encoder=self.vllm_backend.is_encoder,
         )
 
-        local_rank = int(os.environ["LOCAL_RANK"])
+        range_entry.compiled = True
+
+    def compile_rotated(self, local_rank: int) -> None:
+        """Compile every range here, each local rank starting on a different
+        one: the order without peer replay."""
         range_entry_list = list(self.range_entries.values())
+        if envs.TPU_PRECOMPILE_BIGGEST_FIRST:
+            # Biggest first: local rank 0 starts on the biggest range, which
+            # takes far longer than the others and so bounds startup, instead
+            # of reaching it only after the smallest one.
+            range_entry_list.sort(key=lambda e: e.compile_range.end, reverse=True)
 
         range_entry_len = len(range_entry_list)
 
@@ -401,27 +463,68 @@ def _patch_vllm_compile_all_ranges() -> None:
             if range_entry.compiled:
                 continue
 
-            self._log_compile_start(range_entry.compile_range)
+            compile_entry(self, range_entry)
 
-            if range_entry.compile_range.is_single_size():
-                args_list = create_concrete_args(
-                    self.graph, range_entry.compile_range.start
-                )
-            else:
-                args_list = get_fake_args_from_graph(self.graph)
-
-            range_entry.runnable = self.vllm_backend.compiler_manager.compile(
-                self.graph,
-                args_list,
-                self.vllm_backend.inductor_config,
-                self.compilation_config,
-                compile_range=range_entry.compile_range,
-                graph_index=self.piecewise_compile_index,
-                num_graphs=self.total_piecewise_compiles,
-                is_encoder=self.vllm_backend.is_encoder,
+    def compile_all_ranges(self) -> None:
+        """Compile all range entries for this piecewise subgraph up front."""
+        assert self.graph is not None, (
+            "Cannot compile without a graph. "
+            "When loading from cache/AOT artifacts, "
+            "compile_all_ranges should not be called."
+        )
+        local_rank = int(os.environ["LOCAL_RANK"])
+        if not envs.TPU_PRECOMPILE_PEER_REPLAY:
+            compile_rotated(self, local_rank)
+            return
+        # Peers hand a compiled range over through vLLM's compile cache
+        # (TpuCompilerAdaptor saves and replays the cache artifact), so with
+        # the cache disabled there is nothing to replay: an owner/waiter split
+        # would only order the work. VLLM_DISABLE_COMPILE_CACHE=1 is already
+        # rejected at startup; this covers the cache being off for any other
+        # reason (e.g. vLLM disabling it for a feature it cannot cache).
+        if getattr(self.vllm_backend.compiler_manager, "disable_cache", False):
+            logger.warning_once(
+                "TPU_PRECOMPILE_PEER_REPLAY=1 has no effect while vLLM's "
+                "compile cache is disabled (e.g. VLLM_DISABLE_COMPILE_CACHE=1): "
+                "ranks share compiled ranges through that cache. Every rank "
+                "compiles every range itself; enable the compile cache to "
+                "use peer replay."
             )
+            compile_rotated(self, local_rank)
+            return
 
-            range_entry.compiled = True
+        from vllm_torchtpu.compilation.tpu_compiler import wait_for_peer_artifact
+
+        host = host_slot()
+        if host is None:
+            # Layout not recognized: never wait on an owner that may not
+            # exist; every range is compiled here, ranks still staggered.
+            compile_rotated(self, local_rank)
+            return
+        ranks, slot = host
+
+        # Biggest first, dealt out in a snake: local rank 0 starts on the
+        # biggest range, which takes far longer than the others and so bounds
+        # startup, and a rank whose first range is small gets the next one.
+        # TPU_PRECOMPILE_BIGGEST_FIRST=0 deals them in vLLM's order instead.
+        entries = [e for e in self.range_entries.values() if not e.compiled]
+        if envs.TPU_PRECOMPILE_BIGGEST_FIRST:
+            entries.sort(key=lambda e: e.compile_range.end, reverse=True)
+        mine, others = [], []
+        for i, range_entry in enumerate(entries):
+            turn, position = divmod(i, ranks)
+            owner = position if turn % 2 == 0 else ranks - 1 - position
+            if owner == slot:
+                mine.append(range_entry)
+            else:
+                # In the order the owners finish them: by turn, small first.
+                others.append((turn, range_entry.compile_range.end, range_entry))
+
+        for range_entry in mine:
+            compile_entry(self, range_entry)
+        with wait_for_peer_artifact(envs.TPU_PRECOMPILE_PEER_WAIT_S):
+            for _, _, range_entry in sorted(others, key=lambda o: o[:2]):
+                compile_entry(self, range_entry)
 
     if envs.TPU_PARALLEL_PRECOMPILE:
         PiecewiseBackend.compile_all_ranges = compile_all_ranges
