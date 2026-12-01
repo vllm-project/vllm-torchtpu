@@ -19,6 +19,9 @@ from .fp8.dense_logits import fp8_paged_mqa_logits as score_resident_keys
 from .fp8.dense_logits_v2 import fp8_paged_mqa_logits
 from .fp8.tuned import (
     PACKED_FP8_MQA_CONFIG,
+    PACKED_FP8_RESIDENT_KEYS,
+    PACKED_FP8_WIDTH_STEP,
+    dense_key_tile,
     indexer_query_rows,
     paged_mqa_key_tile,
     topk_reconstruction_threshold,
@@ -89,8 +92,10 @@ def select_topk_indices(
 
     def select_width(width, prefill_chunk_rows=None):
         inputs = (q, weights, lengths)
-        key_tile = paged_mqa_key_tile(
-            width, layout.page_size, PACKED_FP8_MQA_CONFIG.key_tile
+        # A prefill chunk keeps one K tile resident across its query groups
+        # when one tile (up to PACKED_FP8_RESIDENT_KEYS) covers the width.
+        key_tile = dense_key_tile(
+            width, layout.page_size, prefill_chunk_rows is not None
         )
         query_tile = PACKED_FP8_MQA_CONFIG.query_tile
         capacity = (width + key_tile - 1) // key_tile * key_tile
@@ -129,7 +134,9 @@ def select_topk_indices(
         selection_block = None
         publish = blocks.count if blocks else 0
         resident = False
-        if use_pipeline and prefill_chunk_rows is None:
+        # Prefill tiles select on SparseCore too: a 256 x 65,536 tile selects
+        # in 113 us there against 180 us for the streaming top-k.
+        if use_pipeline:
             resident = block_topk.is_supported(
                 chunk_rows,
                 capacity,
@@ -307,12 +314,23 @@ def select_topk_indices(
     ):
         return select_width(score_width)
 
-    # Preserve score-buffer row boundaries for both widths. Only contexts
-    # covered by one K tile can narrow the scores and retain their keys.
+    # Score only the batch's live keys: 16,384-key steps while one resident K
+    # tile covers them, then powers of two up to the full score width.
+    # Scoring all 524,288 columns for a 147K-token context (73,728 keys) took
+    # 8.9 ms per 2,048-row chunk, against 1.8 ms for 57,344 keys in one tile.
+    # Every width keeps the same score-buffer row boundaries (one chunk).
+    widths = list(
+        range(width, PACKED_FP8_RESIDENT_KEYS + 1, PACKED_FP8_WIDTH_STEP)
+    ) or [width]
+    while widths[-1] < score_width:
+        widths.append(min(2 * widths[-1], score_width))
     # A negative padding ID keeps the original full-width prefill tile.
     has_padding = (requests[0] >= 0) & (requests[-1] < 0)
-    return jax.lax.cond(
-        ~has_padding & (lengths.max() <= width),
-        lambda: select_width(width, chunk),
-        lambda: select_width(score_width, chunk),
+    fitting = jnp.searchsorted(jnp.asarray(widths, jnp.int32), lengths.max())
+    branch = jnp.where(
+        has_padding, len(widths) - 1, jnp.minimum(fitting, len(widths) - 1)
+    )
+    return jax.lax.switch(
+        branch,
+        [functools.partial(select_width, w, chunk) for w in widths],
     )

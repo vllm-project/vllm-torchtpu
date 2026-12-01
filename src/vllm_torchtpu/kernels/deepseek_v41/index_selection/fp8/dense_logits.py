@@ -23,7 +23,7 @@ from .common import (
     _reduce_heads,
     _reduce_on_mxu,
 )
-from .tuned import PACKED_FP8_MQA_CONFIG, paged_mqa_key_tile, paged_mqa_query_tile
+from .tuned import PACKED_FP8_MQA_CONFIG, dense_key_tile, paged_mqa_query_tile
 
 
 def _block_maxima(values, block):
@@ -423,13 +423,16 @@ def fp8_paged_mqa_logits(
     tokens = tokens if query_count is None else query_count
     banks, layout = common._dense_cache(kv_cache, cache_layout)
     tile, config = paged_mqa_query_tile(query_size, heads), PACKED_FP8_MQA_CONFIG
-    key_tile = paged_mqa_key_tile(max_model_len, layout.page_size, config.key_tile)
+    key_tile = dense_key_tile(max_model_len, layout.page_size, reuse_keys)
+    resident = reuse_keys and key_tile >= max_model_len
     depth = envs.TPU_DEEPSEEK_V41_INDEXER_ISSUE_DEPTH
     config = replace(
         config,
         query_tile=tile,
         key_tile=key_tile,
         issue_depth=depth or 8,
+        # A resident tile loads once; two buffers fit 98,304 keys in VMEM.
+        key_buffers=2 if resident else config.key_buffers,
     )
     block = block_maxima
     output = common.DenseOutput(tokens, max_model_len, block)
