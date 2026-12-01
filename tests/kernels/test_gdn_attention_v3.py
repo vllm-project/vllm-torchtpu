@@ -2462,3 +2462,58 @@ class GDNAttentionTest(parameterized.TestCase):
                     np.testing.assert_allclose(
                         rec_out[slot], rec_ref[slot], rtol=3e-2, atol=3e-2
                     )
+
+    def test_2d_prefill_partial_tail_matches_ref(self):
+        """2D bf16 prefill fast path matches reference on partial tails."""
+        rng = np.random.default_rng(7)
+        batch_size = 1024
+        n_kq, n_v, d_k, d_v, kernel_size = 2, 8, 128, 128, 4
+        dim = 2 * n_kq * d_k + n_v * d_v
+        qkv = jnp.array(rng.normal(0, 0.1, (batch_size, dim)), dtype=jnp.bfloat16)
+        b = jnp.array(rng.normal(0, 0.2, (batch_size, n_v)), dtype=jnp.bfloat16)
+        a = jnp.array(rng.normal(0, 0.2, (batch_size, n_v)), dtype=jnp.bfloat16)
+        conv_w = jnp.array(
+            rng.normal(0, 0.1, (dim, 1, kernel_size)), dtype=jnp.bfloat16
+        )
+        conv_b = jnp.array(rng.normal(0, 0.1, (dim,)), dtype=jnp.bfloat16)
+        a_log = jnp.zeros((n_v,), dtype=jnp.float32) - 2.0
+        dt_bias = jnp.zeros((n_v,), dtype=jnp.float32) - 1.0
+        init_conv = jnp.zeros((4, kernel_size - 1, dim), dtype=jnp.float32)
+        init_rec = jnp.zeros((4, n_v, d_k, d_v), dtype=jnp.float32)
+        qsl = jnp.array([0, 512, 1005], dtype=jnp.int32)
+        state_indices = jnp.array([1, 2], dtype=jnp.int32)
+        seq_lens = jnp.array([512, 493], dtype=jnp.int32)
+        distribution = jnp.array([0, 2, 2], dtype=jnp.int32)
+
+        common = dict(
+            qkv=qkv,
+            b=b,
+            a=a,
+            conv_weight=conv_w,
+            conv_bias=conv_b,
+            a_log=a_log,
+            dt_bias=dt_bias,
+            query_start_loc=qsl,
+            state_indices=state_indices,
+            distribution=distribution,
+            seq_lens=seq_lens,
+            n_kq=n_kq,
+            n_v=n_v,
+            d_k=d_k,
+            d_v=d_v,
+            kernel_size=kernel_size,
+        )
+        (conv_ref, rec_ref), out_ref = gdn_attention_ref(
+            states=(init_conv.copy(), init_rec.copy()), **common
+        )
+        (conv_out, rec_out), out = wrapper.fused_conv1d_gdn(
+            states=(init_conv.copy(), init_rec.copy()), **common
+        )
+        np.testing.assert_allclose(out[:1005], out_ref[:1005], rtol=2e-2, atol=2e-2)
+        for slot in (1, 2):
+            np.testing.assert_allclose(
+                conv_out[slot], conv_ref[slot], rtol=2e-2, atol=2e-2
+            )
+            np.testing.assert_allclose(
+                rec_out[slot], rec_ref[slot], rtol=2e-2, atol=2e-2
+            )

@@ -82,6 +82,8 @@ class GDNConfig:
     window_size: int = 1
     # Indicate the use of unified pool.
     is_shared: bool = False
+    # Read 16-row-aligned 2D [T, D] activations directly without HBM reshape/cast.
+    use_2d_act: bool = False
 
     @property
     def conv_hbm_offset(self) -> int:
@@ -204,6 +206,8 @@ class GDNConfig:
             suffix += "_bounded"
         if self.is_kda and self.beta_scale != 1.0:
             suffix += "_beta_scaled"
+        if self.use_2d_act:
+            suffix += "_2d"
         return (
             f"fused_conv1d_{self.attention_mode.value}_{self.mode.value}"
             f"_b{self.seq_tile_size}_c{self.chunk_size}{suffix}"

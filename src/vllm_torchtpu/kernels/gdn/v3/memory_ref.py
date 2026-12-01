@@ -240,6 +240,52 @@ class InBufferedRef(BaseBufferedRef):
 
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True, kw_only=True)
+class In2DBufferedRef(BaseBufferedRef):
+    """Buffered input ref reading 16-row-aligned 2D [T, D] slices from HBM."""
+
+    row_align: int = dataclasses.field(default=16, metadata=dict(static=True))
+
+    def copy_in(self, src_ref: jax.Ref, grid_indices: tuple[int | jax.Array]):
+        assert self.sem_recvs is not None
+        assert self.window_ref is not None
+        assert self.cfg.seq_tile_size == 1
+        slot = self.current_copy_in_slot
+        sem = self.sem_recvs.at[slot]
+        vmem_ref = cast(jax.Ref, self.window_ref.at[slot])
+        p_id = grid_indices[0]
+
+        r_base = self.metadata_ref.p_id_to_r_base[p_id, 0]
+        dma_size = self.metadata_ref.p_id_to_r_size[p_id, 0]
+        ar = self.row_align
+        r_aligned = (r_base // ar) * ar
+        d_aligned = ((dma_size + ar - 1) // ar) * ar
+        pltpu.make_async_copy(
+            src_ref.at[pl.ds(r_aligned, d_aligned)],
+            vmem_ref.at[pl.ds(0, d_aligned)],
+            sem,
+        ).start()
+
+    def wait_in(self, src_ref: jax.Ref, grid_indices: tuple[int | jax.Array]):
+        assert self.sem_recvs is not None
+        assert self.window_ref is not None
+        assert self.cfg.seq_tile_size == 1
+        slot = self.current_wait_in_slot
+        sem = self.sem_recvs.at[slot]
+        vmem_ref = cast(jax.Ref, self.window_ref.at[slot])
+        p_id = grid_indices[0]
+
+        dma_size = self.metadata_ref.p_id_to_r_size[p_id, 0]
+        ar = self.row_align
+        d_aligned = ((dma_size + ar - 1) // ar) * ar
+        pltpu.make_async_copy(
+            vmem_ref.at[pl.ds(0, d_aligned)],
+            vmem_ref.at[pl.ds(0, d_aligned)],
+            sem,
+        ).wait()
+
+
+@jax.tree_util.register_dataclass
+@dataclasses.dataclass(frozen=True, kw_only=True)
 class OutBufferedRef(BaseBufferedRef):
     def copy_out(self, dst_ref: jax.Ref, grid_indices: tuple[int | jax.Array]):
         assert self.sem_sends is not None
@@ -505,9 +551,9 @@ def create_allocs(
     recurrent_state_ref: jax.Array,
     cfg: config.GDNConfig,
 ) -> tuple[
-    InBufferedRef,
-    InBufferedRef,
-    InBufferedRef,
+    InBufferedRef | In2DBufferedRef,
+    InBufferedRef | In2DBufferedRef,
+    InBufferedRef | In2DBufferedRef,
     StateInBufferedRef,
     StateInBufferedRef,
     OutBufferedRef,
@@ -522,11 +568,16 @@ def create_allocs(
     """
     del conv_state_ref, recurrent_state_ref
 
-    qkv_shape = (cfg.seq_tile_size, cfg.chunk_size, 1, cfg.dim_size)
-    b_shape = (cfg.seq_tile_size, cfg.chunk_size, 1, cfg.aligned_num_v_heads)
-    # Same shape as b under GDN; under KDA the gate is per-channel, so it is
-    # d_k times wider (see GDNConfig.gate_dim).
-    a_shape = (cfg.seq_tile_size, cfg.chunk_size, 1, cfg.aligned_gate_dim)
+    if cfg.use_2d_act:
+        qkv_shape = (cfg.chunk_size, cfg.dim_size)
+        b_shape = (cfg.chunk_size, cfg.aligned_num_v_heads)
+        a_shape = (cfg.chunk_size, cfg.aligned_gate_dim)
+    else:
+        qkv_shape = (cfg.seq_tile_size, cfg.chunk_size, 1, cfg.dim_size)
+        b_shape = (cfg.seq_tile_size, cfg.chunk_size, 1, cfg.aligned_num_v_heads)
+        # Same shape as b under GDN; under KDA the gate is per-channel, so it is
+        # d_k times wider (see GDNConfig.gate_dim).
+        a_shape = (cfg.seq_tile_size, cfg.chunk_size, 1, cfg.aligned_gate_dim)
 
     out_shape = (
         cfg.seq_tile_size,
@@ -547,13 +598,24 @@ def create_allocs(
     qkv_spec = block_spec_partial(block_shape=qkv_shape)
     b_spec = block_spec_partial(block_shape=b_shape)
     a_spec = block_spec_partial(block_shape=a_shape)
-    in_buffered_partial = functools.partial(
-        InBufferedRef.input,
-        buffer_count=pipeline_mode.buffer_count,
-        use_lookahead=pipeline_mode.use_lookahead,
-        cfg=cfg,
-        metadata_ref=metadata_ref,
-    )
+    if cfg.use_2d_act:
+        row_align = 16 if jnp.dtype(qkv_ref.dtype) == jnp.bfloat16 else 8
+        in_buffered_partial = functools.partial(
+            In2DBufferedRef.input,
+            buffer_count=pipeline_mode.buffer_count,
+            use_lookahead=pipeline_mode.use_lookahead,
+            cfg=cfg,
+            metadata_ref=metadata_ref,
+            row_align=row_align,
+        )
+    else:
+        in_buffered_partial = functools.partial(
+            InBufferedRef.input,
+            buffer_count=pipeline_mode.buffer_count,
+            use_lookahead=pipeline_mode.use_lookahead,
+            cfg=cfg,
+            metadata_ref=metadata_ref,
+        )
     qkv_alloc = in_buffered_partial(spec=qkv_spec, dtype_or_type=qkv_ref)
     b_alloc = in_buffered_partial(spec=b_spec, dtype_or_type=b_ref)
     a_alloc = in_buffered_partial(spec=a_spec, dtype_or_type=a_ref)
