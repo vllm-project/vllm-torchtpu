@@ -90,6 +90,20 @@ def test_both_host_audit_uses_local_clocks(tmp_path):
     assert audit(tmp_path)["ranks"] == list(range(16))
 
 
+def test_cold_replay_audit_checks_both_hosts(tmp_path):
+    write_hosts(tmp_path)
+    for directory in ("benchmark", "worker/benchmark"):
+        path = tmp_path / directory / "manifest.json"
+        manifest = json.loads(path.read_text())
+        manifest["cache_mode"] = "fresh per host"
+        path.write_text(json.dumps(manifest))
+    assert audit(tmp_path)["ranks"] == list(range(16))
+    manifest["cache_mode"] = "disabled"
+    path.write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match="cache_mode"):
+        audit(tmp_path)
+
+
 @pytest.mark.parametrize(
     "invalid", ["compile", "source", "shutdown", "config", "logs", "rank"]
 )

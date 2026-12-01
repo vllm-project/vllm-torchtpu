@@ -326,6 +326,8 @@ def summarize_startup(log: str) -> dict:
             values = row["stage_warmup_seconds"]
             values.setdefault(stage[1], []).append(float(stage[2]))
         for phrase, key in [
+            ("Deferred precompile of ", "deferred_precompiles"),
+            ("Replayed range ", "peer_replays"),
             ("Saved compiled artifact", "artifact_saves"),
             ("Loading compiled artifact", "artifact_load_attempts"),
         ]:

@@ -181,6 +181,11 @@ steps:
             tests/scripts/test_dsv41_multihost_ci.py
             -q --junitxml=perf_eval_results/dsv41-benchmark-cpu.xml
           - >-
+            .buildkite/kubernetes/run.sh env VLLM_TARGET_DEVICE=empty TORCH_DEVICE_BACKEND_AUTOLOAD=0
+            python -m pytest tests/compilation/test_compile_all_ranges_patch.py
+            tests/compilation/test_shape_variants.py tests/compilation/test_tpu_compiler.py
+            -q --junitxml=perf_eval_results/dsv41-precompile.xml
+          - >-
             .buildkite/kubernetes/run.sh python -m pytest
             tests/spec_decode/test_dflash.py
             -k "draft_padding_has_empty_attention_windows or dummy_draft_forward_marks_all_rows_padding or dummy_context_update_has_no_writable_cache_rows"

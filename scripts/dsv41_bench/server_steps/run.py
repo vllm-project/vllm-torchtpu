@@ -169,9 +169,10 @@ def main() -> None:
     ):
         env.pop(key, None)
     env.update(
-        VLLM_DISABLE_COMPILE_CACHE="1",
+        VLLM_DISABLE_COMPILE_CACHE="0",
         JAX_ENABLE_COMPILATION_CACHE="false",
-        TORCHINDUCTOR_FORCE_DISABLE_CACHES="1",
+        TORCHINDUCTOR_FORCE_DISABLE_CACHES="0",
+        TORCHINDUCTOR_CACHE_DIR=str(Path(compiler_scratch.name) / "inductor"),
         TORCHINDUCTOR_AUTOGRAD_CACHE="0",
         TORCH_TPU_TIER2_COMPILATION_CACHE="disabled",
         TORCH_TPU_INTERNAL_TIER2_COMPILATION_CACHE="disabled",
@@ -265,7 +266,8 @@ def main() -> None:
     manifest = {
         "scenario": args.scenario,
         "compile_sizes": buckets,
-        "cache_mode": "disabled",
+        "cache_mode": "fresh per host",
+        "parallel_precompile_override": env.get("TPU_PARALLEL_PRECOMPILE"),
         "serialization": "enabled",
         "engram_transfer": "raw_dma",
         "tier2": "disabled (public and internal)",

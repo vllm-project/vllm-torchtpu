@@ -60,6 +60,13 @@ torch.library.register_fake(
 )
 WAVE = torch.ops.tpu_shape_variants_test.wave
 
+_lib.define("split(Tensor x) -> Tensor")
+_lib.impl("split", lambda x: x + 1.0, "CPU")
+torch.library.register_fake(
+    "tpu_shape_variants_test::split", lambda x: torch.empty_like(x)
+)
+SPLIT = torch.ops.tpu_shape_variants_test.split
+
 
 @support_torch_compile(dynamic_arg_dims={"x": 0})
 class WaveModel(nn.Module):
@@ -69,6 +76,19 @@ class WaveModel(nn.Module):
         super().__init__()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        waves = (x.shape[0] + 2047) // 2048
+        return torch.cat([WAVE(chunk) for chunk in torch.chunk(x, waves)])
+
+
+@support_torch_compile(dynamic_arg_dims={"x": 0})
+class SplitWaveModel(nn.Module):
+    """Two subgraphs separated by a fixed split op; the second specializes."""
+
+    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+        super().__init__()
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = SPLIT(x + 1.0)
         waves = (x.shape[0] + 2047) // 2048
         return torch.cat([WAVE(chunk) for chunk in torch.chunk(x, waves)])
 
@@ -470,9 +490,14 @@ def test_a_refused_bucket_nobody_retraced_raises(tmp_path):
 
 def test_warmup_scope_survives_a_failure():
     """A failed warmup must not leave the session pinned for the next one."""
-    with pytest.raises(RuntimeError), shape_variants.warmup():
+    with (
+        pytest.raises(RuntimeError),
+        shape_variants.warmup(),
+        shape_variants.trace_only(),
+    ):
         raise RuntimeError("boom")
     assert shape_variants._session is None
+    assert shape_variants._deferred is None
 
 
 def test_a_guard_the_range_cannot_express_still_refuses():
@@ -511,3 +536,151 @@ def test_missing_guard_field_cannot_accept_a_bucket(field):
     delattr(env if field == "guards" else guard, field)
     with pytest.raises(AttributeError, match=field):
         unsupported_reason(env, 2048)
+
+
+def _trace_first_compiles_after_every_trace(cache_root):
+    os.environ.update(
+        TPU_PARALLEL_PRECOMPILE="1",
+        LOCAL_RANK="0",
+    )
+    buckets = [16, 2048, 4096, 8192]
+    config, backend = prepare(cache_root)
+    config.compilation_config.compile_sizes = buckets
+    vllm_torchtpu._patch_vllm_compile_all_ranges()
+    model = build(TieredModel, config)
+
+    retraces = 0
+    with set_current_vllm_config(config), shape_variants.warmup() as tracked:
+        with shape_variants.trace_only() as deferred:
+            for num_tokens in buckets:
+                if tracked.needs_retrace(num_tokens):
+                    shape_variants.retrace(model, config)
+                    retraces += 1
+                # The warmup forward runs the placeholder: right shape, zeros.
+                out = run(model, config, num_tokens)
+                assert out.shape == (num_tokens, HIDDEN)
+            assert not tracked.refused
+        # Every trace exists before anything compiles.
+        assert retraces == 2
+        assert backend.compiled == []
+        deferred.compile()
+
+    # One compile per bucket, biggest first, each with its own trace's structure.
+    assert backend.compiled == [(8192, 4), (4096, 2), (2048, 1), (16, 1)]
+    CALLS.clear()
+    for num_tokens in buckets:
+        assert run(model, config, num_tokens).shape[0] == num_tokens
+    assert CALLS == [(16, 1), (2048, 1), (4096, 2), (8192, 4)]
+
+
+def test_trace_first_compiles_every_bucket_once_after_all_traces(tmp_path):
+    """Deferred compilation yields the same executables as the serial ladder,
+    built in one pass once every bucket group has been traced."""
+    in_child(partial(_trace_first_compiles_after_every_trace, str(tmp_path)))
+
+
+def _trace_first_compiles_every_subgraph_across_traces(cache_root):
+    os.environ.update(
+        TPU_PARALLEL_PRECOMPILE="1",
+        LOCAL_RANK="0",
+    )
+    config, backend = prepare(
+        cache_root, splitting_ops=["tpu_shape_variants_test::split"]
+    )
+    vllm_torchtpu._patch_vllm_compile_all_ranges()
+    model = build(SplitWaveModel, config)
+
+    retraces = 0
+    with set_current_vllm_config(config), shape_variants.warmup() as tracked:
+        with shape_variants.trace_only() as deferred:
+            for num_tokens in BUCKETS:
+                if tracked.needs_retrace(num_tokens):
+                    shape_variants.retrace(model, config)
+                    retraces += 1
+                out = run(model, config, num_tokens)
+                assert out.shape == (num_tokens, HIDDEN)
+            assert not tracked.refused
+        assert retraces == 1
+        assert backend.compiled == []
+        deferred.compile()
+
+    # Subgraph 0 has 0 waves; subgraph 1 has 1 wave up to 2048 and 2 at 4096.
+    assert backend.compiled == [
+        (4096, 0),
+        (4096, 2),
+        (2048, 0),
+        (2048, 1),
+        (16, 0),
+        (16, 1),
+    ]
+    CALLS.clear()
+    for num_tokens in BUCKETS:
+        assert run(model, config, num_tokens).shape[0] == num_tokens
+    assert CALLS == [(16, 0), (16, 1), (2048, 0), (2048, 1), (4096, 0), (4096, 2)]
+
+    # Repeat session on a fresh model: no stale accepted/refused state carries over.
+    backend.compiled.clear()
+    flat = build(FlatModel, config)
+    with set_current_vllm_config(config), shape_variants.warmup() as tracked:
+        with shape_variants.trace_only() as deferred:
+            for num_tokens in BUCKETS[:2]:
+                run(flat, config, num_tokens)
+            assert not tracked.refused
+        deferred.compile()
+    assert backend.compiled == [(4096, 1), (2048, 1), (16, 1)]
+
+
+def test_trace_first_splits_each_subgraph_across_traces(tmp_path):
+    """Splitting-op subgraphs own separate buckets across and within traces."""
+    in_child(partial(_trace_first_compiles_every_subgraph_across_traces, str(tmp_path)))
+
+
+def test_trace_first_keeps_independent_model_stage_buckets(monkeypatch):
+    monkeypatch.setattr(shape_variants, "trace_shape_env", lambda graph: None)
+    monkeypatch.setattr(
+        shape_variants,
+        "_placeholder_runnable",
+        lambda graph, indices: lambda size: None,
+    )
+    compile_range = SimpleNamespace(start=128, is_single_size=lambda: True)
+    decisions = []
+    with shape_variants.warmup(), shape_variants.trace_only() as traces:
+        for stage in ("encoder_head", "encoder_middle", "encoder_head"):
+            entry = SimpleNamespace(compiled=False, compile_range=compile_range)
+            manager = SimpleNamespace(cache_dir=stage)
+            shape_variants.defer(
+                SimpleNamespace(
+                    graph=None,
+                    sym_shape_indices=(),
+                    range_entries={128: entry},
+                    vllm_backend=SimpleNamespace(compiler_manager=manager),
+                    piecewise_compile_index=0,
+                )
+            )
+            decisions.append(traces.backends[-1].entries[0][1])
+    assert decisions == ["compile", "compile", "hand_over"]
+
+
+@pytest.mark.parametrize("slot", [None, (8, 0)])
+def test_precompile_backbone_uses_eligible_peers(monkeypatch, slot):
+    from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+
+    monkeypatch.setattr(shape_variants, "peer_compile_slot", lambda: slot)
+    compiled_batches = []
+    monkeypatch.setattr(shape_variants, "_deferred_compiler", compiled_batches.append)
+
+    dummy_runs = []
+    runner = SimpleNamespace(
+        num_tokens_paddings=[16, 32],
+        model=None,
+        vllm_config=None,
+        _pp_wave=None,
+        _backbone_dummy_runs=dummy_runs.append,
+    )
+    TPUModelRunner._precompile_backbone(runner)
+    if slot is not None:
+        assert dummy_runs == [16, 32, 16, 32]
+        assert compiled_batches == [[]]
+    else:
+        assert dummy_runs == [16, 32]
+        assert compiled_batches == []
