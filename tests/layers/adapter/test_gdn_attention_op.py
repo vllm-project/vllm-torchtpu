@@ -1938,3 +1938,91 @@ def test_flipped_qkvz_fp8_block_weight_is_the_kept_one_transposed(
     assert kept_weight.shape == weight.shape
     torch.testing.assert_close(flipped_weight, kept_weight.T, rtol=0, atol=0)
     torch.testing.assert_close(flipped_scale, kept_scale, rtol=0, atol=0)
+
+
+def _projection_attention(fused_output_projection, separate_z):
+    """A GDN layer stand-in with 4 value heads of 16 and mocked projections."""
+    attn = VllmGatedDeltaNetAttention.__new__(VllmGatedDeltaNetAttention)
+    # One key head of 16 and 4 value heads of 16: a local conv dim of 96.
+    attn.num_k_heads = 1
+    attn.num_v_heads = 4
+    attn.head_k_dim = 16
+    attn.head_v_dim = 16
+    attn.value_dim = 64
+    attn.tp_size = 1
+    attn.norm = MagicMock()
+    attn.out_proj = MagicMock()
+    attn.fused_output_projection = fused_output_projection
+    generator = torch.Generator().manual_seed(3)
+    if separate_z:
+        attn.in_proj_qkv = MagicMock(return_value=(torch.randn(3, 96), None))
+        attn.in_proj_z = MagicMock(
+            return_value=(torch.randn(3, 64, generator=generator), None)
+        )
+    else:
+        attn.in_proj_qkvz = MagicMock(
+            return_value=(torch.randn(3, 96 + 64, generator=generator), None)
+        )
+    attn.in_proj_ba = MagicMock(return_value=(torch.randn(3, 8), None))
+    return attn
+
+
+@pytest.mark.parametrize("separate_z", [True, False], ids=["in_proj_z", "qkvz"])
+def test_input_projection_keeps_z_2d_for_a_fused_output_projection(separate_z):
+    """With fused_output_projection set, z stays [tokens, local value dim]
+    (the rows the fused projection reads); without it, z is split into heads
+    as main does. The values are the same."""
+    hidden_states = torch.randn(3, 32)
+    _, z_heads, _, _ = _projection_attention(None, separate_z)._project_inputs(
+        hidden_states
+    )
+    _, z_rows, _, _ = _projection_attention(MagicMock(), separate_z)._project_inputs(
+        hidden_states
+    )
+
+    assert z_heads.shape == (3, 4, 16)
+    assert z_rows.shape == (3, 64)
+    torch.testing.assert_close(z_rows.reshape(3, 4, 16), z_heads, rtol=0, atol=0)
+
+
+def test_output_projection_calls_the_fused_projection_when_set():
+    """The hook replaces RMSNormGated + out_proj: it gets the layer, the core
+    attention output split into heads and z as projected, and its result is
+    the layer's output."""
+    fused_output = torch.randn(3, 32)
+    fused = MagicMock(return_value=fused_output)
+    attn = _projection_attention(fused, separate_z=True)
+    core_attn_out = torch.randn(3, 64)
+    z = torch.randn(3, 64)
+
+    output = attn._apply_output_projection(core_attn_out, z, 3)
+
+    assert output is fused_output
+    fused.assert_called_once()
+    layer, heads, z_arg = fused.call_args.args
+    assert layer is attn
+    torch.testing.assert_close(heads, core_attn_out.view(3, 4, 16), rtol=0, atol=0)
+    assert z_arg is z
+    attn.norm.assert_not_called()
+    attn.out_proj.assert_not_called()
+
+
+def test_output_projection_runs_the_norm_and_out_proj_without_the_hook():
+    """Unset (the default), the output projection is main's: RMSNormGated on
+    the heads, then out_proj on the flattened rows."""
+    attn = _projection_attention(None, separate_z=True)
+    attn.norm.return_value = torch.randn(3, 4, 16)
+    attn.out_proj.return_value = (torch.randn(3, 32), None)
+    core_attn_out = torch.randn(3, 64)
+    z = torch.randn(3, 4, 16)
+
+    output = attn._apply_output_projection(core_attn_out, z, 3)
+
+    assert output is attn.out_proj.return_value[0]
+    norm_in, norm_z = attn.norm.call_args.args
+    torch.testing.assert_close(norm_in, core_attn_out.view(3, 4, 16), rtol=0, atol=0)
+    assert norm_z is z
+    (projected,) = attn.out_proj.call_args.args
+    torch.testing.assert_close(
+        projected, attn.norm.return_value.reshape(3, 64), rtol=0, atol=0
+    )
