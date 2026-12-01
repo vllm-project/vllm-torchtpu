@@ -1345,7 +1345,8 @@ def fused_conv1d_gdn(
                 return oa, os_raw
 
             def _exec_per_seq(a_in_, s_in_):
-                q3, b3, a3 = _prepare_3d_act(q_, b_, a_)
+                q3_in = q_[:, :dim] if q_.shape[1] > dim else q_
+                q3, b3, a3 = _prepare_3d_act(q3_in, b_, a_)
                 s_k = (
                     s_in_
                     if is_shared
@@ -1380,12 +1381,15 @@ def fused_conv1d_gdn(
                 prefill_ckpt_indices=prefill_ckpt_indices,
             )
             seq_ids = jnp.arange(num_seqs + 1)
-            starts_ok = jnp.all(
-                (
-                    jnp.where(seq_ids < distribution[-1], query_start_loc, 0)
-                    % row_align_2d
-                )
-                == 0
+            starts_ok = jnp.logical_and(
+                query_start_loc[0] == 0,
+                jnp.all(
+                    (
+                        jnp.where(seq_ids < distribution[-1], query_start_loc, 0)
+                        % row_align_2d
+                    )
+                    == 0
+                ),
             )
             if prefill_ckpt_offsets is not None:
                 starts_ok = jnp.logical_and(
