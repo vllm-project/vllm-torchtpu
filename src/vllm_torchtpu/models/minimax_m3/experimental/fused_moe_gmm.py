@@ -38,7 +38,10 @@ from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.minimax_m3.experimental import envs as envs
 from vllm_torchtpu.models.minimax_m3.experimental.kernels import moe_replica_assign
 from vllm_torchtpu.models.minimax_m3.experimental.kernels.megablox import (
-    tc_combine as tc_combine_mod,
+    tc_combine as _tc_combine_v1,
+)
+from vllm_torchtpu.models.minimax_m3.experimental.kernels.megablox import (
+    tc_combine_v2 as _tc_combine_v2,
 )
 from vllm_torchtpu.models.minimax_m3.experimental.kernels.megablox.gmm_v2 import (
     get_packing_factor,
@@ -75,6 +78,13 @@ def _select_ragged_gather_reduce(version: str):
         "v3": ragged_gather_reduce_v3,
     }[version]
 
+
+# TensorCore combine kernel (TPU_MOE_TC_COMBINE): the leaner tc_combine_v2
+# (fp8 shared weight cast in VMEM, no gather fallback on one-piece calls)
+# under TPU_MOE_TC_COMBINE_V2, else tc_combine. Fixed at import: it decides
+# the traced graph.
+_TC_COMBINE_V2: bool = bool(envs.TPU_MOE_TC_COMBINE_V2)
+tc_combine_mod = _tc_combine_v2 if _TC_COMBINE_V2 else _tc_combine_v1
 
 # The server sets its environment before importing model code, so the selected
 # EP combine remains fixed for the process lifetime. The default is v2; set
@@ -874,12 +884,16 @@ def moe_gmm(
                     combine_sizes,
                 )
                 # The routes are sorted stably by expert, so each expert's
-                # rows are in token order and a piece never needs the gather
-                # fallback; dropping its conditional lets XLA overlap a
-                # piece's consumer (an SP reduce-scatter) with the next.
+                # rows are in token order and no call needs the gather
+                # fallback. Without its conditional XLA overlaps a piece's
+                # consumer (an SP reduce-scatter) with the next piece, and
+                # (TPU_MOE_TC_COMBINE_V2, which drops it on one-piece calls
+                # too) schedules the kernel's operand prep (_plan, the shared
+                # activation's copy) outside the branch.
+                one_piece_fallback = pieces == 1 and not _TC_COMBINE_V2
                 if shared is None:
                     routed = tc_combine_mod.tc_combine(
-                        *common, topk=topk, fallback=pieces == 1
+                        *common, topk=topk, fallback=one_piece_fallback
                     )
                 else:
                     act, ws, wscale, routed_scale = shared
@@ -890,7 +904,7 @@ def moe_gmm(
                         wscale,
                         topk=topk,
                         routed_scale=routed_scale,
-                        fallback=pieces == 1,
+                        fallback=one_piece_fallback,
                     )
                 out.append(routed.astype(x.dtype))
             return out[0] if pieces == 1 else jnp.concatenate(out)
@@ -1019,6 +1033,7 @@ def _tc_shared_applies(
     local_num_experts: int,
     dtype,
     shared_k: int,
+    shared_w_dtype,
     *,
     use_ep: bool,
     use_sparse_core: bool,
@@ -1031,8 +1046,20 @@ def _tc_shared_applies(
         and use_sparse_core
         and num_tokens * topk > onehot_moe_permute_threshold
         and envs.TPU_MOE_TC_COMBINE
-        and tc_combine_mod.supported_shared(
-            num_tokens, hidden, topk, local_num_experts, dtype, shared_k
+        and (
+            tc_combine_mod.supported_shared(
+                num_tokens,
+                hidden,
+                topk,
+                local_num_experts,
+                dtype,
+                shared_k,
+                shared_w_dtype,
+            )
+            if _TC_COMBINE_V2
+            else tc_combine_mod.supported_shared(
+                num_tokens, hidden, topk, local_num_experts, dtype, shared_k
+            )
         )
     )
 
@@ -1131,7 +1158,9 @@ def fused_moe_func(
     if shared_act is not None:
         shared = (
             shared_act.astype(jnp.bfloat16),
-            shared_w.astype(jnp.bfloat16),
+            # TPU_MOE_TC_COMBINE_V2: cast where it is consumed (the TensorCore
+            # combine converts an fp8 weight in VMEM, once per call).
+            shared_w if _TC_COMBINE_V2 else shared_w.astype(jnp.bfloat16),
             shared_scale.astype(jnp.bfloat16).reshape(1, -1),
             float(shared_routed_scale),
         )
@@ -1321,6 +1350,7 @@ def fused_moe_func(
             combine_experts or w1.shape[0],
             x.dtype,
             shared[0].shape[1],
+            shared[1].dtype,
             use_ep=use_ep,
             use_sparse_core=use_sparse_core,
             onehot_moe_permute_threshold=onehot_moe_permute_threshold,

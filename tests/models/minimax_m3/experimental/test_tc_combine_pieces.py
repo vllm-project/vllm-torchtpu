@@ -26,12 +26,16 @@ from vllm_torchtpu.models.minimax_m3.experimental import envs, fused_moe_gmm
 from vllm_torchtpu.models.minimax_m3.experimental.kernels.megablox import (
     tc_combine as K,
 )
+from vllm_torchtpu.models.minimax_m3.experimental.kernels.megablox import (
+    tc_combine_v2 as K2,
+)
 
 TOPK = 4
 E = 64
 # The kernels themselves (fused_moe_gmm calls them through the same module,
 # which _run_moe patches).
 _TC, _TC_SHARED = K.tc_combine, K.tc_combine_shared
+_TC2, _TC2_SHARED = K2.tc_combine, K2.tc_combine_shared
 
 
 def _inputs(t, local, h, seed, ks=256):
@@ -121,7 +125,7 @@ def test_env_default(monkeypatch):
     assert envs.environment_variables["TPU_MOE_TC_COMBINE_PIECES"]() == 1
 
 
-def _run_moe(monkeypatch, pieces, shared):
+def _run_moe(monkeypatch, pieces, shared, v2=False):
     t, h, local = 1024, 256, 16
     a = _inputs(t, local, h, seed=11)
     rows = t * TOPK
@@ -141,11 +145,15 @@ def _run_moe(monkeypatch, pieces, shared):
 
         return wrapped
 
-    monkeypatch.setattr(fused_moe_gmm.tc_combine_mod, "tc_combine", interpret(_TC))
+    # TPU_MOE_TC_COMBINE_V2 selects the kernel module at import.
+    mod = K2 if v2 else K
+    monkeypatch.setattr(fused_moe_gmm, "_TC_COMBINE_V2", v2)
+    monkeypatch.setattr(fused_moe_gmm, "tc_combine_mod", mod)
+    monkeypatch.setattr(mod, "tc_combine", interpret(_TC2 if v2 else _TC))
     monkeypatch.setattr(
-        fused_moe_gmm.tc_combine_mod,
+        mod,
         "tc_combine_shared",
-        interpret(_TC_SHARED),
+        interpret(_TC2_SHARED if v2 else _TC_SHARED),
     )
     out = fused_moe_gmm.moe_gmm(
         x=jnp.ones((rows, h), jnp.bfloat16),
@@ -171,11 +179,13 @@ def _run_moe(monkeypatch, pieces, shared):
     return out, calls
 
 
+@pytest.mark.parametrize("v2", [False, True])
 @pytest.mark.parametrize("shared", [False, True])
-def test_moe_gmm_combine_pieces_bitwise(monkeypatch, shared):
-    want, calls1 = _run_moe(monkeypatch, 1, shared)
-    got, calls2 = _run_moe(monkeypatch, 2, shared)
+def test_moe_gmm_combine_pieces_bitwise(monkeypatch, shared, v2):
+    want, calls1 = _run_moe(monkeypatch, 1, shared, v2)
+    got, calls2 = _run_moe(monkeypatch, 2, shared, v2)
     name = "tc_combine_shared" if shared else "tc_combine"
-    assert calls1 == [(name, 1024 * TOPK, True)]
+    # The one-piece call keeps the gather fallback unless TPU_MOE_TC_COMBINE_V2.
+    assert calls1 == [(name, 1024 * TOPK, not v2)]
     assert calls2 == [(name, 512 * TOPK, False)] * 2
     np.testing.assert_array_equal(_bits(got), _bits(want))
