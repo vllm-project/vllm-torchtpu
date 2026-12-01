@@ -574,6 +574,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_SAMPLING_METADATA_FIXED_SHAPE_COPIES": env_bool(
         "TPU_SAMPLING_METADATA_FIXED_SHAPE_COPIES", default=False
     ),
+    "TPU_SC_RAGGED_GATHER_EVEN_SPLIT": env_bool("TPU_SC_RAGGED_GATHER_EVEN_SPLIT"),
     "TPU_SKIP_DEVICE_SAMPLING_METADATA": env_bool(
         "TPU_SKIP_DEVICE_SAMPLING_METADATA", default=False
     ),

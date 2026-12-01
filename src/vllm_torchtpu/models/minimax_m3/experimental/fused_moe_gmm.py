@@ -32,7 +32,9 @@ from vllm_torchtpu.kernels.sparse_core.ragged_gather_reduce import (
 from vllm_torchtpu.kernels.sparse_core.ragged_gather_reduce_v2.wrapper import (
     ragged_gather_reduce_v2,
 )
-from vllm_torchtpu.kernels.sparse_core.ragged_gather_v2 import ragged_gather_v2
+from vllm_torchtpu.kernels.sparse_core.ragged_gather_v2 import (
+    ragged_gather_v2 as _ragged_gather_v2_blocks,
+)
 from vllm_torchtpu.kernels.sparse_core.support import get_sparse_core_info
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.minimax_m3.experimental import envs as envs
@@ -67,6 +69,9 @@ from vllm_torchtpu.models.minimax_m3.experimental.kernels.sparse_core.ragged_gat
 from vllm_torchtpu.models.minimax_m3.experimental.kernels.sparse_core.ragged_gather_reduce_v3 import (
     token_block_alignment,
 )
+from vllm_torchtpu.models.minimax_m3.experimental.kernels.sparse_core.ragged_gather_v2_even import (
+    ragged_gather_v2 as _ragged_gather_v2_even,
+)
 
 logger = init_logger(__name__)
 
@@ -85,6 +90,14 @@ def _select_ragged_gather_reduce(version: str):
 # the traced graph.
 _TC_COMBINE_V2: bool = bool(envs.TPU_MOE_TC_COMBINE_V2)
 tc_combine_mod = _tc_combine_v2 if _TC_COMBINE_V2 else _tc_combine_v1
+# EP row gather on the SparseCore: rows split evenly over all subcores
+# (ragged_gather_v2_even) under TPU_SC_RAGGED_GATHER_EVEN_SPLIT, else the
+# 2048-row block walk. Same rows [0, end).
+ragged_gather_v2 = (
+    _ragged_gather_v2_even
+    if envs.TPU_SC_RAGGED_GATHER_EVEN_SPLIT
+    else _ragged_gather_v2_blocks
+)
 
 # The server sets its environment before importing model code, so the selected
 # EP combine remains fixed for the process lifetime. The default is v2; set
