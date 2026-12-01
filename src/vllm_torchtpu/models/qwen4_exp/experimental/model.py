@@ -751,8 +751,8 @@ class Qwen4ExpDecoderLayer(nn.Module):
             block,
             routed.w13_weight,
             routed.w2_weight,
-            routed.w13_weight_scale_inv,
-            routed.w2_weight_scale_inv,
+            w1_scale,
+            w2_scale,
             router_logits,
             attr=moe_method.SEQUENCE_PARALLEL_OP_ATTR,
         )

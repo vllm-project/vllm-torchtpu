@@ -20,8 +20,8 @@ and processing stay, and on top of them
 
 - the adaptive fused EP MoE op is built from the model's kernel copy
   (kernels/adaptive_fused_moe), which gathers the FP8 activations over a
-  leading axis, plus a token-sharded variant for the sequence-parallel
-  prefill backbone (`SEQUENCE_PARALLEL_OP_ATTR`);
+  leading axis (MOE_ADAPTIVE_AG_LEAD_AXIS), plus a token-sharded variant for
+  the sequence-parallel prefill backbone (`SEQUENCE_PARALLEL_OP_ATTR`);
 - a layer armed for the fused MoE decode kernel (moe_decode) runs it ahead of
   the adaptive op.
 
@@ -33,6 +33,7 @@ from vllm.model_executor.layers.fused_moe import RoutedExperts
 
 from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8MoEMethodTPU
 
+from . import envs
 from .kernels.adaptive_fused_moe import vllm_adapter as adaptive_moe
 
 SEQUENCE_PARALLEL_OP_ATTR = adaptive_moe.FUSED_MOE_EP_SP_OP_ATTR
@@ -59,6 +60,14 @@ class Qwen4ExpFp8MoEMethod(VllmFp8MoEMethodTPU):
         )
         # pyrefly: ignore[bad-argument-type]
         adaptive_moe.prebuild_sequence_parallel_variant(self, layer, **kwargs)
+        # MOE_ADAPTIVE_2D_CHANNEL_SCALES: [E, N] copies of the per-channel scales.
+        adaptive_moe.cache_channel_scales_2d(
+            layer,
+            # pyrefly: ignore[bad-argument-type]
+            layer.w13_weight_scale_inv,
+            # pyrefly: ignore[bad-argument-type]
+            layer.w2_weight_scale_inv,
+        )
 
     def apply_monolithic(
         self,
@@ -74,6 +83,13 @@ class Qwen4ExpFp8MoEMethod(VllmFp8MoEMethodTPU):
         if out is not None:
             return out
         if self._use_adaptive_fused_moe:
+            w1_scale, w2_scale = adaptive_moe.runtime_channel_scales(
+                layer,
+                # pyrefly: ignore[bad-argument-type]
+                layer.w13_weight_scale_inv,
+                # pyrefly: ignore[bad-argument-type]
+                layer.w2_weight_scale_inv,
+            )
             return adaptive_moe.run_adaptive_fused_moe(
                 self,
                 x,
@@ -81,10 +97,8 @@ class Qwen4ExpFp8MoEMethod(VllmFp8MoEMethodTPU):
                 layer.w13_weight,
                 # pyrefly: ignore[bad-argument-type]
                 layer.w2_weight,
-                # pyrefly: ignore[bad-argument-type]
-                layer.w13_weight_scale_inv,
-                # pyrefly: ignore[bad-argument-type]
-                layer.w2_weight_scale_inv,
+                w1_scale,
+                w2_scale,
                 router_logits,
             )
         return super().apply_monolithic(layer, x, router_logits, input_ids)
@@ -104,7 +118,10 @@ def own_moe_layer(
     if type(method) is not VllmFp8MoEMethodTPU:
         return False
     method.__class__ = Qwen4ExpFp8MoEMethod
-    setattr(routed_experts, adaptive_moe.AG_LEAD_AXIS_ATTR, True)
+    # The served reference's MOE_ADAPTIVE_AG_LEAD_AXIS (default off).
+    setattr(
+        routed_experts, adaptive_moe.AG_LEAD_AXIS_ATTR, envs.MOE_ADAPTIVE_AG_LEAD_AXIS
+    )
     setattr(
         routed_experts,
         adaptive_moe.SEQUENCE_PARALLEL_VARIANT_ATTR,
