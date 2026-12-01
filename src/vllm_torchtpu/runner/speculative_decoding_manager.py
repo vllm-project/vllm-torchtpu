@@ -22,6 +22,9 @@ from vllm.v1.outputs import DraftTokenIds
 from vllm.v1.spec_decode.ngram_proposer import NgramProposer
 
 from vllm_torchtpu import envs
+from vllm_torchtpu.runner.tpu_runner_async_output import (
+    draft_positions_from_padded_indices,
+)
 from vllm_torchtpu.spec_decode.dflash import DFlashProposer
 
 if TYPE_CHECKING:
@@ -131,6 +134,11 @@ class SpecDecodeMetadata:
     # LM head on these and pads the logits, because the LM head's per-row
     # results are not bitwise stable across row counts on TPU.
     fine_logits_indices: torch.Tensor | None = None
+    # TPU_SPEC_DRAFT_EXTRACT_FIXED_SHAPE: [padded_logits_length] row of the
+    # input batch each draft_token_ids slot reads, i.e. the host copy of
+    # final_logits_indices[target_logits_indices + 1] (padded slots included,
+    # clamped like a device gather). None when the switch is off.
+    draft_positions_cpu: np.ndarray | None = None
 
     def upload_deferred_draft_token_ids(self, device: torch.device) -> torch.Tensor:
         assert self.deferred_draft_token_ids_cpu is not None
@@ -398,6 +406,7 @@ class SpeculativeDecodingManager:
                 ),
                 rng_rows=rng_rows,
                 fine_logits_indices=self._meta_cache.fine_logits_indices,
+                draft_positions_cpu=self._meta_cache.draft_positions_cpu,
             )
 
         # [num_reqs]
@@ -544,6 +553,10 @@ class SpeculativeDecodingManager:
         # draft_lengths_cpu aliases the caller's array; copy so a later caller
         # mutation can't diverge the cache from its key.
         metadata.draft_lengths_cpu = num_draft_tokens.copy()
+        if envs.TPU_SPEC_DRAFT_EXTRACT_FIXED_SHAPE:
+            metadata.draft_positions_cpu = draft_positions_from_padded_indices(
+                padded_logits_indices, padded_target_logits_indices
+            )
         self._meta_cache_key = cache_key
         self._meta_cache = metadata
         self._meta_cache_np = (

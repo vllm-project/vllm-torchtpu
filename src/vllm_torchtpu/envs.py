@@ -214,6 +214,7 @@ if TYPE_CHECKING:
     TPU_SPEC_SYNTHETIC_INGRAPH_RNG: bool = False
     TPU_SPEC_SYNTHETIC_HEAD_FUSION: bool = False
     TPU_SPEC_SUBST_EXTRACT_FUSION: bool = False
+    TPU_SPEC_DRAFT_EXTRACT_FIXED_SHAPE: bool = False
     TPU_HOST_STAGE_TIMING_HOST_ONLY: bool = False
     TPU_HOST_TOKEN_PADDING_REUSE: bool = False
     TPU_HOST_SAMPLING_PARAMS_REUSE: bool = False
@@ -1718,6 +1719,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # compiled program instead of an eager slice plus an eager gather.
     "TPU_SPEC_SUBST_EXTRACT_FUSION": env_bool(
         "TPU_SPEC_SUBST_EXTRACT_FUSION", default=False
+    ),
+    # Async spec, a chunk with prefill tokens: re-source the verify's draft
+    # ids from the parked substitution source plus host values, not by an
+    # eager gather over the chunk's input_ids. The eager gather's program is
+    # keyed on the chunk's token bucket, so each new (token bucket, logits
+    # bucket) pair compiled a fresh program (~5 ms trace + ~60 ms compile)
+    # in front of the prefill. The new program's shapes are the source length
+    # and the logits bucket only. Same draft ids.
+    "TPU_SPEC_DRAFT_EXTRACT_FIXED_SHAPE": env_bool(
+        "TPU_SPEC_DRAFT_EXTRACT_FIXED_SHAPE", default=False
     ),
     # Host critical path of the decode loop (all default off, same tokens).
     # Runner stage timings record host time only: no TpuEvent pair per stage

@@ -2702,6 +2702,62 @@ class TPUModelRunner(GPUModelRunner):
         src = self._pre_async_results.next_tokens_tpu
         return src if src.numel() >= n else None
 
+    def _drafts_from_async_source(
+        self,
+        input_ids: torch.Tensor,
+        spec_decode_metadata: SpecDecodeMetadata,
+        token_in_tpu_cur_input_indices: np.ndarray,
+        token_in_tpu_pre_next_tokens_indices: np.ndarray,
+    ) -> torch.Tensor | None:
+        """TPU_SPEC_DRAFT_EXTRACT_FIXED_SHAPE: `extract_draft_token_ids` for a
+        chunk with prefill tokens, without a program shaped by the chunk's
+        token bucket. None keeps the eager gather.
+
+        The eager gather over ``input_ids`` is a lazy graph keyed on the token
+        bucket and the logits bucket; a chunk mixing decodes into a prefill
+        meets a new pair often, and each new pair traced and compiled a fresh
+        program inside the input-staging fence (~65 ms with the device idle).
+        Decode-only chunks keep the eager gather, whose few shapes are warm.
+        """
+        positions = spec_decode_metadata.draft_positions_cpu
+        pre = self._pre_async_results
+        host_image = getattr(self, "_input_ids_host_image", None)
+        if (
+            positions is None
+            or pre is None
+            or pre.next_tokens_tpu is None
+            or pre.next_tokens_tpu.dim() != 1
+            or host_image is None
+            or host_image.shape[0] != input_ids.shape[0]
+            or input_ids.shape[0] <= positions.shape[0]
+        ):
+            return None
+        from vllm_torchtpu.runner.tpu_runner_async_output import (
+            gather_drafts_from_async_source,
+            plan_drafts_from_async_source,
+        )
+
+        host_np = host_image.numpy()
+        gather_index = plan_drafts_from_async_source(
+            positions,
+            host_np,
+            token_in_tpu_cur_input_indices,
+            token_in_tpu_pre_next_tokens_indices,
+            pre.next_tokens_tpu.shape[0],
+        )
+        if gather_index is None:
+            return None
+        self._log_spec_glue_once("TPU_SPEC_DRAFT_EXTRACT_FIXED_SHAPE")
+        host_values = np.ascontiguousarray(
+            host_np[np.clip(positions, 0, host_np.shape[0] - 1)]
+        )
+        return gather_drafts_from_async_source(
+            pre.next_tokens_tpu,
+            stage_h2d_upload(self, torch.from_numpy(host_values)),
+            stage_h2d_upload(self, torch.from_numpy(gather_index)),
+            input_ids.dtype,
+        )
+
     def _apply_async_token_substitution(
         self,
         input_ids: torch.Tensor,
@@ -3559,6 +3615,10 @@ class TPUModelRunner(GPUModelRunner):
         self.input_ids = self.input_ids_cpu[local_token_slice].to(
             self.device, non_blocking=True
         )
+        if envs.TPU_SPEC_DRAFT_EXTRACT_FIXED_SHAPE:
+            # Host image of the upload; not rewritten before the next chunk's
+            # input-staging fence wait, after this chunk's drafts are planned.
+            self._input_ids_host_image = self.input_ids_cpu[local_token_slice]
         if self.uses_mrope:
             if layout_plan.kind is SequenceLayoutKind.ALL:
                 self.mrope_positions.cpu[
@@ -4451,11 +4511,21 @@ class TPUModelRunner(GPUModelRunner):
                     extract_draft_token_ids,
                 )
 
-                spec_decode_metadata.draft_token_ids = extract_draft_token_ids(
-                    input_ids,
-                    spec_decode_metadata.final_logits_indices,
-                    spec_decode_metadata.target_logits_indices,
-                )
+                draft_token_ids = None
+                if envs.TPU_SPEC_DRAFT_EXTRACT_FIXED_SHAPE:
+                    draft_token_ids = self._drafts_from_async_source(
+                        input_ids,
+                        spec_decode_metadata,
+                        cur_input_indices,
+                        pre_next_tokens_indices,
+                    )
+                if draft_token_ids is None:
+                    draft_token_ids = extract_draft_token_ids(
+                        input_ids,
+                        spec_decode_metadata.final_logits_indices,
+                        spec_decode_metadata.target_logits_indices,
+                    )
+                spec_decode_metadata.draft_token_ids = draft_token_ids
             elif (
                 spec_decode_metadata is not None
                 and spec_decode_metadata.draft_token_ids is None

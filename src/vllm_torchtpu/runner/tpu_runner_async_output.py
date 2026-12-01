@@ -358,6 +358,75 @@ def extract_draft_token_ids(
     return input_ids[logits_indices[target_logits_indices + 1]]
 
 
+def draft_positions_from_padded_indices(
+    padded_logits_indices: np.ndarray, padded_target_logits_indices: np.ndarray
+) -> np.ndarray:
+    """``padded_logits_indices[padded_target_logits_indices + 1]`` on the host.
+
+    The same gather `extract_draft_token_ids` runs on the device, including
+    its padded slots; out-of-range indices clamp as a device gather does.
+    """
+    return np.take(
+        padded_logits_indices,
+        padded_target_logits_indices.astype(np.int64) + 1,
+        mode="clip",
+    )
+
+
+def plan_drafts_from_async_source(
+    draft_positions: np.ndarray,
+    host_input_ids: np.ndarray,
+    cur_input_indices: np.ndarray,
+    pre_next_tokens_indices: np.ndarray,
+    source_len: int,
+) -> np.ndarray | None:
+    """Host half of `gather_drafts_from_async_source`.
+
+    `extract_draft_token_ids` reads ``input_ids[draft_positions]`` after
+    `_substitute_placeholder_token` wrote ``next_tokens[pre_next_tokens_indices]``
+    into ``input_ids[cur_input_indices]``. So each draft slot holds either a
+    substituted source token or the uploaded host token at its position. This
+    returns, per draft slot, an index into ``cat(next_tokens, host_values)``
+    where ``host_values = host_input_ids[draft_positions]``: the source row
+    when the position was substituted, else ``source_len + slot``.
+
+    Args:
+        draft_positions: [L] rows of ``input_ids`` the draft slots read
+            (`SpecDecodeMetadata.draft_positions_cpu`).
+        host_input_ids: [N] host image of the uploaded ``input_ids``.
+        cur_input_indices: real substituted rows (unpadded).
+        pre_next_tokens_indices: their source rows; -1 keeps the row.
+        source_len: length of the 1-D substitution source.
+
+    Returns:
+        [L] int32 gather index, or None when the substitution has repeated
+        rows (the device scatter order is then unspecified).
+    """
+    n = host_input_ids.shape[0]
+    cur = np.asarray(cur_input_indices, dtype=np.int64)
+    if np.unique(cur).shape[0] != cur.shape[0]:
+        return None
+    row_src = np.full(n, -1, dtype=np.int64)
+    row_src[cur] = pre_next_tokens_indices
+    positions = np.clip(draft_positions, 0, n - 1)
+    # A device gather clamps an out-of-range source row.
+    src = np.minimum(row_src[positions], source_len - 1)
+    slots = np.arange(positions.shape[0], dtype=np.int64)
+    return np.where(src >= 0, src, source_len + slots).astype(np.int32)
+
+
+def gather_drafts_from_async_source(
+    next_tokens: torch.Tensor,
+    host_values: torch.Tensor,
+    gather_index: torch.Tensor,
+    dtype: torch.dtype,
+) -> torch.Tensor:
+    """Device half: the draft ids `extract_draft_token_ids` would return, from
+    the 1-D substitution source and the host values, with no tensor shaped by
+    the chunk's token count (see `plan_drafts_from_async_source`)."""
+    return torch.cat((next_tokens.to(dtype), host_values.to(dtype)))[gather_index]
+
+
 def _substitute_and_extract_drafts(
     next_tokens: torch.Tensor,
     input_ids: torch.Tensor,
