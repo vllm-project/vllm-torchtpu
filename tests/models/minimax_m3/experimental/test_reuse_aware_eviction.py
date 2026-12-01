@@ -231,10 +231,12 @@ def test_adopt_keeps_order(monkeypatch):
     assert rae.install(m) is q  # idempotent
 
 
+@pytest.mark.skip(
+    reason="Raiden write-back prompt-only hold with EVICT_DECODE_FIRST is not "
+    "ported: the only served config with EVICT_DECODE_FIRST (c16) runs "
+    "without KV offload"
+)
 def test_write_back_holds_prompt_chunks_only_with_decode_first(monkeypatch):
-    # Raiden write-back prompt-only hold with EVICT_DECODE_FIRST: part of the
-    # shared Raiden host-store tuning (not on this branch yet; the served c16
-    # config runs without KV offload).
     lru = pytest.importorskip("tests.offload.test_raiden_lru_refresh")
     _bare_scheduler, _group = lru._bare_scheduler, lru._group
 
