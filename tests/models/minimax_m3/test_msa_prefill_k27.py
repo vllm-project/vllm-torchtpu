@@ -61,11 +61,11 @@ def test_levers_parse(monkeypatch):
     assert k27.levers() is None
     assert k27.levers("0") is None
     lv = k27.levers("1")
-    assert (lv["w"], lv["i"], lv["u"], lv["b"], lv["g"], lv["q"], lv["h"], lv["r"], lv["t"]) == (
-        256, 4, 32, 1, 1, 3, 1, 1, 1)
+    assert (lv["w"], lv["i"], lv["u"], lv["b"], lv["g"], lv["q"], lv["h"], lv["r"], lv["t"], lv["c"]) == (
+        256, 4, 32, 1, 1, 3, 1, 1, 1, 2)
     lv = k27.levers("w64+u2+n2+p1")
     assert (lv["w"], lv["u"], lv["n"], lv["p"]) == (64, 2, 2, 1)
-    for bad in ("w60", "x3", "w1024"):
+    for bad in ("w60", "x3", "w2048"):
         with pytest.raises(ValueError):
             k27.levers(bad)
 
@@ -152,11 +152,12 @@ def test_k27_pow2_pad(served):
     assert rel < 1e-2, rel
 
 
-def test_k27_overflow_falls_back(served):
+@pytest.mark.parametrize("spec", ["w32+i4+u2", "w32+i4+u2+b1+g1+q3+h1+r1+t1+c2"])
+def test_k27_overflow_falls_back(served, spec):
     args, sc = make(64, 3)
     served(None)
     base = run(args, sc, slots=16)
-    served("w32+i4+u2")
+    served(spec)
     new = run(args, sc, slots=16)
     np.testing.assert_array_equal(new[0], base[0])
     np.testing.assert_array_equal(new[1], base[1])

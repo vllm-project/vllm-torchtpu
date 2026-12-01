@@ -61,7 +61,7 @@ from vllm_torchtpu.kernels import tight_vmem
 from vllm_torchtpu.models.minimax_m3.kernels import page_table as page_table_lib
 
 ENV = "TPU_MINIMAX_M3_MSA_PREFILL_K27"
-_DEFAULT = "w256+i4+u32+b1+g1+q3+h1+r1+t1"
+_DEFAULT = "w256+i4+u32+b1+g1+q3+h1+r1+t1+c2"
 _LOG2_E = math.log2(math.e)
 _INT_MAX = 2**31 - 1
 
