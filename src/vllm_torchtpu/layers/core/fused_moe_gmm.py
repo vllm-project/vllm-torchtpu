@@ -216,6 +216,9 @@ def gmm_wrapper(
         jnp.issubdtype(rhs.dtype, jnp.floating)
         and jax.dtypes.itemsize_bits(rhs.dtype) == 4
     )
+    block_size = (
+        rhs.shape[1] // rhs_scale.shape[1] if rhs_scale is not None else rhs.shape[1]
+    )
     return gmm_v2(
         lhs=lhs,
         rhs=rhs,
@@ -226,7 +229,7 @@ def gmm_wrapper(
         zero_initialize=zero_initialize,
         fuse_act=fuse_act,
         preferred_element_type=preferred_element_type,
-        maybe_quantize_lhs=not is_fp4_weight,
+        maybe_quantize_lhs=(not is_fp4_weight) or (block_size >= 128),
         rhs_quant_dtype=rhs_quant_dtype,
     )
 

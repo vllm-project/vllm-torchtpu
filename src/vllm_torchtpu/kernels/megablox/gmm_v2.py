@@ -1318,7 +1318,11 @@ def make_gmm_configs(
             )
             if is_rhs_float or is_rhs_4bits:
                 lhs_q_dtype = jnp.float8_e4m3fn.dtype
-        if tpu_info.int8_ops_per_second > 0 and not is_rhs_float:
+        if (
+            tpu_info.int8_ops_per_second > 0
+            and not is_rhs_float
+            and lhs_q_dtype is None
+        ):
             lhs_q_dtype = jnp.int8.dtype
 
     lhs_cfgs = InputConfigs(
