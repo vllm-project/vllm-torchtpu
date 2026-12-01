@@ -786,8 +786,9 @@ def mixed_fused_prep_supported(
     """Whether `prepare_capped_window_live_fused` serves a live-group bucket:
     the live-group layout holds, and kv_lens fits whole 128-lane rows per
     chunk, or, with `short_chunk` (TPU_DCP_MLA_FUSED_PREP_SHORT_CHUNK), the
-    call is one chunk of fewer than 128 tokens (the 48 / 64 / 80 / 96-token
-    decode buckets), whose kv_lens is the leading lanes of one 128-lane row."""
+    call is any single chunk of fewer than 128 tokens, whose kv_lens is the
+    leading lanes of one 128-lane row (the attention adapter's table picks
+    which token counts pass `short_chunk`)."""
     return (
         live_group_supported(chunk_size, kernel_batch_size, topk_cap)
         and num_tokens % chunk_size == 0
@@ -1113,7 +1114,7 @@ def prepare_capped_window_live_fused(
     windows = page_table[seq_ids_segment]  # i32[num_tokens, padded_pps]
     region_rows = chunk_size * topk_cap // 128
     row_stride = topk // 128
-    kv_rows = pl.cdiv(num_tokens, 128)  # one partial row for a short chunk
+    kv_rows = cdiv(num_tokens, 128)  # one partial row for a short chunk
     kernel = functools.partial(
         _capped_window_live_fused_kernel,
         bz=bz,
@@ -4466,8 +4467,8 @@ def sparse_ragged_paged_attention(
             topk_cap,
             short_chunk=fused_prep_short_chunk,
         ):
-            # A one-chunk call under 128 tokens took the unfused prep and its
-            # plain gather until the fused prep served it: keep that gather.
+            # A call under 128 tokens skips the window cache and uses the
+            # plain gather.
             window_cache = (
                 gather_window_cache
                 and kv_write is None
