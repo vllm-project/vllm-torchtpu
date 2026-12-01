@@ -428,6 +428,133 @@ def live_part(live: jax.Array, replica, replicas: int, part: int) -> jax.Array:
     return jnp.clip((live - replica + replicas - 1) // replicas, 0, part)
 
 
+# K28 (TPU_MINIMAX_M3_HP_EXCHANGE_SELECTED): the exchange copies only the
+# slots some row of the destination's KV head reads. `selected_slot_bits`
+# turns the round's keys into a per-slot bitmap (32 slots per int32 word);
+# the DCP group all-gathers the words (`exchange_selection`), and every
+# kernel of the exchange tests a slot's bit before a page / scale copy.
+_SEL_ROWS = 1024  # keys per one-hot row of the bitmap kernel
+_SEL_BLOCK = 8  # one-hot rows per grid step
+_SEL_LANES = 128
+_selected_logged = False
+
+
+def exchange_selected() -> str:
+    """TPU_MINIMAX_M3_HP_EXCHANGE_SELECTED, read at trace time via `envs`:
+    "" (off), "1" or "min=<N>"."""
+    global _selected_logged
+    from vllm_torchtpu import envs
+
+    v = str(envs.TPU_MINIMAX_M3_HP_EXCHANGE_SELECTED or "").strip()
+    if v in ("", "0"):
+        return ""
+    if v != "1" and not (v.startswith("min=") and v[4:].isdigit()):
+        raise ValueError(f"TPU_MINIMAX_M3_HP_EXCHANGE_SELECTED={v!r}: '1' or 'min=<N>'")
+    if not _selected_logged:
+        _selected_logged = True
+        init_logger(__name__).warning(
+            "TPU_MINIMAX_M3_HP_EXCHANGE_SELECTED=%s: the head-parallel page "
+            "exchange copies only the pages the rows read (selection bitmap "
+            "all-gathered in the DCP group; the async start follows the "
+            "selection merge).",
+            v,
+        )
+    return v
+
+
+def _slot_bits_kernel(k_ref, o_ref):
+    """Counts ``o [A, 128]`` of slot ``a * 128 + b`` over the keys of this
+    step (one-hot matmuls, exact in f32)."""
+
+    @pl.when(pl.program_id(0) == 0)
+    def _():
+        o_ref[...] = jnp.zeros(o_ref.shape, o_ref.dtype)
+
+    a = o_ref.shape[0]
+    hi_iota = jax.lax.broadcasted_iota(jnp.int32, (a, _SEL_ROWS), 0)
+    lo_iota = jax.lax.broadcasted_iota(jnp.int32, (_SEL_LANES, _SEL_ROWS), 0)
+    acc = o_ref[...]
+    for r in range(_SEL_BLOCK):
+        k = k_ref[pl.ds(r, 1), :]  # [1, ROWS]
+        hi = jnp.where(k >= 0, jax.lax.shift_right_logical(k, 7), -1)
+        lo = jnp.bitwise_and(k, _SEL_LANES - 1)
+        oh_hi = (hi == hi_iota).astype(jnp.bfloat16)  # [A, ROWS]
+        oh_lo = (lo == lo_iota).astype(jnp.bfloat16)  # [128, ROWS]
+        acc = acc + jax.lax.dot_general(
+            oh_hi,
+            oh_lo,
+            (((1,), (1,)), ((), ())),
+            preferred_element_type=jnp.float32,
+        )
+    o_ref[...] = acc
+
+
+def selected_slot_bits(keys: jax.Array, num_slots: int, interpret: bool = False):
+    """Bitmap ``int32 [ceil(num_slots / 4096) * 128]`` of the slots in
+    ``keys`` (any shape, ``-1`` none): bit ``s % 32`` of word ``s // 32``."""
+    a = -(-num_slots // (_SEL_LANES * 32)) * 32  # rows of 128 slots
+    k = keys.reshape(-1).astype(jnp.int32)
+    step = _SEL_ROWS * _SEL_BLOCK
+    k = jnp.pad(k, (0, -k.shape[0] % step), constant_values=-1)
+    k = k.reshape(-1, _SEL_ROWS)
+    counts = pl.pallas_call(
+        _slot_bits_kernel,
+        grid=(k.shape[0] // _SEL_BLOCK,),
+        in_specs=[pl.BlockSpec((_SEL_BLOCK, _SEL_ROWS), lambda i: (i, 0))],
+        out_specs=pl.BlockSpec((a, _SEL_LANES), lambda i: (0, 0)),
+        out_shape=jax.ShapeDtypeStruct((a, _SEL_LANES), jnp.float32),
+        compiler_params=pltpu.CompilerParams(dimension_semantics=("arbitrary",)),
+        interpret=interpret,
+        name="minimax_m3_msa_dcp_exchange_slot_bits",
+    )(k)
+    bits = (counts > 0).astype(jnp.uint32).reshape(-1, 32)
+    words = jnp.sum(bits << jnp.arange(32, dtype=jnp.uint32), axis=1, dtype=jnp.uint32)
+    return jax.lax.bitcast_convert_type(words, jnp.int32)
+
+
+def unpack_slot_bits(words: jax.Array, num_slots: int) -> jax.Array:
+    """`selected_slot_bits`'s words ``[..., W]`` -> bool ``[..., num_slots]``."""
+    w = jax.lax.bitcast_convert_type(words, jnp.uint32)
+    b = (w[..., None] >> jnp.arange(32, dtype=jnp.uint32)) & 1
+    return b.reshape(*words.shape[:-1], -1)[..., :num_slots] > 0
+
+
+def exchange_selection(keys, live, rank, *, axis, dcp, replicas, part, interpret):
+    """``(bits [dcp * W], counts int32[4])`` for the exchange kernels' `sel`:
+    every rank's bitmap of the buffer slots ``(j * dcp + src) * part + i``
+    its rows read (``keys``: slots, ``-1`` none; slot 0 always), and this
+    rank's copy counts: [first-stage sends, first-stage receives, forwarded
+    receives, 0]. The replicas of a KV head read the same rows' keys, so
+    their bitmaps are equal (row ``h * replicas`` stands for head ``h``)."""
+    num_slots = replicas * dcp * part
+    k = jnp.concatenate([keys.reshape(-1), jnp.zeros((1,), jnp.int32)])
+    words = selected_slot_bits(k, num_slots, interpret)
+    every = jax.lax.all_gather(words, axis)  # [dcp, W]
+    heads = dcp // replicas
+    need = unpack_slot_bits(every[::replicas], num_slots)  # [heads, slots]
+    need = need.reshape(heads, replicas, dcp, part)
+    i = jnp.arange(part, dtype=jnp.int32)
+    lv = jnp.reshape(live, (-1,))[0]
+    m = jnp.stack([i < live_part(lv, j, replicas, part) for j in range(replicas)])
+    need = need & m[None, :, None, :]
+    me = jnp.reshape(rank, (-1,))[0]
+    head, rep = me // replicas, me % replicas
+    mine = jax.lax.dynamic_index_in_dim(need, head, 0, keepdims=False)
+    per_part = jnp.sum(mine, axis=(1, 2), dtype=jnp.int32)  # [replicas]
+    n_recv = jax.lax.dynamic_index_in_dim(per_part, rep, 0, keepdims=False)
+    n_fwd = jnp.sum(per_part) - n_recv
+    # Part j of my pages goes to replica j of every head.
+    n_send = jnp.sum(jax.lax.dynamic_index_in_dim(need, me, 2, keepdims=False), dtype=jnp.int32)
+    counts = jnp.stack([n_send, n_recv, n_fwd, jnp.int32(0)]).astype(jnp.int32)
+    return every.reshape(-1), counts
+
+
+def _sel_need(bits_ref, words, row, slot):
+    """Bit `slot` of rank `row`'s bitmap in the flat SMEM words."""
+    w = bits_ref[row * words + jax.lax.shift_right_logical(slot, 5)]
+    return jnp.bitwise_and(jax.lax.shift_right_logical(w, jnp.bitwise_and(slot, 31)), 1) == 1
+
+
 def exchange_head_pages(
     kv_cache: jax.Array,
     pages: jax.Array,
@@ -443,6 +570,8 @@ def exchange_head_pages(
     direct: bool = False,
     scale_cache: jax.Array | None = None,
     scale_row0: int = 0,
+    sel=None,
+    init=None,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
     """Inside a ``shard_map`` over `axis`: every rank's pages of the KV head
     this rank (``rank``, ``int32[1]``) owns, ``[replicas, dcp, L / replicas,
@@ -469,11 +598,18 @@ def exchange_head_pages(
     destination's head into rows 0 / 1 of a second output ``[replicas, dcp,
     L / replicas, SCALE_ROWS, lanes]`` (same slots, same live pages; its
     other rows and slots are left unset). Returns ``(pages, scales)``
-    then."""
+    then.
+
+    `sel` (`exchange_selection`, K28): only the slots set in the
+    destination head's bitmap are copied and forwarded; the others are left
+    unset. `init` (tests): buffers the outputs start from (aliased)."""
     _, rows, packing, _ = kv_cache.shape
     with_scales = scale_cache is not None
     num_pages = pages.shape[0]
     part = num_pages // replicas
+    if sel is not None and direct:
+        raise ValueError("a selected exchange forwards (not direct)")
+    words = 0 if sel is None else sel[0].shape[0] // dcp
     # Slots past the live pages stay unset: harmless while no key reaches
     # them and while any byte pattern of the 4-bit cache dequantizes finite.
     if kv_cache.dtype != jnp.uint8:
@@ -489,10 +625,18 @@ def exchange_head_pages(
             device_id_type=pl.DeviceIdType.MESH,
         )
 
-    def kernel(pages_ref, live_ref, rank_ref, kv_ref, *refs):
+    def kernel(pages_ref, live_ref, rank_ref, *refs):
+        if sel is not None:
+            bits_ref, cnt_ref = refs[:2]
+            refs = refs[2:]
+        kv_ref, refs = refs[0], refs[1:]
         if with_scales:
-            sc_ref, out_ref, sc_out_ref, send_sem, recv_sem, fwd_sem = refs[:6]
-            sc_send_sem, sc_recv_sem, sc_fwd_sem = refs[6:]
+            sc_ref, refs = refs[0], refs[1:]
+        if init is not None:
+            refs = refs[len(init):]
+        if with_scales:
+            out_ref, sc_out_ref, send_sem, recv_sem, fwd_sem = refs[:5]
+            sc_send_sem, sc_recv_sem, sc_fwd_sem = refs[5:]
         else:
             out_ref, send_sem, recv_sem, fwd_sem = refs
         me = rank_ref[0]
@@ -532,7 +676,11 @@ def exchange_head_pages(
                             )
                         )
 
-                pl.when(i < counts[jj])(send)
+                ok = i < counts[jj]
+                if sel is not None:
+                    slot = (jj * dcp + me) * part + i
+                    ok = ok & _sel_need(bits_ref, words, head * replicas, slot)
+                pl.when(ok)(send)
 
         def pipelined(n, copies):
             """Start ``copies(i, op)`` for ``i < n``, a bounded number in
@@ -575,35 +723,54 @@ def exchange_head_pages(
         mine = jnp.where(replica == 0, counts[0], counts[-1])
         for j in range(1, replicas - 1):
             mine = jnp.where(replica == j, counts[j], mine)
-        jax.lax.fori_loop(0, mine * dcp, page_wait(recv_sem, sc_recv), 0)
+        recv_n = mine * dcp if sel is None else cnt_ref[1]
+        jax.lax.fori_loop(0, recv_n, page_wait(recv_sem, sc_recv), 0)
 
         # Forward the received pages to the head's other replicas.
         def forwards(i, op):
             for k in range(1, replicas):
                 peer = me - replica + (replica + k) % replicas
                 for src in range(dcp):
-                    page = out_ref.at[replica, src, i]
-                    op(remote(page, page, send_sem, fwd_sem, peer))
-                    if with_scales:
-                        rows = sc_out_ref.at[replica, src, i, pl.ds(0, 2)]
-                        op(remote(rows, rows, sc_send_sem, sc_fwd_sem, peer))
+
+                    def fwd(src=src, peer=peer):
+                        page = out_ref.at[replica, src, i]
+                        op(remote(page, page, send_sem, fwd_sem, peer))
+                        if with_scales:
+                            rows = sc_out_ref.at[replica, src, i, pl.ds(0, 2)]
+                            op(remote(rows, rows, sc_send_sem, sc_fwd_sem, peer))
+
+                    if sel is None:
+                        fwd()
+                    else:
+                        slot = (replica * dcp + src) * part + i
+                        row = me - replica
+                        pl.when(_sel_need(bits_ref, words, row, slot))(fwd)
 
         pipelined(mine, forwards)
         theirs = sum(counts) - mine
         sc_fwd = sc_fwd_sem if with_scales else None
-        jax.lax.fori_loop(0, theirs * dcp, page_wait(fwd_sem, sc_fwd), 0)
+        fwd_n = theirs * dcp if sel is None else cnt_ref[2]
+        jax.lax.fori_loop(0, fwd_n, page_wait(fwd_sem, sc_fwd), 0)
 
     out_shape = jax.ShapeDtypeStruct(
         (replicas, dcp, part, rows, packing, head_width), kv_cache.dtype
     )
     any_spec = pl.BlockSpec(memory_space=pl.ANY)
+    prefetch = (pages, live, rank) + (() if sel is None else tuple(sel))
+    n_in = 2 if with_scales else 1
+    init_kw = {}
+    if init is not None:
+        init_kw = dict(
+            input_output_aliases={len(prefetch) + n_in + i: i for i in range(len(init))}
+        )
+    init_ops, init_specs = tuple(init or ()), [any_spec] * len(init or ())
     if not with_scales:
         return pl.pallas_call(
             kernel,
             grid_spec=pltpu.PrefetchScalarGridSpec(
-                num_scalar_prefetch=3,
+                num_scalar_prefetch=len(prefetch),
                 grid=(1,),
-                in_specs=[any_spec],
+                in_specs=[any_spec] + init_specs,
                 out_specs=any_spec,
                 scratch_shapes=[pltpu.SemaphoreType.DMA(())] * 3,
             ),
@@ -611,7 +778,8 @@ def exchange_head_pages(
             compiler_params=pltpu.CompilerParams(collective_id=_EXCHANGE_COLLECTIVE_ID),
             interpret=pltpu.InterpretParams() if interpret else False,
             name="minimax_m3_msa_dcp_exchange_head_pages",
-        )(pages, live, rank, kv_cache)
+            **init_kw,
+        )(*prefetch, kv_cache, *init_ops)
     if scale_cache.dtype != jnp.float32 or scale_cache.shape[1] < scale_row0 + 2 * (
         dcp // replicas
     ):
@@ -622,9 +790,9 @@ def exchange_head_pages(
     return pl.pallas_call(
         kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=3,
+            num_scalar_prefetch=len(prefetch),
             grid=(1,),
-            in_specs=[any_spec, any_spec],
+            in_specs=[any_spec, any_spec] + init_specs,
             out_specs=(any_spec, any_spec),
             scratch_shapes=[pltpu.SemaphoreType.DMA(())] * 6,
         ),
@@ -632,7 +800,8 @@ def exchange_head_pages(
         compiler_params=pltpu.CompilerParams(collective_id=_EXCHANGE_COLLECTIVE_ID),
         interpret=pltpu.InterpretParams() if interpret else False,
         name="minimax_m3_msa_dcp_exchange_head_pages_scales",
-    )(pages, live, rank, kv_cache, scale_cache)
+        **init_kw,
+    )(*prefetch, kv_cache, scale_cache, *init_ops)
 
 
 EXCHANGE_ASYNC_ENV = "TPU_MINIMAX_M3_DCP_EXCHANGE_ASYNC"
@@ -723,6 +892,8 @@ def exchange_head_pages_start(
     interpret: bool = False,
     scale_cache: jax.Array | None = None,
     scale_row0: int = 0,
+    sel=None,
+    init=None,
 ):
     """`exchange_head_pages` as a start / `exchange_head_pages_wait` pair:
     starts every page copy of this rank (`direct`: every part to every
@@ -735,19 +906,34 @@ def exchange_head_pages_start(
     `scale_cache` / `scale_row0`: as `exchange_head_pages`, each page's two
     scale rows ride along on their own semaphores; the future is then
     ``(out, sc_out, send_sem, recv_sem, fwd_sem, sc_send_sem, sc_recv_sem,
-    sc_fwd_sem)``."""
+    sc_fwd_sem)``.
+
+    `sel` / `init`: as `exchange_head_pages` (K28; the wait then takes the
+    same `sel`). The protocol is unchanged: one barrier here, the start
+    issues this rank's (selected) first-stage copies, the wait retires
+    them by count and forwards."""
     _, rows, packing, _ = kv_cache.shape
     num_pages = pages.shape[0]
     part = num_pages // replicas
     with_scales = scale_cache is not None
     if kv_cache.dtype != jnp.uint8:
         raise ValueError(f"4-bit (uint8) caches only, got {kv_cache.dtype}")
+    if sel is not None and direct:
+        raise ValueError("a selected exchange forwards (not direct)")
+    words = 0 if sel is None else sel[0].shape[0] // dcp
 
-    def kernel(pages_ref, live_ref, rank_ref, kv_ref, *refs):
+    def kernel(pages_ref, live_ref, rank_ref, *refs):
+        if sel is not None:
+            bits_ref, refs = refs[0], refs[2:]
+        kv_ref, refs = refs[0], refs[1:]
+        if with_scales:
+            sc_ref, refs = refs[0], refs[1:]
+        if init is not None:
+            refs = refs[len(init):]
         # The forwarding semaphores belong to the wait, live from here on.
         if with_scales:
-            sc_ref, out_ref, sc_out_ref, send_sem, recv_sem, _ = refs[:6]
-            sc_send_sem, sc_recv_sem, _ = refs[6:]
+            out_ref, sc_out_ref, send_sem, recv_sem, _ = refs[:5]
+            sc_send_sem, sc_recv_sem, _ = refs[5:]
         else:
             out_ref, send_sem, recv_sem, _ = refs
         me = rank_ref[0]
@@ -768,25 +954,33 @@ def exchange_head_pages_start(
                     head, jd = divmod(d, replicas)
                     if only is not None and jd != j:
                         continue
-                    columns = pl.ds(head * head_width, head_width)
-                    page = pages_ref[j * part + i]
-                    pltpu.make_async_remote_copy(
-                        kv_ref.at[page, :, :, columns],
-                        out_ref.at[j, me, i],
-                        send_sem,
-                        recv_sem,
-                        device_id={axis: d},
-                        device_id_type=pl.DeviceIdType.MESH,
-                    ).start()
-                    if with_scales:
+
+                    def copy(d=d, head=head):
+                        columns = pl.ds(head * head_width, head_width)
+                        page = pages_ref[j * part + i]
                         pltpu.make_async_remote_copy(
-                            sc_ref.at[page, pl.ds(scale_row0 + 2 * head, 2)],
-                            sc_out_ref.at[j, me, i, pl.ds(0, 2)],
-                            sc_send_sem,
-                            sc_recv_sem,
+                            kv_ref.at[page, :, :, columns],
+                            out_ref.at[j, me, i],
+                            send_sem,
+                            recv_sem,
                             device_id={axis: d},
                             device_id_type=pl.DeviceIdType.MESH,
                         ).start()
+                        if with_scales:
+                            pltpu.make_async_remote_copy(
+                                sc_ref.at[page, pl.ds(scale_row0 + 2 * head, 2)],
+                                sc_out_ref.at[j, me, i, pl.ds(0, 2)],
+                                sc_send_sem,
+                                sc_recv_sem,
+                                device_id={axis: d},
+                                device_id_type=pl.DeviceIdType.MESH,
+                            ).start()
+
+                    if sel is None:
+                        copy()
+                    else:
+                        slot = (j * dcp + me) * part + i
+                        pl.when(_sel_need(bits_ref, words, head * replicas, slot))(copy)
                 return carry
 
             jax.lax.fori_loop(0, counts[j], body, 0)
@@ -815,15 +1009,22 @@ def exchange_head_pages_start(
         in_specs, operands = [hbm], (kv_cache,)
         out_specs = (hbm,) + (sem,) * 3
         out_shapes = (out_shape,) + (dma,) * 3
+    prefetch = (pages, live, rank) + (() if sel is None else tuple(sel))
+    init_kw = {}
+    if init is not None:
+        base = len(prefetch) + len(operands)
+        init_kw = dict(input_output_aliases={base + i: i for i in range(len(init))})
+        in_specs, operands = in_specs + [hbm] * len(init), operands + tuple(init)
     return pl.pallas_call(
         kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=3,
+            num_scalar_prefetch=len(prefetch),
             grid=(1,),
             in_specs=in_specs,
             out_specs=out_specs,
         ),
         out_shape=out_shapes,
+        **init_kw,
         # No has_side_effects (here and in the wait): under the serving
         # shard_map the SPMD partitioner refuses a side-effecting custom call
         # without a sharding. The wait consumes every output, and the
@@ -835,7 +1036,7 @@ def exchange_head_pages_start(
             if with_scales
             else "minimax_m3_msa_dcp_exchange_start"
         ),
-    )(pages, live, rank, *operands)
+    )(*prefetch, *operands)
 
 
 def exchange_head_pages_wait(
@@ -849,6 +1050,7 @@ def exchange_head_pages_wait(
     direct: bool = True,
     in_flight: int = _EXCHANGE_PAGES_IN_FLIGHT,
     interpret: bool = False,
+    sel=None,
 ):
     """Retires `exchange_head_pages_start`'s copies (and, unless `direct`,
     forwards the received part to the head's other replicas): the same
@@ -876,8 +1078,12 @@ def exchange_head_pages_wait(
         bufs, sems, srcs = (out,), (send_sem, recv_sem, fwd_sem), (src_cache,)
     part = out.shape[2]
     nb = len(bufs)
+    words = 0 if sel is None else sel[0].shape[0] // dcp
 
     def kernel(live_ref, rank_ref, *refs):
+        if sel is not None:
+            bits_ref, cnt_ref = refs[:2]
+            refs = refs[2:]
         # Inputs: the received buffers (aliased to the outputs), the
         # semaphores, the sources (kept alive only); then the outputs.
         sem_refs = refs[nb : nb + len(sems)]
@@ -910,9 +1116,11 @@ def exchange_head_pages_wait(
         issued = sum(counts) * (dcp if direct else dcp // replicas)
         sc_send = sc_send_sem if with_scales else None
         sc_recv = sc_recv_sem if with_scales else None
+        recv_n = (sum(counts) if direct else mine) * dcp
+        if sel is not None:
+            issued, recv_n = cnt_ref[0], cnt_ref[1]
         jax.lax.fori_loop(0, issued, page_wait(send_sem, sc_send), 0)
-        recv_n = sum(counts) if direct else mine
-        jax.lax.fori_loop(0, recv_n * dcp, page_wait(recv_sem, sc_recv), 0)
+        jax.lax.fori_loop(0, recv_n, page_wait(recv_sem, sc_recv), 0)
         if direct:
             return
 
@@ -920,29 +1128,37 @@ def exchange_head_pages_wait(
             for k in range(1, replicas):
                 peer = me - replica + (replica + k) % replicas
                 for src in range(dcp):
-                    page = out_ref.at[replica, src, i]
-                    op(
-                        pltpu.make_async_remote_copy(
-                            page,
-                            page,
-                            send_sem,
-                            fwd_sem,
-                            device_id={axis: peer},
-                            device_id_type=pl.DeviceIdType.MESH,
-                        )
+                    if sel is None:
+                        forward(i, op, src, peer)
+                    else:
+                        slot = (replica * dcp + src) * part + i
+                        need = _sel_need(bits_ref, words, me - replica, slot)
+                        pl.when(need)(functools.partial(forward, i, op, src, peer))
+
+        def forward(i, op, src, peer):
+            page = out_ref.at[replica, src, i]
+            op(
+                pltpu.make_async_remote_copy(
+                    page,
+                    page,
+                    send_sem,
+                    fwd_sem,
+                    device_id={axis: peer},
+                    device_id_type=pl.DeviceIdType.MESH,
+                )
+            )
+            if with_scales:
+                rows = sc_out_ref.at[replica, src, i, pl.ds(0, 2)]
+                op(
+                    pltpu.make_async_remote_copy(
+                        rows,
+                        rows,
+                        sc_send_sem,
+                        sc_fwd_sem,
+                        device_id={axis: peer},
+                        device_id_type=pl.DeviceIdType.MESH,
                     )
-                    if with_scales:
-                        rows = sc_out_ref.at[replica, src, i, pl.ds(0, 2)]
-                        op(
-                            pltpu.make_async_remote_copy(
-                                rows,
-                                rows,
-                                sc_send_sem,
-                                sc_fwd_sem,
-                                device_id={axis: peer},
-                                device_id_type=pl.DeviceIdType.MESH,
-                            )
-                        )
+                )
 
         ahead = in_flight
 
@@ -958,28 +1174,30 @@ def exchange_head_pages_wait(
         jax.lax.fori_loop(0, mine, step, 0)
         jax.lax.fori_loop(jnp.maximum(mine - ahead, 0), mine, drain, 0)
         sc_fwd = sc_fwd_sem if with_scales else None
-        jax.lax.fori_loop(0, (sum(counts) - mine) * dcp, page_wait(fwd_sem, sc_fwd), 0)
+        fwd_n = (sum(counts) - mine) * dcp if sel is None else cnt_ref[2]
+        jax.lax.fori_loop(0, fwd_n, page_wait(fwd_sem, sc_fwd), 0)
 
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
     sem = pl.BlockSpec(memory_space=pltpu.SEMAPHORE)
     out_shapes = tuple(jax.ShapeDtypeStruct(b.shape, b.dtype) for b in bufs)
+    prefetch = (live, rank) + (() if sel is None else tuple(sel))
     res = pl.pallas_call(
         kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=2,
+            num_scalar_prefetch=len(prefetch),
             grid=(1,),
             in_specs=[hbm] * nb + [sem] * len(sems) + [hbm] * len(srcs),
             out_specs=(hbm,) * nb if with_scales else hbm,
         ),
         out_shape=out_shapes if with_scales else out_shapes[0],
-        input_output_aliases={2 + i: i for i in range(nb)},
+        input_output_aliases={len(prefetch) + i: i for i in range(nb)},
         interpret=pltpu.InterpretParams() if interpret else False,
         name=(
             "minimax_m3_msa_dcp_exchange_wait_scales"
             if with_scales
             else "minimax_m3_msa_dcp_exchange_wait"
         ),
-    )(live, rank, *bufs, *sems, *srcs)
+    )(*prefetch, *bufs, *sems, *srcs)
     return res
 
 
@@ -997,6 +1215,7 @@ def _exchange_pages(
     interpret,
     future=None,
     deps=(),
+    sel=None,
 ):
     """Every rank's ``pages [L]`` of the KV head each rank owns:
     ``(kv [L * dcp, S / 8, 4, 2 * D], scales [L * dcp, SCALE_ROWS, 128])``,
@@ -1011,7 +1230,10 @@ def _exchange_pages(
 
     `future`: the pages' copies were started by `exchange_head_pages_start`
     (direct = `exchange_direct()`); they are retired here, after `deps`
-    (an optimization barrier orders the wait after them)."""
+    (an optimization barrier orders the wait after them).
+
+    `sel` (`exchange_selection`, K28): only the slots the destination's
+    rows read are set (pages; the scale rows too when they ride along)."""
     num_pages = pages.shape[0]
     part = num_pages // replicas
     _, rows, packing, _ = kv_cache.shape
@@ -1046,6 +1268,7 @@ def _exchange_pages(
             direct=direct,
             in_flight=in_flight,
             interpret=interpret,
+            sel=sel,
         )
         if isinstance(recv, tuple):  # the scale rows rode the page copies
             recv, recv_sc = recv
@@ -1070,6 +1293,8 @@ def _exchange_pages(
             direct=direct,
             scale_cache=pages_of,
             scale_row0=row0,
+            sel=sel,
+            init=_poison_init(kv_cache, pages_of, num_pages, dcp, replicas, head_width),
         )
         recv = recv.reshape(num_pages * dcp, rows, packing, head_width)
         return recv, recv_sc.reshape(num_pages * dcp, *recv_sc.shape[3:])
@@ -1086,6 +1311,7 @@ def _exchange_pages(
             interpret=interpret,
             in_flight=in_flight,
             direct=direct,
+            sel=sel,
         )
     # Destination rank d = h * replicas + j gets part j of head h.
     scale_cache, row0 = msa_fp4.split_scales(scale_cache)
@@ -1104,6 +1330,25 @@ def _exchange_pages(
     recv_sc = recv_sc.reshape(num_pages * dcp, 2, recv_sc.shape[-1])
     recv_sc = jnp.pad(recv_sc, ((0, 0), (0, msa_fp4.SCALE_ROWS - 2), (0, 0)))
     return recv, recv_sc
+
+
+# Tests (K28): when set, the exchange's received buffers start from these
+# byte values (pages, scale words) instead of whatever the allocator hands
+# out, so an unset slot the attention read would change the output bits.
+_POISON = None
+
+
+def _poison_init(kv_cache, scale_pages, num_pages, dcp, replicas, head_width):
+    if _POISON is None:
+        return None
+    _, rows, packing, _ = kv_cache.shape
+    part = num_pages // replicas
+    kv = jnp.full((replicas, dcp, part, rows, packing, head_width), _POISON[0], jnp.uint8)
+    word = jnp.asarray(_POISON[1], jnp.uint32)
+    sc = jax.lax.bitcast_convert_type(
+        jnp.full((replicas, dcp, part, *scale_pages.shape[1:]), word), jnp.float32
+    )
+    return (kv, sc)
 
 
 def _own_selection(candidates, *, dcp, replicas, topk, axis, interpret):
@@ -1381,7 +1626,43 @@ def _head_parallel_attend(
         j = jnp.clip(logical - base[q_of], 0, width - 1)
         return jnp.where(logical < total, block_tables_2d[q_of, j], 0)
 
-    def attend_round(plan, acc, merge, selected, future=None, deps=(), part=part):
+    sel_mode = exchange_selected()
+
+    def round_keys(plan, selected, part=part):
+        """The round's rows' buffer slots: ``(keys [T, K], local [T])``."""
+        _, in_round, base, _, _ = plan
+        sel_block = jnp.maximum(selected, 0)
+
+        def slot(base, block):
+            # Logical block l = base + block // dcp of rank block % dcp.
+            logical = base + block // dcp
+            j = logical % replicas
+            return (j * dcp + block % dcp) * part + logical // replicas
+
+        mine = valid & (_per_token(seq_id, in_round) > 0)
+        tok_base = _per_token(seq_id, base)
+        keys = jnp.where(
+            mine[:, None] & (selected >= 0), slot(tok_base[:, None], sel_block), -1
+        )
+        local = jnp.where(mine, slot(tok_base, own_block), -1)
+        return keys, local
+
+    def round_selection(plan, keys, local, part=part):
+        # K28: every slot a row of this head reads (keys, own page, slot 0).
+        return exchange_selection(
+            jnp.concatenate([keys.reshape(-1), local]),
+            plan[3],
+            rank,
+            axis=axis,
+            dcp=dcp,
+            replicas=replicas,
+            part=part,
+            interpret=interpret,
+        )
+
+    def attend_round(
+        plan, acc, merge, selected, future=None, deps=(), part=part, sel=None
+    ):
         csum, in_round, base, total, _ = plan
         num_pages = part * replicas
         pages = round_pages(plan, part)
@@ -1399,6 +1680,8 @@ def _head_parallel_attend(
             mine[:, None] & (selected >= 0), slot(tok_base[:, None], sel_block), -1
         )
         local = jnp.where(mine, slot(tok_base, own_block), -1)
+        if sel_mode and sel is None and future is None and not exchange_direct(replicas):
+            sel = round_selection(plan, keys, local, part)
         kv, sc = _exchange_pages(
             kv_cache,
             scale_cache,
@@ -1412,6 +1695,7 @@ def _head_parallel_attend(
             interpret=interpret,
             future=future,
             deps=(keys, local, *deps),
+            sel=sel,
         )
         lo = cu[jnp.min(jnp.where(in_round, seq_idx, max_num_seqs - 1))]
         hi = cu[jnp.max(jnp.where(in_round, seq_idx + 1, 0))]
@@ -1536,17 +1820,18 @@ def _head_parallel_attend(
         return acc if between is None else (acc, extra)
 
     plan = plan_round(first)
-    future, extra = None, None
     # A cache small enough for XLA to prefetch into alternate memory for the
     # start alone is freed under the start's in-flight copies (the HBM
     # specs below are not honoured for it): such caches exchange
     # synchronously. Served caches are hundreds of MB per layer. Interpret
     # mode does not model DMA semaphores that outlive a kernel: synchronous.
-    if (
+    use_async = (
         ((between is not None and exchange_async()) or indexer is not None)
         and not interpret
         and kv_cache.size * kv_cache.dtype.itemsize >= _ASYNC_MIN_CACHE_BYTES
-    ):
+    )
+
+    def start(sel=None):
         sc_kw, keep = {}, (kv_cache,)
         if exchange_scales():
             # The scale rows ride the page copies (pinned and kept alive
@@ -1554,8 +1839,11 @@ def _head_parallel_attend(
             sc_pages, row0 = msa_fp4.split_scales(scale_cache)
             sc_pages = pltpu.with_memory_space_constraint(sc_pages, pltpu.HBM)
             sc_kw = dict(scale_cache=sc_pages, scale_row0=row0)
+            sc_kw["init"] = _poison_init(
+                kv_cache, sc_pages, part * replicas, dcp, replicas, head_width
+            )
             keep = (kv_cache, sc_pages)
-        future = exchange_head_pages_start(
+        return exchange_head_pages_start(
             pltpu.with_memory_space_constraint(kv_cache, pltpu.HBM),
             round_pages(plan),
             plan[3].reshape(1),
@@ -1566,39 +1854,91 @@ def _head_parallel_attend(
             head_width=head_width,
             direct=exchange_direct(replicas),
             interpret=interpret,
+            sel=sel,
             **sc_kw,
         ) + keep
-        # The overlapped work starts after the copies.
-        if indexer is not None:
-            future, q, args = jax.lax.optimization_barrier((future, q, indexer[1]))
-            candidates = indexer[0](*args)
+
+    def own(candidates):
+        return _own_selection(
+            candidates,
+            dcp=dcp,
+            replicas=replicas,
+            topk=topk,
+            axis=axis,
+            interpret=interpret,
+        )
+
+    def first_round_full(q, candidates):
+        """The first round, its copies started ahead of the indexer /
+        `between` (async) or exchanged in the round (sync)."""
+        future, extra = None, None
+        if use_async:
+            future = start()
+            # The overlapped work starts after the copies.
+            if indexer is not None:
+                future, q, args = jax.lax.optimization_barrier((future, q, indexer[1]))
+                candidates = indexer[0](*args)
+            else:
+                future, q, candidates = jax.lax.optimization_barrier(
+                    (future, q, candidates)
+                )
+            if between is not None:
+                extra = between(q, candidates)
         else:
-            future, q, candidates = jax.lax.optimization_barrier(
-                (future, q, candidates)
-            )
-        if between is not None:
-            extra = between(q, candidates)
-    else:
+            if indexer is not None:
+                candidates = indexer[0](*indexer[1])
+            if between is not None:
+                extra = between(q, candidates)
+        selected = own(candidates)
+        acc = attend_round(
+            plan,
+            None,
+            merge=False,
+            selected=selected,
+            future=future,
+            deps=() if future is None or extra is None else (extra,),
+        )
+        return acc, extra, selected
+
+    def first_round_selected(q, candidates):
+        """K28: indexer and selection merge first, then the copies of the
+        selected slots only, started ahead of `between` and retired after
+        it."""
         if indexer is not None:
             candidates = indexer[0](*indexer[1])
-        if between is not None:
-            extra = between(q, candidates)
-    selected = _own_selection(
-        candidates,
-        dcp=dcp,
-        replicas=replicas,
-        topk=topk,
-        axis=axis,
-        interpret=interpret,
-    )
-    acc = attend_round(
-        plan,
-        None,
-        merge=False,
-        selected=selected,
-        future=future,
-        deps=() if future is None or extra is None else (extra,),
-    )
+        selected = own(candidates)
+        keys, local = round_keys(plan, selected)
+        sel = round_selection(plan, keys, local)
+        future = start(sel)
+        future, q, candidates, selected = jax.lax.optimization_barrier(
+            (future, q, candidates, selected)
+        )
+        extra = None if between is None else between(q, candidates)
+        acc = attend_round(
+            plan,
+            None,
+            merge=False,
+            selected=selected,
+            future=future,
+            deps=() if extra is None else (extra,),
+            sel=sel,
+        )
+        return acc, extra, selected
+
+    if not (use_async and sel_mode) or exchange_direct(replicas):
+        acc, extra, selected = first_round_full(q, candidates)
+    elif sel_mode == "1":
+        acc, extra, selected = first_round_selected(q, candidates)
+    else:
+        # Long rounds only: shorter ones select almost every live page and
+        # keep the exchange's overlap with the indexer.
+        min_live = int(sel_mode[4:])
+        acc, extra, selected = jax.lax.cond(
+            plan[3] >= min_live,
+            lambda ops: first_round_selected(*ops),
+            lambda ops: first_round_full(*ops),
+            (q, candidates),
+        )
     acc = more_rounds_from(plan[4], acc, selected)
     return acc if between is None else (acc, extra)
 

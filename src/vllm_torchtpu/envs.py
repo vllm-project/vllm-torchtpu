@@ -379,6 +379,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_DCP_EXCHANGE_DIRECT: bool = False
     TPU_MINIMAX_M3_DCP_EXCHANGE_ASYNC: bool = False
     TPU_MINIMAX_M3_HP_EXCHANGE_OVERLAP_INDEXER: bool = False
+    TPU_MINIMAX_M3_HP_EXCHANGE_SELECTED: str = ""
     TPU_MINIMAX_M3_DCP_EXCHANGE_SCALES: bool = False
     TPU_MINIMAX_M3_MSA_PAGE_CACHE_SORT: str = ""
     TPU_MINIMAX_M3_MSA_PAGE_CACHE_WIDTHS: str = ""
@@ -2637,6 +2638,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # candidates and output bits.
     "TPU_MINIMAX_M3_HP_EXCHANGE_OVERLAP_INDEXER": env_bool(
         "TPU_MINIMAX_M3_HP_EXCHANGE_OVERLAP_INDEXER", default=False
+    ),
+    # SELECTED (K28): the head-parallel page exchange copies only the pages
+    # the step's rows read (the merged selection's pages, each row's own
+    # page and slot 0, per KV head; a bitmap all-gathered in the DCP group),
+    # not every live page. "1": on; the async start then runs after the
+    # indexer and the selection merge (it overlaps the decode rows only).
+    # "min=<N>": only rounds of >= N live logical blocks (others keep the
+    # full exchange and its overlap with the indexer; a lax.cond). Same
+    # output bits. Empty (default): unchanged program.
+    "TPU_MINIMAX_M3_HP_EXCHANGE_SELECTED": env_str(
+        "TPU_MINIMAX_M3_HP_EXCHANGE_SELECTED", ""
     ),
     # SCALES=1: the (synchronous) page exchange also copies each live page's
     # K/V scale rows of the destination's KV head by remote DMA, in place of
