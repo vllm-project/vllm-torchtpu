@@ -234,19 +234,22 @@ def _check_r8_modes_in_process() -> None:
         (2, False, 1, 1024),
         (3, False, 1, 1024),
     ]
+    # Algebraic sum equivalence & DMA race/deadlock freedom across all inputs
+    # are proved symbolically in `formal/test_formal_collectives.py`;
+    # one heavy-tailed seed per mode suffices here to exercise Pallas interpret
+    # lowering and the concrete BF16 rounding error bound.
     for hier, rsag, war, H in modes:
-        for seed in (0, 17, 42):
-            x0_f64, x1_f64, out_f64, _, cp, _ = _execute_2layer_2slot_ring(
-                8, hier=hier, rsag=rsag, war=war, H=H, seed=seed, heavy_tail=True
+        x0_f64, x1_f64, out_f64, _, cp, _ = _execute_2layer_2slot_ring(
+            8, hier=hier, rsag=rsag, war=war, H=H, seed=42, heavy_tail=True
+        )
+        host_sum_f64 = 2.0 * (np.sum(x0_f64, axis=0) + np.sum(x1_f64, axis=0))
+        bound = _bf16_2layer_2slot_bound(x0_f64, x1_f64, _stage_round_count(cp))
+        for r in range(8):
+            max_abs = float(np.max(np.abs(out_f64[r] - host_sum_f64)))
+            assert max_abs <= bound, (
+                f"hier={hier} rsag={rsag} war={war} rank={r}: "
+                f"max_abs={max_abs:.4e} > bound={bound:.4e}"
             )
-            host_sum_f64 = 2.0 * (np.sum(x0_f64, axis=0) + np.sum(x1_f64, axis=0))
-            bound = _bf16_2layer_2slot_bound(x0_f64, x1_f64, _stage_round_count(cp))
-            for r in range(8):
-                max_abs = float(np.max(np.abs(out_f64[r] - host_sum_f64)))
-                assert max_abs <= bound, (
-                    f"seed={seed} hier={hier} rsag={rsag} war={war} rank={r}: "
-                    f"max_abs={max_abs:.4e} > bound={bound:.4e}"
-                )
     for b_odd in (1, 3, 5):
         for hier, rsag, war, H in (
             (0, True, 1, 1024),

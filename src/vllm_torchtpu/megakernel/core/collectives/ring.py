@@ -256,10 +256,24 @@ class AllReduceRing:
         for d in descs:
             d.wait_send()
 
-    def drain_sends(self):
-        """Wait for the last layer's all-reduce sends before kernel exit."""
-        if self.comm:
-            for slot in sorted(self._used_slots):
+    def drain_sends(self, *, n_calls: Any = None):
+        """Wait for the last layer's all-reduce sends before kernel exit.
+
+        When `allreduce` is traced with a dynamic `slot`, both double-buffer
+        slots `(0, 1)` are marked used at trace time. Pass `n_calls` (the
+        runtime count of `allreduce` invocations alternating `slot = i % 2`) so
+        unused slots (`slot >= n_calls`) are skipped instead of deadlocking.
+        """
+        if not self.comm:
+            return
+        for slot in sorted(self._used_slots):
+
+            def _wait(slot: int = slot) -> None:
                 for rnd_i in self.cp.AR_ROUNDS:
                     for d in self.ar_copies(slot, rnd_i):
                         d.wait_send()
+
+            if n_calls is None:
+                _wait()
+            else:
+                pl.when(slot < n_calls)(_wait)
