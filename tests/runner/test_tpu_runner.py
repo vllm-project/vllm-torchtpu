@@ -2868,6 +2868,7 @@ def _dummy_run_stand_in(monkeypatch, forward_model):
     )
     for name in (
         "_build_attention_metadata",
+        "_stage_block_tables",
         "_record_input_staging_fence",
         "_wait_input_staging_fence",
         "_pp_take_topk_indices",

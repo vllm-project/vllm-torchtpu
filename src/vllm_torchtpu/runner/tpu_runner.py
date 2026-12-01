@@ -1969,7 +1969,9 @@ class TPUModelRunner(GPUModelRunner):
         if ctx.staged_block_tables is None:
             # One batched H2D for every group's block table (zero-filled for
             # dummy runs); see `stage_block_table_uploads`.
-            stage_block_table_uploads(self, ctx, effective_num_reqs_padded)
+            stage_block_table_uploads(
+                self, ctx, effective_num_reqs_padded, stage=self._stage_block_tables
+            )
 
         common = SimpleNamespace(num_reqs=effective_num_reqs_padded)
         per_layer_attn_metadata: dict[str, AttentionMetadata] = {}
@@ -2024,6 +2026,7 @@ class TPUModelRunner(GPUModelRunner):
                     ).kv_cache_group_id
                     for group, _ in selected_groups
                 },
+                stage=self._stage_block_tables,
             )
         common = SimpleNamespace(num_reqs=num_reqs_padded)
         metadata: dict[str, AttentionMetadata] = {}
@@ -2815,6 +2818,14 @@ class TPUModelRunner(GPUModelRunner):
             )
         else:
             return np.array([], dtype=np.int32), np.array([], dtype=np.int32)
+
+    def _stage_block_tables(
+        self, walk: tuple[int, ...], host: torch.Tensor
+    ) -> torch.Tensor:
+        """Upload a metadata walk's packed block tables
+        (`stage_block_table_uploads`). A model runner subclass may override
+        it, e.g. to reuse the previous upload of identical bytes."""
+        return stage_h2d_upload(self, host)
 
     def _chunk_input_ids(
         self,
