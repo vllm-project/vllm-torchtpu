@@ -66,21 +66,14 @@ def test_kernel_2d_z_matches_the_two_step_path():
     _assert_matches_reference(o, z.reshape(128, -1), w, tile=64)
 
 
-# 36, 44 and 52 have no multiple-of-8 divisor and run as one block.
+# 12, 20, 36, 44 and 52 are not multiples of 8: they are padded to the next
+# multiple of 8 (row_tile) and the padding is dropped from the outputs.
 @pytest.mark.cpu_test
 @pytest.mark.parametrize("tokens", [4, 12, 20, 36, 40, 44, 48, 52, 80])
 def test_row_counts_the_tile_does_not_divide(tokens):
     o, z, w = _inputs(tokens=tokens, heads=2)
     _assert_matches_reference(o, z, w, tile=32)
     _assert_matches_reference(o, z.reshape(tokens, -1), w, tile=32)
-
-
-@pytest.mark.cpu_test
-@pytest.mark.parametrize(
-    "rows, cap, tile", [(64, 32, 32), (48, 32, 24), (12, 32, 12), (36, 32, 36)]
-)
-def test_legal_tile(rows, cap, tile):
-    assert kernel.legal_tile(rows, cap) == tile
 
 
 @pytest.mark.cpu_test

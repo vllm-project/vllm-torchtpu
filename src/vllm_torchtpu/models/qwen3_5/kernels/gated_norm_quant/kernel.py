@@ -29,6 +29,11 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.quantized_matmul.util import quantize_block, quantize_tensor
+from vllm_torchtpu.models.qwen3_5.kernels.row_tiles import (
+    pad_rows,
+    row_tile,
+    trim_rows,
+)
 
 FP8 = jnp.float8_e4m3fn
 VREG_F32_LANES = 8 * 128  # 1024 fp32 lanes per TPU VREG (4 KiB)
@@ -36,7 +41,7 @@ TARGET_VREG_BUDGET = 64  # Hardware VREG count per TPU core (256 KiB)
 # VMEM the double-buffered blocks of one grid step may take. The kernel runs
 # under the 32 MiB scoped default (it sets no vmem_limit_bytes); the budget
 # holds the unsharded GDN width (64 heads x 128 = 8192 columns, TP1 under
-# pipeline parallelism) to 200 rows (128 once legal_tile divides a step)
+# pipeline parallelism) to 200 rows (128 once row_tile divides a step)
 # and leaves widths of 3276 columns or less at the 512-row cap.
 TILE_VMEM_BUDGET_BYTES = 16 << 20
 # Bytes per element of a block across its buffers: two bf16 inputs and one
@@ -88,18 +93,6 @@ def _kernel_2dz(
         s_ref[sl, :] = scale
 
 
-def legal_tile(rows: int, cap: int) -> int:
-    """The largest multiple of 8 up to ``cap`` dividing ``rows``, else ``rows``.
-
-    A block equal to the full dimension is always legal, which covers row
-    counts such as 36 or 44 that have no multiple-of-8 divisor.
-    """
-    for t in range(min(cap, rows), 7, -1):
-        if rows % t == 0 and t % 8 == 0:
-            return t
-    return rows
-
-
 def default_vreg_step(cols: int) -> int:
     """Select an inner VREG sub-tile row step keeping live fp32 arrays in 64 VREGs."""
     vregs_per_row = max(1, (cols + VREG_F32_LANES - 1) // VREG_F32_LANES)
@@ -145,55 +138,61 @@ def gated_norm_quant(
     cols = heads * dim
     assert w.shape == (dim,), (o.shape, z.shape, w.shape)
     cap = default_tile_cap(tokens, cols) if tile is None else tile
-    bm = legal_tile(tokens, cap)
-    step_m = legal_tile(bm, default_vreg_step(cols))
+    bm, rows = row_tile(tokens, cap)
+    step_m, _ = row_tile(bm, default_vreg_step(cols))
 
     if z.ndim == 2:
         assert z.shape == (tokens, cols), (o.shape, z.shape, w.shape)
-        if (
-            (bm % 32 == 0 or (bm == tokens and bm % 8 == 0))
+        if not (
+            (bm % 32 == 0 or (bm == rows and bm % 8 == 0))
             and (step_m % 32 == 0 or step_m == bm)
             and dim % 128 == 0
         ):
-            return pl.pallas_call(
-                functools.partial(_kernel_2dz, step_m=step_m, eps=float(eps)),
-                grid=(tokens // bm,),
-                in_specs=[
-                    pl.BlockSpec((bm, heads, dim), lambda i: (i, 0, 0)),
-                    pl.BlockSpec((bm, cols), lambda i: (i, 0)),
-                    pl.BlockSpec((dim,), lambda i: (0,)),
-                ],
-                out_specs=[
-                    pl.BlockSpec((bm, cols), lambda i: (i, 0)),
-                    pl.BlockSpec((bm, 1), lambda i: (i, 0)),
-                ],
-                out_shape=[
-                    jax.ShapeDtypeStruct((tokens, cols), FP8),
-                    jax.ShapeDtypeStruct((tokens, 1), jnp.float32),
-                ],
-                scratch_shapes=[pltpu.VMEM((step_m, heads, dim), jnp.float32)],
-                compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
-                interpret=interpret,
-            )(o, z, w)
-        q_3d, s = gated_norm_quant(
-            o, z.reshape(tokens, heads, dim), w, eps, tile=tile, interpret=interpret
-        )
-        return q_3d.reshape(tokens, cols), s
+            q_3d, s = gated_norm_quant(
+                o, z.reshape(tokens, heads, dim), w, eps, tile=tile, interpret=interpret
+            )
+            return q_3d.reshape(tokens, cols), s
+        o, z = pad_rows(rows, o, z)
+        q, s = pl.pallas_call(
+            functools.partial(_kernel_2dz, step_m=step_m, eps=float(eps)),
+            grid=(rows // bm,),
+            in_specs=[
+                pl.BlockSpec((bm, heads, dim), lambda i: (i, 0, 0)),
+                pl.BlockSpec((bm, cols), lambda i: (i, 0)),
+                pl.BlockSpec((dim,), lambda i: (0,)),
+            ],
+            out_specs=[
+                pl.BlockSpec((bm, cols), lambda i: (i, 0)),
+                pl.BlockSpec((bm, 1), lambda i: (i, 0)),
+            ],
+            out_shape=[
+                jax.ShapeDtypeStruct((rows, cols), FP8),
+                jax.ShapeDtypeStruct((rows, 1), jnp.float32),
+            ],
+            scratch_shapes=[pltpu.VMEM((step_m, heads, dim), jnp.float32)],
+            compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
+            interpret=interpret,
+        )(o, z, w)
+        q, s = trim_rows(tokens, q, s)
+        return q, s
 
     assert z.shape == o.shape, (o.shape, z.shape, w.shape)
+    o, z = pad_rows(rows, o, z)
     spec = pl.BlockSpec((bm, heads, dim), lambda i: (i, 0, 0))
-    return pl.pallas_call(
+    q, s = pl.pallas_call(
         functools.partial(_kernel, step_m=step_m, eps=float(eps)),
-        grid=(tokens // bm,),
+        grid=(rows // bm,),
         in_specs=[spec, spec, pl.BlockSpec((dim,), lambda i: (0,))],
         out_specs=[spec, pl.BlockSpec((bm, 1), lambda i: (i, 0))],
         out_shape=[
-            jax.ShapeDtypeStruct((tokens, heads, dim), FP8),
-            jax.ShapeDtypeStruct((tokens, 1), jnp.float32),
+            jax.ShapeDtypeStruct((rows, heads, dim), FP8),
+            jax.ShapeDtypeStruct((rows, 1), jnp.float32),
         ],
         compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
         interpret=interpret,
     )(o, z, w)
+    q, s = trim_rows(tokens, q, s)
+    return q, s
 
 
 def reference(
