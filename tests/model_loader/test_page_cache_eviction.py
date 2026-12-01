@@ -638,9 +638,15 @@ def test_upstream_whole_file_prefetch_is_replaceable():
     params = inspect.signature(upstream).parameters
     assert list(params) == ["sorted_files", "num_prefetch_threads", "block_size"]
     ours = inspect.signature(mlp._prefetch_all_checkpoints_stoppable).parameters
-    assert [(p.name, p.default) for p in ours.values()] == [
-        (p.name, p.default) for p in params.values()
-    ]
+    assert list(ours) == list(params)
+    # Our defaults resolve at call time (an import cycle otherwise): unset
+    # arguments must take upstream's defaults.
+    assert ours["num_prefetch_threads"].default is None
+    assert ours["block_size"].default is None
+    assert mlp._stoppable_prefetch_defaults() == (
+        params["num_prefetch_threads"].default,
+        params["block_size"].default,
+    )
     iterator = inspect.unwrap(weight_utils.safetensors_weights_iterator)
     assert "_prefetch_all_checkpoints" in iterator.__code__.co_names
 

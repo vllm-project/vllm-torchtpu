@@ -63,10 +63,6 @@ from concurrent.futures import ThreadPoolExecutor
 
 import torch
 from torch.distributed.constants import default_pg_timeout
-from vllm.config.load import (
-    DEFAULT_SAFETENSORS_PREFETCH_BLOCK_SIZE,
-    DEFAULT_SAFETENSORS_PREFETCH_NUM_THREADS,
-)
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.distributed.tpu_mp_multihost import local_tpu_worker_count
@@ -910,10 +906,28 @@ def _start_ep_range_prefetch(
     )
 
 
+def _stoppable_prefetch_defaults() -> tuple[int, int]:
+    """Upstream's prefetch defaults (num_threads, block_size).
+
+    Imported at call time: ``vllm.config.load`` resolves vLLM's platform, and
+    the TPU platform module imports this module, so a module-level import
+    here would close an import cycle.
+    """
+    from vllm.config.load import (
+        DEFAULT_SAFETENSORS_PREFETCH_BLOCK_SIZE,
+        DEFAULT_SAFETENSORS_PREFETCH_NUM_THREADS,
+    )
+
+    return (
+        DEFAULT_SAFETENSORS_PREFETCH_NUM_THREADS,
+        DEFAULT_SAFETENSORS_PREFETCH_BLOCK_SIZE,
+    )
+
+
 def _prefetch_all_checkpoints_stoppable(
     sorted_files: list[str],
-    num_prefetch_threads: int = DEFAULT_SAFETENSORS_PREFETCH_NUM_THREADS,
-    block_size: int = DEFAULT_SAFETENSORS_PREFETCH_BLOCK_SIZE,
+    num_prefetch_threads: int | None = None,
+    block_size: int | None = None,
 ) -> None:
     """Stoppable stand-in for upstream's ``_prefetch_all_checkpoints``.
 
@@ -928,7 +942,14 @@ def _prefetch_all_checkpoints_stoppable(
     are copied from vLLM v0.33.0 ``weight_utils._prefetch_all_checkpoints``,
     whose thread has no handle
     (``threading.Thread(target=_run_prefetch, daemon=True).start()``).
+    Unset arguments take upstream's defaults (``_stoppable_prefetch_defaults``).
     """
+    if num_prefetch_threads is None or block_size is None:
+        default_threads, default_block = _stoppable_prefetch_defaults()
+        if num_prefetch_threads is None:
+            num_prefetch_threads = default_threads
+        if block_size is None:
+            block_size = default_block
     if num_prefetch_threads < 1:
         raise ValueError("safetensors prefetch num threads must be >= 1")
     if block_size < 1:
