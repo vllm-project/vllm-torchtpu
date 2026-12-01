@@ -212,6 +212,7 @@ if TYPE_CHECKING:
     TPU_STREAMIDX_DECODE_PACK: bool = True
     TPU_STREAMIDX_DECODE_RING: bool = False
     TPU_STREAMIDX_SHARED_META: bool = True
+    TPU_GLM52_PREFILL_WINDOW: bool = True
     TPU_SC_TOPK_DCP_MERGE_FLAT: bool = True
     TPU_SC_TOPK_COOP_V2: bool = True
     TPU_SC_TOPK_COOP_MERGE: bool = True
@@ -1882,6 +1883,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # depth, 1 decoder: 21 layers x (3 schedule conds + 1 operand fusion)
     # = 190 us per step. Same operands, same result.
     "TPU_STREAMIDX_SHARED_META": env_bool("TPU_STREAMIDX_SHARED_META", default=True),
+    # GLM-5.2 prefill: score only the first 64 1024-token pages when every live
+    # sequence fits in them (exact; see select_with_glm52_prefill_window).
+    "TPU_GLM52_PREFILL_WINDOW": env_bool("TPU_GLM52_PREFILL_WINDOW", default=True),
     # KV pages per block of the StreamIndex top-k MIXED (multi-token) pass for
     # every bucket that does not take the small-bucket sizes (with
     # TPU_STREAMIDX_SMALL_BUCKET_BQ set, buckets above

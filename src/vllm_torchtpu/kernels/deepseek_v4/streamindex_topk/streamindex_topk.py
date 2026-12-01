@@ -17,6 +17,7 @@ import dataclasses
 import functools
 import logging
 import math
+from collections.abc import Callable
 from typing import Any
 
 import jax
@@ -1447,6 +1448,35 @@ def _effective_row_lengths(
     visible = cp_local_length(visible, cp_rank, cp_size, interleave_c)
     valid = token_ids < cu_q_lens[num_seqs]
     return jnp.where(valid, jnp.minimum(visible, num_positions), 0)
+
+
+def select_with_glm52_prefill_window[T](
+    select: Callable[[jax.Array], T],
+    page_indices: jax.Array,
+    seq_lens: jax.Array,
+    distribution: jax.Array,
+) -> T:
+    """Bound the score width for GLM prefill with 1,024-token KV pages.
+
+    When the step has a prefill/mixed sequence and every live sequence fits in
+    the first 64 pages, score only those pages: the rest of each row's page
+    table is never visible, so the top-k is unchanged. Ported from
+    develop/glm52-serving (13b18e8d95).
+    """
+    window_pages = 64
+    window_tokens = window_pages * 1024
+    table = page_indices.reshape(seq_lens.size, -1)
+    if table.shape[1] <= window_pages:
+        return select(page_indices)
+    # Only the first distribution[2] slots are live. Slice each request's
+    # logical page table separately, preserving its physical page IDs.
+    active = jnp.arange(seq_lens.size) < distribution[2]
+    fits = jnp.all(~active | (seq_lens <= window_tokens))
+    return lax.cond(
+        (distribution[0] < distribution[2]) & fits,
+        lambda: select(table[:, :window_pages].reshape(-1)),
+        lambda: select(page_indices),
+    )
 
 
 @functools.partial(

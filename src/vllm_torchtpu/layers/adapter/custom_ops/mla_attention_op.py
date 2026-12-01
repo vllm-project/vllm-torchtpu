@@ -72,6 +72,9 @@ from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import (
 from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk.config import (
     register_indexer_layer,
 )
+from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk.streamindex_topk import (
+    select_with_glm52_prefill_window,
+)
 from vllm_torchtpu.kernels.experimental.pcp_streaming_rpa.vllm_adapter import (
     pcp_streaming_jax_op,
 )
@@ -671,11 +674,16 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
         self._shared_meta = _streamidx_shared_meta_for(self.k_cache.prefix)
         # Build eagerly: pallas.jax_op runs inspect.signature(), which Dynamo
         # cannot trace if the op is first built inside a compiled forward.
-        self.topk_op = self._build_streamidx_op()
-
-        parallel_config = getattr(
-            get_current_vllm_config_or_none(), "parallel_config", None
+        vllm_config = get_current_vllm_config_or_none()
+        hf_config = getattr(
+            getattr(vllm_config, "model_config", None), "hf_config", None
         )
+        self.topk_op = self._build_streamidx_op(
+            glm52_prefill=getattr(hf_config, "model_type", None) == "glm_moe_dsa"
+            and envs.TPU_GLM52_PREFILL_WINDOW
+        )
+
+        parallel_config = getattr(vllm_config, "parallel_config", None)
         pcp_size = getattr(parallel_config, "prefill_context_parallel_size", 1)
         pcp_size = pcp_size if isinstance(pcp_size, int) else 1
         dcp_size = getattr(parallel_config, "decode_context_parallel_size", 1)
@@ -714,7 +722,7 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                     qb_overlap=True,
                 )
 
-    def _build_streamidx_op(self):
+    def _build_streamidx_op(self, *, glm52_prefill: bool = False):
         topk = self.topk_tokens
         # None means unchunked. The kernel falls back to a single unpipelined
         # pass when `max_num_tokens` is not a multiple of the chunk.
@@ -792,14 +800,14 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
             kv_pages_per_block, queries_per_block = _streamidx_block_sizes(
                 q.shape[0], *small_bucket, mixed_bkvp, decode_pack
             )
-            topk_indices = streamindex_topk(
+            select = functools.partial(
+                streamindex_topk,
                 q,
                 weights,
                 cache_kv,
                 seq_lens,
-                page_indices,
-                cu_q_lens,
-                distribution,
+                cu_q_lens=cu_q_lens,
+                distribution=distribution,
                 k=topk,
                 compression_ratio=1,
                 num_kv_pages_per_block=kv_pages_per_block,
@@ -813,6 +821,18 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 decode_ring=decode_ring,
                 shared_meta=shared_meta,
             )
+            if (
+                glm52_prefill
+                and topk == 2048
+                and q.shape[0] in (256, 512, 1024)
+                and kv_layout == KVLayout.SEQ_ALONG_LANE
+                and cache_kv.shape[-1] == 1024
+            ):
+                topk_indices = select_with_glm52_prefill_window(
+                    select, page_indices, seq_lens, distribution
+                )
+            else:
+                topk_indices = select(page_indices)
             return cache_kv, topk_indices
 
         def _fake(q_bytes, weights, cache_kv, *args, **kwargs):
@@ -842,6 +862,7 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 decode_ring,
                 shared_meta,
                 kv_cache_mode,
+                glm52_prefill,
             ),
             build_op,
         )
