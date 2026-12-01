@@ -18,6 +18,7 @@
 #   Owned by models/qwen4_exp from this copy on.
 import abc
 import dataclasses
+import functools
 from typing import Any, cast
 
 import jax
@@ -348,7 +349,40 @@ class KVBufferedRefHeadAlongSublane(_BypassRef):
         page_size = self.cfgs.serve.page_size
         last_index = self.cfgs.serve.num_page_indices - 1
         for b in range(self.cfgs.batch_size):
-            if not self.cfgs.serve.lean_kv_fetch:
+            if self.cfgs.serve.compact_kv_schedule:
+                # Compact schedule: the lane-tile's first page-table index and
+                # token count; pages are full except the last nonempty one.
+                # Decided before lean_kv_fetch: the per-page fetch below would
+                # read entries past the one this schedule holds per lane-tile.
+                p0 = schedule_ref.dma_kv_cache[block_idx, b, 0, 0]
+                tokens = schedule_ref.dma_kv_cache[block_idx, b, 0, 2]
+                tokens = jnp.where(is_no_op, 0, tokens)
+
+                def compact_pages(lo, hi, b=b, p0=p0, tokens=tokens):
+                    for i in range(lo, hi):
+                        sz = jnp.clip(tokens - i * page_size, 0, page_size)
+                        p_idx = jnp.minimum(p0 + i, last_index) if i else p0
+                        src_off = page_indices_ref[p_idx] * page_size
+                        pltpu.make_async_copy(
+                            kv_cache_hbm_flat.at[pl.ds(src_off, sz)],
+                            vmem_dst.at[b, pl.ds(i * page_size, sz)],
+                            sem,
+                        ).start()
+
+                group = self.cfgs.serve.kv_skip_group
+                pages = self.cfgs.bkv_p_cache
+                if not group:
+                    compact_pages(0, pages)
+                else:
+                    # A group past the tile's last token would only issue
+                    # zero-size DMAs; the wait counts bytes, so skipping them
+                    # changes nothing it waits for.
+                    for lo in range(0, pages, group):
+                        hi = min(lo + group, pages)
+                        pl.when(tokens > lo * page_size)(
+                            functools.partial(compact_pages, lo, hi)
+                        )
+            elif not self.cfgs.serve.lean_kv_fetch:
                 for i in range(self.cfgs.bkv_p_cache):
                     p_idx, dst_off, sz = schedule_ref.get_dma_kv_cache(block_idx, b, i)
                     sz = jnp.where(is_no_op, 0, sz)
@@ -356,21 +390,6 @@ class KVBufferedRefHeadAlongSublane(_BypassRef):
                     pltpu.make_async_copy(
                         kv_cache_hbm_flat.at[pl.ds(src_off, sz)],
                         vmem_dst.at[b, pl.ds(dst_off, sz)],
-                        sem,
-                    ).start()
-            elif self.cfgs.serve.compact_kv_schedule:
-                # Compact schedule: the lane-tile's first page-table index and
-                # token count; pages are full except the last nonempty one.
-                p0 = schedule_ref.dma_kv_cache[block_idx, b, 0, 0]
-                tokens = schedule_ref.dma_kv_cache[block_idx, b, 0, 2]
-                tokens = jnp.where(is_no_op, 0, tokens)
-                for i in range(self.cfgs.bkv_p_cache):
-                    sz = jnp.clip(tokens - i * page_size, 0, page_size)
-                    p_idx = jnp.minimum(p0 + i, last_index) if i else p0
-                    src_off = page_indices_ref[p_idx] * page_size
-                    pltpu.make_async_copy(
-                        kv_cache_hbm_flat.at[pl.ds(src_off, sz)],
-                        vmem_dst.at[b, pl.ds(i * page_size, sz)],
                         sem,
                     ).start()
             else:
