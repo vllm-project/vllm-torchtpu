@@ -1,0 +1,2009 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""1-phase deferred-replay GDN speculative verification Pallas kernel (K=3, w=4).
+
+Eliminates intermediate S_0..S_2 SSM + Conv state HBM checkpoint writes by
+ping-ponging 2 state slots (ckpt[0]=B0, ckpt[3]=B3) and storing raw pre-conv
+K=3 replay tokens (~36 KiB) inside the unused ckpt[1]=B1 SSM region:
+  - Bucket A (acc_1R1W):  0 replay steps; read 1 state, write S_3/C_3 + replay.
+  - Bucket B (rej_1R2W):  0..3 replay steps; read 1 state (+ B1 replay if rlen>0),
+                          commit S_prev/C_prev + write S_3/C_3 + replay.
+  - Bucket C (mat_1R4W):  fallback materialization (~0.66% of steps) dispatched via
+                          jax.lax.cond outside the hot acc+rej kernel so steady
+                          speculative decode pays zero Bucket C overhead.
+All Buckets A+B execute inside a single pl.pallas_call via @pl.when-guarded
+sequential pltpu.emit_pipeline scopes with per-sequence VREG state streaming,
+zero jax.lax.cond inside tile bodies, and full double-buffered DMAs.
+"""
+
+import dataclasses
+import functools
+from typing import Any, cast
+
+import jax
+import jax.numpy as jnp
+from jax.experimental import pallas as pl
+from jax.experimental.pallas import tpu as pltpu
+
+from vllm_torchtpu.kernels.gdn.v3 import (
+    compute_conv1d,
+    compute_gdn,
+    config,
+    memory_ref,
+    vmem_ldst,
+)
+
+
+def _get_replay_layout(
+    dim: int,
+    n_v: int,
+    num_spec_tokens: int,
+    num_lanes: int,
+    num_sublanes: int,
+) -> tuple[int, int, int, int, int]:
+    """Compute (8, num_lanes)-aligned uint32 replay layout geometry."""
+    assert dim % num_lanes == 0, f"dim ({dim}) must be a multiple of {num_lanes}"
+    aligned_nv = pl.cdiv(n_v, num_lanes) * num_lanes
+    rows_per_tok = dim // num_lanes
+    qkv_rows_128 = num_spec_tokens * rows_per_tok
+    qkv_u32_groups = pl.cdiv(qkv_rows_128, 2 * num_sublanes)
+    ba_f32_rows = 2 * num_spec_tokens * (aligned_nv // num_lanes)
+    ba_u32_groups = pl.cdiv(ba_f32_rows, num_sublanes)
+    total_u32_groups = qkv_u32_groups + ba_u32_groups
+    return (
+        qkv_rows_128,
+        qkv_u32_groups,
+        ba_u32_groups,
+        total_u32_groups,
+        total_u32_groups * num_sublanes,
+    )
+
+
+@dataclasses.dataclass(frozen=True)
+class DeferredReplayConfig:
+    mode: str  # "wy" or "rec"
+    batch_size: int
+    dim_size: int
+    kernel_size: int
+    window_size: int
+    num_spec_tokens: int
+    num_kq_heads: int
+    num_v_heads: int
+    kq_head_dim: int
+    v_head_dim: int
+    acc_tile_size: int
+    rej_tile_size: int
+    mat_tile_size: int
+    qkv_rows_128: int
+    qkv_u32_groups: int
+    ba_u32_groups: int
+    replay_u32_groups: int
+    replay_granules: int
+    is_shared: bool
+    recurrent_hbm_offset: int
+    conv_hbm_offset: int
+    num_lanes: int
+    num_sublanes: int
+    act_out_dtype: jnp.dtype
+    compute_precision: jax.lax.Precision
+
+    @property
+    def prev_kernel_size(self) -> int:
+        return self.kernel_size - 1
+
+    @property
+    def aligned_num_v_heads(self) -> int:
+        return pl.cdiv(self.num_v_heads, self.num_lanes) * self.num_lanes
+
+    @property
+    def v_per_kq_head(self) -> int:
+        return self.num_v_heads // self.num_kq_heads
+
+    @property
+    def wy_dot_dtype(self) -> jnp.dtype:
+        if self.compute_precision == jax.lax.Precision.HIGHEST:
+            return jnp.float32
+        return jnp.bfloat16
+
+    def to_gdn_config(
+        self, seq_tile_size: int, window_size: int | None = None
+    ) -> config.GDNConfig:
+        ws = self.window_size if window_size is None else window_size
+        return config.GDNConfig(
+            mode=config.GDNMode.BATCHED,
+            dtypes=config.Dtypes(
+                act_in=jnp.float32,
+                act_out=self.act_out_dtype,
+                compute=jnp.float32,
+                recurrent_state=jnp.float32,
+                conv_state=jnp.float32,
+            ),
+            batch_size=self.batch_size,
+            dim_size=self.dim_size,
+            kernel_size=self.kernel_size,
+            tile_size=seq_tile_size,
+            num_kq_heads=self.num_kq_heads,
+            num_v_heads=self.num_v_heads,
+            kq_head_dim=self.kq_head_dim,
+            v_head_dim=self.v_head_dim,
+            window_size=ws,
+            is_shared=self.is_shared,
+        )
+
+
+@jax.tree_util.register_dataclass
+@dataclasses.dataclass(frozen=True)
+class BucketTables:
+    """Compacted SMEM tables for one partition bucket."""
+
+    num_tiles: Any
+    p_id_to_r_base: memory_ref.SmemWrapper
+    p_id_to_r_size: memory_ref.SmemWrapper
+    p_id_to_valid: memory_ref.SmemWrapper
+    p_id_to_has_init: memory_ref.SmemWrapper
+    p_id_to_rlen: memory_ref.SmemWrapper
+    p_id_to_in_slot: memory_ref.SmemWrapper
+    p_id_to_commit_slot: memory_ref.SmemWrapper
+    p_id_to_end_slot: memory_ref.SmemWrapper
+    p_id_to_replay_slot: memory_ref.SmemWrapper
+    p_id_to_ckpt_slots: Any = None
+
+
+def _build_bucket_tables(
+    mask: jax.Array,
+    num_seqs: int,
+    tile_size: int,
+    r_base_all: jax.Array,
+    r_size_all: jax.Array,
+    has_init_all: jax.Array,
+    rlen_all: jax.Array,
+    in_slot_all: jax.Array,
+    commit_slot_all: jax.Array,
+    end_slot_all: jax.Array,
+    replay_slot_all: jax.Array,
+    ckpt_indices_all: jax.Array | None = None,
+) -> BucketTables:
+    mask_i32 = mask.astype(jnp.int32)
+    count = jnp.sum(mask_i32)
+    pos = jnp.cumsum(mask_i32) - 1
+    dst = jnp.where(mask, pos, num_seqs)
+    buf_len = num_seqs + tile_size
+
+    def _scatter(arr: jax.Array, default: int = 0) -> jax.Array:
+        buf = jnp.full((buf_len,), default, dtype=jnp.int32)
+        buf = buf.at[dst].set(arr.astype(jnp.int32))
+        out = buf[:num_seqs]
+        pad = (-num_seqs) % tile_size
+        if pad > 0:
+            out = jnp.pad(out, (0, pad), constant_values=default)
+        return out
+
+    def _scatter_mask(arr: jax.Array) -> jax.Array:
+        buf = jnp.zeros((buf_len,), dtype=jnp.bool_)
+        buf = buf.at[dst].set(arr & mask)
+        out = buf[:num_seqs]
+        pad = (-num_seqs) % tile_size
+        if pad > 0:
+            out = jnp.pad(out, (0, pad), constant_values=False)
+        return out
+
+    valid_out = _scatter_mask(mask)
+    ckpt_out = None
+    if ckpt_indices_all is not None:
+        w = ckpt_indices_all.shape[1]
+        cbuf = jnp.zeros((buf_len, w), dtype=jnp.int32)
+        cbuf = cbuf.at[dst].set(ckpt_indices_all.astype(jnp.int32))
+        ckpt_out = cbuf[:num_seqs]
+        pad = (-num_seqs) % tile_size
+        if pad > 0:
+            ckpt_out = jnp.pad(ckpt_out, ((0, pad), (0, 0)), constant_values=0)
+
+    shape = (1, tile_size)
+    return BucketTables(
+        num_tiles=pl.cdiv(count, tile_size),
+        p_id_to_r_base=memory_ref.SmemWrapper(_scatter(r_base_all, 0), shape),
+        p_id_to_r_size=memory_ref.SmemWrapper(_scatter(r_size_all, 0), shape),
+        p_id_to_valid=memory_ref.SmemWrapper(valid_out, shape),
+        p_id_to_has_init=memory_ref.SmemWrapper(_scatter_mask(has_init_all), shape),
+        p_id_to_rlen=memory_ref.SmemWrapper(_scatter(rlen_all, 0), shape),
+        p_id_to_in_slot=memory_ref.SmemWrapper(_scatter(in_slot_all, 0), shape),
+        p_id_to_commit_slot=memory_ref.SmemWrapper(_scatter(commit_slot_all, 0), shape),
+        p_id_to_end_slot=memory_ref.SmemWrapper(_scatter(end_slot_all, 0), shape),
+        p_id_to_replay_slot=memory_ref.SmemWrapper(_scatter(replay_slot_all, 0), shape),
+        p_id_to_ckpt_slots=ckpt_out,
+    )
+
+
+def _compute_partition_tables(
+    cfg: DeferredReplayConfig,
+    seq_lens: jax.Array,
+    query_start_loc: jax.Array,
+    ckpt_indices: jax.Array,
+    read_offsets: jax.Array,
+    replay_meta: jax.Array,
+    must_materialize: jax.Array,
+    end_seq: jax.Array,
+) -> tuple[BucketTables, BucketTables, BucketTables]:
+    num_seqs = seq_lens.size
+    all_seqs = jnp.arange(num_seqs, dtype=jnp.int32)
+    end_seq_scalar = jnp.reshape(end_seq, ()).astype(jnp.int32)
+    valid = all_seqs < end_seq_scalar
+
+    r_base = query_start_loc[:-1].astype(jnp.int32)
+    r_size = (query_start_loc[1:] - query_start_loc[:-1]).astype(jnp.int32)
+    has_init = seq_lens.astype(jnp.int32) > r_size
+
+    b0 = ckpt_indices[:, 0].astype(jnp.int32)
+    b1 = ckpt_indices[:, 1].astype(jnp.int32)
+    b2 = ckpt_indices[:, 2].astype(jnp.int32)
+    b3 = ckpt_indices[:, 3].astype(jnp.int32)
+    distinct_ok = (
+        (b0 > 0)
+        & (b1 > 0)
+        & (b2 > 0)
+        & (b3 > 0)
+        & (b0 != b1)
+        & (b0 != b2)
+        & (b0 != b3)
+        & (b1 != b2)
+        & (b1 != b3)
+        & (b2 != b3)
+    )
+    acc = jnp.clip(read_offsets.astype(jnp.int32), 0, cfg.num_spec_tokens)
+    old_meta = replay_meta.astype(jnp.int32)
+    ckpt_acc = jnp.take_along_axis(
+        ckpt_indices.astype(jnp.int32), acc[:, None], axis=1
+    )[:, 0]
+
+    can_defer = (
+        valid
+        & (must_materialize.astype(jnp.int32) == 0)
+        & (r_size == cfg.window_size)
+        & has_init
+        & distinct_ok
+    )
+
+    is_acc = can_defer & (
+        ((old_meta == 0) & ((acc == 0) | (acc == 3))) | ((old_meta != 0) & (acc == 3))
+    )
+    is_rej = can_defer & (~is_acc)
+    is_mat = valid & (~can_defer) & (b0 > 0)
+
+    acc_read_b3 = (acc == 3) & (old_meta != 2)
+    acc_in_slot = jnp.where(acc_read_b3, b3, b0)
+    acc_end_slot = jnp.where(acc_read_b3, b0, b3)
+
+    rej_rlen = jnp.where(old_meta == 0, 0, acc + 1)
+    rej_in_slot = jnp.where(old_meta == 0, ckpt_acc, jnp.where(old_meta == 1, b0, b3))
+    rej_commit_slot = jnp.where(old_meta == 2, b3, b0)
+    rej_end_slot = jnp.where(old_meta == 2, b0, b3)
+
+    mat_rlen = jnp.where(has_init & (old_meta != 0) & (acc != 3), acc + 1, 0)
+    mat_deferred_in = jnp.where(
+        old_meta == 1,
+        jnp.where(acc == 3, b3, b0),
+        jnp.where(acc == 3, b0, b3),
+    )
+    mat_in_slot = jnp.where(old_meta == 0, ckpt_acc, mat_deferred_in)
+
+    t_acc = _build_bucket_tables(
+        is_acc,
+        num_seqs,
+        cfg.acc_tile_size,
+        r_base,
+        r_size,
+        has_init,
+        jnp.zeros_like(rej_rlen),
+        acc_in_slot,
+        acc_in_slot,
+        acc_end_slot,
+        b1,
+    )
+    t_rej = _build_bucket_tables(
+        is_rej,
+        num_seqs,
+        cfg.rej_tile_size,
+        r_base,
+        r_size,
+        has_init,
+        rej_rlen,
+        rej_in_slot,
+        rej_commit_slot,
+        rej_end_slot,
+        b1,
+    )
+    t_mat = _build_bucket_tables(
+        is_mat,
+        num_seqs,
+        cfg.mat_tile_size,
+        r_base,
+        r_size,
+        has_init,
+        mat_rlen,
+        mat_in_slot,
+        b0,
+        b0,
+        b1,
+        ckpt_indices_all=ckpt_indices,
+    )
+    return t_acc, t_rej, t_mat
+
+
+# ---------------------------------------------------------------------------
+# BufferedRefs customized for bucket SMEM tables
+# ---------------------------------------------------------------------------
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class _BucketBufferedRef(pltpu.BufferedRef):
+    tile_size: int = dataclasses.field(metadata=dict(static=True))
+    tables: BucketTables = dataclasses.field(metadata=dict(static=True))
+
+    @classmethod
+    def create(
+        cls,
+        spec: pl.BlockSpec,
+        dtype_or_type: jax.Array,
+        buffer_type: pltpu.BufferType,
+        buffer_count: int,
+        use_lookahead: bool,
+        tile_size: int,
+        tables: BucketTables,
+        **fields,
+    ):
+        standard_ref = pltpu.BufferedRef.create(
+            spec=spec,
+            dtype_or_type=dtype_or_type,
+            buffer_type=buffer_type,
+            buffer_count=buffer_count,
+            grid_rank=1,
+            use_lookahead=use_lookahead,
+        )
+        return cls(
+            tile_size=tile_size,
+            tables=tables,
+            **fields,
+            **{
+                f.name: getattr(standard_ref, f.name)
+                for f in dataclasses.fields(pltpu.BufferedRef)
+            },
+        )
+
+
+@jax.tree_util.register_dataclass
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class BucketInActRef(_BucketBufferedRef):
+    def copy_in(self, src_ref: jax.Ref, grid_indices: tuple[int | jax.Array]):
+        assert self.sem_recvs is not None and self.window_ref is not None
+        slot = self.current_copy_in_slot
+        sem = self.sem_recvs.at[slot]
+        vmem_ref = cast(jax.Ref, self.window_ref.at[slot])
+        p_id = grid_indices[0]
+        for idx in range(self.tile_size):
+            r_base = self.tables.p_id_to_r_base[p_id, idx]
+            dma_size = self.tables.p_id_to_r_size[p_id, idx]
+            cols = vmem_ref.shape[-1]
+            if src_ref.shape[-1] > cols:
+                src_slice = src_ref.at[pl.ds(r_base, dma_size), :, pl.ds(0, cols)]
+            else:
+                src_slice = src_ref.at[pl.ds(r_base, dma_size)]
+            pltpu.make_async_copy(
+                src_slice,
+                vmem_ref.at[idx, pl.ds(0, dma_size)],
+                sem,
+            ).start()
+
+    def wait_in(self, src_ref: jax.Ref, grid_indices: tuple[int | jax.Array]):
+        assert self.sem_recvs is not None and self.window_ref is not None
+        slot = self.current_wait_in_slot
+        sem = self.sem_recvs.at[slot]
+        vmem_ref = cast(jax.Ref, self.window_ref.at[slot])
+        p_id = grid_indices[0]
+        dma_size = 0
+        for idx in range(self.tile_size):
+            dma_size += self.tables.p_id_to_r_size[p_id, idx]
+        wait_ref = vmem_ref.at[0, pl.ds(0, dma_size)]
+        pltpu.make_async_copy(wait_ref, wait_ref, sem).wait()
+
+
+@jax.tree_util.register_dataclass
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class BucketOutActRef(_BucketBufferedRef):
+    def copy_out(self, dst_ref: jax.Ref, grid_indices: tuple[int | jax.Array]):
+        assert self.sem_sends is not None and self.window_ref is not None
+        slot = self.current_copy_out_slot
+        sem = self.sem_sends.at[slot]
+        vmem_ref = cast(jax.Ref, self.window_ref.at[slot])
+        p_id = grid_indices[0]
+        for idx in range(self.tile_size):
+            r_base = self.tables.p_id_to_r_base[p_id, idx]
+            dma_size = self.tables.p_id_to_r_size[p_id, idx]
+            pltpu.make_async_copy(
+                vmem_ref.at[idx, pl.ds(0, dma_size)],
+                dst_ref.at[pl.ds(r_base, dma_size)],
+                sem,
+            ).start()
+
+    def wait_out(self, dst_ref: jax.Ref, grid_indices: tuple[int | jax.Array]):
+        assert self.sem_sends is not None and self.window_ref is not None
+        slot = self.current_wait_out_slot
+        sem = self.sem_sends.at[slot]
+        vmem_ref = cast(jax.Ref, self.window_ref.at[slot])
+        p_id = grid_indices[0]
+        dma_size = 0
+        for idx in range(self.tile_size):
+            dma_size += self.tables.p_id_to_r_size[p_id, idx]
+        wait_ref = vmem_ref.at[0, pl.ds(0, dma_size)]
+        pltpu.make_async_copy(wait_ref, wait_ref, sem).wait()
+
+
+@jax.tree_util.register_dataclass
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class BucketStateInRef(_BucketBufferedRef):
+    offset: int = dataclasses.field(default=0, metadata=dict(static=True))
+    is_replay: bool = dataclasses.field(default=False, metadata=dict(static=True))
+    num_lanes: int = dataclasses.field(default=128, metadata=dict(static=True))
+
+    def copy_in(self, src_ref: jax.Ref, grid_indices: tuple[int | jax.Array]):
+        assert self.sem_recvs is not None and self.window_ref is not None
+        slot = self.current_copy_in_slot
+        sem = self.sem_recvs.at[slot]
+        vmem_ref = cast(jax.Ref, self.window_ref.at[slot])
+        p_id = grid_indices[0]
+
+        vmem_g = memory_ref.granule_view(vmem_ref, vmem_ref.shape[:2], self.num_lanes)
+        src_g = memory_ref.granule_view(src_ref, src_ref.shape[:1], self.num_lanes)
+        num_granules = vmem_g.shape[2]
+
+        for idx in range(self.tile_size):
+            valid = self.tables.p_id_to_valid[p_id, idx]
+            has_init = self.tables.p_id_to_has_init[p_id, idx]
+            if self.is_replay:
+                rlen = self.tables.p_id_to_rlen[p_id, idx]
+                should_read = jnp.logical_and(
+                    jnp.logical_and(valid, has_init), rlen > 0
+                )
+                state_idx = self.tables.p_id_to_replay_slot[p_id, idx]
+            else:
+                should_read = jnp.logical_and(valid, has_init)
+                state_idx = self.tables.p_id_to_in_slot[p_id, idx]
+            dma_size = jnp.where(should_read, 1, 0)
+            pltpu.make_async_copy(
+                src_g.at[pl.ds(state_idx, dma_size), pl.ds(self.offset, num_granules)],
+                vmem_g.at[idx, pl.ds(0, dma_size)],
+                sem,
+            ).start()
+
+    def wait_in(self, src_ref: jax.Ref, grid_indices: tuple[int | jax.Array]):
+        assert self.sem_recvs is not None and self.window_ref is not None
+        slot = self.current_wait_in_slot
+        sem = self.sem_recvs.at[slot]
+        vmem_ref = cast(jax.Ref, self.window_ref.at[slot])
+        p_id = grid_indices[0]
+        dma_size = 0
+        for idx in range(self.tile_size):
+            valid = self.tables.p_id_to_valid[p_id, idx]
+            has_init = self.tables.p_id_to_has_init[p_id, idx]
+            if self.is_replay:
+                rlen = self.tables.p_id_to_rlen[p_id, idx]
+                should_read = jnp.logical_and(
+                    jnp.logical_and(valid, has_init), rlen > 0
+                )
+            else:
+                should_read = jnp.logical_and(valid, has_init)
+            dma_size += jnp.where(should_read, 1, 0)
+        wait_ref = vmem_ref.at[0, pl.ds(0, dma_size)]
+        pltpu.make_async_copy(wait_ref, wait_ref, sem).wait()
+
+
+@jax.tree_util.register_dataclass
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class BucketStateOutRef(_BucketBufferedRef):
+    offset: int = dataclasses.field(default=0, metadata=dict(static=True))
+    out_kind: str = dataclasses.field(default="end", metadata=dict(static=True))
+    window_size: int = dataclasses.field(default=4, metadata=dict(static=True))
+    num_lanes: int = dataclasses.field(default=128, metadata=dict(static=True))
+
+    def copy_out(self, dst_ref: jax.Ref, grid_indices: tuple[int | jax.Array]):
+        assert self.sem_sends is not None and self.window_ref is not None
+        slot = self.current_copy_out_slot
+        sem = self.sem_sends.at[slot]
+        vmem_ref = cast(jax.Ref, self.window_ref.at[slot])
+        p_id = grid_indices[0]
+
+        vmem_g = memory_ref.granule_view(vmem_ref, vmem_ref.shape[:2], self.num_lanes)
+        dst_g = memory_ref.granule_view(dst_ref, dst_ref.shape[:1], self.num_lanes)
+        num_granules = vmem_g.shape[2]
+
+        for idx in range(self.tile_size):
+            valid = self.tables.p_id_to_valid[p_id, idx]
+            if self.out_kind in ("end", "replay"):
+                dma_size = jnp.where(valid, 1, 0)
+                state_idx = (
+                    self.tables.p_id_to_end_slot[p_id, idx]
+                    if self.out_kind == "end"
+                    else self.tables.p_id_to_replay_slot[p_id, idx]
+                )
+                pltpu.make_async_copy(
+                    vmem_g.at[pl.ds(idx, dma_size), 0],
+                    dst_g.at[
+                        pl.ds(state_idx, dma_size), pl.ds(self.offset, num_granules)
+                    ],
+                    sem,
+                ).start()
+            elif self.out_kind == "commit_and_end":
+                dma_size = jnp.where(valid, 1, 0)
+                for w_i in range(2):
+                    state_idx = (
+                        self.tables.p_id_to_commit_slot[p_id, idx]
+                        if w_i == 0
+                        else self.tables.p_id_to_end_slot[p_id, idx]
+                    )
+                    pltpu.make_async_copy(
+                        vmem_g.at[pl.ds(idx, dma_size), w_i],
+                        dst_g.at[
+                            pl.ds(state_idx, dma_size), pl.ds(self.offset, num_granules)
+                        ],
+                        sem,
+                    ).start()
+            elif self.out_kind == "materialize":
+                assert self.tables.p_id_to_ckpt_slots is not None
+                r_size = self.tables.p_id_to_r_size[p_id, idx]
+                num_ckpts = jnp.minimum(r_size, self.window_size)
+                s_row = p_id * self.tile_size + idx
+                for t in range(self.window_size):
+                    state_idx = self.tables.p_id_to_ckpt_slots[s_row, t]
+                    should_write = jnp.logical_and(
+                        jnp.logical_and(valid, t < num_ckpts),
+                        state_idx > 0,
+                    )
+                    dma_size = jnp.where(should_write, 1, 0)
+                    pltpu.make_async_copy(
+                        vmem_g.at[pl.ds(idx, dma_size), t],
+                        dst_g.at[
+                            pl.ds(state_idx, dma_size), pl.ds(self.offset, num_granules)
+                        ],
+                        sem,
+                    ).start()
+            else:
+                raise ValueError(f"Unknown out_kind: {self.out_kind}")
+
+    def wait_out(self, dst_ref: jax.Ref, grid_indices: tuple[int | jax.Array]):
+        assert self.sem_sends is not None and self.window_ref is not None
+        slot = self.current_wait_out_slot
+        sem = self.sem_sends.at[slot]
+        vmem_ref = cast(jax.Ref, self.window_ref.at[slot])
+        p_id = grid_indices[0]
+        dma_size = 0
+        for idx in range(self.tile_size):
+            valid = self.tables.p_id_to_valid[p_id, idx]
+            if self.out_kind in ("end", "replay"):
+                dma_size += jnp.where(valid, 1, 0)
+            elif self.out_kind == "commit_and_end":
+                dma_size += jnp.where(valid, 2, 0)
+            else:
+                assert self.tables.p_id_to_ckpt_slots is not None
+                r_size = self.tables.p_id_to_r_size[p_id, idx]
+                num_ckpts = jnp.minimum(r_size, self.window_size)
+                s_row = p_id * self.tile_size + idx
+                for t in range(self.window_size):
+                    state_idx = self.tables.p_id_to_ckpt_slots[s_row, t]
+                    should_write = jnp.logical_and(
+                        jnp.logical_and(valid, t < num_ckpts),
+                        state_idx > 0,
+                    )
+                    dma_size += jnp.where(should_write, 1, 0)
+        wait_ref = vmem_ref.at[0, pl.ds(0, dma_size)]
+        pltpu.make_async_copy(wait_ref, wait_ref, sem).wait()
+
+
+# ---------------------------------------------------------------------------
+# VMEM Compute Building Blocks
+# ---------------------------------------------------------------------------
+
+
+def _pack_replay(
+    qkv_curr: jax.Array,  # [T, W, 1, dim] f32
+    b_curr: jax.Array,  # [T, W, 1, aligned_nv] f32
+    a_curr: jax.Array,  # [T, W, 1, aligned_nv] f32
+    cfg: DeferredReplayConfig,
+) -> jax.Array:
+    """Pack raw pre-conv K=3 tokens into [T, 1, rep_u32_groups, 8, 128] uint32."""
+    tile = qkv_curr.shape[0]
+    rows_per_tok = cfg.dim_size // cfg.num_lanes
+    k_toks = cfg.num_spec_tokens
+    lanes = cfg.num_lanes
+    sublanes = cfg.num_sublanes
+    qkv_target_rows = cfg.qkv_u32_groups * 2 * sublanes
+    ba_target_rows = cfg.ba_u32_groups * sublanes
+    nv_chunks = cfg.aligned_num_v_heads // lanes
+    pad_qkv_rows = qkv_target_rows - cfg.qkv_rows_128
+    pad_ba_rows = ba_target_rows - 2 * k_toks * nv_chunks
+
+    out_per_seq = []
+    for s in range(tile):
+        q3 = jnp.concatenate(
+            [qkv_curr[s, t, 0].reshape(rows_per_tok, lanes) for t in range(k_toks)],
+            axis=0,
+        ).astype(jnp.bfloat16)
+        if pad_qkv_rows > 0:
+            q3 = jnp.pad(q3, ((0, pad_qkv_rows), (0, 0)))
+        q_u32 = pltpu.bitcast(
+            q3.reshape(cfg.qkv_u32_groups, 2 * sublanes, lanes), jnp.uint32
+        )
+
+        b3 = jnp.concatenate(
+            [b_curr[s, t, 0].reshape(nv_chunks, lanes) for t in range(k_toks)],
+            axis=0,
+        )
+        a3 = jnp.concatenate(
+            [a_curr[s, t, 0].reshape(nv_chunks, lanes) for t in range(k_toks)],
+            axis=0,
+        )
+        ba = jnp.concatenate([b3, a3], axis=0).astype(jnp.float32)
+        if pad_ba_rows > 0:
+            ba = jnp.pad(ba, ((0, pad_ba_rows), (0, 0)))
+        ba_u32 = pltpu.bitcast(
+            ba.reshape(cfg.ba_u32_groups, sublanes, lanes), jnp.uint32
+        )
+        out_per_seq.append(jnp.concatenate([q_u32, ba_u32], axis=0))
+    return jnp.stack(out_per_seq, axis=0)[:, None]
+
+
+def _unpack_replay(
+    packed: jax.Array,  # [T, 1, rep_u32_groups, 8, 128] uint32
+    cfg: DeferredReplayConfig,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Unpack into ([T, K, 1, dim], [T, K, 1, nv], [T, K, 1, nv]) float32."""
+    tile = packed.shape[0]
+    k_toks = cfg.num_spec_tokens
+    rows_per_tok = cfg.dim_size // cfg.num_lanes
+    lanes = cfg.num_lanes
+    nv_chunks = cfg.aligned_num_v_heads // lanes
+    qkv_list, b_list, a_list = [], [], []
+    for s in range(tile):
+        p_s = packed[s, 0]
+        q_bf16 = pltpu.bitcast(p_s[: cfg.qkv_u32_groups], jnp.bfloat16).reshape(
+            -1, lanes
+        )
+        q_toks = jnp.stack(
+            [
+                q_bf16[t * rows_per_tok : (t + 1) * rows_per_tok].reshape(
+                    1, cfg.dim_size
+                )
+                for t in range(k_toks)
+            ],
+            axis=0,
+        ).astype(jnp.float32)
+        qkv_list.append(q_toks)
+
+        ba_f32 = pltpu.bitcast(p_s[cfg.qkv_u32_groups :], jnp.float32).reshape(
+            -1, lanes
+        )
+        b_toks = jnp.stack(
+            [
+                ba_f32[t * nv_chunks : (t + 1) * nv_chunks].reshape(
+                    1, cfg.aligned_num_v_heads
+                )
+                for t in range(k_toks)
+            ],
+            axis=0,
+        )
+        a_off = k_toks * nv_chunks
+        a_toks = jnp.stack(
+            [
+                ba_f32[a_off + t * nv_chunks : a_off + (t + 1) * nv_chunks].reshape(
+                    1, cfg.aligned_num_v_heads
+                )
+                for t in range(k_toks)
+            ],
+            axis=0,
+        )
+        b_list.append(b_toks)
+        a_list.append(a_toks)
+    return (
+        jnp.stack(qkv_list, axis=0),
+        jnp.stack(b_list, axis=0),
+        jnp.stack(a_list, axis=0),
+    )
+
+
+def _run_conv1d_window(
+    lhs: jax.Array,  # [T, prev_k + n_toks, 1, C] f32
+    conv_weight: jax.Array,  # [kernel_size, 1, C] f32
+    conv_bias: jax.Array | None,
+    n_toks: int,
+    kernel_size: int,
+) -> jax.Array:
+    """Slide causal conv1d across n_toks positions and apply SiLU."""
+    tile = lhs.shape[0]
+    cols = lhs.shape[-1]
+    outs = []
+    for c_idx in range(n_toks):
+        acc = jnp.zeros((tile, 1, cols), dtype=jnp.float32)
+        for k in range(kernel_size):
+            acc = acc + lhs[:, c_idx + k] * conv_weight[k : k + 1]
+        if conv_bias is not None:
+            acc = acc + conv_bias.reshape(1, 1, -1)
+        outs.append(acc)
+    return jax.nn.silu(jnp.stack(outs, axis=1))
+
+
+def _wy_step_per_seq(
+    q_large: jax.Array | None,  # [n_kq, 4, d_k]
+    k_large: jax.Array,  # [n_kq, 4, d_k]
+    v_large: jax.Array,  # [n_v, 4, d_v]
+    gating_log: jax.Array,  # [1, 4, aligned_nv]
+    beta: jax.Array,  # [1, 4, aligned_nv]
+    state_prev: jax.Array,  # [n_v, d_k, d_v]
+    gdn_cfg: config.GDNConfig,
+    prec: jax.lax.Precision,
+    dot_dt: jnp.dtype,
+    compute_out: bool,
+) -> tuple[jax.Array | None, jax.Array]:
+    """Single-pass w=4 WY GDN update with bf16 MXU dot operands."""
+    w_len = gdn_cfg.chunk_size  # 4
+    k_rep = jnp.repeat(k_large, gdn_cfg.v_per_kq_head, axis=0)
+
+    g_cum_list = [gating_log[:, :1]]
+    for row in range(1, w_len):
+        g_cum_list.append(g_cum_list[-1] + gating_log[:, row : row + 1])
+    g_cum = compute_gdn.fused_transpose_broadcast(
+        jnp.concat(g_cum_list, axis=1), src_dim=2, dst_dim=0
+    )[: gdn_cfg.num_v_heads]
+    beta_l = compute_gdn.fused_transpose_broadcast(beta, src_dim=2, dst_dim=0)[
+        : gdn_cfg.num_v_heads
+    ]
+
+    g_cum_t = compute_gdn.fused_transpose_broadcast(g_cum, src_dim=1, dst_dim=2)
+    g_diff = g_cum - g_cum_t
+    g_map = jnp.exp(g_diff)
+    g_bwd = jnp.exp(-g_diff[..., -1:])
+    g_fwd = jnp.exp(g_cum)
+    g_last = g_fwd[:, -1:]
+
+    mask_dtype = compute_gdn.get_mask_dtype(jnp.float32)
+    iota_r = jax.lax.broadcasted_iota(mask_dtype, g_map.shape, 1)
+    iota_c = jax.lax.broadcasted_iota(mask_dtype, g_map.shape, 2)
+    id_mask = iota_r == iota_c
+    strict_lower = iota_r > iota_c
+    lower_mask = iota_r >= iota_c
+
+    k_beta = k_rep * beta_l
+    beta_kkt = jax.lax.dot(
+        k_beta.astype(dot_dt),
+        k_rep.astype(dot_dt),
+        dimension_numbers=(((2,), (2,)), ((0,), (0,))),
+        precision=prec,
+        preferred_element_type=jnp.float32,
+    )
+    t_mat = jnp.where(id_mask, 1.0, jnp.where(strict_lower, g_map, 0.0) * beta_kkt)
+    t_inv = compute_gdn.invert_triangular_matrix(t_mat, block_size=w_len).astype(dot_dt)
+
+    merged_vk = jnp.concat([v_large * beta_l, k_beta * g_fwd], axis=-1).astype(dot_dt)
+    merged_uw = jax.lax.dot(
+        t_inv,
+        merged_vk,
+        dimension_numbers=(((2,), (1,)), ((0,), (0,))),
+        precision=prec,
+        preferred_element_type=jnp.float32,
+    )
+    u, w = jnp.split(merged_uw, [gdn_cfg.v_head_dim], axis=-1)
+
+    s_dot = state_prev.astype(dot_dt)
+    if compute_out:
+        assert q_large is not None
+        q_rep = jnp.repeat(q_large, gdn_cfg.v_per_kq_head, axis=0)
+        merged_wq = jnp.concat([w, q_rep * g_fwd], axis=1).astype(dot_dt)
+        merged_wso = jax.lax.dot(
+            merged_wq,
+            s_dot,
+            dimension_numbers=(((2,), (1,)), ((0,), (0,))),
+            precision=prec,
+            preferred_element_type=jnp.float32,
+        )
+        ws, out_upd = jnp.split(merged_wso, 2, axis=1)
+    else:
+        ws = jax.lax.dot(
+            w.astype(dot_dt),
+            s_dot,
+            dimension_numbers=(((2,), (1,)), ((0,), (0,))),
+            precision=prec,
+            preferred_element_type=jnp.float32,
+        )
+        out_upd = None
+
+    u_ws = (u - ws).astype(dot_dt)
+    k_bwd = (k_rep * g_bwd).astype(dot_dt)
+    state_new = jax.lax.dot(
+        k_bwd,
+        u_ws,
+        dimension_numbers=(((1,), (1,)), ((0,), (0,))),
+        precision=prec,
+        preferred_element_type=jnp.float32,
+    )
+    state = state_prev * g_last + state_new
+
+    if not compute_out:
+        return None, state
+
+    assert out_upd is not None and q_large is not None
+    out_qk = jax.lax.dot(
+        q_large.astype(dot_dt),
+        k_large.astype(dot_dt),
+        dimension_numbers=(((2,), (2,)), ((0,), (0,))),
+        precision=prec,
+        preferred_element_type=jnp.float32,
+    )
+    out_qk = jnp.where(
+        lower_mask, jnp.repeat(out_qk, gdn_cfg.v_per_kq_head, axis=0) * g_map, 0.0
+    ).astype(dot_dt)
+    out_new = jax.lax.dot(
+        out_qk,
+        u_ws,
+        dimension_numbers=(((2,), (1,)), ((0,), (0,))),
+        precision=prec,
+        preferred_element_type=jnp.float32,
+    )
+    return out_upd + out_new, state
+
+
+def _prepare_wy_tensors(
+    rlen: jax.Array,  # [T] int32
+    q_large: jax.Array | None,
+    k_large: jax.Array,
+    v_large: jax.Array,
+    b_large: jax.Array,  # [T, 1, 4, aligned_nv]
+    a_large: jax.Array,  # [T, 1, 4, aligned_nv]
+    a_log: jax.Array,
+    dt_bias: jax.Array,
+    gdn_cfg: config.GDNConfig,
+) -> tuple[jax.Array | None, jax.Array, jax.Array, jax.Array, jax.Array]:
+    tile = rlen.shape[0]
+    iota = jax.lax.broadcasted_iota(jnp.int32, (tile, 1, gdn_cfg.chunk_size, 1), 2)
+    mask = iota < rlen.reshape(-1, 1, 1, 1)
+
+    if q_large is not None:
+        q_large = compute_gdn.l2_norm(jnp.where(mask, q_large, 0.0)) * (
+            gdn_cfg.kq_head_dim**-0.5
+        )
+    k_large = compute_gdn.l2_norm(jnp.where(mask, k_large, 0.0))
+    v_large = jnp.where(mask, v_large, 0.0)
+
+    a_log_b = a_log.reshape(1, 1, 1, -1)
+    dt_bias_b = dt_bias.reshape(1, 1, 1, -1)
+    beta = jnp.where(mask, jax.nn.sigmoid(b_large), 0.0)
+    g_log = jnp.where(
+        mask, -jnp.exp(a_log_b) * jax.nn.softplus(a_large + dt_bias_b), 0.0
+    )
+    return q_large, k_large, v_large, g_log, beta
+
+
+def _resolve_replay(
+    prev_conv: jax.Array,  # [T, 3, 1, dim]
+    replay_in: jax.Array,  # [T, 1, rep_u32_groups, 8, 128] u32
+    rlen: jax.Array,  # [T] int32 in {0,1,2,3}
+    conv_weight: jax.Array,  # [4, 1, dim]
+    conv_bias: jax.Array | None,
+    a_log: jax.Array,
+    dt_bias: jax.Array,
+    qkv_vmem_ref: jax.Ref,
+    b_vmem_ref: jax.Ref,
+    a_vmem_ref: jax.Ref,
+    gdn_cfg: config.GDNConfig,
+    cfg: DeferredReplayConfig,
+    rec_in_ref: jax.Ref | None = None,
+    tables: BucketTables | None = None,
+    p_id: jax.Array | None = None,
+    prev_ssm: jax.Array | None = None,
+) -> tuple[jax.Array, jax.Array]:
+    """Compute (C_prev [T, 3, 1, dim], S_prev [T, n_v, d_k, d_v]) skipping replay Q."""
+    tile = rlen.shape[0]
+    rep_qkv, rep_b, rep_a = _unpack_replay(replay_in, cfg)
+    lhs_hist = jnp.concatenate([prev_conv, rep_qkv], axis=1)  # [T, 6, 1, dim]
+
+    rlen_4 = rlen.reshape(-1, 1, 1, 1)
+    c_prev = lhs_hist[:, 0:3]
+    for r in range(1, cfg.num_spec_tokens + 1):
+        c_prev = jnp.where(
+            rlen_4 == r, lhs_hist[:, r : r + cfg.prev_kernel_size], c_prev
+        )
+
+    k_offset = cfg.num_kq_heads * cfg.kq_head_dim
+    # Skip replay Q columns [0:k_offset] cleanly inside conv1d & VMEM loads.
+    cw_kv = conv_weight[..., k_offset:]
+    cb_kv = conv_bias[k_offset:] if conv_bias is not None else None
+    rep_kv_silu = _run_conv1d_window(
+        lhs_hist[..., k_offset:], cw_kv, cb_kv, cfg.num_spec_tokens, cfg.kernel_size
+    )
+
+    if cfg.mode == "rec":
+        if prev_ssm is None:
+            assert rec_in_ref is not None and tables is not None and p_id is not None
+            prev_ssm = jnp.stack(
+                [
+                    jnp.where(
+                        tables.p_id_to_has_init[p_id, idx],
+                        pltpu.bitcast(rec_in_ref[idx, 0], jnp.float32),
+                        0.0,
+                    )
+                    for idx in range(tile)
+                ],
+                axis=0,
+            )
+        pad_q = jnp.concatenate(
+            [
+                jnp.zeros((tile, cfg.num_spec_tokens, 1, k_offset), jnp.float32),
+                rep_kv_silu,
+            ],
+            axis=-1,
+        )
+        pad_q = jnp.concatenate(
+            [pad_q, jnp.zeros((tile, 1, 1, cfg.dim_size), jnp.float32)], axis=1
+        )
+        qkv_vmem_ref[...] = pad_q
+        k_c = vmem_ldst.load_compact_heads(
+            qkv_vmem_ref, cfg.num_kq_heads, cfg.kq_head_dim, k_offset
+        )
+        v_offset = 2 * k_offset
+        v_c = vmem_ldst.load_compact_heads(
+            qkv_vmem_ref, cfg.num_v_heads, cfg.v_head_dim, v_offset
+        )
+        pad_b = jnp.concatenate(
+            [rep_b, jnp.zeros((tile, 1, 1, cfg.aligned_num_v_heads), jnp.float32)],
+            axis=1,
+        )
+        pad_a = jnp.concatenate(
+            [rep_a, jnp.zeros((tile, 1, 1, cfg.aligned_num_v_heads), jnp.float32)],
+            axis=1,
+        )
+        b_c = jnp.expand_dims(pad_b, axis=1)
+        a_c = jnp.expand_dims(pad_a, axis=1)
+        _, rec_ckpts = compute_gdn.recurrent_gdn(
+            real_sizes=rlen,
+            q_compact=k_c,  # unused by state recurrence
+            k_compact=k_c,
+            v_compact=v_c,
+            b_compact=b_c,
+            a_compact=a_c,
+            state_prev=prev_ssm,
+            a_log=a_log,
+            dt_bias=dt_bias,
+            cfg=gdn_cfg,
+        )
+        assert rec_ckpts is not None
+        return c_prev, rec_ckpts[:, -1]
+
+    # Fast WY replay: write only [k_offset:] -> read K + V heads directly (no Q!).
+    pad_kv = jnp.concatenate(
+        [
+            rep_kv_silu,
+            jnp.zeros((tile, 1, 1, cfg.dim_size - k_offset), jnp.float32),
+        ],
+        axis=1,
+    )
+    qkv_vmem_ref[..., k_offset:] = pad_kv
+    kq_lanes = cfg.num_kq_heads * (cfg.kq_head_dim // cfg.num_lanes)
+    k_l = jnp.stack(
+        [
+            vmem_ldst.load_strided_heads(
+                qkv_vmem_ref.at[idx], cfg.num_kq_heads, cfg.kq_head_dim, kq_lanes
+            )
+            for idx in range(tile)
+        ],
+        axis=0,
+    )
+    v_l = jnp.stack(
+        [
+            vmem_ldst.load_strided_heads(
+                qkv_vmem_ref.at[idx], cfg.num_v_heads, cfg.v_head_dim, 2 * kq_lanes
+            )
+            for idx in range(tile)
+        ],
+        axis=0,
+    )
+    pad_b = jnp.concatenate(
+        [rep_b, jnp.zeros((tile, 1, 1, cfg.aligned_num_v_heads), jnp.float32)],
+        axis=1,
+    )[:, None, :, 0, :]
+    pad_a = jnp.concatenate(
+        [rep_a, jnp.zeros((tile, 1, 1, cfg.aligned_num_v_heads), jnp.float32)],
+        axis=1,
+    )[:, None, :, 0, :]
+    _, k_l, v_l, g_log_r, beta_r = _prepare_wy_tensors(
+        rlen, None, k_l, v_l, pad_b, pad_a, a_log, dt_bias, gdn_cfg
+    )
+    assert rec_in_ref is not None and tables is not None and p_id is not None
+    s_prev_list = []
+    for idx in range(tile):
+        s_i = jnp.where(
+            tables.p_id_to_has_init[p_id, idx],
+            pltpu.bitcast(rec_in_ref[idx, 0], jnp.float32),
+            0.0,
+        )
+        _, sp = _wy_step_per_seq(
+            None,
+            k_l[idx],
+            v_l[idx],
+            g_log_r[idx],
+            beta_r[idx],
+            s_i,
+            gdn_cfg,
+            cfg.compute_precision,
+            cfg.wy_dot_dtype,
+            compute_out=False,
+        )
+        s_prev_list.append(sp)
+    return c_prev, jnp.stack(s_prev_list, axis=0)
+
+
+def _pad_a_log_dt_bias(weights_ref: memory_ref.WeightRefs, cfg: DeferredReplayConfig):
+    pad = cfg.aligned_num_v_heads - cfg.num_v_heads
+    a_log = jnp.pad(weights_ref.gdn.a_log[...], ((0, pad)))
+    dt_bias = jnp.pad(weights_ref.gdn.dt_bias[...], ((0, pad)))
+    conv_w = weights_ref.conv.weight[...].astype(jnp.float32)
+    conv_b = (
+        weights_ref.conv.bias[...].astype(jnp.float32)
+        if weights_ref.conv.bias is not None
+        else None
+    )
+    return a_log, dt_bias, conv_w, conv_b
+
+
+def _load_masked_conv(
+    tables: BucketTables, p_id: jax.Array, conv_in_ref: jax.Ref, tile: int
+) -> jax.Array:
+    return jnp.stack(
+        [
+            jnp.where(
+                tables.p_id_to_has_init[p_id, idx],
+                conv_in_ref[idx, 0].astype(jnp.float32),
+                0.0,
+            )
+            for idx in range(tile)
+        ],
+        axis=0,
+    )
+
+
+def _acc_inner_kernel(
+    qkv_ref,
+    b_ref,
+    a_ref,
+    conv_in_ref,
+    rec_in_ref,
+    out_ref,
+    conv_out_ref,
+    rec_out_ref,
+    replay_out_ref,
+    tables: BucketTables,
+    weights_ref: memory_ref.WeightRefs,
+    *,
+    cfg: DeferredReplayConfig,
+    gdn_cfg: config.GDNConfig,
+):
+    p_id = pl.program_id(0)
+    tile = cfg.acc_tile_size
+    prev_conv = _load_masked_conv(tables, p_id, conv_in_ref, tile)
+    qkv_curr = qkv_ref[...].astype(jnp.float32)
+    b_curr = b_ref[...].astype(jnp.float32)
+    a_curr = a_ref[...].astype(jnp.float32)
+    replay_out_ref[...] = _pack_replay(qkv_curr, b_curr, a_curr, cfg)
+
+    a_log, dt_bias, conv_w, conv_b = _pad_a_log_dt_bias(weights_ref, cfg)
+    conv_silu = _run_conv1d_window(
+        jnp.concatenate([prev_conv, qkv_curr], axis=1),
+        conv_w,
+        conv_b,
+        cfg.window_size,
+        cfg.kernel_size,
+    )
+    conv_out_ref[...] = qkv_curr[:, 1 : 1 + cfg.prev_kernel_size][:, None]
+
+    if cfg.mode == "rec":
+        prev_ssm = jnp.stack(
+            [
+                jnp.where(
+                    tables.p_id_to_has_init[p_id, idx],
+                    pltpu.bitcast(rec_in_ref[idx, 0], jnp.float32),
+                    0.0,
+                )
+                for idx in range(tile)
+            ],
+            axis=0,
+        )
+        q_c, k_c, v_c, b_c, a_c = vmem_ldst.load_activation_as_compact(
+            qkv_vreg=conv_silu,
+            qkv_vmem_ref=qkv_ref,
+            b_vmem_ref=b_ref,
+            a_vmem_ref=a_ref,
+            cfgs=gdn_cfg,
+        )
+        r_full = jnp.full((tile,), cfg.window_size, dtype=jnp.int32)
+        out, rec_ckpts = compute_gdn.recurrent_gdn(
+            real_sizes=r_full,
+            q_compact=q_c,
+            k_compact=k_c,
+            v_compact=v_c,
+            b_compact=b_c,
+            a_compact=a_c,
+            state_prev=prev_ssm,
+            a_log=a_log,
+            dt_bias=dt_bias,
+            cfg=gdn_cfg,
+        )
+        assert rec_ckpts is not None
+        out_ref[...] = out.astype(out_ref.dtype)
+        rec_out_ref[...] = pltpu.bitcast(rec_ckpts[:, -1:], jnp.uint32)
+    else:
+        q_l, k_l, v_l, b_l, a_l = vmem_ldst.load_activation_as_large(
+            qkv_vreg=conv_silu,
+            qkv_vmem_ref=qkv_ref,
+            b_vmem_ref=b_ref,
+            a_vmem_ref=a_ref,
+            cfgs=gdn_cfg,
+        )
+        r_full = jnp.full((tile,), cfg.window_size, dtype=jnp.int32)
+        q_l, k_l, v_l, g_log, beta = _prepare_wy_tensors(
+            r_full, q_l, k_l, v_l, b_l, a_l, a_log, dt_bias, gdn_cfg
+        )
+        outs = []
+        # Stream 1 [n_v, d_k, d_v] state at a time in registers to eliminate spills.
+        for idx in range(tile):
+            s_i = jnp.where(
+                tables.p_id_to_has_init[p_id, idx],
+                pltpu.bitcast(rec_in_ref[idx, 0], jnp.float32),
+                0.0,
+            )
+            o_i, s_e = _wy_step_per_seq(
+                q_l[idx],
+                k_l[idx],
+                v_l[idx],
+                g_log[idx],
+                beta[idx],
+                s_i,
+                gdn_cfg,
+                cfg.compute_precision,
+                cfg.wy_dot_dtype,
+                compute_out=True,
+            )
+            assert o_i is not None
+            rec_out_ref[idx, 0] = pltpu.bitcast(s_e, jnp.uint32)
+            outs.append(o_i.swapaxes(0, 1))
+        out_ref[...] = jnp.stack(outs, axis=0).astype(out_ref.dtype)
+
+
+def _rej_inner_kernel(
+    qkv_ref,
+    b_ref,
+    a_ref,
+    conv_in_ref,
+    rec_in_ref,
+    replay_in_ref,
+    out_ref,
+    conv_out_ref,
+    rec_out_ref,
+    replay_out_ref,
+    tables: BucketTables,
+    weights_ref: memory_ref.WeightRefs,
+    *,
+    cfg: DeferredReplayConfig,
+    gdn_cfg: config.GDNConfig,
+):
+    p_id = pl.program_id(0)
+    tile = cfg.rej_tile_size
+    prev_conv = _load_masked_conv(tables, p_id, conv_in_ref, tile)
+    rlen = jnp.stack([tables.p_id_to_rlen[p_id, idx] for idx in range(tile)], axis=0)
+
+    qkv_curr = qkv_ref[...].astype(jnp.float32)
+    b_curr = b_ref[...].astype(jnp.float32)
+    a_curr = a_ref[...].astype(jnp.float32)
+    replay_out_ref[...] = _pack_replay(qkv_curr, b_curr, a_curr, cfg)
+
+    a_log, dt_bias, conv_w, conv_b = _pad_a_log_dt_bias(weights_ref, cfg)
+    c_prev, s_prev = _resolve_replay(
+        prev_conv=prev_conv,
+        replay_in=replay_in_ref[...],
+        rlen=rlen,
+        conv_weight=conv_w,
+        conv_bias=conv_b,
+        a_log=a_log,
+        dt_bias=dt_bias,
+        qkv_vmem_ref=qkv_ref,
+        b_vmem_ref=b_ref,
+        a_vmem_ref=a_ref,
+        gdn_cfg=gdn_cfg,
+        cfg=cfg,
+        rec_in_ref=rec_in_ref,
+        tables=tables,
+        p_id=p_id,
+    )
+
+    conv_silu = _run_conv1d_window(
+        jnp.concatenate([c_prev, qkv_curr], axis=1),
+        conv_w,
+        conv_b,
+        cfg.window_size,
+        cfg.kernel_size,
+    )
+    c_end = qkv_curr[:, 1 : 1 + cfg.prev_kernel_size]
+    conv_out_ref[...] = jnp.stack([c_prev, c_end], axis=1)
+
+    if cfg.mode == "rec":
+        q_c, k_c, v_c, b_c, a_c = vmem_ldst.load_activation_as_compact(
+            qkv_vreg=conv_silu,
+            qkv_vmem_ref=qkv_ref,
+            b_vmem_ref=b_ref,
+            a_vmem_ref=a_ref,
+            cfgs=gdn_cfg,
+        )
+        r_full = jnp.full((tile,), cfg.window_size, dtype=jnp.int32)
+        out, rec_ckpts = compute_gdn.recurrent_gdn(
+            real_sizes=r_full,
+            q_compact=q_c,
+            k_compact=k_c,
+            v_compact=v_c,
+            b_compact=b_c,
+            a_compact=a_c,
+            state_prev=s_prev,
+            a_log=a_log,
+            dt_bias=dt_bias,
+            cfg=gdn_cfg,
+        )
+        assert rec_ckpts is not None
+        out_ref[...] = out.astype(out_ref.dtype)
+        rec_out_ref[...] = pltpu.bitcast(
+            jnp.stack([s_prev, rec_ckpts[:, -1]], axis=1), jnp.uint32
+        )
+    else:
+        q_l, k_l, v_l, b_l, a_l = vmem_ldst.load_activation_as_large(
+            qkv_vreg=conv_silu,
+            qkv_vmem_ref=qkv_ref,
+            b_vmem_ref=b_ref,
+            a_vmem_ref=a_ref,
+            cfgs=gdn_cfg,
+        )
+        r_full = jnp.full((tile,), cfg.window_size, dtype=jnp.int32)
+        q_l, k_l, v_l, g_log, beta = _prepare_wy_tensors(
+            r_full, q_l, k_l, v_l, b_l, a_l, a_log, dt_bias, gdn_cfg
+        )
+        outs = []
+        for idx in range(tile):
+            sp_i = s_prev[idx]
+            o_i, se_i = _wy_step_per_seq(
+                q_l[idx],
+                k_l[idx],
+                v_l[idx],
+                g_log[idx],
+                beta[idx],
+                sp_i,
+                gdn_cfg,
+                cfg.compute_precision,
+                cfg.wy_dot_dtype,
+                compute_out=True,
+            )
+            assert o_i is not None
+            rec_out_ref[idx, 0] = pltpu.bitcast(sp_i, jnp.uint32)
+            rec_out_ref[idx, 1] = pltpu.bitcast(se_i, jnp.uint32)
+            outs.append(o_i.swapaxes(0, 1))
+        out_ref[...] = jnp.stack(outs, axis=0).astype(out_ref.dtype)
+
+
+def _mat_inner_kernel(
+    qkv_ref,
+    b_ref,
+    a_ref,
+    conv_in_ref,
+    rec_in_ref,
+    replay_in_ref,
+    out_ref,
+    conv_out_ref,
+    rec_out_ref,
+    tables: BucketTables,
+    weights_ref: memory_ref.WeightRefs,
+    *,
+    cfg: DeferredReplayConfig,
+    gdn_cfg: config.GDNConfig,
+):
+    p_id = pl.program_id(0)
+    tile = cfg.mat_tile_size  # 1
+    prev_conv = _load_masked_conv(tables, p_id, conv_in_ref, tile)
+    prev_ssm = jnp.stack(
+        [
+            jnp.where(
+                tables.p_id_to_has_init[p_id, idx],
+                pltpu.bitcast(rec_in_ref[idx, 0], jnp.float32),
+                0.0,
+            )
+            for idx in range(tile)
+        ],
+        axis=0,
+    )
+    rlen = jnp.stack([tables.p_id_to_rlen[p_id, idx] for idx in range(tile)], axis=0)
+    r_size = jnp.stack(
+        [tables.p_id_to_r_size[p_id, idx] for idx in range(tile)], axis=0
+    )
+
+    qkv_curr = qkv_ref[...].astype(jnp.float32)
+    a_log, dt_bias, conv_w, conv_b = _pad_a_log_dt_bias(weights_ref, cfg)
+    c_prev, s_prev = _resolve_replay(
+        prev_conv=prev_conv,
+        replay_in=replay_in_ref[...],
+        rlen=rlen,
+        conv_weight=conv_w,
+        conv_bias=conv_b,
+        a_log=a_log,
+        dt_bias=dt_bias,
+        qkv_vmem_ref=qkv_ref,
+        b_vmem_ref=b_ref,
+        a_vmem_ref=a_ref,
+        gdn_cfg=gdn_cfg,
+        cfg=cfg,
+        rec_in_ref=rec_in_ref,
+        tables=tables,
+        p_id=p_id,
+        prev_ssm=prev_ssm,
+    )
+
+    lhs_curr = jnp.concatenate([c_prev, qkv_curr], axis=1)
+    qkv_silu_u, conv_ckpts = compute_conv1d.causal_conv1d(
+        real_sizes=r_size,
+        lhs=lhs_curr,
+        conv_weight=conv_w,
+        conv_bias=conv_b,
+        cfg=gdn_cfg,
+    )
+    conv_silu = jax.nn.silu(qkv_silu_u)
+    conv_out_ref[...] = conv_ckpts
+
+    q_c, k_c, v_c, b_c, a_c = vmem_ldst.load_activation_as_compact(
+        qkv_vreg=conv_silu,
+        qkv_vmem_ref=qkv_ref,
+        b_vmem_ref=b_ref,
+        a_vmem_ref=a_ref,
+        cfgs=gdn_cfg,
+    )
+    out, new_rec_ckpts = compute_gdn.recurrent_gdn(
+        real_sizes=r_size,
+        q_compact=q_c,
+        k_compact=k_c,
+        v_compact=v_c,
+        b_compact=b_c,
+        a_compact=a_c,
+        state_prev=s_prev,
+        a_log=a_log,
+        dt_bias=dt_bias,
+        cfg=gdn_cfg,
+    )
+    assert new_rec_ckpts is not None
+    out_ref[...] = out.astype(out_ref.dtype)
+    rec_out_ref[...] = pltpu.bitcast(new_rec_ckpts, jnp.uint32)
+
+
+def _outer_fused_kernel(
+    t_acc: BucketTables,
+    t_rej: BucketTables,
+    t_mat: BucketTables,
+    qkv_ref,
+    b_ref,
+    a_ref,
+    states_ref,
+    _,
+    weights_ref: memory_ref.WeightRefs,
+    out_ref,
+    states_out_ref,
+    *,
+    cfg: DeferredReplayConfig,
+):
+    del states_out_ref
+    if cfg.is_shared:
+        conv_in_hbm = rec_in_hbm = states_ref
+    else:
+        conv_in_hbm, rec_in_hbm = states_ref
+
+    conv_shape = (cfg.prev_kernel_size, 1, cfg.dim_size)
+    rec_shape = (cfg.num_v_heads, cfg.kq_head_dim, cfg.v_head_dim)
+    replay_shape = (1, cfg.replay_u32_groups, cfg.num_sublanes, cfg.num_lanes)
+    pipe_mode = pl.Buffered(buffer_count=2, use_lookahead=False)
+    bs_part = functools.partial(
+        pl.BlockSpec,
+        memory_space=pltpu.VMEM,
+        index_map=lambda i: (i,),
+        pipeline_mode=pipe_mode,
+    )
+
+    def _run_acc():
+        t = cfg.acc_tile_size
+        gdn_cfg = cfg.to_gdn_config(t)
+        qkv_s = bs_part((t, cfg.window_size, 1, cfg.dim_size))
+        b_s = bs_part((t, cfg.window_size, 1, cfg.aligned_num_v_heads))
+        a_s = bs_part((t, cfg.window_size, 1, cfg.aligned_num_v_heads))
+        out_s = bs_part((t, cfg.window_size, cfg.num_v_heads, cfg.v_head_dim))
+        ci_s = bs_part((t, 1, *conv_shape))
+        ri_s = bs_part((t, 1, *rec_shape))
+        co_s = bs_part((t, 1, *conv_shape))
+        ro_s = bs_part((t, 1, *rec_shape))
+        rep_s = bs_part((t, *replay_shape))
+
+        allocs = (
+            BucketInActRef.input(
+                spec=qkv_s,
+                dtype_or_type=qkv_ref,
+                buffer_count=2,
+                use_lookahead=False,
+                tile_size=t,
+                tables=t_acc,
+            ),
+            BucketInActRef.input(
+                spec=b_s,
+                dtype_or_type=b_ref,
+                buffer_count=2,
+                use_lookahead=False,
+                tile_size=t,
+                tables=t_acc,
+            ),
+            BucketInActRef.input(
+                spec=a_s,
+                dtype_or_type=a_ref,
+                buffer_count=2,
+                use_lookahead=False,
+                tile_size=t,
+                tables=t_acc,
+            ),
+            BucketStateInRef.input(
+                spec=ci_s,
+                dtype_or_type=jnp.float32,
+                buffer_count=2,
+                use_lookahead=False,
+                tile_size=t,
+                tables=t_acc,
+                offset=cfg.conv_hbm_offset,
+                is_replay=False,
+                num_lanes=cfg.num_lanes,
+            ),
+            BucketStateInRef.input(
+                spec=ri_s,
+                dtype_or_type=jnp.uint32,
+                buffer_count=2,
+                use_lookahead=False,
+                tile_size=t,
+                tables=t_acc,
+                offset=cfg.recurrent_hbm_offset,
+                is_replay=False,
+                num_lanes=cfg.num_lanes,
+            ),
+            BucketOutActRef.output(
+                spec=out_s,
+                dtype_or_type=out_ref,
+                buffer_count=2,
+                use_lookahead=False,
+                tile_size=t,
+                tables=t_acc,
+            ),
+            BucketStateOutRef.output(
+                spec=co_s,
+                dtype_or_type=jnp.float32,
+                buffer_count=2,
+                use_lookahead=False,
+                tile_size=t,
+                tables=t_acc,
+                offset=cfg.conv_hbm_offset,
+                out_kind="end",
+                window_size=cfg.window_size,
+                num_lanes=cfg.num_lanes,
+            ),
+            BucketStateOutRef.output(
+                spec=ro_s,
+                dtype_or_type=jnp.uint32,
+                buffer_count=2,
+                use_lookahead=False,
+                tile_size=t,
+                tables=t_acc,
+                offset=cfg.recurrent_hbm_offset,
+                out_kind="end",
+                window_size=cfg.window_size,
+                num_lanes=cfg.num_lanes,
+            ),
+            BucketStateOutRef.output(
+                spec=rep_s,
+                dtype_or_type=jnp.uint32,
+                buffer_count=2,
+                use_lookahead=False,
+                tile_size=t,
+                tables=t_acc,
+                offset=cfg.recurrent_hbm_offset,
+                out_kind="replay",
+                window_size=cfg.window_size,
+                num_lanes=cfg.num_lanes,
+            ),
+        )
+        pipe = pltpu.emit_pipeline(
+            body=functools.partial(_acc_inner_kernel, cfg=cfg, gdn_cfg=gdn_cfg),
+            grid=(t_acc.num_tiles[...],),
+            in_specs=(qkv_s, b_s, a_s, ci_s, ri_s),
+            out_specs=(out_s, co_s, ro_s, rep_s),
+        )
+
+        @pl.with_scoped(allocations=allocs)
+        def _exec(allocations):
+            pipe(
+                qkv_ref,
+                b_ref,
+                a_ref,
+                conv_in_hbm,
+                rec_in_hbm,
+                out_ref,
+                conv_in_hbm,
+                rec_in_hbm,
+                rec_in_hbm,
+                scratches=(t_acc, weights_ref),
+                allocations=allocations,
+            )
+
+        _exec()
+
+    def _run_rej():
+        t = cfg.rej_tile_size
+        gdn_cfg = cfg.to_gdn_config(t)
+        qkv_s = bs_part((t, cfg.window_size, 1, cfg.dim_size))
+        b_s = bs_part((t, cfg.window_size, 1, cfg.aligned_num_v_heads))
+        a_s = bs_part((t, cfg.window_size, 1, cfg.aligned_num_v_heads))
+        out_s = bs_part((t, cfg.window_size, cfg.num_v_heads, cfg.v_head_dim))
+        ci_s = bs_part((t, 1, *conv_shape))
+        ri_s = bs_part((t, 1, *rec_shape))
+        rpi_s = bs_part((t, *replay_shape))
+        co_s = bs_part((t, 2, *conv_shape))
+        ro_s = bs_part((t, 2, *rec_shape))
+        rpo_s = bs_part((t, *replay_shape))
+
+        allocs = (
+            BucketInActRef.input(
+                spec=qkv_s,
+                dtype_or_type=qkv_ref,
+                buffer_count=2,
+                use_lookahead=False,
+                tile_size=t,
+                tables=t_rej,
+            ),
+            BucketInActRef.input(
+                spec=b_s,
+                dtype_or_type=b_ref,
+                buffer_count=2,
+                use_lookahead=False,
+                tile_size=t,
+                tables=t_rej,
+            ),
+            BucketInActRef.input(
+                spec=a_s,
+                dtype_or_type=a_ref,
+                buffer_count=2,
+                use_lookahead=False,
+                tile_size=t,
+                tables=t_rej,
+            ),
+            BucketStateInRef.input(
+                spec=ci_s,
+                dtype_or_type=jnp.float32,
+                buffer_count=2,
+                use_lookahead=False,
+                tile_size=t,
+                tables=t_rej,
+                offset=cfg.conv_hbm_offset,
+                is_replay=False,
+                num_lanes=cfg.num_lanes,
+            ),
+            BucketStateInRef.input(
+                spec=ri_s,
+                dtype_or_type=jnp.uint32,
+                buffer_count=2,
+                use_lookahead=False,
+                tile_size=t,
+                tables=t_rej,
+                offset=cfg.recurrent_hbm_offset,
+                is_replay=False,
+                num_lanes=cfg.num_lanes,
+            ),
+            BucketStateInRef.input(
+                spec=rpi_s,
+                dtype_or_type=jnp.uint32,
+                buffer_count=2,
+                use_lookahead=False,
+                tile_size=t,
+                tables=t_rej,
+                offset=cfg.recurrent_hbm_offset,
+                is_replay=True,
+                num_lanes=cfg.num_lanes,
+            ),
+            BucketOutActRef.output(
+                spec=out_s,
+                dtype_or_type=out_ref,
+                buffer_count=2,
+                use_lookahead=False,
+                tile_size=t,
+                tables=t_rej,
+            ),
+            BucketStateOutRef.output(
+                spec=co_s,
+                dtype_or_type=jnp.float32,
+                buffer_count=2,
+                use_lookahead=False,
+                tile_size=t,
+                tables=t_rej,
+                offset=cfg.conv_hbm_offset,
+                out_kind="commit_and_end",
+                window_size=cfg.window_size,
+                num_lanes=cfg.num_lanes,
+            ),
+            BucketStateOutRef.output(
+                spec=ro_s,
+                dtype_or_type=jnp.uint32,
+                buffer_count=2,
+                use_lookahead=False,
+                tile_size=t,
+                tables=t_rej,
+                offset=cfg.recurrent_hbm_offset,
+                out_kind="commit_and_end",
+                window_size=cfg.window_size,
+                num_lanes=cfg.num_lanes,
+            ),
+            BucketStateOutRef.output(
+                spec=rpo_s,
+                dtype_or_type=jnp.uint32,
+                buffer_count=2,
+                use_lookahead=False,
+                tile_size=t,
+                tables=t_rej,
+                offset=cfg.recurrent_hbm_offset,
+                out_kind="replay",
+                window_size=cfg.window_size,
+                num_lanes=cfg.num_lanes,
+            ),
+        )
+        pipe = pltpu.emit_pipeline(
+            body=functools.partial(_rej_inner_kernel, cfg=cfg, gdn_cfg=gdn_cfg),
+            grid=(t_rej.num_tiles[...],),
+            in_specs=(qkv_s, b_s, a_s, ci_s, ri_s, rpi_s),
+            out_specs=(out_s, co_s, ro_s, rpo_s),
+        )
+
+        @pl.with_scoped(allocations=allocs)
+        def _exec(allocations):
+            pipe(
+                qkv_ref,
+                b_ref,
+                a_ref,
+                conv_in_hbm,
+                rec_in_hbm,
+                rec_in_hbm,
+                out_ref,
+                conv_in_hbm,
+                rec_in_hbm,
+                rec_in_hbm,
+                scratches=(t_rej, weights_ref),
+                allocations=allocations,
+            )
+
+        _exec()
+
+    def _run_mat():
+        t = cfg.mat_tile_size
+        gdn_cfg = cfg.to_gdn_config(t)
+        qkv_s = bs_part((t, cfg.window_size, 1, cfg.dim_size))
+        b_s = bs_part((t, cfg.window_size, 1, cfg.aligned_num_v_heads))
+        a_s = bs_part((t, cfg.window_size, 1, cfg.aligned_num_v_heads))
+        out_s = bs_part((t, cfg.window_size, cfg.num_v_heads, cfg.v_head_dim))
+        ci_s = bs_part((t, 1, *conv_shape))
+        ri_s = bs_part((t, 1, *rec_shape))
+        rpi_s = bs_part((t, *replay_shape))
+        co_s = bs_part((t, cfg.window_size, *conv_shape))
+        ro_s = bs_part((t, cfg.window_size, *rec_shape))
+
+        allocs = (
+            BucketInActRef.input(
+                spec=qkv_s,
+                dtype_or_type=qkv_ref,
+                buffer_count=2,
+                use_lookahead=False,
+                tile_size=t,
+                tables=t_mat,
+            ),
+            BucketInActRef.input(
+                spec=b_s,
+                dtype_or_type=b_ref,
+                buffer_count=2,
+                use_lookahead=False,
+                tile_size=t,
+                tables=t_mat,
+            ),
+            BucketInActRef.input(
+                spec=a_s,
+                dtype_or_type=a_ref,
+                buffer_count=2,
+                use_lookahead=False,
+                tile_size=t,
+                tables=t_mat,
+            ),
+            BucketStateInRef.input(
+                spec=ci_s,
+                dtype_or_type=jnp.float32,
+                buffer_count=2,
+                use_lookahead=False,
+                tile_size=t,
+                tables=t_mat,
+                offset=cfg.conv_hbm_offset,
+                is_replay=False,
+                num_lanes=cfg.num_lanes,
+            ),
+            BucketStateInRef.input(
+                spec=ri_s,
+                dtype_or_type=jnp.uint32,
+                buffer_count=2,
+                use_lookahead=False,
+                tile_size=t,
+                tables=t_mat,
+                offset=cfg.recurrent_hbm_offset,
+                is_replay=False,
+                num_lanes=cfg.num_lanes,
+            ),
+            BucketStateInRef.input(
+                spec=rpi_s,
+                dtype_or_type=jnp.uint32,
+                buffer_count=2,
+                use_lookahead=False,
+                tile_size=t,
+                tables=t_mat,
+                offset=cfg.recurrent_hbm_offset,
+                is_replay=True,
+                num_lanes=cfg.num_lanes,
+            ),
+            BucketOutActRef.output(
+                spec=out_s,
+                dtype_or_type=out_ref,
+                buffer_count=2,
+                use_lookahead=False,
+                tile_size=t,
+                tables=t_mat,
+            ),
+            BucketStateOutRef.output(
+                spec=co_s,
+                dtype_or_type=jnp.float32,
+                buffer_count=2,
+                use_lookahead=False,
+                tile_size=t,
+                tables=t_mat,
+                offset=cfg.conv_hbm_offset,
+                out_kind="materialize",
+                window_size=cfg.window_size,
+                num_lanes=cfg.num_lanes,
+            ),
+            BucketStateOutRef.output(
+                spec=ro_s,
+                dtype_or_type=jnp.uint32,
+                buffer_count=2,
+                use_lookahead=False,
+                tile_size=t,
+                tables=t_mat,
+                offset=cfg.recurrent_hbm_offset,
+                out_kind="materialize",
+                window_size=cfg.window_size,
+                num_lanes=cfg.num_lanes,
+            ),
+        )
+        pipe = pltpu.emit_pipeline(
+            body=functools.partial(_mat_inner_kernel, cfg=cfg, gdn_cfg=gdn_cfg),
+            grid=(t_mat.num_tiles[...],),
+            in_specs=(qkv_s, b_s, a_s, ci_s, ri_s, rpi_s),
+            out_specs=(out_s, co_s, ro_s),
+        )
+
+        @pl.with_scoped(allocations=allocs)
+        def _exec(allocations):
+            pipe(
+                qkv_ref,
+                b_ref,
+                a_ref,
+                conv_in_hbm,
+                rec_in_hbm,
+                rec_in_hbm,
+                out_ref,
+                conv_in_hbm,
+                rec_in_hbm,
+                scratches=(t_mat, weights_ref),
+                allocations=allocations,
+            )
+
+        _exec()
+
+    @pl.when(t_acc.num_tiles[...] > 0)
+    def _do_acc():
+        _run_acc()
+
+    @pl.when(t_rej.num_tiles[...] > 0)
+    def _do_rej():
+        _run_rej()
+
+    @pl.when(t_mat.num_tiles[...] > 0)
+    def _do_mat():
+        _run_mat()
+
+
+def run_spec_deferred_replay_batched(
+    qkv: jax.Array,  # [batch_size, qkv_cols >= dim]
+    b: jax.Array,  # [batch_size, n_v]
+    a: jax.Array,  # [batch_size, n_v]
+    states: jax.Array | tuple[jax.Array, jax.Array],
+    conv_weight: jax.Array,  # [dim, 1, kernel_size]
+    conv_bias: jax.Array | None,
+    a_log: jax.Array,  # [n_v]
+    dt_bias: jax.Array,  # [n_v]
+    query_start_loc: jax.Array,  # [num_seqs + 1]
+    state_indices: jax.Array,  # [num_seqs]
+    ckpt_indices: jax.Array,  # [num_seqs, 4]
+    read_offsets: jax.Array,  # [num_seqs]
+    replay_meta: jax.Array,  # [num_seqs] in {0, 1, 2}
+    must_materialize: jax.Array,  # [num_seqs] in {0, 1}
+    seq_lens: jax.Array,  # [num_seqs]
+    end_seq: jax.Array,  # () or (1,) int32
+    *,
+    mode: str,
+    n_kq: int,
+    n_v: int,
+    d_k: int,
+    d_v: int,
+    kernel_size: int = 4,
+    num_spec_tokens: int = 3,
+    compute_precision: jnp.dtype = jnp.float32,
+    is_shared: bool = True,
+    zero_initialize_out: bool = False,
+    acc_tile_size: int = 4,
+    rej_tile_size: int = 4,
+    dot_precision: jax.lax.Precision = jax.lax.Precision.DEFAULT,
+) -> tuple[jax.Array | tuple[jax.Array, jax.Array], jax.Array]:
+    """Run 1-phase deferred-replay GDN speculative verification across Buckets A/B/C."""
+    del compute_precision, state_indices
+    if mode not in ("wy", "rec"):
+        raise ValueError(f"Unsupported mode {mode!r}; expected 'wy' or 'rec'")
+    if num_spec_tokens != 3 or kernel_size != 4:
+        raise NotImplementedError(
+            f"Deferred replay requires num_spec_tokens=3, kernel_size=4; "
+            f"got num_spec_tokens={num_spec_tokens}, kernel_size={kernel_size}."
+        )
+
+    batch_size, qkv_cols = qkv.shape
+    dim = 2 * n_kq * d_k + n_v * d_v
+    assert qkv_cols >= dim, f"qkv cols ({qkv_cols}) must be >= dim ({dim})"
+    act_out_dtype = jnp.dtype(qkv.dtype)
+    tpu_info = pltpu.get_tpu_info()
+    num_lanes = tpu_info.num_lanes
+    num_sublanes = tpu_info.num_sublanes
+    window_size = num_spec_tokens + 1
+
+    qkv_rows_128, qkv_groups, ba_groups, rep_groups, rep_granules = _get_replay_layout(
+        dim, n_v, num_spec_tokens, num_lanes, num_sublanes
+    )
+    rec_granules = (n_v * d_k * d_v) // num_lanes
+    if rep_granules > rec_granules:
+        raise ValueError(
+            f"Replay buffer ({rep_granules} granules) exceeds state slot "
+            f"({rec_granules})."
+        )
+
+    conv_hbm_offset = rec_granules if is_shared else 0
+    cfg = DeferredReplayConfig(
+        mode=mode,
+        batch_size=batch_size,
+        dim_size=dim,
+        kernel_size=kernel_size,
+        window_size=window_size,
+        num_spec_tokens=num_spec_tokens,
+        num_kq_heads=n_kq,
+        num_v_heads=n_v,
+        kq_head_dim=d_k,
+        v_head_dim=d_v,
+        acc_tile_size=min(acc_tile_size, batch_size, seq_lens.size),
+        rej_tile_size=min(rej_tile_size, batch_size, seq_lens.size),
+        mat_tile_size=1,
+        qkv_rows_128=qkv_rows_128,
+        qkv_u32_groups=qkv_groups,
+        ba_u32_groups=ba_groups,
+        replay_u32_groups=rep_groups,
+        replay_granules=rep_granules,
+        is_shared=is_shared,
+        recurrent_hbm_offset=0,
+        conv_hbm_offset=conv_hbm_offset,
+        num_lanes=num_lanes,
+        num_sublanes=num_sublanes,
+        act_out_dtype=act_out_dtype,
+        compute_precision=dot_precision,
+    )
+
+    conv_state_shape = None
+    if not is_shared:
+        assert isinstance(states, tuple) and len(states) == 2
+        conv_state_shape = states[0].shape
+        states = (states[0].reshape(-1, kernel_size - 1, 1, dim), states[1])
+
+    qkv_in = qkv[:, :dim] if qkv_cols > dim else qkv
+    q3 = qkv_in.astype(jnp.float32).reshape(batch_size, 1, dim)
+    nv_pad = cfg.aligned_num_v_heads - n_v
+    b3 = jnp.pad(b.astype(jnp.float32), ((0, 0), (0, nv_pad))).reshape(
+        batch_size, 1, cfg.aligned_num_v_heads
+    )
+    a3 = jnp.pad(a.astype(jnp.float32), ((0, 0), (0, nv_pad))).reshape(
+        batch_size, 1, cfg.aligned_num_v_heads
+    )
+
+    conv_w = conv_weight.swapaxes(0, 2).astype(jnp.float32)
+    conv_b = conv_bias.astype(jnp.float32) if conv_bias is not None else None
+    weights = memory_ref.WeightRefs(
+        conv=memory_ref.ConvWeightsRef(weight=conv_w, bias=conv_b),
+        gdn=memory_ref.GDNWeightsRef(a_log=a_log, dt_bias=dt_bias),
+    )
+
+    t_acc, t_rej, t_mat = _compute_partition_tables(
+        cfg=cfg,
+        seq_lens=seq_lens,
+        query_start_loc=query_start_loc,
+        ckpt_indices=ckpt_indices,
+        read_offsets=read_offsets,
+        replay_meta=replay_meta,
+        must_materialize=must_materialize,
+        end_seq=end_seq,
+    )
+
+    smem_spec = pl.BlockSpec(memory_space=pltpu.SMEM)
+    vmem_spec = pl.BlockSpec(memory_space=pltpu.VMEM)
+    hbm_spec = pl.BlockSpec(memory_space=pltpu.HBM)
+
+    in_act = (
+        jnp.zeros((batch_size, n_v, d_v), dtype=act_out_dtype)
+        if zero_initialize_out
+        else None
+    )
+    out_shape = jax.ShapeDtypeStruct((batch_size, n_v, d_v), act_out_dtype)
+    in_out_spec = hbm_spec if in_act is not None else None
+    vmem_limit = int(0.90 * tpu_info.vmem_capacity_bytes)
+
+    state_leaves = len(jax.tree.leaves(states))
+    state_pos = len(jax.tree.leaves((t_acc, t_rej, t_mat))) + 3
+    aliases = {state_pos + i: 1 + i for i in range(state_leaves)}
+    if in_act is not None:
+        aliases[state_pos + state_leaves] = 0
+
+    out_states, out = pl.pallas_call(
+        functools.partial(_outer_fused_kernel, cfg=cfg),
+        out_shape=(out_shape, states),
+        in_specs=(
+            jax.tree.map(lambda _: smem_spec, t_acc),
+            jax.tree.map(lambda _: smem_spec, t_rej),
+            jax.tree.map(lambda _: smem_spec, t_mat),
+            hbm_spec,
+            hbm_spec,
+            hbm_spec,
+            jax.tree.map(lambda _: hbm_spec, states),
+            in_out_spec,
+            jax.tree.map(lambda _: vmem_spec, weights),
+        ),
+        out_specs=(hbm_spec, jax.tree.map(lambda _: hbm_spec, states)),
+        input_output_aliases=aliases,
+        compiler_params=pltpu.CompilerParams(
+            disable_bounds_checks=True,
+            vmem_limit_bytes=vmem_limit,
+        ),
+        name=f"spec_deferred_replay_{mode}_a{cfg.acc_tile_size}_r{cfg.rej_tile_size}",
+    )(t_acc, t_rej, t_mat, q3, b3, a3, states, in_act, weights)[::-1]
+
+    if conv_state_shape is not None:
+        out_states = (out_states[0].reshape(conv_state_shape), out_states[1])
+    return out_states, out
