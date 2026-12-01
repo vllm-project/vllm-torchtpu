@@ -186,6 +186,9 @@ def block_topk(
     block_width, blocks, fetch_limit, fetch_block, resident, buffers = plan
     fold = block_size // maxima_block
     fine = fetch_block != block_size
+    # A short row can stage its visible scores alongside the supplied maxima.
+    # This replaces one scattered DMA per selected block with a single row read.
+    cache_live_scores = fine or (given and fold == 1 and not publish)
     candidates = fetch_limit * fetch_block
     if given and (
         maxima.dtype != jnp.float32
@@ -228,14 +231,18 @@ def block_topk(
     units = min(
         width // alignment, available // (alignment + alignment // maxima_block)
     )
-    capacity = max(0, units // maxima_block) * maxima_block * alignment if fine else 0
+    capacity = (
+        max(0, units // maxima_block) * maxima_block * alignment
+        if cache_live_scores
+        else 0
+    )
     fine_slots = pl.cdiv(capacity, maxima_block)
     # Use full-size ping-pong DMAs when the shared row arena already fits both.
     fold_chunk = staged // 2
     if fine and capacity + fine_slots >= block_width + 2 * staged:
         fold_chunk = staged
         score_words = 2 * staged
-    if fine:
+    if cache_live_scores:
         # Reserve the same spill allowance as the SparseCore radix window.
         arena_size = max(block_width + score_words, capacity + fine_slots)
         storage = dict(arena=pltpu.VMEM((arena_size,), jnp.float32))
@@ -302,7 +309,7 @@ def block_topk(
         maxima_ref, (out_ref, *publish_refs) = (
             (refs[0], refs[1:]) if given else (None, refs)
         )
-        if fine:
+        if cache_live_scores:
             assert arena is not None
             maxima = arena.at[pl.ds(0, block_width)]
             score_buffers = arena.at[pl.ds(block_width, score_words)]
@@ -518,10 +525,10 @@ def block_topk(
 
             def shortlist_resident():
                 assert maxima_ref is not None and arena is not None
-                fine_blocks = pl.cdiv(tokens, maxima_block)
-                chunks = pl.cdiv(fine_blocks, lanes)
+                live_blocks = pl.cdiv(tokens, maxima_block)
+                chunks = pl.cdiv(live_blocks, lanes)
                 scores_size = pl.cdiv(tokens, alignment) * alignment
-                maxima_size = pl.cdiv(fine_blocks, alignment) * alignment
+                maxima_size = pl.cdiv(live_blocks, alignment) * alignment
                 read = pltpu.make_async_copy(
                     score_ref.at[row_id, pl.ds(0, scores_size)],
                     arena.at[pl.ds(fine_slots, scores_size)],
@@ -537,27 +544,31 @@ def block_topk(
                         maxima_sem,
                     ).wait()
 
-                def fine_values(i):
+                def block_values(i):
                     ids = radix.positions(i)
-                    vals = jnp.where(
-                        ids < fine_blocks, arena[pl.ds(i * lanes, lanes)], -jnp.inf
-                    )
-                    return jnp.where(ids == fine_blocks - 1, jnp.inf, vals)
+                    vals = arena[pl.ds(i * lanes, lanes)]
+                    vals = jnp.where(ids < live_blocks, vals, -jnp.inf)
+                    if publish:
+                        vals = jnp.where(ids == live_blocks - 1, jnp.inf, vals)
+                    return vals
 
                 staged_max = arena.at[pl.ds(0, fine_slots)]
-                radix.prepare(staged_max, chunks, fine_values, unroll=8)
-                publish_copy = publish_ids(staged_max, chunks, row_id)
+                radix.prepare(staged_max, chunks, block_values, unroll=8)
+                publish_copy = (
+                    publish_ids(staged_max, chunks, row_id) if publish else None
+                )
                 chosen = radix.select(
                     staged_max, chunks, block_ids.at[pl.ds(0, fetch_limit)]
                 )
-                publish_copy.wait()
+                if publish_copy is not None:
+                    publish_copy.wait()
                 pl.when(tokens > 0)(read.wait)
                 return chosen
 
             fits = tokens <= capacity
             chosen_blocks = (
                 jax.lax.cond(fits, shortlist_resident, shortlist_blocks)
-                if fine
+                if cache_live_scores
                 else shortlist_blocks()
             )
 
@@ -578,7 +589,7 @@ def block_topk(
                     block_ids,
                 )
 
-            if fine:
+            if cache_live_scores:
                 pl.when(~fits)(fetch_selected)
             elif not resident:
                 fetch_selected()
@@ -600,7 +611,7 @@ def block_topk(
                 vals = plsc.load_gather(arena, [fine_slots + jnp.where(valid, ids, 0)])
                 return jnp.where(valid, vals, -jnp.inf)
 
-            if fine:
+            if cache_live_scores:
                 jax.lax.cond(
                     fits,
                     lambda: radix.prepare(keys, key_chunks, resident_values),
