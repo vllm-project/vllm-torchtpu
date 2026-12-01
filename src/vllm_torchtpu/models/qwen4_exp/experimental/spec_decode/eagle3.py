@@ -35,6 +35,7 @@ from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.model_loader import get_model_loader
 from vllm.v1.kv_cache_interface import FullAttentionSpec
 
+from vllm_torchtpu.layers.adapter import token_padding
 from vllm_torchtpu.layers.adapter.pipelined_fused_moe import (
     fixed_moe_collection_chunks,
 )
@@ -913,6 +914,7 @@ class Eagle3Proposer(_SharedEagle3Proposer):
         self._draft_md_cache.pop(id(chunk), None)
 
         num_tokens = input_ids.shape[0]
+        self._mark_draft_padding(chunk.num_reqs, num_tokens)
         with (
             set_model_tag("eagle_head"),
             set_forward_context(
@@ -1386,6 +1388,33 @@ class Eagle3Proposer(_SharedEagle3Proposer):
         ).argmax(dim=-1)
         return (draft_id + d2t[draft_id]).to(torch.int32)
 
+    def _mark_draft_padding(self, num_valid: int, num_rows: int) -> None:
+        """VLLM_TPU_MTP_DRAFT_PADDING_MASK: the MoE padding mask for a draft
+        forward over ``num_rows`` rows of which the first ``num_valid`` are
+        real, so padded draft rows get zero route weight. The next target
+        forward writes its own (_token_padding_update)."""
+        state = token_padding._padding_state
+        if not envs.VLLM_TPU_MTP_DRAFT_PADDING_MASK or state is None:
+            return
+        update_from_device = getattr(state, "update_from_device", None)
+        if update_from_device is None:
+            state.update(num_valid, num_rows)
+            return
+        length = state.local_padding_mask.shape[0]
+
+        def build() -> torch.Tensor:
+            host = torch.zeros(length, dtype=torch.bool)
+            host[num_valid:num_rows] = True
+            return host
+
+        update_from_device(
+            num_valid,
+            num_rows,
+            lambda: self._device_constant(
+                ("draft_padding", num_valid, num_rows, length), build
+            ),
+        )
+
     def _device_constant(self, key, build) -> torch.Tensor:
         """A small read-only device tensor that depends only on `key` (e.g.
         the request count), uploaded once instead of every step."""
@@ -1651,6 +1680,22 @@ class Eagle3Proposer(_SharedEagle3Proposer):
             rejected_np_per_chunk.append(
                 None if isinstance(num_rejected, torch.Tensor) else num_rejected
             )
+            capacity_rows = (
+                (
+                    self._seed_extras[id(chunk)][0]
+                    if id(chunk) in self._seed_extras
+                    else self._padded_draft_rows(
+                        last_token_indices, self._draft_rows_len(chunk)
+                    )
+                )
+                if self._draft_rows
+                else None
+            )
+            if capacity_rows is not None:
+                # VLLM_TPU_MTP_DRAFT_PADDING_MASK: step 0 evaluates the
+                # capacity rows; the ones past the chunk's requests are MoE
+                # padding.
+                self._mark_draft_padding(chunk.num_reqs, capacity_rows.shape[0])
             last_hidden, hidden = self._forward_draft(
                 chunk=chunk,
                 input_ids=input_ids,
@@ -1660,17 +1705,7 @@ class Eagle3Proposer(_SharedEagle3Proposer):
                 seq_lens_delta=0,
                 num_rejected_np=rejected_np_per_chunk[ci],
                 num_tokens_padded=input_ids.shape[0],
-                draft_rows=(
-                    (
-                        self._seed_extras[id(chunk)][0]
-                        if id(chunk) in self._seed_extras
-                        else self._padded_draft_rows(
-                            last_token_indices, self._draft_rows_len(chunk)
-                        )
-                    )
-                    if self._draft_rows
-                    else None
-                ),
+                draft_rows=capacity_rows,
             )
             if self._draft_rows:
                 # Back from the fixed draft_rows length to the p carry rows.
