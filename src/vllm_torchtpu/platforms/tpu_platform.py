@@ -659,6 +659,29 @@ def _register_tpu_kv_connectors() -> None:
         KVConnectorFactory.register_connector(name, module_path, name)
 
 
+def default_compile_sizes(vllm_config: "VllmConfig") -> list[int]:
+    """The token buckets TPU compiles when ``compile_sizes`` is unset: powers
+    of two from 16 up to the token budget, plus TPU_TOKEN_BUCKET_EXTRA and
+    TPU_TOKEN_BUCKET_LINEAR's sizes. A model config hook may set
+    ``compile_sizes`` from these (it runs before the platform)."""
+    scheduler_config = vllm_config.scheduler_config
+    budget = scheduler_config.max_num_batched_tokens
+    extra_bucket_sizes = list(envs.TPU_TOKEN_BUCKET_EXTRA)
+    if envs.TPU_TOKEN_BUCKET_LINEAR:
+        extra_bucket_sizes += _get_linear_token_paddings(
+            budget,
+            vllm_config.model_config.max_model_len + scheduler_config.max_num_seqs,
+        )
+    max_token_size = budget
+    if is_interleaved_pcp_manager_enabled(vllm_config):
+        max_token_size = max(max_token_size, pcp_streaming_local_token_multiple())
+    return _get_token_paddings(
+        min_token_size=16,
+        max_token_size=max_token_size,
+        extra_bucket_sizes=extra_bucket_sizes,
+    )
+
+
 class TpuPlatform(Platform):
     # Registered via the `vllm.platform_plugins` entry point in pyproject.toml.
     _enum = PlatformEnum.OOT
@@ -1246,27 +1269,8 @@ class TpuPlatform(Platform):
         # TPUModelRunner. These are the exact shapes PiecewiseBackend
         # will compile for.
         if compilation_config.compile_sizes is None:
-            scheduler_config = vllm_config.scheduler_config
-            budget = scheduler_config.max_num_batched_tokens
-            extra_bucket_sizes = list(envs.TPU_TOKEN_BUCKET_EXTRA)
-            if envs.TPU_TOKEN_BUCKET_LINEAR:
-                extra_bucket_sizes += _get_linear_token_paddings(
-                    budget,
-                    vllm_config.model_config.max_model_len
-                    + scheduler_config.max_num_seqs,
-                )
-            max_token_size = budget
-            if is_interleaved_pcp_manager_enabled(vllm_config):
-                max_token_size = max(
-                    max_token_size, pcp_streaming_local_token_multiple()
-                )
             compilation_config.compile_sizes = cast(
-                list[int | str],
-                _get_token_paddings(
-                    min_token_size=16,
-                    max_token_size=max_token_size,
-                    extra_bucket_sizes=extra_bucket_sizes,
-                ),
+                list[int | str], default_compile_sizes(vllm_config)
             )
         else:
             # TPU never expands vLLM's "cudagraph_capture_sizes" placeholder
