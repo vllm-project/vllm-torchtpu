@@ -32,6 +32,10 @@ export PYTHONUNBUFFERED=1 PYTHONNOUSERSITE=1
 # The shared CI image preloads tcmalloc; heap trimming requires glibc malloc.
 export TPU_RECLAIM_COMPILE_MEMORY=0
 launch_args=()
+if [[ "$scenario" == encoder_extend || "$scenario" == decode_dp16 ]]; then
+  export TPU_PRECOMPILE_TRACE_FIRST=1 TPU_PRECOMPILE_BIGGEST_FIRST=1
+  launch_args+=(--peer-replay)
+fi
 if [[ "$scenario" == decode_dp16 ]]; then
   # Match the validated EP16 recipe on both hosts, before Python starts.
   export LD_PRELOAD="" TPU_RECLAIM_COMPILE_MEMORY=1

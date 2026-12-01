@@ -120,7 +120,7 @@ server shutdown. Compiled callables remain reusable within the server process.
 No cache directory or GCS cache mount is needed. The launcher no longer accepts
 `--cache-dir` or `--cache-mode`; use a separate cache experiment for reuse tests.
 
-For cold precompile sharing on a single host, add `--peer-replay`.
+For host-local cold precompile sharing, add `--peer-replay`.
 Each stage and token bucket has a local owner. Other ranks can load the
 owner's compiled artifact when their graph and input layouts match. The
 vLLM and TorchInductor cache directories are created fresh for this launch
@@ -146,6 +146,8 @@ prefill wave; the server must have been started with a profiler configuration.
 
 ### CI coverage
 
+The four-chip prefill and eight-chip DP16 decode CI recipes use trace-first
+peer replay with fresh scratch on each host.
 The cases in `.buildkite/pipeline_dsv41.yml` each start one serving session with
 persistent compilation caches disabled and no profile: prefill runs one warmup
 plus five formal rounds; decode runs one warmup plus one formal round.
