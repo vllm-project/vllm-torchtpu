@@ -2513,11 +2513,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # K25 decode glue, "+"-joined, read at trace time, bit-identical:
     # "merge" weights the DCP partials for the reduce-scatter merge in one
-    # Pallas pass (`msa_dcp_heads.weight_partials`); "fold" folds decode index
-    # heads by a one-hot matmul instead of a gather (`msa.fold_index_heads`);
-    # "kmaj" makes the MoE counting sort emit the bounded one-hot kernels'
-    # [topk, T] revert indices directly; "mergeh" = "merge" with head-major
-    # weights, "mergeb<n>" its rows/heads per grid step.
+    # Pallas pass (`msa_dcp_heads.weight_partials`, 64..1024 rows); "fold"
+    # folds decode index heads by a one-hot matmul instead of a gather
+    # (`msa.fold_index_heads`, <= 512 folded rows).
     "TPU_MINIMAX_M3_DECODE_GLUE_K25": lambda: os.getenv(
         "TPU_MINIMAX_M3_DECODE_GLUE_K25", ""
     ),

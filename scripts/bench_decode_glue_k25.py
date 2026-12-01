@@ -54,7 +54,7 @@ ROWS, HEADS, D, HIDDEN, EXPERTS, LOCAL, TOPK = 8, 32, 128, 6144, 128, 16, 4
 def _parse():
     p = argparse.ArgumentParser()
     p.add_argument("--tokens", default="32,64,96,128")
-    p.add_argument("--arms", default="base=,k25=merge+fold+kmaj")
+    p.add_argument("--arms", default="base=,k25=merge+fold")
     p.add_argument("--parts", default="merge,fold,moe")
     p.add_argument("--layers", type=int, default=16)
     p.add_argument("--iters", type=int, default=8)
