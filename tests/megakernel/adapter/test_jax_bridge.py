@@ -358,6 +358,16 @@ def test_sharded_jax_callable_groups_operands_by_spec_and_donation(
             input_partition_specs=specs,
             output_partition_specs=(P(), P()),
         )
+    for bad_idx in (-1, len(specs)):
+        with pytest.raises(ValueError, match="donate_argnums .* out of range"):
+            sharded_jax_callable(
+                "mk_tests::bad_donate",
+                fn,
+                mesh=_mesh(),
+                input_partition_specs=specs,
+                output_partition_specs=(P(), P()),
+                donate_argnums=(2, bad_idx),
+            )
 
 
 JAX_TOY_PLUGIN = '''

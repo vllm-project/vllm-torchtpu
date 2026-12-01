@@ -84,6 +84,11 @@ def sharded_jax_callable(
     if name.count("::") != 1:
         raise ValueError(f"op name {name!r} must be 'namespace::op', with one '::'")
     in_specs = tuple(input_partition_specs)
+    bad = [i for i in donate_argnums or () if not 0 <= i < len(in_specs)]
+    if bad:
+        raise ValueError(
+            f"donate_argnums {bad} out of range for {len(in_specs)} operands"
+        )
     donated = set(donate_argnums or ())
     group_of: dict[tuple[P, bool], int] = {}
     members: list[list[int]] = []
