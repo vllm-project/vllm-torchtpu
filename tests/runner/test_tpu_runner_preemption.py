@@ -226,6 +226,10 @@ def test_request_skipped_by_zero_token_step_rejoins_with_settled_drafts():
     runner._mamba_offset_seeded = set()
     runner._mamba_slot_by_req_id = {}
     runner._free_mamba_slots = []
+    # The ported steady-decode and n-gram fields.
+    runner.speculative_config = None
+    runner._decode_carry = None
+    runner._steady_next = None
 
     # vLLM after the drafts' output: prompt + [5, 71] computed, three output
     # tokens; the bonus 72 is the next input.

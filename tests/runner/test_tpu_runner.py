@@ -3670,6 +3670,8 @@ def test_zero_token_step_settles_async_results(has_kv_transfer):
         ),
         kv_connector_no_forward=lambda _so, _config: "no-forward",
         vllm_config=None,
+        # The ported steady decode: a zero-token step carries nothing.
+        _take_steady_decode_carry=lambda _so: None,
     )
     runner._unmap_disjoint_async_results = (
         lambda: TPUModelRunner._unmap_disjoint_async_results(runner)
@@ -4265,13 +4267,11 @@ def _steady_scheduler_output(**overrides):
         total_num_scheduled_tokens=2,
         scheduled_new_reqs=[],
         scheduled_spec_decode_tokens={},
-        scheduled_cached_reqs=SimpleNamespace(
-            resumed_req_ids=set(), new_block_ids=[None, None]
-        ),
+        scheduled_cached_reqs=SimpleNamespace(new_block_ids=[None, None]),
     )
     for key, value in overrides.items():
-        target = out.scheduled_cached_reqs if key in ("resumed", "blocks") else out
-        name = {"resumed": "resumed_req_ids", "blocks": "new_block_ids"}.get(key, key)
+        target = out.scheduled_cached_reqs if key == "blocks" else out
+        name = {"blocks": "new_block_ids"}.get(key, key)
         setattr(target, name, value)
     return out
 
@@ -4287,7 +4287,6 @@ _VERIFY = {
     [
         ({}, ["a", "b"], 0, True),
         ({"blocks": [None, ([7],)]}, ["a", "b"], 0, False),
-        ({"resumed": {"b"}}, ["a", "b"], 0, False),
         ({"scheduled_new_reqs": [object()]}, ["a", "b"], 0, False),
         ({"scheduled_spec_decode_tokens": {"a": [1]}}, ["a", "b"], 0, False),
         ({"total_num_scheduled_tokens": 3}, ["a", "b"], 0, False),

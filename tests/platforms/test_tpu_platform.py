@@ -451,6 +451,7 @@ class TestTpuPlatform:
             rejection_sample_method="standard", method="ngram"
         )
         vllm_config.speculative_config.use_eagle.return_value = False
+        vllm_config.speculative_config.use_ngram_gpu.return_value = False
         vllm_config.scheduler_config.async_scheduling = True
         with pytest.raises(
             NotImplementedError,
@@ -461,7 +462,7 @@ class TestTpuPlatform:
     @pytest.mark.parametrize(
         ("method", "async_scheduling", "message"),
         [
-            ("ngram", True, "Async scheduling with speculative method 'ngram'"),
+            ("ngram", True, "Async scheduling with ngram-based speculative decoding"),
             ("ngram_gpu", True, None),
             ("ngram_gpu", False, "async scheduling only"),
         ],

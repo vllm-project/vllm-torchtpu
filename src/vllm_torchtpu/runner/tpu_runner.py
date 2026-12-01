@@ -3283,7 +3283,6 @@ class TPUModelRunner(GPUModelRunner):
             or len(spec_tokens) != (n if k else 0)
             or any(len(ids) != k for ids in spec_tokens.values())
             or scheduler_output.scheduled_new_reqs
-            or cached.resumed_req_ids
             or any(ids is not None for ids in cached.new_block_ids)
             or tuple(batch.req_ids[: batch.num_reqs]) != carry.req_ids
         ):
