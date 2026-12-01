@@ -1373,6 +1373,19 @@ def test_fixed_chunk_buckets_scales_for_sequence_parallel_moe(monkeypatch):
         assert pfm.collection_chunks(512, 8, is_sequence_parallel=True) == (2, 256)
         assert pfm.collection_chunks(4, 8, is_sequence_parallel=True) == (2, 2)
 
+    # A bucket that does not split evenly across TP never reaches here:
+    # `_configure_sequence_parallel_moe` drops it from the compile sizes.
+    with pfm.fixed_moe_collection_chunks([16, 20]), pytest.raises(AssertionError):
+        pfm.collection_chunks(2, 8, is_sequence_parallel=True)
+
+    # DP=2, TP=4, EP=8: scaling uses tp_size (4), not parallel_size (8), so
+    # local shard lengths are [4, 8, ..., 1024]. Max global = 8192 needs 4
+    # chunks; 2 is the most that leaves the 4-row shard 2 rows per chunk.
+    monkeypatch.setattr(pfm, "get_tp_group", lambda: _MockCollectiveGroup(4, 0))
+    with pfm.fixed_moe_collection_chunks([16, 32, 64, 512, 4096]):
+        assert pfm.collection_chunks(1024, 8, is_sequence_parallel=True) == (2, 512)
+        assert pfm.collection_chunks(4, 8, is_sequence_parallel=True) == (2, 2)
+
 
 def test_sequence_parallel_fixed_chunks_never_split_a_shard_into_single_rows(
     monkeypatch,
@@ -1394,19 +1407,6 @@ def test_sequence_parallel_fixed_chunks_never_split_a_shard_into_single_rows(
     assert pfm.fixed_chunk_count([8, 16, 128], 8, 64, min_chunk_rows=2) == 4
     assert pfm.fixed_chunk_count([8, 16, 128], 8, 64) == 8
     assert pfm.fixed_chunk_count([3, 9], 8, 8, min_chunk_rows=2) == 1
-
-    # A bucket that does not split evenly across TP never reaches here:
-    # `_configure_sequence_parallel_moe` drops it from the compile sizes.
-    with pfm.fixed_moe_collection_chunks([16, 20]), pytest.raises(AssertionError):
-        pfm.collection_chunks(2, 8, is_sequence_parallel=True)
-
-    # DP=2, TP=4, EP=8: scaling uses tp_size (4), not parallel_size (8), so
-    # local shard lengths are [4, 8, ..., 1024]. Max global = 8192 needs 4
-    # chunks; 2 is the most that leaves the 4-row shard 2 rows per chunk.
-    monkeypatch.setattr(pfm, "get_tp_group", lambda: _MockCollectiveGroup(4, 0))
-    with pfm.fixed_moe_collection_chunks([16, 32, 64, 512, 4096]):
-        assert pfm.collection_chunks(1024, 8, is_sequence_parallel=True) == (2, 512)
-        assert pfm.collection_chunks(4, 8, is_sequence_parallel=True) == (2, 2)
 
 
 def test_fixed_chunk_count_row_floor_uses_the_smallest_bucket():

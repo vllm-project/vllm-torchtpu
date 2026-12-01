@@ -610,6 +610,44 @@ def test_forward_masks_padded_router_logits_when_enabled(monkeypatch):
         token_padding.set_padding_state(None)
 
 
+def test_forward_masks_sequence_parallel_shard_of_router_logits(monkeypatch):
+    """Under sequence-parallel MoE, fused_moe_ep masks this TP rank's shard."""
+    from vllm_torchtpu.layers.adapter import token_padding
+
+    seen = []
+    owner = SimpleNamespace()
+    setattr(
+        owner, bridge.FUSED_MOE_EP_OP_ATTR, lambda *args: seen.append(args) or args[0]
+    )
+    hidden = torch.zeros(2, 8)
+    weights = torch.empty(0)
+    scales = torch.ones(1, 1)
+    logits = torch.ones(2, 8, dtype=torch.float32)
+    # 4-token step with 3 valid rows over 2 TP ranks: rank 0 [F, F], rank 1 [F, T].
+    state = token_padding.TokenPaddingState.create(
+        4, device="cpu", sequence_parallel_rank=1, sequence_parallel_size=2
+    )
+    state.update(local_valid_tokens=3, local_padded_tokens=4)
+    token_padding.set_padding_state(state)
+    try:
+        monkeypatch.setattr(envs, "TPU_MOE_SKIP_PADDED_TOKENS", True)
+        bridge.fused_moe_ep(
+            owner,
+            hidden,
+            weights,
+            weights,
+            scales,
+            scales,
+            logits,
+            is_sequence_parallel=True,
+        )
+        masked = seen[-1][5]
+        assert torch.equal(masked[0], logits[0])
+        assert torch.isnan(masked[1]).all()
+    finally:
+        token_padding.set_padding_state(None)
+
+
 def test_forward_masks_padding_after_uniform_random_simulation(monkeypatch):
     """Padded rows stay NaN and real rows finite under uniform_random.
 

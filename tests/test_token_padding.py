@@ -273,12 +273,16 @@ def test_sequence_parallel_masks_this_rank_shard(rank, padded):
 
 
 def test_sequence_parallel_mask_is_one_graph_for_every_rank():
-    """The rank is tensor data, so each TP rank compiles the same graph (a
-    Python-int rank would bake a different slice into each)."""
+    """The rank is tensor data, so each TP rank compiles the same graph and
+    graph fingerprint (a Python-int rank would bake a different slice into each)."""
+    from vllm_torchtpu.compilation.graph_fingerprint import _graph_fingerprint
+
     graphs = []
+    fingerprints = []
 
     def backend(gm, example_inputs):
         graphs.append(gm.code)
+        fingerprints.append(_graph_fingerprint(gm))
         return gm.forward
 
     def masked_weights(ids, weights):
@@ -299,6 +303,8 @@ def test_sequence_parallel_mask_is_one_graph_for_every_rank():
         torch._dynamo.reset()
     assert len(graphs) == 2
     assert graphs[0] == graphs[1]
+    assert fingerprints[0] is not None
+    assert fingerprints[0] == fingerprints[1]
 
 
 def test_sequence_parallel_mask_rejects_a_short_mask_and_a_missing_rank():

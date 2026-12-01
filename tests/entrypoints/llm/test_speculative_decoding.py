@@ -2378,6 +2378,7 @@ def test_qwen35_mtp_sequence_parallel_moe_chunked_prompt_logprobs(
     assert SP_MOE_PIPELINE_LOG not in ref_log
     assert SP_MOE_PIPELINE_LOG in log
 
+    assert 0 < len(short) <= SP_MOE_CHUNK_SIZE
     assert short == ref_short
 
     # More than 512 tokens, so the step pads to the 1024 bucket.
