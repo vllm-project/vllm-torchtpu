@@ -148,9 +148,10 @@ PATCHES = (
         refresh="vllm_torchtpu:_patch_vllm_merge_multimodal_embeddings",
     ),
     Patch("vllm_torchtpu.layers.adapter.vision_attention", _ACTIVE),
-    # TODO(upstream): Remove this patch once the pinned torch_tpu keeps an eager
-    # collective out of the DEFER_AND_FUSE program of the ops that produced its
-    # input. vLLM's other data-parallel vision gathers bind the all-gather
+    # TODO(google-pytorch/torch_tpu#7267): Remove this patch once eager
+    # collectives stay paired with TORCH_TPU_INTERNAL_MATERIALIZE_COLLECTIVE_TENSORS
+    # off (sitecustomize.py turns it off for fullgraph compiles), or once it can
+    # stay on. vLLM's other data-parallel vision gathers bind the all-gather
     # themselves and keep the plain one: run_dp_sharded_vision_tower in
     # vllm/models/deepseek_v4/common/vision.py and _run_dp_sharded_navit in
     # vllm/models/muse_spark/common/omni.py.

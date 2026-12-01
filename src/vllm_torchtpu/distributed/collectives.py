@@ -74,10 +74,12 @@ def synchronized_all_gather(
 ) -> torch.Tensor:
     """`group.all_gather` in a device program of its own.
 
-    Under torch_tpu's DEFER_AND_FUSE eager mode an eager collective is fused
-    with the deferred ops that produced its input. When those ops differ
-    across ranks, each rank's collective lands in a different device program
-    and the ranks do not pair: one returns wrong data and another hangs.
+    Under torch_tpu's DEFER_AND_FUSE eager mode, with
+    TORCH_TPU_INTERNAL_MATERIALIZE_COLLECTIVE_TENSORS off as sitecustomize.py
+    sets it, an eager collective is fused with the deferred ops that produced
+    its input. When those ops differ across ranks, each rank's collective lands
+    in a different device program and the ranks do not pair: one returns wrong
+    data and another hangs.
     Materializing the input before the collective and the output right after
     it keeps the collective in an identical program on every rank, also on a
     rank that discards the output. Eager only: `synchronize_tensors` cannot be
