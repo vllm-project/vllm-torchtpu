@@ -826,3 +826,16 @@ def fused_moe_decode_forward(
         topk_ids, topk_weights, is_local_tensor=False
     )
     return _run_armed(method, layer, x, topk_weights, topk_ids)
+
+
+# FUSED_MOE_DECODE_KERNEL_PADDING_MASK: set on a MoE runner armed to zero the
+# rows past the padding mask's real-row count itself (the served reference's
+# arming; not set by this copy, so callers keep masking).
+_PADDING_MASK_ATTR = "_fused_moe_decode_padding_mask"
+
+
+def kernel_masks_padding(moe_block: Any) -> bool:
+    """Whether the MoE block's runner (its `experts`, as vLLM's MoE blocks name
+    the MoERunner) is armed with FUSED_MOE_DECODE_KERNEL_PADDING_MASK, so the
+    caller may pass padded rows unmasked."""
+    return getattr(getattr(moe_block, "experts", None), _PADDING_MASK_ATTR, False)

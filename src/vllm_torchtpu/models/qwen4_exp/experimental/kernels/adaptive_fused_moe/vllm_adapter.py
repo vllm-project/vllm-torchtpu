@@ -616,3 +616,18 @@ def prebuild_sequence_parallel_variant(
             sequence_parallel=True,
         ),
     )
+
+
+# MOE_ADAPTIVE_2D_CHANNEL_SCALES: the served reference caches `[E, N]` channel
+# scales under these names (not set by this copy, so the block scales stay).
+CHANNEL_SCALE_2D_ATTRS = ("w13_channel_scale_2d", "w2_channel_scale_2d")
+
+
+def runtime_channel_scales(
+    layer: torch.nn.Module, w1_scale: torch.Tensor, w2_scale: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The scales to hand `run_adaptive_fused_moe`: cached `[E, N]` if any."""
+    w1_2d, w2_2d = (getattr(layer, name, None) for name in CHANNEL_SCALE_2D_ATTRS)
+    if w1_2d is None or w2_2d is None:
+        return w1_scale, w2_scale
+    return w1_2d, w2_2d
