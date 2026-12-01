@@ -76,6 +76,10 @@ def counter_uniform_impl(
     the row samples at. Equal to vLLM's `murmur3_uniform32(seed, pos, token)`.
     Plain torch ops, which a caller compiles into its own program, as the
     decode head does.
+
+    A uniform is 1.0 only when float32 rounding takes (hash + 0.5) * 2**-32
+    up, for the 128 largest hashes (0xFFFFFF80 and up). A caller that takes
+    log(-log(u)) must clamp first, as `gumbel_noise_from_uniform` does.
     """
     for name, words in (("seed_lo", seed_lo), ("seed_hi", seed_hi), ("pos", pos)):
         if words.dtype != torch.int32:

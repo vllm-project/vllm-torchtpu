@@ -83,8 +83,10 @@ def _float32_bits(value: float) -> int:
 def num_reqs_padding(runner: Any, num_reqs: int) -> int:
     """The stock request bucket of `num_reqs` rows: the first
     `runner.num_reqs_paddings` entry that holds them."""
-    # Same lookup as tpu_runner's _get_padded_token_len, kept here so that
+    # The same bisect as tpu_runner's _get_padded_token_len, kept here so that
     # tpu_runner can import this package; a test pins it to the stock buckets.
+    # Callers pass at most max_num_reqs rows, the last bucket, so it never
+    # runs past the list.
     paddings = runner.num_reqs_paddings
     return paddings[bisect.bisect_left(paddings, num_reqs)]
 

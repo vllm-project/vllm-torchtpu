@@ -307,8 +307,6 @@ class AsyncTPUModelRunnerOutput(AsyncModelRunnerOutput):
             return self._model_runner_output
 
         self.copy_state.wait()
-        if self.copy_state.packed_layout is not None:
-            self._model_runner_output.logprobs = self.copy_state.packed_logprobs()
         selected_token_ids = self.copy_state.sampled_token_ids_cpu
         if selected_token_ids.numel() == 0:
             self._model_runner_output.sampled_token_ids = []
@@ -326,7 +324,9 @@ class AsyncTPUModelRunnerOutput(AsyncModelRunnerOutput):
             valid_sampled_token_ids = [
                 seq.tolist() for seq in selected_token_ids[valid_mask].split(gen_lens)
             ]
-        if self.copy_state.logprobs:
+        if self.copy_state.packed_layout is not None:
+            self._model_runner_output.logprobs = self.copy_state.packed_logprobs()
+        elif self.copy_state.logprobs:
             self._model_runner_output.logprobs = logprobs_lists(
                 self.copy_state.logprobs, gen_lens
             )
