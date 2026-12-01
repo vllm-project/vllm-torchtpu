@@ -14,6 +14,7 @@
 """Tests for TPUWorker"""
 
 import gc
+import json
 import multiprocessing
 import os
 import weakref
@@ -712,7 +713,12 @@ def _ep_dp_worker(monkeypatch, dp_size, expert_parallel, local, peer):
         t.clamp_(max=peer)
 
     monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
+    # No KV budget pin: the measured budget is the one under test.
+    from vllm_torchtpu import model_features
+
+    monkeypatch.setattr(model_features, "_current", model_features.SharedFeatures())
     worker = TPUWorker.__new__(TPUWorker)
+    worker.local_rank = 0
     worker.cache_config = SimpleNamespace(
         kv_cache_memory_bytes=None,
         resolved_gpu_memory_utilization=0.9,
@@ -744,6 +750,40 @@ def test_determine_available_memory_is_min_across_ep_dp(
     worker = _ep_dp_worker(monkeypatch, dp_size, expert_parallel, local, peer)
 
     assert worker.determine_available_memory() == (peer if coupled else local)
+
+
+@pytest.mark.parametrize("local_rank", [0, 1])
+@pytest.mark.parametrize(
+    "dp_size, expert_parallel, coupled", [(2, True, True), (1, True, False)]
+)
+def test_determine_available_memory_pins_before_the_ep_dp_min(
+    monkeypatch, tmp_path, dp_size, expert_parallel, coupled, local_rank
+):
+    """With the pin on, this rank's measured budget becomes the recorded one
+    before the cross-rank minimum, and only local rank 0 records it."""
+    from vllm_torchtpu import model_features
+    from vllm_torchtpu.worker import kv_budget_pin
+
+    local, recorded = 7 * utils.GBYTES, 7 * utils.GBYTES - (32 << 20)
+    peer = recorded - utils.GBYTES if coupled else local
+    worker = _ep_dp_worker(monkeypatch, dp_size, expert_parallel, local, peer)
+    worker.local_rank = local_rank
+    monkeypatch.setattr(
+        model_features,
+        "_current",
+        model_features.SharedFeatures(kv_budget_pin_tolerance=0.01),
+    )
+    monkeypatch.setattr(kv_budget_pin, "_pin_dir", lambda: tmp_path)
+    monkeypatch.setattr(kv_budget_pin, "pin_key", lambda cfg: "k")
+    record = tmp_path / "k.json"
+    record.write_text(json.dumps({"bytes": recorded}))
+
+    assert worker.determine_available_memory() == min(recorded, peer)
+    assert json.loads(record.read_text()) == {"bytes": recorded}
+    # A start with nothing recorded: only local rank 0 writes.
+    record.unlink()
+    worker.determine_available_memory()
+    assert record.exists() == (local_rank == 0)
 
 
 def test_determine_available_memory_fails_on_every_ep_dp_engine(monkeypatch):

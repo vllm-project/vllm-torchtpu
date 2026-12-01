@@ -275,6 +275,16 @@ class SharedFeatures:
     # neutral or better.
     gil_switch_interval_us: int = 0
 
+    # Worker: reuse the KV byte budget an earlier start with the same compile
+    # hash recorded, when it fits and is within this fraction of the measured
+    # budget (worker/kv_budget_pin.py); 0 is off.
+    # Off by default: a pinned budget can leave measured free HBM unused when the
+    # new measurement is larger; timed only on Qwen4Exp restarts.
+    # TODO(DRZDONG): make it the default and remove this field once the pin
+    # record keys on aot_compile_hash_factors and a TPU run of a second model
+    # shows reused compile caches and no KV-capacity regression.
+    kv_budget_pin_tolerance: float = 0.0
+
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):
             value = self.__dict__[field.name]
