@@ -22,6 +22,7 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 
 from vllm_torchtpu.kernels.gdn.v3 import config
+from vllm_torchtpu.kernels.gdn.v3 import recurrent_state as recurrent_state_lib
 
 GDNConfig = config.GDNConfig
 DECODE_TILE_SIZES = GDNConfig.DECODE_TILE_SIZES
@@ -60,6 +61,7 @@ class VmemTileSpec:
     window_size: int = 1
     attention_mode: config.AttentionMode = config.AttentionMode.GDN
     num_sublanes: int = _DEFAULT_NUM_SUBLANES
+    recurrent_state_slot_bytes: int | None = None
 
     @classmethod
     def from_config(
@@ -86,6 +88,9 @@ class VmemTileSpec:
             window_size=cfg.window_size,
             attention_mode=cfg.attention_mode,
             num_sublanes=num_sublanes,
+            recurrent_state_slot_bytes=recurrent_state_lib.slot_bytes(
+                cfg.state_format, cfg.num_v_heads, cfg.kq_head_dim, cfg.v_head_dim
+            ),
         )
 
 
@@ -121,14 +126,13 @@ def get_declared_vmem_bytes(spec: VmemTileSpec) -> int:
         * spec.conv_state_dim_size
         * spec.carry_scratch_bytes
     )
+    rec_slot_bytes = (
+        spec.n_v * spec.d_v * spec.d_k * spec.rec_state_bytes
+        if spec.recurrent_state_slot_bytes is None
+        else spec.recurrent_state_slot_bytes
+    )
     recurrent_state_buffer_bytes = (
-        2
-        * spec.tile_b
-        * state_slots_per_seq
-        * spec.n_v
-        * spec.d_v
-        * spec.d_k
-        * spec.rec_state_bytes
+        2 * spec.tile_b * state_slots_per_seq * rec_slot_bytes
     )
 
     # 3. Double-buffered output activation buffer.
@@ -280,6 +284,7 @@ def get_vmem_estimate_bytes(
     window_size: int = 1,
     attention_mode: config.AttentionMode = config.AttentionMode.GDN,
     num_sublanes: int = _DEFAULT_NUM_SUBLANES,
+    recurrent_state_slot_bytes: int | None = None,
 ) -> int:
     """Estimate total on-chip VMEM footprint in bytes for a GDN or KDA tile."""
     spec = VmemTileSpec(
@@ -299,6 +304,7 @@ def get_vmem_estimate_bytes(
         window_size=window_size,
         attention_mode=attention_mode,
         num_sublanes=num_sublanes,
+        recurrent_state_slot_bytes=recurrent_state_slot_bytes,
     )
     declared_bytes = get_declared_vmem_bytes(spec)
 
@@ -359,6 +365,9 @@ def fits_qkv_pad_scratch(
         conv_state_dim_size=cfg.dim_size,
         is_decode=False,
         window_size=cfg.window_size,
+        recurrent_state_slot_bytes=recurrent_state_lib.slot_bytes(
+            cfg.state_format, cfg.num_v_heads, cfg.kq_head_dim, cfg.v_head_dim
+        ),
     )
     # Sequential chunked prefill keeps one f32 working state live alongside
     # `carry_recurrent_scratch_ref`; block doubling streams heads instead of
@@ -369,6 +378,19 @@ def fits_qkv_pad_scratch(
         else cfg.seq_tile_size * cfg.num_v_heads * cfg.kq_head_dim * cfg.v_head_dim * 4
     )
     return vmem_est + working_state_bytes + qpad_bytes <= vmem_limit_bytes
+
+
+def _resolve_slot_bytes(
+    recurrent_state_format: config.RecurrentStateFormat | str | None,
+    n_v: int,
+    d_k: int,
+    d_v: int,
+) -> int | None:
+    """Returns stored bytes per sequence slot when a state format is set."""
+    if recurrent_state_format is None:
+        return None
+    fmt = recurrent_state_lib.resolve_format(recurrent_state_format)
+    return recurrent_state_lib.slot_bytes(fmt, n_v, d_k, d_v)
 
 
 def calculate_decode_tile_size(
@@ -386,6 +408,7 @@ def calculate_decode_tile_size(
     window_size: int = 1,
     attention_mode: config.AttentionMode = config.AttentionMode.GDN,
     num_sublanes: int = _DEFAULT_NUM_SUBLANES,
+    recurrent_state_format: config.RecurrentStateFormat | str | None = None,
 ) -> int:
     """Largest decode tile whose VMEM estimate fits the limit.
 
@@ -406,6 +429,8 @@ def calculate_decode_tile_size(
       window_size: Number of state checkpoints per sequence in decode.
       attention_mode: Attention mode (GDN or KDA).
       num_sublanes: Number of sublanes for 2D TPU vector layout alignment.
+      recurrent_state_format: Optional packed recurrent-state format (`"f32"`,
+        `"bf16"`, or `"fp8"`); overrides `recurrent_state_dtype` sizing when set.
 
     Returns:
       Derived batch tile size fitting within VMEM capacity limits.
@@ -416,6 +441,7 @@ def calculate_decode_tile_size(
 
     act_out_bytes = jnp.dtype(act_out_dtype).itemsize
     rec_state_bytes = jnp.dtype(recurrent_state_dtype).itemsize
+    rec_slot_bytes = _resolve_slot_bytes(recurrent_state_format, n_v, d_k, d_v)
 
     # Search descending power-of-2 tile candidates (up to 16) bounded by
     # batch size.
@@ -439,6 +465,7 @@ def calculate_decode_tile_size(
             window_size=window_size,
             attention_mode=attention_mode,
             num_sublanes=num_sublanes,
+            recurrent_state_slot_bytes=rec_slot_bytes,
         )
         if vmem_est <= vmem_capacity_limit_bytes:
             return cand
@@ -460,6 +487,7 @@ def calculate_mixed_tile_size(
     kernel_size: int = 4,
     attention_mode: config.AttentionMode = config.AttentionMode.GDN,
     num_sublanes: int = _DEFAULT_NUM_SUBLANES,
+    recurrent_state_format: config.RecurrentStateFormat | str | None = None,
 ) -> int:
     """Largest prefill chunk whose VMEM estimate fits the limit.
 
@@ -479,6 +507,8 @@ def calculate_mixed_tile_size(
       kernel_size: 1D convolution kernel window size.
       attention_mode: Attention mode (GDN or KDA).
       num_sublanes: Number of sublanes for 2D TPU vector layout alignment.
+      recurrent_state_format: Optional packed recurrent-state format (`"f32"`,
+        `"bf16"`, or `"fp8"`); overrides `recurrent_state_dtype` sizing when set.
 
     Returns:
       Derived chunk tile size fitting within VMEM capacity limits.
@@ -489,6 +519,7 @@ def calculate_mixed_tile_size(
 
     act_out_bytes = jnp.dtype(act_out_dtype).itemsize
     rec_state_bytes = jnp.dtype(recurrent_state_dtype).itemsize
+    rec_slot_bytes = _resolve_slot_bytes(recurrent_state_format, n_v, d_k, d_v)
 
     # In KDA, each chunk solves O((C / B)^2) sub-blocks with per-channel [d_k]
     # gate decay. Once n_v >= HEADS_PER_GROUP fills a full sublane group,
@@ -520,6 +551,7 @@ def calculate_mixed_tile_size(
             is_decode=False,
             attention_mode=attention_mode,
             num_sublanes=num_sublanes,
+            recurrent_state_slot_bytes=rec_slot_bytes,
         )
         if vmem_est <= vmem_capacity_limit_bytes:
             return candidate
@@ -558,6 +590,7 @@ def get_tile_sizes(
     mixed_tile_size: int | None = None,
     attention_mode: config.AttentionMode = config.AttentionMode.GDN,
     num_sublanes: int = _DEFAULT_NUM_SUBLANES,
+    recurrent_state_format: config.RecurrentStateFormat | str | None = None,
 ) -> tuple[int, int]:
     """Derive decode and mixed tile sizes within each kernel's VMEM limit.
 
@@ -587,6 +620,8 @@ def get_tile_sizes(
         (clipped to batch_size and rounded down to a power of two).
       attention_mode: Attention mode (GDN or KDA).
       num_sublanes: Number of sublanes for 2D TPU vector layout alignment.
+      recurrent_state_format: Optional packed recurrent-state format (`"f32"`,
+        `"bf16"`, or `"fp8"`); overrides `recurrent_state_dtype` sizing when set.
 
     Returns:
       Tuple of (decode_tile_size, mixed_tile_size).
@@ -610,6 +645,7 @@ def get_tile_sizes(
             window_size=window_size,
             attention_mode=attention_mode,
             num_sublanes=num_sublanes,
+            recurrent_state_format=recurrent_state_format,
         )
         decode_tile_size = min(decode_tile_target(active_num_seqs, n_v), vmem_fit)
 
@@ -634,6 +670,7 @@ def get_tile_sizes(
             kernel_size=kernel_size,
             attention_mode=attention_mode,
             num_sublanes=num_sublanes,
+            recurrent_state_format=recurrent_state_format,
         )
         mixed_tile_size = min(
             mixed_tile_target(
