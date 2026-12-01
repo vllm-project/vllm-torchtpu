@@ -145,6 +145,7 @@ def _compute_hash_fn() -> Any:
         "compile_cache_salt": compile_cache_salt,
         "__file__": str(path),
         "VllmConfig": Any,
+        "ep_device_placement_key": lambda: None,
         "prefill_checkpoint_enabled": lambda _cfg: False,
     }
     for name in _HASH_DEFS:
@@ -155,7 +156,11 @@ def _compute_hash_fn() -> Any:
 
 def _vllm_config(megakernel: Any) -> Any:
     return SimpleNamespace(
-        cache_config=SimpleNamespace(gpu_memory_utilization=0.9, num_gpu_blocks=10),
+        cache_config=SimpleNamespace(
+            gpu_memory_utilization=0.9,
+            resolved_gpu_memory_utilization=0.9,
+            num_gpu_blocks=10,
+        ),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=8, max_num_seqs=4),
         speculative_config=None,
         parallel_config=None,
