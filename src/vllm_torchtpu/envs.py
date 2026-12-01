@@ -371,6 +371,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_DCP_HP_DECODE_MERGE_A2A: bool = False
     TPU_MINIMAX_M3_PT16: bool = False
     TPU_MINIMAX_M3_INDEX_FOLD_OPT: str = ""
+    TPU_MINIMAX_M3_DECODE_GLUE_K25: str = ""
     TPU_MINIMAX_M3_DCP_EXCHANGE_IN_FLIGHT: int = 8
     TPU_MINIMAX_M3_DCP_EXCHANGE_DIRECT: bool = False
     TPU_MINIMAX_M3_DCP_EXCHANGE_ASYNC: bool = False
@@ -2572,6 +2573,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # gather instead of a second row gather; "+"-joined. Bit-identical.
     "TPU_MINIMAX_M3_INDEX_FOLD_OPT": lambda: os.getenv(
         "TPU_MINIMAX_M3_INDEX_FOLD_OPT", ""
+    ),
+    # K25 decode glue, "+"-joined, read at trace time, bit-identical:
+    # "merge" weights the DCP partials for the reduce-scatter merge in one
+    # Pallas pass (`msa_dcp_heads.weight_partials`); "fold" folds decode index
+    # heads by a one-hot matmul instead of a gather (`msa.fold_index_heads`);
+    # "kmaj" makes the MoE counting sort emit the bounded one-hot kernels'
+    # [topk, T] revert indices directly; "cnt" lets those kernels sum the
+    # group sizes for the valid route count (no f32 slice op).
+    "TPU_MINIMAX_M3_DECODE_GLUE_K25": lambda: os.getenv(
+        "TPU_MINIMAX_M3_DECODE_GLUE_K25", ""
     ),
     # MiniMax M3 head-parallel MSA prefill page exchange
     # (`msa_dcp_heads.exchange_head_pages`): pages whose copies a rank keeps
