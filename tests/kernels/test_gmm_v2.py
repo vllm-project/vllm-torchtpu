@@ -631,6 +631,9 @@ def test_calculate_tiling_w8a8_prefill_fifth_bucket(
     vmem_limit = int(pltpu.get_tpu_info().vmem_capacity_bytes * 0.9)
     tiles = calculate_tiling(dims, lhs_cfgs, rhs_cfgs, vmem_limit, "swigluoai")
     assert (tiles.tile_m, tiles.bucket_base) == (tile_m, 64)
+    # The fp8 x fp8 tile compiles three bucket bodies, not five.
+    expected = (128, 256, 320) if w8a8 == "1" else (64, 128, 192, 256)
+    assert tiles.bucket_sizes == expected
 
 
 @pytest.mark.tpu_test

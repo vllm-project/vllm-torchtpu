@@ -1357,11 +1357,12 @@ def calculate_tiling(
     # TODO(alynie, kyuyeunk): max number of bucket was choosen empiirically.
     # Revisit the value to be based on number of instruction memory size.
     max_num_buckets = 4
-    if (
+    w8a8_prefill = (
         envs.TPU_GMM_FP8_W8A8
         and dims.size_m > FP8_DECODE_MAX_M
         and fp8_rhs_feed_dtype(lhs_cfgs, rhs_cfgs) is not None
-    ):
+    )
+    if w8a8_prefill:
         # Prefill chunks give each expert ~256 +- 16 rows (8192 tokens x top-4
         # over 128 experts, local or TP-sliced); 4 x 64-row buckets cap the
         # tile at 256, so half the groups spill into a second tile that
@@ -1378,6 +1379,21 @@ def calculate_tiling(
         if _gmm_vmem_estimate(new_tile_m, tile_n, tile_k) > vmem_limit_bytes:
             break
         tile_m = new_tile_m
+
+    if w8a8_prefill and tile_m == 5 * bucket_base:
+        # Every bucket is a copy of the matmul body in the program, which the
+        # core reloads for each call in a step (other programs run between
+        # the layers' calls). Prefill groups hold ~256 rows (3k-token chunks
+        # ~96): the 1x and 3x buckets buy nothing measurable on tpu7x (gate_up
+        # 8k 259.9 -> 260.0 us, 3k 194.3 -> 195.3 us, warm), and dropping them
+        # cuts the program from 53k to 33k bundles.
+        return TileSizes(
+            tile_m=tile_m,
+            tile_k=tile_k,
+            tile_n=tile_n,
+            bucket_base=bucket_base,
+            buckets=(2 * bucket_base, 4 * bucket_base, tile_m),
+        )
 
     # Decode-sized buffer (the average group, size_m / size_group rows, fits
     # one tile): keep small groups on the fp8 feed instead of a >= 64-row
