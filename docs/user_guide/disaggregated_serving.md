@@ -110,6 +110,27 @@ python examples/disagg/toy_proxy_server.py \
   --decoder-ports 9400
 ```
 
+### Qwen3.5 Engines: Serving Default and `additional_config` Sections
+
+`vllm-torchtpu` registers a config hook for `Qwen3_5MoeForConditionalGeneration`
+(`src/vllm_torchtpu/models/qwen3_5/hooks.py`). It runs at engine start, on
+Qwen3.5 engines only, and does two things:
+
+* **Prefix match unit.** On a prefill instance (`kv_role="kv_producer"`) of
+  Qwen3.5-397B-A17B (512 experts, hidden size 4096, 60 layers) on a TPU7x
+  host, with `--prefill-context-parallel-size 1` and
+  `--decode-context-parallel-size 1`, it sets `--prefix-match-unit` to 128
+  tokens when the flag is not given, and logs it. That unit is finer than the
+  instance's Mamba block, so GDN internal prefill checkpoints
+  (`TPU_GDN_PREFILL_CHECKPOINT`) are off on that instance. Every other engine
+  (decode instances, other checkpoints such as Qwen3.5-35B-A3B, PCP or DCP
+  prefill, other or unknown devices) keeps the unit unset. An explicit
+  `--prefix-match-unit` is always kept.
+* **Section check.** It refuses, at engine start, an `--additional-config`
+  key named `qwen3_5` or starting with `tpu_` that no reader in the installed
+  build claims, instead of ignoring it, and names the sections the build
+  reads. Other keys, and engines of other architectures, are not checked.
+
 ---
 
 ## 4. Decode Capacity Preemption & Error Contract
