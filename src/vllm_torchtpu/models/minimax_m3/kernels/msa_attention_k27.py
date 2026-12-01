@@ -294,6 +294,183 @@ def _plan2(sel, local_page, *, W, I, cache_size, key_bound, G=0):
     return item_a, item_b, starts.astype(jnp.int32), distinct, num_distinct, fits
 
 
+def _bitonic(x, payloads=()):
+    """``x [R, 128]`` int32 sorted ascending in row-major order by a bitonic
+    network (`msa_attention_lse._bitonic_sort_flat` with any number of
+    payloads moving with their keys)."""
+    rows, lanes = x.shape
+    n = rows * lanes
+    lane = jax.lax.broadcasted_iota(jnp.int32, x.shape, 1)
+    row = jax.lax.broadcasted_iota(jnp.int32, x.shape, 0)
+    payloads = list(payloads)
+
+    def clear(m):
+        if m >= n:
+            return None
+        if m < lanes:
+            return (lane & m) == 0
+        return (row & (m // lanes)) == 0
+
+    def partner(v, j, lower):
+        if j < lanes:
+            return jnp.where(lower, pltpu.roll(v, lanes - j, axis=1), pltpu.roll(v, j, axis=1))
+        r = j // lanes
+        return jnp.where(lower, pltpu.roll(v, rows - r, axis=0), pltpu.roll(v, r, axis=0))
+
+    k = 2
+    while k <= n:
+        j = k // 2
+        asc = clear(k)
+        while j >= 1:
+            lower = clear(j)
+            keep_min = lower if asc is None else lower == asc
+            px = partner(x, j, lower)
+            if not payloads:
+                x = jnp.where(keep_min, jnp.minimum(x, px), jnp.maximum(x, px))
+            else:
+                take = (keep_min & (px < x)) | (jnp.logical_not(keep_min) & (px > x))
+                payloads = [jnp.where(take, partner(pv, j, lower), pv) for pv in payloads]
+                x = jnp.where(take, px, x)
+            j //= 2
+        k *= 2
+    return (x, *payloads) if payloads else x
+
+
+def _flat_shift(x, j, fill):
+    """``y[i] = x[i - j]`` in row-major order of ``x [R, 128]`` (``j`` in
+    -127..127, nonzero); `fill` where ``i - j`` is outside."""
+    rows, lanes = x.shape
+    lane = jax.lax.broadcasted_iota(jnp.int32, x.shape, 1)
+    row = jax.lax.broadcasted_iota(jnp.int32, x.shape, 0)
+    a = pltpu.roll(x, j % lanes, axis=1)  # a[r, l] = x[r, l - j] (mod lanes)
+    if j > 0:
+        b = pltpu.roll(a, 1, axis=0)  # previous row
+        y = jnp.where(lane >= j, a, b)
+        return jnp.where((row == 0) & (lane < j), fill, y)
+    b = pltpu.roll(a, rows - 1, axis=0)  # next row
+    y = jnp.where(lane < lanes + j, a, b)
+    return jnp.where((row == rows - 1) & (lane >= lanes + j), fill, y)
+
+
+def _flat_scan(x, op):
+    """Inclusive row-major prefix `op` (add / max) of ``x [R, 128]``."""
+    rows, lanes = x.shape
+    lane = jax.lax.broadcasted_iota(jnp.int32, x.shape, 1)
+    row = jax.lax.broadcasted_iota(jnp.int32, x.shape, 0)
+    ident = 0 if op is jnp.add else jnp.iinfo(jnp.int32).min
+    d = 1
+    while d < lanes:
+        x = op(x, jnp.where(lane >= d, pltpu.roll(x, d, axis=1), ident))
+        d *= 2
+    tot = jnp.broadcast_to(x[:, lanes - 1 : lanes], x.shape)
+    s = tot
+    d = 1
+    while d < rows:
+        s = op(s, jnp.where(row >= d, pltpu.roll(s, d, axis=0), ident))
+        d *= 2
+    prev = jnp.where(row >= 1, pltpu.roll(s, 1, axis=0), ident)  # exclusive row prefix
+    return op(x, prev)
+
+
+def _plan_kernel(sel_ref, lp_ref, a_ref, b_ref, d_ref, m_ref, *, W, I, G, cache_size, key_bound, K):
+    """`_plan2` of one chunk in VMEM (``[R, 128]`` flat pair arrays): bitonic
+    sorts and row-major scans instead of XLA sorts. ``m_ref [1, 128]``:
+    lanes 0..ncls = class starts, lane 126 = distinct count, 127 = fits."""
+    rows, lanes = sel_ref.shape[1:]
+    n = rows * lanes
+    pos_bits = max(1, (n - 1).bit_length())
+    k_bits = K.bit_length() - 1
+    w_bits = W.bit_length() - 1
+    tb = _TOK_BITS
+    key = sel_ref[0]
+    valid = key >= 0
+    local = jnp.where(valid & (key == lp_ref[0]), 1, 0)
+    idx = (jax.lax.broadcasted_iota(jnp.int32, key.shape, 0) * lanes
+           + jax.lax.broadcasted_iota(jnp.int32, key.shape, 1))
+    packed = _bitonic((jnp.where(valid, key, key_bound) << (pos_bits + 1)) | (local << pos_bits) | idx)
+    key_s = packed >> (pos_bits + 1)
+    local_s = (packed >> pos_bits) & 1
+    pos_s = packed & ((1 << pos_bits) - 1)
+    valid_s = key_s < key_bound
+    new_key = valid_s & (key_s != _flat_shift(key_s, 1, -1))
+    slot = _flat_scan(jnp.where(new_key, 1, 0), jnp.add) - 1
+    num_distinct = jnp.sum(jnp.where(new_key, 1, 0))
+    tok = pos_s >> k_bits
+    win = tok >> w_bits
+    tw = tok & (W - 1)
+    grp = packed >> pos_bits
+    new_run = (grp != _flat_shift(grp, 1, -1)) | (win != _flat_shift(win, 1, -1))
+    dup = valid_s & (grp == _flat_shift(grp, 1, -1)) & (tok == _flat_shift(tok, 1, -1))
+    run_start = _flat_scan(jnp.where(new_run, idx, 0), jnp.maximum)
+    ok = valid_s & (slot < cache_size)
+    rank = idx - run_start
+    is_item = ok & ((rank & (I - 1)) == 0)
+    toks = []
+    has_next = None
+    for j in range(1, 5):
+        if j >= I and j != 4:
+            continue
+        same = (_flat_shift(run_start, -j, -1) == run_start) & (_flat_shift(jnp.where(ok, 1, 0), -j, 0) != 0)
+        if j < I:
+            toks.append(jnp.where(same, _flat_shift(tw, -j, 0), W))
+        if j == 4:
+            has_next = same
+    toks = [jnp.where(ok, tw, W)] + toks
+    while len(toks) < 4:
+        toks.append(jnp.full(key.shape, W, jnp.int32))
+    rec_a = (toks[0] << 4) | (toks[1] << (4 + tb)) | (toks[2] << (4 + 2 * tb))
+    rec_b = (toks[3] << 4) | (slot << (4 + tb))
+    cls = 2 * win + local_s
+    ncls = 2 * (n // K // W)
+    if G:
+        single = ((rank & 7) == 0) & jnp.logical_not(has_next)
+        cls = 2 * cls + jnp.where(single, 1, 0)
+        ncls *= 2
+    skey, ra, rb = _bitonic(jnp.where(is_item, (cls << pos_bits) | idx, _INT_MAX), (rec_a, rec_b))
+    a_ref[0] = ra
+    b_ref[0] = rb
+    d_ref[0] = _bitonic(jnp.where(new_key, key_s, key_bound))
+    lane1 = jax.lax.broadcasted_iota(jnp.int32, (1, lanes), 1)
+    meta = jnp.zeros((1, lanes), jnp.int32)
+    for c in range(ncls + 1):
+        cnt = jnp.sum(jnp.where(skey < (c << pos_bits), 1, 0))
+        meta = jnp.where(lane1 == c, cnt, meta)
+    fits = (num_distinct <= cache_size) & (jnp.max(jnp.where(dup, 1, 0)) == 0)
+    meta = jnp.where(lane1 == lanes - 2, num_distinct, meta)
+    meta = jnp.where(lane1 == lanes - 1, jnp.where(fits, 1, 0), meta)
+    m_ref[0] = meta
+
+
+def _plan_pallas(sel, local_page, *, W, I, cache_size, key_bound, G=0, interpret=False):
+    """`_plan2` of every chunk (``sel [C, T, K]``, ``local_page [C, T]``) by
+    one Pallas kernel (grid over chunks)."""
+    C, T, K = sel.shape
+    n = T * K
+    rows = n // 128
+    nw = T // W
+    ncls = (4 if G else 2) * nw
+    sel2 = sel.reshape(C, rows, 128).astype(jnp.int32)
+    lp2 = jnp.broadcast_to(local_page[:, :, None], (C, T, K)).reshape(C, rows, 128).astype(jnp.int32)
+    spec = pl.BlockSpec((1, rows, 128), lambda c: (c, 0, 0))
+    a, b, d, m = pl.pallas_call(
+        functools.partial(_plan_kernel, W=W, I=I, G=G, cache_size=cache_size,
+                          key_bound=key_bound, K=K),
+        grid=(C,),
+        in_specs=[spec, spec],
+        out_specs=[spec, spec, spec, pl.BlockSpec((1, 1, 128), lambda c: (c, 0, 0))],
+        out_shape=[jax.ShapeDtypeStruct((C, rows, 128), jnp.int32)] * 3
+        + [jax.ShapeDtypeStruct((C, 1, 128), jnp.int32)],
+        compiler_params=pltpu.CompilerParams(dimension_semantics=("arbitrary",)),
+        interpret=interpret,
+        name="minimax_m3_msa_k27_plan",
+    )(sel2, lp2)
+    m = m.reshape(C, 128)
+    distinct = d.reshape(C, n)[:, :cache_size]
+    distinct = jnp.where(distinct >= key_bound, 0, distinct)
+    return (a.reshape(C, n), b.reshape(C, n), m[:, : ncls + 1], distinct,
+            m[:, 126], m[:, 127] != 0)
+
+
 def _fp4_kv(kv_ref):
     """K (fp8) and V (bf16) ``[S, D]`` of a 4-bit page ``[1, S / 8, 4, 2D]``
     (K16 "rls": strided [S / 4, D] u32 view, K rows even, V rows odd)."""
@@ -316,6 +493,8 @@ def _kernel(
     if aliased:
         refs = refs[2:]
     o_ref, lse_ref, *bufs, kv_buf, scale_buf, sem = refs
+    q_in = q_ref
+    q_ref = bufs.pop()  # [(W + 1) * Hg, D]: the window's rows + trash rows
     stage_ref = bufs.pop() if P else None
     accs, ls = bufs[:B], bufs[B:]
     w = pl.program_id(0)
@@ -353,6 +532,15 @@ def _kernel(
 
     for r in bufs:
         r[...] = jnp.zeros_like(r)
+    n_q = q_in.shape[0]
+
+    @pl.when(w == 0)
+    def _trash():
+        q_ref[pl.ds(n_q, q_ref.shape[0] - n_q)] = jnp.zeros(
+            (q_ref.shape[0] - n_q, q_ref.shape[1]), q_ref.dtype
+        )
+
+    q_ref[pl.ds(0, n_q)] = q_in[...]
     scale = sm_scale * _LOG2_E
     tmask = (1 << _TOK_BITS) - 1
     lanes = jax.lax.broadcasted_iota(jnp.int32, (Hg, page_size), 1)
@@ -372,7 +560,7 @@ def _kernel(
         sv = page[v_row : v_row + 1]
         sk = jnp.where(jnp.isfinite(sk), sk, 0.0) * scale
         sv = jnp.where(jnp.isfinite(sv), sv, 0.0)
-        # q holds W + 1 tokens: the trash row W reads the next one (or pad).
+        # q holds W + 1 tokens: the trash row W reads zeros.
         q = jnp.concatenate(
             [q_ref[pl.ds(pl.multiple_of(r, Hg), Hg), :] for r in offs], axis=0
         ).astype(jnp.float8_e4m3fn)
@@ -657,6 +845,11 @@ def call(q_tok, kv_cache, scale_cache, sel, local_page, local_limit, page_table,
         distinct = jnp.zeros((num_chunks, cache_size), jnp.int32)
         num_distinct = jnp.zeros((num_chunks,), jnp.int32)
         fits = jnp.ones((num_chunks,), bool)
+    elif lv["q"] == 3:  # Pallas plan kernel
+        item_a, item_b, starts, distinct, num_distinct, fits = _plan_pallas(
+            sel.reshape(num_chunks, step, K), local_page.reshape(num_chunks, step),
+            W=W, I=I, cache_size=cache_size, key_bound=key_bound, G=G, interpret=interpret,
+        )
     else:
         plan = jax.vmap(
             functools.partial(plan_fn, W=W, I=I, cache_size=cache_size, key_bound=key_bound, G=G)
@@ -665,7 +858,7 @@ def call(q_tok, kv_cache, scale_cache, sel, local_page, local_limit, page_table,
     table = page_table_lib.unpack(page_table) if page_table_lib.is_packed(page_table) else page_table
     pages = table[distinct].astype(jnp.int32)
     limits = local_limit.reshape(num_chunks, step).astype(jnp.int32)
-    q_rows = jnp.pad(q_tok.reshape(T * Hg, D), ((0, Hg), (0, 0)))
+    q_rows = q_tok.reshape(T * Hg, D)
     rows_per_page, packing, _ = kv_cache.shape[1:]
     row_width = 2 * D
 
@@ -683,7 +876,7 @@ def call(q_tok, kv_cache, scale_cache, sel, local_page, local_limit, page_table,
             num_scalar_prefetch=6,
             grid=(nw,),
             in_specs=[
-                pl.BlockSpec((pl.Element((W + 1) * Hg), pl.Element(D)), q_blk),
+                pl.BlockSpec((W * Hg, D), blk),
                 pl.BlockSpec(memory_space=pl.ANY),
                 pl.BlockSpec(memory_space=pl.ANY),
                 *((pl.BlockSpec(memory_space=pl.ANY),) * 2 if aliased else ()),
@@ -696,6 +889,7 @@ def call(q_tok, kv_cache, scale_cache, sel, local_page, local_limit, page_table,
                 *[pltpu.VMEM(((W + 1) * Hg, D), jnp.float32) for _ in range(B)],
                 *[pltpu.VMEM(((W + 1) * Hg, 128), jnp.float32) for _ in range(B)],
                 *([pltpu.VMEM((2, U, I * Hg, 128), jnp.bfloat16)] if lv["p"] else []),
+                pltpu.VMEM(((W + 1) * Hg, D), q_tok.dtype),
                 pltpu.VMEM((cache_size, 1, rows_per_page, packing, row_width), kv_cache.dtype),
                 pltpu.VMEM((cache_size, 1) + scale_cache.shape[1:], jnp.float32),
                 pltpu.SemaphoreType.DMA((2,)),
