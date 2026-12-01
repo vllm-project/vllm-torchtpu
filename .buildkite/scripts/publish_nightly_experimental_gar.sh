@@ -25,8 +25,13 @@ if [[ "${REGISTRY}" != *.pkg.dev/* ]]; then
   exit 1
 fi
 
-DATE="$(date +%Y%m%d)"
-DATE_TAG="nightly-${DATE}"
+if [[ -z "${DATE_TAG:-}" ]]; then
+  if [[ -n "${BUILDKITE:-}" ]]; then
+    DATE_TAG="$(buildkite-agent meta-data get nightly_date_tag)"
+  else
+    DATE_TAG="nightly-$(date +%Y%m%d)"
+  fi
+fi
 LATEST_TAG="latest"
 
 BASE_IMAGE="${BASE_IMAGE:-${REGISTRY}/vllm-torchtpu-dev:${DATE_TAG}}"
@@ -37,7 +42,7 @@ RVLLM_GCS_URL="${EXPERIMENTAL_RVLLM_URL:-gs://tpu-commons-ci/rvllm/releases/late
 RVLLM_GCS_URL="${RVLLM_GCS_URL%/}"
 
 WORK_DIR="$(mktemp -d)"
-trap 'rm -rf "${WORK_DIR}"' EXIT
+trap 'rm -rf "${WORK_DIR:?}"' EXIT
 
 echo "--- Fetching experimental rvllm binary from ${RVLLM_GCS_URL}"
 gcloud storage cp "${RVLLM_GCS_URL}/metadata.json" "${WORK_DIR}/metadata.json"
@@ -49,12 +54,16 @@ chmod 0755 "${WORK_DIR}/rvllm"
 cat > "${WORK_DIR}/Dockerfile" << 'EOF'
 ARG BASE_IMAGE
 FROM ${BASE_IMAGE}
+ARG RVLLM_SHA256
+LABEL org.vllm.rvllm.sha256="${RVLLM_SHA256}"
 COPY rvllm /usr/local/bin/rvllm
+RUN /usr/local/bin/rvllm --version
 EOF
 
 echo "--- :docker: Building ${EXP_DATE_IMAGE} from ${BASE_IMAGE}"
 DOCKER_BUILDKIT=1 docker build \
   --build-arg BASE_IMAGE="${BASE_IMAGE}" \
+  --build-arg RVLLM_SHA256="${SHA}" \
   -t "${EXP_DATE_IMAGE}" \
   -f "${WORK_DIR}/Dockerfile" \
   "${WORK_DIR}"
