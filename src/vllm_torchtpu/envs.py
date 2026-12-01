@@ -141,6 +141,9 @@ if TYPE_CHECKING:
     VLLM_TPU_RELOAD_COMPILED_EXECUTABLE: bool = False
     TPU_STREAMIDX_CHUNK_TOKENS: int | None = None
     TPU_SPEC_STATIC_VERIFY: bool = True
+    FUSED_MOE_V2_PAD_TOPK_TO_128: bool = True
+    FUSED_MOE_V2_ROUTE_SMEM_TOPK_ONLY: bool = False
+    SGLJAX_SKIP_PREQUANT: bool = False
     TPU_GLM_DCP_BLOCK_TOPK: bool = False
     TPU_DCP_INDEXER_LOCAL_WINDOW: int = 0
     TPU_DCP_INDEXER_A2A_MERGE: bool = False
@@ -1039,6 +1042,20 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # effect for models whose ops implement that pass (DeepSeek-V4); 0 keeps
     # every verify window on the mixed pass.
     "TPU_SPEC_STATIC_VERIFY": env_bool("TPU_SPEC_STATIC_VERIFY", default=True),
+    # Preserve the SGL-JAX kernel flags used by existing launch scripts.
+    "FUSED_MOE_V2_PAD_TOPK_TO_128": lambda: os.getenv(
+        "FUSED_MOE_V2_PAD_TOPK_TO_128", "1"
+    )
+    .strip()
+    .lower()
+    in ("1", "true", "t", "yes", "y", "on"),
+    "FUSED_MOE_V2_ROUTE_SMEM_TOPK_ONLY": lambda: os.getenv(
+        "FUSED_MOE_V2_ROUTE_SMEM_TOPK_ONLY", ""
+    )
+    .strip()
+    .lower()
+    in ("1", "true", "t", "yes", "y", "on"),
+    "SGLJAX_SKIP_PREQUANT": lambda: bool(os.getenv("SGLJAX_SKIP_PREQUANT")),
     # Use the block selector on the full-width GLM DCP2 verify branch.
     "TPU_GLM_DCP_BLOCK_TOPK": env_bool("TPU_GLM_DCP_BLOCK_TOPK", default=False),
     # Merge the DCP indexer candidates with an all-to-all over the token axis
