@@ -302,8 +302,12 @@ def build(
         else:
             hid_src = hid_ref
         if n_in < ex.MB and not tiles.hbm_io:  # `Tiles.row_io`: the B live rows only
-            scr["res"][...] = jnp.zeros(scr["res"].shape, F32)
-            scr["res"][:n_in] = hid_src[...].astype(F32)
+            for r0, c in io_chunks:  # `Tiles.io_chunk` row chunks (one chunk without)
+                n = min(max(n_in - r0, 0), c)  # this chunk's input rows
+                if n < c:
+                    scr["res"][r0 : r0 + c] = jnp.zeros((c, scr["res"].shape[1]), F32)
+                if n:
+                    scr["res"][r0 : r0 + n] = hid_src[r0 : r0 + n].astype(F32)
         elif tiles.io_chunk:
             for r0, c in io_chunks:
                 rows = lax.broadcasted_iota(I32, (c, 1), 0) + r0

@@ -438,7 +438,9 @@ def build_wholestep_call(
     # Main page-table columns up to the context cap (`max_groups` groups of GROUP
     # tokens): one per pool block, as wide as the runner's tables (512 at 512-token
     # blocks; a wider table is padding the kernel never reads, `_fit` / crop).
-    pps = max_groups * GROUP // layout.pool_shape[1]
+    block = layout.pool_shape[1]
+    assert max_groups * GROUP % block == 0, (max_groups, block)
+    pps = max_groups * GROUP // block
 
     def spec_for(layers: int, n_layers: int):
         return wholestep_spec(

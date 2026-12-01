@@ -425,9 +425,10 @@ def add_indexer_inputs(
     *,
     max_groups: int,
     ctx: list[int],
+    block_tokens: int = 128,
 ) -> dict[str, Any]:
     """Indexer weights, per-request compressed keys, lengths and a shuffled main page
-    table.
+    table of `block_tokens`-token pool blocks (a column each).
 
     `ctx[q]`: tokens of request `q` before this step; its `T` verify rows see `ctx + t +
     1`.
@@ -444,7 +445,7 @@ def add_indexer_inputs(
     )
     iqn = jax.random.normal(k[1], (n_att, IDX_DIM), F32) * 0.05
     ck = jax.random.normal(k[2], (nreq, max_groups, IDX_DIM), F32).astype(BF16)
-    pps = -(-max_groups * 4 // 128)
+    pps = -(-max_groups * 4 // block_tokens)
     rng = np.random.default_rng(key + 7)
     mtab = (rng.permutation(nreq * pps) + 1).reshape(nreq, pps).astype(np.int32)
     lens = np.zeros((M,), np.int32)
@@ -452,9 +453,9 @@ def add_indexer_inputs(
         for t in range(T):
             if q * T + t < ex.B:
                 lens[q * T + t] = ctx[q % len(ctx)] + t + 1
-    pool = jax.random.normal(k[3], (R, nreq * pps + 1, 128, 1, 4, g.HD), F32).astype(
-        jnp.float8_e4m3fn
-    )
+    pool = jax.random.normal(
+        k[3], (R, nreq * pps + 1, block_tokens, 1, 4, g.HD), F32
+    ).astype(jnp.float8_e4m3fn)
     return {
         **d,
         "idx_w": idx_w,
@@ -490,7 +491,7 @@ def indexer_selection(
     pages = np.zeros((B, K + 1), np.int32)
     kvl = np.zeros((B,), np.int32)
     mtab = np.asarray(d["mtab"])
-    per_page = 128 // 4
+    per_page = d["pool"].shape[2] // 4  # micro-pages per pool block
     for q in range(-(-B // T)):
         rows = range(q * T, min(B, (q + 1) * T))
         qr = jnp.stack([jnp.stack([iq[h][r] for h in range(IDX_HEADS)]) for r in rows])
@@ -713,7 +714,7 @@ def step_attention(
 
     B, T = ex.B, ex.T
     pool = d["pool"][r_]
-    off, per_page = d["off"], 128 // MICRO
+    off, per_page = d["off"], pool.shape[1] // MICRO
     mtab = np.asarray(d["mtab"])
     sm = g.HD**-0.5
     outs = []

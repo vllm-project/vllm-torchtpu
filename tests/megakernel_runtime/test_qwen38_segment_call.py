@@ -21,6 +21,7 @@ Run: JAX_PLATFORMS=cpu PYTHONPATH=src pytest --noconftest <this file>
 
 from __future__ import annotations
 
+import dataclasses
 import importlib.util
 import os
 import sys
@@ -196,7 +197,7 @@ def test_segment_call_matches_reference_and_writes_checkpoints(
     # Through the fixed-arity wrapper the TPU bridge needs (no *args signature).
     from vllm_torchtpu.megakernel_runtime.exported_bridge import make_typed_step_wrapper
 
-    def run(meta, rows, pre_rows=None, row_io=False):
+    def run(meta, rows, pre_rows=None, row_io=False, tiles=TILES):
         fn, in_specs, out_specs, donate = build_segment_call(
             mesh,
             G,
@@ -204,7 +205,7 @@ def test_segment_call_matches_reference_and_writes_checkpoints(
             B,
             layout,
             interpret=True,
-            tiles=TILES,
+            tiles=tiles,
             head=head,
             pool_gdn=pool_gdn,
             flat_smalls=flat_smalls,
@@ -221,12 +222,14 @@ def test_segment_call_matches_reference_and_writes_checkpoints(
 
     res, new_pool = run(meta, None)
     # `row_io`: hidden in and residual out at B rows, no pad / crop around the kernel.
-    res_io, pool_io = run(meta, None, row_io=True)
-    np.testing.assert_array_equal(np.asarray(res_io), np.asarray(res))
-    np.testing.assert_array_equal(
-        np.asarray(jax.lax.bitcast_convert_type(pool_io, jnp.uint8)),
-        np.asarray(jax.lax.bitcast_convert_type(new_pool, jnp.uint8)),
-    )
+    # With `io_chunk` too: the residual load in row chunks, one past the B rows.
+    for tiles in (TILES, dataclasses.replace(TILES, io_chunk=B)):
+        res_io, pool_io = run(meta, None, row_io=True, tiles=tiles)
+        np.testing.assert_array_equal(np.asarray(res_io), np.asarray(res))
+        np.testing.assert_array_equal(
+            np.asarray(jax.lax.bitcast_convert_type(pool_io, jnp.uint8)),
+            np.asarray(jax.lax.bitcast_convert_type(new_pool, jnp.uint8)),
+        )
     if stacked:
         # The stacks at static rows, and gdn_prep's block ids shared with another
         # call (this call's layers are rows 1 .. NL of them).

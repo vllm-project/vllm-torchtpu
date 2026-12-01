@@ -22,7 +22,7 @@ tables, `(main_slot, compressed_slot)`, the rope cache, positions, `query_start_
 the
 context lengths. Every address is the stock formula: main KV page = `main_table[req,
 col]`
-(one pool block of 128 tokens per column), compressed-key carrier page =
+(one pool block of `pool.shape[1]` tokens per column), compressed-key carrier page =
 `compressed_table[req, col] * physical_pages + slot` (`pooled_qsa.select_blocks`), ring
 and
 tags read with `qsa_state.read_ring_and_tags`.

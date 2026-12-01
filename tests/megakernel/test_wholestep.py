@@ -312,7 +312,7 @@ def _run_c(key: int = 17, T: int = 4, long: bool = False, shard: bool = False, r
            async_dma: bool = False, B: int | None = None, xreq: int = 0,
            skip_idle: bool = False, xmerge: bool = False, key_mp: int = 0, key_slots: int = 2,
            union_split: int = 0, R: int = 2, geom=None, early_loads: bool = False,
-           pair_score: bool = False, row_io: bool = False):
+           pair_score: bool = False, row_io: bool = False, block_tokens: int = 128):
     from vllm_torchtpu.megakernel.wholestep.qsa_full_b import DBG_IDS, DBG_IQ
     from vllm_torchtpu.megakernel.wholestep.qsa_full_c import (
         CK_NEW,
@@ -329,7 +329,9 @@ def _run_c(key: int = 17, T: int = 4, long: bool = False, shard: bool = False, r
     d = wi.random_wholestep_inputs(
         key, g_, ex, L, budget=BUDGET, n_pages=PAGES, identical_experts=True
     )
-    d = wi.add_indexer_inputs(key, g_, ex, d, L, max_groups=MG, ctx=CTX)
+    d = wi.add_indexer_inputs(
+        key, g_, ex, d, L, max_groups=MG, ctx=CTX, block_tokens=block_tokens
+    )
     if ck_fn is not None:  # test-chosen compressed keys (e.g. tie-heavy scores)
         d["ck"] = ck_fn(d["ck"])
     d = wi.add_step_inputs(key, g_, ex, d, L, ctx=CTX)
@@ -414,6 +416,21 @@ def _run_c(key: int = 17, T: int = 4, long: bool = False, shard: bool = False, r
             R, n_att, UNION_STATS_REQS, -1
         )[:, :, :nreq]
     return res, np.asarray(ref, np.float32), x0, ck, ring, steps, iq, ids, d
+
+
+def test_step_on_512_token_blocks_reads_the_last_table_column():
+    """Main-pool blocks of 512 tokens (the served pools: a page-table column per block,
+    `max_groups * 4 / 512` of them) with request 0's context reaching the last column:
+    the union kernel's per-copy addresses (`tab[v >> shift]` from the SMEM table window)
+    and the physical-id scan of the table row (`union_phys`) read the same rows, bit for
+    bit."""
+    kw = dict(long=True, rank_ids=True, union=True, ctx=[4 * 1024 - 8, 100],
+              max_groups=1024)  # 4096 tokens: 8 columns of 512
+    base = _run_c(**kw, block_tokens=512)
+    phys = _run_c(**kw, block_tokens=512, phys=True)
+    assert np.isfinite(base[0]).all()
+    for i, name in ((0, "residual"), (3, "ck_new"), (4, "ring_new"), (7, "ids")):
+        np.testing.assert_array_equal(phys[i], base[i], err_msg=name)
 
 
 def test_row_io_bit_identical():
