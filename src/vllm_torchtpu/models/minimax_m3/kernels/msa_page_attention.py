@@ -54,10 +54,11 @@ UNROLL = 8
 # Tokens a call attends: their accumulators (2 x (T + 1) * H * D f32) and
 # token-major queries stay in VMEM, their work list in SMEM.
 BLOCK_TOKENS = 2048
-# Ones columns past D of the PV matmul's ``[v | 1]`` weights: they give the
-# softmax sums, a whole lane tile (stores of all lanes, and the sums come out
-# broadcast along them for the division).
+# A token's softmax sums accumulate per page slot, one lane each, beside its
+# rows and are summed over the lanes once at the end (the PV matmul's ones
+# columns cost as much MXU time as the values: kernel bench, -10 % without).
 _SUM_COLS = 128
+_SUM_ROWS = 2048  # rows a lane-sum matmul streams (at most)
 # The output leaves in up to this many copies (of whole 128-row blocks), each
 # started once its rows are done.
 _OUT_CHUNKS = 8
@@ -215,7 +216,8 @@ def _kernel(
 
     def attend(slot, o):
         """The item at pair `o` (its page in ring slot `slot`): its tokens and
-        their rows ``[R * H, D + _SUM_COLS]`` (the sums past D)."""
+        their rows ``[R * H, D + S]``, the values then each slot's softmax
+        term."""
         count = jnp.minimum(advance(o), end) - o
         words = [words_ref[o + r] for r in range(ITEM_TOKENS)]
         # Slots past the item's pairs (another page's pairs) take the padding
@@ -253,20 +255,15 @@ def _kernel(
         )
         if fp4:
             v = v * sv.reshape(page_size, 1)
-        weights = jnp.concatenate(
-            [
-                v.astype(jnp.bfloat16),
-                jnp.ones((page_size, _SUM_COLS), jnp.bfloat16),
-            ],
-            axis=1,
-        )
+        p = p.astype(jnp.bfloat16)
         o_rows = jax.lax.dot_general(
-            p.astype(jnp.bfloat16),
-            weights,
+            p,
+            v.astype(jnp.bfloat16),
             (((1,), (0,)), ((), ())),
             preferred_element_type=jnp.float32,
         )
-        return toks, o_rows
+        # The sums of the terms the values were weighted by.
+        return toks, jnp.concatenate([o_rows, p.astype(jnp.float32)], axis=1)
 
     def accumulate(toks, o_rows):
         # An item's tokens are distinct but the padding token: every load
@@ -319,6 +316,7 @@ def _kernel(
     block_rows = block_tokens * num_heads
     chunks = next(c for c in (_OUT_CHUNKS, 4, 2, 1) if block_rows % (c * _LANES) == 0)
     chunk_rows = block_rows // chunks
+    sum_rows = next(r for r in (_SUM_ROWS, 1024, 512, 256, _LANES) if chunk_rows % r == 0)
     out_at = pl.multiple_of(b * block_rows, block_rows)
 
     def out_copy(c):
@@ -331,7 +329,7 @@ def _kernel(
 
     def finish(i, carry):
         at = pl.ds(pl.multiple_of(i * _LANES, _LANES), _LANES)
-        denom = acc_rows[at, head_dim:]  # [128, 128]
+        denom = acc_rows[at, head_dim:]  # [128, 128]: the sums, equal along the lanes
         out_rows[at, :] = (
             acc_rows[at, :head_dim] * (1.0 / jnp.maximum(denom, floor))
         ).astype(out_rows.dtype)
@@ -339,7 +337,24 @@ def _kernel(
         lse_ref[pl.ds(i, 1), :] = jnp.log(sums)
         return carry
 
+    ones = jnp.ones((_SUM_COLS, _LANES), jnp.bfloat16)
+
+    def sum_lanes(i, carry):
+        """Rows ``[i * sum_rows, (i + 1) * sum_rows)``: each row's sum over
+        its lanes, on every lane, on the MXU (two bf16 parts keep it f32-exact;
+        a lane reduction lowers through transposes, ~4x the cost)."""
+        at = pl.ds(pl.multiple_of(i * sum_rows, sum_rows), sum_rows)
+        x = acc_rows[at, head_dim:]
+        hi = x.astype(jnp.bfloat16)
+        lo = (x - hi.astype(jnp.float32)).astype(jnp.bfloat16)
+        acc_rows[at, head_dim:] = jnp.dot(
+            hi, ones, preferred_element_type=jnp.float32
+        ) + jnp.dot(lo, ones, preferred_element_type=jnp.float32)
+        return carry
+
     def finish_chunk(c, carry):
+        steps = chunk_rows // sum_rows
+        jax.lax.fori_loop(c * steps, (c + 1) * steps, sum_lanes, 0)
         steps = chunk_rows // _LANES
         jax.lax.fori_loop(c * steps, (c + 1) * steps, finish, 0)
         out_copy(c).start()
@@ -396,6 +411,8 @@ def msa_page_attention_lse(
     local_key = jnp.pad(local_key, (0, pad), constant_values=-1)
     local_limit = jnp.pad(local_limit, (0, pad))
     page_size = msa_attention.page_tokens(kv_cache)
+    if page_size != _SUM_COLS:
+        raise ValueError(f"pages of {page_size} slots, not {_SUM_COLS}")
     fp4 = scale_cache is not None
     _, rows_per_page, packing, _ = kv_cache.shape
     ring = AHEAD + UNROLL
