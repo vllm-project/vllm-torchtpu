@@ -502,7 +502,7 @@ def _ep_dp_worker(monkeypatch, dp_size, expert_parallel, local, peer):
     worker = TPUWorker.__new__(TPUWorker)
     worker.cache_config = SimpleNamespace(
         kv_cache_memory_bytes=None,
-        gpu_memory_utilization=0.9,
+        resolved_gpu_memory_utilization=0.9,
         num_gpu_blocks_override=None,
     )
     worker.parallel_config = SimpleNamespace(
@@ -879,6 +879,7 @@ def test_load_model_patches_loads_releases_then_sets_runtime_threads(
         monkeypatch.delenv(OMP_NUM_THREADS_SET_BY_VLLM, raising=False)
     events = []
     config = object()
+    vllm_config = object()
     monkeypatch.setattr(
         patch_registry, "apply", lambda stage, **kwargs: events.append((stage, kwargs))
     )
@@ -888,6 +889,7 @@ def test_load_model_patches_loads_releases_then_sets_runtime_threads(
     )
     worker = SimpleNamespace(
         model_config=config,
+        vllm_config=vllm_config,
         model_runner=SimpleNamespace(
             load_model=lambda: events.append(("load", torch.get_num_threads()))
         ),
@@ -897,7 +899,7 @@ def test_load_model_patches_loads_releases_then_sets_runtime_threads(
         torch.set_num_threads(2)
         TPUWorker.load_model(worker)
         assert events == [
-            ("model_load", {"model_config": config}),
+            ("model_load", {"model_config": config, "vllm_config": vllm_config}),
             ("load", 2),
             ("release", 2),
         ]

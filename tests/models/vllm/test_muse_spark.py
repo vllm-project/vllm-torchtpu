@@ -1208,7 +1208,10 @@ class _StubAttention(nn.Module):
         self.weight = weight
         self.pre_qkv_proj_norm = pre_qkv_proj_norm
 
-    def forward(self, positions, hidden_states):
+    def forward(self, positions, hidden_states, gather_input=False, reduce_output=True):
+        # Upstream passes these; with sequence parallelism and the fused
+        # all-reduce both off, they ask for the plain projection.
+        assert not gather_input and reduce_output
         return (hidden_states.float() @ self.weight).to(hidden_states.dtype)
 
 
@@ -1224,7 +1227,7 @@ class _StubExperts(nn.Module):
 @torch.no_grad()
 def test_decoder_layer_matches_upstream(text_stack):
     """Norm order, dtypes and gated residual blends match upstream
-    ``MuseSpark1xDecoderLayer.forward`` on the same norms and gates, with
+    ``MuseSparkDecoderLayer.forward`` on the same norms and gates, with
     attention and experts replaced by the same stand-ins, as in
     ``test_qwen3_5_patch.py::test_forward_matches_upstream``.
 
@@ -1233,7 +1236,7 @@ def test_decoder_layer_matches_upstream(text_stack):
     the comparison allows that rounding.
     """
     from vllm.models.muse_spark.common.layers import norm_then_gated_residual
-    from vllm.models.muse_spark.nvidia.model import MuseSpark1xDecoderLayer
+    from vllm.models.muse_spark.nvidia.model import MuseSparkDecoderLayer
 
     config = _text_config()
     layer = text_stack.MuseDecoderLayer(
@@ -1249,7 +1252,7 @@ def test_decoder_layer_matches_upstream(text_stack):
         torch.randn(64, 64, generator=rng, dtype=torch.float32) / 8
     )
 
-    upstream = MuseSpark1xDecoderLayer.__new__(MuseSpark1xDecoderLayer)
+    upstream = MuseSparkDecoderLayer.__new__(MuseSparkDecoderLayer)
     nn.Module.__init__(upstream)
     upstream.self_attn = layer.self_attn
     upstream.post_attn_norm = layer.post_attn_norm
@@ -1261,7 +1264,8 @@ def test_decoder_layer_matches_upstream(text_stack):
     upstream.residual_dtype = torch.float32
     upstream.default_dtype = torch.bfloat16
     upstream.is_sequence_parallel = upstream.is_sequence_parallel_input = False
-    upstream.all_gather_dual_norm = None
+    upstream.sp_min_tokens = 0
+    upstream.all_gather_dual_norm = upstream.all_reduce_dual_norm = None
 
     stream = torch.randn(6, 64, generator=rng, dtype=torch.float32)
     positions = torch.arange(6)
@@ -1274,7 +1278,7 @@ def test_decoder_layer_matches_upstream(text_stack):
 
 @pytest.mark.parametrize("zero_centered", [False, True])
 def test_weight_first_norm_matches_upstream(zero_centered):
-    from vllm.models.muse_spark.common.layers import MuseSpark1xRMSNormWithInputScale
+    from vllm.models.muse_spark.common.layers import MuseSparkRMSNormWithInputScale
 
     norm = MuseRMSNormWithInputScale(64, 1e-8, zero_centered=zero_centered)
     rng = torch.Generator().manual_seed(18)
@@ -1282,7 +1286,7 @@ def test_weight_first_norm_matches_upstream(zero_centered):
     x = torch.randn(5, 64, generator=rng, dtype=torch.float32).bfloat16()
 
     actual = norm(x, out_dtype=torch.float32)
-    expected = MuseSpark1xRMSNormWithInputScale.forward_native(
+    expected = MuseSparkRMSNormWithInputScale.forward_native(
         norm, x, out_dtype=torch.float32
     )
 

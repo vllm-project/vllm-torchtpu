@@ -29,11 +29,7 @@ import numpy as np
 import torch
 from vllm import SamplingParams
 from vllm.config.aux_output import AuxOutputConfig
-from vllm.v1.core.sched.output import (
-    CachedRequestData,
-    NewRequestData,
-    SchedulerOutput,
-)
+from vllm.v1.core.sched.output import NewRequestData, SchedulerOutput
 from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheGroupSpec
 
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadataBuilder
@@ -376,10 +372,7 @@ class SimScheduler:
         budget = MAX_NUM_BATCHED_TOKENS
         num_scheduled: dict[str, int] = {}
         new_reqs: list[NewRequestData] = []
-        cached = SimpleNamespace(
-            req_ids=[], resumed=set(), new_block_ids=[], computed=[], outputs=[]
-        )
-        all_token_ids: dict[str, list[int]] = {}
+        cached = SimpleNamespace(req_ids=[], new_block_ids=[], computed=[], outputs=[])
         for req_id in list(self.running):
             req = self.reqs[req_id]
             n = min(req.num_tokens - req.num_computed, budget)
@@ -402,42 +395,33 @@ class SimScheduler:
             req = self.reqs[req_id]
             n = min(req.num_tokens - req.num_computed, budget)
             self._grow(req, req.num_computed + n)
-            if req.known_to_runner:
-                cached.req_ids.append(req_id)
-                cached.resumed.add(req_id)
-                cached.new_block_ids.append((list(req.blocks),))
-                cached.computed.append(req.num_computed)
-                cached.outputs.append(len(req.output))
-                all_token_ids[req_id] = req.prompt + req.output
-            else:
-                new_reqs.append(
-                    NewRequestData(
-                        req_id=req_id,
-                        prompt_token_ids=list(req.prompt),
-                        mm_features=[],
-                        sampling_params=req.params,
-                        pooling_params=None,
-                        block_ids=(list(req.blocks),),
-                        num_computed_tokens=req.num_computed,
-                        lora_request=None,
-                    )
+            # vLLM sends a preempted request again in full when it resumes,
+            # with its generated tokens after the prompt.
+            new_reqs.append(
+                NewRequestData(
+                    req_id=req_id,
+                    prompt_token_ids=list(req.prompt),
+                    mm_features=[],
+                    sampling_params=req.params,
+                    pooling_params=None,
+                    block_ids=(list(req.blocks),),
+                    num_computed_tokens=req.num_computed,
+                    lora_request=None,
+                    prefill_token_ids=req.prompt + req.output,
                 )
-                req.known_to_runner = True
+            )
+            req.known_to_runner = True
             req.status = "running"
             self.running.append(req_id)
             num_scheduled[req_id] = n
             budget -= n
         out = SchedulerOutput.make_empty()
         out.scheduled_new_reqs = new_reqs
-        out.scheduled_cached_reqs = CachedRequestData(
-            req_ids=cached.req_ids,
-            resumed_req_ids=cached.resumed,
-            new_token_ids=[],
-            all_token_ids=all_token_ids,
-            new_block_ids=cached.new_block_ids,
-            num_computed_tokens=cached.computed,
-            num_output_tokens=cached.outputs,
-        )
+        cached_reqs = out.scheduled_cached_reqs
+        cached_reqs.req_ids = cached.req_ids
+        cached_reqs.new_block_ids = cached.new_block_ids
+        cached_reqs.num_computed_tokens = cached.computed
+        cached_reqs.num_output_tokens = cached.outputs
         out.num_scheduled_tokens = num_scheduled
         out.total_num_scheduled_tokens = sum(num_scheduled.values())
         out.finished_req_ids = set(self.finished)
@@ -504,7 +488,7 @@ class SimEngine:
         if isinstance(output, AsyncTPUModelRunnerOutput):
             output = output.get_output()
         sampled: dict[str, list[int]] = {}
-        for req_id, row in output.req_id_to_index.items():
+        for row, req_id in enumerate(output.req_ids):
             if row >= len(output.sampled_token_ids):
                 continue
             tokens = output.sampled_token_ids[row]
