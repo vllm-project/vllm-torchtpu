@@ -1722,7 +1722,14 @@ class TpuPlatform(Platform):
         cls, kv_cache_dtype: str, _model_config: ModelConfig
     ) -> bool:
         supported = {"auto", "bfloat16", "fp8", "fp8_e4m3", "fp8_e5m2"}
-        return kv_cache_dtype in supported
+        if kv_cache_dtype in supported:
+            return True
+        # A format a model directory registered for its architectures.
+        from vllm_torchtpu import kv_cache_dtypes
+
+        return kv_cache_dtypes.supported(
+            kv_cache_dtype, getattr(_model_config, "architectures", None)
+        )
 
     @classmethod
     def use_sync_weight_loader(cls) -> bool:
