@@ -198,6 +198,9 @@ class HostStoreTuning:
       a miss. 1 refreshes the resident keys a store skips (head released
       last, `refresh_resident`); 2 also refreshes a finished request's
       resident leading chain, as vLLM's CPU offload manager touches at finish.
+    - touch_on_finish: the same refresh as lru_refresh 2, timed by the store
+      policy: at the request's finish (write-through) or at its write-back
+      flush.
     """
 
     host_order_dma: bool = False
@@ -206,6 +209,7 @@ class HostStoreTuning:
     max_inflight_store_mib: int = 0
     max_inflight_load_runs: int = 0
     lru_refresh: int = 0
+    touch_on_finish: bool = False
 
     @classmethod
     def from_extra_config(cls, extra_config: Mapping[str, Any]) -> HostStoreTuning:
