@@ -653,6 +653,13 @@ class MiniMaxM3Model(nn.Module):
 class MiniMaxM3SparseForCausalLM(nn.Module):
     """Text-only MiniMax M3; also serves the vision-language architecture."""
 
+    def get_model_all_reduce(self):
+        """`SupportsModelAllReduce`: the Pallas / QAR TP all-reduce
+        (TPU_TP_PALLAS_ALL_REDUCE_MAX_BYTES > 0), else vLLM's."""
+        from vllm_torchtpu.models.minimax_m3.experimental import all_reduce
+
+        return all_reduce.model_all_reduce()
+
     packed_modules_mapping = {
         "qkv_proj": ["q_proj", "k_proj", "v_proj", "index_q_proj", "index_k_proj"],
         "gate_up_proj": ["gate_proj", "up_proj"],
