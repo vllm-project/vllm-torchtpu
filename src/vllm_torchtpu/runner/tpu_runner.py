@@ -8725,6 +8725,8 @@ class TPUModelRunner(GPUModelRunner):
         def tok_bucket(n: int) -> int:
             return _get_padded_token_len(pads, n) if n <= pads[-1] else pads[-1]
 
+        draft_bucket = _spec_warmup_draft_bucket_fn(drafter, block, tok_bucket)
+
         seen: set[tuple] = set()
         grid: list[int] = []
         for R in range(1, max_seqs + 1):
@@ -8735,7 +8737,7 @@ class TPUModelRunner(GPUModelRunner):
                         "decode",
                         _get_padded_num_reqs_with_upper_limit(R, max_reqs),
                         tok_bucket(R * (1 + K)),
-                        tok_bucket(R * block),
+                        draft_bucket(R),
                     )
                 )
             if mixed and max_seqs >= R + 1 and budget >= R * (1 + K) + 1:
@@ -8744,7 +8746,7 @@ class TPUModelRunner(GPUModelRunner):
                         "mixed",
                         _get_padded_num_reqs_with_upper_limit(R + 1, max_reqs),
                         tok_bucket(R * (1 + K) + 1),
-                        tok_bucket((R + 1) * block),
+                        draft_bucket(R + 1),
                     )
                 )
             new = [k for k in keys if k not in seen]
@@ -10047,6 +10049,33 @@ def _get_req_paddings(min_req_size: int, max_req_size: int) -> list[int]:
         logger.info("    %d", num)
         num = _get_padded_num_reqs_with_upper_limit(num + 1, max_req_size)
     return paddings
+
+
+def _spec_warmup_draft_bucket_fn(drafter, block: int, tok_bucket):
+    """The draft-row key of `_spec_warmup_bucket_grid`: the target's token
+    bucket of ``n * block`` by default. With TPU_SPEC_WARMUP_FULL_GRID, the
+    bucket the drafter really pads ``n`` requests to (`_get_padded_len`, fine
+    draft buckets included), so every draft bucket serving reaches gets a
+    request count in the grid. EP-DP lockstep drafters pad to a DP-wide bucket
+    instead and keep the default."""
+
+    def default(n: int) -> int:
+        return tok_bucket(n * block)
+
+    if not envs.TPU_SPEC_WARMUP_FULL_GRID:
+        return default
+    get_padded_len = getattr(drafter, "_get_padded_len", None)
+    lockstep = getattr(drafter, "_dp_lockstep_sharded", None)
+    if get_padded_len is None or (callable(lockstep) and lockstep()):
+        return default
+
+    def real(n: int) -> int:
+        try:
+            return int(get_padded_len(n * block))
+        except RuntimeError:
+            return default(n)
+
+    return real
 
 
 def _get_padded_num_reqs_with_upper_limit(x: int, upper_limit: int) -> int:
