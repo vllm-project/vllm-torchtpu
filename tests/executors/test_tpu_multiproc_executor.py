@@ -18,7 +18,13 @@ import pytest
 from vllm.config import CacheConfig
 from vllm.v1.executor.multiproc_executor import MultiprocExecutor
 
-from vllm_torchtpu.executors.tpu_multiproc_executor import TpuMultiprocExecutor
+from vllm_torchtpu.executors import tpu_multiproc_executor
+from vllm_torchtpu.executors.tpu_multiproc_executor import (
+    TpuMultiprocExecutor,
+    _may_pack_prompts,
+)
+
+_EXECUTOR_MODULE = "vllm_torchtpu.executors.tpu_multiproc_executor"
 
 # Sentinel returned by the parent get_kv_cache_specs; the override plumbing must
 # pass this through unchanged.
@@ -220,3 +226,172 @@ def test_ray_executor_raises_on_real_disagreement():
         pytest.raises(ValueError, match="workers disagree"),
     ):
         executor.get_kv_cache_specs()
+
+
+_PROMPT = [7, 129279, 0, 42] * 1000
+
+
+def _new_request(prompt_token_ids, req_id="r0"):
+    from vllm.v1.core.sched.output import NewRequestData
+
+    return NewRequestData(
+        req_id=req_id,
+        prompt_token_ids=prompt_token_ids,
+        mm_features=[],
+        sampling_params=None,
+        pooling_params=None,
+        block_ids=([1, 2],),
+        num_computed_tokens=0,
+        lora_request=None,
+    )
+
+
+@patch.object(MultiprocExecutor, "execute_model", return_value="out")
+def test_execute_model_sends_new_prompts_as_int_arrays(mock_super):
+    """New requests' prompts go to the workers as array('i') with the same
+    tokens; the worker copies and reads them as before."""
+    import pickle
+    from array import array
+
+    import numpy as np
+    import torch
+
+    new_req = _new_request(list(_PROMPT))
+    no_ids = _new_request(None)
+    scheduler_output = MagicMock(scheduled_new_reqs=[new_req, no_ids])
+    executor = TpuMultiprocExecutor.__new__(TpuMultiprocExecutor)
+    executor._pack_prompts = True
+
+    assert executor.execute_model(scheduler_output, non_block=True) == "out"
+
+    mock_super.assert_called_once_with(scheduler_output, True)
+    assert no_ids.prompt_token_ids is None
+    sent = new_req.prompt_token_ids
+    assert isinstance(sent, array) and sent.typecode == "i"
+    received = pickle.loads(pickle.dumps(new_req, protocol=pickle.HIGHEST_PROTOCOL))
+    prompt = received.prompt_token_ids
+    assert received.prompt_len == len(_PROMPT)
+    assert type(prompt[1]) is int and list(prompt) == _PROMPT
+    token_ids_cpu = np.zeros((1, len(_PROMPT) + 8), dtype=np.int32)
+    token_ids_cpu[0, : len(_PROMPT)] = prompt
+    np.testing.assert_array_equal(token_ids_cpu[0, : len(_PROMPT)], _PROMPT)
+    assert torch.tensor(prompt).tolist() == _PROMPT
+
+
+@pytest.mark.parametrize("consumer", [None, "reasoning", "configured", "plugin"])
+def test_prompts_stay_lists_for_list_consumers(consumer):
+    """A reasoning config (thinking-budget state) or any custom logits
+    processor, configured or installed as a plugin, may use list semantics
+    on the prompt: then the prompt is sent as a list."""
+    vllm_config = MagicMock(reasoning_config=None)
+    vllm_config.model_config.logits_processors = None
+    plugins = []
+    if consumer == "reasoning":
+        vllm_config.reasoning_config = MagicMock()
+    elif consumer == "configured":
+        vllm_config.model_config.logits_processors = ["pkg.Processor"]
+    elif consumer == "plugin":
+        plugins = [MagicMock()]
+    with patch(f"{_EXECUTOR_MODULE}.entry_points", return_value=plugins):
+        assert _may_pack_prompts(vllm_config) is (consumer is None)
+
+
+@patch.object(MultiprocExecutor, "execute_model", return_value="out")
+def test_execute_model_keeps_lists_when_not_packing(mock_super):
+    new_req = _new_request(list(_PROMPT))
+    executor = TpuMultiprocExecutor.__new__(TpuMultiprocExecutor)
+    executor._pack_prompts = False
+
+    executor.execute_model(MagicMock(scheduled_new_reqs=[new_req]))
+
+    assert type(new_req.prompt_token_ids) is list
+    assert new_req.prompt_token_ids == _PROMPT
+
+
+@pytest.fixture
+def prepacked():
+    """The input thread's packed prompts, as when the executor packs."""
+    import weakref
+
+    table = weakref.WeakValueDictionary()
+    with patch.object(tpu_multiproc_executor, "_prepacked", table):
+        yield table
+
+
+def test_prepack_packs_in_the_input_thread_preprocess(prepacked):
+    """The wrapped preprocess_add_request packs the request's prompt and
+    leaves the request's list prompt untouched; the entry lives as long as
+    its request."""
+    from array import array
+    from types import SimpleNamespace
+
+    from vllm.v1.engine.core import EngineCore
+
+    made = {
+        "core_req": SimpleNamespace(
+            request_id="r7", prompt_token_ids=list(_PROMPT), resumable=False
+        ),
+        "chunk": SimpleNamespace(
+            request_id="s1", prompt_token_ids=[5, 6], resumable=True
+        ),
+    }
+
+    def original(self, core_request):
+        return made.pop(core_request), 3
+
+    with patch.object(EngineCore, "preprocess_add_request", original):
+        tpu_multiproc_executor.install_prompt_prepack()
+        tpu_multiproc_executor.install_prompt_prepack()  # idempotent
+        assert EngineCore.preprocess_add_request._tpu_prompt_prepack
+        request, wave = EngineCore.preprocess_add_request(MagicMock(), "core_req")
+        EngineCore.preprocess_add_request(MagicMock(), "chunk")
+
+    assert wave == 3 and request.request_id == "r7"
+    assert type(request.prompt_token_ids) is list
+    packed = prepacked["r7"]
+    assert isinstance(packed, array) and packed.typecode == "i"
+    assert list(packed) == _PROMPT
+    # A streaming-input session's chunk is packed when it is scheduled.
+    assert "s1" not in prepacked
+    del request, packed
+    assert "r7" not in prepacked
+
+
+@patch.object(MultiprocExecutor, "execute_model", return_value="out")
+def test_execute_model_sends_the_prepacked_prompt(mock_super, prepacked):
+    """A prompt packed in the input thread is sent as is and leaves the
+    table."""
+    from array import array
+
+    packed = array("i", _PROMPT)
+    prepacked["r0"] = packed
+    new_req = _new_request(list(_PROMPT))
+    executor = TpuMultiprocExecutor.__new__(TpuMultiprocExecutor)
+    executor._pack_prompts = True
+
+    executor.execute_model(MagicMock(scheduled_new_reqs=[new_req]))
+
+    assert new_req.prompt_token_ids is packed
+    assert "r0" not in prepacked
+
+
+@patch.object(MultiprocExecutor, "execute_model", return_value="out")
+def test_execute_model_repacks_a_prompt_scheduled_with_other_tokens(
+    mock_super, prepacked
+):
+    """A stale entry (the prompt grew since it was packed) is not sent: the
+    scheduled prompt is packed instead."""
+    from array import array
+
+    shorter = array("i", _PROMPT[:-1])
+    rewritten = array("i", _PROMPT[:-1] + [99])
+    prepacked.update(r0=shorter, r1=rewritten)
+    new_reqs = [_new_request(list(_PROMPT), req_id) for req_id in ("r0", "r1")]
+    executor = TpuMultiprocExecutor.__new__(TpuMultiprocExecutor)
+    executor._pack_prompts = True
+
+    executor.execute_model(MagicMock(scheduled_new_reqs=new_reqs))
+
+    for new_req in new_reqs:
+        assert list(new_req.prompt_token_ids) == _PROMPT
+    assert len(prepacked) == 0

@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Upstream V4.1 model assembly with TPU device operations."""
 
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from functools import cached_property, partial
 from itertools import islice
@@ -18,17 +19,20 @@ from vllm.models.deepseek_v41.nvidia import vl_model as upstream_vl
 from vllm.v1.worker.encoder_cudagraph_defs import EncoderCudaGraphConfig
 
 from vllm_torchtpu import envs
+from vllm_torchtpu.distributed import dp_step
 from vllm_torchtpu.kernels.experimental import decode_preparation
 from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v41.deepseek_v41_mhc_op import (
     initialize_shifted_mhc,
 )
+from vllm_torchtpu.layers.adapter.fused_moe_ep import mark_split_exchange_moe
 from vllm_torchtpu.layers.adapter.quantization.deepseek_v41 import DeepseekV41MoE
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.platforms.tpu_platform import uniform_num_tokens_across_dp
 from vllm_torchtpu.utils import synchronize_tensors
 
 from ..common import vocab_parallel_head
+from ..common.engram import initialize_engram_gate
 from ..common.mhc import (
-    collapse,
     flat_collapse,
     initialize_delayed_mhc,
     initialize_flat_collapse,
@@ -52,9 +56,10 @@ from .attention import (
 from .attention_kernels import initialize_paged_attention
 from .cache import initialize_cache_ops
 from .ced import (
-    coordinate_decoder_replay,
+    decoder_buckets,
     plan_decoder_replay,
     prefix_replay_enabled,
+    start_decoder_replay_coordination,
 )
 from .engram import Engram, NgramHashState, engram_cache_slots
 from .host_engram import (
@@ -69,22 +74,6 @@ logger = init_logger(__name__)
 
 if TYPE_CHECKING:
     from ..common.host_transfer import EngramHashDownload, PreparedEngramUpload
-
-
-def _identity_plan(plan, num_tokens: int) -> bool:
-    """Whether the decoder can read and write the encoder rows in place.
-
-    Exact identity: every row kept, in order, at the full bucket. With
-    ``TPU_DEEPSEEK_V41_CED_PREFIX_IDENTITY``, also a plan that keeps rows
-    ``0 .. kept-1`` in order and pads to the full bucket (3 decode rows in
-    bucket 4): rows ``kept ..`` are padding in both layouts.
-    """
-    if plan.padded_num_tokens != num_tokens:
-        return False
-    kept = len(plan.indices)
-    if kept != num_tokens and not envs.TPU_DEEPSEEK_V41_CED_PREFIX_IDENTITY:
-        return False
-    return plan.indices == tuple(range(kept))
 
 
 @dataclass
@@ -145,11 +134,179 @@ def _with_window_starts(context, first, positions, reuse=None):
     )
 
 
-def _scatter_decoder_rows(
-    tensor: torch.Tensor, indices: torch.Tensor, total_rows: int
-) -> torch.Tensor:
-    result = tensor.new_zeros((total_rows + 1, tensor.shape[-1]))
-    return result.index_copy_(0, indices, tensor)[:-1]
+def _reused(reuse: dict, slot: str, key: tuple, build):
+    """``build()``, or its last result in ``slot`` while ``key`` is unchanged.
+
+    A steady decode batch replays the same plan every step; its small device
+    tensors are uploaded once instead of once per step.
+    """
+    entry = reuse.get(slot)
+    if entry is None or entry[0] != key:
+        entry = (key, build())
+        reuse[slot] = entry
+    return entry[1]
+
+
+def _replay_rows(plan, positions, reuse: dict):
+    """Where each token row's decoder output lands, and the decoder's gather.
+
+    Placement maps a token row to its decoder row, or to the zero row one past
+    the decoder bucket when the decoder skips it. The gather reads padding
+    rows from the last token row.
+    """
+    num_tokens = positions.shape[0]
+
+    def rows():
+        placement = [plan.padded_num_tokens] * num_tokens
+        for decoder_row, row in enumerate(plan.indices):
+            placement[row] = decoder_row
+        padding = plan.padded_num_tokens - len(plan.indices)
+        gather = plan.indices + (num_tokens - 1,) * padding
+        return tuple(
+            torch.tensor(rows, dtype=torch.int64, device=positions.device)
+            for rows in (placement, gather)
+        )
+
+    key = (plan.indices, plan.padded_num_tokens, num_tokens, positions.device)
+    return _reused(reuse, "rows", key, rows)
+
+
+def _replay_bounds(plan, positions, reuse: dict):
+    """The decoder's query bounds, replay starts and padding mask."""
+
+    def bounds():
+        device = positions.device
+        kept = len(plan.indices)
+        return (
+            torch.tensor(plan.query_start_loc, dtype=torch.int32, device=device),
+            torch.tensor(plan.replay_starts, dtype=positions.dtype, device=device),
+            torch.tensor(
+                [False] * kept + [True] * (plan.padded_num_tokens - kept),
+                dtype=torch.bool,
+                device=device,
+            ),
+        )
+
+    key = (
+        plan.query_start_loc,
+        plan.replay_starts,
+        plan.padded_num_tokens,
+        len(plan.indices),
+        positions.dtype,
+        positions.device,
+    )
+    return _reused(reuse, "bounds", key, bounds)
+
+
+def _replays_in_place(plan, num_tokens: int, real_tokens: int | None) -> bool:
+    """Whether the decoder may run on the token rows as they are.
+
+    True when the plan keeps every row (identity), or keeps every real token
+    row, in order, and pads to the token bucket itself (steady decode: the live
+    rows lead the bucket). Either way the gather would only copy rows, and any
+    row past the decoder's query bounds is the runner's padding.
+    """
+    if (
+        not envs.TPU_DEEPSEEK_V41_CED_IDENTITY_REPLAY
+        or plan.padded_num_tokens != num_tokens
+    ):
+        return False
+    kept = len(plan.indices)
+    return kept in (num_tokens, real_tokens) and plan.indices == tuple(range(kept))
+
+
+@dataclass
+class _DecoderPlan:
+    """``DeepseekV41Model._plan_decoder``'s result; only ``plan`` without one."""
+
+    plan: object
+    in_place: bool = False
+    placement: torch.Tensor | None = None
+    gather: torch.Tensor | None = None
+    bounds: torch.Tensor | None = None
+    replay_starts: torch.Tensor | None = None
+    decoder_padding: torch.Tensor | None = None
+    metadata: dict | None = None
+
+
+def _decoder_metadata(metadata: dict, positions: torch.Tensor, bounds: torch.Tensor):
+    """The decoder's attention metadata per layer name.
+
+    Every layer of a KV-cache group shares its group's metadata
+    (`_build_attention_metadata`): copy each group's once, not once per layer
+    name.
+    """
+    copies = {}
+    decoder_metadata = {}
+    for key, value in metadata.items():
+        group = copies.get(id(value))
+        if group is None:
+            group = copies[id(value)] = replace(
+                value, input_positions=positions, query_start_loc=bounds
+            )
+        decoder_metadata[key] = group
+    return decoder_metadata
+
+
+def _gather_replay_inputs(gather, *tensors):
+    """``tensor[gather]`` for each decoder input; None stays None."""
+    return tuple(
+        None if tensor is None else torch.index_select(tensor, 0, gather)
+        for tensor in tensors
+    )
+
+
+def _place_decoder_rows(placement, *tensors):
+    """Each decoder output back at its token rows, zeros elsewhere.
+
+    Equals scattering the kept rows into a zero tensor, as a gather from the
+    output with one zero row appended: no scatter and no view of a wider
+    buffer.
+    """
+    return tuple(
+        torch.index_select(
+            torch.cat((tensor, tensor.new_zeros((1, tensor.shape[-1])))), 0, placement
+        )
+        for tensor in tensors
+    )
+
+
+# The replay glue runs between the compiled stages. Eagerly, torch-tpu's
+# DEFER_AND_FUSE fuses it with its live neighbours into a program per dispatch
+# context, compiled when serving first meets it. As compiled regions it is one
+# program per (token bucket, decoder bucket), which warmup compiles
+# (DeepseekV41Model._precompile_replay_glue).
+_tpu_compile = torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+_gather_replay_inputs_compiled = _tpu_compile(_gather_replay_inputs)
+_place_decoder_rows_compiled = _tpu_compile(_place_decoder_rows)
+
+
+def gather_replay_inputs(gather, *tensors):
+    fn = (
+        _gather_replay_inputs_compiled
+        if gather.device.type == "tpu"
+        else _gather_replay_inputs
+    )
+    return fn(gather, *tensors)
+
+
+def place_decoder_rows(placement, *tensors):
+    fn = (
+        _place_decoder_rows_compiled
+        if placement.device.type == "tpu"
+        else _place_decoder_rows
+    )
+    return fn(placement, *tensors)
+
+
+def _flat_stream_layout(streams: torch.Tensor) -> torch.Tensor:
+    """``[T, M, D]`` HC streams as ``[T, M * D]`` for a stage boundary.
+
+    The mHC kernels read and write the streams flat. Returned as
+    ``[T, M, D]``, XLA lays the output out in ``T(4,128)`` tiles: a relayout
+    copy of the whole residual (v7, T=2048: 105 us) per stage boundary.
+    """
+    return streams.flatten(1)
 
 
 def _mean_hc_streams(hidden_states: torch.Tensor) -> torch.Tensor:
@@ -437,12 +594,25 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
     _current_host_inputs: HostEngramInputs | None = None
     _prefetched_uploads: dict[int, "PreparedEngramUpload"] | None = None
     _hbm_engram_cached: bool | None = None
+    _cpu_offloaded_engram_cached: bool | None = None
+    # (start, end) -> the Engram modules of those layers (`_record_engram_consumers`).
+    _engrams_in_layers: dict[tuple[int, int], list] | None = None
     # Device hashes handed to the stage that runs the HBM Engram layer.
     _stage_engram_hashes: torch.Tensor | None = None
 
     @cached_property
     def _window_starts_upload(self) -> dict:
         """Last window-starts upload (TPU_DEEPSEEK_V41_REUSE_WINDOW_STARTS)."""
+        return {}
+
+    @cached_property
+    def _replay_glue_compiled(self) -> set[tuple]:
+        """Forward signatures whose replay glue warmup compiled."""
+        return set()
+
+    @cached_property
+    def _replay_upload(self) -> dict:
+        """Last decoder replay plan tensors (``_replay_rows``, ``_replay_bounds``)."""
         return {}
 
     @cached_property
@@ -481,13 +651,14 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
         return hashes.to(torch.int32)
 
     def _has_cpu_offloaded_engram(self) -> bool:
-        for layer in islice(self.layers, self.start_layer, self.end_layer):
-            engram = getattr(layer, "engram", None)
-            if engram is not None and getattr(
-                engram.embed_tokens, "host_offload", False
-            ):
-                return True
-        return False
+        # Fixed at construction; asked several times per step.
+        if self._cpu_offloaded_engram_cached is None:
+            self._cpu_offloaded_engram_cached = any(
+                getattr(layer, "engram", None) is not None
+                and getattr(layer.engram.embed_tokens, "host_offload", False)
+                for layer in islice(self.layers, self.start_layer, self.end_layer)
+            )
+        return self._cpu_offloaded_engram_cached
 
     def _host_hash_inputs(self, input_ids, swa_metadata, lookback_token_ids):
         """CPU ``hash_on_host`` arguments for this step, or None.
@@ -781,12 +952,20 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
     def _record_engram_consumers(self, start: int, end: int, output) -> None:
         if not self._raw_dma_enabled:
             return
+        if self._engrams_in_layers is None:
+            self._engrams_in_layers = {}
+        engrams = self._engrams_in_layers.get((start, end))
+        if engrams is None:
+            engrams = self._engrams_in_layers[start, end] = [
+                layer.engram
+                for layer in islice(self.layers, start, end)
+                if isinstance(layer.engram, Engram)
+            ]
         uploads = [
-            layer.engram._active_upload
-            for layer in islice(self.layers, start, end)
-            if isinstance(layer.engram, Engram)
-            and layer.engram._active_upload is not None
-            and layer.engram._active_upload.needs_consumer
+            engram._active_upload
+            for engram in engrams
+            if engram._active_upload is not None
+            and engram._active_upload.needs_consumer
         ]
         if not uploads:
             return
@@ -871,6 +1050,30 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
                 if envs.TPU_DEEPSEEK_V41_REUSE_WINDOW_STARTS
                 else None,
             )
+        if self._ced_enabled:
+            # The decoder bucket depends only on scheduling metadata: start the
+            # DP agreement now and wait for it after the encoder is enqueued.
+            plan = (
+                plan_decoder_replay(
+                    first,
+                    self._ced_window,
+                    positions.shape[0],
+                    self._ced_compile_sizes,
+                )
+                # pyrefly: ignore[unbound-name]
+                if first is not None
+                else None
+            )
+            finish_plan = (
+                start_decoder_replay_coordination(
+                    plan,
+                    positions.shape[0],
+                    context.additional_kwargs.get(dp_step.AGREED_ROWS),
+                )
+                # pyrefly: ignore[unbound-name]
+                if context.dp_metadata is not None
+                else lambda: plan
+            )
         offload_engram = self._has_cpu_offloaded_engram()
         if offload_engram:
             input_ids_prep = (
@@ -912,6 +1115,9 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
                         lookback_token_ids,
                         engram_hashes=self._stage_engram_hashes,
                     )
+            # The decoder's plan and context need only scheduling metadata:
+            # the split encoder builds them while the device runs its head.
+            early_plan: _DecoderPlan | None = None
             # CED/replay locals are initialized before Engram preparation.
             # pyrefly: ignore[unbound-name]
             with override_forward_context(encoder_context):
@@ -925,12 +1131,21 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
                         engram_hashes=self._stage_engram_hashes,
                     )
                 else:
+
+                    def plan_decoder():
+                        nonlocal early_plan
+                        # pyrefly: ignore[unbound-name]
+                        early_plan = self._plan_decoder(
+                            finish_plan(), first, metadata, positions
+                        )
+
                     encoded = self._forward_split_encoder(
                         input_ids,
                         positions,
                         intermediate_tensors,
                         inputs_embeds,
                         lookback_token_ids,
+                        after_head=plan_decoder,
                     )
             self._record_engram_consumers(self.start_layer, self._ced_boundary, encoded)
         finally:
@@ -949,26 +1164,15 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
             encoder_aux = []
         # pyrefly: ignore[unbound-name]
         if context.dp_metadata is not None and hidden.device.type == "tpu":
-            # Host bucket coordination depends only on scheduling metadata.
-            # Enqueue the encoder before Gloo waits for other DP replicas.
+            # Enqueue the encoder before waiting for the other DP replicas.
             synchronize_tensors((hidden, pre_mix, *encoder_aux), wait=False)
-        plan = (
-            plan_decoder_replay(
-                first,
-                self._ced_window,
-                positions.shape[0],
-                self._ced_compile_sizes,
-            )
+        decoder_plan = (
+            early_plan
+            if early_plan is not None
             # pyrefly: ignore[unbound-name]
-            if first is not None
-            else None
+            else self._plan_decoder(finish_plan(), first, metadata, positions)
         )
-        if context.dp_metadata is not None:
-            plan = coordinate_decoder_replay(
-                plan,
-                positions.shape[0],
-                envs.TPU_DEEPSEEK_V41_CED_LOCAL_BUCKET_MAX,
-            )
+        plan = decoder_plan.plan
         if plan is not None and plan.padded_num_tokens == 0:
             # The scheduler ignores logits for incomplete prefills. The
             # encoder has still published every global KV row for this chunk;
@@ -990,6 +1194,7 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
                 # DEFER_AND_FUSE does not fuse both stages across the boundary.
                 synchronize_tensors((hidden, pre_mix))
 
+        in_place = False
         if plan is None:
             # pyrefly: ignore[unbound-name]
             decoder_metadata = metadata
@@ -997,50 +1202,35 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
             decoder_hidden, decoder_mix = hidden, pre_mix
             requests = first.seq_lens.shape[0] if first is not None else 1
             replay_starts = positions.new_zeros(requests)
-            indices = None
+            placement = None
         else:
-            num_tokens = positions.shape[0]
-            if envs.TPU_DEEPSEEK_V41_CED_IDENTITY_REPLAY and _identity_plan(
-                plan, num_tokens
-            ):
-                # Every row replays in place (steady decode): gathering and
-                # scattering by the identity only copies rows.
-                indices = None
+            in_place = decoder_plan.in_place
+            placement = decoder_plan.placement
+            if decoder_plan.gather is None:
                 decoder_positions, decoder_ids = positions, input_ids
                 decoder_hidden, decoder_mix = hidden, pre_mix
             else:
-                # The extra output row absorbs padded scatter writes. Reusing
-                # row zero for padding would overwrite a real request's first
-                # result.
-                indices = torch.tensor(
-                    plan.indices
-                    + (num_tokens,) * (plan.padded_num_tokens - len(plan.indices)),
-                    dtype=torch.int64,
-                    device=positions.device,
+                decoder_positions, decoder_ids, decoder_hidden, decoder_mix = (
+                    gather_replay_inputs(
+                        decoder_plan.gather, positions, input_ids, hidden, pre_mix
+                    )
                 )
-                gather = indices.clamp(max=num_tokens - 1)
-                decoder_positions = positions[gather]
-                decoder_ids = input_ids[gather] if input_ids is not None else None
-                decoder_hidden, decoder_mix = hidden[gather], pre_mix[gather]
-            bounds = torch.tensor(
-                plan.query_start_loc, dtype=torch.int32, device=positions.device
-            )
-            replay_starts = torch.tensor(
-                plan.replay_starts, dtype=positions.dtype, device=positions.device
-            )
-            decoder_metadata = {
-                key: replace(
-                    value, input_positions=decoder_positions, query_start_loc=bounds
+            replay_starts = decoder_plan.replay_starts
+            decoder_padding = decoder_plan.decoder_padding
+            decoder_metadata = decoder_plan.metadata
+            if decoder_metadata is None:
+                decoder_metadata = _decoder_metadata(
+                    # pyrefly: ignore[unbound-name]
+                    metadata,
+                    decoder_positions,
+                    decoder_plan.bounds,
                 )
-                # pyrefly: ignore[unbound-name]
-                for key, value in metadata.items()
-            }
         decoder_context = replace(
             context,
             dp_metadata=(
                 replace(
                     context.dp_metadata,
-                    num_tokens_across_dp_cpu=torch.full_like(
+                    num_tokens_across_dp_cpu=uniform_num_tokens_across_dp(
                         context.dp_metadata.num_tokens_across_dp_cpu,
                         decoder_positions.shape[0],
                     ),
@@ -1072,16 +1262,25 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
             )
         if isinstance(output, (list, tuple)) and len(output) == 1:
             output = output[0]
+        if plan is None and positions.device.type == "tpu":
+            # Warmup's full-bucket forwards compile here; afterwards (idle DP
+            # dummy batches) it is a set lookup.
+            self._precompile_replay_glue(positions, input_ids, hidden, pre_mix, output)
         total_rows = positions.shape[0]
-        # An identity plan (every row kept, in order, no padding row) leaves
-        # the decoder output in original row order: skip the scatter back.
-        # The plan itself still fed the decoder its query bounds and replay
-        # starts above.
-        identity = plan is not None and _identity_plan(plan, total_rows)
+        # An identity or in-place plan leaves the decoder output in original
+        # row order: skip the scatter back. The plan itself still fed the
+        # decoder its query bounds and replay starts above.
+        identity = plan is not None and (
+            in_place
+            or (
+                plan.padded_num_tokens == total_rows
+                and plan.indices == tuple(range(total_rows))
+            )
+        )
         if identity:
             # Serving evidence that steady decode takes the scatter-free path.
             logger.info_once("CED decoder replay is identity; skip scatter")
-        if indices is None or identity:
+        if placement is None or identity:
             if isinstance(output, (list, tuple)) and len(output) == 2:
                 dec_hidden, dec_aux = output
                 return dec_hidden, [*encoder_aux, *dec_aux]
@@ -1089,23 +1288,82 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
                 return output, list(encoder_aux)
             return output
         if isinstance(output, (list, tuple)) and len(output) == 2:
-            dec_hidden, dec_aux = output
-            return (
-                _scatter_decoder_rows(dec_hidden, indices, total_rows),
-                [
-                    *encoder_aux,
-                    *[
-                        _scatter_decoder_rows(aux, indices, total_rows)
-                        for aux in dec_aux
-                    ],
-                ],
-            )
+            dec_hidden, *dec_aux = place_decoder_rows(placement, output[0], *output[1])
+            return dec_hidden, [*encoder_aux, *dec_aux]
+        (output,) = place_decoder_rows(placement, output)
         if encoder_aux:
-            return (
-                _scatter_decoder_rows(output, indices, total_rows),
-                list(encoder_aux),
+            return output, list(encoder_aux)
+        return output
+
+    def _plan_decoder(self, plan, first, metadata, positions) -> "_DecoderPlan":
+        """The decoder inputs that follow from the replay plan and the step's
+        scheduling metadata alone: all but the gather of encoder rows."""
+        if plan is None or plan.padded_num_tokens == 0:
+            return _DecoderPlan(plan)
+        bounds_cpu = getattr(first, "query_start_loc_cpu", None)
+        in_place = _replays_in_place(
+            plan, positions.shape[0], bounds_cpu[-1] if bounds_cpu else None
+        )
+        placement = gather = None
+        if not in_place:
+            placement, gather = _replay_rows(plan, positions, self._replay_upload)
+        # In place, every kept row replays where it is (steady decode: the live
+        # rows lead the token bucket): gathering and scattering by the identity
+        # only copies rows. Rows past the plan's query bounds stay decoder
+        # padding, as on the full-bucket path; their outputs (hidden and aux)
+        # are unspecified, not zeroed.
+        bounds, replay_starts, decoder_padding = _replay_bounds(
+            plan, positions, self._replay_upload
+        )
+        return _DecoderPlan(
+            plan,
+            in_place,
+            placement,
+            gather,
+            bounds,
+            replay_starts,
+            decoder_padding,
+            # A gathering plan's positions exist once the encoder ran.
+            None
+            if gather is not None
+            else _decoder_metadata(metadata, positions, bounds),
+        )
+
+    def _precompile_replay_glue(self, positions, input_ids, hidden, pre_mix, output):
+        """Compile the replay gather and placement for every decoder bucket.
+
+        Warmup runs the decoder at the full bucket without a plan, so serving
+        would otherwise compile each (token bucket, decoder bucket) pair of a
+        narrowed replay on first use while every DP rank waits. Runs once per
+        forward signature, on zero tensors shaped like this forward's.
+        """
+        num_tokens = positions.shape[0]
+        outputs = (
+            [output[0], *output[1]]
+            if isinstance(output, (list, tuple)) and len(output) == 2
+            else [output]
+        )
+        # The regions also key on arity and dtypes: a forward whose outputs
+        # differ (aux hidden states set later) compiles its own.
+        key = (
+            num_tokens,
+            input_ids is None,
+            tuple((t.dtype, t.shape[-1]) for t in outputs),
+        )
+        if key in self._replay_glue_compiled:
+            return
+        self._replay_glue_compiled.add(key)
+        inputs = [
+            None if t is None else torch.zeros_like(t)
+            for t in (positions, input_ids, hidden, pre_mix)
+        ]
+        placement = positions.new_zeros(num_tokens, dtype=torch.int64)
+        for rows in decoder_buckets(num_tokens, self._ced_compile_sizes):
+            gather = positions.new_zeros(rows, dtype=torch.int64)
+            gather_replay_inputs(gather, *inputs)
+            place_decoder_rows(
+                placement, *(t.new_zeros((rows, t.shape[-1])) for t in outputs)
             )
-        return _scatter_decoder_rows(output, indices, total_rows)
 
     def _forward_split_encoder(
         self,
@@ -1114,11 +1372,15 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
         intermediate_tensors,
         inputs_embeds,
         lookback_token_ids,
+        *,
+        after_head: Callable[[], None] | None = None,
     ):
         """Enqueue each encoder segment before staging the next Engram layer.
 
         Without an early split (no host-staged Engram before the tail split,
         e.g. layer 1 served from HBM) the head runs straight to the tail split.
+        ``after_head`` runs once the head is enqueued, ahead of the blocking
+        Engram hash download that waits for the device.
         """
         first_split = self._engram_first_split_layer
         split = cast(int, self._engram_split_layer)
@@ -1134,6 +1396,8 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
         self._record_engram_consumers(
             self.start_layer, split if first_split is None else first_split, carry
         )
+        if after_head is not None:
+            after_head()
         if self._pending_engram_hashes is not None:
             self._gathered_engram_hashes = self._gather_engram_hashes(
                 self._pending_engram_hashes
@@ -1227,7 +1491,11 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
             start_layer, end_layer = split, self._ced_boundary
         stage_sp = self._stage_uses_sequence_parallel(stage)
         carry_stage = stage in ("encoder_middle", "encoder_tail")
-        if stage == "decoder" or carry_stage:
+        if stage == "decoder":
+            # Encoder outputs cross stages flat (see `_flat_stream_layout`).
+            assert encoder_pre_mix is not None
+            hidden_states = inputs_embeds.unflatten(1, (encoder_pre_mix.shape[1], -1))
+        elif carry_stage:
             hidden_states = inputs_embeds
         elif upstream.get_pp_group().is_first_rank:
             if inputs_embeds is not None:
@@ -1285,6 +1553,8 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
             input_ids = upstream.sp_shard(input_ids)
 
         residual, post_mix, res_mix = encoder_carry or (None, None, None)
+        if residual is not None:
+            residual = residual.unflatten(1, (post_mix.shape[1], -1))
         pre_mix: torch.Tensor | None = encoder_pre_mix
         if stage_sp and pre_mix is not None and not carry_stage:
             # CED decoder replay: encoder rows arrive unsharded.
@@ -1339,7 +1609,13 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
                 # this post fused with the Engram injection.
                 assert not aux_hidden_by_layer
                 assert isinstance(hidden_states, torch.Tensor)
-                return hidden_states, residual, post_mix, res_mix, pre_mix
+                return (
+                    hidden_states,
+                    _flat_stream_layout(residual),
+                    post_mix,
+                    res_mix,
+                    pre_mix,
+                )
             if layer is not None:
                 # The last layer has no successor to fold its post into.
                 hidden_states = post(hidden_states, residual, post_mix, res_mix)
@@ -1357,7 +1633,7 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
                 # output. Publish it before the host selects the SWA replay rows.
                 decoder = self.layers[self._ced_boundary]
                 assert pre_mix is not None
-                normalized = decoder.attn_norm(collapse(hidden_states, pre_mix))
+                normalized = decoder.attn_norm(flat_collapse(hidden_states, pre_mix))
                 decoder.attn.write_encoder_global_kv(
                     normalized, positions, sp_sharded=stage_sp
                 )
@@ -1366,6 +1642,7 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
                     for layer_id in self.aux_hidden_state_layers
                     if layer_id in aux_hidden_by_layer
                 ]
+                hidden_states = _flat_stream_layout(hidden_states)
                 if encoder_aux:
                     return hidden_states, pre_mix, encoder_aux
                 return hidden_states, pre_mix
@@ -1418,6 +1695,7 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
         initialize_cache_ops()
         initialize_delayed_mhc()
         initialize_shifted_mhc()
+        initialize_engram_gate()
         initialize_mhc_post()
         initialize_flat_collapse()
         initialize_paged_attention()
@@ -1461,6 +1739,13 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
             vllm_config, warn_prefix_caching=True, fallback_config=self.config
         )
         self._prefix_replay = prefix_replay_enabled(vllm_config)
+        if self._ced_enabled:
+            # The decoder half's MoE layers split their routing exchange around
+            # the shared expert; in the encoder half the split measured slower.
+            for i in range(max(self._ced_boundary, self.start_layer), self.end_layer):
+                experts = getattr(getattr(self.layers[i], "ffn", None), "experts", None)
+                if experts is not None:
+                    mark_split_exchange_moe(experts)
         self._ced_window = self.layers[self._ced_boundary].attn.window_size
         self._ced_compile_sizes = tuple(
             n
@@ -1656,10 +1941,6 @@ class DeepseekV41ForCausalLM(upstream.DeepseekV41LLMForCausalLM):
                 f"V4.1 TPU does not support speculative method "
                 f"{getattr(spec_cfg, 'method', None)!r}"
             )
-        if vllm_config.scheduler_config.async_scheduling:
-            from .async_fence import install_lookback_fence
-
-            install_lookback_fence()
         if engram_cpu_offload(vllm_config):
             # Host-DRAM Engram tables: hash on the host from the runner's host
             # inputs instead of copying device hashes back every step.

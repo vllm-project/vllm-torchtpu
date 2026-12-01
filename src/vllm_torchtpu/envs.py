@@ -10,8 +10,6 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     TPU_DEEPSEEK_V41_CED: bool = False
     TPU_DEEPSEEK_V41_CED_IDENTITY_REPLAY: bool = True
-    TPU_DEEPSEEK_V41_CED_PREFIX_IDENTITY: bool = False
-    TPU_DEEPSEEK_V41_CED_LOCAL_BUCKET_MAX: int = 0
     TPU_DEEPSEEK_V41_ENGRAM_FUSED_HASH: bool = True
     TPU_DEEPSEEK_V41_ENGRAM_MASKS_IN_HASH: bool = True
     TPU_DEEPSEEK_V41_ENGRAM_INT32_SLOT_WRITE: bool = True
@@ -25,10 +23,8 @@ if TYPE_CHECKING:
     TPU_DEEPSEEK_V41_DECODE_FUSION: str = "auto"
     TPU_DEEPSEEK_V41_INDEXER_ISSUE_DEPTH: int | None = None
     TPU_DEEPSEEK_V41_REUSE_WINDOW_STARTS: bool = True
-    TPU_DEEPSEEK_V41_MHC_RESIDENT_GATES: bool = True
     TPU_DEEPSEEK_V41_MHC_EARLY_PREP: bool = True
     TPU_DEEPSEEK_V41_MHC_SHIFTED_T16: bool = True
-    TPU_DEEPSEEK_V41_MHC_PAD_SMALL_T: bool = False
     TPU_DEEPSEEK_V41_ENGRAM_ASYNC_DEVICE_HASH: bool = False
     TPU_DEEPSEEK_V41_DSPARK_PALLAS_LOGITS: bool = True
     TPU_DEEPSEEK_V41_BLOCKED_ROPE_GATHER: bool = True
@@ -38,6 +34,8 @@ if TYPE_CHECKING:
     TPU_INCREMENTAL_BLOCK_TABLE_UPLOAD: bool = True
     TPU_ONEHOT_TABLE_LOOKUP: bool = True
     TPU_INLINE_DEDUPLICATED_CALLS: bool = True
+    TPU_SORT_ON_SPARSECORE: bool = True
+    TPU_ASYNC_ALL_TO_ALL: bool = True
     TPU_VERIFY_INCREMENTAL_BLOCK_TABLE: bool = False
     TPU_ROPE_PAIRED_ROWS: bool = True
     TPU_BLOCK_TABLE_DELTA_BUCKETS: bool = True
@@ -133,9 +131,15 @@ if TYPE_CHECKING:
     MOE_FUSED_EP_PUSH_EXCHANGE_TABLES: bool = True
     MOE_FUSED_EP_PUSH_KERNEL_PLAN_TABLES: bool = True
     MOE_FUSED_EP_PUSH_SHARED_EXPERT: bool = True
+    MOE_FUSED_EP_PUSH_SHARED_ADD: bool = True
     MOE_FUSED_EP_PUSH_LIGHT_PREPUSH: int = 2
     MOE_FUSED_EP_PUSH_SINGLE_BARRIER: bool = True
+    MOE_FUSED_EP_PUSH_SPLIT_EXCHANGE: bool = True
     MOE_FUSED_EP_PUSH_EARLY_SCALE_SCATTER: int = 2
+    MOE_FUSED_EP_PUSH_ONEHOT_SCALE_SLAB: bool = True
+    MOE_FUSED_EP_PUSH_PAIR_KERNEL: bool = True
+    MOE_FUSED_EP_PUSH_WIDE_PAIR_KERNEL: bool = True
+    MOE_FUSED_EP_PUSH_DECODE_COMBINE: bool = True
     TPU_EXPERT_PLACEMENT: str = ""
     TPU_LATENT_PROJ_INTRA_CHIP_TP: bool = False
     TPU_TOKEN_BUCKET_EXTRA: list[int] = []
@@ -212,6 +216,7 @@ if TYPE_CHECKING:
     VLLM_TPU_SEGMENT_TOKENIZE_PREFIX_PROMPTS: int = 0
     VLLM_TPU_DETOK_PRIME_SUFFIX: bool = False
     VLLM_TPU_FUSED_DRAFT_LOOP: bool = False
+    VLLM_TPU_SPLIT_DIRECT_CALL: bool = False
     MM_ENCODER_FRAME_CHUNK_PATCH_SIZE: int = 0
     TPU_GC_POLICY: str = "freeze"
     TPU_GC_COLLECT_EVERY: int = 500
@@ -221,7 +226,7 @@ if TYPE_CHECKING:
     VLLM_TPU_DP_PROMPT_BACKLOG_MARGIN: float = 1.0
     VLLM_TPU_DP_PREFIX_AFFINITY: bool = False
     VLLM_TPU_DP_PREFIX_AFFINITY_CHUNK_TOKENS: int = 4096
-    VLLM_TPU_DP_PREFIX_AFFINITY_LOAD_MARGIN: int = 2
+    VLLM_TPU_DP_PREFIX_AFFINITY_LOAD_MARGIN: int = 8
     VLLM_TPU_DP_PREFIX_AFFINITY_TABLE_SIZE: int = 65536
 
 
@@ -480,17 +485,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # instead of copies of the last row; both are masked and never sampled.
     # Saves the eager index upload, four row gathers and the index_copy
     # scatter of every such step. Real rows are unchanged.
-    "TPU_DEEPSEEK_V41_CED_PREFIX_IDENTITY": env_bool(
-        "TPU_DEEPSEEK_V41_CED_PREFIX_IDENTITY", default=False
-    ),
     # CED with DP: for a token bucket of at most this many tokens, every DP
     # rank runs the decoder at the full bucket without the Gloo all-reduce
     # that agrees on the decoder bucket. The bucket itself is already the
     # same on every rank, so the ranks still agree. 0 keeps the all-reduce
     # for every bucket. Example: 8 skips it for decode buckets 4 and 8.
-    "TPU_DEEPSEEK_V41_CED_LOCAL_BUCKET_MAX": env_int(
-        "TPU_DEEPSEEK_V41_CED_LOCAL_BUCKET_MAX", default=0
-    ),
     # Engram n-gram hash on device as one fused program with exact 64-bit
     # arithmetic on uint32 pairs (kernels/engram_hash.py), instead of the
     # eager int64 torch ops XLA emulates op by op. Hash ids are unchanged.
@@ -588,13 +587,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_DEEPSEEK_V41_REUSE_WINDOW_STARTS": env_bool(
         "TPU_DEEPSEEK_V41_REUSE_WINDOW_STARTS", default=True
     ),
-    # Shifted mHC: emit the next layer's gates T tokens wide (not padded to a
-    # multiple of 128) and read them as compiler-managed VMEM inputs, so the
-    # gates pass between layers without slice/transpose ops. Layout only;
-    # outputs are unchanged.
-    "TPU_DEEPSEEK_V41_MHC_RESIDENT_GATES": env_bool(
-        "TPU_DEEPSEEK_V41_MHC_RESIDENT_GATES", default=True
-    ),
     # Shifted mHC: build the first tile's gate coefficients while the first
     # activation tiles are still in flight (scheduling only; outputs unchanged).
     "TPU_DEEPSEEK_V41_MHC_EARLY_PREP": env_bool(
@@ -612,9 +604,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # fused kernel, instead of the unfused JAX fallback that XLA emits as many
     # small ops per layer. Real rows get the fused kernel's rounding (the
     # rounding of every prefill step) instead of the fallback's.
-    "TPU_DEEPSEEK_V41_MHC_PAD_SMALL_T": env_bool(
-        "TPU_DEEPSEEK_V41_MHC_PAD_SMALL_T", default=False
-    ),
     # Engram with host tables under async scheduling: in a decode step whose
     # input tokens are still being sampled on the device, compute the Engram
     # hashes on the device instead of waiting for the tokens' copy to the
@@ -667,6 +656,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_INLINE_DEDUPLICATED_CALLS": env_bool(
         "TPU_INLINE_DEDUPLICATED_CALLS", default=True
     ),
+    # Let XLA run sorts on SparseCore, asynchronously beside TensorCore work
+    # (--xla_tpu_enable_offloading_sort_to_sparsecore; env_override.py). Same
+    # results; the DeepSeek-V4.1 indexer's per-step candidate sorts leave the
+    # TensorCore's critical path. Measured on DeepSeek-V4.1 (tpu7x) only; set
+    # 0 if another model's sorts contend for SparseCore.
+    "TPU_SORT_ON_SPARSECORE": env_bool("TPU_SORT_ON_SPARSECORE", default=True),
+    # Issue XLA all-to-alls asynchronously, so TensorCore work overlaps them
+    # (--xla_tpu_enable_async_all_to_all; env_override.py). Same results; the
+    # DeepSeek-V4.1 HBM Engram lookup's exchanges leave the critical path.
+    # Measured on DeepSeek-V4.1 (tpu7x) only; buffers stay live across the
+    # overlapped work, so set 0 if another model's peak memory or step regresses.
+    "TPU_ASYNC_ALL_TO_ALL": env_bool("TPU_ASYNC_ALL_TO_ALL", default=True),
     # Debug: on every incremental step, rebuild the full packed table on the
     # host and check it against the device-resident copy (raises on mismatch).
     "TPU_VERIFY_INCREMENTAL_BLOCK_TABLE": env_bool(
@@ -1130,6 +1131,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "MOE_FUSED_EP_PUSH_SINGLE_BARRIER": env_bool(
         "MOE_FUSED_EP_PUSH_SINGLE_BARRIER", default=True
     ),
+    # MOE_FUSED_EP_KERNEL_IMPL=push with EXCHANGE_TABLES and the in-op shared
+    # expert, on layers the model tags (mark_split_exchange_moe): the routing
+    # exchange is issued and waited in two calls, with the shared expert's
+    # gate_up projection between them.
+    "MOE_FUSED_EP_PUSH_SPLIT_EXCHANGE": env_bool(
+        "MOE_FUSED_EP_PUSH_SPLIT_EXCHANGE", default=True
+    ),
     # MOE_FUSED_EP_KERNEL_IMPL=push with the in-op shared expert: the
     # activation scale-slab scatter (a SparseCore offload) is not held behind
     # the shared expert (1), nor behind the SparseCore pre-push (2), so it can
@@ -1137,12 +1145,42 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "MOE_FUSED_EP_PUSH_EARLY_SCALE_SCATTER": env_int(
         "MOE_FUSED_EP_PUSH_EARLY_SCALE_SCATTER", 2
     ),
+    # MOE_FUSED_EP_KERNEL_IMPL=push: a decode-sized step builds the activation
+    # scale slab with a one-hot matmul on the TensorCore instead of a
+    # SparseCore scatter, which the pre-push otherwise queues behind.
+    "MOE_FUSED_EP_PUSH_ONEHOT_SCALE_SLAB": env_bool(
+        "MOE_FUSED_EP_PUSH_ONEHOT_SCALE_SLAB", default=True
+    ),
+    # MOE_FUSED_EP_KERNEL_IMPL=push with EXCHANGE_TABLES and KERNEL_PLAN_TABLES:
+    # a decode-sized step's per-pair plan tables and activation scale slab come
+    # from one kernel over the exchanged payload instead of ~30 XLA ops.
+    "MOE_FUSED_EP_PUSH_PAIR_KERNEL": env_bool(
+        "MOE_FUSED_EP_PUSH_PAIR_KERNEL", default=True
+    ),
+    # MOE_FUSED_EP_KERNEL_IMPL=push with EXCHANGE_TABLES and KERNEL_PLAN_TABLES:
+    # a prefill-sized step's per-pair plan tables and local expert sort come
+    # from two kernels instead of ~60 XLA ops and an argsort.
+    "MOE_FUSED_EP_PUSH_WIDE_PAIR_KERNEL": env_bool(
+        "MOE_FUSED_EP_PUSH_WIDE_PAIR_KERNEL", default=True
+    ),
+    # MOE_FUSED_EP_KERNEL_IMPL=push: a step of at most 64 tokens a shard combines
+    # its arrivals with the one-pass decode kernel instead of XLA's epilogue.
+    "MOE_FUSED_EP_PUSH_DECODE_COMBINE": env_bool(
+        "MOE_FUSED_EP_PUSH_DECODE_COMBINE", default=True
+    ),
     # MOE_FUSED_EP_KERNEL_IMPL=push: run the layer's FP8 shared expert as one
     # kernel (kernels/quantized_matmul/shared_expert.py) inside the MoE op,
     # issued after the SparseCore pre-push and ahead of the expert kernel, so
     # the TensorCore computes it while the pre-push is in flight.
     "MOE_FUSED_EP_PUSH_SHARED_EXPERT": env_bool(
         "MOE_FUSED_EP_PUSH_SHARED_EXPERT", default=True
+    ),
+    # With MOE_FUSED_EP_PUSH_SHARED_EXPERT: the op also applies the MoE
+    # runner's routed scale and adds the shared expert's output inside the
+    # combine kernel, so it returns the layer's one output and the runner's
+    # separate scale-and-add pass over it is gone.
+    "MOE_FUSED_EP_PUSH_SHARED_ADD": env_bool(
+        "MOE_FUSED_EP_PUSH_SHARED_ADD", default=True
     ),
     # Shard Kimi K3's latent-MoE down/up projections across the cores of a
     # chip instead of replicating them. They are unquantized [7168, 3584] and
@@ -1399,6 +1437,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     #   - EP-DP lockstep: run_dp_dummy_draft only replays the per-step
     #     collective trace.
     "VLLM_TPU_FUSED_DRAFT_LOOP": env_bool("VLLM_TPU_FUSED_DRAFT_LOOP"),
+    # Every TorchTPU-compiled graph calls its split GraphModule and compiled
+    # pieces' forward directly when no nn.Module hook could run
+    # (compilation/split_direct_call.py).
+    "VLLM_TPU_SPLIT_DIRECT_CALL": env_bool("VLLM_TPU_SPLIT_DIRECT_CALL"),
     # Chunk the vision encoder over video frames to bound peak VMEM: encode at
     # most this many patches (t*h*w) per vision forward, then concatenate the
     # per-chunk outputs. 0 disables (encode the whole video in one batch).
@@ -1435,7 +1477,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Data-parallel front end: send a request to the least loaded engine that
     # took its longest remembered prompt prefix (core/dp_prefix_affinity.py),
     # so that engine's prefix cache serves it, unless that engine is more than
-    # LOAD_MARGIN requests busier than the least loaded one.
+    # LOAD_MARGIN requests busier than the least loaded one. Leaving the holder
+    # recomputes the whole conversation on another engine, while a few more
+    # requests in flight cost the holder little, so the default (8) tolerates
+    # several requests of imbalance before it gives up the prefix cache.
     "VLLM_TPU_DP_PREFIX_AFFINITY": env_bool(
         "VLLM_TPU_DP_PREFIX_AFFINITY", default=False
     ),
@@ -1443,7 +1488,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "VLLM_TPU_DP_PREFIX_AFFINITY_CHUNK_TOKENS", 4096
     ),
     "VLLM_TPU_DP_PREFIX_AFFINITY_LOAD_MARGIN": env_nonnegative_int(
-        "VLLM_TPU_DP_PREFIX_AFFINITY_LOAD_MARGIN", 2
+        "VLLM_TPU_DP_PREFIX_AFFINITY_LOAD_MARGIN", 8
     ),
     "VLLM_TPU_DP_PREFIX_AFFINITY_TABLE_SIZE": env_positive_int(
         "VLLM_TPU_DP_PREFIX_AFFINITY_TABLE_SIZE", 65536

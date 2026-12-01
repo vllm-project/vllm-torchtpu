@@ -144,6 +144,7 @@ HOST_SPANS = (
     "_reorder_batch_for_rpa",
     "_count_input_chunks",
     "_needs_draft_proposals",
+    "_needs_draft_context",
     "maybe_setup_kv_connector",
     "_prepare_inputs",
     "_flush_mamba_state_seed_copies",
@@ -158,6 +159,7 @@ HOST_SPANS = (
     "get_finished_kv_transfers",
     "_assemble_async_spec_substitution",
     "_update_placeholder",
+    "_dp_bound_next_step",
 )
 
 
@@ -312,7 +314,8 @@ class Recorder:
         coordinate = runner._dp_coordinated_step
 
         def dp_coordinated_step(*args: Any, **kwargs: Any) -> Any:
-            # The DP-wide host all-reduce that every rank enters once a step.
+            # Before the step's launches: a local check of the shape agreed
+            # ahead, or the DP-wide all-reduce of a step that changes it.
             started = time.perf_counter_ns()
             result = coordinate(*args, **kwargs)
             if self.enabled and self.pending is not None:
@@ -320,6 +323,17 @@ class Recorder:
             return result
 
         runner._dp_coordinated_step = dp_coordinated_step
+        end_step = runner._dp_end_step
+
+        def dp_end_step() -> None:
+            # After the step's launches: starts the all-reduce agreeing a later
+            # step (dp_step.AHEAD).
+            started = time.perf_counter_ns()
+            end_step()
+            if self.enabled and self.pending is not None:
+                self.pending["dp_agree_ns"] = [started, time.perf_counter_ns()]
+
+        runner._dp_end_step = dp_end_step
         if os.environ.get("DSV41_HOST_SPANS") == "1":
             for name in HOST_SPANS:
                 setattr(runner, name, self._span(name, getattr(runner, name)))

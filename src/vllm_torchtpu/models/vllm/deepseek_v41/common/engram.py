@@ -14,6 +14,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
 
 import jax
+import jax.numpy as jnp
 import numpy as np
 import torch
 from vllm.config import get_current_vllm_config_or_none
@@ -24,8 +25,11 @@ from vllm.models.deepseek_v41.common.mm_preprocess import (
 )
 
 from vllm_torchtpu import envs
+from vllm_torchtpu.compilation.direct_call import DirectCompiled
+from vllm_torchtpu.kernels.deepseek_v41.engram_gate import engram_gate
 from vllm_torchtpu.kernels.engram_hash import engram_hash, engram_prep, hash_tables
 from vllm_torchtpu.layers.adapter.custom_ops.packed_suffix_op import packed_suffix
+from vllm_torchtpu.layers.adapter.linear_common import KEEP_VLLM_LAYOUT_ATTR
 from vllm_torchtpu.layers.adapter.upstream_bindings import (
     bind_device_ops,
     device_hooks,
@@ -218,7 +222,7 @@ class NgramHashState(upstream.NgramHashState):
         assert self.use_slot_cache and self._cache is not None
         assert self._cache.numel() < 2**31 and rows_per_page == self.block_size
         pad_id, tables = self._fused_hash_tables()
-        cache, hashes, keep = _fused_prep_op()(
+        args = (
             self.token_map,
             *tables,
             self._cache,
@@ -235,8 +239,12 @@ class NgramHashState(upstream.NgramHashState):
             IMAGE_SENTINEL_BASE_ID,
             bool(envs.TPU_DEEPSEEK_V41_ENGRAM_TILE_SCATTER),
         )
-        self._cache.copy_(cache)
-        return hashes, keep
+        if torch.compiler.is_compiling():
+            # Traced into a compiled stage: the stage is the program.
+            cache, hashes, keep = _fused_prep_op()(*args)
+            self._cache.copy_(cache)
+            return hashes, keep
+        return _fused_prep_program()(*args)
 
     def _fused_hash(
         self,
@@ -596,6 +604,118 @@ def _fused_prep_op():
         )
         _FUSED_PREP_OP = op
     return _FUSED_PREP_OP
+
+
+_FUSED_PREP_PROGRAM: DirectCompiled | None = None
+
+
+def _fused_prep_program() -> DirectCompiled:
+    """``_fused_prep_op`` and the slot-cache write-back as one compiled program.
+
+    Called eagerly, the op re-validates and re-keys its arguments in Python
+    on every decode step; a compiled program called directly does not.
+    """
+    global _FUSED_PREP_PROGRAM
+    if _FUSED_PREP_PROGRAM is None:
+        op = _fused_prep_op()
+
+        def program(token_map, limbs, primes, offsets, cache, *args):
+            new_cache, hashes, keep = op(
+                token_map, limbs, primes, offsets, cache, *args
+            )
+            cache.copy_(new_cache)
+            return hashes, keep
+
+        _FUSED_PREP_PROGRAM = DirectCompiled(program, backend="tpu")
+    return _FUSED_PREP_PROGRAM
+
+
+_ENGRAM_GATE_OP = None
+_ENGRAM_GATE_PACKED_OP = None
+
+
+def initialize_engram_gate() -> None:
+    """Build the torch ops for ``engram_gate`` (7 arrays, then eps and clamp;
+    the packed one takes raw and scale words for rows, then the block size)
+    before tracing: dynamo cannot trace the ops' construction."""
+    global _ENGRAM_GATE_OP, _ENGRAM_GATE_PACKED_OP
+    if _ENGRAM_GATE_OP is None:
+        from torch_tpu._internal import pallas
+
+        def call(
+            x: jax.Array,
+            w: jax.Array,
+            w_scale: jax.Array,
+            hidden: jax.Array,
+            q_weight: jax.Array,
+            k_weight: jax.Array,
+            mask: jax.Array | None,
+            eps: float,
+            clamp: float,
+        ) -> jax.Array:
+            if mask is None:
+                mask = jnp.ones(x.shape[0], jnp.float32)
+            return engram_gate(
+                x, w, w_scale, hidden, q_weight, k_weight, mask, eps=eps, clamp=clamp
+            )
+
+        def fake(
+            x: torch.Tensor,
+            w: torch.Tensor,
+            w_scale: torch.Tensor,
+            hidden: torch.Tensor,
+            q_weight: torch.Tensor,
+            k_weight: torch.Tensor,
+            mask: torch.Tensor | None,
+            *_: float,
+        ) -> torch.Tensor:
+            # The row contract, stated where every trace runs it: AOT turns
+            # each int graph input into a fresh SymInt, and one that sizes a
+            # tensor only this op reads (dummy_hashes' mask) stays free unless
+            # tied here; torch_tpu's static compile then fails on it.
+            torch._check(x.shape[0] == hidden.shape[0])
+            if mask is not None:
+                torch._check(mask.shape[0] == hidden.shape[0])
+            return torch.empty_like(hidden)
+
+        def call_packed(
+            raw: jax.Array,
+            scales: jax.Array,
+            w: jax.Array,
+            w_scale: jax.Array,
+            hidden: jax.Array,
+            q_weight: jax.Array,
+            k_weight: jax.Array,
+            mask: jax.Array | None,
+            eps: float,
+            clamp: float,
+            block_size: int,
+        ) -> jax.Array:
+            if mask is None:
+                mask = jnp.ones(raw.shape[0], jnp.float32)
+            return engram_gate(
+                (raw, scales),
+                w,
+                w_scale,
+                hidden,
+                q_weight,
+                k_weight,
+                mask,
+                eps=eps,
+                clamp=clamp,
+                block_size=block_size,
+            )
+
+        def fake_packed(raw, scales, *rest):
+            torch._check(scales.shape[0] == raw.shape[0])
+            return fake(raw, *rest[:6])
+
+        # A per-rank kernel, like quantized_matmul: no mesh.
+        op = pallas.jax_op("pallas::dsv41_engram_gate", call)
+        op.register_fake(fake)
+        packed = pallas.jax_op("pallas::dsv41_engram_gate_packed", call_packed)
+        packed.register_fake(fake_packed)
+        _ENGRAM_GATE_OP, _ENGRAM_GATE_PACKED_OP = op, packed
 
 
 def _load_local_rows(param: torch.Tensor, loaded_weight: torch.Tensor) -> None:
@@ -1324,19 +1444,52 @@ class Engram(upstream.Engram):
         num_tokens = self._active_raw.shape[0]
         _, cols, head_dim = self._host_raw.shape
         blocks = self._host_scale.shape[-1]
-        raw_words_per_tok = (cols * head_dim) // 4
-        scale_words_per_tok = -(-(cols * blocks) // 4)
         raw_bytes = num_tokens * cols * head_dim
         scale_bytes = num_tokens * cols * blocks
-        words = self._active_raw.flatten()
-        raw = _unpack_bytes(words[: num_tokens * raw_words_per_tok], raw_bytes)
-        scale_words = packed_suffix(words, num_tokens * scale_words_per_tok)
+        raw_words, scale_words = self._staged_words()
+        raw = _unpack_bytes(raw_words.flatten(), raw_bytes)
         scale = _unpack_bytes(scale_words.flatten(), scale_bytes)
         return dequant_fp8_rows(
             raw.reshape(num_tokens, cols, head_dim),
             scale.reshape(num_tokens, cols, blocks),
             self.embed_tokens.block_size,
         )[:local_num_tokens]
+
+    def _staged_words(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """This step's staging as int32 words: raw FP8 bytes, then E8M0 bytes."""
+        assert self._active_raw is not None
+        num_tokens = self._active_raw.shape[0]
+        _, cols, head_dim = self._host_raw.shape
+        blocks = self._host_scale.shape[-1]
+        raw_words_per_tok = (cols * head_dim) // 4
+        scale_words_per_tok = -(-(cols * blocks) // 4)
+        words = self._active_raw.flatten()
+        raw = words[: num_tokens * raw_words_per_tok]
+        scales = packed_suffix(words, num_tokens * scale_words_per_tok)
+        return raw, scales
+
+    def _packed_rows(self, num_tokens: int) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """``(raw [T, K / 4], scales [T, K / block / 4])`` int32 words of the
+        rows ``embed`` would dequantize, or None when the gate cannot read
+        the staging as is: HBM or SP rows, a column slice, or scale bytes
+        that do not end each token on a word."""
+        if (
+            self._staged_raw is None
+            or self.uses_hbm_lookup
+            or self.use_sequence_parallel
+            or self.embed_tokens.tp_size != 1
+        ):
+            return None
+        cols = self._host_raw.shape[1]
+        blocks = self._host_scale.shape[-1]
+        if cols != self.embed_tokens.n_hash_cols or (cols * blocks) % 4:
+            return None
+        staged = cast(torch.Tensor, self._active_raw).shape[0]
+        raw, scales = self._staged_words()
+        return (
+            raw.view(staged, -1)[:num_tokens],
+            scales.view(staged, -1)[:num_tokens],
+        )
 
     def _sp_embed(self, hash_ids):
         """Rows for this rank's SP token chunk with all hash heads.
@@ -1360,7 +1513,40 @@ class Engram(upstream.Engram):
         local = gathered[:, rank * chunk : (rank + 1) * chunk]
         return local.transpose(0, 1).flatten(1, 2)[:, :cols]
 
+    def _fused_gate(self, device: torch.device, k_dim: int) -> bool:
+        """Whether ``engram_gate`` runs wkv, gate and residual in one kernel:
+        a full (not column-sharded) per-channel FP8 wkv on TPU."""
+        wkv = self.wkv
+        scale = getattr(wkv, "weight_scale", None)
+        return (
+            device.type == "tpu"
+            and wkv.weight.dtype == torch.float8_e4m3fn
+            and scale is not None
+            and scale.ndim == 1
+            and not getattr(wkv, KEEP_VLLM_LAYOUT_ATTR, False)
+            and tuple(wkv.weight.shape) == (k_dim, (self.hc_mult + 1) * self.dim)
+        )
+
     def forward(self, hidden_states, hash_ids, token_mask=None):
+        packed = self._packed_rows(hash_ids.shape[0])
+        if packed is not None and self._fused_gate(
+            hidden_states.device, packed[0].shape[1] * 4
+        ):
+            # The kernel dequantizes the staged bytes itself (XLA's byte
+            # unpack and dequant cost ~0.27 ms per prefill layer).
+            assert _ENGRAM_GATE_PACKED_OP is not None, "initialize_engram_gate() first"
+            return _ENGRAM_GATE_PACKED_OP(
+                *packed,
+                self.wkv.weight,
+                self.wkv.weight_scale,
+                hidden_states,
+                self.q_weight,
+                self.k_weight,
+                token_mask,
+                self.eps,
+                self.clamp_value,
+                self.embed_tokens.block_size,
+            )
         if self.use_sequence_parallel:
             tp = self.embed_tokens.tp_size
             chunk = -(-hash_ids.shape[0] // tp)
@@ -1374,7 +1560,21 @@ class Engram(upstream.Engram):
             embedded = self._sp_embed(hash_ids)
         else:
             embedded = self.embed(hash_ids)
-        kv = self.wkv(embedded.flatten(-2))
+        x = embedded.flatten(-2)
+        if self._fused_gate(x.device, x.shape[-1]):
+            assert _ENGRAM_GATE_OP is not None, "initialize_engram_gate() first"
+            return _ENGRAM_GATE_OP(
+                x,
+                self.wkv.weight,
+                self.wkv.weight_scale,
+                hidden_states,
+                self.q_weight,
+                self.k_weight,
+                token_mask,
+                self.eps,
+                self.clamp_value,
+            )
+        kv = self.wkv(x)
         keys = (
             kv[:, : self.hc_mult * self.dim]
             .unflatten(-1, (self.hc_mult, self.dim))

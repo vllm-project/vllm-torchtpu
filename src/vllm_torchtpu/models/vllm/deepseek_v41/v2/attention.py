@@ -206,6 +206,13 @@ def _cache_slots(
     return slots
 
 
+# Decode-sized batches look slots up in the flat table. At the 1024-token
+# mixed step the flat gather measured slower overall (the SparseCore SWA
+# publish and the stage-entry all-to-all waited longer), so those keep the 2-D
+# index.
+_FLAT_SLOT_LOOKUP_MAX_TOKENS = 64
+
+
 def _compute_cache_slots(cache, metadata, positions, *, compress_ratio, ring, wide):
     if metadata.seq_lens.numel() == 0:
         return torch.full_like(positions, -1)
@@ -217,7 +224,14 @@ def _compute_cache_slots(cache, metadata, positions, *, compress_ratio, ring, wi
     logical = positions // compress_ratio
     columns = torch.zeros_like(logical) if ring else logical // rows_per_page
     columns = columns.clamp(max=table.shape[1] - 1)
-    blocks = table[requests, columns.long() if wide else columns]
+    if positions.shape[0] <= _FLAT_SLOT_LOOKUP_MAX_TOKENS:
+        # One flat lookup (both indices are non-negative on unmasked tokens):
+        # a [request, column] index of the 2-D view materializes the whole
+        # strided table first.
+        flat = requests * table.shape[1] + columns
+        blocks = metadata.block_tables.reshape(-1)[flat.long() if wide else flat]
+    else:
+        blocks = table[requests, columns.long() if wide else columns]
     if wide:
         blocks = blocks.long()
     slots = blocks * rows_per_page + logical % rows_per_page
@@ -798,7 +812,7 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
         # Set at load (runner.utils.relayout_rope_tables) for 64-wide tables.
         pairs = getattr(self, "_tpu_rope_pairs", None)
         if pairs is not None:
-            rows = preprocess_ops.rope_paired_rows_sc()(pairs, positions)
+            rows = preprocess_ops.rope_paired_rows()(pairs, positions)
         else:
             rows = preprocess_ops.rope_rows()(table, positions)
         if stage_cache is not None:
@@ -1230,6 +1244,9 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
         )
         csa2_metadata = csa2_bounds = csa2_write_records = None
         swa_published = False
+        # Records at the group's first row offset: layers of one group publish
+        # the same records, so their pack plan is computed once.
+        publish_records, publish_shift = None, 0
         if self._csa2:
             if not isinstance(swa_cache, PagedCacheRows):
                 raise ValueError("CSA2 requires a native shared word-row cache")
@@ -1319,6 +1336,8 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
                 )
             else:
                 _, offset, csa2_metadata, csa2_bounds, csa2_write_records = cached
+                publish_records = csa2_write_records
+                publish_shift = swa_cache.row_offset - offset
                 csa2_metadata, csa2_write_records = _shift_swa_metadata(
                     csa2_metadata,
                     csa2_write_records,
@@ -1567,7 +1586,11 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
         if self._fused_preprocess:
             # Shares the step's gathered rows with the Q-A/KV kernel.
             q = preprocess_ops.qb_rope()(
-                qr, self.wq_b.weight, self.wq_b.weight_scale, self._rope_rows(positions)
+                qr,
+                self.wq_b.weight,
+                self.wq_b.weight_scale,
+                self._wq_b_head,
+                self._rope_rows(positions),
             )
         else:
             # V4.1 normalizes qr before projection; neither route renormalizes q.
@@ -1595,8 +1618,15 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
         if self._csa2:
             assert csa2_write_records is not None
             if not swa_published:
+                if publish_records is None:
+                    publish_records = csa2_write_records
+                # The records come from `prepare_swa_metadata`.
                 csa2_adapter.publish_swa(
-                    swa_cache, csa2_write_records, kv.reshape(-1, 512)
+                    swa_cache,
+                    publish_records,
+                    kv.reshape(-1, 512),
+                    publish_shift,
+                    adjacent=True,
                 )
         else:
             _insert(swa_cache, swa_slots, kv, swa_valid)
@@ -1764,7 +1794,7 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
                     swa.query_start_loc,
                     positions,
                     self.attn_sink,
-                    self._tpu_rope_cache,
+                    self._rope_rows(positions),
                     csa2_metadata,
                     csa2_bounds,
                     self.compress_ratio,
@@ -1822,7 +1852,9 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
         """Select logical indices from the already-published Index-K cache.
 
         ``query_start_loc``: request row boundaries of ``qr``, which spare the
-        FP8 indexer from deriving them from ``requests``.
+        FP8 indexer from deriving them from ``requests``. Candidates are rows
+        [:count] of the shared buffer, as this forward's source layer wrote
+        them; rows past its count are stale, so no reader may read more.
         """
         indexer = self.indexer
         count = qr.shape[0]
@@ -1959,13 +1991,10 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
                     indexer.indexer_op.candidate_source_layer,
                 )
                 stage_cache[version_key] = stage_cache.get(version_key, 0) + 1
-            self.candidate_block_buffer.copy_(
-                torch.nn.functional.pad(
-                    published,
-                    (0, 0, 0, self.candidate_block_buffer.shape[0] - count),
-                    value=-1,
-                )
-            )
+            # Readers are later layers of this forward and take rows [:count]
+            # (see `candidates` above), never more rows than this layer has:
+            # the rows past it hold stale values, not -1, and are not read.
+            self.candidate_block_buffer[:count].copy_(published)
         return selected
 
     def forward_mqa(self, q, kv, positions, output):
@@ -1999,10 +2028,15 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
         if self._fused_preprocess:
             self._flip_compressor_weight()
             self._check_fused_weights()
+            # A copy: rebuilt here whenever wq_b is (re)loaded.
+            head = preprocess_ops.qb_rope_head(self.wq_b.weight)
+            if head.device.type == "tpu":
+                synchronize_tensors([head])
+            self.register_buffer("_wq_b_head", head, persistent=False)
             # Register before TorchDynamo captures the first model forward.
             eps = self.kv_norm.variance_epsilon
             preprocess_ops.rope_rows()
-            preprocess_ops.rope_paired_rows_sc()
+            preprocess_ops.rope_paired_rows()
             preprocess_ops.qa_rope(True, eps)
             preprocess_ops.qa_rope(False, eps)  # DSpark context KV
             preprocess_ops.qb_rope()

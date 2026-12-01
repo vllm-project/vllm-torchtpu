@@ -220,6 +220,8 @@ def test_manifest_preserves_lifecycle_dependencies():
         "_patch_vllm_merge_multimodal_embeddings",
         "install_engine_core",
         "install_byte_block_hasher",
+        "install_prompt_prepack",
+        "install_admission_gate",
         "install_if_enabled",
     ]
     assert stages["platform_activation"] == (

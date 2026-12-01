@@ -176,7 +176,9 @@ def test_model_records_device_consumers_before_slot_reuse(transport):
     layer = engram_type()
     layer._active_upload = slot
     owner = types.SimpleNamespace(
-        _raw_dma_enabled=True, layers=[types.SimpleNamespace(engram=layer)]
+        _raw_dma_enabled=True,
+        _engrams_in_layers=None,
+        layers=[types.SimpleNamespace(engram=layer)],
     )
     namespace = dict(
         torch=torch,
@@ -335,6 +337,7 @@ def staging(transport, monkeypatch):
         "start_prepared_embeddings",
         "activate_prepared_embeddings",
         "_staged_views",
+        "_staged_words",
         "_ready_rows",
         "prepare_embeddings",
     }

@@ -61,6 +61,10 @@ PATCHES = (
     Patch("vllm_torchtpu:_patch_vllm_aot_compile_cache_key", _ACTIVE),
     Patch("vllm_torchtpu:_patch_vllm_compile_all_ranges", _ACTIVE),
     Patch("vllm_torchtpu:_patch_vllm_compile_prefix_isolation", _ACTIVE),
+    Patch(
+        "vllm_torchtpu.compilation.split_direct_call:patch_split_direct_call",
+        _ACTIVE,
+    ),
     Patch("vllm_torchtpu:_patch_vllm_config_hash_ignore_diagnostics", _ACTIVE),
     Patch("vllm_torchtpu:_patch_vllm_disable_compile_ranges", _ACTIVE),
     Patch("vllm_torchtpu:_patch_vllm_piecewise_backend", _ACTIVE),
@@ -125,6 +129,14 @@ PATCHES = (
         "vllm_torchtpu.core.block_hash_bytes:install_byte_block_hasher",
         ("engine_core",),
     ),
+    # Inert until a TpuMultiprocExecutor that packs prompts starts.
+    Patch(
+        "vllm_torchtpu.executors.tpu_multiproc_executor:install_prompt_prepack",
+        ("engine_core",),
+    ),
+    # EP-DP lockstep agrees each step two steps ahead, so the scheduler
+    # announces new work two schedules before it runs (distributed/dp_step.py).
+    Patch("vllm_torchtpu.distributed.dp_step:install_admission_gate", ("engine_core",)),
     # Platform runtime configuration.
     Patch(
         "vllm_torchtpu.platforms.tpu_platform:_configure_torchtpu_eager_mode", _ACTIVE

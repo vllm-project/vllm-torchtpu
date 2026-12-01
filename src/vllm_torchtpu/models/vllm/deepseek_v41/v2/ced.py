@@ -1,5 +1,6 @@
 """Host planning for decoder SWA bounded replay across scheduled chunks."""
 
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 
 import torch
@@ -31,32 +32,47 @@ class DecoderReplayPlan:
     padded_num_tokens: int
 
 
-def coordinate_decoder_replay(
-    plan: DecoderReplayPlan | None, num_tokens: int, local_bucket_max: int = 0
-) -> DecoderReplayPlan | None:
-    """Make every EP participant enter the decoder with the same row bucket.
+def start_decoder_replay_coordination(
+    plan: DecoderReplayPlan | None, num_tokens: int, agreed_rows: int | None = None
+) -> Callable[[], DecoderReplayPlan | None]:
+    """Start agreeing on one decoder row bucket across EP participants.
 
-    ``num_tokens`` is the step's token bucket, which DP lockstep already makes
-    equal on every rank. When it is at most ``local_bucket_max``, every rank
-    uses the whole bucket for the decoder without communicating, so the ranks
-    agree without the Gloo all-reduce. Example: with ``local_bucket_max=8``, a
-    decode step in bucket 4 enters the decoder with 4 rows on every rank, even
-    on a rank whose plan kept 3 rows.
+    `agreed_rows` is the runner's row count for every stage of this forward,
+    agreed ahead (dp_step.AGREED_ROWS): it is already the bucket, so
+    no all-reduce runs. Without it the returned call waits for the DP
+    all-reduce and gives the coordinated plan, so the caller can enqueue other
+    work while the replicas meet.
     """
-    if 0 < num_tokens <= local_bucket_max:
-        return replace(plan, padded_num_tokens=num_tokens) if plan else None
+    if agreed_rows is not None:
+        agreed = replace(plan, padded_num_tokens=agreed_rows) if plan else None
+        return lambda: agreed
     group = get_dp_group()
     if group.world_size == 1:
-        return plan
+        return lambda: plan
     count = torch.tensor(
         [num_tokens if plan is None else plan.padded_num_tokens],
         dtype=torch.int64,
         device="cpu",
     )
-    torch.distributed.all_reduce(
-        count, op=torch.distributed.ReduceOp.MAX, group=group.cpu_group
+    work = torch.distributed.all_reduce(
+        count, op=torch.distributed.ReduceOp.MAX, group=group.cpu_group, async_op=True
     )
-    return replace(plan, padded_num_tokens=int(count.item())) if plan else None
+
+    def finish() -> DecoderReplayPlan | None:
+        work.wait()
+        return replace(plan, padded_num_tokens=int(count.item())) if plan else None
+
+    return finish
+
+
+def decoder_buckets(num_tokens: int, compile_sizes) -> list[int]:
+    """The decoder row buckets a plan for a ``num_tokens`` step can pick.
+
+    Each stage dispatches by its own token bucket. Never introduce a second,
+    independent symbolic token dimension into vLLM's guard-free full graph.
+    """
+    sizes = {int(n) for n in compile_sizes if 0 < int(n) <= num_tokens}
+    return sorted({num_tokens, *sizes})
 
 
 def plan_decoder_replay(metadata, window, num_tokens, compile_sizes):
@@ -95,10 +111,11 @@ def plan_decoder_replay(metadata, window, num_tokens, compile_sizes):
         replay_starts.append(replay_start)
         output_bounds.append(len(indices))
     kept = len(indices)
-    # Each stage dispatches by its own token bucket. Never introduce a second,
-    # independent symbolic token dimension into vLLM's guard-free full graph.
-    buckets = sorted({num_tokens, *(int(n) for n in compile_sizes if int(n) > 0)})
-    padded = next(n for n in buckets if n >= kept) if kept else 0
+    padded = (
+        next(n for n in decoder_buckets(num_tokens, compile_sizes) if n >= kept)
+        if kept
+        else 0
+    )
     return DecoderReplayPlan(
         tuple(indices), tuple(output_bounds), tuple(replay_starts), padded
     )

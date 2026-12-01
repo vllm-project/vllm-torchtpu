@@ -329,6 +329,9 @@ def test_proposed_drafts_reach_next_inputs(device, k, mode):
     runner.speculative_config = SimpleNamespace(num_speculative_tokens=k)
     runner._last_sequence_layout_plan = None
     runner._fast_token_substitution = False
+    # Uploads stage their host copies until a staging fence is waited on.
+    runner._unfenced_h2d_sources = []
+    runner._registered_h2d_sources = set()
     drafts = torch.tensor(
         [list(range(101, 101 + k)), list(range(201, 201 + k))],
         dtype=torch.int32,
@@ -377,7 +380,7 @@ def test_proposed_drafts_reach_next_inputs(device, k, mode):
     placeholder_inputs = torch.full(
         (len(ids) * (1 + k),), -1, dtype=torch.int32, device=device
     )
-    replaced = runner._apply_async_token_substitution(placeholder_inputs, dst, src)
+    replaced, _ = runner._apply_async_token_substitution(placeholder_inputs, dst, src)
     actual = replaced.cpu().reshape(len(ids), 1 + k)[-1].tolist()
     expected = [200] + list(range(201, 201 + k))
     assert actual == expected, (

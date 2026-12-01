@@ -47,13 +47,23 @@ MXU_TILE = 256
 B_ISSUE = (5, 6, 7)
 # Weight streams yield to activation and scale copies.
 WEIGHT_PRIORITY = 1
-# All of v7's VMEM. A 320-token tile fits; 384 exceeds it by 224 KiB.
+# All of v7's VMEM. A 352-token tile fits; 384 exceeds it by 224 KiB.
 VMEM_LIMIT_BYTES = 64 * 1024**2
-MAX_TILE = 320
+# A single tile of up to DECODE_TILE rows (decode, or a short prefill
+# remainder) needs ~40 MiB (wo_b weight windows and wo_a groups dominate).
+# Claiming all of VMEM there leaves XLA no room to keep the layer's small
+# live values (mHC gates, router weights) in VMEM across the call, so it
+# evicts them before it and fetches them back, exposed, after it.
+DECODE_TILE = 64
+DECODE_VMEM_LIMIT_BYTES = 48 * 1024**2
+# The largest QUANT_ROWS multiple that fits. Every tile re-reads all 75.5 MB
+# of weights, so a 2,048-row prefill chunk takes 6 passes instead of 7 at 320
+# (v7, 40 calls each: 236 -> 222 us).
+MAX_TILE = 352
 # Just past MAX_TILE, two tiles each read the full weights, so the two-kernel
 # chain is faster until the chain's own cost catches up. v7, 50 calls each,
-# fused vs chain: T330 62.4 vs 58.0 us, T384 64.3 vs 63.3 us, T416 65.3 vs
-# 69.9 us. Token counts in (MAX_TILE, TWO_TILE_MIN) take the chain.
+# fused vs chain: T384 64.3 vs 63.3 us, T416 65.3 vs 69.9 us. Token counts in
+# (MAX_TILE, TWO_TILE_MIN) take the chain.
 TWO_TILE_MIN = 416
 # Row granule of the 2D output DMA: Mosaic rejects bf16 row slices that are
 # not whole (16, 128) tiles (v7: T = 1, 100, 300 failed to compile).
@@ -511,7 +521,9 @@ def _call(x, wa, sa, wb, sb, out, *, tokens: int, count: int, start: int | None)
         input_output_aliases={} if out is None else {5: 0},
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary",),
-            vmem_limit_bytes=VMEM_LIMIT_BYTES,
+            vmem_limit_bytes=DECODE_VMEM_LIMIT_BYTES
+            if count == 1 and tokens <= DECODE_TILE
+            else VMEM_LIMIT_BYTES,
         ),
         name="fused_output_projection",
     )(*inputs)
@@ -525,7 +537,12 @@ def fused_output_projection(
     wb: jax.Array,  # [8192, 5120] fp8
     sb: jax.Array,  # [5120] f32
 ) -> jax.Array:
-    """``wo_b(wo_a(x))`` for any token count, see ``is_supported``."""
+    """``wo_b(wo_a(x))`` for any token count, see ``is_supported``.
+
+    Returns ``padded_rows(T)`` rows: the output DMA moves whole bf16 row
+    tiles, and rows past T are zeros. Slicing them off would copy the whole
+    output (v7, T=72: 2.1 us); consumers read the first T rows.
+    """
     if not is_supported(x, wa, sa, wb, sb):
         raise ValueError("Fused output projection requires qualified v7 inputs")
     total = x.shape[0]
@@ -545,8 +562,12 @@ def fused_output_projection(
         start = count * tokens
         out = _call(x, wa, sa, wb, sb, out, tokens=rest, count=1, start=start)
     assert out is not None
-    # A no-op on the serving buckets, which are STORE_ROWS multiples.
-    return out[:total] if out.shape[0] != total else out
+    return out
+
+
+def padded_rows(total: int) -> int:
+    """Rows of `fused_output_projection`'s output for ``total`` tokens."""
+    return -(-total // STORE_ROWS) * STORE_ROWS
 
 
 def token_tiles(total: int) -> tuple[int, int, int]:

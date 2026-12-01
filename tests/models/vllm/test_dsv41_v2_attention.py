@@ -509,3 +509,41 @@ def test_indexer_forward_q_projects_then_runs_the_query_op(monkeypatch):
     torch.testing.assert_close(q, qr.repeat(1, 2).reshape(3, 2, 4) + 1)
     assert scale is None
     torch.testing.assert_close(out, weights * 2)
+
+
+@pytest.mark.parametrize("wide", [False, True])
+@pytest.mark.parametrize("ring", [False, True])
+@pytest.mark.parametrize("ratio", [1, 4, 128])
+@pytest.mark.parametrize("two_d", [False, True])
+@pytest.mark.parametrize("tokens", [37, 100])
+def test_cache_slots_read_the_table_as_its_two_d_view(wide, ring, ratio, two_d, tokens):
+    """`_compute_cache_slots` reads the block a [request, column] index of the
+    2-D table view reads, for flat and 2-D block tables, on the flat-lookup
+    (decode-sized) and 2-D (larger) paths."""
+    g = torch.Generator().manual_seed(ratio + 2 * ring + 4 * wide)
+    requests, columns, rows_per_page = 4, 32, 64
+    tables = torch.randint(0, 1 << 20, (requests * columns,), generator=g)
+    tables = tables.int()
+    if two_d:
+        tables = tables.reshape(requests, columns)
+    lens = torch.tensor([9, 0, 13, 6]) * (tokens // 37)
+    starts = torch.cat((torch.zeros(1, dtype=torch.long), lens.cumsum(0))).int()
+    metadata = SimpleNamespace(
+        block_tables=tables, seq_lens=torch.zeros(requests), query_start_loc=starts
+    )
+    positions = torch.randint(
+        0, columns * rows_per_page * ratio, (tokens,), generator=g
+    )
+    positions[::5] = 0
+    cache = torch.empty(1, rows_per_page)
+    got = v2_attn._compute_cache_slots(
+        cache, metadata, positions, compress_ratio=ratio, ring=ring, wide=wide
+    )
+    view = tables.reshape(requests, -1)
+    owner = torch.bucketize(torch.arange(tokens), starts[1:], right=True)
+    logical = positions // ratio
+    column = torch.zeros_like(logical) if ring else logical // rows_per_page
+    blocks = view[owner.clamp(max=requests - 1), column.clamp(max=columns - 1)]
+    want = blocks.long() * rows_per_page + logical % rows_per_page
+    want[torch.arange(tokens) >= starts[-1]] = -1
+    assert torch.equal(got.long(), want)

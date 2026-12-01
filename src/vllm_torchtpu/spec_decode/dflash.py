@@ -14,6 +14,7 @@ from vllm.forward_context import set_forward_context
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.model_loader import get_model_loader
 
+from vllm_torchtpu.compilation.direct_call import DirectCompiled
 from vllm_torchtpu.layers.adapter import token_padding
 from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackendImpl
 from vllm_torchtpu.layers.core.attention_metadata import (
@@ -28,6 +29,7 @@ from vllm_torchtpu.runner.tpu_runner_async_output import INVALID_TOKEN_ID
 from vllm_torchtpu.spec_decode.utils import (
     DraftChunkInputs,
     _force_draft_tp1,
+    compile_draft_model_call,
     fit_rows,
     maybe_share_embeddings,
     maybe_share_lm_head,
@@ -121,6 +123,11 @@ class DFlashProposer:
     def block_size(self) -> int:
         """Tokens per request in a draft forward (see _query_block_size)."""
         return self._query_block_size(self.speculative_config.num_speculative_tokens)
+
+    @property
+    def context_window(self) -> int | None:
+        """Trailing context rows a draft forward reads; None reads them all."""
+        return getattr(self.draft_model, "context_window", None)
 
     bucketed_drafts = True
 
@@ -388,7 +395,7 @@ class DFlashProposer:
             draft_lengths = chunk.draft_lengths
             if draft_lengths is None:
                 draft_lengths = self._zero_draft_lengths(num_reqs)
-            inputs = self._tpu_build_dflash_inputs_next_tokens(
+            inputs = self._build_inputs_next_tokens(
                 next_tokens_device,
                 query_start_loc_device,
                 position_ids_device,
@@ -878,7 +885,7 @@ class DFlashProposer:
         for _ in range(num_chunks):
             self._dp_dummy_forward()
 
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    @compile_draft_model_call
     def _tpu_precompute_and_update_kv_cache(
         self,
         hidden_states: tuple[torch.Tensor, ...] | list[torch.Tensor] | torch.Tensor,
@@ -990,7 +997,7 @@ class DFlashProposer:
 
         return hidden_states
 
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    @compile_draft_model_call
     def _dflash_forward_and_sample(
         self,
         input_ids: torch.Tensor,
@@ -1109,7 +1116,25 @@ class DFlashProposer:
         )
         return input_ids, positions, seq_lens, query_start_loc, request_distribution
 
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    def _build_inputs_next_tokens(self, *args) -> tuple[torch.Tensor, ...]:
+        """``_tpu_build_dflash_inputs_next_tokens`` as one compiled program called
+        directly (``DirectCompiled``): it runs on every decode step, where the
+        per-call ``torch.compile`` wrapper costs more host time than the call.
+        The program reads ``self._max_model_len``, fixed for the proposer's
+        lifetime; it must read no attribute that changes.
+        """
+        # Built on first use (tests build proposers with __new__).
+        build = self.__dict__.get("_direct_build_inputs_next_tokens")
+        if build is None:
+            proposer = self
+
+            def build_inputs(*inputs):
+                return proposer._tpu_build_dflash_inputs_next_tokens(*inputs)
+
+            build = DirectCompiled(build_inputs, backend="tpu")
+            self._direct_build_inputs_next_tokens = build
+        return build(*args)
+
     def _tpu_build_dflash_inputs_next_tokens(
         self,
         next_tokens_device: torch.Tensor,

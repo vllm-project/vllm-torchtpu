@@ -132,14 +132,22 @@ G_LOCAL = SMALL["e_total"] // EP  # 4, the same for FP4_SHAPE
 CONTRIB_SLAB_STRIDE = EP * G_LOCAL * CAPACITY + CAPACITY
 
 
-def _check_parity(weights, common, *, sc_prepush, tc_exchange, ragged_stride):
+def _check_parity(
+    weights, common, *, sc_prepush, tc_exchange, ragged_stride, **push_kw
+):
     mesh = common["mesh"]
     hidden = weights[0].shape[1]
     x, gating = _inputs(mesh, 7, hidden=hidden, e_logical=weights[0].shape[0])
     kw = dict(common, ragged_stride=ragged_stride)
     want = fused_ep_moe_v2(x, *weights, gating, **kw)
     got = fused_ep_moe_push(
-        x, *weights, gating, sc_prepush=sc_prepush, tc_exchange=tc_exchange, **kw
+        x,
+        *weights,
+        gating,
+        sc_prepush=sc_prepush,
+        tc_exchange=tc_exchange,
+        **push_kw,
+        **kw,
     )
     np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
     wrong = fused_ep_moe_v2(x, *_roll(weights), gating, **kw)
@@ -208,6 +216,119 @@ def test_fp4_push_matches_v2(sc_prepush, tc_exchange, ragged_stride):
         tc_exchange=tc_exchange,
         ragged_stride=ragged_stride,
     )
+
+
+@pytest.mark.parametrize(
+    "ragged_stride", [None, CONTRIB_SLAB_STRIDE], ids=["vmem", "slab"]
+)
+@pytest.mark.parametrize(
+    "decode_kw",
+    [
+        dict(onehot_scale_slab=True),
+        dict(
+            onehot_scale_slab=True,
+            exchange_row_gather=True,
+            table_kernel=True,
+            exchange_tables=True,
+            kernel_plan_tables=True,
+            pair_kernel=True,
+        ),
+    ],
+    ids=["onehot_slab", "pair_kernel"],
+)
+def test_decode_scale_paths_match_v2(decode_kw, ragged_stride):
+    """A decode-sized step (32 tokens a shard here) with the TensorCore scale
+    slab, and with the per-pair tables kernel behind the exchange-tables
+    kernel, gives v2's output bit for bit, on the served FP4 form with the
+    TensorCore exchange."""
+    mesh = _mesh()
+    weights = _fp4_weights(mesh, 23, rhs_qb=512, **FP4_SHAPE)
+    bias = jax.device_put(
+        np.random.default_rng(6)
+        .normal(0, 0.1, FP4_SHAPE["e_total"])
+        .astype(np.float32),
+        NamedSharding(mesh, P()),
+    )
+    common = dict(
+        topk=TOPK,
+        renormalize=True,
+        mesh=mesh,
+        capacity=CAPACITY,
+        weight_format=WeightFormat.FP4,
+        rhs_qb=512,
+        sharded_plan=True,
+        scoring_fn="sqrtsoftplus",
+        score_bias=bias,
+        routed_scaling_factor=2.5,
+        act_fn="silu_and_mul_with_clamp",
+    )
+    _check_parity(
+        weights,
+        common,
+        sc_prepush=2,
+        tc_exchange=True,
+        ragged_stride=ragged_stride,
+        **decode_kw,
+    )
+
+
+@pytest.mark.parametrize(
+    "ragged_stride", [None, CONTRIB_SLAB_STRIDE], ids=["vmem", "slab"]
+)
+def test_split_exchange_with_the_pair_kernel_is_bit_exact(ragged_stride):
+    """With the split exchange around an in-op shared expert and the per-pair
+    tables kernel behind it, routed and shared outputs equal the unsplit
+    layer's that builds those tables in XLA, bit for bit, at a decode size
+    (32 tokens a shard)."""
+    from vllm_torchtpu.kernels.quantized_matmul.shared_expert import _FP8_MAX
+
+    mesh = _mesh()
+    weights = _fp4_weights(mesh, 29, rhs_qb=512, **FP4_SHAPE)
+    hidden, n = FP4_SHAPE["hidden"], 256
+    rng = np.random.default_rng(31)
+    repl = NamedSharding(mesh, P())
+
+    def w(shape):
+        raw = np.clip(rng.normal(0, 64, shape), -_FP8_MAX, _FP8_MAX)
+        return jax.device_put(jnp.asarray(raw, jnp.float32).astype(FP8), repl)
+
+    def scl(size):
+        return jax.device_put(
+            rng.uniform(0.5, 1.5, size).astype(np.float32) * 1e-3, repl
+        )
+
+    shared = (w((hidden, 2 * n)), scl(2 * n), w((n, hidden)), scl(hidden))
+    bias = jax.device_put(
+        rng.normal(0, 0.1, FP4_SHAPE["e_total"]).astype(np.float32), repl
+    )
+    x, gating = _inputs(mesh, 33, hidden=hidden, e_logical=FP4_SHAPE["e_total"])
+    common = dict(
+        topk=TOPK, renormalize=True, mesh=mesh, capacity=CAPACITY,
+        weight_format=WeightFormat.FP4, rhs_qb=512, sharded_plan=True,
+        scoring_fn="sqrtsoftplus", score_bias=bias, routed_scaling_factor=2.5,
+        act_fn="silu_and_mul_with_clamp", sc_prepush=2, tc_exchange=True,
+        exchange_row_gather=True, table_kernel=True, exchange_tables=True,
+        kernel_plan_tables=True, onehot_scale_slab=True, ragged_stride=ragged_stride,
+        shared_expert=shared, shared_limit=10.0,
+    )  # fmt: skip
+
+    def layer(x, gating, split):
+        return fused_ep_moe_push(
+            x, *weights, gating, split_exchange=split, pair_kernel=split, **common
+        )
+
+    outs = [
+        [
+            np.asarray(o)
+            for o in jax.jit(layer, static_argnums=2, compiler_options=_AS_SERVED)(
+                x, gating, split
+            )
+        ]
+        for split in (False, True)
+    ]
+    for want, got in zip(*outs):
+        assert np.isfinite(got.astype(np.float32)).all()
+        np.testing.assert_array_equal(got.view(np.uint16), want.view(np.uint16))
 
 
 def test_sc_prepush_below_one_raises_and_above_g_local_clamps():
@@ -319,6 +440,186 @@ def test_tc_exchange_all_gather_equals_lax_all_gather(width):
     )(jax.device_put(data, NamedSharding(mesh, P(AXIS))))
     np.testing.assert_array_equal(np.asarray(tc), np.asarray(xla))
     np.testing.assert_array_equal(np.asarray(tc)[0], np.asarray(data).reshape(-1))
+
+
+@pytest.mark.parametrize("fold", [False, True], ids=["plain", "fold"])
+@pytest.mark.parametrize(
+    "t_local,topk,n_valid",
+    [(16, 6, None), (64, 6, None), (16, 3, None), (16, 6, 6), (16, 6, 12), (64, 6, 37)],
+)
+def test_decode_combine_matches_xla_epilogue(t_local, topk, n_valid, fold):
+    """At decode sizes the combine is the one-pass kernel; it gives v2's XLA
+    epilogue bit for bit, unwritten (NaN) mirror entries and repeated arrival
+    rows included. With `n_valid`, the tokens past it and one before it route
+    nowhere, as a bucket's padding does (weight 0, position past the arrivals,
+    clamped onto an unwritten NaN row): the routed rows stay bit for bit, and
+    the rest are the zeros the layer would make of them. With `fold` the
+    kernel also scales and adds an addend exactly as those ops do compiled
+    after it."""
+    from vllm_torchtpu.kernels.experimental.push_fused_moe.kernel import (
+        decode_combine_applies,
+    )
+    from vllm_torchtpu.kernels.experimental.push_fused_moe.layer import (
+        _combine_arrivals_fs,
+        _fold,
+    )
+    from vllm_torchtpu.kernels.fused_moe.v2.layer import _combine_arrivals
+
+    recv_rows, lane_blocks, sublanes, tile_m = 480, 40, 773, 128
+    assert decode_combine_applies(t_local)
+    rng = np.random.default_rng(t_local * 10 + topk)
+    rows = rng.normal(0, 4, (recv_rows, lane_blocks, 128))
+    rows[-1] = np.nan
+    arrivals = jnp.asarray(rows, jnp.float32).astype(FP8)
+    scales = rng.uniform(0.01, 2, (sublanes, tile_m)).astype(np.float32)
+    scales[rng.random(scales.shape) < 0.3] = np.nan
+    pos = rng.integers(0, recv_rows - 1, (t_local, topk), dtype=np.int32)
+    mirror_pos = rng.integers(0, sublanes * tile_m, (t_local, topk), dtype=np.int32)
+    finite = np.isfinite(scales.reshape(-1)[mirror_pos])
+    mirror_pos = np.where(finite, mirror_pos, mirror_pos[finite][0])
+    weights = rng.uniform(0, 1, (t_local, topk)).astype(np.float32)
+    routes = np.ones(t_local, bool)
+    if n_valid is not None:
+        routes[n_valid:] = False
+        routes[n_valid // 2] = False
+        pos[~routes] = recv_rows + 5
+        weights[~routes] = 0
+    args = (arrivals, jnp.asarray(scales), jnp.asarray(pos), jnp.asarray(mirror_pos))
+    args += (jnp.asarray(weights),)
+    extra = ()
+    if fold:
+        addend = rng.normal(0, 1, (t_local, lane_blocks * 128))
+        addend *= rng.choice([1e-39, 1e-3, 1.0, 40.0], addend.shape)
+        extra = (jnp.asarray(routes), jnp.asarray(addend, jnp.bfloat16), 1.5)
+
+    def fs(*a):
+        routed = None if n_valid is None else jnp.asarray(routes)
+        return _combine_arrivals_fs(*a, jnp.bfloat16, fold=extra or None, routes=routed)
+
+    def xla(*a):
+        out = _combine_arrivals(*a, jnp.bfloat16)
+        if fold:
+            return _fold(out, *extra)
+        return jnp.where(jnp.asarray(routes)[:, None], out, jnp.zeros_like(out))
+
+    got = jax.jit(fs, compiler_options=_AS_SERVED)(*args)
+    want = jax.jit(xla, compiler_options=_AS_SERVED)(*args)
+    assert np.isfinite(np.asarray(got, np.float32)).all()
+    np.testing.assert_array_equal(
+        np.asarray(got).view(np.uint16), np.asarray(want).view(np.uint16)
+    )
+
+
+@pytest.mark.parametrize("fold", [False, True], ids=["plain", "fold"])
+@pytest.mark.parametrize(
+    "t_local,lane_blocks,topk",
+    [(256, 40, 6), (320, 40, 6), (384, 40, 6), (256, 20, 6), (256, 4, 6), (320, 40, 3)],
+)
+def test_fs_combine_matches_xla_epilogue(t_local, lane_blocks, topk, fold):
+    """At mixed-step sizes the combine is the pipelined fs kernel (an even
+    and an odd block count, both chunk widths, hidden sizes that are not
+    whole registers of lane blocks, a block's table slice that is not whole
+    tiles at the drafter's top-3); it gives v2's XLA epilogue bit for bit,
+    unwritten (NaN) mirror entries and repeated arrival rows included. With
+    `fold` it also masks rows, scales and adds an addend exactly as those
+    ops do compiled after it."""
+    from vllm_torchtpu.kernels.experimental.push_fused_moe.kernel import (
+        decode_combine_applies,
+        fs_combine_chunk,
+    )
+    from vllm_torchtpu.kernels.experimental.push_fused_moe.layer import (
+        _combine_arrivals_fs,
+        _fold,
+    )
+    from vllm_torchtpu.kernels.fused_moe.v2.layer import _combine_arrivals
+
+    sublanes, tile_m = 97, 128
+    recv_rows = t_local * topk + 512
+    assert fs_combine_chunk(t_local, topk) and not decode_combine_applies(t_local)
+    rng = np.random.default_rng(t_local + lane_blocks)
+    arrivals = jnp.asarray(
+        rng.normal(0, 4, (recv_rows, lane_blocks, 128)), jnp.float32
+    ).astype(FP8)
+    scales = rng.uniform(0.01, 2, (sublanes, tile_m)).astype(np.float32)
+    scales[rng.random(scales.shape) < 0.3] = np.nan
+    pos = rng.integers(0, recv_rows, (t_local, topk), dtype=np.int32)
+    mirror_pos = rng.integers(0, sublanes * tile_m, (t_local, topk), dtype=np.int32)
+    finite = np.isfinite(scales.reshape(-1)[mirror_pos])
+    mirror_pos = np.where(finite, mirror_pos, mirror_pos[finite][0])
+    weights = jnp.asarray(rng.uniform(0, 1, (t_local, topk)), jnp.float32)
+    args = (arrivals, jnp.asarray(scales), jnp.asarray(pos), jnp.asarray(mirror_pos))
+    extra = ()
+    if fold:
+        keep = jnp.asarray(rng.random(t_local) > 0.1)
+        addend = rng.normal(0, 1, (t_local, lane_blocks * 128))
+        addend *= rng.choice([1e-39, 1e-3, 1.0, 40.0], addend.shape)
+        extra = (keep, jnp.asarray(addend, jnp.bfloat16), 1.5)
+
+    def fs(*a):
+        return _combine_arrivals_fs(*a, jnp.bfloat16, fold=extra or None)
+
+    def xla(*a):
+        out = _combine_arrivals(*a, jnp.bfloat16)
+        return _fold(out, *extra) if fold else out
+
+    got = jax.jit(fs, compiler_options=_AS_SERVED)(*args, weights)
+    want = jax.jit(xla, compiler_options=_AS_SERVED)(*args, weights)
+    assert np.isfinite(np.asarray(got, np.float32)).all()
+    np.testing.assert_array_equal(
+        np.asarray(got).view(np.uint16), np.asarray(want).view(np.uint16)
+    )
+
+
+@pytest.mark.parametrize("rows", [256, 16], ids=["fs", "decode"])
+def test_shared_add_inside_is_bit_exact(rows):
+    """With `shared_output_scale` the layer returns shared + routed * scale
+    (each op rounded, as the MoE runner computes it from the two outputs the
+    layer returns without it), bit for bit: through the fs combine kernel at
+    256 rows a shard and after the decode combine at 16."""
+    from vllm_torchtpu.kernels.quantized_matmul.shared_expert import _FP8_MAX
+
+    mesh = _mesh()
+    weights = _fp4_weights(mesh, 41, rhs_qb=512, **FP4_SHAPE)
+    hidden, n = FP4_SHAPE["hidden"], 256
+    rng = np.random.default_rng(43)
+    repl = NamedSharding(mesh, P())
+
+    def w(shape):
+        raw = np.clip(rng.normal(0, 64, shape), -_FP8_MAX, _FP8_MAX)
+        return jax.device_put(jnp.asarray(raw, jnp.float32).astype(FP8), repl)
+
+    def scl(size):
+        return jax.device_put(
+            rng.uniform(0.5, 1.5, size).astype(np.float32) * 1e-3, repl
+        )
+
+    shared = (w((hidden, 2 * n)), scl(2 * n), w((n, hidden)), scl(hidden))
+    x, gating = _inputs(
+        mesh, 47, hidden=hidden, e_logical=FP4_SHAPE["e_total"], tokens=EP * rows
+    )
+    # A row that routes nowhere is masked out of the routed output.
+    gating = gating.at[::5].set(-jnp.inf)
+    common = dict(
+        topk=TOPK, renormalize=True, mesh=mesh, capacity=CAPACITY,
+        weight_format=WeightFormat.FP4, rhs_qb=512, sharded_plan=True,
+        scoring_fn="sqrtsoftplus", act_fn="silu_and_mul_with_clamp", sc_prepush=2,
+        tc_exchange=True, shared_expert=shared, shared_limit=10.0,
+    )  # fmt: skip
+
+    def layer(x, gating, scale):
+        return fused_ep_moe_push(
+            x, *weights, gating, shared_output_scale=scale, **common
+        )
+
+    def runner(routed, shared_out):
+        return shared_out + routed * jnp.asarray(1.5, routed.dtype)
+
+    as_served = dict(static_argnums=2, compiler_options=_AS_SERVED)
+    routed, shared_out = jax.jit(layer, **as_served)(x, gating, None)
+    want = np.asarray(jax.jit(runner, compiler_options=_AS_SERVED)(routed, shared_out))
+    got = np.asarray(jax.jit(layer, **as_served)(x, gating, 1.5))
+    assert np.isfinite(got.astype(np.float32)).all()
+    np.testing.assert_array_equal(got.view(np.uint16), want.view(np.uint16))
 
 
 def test_tc_exchange_row_gather_equals_take():
@@ -585,3 +886,127 @@ def test_served_dims_shared_expert_inside_is_bit_exact(shape):
     np.testing.assert_array_equal(
         got_shared.view(np.uint16), np.asarray(want_shared).view(np.uint16)
     )
+
+
+# (g_local, rows per shard, top-k): the drafter's 240 rows and a decode step
+# of the 48-slot target layer, both on the shared expert's unfused path.
+SPLIT_SHAPES = {"g9": (9, 240, 3), "g48_decode": (48, 16, 6)}
+
+
+@pytest.mark.parametrize("shape", sorted(SPLIT_SHAPES))
+def test_served_dims_split_exchange_is_bit_exact(shape):
+    """Splitting the exchange-tables kernel around the shared expert's gate_up
+    projection changes no arithmetic: routed and shared outputs match the
+    unsplit layer bit for bit."""
+    g_local, rows, topk = SPLIT_SHAPES[shape]
+    mesh = _mesh()
+    e_total = EP * g_local
+    weights = _served_fp4_weights(mesh, 91, e_total=e_total)
+    x, gating = _inputs(
+        mesh, 92, hidden=SERVED_HIDDEN, e_logical=e_total, tokens=EP * rows
+    )
+    shared = _shared_expert_weights(mesh, 93)
+    common = dict(
+        topk=topk,
+        renormalize=True,
+        mesh=mesh,
+        capacity=CAPACITY,
+        weight_format=WeightFormat.FP4,
+        rhs_qb=512,
+        sharded_plan=True,
+        scoring_fn="sqrtsoftplus",
+        routed_scaling_factor=2.5,
+        act_fn="silu_and_mul_with_clamp",
+        logical_intermediate_size=SERVED_LOGICAL_INTER,
+        sc_prepush=2,
+        tc_exchange=True,
+        exchange_row_gather=True,
+        table_kernel=True,
+        exchange_tables=True,
+        kernel_plan_tables=True,
+        light_prepush=2,
+        single_barrier=True,
+        shared_expert=shared,
+        shared_limit=10.0,
+    )
+
+    def layer(x, gating, split):
+        return fused_ep_moe_push(x, *weights, gating, split_exchange=split, **common)
+
+    outs = [
+        [
+            np.asarray(o)
+            for o in jax.jit(layer, static_argnums=2, compiler_options=_AS_SERVED)(
+                x, gating, split
+            )
+        ]
+        for split in (False, True)
+    ]
+    for want, got in zip(*outs):
+        assert np.isfinite(got.astype(np.float32)).all()
+        np.testing.assert_array_equal(got.view(np.uint16), want.view(np.uint16))
+
+
+def test_served_dims_wide_pair_kernel_is_bit_exact():
+    """The mixed step's per-pair tables and local sort from the two wide pair
+    kernels change no arithmetic: at the served 48-slot layer with 1024 rows a
+    shard, a few hot experts and padded rows routed nowhere, routed and
+    shared outputs match the XLA tables' bit for bit."""
+    g_local, rows, topk = 48, 1024, 6
+    mesh = _mesh()
+    e_total = EP * g_local
+    weights = _served_fp4_weights(mesh, 101, e_total=e_total)
+    x, gating = _inputs(
+        mesh, 102, hidden=SERVED_HIDDEN, e_logical=e_total, tokens=EP * rows
+    )
+    rng = np.random.default_rng(103)
+    pad = np.zeros((EP * rows, 1), bool)
+    pad[rng.random(EP * rows) < 0.05] = True
+    gating = jnp.where(jnp.asarray(pad), -jnp.inf, gating)
+    bias = np.zeros(e_total, np.float32)
+    bias[rng.choice(e_total, EP, replace=False)] = 3.0
+    shared = _shared_expert_weights(mesh, 104)
+    common = dict(
+        topk=topk,
+        renormalize=True,
+        mesh=mesh,
+        capacity=CAPACITY,
+        weight_format=WeightFormat.FP4,
+        rhs_qb=512,
+        sharded_plan=True,
+        scoring_fn="sqrtsoftplus",
+        score_bias=jax.device_put(bias, NamedSharding(mesh, P())),
+        routed_scaling_factor=1.5,
+        act_fn="silu_and_mul_with_clamp",
+        logical_intermediate_size=SERVED_LOGICAL_INTER,
+        sc_prepush=2,
+        tc_exchange=True,
+        exchange_row_gather=True,
+        table_kernel=True,
+        exchange_tables=True,
+        kernel_plan_tables=True,
+        light_prepush=2,
+        single_barrier=True,
+        split_exchange=True,
+        early_scale_scatter=2,
+        pair_kernel=True,
+        shared_expert=shared,
+        shared_limit=10.0,
+    )
+
+    # The weights are operands, not constants captured by the trace.
+    def layer(x, gating, weights, wide):
+        return fused_ep_moe_push(x, *weights, gating, wide_pair_kernel=wide, **common)
+
+    outs = [
+        [
+            np.asarray(o)
+            for o in jax.jit(layer, static_argnums=3, compiler_options=_AS_SERVED)(
+                x, gating, weights, wide
+            )
+        ]
+        for wide in (False, True)
+    ]
+    for want, got in zip(*outs):
+        assert np.isfinite(got.astype(np.float32)).all()
+        np.testing.assert_array_equal(got.view(np.uint16), want.view(np.uint16))

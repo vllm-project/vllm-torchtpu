@@ -204,23 +204,32 @@ def test_stage_base_and_wrappers():
 
 
 def test_has_cpu_offloaded_engram():
-    model = SimpleNamespace(
-        start_layer=0,
-        end_layer=3,
-        layers=[
-            SimpleNamespace(engram=None),
-            SimpleNamespace(
-                engram=SimpleNamespace(embed_tokens=SimpleNamespace(host_offload=False))
-            ),
-            SimpleNamespace(
-                engram=SimpleNamespace(embed_tokens=SimpleNamespace(host_offload=True))
-            ),
-        ],
-    )
-    assert v2_model.DeepseekV41Model._has_cpu_offloaded_engram(model) is True
+    def model(last_offloaded: bool):
+        return SimpleNamespace(
+            start_layer=0,
+            end_layer=3,
+            _cpu_offloaded_engram_cached=None,
+            layers=[
+                SimpleNamespace(engram=None),
+                SimpleNamespace(
+                    engram=SimpleNamespace(
+                        embed_tokens=SimpleNamespace(host_offload=False)
+                    )
+                ),
+                SimpleNamespace(
+                    engram=SimpleNamespace(
+                        embed_tokens=SimpleNamespace(host_offload=last_offloaded)
+                    )
+                ),
+            ],
+        )
 
-    model.layers[2].engram.embed_tokens.host_offload = False
-    assert v2_model.DeepseekV41Model._has_cpu_offloaded_engram(model) is False
+    offloaded = model(True)
+    assert v2_model.DeepseekV41Model._has_cpu_offloaded_engram(offloaded) is True
+    assert v2_model.DeepseekV41Model._has_cpu_offloaded_engram(model(False)) is False
+    # Placement is fixed at construction: the answer is computed once.
+    offloaded.layers = []
+    assert v2_model.DeepseekV41Model._has_cpu_offloaded_engram(offloaded) is True
 
 
 def test_prepare_engram_early_exits(monkeypatch: pytest.MonkeyPatch):
@@ -404,7 +413,7 @@ def test_prepare_engram_full_path(monkeypatch: pytest.MonkeyPatch):
 # ---------------------------------------------------------------------------
 
 
-def test_ced_dispatches_encoder_before_host_bucket_coordination(monkeypatch):
+def test_ced_coordinates_buckets_while_the_encoder_is_dispatched(monkeypatch):
     from vllm.forward_context import DPMetadata
 
     @dataclass
@@ -435,10 +444,15 @@ def test_ced_dispatches_encoder_before_host_bucket_coordination(monkeypatch):
         assert all(a is b for a, b in zip(tensors, (hidden, mix, auxiliary)))
         order.append("dispatch")
 
-    def coordinate(plan, count, local_bucket_max):
-        assert plan is None and count == 4
+    def coordinate(plan, count, agreed):
+        assert plan is None and count == 4 and agreed is None
         order.append("coordinate")
-        return plan
+
+        def finish():
+            order.append("wait")
+            return plan
+
+        return finish
 
     def decoder(ids, positions, inputs_embeds, encoder_pre_mix):
         order.append("decoder")
@@ -447,7 +461,7 @@ def test_ced_dispatches_encoder_before_host_bucket_coordination(monkeypatch):
 
     monkeypatch.setattr(v2_model.upstream, "get_forward_context", Context)
     monkeypatch.setattr(v2_model, "synchronize_tensors", dispatch)
-    monkeypatch.setattr(v2_model, "coordinate_decoder_replay", coordinate)
+    monkeypatch.setattr(v2_model, "start_decoder_replay_coordination", coordinate)
     model = _model_stub(
         start_layer=0,
         _ced_boundary=1,
@@ -462,7 +476,7 @@ def test_ced_dispatches_encoder_before_host_bucket_coordination(monkeypatch):
     )
     assert torch.equal(output, torch.ones(4, 16))
     assert aux[0] is auxiliary
-    assert order == ["encoder", "dispatch", "coordinate", "decoder"]
+    assert order == ["coordinate", "encoder", "dispatch", "wait", "decoder"]
 
 
 def test_model_forward_full_and_ced_paths(monkeypatch: pytest.MonkeyPatch):
@@ -649,8 +663,8 @@ def test_forward_stage_decoder_and_encoder_paths(monkeypatch: pytest.MonkeyPatch
         lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True),
     )
     monkeypatch.setattr(v2_model, "post", lambda h, *a: h)
-    monkeypatch.setattr(v2_model, "collapse", lambda h, pm: h)
-    monkeypatch.setattr(v2_model, "flat_collapse", lambda h, pm: h)
+    # The decoder takes its streams flat and views them [T, 4, D].
+    monkeypatch.setattr(v2_model, "flat_collapse", lambda h, pm: h.flatten(1))
 
     out_dec = v2_model.DeepseekV41Model._forward_stage(
         model,
@@ -780,7 +794,6 @@ def test_forward_stage_pipeline_parallel_and_aux_hidden_states(
     monkeypatch.setattr(v2_model.upstream.envs, "VLLM_MOE_SKIP_PADDING", True)
     monkeypatch.setattr(v2_model.upstream, "sp_padding_mask", lambda mask, h: mask)
     monkeypatch.setattr(v2_model, "post", lambda h, *a: h)
-    monkeypatch.setattr(v2_model, "collapse", lambda h, pm: h)
     monkeypatch.setattr(v2_model, "flat_collapse", lambda h, pm: h)
 
     inter_tensors = {
@@ -1033,26 +1046,22 @@ def test_deepseek_v41_causal_lm(monkeypatch: pytest.MonkeyPatch):
         scheduler_config=SimpleNamespace(async_scheduling=True),
     )
 
-    with unittest.mock.patch(
-        "vllm_torchtpu.models.vllm.deepseek_v41.v2.async_fence.install_lookback_fence"
-    ) as mock_fence:
-        causal = v2_model.DeepseekV41ForCausalLM(vllm_config=vllm_cfg)
-        mock_fence.assert_called_once()
-        assert causal.hf_to_vllm_mapper == "mapper"
+    causal = v2_model.DeepseekV41ForCausalLM(vllm_config=vllm_cfg)
+    assert causal.hf_to_vllm_mapper == "mapper"
 
-        causal.model = SimpleNamespace(
-            engram_hash=SimpleNamespace(ensure_cache=unittest.mock.MagicMock())
-        )
-        out = causal.forward()
-        assert out == "causal_out"
-        causal.model.engram_hash.ensure_cache.assert_called_once()
+    causal.model = SimpleNamespace(
+        engram_hash=SimpleNamespace(ensure_cache=unittest.mock.MagicMock())
+    )
+    out = causal.forward()
+    assert out == "causal_out"
+    causal.model.engram_hash.ensure_cache.assert_called_once()
 
-        # causal.model.engram_hash is None -> skips ensure_cache
-        causal.model.engram_hash = None
-        out_no_hash = causal.forward()
-        assert out_no_hash == "causal_out"
+    # causal.model.engram_hash is None -> skips ensure_cache
+    causal.model.engram_hash = None
+    out_no_hash = causal.forward()
+    assert out_no_hash == "causal_out"
 
-    # async_scheduling is False -> skips install_lookback_fence
+    # async_scheduling is False
     vllm_cfg.scheduler_config.async_scheduling = False
     causal_no_async = v2_model.DeepseekV41ForCausalLM(vllm_config=vllm_cfg)
     assert causal_no_async is not None
@@ -1216,12 +1225,20 @@ def test_split_encoder_downloads_deferred_hashes_after_head_dispatch(monkeypatch
         _stage_engram_layers=stage_engram,
     )
     out = v2_model.DeepseekV41Model._forward_split_encoder(
-        model, torch.arange(4), torch.arange(4), None, None, None
+        model,
+        torch.arange(4),
+        torch.arange(4),
+        None,
+        None,
+        None,
+        after_head=lambda: order.append("after_head"),
     )
     assert out == "encoded"
+    # The decoder is planned inside the download's wait for the device.
     assert order == [
         "head",
         "dispatch",
+        "after_head",
         "download",
         (1, 14),
         "middle",
@@ -1230,6 +1247,55 @@ def test_split_encoder_downloads_deferred_hashes_after_head_dispatch(monkeypatch
         "tail",
     ]
     assert model._pending_engram_hashes is None
+
+
+@dataclass
+class _GroupMetadata:
+    input_positions: torch.Tensor
+    query_start_loc: torch.Tensor
+
+
+def _decoder_plan_inputs(indices):
+    plan = SimpleNamespace(
+        indices=indices,
+        padded_num_tokens=4,
+        query_start_loc=(0, len(indices)),
+        replay_starts=(0,),
+    )
+    group = _GroupMetadata(torch.zeros(4), torch.tensor([0, 4]))
+    metadata = {"layers.0": group, "layers.1": group}
+    first = SimpleNamespace(query_start_loc_cpu=(0, 4))
+    return plan, first, metadata
+
+
+def test_plan_decoder_builds_in_place_metadata_from_scheduling_alone():
+    plan, first, metadata = _decoder_plan_inputs((0, 1, 2, 3))
+    positions = torch.arange(4)
+    model = _model_stub(_replay_upload={})
+    got = v2_model.DeepseekV41Model._plan_decoder(
+        model, plan, first, metadata, positions
+    )
+    assert got.in_place and got.gather is None and got.placement is None
+    assert got.metadata["layers.0"] is got.metadata["layers.1"]
+    assert got.metadata["layers.0"].input_positions is positions
+    assert got.metadata["layers.0"].query_start_loc is got.bounds
+    assert got.decoder_padding.tolist() == [False] * 4
+
+
+def test_plan_decoder_leaves_gathered_metadata_for_after_the_encoder():
+    plan, first, metadata = _decoder_plan_inputs((1, 3))
+    model = _model_stub(_replay_upload={})
+    got = v2_model.DeepseekV41Model._plan_decoder(
+        model, plan, first, metadata, torch.arange(4)
+    )
+    assert not got.in_place and got.metadata is None
+    assert got.gather.tolist() == [1, 3, 3, 3]
+    assert got.placement.tolist() == [4, 0, 4, 1]
+    assert got.decoder_padding.tolist() == [False, False, True, True]
+    empty = SimpleNamespace(padded_num_tokens=0)
+    assert v2_model.DeepseekV41Model._plan_decoder(
+        model, empty, first, metadata, torch.arange(4)
+    ) == v2_model._DecoderPlan(empty)
 
 
 def test_defers_hash_download_only_before_an_engram_free_head():
@@ -1367,7 +1433,7 @@ def test_early_split_preserves_delayed_carry(monkeypatch, rows):
             if self.index in (1, 2):
                 residual = residual + ids[:, None, None] / (11 + self.index)
             pre_mix = torch.sigmoid(residual.mean(-1))
-            hidden = torch.tanh(v2_model.collapse(residual, pre_mix))
+            hidden = torch.tanh(v2_model.flat_collapse(residual, pre_mix))
             post_mix = torch.full_like(pre_mix[..., None], 0.3)
             res_mix = torch.eye(2)[None].expand(hidden.shape[0], -1, -1) * 0.7
             return hidden, residual, post_mix, res_mix, pre_mix, None

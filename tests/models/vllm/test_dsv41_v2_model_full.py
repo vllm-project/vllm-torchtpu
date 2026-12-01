@@ -9,6 +9,7 @@ Covers all lines and branch decision points in:
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import os
 import sys
@@ -70,6 +71,7 @@ class _FakeAttnMeta:
     query_start_loc: Any = None
     seq_lens: Any = None
     block_tables: Any = None
+    query_start_loc_cpu: Any = None
 
 
 def _mock_runner(
@@ -1121,6 +1123,75 @@ class TestModelForward:
         torch.testing.assert_close(kwargs["encoder_pre_mix"], pre_mix, rtol=0, atol=0)
         assert (kwargs["inputs_embeds"] is hidden) == identity_switch
 
+    @pytest.mark.parametrize("identity_switch", [False, True])
+    def test_forward_ced_leading_rows_replay_in_place(
+        self, monkeypatch, identity_switch
+    ) -> None:
+        # Steady decode: the live rows lead the token bucket and the plan pads
+        # to the bucket itself. With the switch the decoder takes the token rows
+        # as they are; either way the live rows' outputs and the decoder's query
+        # bounds and padding mask are the same.
+        monkeypatch.setenv(
+            "TPU_DEEPSEEK_V41_CED_IDENTITY_REPLAY", "1" if identity_switch else "0"
+        )
+        model = self._create_model(ced_enabled=True, sp_enabled=False)
+        hidden = torch.arange(4 * 64, dtype=torch.float32).reshape(4, 64)
+        pre_mix = -hidden
+        model.encoder_stage = MagicMock(return_value=(hidden, pre_mix))
+        plan = DecoderReplayPlan(
+            indices=(0, 1),
+            padded_num_tokens=4,
+            query_start_loc=(0, 2),
+            replay_starts=(0,),
+        )
+        model.decoder_stage = MagicMock(
+            side_effect=lambda ids, positions, inputs_embeds, encoder_pre_mix: (
+                inputs_embeds * 2 + encoder_pre_mix + positions[:, None]
+            )
+        )
+        contexts = []
+
+        @contextlib.contextmanager
+        def record_context(context):
+            contexts.append(context)
+            yield
+
+        meta_entry = _FakeAttnMeta(
+            input_positions=None,
+            query_start_loc=None,
+            seq_lens=torch.tensor([2]),
+            query_start_loc_cpu=(0, 2),
+        )
+        mock_ctx = _FakeForwardCtx(attn_metadata={"layer_0": meta_entry})
+        ids, positions = torch.tensor([1, 2, 0, 0]), torch.tensor([5, 6, 0, 0])
+        with (
+            patch(
+                "vllm_torchtpu.models.vllm.deepseek_v41.v2.model.upstream.get_forward_context",
+                return_value=mock_ctx,
+            ),
+            patch(
+                "vllm_torchtpu.models.vllm.deepseek_v41.v2.model.override_forward_context",
+                side_effect=record_context,
+            ),
+            patch(
+                "vllm_torchtpu.models.vllm.deepseek_v41.v2.model.plan_decoder_replay",
+                return_value=plan,
+            ),
+        ):
+            res = model.forward(ids, positions)
+        expected = hidden * 2 + pre_mix + positions[:, None]
+        torch.testing.assert_close(res[:2], expected[:2], rtol=0, atol=0)
+        args, kwargs = model.decoder_stage.call_args
+        assert (kwargs["inputs_embeds"] is hidden) == identity_switch
+        decoder_ctx = contexts[-1]
+        meta = decoder_ctx.attn_metadata["layer_0"]
+        torch.testing.assert_close(
+            meta.query_start_loc, torch.tensor([0, 2], dtype=torch.int32)
+        )
+        torch.testing.assert_close(
+            decoder_ctx.is_padding, torch.tensor([False, False, True, True])
+        )
+
 
 # ==============================================================================
 # 8. Tests for DeepseekV41Model._forward_stage
@@ -1191,10 +1262,6 @@ class TestModelForwardStage:
                 side_effect=lambda h, *a: h,
             ),
             patch(
-                "vllm_torchtpu.models.vllm.deepseek_v41.v2.model.collapse",
-                side_effect=lambda h, pm: h,
-            ),
-            patch(
                 "vllm_torchtpu.models.vllm.deepseek_v41.v2.model.flat_collapse",
                 side_effect=lambda h, pm: h,
             ),
@@ -1222,10 +1289,6 @@ class TestModelForwardStage:
             patch(
                 "vllm_torchtpu.models.vllm.deepseek_v41.v2.model.post",
                 side_effect=lambda h, *a: h,
-            ),
-            patch(
-                "vllm_torchtpu.models.vllm.deepseek_v41.v2.model.collapse",
-                side_effect=lambda h, pm: h,
             ),
             patch(
                 "vllm_torchtpu.models.vllm.deepseek_v41.v2.model.flat_collapse",
@@ -1273,10 +1336,6 @@ class TestModelForwardStage:
                 side_effect=lambda h, *a: h,
             ),
             patch(
-                "vllm_torchtpu.models.vllm.deepseek_v41.v2.model.collapse",
-                side_effect=lambda h, pm: h,
-            ),
-            patch(
                 "vllm_torchtpu.models.vllm.deepseek_v41.v2.model.flat_collapse",
                 side_effect=lambda h, pm: h,
             ),
@@ -1308,10 +1367,6 @@ class TestModelForwardStage:
             patch(
                 "vllm_torchtpu.models.vllm.deepseek_v41.v2.model.post",
                 side_effect=lambda h, *a: h,
-            ),
-            patch(
-                "vllm_torchtpu.models.vllm.deepseek_v41.v2.model.collapse",
-                side_effect=lambda h, pm: h,
             ),
             patch(
                 "vllm_torchtpu.models.vllm.deepseek_v41.v2.model.flat_collapse",
@@ -1368,10 +1423,6 @@ class TestModelForwardStage:
                 side_effect=lambda h, *a: h,
             ),
             patch(
-                "vllm_torchtpu.models.vllm.deepseek_v41.v2.model.collapse",
-                side_effect=lambda h, pm: h,
-            ),
-            patch(
                 "vllm_torchtpu.models.vllm.deepseek_v41.v2.model.flat_collapse",
                 side_effect=lambda h, pm: h,
             ),
@@ -1415,10 +1466,6 @@ class TestModelForwardStage:
             ),
             patch("vllm_torchtpu.models.vllm.deepseek_v41.v2.model.post") as mock_post,
             patch(
-                "vllm_torchtpu.models.vllm.deepseek_v41.v2.model.collapse",
-                side_effect=lambda h, pm: h,
-            ),
-            patch(
                 "vllm_torchtpu.models.vllm.deepseek_v41.v2.model.flat_collapse",
                 side_effect=lambda h, pm: h,
             ),
@@ -1460,10 +1507,6 @@ class TestModelForwardStage:
                 side_effect=lambda h, *a: h,
             ),
             patch(
-                "vllm_torchtpu.models.vllm.deepseek_v41.v2.model.collapse",
-                side_effect=lambda h, pm: h,
-            ),
-            patch(
                 "vllm_torchtpu.models.vllm.deepseek_v41.v2.model.flat_collapse",
                 side_effect=lambda h, pm: h,
             ),
@@ -1498,10 +1541,6 @@ class TestModelForwardStage:
             patch(
                 "vllm_torchtpu.models.vllm.deepseek_v41.v2.model.post",
                 side_effect=lambda h, *a: h,
-            ),
-            patch(
-                "vllm_torchtpu.models.vllm.deepseek_v41.v2.model.collapse",
-                side_effect=lambda h, pm: h,
             ),
             patch(
                 "vllm_torchtpu.models.vllm.deepseek_v41.v2.model.flat_collapse",
@@ -1955,9 +1994,6 @@ class TestDeepseekV41ForCausalLM:
         with (
             patch.dict(os.environ, {"TPU_DEEPSEEK_V41_ENGRAM_CPU_OFFLOAD": "1"}),
             patch(
-                "vllm_torchtpu.models.vllm.deepseek_v41.v2.async_fence.install_lookback_fence"
-            ) as mock_fence,
-            patch(
                 "vllm_torchtpu.models.vllm.deepseek_v41.v2.model.install_host_engram_inputs"
             ) as mock_host_engram,
             patch(
@@ -1972,7 +2008,6 @@ class TestDeepseekV41ForCausalLM:
             model_inst = DeepseekV41ForCausalLM.__new__(DeepseekV41ForCausalLM)
             model_inst.config = SimpleNamespace(expert_dtype="fp4")
             model_inst.__init__(vllm_config=cfg)
-            mock_fence.assert_called_once()
             mock_host_engram.assert_called_once()
             mock_make_mapper.assert_called_once_with("fp4", "weight_scale_inv")
             assert model_inst.hf_to_vllm_mapper == "mock_mapper"
@@ -1981,9 +2016,6 @@ class TestDeepseekV41ForCausalLM:
         cfg_sync = _mock_vllm_config(async_scheduling=False)
         with (
             patch.dict(os.environ, {"TPU_DEEPSEEK_V41_ENGRAM_CPU_OFFLOAD": "0"}),
-            patch(
-                "vllm_torchtpu.models.vllm.deepseek_v41.v2.async_fence.install_lookback_fence"
-            ) as mock_fence,
             patch(
                 "vllm_torchtpu.models.vllm.deepseek_v41.v2.model.install_host_engram_inputs"
             ) as mock_host_engram,
@@ -1999,7 +2031,6 @@ class TestDeepseekV41ForCausalLM:
             model_inst = DeepseekV41ForCausalLM.__new__(DeepseekV41ForCausalLM)
             model_inst.config = SimpleNamespace()
             model_inst.__init__(vllm_config=cfg_sync)
-            mock_fence.assert_not_called()
             mock_host_engram.assert_not_called()
 
     def test_forward_ensure_cache_branches(self) -> None:

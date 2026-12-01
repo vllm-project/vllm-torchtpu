@@ -11,6 +11,7 @@ from vllm.v1.outputs import (
     ModelRunnerOutput,
 )
 
+from vllm_torchtpu.compilation.direct_call import DirectCompiled
 from vllm_torchtpu.layers.core import table_lookup
 
 INVALID_TOKEN_ID = -1
@@ -330,19 +331,23 @@ def _spec_chunk_next_inputs(
     num_draft: torch.Tensor,
     rows: int,
     num_reqs: int | None,
+    pad_to: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     from vllm_torchtpu.spec_decode.utils import fit_rows
 
     src = assemble_spec_next_tokens(next_tokens, fit_rows(drafts, rows), num_reqs)
+    if src.shape[0] < pad_to:
+        src = torch.nn.functional.pad(src, (0, pad_to - src.shape[0]))
     num_rejected = compute_num_rejected(next_tokens, fit_rows(num_draft, rows))
     return src, num_rejected
 
 
-_tpu_compile = torch.compile(backend="tpu", fullgraph=True, dynamic=False)
-_subtract_num_rejected_tokens_lookup_compiled = _tpu_compile(
-    _subtract_num_rejected_tokens_lookup
+_subtract_num_rejected_tokens_lookup_compiled = DirectCompiled(
+    _subtract_num_rejected_tokens_lookup, backend="tpu"
 )
-_spec_chunk_next_inputs_compiled = _tpu_compile(_spec_chunk_next_inputs)
+_spec_chunk_next_inputs_compiled = DirectCompiled(
+    _spec_chunk_next_inputs, backend="tpu"
+)
 
 
 def subtract_num_rejected_tokens_fused(
@@ -377,19 +382,20 @@ def spec_chunk_next_inputs(
     num_draft: torch.Tensor,
     rows: int,
     num_reqs: int | None,
+    pad_to: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """One chunk's substitution source and rejected counts, as one program on TPU.
 
     Equals ``assemble_spec_next_tokens(next_tokens, fit_rows(drafts, rows),
-    num_reqs)`` and ``compute_num_rejected(next_tokens, fit_rows(num_draft,
-    rows))``.
+    num_reqs)``, zero-padded at the end to ``pad_to`` entries, and
+    ``compute_num_rejected(next_tokens, fit_rows(num_draft, rows))``.
     """
     fn = (
         _spec_chunk_next_inputs_compiled
         if next_tokens.device.type == "tpu"
         else _spec_chunk_next_inputs
     )
-    return fn(next_tokens, drafts, num_draft, rows, num_reqs)
+    return fn(next_tokens, drafts, num_draft, rows, num_reqs, pad_to)
 
 
 def extract_draft_token_ids(

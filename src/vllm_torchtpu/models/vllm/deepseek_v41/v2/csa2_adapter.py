@@ -10,7 +10,6 @@ import jax.numpy as jnp
 import torch
 
 from vllm_torchtpu import envs
-from vllm_torchtpu.kernels.attention_preprocessing import rope_gather
 from vllm_torchtpu.kernels.deepseek_v4.o_projection import wo_a_projection
 from vllm_torchtpu.kernels.deepseek_v41 import output_projection
 from vllm_torchtpu.kernels.deepseek_v41.csa2.cache import (
@@ -21,7 +20,7 @@ from vllm_torchtpu.kernels.deepseek_v41.csa2.cache import (
 from vllm_torchtpu.kernels.deepseek_v41.csa2.csa2 import csa2
 from vllm_torchtpu.kernels.deepseek_v41.csa2.pipeline import (
     csa2_gather_chunk_size,
-    csa2_pipeline,
+    csa2_pipeline_chunks,
 )
 from vllm_torchtpu.kernels.mla.paged_swa import swa_word_pages, write_swa_word_pool
 
@@ -57,9 +56,16 @@ def _publish_main_banked(
 
 
 def _publish_swa(
-    raw: jax.Array, records: jax.Array, values: jax.Array, page_size: int
+    raw: jax.Array,
+    records: jax.Array,
+    values: jax.Array,
+    page_size: int,
+    shift: int,
+    adjacent: bool,
 ) -> jax.Array:
-    return write_swa_word_pool(raw, records, values, page_size=page_size)
+    return write_swa_word_pool(
+        raw, records, values, page_size=page_size, shift=shift, adjacent=adjacent
+    )
 
 
 def _publish_swa_banked(
@@ -68,24 +74,29 @@ def _publish_swa_banked(
     records: jax.Array,
     values: jax.Array,
     page_size: int,
+    shift: int,
+    adjacent: bool,
 ) -> tuple[jax.Array, jax.Array]:
-    return write_swa_word_pool((raw, high), records, values, page_size=page_size)
+    return write_swa_word_pool(
+        (raw, high), records, values, page_size=page_size, shift=shift, adjacent=adjacent
+    )
 
 
-def _inverse_rope(cos_sin: jax.Array, positions: jax.Array) -> jax.Array:
-    # Q/K already carry RoPE; CSA2 consumes this small inverse-rotation table.
-    table = rope_gather.by_row_blocks(
-        lambda rows: cos_sin[rows],
-        positions,
-        envs.TPU_DEEPSEEK_V41_BLOCKED_ROPE_GATHER,
-    ).astype(jnp.float32)
+def _inverse_rope(rope_rows: jax.Array) -> jax.Array:
+    """CSA2's inverse-rotation table from the step's ``[T, 64]`` RoPE rows.
+
+    Q/K already carry RoPE. The rows are the ones the layer's Q-A/Q-B kernels
+    read (``DeepseekV41Attention._rope_rows``), so CSA2 needs no gather of its
+    own.
+    """
+    table = rope_rows.astype(jnp.float32)
+    tokens = table.shape[0]
     cos = jnp.concatenate(
-        (jnp.ones((positions.shape[0], 64)), jnp.repeat(table[:, :32], 2, axis=1)),
-        axis=1,
+        (jnp.ones((tokens, 64)), jnp.repeat(table[:, :32], 2, axis=1)), axis=1
     )
     sin = jnp.repeat(table[:, 32:], 2, axis=1)
     sin *= jnp.where(jnp.arange(64) % 2 == 0, 1.0, -1.0)
-    sin = jnp.concatenate((jnp.zeros((positions.shape[0], 64)), sin), axis=1)
+    sin = jnp.concatenate((jnp.zeros((tokens, 64)), sin), axis=1)
     return jnp.stack((cos, sin), axis=1)
 
 
@@ -98,7 +109,7 @@ def _attend(
     starts: jax.Array,
     positions: jax.Array,
     sink: jax.Array,
-    cos_sin: jax.Array,
+    rope_rows: jax.Array,
     metadata: jax.Array,
     bounds: jax.Array,
     counts: jax.Array,
@@ -116,7 +127,7 @@ def _attend(
         starts,
         positions,
         sink.astype(jnp.float32),
-        _inverse_rope(cos_sin, positions),
+        _inverse_rope(rope_rows),
         swa_metadata=metadata,
         swa_bounds=bounds if non_causal else None,
         main_lengths=counts,
@@ -133,7 +144,7 @@ def _attend_swa(
     starts: jax.Array,
     positions: jax.Array,
     sink: jax.Array,
-    cos_sin: jax.Array,
+    rope_rows: jax.Array,
     metadata: jax.Array,
     bounds: jax.Array,
     page_size: int,
@@ -150,7 +161,7 @@ def _attend_swa(
         starts,
         positions,
         sink.astype(jnp.float32),
-        _inverse_rope(cos_sin, positions),
+        _inverse_rope(rope_rows),
         swa_metadata=metadata,
         swa_bounds=bounds if non_causal else None,
         scale=scale,
@@ -172,7 +183,7 @@ def _gather_attend(
     starts: jax.Array,
     positions: jax.Array,
     sink: jax.Array,
-    cos_sin: jax.Array,
+    rope_rows: jax.Array,
     metadata: jax.Array,
     bounds: jax.Array,
     main_page_size: int,
@@ -182,33 +193,35 @@ def _gather_attend(
     non_causal: bool,
     bq: int,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
-    records, counts = prepare_main_records(
-        selected,
-        pages,
-        main_starts,
-        page_size=main_page_size,
-        onehot_requests=envs.TPU_ONEHOT_TABLE_LOOKUP,
-    )
-    output, words, scales = csa2_pipeline(
+    def chunk_records(start, end):
+        # Records are per row: a chunk's request boundaries are the batch's,
+        # shifted and clipped to the chunk.
+        return prepare_main_records(
+            selected[start:end],
+            pages,
+            jnp.clip(main_starts - start, 0, end - start),
+            page_size=main_page_size,
+            onehot_requests=envs.TPU_ONEHOT_TABLE_LOOKUP,
+        )
+
+    return csa2_pipeline_chunks(
         q,
         raw if high is None else (raw, high),
         scales if high_scales is None else (scales, high_scales),
-        records,
+        chunk_records,
         swa_word_pages(swa if swa_high is None else (swa, swa_high), swa_page_size),
         starts,
         positions,
         sink.astype(jnp.float32),
-        _inverse_rope(cos_sin, positions),
+        _inverse_rope(rope_rows),
         metadata,
         bounds if non_causal else None,
-        counts,
         chunk_size=csa2_gather_chunk_size(q.shape[0]),
         bq=bq,
         scale=scale,
         compress_ratio=ratio,
         deep_gather=envs.TPU_DEEPSEEK_V41_CSA2_DEEP_GATHER,
     )
-    return output, words, scales, counts
 
 
 def _fake_gather_attend(q, raw, high, scales, high_scales, *_):
@@ -254,19 +267,14 @@ def _metadata_tables(
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """``_metadata`` for G [R,W] block tables at row offset 0, in one program.
 
-    The tables stay separate inputs: stacking them would copy every full
-    table each stage. Only the page lookups depend on the table; XLA shares
-    the request, window and bound computation across the G calls.
+    Each page lookup runs once over the stacked tables: a small TensorCore
+    gather costs ~1-2 us of fixed overhead, so G per-table lookups in every
+    stage cost more than copying G small tables once.
     """
-    results = [
-        _metadata(
-            table, starts, positions, minimum, page_size, page_stride, 0, non_causal
-        )
-        for table in tables
-    ]
-    metadata = jnp.stack([result[0] for result in results])
-    records = jnp.stack([result[2] for result in results])
-    return metadata, results[0][1], records
+    return _metadata(
+        jnp.stack(tables), starts, positions, minimum, page_size, page_stride, 0,
+        non_causal,
+    )
 
 
 def _fake_metadata_tables(tables, starts, positions, minimum, page_size, *_):
@@ -301,7 +309,7 @@ def _prepare_publish_swa(
     metadata, bounds, records = _metadata(
         table, starts, positions, minimum, 64, page_stride, row_offset, False
     )
-    owner = write_swa_word_pool(raw, records, values, page_size=64)
+    owner = write_swa_word_pool(raw, records, values, page_size=64, adjacent=True)
     return owner, metadata, bounds, records
 
 
@@ -319,7 +327,9 @@ def _prepare_publish_swa_banked(
     metadata, bounds, records = _metadata(
         table, starts, positions, minimum, 64, page_stride, row_offset, False
     )
-    owner = write_swa_word_pool((raw, high), records, values, page_size=64)
+    owner = write_swa_word_pool(
+        (raw, high), records, values, page_size=64, adjacent=True
+    )
     return *owner, metadata, bounds, records
 
 
@@ -356,7 +366,10 @@ def _project_out(
     sa = sa.reshape(-1)
     if output_projection.is_supported(output, wa, sa, wb, sb):
         return output_projection.fused_output_projection(output, wa, sa, wb, sb)
-    return _quantized_matmul_jax(wo_a_projection(output, wa, sa, None), wb, sb)
+    projected = _quantized_matmul_jax(wo_a_projection(output, wa, sa, None), wb, sb)
+    # Every path returns the fused kernel's padded row count.
+    rows = output_projection.padded_rows(output.shape[0]) - output.shape[0]
+    return jnp.pad(projected, ((0, rows), (0, 0)))
 
 
 def _manual_bridge(function, mesh, tensor_args, out_specs):
@@ -424,13 +437,13 @@ def initialize_csa2_ops() -> None:
         (
             "publish_swa",
             _publish_swa,
-            (P(),) * 3 + (None,),
+            (P(),) * 3 + (None,) * 3,
             lambda r, *_: torch.empty_like(r),
         ),
         (
             "publish_swa_banked",
             _publish_swa_banked,
-            (P(),) * 4 + (None,),
+            (P(),) * 4 + (None,) * 3,
             lambda r, h, *_: (torch.empty_like(r), torch.empty_like(h)),
         ),
         (
@@ -461,7 +474,9 @@ def initialize_csa2_ops() -> None:
             "project_out",
             _project_out,
             (P(),) * 5,
-            lambda x, wa, sa, wb, sb: x.new_empty((x.shape[0], wb.shape[1])),
+            lambda x, wa, sa, wb, sb: x.new_empty(
+                (output_projection.padded_rows(x.shape[0]), wb.shape[1])
+            ),
         ),
     )
     output_counts = {
@@ -526,15 +541,28 @@ def publish_main(
 
 
 def publish_swa(
-    cache: "PagedCacheRows", records: torch.Tensor, values: torch.Tensor
+    cache: "PagedCacheRows",
+    records: torch.Tensor,
+    values: torch.Tensor,
+    shift: int = 0,
+    adjacent: bool = False,
 ) -> None:
+    """Publish ``values`` at ``records + shift`` (see `write_swa_word_pool`)."""
     if cache.raw_hi is None:
         cache.raw.copy_(
-            _ops["publish_swa"](cache.raw, records.int(), values, cache.shape[1])
+            _ops["publish_swa"](
+                cache.raw, records.int(), values, cache.shape[1], shift, adjacent
+            )
         )
     else:
         low, high = _ops["publish_swa_banked"](
-            cache.raw, cache.raw_hi, records.int(), values, cache.shape[1]
+            cache.raw,
+            cache.raw_hi,
+            records.int(),
+            values,
+            cache.shape[1],
+            shift,
+            adjacent,
         )
         cache.raw.copy_(low)
         cache.raw_hi.copy_(high)
@@ -550,7 +578,7 @@ def attention(
     starts: torch.Tensor,
     positions: torch.Tensor,
     sink: torch.Tensor,
-    cos_sin: torch.Tensor,
+    rope_rows: torch.Tensor,
     metadata: torch.Tensor,
     bounds: torch.Tensor,
     ratio: int,
@@ -570,7 +598,7 @@ def attention(
             starts.int(),
             positions.int(),
             sink,
-            cos_sin,
+            rope_rows,
             metadata.int(),
             bounds.int(),
             swa.shape[1],
@@ -610,7 +638,7 @@ def attention(
             starts.int(),
             positions.int(),
             sink,
-            cos_sin,
+            rope_rows,
             metadata.int(),
             bounds.int(),
             page_size,
@@ -634,7 +662,7 @@ def attention(
         starts.int(),
         positions.int(),
         sink,
-        cos_sin,
+        rope_rows,
         metadata.int(),
         bounds.int(),
         cache.valid_counts,
@@ -660,7 +688,8 @@ def project_out(
     sb: torch.Tensor,
 ) -> torch.Tensor:
     """``wo_b(wo_a(output))``; ``wb`` is the canonical ``[k, n]`` FP8 weight
-    with a per-channel ``[n]`` scale."""
+    with a per-channel ``[n]`` scale. Rows past ``output``'s are zero
+    padding (`output_projection.padded_rows`)."""
     return _ops["project_out"](output, wa, sa, wb, sb)
 
 

@@ -168,10 +168,12 @@ def test_compressor_inputs_problem(change):
 
 
 @pytest.mark.parametrize(
-    "tokens,requests,total", [(96, 16, 640), (192, 32, 640), (288, 48, 200)]
+    "tokens,requests,total",
+    [(72, 12, 640), (96, 16, 640), (192, 32, 640), (288, 48, 200)],
 )
 def test_compressor_state_packed_matches_native(tokens, requests, total):
-    """Interpret-mode kernel equals native addresses + scatter compaction."""
+    """Interpret-mode kernel equals native addresses + scatter compaction of
+    the rows the compressor pads to 16 (pad rows carry no record)."""
     inputs = _compressor_inputs(tokens, requests)
     layout = prep.DEFAULT_COMPRESSOR_LAYOUT
     prev, valid, wp, wo, rp, ro = prep.compressor_state_packed(
@@ -180,8 +182,10 @@ def test_compressor_state_packed_matches_native(tokens, requests, total):
     n_prev, n_valid, write, read = prep._compressor_state_addresses(*inputs, layout)
     np.testing.assert_array_equal(prev[:, 0], n_prev)
     np.testing.assert_array_equal(valid[:, 0], n_valid)
+    padded = -(-tokens // 16) * 16
     for pairs, offsets, records in ((wp, wo, write), (rp, ro, read)):
-        expected = compress_rope._compact(records, total, 1, tokens)  # CPU scatter
+        records = jnp.pad(records, (0, padded - tokens), constant_values=-1)
+        expected = compress_rope._compact(records, total, 1, padded)  # CPU scatter
         np.testing.assert_array_equal(pairs, expected[0])
         np.testing.assert_array_equal(offsets, expected[1])
 
@@ -196,7 +200,7 @@ def _reference_slots(kv_starts, positions, table, capacity, requests):
     return live, block, logical % capacity
 
 
-@pytest.mark.parametrize("tokens,requests", [(96, 16), (288, 48)])
+@pytest.mark.parametrize("tokens,requests", [(72, 12), (96, 16), (288, 48)])
 @pytest.mark.parametrize("main_columns", [8, 130])  # crosses a 128-lane chunk
 def test_compressor_addresses_match_reference(tokens, requests, main_columns):
     inputs = _compressor_inputs(tokens, requests)
@@ -269,3 +273,30 @@ def test_swa_word_pool_pack_matches_native(tokens, case):
     np.testing.assert_array_equal(fused[0].reshape(-1), np.asarray(native[0]))
     for got, want in zip(fused[1:], native[1:]):
         np.testing.assert_array_equal(got[keep], np.asarray(want)[keep])
+
+
+@pytest.mark.skipif("jax.default_backend() != 'tpu'", reason="fused TPU region")
+@pytest.mark.parametrize("tokens,requests", sorted(prep.MAIN_RECORD_BATCHES))
+def test_main_records_match_native(tokens, requests):
+    """Every admitted (tokens, requests) bucket is bitwise the native lookup."""
+    rng = np.random.default_rng(tokens * 1000 + requests)
+    page_size, columns = 128, 300
+    lengths = rng.multinomial(tokens - requests, np.ones(requests) / requests) + 1
+    starts = np.concatenate([[0], np.cumsum(lengths)]).astype(np.int32)
+    pages = rng.integers(0, 2**31 - 1, (requests, columns), dtype=np.int64).astype(
+        np.int32
+    )
+    selected = rng.integers(0, columns * page_size, (tokens, 512)).astype(np.int32)
+    selected[rng.random((tokens, 512)) < 0.2] = -1
+    inputs = tuple(jnp.asarray(a) for a in (selected, pages, starts))
+    records, counts = prep.main_records_call(inputs, page_size=page_size)(*inputs)
+    req = np.repeat(np.arange(requests), lengths)
+    valid = selected >= 0
+    logical = np.maximum(selected, 0)
+    want = np.where(
+        valid,
+        pages[req[:, None], logical // page_size] * page_size + logical % page_size,
+        -1,
+    )
+    np.testing.assert_array_equal(np.asarray(records), want)
+    np.testing.assert_array_equal(np.asarray(counts), valid.sum(axis=1))

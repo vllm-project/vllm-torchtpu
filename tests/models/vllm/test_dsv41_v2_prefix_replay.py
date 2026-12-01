@@ -16,6 +16,7 @@ import torch
 from vllm_torchtpu import envs
 from vllm_torchtpu.models.vllm.deepseek_v41.v2 import attention as v2_attn
 from vllm_torchtpu.models.vllm.deepseek_v41.v2.ced import (
+    decoder_buckets,
     plan_decoder_replay,
     prefix_replay_enabled,
 )
@@ -24,87 +25,37 @@ from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 WINDOW = 128
 
 
-@pytest.mark.parametrize("local_rows,peer_rows", [(0, 128), (128, 0), (0, 0)])
+@pytest.mark.parametrize(
+    "local_rows,peer_rows,agreed",
+    [(0, 128, None), (128, 0, None), (0, 0, None), (0, 128, 2048), (72, 0, 2048)],
+)
 def test_dp_decoder_bucket_preserves_empty_local_plan(
-    monkeypatch, local_rows, peer_rows
+    monkeypatch, local_rows, peer_rows, agreed
 ):
     from vllm_torchtpu.models.vllm.deepseek_v41.v2 import ced
 
     group = SimpleNamespace(world_size=8, cpu_group=object())
     monkeypatch.setattr(ced, "get_dp_group", lambda: group)
+    reduced = []
 
-    def reduce(count, op, group):
+    def reduce(count, op, group, async_op):
+        assert async_op
+        reduced.append(count)
         count.fill_(max(local_rows, peer_rows))
+        return SimpleNamespace(wait=lambda: None)
 
     monkeypatch.setattr(torch.distributed, "all_reduce", reduce)
     plan = ced.DecoderReplayPlan(
         tuple(range(local_rows)), (0, local_rows), (65536,), local_rows
     )
-    coordinated = ced.coordinate_decoder_replay(plan, 8192)
-    assert coordinated.padded_num_tokens == max(local_rows, peer_rows)
+    coordinated = ced.start_decoder_replay_coordination(plan, 8192, agreed)()
+    # Rows the runner agreed ahead need no collective of their own.
+    assert len(reduced) == (agreed is None)
+    assert coordinated.padded_num_tokens == (
+        max(local_rows, peer_rows) if agreed is None else agreed
+    )
     assert coordinated.indices == plan.indices
     assert coordinated.query_start_loc == plan.query_start_loc
-
-
-@pytest.mark.parametrize("local_rows", [0, 3, 4])
-def test_small_bucket_skips_the_dp_all_reduce(monkeypatch, local_rows):
-    """A bucket within the local limit takes the whole bucket on every rank."""
-    from vllm_torchtpu.models.vllm.deepseek_v41.v2 import ced
-
-    monkeypatch.setattr(
-        ced, "get_dp_group", lambda: SimpleNamespace(world_size=4, cpu_group=None)
-    )
-
-    def reduce(count, op, group):
-        raise AssertionError("no all-reduce within the local bucket limit")
-
-    monkeypatch.setattr(torch.distributed, "all_reduce", reduce)
-    plan = ced.DecoderReplayPlan(
-        tuple(range(local_rows)), tuple(range(local_rows + 1)), (0,) * local_rows,
-        4 if local_rows else 0,
-    )
-    coordinated = ced.coordinate_decoder_replay(plan, 4, local_bucket_max=8)
-    assert coordinated.padded_num_tokens == 4
-    assert coordinated.indices == plan.indices
-    assert ced.coordinate_decoder_replay(None, 4, local_bucket_max=8) is None
-
-
-def test_bucket_above_the_local_limit_still_reduces(monkeypatch):
-    from vllm_torchtpu.models.vllm.deepseek_v41.v2 import ced
-
-    monkeypatch.setattr(
-        ced, "get_dp_group", lambda: SimpleNamespace(world_size=4, cpu_group=None)
-    )
-    calls = []
-
-    def reduce(count, op, group):
-        calls.append(int(count.item()))
-        count.fill_(128)
-
-    monkeypatch.setattr(torch.distributed, "all_reduce", reduce)
-    plan = ced.DecoderReplayPlan((0,), (0, 1), (0,), 8)
-    coordinated = ced.coordinate_decoder_replay(plan, 128, local_bucket_max=8)
-    assert calls == [8] and coordinated.padded_num_tokens == 128
-
-
-@pytest.mark.parametrize(
-    "indices,padded,prefix,expected",
-    [
-        ((0, 1, 2, 3), 4, False, True),
-        ((0, 1, 2), 4, False, False),
-        ((0, 1, 2), 4, True, True),
-        ((1, 2), 4, True, False),
-        ((0, 1, 2), 8, True, False),
-    ],
-)
-def test_identity_plan(monkeypatch, indices, padded, prefix, expected):
-    from vllm_torchtpu.models.vllm.deepseek_v41.v2 import ced, model
-
-    monkeypatch.setattr(envs, "TPU_DEEPSEEK_V41_CED_PREFIX_IDENTITY", prefix)
-    plan = ced.DecoderReplayPlan(
-        indices, tuple(range(len(indices) + 1)), (0,) * len(indices), padded
-    )
-    assert model._identity_plan(plan, 4) is expected
 
 
 def _plan_metadata(bounds, lengths, prompts, hits=None):
@@ -141,6 +92,19 @@ def test_plan_resumed_hit_past_the_prompt_bounds_the_decoder():
     plan = plan_decoder_replay(metadata, WINDOW, 256, ())
     assert plan.replay_starts == (768,)
     assert plan.indices == tuple(range(232))
+
+
+@pytest.mark.parametrize("num_tokens", [16, 144, 512, 1024])
+def test_plan_picks_a_warmed_decoder_bucket(num_tokens):
+    # Warmup compiles the replay glue for decoder_buckets(num_tokens) only.
+    sizes = (16, 32, 64, 128, 144, 256, 512, 1024, 2048)
+    buckets = decoder_buckets(num_tokens, sizes)
+    assert buckets == [n for n in sizes if n <= num_tokens]
+    for kept in range(1, num_tokens + 1):
+        metadata = _plan_metadata([0, kept], [kept], [kept])
+        plan = plan_decoder_replay(metadata, kept, num_tokens, sizes)
+        assert len(plan.indices) == kept
+        assert plan.padded_num_tokens == min(n for n in buckets if n >= kept)
 
 
 def test_plan_rejects_mismatched_hits():
@@ -232,12 +196,12 @@ class _Buffer:
     def __init__(self, rows, depth):
         self.np = np.zeros((rows, depth), dtype=np.int64)
 
-    def copy_to_gpu(self):
-        return torch.from_numpy(self.np.copy())
-
 
 def test_lookback_reads_committed_tokens_on_a_replayed_admission():
     runner = _runner()
+    runner.device = torch.device("cpu")
+    runner._unfenced_h2d_sources = []
+    runner._registered_h2d_sources = set()
     runner.lookback_token_ids = _Buffer(rows=3, depth=2)
     tokens = np.arange(1000, dtype=np.int64)[None, :].repeat(3, axis=0)
     runner.input_batch = SimpleNamespace(
@@ -254,3 +218,31 @@ def test_lookback_reads_committed_tokens_on_a_replayed_admission():
     # Generated positions on later steps may hold async placeholders.
     assert ids[1].tolist() == [-1, -1]
     assert ids[2].tolist() == [511, 510]
+
+
+def test_replay_plan_tensors_upload_once_per_plan():
+    from vllm_torchtpu.models.vllm.deepseek_v41.v2 import model as v2_model
+    from vllm_torchtpu.models.vllm.deepseek_v41.v2.ced import DecoderReplayPlan
+
+    positions = torch.arange(16, dtype=torch.int64)
+    decode = DecoderReplayPlan((0, 1, 2, 3, 4, 5), (0, 6), (65536,), 16)
+    reuse: dict = {}
+    placement, gather = v2_model._replay_rows(decode, positions, reuse)
+    assert placement.tolist() == [0, 1, 2, 3, 4, 5] + [16] * 10
+    assert gather.tolist() == [0, 1, 2, 3, 4, 5] + [15] * 10
+    bounds, starts, padding = v2_model._replay_bounds(decode, positions, reuse)
+    assert bounds.dtype == torch.int32 and bounds.tolist() == [0, 6]
+    assert starts.dtype == positions.dtype and starts.tolist() == [65536]
+    assert padding.tolist() == [False] * 6 + [True] * 10
+
+    # The next step of the same batch reuses every tensor.
+    again = DecoderReplayPlan((0, 1, 2, 3, 4, 5), (0, 6), (65536,), 16)
+    assert v2_model._replay_rows(again, positions, reuse)[0] is placement
+    assert v2_model._replay_bounds(again, positions, reuse)[0] is bounds
+
+    # A changed plan uploads its own.
+    grown = DecoderReplayPlan(tuple(range(12)), (0, 6, 12), (65536, 0), 16)
+    assert v2_model._replay_rows(grown, positions, reuse)[0] is not placement
+    bounds2, starts2, padding2 = v2_model._replay_bounds(grown, positions, reuse)
+    assert bounds2.tolist() == [0, 6, 12] and starts2.tolist() == [65536, 0]
+    assert padding2.tolist() == [False] * 12 + [True] * 4

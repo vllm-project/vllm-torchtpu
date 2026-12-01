@@ -28,8 +28,10 @@ all-reduce to confirm that and to learn when every rank has staged:
 
 A generation: trigger at step T0 (every `window_steps`): snapshot the tap,
 form the window, solve (policy + rank matching + move budget + hysteresis)
--> a Plan with a 62-bit hash. Step T0 + 1: the hashes agree on every rank
-(else the generation is dropped, identically everywhere); the mover starts
+-> a Plan with a 62-bit hash. The step that reads the reduction carrying the
+hashes (dp_step.AHEAD steps after they ride the DP agreement): the hashes
+agree on every rank (else the generation is dropped, identically
+everywhere); the mover starts
 copying the moved experts' slabs into the destinations' staging slots in the
 background. When the reduced staged generation reaches the plan's on every
 rank -- the same step for all of them -- each rank writes its layers' new
@@ -206,13 +208,14 @@ class Plan:
 
 def window_rows(delta: np.ndarray, layout: LayerLayout, experts: int) -> np.ndarray:
     """Rows per logical expert from a window's per-slot counts."""
-    rows = np.zeros(experts, dtype=np.float64)
     owner = layout.expert_of_slot()
     n = min(len(owner), len(delta))
-    for s in range(n):
-        if owner[s] != FREE:
-            rows[owner[s]] += float(delta[s])
-    return rows
+    held = owner[:n] != FREE
+    # One pass in C: the trigger runs this for every layer inside the DP
+    # step agreement, where a per-slot loop stalled all EP16 ranks 9 ms.
+    # Integer counts below 2**53 sum exactly in float64 in any order.
+    weights = np.asarray(delta[:n], dtype=np.float64)[held]
+    return np.bincount(owner[:n][held], weights=weights, minlength=experts)
 
 
 def slowest_rank_load(rows: np.ndarray, layout: LayerLayout, experts: int) -> float:

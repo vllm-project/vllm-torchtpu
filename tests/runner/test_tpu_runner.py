@@ -44,6 +44,7 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.worker.gpu_model_runner import GPUModelRunner
 
+from vllm_torchtpu.distributed import dp_step
 from vllm_torchtpu.distributed.kv_transfer.tpu_connector_stats import (
     TpuKVConnectorStats,
 )
@@ -79,8 +80,12 @@ def test_idle_dp_rank_encodes_before_decoder_pairing():
     assert order == ["encoder", ("decoder", 8), ("decoder", 8), ("draft", 2)]
 
 
-@pytest.mark.parametrize("propose_tokens", [False, True])
-def test_idle_dflash_rank_pairs_context_before_optional_proposals(propose_tokens):
+@pytest.mark.parametrize(
+    "propose_tokens,context", [(False, True), (True, True), (False, False)]
+)
+def test_idle_dflash_rank_pairs_context_before_optional_proposals(
+    propose_tokens, context
+):
     order = []
     drafter = tpu_runner.DFlashProposer.__new__(tpu_runner.DFlashProposer)
     drafter.draft_model = SimpleNamespace()
@@ -93,29 +98,34 @@ def test_idle_dflash_rank_pairs_context_before_optional_proposals(propose_tokens
         speculative_config=SimpleNamespace(use_eagle=lambda: True),
         _async_drafter=drafter,
         _draft_proposals_needed=propose_tokens,
+        _draft_context_needed=context,
     )
     TPUModelRunner._run_dp_idle_pairing(runner, 2048, 2)
-    assert order == ["target", "target", "context", "context"] + (
+    assert order == ["target", "target"] + ["context", "context"] * context + (
         ["proposal", "proposal"] if propose_tokens else []
     )
 
 
 @pytest.mark.parametrize(
-    "computed,scheduled,prompts,needed",
+    "computed,scheduled,prompts,needed,context",
     [
-        ([0], [2048], [4096], False),
-        ([2048], [2048], [4096], True),
-        ([4096], [6], [4096], True),
-        ([0, 4096], [2048, 6], [4096, 4096], True),
-        ([0, 1024], [2048, 2048], [4096, 4096], False),
+        ([0], [2048], [4096], False, False),
+        ([0], [3969], [4096], False, True),
+        ([2048], [2048], [4096], True, True),
+        ([4096], [6], [4096], True, True),
+        ([0, 4096], [2048, 6], [4096, 4096], True, True),
+        ([0, 1024], [2048, 2048], [4096, 4096], False, False),
     ],
 )
-def test_dflash_proposes_only_at_prompt_boundary_or_decode(
-    computed, scheduled, prompts, needed
+@pytest.mark.parametrize("window", [128, None])
+def test_dflash_drafts_only_rows_a_later_draft_reads(
+    computed, scheduled, prompts, needed, context, window
 ):
     ids = [str(i) for i in range(len(computed))]
+    drafter = tpu_runner.DFlashProposer.__new__(tpu_runner.DFlashProposer)
+    drafter.draft_model = SimpleNamespace(context_window=window)
     runner = SimpleNamespace(
-        drafter=tpu_runner.DFlashProposer.__new__(tpu_runner.DFlashProposer),
+        drafter=drafter,
         input_batch=SimpleNamespace(
             req_id_to_index={key: i for i, key in enumerate(ids)},
             num_computed_tokens_cpu=np.array(computed),
@@ -123,10 +133,57 @@ def test_dflash_proposes_only_at_prompt_boundary_or_decode(
         ),
         vllm_config=SimpleNamespace(kv_transfer_config=None),
     )
+    runner._reaches_prompt_tail = TPUModelRunner._reaches_prompt_tail.__get__(runner)
     output = SimpleNamespace(
         num_scheduled_tokens=dict(zip(ids, scheduled, strict=True))
     )
     assert TPUModelRunner._needs_draft_proposals(runner, output) is needed
+    assert TPUModelRunner._needs_draft_context(runner, output) is (
+        context or window is None
+    )
+
+
+@pytest.mark.parametrize(
+    "computed,scheduled,tokens,samples",
+    [
+        ([0], [2048], [4096], False),
+        ([2048], [2048], [4096], True),
+        ([4096], [1], [4097], True),
+        ([0, 0], [2048, 1024], [4096, 1024], True),
+    ],
+)
+def test_chunk_samples_follows_the_discard_rule(computed, scheduled, tokens, samples):
+    ids = [str(i) for i in range(len(computed))]
+    runner = SimpleNamespace(
+        input_batch=SimpleNamespace(req_ids=ids),
+        requests={
+            key: SimpleNamespace(num_computed_tokens=c, num_tokens=t)
+            for key, c, t in zip(ids, computed, tokens, strict=True)
+        },
+    )
+    output = SimpleNamespace(
+        num_scheduled_tokens=dict(zip(ids, scheduled, strict=True))
+    )
+    assert TPUModelRunner._chunk_samples(runner, output, 0, len(ids)) is samples
+    assert not TPUModelRunner._chunk_samples(runner, output, 0, 0)
+
+
+def _lockstep_runner(**kwargs):
+    runner = SimpleNamespace(
+        **{
+            "_dp_lockstep_enabled": lambda: True,
+            "num_tokens_paddings": [72, 2048],
+            "_expert_relayout": None,
+            "_dp_step_index": 0,
+            "_dp_step_open": False,
+            "max_num_reqs": 12,
+            "_warmup_dp_reqs_floor": 0,
+            **kwargs,
+        }
+    )
+    agreement = dp_step.StepAgreement("cpu-group")
+    runner._dp_step_agreement = lambda: agreement
+    return runner
 
 
 @pytest.mark.parametrize(
@@ -155,62 +212,82 @@ def test_pd_producer_only_builds_draft_context(producer, consumer, needed):
 
 @pytest.mark.parametrize("peer_needs_draft", [False, True])
 def test_dp_draft_decision_includes_ready_peers_and_idle_ranks(peer_needs_draft):
-    runner = SimpleNamespace(
-        _dp_lockstep_enabled=lambda: True,
-        num_tokens_paddings=[128, 2048],
-        _expert_relayout=None,
-        _dp_step_index=0,
-    )
+    runner = _lockstep_runner()
 
     def reduce(tensor, **kwargs):
-        assert tensor.tolist() == [0] * 10
+        assert tensor.tolist() == [0] * 8
         tensor.copy_(
-            torch.tensor([2048, 2, 1, 0, int(peer_needs_draft), 0, 0, 0, 0, 0])
+            torch.tensor([2048, 2, 1, 0] + [int(peer_needs_draft)] * 2 + [0, 0])
         )
+        return SimpleNamespace(wait=lambda: None)
 
-    with (
-        patch("vllm.distributed.parallel_state.get_dp_group") as group,
-        patch.object(torch.distributed, "all_reduce", side_effect=reduce) as collective,
-    ):
-        group.return_value.cpu_group = "cpu-group"
+    with patch.object(
+        torch.distributed, "all_reduce", side_effect=reduce
+    ) as collective:
         result = TPUModelRunner._dp_coordinated_step(
-            runner, 0, 0, needs_draft_proposals=False
+            runner, 0, 0, needs_draft_proposals=False, needs_draft_context=False
         )
     assert result == (2048, 2)
     assert runner._draft_proposals_needed is peer_needs_draft
+    assert runner._draft_context_needed is peer_needs_draft
     collective.assert_called_once()
 
 
-def test_dp_step_carries_the_relayout_fields_and_calls_the_controller():
+def test_dp_step_agrees_two_steps_on_after_its_launches():
+    """A decoding rank publishes its bound and the re-layout fields after a
+    step's launches; two steps on, that step launches at the bound with no
+    collective of its own."""
     seen = []
+
+    published = iter([(0x5A5A, -0x5A5A, -3), (0x7B7B, -0x7B7B, -4)])
 
     class Controller:
         def fields(self):
-            return (0x5A5A, -0x5A5A, -3)
+            return next(published)
 
         def on_step(self, step, reduced, phase):
             seen.append((step, reduced, phase))
 
-    runner = SimpleNamespace(
-        _dp_lockstep_enabled=lambda: True,
-        num_tokens_paddings=[128, 2048],
+    runner = _lockstep_runner(
         _expert_relayout=Controller(),
         _dp_step_index=41,
-        max_num_reqs=1,
+        max_num_tokens=2048,
+        most_model_len=None,
+        num_reqs_max_model_len=12,
     )
+    runner._count_input_chunks = TPUModelRunner._count_input_chunks.__get__(runner)
+    # The scheduler bounds twelve decoding requests, 1 + 5 tokens each.
+    output = SimpleNamespace(**{dp_step.NEXT_STEP_TOKENS: [6] * 12})
+    runner._dp_next_bound = TPUModelRunner._dp_bound_next_step(runner, output)
+    operands = []
 
     def reduce(tensor, **kwargs):
-        assert tensor.tolist()[5:] == [0x5A5A, -0x5A5A, -3, 0, 0]
-        tensor.copy_(torch.tensor([128, 1, 1, 0, 1, 0x5A5A, -0x5A5A, -2, -128, -1]))
+        # Asynchronous: the step goes on without waiting.
+        assert kwargs["async_op"]
+        operands.append(tensor.tolist())
+        return SimpleNamespace(wait=lambda: None)
 
+    bound = [0, 72, 1, 12, 0, 1, 1, -72, -12]
     with (
-        patch("vllm.distributed.parallel_state.get_dp_group") as group,
         patch.object(torch.distributed, "all_reduce", side_effect=reduce),
+        patch.object(tpu_runner.gc_policy, "on_coordinated_step") as collect,
     ):
-        group.return_value.cpu_group = "cpu-group"
-        TPUModelRunner._dp_coordinated_step(runner, 0, 0)
-    assert runner._dp_step_index == 42
-    assert seen == [(42, (0x5A5A, -0x5A5A, -2), "decode")]
+        # Two steps close; the older reduction agrees the next step.
+        for _ in range(2):
+            runner._dp_step_open = True
+            TPUModelRunner._dp_end_step(runner)
+        assert operands == [
+            bound + [0x5A5A, -0x5A5A, -3],
+            bound + [0x7B7B, -0x7B7B, -4],
+        ]
+        bucket, chunks = TPUModelRunner._dp_coordinated_step(
+            runner, 66, 1, local_num_reqs=11
+        )
+    assert collect.call_count == 2
+    assert len(operands) == 2
+    assert (bucket, chunks, runner._dp_step_max_reqs) == (72, 1, 12)
+    assert runner._dp_step_agreed_ahead
+    assert seen == [(42, (0x5A5A, -0x5A5A, -3), "decode")]
 
 
 def test_non_lockstep_partial_prefill_skips_proposals():
@@ -2586,6 +2663,7 @@ class TestInputStagingFence:
             # a0567106's _dummy_run also asks whether DP lockstep is on.
             _dp_lockstep_enabled=lambda: False,
             _vocab_parallel_rows=lambda: None,
+            _publish_dp_agreed_rows=lambda n: None,
             forward_model=forward_model,
             compute_selected_logits=lambda out, idx, padded_rows=None: out,
         )
@@ -3067,6 +3145,8 @@ def test_prepare_inputs_single_req_fast_path_matches_general_path(
             speculative_config=None,
             _pre_async_results=None,
             _decode_device_cache_key=None,
+            _unfenced_h2d_sources=[],
+            _registered_h2d_sources=set(),
             _request_distribution_cpu=torch.zeros(3, dtype=torch.int32),
             _has_mamba_state=False,
             mamba_slot_read_offsets=None,
@@ -3503,8 +3583,64 @@ def test_runner_sampling_paths_draw_float32_uniform_noise(monkeypatch):
         for name in ("maybe_wait_for_kv_save", "get_finished_kv_transfers"):
             setattr(runner, name, getattr(TPUModelRunner, name).__get__(runner))
 
-        TPUModelRunner.sample_tokens(runner, None)
+        TPUModelRunner._sample_tokens(runner, None)
 
     assert seen_u_dtypes == [torch.float32, torch.float32]
     # The verify chunk's bonus sampler and both steps pass the chunk's flags.
     assert seen_mask_flags == [(False, False)] * 3
+
+
+def test_padded_sampling_params_reuse_the_last_upload():
+    temps = torch.tensor([0.7, 1.0, 0.0])
+    runner = SimpleNamespace(
+        vocab_size=100,
+        input_batch=SimpleNamespace(
+            temperature_cpu_tensor=temps,
+            top_k_cpu_tensor=torch.tensor([5, 100, 0], dtype=torch.int32),
+            top_p_cpu_tensor=torch.tensor([0.9, 1.0, 1.0]),
+        ),
+        _padded_sampling_params={},
+    )
+    logits = torch.zeros(4, 8)
+    build = TPUModelRunner._build_padded_sampling_params
+
+    first = build(runner, 0, 3, logits)
+    assert first.temperatures.view(-1).tolist() == pytest.approx([0.7, 1.0, 0.0, 1.0])
+    assert first.top_k.view(-1).tolist() == [5, 0, 0, 0]
+    assert build(runner, 0, 3, logits) is first
+
+    temps[0] = 0.5
+    changed = build(runner, 0, 3, logits)
+    assert changed.temperatures is not first.temperatures
+    assert changed.temperatures.view(-1).tolist() == pytest.approx([0.5, 1.0, 0.0, 1.0])
+
+    # Fewer active rows under the same padding: a miss, re-padded.
+    fewer = build(runner, 0, 2, logits)
+    assert fewer.temperatures is not changed.temperatures
+    assert fewer.temperatures.view(-1).tolist() == pytest.approx([0.5, 1.0, 1.0, 1.0])
+    assert fewer.top_k.view(-1).tolist() == [5, 0, 0, 0]
+
+
+def test_upload_unchanged_reuses_the_device_copy_until_values_change():
+    from vllm_torchtpu.runner.tpu_runner import _upload_unchanged
+
+    runner = SimpleNamespace(
+        device=torch.device("cpu"),
+        _unfenced_h2d_sources=[],
+        _registered_h2d_sources=set(),
+    )
+    values = np.array([0, 6, 12], dtype=np.int32)
+    first = _upload_unchanged(runner, "qsl", values)
+    # The host buffer is rewritten in place each step; the cache owns a copy.
+    values[:] = [0, 6, 12]
+    assert _upload_unchanged(runner, "qsl", values) is first
+    values[2] = 13
+    changed = _upload_unchanged(runner, "qsl", values)
+    assert changed is not first
+    assert first.tolist() == [0, 6, 12] and changed.tolist() == [0, 6, 13]
+    # Same values under another dtype or slot are uploaded on their own.
+    as_int64 = _upload_unchanged(runner, "qsl", values.astype(np.int64))
+    assert as_int64 is not changed and as_int64.dtype == torch.int64
+    assert _upload_unchanged(runner, "other", values) is not changed
+    # Every upload's private host copy stays alive until the staging fence.
+    assert len(runner._unfenced_h2d_sources) == 4
