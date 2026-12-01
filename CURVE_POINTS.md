@@ -6,6 +6,16 @@ point ran, which form key re-runs it here, and whether that form's code is byte-
 
 ## What the branch is
 
+- **Re-base on Jiaxin's `caojx/qwen38-flash-1130` at `aa13fba072` (push 6; merge commits PD `e9bcf04da1`, 1P1D `91fbfe6133`):** a merge with his
+  tip as first parent and our previous head as second parent (nothing rebased, so every proven commit stays an ancestor). Tree rule
+  (`m1130_pipe_v3.py`): his tree everywhere, except that these stay exactly ours: `src/vllm_torchtpu/_forms` (all forms; every form tree id
+  is unchanged by the merge), the gate `src/vllm_torchtpu/__init__.py`, `src/sitecustomize.py`, `examples/disagg/toy_proxy_server.py` and
+  `_q38_proxy_forms`, this file, `tests_oxpd`, `q38_*` and `tests/q38_*`. His main package differs from his tip only in the two H8
+  collectives files of P-AR384 (`models/qwen4_exp/exp/kernels/collectives/tp8_ar_decode_fn.py`, merged hunk by hunk, and
+  `tp8_hier_all_reduce.py`), default off as before. Our 15 added test files are kept; 4 `tests/q38_*` files take his module moves in
+  their imports; the two form-run tests `tests/core/test_q38_pe3f_b1.py` and `test_q38_pe3t_b1.py` stay byte for byte ours (they run
+  under `Q38_FORM=b1`, whose package keeps the old `models/vllm/qwen4_exp` layout). The bullets below describe our line before this
+  merge; the merge changes none of their form code. Proof: J9b under "Proofs of record".
 - **Base: Jiaxin's `caojx/qwen38-flash-1125-2` at `54e26bac92`** (parent 1 of every merge). His curveox-cloud and pd-ratio-proposal
   points ran tarballs named `vllm-torchtpu-1125-2` / `vllm-torchtpu-efd-54e26bac92` (CURVE-AUDIT-1 1.1; the exact commit is inferred
   from the names). His `_forms/oxpd` is unchanged here (tree `1e7bd4c339`), so his `Q38_OXPD_FORM=1` points run his code as on his
@@ -323,6 +333,29 @@ PACK disclosure (post-data, 2026-12-01) for the posted FP4 B6 1P1D point j-2cac7
     CDEFER level); rows ROUNDTRIP, HIT, PD, REFUSE, UNSET, DRAFT, AGE, 9 mutants and 10 regression suites (head vs base) are the
     record kit's. Pass line `L3B SUMMARY PASS rows=12/12 base=13/13 mutants=9/9 regfail=0`, after the detail line
     `L3B DETAIL R0=ok head=06ed0a3854 base=28585a1873 ROWS=12/12 BASE=13/13 MUT=9/9 REG pass ... fail 0 of 10 ...`.
+- Re-base merge (push 6): one CPU proof job on the merged PD tree `e9bcf04da1` (SRC `1dd527df6f`; the 1P1D merge differs only in
+  this file): `q38-cpu-cb15-j9b-m6` = `j-6dbcc578-a4fb-46d1-bd04` (J9b). Its tree is the one J9 staged (the VM rebuilt the PD merge commit from our pushed
+  PD head and matched its id). The 1P1D merge was rebuilt on the X16F head `9661ad4640` after the proof; its tree differs from the
+  proven PD tree only in CURVE_POINTS.md. The first run, J9 `j-ee7cd47b-27bc-4bae-ab84`, passed legs (c1), (c2), (b1), (b2) and failed only in leg (a)'s
+  PAIRKV rows: Jiaxin's `tests/` scaffolding moved to his new layout (his `tests/conftest.py` fixture reads an `ep_mesh` attribute the form
+  packages do not have; his helper modules import his new module paths), so our form-run rows could not load. J9b runs those rows with our
+  previous head's six scaffolding files overlaid in the proof's scratch copy only (`tests/conftest.py`, `test_tpu_connector.py`,
+  `test_qwen4_exp_mtp.py`, `test_qwen4_exp_pool.py`, `test_qwen4_exp_offload.py`, `test_qwen4_exp_parallel.py`; the scaffolding the record
+  run used), and the same rows without the overlay must fail, which they do. On this branch, tests_oxpd's PD prefix-cache tests do not run
+  under Q38_FORM, because Jiaxin's tests/ helpers moved to the new layout. Five legs, each a record kit re-pinned onto this tree, run one at
+  a time:
+  - (a) the M1124 kit of PS-A v2 (record `j-6295aec5`) against base `aa13fba072`: 38 F rows (incl. `hixs`, `b3fe`, `q38fxe`), gate tests
+    58, living-form pins, form-byte mutants, the parse mutant CPM, the PAIRKV rows 12/12 (overlay) with the no-overlay control failing. Pass line
+    `M1124_SUMMARY PASS head e9bcf04da1 src 1dd527df6f base aa13fba072 points 23`.
+  - (c1) J7 CDEFER: `CB12J7 SUMMARY PASS rows=10/10 mutants=6/6 head 03cec0f1e1 src 1dd527df6f`.
+  - (c2) J8 L3-b, head vs base (base SRC `e8e1cf6a28`): `L3B SUMMARY PASS rows=12/12 base=13/13 mutants=9/9 regfail=0`.
+  - (b1) P3a-v2 (his main-package tests, merged vs his tip):
+    `CBP3A1130V2_SUMMARY PASS cmp=PASS precoll=1 mutA=1/1 mutC=1/1 parsemut=1/1 head e9bcf04da1 base aa13fba072 src 1dd527df6f`.
+  - (b2) P3b-v2a (oxpd form tests and a per-form register smoke, merged vs our previous head; `test_wholestep.py` is not in it, a
+    disclosed gap as in the first re-base proof):
+    `CBP3B1130V2A_SUMMARY PASS cmp=PASS mutB=1/1 fsmoke=PASS 24/24 head e9bcf04da1 pushed 981a94f222 base aa13fba072 src 1dd527df6f`.
+  Served evidence on the same base bytes: V-A `q38-m1130va-c212-h0-gsc` = `j-c76f1bd4-c6d7-4e41-9f91`, PASS of record on the first
+  re-base tree `3829be53cb`; this tree equals it outside the paths our pushes changed since `281d1c4ee2`.
 - P1b (M5): the M1124 kit v5p on `937074d386`: 24 F rows (the 12 form-keyed posted points incl. `j-2cac7223` on `q38fx`, and the
   in-flight legs above), gate tests (42), living-form pins and 5 planted form-byte mutants. CPU job `q38-cpu-cb3-m1124v5p-dev1`
   = `j-53ebc480-5216-4e21-a10e`; its pass line is `M1124_SUMMARY PASS head 937074d386 src dd0b78ba58 base 54e26bac92 points 23`.
