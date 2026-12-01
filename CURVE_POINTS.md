@@ -56,6 +56,12 @@ point ran, which form key re-runs it here, and whether that form's code is byte-
   - Frozen form `hixs` (form tree `aab7812c37`, package tree `db25de637b`) = `hixf` with the 7 files of the Exos pre-patch
     applied in the form copy: the package the hix c28s4 point served on Exos under `Q38_FORM=hix` from the pre-patched tree.
     That point re-runs with `Q38_FORM=hixs` on both legs.
+- **CDEFER on top of the landing chain (push 4; PD `03cec0f1e1`, 1P1D `5d3bb1987b`):** `VLLM_TPU_PD_CONSUMER_DEFER` (default
+  off) in the living `b3` only (`runner/tpu_runner.py`, `envs.py`, `compilation/tpu_compiler.py`; DSTEP's `d2e4a0ee78` re-parented
+  onto the push-3 docs commit, no merge). On a pure KV consumer whose Raiden PD connector has no save path, `sample_tokens` waits for
+  the previous step's sampled tokens after the draft launch instead of before it. A producer, `kv_both` or a connector with a save
+  path keeps the early wait. The key changes host order only and is in the compile-cache ignore list, so setting it changes no
+  compile key; unset, the gate is the stock one. Posted points run frozen forms, so no posted point's code changes.
 - Fact worth knowing: Jiaxin's `_forms/oxpd/vllm_torchtpu` (tree `e065b7fd65`) is byte-identical to our `q38f` package at `7af8e6ca0b`
   (shagarw's q38f-1124-opt). His PD-proposal decode form is the q38f code we serve, without our FP4MK / PAIRKV additions.
 
@@ -291,6 +297,14 @@ five Exos points (1.46-2.03) are taken to be the w3 rows (inferred), also former
     `_forms/hix` of the pre-patched tree into the proof tree as `_forms/hixs` after checking it against git `aab7812c37` by
     blob id; the job then checked the form identity, 7 / 7 imports and the gate test. Pass line
     `CB10J6 SUMMARY PASS r0=ok formid=ok import=7/7 gate=ok`.
+- CDEFER level (push 4): one CPU proof row on that level's tree (PD `03cec0f1e1` / 1P1D `5d3bb1987b`, SRC `28585a1873`; the two
+  differ only in this file).
+  - J7 CDEFER: `q38-cpu-cb12-j7-cdefer` = `j-d8be2366-8ed8-4e5b-a4f3`, the CDEFER kit (record `j-fc06f622`, on `d2e4a0ee78`)
+    re-pinned onto this level: the candidate and reader files are read from the staged tree (git blob ids checked), both commit
+    pairs are checked, and the draft-window scan also covers the FDAS files `mtp_fused_loop.py` and `mtp.py` (one more mutant).
+    Its static scan (by attribute name) found no read of the state the deferred wait writes, in the window, in `eagle3.py` or in
+    the FDAS files. Pass line
+    `CB12J7 SUMMARY PASS rows=10/10 mutants=6/6 head 03cec0f1e1 src 28585a1873`.
 - P1b (M5): the M1124 kit v5p on `937074d386`: 24 F rows (the 12 form-keyed posted points incl. `j-2cac7223` on `q38fx`, and the
   in-flight legs above), gate tests (42), living-form pins and 5 planted form-byte mutants. CPU job `q38-cpu-cb3-m1124v5p-dev1`
   = `j-53ebc480-5216-4e21-a10e`; its pass line is `M1124_SUMMARY PASS head 937074d386 src dd0b78ba58 base 54e26bac92 points 23`.
