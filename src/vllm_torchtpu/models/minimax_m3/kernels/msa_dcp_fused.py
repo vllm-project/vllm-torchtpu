@@ -25,6 +25,8 @@ bound: a fixed launch and pipeline cost on a few vregs or a few KB.
 `fused_attend_and_merge` runs the same chain in one call per rank, inside a
 ``shard_map`` over the DCP pair:
 
+0. a copy of the page table into SMEM, waited before step 3 (as a scalar
+   prefetch it would run in front of the call, not under steps 1 and 2);
 1. barrier with the partner, then remote DMAs of this rank's query heads
    and packed candidates into the partner's VMEM (and local copies of its
    own), so both ranks hold the group's ``[2 * Hl, T, D]`` heads and
@@ -143,7 +145,7 @@ def _kernel(*refs, fp4: bool, **kwargs):
     buffers) absent for 8/16-bit caches."""
     if fp4:
         return _body(*refs, **kwargs)
-    prefetch, inputs, out, scratch = refs[:4], refs[4:10], refs[10], refs[11:]
+    prefetch, inputs, out, scratch = refs[:3], refs[3:10], refs[10], refs[11:]
     return _body(
         *prefetch,
         *inputs,
@@ -161,7 +163,6 @@ def _kernel(*refs, fp4: bool, **kwargs):
 def _body(
     # scalar prefetch
     rank_ref,  # [1] this rank
-    page_table_ref,  # page key -> physical page
     head_ref,  # [2] zeros: cache-row KV head 0, query-head block 0
     tile_offset_ref,  # [1] zero (read by no index map here)
     # in
@@ -170,6 +171,7 @@ def _body(
     local_page_ref,  # [T, 1] page key of each token's own block on this rank, -1 none
     local_limit_ref,  # [T, 1] visible slots of that page
     base_ref,  # [T, 1] seq_id * pages_per_seq, -1 for padding tokens
+    table_hbm_ref,  # page key -> physical page, HBM
     kv_hbm_ref,  # the KV cache, HBM
     scale_hbm_ref,  # 4-bit: its scale pages, HBM (else None)
     hadamard_ref,  # 4-bit: [D, D] bf16 (else None)
@@ -196,7 +198,8 @@ def _body(
     scale_sem_ref,
     send_sem,  # DMA [4]
     recv_sem,  # DMA [4]
-    local_sem,  # DMA [1]
+    local_sem,  # DMA [2]: the work list to SMEM, the table
+    page_table_ref,  # SMEM, the table
     *,
     axis: str,
     sm_scale: float,
@@ -211,6 +214,10 @@ def _body(
     union_len = max_groups * pages_per_step
     me = rank_ref[0]
     other = 1 - me
+
+    # 0. The table, needed from step 3 on, copies under steps 1 and 2.
+    table_copy = pltpu.make_async_copy(table_hbm_ref, page_table_ref, local_sem.at[1])
+    table_copy.start()
 
     # 1. Both ranks are in the call (their scratch is live); exchange the
     # query heads and the candidates.
@@ -272,6 +279,7 @@ def _body(
     to_smem = pltpu.make_async_copy(work_v, work_s, local_sem.at[0])
     to_smem.start()
     to_smem.wait()
+    table_copy.wait()
 
     # 3. The served attention body over all the step's tiles in one grid step.
     work = work_s.at[0]
@@ -440,10 +448,11 @@ def fused_attend_and_merge(
         if fp4
         else []
     )
+    table = page_table_lib.prefetch(block_tables, kv_cache.shape[0])
     grid_spec = pltpu.PrefetchScalarGridSpec(
-        num_scalar_prefetch=4,
+        num_scalar_prefetch=3,
         grid=(1,),
-        in_specs=[vmem] * 5 + ([hbm, hbm, vmem] if fp4 else [hbm]),
+        in_specs=[vmem] * 5 + [hbm] + ([hbm, hbm, vmem] if fp4 else [hbm]),
         out_specs=vmem,
         scratch_shapes=[
             pltpu.VMEM((group_heads, num_tokens, head_dim), q.dtype),
@@ -472,7 +481,8 @@ def fused_attend_and_merge(
             *fp4_scratch,
             pltpu.SemaphoreType.DMA((4,)),
             pltpu.SemaphoreType.DMA((4,)),
-            pltpu.SemaphoreType.DMA((1,)),
+            pltpu.SemaphoreType.DMA((2,)),
+            pltpu.SMEM(table.shape, table.dtype),
         ],
     )
     return tight_vmem.pallas_call(
@@ -496,7 +506,6 @@ def fused_attend_and_merge(
         name="minimax_m3_msa_dcp_fused_decode",
     )(
         rank,
-        page_table_lib.prefetch(block_tables, kv_cache.shape[0]),
         jnp.zeros((2,), jnp.int32),
         jnp.zeros((1,), jnp.int32),
         q,
@@ -504,6 +513,7 @@ def fused_attend_and_merge(
         local_page[:, None],
         local_limit[:, None],
         base[:, None],
+        table,
         kv_cache,
         *((scale_cache, hadamard.astype(q.dtype)) if fp4 else ()),
     )
