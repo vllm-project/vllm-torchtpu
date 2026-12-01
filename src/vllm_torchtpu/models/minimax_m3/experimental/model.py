@@ -47,6 +47,7 @@ from vllm_torchtpu.layers.adapter import token_padding
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.minimax_m3.experimental import (
     envs,
+    hf_config,
     moe_permutation,
     norm_hoist,
     quant,
@@ -84,7 +85,7 @@ class MiniMaxM3DecoderLayer(nn.Module):
             layer_id=layer_id,
         )
         # Dense layers name their FFN `mlp`, MoE layers `block_sparse_moe`.
-        self.is_moe_layer = bool(config.moe_layer_freq[layer_id])
+        self.is_moe_layer = bool(hf_config.moe_layer_freq(config)[layer_id])
         if self.is_moe_layer:
             self.block_sparse_moe = MiniMaxM3MoE(
                 config, quant_config, prefix=f"{prefix}.block_sparse_moe"

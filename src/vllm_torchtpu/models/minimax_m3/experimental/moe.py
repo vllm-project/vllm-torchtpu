@@ -25,7 +25,7 @@ from vllm.model_executor.layers.linear import (
 )
 from vllm.model_executor.layers.quantization import QuantizationConfig
 
-from vllm_torchtpu.models.minimax_m3.experimental import envs, moe_permute
+from vllm_torchtpu.models.minimax_m3.experimental import envs, hf_config, moe_permute
 from vllm_torchtpu.models.minimax_m3.experimental.kernels.megablox import tc_combine
 
 # The checkpoint config may omit swiglu_beta; SwiGLU-OAI's up-bias is 1.
@@ -51,7 +51,7 @@ def _dequant(x: Rows) -> torch.Tensor:
 
 def swiglu_params(config: PreTrainedConfig) -> tuple[float, float, float]:
     """``(limit, alpha, beta)`` of the SwiGLU-OAI activation."""
-    if config.hidden_act != "swigluoai":
+    if hf_config.hidden_act(config) != "swigluoai":
         raise ValueError(f"Unsupported activation {config.hidden_act!r}")
     return (
         config.swiglu_limit,
