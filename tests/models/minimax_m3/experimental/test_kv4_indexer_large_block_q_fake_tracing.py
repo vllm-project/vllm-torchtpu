@@ -74,7 +74,7 @@ def test_served_prefill_traces(dcp, g, num_tokens, monkeypatch):
 def test_dcp_op_fake_symbolic(monkeypatch):
     """The knob is read when JAX traces; the torch op's fake is unchanged."""
     pytest.importorskip("torch_tpu")
-    from tests.models.minimax_m3 import test_kv4_shared_scales_fake_tracing as f
+    from tests.models.minimax_m3.experimental import test_kv4_shared_scales_fake_tracing as f
 
     monkeypatch.setenv(ENV, "1024")
     for name in sorted(f.SHAPES):

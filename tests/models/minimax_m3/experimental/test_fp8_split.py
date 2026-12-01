@@ -10,8 +10,8 @@ import numpy as np
 import pytest
 
 _PATH = (
-    pathlib.Path(__file__).parents[3]
-    / "src/vllm_torchtpu/models/minimax_m3/fp8_split.py"
+    pathlib.Path(__file__).parents[4]
+    / "src/vllm_torchtpu/models/minimax_m3/experimental/fp8_split.py"
 )
 _spec = importlib.util.spec_from_file_location("fp8_split", _PATH)
 fp8_split = importlib.util.module_from_spec(_spec)

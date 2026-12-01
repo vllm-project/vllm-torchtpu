@@ -29,9 +29,9 @@ import torch
 
 pytest.importorskip("torch_tpu")
 
-from tests.models.minimax_m3 import test_sp_mode as base  # noqa: E402
-from vllm_torchtpu import envs  # noqa: E402
-from vllm_torchtpu.distributed import pallas_all_reduce  # noqa: E402
+from tests.models.minimax_m3.experimental import test_sp_mode as base  # noqa: E402
+from vllm_torchtpu.models.minimax_m3.experimental import envs  # noqa: E402
+from vllm_torchtpu.models.minimax_m3.experimental.collectives import pallas_all_reduce  # noqa: E402, E501
 from vllm_torchtpu.layers.adapter import token_padding  # noqa: E402
 from vllm_torchtpu.models.minimax_m3.experimental import (
     attention as attn_mod,  # noqa: E402

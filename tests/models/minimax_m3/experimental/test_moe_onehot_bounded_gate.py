@@ -18,7 +18,7 @@ import pytest
 
 pytest.importorskip("jax")
 
-from vllm_torchtpu import envs  # noqa: E402
+from vllm_torchtpu.models.minimax_m3.experimental import envs  # noqa: E402
 from vllm_torchtpu.models.minimax_m3.experimental.kernels.megablox import (
     moe_onehot_bounded as mob,  # noqa: E402,
 )

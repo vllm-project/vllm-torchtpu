@@ -37,7 +37,7 @@ _SCRIPT = textwrap.dedent(
     sys.path[:0] = [os.getcwd(), os.path.join(os.getcwd(), "src")]
     import functools, numpy as np, jax, jax.numpy as jnp
     from jax.sharding import Mesh, PartitionSpec as P
-    from tests.models.minimax_m3 import test_msa_index_reuse as t
+    from tests.models.minimax_m3.experimental import test_msa_index_reuse as t
     from vllm_torchtpu.models.minimax_m3.experimental.kernels import msa_dcp, msa_dcp_heads as H, msa_fp4
 
     R = 2

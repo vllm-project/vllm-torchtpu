@@ -23,7 +23,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from test_msa_prefill_k1 import INTERPRET, D, make  # noqa: E402
+from tests.models.minimax_m3.experimental.test_msa_prefill_k1 import INTERPRET, D, make  # noqa: E402
 
 from vllm_torchtpu.models.minimax_m3.experimental.kernels import (
     msa_attention,
