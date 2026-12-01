@@ -1512,6 +1512,32 @@ class TestReorderBatchForRpa:
             scheduled_spec_decode_tokens={r: object() for r in spec_reqs},
         )
 
+    @pytest.mark.parametrize(
+        ("computed", "widths", "expected", "swaps"),
+        [
+            ([96, 96, 950], [6, 6, 6], ["c", "b", "a"], 1),
+            ([400, 96, 400], [6, 6, 6], ["a", "c", "b"], 1),
+            ([96, 98, 99], [6, 6, 6], ["a", "b", "c"], 0),
+            ([96, 96, 950], [6, 5, 6], ["a", "b", "c"], 0),
+        ],
+    )
+    def test_indexer_verify_schedule(self, computed, widths, expected, swaps):
+        runner = self._make_runner()
+        runner._indexer_schedule = tpu_runner.dsv41_indexer_schedule.long_first_swaps
+        ids = ["a", "b", "c"]
+        self._batch(runner, ids, computed=computed)
+        sched = self._sched(dict(zip(ids, widths, strict=True)), spec_reqs=ids)
+
+        with patch.object(GPUModelRunner, "_may_reorder_batch") as upstream:
+            for _ in range(2):
+                TPUModelRunner._may_reorder_batch(runner, sched)
+                assert runner.input_batch.req_ids == expected
+                assert runner.input_batch.num_computed_tokens_cpu == [
+                    computed[ids.index(r)] for r in expected
+                ]
+            assert upstream.call_count == 2
+        assert runner.input_batch.swap_states.call_count == swaps
+
     def test_empty_batch(self):
         runner = self._make_runner()
         self._batch(runner, [])

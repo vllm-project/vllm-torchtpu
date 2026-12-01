@@ -21,17 +21,25 @@ def pipeline_score_topk(
     *,
     bounded: bool,
     serial: bool = False,
+    tile_order: jax.Array | None = None,
 ) -> Any:
     """Score and select each fixed tile, optionally limiting score lifetimes.
 
     Small decode batches can expose independent tiles to XLA. Bounded batches
     pair next-tile scoring with current selection and use a loop for long runs.
+    An optional permutation changes execution order while preserving output rows.
     """
     if num_tiles < 1:
         raise ValueError("The score/top-k pipeline requires at least one tile")
 
+    def physical(tile):
+        return tile if tile_order is None else tile_order[tile]
+
     def prepare(tile):
-        return tile * tile_rows
+        return physical(tile) * tile_rows
+
+    def select_tile(tile, scores, group):
+        return select(physical(tile), scores, group)
 
     def write(tile, selected, output):
         start = prepare(tile)
@@ -48,10 +56,10 @@ def pipeline_score_topk(
                 # Bound score lifetime and keep SparseCore calls unrolled.
                 index, output = lax.optimization_barrier((index, output))
             scores = score(prepare(index), None)
-            output = write(index, select(index, scores, None), output)
+            output = write(index, select_tile(index, scores, None), output)
         return output
     if num_tiles > 16:
-        return _pipeline_loop(num_tiles, prepare, score, select, write, output)
+        return _pipeline_loop(num_tiles, prepare, score, select_tile, write, output)
 
     group_base = (
         config.reserve_scheduling_group_ids(num_tiles - 1) if num_tiles > 1 else 0
@@ -71,13 +79,13 @@ def pipeline_score_topk(
                 output = write(jnp.int32(tile - 1), previous, output)
             group = group_base + tile
             following = score(prepared, group)
-            previous = select(jnp.int32(tile), current, group)
+            previous = select_tile(jnp.int32(tile), current, group)
             current = following
         if previous is not None:
             previous, current = lax.optimization_barrier((previous, current))
             output = write(jnp.int32(num_tiles - 2), previous, output)
         last = jnp.int32(num_tiles - 1)
-        return write(last, select(last, current, None), output)
+        return write(last, select_tile(last, current, None), output)
 
 
 def _pipeline_loop(num_tiles, prepare, score, select, write, output):

@@ -107,7 +107,12 @@ def test_given_maxima_match_reduced(
     rng = np.random.default_rng(29)
     scores = _scores(distribution, rows, width, rng)
     lengths = rng.integers(0, width + 1, rows).astype(np.int32)
-    lengths[:4] = (0, 1, 513, width)
+    lengths[:5] = (0, 1, 513, width, min(width, 49155))
+    if not publish:
+        # The newest block must not displace one of the k real winners.
+        lengths[5] = K * block + 1
+        scores[5] = -np.inf
+        scores[5, : K * block : block] = 1
     scores[np.arange(width)[None, :] >= lengths[:, None]] = -np.inf
     # Given maxima may be finer than the blocks; block top-k folds them.
     given_block = maxima_block or block

@@ -128,6 +128,7 @@ from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
 )
 from vllm_torchtpu.platforms.pcp_validation import PcpStaticSupportValidator
 from vllm_torchtpu.platforms.tpu_block_size_utils import unified_kv_layout_enabled
+from vllm_torchtpu.runner import dsv41_indexer_schedule
 from vllm_torchtpu.runner import min_tokens as min_tokens_mask
 from vllm_torchtpu.runner import utils as runner_utils
 from vllm_torchtpu.runner.kv_cache_manager import KVCacheManager
@@ -937,6 +938,13 @@ class TPUModelRunner(GPUModelRunner):
             min_req_size=MIN_NUM_SEQS, max_req_size=self.max_num_reqs
         )
         self._init_num_reqs_caps()
+        self._indexer_schedule = (
+            dsv41_indexer_schedule.long_first_swaps
+            if self._is_deepseek_v41
+            and envs.TPU_DEEPSEEK_V41_IMPL == "v2"
+            and envs.TPU_DEEPSEEK_V41_INDEXER_SCHEDULE == "long_first"
+            else None
+        )
 
         self.sample_from_logits_func = self.sample_from_logits
 
@@ -1499,6 +1507,31 @@ class TPUModelRunner(GPUModelRunner):
                 )
 
         self.num_xla_graphs += new_compiled_graphs
+
+    def _may_reorder_batch(self, scheduler_output: "SchedulerOutput") -> None:
+        super()._may_reorder_batch(scheduler_output)
+        # vLLM refreshes sampling metadata immediately after this hook.
+        if self._indexer_schedule is None:
+            return
+        batch = self.input_batch
+        num_reqs = batch.num_reqs
+        drafts = scheduler_output.scheduled_spec_decode_tokens
+        if num_reqs < 2 or len(drafts) < num_reqs:
+            return
+        from vllm_torchtpu.kernels.deepseek_v41.index_selection.fp8.tuned import (
+            PACKED_FP8_MQA_CONFIG,
+        )
+
+        width = PACKED_FP8_MQA_CONFIG.query_tile
+        scheduled = scheduler_output.num_scheduled_tokens
+        if any(
+            req not in drafts or scheduled[req] != width
+            for req in batch.req_ids[:num_reqs]
+        ):
+            return
+        lengths = [int(n) + width for n in batch.num_computed_tokens_cpu[:num_reqs]]
+        for dst, src in self._indexer_schedule(lengths):
+            batch.swap_states(dst, src)
 
     def _reorder_batch_for_rpa(
         self, scheduler_output: "SchedulerOutput"
