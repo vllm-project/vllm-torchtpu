@@ -142,6 +142,7 @@ if TYPE_CHECKING:
     TPU_PRECOMPILE_BIGGEST_FIRST: bool = False
     TPU_PRECOMPILE_PEER_REPLAY: bool = False
     TPU_PRECOMPILE_PEER_WAIT_S: float = 600.0
+    TPU_PRECOMPILE_TRACE_FIRST: bool = False
     TPU_STREAMIDX_CHUNK_TOKENS: int | None = None
     TPU_SPARSE_MLA_DCP_FUSED_Q_GATHER: bool = True
     TPU_MOE_COLLECTION_CHUNK_SIZE: int = 0
@@ -1112,6 +1113,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_PRECOMPILE_PEER_WAIT_S": env_nonnegative_float(
         "TPU_PRECOMPILE_PEER_WAIT_S", 600.0
     ),
+    # With shape-specialized backbone traces (one per token-bucket group, see
+    # compilation/shape_variants.py), trace every group before compiling any
+    # bucket, then compile all buckets at once across the host's ranks
+    # (owners compile, peers replay). Without it each group's buckets compile
+    # before the next group is even traced, so the groups run one after
+    # another and most ranks wait. Needs TPU_PARALLEL_PRECOMPILE.
+    "TPU_PRECOMPILE_TRACE_FIRST": env_bool("TPU_PRECOMPILE_TRACE_FIRST", default=False),
     # Token-axis chunk size for the GLM-5.2 / DSv4 StreamIndex top-k kernel.
     # Cutting the flat token axis into `chunk_tokens`-sized pieces lets each
     # chunk's SparseCore top-k overlap the next chunk's TensorCore scoring.
