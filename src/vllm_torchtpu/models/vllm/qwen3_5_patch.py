@@ -47,7 +47,7 @@ from vllm.model_executor.models.qwen3_5 import Qwen3_5DecoderLayer, Qwen3_5Model
 from vllm_torchtpu import envs
 from vllm_torchtpu.compilation import shape_variants
 from vllm_torchtpu.distributed.collectives import quantized_all_gather
-from vllm_torchtpu.layers.adapter import dense_sequence_parallel
+from vllm_torchtpu.layers.adapter import dense_sequence_parallel, fused_attn_proj
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.vllm.qwen3_next_patch import all_gather_sharded_stream
 
@@ -170,27 +170,41 @@ def _overlap_forward(
     fp8_overlap = _is_sharded_residual_active(self, num_tokens)
     is_first_layer = residual is None
 
-    if is_first_layer:
-        if fp8_overlap:
-            # Unify input_ids.shape[0] and positions.shape[-1] in ShapeEnv so
-            # layer 0's reduce-scatter matches subsequent narrows to num_tokens.
-            torch_check(
-                hidden_states.shape[0] == num_tokens,
-                lambda: "hidden_states and positions token counts must match",
-            )
-        residual = hidden_states
-        hidden_states = self.input_layernorm(hidden_states)
+    attn_module = (
+        self.linear_attn if self.layer_type == "linear_attention" else self.self_attn
+    )
+    # The FP8 sharded-residual overlap keeps the residual stream token-sharded
+    # across TP ranks, which the fused op doesn't take; it runs unfused.
+    fused = None
+    if not fp8_overlap:
+        fused = fused_attn_proj.attention(
+            attn_module, hidden_states, residual, positions
+        )
+    if fused is not None:
+        attn, residual = fused
     else:
-        hidden_states, residual = self.input_layernorm(hidden_states, residual)
-        if fp8_overlap:
-            hidden_states = quantized_all_gather(hidden_states, get_tp_group()).narrow(
-                0, 0, num_tokens
-            )
+        if is_first_layer:
+            if fp8_overlap:
+                # Unify input_ids.shape[0] and positions.shape[-1] in ShapeEnv
+                # so layer 0's reduce-scatter matches subsequent narrows to
+                # num_tokens.
+                torch_check(
+                    hidden_states.shape[0] == num_tokens,
+                    lambda: "hidden_states and positions token counts must match",
+                )
+            residual = hidden_states
+            hidden_states = self.input_layernorm(hidden_states)
+        else:
+            hidden_states, residual = self.input_layernorm(hidden_states, residual)
+            if fp8_overlap:
+                hidden_states = quantized_all_gather(
+                    hidden_states, get_tp_group()
+                ).narrow(0, 0, num_tokens)
 
-    if self.layer_type == "linear_attention":
-        attn = self.linear_attn(hidden_states=hidden_states)
-    else:
-        attn = self.self_attn(hidden_states=hidden_states, positions=positions)
+        if self.layer_type == "linear_attention":
+            attn = self.linear_attn(hidden_states=hidden_states)
+        else:
+            attn = self.self_attn(hidden_states=hidden_states, positions=positions)
     # out_proj / o_proj run with reduce_results=False: per-rank partial sum.
     if self.layer_scale:
         attn = attn * (self.attn_layer_scale.to(attn.dtype)[0] + 1)
