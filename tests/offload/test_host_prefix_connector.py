@@ -158,11 +158,11 @@ def _vllm_config(cpu_bytes: int) -> VllmConfig:
 class _Harness:
     """A real scheduler and a worker that moves block content values."""
 
-    def __init__(self):
+    def __init__(self, scheduler_cls=Scheduler, host_blocks: int = HOST_BLOCKS):
         # The engine core hands the scheduler the worker configuration with
         # every `UniformTypeKVCacheSpecs` replaced by one of its leaves.
         kv_cache_config = generate_scheduler_kv_cache_config([_kv_cache_config()])
-        cpu_bytes = HOST_BLOCKS * PAGE_BYTES
+        cpu_bytes = host_blocks * PAGE_BYTES
         config = _vllm_config(cpu_bytes)
         register_all_kvcache_specs(config)
         # The engine core of a served instance runs with these patches; one of
@@ -179,7 +179,7 @@ class _Harness:
             kv_cache_coordinator.get_kv_cache_coordinator
         )
         self.kv_cache_config = kv_cache_config
-        self.scheduler = Scheduler(
+        self.scheduler = scheduler_cls(
             vllm_config=config,
             kv_cache_config=kv_cache_config,
             structured_output_manager=StructuredOutputManager(config),
@@ -191,6 +191,8 @@ class _Harness:
         self.device: dict[int, object] = {}
         self.host: dict[int, object] = {}
         self.loads: list[tuple[list[int], list[int]]] = []
+        # Request id -> tokens the simulated forwards computed for it.
+        self.computed_tokens: dict[str, int] = {}
         self.stores: list[tuple[list[int], list[int]]] = []
         self.group_block_sizes = [
             g.kv_cache_spec.block_size for g in kv_cache_config.kv_cache_groups
@@ -206,6 +208,7 @@ class _Harness:
     def _write_computed(self, so) -> None:
         manager = self.scheduler.kv_cache_manager
         for rid, n in so.num_scheduled_tokens.items():
+            self.computed_tokens[rid] = self.computed_tokens.get(rid, 0) + n
             req = self.scheduler.requests[rid]
             end = req.num_computed_tokens  # advanced at schedule time
             start = end - n
@@ -493,3 +496,168 @@ def test_worker_drains_on_preemption(monkeypatch):
     worker.handle_preemptions(meta)
     assert not worker._pending
     assert worker.build_connector_worker_meta().completed_store_events == {1: 1}
+
+
+# ---------------------------------------------------------------------------
+# Asynchronous load admission (vllm_torchtpu/core/async_load_admission.py)
+# ---------------------------------------------------------------------------
+
+
+def _fill_host_then_return(harness, num_sessions, prompt_len, num_fresh=0):
+    """Run turn 1 of each session, evict HBM, then submit every turn 2 at once.
+
+    Turn 2 of session i is its turn-1 prompt plus 40 new tokens, so each one
+    has a host hit of about `prompt_len` tokens and starts an asynchronous
+    load. `num_fresh` requests without any hit arrive together with them.
+    """
+    prompts = [
+        list(range(10_000 * (i + 1), 10_000 * (i + 1) + prompt_len))
+        for i in range(num_sessions)
+    ]
+    for i, prompt in enumerate(prompts):
+        harness.run_until_finished(harness.request(f"t1-{i}", prompt), limit=2000)
+    assert harness.scheduler.kv_cache_manager.reset_prefix_cache()
+    reqs = [
+        harness.request(f"t2-{i}", p + list(range(900_000 + 100 * i, 900_040 + 100 * i)))
+        for i, p in enumerate(prompts)
+    ]
+    reqs += [
+        harness.request(f"f-{i}", list(range(500_000 + 5000 * i, 500_000 + 5000 * i + prompt_len)))
+        for i in range(num_fresh)
+    ]
+    return reqs
+
+
+def _computed_alone(prompt_len):
+    """Tokens turn 2 of one session computes on an otherwise idle engine."""
+    harness = _Harness(host_blocks=2000)
+    (req,) = _fill_host_then_return(harness, 1, prompt_len)
+    assert _run_to_end_or_stall(harness, [req])
+    return harness.computed_tokens[req.request_id]
+
+
+def _run_to_end_or_stall(harness, reqs, limit=3000, stall_steps=50):
+    """Step until all requests finish; return False if nothing moves for
+    `stall_steps` steps."""
+    last, same = None, 0
+    for _ in range(limit):
+        if all(r.is_finished() for r in reqs):
+            return True
+        harness.step()
+        state = tuple((r.status, r.num_computed_tokens) for r in reqs)
+        same = same + 1 if state == last else 0
+        if same >= stall_steps:
+            return False
+        last = state
+    raise AssertionError("step limit reached while requests still progressed")
+
+
+@pytest.fixture
+def upstream_admission():
+    """The scheduler without the vllm-torchtpu async load admission patch."""
+    from vllm_torchtpu.core import async_load_admission as ala
+
+    ala.uninstall()
+    yield
+    ala.install()
+
+
+def test_upstream_loads_fill_the_pool_and_stall(upstream_admission):
+    """Negative control: the stall that the patch removes.
+
+    8 sessions of 600 tokens, a 96-block device pool. Two loaded requests
+    hold most of the pool; the first cannot allocate its next chunk (it needs
+    3 main blocks and 12 blocks in each sliding-window group, 11 are free),
+    and nothing runs.
+    """
+    harness = _Harness(host_blocks=2000)
+    reqs = _fill_host_then_return(harness, 8, 600)
+    assert not _run_to_end_or_stall(harness, reqs)
+    scheduler = harness.scheduler
+    assert not scheduler.running
+    holders = [r for r in scheduler.kv_holding_waiting]
+    assert len(holders) >= 2
+    # Upstream reserves 3 blocks for the blocked request, the main group only.
+    head = holders[0]
+    assert scheduler._request_remaining_blocks(head) == 3
+    assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == 11
+
+
+@pytest.mark.parametrize("scheduler_name", ["Scheduler", "SrptPrefillScheduler"])
+@pytest.mark.parametrize(
+    "num_sessions, prompt_len, num_fresh", [(8, 600, 0), (8, 600, 4), (10, 500, 3)]
+)
+def test_loads_leave_room_for_progress(scheduler_name, num_sessions, prompt_len, num_fresh):
+    from vllm_torchtpu.core.experimental.srpt_prefill_scheduler import (
+        SrptPrefillScheduler,
+    )
+
+    cls = {"Scheduler": Scheduler, "SrptPrefillScheduler": SrptPrefillScheduler}[
+        scheduler_name
+    ]
+    harness = _Harness(scheduler_cls=cls, host_blocks=2000)
+    reqs = _fill_host_then_return(harness, num_sessions, prompt_len, num_fresh)
+    assert _run_to_end_or_stall(harness, reqs)
+    stats = harness.scheduler._tpu_async_load_stats
+    assert stats["admitted"] >= 1
+    # Every returning session keeps its whole prefix hit: it computes as many
+    # tokens as the same turn computes on an idle engine.
+    reference = _computed_alone(prompt_len)
+    for r in reqs[:num_sessions]:
+        assert harness.computed_tokens[r.request_id] == reference, (
+            r.request_id,
+            harness.computed_tokens[r.request_id],
+            reference,
+        )
+
+
+def test_reservation_counts_real_sliding_window_blocks(upstream_admission):
+    """The patched reservation covers the blocked request's next chunk."""
+    from vllm_torchtpu.core import async_load_admission as ala
+
+    harness = _Harness(host_blocks=2000)
+    reqs = _fill_host_then_return(harness, 8, 600)
+    assert not _run_to_end_or_stall(harness, reqs)
+    scheduler = harness.scheduler
+    head = next(iter(scheduler.kv_holding_waiting))
+    upstream = scheduler._request_remaining_blocks(head)
+    corrected = upstream + ala._recycling_reservation_correction(
+        scheduler, head, head.num_tokens
+    )
+    # The next chunk (48 tokens from 592) needs 3 main blocks and 12 blocks in
+    # each of the two 4-token sliding-window groups: 27 blocks.
+    km = scheduler.kv_cache_manager
+    need = km.coordinator.get_num_blocks_to_allocate(
+        request_id=head.request_id,
+        num_tokens=head.num_tokens,
+        new_computed_blocks=km.empty_kv_cache_blocks.blocks,
+        num_encoder_tokens=0,
+        total_computed_tokens=head.num_computed_tokens,
+        num_local_computed_tokens=head.num_computed_tokens,
+        num_tokens_main_model=head.num_tokens,
+    )
+    assert need == 27
+    assert upstream == 3
+    assert corrected >= need
+
+
+def test_release_alone_restores_progress(monkeypatch):
+    """With the admission checks disabled, the release fallback still makes
+    progress: it frees the youngest loaded request's blocks."""
+    from vllm_torchtpu.core import async_load_admission as ala
+
+    monkeypatch.setattr(ala, "_recycling_reservation_correction", lambda *a: 0)
+    monkeypatch.setattr(ala, "_own_chunk_extra_blocks", lambda *a: 0)
+    harness = _Harness(host_blocks=2000)
+    reqs = _fill_host_then_return(harness, 8, 600)
+    assert _run_to_end_or_stall(harness, reqs)
+    assert harness.scheduler._tpu_async_load_stats["released"] >= 1
+    # A released request keeps its prefix: its blocks stayed cached on the
+    # device or on the host, so it computes what it computes on an idle engine.
+    reference = _computed_alone(600)
+    for r in reqs:
+        assert harness.computed_tokens[r.request_id] == reference, (
+            r.request_id,
+            harness.computed_tokens[r.request_id],
+            reference,
+        )
