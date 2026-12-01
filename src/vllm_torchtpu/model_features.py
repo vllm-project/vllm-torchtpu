@@ -246,6 +246,13 @@ class SharedFeatures:
     # tokens without re-parsing tool calls.
     reasoning_count_skip_tools: bool = False
 
+    # API server: segment-cached prompt tokenization (segment_tokenize.py).
+    # Off by default: it replaces vLLM's renderer tokenization, and the token-
+    # identity check covers the Qwen3.8 chat template only.
+    # TODO(https://github.com/vllm-project/vllm/issues/71724): remove once the
+    # pinned vLLM caches prompt segments itself.
+    segment_tokenize: bool = False
+
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):
             value = self.__dict__[field.name]

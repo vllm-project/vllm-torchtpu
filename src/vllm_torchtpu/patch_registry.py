@@ -105,6 +105,11 @@ PATCHES = (
         "vllm_torchtpu.core.reasoning_count_patch:patch_reasoning_count_skip_tools",
         _ACTIVE,
     ),
+    # API server: segment-cached prompt tokenization (model_features
+    # segment_tokenize, off by default); before the renderer is built.
+    # TODO(https://github.com/vllm-project/vllm/issues/71724): Remove once the pinned
+    # vLLM renderer caches tokenized prompt segments.
+    Patch("vllm_torchtpu.segment_tokenize:patch_renderer_segment_tokenize", _ACTIVE),
     # KV cache, scheduling, and offloading.
     Patch("vllm_torchtpu:_patch_vllm_compact_mamba_streaming_input", _ACTIVE),
     Patch(
