@@ -359,7 +359,7 @@ class KVCacheManager:
             if has_mamba:
                 self._update_mamba_page_size_padded(layers, block_size)
 
-        # Compact-mamba sizing (above) gave the GDN layers their own slot
+        # Compact-mamba sizing (above) gave the GDN/KDA layers their own slot
         # arrays, indexed by the runner's per-request slot ids: their scheduler
         # blocks are never read.
         runner_owns_mamba_slots = (
@@ -1063,7 +1063,8 @@ class KVCacheManager:
         if kv_cache_memory_bytes := self.runner.cache_config.kv_cache_memory_bytes:
             return kv_cache_memory_bytes
         budget = utils.compute_hbm_budget(
-            [self.runner.device], self.runner.cache_config.gpu_memory_utilization
+            [self.runner.device],
+            self.runner.cache_config.resolved_gpu_memory_utilization,
         )
         return utils.min_across_ep_dp(
             self.runner.vllm_config.parallel_config,
@@ -1620,7 +1621,7 @@ class KVCacheManager:
             for gid in range(len(self.runner.kv_cache_config.kv_cache_groups))
         }
         if self.runner._unified_kv_layout:
-            # The unified pool stores GDN state in the scheduler's blocks.
+            # The unified pool stores GDN/KDA state in the scheduler's blocks.
             check_runner_slot_groups(kv_cache_config, runner_owns_slots=False)
             self._initialize_unified_kv_cache(kv_cache_config)
             return
