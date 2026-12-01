@@ -51,6 +51,8 @@ if TYPE_CHECKING:
     REQUANTIZE_BLOCK_SIZE: int | None = None
     REQUANTIZE_WEIGHT_DTYPE: str = "float8_e4m3fn"
     TPU_FP8_LINEAR_W8A16_MAX_ROWS: int = 0
+    TPU_FUSED_FP8_MLP: str = "off"
+    TPU_FUSED_FP8_MLP_MIN_ROWS: int = 128
     MOE_REQUANTIZE_WEIGHT_DTYPE: str = "float8_e4m3fn"
     MOE_REQUANTIZE_BLOCK_SIZE: int | None = None
     TPU_MOE_REQUANT_CHUNK_BYTES: int = 1 << 30
@@ -602,6 +604,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # 0 (default) keeps W8A8 everywhere.
     "TPU_FP8_LINEAR_W8A16_MAX_ROWS": env_nonnegative_int(
         "TPU_FP8_LINEAR_W8A16_MAX_ROWS", 0
+    ),
+    # Opt in to 1-pass Pallas VMEM fusion of RMSNorm / SiLU*mul with dynamic
+    # per-token FP8 activation quantization for per-channel FP8 dense layers
+    # (M >= TPU_FUSED_FP8_MLP_MIN_ROWS, M % 8 == 0). Values: "off" (default),
+    # "silu", "mlp", "all".
+    "TPU_FUSED_FP8_MLP": lambda: os.getenv("TPU_FUSED_FP8_MLP", "off"),
+    # Minimum 2-D batch size M to route through the fused Pallas FP8 quant
+    # path (default 128; set to 1 to force execution on small decode buckets
+    # during parity/quality validation).
+    "TPU_FUSED_FP8_MLP_MIN_ROWS": env_nonnegative_int(
+        "TPU_FUSED_FP8_MLP_MIN_ROWS", 128
     ),
     # Specify dtype for quantized MoE weights
     "MOE_REQUANTIZE_WEIGHT_DTYPE": lambda: os.getenv(

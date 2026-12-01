@@ -1105,6 +1105,9 @@ def patch_attn_out_relayout_tags() -> None:
 
     @functools.wraps(orig_process)
     def process_weights_after_loading(model, model_config, target_device):
+        from vllm_torchtpu.layers.adapter.fused_fp8_act_quant import (
+            patch_fused_fp8_mlp,
+        )
         from vllm_torchtpu.layers.adapter.quantization.fp8 import (
             tag_attn_out_relayout_projections,
         )
@@ -1116,6 +1119,7 @@ def patch_attn_out_relayout_tags() -> None:
             "the attention-output relayout in bf16.",
             tagged,
         )
+        patch_fused_fp8_mlp(model)
         return result
 
     typing.cast(
