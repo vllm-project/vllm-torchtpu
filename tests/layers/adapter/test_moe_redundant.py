@@ -641,3 +641,14 @@ def test_kernels_map_large_batches_to_native_copies():
     table = jnp.asarray(rx.copies_table(plan).numpy())
     old = replica_assign(jnp.asarray(ids), table, ep=8, slots=plan.slots_total)
     assert np.asarray(old).reshape(-1).tolist() == want
+
+
+@pytest.mark.parametrize("moves", [False, True])
+def test_native_experts_only_under_moves(monkeypatch, moves):
+    """The combine plans for the native groups only under
+    TPU_MOE_REPLICA_ASSIGN_MOVES; otherwise for every local group."""
+    plan = rx.compute_placement(128, 8, 2, list(range(0, 48, 2)))
+    layer = SimpleNamespace(_rx_plan=plan)
+    monkeypatch.setattr(rx, "MOVES", moves)
+    assert rx.native_experts(layer) == (plan.local_native if moves else None)
+    assert rx.native_experts(SimpleNamespace()) is None

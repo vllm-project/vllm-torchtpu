@@ -662,9 +662,11 @@ def num_physical(layer: Any) -> int | None:
 
 
 def native_experts(layer: Any) -> int | None:
-    """Local experts before the layer's replica slots, or None without a placement."""
+    """Local experts before the layer's replica slots, or None without a
+    placement. Only under TPU_MOE_REPLICA_ASSIGN_MOVES: without it the
+    grouped-matmul combine plans for every local group, as before."""
     plan: LayerPlacement | None = getattr(layer, "_rx_plan", None)
-    return None if plan is None else plan.local_native
+    return None if plan is None or not MOVES else plan.local_native
 
 
 def copies_table(plan: LayerPlacement) -> torch.Tensor:
