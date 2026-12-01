@@ -27,6 +27,7 @@ from tests.models.minimax_m3.experimental.packing import (
     pack,
     rounded,
 )
+from vllm_torchtpu.models.minimax_m3.experimental.kernels import msa_indexer
 from vllm_torchtpu.models.minimax_m3.experimental.kernels.msa_indexer import (
     block_scores,
 )
@@ -297,3 +298,36 @@ def test_int4_fp8_keys_match_bf16_keys(monkeypatch, folded_tile_q):
         live = -(-seq_lens[r] // PAGE)
         rows = slice(cu_q[r], cu_q[r + 1])
         np.testing.assert_array_equal(out[True][rows, :live], out[False][rows, :live])
+
+
+def test_is_prefill_step_inclusive_boundary():
+    """Exactly `max_num_seqs` full small tiles is classified as a prefill step
+    and lowers `block_scores` without `lax.cond` (`stablehlo.case`)."""
+    max_num_seqs = 64
+    bound = max_num_seqs * msa_indexer._SMALL_TILE_Q
+    assert not msa_indexer.is_prefill_step(bound - 1, max_num_seqs)
+    assert msa_indexer.is_prefill_step(bound, max_num_seqs)
+    assert msa_indexer.is_prefill_step(bound + 1, max_num_seqs)
+
+    # Lowering check at a mixed-step boundary (4 * 64 = 256 rows).
+    seqs = 4
+    seq_bound = seqs * msa_indexer._SMALL_TILE_Q
+    tpu7x = AbstractMesh((), (), (), abstract_device=AbstractDevice("TPU7x", 1, "tpu"))
+    for num_tokens, expect_cond in ((seq_bound - 1, True), (seq_bound, False)):
+        args = (
+            jax.ShapeDtypeStruct((num_tokens, 1, HEAD_DIM), jnp.bfloat16),
+            jax.ShapeDtypeStruct((256, PAGE // 8 + 1, 4, HEAD_DIM), jnp.uint8),
+            jax.ShapeDtypeStruct((seqs,), jnp.int32),
+            jax.ShapeDtypeStruct((seqs * 256,), jnp.int32),
+            jax.ShapeDtypeStruct((seqs + 1,), jnp.int32),
+            jax.ShapeDtypeStruct((), jnp.int32),
+        )
+        with use_abstract_mesh(tpu7x):
+            hlo = (
+                jax.jit(block_scores)
+                .trace(*args)
+                .lower(lowering_platforms=("tpu",))
+                .as_text()
+            )
+        assert "tpu_custom_call" in hlo
+        assert ("stablehlo.case" in hlo) is expect_cond

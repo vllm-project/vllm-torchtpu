@@ -731,9 +731,13 @@ class _ClassPlan(NamedTuple):
 
 
 def is_prefill_step(num_tokens: int, max_num_seqs: int) -> bool:
-    """More rows than a batch of decode requests: `block_scores` scores both
-    tile classes unconditionally."""
-    return num_tokens > max_num_seqs * _SMALL_TILE_Q
+    """At least `max_num_seqs` full small tiles of rows: `block_scores` scores
+    both tile classes unconditionally. Decode requests of 1 + 7 MTP tokens
+    across up to 4 folded index heads take at most 32 rows (< `_SMALL_TILE_Q`),
+    so a power-of-two bucket at ``max_num_seqs * _SMALL_TILE_Q`` rows is
+    already a mixed/prefill step and can skip the decode conditional and
+    token-order gather."""
+    return num_tokens >= max_num_seqs * _SMALL_TILE_Q
 
 
 def class_plan(
