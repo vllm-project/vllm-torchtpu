@@ -153,8 +153,9 @@ PATCHES = (
     # off (sitecustomize.py turns it off for fullgraph compiles), or once it can
     # stay on. vLLM's other data-parallel vision gathers bind the all-gather
     # themselves and keep the plain one: run_dp_sharded_vision_tower in
-    # vllm/models/deepseek_v4/common/vision.py and _run_dp_sharded_navit in
-    # vllm/models/muse_spark/common/omni.py.
+    # vllm/models/deepseek_v4/common/vision.py, _run_dp_sharded_navit in
+    # vllm/models/muse_spark/common/omni.py, and Gemma 4's _dp_execute_and_gather
+    # in vllm/model_executor/models/gemma4_mm.py.
     Patch(
         "vllm_torchtpu.distributed.collectives:_patch_vllm_dp_vision_all_gather",
         _ACTIVE,
