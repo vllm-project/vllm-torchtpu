@@ -197,7 +197,7 @@ def main():
             iq = jnp.asarray(rng.standard_normal((T, g, D)), jnp.bfloat16)
             _, pos, _ = msa.token_positions(T, sl, cu)
             hg, pool_a = 16, 256
-            kv = msa_fp4.pack_rows(jnp.asarray(
+            kv_a = msa_fp4.pack_rows(jnp.asarray(
                 rng.integers(0, 16, (pool_a, PAGE, g * 2 * D), np.uint8)))  # fmt: skip
             kv_sc = jnp.asarray(
                 rng.uniform(0.01, 0.03, (pool_a, msa_fp4.scale_rows(g), PAGE)), jnp.float32)
@@ -227,7 +227,7 @@ def main():
 
             def attn_fn(q, cand):
                 return msa_dcp.msa_attend_dcp(
-                    q, kv, cand, sl, tb, cu, sm_scale=0.088, topk=A.topk, rank=rank,
+                    q, kv_a, cand, sl, tb, cu, sm_scale=0.088, topk=A.topk, rank=rank,
                     dcp=A.dcp, scale_cache=kv_sc, interpret=A.smoke,
                 )  # fmt: skip
 
