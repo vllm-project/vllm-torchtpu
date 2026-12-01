@@ -31,8 +31,8 @@ bound: a fixed launch and pipeline cost on a few vregs or a few KB.
    and packed candidates into the partner's VMEM (and local copies of its
    own), so both ranks hold the group's ``[2 * Hl, T, D]`` heads and
    ``[2, T, 2 * topk]`` candidates;
-2. the candidate merge (`msa_dcp._merge_kernel`: the same selection as
-   `msa_dcp.merge_candidates`), this rank's page keys of the selected blocks,
+2. the candidate merge (`msa_dcp._merge_kernel_dense`: the dense ranking
+   of `msa_dcp.merge_candidates`), this rank's page keys of the selected blocks,
    and the decode work list (`msa_attention_lse._work_list_kernel`) in VMEM,
    copied to SMEM;
 3. the sparse attention as `msa_attention_lse._kernel` itself (the served
@@ -257,7 +257,7 @@ def _body(
 
     # 2. The global selection, this rank's page keys of it (as
     # `msa_dcp._attend_selected`), and the work list.
-    msa_dcp._merge_kernel(cand_all, sel_ref, topk=topk)
+    msa_dcp._merge_kernel_dense(cand_all, sel_ref, topk=topk)
     sel = sel_ref[...]
     base = base_ref[...]
     mine = (sel >= 0) & ((sel & 1) == me) & (base >= 0)

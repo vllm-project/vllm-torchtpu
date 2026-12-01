@@ -504,6 +504,43 @@ def _merge_kernel(c_ref, o_ref, *, topk: int):
         o_ref[:, g * topk : (g + 1) * topk] = out
 
 
+def _merge_kernel_dense(c_ref, o_ref, *, topk: int):
+    """`merge_candidates`' dense ranking in VMEM (same arguments as
+    `_merge_kernel`): each candidate's place is the number of candidates
+    ahead of it, counted over the ``dcp * topk`` candidates one column at a
+    time, and each output slot takes the block whose place it is. Every
+    step is elementwise on ``[Bt, dcp * topk]`` with one column broadcast,
+    so nothing waits on a cross-lane reduction: `_merge_kernel`'s ``topk``
+    dependent (max, min) reductions cost ~2.4 us at 8 decode rows. As in
+    `merge_candidates`, the real candidates must be distinct blocks (ranks
+    own disjoint blocks and pick distinct ones); a repeated (score, block)
+    would share a place and leave a slot at -1."""
+    dcp, block_t, width = c_ref.shape
+    n = dcp * topk
+    slot = jax.lax.broadcasted_iota(jnp.int32, (block_t, topk), 1)
+    for g in range(width // (2 * topk)):
+        base = g * 2 * topk
+        s = jnp.concatenate(
+            [c_ref[r, :, base : base + topk] for r in range(dcp)], axis=1
+        )
+        b = jnp.concatenate(
+            [c_ref[r, :, base + topk : base + 2 * topk] for r in range(dcp)], axis=1
+        ).astype(jnp.int32)
+        # A candidate that is not real (-inf, or NaN) is ahead of no real one,
+        # so `merge_candidates`' `real[j]` term drops out of the count.
+        ahead = jnp.zeros((block_t, n), jnp.int32)
+        for j in range(n):
+            s_j, b_j = s[:, j : j + 1], b[:, j : j + 1]
+            ahead += ((s_j > s) | ((s_j == s) & (b_j < b))).astype(jnp.int32)
+        place = jnp.where(s > _NEG_INF, ahead, topk)
+        out = jnp.full((block_t, topk), -1, jnp.int32)
+        for j in range(n):
+            out = jnp.maximum(
+                out, jnp.where(place[:, j : j + 1] == slot, b[:, j : j + 1], -1)
+            )
+        o_ref[:, g * topk : (g + 1) * topk] = out
+
+
 def _merge_kernel_t(c_ref, o_ref, *, topk: int):
     """`_merge_kernel` with each rank's block transposed in VMEM: candidate
     slots on sublanes, tokens on lanes, so a head's ``dcp * topk``
