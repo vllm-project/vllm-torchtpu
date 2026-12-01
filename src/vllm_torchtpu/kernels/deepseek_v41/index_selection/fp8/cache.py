@@ -280,11 +280,25 @@ def _write_sorted_packed_pages(
         envs.TPU_DEEPSEEK_V41_PACKED_WRITE_WINDOWS and page_size % page_tokens == 0
     )
 
-    def kernel(base_ref, column_ref, value_ref, *refs):
+    def kernel(base_ref, column_ref, *refs):
+        if window_merge:
+            # Page-compacted: slot s of grid step g stages page g * batch + s,
+            # whose first record is starts_ref[g * batch + s]; the loops visit
+            # only the pages, not every record.
+            starts_ref, page_count_ref, value_ref, *refs = refs
+        else:
+            value_ref, *refs = refs
         outputs = refs[len(banks) : 2 * len(banks)]
         pages, sem = refs[2 * len(banks) :]
 
+        def first_record(slot):
+            if window_merge:
+                return starts_ref[pl.program_id(0) * batch + slot]
+            return pl.program_id(0) * batch + slot
+
         def first(record):
+            if window_merge:
+                return jnp.bool_(True)
             base = base_ref[record]
             return (base < total_rows) & (
                 (record == 0) | (base != base_ref[jnp.maximum(record - 1, 0)])
@@ -295,6 +309,14 @@ def _write_sorted_packed_pages(
                 action(slot, 0)
                 return slot + 1
 
+            if window_merge:
+                pages_left = page_count_ref[0] - pl.program_id(0) * batch
+                jax.lax.while_loop(
+                    lambda slot: (slot < batch) & (slot < pages_left),
+                    body,
+                    jnp.int32(0),
+                )
+                return
             # Sorting puts invalid records last; decode writes only compressed
             # token boundaries, so most input rows need no page work.
             jax.lax.while_loop(
@@ -306,7 +328,7 @@ def _write_sorted_packed_pages(
 
         def copies(*, write, wait):
             def body(slot, carry):
-                record = pl.program_id(0) * batch + slot
+                record = first_record(slot)
                 base = base_ref[record]
 
                 @pl.when(first(record))
@@ -338,7 +360,7 @@ def _write_sorted_packed_pages(
         copies(write=False, wait=True)
 
         def merge(slot, carry):
-            start = pl.program_id(0) * batch + slot
+            start = first_record(slot)
 
             @pl.when(first(start))
             def _():
@@ -444,11 +466,20 @@ def _write_sorted_packed_pages(
         copies(write=True, wait=False)
         copies(write=True, wait=True)
 
+    prefetch = (bases, columns)
+    if window_merge:
+        # First record of every page, in page order, and the page count.
+        live = bases[:count] < total_rows
+        new_page = live & jnp.concatenate(
+            (jnp.ones((1,), bool), bases[1:count] != bases[: count - 1])
+        )
+        (starts,) = jnp.nonzero(new_page, size=count, fill_value=0)
+        prefetch += (starts.astype(jnp.int32), new_page.sum(dtype=jnp.int32)[None])
     return pl.pallas_call(
         kernel,
         out_shape=tuple(jax.ShapeDtypeStruct(bank.shape, bank.dtype) for bank in banks),
         grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=2,
+            num_scalar_prefetch=len(prefetch),
             grid=(pl.cdiv(count, batch),),
             in_specs=(
                 pl.BlockSpec(memory_space=pltpu.VMEM),
@@ -460,7 +491,7 @@ def _write_sorted_packed_pages(
                 pltpu.SemaphoreType.DMA,
             ),
         ),
-        input_output_aliases={3 + i: i for i in range(len(banks))},
+        input_output_aliases={len(prefetch) + 1 + i: i for i in range(len(banks))},
         interpret=pltpu.InterpretParams() if interpret else False,
         name="write_packed_fp8_pages",
-    )(bases, columns, values, *banks)
+    )(*prefetch, values, *banks)
