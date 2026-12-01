@@ -18,6 +18,7 @@
 """Model-local QSA, BF16 checkpoint loading and explicit typed cache binding."""
 
 import math
+import os
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, replace
 from functools import partial
@@ -599,11 +600,23 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
                 self._shared_main_kv_op = partial(
                     build_pooled_qsa_shared_op(False, main_kv_only=True), **keywords
                 )
-        # The megakernel's select ops (`select_for_kernel`) are built by the
-        # megakernel wiring; default serving never registers them.
+        # The select op (`select_for_kernel`) is built here, outside the traced
+        # forward (jax_op inspects the step signature, which Dynamo cannot trace),
+        # and only when the megakernel is enabled: default serving never
+        # registers it. Read straight from the environment so the megakernel
+        # library is not imported when it is off.
         self._select_keywords = keywords
         self._select_op = None
+        raw_mk = os.environ.get("VLLM_TPU_MEGAKERNEL", "")  # experimental-env-read: MK
+        raw_mk = raw_mk.strip().lower()
+        if raw_mk and raw_mk not in ("0", "false", "off"):
+            from .ops.qsa_op import build_pooled_qsa_select_op
+
+            self._select_op = partial(build_pooled_qsa_select_op(), **keywords)
         self.main_slot = max(main_slot, 0)
+        # The TP-sharded indexer (VLLM_TPU_QSA_INDEXER_SHARD) is not served,
+        # so neither is its megakernel select op.
+        self._shard_select_op = None
         self._token_shard_op = None
         if getattr(self, "token_shard", False) or getattr(
             self, "replicated_token_shard", False
@@ -643,7 +656,11 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
                     build_pooled_qsa_compressed_dcp_op,
                 )
 
-                # VLLM_TPU_QSA_COMPRESSED_DCP: owned-group scoring, pair merge.
+                # VLLM_TPU_QSA_COMPRESSED_DCP: owned-group scoring, pair merge. The
+                # whole-step megakernel scores and writes the same split
+                # (`QSAFullIndexedBlock.compressed_dcp`); the segment kernel's
+                # select op does not (`select_for_kernel` refuses).
+                self._compressed_dcp = True
                 self._dcp_op = partial(
                     build_pooled_qsa_compressed_dcp_op(pair, self.main_kv_dcp),
                     kv_heads=self.num_kv_heads,
@@ -1052,6 +1069,86 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
             # Both writes go through the donating row update: a slice copy_
             # into the buffer copied all of it every step (~42 us at 8192 rows).
             update_rows_(sink, selected)
+
+    def select_for_kernel(self, hidden, positions, metadata: QSAMetadata):
+        """Cache writes and the indexer only; the attention runs in the Qwen3.8
+        segment megakernel (``QSASparseAttnBlock``). Returns its extra inputs:
+        ``[pool, q, gate, pages, kv_lens, head-pair offset, (k, v) scales]``."""
+        if getattr(self, "_selection_sink", None) is not None:
+            # The select op returns no `selected`, so the MTP draft's shared selection
+            # (bind_shared_selection) would go stale on in-kernel steps. The served MK
+            # paths
+            # keep this layer on `attend` (segment_call.attention_rows unset); enabling
+            # in-kernel attention on the sink layer needs the select op to return
+            # `selected`.
+            raise NotImplementedError(
+                "select_for_kernel on the shared-selection sink layer: the draft's "
+                "selection "
+                "would not be written (VLLM_TPU_QSA_DRAFT_SHARED_SELECTION)"
+            )
+        if getattr(self, "_compressed_dcp", False):
+            raise NotImplementedError(
+                "select_for_kernel under VLLM_TPU_QSA_COMPRESSED_DCP: the segment "
+                "select op scores whole compressed rows (the whole-step megakernel "
+                "supports the split)"
+            )
+        assert self.pooled, "in-kernel QSA attention reads the unified pool"
+        per_layer = cast(
+            dict[str, AttentionMetadata], get_forward_context().attn_metadata
+        )
+        metadata = replace(
+            metadata,
+            state_slots=cast(
+                torch.Tensor, per_layer[self.prefix + ".raw_ring"].block_tables
+            ),
+            main_block_table=cast(
+                torch.Tensor, per_layer[self.main_cache_name].block_tables
+            ),
+            compressed_block_table=cast(
+                torch.Tensor, per_layer[self.compressed_cache_name].block_tables
+            ),
+        )
+        scales = (
+            {"k_scale": self._k_scale_float, "v_scale": self._v_scale_float}
+            if self.fp8_kv
+            else {}
+        )
+        if self._select_op is None:
+            raise RuntimeError(
+                "select_for_kernel needs VLLM_TPU_MEGAKERNEL set at construction "
+                "(the select op is not built lazily inside forward)"
+            )
+        select = self._select_op
+        if getattr(self, "_shard_select_op", None) is not None:
+            select = self._shard_select_op
+        assert select is not None
+        q, gate, pages, kv_lens = select(
+            self.q_proj(hidden),
+            self.k_proj(hidden),
+            self.v_proj(hidden),
+            self.indexer.index_qk_proj(hidden),
+            self.q_norm.weight,
+            self.k_norm.weight,
+            self.indexer.q_layernorm.weight,
+            self.indexer.k_layernorm.weight,
+            positions,
+            self.rope_cache,
+            *self.cache_owners,
+            metadata.query_start_loc,
+            metadata.context_lens,
+            metadata.state_slots,
+            metadata.main_block_table,
+            metadata.compressed_block_table,
+            **scales,
+        )
+        dev = hidden.device
+        offset = torch.full((1,), self.main_slot, dtype=torch.int32, device=dev)
+        kv_scales = torch.tensor(
+            [scales.get("k_scale", 1.0), scales.get("v_scale", 1.0)],
+            dtype=torch.float32,
+            device=dev,
+        )
+        return [self.cache_owners[0], q, gate, pages, kv_lens, offset, kv_scales]
 
     def forward(self, hidden, positions, metadata: QSAMetadata):
         return self.forward_with_indices(hidden, positions, metadata)[0]
