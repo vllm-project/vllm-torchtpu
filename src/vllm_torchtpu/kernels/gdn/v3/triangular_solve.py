@@ -45,16 +45,37 @@ _SUPPORTED_FP8_DTYPES = frozenset(
 )
 
 
+def _block_doubling_geometry_error(chunk: int, target_block_size: int) -> str | None:
+    """Returns a validation error for `(chunk, target_block_size)`, or `None`."""
+    if chunk < 32 or chunk % 32 or (chunk > 128 and chunk % 128):
+        return (
+            "Block-doubling GDN requires chunk_size >= 32, divisible by 32, and"
+            f" divisible by 128 when > 128; got chunk_size={chunk}."
+        )
+    if target_block_size < 16 or (target_block_size & (target_block_size - 1)):
+        return (
+            "target_block_size must be a power of two >= 16; got"
+            f" target_block_size={target_block_size}."
+        )
+    tb = min(target_block_size, chunk)
+    if tb & (tb - 1):
+        return (
+            "Effective target block size min(target_block_size, chunk_size)="
+            f"{tb} must be a power of two (chunk_size={chunk}, "
+            f"target_block_size={target_block_size})."
+        )
+    if chunk % tb:
+        return (
+            f"chunk_size={chunk} must be divisible by effective target block size {tb}."
+        )
+    return None
+
+
 def supports_block_doubling_chunk(
     chunk: int, target_block_size: int = TARGET_BLOCK_SIZE
 ) -> bool:
     """Returns whether `BlockDoublingSolver` supports `chunk`."""
-    if chunk < 32 or chunk % 32 or (chunk > 128 and chunk % 128):
-        return False
-    if target_block_size < 16 or (target_block_size & (target_block_size - 1)):
-        return False
-    tb = min(target_block_size, chunk)
-    return chunk % tb == 0
+    return _block_doubling_geometry_error(chunk, target_block_size) is None
 
 
 def solve_triangular_rhs(
@@ -260,22 +281,10 @@ class BlockDoublingSolver:
           target_block_size: Maximum diagonal block size reached by doubling (must
             be a power of two >= 16).
         """
-        if chunk < 32 or chunk % 32 or (chunk > 128 and chunk % 128):
-            raise ValueError(
-                "Block-doubling GDN requires chunk_size >= 32, divisible by 32, and"
-                f" divisible by 128 when > 128; got chunk_size={chunk}."
-            )
-        if target_block_size < 16 or (target_block_size & (target_block_size - 1)):
-            raise ValueError(
-                "target_block_size must be a power of two >= 16; got"
-                f" target_block_size={target_block_size}."
-            )
+        err = _block_doubling_geometry_error(chunk, target_block_size)
+        if err is not None:
+            raise ValueError(err)
         tb = min(target_block_size, chunk)
-        if chunk % tb:
-            raise ValueError(
-                f"chunk_size={chunk} must be divisible by effective target block size"
-                f" {tb}."
-            )
         if fp8_dtype is not None:
             fp8_dtype = jnp.dtype(fp8_dtype)
             if fp8_dtype not in _SUPPORTED_FP8_DTYPES:
