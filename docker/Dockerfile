@@ -7,6 +7,12 @@
 # before the first FROM so that a FROM line can read it.
 ARG BUILD_VLLM_RS=false
 
+# Whether to include rvllm, the native Rust serving runtime, in the images
+# (docker/build_image.sh --experimental-rvllm-url URL). Declared before the
+# first FROM so that a FROM line can read it.
+ARG WITH_EXPERIMENTAL_RVLLM=false
+ARG EXPERIMENTAL_RVLLM_DOWNLOAD_URL=""
+
 # vllm-router (vllm-project/router), the prefill/decode router the
 # disaggregated benchmarks put in front of an engine pair. Built from source
 # in a stage of its own; the pin is a build arg so a run can try another
@@ -75,6 +81,42 @@ WORKDIR /out
 # The flag picks one of the two; BuildKit builds only the stage picked.
 FROM vllm-rs-${BUILD_VLLM_RS} AS vllm-rs
 
+# rvllm, the native Rust serving runtime, included when WITH_EXPERIMENTAL_RVLLM=true.
+# Off by default. EXPERIMENTAL_RVLLM_DOWNLOAD_URL is a location holding `rvllm`
+# and its `metadata.json`, the same as the launcher's --rvllm-binary location
+# (src/vllm_torchtpu/experimental/rust/README.md). The binary is checked against
+# the sha256 in metadata.json and run once.
+FROM python:3.12-slim-bookworm AS rvllm-true
+
+RUN apt-get update && apt-get install -y curl && rm -rf /var/lib/apt/lists/*
+
+ARG EXPERIMENTAL_RVLLM_DOWNLOAD_URL
+WORKDIR /out
+# TODO: support private gs:// buckets; a gs:// location is fetched over public
+# HTTPS.
+RUN set -e; \
+    url="${EXPERIMENTAL_RVLLM_DOWNLOAD_URL%/}"; \
+    case "${url}" in \
+      https://*) ;; \
+      gs://*) url="https://storage.googleapis.com/${url#gs://}" ;; \
+      "") echo "EXPERIMENTAL_RVLLM_DOWNLOAD_URL must be set when WITH_EXPERIMENTAL_RVLLM=true" >&2; exit 1 ;; \
+      *) echo "EXPERIMENTAL_RVLLM_DOWNLOAD_URL must be https:// or gs://: ${url}" >&2; exit 1 ;; \
+    esac; \
+    curl -fsSL "${url}/metadata.json" -o /tmp/rvllm-metadata.json; \
+    curl -fsSL "${url}/rvllm" -o /out/rvllm; \
+    sha="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["sha256"])' /tmp/rvllm-metadata.json)"; \
+    echo "${sha}  /out/rvllm" | sha256sum -c -; \
+    rm /tmp/rvllm-metadata.json; \
+    chmod 0755 /out/rvllm; \
+    /out/rvllm --version
+
+# WITH_EXPERIMENTAL_RVLLM=false: no rvllm binary.
+FROM python:3.12-slim-bookworm AS rvllm-false
+WORKDIR /out
+
+# The flag picks one of the two; BuildKit builds only the stage picked.
+FROM rvllm-${WITH_EXPERIMENTAL_RVLLM} AS rvllm
+
 # Variant 1: The Runtime (Base Image with pre-installed dependencies)
 # This variant provides the core runtime environment with all external dependencies
 # (including torch-tpu) pre-installed.
@@ -125,7 +167,8 @@ ENV UV_TORCH_BACKEND=cpu
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv pip install --system \
       -r pyproject.toml \
-      --group vllm
+      --group vllm \
+      --extra multimodal
 
 # The Rust frontend, with BUILD_VLLM_RS=true: on PATH, and inside the vllm
 # package, where vLLM's build would install it and where
@@ -138,6 +181,9 @@ RUN if [ -e /usr/local/bin/vllm-rs ]; then \
       test -d "$pkg" && \
       ln -s /usr/local/bin/vllm-rs "$pkg/vllm-rs"; \
     fi
+
+# The native Rust serving runtime (rvllm), with WITH_EXPERIMENTAL_RVLLM=true: on PATH.
+COPY --from=rvllm /out/ /usr/local/bin/
 
 
 # Variant 2: The CI Environment (CI/CD Variant)
@@ -184,14 +230,15 @@ FROM ci AS dev
 # Pre-install test and benchmarking dependencies before copying full source tree
 # so that changes to folders like src/ or tests/ do not invalidate the
 # dependency installation layer cache.
-# --group vllm keeps vLLM (already installed in base) in this resolution, so
-# the test/benchmarking deps cannot move shared packages outside vLLM's pins.
+# --group vllm and --extra multimodal keep base's packages in this resolution,
+# so the test/benchmarking deps cannot move them outside their pins.
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv pip install --system \
       -r pyproject.toml \
       --group vllm \
       --group test \
-      --extra benchmarking
+      --extra benchmarking \
+      --extra multimodal
 
 COPY . .
 
