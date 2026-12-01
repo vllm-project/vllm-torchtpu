@@ -230,37 +230,39 @@ def _snapshot(obj):
 
 
 # The Qwen3.5 siblings vLLM itself registers: the closest architectures our
-# registration could capture by mistake.
-OTHER_ARCHS = (
-    "Qwen3_5ForConditionalGeneration",
-    "Qwen3_5ForCausalLM",
-    "Qwen3_5MoeForCausalLM",
-)
+# registration could capture by mistake. Each maps to the hook class vLLM 0.33
+# registers for it in vllm.model_executor.models.config.MODELS_CONFIG_MAP.
+UPSTREAM_HOOKS = {
+    "Qwen3_5ForConditionalGeneration": "Qwen3_5ForConditionalGenerationConfig",
+    "Qwen3_5ForCausalLM": "Qwen3_5ForCausalLMConfig",
+    "Qwen3_5MoeForCausalLM": "Qwen3_5ForCausalLMConfig",
+}
+OTHER_ARCHS = tuple(UPSTREAM_HOOKS)
 
 
 @pytest.mark.parametrize("arch", OTHER_ARCHS)
 @pytest.mark.parametrize("kv_role", ["kv_consumer", "kv_producer", None])
 def test_other_models_resolve_exactly_as_on_main(restore_config_map, arch, kv_role):
-    """Base vs head: vLLM's own dispatch (VllmConfig.try_verify_and_update_config)
-    over the config map main has (vLLM's Qwen3.5 hook for our architecture) and
-    over the map after register_models(). A model that is not ours must come
-    out identical, field for field."""
+    """Expected: the sibling's own vLLM hook class, taken from
+    vllm.model_executor.models.config, applied to a fresh config (plus the
+    flag vLLM's dispatch sets). Actual: vLLM's dispatch
+    (VllmConfig.try_verify_and_update_config) after register_models(). A model
+    that is not ours must come out identical, field for field; a registration
+    that captured the sibling would apply the Qwen3.5 defaults (the 128-token
+    unit on the kv_producer case)."""
     from vllm.config import VllmConfig
+    from vllm.model_executor.models import config as vllm_model_configs
+
+    expected = _vllm_config(arch, kv_role=kv_role)
+    upstream = getattr(vllm_model_configs, UPSTREAM_HOOKS[arch])
+    assert not issubclass(upstream, TPUQwen35MoeConfig)
+    upstream.verify_and_update_config(expected)
+    expected.model_config.config_updated = True
 
     register_models()
-    head_map = dict(MODELS_CONFIG_MAP)
-    base_map = dict(head_map)
-    for ours in settings.ARCHITECTURES:
-        base_map[ours] = Qwen3_5ForConditionalGenerationConfig
-
-    results = []
-    for config_map in (base_map, head_map):
-        MODELS_CONFIG_MAP.clear()
-        MODELS_CONFIG_MAP.update(config_map)
-        cfg = _vllm_config(arch, kv_role=kv_role)
-        VllmConfig.try_verify_and_update_config(cfg)
-        results.append(_snapshot(cfg))
-    assert results[0] == results[1]
+    actual = _vllm_config(arch, kv_role=kv_role)
+    VllmConfig.try_verify_and_update_config(actual)
+    assert _snapshot(actual) == _snapshot(expected)
 
 
 def test_our_model_resolves_through_the_hook(restore_config_map):
