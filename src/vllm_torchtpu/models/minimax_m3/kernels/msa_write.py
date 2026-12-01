@@ -49,6 +49,7 @@ _LANES = 128
 # Batches `write_fp4_runs` stages whole in VMEM: (2G + 2) folds of
 # ``2S + T + 8`` 32-bit rows plus the bf16 keys, ~3 MiB at G = 2.
 _FP4_MAX_TOKENS = 512
+_BF16_TILE_ROWS = 16
 
 
 class Rows(NamedTuple):
@@ -549,12 +550,11 @@ def _fp4_kernel(*refs, row0: int, **kw):
 
 
 def fp4_fits(kv_cache, scale_pages, row0, k, v, index_k) -> bool:
-    """Whether `write_fp4_runs` takes these writes: a decode-sized batch of
-    whole bf16 tiles, 128-wide bf16 heads, the K/V scale rows inside the page."""
+    """Whether `write_fp4_runs` takes these writes: a decode-sized batch,
+    128-wide bf16 heads, the K/V scale rows inside the page."""
     num_tokens, num_heads, width = k.shape
     return (
         0 < num_tokens <= _FP4_MAX_TOKENS
-        and num_tokens % 16 == 0
         and width == index_k.shape[-1] == _LANES
         and all(x.dtype == jnp.bfloat16 for x in (k, v, index_k))
         and row0 + 2 * num_heads <= min(scale_pages.shape[1], _LANES)
@@ -585,7 +585,7 @@ def write_fp4_runs(
     page_size = rows_per_page * 32 // 4
     if not fp4_fits(kv_cache, scale_pages, row0, k, v, index_k):
         raise ValueError(
-            f"write_fp4_runs takes <= {_FP4_MAX_TOKENS} tokens (a multiple of 16) "
+            f"write_fp4_runs takes <= {_FP4_MAX_TOKENS} tokens "
             f"of bf16 {_LANES}-wide heads, got k {k.shape} {k.dtype}"
         )
     specs = (
@@ -594,8 +594,13 @@ def write_fp4_runs(
         _ValuesSpec(2 * num_heads, row0),
     )
     caches = [kv_cache, index_cache, scale_pages]
-    buffer_rows = 2 * page_size + num_tokens + 8
-    inputs = [k.reshape(num_tokens, -1), v.reshape(num_tokens, -1), index_k]
+    # Staged as whole bf16 (16, 128) tiles: rows past the batch are in no run.
+    staged_tokens = -(-num_tokens // _BF16_TILE_ROWS) * _BF16_TILE_ROWS
+    buffer_rows = 2 * page_size + staged_tokens + 8
+    inputs = [
+        jnp.pad(x.reshape(num_tokens, -1), ((0, staged_tokens - num_tokens), (0, 0)))
+        for x in (k, v, index_k)
+    ]
     pages_scratch = [pltpu.VMEM((_DEPTH,) + c.shape[1:], c.dtype) for c in caches]
     scratch = [pltpu.VMEM(x.shape, x.dtype) for x in inputs]
     scratch += [pltpu.SemaphoreType.DMA((1,))]
@@ -614,8 +619,8 @@ def write_fp4_runs(
         row0=row0,
         specs=specs,
         page_size=page_size,
-        num_tokens=num_tokens,
-        window=num_tokens,
+        num_tokens=staged_tokens,
+        window=staged_tokens,
         has_lanes=True,
     )
     # XLA's run tables: every layer's write of a step shares one computation

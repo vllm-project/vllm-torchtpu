@@ -116,6 +116,9 @@ def test_write_fp4_matches_reference(monkeypatch, in_kernel, q_lens, num_tokens)
 @pytest.mark.parametrize(
     "q_lens,num_tokens,row0",
     [
+        ([8], 8, 0),  # staged with tile padding
+        ([8] * 3, 24, 2),
+        ([8, 3], 11, 0),  # a run ending inside the padded tile
         ([8, 8], 16, 0),
         ([8] * 6, 48, 0),
         ([8] * 11, 96, 2),
