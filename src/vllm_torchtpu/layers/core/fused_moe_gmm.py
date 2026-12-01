@@ -1310,6 +1310,10 @@ def _fold_spec() -> int | None:
 
 
 _fold_logged: set[tuple[int, int]] = set()
+# Largest decode bucket the fold serves: the T=384 kernel (with all routed
+# rows or a 1024-row cap and 3 slots) exceeds scoped VMEM at compile time
+# (served S2, c48/c64 k=7 buckets). Larger steps run unfolded (same values).
+_FOLD_MAX_TOKENS = 256
 
 
 def _stream_fold_plan(
@@ -1332,6 +1336,7 @@ def _stream_fold_plan(
     rows = num_tokens * topk
     if (
         stream is None
+        or num_tokens > _FOLD_MAX_TOKENS
         or tc_shared
         or not (_BOUNDED_ONEHOT and _COUNTING_SORT and rows <= _SINGLE_SORT_MAX_ROWS)
         or envs.TPU_MOE_OWNER_OUTPUT_MODE.lower() == "on"

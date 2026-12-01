@@ -184,3 +184,31 @@ def test_fused_moe_func_fold_wiring(monkeypatch):
                 ref[t] += wb[t, k] * y[0]
     out = np.asarray(out.astype(jnp.float32))
     assert np.abs(out - ref).max() <= 2e-2 * np.abs(ref).max()
+
+
+def test_fold_plan_token_gate(monkeypatch):
+    """The fold serves decode buckets up to _FOLD_MAX_TOKENS (T=384 overflows
+    scoped VMEM at compile time); larger steps keep the unfolded path."""
+    from vllm_torchtpu.layers.core import fused_moe_gmm as M
+
+    monkeypatch.setenv("TPU_MOE_DECODE_STREAM_FOLD_COMBINE", "1")
+    monkeypatch.setenv("TPU_GMM_V2_DECODE_STREAM", "1536:3@2048")
+    monkeypatch.setattr(M, "_use_bounded_onehot", lambda *a: True)
+    monkeypatch.setattr(S, "eligible", lambda *a: None)
+    fp4, k, f, g = jnp.float4_e2m1fn, 6144, 3072, 16
+    w1 = jax.ShapeDtypeStruct((g, k, 2 * f), fp4)
+    w2 = jax.ShapeDtypeStruct((g, f, k), fp4)
+    s1 = jax.ShapeDtypeStruct((g, k // 128, 1, 2 * f), jnp.float32)
+    s2 = jax.ShapeDtypeStruct((g, f // 128, 1, k), jnp.float32)
+
+    def plan(t):
+        return M._stream_fold_plan(
+            jax.ShapeDtypeStruct((t, k), jnp.bfloat16), w1, w2, s1, s2,
+            jax.ShapeDtypeStruct((t, 4), jnp.bfloat16), topk=4,
+            activation="swigluoai", rhs_quant_dtype=None, padded_hidden_size=k,
+            onehot_moe_permute_threshold=2048, tc_shared=False,
+        )
+
+    assert plan(128) == (1536, 3, 512)
+    assert plan(256) == (1536, 3, 1024)
+    assert plan(384) is None and plan(512) is None
