@@ -190,4 +190,67 @@ def lean_step_block(indexed: dict, qsa: dict | None) -> Any:
             "q38 L1-L47F: the layer-47 sink export needs the D08 S1 lean block (VLLM_TPU_MK_UNION_LEAN / _BOUNDED / "
             f"_SLOT_BATCH); the indexed options build {type(base).__name__ if base is not None else 'MM / D14 block'}"
         )
-    return cls(**rest, **(qsa or {}), l47_sink=True)
+    return _hxp1a_build(cls, rest, qsa)  # q38 HXP1A: cls(**rest, **(qsa or {}), l47_sink=True) with L1-SELLOOP's select_owned engaged on it (end of module)
+
+
+# q38 HXP1A begin (P1a: the layer-47 fold composed with L1-SELLOOP and L1-QX; VLLM_TPU_MK_L47_FOLD stays the only gate)
+# `lean_step_block` routes the indexed options through qsa_full_idx.lean_step_block (which engages `select_owned` on its block and
+# picks the L1-QX subclass when `qx_early` is present), then rebuilds that block's class with the sink export. Two compositions the
+# l01 decode env needs were refused (L1-DECIDE12 ALL48 rule-16 leg j-a28706f2):
+#   * L1-SELLOOP: `select_owned` is not a constructor option; `_hxp1a_build` takes it out and engages it on the rebuilt block, as
+#     qsa_full_idx.lean_step_block does. Bitwise by construction: the owned-slot loop runs the same owned slots in the same order
+#     with the same first / last flags, and the export rides `_compact` / `_qsplit_compact` of exactly those slots.
+#   * L1-QX: the QX subclasses of the S1 lean / L1-IDX blocks get their fold classes below. The export's scratch (`qs_row`,
+#     `qs_sem`) and the early q exchange's buffers / semaphores (`qd_q` / `qdg_q`, `qd_[sr]sem0` / `qdg_[sr]sem0`) are disjoint;
+#     same descriptors, same values.
+import logging as _hxp1a_logging  # noqa: E402
+
+from .qsa_full_idx import (  # noqa: E402
+    QSAFullStepGroupIdxQxBlock,
+    QSAFullStepGroupLeanQxBlock,
+    QSAFullStepIdxQxBlock,
+    QSAFullStepLeanQxBlock,
+)
+
+
+class QSAFullStepL47FLeanQxBlock(_L47SinkMixin, QSAFullStepLeanQxBlock):
+    """MM's stage-C block (DCP 1 / 2) with the D08 S1 stages, X-DCP-QX-EARLY and the layer-47 sink export."""
+
+
+class QSAFullStepGroupL47FLeanQxBlock(_L47SinkMixin, QSAFullStepGroupLeanQxBlock):
+    """D14's DCP-4 group block with the D08 S1 stages, X-DCP-QX-EARLY and the layer-47 sink export."""
+
+
+class QSAFullStepL47FIdxQxBlock(_L47SinkMixin, QSAFullStepIdxQxBlock):
+    """The L1-IDX block (DCP 1 / 2) with X-DCP-QX-EARLY and the layer-47 sink export."""
+
+
+class QSAFullStepGroupL47FIdxQxBlock(_L47SinkMixin, QSAFullStepGroupIdxQxBlock):
+    """The L1-IDX DCP-4 group block with X-DCP-QX-EARLY and the layer-47 sink export (the l01 decode form's class)."""
+
+
+L47F_CLASSES.update({
+    QSAFullStepLeanQxBlock: QSAFullStepL47FLeanQxBlock,
+    QSAFullStepGroupLeanQxBlock: QSAFullStepGroupL47FLeanQxBlock,
+    QSAFullStepIdxQxBlock: QSAFullStepL47FIdxQxBlock,
+    QSAFullStepGroupIdxQxBlock: QSAFullStepGroupL47FIdxQxBlock,
+})
+HXP1A_TRACES: list = []  # (class name, select_owned, qx_early) per fold block built (tests / engagement)
+_HXP1A_LOGGED: set = set()
+
+
+def _hxp1a_build(cls: Any, rest: dict, qsa: dict | None) -> Any:
+    """`cls(**rest, **qsa, l47_sink=True)` with `select_owned` (L1-SELLOOP) taken out of `rest` and engaged on the built block."""
+    owned = int(rest.get("select_owned", 0) or 0)
+    blk = cls(**{k: v for k, v in rest.items() if k != "select_owned"}, **(qsa or {}), l47_sink=True)
+    if owned:
+        assert hasattr(blk, "engage_select_owned"), ("q38 HXP1A: select_owned needs the D08 S1 lean block", type(blk))
+        blk.engage_select_owned(owned)
+    rec = (type(blk).__name__, int(getattr(blk, "select_owned", 0) or 0), bool(getattr(blk, "qx_early", False)))
+    HXP1A_TRACES.append(rec)
+    if rec not in _HXP1A_LOGGED:
+        _HXP1A_LOGGED.add(rec)
+        _hxp1a_logging.getLogger("vllm." + __name__).info(
+            "q38 HXP1A L47F composed: block %s select_owned=%d qx_early=%s (layer-47 fold with L1-SELLOOP / L1-QX)", *rec)
+    return blk
+# q38 HXP1A end

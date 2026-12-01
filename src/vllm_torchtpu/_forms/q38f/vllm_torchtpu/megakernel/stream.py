@@ -355,7 +355,7 @@ class TwoRing:
             ord_l = b if sp.period == 1 else b * sp.period + lt_
             ords = (ord_b, ord_l)
             row = r - lo if dt is None else dt + (r - lo)
-            cond = jnp.logical_and(b < sp.L // sp.period, "dense" not in self.skip)
+            cond = jnp.logical_and(b < sp.L // sp.period, "dense" not in self.skip) if sp.L % sp.period == 0 else jnp.logical_and(g < sp.T_TOTAL, "dense" not in self.skip)  # q38 HXP1A: port of dongruizi 634f1b7e36 (MM): a partial last cycle (L % period != 0, the L47F 3..47 kernel) refills by T_TOTAL like `fetch`; L % period == 0 keeps this line's original guard
             if len(groups) > 1:
                 hit = dt == vs[0]
                 for v in vs[1:]:

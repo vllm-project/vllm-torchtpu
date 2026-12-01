@@ -335,7 +335,7 @@ def plan(
     t_cycle = sum(c_b * t_b for c_b, t_b in zip(branch_counts, branch_tiles_list))
     T_TOTAL = (g.L // period) * t_cycle + sum(  # q38 L1-L47F: + the partial last cycle's tiles (0 when L % period == 0)
         min(c_b, max(0, g.L % period - sum(branch_counts[:i]))) * t_b for i, (c_b, t_b) in enumerate(zip(branch_counts, branch_tiles_list)))
-    assert g.L % period == 0 or not tiles.rel_fetch, "q38 L1-L47F: a partial last cycle needs rel_fetch off (fetch_rel stops at L // period)"
+    # q38 HXP1A: the L1-L47F assert (a partial last cycle needs rel_fetch off) is dropped: stream.TwoRing.fetch_rel refills a partial last cycle by T_TOTAL (port of dongruizi 634f1b7e36, MM)
 
     lay: dict[str, tuple[int, int]] = {}
     offset = 0
