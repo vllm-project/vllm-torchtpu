@@ -369,6 +369,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_DCP_EXCHANGE_ASYNC: bool = False
     TPU_MINIMAX_M3_HP_EXCHANGE_OVERLAP_INDEXER: bool = False
     TPU_MINIMAX_M3_DCP_EXCHANGE_SCALES: bool = False
+    TPU_MINIMAX_M3_DCP_EXCHANGE_K22: str = ""
     TPU_MINIMAX_M3_MSA_PAGE_CACHE_SORT: str = ""
     TPU_MINIMAX_M3_MSA_PAGE_CACHE_WIDTHS: str = ""
     TPU_MINIMAX_M3_MSA_PREFILL_PRECISION: str = ""
@@ -2531,6 +2532,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # the asynchronous copies.
     "TPU_MINIMAX_M3_DCP_EXCHANGE_SCALES": env_bool(
         "TPU_MINIMAX_M3_DCP_EXCHANGE_SCALES", default=False
+    ),
+    # K22 (with SCALES=1, sync, not DIRECT): the page exchange by
+    # `msa_dcp_heads.exchange_head_pages_k22` ("+"-joined items: v<K> stage
+    # whole own pages in K VMEM slots, a<A> loads ahead, c<N> forward N slots
+    # per copy, i<N> in flight; pc/pv/nf timing probes). Same outputs.
+    "TPU_MINIMAX_M3_DCP_EXCHANGE_K22": lambda: os.getenv(
+        "TPU_MINIMAX_M3_DCP_EXCHANGE_K22", ""
     ),
     # MiniMax M3 MSA prefill page cache table (`msa_attention_lse._page_cache`):
     # how its sorts run. Empty keeps three stable sorts (two of two operands);
