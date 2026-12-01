@@ -1,3 +1,17 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 # Adapted from sglang-jax epic/glm_5_2 at c948bdda9 for the TorchTPU EP mesh.
 """Fused EP MoE v2 kernel — Strix-style double-buffer expert FFN.
 
@@ -14,7 +28,6 @@ from __future__ import annotations
 
 import functools
 import math
-import os
 from dataclasses import dataclass
 
 import jax
@@ -22,6 +35,8 @@ import jax.numpy as jnp
 from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
+
+from vllm_torchtpu import envs
 
 P = jax.sharding.PartitionSpec
 cdiv = pl.cdiv
@@ -117,14 +132,9 @@ def activation_fn(acc1, acc3, act_fn, swiglu_limit=None):
     return act * acc3
 
 
-def _env_bool(name: str, default: bool = False) -> bool:
-    val = os.getenv(name)
-    if val is None:
-        return default
-    return val.strip().lower() in ("1", "true", "t", "yes", "y", "on")
-
-
-def _align_local_tokens_for_decode(local_num_tokens: int, *, enable_act_quant: bool = False) -> int:
+def _align_local_tokens_for_decode(
+    local_num_tokens: int, *, enable_act_quant: bool = False
+) -> int:
     if local_num_tokens <= 0:
         raise ValueError(f"Expected {local_num_tokens=} > 0.")
     # TPU Mosaic lowering needs the token x hidden tile shape to preserve the
@@ -164,7 +174,6 @@ def ref_moe(
     w3_scale=None,
 ):
     num_tokens = tokens.shape[0]
-    hidden_size = tokens.shape[1]
     num_experts = w1.shape[0]
 
     tokens_f32 = tokens.astype(jnp.float32)
@@ -187,14 +196,20 @@ def ref_moe(
             weight = float(topk_weights[t_id, k_id])
             x = tokens_f32[t_id : t_id + 1]
             gate = x @ _dequant(
-                w1[e_id], w1_scale[e_id] if w1_scale is not None else None, quant_block_k
+                w1[e_id],
+                w1_scale[e_id] if w1_scale is not None else None,
+                quant_block_k,
             )
             up = x @ _dequant(
-                w3[e_id], w3_scale[e_id] if w3_scale is not None else None, quant_block_k
+                w3[e_id],
+                w3_scale[e_id] if w3_scale is not None else None,
+                quant_block_k,
             )
             act = activation_fn(gate, up, act_fn, swiglu_limit)
             out = act @ _dequant(
-                w2[e_id], w2_scale[e_id] if w2_scale is not None else None, quant_block_k
+                w2[e_id],
+                w2_scale[e_id] if w2_scale is not None else None,
+                quant_block_k,
             )
             output = output.at[t_id].add(out[0] * weight)
 
@@ -230,8 +245,9 @@ def validate_fused_moe_block_config(
     block_config: FusedMoEBlockConfig,
 ):
     bc = block_config.effective_for(num_tokens=num_tokens, ep_size=ep_size)
-    bt, bf, btc, bse = bc.bt, bc.bf, bc.btc, bc.bse
+    bt, bf, btc = bc.bt, bc.bf, bc.btc
     bts = bc.bts
+    assert bts is not None  # effective_for resolves the tile size.
 
     local_num_tokens = num_tokens // ep_size
     if local_num_tokens % bt != 0:
@@ -372,22 +388,16 @@ def _fused_ep_moe_kernel(
         and fixed_gather_banks < num_bt
     )
     _gather_bank_count = fixed_gather_banks if use_fixed_gather_banks else num_bt
-    num_bt_banks = _gather_bank_count if use_gather_bank else (2 if use_bt_scatter_bank else 1)
+    num_bt_banks = (
+        _gather_bank_count if use_gather_bank else (2 if use_bt_scatter_bank else 1)
+    )
     # Km (metadata/topk depth) read from the metadata SMEM alloc: Km=K+1 on the
     # fixed path, else == num_bt_banks. Keeps inner/outer bank depths in sync.
     smem_banks = t2e_routing_x2_smem.shape[0] if use_gather_bank else 2
-    if use_bt_banking:
-        expert_buffer_count = a2a_s_x2_hbm.shape[1]
-        a2a_max_tokens = a2a_s_x2_hbm.shape[2]
-    else:
-        expert_buffer_count = a2a_s_x2_hbm.shape[0]
-        a2a_max_tokens = a2a_s_x2_hbm.shape[1]
+    expert_buffer_count = a2a_s_x2_hbm.shape[1 if use_bt_banking else 0]
     assert expert_buffer_count >= 1
     assert expert_buffer_count <= local_num_experts
-    if use_gather_bank:
-        num_experts = a2a_g_hbm.shape[1]
-    else:
-        num_experts = a2a_g_hbm.shape[0]
+    num_experts = a2a_g_hbm.shape[1 if use_gather_bank else 0]
     padded_num_experts = d2e_count_x2_smem.shape[-1]
     routing_smem_top_k = t2e_routing_x2_smem.shape[-1]
     assert padded_num_experts == align_to(num_experts, 128)
@@ -439,12 +449,18 @@ def _fused_ep_moe_kernel(
     # This is a legality guard, not a tuning flag. The rolling slot reuse below
     # is valid only when next expert bf0 lands in slot0 and will not be clobbered
     # by another bts tile of the current expert.
-    can_cross_expert_prefetch = enable_cross_expert_prefetch and num_bf >= 2 and num_bf % 2 == 0
+    can_cross_expert_prefetch = (
+        enable_cross_expert_prefetch and num_bf >= 2 and num_bf % 2 == 0
+    )
     # Same legality envelope as cross-expert prefetch: this experiment reuses
     # W1/W3 VMEM slots before W2 is dead. W1/W3 are dead after gate/up in both
     # direct and dequant paths.
-    can_split_w13_w2_prefetch = can_cross_expert_prefetch and not full_cross_expert_prefetch
-    can_full_cross_expert_prefetch = can_cross_expert_prefetch and full_cross_expert_prefetch
+    can_split_w13_w2_prefetch = (
+        can_cross_expert_prefetch and not full_cross_expert_prefetch
+    )
+    can_full_cross_expert_prefetch = (
+        can_cross_expert_prefetch and full_cross_expert_prefetch
+    )
     can_bt_scatter_overlap = use_bt_scatter_bank
 
     se_inter_size = 0
@@ -557,7 +573,6 @@ def _fused_ep_moe_kernel(
     # Copies routing + metadata into SMEM via VMEM staging (HBM→VMEM→SMEM).
     @jax.named_scope("all_reduce_metadata")
     def all_reduce_metadata(*, bt_id, bt_sem_id, t2e_routing):
-
         offsets_sem = local_sems.at[bt_sem_id, 8]
         routing_sem = local_sems.at[bt_sem_id, 9]
         # Keep the direct-all-gather mailbox alive for the full kernel. Two
@@ -621,8 +636,12 @@ def _fused_ep_moe_kernel(
             def _md_push(step, _):
                 peer_id = (my_id + step) % jnp.int32(num_devices)
                 pltpu.make_async_remote_copy(
-                    src_ref=d2e_count_vmem.at[my_id, pl.ds(0, 1), pl.ds(0, padded_num_experts)],
-                    dst_ref=d2e_count_vmem.at[my_id, pl.ds(0, 1), pl.ds(0, padded_num_experts)],
+                    src_ref=d2e_count_vmem.at[
+                        my_id, pl.ds(0, 1), pl.ds(0, padded_num_experts)
+                    ],
+                    dst_ref=d2e_count_vmem.at[
+                        my_id, pl.ds(0, 1), pl.ds(0, padded_num_experts)
+                    ],
                     send_sem=md_send_sem,
                     recv_sem=md_recv_sem,
                     device_id=get_mesh_device_id(peer_id),
@@ -634,10 +653,18 @@ def _fused_ep_moe_kernel(
 
             def _md_drain(step, _):
                 recv_slot = (my_id + step) % jnp.int32(num_devices)
-                recv_ref = d2e_count_vmem.at[recv_slot, pl.ds(0, 1), pl.ds(0, padded_num_experts)]
-                pltpu.make_async_copy(src_ref=recv_ref, dst_ref=recv_ref, sem=md_recv_sem).wait()
-                send_ref = d2e_count_vmem.at[my_id, pl.ds(0, 1), pl.ds(0, padded_num_experts)]
-                pltpu.make_async_copy(src_ref=send_ref, dst_ref=send_ref, sem=md_send_sem).wait()
+                recv_ref = d2e_count_vmem.at[
+                    recv_slot, pl.ds(0, 1), pl.ds(0, padded_num_experts)
+                ]
+                pltpu.make_async_copy(
+                    src_ref=recv_ref, dst_ref=recv_ref, sem=md_recv_sem
+                ).wait()
+                send_ref = d2e_count_vmem.at[
+                    my_id, pl.ds(0, 1), pl.ds(0, padded_num_experts)
+                ]
+                pltpu.make_async_copy(
+                    src_ref=send_ref, dst_ref=send_ref, sem=md_send_sem
+                ).wait()
                 return None
 
             lax.fori_loop(1, num_devices, _md_drain, None, unroll=False)
@@ -694,8 +721,9 @@ def _fused_ep_moe_kernel(
             scatter_sends_set(a2a_bank_id, slot, jnp.int32(0))
 
     @jax.named_scope("a2a_scatter")
-    def start_a2a_scatter_batch_range(*, bt_sem_id, bt_start, a2a_bank_id, token_start, token_end):
-
+    def start_a2a_scatter_batch_range(
+        *, bt_sem_id, bt_start, a2a_bank_id, token_start, token_end
+    ):
         def _scatter_one_batch(t_id, _, bt_start=bt_start):
             src_t_id = bt_start + t_id
             for k_id in range(top_k):
@@ -709,7 +737,9 @@ def _fused_ep_moe_kernel(
                 is_local = recv_id == my_id
                 local_sz = lax.select(is_local, sz, jnp.int32(0))
                 remote_sz = lax.select(is_local, jnp.int32(0), sz)
-                expert_offsets_x2_smem[bt_sem_id, 0, e_id_safe] = offset + local_sz + remote_sz
+                expert_offsets_x2_smem[bt_sem_id, 0, e_id_safe] = (
+                    offset + local_sz + remote_sz
+                )
                 start = expert_starts_x2_smem[bt_sem_id, 0, e_id_safe] + offset
                 with jax.named_scope("a2a_scatter_remote_sends"):
                     cur_sends = scatter_sends_get(a2a_bank_id, e_sem_id_k)
@@ -719,7 +749,10 @@ def _fused_ep_moe_kernel(
 
                     @pl.when(local_sz != 0)
                     def _local_copy(
-                        src_t_id=src_t_id, start=start, local_sz=local_sz, e_sem_id_k=e_sem_id_k
+                        src_t_id=src_t_id,
+                        start=start,
+                        local_sz=local_sz,
+                        e_sem_id_k=e_sem_id_k,
                     ):
                         scatter_src = tokens_fp8_hbm if enable_act_quant else tokens_hbm
                         pltpu.make_async_copy(
@@ -741,7 +774,9 @@ def _fused_ep_moe_kernel(
                         scatter_src = tokens_fp8_hbm if enable_act_quant else tokens_hbm
                         pltpu.make_async_remote_copy(
                             src_ref=scatter_src.at[pl.ds(src_t_id, remote_sz)],
-                            dst_ref=a2a_s_ref(a2a_bank_id, e_sem_id_k, start, remote_sz),
+                            dst_ref=a2a_s_ref(
+                                a2a_bank_id, e_sem_id_k, start, remote_sz
+                            ),
                             send_sem=scatter_send_sem(a2a_bank_id, e_sem_id_k),
                             recv_sem=scatter_recv_sem(a2a_bank_id, e_sem_id_k),
                             device_id=get_mesh_device_id(recv_id),
@@ -766,7 +801,6 @@ def _fused_ep_moe_kernel(
 
     @jax.named_scope("a2a_scatter_send_wait")
     def wait_a2a_scatter_send_batch(*, a2a_bank_id):
-
         def _wait_one(slot, _):
             scatter_send_sz = scatter_sends_get(a2a_bank_id, slot)
 
@@ -801,7 +835,9 @@ def _fused_ep_moe_kernel(
     # ===== A2A gather (static for loop, prefix sum, dst position 0) =====
 
     @jax.named_scope("a2a_gather")
-    def start_a2a_gather(*, bt_sem_id, e_sem_id, local_e_id, a2a_bank_id, gather_bank_id):
+    def start_a2a_gather(
+        *, bt_sem_id, e_sem_id, local_e_id, a2a_bank_id, gather_bank_id
+    ):
         my_e_id = my_id * local_num_experts + local_e_id
         start = 0
         for recv_id in range(num_devices):
@@ -846,7 +882,9 @@ def _fused_ep_moe_kernel(
 
             start += sz
 
-    def wait_a2a_gather_send(*, bt_sem_id, e_sem_id, local_e_id, a2a_bank_id, gather_bank_id):
+    def wait_a2a_gather_send(
+        *, bt_sem_id, e_sem_id, local_e_id, a2a_bank_id, gather_bank_id
+    ):
         if num_devices <= 1:
             return
         my_e_id = my_id * local_num_experts + local_e_id
@@ -867,7 +905,6 @@ def _fused_ep_moe_kernel(
 
     @jax.named_scope("a2a_gather_recv_wait")
     def wait_a2a_gather_recv_all(*, bt_sem_id, gather_bank_id):
-
         def _wait_one_gather_recv(e_id):
             sz = d2e_count_x2_smem[bt_sem_id, my_id, 0, e_id]
 
@@ -1053,7 +1090,9 @@ def _fused_ep_moe_kernel(
                 priority=1,
             )
 
-    def start_prefetch_expert_gr(bt_sem_id, local_e_id, *, slot, enabled=True, priority=1):
+    def start_prefetch_expert_gr(
+        bt_sem_id, local_e_id, *, slot, enabled=True, priority=1
+    ):
         # Global-rolling variant: unlike start_prefetch_expert_bf0 it does NOT
         # gate on can_cross_expert_prefetch (which is False at num_bf==1), takes
         # an explicit destination slot, and fetches the FULL w1/w3/w2 (single bf
@@ -1062,7 +1101,8 @@ def _fused_ep_moe_kernel(
         safe = jnp.minimum(local_e_id, jnp.int32(local_num_experts - 1))
         e_id = my_id * local_num_experts + safe
         has = jnp.logical_and(
-            jnp.logical_and(enabled, local_e_valid), expert_sizes_x2_smem[bt_sem_id, 0, e_id] > 0
+            jnp.logical_and(enabled, local_e_valid),
+            expert_sizes_x2_smem[bt_sem_id, 0, e_id] > 0,
         )
 
         @pl.when(has)
@@ -1081,15 +1121,19 @@ def _fused_ep_moe_kernel(
             return
         for p in range(t_packing):
 
-            def _dq_w1(sg_id, _):
+            def _dq_w1(sg_id, _, *, p=p):
                 sg_off = sg_id * quant_block_k
-                w_fp8 = b_w1_x2_vmem[slot, p, pl.ds(sg_off, quant_block_k), pl.ds(0, bf)]
+                w_fp8 = b_w1_x2_vmem[
+                    slot, p, pl.ds(sg_off, quant_block_k), pl.ds(0, bf)
+                ]
                 s = b_w1_scale_x2_vmem[slot, p, pl.ds(sg_id, 1), 0, pl.ds(0, bf)]
                 s = s.reshape(1, bf)
                 w_bf16 = (
                     w_fp8.astype(jnp.float32) * jnp.broadcast_to(s, (quant_block_k, bf))
                 ).astype(jnp.bfloat16)
-                b_w1_dq_vmem.at[p, pl.ds(sg_off, quant_block_k), pl.ds(0, bf)][...] = w_bf16
+                b_w1_dq_vmem.at[p, pl.ds(sg_off, quant_block_k), pl.ds(0, bf)][...] = (
+                    w_bf16
+                )
                 return None
 
             lax.fori_loop(0, n_sg, _dq_w1, None, unroll=n_sg)
@@ -1100,15 +1144,19 @@ def _fused_ep_moe_kernel(
             return
         for p in range(t_packing):
 
-            def _dq_w3(sg_id, _):
+            def _dq_w3(sg_id, _, *, p=p):
                 sg_off = sg_id * quant_block_k
-                w_fp8 = b_w3_x2_vmem[slot, p, pl.ds(sg_off, quant_block_k), pl.ds(0, bf)]
+                w_fp8 = b_w3_x2_vmem[
+                    slot, p, pl.ds(sg_off, quant_block_k), pl.ds(0, bf)
+                ]
                 s = b_w3_scale_x2_vmem[slot, p, pl.ds(sg_id, 1), 0, pl.ds(0, bf)]
                 s = s.reshape(1, bf)
                 w_bf16 = (
                     w_fp8.astype(jnp.float32) * jnp.broadcast_to(s, (quant_block_k, bf))
                 ).astype(jnp.bfloat16)
-                b_w3_dq_vmem.at[p, pl.ds(sg_off, quant_block_k), pl.ds(0, bf)][...] = w_bf16
+                b_w3_dq_vmem.at[p, pl.ds(sg_off, quant_block_k), pl.ds(0, bf)][...] = (
+                    w_bf16
+                )
                 return None
 
             lax.fori_loop(0, n_sg, _dq_w3, None, unroll=n_sg)
@@ -1119,15 +1167,20 @@ def _fused_ep_moe_kernel(
             return
         for p in range(out_packing):
 
-            def _dq_w2(sg_id, _):
+            def _dq_w2(sg_id, _, *, p=p):
                 sg_off = sg_id * quant_block_k
-                w_fp8 = b_w2_x2_vmem[slot, p, pl.ds(sg_off, quant_block_k), pl.ds(0, h_per_out)]
+                w_fp8 = b_w2_x2_vmem[
+                    slot, p, pl.ds(sg_off, quant_block_k), pl.ds(0, h_per_out)
+                ]
                 s = b_w2_scale_x2_vmem[slot, p, pl.ds(sg_id, 1), 0, pl.ds(0, h_per_out)]
                 s = s.reshape(1, h_per_out)
                 w_bf16 = (
-                    w_fp8.astype(jnp.float32) * jnp.broadcast_to(s, (quant_block_k, h_per_out))
+                    w_fp8.astype(jnp.float32)
+                    * jnp.broadcast_to(s, (quant_block_k, h_per_out))
                 ).astype(jnp.bfloat16)
-                b_w2_dq_vmem.at[p, pl.ds(sg_off, quant_block_k), pl.ds(0, h_per_out)][...] = w_bf16
+                b_w2_dq_vmem.at[p, pl.ds(sg_off, quant_block_k), pl.ds(0, h_per_out)][
+                    ...
+                ] = w_bf16
                 return None
 
             lax.fori_loop(0, n_sg2, _dq_w2, None, unroll=n_sg2)
@@ -1157,7 +1210,6 @@ def _fused_ep_moe_kernel(
             )
 
         def _run_active(_):
-
             dyn_sz_i32 = dyn_sz.astype(jnp.int32)
             num_bts_tiles = (dyn_sz_i32 + (bts - 1)) // bts
             num_btc_per_bts = bts // btc
@@ -1179,7 +1231,7 @@ def _fused_ep_moe_kernel(
                 tile_start = bts_id * bts
 
                 with jax.named_scope("expert_x_load"):
-                    # Load tokens for this bts tile once; weights reuse it across bf tiles.
+                    # Load tokens once per bts tile and reuse them across bf tiles.
                     pltpu.make_async_copy(
                         src_ref=a2a_s_ref(a2a_bank_id, e_sem_id, tile_start, bts),
                         dst_ref=b_x_vmem,
@@ -1200,14 +1252,14 @@ def _fused_ep_moe_kernel(
                         0,
                         h_per_t - 1,
                     ]
-                    b_x_scale_vmem.at[pl.ds(0, bts), pl.ds(0, 1)][...] = scale_f32[:, jnp.newaxis]
+                    b_x_scale_vmem.at[pl.ds(0, bts), pl.ds(0, 1)][...] = scale_f32[
+                        :, jnp.newaxis
+                    ]
                     b_x_vmem.at[
                         pl.ds(0, bts),
                         pl.ds(0, t_packing),
                         h_per_t - 1,
-                    ][
-                        ...
-                    ] = jnp.zeros((bts, t_packing), jnp.float8_e4m3fn)
+                    ][...] = jnp.zeros((bts, t_packing), jnp.float8_e4m3fn)
 
                 gr_next_prefetched = jnp.bool_(False)
                 if global_rolling_wb:
@@ -1227,10 +1279,14 @@ def _fused_ep_moe_kernel(
                         bt_sem_id,
                         next_local_e_id,
                         slot=other_slot,
-                        enabled=jnp.logical_and(has_next, num_bts_tiles == jnp.int32(1)),
+                        enabled=jnp.logical_and(
+                            has_next, num_bts_tiles == jnp.int32(1)
+                        ),
                     )
                 elif can_cross_expert_prefetch:
-                    use_prefetched_bf0 = jnp.logical_and(bf0_prefetched, bts_id == jnp.int32(0))
+                    use_prefetched_bf0 = jnp.logical_and(
+                        bf0_prefetched, bts_id == jnp.int32(0)
+                    )
 
                     @pl.when(jnp.logical_not(use_prefetched_bf0))
                     def _():
@@ -1261,7 +1317,7 @@ def _fused_ep_moe_kernel(
                     if direct_scaled_dot and w1_scale_hbm is not None and bt <= 16:
                         wait_fetch_w1(slot)
 
-                        def _gate_only_btc(btc_id, ___):
+                        def _gate_only_btc(btc_id, ___, *, slot=slot):
                             gate = jnp.zeros((btc, bf), dtype=jnp.float32)
                             with jax.named_scope("ffn1_gate"):
                                 for p_id in range(t_packing):
@@ -1269,13 +1325,20 @@ def _fused_ep_moe_kernel(
                                     def _ffn1_gate_sg(sg_id, gate_acc, _pid=p_id):
                                         sg_off = sg_id * ffn1_qbk
                                         x_slice = b_x_vmem[
-                                            pl.ds(btc_id * btc, btc), _pid, pl.ds(sg_off, ffn1_qbk)
+                                            pl.ds(btc_id * btc, btc),
+                                            _pid,
+                                            pl.ds(sg_off, ffn1_qbk),
                                         ]
                                         w1_tile = b_w1_x2_vmem[
-                                            slot, _pid, pl.ds(sg_off, ffn1_qbk), pl.ds(0, bf)
+                                            slot,
+                                            _pid,
+                                            pl.ds(sg_off, ffn1_qbk),
+                                            pl.ds(0, bf),
                                         ]
                                         d1 = jnp.dot(
-                                            x_slice, w1_tile, preferred_element_type=jnp.float32
+                                            x_slice,
+                                            w1_tile,
+                                            preferred_element_type=jnp.float32,
                                         )
                                         s1 = b_w1_scale_x2_vmem[
                                             slot, _pid, pl.ds(sg_id, 1), 0, pl.ds(0, bf)
@@ -1284,20 +1347,26 @@ def _fused_ep_moe_kernel(
                                             x_s = b_x_scale_vmem[
                                                 pl.ds(btc_id * btc, btc), pl.ds(0, 1)
                                             ]
-                                            return gate_acc + d1 * (x_s * s1[jnp.newaxis, :])
+                                            return gate_acc + d1 * (
+                                                x_s * s1[jnp.newaxis, :]
+                                            )
                                         return gate_acc + jnp.stack(
                                             [d1[i] * s1 for i in range(btc)], axis=0
                                         )
 
-                                    gate = lax.fori_loop(0, n_sg, _ffn1_gate_sg, gate, unroll=n_sg)
-                            b_gate_acc_vmem.at[pl.ds(btc_id * btc, btc), pl.ds(0, bf)][...] = gate
+                                    gate = lax.fori_loop(
+                                        0, n_sg, _ffn1_gate_sg, gate, unroll=n_sg
+                                    )
+                            b_gate_acc_vmem.at[pl.ds(btc_id * btc, btc), pl.ds(0, bf)][
+                                ...
+                            ] = gate
                             return None
 
                         lax.fori_loop(0, num_btc_per_bts, _gate_only_btc, None)
 
                         wait_fetch_w3(slot)
 
-                        def _up_only_btc(btc_id, ___):
+                        def _up_only_btc(btc_id, ___, *, slot=slot):
                             up = jnp.zeros((btc, bf), dtype=jnp.float32)
                             with jax.named_scope("ffn1_up"):
                                 for p_id in range(t_packing):
@@ -1305,13 +1374,20 @@ def _fused_ep_moe_kernel(
                                     def _ffn1_up_sg(sg_id, up_acc, _pid=p_id):
                                         sg_off = sg_id * ffn1_qbk
                                         x_slice = b_x_vmem[
-                                            pl.ds(btc_id * btc, btc), _pid, pl.ds(sg_off, ffn1_qbk)
+                                            pl.ds(btc_id * btc, btc),
+                                            _pid,
+                                            pl.ds(sg_off, ffn1_qbk),
                                         ]
                                         w3_tile = b_w3_x2_vmem[
-                                            slot, _pid, pl.ds(sg_off, ffn1_qbk), pl.ds(0, bf)
+                                            slot,
+                                            _pid,
+                                            pl.ds(sg_off, ffn1_qbk),
+                                            pl.ds(0, bf),
                                         ]
                                         d3 = jnp.dot(
-                                            x_slice, w3_tile, preferred_element_type=jnp.float32
+                                            x_slice,
+                                            w3_tile,
+                                            preferred_element_type=jnp.float32,
                                         )
                                         s3 = b_w3_scale_x2_vmem[
                                             slot, _pid, pl.ds(sg_id, 1), 0, pl.ds(0, bf)
@@ -1320,13 +1396,19 @@ def _fused_ep_moe_kernel(
                                             x_s = b_x_scale_vmem[
                                                 pl.ds(btc_id * btc, btc), pl.ds(0, 1)
                                             ]
-                                            return up_acc + d3 * (x_s * s3[jnp.newaxis, :])
+                                            return up_acc + d3 * (
+                                                x_s * s3[jnp.newaxis, :]
+                                            )
                                         return up_acc + jnp.stack(
                                             [d3[i] * s3 for i in range(btc)], axis=0
                                         )
 
-                                    up = lax.fori_loop(0, n_sg, _ffn1_up_sg, up, unroll=n_sg)
-                            b_up_acc_vmem.at[pl.ds(btc_id * btc, btc), pl.ds(0, bf)][...] = up
+                                    up = lax.fori_loop(
+                                        0, n_sg, _ffn1_up_sg, up, unroll=n_sg
+                                    )
+                            b_up_acc_vmem.at[pl.ds(btc_id * btc, btc), pl.ds(0, bf)][
+                                ...
+                            ] = up
                             return None
 
                         lax.fori_loop(0, num_btc_per_bts, _up_only_btc, None)
@@ -1335,7 +1417,7 @@ def _fused_ep_moe_kernel(
                         wait_fetch_w1(slot)
                         wait_fetch_w3(slot)
 
-                        def gate_up_btc_direct(btc_id, ___):
+                        def gate_up_btc_direct(btc_id, ___, *, slot=slot):
                             if per_channel and enable_act_quant:
                                 # per-channel scale is whole-K (p_id-invariant), so
                                 # fold it OUT of the t_packing loop: accumulate raw
@@ -1347,7 +1429,9 @@ def _fused_ep_moe_kernel(
                                 u_raw = jnp.zeros((btc, bf), dtype=jnp.float32)
                                 for p_id in range(t_packing):
                                     x_slice = b_x_vmem[
-                                        pl.ds(btc_id * btc, btc), p_id, pl.ds(0, ffn1_qbk)
+                                        pl.ds(btc_id * btc, btc),
+                                        p_id,
+                                        pl.ds(0, ffn1_qbk),
                                     ]
                                     w1_tile = b_w1_x2_vmem[
                                         slot, p_id, pl.ds(0, ffn1_qbk), pl.ds(0, bf)
@@ -1356,31 +1440,39 @@ def _fused_ep_moe_kernel(
                                         slot, p_id, pl.ds(0, ffn1_qbk), pl.ds(0, bf)
                                     ]
                                     g_raw = g_raw + jnp.dot(
-                                        x_slice, w1_tile, preferred_element_type=jnp.float32
+                                        x_slice,
+                                        w1_tile,
+                                        preferred_element_type=jnp.float32,
                                     )
                                     u_raw = u_raw + jnp.dot(
-                                        x_slice, w3_tile, preferred_element_type=jnp.float32
+                                        x_slice,
+                                        w3_tile,
+                                        preferred_element_type=jnp.float32,
                                     )
-                                x_s = b_x_scale_vmem[pl.ds(btc_id * btc, btc), pl.ds(0, 1)]
+                                x_s = b_x_scale_vmem[
+                                    pl.ds(btc_id * btc, btc), pl.ds(0, 1)
+                                ]
                                 s1 = b_w1_scale_x2_vmem[
                                     slot, 0, pl.ds(0, 1), 0, pl.ds(0, bf)
                                 ].reshape(bf)
                                 s3 = b_w3_scale_x2_vmem[
                                     slot, 0, pl.ds(0, 1), 0, pl.ds(0, bf)
                                 ].reshape(bf)
-                                b_gate_acc_vmem.at[pl.ds(btc_id * btc, btc), pl.ds(0, bf)][...] = (
-                                    g_raw * (x_s * s1[jnp.newaxis, :])
-                                )
-                                b_up_acc_vmem.at[pl.ds(btc_id * btc, btc), pl.ds(0, bf)][...] = (
-                                    u_raw * (x_s * s3[jnp.newaxis, :])
-                                )
+                                b_gate_acc_vmem.at[
+                                    pl.ds(btc_id * btc, btc), pl.ds(0, bf)
+                                ][...] = g_raw * (x_s * s1[jnp.newaxis, :])
+                                b_up_acc_vmem.at[
+                                    pl.ds(btc_id * btc, btc), pl.ds(0, bf)
+                                ][...] = u_raw * (x_s * s3[jnp.newaxis, :])
                                 return None
                             gate = jnp.zeros((btc, bf), dtype=jnp.float32)
                             up = jnp.zeros((btc, bf), dtype=jnp.float32)
                             with jax.named_scope("ffn1_gate_up"):
                                 for p_id in range(t_packing):
 
-                                    def _ffn1_sg_body(sg_id, carry):
+                                    def _ffn1_sg_body(
+                                        sg_id, carry, *, p_id=p_id, slot=slot
+                                    ):
                                         gate_acc, up_acc = carry
                                         sg_off = sg_id * ffn1_qbk
                                         x_slice = b_x_vmem[
@@ -1412,11 +1504,14 @@ def _fused_ep_moe_kernel(
                                             0,
                                             pl.ds(0, bf),
                                         ].reshape(bf)
+                                        x_s = 1.0
                                         if enable_act_quant:
                                             x_s = b_x_scale_vmem[
                                                 pl.ds(btc_id * btc, btc), pl.ds(0, 1)
                                             ]
-                                            gate_acc = gate_acc + d1 * (x_s * s1[jnp.newaxis, :])
+                                            gate_acc = gate_acc + d1 * (
+                                                x_s * s1[jnp.newaxis, :]
+                                            )
                                         else:
                                             gate_acc += jnp.stack(
                                                 [d1[i] * s1 for i in range(btc)], axis=0
@@ -1435,7 +1530,9 @@ def _fused_ep_moe_kernel(
                                             pl.ds(0, bf),
                                         ].reshape(bf)
                                         if enable_act_quant:
-                                            up_acc = up_acc + d3 * (x_s * s3[jnp.newaxis, :])
+                                            up_acc = up_acc + d3 * (
+                                                x_s * s3[jnp.newaxis, :]
+                                            )
                                         else:
                                             up_acc += jnp.stack(
                                                 [d3[i] * s3 for i in range(btc)], axis=0
@@ -1449,8 +1546,12 @@ def _fused_ep_moe_kernel(
                                         (gate, up),
                                         unroll=n_sg,
                                     )
-                            b_gate_acc_vmem.at[pl.ds(btc_id * btc, btc), pl.ds(0, bf)][...] = gate
-                            b_up_acc_vmem.at[pl.ds(btc_id * btc, btc), pl.ds(0, bf)][...] = up
+                            b_gate_acc_vmem.at[pl.ds(btc_id * btc, btc), pl.ds(0, bf)][
+                                ...
+                            ] = gate
+                            b_up_acc_vmem.at[pl.ds(btc_id * btc, btc), pl.ds(0, bf)][
+                                ...
+                            ] = up
                             return None
 
                         lax.fori_loop(0, num_btc_per_bts, gate_up_btc_direct, None)
@@ -1461,13 +1562,15 @@ def _fused_ep_moe_kernel(
                         dequant_w1(slot)
                         dequant_w3(slot)
 
-                        def gate_up_btc(btc_id, ___):
+                        def gate_up_btc(btc_id, ___, *, slot=slot):
                             gate = jnp.zeros((btc, bf), dtype=jnp.float32)
                             up = jnp.zeros((btc, bf), dtype=jnp.float32)
                             with jax.named_scope("ffn1_gate_up"):
                                 for p_id in range(t_packing):
                                     x_slice = b_x_vmem[
-                                        pl.ds(btc_id * btc, btc), p_id, pl.ds(0, h_per_t)
+                                        pl.ds(btc_id * btc, btc),
+                                        p_id,
+                                        pl.ds(0, h_per_t),
                                     ]
                                     w1_tile = (
                                         b_w1_dq_vmem[p_id]
@@ -1480,38 +1583,49 @@ def _fused_ep_moe_kernel(
                                         else b_w3_x2_vmem[slot, p_id]
                                     )
                                     gate += jnp.dot(
-                                        x_slice, w1_tile, preferred_element_type=jnp.float32
+                                        x_slice,
+                                        w1_tile,
+                                        preferred_element_type=jnp.float32,
                                     )
                                     up += jnp.dot(
-                                        x_slice, w3_tile, preferred_element_type=jnp.float32
+                                        x_slice,
+                                        w3_tile,
+                                        preferred_element_type=jnp.float32,
                                     )
-                            b_gate_acc_vmem.at[pl.ds(btc_id * btc, btc), pl.ds(0, bf)][...] = gate
-                            b_up_acc_vmem.at[pl.ds(btc_id * btc, btc), pl.ds(0, bf)][...] = up
+                            b_gate_acc_vmem.at[pl.ds(btc_id * btc, btc), pl.ds(0, bf)][
+                                ...
+                            ] = gate
+                            b_up_acc_vmem.at[pl.ds(btc_id * btc, btc), pl.ds(0, bf)][
+                                ...
+                            ] = up
                             return None
 
                         lax.fori_loop(0, num_btc_per_bts, gate_up_btc, None)
 
-                    if (not global_rolling_wb) and can_split_w13_w2_prefetch:
-                        if bf_id == num_bf - 2:
-                            next_has_prefetch = start_prefetch_expert_bf0(
-                                bt_sem_id,
-                                (
-                                    next_local_e_id
-                                    if next_local_e_id is not None
-                                    else local_e_id + jnp.int32(1)
-                                ),
-                                slot=slot,
-                                priority=1,
-                                enabled=(
-                                    jnp.logical_and(num_bts_tiles == jnp.int32(1), has_next)
-                                    if has_next is not None
-                                    else (num_bts_tiles == jnp.int32(1))
-                                ),
-                                include_w2=False,
-                            )
-                            next_bf0_prefetched = jnp.logical_or(
-                                next_bf0_prefetched, next_has_prefetch
-                            )
+                    if (
+                        not global_rolling_wb
+                        and can_split_w13_w2_prefetch
+                        and bf_id == num_bf - 2
+                    ):
+                        next_has_prefetch = start_prefetch_expert_bf0(
+                            bt_sem_id,
+                            (
+                                next_local_e_id
+                                if next_local_e_id is not None
+                                else local_e_id + jnp.int32(1)
+                            ),
+                            slot=slot,
+                            priority=1,
+                            enabled=(
+                                jnp.logical_and(num_bts_tiles == jnp.int32(1), has_next)
+                                if has_next is not None
+                                else (num_bts_tiles == jnp.int32(1))
+                            ),
+                            include_w2=False,
+                        )
+                        next_bf0_prefetched = jnp.logical_or(
+                            next_bf0_prefetched, next_has_prefetch
+                        )
 
                     # In w13 mode, next-expert W2 is intentionally not
                     # cross-prefetched here: its own prologue can start W2
@@ -1520,18 +1634,25 @@ def _fused_ep_moe_kernel(
                     dequant_w2(slot)
 
                     # Act+down — accumulate in VMEM f32 across bf tiles
-                    def act_down_btc(btc_id, ___):
+                    def act_down_btc(btc_id, ___, *, bf_id=bf_id, slot=slot):
                         use_direct_w2 = direct_scaled_dot and w2_scale_hbm is not None
+                        act = None
                         if not use_direct_w2:
-                            gate = b_gate_acc_vmem[pl.ds(btc_id * btc, btc), pl.ds(0, bf)]
-                            up_val = b_up_acc_vmem[pl.ds(btc_id * btc, btc), pl.ds(0, bf)]
+                            gate = b_gate_acc_vmem[
+                                pl.ds(btc_id * btc, btc), pl.ds(0, bf)
+                            ]
+                            up_val = b_up_acc_vmem[
+                                pl.ds(btc_id * btc, btc), pl.ds(0, bf)
+                            ]
                             with jax.named_scope("activation"):
                                 act = activation_fn(gate, up_val, act_fn, swiglu_limit)
                         with jax.named_scope("ffn2_down"):
                             for p_id in range(out_packing):
                                 if use_direct_w2:
 
-                                    def _ffn2_sg_body(sg_id, partial_acc):
+                                    def _ffn2_sg_body(
+                                        sg_id, partial_acc, *, p_id=p_id, slot=slot
+                                    ):
                                         sg_off = sg_id * ffn2_qbk
                                         gate_slice = b_gate_acc_vmem[
                                             pl.ds(btc_id * btc, btc),
@@ -1574,6 +1695,7 @@ def _fused_ep_moe_kernel(
                                         unroll=n_sg2,
                                     )
                                 else:
+                                    assert act is not None
                                     w2_tile = (
                                         b_w2_dq_vmem[p_id]
                                         if w2_scale_hbm is not None
@@ -1620,7 +1742,9 @@ def _fused_ep_moe_kernel(
                             ),
                             include_w2=True,
                         )
-                        next_bf0_prefetched = jnp.logical_or(next_bf0_prefetched, next_has_prefetch)
+                        next_bf0_prefetched = jnp.logical_or(
+                            next_bf0_prefetched, next_has_prefetch
+                        )
 
                 with jax.named_scope("expert_store"):
                     with jax.named_scope("expert_stage_writeback"):
@@ -1640,7 +1764,9 @@ def _fused_ep_moe_kernel(
                     with jax.named_scope("expert_store_dma"):
                         pltpu.make_async_copy(
                             src_ref=b_y_stage_vmem,
-                            dst_ref=a2a_s_acc_ref(a2a_bank_id, e_sem_id, tile_start, bts),
+                            dst_ref=a2a_s_acc_ref(
+                                a2a_bank_id, e_sem_id, tile_start, bts
+                            ),
                             sem=y_store_sem.at[0],
                         ).start()
                         wait_expert_store_slot(jnp.int32(0))
@@ -1669,7 +1795,6 @@ def _fused_ep_moe_kernel(
 
         @jax.named_scope("acc_load")
         def start_load_acc_bt(*, tile_start, buf_id):
-
             def _load_one(t_i, _):
                 t_id = tile_start + t_i
                 token_e0 = t2e_routing_x2_smem[bt_sem_id, t_id, 0]
@@ -1689,7 +1814,9 @@ def _fused_ep_moe_kernel(
 
                 @pl.when(jnp.logical_not(is_valid))
                 def _():
-                    zeros = jnp.zeros((1, out_packing, h_per_out), dtype=a2a_g_acc_vmem.dtype)
+                    zeros = jnp.zeros(
+                        (1, out_packing, h_per_out), dtype=a2a_g_acc_vmem.dtype
+                    )
                     for k_id in range(top_k):
                         a2a_g_acc_vmem.at[buf_id, k_id, pl.ds(t_i, 1)][...] = zeros
 
@@ -1699,12 +1826,13 @@ def _fused_ep_moe_kernel(
 
         @jax.named_scope("acc_load_wait")
         def wait_load_acc_bt(*, buf_id, tile_start):
-
             def _count_valid(t_i, acc):
                 token_e0 = t2e_routing_x2_smem[bt_sem_id, tile_start + t_i, 0]
                 return acc + (token_e0 >= 0).astype(jnp.int32)
 
-            num_valid = lax.fori_loop(0, acc_bt, _count_valid, jnp.int32(0), unroll=False)
+            num_valid = lax.fori_loop(
+                0, acc_bt, _count_valid, jnp.int32(0), unroll=False
+            )
 
             @pl.when(num_valid != 0)
             def _():
@@ -1715,7 +1843,9 @@ def _fused_ep_moe_kernel(
                     ).wait()
                     return None
 
-                lax.fori_loop(0, num_valid * jnp.int32(top_k), _wait_one, None, unroll=False)
+                lax.fori_loop(
+                    0, num_valid * jnp.int32(top_k), _wait_one, None, unroll=False
+                )
 
         def acc_gather_to_output(*, tile_start, out_offset, buf_id):
             output_tile = jnp.zeros((acc_bt, out_packing, h_per_out), dtype=jnp.float32)
@@ -1740,7 +1870,9 @@ def _fused_ep_moe_kernel(
                 output_tile = output_tile.reshape(acc_bt, hidden_size) + se_tile
 
             with jax.named_scope("acc_store_vmem"):
-                target[...] = output_tile.reshape(acc_bt, hidden_size).astype(output_hbm.dtype)
+                target[...] = output_tile.reshape(acc_bt, hidden_size).astype(
+                    output_hbm.dtype
+                )
 
         # The next buffer starts before this one is waited on. Separate DMA
         # counters prevent its completions from satisfying the current wait.
@@ -1757,7 +1889,9 @@ def _fused_ep_moe_kernel(
                 start_load_acc_bt(tile_start=next_start, buf_id=next_buf)
 
             wait_load_acc_bt(buf_id=curr_buf, tile_start=curr_start)
-            acc_gather_to_output(tile_start=curr_start, out_offset=i * acc_bt, buf_id=curr_buf)
+            acc_gather_to_output(
+                tile_start=curr_start, out_offset=i * acc_bt, buf_id=curr_buf
+            )
             return None
 
         lax.fori_loop(0, num_acc_tiles, run_acc_pipeline, None, unroll=False)
@@ -1883,8 +2017,12 @@ def _fused_ep_moe_kernel(
             # out_packing chunks of b_w2_scale_x2 (last dim = h_per_out).
             for p_id in range(out_packing):
                 pltpu.make_async_copy(
-                    src_ref=w2_shared_scale_hbm.at[pl.ds(0, 1), pl.ds(p_id * h_per_out, h_per_out)],
-                    dst_ref=b_w2_scale_x2_vmem.at[slot, p_id, 0, pl.ds(0, 1), pl.ds(0, h_per_out)],
+                    src_ref=w2_shared_scale_hbm.at[
+                        pl.ds(0, 1), pl.ds(p_id * h_per_out, h_per_out)
+                    ],
+                    dst_ref=b_w2_scale_x2_vmem.at[
+                        slot, p_id, 0, pl.ds(0, 1), pl.ds(0, h_per_out)
+                    ],
                     sem=local_sems.at[0, base + 2],
                 ).start()
 
@@ -1908,7 +2046,9 @@ def _fused_ep_moe_kernel(
                 (b_w2_scale_x2_vmem.at[slot, :, 0, :, :], base + 2),
             ]
         for ref, s in waits:
-            pltpu.make_async_copy(src_ref=ref, dst_ref=ref, sem=local_sems.at[0, s]).wait()
+            pltpu.make_async_copy(
+                src_ref=ref, dst_ref=ref, sem=local_sems.at[0, s]
+            ).wait()
 
     @jax.named_scope("shared_expert")
     def run_shared_expert_slice(block_id, bt_id, bt_sem_id, out_buf_id):
@@ -1936,6 +2076,7 @@ def _fused_ep_moe_kernel(
             se_w_quant = w1_shared_scale_hbm is not None
             be_dtype = b_x_vmem.dtype  # bf16 in Mode 2/3 (dequant/dot target)
 
+            s1 = s3 = 1.0
             if se_w_quant:
                 s1 = b_w1_scale_x2_vmem[slot, 0, 0, 0, pl.ds(0, bse)].reshape(1, bse)
                 s3 = b_w3_scale_x2_vmem[slot, 0, 0, 0, pl.ds(0, bse)].reshape(1, bse)
@@ -1961,9 +2102,12 @@ def _fused_ep_moe_kernel(
                 up_acc = up_acc * (ts * s3)
             # Mode 2/3: the dot already yields the correctly-scaled f32 result.
 
-            act = activation_fn(gate_acc, up_acc, act_fn, shared_swiglu_limit)  # (bt, bse) f32
+            act = activation_fn(
+                gate_acc, up_acc, act_fn, shared_swiglu_limit
+            )  # (bt, bse) f32
 
             # ----- FFN2 (down), accumulate into b_output -----
+            act_sc = 1.0
             if se_tok_fp8 and se_w_quant:
                 # Mode 1: requant act per-token -> fp8 for the fp8 x fp8 dot.
                 act_amax = jnp.max(jnp.abs(act), axis=-1, keepdims=True)  # (bt, 1)
@@ -1974,10 +2118,11 @@ def _fused_ep_moe_kernel(
 
             for p_id in range(out_packing):
                 w2 = b_w2_x2_vmem[slot, p_id, pl.ds(0, bse), pl.ds(0, h_per_out)]
+                s2 = 1.0
                 if se_w_quant:
-                    s2 = b_w2_scale_x2_vmem[slot, p_id, 0, 0, pl.ds(0, h_per_out)].reshape(
-                        1, h_per_out
-                    )
+                    s2 = b_w2_scale_x2_vmem[
+                        slot, p_id, 0, 0, pl.ds(0, h_per_out)
+                    ].reshape(1, h_per_out)
                 if se_tok_fp8 and se_w_quant:
                     d2 = jnp.dot(act_in, w2, preferred_element_type=jnp.float32)
                     partial = d2 * (act_sc * s2)
@@ -2009,9 +2154,7 @@ def _fused_ep_moe_kernel(
     # The quantize is pq-chunked so its f32 temp stays ~1MB (fits alongside SE).
     # Needs bt<=bts.
     use_per_bt_prequant = (
-        enable_act_quant
-        and bt <= bts
-        and not os.environ.get("SGLJAX_SKIP_PREQUANT")
+        enable_act_quant and bt <= bts and not envs.SGLJAX_SKIP_PREQUANT
     )
 
     # Chunk the quantize so the f32 intermediate stays small (a single (bt, hidden)
@@ -2046,9 +2189,9 @@ def _fused_ep_moe_kernel(
             x_scale = jnp.maximum(x_amax / jnp.float32(448.0), jnp.float32(1e-12))
             q = (chunk_f32 / x_scale).astype(jnp.float8_e4m3fn)
             b_x_vmem[pl.ds(off, pbt_chunk)] = q.reshape(pbt_chunk, t_packing, h_per_t)
-            b_x_vmem.bitcast(jnp.float32).at[pl.ds(off, pbt_chunk), 0, h_per_t - 1][...] = (
-                x_scale.reshape(pbt_chunk)
-            )
+            b_x_vmem.bitcast(jnp.float32).at[pl.ds(off, pbt_chunk), 0, h_per_t - 1][
+                ...
+            ] = x_scale.reshape(pbt_chunk)
         pltpu.make_async_copy(
             src_ref=b_x_vmem.at[pl.ds(0, bt)],
             dst_ref=tokens_fp8_hbm.at[pl.ds(bt_start, bt)],
@@ -2073,7 +2216,9 @@ def _fused_ep_moe_kernel(
         gather_bank_id = a2a_bank_for_bt(bt_id)
         next_bt_id = bt_id + jnp.int32(1)
         a2a_bank_id = a2a_bank_for_bt(bt_id)
-        out_buf_id = a2a_bank_for_bt(bt_id)  # b_output is K-deep (%K); metadata/topk %Km
+        out_buf_id = a2a_bank_for_bt(
+            bt_id
+        )  # b_output is K-deep (%K); metadata/topk %Km
 
         def prepare_bt_metadata(_bt_id, _bt_sem_id):
             wait_fetch_topk(bt_id=_bt_id)
@@ -2104,8 +2249,6 @@ def _fused_ep_moe_kernel(
         else:
             prepare_bt_metadata(bt_id, bt_sem_id)
 
-        t2e_routing = b_topk_ids_x2_vmem[bt_sem_id]
-
         if not skip_post_gather:
             wait_store_output(bt_id=bt_id - 2)
 
@@ -2133,6 +2276,7 @@ def _fused_ep_moe_kernel(
                     @pl.when(next_bt_id >= jnp.int32(num_bt_banks))
                     def _():
                         wait_a2a_scatter_send_batch(a2a_bank_id=next_a2a_bank_id)
+
                 start_a2a_scatter_batch(
                     bt_sem_id=next_bt_sem_id,
                     bt_start=next_bt_start,
@@ -2158,7 +2302,9 @@ def _fused_ep_moe_kernel(
 
             return n + (sz_b > 0).astype(jnp.int32)
 
-        n_act = lax.fori_loop(0, local_num_experts, _build_active, jnp.int32(0), unroll=False)
+        n_act = lax.fori_loop(
+            0, local_num_experts, _build_active, jnp.int32(0), unroll=False
+        )
         n_active_x2_smem[bt_sem_id, 0] = n_act
 
         # ===== SE-first phase: compute all shared-expert blocks BEFORE the
@@ -2209,7 +2355,9 @@ def _fused_ep_moe_kernel(
             )
             return next_bf0_w13_prefetched
 
-        lax.fori_loop(0, n_active, compute_expert_batch_compact, init_carry, unroll=False)
+        lax.fori_loop(
+            0, n_active, compute_expert_batch_compact, init_carry, unroll=False
+        )
 
         if not skip_post_gather:
             wait_a2a_scatter_send_batch(a2a_bank_id=a2a_bank_id)
@@ -2238,11 +2386,7 @@ def _fused_ep_moe_kernel(
     # ===== Kernel start =====
     sync_barrier()
 
-    if (
-        enable_act_quant
-        and not use_per_bt_prequant
-        and not os.environ.get("SGLJAX_SKIP_PREQUANT")
-    ):
+    if enable_act_quant and not use_per_bt_prequant and not envs.SGLJAX_SKIP_PREQUANT:
         # Standalone prequant: bf16 tokens -> fp8 + per-token f32 scale.
         # Scale is embedded into the last fp8 column via bitcast (4 fp8 bytes
         # == 1 f32). FFN1 reads it back out via the matching bitcast.
@@ -2260,7 +2404,9 @@ def _fused_ep_moe_kernel(
                     dst_ref=pq_bf16_buf,
                     sem=pq_load_sem,
                 ).wait()
-                chunk_f32 = pq_bf16_buf[...].reshape(pq_chunk, hidden_size).astype(jnp.float32)
+                chunk_f32 = (
+                    pq_bf16_buf[...].reshape(pq_chunk, hidden_size).astype(jnp.float32)
+                )
                 x_amax = jnp.max(jnp.abs(chunk_f32), axis=-1, keepdims=True)
                 x_scale = jnp.maximum(x_amax / jnp.float32(448.0), jnp.float32(1e-12))
                 q = (chunk_f32 / x_scale).astype(jnp.float8_e4m3fn)
@@ -2270,9 +2416,7 @@ def _fused_ep_moe_kernel(
                     pl.ds(0, pq_chunk),
                     0,
                     h_per_t - 1,
-                ][
-                    ...
-                ] = x_scale.reshape(pq_chunk)
+                ][...] = x_scale.reshape(pq_chunk)
                 pltpu.make_async_copy(
                     src_ref=pq_fp8_buf,
                     dst_ref=tokens_fp8_hbm.at[pl.ds(hbm_off, pq_chunk)],
@@ -2307,7 +2451,7 @@ def _fused_ep_moe_kernel(
         # All 1-ahead prefetches (topk, scatter) are disabled on this path, so
         # fire(i) never writes bank (i+1)%K => K_min=2. Design + alias/deadlock
         # proof: memory glm52_interleave_bank_decouple_design.
-        K = num_bt_banks  # gather/output/scatter depth; metadata/topk = smem_banks = K+1
+        K = num_bt_banks  # Metadata and TopK have one extra bank.
 
         def _drain(j):
             bt_sem_id = bt_bank_id(j)  # metadata/topk %Km
@@ -2322,7 +2466,9 @@ def _fused_ep_moe_kernel(
             # wait_store_output's internal is_valid no-ops j-K<0.
             wait_store_output(bt_id=j - jnp.int32(K))
             acc_and_store_output(
-                bt_sem_id=bt_sem_id, out_buf_id=out_buf_id, gather_bank_id=gather_bank_id
+                bt_sem_id=bt_sem_id,
+                out_buf_id=out_buf_id,
+                gather_bank_id=gather_bank_id,
             )
             sync_barrier()
             start_send_bo(bt_id=j)
@@ -2492,7 +2638,9 @@ def fused_ep_moe_v2(
                 "(fp8 dot per quant group with per-token scale)."
             )
         if w1_scale is None:
-            raise ValueError("enable_act_quant requires fp8 weights (w1_scale not None).")
+            raise ValueError(
+                "enable_act_quant requires fp8 weights (w1_scale not None)."
+            )
     if w1_shared is not None:
         # In-kernel SE reuses the routed token/weight VMEM buffers, so its
         # precision follows the routed path. Three supported modes, auto-selected
@@ -2507,8 +2655,12 @@ def fused_ep_moe_v2(
                 "fp8 w*_shared + w*_shared_scale."
             )
         _se_scales = (w1_shared_scale, w2_shared_scale, w3_shared_scale)
-        if any(s is not None for s in _se_scales) and any(s is None for s in _se_scales):
-            raise ValueError("in-kernel shared expert w*_shared_scale must be all-set or all-None.")
+        if any(s is not None for s in _se_scales) and any(
+            s is None for s in _se_scales
+        ):
+            raise ValueError(
+                "in-kernel shared expert w*_shared_scale must be all-set or all-None."
+            )
 
     ep_size = mesh.shape[dp_axis_name]
     num_devices = ep_size
@@ -2524,10 +2676,10 @@ def fused_ep_moe_v2(
         raise ValueError("tokens must be [T,H] or packed [T,2,H/2]")
     num_experts, intermediate_size, _ = w2.shape
     if w3 is None and w1.shape != (num_experts, hidden_size, 2 * intermediate_size):
-        raise ValueError("packed gate/up weight must have shape [experts, hidden, 2 * intermediate]")
+        raise ValueError(
+            "packed gate/up weight must have shape [experts, hidden, 2 * intermediate]"
+        )
     local_num_experts = num_experts // ep_size
-    se_inter_size = w2_shared.shape[0] if w2_shared is not None else 0
-
     local_num_tokens = num_tokens // ep_size
 
     orig_local_num_tokens = local_num_tokens
@@ -2553,6 +2705,7 @@ def fused_ep_moe_v2(
     )
     bt = block_config.bt
     bts = block_config.bts
+    assert bts is not None  # effective_for resolves the tile size.
     bf = block_config.bf
     btc = block_config.btc
     bse = block_config.bse
@@ -2562,9 +2715,13 @@ def fused_ep_moe_v2(
         # weight buffers, and DMAs the full bt-token block into the bts-sized b_x
         # staging buffer. Violating either overflows a VMEM buffer (device halt).
         if bse > bf:
-            raise ValueError(f"in-kernel shared expert requires bse <= bf, got {bse=} {bf=}.")
+            raise ValueError(
+                f"in-kernel shared expert requires bse <= bf, got {bse=} {bf=}."
+            )
         if bt > bts:
-            raise ValueError(f"in-kernel shared expert requires bt <= bts, got {bt=} {bts=}.")
+            raise ValueError(
+                f"in-kernel shared expert requires bt <= bts, got {bt=} {bts=}."
+            )
 
     validate_fused_moe_block_config(
         num_tokens=num_tokens,
@@ -2581,7 +2738,9 @@ def fused_ep_moe_v2(
         per_channel = quant_block_k is None
         if per_channel:
             if not direct_scaled_dot:
-                raise ValueError("per-channel quantization requires direct_scaled_dot=True.")
+                raise ValueError(
+                    "per-channel quantization requires direct_scaled_dot=True."
+                )
             expected_w1_scale = (num_experts, 1, 1, intermediate_size)
             expected_w2_scale = (num_experts, 1, 1, hidden_size)
             expected_w3_scale = (num_experts, 1, 1, intermediate_size)
@@ -2597,22 +2756,39 @@ def fused_ep_moe_v2(
         _qbk_t_packing = get_dtype_packing(tokens.dtype)
         _qbk_h_per_t = hidden_size // _qbk_t_packing
         if _qbk_h_per_t % quant_block_k != 0:
-            raise ValueError(f"h_per_t={_qbk_h_per_t} must be divisible by {quant_block_k=}.")
+            raise ValueError(
+                f"h_per_t={_qbk_h_per_t} must be divisible by {quant_block_k=}."
+            )
         if bf % quant_block_k != 0:
             raise ValueError(f"{bf=} must be divisible by {quant_block_k=}.")
-        expected_w1_scale = (num_experts, hidden_size // quant_block_k, 1, intermediate_size)
+        expected_w1_scale = (
+            num_experts,
+            hidden_size // quant_block_k,
+            1,
+            intermediate_size,
+        )
         if w1_scale is not None and w1_scale.shape != expected_w1_scale:
             raise ValueError(f"{w1_scale.shape=} != {expected_w1_scale}")
-        expected_w2_scale = (num_experts, intermediate_size // quant_block_k, 1, hidden_size)
+        expected_w2_scale = (
+            num_experts,
+            intermediate_size // quant_block_k,
+            1,
+            hidden_size,
+        )
         if w2_scale is not None and w2_scale.shape != expected_w2_scale:
             raise ValueError(f"{w2_scale.shape=} != {expected_w2_scale}")
-        expected_w3_scale = (num_experts, hidden_size // quant_block_k, 1, intermediate_size)
+        expected_w3_scale = (
+            num_experts,
+            hidden_size // quant_block_k,
+            1,
+            intermediate_size,
+        )
         if w3_scale is not None and w3_scale.shape != expected_w3_scale:
             raise ValueError(f"{w3_scale.shape=} != {expected_w3_scale}")
 
     padded_num_experts = align_to(num_experts, 128)
-    pad_topk_to_128 = _env_bool("FUSED_MOE_V2_PAD_TOPK_TO_128", True)
-    route_smem_topk_only = _env_bool("FUSED_MOE_V2_ROUTE_SMEM_TOPK_ONLY", False)
+    pad_topk_to_128 = envs.FUSED_MOE_V2_PAD_TOPK_TO_128
+    route_smem_topk_only = envs.FUSED_MOE_V2_ROUTE_SMEM_TOPK_ONLY
     padded_top_k = align_to(top_k, 128) if pad_topk_to_128 else top_k
     routing_smem_top_k = top_k if route_smem_topk_only else padded_top_k
     t_dtype = tokens.dtype
@@ -2682,7 +2858,9 @@ def fused_ep_moe_v2(
     if use_fixed_gather_banks:
         assert fixed_gather_banks >= 2, "fixed_gather_banks must be >= 2"
     _gather_bank_count = fixed_gather_banks if use_fixed_gather_banks else num_bt
-    num_bt_banks = _gather_bank_count if use_gather_bank else (2 if use_bt_scatter_bank else 1)
+    num_bt_banks = (
+        _gather_bank_count if use_gather_bank else (2 if use_bt_scatter_bank else 1)
+    )
     # metadata/topk get one extra bank (Km = K+1) so their 1-ahead generation is
     # not overwritten before drain(j) reads block j's metadata; scatter/gather/
     # output stay at K. See memory glm52_interleave_bank_decouple_design.
@@ -2712,11 +2890,15 @@ def fused_ep_moe_v2(
     scratch_shapes = (
         # SMEM: routing/metadata
         pltpu.SMEM((smem_banks, bt, routing_smem_top_k), jnp.int32),  # t2e_routing
-        pltpu.SMEM((smem_banks, num_devices, 1, padded_num_experts), jnp.int32),  # d2e_count
+        pltpu.SMEM(
+            (smem_banks, num_devices, 1, padded_num_experts), jnp.int32
+        ),  # d2e_count
         pltpu.SMEM((smem_banks, 2, padded_num_experts), jnp.int32),  # expert_offsets
         pltpu.SMEM((smem_banks, 1, padded_num_experts), jnp.int32),  # expert_starts
         pltpu.SMEM((smem_banks, 1, padded_num_experts), jnp.int32),  # expert_sizes
-        pltpu.SMEM((smem_banks, local_num_experts), jnp.int32),  # active_ids (compact loop)
+        pltpu.SMEM(
+            (smem_banks, local_num_experts), jnp.int32
+        ),  # active_ids (compact loop)
         pltpu.SMEM((smem_banks, 1), jnp.int32),  # n_active (compact loop)
         (
             pltpu.SMEM((num_bt_banks, expert_buffer_count), jnp.int32)
@@ -2734,10 +2916,14 @@ def fused_ep_moe_v2(
         pltpu.VMEM((smem_banks, bt, padded_top_k), jnp.float32),  # topk_weights
         pltpu.VMEM((smem_banks, bt, padded_top_k), jnp.int32),  # topk_ids
         # VMEM: output double buffer
-        pltpu.VMEM((num_bt_banks, bt, hidden_size), out_dtype),  # output (K-deep, out_buf_id=%K)
+        pltpu.VMEM(
+            (num_bt_banks, bt, hidden_size), out_dtype
+        ),  # output (K-deep, out_buf_id=%K)
         # VMEM: weight double buffers
         pltpu.VMEM((wb_slots, t_packing, h_per_t, bf), w1.dtype),  # W1
-        pltpu.VMEM((wb_slots, t_packing, h_per_t, bf), w1.dtype if w3 is None else w3.dtype),  # W3
+        pltpu.VMEM(
+            (wb_slots, t_packing, h_per_t, bf), w1.dtype if w3 is None else w3.dtype
+        ),  # W3
         pltpu.VMEM((wb_slots, out_packing, bf, h_per_out), w2.dtype),  # W2
         # VMEM: scale double buffers (None when not quantized)
         (
@@ -2781,7 +2967,9 @@ def fused_ep_moe_v2(
         # VMEM: output staging for HBM writeback per bts tile
         pltpu.VMEM((bts, out_packing, h_per_out), out_dtype),  # y_stage
         # VMEM: per-token activation scale (act_quant only)
-        (None if not enable_act_quant else pltpu.VMEM((bts, 128), jnp.float32)),  # x_scale
+        (
+            None if not enable_act_quant else pltpu.VMEM((bts, 128), jnp.float32)
+        ),  # x_scale
         # Semaphores
         pltpu.SemaphoreType.DMA((1,)),  # x_stage
         pltpu.SemaphoreType.DMA((1,)),  # y_store
@@ -2802,7 +2990,9 @@ def fused_ep_moe_v2(
             else pltpu.SemaphoreType.DMA((expert_buffer_count,))
         ),  # gather_send
         (
-            pltpu.SemaphoreType.DMA((num_bt_banks,)) if use_gather_bank else pltpu.SemaphoreType.DMA
+            pltpu.SemaphoreType.DMA((num_bt_banks,))
+            if use_gather_bank
+            else pltpu.SemaphoreType.DMA
         ),  # a2a_gather
         pltpu.SemaphoreType.DMA((2,)),  # a2a_acc, per gather buffer
         pltpu.SemaphoreType.DMA((2,)),  # md_send, banked with metadata mailbox
@@ -2932,7 +3122,9 @@ def fused_ep_moe_v2(
     ):
         if pad_local > 0:
             tokens = jnp.pad(tokens, ((0, pad_local), (0, 0), (0, 0)))
-            topk_weights = jnp.pad(topk_weights, ((0, pad_local), (0, 0)), constant_values=0.0)
+            topk_weights = jnp.pad(
+                topk_weights, ((0, pad_local), (0, 0)), constant_values=0.0
+            )
             topk_ids = jnp.pad(
                 topk_ids,
                 ((0, pad_local), (0, 0)),
@@ -2969,7 +3161,9 @@ def fused_ep_moe_v2(
             (
                 None
                 if tokens_fp8_hbm_scratch is None
-                else pltpu.with_memory_space_constraint(tokens_fp8_hbm_scratch, pltpu.HBM)
+                else pltpu.with_memory_space_constraint(
+                    tokens_fp8_hbm_scratch, pltpu.HBM
+                )
             ),
             (
                 None
@@ -3019,7 +3213,9 @@ def fused_ep_moe_v2(
         a2a_g_shape = (num_bt_banks,) + a2a_g_shape
     a2a_g_hbm_scratch = pl.empty(a2a_g_shape, out_dtype)
     tokens_fp8_hbm_scratch = (
-        pl.empty((local_num_tokens, t_packing, h_per_t), t_dtype) if enable_act_quant else None
+        pl.empty((local_num_tokens, t_packing, h_per_t), t_dtype)
+        if enable_act_quant
+        else None
     )
 
     return kernel(
