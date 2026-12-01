@@ -50,13 +50,16 @@ from vllm.model_executor.models.qwen3_dspark import (
     Qwen3DSparkModel,
 )
 from vllm.model_executor.models.utils import maybe_prefix
-from vllm.transformers_utils.configs.minimax_m3 import MiniMaxM3TextConfig
+try:
+    from vllm.transformers_utils.configs.minimax_m3 import MiniMaxM3TextConfig
+except ImportError:  # vLLM >= 0.34 takes the text config from transformers.
+    from transformers import MiniMaxM3VLTextConfig as MiniMaxM3TextConfig
 
 from vllm_torchtpu.layers.adapter.linear_common import WEIGHT_FLIPPED_ATTR
 from vllm_torchtpu.layers.adapter.quantization.unquantized import (
     VllmUnquantizedLinearMethod,
 )
-from vllm_torchtpu.layers.core.draft_dcp_attention import DraftDcpAttentionProvider
+from vllm_torchtpu.layers.adapter.draft_dcp_attention import DraftDcpAttentionProvider
 from vllm_torchtpu.layers.core.quant_methods import get_tpu_quant_method
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.minimax_m3.experimental.moe import MiniMaxM3MLP

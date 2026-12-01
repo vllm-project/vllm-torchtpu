@@ -37,7 +37,7 @@ from vllm.v1.kv_cache_interface import KVCacheSpec, MLAAttentionSpec
 
 from vllm_torchtpu.layers.adapter.attention import PallasMLAttentionBackend
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
-from vllm_torchtpu.layers.core.owned_kv_cache import TpuOwnedKVCache
+from vllm_torchtpu.layers.adapter.owned_kv_cache import TpuOwnedKVCache
 from vllm_torchtpu.models.minimax_m3.experimental import plan
 from vllm_torchtpu.models.minimax_m3.experimental.kernels import msa_fp4
 from vllm_torchtpu.models.minimax_m3.experimental.ops.msa import (
