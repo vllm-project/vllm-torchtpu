@@ -1295,7 +1295,7 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
             return torch.empty_like(recurrent_state), out
 
         def build_step_kmeta_op(op_name: str):
-            op = pallas.jax_op(op_name, step_kmeta_fn)
+            op = pallas.jax_op(f"qwen4_exp::{op_name}", step_kmeta_fn)
             op.register_fake(_fake_step_kmeta)
             return op
 
