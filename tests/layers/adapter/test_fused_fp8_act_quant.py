@@ -178,3 +178,37 @@ def test_decoder_layer_wrapped_in_mlp_mode_and_skips_layer_scale(monkeypatch):
     assert not getattr(root.scaled_layer, "_tpu_fused_fp8_wrapped", False)
     assert root.scaled_layer.forward == orig_scaled_fwd
     assert getattr(root.scaled_layer.mlp, "_tpu_fused_fp8_wrapped", False)
+
+
+def test_gdn_merged_in_proj_qkvz_both_layouts(monkeypatch):
+    def _make_gdn_layer(keep_vllm_layout: bool):
+        layer = torch.nn.Module()
+        layer.layer_type = "linear_attention"
+        layer.layer_scale = False
+        layer.use_attn_reduce_scatter_for_moe = False
+        norm = GemmaRMSNorm.__new__(GemmaRMSNorm)
+        torch.nn.Module.__init__(norm)
+        norm.weight = torch.nn.Parameter(torch.zeros(256))
+        norm.variance_epsilon = 1e-6
+        layer.post_attention_layernorm = norm
+        layer.input_layernorm = norm
+        layer.mlp = _fake_mlp(hidden=256, inter=256)
+        attn = torch.nn.Module()
+        if keep_vllm_layout:
+            qkvz = _fake_linear(MergedColumnParallelLinear, 512, 256, keep_layout=True)
+            qkvz.weight_scale = torch.ones((512,), dtype=torch.float32)
+        else:
+            qkvz = _fake_linear(MergedColumnParallelLinear, 256, 512, keep_layout=False)
+        attn.in_proj_qkvz = qkvz
+        layer.linear_attn = attn
+        return layer
+
+    for keep in (True, False):
+        layer = _make_gdn_layer(keep_vllm_layout=keep)
+        orig_qkvz = layer.linear_attn.in_proj_qkvz.forward
+        monkeypatch.setenv("TPU_FUSED_FP8_MLP", "all")
+        wrapped, in_mode = mod._wrap_decoder_layer(
+            layer, fuse_input_norm=True, min_rows=128
+        )
+        assert wrapped and in_mode == "gdn"
+        assert layer.linear_attn.in_proj_qkvz.forward != orig_qkvz

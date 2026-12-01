@@ -27,8 +27,9 @@ Controlled via ``TPU_FUSED_FP8_MLP``:
 - ``"mlp"``: ``"silu"`` plus fuse ``post_attention_layernorm`` (Add+RMSNorm) +
   FP8 quant into ``gate_up_proj`` on dense ``Qwen3NextDecoderLayer`` blocks.
 - ``"all"``: ``"mlp"`` plus fuse ``input_layernorm`` (when ``residual`` is not
-  ``None``) into ``Qwen3NextAttention.qkv_proj`` (no BF16 norm write) and
-  shared across GDN ``in_proj_qkv`` + ``in_proj_z`` (emitting BF16 for ``a/b``).
+  ``None``) into ``Qwen3NextAttention.qkv_proj`` (no BF16 norm write) and GDN
+  ``in_proj_qkvz`` (or split ``in_proj_qkv`` + ``in_proj_z``), emitting BF16
+  for ``in_proj_ba`` (``in_proj_a``/``in_proj_b``).
 """
 
 from __future__ import annotations
@@ -394,7 +395,16 @@ def _get_fp8_dot_op() -> Callable[..., Any]:
         return op
 
 
-def _is_eligible_fp8_linear(layer: object, bytes_per_elem: int) -> bool:
+def _linear_in_dim(layer: object) -> int:
+    w = cast(torch.Tensor, cast(Any, layer).weight)
+    if getattr(layer, KEEP_VLLM_LAYOUT_ATTR, False):
+        return int(w.shape[1])
+    return int(w.shape[0])
+
+
+def _is_eligible_fp8_linear(
+    layer: object, bytes_per_elem: int, *, allow_vllm_layout: bool = False
+) -> bool:
     if not isinstance(
         layer,
         (
@@ -416,7 +426,8 @@ def _is_eligible_fp8_linear(layer: object, bytes_per_elem: int) -> bool:
         return False
     if getattr(layer, "gather_output", False):
         return False
-    if getattr(layer, KEEP_VLLM_LAYOUT_ATTR, False):
+    keep_layout = bool(getattr(layer, KEEP_VLLM_LAYOUT_ATTR, False))
+    if keep_layout and not allow_vllm_layout:
         return False
     if isinstance(layer, RowParallelLinear) and not getattr(
         layer, "input_is_parallel", True
@@ -428,9 +439,12 @@ def _is_eligible_fp8_linear(layer: object, bytes_per_elem: int) -> bool:
         return False
     if w.ndim != 2 or w.dtype != torch.float8_e4m3fn or ws.ndim != 1:
         return False
-    if w.shape[0] % _COL_ALIGN != 0 or ws.shape[0] != w.shape[1]:
+    in_dim, out_dim = (
+        (w.shape[1], w.shape[0]) if keep_layout else (w.shape[0], w.shape[1])
+    )
+    if in_dim % _COL_ALIGN != 0 or ws.shape[0] != out_dim:
         return False
-    return _pick_bm(_ROW_ALIGN, w.shape[0], bytes_per_elem) > 0
+    return _pick_bm(_ROW_ALIGN, in_dim, bytes_per_elem) > 0
 
 
 def _is_eligible_norm(norm: object) -> tuple[bool, bool]:
@@ -506,12 +520,14 @@ def _wrap_prequant_col_linear(
 ) -> None:
     orig_forward = linear.forward
     lin = cast(Any, linear)
+    keep_layout = bool(getattr(lin, KEEP_VLLM_LAYOUT_ATTR, False))
     fp8_dot_op = _get_fp8_dot_op()
 
     def _forward(x: torch.Tensor) -> tuple[torch.Tensor, None]:
         cached = slot[0]
         if cached is not None and x is cached[0]:
-            out = fp8_dot_op(cached[1], cached[2], lin.weight, lin.weight_scale)
+            weight = lin.weight.transpose(0, 1) if keep_layout else lin.weight
+            out = fp8_dot_op(cached[1], cached[2], weight, lin.weight_scale)
             return out, None
         return orig_forward(x)
 
@@ -520,26 +536,26 @@ def _wrap_prequant_col_linear(
 
 def _wrap_decoder_layer(
     layer: torch.nn.Module, fuse_input_norm: bool, min_rows: int
-) -> bool:
+) -> tuple[bool, str]:
     if getattr(layer, "_tpu_fused_fp8_wrapped", False):
-        return False
+        return False, "none"
     if getattr(layer, "layer_scale", False):
-        return False
+        return False, "none"
     if getattr(layer, "use_attn_reduce_scatter_for_moe", False):
-        return False
+        return False, "none"
     layer_type = getattr(layer, "layer_type", None)
     if layer_type not in ("full_attention", "linear_attention"):
-        return False
+        return False, "none"
     post_norm = getattr(layer, "post_attention_layernorm", None)
     ok_post, post_is_gemma = _is_eligible_norm(post_norm)
     mlp = getattr(layer, "mlp", None)
     if not ok_post or mlp is None or not _is_eligible_mlp(mlp, require_gate_up=True):
-        return False
+        return False, "none"
     if (
         cast(torch.Tensor, cast(Any, post_norm).weight).shape[0]
         != cast(torch.Tensor, cast(Any, mlp).gate_up_proj.weight).shape[0]
     ):
-        return False
+        return False, "none"
 
     post_norm_m = cast(Any, post_norm)
     post_eps = float(post_norm_m.variance_epsilon)
@@ -573,14 +589,26 @@ def _wrap_decoder_layer(
                 in_mode = "gqa"
         elif layer_type == "linear_attention":
             attn = getattr(layer, "linear_attn", None)
+            qkvz = getattr(attn, "in_proj_qkvz", None)
             qkv = getattr(attn, "in_proj_qkv", None)
             z = getattr(attn, "in_proj_z", None)
             if (
                 attn is not None
+                and qkv is None
+                and _is_eligible_fp8_linear(
+                    qkvz, bytes_per_elem=18, allow_vllm_layout=True
+                )
+                and _linear_in_dim(qkvz) == in_width
+            ):
+                _wrap_prequant_col_linear(cast(torch.nn.Module, qkvz), in_slot)
+                add_rmsnorm_bf16_op = _get_add_rmsnorm_bf16_op()
+                in_mode = "gdn"
+            elif (
+                attn is not None
                 and _is_eligible_fp8_linear(qkv, bytes_per_elem=18)
                 and _is_eligible_fp8_linear(z, bytes_per_elem=18)
-                and cast(torch.Tensor, cast(Any, qkv).weight).shape[0] == in_width
-                and cast(torch.Tensor, cast(Any, z).weight).shape[0] == in_width
+                and _linear_in_dim(qkv) == in_width
+                and _linear_in_dim(z) == in_width
             ):
                 _wrap_prequant_col_linear(cast(torch.nn.Module, qkv), in_slot)
                 _wrap_prequant_col_linear(cast(torch.nn.Module, z), in_slot)
@@ -649,7 +677,7 @@ def _wrap_decoder_layer(
 
     layer_m.forward = _fused_layer_forward
     layer_m._tpu_fused_fp8_wrapped = True
-    return True
+    return True, in_mode
 
 
 def patch_fused_fp8_mlp(model: torch.nn.Module) -> int:
@@ -660,14 +688,21 @@ def patch_fused_fp8_mlp(model: torch.nn.Module) -> int:
 
     min_rows = get_fused_fp8_mlp_min_rows()
     patched_layers = 0
+    gqa_in_patched = 0
+    gdn_in_patched = 0
     patched_mlps: set[int] = set()
     if mode in ("mlp", "all"):
         fuse_input = mode == "all"
         for module in model.modules():
-            if _wrap_decoder_layer(
+            wrapped, in_mode = _wrap_decoder_layer(
                 module, fuse_input_norm=fuse_input, min_rows=min_rows
-            ):
+            )
+            if wrapped:
                 patched_layers += 1
+                if in_mode == "gqa":
+                    gqa_in_patched += 1
+                elif in_mode == "gdn":
+                    gdn_in_patched += 1
                 patched_mlps.add(id(module.mlp))
 
     patched_silu_only = 0
@@ -682,10 +717,13 @@ def patch_fused_fp8_mlp(model: torch.nn.Module) -> int:
     total = patched_layers + patched_silu_only
     if total > 0:
         logger.info(
-            "TPU_FUSED_FP8_MLP=%s: patched %d decoder layer(s) and %d "
-            "standalone MLP(s) (active for 2-D bf16 batches M >= %d, M %% %d == 0).",
+            "TPU_FUSED_FP8_MLP=%s: patched %d decoder layer(s) "
+            "(gqa_in=%d, gdn_in=%d) and %d standalone MLP(s) "
+            "(active for 2-D bf16 batches M >= %d, M %% %d == 0).",
             mode,
             patched_layers,
+            gqa_in_patched,
+            gdn_in_patched,
             patched_silu_only,
             min_rows,
             _ROW_ALIGN,
