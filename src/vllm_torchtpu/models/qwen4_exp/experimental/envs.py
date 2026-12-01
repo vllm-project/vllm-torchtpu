@@ -19,6 +19,7 @@ defaults, read lazily on attribute access like the shared ``envs`` module.
 """
 
 import os
+import sys
 from collections.abc import Callable
 from typing import Any
 
@@ -586,6 +587,26 @@ def __getattr__(name: str) -> Any:
     if name in environment_variables:
         return environment_variables[name]()
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def freeze_reads() -> None:
+    """VLLM_TPU_ENVS_FREEZE for this module (a shared envs freeze hook): from
+    now on, the first read of a variable stores its value as a module
+    attribute, so later reads never reach __getattr__."""
+    global __getattr__
+    if getattr(__getattr__, "_tpu_frozen", False):
+        return
+    module = sys.modules[__name__]
+
+    def _getattr_and_keep(name: str) -> Any:
+        if name in environment_variables:
+            value = environment_variables[name]()
+            setattr(module, name, value)
+            return value
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+    _getattr_and_keep._tpu_frozen = True  # type: ignore[attr-defined]
+    __getattr__ = _getattr_and_keep
 
 
 def __dir__() -> list[str]:

@@ -67,6 +67,14 @@ def register_runtime() -> None:
 
     # kernels/ and ops/ are hashed by the shared rule; the pooled cache layout
     # changes graph argument extents, and the model plan changes graphs.
+    # VLLM_TPU_ENVS_FREEZE: the served reference read these flags through the
+    # shared envs module, which the worker freezes after warmup.
+    from vllm_torchtpu import envs as shared_envs  # experimental-env-read: freeze
+
+    from . import envs
+
+    shared_envs.register_freeze_hook(envs.freeze_reads)  # experimental-env-read: freeze
+
     register_compile_cache_key(
         "qwen4_exp",
         paths=("vllm_torchtpu/models/qwen4_exp/experimental/pool_layout.py",),
