@@ -14,6 +14,7 @@
 """MSA indexer block scores (interpret mode) against a numpy reference."""
 
 import functools
+import re
 
 import jax
 import jax.numpy as jnp
@@ -246,10 +247,24 @@ def test_fp4_lowers_for_tpu(kernel):
     assert "tpu_custom_call" in lowered.as_text()
 
 
-@pytest.mark.parametrize("folded_tile_q", [8, 16])
-def test_int4_fp8_keys_match_bf16_keys(monkeypatch, folded_tile_q):
-    """`INT4_KEY_DTYPE`: transposed folded 4-bit scoring with the int4 keys
-    fed as fp8 (the default) gives the same scores as feeding them as bf16."""
+def _require_tpu_v7() -> None:
+    if jax.default_backend() != "tpu":
+        pytest.fail(f"Expected JAX TPU backend, got {jax.default_backend()}.")
+    device_kind = jax.devices()[0].device_kind
+    match = re.match(r"^TPU[^\d]*(\d+)", device_kind)
+    if match is None or int(match.group(1)) < 7:
+        pytest.skip(f"Expected TPU v7+, got {device_kind}.")
+
+
+def _run_fp8_mxu_keys_parity(
+    monkeypatch,
+    cache_kind,
+    folded_tile_q,
+    *,
+    interpret: bool,
+    pages_per_step: int = 4,
+    small_pages_per_step: int = 4,
+) -> None:
     from vllm_torchtpu.models.minimax_m3.experimental.kernels import (
         msa_fp4,
         msa_indexer,
@@ -268,11 +283,22 @@ def test_int4_fp8_keys_match_bf16_keys(monkeypatch, folded_tile_q):
         : num_seqs * PAGES_PER_SEQ
     ].reshape(num_seqs, PAGES_PER_SEQ)
     raw = rng.standard_normal((NUM_PAGES, PAGE, HEAD_DIM))
-    nib, scale = msa_fp4.quantize(msa_fp4.rotate_keys(jnp.asarray(raw, jnp.float32)))
-    cache = msa_fp4.pack_rows(nib, scales=scale)
-    q = msa_fp4.rotate_queries(
-        jnp.asarray(rng.standard_normal((num_tokens, 1, HEAD_DIM))).astype(jnp.bfloat16)
-    )
+    if cache_kind == "fp4":
+        nib, scale = msa_fp4.quantize(
+            msa_fp4.rotate_keys(jnp.asarray(raw, jnp.float32))
+        )
+        cache = msa_fp4.pack_rows(nib, scales=scale)
+        q = msa_fp4.rotate_queries(
+            jnp.asarray(rng.standard_normal((num_tokens, 1, HEAD_DIM))).astype(
+                jnp.bfloat16
+            )
+        )
+    else:
+        keys = rounded(raw, cache_kind)
+        cache = pack(keys, cache_kind)
+        q = jnp.asarray(rng.standard_normal((num_tokens, 1, HEAD_DIM))).astype(
+            jnp.bfloat16
+        )
     args = (
         q,
         cache,
@@ -282,18 +308,44 @@ def test_int4_fp8_keys_match_bf16_keys(monkeypatch, folded_tile_q):
         jnp.int32(num_seqs),
     )
     kw = dict(
+        block_q=folded_tile_q,
         folded_tile_q=folded_tile_q,
-        pages_per_step=4,
-        small_pages_per_step=4,
-        interpret=True,
+        pages_per_step=pages_per_step,
+        small_pages_per_step=small_pages_per_step,
+        interpret=interpret,
     )
-    assert msa_indexer.INT4_KEY_DTYPE is jnp.float8_e4m3fn
+    assert msa_indexer.FP8_MXU_KEYS
     out = {}
     for fp8 in (False, True):
-        dtype = jnp.float8_e4m3fn if fp8 else jnp.bfloat16
-        monkeypatch.setattr(msa_indexer, "INT4_KEY_DTYPE", dtype)
-        out[fp8] = np.asarray(block_scores.__wrapped__(*args, **kw))[:, 0]
+        monkeypatch.setattr(msa_indexer, "FP8_MXU_KEYS", fp8)
+        fn = functools.partial(block_scores.__wrapped__, **kw)
+        res = fn(*args) if interpret else jax.jit(fn)(*args)
+        out[fp8] = np.asarray(res)[:, 0]
     for r in range(num_seqs):
         live = -(-seq_lens[r] // PAGE)
         rows = slice(cu_q[r], cu_q[r + 1])
         np.testing.assert_array_equal(out[True][rows, :live], out[False][rows, :live])
+
+
+@pytest.mark.parametrize("cache_kind", ["fp4", jnp.float8_e4m3fn])
+@pytest.mark.parametrize("folded_tile_q", [8, 16])
+def test_fp8_mxu_keys_match_bf16_keys(monkeypatch, cache_kind, folded_tile_q):
+    """`FP8_MXU_KEYS`: transposed 4-bit and fp8 decode scoring with fp8 MXU
+    keys (the default) gives the same scores as feeding keys as bf16."""
+    _run_fp8_mxu_keys_parity(monkeypatch, cache_kind, folded_tile_q, interpret=True)
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("cache_kind", ["fp4", jnp.float8_e4m3fn])
+@pytest.mark.parametrize("folded_tile_q", [8, 16])
+def test_fp8_mxu_keys_match_bf16_keys_tpu(monkeypatch, cache_kind, folded_tile_q):
+    """Real TPU v7x parity: fp8 MXU keys + select-tree maxima match bf16 keys."""
+    _require_tpu_v7()
+    _run_fp8_mxu_keys_parity(
+        monkeypatch,
+        cache_kind,
+        folded_tile_q,
+        interpret=False,
+        pages_per_step=32,
+        small_pages_per_step=128,
+    )
