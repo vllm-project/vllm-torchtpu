@@ -215,7 +215,8 @@ _ALLOWED = {
     "model.py": "qwen4_exp HC prefill tiles in additional_config (served recipe)",
     "mtp.py": "qwen4_exp HC prefill tiles in additional_config (served recipe)",
     "attention.py": "qwen4_exp qsa_prefill_bound_stab in additional_config",
-    "moe_decode.py": "stands down for the shared fused MoE decode",
+    "moe_decode.py": "arms under the shared FUSED_MOE_DECODE_KERNEL switch",
+    "hooks.py": "registers envs.freeze_reads as a shared envs freeze hook",
     "kernels/streamindex_topk/streamindex_topk.py": "Raiden GLM admission helper",
 }
 # The served reference's own flags are read through this directory's `envs`
