@@ -108,3 +108,31 @@ def test_stream_matches_dequantized_reference(group_sizes, chunk, slots, m, max_
         assert np.abs(out[:valid] - ref[:valid]).max() <= 1e-2 * scale
     # Rows of the last 16-row slab past the groups are zero, as gmm_v2 masks them.
     assert np.all(out[valid : -(-valid // 16) * 16] == 0)
+
+
+@pytest.mark.parametrize(
+    "group_sizes,m,max_group",
+    [
+        ([3, 0, 5, 9, 0, 1], 64, 32),
+        ([17, 0, 0, 0, 0, 30], 64, 32),
+        ([5, 140, 0, 2, 60, 40], 640, 160),  # bf16 tiles keep their own path
+    ],
+)
+def test_pair_kb_matches_default_bitwise(group_sizes, m, max_group):
+    k, f, g = 512, 512, 6
+    keys = jax.random.split(jax.random.key(1), 5)
+    w1 = (jax.random.normal(keys[0], (g, k, 2 * f)) * 2).astype(jnp.float4_e2m1fn)
+    w2 = (jax.random.normal(keys[1], (g, f, 2 * f)) * 2).astype(jnp.float4_e2m1fn)
+    s1 = jax.random.uniform(keys[2], (g, k // 128, 1, 2 * f), jnp.float32, 0.01, 0.03)
+    s2 = jax.random.uniform(keys[3], (g, f // 128, 1, 2 * f), jnp.float32, 0.01, 0.03)
+    lhs = jax.random.uniform(keys[4], (m, k), jnp.float32, -1, 1).astype(jnp.bfloat16)
+    gs = jnp.asarray(group_sizes, jnp.int32)
+    run = lambda pair: S.gmm_decode_stream_mlp(
+        lhs, w1, w2, gs, s1, s2, jnp.zeros((1,), jnp.int32),
+        fuse_act="swigluoai", out_dtype=jnp.bfloat16, chunk_rows=256,
+        slots=3, max_group_size=max_group, interpret=True, pair_kb=pair,
+    )
+    valid = int(sum(group_sizes))
+    a = np.asarray(run(False))[:valid].view(np.uint16)
+    b = np.asarray(run(True))[:valid].view(np.uint16)
+    np.testing.assert_array_equal(a, b)

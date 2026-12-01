@@ -159,6 +159,7 @@ def _kernel(
     bf16_from: int | None,
     fuse_act: str,
     w_load: str = "tile",
+    pair_kb: bool = False,
 ):
     k1 = lhs_hbm.shape[1]
     n = w1_hbm.shape[2]
@@ -295,6 +296,19 @@ def _kernel(
         w_slot = w_ref.at[slot]
         s_slot = s_ref.at[slot]
         w_all = w_slot[...] if w_load == "full" else None
+        kb_pair = pair_kb and not bf16
+        if kb_pair:
+            z = jnp.zeros((mb, _QB), x.dtype)
+            xd = [
+                jnp.concatenate(
+                    [
+                        jnp.concatenate([x[:, 2 * p * _QB : (2 * p + 1) * _QB], z], 1),
+                        jnp.concatenate([z, x[:, (2 * p + 1) * _QB : (2 * p + 2) * _QB]], 1),
+                    ],
+                    0,
+                )
+                for p in range(kbc // 2)
+            ]
         for c0 in range(0, n, _NCOL):
             acc = a_ref[ai, 0:mb, c0 : c0 + _NCOL]
             if bf16:
@@ -304,6 +318,23 @@ def _kernel(
                 sc = s_slot[:, pl.ds(c0, _NCOL)].astype(x.dtype)
                 w = (w.reshape(kbc, _QB, _NCOL) * sc[:, None, :]).reshape(chunk, _NCOL)
                 acc = acc + jnp.matmul(x, w, preferred_element_type=jnp.float32)
+            elif kb_pair:
+                # Two quant blocks per MXU pass: a block-diagonal lhs
+                # [[x_a, 0], [0, x_b]] against the 256 weight rows of both
+                # blocks gives x_a w_a in the top rows and x_b w_b in the
+                # bottom ones (the zero half adds exact zeros), so the
+                # block products and their order are unchanged.
+                for p in range(kbc // 2):
+                    w = w_slot[pl.ds(2 * p * _QB, 2 * _QB), pl.ds(c0, _NCOL)]
+                    r = jnp.matmul(
+                        xd[p], w.astype(jnp.float8_e4m3fn),
+                        preferred_element_type=jnp.float32,
+                    )
+                    for h in range(2):
+                        kb = 2 * p + h
+                        acc = acc + r[h * mb : (h + 1) * mb] * s_slot[
+                            kb : kb + 1, pl.ds(c0, _NCOL)
+                        ]
             else:
                 for kb in range(kbc):
                     if w_all is None:
@@ -431,6 +462,7 @@ def gmm_decode_stream_mlp(
     max_group_size: int | None = None,
     interpret: bool = False,
     w_load: str = "tile",
+    pair_kb: bool = False,
 ) -> jax.Array:
     size_m, k1 = lhs.shape
     g, _, n = rhs1.shape
@@ -455,6 +487,7 @@ def gmm_decode_stream_mlp(
         bf16_from=bf16_from,
         fuse_act=fuse_act,
         w_load=w_load,
+        pair_kb=pair_kb and (chunk_rows // _QB) % 2 == 0,
     )
     w_bytes = g * (k1 * n + f * n) // 2 + g * (k1 + f) // _QB * n * 4
     call = pl.pallas_call if interpret else tight_vmem.pallas_call
@@ -485,7 +518,7 @@ def gmm_decode_stream_mlp(
             vmem_limit_bytes=vmem_limit,
             disable_bounds_checks=True,
         ),
-        name=f"gmm_decode_stream-g_{g}-m_{size_m}-k_{k1}-f_{f}-c_{chunk_rows}x{slots}-{w_load}"
+        name=f"gmm_decode_stream-g_{g}-m_{size_m}-k_{k1}-f_{f}-c_{chunk_rows}x{slots}-{w_load}{'-kp' if pair_kb else ''}"
         f"-b_{'_'.join(map(str, buckets))}",
         cost_estimate=pl.CostEstimate(
             flops=2 * size_m * (k1 * n + f * n),
