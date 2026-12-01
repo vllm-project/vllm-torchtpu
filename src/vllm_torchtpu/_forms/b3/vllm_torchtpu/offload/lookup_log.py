@@ -209,6 +209,9 @@ def log_lookup(sched, request, local_tokens: int, tier_tokens: int | None) -> No
             "local_tokens": local_tokens, "tier_tokens": tier_tokens,
             "junction_tokens": getattr(request, "shared_prefix_boundary", 0)}
     line.update(summarize(hbm[0], hbm[1], present(attn_keys), present(state_keys), local_tokens // block, cap))
+    tail = sched.__dict__.get("_tail")
+    if tail is not None:  # L3-b (VLLM_TPU_OFFLOAD_PROMPT_TAIL_UNIT): the tail record tokens in tier_tokens
+        line["tail_tokens"] = tail.tail_tokens(request.request_id)
     if draft:  # q38 DKV-E: the draft's HBM run Dl and its tier window (start, Dx) of this lookup
         line["draft_local"] = getattr(request, "_q38_draft_local", None)
         line["draft_tier"] = getattr(request, "_q38_draft_tier", None)
