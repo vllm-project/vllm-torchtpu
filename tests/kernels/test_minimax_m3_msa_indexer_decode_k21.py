@@ -78,7 +78,8 @@ CTX = [128 * 150, 128 * 33 + 1, 128 * 260 + 77]
     ],
 )
 def test_decode_k21_same_bits(monkeypatch, opt, k21, heads):
-    args, cu = _case(5, CTX, 4, 300, 8 * heads)
+    # tb needs a table of whole 128-entry SMEM words.
+    args, cu = _case(5, CTX, 4, 384 if "tb" in k21 else 300, 8 * heads)
     base = _valid(_run(monkeypatch, opt, "", args, heads), cu, CTX)
     got = _valid(_run(monkeypatch, opt, k21, args, heads), cu, CTX)
     for b, g in zip(base, got):

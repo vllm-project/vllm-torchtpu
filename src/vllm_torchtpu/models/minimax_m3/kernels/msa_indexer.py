@@ -723,10 +723,14 @@ def _v3_chunk(
     return chunk
 
 
+# int32 entries per SMEM DMA word (4096 bits).
+_TB_ALIGN = 128
+
+
 class _TableWindow:
     """K21 ``tb``: `_kernel_v3`'s block table left in HBM. Each work item's
-    `pages_per_step` entries are copied into a ring of SMEM rows (`tbl`
-    ``[4, 2 * pages_per_step]``, DMA semaphores `tsem`) two items before its
+    entries are copied into a ring of SMEM rows (`tbl` ``[4, 3 *
+    pages_per_step]``, DMA semaphores `tsem`) two items before its
     page copies start; ``window[key]`` reads entry `key` of the item set
     by `use` (the 512 KiB scalar prefetch of a 1M-token c64 table cost
     ~10 us per call, mb2)."""
@@ -737,16 +741,20 @@ class _TableWindow:
     def __init__(self, table_hbm, tbl, tsem):
         self.table_hbm, self.tbl, self.tsem = table_hbm, tbl, tsem
         self.shape = table_hbm.shape
-        self.width = tbl.shape[1] // 2
+        self.width = tbl.shape[1] // 3
         self.cur = None
 
     def _src(self, base):
-        return jnp.clip(base, 0, self.shape[0] - self.width)
+        """The window's first entry: `base` rounded down to a whole 512 B
+        SMEM word (a DMA offset must be one), within the table; the
+        ``2 * width`` window then holds the item's entries."""
+        src = jnp.minimum(base // _TB_ALIGN * _TB_ALIGN, self.shape[0] - 2 * self.width)
+        return pl.multiple_of(src, _TB_ALIGN)
 
     def copy(self, k, base):
         return pltpu.make_async_copy(
-            self.table_hbm.at[pl.ds(self._src(base), self.width)],
-            self.tbl.at[k % self.slots, pl.ds(0, self.width)],
+            self.table_hbm.at[pl.ds(self._src(base), 2 * self.width)],
+            self.tbl.at[k % self.slots, pl.ds(0, 2 * self.width)],
             self.tsem.at[k % self.slots],
         )
 
@@ -1524,6 +1532,8 @@ def _class_scores(
             and not dopt.issue
             and not page_table_lib.is_packed(table)
             and table.shape[0] >= 2 * pages_per_step
+            and table.shape[0] % _TB_ALIGN == 0
+            and pages_per_step % _TB_ALIGN == 0
         )
         if not tb:
             k21 = k21 - {"tb"}
@@ -1560,7 +1570,7 @@ def _class_scores(
             )
         tb_scratch = (
             [
-                pltpu.SMEM((_TableWindow.slots, 2 * pages_per_step), jnp.int32),
+                pltpu.SMEM((_TableWindow.slots, 3 * pages_per_step), jnp.int32),
                 pltpu.SemaphoreType.DMA((_TableWindow.slots,)),
             ]
             if tb
