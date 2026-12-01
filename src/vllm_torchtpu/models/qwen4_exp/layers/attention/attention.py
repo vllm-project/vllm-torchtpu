@@ -40,7 +40,7 @@ from vllm_torchtpu.models.qwen4_exp.layers.attention.qsa import (
 
 if TYPE_CHECKING:
     from transformers import Qwen4ExpTextConfig
-    from vllm.config import CacheConfig, ModelConfig
+    from vllm.config import CacheConfig, ModelConfig, VllmConfig
     from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 
 
@@ -89,15 +89,6 @@ class Qwen4ExpAttention(nn.Module):
             max_position=config.max_position_embeddings,
             rope_parameters=cast("dict[str, object] | None", config.rope_parameters),
         )
-        self.attn = Attention(
-            self.num_heads,
-            self.head_dim,
-            self.scaling,
-            num_kv_heads=self.num_kv_heads,
-            cache_config=cache_config,
-            quant_config=quant_config,
-            prefix=f"{prefix}.attn",
-        )
 
         # Resolve the 3-step plan once; forward() only matches on self.plan.
         self.dense_max_model_len = dense_max_model_len(config)
@@ -111,6 +102,23 @@ class Qwen4ExpAttention(nn.Module):
         )
         self.plan = AttentionPlan.resolve(self.desc)
 
+        # KV-cache layers register the folded fp8 page geometry when it applies;
+        # query heads scale by the same fold so num_heads % num_kv_heads holds.
+        cache_kv_heads, cache_head_size = self.desc.folded_kv_geometry or (
+            self.num_kv_heads,
+            self.head_dim,
+        )
+        cache_heads = self.num_heads * cache_kv_heads // self.num_kv_heads
+        self.attn = Attention(
+            cache_heads,
+            cache_head_size,
+            self.scaling,
+            num_kv_heads=cache_kv_heads,
+            cache_config=cache_config,
+            quant_config=quant_config,
+            prefix=f"{prefix}.attn",
+        )
+
         # Attribute name "indexer" matches HF checkpoint paths self_attn.indexer.*
         self.indexer: Qwen4ExpQSA | None = (
             Qwen4ExpQSA(
@@ -120,6 +128,7 @@ class Qwen4ExpAttention(nn.Module):
                 head_dim=self.head_dim,
                 scaling=self.scaling,
                 qkv_layout=self.plan.qkv_layout,
+                cache_geometry=(cache_heads, cache_kv_heads, cache_head_size),
                 cache_config=cache_config,
                 quant_config=quant_config,
                 prefix=prefix,
@@ -127,6 +136,22 @@ class Qwen4ExpAttention(nn.Module):
             if self.plan.core_attn is CoreAttn.QSA
             else None
         )
+
+    @staticmethod
+    def kv_cache_geometry_from_config(
+        vllm_config: VllmConfig,
+    ) -> tuple[int, int] | None:
+        """Per-rank folded ``(num_kv_heads, head_size)`` ``__init__`` registers."""
+        model_config = vllm_config.model_config
+        parallel_config = vllm_config.parallel_config
+        return AttentionDesc.from_configs(
+            num_heads=model_config.get_num_attention_heads(parallel_config),
+            num_kv_heads=model_config.get_num_kv_heads(parallel_config),
+            head_dim=model_config.get_head_size(),
+            sparse=False,  # The KV page geometry does not depend on the core.
+            model_config=model_config,
+            cache_config=vllm_config.cache_config,
+        ).folded_kv_geometry
 
     def forward(
         self, positions: torch.Tensor, hidden_states: torch.Tensor

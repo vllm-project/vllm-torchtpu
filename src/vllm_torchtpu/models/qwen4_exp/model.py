@@ -311,6 +311,13 @@ class Qwen4ExpForCausalLM(nn.Module, HasInnerState, IsHybrid):
     ) -> tuple[MambaStateCopyFunc, MambaStateCopyFunc]:
         return MambaStateCopyFuncCalculator.gated_delta_net_state_copy_func()
 
+    @classmethod
+    def get_attention_kv_cache_geometry_from_config(
+        cls, vllm_config: VllmConfig
+    ) -> tuple[int, int] | None:
+        """Per-rank KV page geometry for TPU block sizing (None: unfolded)."""
+        return Qwen4ExpAttention.kv_cache_geometry_from_config(vllm_config)
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         mapper = self.hf_to_vllm_mapper
         modules = list(self.modules())
