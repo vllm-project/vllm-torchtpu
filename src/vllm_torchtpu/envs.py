@@ -2389,6 +2389,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # pick in the block-scores kernel's token-major tile rows and gather the
     # picks to token order (`msa_dcp._decode_tile_candidates`), instead of
     # gathering the [G * T, P] f32 scores first. Same candidates bit for bit.
+    # Measured not faster than the gathered path (j-a6a7844d: +1..+13 us per
+    # layer at c48 / c64 decode, the tile rows' padding and lookups): keep off.
     "TPU_MINIMAX_M3_DCP_CANDIDATES_TILES": env_bool(
         "TPU_MINIMAX_M3_DCP_CANDIDATES_TILES", default=False
     ),
