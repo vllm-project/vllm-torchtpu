@@ -26,11 +26,17 @@ def test_register_runtime_registers_runner_extensions():
         mock.patch(
             "vllm_torchtpu.runner.model_adapters.register_model_adapter"
         ) as model_adapter,
+        mock.patch(
+            "vllm_torchtpu.spec_decode.proposer_registry.register_draft_proposer"
+        ) as draft_proposer,
     ):
         hooks.register_runtime()
     assert cache_key.call_args.args == ("qwen4_exp",)
     adapter_archs, make_adapter = model_adapter.call_args.args
     assert set(adapter_archs) == set(hooks.QWEN4_EXP_ARCHITECTURES)
     assert make_adapter is hooks._make_adapter
+    draft_archs, make_draft = draft_proposer.call_args.args
+    assert tuple(draft_archs) == ("Qwen4ExpMTP",)
+    assert make_draft is hooks._make_draft_proposer
     factors = cache_key.call_args.kwargs["env_factors"]()
     assert {"model_plan", "model_plan_features"} <= set(factors)
