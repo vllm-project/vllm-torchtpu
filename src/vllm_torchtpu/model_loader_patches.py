@@ -923,9 +923,10 @@ def _prefetch_all_checkpoints_stoppable(
     whole into the page cache in a background thread. Unlike upstream's, the
     thread is registered, so it is stopped before the eviction.
 
-    TODO: drop this copy once upstream's prefetch thread can be stopped. The
-    argument checks and the file split per rank are copied from vLLM v0.33.0
-    ``weight_utils._prefetch_all_checkpoints``, whose thread has no handle
+    TODO(vllm-project/vllm#70945): drop this copy once upstream's prefetch
+    thread can be stopped. The argument checks and the file split per rank
+    are copied from vLLM v0.33.0 ``weight_utils._prefetch_all_checkpoints``,
+    whose thread has no handle
     (``threading.Thread(target=_run_prefetch, daemon=True).start()``).
     """
     if num_prefetch_threads < 1:
