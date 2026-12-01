@@ -84,6 +84,9 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_FP8_SPLIT_MAX_ROWS: int = 0
     TPU_MINIMAX_M3_FP8_SPLIT_MIN_ROWS: int = 0
     TPU_MINIMAX_M3_FP8_SPLIT_BF16: bool = False
+    TPU_MINIMAX_M3_DENSE_T8_MODE: str = ""
+    TPU_MINIMAX_M3_DENSE_T8_MAX_ROWS: int = 32
+    TPU_MINIMAX_M3_DENSE_T8_LINEARS: str = ""
     TPU_MINIMAX_M3_INDEXER_COL_LOOKUP: bool = False
     TPU_MINIMAX_M3_SP_MODE: str = "off"
     TPU_MINIMAX_M3_SP_MIN_TOKENS: int = 4096
@@ -943,6 +946,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MINIMAX_M3_FP8_SPLIT_BF16": env_bool(
         "TPU_MINIMAX_M3_FP8_SPLIT_BF16", default=False
     ),
+    # MiniMax-M3 e4m3 linears at decode token buckets of at most
+    # TPU_MINIMAX_M3_DENSE_T8_MAX_ROWS rows: one Pallas kernel per linear
+    # (kernels/fp8_rows.py) instead of the XLA abs-max / split / dot /
+    # epilogue programs. "split": the split-e4m3 terms in VMEM (exact
+    # power-of-two row scale) and one fp8 x fp8 MXU pass; "bf16": x @ bf16(w)
+    # with the weight block upcast in VMEM. "" (default) keeps the XLA paths.
+    "TPU_MINIMAX_M3_DENSE_T8_MODE": env_str("TPU_MINIMAX_M3_DENSE_T8_MODE", ""),
+    "TPU_MINIMAX_M3_DENSE_T8_MAX_ROWS": env_nonnegative_int(
+        "TPU_MINIMAX_M3_DENSE_T8_MAX_ROWS", 32
+    ),
+    # Comma-separated layer-prefix suffixes TPU_MINIMAX_M3_DENSE_T8_MODE applies
+    # to (e.g. "qkv_proj,shared_experts.gate_up_proj"); "" = every e4m3 linear.
+    "TPU_MINIMAX_M3_DENSE_T8_LINEARS": env_str("TPU_MINIMAX_M3_DENSE_T8_LINEARS", ""),
     # MSA indexer decode steps: compose the folded rows' score columns
     # (small_col[row_order]) by a one-hot lookup before the large/small
     # conditional, instead of a SparseCore-offloaded gather inside it

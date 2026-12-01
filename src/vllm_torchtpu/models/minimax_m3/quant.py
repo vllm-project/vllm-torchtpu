@@ -43,6 +43,7 @@ from vllm.model_executor.utils import replace_parameter
 
 import vllm_torchtpu.envs as envs
 from vllm_torchtpu.models.minimax_m3.fp8_split import split_e4m3_matmul
+from vllm_torchtpu.models.minimax_m3.kernels.fp8_rows import e4m3_rows_matmul
 from vllm_torchtpu.layers.adapter.linear_common import (
     KEEP_VLLM_LAYOUT_ATTR,
     WEIGHT_FLIPPED_ATTR,
@@ -99,6 +100,42 @@ _split_e4m3_bf16.register_fake(
         (*x.shape[:-1], w.shape[-1]), dtype=x.dtype, device=x.device
     )
 )
+
+
+# TPU_MINIMAX_M3_DENSE_T8_MODE: one Pallas kernel per few-row linear.
+def _t8_split_matmul(x: jax.Array, w: jax.Array, w_scale: jax.Array) -> jax.Array:
+    return e4m3_rows_matmul(x, w, w_scale, mode="split")
+
+
+def _t8_bf16_matmul(x: jax.Array, w: jax.Array, w_scale: jax.Array) -> jax.Array:
+    return e4m3_rows_matmul(x, w, w_scale, mode="bf16")
+
+
+def _t8_fake(x, w, s):
+    return torch.empty((*x.shape[:-1], w.shape[-1]), dtype=x.dtype, device=x.device)
+
+
+# Built at import: torch_tpu cannot create a jax_op inside a traced forward.
+_t8_ops = {
+    "split": pallas.jax_op("pallas::minimax_m3_t8_split_matmul", _t8_split_matmul),
+    "bf16": pallas.jax_op("pallas::minimax_m3_t8_bf16_matmul", _t8_bf16_matmul),
+}
+for _op in _t8_ops.values():
+    _op.register_fake(_t8_fake)
+
+
+def _t8_mode(layer: torch.nn.Module, rows: int) -> str:
+    """The TPU_MINIMAX_M3_DENSE_T8_MODE kernel for this linear at ``rows``,
+    or "" for the XLA paths."""
+    mode = envs.TPU_MINIMAX_M3_DENSE_T8_MODE
+    if not mode or rows > envs.TPU_MINIMAX_M3_DENSE_T8_MAX_ROWS:
+        return ""
+    if mode not in _t8_ops:
+        raise ValueError(f"TPU_MINIMAX_M3_DENSE_T8_MODE={mode!r}: not in {tuple(_t8_ops)}")
+    only = [s for s in envs.TPU_MINIMAX_M3_DENSE_T8_LINEARS.split(",") if s]
+    if only and not any(getattr(layer, "prefix", "").endswith(s) for s in only):
+        return ""
+    return mode
 
 
 def _e4m3_rows_matmul(
@@ -344,6 +381,14 @@ class MiniMaxM3Mxfp8LinearMethod(LinearMethodBase):
                 max(1, envs.TPU_MINIMAX_M3_FP8_SPLIT_MIN_ROWS),
                 envs.TPU_MINIMAX_M3_FP8_SPLIT_MAX_ROWS,
             )
+        if envs.TPU_MINIMAX_M3_DENSE_T8_MODE:
+            logger.info_once(
+                "TPU_MINIMAX_M3_DENSE_T8_MODE=%s: MXFP8 linears (%s) run one Pallas "
+                "kernel for token buckets of <= %d rows.",
+                envs.TPU_MINIMAX_M3_DENSE_T8_MODE,
+                envs.TPU_MINIMAX_M3_DENSE_T8_LINEARS or "all",
+                envs.TPU_MINIMAX_M3_DENSE_T8_MAX_ROWS,
+            )
         if envs.TPU_MINIMAX_M3_FP8_CAST_MIN_ROWS:
             logger.info_once(
                 "TPU_MINIMAX_M3_FP8_CAST_MIN_ROWS=%d: MXFP8 linears cast "
@@ -377,6 +422,9 @@ class MiniMaxM3Mxfp8LinearMethod(LinearMethodBase):
         # The weight itself unless TPU_MINIMAX_M3_SP_A2A_OPROJ=replicate.
         w8 = sp_o_proj.local_weight(layer)
         rows = math.prod(x.shape[:-1])
+        if x.dtype == torch.bfloat16 and (mode := _t8_mode(layer, rows)):
+            # Rows are static at trace time, so each bucket picks one path.
+            return _t8_ops[mode](x, w8, layer.weight_scale)
         if (
             max(1, envs.TPU_MINIMAX_M3_FP8_W8A8_MIN_ROWS)
             <= rows
