@@ -90,6 +90,7 @@ _KNOWN_QUANT_CFG_KEYS: frozenset[str] = frozenset(
         "quant_method",
         "format",
         "fmt",
+        "scale_fmt",
         "quant_algo",
         "algo",
         "scheme",
