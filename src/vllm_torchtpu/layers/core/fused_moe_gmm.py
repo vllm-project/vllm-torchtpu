@@ -434,8 +434,13 @@ def prepare_routed_gmm_inputs(
     onehot_moe_permute_threshold: int = 0,
     skip_padded_tokens: bool = False,
     with_valid_count: bool = False,
+    defer_bounded_permute: bool = False,
 ) -> tuple[jax.Array, ...]:
     """Prepare the local-only routing layout using already-local expert ids.
+
+    With `defer_bounded_permute`, the routed rows are None where the bounded
+    one-hot permute would build them (the caller runs it, or folds it into
+    the expert kernel: TPU_MOE_DECODE_STREAM_FOLD_COMBINE).
 
     With `with_valid_count`, a seventh value: the number of valid local
     routes as int32 ``[1]`` from the counting sort, or None without it.
@@ -552,7 +557,7 @@ def prepare_routed_gmm_inputs(
             if bucket_counts is not None and _use_bounded_onehot(
                 num_tokens_local, argsort_revert_indices.size, hidden_states_local
             ):
-                x = bounded_onehot_permute(
+                x = None if defer_bounded_permute else bounded_onehot_permute(
                     hidden_states_local,
                     argsort_revert_indices,
                     sorted_valid_count
@@ -1169,6 +1174,22 @@ def fused_moe_func(
         topk_ids = ids_flat.reshape(num_tokens, topk)
         topk_weights = weights_flat.reshape(num_tokens, topk)
 
+    fold = (
+        _stream_fold_plan(
+            hidden_states, w1, w2, w1_scale, w2_scale, topk_weights,
+            topk=topk, activation=activation, rhs_quant_dtype=rhs_quant_dtype,
+            padded_hidden_size=padded_hidden_size,
+            onehot_moe_permute_threshold=onehot_moe_permute_threshold,
+            tc_shared=shared is not None and _tc_shared_applies(
+                num_tokens, padded_hidden_size, topk, w1.shape[0],
+                hidden_states.dtype, shared[0].shape[1], use_ep=use_ep,
+                use_sparse_core=use_sparse_core,
+                onehot_moe_permute_threshold=onehot_moe_permute_threshold,
+            ),
+        )
+        if onehot_permute and w1_bias is None and w2_bias is None
+        else None
+    )
     (
         x,
         group_sizes,
@@ -1188,7 +1209,27 @@ def fused_moe_func(
         onehot_moe_permute_threshold=onehot_moe_permute_threshold,
         skip_padded_tokens=skip_padded_tokens,
         with_valid_count=_VALID_COUNT_FROM_SORT,
+        defer_bounded_permute=fold is not None,
     )
+    if fold is not None and x is not None:
+        fold = None  # the bounded permute did not apply; nothing deferred
+    if fold is not None:
+        valid_count = (
+            sorted_valid_count[0]
+            if sorted_valid_count and sorted_valid_count[0] is not None
+            else group_sizes.sum(dtype=jnp.int32)[None]
+        )
+        out = _stream_fold_moe(
+            fold,
+            hidden_states,
+            w1, w1_scale, w2, w2_scale, group_sizes, argsort_revert_indices,
+            topk_weights_flat, valid_mask, token_indices_sorted, valid_count,
+            activation=activation, num_tokens=num_tokens, topk=topk,
+            use_ep=use_ep, use_sparse_core=use_sparse_core,
+            onehot_moe_permute_threshold=onehot_moe_permute_threshold,
+            rhs_quant_dtype=rhs_quant_dtype,
+        )
+        return _with_shared(out, shared)
     x = jnp.pad(x, ((0, 0), (0, padded_hidden_size - hidden_size)))
     tc_shared = shared is not None and _tc_shared_applies(
         num_tokens,
@@ -1226,6 +1267,120 @@ def fused_moe_func(
     )
     x = x[:num_tokens, :hidden_size]
     return x if tc_shared else _with_shared(x, shared)
+
+
+def _fold_spec() -> int | None:
+    """TPU_MOE_DECODE_STREAM_FOLD_COMBINE: None off, 0 automatic routed-row
+    cap, N > 1 at most N routed rows in VMEM."""
+    raw = (envs.TPU_MOE_DECODE_STREAM_FOLD_COMBINE or "").strip().lower()
+    if raw in ("", "0", "off", "false", "no"):
+        return None
+    if raw in ("1", "on", "true", "yes"):
+        return 0
+    return int(raw)
+
+
+_fold_logged: set[tuple[int, int]] = set()
+
+
+def _stream_fold_plan(
+    hidden_states, w1, w2, w1_scale, w2_scale, topk_weights, *, topk,
+    activation, rhs_quant_dtype, padded_hidden_size,
+    onehot_moe_permute_threshold, tc_shared,
+) -> tuple[int, int, int] | None:
+    """(chunk rows, slots, routed-row cap) when TPU_MOE_DECODE_STREAM_FOLD_COMBINE
+    folds this EP one-hot step's bounded permute and combine into the streamed
+    decode MLP kernel, else None. Static: the step must otherwise run the
+    bounded one-hot permute, gmm_decode_stream_mlp and the bounded combine."""
+    max_rcap = _fold_spec()
+    if max_rcap is None:
+        return None
+    from vllm_torchtpu.kernels.megablox import gmm_decode_stream
+    from vllm_torchtpu.kernels.megablox.gmm_v2 import _decode_stream_spec
+
+    stream = _decode_stream_spec()
+    num_tokens, hidden_size = hidden_states.shape
+    rows = num_tokens * topk
+    if (
+        stream is None
+        or tc_shared
+        or not (_BOUNDED_ONEHOT and _COUNTING_SORT and rows <= _SINGLE_SORT_MAX_ROWS)
+        or envs.TPU_MOE_OWNER_OUTPUT_MODE.lower() == "on"
+        or topk_weights.dtype != hidden_states.dtype
+        or hidden_states.dtype != jnp.bfloat16
+        or padded_hidden_size != hidden_size
+        or not (_is_fp4_weight(w1) and _is_fp4_weight(w2))
+        or get_packing_factor(w1.dtype, rhs_quant_dtype) != 1
+        or get_packing_factor(w2.dtype, rhs_quant_dtype) != 1
+        or rows > onehot_moe_permute_threshold
+        or not _use_bounded_onehot(num_tokens, rows, hidden_states)
+    ):
+        return None
+    chunk, slots, max_m = stream
+    w1_scale = w1_scale if w1_scale is None or w1_scale.ndim == 4 else w1_scale[:, :, None]
+    w2_scale = w2_scale if w2_scale is None or w2_scale.ndim == 4 else w2_scale[:, :, None]
+    lhs = jax.ShapeDtypeStruct((rows, hidden_size), hidden_states.dtype)
+    if gmm_decode_stream.eligible(
+        lhs, w1, w2, w1_scale, w2_scale, activation, chunk, max_m
+    ) is not None:
+        return None
+    rcap = gmm_decode_stream.fold_rcap(
+        num_tokens, topk, hidden_size, w2.shape[1], w2.shape[2], chunk, slots,
+        max_rcap,
+    )
+    if rcap is None:
+        return None
+    if (num_tokens, rcap) not in _fold_logged:
+        _fold_logged.add((num_tokens, rcap))
+        logger.info(
+            "TPU_MOE_DECODE_STREAM_FOLD_COMBINE=%s on: T=%d routed rows %d, "
+            "rows in VMEM %d (%s), stream %d:%d",
+            envs.TPU_MOE_DECODE_STREAM_FOLD_COMBINE, num_tokens, rows, rcap,
+            "all" if rcap >= rows else "more take the unfolded path", chunk, slots,
+        )
+    return chunk, slots, rcap
+
+
+def _stream_fold_moe(
+    fold, hidden_states, w1, w1_scale, w2, w2_scale, group_sizes,
+    argsort_revert_indices, topk_weights_flat, valid_mask_flat,
+    token_indices_sorted, valid_count, *, activation, num_tokens, topk,
+    use_ep, use_sparse_core, onehot_moe_permute_threshold, rhs_quant_dtype,
+) -> jax.Array:
+    """The bounded permute, the streamed expert MLP and the bounded combine as
+    one kernel (gmm_decode_stream_fold) when the valid routed rows fit its
+    VMEM cap; above it (a 2-branch cond) the three run apart as before."""
+    from vllm_torchtpu.kernels.megablox import gmm_decode_stream
+
+    chunk, slots, rcap = fold
+    group_offset = jnp.array([0], dtype=jnp.int32)
+    weights = jnp.where(
+        valid_mask_flat.reshape(num_tokens, topk),
+        topk_weights_flat.reshape(num_tokens, topk),
+        0,
+    )
+
+    def folded():
+        return gmm_decode_stream.gmm_decode_stream_fold(
+            hidden_states, argsort_revert_indices, weights, valid_count,
+            w1, w2, group_sizes, w1_scale, w2_scale, group_offset,
+            fuse_act=activation, chunk_rows=chunk, slots=slots, rcap=rcap,
+        )
+
+    def unfolded():
+        x = bounded_onehot_permute(hidden_states, argsort_revert_indices, valid_count)
+        return moe_gmm(
+            x, w1, w1_scale, None, w2, w2_scale, None, group_sizes,
+            argsort_revert_indices, topk_weights_flat, valid_mask_flat,
+            token_indices_sorted, activation=activation, num_tokens=num_tokens,
+            topk=topk, use_ep=use_ep, use_sparse_core=use_sparse_core,
+            onehot_moe_permute_threshold=onehot_moe_permute_threshold,
+            rhs_quant_dtype=rhs_quant_dtype, valid_count=valid_count,
+        )[:num_tokens]
+
+    if rcap >= num_tokens * topk:
+        return folded()
+    return jax.lax.cond(valid_count[0] <= rcap, folded, unfolded)
 
 
 def _with_shared(routed: jax.Array, shared: tuple | None) -> jax.Array:
