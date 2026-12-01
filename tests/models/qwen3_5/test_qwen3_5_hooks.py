@@ -373,6 +373,17 @@ def test_other_checkpoint_prefill_leg_keeps_mains_prefix_match_unit(field, value
     assert _run_hook(cfg).cache_config.prefix_match_unit is None
 
 
+@pytest.mark.parametrize("field", ["num_experts", "hidden_size", "num_hidden_layers"])
+def test_a_text_config_without_a_shape_field_fails_at_engine_start(field):
+    """The hook reads the shape fields directly: a text config that lacks one
+    (an upstream rename) fails at engine start instead of silently keeping
+    main's defaults on the calibrated checkpoint."""
+    cfg = _measured_prefill_leg()
+    delattr(cfg.model_config.hf_text_config, field)
+    with pytest.raises(AttributeError, match=field):
+        _run_hook(cfg)
+
+
 @pytest.mark.parametrize("chip", ["v6e", "v5e", "v5p", "7", None])
 def test_other_device_prefill_leg_keeps_mains_prefix_match_unit(monkeypatch, chip):
     monkeypatch.setattr(hooks, "_chip_family", lambda: chip)
