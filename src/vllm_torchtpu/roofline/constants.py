@@ -244,14 +244,17 @@ EXAMPLE_SLO_TIERS: dict[str, tuple[float | None, float | None]] = {
 }
 
 # Versioned solve JSON payload and top-K diversity selection constants.
-type SloVerdict = Literal["ruled_out", "estimate_meets"]
+type SloVerdict = Literal["ruled_out", "estimate_meets", "undecided"]
 
 SLO_VERDICT_RULED_OUT: SloVerdict = "ruled_out"
+SLO_VERDICT_UNDECIDED: SloVerdict = "undecided"
 SLO_VERDICT_ESTIMATE_MEETS: SloVerdict = "estimate_meets"
 SLO_VERDICT_RANK: dict[str, int] = {
     SLO_VERDICT_RULED_OUT: 0,
-    SLO_VERDICT_ESTIMATE_MEETS: 1,
+    SLO_VERDICT_UNDECIDED: 1,
+    SLO_VERDICT_ESTIMATE_MEETS: 2,
 }
+FRONTIER_2D_TIE_TOLERANCE: float = 1e-9
 
 SOLVE_SCHEMA: str = "vllm_torchtpu.roofline.solve/v2"
 CHIP_SPEC_SCHEMA: str = "vllm_torchtpu.roofline.chip_spec/v1"
@@ -262,11 +265,6 @@ MIN_TOP_LAYOUTS_FOR_FASTEST: int = 2
 MIN_TOP_LAYOUTS_FOR_BOUND_BEST: int = 3
 DEFAULT_TOP_K: int = 5
 
-# Self-contained HTML report constants.
-MAX_EMBEDDED_CANDIDATES: int = 200
-MAX_SVG_BG_POINTS: int = 1200
-SVG_GRID_CELL_PX: float = 4.0
-MIN_FRONTIER_POINTS_FOR_POLYLINE: int = 2
 PREFIX_RANGE_PAIR_LEN: int = 2
 
 
