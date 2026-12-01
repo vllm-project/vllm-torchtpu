@@ -35,6 +35,7 @@ from vllm.model_executor.layers.attention import (
 )
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.mamba.abstract import MambaBase
+from vllm.model_executor.layers.mamba.gdn.base import GatedDeltaNetAttention
 from vllm.model_executor.models.deepseek_v2 import DeepseekV32IndexerCache
 from vllm.models.deepseek_v4.attention import (
     DeepseekV4Attention,
@@ -64,6 +65,7 @@ from vllm.v1.worker.utils import (
 
 from vllm_torchtpu import envs, utils
 from vllm_torchtpu.block_major_pool import (
+    BlockMajorPoolBindable,
     BlockMajorPoolLayout,
     unified_block_major_enabled,
 )
@@ -357,7 +359,7 @@ class KVCacheManager:
             if has_mamba:
                 self._update_mamba_page_size_padded(layers, block_size)
 
-        # Compact-mamba sizing (above) gave the GDN layers their own slot
+        # Compact-mamba sizing (above) gave the GDN/KDA layers their own slot
         # arrays, indexed by the runner's per-request slot ids: their scheduler
         # blocks are never read.
         runner_owns_mamba_slots = (
@@ -1061,7 +1063,8 @@ class KVCacheManager:
         if kv_cache_memory_bytes := self.runner.cache_config.kv_cache_memory_bytes:
             return kv_cache_memory_bytes
         budget = utils.compute_hbm_budget(
-            [self.runner.device], self.runner.cache_config.gpu_memory_utilization
+            [self.runner.device],
+            self.runner.cache_config.resolved_gpu_memory_utilization,
         )
         return utils.min_across_ep_dp(
             self.runner.vllm_config.parallel_config,
@@ -1553,14 +1556,15 @@ class KVCacheManager:
     def _bind_block_major_pool_layers(self, layout: BlockMajorPoolLayout) -> None:
         """Binds each unified-pool layer to its region index within the merged pool.
 
-        Full-attention and GDN layers remap their block IDs before invoking the
-        underlying kernels; any other layer type lacks region-offset remapping
-        and is rejected to prevent cross-region aliasing.
+        Full-attention layers (through their Pallas impl) and GDN layers
+        (`GatedDeltaNetAttention`) that subclass `BlockMajorPoolBindable` (the
+        shared GDN op, and copies of the GDN op that live in a model
+        directory) remap their block IDs before
+        invoking the underlying kernels; any other layer type lacks
+        region-offset remapping and is rejected to prevent cross-region
+        aliasing.
         """
         from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackendImpl
-        from vllm_torchtpu.layers.adapter.custom_ops.gdn_attention_op import (
-            VllmGatedDeltaNetAttention,
-        )
 
         pool_index = dict(layout.pool_index_by_layer)
         for name, target in self.runner.shared_kv_cache_layers.items():
@@ -1570,9 +1574,22 @@ class KVCacheManager:
         )
         for name, index in pool_index.items():
             layer = layers[name]
-            if isinstance(layer, VllmGatedDeltaNetAttention):
+            # A GDN layer that remaps its own block IDs (the shared GDN op, or
+            # a model directory's copy of it) opts in by subclassing
+            # BlockMajorPoolBindable and binds itself. It must still be a
+            # GatedDeltaNetAttention, so the non-unified and export paths that
+            # key on the GDN type keep working.
+            if isinstance(layer, BlockMajorPoolBindable):
+                if not isinstance(layer, GatedDeltaNetAttention):
+                    raise TypeError(
+                        f"{type(layer).__name__} ({name}) subclasses "
+                        "BlockMajorPoolBindable but is not a GatedDeltaNetAttention"
+                    )
                 layer.set_block_major_pool(index, layout)
-            elif isinstance(layer.impl, PallasAttentionBackendImpl):
+            # A Mamba layer has no `impl`: only BlockMajorPoolBindable binds it.
+            elif not isinstance(layer, MambaBase) and isinstance(
+                layer.impl, PallasAttentionBackendImpl
+            ):
                 layer.impl.set_block_major_pool(index, layout)
             else:
                 raise NotImplementedError(
@@ -1604,7 +1621,7 @@ class KVCacheManager:
             for gid in range(len(self.runner.kv_cache_config.kv_cache_groups))
         }
         if self.runner._unified_kv_layout:
-            # The unified pool stores GDN state in the scheduler's blocks.
+            # The unified pool stores GDN/KDA state in the scheduler's blocks.
             check_runner_slot_groups(kv_cache_config, runner_owns_slots=False)
             self._initialize_unified_kv_cache(kv_cache_config)
             return
@@ -2134,9 +2151,10 @@ class KVCacheManager:
             # deduplicates strided views by underlying storage, registering only the
             # single canonical bundle.
             kv_connector.register_kv_caches(kv_caches)
-            # TPUConnector reads runner.kv_caches lazily and doesn't need
-            # set_host_xfer_buffer_ops; only call it on connectors that
-            # expose it.
+            # TPURaidenConnector takes the named caches from
+            # register_kv_caches and admits its Raiden pools in
+            # register_runner; it has no set_host_xfer_buffer_ops, so only
+            # call that on connectors that expose it.
             if hasattr(kv_connector, "set_host_xfer_buffer_ops"):
                 kv_connector.set_host_xfer_buffer_ops(copy_kv_blocks)
             if hasattr(kv_connector, "register_runner"):
