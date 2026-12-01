@@ -11,6 +11,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import dataclasses
+
 import pytest
 
 from vllm_torchtpu.core.pp_chunks import (
@@ -288,3 +290,25 @@ def test_step_limit_clamps_to_the_full_step():
     # 14000 tokens a stage round up to 17408 with 4352-token granules, past
     # the 16K step.
     assert step_limit(8 * 14000, 8, 4352, 16384) == 16384
+
+
+def test_effective_tokens_scales_by_quadratic_attention_slope():
+    """The tokens plus their attention pairs (over the prefix and causally over
+    the chunk itself) priced in tokens of the full step's linear cost; the
+    token count when either slope is not positive."""
+    model = _model()
+    # The slowest stage's ladder and slope.
+    assert model.attn_ms_per_token_pair == pytest.approx(ATTN)
+    assert model.linear_ms[16384] == pytest.approx(_linear(16384))
+    tokens_per_pair = ATTN / (_linear(16384) / 16384)
+    assert model.effective_tokens(0, 16384) == 0.0
+    assert model.effective_tokens(4096, 0) == pytest.approx(
+        4096 + tokens_per_pair * 4096 * 4096 / 2
+    )
+    assert model.effective_tokens(4096, 131072) == pytest.approx(
+        4096 + tokens_per_pair * (4096 * 131072 + 4096 * 4096 / 2)
+    )
+    flat = dataclasses.replace(model, attn_ms_per_token_pair=0.0)
+    assert flat.effective_tokens(4096, 131072) == 4096.0
+    free = dataclasses.replace(model, linear_ms={**model.linear_ms, 16384: 0.0})
+    assert free.effective_tokens(4096, 131072) == 4096.0

@@ -241,6 +241,28 @@ def test_spec_groups_are_found_by_type_not_by_name():
     assert not HybridStateRetention(r.kvm).enabled
 
 
+def test_off_reason_names_what_the_engine_lacks():
+    """Retention runs only with a Mamba group, a full-attention group and
+    prefix caching; ``off_reason`` names each one missing (the scheduler's
+    warning quotes it), and is None exactly when retention can run."""
+    r, *_ = _setup()
+    assert r.enabled and r.off_reason is None
+    r, *_ = _setup(mamba=False)
+    assert not r.enabled and r.off_reason == "no Mamba KV cache group"
+    r, *_ = _setup()
+    del r.coordinator.attention_groups[0]
+    ret = HybridStateRetention(r.kvm)
+    assert not ret.enabled and ret.off_reason == "no full-attention KV cache group"
+    r.kvm.enable_caching = False
+    assert HybridStateRetention(r.kvm).off_reason == (
+        "no full-attention KV cache group, prefix caching off"
+    )
+    ret = HybridStateRetention(SimpleNamespace(enable_caching=False, coordinator=None))
+    assert not ret.enabled and ret.off_reason == (
+        "no Mamba KV cache group, no full-attention KV cache group, prefix caching off"
+    )
+
+
 def test_pin_then_release_puts_state_after_attention_and_demotes_output():
     r, pool, req, attn, state, other = _setup(prompt=1000, osl=600)
     r.pin_running([req])
@@ -860,13 +882,26 @@ def test_retention_guard_counts_async_admission_and_running_refusals():
 
 def test_retention_is_for_a_kv_producer():
     def cfg(role):
-        kv = None if role is None else SimpleNamespace(kv_role=role)
+        kv = None
+        if role is not None:
+            kv = SimpleNamespace(
+                kv_role=role,
+                is_kv_producer=role in ("kv_producer", "kv_both"),
+                is_kv_consumer=role in ("kv_consumer", "kv_both"),
+            )
         return SimpleNamespace(kv_transfer_config=kv)
 
     assert retention_wanted(cfg("kv_producer"))
     assert not retention_wanted(cfg("kv_consumer"))
     assert not retention_wanted(cfg("kv_both"))
     assert not retention_wanted(cfg(None))
+
+
+def test_retention_needs_an_engine_config():
+    """The KV transfer config is read directly: an object without it fails
+    instead of reading as no retention."""
+    with pytest.raises(AttributeError, match="kv_transfer_config"):
+        retention_wanted(SimpleNamespace())
 
 
 def test_default_bounds():
@@ -958,12 +993,72 @@ def test_compacted_prior_turn_is_evicted_before_the_oldest_conversation():
     assert list(ret._conv_lru) == [("c", 0)]
 
 
+def test_shutdown_releases_the_pins_and_the_retained_entries():
+    # A decoding request's pinned snapshot.
+    r, pool, req, attn, state, other = _setup()
+    r.pin_running([req])
+    assert state.ref_cnt == 1 and state not in pool.free_block_queue.q
+    r.shutdown()
+    assert not r.enabled
+    assert state.ref_cnt == 0 and state in pool.free_block_queue.q
+    assert not r._pinned and not r._fork_pinned
+    # A finished request's snapshot kept for its next turn.
+    r, pool, req, attn, state, other = _setup()
+    r.pin_running([req])
+    snap = r.snapshot_attention_blocks(req)
+    _scheduler_free(pool, attn)
+    r.on_request_freed(req, snap)
+    assert state.ref_cnt == 1 and r._conv_lru
+    r.shutdown()
+    assert state.ref_cnt == 0 and state in pool.free_block_queue.q
+    assert not r._conv_lru and not r._fork_lru and r.num_pinned_blocks() == 0
+    assert not r._tracked_blocks
+
+
+def test_after_shutdown_the_hooks_call_vllms_methods_unchanged():
+    kvm = _GuardKVM(free=100, need=200)
+    seen = []
+
+    def cache_partial(request, num_tokens, retention_interval):
+        seen.append((request.num_prompt_tokens, num_tokens, retention_interval))
+        return "cached"
+
+    kvm.mamba_mgr._cache_partial_tail_block = cache_partial
+    ret = HybridStateRetention(kvm, max_conversations=256)
+    assert ret.enabled
+    entry_blocks = [SimpleNamespace(ref_cnt=1, is_null=False) for _ in range(5)]
+    ret._conv_lru[("c", 0)] = _ConvLRUEntry(
+        conv_key=("c", 0),
+        req_id="r0",
+        first_hash=None,
+        boundary_idx=0,
+        boundary_hash=None,
+        blocks=entry_blocks,
+        hit=640,
+    )
+    ret.shutdown()
+    assert kvm.pool.free == 105 and all(b.ref_cnt == 0 for b in entry_blocks)
+    # vLLM's refusal stands and retention records nothing.
+    ret.begin_step()
+    assert kvm.allocate_slots(_waiting_req(), 0) is None
+    assert ret.alloc_none == dict.fromkeys(hybrid_retention.ALLOC_NONE_REASONS, 0)
+    assert ret.step_waiting_none == [] and ret.step_admits == 0
+    # A 2563-token prompt ends 3 tokens past the 2560 boundary, inside the
+    # safe-tail offset: retention would skip caching that tainted boundary.
+    # After shutdown it reaches vLLM's method with the prompt as it is, and
+    # nothing is tracked.
+    req = SimpleNamespace(request_id="r", num_prompt_tokens=2563)
+    assert kvm.mamba_mgr._cache_partial_tail_block(req, 2560, 0) == "cached"
+    assert seen == [(2563, 2560, 0)]
+    assert ret._tracked_blocks == {}
+
+
 # ---------------------------------------------- the pinned vLLM's own classes
 
 _REAL_BS = 16
 
 
-def _real_manager(num_blocks: int):
+def _real_manager(num_blocks: int, hash_block_size: int = _REAL_BS):
     cfg = KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=[],
@@ -976,12 +1071,12 @@ def _real_manager(num_blocks: int):
         cfg,
         max_model_len=4096,
         scheduler_block_size=_REAL_BS,
-        hash_block_size=_REAL_BS,
+        hash_block_size=hash_block_size,
         enable_caching=True,
     )
 
 
-def _real_request(request_id: str, token_ids):
+def _real_request(request_id: str, token_ids, hash_block_size: int = _REAL_BS):
     init_none_hash(sha256)
     sampling_params = SamplingParams(max_tokens=64)
     sampling_params.update_from_generation_config({}, eos_token_id=100_000)
@@ -990,7 +1085,7 @@ def _real_request(request_id: str, token_ids):
         prompt_token_ids=list(token_ids),
         sampling_params=sampling_params,
         pooling_params=None,
-        block_hasher=get_request_block_hasher(_REAL_BS, sha256),
+        block_hasher=get_request_block_hasher(hash_block_size, sha256),
     )
 
 
@@ -1051,6 +1146,41 @@ def _evict_one_and_look_up(mgr, prompt):
     nxt = _real_request("next", prompt + list(range(7000, 7020)))
     mgr.new_step_starts()
     return victim, nxt, mgr.get_computed_blocks(nxt)
+
+
+def test_a_partial_tail_copy_moves_the_tracked_block_on_vllms_manager():
+    """With prefix hashes finer than the block, as vLLM's align mode runs
+    Qwen3.5 (128-token hashes in 2,176-token blocks), vLLM's MambaManager
+    caches a prompt's partial tail state in the request's running block. On
+    the request's next allocation it moves that cache entry to a copy
+    (copy-on-write, filled by the worker) while the request keeps writing
+    the source block. Retention tracks the partial tail by block, so the
+    tracked block must follow the entry to the copy."""
+    hash_block = 8
+    mgr = _real_manager(48, hash_block_size=hash_block)
+    ret = HybridStateRetention(mgr)
+    assert ret.enabled
+    mamba = mgr.coordinator.single_type_managers[1]
+    # 45 prompt tokens: the last prefix hash before the last token ends at 40,
+    # inside the third 16-token block.
+    req = _real_request("r", list(range(1000, 1045)), hash_block_size=hash_block)
+    for chunk in (32, 8):
+        mgr.new_step_starts()
+        assert mgr.allocate_slots(req, chunk) is not None
+        req.num_computed_tokens += chunk
+    _, source = mamba._partial_hit_reqs["r"]
+    assert mamba.req_to_blocks["r"][2] is source
+    gid = mamba.kv_cache_group_id
+    assert ret._tracked_blocks["r"] == {(gid, 40): (source, 40)}
+    partial_hash = source.block_hash
+    assert partial_hash is not None
+    # The next step's allocation copies the partial tail.
+    mgr.new_step_starts()
+    assert mgr.allocate_slots(req, 5) is not None
+    ((copied_from, cow),) = mamba._pending_cow_copies
+    assert copied_from is source and cow is not source
+    assert cow.block_hash == partial_hash and mamba.req_to_blocks["r"][2] is source
+    assert ret._tracked_blocks["r"] == {(gid, 40): (cow, 40)}
 
 
 def test_retention_on_the_pinned_vllm_kv_cache_manager():

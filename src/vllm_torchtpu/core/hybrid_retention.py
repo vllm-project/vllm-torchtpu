@@ -67,8 +67,9 @@ multi-turn think-time within a strictly bounded HBM pin budget:
    common prefix. "Same conversation" means "extends the retained prefix"
    (chained block-hash match), and fork anchors are keyed by block hash.
    Total pinned Mamba blocks across ``_conv_lru`` and ``_fork_lru`` are
-   strictly capped by
-   ``_MAX_PINNED_BLOCKS`` (360, <= 5% of pool), and
+   strictly capped by ``max_pinned_blocks``: ``_MAX_PINNED_BLOCKS`` (360)
+   by default; the pipeline chunk scheduler passes
+   ``pinned_block_cap(pool size)``, at most 5% of the pool, and
    guards on ``block_pool.get_new_blocks`` / ``allocate_slots`` evict retained
    entries when the pool itself is short of blocks. An ``allocate_slots``
    refusal is classified first (see ``ALLOC_NONE_REASONS``); only a real
@@ -87,7 +88,11 @@ from typing import Any, NamedTuple
 from vllm.logger import init_logger
 from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec
 
-from vllm_torchtpu.core.scheduler_utils import format_counts, is_waiting_status
+from vllm_torchtpu.core.scheduler_utils import (
+    format_counts,
+    is_waiting_status,
+    kv_roles,
+)
 
 logger = init_logger("vllm." + __name__)
 
@@ -125,6 +130,18 @@ _SMART_FORK = True
 _SAFE_TAIL_OFFSET = 4
 
 
+# The share of the block pool, in percent, retention may pin across turns.
+_MAX_PINNED_POOL_PERCENT = 5
+
+
+def pinned_block_cap(num_gpu_blocks: int) -> int:
+    """The cross-turn pinned-block cap for a pool of ``num_gpu_blocks``:
+    ``_MAX_PINNED_BLOCKS`` (360, the value the measured prefill legs ran,
+    whose pools held 8,675 blocks), and at most 5% of a smaller pool (below
+    7,200 blocks). 0 for a pool under 20 blocks."""
+    return min(_MAX_PINNED_BLOCKS, num_gpu_blocks * _MAX_PINNED_POOL_PERCENT // 100)
+
+
 def _cdiv(a: int, b: int) -> int:
     return -(-a // b)
 
@@ -155,8 +172,7 @@ def retention_wanted(vllm_config: Any) -> bool:
     """Whether a scheduler should keep hybrid-state snapshots: on a KV producer
     (a prefill leg). ``HybridStateRetention.enabled`` then also requires
     a Mamba group, a full-attention group and prefix caching."""
-    kv_transfer_config = getattr(vllm_config, "kv_transfer_config", None)
-    return getattr(kv_transfer_config, "kv_role", None) == "kv_producer"
+    return kv_roles(vllm_config.kv_transfer_config).producer
 
 
 class HybridStateRetention:
@@ -183,11 +199,22 @@ class HybridStateRetention:
             if isinstance(g.spec, FullAttentionSpec)
             for gid in g.group_ids
         ]
-        self.enabled = bool(
-            getattr(kv_cache_manager, "enable_caching", False)
-            and self.mamba_groups
-            and self.attn_group_ids
-        )
+        missing = [
+            reason
+            for reason, present in (
+                ("no Mamba KV cache group", self.mamba_groups),
+                ("no full-attention KV cache group", self.attn_group_ids),
+                (
+                    "prefix caching off",
+                    getattr(kv_cache_manager, "enable_caching", False),
+                ),
+            )
+            if not present
+        ]
+        # Why this engine cannot keep snapshots, or None when it can (the
+        # hook check below can still turn retention off, with its own warning).
+        self.off_reason: str | None = ", ".join(missing) or None
+        self.enabled = self.off_reason is None
         self.block_pool: Any = getattr(coordinator, "block_pool", None)
         if max_conversations is None:
             max_conversations = _MAX_CONVERSATIONS
@@ -311,6 +338,8 @@ class HybridStateRetention:
                     _gid: int = gid,
                     **kwargs: Any,
                 ) -> Any:
+                    if not self.enabled:
+                        return _orig(request, num_tokens, *args, **kwargs)
                     orig_prompt = int(getattr(request, "num_prompt_tokens", 0) or 0)
                     eff_prompt = self._effective_prompt_tokens(orig_prompt)
                     hb = self._alignment_tokens()
@@ -368,6 +397,8 @@ class HybridStateRetention:
                     _mgr: Any = mgr,
                     _gid: int = gid,
                 ) -> Any:
+                    if not self.enabled:
+                        return _orig(request_id, num_tokens, num_tokens_main_model)
                     partial_reqs = getattr(_mgr, "_partial_hit_reqs", None)
                     had_partial = (
                         partial_reqs.get(request_id)
@@ -470,6 +501,8 @@ class HybridStateRetention:
     ) -> Any:
         """Calls allocate_slots; on a real block shortage evicts the shortfall
         from the retained entries and retries."""
+        if not self.enabled:
+            return orig(*args, **kwargs)
         request = args[0] if args else kwargs["request"]
         self._last_need = None
         res = orig(*args, **kwargs)
@@ -1104,6 +1137,26 @@ class HybridStateRetention:
             else:
                 break
         return count
+
+    def shutdown(self) -> None:
+        """Stops retention for the rest of the engine's life.
+
+        Releases every Mamba block retention holds (the running requests'
+        pins and the cross-turn entries), drops the per-request records and
+        clears ``enabled``, so every hook calls vLLM's method unchanged from
+        then on. The scheduler calls it when a retention call raises.
+        """
+        self.enabled = False
+        self.evict_all_conversations()
+        for pins in (self._pinned, self._fork_pinned):
+            for blocks, _ in pins.values():
+                self.block_pool.free_blocks(blocks)
+            pins.clear()
+        self._tracked_blocks.clear()
+        self._pending_partial.clear()
+        self._fork_decision.clear()
+        self._missed.clear()
+        self._gave_up.clear()
 
     def _enforce_pinned_block_cap(self) -> None:
         """Enforce ``self.max_pinned_blocks`` across ``_conv_lru`` and
