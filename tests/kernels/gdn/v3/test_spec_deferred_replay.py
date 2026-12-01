@@ -13,6 +13,7 @@
 # limitations under the License.
 """CPU and TPU tests for the 1-phase deferred-replay GDN spec kernel."""
 
+import dataclasses
 import functools
 from pathlib import Path
 
@@ -177,9 +178,13 @@ def test_partition_tables_routing_and_padding():
         num_v_heads=N_V,
         kq_head_dim=D_K,
         v_head_dim=D_V,
+        spec_tile_size=4,
         acc_tile_size=4,
         rej_tile_size=4,
         mat_tile_size=1,
+        spec_buffer_count=2,
+        mat_buffer_count=1,
+        unified_spec=True,
         qkv_rows_128=120,
         qkv_u32_groups=8,
         ba_u32_groups=1,
@@ -193,8 +198,46 @@ def test_partition_tables_routing_and_padding():
         act_out_dtype=jnp.bfloat16.dtype,
         compute_precision=jax.lax.Precision.DEFAULT,
     )
-    t_acc, t_rej, t_mat = spec_deferred_replay._compute_partition_tables(
+    t_spec, t_mat = spec_deferred_replay._compute_partition_tables(
         cfg=cfg,
+        seq_lens=seq_lens,
+        query_start_loc=qsl,
+        ckpt_indices=ckpt_indices,
+        read_offsets=read_offsets,
+        replay_meta=replay_meta,
+        must_materialize=must_materialize,
+        end_seq=end_seq,
+    )
+    assert int(t_spec.num_tiles) == 2
+    assert int(t_mat.num_tiles) == 4
+    # First 3 entries are Bucket A (commit_slot=0, rlen=0), next 3 are Bucket B.
+    assert list(np.asarray(t_spec.p_id_to_in_slot.data[:6])) == [10, 17, 18, 23, 26, 33]
+    assert list(np.asarray(t_spec.p_id_to_commit_slot.data[:6])) == [
+        0,
+        0,
+        0,
+        22,
+        26,
+        33,
+    ]
+    assert list(np.asarray(t_spec.p_id_to_end_slot.data[:6])) == [
+        13,
+        14,
+        21,
+        25,
+        29,
+        30,
+    ]
+    assert list(np.asarray(t_spec.p_id_to_rlen.data[:6])) == [0, 0, 0, 0, 3, 1]
+    assert list(np.asarray(t_spec.p_id_to_has_replay.data[:2])) == [0, 1]
+    assert not bool(t_spec.p_id_to_valid.data[6])
+    assert not bool(t_spec.p_id_to_valid.data[7])
+    assert list(np.asarray(t_mat.p_id_to_rlen.data[:4])) == [0, 2, 0, 0]
+    assert list(np.asarray(t_mat.p_id_to_in_slot.data[:4])) == [34, 41, 42, 43]
+
+    cfg_2pipe = dataclasses.replace(cfg, unified_spec=False, mat_buffer_count=2)
+    t_acc, t_rej, t_mat_2p = spec_deferred_replay._compute_partition_tables(
+        cfg=cfg_2pipe,
         seq_lens=seq_lens,
         query_start_loc=qsl,
         ckpt_indices=ckpt_indices,
@@ -205,17 +248,13 @@ def test_partition_tables_routing_and_padding():
     )
     assert int(t_acc.num_tiles) == 1
     assert int(t_rej.num_tiles) == 1
-    assert int(t_mat.num_tiles) == 4
+    assert int(t_mat_2p.num_tiles) == 4
     assert list(np.asarray(t_acc.p_id_to_in_slot.data[:3])) == [10, 17, 18]
     assert list(np.asarray(t_acc.p_id_to_end_slot.data[:3])) == [13, 14, 21]
-    assert not bool(t_acc.p_id_to_valid.data[3])
-    assert list(np.asarray(t_rej.p_id_to_rlen.data[:3])) == [0, 3, 1]
     assert list(np.asarray(t_rej.p_id_to_in_slot.data[:3])) == [23, 26, 33]
     assert list(np.asarray(t_rej.p_id_to_commit_slot.data[:3])) == [22, 26, 33]
     assert list(np.asarray(t_rej.p_id_to_end_slot.data[:3])) == [25, 29, 30]
-    assert not bool(t_rej.p_id_to_valid.data[3])
-    assert list(np.asarray(t_mat.p_id_to_rlen.data[:4])) == [0, 2, 0, 0]
-    assert list(np.asarray(t_mat.p_id_to_in_slot.data[:4])) == [34, 41, 42, 43]
+    assert list(np.asarray(t_rej.p_id_to_rlen.data[:3])) == [0, 3, 1]
 
 
 @pytest.mark.tpu_test
@@ -893,3 +932,122 @@ def test_hbm_donation_and_vmem_budget():
         )
         hlo = compiled.as_text()
         assert "input_output_alias" in hlo or "must-alias" in hlo
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("mode", ["rec", "wy"])
+def test_two_pipe_high_batch_regime(mode):
+    """Exercise num_seqs > 16 (2-pipe _acc + _rej + _mat) end-to-end on TPU."""
+    b_total = 18
+    active = 17
+    num_blocks = 1 + active * 4
+    k_init = jax.random.split(jax.random.key(111), 2)
+    pool0 = _make_shared_pool(
+        jax.random.normal(k_init[0], (num_blocks, 3, DIM), dtype=jnp.float32) * 0.05,
+        jax.random.normal(k_init[1], (num_blocks, N_V, D_K, D_V), dtype=jnp.float32)
+        * 0.05,
+    )
+    ckpt_np = np.zeros((b_total, 4), dtype=np.int32)
+    ckpt_np[:active] = np.arange(1, num_blocks, dtype=np.int32).reshape(active, 4)
+    ckpt_indices = jnp.asarray(ckpt_np, dtype=jnp.int32)
+    state_indices = ckpt_indices[:, 0]
+    cw, cb, a_log, dt_bias = _make_weights(seed=112)
+    qsl = jnp.arange(0, b_total * WINDOW_SIZE + 1, WINDOW_SIZE, dtype=jnp.int32)
+    dist = jnp.array([active, active, active], dtype=jnp.int32)
+    end_s = jnp.int32(active)
+
+    @functools.partial(jax.jit, donate_argnames=("s",))
+    def run_cand(qkv, b, a, s, ro, rm, mm, sl):
+        return spec_deferred_replay.run_spec_deferred_replay_batched(
+            qkv,
+            b,
+            a,
+            s,
+            cw,
+            cb,
+            a_log,
+            dt_bias,
+            qsl,
+            state_indices,
+            ckpt_indices,
+            ro,
+            rm,
+            mm,
+            sl,
+            end_s,
+            mode=mode,
+            n_kq=N_KQ,
+            n_v=N_V,
+            d_k=D_K,
+            d_v=D_V,
+            is_shared=True,
+            zero_initialize_out=True,
+        )
+
+    @functools.partial(jax.jit, donate_argnames=("s",))
+    def run_stock(qkv, b, a, s, ro, sl):
+        return wrapper.fused_conv1d_gdn(
+            qkv,
+            b,
+            a,
+            s,
+            cw,
+            cb,
+            a_log,
+            dt_bias,
+            qsl,
+            state_indices,
+            dist,
+            sl,
+            read_offsets=ro,
+            ckpt_indices=ckpt_indices,
+            n_kq=N_KQ,
+            n_v=N_V,
+            d_k=D_K,
+            d_v=D_V,
+            kernel_size=KERNEL_SIZE,
+            num_spec_tokens=NUM_SPEC_TOKENS,
+            recurrent_dtype=jnp.float32,
+            conv_dtype=jnp.float32,
+        )
+
+    st_ref = jax.device_put(jnp.array(pool0))
+    st_cand = jax.device_put(jnp.array(pool0))
+    meta_np = np.zeros((b_total,), dtype=np.int32)
+    ro_np = np.zeros((b_total,), dtype=np.int32)
+    sl_np = np.full((b_total,), 32, dtype=np.int32)
+    sl_np[0] = WINDOW_SIZE  # Bucket C has_init=False on step 0
+
+    for step in range(4):
+        qkv, b, a = _make_step_inputs(b_total * WINDOW_SIZE, seed=200 + step)
+        if step == 3:
+            mm_np = np.ones((b_total,), dtype=np.int32)
+        else:
+            mm_np = np.zeros((b_total,), dtype=np.int32)
+            mm_np[1] = 1  # Mix Bucket C into every step
+        ro = jnp.asarray(ro_np, dtype=jnp.int32)
+        rm = jnp.asarray(meta_np, dtype=jnp.int32)
+        mm = jnp.asarray(mm_np, dtype=jnp.int32)
+        sl = jnp.asarray(sl_np, dtype=jnp.int32)
+        st_ref, out_ref = run_stock(qkv, b, a, st_ref, ro, sl)
+        st_cand, out_cand = run_cand(qkv, b, a, st_cand, ro, rm, mm, sl)
+        act_n = active * WINDOW_SIZE
+        c_act = out_cand.reshape(b_total * WINDOW_SIZE, -1)[:act_n].astype(jnp.float32)
+        r_act = out_ref[:act_n].astype(jnp.float32)
+        assert jnp.all(jnp.isfinite(c_act))
+        if mode == "rec":
+            assert jnp.array_equal(
+                out_cand.reshape(b_total * WINDOW_SIZE, -1)[:act_n].view(jnp.uint16),
+                out_ref[:act_n].view(jnp.uint16),
+            )
+        else:
+            assert float(jnp.max(jnp.abs(c_act - r_act))) < 0.04
+        next_ro = np.array([(s + step + 1) % 4 for s in range(b_total)], dtype=np.int32)
+        meta_np, ro_np, sl_np = _advance_meta(
+            meta_np, ro_np, next_ro, sl_np, mm_np, active
+        )
+
+    assert jnp.array_equal(st_cand[0].view(jnp.uint32), pool0[0].view(jnp.uint32))
+    assert float(jnp.max(jnp.abs(st_cand[1:] - st_ref[1:]))) < (
+        1e-6 if mode == "rec" else 0.03
+    )
