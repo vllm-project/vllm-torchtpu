@@ -68,6 +68,7 @@ from vllm.v1.request import Request, RequestStatus
 
 from vllm_torchtpu.core import prefix_change_log, scheduler_options
 from vllm_torchtpu.core.packed_ids import pack_new_request_prompt_ids
+from vllm_torchtpu.core.retention_scheduler import HybridRetentionScheduler
 from vllm_torchtpu.core.scheduler_utils import (
     format_counts,
     is_waiting_status,
@@ -456,9 +457,12 @@ class PrefixAwareAdmission(Scheduler):
             self._pack_ids = False
 
 
-class PrefixAwareScheduler(PrefixAwareAdmission, AsyncScheduler):
+class PrefixAwareScheduler(
+    PrefixAwareAdmission, HybridRetentionScheduler, AsyncScheduler
+):
     """Admit ready requests prioritizing fewest uncached prompt tokens."""
 
+    _retention_log_name = "PrefixAwareScheduler"
     # Set by __init__ from tpu_scheduler.prefix_aware_levers, on an engine
     # that is not a KV consumer only.
     _levers_switch = False
