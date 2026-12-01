@@ -81,6 +81,7 @@ def _make_dummy_builder(
     runner._unfenced_h2d_sources = []
     runner._free_h2d_sources = {}
     runner._registered_h2d_sources = set()
+    runner._dummy_block_table_dev = None
     runner._unified_kv_layout = False
 
     bt = MagicMock()
