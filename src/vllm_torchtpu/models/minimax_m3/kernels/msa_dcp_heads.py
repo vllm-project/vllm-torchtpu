@@ -205,13 +205,75 @@ def merge_partials(
         return _merge_partials_a2a(out, lse, axis, interpret=interpret)
     lse = lse.astype(jnp.float32).T  # token-major across the gather
     lses = jax.lax.all_gather(lse, axis, axis=0)
-    weight = jnp.exp(lse - jax.nn.logsumexp(lses, axis=0)).T[..., None]
-    # where, not *: a zero-weight partial may be NaN (NaN * 0 = NaN).
-    weighted = jnp.where(weight > 0, out.astype(jnp.float32) * weight, 0.0)
-    if rs_out_precision:
-        weighted = weighted.astype(out.dtype)
+    weight_tm = jnp.exp(lse - jax.nn.logsumexp(lses, axis=0))  # [T, H]
+    if "merge" in msa.decode_glue_k25() and _weight_partials_fits(out):
+        weighted = weight_partials(
+            out,
+            weight_tm,
+            out_dtype=out.dtype if rs_out_precision else jnp.float32,
+            interpret=interpret,
+        )
+    else:
+        weight = weight_tm.T[..., None]
+        # where, not *: a zero-weight partial may be NaN (NaN * 0 = NaN).
+        weighted = jnp.where(weight > 0, out.astype(jnp.float32) * weight, 0.0)
+        if rs_out_precision:
+            weighted = weighted.astype(out.dtype)
     merged = jax.lax.psum_scatter(weighted, axis, scatter_dimension=0, tiled=True)
     return msa_fp4.unrotate_output(merged.astype(out.dtype)).transpose(1, 0, 2)
+
+
+# K25 (TPU_MINIMAX_M3_DECODE_GLUE_K25 "merge"): rows per grid step of
+# `weight_partials`, and the largest step it takes (decode buckets).
+_WEIGHT_BLOCK_T = 32
+_WEIGHT_MAX_TOKENS = 1024
+
+
+def _weight_partials_fits(out: jax.Array) -> bool:
+    num_heads, num_tokens, head_dim = out.shape
+    return (
+        num_tokens <= _WEIGHT_MAX_TOKENS
+        and num_tokens % 8 == 0
+        and head_dim % 128 == 0
+        and num_heads <= 64
+    )
+
+
+def _weight_partials_kernel(w_ref, x_ref, o_ref):
+    """``w_ref [Bt, H]`` f32 (token-major), ``x_ref / o_ref [H, Bt, D]``."""
+    w = w_ref[...]
+    for h in range(x_ref.shape[0]):
+        wh = jnp.broadcast_to(w[:, h : h + 1], x_ref.shape[1:])
+        prod = x_ref[h].astype(jnp.float32) * wh
+        o_ref[h] = jnp.where(wh > 0, prod, 0.0).astype(o_ref.dtype)
+
+
+@functools.partial(jax.jit, static_argnames=("out_dtype", "interpret"))
+def weight_partials(
+    out: jax.Array, weight: jax.Array, *, out_dtype, interpret: bool = False
+) -> jax.Array:
+    """``where(w > 0, out * w, 0)`` in f32, rounded to `out_dtype`, for
+    head-major partials ``out [H, T, D]`` and token-major weights
+    ``weight [T, H]`` f32: the reduce-scatter merge's input in one pass.
+    XLA's fusion of the same expression broadcasts the transposed weights
+    across lanes and ran 3.4 us per layer at c64 T=128 (j-4e1e4a31, 60 per
+    step); here each head's weight column is a static lane slice of the
+    token-major tile. Same f32 product and rounding: bit-identical."""
+    num_heads, num_tokens, head_dim = out.shape
+    block_t = min(num_tokens, _WEIGHT_BLOCK_T)
+    return pl.pallas_call(
+        _weight_partials_kernel,
+        grid=(pl.cdiv(num_tokens, block_t),),
+        in_specs=[
+            pl.BlockSpec((block_t, num_heads), lambda i: (i, 0)),
+            pl.BlockSpec((num_heads, block_t, head_dim), lambda i: (0, i, 0)),
+        ],
+        out_specs=pl.BlockSpec((num_heads, block_t, head_dim), lambda i: (0, i, 0)),
+        out_shape=jax.ShapeDtypeStruct(out.shape, out_dtype),
+        compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
+        interpret=interpret,
+        name="minimax_m3_msa_dcp_weight_partials",
+    )(weight.astype(jnp.float32), out)
 
 
 _merge_a2a_logged = False
