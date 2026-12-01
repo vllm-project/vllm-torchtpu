@@ -155,7 +155,6 @@ def _runner_output(scheduler_output: SchedulerOutput) -> ModelRunnerOutput:
     request_ids = list(scheduler_output.num_scheduled_tokens)
     return ModelRunnerOutput(
         req_ids=request_ids,
-        req_id_to_index={request_id: i for i, request_id in enumerate(request_ids)},
         sampled_token_ids=[[42] for _ in request_ids],
         logprobs=None,
         prompt_logprobs_dict={},

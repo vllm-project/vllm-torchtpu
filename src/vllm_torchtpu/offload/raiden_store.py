@@ -1904,8 +1904,17 @@ def resolve_attention_geometry(
     """
     from vllm.v1.kv_cache_interface import AttentionSpec
 
+    from vllm_torchtpu.kv_cache_materializer import compresses_rows
+
     groups = kv_cache_config.kv_cache_groups
     assert groups, "TPURaidenOffloadingConnector: no KV cache groups"
+    # The geometry below is derived from the full `block_size`, while a
+    # row-compressing spec's page stores block_size // tokens_per_state rows.
+    if any(compresses_rows(g.kv_cache_spec) for g in groups):
+        raise NotImplementedError(
+            "TPURaidenOffloadingConnector does not support attention specs whose "
+            "page stores block_size // tokens_per_state rows"
+        )
 
     if len(groups) == 1:
         spec0 = groups[0].kv_cache_spec
@@ -2299,13 +2308,13 @@ class RaidenStoreOffloadingWorker(OffloadingWorker):
             self._stop_registration.wait(delay)
             delay = min(delay * 2, 5.0)
 
-    def submit_store(self, job_id, src_spec, dst_spec) -> bool:
+    def submit_store(self, job_id, device_ptrs, dst_spec) -> bool:
         raise AssertionError(
             "TPURaidenOffloadingConnector: submit_store reached a worker; "
             "transfers are controller-driven and jobs must be stripped scheduler-side"
         )
 
-    def submit_load(self, job_id, src_spec, dst_spec, expedited=False) -> bool:
+    def submit_load(self, job_id, src_spec, device_ptrs, expedited=False) -> bool:
         raise AssertionError(
             "TPURaidenOffloadingConnector: submit_load reached a worker; transfers are "
             "controller-driven and jobs must be stripped scheduler-side"

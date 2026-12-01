@@ -618,8 +618,10 @@ class TPUWorker(WorkerBase):
         else:
             self.model_runner.profile_run(self.model_runner.max_num_tokens)
 
-        # VLLM directive of the percentage of HBM memory the model executor can use
-        gpu_memory_utilization = self.cache_config.gpu_memory_utilization
+        # VLLM directive of the percentage of HBM memory the model executor can use.
+        # gpu_memory_utilization is None when unset; the resolved value applies
+        # its default.
+        gpu_memory_utilization = self.cache_config.resolved_gpu_memory_utilization
         budget = utils.compute_hbm_budget(self.devices, gpu_memory_utilization)
 
         # Some KV connectors allocate HBM AFTER profile_run completes — e.g.,
@@ -892,7 +894,11 @@ class TPUWorker(WorkerBase):
     def load_model(self, *, load_dummy_weights: bool = False) -> None:
         from vllm_torchtpu import patch_registry
 
-        patch_registry.apply("model_load", model_config=self.model_config)
+        patch_registry.apply(
+            "model_load",
+            model_config=self.model_config,
+            vllm_config=self.vllm_config,
+        )
         self.model_runner.load_model()
         # The host buffers the weights were staged in are freed, but the
         # allocator keeps their pages. Return them before initialize_from_config,
