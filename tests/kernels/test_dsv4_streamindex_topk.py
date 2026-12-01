@@ -27,6 +27,7 @@ import pytest
 from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import (
     KVLayout,
     streamindex_topk,
+    streaming_topk,
 )
 from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk.streamindex_topk import (
     convert_cache_to_seq_along_lane,
@@ -62,6 +63,28 @@ pytestmark = [
     pytest.mark.tpu_test,
     pytest.mark.filterwarnings("ignore::DeprecationWarning"),
 ]
+
+
+def test_glm_streaming_score_words_preserve_ties_and_valid_lengths():
+    width, k = 65537, 2048
+    if not streaming_topk.is_supported(width, k):
+        pytest.skip("requires a SparseCore with enough scratch memory")
+    lengths = np.array([0, 1, k - 1, k, 49152, width], dtype=np.int32)
+    rng = np.random.default_rng(41)
+    scores = rng.integers(-8, 9, size=(len(lengths), width)).astype(np.float32)
+    expected = np.full((len(lengths), k), -1, dtype=np.int32)
+    for i, length in enumerate(lengths):
+        scores[i, length:] = 100
+        ids = np.argsort(-scores[i, :length], kind="stable")[:k]
+        expected[i, : len(ids)] = np.sort(ids)
+    actual = streaming_topk.streaming_topk(
+        jnp.asarray(scores.view(np.int32)),
+        valid_lengths=jnp.asarray(lengths),
+        k=k,
+        exclude_neg_inf=True,
+        unordered=False,
+    )
+    np.testing.assert_array_equal(actual, expected)
 
 
 def streamindex_topk_ref(

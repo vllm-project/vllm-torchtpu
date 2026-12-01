@@ -40,6 +40,7 @@ from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import (
     config,
     dcp_sc_compact,
     metadata,
+    streaming_topk,
 )
 from vllm_torchtpu.kernels.experimental.small_collectives import (
     all_gather as small_collectives_all_gather,
@@ -1503,6 +1504,7 @@ def select_with_glm52_prefill_window[T](
         "decode_ring",
         "shared_meta",
         "dcp_axis_name",
+        "stream_long_glm_prefill",
     ),
 )
 def streamindex_topk(
@@ -1539,6 +1541,7 @@ def streamindex_topk(
     decode_page_major: bool | None = None,
     decode_ring: int = 0,
     shared_meta: bool = False,
+    stream_long_glm_prefill: bool = False,
     dcp_axis_name: str | None = None,
 ) -> jax.Array | tuple[Any, ...]:  # (out, [scores,] [tied])
     """StreamIndex Top-K retrieval.
@@ -1644,6 +1647,9 @@ def streamindex_topk(
         built inside the branch that runs them, so a step with no q_len-1
         sequence (every step under MTP) builds none. Same operands bit for
         bit, so the same result.
+      stream_long_glm_prefill: score rows wider than 65,536 positions with
+        `streaming_topk` (valid words only) instead of `sparsecore_topk`.
+        Same indices.
       dcp_axis_name: with `cp_size > 1`, inside a `shard_map` over this axis:
         each chunk's top-k is the exact top-k over every rank's shard
         (`sparsecore_topk_dcp`, which sums the radix histograms over the
@@ -2210,6 +2216,21 @@ def streamindex_topk(
                     return_scores=True,
                 )
                 topk_scores_list.append(chunk_topk_scores)
+            elif (
+                stream_long_glm_prefill
+                and scores.shape[1] > 65536
+                and streaming_topk.is_supported(scores.shape[1], k)
+            ):
+                # Long GLM-5.2 prefill rows: stream the top-k over the valid
+                # score words only (develop/glm52-serving e1e03335da).
+                chunk_topk_idxs = streaming_topk.streaming_topk(
+                    scores,
+                    k=k,
+                    valid_lengths=eff_row_lengths[start : start + chunk_len],
+                    exclude_neg_inf=True,
+                    unordered=False,
+                    scheduling_group_id=sc_group,
+                )
             else:
                 chunk_topk_idxs = sparsecore_topk(
                     scores,

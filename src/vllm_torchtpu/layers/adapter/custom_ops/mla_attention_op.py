@@ -829,7 +829,10 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 and cache_kv.shape[-1] == 1024
             ):
                 topk_indices = select_with_glm52_prefill_window(
-                    select, page_indices, seq_lens, distribution
+                    functools.partial(select, stream_long_glm_prefill=True),
+                    page_indices,
+                    seq_lens,
+                    distribution,
                 )
             else:
                 topk_indices = select(page_indices)
