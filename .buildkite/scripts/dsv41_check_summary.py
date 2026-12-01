@@ -100,6 +100,33 @@ def render_summary(root: Path, commit: str) -> str:
         f"{scenario['physical_chips']} physical chips. "
         f"Profile: {timing['profile_status']}.",
     ]
+    for directory, case in manifest.get("cases", {}).items():
+        if case is None:
+            continue
+        output = root / directory
+        client = json.loads((output / "manifest.json").read_text())
+        if client["case"] != case or client["rounds"] < 1:
+            raise ValueError(f"Invalid benchmark case: {directory}")
+        if (
+            scenario["dp_size"] == 16
+            and audit["case_rounds"][directory] != client["rounds"]
+        ):
+            raise ValueError(f"Missing audited rounds for {directory}")
+        samples = [
+            json.loads((output / f"round-{i}-summary.json").read_text())
+            for i in range(1, client["rounds"] + 1)
+        ]
+        if scenario["name"] == "decode":
+            metrics = [s["categories"]["decode"] for s in samples]
+            step = statistics.median(m["median_step_ms"] for m in metrics)
+            rate = statistics.median(m["per_physical_chip_tokens_s"] for m in metrics)
+            result = f"{step:.3f} ms/step, {rate:,.0f} output tok/s/chip"
+        else:
+            rate = statistics.median(s["e2e"]["new_tokens_s_chip"] for s in samples)
+            requests = statistics.median(s["e2e"]["requests_s"] for s in samples)
+            result = f"{rate:,.0f} new tok/s/chip, {requests:.1f} requests/s"
+        seconds = json.loads((output / "client-timing.json").read_text())["seconds"]
+        lines.append(f"- {case}: {result} ({seconds:.0f} s client wall time)")
     return "\n".join(lines)
 
 

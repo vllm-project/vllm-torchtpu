@@ -7,6 +7,7 @@ from pathlib import Path
 
 from bench_cached_extend import assert_no_compilation
 from bench_decode import rank_results, summarize
+from sweep_cases import DECODE_BUCKETS, case_plan
 
 
 def audit(root: Path) -> dict:
@@ -22,11 +23,14 @@ def audit(root: Path) -> dict:
     mode = manifests[0]["cache_mode"]
     if mode not in ("disabled", "fresh per host"):
         raise ValueError(f"Unexpected decode cache mode: {mode}")
+    suite = manifests[0].get("suite", "anchor")
+    if manifests[1].get("suite", "anchor") != suite:
+        raise ValueError("Hosts disagree on suite")
     for index, manifest in enumerate(manifests):
         if manifest["host_rank"] != index or manifest["scenario"] != "decode_dp16":
             raise ValueError("Unexpected host rank or scenario")
         for key, expected in {
-            "compile_sizes": [288, 2048],
+            "compile_sizes": [288, 2048] if suite == "anchor" else list(DECODE_BUCKETS),
             "cache_mode": mode,
             "engram_hbm": "first",
             "engram_dp_shared_memory": False,
@@ -46,39 +50,50 @@ def audit(root: Path) -> dict:
     hostnames = [m["hostname"] for m in manifests]
     if len(set(hostnames)) != 2:
         raise ValueError("Expected two distinct serving hosts")
-    fixed = paths[0] / "fixed"
-    rounds = json.loads((fixed / "manifest.json").read_text())["rounds"]
-    if rounds < 1:
-        raise ValueError("No formal rounds")
     logs = [(p / "server.log").read_text() for p in paths]
     if not all(logs):
         raise ValueError("Missing server logs")
-    for index in range(1, rounds + 1):
-        records = json.loads((fixed / f"round-{index}-steps.json").read_text())
-        # Recheck rank coverage and strict shape invariants from raw records.
-        report = summarize(records["results"], "decode_dp16")
-        saved = json.loads((fixed / f"round-{index}-summary.json").read_text())
-        if saved["warmup"] or report["decode_throughput"] != saved["decode_throughput"]:
-            raise ValueError("Formal summary does not match its raw records")
-        ranks = rank_results(records["results"])
-        for host_rank, hostname in enumerate(hostnames):
-            local = sorted(
-                (r for r in ranks if r["hostname"] == hostname), key=lambda r: r["rank"]
-            )
-            if [r["rank"] for r in local] != list(
-                range(host_rank * 8, (host_rank + 1) * 8)
+    audited_rounds = {}
+    for label, case in case_plan("decode_dp16", suite):
+        fixed = paths[0] / label
+        client = json.loads((fixed / "manifest.json").read_text())
+        if client.get("case") != case:
+            raise ValueError(f"Unexpected decode case for {label}")
+        rounds = client["rounds"]
+        if rounds < 1:
+            raise ValueError("No formal rounds")
+        audited_rounds[label] = rounds
+        for index in range(1, rounds + 1):
+            records = json.loads((fixed / f"round-{index}-steps.json").read_text())
+            # Recheck rank coverage and strict shape invariants from raw records.
+            report = summarize(records["results"], "decode_dp16", case)
+            saved = json.loads((fixed / f"round-{index}-summary.json").read_text())
+            if (
+                saved["warmup"]
+                or report["decode_throughput"] != saved["decode_throughput"]
             ):
-                raise ValueError("Unexpected host/rank placement")
-            # Each log is audited against that host's own wall clock.
-            intervals = [r["audit_wall_interval_ns"] for r in local]
-            if any(low >= high for low, high in intervals):
-                raise ValueError("Invalid host-local audit interval")
-            assert_no_compilation(logs[host_rank], intervals)
+                raise ValueError("Formal summary does not match its raw records")
+            ranks = rank_results(records["results"])
+            for host_rank, hostname in enumerate(hostnames):
+                local = sorted(
+                    (r for r in ranks if r["hostname"] == hostname),
+                    key=lambda r: r["rank"],
+                )
+                if [r["rank"] for r in local] != list(
+                    range(host_rank * 8, (host_rank + 1) * 8)
+                ):
+                    raise ValueError("Unexpected host/rank placement")
+                # Each log is audited against that host's own wall clock.
+                intervals = [r["audit_wall_interval_ns"] for r in local]
+                if any(low >= high for low, high in intervals):
+                    raise ValueError("Invalid host-local audit interval")
+                assert_no_compilation(logs[host_rank], intervals)
     return {
         "completed": True,
         "hosts": hostnames,
         "ranks": list(range(16)),
-        "rounds": rounds,
+        "rounds": audited_rounds["fixed"],
+        "case_rounds": audited_rounds,
         "commit": manifests[0]["identity"]["torchtpu"]["commit"],
     }
 

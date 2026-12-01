@@ -32,6 +32,9 @@ export PYTHONUNBUFFERED=1 PYTHONNOUSERSITE=1
 # The shared CI image preloads tcmalloc; heap trimming requires glibc malloc.
 export TPU_RECLAIM_COMPILE_MEMORY=0
 launch_args=()
+if [[ "$scenario" != decode ]]; then
+  launch_args+=(--suite "${DSV41_BENCH_SUITE:-ci}")
+fi
 if [[ "$scenario" == decode_dp16 ]]; then
   # Match the validated EP16 recipe on both hosts, before Python starts.
   export LD_PRELOAD="" TPU_RECLAIM_COMPILE_MEMORY=1
@@ -114,12 +117,12 @@ if [[ "${DSV41_HOST_RANK:-0}" == 1 ]]; then
 fi
 
 # Raw observations stay in artifacts; print the throughput metrics in the log.
-python - "$results/benchmark/fixed" <<'PY_SUMMARY'
+python - "$results/benchmark" <<'PY_SUMMARY'
 import json
 import sys
 from pathlib import Path
 
-summaries = sorted(Path(sys.argv[1]).glob("round-*-summary.json"))
+summaries = sorted(Path(sys.argv[1]).glob("*/round-*-summary.json"))
 if not summaries:
     raise RuntimeError("Benchmark completed without a formal round summary")
 for path in summaries:
@@ -135,6 +138,8 @@ for path in summaries:
         }
         for category, values in report["categories"].items()
     }
-    print(f"DSV41_BENCHMARK_SUMMARY {path.name}")
+    if "e2e" in report:
+        metrics["e2e"] = {k: v for k, v in report["e2e"].items() if not isinstance(v, list)}
+    print(f"DSV41_BENCHMARK_SUMMARY {path.parent.name}/{path.name}")
     print(json.dumps(metrics, indent=2))
 PY_SUMMARY

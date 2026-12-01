@@ -169,10 +169,20 @@ def test_decode_admission_rejects_early_completion(tmp_path, failed):
 
 
 @pytest.mark.parametrize(
-    "scenario,rounds,buckets",
-    [("encoder_extend", 5, [128, 2048]), ("decode", 1, [288, 2048])],
+    "scenario,rounds,buckets,suite,profile",
+    [
+        (scenario, rounds, buckets, "anchor", profile)
+        for scenario, rounds, buckets in [
+            ("encoder_extend", 5, [128, 2048]),
+            ("decode", 1, [288, 2048]),
+        ]
+        for profile in ("disabled", "passed", "failed")
+    ]
+    + [
+        ("encoder_extend", 5, [128, 2048], "ci", "disabled"),
+        ("decode_dp16", 1, [96, 192, 288, 2048], "ci", "disabled"),
+    ],
 )
-@pytest.mark.parametrize("profile", ["disabled", "passed", "failed"])
 @pytest.mark.parametrize("model_uri", [None, "gs://test-bucket/checkpoint"])
 def test_ci_launch_and_optional_profile_share_one_server(
     tmp_path,
@@ -180,6 +190,7 @@ def test_ci_launch_and_optional_profile_share_one_server(
     scenario,
     rounds,
     buckets,
+    suite,
     profile,
     model_uri,
 ):
@@ -206,11 +217,13 @@ def test_ci_launch_and_optional_profile_share_one_server(
             "results",
             "--startup-timeout",
             "7200",
+            "--suite",
+            suite,
             *(["--head-address", "127.0.0.1"] if scenario == "decode_dp16" else []),
             *(["--profile"] if profile != "disabled" else []),
         ],
     )
-    monkeypatch.setattr(launcher, "load_frozen_input", lambda _: {})
+    monkeypatch.setattr(launcher, "load_frozen_input", lambda *args: {})
     monkeypatch.setattr(launcher, "source_identity", lambda *a, **kw: {})
     monkeypatch.setattr(launcher.importlib.metadata, "version", lambda _: "1")
     monkeypatch.setattr(launcher, "bootstrap_ports", lambda *a: None)
@@ -322,8 +335,19 @@ def test_ci_launch_and_optional_profile_share_one_server(
         "compile_sizes": buckets
     }
     assert clients[0][clients[0].index("--rounds") + 1] == str(rounds)
-    assert len(audits) == 1 and len(audits[0]) == rounds
-    assert len(clients) == (1 if profile == "disabled" else 2)
+    expected_cases = (
+        {
+            "encoder_extend": ["p300k-6k", "p128-c128"],
+            "decode_dp16": ["d96-n16", "d96-n30", "mix-47plus1-600k"],
+        }[scenario]
+        if suite == "ci"
+        else []
+    )
+    assert [
+        cmd[cmd.index("--case") + 1] for cmd in clients if "--case" in cmd
+    ] == expected_cases
+    assert len(audits) == 1 + len(expected_cases) and len(audits[0]) == rounds
+    assert len(clients) == (1 if profile == "disabled" else 2) + len(expected_cases)
     assert ("--profiler-config" in command) == (profile != "disabled")
     if profile != "disabled":
         config = json.loads(command[command.index("--profiler-config") + 1])
@@ -343,6 +367,7 @@ def test_dp16_ci_launch_keeps_local_shapes_and_selects_hbm(tmp_path, monkeypatch
         "decode_dp16",
         1,
         [288, 2048],
+        "anchor",
         "disabled",
         "gs://test-bucket/checkpoint",
     )
@@ -430,7 +455,9 @@ def test_prefill_keeps_formal_warmup_but_skips_duplicate_profile_warmup(
             )
         ),
     )
-    monkeypatch.setattr(client, "summarize_extend", lambda _: {"categories": {}})
+    monkeypatch.setattr(
+        client, "summarize_extend", lambda ranks, scenario: {"categories": {}}
+    )
     inputs = tmp_path / "inputs.json"
     inputs.write_text(
         json.dumps(
@@ -536,3 +563,13 @@ def test_shell_model_source_and_disabled_compile_cache(tmp_path, model_uri):
     draft = json.loads(command[command.index("--speculative-config") + 1])
     assert draft["model"] == command[1]
     assert "--profiler-config" not in command
+
+
+def test_ci_long_tail_uses_the_anchor_pool_on_each_rank():
+    from sweep_cases import DECODE, K
+
+    assert DECODE["mix-47plus1-600k"] == [(source, 96 * K) for source in range(47)] + [
+        (47, 600 * K)
+    ]
+    assert DECODE["d96-n30"] == DECODE["mix-47plus1-600k"][:30]
+    assert DECODE["d96-n16"] == DECODE["d96-n30"][:16]

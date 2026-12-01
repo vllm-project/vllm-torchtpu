@@ -221,3 +221,37 @@ def test_dp16_check_reports_eight_physical_chips(tmp_path):
     rendered = summary.render_summary(tmp_path, "abc")
     assert "| 800.00 | 100.00 |" in rendered
     assert "DP16, C768, 8 physical chips" in rendered
+
+
+def test_decode_check_requires_audited_sweep_case(tmp_path):
+    write_result(tmp_path, "decode", 16)
+    root = tmp_path
+    case = "mix-47plus1-600k"
+    manifest = json.loads((root / "manifest.json").read_text())
+    manifest["cases"] = {"fixed": None, case: case}
+    (root / "manifest.json").write_text(json.dumps(manifest))
+    output = root / case
+    output.mkdir()
+    (output / "manifest.json").write_text(json.dumps({"case": case, "rounds": 1}))
+    (output / "round-1-summary.json").write_text(
+        json.dumps(
+            {
+                "categories": {
+                    "decode": {
+                        "median_step_ms": 27,
+                        "per_physical_chip_tokens_s": 14000,
+                    }
+                }
+            }
+        )
+    )
+    (output / "client-timing.json").write_text(json.dumps({"seconds": 240}))
+    path = root / "multihost-audit.json"
+    audit = json.loads(path.read_text())
+    audit["case_rounds"] = {case: 1}
+    path.write_text(json.dumps(audit))
+    assert f"{case}: 27.000 ms/step" in summary.render_summary(root, "abc")
+    audit["case_rounds"][case] = 0
+    path.write_text(json.dumps(audit))
+    with pytest.raises(ValueError, match="Missing audited rounds"):
+        summary.render_summary(root, "abc")
