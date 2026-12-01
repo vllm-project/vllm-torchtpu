@@ -19,6 +19,7 @@ linear expert placement) and plain TP MoE (``tp_size == n_ranks``).
 """
 
 import dataclasses
+import functools
 from typing import Any
 
 import jax
@@ -52,6 +53,7 @@ _OPS: dict[tuple, Any] = {}
 class _OpStatics(fp8_decode._OpStatics):
     split_meta: bool = True
     w2_n_chunk: int = 2048
+    small_ar: bool = False
 
 
 def moe_tp_decode_nvfp4_supported(quant_method: Any) -> bool:
@@ -139,7 +141,12 @@ def _admit(
         pre_check=_pre_check,
         get_scales=_get_scales,
         row_buckets=kernel.ROW_BUCKETS,
-        can_use_fn=kernel.can_use_moe_tp_decode_nvfp4,
+        # Plan the VMEM the kernel will allocate: with the small one-shot, its
+        # scratch too, so admission and the op body agree on the 16-row bucket.
+        can_use_fn=functools.partial(
+            kernel.can_use_moe_tp_decode_nvfp4,
+            small_ar=bool(envs.TPU_MOE_TP_DECODE_SMALL_AR),
+        ),
         no_rows_msg=lambda w13, scales, shared: (
             f"the kernel admits no token count (w13 {list(w13.shape)} "
             f"{w13.dtype}, s13 {list(scales[0].shape)}, "
@@ -148,6 +155,8 @@ def _admit(
         build_statics=lambda base, _rnr, _hid, _topk, _scales, _shared: _OpStatics(
             **base,
             split_meta=bool(envs.TPU_MOE_TP_DECODE_SPLIT_META),
+            # The all-reduce's small one-shot in the 16-row bucket (same bits).
+            small_ar=bool(envs.TPU_MOE_TP_DECODE_SMALL_AR),
         ),
         proposed_routed=proposed_routed,
         pre_load=pre_load,
@@ -207,6 +216,7 @@ def _op_body(
             topk=statics.topk,
             n_ranks=n_ranks,
             w2_n_chunk=statics.w2_n_chunk,
+            small_ar=statics.small_ar,
         ),
         decode_fn=lambda x, scores, bias, n_valid, rank, *weights_and_e0: (
             kernel.moe_tp_decode_nvfp4(
@@ -223,6 +233,7 @@ def _op_body(
                 hbm_operands=statics.hbm_operands,
                 split_meta=statics.split_meta,
                 w2_n_chunk=statics.w2_n_chunk,
+                small_ar=statics.small_ar,
             )
         ),
         above_fn=above_fn,
@@ -260,6 +271,7 @@ def arm(model: torch.nn.Module, draft_model: torch.nn.Module | None = None) -> i
         env_flag=_ENV_FLAG,
         log_tag="moe_tp_decode_nvfp4",
         log_obj=logger,
+        small_ar=bool(envs.TPU_MOE_TP_DECODE_SMALL_AR),
     )
 
 

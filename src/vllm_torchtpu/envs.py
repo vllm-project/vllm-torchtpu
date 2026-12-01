@@ -134,6 +134,7 @@ if TYPE_CHECKING:
     TPU_MOE_TP_DECODE_SHARED_META: bool = True
     TPU_MOE_TP_DECODE_AG_PAIRS: int = 0
     TPU_MOE_TP_DECODE_EXCHANGE_PIECES: int = 0
+    TPU_MOE_TP_DECODE_SMALL_AR: bool = False
     TPU_MOE_TP_DECODE_PAD_ROWS: bool = False
     USE_MOE_TP_DECODE_NVFP4_KERNEL: bool = False
     RAGGED_GATHER_REDUCE_VERSION: str = "v2"
@@ -1467,6 +1468,20 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MOE_TP_DECODE_EXCHANGE_PIECES": env_nonnegative_int(
         "TPU_MOE_TP_DECODE_EXCHANGE_PIECES", 0
     ),
+    # moe_tp_decode (NVFP4 entry): in the 16-row bucket, the in-kernel
+    # all-reduce sends n_valid rows with fold_rows < n_valid <= 4 (3-4 at 8
+    # ranks and hidden 6144: the concurrency-1 decode step, one request with
+    # 1 + 3 MTP tokens) as a one-shot of those rows alone: every rank copies its rows
+    # to every other rank and sums the n slots in rank order in f32, rounded
+    # once, so the output bits are the same as the full path's. Larger buckets
+    # and other row counts keep their paths. Takes effect only where the fold
+    # covers fewer than 4 rows (e.g. 8 ranks at hidden 6144: fold_rows 2);
+    # elsewhere it does nothing. Kernel names gain -small_4. Default off: it is
+    # measured on one serving setup only (4-chip v7x, EP2 x TP4, one request
+    # with MTP K3: time per output token -1.9%, outputs bit-identical); turning
+    # it on by default needs a second measured setup (another mesh size that
+    # admits it) or a maintainer's ask.
+    "TPU_MOE_TP_DECODE_SMALL_AR": env_bool("TPU_MOE_TP_DECODE_SMALL_AR"),
     # moe_tp_decode: a call whose token count lies between two of the kernel's
     # row counts (16, 32, 64), e.g. a 48-token decode bucket from
     # TPU_TOKEN_BUCKET_EXTRA, runs the kernel on the next row count with

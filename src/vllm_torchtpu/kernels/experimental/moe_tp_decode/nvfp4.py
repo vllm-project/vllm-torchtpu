@@ -94,6 +94,8 @@ def kernel_name(
     fast: bool = False,
     split_meta: bool = True,
     w2_n_chunk: int = _W2_N_CHUNK,
+    *,
+    small_rows: int = 0,
 ) -> str:
     g = group_size(i, experts)
     name = (
@@ -108,6 +110,8 @@ def kernel_name(
         name += f"-ne_{num_experts}"
     if fast:
         name += "-fast"
+    if small_rows:
+        name += f"-small_{small_rows}"
     return name
 
 
@@ -127,8 +131,11 @@ def can_use_moe_tp_decode_nvfp4(
     topk: int,
     n_ranks: int,
     w2_n_chunk: int = _W2_N_CHUNK,
+    small_ar: bool = False,
 ) -> bool:
-    """Trace-time admission for the NVFP4 W4A8 TP/EPxTP decode kernel."""
+    """Trace-time admission for the NVFP4 W4A8 TP/EPxTP decode kernel.
+    small_ar: plan the VMEM of the all-reduce's small one-shot too
+    (TPU_MOE_TP_DECODE_SMALL_AR), as the kernel will allocate it."""
     info = pltpu.get_tpu_info()
     if w2_n_chunk <= 0 or w2_n_chunk % info.num_lanes != 0:
         return False
@@ -169,7 +176,7 @@ def can_use_moe_tp_decode_nvfp4(
         return False
     if s2.shape != (experts, b2, 1, h):
         return False
-    spec = all_reduce.make_spec(n_ranks, m, h)
+    spec = all_reduce.make_spec(n_ranks, m, h, small_ar=small_ar)
     g = group_size(i, experts)
     plan = _vmem_plan(
         m,
@@ -196,6 +203,7 @@ def can_use_moe_tp_decode_nvfp4(
         "hbm_operands",
         "split_meta",
         "w2_n_chunk",
+        "small_ar",
     ),
 )
 def moe_tp_decode_nvfp4(
@@ -221,8 +229,12 @@ def moe_tp_decode_nvfp4(
     hbm_operands: bool = False,
     split_meta: bool = True,
     w2_n_chunk: int = _W2_N_CHUNK,
+    small_ar: bool = False,
 ):
     """The layer's bf16 [N, D] output, summed over the n_ranks TP/EPxTP mesh.
+
+    `small_ar` (TPU_MOE_TP_DECODE_SMALL_AR): the shared in-kernel all-reduce's
+    small one-shot for 3-4 valid rows in the 16-row bucket (same bits).
 
     Args:
       x: [N, D] bf16 hidden states (identical across ranks).
@@ -268,7 +280,7 @@ def moe_tp_decode_nvfp4(
             f"w2_n_chunk {w2_n_chunk} must be positive and a multiple of "
             f"{info.num_lanes}"
         )
-    ar_spec = all_reduce.make_spec(n_ranks, m, h)
+    ar_spec = all_reduce.make_spec(n_ranks, m, h, small_ar=small_ar)
     g = group_size(i, experts)
     plan = _vmem_plan(
         m,
@@ -322,6 +334,7 @@ def moe_tp_decode_nvfp4(
             fast,
             split_meta,
             w2_n_chunk,
+            small_rows=ar_spec.small_rows,
         ),
         split=split_meta,
         fast=fast,

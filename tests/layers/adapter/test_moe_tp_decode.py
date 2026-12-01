@@ -184,6 +184,7 @@ class _Harness:
         self.statics = []
         self.selftest_calls = 0
         self.selftest_failures = []
+        self.selftest_levers = []
         self.logs = []
 
     def runner(self, name, *, scoring_func="sigmoid", shared=True, **config):
@@ -275,8 +276,9 @@ def harness(monkeypatch):
 
     monkeypatch.setattr(moe_tp_decode, "_get_op", get_op)
 
-    def selftest(topo, buckets, device, ag_pairs=0, pieces=0):
+    def selftest(topo, buckets, device, ag_pairs=0, pieces=0, small_ar=False):
         h.selftest_calls += 1
+        h.selftest_levers.append((ag_pairs, pieces, small_ar))
         return h.selftest_failures
 
     monkeypatch.setattr(moe_tp_decode, "_selftest", selftest)
@@ -522,6 +524,30 @@ def test_ranks_that_all_refused_agree(harness, monkeypatch):
     assert moe_tp_decode.arm(harness.model({})) == 0
 
 
+def test_arming_self_tests_the_small_one_shot_only_when_an_op_asks(
+    harness, monkeypatch
+):
+    """TPU_MOE_TP_DECODE_SMALL_AR: the shared arm loop runs the start-up
+    self-test with the small one-shot when its adapter passes small_ar (the
+    NVFP4 adapter does), and keys the covered buckets on it; otherwise the
+    self-test call and its keys are what they were before the switch existed."""
+    assert moe_tp_decode.arm(harness.model({})) == 1
+    assert harness.selftest_levers == [(0, 0, False)]
+    keys = set(moe_tp_decode._SELFTESTED_BUCKETS)
+    assert keys and all(len(k) == 4 for k in keys)
+
+    real_arm_layers = moe_tp_decode._arm_layers
+    monkeypatch.setattr(
+        moe_tp_decode,
+        "_arm_layers",
+        lambda *a, **k: real_arm_layers(*a, **{**k, "small_ar": True}),
+    )
+    assert moe_tp_decode.arm(harness.model({})) == 1
+    assert harness.selftest_levers == [(0, 0, False), (0, 0, True)]
+    added = set(moe_tp_decode._SELFTESTED_BUCKETS) - keys
+    assert added == {(*k, True) for k in keys}
+
+
 def test_failed_selftest_raises_and_arms_nothing(harness):
     harness.selftest_failures = [(16, H, 5)]
     model = harness.model({})
@@ -737,3 +763,49 @@ def test_op_body_pads_a_call_between_kernel_sizes(
         assert calls == [want]
         expected = jnp.where(rows < n_valid, 2.0, 0.0).astype(x.dtype)
     assert bool(jnp.all(out == expected[None]))
+
+
+def test_selftest_runs_the_small_one_shot_row_count_when_asked(monkeypatch):
+    """TPU_MOE_TP_DECODE_SMALL_AR: the start-up self-test builds the small
+    path's spec and runs its row count (4) in the 16-row bucket; without the
+    switch it runs neither."""
+    from vllm_torchtpu.kernels.experimental.moe_tp_decode import all_reduce
+
+    monkeypatch.setattr(
+        pltpu,
+        "get_tpu_info",
+        lambda: pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1),
+    )
+    runs = []
+
+    def fake_op(mesh, spec):
+        def op(mine, rank, n_valid):
+            nv = int(n_valid[0])
+            runs.append((spec.small_rows, nv))
+            total = all_reduce.selftest_inputs(spec).sum(0)
+            total[nv:] = 0.0
+            return torch.from_numpy(total)
+
+        return op
+
+    monkeypatch.setattr(moe_tp_decode, "_selftest_op", fake_op)
+    monkeypatch.setattr(moe_tp_decode, "_rank_tensor", lambda device, index: None)
+    topo = moe_tp_decode._Topology(mesh=SimpleNamespace(size=8), mesh_index=0)
+    for small_ar, want in ((False, [16, 2, 0]), (True, [16, 2, 4, 0])):
+        runs.clear()
+        got = moe_tp_decode._selftest(
+            topo, [(16, 6144)], "cpu", 0, 0, small_ar=small_ar
+        )
+        assert got == []
+        assert [nv for _, nv in runs] == want
+        assert {rows for rows, _ in runs} == {4 if small_ar else 0}
+
+    # 16 ranks at hidden 6144: the fold already takes 5 rows, so the switch has
+    # no effect there, and arming says so once.
+    logged = []
+    monkeypatch.setattr(moe_tp_decode.logger, "info_once", lambda *a: logged.append(a))
+    runs.clear()
+    topo16 = moe_tp_decode._Topology(mesh=SimpleNamespace(size=16), mesh_index=0)
+    assert moe_tp_decode._selftest(topo16, [(16, 6144)], "cpu", small_ar=True) == []
+    assert {rows for rows, _ in runs} == {0}
+    assert len(logged) == 1 and "no effect" in logged[0][0] and logged[0][1] == 16

@@ -50,6 +50,7 @@ All environment variables read by `vllm-torchtpu` are declared and validated in 
 | `MOE_FUSED_EP_ENABLE_W4A8` | `False` | Enables 4-bit weight / 8-bit activation (`W4A8`) execution in the fused EP MoE kernel. |
 | `TPU_MOE_HIERARCHICAL_EP` | `False` | Enables two-level intra-chip / inter-chip hierarchical Expert Parallelism on dual-core TPU v7x hosts. |
 | `TPU_MOE_SEQUENCE_PARALLEL` | `False` | Enables sequence parallelism around MoE blocks. |
+| `TPU_MOE_TP_DECODE_SMALL_AR` | `False` | In the NVFP4 TP decode MoE kernel (`USE_MOE_TP_DECODE_NVFP4_KERNEL`), sends 3-4 valid rows of the 16-row bucket (one request with MTP K3) through a one-shot all-reduce of those rows instead of the two-shot over 16 rows; output bits are unchanged. Applies only where the all-reduce's fold covers fewer than 4 rows (e.g. 8 ranks at hidden 6144). Off by default: measured on one serving setup (4-chip v7x, EP2 x TP4: time per output token -1.9%). |
 | `TPU_MOE_ROUTER_TOPK` | `"rowmax"` | MoE router top-k kernel implementation (`"rowmax"` or standard top-k). |
 | `TPU_MOE_FP8_ALL_GATHER` | `False` | Performs MoE activation all-gather in `fp8` before expert computation. |
 | `ENABLE_QUANTIZED_MATMUL_KERNEL` | `False` | Dispatches quantized linear layers to the custom Pallas quantized matmul kernel. |
