@@ -618,10 +618,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_DEEPSEEK_V41_INDEXER_TILE_SPLIT": env_bool(
         "TPU_DEEPSEEK_V41_INDEXER_TILE_SPLIT", default=False
     ),
-    # FP8 indexer cache writes (write_packed_pages): when a page's new records
-    # have consecutive columns, as in a prefill chunk, write each 128-record
-    # window of values with one lane rotation and a masked select instead of
-    # one page-wide update per record. Same page contents (bit-exact).
+    # FP8 indexer cache writes (write_packed_pages): visit only the touched
+    # pages (one scalar loop iteration per page instead of per record), and
+    # when a page's new records have consecutive columns, as in a prefill
+    # chunk, write each 128-record window of values with one lane rotation and
+    # a masked select instead of one page-wide update per record. Same page
+    # contents (bit-exact).
     # Default off until measured.
     "TPU_DEEPSEEK_V41_PACKED_WRITE_WINDOWS": env_bool(
         "TPU_DEEPSEEK_V41_PACKED_WRITE_WINDOWS", default=False
