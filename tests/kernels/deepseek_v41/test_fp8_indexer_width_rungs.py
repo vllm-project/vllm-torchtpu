@@ -13,7 +13,8 @@ records (1M tokens at compress ratio 2): with rungs "1,2,3,4,6,8" it scores
 `TPU_DEEPSEEK_V41_INDEXER_TILE_SPLIT=1` scores such a multi-tile chunk one
 65,536-record key tile per kernel call, each writing its columns of one score
 buffer in place. Each call runs the same arithmetic on its tile, so the
-selected records must not change either, at the full width (8 tiles) or at a narrowed width (3 tiles).
+selected records must not change either, at the full width (8 tiles) or at a
+narrowed width (3 tiles).
 
 FP8 scores tie often, and the SparseCore streaming top-k is unordered: when
 several records share a row's k-th score, any of them is a valid pick, and
