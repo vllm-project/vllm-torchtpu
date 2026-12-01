@@ -1095,6 +1095,253 @@ def patch_expert_placement_routers() -> None:
     base_loader.process_weights_after_loading = process_weights_after_loading
 
 
+TARGET_LM_HEAD_MODE_ATTR = "_tpu_target_lm_head_mode"
+_TARGET_FP8_LM_HEAD_MODES = frozenset({"off", "w8a8", "w8a16", "bf16_hv"})
+_TARGET_FP8_UNBOUNDED_W8A16_ROWS = 1 << 30
+_UNQUANTIZED_HEAD_METHOD_NAMES = frozenset(
+    {"UnquantizedEmbeddingMethod", "UnquantizedLinearMethod"}
+)
+
+
+class _TargetFp8LMHeadMethod:
+    """Minimal quant_method bridge for a per-channel FP8 (H, V) target lm_head."""
+
+    def __init__(
+        self, matmul_fn: typing.Callable[..., typing.Any], w8a16_max_rows: int
+    ):
+        self._matmul_fn = matmul_fn
+        self.w8a16_max_rows = w8a16_max_rows
+
+    def apply(
+        self,
+        layer: typing.Any,
+        x: typing.Any,
+        bias: typing.Any | None = None,
+    ) -> typing.Any:
+        out = self._matmul_fn(
+            x,
+            layer.weight,
+            layer.weight_scale,
+            w8a16_max_rows=self.w8a16_max_rows,
+        )
+        if bias is not None:
+            out = out + bias
+        return out
+
+
+class _TargetTransposedLMHeadMethod:
+    """Minimal quant_method bridge for a pre-transposed (H, V) target lm_head."""
+
+    def apply(
+        self,
+        layer: typing.Any,
+        x: typing.Any,
+        bias: typing.Any | None = None,
+    ) -> typing.Any:
+        import torch
+
+        out = torch.matmul(x, layer.weight)
+        if bias is not None:
+            out = out + bias
+        return out
+
+
+def _is_tied_embeddings_config(model_config: typing.Any) -> bool:
+    hf_cfg = getattr(model_config, "hf_config", None)
+    if hf_cfg is None:
+        return False
+    if bool(getattr(hf_cfg, "tie_word_embeddings", False)):
+        return True
+    text_cfg = getattr(hf_cfg, "text_config", None)
+    return bool(getattr(text_cfg, "tie_word_embeddings", False))
+
+
+def patch_target_fp8_lm_head(
+    model: typing.Any, model_config: typing.Any | None = None
+) -> int:
+    """Opt-in in-place (H, V) transpose or per-channel FP8 replacement of lm_head.
+
+    Runs after weight loading (before KV cache sizing and draft lm_head sharing)
+    so the original (V, H) BF16 buffer is freed and sharded drafts automatically
+    share the converted head with zero extra HBM. Controlled by
+    ``TPU_TARGET_FP8_LM_HEAD`` (default ``"off"``).
+    """
+    mode = envs.TPU_TARGET_FP8_LM_HEAD
+    if mode not in _TARGET_FP8_LM_HEAD_MODES:
+        raise ValueError(
+            f"Invalid TPU_TARGET_FP8_LM_HEAD={mode!r}; expected one of "
+            f"{sorted(_TARGET_FP8_LM_HEAD_MODES)}."
+        )
+    if mode == "off":
+        return 0
+    if envs.TPU_DP_VOCAB_PARALLEL:
+        logger.warning_once(
+            "Ignoring TPU_TARGET_FP8_LM_HEAD=%s: incompatible with "
+            "TPU_DP_VOCAB_PARALLEL=1.",
+            mode,
+        )
+        return 0
+    if not getattr(model, "has_own_lm_head", True):
+        return 0
+    if _is_tied_embeddings_config(model_config):
+        logger.warning_once(
+            "Ignoring TPU_TARGET_FP8_LM_HEAD=%s: tie_word_embeddings is True.",
+            mode,
+        )
+        return 0
+
+    import torch
+    from vllm.lora.layers import LogitsProcessorWithLoRA
+
+    from vllm_torchtpu.layers.adapter.linear_common import (
+        KEEP_VLLM_LAYOUT_ATTR,
+        WEIGHT_FLIPPED_ATTR,
+        _get_quantized_matmul_op,
+        quantized_matmul,
+    )
+    from vllm_torchtpu.layers.core.quantization import quantize_tensor
+    from vllm_torchtpu.utils import fresh_buffer, synchronize_tensors
+
+    # Count direct parameter occurrences across all modules so tied weights
+    # (e.g. lm_head.weight shared with embed_tokens.weight) are never mutated.
+    param_counts: dict[int, int] = {}
+    for mod in model.modules():
+        for p in mod.parameters(recurse=False):
+            pid = id(p)
+            param_counts[pid] = param_counts.get(pid, 0) + 1
+
+    patched = 0
+    seen_heads: set[int] = set()
+    for mod in model.modules():
+        processor: typing.Any = getattr(mod, "logits_processor", None)
+        head: typing.Any = getattr(mod, "lm_head", None)
+        if processor is None or head is None or id(head) in seen_heads:
+            continue
+        seen_heads.add(id(head))
+        if getattr(head, WEIGHT_FLIPPED_ATTR, False) or getattr(
+            head, TARGET_LM_HEAD_MODE_ATTR, None
+        ):
+            continue
+        if getattr(head, KEEP_VLLM_LAYOUT_ATTR, False):
+            logger.warning_once(
+                "Ignoring TPU_TARGET_FP8_LM_HEAD=%s: lm_head requests vLLM layout.",
+                mode,
+            )
+            continue
+        if isinstance(processor, LogitsProcessorWithLoRA) or hasattr(
+            head, "base_layer"
+        ):
+            logger.warning_once(
+                "Ignoring TPU_TARGET_FP8_LM_HEAD=%s: LoRA head/processor is not "
+                "supported.",
+                mode,
+            )
+            continue
+        qmethod_name = type(getattr(head, "quant_method", None)).__name__
+        if qmethod_name not in _UNQUANTIZED_HEAD_METHOD_NAMES:
+            logger.warning_once(
+                "Ignoring TPU_TARGET_FP8_LM_HEAD=%s: unsupported lm_head "
+                "quant_method (%s).",
+                mode,
+                qmethod_name,
+            )
+            continue
+        weight: typing.Any = getattr(head, "weight", None)
+        if (
+            not isinstance(weight, torch.Tensor)
+            or weight.ndim != 2
+            or weight.dtype not in (torch.bfloat16, torch.float16, torch.float32)
+        ):
+            logger.warning_once(
+                "Ignoring TPU_TARGET_FP8_LM_HEAD=%s: lm_head.weight is not a "
+                "2-D float16/bfloat16/float32 tensor.",
+                mode,
+            )
+            continue
+        if param_counts.get(id(weight), 0) > 1:
+            logger.warning_once(
+                "Ignoring TPU_TARGET_FP8_LM_HEAD=%s: lm_head.weight is shared "
+                "with another module parameter (tied embeddings).",
+                mode,
+            )
+            continue
+        head_dtype = getattr(processor, "head_dtype", None)
+        if head_dtype is not None and head_dtype != weight.dtype:
+            logger.warning_once(
+                "Ignoring TPU_TARGET_FP8_LM_HEAD=%s: logits_processor.head_dtype "
+                "(%s) differs from lm_head.weight dtype (%s).",
+                mode,
+                head_dtype,
+                weight.dtype,
+            )
+            continue
+
+        old_bytes = weight.numel() * weight.element_size()
+        with torch.no_grad():
+            if mode == "bf16_hv":
+                weight_hv = fresh_buffer(weight.data.transpose(0, 1))
+                del head.weight
+                del weight
+                head.weight = torch.nn.Parameter(weight_hv, requires_grad=False)
+                if weight_hv.device.type == "tpu":
+                    synchronize_tensors([weight_hv], wait=True)
+                head.quant_method = _TargetTransposedLMHeadMethod()
+                new_bytes = weight_hv.numel() * weight_hv.element_size()
+                logger.info(
+                    "TPU_TARGET_FP8_LM_HEAD=bf16_hv: transposed target lm_head "
+                    "to %s (dtype=%s, %.2f -> %.2f MiB/rank, delta=%+.2f MiB/rank).",
+                    list(weight_hv.shape),
+                    weight_hv.dtype,
+                    old_bytes / (1024 * 1024),
+                    new_bytes / (1024 * 1024),
+                    (new_bytes - old_bytes) / (1024 * 1024),
+                )
+            else:
+                weight_f32 = weight.data.to(torch.float32)
+                weight_q, weight_scale = quantize_tensor(
+                    weight_f32, quant_dtype=torch.float8_e4m3fn, axis=-1
+                )
+                del weight_f32
+                if weight_scale.ndim == 2 and weight_scale.shape[-1] == 1:
+                    weight_scale = weight_scale.squeeze(-1)
+                weight_q = fresh_buffer(weight_q.transpose(0, 1))
+                weight_scale = fresh_buffer(weight_scale.to(torch.float32))
+                del head.weight
+                del weight
+                head.weight = torch.nn.Parameter(weight_q, requires_grad=False)
+                head.weight_scale = torch.nn.Parameter(
+                    weight_scale, requires_grad=False
+                )
+                if weight_q.device.type == "tpu":
+                    synchronize_tensors([weight_q, weight_scale], wait=True)
+                    _get_quantized_matmul_op()
+                w8a16_max_rows = (
+                    0 if mode == "w8a8" else _TARGET_FP8_UNBOUNDED_W8A16_ROWS
+                )
+                head.quant_method = _TargetFp8LMHeadMethod(
+                    quantized_matmul, w8a16_max_rows
+                )
+                new_bytes = (
+                    weight_q.numel() * weight_q.element_size()
+                    + weight_scale.numel() * weight_scale.element_size()
+                )
+                logger.info(
+                    "TPU_TARGET_FP8_LM_HEAD=%s: replaced target lm_head with "
+                    "per-channel FP8 %s (scale %s, %.2f -> %.2f MiB/rank, "
+                    "delta=%+.2f MiB/rank).",
+                    mode,
+                    list(weight_q.shape),
+                    list(weight_scale.shape),
+                    old_bytes / (1024 * 1024),
+                    new_bytes / (1024 * 1024),
+                    (new_bytes - old_bytes) / (1024 * 1024),
+                )
+        setattr(head, WEIGHT_FLIPPED_ATTR, True)
+        setattr(head, TARGET_LM_HEAD_MODE_ATTR, mode)
+        patched += 1
+    return patched
+
+
 def patch_attn_out_relayout_tags() -> None:
     """Tag FP8 attention `o_proj` layers after every model's weights load."""
     from vllm.model_executor.model_loader import base_loader
@@ -1120,6 +1367,7 @@ def patch_attn_out_relayout_tags() -> None:
             tagged,
         )
         patch_fused_fp8_mlp(model)
+        patch_target_fp8_lm_head(model, model_config)
         return result
 
     typing.cast(

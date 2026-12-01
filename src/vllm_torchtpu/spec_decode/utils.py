@@ -351,6 +351,14 @@ def resolve_draft_logits_processor(draft_model: torch.nn.Module):
 def populate_draft_lm_head_from_target(
     draft_model: torch.nn.Module, target_lm_head: VocabParallelEmbedding
 ) -> None:
+    from vllm_torchtpu.layers.adapter.linear_common import WEIGHT_FLIPPED_ATTR
+
+    if getattr(target_lm_head, WEIGHT_FLIPPED_ATTR, False):
+        raise NotImplementedError(
+            "Replicated draft lm_head materialization is not supported when "
+            "target lm_head is converted to (H, V) layout "
+            "(unset TPU_TARGET_FP8_LM_HEAD or use a sharded draft)."
+        )
     shared_heads = list(iter_mtp_shared_heads(draft_model))
     if shared_heads:
         full_dev, org_vocab, dim, draft_device = gather_sharded_weight(target_lm_head)

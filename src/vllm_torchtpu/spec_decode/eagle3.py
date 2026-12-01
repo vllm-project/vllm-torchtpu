@@ -671,6 +671,7 @@ class Eagle3Proposer:
             quantized_matmul,
         )
         from vllm_torchtpu.layers.core.quantization import quantize_tensor
+        from vllm_torchtpu.model_loader_patches import TARGET_LM_HEAD_MODE_ATTR
 
         processor = getattr(owner, "logits_processor", None)
         head = getattr(owner, "lm_head", None)
@@ -693,11 +694,41 @@ class Eagle3Proposer:
                 mode,
             )
             return
+        target_mode = getattr(head, TARGET_LM_HEAD_MODE_ATTR, None)
+        if target_mode in ("w8a8", "w8a16"):
+            if target_mode == mode:
+                logger.info(
+                    "TPU_DRAFT_FP8_LM_HEAD=%s: reusing shared target FP8 "
+                    "lm_head (+0.00 MiB/rank extra).",
+                    mode,
+                )
+                return
+            w_scale: Any = getattr(head, "weight_scale", None)
+            if isinstance(weight, torch.Tensor) and isinstance(w_scale, torch.Tensor):
+                w8a16_max_rows = (
+                    0 if mode == "w8a8" else _DRAFT_FP8_UNBOUNDED_W8A16_ROWS
+                )
+                self._draft_fp8_lm_head = _DraftFp8LMHead(
+                    weight.data,
+                    w_scale.data,
+                    tp_size=int(head.tp_size),
+                    shard_indices=head.shard_indices,
+                    matmul_fn=quantized_matmul,
+                    w8a16_max_rows=w8a16_max_rows,
+                )
+                logger.info(
+                    "TPU_DRAFT_FP8_LM_HEAD=%s: sharing target FP8 lm_head "
+                    "buffers (target=%s, +0.00 MiB/rank extra).",
+                    mode,
+                    target_mode,
+                )
+                return
+        is_target_hv = target_mode == "bf16_hv"
         if (
             not isinstance(weight, torch.Tensor)
             or weight.ndim != 2
             or weight.dtype not in (torch.bfloat16, torch.float16, torch.float32)
-            or getattr(head, WEIGHT_FLIPPED_ATTR, False)
+            or (getattr(head, WEIGHT_FLIPPED_ATTR, False) and not is_target_hv)
         ):
             logger.warning_once(
                 "Ignoring TPU_DRAFT_FP8_LM_HEAD=%s: lm_head.weight is not an "
@@ -718,13 +749,15 @@ class Eagle3Proposer:
 
         with torch.no_grad():
             weight_f32 = weight.data.to(torch.float32)
+            quant_axis = 0 if is_target_hv else -1
             weight_q, weight_scale = quantize_tensor(
-                weight_f32, quant_dtype=torch.float8_e4m3fn, axis=-1
+                weight_f32, quant_dtype=torch.float8_e4m3fn, axis=quant_axis
             )
             del weight_f32
-            if weight_scale.ndim == 2 and weight_scale.shape[-1] == 1:
-                weight_scale = weight_scale.squeeze(-1)
-            weight_q = fresh_buffer(weight_q.transpose(0, 1))
+            weight_scale = weight_scale.reshape(-1)
+            weight_q = fresh_buffer(
+                weight_q if is_target_hv else weight_q.transpose(0, 1)
+            )
             weight_scale = fresh_buffer(weight_scale.to(torch.float32))
             if weight_q.device.type == "tpu":
                 synchronize_tensors([weight_q, weight_scale])
@@ -1159,8 +1192,9 @@ class Eagle3Proposer:
 
             cast(Any, model).load_weights = load_weights
             cast(Any, model).is_unused_checkpoint_weight = lambda name: (
-                model_is_unused is not None and model_is_unused(name)
-            ) or any(key in name for key in shared_keys)
+                (model_is_unused is not None and model_is_unused(name))
+                or any(key in name for key in shared_keys)
+            )
             try:
                 model_loader.load_weights(model, draft_model_config)
             finally:
