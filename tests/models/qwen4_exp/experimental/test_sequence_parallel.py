@@ -132,6 +132,7 @@ class PartialAttention(nn.Module):
         super().__init__()
         self.tp, self.weight, self.layer_type = tp, weight, layer_type
         self.decode_token_shard = False
+        self.replicated_token_shard = False
 
     def _partial(self, block):
         share = (self.tp.rank + 1) / (self.tp.size * (self.tp.size + 1) / 2)
@@ -213,6 +214,7 @@ def make_layer(tp, layer_type, attn_hc, mlp_hc, attn_weight, moe_weight):
     layer.attn_hyper_connection = attn_hc
     layer.mlp_hyper_connection = mlp_hc
     layer.mlp = RowwiseMoE(moe_weight)
+    layer.attn_out_full = None
     return layer
 
 
