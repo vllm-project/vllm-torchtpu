@@ -83,6 +83,12 @@ _PEER_POLL_S = 5.0
 _FINGERPRINT_MAX_NUMEL = 1 << 16
 
 _peer_wait = threading.local()
+# q38 STARTUP-4 (#3425): helper runnables built by `compile_keyed`, per
+# (cache dir, key), so a re-trace of a helper reuses this process's runnable.
+_KEYED_RUNNABLES: dict[tuple[str | None, str], Callable[..., Any]] = {}
+# q38 STARTUP-4: set once a `compute_hash` in this process saw the artifact store
+# on (either switch), so the static `_link_artifact` takes the store's code.
+_ARTIFACT_STORE_ON = False
 
 # Op-name fragments whose lowering depends on the calling rank although the
 # traced graph does not (e.g. a JAX callable over the TP mesh whose program is
@@ -648,8 +654,13 @@ def _tpu_compile_env_factors() -> dict[str, Any]:
     return factors
 
 
-def compute_tpu_compilation_hash(vllm_config: VllmConfig) -> str:
-    """Hash TPU-specific factors used by both AOT and piecewise caches."""
+def compute_tpu_compilation_hash(
+    vllm_config: VllmConfig, *, include_kv: bool = True
+) -> str:
+    """Hash TPU-specific factors used by both AOT and piecewise caches.
+
+    q38 STARTUP-4 (#3425): `include_kv=False` (the helper cache dir only) leaves
+    the KV cache size out; the default hashes exactly what it always did."""
     cache_config = vllm_config.cache_config
     scheduler_config = vllm_config.scheduler_config
     spec = vllm_config.speculative_config
@@ -693,6 +704,13 @@ def compute_tpu_compilation_hash(vllm_config: VllmConfig) -> str:
             else None,
         },
     }
+
+    if not include_kv:
+        factors["kv_cache"] = {
+            name: value
+            for name, value in factors["kv_cache"].items()
+            if name not in ("gpu_memory_utilization", "num_gpu_blocks")
+        }
 
     repo_root = Path(__file__).resolve().parents[2]
     hash_obj = hashlib.sha256(
@@ -749,6 +767,25 @@ def _single_size(compile_range: Range) -> int | None:
     return compile_range.start if compile_range.is_single_size() else None
 
 
+def artifact_store_enabled(vllm_config: VllmConfig) -> bool:
+    """Whether `additional_config["tpu_artifact_store"]` turns the store on.
+
+    Off by default (see TpuCompilerAdaptor._store_path). Read from vllm_config,
+    not an env var, so it reaches every engine process, including Ray DP engine
+    actors. q38 STARTUP-4 (#3207 cc5b7d1563): without the config key, the env
+    alias TPU_ARTIFACT_STORE (default off) decides.
+    """
+    from vllm_torchtpu.runner.utils import TPU_ARTIFACT_STORE_KEY
+
+    config = getattr(vllm_config, "additional_config", None)
+    if isinstance(config, dict) and TPU_ARTIFACT_STORE_KEY in config:
+        enabled = config[TPU_ARTIFACT_STORE_KEY]
+        if not isinstance(enabled, bool):
+            raise ValueError(f"additional_config.{TPU_ARTIFACT_STORE_KEY} must be a bool")
+        return enabled
+    return bool(envs.TPU_ARTIFACT_STORE)
+
+
 class TpuCompilerAdaptor(CompilerInterface):
     """CompilerInterface implementation for TPU.
 
@@ -775,6 +812,9 @@ class TpuCompilerAdaptor(CompilerInterface):
         # op name), and it covers the parallel layout, which the TPU hash
         # does not beyond the DP size.
         self._config_hash: str | None = None
+        # additional_config["tpu_artifact_store"] (or its env alias), read in
+        # compute_hash (q38 STARTUP-4, #3207 cc5b7d1563).
+        self._store_enabled = False
 
     def initialize_cache(
         self, cache_dir: str, disable_cache: bool = False, prefix: str = ""
@@ -784,12 +824,40 @@ class TpuCompilerAdaptor(CompilerInterface):
 
     def compute_hash(self, vllm_config: VllmConfig) -> str:
         """Hash TPU runtime sources that sit behind custom-op boundaries."""
+        global _ARTIFACT_STORE_ON
         self._tpu_hash = compute_tpu_compilation_hash(vllm_config)
+        # q38 STARTUP-4 (#3207 cc5b7d1563): additional_config tpu_artifact_store
+        # or its env alias TPU_ARTIFACT_STORE (default off).
+        self._store_enabled = artifact_store_enabled(vllm_config)
+        if self._store_enabled:
+            import vllm.envs as vllm_envs
+
+            if vllm_envs.VLLM_DISABLE_COMPILE_CACHE:
+                # Upstream refuses this at startup; here the store just stays
+                # off (it keeps and replays what the compile cache saves).
+                logger.warning_once(
+                    "[TpuCompilerAdaptor] tpu_artifact_store is on, but "
+                    "VLLM_DISABLE_COMPILE_CACHE=1: the store is not used."
+                )
+                self._store_enabled = False
+            else:
+                _ARTIFACT_STORE_ON = True
         # q38 STARTUP-1: only the artifact store uses it, so off computes nothing.
-        self._config_hash = (
-            vllm_config.compute_hash() if envs.TPU_ARTIFACT_STORE else None
-        )
+        self._config_hash = vllm_config.compute_hash() if self._store_enabled else None
         return self._tpu_hash
+
+    def _rank_cache_dir(self) -> tuple[str, str] | None:
+        """`(rank_dir, prefix)` of vLLM's per-rank cache dir, or None.
+
+        vLLM gives each rank `<hash>/rank_<rank>_<dp_rank>/<prefix>`; any
+        other layout (no cache dir, or a caller's own) yields None.
+        """
+        if self.cache_dir is None:
+            return None
+        rank_dir, prefix = os.path.split(os.path.normpath(self.cache_dir))
+        if re.fullmatch(r"rank_\d+_\d+", os.path.basename(rank_dir)) is None:
+            return None
+        return rank_dir, prefix
 
     def _store_path(
         self,
@@ -801,7 +869,8 @@ class TpuCompilerAdaptor(CompilerInterface):
     ) -> str | None:
         """Where the artifact store keeps this bucket, or None if it is off.
 
-        The store (TPU_ARTIFACT_STORE) keys an artifact by what decides the
+        The store (`additional_config["tpu_artifact_store"]`, env alias
+        TPU_ARTIFACT_STORE) keys an artifact by what decides the
         compiled program -- this run's TPU compilation hash (kernel sources
         behind custom ops, compiler versions and flags, TPU env), vLLM's
         config hash (model, cache, parallel, compilation and the other
@@ -815,20 +884,60 @@ class TpuCompilerAdaptor(CompilerInterface):
         file that changes a value baked into a custom op without changing the
         graph is therefore not caught -- one reason the store is opt-in.
 
-        The store sits next to vLLM's `torch_compile_cache` (under
-        VLLM_CACHE_ROOT), so it is archived and restored with it.
+        The store is `<VLLM_CACHE_ROOT>/tpu_artifact_store`, next to vLLM's
+        `torch_compile_cache`, so it is archived and restored with it. Only
+        buckets compiled under `<VLLM_CACHE_ROOT>/torch_compile_cache` use it:
+        not the profile run's `profile_cache`, nor a cache dir set elsewhere
+        (q38 STARTUP-4: #3207 f16e01a75b / 6dbc633fef / cc5b7d1563).
         """
-        if not envs.TPU_ARTIFACT_STORE or self._tpu_hash is None:
+        if not self._store_enabled:
             return None
-        if self._config_hash is None:
+        if self._tpu_hash is None or self._config_hash is None:
+            logger.warning_once(
+                "[TpuCompilerAdaptor] tpu_artifact_store is on, but vLLM did "
+                "not call compute_hash; the store is not used."
+            )
             return None
-        if fingerprint is None or self.cache_dir is None:
+        if fingerprint is None:
             return None
-        rank_dir = os.path.dirname(os.path.normpath(self.cache_dir))
-        if re.fullmatch(r"rank_\d+_\d+", os.path.basename(rank_dir)) is None:
+        import vllm.envs as vllm_envs
+
+        rank = self._rank_cache_dir()
+        root = os.path.abspath(vllm_envs.VLLM_CACHE_ROOT)
+        compile_root = os.path.dirname(os.path.dirname(rank[0])) if rank else None
+        if compile_root is None or os.path.abspath(compile_root) != os.path.join(
+            root, "torch_compile_cache"
+        ):
+            # The profile run is expected here; anything else is a cache dir
+            # the store does not cover.
+            if compile_root is None or os.path.abspath(compile_root) != (
+                os.path.join(root, "profile_cache")
+            ):
+                logger.warning_once(
+                    "[TpuCompilerAdaptor] tpu_artifact_store is on, but the "
+                    "compile cache dir %s is not under %s; the store is not "
+                    "used for it.",
+                    self.cache_dir,
+                    os.path.join(root, "torch_compile_cache"),
+                )
             return None
-        torch_compile_cache = os.path.dirname(os.path.dirname(rank_dir))
-        root = os.path.join(os.path.dirname(torch_compile_cache), "tpu_artifact_store")
+        store_root = os.path.join(root, "tpu_artifact_store")
+
+        # A dynamic-shape graph's inputs carry symbolic sizes: int() on them
+        # would fail or specialize, and the key would not describe one
+        # program. Such graphs do not use the store.
+        symbolic = (torch.SymInt, torch.SymFloat, torch.SymBool)
+
+        def is_symbolic(value: Any) -> bool:
+            if isinstance(value, torch.Tensor):
+                return any(
+                    isinstance(d, symbolic)
+                    for d in (*value.shape, *value.stride(), value.storage_offset())
+                )
+            return isinstance(value, symbolic)
+
+        if any(is_symbolic(value) for value in example_inputs):
+            return None
 
         def meta(value: Any) -> Any:
             if isinstance(value, torch.Tensor):
@@ -853,7 +962,7 @@ class TpuCompilerAdaptor(CompilerInterface):
             ],
             default=str,
         )
-        return os.path.join(root, hashlib.sha256(factors.encode()).hexdigest())
+        return os.path.join(store_root, hashlib.sha256(factors.encode()).hexdigest())
 
     @staticmethod
     def _unwrap_compiled_fn(compiled_fn):
@@ -954,7 +1063,12 @@ class TpuCompilerAdaptor(CompilerInterface):
             # Write-then-rename: a crash or a full disk partway through
             # pickling a 400 MB entry would otherwise leave a truncated file
             # that the next run reads back as a corrupt artifact.
-            tmp_path = f"{path}.tmp"
+            # q38 STARTUP-4 (#3207 cc5b7d1563, store on only): unique per
+            # attempt, as two writers of the same path (e.g. pods sharing a cache
+            # root) must not interleave into one temp file; off, the parent's name.
+            tmp_path = (
+                f"{path}.{uuid.uuid4().hex}.tmp" if self._store_enabled else f"{path}.tmp"
+            )
             with open(tmp_path, "wb") as f:
                 pickle.dump(payload, f)
             os.replace(tmp_path, path)
@@ -1085,8 +1199,10 @@ class TpuCompilerAdaptor(CompilerInterface):
         # Unique per attempt: ranks on hosts sharing a cache root can share a
         # PID, and a shared name could make the copy fallback write through
         # another rank's hard link.
-        # q38 STARTUP-1: with TPU_ARTIFACT_STORE off this is the parent's code.
-        store = envs.TPU_ARTIFACT_STORE
+        # q38 STARTUP-1: with the artifact store off this is the parent's code
+        # (STARTUP-4: on = env TPU_ARTIFACT_STORE, or additional_config
+        # tpu_artifact_store seen by compute_hash in this process).
+        store = envs.TPU_ARTIFACT_STORE or _ARTIFACT_STORE_ON
         tmp = f"{dst}.{uuid.uuid4().hex}.tmp" if store else f"{dst}.{os.getpid()}.tmp"
         try:
             # Already linked (e.g. a bucket replayed from the store): rename
@@ -1169,7 +1285,7 @@ class TpuCompilerAdaptor(CompilerInterface):
         peer = None
         fingerprint = (
             _graph_fingerprint(graph)
-            if caching and (envs.TPU_PRECOMPILE_PEER_REPLAY or envs.TPU_ARTIFACT_STORE)
+            if caching and (envs.TPU_PRECOMPILE_PEER_REPLAY or self._store_enabled)
             else None
         )
         store_path = (
@@ -1324,7 +1440,9 @@ class TpuCompilerAdaptor(CompilerInterface):
         compiled_fn = self._replay(path, graph, was_wrapped)
         if compiled_fn is None:
             fingerprint = (
-                _graph_fingerprint(graph) if envs.TPU_PRECOMPILE_PEER_REPLAY else None
+                _graph_fingerprint(graph)
+                if envs.TPU_PRECOMPILE_PEER_REPLAY or self._store_enabled
+                else None
             )
             compiled_fn, entry = self._run_backend(graph, example_inputs)
             # Self-heal: overwrite the artifact vLLM will hand us again next
@@ -1335,6 +1453,16 @@ class TpuCompilerAdaptor(CompilerInterface):
                 and not self._disable_cache
                 and self._save_handle(key, path, entry, graph, was_wrapped, fingerprint)
             )
+            # q38 STARTUP-4 (#3207 cc5b7d1563, store on only): the save replaced
+            # `path` with a new file, so a store entry that was a link to the
+            # stale one would still hand out the stale artifact on the next
+            # miss: point it at the new file.
+            if saved and self._store_enabled:
+                store_path = self._store_path(
+                    key, graph, example_inputs, was_wrapped, fingerprint
+                )
+                if store_path is not None:
+                    self._link_artifact(path, store_path)
             # q38 STARTUP-1 (#3371, VLLM_TPU_Q38_STARTUP_RELOAD_SAVED, default off): off keeps the
             # parent's in-process result (and its `entry` reference).
             reload_on = envs.VLLM_TPU_Q38_STARTUP_RELOAD_SAVED
@@ -1358,3 +1486,116 @@ class TpuCompilerAdaptor(CompilerInterface):
         if size is not None:
             shape_variants.remember(self.cache_dir, key, graph, compiled_fn)
         return compiled_fn
+
+    def compile_keyed(
+        self,
+        graph: fx.GraphModule,
+        example_inputs: list[Any],
+        key: str,
+    ) -> Callable[..., Any]:
+        """Compile or replay a graph keyed by `key` (without shape_variants).
+
+        q38 STARTUP-4: Silky Arora's #3425 (9ca649bee4) `compile_keyed` /
+        `_compile_or_replay(try_local=True)`, built on this form's replay, peer
+        replay, backend and save steps; `compile` is unchanged. This form has
+        no failed-artifact markers, so a peer that never saves is waited for
+        until TPU_PRECOMPILE_PEER_WAIT_S, as in `compile`. No artifact store.
+        """
+        cache_key = (self.cache_dir, key)
+        cached = _KEYED_RUNNABLES.get(cache_key)
+        if cached is not None:
+            return cached
+
+        save_path = (
+            os.path.join(self.cache_dir, key)
+            if self.cache_dir is not None and not self._disable_cache
+            else None
+        )
+        # aot_autograd (inside TpuBackend) requires tuple outputs; deep-copied
+        # first, as in `compile`.
+        graph = copy.deepcopy(graph)
+        graph, was_wrapped = _ensure_tuple_output(graph)
+
+        compiled_fn: Callable[..., Any] | None = None
+        if save_path is not None and os.path.exists(save_path):
+            logger.info(
+                "[TpuCompilerAdaptor] Loading compiled artifact from %s", save_path
+            )
+            compiled_fn = self._replay(save_path, graph, was_wrapped)
+
+        fingerprint = (
+            _graph_fingerprint(graph)
+            if compiled_fn is None
+            and save_path is not None
+            and envs.TPU_PRECOMPILE_PEER_REPLAY
+            else None
+        )
+        if compiled_fn is None and fingerprint is not None:
+            assert save_path is not None
+            peer = self._replay_from_peer(key, graph, was_wrapped, fingerprint)
+            if peer is not None:
+                compiled_fn, peer_path = peer
+                logger.info(
+                    "[TpuCompilerAdaptor] Replayed %s from %s", key, peer_path
+                )
+                self._link_artifact(peer_path, save_path)
+
+        if compiled_fn is None:
+            compiled_fn, entry = self._run_backend(graph, example_inputs)
+            if save_path is not None and entry is not None:
+                self._save_handle(
+                    key, save_path, entry, graph, was_wrapped, fingerprint
+                )
+
+        if was_wrapped:
+            compiled_fn = self._unwrap_compiled_fn(compiled_fn)
+        _KEYED_RUNNABLES[cache_key] = compiled_fn
+        return compiled_fn
+
+
+def _upstream_aot_compile_hash_factors() -> Callable[[VllmConfig], list[Any]]:
+    """vLLM's own `aot_compile_hash_factors`, without the TPU patch's factors.
+
+    q38 STARTUP-4: #3425 adds `functools.wraps` to the patch in the package
+    `__init__` and calls `inspect.unwrap`; this form leaves its `__init__`
+    untouched and takes the wrapped function from the patch's closure
+    (`original`) instead. Raises if the patch is not shaped as expected.
+    """
+    import inspect
+
+    from vllm.compilation import caching
+
+    fn = inspect.unwrap(caching.aot_compile_hash_factors)
+    for _ in range(8):
+        if not getattr(fn, "_tpu_compiler_hash_patch", False):
+            return fn
+        names = fn.__code__.co_freevars
+        if "original" not in names or fn.__closure__ is None:
+            raise RuntimeError(
+                "aot_compile_hash_factors is patched but keeps no `original`"
+            )
+        fn = inspect.unwrap(fn.__closure__[names.index("original")].cell_contents)
+    raise RuntimeError("aot_compile_hash_factors: patch chain too deep")
+
+
+def tpu_compilation_cache_subdir(
+    vllm_config: VllmConfig,
+    kind: str,
+    *,
+    include_kv: bool = True,
+) -> str:
+    """Return `<base>/<kind>/<10-char digest>` for the helper cache.
+
+    q38 STARTUP-4 (#3425 9ca649bee4): used only by the helper cache
+    (`include_kv=False`); this form's profile_cache dir keeps its own digest
+    (porting #3425's runner change would move every car's profile_cache).
+    """
+    import vllm.envs as vllm_envs
+
+    base_dir = vllm_config.compilation_config.cache_dir or vllm_envs.VLLM_CACHE_ROOT
+    factors: list[Any] = [
+        *_upstream_aot_compile_hash_factors()(vllm_config),
+        compute_tpu_compilation_hash(vllm_config, include_kv=include_kv),
+    ]
+    digest = hashlib.sha256(str(factors).encode()).hexdigest()[:10]
+    return os.path.join(base_dir, kind, digest)
