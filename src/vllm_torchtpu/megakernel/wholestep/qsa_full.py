@@ -42,7 +42,7 @@ from jax.experimental.pallas import tpu as pltpu
 
 from ..blocks.qsa_attn.block import SLOTS, TILE, attend_row
 from ..exec_spec import ExecSpec
-from ..ops import BF16, F32, I32, rmsnorm, rnd
+from ..ops import BF16, F32, FP8, I32, rmsnorm, rnd
 from ..spec import Block, ExtraInput, ScratchReq, SmallField, StateDecl, WeightDecl
 
 POOL = "qsa_pool"
@@ -75,8 +75,35 @@ class QSAFullBlock(Block):
     reduction = "allreduce"
     input_norm = None
 
-    def __init__(self, *, budget: int = 512, slots: int = SLOTS, rot: int = 64) -> None:
+    def __init__(
+        self,
+        *,
+        budget: int = 512,
+        slots: int = SLOTS,
+        rot: int = 64,
+        fp8_weights: bool = False,
+    ) -> None:
+        """`fp8_weights` (`VLLM_TPU_MK_DENSE_FP8`): the dense projections stream as FP8
+        E4M3 with per-output-column scales (`<weight>_s` smalls), applied to the f32
+        matmul output."""
         self.budget, self.slots, self.rot = budget, slots, rot
+        self.fp8_weights = bool(fp8_weights)
+
+    @property
+    def wdt(self) -> Any:
+        """Dtype of the streamed dense projections."""
+        return FP8 if self.fp8_weights else BF16
+
+    def scale_fields(self, decls: list[WeightDecl]) -> list[SmallField]:
+        """The per-column scale smalls of `decls` (none for BF16 weights)."""
+        if not self.fp8_weights:
+            return []
+        return [SmallField(f"{w.name}_s", w.N) for w in decls]
+
+    def dense(self, ctx: Any, slot: Any, kind: str, x: Any, N: int) -> Any:
+        """`x @ W(kind)` in f32, with its column scales for FP8 weights."""
+        y = ctx.stream.dmatmul(kind, x, N)
+        return y * ctx.sm(slot, f"{kind}_s", N) if self.fp8_weights else y
 
     @staticmethod
     def nh(g: Any, ex: ExecSpec) -> int:
@@ -85,12 +112,15 @@ class QSAFullBlock(Block):
     def weights(self, g: Any, ex: ExecSpec) -> list[WeightDecl]:
         nh = self.nh(g, ex)
         return [
-            WeightDecl(QKVG, K=g.H, N=qkvg_width(nh, g.HD), dtype=BF16),
-            WeightDecl("o_proj", K=nh * g.HD, N=g.H, dtype=BF16),
+            WeightDecl(QKVG, K=g.H, N=qkvg_width(nh, g.HD), dtype=self.wdt),
+            WeightDecl("o_proj", K=nh * g.HD, N=g.H, dtype=self.wdt),
         ]
 
     def smalls(self, g: Any, ex: ExecSpec) -> list[SmallField]:
-        return [SmallField("qsa_qn", g.HD), SmallField("qsa_kn", g.HD)]
+        return [
+            SmallField("qsa_qn", g.HD),
+            SmallField("qsa_kn", g.HD),
+        ] + self.scale_fields(self.weights(g, ex))
 
     def outputs(self, g: Any, ex: ExecSpec) -> list[StateDecl]:
         return [StateDecl(KV_NEW, (ex.M, 2 * g.HD), BF16, "w")]
@@ -151,7 +181,7 @@ class QSAFullBlock(Block):
         )
         rc.start()
         with ctx.stream.segment(lazy=False):
-            y = rnd(ctx.stream.dmatmul(QKVG, scr["xb"], qkvg_width(nh, hd)))
+            y = rnd(self.dense(ctx, slot, QKVG, scr["xb"], qkvg_width(nh, hd)))
         rc.wait()
         cos = scr["qf_rope"][:, : rot // 2]
         sin = scr["qf_rope"][:, rot // 2 : rot]
@@ -222,7 +252,7 @@ class QSAFullBlock(Block):
             scr["xb2"][:, pl.ds(h * g.HD, g.HD)] = o.astype(BF16)
         kv.wait()
         with ctx.stream.segment(lazy=False):
-            return ctx.stream.dmatmul("o_proj", scr["xb2"], g.H)
+            return self.dense(ctx, slot, "o_proj", scr["xb2"], g.H)
 
 
 # ---------------------------------------------------------------- reference

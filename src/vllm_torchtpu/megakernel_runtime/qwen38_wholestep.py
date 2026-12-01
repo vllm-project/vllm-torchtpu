@@ -332,6 +332,7 @@ class Qwen38WholeStep(nn.Module):
                     **indexed_options(),
                 ),
                 hc_fp8=envs.VLLM_TPU_MK_HC_FP8,
+                dense_fp8=envs.VLLM_TPU_MK_DENSE_FP8,
                 # the main kernel only (a one-layer tail kernel keeps E / R slots)
                 expert_slots=expert_slots(g, R) if layers > 1 else 0,
             )
@@ -354,6 +355,13 @@ class Qwen38WholeStep(nn.Module):
                 "target layers %d..%d (attn/linear-attn HC + MLP HC) to FP8 E4M3 with "
                 "per-column scales; the draft (MTP) HC and layers outside the kernel "
                 "stay BF16", FIRST_LAYER, LAST_LAYER - 1 + int(bool(self.tail)),
+            )
+        if envs.VLLM_TPU_MK_DENSE_FP8:
+            logger.info(
+                "Qwen3.8 whole-step: VLLM_TPU_MK_DENSE_FP8 converts the dense "
+                "projections of target layers %d..%d (GDN in/out, QSA q|gate|k|v, "
+                "indexer, o_proj, shared expert) to FP8 E4M3 with per-column scales",
+                FIRST_LAYER, LAST_LAYER - 1 + int(bool(self.tail)),
             )
         # Host round-trip of the small packed operands (operand_hold): w08r c1's
         # whole-step

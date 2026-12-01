@@ -51,6 +51,7 @@ def _run(
     zero: tuple[str, ...] = (),
     identical_experts: bool = False,
     hc_fp8: bool = False,
+    dense_fp8: bool = False,
 ):
     R = 2
     ex = ExecSpec(R=R, B=2 * T, T=T, ctx=128, interpret=True, tiles=_TILES)
@@ -74,9 +75,15 @@ def _run(
                 w = d["hc"][name][k]
                 q, sc = wi._fp8_columns(w)
                 d["hc"][name][k] = (q.astype(jnp.float32) * sc[..., None, :]).astype(w.dtype)
+    if dense_fp8:
+        d = wi.dense_fp8_rounded(d)
     ref, kv_ref = wi.wholestep_reference(G, ex, d, L)
-    spec = wholestep_spec(G, R, L=L, qsa=dict(budget=BUDGET), hc_fp8=hc_fp8)
-    w_mk, states = wi.pack_wholestep(spec, G, ex, d, L, hc_fp8=hc_fp8)
+    spec = wholestep_spec(
+        G, R, L=L, qsa=dict(budget=BUDGET), hc_fp8=hc_fp8, dense_fp8=dense_fp8
+    )
+    w_mk, states = wi.pack_wholestep(
+        spec, G, ex, d, L, hc_fp8=hc_fp8, dense_fp8=dense_fp8
+    )
     mesh = Mesh(np.array(jax.devices()[:R]), ("tp",))
     pos_mk, hid_mk, w_mk, st_mk = shard_step_inputs(
         mesh, ex, d["inp"].pos, d["inp"].x, w_mk, states
@@ -147,6 +154,17 @@ def test_two_groups_fp8_hc_weights_match_reference():
     res, _, _, _, _ = _run(identical_experts=True)
     assert not np.array_equal(res8, res)
     _assert_within_budget(res8, ref8)
+
+
+def test_two_groups_fp8_dense_weights_match_reference():
+    """VLLM_TPU_MK_DENSE_FP8: with FP8 GDN, QSA and shared-expert projections
+    (per-column scales) the kernel matches a reference built from the same FP8-rounded
+    weights inside the BF16 budget, and differs from the BF16-weight kernel."""
+    res8, ref8, _, kv8, kv_ref8 = _run(identical_experts=True, dense_fp8=True)
+    res, _, _, _, _ = _run(identical_experts=True)
+    assert not np.array_equal(res8, res)
+    _assert_within_budget(res8, ref8)
+    np.testing.assert_allclose(kv8[:, 0], kv_ref8[:, 0], rtol=2e-2, atol=4e-2)
 
 
 def test_two_groups_random_experts_statistical():
@@ -1180,11 +1198,13 @@ def test_draft_step_skip_idle_requests_bit_identical(T):
     np.testing.assert_array_equal(got[0][1], got[1][1])
 
 
-def test_step_with_per_layer_metadata_matches_reference():
+@pytest.mark.parametrize("dense_fp8", [False, True])
+def test_step_with_per_layer_metadata_matches_reference(dense_fp8):
     """Served packing: every QSA layer has its own compressed keys, main page table, raw
     ring and
     head-pair offset (pages disjoint in one pool); the kernel indexes them by layer
-    ordinal."""
+    ordinal. `dense_fp8`: FP8 projections (incl. the indexer's) against a reference
+    of the FP8-rounded weights."""
     R, T = 2, 4
     ex = ExecSpec(R=R, B=2 * T, T=T, ctx=128, interpret=True, tiles=_TILES)
     d = wi.random_wholestep_inputs(
@@ -1194,6 +1214,8 @@ def test_step_with_per_layer_metadata_matches_reference():
     d = wi.add_step_inputs(23, G, ex, d, L, ctx=CTX_C)
     d = wi.add_per_layer(23, G, ex, d, L)
     d = wi.add_carrier(23, d)
+    if dense_fp8:
+        d = wi.dense_fp8_rounded(d)
     ref, _ = wi.wholestep_reference(G, ex, d, L)
     d.pop("_step_out")
     pps = d["mtab"].shape[-1]
@@ -1204,8 +1226,10 @@ def test_step_with_per_layer_metadata_matches_reference():
         chunk_pages=32,
         n_layers=L // G.att_every,
     )
-    spec = wholestep_spec(G, R, L=L, qsa=dict(budget=BUDGET), step=True, indexed=idx)
-    w_mk, states = wi.pack_wholestep(spec, G, ex, d, L)
+    spec = wholestep_spec(
+        G, R, L=L, qsa=dict(budget=BUDGET), step=True, indexed=idx, dense_fp8=dense_fp8
+    )
+    w_mk, states = wi.pack_wholestep(spec, G, ex, d, L, dense_fp8=dense_fp8)
     mesh = Mesh(np.array(jax.devices()[:R]), ("tp",))
     pos_mk, hid_mk, w_mk, st_mk = shard_step_inputs(
         mesh, ex, d["inp"].pos, d["inp"].x, w_mk, states

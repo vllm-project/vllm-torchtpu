@@ -278,14 +278,27 @@ def _hc_fp8(weights: dict, smalls: dict, name: str, g: Any, rows: Any, L: int) -
     smalls[f"{name}_hup_s"] = up if rows is None else _rows(up, rows, L)
 
 
+def dense_fp8_rounded(d: dict[str, Any]) -> dict[str, Any]:
+    """`d` with the QSA projections FP8-rounded per column, for a reference of the
+    `dense_fp8` kernel (the GDN and shared-expert weights of the random inputs are FP8
+    values with scales already)."""
+    out = dict(d)
+    for k in ("qkvg", "o_proj", "idx_w"):
+        if k in d:
+            q, sc = _fp8_columns(d[k])
+            out[k] = (q.astype(F32) * sc[..., None, :]).astype(d[k].dtype)
+    return out
+
+
 def pack_wholestep(
     spec: Any, g: Qwen38Geometry, ex: ExecSpec, d: dict[str, Any], L: int,
-    hc_fp8: bool = False,
+    hc_fp8: bool = False, dense_fp8: bool = False,
 ) -> tuple[dict, dict]:
     """`(weights, states)` per-rank operands (leading `R`, not yet folded).
 
     `hc_fp8`: the layers' HC mix weights as FP8 + per-column scales (a spec built with
-    `hc_fp8=True`)."""
+    `hc_fp8=True`); `dense_fp8` likewise for the QSA projections (`dense_fp8=True`; the
+    GDN and shared-expert weights are FP8-valued with their scales already)."""
     R, T = ex.R, ex.T
     hc, w_l, st_l = d["hc"], d["inp"].w_l, d["inp"].st_l
     att_rows = att_layers(g, L, d.get("first", "gdn"))
@@ -351,6 +364,11 @@ def pack_wholestep(
             else {}
         ),
     }
+    if dense_fp8:
+        for k in ("qkvg", "o_proj", "idx_w"):
+            if k in weights:
+                weights[k], sc = _fp8_columns(weights[k])
+                smalls[f"{k}_s"] = _rows(sc, att_rows, L)
     if hc_fp8:
         _hc_fp8(weights, smalls, "moe", g, None, L)
         _hc_fp8(weights, smalls, "qsa_full", g, att_rows, L)

@@ -869,7 +869,7 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
         S, rot = G // 128, self.rot
         ctx._slot = slot
         with ctx.stream.sc("qsa_idx_proj", 2), ctx.stream.segment(lazy=False):
-            yi = rnd(ctx.stream.dmatmul(IDX_W, scr["xb"], IDX_N))
+            yi = rnd(self.dense(ctx, slot, IDX_W, scr["xb"], IDX_N))
         cos = scr["qf_rope"][:, : rot // 2]
         sin = scr["qf_rope"][:, rot // 2 : rot]
         iq = ix.index_query(
@@ -1943,4 +1943,4 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
                 scr["xb2"][:, pl.ds(h * g.HD, g.HD)] = o.astype(BF16)
             kv.wait()
         with ctx.stream.segment(lazy=False):
-            return ctx.stream.dmatmul("o_proj", scr["xb2"], g.H)
+            return self.dense(ctx, slot, "o_proj", scr["xb2"], g.H)

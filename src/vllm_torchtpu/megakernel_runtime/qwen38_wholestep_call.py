@@ -448,6 +448,7 @@ def build_wholestep_call(
                 **main_call_options(),
             ),
             hc_fp8=envs.VLLM_TPU_MK_HC_FP8,
+            dense_fp8=envs.VLLM_TPU_MK_DENSE_FP8,
             gdn_prefetch=envs.VLLM_TPU_MK_GDN_STATE_PREFETCH,
             gdn_ckpt_write=ckpt_write,
             # the main kernel only (a one-layer tail kernel keeps E / R slots)

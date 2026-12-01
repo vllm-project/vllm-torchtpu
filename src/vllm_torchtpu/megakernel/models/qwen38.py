@@ -173,22 +173,38 @@ def _bf16(decls: list[WeightDecl], names: tuple[str, ...]) -> list[WeightDecl]:
 
 
 class Qwen38GDN(GDNBlock):
-    """GDN with BF16 projections (scales `in_s` / `out_s` are ones)."""
+    """GDN with BF16 projections (scales `in_s` / `out_s` are ones).
+
+    `fp8_weights`: the library's FP8 `lin_in` / `lin_out` with per-column scales
+    (whole-step target layers, `VLLM_TPU_MK_DENSE_FP8`)."""
+
+    def __init__(self, *, fp8_weights: bool = False, **kw: Any) -> None:
+        super().__init__(**kw)
+        self.fp8_weights = bool(fp8_weights)
 
     def weights(self, g: Any, ex: ExecSpec) -> list[WeightDecl]:
-        return _bf16(super().weights(g, ex), ("lin_in", "lin_out"))
+        decls = super().weights(g, ex)
+        return decls if self.fp8_weights else _bf16(decls, ("lin_in", "lin_out"))
 
 
 class Qwen38MoE(MoEBlock):
     """MoE with a BF16 shared expert (scales `sh13_s` / `sh2_s` are ones).
+
+    `fp8_shared`: the library's FP8 shared expert with per-column scales
+    (whole-step target layers, `VLLM_TPU_MK_DENSE_FP8`).
 
     The routed-expert output is chunked by columns in `CH`-wide slices; the
     library derives `CH = min(1024, H)`, which must divide `H`. For `H = 2560`
     the chunk is the largest 128-multiple divisor of `H` up to 1024 (640).
     """
 
+    def __init__(self, *, fp8_shared: bool = False, **kw: Any) -> None:
+        super().__init__(**kw)
+        self.fp8_shared = bool(fp8_shared)
+
     def weights(self, g: Any, ex: ExecSpec) -> list[WeightDecl]:
-        return _bf16(super().weights(g, ex), ("sh13", "sh2"))
+        decls = super().weights(g, ex)
+        return decls if self.fp8_shared else _bf16(decls, ("sh13", "sh2"))
 
     def plan_params(self, g: Any, ex: ExecSpec, plan: Any) -> MoEParams:
         ch = _col_chunk(g.H)

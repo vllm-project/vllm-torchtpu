@@ -313,6 +313,7 @@ def main():
                 **indexed_options(B),
             ),
             hc_fp8=envs.VLLM_TPU_MK_HC_FP8,
+            dense_fp8=envs.VLLM_TPU_MK_DENSE_FP8,
             expert_slots=wsc.expert_slots(g, R),
         )
         ex = ExecSpec(R=R, B=B, T=4, ctx=128, tiles=segment_tiles(B))
@@ -323,6 +324,7 @@ def main():
                 indexed=dict(max_groups=a.max_groups, pages_per_seq=pps, carrier="fp8",
                              n_layers=1, **indexed_options(B)),
                 hc_fp8=envs.VLLM_TPU_MK_HC_FP8,
+                dense_fp8=envs.VLLM_TPU_MK_DENSE_FP8,
             ))
         key = jax.random.PRNGKey(0)
 

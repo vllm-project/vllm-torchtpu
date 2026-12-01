@@ -53,6 +53,7 @@ def wholestep_spec(
     first: str = "gdn",
     tail: dict[str, Any] | None = None,
     hc_fp8: bool = False,
+    dense_fp8: bool = False,
     gdn_prefetch: bool = False,
     gdn_ckpt_write: bool = False,
     expert_slots: int = 0,
@@ -62,6 +63,9 @@ def wholestep_spec(
 
     `hc_fp8`: FP8 mix weights for the layers' HC(mixer) and HC(MoE) sublayers
     (`HCSublayer(fp8_weights=True)`); the tail's HC (`tail`) stays BF16.
+    `dense_fp8`: FP8 dense projections with per-column scales for the layers' GDN
+    `lin_in` / `lin_out`, QSA `qkvg` / `idx_w` / `o_proj` and shared expert; the router
+    and the tail stay BF16.
     `gdn_prefetch` (`pool_gdn`): `Qwen38PoolGDN(state_prefetch=True)`; `gdn_ckpt_write`
     (`pool_gdn`): `Qwen38PoolGDN(ckpt_write=True)`.
     `expert_slots`: routed-expert slots per rank (`MoEBlock` `e_slots`); above the
@@ -86,20 +90,21 @@ def wholestep_spec(
         )
     else:
         gdn_cls = Qwen38GDN
+    qsa = dict(qsa or {}, fp8_weights=dense_fp8)
     gi = g.inner(R, L)  # L = 1: one QSA layer, no GDN
     hc = dict(inner_geometry=gi, nhc=g.NHC, lowrank=g.LOWRANK)
     hcl = dict(hc, fp8_weights=hc_fp8)  # the layers' sublayers (not the tail)
-    gdn = HCSublayer(gdn_cls(geometry=gi), ar_slot=0, **hcl)
+    gdn = HCSublayer(gdn_cls(geometry=gi, fp8_weights=dense_fp8), ar_slot=0, **hcl)
     if indexed is not None and step:  # stage C: + the step's own tokens and group
         from .qsa_full_c import QSAFullStepBlock
 
-        qsa_block: Any = QSAFullStepBlock(**indexed, **(qsa or {}))
+        qsa_block: Any = QSAFullStepBlock(**indexed, **qsa)
     elif indexed is not None:  # stage B: the indexer and selection in-kernel
         from .qsa_full_b import QSAFullIndexedBlock
 
-        qsa_block = QSAFullIndexedBlock(**indexed, **(qsa or {}))
+        qsa_block = QSAFullIndexedBlock(**indexed, **qsa)
     else:
-        qsa_block = QSAFullBlock(**(qsa or {}))
+        qsa_block = QSAFullBlock(**qsa)
     attn = HCSublayer(qsa_block, ar_slot=0, **hcl)
     # Counts are per cycle (period = att_every): branch 0 runs at l % period < c0.
     # `first="qsa"`
@@ -118,7 +123,12 @@ def wholestep_spec(
         )
     gm = dataclasses.replace(gi, e_slots=expert_slots) if expert_slots else gi
     moe = HCSublayer(
-        Qwen38MoE(geometry=gm, moe_tp=False, split_copies=bool(expert_slots)),
+        Qwen38MoE(
+            geometry=gm,
+            moe_tp=False,
+            split_copies=bool(expert_slots),
+            fp8_shared=dense_fp8,
+        ),
         ar_slot=1,
         emit_residual=True,
         **dict(hcl, inner_geometry=gm),

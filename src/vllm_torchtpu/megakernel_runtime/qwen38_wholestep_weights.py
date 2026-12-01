@@ -45,6 +45,7 @@ from vllm_torchtpu.megakernel import planner
 from vllm_torchtpu.megakernel.blocks.gdn import GDNBlock
 from vllm_torchtpu.megakernel.exec_spec import ExecSpec
 from vllm_torchtpu.megakernel.models.qwen38 import Qwen38Geometry
+from vllm_torchtpu.megakernel.ops import FP8
 from vllm_torchtpu.megakernel.spec import ModelSpec
 
 from .qwen38_weights import _hc_mix_operands, _lin_in, _shared, kn
@@ -115,6 +116,21 @@ def _hc_fp8(w: dict, row: Any, prefix: str, nhc: int, layer_js: list[int]) -> No
     for i, j in enumerate(layer_js):
         row(f"{prefix}_hdn_s", j, s[i])
         row(f"{prefix}_hup_s", j, up_s[i])
+
+
+def _dense_fp8(
+    w: dict, row: Any, name: str, scale: str, layer_js: list[int], chunk: int = 4
+) -> None:
+    """Quantize the stacked dense weight `w[name]` `[n, K, N]` (FP8 dense projections,
+    spec `dense_fp8`) and write its per-column scales into the `scale` rows of
+    `layer_js`. `chunk` layers at a time: the f32 transient of a whole stack is up to
+    0.7 GiB (`lin_in`), allocated after the KV pool."""
+    t = w[name]
+    parts = [_fp8_columns(t[i : i + chunk]) for i in range(0, t.shape[0], chunk)]
+    w[name] = torch.cat([q for q, _ in parts])
+    s = torch.cat([sc for _, sc in parts])
+    for i, j in enumerate(layer_js):
+        row(scale, j, s[i])
 
 
 def pack_tail_operands(
@@ -313,6 +329,14 @@ def pack_wholestep_operands(
         if lm_s is not None:
             row(LM_SCALE, L - 1, lm_s)
 
+    # VLLM_TPU_MK_DENSE_FP8 (spec dense_fp8): every dense weight the spec declares FP8.
+    dense = [(n, f"{n}_s", att) for n in ("qkvg", "idx_w", "o_proj")]
+    dense += [("lin_in", "in_s", gdn_j), ("lin_out", "out_s", gdn_j)]
+    dense += [("sh13", "sh13_s", list(range(L))), ("sh2", "sh2_s", list(range(L)))]
+    for name, scale, js in dense:
+        decl = p.weight_decls.get(name)
+        if decl is not None and decl.dtype == FP8:
+            _dense_fp8(w, row, name, scale, js)
     if "moe_hdn_s" in p.smalls_layout:  # VLLM_TPU_MK_HC_FP8 (spec hc_fp8)
         _hc_fp8(w, row, "qsa_full", g.NHC, att)
         if gdn_j:
