@@ -62,6 +62,13 @@ point ran, which form key re-runs it here, and whether that form's code is byte-
   the previous step's sampled tokens after the draft launch instead of before it. A producer, `kv_both` or a connector with a save
   path keeps the early wait. The key changes host order only and is in the compile-cache ignore list, so setting it changes no
   compile key; unset, the gate is the stock one. Posted points run frozen forms, so no posted point's code changes.
+- **L3-b on top of CDEFER (push 5; PD `573d961684`, 1P1D `b6e3b9dc7d`; three commits: the code, then two test-only commits):**
+  `VLLM_TPU_OFFLOAD_PROMPT_TAIL_UNIT` (unset = off; 128 or 640) in the living `b3` only: compact prompt-end tail records in the host
+  tier (new `offload/prompt_tail.py`; hooks in `raiden_connector.py`, `supersede.py`, `lookup_log.py`, `patch_registry.py` and fix E's
+  `core/producer_draft_cache.py`), plus its CPU test file. With the key set it refuses to start (ValueError) unless the tier fits:
+  among other conditions, no TIER-X2 shards may hold the tier classes. Re-parented from CACHEHIT's `d94774a11b` / `435d026cfb` /
+  `b8a29cabfe` (built on push 2) with one file merge: in `raiden_connector.py` the merged file is exactly L3-b's file plus TIER-X2's
+  6 telemetry lines (git merge-file clean). Posted points run frozen forms, so no posted point's code changes.
 - Fact worth knowing: Jiaxin's `_forms/oxpd/vllm_torchtpu` (tree `e065b7fd65`) is byte-identical to our `q38f` package at `7af8e6ca0b`
   (shagarw's q38f-1124-opt). His PD-proposal decode form is the q38f code we serve, without our FP4MK / PAIRKV additions.
 
@@ -257,6 +264,14 @@ Every posted row of this sheet now has a D2 value. F16 r2 and F12 above read 0.5
     Its static scan (by attribute name) found no read of the state the deferred wait writes, in the window, in `eagle3.py` or in
     the FDAS files. Pass line
     `CB12J7 SUMMARY PASS rows=10/10 mutants=6/6 head 03cec0f1e1 src 28585a1873`.
+- L3-b level (push 5): one CPU proof row on that level's tree (PD `573d961684` / 1P1D `b6e3b9dc7d`, SRC `06ed0a3854`; the two
+  differ only in this file).
+  - J8 L3-b: `q38-cpu-cb12-j8-l3b` = `j-d42f73c4-d84f-464c-af61`, run on this level's tree, so it exercised the merged
+    `raiden_connector.py` (mutant MUNSETLEAK edits that file and was killed). Kit = CACHEHIT's l3b v3 kit (record
+    `j-fea140b9`) re-pinned onto this level's tree: only the tree pins moved (head SRC `06ed0a3854`, base SRC `28585a1873` = the
+    CDEFER level); rows ROUNDTRIP, HIT, PD, REFUSE, UNSET, DRAFT, AGE, 9 mutants and 10 regression suites (head vs base) are the
+    record kit's. Pass line `L3B SUMMARY PASS rows=12/12 base=13/13 mutants=9/9 regfail=0`, after the detail line
+    `L3B DETAIL R0=ok head=06ed0a3854 base=28585a1873 ROWS=12/12 BASE=13/13 MUT=9/9 REG pass ... fail 0 of 10 ...`.
 - P1b (M5): the M1124 kit v5p on `937074d386`: 24 F rows (the 12 form-keyed posted points incl. `j-2cac7223` on `q38fx`, and the
   in-flight legs above), gate tests (42), living-form pins and 5 planted form-byte mutants. CPU job `q38-cpu-cb3-m1124v5p-dev1`
   = `j-53ebc480-5216-4e21-a10e`; its pass line is `M1124_SUMMARY PASS head 937074d386 src dd0b78ba58 base 54e26bac92 points 23`.
