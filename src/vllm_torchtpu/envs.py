@@ -1382,6 +1382,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MOE_DECODE_STREAM_FOLD_COMBINE": env_str(
         "TPU_MOE_DECODE_STREAM_FOLD_COMBINE", ""
     ),
+    # Largest decode bucket TPU_MOE_DECODE_STREAM_FOLD_COMBINE folds (256 by
+    # default). Buckets above 256 tokens (384, 512) keep at most
+    # TPU_MOE_DECODE_STREAM_FOLD_LARGE_RCAP routed rows in VMEM (default 512;
+    # a 2-branch cond runs steps with more valid rows unfolded), so the kernel
+    # asks for ~47 MiB of VMEM, not the ~53 MiB that did not fit next to
+    # XLA's own VMEM buffers in the served decode program. Same values.
+    "TPU_MOE_DECODE_STREAM_FOLD_MAX_TOKENS": env_int(
+        "TPU_MOE_DECODE_STREAM_FOLD_MAX_TOKENS", 256
+    ),
+    "TPU_MOE_DECODE_STREAM_FOLD_LARGE_RCAP": env_int(
+        "TPU_MOE_DECODE_STREAM_FOLD_LARGE_RCAP", 512
+    ),
     # MSA indexer decode (transposed block_q class, folded 4-bit pages)
     # options, comma-separated: "issue" = a full page group starts its page
     # copies without a per-page live check or block-table clamp; "slots<N>" =

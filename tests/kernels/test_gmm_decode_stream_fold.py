@@ -93,6 +93,7 @@ def _unfolded(hidden, revert, w, gs, valid, order, wts, slots):
         (256, 4, 0.15, 2, 512, None, None),  # > 512 routed rows: 2 token blocks
         (256, 4, 0.15, 3, 512, 2, None),  # one hot expert: bf16 128-row tiles
         (128, 4, 0.0, 3, 256, None, None),  # no local route: zeros
+        (384, 4, 0.12, 3, 256, None, 300),  # 3 token blocks, cap < routed rows
     ],
 )
 def test_fold_matches_unfolded(num_tokens, topk, share, slots, rcap, hot, nan_row):
@@ -212,3 +213,14 @@ def test_fold_plan_token_gate(monkeypatch):
     assert plan(128) == (1536, 3, 512)
     assert plan(256) == (1536, 3, 1024)
     assert plan(384) is None and plan(512) is None
+    # Opt-in larger buckets keep a 512-row cap (2-branch cond above it);
+    # the default buckets are unchanged.
+    monkeypatch.setenv("TPU_MOE_DECODE_STREAM_FOLD_MAX_TOKENS", "512")
+    assert plan(128) == (1536, 3, 512)
+    assert plan(256) == (1536, 3, 1024)
+    assert plan(384) == (1536, 3, 512) and plan(512) == (1536, 3, 512)
+    assert plan(640) is None
+    monkeypatch.setenv("TPU_MOE_DECODE_STREAM_FOLD_LARGE_RCAP", "256")
+    assert plan(384) == (1536, 3, 256) and plan(256) == (1536, 3, 1024)
+    monkeypatch.setenv("TPU_MOE_DECODE_STREAM_FOLD_MAX_TOKENS", "384")
+    assert plan(384) == (1536, 3, 256) and plan(512) is None

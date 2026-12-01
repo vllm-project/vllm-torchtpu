@@ -1310,10 +1310,20 @@ def _fold_spec() -> int | None:
 
 
 _fold_logged: set[tuple[int, int]] = set()
-# Largest decode bucket the fold serves: the T=384 kernel (with all routed
-# rows or a 1024-row cap and 3 slots) exceeds scoped VMEM at compile time
-# (served S2, c48/c64 k=7 buckets). Larger steps run unfolded (same values).
+# Largest decode bucket the fold serves by default: the T=384 kernel with a
+# 1024-row cap and 3 slots (~53 MiB of VMEM) exceeds scoped VMEM at compile
+# time in the served decode program (S2, c48/c64 k=7 buckets). Larger steps
+# run unfolded (same values) unless TPU_MOE_DECODE_STREAM_FOLD_MAX_TOKENS
+# raises the bucket; those then keep at most _large_fold_rcap() rows in VMEM.
 _FOLD_MAX_TOKENS = 256
+
+
+def _fold_max_tokens() -> int:
+    return max(_FOLD_MAX_TOKENS, envs.TPU_MOE_DECODE_STREAM_FOLD_MAX_TOKENS)
+
+
+def _large_fold_rcap() -> int:
+    return envs.TPU_MOE_DECODE_STREAM_FOLD_LARGE_RCAP
 
 
 def _stream_fold_plan(
@@ -1336,7 +1346,7 @@ def _stream_fold_plan(
     rows = num_tokens * topk
     if (
         stream is None
-        or num_tokens > _FOLD_MAX_TOKENS
+        or num_tokens > _fold_max_tokens()
         or tc_shared
         or not (_BOUNDED_ONEHOT and _COUNTING_SORT and rows <= _SINGLE_SORT_MAX_ROWS)
         or envs.TPU_MOE_OWNER_OUTPUT_MODE.lower() == "on"
@@ -1358,6 +1368,9 @@ def _stream_fold_plan(
         lhs, w1, w2, w1_scale, w2_scale, activation, chunk, max_m
     ) is not None:
         return None
+    if num_tokens > _FOLD_MAX_TOKENS:
+        large = _large_fold_rcap()
+        max_rcap = min(max_rcap, large) if max_rcap else large
     rcap = gmm_decode_stream.fold_rcap(
         num_tokens, topk, hidden_size, w2.shape[1], w2.shape[2], chunk, slots,
         max_rcap,
