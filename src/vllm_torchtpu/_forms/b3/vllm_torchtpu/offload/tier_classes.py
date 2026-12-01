@@ -106,6 +106,27 @@ SERVED_CLASSES = {
     "ple": (1, 1),
 }
 
+# q38 DKV-E stage 2 (QWEN4_EXP_PD_DRAFT_CACHE=1): the served classes plus the
+# producer's cached MTP draft groups (draft main and draft compressed keys, last
+# PP stage only: one region on one worker). Two groups of a kind give the
+# lettered names (build_tier_plan): target main / keys "-a", draft "-b".
+SERVED_CLASSES_DRAFT_CACHE = {
+    "main-a": (12, 8),
+    "main-b": (1, 1),
+    "keys-a": (12, 8),
+    "keys-b": (1, 1),
+    "gdn-ab": (12, 8),
+    "gdn-c": (12, 8),
+    "ple": (1, 1),
+}
+
+
+def _draft_cache_on() -> bool:
+    from vllm_torchtpu.models.vllm.qwen4_exp.pd_staging import draft_cache_enabled
+
+    return draft_cache_enabled()
+
+
 # TIER-X2 (VLLM_TPU_OFFLOAD_TIER_X2): the served classes split into shards of one
 # per-worker geometry (``shard_plan``), regions and workers as above.
 SERVED_SHARDS = {
@@ -363,6 +384,11 @@ def shard_plan(plan: TierPlan) -> TierPlan:
 
 def check_served_shards(plan: TierPlan) -> None:
     """Holds a sharded plan to the reviewed served table."""
+    if _draft_cache_on():
+        raise ValueError(
+            "VLLM_TPU_OFFLOAD_TIER_X2 is not built for QWEN4_EXP_PD_DRAFT_CACHE=1 "
+            "(no reviewed shard table with the draft classes)"
+        )
     got = {c.name: (c.num_regions, c.num_workers) for c in plan.classes}
     if got != SERVED_SHARDS:
         raise ValueError(
@@ -375,10 +401,11 @@ def check_served_shards(plan: TierPlan) -> None:
 def check_served_plan(plan: TierPlan) -> None:
     """Holds the derived classes to the reviewed served table."""
     got = {c.name: (c.num_regions, c.num_workers) for c in plan.classes}
-    if got != SERVED_CLASSES:
+    want = SERVED_CLASSES_DRAFT_CACHE if _draft_cache_on() else SERVED_CLASSES
+    if got != want:
         raise ValueError(
             "VLLM_TPU_OFFLOAD_TIER_CLASSES: the model's plan gives classes "
-            f"(regions, workers) {got}, not the served prefill's {SERVED_CLASSES}. "
+            f"(regions, workers) {got}, not the served prefill's {want}. "
             "The classes are sized and validated for that "
             "geometry only."
         )

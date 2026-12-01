@@ -217,12 +217,13 @@ def fast_reserve(
     skip_tokens: int = 0,
     reduced_free: torch.Tensor,
     draft_zero_until: int = 0,
+    draft_cached_until: int = 0,
 ) -> bool:
     """``StagedConsumer.reserve(uuid, num_tokens, skip_tokens=..., reduced_free=...,
     draft_zero_until=...)`` with the same result in every table: the same pages per
     owner (the first free pages of the reduced map, in manifest order), the same
     zeroes in the local and the reduced map, the same reservations / skips / tokens
-    / draft_zero entries, and False with nothing changed when the pages do not fit.
+    / draft_zero / draft_cached entries, and False with nothing changed when the pages do not fit.
     Cost is in the pages taken, not in the map size (one ``nonzero`` in C, a
     ``tolist`` of the taken pages, two tensor-indexed writes)."""
     if uuid in staging.reservations:
@@ -250,6 +251,8 @@ def fast_reserve(
     staging.__dict__.setdefault("tokens", {})[uuid] = int(num_tokens)
     if draft_zero_until > 0:
         staging.__dict__.setdefault("draft_zero", {})[uuid] = int(draft_zero_until)
+    if draft_cached_until > 0:  # q38 DKV-E: as reserve(draft_cached_until=...)
+        staging.__dict__.setdefault("draft_cached", {})[uuid] = int(draft_cached_until)
     return True
 
 

@@ -491,6 +491,11 @@ class _Stage3LoadMeta:
     # staged decode zero-fills the MTP draft rows the producer never computed.
     # 0 when absent. The transfer itself ignores it.
     src_cached_tokens: int = 0
+    # q38 DKV-E (QWEN4_EXP_PD_DRAFT_CACHE): the producer's published draft end
+    # Dp <= src_cached_tokens; draft rows below it are the producer's cached
+    # draft KV and land. 0 when absent or with the flag off (then every draft
+    # row in [skip, src_cached_tokens) is zero-filled, as without it).
+    src_draft_tokens: int = 0
 
 
 @dataclass
