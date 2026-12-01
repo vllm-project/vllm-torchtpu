@@ -20,6 +20,8 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from vllm_torchtpu.kernels.quantized_matmul import util as quantized_matmul_util
+from vllm_torchtpu.layers.adapter import linear_common
 from vllm_torchtpu.models.qwen3_5.kernels import gated_norm_quant as gnq
 from vllm_torchtpu.models.qwen3_5.kernels.gated_norm_quant import kernel
 
@@ -117,6 +119,63 @@ def test_zero_rows_get_unit_scale():
     assert float(jnp.abs(q[3].astype(jnp.float32)).max()) == 0.0
 
 
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("reciprocal", [False, True], ids=["divide", "reciprocal"])
+@pytest.mark.parametrize("z_2d", [False, True], ids=["3d_z", "2d_z"])
+def test_kernel_quantizes_as_the_fp8_linear(monkeypatch, reciprocal, z_2d):
+    """The kernel's fp8 rows and scales are the fp8 linear's own: RMSNormGated
+    in jnp, then the linear's row quantization (linear_common's
+    _quantize_rows_jax, i.e. quantize_tensor), bit for bit, both when
+    quantize_block divides by the scale (main's default) and when a model sets
+    RECIPROCAL_SCALE."""
+    monkeypatch.setattr(quantized_matmul_util, "RECIPROCAL_SCALE", reciprocal)
+    o, z, w = _inputs(tokens=64, heads=4, dim=128, seed=5)
+    x = o.astype(jnp.float32)
+    var = jnp.mean(x * x, axis=-1, keepdims=True)
+    zz = z.astype(jnp.float32)
+    y = x * jax.lax.rsqrt(var + 1e-6) * w.astype(jnp.float32)
+    y = (y * (zz * jax.nn.sigmoid(zz))).astype(jnp.bfloat16).reshape(64, -1)
+    q_want, s_want = linear_common._quantize_rows_jax(y)
+    z_in = z.reshape(64, -1) if z_2d else z
+    q, s = gnq.gated_norm_quant(o, z_in, w, 1e-6, tile=32, interpret=True)
+    np.testing.assert_array_equal(np.asarray(s), np.asarray(s_want))
+    np.testing.assert_array_equal(
+        np.asarray(q, np.float32).reshape(64, -1), np.asarray(q_want, np.float32)
+    )
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("z_2d", [False, True], ids=["3d_z", "2d_z"])
+def test_kernel_and_reference_quantize_with_the_linears_functions(monkeypatch, z_2d):
+    """One copy of the per-token FP8 quantization: both kernels (3D and 2D z)
+    quantize each step with quantize_block, the function the fp8 linear's
+    quantize_tensor calls, and the reference calls quantize_tensor. (On the
+    host, XLA rewrites the division by the constant 448 as a multiplication
+    by its reciprocal, so a copy with its own arithmetic can still give the
+    same values there; this pins the shared functions instead.)"""
+    calls = []
+
+    def spy(name, fn):
+        def wrapped(*args, **kwargs):
+            calls.append(name)
+            return fn(*args, **kwargs)
+
+        return wrapped
+
+    monkeypatch.setattr(kernel, "quantize_block", spy("block", kernel.quantize_block))
+    monkeypatch.setattr(
+        kernel, "quantize_tensor", spy("tensor", kernel.quantize_tensor)
+    )
+    o, z, w = _inputs(tokens=64, heads=4, dim=128, seed=6)
+    z_in = z.reshape(64, -1) if z_2d else z
+    gnq.gated_norm_quant(o, z_in, w, 1e-6, tile=32, interpret=True)
+    # The kernel body is traced once; each of its steps calls quantize_block.
+    assert calls and set(calls) == {"block"}
+    calls.clear()
+    gnq.reference(o, z_in, w, 1e-6)
+    assert calls == ["tensor"]
+
+
 def _e4m3_steps(got, want):
     """|got - want| in units of the float8_e4m3fn spacing at that magnitude
     (2**(e - 3) for normal values in [2**e, 2**(e + 1)), 2**-9 below 2**-6)."""
@@ -138,15 +197,21 @@ def _e4m3_steps(got, want):
 @pytest.mark.parametrize("heads", [8, 64])
 @pytest.mark.parametrize("tokens", [96, 8192])
 @pytest.mark.parametrize("z_2d", [False, True], ids=["3d_z", "2d_z"])
-def test_compiled_kernel_matches_the_two_step_path_on_tpu(heads, tokens, z_2d):
+@pytest.mark.parametrize("reciprocal", [False, True], ids=["divide", "reciprocal"])
+def test_compiled_kernel_matches_the_two_step_path_on_tpu(
+    monkeypatch, heads, tokens, z_2d, reciprocal
+):
     """The Mosaic-compiled kernel at its default tiles: the 3D-z kernel, the
     2D-z kernel with its strided scratch, the 512-row VMEM blocks and the 16 MiB
     budget (the 2D-z kernel serves the 8192-row TP8 step; the other 2D-z cases
-    take the 3D kernel on the reshaped gate). The TPU may round one scale a
-    bf16 step away from the reference (an f32 reduction order), and the fp8
-    values then move by at most one float8_e4m3fn step."""
+    take the 3D kernel on the reshaped gate), quantizing by division (main's
+    default) and with RECIPROCAL_SCALE (as the validation entries' legs run).
+    The TPU may round one scale a bf16 step away from the reference (an f32
+    reduction order), and the fp8 values then move by at most one
+    float8_e4m3fn step."""
     if jax.default_backend() != "tpu":
         pytest.skip("requires TPU")
+    monkeypatch.setattr(quantized_matmul_util, "RECIPROCAL_SCALE", reciprocal)
     o, z, w = _inputs(tokens=tokens, heads=heads, dim=128, seed=tokens + heads)
     if z_2d:
         z = z.reshape(tokens, -1)

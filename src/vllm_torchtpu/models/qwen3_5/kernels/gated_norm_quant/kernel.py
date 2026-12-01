@@ -14,9 +14,11 @@
 """Gated RMS norm and per-token fp8 quantization in one pass.
 
 Per head ``h`` of a token: ``y = x_h * rsqrt(mean(x_h^2) + eps) * w * silu(z_h)``,
-rounded to bf16 as ``RMSNormGated`` returns it; then ``scale = max|y| / 448``
-over the token (1 for an all-zero row) and ``q = clip(y / scale)`` in
-float8_e4m3fn -- the rows and scales the fp8 linear would compute for itself.
+rounded to bf16 as ``RMSNormGated`` returns it; then each token is quantized to
+float8_e4m3fn by ``quantize_block``, the function the fp8 linear's
+``quantize_tensor`` calls: ``scale = max|y| / 448`` (1 for an all-zero row) and
+``q = clip(y / scale)``, or ``y * (1 / scale)`` when ``RECIPROCAL_SCALE`` is
+set. So the rows and scales are the fp8 linear's own in either setting.
 """
 
 import functools
@@ -26,8 +28,9 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.kernels.quantized_matmul.util import quantize_block, quantize_tensor
+
 FP8 = jnp.float8_e4m3fn
-FP8_MAX = float(jnp.finfo(FP8).max)
 VREG_F32_LANES = 8 * 128  # 1024 fp32 lanes per TPU VREG (4 KiB)
 TARGET_VREG_BUDGET = 64  # Hardware VREG count per TPU core (256 KiB)
 # VMEM the double-buffered blocks of one grid step may take. The kernel runs
@@ -53,11 +56,8 @@ def _kernel(o_ref, z_ref, w_ref, q_ref, s_ref, *, step_m: int, eps: float):
         y = o * jax.lax.rsqrt(var + eps) * w
         y = y * (z * jax.nn.sigmoid(z))
         y = y.astype(jnp.bfloat16).astype(jnp.float32)
-        amax = jnp.max(jnp.abs(y), axis=(1, 2), keepdims=True)
-        scale = amax * jnp.float32(1.0 / FP8_MAX)
-        scale = jnp.where(scale == 0.0, 1.0, scale)
-        scale_inv = jnp.float32(1.0) / scale
-        q_ref[sl, :, :] = jnp.clip(y * scale_inv, -FP8_MAX, FP8_MAX).astype(FP8)
+        q, scale = quantize_block(y, axis=(1, 2), target_dtype=FP8)
+        q_ref[sl, :, :] = q
         s_ref[sl, :] = scale.reshape(step, 1)
 
 
@@ -83,11 +83,8 @@ def _kernel_2dz(
             .astype(jnp.bfloat16)
             .astype(jnp.float32)
         )
-        amax = jnp.max(jnp.abs(y), axis=1, keepdims=True)
-        scale = amax * jnp.float32(1.0 / FP8_MAX)
-        scale = jnp.where(scale == 0.0, 1.0, scale)
-        scale_inv = jnp.float32(1.0) / scale
-        q_ref[sl, :] = jnp.clip(y * scale_inv, -FP8_MAX, FP8_MAX).astype(FP8)
+        q, scale = quantize_block(y, axis=1, target_dtype=FP8)
+        q_ref[sl, :] = q
         s_ref[sl, :] = scale
 
 
@@ -202,16 +199,12 @@ def gated_norm_quant(
 def reference(
     o: jax.Array, z: jax.Array, w: jax.Array, eps: float
 ) -> tuple[jax.Array, jax.Array]:
-    """RMSNormGated followed by the fp8 linear's per-token quantization."""
+    """RMSNormGated followed by the fp8 linear's per-token quantization
+    (``quantize_tensor``)."""
     x = o.astype(jnp.float32)
     zz = z.reshape(o.shape).astype(jnp.float32)
     var = jnp.mean(x * x, axis=-1, keepdims=True)
     y = x * jax.lax.rsqrt(var + eps) * w.astype(jnp.float32)[None, None, :]
     y = (y * (zz * jax.nn.sigmoid(zz))).astype(jnp.bfloat16)
-    flat = y.reshape(y.shape[0], -1)
-    amax = jnp.max(jnp.abs(flat), axis=-1, keepdims=True).astype(jnp.float32)
-    scale = amax * jnp.float32(1.0 / FP8_MAX)
-    scale = jnp.where(scale == 0.0, 1.0, scale)
-    scale_inv = jnp.float32(1.0) / scale
-    q = jnp.clip(flat.astype(jnp.float32) * scale_inv, -FP8_MAX, FP8_MAX).astype(FP8)
+    q, scale = quantize_tensor(y.reshape(y.shape[0], -1), FP8)
     return q.reshape(z.shape), scale
