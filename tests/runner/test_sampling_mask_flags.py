@@ -34,6 +34,7 @@ def _params_runner(top_k, top_p):
             top_k_cpu_tensor=torch.tensor(top_k, dtype=torch.int32),
             top_p_cpu_tensor=torch.tensor(top_p, dtype=torch.float32),
         ),
+        _padded_sampling_params={},
     )
     runner.build = MethodType(TPUModelRunner._build_padded_sampling_params, runner)
     return runner
@@ -410,6 +411,7 @@ def _capture_warmup_requests(monkeypatch):
         speculative_config=SimpleNamespace(num_speculative_tokens=1),
         kv_cache_config=SimpleNamespace(num_blocks=64, kv_cache_groups=[None]),
         max_model_len=64,
+        vllm_config=SimpleNamespace(num_lookahead_tokens=0),
         max_num_tokens=64,
         max_num_reqs=4,
         execute_model=execute_model,
@@ -523,6 +525,8 @@ def _sample_tokens_runner(spec_decode_metadata_list, params_by_start, calls):
         is_pooling_model=False,
         spec_decode_manager=SimpleNamespace(propose_draft_token_ids=lambda **kw: None),
         _get_sampling_generator=lambda: None,
+        # No request has min_tokens (epic's #3397 state).
+        _min_tokens_batch_state=lambda: {},
         _build_padded_sampling_params=lambda start, end, logits: params_by_start[start],
         sample_from_logits_func=_record(calls),
         rejection_sampler=_RejectionSampler(rejection_sampler),
@@ -574,7 +578,7 @@ def test_sample_tokens_passes_each_chunk_its_own_flags(
         [md if spec_step else None, None], params_by_start, calls
     )
 
-    TPUModelRunner.sample_tokens(runner, None)
+    TPUModelRunner._sample_tokens(runner, None)
 
     seen = [(kind, (k["use_top_k"], k["use_top_p"])) for kind, k in calls]
     if spec_step:
