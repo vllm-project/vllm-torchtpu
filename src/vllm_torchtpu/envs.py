@@ -481,7 +481,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # lane-padded tiles cost a broadcast init, a relayout copy and padded
     # copies through the LSE merge. Bit-identical outputs.
     "TPU_MLA_SPARSE_SPLIT_Q": env_bool("TPU_MLA_SPARSE_SPLIT_Q", default=False),
-    # Run PCP through `runner/pcp/manager.py` (PCP x DCP KV gather).
+    # Temporary rollout switch to run PCP through `runner/pcp/manager.py`.
+    # Removed once `PcpManager` replaces the legacy PCP path (#3733).
     "USE_TPU_PCP_MANAGER": env_bool("USE_TPU_PCP_MANAGER", default=False),
     # PCP manager: max context tokens one forward's prefills may gather.
     "TPU_PCP_KV_WORKSPACE_TOKENS": env_int("TPU_PCP_KV_WORKSPACE_TOKENS", 1048576),
@@ -518,9 +519,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # block boundary. Set it to the same value on every rank and PP stage: the
     # scheduler requires identical MambaSpecs.
     "TPU_GDN_PREFILL_CHECKPOINT": env_bool("TPU_GDN_PREFILL_CHECKPOINT", default=True),
-    # Register the DeepSeek-V4 tokenizer that honors continue_final_message.
-    # Off by default so tokenizer behavior matches stock vLLM; the DSv4
-    # eval config turns it on, since a prefilled assistant turn needs it.
+    # Register the DeepSeek-V4 / V4.1 tokenizers that honor continue_final_message.
+    # Off by default so tokenizer behavior matches stock vLLM; set it to 1 for
+    # evals that use prefilled assistant turns (e.g. the DSv4 benchmark configs).
     "TPU_DSV4_HONOR_CONTINUE_FINAL_MESSAGE": env_bool(
         "TPU_DSV4_HONOR_CONTINUE_FINAL_MESSAGE", default=False
     ),
@@ -628,13 +629,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Debug escape hatch; 0 opts out. On the compact-mamba layout
     # (TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL=0) with prefix caching off, the
-    # scheduler stops charging GDN layers one block per group per request from
-    # the attention pool: the runner keeps GDN state in its own slot arrays and
-    # never reads those blocks. Applies only where that holds (GDN layers, no
-    # speculative decoding, no KV connector); everything else keeps vLLM's
-    # stock accounting either way. Read by the model runner;
-    # TpuPlatform.additional_env_vars carries it to Ray workers. See
-    # core/runner_slot_mamba.py.
+    # scheduler stops charging GDN and KDA layers one block per group per
+    # request from the attention pool: the runner keeps their state in its own
+    # slot arrays and never reads those blocks. Applies only where that holds
+    # (GDN and KDA layers, no speculative decoding, no KV connector);
+    # everything else keeps vLLM's stock accounting either way. Read by the
+    # model runner; TpuPlatform.additional_env_vars carries it to Ray workers.
+    # See core/runner_slot_mamba.py.
     "TPU_SKIP_MAMBA_SCHEDULER_BLOCKS": env_bool(
         "TPU_SKIP_MAMBA_SCHEDULER_BLOCKS", default=True
     ),
@@ -750,7 +751,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # fused MoE decode kernel: routed experts, shared expert and all-reduce in
     # one Pallas call (layers/adapter/fused_moe_decode.py). Armed once after
     # load. Steps above FUSED_MOE_DECODE_KERNEL_MAX_TOKENS tokens run the GMM
-    # MoE path; arming refuses a cap whose buffers do not fit in VMEM.
+    # MoE path; arming refuses a cap whose buffers do not fit in VMEM, and
+    # stands down on layers a fused EP MoE kernel serves or that take vLLM's
+    # collectives (TPU_MOE_COLLECTION_CHUNK_SIZE > 0 or TPU_MOE_FP8_ALL_GATHER).
     "FUSED_MOE_DECODE_KERNEL": env_bool("FUSED_MOE_DECODE_KERNEL"),
     "FUSED_MOE_DECODE_KERNEL_MAX_TOKENS": env_int(
         "FUSED_MOE_DECODE_KERNEL_MAX_TOKENS", 256
@@ -1149,7 +1152,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Load remote KV before the first forward, not in a no-forward step.
     "TPU_RAIDEN_INLINE_LOAD": env_bool("TPU_RAIDEN_INLINE_LOAD", default=False),
-    # Comma-separated dot-bounded module prefix names to quantize to FP8 on load.
+    # Comma-separated dot-bounded module prefix names for checkpoint-unquantized
+    # layers to quantize on load: LinearBase and embeddings/LM head (on
+    # unquantized, compressed-tensors, and modelopt_mixed) use fixed per-channel
+    # float8_e4m3fn (REQUANTIZE_* does not apply); RoutedExperts use
+    # MOE_REQUANTIZE_*. Do not overlap with additional_config["tpu_online_fp8"].
+    # See docs/user_guide/quantization.md.
     # Examples: QUANTIZE_ON_LOAD_PREFIXES="self_attn,shared_experts,layers.0.mlp"
     "QUANTIZE_ON_LOAD_PREFIXES": lambda: [
         p.strip()

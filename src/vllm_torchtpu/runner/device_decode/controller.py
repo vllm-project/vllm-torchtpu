@@ -765,7 +765,6 @@ class DeviceDecodeController:
         with r._stage_timing.host_stage("output_assembly"):
             model_runner_output = ModelRunnerOutput(
                 req_ids=req_ids,
-                req_id_to_index=dict(input_batch.req_id_to_index),
                 sampled_token_ids=[],
                 logprobs=logprobs,
                 prompt_logprobs_dict={},
