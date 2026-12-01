@@ -31,6 +31,7 @@ Checked:
 """
 
 import os
+import signal
 from types import SimpleNamespace
 from unittest import mock
 
@@ -43,6 +44,7 @@ from vllm_torchtpu.distributed import dcp_comm
 from vllm_torchtpu.layers.adapter import cp_mla_attention as cpm
 
 _CPU8_WORKER_ENV = "_DCP_LSE_SMALL_AG_CPU8_WORKER"
+_CPU8_TIMEOUT_S = 540
 _N = 8
 _H = 64
 _FLAGS = {
@@ -243,23 +245,33 @@ def test_prebuild_and_gate_check_the_same_flags():
 
 @pytest.mark.parametrize("tokens", [48, 64])
 def test_wrapper_returns_the_gathered_blocks_rank_major(tokens):
-    """`lse_small_ag` flattens this rank's lse, calls the op and reshapes its
-    rank-major output to [world, T, H]: with distinct, non-zero blocks per
-    rank, a wrong flatten or reshape order cannot pass."""
-    lses_all = _lse_blocks(_N, tokens, seed=5)
-    lses_all[:, 0, :] = np.arange(1, _N + 1, dtype=np.float32)[:, None]
+    """`lse_small_ag` casts this rank's lse to f32, flattens it, calls the op
+    with the rank and lane operands, and reshapes its rank-major output to
+    [world, T, H]: with distinct, non-zero blocks per rank, a bf16 input and
+    distinct operand objects, a dropped cast, swapped operands or a wrong
+    flatten / reshape order cannot pass."""
     rank = 5
+    lse_in = torch.as_tensor(_lse_blocks(1, tokens, seed=5)[0]).to(torch.bfloat16)
+    lses_all = _lse_blocks(_N, tokens, seed=6)
+    lses_all[:, 0, :] = np.arange(1, _N + 1, dtype=np.float32)[:, None]
+    lses_all[rank] = lse_in.float().numpy()
+    rank_operand = torch.full((1,), rank, dtype=torch.int32)
+    lane_operand = torch.full((1,), 1, dtype=torch.int32)
 
     def op(flat, rank_op, lane_op):  # an all-gather whose peers are known
-        assert torch.equal(flat, torch.as_tensor(lses_all[rank]).reshape(-1))
+        assert flat.dtype == torch.float32
+        assert torch.equal(flat, lse_in.float().reshape(-1))
+        assert rank_op is rank_operand and lane_op is lane_operand
         return torch.as_tensor(lses_all.reshape(-1))
 
     with (
         mock.patch.dict(cpm._LSE_SMALL_AG_OPS, {_N: op}),
-        mock.patch.object(cpm, "_DCP_RANK", torch.zeros(1, dtype=torch.int32)),
-        mock.patch.object(dcp_mod, "dcp_lane_operand", lambda device=None: None),
+        mock.patch.object(cpm, "_DCP_RANK", rank_operand),
+        mock.patch.object(
+            dcp_mod, "dcp_lane_operand", lambda device=None: lane_operand
+        ),
     ):
-        got = cpm.lse_small_ag(torch.as_tensor(lses_all[rank]), _N)
+        got = cpm.lse_small_ag(lse_in, _N)
     assert tuple(got.shape) == (_N, tokens, _H)
     assert torch.equal(
         got.view(torch.int32), torch.as_tensor(lses_all).view(torch.int32)
@@ -296,7 +308,9 @@ def _cpu8_worker_run(request: pytest.FixtureRequest) -> bool:
         XLA_FLAGS=f"{flags} --xla_force_host_platform_device_count={_N}".strip(),
     )
     env[_CPU8_WORKER_ENV] = "1"
-    proc = subprocess.run(
+    # Below the CPU lane's 600 s per-test timeout, so this one fires first; the
+    # child runs in its own process group, which is killed on any exit.
+    proc = subprocess.Popen(
         [
             sys.executable,
             "-m",
@@ -310,14 +324,24 @@ def _cpu8_worker_run(request: pytest.FixtureRequest) -> bool:
             *targets,
         ],
         env=env,
-        capture_output=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
         text=True,
-        timeout=900,
+        errors="replace",
+        start_new_session=True,
     )
+    try:
+        output, _ = proc.communicate(timeout=_CPU8_TIMEOUT_S)
+    except subprocess.TimeoutExpired as exc:
+        output = f"timed out after {_CPU8_TIMEOUT_S} s\n{exc.output or ''}"
+    finally:
+        if proc.poll() is None:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait(timeout=60)
     if proc.returncode != 0:
         pytest.fail(
             f"8-CPU-device subprocess failed (exit {proc.returncode}):\n"
-            f"{proc.stdout[-4000:]}\n{proc.stderr[-4000:]}"
+            f"{output[-8000:]}"
         )
     return False
 
