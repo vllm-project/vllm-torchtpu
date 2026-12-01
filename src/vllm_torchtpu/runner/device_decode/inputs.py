@@ -30,6 +30,9 @@ from typing import Any
 
 import torch
 
+# The prepare program calls the stock walk's own `_staged_walk_products`
+# and the stock token bucket lookup `_first_ge` (as pcp_sequence_layout
+# does), so a device step stages what the stock path would.
 from vllm_torchtpu.layers.core.attention_metadata import (
     AttentionMetadata,
     AttentionMetadataBuilderContext,
