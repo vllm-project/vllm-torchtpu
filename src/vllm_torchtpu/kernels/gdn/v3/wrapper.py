@@ -1310,15 +1310,32 @@ def fused_conv1d_gdn(
                     precomputed_metadata=batched_metadata,
                 )
             if not batched_only:
-                oa, os = call_kernel(
-                    os,
-                    oa,
-                    config.GDNMode.PER_SEQ,
-                    q3,
-                    b3,
-                    a3,
-                    precomputed_metadata=per_seq_metadata,
-                )
+                if prefill_only or padded_batch_size < 128:
+                    oa, os = call_kernel(
+                        os,
+                        oa,
+                        config.GDNMode.PER_SEQ,
+                        q3,
+                        b3,
+                        a3,
+                        precomputed_metadata=per_seq_metadata,
+                    )
+                else:
+                    oa, os = jax.lax.cond(
+                        distribution[0] == distribution[-1],
+                        lambda a_in_, s_in_: (a_in_, s_in_),
+                        lambda a_in_, s_in_: call_kernel(
+                            s_in_,
+                            a_in_,
+                            config.GDNMode.PER_SEQ,
+                            q3,
+                            b3,
+                            a3,
+                            precomputed_metadata=per_seq_metadata,
+                        ),
+                        oa,
+                        os,
+                    )
             return oa, os
 
         if can_2d_per_seq and can_2d_batched:
@@ -1361,9 +1378,20 @@ def fused_conv1d_gdn(
                 out_states, None, config.GDNMode.BATCHED, q3, b3, a3
             )
         if not batched_only:
-            out_act, out_states = call_kernel(
-                out_states, out_act, config.GDNMode.PER_SEQ, q3, b3, a3
-            )
+            if prefill_only or padded_batch_size < 128:
+                out_act, out_states = call_kernel(
+                    out_states, out_act, config.GDNMode.PER_SEQ, q3, b3, a3
+                )
+            else:
+                out_act, out_states = jax.lax.cond(
+                    distribution[0] == distribution[-1],
+                    lambda a_in_, s_in_: (a_in_, s_in_),
+                    lambda a_in_, s_in_: call_kernel(
+                        s_in_, a_in_, config.GDNMode.PER_SEQ, q3, b3, a3
+                    ),
+                    out_act,
+                    out_states,
+                )
 
     out_act = out_act.reshape(padded_batch_size, -1)[:batch_size]
     # TODO(kyuyeunk): Ensure no reshape is needed and convert to assertion.
