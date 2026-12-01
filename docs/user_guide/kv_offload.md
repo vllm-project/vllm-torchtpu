@@ -1,0 +1,44 @@
+# KV Cache Offloading: Store Policy
+
+`TPURaidenOffloadingConnector` keeps KV blocks in a host DRAM pool so that a later request with the same prefix loads them instead of recomputing them. `store_policy` in `kv_connector_extra_config` decides when a block is written to the host. The other connector keys are listed in [KV Cache Offloading Configuration](../reference/kv_offload_config.md).
+
+## `store_policy`
+
+| Value | Behavior |
+| :--- | :--- |
+| `"write_through"` (default) | Every computed chunk is stored as soon as it is computed. The host pool mostly mirrors HBM. |
+| `"write_back"` or `{"mode": "write_back", ...}` | A running request stores nothing. A finished request is held, and its chunks are stored only when their blocks come near the head of the scheduler's free queue, that is, just before HBM reuses them. |
+
+Holding a request defers only the connector's finish of it, never its blocks: the blocks go back to the free queue as usual and stay usable for prefix hits. If a held block is handed out again before it is stored, its holder no longer stores it: request granularity finishes the held request without a store, and block granularity stops holding that block. This covers a reallocated block, and also a block that a new request takes as a cached prefix hit, whose contents are still intact (see Limits).
+
+```bash
+vllm serve ... --kv-transfer-config '{
+  "kv_connector": "TPURaidenOffloadingConnector",
+  "kv_connector_module_path": "vllm_torchtpu.offload.raiden_connector",
+  "kv_role": "kv_both",
+  "kv_connector_extra_config": {
+    "cpu_bytes_to_use": 200000000000,
+    "store_policy": {"mode": "write_back", "window_blocks": 2048}
+  }
+}'
+```
+
+### Write-back options
+
+| Option | Type | Default | Meaning |
+| :--- | :--- | :--- | :--- |
+| `window_blocks` | int | `1024` | How many blocks from the head of the free queue count as "near eviction". |
+| `max_requests_per_step` | int | `8` | Request granularity: at most this many held requests are stored per step. |
+| `granularity` | str | `"request"` | `"request"` stores a held request's whole chain at once. `"block"` stores only the held chunks whose blocks are in the window and keeps the request for the rest, so the host acts as a victim cache of HBM. |
+| `hold_all_chunks` | bool | `false` | Block granularity only: hold every keyed chunk of the request, not only those past `next_stored_chunk_idx` (vLLM moves that index past the chunks a request hit in HBM when it loaded anything from the host). |
+| `late_store` | bool | `false` | Block granularity only: a held chunk whose block is reallocated before the window reaches it is stored in that same step, before the step's forward or a load overwrites the block. |
+
+The values must have the listed types (`"false"` is rejected, not read as false); the server raises at startup otherwise.
+
+Every 30 seconds the scheduler logs a `KV write-back` line with the steps, the blocks allocated per step, and the requests stored, dropped and held. Blocks allocated per step counts the whole block table of each new request, cached prefix blocks included, so it is an upper bound on the eviction rate: `window_blocks` should cover a few steps of the eviction rate.
+
+### Limits
+
+- Write-back raises at startup when an offloaded KV cache group is sliding-window or Mamba.
+- A prefix hit on a held block counts as reuse: request granularity finishes the holder without a store, and block granularity stops holding that block, although the block still holds its contents. Telling a prefix hit from a reallocation by the block hash is a follow-up in RFC [#4169](https://github.com/vllm-project/vllm-torchtpu/issues/4169).
+- `late_store` needs the `BlockPool.get_new_blocks` patch in `patch_registry` (engine-core stages), which reports the blocks the pool hands out.

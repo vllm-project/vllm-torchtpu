@@ -1,6 +1,6 @@
 # KV Cache Offloading Configuration
 
-`TPURaidenOffloadingConnector` reads its settings from `kv_connector_extra_config`, alone or as a child of `TPUMultiConnector`. This page lists the keys that change how blocks move between HBM and the host DRAM pool. For the metrics of the offload tiers, see [KV Cache Offloading Metrics](kv_offload_metrics.md).
+`TPURaidenOffloadingConnector` reads its settings from `kv_connector_extra_config`, alone or as a child of `TPUMultiConnector`. This page lists the keys that change how blocks move between HBM and the host DRAM pool. For the metrics of the offload tiers, see [KV Cache Offloading Metrics](kv_offload_metrics.md). For when blocks are written to the host (`store_policy`), see [KV Cache Offloading: Store Policy](../user_guide/kv_offload.md).
 
 ## `staging_blocks`
 
