@@ -408,7 +408,13 @@ def _resolve_parallel(
 def _make_to_hf_key(model: torch.nn.Module) -> Callable[[str], str]:
     """Invert vLLM's ``hf_to_vllm_mapper`` prefixes (with VLM fallback)."""
     mapper = getattr(model, "hf_to_vllm_mapper", None)
-    for attr in ("orig_to_new_substr", "orig_to_new_suffix"):
+    for attr in (
+        "orig_to_new_substr",
+        "orig_to_new_suffix",
+        "orig_to_new_regex",
+        "orig_to_new_renaming",
+        "orig_to_new_stacked",
+    ):
         if getattr(mapper, attr, None):
             raise NotImplementedError(
                 f"hf_to_vllm_mapper.{attr} is not supported; "
@@ -530,6 +536,12 @@ def _qkv_or_merged_col_rule(
     cls_name = type(mod).__name__
     if cls_name in _QKV_CLASSES:
         hs = int(mod_any.head_size)
+        v_hs_raw = getattr(mod_any, "v_head_size", None)
+        if v_hs_raw is not None and int(v_hs_raw) != hs:
+            raise NotImplementedError(
+                f"{name!r}: QKVParallelLinear with v_head_size={int(v_hs_raw)} != "
+                f"head_size={hs} is not supported."
+            )
         q_w = int(mod_any.total_num_heads) * hs
         kv_w = int(mod_any.total_num_kv_heads) * hs
         kv_rep = int(
@@ -557,9 +569,18 @@ def _qkv_or_merged_col_rule(
     )
     pfx = f"{parent_pfx}." if parent_pfx else ""
     src_keys = [to_hf(f"{pfx}{s}.{leaf}") for s in src_names]
-    return _fused_col_rules(
+    rules = _fused_col_rules(
         name, src_keys, seg_sizes, reps, mod_tp, tail, flipped=flipped
     )
+    actual_local_out = int(param.shape[1] if flipped else param.shape[0])
+    expected_global_out = sum(s * r for s, r in zip(seg_sizes, reps, strict=True))
+    if actual_local_out * mod_tp != expected_global_out:
+        raise ValueError(
+            f"{name!r}: parameter output width {actual_local_out} * tp={mod_tp} "
+            f"!= sum(seg_sizes * reps)={expected_global_out} "
+            f"(seg_sizes={seg_sizes}, reps={reps})."
+        )
+    return rules
 
 
 def _gdn_rule(
@@ -956,6 +977,21 @@ def generate_manifest_dict(
                 raise ValueError(
                     f"{name!r}: MoE stripes ({layer_ep}, {layer_moe_tp}) != "
                     f"({resolved_ep}, {resolved_moe_tp}) from earlier layer."
+                )
+            if ep_size is not None and int(ep_size) != layer_ep:
+                raise ValueError(
+                    f"{name!r}: explicit ep_size={int(ep_size)} does not match "
+                    f"layer ep_size={layer_ep}."
+                )
+            if (
+                dp_size is not None
+                and layer_ep > 1
+                and layer_ep * layer_moe_tp != tp * int(dp_size)
+            ):
+                raise ValueError(
+                    f"{name!r}: explicit dp_size={int(dp_size)} "
+                    f"(tp * dp = {tp * int(dp_size)}) does not match layer "
+                    f"ep_size * moe_tp_size = {layer_ep * layer_moe_tp}."
                 )
             has_moe, resolved_ep, resolved_moe_tp = True, layer_ep, layer_moe_tp
             rules.extend(exp_rules)

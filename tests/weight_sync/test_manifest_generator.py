@@ -665,12 +665,41 @@ def test_fail_closed_model_and_runtime_guards(monkeypatch: pytest.MonkeyPatch) -
     with pytest.raises(NotImplementedError, match="packed_modules_mapping"):
         generate_manifest(m_gdn_pack)
 
-    # hf_to_vllm_mapper substr/suffix fail closed
-    for mapper_attr in ("orig_to_new_substr", "orig_to_new_suffix"):
+    # hf_to_vllm_mapper non-prefix fields fail closed
+    for mapper_attr in (
+        "orig_to_new_substr",
+        "orig_to_new_suffix",
+        "orig_to_new_regex",
+        "orig_to_new_renaming",
+        "orig_to_new_stacked",
+    ):
         m_map = Qwen2ForCausalLM()
         m_map.hf_to_vllm_mapper = SimpleNamespace(**{mapper_attr: {"a": "b"}})
         with pytest.raises(NotImplementedError, match=mapper_attr):
             generate_manifest(m_map)
+
+    # QKVParallelLinear v_head_size != head_size and output-width mismatch fail fast
+    m_vhs = Qwen2ForCausalLM()
+    m_vhs.model.layers[0].self_attn.qkv_proj.v_head_size = (
+        m_vhs.model.layers[0].self_attn.qkv_proj.head_size * 2
+    )
+    with pytest.raises(NotImplementedError, match="v_head_size"):
+        generate_manifest(m_vhs)
+
+    m_bad_qkv = Qwen2ForCausalLM()
+    qkv = m_bad_qkv.model.layers[0].self_attn.qkv_proj
+    qkv.weight = torch.nn.Parameter(
+        torch.zeros(qkv.weight.shape[0], qkv.weight.shape[1] + 8, dtype=torch.bfloat16)
+    )
+    with pytest.raises(ValueError, match="parameter output width"):
+        generate_manifest(m_bad_qkv)
+
+    # Explicit ep_size / dp_size disagreeing with live MoE layer fail fast
+    m_moe_cfg = Qwen3_5MoeForCausalLM(tp_size=2, ep_size=2, moe_tp_size=1)
+    with pytest.raises(ValueError, match="explicit ep_size=64"):
+        generate_manifest(m_moe_cfg, tp_size=2, ep_size=64)
+    with pytest.raises(ValueError, match="explicit dp_size=7"):
+        generate_manifest(m_moe_cfg, tp_size=2, dp_size=7)
 
     # Runtime guards: _tpu_dp_vocab, placement, fused shared, env var
     m_vocab = Qwen2ForCausalLM()

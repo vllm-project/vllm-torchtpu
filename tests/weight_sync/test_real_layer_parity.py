@@ -18,6 +18,7 @@ from __future__ import annotations
 import pytest
 import torch
 from torch import nn
+from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.model_executor.layers.fused_moe import RoutedExperts
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
@@ -130,18 +131,19 @@ def test_real_moe_pwal_parity_and_reentry_idempotency(
     layer.w2_weight = nn.Parameter(down.clone(), requires_grad=False)
     layer.moe_config = moe_config
 
-    method = unq_mod.VllmUnquantizedFusedMoEMethod(layer.moe_config)
-    layer.quant_method = method
-    method.process_weights_after_loading(layer)
-    assert getattr(layer, WEIGHT_FLIPPED_ATTR, False)
-    assert getattr(layer.w13_weight, WEIGHT_FLIPPED_ATTR, False)
-    assert getattr(layer.w2_weight, WEIGHT_FLIPPED_ATTR, False)
-    w13_first, w2_first = layer.w13_weight, layer.w2_weight
+    with set_current_vllm_config(VllmConfig()):
+        method = unq_mod.VllmUnquantizedFusedMoEMethod(layer.moe_config)
+        layer.quant_method = method
+        method.process_weights_after_loading(layer)
+        assert getattr(layer, WEIGHT_FLIPPED_ATTR, False)
+        assert getattr(layer.w13_weight, WEIGHT_FLIPPED_ATTR, False)
+        assert getattr(layer.w2_weight, WEIGHT_FLIPPED_ATTR, False)
+        w13_first, w2_first = layer.w13_weight, layer.w2_weight
 
-    # Second PWAL call must be a no-op (same Parameter objects, no double-transpose).
-    method.process_weights_after_loading(layer)
-    assert layer.w13_weight is w13_first
-    assert layer.w2_weight is w2_first
+        # Second PWAL call must be a no-op (same Parameters, no double-transpose).
+        method.process_weights_after_loading(layer)
+        assert layer.w13_weight is w13_first
+        assert layer.w2_weight is w2_first
 
     model = nn.Module()
     model.experts = layer
