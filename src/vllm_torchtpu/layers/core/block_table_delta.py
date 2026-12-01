@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import itertools
 from collections import OrderedDict
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -208,8 +209,15 @@ class BlockTableDeltaStager:
         entries: list[tuple[int, Any, int]],
         builders: list[Any],
         num_reqs_padded: int,
+        upload: Callable[[torch.Tensor], torch.Tensor],
     ) -> torch.Tensor | None:
-        """The up-to-date device copy for `key`, or None for a full upload."""
+        """The up-to-date device copy for `key`, or None for a full upload.
+
+        `upload` moves the host delta to the device without waiting for the
+        copy (the walk's `stage_h2d_upload`): a blocking copy holds the step's
+        host thread for the transfer's round trip on every walk that changes a
+        block table.
+        """
         layout = self._layouts.get(key)
         if layout is None:
             return None
@@ -287,7 +295,7 @@ class BlockTableDeltaStager:
             update[1, :count] = vals
             update[0, count:] = idx[0]
             update[1, count:] = vals[0]
-            update_dev = torch.from_numpy(update).to(layout.dev.device)
+            update_dev = upload(torch.from_numpy(update))
             layout.dev = apply_block_table_delta(layout.dev, update_dev)
             self.num_delta += 1
         else:

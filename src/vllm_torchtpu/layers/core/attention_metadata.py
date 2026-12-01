@@ -656,7 +656,12 @@ def stage_block_table_uploads(
     staged_dev = None
     if stager is not None and delta_key is not None:
         staged_dev = stager.try_stage(
-            delta_key, ctx, entries, entry_builders, num_reqs_padded
+            delta_key,
+            ctx,
+            entries,
+            entry_builders,
+            num_reqs_padded,
+            functools.partial(stage_h2d_upload, runner),
         )
     verify = staged_dev is not None and envs.TPU_VERIFY_INCREMENTAL_BLOCK_TABLE
 
