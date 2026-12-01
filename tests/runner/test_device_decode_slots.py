@@ -57,6 +57,7 @@ def make_runner(
     kernel_block_sizes=None,
     compact_mamba=False,
     model_seed=0,
+    logits_dtype=torch.bfloat16,
 ):
     """A TPUModelRunner stand-in over a real InputBatch whose `_update_states`
     is the real TPU + vLLM one."""
@@ -71,6 +72,7 @@ def make_runner(
     )
     runner.vocab_size = VOCAB
     runner.model_config = SimpleNamespace(seed=model_seed)
+    runner._hidden_states_dtype = logits_dtype
     runner.input_batch = InputBatch(
         max_num_reqs=max_num_reqs,
         max_model_len=512,
@@ -365,12 +367,14 @@ def test_new_slots_copy_the_input_batch_rows(monkeypatch):
     # A prefix-cache hit: the request starts with 16 computed tokens.
     sync(slots, runner, sched.step(new=params, num_computed=16))
     batch = runner.input_batch
+    # Temperatures as the stock sampler applies them to the runner's bfloat16
+    # logits; top_p as InputBatch holds it.
+    temperatures = {"greedy": 0.0, "topk": 0.69921875, "vocab": 1.296875}
     for req_id in params:
         row, slot = batch.req_id_to_index[req_id], slots.slot_of(req_id)
-        for name in ("temperature", "top_p"):
-            got = getattr(slots, name)[slot].item()
-            want = getattr(batch, f"{name}_cpu")[row]
-            assert float_bits(got) == float_bits(want), name
+        got = (slots.temperature[slot].item(), slots.top_p[slot].item())
+        want = (temperatures[req_id], batch.top_p_cpu[row])
+        assert [float_bits(v) for v in got] == [float_bits(v) for v in want]
         assert slots.num_computed[slot] == 16
         num_blocks = batch.block_table[0].num_blocks_per_row[row]
         expected = torch.zeros(8, dtype=torch.int32)
@@ -381,6 +385,44 @@ def test_new_slots_copy_the_input_batch_rows(monkeypatch):
     top_k = {r: int(slots.top_k[slots.slot_of(r)]) for r in params}
     assert top_k == {"greedy": 0, "topk": 5, "vocab": 0}
     assert slots.temperature[slots.slot_of("greedy")] == 0.0
+
+
+@pytest.mark.parametrize(
+    ("logits_dtype", "temperature", "want"),
+    [
+        (torch.bfloat16, 0.7, 0.69921875),
+        (torch.bfloat16, 0.69921875, 0.69921875),
+        (torch.bfloat16, 1.3, 1.296875),
+        (torch.bfloat16, 1.296875, 1.296875),
+        (torch.bfloat16, 0.8, 0.80078125),
+        (torch.bfloat16, 1.0, 1.0),
+        (torch.bfloat16, 0.0, 0.0),
+        # Halfway between two bfloat16 values: rounded to the even one.
+        (torch.bfloat16, 1.00390625, 1.0),
+        (torch.bfloat16, 1.01171875, 1.015625),
+        # float32 logits: the stock sampler keeps InputBatch's value.
+        (torch.float32, 0.7, float(np.float32(0.7))),
+        (torch.float32, 1.3, float(np.float32(1.3))),
+    ],
+)
+def test_slot_temperature_is_the_stock_samplers_value(
+    monkeypatch, logits_dtype, temperature, want
+):
+    """A slot holds the temperature the stock sampler divides by: the float32
+    InputBatch value rounded to the logits dtype on the host, as
+    `_build_padded_sampling_params` rounds it. The head's cast to the logits
+    dtype then keeps every bit."""
+    runner = make_runner(monkeypatch, logits_dtype=logits_dtype)
+    sched = Scheduler(runner)
+    slots = make_slots(runner)
+    sync(slots, runner, sched.step(new={"a": SamplingParams(temperature=temperature)}))
+    row = runner.input_batch.req_id_to_index["a"]
+    logits = torch.zeros((num_reqs_padding(runner, 1), VOCAB), dtype=logits_dtype)
+    stock, _, _ = runner._build_padded_sampling_params(row, row + 1, logits)
+    assert stock.dtype == logits_dtype
+    got = slots.temperature[slots.slot_of("a")]
+    assert float_bits(got.item()) == float_bits(stock[0, 0].item()) == float_bits(want)
+    assert float_bits(got.to(logits_dtype).item()) == float_bits(got.item())
 
 
 def test_slots_are_freed_on_finish_preemption_and_resume(monkeypatch):
