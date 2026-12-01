@@ -42,6 +42,26 @@ still wait while decodes fill the budget.
 Under KV pressure upstream preempts ``running[-1]``, which is the longest
 non-stalled prefill chunk, so a long prompt can be preempted repeatedly.
 
+Decoder cadence (``VLLM_TPU_SRPT_CED_DECODER_CADENCE`` = K > 1, DeepSeek-V4.1
+CED execution only): the CED decoder stage runs in a step only when some
+scheduled row lies in the last ``window`` (sliding window, 128) tokens of its
+prompt, and under DP every rank then runs it, padded to the same row bucket
+(``ced.coordinate_decoder_replay``). Its cost is mostly one pass over the
+decoder layers' weights, so it costs about the same for one prompt tail as for
+eight. A saturated prefill instance finishes a prompt on some rank in nearly
+every step, so it runs the decoder in nearly every step. With the cadence, a
+step whose DP-lockstep counter is not a multiple of K stops every prompt
+``window`` tokens short of its end; those tails run in the next step whose
+counter is a multiple of K, together with the tails of the other ranks, so the
+decoder runs about once in K steps. The cap applies only when the running
+prefill chunks hold at least one step of tokens outside their tails, so a
+capped step still fills its token budget; waiting prompts count when free KV
+blocks can hold them. A prompt being admitted whose uncached part lies wholly
+in its tail is not capped, because a zero-token admission would end
+upstream's WAITING pass. Example with K=4 and window 128: a
+running 1,000-token prompt at 0 computed tokens gets at most 872 tokens in step
+5 and its last 128 tokens in step 8. A prompt finishes at most K-1 steps later.
+
 Select with ``--scheduler-cls``
 ``vllm_torchtpu.core.experimental.srpt_prefill_scheduler.SrptPrefillScheduler``.
 """
@@ -60,6 +80,42 @@ from vllm_torchtpu.logger import init_logger
 logger = init_logger(__name__)
 
 _MAX_BACKOFF_SHIFT = 6
+# The DP engine core's lockstep step counter of the current step (equal on
+# every DP rank; reset with each wave), recorded by _install_dp_step_probe.
+# None when the engine is not a DP engine core.
+_DP_STEP: dict[str, int | None] = {"counter": None}
+
+
+def _install_dp_step_probe() -> None:
+    """Record ``DPEngineCoreProc.step_counter`` each time a step schedules.
+
+    The engine core passes the scheduler only ``throttle_prefills``. Its
+    ``_should_throttle_prefills()`` runs in the same process just before
+    every ``schedule()`` call and reads the step counter, so wrapping it is
+    where the scheduler can see the counter.
+    """
+    from vllm.v1.engine.core import DPEngineCoreProc
+
+    original = DPEngineCoreProc._should_throttle_prefills
+    if getattr(original, "_tpu_dp_step_probe", False):
+        return
+
+    def probe(self) -> bool:
+        _DP_STEP["counter"] = int(self.step_counter)
+        return original(self)
+
+    probe._tpu_dp_step_probe = True  # type: ignore[attr-defined]
+    DPEngineCoreProc._should_throttle_prefills = probe  # type: ignore[method-assign]
+
+
+def _ced_decoder_window(vllm_config) -> int:
+    """The CED decoder's prompt-tail window in tokens, or 0 without CED."""
+    extra = getattr(vllm_config, "additional_config", None) or {}
+    v41 = extra.get("deepseek_v41") if isinstance(extra, dict) else None
+    if not isinstance(v41, dict) or v41.get("execution") != "ced":
+        return 0
+    hf = vllm_config.model_config.hf_text_config
+    return int(getattr(hf, "sliding_window", 0) or 0)
 
 
 class SrptPrefillScheduler(AsyncScheduler):
@@ -78,11 +134,28 @@ class SrptPrefillScheduler(AsyncScheduler):
             "SrptPrefillScheduler active (max_consecutive_holds=%d)",
             self.max_consecutive_holds,
         )
+        # Decoder cadence (module docstring): K, the prompt-tail window, and
+        # whether the current step caps prompt tails.
+        self.ced_decoder_cadence = envs.VLLM_TPU_SRPT_CED_DECODER_CADENCE
+        self.ced_window = _ced_decoder_window(self.vllm_config)
+        self._cap_tails = False
+        self._tail_capped: set[str] = set()
+        self._cadence_steps = [0, 0]  # [capped steps, steps]
+        if self.ced_decoder_cadence > 1 and self.ced_window > 0:
+            _install_dp_step_probe()
+            logger.info(
+                "SrptPrefillScheduler CED decoder cadence %d (window %d)",
+                self.ced_decoder_cadence,
+                self.ced_window,
+            )
 
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         held: list[Request] = []
         target = None
         prefilling: list[Request] = []
+        # Decided before the hold plan, which then sees the capped chunks.
+        self._cap_tails = not throttle_prefills and self._caps_prompt_tails()
+        self._tail_capped.clear()
         if not throttle_prefills and self.policy == SchedulingPolicy.FCFS:
             self._prune_hold_state()
             self._order_running()
@@ -93,12 +166,15 @@ class SrptPrefillScheduler(AsyncScheduler):
         self.running[:] = [r for r in self.running if r.request_id not in held_ids]
         self.max_num_running_reqs -= len(held)
         self.max_num_active_reqs -= len(held)
+        self._tail_capped.clear()  # The hold plan may have recorded some.
         try:
             output = super().schedule(throttle_prefills)
         finally:
             self.max_num_running_reqs += len(held)
             self.max_num_active_reqs += len(held)
             self.running.extend(held)
+            self._cap_tails = False
+        self._log_cadence()
 
         # One KV cache block of the main attention group; not self.block_size,
         # which for hybrid models is the LCM of all group block sizes and can
@@ -108,6 +184,8 @@ class SrptPrefillScheduler(AsyncScheduler):
             if (
                 output.num_scheduled_tokens.get(r.request_id, 0) >= progress_tokens
                 or not r.is_prefill_chunk
+                # A capped prompt tail waits for the decoder step by design.
+                or r.request_id in self._tail_capped
             ):
                 self._stalled_steps.pop(r.request_id, None)
             else:
@@ -117,6 +195,76 @@ class SrptPrefillScheduler(AsyncScheduler):
         if target is not None:
             self._record_hold_outcome(target)
         return output
+
+    def _caps_prompt_tails(self) -> bool:
+        """Whether this step stops prompts ``ced_window`` tokens short.
+
+        Every DP rank takes the same decision from the shared step counter;
+        only the work check below is local. A rank that would leave budget
+        unused by capping does not cap, and the decoder then runs this step.
+        """
+        k = self.ced_decoder_cadence
+        if k <= 1 or self.ced_window <= 0:
+            return False
+        counter = _DP_STEP["counter"]
+        step = counter if counter is not None else self.current_step + 1
+        if step % k == 0:
+            return False
+        budget = self.max_num_scheduled_tokens
+        running = sum(
+            max(0, r.num_prompt_tokens - self.ced_window - r.num_computed_tokens)
+            for r in self.running
+            if r.is_prefill_chunk
+        )
+        if running >= budget:
+            return True
+        # Waiting prompts can fill the rest only if free KV blocks hold it.
+        # Their prefix hits are not known yet, so this may overcount.
+        free_tokens = (
+            self.kv_cache_manager.block_pool.get_num_free_blocks()
+            * self.cache_config.block_size
+        )
+        if free_tokens < budget - running:
+            return False
+        waiting = 0
+        for r in chain(self.kv_holding_waiting, self.waiting):
+            waiting += max(0, r.num_prompt_tokens - self.ced_window - r.num_computed_tokens)
+            if running + waiting >= budget:
+                return True
+        return False
+
+    def _reserve_prefill_lookahead(
+        self, request: Request, num_computed_tokens: int, num_new_tokens: int
+    ) -> int:
+        num_new_tokens = super()._reserve_prefill_lookahead(
+            request, num_computed_tokens, num_new_tokens
+        )
+        if not self._cap_tails or num_computed_tokens >= request.num_prompt_tokens:
+            return num_new_tokens
+        limit = max(0, request.num_prompt_tokens - self.ced_window - num_computed_tokens)
+        if limit == 0 and request.status != RequestStatus.RUNNING:
+            # A prompt being admitted whose uncached part is all tail: capping
+            # it to 0 would stop upstream's WAITING pass for every request
+            # behind it, so it runs now (and the decoder with it).
+            return num_new_tokens
+        if num_new_tokens > limit:
+            self._tail_capped.add(request.request_id)
+            return limit
+        return num_new_tokens
+
+    def _log_cadence(self) -> None:
+        if self.ced_decoder_cadence <= 1 or self.ced_window <= 0:
+            return
+        self._cadence_steps[0] += bool(self._tail_capped)
+        self._cadence_steps[1] += 1
+        if self._cadence_steps[1] % 2000 == 0:
+            logger.info(
+                "SrptPrefillScheduler CED decoder cadence: %d of the last %d "
+                "steps capped prompt tails",
+                self._cadence_steps[0],
+                self._cadence_steps[1],
+            )
+            self._cadence_steps = [0, 0]
 
     @staticmethod
     def _remaining(request: Request) -> int:
