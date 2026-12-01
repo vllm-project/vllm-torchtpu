@@ -1276,9 +1276,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # flat kernel's precision and on random data its bits) or "bf16" (rounded
     # after each level, a bf16 tree with XLA all-reduce's precision, 2/3 of
     # the reduce-scatter bytes: the fast one, tpu7x mb1 -0.6 ms/step vs psum
-    # at 96-160 rows).
+    # at 96-160 rows). "i8": the chip-to-chip legs (reduce-scatter and
+    # all-gather) carry int8 with one f32 scale per (rows / 8, lane), ~0.56x
+    # the ICI bytes, qar_all_reduce's precision class (not bitwise); "i8rs":
+    # int8 on the reduce-scatter legs only. Both only on rows % 64 == 0
+    # (other rows run "bf16").
     "TPU_TP_PALLAS_ALL_REDUCE_RH_MODE": env_with_choices(
-        "TPU_TP_PALLAS_ALL_REDUCE_RH_MODE", "f32", ["f32", "bf16"]
+        "TPU_TP_PALLAS_ALL_REDUCE_RH_MODE", "f32", ["f32", "bf16", "i8", "i8rs"]
     ),
     # Column parts per chunk that kernel pipelines (same bits for any value).
     "TPU_TP_PALLAS_ALL_REDUCE_RH_PARTS": env_int(

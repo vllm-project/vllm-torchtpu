@@ -91,9 +91,11 @@ def interpret(monkeypatch):
             functools.partial(pl.pallas_call, interpret=pltpu.InterpretParams()),
         )
     rh._call.cache_clear()
+    rh._call_q.cache_clear()
     flat._call.cache_clear()
     yield
     rh._call.cache_clear()
+    rh._call_q.cache_clear()
     flat._call.cache_clear()
 
 
@@ -152,7 +154,7 @@ def test_flat_kernel_exact_at_large_rows(interpret, rows, direct_rows):
         np.testing.assert_array_equal(got[i], want)
 
 
-@pytest.mark.parametrize("mode", rh.MODES)
+@pytest.mark.parametrize("mode", ("f32", "bf16"))
 @pytest.mark.parametrize("order", ORDERS)
 @pytest.mark.parametrize("rows,nparts", [(8, 1), (16, 2), (24, 3)])
 def test_rh_integer_sums_are_exact(interpret, mode, order, rows, nparts):
@@ -191,7 +193,7 @@ def _tree_ref(parts, order, mode, balanced=True):
     return out
 
 
-@pytest.mark.parametrize("mode", rh.MODES)
+@pytest.mark.parametrize("mode", ("f32", "bf16"))
 @pytest.mark.parametrize("order", ORDERS)
 @pytest.mark.parametrize("rows,nparts", [(32, 1), (96, 2)])
 def test_rh_bits_follow_the_tree(interpret, mode, order, rows, nparts):
@@ -219,6 +221,102 @@ def test_rh_precision_at_large_rows(interpret, rows):
     got = _run_rh(parts, ORDERS[0], "f32", 2)
     # Same precision class as the flat kernel: at most 1 bf16 ulp apart.
     assert np.max(np.abs(got[0] - flat_out[0]) / np.maximum(np.abs(flat_out[0]), 2.0**-8)) <= 2.0**-7
+
+
+def _q_round(a):
+    """The int8 modes' payload rounding of an f32 [rows, w] chunk."""
+    q, sc = rh.quantize(jnp.asarray(a, jnp.float32))
+    return np.asarray(rh.dequantize(q, sc))
+
+
+@jax.jit
+def _q_add(keep, sent):
+    """keep + the receiver's dequantized copy of `sent`, as one XLA program
+    (the kernel's add of a dequantized partial, so XLA contracts it alike)."""
+    return keep + rh.dequantize(*rh.quantize(sent))
+
+
+def _q_tree_ref(parts, order, mode):
+    """Modes i8 / i8rs on the host: stage-1 sums exact, every chip-to-chip
+    reduce-scatter send rounded by `quantize`, the total rounded by it once
+    more (i8) before bf16."""
+    tab = rh.layout_table(_devices(order))
+    w = parts.shape[2] // N
+    out = np.zeros(parts.shape[1:], np.float32)
+    for i in range(N):
+        k = int(tab[rh.OWN, i])
+        sl = slice(k * w, (k + 1) * w)
+
+        def s1(j):
+            return parts[j][:, sl] + parts[int(tab[rh.SIB, j])][:, sl]
+
+        def s2(j):
+            return np.asarray(_q_add(s1(j), s1(int(tab[rh.P2, j]))))
+
+        total = np.asarray(_q_add(s2(i), s2(int(tab[rh.P3, i]))))
+        out[:, sl] = _bf16(_q_round(total) if mode == "i8" else total)
+    return out
+
+
+@pytest.mark.parametrize("mode", rh.Q_MODES)
+@pytest.mark.parametrize("order", ORDERS)
+@pytest.mark.parametrize("rows,nparts", [(64, 1), (128, 2)])
+def test_rh_int8_bits_follow_the_tree(interpret, mode, order, rows, nparts):
+    """Every core returns the host model's bits (so all 8 agree)."""
+    parts = np.array(_random_parts(rows, H, seed=rows + 5))
+    parts[:, : rows // 2, :128] *= 32.0  # rows of very different scale (bf16-exact)
+    got = _run_rh(parts, order, mode, nparts)
+    want = _q_tree_ref(parts, order, mode)
+    for i in range(N):
+        np.testing.assert_array_equal(got[i], want)
+
+
+def test_rh_int8_quantize_mutation_is_caught(interpret):
+    """Positive control: a model that skips the stage-3 rounding differs."""
+    parts = _random_parts(64, H, seed=21)
+    got = _run_rh(parts, ORDERS[0], "i8rs", 1)
+    tab = rh.layout_table(_devices(ORDERS[0]))
+    w = H // N
+    i = 0
+    k = int(tab[rh.OWN, i])
+    sl = slice(k * w, (k + 1) * w)
+    s1 = lambda j: parts[j][:, sl] + parts[int(tab[rh.SIB, j])][:, sl]  # noqa: E731
+    s2 = lambda j: s1(j) + _q_round(s1(int(tab[rh.P2, j])))  # noqa: E731
+    wrong = _bf16(s2(i) + s2(int(tab[rh.P3, i])))
+    assert not np.array_equal(got[i][:, sl], wrong)
+
+
+@pytest.mark.parametrize("rows", [64, 128, 256])
+def test_rh_int8_precision(interpret, rows):
+    """qar_all_reduce's class (0.8-0.9% rel L2 per call); i8rs below i8, both
+    above mode bf16 (0.31%)."""
+    parts = _random_parts(rows, H, seed=rows + 17)
+    exact = parts.astype(np.float64).sum(0)
+    rels = {}
+    for mode in ("i8", "i8rs", "bf16"):
+        got = _run_rh(parts, ORDERS[1], mode, 2)
+        assert np.isfinite(got).all()
+        rels[mode] = np.linalg.norm(got[0] - exact) / np.linalg.norm(exact)
+    assert rels["i8"] < 0.012 and rels["i8rs"] < rels["i8"], rels
+    assert rels["bf16"] < rels["i8rs"], rels
+
+
+def test_rh_int8_zero_and_other_rows(interpret):
+    """All-zero groups stay zero; rows that are not a multiple of 64 run
+    mode bf16 (same bits)."""
+    zeros = np.zeros((N, 64, H), np.float32)
+    assert not _run_rh(zeros, ORDERS[0], "i8", 2).any()
+    parts = _random_parts(96, H, seed=4)
+    np.testing.assert_array_equal(_run_rh(parts, ORDERS[1], "i8", 2),
+                                  _run_rh(parts, ORDERS[1], "bf16", 2))
+
+
+def test_rh_int8_ici_bytes():
+    """The int8 legs move <= 0.57x the bf16 bytes at 256 rows."""
+    w = H // N
+    bf16 = 256 * w * 2
+    i8 = 256 * w + rh.QSCALE_ROWS * w * 4
+    assert i8 / bf16 <= 0.57
 
 
 def _add_norm_ref(y, res, w, eps):
@@ -255,7 +353,8 @@ def test_rh_add_norm(interpret, rows):
     assert np.all(np.abs(normed - rn) <= ulp)
 
 
-@pytest.mark.parametrize("kind,rows", [("flat", 96), ("f32", 16), ("bf16", 16)])
+@pytest.mark.parametrize("kind,rows", [("flat", 96), ("f32", 16), ("bf16", 16), ("i8", 64),
+                                       ("i8rs", 64)])
 def test_no_races(monkeypatch, kind, rows):
     """Interpret-mode race detection over the 8 cores' DMAs and buffers."""
     if len(jax.devices()) < N:
@@ -269,6 +368,7 @@ def test_no_races(monkeypatch, kind, rows):
                               interpret=pltpu.InterpretParams(detect_races=True)),
         )
     rh._call.cache_clear()
+    rh._call_q.cache_clear()
     flat._call.cache_clear()
     try:
         parts = _random_parts(rows, H, seed=2)
@@ -277,6 +377,7 @@ def test_no_races(monkeypatch, kind, rows):
         assert not ip.races.races_found
     finally:
         rh._call.cache_clear()
+        rh._call_q.cache_clear()
         flat._call.cache_clear()
 
 

@@ -594,14 +594,20 @@ def arm(hidden: int, device: torch.device) -> bool:
                 envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS, rh_rows, hidden,
                 kernel.MAX_VIEW_BYTES)
         else:
-            ints = _selftest_inputs(n, rh_rows, hidden)
-            got = op(torch.from_numpy(ints[mesh_index]).to(torch.bfloat16).to(device), rank)
-            seen = _gather(dict(rank=mesh_index, exact=bool(np.array_equal(
-                got.to(torch.float32).cpu().numpy(), ints.sum(0)))))
-            if not all(r["exact"] for r in seen):
-                raise RuntimeError(f"tp_all_reduce_rh: self-test failed (exact): {seen}")
+            # The int8 modes are not exact on integers (qar's 0.03 bound).
+            quantized = envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE in rh_ar.Q_MODES
+            if not quantized:
+                ints = _selftest_inputs(n, rh_rows, hidden)
+                got = op(torch.from_numpy(ints[mesh_index]).to(torch.bfloat16).to(device), rank)
+                seen = _gather(dict(rank=mesh_index, exact=bool(np.array_equal(
+                    got.to(torch.float32).cpu().numpy(), ints.sum(0)))))
+                if not all(r["exact"] for r in seen):
+                    raise RuntimeError(f"tp_all_reduce_rh: self-test failed (exact): {seen}")
+            if quantized:  # a row count the int8 path takes
+                rh_rows = -(-rh_rows // (8 * rh_ar.QSCALE_ROWS)) * 8 * rh_ar.QSCALE_ROWS
             seen = _gather(_qar_selftest(op, rank, n, hidden, device, rh_rows))
-            if len({r["digest"] for r in seen}) != 1 or max(r["rel"] for r in seen) >= 0.01:
+            bound = 0.03 if quantized else 0.01
+            if len({r["digest"] for r in seen}) != 1 or max(r["rel"] for r in seen) >= bound:
                 raise RuntimeError(f"tp_all_reduce_rh: self-test failed: {seen}")
             logger.info(
                 "tp_all_reduce: recursive-halving kernel (mode %s, %d parts) on Pallas"
