@@ -129,6 +129,8 @@ def make_runner(geometry, *, target_rows=MAX_NUM_REQS, async_mode=False):
     )
     runner.vocab_size = VOCAB
     runner.model_config = SimpleNamespace(seed=0)
+    # The logits dtype, which a new slot's temperature is rounded to.
+    runner._hidden_states_dtype = torch.bfloat16
     specs = _specs(geometry)
     widths = [ATTN_WIDTH] + [_mamba_width(geometry)] * len(geometry.mamba)
     runner.input_batch = InputBatch(
