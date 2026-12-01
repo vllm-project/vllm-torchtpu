@@ -632,7 +632,8 @@ def _resolve_state_format(
             ):
                 raise ValueError(
                     f"recurrent_state_format={state_fmt.value!r} requires "
-                    f"recurrent_dtype=uint32; got {jnp.dtype(recurrent_dtype).name}."
+                    "recurrent_dtype=uint32 or int32; "
+                    f"got {jnp.dtype(recurrent_dtype).name}."
                 )
             num_lanes = pltpu.get_tpu_info().num_lanes
             lane_bytes = num_lanes * 4

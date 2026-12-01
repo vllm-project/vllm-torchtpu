@@ -3900,7 +3900,7 @@ class GDNAttentionTest(parameterized.TestCase):
             rtol=1e-5,
             atol=1e-5,
         )
-        self.assertLess(self._rel_l2(ref_out.reshape(tok, n_v, d_v), pooled_out), 6e-2)
+        self.assertLess(self._rel_l2(ref_out, pooled_out), 6e-2)
         check_idx = jnp.array([1, 2, 3], dtype=jnp.int32)
         pooled_ssm, pooled_conv = read_states(
             new_pool,

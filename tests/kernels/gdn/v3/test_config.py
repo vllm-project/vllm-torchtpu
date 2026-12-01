@@ -710,7 +710,7 @@ class BlockDoublingWrapperValidationTest(parameterized.TestCase):
             ),
             (
                 ValueError,
-                "requires recurrent_dtype=uint32",
+                "requires recurrent_dtype=uint32 or int32",
                 valid_shared,
                 dict(
                     conv_dtype=jnp.float32,

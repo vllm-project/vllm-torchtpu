@@ -570,6 +570,38 @@ def test_fp8_recurrent_state_shrinks_qwen_block_size_and_ssm_bytes(
     assert layout.conv_bytes == 3 * 12288 * 4
 
 
+@pytest.mark.parametrize(
+    ("fmt", "model_cls", "expected_ssm_bytes", "expected_block_size"),
+    [
+        ("f32", FakeBf16StateMambaModel, 1_048_576, 1280),
+        ("bf16", FakeQwenMambaModel, 524_288, 768),
+    ],
+)
+def test_recurrent_state_format_f32_and_bf16_overrides_block_size_and_ssm_bytes(
+    vllm_config,
+    monkeypatch,
+    fmt,
+    model_cls,
+    expected_ssm_bytes,
+    expected_block_size,
+):
+    monkeypatch.setenv("TPU_GDN_RECURRENT_STATE_FORMAT", fmt)
+    _configure_hybrid(vllm_config)
+
+    with patch(
+        "vllm.model_executor.models.ModelRegistry.resolve_model_cls",
+        return_value=(model_cls, None),
+    ):
+        layout = _hybrid_mamba_state_layout(vllm_config, 1024)
+    assert layout is not None
+    assert layout.ssm_bytes == expected_ssm_bytes
+
+    _update(vllm_config, model_cls=model_cls)
+    assert vllm_config.cache_config.block_size == expected_block_size
+    assert vllm_config.cache_config.mamba_block_size == expected_block_size
+    assert vllm_config.cache_config.mamba_page_size_padded == expected_block_size * 1024
+
+
 def test_fp8_recurrent_state_rejects_pcp_and_non_qwen_hybrid(vllm_config, monkeypatch):
     monkeypatch.setenv("TPU_GDN_RECURRENT_STATE_FORMAT", "fp8")
     _configure_hybrid(vllm_config)

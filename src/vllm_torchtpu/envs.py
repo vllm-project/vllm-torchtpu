@@ -529,10 +529,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Override GDN v3 recurrent state storage format. Unset (None) infers "f32"
     # or "bf16" from mamba_ssm_cache_dtype. Set "fp8" to pack recurrent state
-    # into 1-byte float8_e4m3fn with per-column power-of-two scales (~3.88x
-    # smaller than float32, ~1.94x smaller than bfloat16). Opt-in only: 4-bit
-    # mantissa quantization is lossy and must be gated by model-level evals.
-    # Not supported for KDA, sequential prefill, PCP, or Raiden KV transfer.
+    # into 1-byte float8_e4m3fn with per-column power-of-two scales (up to
+    # ~3.88x smaller than float32 and ~1.94x smaller than bfloat16 at large
+    # head counts). Opt-in only: 4-bit mantissa quantization is lossy and must
+    # be gated by model-level evals. Qwen GDN architectures only; not supported
+    # for sequential prefill, PCP, or Raiden KV transfer.
     "TPU_GDN_RECURRENT_STATE_FORMAT": env_with_choices(
         "TPU_GDN_RECURRENT_STATE_FORMAT",
         None,
