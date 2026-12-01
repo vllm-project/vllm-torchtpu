@@ -33,7 +33,10 @@ from vllm.model_executor.models.qwen3_next import (
 )
 
 from vllm_torchtpu.models.qwen4_exp.adapter import moe as moe_adapter
-from vllm_torchtpu.models.qwen4_exp.distributed.mesh import build_ep_mesh
+from vllm_torchtpu.models.qwen4_exp.distributed.mesh import (
+    build_ep_mesh,
+    build_tp_mesh,
+)
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -77,25 +80,32 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
             # The runner still holds the TP-sharded shared expert that the
             # replicated one replaces, and has no public way to release it.
             self.experts._shared_experts = None  # noqa: SLF001
-        if not vllm_config.parallel_config.enable_expert_parallel:
-            raise NotImplementedError("qwen4_exp.moe: no expert parallel")
-        # vLLM's expert map holds, for every expert, its slot on this rank or
-        # -1. Under linear placement a rank's experts are contiguous, so the
-        # expert in slot 0 is the first of this rank. It is a buffer, because
-        # the ranks share one compiled program and differ only in their data.
-        expert_map = self.experts.routed_experts.expert_map
-        self.experts_start: torch.Tensor
-        self.register_buffer(
-            "experts_start",
-            (expert_map == 0).to(torch.int32).argmax().to(torch.int32),
-            persistent=False,
-        )
-        mesh = build_ep_mesh()
-        if mesh.size != self.ep_size:
-            raise NotImplementedError(
-                f"qwen4_exp.moe: an EP group of {self.ep_size} ranks in a job of "
-                f"{mesh.size} ranks"
+        self.experts_start: torch.Tensor | None
+        if vllm_config.parallel_config.enable_expert_parallel:
+            # vLLM's expert map holds, for every expert, its slot on this rank or
+            # -1. Under linear placement a rank's experts are contiguous, so the
+            # expert in slot 0 is the first of this rank. It is a buffer, because
+            # the ranks share one compiled program and differ only in their data.
+            expert_map = self.experts.routed_experts.expert_map
+            self.register_buffer(
+                "experts_start",
+                (expert_map == 0).to(torch.int32).argmax().to(torch.int32),
+                persistent=False,
             )
+            mesh = build_ep_mesh()
+            if mesh.size != self.ep_size:
+                raise NotImplementedError(
+                    f"qwen4_exp.moe: an EP group of {self.ep_size} ranks in a job of "
+                    f"{mesh.size} ranks"
+                )
+        else:
+            self.register_buffer("experts_start", None, persistent=False)
+            mesh = build_tp_mesh()
+            if mesh.size != self.tp_size:
+                raise NotImplementedError(
+                    f"qwen4_exp.moe: a TP group of {self.tp_size} ranks in a job of "
+                    f"{mesh.size} ranks"
+                )
         # Built here, because the compiled forward cannot create the op.
         self._moe, self._moe_output_complete = moe_adapter.build_moe(
             mesh=mesh,

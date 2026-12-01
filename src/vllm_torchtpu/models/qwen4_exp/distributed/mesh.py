@@ -44,3 +44,20 @@ def build_ep_mesh() -> Mesh:
         [int(device.id) for device in mesh.devices.flat],
     )
     return mesh
+
+
+@functools.cache
+def build_tp_mesh() -> Mesh:
+    """Returns the one-axis TP mesh over every rank of the job, in rank order.
+
+    It is the TP mesh only where the TP group is the whole job, which the
+    caller checks. Call it when the model is constructed, because the compiled
+    forward cannot resolve the devices.
+    """
+    mesh = pallas.get_pallas_mesh(axis_names=("tp",))
+    # The name is under vLLM's logger, which this package does not import.
+    logging.getLogger(f"vllm.{__name__}").info(
+        "TP mesh device ids in rank order: %s",
+        [int(device.id) for device in mesh.devices.flat],
+    )
+    return mesh
