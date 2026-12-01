@@ -21,8 +21,10 @@ Inputs, tiled along rows in VMEM:
   q_w, k_w [D] f32            the norm weights, already ``1 + w``
   cos_sin  [rows, R]          the rope cache rows: [cos (R/2) | sin (R/2)]
 
-Returns q and k normed in f32 and rotated on their first R dims, and the
-pre-sigmoid gate, all in the input dtype.
+Returns q and k normed in f32 and rounded to the input dtype, as vLLM's
+eager per-head norm returns them, then rotated in f32 on their first R dims
+(main's TPU rope also rotates in f32); and the pre-sigmoid gate; all in the
+input dtype.
 """
 
 import functools
@@ -72,12 +74,14 @@ def _kernel(
     for h in range(heads):
         q = qg_ref[:, h * 2 * dim : h * 2 * dim + dim].astype(jnp.float32)
         g = qg_ref[:, h * 2 * dim + dim : (h + 1) * 2 * dim]
-        q = _rope(_norm(q, qw, eps), cos, sin, rot)
+        q = _norm(q, qw, eps).astype(q_out.dtype).astype(jnp.float32)
+        q = _rope(q, cos, sin, rot)
         q_out[:, h * dim : (h + 1) * dim] = q.astype(q_out.dtype)
         g_out[:, h * dim : (h + 1) * dim] = g.astype(g_out.dtype)
     for h in range(kv_heads):
         k = k_ref[:, h * dim : (h + 1) * dim].astype(jnp.float32)
-        k = _rope(_norm(k, kw, eps), cos, sin, rot)
+        k = _norm(k, kw, eps).astype(k_out.dtype).astype(jnp.float32)
+        k = _rope(k, cos, sin, rot)
         k_out[:, h * dim : (h + 1) * dim] = k.astype(k_out.dtype)
 
 
@@ -175,7 +179,8 @@ def qk_norm_rope_gate(
 def reference(
     q_gate, k, q_w, k_w, cos_sin, *, heads, kv_heads, dim, rot, eps
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """The eager split, Gemma norm per head in f32 and NeoX rope, in jnp."""
+    """The eager split, Gemma norm per head in f32 rounded to the input dtype,
+    and NeoX rope in f32, in jnp."""
     t = q_gate.shape[0]
     qg = q_gate.reshape(t, heads, 2 * dim)
     q, g = qg[:, :, :dim], qg[:, :, dim:]
@@ -194,6 +199,8 @@ def reference(
         x1, x2, rest = x[..., :half], x[..., half:rot], x[..., rot:]
         return jnp.concatenate([x1 * cos - x2 * sin, x2 * cos + x1 * sin, rest], -1)
 
-    q = rope(norm(q, q_w)).astype(q_gate.dtype).reshape(t, heads * dim)
-    kk = rope(norm(kk, k_w)).astype(k.dtype).reshape(t, kv_heads * dim)
+    q = norm(q, q_w).astype(q_gate.dtype).astype(jnp.float32)
+    kk = norm(kk, k_w).astype(k.dtype).astype(jnp.float32)
+    q = rope(q).astype(q_gate.dtype).reshape(t, heads * dim)
+    kk = rope(kk).astype(k.dtype).reshape(t, kv_heads * dim)
     return q, kk, g.reshape(t, heads * dim)

@@ -59,9 +59,18 @@ def _assert_parity(tokens, geometry, interpret, tile=None):
         want = reference(*jax.device_put(operands, cpu), **kw)
     for a, b in zip(got, want):
         assert a.shape == b.shape and a.dtype == b.dtype
-        np.testing.assert_allclose(
-            np.asarray(a, np.float32), np.asarray(b, np.float32), atol=2e-2, rtol=2e-2
-        )
+        if interpret:
+            # The interpreter computes what the reference computes.
+            np.testing.assert_array_equal(
+                np.asarray(a, np.float32), np.asarray(b, np.float32)
+            )
+        else:
+            np.testing.assert_allclose(
+                np.asarray(a, np.float32),
+                np.asarray(b, np.float32),
+                atol=2e-2,
+                rtol=2e-2,
+            )
 
 
 @pytest.mark.cpu_test

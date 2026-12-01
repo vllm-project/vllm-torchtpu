@@ -39,9 +39,9 @@ from vllm.config import (
     set_current_vllm_config,
 )
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm
-from vllm.model_executor.layers.rotary_embedding import RotaryEmbedding
 from vllm.model_executor.models.qwen3_next import Qwen3NextAttention
 
+from vllm_torchtpu.layers.adapter.rotary_embedding import TpuRotaryEmbedding
 from vllm_torchtpu.models.qwen3_5 import hooks
 from vllm_torchtpu.models.qwen3_5.ops import fused_qk_norm_rope as fused
 
@@ -111,7 +111,8 @@ def _layer(fused_qk_norm_rope=True, is_neox_style=True, heads=HEADS, kv_heads=KV
     with _custom_ops_native():
         q_norm = GemmaRMSNorm(HEAD_DIM, eps=1e-6)
         k_norm = GemmaRMSNorm(HEAD_DIM, eps=1e-6)
-        rotary_emb = RotaryEmbedding(
+        # Main's rope on TPU: the cache in the activation dtype, rotated in f32.
+        rotary_emb = TpuRotaryEmbedding(
             head_size=HEAD_DIM,
             rotary_dim=ROT,
             max_position_embeddings=4096,
@@ -156,8 +157,8 @@ def test_fused_projection_matches_the_eager_path(rows):
     assert got[2] is not None
     for name, a, b in zip(("q", "k", "v", "gate"), got, want):
         assert a.shape == b.shape and a.dtype == b.dtype, name
-        # The eager path rounds the normed q/k to bf16 before the rope.
-        torch.testing.assert_close(a, b, atol=3e-2, rtol=3e-2, msg=name)
+        # Both round the normed q/k to bf16 and rotate in f32.
+        torch.testing.assert_close(a, b, atol=0, rtol=0, msg=name)
 
 
 def test_text_only_mrope_positions_take_the_first_row():
@@ -221,7 +222,7 @@ def test_the_norm_weights_loaded_after_construction_reach_the_kernel():
         torch.testing.assert_close(arg, weight.float() + 1.0, atol=0, rtol=0)
     want = Qwen3NextAttention._project_qkv_gate(layer, qkv, positions)
     for name, a, b in zip(("q", "k", "v", "gate"), got, want):
-        torch.testing.assert_close(a, b, atol=3e-2, rtol=3e-2, msg=name)
+        torch.testing.assert_close(a, b, atol=0, rtol=0, msg=name)
 
 
 @pytest.fixture
