@@ -6,3 +6,5 @@ an engine in a spawned process, so it is marked `spawns_tpu_workers` to run
 before the in-process TPU tests (see `tests/conftest.py`).
 
 - **Owners**: `@sierraisland`, `@wenxindongwork`
+- **Tracking issue**:
+  [#3956](https://github.com/vllm-project/vllm-torchtpu/issues/3956)
