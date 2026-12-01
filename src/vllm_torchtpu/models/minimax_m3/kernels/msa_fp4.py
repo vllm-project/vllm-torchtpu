@@ -38,10 +38,13 @@ unchanged up to rounding: ``(q H / 128) . (k H) = q . k``. ``H`` and the
 the model.
 """
 
+import os
+
 import numpy as np
 
 import jax
 import jax.numpy as jnp
+from jax.experimental import pallas as pl
 
 TOKENS_PER_WORD = 8
 INT4_MAX = 7
@@ -73,6 +76,99 @@ def _hadamard_dot(x: jax.Array, h: np.ndarray) -> jax.Array:
     )
 
 
+# TPU_MINIMAX_M3_MSA_PREFILL_K23 lever "rot" (`msa_attention_lse.k23_levers`;
+# read here at trace time, no import cycle): prefill-sized query rotations and
+# the head-parallel output's unrotation run as a Pallas kernel. XLA's dot
+# writes ``x @ H`` of a ``[T, H, D]`` (or ``[H, T, D]``) operand transposed and
+# copies it back (bf16[8192, 8, 128]: a ~13 us fusion + ~40 us copy, twice a
+# layer at c48); the kernel writes the consumer's layout directly. The same
+# bf16 products accumulated in f32 over one 128-deep MXU pass, then the exact
+# power-of-two scale.
+_ROT_MIN_ROWS = 4096  # token rows below this keep the XLA dot (decode)
+_ROT_BLOCK = 1024
+ROT_INTERPRET = False  # CPU tests set True
+
+
+def _k23_rot() -> bool:
+    spec = os.environ.get("TPU_MINIMAX_M3_MSA_PREFILL_K23", "0").strip()
+    if spec in ("", "0"):
+        return False
+    return "rot" in ("srt16+w4+rot" if spec == "1" else spec).split("+")
+
+
+def _hadamard_kernel(x_ref, h_ref, o_ref):
+    """``o = (x @ H) / 128`` of rows ``x [rows, 128]``."""
+    n = h_ref.shape[0]
+    y = jnp.dot(x_ref[...], h_ref[...], preferred_element_type=jnp.float32)
+    o_ref[...] = (y * (1.0 / n)).astype(o_ref.dtype)
+
+
+def _hadamard_t_kernel(x_ref, h_ref, o_ref):
+    """Head-major ``x [Hl, rows, 128]`` -> token-major ``o [rows, Hl, 128]``,
+    each row ``(x @ H) / 128``."""
+    n = h_ref.shape[0]
+    h = h_ref[...]
+    for i in range(x_ref.shape[0]):
+        y = jnp.dot(x_ref[i], h, preferred_element_type=jnp.float32)
+        o_ref[:, i, :] = (y * (1.0 / n)).astype(o_ref.dtype)
+
+
+def _rot_rows_ok(x: jax.Array, rows: int) -> bool:
+    return (
+        x.dtype == jnp.bfloat16
+        and x.ndim == 3
+        and x.shape[-1] == 128
+        and rows >= _ROT_MIN_ROWS
+        and rows % _ROT_BLOCK == 0
+    )
+
+
+def _pallas_hadamard(x: jax.Array, head_major: bool) -> jax.Array:
+    """``x @ H / 128`` of token-major ``x [T, Hl, D]`` (same layout out: as
+    ``[T * Hl, D]`` rows, a bitcast of XLA's (8, 128)-tiled layout) or of
+    head-major ``x [Hl, T, D]`` (out token-major ``[T, Hl, D]``)."""
+    h = jnp.asarray(hadamard(x.shape[-1]), jnp.bfloat16)
+    n = x.shape[-1]
+    if head_major:
+        heads, rows, _ = x.shape
+        return pl.pallas_call(
+            _hadamard_t_kernel,
+            grid=(rows // _ROT_BLOCK,),
+            in_specs=[
+                pl.BlockSpec((heads, _ROT_BLOCK, n), lambda i: (0, i, 0)),
+                pl.BlockSpec((n, n), lambda i: (0, 0)),
+            ],
+            out_specs=pl.BlockSpec((_ROT_BLOCK, heads, n), lambda i: (i, 0, 0)),
+            out_shape=jax.ShapeDtypeStruct((rows, heads, n), x.dtype),
+            name="minimax_m3_hadamard_rows_t",
+            interpret=ROT_INTERPRET,
+        )(x, h)
+    rows, heads, _ = x.shape
+    block = _ROT_BLOCK * heads
+    out = pl.pallas_call(
+        _hadamard_kernel,
+        grid=(rows * heads // block,),
+        in_specs=[
+            pl.BlockSpec((block, n), lambda i: (i, 0)),
+            pl.BlockSpec((n, n), lambda i: (0, 0)),
+        ],
+        out_specs=pl.BlockSpec((block, n), lambda i: (i, 0)),
+        out_shape=jax.ShapeDtypeStruct((rows * heads, n), x.dtype),
+        name="minimax_m3_hadamard_rows",
+        interpret=ROT_INTERPRET,
+    )(x.reshape(rows * heads, n), h)
+    return out.reshape(rows, heads, n)
+
+
+def unrotate_head_major(x: jax.Array) -> jax.Array:
+    """`unrotate_output` of a head-major ``x [Hl, T, D]``, token-major out
+    ``[T, Hl, D]`` (``H`` is symmetric): one Pallas pass with K23 "rot" on a
+    prefill-sized bf16 step, else the XLA dot of the transpose."""
+    if _k23_rot() and _rot_rows_ok(x, x.shape[1]):
+        return _pallas_hadamard(x, head_major=True)
+    return unrotate_output(x.transpose(1, 0, 2))
+
+
 def rotate_keys(x: jax.Array) -> jax.Array:
     """``x @ H`` over the last (head) axis, for keys and values."""
     return _hadamard_dot(x, hadamard(x.shape[-1]))
@@ -80,6 +176,8 @@ def rotate_keys(x: jax.Array) -> jax.Array:
 
 def rotate_queries(x: jax.Array) -> jax.Array:
     """``x @ H / n``: pairs with `rotate_keys` to leave dot products unchanged."""
+    if _k23_rot() and _rot_rows_ok(x, x.shape[0]):
+        return _pallas_hadamard(x, head_major=False)
     n = x.shape[-1]
     return (rotate_keys(x) * (1.0 / n)).astype(x.dtype)
 
