@@ -236,12 +236,17 @@ def test_decode_check_requires_audited_sweep_case(tmp_path):
     (output / "round-1-summary.json").write_text(
         json.dumps(
             {
+                "decode_throughput": {
+                    "basis": "fixed_accepted_tokens_median_step_estimate",
+                    "accepted_tokens_per_request_step": 3.47,
+                    "per_physical_chip_tokens_s": 12337.78,
+                },
                 "categories": {
                     "decode": {
                         "median_step_ms": 27,
                         "per_physical_chip_tokens_s": 14000,
                     }
-                }
+                },
             }
         )
     )
@@ -250,7 +255,10 @@ def test_decode_check_requires_audited_sweep_case(tmp_path):
     audit = json.loads(path.read_text())
     audit["case_rounds"] = {case: 1}
     path.write_text(json.dumps(audit))
-    assert f"{case}: 27.000 ms/step" in summary.render_summary(root, "abc")
+    assert (
+        f"{case}: 27.000 ms/step, 12,338 tok/s/chip (fixed 3.47)"
+        in summary.render_summary(root, "abc")
+    )
     audit["case_rounds"][case] = 0
     path.write_text(json.dumps(audit))
     with pytest.raises(ValueError, match="Missing audited rounds"):

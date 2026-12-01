@@ -9,6 +9,16 @@ import sys
 from pathlib import Path
 
 
+def fixed_decode_metric(report: dict) -> dict:
+    metric = report["decode_throughput"]
+    if (
+        metric["basis"] != "fixed_accepted_tokens_median_step_estimate"
+        or metric["accepted_tokens_per_request_step"] != 3.47
+    ):
+        raise ValueError("Decode primary metric must use fixed 3.47 accepted tokens")
+    return metric
+
+
 def render_summary(root: Path, commit: str) -> str:
     """Render complete formal results from this commit; reject partial artifacts."""
     timing = json.loads((root / "startup.json").read_text())
@@ -39,19 +49,10 @@ def render_summary(root: Path, commit: str) -> str:
     if any(r["warmup"] or r["scenario"] != scenario for r in reports):
         raise ValueError("Expected formal rounds from one benchmark scenario")
     if scenario["name"] == "decode":
-        if any(
-            r["decode_throughput"]["basis"]
-            != "fixed_accepted_tokens_median_step_estimate"
-            or r["decode_throughput"]["accepted_tokens_per_request_step"] != 3.47
-            for r in reports
-        ):
-            raise ValueError(
-                "Decode primary metric must use fixed 3.47 accepted tokens"
-            )
         metrics = [
             (
                 "**Decode (median step, fixed 3.47)**",
-                [r["decode_throughput"] for r in reports],
+                [fixed_decode_metric(r) for r in reports],
             ),
             ("Decode (observed window)", [r["categories"]["decode"] for r in reports]),
         ]
@@ -117,10 +118,13 @@ def render_summary(root: Path, commit: str) -> str:
             for i in range(1, client["rounds"] + 1)
         ]
         if scenario["name"] == "decode":
-            metrics = [s["categories"]["decode"] for s in samples]
-            step = statistics.median(m["median_step_ms"] for m in metrics)
-            rate = statistics.median(m["per_physical_chip_tokens_s"] for m in metrics)
-            result = f"{step:.3f} ms/step, {rate:,.0f} output tok/s/chip"
+            step = statistics.median(
+                s["categories"]["decode"]["median_step_ms"] for s in samples
+            )
+            rate = statistics.median(
+                fixed_decode_metric(s)["per_physical_chip_tokens_s"] for s in samples
+            )
+            result = f"{step:.3f} ms/step, {rate:,.0f} tok/s/chip (fixed 3.47)"
         else:
             rate = statistics.median(s["e2e"]["new_tokens_s_chip"] for s in samples)
             requests = statistics.median(s["e2e"]["requests_s"] for s in samples)

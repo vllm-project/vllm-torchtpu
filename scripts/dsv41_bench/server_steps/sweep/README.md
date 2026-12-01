@@ -47,7 +47,11 @@ runs it once.
 The full decode suite revisits the 29+3 layouts using the same source slots.
 [bench_cached_extend.py](../bench_cached_extend.py) builds and measures the
 prefill waves. [bench_decode.py](../bench_decode.py) primes rank-local prefixes
-and measures all ranks over a common full-width steady window.
+and measures all ranks over a common full-width steady window. For every decode
+case, the comparable throughput in tok/s/chip is global concurrency × 3.47
+tokens/request/step ÷ median step seconds ÷ physical chips. Across rounds the
+report takes the median of these estimates. The observed accepted-token rate
+is also available in the round artifacts.
 [audit_multihost.py](../audit_multihost.py) checks each formal decode round
 against both host logs.
 
