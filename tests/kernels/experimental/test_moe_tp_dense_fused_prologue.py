@@ -1,0 +1,95 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""TP-dense decode MoE with the routing prologue inside the kernel
+(TPU_MOE_TP_DENSE_FUSED_PROLOGUE) gives the same bits as the XLA prologue
+followed by the packed kernel. Runs in Pallas interpret mode on CPU."""
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+
+from vllm_torchtpu.kernels.experimental.moe_tp_dense_fp4 import kernel
+
+E, K, FS, TOPK = 128, 512, 256, 4
+N = K
+
+
+@pytest.fixture(scope="module")
+def weights():
+    rng = np.random.default_rng(7)
+    vals = np.array([0, .5, 1, 1.5, 2, 3, 4, 6, -.5, -1, -1.5, -2, -3, -4, -6], np.float32)
+    rows = K + (N // (2 * FS)) * FS
+    w = jnp.asarray(vals[rng.integers(0, 15, (E, rows, 2 * FS))]).astype(jnp.float4_e2m1fn)
+    srows = K // 128 + (N // (2 * FS)) * (FS // 128)
+    s = jnp.asarray(rng.uniform(.005, .02, (E, srows, 2 * FS)).astype(np.float32))
+    return w, s
+
+
+def _routing(t, seed, *, hot=None):
+    rng = np.random.default_rng(seed)
+    pool = np.arange(E) if hot is None else rng.choice(E, hot, replace=False)
+    ids = np.stack([rng.choice(pool, TOPK, replace=False) for _ in range(t)]).astype(np.int32)
+    tw = rng.uniform(.05, .5, (t, TOPK)).astype(np.float32)
+    tw /= tw.sum(1, keepdims=True)
+    return ids, tw
+
+
+def _run(weights, x, tw, ids, fused, bd2, act):
+    w, s = weights
+    return kernel.routed_experts(x, jnp.asarray(tw), jnp.asarray(ids), w, s, fs=FS, act=act, bd2=bd2,
+                                 fused_prologue=fused, interpret=True)
+
+
+@pytest.mark.parametrize("t", [4, 5, 8, 16, 24, 32])
+@pytest.mark.parametrize("bd2", [False, True])
+def test_fused_prologue_bitwise(weights, t, bd2):
+    ids, tw = _routing(t, 100 + t, hot=24 if t <= 8 else None)
+    x = jnp.asarray(np.random.default_rng(t).normal(size=(t, K)), jnp.bfloat16)
+    ref = _run(weights, x, tw, ids, False, bd2, "swigluoai")
+    out = _run(weights, x, tw, ids, True, bd2, "swigluoai")
+    assert out.shape == ref.shape == (t, N)
+    assert bool(jnp.any(ref != 0))
+    np.testing.assert_array_equal(np.asarray(out, np.float32), np.asarray(ref, np.float32))
+
+
+def test_fused_prologue_edge_routes(weights):
+    """Zero, NaN and inf weights and out-of-range ids drop the route in both prologues."""
+    t = 8
+    ids, tw = _routing(t, 3)
+    tw[1, 2] = 0.0
+    tw[2, 0] = np.nan
+    tw[3, 1] = np.inf
+    tw[4, 3] = -np.inf
+    tw[7, :] = 0.0  # a padded token
+    ids[5, 0] = E + 3
+    ids[6, 1] = -1
+    x = jnp.asarray(np.random.default_rng(11).normal(size=(t, K)), jnp.bfloat16)
+    ref = _run(weights, x, tw, ids, False, True, "silu")
+    out = _run(weights, x, tw, ids, True, True, "silu")
+    np.testing.assert_array_equal(np.asarray(out, np.float32), np.asarray(ref, np.float32))
+    assert not bool(jnp.any(jnp.isnan(out.astype(jnp.float32))))
+    np.testing.assert_array_equal(np.asarray(out[7], np.float32), 0.0)
+
+
+def test_fused_prologue_detects_a_dropped_route(weights):
+    """Negative control: a route missing from one side's routing changes the output."""
+    t = 8
+    ids, tw = _routing(t, 5)
+    x = jnp.asarray(np.random.default_rng(13).normal(size=(t, K)), jnp.bfloat16)
+    ref = _run(weights, x, tw, ids, False, False, "swigluoai")
+    tw2 = tw.copy()
+    tw2[0, 0] = 0.0
+    out = _run(weights, x, tw2, ids, True, False, "swigluoai")
+    assert not np.array_equal(np.asarray(out, np.float32), np.asarray(ref, np.float32))
