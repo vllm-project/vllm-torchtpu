@@ -448,3 +448,121 @@ def test_gqa_5d_gate_dispatch_and_guards(monkeypatch):
         g(torch.zeros(128), torch.zeros((128, 256), dtype=torch.bfloat16))
         assert calls_5d == []
         assert calls_2d == [128]
+
+
+def test_wrap_gdn_raw_qkvz_and_3d_routing(monkeypatch):
+    import types
+
+    calls_3d = []
+    calls_2d = []
+
+    def _fake_3d(x, z_src, weight, eps, z_offset):
+        del weight, eps
+        calls_3d.append((x.shape, z_src.shape, z_offset))
+        return (
+            torch.zeros(x.shape, dtype=torch.float8_e4m3fn),
+            torch.ones(x.shape[0], dtype=torch.float32),
+        )
+
+    def _fake_2d(x, z, weight, eps):
+        del weight, eps
+        calls_2d.append((x.shape, z.shape))
+        return (
+            torch.zeros(x.shape, dtype=torch.float8_e4m3fn),
+            torch.ones((x.shape[0], 1), dtype=torch.float32),
+        )
+
+    monkeypatch.setattr(mod, "_get_rmsnorm_gated_3d_op", lambda: _fake_3d)
+    monkeypatch.setattr(mod, "_get_rmsnorm_gated_op", lambda: _fake_2d)
+    monkeypatch.setattr(
+        mod,
+        "_get_fp8_dot_op",
+        lambda: (
+            lambda xq, xs, w, ws: torch.zeros(
+                (xq.shape[0], w.shape[1]), dtype=torch.bfloat16
+            )
+        ),
+    )
+
+    def _make_gdn(qkv_dim=5120, pcp_cfg=False, pcp_active=False, n_v=48, tp=2):
+        local_v = n_v // tp
+        out_in = local_v * 128
+        g = _fake_gdn_attn(num_v_heads=n_v, tp_size=tp, head_v_dim=128)
+        g.head_k_dim = 128
+        g.value_dim = n_v * 128
+        g.kv_cache = None
+        g._pcp_streaming_configured = pcp_cfg
+        g._has_active_pooled_pcp_state = lambda _kv: pcp_active
+        g.tp_head_geometry = types.SimpleNamespace(
+            local_conv_dim=lambda _dk, _dv: qkv_dim
+        )
+        g.in_proj_qkvz = lambda h: (
+            torch.zeros((h.shape[0], qkv_dim + out_in), dtype=h.dtype),
+            None,
+        )
+        g.in_proj_ba = lambda h: (
+            torch.zeros((h.shape[0], 2 * local_v), dtype=h.dtype),
+            None,
+        )
+        g.proj_calls = []
+        g.eager_calls = []
+
+        def _fwd_proj(mq, z, b, a):
+            del b, a
+            g.proj_calls.append((mq.shape, z.shape))
+            core = torch.zeros((mq.shape[0], local_v, 128), dtype=mq.dtype)
+            return g._apply_output_projection(core, z, mq.shape[0])
+
+        def _orig_fwd(h):
+            g.eager_calls.append(h.shape[0])
+            return torch.zeros((h.shape[0], 256), dtype=h.dtype)
+
+        g.forward_projected = _fwd_proj
+        g.forward = _orig_fwd
+        return g
+
+    gdn = _make_gdn()
+    assert mod._wrap_gdn_output_proj(gdn, min_rows=128)
+    assert gdn._tpu_fused_gdn_qkvz_3d_enabled
+    # M=128 and M=256 bypass split([5120, 3072]) and pass raw [M, 8192]
+    gdn.forward(torch.zeros((128, 256), dtype=torch.bfloat16))
+    gdn.forward(torch.zeros((256, 256), dtype=torch.bfloat16))
+    # M=64 falls back to orig_forward
+    gdn.forward(torch.zeros((64, 256), dtype=torch.bfloat16))
+    assert gdn.proj_calls == [
+        ((128, 8192), (128, 8192)),
+        ((256, 8192), (256, 8192)),
+    ]
+    assert gdn.eager_calls == [64]
+    assert calls_3d == [
+        ((128, 3072), (128, 8192), 5120),
+        ((256, 3072), (256, 8192), 5120),
+    ]
+    # Direct already-sliced z at M=128 uses 3-D x with z_offset=0; M=136 uses 2-D
+    calls_3d.clear()
+    gdn._apply_output_projection(
+        torch.zeros((128, 24, 128), dtype=torch.bfloat16),
+        torch.zeros((128, 24, 128), dtype=torch.bfloat16),
+        128,
+    )
+    gdn._apply_output_projection(
+        torch.zeros((136, 24, 128), dtype=torch.bfloat16),
+        torch.zeros((136, 24, 128), dtype=torch.bfloat16),
+        136,
+    )
+    assert calls_3d == [((128, 3072), (128, 3072), 0)]
+    assert calls_2d == [((136, 3072), (136, 3072))]
+
+    # Guarded configs: unaligned qkv_dim, PCP configured, non-multiple-of-8 local heads
+    for bad_kw in ({"qkv_dim": 5184}, {"pcp_cfg": True}, {"n_v": 24, "tp": 2}):
+        gb = _make_gdn(**bad_kw)
+        assert mod._wrap_gdn_output_proj(gb, min_rows=128)
+        assert not gb._tpu_fused_gdn_qkvz_3d_enabled
+        gb.forward(torch.zeros((256, 256), dtype=torch.bfloat16))
+        assert gb.eager_calls == [256]
+
+    # Active pooled PCP state falls back cleanly at runtime
+    gp = _make_gdn(pcp_active=True)
+    assert mod._wrap_gdn_output_proj(gp, min_rows=128)
+    gp.forward(torch.zeros((256, 256), dtype=torch.bfloat16))
+    assert gp.eager_calls == [256]

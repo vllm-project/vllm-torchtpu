@@ -252,11 +252,18 @@ class In2DBufferedRef(BaseBufferedRef):
         sem = self.sem_recvs.at[slot]
         vmem_ref = cast(jax.Ref, self.window_ref.at[slot])
         p_id = grid_indices[0]
+        cols = vmem_ref.shape[1]
+        use_col_slice = src_ref.shape[1] > cols
 
         if self.cfg.mode == config.GDNMode.BATCHED:
             tile_rows = self.cfg.seq_tile_size * self.cfg.chunk_size
+            src_slice = (
+                src_ref.at[pl.ds(p_id * tile_rows, tile_rows), pl.ds(0, cols)]
+                if use_col_slice
+                else src_ref.at[pl.ds(p_id * tile_rows, tile_rows)]
+            )
             pltpu.make_async_copy(
-                src_ref.at[pl.ds(p_id * tile_rows, tile_rows)],
+                src_slice,
                 vmem_ref.at[pl.ds(0, tile_rows)],
                 sem,
             ).start()
@@ -268,8 +275,13 @@ class In2DBufferedRef(BaseBufferedRef):
         ar = self.row_align
         r_aligned = (r_base // ar) * ar
         d_aligned = ((dma_size + ar - 1) // ar) * ar
+        src_slice = (
+            src_ref.at[pl.ds(r_aligned, d_aligned), pl.ds(0, cols)]
+            if use_col_slice
+            else src_ref.at[pl.ds(r_aligned, d_aligned)]
+        )
         pltpu.make_async_copy(
-            src_ref.at[pl.ds(r_aligned, d_aligned)],
+            src_slice,
             vmem_ref.at[pl.ds(0, d_aligned)],
             sem,
         ).start()

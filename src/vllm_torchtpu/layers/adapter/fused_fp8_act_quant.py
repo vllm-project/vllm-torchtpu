@@ -37,6 +37,7 @@ Controlled via ``TPU_FUSED_FP8_MLP``:
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 from threading import Lock
 from typing import Any, cast
@@ -351,6 +352,112 @@ def _rmsnorm_gated_fp8_quant_jax(
     )(x, z, weight)
 
 
+def _rmsnorm_gated_3d_raw_z_jax(
+    x: jax.Array,
+    z_src: jax.Array,
+    weight: jax.Array,
+    eps: float,
+    z_offset: int,
+) -> tuple[jax.Array, jax.Array]:
+    """Fuse GDN 3-D [M, H, D] output + optional raw qkvz tail slice + FP8 quant.
+
+    Reshaping ``x`` back to ``(num_rows, num_heads, head_dim)`` lets XLA cancel
+    the inverse against GDN v3's output flatten, eliminating the HBM
+    ``{3,2,1,0}->{3,1,2,0}`` sublane transpose copy, while reading ``z`` from
+    ``z_src[:, z_offset : z_offset + width]`` via tiled ``BlockSpec``s lets XLA
+    DCE the ``mixed_qkvz`` tail slice copy (bit-exact vs the 2-D kernel).
+    """
+    num_rows, width = x.shape
+    head_dim = weight.shape[0]
+    if (
+        head_dim % _COL_ALIGN != 0
+        or width % head_dim != 0
+        or num_rows < _COL_ALIGN
+        or num_rows % _COL_ALIGN != 0
+    ):
+        raise ValueError(
+            f"Unsupported shape x={x.shape}, weight={weight.shape} "
+            "for fused_rmsnorm_gated_fp8_quant_3d."
+        )
+    num_heads = width // head_dim
+    if num_heads < _ROW_ALIGN or num_heads % _ROW_ALIGN != 0:
+        raise ValueError(
+            f"Unsupported num_heads={num_heads} for fused_rmsnorm_gated_fp8_quant_3d."
+        )
+    if (
+        z_offset < 0
+        or z_src.ndim != 2
+        or z_src.shape[0] != num_rows
+        or z_src.shape[1] < z_offset + width
+    ):
+        raise ValueError(
+            f"Unsupported z_src={z_src.shape} with z_offset={z_offset}, width={width}."
+        )
+    g = math.gcd(z_offset, width) if z_offset > 0 else width
+    n_z = width // g
+    if g % _COL_ALIGN != 0 or n_z > 8:
+        raise ValueError(
+            f"Unaligned z_offset={z_offset} for width={width} (gcd={g}, n_z={n_z})."
+        )
+    z_start = z_offset // g
+    if num_rows <= 512 and _COL_ALIGN * width * 10 <= _VMEM_BUDGET_BYTES:
+        bm = _COL_ALIGN
+    else:
+        bm = _pick_bm(num_rows, width, 10)
+    if bm == 0 or not _use_1d_scale(bm):
+        raise ValueError(
+            f"Unsupported shape {x.shape} for fused_rmsnorm_gated_fp8_quant_3d."
+        )
+    x_3d = x.reshape(num_rows, num_heads, head_dim)
+    inv_d = 1.0 / float(head_dim)
+
+    def _kernel(*refs):
+        xt = jnp.swapaxes(refs[0][...], 0, 1)
+        z_parts = [r[...].astype(jnp.float32) for r in refs[1 : 1 + n_z]]
+        zf = jnp.concatenate(z_parts, axis=-1) if n_z > 1 else z_parts[0]
+        wh = refs[1 + n_z][...].astype(jnp.float32)[None, :]
+        xq_ref, sc_ref = refs[2 + n_z], refs[3 + n_z]
+        sz = zf * jax.nn.sigmoid(zf)
+        parts = []
+        for h in range(num_heads):
+            xf = xt[h].astype(jnp.float32)
+            msq = jnp.sum(xf * xf, axis=-1, keepdims=True) * inv_d
+            s = h * head_dim
+            parts.append(
+                (xf * jax.lax.rsqrt(msq + eps) * wh * sz[:, s : s + head_dim])
+                .astype(jnp.bfloat16)
+                .astype(jnp.float32)
+            )
+        y = jnp.concatenate(parts, axis=-1)
+        amax = jnp.max(jnp.abs(y), axis=-1, keepdims=True)
+        sc = amax * _INV_FP8_E4M3_MAX
+        sc = jnp.where(sc == 0.0, 1.0, sc)
+        xq_ref[...] = jnp.clip(y / sc, -_FP8_E4M3_MAX, _FP8_E4M3_MAX).astype(
+            jnp.float8_e4m3fn
+        )
+        sc_ref[...] = sc[:, 0]
+
+    in_specs = (
+        [pl.BlockSpec((bm, num_heads, head_dim), lambda i: (i, 0, 0))]
+        + [pl.BlockSpec((bm, g), lambda i, k=k: (i, z_start + k)) for k in range(n_z)]
+        + [pl.BlockSpec((head_dim,), lambda i: (0,))]
+    )
+    return pl.pallas_call(
+        _kernel,
+        out_shape=(
+            jax.ShapeDtypeStruct((num_rows, width), jnp.float8_e4m3fn),
+            jax.ShapeDtypeStruct((num_rows,), jnp.float32),
+        ),
+        grid=(num_rows // bm,),
+        in_specs=in_specs,
+        out_specs=[
+            pl.BlockSpec((bm, width), lambda i: (i, 0)),
+            pl.BlockSpec((bm,), lambda i: (i,)),
+        ],
+        compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
+    )(x_3d, *([z_src] * n_z), weight)
+
+
 def _sigmoid_gate_fp8_quant_jax(
     attn_out: jax.Array,
     gate: jax.Array,
@@ -509,6 +616,7 @@ _silu_mul_op: Callable[..., Any] | None = None
 _add_rmsnorm_op: Callable[..., Any] | None = None
 _add_rmsnorm_bf16_op: Callable[..., Any] | None = None
 _rmsnorm_gated_op: Callable[..., Any] | None = None
+_rmsnorm_gated_3d_op: Callable[..., Any] | None = None
 _sigmoid_gate_op: Callable[..., Any] | None = None
 _sigmoid_gate_5d_op: Callable[..., Any] | None = None
 _fp8_dot_op: Callable[..., Any] | None = None
@@ -636,6 +744,36 @@ def _get_rmsnorm_gated_op() -> Callable[..., Any]:
 
         op.register_fake(_fake)
         _rmsnorm_gated_op = op
+        return op
+
+
+def _get_rmsnorm_gated_3d_op() -> Callable[..., Any]:
+    global _rmsnorm_gated_3d_op
+    if _rmsnorm_gated_3d_op is not None:
+        return _rmsnorm_gated_3d_op
+    with _op_lock:
+        if _rmsnorm_gated_3d_op is not None:
+            return _rmsnorm_gated_3d_op
+        op = pallas.jax_op(
+            "pallas::fused_rmsnorm_gated_fp8_quant_3d", _rmsnorm_gated_3d_raw_z_jax
+        )
+
+        def _fake(
+            x: torch.Tensor,
+            z_src: torch.Tensor,
+            weight: torch.Tensor,
+            eps: float,
+            z_offset: int,
+        ):
+            del z_src, weight, eps, z_offset
+            m, k = x.shape
+            return (
+                torch.empty((m, k), dtype=torch.float8_e4m3fn, device=x.device),
+                torch.empty((m,), dtype=torch.float32, device=x.device),
+            )
+
+        op.register_fake(_fake)
+        _rmsnorm_gated_3d_op = op
         return op
 
 
@@ -1057,10 +1195,49 @@ def _wrap_gdn_output_proj(attn: torch.nn.Module, min_rows: int) -> bool:
     if cast(torch.Tensor, out_proj_m.weight).shape[0] != out_in_dim:
         return False
 
+    attn_m = cast(Any, attn)
     norm_m = cast(Any, norm)
     eps = float(norm_m.eps)
     reduce_results = bool(out_proj_m.reduce_results and out_proj_m.tp_size > 1)
+    can_3d_out = (
+        local_num_v_heads >= _ROW_ALIGN
+        and local_num_v_heads % _ROW_ALIGN == 0
+        and _COL_ALIGN * out_in_dim * 10 <= _VMEM_BUDGET_BYTES
+    )
+    qkv_size = 0
+    can_raw_qkvz = False
+    if (
+        can_3d_out
+        and not hasattr(attn_m, "in_proj_qkv")
+        and getattr(attn_m, "in_proj_qkvz", None) is not None
+        and getattr(attn_m, "in_proj_ba", None) is not None
+        and hasattr(attn_m, "kv_cache")
+        and callable(getattr(attn_m, "_has_active_pooled_pcp_state", None))
+        and not bool(getattr(attn_m, "_pcp_streaming_configured", False))
+        and callable(getattr(attn_m, "forward_projected", None))
+    ):
+        geom = getattr(attn_m, "tp_head_geometry", None)
+        head_k_dim = getattr(attn_m, "head_k_dim", None)
+        value_dim = getattr(attn_m, "value_dim", None)
+        if (
+            geom is not None
+            and callable(getattr(geom, "local_conv_dim", None))
+            and type(head_k_dim) is int
+            and head_k_dim > 0
+            and type(value_dim) is int
+            and value_dim == out_in_dim * tp_size
+        ):
+            cand_qkv = int(geom.local_conv_dim(head_k_dim, head_v_dim))
+            if cand_qkv > 0 and cand_qkv % _COL_ALIGN == 0:
+                g = math.gcd(cand_qkv, out_in_dim)
+                if g % _COL_ALIGN == 0 and (out_in_dim // g) <= 8:
+                    qkv_size = cand_qkv
+                    can_raw_qkvz = True
+    expected_qkvz_dim = qkv_size + out_in_dim
+    raw_min_rows = max(min_rows, _COL_ALIGN)
+
     rmsnorm_gated_op = _get_rmsnorm_gated_op()
+    rmsnorm_gated_3d_op = _get_rmsnorm_gated_3d_op() if can_3d_out else None
     fp8_dot_op = _get_fp8_dot_op()
 
     def _fused_apply_output_projection(
@@ -1068,6 +1245,12 @@ def _wrap_gdn_output_proj(attn: torch.nn.Module, min_rows: int) -> bool:
         z: torch.Tensor,
         num_tokens: int,
     ) -> torch.Tensor:
+        is_raw_qkvz = (
+            can_raw_qkvz
+            and isinstance(num_tokens, int)
+            and isinstance(z, torch.Tensor)
+            and z.shape == (num_tokens, expected_qkvz_dim)
+        )
         if (
             isinstance(num_tokens, int)
             and num_tokens >= min_rows
@@ -1078,24 +1261,85 @@ def _wrap_gdn_output_proj(attn: torch.nn.Module, min_rows: int) -> bool:
         ):
             shape_3d = (num_tokens, local_num_v_heads, head_v_dim)
             shape_2d = (num_tokens, out_in_dim)
-            if core_attn_out.shape in (shape_3d, shape_2d) and z.shape in (
-                shape_3d,
-                shape_2d,
-            ):
-                xq, xs = rmsnorm_gated_op(
-                    core_attn_out.reshape(num_tokens, out_in_dim),
-                    z.reshape(num_tokens, out_in_dim),
-                    norm_m.weight,
-                    eps,
-                )
-                out = fp8_dot_op(xq, xs, out_proj_m.weight, out_proj_m.weight_scale)
-                if reduce_results:
-                    out = tensor_model_parallel_all_reduce(out)
-                return out
+            if core_attn_out.shape in (shape_3d, shape_2d):
+                if (
+                    is_raw_qkvz
+                    and rmsnorm_gated_3d_op is not None
+                    and num_tokens >= raw_min_rows
+                    and num_tokens % _COL_ALIGN == 0
+                ):
+                    xq, xs = rmsnorm_gated_3d_op(
+                        core_attn_out.reshape(num_tokens, out_in_dim),
+                        z,
+                        norm_m.weight,
+                        eps,
+                        qkv_size,
+                    )
+                elif z.shape in (shape_3d, shape_2d):
+                    if (
+                        rmsnorm_gated_3d_op is not None
+                        and num_tokens >= _COL_ALIGN
+                        and num_tokens % _COL_ALIGN == 0
+                    ):
+                        xq, xs = rmsnorm_gated_3d_op(
+                            core_attn_out.reshape(num_tokens, out_in_dim),
+                            z.reshape(num_tokens, out_in_dim),
+                            norm_m.weight,
+                            eps,
+                            0,
+                        )
+                    else:
+                        xq, xs = rmsnorm_gated_op(
+                            core_attn_out.reshape(num_tokens, out_in_dim),
+                            z.reshape(num_tokens, out_in_dim),
+                            norm_m.weight,
+                            eps,
+                        )
+                else:
+                    xq = xs = None
+                if xq is not None:
+                    out = fp8_dot_op(xq, xs, out_proj_m.weight, out_proj_m.weight_scale)
+                    if reduce_results:
+                        out = tensor_model_parallel_all_reduce(out)
+                    return out
+        if is_raw_qkvz:
+            z = z[:, qkv_size:].reshape(num_tokens, local_num_v_heads, head_v_dim)
         return orig_apply(core_attn_out, z, num_tokens)
 
-    cast(Any, attn)._apply_output_projection = _fused_apply_output_projection
-    cast(Any, attn)._tpu_fused_fp8_out_wrapped = True
+    if can_raw_qkvz:
+        orig_forward = attn_m.forward
+
+        def _fused_gdn_forward(hidden_states: torch.Tensor) -> torch.Tensor:
+            if attn_m._has_active_pooled_pcp_state(attn_m.kv_cache):
+                return orig_forward(hidden_states)
+            num_tokens = hidden_states.size(0)
+            if (
+                isinstance(num_tokens, int)
+                and num_tokens >= raw_min_rows
+                and num_tokens % _COL_ALIGN == 0
+                and hidden_states.dtype == torch.bfloat16
+            ):
+                mixed_qkvz, _ = attn_m.in_proj_qkvz(hidden_states)
+                ba, _ = attn_m.in_proj_ba(hidden_states)
+                b, a = ba.chunk(2, dim=-1)
+                b = b.contiguous()
+                a = a.contiguous()
+                if (
+                    mixed_qkvz.ndim == 2
+                    and mixed_qkvz.dtype == torch.bfloat16
+                    and mixed_qkvz.shape == (num_tokens, expected_qkvz_dim)
+                ):
+                    return attn_m.forward_projected(mixed_qkvz, mixed_qkvz, b, a)
+                mixed_qkv, z = mixed_qkvz.split([qkv_size, out_in_dim], dim=-1)
+                z = z.reshape(num_tokens, local_num_v_heads, head_v_dim)
+                return attn_m.forward_projected(mixed_qkv, z, b, a)
+            return orig_forward(hidden_states)
+
+        attn_m.forward = _fused_gdn_forward
+
+    attn_m._apply_output_projection = _fused_apply_output_projection
+    attn_m._tpu_fused_fp8_out_wrapped = True
+    attn_m._tpu_fused_gdn_qkvz_3d_enabled = can_raw_qkvz
     return True
 
 
@@ -1229,11 +1473,14 @@ def patch_fused_fp8_mlp(model: torch.nn.Module) -> int:
                 patched_silu_only += 1
 
     gdn_out_patched = 0
+    gdn_qkvz_3d_patched = 0
     gqa_out_patched = 0
     if mode in ("outproj", "full"):
         for module in model.modules():
             if _wrap_gdn_output_proj(module, min_rows=min_rows):
                 gdn_out_patched += 1
+                if getattr(module, "_tpu_fused_gdn_qkvz_3d_enabled", False):
+                    gdn_qkvz_3d_patched += 1
             elif _wrap_gqa_output_proj(module, min_rows=min_rows):
                 gqa_out_patched += 1
 
@@ -1242,7 +1489,7 @@ def patch_fused_fp8_mlp(model: torch.nn.Module) -> int:
         logger.info(
             "TPU_FUSED_FP8_MLP=%s: patched %d decoder layer(s) "
             "(gqa_in=%d, gdn_in=%d), %d standalone MLP(s), and "
-            "output proj (gdn_out=%d, gqa_out=%d) "
+            "output proj (gdn_out=%d, gdn_qkvz_3d=%d, gqa_out=%d) "
             "(active for 2-D bf16 batches M >= %d, M %% %d == 0).",
             mode,
             patched_layers,
@@ -1250,6 +1497,7 @@ def patch_fused_fp8_mlp(model: torch.nn.Module) -> int:
             gdn_in_patched,
             patched_silu_only,
             gdn_out_patched,
+            gdn_qkvz_3d_patched,
             gqa_out_patched,
             min_rows,
             _ROW_ALIGN,

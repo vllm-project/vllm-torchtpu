@@ -446,6 +446,7 @@ def outer_kernel(
     sem_stream: Any | None = None,
     *,
     cfg: config.GDNConfig,
+    zero_tail_rows: bool = False,
 ):
     """Setup memory allocations and emit pipeline for running inner_kernel."""
     if cfg.is_shared:
@@ -619,6 +620,48 @@ def outer_kernel(
             def _drain(slot=c, n=cnt):
                 wait_ref = stage_view.at[slot, pl.ds(0, n), 0]
                 pltpu.make_async_copy(wait_ref, wait_ref, sem_stream.at[slot]).wait()
+
+    if zero_tail_rows:
+        last_p = jnp.maximum(num_tiles - 1, 0)
+        valid_rows = jnp.int32(0)
+        for idx in range(cfg.seq_tile_size):
+            end_r = (
+                metadata_ref.p_id_to_r_base[last_p, idx]
+                + metadata_ref.p_id_to_r_size[last_p, idx]
+            )
+            valid_rows = jnp.maximum(valid_rows, end_r)
+        valid_rows = jnp.where(num_tiles > 0, valid_rows, jnp.int32(0))
+
+        @pl.when(valid_rows < cfg.batch_size)
+        def _zero_tail():
+            chunk_r = min(16, cfg.batch_size)
+
+            @pl.with_scoped(
+                z_buf=pltpu.VMEM(
+                    (chunk_r, cfg.num_v_heads, cfg.v_head_dim), cfg.dtypes.act_out
+                ),
+                z_sem=pltpu.SemaphoreType.DMA,
+            )
+            def _fill_zero(z_buf, z_sem):
+                z_buf[...] = jnp.zeros(z_buf.shape, dtype=cfg.dtypes.act_out)
+
+                def _cond(pos):
+                    return pos < cfg.batch_size
+
+                def _body(pos):
+                    n = jnp.minimum(chunk_r, cfg.batch_size - pos)
+                    cp = pltpu.make_async_copy(
+                        z_buf.at[pl.ds(0, n)],
+                        out_ref.at[pl.ds(pos, n)],
+                        z_sem,
+                    )
+                    cp.start()
+                    cp.wait()
+                    return pos + n
+
+                jax.lax.while_loop(_cond, _body, valid_rows)
+
+            _fill_zero()
 
 
 FUSED_CONV1D_GDN_STATIC_ARGNAMES: tuple[str, ...] = (
@@ -833,7 +876,9 @@ def fused_conv1d_gdn(
         raise ValueError(f"beta_scale must be positive; got {beta_scale}.")
 
     num_seqs = state_indices.size
-    batch_size, dim = qkv_raw.shape
+    batch_size, qkv_cols = qkv_raw.shape
+    dim = conv_weight.shape[0]
+    assert qkv_cols >= dim, f"Expected qkv width >= {dim}, got {qkv_cols}."
     assert conv_weight.shape == (dim, 1, kernel_size)
     if conv_bias is not None:
         assert conv_bias.shape == (dim,)
@@ -1121,7 +1166,8 @@ def fused_conv1d_gdn(
 
         in_out_spec = None
         out_shape = cfg.get_out_shape()
-        if in_act is None and zero_initialize_out:
+        zero_tail_rows = use_2d_act and in_act is None and zero_initialize_out
+        if in_act is None and zero_initialize_out and not zero_tail_rows:
             in_act = jnp.zeros_like(out_shape)
         if in_act is not None:
             out_shape = in_act
@@ -1131,7 +1177,7 @@ def fused_conv1d_gdn(
         vmem_limit_bytes = config.GDNConfig.get_vmem_limit_bytes(window_size)
 
         return pl.pallas_call(
-            functools.partial(outer_kernel, cfg=cfg),
+            functools.partial(outer_kernel, cfg=cfg, zero_tail_rows=zero_tail_rows),
             out_shape=(out_shape, in_states),
             in_specs=(
                 metadata_spec,
@@ -1172,6 +1218,7 @@ def fused_conv1d_gdn(
         and batch_padding_size == 0
         and d_k % num_lanes == 0
         and d_v % num_lanes == 0
+        and (qkv_cols == dim or dim % num_lanes == 0)
         and jnp.dtype(compute_precision) == jnp.float32
         and raw_act_dtype in (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float32))
         and a_raw.dtype == b_raw.dtype == qkv_raw.dtype
@@ -1219,12 +1266,15 @@ def fused_conv1d_gdn(
                 prefill_ckpt_indices=prefill_ckpt_indices,
             )
             seq_ids = jnp.arange(num_seqs + 1)
-            starts_ok = jnp.all(
-                (
-                    jnp.where(seq_ids < distribution[-1], query_start_loc, 0)
-                    % row_align_2d
-                )
-                == 0
+            starts_ok = jnp.logical_and(
+                query_start_loc[0] == 0,
+                jnp.all(
+                    (
+                        jnp.where(seq_ids < distribution[-1], query_start_loc, 0)
+                        % row_align_2d
+                    )
+                    == 0
+                ),
             )
             if prefill_ckpt_offsets is not None:
                 starts_ok = jnp.logical_and(
@@ -1297,7 +1347,8 @@ def fused_conv1d_gdn(
                 )
 
         def _run_3d(st_in, q_, b_, a_):
-            q3, b3, a3 = _prepare_3d_act(q_, b_, a_)
+            q3_in = q_[:, :dim] if q_.shape[1] > dim else q_
+            q3, b3, a3 = _prepare_3d_act(q3_in, b_, a_)
             oa, os = None, st_in
             if not prefill_only:
                 oa, os = call_kernel(
@@ -1371,7 +1422,8 @@ def fused_conv1d_gdn(
                 a_raw,
             )
     else:
-        q3, b3, a3 = _prepare_3d_act(qkv_raw, b_raw, a_raw)
+        q3_in = qkv_raw[:, :dim] if qkv_cols > dim else qkv_raw
+        q3, b3, a3 = _prepare_3d_act(q3_in, b_raw, a_raw)
         out_act, out_states = None, states
         if not prefill_only:
             out_act, out_states = call_kernel(
