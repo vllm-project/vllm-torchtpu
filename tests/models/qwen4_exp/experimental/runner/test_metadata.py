@@ -36,7 +36,6 @@ from vllm_torchtpu.models.qwen4_exp.experimental.runner.metadata import (
     stage_block_table_uploads,
 )
 
-
 # The served reference config's metadata switches (c1-c32).
 SERVED_ENV = (
     "VLLM_TPU_BLOCK_TABLE_UPLOAD_REUSE",
@@ -429,7 +428,9 @@ class TestStagedMetadataCopy:
         assert bt._tpu_version == am._BLOCK_TABLE_VERSION[0]
 
     @pytest.mark.parametrize("class_gather", ["0", "1"])
-    def test_staged_walk_class_gather_matches_per_group(self, class_gather, monkeypatch):
+    def test_staged_walk_class_gather_matches_per_group(
+        self, class_gather, monkeypatch
+    ):
         """Class-batched mamba gathers (and the per-group gathers with
         VLLM_TPU_STAGED_WALK_CLASS_GATHER off) produce bit-identical results
         across multiple distinct (num_blocks, block_size) geometries compared

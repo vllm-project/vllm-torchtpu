@@ -60,6 +60,8 @@ NEW_METHODS = {
     "_precompile_spec_tail",
     "_sample_spec_verify_fused",
     "_precompile_verify_fused",
+    "_steady_decode_lookup",
+    "_steady_walk_margin",
 }
 
 

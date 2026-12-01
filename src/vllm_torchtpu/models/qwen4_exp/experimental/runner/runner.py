@@ -63,11 +63,21 @@ from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v4.deepseek_v4_indexer imp
 )
 from vllm_torchtpu.layers.adapter.sample.rejection_sampler import RejectionSampler
 from vllm_torchtpu.layers.adapter.token_padding import TokenPaddingState
-from vllm_torchtpu.layers.core.attention_metadata import stage_h2d_upload
+from vllm_torchtpu.layers.core.attention_metadata import (
+    AttentionMetadataBuilderContext,
+    stage_h2d_upload,
+)
+from vllm_torchtpu.layers.core.sequence_layout import (
+    DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR,
+    SequenceLayoutKind,
+)
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.qwen4_exp.experimental import envs
 from vllm_torchtpu.models.qwen4_exp.experimental.compilation.direct_dispatch import (
     tpu_compile as _tpu_compile,
+)
+from vllm_torchtpu.models.qwen4_exp.experimental.runner import (
+    steady_decode_metadata as steady_md,
 )
 from vllm_torchtpu.models.qwen4_exp.experimental.runner import verify
 from vllm_torchtpu.runner import (
@@ -82,6 +92,7 @@ from vllm_torchtpu.runner.tpu_pooling import (
 )
 from vllm_torchtpu.runner.tpu_runner import (
     TPUModelRunner,
+    _compute_num_reqs_in_chunk,
     _get_padded_num_reqs_with_upper_limit,
     _get_padded_token_len,
     _rollback_offsets_migrate,
@@ -95,6 +106,7 @@ from vllm_torchtpu.runner.tpu_runner_async_output import (
     AsyncTPUCopyState,
     AsyncTPUModelRunnerOutput,
     LogprobsChunk,
+    compiled_subtract_num_rejected_tokens,
 )
 from vllm_torchtpu.runner.vllm_v1.spec_decode.ngram_proposer import NgramProposer
 from vllm_torchtpu.spec_decode.dflash import DFlashProposer
@@ -299,6 +311,24 @@ class SinkStageTiming(RunnerStageTiming):
             self._cpu_samples.append((self._rank, stage, cpu_elapsed))
 
 
+def fill_step_seq_lens(
+    seq_lens_np, num_computed, num_scheduled, *, zero_padded: bool = False
+) -> None:
+    """This step's per-request sequence lengths; with ``zero_padded`` also zero
+    for every padded slot.
+
+    Without it the padded slots keep the lengths of earlier, longer steps.
+    Kernels mask them by their zero query length, but a batch-wide maximum (the
+    QSA indexer's short-context / visible-group bypass, ``max(seq_lens) //
+    ratio <= k``) reads the stale values and can take the scored path for a
+    short step (VLLM_TPU_ZERO_PADDED_SEQ_LENS).
+    """
+    n = len(num_scheduled)
+    seq_lens_np[:n] = num_computed + num_scheduled
+    if zero_padded:
+        seq_lens_np[n:] = 0
+
+
 class Qwen38Runner(TPUModelRunner):
     """`TPUModelRunner` with the Qwen3.8-Flash step changes (module docstring)."""
 
@@ -311,6 +341,9 @@ class Qwen38Runner(TPUModelRunner):
         super().__init__(*args, **kwargs)
         # #2723: stage timings are recorded only with a KV connector sink.
         self._stage_timing = SinkStageTiming(int(self._stage_timing._rank))
+        # VLLM_TPU_STEADY_DECODE_METADATA: the previous chunk's reusable
+        # batch-shape products (runner/steady_decode_metadata.py).
+        self._steady_decode_cache = steady_md.SteadyDecodeMetadataCache()
 
     def _on_dynamo_reset(self) -> None:
         # VLLM_TPU_DIRECT_DISPATCH: the direct calls call graphs the reset
@@ -1299,6 +1332,725 @@ class Qwen38Runner(TPUModelRunner):
                 synchronize_tensors(fn(*args, self._num_reqs_tensor(1)))
             else:
                 synchronize_tensors(fn(*args))
+
+    def _steady_decode_lookup(
+        self,
+        scheduler_output: "SchedulerOutput",
+        start_index: int,
+        num_reqs: int,
+        num_scheduled_tokens_per_req: np.ndarray,
+        use_max_model_len: bool,
+        rpa_num_decode_reqs: int,
+        num_windowed_reqs: int,
+    ) -> tuple["steady_md.SteadyDecodeEntry | None", tuple | None, np.ndarray | None]:
+        """VLLM_TPU_STEADY_DECODE_METADATA: (cached entry on a hit, this
+        chunk's key, its per-request draft counts). The key is None for
+        chunks the incremental path never handles (multi-chunk, prefill
+        pieces, request churn, PCP / mrope / LoRA); those always rebuild."""
+        cache = self._steady_decode_cache
+        key = None
+        num_draft = None
+        if (
+            not self.uses_mrope
+            and self.lora_config is None
+            and not self._pcp_enabled
+            and steady_md.scheduler_output_is_quiet(scheduler_output)
+        ):
+            req_ids = tuple(
+                self.input_batch.req_ids[start_index : start_index + num_reqs]
+            )
+            if self.speculative_config:
+                spec = scheduler_output.scheduled_spec_decode_tokens
+                num_draft = np.array(
+                    [len(spec.get(r, ())) for r in req_ids], dtype=np.int32
+                )
+            key = steady_md.steady_decode_key(
+                req_ids,
+                num_scheduled_tokens_per_req,
+                num_draft,
+                start_index=start_index,
+                batch_num_reqs=self.input_batch.num_reqs,
+                use_max_model_len=use_max_model_len,
+                target_num_reqs=(
+                    self.num_reqs_max_model_len
+                    if use_max_model_len
+                    else self.num_reqs_most_model_len
+                ),
+                padded_num_reqs=_get_padded_num_reqs_with_upper_limit(
+                    num_reqs, self.max_num_reqs
+                ),
+                rpa_num_decode_reqs=rpa_num_decode_reqs,
+                num_windowed_reqs=num_windowed_reqs,
+            )
+        return cache.lookup(key), key, num_draft
+
+    def _steady_walk_margin(self) -> int:
+        """Exclusive bound on how far below the host's optimistic seq_lens
+        the async spec path's on-device rejected-token subtract can move a
+        request (it removes at most the previous step's drafts)."""
+        if not self.speculative_config:
+            return 0
+        return int(self.speculative_config.num_speculative_tokens) + 1
+
+    def _refresh_smem_request_caps(
+        self, kv_cache_config: "KVCacheConfig | None" = None
+    ) -> None:
+        super()._refresh_smem_request_caps(kv_cache_config)
+        # VLLM_TPU_STEADY_DECODE_METADATA: the request caps key the cache.
+        cache = self.__dict__.get("_steady_decode_cache")
+        if cache is not None:
+            cache.invalidate()
+
+    def _prepare_inputs(
+        self,
+        scheduler_output: "SchedulerOutput",
+        start_index: int,
+        num_decode_reqs: int,
+        num_windowed_reqs: int | None = None,
+    ):
+        if num_windowed_reqs is None:
+            num_windowed_reqs = num_decode_reqs
+        assert self.reorder_batch_threshold is not None
+        rpa_num_decode_reqs = (
+            num_windowed_reqs if self.reorder_batch_threshold > 1 else num_decode_reqs
+        )
+        assert scheduler_output.total_num_scheduled_tokens > 0
+        num_reqs = self.input_batch.num_reqs
+        assert num_reqs > 0
+        assert start_index < num_reqs
+        self._wait_input_staging_fence()
+
+        # Get the number of scheduled tokens for each request.
+        use_max_model_len = self.most_model_len is None
+        num_scheduled_tokens_per_req = []
+        max_num_scheduled_tokens_all_reqs = 0
+        end_index = start_index
+
+        # Use either most_model_len or max_model_len depending on request size.
+        for i in range(start_index, num_reqs):
+            req_id = self.input_batch.req_ids[i]
+            assert req_id is not None
+            num_tokens = scheduler_output.num_scheduled_tokens[req_id]
+            if (
+                not use_max_model_len
+                and self.most_model_len is not None
+                and num_tokens > self.most_model_len
+            ):
+                use_max_model_len = True
+            num_scheduled_tokens_per_req.append(num_tokens)
+        if use_max_model_len:
+            chunk_capacity = self.num_reqs_max_model_len
+        else:
+            assert self.num_reqs_most_model_len is not None
+            chunk_capacity = self.num_reqs_most_model_len
+        chunk_num_reqs = _compute_num_reqs_in_chunk(
+            self, start_index, num_reqs, chunk_capacity, num_scheduled_tokens_per_req
+        )
+        num_scheduled_tokens_per_req = num_scheduled_tokens_per_req[:chunk_num_reqs]
+        end_index = start_index + chunk_num_reqs
+        max_num_scheduled_tokens_all_reqs = max(num_scheduled_tokens_per_req)
+        num_scheduled_tokens_per_req = np.array(
+            num_scheduled_tokens_per_req, dtype=np.int32
+        )
+        total_num_scheduled_tokens = sum(num_scheduled_tokens_per_req)
+        assert max_num_scheduled_tokens_all_reqs > 0
+
+        num_reqs = len(num_scheduled_tokens_per_req)
+
+        # VLLM_TPU_STEADY_DECODE_METADATA: None on every step it does not
+        # recognize as a repeat of the previous one (full rebuild).
+        steady = steady_key = steady_num_draft = None
+        if envs.VLLM_TPU_STEADY_DECODE_METADATA:
+            steady, steady_key, steady_num_draft = self._steady_decode_lookup(
+                scheduler_output,
+                start_index,
+                num_reqs,
+                num_scheduled_tokens_per_req,
+                use_max_model_len,
+                rpa_num_decode_reqs,
+                num_windowed_reqs,
+            )
+
+        pcp_planner = self.get_pcp_planner()
+        pcp_planner.reserve_host_token_capacity(self, int(total_num_scheduled_tokens))
+
+        if self.uses_mrope:
+            self._calc_mrope_positions(scheduler_output)
+
+        # Fast path for decode-only: all requests have exactly 1 token.
+        if max_num_scheduled_tokens_all_reqs == 1:
+            # Pure decode: each request schedules exactly 1 token.
+            # req_indices = [0, 1, ..., num_reqs-1]
+            req_indices = self.arange_np[start_index : start_index + num_reqs]
+            # positions = num_computed_tokens for each request
+            positions_np = self.positions_np[:num_reqs]
+            np.copyto(
+                positions_np,
+                self.input_batch.num_computed_tokens_cpu[
+                    start_index : start_index + num_reqs
+                ],
+            )
+            # token_indices = positions + req_index * max_model_len
+            token_indices = (
+                positions_np + req_indices * self.input_batch.token_ids_cpu.shape[1]
+            )
+            torch.index_select(
+                self.input_batch.token_ids_cpu_tensor.flatten(),
+                0,
+                torch.from_numpy(token_indices),
+                out=self.input_ids_cpu[:num_reqs],
+            )
+        else:
+            # General path: mixed prefill + decode.
+            if steady is not None and steady.req_indices is not None:
+                # Same per-request token counts as the previous step.
+                req_indices, arange = steady.req_indices, steady.arange
+            else:
+                # Get request indices.
+                req_indices = np.repeat(
+                    self.arange_np[start_index : start_index + num_reqs],
+                    num_scheduled_tokens_per_req,
+                )
+
+                # Get batched arange.
+                # E.g., [2, 5, 3] -> [0, 1, 0, 1, 2, 3, 4, 0, 1, 2]
+                arange = np.concatenate(
+                    [self.arange_np[:n] for n in num_scheduled_tokens_per_req]
+                )
+
+            # Get positions.
+            positions_np = self.positions_np[:total_num_scheduled_tokens]
+            np.add(
+                self.input_batch.num_computed_tokens_cpu[req_indices],
+                arange,
+                out=positions_np,
+            )
+
+            # Get token indices.
+            token_indices = (
+                positions_np + req_indices * self.input_batch.token_ids_cpu.shape[1]
+            )
+
+            torch.index_select(
+                self.input_batch.token_ids_cpu_tensor.flatten(),
+                0,
+                torch.from_numpy(token_indices),
+                out=self.input_ids_cpu[:total_num_scheduled_tokens],
+            )
+
+        # Prepare the attention metadata.
+        if steady is None:
+            self.query_start_loc_np[0] = 0
+            np.cumsum(
+                num_scheduled_tokens_per_req,
+                out=self.query_start_loc_np[1 : num_reqs + 1],
+            )
+            # Keep padded entries equal to the last valid location so padded
+            # requests have zero length instead of a negative q_len.
+            self.query_start_loc_np[num_reqs + 1 :] = self.query_start_loc_np[num_reqs]
+        # else: only this method writes the buffer, and the previous call (the
+        # cached step, same token counts) left exactly these values in it.
+        steady_hit = steady is not None
+        if steady is None and steady_key is not None:
+            # Seed the next step's cache with this step's count-only arrays.
+            steady = self._steady_decode_cache.seed(
+                steady_key,
+                req_indices=(
+                    req_indices if max_num_scheduled_tokens_all_reqs > 1 else None
+                ),
+                arange=arange if max_num_scheduled_tokens_all_reqs > 1 else None,
+                num_draft=steady_num_draft,
+            )
+
+        fill_step_seq_lens(
+            self.seq_lens_np,
+            self.input_batch.num_computed_tokens_cpu[
+                start_index : start_index + num_reqs
+            ],
+            num_scheduled_tokens_per_req,
+            zero_padded=envs.VLLM_TPU_ZERO_PADDED_SEQ_LENS,
+        )
+        if self._prefill_ckpt_units is not None:
+            assert self._prefill_ckpt_offsets_cpu is not None
+            self._prefill_ckpt_units.fill_offsets(
+                self._prefill_ckpt_offsets_cpu.numpy(),
+                self.seq_lens_np[:num_reqs],
+                num_scheduled_tokens_per_req,
+            )
+        self._check_attention_schedule(
+            num_reqs,
+            num_scheduled_tokens_per_req,
+            max(0, min(rpa_num_decode_reqs - start_index, num_reqs)),
+            use_max_model_len,
+        )
+
+        request_major_input_ids_cpu: torch.Tensor | None = None
+        if self._pcp_enabled and self._mtp_enabled:
+            # prepare_real() may repack input_ids_cpu in place. Preserve only
+            # the real request-major prefix before crossing that boundary.
+            request_major_input_ids_cpu = self.input_ids_cpu.narrow(
+                0, 0, int(total_num_scheduled_tokens)
+            ).clone()
+
+        if use_max_model_len:
+            target_num_reqs = self.num_reqs_max_model_len
+        else:
+            assert self.num_reqs_most_model_len is not None
+            target_num_reqs = self.num_reqs_most_model_len
+        padded_num_reqs = _get_padded_num_reqs_with_upper_limit(
+            num_reqs, self.max_num_reqs
+        )
+
+        prepare_kwargs = dict(
+            runner=self,
+            scheduler_output=scheduler_output,
+            start_index=start_index,
+            num_reqs=num_reqs,
+            num_scheduled_tokens_per_req=num_scheduled_tokens_per_req,
+            total_num_scheduled_tokens=int(total_num_scheduled_tokens),
+            use_max_model_len=use_max_model_len,
+            target_num_reqs=target_num_reqs,
+            padded_num_reqs=padded_num_reqs,
+        )
+        if self.pcp_manager is not None:
+            self.pcp_manager.prepare_real(**prepare_kwargs)
+            pcp_plan = self.pcp_manager.sharding_plan
+            layout_plan = None
+            layout_descriptor = DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR
+            meta_num_reqs = pcp_plan.local_num_reqs
+            global_num_tokens = pcp_plan.global_num_tokens
+            padded_total_num_scheduled_tokens = pcp_plan.global_padded_num_tokens
+            local_total_num_scheduled_tokens = pcp_plan.local_num_tokens
+            local_padded_total_num_scheduled_tokens = pcp_plan.local_padded_num_tokens
+            local_token_slice = pcp_plan.token_slice
+            logits_indices_cpu = pcp_plan.logits_indices_cpu
+            # Tokens are repacked rank-major, so there is no padding tail.
+            zero_pad_tail = False
+        else:
+            assert self.sequence_layout_planner is not None
+            layout_plan = self.sequence_layout_planner.prepare_real(**prepare_kwargs)
+            pcp_plan = None
+            layout_descriptor = layout_plan.descriptor
+            meta_num_reqs = num_reqs
+            global_num_tokens = layout_plan.global_num_tokens
+            padded_total_num_scheduled_tokens = layout_plan.global_padded_num_tokens
+            local_total_num_scheduled_tokens = layout_plan.local_num_tokens
+            local_padded_total_num_scheduled_tokens = (
+                layout_plan.local_padded_num_tokens
+            )
+            local_token_slice = layout_plan.token_slice
+            logits_indices_cpu = layout_plan.logits_indices_cpu
+            zero_pad_tail = layout_plan.kind is SequenceLayoutKind.ALL
+        self._last_sequence_layout_plan = layout_plan
+        request_major_input_ids = None
+        if self._pcp_enabled and self._mtp_enabled:
+            assert request_major_input_ids_cpu is not None
+            request_major_input_ids_cpu_padded = torch.zeros(
+                padded_total_num_scheduled_tokens,
+                dtype=request_major_input_ids_cpu.dtype,
+            )
+            request_major_input_ids_cpu_padded.narrow(0, 0, global_num_tokens).copy_(
+                request_major_input_ids_cpu
+            )
+            request_major_input_ids = request_major_input_ids_cpu_padded.to(
+                self.device, non_blocking=True
+            )
+        if zero_pad_tail:
+            # Zero out to avoid spurious values from prev iteration.
+            self.input_ids_cpu[
+                total_num_scheduled_tokens:padded_total_num_scheduled_tokens
+            ] = 0
+        self.input_ids = self.input_ids_cpu[local_token_slice].to(
+            self.device, non_blocking=True
+        )
+        if self.uses_mrope:
+            if zero_pad_tail:
+                self.mrope_positions.cpu[
+                    :, total_num_scheduled_tokens:padded_total_num_scheduled_tokens
+                ] = 0
+            self.position_ids = self.mrope_positions.cpu[:, local_token_slice].to(
+                self.device, non_blocking=True
+            )
+        else:
+            self.position_ids = self.positions_cpu[local_token_slice].to(
+                self.device, non_blocking=True
+            )
+        if use_max_model_len:
+            seq_lens = self.seq_lens_cpu[: self.num_reqs_max_model_len].to(
+                self.device, non_blocking=True
+            )
+            target_num_reqs = self.num_reqs_max_model_len
+        else:
+            assert self.num_reqs_most_model_len is not None
+            seq_lens = self.seq_lens_cpu[: self.num_reqs_most_model_len].to(
+                self.device, non_blocking=True
+            )
+            target_num_reqs = self.num_reqs_most_model_len
+
+        # Async spec: seq_lens/positions were advanced optimistically (every
+        # draft from the previous step assumed accepted). Subtract the real
+        # per-request rejected count on-device, keyed by req position.
+        # req_id_to_index_copy is empty for results that no request of this step
+        # continues, which _unmap_disjoint_async_results() keeps until
+        # sample_tokens() waits on their copy. Nothing maps then, and under PCP
+        # the full-size index arrays below would not match this rank's shard of
+        # position_ids.
+        if (
+            self.scheduler_config.async_scheduling
+            and self.speculative_config
+            and self._pre_async_results is not None
+            and self._pre_async_results.spec_decode_num_rejected_tokens is not None
+            and self._pre_async_results.req_id_to_index_copy
+        ):
+            subtract_idx = None
+            subtract_key = None
+            if steady is not None:
+                # The indices depend only on the token counts (in the key) and
+                # on where these requests sat in the previous step's results.
+                index_of = self._pre_async_results.req_id_to_index_copy
+                subtract_key = (
+                    padded_total_num_scheduled_tokens,
+                    tuple(index_of.get(r) for r in steady.key[0]),
+                )
+                if steady_hit and steady.subtract_key == subtract_key:
+                    subtract_idx = steady.subtract_idx
+            if subtract_idx is None:
+                seq_idx_np = np.full(target_num_reqs, -1, dtype=np.int32)
+                pos_idx_np = np.full(
+                    padded_total_num_scheduled_tokens, -1, dtype=np.int32
+                )
+                acc = 0
+                for i in range(num_reqs):
+                    req_id = self.input_batch.req_ids[start_index + i]
+                    n_sched = int(num_scheduled_tokens_per_req[i])
+                    pos = self._pre_async_results.req_id_to_index_copy.get(req_id)
+                    if pos is not None:
+                        seq_idx_np[i] = pos
+                        pos_idx_np[acc : acc + n_sched] = pos
+                    acc += n_sched
+                subtract_idx = (
+                    self._upload_unless_unchanged(
+                        "rejected_seq_idx", torch.from_numpy(seq_idx_np)
+                    ),
+                    self._upload_unless_unchanged(
+                        "rejected_pos_idx", torch.from_numpy(pos_idx_np)
+                    ),
+                )
+                if steady is not None:
+                    steady.subtract_key = subtract_key
+                    steady.subtract_idx = subtract_idx
+            seq_lens, self.position_ids = compiled_subtract_num_rejected_tokens(
+                seq_lens,
+                self.position_ids,
+                self._pre_async_results.spec_decode_num_rejected_tokens,
+                *subtract_idx,
+            )
+
+        # For decode-only case, cache constant device tensors to skip H2D.
+        # query_start_loc, logits_indices, and request_distribution don't
+        # change between decode steps for a given (num_reqs, padded_num_reqs).
+        is_decode_only = max_num_scheduled_tokens_all_reqs == 1
+        decode_cache_key = (
+            num_reqs,
+            padded_num_reqs,
+            use_max_model_len,
+            layout_descriptor.cache_key,
+        )
+
+        # Speculative decoding metadata.
+        spec_decode_metadata = None
+        if self.speculative_config:
+            if steady_num_draft is not None:
+                # Built (identically) for the steady-decode key.
+                num_draft_tokens = steady_num_draft
+            else:
+                num_draft_tokens = np.array(
+                    [
+                        len(
+                            scheduler_output.scheduled_spec_decode_tokens.get(
+                                req_id, ()
+                            )
+                        )
+                        for req_id in self.input_batch.req_ids[
+                            start_index : start_index + num_reqs
+                        ]
+                    ],
+                    dtype=np.int32,
+                )
+            if num_draft_tokens.any():
+                spec_decode_metadata = (
+                    self.spec_decode_manager.get_spec_decode_metadata(
+                        num_draft_tokens,
+                        self.query_start_loc_np[1 : num_reqs + 1],
+                        padded_num_reqs,
+                        # Async: execute_model re-sources the drafts from the
+                        # device and uploads the host copy only as a fallback.
+                        defer_draft_token_ids=bool(
+                            self.scheduler_config.async_scheduling
+                        ),
+                    )
+                )
+
+        # Default decode layouts keep logits_indices stable for a fixed
+        # (num_reqs, padded_num_reqs) bucket. PCP streaming layouts provide
+        # explicit rank-major logits indices that can change as q_start crosses
+        # an interleave/rank boundary, so they must not reuse a stale cached
+        # logits_indices tensor.
+        can_cache_decode_metadata = (
+            is_decode_only
+            and spec_decode_metadata is None
+            and logits_indices_cpu is None
+        )
+
+        # For the V3 kernel, request_distribution is
+        # [decode_end, prefill_end, mixed_end]. We put decode requests first,
+        # no dedicated prefill-only bucket, and all remaining requests in
+        # mixed mode.
+        chunk_num_decode = max(0, min(rpa_num_decode_reqs - start_index, num_reqs))
+        # [decode_end, static-q verify end, mixed_end]; the middle
+        # segment is empty unless static-q verify windows are present
+        # (see _init_speculative_decoding).
+        chunk_static_verify_end = max(
+            chunk_num_decode,
+            min(
+                num_decode_reqs
+                + getattr(self, "_num_static_verify_reqs", 0)
+                - start_index,
+                num_reqs,
+            ),
+        )
+        rd_num_reqs = num_reqs
+        if pcp_plan is not None:
+            chunk_num_decode, rd_num_reqs = pcp_plan.request_distribution_counts(
+                chunk_num_decode, num_reqs
+            )
+            # The PCP manager has no spec decode, so no static-q verify
+            # windows either.
+            chunk_static_verify_end = chunk_num_decode
+        if self.mamba_slot_read_offsets is None:
+            self._request_distribution_cpu[0] = chunk_num_decode
+            self._request_distribution_cpu[1] = chunk_static_verify_end
+            self._request_distribution_cpu[2] = rd_num_reqs
+
+        if (
+            can_cache_decode_metadata
+            and decode_cache_key == self._decode_device_cache_key
+        ):
+            # Reuse cached device tensors — skip 3 H2D copies.
+            query_start_loc = self._cached_query_start_loc
+            logits_indices = self._cached_logits_indices
+            # None with mamba read offsets: the combined upload below sets it.
+            request_distribution = self._cached_request_distribution
+            assert query_start_loc is not None
+            assert logits_indices is not None
+        else:
+            # Compute and copy to device (first call or shape changed). Spec
+            # steps miss the decode cache above but usually repeat the same
+            # query_start_loc, so reuse the last upload while it matches.
+            steady_layout = (
+                (layout_descriptor.cache_key, padded_total_num_scheduled_tokens)
+                if steady is not None
+                else None
+            )
+            if (
+                steady_hit
+                and steady.query_start_loc is not None
+                and steady.layout_key == steady_layout
+            ):
+                # Same counts and buffer contents as the cached upload.
+                query_start_loc = steady.query_start_loc
+            else:
+                if use_max_model_len:
+                    qsl_host = self.query_start_loc_cpu[
+                        : self.num_reqs_max_model_len + 1
+                    ]
+                else:
+                    assert self.num_reqs_most_model_len is not None
+                    qsl_host = self.query_start_loc_cpu[
+                        : self.num_reqs_most_model_len + 1
+                    ]
+                query_start_loc = self._upload_unless_unchanged(
+                    "query_start_loc", qsl_host
+                )
+                if steady is not None:
+                    steady.layout_key = steady_layout
+                    steady.query_start_loc = query_start_loc
+
+            if spec_decode_metadata is not None:
+                logits_indices = spec_decode_metadata.final_logits_indices
+            elif logits_indices_cpu is not None:
+                logits_indices = logits_indices_cpu.to(self.device, non_blocking=True)
+            else:
+                # Indices at which we sample (positions of last token in the
+                # sequence). Padded to avoid recompiling when `num_reqs` varies.
+                logits_indices = (
+                    self.query_start_loc_cpu[1 : padded_num_reqs + 1] - 1
+                ).to(self.device, non_blocking=True)
+
+            if self.mamba_slot_read_offsets is None:
+                request_distribution = self._request_distribution_cpu.to(
+                    self.device, non_blocking=True
+                )
+            else:
+                # Replaced below by a view of the combined RPA + GDN upload;
+                # uploading it here as well would be thrown away.
+                request_distribution = None
+
+            if can_cache_decode_metadata:
+                # Cache for future decode steps.
+                self._decode_device_cache_key = decode_cache_key
+                self._cached_query_start_loc = query_start_loc
+                self._cached_logits_indices = logits_indices
+                self._cached_request_distribution = request_distribution
+
+        # Compact-mamba: per-request recurrent-slot ids for this chunk. Only
+        # built for hybrid models (slot pool initialized in
+        # initialize_kv_cache); None otherwise so non-mamba models are
+        # unaffected.
+        mamba_state_indices = (
+            self._build_mamba_state_indices(start_index, num_reqs, target_num_reqs)
+            if self._has_mamba_state
+            else None
+        )
+
+        # Spec decode with mamba layers: the GDN kernel's windowed segment
+        # covers 1-token decodes AND speculative verify windows (the batch is
+        # ordered [decode][verify][prefill/mixed] by _reorder_batch_for_rpa),
+        # while RPA includes verify only when its decode tile supports it.
+        mamba_request_distribution = None
+        if self.mamba_slot_read_offsets is not None:
+            chunk_num_windowed = max(0, min(num_windowed_reqs - start_index, num_reqs))
+            chunk_num_decode = max(0, min(rpa_num_decode_reqs - start_index, num_reqs))
+            # One H2D copy, two views (see the staging tensor's comment for
+            # why these must not be independent device tensors). Overrides
+            # the RPA tensor built above so both fields always come from the
+            # same base tensor, matching the traced graph structure.
+            combined = self._combined_request_distribution_cpu
+            combined[0] = chunk_num_decode
+            combined[1] = chunk_num_decode
+            combined[2] = num_reqs
+            combined[3] = chunk_num_windowed
+            combined[4] = chunk_num_windowed
+            combined[5] = num_reqs
+            if getattr(self, "_fast_token_substitution", False):
+                chunk_comb_key = (chunk_num_decode, chunk_num_windowed, num_reqs)
+                if (
+                    not hasattr(self, "_cached_comb_dev")
+                    or getattr(self, "_cached_comb_key", None) != chunk_comb_key
+                ):
+                    self._cached_comb_dev = combined.to(self.device, non_blocking=True)
+                    self._cached_comb_key = chunk_comb_key
+                    # The same two views every step the upload is reused, so
+                    # VLLM_TPU_STEADY_METADATA_REUSE sees unchanged inputs.
+                    self._cached_comb_views = (
+                        self._cached_comb_dev[0:3],
+                        self._cached_comb_dev[3:6],
+                    )
+                request_distribution, mamba_request_distribution = (
+                    self._cached_comb_views
+                )
+            else:
+                combined_device = combined.to(self.device, non_blocking=True)
+                request_distribution = combined_device[0:3]
+                mamba_request_distribution = combined_device[3:6]
+        assert request_distribution is not None
+
+        prefill_ckpt_offsets = None
+        if self._prefill_ckpt_units is not None:
+            # Always pass an offsets tensor (including all-zeros during decode)
+            # to keep the GDN op signature static across steps.
+            assert self._prefill_ckpt_offsets_cpu is not None
+            prefill_ckpt_offsets = self._upload_unless_unchanged(
+                "prefill_ckpt_offsets",
+                self._prefill_ckpt_offsets_cpu[:target_num_reqs],
+            )
+
+        self._attn_metadata_builder_ctx = AttentionMetadataBuilderContext(
+            num_reqs=meta_num_reqs,
+            start_index=start_index,
+            use_max_model_len=use_max_model_len,
+            seq_lens=seq_lens,
+            query_start_loc=query_start_loc,
+            request_distribution=request_distribution,
+            mamba_state_indices=mamba_state_indices,
+            mamba_slot_read_offsets=self.mamba_slot_read_offsets,
+            mamba_ckpt_window=self._mamba_ckpt_window,
+            mamba_request_distribution=mamba_request_distribution,
+            mamba_prefill_ckpt_offsets=prefill_ckpt_offsets,
+            # Unified pool + spec decode: the mamba group builders append
+            # their per-request state block ids here for the post-sampling
+            # read-offset scatter.
+            unified_mamba_state_indices=(
+                []
+                if self._unified_kv_layout and self.mamba_slot_read_offsets is not None
+                else None
+            ),
+            sequence_layout_descriptor=layout_descriptor,
+        )
+        # VLLM_TPU_STEADY_DECODE_METADATA (runner/metadata.py reads these).
+        ctx = self._attn_metadata_builder_ctx
+        ctx.steady_walk_bounds = (
+            steady_md.walk_seq_bounds(
+                self.seq_lens_np,
+                num_reqs,
+                target_num_reqs,
+                self._steady_walk_margin(),
+            )
+            if steady is not None
+            else None
+        )
+        ctx.steady_hit = steady_hit
+        slot_mappings = self.empty_slot_mappings
+        per_layer_attn_metadata, _unused_spec_decode_common_attn_metadata = (
+            self._build_attention_metadata(
+                num_tokens=local_total_num_scheduled_tokens,
+                num_reqs=target_num_reqs,
+                max_query_len=max_num_scheduled_tokens_all_reqs,
+                num_tokens_padded=local_padded_total_num_scheduled_tokens,
+                num_reqs_padded=target_num_reqs,
+                slot_mappings=slot_mappings,
+            )
+        )
+
+        if self.lora_config is not None:
+            # Map this chunk's tokens and logits rows to adapter ids, padded
+            # with 0 (no adapter) to the lengths the compiled graph reads.
+            req_lora_ids = self.input_batch.request_lora_mapping[
+                start_index : start_index + num_reqs
+            ]
+            token_lora_ids = np.repeat(req_lora_ids, num_scheduled_tokens_per_req)
+            token_mapping = np.pad(
+                token_lora_ids,
+                (0, padded_total_num_scheduled_tokens - total_num_scheduled_tokens),
+            )
+            prompt_mapping = np.pad(req_lora_ids, (0, padded_num_reqs - num_reqs))
+            self._set_active_loras(
+                tuple(prompt_mapping.tolist()),
+                tuple(token_mapping.tolist()),
+                set(self.input_batch.lora_id_to_lora_request.values()),
+            )
+
+        # Prepare token substitution indices
+        cur_input_indices, pre_next_tokens_indices = (
+            self._prepare_async_token_substitution_indices(
+                start_index, num_reqs, num_scheduled_tokens_per_req
+            )
+        )
+
+        self._collect_mamba_state_seed_copies(scheduler_output, start_index, num_reqs)
+
+        return (
+            per_layer_attn_metadata,
+            logits_indices,
+            padded_num_reqs,
+            num_reqs,
+            end_index,
+            cur_input_indices,
+            pre_next_tokens_indices,
+            spec_decode_metadata,
+            request_major_input_ids,
+            layout_plan,
+        )
 
     def sample_tokens(
         self, grammar_output: "GrammarOutput | None"
