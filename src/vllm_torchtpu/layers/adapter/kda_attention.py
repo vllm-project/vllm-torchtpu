@@ -190,7 +190,7 @@ class KdaAttention(nn.Module, MambaBase):
     ) -> None:
         super().__init__()
         supports_pooled = beta_scale == 1.0 and head_v_dim == head_k_dim
-        # TODO: Support beta_scale != 1 and head_v_dim != head_k_dim in the
+        # TODO(#3956): Support beta_scale != 1 and head_v_dim != head_k_dim in the
         # pooled KDA op (build_kimi_pooled_kda_op) and its unified-pool state
         # layout, which handle only beta = sigmoid(b) and value heads as wide
         # as key heads. Until then such models must run without the unified
