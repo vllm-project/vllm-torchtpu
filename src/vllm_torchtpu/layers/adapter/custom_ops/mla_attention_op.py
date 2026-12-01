@@ -63,6 +63,11 @@ from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import (
 from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk.streamindex_topk import (
     select_with_glm52_prefill_window,
 )
+from vllm_torchtpu.kernels.deepseek_v41.index_selection.glm52_dense import (
+    glm52_dense_indexer,
+    glm52_dense_indexer_dcp,
+    supports_glm52_dense_indexer,
+)
 from vllm_torchtpu.kernels.experimental.pcp_streaming_rpa.vllm_adapter import (
     pcp_streaming_jax_op,
 )
@@ -457,7 +462,11 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
             getattr(vllm_config, "model_config", None), "hf_config", None
         )
         is_glm = getattr(hf_config, "model_type", None) == "glm_moe_dsa"
-        self.topk_op = self._build_streamidx_op(glm52_prefill=is_glm)
+        glm_dense_v2 = is_glm and envs.TPU_GLM_DENSE_INDEXER_V2
+        self.topk_op = self._build_streamidx_op(
+            glm52_prefill=is_glm,
+            glm_dense_v2=glm_dense_v2,
+        )
 
         parallel_config = getattr(vllm_config, "parallel_config", None)
         max_model_len = getattr(
@@ -478,13 +487,16 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 dcp_size,
                 self.interleave_size,
                 glm_dcp_block_selector=(is_glm and envs.TPU_GLM_DCP_BLOCK_TOPK),
+                glm_dense_v2=glm_dense_v2,
             )
         if self.pcp_kv_gather:
             self.topk_op_pcp_prefill = self._build_pcp_prefill_topk_op(
                 dcp_size, pcp_size, self.interleave_size, max_model_len
             )
 
-    def _build_streamidx_op(self, *, glm52_prefill: bool = False):
+    def _build_streamidx_op(
+        self, *, glm52_prefill: bool = False, glm_dense_v2: bool = False
+    ):
         topk = self.topk_tokens
         # None means unchunked. The kernel falls back to a single unpipelined
         # pass when `max_num_tokens` is not a multiple of the chunk.
@@ -531,6 +543,30 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
             )
 
             q = jax.lax.bitcast_convert_type(q_bytes, jnp.float8_e4m3fn)
+            if glm_dense_v2 and supports_glm52_dense_indexer(
+                q,
+                cache_kv,
+                page_indices,
+                seq_lens,
+                k=topk,
+                kv_layout=kv_layout,
+                dcp_size=1,
+                chunk_rows=chunk_tokens,
+            ):
+                topk_indices = glm52_dense_indexer(
+                    q,
+                    weights,
+                    cache_kv,
+                    seq_lens,
+                    page_indices,
+                    cu_q_lens,
+                    distribution,
+                    k=topk,
+                    chunk_rows=chunk_tokens,
+                    scheduling_group_slot=scheduling_group_slot,
+                )
+                return cache_kv, topk_indices
+
             kv_pages_per_block, queries_per_block = _streamidx_block_sizes(
                 q.shape[0], *small_bucket
             )
@@ -594,6 +630,7 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
         interleave_size: int,
         *,
         glm_dcp_block_selector: bool = False,
+        glm_dense_v2: bool = False,
     ):
         """The DCP twin of `_build_streamidx_op`.
 
@@ -650,6 +687,36 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
             )
 
             q = jax.lax.bitcast_convert_type(q_bytes, jnp.float8_e4m3fn)
+            if glm_dense_v2 and supports_glm52_dense_indexer(
+                q,
+                cache_kv,
+                page_indices,
+                seq_lens,
+                k=topk,
+                kv_layout=kv_layout,
+                dcp_size=dcp_size,
+                chunk_rows=chunk_tokens,
+            ):
+                local_topk = glm52_dense_indexer_dcp(
+                    q,
+                    weights,
+                    cache_kv,
+                    seq_lens,
+                    page_indices,
+                    cu_q_lens,
+                    distribution,
+                    mesh=mesh,
+                    k=topk,
+                    dcp_size=dcp_size,
+                    interleave_size=interleave_size,
+                    chunk_rows=chunk_tokens,
+                    a2a_merge=_dcp_indexer_a2a_for_bucket(
+                        q.shape[0], a2a_merge, a2a_min_tokens
+                    ),
+                    scheduling_group_slot=scheduling_group_slot,
+                )
+                return cache_kv, local_topk
+
             kv_pages_per_block, queries_per_block = _streamidx_block_sizes(
                 q.shape[0], *small_bucket
             )
