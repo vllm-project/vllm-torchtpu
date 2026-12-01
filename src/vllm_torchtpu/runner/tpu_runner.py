@@ -5320,22 +5320,33 @@ class TPUModelRunner(GPUModelRunner):
         # Ensure attention custom ops exist before any compile/inference path,
         self._initialize_pallas_kernels()
 
-        from vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4an_mxfp4 import (  # noqa: E501
-            VllmCompressedTensorsW4ANMxfp4MoEMethod,
-        )
+        self._init_token_padding_state()
 
-        uses_mxfp4_moe = any(
-            isinstance(
-                getattr(module, "quant_method", None),
-                VllmCompressedTensorsW4ANMxfp4MoEMethod,
-            )
+    def _init_token_padding_state(self) -> None:
+        """Allocate the runner-side mask only for MoE layers that read it.
+
+        A fused EP layer derives its mask in-graph from the stage's attention
+        metadata, so allocating the persistent buffer for it only buys the
+        per-step host allocation and H2D copy of `TokenPaddingState.update`.
+        Layers on the legacy routing path still need the buffer.
+        """
+        from vllm.model_executor.layers.fused_moe import FusedMoEMethodBase
+
+        from vllm_torchtpu.layers.adapter.fused_moe_ep import fused_moe_ep_supported
+
+        uses_runner_mask = any(
+            isinstance(getattr(module, "quant_method", None), FusedMoEMethodBase)
+            and not fused_moe_ep_supported(getattr(module, "quant_method", None))
             for module in self.model.modules()
         )
-        if envs.TPU_MOE_SKIP_PADDED_TOKENS or uses_mxfp4_moe:
+        if envs.TPU_MOE_SKIP_PADDED_TOKENS and uses_runner_mask:
             self._token_padding_state = token_padding.TokenPaddingState.create(
                 self.max_num_tokens, self.device
             )
             token_padding.set_padding_state(self._token_padding_state)
+        else:
+            self._token_padding_state = None
+            token_padding.set_padding_state(None)
 
     def _initialize_pallas_kernels(self):
         self._initialize_attention_kernels()

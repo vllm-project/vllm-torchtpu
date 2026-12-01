@@ -95,7 +95,7 @@ if TYPE_CHECKING:
     TPU_MLA_MASKED_DENSE_MAX_KV_LEN: int | None = None
     VLLM_TPU_MOST_MODEL_LEN: int | None = None
     TPU_GDN_CONV_QK_PAIR_LAYOUT: bool = False
-    TPU_MOE_SKIP_PADDED_TOKENS: bool = False
+    TPU_MOE_SKIP_PADDED_TOKENS: bool = True
     TPU_MOE_HIERARCHICAL_EP: bool = False
     TPU_MOE_ROUTER_TOPK: str = "rowmax"
     USE_MOE_FUSED_EP_KERNEL: bool = False
@@ -853,8 +853,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
         int(val) if (val := os.getenv("VLLM_TPU_MOST_MODEL_LEN")) is not None else None
     ),
     # Skip padded tokens from MoE, otherwise they will route like
-    # real tokens and activate experts whose output is thrown away.
-    "TPU_MOE_SKIP_PADDED_TOKENS": env_bool("TPU_MOE_SKIP_PADDED_TOKENS"),
+    # real tokens and activate experts whose output is thrown away. On by
+    # default across every stage (encoder, decoder replay, decode, draft);
+    # TPU_MOE_SKIP_PADDED_TOKENS=0 bypasses all of them at runtime, no rebuild.
+    "TPU_MOE_SKIP_PADDED_TOKENS": env_bool("TPU_MOE_SKIP_PADDED_TOKENS", True),
     # Hierarchical MoE parallelism: expert-parallel between chips,
     # tensor-parallel between the two chiplets of a chip. Off by
     # default; it helps only at low concurrency, where the MoE is

@@ -1586,3 +1586,28 @@ def test_op_sees_padded_rows_routed_nowhere_and_real_rows_unchanged():
     routed = seen[0][5]
     assert torch.equal(routed[:2], logits[:2])
     assert torch.isneginf(routed[2:]).all()
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("valid_rows", [0, 2, 4])
+def test_fused_ep_padding_uses_stage_bounds_and_obeys_the_global_switch(
+    monkeypatch, enabled, valid_rows
+):
+    from vllm_torchtpu.layers.adapter import token_padding
+
+    token_padding.set_padding_state(None)
+    metadata = SimpleNamespace(
+        query_start_loc=torch.tensor([0, valid_rows, valid_rows], dtype=torch.int32),
+        input_positions=torch.zeros(4, dtype=torch.int32),
+    )
+    context = SimpleNamespace(additional_kwargs={}, attn_metadata={"layer": metadata})
+    monkeypatch.setattr(envs, "TPU_MOE_SKIP_PADDED_TOKENS", enabled)
+    monkeypatch.setattr(token_padding, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(token_padding, "get_forward_context", lambda: context)
+    logits = torch.arange(32, dtype=torch.float32).reshape(4, 8)
+    routed = bridge._route_padded_rows_nowhere(logits)
+    if enabled:
+        assert torch.equal(routed[:valid_rows], logits[:valid_rows])
+        assert torch.isneginf(routed[valid_rows:]).all()
+    else:
+        assert routed is logits

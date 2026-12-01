@@ -17,6 +17,8 @@ from dataclasses import dataclass
 import torch
 from vllm.forward_context import get_forward_context, is_forward_context_available
 
+from vllm_torchtpu import envs
+
 _padding_state: "TokenPaddingState | None" = None
 
 
@@ -60,13 +62,70 @@ def mark_padding(num_valid_tokens: int, num_padded_tokens: int) -> None:
         _padding_state.update(num_valid_tokens, num_padded_tokens)
 
 
+def _current_attn_metadata(context) -> object | None:
+    """The attention metadata of the ubatch this forward belongs to."""
+    attn_metadata = getattr(context, "attn_metadata", None)
+    if isinstance(attn_metadata, (list, tuple)):
+        # DBO splits a step into micro-batches; each carries its own metadata.
+        from vllm.forward_context import dbo_current_ubatch_id
+
+        ubatch = dbo_current_ubatch_id()
+        if ubatch >= len(attn_metadata):
+            return None
+        attn_metadata = attn_metadata[ubatch]
+    if not isinstance(attn_metadata, dict) or not attn_metadata:
+        return None
+    return next(iter(attn_metadata.values()))
+
+
+def _stage_padding_rows(stage_metadata, num_rows: int):
+    """`[num_rows]` mask derived in-graph from the stage's own metadata.
+
+    `query_start_loc[-1]` is this stage's real row count: the runner pads
+    request slots past `num_reqs` with that value, CED sets the last replay
+    bound to the kept rows, and a dummy step carries zeros. `input_positions`
+    holds one entry per stage row, so it also proves the mask describes
+    `num_rows` rows rather than a differently shaped caller.
+    """
+    query_start_loc = getattr(stage_metadata, "query_start_loc", None)
+    positions = getattr(stage_metadata, "input_positions", None)
+    if query_start_loc is None or positions is None:
+        return None
+    if query_start_loc.numel() < 2 or query_start_loc.device != positions.device:
+        return None
+    if query_start_loc.dtype not in (torch.int32, torch.int64):
+        return None
+    position_rows = positions.shape[-1] if positions.ndim > 1 else positions.shape[0]
+    if position_rows != num_rows:
+        # Sequence-parallel callers shard rows (`num_rows == pos_rows / sp`);
+        # their prefix is not the mask of these rows, so do not derive one.
+        return None
+    rows = torch.arange(
+        num_rows, dtype=query_start_loc.dtype, device=query_start_loc.device
+    )
+    return rows >= query_start_loc[-1]
+
+
 def local_padding_rows(num_rows: int) -> torch.Tensor | None:
-    """This rank's `[num_rows]` padding mask: the stage's own mask where the
-    model supplies one, else the runner's mask; None when neither describes
-    `num_rows` rows."""
+    """This rank's `[num_rows]` padding mask, or None when rows are all real.
+
+    With `TPU_MOE_SKIP_PADDED_TOKENS=0` there is no mask at all. Otherwise the
+    stage's metadata derives one in-graph from the device-resident
+    `query_start_loc[-1]` (no host allocation, no H2D copy); a model that
+    supplies an explicit mask wins, and the runner's persistent mask remains
+    the fallback for callers without attention metadata.
+    """
+    if not envs.TPU_MOE_SKIP_PADDED_TOKENS:
+        return None
     mask = None
     if is_forward_context_available():
-        mask = get_forward_context().additional_kwargs.get("token_padding_mask")
+        context = get_forward_context()
+        stage_mask = context.additional_kwargs.get("token_padding_mask")
+        if stage_mask is not None:
+            return stage_mask if stage_mask.shape[0] == num_rows else None
+        stage_metadata = _current_attn_metadata(context)
+        if stage_metadata is not None:
+            mask = _stage_padding_rows(stage_metadata, num_rows)
     if mask is None and _padding_state is not None:
         mask = _padding_state.get_local_padding_mask(num_rows)
     if mask is None or mask.shape[0] != num_rows:
@@ -95,6 +154,8 @@ def zero_routing_weights_for_padding(
     # A model may compact a sub-batch after the runner prepared its persistent
     # mask. Such a stage supplies a mask in its own routing-row layout; do not
     # reuse the enclosing batch's valid-token prefix for these rows.
+    if not envs.TPU_MOE_SKIP_PADDED_TOKENS:
+        return topk_ids, topk_weights
     if is_forward_context_available():
         stage_mask = get_forward_context().additional_kwargs.get("token_padding_mask")
         if stage_mask is not None:

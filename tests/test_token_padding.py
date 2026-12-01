@@ -151,3 +151,89 @@ def test_local_padding_rows_prefers_the_stage_mask(monkeypatch, stage_mask, expe
         assert (rows if rows is None else rows.tolist()) == expected
     finally:
         token_padding.set_padding_state(None)
+
+
+def _stage_metadata(query_start_loc, positions):
+    return SimpleNamespace(
+        query_start_loc=torch.tensor(query_start_loc, dtype=torch.int32),
+        input_positions=positions,
+    )
+
+
+def _attn_context(metadata):
+    return SimpleNamespace(
+        additional_kwargs={},
+        attn_metadata={"layer": metadata},
+    )
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_skip_switch_is_the_only_global_control(monkeypatch, enabled):
+    provider = TokenPaddingState(local_padding_mask=torch.zeros(4, dtype=torch.bool))
+    provider.update(1, 4)
+    token_padding.set_padding_state(provider)
+    context = _attn_context(
+        _stage_metadata([0, 1, 1, 1], torch.zeros(4, dtype=torch.int32))
+    )
+    context.additional_kwargs = {
+        "token_padding_mask": torch.tensor([False, True, True, True])
+    }
+    monkeypatch.setattr(token_padding.envs, "TPU_MOE_SKIP_PADDED_TOKENS", enabled)
+    monkeypatch.setattr(token_padding, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(token_padding, "get_forward_context", lambda: context)
+    try:
+        rows = token_padding.local_padding_rows(4)
+        assert rows.tolist() == [False, True, True, True] if enabled else rows is None
+    finally:
+        token_padding.set_padding_state(None)
+
+
+@pytest.mark.parametrize(
+    "valid_rows,expected",
+    [
+        (0, [True] * 4),
+        (3, [False, False, False, True]),
+        (4, [False] * 4),
+    ],
+)
+def test_local_padding_rows_derives_the_mask_from_attention_metadata(
+    monkeypatch, valid_rows, expected
+):
+    token_padding.set_padding_state(None)
+    metadata = _stage_metadata(
+        [0, valid_rows, valid_rows, valid_rows], torch.zeros(4, dtype=torch.int32)
+    )
+    monkeypatch.setattr(token_padding.envs, "TPU_MOE_SKIP_PADDED_TOKENS", True)
+    monkeypatch.setattr(token_padding, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(
+        token_padding, "get_forward_context", lambda: _attn_context(metadata)
+    )
+    rows = token_padding.local_padding_rows(4)
+    assert rows.tolist() == expected
+    assert rows.dtype == torch.bool
+
+
+def test_local_padding_rows_refuses_a_sharded_stage(monkeypatch):
+    token_padding.set_padding_state(None)
+    metadata = _stage_metadata([0, 512], torch.zeros(2048, dtype=torch.int32))
+    monkeypatch.setattr(token_padding.envs, "TPU_MOE_SKIP_PADDED_TOKENS", True)
+    monkeypatch.setattr(token_padding, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(
+        token_padding, "get_forward_context", lambda: _attn_context(metadata)
+    )
+    assert token_padding.local_padding_rows(512) is None
+
+
+def test_local_padding_rows_without_attention_metadata_falls_back(monkeypatch):
+    provider = TokenPaddingState(local_padding_mask=torch.zeros(4, dtype=torch.bool))
+    provider.update(2, 4)
+    token_padding.set_padding_state(provider)
+    context = SimpleNamespace(additional_kwargs={}, attn_metadata=None)
+    monkeypatch.setattr(token_padding.envs, "TPU_MOE_SKIP_PADDED_TOKENS", True)
+    monkeypatch.setattr(token_padding, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(token_padding, "get_forward_context", lambda: context)
+    try:
+        rows = token_padding.local_padding_rows(4)
+        assert rows.tolist() == [False, False, True, True]
+    finally:
+        token_padding.set_padding_state(None)
