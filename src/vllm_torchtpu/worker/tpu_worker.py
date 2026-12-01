@@ -17,14 +17,17 @@
 import vllm_torchtpu.env_override  # noqa: F401  # isort: skip
 
 import ctypes
+import gc
 import os
 import time
+import types
 from typing import Any, cast
 from urllib.parse import urlparse
 
 import torch
 import torch.profiler
 import torch_tpu  # noqa: F401
+from torch._dynamo.utils import counters as dynamo_counters
 from torch.compiler._cache import CacheArtifactManager
 from torch_tpu._internal.profiler import TpuProfilerConfig
 from vllm.config import VllmConfig, set_current_vllm_config
@@ -48,7 +51,6 @@ from vllm.v1 import utils as vllm_utils
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
 
-import vllm_torchtpu.distributed.utils as dist_utils
 from vllm_torchtpu import envs, profiler_trace, utils
 from vllm_torchtpu.distributed.pcp_rank_order import pcp_topology_order
 from vllm_torchtpu.layers.adapter.attention import TPU_STR_DTYPE_TO_TORCH_DTYPE
@@ -94,7 +96,53 @@ def _release_free_host_heap() -> None:
         logger.info("Released free host heap via glibc malloc_trim.")
 
 
+# TODO(https://github.com/pytorch/pytorch/issues/206390): Remove this constant,
+# _drop_traced_module_refs(), and its call in compile_or_warm_up_model() once
+# torch's aot_module_simplified stops attaching the traced module's zero_grad,
+# named_parameters and named_buffers to the forward it returns; the
+# graph-liveness check in test_drop_traced_module_refs_frees_compile_time_graphs
+# then fails.
+_AOT_TRACED_MODULE_ATTRS = ("zero_grad", "named_parameters", "named_buffers")
+
+
+def _drop_traced_module_refs() -> None:
+    """Drop the traced modules that aot_autograd leaves on compiled forwards.
+
+    `aot_module_simplified` hangs the traced GraphModule's `zero_grad`,
+    `named_parameters` and `named_buffers` on the forward it returns, and
+    Dynamo's `disable()` wrapper copies them along with the forward's
+    `__qualname__`. Inference never calls them, but they keep every
+    compile-time graph, with its fake tensors and stack traces, in host memory
+    for the life of the worker.
+    """
+    # Every compile path that reaches `aot_module_simplified` increments
+    # `counters["aot_autograd"]["ok"]` in `AotAutograd.__call__`, while cached
+    # artifact replays (`deserialize_bundled_cache_entry`) do not. Skip the
+    # full-heap scan when no fresh AOTAutograd compiles ran in this worker
+    # (including profile_run).
+    if not dynamo_counters["aot_autograd"]["ok"]:
+        return
+    dropped = 0
+    for obj in gc.get_objects():
+        # type(), not isinstance(): isinstance() reads __class__, which some
+        # deprecated torch objects turn into a warning.
+        if type(obj) is not types.FunctionType or not obj.__qualname__.endswith(
+            "aot_module_simplified.<locals>.forward"
+        ):
+            continue
+        attrs = obj.__dict__
+        for name in _AOT_TRACED_MODULE_ATTRS:
+            if name in attrs:
+                del attrs[name]
+                dropped += 1
+    logger.info("Dropped %d traced-module references from compiled forwards.", dropped)
+
+
 class TPUWorker(WorkerBase):
+    # Runner class to build in init_device(); Omni workers override it with a
+    # runner that adds the stage-specific hooks.
+    model_runner_cls: type[TPUModelRunner] = TPUModelRunner
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -482,7 +530,7 @@ class TPUWorker(WorkerBase):
         # WorkerBase declares `nn.Module | None`; this worker always holds a
         # TPUModelRunner from here on.
         # pyrefly: ignore[bad-override-mutable-attribute]
-        self.model_runner: TPUModelRunner = TPUModelRunner(
+        self.model_runner: TPUModelRunner = self.model_runner_cls(
             self.vllm_config,
             self.devices[0],
             profiler_rank=self.profile_rank,
@@ -493,12 +541,10 @@ class TPUWorker(WorkerBase):
             "rank=%s | "
             "is_first_rank=%s | "
             "is_last_rank=%s | "
-            "node_id=%s | "
             "is_driver_worker=%s | ",
             self.rank,
             is_first_rank,
             is_last_rank,
-            dist_utils.get_node_id(),
             self.is_driver_worker,
         )
         # f"hbm={utils.hbm_usage_gb(self.devices)}GiB")
@@ -572,8 +618,10 @@ class TPUWorker(WorkerBase):
         else:
             self.model_runner.profile_run(self.model_runner.max_num_tokens)
 
-        # VLLM directive of the percentage of HBM memory the model executor can use
-        gpu_memory_utilization = self.cache_config.gpu_memory_utilization
+        # VLLM directive of the percentage of HBM memory the model executor can use.
+        # gpu_memory_utilization is None when unset; the resolved value applies
+        # its default.
+        gpu_memory_utilization = self.cache_config.resolved_gpu_memory_utilization
         budget = utils.compute_hbm_budget(self.devices, gpu_memory_utilization)
 
         # Some KV connectors allocate HBM AFTER profile_run completes — e.g.,
@@ -594,6 +642,7 @@ class TPUWorker(WorkerBase):
         kv_connector_hbm_reserve_gb = round(reserves.kv_connector / utils.GBYTES, 2)
         lora_slot_write_hbm_gb = round(reserves.lora_slot_write / utils.GBYTES, 2)
         pp_handoff_hbm_reserve_gb = round(reserves.pp_handoff / utils.GBYTES, 2)
+        routed_experts_hbm_reserve_gb = round(reserves.routed_experts / utils.GBYTES, 2)
         total_hbm_avail_gb = round(available / utils.GBYTES, 2)
         logger.info(
             "Memory statistics | "
@@ -603,6 +652,7 @@ class TPUWorker(WorkerBase):
             "kv_connector_hbm_reserve_gb=%rGiB | "
             "lora_slot_write_hbm_gb=%rGiB | "
             "pp_handoff_hbm_reserve_gb=%rGiB | "
+            "routed_experts_hbm_reserve_gb=%rGiB | "
             "total_hbm_avail_gb=%rGiB | "
             "profile_run=%s",
             total_hbm_limit_gb,
@@ -611,6 +661,7 @@ class TPUWorker(WorkerBase):
             kv_connector_hbm_reserve_gb,
             lora_slot_write_hbm_gb,
             pp_handoff_hbm_reserve_gb,
+            routed_experts_hbm_reserve_gb,
             total_hbm_avail_gb,
             "skipped" if profile_skipped else "ran",
         )
@@ -622,11 +673,17 @@ class TPUWorker(WorkerBase):
             )
             if reserves.lora_slot_write > 0:
                 fix += ", or lowering --max-loras or --max-lora-rank"
+            if reserves.routed_experts > 0:
+                fix += (
+                    ", or lowering --max-num-batched-tokens or --max-num-seqs, "
+                    "or dropping compile_sizes above --max-num-batched-tokens"
+                )
             raise ValueError(
                 f"{total_hbm_used_gb=}GiB plus the HBM reserved after the "
                 f"memory profile ({kv_connector_hbm_reserve_gb=}GiB, "
                 f"{lora_slot_write_hbm_gb=}GiB, "
-                f"{pp_handoff_hbm_reserve_gb=}GiB) exceeds "
+                f"{pp_handoff_hbm_reserve_gb=}GiB, "
+                f"{routed_experts_hbm_reserve_gb=}GiB) exceeds "
                 f"{total_hbm_limit_cap_gb=}GiB by "
                 f"{-total_hbm_avail_gb}GiB. Please consider {fix}."
             )
@@ -693,6 +750,7 @@ class TPUWorker(WorkerBase):
     def take_draft_token_ids(self):
         return self.model_runner.take_draft_token_ids()
 
+    @torch.no_grad()
     def execute_dummy_batch(self) -> None:
         """Run an idle DP step with the same collective pattern as active DP."""
         runner = self.model_runner
@@ -816,6 +874,11 @@ class TPUWorker(WorkerBase):
             self.profile_capture_dir = None
             self.profile_canonical_ts = None
             self.profile_session_key = None
+            # Some of the capture's results are left in reference cycles, which
+            # only the cyclic collector frees, and on a serving worker its next
+            # full pass can be far off. Collect now so the capture does not
+            # keep several GiB of host memory on a rank until then.
+            gc.collect()
 
     def _next_profile_session_key(self) -> str:
         """Marker key for the start/stop cycle that is beginning.
@@ -831,26 +894,31 @@ class TPUWorker(WorkerBase):
     def load_model(self, *, load_dummy_weights: bool = False) -> None:
         from vllm_torchtpu import patch_registry
 
-        patch_registry.apply("model_load", model_config=self.model_config)
+        patch_registry.apply(
+            "model_load",
+            model_config=self.model_config,
+            vllm_config=self.vllm_config,
+        )
         self.model_runner.load_model()
         # The host buffers the weights were staged in are freed, but the
         # allocator keeps their pages. Return them before initialize_from_config,
         # where a KV connector may allocate its host store.
         _release_free_host_heap()
+        # Switch to the serving thread count right after weight loading so
+        # profile_run(), initialize_kv_cache(), and capture_model() all trace
+        # under the runtime GLOBAL_STATE guard.
+        set_torch_threads_for_runtime()
 
     def compile_or_warm_up_model(self) -> CompilationTimes:
         start = time.perf_counter()
-        if getattr(self, "speculative_config", None) is not None:
-            # Record the warm-up traces under the serving thread count. Other
-            # models keep upstream's warm-up at the startup count.
-            set_torch_threads_for_runtime()
         self.model_runner.capture_model()
         compilation_time = time.perf_counter() - start
         self.compilation_config.compilation_time = compilation_time
-        set_torch_threads_for_runtime()
         # torch records every compile artifact for save_cache_artifacts(), which
         # vLLM never calls; drop the record so its memory can be freed.
         CacheArtifactManager.clear()
+        # Before freeze_gc_heap(), whose collection then frees the graphs.
+        _drop_traced_module_refs()
         # The warmed worker holds a large static heap (model, compiled
         # executables, KV bookkeeping); freezing it keeps a gen-2 collection
         # from scanning those objects mid-step.
@@ -921,16 +989,6 @@ class TPUWorker(WorkerBase):
         ensure_kv_transfer_initialized(self.vllm_config, kv_cache_config)
         self.model_runner.initialize_kv_cache(kv_cache_config)
 
-    def get_node_kv_ip_port(self) -> tuple[int, str, int]:
-        node_id = dist_utils.get_node_id()
-        ip = dist_utils.get_host_ip()
-        tp_size = self.parallel_config.tensor_parallel_size
-        n_cfg = dist_utils.get_transfer_channel_number()
-        n_channels = tp_size if n_cfg <= 0 else min(n_cfg, tp_size)
-        n_channels = max(1, n_channels)
-        base_port = int(dist_utils.get_kv_transfer_port()) + node_id * n_channels
-        return (node_id, ip, base_port)
-
     def sync_weights(
         self,
         updated_weights,
@@ -953,3 +1011,9 @@ class TPUWorker(WorkerBase):
         if metadata is None:
             return None
         return {_get_kv_connector_handshake_metadata_key(metadata): metadata}
+
+    def shutdown(self) -> None:
+        # None until init_device builds it.
+        if self.model_runner is not None:
+            self.model_runner.close_routed_experts()
+        super().shutdown()

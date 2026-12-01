@@ -212,8 +212,11 @@ class BucketExecutables:
                 f"{key} was compiled by another trace of this model whose "
                 f"inputs differ ({signature} vs {_signature(graph)}). The "
                 "graph is split, so its subgraph boundaries move with the "
-                "specialization and a bucket cannot be handed between traces; "
-                "unset TPU_KERNEL_ITER_MODE to serve this model."
+                "specialization and a bucket cannot be handed between traces. "
+                "The split comes from compilation_config.splitting_ops "
+                "(boundaries declared by the model's config hook or the "
+                "caller, or the RPA boundaries TPU_KERNEL_ITER_MODE adds); "
+                "drop those boundaries to serve this model."
             )
         return runnable
 
@@ -316,6 +319,16 @@ def aot_cache_tag() -> str | None:
     compiled module exactly as it was.
     """
     return f"trace{_session.traces}" if _session is not None else None
+
+
+def can_branch_on_token_count() -> bool:
+    """Whether a forward pass may branch on the dynamic token count.
+
+    True eagerly or inside backbone `warmup()`, where each side of a token-count
+    branch gets its own trace; False for auxiliary compiles outside warmup (such
+    as an MTP drafter), which must trace a single path.
+    """
+    return not torch.compiler.is_compiling() or aot_cache_tag() is not None
 
 
 def retrace(model: torch.nn.Module, vllm_config: VllmConfig) -> None:

@@ -57,7 +57,6 @@ from vllm.model_executor.models.kimi_k25_vit import (
 from vllm.model_executor.models.utils import (
     AutoWeightsLoader,
     WeightsMapper,
-    _flatten_embeddings,
     init_vllm_registered_model,
     maybe_prefix,
 )
@@ -398,15 +397,13 @@ class KimiLinearForCausalLM(nn.Module, HasInnerState, IsHybrid):
         return self.logits_processor(self.lm_head, hidden_states)
 
     def process_weights_after_loading(self) -> None:
-        """Fold every AttentionResidual's norm and projection weights.
+        """Finish the MoE routers and the SP-MLA gates after loading.
 
-        The generic loader hook fires per module only for attention layers,
-        so the residuals are folded from here instead.
+        vLLM runs every module's own hook, children first, so each
+        AttentionResidual folds its weights in its own hook before this one.
         """
         for module in self.modules():
-            if isinstance(module, AttentionResidual):
-                module.process_weights_after_loading()
-            elif isinstance(module, KimiMoE):
+            if isinstance(module, KimiMoE):
                 module.initialize_dummy_router()
             elif isinstance(module, MultiHeadLatentAttention):
                 module.prepare_sp_mla_gate()
@@ -918,52 +915,6 @@ class KimiK3ForConditionalGeneration(
         outputs = mm_projector_forward(self.mm_projector, list(vt_outputs))
         return torch.cat(list(outputs), dim=0)
 
-    def embed_input_ids(
-        self,
-        input_ids: torch.Tensor,
-        multimodal_embeddings: NestedTensors | None = None,
-        *,
-        is_multimodal: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        inputs_embeds = self._embed_text_input_ids(
-            input_ids,
-            self.get_language_model().embed_input_ids,
-            is_multimodal=is_multimodal,
-        )
-        if multimodal_embeddings is None or len(multimodal_embeddings) == 0:
-            return inputs_embeds
-        if is_multimodal is None:
-            raise ValueError("is_multimodal is required when merging vision embeddings")
-
-        mm_embeds = _flatten_embeddings(multimodal_embeddings).to(
-            device=inputs_embeds.device, dtype=inputs_embeds.dtype
-        )
-        mask_cpu = is_multimodal.detach().reshape(-1).to(device="cpu", dtype=torch.bool)
-        expected = int(mask_cpu.sum().item())
-        actual = mm_embeds.shape[0]
-        if actual != expected:
-            raise ValueError(
-                f"Attempted to assign {actual} multimodal tokens to "
-                f"{expected} placeholders"
-            )
-        if actual == 0:
-            return inputs_embeds
-
-        media_indices_cpu = mask_cpu.to(torch.int64).cumsum(0).sub_(1)
-        media_indices_cpu.clamp_(min=0)
-        media_indices = media_indices_cpu.to(device=inputs_embeds.device)
-        aligned_media = mm_embeds.index_select(0, media_indices)
-        mask = is_multimodal.reshape(-1, 1).to(
-            device=inputs_embeds.device, dtype=torch.bool
-        )
-        merged = torch.where(mask, aligned_media, inputs_embeds)
-        if merged.device.type != "tpu":
-            return merged
-
-        materialized = fresh_buffer(merged)
-        synchronize_tensors(materialized)
-        return materialized
-
     def forward(
         self,
         input_ids: torch.Tensor | None,
@@ -985,10 +936,6 @@ class KimiK3ForConditionalGeneration(
     ) -> torch.Tensor | None:
         del kwargs
         return self.language_model.compute_logits(hidden_states)
-
-    def process_weights_after_loading(self) -> None:
-        # The language model walks its own AttentionResidual modules.
-        self.language_model.process_weights_after_loading()
 
     @classmethod
     def get_mamba_state_dtype_from_config(

@@ -21,6 +21,7 @@ pipeline. Each shape bucket gets its own compiled executable.
 import contextlib
 import copy
 import dataclasses
+import gc
 import glob
 import hashlib
 import importlib.util
@@ -43,11 +44,12 @@ from torch.fx.experimental.symbolic_shapes import ShapeEnv
 from torch_tpu._internal.compile._backend import TpuBackend
 from vllm.compilation.compiler_interface import CompilerInterface
 from vllm.config import VllmConfig
-from vllm.config.utils import Range
+from vllm.config.utils import CompileFactors, Range
 
 from vllm_torchtpu import envs, utils
-from vllm_torchtpu.compilation import shape_variants
+from vllm_torchtpu.compilation import executable_reload, shape_variants
 from vllm_torchtpu.compilation.graph_fingerprint import _graph_fingerprint
+from vllm_torchtpu.distributed.ep_mesh import ep_device_placement_key
 from vllm_torchtpu.gdn_pool_layout import prefill_checkpoint_enabled
 from vllm_torchtpu.logger import init_logger
 
@@ -159,6 +161,10 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_SRPT_MAX_CONSECUTIVE_HOLDS",
     "VLLM_TPU_SRPT_ATTN_WORK_CAP",
     "VLLM_TPU_SRPT_ATTN_TILE_TOKENS",
+    # Rust native runtime launcher and binary path; intercepted at CLI startup
+    # before runtime and compilation.
+    "VLLM_TPU_EXPERIMENTAL_USE_RUST",
+    "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY",
     "PYTHON_TRACER_LEVEL",
     "RAY_USAGE_STATS_ENABLED",
     "TPU_NAME",
@@ -183,24 +189,12 @@ _TPU_COMPILE_ENV_IGNORED = {
     "TPU_PRECOMPILE_PEER_REPLAY",
     "TPU_PRECOMPILE_PEER_WAIT_S",
     "TPU_PRECOMPILE_TRACE_FIRST",
-    # KV-transfer wiring: ports, socket paths, staging pool, pool sizes,
-    # timeouts. Same reasoning as the Raiden group above. Every registry
-    # entry not named here joins the cache key, so omitting these would
-    # recompile the world whenever an operator retuned a port.
-    "TPU_IPC_SOCKET_DIR",
-    "TPU_KV_CHANNEL_EXECUTOR_MAX_WORKERS",
-    "TPU_KV_COORD_EXECUTOR_MAX_WORKERS",
-    "TPU_KV_LATENCY_LOG_INTERVAL",
-    "TPU_KV_PIN_SHM",
-    "TPU_KV_SHM_POOL_GB",
-    "TPU_KV_STAGE_WAITER_POOL_SIZE",
-    "TPU_KV_STAGE_WAIT_TIMEOUT_SECS",
-    "TPU_KV_TRANSFER_CHANNEL_NUMBER",
-    "TPU_KV_TRANSFER_NAMESPACE",
+    # KV-transfer wiring: transport selector, ports, staging leases, and
+    # Stage-3 timeouts/probes. Same reasoning as the Raiden group above.
+    # Every registry entry not named here joins the cache key, so omitting
+    # these would recompile the world whenever an operator retuned a port.
+    "TPU_KV_RESHARD_TRANSPORT",
     "TPU_KV_TRANSFER_PORT",
-    # Compiles the same artifacts, just eagerly at startup.
-    "TPU_KV_WARMUP_ENABLED",
-    "TPU_NODE_ID",
     "TPU_P2P_WAIT_PULL_TIMEOUT",
     "TPU_RAIDEN_INLINE_LOAD",
     "TPU_RAIDEN_POOL_STAGING_LEASES",
@@ -208,11 +202,6 @@ _TPU_COMPILE_ENV_IGNORED = {
     "TPU_RAIDEN_STAGE3_REGISTRATION_WAIT_S",
     "TPU_RAIDEN_STAGE3_STATUS_PROBE_S",
     "TPU_RAIDEN_TEST_REGISTRATION_DELAY_S",
-    "TPU_RAIDEN_TRANSFER_NUM_SLOTS",
-    "TPU_SIDE_CHANNEL_PORT",
-    # The HBM reserve that feeds block-count sizing comes from
-    # kv_transfer_config, not from this variable.
-    "TPU_USE_RAIDEN_CONNECTOR",
     # Pipeline chunk sizing: scheduling and the extra token buckets, which
     # are keyed by shape inside the same cache.
     "TPU_PP_LONE_PROMPT_CHUNKS",
@@ -221,11 +210,12 @@ _TPU_COMPILE_ENV_IGNORED = {
     # The depth of the hand-off between pipeline stages: it runs outside the
     # compiled forwards, which take the same inputs at any depth.
     "TPU_PP_HANDOFF_DEPTH",
-    # Startup and host-side knobs: ports, an IPC secret, two raiden startup
-    # checks, the raiden offload storage tier, offload retry and drain
-    # limits, a weight-load sync cadence, a debug log switch, and the
-    # local-rank offsets, which move a worker to a different chip without
-    # changing the executable it runs.
+    # Startup and host-side knobs: ports, two raiden startup checks, the
+    # raiden offload storage tier, offload retry and drain limits, a
+    # weight-load sync cadence, a debug log switch, and the local-rank
+    # offsets, which move a worker to a different chip. The device each EP
+    # rank runs on, which EP mesh programs compile in, is hashed on its own
+    # (`ep_device_placement`).
     "DEBUG_TPU_LOCAL_RANK_OFFSET",
     "EXPERIMENTAL_RAIDEN_STORAGE_SKIP_PARALLELISM_CHECK",
     "RAIDEN_DISABLE_SINGLETON_WORKER",
@@ -240,17 +230,20 @@ _TPU_COMPILE_ENV_IGNORED = {
     "TORCH_TPU_MP_RENDEZVOUS_PORT",
     "TPU_LOCAL_RANK_OFFSET",
     "TPU_SHARDED_LOAD_SYNC_EVERY",
-    "VLLM_TORCHTPU_IPC_KEY",
     "VLLM_TPU_DEBUG_PCP_LAYOUT",
     "VLLM_TPU_OFFLOAD_SAVE_RETRIES",
     "VLLM_TPU_OFFLOAD_WAIT_TIMEOUT_S",
     # Affects only scheduler prefix-cache hit length and runtime GDN checkpoint
     # offsets.
     "VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP",
-    # Scheduler block accounting for GDN groups only: block-table shapes and
+    # Scheduler block accounting for GDN/KDA groups only: block-table shapes and
     # num_gpu_blocks are the same either way, only the block ids differ.
     "TPU_SKIP_MAMBA_SCHEDULER_BLOCKS",
+    "TORCH_TPU_TIER2_COMPILATION_CACHE",
     "TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT",
+    # Reloads newly compiled executables from their serialized artifact to drop
+    # compile-only host metadata without changing the artifact bytes.
+    "VLLM_TPU_RELOAD_COMPILED_EXECUTABLE",
     # Only changes LIBTPU_INIT_ARGS, which is hashed on its own.
     "SC_ALLREDUCE_ALLGATHER_OFFLOAD_MIN_BYTES",
     # A static expert placement permutes expert weights and router tables at
@@ -292,9 +285,6 @@ _RUNTIME_CACHE_KEY_PATHS = (
     "vllm_torchtpu/layers/adapter/fused_moe_ep.py",
     # Same for the TP decode MoE op, whose body this module builds.
     "vllm_torchtpu/layers/adapter/moe_tp_decode.py",
-    # Still listed: the K3 collective ops (`kimi_k3/collective_ops.py`) build
-    # their ops with it.
-    "vllm_torchtpu/distributed/sharded_jax_op.py",
     # And the mesh they export with: `build_ep_mesh` decides the axis, the
     # shape and the device order (the DeviceAssignment) the kernel runs on.
     "vllm_torchtpu/distributed/ep_mesh.py",
@@ -304,11 +294,18 @@ _RUNTIME_CACHE_KEY_PATHS = (
     "vllm_torchtpu/distributed/pallas_shapes.py",
     # Builds the hierrs_tc reduce-scatter op for the EP MoE combine.
     "vllm_torchtpu/distributed/hier_reduce_scatter.py",
+    # Inlined only in Trace 2 of Qwen3.5 overlap warmup while Trace 1 pins cache_dir.
+    "vllm_torchtpu/distributed/collectives.py",
+    "vllm_torchtpu/layers/adapter/dense_sequence_parallel.py",
+    "vllm_torchtpu/models/vllm/qwen3_next_patch.py",
     # `prefill_checkpoint_enabled` decides whether the GDN op traces with
     # prefill checkpoint operands or with constant None inputs.
     "vllm_torchtpu/gdn_pool_layout.py",
+    # `resolve_subpage_packing_block_size` decides whether the RPA op is built
+    # with a `subpage_split`, which scales its block tables. The packed and
+    # padded layouts can share pool and block-table shapes.
+    "vllm_torchtpu/kv_cache_spec_normalizer.py",
     "vllm_torchtpu/layers/adapter/linear_common.py",
-    "vllm_torchtpu/layers/adapter/routed_experts_capturer.py",
     "vllm_torchtpu/layers/adapter/router_topk.py",
     "vllm_torchtpu/layers/adapter/quantization",
     "vllm_torchtpu/layers/adapter/vision_attention.py",
@@ -321,6 +318,8 @@ _RUNTIME_CACHE_KEY_PATHS = (
     # K3 custom-op registration, sharding, and Attention Residual bridges.
     "vllm_torchtpu/models/vllm/kimi_k3/collective_ops.py",
     "vllm_torchtpu/models/vllm/kimi_k3/layers.py",
+    # Qwen4Exp PLE state and QSA custom ops.
+    "vllm_torchtpu/models/qwen4_exp/ops",
 )
 
 # vLLM-Omni diffusion code, dropped from the hashed set above. Diffusion
@@ -334,12 +333,41 @@ _RUNTIME_CACHE_KEY_EXCLUDED_PATHS = (
     "vllm_torchtpu/omni/rope.py",
 )
 
+# Model directories may hold copy-on-write specializations of the reference
+# kernels (`kernels/`) and the custom-op bridges that call them (`ops/`), e.g.
+# `models/<model>/kernels/` or `models/vllm/<model>/ops/`. Both sit behind the
+# same custom-op boundaries as `vllm_torchtpu/kernels`, so they are hashed the
+# same way. They are discovered rather than listed, so a model that adds one is
+# covered without editing this file. Only directories with one of these names
+# are discovered: a custom-op wrapper anywhere else in a model directory is
+# hashed only if it is listed in _RUNTIME_CACHE_KEY_PATHS.
+_MODEL_KERNELS_ROOT = "vllm_torchtpu/models"
+_MODEL_CACHE_KEY_DIRNAMES = ("kernels", "ops")
+
+
+def _model_cache_key_relpaths(repo_root: Path) -> list[str]:
+    """Repo-relative paths of every `kernels/` and `ops/` dir under models."""
+    # TODO: (1) Hash only the served model's directories once a vllm_config ->
+    # model-directory mapping exists; today every model's dirs share one key.
+    # (2) Keep megakernel folders (e.g. `models/kimi_k3/megakernel/kernels/`,
+    # planned in #2595) out of the key: megakernel steps compile with
+    # `serializable=False` outside this cache, so hashing them only forces
+    # recompiles.
+    models_root = repo_root / _MODEL_KERNELS_ROOT
+    return [
+        path.relative_to(repo_root).as_posix()
+        for dirname in _MODEL_CACHE_KEY_DIRNAMES
+        for path in models_root.rglob(dirname)
+        # A plain file named `ops` or `kernels` is not a package directory.
+        if path.is_dir()
+    ]
+
 
 def _iter_runtime_cache_key_files(repo_root: Path) -> list[Path]:
     """Return runtime source files that affect TPU custom-op lowering."""
     files_by_relpath: dict[str, Path] = {}
 
-    for rel_path in _RUNTIME_CACHE_KEY_PATHS:
+    for rel_path in (*_RUNTIME_CACHE_KEY_PATHS, *_model_cache_key_relpaths(repo_root)):
         path = repo_root / rel_path
         if path.is_file():
             files_by_relpath[rel_path] = path
@@ -376,7 +404,8 @@ def _reloadable_kernel_relpaths(repo_root: Path) -> list[str]:
     pieces (splitting_ops in tpu_platform.py) and are re-lowered from source
     per process / per reload, so their bytes no longer affect the cached
     executables and are dropped from the cache key. Everything else in
-    _RUNTIME_CACHE_KEY_PATHS stays hashed.
+    _RUNTIME_CACHE_KEY_PATHS and in the discovered `models/**/kernels/` and
+    `models/**/ops/` directories (_model_cache_key_relpaths) stays hashed.
     """
     from vllm_torchtpu.compilation import kernel_reload
 
@@ -435,6 +464,7 @@ def compute_tpu_compilation_hash(vllm_config: VllmConfig) -> str:
                 vllm_config.parallel_config
             ),
         },
+        "ep_device_placement": ep_device_placement_key(),
         # TPU AOT graphs embed the KV tensor extent as a literal. Hash the
         # resolved block count, which every rank shares via kv_cache_config.
         # The raw per-worker num_gpu_blocks_override is a pre-alignment HBM
@@ -442,7 +472,7 @@ def compute_tpu_compilation_hash(vllm_config: VllmConfig) -> str:
         # aligns the value actually used to min()); hashing it would split
         # ranks into separate cache dirs and force asymmetric recompiles.
         "kv_cache": {
-            "gpu_memory_utilization": cache_config.gpu_memory_utilization,
+            "gpu_memory_utilization": cache_config.resolved_gpu_memory_utilization,
             "num_gpu_blocks": cache_config.num_gpu_blocks,
         },
         # The GDN op traces with prefill checkpoint operands or with constant
@@ -542,9 +572,9 @@ class TpuCompilerAdaptor(CompilerInterface):
         self.cache_dir = cache_dir
         self._disable_cache = disable_cache
 
-    def compute_hash(self, vllm_config: VllmConfig) -> str:
+    def compile_factors(self, vllm_config: VllmConfig) -> CompileFactors:
         """Hash TPU runtime sources that sit behind custom-op boundaries."""
-        return compute_tpu_compilation_hash(vllm_config)
+        return {"tpu": compute_tpu_compilation_hash(vllm_config)}
 
     @staticmethod
     def _unwrap_compiled_fn(compiled_fn):
@@ -596,10 +626,11 @@ class TpuCompilerAdaptor(CompilerInterface):
         # from 1 within it, so the HLO, and with it torch_tpu's cache key, does
         # not depend on what this process compiled before: every rank then
         # builds the same key for a bucket and can hit an executable another
-        # rank already put in the Tier-2 cache.
-        from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import config
+        # rank already put in the Tier-2 cache. Every kernel, reference or
+        # per-model copy, takes its ids from the one process-wide counter.
+        from vllm_torchtpu.kernels import scheduling_groups
 
-        config.reset_scheduling_group_ids()
+        scheduling_groups.reset_scheduling_group_ids()
         with torch._guards.tracing(tracing_ctx):
             compiled_fn = _tpu_backend(graph, example_inputs)
 
@@ -618,6 +649,168 @@ class TpuCompilerAdaptor(CompilerInterface):
                     e,
                 )
         return compiled_fn, entry
+
+    def _reload_compiled(
+        self,
+        *,
+        save_path: str | None,
+        graph: fx.GraphModule,
+        was_wrapped: bool,
+        fingerprint: str | None,
+        serialized: bytes | None,
+    ) -> Callable[..., Any] | None:
+        """Load the slim deserialized executable after its original was released.
+
+        Short-term workaround until torch_tpu or libtpu stops retaining
+        compile-only C++ metadata (see `executable_reload`). Evicts the Tier-1
+        cache and loads the replacement from `save_path`, which `_save_handle`
+        has already written, or from `serialized` when nothing was saved.
+
+        Returns None if that load fails: the original executable is already
+        released, so the caller has to recompile.
+        """
+        executable_reload.clear_tpu_tier1_cache()
+
+        if serialized is None:
+            assert save_path is not None
+            reloaded_fn = self._replay(save_path, graph, was_wrapped, fingerprint)
+            if reloaded_fn is None:
+                logger.warning(
+                    "[TpuCompilerAdaptor] Reload replay from %s failed after "
+                    "release, recompiling.",
+                    save_path,
+                )
+                return None
+            logger.info(
+                "[TpuCompilerAdaptor] Reloaded compiled executable from saved "
+                "artifact %s",
+                save_path,
+            )
+            return reloaded_fn
+
+        try:
+            reloaded_fn = _deserialize_entry(pickle.loads(serialized))
+        except Exception as e:
+            logger.warning(
+                "[TpuCompilerAdaptor] Reload deserialization failed after "
+                "release, recompiling: %s",
+                e,
+            )
+            return None
+        logger.info(
+            "[TpuCompilerAdaptor] Reloaded compiled executable from serialized bytes"
+        )
+        return reloaded_fn
+
+    def _compile_and_persist(
+        self,
+        *,
+        key: str | None,
+        save_path: str | None,
+        graph: fx.GraphModule,
+        orig_graph: fx.GraphModule,
+        example_inputs: list[Any],
+        was_wrapped: bool,
+        fingerprint: str | None,
+    ) -> tuple[Callable[..., Any], bool]:
+        """Compile `graph`, save its entry to `save_path`, and rebuild its runnable.
+
+        Returns `(runnable, saved)`. Runs the backend itself rather than taking
+        its runnable, so no caller frame keeps the CompileAndLoad executable
+        alive while `_reload_compiled` (or `_replay`) loads the replacement.
+        `orig_graph` is the caller's untouched graph, copied again only if a
+        fallback recompile is needed.
+        """
+        with executable_reload.track_compilation() as compile_tracker:
+            compiled_fn, entry = self._run_backend(graph, example_inputs)
+
+        def save(target_entry: Any | None, target_graph: fx.GraphModule) -> bool:
+            assert key is not None and save_path is not None
+            return self._save_handle(
+                key,
+                save_path,
+                target_entry,
+                target_graph,
+                was_wrapped,
+                fingerprint,
+            )
+
+        # Saving *before* `_reload_compiled` serializes the executable once,
+        # and reload replays that file instead of serializing it again.
+        saved = save_path is not None and save(entry, graph)
+        if entry is None or not compile_tracker.compiled_now:
+            entry = None
+            if saved:
+                # Run the artifact just saved, not the in-process compile
+                # result: the latter keeps device tensors alive once it has
+                # run, which a runnable rebuilt from the artifact does not.
+                # That HBM would otherwise count against the KV budget measured
+                # after the profile run, so a rank that compiled the profile
+                # bucket sizes a smaller KV cache than one that replayed or
+                # loaded it -- across the ranks of one start under peer replay,
+                # and between a cold start and the warm start after it, whose
+                # different block counts then give the backbone a different
+                # compile-cache key. The rebuilt runnable is what replaying
+                # ranks and warm starts run.
+                assert save_path is not None
+                reloaded = self._replay(save_path, graph, was_wrapped, fingerprint)
+                if reloaded is not None:
+                    compiled_fn = reloaded
+                    # The in-process result holds reference cycles.
+                    gc.collect()
+            return compiled_fn, saved
+
+        serialized = None
+        if not saved:
+            try:
+                serialized = pickle.dumps(entry, protocol=pickle.HIGHEST_PROTOCOL)
+            except Exception as e:
+                logger.warning(
+                    "[TpuCompilerAdaptor] Failed to serialize entry for reload, "
+                    "keeping CompileAndLoad executable: %s",
+                    e,
+                )
+                return compiled_fn, False
+
+        try:
+            executable_reload.release_entry_executables(entry)
+        except TypeError as e:
+            logger.warning_once(
+                "[TpuCompilerAdaptor] Keeping CompileAndLoad executable because "
+                "reload does not support this CompiledArtifact (%s). Unset "
+                "VLLM_TPU_RELOAD_COMPILED_EXECUTABLE to silence this warning.",
+                str(e),
+            )
+            return compiled_fn, saved
+
+        # `entry` now lives on disk or in `serialized`, and its leaf executables
+        # are cleared: drop the entry and runnable (and break reference cycles)
+        # so nothing outside Tier-1 holds the executable while
+        # `_reload_compiled` evicts Tier-1 and loads the copy.
+        entry = None
+        del compiled_fn
+        gc.collect()
+        reloaded_fn = self._reload_compiled(
+            save_path=save_path,
+            graph=graph,
+            was_wrapped=was_wrapped,
+            fingerprint=fingerprint,
+            serialized=serialized,
+        )
+        if reloaded_fn is not None:
+            return reloaded_fn, saved
+
+        # Recompile from the caller's graph: TpuBackend mutates the graph it
+        # compiles, so `graph` is no longer a pristine input.
+        fallback_graph, _ = _ensure_tuple_output(copy.deepcopy(orig_graph))
+        compiled_fn, entry = self._run_backend(fallback_graph, example_inputs)
+        if saved:
+            assert save_path is not None
+            saved = save(entry, fallback_graph)
+            if not saved:
+                with contextlib.suppress(OSError):
+                    os.remove(save_path)
+        return compiled_fn, saved
 
     def _save_handle(
         self,
@@ -972,7 +1165,8 @@ class TpuCompilerAdaptor(CompilerInterface):
         # first because _ensure_tuple_output rewrites the output node in place
         # and vLLM keeps its own reference to `graph`. Only the output node
         # moves, so the placeholder signature is unaffected.
-        graph = copy.deepcopy(graph)
+        orig_graph = graph
+        graph = copy.deepcopy(orig_graph)
         graph, was_wrapped = _ensure_tuple_output(graph)
 
         save_path = (
@@ -1018,13 +1212,6 @@ class TpuCompilerAdaptor(CompilerInterface):
                 shape_variants.remember(self.cache_dir, key, graph, compiled_fn)
             return compiled_fn, handle
 
-        compiled_fn, entry = self._run_backend(graph, example_inputs)
-
-        if was_wrapped:
-            # Undo _ensure_tuple_output on the result side, so callers see the
-            # single tensor the original graph returned.
-            compiled_fn = self._unwrap_compiled_fn(compiled_fn)
-
         # Persist torch's bundled AOTAutograd entry -- the aot_autograd wrapper
         # metadata and the compiled executable as one object. It has to be one
         # object: `load` cannot rebuild a wrapper from a fresh trace and pair
@@ -1037,13 +1224,16 @@ class TpuCompilerAdaptor(CompilerInterface):
         # When the Tier-3 C++ persistent cache is active torch_tpu also keeps
         # the PJRT binary itself (torch_tpu_tier3/*.bin); that covers the
         # recompile path in `load`, not this one.
-        handle = None
-        if save_path is not None:
-            assert key is not None
-            if self._save_handle(
-                key, save_path, entry, graph, was_wrapped, fingerprint
-            ):
-                handle = (key, save_path, was_wrapped)
+        compiled_fn, saved = self._compile_and_persist(
+            key=key,
+            save_path=save_path,
+            graph=graph,
+            orig_graph=orig_graph,
+            example_inputs=example_inputs,
+            was_wrapped=was_wrapped,
+            fingerprint=fingerprint,
+        )
+        handle = (key, save_path, was_wrapped) if saved else None
 
         # Under peer replay, other ranks of the host may be waiting for this
         # artifact: say so when it will not come, so they compile it now.
@@ -1053,6 +1243,11 @@ class TpuCompilerAdaptor(CompilerInterface):
                 self._mark_failed(key, fingerprint)
             else:
                 self._clear_failed(key)
+
+        if was_wrapped:
+            # Undo _ensure_tuple_output on the result side, so callers see the
+            # single tensor the original graph returned.
+            compiled_fn = self._unwrap_compiled_fn(compiled_fn)
 
         # Offer this bucket to later traces of the same model, so a graph that
         # refuses it reuses this runnable instead of building a second
@@ -1097,7 +1292,8 @@ class TpuCompilerAdaptor(CompilerInterface):
 
         # Same deepcopy + output-tuple rewrite as `compile`, so the graph the
         # artifact is checked against is shaped the way it was when saved.
-        graph = copy.deepcopy(graph)
+        orig_graph = graph
+        graph = copy.deepcopy(orig_graph)
         graph, was_wrapped = _ensure_tuple_output(graph)
 
         compiled_fn = self._replay(path, graph, was_wrapped)
@@ -1105,11 +1301,18 @@ class TpuCompilerAdaptor(CompilerInterface):
             fingerprint = (
                 _graph_fingerprint(graph) if envs.TPU_PRECOMPILE_PEER_REPLAY else None
             )
-            compiled_fn, entry = self._run_backend(graph, example_inputs)
             # Self-heal: overwrite the artifact vLLM will hand us again next
             # run. Without this a single stale entry recompiles forever.
-            if self.cache_dir is not None and not self._disable_cache:
-                self._save_handle(key, path, entry, graph, was_wrapped, fingerprint)
+            can_save = self.cache_dir is not None and not self._disable_cache
+            compiled_fn, _ = self._compile_and_persist(
+                key=key,
+                save_path=path if can_save else None,
+                graph=graph,
+                orig_graph=orig_graph,
+                example_inputs=example_inputs,
+                was_wrapped=was_wrapped,
+                fingerprint=fingerprint,
+            )
 
         if was_wrapped:
             compiled_fn = self._unwrap_compiled_fn(compiled_fn)

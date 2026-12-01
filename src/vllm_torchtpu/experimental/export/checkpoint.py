@@ -97,8 +97,8 @@ def shard_shape(spec: Mapping[str, Any], axis_sizes: Mapping[str, int]) -> list[
 
 
 def local_tensors(model: Any) -> dict[str, Any]:
-    """The model's parameters and buffers by name, its MTP draft's own included
-    under their `mtp.` names.
+    """The model's parameters and buffers by name, its drafts' own included
+    under their `mtp.` (MTP draft) or `draft.` (separate draft model) names.
 
     A tied LM head (see `weight_mapper.tied_lm_head_alias`) is the embedding tensor.
     """
@@ -110,6 +110,7 @@ def local_tensors(model: Any) -> dict[str, Any]:
     if tied:
         tensors[tied[0]] = tensors[tied[1]]
     tensors.update(universal_adapter.mtp_draft_tensors(model))
+    tensors.update(universal_adapter.draft_model_tensors(model))
     return tensors
 
 
@@ -145,6 +146,55 @@ def to_numpy(tensor: Any) -> Any:
         int_dtype, np_dtype = views[t.dtype]
         return t.view(int_dtype).numpy().view(np_dtype)
     return t.numpy()
+
+
+def fill_router_splits(
+    inputs: Sequence[Mapping[str, Any]], tensors: Mapping[str, Any]
+) -> dict[str, Any]:
+    """`tensors` plus each router weight split the artifact reads but the model lacks.
+
+    `TpuGateLinear` splits an fp32 router weight only when the split changes the
+    logits, so an artifact traced with dummy weights reads a split that a gate
+    loaded with bf16-valued (or non-finite) weights does not have. The missing
+    split is built from `{prefix}.weight`: bf16 terms that sum to it, or, for a
+    non-finite weight, `bf16(W)` and two zero terms, so the artifact routes with
+    `bf16(W)` as the gate's fallback does.
+    """
+    import torch
+    from vllm.model_executor.layers.fused_moe.router.bf16x3_router_gemm_rocm import (
+        BF16X3_TERMS,
+        split_bf16x3,
+    )
+
+    from vllm_torchtpu.layers.adapter.gate_linear import BF16X3_WEIGHT_BUFFER
+
+    filled = dict(tensors)
+    for spec in inputs:
+        name = spec["name"]
+        prefix, _, buffer = name.rpartition(".")
+        if name in filled or buffer != BF16X3_WEIGHT_BUFFER:
+            continue
+        weight = filled.get(f"{prefix}.weight")
+        # The split is replicated, so its global shape is the local one.
+        if (
+            weight is None
+            or weight.dtype != torch.float32
+            or [BF16X3_TERMS, *weight.shape] != list(spec["shape"])
+        ):
+            found = None if weight is None else (weight.dtype, list(weight.shape))
+            raise ValueError(
+                f"{name}: the artifact reads a router weight split, but the "
+                f"loaded model has no fp32 {list(spec['shape'][1:])} {prefix}.weight "
+                f"to build it from (found {found})"
+            )
+        weight = weight.detach().cpu()
+        if torch.isfinite(weight).all():
+            filled[name] = split_bf16x3(weight)
+        else:
+            hi = weight.bfloat16()
+            zeros = hi.new_zeros(BF16X3_TERMS - 1, *hi.shape)
+            filled[name] = torch.cat([hi[None], zeros])
+    return filled
 
 
 def iter_checkpoint_shards(
@@ -368,6 +418,7 @@ def save_model_checkpoint(
     """Saves this rank's `tensors`, by name, for the artifact in `artifact_dir`."""
     inputs = abstract_params_inputs(artifact_dir)
     sizes = mesh_axis_sizes(artifact_dir)
+    tensors = fill_router_splits(inputs, tensors)
     shards = iter_checkpoint_shards(inputs, tensors, sizes)
     save_checkpoint(inputs, shards, sizes, data_dir)
 
@@ -383,12 +434,16 @@ def run_cpu_load_worker(args: argparse.Namespace) -> None:
 
     rank = int(os.environ["RANK"])
     world_size = int(os.environ["WORLD_SIZE"])
-    init_jax(rank, world_size, getattr(args, "jax_coordinator", None))
+    init_jax(rank, world_size, args.jax_coordinator)
 
     vllm_config = universal_adapter.create_export_vllm_config(args)
     # vLLM runs on its CPU platform here, which skips the TPU platform's patches;
     # apply them so the model has the parameters and buffers it has on TPU.
-    patch_registry.apply("platform_activation", model_config=vllm_config.model_config)
+    patch_registry.apply(
+        "platform_activation",
+        model_config=vllm_config.model_config,
+        vllm_config=vllm_config,
+    )
     universal_adapter.check_supported_parallelism(vllm_config.parallel_config)
     with set_current_vllm_config(vllm_config):
         if not dist.is_initialized():

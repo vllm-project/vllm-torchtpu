@@ -14,8 +14,10 @@
 """Utility functions and classes for TPU runners."""
 
 import datetime
+import gc
 import json
 import os
+from collections.abc import Iterator
 from enum import Enum
 from typing import Any
 
@@ -50,8 +52,13 @@ PHASED_PROFILER_PREFILL_ONLY_KV_LEN_THRESHOLD_KEY = (
 )
 PEER_REPLAY_SCHEDULER_KEY = "peer_replay_scheduler"
 PEER_REPLAY_RUN_ID_KEY = "_peer_replay_run_id"
+RAIDEN_TELEMETRY_BACKENDS_CONFIG_KEY = "raiden_telemetry_backends"
+# Sampling-only setting: changes standalone sampling subgraphs outside the
+# backbone forward graph, so toggling it keeps the backbone compile cache.
+VOCAB_PARALLEL_SAMPLING_KEY = "tpu_vocab_parallel_sampling"
 
-# Diagnostics-only / scheduling knobs: they never change the compiled graph, so
+# Keys that steer profiling, scheduling, telemetry, or standalone sampling
+# subgraphs and never change the compiled backbone graph, so
 # `_patch_vllm_config_hash_ignore_diagnostics` keeps them out of the TPU
 # compile cache key.
 HASH_IGNORED_ADDITIONAL_CONFIG_KEYS = frozenset(
@@ -60,6 +67,8 @@ HASH_IGNORED_ADDITIONAL_CONFIG_KEYS = frozenset(
         PHASED_PROFILER_PREFILL_ONLY_KV_LEN_THRESHOLD_KEY,
         PEER_REPLAY_SCHEDULER_KEY,
         PEER_REPLAY_RUN_ID_KEY,
+        RAIDEN_TELEMETRY_BACKENDS_CONFIG_KEY,
+        VOCAB_PARALLEL_SAMPLING_KEY,
     }
 )
 
@@ -393,6 +402,11 @@ class PhaseBasedProfiler:
         logger.info("Profiling for %s phase finished", self.current_phase)
         self.current_phase = ""
         self.profiling_n_steps_left = 0
+        # Some of the capture's results are left in reference cycles, which
+        # only the cyclic collector frees, and on a serving worker its next
+        # full pass can be far off. Collect now so the phase does not keep
+        # that host memory until then.
+        gc.collect()
 
     def finish(self) -> None:
         """Force-stops a phase capture in progress.
@@ -579,3 +593,17 @@ def _install_entry_layout_pin() -> None:
 
     tt_compiler.StaticCompiler.__call__ = _call_with_pinned_layouts
     _entry_pin_installed = True
+
+
+def iter_unique_modules(
+    *models: torch.nn.Module,
+) -> Iterator[tuple[str, torch.nn.Module]]:
+    """Yields `named_modules()` across `models`, visiting shared modules once."""
+    seen: set[int] = set()
+    for model in models:
+        for name, module in model.named_modules():
+            mod_id = id(module)
+            if mod_id in seen:
+                continue
+            seen.add(mod_id)
+            yield name, module
