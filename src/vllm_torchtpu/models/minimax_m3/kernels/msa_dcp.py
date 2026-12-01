@@ -102,10 +102,9 @@ _FOLDED_WRITE_VMEM_BYTES = 16 << 20
 # The f32 block scores `decode_candidates` keeps in VMEM (rows x this rank's
 # pages): c48's 384-row steps at 256K tokens take 1.5 MiB.
 _DECODE_SCORES_VMEM_BYTES = 16 << 20
-# Pages per step of `decode_candidates`' packed steps over 4-bit pages, at
+# Pages per step of `decode_candidates`' packed steps (4-bit pages), at
 # least: anvil kernel bench, c64 DCP 4 (46 requests, ~200 pages each) 47.6
-# -> 42.8 us against 256-page steps. fp8 pages keep 256 (twice the ring
-# bytes; c16-like 5 requests 17.25 -> 17.75 us at 512).
+# -> 42.8 us against 256-page steps.
 _PACKED_STEP_PAGES = 512
 # A pair's prefill-sized steps pass the attention their own and the peer's
 # query heads as two arrays and swap back the peer's partials by a permute
@@ -1056,13 +1055,16 @@ def decode_candidates(
     transposed = msa_indexer._scores_transposed(1, rows_per_page, index_cache.dtype)
     tile_cap = options["transposed_tile_q"] if transposed else msa_indexer._SMALL_TILE_Q
     block_q = min(options["block_q"], tile_cap, -(-num_tokens // 8) * 8)
-    # A step of several requests (wide groups) packs every tile's chunks into
-    # full steps (`msa_indexer._kernel_packed`, transposed scores only); one
-    # request's groups are already full but for its last.
-    packed_steps = wide > 1 and msa_indexer._scores_transposed(
-        block_q, rows_per_page, index_cache.dtype
+    # A step of several requests (wide groups) over 4-bit pages packs every
+    # tile's chunks into full steps (`msa_indexer._kernel_packed`, transposed
+    # scores only); one request's groups are already full but for its last.
+    # fp8 steps keep `_kernel_v3`: c16 twin b3 9.72 -> 9.77 ms per step packed.
+    packed_steps = (
+        wide > 1
+        and msa_fp4.is_fp4(index_cache)
+        and msa_indexer._scores_transposed(block_q, rows_per_page, index_cache.dtype)
     )
-    if packed_steps and msa_fp4.is_fp4(index_cache):
+    if packed_steps:
         pages_per_step = max(pages_per_step, _PACKED_STEP_PAGES)
     seq_ids = jnp.arange(max_num_seqs, dtype=jnp.int32)
     block_size = msa.page_size(index_cache)
