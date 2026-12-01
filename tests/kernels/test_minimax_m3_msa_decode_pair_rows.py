@@ -78,7 +78,7 @@ def served(monkeypatch):
     monkeypatch.setattr(msa_attention_lse, "MAX_FREE", True)
     monkeypatch.setattr(msa_attention_lse, "MXU_MASK", True)
     for k, v in (
-        (msa_attention_lse.K1_ENV, "1"),
+        (msa_attention_lse.K1_ENV, "split16+w56"),
         (msa_attention_lse.K16_ENV, "1"),
         (msa_attention_lse.ONE_CALL_ENV, "1"),
         (msa_attention_lse.WORK_LIST_KERNEL_ENV, "1"),
@@ -112,6 +112,8 @@ def _same(ref, got):
         (2, 4, 6, 8, 8, 16),  # table under one window: row copies only
         (2, 16, 4, 640, 40, 32),  # served geometry, wide pools: 2-group tiles
         (2, 4, 5, 300, 6, 32),  # odd tile count (singles path), pps 32
+        (2, 4, 8, 512, 24, 16),  # mixed 1- and 2-group tiles: carried groups
+        # run at the full width (`carry_full_width`, decode) in both calls
     ],
 )
 def test_pair_rows_same_bits(served, heads, hg, reqs, pages_per_seq, pool, pps):
