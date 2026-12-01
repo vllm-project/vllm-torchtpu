@@ -11,6 +11,8 @@ a latent mixture of experts.
 
 - **Support tier**: `Experimental`
 - **Owners**: `@sierraisland`, `@wenxindongwork`
+- **Tracking issue**:
+  [#3956](https://github.com/vllm-project/vllm-torchtpu/issues/3956)
 
 ## Directory Layout
 
