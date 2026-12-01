@@ -22,7 +22,7 @@ accepts a ``GRAMMAR`` slot without comparing it with the target, and a rejected
 Each row is planned in ``Scheduler.schedule()``, before the step is dispatched,
 from the grammar state after the previous step's tokens and from the drafter's
 proposal for this step. Both are on the host only with async scheduling off, so
-GaaD turns async scheduling off (``check_config``).
+GaaD requires async scheduling to be off (``check_config``).
 
 GaaD is on when ``--additional-config`` has a ``gaad`` entry, for example
 ``{"gaad": {"draft_tokens": 3}}``. A row has ``num_speculative_tokens`` slots.
@@ -37,12 +37,8 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
-from vllm_torchtpu.logger import init_logger
-
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
-
-logger = init_logger(__name__)
 
 DRAFT_FLAG_EMPTY = 0
 DRAFT_FLAG_MODEL = 1
@@ -75,7 +71,7 @@ def draft_limit(vllm_config: VllmConfig) -> int:
 
 
 def check_config(vllm_config: VllmConfig) -> None:
-    """Validates a GaaD configuration and turns async scheduling off for it."""
+    """Validates a GaaD configuration."""
     speculative_config = vllm_config.speculative_config
     options = _options(vllm_config)
     if options is None:
@@ -103,13 +99,11 @@ def check_config(vllm_config: VllmConfig) -> None:
             'additional_config["gaad"]["draft_tokens"] must be an integer from '
             f"1 to num_speculative_tokens ({k}), got {draft_tokens!r}."
         )
-    scheduler_config = vllm_config.scheduler_config
-    if scheduler_config.async_scheduling:
-        logger.warning(
+    if vllm_config.scheduler_config.async_scheduling:
+        raise ValueError(
             "GaaD plans each draft row from the previous step's tokens on the "
-            "host; turning async scheduling off."
+            "host and requires async_scheduling=False (pass --no-async-scheduling)."
         )
-        scheduler_config.async_scheduling = False
 
 
 class GrammarCursor:

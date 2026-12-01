@@ -276,10 +276,15 @@ def test_check_config_rejects_bad_options(options, match):
         gaad.check_config(_vllm_config(_DRAFTER, gaad=options))
 
 
-def test_check_config_turns_async_scheduling_off():
+def test_check_config_rejects_async_scheduling():
     config = _vllm_config(_DRAFTER, async_scheduling=True, gaad={"draft_tokens": 3})
+    with pytest.raises(ValueError, match="async_scheduling=False"):
+        gaad.check_config(config)
+
+
+def test_check_config_accepts_sync_scheduling():
+    config = _vllm_config(_DRAFTER, async_scheduling=False, gaad={"draft_tokens": 3})
     gaad.check_config(config)
-    assert config.scheduler_config.async_scheduling is False
 
 
 def test_check_config_leaves_other_configs_alone():
