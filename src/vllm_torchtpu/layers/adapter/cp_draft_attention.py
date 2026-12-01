@@ -531,6 +531,7 @@ def attend_cached(
     interpret: bool = False,
     uniform_blocks: bool = False,
     raw: bool = False,
+    opt: frozenset = frozenset(),
 ) -> tuple[jax.Array, jax.Array]:
     """Partial attention of ``q [T, H, D]`` (every query head of this rank's
     KV head) over the cached tokens of the window held by this rank. Returns
@@ -570,6 +571,7 @@ def attend_cached(
         v_scale=v_scale,
         interpret=interpret,
         native_lse=raw,
+        opt=opt,
     )
     if raw:
         # The kernel's own layout (`attend_pages` ``native_lse``), for
@@ -600,6 +602,18 @@ def _pad_rows(x: jax.Array, num_rows: int, value: float) -> jax.Array:
     return jnp.pad(x, pad, constant_values=value)
 
 
+def _page_valid_rows(block, cache_len, half, *, page_size, page_blocks, halves, head_ranks):
+    """Rows of a page (first slot's global block ``block``) whose half
+    ``half`` holds a cached key (position < ``cache_len``). Positions grow
+    with the slot (block ``block + j * head_ranks`` for slots ``j * page_size``
+    on), so the cached slots are a prefix; scalar math."""
+    cached = 0
+    for j in range(page_blocks):
+        start = (block + j * head_ranks) * page_size
+        cached = cached + jnp.clip(cache_len - start, 0, page_size)
+    return (cached - half + halves - 1) // halves
+
+
 def attend_pages(
     q: jax.Array,
     kv_cache: jax.Array,
@@ -618,6 +632,7 @@ def attend_pages(
     v_scale: float | None = None,
     interpret: bool = False,
     native_lse: bool = False,
+    opt: frozenset = frozenset(),
 ) -> tuple[jax.Array, jax.Array]:
     """Each request's query tokens (``q [T, H, D]`` rows ``q_starts[r]`` on,
     ``q_lens[r]`` of at most ``max_query_len``) over its window pages
@@ -632,6 +647,14 @@ def attend_pages(
     Replaces a page gather to HBM plus XLA attention over the gathered,
     re-laid-out and f32-converted window (~0.35 us per page of grid overhead
     and several full-window copies per request and layer).
+
+    ``opt`` (TPU_DRAFT_ATTEND_OPT, `attend_opt`), bit-identical outputs:
+    ``pagemask`` builds the key positions and the value mask page by page:
+    a page's positions grow with its rows, so the cached keys are a prefix
+    of its rows whose length is a scalar (`_page_valid_rows`), and the
+    ``[keys, 1]`` value mask is one compare per page row instead of the
+    per-column position select chain over every key row. Options starting
+    with ``x_`` drop work for microbench attribution only (wrong results).
     """
     num_tokens, num_heads, head_dim = q.shape
     num_reqs, num_cols = pages.shape
@@ -788,9 +811,38 @@ def attend_pages(
                     )
                 return pos
 
+            def page_key_positions(half):
+                """`key_positions` of ``col``, built one page (``page_rows``
+                lanes) at a time."""
+                local = jax.lax.broadcasted_iota(jnp.int32, (1, page_rows), 1)
+                token_head = local * halves + half
+                parts = [
+                    (blocks_ref[r * num_cols + c] + token_head // page_size * head_ranks)
+                    * page_size
+                    + token_head % page_size
+                    for c in range(num_cols)
+                ]
+                return jnp.concatenate(parts, axis=1) if num_cols > 1 else parts[0]
+
+            def page_masked_values(v, half):
+                """``v`` with the rows `key_positions` puts at or past the
+                cached length zeroed, one scalar bound per page."""
+                local = jax.lax.broadcasted_iota(jnp.int32, (page_rows, 1), 0)
+                parts = []
+                for c in range(num_cols):
+                    bound = _page_valid_rows(
+                        blocks_ref[r * num_cols + c], cache_len, half,
+                        page_size=page_size, page_blocks=words * halves,
+                        halves=halves, head_ranks=head_ranks,
+                    )
+                    parts.append(
+                        jnp.where(local < bound, v[c * page_rows:(c + 1) * page_rows], 0.0)
+                    )
+                return jnp.concatenate(parts, axis=0) if num_cols > 1 else parts[0]
+
             scores, values = [], []
             for half in range(halves):
-                k_pos = key_positions(col, half)
+                k_pos = page_key_positions(half) if "pagemask" in opt else key_positions(col, half)
                 visible = (
                     (k_pos < cache_len)
                     & (cache_len + q_tok - k_pos < sliding_window)
@@ -800,13 +852,23 @@ def attend_pages(
                 # zero-initialised and writes clip): an add, unlike a select,
                 # would carry a NaN score through.
                 bias = jnp.where(visible, 0.0, _NEG_INF)
+                if "x_nobias" in opt:
+                    bias = 0.0
                 k = unpack(kv_u32, 2 * half)[:, :head_dim].astype(mxu_dtype)
                 v = unpack(kv_u32, 2 * half + 1)[:, :head_dim].astype(jnp.float32)
-                values.append(jnp.where(key_positions(row_k, half) < cache_len, v, 0.0))
+                if "x_novmask" in opt:
+                    values.append(v)
+                elif "pagemask" in opt:
+                    values.append(page_masked_values(v, half))
+                else:
+                    values.append(jnp.where(key_positions(row_k, half) < cache_len, v, 0.0))
                 s = jax.lax.dot_general(
                     qv, k, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32
                 )
-                scores.append(s * k_mult + bias)
+                if "selbias" in opt:
+                    scores.append(jnp.where(visible, s * k_mult, _NEG_INF))
+                else:
+                    scores.append(s * k_mult + bias)
             m = functools.reduce(
                 jnp.maximum, [jnp.max(s, axis=-1, keepdims=True) for s in scores]
             )
@@ -819,6 +881,9 @@ def attend_pages(
             out = functools.reduce(
                 jnp.add,
                 [
+                    jnp.dot(p.astype(jnp.bfloat16), v.astype(jnp.bfloat16),
+                            preferred_element_type=jnp.float32)
+                    if "x_bf16pv" in opt else
                     jnp.dot(p, v, preferred_element_type=jnp.float32)
                     for p, v in zip(probs, values)
                 ],
@@ -830,9 +895,15 @@ def attend_pages(
             diag = jax.lax.broadcasted_iota(
                 jnp.int32, (rows, rows), 0
             ) == jax.lax.broadcasted_iota(jnp.int32, (rows, rows), 1)
-            lse_ref[0] = jnp.sum(jnp.where(diag, lse, 0.0), axis=0, keepdims=True)
+            if "x_nodiag" in opt:
+                lse_ref[0] = jnp.zeros(lse_ref.shape[1:], lse_ref.dtype)
+            else:
+                lse_ref[0] = jnp.sum(jnp.where(diag, lse, 0.0), axis=0, keepdims=True)
 
-        pl.when(cache_ref[r] > 0)(attend)
+        if "x_noattend" in opt:
+            pl.when(cache_ref[r] > 0)(lambda: o_buf.__setitem__(slot, jnp.zeros(o_buf.shape[1:], o_buf.dtype)))
+        else:
+            pl.when(cache_ref[r] > 0)(attend)
 
         @pl.when(cache_ref[r] == 0)
         def _():
@@ -1063,6 +1134,19 @@ def merge(out_a, lse_a, out_b, lse_b):
 # ---------------------------------------------------------------------------
 
 
+ATTEND_OPTS = ("pagemask", "selbias")
+
+
+def attend_opt() -> frozenset:
+    """TPU_DRAFT_ATTEND_OPT as a set of `attend_pages` options (``+`` or
+    ``,`` separated; unknown names are ignored with a warning)."""
+    names = {o for o in envs.TPU_DRAFT_ATTEND_OPT.replace(",", "+").split("+") if o}
+    unknown = names.difference(ATTEND_OPTS)
+    if unknown:
+        logger.warning("TPU_DRAFT_ATTEND_OPT: ignoring unknown %s", sorted(unknown))
+    return frozenset(names.intersection(ATTEND_OPTS))
+
+
 def build_ops(
     *,
     dcp: int,
@@ -1079,6 +1163,7 @@ def build_ops(
     ``uniform_blocks``: every forward's query rows are ``max_query_len``
     tokens per request (`attend_cached`)."""
     extra: dict[str, Any] = {}
+    opt = attend_opt()
     if envs.TPU_DRAFT_DCP_PAIR_MERGE and envs.TPU_DRAFT_DCP_PAIR_MERGE_BLOCK:
         # The attention with the kernel's own LSE layout, for the pair merge
         # op that folds the block op in (`arm_pair_merge`).
@@ -1092,6 +1177,7 @@ def build_ops(
             v_scale,
             uniform_blocks,
             raw=True,
+            opt=opt,
         )
     return dict(
         write=_write_op(dcp, head_ranks, k_scale, v_scale),
@@ -1104,6 +1190,7 @@ def build_ops(
             k_scale,
             v_scale,
             uniform_blocks,
+            opt=opt,
         ),
         block=_block_op(max_query_len, sm_scale, causal, uniform_blocks),
         # The block op's static arguments (`_block_key`).
@@ -1164,6 +1251,7 @@ def _attend_op(
     v_scale: float | None,
     uniform_blocks: bool,
     raw: bool = False,
+    opt: frozenset = frozenset(),
 ):
     from torch_tpu._internal import pallas
 
@@ -1191,12 +1279,14 @@ def _attend_op(
             v_scale=v_scale,
             uniform_blocks=uniform_blocks,
             raw=raw,
+            opt=opt,
         )
 
     name = (
         f"pallas::dcp_draft_attend_h{head_ranks}_q{max_query_len}_w{sliding_window}"
         f"_s{sm_scale:.8f}_d{dcp}_k{k_scale}_v{v_scale}_u{int(uniform_blocks)}"
         f"{'_raw' if raw else ''}"
+        f"{''.join('_' + o for o in sorted(opt))}"
     ).replace(".", "p")
     op = pallas.jax_op(name, _attend)
     if raw:

@@ -81,6 +81,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_DSPARK_CONTEXT_KV_CAT: bool = False
     TPU_DRAFT_DCP_PAIR_MERGE: bool = False
     TPU_DRAFT_DCP_PAIR_MERGE_BLOCK: bool = False
+    TPU_DRAFT_ATTEND_OPT: str = ""
     TPU_MINIMAX_M3_FP8_SPLIT_MAX_ROWS: int = 0
     TPU_MINIMAX_M3_FP8_SPLIT_MIN_ROWS: int = 0
     TPU_MINIMAX_M3_FP8_SPLIT_BF16: bool = False
@@ -938,6 +939,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_DRAFT_DCP_PAIR_MERGE_BLOCK": env_bool(
         "TPU_DRAFT_DCP_PAIR_MERGE_BLOCK", default=False
     ),
+    # Sharded DCP draft attention kernel options (`cp_draft_attention.
+    # attend_pages`), "+"-separated, bit-identical outputs; "" = today's
+    # kernel. "pagemask": key positions and the value mask built per page
+    # from scalar bounds instead of per-key-row select chains.
+    "TPU_DRAFT_ATTEND_OPT": lambda: os.getenv("TPU_DRAFT_ATTEND_OPT", ""),
     # MiniMax-M3 e4m3 linears: token buckets of at most this many rows split
     # the bf16 activations into two e4m3 terms (x ~ s * (hi + lo / 16), one
     # power-of-two scale s per row) and run one fp8 x fp8 MXU matmul over the
