@@ -80,9 +80,11 @@ class _Armed:
     mesh: Any = None
     max_bytes: int = 0
     # Fused all-reduce + residual add + Gemma RMSNorm op
-    # (TPU_MINIMAX_M3_AR_NORM_FUSION) and its epsilon, or None.
+    # (TPU_TP_AR_NORM_FUSED_MAX_ROWS), its epsilon and its static
+    # (rows, hidden) -> bool predicate (`norm_fusion_applies`), or None.
     norm_op: Any = None
     norm_eps: float | None = None
+    norm_applies: Any = None
 
 
 _ARMED: _Armed | None = None
@@ -138,25 +140,28 @@ def _body(n: int, max_bytes: int, axis: str, direct_rows: int = 0,
         return body
 
     def fused_applies(rows, hidden):
-        """The fused kernel gives the plain op's sum bits on its Pallas
-        buckets (flat, two-level ag and direct all sum in f32 in rank order);
-        not where the op rounds (qar, qdq, two-level full). Up to
-        norm_max_rows it also replaces the op's psum."""
-        if not kernel.add_norm_ok(rows, hidden, n):
+        """Buckets of at most norm_max_rows rows on which the plain op runs
+        the Pallas rank-order f32 sum (flat view, direct or two-level ag):
+        the fused kernel gives the same sum bits there. Not where the op
+        rounds (qar, qdq, two-level full) or takes the psum (above the cap)."""
+        if not (0 < rows <= norm_max_rows and kernel.add_norm_ok(rows, hidden, n)):
             return False
         if qar_applies(rows) or 0 < qdq_min_rows <= rows:
             return False
         if hier_mode != "ag" and hier_applies(rows, hidden):
             return False
-        return 0 < kernel.view_bytes(rows, hidden, n) <= max_bytes or rows <= norm_max_rows
+        return 0 < kernel.view_bytes(rows, hidden, n) <= max_bytes
 
     def norm_body(x, residual, weight, rank):
-        """TPU_MINIMAX_M3_AR_NORM_FUSION: (normed, new residual)."""
+        """TPU_TP_AR_NORM_FUSED_MAX_ROWS: (normed, new residual). The model
+        only calls it where `fused_applies`; elsewhere the op's all-reduce and
+        the same add + norm in XLA (the self-test's reference)."""
         rows, hidden = x.shape
         if fused_applies(rows, hidden):
             return kernel.all_reduce_add_norm(x, residual, weight, rank, n, norm_eps)
         return kernel.add_rms_norm_ref(body(x, rank), residual, weight, norm_eps)
 
+    norm_body.applies = fused_applies
     return norm_body
 
 
@@ -245,7 +250,8 @@ def _make_op(mesh, max_bytes: int, direct_rows: int = 0,
              hier_tab: np.ndarray | None = None, norm_eps: float | None = None):
     """The all-reduce op (x, rank) -> sum; with norm_eps, the fused op
     (x, residual, weight [1, hidden] f32, rank) -> (normed, new residual)
-    over the same all-reduce (TPU_MINIMAX_M3_AR_NORM_FUSION)."""
+    over the same all-reduce (TPU_TP_AR_NORM_FUSED_MAX_ROWS); then returns
+    (op, its static (rows, hidden) -> fused predicate)."""
     axis = mesh.axis_names[0]
     qar_tab = qar.layout_table(_qar_devices(mesh)) if qar_min_rows else None
     hier_rows = max(envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_ROWS, 0) if hier_tab is not None else 0
@@ -253,9 +259,9 @@ def _make_op(mesh, max_bytes: int, direct_rows: int = 0,
                  qar_min_rows, qar_tab, hier_rows, hier_tab,
                  envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_MODE,
                  envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_MIN_ROWS, norm_eps,
-                 envs.TPU_MINIMAX_M3_AR_NORM_FUSION_MAX_ROWS)
+                 envs.TPU_TP_AR_NORM_FUSED_MAX_ROWS)
     if norm_eps is not None:
-        return _make_norm_op(mesh, body, qdq_min_rows, qar_min_rows, hier_rows)
+        return _make_norm_op(mesh, body, qdq_min_rows, qar_min_rows, hier_rows), body.applies
     specs = (P(axis), P(axis))
     sharded = jax.shard_map(
         body,
@@ -613,7 +619,7 @@ def collective_flags(libtpu_args: str) -> dict[str, str]:
 def arm(hidden: int, device: torch.device, norm_eps: float | None = None) -> bool:
     """Route the TP group's small bf16 all-reduces through the kernel; returns
     whether it armed. Collective over the TP group. With norm_eps and
-    TPU_MINIMAX_M3_AR_NORM_FUSION, also builds the fused all-reduce + add +
+    TPU_TP_AR_NORM_FUSED_MAX_ROWS > 0, also builds the fused all-reduce + add +
     RMSNorm op (`all_reduce_add_norm`) over the same all-reduce."""
     global _ARMED
     max_bytes = min(envs.TPU_TP_PALLAS_ALL_REDUCE_MAX_BYTES, kernel.MAX_VIEW_BYTES)
@@ -730,8 +736,8 @@ def arm(hidden: int, device: torch.device, norm_eps: float | None = None) -> boo
                 raise RuntimeError("tp_all_gather_small: self-test failed")
             logger.info("tp_all_gather_small: armed (TPU_TP_PALLAS_SMALL_ALL_GATHER);"
                         " self-test passed")
-    norm_op = None
-    if norm_eps is not None and envs.TPU_MINIMAX_M3_AR_NORM_FUSION:
+    norm_op = norm_applies = None
+    if norm_eps is not None and envs.TPU_TP_AR_NORM_FUSED_MAX_ROWS > 0:
         # The same all-reduce settings as the final `op` above.
         if qar_min_rows > 0:
             norm_args = (_qdq_min_rows(), qar_min_rows)
@@ -739,15 +745,17 @@ def arm(hidden: int, device: torch.device, norm_eps: float | None = None) -> boo
             norm_args = (qdq_min_rows, 0)
         else:
             norm_args = (0, 0)
-        norm_op = _make_op(mesh, max_bytes, direct_rows, *norm_args, hier_tab,
-                           norm_eps=float(norm_eps))
+        norm_op, norm_applies = _make_op(mesh, max_bytes, direct_rows, *norm_args,
+                                         hier_tab, norm_eps=float(norm_eps))
         seen = _gather(_norm_selftest(norm_op, op, rank, n, hidden, device, float(norm_eps)))
         if not all(r["ok"] for r in seen):
             raise RuntimeError(f"tp_all_reduce_add_norm: self-test failed: {seen}")
         logger.info(
             "tp_all_reduce: fused all-reduce + add + RMSNorm armed "
-            "(TPU_MINIMAX_M3_AR_NORM_FUSION, max rows %d); self-test passed: %s",
-            envs.TPU_MINIMAX_M3_AR_NORM_FUSION_MAX_ROWS, seen,
+            "(TPU_TP_AR_NORM_FUSED_MAX_ROWS=%d, fused rows %s); self-test passed: %s",
+            envs.TPU_TP_AR_NORM_FUSED_MAX_ROWS,
+            [r for r in range(8, envs.TPU_TP_AR_NORM_FUSED_MAX_ROWS + 1, 8)
+             if norm_applies(r, hidden)], seen,
         )
     _ARMED = _Armed(
         ranks=tuple(int(r) for r in tp.ranks),
@@ -760,6 +768,7 @@ def arm(hidden: int, device: torch.device, norm_eps: float | None = None) -> boo
         max_bytes=max_bytes,
         norm_op=norm_op,
         norm_eps=None if norm_op is None else float(norm_eps),
+        norm_applies=norm_applies,
     )
     logger.info(
         "tp_all_reduce: armed over %d ranks (mesh index %d), Pallas up to %d B views"
@@ -799,7 +808,7 @@ def all_reduce_add_norm(
     ranks, x: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor, eps: float
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
     """(Gemma RMSNorm of r, r), r = all-reduce(x) + residual, with the armed
-    fused op (TPU_MINIMAX_M3_AR_NORM_FUSION); weight is the f32 ``1 + w``.
+    fused op (TPU_TP_AR_NORM_FUSED_MAX_ROWS); weight is the f32 ``1 + w``.
     None when it is not armed for this group, tensor or epsilon (the caller
     all-reduces and normalizes as usual)."""
     armed = _ARMED
@@ -815,6 +824,17 @@ def all_reduce_add_norm(
 def norm_fusion_armed(ranks) -> bool:
     armed = _ARMED
     return armed is not None and armed.norm_op is not None and tuple(ranks) == armed.ranks
+
+
+def norm_fusion_applies(ranks, rows: int, hidden: int) -> bool:
+    """Whether the armed fused op runs its kernel on a [rows, hidden] bucket
+    (static: decided per traced bucket). The model fuses only those steps."""
+    armed = _ARMED
+    return (
+        norm_fusion_armed(ranks)
+        and armed.norm_applies is not None
+        and bool(armed.norm_applies(rows, hidden))
+    )
 
 
 def reduce_scatter(ranks, x: torch.Tensor) -> torch.Tensor | None:

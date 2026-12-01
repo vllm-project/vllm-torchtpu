@@ -215,19 +215,34 @@ def _norm_block_rows(rows: int) -> int:
 
 
 @functools.cache
-def _norm_call(n: int, rows: int, h: int, eps: float):
+def _norm_call(n: int, rows: int, h: int, eps: float, owner_add: bool = True):
     """`_call`'s all-reduce on x's own [rows, h] layout, then the residual add
     and Gemma RMSNorm of the gathered rows while they are still in VMEM:
-    returns (normed, new residual), both bf16."""
+    returns (normed, new residual), both bf16.
+
+    owner_add (default): each rank adds the residual to the chunk it owns
+    right after the reduce-scatter and all-gathers the new residual chunks
+    straight into the residual output, so after the all-gather only the norm
+    is left (1/n of the add work on the critical path, no full-width sum
+    buffer). False: all-gather the sum, then add and normalize the full rows
+    (the first version). Both give the same bits: r = bf16(f32(bf16(sum)) +
+    f32(residual)) element by element."""
     w = h // n
     blk = _norm_block_rows(rows)
 
-    def kernel(rank_ref, x_ref, res_ref, wt_ref, normed_ref, rnew_ref,
-               full, recv, red, rs_send, rs_recv, ag_send, ag_recv):
+    def kernel(rank_ref, x_ref, res_ref, wt_ref, normed_ref, rnew_ref, *scratch):
+        if owner_add:
+            recv, red, rs_send, rs_recv, ag_send, ag_recv = scratch
+            full = rnew_ref
+        else:
+            full, recv, red, rs_send, rs_recv, ag_send, ag_recv = scratch
         me = rank_ref[0]
+        own = pl.ds(pl.multiple_of(me * w, w), w)
         barrier = pltpu.get_barrier_semaphore()
         for d in range(n):
             pl.semaphore_signal(barrier, inc=1, device_id=(d,), device_id_type=_MESH)
+        # Local work while the peers arrive: slot `me` is only written here.
+        recv[me] = x_ref[:, own]
         pl.semaphore_wait(barrier, n)
 
         def chunk(ref, t):
@@ -255,23 +270,31 @@ def _norm_call(n: int, rows: int, h: int, eps: float):
                 pltpu.make_async_copy(dst_of(t), dst_of(t), recv_sem.at[t]).wait_recv()
 
         sends = send_all(lambda t: chunk(x_ref, t), recv.at[me], rs_send, rs_recv)
-        recv[me] = x_ref[:, pl.ds(pl.multiple_of(me * w, w), w)]
         recv_all(lambda t: recv.at[t], rs_recv)
         acc = recv[0].astype(F32)
         for s in range(1, n):
             acc = acc + recv[s].astype(F32)
-        red[...] = acc.astype(BF16)
-        full[:, pl.ds(pl.multiple_of(me * w, w), w)] = red[...]
+        if owner_add:
+            # The `tpu` IR provider's rounding points: the sum rounds to bf16,
+            # the new residual is bf16(sum + residual).
+            red[...] = (
+                acc.astype(BF16).astype(F32) + res_ref[:, own].astype(F32)
+            ).astype(BF16)
+        else:
+            red[...] = acc.astype(BF16)
+        full[:, own] = red[...]
         sends += send_all(lambda t: red, chunk(full, me), ag_send, ag_recv)
         recv_all(lambda t: chunk(full, t), ag_recv)
 
-        # The `tpu` IR provider's fused_add_rms_norm rounding points: the sum
-        # rounds to bf16 (the new residual), the norm runs on it in f32 as
-        # (r * rsqrt(mean(r^2) + eps)) * w, and rounds to bf16 once.
+        # The norm runs on r in f32 as (r * rsqrt(mean(r^2) + eps)) * w and
+        # rounds to bf16 once.
         def block(i, carry):
             sl = pl.ds(pl.multiple_of(i * blk, blk), blk)
-            r = (full[sl, :].astype(F32) + res_ref[sl, :].astype(F32)).astype(BF16)
-            rnew_ref[sl, :] = r
+            if owner_add:
+                r = rnew_ref[sl, :]
+            else:
+                r = (full[sl, :].astype(F32) + res_ref[sl, :].astype(F32)).astype(BF16)
+                rnew_ref[sl, :] = r
             rf = r.astype(F32)
             var = jnp.mean(rf * rf, axis=-1, keepdims=True)
             normed_ref[sl, :] = (rf * lax.rsqrt(var + eps) * wt_ref[...]).astype(BF16)
@@ -283,6 +306,7 @@ def _norm_call(n: int, rows: int, h: int, eps: float):
 
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
     view = rows * h * jnp.dtype(BF16).itemsize
+    full_scratch = [] if owner_add else [pltpu.VMEM((rows, h), BF16)]
     return pl.pallas_call(
         kernel,
         out_shape=(
@@ -294,7 +318,7 @@ def _norm_call(n: int, rows: int, h: int, eps: float):
             in_specs=[vmem, vmem, vmem],
             out_specs=(vmem, vmem),
             scratch_shapes=[
-                pltpu.VMEM((rows, h), BF16),
+                *full_scratch,
                 pltpu.VMEM((n, rows, w), BF16),
                 pltpu.VMEM((rows, w), BF16),
                 *[pltpu.SemaphoreType.DMA((n,)) for _ in range(4)],
@@ -304,7 +328,7 @@ def _norm_call(n: int, rows: int, h: int, eps: float):
             collective_id=COLLECTIVE_ID,
             vmem_limit_bytes=8 * view + 16 * blk * h * 4 + (2 << 20),
         ),
-        name=f"tp_all_reduce_add_norm-r_{rows}-h_{h}-n_{n}",
+        name=f"tp_all_reduce_add_norm-r_{rows}-h_{h}-n_{n}" + ("" if owner_add else "-post"),
     )
 
 
@@ -326,6 +350,7 @@ def all_reduce_add_norm(
     rank: jax.Array,
     n: int,
     eps: float,
+    owner_add: bool = True,
 ) -> tuple[jax.Array, jax.Array]:
     """(Gemma RMSNorm of r, r) with r = bf16(sum of bf16 x over the n ranks +
     residual): one call that all-reduces x like `all_reduce` (every element
@@ -333,7 +358,7 @@ def all_reduce_add_norm(
     the norm on the gathered rows in VMEM. weight is the f32 ``1 + w`` [hidden].
     Call under shard_map; requires `add_norm_ok`."""
     rows, hidden = x.shape
-    return _norm_call(n, rows, hidden, float(eps))(
+    return _norm_call(n, rows, hidden, float(eps), owner_add)(
         rank.reshape(1).astype(jnp.int32),
         x,
         residual.astype(BF16),

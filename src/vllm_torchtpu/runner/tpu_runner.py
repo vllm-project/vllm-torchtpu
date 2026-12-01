@@ -6346,7 +6346,7 @@ class TPUModelRunner(GPUModelRunner):
             from vllm_torchtpu.distributed import pallas_all_reduce
 
             norm_eps = None
-            if envs.TPU_MINIMAX_M3_AR_NORM_FUSION:
+            if envs.TPU_TP_AR_NORM_FUSED_MAX_ROWS > 0:
                 norm_eps = getattr(self.model_config.hf_text_config, "rms_norm_eps", None)
             pallas_all_reduce.arm(
                 self.model_config.get_hidden_size(), self.device, norm_eps

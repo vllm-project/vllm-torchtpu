@@ -158,7 +158,7 @@ class MiniMaxM3DecoderLayer(nn.Module):
         index_reuse: dict | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """`forward` with each TP all-reduce fused into the next residual add
-        + RMSNorm (TPU_MINIMAX_M3_AR_NORM_FUSION). ``pending``: hidden_states
+        + RMSNorm (TPU_TP_AR_NORM_FUSED_MAX_ROWS). ``pending``: hidden_states
         is the previous layer's unreduced FFN output. Returns this layer's
         unreduced FFN output and the residual; the caller reduces it (the next
         layer's `forward_ar_norm` or `ar_add_norm`). The partials are the
@@ -400,7 +400,7 @@ def ar_add_norm(
     norm: GemmaRMSNorm, x: torch.Tensor, residual: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """``norm(all_reduce(x), residual)``: one fused Pallas op when armed
-    (TPU_MINIMAX_M3_AR_NORM_FUSION), else the usual all-reduce and norm."""
+    (TPU_TP_AR_NORM_FUSED_MAX_ROWS), else the usual all-reduce and norm."""
     out = pallas_all_reduce.all_reduce_add_norm(
         get_tp_group().ranks,
         x,
@@ -413,11 +413,17 @@ def ar_add_norm(
     return norm(tensor_model_parallel_all_reduce(x), residual)
 
 
-def _ar_norm_fusion(tp_size: int) -> bool:
+def _ar_norm_fusion(tp_size: int, num_tokens: int, hidden: int) -> bool:
+    """TPU_TP_AR_NORM_FUSED_MAX_ROWS: whether this step's layer loop fuses
+    each TP all-reduce into the next add + norm (static per traced bucket;
+    steps the fused kernel does not take keep the plain loop)."""
     return (
-        envs.TPU_MINIMAX_M3_AR_NORM_FUSION
+        envs.TPU_TP_AR_NORM_FUSED_MAX_ROWS > 0
         and tp_size > 1
-        and pallas_all_reduce.norm_fusion_armed(get_tp_group().ranks)
+        and num_tokens <= envs.TPU_TP_AR_NORM_FUSED_MAX_ROWS
+        and pallas_all_reduce.norm_fusion_applies(
+            get_tp_group().ranks, num_tokens, hidden
+        )
     )
 
 
@@ -631,7 +637,9 @@ class MiniMaxM3Model(nn.Module):
                 kwargs = {"index_reuse": {}}
             else:
                 kwargs = {}
-            if not sp_step and _ar_norm_fusion(self.tp_size):
+            if not sp_step and _ar_norm_fusion(
+                self.tp_size, inputs_embeds.shape[0], inputs_embeds.shape[-1]
+            ):
                 hidden_states = self._forward_ar_norm(
                     positions, hidden_states, aux_hidden_states, **kwargs
                 )
@@ -654,7 +662,7 @@ class MiniMaxM3Model(nn.Module):
         aux_hidden_states: list[torch.Tensor],
         index_reuse: dict | None = None,
     ) -> torch.Tensor:
-        """The layer loop with TPU_MINIMAX_M3_AR_NORM_FUSION: each layer
+        """The layer loop with TPU_TP_AR_NORM_FUSED_MAX_ROWS: each layer
         returns its unreduced FFN output, which the next layer's (or the final)
         fused all-reduce + add + norm reduces. Before an aux hidden-state layer
         the output is reduced on its own, as `forward` does."""

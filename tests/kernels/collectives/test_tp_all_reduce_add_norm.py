@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""TPU_MINIMAX_M3_AR_NORM_FUSION: the fused TP all-reduce + residual add +
+"""TPU_TP_AR_NORM_FUSED_MAX_ROWS: the fused TP all-reduce + residual add +
 Gemma RMSNorm kernel (interpret mode over 8 CPU devices), its dispatch inside
 the all-reduce op, and the MiniMax M3 layer loop that defers each all-reduce
 into the next norm."""
@@ -76,13 +76,13 @@ def _shard(fn, n_in, n_out):
     )
 
 
-def _fused(parts, res, w, direct_rows=0):
+def _fused(parts, res, w, direct_rows=0, owner_add=True):
     rows, hidden = parts.shape[1:]
     x = jnp.asarray(parts.reshape(N * rows, hidden), jnp.bfloat16)
     r = jnp.asarray(res.reshape(N * rows, hidden), jnp.bfloat16)
     wt = jnp.asarray(np.tile(w[None], (N, 1)), jnp.float32)
     ranks = jnp.arange(N, dtype=jnp.int32).reshape(N, 1)
-    f = _shard(lambda x, r, w, k: flat.all_reduce_add_norm(x, r, w, k, N, EPS), 4, 2)
+    f = _shard(lambda x, r, w, k: flat.all_reduce_add_norm(x, r, w, k, N, EPS, owner_add), 4, 2)
     normed, rnew = f(x, r, wt, ranks)
     return (np.asarray(normed.astype(jnp.float32)).reshape(N, rows, hidden),
             np.asarray(rnew.astype(jnp.float32)).reshape(N, rows, hidden))
@@ -115,13 +115,14 @@ def _torch_ref(total, res, w):
     return out.to(torch.bfloat16).float().numpy(), r.float().numpy()
 
 
-@pytest.mark.parametrize("rows", [8, 32, 48])
-def test_fused_matches_unfused(interpret, rows):
+@pytest.mark.parametrize("owner_add", [True, False])
+@pytest.mark.parametrize("rows", [8, 16, 24, 32, 48])
+def test_fused_matches_unfused(interpret, rows, owner_add):
     """New residual bit for bit; normed rows bit for bit on CPU (the in-kernel
     mean is jnp.mean, as in the XLA reference); every rank agrees."""
     hidden = 2048
     parts, res, w = _inputs(rows, hidden, seed=rows)
-    n_f, r_f = _fused(parts, res, w)
+    n_f, r_f = _fused(parts, res, w, owner_add=owner_add)
     n_u, r_u = _unfused(parts, res, w)
     for i in range(N):
         np.testing.assert_array_equal(r_f[i], r_f[0])
@@ -140,6 +141,19 @@ def test_unfused_view_layout_same_bits(interpret):
     n_d, r_d = _unfused(parts, res, w, direct_rows=8)
     np.testing.assert_array_equal(r_f[0], r_u[0])
     np.testing.assert_array_equal(r_f[0], r_d[0])
+    np.testing.assert_array_equal(n_f[0], n_u[0])
+
+
+@pytest.mark.parametrize("rows", [8, 16, 24, 32])
+def test_served_c4_geometry_same_bits(interpret, rows):
+    """Served c4 env (DIRECT_ROWS=16): T8/T24 take the [16, w] view, T16/T32
+    the direct layout. The fused kernel's sum (and so the new residual) is
+    bitwise both ways, at the real hidden size."""
+    parts, res, w = _inputs(rows, 6144, seed=100 + rows)
+    n_f, r_f = _fused(parts, res, w)
+    n_u, r_u = _unfused(parts, res, w, direct_rows=16)
+    for i in range(N):
+        np.testing.assert_array_equal(r_f[i], r_u[0])
     np.testing.assert_array_equal(n_f[0], n_u[0])
 
 
@@ -186,14 +200,16 @@ def test_add_norm_ok():
 @pytest.mark.parametrize(
     "rows,max_rows,hier_mode,want",
     [
-        (32, 0, "ag", "fused"),
-        (48, 0, "ag", "fused"),  # at the 589824 B cap
-        (64, 0, "ag", "psum+ref"),  # above the cap: the op's psum
-        (64, 128, "ag", "fused"),  # NORM_FUSION_MAX_ROWS
-        (160, 160, "ag", "fused"),
-        (12, 0, "ag", "pallas+ref"),  # not 8-row blocks
+        (8, 32, "ag", "fused"),
+        (24, 32, "ag", "fused"),
+        (32, 32, "ag", "fused"),
+        (40, 32, "ag", "hier+ref"),  # above TPU_TP_AR_NORM_FUSED_MAX_ROWS
+        (8, 0, "ag", "pallas+ref"),  # off
+        (64, 64, "ag", "psum+ref"),  # above the 589824 B cap: the op's psum
+        (12, 32, "ag", "pallas+ref"),  # not 8-row blocks
         (384, 512, "ag", "qar+ref"),  # qar first
-        (32, 0, "full", "hier+ref"),  # two-level full rounds: not fused
+        (24, 32, "full", "fused"),  # below HIER_MIN_ROWS: the flat sum
+        (32, 32, "full", "hier+ref"),  # two-level full rounds: not fused
     ],
 )
 def test_norm_routing(monkeypatch, rows, max_rows, hier_mode, want):
@@ -212,25 +228,48 @@ def test_norm_routing(monkeypatch, rows, max_rows, hier_mode, want):
     monkeypatch.setattr(par.lax, "psum", lambda x, a: calls.append("psum") or x)
     devs = [types.SimpleNamespace(id=i, coords=((i // 2) % 2, i // 4, 0), core_on_chip=i % 2)
             for i in range(N)]
-    tab = hier.layout_table(devs) if hier_mode == "full" else None
-    body = par._body(N, 589824, "x", direct_rows=8, qar_min_rows=320, qar_tab=object(),
-                     hier_rows=64 if tab is not None else 0, hier_tab=tab,
-                     hier_mode=hier_mode, norm_eps=EPS, norm_max_rows=max_rows)
+    tab = hier.layout_table(devs)
+    # Served c4: DIRECT_ROWS=16, HIER_ROWS=64, HIER_MIN_ROWS=32.
+    body = par._body(N, 589824, "x", direct_rows=16, qar_min_rows=320, qar_tab=object(),
+                     hier_rows=64, hier_tab=tab, hier_mode=hier_mode, hier_min_rows=32,
+                     norm_eps=EPS, norm_max_rows=max_rows)
     x = np.zeros((rows, 6144), np.float32)
     body(x, x, np.ones((1, 6144), np.float32), None)
     assert "+".join(calls) == want
+    assert body.applies(rows, 6144) == (want == "fused")
 
 
 def test_flag_default_off(monkeypatch):
     par = pytest.importorskip("vllm_torchtpu.distributed.pallas_all_reduce")
-    monkeypatch.delenv("TPU_MINIMAX_M3_AR_NORM_FUSION", raising=False)
-    monkeypatch.delenv("TPU_MINIMAX_M3_AR_NORM_FUSION_MAX_ROWS", raising=False)
-    assert par.envs.TPU_MINIMAX_M3_AR_NORM_FUSION is False
-    assert par.envs.TPU_MINIMAX_M3_AR_NORM_FUSION_MAX_ROWS == 0
+    monkeypatch.delenv("TPU_TP_AR_NORM_FUSED_MAX_ROWS", raising=False)
+    assert par.envs.TPU_TP_AR_NORM_FUSED_MAX_ROWS == 0
     monkeypatch.setattr(par, "_ARMED", None)
     x = torch.zeros(8, 256, dtype=torch.bfloat16)
     assert par.all_reduce_add_norm((0, 1), x, x, torch.ones(256), EPS) is None
     assert not par.norm_fusion_armed((0, 1))
+    assert not par.norm_fusion_applies((0, 1), 8, 256)
+
+
+@pytest.mark.parametrize(
+    "flag,rows,applies,want",
+    [
+        ("0", 8, True, False),  # off: the plain loop even if armed
+        ("32", 8, True, True),
+        ("32", 32, True, True),
+        ("32", 40, True, False),  # above the cap
+        ("32", 16, False, False),  # the op would not fuse this bucket
+    ],
+)
+def test_model_fusion_gate(monkeypatch, flag, rows, applies, want):
+    from vllm_torchtpu.models.minimax_m3 import model as mm
+
+    monkeypatch.setenv("TPU_TP_AR_NORM_FUSED_MAX_ROWS", flag)
+    monkeypatch.setattr(mm, "get_tp_group", lambda: types.SimpleNamespace(ranks=tuple(range(N))))
+    seen = []
+    monkeypatch.setattr(mm.pallas_all_reduce, "norm_fusion_applies",
+                        lambda ranks, r, h: seen.append((r, h)) or applies)
+    assert mm._ar_norm_fusion(N, rows, 6144) is want
+    assert mm._ar_norm_fusion(1, rows, 6144) is False
 
 
 # ---- MiniMax M3 layer loop: deferred all-reduces give the same bits --------

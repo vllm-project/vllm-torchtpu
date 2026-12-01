@@ -349,8 +349,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_DCP_MERGE_LANE_SELECT: bool = False
     TPU_MINIMAX_M3_DCP_LSE_PLANES: bool = False
     TPU_MINIMAX_M3_NORM_WEIGHT_HOIST: bool = False
-    TPU_MINIMAX_M3_AR_NORM_FUSION: bool = False
-    TPU_MINIMAX_M3_AR_NORM_FUSION_MAX_ROWS: int = 0
+    TPU_TP_AR_NORM_FUSED_MAX_ROWS: int = 0
     TPU_MINIMAX_M3_DCP_MERGE_KERNEL_MIN_CANDIDATES: int = 64
     TPU_MINIMAX_M3_DCP_HP_PREFILL_CONFIG: str = ""
     TPU_MINIMAX_M3_DCP_HP_ROUND_FACTOR: int = 1
@@ -2367,21 +2366,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MINIMAX_M3_NORM_WEIGHT_HOIST": env_bool(
         "TPU_MINIMAX_M3_NORM_WEIGHT_HOIST", default=False
     ),
-    # MiniMax M3 non-SP steps (decode): each layer's attention and FFN TP
-    # all-reduce runs fused with the next residual add + Gemma RMSNorm in one
-    # Pallas call (tp_all_reduce.all_reduce_add_norm) on the Pallas
-    # all-reduce's buckets; other buckets take the op's usual all-reduce and
-    # the same add + norm in XLA inside the op. Needs the armed Pallas
-    # all-reduce (TPU_TP_PALLAS_ALL_REDUCE_MAX_BYTES).
-    "TPU_MINIMAX_M3_AR_NORM_FUSION": env_bool(
-        "TPU_MINIMAX_M3_AR_NORM_FUSION", default=False
-    ),
-    # With TPU_MINIMAX_M3_AR_NORM_FUSION: buckets of at most this many rows
-    # run the fused kernel even above TPU_TP_PALLAS_ALL_REDUCE_MAX_BYTES
-    # (where the plain op takes a psum, whose bits can differ). 0: only the
-    # plain op's Pallas buckets.
-    "TPU_MINIMAX_M3_AR_NORM_FUSION_MAX_ROWS": env_nonnegative_int(
-        "TPU_MINIMAX_M3_AR_NORM_FUSION_MAX_ROWS", 0
+    # MiniMax M3 non-SP steps (decode) of at most this many tokens: each
+    # layer's attention and FFN TP all-reduce runs fused with the next residual
+    # add + Gemma RMSNorm in one Pallas call (tp_all_reduce.all_reduce_add_norm:
+    # the flat kernel's rank-order f32 sum on x's own layout, so the same sum
+    # bits and no [16, w] view copies). Only on buckets where the plain op
+    # would run that same sum (not qar, qdq or two-level full); other steps
+    # keep the plain layer loop. Needs the armed Pallas all-reduce
+    # (TPU_TP_PALLAS_ALL_REDUCE_MAX_BYTES). 0 = off. 32 covers c4/c16 decode.
+    "TPU_TP_AR_NORM_FUSED_MAX_ROWS": env_nonnegative_int(
+        "TPU_TP_AR_NORM_FUSED_MAX_ROWS", 0
     ),
     # MiniMax M3 DCP candidate merges of at least this many candidates per
     # token (DCP * top-k) run as the Pallas merge kernel, smaller ones as the
