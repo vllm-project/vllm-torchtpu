@@ -50,7 +50,10 @@ from vllm.config.utils import CompileFactors, Range, hash_config
 
 from vllm_torchtpu import envs, utils
 from vllm_torchtpu.compilation import executable_reload, shape_variants
-from vllm_torchtpu.compilation.graph_fingerprint import _graph_fingerprint
+from vllm_torchtpu.compilation.graph_fingerprint import (
+    _graph_fingerprint,
+    graph_is_rank_dependent,
+)
 from vllm_torchtpu.distributed.ep_mesh import ep_device_placement_key
 from vllm_torchtpu.gdn_pool_layout import prefill_checkpoint_enabled
 from vllm_torchtpu.logger import init_logger
@@ -252,6 +255,19 @@ _TPU_COMPILE_ENV_IGNORED = {
     # Scheduler block accounting for GDN/KDA groups only: block-table shapes and
     # num_gpu_blocks are the same either way, only the block ids differ.
     "TPU_SKIP_MAMBA_SCHEDULER_BLOCKS",
+    # Host thread scheduling only.
+    "VLLM_TPU_GIL_SWITCH_INTERVAL_US",
+    # Logging only.
+    "VLLM_TPU_LOG_POST_WARMUP_COMPILES",
+    # Stall diagnostics only (stall_watchdog.py, freeze_spy.py).
+    "VLLM_TPU_STALL_WATCHDOG_S",
+    "VLLM_TPU_LOOP_LAG_WATCHDOG_S",
+    "VLLM_TPU_FREEZE_PYSPY_S",
+    # Host-side call path into the same compiled graphs.
+    "VLLM_TPU_SPLIT_DIRECT_CALL",
+    # Picks between two nearly equal KV budgets; the KV block count it yields
+    # is hashed on its own.
+    "VLLM_TPU_KV_BUDGET_PIN_TOLERANCE",
     "TORCH_TPU_TIER2_COMPILATION_CACHE",
     "TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT",
     # Reloads newly compiled executables from their serialized artifact to drop
@@ -1522,11 +1538,20 @@ class TpuCompilerAdaptor(CompilerInterface):
         # nothing replays another rank's artifact and none records a
         # fingerprint: `load` replays a rank's own artifact without one, and a
         # peer with replay on refuses it.
+        # A rank-dependent graph always records its rank-salted fingerprint:
+        # `load` checks it (see there).
+        caching = save_path is not None
+        peer_replay = caching and envs.TPU_PRECOMPILE_PEER_REPLAY
+        rank_dependent = caching and graph_is_rank_dependent(graph)
         fingerprint = (
             _graph_fingerprint(graph)
             if compiled_fn is None
             and save_path is not None
-            and (envs.TPU_PRECOMPILE_PEER_REPLAY or self._store_enabled)
+            and (
+                envs.TPU_PRECOMPILE_PEER_REPLAY
+                or self._store_enabled
+                or rank_dependent
+            )
             else None
         )
         store_path = (
@@ -1649,12 +1674,29 @@ class TpuCompilerAdaptor(CompilerInterface):
         graph = copy.deepcopy(orig_graph)
         graph, was_wrapped = _ensure_tuple_output(graph)
 
-        compiled_fn = self._replay(path, graph, was_wrapped)
+        # A rank-dependent graph's artifact must carry this rank's salted
+        # fingerprint. Caches written before the salt existed may hold a
+        # peer's artifact hard-linked into this rank's dir (an earlier peer
+        # replay), which would compute the peer's shard: such an artifact, or
+        # one with no fingerprint, is recompiled once and overwritten below.
+        rank_fingerprint = None
+        rank_dependent = graph_is_rank_dependent(graph)
+        if rank_dependent:
+            rank_fingerprint = _graph_fingerprint(graph)
+        compiled_fn = (
+            None
+            if rank_dependent and rank_fingerprint is None
+            else self._replay(path, graph, was_wrapped, rank_fingerprint)
+        )
         if compiled_fn is None:
             fingerprint = (
-                _graph_fingerprint(graph)
-                if envs.TPU_PRECOMPILE_PEER_REPLAY or self._store_enabled
-                else None
+                rank_fingerprint
+                if rank_dependent
+                else (
+                    _graph_fingerprint(graph)
+                    if envs.TPU_PRECOMPILE_PEER_REPLAY or self._store_enabled
+                    else None
+                )
             )
             # Self-heal: overwrite the artifact vLLM will hand us again next
             # run. Without this a single stale entry recompiles forever.
@@ -1734,3 +1776,23 @@ def tpu_compilation_cache_subdir(
     ]
     digest = hashlib.sha256(str(factors).encode()).hexdigest()[:10]
     return os.path.join(base_dir, kind, digest)
+
+
+def agree_all_ranks(ok: bool) -> bool:
+    """True only if every rank passes `ok` (a MIN all-reduce on the world CPU
+    group). Lets the ranks fail a rank-dependent compile together."""
+    import torch.distributed as dist
+
+    if (
+        not (dist.is_available() and dist.is_initialized())
+        or dist.get_world_size() == 1
+    ):
+        return ok
+    group = None
+    with contextlib.suppress(Exception):
+        from vllm.distributed.parallel_state import get_world_group
+
+        group = get_world_group().cpu_group
+    flag = torch.tensor([1 if ok else 0], dtype=torch.int32)
+    dist.all_reduce(flag, op=dist.ReduceOp.MIN, group=group)
+    return bool(flag.item())
