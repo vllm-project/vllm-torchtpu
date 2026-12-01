@@ -76,6 +76,22 @@ def _as_int32(value: int) -> int:
     return value - (1 << 32) if value >= 1 << 31 else value
 
 
+def stock_temperature(temperature: float, logits_dtype: torch.dtype) -> float:
+    """`temperature` as the stock sampler applies it to logits of
+    `logits_dtype`.
+
+    `_build_padded_sampling_params` copies InputBatch's float32 temperatures
+    into a host tensor of the logits dtype, so with bfloat16 logits the
+    sampler divides by the bfloat16 rounding. A slot holds that value, so the
+    head's cast to the logits dtype changes nothing and the head divides by
+    the same temperature bits as the stock sampler, however the compiled
+    program treats that cast.
+    """
+    staged = torch.ones(1, dtype=logits_dtype)
+    staged.copy_(torch.tensor([temperature], dtype=torch.float32))
+    return float(staged[0])
+
+
 def _float32_bits(value: float) -> int:
     return int(np.float32(value).view(np.int32))
 
@@ -529,7 +545,12 @@ class DecodeSlots:
         scalars[_COL_SEED_LO] = seed_lo
         scalars[_COL_SEED_HI] = seed_hi
         scalars[_COL_MAMBA_SLOT] = 0
-        scalars[_COL_TEMPERATURE] = _float32_bits(input_batch.temperature_cpu[row])
+        # The logits dtype: the runner warms the sampler programs with logits
+        # of `_hidden_states_dtype` (`_dummy_logits`).
+        temperature = stock_temperature(
+            input_batch.temperature_cpu[row], runner._hidden_states_dtype
+        )
+        scalars[_COL_TEMPERATURE] = _float32_bits(temperature)
         scalars[_COL_TOP_P] = _float32_bits(input_batch.top_p_cpu[row])
         self._dirty_scalars.add(slot)
         self._ready[slot] = False
