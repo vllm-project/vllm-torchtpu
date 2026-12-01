@@ -95,7 +95,7 @@ def _k23_rot(lever: str = "rot") -> bool:
     spec = os.environ.get("TPU_MINIMAX_M3_MSA_PREFILL_K23", "0").strip()
     if spec in ("", "0"):
         return False
-    return lever in ("srt32+rot" if spec == "1" else spec).split("+")
+    return lever in ("srt64+rot" if spec == "1" else spec).split("+")
 
 
 def _hadamard_kernel(x_ref, h_ref, o_ref):
