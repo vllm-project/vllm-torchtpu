@@ -367,8 +367,11 @@ def build_scratch(
 
     vmem_bytes = 0
     vmem_shapes: dict[str, tuple[tuple[int, ...], Any]] = {}
-    smem_bytes = B * 4  # pos_ref [B] int32
-    smem_shapes: dict[str, tuple[tuple[int, ...], Any]] = {"pos": ((B,), jnp.int32)}
+    smem_bytes = 0
+    smem_shapes: dict[str, tuple[tuple[int, ...], Any]] = {}
+    if model_spec.positions:
+        smem_bytes = B * 4  # pos_ref [B] int32
+        smem_shapes["pos"] = ((B,), jnp.int32)
     for x in extra_inputs(model_spec, ex):
         if x.memory_space == "smem":
             smem_bytes += math.prod(x.shape) * jnp.dtype(x.dtype).itemsize

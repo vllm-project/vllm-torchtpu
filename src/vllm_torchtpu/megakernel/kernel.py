@@ -133,6 +133,8 @@ def build(
         )
 
     core_plan, scratch = build_scratch(model_spec, ex)
+    # Leading inputs: the per-row positions (`ModelSpec.positions`), then the hidden rows.
+    n_lead = 2 if model_spec.positions else 1
     p = core_plan.plan
     sp = core_plan.stream
     cp = core_plan.comm
@@ -154,10 +156,10 @@ def build(
     io_chunks = [(r0, io_c) for r0 in range(0, ex.MB, io_c)]
 
     def kernel(*refs):
-        pos_ref, hid_ref = refs[:2]
-        W = dict(zip(w_names, refs[2 : 2 + n_w]))
-        ST = dict(zip(st_names, refs[2 + n_w : 2 + n_w + n_s]))
-        k_ = 2 + n_w + n_s
+        pos_ref, hid_ref = (refs[0], refs[1]) if n_lead == 2 else (None, refs[0])
+        W = dict(zip(w_names, refs[n_lead : n_lead + n_w]))
+        ST = dict(zip(st_names, refs[n_lead + n_w : n_lead + n_w + n_s]))
+        k_ = n_lead + n_w + n_s
         extra = dict(zip(x_names, refs[k_ : k_ + len(x_names)]))
         k_ += len(x_names)
         O = dict(zip(o_names, refs[k_ : k_ + len(o_names)]))  # noqa: E741
@@ -370,10 +372,8 @@ def build(
         for k in st_names
     ]
     in_specs = (
-        [
-            pl.BlockSpec(memory_space=pltpu.SMEM),
-            pl.BlockSpec(memory_space=pltpu.HBM if tiles.hbm_io else pltpu.VMEM),
-        ]
+        [pl.BlockSpec(memory_space=pltpu.SMEM)] * (n_lead - 1)
+        + [pl.BlockSpec(memory_space=pltpu.HBM if tiles.hbm_io else pltpu.VMEM)]
         + w_specs
         + s_specs
         + [pl.BlockSpec(memory_space=_mem_space(x.memory_space)) for x in extras]
@@ -420,7 +420,7 @@ def build(
         )
         n_raw = len(ssh[pool_key]) if p.state_decls[pool_key].tupled else 1
         for a_i in range(n_raw):
-            aliases[2 + n_w_leaves + raw_s_offset + a_i] = raw_o_offset + a_i
+            aliases[n_lead + n_w_leaves + raw_s_offset + a_i] = raw_o_offset + a_i
     elif tiles.inplace:
         assert ex.R == 1, (
             "tiles.inplace cannot alias rw states inside a communicating "
@@ -431,7 +431,7 @@ def build(
             st = p.state_decls[k]
             n_s_leaves = len(ssh[k]) if st.tupled else 1
             if st.access == "rw" and k in o_names:
-                aliases[2 + n_w_leaves + s_leaf_offset] = o_names.index(k)
+                aliases[n_lead + n_w_leaves + s_leaf_offset] = o_names.index(k)
             s_leaf_offset += n_s_leaves
 
     if x_written:
@@ -443,7 +443,9 @@ def build(
             for k in o_names
         )
         for j, name in enumerate(x_written):
-            aliases[2 + n_w_leaves + n_s_leaves + x_names.index(name)] = n_o_leaves + j
+            aliases[n_lead + n_w_leaves + n_s_leaves + x_names.index(name)] = (
+                n_o_leaves + j
+            )
         out_specs = out_specs + [pl.BlockSpec(memory_space=pltpu.HBM)] * len(x_written)
 
     def pallas(x_shapes: list[Any]) -> Any:
@@ -614,7 +616,8 @@ def make_step(
             )
             for k in st_names
         ]
-        out_vals = call(pos, hidden, *w, *s, *extra)
+        lead = (pos, hidden) if model_spec.positions else (hidden,)
+        out_vals = call(*lead, *w, *s, *extra)
         if not isinstance(out_vals, (tuple, list)):
             out_vals = (out_vals,)
         hid = out_vals[0]

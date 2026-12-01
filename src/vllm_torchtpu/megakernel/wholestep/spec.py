@@ -151,4 +151,5 @@ def wholestep_spec(
         name=WHOLESTEP,
         config=Qwen38ResidualGeometry(L=L, H=g.NHC * g.H, eps=g.eps),
         layer_type=LayerType(name=QWEN38_SEGMENT, slots=slots),
+        positions=False,
     )

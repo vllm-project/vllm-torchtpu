@@ -398,6 +398,9 @@ class ModelSpec:
     # Optional cache backend (layout + gather / scatter callbacks); None for
     # models without a page-based cache.
     cache_backend: Any = None
+    # False: no block reads the per-row positions (`KernelContext.pos_ref` is None)
+    # and the kernel takes no positions operand.
+    positions: bool = True
 
     def all_blocks(self) -> list[Block]:
         """Return unique active blocks in deterministic declaration order."""
