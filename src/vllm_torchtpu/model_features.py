@@ -63,6 +63,27 @@ class SharedFeatures:
     is accepted for a ``float``; a ``bool`` only for a ``bool``).
     """
 
+    # Engine core -> workers: a new request's prompt ids travel as an int32
+    # array instead of a Python list (core/compact_prompt_tokens.py). Host-
+    # only: it changes the message the workers unpickle, and no traced
+    # program reads the prompt ids, so it is graph-neutral.
+    # Off by default: it changes the engine core to worker message type, and
+    # only MiniMax M3 long-prompt loads use it.
+    # TODO(https://github.com/vllm-project/vllm/issues/71727): remove once the
+    # pinned vLLM sends prompt ids as an array.
+    compact_new_req_tokens: bool = dataclasses.field(
+        default=False, metadata=GRAPH_NEUTRAL
+    )
+
+    # With compact_new_req_tokens: the shortest prompt, in tokens, sent as an
+    # array. Host-only and graph-neutral, like compact_new_req_tokens.
+    # Off by default: only read with compact_new_req_tokens.
+    # TODO(https://github.com/vllm-project/vllm/issues/71727): removed with
+    # compact_new_req_tokens.
+    compact_new_req_tokens_min: int = dataclasses.field(
+        default=4096, metadata=GRAPH_NEUTRAL
+    )
+
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):
             value = self.__dict__[field.name]

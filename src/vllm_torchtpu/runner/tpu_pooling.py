@@ -302,7 +302,7 @@ def build_pooling_metadata(
     tensor = torch.zeros((len(reqs), max_prompt_len), dtype=torch.int32)
     for i, r in enumerate(reqs):
         p_tokens = getattr(r, "prompt_token_ids", None)
-        if p_tokens:
+        if p_tokens is not None and len(p_tokens):
             tensor[i, : len(p_tokens)] = torch.tensor(p_tokens, dtype=torch.int32)
 
     prompt_token_ids_cpu = PromptTokenIdsTensor(tensor, prompt_token_ids_map)
