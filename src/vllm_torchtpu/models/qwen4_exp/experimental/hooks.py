@@ -42,6 +42,18 @@ def _make_draft_proposer(runner, vllm_config):
     return Eagle3Proposer(runner, vllm_config)
 
 
+def _freeze_mk_envs() -> None:
+    from .megakernel import envs as mk_envs
+
+    mk_envs.freeze_reads()
+
+
+def _megakernel_compile_key_factors(vllm_config) -> dict:
+    from .megakernel import envs as mk_envs
+
+    return mk_envs.compile_key_factors(vllm_config)
+
+
 def register_runtime() -> None:
     """Register the runner-side extensions of the experimental model.
 
@@ -79,4 +91,10 @@ def register_runtime() -> None:
         "qwen4_exp",
         paths=("vllm_torchtpu/models/qwen4_exp/experimental/pool_layout.py",),
         env_factors=plan.compile_key_factors,
+    )
+    # VLLM_TPU_MEGAKERNEL: the megakernel knobs, which the served reference
+    # hashed and froze with the shared envs module.
+    shared_envs.register_freeze_hook(_freeze_mk_envs)  # experimental-env-read: freeze
+    register_compile_cache_key(
+        "qwen4_exp_megakernel", env_factors=_megakernel_compile_key_factors
     )
