@@ -263,22 +263,53 @@ statements without running them.
 | In the directory | Row |
 |------------------|-----|
 | `isl<N>_osl<N>_c<N>.json` | One per cell: the `vllm_bench` metrics, with the run's accuracy scores as `lm_eval`. Also written to Spanner unless `--skip-spanner` is set |
-| `conc_<N>/` with one aiperf `profile_export_aiperf.json` below it | One per AgentX replay point, at concurrency N: the `agentx` metrics, and interactivity only (`median_intvty`, `p90_intvty`, `p99_intvty`) as `derived` (`upload_results.py` does not yet take chip-count flags, so per-chip throughput is not computed) |
+| `conc_<N>/.../profile_export_aiperf.json` (discovered via `agentx_points.py`) | One per AgentX replay point, at concurrency N, uploaded strictly from `profile_export_aiperf.json` (preserving all 25 aiperf fields, `end_time`, `workload`, and `model`, plus `"hard_timeout": true` when a `HARD_TIMEOUT` marker covers the point), and interactivity only (`median_intvty`, `p90_intvty`, `p99_intvty`) as `derived` (`inter_token_latency` must report `"unit": "ms"`; `upload_results.py` does not yet take chip-count flags, so per-chip throughput is not computed) |
 | `results_*.json` and no cell | One for the run: the accuracy scores as `lm_eval`. Resolves `model_id` from `config.json`, falling back to a consistent `model_name` in `results_*.json` or the run's AgentX exports |
 
-A directory with none of these uploads nothing, which is not an error.
+A directory with none of these (and no unreadable `results_*.json`) uploads
+nothing and exits `0`.
 
-An AgentX point is a directory named `conc_<N>`, as `agentx_client.sh` creates
-one per concurrency: N is a positive integer with no leading zero. The
-directory may sit anywhere under `<DIR>`, and the export anywhere below it.
+`agentx_points.py` owns shared AgentX point discovery for benchmark tooling
+(`N` is a positive integer with no leading zero):
 
-- An export under no such directory, such as `conc_abc/` or `conc_16_old/`, is
-  not a point. It is named on stderr and skipped.
-- A path with nested `conc_<N>/` directories, such as `conc_8/nested/conc_16/`,
-  is rejected as ambiguous before any row is written.
-- Two exports for the same concurrency N anywhere under `<DIR>` stop the upload
-  with an error that names both, before any row is written. One concurrency is
-  one row.
+- Top-level `<label>_c<N>.json` aggregates (excluding `isl*_osl*_c*.json` and
+  `results_*.json`), `profile_export_aiperf.json` files under any `conc_<N>/`
+  directory (nested `conc_<N>/` paths resolve to the innermost `conc_<N>/`
+  scope), and `conc_<N>/HARD_TIMEOUT` markers each identify a point on their
+  `(parent_dir, concurrency)` scope.
+- When both `<label>_c<N>.json` and `conc_<N>/.../profile_export_aiperf.json`
+  exist in the same scope, they pair into one point. `upload_results.py`
+  uploads strictly from `profile_export_aiperf.json` (preserving all 25 aiperf
+  fields, `end_time`, `workload`, and `model`); it never synthesizes a row from
+  a `<label>_c<N>.json` aggregate alone.
+- An export outside any `conc_<N>/` directory, such as top-level
+  `profile_export_aiperf.json`, `conc_abc/`, or `conc_16_old/`, is not a point.
+  It is named on stderr and skipped.
+- Two aggregates or two exports in the same `(parent_dir, concurrency)` scope,
+  or two discovered points sharing the same concurrency across subtrees (for
+  example `run_a/conc_16` and `run_b/conc_16`), stop the upload before any row
+  is written because a BigQuery row has no subtree column.
+
+`upload_results.py` exit status:
+
+- Exits `0` when all rows upload (or are printed under `--skip-db-upload`), or
+  when `<DIR>` has nothing to upload and no unreadable `results_*.json`.
+- Exits `1` before writing any row when `--results-dir` does not exist,
+  `config.json` exists but is unreadable or not a JSON object,
+  `BUILDKITE_COMMIT` is unset, AgentX point discovery finds duplicate points in
+  one scope or duplicate concurrencies across subtrees, or a standalone
+  accuracy row cannot resolve a single `model_id`.
+- Exits `1` after still uploading the remaining healthy rows when any
+  `results_*.json`, speed-grid cell, or AgentX `profile_export_aiperf.json` is
+  unreadable, malformed, missing a model name, or missing recognized
+  statistics, when an AgentX point hit `HARD_TIMEOUT` with no
+  `profile_export_aiperf.json` or has only a `<label>_c<N>.json` aggregate
+  without `profile_export_aiperf.json`, or when a Spanner or BigQuery insert
+  fails. Readable exports covered by `HARD_TIMEOUT` are uploaded with
+  `"hard_timeout": true`.
+- `run_eval_flow.sh` runs `upload_results.py ... || echo "Warning: results
+  upload failed"`, so a non-zero exit logs a warning and keeps the CI step
+  green; callers invoking `upload_results.py` directly receive exit status `1`.
 
 ## Environment Variables
 

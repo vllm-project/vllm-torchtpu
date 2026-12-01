@@ -950,6 +950,88 @@ def test_agentx_point_without_token_latency_has_no_derived_element(
     }
 
 
+@pytest.mark.parametrize("unit", ["s", "us", "ns", "MS", "", None])
+def test_agentx_derived_metrics_requires_ms_unit(unit):
+    export = {
+        "inter_token_latency": {
+            "unit": unit,
+            "p50": 12.5,
+            "p90": 25.0,
+            "p99": 80.0,
+        }
+    }
+    assert bench_metrics.agentx_derived_metrics(export) == {}
+
+
+def test_agentx_derived_metrics_omits_interactivity_when_unit_is_missing():
+    export = {"inter_token_latency": {"p50": 12.5, "p90": 25.0, "p99": 80.0}}
+    assert bench_metrics.agentx_derived_metrics(export) == {}
+
+
+def test_agentx_point_with_non_ms_latency_unit_has_no_derived_element(
+    tmp_path, monkeypatch, capsys
+):
+    def set_seconds(export):
+        export["inter_token_latency"]["unit"] = "s"
+
+    results_dir = _agentx_results_dir(tmp_path, set_seconds)
+
+    returncode, (row,) = _upload(monkeypatch, capsys, results_dir)
+
+    assert returncode == 0
+    assert row["metrics"] == {"agentx": _AGENTX_METRICS}
+
+
+def test_accuracy_loader_shares_acc_keys_and_discovery_with_check_regression(tmp_path):
+    import check_regression
+
+    assert upload_results.ACC_KEYS is check_regression.ACC_KEYS
+    assert (
+        upload_results.find_eval_results_jsons
+        is check_regression.find_eval_results_jsons
+    )
+    results_dir = tmp_path / "bool_eval"
+    results_dir.mkdir()
+    (results_dir / "results_bool.json").write_text(
+        json.dumps({"results": {"gsm8k": {"acc,none": True}}})
+    )
+    loaded = upload_results.load_accuracy_metrics(results_dir)
+    assert loaded.metrics == {}
+    assert loaded.parse_errors == ()
+
+
+def test_model_only_config_json_omits_engine_flags_on_agentx_and_accuracy_rows(
+    tmp_path, monkeypatch, capsys
+):
+    model = "Qwen/Qwen3-0.6B"
+    results_dir = _results_dir(tmp_path, "conc_8", "results_mmmu_pro.json")
+    (results_dir / "config.json").write_text(json.dumps({"model": model}))
+    export_path = results_dir / _AGENTX_EXPORT
+    export = json.loads(export_path.read_text())
+    export["input_config"].pop("models")
+    export_path.write_text(json.dumps(export))
+
+    returncode, rows = _upload(monkeypatch, capsys, results_dir)
+
+    assert returncode == 0
+    assert rows == [
+        {
+            **_AGENTX_ROW,
+            "model_id": model,
+            "config": _AGENTX_ROW["config"],
+        },
+        {
+            **_ACCURACY_ROW,
+            "record_id": _record_id(2),
+            "model_id": model,
+            "metrics": {"lm_eval": {"mmmu_pro": 0.61}},
+            "config": _BASE_CONFIG,
+        },
+    ]
+    assert "engine_flags" not in rows[0]["config"]
+    assert "engine_flags" not in rows[1]["config"]
+
+
 def test_agentx_point_tolerates_json_null_blocks_and_missing_datasets(
     tmp_path, monkeypatch, capsys
 ):
@@ -1018,14 +1100,22 @@ def test_agentx_point_with_failed_requests_carries_their_count(
     }
 
 
+@pytest.mark.parametrize(
+    "raw_bytes",
+    [
+        # A client killed mid-write (truncated JSON).
+        b'{"request_count": {"av',
+        # A file truncated mid-character (invalid UTF-8).
+        b'{"request_count": "\xc3',
+    ],
+)
 def test_unreadable_agentx_export_fails_the_upload_but_keeps_the_other_points(
-    tmp_path, monkeypatch, capsys
+    tmp_path, monkeypatch, capsys, raw_bytes
 ):
     results_dir = _results_dir(tmp_path, "conc_8")
     broken = results_dir / "conc_16/aiperf_artifacts/profile_export_aiperf.json"
     broken.parent.mkdir(parents=True)
-    # A client killed while it wrote.
-    broken.write_text('{"request_count": {"av')
+    broken.write_bytes(raw_bytes)
 
     returncode, out, err = _run_upload(monkeypatch, capsys, results_dir)
 
@@ -1044,6 +1134,16 @@ def test_unreadable_agentx_export_fails_the_upload_but_keeps_the_other_points(
         json.dumps({"input_config": None}),
         json.dumps({"input_config": {"models": {"items": [{"name": ""}]}}}),
         json.dumps({"input_config": {"models": {"items": [{"name": _AGENTX_MODEL}]}}}),
+        # Metadata-only aiperf export (version + cancellation + scenario) with
+        # zero AGENTX_METRIC_FIELDS statistics must still be rejected.
+        json.dumps(
+            {
+                "aiperf_version": "0.12.0",
+                "was_cancelled": False,
+                "input_config": {"models": {"items": [{"name": _AGENTX_MODEL}]}},
+                "metadata": {"scenario": "agentx", "submission_valid": True},
+            }
+        ),
     ],
 )
 def test_malformed_agentx_export_fails_gracefully_and_keeps_healthy_points(
@@ -1130,20 +1230,47 @@ def test_aiperf_export_under_no_conc_n_directory_is_named_and_skipped(
 
 
 @pytest.mark.parametrize(
-    "duplicate_rel",
+    "raw_bytes",
     [
-        "conc_8/retry/profile_export_aiperf.json",
-        "retry/conc_8/aiperf_artifacts/profile_export_aiperf.json",
+        # Valid top-level export with profiling phases is still outside conc_<N>/.
+        json.dumps(
+            {
+                "input_config": {
+                    "phases": [{"kind": "profiling", "concurrency": 16}],
+                    "models": {"items": [{"name": _AGENTX_MODEL}]},
+                },
+                "request_count": {"unit": "requests", "avg": 10.0},
+            }
+        ).encode("utf-8"),
+        # Corrupt JSON or invalid UTF-8 at top level is skipped cleanly too.
+        b'{"request_count": {"av',
+        b'{"request_count": "\xc3',
     ],
 )
-def test_two_exports_for_same_concurrency_stop_the_upload_before_any_row(
-    tmp_path, monkeypatch, capsys, duplicate_rel
+def test_top_level_aiperf_export_is_skipped_regardless_of_contents(
+    tmp_path, monkeypatch, capsys, raw_bytes
+):
+    results_dir = _results_dir(tmp_path, "conc_8")
+    stray = results_dir / "profile_export_aiperf.json"
+    stray.write_bytes(raw_bytes)
+
+    returncode, out, err = _run_upload(monkeypatch, capsys, results_dir)
+
+    assert returncode == 0
+    assert _rows(out) == [_AGENTX_ROW]
+    assert err == (
+        f"Skipping {stray}: not under a conc_<N>/ directory, so not an AgentX point.\n"
+    )
+
+
+def test_two_exports_for_same_scope_stop_the_upload_before_any_row(
+    tmp_path, monkeypatch, capsys
 ):
     results_dir = _results_dir(
         tmp_path, "config.json", "isl1024_osl1024_c64.json", "conc_8"
     )
     first = results_dir / _AGENTX_EXPORT
-    second = results_dir / duplicate_rel
+    second = results_dir / "conc_8/retry/profile_export_aiperf.json"
     second.parent.mkdir(parents=True)
     shutil.copy(first, second)
 
@@ -1151,34 +1278,119 @@ def test_two_exports_for_same_concurrency_stop_the_upload_before_any_row(
 
     assert returncode == 1
     assert err == (
-        f"Error: two AgentX exports for concurrency 8: {first} and {second}. "
-        "One concurrency is one row; remove the export that is not the point's "
-        "result.\n"
+        f"Error: duplicate AgentX concurrency point 'c8': {first} and {second}\n"
     )
     # Not the speed-grid cell either: the rerun would write it a second time.
     assert out == ""
 
 
-def test_nested_conc_directories_are_rejected_as_ambiguous_before_any_row(
+def test_duplicate_concurrency_across_subtrees_stops_upload_before_any_row(
     tmp_path, monkeypatch, capsys
 ):
-    results_dir = _results_dir(
-        tmp_path, "config.json", "isl1024_osl1024_c64.json", "conc_8"
-    )
-    nested = (
-        results_dir
-        / "conc_8/nested/conc_16/aiperf_artifacts/profile_export_aiperf.json"
-    )
-    nested.parent.mkdir(parents=True)
-    shutil.copy(results_dir / _AGENTX_EXPORT, nested)
+    results_dir = _results_dir(tmp_path, "config.json", "isl1024_osl1024_c64.json")
+    first = results_dir / "run_a/conc_16/aiperf_artifacts/profile_export_aiperf.json"
+    second = results_dir / "run_b/conc_16/aiperf_artifacts/profile_export_aiperf.json"
+    for target in (first, second):
+        target.parent.mkdir(parents=True)
+        shutil.copy(_DATA / _AGENTX_EXPORT, target)
 
     returncode, out, err = _run_upload(monkeypatch, capsys, results_dir)
 
     assert returncode == 1
-    assert "ambiguous AgentX export path" in err
-    assert str(nested) in err
-    assert "conc_8, conc_16" in err
+    assert err == (
+        "Error: duplicate AgentX concurrency 16 across subtrees: "
+        f"'run_a/c16' ({first}) and 'run_b/c16' ({second})\n"
+    )
+    # Pre-write validation aborts before writing even healthy speed-grid rows.
     assert out == ""
+
+
+def test_nested_conc_directories_upload_each_innermost_scope_cleanly(
+    tmp_path, monkeypatch, capsys
+):
+    results_dir = _results_dir(tmp_path, "conc_8")
+    nested = results_dir / "conc_8/inner/conc_16/profile_export_aiperf.json"
+    nested.parent.mkdir(parents=True)
+    shutil.copy(results_dir / _AGENTX_EXPORT, nested)
+
+    returncode, rows = _upload(monkeypatch, capsys, results_dir)
+
+    assert returncode == 0
+    assert rows == [_agentx_row(1, 8), _agentx_row(2, 16)]
+
+
+def test_paired_aggregate_and_export_upload_single_row_from_export(
+    tmp_path, monkeypatch, capsys
+):
+    results_dir = _results_dir(tmp_path, "conc_8")
+    (results_dir / "agentx_k3_c8.json").write_text(
+        json.dumps({"conc": 8, "num_requests_successful": 48})
+    )
+
+    returncode, rows = _upload(monkeypatch, capsys, results_dir)
+
+    assert returncode == 0
+    assert rows == [_AGENTX_ROW]
+
+
+def test_aggregate_only_point_errors_explicitly_and_preserves_healthy_rows(
+    tmp_path, monkeypatch, capsys
+):
+    results_dir = _results_dir(tmp_path)
+    healthy = results_dir / "conc_16/aiperf_artifacts/profile_export_aiperf.json"
+    healthy.parent.mkdir(parents=True)
+    shutil.copy(_DATA / _AGENTX_EXPORT, healthy)
+    agg_path = results_dir / "agentx_k3_c8.json"
+    agg_path.write_text(json.dumps({"conc": 8, "num_requests_successful": 48}))
+
+    returncode, out, err = _run_upload(monkeypatch, capsys, results_dir)
+
+    assert returncode == 1
+    assert err == (
+        f"Error: AgentX point agentx_k3_c8 has only aggregate {agg_path} "
+        "and no profile_export_aiperf.json\n"
+    )
+    assert "HARD_TIMEOUT" not in err
+    assert _rows(out) == [_agentx_row(1, 16)]
+
+
+def test_hard_timeout_stamps_readable_point_and_fails_missing_point(
+    tmp_path, monkeypatch, capsys
+):
+    # Readable export with HARD_TIMEOUT is stamped rather than looking clean.
+    readable_root = tmp_path / "readable"
+    readable_root.mkdir()
+    timed_out_dir = _results_dir(readable_root, "conc_8")
+    (timed_out_dir / "conc_8" / "HARD_TIMEOUT").write_text("")
+    returncode, rows = _upload(monkeypatch, capsys, timed_out_dir)
+    assert returncode == 0
+    assert rows == [
+        {
+            **_AGENTX_ROW,
+            "metrics": {
+                **_AGENTX_ROW["metrics"],
+                "agentx": {**_AGENTX_METRICS, "hard_timeout": True},
+            },
+        }
+    ]
+
+    # Standalone HARD_TIMEOUT without profile_export_aiperf.json exits 1 and
+    # preserves healthy points.
+    missing_root = tmp_path / "missing"
+    missing_root.mkdir()
+    missing_dir = _results_dir(missing_root)
+    healthy = missing_dir / "conc_16/aiperf_artifacts/profile_export_aiperf.json"
+    healthy.parent.mkdir(parents=True)
+    shutil.copy(_DATA / _AGENTX_EXPORT, healthy)
+    (missing_dir / "conc_8").mkdir()
+    (missing_dir / "conc_8" / "HARD_TIMEOUT").write_text("")
+    returncode, out, err = _run_upload(monkeypatch, capsys, missing_dir)
+    assert returncode == 1
+    assert err == (
+        "Error: AgentX point c8 hit HARD_TIMEOUT and has no "
+        "profile_export_aiperf.json\n"
+    )
+    assert _rows(out) == [_agentx_row(2, 16)]
 
 
 @pytest.mark.parametrize(

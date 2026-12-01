@@ -21,15 +21,14 @@ shape):
   isl*_osl*_c*.json  one `vllm bench serve` cell per row, with the run's
                      accuracy scores on every row. Also the only rows written
                      to Spanner.
-  conc_<N>/          one AgentX replay point per row. agentx_client.sh writes
-                     each point into a directory named after its concurrency
-                     N, a positive integer with no leading zero. Each export
-                     path must carry exactly one conc_<N>/ directory (nested
-                     conc_<N>/ segments are rejected as ambiguous); an export
-                     under no conc_<N>/ is not a point and is skipped; two
-                     exports for the same concurrency N anywhere under the
-                     results directory stop the upload before any row is
-                     written.
+  conc_<N>/          one AgentX replay point per row (discovered via
+                     agentx_points.py: top-level <label>_c<N>.json aggregates,
+                     conc_<N>/.../profile_export_aiperf.json exports using the
+                     innermost conc_<N>/ scope, and conc_<N>/HARD_TIMEOUT
+                     markers). Rows are uploaded strictly from
+                     profile_export_aiperf.json; duplicate files within one
+                     (parent_dir, concurrency) scope or duplicate concurrencies
+                     across subtrees stop the upload before any row is written.
   results_*.json     one accuracy row for the run, when the results directory
                      has no speed-grid cell file to carry the scores.
 """
@@ -37,7 +36,6 @@ shape):
 import argparse
 import json
 import os
-import re
 import subprocess
 import sys
 import uuid
@@ -45,29 +43,27 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
+import agentx_points
 import bench_metrics
 import bq_utils
 from bq_utils import sql_escape
+from check_regression import ACC_KEYS, find_eval_results_jsons
 
 # GCP Spanner default coordinates
 DEFAULT_PROJECT_ID = "cloud-tpu-inference-test"
 DEFAULT_INSTANCE_ID = "vllm-bm-inst"
 DEFAULT_DATABASE_ID = "vllm-bm-bk-runs"
 
-RESULT_FILENAME_RE = re.compile(r"^isl(\d+)_osl(\d+)_c(\d+)\.json$")
-AGENTX_EXPORT_FILENAME = "profile_export_aiperf.json"
-# N as agentx_client.sh accepts a concurrency: positive, no leading zero.
-AGENTX_POINT_DIR_RE = re.compile(r"conc_([1-9][0-9]*)")
-ACC_KEYS = (
-    "exact_match,strict_match",
-    "exact_match,custom-extract",
-    "exact_match,flexible-extract",
-    "acc,none",
-    "exact_match,none",
-    "acc_norm,none",
-    "pass@1,create_test",
-    "pass_at_1,create_test",
-    "pass_at_1,none",
+RESULT_FILENAME_RE = agentx_points.SPEED_GRID_FILENAME_RE
+
+_ENGINE_FLAG_CONFIG_KEYS = (
+    "max_num_seqs",
+    "max_num_batched_tokens",
+    "tensor_parallelism",
+    "data_parallelism",
+    "max_model_len",
+    "enable_ep",
+    "quantization",
 )
 
 
@@ -132,7 +128,7 @@ def load_accuracy_metrics(results_dir: Path) -> AccuracyResults:
     # 1. Parse LM-Eval results
     # Oldest-first so that if a task genuinely is re-run, the newer value wins.
     eval_jsons = sorted(
-        results_dir.rglob("results_*.json"),
+        find_eval_results_jsons(results_dir),
         key=lambda p: (p.stat().st_mtime, str(p)),
     )
     for path in eval_jsons:
@@ -184,6 +180,10 @@ def find_speed_grid_files(results_dir: Path) -> list[Path]:
     ]
 
 
+def _has_engine_flags(config: dict) -> bool:
+    return any(config.get(key) is not None for key in _ENGINE_FLAG_CONFIG_KEYS)
+
+
 def engine_flags(config: dict) -> dict:
     return {
         "max_num_seqs": config.get("max_num_seqs"),
@@ -195,52 +195,6 @@ def engine_flags(config: dict) -> dict:
         "quantization": config.get("quantization"),
         "multihost_backend": os.getenv("TPU_MULTIHOST_BACKEND") or None,
     }
-
-
-def find_agentx_points(results_dir: Path) -> list[tuple[int, Path]]:
-    """(concurrency, aiperf export) of each AgentX replay point under
-    RESULTS_DIR, by concurrency.
-
-    A point is identified by a single conc_<N>/ directory on an export's path,
-    and N is its concurrency. An export with no such directory above it is not
-    a point; it is named on stderr and skipped.
-
-    Raises:
-        ValueError: An export path contains multiple conc_<N>/ directories
-            (ambiguous concurrency), or two exports share the same concurrency
-            anywhere under RESULTS_DIR.
-    """
-    points: dict[int, Path] = {}
-    for export in sorted(results_dir.rglob(AGENTX_EXPORT_FILENAME)):
-        directories = export.relative_to(results_dir).parts[:-1]
-        matches = [
-            (name, int(match.group(1)))
-            for name in directories
-            if (match := AGENTX_POINT_DIR_RE.fullmatch(name))
-        ]
-        if not matches:
-            print(
-                f"Skipping {export}: not under a conc_<N>/ directory, so not "
-                "an AgentX point.",
-                file=sys.stderr,
-            )
-            continue
-        if len(matches) > 1:
-            segments = ", ".join(name for name, _ in matches)
-            raise ValueError(
-                f"ambiguous AgentX export path {export}: nested concurrency "
-                f"directories ({segments}). Keep only one conc_<N>/ directory "
-                "per export path."
-            )
-        _, concurrency = matches[0]
-        if concurrency in points:
-            raise ValueError(
-                f"two AgentX exports for concurrency {concurrency}: "
-                f"{points[concurrency]} and {export}. One concurrency is one "
-                "row; remove the export that is not the point's result."
-            )
-        points[concurrency] = export
-    return sorted(points.items())
 
 
 def _agentx_export_model(export: dict) -> str | None:
@@ -520,10 +474,40 @@ def _plan_speed_grid_rows(
     return planned, all_ok
 
 
+def _describe_agentx_point(point: agentx_points.DiscoveredAgentxPoint) -> str:
+    source = (
+        point.export_path
+        or point.aggregate_path
+        or (point.parent_dir / f"conc_{point.concurrency}")
+    )
+    return f"{point.key!r} ({source})"
+
+
+def _validate_unique_agentx_concurrencies(
+    points: list[agentx_points.DiscoveredAgentxPoint],
+) -> None:
+    """Ensure each concurrency maps to at most one AgentX BigQuery row.
+
+    BigQuery rows record `workload.max_concurrency` and no subtree column, so
+    discovered points sharing a concurrency across subtrees cannot coexist in
+    one upload.
+    """
+    seen: dict[int, agentx_points.DiscoveredAgentxPoint] = {}
+    for point in points:
+        prev = seen.get(point.concurrency)
+        if prev is not None:
+            raise ValueError(
+                f"duplicate AgentX concurrency {point.concurrency} across "
+                f"subtrees: {_describe_agentx_point(prev)} and "
+                f"{_describe_agentx_point(point)}"
+            )
+        seen[point.concurrency] = point
+
+
 def _plan_agentx_rows(
     ctx: _RunContext,
     results_dir: Path,
-    agentx_points: list[tuple[int, Path]],
+    points: list[agentx_points.DiscoveredAgentxPoint],
 ) -> tuple[list[PlannedRow], frozenset[str], bool]:
     planned: list[PlannedRow] = []
     export_models: set[str] = set()
@@ -531,60 +515,86 @@ def _plan_agentx_rows(
     config = ctx.config
     config_model = _non_empty_str(config.get("model"))
 
-    for concurrency, export_path in agentx_points:
-        try:
-            export = json.loads(export_path.read_text())
-        except (OSError, json.JSONDecodeError) as e:
-            print(f"Error loading {export_path}: {e}", file=sys.stderr)
+    for point in points:
+        if point.export_path is None:
+            if point.hard_timeout:
+                print(
+                    f"Error: AgentX point {point.key} hit HARD_TIMEOUT and "
+                    f"has no {agentx_points.AGENTX_EXPORT_FILENAME}",
+                    file=sys.stderr,
+                )
+            else:
+                print(
+                    f"Error: AgentX point {point.key} has only aggregate "
+                    f"{point.aggregate_path} and no "
+                    f"{agentx_points.AGENTX_EXPORT_FILENAME}",
+                    file=sys.stderr,
+                )
             all_ok = False
             continue
-        if not isinstance(export, dict):
+
+        source_path = point.export_path
+        try:
+            payload = json.loads(source_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as e:
+            print(f"Error loading {source_path}: {e}", file=sys.stderr)
+            all_ok = False
+            continue
+        if not isinstance(payload, dict):
             print(
-                f"Error: AgentX export {export_path} is not a JSON object "
-                f"(got {type(export).__name__})",
+                f"Error: AgentX export {source_path} is not a JSON object "
+                f"(got {type(payload).__name__})",
                 file=sys.stderr,
             )
             all_ok = False
             continue
-        export_model = _agentx_export_model(export)
+
+        point_model = _agentx_export_model(payload)
         # A client that drives servers it did not start has no config.json;
         # the export names the model its requests went to.
-        model_id = config_model or export_model
+        model_id = config_model or point_model
         if not model_id:
             print(
-                f"Error: AgentX export {export_path} is missing a model name "
+                f"Error: AgentX export {source_path} is missing a model name "
                 "(set 'model' in config.json or input_config.models.items[0].name)",
                 file=sys.stderr,
             )
             all_ok = False
             continue
-        agentx_metrics = bq_utils.extract_agentx_metrics(export)
-        if not agentx_metrics:
+
+        agentx_metrics = bq_utils.extract_agentx_metrics(payload)
+        derived = bench_metrics.agentx_derived_metrics(payload)
+        if not any(k in bq_utils.AGENTX_STATISTIC_KEYS for k in agentx_metrics):
             print(
-                f"Error: AgentX export {export_path} contains no recognized "
+                f"Error: AgentX export {source_path} contains no recognized "
                 "aiperf metrics",
                 file=sys.stderr,
             )
             all_ok = False
             continue
-        if export_model:
-            export_models.add(export_model)
+        if point.hard_timeout:
+            agentx_metrics = {**agentx_metrics, "hard_timeout": True}
+        if point_model:
+            export_models.add(point_model)
 
         record_id = str(uuid.uuid4())
         bq_metrics = [("agentx", agentx_metrics)]
-        derived = bench_metrics.agentx_derived_metrics(export)
         if derived:
             bq_metrics.append(("derived", derived))
         bq_config = {
             **ctx.run_config,
-            **({"engine_flags": engine_flags(config)} if config else {}),
-            "workload": agentx_workload(export, concurrency),
+            **(
+                {"engine_flags": engine_flags(config)}
+                if _has_engine_flags(config)
+                else {}
+            ),
+            "workload": agentx_workload(payload, point.concurrency),
         }
         bq = _plan_bq_insert(
             ctx,
-            label=str(export_path.relative_to(results_dir)),
+            label=str(source_path.relative_to(results_dir)),
             record_id=record_id,
-            created_time=bq_utils.created_time_sql(export.get("end_time")),
+            created_time=bq_utils.created_time_sql(payload.get("end_time")),
             model_id=model_id,
             metrics=bq_metrics,
             config=bq_config,
@@ -605,7 +615,11 @@ def _plan_accuracy_row(
     record_id = str(uuid.uuid4())
     bq_config = {
         **ctx.run_config,
-        **({"engine_flags": engine_flags(ctx.config)} if ctx.config else {}),
+        **(
+            {"engine_flags": engine_flags(ctx.config)}
+            if _has_engine_flags(ctx.config)
+            else {}
+        ),
     }
     bq = _plan_bq_insert(
         ctx,
@@ -732,11 +746,12 @@ def main():
     accuracy = load_accuracy_metrics(args.results_dir)
     result_files = find_speed_grid_files(args.results_dir)
     try:
-        agentx_points = find_agentx_points(args.results_dir)
+        discovered_agentx = agentx_points.discover_agentx_points(args.results_dir)
+        _validate_unique_agentx_concurrencies(discovered_agentx)
     except ValueError as e:
         print(f"Error: {e}", file=sys.stderr)
         return 1
-    if not (result_files or agentx_points or accuracy.metrics):
+    if not (result_files or discovered_agentx or accuracy.metrics):
         if accuracy.parse_errors:
             return 1
         print(
@@ -802,7 +817,7 @@ def main():
     # AgentX points and the accuracy row go to BigQuery only: Spanner's
     # RunRecord is keyed on a speed-grid cell.
     agentx_rows, agentx_models, agentx_ok = _plan_agentx_rows(
-        ctx, args.results_dir, agentx_points
+        ctx, args.results_dir, discovered_agentx
     )
     planned_rows = [*speed_rows, *agentx_rows]
 

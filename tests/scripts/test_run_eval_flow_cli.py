@@ -42,6 +42,8 @@ _COPIED_FILES = (
     "run_eval_flow.sh",
     "run_benchmarks.sh",
     "upload_results.py",
+    "agentx_points.py",
+    "bench_metrics.py",
     "bq_utils.py",
     "check_regression.py",
     "publish_perf_dashboard.py",
@@ -1718,12 +1720,29 @@ def test_eval_only_local_boot_uses_skip_bench_cells_and_runs_cleanup(flow):
     proc = flow.run("--perf-suites", "none", "--eval-suites", "mmlu_pro")
 
     assert "Skipping vllm bench serve cells (--skip-bench-cells)." in proc.stdout
+    assert "Warning: results upload failed" not in proc.stdout
+    assert "Warning: results upload failed" not in proc.stderr
     vllm_argv = flow.argv("vllm")
     assert vllm_argv[:2] == ["serve", _CONFIG_MODEL]
     assert "bench" not in vllm_argv
     assert flow.values("lm_eval", "--tasks") == ["mmlu_pro"]
     # Initial cleanup before booting + EXIT trap cleanup on finish.
     assert flow.argv("cleanup_server") == ["cleanup", "cleanup"]
+
+
+def test_upload_results_runs_cleanly_in_flow_sandbox(flow):
+    proc = flow.run(
+        "--perf-suites",
+        "none",
+        "--eval-suites",
+        "mmmu_pro",
+        env={"BUILDKITE_COMMIT": "deadbeef"},
+    )
+
+    assert "Warning: results upload failed" not in proc.stdout
+    assert "Warning: results upload failed" not in proc.stderr
+    assert "SQL for BigQuery (accuracy):" in proc.stdout
+    assert "=== Skipping BigQuery upload ===" in proc.stdout
 
 
 def test_gsm8k_uses_plain_chat_gen_kwargs_without_continue_final_message(flow):

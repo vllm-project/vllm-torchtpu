@@ -86,6 +86,9 @@ AGENTX_METRIC_FIELDS = (
     # percent: a property of the workload, not a measurement of the server.
     ("theoretical_prefix_cache_hit", ("avg",)),
 )
+AGENTX_STATISTIC_KEYS = frozenset(
+    f"{metric}_{stat}" for metric, stats in AGENTX_METRIC_FIELDS for stat in stats
+)
 
 
 def sql_escape(val: str) -> str:
