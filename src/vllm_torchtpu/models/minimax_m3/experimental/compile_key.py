@@ -25,6 +25,9 @@ PATHS = ("vllm_torchtpu/models/minimax_m3/experimental",)
 # Host-only flags (the served reference's compile key ignored them).
 IGNORED = frozenset(
     {
+        "TPU_HOST_SAMPLING_PARAMS_REUSE",
+        "TPU_HOST_STAGE_TIMING_HOST_ONLY",
+        "TPU_SPEC_PRECOMPILE_SYNTHETIC_VERIFY_ONLY",
         "VLLM_TPU_PREFILL_CADENCE_MAX_WAIT_S",
         "VLLM_TPU_PREFILL_COALESCE_MAX_WAIT_S",
         "VLLM_TPU_PREFILL_COALESCE_TOKENS",

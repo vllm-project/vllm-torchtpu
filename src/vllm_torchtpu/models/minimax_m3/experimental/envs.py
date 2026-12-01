@@ -276,6 +276,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_FP8_LM_HEAD": env_bool("TPU_FP8_LM_HEAD", default=False),
     "TPU_GMM_FP8_W8A8": env_bool("TPU_GMM_FP8_W8A8", default=False),
     "TPU_GMM_V2_DECODE_STREAM": env_str("TPU_GMM_V2_DECODE_STREAM", ""),
+    "TPU_HOST_SAMPLING_PARAMS_REUSE": env_bool(
+        "TPU_HOST_SAMPLING_PARAMS_REUSE", default=False
+    ),
+    "TPU_HOST_STAGE_TIMING_HOST_ONLY": env_bool(
+        "TPU_HOST_STAGE_TIMING_HOST_ONLY", default=False
+    ),
     "TPU_MINIMAX_M3_DCP4_FUSED_DECODE_MAX_TOKENS": env_nonnegative_int(
         "TPU_MINIMAX_M3_DCP4_FUSED_DECODE_MAX_TOKENS", 0
     ),
@@ -530,11 +536,43 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "TPU_MOE_V3_PAYLOAD_SORT": env_bool("TPU_MOE_V3_PAYLOAD_SORT"),
     "TPU_MOE_VALID_COUNT_FROM_SORT": env_bool("TPU_MOE_VALID_COUNT_FROM_SORT"),
+    "TPU_REUSE_UNCHANGED_BLOCK_TABLES": env_bool(
+        "TPU_REUSE_UNCHANGED_BLOCK_TABLES", default=False
+    ),
     "TPU_ROUTER_TOPK_FUSED_BIAS_MIN_ROWS": env_int(
         "TPU_ROUTER_TOPK_FUSED_BIAS_MIN_ROWS", 0
     ),
     "TPU_ROUTER_TOPK_TRANSPOSED_MIN_ROWS": env_int(
         "TPU_ROUTER_TOPK_TRANSPOSED_MIN_ROWS", 0
+    ),
+    "TPU_SAMPLER_TOP_P_KERNEL": env_bool("TPU_SAMPLER_TOP_P_KERNEL", default=False),
+    "TPU_SAMPLING_METADATA_FIXED_SHAPE_COPIES": env_bool(
+        "TPU_SAMPLING_METADATA_FIXED_SHAPE_COPIES", default=False
+    ),
+    "TPU_SKIP_DEVICE_SAMPLING_METADATA": env_bool(
+        "TPU_SKIP_DEVICE_SAMPLING_METADATA", default=False
+    ),
+    "TPU_SPEC_GLUE_FUSION": env_bool("TPU_SPEC_GLUE_FUSION", default=False),
+    "TPU_SPEC_PRECOMPILE_SAMPLER_VARIANTS": env_str(
+        "TPU_SPEC_PRECOMPILE_SAMPLER_VARIANTS", ""
+    ),
+    "TPU_SPEC_PRECOMPILE_SYNTHETIC_VERIFY_ONLY": env_bool(
+        "TPU_SPEC_PRECOMPILE_SYNTHETIC_VERIFY_ONLY", default=False
+    ),
+    "TPU_SPEC_SUBST_EXTRACT_FUSION": env_bool(
+        "TPU_SPEC_SUBST_EXTRACT_FUSION", default=False
+    ),
+    "TPU_SPEC_SYNTHETIC_HEAD_FUSION": env_bool(
+        "TPU_SPEC_SYNTHETIC_HEAD_FUSION", default=False
+    ),
+    "TPU_SPEC_SYNTHETIC_INGRAPH_RNG": env_bool(
+        "TPU_SPEC_SYNTHETIC_INGRAPH_RNG", default=False
+    ),
+    "TPU_SPEC_SYNTHETIC_ONE_ROW_VERIFY": env_bool(
+        "TPU_SPEC_SYNTHETIC_ONE_ROW_VERIFY", default=True
+    ),
+    "TPU_SPEC_SYNTHETIC_ROW_SPLIT": env_bool(
+        "TPU_SPEC_SYNTHETIC_ROW_SPLIT", default=True
     ),
     "TPU_TP_AR_QDQ_MIN_TOKENS": env_int("TPU_TP_AR_QDQ_MIN_TOKENS", 0),
     "TPU_TP_AR_QDQ_ROWS": env_int("TPU_TP_AR_QDQ_ROWS", 0),
