@@ -173,6 +173,45 @@ def test_wide_4bit_groups_match_256_page_groups():
     )
 
 
+@pytest.mark.parametrize("cache_kind", [jnp.float8_e4m3fn, "fp4"])
+@pytest.mark.parametrize("rank", [0, 1])
+@pytest.mark.parametrize(
+    "ctx_lens",
+    [
+        # Ragged requests packed into shared steps, a chunk of each of two
+        # requests in one dot; the 11-token request has no page on rank 1.
+        [130_000, 3, 70_001, 8_300, 200, 41_000, 16_500],
+        # The last step holds one dot (of two requests' last chunks).
+        [16_300, 16_400, 300],
+    ],
+)
+def test_packed_steps_match_scores_then_picks(ctx_lens, rank, cache_kind):
+    """Decode steps of several requests score every tile's page chunks packed
+    into full steps (`msa_indexer._kernel_packed`): the candidates of the
+    block scores, bit for bit."""
+    dcp, max_seqs = 2, 8
+    q_lens = [8] * len(ctx_lens)
+    index_q, cache, seq_lens, tables, cu_q, num_seqs, num_real = _case(
+        q_lens, ctx_lens, 1024, cache_kind, 3, rank + len(ctx_lens), max_seqs
+    )
+    assert msa._wide_decode_scores(index_q, cache, seq_lens, tables, 1) > 1
+    num_tokens = index_q.shape[0]
+    seq_id, pos, _ = msa.token_positions(num_tokens, seq_lens, cu_q)
+    local_lens = msa_dcp.local_seq_lens(seq_lens, block_size=PAGE, rank=rank, dcp=dcp)
+    picks = dict(topk=TOPK, init_blocks=0, local_blocks=1, rank=rank, dcp=dcp)
+    got = msa_dcp.decode_candidates(
+        index_q, cache, local_lens, tables, cu_q, num_seqs, seq_id, pos, **picks,
+        interpret=True,
+    )  # fmt: skip
+    scores = msa._block_scores(index_q, cache, local_lens, tables, cu_q, num_seqs, True)
+    want = msa_dcp.pack_candidates(
+        *msa_dcp.local_candidates(scores, pos, block_size=PAGE, **picks, interpret=True)
+    )
+    np.testing.assert_array_equal(
+        np.asarray(got)[:num_real], np.asarray(want)[:num_real]
+    )
+
+
 def _write_caches(cache_kind, num_pages, rng):
     if cache_kind == "fp4":
         nibbles = rng.integers(0, 16, (num_pages, PAGE, 3 * HEAD_DIM))

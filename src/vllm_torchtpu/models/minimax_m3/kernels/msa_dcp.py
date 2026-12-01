@@ -102,6 +102,11 @@ _FOLDED_WRITE_VMEM_BYTES = 16 << 20
 # The f32 block scores `decode_candidates` keeps in VMEM (rows x this rank's
 # pages): c48's 384-row steps at 256K tokens take 1.5 MiB.
 _DECODE_SCORES_VMEM_BYTES = 16 << 20
+# Pages per step of `decode_candidates`' packed steps over 4-bit pages, at
+# least: anvil kernel bench, c64 DCP 4 (46 requests, ~200 pages each) 47.6
+# -> 42.8 us against 256-page steps. fp8 pages keep 256 (twice the ring
+# bytes; c16-like 5 requests 17.25 -> 17.75 us at 512).
+_PACKED_STEP_PAGES = 512
 # A pair's prefill-sized steps pass the attention their own and the peer's
 # query heads as two arrays and swap back the peer's partials by a permute
 # (`attend_and_merge`): no concatenated copy of the queries (a fusion of
@@ -738,18 +743,14 @@ class DecodeWrite(NamedTuple):
 
 
 def _decode_candidates_kernel(
-    # Scalar prefetch
-    work_ref,  # [items] tile << _TILE_SHIFT | page group (`msa_indexer.class_work`)
-    tile_info_ref,  # [tiles] query row << _ROW_SHIFT | request
-    block_tables_ref,  # [max_num_seqs * pages_per_seq]
-    seq_pages_ref,  # [max_num_seqs] this rank's pages of each request
-    cu_ref,  # [max_num_seqs + 1] query starts
-    rank_ref,  # [1]
+    work_ref,  # [items] tile << _TILE_SHIFT | page group, or chunk (`packed`)
     *refs,
     pick,
     write,
+    packed=None,
 ):
-    """`msa_indexer._kernel_v3` (small tiles) with its block maxima kept in
+    """`msa_indexer._kernel_v3` (small tiles), or `msa_indexer._kernel_packed`
+    with `packed` (its keyword arguments), with the block maxima kept in
     VMEM, token-major, then this rank's picks (`_pick_t`) at the last step:
     the scores never round-trip through HBM, and no gather, padding or
     second kernel stands between the indexer and the selection. A tile's rows
@@ -758,19 +759,29 @@ def _decode_candidates_kernel(
     With `write` (`_run_ops` keyword arguments, ``num_inputs`` and
     ``index_target`` added) the step's cache write runs here too: every run's
     pages are copied in at the first step; a run is merged and copied back
-    when the first tile of its request scores the group holding its index
-    page, whose ring copy then takes the merged page, and the rest at the
-    last step. Its copies' latency hides under the indexer's page stream.
+    when the first tile of its request scores the group (chunk) holding its
+    index page, whose ring copy then takes the merged page, and the rest at
+    the last step. Its copies' latency hides under the indexer's page stream.
 
-    Refs after the scalars: run tables (``count``, page, lo, hi, tok0, then
-    each request's first run and each run's index page among this rank's,
-    with `write`); in:
-    the tile's query rows ``[Bq, D]``, positions ``[1, R]``, the write's
-    inputs and caches, or the index cache; out: ``[R, 2 * topk]``
-    `pack_candidates` of each row (row = token), then the written caches;
-    scratch: the ring and its semaphores, scores ``[R, P]`` f32, keys ``[P,
-    128]`` f32 (`_float_keys`), then the run flags (SMEM) and the write's scratch."""
+    Scalars after `work_ref`: `msa_indexer._kernel_v3`'s tile_info, block
+    tables and seq_pages, or with `packed` `msa_indexer._kernel_packed`'s
+    chunk_live, tile_info, block tables and num_items; then the query starts
+    ``cu [max_num_seqs + 1]``, rank [1], run tables (``count``, page,
+    lo, hi, tok0, then each request's first run and each run's index page
+    among this rank's, with `write`); in: the tile's query rows ``[Bq, D]``
+    (every tile's with `packed`), positions ``[1, R]``, the write's inputs
+    and caches, or the index cache; out: ``[R, 2 * topk]`` `pack_candidates`
+    of each row (row = token), then the written caches; scratch: the ring and
+    its semaphores, scores ``[R, P]`` f32, keys ``[P, 128]`` f32
+    (`_float_keys`), then the run flags (SMEM) and the write's scratch."""
     it = iter(refs)
+    if packed is None:
+        tile_info_ref, block_tables_ref, seq_pages_ref = (next(it) for _ in range(3))
+    else:
+        chunk_live_ref, tile_info_ref, block_tables_ref, num_items_ref = (
+            next(it) for _ in range(4)
+        )
+    cu_ref, rank_ref = next(it), next(it)
     if write is not None:
         num_runs_ref, *run_tables = (next(it) for _ in range(5))
         seq_runs_ref, run_page_idx_ref = next(it), next(it)
@@ -789,24 +800,43 @@ def _decode_candidates_kernel(
     buf, sems, scores_ref, key_ref = (next(it) for _ in range(4))
 
     step, last = pl.program_id(0), pl.num_programs(0) - 1
-    entry = work_ref[step]
-    info = tile_info_ref[entry >> msa_indexer._TILE_SHIFT]
-    seq = info & msa_indexer._SEQ_MASK
-    row0 = pl.multiple_of(info >> msa_indexer._ROW_SHIFT, msa_indexer._ROW_ALIGN)
-    block_q = q_ref.shape[0]
-    pages_per_step = buf.shape[1]
-    group = entry & msa_indexer._GROUP_MASK
-    rows = row0 + jax.lax.broadcasted_iota(jnp.int32, (block_q, 1), 0)
-    own = (rows >= cu_ref[seq]) & (rows < cu_ref[seq + 1])
+    block_q = q_ref.shape[0] if packed is None else packed["block_q"]
 
-    def store(first, m, rows_major, pos):
-        del pos  # `_kernel_v3`'s callback signature; decode tiles store whole groups
-        m = m if rows_major else m.T
-        cols = pl.ds(
-            pl.multiple_of(group * pages_per_step + first, m.shape[1]), m.shape[1]
-        )
+    def own_rows(seq, row0):
+        rows = row0 + jax.lax.broadcasted_iota(jnp.int32, (block_q, 1), 0)
+        return (rows >= cu_ref[seq]) & (rows < cu_ref[seq + 1])
+
+    def store_window(row0, first_col, m, own):
+        cols = pl.ds(pl.multiple_of(first_col, m.shape[1]), m.shape[1])
         window = scores_ref.at[pl.ds(row0, block_q), cols]
         window[...] = jnp.where(own, m, window[...])
+
+    if packed is None:
+        entry = work_ref[step]
+        info = tile_info_ref[entry >> msa_indexer._TILE_SHIFT]
+        seq = info & msa_indexer._SEQ_MASK
+        row0 = pl.multiple_of(info >> msa_indexer._ROW_SHIFT, msa_indexer._ROW_ALIGN)
+        pages_per_step = buf.shape[1]
+        group = entry & msa_indexer._GROUP_MASK
+        own = own_rows(seq, row0)
+
+        def store(first, m, rows_major, pos):
+            # `_kernel_v3`'s callback signature; decode tiles store whole groups.
+            del pos
+            m = m if rows_major else m.T
+            store_window(row0, group * pages_per_step + first, m, own)
+
+    else:
+        chunk = msa_indexer._PACKED_CHUNK
+
+        def store(seq, row0, c, live, m):
+            """A chunk's maxima ``m [Bq, C]`` into its half of a lane-aligned
+            window of twice its width."""
+            even = c % 2 == 0
+            lanes = jax.lax.broadcasted_iota(jnp.int32, (1, 2 * chunk), 1)
+            own = own_rows(seq, row0) & (live > 0) & ((lanes < chunk) == even)
+            m = jnp.concatenate([m, m], axis=1)
+            store_window(row0, (c // 2) * 2 * chunk, m, own)
 
     after_wait = None
     if write is not None:
@@ -837,37 +867,69 @@ def _decode_candidates_kernel(
                     c.start()
                 merged_ref[r] = 1
 
-        # Inlined into each of `_kernel_v3`'s per-slot bodies (3 copies of
-        # the merge): a decode run's merge is a few hundred bundles.
-        def after_wait(slot):
-            first = group * pages_per_step
+        def substitute_runs(slot, seq, first, num_pages, at):
+            """Merge the runs of request `seq` whose index page is among its
+            pages ``[first, first + num_pages)`` and put each merged index
+            page in ring slot `slot` at ``at`` + its page - `first`."""
 
             def substitute(r, carry):
                 page = run_page_idx_ref[r] - first
 
-                @pl.when((page >= 0) & (page < pages_per_step))
+                @pl.when((page >= 0) & (page < num_pages))
                 def _():
                     settle(r)
-                    buf[slot, page] = merged_index[r, :, 0, :]
+                    buf[slot, at + page] = merged_index[r, :, 0, :]
 
                 return carry
 
-            # This tile's request's runs only.
             jax.lax.fori_loop(seq_runs_ref[seq], seq_runs_ref[seq + 1], substitute, 0)
 
-    msa_indexer._kernel_v3(
-        work_ref,
-        tile_info_ref,
-        block_tables_ref,
-        seq_pages_ref,
-        q_ref,
-        cache_ref,
-        None,
-        buf,
-        sems,
-        store=store,
-        after_wait=after_wait,
-    )
+        if packed is None:
+            # Inlined into each of `_kernel_v3`'s per-slot bodies (3 copies of
+            # the merge): a decode run's merge is a few hundred bundles.
+            def after_wait(slot):
+                substitute_runs(slot, seq, group * pages_per_step, pages_per_step, 0)
+
+        else:
+
+            def after_wait(slot, items):
+                for k, item in enumerate(items):
+                    entry = work_ref[item]
+                    info = tile_info_ref[entry >> msa_indexer._TILE_SHIFT]
+                    c = entry & msa_indexer._GROUP_MASK
+                    substitute_runs(
+                        slot, info & msa_indexer._SEQ_MASK, c * chunk, chunk, k * chunk
+                    )
+
+    if packed is None:
+        msa_indexer._kernel_v3(
+            work_ref,
+            tile_info_ref,
+            block_tables_ref,
+            seq_pages_ref,
+            q_ref,
+            cache_ref,
+            None,
+            buf,
+            sems,
+            store=store,
+            after_wait=after_wait,
+        )
+    else:
+        msa_indexer._kernel_packed(
+            work_ref,
+            chunk_live_ref,
+            tile_info_ref,
+            block_tables_ref,
+            num_items_ref,
+            q_ref,
+            cache_ref,
+            buf,
+            sems,
+            store=store,
+            after_wait=after_wait,
+            **packed,
+        )
 
     @pl.when(step == last)
     def _():
@@ -923,6 +985,9 @@ def decodes_in_one_kernel(
     # and key scratch (up to `_INSERT_ROWS` columns).
     score_rows = -(-num_tokens // _TRANSPOSED_ROWS) * _TRANSPOSED_ROWS + _INSERT_ROWS
     score_cols = -(-pages_per_seq // _LANES) * _LANES + 2 * _LANES
+    if msa_fp4.is_fp4(index_cache):  # packed steps of `_PACKED_STEP_PAGES`
+        step = _PACKED_STEP_PAGES
+        score_cols = max(score_cols, -(-pages_per_seq // step) * step)
     return (
         num_tokens <= rows and 4 * score_rows * score_cols <= _DECODE_SCORES_VMEM_BYTES
     ) and (
@@ -983,12 +1048,18 @@ def decode_candidates(
             f"no one-kernel decode of {num_tokens} rows over {index_cache.shape}"
         )
     max_num_seqs = local_lens.shape[0]
-    options = msa.block_score_options(
-        heads,
-        msa._wide_decode_scores(index_q, index_cache, local_lens, block_tables, heads),
+    wide = msa._wide_decode_scores(
+        index_q, index_cache, local_lens, block_tables, heads
     )
+    options = msa.block_score_options(heads, wide)
     pages_per_step = options["small_pages_per_step"]
     transposed = msa_indexer._scores_transposed(1, rows_per_page, index_cache.dtype)
+    # A step of several requests (wide groups) packs every tile's chunks into
+    # full steps (`msa_indexer._kernel_packed`); one request's groups are
+    # already full but for its last.
+    packed_steps = transposed and wide > 1
+    if packed_steps and msa_fp4.is_fp4(index_cache):
+        pages_per_step = max(pages_per_step, _PACKED_STEP_PAGES)
     tile_cap = options["transposed_tile_q"] if transposed else msa_indexer._SMALL_TILE_Q
     block_q = min(options["block_q"], tile_cap, -(-num_tokens // 8) * 8)
     seq_ids = jnp.arange(max_num_seqs, dtype=jnp.int32)
@@ -1025,23 +1096,45 @@ def decode_candidates(
         real_cols=num_cols,
     )
     shift, row_shift = msa_indexer._TILE_SHIFT, msa_indexer._ROW_SHIFT
-    scalars = [
-        work.work,
-        work.tile_info,
-        block_tables,
-        work.seq_pages,
-        cu_q_lens,
-        rank_array(rank),
-    ]
-    q_spec = pl.BlockSpec(
-        (pl.Element(block_q), pl.Element(head_dim)),
-        lambda w, work, tile_info, *_: (
-            pl.multiple_of(
-                tile_info[work[w] >> shift] >> row_shift, msa_indexer._ROW_ALIGN
+    packed = None
+    if packed_steps:
+        chunk = msa_indexer._PACKED_CHUNK
+        packed_work = msa_indexer.packed_work(
+            work,
+            max_items=work.tile_info.shape[0] * -(-pages_per_seq // chunk),
+            chunks_per_step=pages_per_step // chunk,
+        )
+        packed = dict(block_q=block_q, pages_per_seq=pages_per_seq)
+        grid = packed_work.num_steps
+        scalars = [
+            packed_work.chunks,
+            packed_work.chunk_live,
+            work.tile_info,
+            block_tables,
+            packed_work.num_items,
+            cu_q_lens,
+            rank_array(rank),
+        ]
+        q_spec = pl.BlockSpec(work.q_rows.shape, lambda w, *_: (0, 0))
+    else:
+        grid = jnp.maximum(work.group_ends[-1], 1)
+        scalars = [
+            work.work,
+            work.tile_info,
+            block_tables,
+            work.seq_pages,
+            cu_q_lens,
+            rank_array(rank),
+        ]
+        q_spec = pl.BlockSpec(
+            (pl.Element(block_q), pl.Element(head_dim)),
+            lambda w, work, tile_info, *_: (
+                pl.multiple_of(
+                    tile_info[work[w] >> shift] >> row_shift, msa_indexer._ROW_ALIGN
+                ),
+                0,
             ),
-            0,
-        ),
-    )
+        )
     inputs = [work.q_rows, jnp.pad(pos, (0, rows - num_tokens))[None]]
     in_specs = [q_spec, pl.BlockSpec((1, rows), lambda w, *_: (0, 0))]
     out_shape = [jax.ShapeDtypeStruct((rows, 2 * topk), jnp.float32)]
@@ -1100,10 +1193,12 @@ def decode_candidates(
             ops.kwargs, num_inputs=len(ops.inputs), index_target=write.index_target
         )
     out = pl.pallas_call(
-        functools.partial(_decode_candidates_kernel, pick=pick, write=write_kwargs),
+        functools.partial(
+            _decode_candidates_kernel, pick=pick, write=write_kwargs, packed=packed
+        ),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=len(scalars),
-            grid=(jnp.maximum(work.group_ends[-1], 1),),
+            grid=(grid,),
             in_specs=in_specs,
             out_specs=out_specs,
             scratch_shapes=scratch,

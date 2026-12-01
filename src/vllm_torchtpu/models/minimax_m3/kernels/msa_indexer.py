@@ -347,14 +347,17 @@ def _transposed_keys(buf, p, live, dtype, folded, masked):
 
 
 def _chunk_maxima_t(
-    q_pair, buf, first, chunk, live, issue, *, dtype, folded
+    q_pair, buf, first, chunk, live, issue, *, dtype, folded, left_live=None
 ) -> jax.Array:
     """``[Bq, chunk]`` block maxima of the pages ``buf[first : first + chunk]``
     with the scores computed transposed, ``[2 Bq, tokens]``: the MXU result
     is ``2 Bq`` rows rather than ``chunk * S / 2``, the dim-major keys its
     weights. A folded 4-bit page's per-token scales are a lane vector (the
     page's last word row), applied by a sublane broadcast. `issue(j)` runs
-    among the keys of page pair ``j``.
+    among the keys of page pair ``j``. With `left_live` (the two halves of
+    the chunk belong to different requests, each half its own query rows in
+    `q_pair`) left pages from `left_live` on are masked as right ones from
+    `live` on.
     """
     rows = buf.shape[1]
     half = chunk // 2
@@ -366,7 +369,10 @@ def _chunk_maxima_t(
         for side, p in enumerate((first + j, first + half + j)):
             # Only the right page of a pair can be past the end while its
             # partner is not.
-            pair.append(_transposed_keys(buf, p, live, dtype, folded, side == 1))
+            if side == 0 and left_live is not None:
+                pair.append(_transposed_keys(buf, p, left_live, dtype, folded, True))
+            else:
+                pair.append(_transposed_keys(buf, p, live, dtype, folded, side == 1))
             if folded:
                 # Unmasked (AOT c48 decode body 5.88 -> 5.32 bundles per page):
                 # the writer zeroes unwritten slots' scales (`msa_write`), and
@@ -736,6 +742,171 @@ def _kernel_v3(
             pl.when((step % slots == slot) & in_count)(functools.partial(body, slot, n))
 
 
+# Pages per chunk of `_kernel_packed`: a request's pages are cut into chunks
+# of this many, the chunks of all tiles are packed into full grid steps, and
+# two consecutive chunks (of one tile or of two) share a `_chunk_maxima_t`
+# dot of `_PAGES_PER_CHUNK` pages, each half scored with its own tile's rows.
+_PACKED_CHUNK = _PAGES_PER_CHUNK // 2
+
+
+def _kernel_packed(
+    # Scalar prefetch
+    chunks_ref,  # [items] tile << _TILE_SHIFT | chunk within the request
+    chunk_live_ref,  # [items] live pages of each chunk; 0 for padding items
+    tile_info_ref,  # [tiles] query row << _ROW_SHIFT | request of the tile
+    block_tables_ref,  # [max_num_seqs * pages_per_seq]
+    num_items_ref,  # [1] items in use
+    # In
+    q_ref,  # [rows, D] every tile's query rows (f32), in VMEM
+    cache_ref,  # [pages, D / p, p, S] index cache (dim-major pages), left in HBM
+    # Scratch
+    buf,  # [R, C * K, S / p, D] ring of R steps' pages, as 32-bit words
+    sems,  # DMA semaphores [R], one per ring slot
+    *,
+    block_q,
+    pages_per_seq,
+    store,
+    after_wait=None,
+):
+    """`_kernel_v3` for transposed (`_scores_transposed`) small tiles, with
+    the grid over packed chunks instead of (tile, page group) items: each
+    step scores K chunks of `_PACKED_CHUNK` pages, each chunk of any tile,
+    with that tile's query rows (chunks 2i and 2i + 1 in one dot, as the
+    halves of `_paired_query`). Every step but the last is full, so a step
+    issues no descriptors and scores no chunks past a request's last chunk;
+    v3's groups of a short tail (a request's last group, or every group of
+    requests shorter than a group) issued a whole group's predicated
+    descriptors and scored up to a whole count body.
+
+    The ring is indexed by a traced slot: one body for full steps, and one per
+    count of dots for the last step. `store(seq, row0, chunk, live, m)`
+    takes each chunk's maxima ``m [Bq, C]``; `after_wait(slot, items)` runs
+    once the step's pages are in ring slot `slot`, before they are scored
+    (`items`: the step's K items).
+    """
+    slots, step_pages, rows, _ = buf.shape
+    chunk = _PACKED_CHUNK
+    per_step = step_pages // chunk
+    ahead = slots - 1
+    max_items = chunks_ref.shape[0]
+    folded = msa_fp4.scales_in_page(rows, cache_ref.dtype)
+    step, num_steps = pl.program_id(0), pl.num_programs(0)
+    words = cache_ref.bitcast(jnp.uint32).reshape(cache_ref.shape[0], rows, -1)
+    num_items = num_items_ref[0]
+
+    def meta(item):
+        """(request, first query row, chunk, live pages) of `item`."""
+        entry = chunks_ref[item]
+        info = tile_info_ref[entry >> _TILE_SHIFT]
+        row0 = pl.multiple_of(info >> _ROW_SHIFT, _ROW_ALIGN)
+        return info & _SEQ_MASK, row0, entry & _GROUP_MASK, chunk_live_ref[item]
+
+    def step_items(s):
+        """The K items of step `s` (clamped into the table)."""
+        return [jnp.minimum(s * per_step + k, max_items - 1) for k in range(per_step)]
+
+    def copies(s):
+        """(request's block-table row, chunk's first page, live pages) of each
+        chunk of step `s`; no pages past the grid."""
+        out = []
+        for k, item in enumerate(step_items(s)):
+            seq, _, c, live = meta(item)
+            live = jnp.where((s < num_steps) & (s * per_step + k < num_items), live, 0)
+            out.append((seq * pages_per_seq, c * chunk, live))
+        return out
+
+    def start(chunks, p, slot):
+        """Start page `p` of a step (chunk ``p // C``) if live, alternate
+        pages on the second DMA queue."""
+        row, first, live = chunks[p // chunk]
+        g = p % chunk
+        col = first + g
+        if pages_per_seq % chunk:
+            # The block-table read happens either way: keep it in the row.
+            col = jnp.minimum(col, pages_per_seq - 1)
+        copy = pltpu.make_async_copy(
+            words.at[block_tables_ref[row + col]], buf.at[slot, p], sems.at[slot]
+        )
+        pl.when(g < live)(functools.partial(copy.start, priority=p % 2))
+
+    @pl.when(step == 0)
+    def _():
+        for s in range(ahead):
+            chunks = copies(s)
+            for p in range(step_pages):
+                start(chunks, p, s)
+
+    slot = step % slots
+    next_slot = (step + ahead) % slots
+    next_chunks = copies(step + ahead)
+    items = step_items(step)
+    metas = [meta(item) for item in items]
+    lives = [
+        jnp.where(step * per_step + k < num_items, m[3], 0) for k, m in enumerate(metas)
+    ]
+    # Wait for the step's copies: the slot's semaphore counts their bytes, one
+    # wait per set bit of their count.
+    total = functools.reduce(jnp.add, lives)
+    n = 1
+    while n <= step_pages:
+        fake = pltpu.make_async_copy(
+            words.at[pl.ds(0, n)], buf.at[slot, pl.ds(0, n)], sems.at[slot]
+        )
+        pl.when((total & n) != 0)(fake.wait)
+        n *= 2
+    if after_wait is not None:
+        after_wait(slot, items)
+
+    def queries(row0):
+        return q_ref[pl.ds(row0, block_q), :].astype(jnp.bfloat16)
+
+    def score(d, issue_ahead):
+        a, b = 2 * d, 2 * d + 1
+        qa, qb = queries(metas[a][1]), queries(metas[b][1])
+        zeros = jnp.zeros_like(qa)
+        q_pair = jnp.concatenate(
+            [jnp.concatenate([qa, zeros], axis=1), jnp.concatenate([zeros, qb], axis=1)]
+        )
+
+        def issue(j):
+            if issue_ahead:
+                for p in (2 * (d * chunk + j), 2 * (d * chunk + j) + 1):
+                    start(next_chunks, p, next_slot)
+
+        m = _chunk_maxima_t(
+            q_pair,
+            buf.at[slot],
+            a * chunk,
+            2 * chunk,
+            b * chunk + lives[b],
+            issue,
+            dtype=cache_ref.dtype,
+            folded=folded,
+            left_live=a * chunk + lives[a],
+        )  # [Bq, 2 C]: chunk a's maxima, then chunk b's
+        for k, half in ((a, m[:, :chunk]), (b, m[:, chunk:])):
+            seq, row0, c, _ = metas[k]
+            store(seq, row0, c, lives[k], half)
+
+    # Full steps score every dot and issue the step `ahead` on among them;
+    # the last step, the only one that may hold fewer chunks, scores only its
+    # dots (one body per count) and has no step after it to issue.
+    dots = per_step // 2
+    step_dots = (jnp.minimum(num_items - step * per_step, per_step) + 1) // 2
+
+    @pl.when(step_dots == dots)
+    def _():
+        for d in range(dots):
+            score(d, issue_ahead=True)
+
+    for n in range(1, dots):
+
+        @pl.when(step_dots == n)
+        def _(n=n):
+            for d in range(n):
+                score(d, issue_ahead=False)
+
+
 _KERNELS = {"v1": _kernel_v1, "v2": _kernel_v2}
 
 
@@ -906,6 +1077,42 @@ def class_work(
         tile_start,
         group_ends,
     )
+
+
+class PackedWork(NamedTuple):
+    """`_kernel_packed`'s work list (`packed_work`)."""
+
+    chunks: jax.Array  # [items] tile << _TILE_SHIFT | chunk within the request
+    chunk_live: jax.Array  # [items] live pages of each chunk (0: padding)
+    num_items: jax.Array  # [1] items in use
+    num_steps: jax.Array  # grid steps
+
+
+def packed_work(work: ClassWork, *, max_items: int, chunks_per_step: int) -> PackedWork:
+    """Every tile's chunks of `_PACKED_CHUNK` pages, tile after tile, from a
+    `class_work` work list. A tile of a request with no pages on this rank
+    still scores one chunk of one page, as `_kernel_v3` scores a group."""
+    max_tiles = work.tile_info.shape[0]
+    tile = jnp.arange(max_tiles, dtype=jnp.int32)
+    pages = lookup(work.seq_pages, work.tile_seq)
+    per_tile = jnp.where(
+        tile < work.num_tiles, jnp.maximum(-(-pages // _PACKED_CHUNK), 1), 0
+    )
+    ends = jnp.cumsum(per_tile)
+    w = jnp.arange(max_items, dtype=jnp.int32)
+    item_tile = jnp.minimum(
+        jnp.searchsorted(ends, w, side="right", method="compare_all").astype(jnp.int32),
+        max_tiles - 1,
+    )
+    c = w - lookup(ends - per_tile, item_tile)
+    live = jnp.clip(lookup(pages, item_tile) - c * _PACKED_CHUNK, 1, _PACKED_CHUNK)
+    num_items = ends[-1]
+    live = jnp.where(w < num_items, live, 0)
+    # Padding items (scored by no step but read ahead) take chunk 0.
+    c = jnp.where(w < num_items, c, 0)
+    chunks = (item_tile << _TILE_SHIFT) | jnp.clip(c, 0, _GROUP_MASK)
+    num_steps = jnp.maximum(-(-num_items // chunks_per_step), 1)
+    return PackedWork(chunks, live, num_items[None], num_steps)
 
 
 def _class_scores(
