@@ -180,17 +180,23 @@ def test_dispatch_matches_dense_reference(mode, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "num_tokens,num_heads,head_dim,want",
+    "num_tokens,num_heads,head_dim,page_size,want",
     [
-        (2048, 16, 128, True),  # the served calls
-        (8192, 16, 128, True),  # four 2,048-token blocks
-        (2048, 16, 64, False),  # the sums are one 128-lane tile
-        (4192, 8, 128, False),  # 1,400-token blocks: rows not whole 128-row blocks
-        (2048, 32, 128, False),  # queries and accumulators past the VMEM limit
+        (2048, 16, 128, 128, True),  # the served calls
+        (8192, 16, 128, 128, True),  # four 2,048-token blocks
+        (2048, 16, 64, 128, False),  # rows are one 128-lane tile
+        (2048, 16, 128, 64, False),  # sums per page slot are one 128-lane tile
+        (4192, 8, 128, 128, False),  # 1,400-token blocks: rows not whole 128-row blocks
+        (2048, 32, 128, 128, False),  # queries and accumulators past the VMEM limit
     ],
 )
-def test_fits_only_shapes_the_kernel_takes(num_tokens, num_heads, head_dim, want):
-    assert msa_page_attention.fits(num_tokens, 49152, num_heads, head_dim) == want
+def test_fits_only_shapes_the_kernel_takes(
+    num_tokens, num_heads, head_dim, page_size, want
+):
+    assert (
+        msa_page_attention.fits(num_tokens, 49152, num_heads, head_dim, page_size)
+        == want
+    )
 
 
 @pytest.mark.parametrize("page_major", [True, False])

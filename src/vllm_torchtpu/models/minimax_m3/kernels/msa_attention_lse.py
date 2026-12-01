@@ -2094,7 +2094,7 @@ _PAGE_MAJOR_SAMPLE_STRIDE = 8
 
 
 def _page_major_fits(
-    q, num_tokens: int, num_keys: int, head_major: bool, q_head_major: bool
+    q, kv_cache, num_tokens: int, num_keys: int, head_major: bool, q_head_major: bool
 ) -> bool:
     """Whether a call may attend page by page: head-major results (as the
     page-major kernel writes them), prefill size, `MAX_FREE` sums, shapes the
@@ -2107,7 +2107,13 @@ def _page_major_fits(
         and head_major
         and num_tokens >= PAGE_MAJOR_MIN_TOKENS
         and num_tokens % _PAGE_MAJOR_TILE == 0
-        and msa_page_attention.fits(num_tokens, num_keys, num_heads, leaves[0].shape[2])
+        and msa_page_attention.fits(
+            num_tokens,
+            num_keys,
+            num_heads,
+            leaves[0].shape[2],
+            msa_attention.page_tokens(kv_cache),
+        )
     )
 
 
@@ -2314,7 +2320,9 @@ def msa_sparse_attention_lse(
     )
     operands = (q, selected, local_page, local_limit)
     num_keys = page_table.shape[0]
-    if not _page_major_fits(q, selected.shape[0], num_keys, head_major, q_head_major):
+    if not _page_major_fits(
+        q, kv_cache, selected.shape[0], num_keys, head_major, q_head_major
+    ):
         out, lse = tile_major(operands)
     else:
 

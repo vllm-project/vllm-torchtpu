@@ -25,8 +25,9 @@ plus its pages.
 
 An item gathers its tokens' queries (token-major, ``[R * H, D]``), computes
 ``s = q k^T`` with the page's keys as the MXU weights, ``p = exp2(s)`` and
-``p [v | 1]``, whose last columns are the softmax sums, and adds the rows into
-its tokens' f32 accumulators, which hold the whole call in VMEM. Scores keep
+``p v``, and adds the rows and p itself (the softmax sums, per page slot) into
+its tokens' f32 accumulators, which hold the whole call in VMEM; the finish
+sums the slots over the lanes. Scores keep
 the keys along the lanes, so a 4-bit page's per-token K scales are a lane
 vector on the score columns; its V scales scale the value rows, as in
 `msa_attention_lse` (a slot past a page's newest token may hold any scale
@@ -82,15 +83,18 @@ def _bits(n: int) -> int:
     return max(int(n - 1).bit_length(), 1)
 
 
-def fits(num_tokens: int, num_keys: int, num_heads: int, head_dim: int) -> bool:
+def fits(
+    num_tokens: int, num_keys: int, num_heads: int, head_dim: int, page_size: int
+) -> bool:
     """Whether a call fits the kernel: its pairs pack into one int32 sort key
-    (`plan`), its sums are one lane tile wide, its blocks' rows whole 128-row
-    output blocks, and its queries and accumulators within the VMEM limit."""
+    (`plan`), its rows and its sums per page slot are one lane tile wide, its
+    blocks' rows whole 128-row output blocks, and its queries and accumulators
+    within the VMEM limit."""
     bt = block_tokens(num_tokens)
     vmem = (bt + 1) * num_heads * head_dim * (2 + 2 * 4)  # q, acc, sums
     return (
         _bits(num_keys) + _TOKEN_BITS <= 31
-        and head_dim == _SUM_COLS
+        and head_dim == page_size == _SUM_COLS
         and bt * num_heads % _LANES == 0
         and vmem <= _VMEM_LIMIT_BYTES - 8 * 1024 * 1024
     )
@@ -123,7 +127,7 @@ def plan(keys, local_key, local_limit, page_size, num_keys):
         num_keys=1,
         is_stable=False,
     )
-    used = (pairs != _INT_MAX) & (pairs != jnp.roll(pairs, 1).at[0].set(-1))
+    used = pairs != jnp.roll(pairs, 1).at[0].set(-1)
     token = jnp.where(used, pairs & ((1 << _TOKEN_BITS) - 1), num_tokens)
     words = token | (seen << _SEEN_SHIFT)
     words = jnp.pad(words, (0, _WORD_PAD), constant_values=num_tokens)
@@ -350,8 +354,9 @@ def _kernel(
 
     def sum_lanes(i, carry):
         """Rows ``[i * sum_rows, (i + 1) * sum_rows)``: each row's sum over
-        its lanes, on every lane, on the MXU (two bf16 parts keep it f32-exact;
-        a lane reduction lowers through transposes, ~4x the cost)."""
+        its lanes, on every lane, on the MXU from two bf16 parts of the f32
+        partials (to ~2^-17 relative; a lane reduction lowers through
+        transposes, ~4x the cost)."""
         at = pl.ds(pl.multiple_of(i * sum_rows, sum_rows), sum_rows)
         x = acc_rows[at, head_dim:]
         hi = x.astype(jnp.bfloat16)
@@ -451,7 +456,8 @@ def msa_page_attention_lse(
         q = (q.astype(jnp.float32) * q_scale).astype(jnp.bfloat16)
     num_tokens, num_heads, head_dim = q.shape
     num_keys = page_table.shape[0]
-    if not fits(num_tokens, num_keys, num_heads, head_dim):
+    page_size = msa_attention.page_tokens(kv_cache)
+    if not fits(num_tokens, num_keys, num_heads, head_dim, page_size):
         raise ValueError(f"{q.shape} queries over {num_keys} page keys do not fit")
     bt = block_tokens(num_tokens)
     num_blocks = -(-num_tokens // bt)
@@ -461,9 +467,6 @@ def msa_page_attention_lse(
     keys = jnp.pad(keys, ((0, pad), (0, 0)), constant_values=-1)
     local_key = jnp.pad(local_key, (0, pad), constant_values=-1)
     local_limit = jnp.pad(local_limit, (0, pad))
-    page_size = msa_attention.page_tokens(kv_cache)
-    if page_size != _SUM_COLS:
-        raise ValueError(f"pages of {page_size} slots, not {_SUM_COLS}")
     fp4 = scale_cache is not None
     _, rows_per_page, packing, _ = kv_cache.shape
     ring = AHEAD + UNROLL
