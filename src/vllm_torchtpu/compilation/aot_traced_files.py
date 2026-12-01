@@ -27,9 +27,12 @@ compile that follows a missed load). A warm load whose source check passed
 hashes that list only if it is non-empty, every file in it is readable, and it
 contains every file the source check covered. The hash then still covers the
 current contents of all the artifact's source files that vLLM tracks, so a
-change to any of them still moves the dir. Any other list (absent, stale, from
-another layout) is ignored and today's set is hashed, which can cost a
-recompile but does not reuse a dir hashed over other contents of those files.
+change to any of them still moves the dir. Any other list (absent, unreadable,
+empty, or missing one of those files, as a list from another layout may be) is
+ignored and today's set is hashed, which can cost a recompile. A list left by
+an earlier compile that still passes these checks is replayed; its hash reads
+the files' current contents, so it does not reuse a dir hashed over other
+contents of those files.
 
 The list is saved as strings and compared as strings. vLLM 0.29 fills
 ``traced_files`` with strings, later versions with ``Path`` objects; a replayed
