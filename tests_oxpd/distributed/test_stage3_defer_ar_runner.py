@@ -146,7 +146,7 @@ STEPS = [
 
 def _drive(rank, defer, group):
     from vllm_torchtpu.distributed.kv_transfer import stage3_async as s3a
-    from vllm_torchtpu.models.qwen4_exp.pd_connector import Qwen4ExpRaidenConnector
+    from vllm_torchtpu.models.vllm.qwen4_exp.pd_connector import Qwen4ExpRaidenConnector
     from vllm_torchtpu.runner import tpu_runner
     from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 
@@ -316,7 +316,7 @@ def test_sample_tokens_submits_before_the_wait_and_the_poll():
 def test_inline_mode_never_defers(monkeypatch):
     from vllm_torchtpu.distributed.kv_transfer import stage3_async as s3a
     from vllm_torchtpu.distributed.kv_transfer.tpu_connector import TPUConnectorMetadata
-    from vllm_torchtpu.models.qwen4_exp.pd_connector import Qwen4ExpRaidenConnector
+    from vllm_torchtpu.models.vllm.qwen4_exp.pd_connector import Qwen4ExpRaidenConnector
 
     calls = []
     conn = object.__new__(Qwen4ExpRaidenConnector)

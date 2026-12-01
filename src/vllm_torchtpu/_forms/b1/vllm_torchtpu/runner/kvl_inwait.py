@@ -92,7 +92,7 @@ _S = _State()
 
 def refusals(worker) -> list[str]:
     """Why a staged consumer cannot run the key (empty: it can)."""
-    from vllm_torchtpu.models.qwen4_exp.pd_staging import quarantine_steps
+    from vllm_torchtpu.models.vllm.qwen4_exp.pd_staging import quarantine_steps
 
     why = []
     staging = getattr(worker, "_staging", None)
@@ -127,7 +127,7 @@ def engage(worker) -> str | None:
     why = refusals(worker)
     if why:
         raise ValueError("VLLM_TPU_KVL_INWAIT is refused: " + "; ".join(why))
-    from vllm_torchtpu.models.qwen4_exp.pd_staging import quarantine_steps
+    from vllm_torchtpu.models.vllm.qwen4_exp.pd_staging import quarantine_steps
 
     _S.worker, _S.rank, _S.tp_rank = worker, rank, tp_rank
     install_mq_hook()

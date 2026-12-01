@@ -24,8 +24,8 @@ def launch_config(monkeypatch, instance, *, offload=True):
     from vllm.config import CacheConfig, ModelConfig, VllmConfig
     from vllm.config.aux_output import AuxOutputConfig
 
-    from tests.models.qwen4_exp_test_utils import q4exp_text_config
-    from vllm_torchtpu.models.qwen4_exp import config
+    from tests.models.vllm.qwen4_exp_test_utils import q4exp_text_config
+    from vllm_torchtpu.models.vllm.qwen4_exp import config
 
     monkeypatch.setattr(
         config.Qwen4ExpForCausalLMConfig, "verify_and_update_config", lambda cfg: None
@@ -66,7 +66,7 @@ def launch_config(monkeypatch, instance, *, offload=True):
 
 
 def test_launch_identity_keeps_compile_cache_stable_and_storage_distinct(monkeypatch):
-    from vllm_torchtpu.models.qwen4_exp.ple_host import shared_ple_options
+    from vllm_torchtpu.models.vllm.qwen4_exp.ple_host import shared_ple_options
 
     first, first_hash = launch_config(monkeypatch, "service-a")
     second, second_hash = launch_config(monkeypatch, "service-b")
@@ -87,7 +87,7 @@ def test_launch_identity_survives_config_transport_and_dp_collapse(
 ):
     import cloudpickle
 
-    from vllm_torchtpu.models.qwen4_exp.ple_host import shared_ple_options
+    from vllm_torchtpu.models.vllm.qwen4_exp.ple_host import shared_ple_options
 
     original, hashed = launch_config(monkeypatch, "service-a")
     if transport == "deepcopy":
@@ -111,8 +111,8 @@ def test_host_boundary_preserves_bits_dp_axis_and_current_ids(monkeypatch, dp, f
     from vllm.compilation.backends import split_graph
     from vllm.forward_context import override_forward_context
 
-    from vllm_torchtpu.models.qwen4_exp.ple_offload import host_lookup
-    from vllm_torchtpu.models.qwen4_exp.ple_storage import HostPLETable
+    from vllm_torchtpu.models.vllm.qwen4_exp.ple_offload import host_lookup
+    from vllm_torchtpu.models.vllm.qwen4_exp.ple_storage import HostPLETable
 
     # This test compiles a CPU FX graph; Dynamo must not acquire a TPU stream.
     monkeypatch.setattr(torch.accelerator, "is_available", lambda: False)

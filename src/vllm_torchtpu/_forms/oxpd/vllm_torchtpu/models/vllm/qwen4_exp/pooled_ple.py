@@ -371,7 +371,7 @@ class Qwen4ExpPooledPLE(Qwen4ExpPLELayer):
         if self._fused_applies(
             num_tokens, speculative, sequence_parallel, state_indices.shape[0]
         ):
-            from vllm_torchtpu.models.qwen4_exp import pdense_engagement
+            from vllm_torchtpu.models.vllm.qwen4_exp import pdense_engagement
 
             pdense_engagement.record_ple("ple_fused", num_tokens)
             return self._fused(
@@ -404,7 +404,7 @@ class Qwen4ExpPooledPLE(Qwen4ExpPLELayer):
         )
         if speculative is None:
             if envs.VLLM_TPU_PLE_CONV_ONEHOT or envs.Q38_PROBE_PLE_ONEHOT_MUTANT:
-                from vllm_torchtpu.models.qwen4_exp import pdense_engagement
+                from vllm_torchtpu.models.vllm.qwen4_exp import pdense_engagement
 
                 if pdense_engagement.ENABLED:
                     pdense_engagement.record_ple("ple_onehot", num_tokens)

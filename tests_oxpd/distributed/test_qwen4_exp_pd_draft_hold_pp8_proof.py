@@ -30,7 +30,7 @@ from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
 from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig, KVCacheGroupSpec
 from vllm.v1.request import Request
 
-from vllm_torchtpu.models.qwen4_exp import config as qconfig
+from vllm_torchtpu.models.vllm.qwen4_exp import config as qconfig
 
 BS = 16
 
@@ -87,8 +87,8 @@ def test_the_hold_engages_on_the_pp8_tree(hold_on):
 def test_the_send_path_takes_a_held_table_with_null_heads(monkeypatch):
     """The page-0 case: a held draft group whose table opens with the null block (page 0) is published with its
     leading nulls stripped (held_heads / handoff_block_ids heads), never refused as a null page or an overlap."""
-    from vllm_torchtpu.models.qwen4_exp import pd_connector as pdc
-    from vllm_torchtpu.models.qwen4_exp.pd import TransferExtent, TransferGroup
+    from vllm_torchtpu.models.vllm.qwen4_exp import pd_connector as pdc
+    from vllm_torchtpu.models.vllm.qwen4_exp.pd import TransferExtent, TransferGroup
 
     groups = (TransferGroup(0, ("model.layers.3.self_attn",), BS, TransferExtent.TOKEN_PAGES),
               TransferGroup(1, ("mtp.layers.48.self_attn",), BS, TransferExtent.TOKEN_PAGES))

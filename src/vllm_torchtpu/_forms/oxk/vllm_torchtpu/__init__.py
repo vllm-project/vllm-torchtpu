@@ -2116,7 +2116,7 @@ def _patch_vllm_vocab_parallel_embedding() -> None:
             # q38 L4 EMB-REP-TGT (VLLM_TPU_TARGET_EMBED_REPL): bound only on the Qwen3.8 target's
             # embedding by Qwen4ExpMTP.bind_replicated_embedding; the TP-summed rows from DRAFT-2
             # (c)'s replicated table, bit for bit, with no all-reduce.
-            from vllm_torchtpu.models.qwen4_exp.mtp import replicated_lookup
+            from vllm_torchtpu.models.vllm.qwen4_exp.mtp import replicated_lookup
 
             return replicated_lookup(table, input_)
         input_mask = None

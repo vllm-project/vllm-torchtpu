@@ -280,10 +280,10 @@ def test_adapter_sub_marks_bracket_their_calls(monkeypatch, subs):
     """Qwen4ExpAdapter._prepare_inputs_fused (VLLM_TPU_QWEN4_FUSED_PREP, n-gram
     window on): window build 40 us, each H2D 70 us (window, then the scalars),
     the compiled call 300 us, the table views 9 us."""
-    from tests.models.qwen4_exp_test_utils import q4exp_text_config
+    from tests.models.vllm.qwen4_exp_test_utils import q4exp_text_config
     from vllm_torchtpu import envs
-    from vllm_torchtpu.models.qwen4_exp import inputs as inputs_mod
-    from vllm_torchtpu.models.qwen4_exp.inputs import Qwen4ExpAdapter
+    from vllm_torchtpu.models.vllm.qwen4_exp import inputs as inputs_mod
+    from vllm_torchtpu.models.vllm.qwen4_exp.inputs import Qwen4ExpAdapter
     from vllm_torchtpu.runner.model_adapters import ModelInputSnapshot
 
     log, clock = _reset(monkeypatch, every=1, subs=subs)

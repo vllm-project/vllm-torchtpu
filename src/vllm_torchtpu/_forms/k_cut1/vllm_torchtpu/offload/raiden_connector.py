@@ -1334,7 +1334,7 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
                 storage = tensor.untyped_storage()
                 pool_storages.setdefault(storage.data_ptr(), (storage, tensor.device))
 
-        from vllm_torchtpu.models.qwen4_exp.offload import is_qwen4_exp, pool_regions
+        from vllm_torchtpu.models.vllm.qwen4_exp.offload import is_qwen4_exp, pool_regions
 
         group_regions = None
         if tpu_envs.VLLM_TPU_OFFLOAD_TIER_CLASSES:

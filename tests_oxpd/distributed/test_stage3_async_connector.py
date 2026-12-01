@@ -320,7 +320,7 @@ def test_qwen_coordinator_reserve_matches_the_reduced_reserve():
 
     import torch
 
-    from vllm_torchtpu.models.qwen4_exp.pd_connector import Qwen4ExpRaidenWorker
+    from vllm_torchtpu.models.vllm.qwen4_exp.pd_connector import Qwen4ExpRaidenWorker
 
     from . import test_stage3_batched_admission as tba
 

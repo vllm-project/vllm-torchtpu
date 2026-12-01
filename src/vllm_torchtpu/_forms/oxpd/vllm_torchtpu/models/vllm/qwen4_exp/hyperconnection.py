@@ -18,7 +18,7 @@ from vllm_torchtpu.kernels.qwen4_exp.hc_decode import (
     decode_xla_applies,
     decode_xla_max_rows,
 )
-from vllm_torchtpu.models.qwen4_exp import hc_engagement
+from vllm_torchtpu.models.vllm.qwen4_exp import hc_engagement
 
 GroupedGemmaRMSNorm = common_hc.GroupedGemmaRMSNorm
 HyperConnectionBase = common_hc.HyperConnectionBase

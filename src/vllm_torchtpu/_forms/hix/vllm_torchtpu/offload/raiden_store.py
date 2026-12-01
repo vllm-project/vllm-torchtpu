@@ -211,7 +211,7 @@ def resolve_model_owned_pool_geometry(
     one page, so the model describes the pool's carrier rows and every
     group's page moves as opaque bytes.
     """
-    from vllm_torchtpu.models.qwen4_exp.offload import (
+    from vllm_torchtpu.models.vllm.qwen4_exp.offload import (
         is_qwen4_exp,
         offload_pool_geometry,
     )

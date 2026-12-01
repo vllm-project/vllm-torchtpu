@@ -121,7 +121,7 @@ def _act_dtype(runner: Any) -> str:
 
 def _qkv_2d(rows: int, num_seqs: int, num_spec: int, dim: int, act_dtype: str) -> bool:
     """`fused_conv1d_gdn`'s 2D bf16 rows: only with VLLM_TPU_GDN_PREFILL_BF16_QKV_2D,
-    whose inputs are never pre-compacted (models/qwen4_exp/gdn.py), and only where
+    whose inputs are never pre-compacted (models/vllm/qwen4_exp/gdn.py), and only where
     `bf16_qkv_2d_eligible` holds for the raw rows."""
     if not envs.VLLM_TPU_GDN_PREFILL_BF16_QKV_2D:
         return False

@@ -52,7 +52,7 @@ from vllm_torchtpu.kernels.gdn.v3 import metadata, wrapper
 from vllm_torchtpu.layers.adapter.custom_ops import gdn_attention_op as op
 from vllm_torchtpu.layers.adapter.custom_ops import gdn_lean_engagement as eng
 from vllm_torchtpu.layers.core import gdn_attention as core
-from vllm_torchtpu.models.qwen4_exp.gdn import Qwen4ExpGatedDeltaNetAttention
+from vllm_torchtpu.models.vllm.qwen4_exp.gdn import Qwen4ExpGatedDeltaNetAttention
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import set_vllm_model_wrapper_context
 
 # The pooled kernels need test_gdn_v3_window_tile's interpreter view shim to run on CPU (its module docstring);

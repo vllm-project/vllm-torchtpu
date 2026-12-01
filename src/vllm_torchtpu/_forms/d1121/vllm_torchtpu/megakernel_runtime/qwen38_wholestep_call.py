@@ -49,7 +49,7 @@ from .qwen38_scatter import scatter_gdn_ckpts_fast
 from .qwen38_window_log import fold_gdn_window_log, scatter_gdn_log_fast
 from vllm_torchtpu.megakernel.blocks.gdn.window_log import window_log_on
 from .qwen38_segment_call import GDN_META, T_VERIFY, gdn_blocks, ring_depths, segment_tiles
-from vllm_torchtpu.models.qwen4_exp.pool_layout import main_kv_dcp
+from vllm_torchtpu.models.vllm.qwen4_exp.pool_layout import main_kv_dcp
 
 from .qwen38_wholestep_cache import QSALayerCache, wholestep_qsa_writes
 from .qwen38_wholestep_inputs import qsa_step_inputs

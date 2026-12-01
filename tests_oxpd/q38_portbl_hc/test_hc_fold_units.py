@@ -23,9 +23,9 @@ import hc_fold_stage as S  # noqa: E402
 from tests.compilation.dynamo_input_order import parameters_by_first_use
 from vllm_torchtpu import envs
 from vllm_torchtpu.kernels.qwen4_exp import hc_decode as D
-from vllm_torchtpu.models.qwen4_exp import hc_engagement as E
-from vllm_torchtpu.models.qwen4_exp import hyperconnection as H
-from vllm_torchtpu.models.qwen4_exp.model import Qwen4ExpBackbone, Qwen4ExpDecoderLayer
+from vllm_torchtpu.models.vllm.qwen4_exp import hc_engagement as E
+from vllm_torchtpu.models.vllm.qwen4_exp import hyperconnection as H
+from vllm_torchtpu.models.vllm.qwen4_exp.model import Qwen4ExpBackbone, Qwen4ExpDecoderLayer
 
 SMALL = S.DIMS["small"]
 
@@ -397,7 +397,7 @@ def test_d14_mtp_and_megakernel_paths_never_read_the_fold():
     import textwrap
 
     import vllm_torchtpu
-    from vllm_torchtpu.models.qwen4_exp import mtp
+    from vllm_torchtpu.models.vllm.qwen4_exp import mtp
 
     for fn in (Qwen4ExpBackbone.forward_segments, Qwen4ExpBackbone.forward_wholestep, Qwen4ExpDecoderLayer.forward_rows):
         hit = _names(textwrap.dedent(inspect.getsource(fn))) & FOLD_NAMES

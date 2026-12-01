@@ -19,8 +19,11 @@ once, when ``vllm_torchtpu`` is first imported, from ``Q38_OXPD_FORM``:
 * unset or ``0`` (the default): Benliang Wang's form. Its original ``__init__``
   body is stored byte for byte in ``_bl_init.py`` and executes here, in this
   module's namespace; every submodule loads from this directory as before.
-* ``1``: the q38 oxpd form, the ``src/vllm_torchtpu`` tree of q38 commit
-  2bc75911f5 ("w3"), stored byte for byte in ``_forms/oxpd/vllm_torchtpu/``.
+* ``1``: the q38 oxpd form, ``_forms/oxpd/vllm_torchtpu/``. Until
+  caojx/qwen38-flash-1125-2 this was the ``src/vllm_torchtpu`` tree of q38 commit
+  2bc75911f5 ("w3") byte for byte; 1125-2 (54e26bac92) ported 36 files of
+  shagarw/q38f-1124-opt into it, so it now equals the ``q38f`` package of 7af8e6ca0b.
+  The w3 package itself is kept byte for byte as the named form ``w3`` (below).
   The package ``__path__`` is pointed there, so every ``vllm_torchtpu.*``
   submodule loads from it, and that tree's ``__init__`` executes here. The
   extra ``_forms/oxpd/`` level keeps w3's own path logic exact: its
@@ -37,8 +40,25 @@ exactly the way ``Q38_OXPD_FORM=1`` runs the oxpd form. Each is the
 ``vllm_torchtpu`` package of the tree a q38 dash point ran, byte for byte
 (``_forms/<name>/__init__.py`` names the commit; the point table is
 ``q38_bands/merge_1124/README.md``): ``k_cut1``, ``k_pkg``, ``k_sup``, ``oxk``,
-``d1121``, ``k_sb11``; and the LIVING forms ``b1`` and ``hix``, where new q38 levers land env-keyed
-and default-off (``_forms/b1/__init__.py`` names the lineage). Any other name is refused, and so is ``Q38_FORM`` together with
+``d1121``, ``k_sb11``, ``w3`` (the old ``Q38_OXPD_FORM=1`` package, ``_forms/w3`` =
+``_forms/oxpd`` of 892c501154 byte for byte; q38 curve branches, 2026-11-30), ``b1f``, ``b3f`` (the pre-b7261403bd living packages, ``_forms/b1f`` / ``_forms/b3f`` = 99b8276fa8's ``_forms/b1`` / ``_forms/b3``
+byte for byte: the dash points that ran them re-run on these names), ``q38fpk`` (``_forms/q38fpk`` = 5626375c76's
+``_forms/q38f`` byte for byte: the decode package of the PAIRKV cars), ``q38fx`` (``_forms/q38fx`` = the Exos tree's
+``_forms/q38f`` byte for byte: 3b578d14ad's q38f package + the 7 files of the Exos q38fpp1 pre-patch; the Exos FP4
+points re-run on it), ``b1h0`` / ``b3fa`` / ``q38fh1`` / ``hixf`` (``_forms/<name>`` = 937074d386's living
+``_forms/b1`` / ``_forms/b3`` / ``_forms/q38f`` / ``_forms/hix`` byte for byte, frozen before q38 levers edit the
+living forms: the h0, FP4-A / C1 / C2, H1-decode and hix points re-run on these names), ``q38fxp`` (``_forms/q38fxp`` = ``_forms/q38fx`` + the 3 PAIRKV
+files of 937074d386's ``_forms/q38f`` (``pd_paired.py``, ``pd_staging.py``, ``pool_layout.py``): the Exos-patched q38f
+with paired draft KV, a frozen union of two frozen packages), ``q38fxe`` (``_forms/q38fxe`` = ``_forms/q38fxp`` +
+fix E on q38f: the 8 q38f files of fix E's q38f half and P-E2 (producer draft-KV cache, flag
+``QWEN4_EXP_PD_DRAFT_CACHE``, default off), the Exos and E hunks of ``tpu_connector.py`` merged), ``b3fe`` (``_forms/b3fe`` = ``_forms/b3f`` + fix E's
+producer half: the 11 b3 files of the E b3 diff (producer draft-KV cache and its loggers, flag
+``QWEN4_EXP_PD_DRAFT_CACHE``, default off), = P-E4's ``_forms/b3`` tree e882ccaf73 byte for byte), ``hixs`` (``_forms/hixs`` = ``_forms/hixf`` with the 7
+files of the Exos pre-patch (EXOS-FORM-GAP, HIX-BUNDLE-5 j-19bbebf6): the Exos-pre-patched hix package the hix
+c28s4 point served, package tree db25de637b); and the LIVING forms ``b1``, ``hix`` and ``b3``, where new q38 levers land env-keyed
+and default-off (``_forms/<form>/__init__.py`` names the lineage). ``q38f`` (Phase 3, 2026-11-25) is the oxpd
+package of shagarw/q38f-1124-opt 022524d309 (the q38f-1124-final c4-c64 points), byte for byte
+(``_forms/q38f/__init__.py``). Any other name is refused, and so is ``Q38_FORM`` together with
 ``Q38_OXPD_FORM=1``.
 """
 
@@ -51,9 +71,9 @@ if _q38_form not in ("", "0", "1"):
     )
 _q38_named = _q38_os.environ.get("Q38_FORM", "").strip()
 if _q38_named:
-    if _q38_named not in ("k_cut1", "k_pkg", "k_sup", "oxk", "d1121", "k_sb11", "b1", "hix"):
+    if _q38_named not in ("k_cut1", "k_pkg", "k_sup", "oxk", "d1121", "k_sb11", "b1", "hix", "b3", "q38f", "w3", "b1f", "b3f", "q38fpk", "q38fx", "b1h0", "b3fa", "q38fh1", "hixf", "q38fxp", "q38fxe", "b3fe", "hixs"):
         raise RuntimeError(
-            f"Q38_FORM must be unset or one of k_cut1, k_pkg, k_sup, oxk, d1121, k_sb11, b1, hix (got {_q38_named!r});"
+            f"Q38_FORM must be unset or one of k_cut1, k_pkg, k_sup, oxk, d1121, k_sb11, b1, hix, b3, q38f, w3, b1f, b3f, q38fpk, q38fx, b1h0, b3fa, q38fh1, hixf, q38fxp, q38fxe, b3fe, hixs (got {_q38_named!r});"
             " refusing to guess a form"
         )
     if _q38_form == "1":

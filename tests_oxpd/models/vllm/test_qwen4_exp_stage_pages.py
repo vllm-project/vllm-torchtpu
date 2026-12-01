@@ -10,7 +10,7 @@ import pytest
 
 _PATH = (
     pathlib.Path(__file__).resolve().parents[3]
-    / "src/vllm_torchtpu/models/qwen4_exp/stage_pages.py"
+    / "src/vllm_torchtpu/models/vllm/qwen4_exp/stage_pages.py"
 )
 _spec = importlib.util.spec_from_file_location("stage_pages", _PATH)
 stage_pages = importlib.util.module_from_spec(_spec)

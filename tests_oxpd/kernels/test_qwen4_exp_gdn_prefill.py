@@ -6,7 +6,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from vllm_torchtpu.models.qwen4_exp.gdn import prepare_gdn_input
+from vllm_torchtpu.models.vllm.qwen4_exp.gdn import prepare_gdn_input
 
 
 @pytest.mark.tpu_test

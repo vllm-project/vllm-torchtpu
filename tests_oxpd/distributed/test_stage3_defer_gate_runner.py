@@ -39,7 +39,7 @@ PATTERNS = {
 
 def _drive(rank, pattern, group):
     from vllm_torchtpu.distributed.kv_transfer import stage3_async as s3a
-    from vllm_torchtpu.models.qwen4_exp.pd_connector import Qwen4ExpRaidenConnector
+    from vllm_torchtpu.models.vllm.qwen4_exp.pd_connector import Qwen4ExpRaidenConnector
     from vllm_torchtpu.runner import tpu_runner
     from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 

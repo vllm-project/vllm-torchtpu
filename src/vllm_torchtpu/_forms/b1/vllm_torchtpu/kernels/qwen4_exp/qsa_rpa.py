@@ -1364,7 +1364,16 @@ def qsa_attention(
             dcp=dcp,
         ):
             first = None
-            if _UNION_META_FIRST:
+            from vllm_torchtpu.kernels.qwen4_exp import qsa_glue_keys
+
+            if qsa_glue_keys.meta_first():
+                # q38 QSAGLUE-1 VLLM_TPU_QSA_UNION_META_FIRST (default off): the
+                # _UNION_META_FIRST path below, keyed. by_union reads this
+                # metadata; by_rows ignores it.
+                qsa_glue_keys.engaged(
+                    "UNION_META_FIRST", "rows %d request slots %d", len(query), len(starts) - 1
+                )
+            if _UNION_META_FIRST or qsa_glue_keys.meta_first():
                 first = union_metadata(
                     blocks, lengths, table, starts, rows=len(query), ratio=ratio,
                     max_query_len=max_query_len, dcp=dcp,
@@ -1775,10 +1784,19 @@ def selected_tokens(blocks, lengths, token_topk, compress_ratio):
     ).reshape(len(blocks), token_topk)
     selected = jnp.pad(selected, ((0, 0), (0, compress_ratio - 1)), constant_values=-1)
     count = jnp.minimum(lengths // compress_ratio, blocks.shape[1])
-    if envs.VLLM_TPU_DECODE_ROWS_GLUE:
+    from vllm_torchtpu.kernels.qwen4_exp import qsa_glue_keys
+
+    selects = qsa_glue_keys.selected_selects()
+    if selects:
+        # q38 QSAGLUE-1 VLLM_TPU_QSA_SELECTED_SELECTS (default off): the selects
+        # branch below without VLLM_TPU_DECODE_ROWS_GLUE's GDN site. Each tail
+        # column count * ratio + tail < token_topk + ratio - 1 is in bounds, so
+        # the scatter never drops and the selects write the same values.
+        qsa_glue_keys.engaged("SELECTED_SELECTS", "selected_tokens rows %d", len(blocks))
+    if envs.VLLM_TPU_DECODE_ROWS_GLUE or selects:
         # q38 DEC-STEP-3: the same tail fill as selects over the columns, not
         # a scatter (a scatter_fusion above 384 rows); one column a row each.
-        if ("selected_tokens", len(blocks)) not in ROWS_GLUE_TRACED:
+        if envs.VLLM_TPU_DECODE_ROWS_GLUE and ("selected_tokens", len(blocks)) not in ROWS_GLUE_TRACED:
             ROWS_GLUE_TRACED.add(("selected_tokens", len(blocks)))
             logger.info("q38 DEC-STEP-3 ROWS_GLUE traced: selected_tokens rows %d", len(blocks))
         columns = jnp.arange(selected.shape[1], dtype=count.dtype)[None, :]

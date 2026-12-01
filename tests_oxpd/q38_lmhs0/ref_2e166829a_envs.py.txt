@@ -870,11 +870,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # device context can address ([host_ctx - K - ngram + 1, host_ctx), K = spec tokens) instead of
     # the whole [max_num_seqs, max_model_len] table every step (16 MiB at c1, ~2 ms of transfer);
     # "check" = both paths and log mismatches for the first 200 steps, then as "1"
-    # (models/qwen4_exp/inputs.py).
+    # (models/vllm/qwen4_exp/inputs.py).
     "VLLM_TPU_QWEN4_NGRAM_WINDOW": lambda: os.getenv("VLLM_TPU_QWEN4_NGRAM_WINDOW", ""),
     # Qwen4Exp: run the adapter's per-step input preparation (n-gram context,
     # speculative record, slots) as one compiled program instead of ~20 eager
-    # launches; models/qwen4_exp/inputs.py fused_step_inputs.
+    # launches; models/vllm/qwen4_exp/inputs.py fused_step_inputs.
     "VLLM_TPU_QWEN4_FUSED_PREP": env_bool("VLLM_TPU_QWEN4_FUSED_PREP"),
     # "check": compare the fused input preparation with the eager path on every
     # live step (counts logged every 500 checks); "fault": its positive control.
@@ -1058,7 +1058,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Debug: log the D2 union walk's eligible prefill steps every N steps on each stage process
     # (host-side count, log-only, no graph change; 0 = off). See qsa_union_dense.count_union_walk_step.
-    # P-DENSE engagement counters (models/qwen4_exp/pdense_engagement.py): log every N
+    # P-DENSE engagement counters (models/vllm/qwen4_exp/pdense_engagement.py): log every N
     # prefill steps which P-DENSE paths ran (host-side, log-only, no graph change; 0 = off).
     "VLLM_TPU_PDENSE_COUNT": env_nonnegative_int("VLLM_TPU_PDENSE_COUNT", 0),
     # P-DENSE trace-time records (pdense_engagement): off by default, because recording while vLLM traces with a
@@ -1384,12 +1384,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_QWEN4_HC_DECODE_UP_T": env_bool("TPU_QWEN4_HC_DECODE_UP_T"),
     # DEC-HC engagement (debug, log-only; in _TPU_COMPILE_ENV_IGNORED): every N
     # target forwards, log how many HC modules run the fused decode mix and how
-    # many forwards had a fused-decode row count (models/qwen4_exp/
+    # many forwards had a fused-decode row count (models/vllm/qwen4_exp/
     # hc_engagement.py). 0 (default) = off.
     "VLLM_TPU_HC_DECODE_COUNT": env_nonnegative_int("VLLM_TPU_HC_DECODE_COUNT", 0),
     # q38 L2 STACK-MARK (debug, log-only): every N target forwards each rank logs per-bucket route counts
     # (O1s request shard, fused decode HC, GDN window-tile flag) from the code's own predicates
-    # (models/qwen4_exp/stack_route.py). Host only; compile-ignored. 0 (default) = off.
+    # (models/vllm/qwen4_exp/stack_route.py). Host only; compile-ignored. 0 (default) = off.
     "VLLM_TPU_Q38_STACK_ROUTE_COUNT": env_nonnegative_int("VLLM_TPU_Q38_STACK_ROUTE_COUNT", 0),
     # qwen4_exp prefill: let the fused HC mix (hc_full) and the gated_residual
     # combine take any whole number (>= 2) of hc_prefill_full_tile tiles, not
@@ -1443,7 +1443,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "QWEN4_EXP_PREFILL_SP": env_bool("QWEN4_EXP_PREFILL_SP"),
     # A TP>1 Qwen4Exp decode behind TP1 pipeline stages lands each load in a
     # staging carrier of the producer's page geometry, then repacks it
-    # (models/qwen4_exp/pd_staging.py). Bytes of that carrier per rank;
+    # (models/vllm/qwen4_exp/pd_staging.py). Bytes of that carrier per rank;
     # a load that does not fit recomputes on the decode.
     "QWEN4_EXP_PD_STAGING_BYTES": env_int("QWEN4_EXP_PD_STAGING_BYTES", 8 << 30),
     # Engine steps a staged decode holds a load's staging pages after its
@@ -1486,7 +1486,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # producer -> staged TP>1 Qwen4Exp decode: the producer routes each decode
     # rank only its slice (main-KV DCP runs, its GDN heads; compressed keys,
     # ring and PLE to all) into a dense compact staging space per rank, and
-    # the decode stages in 256-row pages (models/qwen4_exp/pd_route.py).
+    # the decode stages in 256-row pages (models/vllm/qwen4_exp/pd_route.py).
     # Empty (the default) broadcasts every page to every rank. Changes the
     # decode's staging carrier and repack program, so it joins the compile key.
     "QWEN4_EXP_PD_ROUTED_DST": env_str("QWEN4_EXP_PD_ROUTED_DST", ""),
@@ -1522,7 +1522,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Both legs (q38 XFER S4): a staged decode's compressed-key pairs cross
     # once per decode host instead of once per rank. Page b of a tag's pair
     # space goes to rank b % TP; the ranks all-gather them in the L1-named
-    # step (models/qwen4_exp/pd_shared_compressed.py; needs
+    # step (models/vllm/qwen4_exp/pd_shared_compressed.py; needs
     # QWEN4_EXP_PD_SYNC_REPACK=1). Ported from the Qwen3.5 head-unique
     # transfer (3eeddf339).
     "QWEN4_EXP_PD_SHARED_COMPRESSED": env_bool("QWEN4_EXP_PD_SHARED_COMPRESSED"),
@@ -1548,7 +1548,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # many block IDs per physical pool page. Every stage shares the block-ID
     # space but writes only its own groups' pages (2-4 of a block's 24), so
     # each stage maps a block ID to a page of its pool only while one of its
-    # own groups holds it (models/qwen4_exp/stage_pages.py). 1 is off.
+    # own groups holds it (models/vllm/qwen4_exp/stage_pages.py). 1 is off.
     "QWEN4_EXP_PP_LOGICAL_BLOCKS_FACTOR": env_int(
         "QWEN4_EXP_PP_LOGICAL_BLOCKS_FACTOR", 1
     ),

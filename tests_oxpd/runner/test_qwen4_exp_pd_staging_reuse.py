@@ -22,8 +22,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from vllm_torchtpu.models.qwen4_exp import pd_connector as pc
-from vllm_torchtpu.models.qwen4_exp.pd_staging import RepackPlan, StagedConsumer
+from vllm_torchtpu.models.vllm.qwen4_exp import pd_connector as pc
+from vllm_torchtpu.models.vllm.qwen4_exp.pd_staging import RepackPlan, StagedConsumer
 
 ROWS = 4  # rows per staging page / pool block in this model
 PAGES = 16

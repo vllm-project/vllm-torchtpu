@@ -220,7 +220,7 @@ def test_draft_call_matches_todays_path(rpa_stand_in, monkeypatch, D, main_slot)
     _route_any_dcp(monkeypatch)
     R = max(D, 2)
     if D > 1:
-        from vllm_torchtpu.models.qwen4_exp import pool_layout
+        from vllm_torchtpu.models.vllm.qwen4_exp import pool_layout
 
         monkeypatch.setenv(pool_layout.MAIN_KV_DCP_ENV, str(D))
     c = _case(7 + D, R, D, main_slot)

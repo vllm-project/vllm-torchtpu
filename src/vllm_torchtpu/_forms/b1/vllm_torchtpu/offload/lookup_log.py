@@ -145,10 +145,13 @@ def _group_kinds(kv_cache_config, block_pool, managers):
     reads presence per hash block)."""
     from vllm.v1.kv_cache_interface import MambaSpec
 
+    from vllm_torchtpu.core.producer_draft_cache import draft_group_ids
+
+    draft = set(draft_group_ids(kv_cache_config))  # q38 DKV-E: target presence only
     attn, state = [], []
     for gid, group in enumerate(kv_cache_config.kv_cache_groups):
         spec = group.kv_cache_spec
-        if not spec.prefix_cacheable:
+        if not spec.prefix_cacheable or gid in draft:
             continue
         if managers[gid].block_size != block_pool.hash_block_size:
             return None
@@ -183,7 +186,10 @@ def log_lookup(sched, request, local_tokens: int, tier_tokens: int | None) -> No
         return
     cap = max(request.num_tokens - 1, 0) // block
     attn_keys, state_keys = [], []
-    for g, gs in zip(configs, req_status.group_states):
+    draft = sched.__dict__.get("_q38_draft_tier_cfg", ())  # q38 DKV-E: target presence only
+    for index, (g, gs) in enumerate(zip(configs, req_status.group_states)):
+        if index in draft:
+            continue
         keys = list(gs.offload_keys[:cap])
         (state_keys if isinstance(g.kv_cache_spec, MambaSpec) else attn_keys).append(keys)
     manager = sched._raiden_manager
@@ -203,6 +209,9 @@ def log_lookup(sched, request, local_tokens: int, tier_tokens: int | None) -> No
             "local_tokens": local_tokens, "tier_tokens": tier_tokens,
             "junction_tokens": getattr(request, "shared_prefix_boundary", 0)}
     line.update(summarize(hbm[0], hbm[1], present(attn_keys), present(state_keys), local_tokens // block, cap))
+    if draft:  # q38 DKV-E: the draft's HBM run Dl and its tier window (start, Dx) of this lookup
+        line["draft_local"] = getattr(request, "_q38_draft_local", None)
+        line["draft_tier"] = getattr(request, "_q38_draft_tier", None)
     if isinstance(manager, TieredOffloadingManager):
         keys_of = {g.group_idx: list(gs.offload_keys[:cap]) for g, gs in zip(configs, req_status.group_states)}
         line["tier_class"] = class_presence(manager, keys_of, local_tokens // block)

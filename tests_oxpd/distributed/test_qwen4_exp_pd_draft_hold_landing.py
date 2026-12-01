@@ -69,9 +69,9 @@ def held_groups(cfg, monkeypatch):
     producer computes them (both flags on)."""
     from vllm.v1.core.kv_cache_utils import get_kv_cache_groups
 
-    from vllm_torchtpu.models.qwen4_exp import pd_staging
-    from vllm_torchtpu.models.qwen4_exp.config import ensure_kv_group_size_rule
-    from vllm_torchtpu.models.qwen4_exp.pool_layout import pooled_cache_specs
+    from vllm_torchtpu.models.vllm.qwen4_exp import pd_staging
+    from vllm_torchtpu.models.vllm.qwen4_exp.config import ensure_kv_group_size_rule
+    from vllm_torchtpu.models.vllm.qwen4_exp.pool_layout import pooled_cache_specs
 
     ensure_kv_group_size_rule()  # the producer's grouping (the platform installs it)
     layout_cfg, tp, dcp, pack, cacheable = pd_staging.producer_geometry(cfg)
@@ -90,7 +90,7 @@ class Producer:
     def __init__(self, staging, held, routed, hold):
         from types import SimpleNamespace as NS
 
-        from vllm_torchtpu.models.qwen4_exp.pd_connector import (
+        from vllm_torchtpu.models.vllm.qwen4_exp.pd_connector import (
             Qwen4ExpRaidenWorker,
             QwenPagePlan,
         )
@@ -168,7 +168,7 @@ class HeldServed(x2.Served):
             # The producer publishes its draft skip (floor(Hp / page) pages) next
             # to its hit (pd_connector._publish_draft_skip); the decode's
             # connector counts it and lands with max(hit, skip).
-            from vllm_torchtpu.models.qwen4_exp.pd_staging import (
+            from vllm_torchtpu.models.vllm.qwen4_exp.pd_staging import (
                 PRODUCER_DRAFT_SKIP_PARAM,
                 PRODUCER_HIT_PARAM,
             )
@@ -187,7 +187,7 @@ class HeldServed(x2.Served):
     def land(self, content, req, meta, table_hp=None):
         """``table_hp``: the hit the producer's tables were built from (the
         published one unless a test makes them disagree)."""
-        from vllm_torchtpu.models.qwen4_exp import pd_staging
+        from vllm_torchtpu.models.vllm.qwen4_exp import pd_staging
 
         d, n = self.d, meta.num_tokens
         skip = int(meta.skip_tokens or 0)
@@ -408,7 +408,7 @@ def test_a_draft_skip_above_the_published_hit_never_lands_the_filled_rows(monkey
     decode zero-fills the draft rows up to the skip (pd_staging.
     published_hit_tokens) instead of landing the live page's rows the send
     filled those positions with."""
-    from vllm_torchtpu.models.qwen4_exp.pd_staging import PRODUCER_DRAFT_SKIP_PARAM
+    from vllm_torchtpu.models.vllm.qwen4_exp.pd_staging import PRODUCER_DRAFT_SKIP_PARAM
 
     old_blocks = dpc.NUM_BLOCKS
     dpc.NUM_BLOCKS = 6000

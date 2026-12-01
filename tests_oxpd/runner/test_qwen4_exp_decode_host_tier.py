@@ -21,7 +21,7 @@ from tests.runner.test_qwen4_exp_host_tier import (
 )
 from vllm_torchtpu import envs
 from vllm_torchtpu.compilation import tpu_compiler
-from vllm_torchtpu.models.qwen4_exp import config as qconfig
+from vllm_torchtpu.models.vllm.qwen4_exp import config as qconfig
 
 
 @pytest.fixture(autouse=True)

@@ -177,7 +177,7 @@ class Served:
     """One decode (broadcast or routed staging) on DECPC's served plan."""
 
     def __init__(self, routed: bool):
-        from vllm_torchtpu.models.qwen4_exp import pd_route
+        from vllm_torchtpu.models.vllm.qwen4_exp import pd_route
 
         with pytest.MonkeyPatch.context() as mp:
             if routed:
@@ -193,7 +193,7 @@ class Served:
             self.geo = r0.route
         else:
             # The served numbers, for the GDN head map of the broadcast repack.
-            from vllm_torchtpu.models.qwen4_exp.pd_staging import gdn_geometry
+            from vllm_torchtpu.models.vllm.qwen4_exp.pd_staging import gdn_geometry
 
             s = gdn_geometry(self.d.cfg, 1, r0.src_layout.token_bytes)
             t = gdn_geometry(self.d.cfg, TP, self.d.layout.token_bytes)
@@ -212,7 +212,7 @@ class Served:
                         g.ssm_rows_src + (j - g.ssm_rows_dst))
 
     def land(self, content, req, meta):
-        from vllm_torchtpu.models.qwen4_exp import pd_route, pd_staging
+        from vllm_torchtpu.models.vllm.qwen4_exp import pd_route, pd_staging
 
         d, n = self.d, meta.num_tokens
         skip = int(meta.skip_tokens or 0)

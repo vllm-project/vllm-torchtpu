@@ -21,7 +21,7 @@ import sys
 import numpy as np
 import pytest
 
-_ROOT = pathlib.Path(__file__).parents[2] / "src/vllm_torchtpu/models/qwen4_exp"
+_ROOT = pathlib.Path(__file__).parents[2] / "src/vllm_torchtpu/models/vllm/qwen4_exp"
 
 
 def _load(name):

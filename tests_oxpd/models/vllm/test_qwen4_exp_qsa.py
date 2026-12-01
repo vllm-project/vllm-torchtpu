@@ -9,7 +9,7 @@ import torch
 from qwen4_exp_test_utils import q4exp_text_config as attention_config
 
 from vllm_torchtpu.kernels.qwen4_exp.qsa import index_rope, main_rope
-from vllm_torchtpu.models.qwen4_exp.qsa import Qwen4ExpQSA, make_rope_cache
+from vllm_torchtpu.models.vllm.qwen4_exp.qsa import Qwen4ExpQSA, make_rope_cache
 
 
 @pytest.fixture(autouse=True)
@@ -94,7 +94,7 @@ def test_alternative_config_drives_checkpoint_cache_and_custom_op(
 ):
     from torch._subclasses.fake_tensor import FakeTensorMode
 
-    from vllm_torchtpu.models.qwen4_exp.qsa import QSAMetadata
+    from vllm_torchtpu.models.vllm.qwen4_exp.qsa import QSAMetadata
 
     monkeypatch.setattr(
         "vllm.model_executor.parameter.get_tensor_model_parallel_rank", lambda: 0
@@ -264,7 +264,7 @@ def test_model_cache_binding_reaches_real_custom_op_schema(dtype, monkeypatch):
     # order of persistent owners. Fake dispatch checks the real op schema.
     from torch._subclasses.fake_tensor import FakeTensorMode
 
-    from vllm_torchtpu.models.qwen4_exp.qsa import QSAMetadata
+    from vllm_torchtpu.models.vllm.qwen4_exp.qsa import QSAMetadata
 
     monkeypatch.setattr(
         "vllm.model_executor.parameter.get_tensor_model_parallel_rank", lambda: 0

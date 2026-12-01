@@ -55,7 +55,7 @@ from .qwen38_segment_call import (
     ring_depths,
     segment_tiles,
 )
-from vllm_torchtpu.models.qwen4_exp.pool_layout import main_kv_dcp
+from vllm_torchtpu.models.vllm.qwen4_exp.pool_layout import main_kv_dcp
 
 from .qwen38_wholestep_cache import QSALayerCache, wholestep_qsa_writes
 from .qwen38_wholestep_inputs import qsa_step_inputs

@@ -220,7 +220,7 @@ def main():
         put = lambda x: jax.device_put(jnp.asarray(x), rep)  # noqa: E731
         args = [hidden, *ws, pool, *map(put, meta), *map(put, tabs), put(positions), put(qsl),
                 put(ctx), put(trig), *map(put, norms)]
-        from vllm_torchtpu.models.qwen4_exp.pool_layout import main_kv_dcp
+        from vllm_torchtpu.models.vllm.qwen4_exp.pool_layout import main_kv_dcp
 
         if main_kv_dcp() > 1:  # the QSA layers' dcp_rank buffer: tp rank % 2, one per rank
             args.append(jax.device_put(jnp.arange(R, dtype=jnp.int32) % main_kv_dcp(), tp))

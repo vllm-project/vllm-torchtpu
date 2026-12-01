@@ -42,7 +42,7 @@ def _holder(shard, repl, tgt):
 
 
 def _bind(holder):
-    from vllm_torchtpu.models.qwen4_exp import mtp
+    from vllm_torchtpu.models.vllm.qwen4_exp import mtp
 
     return mtp.Qwen4ExpMTP.bind_replicated_embedding(NS(model=holder))
 
@@ -98,7 +98,7 @@ def test_e2_a_perturbed_rank_stops_every_rank(monkeypatch, votes):
 
 
 def test_e3_the_agreement_names_l4_agree_gather():
-    from vllm_torchtpu.models.qwen4_exp import mtp
+    from vllm_torchtpu.models.vllm.qwen4_exp import mtp
 
     assert not hasattr(draft_asm, "_gather")
     src = open(mtp.__file__).read()

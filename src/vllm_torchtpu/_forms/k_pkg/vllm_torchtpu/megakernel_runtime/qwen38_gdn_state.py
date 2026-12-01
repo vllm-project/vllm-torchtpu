@@ -24,15 +24,15 @@ Pool side (qwen4_exp, unified block pool)
   ``--kv-cache-dtype fp8`` that is ``(N * 4, 128, 1, 4, 256)`` float8_e4m3fn,
   1024 bytes per token row; a bf16 KV cache gives ``(N * 4, 128, 1, 2, 256)``
   bf16, also 1024 bytes. ``split = 512 / 128 = 4`` (manager block 512 tokens,
-  QSA kernel block 128: ``models/qwen4_exp/pool_layout.py:142``,
-  ``models/qwen4_exp/qsa.py:71``).
+  QSA kernel block 128: ``models/vllm/qwen4_exp/pool_layout.py:142``,
+  ``models/vllm/qwen4_exp/qsa.py:71``).
 * Per manager block, the GDN state occupies token rows
   ``[0, ssm_tokens)`` = ssm f32 ``[n_v, d_k, d_v] = [6, 128, 128]``
   (384 rows) and ``[ssm_tokens, ssm_tokens + conv_tokens)`` = conv f32
   ``[kernel_size - 1, conv_dim] = [3, 1280]``. ``conv_tokens`` is rounded up
   to a power of two, so it is **16 rows (384..399), not 15**; the 16th row is
   zero padding (``gdn_pool_layout.py:127-152``; conv dtype f32:
-  ``models/qwen4_exp/pool_layout.py:27``, ``model.py:220``; regions:
+  ``models/vllm/qwen4_exp/pool_layout.py:27``, ``model.py:220``; regions:
   ``layers/core/gdn_attention.py:789-842``).
 * Bytes are read through Mosaic typed views (``kernels/typed_ldst.py:33-50``):
   ``ref.bitcast`` packs ``4 / itemsize`` consecutive second-minor (``pack``)

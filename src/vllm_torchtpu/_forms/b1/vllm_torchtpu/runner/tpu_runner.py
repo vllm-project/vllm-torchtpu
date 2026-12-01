@@ -84,6 +84,7 @@ from vllm.v1.worker.kv_connector_model_runner_mixin import KVConnectorOutput
 from vllm_torchtpu import envs, stall_watchdog, utils
 from vllm_torchtpu.block_major_pool import BlockMajorPoolLayout
 from vllm_torchtpu.compilation import shape_variants
+from vllm_torchtpu.compilation.helper_cache import helper_compile
 from vllm_torchtpu.distributed import utils as dist_utils
 from vllm_torchtpu.distributed.kv_transfer.tpu_connector_stats import (
     TpuKVConnectorStats,
@@ -153,6 +154,12 @@ from vllm_torchtpu.runner.speculative_decoding_manager import (
 )
 from vllm_torchtpu.runner.stage_timing import RunnerStageTiming
 from vllm_torchtpu.runner import host_phases
+# q38 L4 D98 / X-H14-D98R (q38 IDLEHG-1 port from the hix form): the fast compiled call's
+# per-rank engagement tick (None, and the module not imported, unless
+# VLLM_TPU_FAST_COMPILED_CALL is on).
+_d98_fastcall = None
+if envs.VLLM_TPU_FAST_COMPILED_CALL:
+    from vllm_torchtpu.compilation import fast_compiled_call as _d98_fastcall
 from vllm_torchtpu.runner import gc_worker  # q38 SV-KVGC WORKER-GC (VLLM_TPU_GC_WORKER, default off)
 from vllm_torchtpu.runner import hostdiet  # q38 SV-HOSTDIET (VLLM_TPU_HD_*, default off)
 from vllm_torchtpu.runner import pam_incr
@@ -572,7 +579,7 @@ def mtp_prefill_warmup_block_ids(
     return ids, most
 
 
-@torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+@helper_compile("substitute_placeholder_token")
 def _substitute_placeholder_token(
     input_ids: torch.Tensor,
     token_in_tpu_cur_input_indices: torch.Tensor,
@@ -1439,6 +1446,11 @@ class TPUModelRunner(GPUModelRunner):
         self._init_phased_profiling()
         self._stage_timing = RunnerStageTiming(profiler_rank)
         host_phases.set_rank(profiler_rank)
+        if _d98_fastcall is not None:
+            # q38 L4 D98R: an instance attribute, so execute_model names no new
+            # module global (EAGER-FIX lesson: test fakes re-execute that code).
+            _d98_fastcall.set_rank(profiler_rank)
+            self._d98_step_tick = _d98_fastcall.step_tick
         hostdiet.set_rank(profiler_rank)
         stall_watchdog.start(profiler_rank)
 
@@ -4507,6 +4519,9 @@ class TPUModelRunner(GPUModelRunner):
                 "after execute_model() returns None."
             )
         host_phases.begin_step()
+        _d98_tick = self.__dict__.get("_d98_step_tick")
+        if _d98_tick is not None:
+            _d98_tick()  # q38 L4 D98R engagement line every VLLM_TPU_FAST_CALL_LOG_EVERY steps
         if hostdiet.ANY:
             hostdiet.step()  # q38 SV-HOSTDIET: the step count every rank shares
         if _host_knobs.ENABLED:
@@ -4889,17 +4904,17 @@ class TPUModelRunner(GPUModelRunner):
                     host_phases.mark("fd_model")
             host_phases.mark("forward_dispatch")
             if envs.VLLM_TPU_QSA_SEL_DUMP:
-                from vllm_torchtpu.models.qwen4_exp import selection_dump
+                from vllm_torchtpu.models.vllm.qwen4_exp import selection_dump
 
                 selection_dump.after_forward(self, num_reqs, chunk_index)
             if envs.VLLM_TPU_LAYER_DIGEST:
-                from vllm_torchtpu.models.qwen4_exp import layer_digest
+                from vllm_torchtpu.models.vllm.qwen4_exp import layer_digest
 
                 layer_digest.after_forward(
                     self.model, int(self.query_start_loc_np[num_reqs]), chunk_index
                 )
             if envs.VLLM_TPU_QSA_DCP_MERGE_CHECK:
-                from vllm_torchtpu.models.qwen4_exp import dcp_merge_check
+                from vllm_torchtpu.models.vllm.qwen4_exp import dcp_merge_check
 
                 dcp_merge_check.after_forward(self)
             if envs.VLLM_TPU_QSA_PREFILL_UNION_COUNT and envs.VLLM_TPU_QSA_PREFILL_UNION_WALK:
@@ -6646,11 +6661,11 @@ class TPUModelRunner(GPUModelRunner):
             self._shard_head_owner = self._resolve_shard_head_owner()
 
         if envs.VLLM_TPU_QSA_SEL_DUMP:
-            from vllm_torchtpu.models.qwen4_exp import selection_dump
+            from vllm_torchtpu.models.vllm.qwen4_exp import selection_dump
 
             selection_dump.bind(self.model)
         if envs.VLLM_TPU_LAYER_DIGEST:
-            from vllm_torchtpu.models.qwen4_exp import layer_digest
+            from vllm_torchtpu.models.vllm.qwen4_exp import layer_digest
 
             layer_digest.bind(self.model)
 
@@ -9631,7 +9646,7 @@ class TPUModelRunner(GPUModelRunner):
         )
         return num_blocks
 
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    @helper_compile("compute_selected_logits")
     def compute_selected_logits(
         self, hidden_states: torch.Tensor, indices_do_sample: torch.Tensor
     ) -> torch.Tensor:
@@ -9640,7 +9655,7 @@ class TPUModelRunner(GPUModelRunner):
         selected = torch.index_select(hidden_states, 0, indices_do_sample)
         return self.model.compute_logits(selected)
 
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    @helper_compile("compute_logits_from_hidden_states")
     def compute_logits_from_hidden_states(
         self, hidden_states: torch.Tensor
     ) -> torch.Tensor:
@@ -9723,7 +9738,7 @@ class TPUModelRunner(GPUModelRunner):
             self._shard_head_owner, selected, self._shard_topk
         )
 
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    @helper_compile("compute_selected_top_tokens")
     def compute_selected_top_tokens(
         self, hidden_states: torch.Tensor, indices_do_sample: torch.Tensor
     ) -> torch.Tensor:
@@ -9731,14 +9746,14 @@ class TPUModelRunner(GPUModelRunner):
         selected = torch.index_select(hidden_states, 0, indices_do_sample)
         return greedy_top_tokens.top_tokens(self._greedy_head_owner, selected)
 
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    @helper_compile("compute_top_tokens_from_hidden_states")
     def compute_top_tokens_from_hidden_states(
         self, hidden_states: torch.Tensor
     ) -> torch.Tensor:
         assert self._greedy_head_owner is not None
         return greedy_top_tokens.top_tokens(self._greedy_head_owner, hidden_states)
 
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    @helper_compile("spec_bonus_and_target_logits")
     def spec_bonus_and_target_logits(
         self,
         logits: torch.Tensor,
@@ -9758,7 +9773,7 @@ class TPUModelRunner(GPUModelRunner):
         target_logits = torch.index_select(logits, 0, target_logits_indices)
         return bonus_token_ids, target_logits
 
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    @helper_compile("spec_bonus_and_target_tokens")
     def spec_bonus_and_target_tokens(
         self,
         tokens: torch.Tensor,
@@ -9771,7 +9786,7 @@ class TPUModelRunner(GPUModelRunner):
         target_argmax = torch.index_select(tokens, 0, target_logits_indices)
         return bonus_token_ids.view(-1), target_argmax.view(-1)
 
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    @helper_compile("spec_gather_bonus_and_target_logits")
     def spec_gather_bonus_and_target_logits(
         self,
         logits: torch.Tensor,
@@ -9797,7 +9812,7 @@ class TPUModelRunner(GPUModelRunner):
 
     # TODO: Under SPMD mode, sample_from_logits has correctness issue.
     #       Re-enable the torch.compile once the issue is fixed in torchxla.
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    @helper_compile("sample_from_logits")
     def sample_from_logits(
         self,
         logits: torch.Tensor,
@@ -9818,7 +9833,7 @@ class TPUModelRunner(GPUModelRunner):
             logits, temperatures, u, top_k, top_p, topk_candidates
         )
 
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    @helper_compile("spec_logprob_row_tokens")
     def spec_logprob_row_tokens(
         self,
         next_tokens: torch.Tensor,
@@ -9830,7 +9845,7 @@ class TPUModelRunner(GPUModelRunner):
             next_tokens, bonus_logits_indices, draft_lengths, final_logits_indices
         )
 
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    @helper_compile("gather_logprobs")
     def gather_logprobs(
         self, logits: torch.Tensor, sampled_tokens: torch.Tensor
     ) -> LogprobsTensors:

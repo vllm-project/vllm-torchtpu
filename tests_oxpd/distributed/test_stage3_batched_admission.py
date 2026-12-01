@@ -46,8 +46,8 @@ except ImportError:
     sys.modules.setdefault("vllm_torchtpu.models.vllm", _pkg)
 
 from vllm_torchtpu.distributed.kv_transfer import stage3_admission as adm  # noqa: E402
-from vllm_torchtpu.models.qwen4_exp import pd_staging  # noqa: E402
-from vllm_torchtpu.models.qwen4_exp.pd import TransferExtent, TransferGroup  # noqa: E402
+from vllm_torchtpu.models.vllm.qwen4_exp import pd_staging  # noqa: E402
+from vllm_torchtpu.models.vllm.qwen4_exp.pd import TransferExtent, TransferGroup  # noqa: E402
 
 WORLD = 4
 BUDGET = 150.0  # 0.5 x the stubbed p2p wait-pull timeout

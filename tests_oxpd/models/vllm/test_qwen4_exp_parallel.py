@@ -8,9 +8,9 @@ import pytest
 import torch
 from torch import nn
 
-from tests.models.qwen4_exp_test_utils import q4exp_text_config
-from vllm_torchtpu.models.qwen4_exp.config import validate_config
-from vllm_torchtpu.models.qwen4_exp.parallel import PLEParallel
+from tests.models.vllm.qwen4_exp_test_utils import q4exp_text_config
+from vllm_torchtpu.models.vllm.qwen4_exp.config import validate_config
+from vllm_torchtpu.models.vllm.qwen4_exp.parallel import PLEParallel
 
 
 def config(tp=1, dp=8):
@@ -153,7 +153,7 @@ def test_shared_host_requires_explicit_offload():
     "shared,across", [(False, False), (False, True), (True, False)]
 )
 def test_host_configuration_keeps_ownership_modes_explicit(monkeypatch, shared, across):
-    from vllm_torchtpu.models.qwen4_exp import config as admission
+    from vllm_torchtpu.models.vllm.qwen4_exp import config as admission
 
     monkeypatch.setattr(admission, "host_available_memory", lambda: 2 * 1024**4)
     cfg = config()
@@ -186,7 +186,7 @@ def test_shared_host_rejects_ambiguous_or_nonlocal_participants(invalid):
 
 
 def test_private_host_replicas_are_checked_against_host_capacity(monkeypatch):
-    from vllm_torchtpu.models.qwen4_exp import config as admission
+    from vllm_torchtpu.models.vllm.qwen4_exp import config as admission
 
     monkeypatch.setattr(admission, "host_available_memory", lambda: 850 * 1024**3)
     cfg = config()
@@ -197,7 +197,7 @@ def test_private_host_replicas_are_checked_against_host_capacity(monkeypatch):
 
 @pytest.mark.parametrize("across", [False, True])
 def test_private_host_offload_rejects_unvalidated_multihost(monkeypatch, across):
-    from vllm_torchtpu.models.qwen4_exp import config as admission
+    from vllm_torchtpu.models.vllm.qwen4_exp import config as admission
 
     monkeypatch.setattr(admission, "host_available_memory", lambda: 2 * 1024**4)
     cfg = config()
@@ -287,7 +287,7 @@ def test_ple_owner_ranges_cover_each_table_once(tp, across):
 def test_model_uses_true_tp_ep_and_embedding_geometry(
     monkeypatch, tp, dp, rank, across, enable_ep
 ):
-    from vllm_torchtpu.models.qwen4_exp import model
+    from vllm_torchtpu.models.vllm.qwen4_exp import model
 
     cfg = config(tp, dp)
     cfg.additional_config = {
@@ -354,7 +354,7 @@ def test_gdn_quantization_follows_checkpoint_exclusions(
     from vllm_torchtpu.layers.adapter.quantization.unquantized import (
         VllmUnquantizedLinearMethod,
     )
-    from vllm_torchtpu.models.qwen4_exp.model import Qwen4ExpForCausalLM
+    from vllm_torchtpu.models.vllm.qwen4_exp.model import Qwen4ExpForCausalLM
 
     # Preserve the upstream function modified by the existing TPU FP8 method.
     monkeypatch.setattr(
@@ -534,7 +534,7 @@ def upstream_moe(monkeypatch):
     from vllm.model_executor.models.qwen3_next import Qwen3NextSparseMoeBlock
 
     from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8Config
-    from vllm_torchtpu.models.qwen4_exp.model import Qwen4ExpForCausalLM
+    from vllm_torchtpu.models.vllm.qwen4_exp.model import Qwen4ExpForCausalLM
 
     def build(
         tp,
@@ -800,7 +800,7 @@ def test_model_streams_expert_and_shared_weights_through_upstream_loaders(
     upstream_moe, prefix, enable_ep, shared_fp8, missing_projection, pd_identity
 ):
     """Checkpoint name mapping must preserve expert IDs and shared gate/up halves."""
-    from vllm_torchtpu.models.qwen4_exp.model import Qwen4ExpForCausalLM
+    from vllm_torchtpu.models.vllm.qwen4_exp.model import Qwen4ExpForCausalLM
 
     tp = 1 if shared_fp8 else 2
     block = upstream_moe(tp, enable_ep, 7, shared_fp8=shared_fp8)
@@ -928,7 +928,7 @@ def test_model_streams_expert_and_shared_weights_through_upstream_loaders(
 
 def test_decoder_zeroes_unwritten_padding_before_standard_moe():
     """NaN GDN padding must not reach the generic router or EP dispatch."""
-    from vllm_torchtpu.models.qwen4_exp.model import Qwen4ExpDecoderLayer
+    from vllm_torchtpu.models.vllm.qwen4_exp.model import Qwen4ExpDecoderLayer
 
     class Residual(nn.Module):
         def mix(self, hidden):

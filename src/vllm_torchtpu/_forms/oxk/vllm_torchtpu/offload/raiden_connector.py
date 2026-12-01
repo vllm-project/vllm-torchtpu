@@ -611,7 +611,7 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
                 storage = tensor.untyped_storage()
                 pool_storages.setdefault(storage.data_ptr(), (storage, tensor.device))
 
-        from vllm_torchtpu.models.qwen4_exp.offload import is_qwen4_exp, pool_regions
+        from vllm_torchtpu.models.vllm.qwen4_exp.offload import is_qwen4_exp, pool_regions
 
         if is_qwen4_exp(getattr(self, "_vllm_config", None)):
             # A worker's unified pool is several raw regions under the gcd

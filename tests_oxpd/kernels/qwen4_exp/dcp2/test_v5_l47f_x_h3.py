@@ -94,7 +94,7 @@ def test_l47f_sink_is_what_draft_attn_consumes(rpa_stand_in, monkeypatch, D):
     H3._route_any_dcp(monkeypatch)
     R = max(D, 2)
     if D > 1:
-        from vllm_torchtpu.models.qwen4_exp import pool_layout
+        from vllm_torchtpu.models.vllm.qwen4_exp import pool_layout
 
         monkeypatch.setenv(pool_layout.MAIN_KV_DCP_ENV, str(D))
     c = H3._case(31 + D, R, D, 1)

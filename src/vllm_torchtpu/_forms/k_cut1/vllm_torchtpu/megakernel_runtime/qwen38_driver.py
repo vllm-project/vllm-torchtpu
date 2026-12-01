@@ -814,7 +814,7 @@ class Qwen38SegmentDriver:
         return _StackedContexts(fast)
 
     def bind_and_warmup(self, runner: Any) -> None:
-        from vllm_torchtpu.models.qwen4_exp.model import Qwen4ExpSegmentModel
+        from vllm_torchtpu.models.vllm.qwen4_exp.model import Qwen4ExpSegmentModel
 
         if getattr(runner.model.model, "host_ple_index", None) is not None:
             # forward_segments needs the PLE table on HBM; with PLE CPU offload
@@ -918,7 +918,7 @@ class Qwen38SegmentDriver:
             mk_nogdn = self._mk_run(len(ids0), True, no_gdn, h_in, None, self._snap(ids0, NS))
             ok("mk_nogdn", mk_nogdn)
             # Stock layer 0, staged like Qwen4ExpDecoderLayer.forward.
-            from vllm_torchtpu.models.qwen4_exp import sequence_parallel as sp
+            from vllm_torchtpu.models.vllm.qwen4_exp import sequence_parallel as sp
 
             block, residual = layer.attn_hyper_connection.mix(h_in)
             la = layer.linear_attn
@@ -1125,8 +1125,8 @@ class Qwen38SegmentDriver:
     def _segxcheck(self, runner: Any, input_ids: Any, positions: Any, kw: dict, rows: int) -> Any:
         """Serve the step with eager stock layers; on the named segments also run
         the kernel on the same input (private GDN state) and log the diff."""
-        from vllm_torchtpu.models.qwen4_exp import sequence_parallel as sp
-        from vllm_torchtpu.models.qwen4_exp.qsa import QSAMetadata
+        from vllm_torchtpu.models.vllm.qwen4_exp import sequence_parallel as sp
+        from vllm_torchtpu.models.vllm.qwen4_exp.qsa import QSAMetadata
 
         segs, bb = self.segments, runner.model.model
         layers, hc = bb.layers, bb.hc_count
@@ -1219,7 +1219,7 @@ class Qwen38SegmentDriver:
 
     def _attach_whole(self, runner: Any) -> None:
         """The whole-step program (its own compiled class); on failure it stays off."""
-        from vllm_torchtpu.models.qwen4_exp.model import Qwen4ExpWholeStepModel
+        from vllm_torchtpu.models.vllm.qwen4_exp.model import Qwen4ExpWholeStepModel
 
         from .qwen38_wholestep import Qwen38WholeStep
 
@@ -1311,7 +1311,7 @@ class Qwen38SegmentDriver:
         Must run before the draft's first trace; the draft keeps its stock
         layer for rows counts outside the buckets and whenever this fails.
         """
-        from vllm_torchtpu.models.qwen4_exp.mtp import Qwen4ExpMTP
+        from vllm_torchtpu.models.vllm.qwen4_exp.mtp import Qwen4ExpMTP
 
         if not (envs.VLLM_TPU_MTP_DRAFT_ROWS and envs.VLLM_TPU_FUSED_DRAFT_LOOP):
             # Without draft rows, step 0's all-token draft call could carry a

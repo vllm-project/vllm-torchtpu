@@ -51,8 +51,8 @@ Files base/src/vllm_torchtpu/envs.py and head/src/vllm_torchtpu/envs.py differ
 Files base/src/vllm_torchtpu/kernels/qwen4_exp/pooled_qsa.py and head/src/vllm_torchtpu/kernels/qwen4_exp/pooled_qsa.py differ
 Files base/src/vllm_torchtpu/kernels/qwen4_exp/qsa.py and head/src/vllm_torchtpu/kernels/qwen4_exp/qsa.py differ
 Files base/src/vllm_torchtpu/layers/adapter/custom_ops/qsa_op.py and head/src/vllm_torchtpu/layers/adapter/custom_ops/qsa_op.py differ
-Files base/src/vllm_torchtpu/models/qwen4_exp/mtp.py and head/src/vllm_torchtpu/models/qwen4_exp/mtp.py differ
-Files base/src/vllm_torchtpu/models/qwen4_exp/qsa.py and head/src/vllm_torchtpu/models/qwen4_exp/qsa.py differ
+Files base/src/vllm_torchtpu/models/vllm/qwen4_exp/mtp.py and head/src/vllm_torchtpu/models/vllm/qwen4_exp/mtp.py differ
+Files base/src/vllm_torchtpu/models/vllm/qwen4_exp/qsa.py and head/src/vllm_torchtpu/models/vllm/qwen4_exp/qsa.py differ
 L
 )
 [ "$DIFF" = "$WANT" ] && echo "P0 diff set OK (6 entries)" || { echo "P0 diff set MISMATCH"; FAIL="$FAIL P0-diff"; }
@@ -68,7 +68,7 @@ origin() {  # origin <tree> <module> <pythonpath> -> "<INSIDE|FALLBACK> <path>"
 nin=0; nkill=0
 for t in head base; do
   for mod in vllm_torchtpu vllm_torchtpu.envs vllm_torchtpu.kernels.qwen4_exp.pooled_qsa vllm_torchtpu.kernels.qwen4_exp.qsa \
-             vllm_torchtpu.layers.adapter.custom_ops.qsa_op vllm_torchtpu.models.qwen4_exp.qsa vllm_torchtpu.models.qwen4_exp.mtp; do
+             vllm_torchtpu.layers.adapter.custom_ops.qsa_op vllm_torchtpu.models.vllm.qwen4_exp.qsa vllm_torchtpu.models.vllm.qwen4_exp.mtp; do
     r=$(origin "$W/$t" $mod src); echo "ORIGIN $t $mod ${r#* } ${r%% *}"; [ "${r%% *}" = INSIDE ] && nin=$((nin + 1))
     m=$(origin "$W/$t" $mod "$EMPTY"); echo "ORIGIN $t:MUTANT $mod ${m#* } ${m%% *}"; [ "${m%% *}" = FALLBACK ] && nkill=$((nkill + 1))
   done

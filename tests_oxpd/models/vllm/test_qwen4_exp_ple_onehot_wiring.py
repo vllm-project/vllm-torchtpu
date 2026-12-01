@@ -15,7 +15,7 @@ from tests.models.vllm.test_qwen4_exp import (
     _set_tp,
     _text_config,
 )
-from vllm_torchtpu.models.qwen4_exp.ple import PLEInputs
+from vllm_torchtpu.models.vllm.qwen4_exp.ple import PLEInputs
 
 
 class _Group:
@@ -29,8 +29,8 @@ class _Group:
 def _adapter(monkeypatch, env):
     from vllm.utils.torch_utils import set_default_torch_dtype
 
-    from vllm_torchtpu.models.qwen4_exp import ple_storage, pooled_ple
-    from vllm_torchtpu.models.qwen4_exp.parallel import PLEParallel
+    from vllm_torchtpu.models.vllm.qwen4_exp import ple_storage, pooled_ple
+    from vllm_torchtpu.models.vllm.qwen4_exp.parallel import PLEParallel
 
     for name in (
         "VLLM_TPU_PLE_CONV_ONEHOT",

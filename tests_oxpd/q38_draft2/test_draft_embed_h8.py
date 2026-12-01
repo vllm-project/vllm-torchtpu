@@ -78,7 +78,7 @@ def test_partial_sums_to_the_full_lookup_and_matches_patched_forward(monkeypatch
 
 
 def _embed(emb, flag):
-    from vllm_torchtpu.models.qwen4_exp import mtp
+    from vllm_torchtpu.models.vllm.qwen4_exp import mtp
 
     return mtp.Qwen4ExpMultiTokenPredictor.embed(NS(embed_tokens=emb, embed_h8=flag), ids_bf16())
 

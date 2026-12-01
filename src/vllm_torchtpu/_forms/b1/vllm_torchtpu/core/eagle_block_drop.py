@@ -32,7 +32,7 @@ tokens. Enable it with ``VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP=1``. Check real
 from functools import wraps
 from typing import Any, cast
 
-from vllm.logger import init_logger
+from vllm_torchtpu.logger import init_logger
 
 from vllm_torchtpu import envs
 

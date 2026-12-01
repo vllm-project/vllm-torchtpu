@@ -39,9 +39,9 @@ block; else an exemption below):
   metadata uploads on a cache miss, the draft ids on a cache hit when not
   deferred, the deferred draft-id upload); layers/core/attention_metadata.py
   (both block-table uploads); layers/core/pcp_sequence_layout.py (PCP logits
-  indices); models/qwen4_exp/inputs.py (the whole token store, non-window
+  indices); models/vllm/qwen4_exp/inputs.py (the whole token store, non-window
   mode); runner/sampling_copy_full.py (the full-length copy and vLLM's own slice
-  copy it falls back to: batch refreshes); models/qwen4_exp/ple_offload.py
+  copy it falls back to: batch refreshes); models/vllm/qwen4_exp/ple_offload.py
   (the PLE host-table lookups, uploaded from the forward: with
   VLLM_TPU_PLE_HOST_FAST_LOOKUP they come from a 2-deep reused host ring, which
   the stock fence also orders; the served decode role keeps PLE on HBM, so this

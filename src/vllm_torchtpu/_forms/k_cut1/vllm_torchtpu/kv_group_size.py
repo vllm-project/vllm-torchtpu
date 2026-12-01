@@ -36,7 +36,7 @@ def kv_cache_layer_buckets(kv_cache_spec: dict) -> list[list[str]]:
 
     ``q38_kv_bucket`` (a class attribute, None by default): specs whose values differ
     never share a bucket. q38 F2 marks the producer's MTP draft specs with it
-    (models/qwen4_exp/config.non_prefix_cacheable): vLLM's merge accepts a
+    (models/vllm/qwen4_exp/config.non_prefix_cacheable): vLLM's merge accepts a
     subclass with equal fields, so without it the draft joined the target's buckets
     (13 layers against 36 GDN), the GCD rule fell to one layer per group, and a
     pipeline stage's unified pool grew several-fold (F2 smoke attempt 3, j-58a40b86)."""

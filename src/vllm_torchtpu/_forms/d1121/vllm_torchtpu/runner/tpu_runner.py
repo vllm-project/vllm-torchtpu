@@ -152,6 +152,12 @@ from vllm_torchtpu.runner.speculative_decoding_manager import (
 )
 from vllm_torchtpu.runner.stage_timing import RunnerStageTiming
 from vllm_torchtpu.runner import host_phases
+# q38 L4 D98 / X-H14-D98R (q38 IDLEHG-1 port from the hix form): the fast compiled call's
+# per-rank engagement tick (None, and the module not imported, unless
+# VLLM_TPU_FAST_COMPILED_CALL is on).
+_d98_fastcall = None
+if envs.VLLM_TPU_FAST_COMPILED_CALL:
+    from vllm_torchtpu.compilation import fast_compiled_call as _d98_fastcall
 from vllm_torchtpu.runner import l6_seedspec as _l6_seedspec
 from vllm_torchtpu.runner import pp_last_async_output
 from vllm_torchtpu.runner import pp_last_async_drafter as _pparf  # q38 PPARF (VLLM_TPU_PP_LAST_ASYNC_PREFILL_DRAFTER, default off)
@@ -1424,6 +1430,11 @@ class TPUModelRunner(GPUModelRunner):
         self._init_phased_profiling()
         self._stage_timing = RunnerStageTiming(profiler_rank)
         host_phases.set_rank(profiler_rank)
+        if _d98_fastcall is not None:
+            # q38 L4 D98R: an instance attribute, so execute_model names no new
+            # module global (EAGER-FIX lesson: test fakes re-execute that code).
+            _d98_fastcall.set_rank(profiler_rank)
+            self._d98_step_tick = _d98_fastcall.step_tick
         stall_watchdog.start(profiler_rank)
 
     def _init_phased_profiling(self) -> None:
@@ -4301,6 +4312,9 @@ class TPUModelRunner(GPUModelRunner):
                 "after execute_model() returns None."
             )
         host_phases.begin_step()
+        _d98_tick = self.__dict__.get("_d98_step_tick")
+        if _d98_tick is not None:
+            _d98_tick()  # q38 L4 D98R engagement line every VLLM_TPU_FAST_CALL_LOG_EVERY steps
         if host_admit_probe.ENABLED:
             host_admit_probe.runner_step(self, scheduler_output)
         if self._mtp_prefill_only:
@@ -4669,21 +4683,21 @@ class TPUModelRunner(GPUModelRunner):
                 )
             host_phases.mark("forward_dispatch")
             if envs.VLLM_TPU_QSA_SEL_DUMP:
-                from vllm_torchtpu.models.qwen4_exp import selection_dump
+                from vllm_torchtpu.models.vllm.qwen4_exp import selection_dump
 
                 selection_dump.after_forward(self, num_reqs, chunk_index)
             if envs.VLLM_TPU_LAYER_DIGEST:
-                from vllm_torchtpu.models.qwen4_exp import layer_digest
+                from vllm_torchtpu.models.vllm.qwen4_exp import layer_digest
 
                 layer_digest.after_forward(
                     self.model, int(self.query_start_loc_np[num_reqs]), chunk_index
                 )
             if envs.VLLM_TPU_QSA_DCP_MERGE_CHECK:
-                from vllm_torchtpu.models.qwen4_exp import dcp_merge_check
+                from vllm_torchtpu.models.vllm.qwen4_exp import dcp_merge_check
 
                 dcp_merge_check.after_forward(self)
             if envs.VLLM_TPU_QSA_PREFILL_COMPARE_CORE_STATS:
-                from vllm_torchtpu.models.qwen4_exp import compare_core_stats
+                from vllm_torchtpu.models.vllm.qwen4_exp import compare_core_stats
 
                 compare_core_stats.after_forward(self)
             if envs.VLLM_TPU_QSA_PREFILL_UNION_COUNT and envs.VLLM_TPU_QSA_PREFILL_UNION_WALK:
@@ -6430,11 +6444,11 @@ class TPUModelRunner(GPUModelRunner):
             self._shard_head_owner = self._resolve_shard_head_owner()
 
         if envs.VLLM_TPU_QSA_SEL_DUMP:
-            from vllm_torchtpu.models.qwen4_exp import selection_dump
+            from vllm_torchtpu.models.vllm.qwen4_exp import selection_dump
 
             selection_dump.bind(self.model)
         if envs.VLLM_TPU_LAYER_DIGEST:
-            from vllm_torchtpu.models.qwen4_exp import layer_digest
+            from vllm_torchtpu.models.vllm.qwen4_exp import layer_digest
 
             layer_digest.bind(self.model)
 

@@ -5,7 +5,7 @@ import pytest
 import torch
 from qwen4_exp_test_utils import q4exp_text_config
 
-from vllm_torchtpu.models.qwen4_exp.qsa import Qwen4ExpQSA
+from vllm_torchtpu.models.vllm.qwen4_exp.qsa import Qwen4ExpQSA
 
 
 @pytest.fixture(autouse=True)

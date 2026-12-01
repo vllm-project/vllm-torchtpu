@@ -117,7 +117,7 @@ def test_mode_is_decided_once_for_the_smallest_sp_bucket(
     monkeypatch, min_tokens, max_num_seqs, active
 ):
     from vllm_torchtpu import envs
-    from vllm_torchtpu.models.qwen4_exp.qsa import Qwen4ExpQSA
+    from vllm_torchtpu.models.vllm.qwen4_exp.qsa import Qwen4ExpQSA
 
     for name, value in (
         ("VLLM_TPU_QSA_INDEXER_TOKEN_SHARD", True),

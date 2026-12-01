@@ -4669,17 +4669,17 @@ class TPUModelRunner(GPUModelRunner):
                 )
             host_phases.mark("forward_dispatch")
             if envs.VLLM_TPU_QSA_SEL_DUMP:
-                from vllm_torchtpu.models.qwen4_exp import selection_dump
+                from vllm_torchtpu.models.vllm.qwen4_exp import selection_dump
 
                 selection_dump.after_forward(self, num_reqs, chunk_index)
             if envs.VLLM_TPU_LAYER_DIGEST:
-                from vllm_torchtpu.models.qwen4_exp import layer_digest
+                from vllm_torchtpu.models.vllm.qwen4_exp import layer_digest
 
                 layer_digest.after_forward(
                     self.model, int(self.query_start_loc_np[num_reqs]), chunk_index
                 )
             if envs.VLLM_TPU_QSA_DCP_MERGE_CHECK:
-                from vllm_torchtpu.models.qwen4_exp import dcp_merge_check
+                from vllm_torchtpu.models.vllm.qwen4_exp import dcp_merge_check
 
                 dcp_merge_check.after_forward(self)
             if envs.VLLM_TPU_QSA_PREFILL_UNION_COUNT and envs.VLLM_TPU_QSA_PREFILL_UNION_WALK:
@@ -6426,11 +6426,11 @@ class TPUModelRunner(GPUModelRunner):
             self._shard_head_owner = self._resolve_shard_head_owner()
 
         if envs.VLLM_TPU_QSA_SEL_DUMP:
-            from vllm_torchtpu.models.qwen4_exp import selection_dump
+            from vllm_torchtpu.models.vllm.qwen4_exp import selection_dump
 
             selection_dump.bind(self.model)
         if envs.VLLM_TPU_LAYER_DIGEST:
-            from vllm_torchtpu.models.qwen4_exp import layer_digest
+            from vllm_torchtpu.models.vllm.qwen4_exp import layer_digest
 
             layer_digest.bind(self.model)
 

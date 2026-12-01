@@ -376,7 +376,7 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_K1FUSE_CHECK",
     # E-d: which served VPS verify programs are precompiled, not their contents.
     "VLLM_TPU_SPEC_VERIFY_PRECOMPILE_FULL_DRAFT_MAX_SEQS",
-    # P-DENSE engagement counters (host-side, log-only; models/qwen4_exp/pdense_engagement.py).
+    # P-DENSE engagement counters (host-side, log-only; models/vllm/qwen4_exp/pdense_engagement.py).
     "VLLM_TPU_PDENSE_COUNT",
     # Engine-core phase logging (core/engine_phases.py).
     "VLLM_TPU_ENGINE_PHASES",
@@ -684,13 +684,13 @@ _RUNTIME_CACHE_KEY_PATHS = (
     "vllm_torchtpu/models/vllm/kimi_k3/collective_ops.py",
     "vllm_torchtpu/models/vllm/kimi_k3/layers.py",
     # Model-owned pooled cache geometry changes graph argument extents.
-    "vllm_torchtpu/models/qwen4_exp/pool_layout.py",
+    "vllm_torchtpu/models/vllm/qwen4_exp/pool_layout.py",
     # The staged-decode repack and landing-scatter ops (qwen4_pd_staged_repack,
     # qwen4_pd_staged_repack_v2, qwen4_pd_shared_scatter) are built here with
     # the Pallas jax-op wrapper, behind a custom-op boundary Dynamo cannot see
     # through. (Keep that wrapper's dotted name out of this file: the coverage
     # test treats any module that mentions it as a custom-op boundary.)
-    "vllm_torchtpu/models/qwen4_exp/pd_staging.py",
+    "vllm_torchtpu/models/vllm/qwen4_exp/pd_staging.py",
     # q38 L1-G1 GDN-COMMIT1 (VLLM_TPU_MK_GDN_COMMIT1): the commit and full-flush ops (q38_g1_gdn_commit1 / commit2 / full)
     # are built here with the same Pallas jax-op wrapper, compiled with torch.compile(backend="tpu") behind a custom-op
     # boundary Dynamo cannot see through, so their source must move the runtime cache key (wrapper name kept out of

@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 
 from vllm_torchtpu.kernels.gdn.v3.input_layout import Conv1DInput
-from vllm_torchtpu.models.qwen4_exp import gdn
+from vllm_torchtpu.models.vllm.qwen4_exp import gdn
 
 
 @pytest.mark.parametrize("tokens", [1, 8, 127, 257])

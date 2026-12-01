@@ -22,7 +22,7 @@ import pytest
 jax = pytest.importorskip("jax")
 jnp = jax.numpy
 
-_DIR = pathlib.Path(__file__).parents[2] / "src/vllm_torchtpu/models/qwen4_exp"
+_DIR = pathlib.Path(__file__).parents[2] / "src/vllm_torchtpu/models/vllm/qwen4_exp"
 _spec = importlib.util.spec_from_file_location("pd_staging_l2_under_test", _DIR / "pd_staging.py")
 st = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(st)
@@ -511,7 +511,7 @@ def test_l2_warm_binds_through_the_connector(monkeypatch):
 
     # Import before the jax_op recorder is installed: importing the connector builds other jax_ops at import time
     # (indexer_topk_rows_update, moe_router_topk, mamba_state_block_copy; i1 j-175b5b65 / diag j-775ce1c4).
-    from vllm_torchtpu.models.qwen4_exp import pd_connector as pc
+    from vllm_torchtpu.models.vllm.qwen4_exp import pd_connector as pc
 
     torch, ops = _bind_patch(monkeypatch)
     lines = []

@@ -18,9 +18,9 @@ from vllm_torchtpu.distributed.kv_transfer.tpu_connector import (
     TPUConnectorMetadata,
     TPURaidenConnector,
 )
-from vllm_torchtpu.models.qwen4_exp import pd_connector as pc
-from vllm_torchtpu.models.qwen4_exp import pd_landing_log as ll
-from vllm_torchtpu.models.qwen4_exp.pd_connector import (
+from vllm_torchtpu.models.vllm.qwen4_exp import pd_connector as pc
+from vllm_torchtpu.models.vllm.qwen4_exp import pd_landing_log as ll
+from vllm_torchtpu.models.vllm.qwen4_exp.pd_connector import (
     Qwen4ExpRaidenConnector,
     Qwen4ExpRaidenWorker,
 )

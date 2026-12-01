@@ -108,8 +108,8 @@ def served_groups():
         attention_config=NS(hisparse_config=None),
         device_config=NS(device_type="tpu"),
     )
-    from vllm_torchtpu.models.qwen4_exp.config import ensure_kv_group_size_rule
-    from vllm_torchtpu.models.qwen4_exp.pool_layout import pooled_cache_specs
+    from vllm_torchtpu.models.vllm.qwen4_exp.config import ensure_kv_group_size_rule
+    from vllm_torchtpu.models.vllm.qwen4_exp.pool_layout import pooled_cache_specs
 
     ensure_kv_group_size_rule()
     _, specs = pooled_cache_specs(cfg)

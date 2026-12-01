@@ -15,7 +15,7 @@ A step is LAYERS chained decoder layers: attn mix -> stand-in block -> attn comb
 mlp combine. The stand-in block is one bf16 [2560, 2560] matmul, the same in every arm; a 'standin' arm times it alone.
 Arms per row count (16, 64, 112, 128, 192, 256 = 4 verify rows x B4 / B16 / B28 / B32 / B48 / B64, the served buckets
 with TPU_TOKEN_BUCKET_EXTRA=48:80:96:112:160:192:224):
-  base    the served unfused math (GatedResidual.mix / combine, models/qwen4_exp/hyperconnection.py): per-branch
+  base    the served unfused math (GatedResidual.mix / combine, models/vllm/qwen4_exp/hyperconnection.py): per-branch
           norm bf16(f32(x) * rsqrt(mean(x^2) + eps) * (1 + f32(w))), gate bf16(silu(f32(bf16(norm @ down^T) / hc))),
           mixed bf16(sum_b(sigmoid(f32(bf16(gate @ up_b^T))) * f32(norm_b)) / hc), injection 2 sigmoid(f32(bf16(norm @
           inject^T)) / hc), combine bf16(f32(residual) + f32(block) * injection_b)

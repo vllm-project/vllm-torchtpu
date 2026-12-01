@@ -70,6 +70,15 @@ _LANES = 128
 N_CHIPS, N_CORES = 4, 2
 N_MEMBERS = N_CHIPS * N_CORES
 MAX_ROWS = 256
+# q38 T2B COLLHC: the largest row count a caller's explicit ``max_rows`` (or
+# VLLM_TPU_DECODE_TP_AR_MAX_ROWS) may admit. The default stays MAX_ROWS. VMEM
+# staging at 384 rows: about 4.4 MiB on the bf16 wire, 6.6 MiB on the f32 wire
+# (tpu7x AOT-checked at 288 and 384 rows).
+MAX_ROWS_LIMIT = 384
+# q38 T2B COLLHC: the kernel whole ("full", the all-reduce) or one half of it,
+# in H8's own order: "rs" leaves each member's finished shard in its own columns
+# of the (aliased) input, "ag" gathers the finished shards (fwd all-gather).
+PARTS = ("full", "rs", "ag")
 # Barrier semaphore of this kernel. In use elsewhere in the tree: 0
 # (fused_moe_decode), and PR 2821 adds 0 (tp4) and 6 (dma_all_gather).
 COLLECTIVE_ID = 7
@@ -113,8 +122,9 @@ def shard_table(hidden: int) -> tuple[tuple[tuple[int, int], ...], ...]:
 
 def supports(rows: int, hidden: int, dtype, max_rows: int = MAX_ROWS) -> bool:
     """Shapes the kernel takes: bf16, whole 16-row tiles up to ``max_rows`` rows
-    (VMEM staging is about 3 x rows x hidden bf16), halves of whole lane tiles."""
-    if jnp.dtype(dtype) != jnp.bfloat16 or not (0 < rows <= max_rows) or rows % 16:
+    (VMEM staging is about 3 x rows x hidden bf16), halves of whole lane tiles.
+    ``max_rows`` above ``MAX_ROWS_LIMIT`` admits no more than the limit."""
+    if jnp.dtype(dtype) != jnp.bfloat16 or not (0 < rows <= min(max_rows, MAX_ROWS_LIMIT)) or rows % 16:
         return False
     try:
         shard_table(hidden)
@@ -212,17 +222,32 @@ def tp8_hier_all_reduce_local(
     wire: str = "bf16",
     collective_id: int = COLLECTIVE_ID,
     interpret: bool = False,
+    max_rows: int = MAX_ROWS,
+    part: str = "full",
 ) -> jax.Array:
     """All-reduce of this member's ``x`` [R, H] bf16 over mesh axis ``axis``
     (size 8, chips ``pairs``); call inside shard_map. ``interpret`` (True or a
-    ``pltpu.InterpretParams``) runs the Pallas TPU interpreter (CPU tests)."""
+    ``pltpu.InterpretParams``) runs the Pallas TPU interpreter (CPU tests).
+
+    ``max_rows`` (q38 T2B COLLHC): the largest row count taken (default
+    ``MAX_ROWS``, at most ``MAX_ROWS_LIMIT``). ``part`` (q38 T2B COLLHC, bench
+    halves; ``ag="fwd"`` only): ``"rs"`` returns ``x`` with this member's shard
+    ``(k, c)`` columns replaced by the finished sum of that shard (steps 1-2,
+    the other columns keep this member's partial); ``"ag"`` takes that layout
+    (only the member's own shard columns are read) and returns every member's
+    sum (step 3). Both alias the input to the output, so ``ag(rs(x))`` is
+    bitwise ``full(x)``: the same finished shards, copied."""
     pairs = check_pairs(pairs)
     if ag not in AG_MODES:
         raise ValueError(f"ag must be one of {AG_MODES}: {ag!r}")
     if wire not in WIRES:
         raise ValueError(f"wire must be one of {WIRES}: {wire!r}")
+    if part not in PARTS:
+        raise ValueError(f"part must be one of {PARTS}: {part!r}")
+    if part != "full" and ag != "fwd":
+        raise ValueError(f"part={part!r} implements the fwd all-gather only (ag={ag!r})")
     rows, hidden = x.shape
-    if not supports(rows, hidden, x.dtype):
+    if not supports(rows, hidden, x.dtype, max_rows):
         raise ValueError(f"unsupported shape {x.shape} {x.dtype}")
     table = shard_table(hidden)
     half = hidden // 2
@@ -275,16 +300,20 @@ def tp8_hier_all_reduce_local(
                 self._log("wait_send", self.send, self.nbytes)
                 self.d.wait_send()
 
+        # My shard (k, c): its columns within half k (lm) and in the row (sm).
+        lm, wm = loc(k, c)
+        sm, _ = table[k][c]
         # My partial of half k, block by block (one block per finishing chip).
         loads = {}
-        for cc in others + [c]:
-            s, w = table[k][cc]
-            l, _ = loc(k, cc)
-            cp = pltpu.make_async_copy(
-                x_hbm.at[:, pl.ds(s, w)], xv.at[:, pl.ds(l, w)], r["ld"].at[cc]
-            )
-            cp.start()
-            loads[cc] = cp
+        if part != "ag":
+            for cc in others + [c]:
+                s, w = table[k][cc]
+                l, _ = loc(k, cc)
+                cp = pltpu.make_async_copy(
+                    x_hbm.at[:, pl.ds(s, w)], xv.at[:, pl.ds(l, w)], r["ld"].at[cc]
+                )
+                cp.start()
+                loads[cc] = cp
 
         if fwd:
             peers = [o] + [pairs[cc][k] for cc in others]
@@ -307,55 +336,66 @@ def tp8_hier_all_reduce_local(
             barrier_signal(p)
         barrier_wait(len(peers))
 
-        # 1. The other core's half goes to the other core, one block per shard.
         sends = []
-        for cc in others + [c]:
-            s, w = table[1 - k][cc]
-            l, _ = loc(1 - k, cc)
-            sends.append(_Remote(x_hbm.at[:, pl.ds(s, w)], r1.at[:, pl.ds(l, w)],
-                                 ("s1s", 0), ("s1r", cc), o).start())
+        store = None
+        if part != "ag":
+            # 1. The other core's half goes to the other core, one block per shard.
+            for cc in others + [c]:
+                s, w = table[1 - k][cc]
+                l, _ = loc(1 - k, cc)
+                sends.append(_Remote(x_hbm.at[:, pl.ds(s, w)], r1.at[:, pl.ds(l, w)],
+                                     ("s1s", 0), ("s1r", cc), o).start())
 
-        def pair_sum(cc):
-            s, w = table[k][cc]
-            l, _ = loc(k, cc)
-            loads[cc].wait()
-            _Remote(x_hbm.at[:, pl.ds(s, w)], r1.at[:, pl.ds(l, w)], ("s1s", 0),
-                    ("s1r", cc), o).wait_recv()
-            ps[:, pl.ds(l, w)] = (
-                xv[:, pl.ds(l, w)].astype(f32) + r1[:, pl.ds(l, w)].astype(f32)
-            ).astype(wdt)
+            def pair_sum(cc):
+                s, w = table[k][cc]
+                l, _ = loc(k, cc)
+                loads[cc].wait()
+                _Remote(x_hbm.at[:, pl.ds(s, w)], r1.at[:, pl.ds(l, w)], ("s1s", 0),
+                        ("s1r", cc), o).wait_recv()
+                ps[:, pl.ds(l, w)] = (
+                    xv[:, pl.ds(l, w)].astype(f32) + r1[:, pl.ds(l, w)].astype(f32)
+                ).astype(wdt)
 
-        # 2. Pair sums of each other chip's shard go to that chip's core k.
-        for cc in others:
-            pair_sum(cc)
-            l, w = loc(k, cc)
-            sends.append(_Remote(ps.at[:, pl.ds(l, w)], r2.at[c, :, pl.ds(0, w)],
-                                 ("s2s", 0), ("s2r", c), pairs[cc][k]).start())
-        pair_sum(c)
+            # 2. Pair sums of each other chip's shard go to that chip's core k.
+            for cc in others:
+                pair_sum(cc)
+                l, w = loc(k, cc)
+                sends.append(_Remote(ps.at[:, pl.ds(l, w)], r2.at[c, :, pl.ds(0, w)],
+                                     ("s2s", 0), ("s2r", c), pairs[cc][k]).start())
+            pair_sum(c)
 
-        # My shard (k, c): the four chips' pair sums in chip order, f32, one rounding.
-        lm, wm = loc(k, c)
-        sm, _ = table[k][c]
-        for cc in others:
-            _Remote(ps.at[:, pl.ds(lm, wm)], r2.at[cc, :, pl.ds(0, wm)], ("s2s", 0),
-                    ("s2r", cc), pairs[cc][k]).wait_recv()
-        acc = None
-        for cc in range(N_CHIPS):
-            t = ps[:, pl.ds(lm, wm)] if cc == c else r2[cc, :, pl.ds(0, wm)]
-            acc = t.astype(f32) if acc is None else acc + t.astype(f32)
-        fin[:, pl.ds(0, wm)] = acc.astype(bf16)
+            # My shard (k, c): the four chips' pair sums in chip order, f32, one rounding.
+            for cc in others:
+                _Remote(ps.at[:, pl.ds(lm, wm)], r2.at[cc, :, pl.ds(0, wm)], ("s2s", 0),
+                        ("s2r", cc), pairs[cc][k]).wait_recv()
+            acc = None
+            for cc in range(N_CHIPS):
+                t = ps[:, pl.ds(lm, wm)] if cc == c else r2[cc, :, pl.ds(0, wm)]
+                acc = t.astype(f32) if acc is None else acc + t.astype(f32)
+            fin[:, pl.ds(0, wm)] = acc.astype(bf16)
 
-        # 3. All-gather of the finished shards.
-        store = pltpu.make_async_copy(
-            fin.at[:, pl.ds(0, wm)], o_hbm.at[:, pl.ds(sm, wm)], r["st"].at[0]
-        )
-        store.start()
+            # The finished shard into my own columns of the output ("rs": the
+            # aliased input; my own columns were last read by loads[c], waited
+            # above, and no remote copy reads them).
+            store = pltpu.make_async_copy(
+                fin.at[:, pl.ds(0, wm)], o_hbm.at[:, pl.ds(sm, wm)], r["st"].at[0]
+            )
+            store.start()
+        if part == "rs":
+            for d in sends:
+                d.wait_send()
+            store.wait()
+            return
+
+        # 3. All-gather of the finished shards ("ag": my finished shard is already
+        # in my own columns of the aliased input, so it is sent from there).
+        own = fin.at[:, pl.ds(0, wm)] if part == "full" else o_hbm.at[:, pl.ds(sm, wm)]
         if fwd:
             targets = [(pairs[cc][k], ("agr", c)) for cc in others] + [(o, ("fwr", 0))]
         else:
             targets = [(p, ("fwr", 0)) for p in peers]
         for p, rsem in targets:
-            sends.append(_Remote(fin.at[:, pl.ds(0, wm)], o_hbm.at[:, pl.ds(sm, wm)],
+            sends.append(_Remote(own, o_hbm.at[:, pl.ds(sm, wm)],
                                  ("s3s", 0), rsem, p).start())
         if fwd:
             # Each other chip's shard of half k is forwarded to the other core as
@@ -376,7 +416,8 @@ def tp8_hier_all_reduce_local(
                     ("fwr", 0), o).wait_recv()
         for d in sends:
             d.wait_send()
-        store.wait()
+        if store is not None:
+            store.wait()
 
     def kernel(*refs):
         me = lax.axis_index(axis)
@@ -392,6 +433,8 @@ def tp8_hier_all_reduce_local(
         extra = {"interpret": interpret}
     else:
         extra = {"interpret": pltpu.InterpretParams()} if interpret else {}
+    if part != "full":
+        extra["input_output_aliases"] = {0: 0}  # the halves update the input in place
     return pl.pallas_call(
         kernel,
         out_shape=jax.ShapeDtypeStruct(x.shape, x.dtype),
@@ -415,9 +458,19 @@ def tp8_hier_all_reduce_local(
             pltpu.SemaphoreType.DMA((1,)),  # st
         ],
         compiler_params=pltpu.CompilerParams(collective_id=collective_id),
-        name=f"tp8_hier_all_reduce_{ag}_{wire}",
+        name=_part_name(part, ag, wire),
         **extra,
     )(x)
+
+
+def _part_name(part: str, ag: str, wire: str) -> str:
+    """Kernel name: the all-reduce's own name for ``part="full"`` (unchanged);
+    ``tp8_hier_rs_<wire>`` / ``tp8_hier_ag_fwd`` for the halves."""
+    if part == "full":
+        return f"tp8_hier_all_reduce_{ag}_{wire}"
+    if part == "rs":
+        return f"tp8_hier_rs_{wire}"
+    return f"tp8_hier_ag_{ag}"
 
 
 def tp8_hier_all_reduce(
@@ -431,13 +484,17 @@ def tp8_hier_all_reduce(
     max_rows: int = MAX_ROWS,
     collective_id: int = COLLECTIVE_ID,
     interpret: bool = False,
+    part: str = "full",
 ) -> jax.Array:
     """Global view: ``x`` [8, R, H] stacks every member's partial along ``axis``;
     returns the same layout with every member's sum. Shapes the kernel does not
-    take use XLA's all-reduce (``lax.psum``)."""
+    take use XLA's all-reduce (``lax.psum``). ``part`` "rs" / "ag" (q38 T2B
+    COLLHC): one half (see ``tp8_hier_all_reduce_local``); the halves have no
+    fallback, so a shape the kernel does not take raises."""
     spec = jax.sharding.PartitionSpec(axis)
     rows, hidden = x.shape[1], x.shape[2]
-    if mesh.shape[axis] != N_MEMBERS or not supports(rows, hidden, x.dtype, max_rows):
+    if part == "full" and (mesh.shape[axis] != N_MEMBERS
+                           or not supports(rows, hidden, x.dtype, max_rows)):
 
         def body(a):
             return lax.psum(a, axis)
@@ -446,7 +503,7 @@ def tp8_hier_all_reduce(
         def body(a):
             return tp8_hier_all_reduce_local(
                 a[0], axis=axis, pairs=pairs, ag=ag, wire=wire, collective_id=collective_id,
-                interpret=interpret,
+                interpret=interpret, max_rows=max_rows, part=part,
             )[None]
 
     return jax.shard_map(body, mesh=mesh, in_specs=(spec,), out_specs=spec,

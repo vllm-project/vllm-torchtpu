@@ -320,7 +320,7 @@ def test_bind_pool_emits_the_startup_line_once_per_process(records, monkeypatch)
     from torch import nn
 
     from vllm_torchtpu.layers.adapter.custom_ops import qsa_op
-    from vllm_torchtpu.models.qwen4_exp import qsa as qsa_mod
+    from vllm_torchtpu.models.vllm.qwen4_exp import qsa as qsa_mod
 
     flags = ("VLLM_TPU_QSA_DRAFT_SHARED_SELECTION", "VLLM_TPU_QSA_DRAFT_NO_INDEX_STATE", "VLLM_TPU_MEGAKERNEL",
              "VLLM_TPU_QSA_INDEXER_SHARD", "TPU_PRECOMPILE_PEER_REPLAY")

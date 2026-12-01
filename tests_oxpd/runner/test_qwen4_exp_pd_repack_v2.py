@@ -23,7 +23,7 @@ jnp = jax.numpy
 
 _PATH = (
     pathlib.Path(__file__).parents[2]
-    / "src/vllm_torchtpu/models/qwen4_exp/pd_staging.py"
+    / "src/vllm_torchtpu/models/vllm/qwen4_exp/pd_staging.py"
 )
 _spec = importlib.util.spec_from_file_location("pd_staging_v2_under_test", _PATH)
 st = importlib.util.module_from_spec(_spec)
@@ -312,7 +312,7 @@ class FakeStaging:
 
 
 def worker(v2):
-    from vllm_torchtpu.models.qwen4_exp.pd_connector import Qwen4ExpRaidenWorker
+    from vllm_torchtpu.models.vllm.qwen4_exp.pd_connector import Qwen4ExpRaidenWorker
 
     w = object.__new__(Qwen4ExpRaidenWorker)
     w._staging = FakeStaging(v2)
@@ -378,7 +378,7 @@ def test_f3_cleanup_before_naming_releases_without_running(plan_at_land):
 def test_f3_with_the_landing_log_logs_the_named_loads_own_rows(monkeypatch, plan_at_land):
     import json as _json
 
-    from vllm_torchtpu.models.qwen4_exp import pd_connector as pc
+    from vllm_torchtpu.models.vllm.qwen4_exp import pd_connector as pc
 
     lines = []
     monkeypatch.setattr(pc, "logger", SimpleNamespace(info=lambda fmt, *a: lines.append(fmt % a if a else fmt),

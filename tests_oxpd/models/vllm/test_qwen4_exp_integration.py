@@ -25,12 +25,12 @@ from vllm.model_executor.models.config import MODELS_CONFIG_MAP
 from tests.models.vllm.test_qwen4_exp_parallel import config
 from vllm_torchtpu.gdn_pool_layout import POOLED_GDN_ARCHITECTURES
 from vllm_torchtpu.models.vllm import register_models
-from vllm_torchtpu.models.qwen4_exp import model as qwen4_model
-from vllm_torchtpu.models.qwen4_exp.config import (
+from vllm_torchtpu.models.vllm.qwen4_exp import model as qwen4_model
+from vllm_torchtpu.models.vllm.qwen4_exp.config import (
     TPUQwen4ExpConfig,
     validate_config,
 )
-from vllm_torchtpu.models.qwen4_exp.hyperconnection import HyperConnectionConfig
+from vllm_torchtpu.models.vllm.qwen4_exp.hyperconnection import HyperConnectionConfig
 
 HIDDEN = 16
 HC = 4

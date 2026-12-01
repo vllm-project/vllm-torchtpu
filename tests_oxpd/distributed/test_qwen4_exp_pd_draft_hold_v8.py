@@ -188,9 +188,9 @@ def _producer_connector(kvc):
 
     from tests.distributed.test_tpu_connector import _make_vllm_config
     from vllm_torchtpu import envs
-    from vllm_torchtpu.models.qwen4_exp.config import pd_prefill_mtp_producer
-    from vllm_torchtpu.models.qwen4_exp.pd_connector import Qwen4ExpRaidenConnector
-    from vllm_torchtpu.models.qwen4_exp.pd_staging import draft_kv_enabled
+    from vllm_torchtpu.models.vllm.qwen4_exp.config import pd_prefill_mtp_producer
+    from vllm_torchtpu.models.vllm.qwen4_exp.pd_connector import Qwen4ExpRaidenConnector
+    from vllm_torchtpu.models.vllm.qwen4_exp.pd_staging import draft_kv_enabled
 
     vcfg = _make_vllm_config(tp_size=1, is_producer=True, pp_size=8)
     vcfg.cache_config.enable_prefix_caching = True
@@ -223,8 +223,8 @@ def test_hd_held_sends_go_out_on_the_pp8_stage0_scheduler_and_every_stage_worker
     from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
 
     from vllm_torchtpu.core import producer_draft_hold as pdh
-    from vllm_torchtpu.models.qwen4_exp.pd import build_transfer_groups, handoff_block_ids, held_heads
-    from vllm_torchtpu.models.qwen4_exp.pd_staging import (
+    from vllm_torchtpu.models.vllm.qwen4_exp.pd import build_transfer_groups, handoff_block_ids, held_heads
+    from vllm_torchtpu.models.vllm.qwen4_exp.pd_staging import (
         PRODUCER_DRAFT_SKIP_PARAM,
         PRODUCER_HIT_PARAM,
         draft_hold_group_indices,

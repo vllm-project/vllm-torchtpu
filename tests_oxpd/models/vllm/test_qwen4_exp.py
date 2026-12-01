@@ -43,8 +43,8 @@ from vllm.transformers_utils.configs.qwen4_exp import Qwen4ExpTextConfig
 from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
 
 from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8Config
-from vllm_torchtpu.models.qwen4_exp.model import Qwen4ExpForCausalLM
-from vllm_torchtpu.models.qwen4_exp.ple import (
+from vllm_torchtpu.models.vllm.qwen4_exp.model import Qwen4ExpForCausalLM
+from vllm_torchtpu.models.vllm.qwen4_exp.ple import (
     PLEInputs,
     Qwen4ExpNGramEmbedding,
     Qwen4ExpPLELayer,
@@ -666,7 +666,7 @@ def test_ple_storage_reuses_common_checkpoint_loader(
 ):
     from vllm.utils.torch_utils import set_default_torch_dtype
 
-    from vllm_torchtpu.models.qwen4_exp.ple_storage import (
+    from vllm_torchtpu.models.vllm.qwen4_exp.ple_storage import (
         HostPLETable,
         ResidentPLETable,
         SharedPLEOptions,
@@ -738,7 +738,7 @@ def test_ple_storage_reuses_common_checkpoint_loader(
 def test_ple_storage_rejects_missing_and_duplicate_rows(monkeypatch):
     from vllm.utils.torch_utils import set_default_torch_dtype
 
-    from vllm_torchtpu.models.qwen4_exp.ple_storage import ResidentPLETable
+    from vllm_torchtpu.models.vllm.qwen4_exp.ple_storage import ResidentPLETable
 
     _set_tp(monkeypatch, 0, 1)
     with set_default_torch_dtype(torch.bfloat16):
@@ -765,9 +765,9 @@ def test_ple_native_adapter_reuses_common_math_and_checkpoint(
     """CPU adapter contract; only device lookup/conv bridges are dense doubles."""
     from vllm.utils.torch_utils import set_default_torch_dtype
 
-    from vllm_torchtpu.models.qwen4_exp import ple_offload, ple_storage, pooled_ple
-    from vllm_torchtpu.models.qwen4_exp.parallel import PLEParallel
-    from vllm_torchtpu.models.qwen4_exp.ple import dilated_short_conv
+    from vllm_torchtpu.models.vllm.qwen4_exp import ple_offload, ple_storage, pooled_ple
+    from vllm_torchtpu.models.vllm.qwen4_exp.parallel import PLEParallel
+    from vllm_torchtpu.models.vllm.qwen4_exp.ple import dilated_short_conv
 
     _set_tp(monkeypatch, 0, 1)
 

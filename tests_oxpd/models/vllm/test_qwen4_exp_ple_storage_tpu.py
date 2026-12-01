@@ -11,7 +11,7 @@ from vllm.models.qwen4_exp.common.ngram_embedding import Qwen4ExpPLEEmbeddingMet
 from vllm.utils.torch_utils import set_default_torch_dtype
 from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
 
-from vllm_torchtpu.models.qwen4_exp.ple_storage import ResidentPLETable
+from vllm_torchtpu.models.vllm.qwen4_exp.ple_storage import ResidentPLETable
 
 
 @pytest.mark.tpu_test
@@ -69,9 +69,9 @@ def test_native_ple_history_matches_common_layer_on_tpu(monkeypatch, fp8):
     """Real hash/lookup/projection/gate/convolution with local TP1 group fixtures."""
     from test_qwen4_exp import _PLE, _text_config
 
-    from vllm_torchtpu.models.qwen4_exp.parallel import PLEParallel
-    from vllm_torchtpu.models.qwen4_exp.ple import PLEInputs, Qwen4ExpPLELayer
-    from vllm_torchtpu.models.qwen4_exp.pooled_ple import Qwen4ExpPooledPLE
+    from vllm_torchtpu.models.vllm.qwen4_exp.parallel import PLEParallel
+    from vllm_torchtpu.models.vllm.qwen4_exp.ple import PLEInputs, Qwen4ExpPLELayer
+    from vllm_torchtpu.models.vllm.qwen4_exp.pooled_ple import Qwen4ExpPooledPLE
 
     _set_tp(monkeypatch, 0, 1)
 

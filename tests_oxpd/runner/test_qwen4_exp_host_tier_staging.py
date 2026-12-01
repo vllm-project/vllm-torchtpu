@@ -33,8 +33,8 @@ from tests.runner.test_qwen4_exp_host_tier import (  # noqa: F401  (pooled: auto
     served_prefill,
 )
 from tests.runner.test_qwen4_exp_pd_staging_leases import FakeEngine, manifest, register
-from vllm_torchtpu.models.qwen4_exp import config as qconfig
-from vllm_torchtpu.models.qwen4_exp.offload import pool_regions
+from vllm_torchtpu.models.vllm.qwen4_exp import config as qconfig
+from vllm_torchtpu.models.vllm.qwen4_exp.offload import pool_regions
 
 
 def test_multi_forwards_register_runner_to_every_child():

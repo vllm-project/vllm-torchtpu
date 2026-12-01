@@ -73,8 +73,8 @@ def _worker(tp, out):
     from vllm.utils.torch_utils import set_default_torch_dtype
     from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
 
-    from vllm_torchtpu.models.qwen4_exp.parallel import PLEParallel
-    from vllm_torchtpu.models.qwen4_exp.ple_storage import ResidentPLETable
+    from vllm_torchtpu.models.vllm.qwen4_exp.parallel import PLEParallel
+    from vllm_torchtpu.models.vllm.qwen4_exp.ple_storage import ResidentPLETable
 
     ps.init_distributed_environment(
         world_size=8,

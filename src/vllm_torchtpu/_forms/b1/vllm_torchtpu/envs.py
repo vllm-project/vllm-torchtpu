@@ -269,6 +269,7 @@ if TYPE_CHECKING:
     VLLM_TPU_QSA_FUSED_KV_WRITE: bool = False
     VLLM_TPU_QSA_FUSED_KV_WRITE_LEAN: bool = False
     VLLM_TPU_QSA_PAIRED_MAIN_PAD_TILE: bool = False
+    VLLM_TPU_QSA_MAIN_PAD_TILE: bool = False
     VLLM_TPU_QSA_INDEXER_SHARD: bool = False
     VLLM_TPU_QSA_INDEXER_SHARD_A2A_MIN_TOKENS: int = 0
     VLLM_TPU_QSA_INDEXER_SHARD_SKIP_SP: bool = False
@@ -280,6 +281,7 @@ if TYPE_CHECKING:
     VLLM_TPU_PLE_UNIFORM_COND: bool = False
     VLLM_TPU_PLE_CHANNEL_SHARD: str = "0"
     VLLM_TPU_PLE_CHANNEL_SHARD_BENCH_ADMIT: bool = False
+    VLLM_TPU_PLE_CONV_HISTORY_FAST: bool = False
     TPU_MOE_SKIP_PADDED_TOKENS: bool = False
     TPU_MOE_HIERARCHICAL_EP: bool = False
     TPU_MOE_ROUTER_TOPK: str = "rowmax"
@@ -316,6 +318,11 @@ if TYPE_CHECKING:
     TPU_PARALLEL_PRECOMPILE: bool = False
     TPU_PRECOMPILE_BIGGEST_FIRST: bool = False
     TPU_PRECOMPILE_PEER_REPLAY: bool = False
+    TPU_ARTIFACT_STORE: bool = False
+    TPU_HELPER_COMPILE_CACHE: bool = False
+    VLLM_TPU_Q38_STARTUP_SKIP_PROFILE: bool = False
+    VLLM_TPU_Q38_STARTUP_PARALLEL_SPAWN: bool = False
+    VLLM_TPU_Q38_STARTUP_RELOAD_SAVED: bool = False
     TPU_STREAMIDX_CHUNK_TOKENS: int | None = None
     TPU_DCP_INDEXER_A2A_MERGE: bool = False
     TPU_DCP_INDEXER_A2A_MIN_TOKENS: int = 64
@@ -416,6 +423,9 @@ if TYPE_CHECKING:
     VLLM_TPU_HD_STAGE_CPU: bool = False
     VLLM_TPU_HD_REQVEC: bool = False
     VLLM_TPU_HD_AB: int = 0
+    VLLM_TPU_S3_MARKS: bool = False
+    VLLM_TPU_LAND_PACE: str = ""
+    VLLM_TPU_VERIFY_ASYNC: bool = False
     VLLM_TPU_PREPROC_IN_WAIT: int = 0
     VLLM_TPU_PREPROC_IN_WAIT_AB_MS: int = 0
     VLLM_TPU_DEFER_FIN: bool = False
@@ -461,6 +471,10 @@ if TYPE_CHECKING:
     VLLM_TPU_WEIGHT_DIGEST_RANKS: str = ""
     VLLM_TPU_HOST_COPY_CHECK: bool = False
     VLLM_TPU_HOST_PHASES: int = 0
+    VLLM_TPU_FAST_COMPILED_CALL: bool = False
+    VLLM_TPU_FAST_CALL_GUARD_MEMO: str = ""
+    VLLM_TPU_FAST_CALL_DROP_GLOBAL_STATE: bool = False
+    VLLM_TPU_FAST_CALL_LOG_EVERY: int = 200
     VLLM_TPU_HOST_SWITCH_US: int = 0
     VLLM_TPU_HOST_AB_PERIOD_MS: int = 0
     VLLM_TPU_HOSTADMIT_PROBE: str = ""
@@ -482,6 +496,8 @@ if TYPE_CHECKING:
     VLLM_TPU_DRAFT_SEED_FUSED: bool = False
     VLLM_TPU_CPU_PIN_RESERVE: int = 2
     VLLM_TPU_CPU_PIN_ENGINE: str = "off"
+    VLLM_TPU_CPU_PIN_SKIP_CPUS: str = ""
+    VLLM_TPU_CPU_IRQ_DUMP_S: float = 0.0
     VLLM_TPU_CPU_PROBE_S: float = 0.0
     VLLM_TPU_FUSED_READ_OFFSET_UPDATE: bool = True
     VLLM_TPU_GLUE_FOLD: bool = False
@@ -848,13 +864,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_QSA_TOPK_STATS": env_nonnegative_int("VLLM_TPU_QSA_TOPK_STATS", 0),
     # Debug only: every target QSA layer keeps its first N selected-token rows
     # in a buffer, and the runner saves them on a few sampled verify steps
-    # (models/qwen4_exp/selection_dump.py). 0 (default) adds nothing to
+    # (models/vllm/qwen4_exp/selection_dump.py). 0 (default) adds nothing to
     # the program.
     "VLLM_TPU_QSA_SEL_DUMP": env_nonnegative_int("VLLM_TPU_QSA_SEL_DUMP", 0),
     # Debug only, "T:N": every target decoder layer keeps digests of its mixer
     # input, mixer output, MoE output and layer output in a buffer, and the
     # runner logs them on every rank after each of the first N steps of exactly
-    # T tokens (models/qwen4_exp/layer_digest.py). Unset (default) adds
+    # T tokens (models/vllm/qwen4_exp/layer_digest.py). Unset (default) adds
     # nothing to the program.
     "VLLM_TPU_LAYER_DIGEST": lambda: os.getenv("VLLM_TPU_LAYER_DIGEST", ""),
     # With VLLM_TPU_QSA_SEL_DUMP: "t0:dt:n" seconds after the first verify step
@@ -1009,11 +1025,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # device context can address ([host_ctx - K - ngram + 1, host_ctx), K = spec tokens) instead of
     # the whole [max_num_seqs, max_model_len] table every step (16 MiB at c1, ~2 ms of transfer);
     # "check" = both paths and log mismatches for the first 200 steps, then as "1"
-    # (models/qwen4_exp/inputs.py).
+    # (models/vllm/qwen4_exp/inputs.py).
     "VLLM_TPU_QWEN4_NGRAM_WINDOW": lambda: os.getenv("VLLM_TPU_QWEN4_NGRAM_WINDOW", ""),
     # Qwen4Exp: run the adapter's per-step input preparation (n-gram context,
     # speculative record, slots) as one compiled program instead of ~20 eager
-    # launches; models/qwen4_exp/inputs.py fused_step_inputs.
+    # launches; models/vllm/qwen4_exp/inputs.py fused_step_inputs.
     "VLLM_TPU_QWEN4_FUSED_PREP": env_bool("VLLM_TPU_QWEN4_FUSED_PREP"),
     # "check": compare the fused input preparation with the eager path on every
     # live step (counts logged every 500 checks); "fault": its positive control.
@@ -1454,6 +1470,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_QSA_PAIRED_MAIN_PAD_TILE": env_bool(
         "VLLM_TPU_QSA_PAIRED_MAIN_PAD_TILE", default=False
     ),
+    # q38 MTPD-3 DRAFT-MK-H H0a: the same padding for the whole-row main KV
+    # writer (write_main_cache with slot None, e.g. the MTP draft's 96 / 32
+    # rows), so those steps take the tiled writer kernels instead of the XLA
+    # scatter fallback in _write_main_cache_universal. Default off.
+    "VLLM_TPU_QSA_MAIN_PAD_TILE": env_bool(
+        "VLLM_TPU_QSA_MAIN_PAD_TILE", default=False
+    ),
     # Qwen4-exp pooled QSA: split the lightning indexer across the TP group.
     # Each rank scores an interleaved 1/TP of every request's compressed keys,
     # the local top-k candidates are gathered, and every rank merges the exact
@@ -1529,6 +1552,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # kv_transfer_config (same admission or refusal as without it) and without the flag; every
     # other refusal stays. STEP bench cars only, never a served car. Default off. Hashed.
     "VLLM_TPU_PLE_CHANNEL_SHARD_BENCH_ADMIT": env_bool("VLLM_TPU_PLE_CHANNEL_SHARD_BENCH_ADMIT"),
+    # Qwen4-exp PLE short conv (request-owned history): skip history at tap
+    # distance 0 and gather only each request's first `distance` history rows
+    # for the others when requests * distance < token_count (bit-identical).
+    "VLLM_TPU_PLE_CONV_HISTORY_FAST": env_bool("VLLM_TPU_PLE_CONV_HISTORY_FAST"),
     # Register the DeepSeek-V4 tokenizer that honors continue_final_message.
     # Off by default so tokenizer behavior matches stock vLLM; the DSv4
     # eval config turns it on, since a prefilled assistant turn needs it.
@@ -1816,7 +1843,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "QWEN4_EXP_PREFILL_SP": env_bool("QWEN4_EXP_PREFILL_SP"),
     # A TP>1 Qwen4Exp decode behind TP1 pipeline stages lands each load in a
     # staging carrier of the producer's page geometry, then repacks it
-    # (models/qwen4_exp/pd_staging.py). Bytes of that carrier per rank;
+    # (models/vllm/qwen4_exp/pd_staging.py). Bytes of that carrier per rank;
     # a load that does not fit recomputes on the decode.
     "QWEN4_EXP_PD_STAGING_BYTES": env_int("QWEN4_EXP_PD_STAGING_BYTES", 8 << 30),
     # Engine steps a staged decode holds a load's staging pages after its
@@ -1876,12 +1903,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # producer -> staged TP>1 Qwen4Exp decode: the producer routes each decode
     # rank only its slice (main-KV DCP runs, its GDN heads; compressed keys,
     # ring and PLE to all) into a dense compact staging space per rank, and
-    # the decode stages in 256-row pages (models/qwen4_exp/pd_route.py).
+    # the decode stages in 256-row pages (models/vllm/qwen4_exp/pd_route.py).
     # Empty (the default) broadcasts every page to every rank. Changes the
     # decode's staging carrier and repack program, so it joins the compile key.
     "QWEN4_EXP_PD_ROUTED_DST": env_str("QWEN4_EXP_PD_ROUTED_DST", ""),
     # "<main rows>,<copied rows>,<GDN pages>" (":" separates too) per staged
-    # repack program on a staged Qwen4Exp decode (models/qwen4_exp/
+    # repack program on a staged Qwen4Exp decode (models/vllm/qwen4_exp/
     # pd_staging.py parse_repack_shape). Empty (the default) is
     # 16384,16384,4. When the GDN pages cover every GDN owner, a load's first
     # program lands all GDN state and its later programs run a repack built
@@ -1927,7 +1954,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Both legs (q38 XFER S4): a staged decode's compressed-key pairs cross
     # once per decode host instead of once per rank. Page b of a tag's pair
     # space goes to rank b % TP; the ranks all-gather them in the L1-named
-    # step (models/qwen4_exp/pd_shared_compressed.py; needs
+    # step (models/vllm/qwen4_exp/pd_shared_compressed.py; needs
     # QWEN4_EXP_PD_SYNC_REPACK=1). Ported from the Qwen3.5 head-unique
     # transfer (3eeddf339).
     "QWEN4_EXP_PD_SHARED_COMPRESSED": env_bool("QWEN4_EXP_PD_SHARED_COMPRESSED"),
@@ -1938,7 +1965,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # only (q38 D-MK; FR1b c48 spent ~14 ms per step in 16 such all-reduces).
     "QWEN4_EXP_PD_BATCHED_ADMISSION": env_bool("QWEN4_EXP_PD_BATCHED_ADMISSION"),
     # A staged Qwen4Exp decode's admission and landing host work, faster with
-    # identical results (models/qwen4_exp/pd_staging.py): staging page
+    # identical results (models/vllm/qwen4_exp/pd_staging.py): staging page
     # counts computed once per (tokens, prefix) and per cache kind, reserve
     # scanning the free map once in numpy, the repack's row indices built from
     # per-load arrays shared by every layer, each repack program's index lists
@@ -1975,7 +2002,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # many block IDs per physical pool page. Every stage shares the block-ID
     # space but writes only its own groups' pages (2-4 of a block's 24), so
     # each stage maps a block ID to a page of its pool only while one of its
-    # own groups holds it (models/qwen4_exp/stage_pages.py). 1 is off.
+    # own groups holds it (models/vllm/qwen4_exp/stage_pages.py). 1 is off.
     "QWEN4_EXP_PP_LOGICAL_BLOCKS_FACTOR": env_int(
         "QWEN4_EXP_PP_LOGICAL_BLOCKS_FACTOR", 1
     ),
@@ -2464,6 +2491,31 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # per host and the others wait for its artifact. Off compiles every bucket
     # on every rank, sharing only through the Tier-2 cache.
     "TPU_PRECOMPILE_PEER_REPLAY": env_bool("TPU_PRECOMPILE_PEER_REPLAY", default=False),
+    # Also keep each compiled bucket in a store keyed by what decides the
+    # program (TPU compilation hash, vLLM's config hash, graph fingerprint,
+    # concrete inputs), not by vLLM's cache directory hash, and replay from it
+    # when that directory misses (see TpuCompilerAdaptor._store_path). Off by
+    # default: the key leaves out vLLM's env vars and traced-file contents, so
+    # its safety rests on custom ops baking in only config values, and the
+    # store has no eviction yet.
+    "TPU_ARTIFACT_STORE": env_bool("TPU_ARTIFACT_STORE", default=False),
+    # Keep the runner's helper graphs (logits, sampling, logprobs, placeholder
+    # substitution) in <VLLM_CACHE_ROOT>/tpu_helper_cache, so a later start, and
+    # under TPU_PRECOMPILE_PEER_REPLAY another rank of the host, replays them
+    # instead of lowering and compiling each shape again; see
+    # compilation/helper_cache.py. Off by default and with VLLM_DISABLE_COMPILE_CACHE.
+    "TPU_HELPER_COMPILE_CACHE": env_bool("TPU_HELPER_COMPILE_CACHE", default=False),
+    # q38 STARTUP-1 (port of silkyarora/disagg-1116startup-all; each default
+    # off, so an unset key runs the parent form's code). All three are in
+    # tpu_compiler's compile-key ignore set: none changes a compiled program.
+    # #2685: skip the profile run when every rank's KV block count is already
+    # pinned (num_gpu_blocks_override, e.g. by compact-mamba sizing).
+    "VLLM_TPU_Q38_STARTUP_SKIP_PROFILE": env_bool("VLLM_TPU_Q38_STARTUP_SKIP_PROFILE", default=False),
+    # #2833: spawn multiproc workers under a lock with enlarged spawn pipes and
+    # per-spawn (restored) binding env, so they import in parallel.
+    "VLLM_TPU_Q38_STARTUP_PARALLEL_SPAWN": env_bool("VLLM_TPU_Q38_STARTUP_PARALLEL_SPAWN", default=False),
+    # #3371: run a freshly compiled bucket from the artifact it just saved.
+    "VLLM_TPU_Q38_STARTUP_RELOAD_SAVED": env_bool("VLLM_TPU_Q38_STARTUP_RELOAD_SAVED", default=False),
     # Token-axis chunk size for the GLM-5.2 / DSv4 StreamIndex top-k kernel.
     # Cutting the flat token axis into `chunk_tokens`-sized pieces lets each
     # chunk's SparseCore top-k overlap the next chunk's TensorCore scoring.
@@ -2911,6 +2963,25 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_HD_STAGE_CPU": env_bool("VLLM_TPU_HD_STAGE_CPU", default=False),
     "VLLM_TPU_HD_REQVEC": env_bool("VLLM_TPU_HD_REQVEC", default=False),
     "VLLM_TPU_HD_AB": env_nonnegative_int("VLLM_TPU_HD_AB", 0),
+    # PD consumer workers (q38 B1L1 S3-MARKS, runner/s3_marks.py): host_phases
+    # sub-marks of the Stage-3 submit pass, the LANDX deferred repack and the
+    # early poll's submit-state broadcast, plus per-step landing classes and
+    # admission overruns in 'q38 S3MARKS' lines (log only; needs
+    # VLLM_TPU_HOST_PHASES). Host-only; keys the compile cache only when set.
+    "VLLM_TPU_S3_MARKS": env_bool("VLLM_TPU_S3_MARKS", default=False),
+    # q38 SVGAP-3 LAND-PACE (models/vllm/qwen4_exp/land_pace.py), engine core of a
+    # staged PD consumer with QWEN4_EXP_PD_LANDX_DEFER_REPACK: "<budget_tokens>[:<max_hold_steps>]".
+    # Each step names the held landed loads oldest first while their landed tokens
+    # stay within the budget (always at least one, and every load held max_hold_steps
+    # extra steps); the rest stay held for a later step. Empty / unset / "0" is off.
+    # Scheduler only: the repack programs and bytes are the same.
+    "VLLM_TPU_LAND_PACE": env_str("VLLM_TPU_LAND_PACE", ""),
+    # q38 SVGAP-3 VERIFY-ASYNC (models/vllm/qwen4_exp/verify_async.py): the staged
+    # decode's landing verify (QWEN4_EXP_PD_VERIFY_SPLIT_KEYS) dispatches the same
+    # read-back program on the same rows at the same point, copies its outputs to
+    # the host without blocking, and compares and logs on a verify thread. Host
+    # only; no program changes.
+    "VLLM_TPU_VERIFY_ASYNC": env_bool("VLLM_TPU_VERIFY_ASYNC", default=False),
     # Engine core: new requests are built (prompt copy + prefix-cache block
     # hashes) only while the main thread waits on the workers' tokens or an
     # empty input queue; the value caps a request's wait for that window in ms.
@@ -3044,6 +3115,26 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Log each rank's per-step host time by runner phase every N steps
     # (0 = off); runner/host_phases.py.
     "VLLM_TPU_HOST_PHASES": env_nonnegative_int("VLLM_TPU_HOST_PHASES", 0),
+    # q38 L4 D98 / X-H14-D98R (compilation/fast_compiled_call.py, port of IX
+    # QX_FAST_COMPILED_CALL / VLLM_TPU_T3_GUARD_MEMO / QX_TPU_DROP_GLOBAL_STATE_GUARD and
+    # MM FD-H option D; q38 IDLEHG-1 port from the hix form): eligible
+    # torch.compile(backend="tpu", fullgraph=True, dynamic=False) helpers dispatch their
+    # guard-checked cache entry's transformed code directly, skipping Dynamo's frame; any
+    # miss takes the normal call. Never compiles.
+    "VLLM_TPU_FAST_COMPILED_CALL": env_bool("VLLM_TPU_FAST_COMPILED_CALL", default=False),
+    # On top of the fast call: "1" memoizes the entry per argument signature (incl.
+    # storage_offset) and skips the guards on a memo hit; "check" also runs the guards
+    # on every hit and counts mismatches; "" / "0" off.
+    "VLLM_TPU_FAST_CALL_GUARD_MEMO": env_str("VLLM_TPU_FAST_CALL_GUARD_MEMO", ""),
+    # Compile those helpers without Dynamo's GLOBAL_STATE guard (same graphs).
+    "VLLM_TPU_FAST_CALL_DROP_GLOBAL_STATE": env_bool(
+        "VLLM_TPU_FAST_CALL_DROP_GLOBAL_STATE", default=False
+    ),
+    # With the fast call on: a per-rank D98FAST engagement line every N runner steps
+    # (0 = none).
+    "VLLM_TPU_FAST_CALL_LOG_EVERY": env_nonnegative_int(
+        "VLLM_TPU_FAST_CALL_LOG_EVERY", 200
+    ),
     # q38 SV-KNOB GIL-SW (core/host_knobs.py): the interpreter's thread switch
     # interval in microseconds for the engine core and the workers (0 = off;
     # 1..100000), and its in-process A/B windows in ms (0 = off; must divide
@@ -3141,6 +3232,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # free on every node with TPU devices; "reserved:<node>" to that node's
     # free cores only. Refused when the set is empty or off its node.
     "VLLM_TPU_CPU_PIN_ENGINE": env_str("VLLM_TPU_CPU_PIN_ENGINE", "off"),
+    # q38 SERVE r0pin (worker/cpu_pinning.py slice_cores; needs VLLM_TPU_CPU_PIN=slice):
+    # a CPU list (e.g. "0", "0-23"); every physical core holding one of them is left
+    # out of the worker slices and the engine reserve, keeping each slice's size, so
+    # naming one CPU of a core drops its SMT siblings too ("0" == "0,112" on a host
+    # whose sibling is cpu + 112; recipe EXTRA_SERVER_ENV lists cannot carry commas).
+    # Unset or empty (default) changes nothing. Host affinity only.
+    "VLLM_TPU_CPU_PIN_SKIP_CPUS": env_str("VLLM_TPU_CPU_PIN_SKIP_CPUS", ""),
+    # q38 SERVE r0pin mechanism check (worker/cpu_pinning.py irq_dump_lines; read-only,
+    # log-only): rank 0 logs /proc/interrupts and /proc/softirqs (gzip + base64, chunked
+    # 'CPU IRQ DUMP' lines) when its pinning is applied and then every N seconds. 0
+    # (default) starts nothing. Never changes IRQ affinity or any other host state.
+    "VLLM_TPU_CPU_IRQ_DUMP_S": env_float("VLLM_TPU_CPU_IRQ_DUMP_S", 0.0),
     # Log each worker's thread CPU placement every N seconds (0 = off).
     "VLLM_TPU_CPU_PROBE_S": env_float("VLLM_TPU_CPU_PROBE_S", 0.0),
     # Async scheduling: wait for the previous step's sampled-token copy after
@@ -3219,7 +3322,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # prefill engine): upload input_batch.token_ids_cpu_tensor from one of two
     # host copies used in turn instead of the tensor itself, which the next
     # step's _update_states rewrites before the input staging fence orders the
-    # upload (models/qwen4_exp/inputs.py begin_step). Host-only.
+    # upload (models/vllm/qwen4_exp/inputs.py begin_step). Host-only.
     "VLLM_TPU_TOKEN_STORE_UPLOAD_COPY": env_bool(
         "VLLM_TPU_TOKEN_STORE_UPLOAD_COPY", default=False
     ),

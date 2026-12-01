@@ -327,7 +327,7 @@ def test_l1live_pool32_live_rows_exact(monkeypatch, variant):
 def _ws(monkeypatch, dcp: int, nreq: int, live_reqs=None, mode: int = 2) -> dict:
     """One whole-step run (test_wholestep._run_c with the DCP-4 test's configuration, R = 4) at main-KV DCP `dcp`."""
     from tests.megakernel.test_wholestep import CTX_D4, D4_KW, _run_c
-    from vllm_torchtpu.models.qwen4_exp import pool_layout
+    from vllm_torchtpu.models.vllm.qwen4_exp import pool_layout
 
     if dcp > 1:
         monkeypatch.setenv(pool_layout.MAIN_KV_DCP_ENV, str(dcp))

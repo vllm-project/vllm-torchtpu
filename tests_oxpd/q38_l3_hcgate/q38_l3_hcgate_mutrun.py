@@ -26,8 +26,8 @@ TREE = os.path.abspath(os.path.join(HERE, "..", ".."))
 SRC = os.path.join(TREE, "src")
 F = {
     "hcd": "vllm_torchtpu/kernels/qwen4_exp/hc_decode.py",
-    "hc": "vllm_torchtpu/models/qwen4_exp/hyperconnection.py",
-    "eng": "vllm_torchtpu/models/qwen4_exp/hc_engagement.py",
+    "hc": "vllm_torchtpu/models/vllm/qwen4_exp/hyperconnection.py",
+    "eng": "vllm_torchtpu/models/vllm/qwen4_exp/hc_engagement.py",
     "tc": "vllm_torchtpu/compilation/tpu_compiler.py",
     "envs": "vllm_torchtpu/envs.py",
 }

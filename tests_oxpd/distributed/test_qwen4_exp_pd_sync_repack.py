@@ -13,7 +13,7 @@ import pickle
 from types import SimpleNamespace
 
 from vllm_torchtpu.distributed.kv_transfer.tpu_connector import TPUConnectorMetadata
-from vllm_torchtpu.models.qwen4_exp.pd_connector import (
+from vllm_torchtpu.models.vllm.qwen4_exp.pd_connector import (
     Qwen4ExpRaidenConnector,
     Qwen4ExpRaidenWorker,
     sync_repack_enabled,

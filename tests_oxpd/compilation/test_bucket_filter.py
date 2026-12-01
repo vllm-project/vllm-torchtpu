@@ -62,7 +62,7 @@ class Router(nn.Module):
 
     def __init__(self, config: VllmConfig) -> None:
         super().__init__()
-        from vllm_torchtpu.models.qwen4_exp import sequence_parallel as sp
+        from vllm_torchtpu.models.vllm.qwen4_exp import sequence_parallel as sp
 
         with set_current_vllm_config(config):
             self.replicated, self.sharded = self.build(config)
@@ -222,7 +222,7 @@ class PaddedSharded(nn.Module):
         super().__init__()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        from vllm_torchtpu.models.qwen4_exp import sequence_parallel as sp
+        from vllm_torchtpu.models.vllm.qwen4_exp import sequence_parallel as sp
 
         tokens = x.shape[0]
         torch._check(tokens % TP == 0)

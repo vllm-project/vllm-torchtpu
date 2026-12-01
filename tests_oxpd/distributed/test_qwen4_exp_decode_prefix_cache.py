@@ -131,8 +131,8 @@ def scheduler_plan(cfg):
         get_kv_cache_groups,
     )
 
-    from vllm_torchtpu.models.qwen4_exp.config import ensure_kv_group_size_rule
-    from vllm_torchtpu.models.qwen4_exp.pool_layout import pooled_cache_specs
+    from vllm_torchtpu.models.vllm.qwen4_exp.config import ensure_kv_group_size_rule
+    from vllm_torchtpu.models.vllm.qwen4_exp.pool_layout import pooled_cache_specs
 
     ensure_kv_group_size_rule()  # the platform installs it before planning
     layout, specs = pooled_cache_specs(cfg)
@@ -159,9 +159,9 @@ class Decode:
         from vllm.v1.core.kv_cache_manager import KVCacheManager
 
         from tests.distributed.test_tpu_connector import _make_vllm_config
-        from vllm_torchtpu.models.qwen4_exp import pd_staging
-        from vllm_torchtpu.models.qwen4_exp.pd import build_transfer_groups
-        from vllm_torchtpu.models.qwen4_exp.pd_connector import (
+        from vllm_torchtpu.models.vllm.qwen4_exp import pd_staging
+        from vllm_torchtpu.models.vllm.qwen4_exp.pd import build_transfer_groups
+        from vllm_torchtpu.models.vllm.qwen4_exp.pd_connector import (
             Qwen4ExpRaidenConnector,
         )
 
@@ -255,7 +255,7 @@ class Decode:
             "dst_dcp_size": 1,
         }
         if producer_hit:
-            from vllm_torchtpu.models.qwen4_exp.pd_staging import PRODUCER_HIT_PARAM
+            from vllm_torchtpu.models.vllm.qwen4_exp.pd_staging import PRODUCER_HIT_PARAM
 
             req.kv_transfer_params[PRODUCER_HIT_PARAM] = producer_hit
         self.hp[1000 + self.serial] = producer_hit
@@ -347,7 +347,7 @@ class Decode:
 
     def _produce(self, conv, prompt, n, staging, uuid):
         """The producer's staged rows for this load (zeros past ``n``)."""
-        from vllm_torchtpu.models.qwen4_exp.pd_staging import owner_kind
+        from vllm_torchtpu.models.vllm.qwen4_exp.pd_staging import owner_kind
 
         sb = self.src_block
         stage = np.zeros(staging.pages * sb, dtype=np.int64)
@@ -432,7 +432,7 @@ class Decode:
         """The MTP draft's cache owners in this decode's own plan (its
         scheduler groups and packed compressed slots, not the staging's
         view of them): name -> (group, row offset in the group's page)."""
-        from vllm_torchtpu.models.qwen4_exp.pd_staging import owner_kind
+        from vllm_torchtpu.models.vllm.qwen4_exp.pd_staging import owner_kind
 
         group_of = {
             name: gi
@@ -472,7 +472,7 @@ class Decode:
         """Mismatched draft rows this rank would read (q38 F2): main KV per
         DCP rank at its group's entry size, the packed compressed slot, and
         every ring row the repack copies, against the producer's values."""
-        from vllm_torchtpu.models.qwen4_exp.pd_staging import owner_kind
+        from vllm_torchtpu.models.vllm.qwen4_exp.pd_staging import owner_kind
 
         staging = self.ranks[rank]
         n = meta.num_tokens
@@ -638,7 +638,7 @@ def test_hit_is_the_shortest_token_group_hit_after_partial_eviction(kind):
 
 def pd_consumer_mtp_config(prefix_caching, mode, role="kv_consumer"):
     from tests.runner.test_qwen4_exp_offload import offload_config
-    from vllm_torchtpu.models.qwen4_exp import config as qconfig
+    from vllm_torchtpu.models.vllm.qwen4_exp import config as qconfig
 
     cfg = offload_config()  # TP8/EP8, FP8 KV, MTP K=3
     cfg.cache_config.enable_prefix_caching = prefix_caching
@@ -659,13 +659,13 @@ def pd_consumer_mtp_config(prefix_caching, mode, role="kv_consumer"):
 def test_admits_mtp_on_a_staged_decode_with_or_without_prefix_caching(
     prefix_caching, mode
 ):
-    from vllm_torchtpu.models.qwen4_exp.config import validate_config
+    from vllm_torchtpu.models.vllm.qwen4_exp.config import validate_config
 
     validate_config(pd_consumer_mtp_config(prefix_caching, mode))
 
 
 def test_still_rejects_mtp_on_a_producer_and_caching_without_align():
-    from vllm_torchtpu.models.qwen4_exp.config import validate_config
+    from vllm_torchtpu.models.vllm.qwen4_exp.config import validate_config
 
     with pytest.raises(ValueError, match="staged TP>1 decode"):
         validate_config(pd_consumer_mtp_config(True, "align", role="kv_producer"))
@@ -763,8 +763,8 @@ def test_zero_draft_kv_option_clears_only_the_landed_draft_rows(monkeypatch, zer
 def test_staged_clips_count_destination_pages_by_live_bytes():
     """dst_skip_bytes must be a whole multiple of the destination page's live
     bytes (Raiden controller): a trimmed compressed-key page counts 409,600."""
-    from vllm_torchtpu.models.qwen4_exp.pd_manifest import compressed_live_bytes
-    from vllm_torchtpu.models.qwen4_exp.pd_staging import owner_kind
+    from vllm_torchtpu.models.vllm.qwen4_exp.pd_manifest import compressed_live_bytes
+    from vllm_torchtpu.models.vllm.qwen4_exp.pd_staging import owner_kind
 
     decode = Decode(decode_config())
     staging = decode.ranks[0]
@@ -800,8 +800,8 @@ def test_draft_kv_ships_the_draft_and_every_rank_reads_the_producer_rows():
     """Byte identity of the draft's pages from producer to decode rows: main
     KV per DCP rank (split like a target layer's), its packed compressed slot
     and its whole ring, on all 8 ranks."""
-    from vllm_torchtpu.models.qwen4_exp.pd_staging import owner_kind
-    from vllm_torchtpu.models.qwen4_exp.pool_layout import pooled_cache_specs
+    from vllm_torchtpu.models.vllm.qwen4_exp.pd_staging import owner_kind
+    from vllm_torchtpu.models.vllm.qwen4_exp.pool_layout import pooled_cache_specs
 
     decode = Decode(decode_config())
     assert decode.draft_kv
@@ -863,7 +863,7 @@ def test_draft_kv_refuses_a_dcp_decode_without_mtp_kv_dcp(monkeypatch):
 def test_draft_kv_refuses_a_producer_plan_without_draft_owners(monkeypatch):
     """A producer plan with no draft pages (as without MTP on the producer)
     may not leave the decode's draft owners unlanded."""
-    from vllm_torchtpu.models.qwen4_exp import pd_staging
+    from vllm_torchtpu.models.vllm.qwen4_exp import pd_staging
 
     monkeypatch.setattr(
         pd_staging,
@@ -880,8 +880,8 @@ def test_draft_kv_refuses_a_decode_without_mtp():
     """No draft on this engine: nothing would land the producer's draft pages."""
     import torch
 
-    from vllm_torchtpu.models.qwen4_exp import pd_staging
-    from vllm_torchtpu.models.qwen4_exp.pd import build_transfer_groups
+    from vllm_torchtpu.models.vllm.qwen4_exp import pd_staging
+    from vllm_torchtpu.models.vllm.qwen4_exp.pd import build_transfer_groups
 
     cfg = decode_config()
     layout, native, _ = scheduler_plan(cfg)
@@ -987,7 +987,7 @@ def test_flag_off_ignores_a_published_producer_hit():
 
 @pytest.mark.usefixtures("engine_patches", "draft_kv")
 def test_draft_kv_warns_when_the_decode_prefix_cache_is_off(monkeypatch):
-    from vllm_torchtpu.models.qwen4_exp import pd_staging
+    from vllm_torchtpu.models.vllm.qwen4_exp import pd_staging
 
     seen = []
     monkeypatch.setattr(
@@ -1009,8 +1009,8 @@ def test_draft_kv_refuses_compressed_dcp(monkeypatch):
     staging repack lands them unsplit."""
     import torch
 
-    from vllm_torchtpu.models.qwen4_exp import pd_staging
-    from vllm_torchtpu.models.qwen4_exp.pd import build_transfer_groups
+    from vllm_torchtpu.models.vllm.qwen4_exp import pd_staging
+    from vllm_torchtpu.models.vllm.qwen4_exp.pd import build_transfer_groups
 
     monkeypatch.setenv("VLLM_TPU_QSA_COMPRESSED_DCP", "1")
     cfg = decode_config()

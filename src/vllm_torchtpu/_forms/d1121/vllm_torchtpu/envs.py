@@ -249,6 +249,7 @@ if TYPE_CHECKING:
     VLLM_TPU_PLE_HISTORY_ROW_KERNEL: bool = False
     VLLM_TPU_PLE_WRDEFER: str = "0"
     VLLM_TPU_PLE_UNIFORM_COND: bool = False
+    VLLM_TPU_PLE_CONV_HISTORY_FAST: bool = False
     TPU_MOE_SKIP_PADDED_TOKENS: bool = False
     TPU_MOE_HIERARCHICAL_EP: bool = False
     TPU_MOE_ROUTER_TOPK: str = "rowmax"
@@ -404,6 +405,10 @@ if TYPE_CHECKING:
     VLLM_TPU_WEIGHT_DIGEST_RANKS: str = ""
     VLLM_TPU_HOST_COPY_CHECK: bool = False
     VLLM_TPU_HOST_PHASES: int = 0
+    VLLM_TPU_FAST_COMPILED_CALL: bool = False
+    VLLM_TPU_FAST_CALL_GUARD_MEMO: str = ""
+    VLLM_TPU_FAST_CALL_DROP_GLOBAL_STATE: bool = False
+    VLLM_TPU_FAST_CALL_LOG_EVERY: int = 200
     VLLM_TPU_HOSTADMIT_PROBE: str = ""
     VLLM_TPU_HOSTADMIT_PYSPY: str = ""
     VLLM_TPU_HOSTADMIT_PYSPY_RANKS: str = "0"
@@ -760,13 +765,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_QSA_TOPK_STATS": env_nonnegative_int("VLLM_TPU_QSA_TOPK_STATS", 0),
     # Debug only: every target QSA layer keeps its first N selected-token rows
     # in a buffer, and the runner saves them on a few sampled verify steps
-    # (models/qwen4_exp/selection_dump.py). 0 (default) adds nothing to
+    # (models/vllm/qwen4_exp/selection_dump.py). 0 (default) adds nothing to
     # the program.
     "VLLM_TPU_QSA_SEL_DUMP": env_nonnegative_int("VLLM_TPU_QSA_SEL_DUMP", 0),
     # Debug only, "T:N": every target decoder layer keeps digests of its mixer
     # input, mixer output, MoE output and layer output in a buffer, and the
     # runner logs them on every rank after each of the first N steps of exactly
-    # T tokens (models/qwen4_exp/layer_digest.py). Unset (default) adds
+    # T tokens (models/vllm/qwen4_exp/layer_digest.py). Unset (default) adds
     # nothing to the program.
     "VLLM_TPU_LAYER_DIGEST": lambda: os.getenv("VLLM_TPU_LAYER_DIGEST", ""),
     # With VLLM_TPU_QSA_SEL_DUMP: "t0:dt:n" seconds after the first verify step
@@ -873,11 +878,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # device context can address ([host_ctx - K - ngram + 1, host_ctx), K = spec tokens) instead of
     # the whole [max_num_seqs, max_model_len] table every step (16 MiB at c1, ~2 ms of transfer);
     # "check" = both paths and log mismatches for the first 200 steps, then as "1"
-    # (models/qwen4_exp/inputs.py).
+    # (models/vllm/qwen4_exp/inputs.py).
     "VLLM_TPU_QWEN4_NGRAM_WINDOW": lambda: os.getenv("VLLM_TPU_QWEN4_NGRAM_WINDOW", ""),
     # Qwen4Exp: run the adapter's per-step input preparation (n-gram context,
     # speculative record, slots) as one compiled program instead of ~20 eager
-    # launches; models/qwen4_exp/inputs.py fused_step_inputs.
+    # launches; models/vllm/qwen4_exp/inputs.py fused_step_inputs.
     "VLLM_TPU_QWEN4_FUSED_PREP": env_bool("VLLM_TPU_QWEN4_FUSED_PREP"),
     # "check": compare the fused input preparation with the eager path on every
     # live step (counts logged every 500 checks); "fault": its positive control.
@@ -1328,6 +1333,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # uniform-window path (history for the T // window leading rows, static slices) and the
     # stock path; bitwise the stock op. Off = the stock op, no cond. Hashed (changes programs).
     "VLLM_TPU_PLE_UNIFORM_COND": env_bool("VLLM_TPU_PLE_UNIFORM_COND"),
+    # Qwen4-exp PLE short conv (request-owned history): skip history at tap
+    # distance 0 and gather only each request's first `distance` history rows
+    # for the others when requests * distance < token_count (bit-identical).
+    # q38 GLUED-1 PLEFAST port (default off).
+    "VLLM_TPU_PLE_CONV_HISTORY_FAST": env_bool("VLLM_TPU_PLE_CONV_HISTORY_FAST"),
     # Register the DeepSeek-V4 tokenizer that honors continue_final_message.
     # Off by default so tokenizer behavior matches stock vLLM; the DSv4
     # eval config turns it on, since a prefilled assistant turn needs it.
@@ -1576,7 +1586,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "QWEN4_EXP_PREFILL_SP": env_bool("QWEN4_EXP_PREFILL_SP"),
     # A TP>1 Qwen4Exp decode behind TP1 pipeline stages lands each load in a
     # staging carrier of the producer's page geometry, then repacks it
-    # (models/qwen4_exp/pd_staging.py). Bytes of that carrier per rank;
+    # (models/vllm/qwen4_exp/pd_staging.py). Bytes of that carrier per rank;
     # a load that does not fit recomputes on the decode.
     "QWEN4_EXP_PD_STAGING_BYTES": env_int("QWEN4_EXP_PD_STAGING_BYTES", 8 << 30),
     # Engine steps a staged decode holds a load's staging pages after its
@@ -1636,12 +1646,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # producer -> staged TP>1 Qwen4Exp decode: the producer routes each decode
     # rank only its slice (main-KV DCP runs, its GDN heads; compressed keys,
     # ring and PLE to all) into a dense compact staging space per rank, and
-    # the decode stages in 256-row pages (models/qwen4_exp/pd_route.py).
+    # the decode stages in 256-row pages (models/vllm/qwen4_exp/pd_route.py).
     # Empty (the default) broadcasts every page to every rank. Changes the
     # decode's staging carrier and repack program, so it joins the compile key.
     "QWEN4_EXP_PD_ROUTED_DST": env_str("QWEN4_EXP_PD_ROUTED_DST", ""),
     # "<main rows>,<copied rows>,<GDN pages>" (":" separates too) per staged
-    # repack program on a staged Qwen4Exp decode (models/qwen4_exp/
+    # repack program on a staged Qwen4Exp decode (models/vllm/qwen4_exp/
     # pd_staging.py parse_repack_shape). Empty (the default) is
     # 16384,16384,4. When the GDN pages cover every GDN owner, a load's first
     # program lands all GDN state and its later programs run a repack built
@@ -1687,7 +1697,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Both legs (q38 XFER S4): a staged decode's compressed-key pairs cross
     # once per decode host instead of once per rank. Page b of a tag's pair
     # space goes to rank b % TP; the ranks all-gather them in the L1-named
-    # step (models/qwen4_exp/pd_shared_compressed.py; needs
+    # step (models/vllm/qwen4_exp/pd_shared_compressed.py; needs
     # QWEN4_EXP_PD_SYNC_REPACK=1). Ported from the Qwen3.5 head-unique
     # transfer (3eeddf339).
     "QWEN4_EXP_PD_SHARED_COMPRESSED": env_bool("QWEN4_EXP_PD_SHARED_COMPRESSED"),
@@ -1698,7 +1708,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # only (q38 D-MK; FR1b c48 spent ~14 ms per step in 16 such all-reduces).
     "QWEN4_EXP_PD_BATCHED_ADMISSION": env_bool("QWEN4_EXP_PD_BATCHED_ADMISSION"),
     # A staged Qwen4Exp decode's admission and landing host work, faster with
-    # identical results (models/qwen4_exp/pd_staging.py): staging page
+    # identical results (models/vllm/qwen4_exp/pd_staging.py): staging page
     # counts computed once per (tokens, prefix) and per cache kind, reserve
     # scanning the free map once in numpy, the repack's row indices built from
     # per-load arrays shared by every layer, each repack program's index lists
@@ -1722,7 +1732,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # many block IDs per physical pool page. Every stage shares the block-ID
     # space but writes only its own groups' pages (2-4 of a block's 24), so
     # each stage maps a block ID to a page of its pool only while one of its
-    # own groups holds it (models/qwen4_exp/stage_pages.py). 1 is off.
+    # own groups holds it (models/vllm/qwen4_exp/stage_pages.py). 1 is off.
     "QWEN4_EXP_PP_LOGICAL_BLOCKS_FACTOR": env_int(
         "QWEN4_EXP_PP_LOGICAL_BLOCKS_FACTOR", 1
     ),
@@ -2650,6 +2660,26 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Log each rank's per-step host time by runner phase every N steps
     # (0 = off); runner/host_phases.py.
     "VLLM_TPU_HOST_PHASES": env_nonnegative_int("VLLM_TPU_HOST_PHASES", 0),
+    # q38 L4 D98 / X-H14-D98R (compilation/fast_compiled_call.py, port of IX
+    # QX_FAST_COMPILED_CALL / VLLM_TPU_T3_GUARD_MEMO / QX_TPU_DROP_GLOBAL_STATE_GUARD and
+    # MM FD-H option D; q38 IDLEHG-1 port from the hix form): eligible
+    # torch.compile(backend="tpu", fullgraph=True, dynamic=False) helpers dispatch their
+    # guard-checked cache entry's transformed code directly, skipping Dynamo's frame; any
+    # miss takes the normal call. Never compiles.
+    "VLLM_TPU_FAST_COMPILED_CALL": env_bool("VLLM_TPU_FAST_COMPILED_CALL", default=False),
+    # On top of the fast call: "1" memoizes the entry per argument signature (incl.
+    # storage_offset) and skips the guards on a memo hit; "check" also runs the guards
+    # on every hit and counts mismatches; "" / "0" off.
+    "VLLM_TPU_FAST_CALL_GUARD_MEMO": env_str("VLLM_TPU_FAST_CALL_GUARD_MEMO", ""),
+    # Compile those helpers without Dynamo's GLOBAL_STATE guard (same graphs).
+    "VLLM_TPU_FAST_CALL_DROP_GLOBAL_STATE": env_bool(
+        "VLLM_TPU_FAST_CALL_DROP_GLOBAL_STATE", default=False
+    ),
+    # With the fast call on: a per-rank D98FAST engagement line every N runner steps
+    # (0 = none).
+    "VLLM_TPU_FAST_CALL_LOG_EVERY": env_nonnegative_int(
+        "VLLM_TPU_FAST_CALL_LOG_EVERY", 200
+    ),
     # Host timeline of the admission path in profile windows, as
     # "<start_s>:<duration_s>[+...]" after the first Stage-3 load each process
     # sees ("" = off); runner/host_admit_probe.py.
@@ -2774,7 +2804,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # prefill engine): upload input_batch.token_ids_cpu_tensor from one of two
     # host copies used in turn instead of the tensor itself, which the next
     # step's _update_states rewrites before the input staging fence orders the
-    # upload (models/qwen4_exp/inputs.py begin_step). Host-only.
+    # upload (models/vllm/qwen4_exp/inputs.py begin_step). Host-only.
     "VLLM_TPU_TOKEN_STORE_UPLOAD_COPY": env_bool(
         "VLLM_TPU_TOKEN_STORE_UPLOAD_COPY", default=False
     ),

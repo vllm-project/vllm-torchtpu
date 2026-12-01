@@ -65,7 +65,7 @@ def _stub(mk_attn):
 
 
 def _forward(monkeypatch, stub, rows=None):
-    from vllm_torchtpu.models.qwen4_exp import mtp
+    from vllm_torchtpu.models.vllm.qwen4_exp import mtp
 
     md = types.SimpleNamespace(query_start_loc=torch.arange(5, dtype=torch.int32),
                                seq_lens=torch.tensor([10, 11, 12, 13], dtype=torch.int32),

@@ -98,7 +98,7 @@ def envset(monkeypatch):
 
 @pytest.fixture
 def fresh_shared(monkeypatch):
-    from vllm_torchtpu.models.qwen4_exp import qsa_rank_operands as ro
+    from vllm_torchtpu.models.vllm.qwen4_exp import qsa_rank_operands as ro
 
     monkeypatch.setattr(ro, "_SHARED", {})
     return ro
@@ -214,7 +214,7 @@ def _traced_two_layer(m1, m2, buckets):
     from torch import nn
     from vllm.compilation.backends import split_graph
 
-    from vllm_torchtpu.models.qwen4_exp.qsa import QSAMetadata
+    from vllm_torchtpu.models.vllm.qwen4_exp.qsa import QSAMetadata
 
     class Step(nn.Module):
         def __init__(self, a, b):
@@ -436,7 +436,7 @@ def test_engagement_lines(monkeypatch, fresh_shared, envset):
     """One plain logger.info line per process for each flag (every TP rank, as the O1s bind line): H-A at the first
     reuse of a shared rank tensor (two layers hold one object), never when off; the no-early-exit line only when set."""
     pytest.importorskip("torch_tpu")
-    from vllm_torchtpu.models.qwen4_exp import qsa as qsa_mod
+    from vllm_torchtpu.models.vllm.qwen4_exp import qsa as qsa_mod
 
     ro = fresh_shared
     seen = []

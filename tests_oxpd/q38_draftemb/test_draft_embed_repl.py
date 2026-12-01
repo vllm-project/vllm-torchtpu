@@ -166,7 +166,7 @@ def _holder(shard, repl):
 
 
 def _bind(holder):
-    from vllm_torchtpu.models.qwen4_exp import mtp
+    from vllm_torchtpu.models.vllm.qwen4_exp import mtp
 
     return mtp.Qwen4ExpMTP.bind_replicated_embedding(NS(model=holder))
 
@@ -178,7 +178,7 @@ IDS = torch.tensor([0, 3, 7, 8, 15, 33, 55, 56, 60, V - 1, -1, -7, V, V + 2, PER
 
 @pytest.mark.parametrize("ids_dtype", [torch.int64, torch.int32])
 def test_replicated_lookup_is_the_tp_summed_stock_lookup(monkeypatch, ids_dtype):
-    from vllm_torchtpu.models.qwen4_exp import mtp
+    from vllm_torchtpu.models.vllm.qwen4_exp import mtp
     from vllm_torchtpu.spec_decode.utils import gather_sharded_weight
 
     weight = _weight()
@@ -212,8 +212,8 @@ def cpu_vllm_config():
 
 
 def _predictor(monkeypatch, *, h8=False, repl=False):
-    from tests.models.qwen4_exp_test_utils import q4exp_text_config
-    from vllm_torchtpu.models.qwen4_exp import mtp
+    from tests.models.vllm.qwen4_exp_test_utils import q4exp_text_config
+    from vllm_torchtpu.models.vllm.qwen4_exp import mtp
 
     text = q4exp_text_config(
         hidden_size=H, hc_count=HC, hc_lowrank=4, vocab_size=V, num_hidden_layers=2
@@ -252,7 +252,7 @@ def _predictor(monkeypatch, *, h8=False, repl=False):
 
 
 def _forward_context(monkeypatch, rows):
-    from vllm_torchtpu.models.qwen4_exp import mtp
+    from vllm_torchtpu.models.vllm.qwen4_exp import mtp
 
     metadata = NS(
         query_start_loc=torch.arange(rows + 1),
@@ -309,7 +309,7 @@ def _run_stock(monkeypatch, predictor, shards, head):
 def _run_repl(monkeypatch, predictor, shards, head):
     import vllm.distributed as vd
 
-    from vllm_torchtpu.models.qwen4_exp import mtp
+    from vllm_torchtpu.models.vllm.qwen4_exp import mtp
 
     def no_all_reduce(x):
         raise AssertionError("DRAFT-2 (c) must issue no embedding all-reduce")
@@ -449,7 +449,7 @@ def test_census_draft_step_embedding_all_reduces(monkeypatch, variant, h8, repl,
     import vllm.distributed as vd
 
     from vllm_torchtpu.layers.adapter import tp_ar_decode
-    from vllm_torchtpu.models.qwen4_exp import mtp
+    from vllm_torchtpu.models.vllm.qwen4_exp import mtp
 
     weight = _weight(2)
     shards = [_shard(r, weight) for r in range(TP)]
@@ -577,7 +577,7 @@ def test_quantized_embedding_is_refused(monkeypatch, kind):
 
 @pytest.mark.usefixtures("cpu_vllm_config")
 def test_tp1_embedding_is_left_alone(monkeypatch):
-    from vllm_torchtpu.models.qwen4_exp import mtp
+    from vllm_torchtpu.models.vllm.qwen4_exp import mtp
 
     agreed = []
     monkeypatch.setattr(mtp, "agree_draft_embed_repl", lambda *a: agreed.append(a) or [a])
@@ -595,7 +595,7 @@ def test_tp1_embedding_is_left_alone(monkeypatch):
 def test_bind_shared_selection_runs_the_replicated_bind_first(monkeypatch):
     from tests.models.vllm.test_qwen4_exp_shared_selection_bind import TOKENS, _models
 
-    from vllm_torchtpu.models.qwen4_exp import mtp
+    from vllm_torchtpu.models.vllm.qwen4_exp import mtp
 
     weight = _weight(4)
     shards = [_shard(r, weight) for r in range(TP)]

@@ -729,8 +729,11 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 for chunk in range(first, stop)
             ]
 
-        for group in groups:
-            if group.sliding_window_size_in_chunks is not None:
+        # q38 DKV-E stage 2: the cached draft groups never shrink the target
+        # estimate (empty unless QWEN4_EXP_PD_DRAFT_CACHE=1).
+        draft = self.__dict__.get("_q38_draft_tier_cfg", ())
+        for index, group in enumerate(groups):
+            if group.sliding_window_size_in_chunks is not None or index in draft:
                 continue
             tpc = group.tokens_per_chunk
             first = num_local_tokens // tpc
@@ -1334,7 +1337,7 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
                 storage = tensor.untyped_storage()
                 pool_storages.setdefault(storage.data_ptr(), (storage, tensor.device))
 
-        from vllm_torchtpu.models.qwen4_exp.offload import is_qwen4_exp, pool_regions
+        from vllm_torchtpu.models.vllm.qwen4_exp.offload import is_qwen4_exp, pool_regions
 
         group_regions = None
         if tpu_envs.VLLM_TPU_OFFLOAD_TIER_CLASSES:

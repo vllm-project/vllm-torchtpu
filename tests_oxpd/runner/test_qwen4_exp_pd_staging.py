@@ -19,7 +19,7 @@ jnp = jax.numpy
 
 _PATH = (
     pathlib.Path(__file__).parents[2]
-    / "src/vllm_torchtpu/models/qwen4_exp/pd_staging.py"
+    / "src/vllm_torchtpu/models/vllm/qwen4_exp/pd_staging.py"
 )
 _spec = importlib.util.spec_from_file_location("pd_staging", _PATH)
 st = importlib.util.module_from_spec(_spec)

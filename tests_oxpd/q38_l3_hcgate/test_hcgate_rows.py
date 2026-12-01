@@ -529,7 +529,7 @@ def test_only_2d_inputs(m, monkeypatch):
 
 
 def test_engagement_counter_follows_the_gate(m, monkeypatch):
-    from vllm_torchtpu.models.qwen4_exp import hc_engagement as E
+    from vllm_torchtpu.models.vllm.qwen4_exp import hc_engagement as E
 
     E.reset()
     try:

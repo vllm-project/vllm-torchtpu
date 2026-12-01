@@ -3,7 +3,7 @@
 pool's 48 GiB cap (98,304 blocks, 8,929,245 tokens) unchanged, with the v4 member set and
 X-GLUE-1-D14 composed?
 
-Runs the real ``pooled_pool_blocks`` (models/qwen4_exp/config.py) on measured inputs:
+Runs the real ``pooled_pool_blocks`` (models/vllm/qwen4_exp/config.py) on measured inputs:
 
 * T98f j-abb1cbf2 decode pod.log, the 'Qwen4Exp unified pool sizing' lines (M; 8 / 8 ranks equal):
     base arm  hbm_limit=94.74GiB used=24.61GiB (scratch pool 1.12GiB) cap_available=63.67GiB -> 98304 blocks
@@ -32,7 +32,7 @@ os.environ["QWEN4_EXP_MAX_POOL_BYTES"] = str(51539607552)  # FINAL's decode rend
 os.environ.pop("QWEN4_EXP_POOL_HEADROOM_BYTES", None)
 os.environ.pop("QWEN4_EXP_POOL_GRAPH_COPIES", None)
 
-from vllm_torchtpu.models.qwen4_exp import config as qcfg  # noqa: E402
+from vllm_torchtpu.models.vllm.qwen4_exp import config as qcfg  # noqa: E402
 
 LIMIT = 94.74 * GiB
 SCRATCH = 1.12 * GiB

@@ -17,9 +17,9 @@ def test_request_indexing_across_host_lookup_compiles_all_buckets(fp8):
     from vllm.forward_context import override_forward_context
 
     from vllm_torchtpu.compilation.tpu_compiler import TpuCompilerAdaptor
-    from vllm_torchtpu.models.qwen4_exp.ple import token_requests
-    from vllm_torchtpu.models.qwen4_exp.ple_offload import host_lookup
-    from vllm_torchtpu.models.qwen4_exp.ple_storage import HostPLETable
+    from vllm_torchtpu.models.vllm.qwen4_exp.ple import token_requests
+    from vllm_torchtpu.models.vllm.qwen4_exp.ple_offload import host_lookup
+    from vllm_torchtpu.models.vllm.qwen4_exp.ple_storage import HostPLETable
 
     buckets = (8, 16, 32, 64, 128)
     compiler = TpuCompilerAdaptor()

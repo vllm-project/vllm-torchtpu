@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import torch
 from torch import nn
 
-from vllm_torchtpu.models.qwen4_exp import mtp as mtp_module
+from vllm_torchtpu.models.vllm.qwen4_exp import mtp as mtp_module
 
 WIDTH, TOKENS = 7, 16
 

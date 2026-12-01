@@ -9,7 +9,7 @@ import pytest
 import torch
 
 from tests.models.vllm.test_qwen4_exp_parallel import config
-from vllm_torchtpu.models.qwen4_exp.config import (
+from vllm_torchtpu.models.vllm.qwen4_exp.config import (
     max_qsa_speculative_tokens,
     mtp_layer_prefixes,
     native_cache_specs,
@@ -187,7 +187,7 @@ def test_pool_plan_covers_mtp_layers_with_uniform_pages(prefix):
     from vllm.v1.kv_cache_interface import MambaSpec
 
     from tests.runner.test_qwen4_exp_pool import pool_config
-    from vllm_torchtpu.models.qwen4_exp.pool_layout import pooled_cache_specs
+    from vllm_torchtpu.models.vllm.qwen4_exp.pool_layout import pooled_cache_specs
 
     cfg = pool_config(tp=8)
     cfg.cache_config.enable_prefix_caching = prefix
@@ -205,7 +205,7 @@ def test_pool_plan_covers_mtp_layers_with_uniform_pages(prefix):
 
 
 def test_checkpoint_names_map_onto_draft_modules():
-    from vllm_torchtpu.models.qwen4_exp.mtp import mtp_checkpoint_name
+    from vllm_torchtpu.models.vllm.qwen4_exp.mtp import mtp_checkpoint_name
 
     assert mtp_checkpoint_name("model.language_model.embed_tokens.weight") is None
     assert mtp_checkpoint_name("lm_head.weight") is None
@@ -220,7 +220,7 @@ def test_checkpoint_names_map_onto_draft_modules():
 
 
 def test_draft_quant_config_renames_only_mtp_layers():
-    from vllm_torchtpu.models.qwen4_exp.mtp import draft_quant_config
+    from vllm_torchtpu.models.vllm.qwen4_exp.mtp import draft_quant_config
 
     ignored = [
         "lm_head",
@@ -255,8 +255,8 @@ def cpu_vllm_config():
 def test_predictor_fuses_upstream_inputs_and_returns_both_streams(monkeypatch):
     from torch import nn
 
-    from tests.models.qwen4_exp_test_utils import q4exp_text_config
-    from vllm_torchtpu.models.qwen4_exp import mtp
+    from tests.models.vllm.qwen4_exp_test_utils import q4exp_text_config
+    from vllm_torchtpu.models.vllm.qwen4_exp import mtp
 
     text = q4exp_text_config(
         hidden_size=8, hc_count=4, hc_lowrank=4, vocab_size=16, num_hidden_layers=2
@@ -345,7 +345,7 @@ def test_predictor_fuses_upstream_inputs_and_returns_both_streams(monkeypatch):
 
 
 def test_ple_checkpoint_addressing_follows_read_offsets():
-    from vllm_torchtpu.models.qwen4_exp.model import ple_speculative_state
+    from vllm_torchtpu.models.vllm.qwen4_exp.model import ple_speculative_state
 
     assert ple_speculative_state(NS(mamba_ckpt_indices=None)) is None
     offsets = torch.zeros(32, dtype=torch.int32)
@@ -433,7 +433,7 @@ def test_ple_rollback_selects_last_accepted_window():
 
 
 def test_ngram_context_reads_device_verified_tokens():
-    from vllm_torchtpu.models.qwen4_exp.inputs import (
+    from vllm_torchtpu.models.vllm.qwen4_exp.inputs import (
         merge_recent_ngram_context,
     )
 
@@ -462,8 +462,8 @@ def test_draft_loads_every_checkpoint_mtp_tensor(monkeypatch):
     from torch import nn
     from vllm.config import CompilationMode
 
-    from tests.models.qwen4_exp_test_utils import q4exp_text_config
-    from vllm_torchtpu.models.qwen4_exp import model, mtp
+    from tests.models.vllm.qwen4_exp_test_utils import q4exp_text_config
+    from vllm_torchtpu.models.vllm.qwen4_exp import model, mtp
 
     text = q4exp_text_config(
         hidden_size=16,
@@ -585,7 +585,7 @@ def test_draft_loads_every_checkpoint_mtp_tensor(monkeypatch):
 
 
 def test_draft_drops_token_count_dependent_hc_tiles():
-    from vllm_torchtpu.models.qwen4_exp.mtp import draft_additional_config
+    from vllm_torchtpu.models.vllm.qwen4_exp.mtp import draft_additional_config
 
     target = {
         "qwen4_exp": {
@@ -612,8 +612,8 @@ def test_draft_rows_match_all_token_step_at_those_rows(monkeypatch):
     from torch import nn
     from vllm.config import CompilationMode
 
-    from tests.models.qwen4_exp_test_utils import q4exp_text_config
-    from vllm_torchtpu.models.qwen4_exp import model, mtp
+    from tests.models.vllm.qwen4_exp_test_utils import q4exp_text_config
+    from vllm_torchtpu.models.vllm.qwen4_exp import model, mtp
 
     text = q4exp_text_config(
         hidden_size=16,
@@ -754,7 +754,7 @@ def test_draft_rows_static_across_token_buckets():
     symbol to the bucket size. draft_rows must therefore not be dynamic, or
     bucket 256's program expects s64[256] rows while a step passes the
     request-sized ones (RuntimeProgramInputMismatch on TPU)."""
-    from vllm_torchtpu.models.qwen4_exp import mtp
+    from vllm_torchtpu.models.vllm.qwen4_exp import mtp
 
     assert "draft_rows" not in mtp.QWEN4_EXP_MTP_DYNAMIC_ARG_DIMS
     # Trace at tokens == rows: the worst case, duck sizing would share a
@@ -781,7 +781,7 @@ def test_megakernel_paths_keep_the_sink_layer_on_attend():
     writes in `attend`. `select_for_kernel` returns no selection, so it refuses the sink layer, and
     the served megakernel paths never take it: in-kernel attention is gated on
     `segment_call.attention_rows`, which neither MK segment object defines (default 0 -> attend)."""
-    from vllm_torchtpu.models.qwen4_exp.qsa import Qwen4ExpQSA
+    from vllm_torchtpu.models.vllm.qwen4_exp.qsa import Qwen4ExpQSA
 
     with pytest.raises(NotImplementedError, match="shared-selection"):
         Qwen4ExpQSA.select_for_kernel(NS(_selection_sink=torch.zeros(1, 1)), None, None, None)
@@ -801,8 +801,8 @@ def _tiny_draft(monkeypatch, *, pp: int, first_rank: bool):
     from torch import nn
     from vllm.config import CompilationMode
 
-    from tests.models.qwen4_exp_test_utils import q4exp_text_config
-    from vllm_torchtpu.models.qwen4_exp import model, mtp
+    from tests.models.vllm.qwen4_exp_test_utils import q4exp_text_config
+    from vllm_torchtpu.models.vllm.qwen4_exp import model, mtp
 
     text = q4exp_text_config(
         hidden_size=16, hc_count=4, hc_lowrank=4, vocab_size=32, num_attention_heads=4,
@@ -928,7 +928,7 @@ def test_prefill_only_validation_accepts_the_qwen_drafts_ring():
     that declares nothing keeps the FullAttentionSpec-only rule."""
     from vllm.v1.kv_cache_interface import CircularBufferSpec, FullAttentionSpec, MLAAttentionSpec
 
-    from vllm_torchtpu.models.qwen4_exp.mtp import Qwen4ExpMTP
+    from vllm_torchtpu.models.vllm.qwen4_exp.mtp import Qwen4ExpMTP
     from vllm_torchtpu.spec_decode.eagle3 import Eagle3Proposer
 
     assert Qwen4ExpMTP.prefill_only_kv_spec_types == (FullAttentionSpec, CircularBufferSpec)

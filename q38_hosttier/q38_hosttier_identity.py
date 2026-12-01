@@ -76,7 +76,7 @@ def kv_transfer(arm, cpu_bytes):
     if arm == "offload":
         return offload
     pd = {"kv_connector": "Qwen4ExpRaidenConnector",
-          "kv_connector_module_path": "vllm_torchtpu.models.qwen4_exp.pd_connector",
+          "kv_connector_module_path": "vllm_torchtpu.models.vllm.qwen4_exp.pd_connector",
           "kv_role": "kv_producer", "kv_port": 14579}
     return {"kv_connector": "TPUMultiConnector",
             "kv_connector_module_path": "vllm_torchtpu.distributed.kv_transfer.tpu_multi_connector",

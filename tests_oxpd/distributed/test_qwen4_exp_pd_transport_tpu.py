@@ -52,12 +52,12 @@ def _run_role(role: str, exchange: Path) -> None:
     from tests.runner.test_qwen4_exp_pd_manifest import live_pool
     from vllm_torchtpu.distributed.kv_transfer.connector_metadata import SendMeta
     from vllm_torchtpu.distributed.kv_transfer.tpu_connector import _Stage3LoadMeta
-    from vllm_torchtpu.models.qwen4_exp.pd import build_transfer_groups
-    from vllm_torchtpu.models.qwen4_exp.pd_connector import (
+    from vllm_torchtpu.models.vllm.qwen4_exp.pd import build_transfer_groups
+    from vllm_torchtpu.models.vllm.qwen4_exp.pd_connector import (
         Qwen4ExpRaidenWorker,
         QwenPagePlan,
     )
-    from vllm_torchtpu.models.qwen4_exp.pd_manifest import (
+    from vllm_torchtpu.models.vllm.qwen4_exp.pd_manifest import (
         build_transfer_manifest,
         measure_transfer_layout,
     )

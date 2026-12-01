@@ -89,7 +89,7 @@ def held_spec_types() -> list[type]:
     (``CircularBufferSpec`` keeps its one block)."""
     from vllm.v1.kv_cache_interface import CircularBufferSpec, FullAttentionSpec
 
-    from vllm_torchtpu.models.qwen4_exp import config as qconfig
+    from vllm_torchtpu.models.vllm.qwen4_exp import config as qconfig
 
     return [
         sub

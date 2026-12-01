@@ -13,7 +13,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from vllm_torchtpu.models.qwen4_exp.pd_manifest import qwen_staging_hints
+from vllm_torchtpu.models.vllm.qwen4_exp.pd_manifest import qwen_staging_hints
 
 MAX_LEN = 262_144  # the served --max-model-len
 BLOCK = 3_200  # the TP1 producer's page tokens
@@ -215,7 +215,7 @@ def manifest(stage=1):
 
 
 def pc():
-    return pytest.importorskip("vllm_torchtpu.models.qwen4_exp.pd_connector")
+    return pytest.importorskip("vllm_torchtpu.models.vllm.qwen4_exp.pd_connector")
 
 
 def register(w, engine, m):

@@ -150,8 +150,13 @@ def fused_layer_write(
     run_starts: jax.Array | None = None,
     run_lengths: jax.Array | None = None,
     run_length: int = 1,
+    step_plan=None,
 ) -> jax.Array:
     """Write main KV, compressed pairs and rings of one layer in place.
+
+    ``step_plan`` (q38 QSAGLUE-2, VLLM_TPU_QSA_STEP_PLAN; the LEAN writer only):
+    the work lists' table-free parts are the plan's ``lean_main`` /
+    ``lean_comp`` sites (``lean_main_fields`` / ``lean_comp_fields``).
 
     ``main_rows`` are packed rows already moved to ``main_slot``'s head
     pair (``None``: whole rows). ``comp_pair`` indexes
@@ -181,7 +186,9 @@ def fused_layer_write(
             comp_write=comp_write, comp_mask=comp_mask, comp_values=comp_values,
             ring=ring, tags=tags, ring_ids=ring_ids, run_starts=run_starts,
             run_lengths=run_lengths, run_length=run_length,
+            **({"step_plan": step_plan} if step_plan is not None else {}),
         )
+    # A step plan records no writer lists off the LEAN writer (qsa_step_plan).
     tokens = len(main_rows)
     page_rows = pool.shape[1]
     width = pool.shape[-1]
@@ -459,6 +466,50 @@ def fused_layer_write(
     )
 
 
+def lean_uses_runs(run_starts, run_length: int, tokens: int) -> bool:
+    return run_starts is not None and run_length > 1 and tokens >= run_length
+
+
+def lean_main_fields(main_offset, main_valid, run_starts, run_lengths, run_length, tokens,
+                     page_rows):
+    """``_lean_layer_write``'s table-free main-KV lists (the step plan's
+    ``lean_main`` site): ``(valid, offset)``, plus ``(first, run_ok, in_run,
+    run_offset)`` with runs. ``run_ok`` is ``run_live`` without its page and
+    duplicate terms; ``in_run[t, r]`` marks token ``t`` inside run ``r``."""
+    main_valid = main_valid.astype(jnp.int32)
+    offset = (main_offset % page_rows).astype(jnp.int32)
+    if not lean_uses_runs(run_starts, run_length, tokens):
+        return main_valid, offset
+    span = jnp.arange(run_length, dtype=jnp.int32)
+    first = jnp.clip(run_starts.astype(jnp.int32), 0, tokens - run_length)
+    members = first[:, None] + span[None]
+    run_ok = (
+        (run_lengths == run_length)
+        & (run_starts + run_length <= tokens)
+        & jnp.all(main_valid[members] != 0, axis=1)
+        & jnp.all(offset[members] == offset[first][:, None] + span[None], axis=1)
+    )
+    token = jnp.arange(tokens, dtype=jnp.int32)[:, None]
+    in_run = (token >= first[None]) & (token < first[None] + run_length)
+    return main_valid, offset, first, run_ok, in_run, offset[first]
+
+
+def lean_comp_fields(comp_write, comp_mask, width):
+    """``_lean_layer_write``'s table-free compressed lists (the step plan's
+    ``lean_comp`` site): ``(write, mode, mask_flat, take)``."""
+    comp_tokens = len(comp_write)
+    comp_write = comp_write.astype(jnp.int32)
+    comp_mask = comp_mask.astype(jnp.int32)
+    comp_full = (comp_mask[:, 0] != 0) & (comp_mask[:, 1] != 0)
+    comp_mode = jnp.where(comp_write != 0, jnp.where(comp_full, 1, 2), 0)
+    comp_mode = comp_mode.astype(jnp.int32)
+    comp_take = jnp.where(
+        (comp_mask != 0) | (comp_mode[:, None] == 1), jnp.int32(1), jnp.int32(0)
+    )
+    comp_take = jnp.broadcast_to(comp_take[:, :, None], (comp_tokens, 2, width))
+    return comp_write, comp_mode, comp_mask.reshape(-1), comp_take
+
+
 def _lean_layer_write(
     pool: jax.Array,
     *,
@@ -477,6 +528,7 @@ def _lean_layer_write(
     run_starts: jax.Array | None = None,
     run_lengths: jax.Array | None = None,
     run_length: int = 1,
+    step_plan=None,
 ) -> jax.Array:
     """``fused_layer_write`` with compacted work lists (q38mm DSTOCK-B lean writer, LEAN_ENV).
 
@@ -496,20 +548,63 @@ def _lean_layer_write(
     paired = main_slot is not None
     keep = main_keep_mask(main_slot) if paired else 0
 
-    main_valid = main_valid.astype(jnp.int32)
-    page_safe = jnp.where(main_valid != 0, main_page, 0).astype(jnp.int32)
-    offset = (main_offset % page_rows).astype(jnp.int32)
-    # Duplicate destinations among valid rows (none in a well-formed step)
-    # keep their order through serial writes.
-    flat = jnp.where(
-        main_valid != 0, page_safe * page_rows + offset, -1 - jnp.arange(tokens)
-    )
-    ordered = jnp.sort(flat)
-    duplicate = jnp.any((ordered[1:] == ordered[:-1]) & (ordered[1:] >= 0))
-    unique = jnp.logical_not(duplicate).astype(jnp.int32).reshape(1)
-
-    use_runs = run_starts is not None and run_length > 1 and tokens >= run_length
-    if use_runs:
+    if step_plan is not None:
+        # q38 QSAGLUE-2 (VLLM_TPU_QSA_STEP_PLAN): the table-free lists from the
+        # plan; the page-dependent terms (page_safe, the duplicate check, the
+        # runs' page test) stay here. Bool / int32 values equal the path below.
+        plan_main = step_plan.site(
+            "lean_main",
+            lambda: lean_main_fields(
+                main_offset, main_valid, run_starts, run_lengths, run_length, tokens, page_rows
+            ),
+        )
+        main_valid, offset = plan_main[0], plan_main[1]
+        page_safe = jnp.where(main_valid != 0, main_page, 0).astype(jnp.int32)
+        flat = jnp.where(
+            main_valid != 0, page_safe * page_rows + offset, -1 - jnp.arange(tokens)
+        )
+        ordered = jnp.sort(flat)
+        duplicate = jnp.any((ordered[1:] == ordered[:-1]) & (ordered[1:] >= 0))
+        unique = jnp.logical_not(duplicate).astype(jnp.int32).reshape(1)
+        if lean_uses_runs(run_starts, run_length, tokens):
+            first, run_ok, in_run, run_offset = plan_main[2:]
+            span = jnp.arange(run_length, dtype=jnp.int32)
+            members = first[:, None] + span[None]
+            run_live = (
+                run_ok
+                & jnp.all(page_safe[members] == page_safe[first][:, None], axis=1)
+                & (unique[0] != 0)
+            )
+            covered = jnp.any(run_live[None] & in_run, axis=1)
+            row_valid = jnp.where(covered, 0, main_valid)
+            run_page = page_safe[first]
+        else:
+            first = run_page = run_offset = jnp.zeros((1,), jnp.int32)
+            run_live = jnp.zeros((1,), jnp.bool_)
+            row_valid = main_valid
+        # q38 QSAFAM-3 R2 fix: the kernel below reads ``use_runs`` to issue the
+        # run DMAs, so it must stay the same boolean as on the default path.
+        # (QSAGLUE-2 set it to None here: no run was ever written while the
+        # covered rows were still dropped from ``row_valid``; smk4 class R2.)
+        use_runs = lean_uses_runs(run_starts, run_length, tokens)
+        plan_lists = True
+    else:
+        plan_lists = False
+        main_valid = main_valid.astype(jnp.int32)
+        page_safe = jnp.where(main_valid != 0, main_page, 0).astype(jnp.int32)
+        offset = (main_offset % page_rows).astype(jnp.int32)
+        # Duplicate destinations among valid rows (none in a well-formed step)
+        # keep their order through serial writes.
+        flat = jnp.where(
+            main_valid != 0, page_safe * page_rows + offset, -1 - jnp.arange(tokens)
+        )
+        ordered = jnp.sort(flat)
+        duplicate = jnp.any((ordered[1:] == ordered[:-1]) & (ordered[1:] >= 0))
+        unique = jnp.logical_not(duplicate).astype(jnp.int32).reshape(1)
+        use_runs = run_starts is not None and run_length > 1 and tokens >= run_length
+    if plan_lists:
+        pass
+    elif use_runs:
         assert run_lengths is not None
         span = jnp.arange(run_length, dtype=jnp.int32)
         first = jnp.clip(run_starts.astype(jnp.int32), 0, tokens - run_length)
@@ -540,16 +635,26 @@ def _lean_layer_write(
     runs = len(first)
 
     comp_tokens = len(comp_pair)
-    comp_write = comp_write.astype(jnp.int32)
-    comp_mask = comp_mask.astype(jnp.int32)
-    comp_safe = jnp.where(comp_write != 0, comp_pair, 0).astype(jnp.int32)
-    comp_page = comp_safe // page_rows
-    comp_offset = comp_safe % page_rows
-    comp_full = (comp_mask[:, 0] != 0) & (comp_mask[:, 1] != 0)
-    # 0: skip; 1: write both halves; 2: read, merge one half, write.
-    comp_mode = jnp.where(comp_write != 0, jnp.where(comp_full, 1, 2), 0)
-    comp_mode = comp_mode.astype(jnp.int32)
-    comp_mask_flat = comp_mask.reshape(-1)
+    plan_take = None
+    if step_plan is not None:
+        # q38 QSAGLUE-2: the compressed lists' table-free parts from the plan.
+        comp_write, comp_mode, comp_mask_flat, plan_take = step_plan.site(
+            "lean_comp", lambda: lean_comp_fields(comp_write, comp_mask, width)
+        )
+        comp_safe = jnp.where(comp_write != 0, comp_pair, 0).astype(jnp.int32)
+        comp_page = comp_safe // page_rows
+        comp_offset = comp_safe % page_rows
+    else:
+        comp_write = comp_write.astype(jnp.int32)
+        comp_mask = comp_mask.astype(jnp.int32)
+        comp_safe = jnp.where(comp_write != 0, comp_pair, 0).astype(jnp.int32)
+        comp_page = comp_safe // page_rows
+        comp_offset = comp_safe % page_rows
+        comp_full = (comp_mask[:, 0] != 0) & (comp_mask[:, 1] != 0)
+        # 0: skip; 1: write both halves; 2: read, merge one half, write.
+        comp_mode = jnp.where(comp_write != 0, jnp.where(comp_full, 1, 2), 0)
+        comp_mode = comp_mode.astype(jnp.int32)
+        comp_mask_flat = comp_mask.reshape(-1)
     comp_values = jnp.pad(
         comp_values.astype(jnp.bfloat16),
         ((0, 0), (0, 0), (0, width - comp_values.shape[-1])),
@@ -570,10 +675,13 @@ def _lean_layer_write(
     )
     ring_ids = ring_ids.astype(jnp.int32)
 
-    comp_take = jnp.where(
-        (comp_mask != 0) | (comp_mode[:, None] == 1), jnp.int32(1), jnp.int32(0)
-    )
-    comp_take = jnp.broadcast_to(comp_take[:, :, None], (comp_tokens, 2, width))
+    if plan_take is not None:
+        comp_take = plan_take
+    else:
+        comp_take = jnp.where(
+            (comp_mask != 0) | (comp_mode[:, None] == 1), jnp.int32(1), jnp.int32(0)
+        )
+        comp_take = jnp.broadcast_to(comp_take[:, :, None], (comp_tokens, 2, width))
     ring_any = jnp.any(ring_ids > 0).astype(jnp.int32).reshape(1)
 
     def kernel(

@@ -11,7 +11,7 @@ import pytest
 import torch
 
 from vllm_torchtpu import envs
-from vllm_torchtpu.models.qwen4_exp.model import Qwen4ExpBackbone
+from vllm_torchtpu.models.vllm.qwen4_exp.model import Qwen4ExpBackbone
 
 
 class _HC:
@@ -165,7 +165,7 @@ def test_defer_combine_flag_alone_keeps_every_step_and_no_reread(monkeypatch):
 
 def test_combine_mix_picks_the_reread_op(monkeypatch):
     """GatedResidual.combine_mix(reread=True) runs next_hc's reread prologue op on the fused prefill path."""
-    from vllm_torchtpu.models.qwen4_exp import hyperconnection as H
+    from vllm_torchtpu.models.vllm.qwen4_exp import hyperconnection as H
 
     calls = []
     next_hc = SimpleNamespace(
@@ -194,7 +194,7 @@ class _Stop(Exception):
 def test_decoder_layer_passes_reread_on_the_deferred_boundary(monkeypatch, flag):
     """Qwen4ExpDecoderLayer.forward's pending branch asks combine_mix for the reread prologue exactly when
     TPU_QWEN4_HC_PREFILL_DEFER_WHOLE is set."""
-    from vllm_torchtpu.models.qwen4_exp.model import Qwen4ExpDecoderLayer
+    from vllm_torchtpu.models.vllm.qwen4_exp.model import Qwen4ExpDecoderLayer
 
     monkeypatch.setattr(envs, "TPU_QWEN4_HC_PREFILL_DEFER_WHOLE", flag)
     seen = []

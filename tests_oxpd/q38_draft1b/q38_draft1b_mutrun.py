@@ -25,7 +25,7 @@ E3 = "src/vllm_torchtpu/spec_decode/eagle3.py"
 ENVS = "src/vllm_torchtpu/envs.py"
 TC = "src/vllm_torchtpu/compilation/tpu_compiler.py"
 REF_E3 = "tests/q38_draft1b/eagle3_ref_9b8d39a74.py.txt"
-MTPF = "src/vllm_torchtpu/models/qwen4_exp/mtp.py"
+MTPF = "src/vllm_torchtpu/models/vllm/qwen4_exp/mtp.py"
 
 U = "tests/q38_draft1b/test_draft1b_units.py"
 S = "tests/q38_draft1b/test_draft1b_stagea.py"

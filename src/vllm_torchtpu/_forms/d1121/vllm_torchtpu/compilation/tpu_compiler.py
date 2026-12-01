@@ -384,6 +384,13 @@ _TPU_COMPILE_ENV_IGNORED = {
     "QWEN4_EXP_PD_EARLY_POLL",
     # Per-step host phase logging (runner/host_phases.py).
     "VLLM_TPU_HOST_PHASES",
+    # q38 L4 D98 / X-H14-D98R direct cache-entry dispatch, guard memo, GLOBAL_STATE guard
+    # filter and engagement log: host-side dispatch of the same compiled programs
+    # (compilation/fast_compiled_call.py; q38 IDLEHG-1 port from the hix form).
+    "VLLM_TPU_FAST_COMPILED_CALL",
+    "VLLM_TPU_FAST_CALL_GUARD_MEMO",
+    "VLLM_TPU_FAST_CALL_DROP_GLOBAL_STATE",
+    "VLLM_TPU_FAST_CALL_LOG_EVERY",
     # Last pipeline stage replies from the output thread (host only;
     # runner/pp_last_async_output.py).
     "VLLM_TPU_PP_LAST_ASYNC_OUTPUT",
@@ -558,7 +565,7 @@ _RUNTIME_CACHE_KEY_PATHS = (
     "vllm_torchtpu/models/vllm/kimi_k3/collective_ops.py",
     "vllm_torchtpu/models/vllm/kimi_k3/layers.py",
     # Model-owned pooled cache geometry changes graph argument extents.
-    "vllm_torchtpu/models/qwen4_exp/pool_layout.py",
+    "vllm_torchtpu/models/vllm/qwen4_exp/pool_layout.py",
 )
 
 # vLLM-Omni diffusion code, dropped from the hashed set above. Diffusion
@@ -654,6 +661,32 @@ def _tpu_compile_env_factors() -> dict[str, Any]:
             logger.warning(
                 "Skipping TPU compile environment variable %s: %s", name, exc
             )
+    # q38 MOE1P PRIME-EARLY (layers/adapter/fused_moe_decode.py prime_early_enabled): not registered in envs.py; keys the
+    # cache only when set, so an unset key leaves the factors unchanged.
+    pe = os.environ.get("FUSED_MOE_DECODE_KERNEL_PRIME_EARLY", "").strip()
+    if pe:
+        factors["FUSED_MOE_DECODE_KERNEL_PRIME_EARLY"] = pe
+    # q38 BFMOE AR2D-PAD (layers/adapter/fused_moe_decode.py ar2d_pad_enabled): same pattern, keyed only when set.
+    ap = os.environ.get("FUSED_MOE_DECODE_KERNEL_AR2D_PAD", "").strip()
+    if ap:
+        factors["FUSED_MOE_DECODE_KERNEL_AR2D_PAD"] = ap
+    asp = os.environ.get("FUSED_MOE_DECODE_KERNEL_AR2D_SPLIT", "").strip()
+    if asp:
+        factors["FUSED_MOE_DECODE_KERNEL_AR2D_SPLIT"] = asp
+    rs2 = os.environ.get("FUSED_MOE_DECODE_KERNEL_ROW_RS_2D", "").strip()
+    if rs2:
+        factors["FUSED_MOE_DECODE_KERNEL_ROW_RS_2D"] = rs2
+    # q38 MOED-2 ROW-EXIT (layers/adapter/fused_moe_decode.py row_exit_mode): same pattern, keyed only when set.
+    rx = os.environ.get("FUSED_MOE_DECODE_ROW_EXIT", "").strip()
+    if rx:
+        factors["FUSED_MOE_DECODE_ROW_EXIT"] = rx
+    # q38 L3 D62(b) MFC-AR (kernels/collectives/moe_ar_h8.py): the MoE partial + outside all-reduce bucket threshold
+    # (and its reducer, VLLM_TPU_MOE_DECODE_AR_REDUCE) changes the fused MoE decode op's programs at buckets >= it:
+    # keyed only when set (unset imports nothing, keys unchanged).
+    if os.environ.get("VLLM_TPU_MOE_DECODE_AR_H8_MIN_ROWS", "").strip():
+        from vllm_torchtpu.kernels.collectives import moe_ar_h8
+
+        factors.update(moe_ar_h8.compile_factors())
     # q38 AR-FIX decode TP all-reduce kernel (layers/adapter/tp_ar_decode.py; BLSTACK-H8 port onto Benliang Wang's
     # d523c2ce0): not registered in envs.py, so the loop above never sees it; it keys the cache only when set. Import
     # only when the flag is set (q38 INT-4, ffd6a8c81): compile_factors() is {} whenever it is empty, so unset leaves
@@ -662,6 +695,14 @@ def _tpu_compile_env_factors() -> dict[str, Any]:
         from vllm_torchtpu.kernels.collectives import tp8_ar_decode_fn
 
         factors.update(tp8_ar_decode_fn.compile_factors())
+    # q38 FP4D (layers/adapter/fused_moe_decode.py FP4_EXPERTS_ENV): unregistered, so it keys the cache only when set;
+    # unset leaves the factors unchanged.
+    if os.environ.get("VLLM_TPU_FP4_DECODE_EXPERTS", "").strip():
+        factors["VLLM_TPU_FP4_DECODE_EXPERTS"] = os.environ["VLLM_TPU_FP4_DECODE_EXPERTS"].strip()
+    # q38 GLUED-1 PLEFAST (port of SB1-3-PORT fixup D for this one key): VLLM_TPU_PLE_CONV_HISTORY_FAST changes the
+    # traced short_conv, so it keys the cache when set; unset, the env factors equal the parent form's.
+    if not os.environ.get("VLLM_TPU_PLE_CONV_HISTORY_FAST", "").strip():
+        factors.pop("VLLM_TPU_PLE_CONV_HISTORY_FAST", None)
     return factors
 
 

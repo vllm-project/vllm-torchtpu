@@ -844,7 +844,7 @@ def test_may_reorder_batch_check_runs_upstream_and_verifies(lever, monkeypatch):
 
 
 def _adapter():
-    from vllm_torchtpu.models.qwen4_exp.inputs import Qwen4ExpAdapter
+    from vllm_torchtpu.models.vllm.qwen4_exp.inputs import Qwen4ExpAdapter
 
     ad = Qwen4ExpAdapter.__new__(Qwen4ExpAdapter)
     ad.attention_prefix = "model.layers.3"

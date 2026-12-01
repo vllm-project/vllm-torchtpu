@@ -87,7 +87,7 @@ class _Pred:
     """Predictor-shaped stub; `forward` IS `Qwen4ExpMultiTokenPredictor.forward`."""
 
     def __init__(self, emb, attn, tail):
-        from vllm_torchtpu.models.qwen4_exp.mtp import Qwen4ExpMultiTokenPredictor
+        from vllm_torchtpu.models.vllm.qwen4_exp.mtp import Qwen4ExpMultiTokenPredictor
 
         self.forward = types.MethodType(Qwen4ExpMultiTokenPredictor.forward, self)
         self.meta_i32 = False
@@ -161,7 +161,7 @@ class World:
         monkeypatch.setattr(da, "_gather", lambda vec: self.spmd.run(list(vec), lambda slots: [slots] * len(slots)))
         from vllm import forward_context as vfc
 
-        from vllm_torchtpu.models.qwen4_exp import mtp
+        from vllm_torchtpu.models.vllm.qwen4_exp import mtp
 
         get = lambda: self.spmd.tl.ctx  # noqa: E731
         monkeypatch.setattr(mtp, "get_forward_context", get)
@@ -336,7 +336,7 @@ def _setup_dcp(monkeypatch, D):
     l1c._interpret_keep_params(monkeypatch)
     l1c._route_any_dcp(monkeypatch)
     if D > 1:
-        from vllm_torchtpu.models.qwen4_exp import pool_layout
+        from vllm_torchtpu.models.vllm.qwen4_exp import pool_layout
 
         monkeypatch.setenv(pool_layout.MAIN_KV_DCP_ENV, str(D))
 

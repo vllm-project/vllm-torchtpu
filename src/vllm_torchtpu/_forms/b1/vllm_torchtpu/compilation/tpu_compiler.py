@@ -9,6 +9,7 @@ pipeline. Each shape bucket gets its own compiled executable.
 import contextlib
 import copy
 import dataclasses
+import gc
 import glob
 import hashlib
 import importlib.util
@@ -19,6 +20,7 @@ import re
 import shutil
 import threading
 import time
+import uuid
 from collections.abc import Callable
 from importlib import metadata as importlib_metadata
 from pathlib import Path
@@ -222,6 +224,20 @@ _TPU_COMPILE_ENV_IGNORED = {
     # q38 SV-PAIR: EngineCore / API-server process CPU affinity only
     # (worker/cpu_pinning.py).
     "VLLM_TPU_CPU_PIN_ENGINE",
+    # q38 SERVE r0pin: worker / engine CPU affinity only; read solely by
+    # worker/cpu_pinning.py (skip_cpus -> slice_cores), never by model, kernel or
+    # compile code, so it cannot change a compiled program (proof: SERVE-LEAD-5
+    # r0pin compile-hash identity leg, key off vs on).
+    "VLLM_TPU_CPU_PIN_SKIP_CPUS",
+    # q38 SERVE r0pin: read solely by worker/cpu_pinning.py (slice_cores / plan /
+    # engine_target) to size the worker slices and the engine reserve; affinity is
+    # applied by cpu_pinning.apply() after compile_or_warm_up_model has compiled
+    # every program (worker/tpu_worker.py), so it cannot change a compiled program
+    # (proof: SERVE-LEAD-6 r0pin compile-hash identity leg, RESERVE 2 vs 24).
+    "VLLM_TPU_CPU_PIN_RESERVE",
+    # q38 SERVE r0pin mechanism check: log-only /proc/interrupts + /proc/softirqs
+    # dump thread on rank 0 (worker/cpu_pinning.py irq_dump_lines); host reads only.
+    "VLLM_TPU_CPU_IRQ_DUMP_S",
     # Raiden KV-transfer orchestration/identity only; consumed at serving time
     # by the KV connector and never affect the compiled graph.
     # TPU_RAIDEN_ADVERTISE_HOST is the pod IP in the P/D recipes, so hashing it
@@ -237,6 +253,16 @@ _TPU_COMPILE_ENV_IGNORED = {
     "TPU_PARALLEL_PRECOMPILE",
     "TPU_PRECOMPILE_BIGGEST_FIRST",
     "TPU_PRECOMPILE_PEER_REPLAY",
+    # Where artifacts are looked up, not what is compiled.
+    "TPU_ARTIFACT_STORE",
+    # Where helper artifacts are looked up, not what is compiled.
+    "TPU_HELPER_COMPILE_CACHE",
+    # q38 STARTUP-1 keys (default off): whether a freshly compiled bucket runs
+    # from its saved artifact, whether a pinned KV size skips the profile run,
+    # and how multiproc workers are spawned. No compiled program changes.
+    "VLLM_TPU_Q38_STARTUP_RELOAD_SAVED",
+    "VLLM_TPU_Q38_STARTUP_SKIP_PROFILE",
+    "VLLM_TPU_Q38_STARTUP_PARALLEL_SPAWN",
     # KV-transfer wiring: ports, socket paths, staging pool, pool sizes,
     # timeouts. Same reasoning as the Raiden group above. Every registry
     # entry not named here joins the cache key, so omitting these would
@@ -316,6 +342,13 @@ _TPU_COMPILE_ENV_IGNORED = {
     "QWEN4_EXP_PD_EARLY_POLL",
     # Per-step host phase logging (runner/host_phases.py).
     "VLLM_TPU_HOST_PHASES",
+    # q38 L4 D98 / X-H14-D98R direct cache-entry dispatch, guard memo, GLOBAL_STATE guard
+    # filter and engagement log: host-side dispatch of the same compiled programs
+    # (compilation/fast_compiled_call.py; q38 IDLEHG-1 port from the hix form).
+    "VLLM_TPU_FAST_COMPILED_CALL",
+    "VLLM_TPU_FAST_CALL_GUARD_MEMO",
+    "VLLM_TPU_FAST_CALL_DROP_GLOBAL_STATE",
+    "VLLM_TPU_FAST_CALL_LOG_EVERY",
     # q38 SV-KNOB GIL-SW: the interpreter's thread switch interval and its A/B
     # windows, set per process at its first step (core/host_knobs.py).
     "VLLM_TPU_HOST_SWITCH_US",
@@ -369,6 +402,11 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_GC_WORKER",
     "VLLM_TPU_GC_WORKER_LOG",
     "VLLM_TPU_KVL_INWAIT",
+    # q38 SVGAP-3 LAND-PACE (which step names a held landed load; scheduler only)
+    # and VERIFY-ASYNC (when the landing verify's read-back is waited for and
+    # compared; the same read program): host only, every program is the same.
+    "VLLM_TPU_LAND_PACE",
+    "VLLM_TPU_VERIFY_ASYNC",
     # Decode host-cycle diet (q38 SV-HOSTDIET, runner/hostdiet.py): host only,
     # every program and input is the same.
     "VLLM_TPU_HD_MARKS",
@@ -535,7 +573,7 @@ _RUNTIME_CACHE_KEY_PATHS = (
     "vllm_torchtpu/models/vllm/kimi_k3/collective_ops.py",
     "vllm_torchtpu/models/vllm/kimi_k3/layers.py",
     # Model-owned pooled cache geometry changes graph argument extents.
-    "vllm_torchtpu/models/qwen4_exp/pool_layout.py",
+    "vllm_torchtpu/models/vllm/qwen4_exp/pool_layout.py",
 )
 
 # vLLM-Omni diffusion code, dropped from the hashed set above. Diffusion
@@ -626,6 +664,32 @@ def _tpu_compile_env_factors() -> dict[str, Any]:
             logger.warning(
                 "Skipping TPU compile environment variable %s: %s", name, exc
             )
+    # q38 MOE1P PRIME-EARLY (layers/adapter/fused_moe_decode.py prime_early_enabled): not registered in envs.py; keys the
+    # cache only when set, so an unset key leaves the factors unchanged.
+    pe = os.environ.get("FUSED_MOE_DECODE_KERNEL_PRIME_EARLY", "").strip()
+    if pe:
+        factors["FUSED_MOE_DECODE_KERNEL_PRIME_EARLY"] = pe
+    # q38 BFMOE AR2D-PAD (layers/adapter/fused_moe_decode.py ar2d_pad_enabled): same pattern, keyed only when set.
+    ap = os.environ.get("FUSED_MOE_DECODE_KERNEL_AR2D_PAD", "").strip()
+    if ap:
+        factors["FUSED_MOE_DECODE_KERNEL_AR2D_PAD"] = ap
+    asp = os.environ.get("FUSED_MOE_DECODE_KERNEL_AR2D_SPLIT", "").strip()
+    if asp:
+        factors["FUSED_MOE_DECODE_KERNEL_AR2D_SPLIT"] = asp
+    rs2 = os.environ.get("FUSED_MOE_DECODE_KERNEL_ROW_RS_2D", "").strip()
+    if rs2:
+        factors["FUSED_MOE_DECODE_KERNEL_ROW_RS_2D"] = rs2
+    # q38 MOED-2 ROW-EXIT (layers/adapter/fused_moe_decode.py row_exit_mode): same pattern, keyed only when set.
+    rx = os.environ.get("FUSED_MOE_DECODE_ROW_EXIT", "").strip()
+    if rx:
+        factors["FUSED_MOE_DECODE_ROW_EXIT"] = rx
+    # q38 L3 D62(b) MFC-AR (kernels/collectives/moe_ar_h8.py): the MoE partial + outside all-reduce bucket threshold
+    # (and its reducer, VLLM_TPU_MOE_DECODE_AR_REDUCE) changes the fused MoE decode op's programs at buckets >= it:
+    # keyed only when set (unset imports nothing, keys unchanged).
+    if os.environ.get("VLLM_TPU_MOE_DECODE_AR_H8_MIN_ROWS", "").strip():
+        from vllm_torchtpu.kernels.collectives import moe_ar_h8
+
+        factors.update(moe_ar_h8.compile_factors())
     # q38 AR-FIX decode TP all-reduce kernel (layers/adapter/tp_ar_decode.py; BLSTACK-H8 port onto Benliang Wang's
     # d523c2ce0): not registered in envs.py, so the loop above never sees it; it keys the cache only when set. Import
     # only when the flag is set (q38 INT-4, ffd6a8c81): compile_factors() is {} whenever it is empty, so unset leaves
@@ -640,12 +704,31 @@ def _tpu_compile_env_factors() -> dict[str, Any]:
                  "VLLM_TPU_QSA_DCP_FUSED_MERGE"):
         if os.environ.get(name, "").strip():
             factors[name] = os.environ[name].strip()
+    # q38 QSAGLUE-1 keys (kernels/qwen4_exp/qsa_glue_keys.ENV_KEYS): unregistered, so they
+    # key the cache only when set; unset leaves the factors unchanged.
+    for name in ("VLLM_TPU_QSA_STEP_PLAN", "VLLM_TPU_QSA_UNION_META_FIRST",
+                 "VLLM_TPU_QSA_SELECTED_SELECTS"):
+        if os.environ.get(name, "").strip():
+            factors[name] = os.environ[name].strip()
     # q38 QSAF (kernels/qwen4_exp/qsa_fused_union_keys.py): VLLM_TPU_QSA_DECODE_FUSED_UNION(_ISSUE) are not registered in
     # envs.py either; they key the cache only when the lever is on, so a tree carrying QSAF with it off keeps every key.
     if os.environ.get("VLLM_TPU_QSA_DECODE_FUSED_UNION", "") or os.environ.get("VLLM_TPU_QSA_DECODE_FUSED_UNION_ISSUE", ""):
         from vllm_torchtpu.kernels.qwen4_exp import qsa_fused_union_keys
 
         factors.update(qsa_fused_union_keys.compile_factors())
+    # q38 B1L1 S3-MARKS (runner/s3_marks.py): log-only host sub-marks. The key is registered in envs.py, so the loop
+    # above sees it; it keys the cache only when set (a non-empty value), so a run with it unset keeps every env
+    # factor of the parent.
+    if not os.environ.get("VLLM_TPU_S3_MARKS", "").strip():
+        factors.pop("VLLM_TPU_S3_MARKS", None)
+    # q38 FP4D (layers/adapter/fused_moe_decode.py FP4_EXPERTS_ENV): unregistered, so it keys the cache only when set;
+    # unset leaves the factors unchanged.
+    if os.environ.get("VLLM_TPU_FP4_DECODE_EXPERTS", "").strip():
+        factors["VLLM_TPU_FP4_DECODE_EXPERTS"] = os.environ["VLLM_TPU_FP4_DECODE_EXPERTS"].strip()
+    # q38 GLUED-1 PLEFAST (port of SB1-3-PORT fixup D for this one key): VLLM_TPU_PLE_CONV_HISTORY_FAST changes the
+    # traced short_conv, so it keys the cache when set; unset, the env factors equal the parent b1's.
+    if not os.environ.get("VLLM_TPU_PLE_CONV_HISTORY_FAST", "").strip():
+        factors.pop("VLLM_TPU_PLE_CONV_HISTORY_FAST", None)
     return factors
 
 
@@ -840,8 +923,21 @@ class TpuCompilerAdaptor(CompilerInterface):
     name = "tpu"
 
     def __init__(self):
+        # Run a freshly compiled bucket from the artifact it just saved (see
+        # `compile`); helper graphs turn this off (compilation/helper_cache.py).
+        self.reload_saved = True
         self.cache_dir: str | None = None
         self._disable_cache = False
+        # compute_tpu_compilation_hash of this run, set by compute_hash, which
+        # vLLM calls before compiling. Part of the artifact store key.
+        self._tpu_hash: str | None = None
+        # vLLM's config hash of this run (VllmConfig.compute_hash), also set
+        # by compute_hash. Part of the artifact store key: custom ops close
+        # over config values the graph cannot show (e.g. the RPA kernel's
+        # sm_scale, soft cap, sliding window and q/k/v scales behind an opaque
+        # op name), and it covers the parallel layout, which the TPU hash
+        # does not beyond the DP size.
+        self._config_hash: str | None = None
 
     def initialize_cache(
         self, cache_dir: str, disable_cache: bool = False, prefix: str = ""
@@ -851,7 +947,76 @@ class TpuCompilerAdaptor(CompilerInterface):
 
     def compute_hash(self, vllm_config: VllmConfig) -> str:
         """Hash TPU runtime sources that sit behind custom-op boundaries."""
-        return compute_tpu_compilation_hash(vllm_config)
+        self._tpu_hash = compute_tpu_compilation_hash(vllm_config)
+        # q38 STARTUP-1: only the artifact store uses it, so off computes nothing.
+        self._config_hash = (
+            vllm_config.compute_hash() if envs.TPU_ARTIFACT_STORE else None
+        )
+        return self._tpu_hash
+
+    def _store_path(
+        self,
+        key: str,
+        graph: fx.GraphModule,
+        example_inputs: list[Any],
+        was_wrapped: bool,
+        fingerprint: str | None,
+    ) -> str | None:
+        """Where the artifact store keeps this bucket, or None if it is off.
+
+        The store (TPU_ARTIFACT_STORE) keys an artifact by what decides the
+        compiled program -- this run's TPU compilation hash (kernel sources
+        behind custom ops, compiler versions and flags, TPU env), vLLM's
+        config hash (model, cache, parallel, compilation and the other
+        configs: values custom ops bake into the program without showing them
+        in the graph), the graph fingerprint, the concrete inputs and vLLM's
+        per-(bucket, subgraph) key. vLLM's cache directory hash covers all of
+        that plus vLLM's compile-relevant env vars and the contents of the
+        files Dynamo traced; when only those change, vLLM's directory misses
+        but the store still holds the artifact, and the bucket is replayed
+        instead of traced, lowered and compiled again. An edit to a traced
+        file that changes a value baked into a custom op without changing the
+        graph is therefore not caught -- one reason the store is opt-in.
+
+        The store sits next to vLLM's `torch_compile_cache` (under
+        VLLM_CACHE_ROOT), so it is archived and restored with it.
+        """
+        if not envs.TPU_ARTIFACT_STORE or self._tpu_hash is None:
+            return None
+        if self._config_hash is None:
+            return None
+        if fingerprint is None or self.cache_dir is None:
+            return None
+        rank_dir = os.path.dirname(os.path.normpath(self.cache_dir))
+        if re.fullmatch(r"rank_\d+_\d+", os.path.basename(rank_dir)) is None:
+            return None
+        torch_compile_cache = os.path.dirname(os.path.dirname(rank_dir))
+        root = os.path.join(os.path.dirname(torch_compile_cache), "tpu_artifact_store")
+
+        def meta(value: Any) -> Any:
+            if isinstance(value, torch.Tensor):
+                return (
+                    str(value.dtype),
+                    tuple(int(d) for d in value.shape),
+                    tuple(int(d) for d in value.stride()),
+                    int(value.storage_offset()),
+                )
+            if isinstance(value, (bool, int, float, str)):
+                return value
+            return type(value).__name__
+
+        factors = json.dumps(
+            [
+                self._tpu_hash,
+                self._config_hash,
+                key,
+                fingerprint,
+                [meta(value) for value in example_inputs],
+                was_wrapped,
+            ],
+            default=str,
+        )
+        return os.path.join(root, hashlib.sha256(factors.encode()).hexdigest())
 
     @staticmethod
     def _unwrap_compiled_fn(compiled_fn):
@@ -1080,14 +1245,29 @@ class TpuCompilerAdaptor(CompilerInterface):
     def _link_artifact(src: str, dst: str) -> bool:
         """Make `dst` the same file as `src`: a hard link, a copy if `src`
         is on another filesystem. True if `dst` now exists."""
-        tmp = f"{dst}.{os.getpid()}.tmp"
+        # Unique per attempt: ranks on hosts sharing a cache root can share a
+        # PID, and a shared name could make the copy fallback write through
+        # another rank's hard link.
+        # q38 STARTUP-1: with TPU_ARTIFACT_STORE off this is the parent's code.
+        store = envs.TPU_ARTIFACT_STORE
+        tmp = f"{dst}.{uuid.uuid4().hex}.tmp" if store else f"{dst}.{os.getpid()}.tmp"
         try:
+            # Already linked (e.g. a bucket replayed from the store): rename
+            # onto a link of the same file is a no-op that would leave `tmp`.
+            if store:
+                with contextlib.suppress(OSError):
+                    if os.path.samefile(src, dst):
+                        return True
             os.makedirs(os.path.dirname(dst), exist_ok=True)
             try:
                 os.link(src, tmp)
             except OSError:
                 shutil.copyfile(src, tmp)
             os.replace(tmp, dst)
+            # rename(2) leaves both names when they are one file already.
+            if store:
+                with contextlib.suppress(OSError):
+                    os.remove(tmp)
             return True
         except Exception as e:
             logger.warning(
@@ -1152,10 +1332,24 @@ class TpuCompilerAdaptor(CompilerInterface):
         peer = None
         fingerprint = (
             _graph_fingerprint(graph)
-            if caching and envs.TPU_PRECOMPILE_PEER_REPLAY
+            if caching and (envs.TPU_PRECOMPILE_PEER_REPLAY or envs.TPU_ARTIFACT_STORE)
             else None
         )
-        if fingerprint is not None:
+        store_path = (
+            self._store_path(key, graph, example_inputs, was_wrapped, fingerprint)
+            if caching and key is not None
+            else None
+        )
+        # The artifact store first: a hit needs no waiting and no compile.
+        if store_path is not None and os.path.exists(store_path):
+            stored = self._replay(store_path, graph, was_wrapped, fingerprint)
+            if stored is not None:
+                peer = (stored, store_path)
+                logger.info_once(
+                    "[TpuCompilerAdaptor] q38 STARTUP-1 TPU_ARTIFACT_STORE: buckets "
+                    "replay from the artifact store"
+                )
+        if peer is None and fingerprint is not None and envs.TPU_PRECOMPILE_PEER_REPLAY:
             assert key is not None
             peer = self._replay_from_peer(key, graph, was_wrapped, fingerprint)
         if peer is not None:
@@ -1177,6 +1371,8 @@ class TpuCompilerAdaptor(CompilerInterface):
             idxx_record.on_peer(peer_path, save_path, self.cache_dir, handle is not None)
             # q38 QSAF-INT: the peer artifact's QSAF trace record (no-op with the key off).
             qsaf_record.on_peer(peer_path, save_path, self.cache_dir, handle is not None)
+            if store_path is not None and peer_path != store_path:
+                self._link_artifact(peer_path, store_path)
             if was_wrapped:
                 compiled_fn = self._unwrap_compiled_fn(compiled_fn)
             if size is not None:
@@ -1218,12 +1414,42 @@ class TpuCompilerAdaptor(CompilerInterface):
                 # q38 QSAF-INT: this process's QSAF trace record next to the artifact
                 # (no-op with the key off).
                 qsaf_record.on_saved(save_path, self.cache_dir, "compiled")
+                if store_path is not None:
+                    self._link_artifact(save_path, store_path)
         elif caching:
             logger.info(
                 "[TpuCompilerAdaptor] No serializable artifact for range %s; "
                 "it will be recompiled on the next start",
                 compile_range,
             )
+        # q38 STARTUP-1 (#3371, VLLM_TPU_Q38_STARTUP_RELOAD_SAVED, default off): off keeps the
+        # parent's in-process result (and its `entry` reference).
+        reload_saved = self.reload_saved and envs.VLLM_TPU_Q38_STARTUP_RELOAD_SAVED
+        if reload_saved:
+            del entry
+
+        # Run the artifact just saved, not the in-process compile result: the
+        # latter keeps device tensors alive once it has run, which a runnable
+        # rebuilt from the artifact does not. That HBM would otherwise count
+        # against the KV budget measured after the profile run, so a rank that
+        # compiled the profile bucket sizes a smaller KV cache than one that
+        # replayed or loaded it -- across the ranks of one start under peer
+        # replay, and between a cold start and the warm start after it, whose
+        # different block counts then give the backbone a different
+        # compile-cache key. The rebuilt runnable is what replaying ranks and
+        # warm starts run.
+        if handle is not None and reload_saved:
+            reloaded = self._replay(handle[1], graph, was_wrapped, fingerprint)
+            if reloaded is not None:
+                compiled_fn = (
+                    self._unwrap_compiled_fn(reloaded) if was_wrapped else reloaded
+                )
+                # The in-process result holds reference cycles.
+                gc.collect()
+                logger.info_once(
+                    "[TpuCompilerAdaptor] q38 STARTUP-1 RELOAD_SAVED: fresh buckets "
+                    "run from their saved artifacts"
+                )
 
         # Offer this bucket to later traces of the same model, so a graph that
         # refuses it reuses this runnable instead of building a second
@@ -1287,16 +1513,30 @@ class TpuCompilerAdaptor(CompilerInterface):
             compiled_fn, entry = self._run_backend(graph, example_inputs)
             # Self-heal: overwrite the artifact vLLM will hand us again next
             # run. Without this a single stale entry recompiles forever.
-            if (
+            saved = (
                 entry is not None
                 and self.cache_dir is not None
                 and not self._disable_cache
-            ):
-                if self._save_handle(key, path, entry, graph, was_wrapped, fingerprint):
-                    # q38 IDXXLINE: rewrite the record with the recompile's trace.
-                    idxx_record.on_saved(path, self.cache_dir, "recompiled")
-                    # q38 QSAF-INT: rewrite the QSAF record with the recompile's trace.
-                    qsaf_record.on_saved(path, self.cache_dir, "recompiled")
+                and self._save_handle(key, path, entry, graph, was_wrapped, fingerprint)
+            )
+            if saved:
+                # q38 IDXXLINE: rewrite the record with the recompile's trace.
+                idxx_record.on_saved(path, self.cache_dir, "recompiled")
+                # q38 QSAF-INT: rewrite the QSAF record with the recompile's trace.
+                qsaf_record.on_saved(path, self.cache_dir, "recompiled")
+            # q38 STARTUP-1 (#3371, VLLM_TPU_Q38_STARTUP_RELOAD_SAVED, default off): off keeps the
+            # parent's in-process result (and its `entry` reference).
+            reload_on = envs.VLLM_TPU_Q38_STARTUP_RELOAD_SAVED
+            if reload_on:
+                del entry
+            if saved and reload_on:
+                # As in `compile`: run the artifact just saved, not the
+                # in-process result, so a start that recompiled a stale
+                # artifact holds no extra HBM either.
+                reloaded = self._replay(path, graph, was_wrapped, fingerprint)
+                if reloaded is not None:
+                    compiled_fn = reloaded
+                    gc.collect()
 
         if was_wrapped:
             compiled_fn = self._unwrap_compiled_fn(compiled_fn)

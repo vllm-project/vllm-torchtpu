@@ -19,7 +19,7 @@ import sys
 import tempfile
 
 ROOT = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else ".")
-MTP = "src/vllm_torchtpu/models/qwen4_exp/mtp.py"
+MTP = "src/vllm_torchtpu/models/vllm/qwen4_exp/mtp.py"
 ENVS = "src/vllm_torchtpu/envs.py"
 UTILS = "src/vllm_torchtpu/spec_decode/utils.py"
 ASM = "src/vllm_torchtpu/spec_decode/draft_asm.py"
@@ -175,7 +175,7 @@ def main():
     if os.path.exists(os.path.join(ROOT, "pyproject.toml")):
         shutil.copy(os.path.join(ROOT, "pyproject.toml"), work)
     probe = subprocess.run(
-        [sys.executable, "-c", "import os, vllm_torchtpu.models.qwen4_exp.mtp as m; "
+        [sys.executable, "-c", "import os, vllm_torchtpu.models.vllm.qwen4_exp.mtp as m; "
          "print(os.path.realpath(m.__file__))"],
         cwd=work, env=dict(os.environ, PYTHONPATH=os.path.join(work, "src"), JAX_PLATFORMS="cpu"),
         capture_output=True, text=True, timeout=900)

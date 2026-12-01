@@ -7,8 +7,8 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from tests.models.qwen4_exp_test_utils import q4exp_text_config
-from vllm_torchtpu.models.qwen4_exp.inputs import (
+from tests.models.vllm.qwen4_exp_test_utils import q4exp_text_config
+from vllm_torchtpu.models.vllm.qwen4_exp.inputs import (
     Qwen4ExpAdapter,
     dummy_query_lengths,
     ngram_context_from_store,
@@ -70,7 +70,7 @@ def test_reordered_history_slots_and_group_tables_are_independent(
     # The model owns lookup. Async sampling can leave the current CPU slot
     # stale, so the boundary must consume substituted device IDs and the
     # committed history, not reconstruct the current token from the store.
-    from vllm_torchtpu.models.qwen4_exp.model import Qwen4ExpBackbone
+    from vllm_torchtpu.models.vllm.qwen4_exp.model import Qwen4ExpBackbone
 
     hidden = torch.zeros((8, 2))
     lookup = Mock(return_value=raw)
@@ -145,7 +145,7 @@ def test_old_model_has_no_adapter():
 def test_profile_binds_state_and_uses_serving_dtypes_and_full_work(monkeypatch, tp):
     from contextlib import nullcontext
 
-    from vllm_torchtpu.models.qwen4_exp import inputs
+    from vllm_torchtpu.models.vllm.qwen4_exp import inputs
 
     # This fixture supplies native owners; pooled dummy ownership is covered
     # by test_qwen4_exp_pool with the real pooled-cache adapter.
@@ -301,7 +301,7 @@ def test_ngram_window_matches_full_store(spec):
     a window one token too narrow is caught."""
     import numpy as np
 
-    from vllm_torchtpu.models.qwen4_exp.inputs import (
+    from vllm_torchtpu.models.vllm.qwen4_exp.inputs import (
         ngram_context_from_window,
         ngram_window_from_host,
     )
@@ -342,7 +342,7 @@ def test_fused_prepare_inputs_matches_eager(
     import numpy as np
 
     from vllm_torchtpu import envs
-    from vllm_torchtpu.models.qwen4_exp import inputs as inputs_mod
+    from vllm_torchtpu.models.vllm.qwen4_exp import inputs as inputs_mod
 
     rows, max_reqs, max_len, num_tokens = 4, 6, 64, 16
     rng = np.random.default_rng(spec * 10 + pooled)

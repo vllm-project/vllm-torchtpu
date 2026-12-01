@@ -12,7 +12,7 @@ import pytest
 import torch
 import torch._dynamo
 
-from vllm_torchtpu.models.qwen4_exp import pdense_engagement as E
+from vllm_torchtpu.models.vllm.qwen4_exp import pdense_engagement as E
 
 
 def _call_site(x):

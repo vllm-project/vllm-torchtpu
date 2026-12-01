@@ -121,4 +121,4 @@ HIT vllm_torchtpu/structured_decoding/structured_decoding_manager.py:233 def mas
 HIT vllm_torchtpu/structured_decoding/structured_decoding_manager.py:262 def mask_spec_logits (future) not-a-runtime-global ['GrammarOutput'] TYPE_CHECKING-only ['GrammarOutput']
 HIT vllm_torchtpu/structured_decoding/structured_decoding_manager.py:81 def prepare_structured_decoding_input (future) not-a-runtime-global ['GrammarOutput'] TYPE_CHECKING-only ['GrammarOutput']
 SUMMARY hits=122 warns=1
-WARN vllm_torchtpu/models/qwen4_exp/pd_staging.py:592 def route_geometry_for bound-only-in-try ['pd_route']
+WARN vllm_torchtpu/models/vllm/qwen4_exp/pd_staging.py:592 def route_geometry_for bound-only-in-try ['pd_route']

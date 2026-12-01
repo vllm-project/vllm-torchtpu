@@ -721,7 +721,7 @@ def pooled_short_conv_speculative(
 
 # q38 PLE-CS (VLLM_TPU_PLE_CHANNEL_SHARD, default "0" = off, hashed): the decode engine's PLE
 # short conv and its per-token checkpoint windows on one HC stream's channel slice per TP rank;
-# the caller all-gathers the conv output over TP (models/qwen4_exp/pooled_ple.py). This
+# the caller all-gathers the conv output over TP (models/vllm/qwen4_exp/pooled_ple.py). This
 # section sits below everything else and only adds functions, so with the flag unset every line
 # above, and with them the stock kernels' Mosaic payloads and debug locations, is unchanged.
 #
