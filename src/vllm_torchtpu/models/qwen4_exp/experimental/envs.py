@@ -1,0 +1,650 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""The served reference config's environment variables that experimental
+code reads (lead decision 7: moved code keeps its env reads on this branch).
+
+Generated from the reference ``vllm_torchtpu/envs.py``: same names, parsers and
+defaults, read lazily on attribute access like the shared ``envs`` module.
+"""
+
+import os
+import sys
+from collections.abc import Callable
+from typing import Any
+
+from vllm_torchtpu.logger import init_logger
+
+logger = init_logger(__name__)
+
+
+def env_with_choices(
+    env_name: str,
+    default: str | None,
+    choices: list[str] | Callable[[], list[str]],
+    case_sensitive: bool = True,
+) -> Callable[[], str | None]:
+    """
+    Create a lambda that validates environment variable against allowed choices
+
+    Args:
+        env_name: Name of the environment variable
+        default: Default value if not set (can be None)
+        choices: List of valid string options or callable that returns list
+        case_sensitive: Whether validation should be case sensitive
+
+    Returns:
+        Lambda function for environment_variables dict
+    """
+
+    def _get_validated_env() -> str | None:
+        value = os.getenv(env_name)  # experimental-env-read: served reference flags
+        if value is None:
+            return default
+
+        # Resolve choices if it's a callable (for lazy loading)
+        actual_choices = choices() if callable(choices) else choices
+
+        if not case_sensitive:
+            check_value = value.lower()
+            check_choices = [choice.lower() for choice in actual_choices]
+        else:
+            check_value = value
+            check_choices = actual_choices
+
+        if check_value not in check_choices:
+            raise ValueError(
+                f"Invalid value '{value}' for {env_name}. "
+                f"Valid options: {actual_choices}."
+            )
+
+        return value
+
+    return _get_validated_env
+
+
+_TRUE_STRINGS = ("true", "1", "yes", "on")
+_FALSE_STRINGS = ("false", "0", "no", "off")
+DEFAULT_INDEXER_KV_CACHE_MODE = "sal"
+
+
+def env_bool(env_name: str, default: bool = False) -> Callable[[], bool]:
+    """
+    Accepts numeric strings ("0", "1"), boolean strings ("true", "false"),
+    and the yes/no and on/off spellings, in any case. Anything else raises:
+    a misspelled flag is a launch-script bug, and silently falling back to
+    the default hides it until someone wonders why the knob did nothing.
+    """
+
+    def _get_bool_env() -> bool:
+        value = os.getenv(env_name)  # experimental-env-read: served reference flags
+        if value is None or value.strip() == "":
+            return default
+
+        value_lower = value.strip().lower()
+        if value_lower in _TRUE_STRINGS:
+            return True
+        if value_lower in _FALSE_STRINGS:
+            return False
+        raise ValueError(
+            f"Invalid boolean value '{value}' for {env_name}. "
+            f"Valid options: {_TRUE_STRINGS + _FALSE_STRINGS} "
+            f"(any case)."
+        )
+
+    return _get_bool_env
+
+
+def env_int(env_name: str, default: int) -> Callable[[], int]:
+    """Integer knob with a default. An unparseable value raises rather than
+    falling back, for the same reason as ``env_bool``."""
+
+    def _get_int_env() -> int:
+        value = os.getenv(env_name)  # experimental-env-read: served reference flags
+        if value is None or value.strip() == "":
+            return default
+        try:
+            return int(value)
+        except ValueError as exc:
+            raise ValueError(
+                f"Invalid value '{value}' for {env_name}: must be an integer."
+            ) from exc
+
+    return _get_int_env
+
+
+def env_nonnegative_int(env_name: str, default: int) -> Callable[[], int]:
+    """Integer knob that must not be negative.
+
+    Pool sizes and slot counts use this. A negative value is rejected rather
+    than clamped: it reaches ``ThreadPoolExecutor(max_workers=...)`` and
+    similar, where silently substituting the default hides the typo and the
+    process runs with a pool size nobody asked for.
+    """
+    parse_int = env_int(env_name, default)
+
+    def _get_nonnegative_int_env() -> int:
+        value = parse_int()
+        if value < 0:
+            raise ValueError(f"Invalid value '{value}' for {env_name}: must be >= 0.")
+        return value
+
+    return _get_nonnegative_int_env
+
+
+def env_float(env_name: str, default: float) -> Callable[[], float]:
+    """Float knob with a default. An unparseable value raises."""
+
+    def _get_float_env() -> float:
+        value = os.getenv(env_name)  # experimental-env-read: served reference flags
+        if value is None or value.strip() == "":
+            return default
+        try:
+            return float(value)
+        except ValueError as exc:
+            raise ValueError(
+                f"Invalid value '{value}' for {env_name}: must be a number."
+            ) from exc
+
+    return _get_float_env
+
+
+def env_str(env_name: str, default: str) -> Callable[[], str]:
+    """String knob with a default, surrounding whitespace stripped."""
+
+    def _get_str_env() -> str:
+        value = os.getenv(env_name)  # experimental-env-read: served reference flags
+        if value is None:
+            return default
+        return value.strip()
+
+    return _get_str_env
+
+
+def env_optional_bool(env_name: str) -> Callable[[], bool | None]:
+    """
+    Same parsing as ``env_bool``, but an unset variable reads as ``None`` so
+    callers can tell "explicitly disabled" from "not configured".
+    """
+    parse_bool = env_bool(env_name)
+
+    def _get_optional_bool_env() -> bool | None:
+        if not os.getenv(env_name):  # experimental-env-read: served reference flags
+            return None
+        return parse_bool()
+
+    return _get_optional_bool_env
+
+
+def env_nonnegative_int_or_auto(env_name: str) -> Callable[[], int | None]:
+    """Size knob where unset, empty or ``auto`` (any case) reads as ``None``,
+    meaning the caller picks the value itself. Anything else must parse as
+    an integer that is not negative."""
+    parse_int = env_nonnegative_int(env_name, 0)
+
+    def _get_nonnegative_int_or_auto_env() -> int | None:
+        value = os.getenv(env_name)  # experimental-env-read: served reference flags
+        if value is None or value.strip().lower() in ("", "auto"):
+            return None
+        return parse_int()
+
+    return _get_nonnegative_int_or_auto_env
+
+
+def env_optional_int(env_name: str) -> Callable[[], int | None]:
+    """
+    Integer parsing where, like ``env_optional_bool``, an unset or empty
+    variable reads as ``None`` so callers can tell "explicitly set" from
+    "not configured".
+    """
+
+    def _get_optional_int_env() -> int | None:
+        value = os.getenv(env_name)  # experimental-env-read: served reference flags
+        if value is None or value == "":
+            return None
+        return int(value)
+
+    return _get_optional_int_env
+
+
+def env_positive_int_or_none(env_name: str) -> Callable[[], int | None]:
+    """Optional size knob that must be greater than zero when it is set.
+
+    Unset or empty reads as ``None``, meaning the feature is off.
+    """
+    parse_int = env_optional_int(env_name)
+
+    def _get_positive_int_or_none_env() -> int | None:
+        value = parse_int()
+        if value is not None and value <= 0:
+            raise ValueError(f"Invalid value '{value}' for {env_name}: must be > 0.")
+        return value
+
+    return _get_positive_int_or_none_env
+
+
+environment_variables: dict[str, Callable[[], Any]] = {
+    "FUSED_MOE_DECODE_EXACT_WIDTH": env_bool("FUSED_MOE_DECODE_EXACT_WIDTH"),
+    "FUSED_MOE_DECODE_KERNEL_AR2D_MIN_TOKENS": env_nonnegative_int(
+        "FUSED_MOE_DECODE_KERNEL_AR2D_MIN_TOKENS", 0
+    ),
+    "FUSED_MOE_DECODE_KERNEL_FOLD": env_with_choices(
+        "FUSED_MOE_DECODE_KERNEL_FOLD", "off", ["off", "xla", "kernel"]
+    ),
+    "FUSED_MOE_DECODE_KERNEL_PADDING_MASK": env_bool(
+        "FUSED_MOE_DECODE_KERNEL_PADDING_MASK"
+    ),
+    "FUSED_MOE_DECODE_KERNEL_ROUTED_MIN_TOKENS": env_nonnegative_int(
+        "FUSED_MOE_DECODE_KERNEL_ROUTED_MIN_TOKENS", 0
+    ),
+    "MOE_ADAPTIVE_2D_CHANNEL_SCALES": env_bool("MOE_ADAPTIVE_2D_CHANNEL_SCALES"),
+    "MOE_ADAPTIVE_AG_LEAD_AXIS": env_bool("MOE_ADAPTIVE_AG_LEAD_AXIS"),
+    "MOE_ADAPTIVE_SKIP_UNROUTED": env_bool("MOE_ADAPTIVE_SKIP_UNROUTED"),
+    "QWEN4_EXP_MAX_STEP_TOKENS": env_int("QWEN4_EXP_MAX_STEP_TOKENS", 8192),
+    "QWEN4_EXP_PREFILL_SP_EXIT_ALL_TO_ALL": env_bool(
+        "QWEN4_EXP_PREFILL_SP_EXIT_ALL_TO_ALL"
+    ),
+    "QWEN4_EXP_PREFILL_SP_GATHER_FP8": env_bool("QWEN4_EXP_PREFILL_SP_GATHER_FP8"),
+    "QWEN4_EXP_PREFILL_SP_MOE": env_bool("QWEN4_EXP_PREFILL_SP_MOE"),
+    "QWEN4_EXP_PREFILL_SP_PAD_HC": env_bool("QWEN4_EXP_PREFILL_SP_PAD_HC"),
+    "TPU_ENABLE_GDN_DYNAMIC_TILING": env_bool(
+        "TPU_ENABLE_GDN_DYNAMIC_TILING", default=False
+    ),
+    "TPU_GDN_CHUNK_PAIR": env_bool("TPU_GDN_CHUNK_PAIR", default=False),
+    "TPU_GDN_KERNEL_ZERO_OUT": env_bool("TPU_GDN_KERNEL_ZERO_OUT", default=False),
+    "TPU_GDN_RAW_BA": env_bool("TPU_GDN_RAW_BA", default=False),
+    "TPU_GDN_RAW_QKV": env_bool("TPU_GDN_RAW_QKV", default=False),
+    "TPU_MOE_SKIP_PADDED_TOKENS": env_bool("TPU_MOE_SKIP_PADDED_TOKENS"),
+    "TPU_QWEN4_HC_DECODE_FUSED": env_bool("TPU_QWEN4_HC_DECODE_FUSED"),
+    "TPU_QWEN4_HC_PREFILL_NORM": env_with_choices(
+        "TPU_QWEN4_HC_PREFILL_NORM",
+        "vpu",
+        ["vpu", "rows64", "gram", "gram64", "bf16ep", "bf16ep64"],
+        case_sensitive=False,
+    ),
+    "VLLM_TPU_BLOCK_TABLE_PACK_DELTA": env_bool("VLLM_TPU_BLOCK_TABLE_PACK_DELTA"),
+    "VLLM_TPU_BLOCK_TABLE_UPLOAD_REUSE": env_bool(
+        "VLLM_TPU_BLOCK_TABLE_UPLOAD_REUSE", default=False
+    ),
+    "VLLM_TPU_CANDIDATE_ONESHOT_GATHER": env_bool("VLLM_TPU_CANDIDATE_ONESHOT_GATHER"),
+    "VLLM_TPU_CANDIDATE_SAMPLING": env_bool("VLLM_TPU_CANDIDATE_SAMPLING"),
+    "VLLM_TPU_CANDIDATE_VERIFY_LOGITS": env_bool("VLLM_TPU_CANDIDATE_VERIFY_LOGITS"),
+    "VLLM_TPU_CANDIDATE_VERIFY_RO": env_bool("VLLM_TPU_CANDIDATE_VERIFY_RO"),
+    "VLLM_TPU_CANDIDATE_VERIFY_SEED": env_bool("VLLM_TPU_CANDIDATE_VERIFY_SEED"),
+    "VLLM_TPU_DIRECT_DISPATCH": env_bool("VLLM_TPU_DIRECT_DISPATCH"),
+    "VLLM_TPU_DRAFT_CARRY_FUSED": env_bool("VLLM_TPU_DRAFT_CARRY_FUSED"),
+    "VLLM_TPU_DRAFT_CARRY_SHARD_ARGMAX": env_bool(
+        "VLLM_TPU_DRAFT_CARRY_SHARD_ARGMAX", default=False
+    ),
+    "VLLM_TPU_DRAFT_LM_HEAD_FP8": env_bool("VLLM_TPU_DRAFT_LM_HEAD_FP8", default=False),
+    "VLLM_TPU_DRAFT_SEED_BOOTSTRAP_PAD": env_bool("VLLM_TPU_DRAFT_SEED_BOOTSTRAP_PAD"),
+    "VLLM_TPU_DRAFT_SEED_EXTRAS": env_bool("VLLM_TPU_DRAFT_SEED_EXTRAS"),
+    "VLLM_TPU_DRAFT_SEED_FUSED": env_bool("VLLM_TPU_DRAFT_SEED_FUSED"),
+    "VLLM_TPU_DRAFT_SHARD_ARGMAX": env_bool(
+        "VLLM_TPU_DRAFT_SHARD_ARGMAX", default=False
+    ),
+    "VLLM_TPU_EXTRACT_AFTER_FORWARD": env_bool("VLLM_TPU_EXTRACT_AFTER_FORWARD"),
+    "VLLM_TPU_FAST_METADATA_BUILD": env_bool("VLLM_TPU_FAST_METADATA_BUILD"),
+    "VLLM_TPU_FUSED_ASYNC_DRAFT_SEED": env_bool(
+        "VLLM_TPU_FUSED_ASYNC_DRAFT_SEED", default=True
+    ),
+    "VLLM_TPU_FUSED_DRAFT_SEED_PARTIAL": env_bool(
+        "VLLM_TPU_FUSED_DRAFT_SEED_PARTIAL", default=False
+    ),
+    "VLLM_TPU_FUSED_READ_OFFSET_UPDATE": env_bool(
+        "VLLM_TPU_FUSED_READ_OFFSET_UPDATE", default=True
+    ),
+    "VLLM_TPU_GDN_MIXED_TILE_POW2": env_bool("VLLM_TPU_GDN_MIXED_TILE_POW2"),
+    "VLLM_TPU_GDN_PREFILL_RAW_QKV": env_bool("VLLM_TPU_GDN_PREFILL_RAW_QKV"),
+    "VLLM_TPU_GDN_STEP_KERNEL_METADATA": env_bool("VLLM_TPU_GDN_STEP_KERNEL_METADATA"),
+    "VLLM_TPU_GDN_V3_SINGLE_LAUNCH": env_bool("VLLM_TPU_GDN_V3_SINGLE_LAUNCH"),
+    "VLLM_TPU_GDN_V3_WINDOW_VERIFY": env_bool("VLLM_TPU_GDN_V3_WINDOW_VERIFY"),
+    "VLLM_TPU_HC_PREFILL_COMBINE_MIX": env_bool("VLLM_TPU_HC_PREFILL_COMBINE_MIX"),
+    "VLLM_TPU_HC_PREFILL_INJECT": env_bool("VLLM_TPU_HC_PREFILL_INJECT"),
+    "VLLM_TPU_HC_PREFILL_TILE": lambda: (
+        None
+        if not (
+            os.getenv("VLLM_TPU_HC_PREFILL_TILE") or ""  # experimental-env-read: served reference flags  # noqa: E501
+        ).strip()  # experimental-env-read: served reference flags
+        else "auto"
+        if os.getenv("VLLM_TPU_HC_PREFILL_TILE", "").strip().lower()  # experimental-env-read: served reference flags  # noqa: E501
+        == "auto"  # experimental-env-read: served reference flags
+        else env_nonnegative_int("VLLM_TPU_HC_PREFILL_TILE", 0)()
+    ),
+    "VLLM_TPU_HC_PREFILL_UP_T": env_bool("VLLM_TPU_HC_PREFILL_UP_T"),
+    "VLLM_TPU_HC_PREFILL_WIDE_TILE": env_nonnegative_int(
+        "VLLM_TPU_HC_PREFILL_WIDE_TILE", 0
+    ),
+    "VLLM_TPU_HC_UP_PRETRANSPOSE": lambda: env_bool(
+        "VLLM_TPU_HC_UP_PRETRANSPOSE",
+        default=env_bool("TPU_QWEN4_HC_DECODE_FUSED")(),
+    )(),
+    "VLLM_TPU_HOST_TOKEN_LISTS": env_bool("VLLM_TPU_HOST_TOKEN_LISTS"),
+    "VLLM_TPU_MAMBA_TAIL_FOLD": env_bool("VLLM_TPU_MAMBA_TAIL_FOLD", default=False),
+    "VLLM_TPU_MAMBA_TAIL_FOLD_DCP": env_bool(
+        "VLLM_TPU_MAMBA_TAIL_FOLD_DCP", default=False
+    ),
+    "VLLM_TPU_MAMBA_TAIL_FOLD_UNIT": env_int("VLLM_TPU_MAMBA_TAIL_FOLD_UNIT", 0),
+    "VLLM_TPU_MAMBA_TAIL_FOLD_UNIT_CP": env_bool(
+        "VLLM_TPU_MAMBA_TAIL_FOLD_UNIT_CP", default=False
+    ),
+    "VLLM_TPU_MTP_DRAFT_DECODE_ROWS": env_bool("VLLM_TPU_MTP_DRAFT_DECODE_ROWS"),
+    "VLLM_TPU_MTP_DRAFT_PADDING_MASK": env_bool("VLLM_TPU_MTP_DRAFT_PADDING_MASK"),
+    "VLLM_TPU_MTP_LOOP_MAIN_KV_ONLY": env_bool("VLLM_TPU_MTP_LOOP_MAIN_KV_ONLY"),
+    "VLLM_TPU_PINNED_TOKEN_COPY": env_bool("VLLM_TPU_PINNED_TOKEN_COPY"),
+    "VLLM_TPU_PLE_CONV_HISTORY_FAST": env_bool("VLLM_TPU_PLE_CONV_HISTORY_FAST"),
+    "VLLM_TPU_PLE_FUSED_GATE": env_bool("VLLM_TPU_PLE_FUSED_GATE"),
+    "VLLM_TPU_PLE_LOOKUP_CHUNK_TOKENS": env_nonnegative_int(
+        "VLLM_TPU_PLE_LOOKUP_CHUNK_TOKENS", 8
+    ),
+    "VLLM_TPU_PLE_OWNED_GATHER_PCT": env_nonnegative_int(
+        "VLLM_TPU_PLE_OWNED_GATHER_PCT", 0
+    ),
+    "VLLM_TPU_PREFLAT_FWD_ARGS": env_bool("VLLM_TPU_PREFLAT_FWD_ARGS"),
+    "VLLM_TPU_QSA_COMPRESSED_DCP": env_bool("VLLM_TPU_QSA_COMPRESSED_DCP"),
+    "VLLM_TPU_QSA_COMPRESSED_PAIR_SHIFT": env_bool(
+        "VLLM_TPU_QSA_COMPRESSED_PAIR_SHIFT"
+    ),
+    "VLLM_TPU_QSA_COMPRESSED_RUN_WRITE": env_bool(
+        "VLLM_TPU_QSA_COMPRESSED_RUN_WRITE", default=True
+    ),
+    "VLLM_TPU_QSA_COMPRESSED_RUN_WRITE_MIN_TOKENS": env_nonnegative_int(
+        "VLLM_TPU_QSA_COMPRESSED_RUN_WRITE_MIN_TOKENS", 512
+    ),
+    "VLLM_TPU_QSA_DCP_META_PARTITION": env_bool("VLLM_TPU_QSA_DCP_META_PARTITION"),
+    "VLLM_TPU_QSA_DCP_PACK_LISTS": env_bool("VLLM_TPU_QSA_DCP_PACK_LISTS"),
+    "VLLM_TPU_QSA_DCP_PREFILL_QUERY_BLOCK": env_nonnegative_int(
+        "VLLM_TPU_QSA_DCP_PREFILL_QUERY_BLOCK", 1024
+    ),
+    "VLLM_TPU_QSA_DCP_PREFILL_QUERY_TILE": env_nonnegative_int(
+        "VLLM_TPU_QSA_DCP_PREFILL_QUERY_TILE", 256
+    ),
+    "VLLM_TPU_QSA_DCP_SPLIT_LSE": env_bool("VLLM_TPU_QSA_DCP_SPLIT_LSE"),
+    "VLLM_TPU_QSA_DECODE_COMPACT_SCHEDULE": env_bool(
+        "VLLM_TPU_QSA_DECODE_COMPACT_SCHEDULE", default=False
+    ),
+    "VLLM_TPU_QSA_DECODE_FAST_FETCH": env_bool(
+        "VLLM_TPU_QSA_DECODE_FAST_FETCH", default=False
+    ),
+    "VLLM_TPU_QSA_DECODE_INDEXER_REQ_SHARD": env_bool(
+        "VLLM_TPU_QSA_DECODE_INDEXER_REQ_SHARD", default=False
+    ),
+    "VLLM_TPU_QSA_DECODE_INDEXER_REQ_SHARD_MIN_ROWS": env_nonnegative_int(
+        "VLLM_TPU_QSA_DECODE_INDEXER_REQ_SHARD_MIN_ROWS", 64
+    ),
+    "VLLM_TPU_QSA_DECODE_KV_BLOCK": env_nonnegative_int(
+        "VLLM_TPU_QSA_DECODE_KV_BLOCK", 1024
+    ),
+    "VLLM_TPU_QSA_DECODE_LEAN_FETCH": env_bool(
+        "VLLM_TPU_QSA_DECODE_LEAN_FETCH", default=False
+    ),
+    "VLLM_TPU_QSA_DECODE_POOL_PAGE_DMA": env_bool(
+        "VLLM_TPU_QSA_DECODE_POOL_PAGE_DMA", default=False
+    ),
+    "VLLM_TPU_QSA_DECODE_POOL_PAGE_TABLE": env_bool(
+        "VLLM_TPU_QSA_DECODE_POOL_PAGE_TABLE", default=False
+    ),
+    "VLLM_TPU_QSA_DECODE_QUERY_BLOCK": env_nonnegative_int(
+        "VLLM_TPU_QSA_DECODE_QUERY_BLOCK", 0
+    ),
+    "VLLM_TPU_QSA_DECODE_RPA_BKV": env_nonnegative_int(
+        "VLLM_TPU_QSA_DECODE_RPA_BKV", 256
+    ),
+    "VLLM_TPU_QSA_DECODE_RPA_LANES": env_nonnegative_int(
+        "VLLM_TPU_QSA_DECODE_RPA_LANES", 8
+    ),
+    "VLLM_TPU_QSA_DECODE_RPA_MAX_QUERIES": env_nonnegative_int(
+        "VLLM_TPU_QSA_DECODE_RPA_MAX_QUERIES", 0
+    ),
+    "VLLM_TPU_QSA_DECODE_RPA_SKIP_EMPTY": env_nonnegative_int(
+        "VLLM_TPU_QSA_DECODE_RPA_SKIP_EMPTY", 0
+    ),
+    "VLLM_TPU_QSA_DECODE_SHARED_SCHEDULE": env_bool(
+        "VLLM_TPU_QSA_DECODE_SHARED_SCHEDULE", default=False
+    ),
+    "VLLM_TPU_QSA_DECODE_SINGLE_KV_BLOCK": env_nonnegative_int(
+        "VLLM_TPU_QSA_DECODE_SINGLE_KV_BLOCK", 256
+    ),
+    "VLLM_TPU_QSA_DECODE_SLOT_READ": env_bool(
+        "VLLM_TPU_QSA_DECODE_SLOT_READ", default=False
+    ),
+    "VLLM_TPU_QSA_DRAFT_SELECTION_SLICE": env_bool(
+        "VLLM_TPU_QSA_DRAFT_SELECTION_SLICE"
+    ),
+    "VLLM_TPU_QSA_FUSED_DCP_BLOCKS": env_bool("VLLM_TPU_QSA_FUSED_DCP_BLOCKS"),
+    "VLLM_TPU_QSA_FUSED_KV_WRITE": env_bool(
+        "VLLM_TPU_QSA_FUSED_KV_WRITE", default=False
+    ),
+    "VLLM_TPU_QSA_FUSED_SPARSE_DECODE": env_bool(
+        "VLLM_TPU_QSA_FUSED_SPARSE_DECODE", default=False
+    ),
+    "VLLM_TPU_QSA_INDEXER_DENSE_STEP": env_bool(
+        "VLLM_TPU_QSA_INDEXER_DENSE_STEP", default=False
+    ),
+    "VLLM_TPU_QSA_INDEXER_HOIST_META": env_bool(
+        "VLLM_TPU_QSA_INDEXER_HOIST_META", default=False
+    ),
+    "VLLM_TPU_QSA_INDEXER_MIXED_ONLY": env_bool(
+        "VLLM_TPU_QSA_INDEXER_MIXED_ONLY", default=False
+    ),
+    "VLLM_TPU_QSA_INDEXER_SC_BOUNDED_COPY": env_bool(
+        "VLLM_TPU_QSA_INDEXER_SC_BOUNDED_COPY", default=False
+    ),
+    "VLLM_TPU_QSA_INDEXER_SHARD_SKIP_SP": env_bool(
+        "VLLM_TPU_QSA_INDEXER_SHARD_SKIP_SP", default=False
+    ),
+    "VLLM_TPU_QSA_INDEXER_TAIL_SKIP": env_nonnegative_int(
+        "VLLM_TPU_QSA_INDEXER_TAIL_SKIP", 0
+    ),
+    "VLLM_TPU_QSA_INDEXER_TILE_ALIGNED_SCORES": env_bool(
+        "VLLM_TPU_QSA_INDEXER_TILE_ALIGNED_SCORES", default=False
+    ),
+    "VLLM_TPU_QSA_INDEXER_TOKEN_SHARD": env_bool(
+        "VLLM_TPU_QSA_INDEXER_TOKEN_SHARD", default=False
+    ),
+    "VLLM_TPU_QSA_MAIN_RUN_WRITE": env_bool(
+        "VLLM_TPU_QSA_MAIN_RUN_WRITE", default=True
+    ),
+    "VLLM_TPU_QSA_MAIN_RUN_WRITE_MIN_TOKENS": env_nonnegative_int(
+        "VLLM_TPU_QSA_MAIN_RUN_WRITE_MIN_TOKENS", 512
+    ),
+    "VLLM_TPU_QSA_MAIN_RUN_WRITE_TILE": env_nonnegative_int(
+        "VLLM_TPU_QSA_MAIN_RUN_WRITE_TILE", 512
+    ),
+    "VLLM_TPU_QSA_PREFILL_ALIGN_DMA": env_bool("VLLM_TPU_QSA_PREFILL_ALIGN_DMA"),
+    "VLLM_TPU_QSA_PREFILL_ALIGN_GATHER": env_bool("VLLM_TPU_QSA_PREFILL_ALIGN_GATHER"),
+    "VLLM_TPU_QSA_PREFILL_BF16_MXU": env_bool(
+        "VLLM_TPU_QSA_PREFILL_BF16_MXU", default=False
+    ),
+    "VLLM_TPU_QSA_PREFILL_BITSET_KERNEL": env_bool(
+        "VLLM_TPU_QSA_PREFILL_BITSET_KERNEL", default=True
+    ),
+    "VLLM_TPU_QSA_PREFILL_BITSET_OWNED": env_bool("VLLM_TPU_QSA_PREFILL_BITSET_OWNED"),
+    "VLLM_TPU_QSA_PREFILL_BITSET_RANGED": env_bool(
+        "VLLM_TPU_QSA_PREFILL_BITSET_RANGED", default=False
+    ),
+    "VLLM_TPU_QSA_PREFILL_BOUND_STAB": env_str("VLLM_TPU_QSA_PREFILL_BOUND_STAB", ""),
+    "VLLM_TPU_QSA_PREFILL_INDEXER_BKV": env_nonnegative_int(
+        "VLLM_TPU_QSA_PREFILL_INDEXER_BKV", 256
+    ),
+    "VLLM_TPU_QSA_PREFILL_INDEXER_BQ": env_nonnegative_int(
+        "VLLM_TPU_QSA_PREFILL_INDEXER_BQ", 128
+    ),
+    "VLLM_TPU_QSA_PREFILL_INDEXER_CHUNK": env_nonnegative_int(
+        "VLLM_TPU_QSA_PREFILL_INDEXER_CHUNK", 0
+    ),
+    "VLLM_TPU_QSA_PREFILL_INDEXER_SMALL_CHUNK": env_nonnegative_int(
+        "VLLM_TPU_QSA_PREFILL_INDEXER_SMALL_CHUNK", 0
+    ),
+    "VLLM_TPU_QSA_PREFILL_LANE_SUM": env_str("VLLM_TPU_QSA_PREFILL_LANE_SUM", ""),
+    "VLLM_TPU_QSA_PREFILL_LAZY_SOFTMAX": env_str(
+        "VLLM_TPU_QSA_PREFILL_LAZY_SOFTMAX", ""
+    ),
+    "VLLM_TPU_QSA_PREFILL_LEAN": env_bool("VLLM_TPU_QSA_PREFILL_LEAN"),
+    "VLLM_TPU_QSA_PREFILL_LEAN_WRAPPER": env_bool("VLLM_TPU_QSA_PREFILL_LEAN_WRAPPER"),
+    "VLLM_TPU_QSA_PREFILL_LIVE_MASK_PADDED": env_bool(
+        "VLLM_TPU_QSA_PREFILL_LIVE_MASK_PADDED"
+    ),
+    "VLLM_TPU_QSA_PREFILL_PAGE_COPIES": env_bool("VLLM_TPU_QSA_PREFILL_PAGE_COPIES"),
+    "VLLM_TPU_QSA_PREFILL_PREFIX_PAGES": env_bool("VLLM_TPU_QSA_PREFILL_PREFIX_PAGES"),
+    "VLLM_TPU_QSA_PREFILL_REPLICATED_TOKEN_SHARD": env_bool(
+        "VLLM_TPU_QSA_PREFILL_REPLICATED_TOKEN_SHARD", default=False
+    ),
+    "VLLM_TPU_QSA_PREFILL_REPLICATED_TOKEN_SHARD_MIN_TOKENS": env_nonnegative_int(
+        "VLLM_TPU_QSA_PREFILL_REPLICATED_TOKEN_SHARD_MIN_TOKENS", 256
+    ),
+    "VLLM_TPU_QSA_PREFILL_SC_BOUNDED_COPY": env_bool(
+        "VLLM_TPU_QSA_PREFILL_SC_BOUNDED_COPY", default=False
+    ),
+    "VLLM_TPU_QSA_PREFILL_UNION_ALPHA": env_float(
+        "VLLM_TPU_QSA_PREFILL_UNION_ALPHA", 0.0
+    ),
+    "VLLM_TPU_QSA_PREFILL_UNION_CAP": env_nonnegative_int(
+        "VLLM_TPU_QSA_PREFILL_UNION_CAP", 12288
+    ),
+    "VLLM_TPU_QSA_PREFILL_UNION_COMPACT_COPY": env_str(
+        "VLLM_TPU_QSA_PREFILL_UNION_COMPACT_COPY", "vmem"
+    ),
+    "VLLM_TPU_QSA_PREFILL_UNION_COMPACT_REQS": env_nonnegative_int(
+        "VLLM_TPU_QSA_PREFILL_UNION_COMPACT_REQS", 0
+    ),
+    "VLLM_TPU_QSA_PREFILL_UNION_DCP": env_bool("VLLM_TPU_QSA_PREFILL_UNION_DCP"),
+    "VLLM_TPU_QSA_PREFILL_UNION_DCP_ALPHA": env_float(
+        "VLLM_TPU_QSA_PREFILL_UNION_DCP_ALPHA", 0.6
+    ),
+    "VLLM_TPU_QSA_PREFILL_UNION_DCP_COST": env_str(
+        "VLLM_TPU_QSA_PREFILL_UNION_DCP_COST", "0.15,2.31e-5,0.17,7.2e-3"
+    ),
+    "VLLM_TPU_QSA_PREFILL_UNION_DCP_PRECHECK": env_nonnegative_int(
+        "VLLM_TPU_QSA_PREFILL_UNION_DCP_PRECHECK", 8
+    ),
+    "VLLM_TPU_QSA_PREFILL_UNION_GATHERED": env_str(
+        "VLLM_TPU_QSA_PREFILL_UNION_GATHERED", ""
+    ),
+    "VLLM_TPU_QSA_PREFILL_UNION_GATHER_CHUNKS": env_int(
+        "VLLM_TPU_QSA_PREFILL_UNION_GATHER_CHUNKS", 4
+    ),
+    "VLLM_TPU_QSA_PREFILL_UNION_GATHER_GROWTH": env_float(
+        "VLLM_TPU_QSA_PREFILL_UNION_GATHER_GROWTH", 1.0
+    ),
+    "VLLM_TPU_QSA_PREFILL_UNION_KV_TILE": env_nonnegative_int(
+        "VLLM_TPU_QSA_PREFILL_UNION_KV_TILE", 1024
+    ),
+    "VLLM_TPU_QSA_PREFILL_UNION_LAZY_SHARE": env_bool(
+        "VLLM_TPU_QSA_PREFILL_UNION_LAZY_SHARE"
+    ),
+    "VLLM_TPU_QSA_PREFILL_UNION_LISTED": env_str(
+        "VLLM_TPU_QSA_PREFILL_UNION_LISTED", ""
+    ),
+    "VLLM_TPU_QSA_PREFILL_UNION_MIN_CONTEXT": env_nonnegative_int(
+        "VLLM_TPU_QSA_PREFILL_UNION_MIN_CONTEXT", 32768
+    ),
+    "VLLM_TPU_QSA_PREFILL_UNION_PROBE": env_nonnegative_int(
+        "VLLM_TPU_QSA_PREFILL_UNION_PROBE", 0
+    ),
+    "VLLM_TPU_QSA_PREFILL_UNION_PROBE_LAYERS": env_str(
+        "VLLM_TPU_QSA_PREFILL_UNION_PROBE_LAYERS", ""
+    ),
+    "VLLM_TPU_QSA_PREFILL_UNION_QK16": env_bool("VLLM_TPU_QSA_PREFILL_UNION_QK16"),
+    "VLLM_TPU_QSA_PREFILL_UNION_RUN_TABLES": env_bool(
+        "VLLM_TPU_QSA_PREFILL_UNION_RUN_TABLES"
+    ),
+    "VLLM_TPU_QSA_PREFILL_UNION_SC_BITSET": env_bool(
+        "VLLM_TPU_QSA_PREFILL_UNION_SC_BITSET"
+    ),
+    "VLLM_TPU_QSA_PREFILL_UNION_SHARE_BITS": env_bool(
+        "VLLM_TPU_QSA_PREFILL_UNION_SHARE_BITS"
+    ),
+    "VLLM_TPU_QSA_PREFILL_UNION_WALK": env_nonnegative_int(
+        "VLLM_TPU_QSA_PREFILL_UNION_WALK", 0
+    ),
+    "VLLM_TPU_QSA_PREFILL_VPU": env_str("VLLM_TPU_QSA_PREFILL_VPU", ""),
+    "VLLM_TPU_QSA_PREFIX_SLICE": env_bool("VLLM_TPU_QSA_PREFIX_SLICE", default=False),
+    "VLLM_TPU_QSA_RING_DMA_BATCH": env_nonnegative_int(
+        "VLLM_TPU_QSA_RING_DMA_BATCH", 0
+    ),
+    "VLLM_TPU_QSA_RING_SELECT": env_bool("VLLM_TPU_QSA_RING_SELECT", default=False),
+    "VLLM_TPU_QSA_TOPK_STATS": env_nonnegative_int("VLLM_TPU_QSA_TOPK_STATS", 0),
+    "VLLM_TPU_QSA_VISIBLE_BYPASS": env_bool("VLLM_TPU_QSA_VISIBLE_BYPASS"),
+    "VLLM_TPU_QWEN4_EXP_SP_EMBED_RS": env_bool("VLLM_TPU_QWEN4_EXP_SP_EMBED_RS"),
+    "VLLM_TPU_QWEN4_FUSED_PREP_CHECK": lambda: os.getenv(  # experimental-env-read: served reference flags  # noqa: E501
+        "VLLM_TPU_QWEN4_FUSED_PREP_CHECK", ""
+    ),
+    "VLLM_TPU_RPA_SCHEDULE_HBM": env_bool("VLLM_TPU_RPA_SCHEDULE_HBM"),
+    "VLLM_TPU_SAMPLER_CANDIDATES_ONLY": env_bool("VLLM_TPU_SAMPLER_CANDIDATES_ONLY"),
+    "VLLM_TPU_SAMPLING_COPIES_WHOLE": env_bool("VLLM_TPU_SAMPLING_COPIES_WHOLE"),
+    "VLLM_TPU_SAMPLING_PARAMS_MEMO": env_bool("VLLM_TPU_SAMPLING_PARAMS_MEMO"),
+    "VLLM_TPU_SAMPLING_PARAMS_REUSE": env_bool("VLLM_TPU_SAMPLING_PARAMS_REUSE"),
+    "VLLM_TPU_SEED_COPIES_LATE": env_bool("VLLM_TPU_SEED_COPIES_LATE"),
+    "VLLM_TPU_SHAPE_TUNED": env_bool("VLLM_TPU_SHAPE_TUNED", default=False),
+    "VLLM_TPU_SORTED_SEARCH_MASK": env_bool("VLLM_TPU_SORTED_SEARCH_MASK"),
+    "VLLM_TPU_SPEC_TAIL_COMPILED": env_bool("VLLM_TPU_SPEC_TAIL_COMPILED"),
+    "VLLM_TPU_SP_MICROBATCH_FOLD_ALIGN": env_bool("VLLM_TPU_SP_MICROBATCH_FOLD_ALIGN"),
+    "VLLM_TPU_SP_MICROBATCH_OVERLAP": env_bool("VLLM_TPU_SP_MICROBATCH_OVERLAP"),
+    "VLLM_TPU_SP_MICROBATCH_OVERLAP_FORCE_OFF": env_bool(
+        "VLLM_TPU_SP_MICROBATCH_OVERLAP_FORCE_OFF"
+    ),
+    "VLLM_TPU_STAGED_WALK_CLASS_GATHER": env_bool(
+        "VLLM_TPU_STAGED_WALK_CLASS_GATHER", default=False
+    ),
+    "VLLM_TPU_STAGE_ENTRIES_CACHE": env_bool("VLLM_TPU_STAGE_ENTRIES_CACHE"),
+    "VLLM_TPU_STEADY_DECODE_METADATA": env_bool("VLLM_TPU_STEADY_DECODE_METADATA"),
+    "VLLM_TPU_STEADY_METADATA_REUSE": env_bool("VLLM_TPU_STEADY_METADATA_REUSE"),
+    "VLLM_TPU_SUBST_EXTRACT_FUSED": env_bool("VLLM_TPU_SUBST_EXTRACT_FUSED"),
+    "VLLM_TPU_SUBST_FRESH_IDS": env_bool("VLLM_TPU_SUBST_FRESH_IDS"),
+    "VLLM_TPU_SUBST_IN_STEP_INPUTS": env_bool("VLLM_TPU_SUBST_IN_STEP_INPUTS"),
+    "VLLM_TPU_TOKEN_PADDING_REUSE": env_bool("VLLM_TPU_TOKEN_PADDING_REUSE"),
+    "VLLM_TPU_TP_ONESHOT_AR_MAX_ROWS": env_nonnegative_int(
+        "VLLM_TPU_TP_ONESHOT_AR_MAX_ROWS", 0
+    ),
+    "VLLM_TPU_VERIFY_FUSED": env_bool("VLLM_TPU_VERIFY_FUSED"),
+    "VLLM_TPU_VERIFY_FUSED_READ_OFFSETS": env_bool(
+        "VLLM_TPU_VERIFY_FUSED_READ_OFFSETS"
+    ),
+    "VLLM_TPU_VERIFY_ONE_DRAW": env_bool("VLLM_TPU_VERIFY_ONE_DRAW"),
+    "VLLM_TPU_WARM_SERVING_THREADS": env_bool("VLLM_TPU_WARM_SERVING_THREADS"),
+    "VLLM_TPU_WARM_SPEC_LOGITS_LENGTHS": env_bool(
+        "VLLM_TPU_WARM_SPEC_LOGITS_LENGTHS", default=True
+    ),
+    "VLLM_TPU_ZERO_PADDED_SEQ_LENS": env_bool("VLLM_TPU_ZERO_PADDED_SEQ_LENS"),
+}
+
+
+def __getattr__(name: str) -> Any:
+    if name in environment_variables:
+        return environment_variables[name]()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def freeze_reads() -> None:
+    """VLLM_TPU_ENVS_FREEZE for this module (a shared envs freeze hook): from
+    now on, the first read of a variable stores its value as a module
+    attribute, so later reads never reach __getattr__."""
+    global __getattr__
+    if getattr(__getattr__, "_tpu_frozen", False):
+        return
+    module = sys.modules[__name__]
+
+    def _getattr_and_keep(name: str) -> Any:
+        if name in environment_variables:
+            value = environment_variables[name]()
+            setattr(module, name, value)
+            return value
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+    _getattr_and_keep._tpu_frozen = True  # type: ignore[attr-defined]
+    __getattr__ = _getattr_and_keep
+
+
+def __dir__() -> list[str]:
+    return list(environment_variables)
