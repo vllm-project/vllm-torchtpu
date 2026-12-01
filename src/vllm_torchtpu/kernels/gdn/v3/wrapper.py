@@ -14,6 +14,7 @@
 
 import dataclasses
 import functools
+import math
 
 import jax
 import jax.numpy as jnp
@@ -601,44 +602,75 @@ def _resolve_state_format(
     n_v: int,
     d_k: int,
     d_v: int,
+    kernel_size: int,
+    dim: int,
 ) -> tuple[config.RecurrentStateFormat, jnp.dtype]:
     """Resolves and validates recurrent state format and tensor dtype/shape."""
     if (
         recurrent_state_format is None
         and recurrent_dtype is not None
-        and jnp.dtype(recurrent_dtype) == jnp.uint32
+        and jnp.dtype(recurrent_dtype) in (jnp.dtype(jnp.uint32), jnp.dtype(jnp.int32))
     ):
         raise ValueError(
-            "Received uint32 recurrent_state without recurrent_state_format; "
-            "pass recurrent_state_format='fp8' to use packed FP8 recurrent state."
+            f"Received {jnp.dtype(recurrent_dtype).name} recurrent_state without "
+            "recurrent_state_format; pass recurrent_state_format='fp8' to use "
+            "packed FP8 recurrent state."
         )
     state_fmt = recurrent_state_lib.resolve_format(
         recurrent_state_format, recurrent_dtype
     )
     is_scaled = recurrent_state_lib.is_scaled(state_fmt)
     if is_scaled:
-        if isinstance(states, jax.Array):
-            raise NotImplementedError(
-                "Packed scaled recurrent state is not yet supported with "
-                "unified-pool shared states."
-            )
-        expected_rows = recurrent_state_lib.packed_rows(state_fmt, n_v, d_k)
-        rec = states[1]
-        if rec.dtype != jnp.uint32 or rec.shape[1:] != (expected_rows, d_v):
-            raise ValueError(
-                "Expected uint32 recurrent_state of shape [num_blocks, "
-                f"{expected_rows}, {d_v}] for {state_fmt.value}; got "
-                f"{rec.dtype}[{rec.shape}]."
-            )
-        if recurrent_dtype is not None and jnp.dtype(recurrent_dtype) != jnp.uint32:
-            raise ValueError(
-                f"recurrent_state_format={state_fmt.value!r} requires "
-                f"recurrent_dtype=uint32; got {jnp.dtype(recurrent_dtype).name}."
-            )
         if attention_mode == config.AttentionMode.KDA:
             raise NotImplementedError(
                 f"recurrent_state_format={state_fmt.value!r} is not supported for KDA."
             )
+        if isinstance(states, jax.Array):
+            if recurrent_dtype is not None and jnp.dtype(recurrent_dtype) not in (
+                jnp.dtype(jnp.uint32),
+                jnp.dtype(jnp.int32),
+            ):
+                raise ValueError(
+                    f"recurrent_state_format={state_fmt.value!r} requires "
+                    "recurrent_dtype=uint32 or int32; "
+                    f"got {jnp.dtype(recurrent_dtype).name}."
+                )
+            num_lanes = pltpu.get_tpu_info().num_lanes
+            lane_bytes = num_lanes * 4
+            block_bytes = math.prod(states.shape[1:]) * states.dtype.itemsize
+            ssm_bytes = (
+                recurrent_state_lib.slot_granules(state_fmt, n_v, d_k, d_v, num_lanes)
+                * lane_bytes
+            )
+            conv_bytes = (kernel_size - 1) * dim * 4
+            required_bytes = ssm_bytes + conv_bytes
+            if (
+                block_bytes % lane_bytes != 0
+                or conv_bytes % lane_bytes != 0
+                or block_bytes < required_bytes
+            ):
+                raise ValueError(
+                    f"Unified pool block of {block_bytes} bytes cannot hold "
+                    f"packed {state_fmt.value} recurrent state ({ssm_bytes} B) "
+                    f"+ fp32 conv state ({conv_bytes} B) aligned to "
+                    f"{lane_bytes}-byte granules."
+                )
+        else:
+            expected_rows = recurrent_state_lib.packed_rows(state_fmt, n_v, d_k)
+            rec = states[1]
+            # Accept uint32 or int32 as the HBM carrier (PyTorch/torch_tpu has
+            # no uint32 TPU tensors). State DMAs view both refs as uint32
+            # granules via memory_ref.granule_view, avoiding an XLA
+            # bitcast-convert copy on either side of the aliased pallas_call.
+            if rec.dtype not in (
+                jnp.dtype(jnp.uint32),
+                jnp.dtype(jnp.int32),
+            ) or rec.shape[1:] != (expected_rows, d_v):
+                raise ValueError(
+                    "Expected uint32 or int32 recurrent_state of shape [num_blocks, "
+                    f"{expected_rows}, {d_v}] for {state_fmt.value}; got "
+                    f"{rec.dtype}[{rec.shape}]."
+                )
         return state_fmt, jnp.dtype(jnp.uint32)
 
     fmt_dtype = jnp.dtype(
@@ -815,10 +847,11 @@ def fused_conv1d_gdn(
             MXU is unavailable).
         recurrent_state_format: Optional packed storage format for the recurrent
             state (`"f32"`, `"bf16"`, or `"fp8"`). When `None`, inferred from
-            `recurrent_dtype`. `"fp8"` expects `uint32`
+            `recurrent_dtype`. `"fp8"` expects `uint32` or `int32`
             `[num_blocks, packed_rows, d_v]` from `recurrent_state.pack_state`
-            and requires GDN with separate `(conv, recurrent)` states and
-            streamed recurrent decode/verify or block-doubling prefill.
+            for separate states (or a unified pool large enough for packed
+            recurrent + fp32 conv granules) and requires GDN with streamed
+            recurrent decode/verify or block-doubling prefill.
         kernel_act_dtype: Dtype qkv, b and a are cast to before the kernel.
         kernel_conv_weight_dtype: Dtype conv_weight and conv_bias are cast to
             before the kernel.
@@ -875,6 +908,8 @@ def fused_conv1d_gdn(
         n_v=n_v,
         d_k=d_k,
         d_v=d_v,
+        kernel_size=kernel_size,
+        dim=qkv.shape[-1],
     )
 
     qkv = qkv.astype(kernel_act_dtype)

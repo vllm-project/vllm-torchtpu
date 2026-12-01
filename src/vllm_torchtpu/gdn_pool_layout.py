@@ -73,6 +73,47 @@ DEFAULT_POOLED_GDN_SSM_STATE_DTYPE = "torch.float32"
 _ITEMSIZE_BY_DTYPE = {"torch.bfloat16": 2, "torch.float32": 4}
 
 GRANULE_BYTES = 512
+_FP8_PACKING = 4
+_FP8_SCALE_ALIGN = 8
+
+
+def packed_fp8_ssm_rows(num_v_heads: int, head_k_dim: int) -> int:
+    """Packed uint32 row count for 1-byte FP8 recurrent state.
+
+    Matches `kernels.gdn.v3.recurrent_state.packed_rows("fp8", ...)` without
+    importing JAX or torch: 4 FP8 elements per uint32 row (`num_v_heads *
+    (head_k_dim // 4)`) followed by an 8-sublane-aligned scale table
+    (`ceil(num_v_heads / 8) * 8`).
+    """
+    if num_v_heads <= 0:
+        raise ValueError(f"num_v_heads must be positive; got {num_v_heads}.")
+    k_align = _FP8_PACKING * _FP8_SCALE_ALIGN
+    if head_k_dim <= 0 or head_k_dim % k_align != 0:
+        raise ValueError(
+            f"head_k_dim must be a positive multiple of {k_align}; got {head_k_dim}."
+        )
+    data_rows = num_v_heads * (head_k_dim // _FP8_PACKING)
+    scale_rows = ((num_v_heads + _FP8_SCALE_ALIGN - 1) // _FP8_SCALE_ALIGN) * (
+        _FP8_SCALE_ALIGN
+    )
+    return data_rows + scale_rows
+
+
+def gdn_recurrent_state_format(architecture: str | None = None) -> str | None:
+    """Returns configured `TPU_GDN_RECURRENT_STATE_FORMAT`, validating architecture."""
+    from vllm_torchtpu import envs as tpu_envs
+
+    fmt = tpu_envs.TPU_GDN_RECURRENT_STATE_FORMAT
+    if (
+        fmt is not None
+        and architecture is not None
+        and architecture not in QWEN_GDN_ARCHITECTURES
+    ):
+        raise NotImplementedError(
+            f"TPU_GDN_RECURRENT_STATE_FORMAT={fmt!r} is only supported for Qwen "
+            f"GDN architectures; got architecture={architecture!r}."
+        )
+    return fmt
 
 
 def pooled_gdn_state_dtypes(
@@ -125,8 +166,24 @@ def pooled_gdn_ssm_state_bytes(
     head_k_dim: int,
     head_v_dim: int,
     dtype: object = DEFAULT_POOLED_GDN_SSM_STATE_DTYPE,
+    recurrent_state_format: str | None = None,
 ) -> int:
-    """Live bytes of one slot's head-major, dense SSM region in ``dtype``."""
+    """Live bytes of one slot's head-major, dense or packed-FP8 SSM region."""
+    if recurrent_state_format == "fp8":
+        if head_v_dim <= 0 or head_v_dim % 128 != 0:
+            raise ValueError(
+                "Packed FP8 recurrent state requires head_v_dim to be a "
+                f"positive multiple of 128; got {head_v_dim}."
+            )
+        return packed_fp8_ssm_rows(num_v_heads, head_k_dim) * head_v_dim * 4
+    if recurrent_state_format == "f32":
+        return num_v_heads * head_k_dim * head_v_dim * 4
+    if recurrent_state_format == "bf16":
+        return num_v_heads * head_k_dim * head_v_dim * 2
+    if recurrent_state_format is not None:
+        raise ValueError(
+            f"Unsupported recurrent_state_format: {recurrent_state_format!r}."
+        )
     return num_v_heads * head_k_dim * head_v_dim * pooled_gdn_state_itemsize(dtype)
 
 

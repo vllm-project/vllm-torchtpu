@@ -3769,3 +3769,157 @@ class GDNAttentionTest(parameterized.TestCase):
         self.assertEqual(
             stream_spy.call_args_list[0].kwargs["load_dtype"], jnp.bfloat16
         )
+
+    @parameterized.named_parameters(
+        dict(testcase_name="bf16_pool", pool_dtype=jnp.bfloat16, packing=2),
+        dict(testcase_name="fp8_pool", pool_dtype=jnp.float8_e4m3fn, packing=4),
+    )
+    def test_fp8_recurrent_state_unified_pool_parity(self, pool_dtype, packing):
+        """Unified-pool FP8 state matches int32 separate FP8 and gdn_attention_ref."""
+        from kernels.gdn.v3.gdn_pool_state_utils import read_states, write_states
+
+        # Deferred from module top so CPU test collection without vllm succeeds.
+        from vllm_torchtpu.layers.core import gdn_attention
+
+        rng = np.random.default_rng(107)
+        n_kq, n_v, d_k, d_v, kernel_size = 2, 8, 128, 128, 4
+        dim = 2 * n_kq * d_k + n_v * d_v
+        tok = 1 + 128
+        qkv = jnp.asarray(rng.standard_normal((tok, dim)), jnp.bfloat16)
+        b = jnp.asarray(0.2 * rng.standard_normal((tok, n_v)), jnp.bfloat16)
+        a = jnp.asarray(0.2 * rng.standard_normal((tok, n_v)), jnp.bfloat16)
+        conv_w = jnp.asarray(rng.standard_normal((dim, 1, kernel_size)), jnp.float32)
+        conv_b = jnp.asarray(rng.standard_normal((dim,)), jnp.float32)
+        a_log = jnp.asarray(rng.uniform(-2.0, 0.5, (n_v,)), jnp.float32)
+        dt_bias = jnp.asarray(rng.uniform(-3.0, -1.0, (n_v,)), jnp.bfloat16)
+
+        num_blocks, split, block_tokens = 5, 2, 256
+        pool_shape = (num_blocks * split, block_tokens, 1, packing, 128)
+        pool_bytes = rng.integers(
+            0,
+            256,
+            size=(*pool_shape[:-1], 128 * jnp.dtype(pool_dtype).itemsize),
+            dtype=np.uint8,
+        )
+        pool_init = jnp.asarray(
+            pool_bytes.view(jnp.dtype(pool_dtype)).reshape(pool_shape)
+        )
+        conv_init = jnp.asarray(
+            rng.standard_normal((num_blocks, kernel_size - 1, dim)), jnp.float32
+        )
+        rec_init = jnp.asarray(
+            rng.standard_normal((num_blocks, n_v, d_k, d_v)), jnp.float32
+        )
+        # Exercise the int32 carrier used by PyTorch/torch_tpu separate caches.
+        rec_packed_i32 = recurrent_state_lib.pack_state(rec_init, "fp8").view(jnp.int32)
+        active_idx = jnp.array([1, 2], dtype=jnp.int32)
+        pool = write_states(
+            pool_init,
+            rec_init[active_idx],
+            conv_init[active_idx],
+            active_idx,
+            split=split,
+            recurrent_state_format="fp8",
+        )
+
+        qsl = jnp.array([0, 1, tok], dtype=jnp.int32)
+        dist = jnp.array([1, 2, 2], dtype=jnp.int32)
+        slens = jnp.array([33, 128], dtype=jnp.int32)
+        ckpt_offsets = jnp.array([0, 64], dtype=jnp.int32)
+        ckpt_indices = jnp.array([-1, 3], dtype=jnp.int32)
+
+        (_, rec_ref), ref_out = gdn_attention_ref(
+            qkv=qkv,
+            b=b,
+            a=a,
+            states=(conv_init, rec_init),
+            conv_weight=conv_w,
+            conv_bias=conv_b,
+            a_log=a_log,
+            dt_bias=dt_bias,
+            query_start_loc=qsl,
+            state_indices=active_idx,
+            distribution=dist,
+            seq_lens=slens,
+            n_kq=n_kq,
+            n_v=n_v,
+            d_k=d_k,
+            d_v=d_v,
+            kernel_size=kernel_size,
+        )
+        (dense_conv, dense_rec), dense_out = wrapper.fused_conv1d_gdn(
+            qkv=qkv,
+            b=b,
+            a=a,
+            states=(conv_init.copy(), rec_packed_i32.copy()),
+            conv_weight=conv_w,
+            conv_bias=conv_b,
+            a_log=a_log,
+            dt_bias=dt_bias,
+            query_start_loc=qsl,
+            state_indices=active_idx,
+            distribution=dist,
+            seq_lens=slens,
+            prefill_ckpt_offsets=ckpt_offsets,
+            prefill_ckpt_indices=ckpt_indices,
+            n_kq=n_kq,
+            n_v=n_v,
+            d_k=d_k,
+            d_v=d_v,
+            kernel_size=kernel_size,
+            recurrent_state_format="fp8",
+        )
+        self.assertEqual(dense_rec.dtype, jnp.int32)
+        new_pool, pooled_out = gdn_attention.run_jax_gdn_attention_pooled_local(
+            mixed_qkv=qkv,
+            b=b,
+            a=a,
+            recurrent_state=jnp.copy(pool),
+            conv_weight=conv_w,
+            conv_bias=conv_b,
+            A_log=a_log,
+            dt_bias=dt_bias,
+            query_start_loc=qsl,
+            state_indices=active_idx,
+            distribution=dist,
+            seq_lens=slens,
+            prefill_ckpt_offsets=ckpt_offsets,
+            prefill_ckpt_indices=ckpt_indices,
+            n_kq=n_kq,
+            n_v=n_v,
+            d_k=d_k,
+            d_v=d_v,
+            kernel_size=kernel_size,
+            pool_block_tokens=split * block_tokens,
+            recurrent_state_format="fp8",
+        )
+
+        np.testing.assert_allclose(
+            np.asarray(pooled_out, np.float32),
+            np.asarray(dense_out, np.float32),
+            rtol=1e-5,
+            atol=1e-5,
+        )
+        self.assertLess(self._rel_l2(ref_out, pooled_out), 6e-2)
+        check_idx = jnp.array([1, 2, 3], dtype=jnp.int32)
+        pooled_ssm, pooled_conv = read_states(
+            new_pool,
+            check_idx,
+            split=split,
+            recurrent_shape=(n_v, d_k, d_v),
+            conv_shape=(kernel_size - 1, dim),
+            recurrent_state_format="fp8",
+        )
+        dense_ssm = recurrent_state_lib.unpack_state(
+            dense_rec[check_idx].view(jnp.uint32), "fp8", n_v=n_v, d_k=d_k
+        )
+        np.testing.assert_array_equal(np.asarray(pooled_ssm), np.asarray(dense_ssm))
+        self.assertLess(self._rel_l2(rec_ref[active_idx], pooled_ssm[:2]), 1e-1)
+        np.testing.assert_array_equal(
+            np.asarray(pooled_conv), np.asarray(dense_conv[check_idx])
+        )
+        new_bytes = np.asarray(jax.device_get(new_pool)).view(np.uint8)
+        old_bytes = np.asarray(jax.device_get(pool)).view(np.uint8)
+        for untouched in (0, 4):
+            rows = slice(untouched * split, (untouched + 1) * split)
+            np.testing.assert_array_equal(new_bytes[rows], old_bytes[rows])

@@ -22,6 +22,8 @@ from vllm_torchtpu.gdn_pool_layout import (
     QWEN_GDN_ARCHITECTURES,
     PooledGDNStateLayout,
     derive_pooled_gdn_state_layout,
+    gdn_recurrent_state_format,
+    pooled_gdn_ssm_state_bytes,
     pooled_gdn_state_dtypes,
     pooled_gdn_state_itemsize,
     unified_kv_layout_enabled_for_architecture,
@@ -260,10 +262,11 @@ def _hybrid_mamba_state_layout(
         )
 
     # Byte widths come from the pool's own layout helper. Conv remains fixed
-    # BF16, while SSM follows the model class's configured dtype. Every other
-    # reader of pool bytes (the kernel state plan and the Raiden manifest) is
-    # sourced from the same helper, so slot sizing cannot use a different
-    # dtype source without contradicting the physical layout.
+    # FP32 in the pool, while SSM follows the model class's configured dtype
+    # unless overridden by `TPU_GDN_RECURRENT_STATE_FORMAT` (`f32`/`bf16`/`fp8`).
+    # Every other reader of pool bytes (the kernel state plan and the Raiden
+    # manifest) is sourced from the same helper, so slot sizing cannot use a
+    # different dtype source without contradicting the physical layout.
     #
     # Shapes still come from the model class, which is a different kind of
     # fact: kernel taps and head counts are architecture, not layout. They do
@@ -283,7 +286,24 @@ def _hybrid_mamba_state_layout(
     conv_itemsize = pooled_gdn_state_itemsize(conv_dtype)
     ssm_itemsize = pooled_gdn_state_itemsize(ssm_dtype)
     conv_bytes = math.prod(shapes[0]) * conv_itemsize
-    ssm_bytes = math.prod(shapes[1]) * ssm_itemsize
+    state_fmt = gdn_recurrent_state_format(model_config.architecture)
+    if state_fmt == "fp8":
+        if pcp_size > 1:
+            raise NotImplementedError(
+                "TPU_GDN_RECURRENT_STATE_FORMAT='fp8' is not supported with "
+                "prefill context parallelism (pcp_size > 1)."
+            )
+        hf_config = model_config.hf_text_config
+        ssm_bytes = pooled_gdn_ssm_state_bytes(
+            num_v_heads=shapes[1][0],
+            head_k_dim=int(hf_config.linear_key_head_dim),
+            head_v_dim=int(hf_config.linear_value_head_dim),
+            recurrent_state_format="fp8",
+        )
+    else:
+        if state_fmt in ("f32", "bf16"):
+            ssm_itemsize = 4 if state_fmt == "f32" else 2
+        ssm_bytes = math.prod(shapes[1]) * ssm_itemsize
 
     if pcp_size > 1 and model_config.architecture not in QWEN_GDN_ARCHITECTURES:
         # Same item sizes on both sides of the ratio, so the check compares

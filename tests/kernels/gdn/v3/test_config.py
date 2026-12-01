@@ -653,6 +653,12 @@ class BlockDoublingWrapperValidationTest(parameterized.TestCase):
         shared_inputs = self._dummy_inputs()
         shared_inputs["states"] = jnp.zeros((2, 4, 1, 128), jnp.float32)
 
+        unaligned_shared = self._dummy_inputs()
+        unaligned_shared["states"] = jnp.zeros((2, 1000, 1, 129), jnp.float32)
+
+        valid_shared = self._dummy_inputs()
+        valid_shared["states"] = jnp.zeros((2, 400, 1, 128), jnp.float32)
+
         d64_rows = recurrent_state_lib.packed_rows(
             config.RecurrentStateFormat.FP8, 8, 64
         )
@@ -660,6 +666,12 @@ class BlockDoublingWrapperValidationTest(parameterized.TestCase):
         d64_inputs["states"] = (
             d64_inputs["states"][0],
             jnp.zeros((2, d64_rows, 64), jnp.uint32),
+        )
+
+        int32_inputs = self._dummy_inputs()
+        int32_inputs["states"] = (
+            int32_inputs["states"][0],
+            packed_rec.view(jnp.int32),
         )
 
         cases = [
@@ -680,15 +692,31 @@ class BlockDoublingWrapperValidationTest(parameterized.TestCase):
             ),
             (
                 ValueError,
-                "Expected uint32 recurrent_state",
+                "Expected uint32 or int32 recurrent_state",
                 self._dummy_inputs(),
                 dict(recurrent_state_format="fp8"),
             ),
             (
-                NotImplementedError,
-                "unified-pool shared states",
+                ValueError,
+                "Unified pool block of .* cannot hold packed fp8",
                 shared_inputs,
                 dict(conv_dtype=jnp.float32, recurrent_state_format="fp8"),
+            ),
+            (
+                ValueError,
+                "Unified pool block of .* cannot hold packed fp8",
+                unaligned_shared,
+                dict(conv_dtype=jnp.float32, recurrent_state_format="fp8"),
+            ),
+            (
+                ValueError,
+                "requires recurrent_dtype=uint32 or int32",
+                valid_shared,
+                dict(
+                    conv_dtype=jnp.float32,
+                    recurrent_dtype=jnp.float32,
+                    recurrent_state_format="fp8",
+                ),
             ),
             (
                 ValueError,
@@ -710,7 +738,13 @@ class BlockDoublingWrapperValidationTest(parameterized.TestCase):
             ),
             (
                 ValueError,
-                "Expected uint32 recurrent_state",
+                "recurrent_state_format='fp8'",
+                int32_inputs,
+                dict(),
+            ),
+            (
+                ValueError,
+                "Expected uint32 or int32 recurrent_state",
                 bad_shape_inputs,
                 dict(recurrent_state_format="fp8"),
             ),
@@ -731,6 +765,38 @@ class BlockDoublingWrapperValidationTest(parameterized.TestCase):
             for err, msg, inputs, kwargs in cases:
                 with self.assertRaisesRegex(err, msg):
                     wrapper.fused_conv1d_gdn(**inputs, **kwargs)
+
+    def test_fp8_state_int32_carrier_traces(self):
+        rows = recurrent_state_lib.packed_rows(config.RecurrentStateFormat.FP8, 8, 128)
+        inputs = self._dummy_inputs()
+        int32_states = (inputs["states"][0], jnp.zeros((2, rows, 128), jnp.int32))
+        jaxpr = self._trace(
+            input_overrides={"states": int32_states},
+            recurrent_state_format="fp8",
+            mixed_tile_size=64,
+        )
+        self.assertIn("_sfp8", jaxpr)
+        self.assertIn(f"i32[2,{rows},128] = pallas_call", jaxpr)
+        # No outer XLA bitcast-convert copy before entering the Pallas kernel.
+        self.assertNotIn("bitcast_convert_type", jaxpr.split("pallas_call")[0])
+
+    @parameterized.named_parameters(
+        dict(testcase_name="bf16_pool", pool_dtype=jnp.bfloat16, packing=2),
+        dict(testcase_name="fp8_pool", pool_dtype=jnp.float8_e4m3fn, packing=4),
+    )
+    def test_fp8_state_unified_pool_traces(self, pool_dtype, packing):
+        # n_v=8, d_k=d_v=128 -> packed FP8 = 264 granules (135,168 B);
+        # conv = 3 * 1536 * 4 = 18,432 B (36 granules); total = 300 granules.
+        # Pool block of 320 granules holds both regions cleanly.
+        pool = jnp.zeros((2, 320, 1, packing, 128), pool_dtype)
+        jaxpr = self._trace(
+            input_overrides={"states": pool},
+            conv_dtype=jnp.float32,
+            recurrent_state_format="fp8",
+            mixed_tile_size=64,
+        )
+        self.assertIn("_sfp8", jaxpr)
+        self.assertIn("_block_doubling_bf16", jaxpr)
 
     @parameterized.parameters(False, True)
     def test_fp8_spec_decode_tile_sizing_in_wrapper(self, dynamic_tiling: bool):

@@ -1090,6 +1090,46 @@ class TestTpuPlatform:
                 TpuPlatform.check_and_update_config(vllm_config)
 
     @pytest.mark.parametrize(
+        ("architecture", "pcp_size", "match"),
+        [
+            ("KimiK3ForConditionalGeneration", 1, "Qwen GDN architectures"),
+            ("Qwen4ExpForCausalLM", 2, "prefill context parallelism"),
+            ("Qwen4ExpForCausalLM", 1, None),
+        ],
+    )
+    @patch("vllm_torchtpu.patch_registry.apply")
+    @patch(
+        "vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env"
+    )
+    def test_check_and_update_config_validates_gdn_recurrent_state_format(
+        self,
+        mock_prepare_env,
+        mock_apply_patches,
+        vllm_config,
+        monkeypatch,
+        architecture,
+        pcp_size,
+        match,
+    ):
+        vllm_config.model_config.is_hybrid = True
+        vllm_config.model_config.architecture = architecture
+        vllm_config.cache_config.block_size = 256
+        vllm_config.cache_config.cache_dtype = "auto"
+        vllm_config.parallel_config.prefill_context_parallel_size = pcp_size
+        vllm_config.parallel_config.cp_kv_cache_interleave_size = 128
+        monkeypatch.setenv("TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", "0")
+        monkeypatch.setenv("TPU_GDN_RECURRENT_STATE_FORMAT", "fp8")
+
+        with patch(
+            "vllm_torchtpu.platforms.tpu_platform.update_tpu_block_size_and_slot_config"
+        ):
+            if match is not None:
+                with pytest.raises(NotImplementedError, match=match):
+                    TpuPlatform.check_and_update_config(vllm_config)
+            else:
+                TpuPlatform.check_and_update_config(vllm_config)
+
+    @pytest.mark.parametrize(
         ("model_dtype", "lora_dtype"),
         [
             # vLLM resolves lora_dtype "auto" to the model dtype.
@@ -2255,3 +2295,31 @@ def test_check_and_update_config_warns_for_single_rank_reload_without_caches(
 
     joined = "\n".join(call.args[0] for call in warn.call_args_list)
     assert "TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT" in joined
+
+
+def test_validate_gdn_recurrent_state_format_rejects_non_qwen_and_pcp(monkeypatch):
+    from vllm_torchtpu.platforms.tpu_platform import (
+        _validate_gdn_recurrent_state_format,
+    )
+
+    monkeypatch.setenv("TPU_GDN_RECURRENT_STATE_FORMAT", "fp8")
+
+    kimi_cfg = SimpleNamespace(
+        model_config=SimpleNamespace(architecture="KimiK3ForConditionalGeneration"),
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=1),
+    )
+    with pytest.raises(NotImplementedError, match="Qwen GDN architectures"):
+        _validate_gdn_recurrent_state_format(kimi_cfg)
+
+    qwen_pcp_cfg = SimpleNamespace(
+        model_config=SimpleNamespace(architecture="Qwen4ExpForCausalLM"),
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=2),
+    )
+    with pytest.raises(NotImplementedError, match="prefill context parallelism"):
+        _validate_gdn_recurrent_state_format(qwen_pcp_cfg)
+
+    qwen_ok_cfg = SimpleNamespace(
+        model_config=SimpleNamespace(architecture="Qwen4ExpForCausalLM"),
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=1),
+    )
+    _validate_gdn_recurrent_state_format(qwen_ok_cfg)

@@ -1946,6 +1946,91 @@ def test_flipped_qkvz_fp8_block_weight_is_the_kept_one_transposed(
     torch.testing.assert_close(flipped_scale, kept_scale, rtol=0, atol=0)
 
 
+def test_fp8_recurrent_state_shape_dtype_and_pooled_op_plumbing(
+    cpu_vllm_config_context, monkeypatch
+):
+    attn = _qwen35_397b_gdn_attn("language_model.model.layers.0.linear_attn", tp_size=4)
+    monkeypatch.delenv("TPU_GDN_RECURRENT_STATE_FORMAT", raising=False)
+    assert attn.get_state_dtype() == (torch.float32, torch.float32)
+
+    monkeypatch.setenv("TPU_GDN_RECURRENT_STATE_FORMAT", "bf16")
+    assert attn.get_state_dtype() == (torch.float32, torch.bfloat16)
+
+    monkeypatch.setenv("TPU_GDN_RECURRENT_STATE_FORMAT", "fp8")
+    assert attn.get_state_dtype() == (torch.float32, torch.int32)
+    with patch(
+        "vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn."
+        "QwenGatedDeltaNetAttention.get_state_shape",
+        return_value=((3, 3072), (16, 128, 128)),
+    ):
+        conv_shape, rec_shape = attn.get_state_shape()
+    assert conv_shape == (3, 1, 3072)
+    # 16 local value heads, d_k=128 -> 16*32 data rows + 16 scale rows = 528.
+    assert rec_shape == (528, 128)
+
+    captured_ops = []
+
+    def fake_jax_op(name, wrapped_fn, **_kwargs):
+        captured_ops.append((name, wrapped_fn))
+        return MagicMock()
+
+    core_kwargs = {}
+
+    def fake_core(mixed_qkv, _b, _a, pool, *args, **kwargs):
+        del args
+        core_kwargs.update(kwargs)
+        return pool, mixed_qkv
+
+    mesh = _mesh()
+    cfg = _vllm_config()
+    with (
+        set_vllm_model_wrapper_context(mesh=mesh, vllm_config=cfg),
+        patch(
+            "vllm_torchtpu.layers.adapter.custom_ops.gdn_attention_op.pallas.jax_op",
+            side_effect=fake_jax_op,
+        ),
+        patch(
+            "vllm_torchtpu.layers.adapter.custom_ops.gdn_attention_op."
+            "gdn_attention_pooled_core_tpu",
+            side_effect=fake_core,
+        ),
+    ):
+        attn._build_pooled_gdn_op()
+        captured_ops[-1][1](
+            *([MagicMock()] * 3),
+            torch.zeros(4, 12, 2, 3),
+            *([MagicMock()] * 10),
+        )
+        assert core_kwargs["recurrent_state_format"] == "fp8"
+        assert core_kwargs["recurrent_state_dtype"] == jnp.dtype(jnp.uint32)
+
+        # Switching format must not reuse the cached fp8 shared op.
+        monkeypatch.delenv("TPU_GDN_RECURRENT_STATE_FORMAT", raising=False)
+        attn._build_pooled_gdn_op()
+        assert len(captured_ops) == 2
+        assert captured_ops[0][0] != captured_ops[1][0]
+
+
+def test_fp8_recurrent_state_rejects_pcp_in_adapter(
+    cpu_vllm_config_context, monkeypatch
+):
+    monkeypatch.setenv("TPU_GDN_RECURRENT_STATE_FORMAT", "fp8")
+    attn = _qwen35_397b_gdn_attn("language_model.model.layers.0.linear_attn")
+    pcp_cfg = _vllm_config(pcp_size=2)
+    with pytest.raises(NotImplementedError, match="prefill context parallelism"):
+        attn.get_kv_cache_spec(pcp_cfg)
+    with (
+        set_vllm_model_wrapper_context(mesh=_mesh(), vllm_config=pcp_cfg),
+        pytest.raises(NotImplementedError, match="PCP"),
+    ):
+        attn._build_gdn_op(pcp_streaming=True)
+    with (
+        set_vllm_model_wrapper_context(mesh=_mesh(), vllm_config=pcp_cfg),
+        pytest.raises(NotImplementedError, match="PCP"),
+    ):
+        attn._build_pooled_pcp_gdn_op()
+
+
 def test_get_shared_mamba_jax_op_contracts(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

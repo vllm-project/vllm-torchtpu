@@ -74,6 +74,7 @@ def run_jax_gdn_attention(
     kernel_size: int,
     mesh: jax.sharding.Mesh,
     num_spec_tokens: int = 0,
+    recurrent_state_format: str | None = None,
 ) -> tuple[tuple[jnp.ndarray, jnp.ndarray], jnp.ndarray]:
     """Runs the Jax GDN attention mechanism.
 
@@ -115,13 +116,30 @@ def run_jax_gdn_attention(
           - new_recurrent_state: `(num_blocks, n_v, d_k, d_v)`
         - The output tensor of shape `(num_tokens, n_v * d_v)`.
     """
+    state_fmt = (
+        recurrent_state_format
+        if recurrent_state_format is not None
+        else tpu_envs.TPU_GDN_RECURRENT_STATE_FORMAT
+    )
+    tp_size = get_mesh_shape_product(mesh, "model")
+    if state_fmt == "fp8":
+        if tp_size > 1:
+            raise NotImplementedError(
+                "Packed FP8 recurrent_state_format='fp8' in "
+                "run_jax_gdn_attention requires tp_size == 1 on the shard_map "
+                "mesh (rank-local state or unified pool)."
+            )
+        rec_spec = P(None, None, None)
+    else:
+        rec_spec = P(None, "model", None, None)
+
     in_specs = (
         P(None, "model"),  # j_mixed_qkv
         P(None, "model"),  # j_b
         P(None, "model"),  # j_a
         (
             P(None, None, "model"),  # states: conv
-            P(None, "model", None, None),  # states: recurrent
+            rec_spec,  # states: recurrent
         ),
         P("model", None, None),  # j_conv_weight
         P("model") if j_conv_bias is not None else None,  # j_conv_bias
@@ -140,12 +158,10 @@ def run_jax_gdn_attention(
     out_specs = (
         (
             P(None, None, "model"),  # new_conv_state
-            P(None, "model", None, None),  # new_recurrent_state
+            rec_spec,  # new_recurrent_state
         ),
         P(None, "model"),  # output
     )
-
-    tp_size = get_mesh_shape_product(mesh, "model")
 
     p_run_jax_gdn_attention_local = functools.partial(
         gdn_v3_wrapper.fused_conv1d_gdn,
@@ -156,6 +172,7 @@ def run_jax_gdn_attention(
         kernel_size=kernel_size,
         num_spec_tokens=num_spec_tokens,
         gdn_prefill_mode=tpu_envs.TPU_GDN_PREFILL_MODE,
+        recurrent_state_format=state_fmt,
     )
 
     mapped_fn = jax.shard_map(
@@ -565,6 +582,11 @@ def run_jax_gdn_attention_pcp_tp_prefill(
     adapter represents that as a logical full-width JAX array sharded over this
     op-local mesh, so the shard_map body receives only the rank-local state.
     """
+    if tpu_envs.TPU_GDN_RECURRENT_STATE_FORMAT == "fp8":
+        raise NotImplementedError(
+            "TPU_GDN_RECURRENT_STATE_FORMAT='fp8' is not supported with GDN "
+            "PCP prefill."
+        )
     pcp_axis = "pcp"
     if pcp_axis not in mesh.axis_names:
         raise NotImplementedError("GDN PCP prefill requires a pcp mesh axis.")
@@ -850,16 +872,30 @@ def run_jax_gdn_attention_pooled_local(
     kernel_size: int,
     pool_block_tokens: int,
     recurrent_state_dtype: jnp.dtype = jnp.float32,
+    recurrent_state_format: str | None = None,
     num_spec_tokens: int = 0,
 ) -> tuple[jnp.ndarray, jnp.ndarray]:
     """GDN attention over the unified block pool.
 
     ``recurrent_state`` is the attention-shaped pool holding the SSM region
-    in ``recurrent_state_dtype`` at token offset 0 and the fixed-BF16 Conv
-    region in the following tokens. All pool knowledge lives here: this
-    function builds the copy-plan that maps those two regions onto the V3
-    kernel's state operands, so the kernel itself never sees the pool layout.
+    in ``recurrent_state_dtype`` (or packed FP8 when
+    ``recurrent_state_format == "fp8"``) at token offset 0 and the fp32 Conv
+    region immediately after it. All pool knowledge lives here: this function
+    maps the unified pool onto the V3 kernel's state operands.
     """
+    state_fmt = (
+        recurrent_state_format
+        if recurrent_state_format is not None
+        else tpu_envs.TPU_GDN_RECURRENT_STATE_FORMAT
+    )
+    if state_fmt == "fp8":
+        effective_rec_dtype = jnp.dtype(jnp.uint32)
+    elif state_fmt == "bf16":
+        effective_rec_dtype = jnp.dtype(jnp.bfloat16)
+    elif state_fmt == "f32":
+        effective_rec_dtype = jnp.dtype(jnp.float32)
+    else:
+        effective_rec_dtype = jnp.dtype(recurrent_state_dtype)
 
     pool_shape = recurrent_state.shape
     pool = _as_logical_block_pool(recurrent_state, pool_block_tokens)
@@ -884,7 +920,8 @@ def run_jax_gdn_attention_pooled_local(
         d_k=d_k,
         d_v=d_v,
         kernel_size=kernel_size,
-        recurrent_dtype=jnp.dtype(recurrent_state_dtype),
+        recurrent_dtype=effective_rec_dtype,
+        recurrent_state_format=state_fmt,
         conv_dtype=jnp.dtype(jnp.float32),
         num_spec_tokens=num_spec_tokens,
         gdn_prefill_mode=tpu_envs.TPU_GDN_PREFILL_MODE,
@@ -918,6 +955,7 @@ def run_jax_gdn_attention_pooled(
     pool_block_tokens: int,
     mesh: jax.sharding.Mesh,
     recurrent_state_dtype: jnp.dtype = jnp.float32,
+    recurrent_state_format: str | None = None,
     num_spec_tokens: int = 0,
     prefill_ckpt_offsets: jnp.ndarray | None = None,
     prefill_ckpt_indices: jnp.ndarray | None = None,
@@ -1030,6 +1068,7 @@ def run_jax_gdn_attention_pooled(
         pool_block_tokens=pool_block_tokens,
         num_spec_tokens=num_spec_tokens,
         recurrent_state_dtype=recurrent_state_dtype,
+        recurrent_state_format=recurrent_state_format,
     )
     mapped_fn = jax.shard_map(
         p_run_jax_gdn_attention_pooled_local,
@@ -1093,6 +1132,11 @@ def run_jax_gdn_attention_pooled_pcp_prefill_projection(
     checkpoint into its own pool.
     """
     assert (prefill_ckpt_offsets is None) == (prefill_ckpt_indices is None)
+    if tpu_envs.TPU_GDN_RECURRENT_STATE_FORMAT == "fp8":
+        raise NotImplementedError(
+            "TPU_GDN_RECURRENT_STATE_FORMAT='fp8' is not supported with GDN "
+            "pooled PCP prefill."
+        )
     pcp_axis = "pcp"
     if pcp_axis not in mesh.axis_names:
         raise NotImplementedError("GDN pooled PCP prefill requires a pcp mesh axis.")
@@ -1306,6 +1350,11 @@ def run_jax_gdn_attention_pooled_pcp_prefill(
     token-shard -> head-shard exchange, but the state lives in the
     rank-local attention-shaped pool instead of dense state tensors.
     """
+    if tpu_envs.TPU_GDN_RECURRENT_STATE_FORMAT == "fp8":
+        raise NotImplementedError(
+            "TPU_GDN_RECURRENT_STATE_FORMAT='fp8' is not supported with GDN "
+            "pooled PCP prefill."
+        )
     pcp_axis = "pcp"
     if pcp_axis not in mesh.axis_names:
         raise NotImplementedError("GDN pooled PCP prefill requires a pcp mesh axis.")

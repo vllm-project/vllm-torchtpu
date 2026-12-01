@@ -43,7 +43,10 @@ from vllm_torchtpu.distributed.pcp import (
     get_pcp_rank,
     get_pcp_world_size,
 )
-from vllm_torchtpu.gdn_pool_layout import prefill_checkpoint_enabled
+from vllm_torchtpu.gdn_pool_layout import (
+    packed_fp8_ssm_rows,
+    prefill_checkpoint_enabled,
+)
 from vllm_torchtpu.kernels.experimental.gdn_pcp_fused import projection_scale
 from vllm_torchtpu.kernels.gdn.head_geometry import (
     GdnHeadGeometry,
@@ -96,7 +99,13 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
-def _to_jax_ssm_state_dtype(dtype: torch.dtype) -> jnp.dtype:
+def _to_jax_ssm_state_dtype(
+    dtype: torch.dtype,
+    *,
+    recurrent_state_format: str | None = None,
+) -> jnp.dtype:
+    if recurrent_state_format == "fp8" and dtype in (torch.int32, torch.uint32):
+        return jnp.dtype(jnp.uint32)
     if dtype == torch.float32:
         return jnp.dtype(jnp.float32)
     if dtype == torch.bfloat16:
@@ -104,6 +113,11 @@ def _to_jax_ssm_state_dtype(dtype: torch.dtype) -> jnp.dtype:
     raise ValueError(
         f"Unsupported mamba_ssm_cache_dtype for TPU GDN: "
         f"{dtype}; expected float32 or bfloat16"
+        + (
+            " (or int32/uint32 with recurrent_state_format='fp8')"
+            if recurrent_state_format == "fp8"
+            else ""
+        )
     )
 
 
@@ -130,6 +144,7 @@ def gdn_attention_core_tpu(
     d_v: int,
     kernel_size: int,
     num_spec_tokens: int = 0,
+    recurrent_state_format: str | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     # Speculative decoding: vLLM's MambaSpec widens the conv state by
     # `num_spec` columns per slot. The extra columns are unused on TPU
@@ -165,6 +180,7 @@ def gdn_attention_core_tpu(
         kernel_size=kernel_size,
         mesh=mesh,
         num_spec_tokens=num_spec_tokens,
+        recurrent_state_format=recurrent_state_format,
     )
     if state_len > kernel_size - 1:
         # Write the kernel result into the first kernel_size - 1 columns of the
@@ -204,6 +220,7 @@ def gdn_attention_pooled_core_tpu(
     kernel_size: int,
     pool_block_tokens: int,
     recurrent_state_dtype: jnp.dtype,
+    recurrent_state_format: str | None = None,
     num_spec_tokens: int = 0,
 ) -> tuple[jax.Array, jax.Array]:
     return run_jax_gdn_attention_pooled(
@@ -230,6 +247,7 @@ def gdn_attention_pooled_core_tpu(
         kernel_size=kernel_size,
         pool_block_tokens=pool_block_tokens,
         recurrent_state_dtype=recurrent_state_dtype,
+        recurrent_state_format=recurrent_state_format,
         mesh=mesh,
         num_spec_tokens=num_spec_tokens,
     )
@@ -374,9 +392,14 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
         self._bm_kernel = vllm_config is not None and unified_block_major_enabled(
             vllm_config
         )
+        pcp_enabled = self._pcp_streaming_enabled()
+        if pcp_enabled and envs.TPU_GDN_RECURRENT_STATE_FORMAT == "fp8":
+            raise NotImplementedError(
+                "TPU_GDN_RECURRENT_STATE_FORMAT='fp8' is not supported with "
+                "prefill context parallelism."
+            )
         self.gdn_op = self._build_gdn_op()
         self.gdn_pooled_op = self._build_pooled_gdn_op(block_major=self._bm_kernel)
-        pcp_enabled = self._pcp_streaming_enabled()
         self._pcp_streaming_configured = pcp_enabled
         self._keep_qkvz_layout(pcp_enabled)
         self.gdn_pcp_op = (
@@ -495,13 +518,19 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
         self.conv1d.weight.data = self.conv1d.weight.data.unsqueeze(1)
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec | None:
+        pcp_size = _get_pcp_size(vllm_config)
+        if pcp_size > 1 and envs.TPU_GDN_RECURRENT_STATE_FORMAT == "fp8":
+            raise NotImplementedError(
+                "TPU_GDN_RECURRENT_STATE_FORMAT='fp8' is not supported with "
+                "prefill context parallelism."
+            )
         spec = super().get_kv_cache_spec(vllm_config)
         if spec is None:
             return None
         assert isinstance(spec, MambaSpec)
         spec = _localize_gdn_mamba_spec_for_pcp(
             spec,
-            _get_pcp_size(vllm_config),
+            pcp_size,
             num_kq_heads=self.tp_head_geometry.local_num_kq_heads,
             num_v_heads=self.tp_head_geometry.local_num_v_heads,
             d_k=self.head_k_dim,
@@ -529,6 +558,16 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
                 conv_state_dtype,
             )
         conv_state_dtype = torch.float32
+        state_fmt = envs.TPU_GDN_RECURRENT_STATE_FORMAT
+        if state_fmt == "fp8":
+            # Use int32 as the 4-byte packed carrier because PyTorch/torch_tpu
+            # lacks uint32 TPU tensors; the GDN v3 kernel views int32 words as
+            # uint32 granules without an XLA bitcast-convert copy.
+            temporal_state_dtype = torch.int32
+        elif state_fmt == "bf16":
+            temporal_state_dtype = torch.bfloat16
+        elif state_fmt == "f32":
+            temporal_state_dtype = torch.float32
         return conv_state_dtype, temporal_state_dtype
 
     def process_weights_after_loading(self, act_dtype: torch.dtype) -> None:
@@ -557,6 +596,11 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
             conv_dim_axis=0 if is_conv_state_dim_first() else -1,
         )
         conv_state_shape = conv_state_shape[:-1] + (1, conv_state_shape[-1])
+        if envs.TPU_GDN_RECURRENT_STATE_FORMAT == "fp8":
+            temporal_state_shape = (
+                packed_fp8_ssm_rows(geometry.local_num_v_heads, self.head_k_dim),
+                self.head_v_dim,
+            )
         return conv_state_shape, temporal_state_shape
 
     @staticmethod
@@ -587,6 +631,11 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
             )
 
         if pcp_streaming:
+            if envs.TPU_GDN_RECURRENT_STATE_FORMAT == "fp8":
+                raise NotImplementedError(
+                    "TPU_GDN_RECURRENT_STATE_FORMAT='fp8' is not supported "
+                    "with GDN PCP streaming."
+                )
             parallel_config = cast(VllmConfig, vllm_context.vllm_config).parallel_config
             interleave_size = parallel_config.cp_kv_cache_interleave_size
             if not isinstance(interleave_size, int) or interleave_size <= 0:
@@ -668,6 +717,7 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
                 d_v=self.head_v_dim,
                 kernel_size=self.conv_kernel_size,
                 num_spec_tokens=num_spec_tokens,
+                recurrent_state_format=envs.TPU_GDN_RECURRENT_STATE_FORMAT,
             )
             gdn_jax_op = pallas.jax_op(op_name, wrapped_fn, donate_argnums=(3, 4))
 
@@ -725,7 +775,11 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
         d_k = self.head_k_dim
         d_v = self.head_v_dim
         kernel_size = self.conv_kernel_size
-        recurrent_state_dtype = _to_jax_ssm_state_dtype(self.get_state_dtype()[1])
+        recurrent_state_format = envs.TPU_GDN_RECURRENT_STATE_FORMAT
+        recurrent_state_dtype = _to_jax_ssm_state_dtype(
+            self.get_state_dtype()[1],
+            recurrent_state_format=recurrent_state_format,
+        )
         # Speculative decoding: verify windows run in the GDN kernel's SPEC
         # mode with one state checkpoint per window position kept inside
         # the request's state block; rejected drafts are rolled back by
@@ -788,6 +842,7 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
                 # full-attention layer would ever see the adjusted value.
                 pool_block_tokens=vllm_config.cache_config.block_size,
                 recurrent_state_dtype=recurrent_state_dtype,
+                recurrent_state_format=recurrent_state_format,
                 num_spec_tokens=num_spec_tokens,
             )
             if not block_major:
@@ -811,6 +866,7 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
                 d_v,
                 kernel_size,
                 recurrent_state_dtype,
+                recurrent_state_format,
                 num_spec_tokens,
             ),
             wrapped_fn,
@@ -819,6 +875,11 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
         )
 
     def _build_pooled_pcp_gdn_op(self, *, block_major: bool = False):
+        if envs.TPU_GDN_RECURRENT_STATE_FORMAT == "fp8":
+            raise NotImplementedError(
+                "TPU_GDN_RECURRENT_STATE_FORMAT='fp8' is not supported with "
+                "GDN pooled PCP prefill."
+            )
         vllm_context = get_vllm_model_wrapper_context()
         local_num_v_heads = self.num_v_heads // self.tp_size
         local_num_kq_heads = self.tp_head_geometry.local_num_kq_heads
@@ -850,7 +911,11 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
         d_k = self.head_k_dim
         d_v = self.head_v_dim
         kernel_size = self.conv_kernel_size
-        recurrent_state_dtype = _to_jax_ssm_state_dtype(self.get_state_dtype()[1])
+        recurrent_state_format = envs.TPU_GDN_RECURRENT_STATE_FORMAT
+        recurrent_state_dtype = _to_jax_ssm_state_dtype(
+            self.get_state_dtype()[1],
+            recurrent_state_format=recurrent_state_format,
+        )
 
         def wrapped_fn(
             hidden_states: jax.Array,

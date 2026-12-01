@@ -40,6 +40,7 @@ from vllm_torchtpu.distributed.kv_transfer.connector_names import (
 from vllm_torchtpu.distributed.kv_transfer.raiden_pd_validation import (
     validate_raiden_pd_config,
 )
+from vllm_torchtpu.gdn_pool_layout import gdn_recurrent_state_format
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.moe_reference_parity import get_moe_reference_parity
 from vllm_torchtpu.platforms.pcp_validation import PcpStaticSupportValidator
@@ -423,6 +424,26 @@ def _validate_phased_profiling_config(vllm_config: "VllmConfig") -> None:
         )
 
 
+def _validate_gdn_recurrent_state_format(vllm_config: "VllmConfig") -> None:
+    """Validates TPU_GDN_RECURRENT_STATE_FORMAT for hybrid models at startup.
+
+    Runs for both unified-pool and per-layer (compact-mamba) layouts so
+    unsupported hybrid architectures (such as Kimi KDA) and PCP > 1 fail
+    closed even when TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL=0 skips unified-pool
+    sizing.
+    """
+    model_config = vllm_config.model_config
+    state_fmt = gdn_recurrent_state_format(model_config.architecture)
+    if (
+        state_fmt == "fp8"
+        and vllm_config.parallel_config.prefill_context_parallel_size > 1
+    ):
+        raise NotImplementedError(
+            "TPU_GDN_RECURRENT_STATE_FORMAT='fp8' is not supported with "
+            "prefill context parallelism (pcp_size > 1)."
+        )
+
+
 def _validate_lora_config(vllm_config: "VllmConfig") -> None:
     """Rejects LoRA settings that the TPU LoRA path does not support yet.
 
@@ -620,6 +641,7 @@ class TpuPlatform(Platform):
         "TPU_DCP_INDEXER_A2A_MIN_TOKENS",
         "TPU_SKIP_MAMBA_SCHEDULER_BLOCKS",
         "TPU_GDN_PREFILL_MODE",
+        "TPU_GDN_RECURRENT_STATE_FORMAT",
         "TPU_USE_RAIDEN_KV_CACHE_MANAGER",
         "TPU_RAIDEN_GLM_ADMISSION",
         "TPU_KV_RESHARD_TRANSPORT",
@@ -1270,6 +1292,8 @@ class TpuPlatform(Platform):
                     "unified KV pool; remove "
                     "TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL=0."
                 )
+        if is_hybrid and model_config is not None:
+            _validate_gdn_recurrent_state_format(vllm_config)
         if (
             is_attention_free
             and cache_config.enable_prefix_caching
