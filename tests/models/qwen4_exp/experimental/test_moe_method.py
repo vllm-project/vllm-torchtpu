@@ -29,14 +29,19 @@ def _shared_method():
     return VllmFp8MoEMethodTPU.__new__(VllmFp8MoEMethodTPU)
 
 
+@pytest.mark.parametrize("ag_lead", [False, True])
 @pytest.mark.parametrize("sp", [False, True])
-def test_own_moe_layer_swaps_only_the_shared_fp8_method(sp):
+def test_own_moe_layer_swaps_only_the_shared_fp8_method(sp, ag_lead, monkeypatch):
+    if ag_lead:
+        monkeypatch.setenv("MOE_ADAPTIVE_AG_LEAD_AXIS", "1")
+    else:
+        monkeypatch.delenv("MOE_ADAPTIVE_AG_LEAD_AXIS", raising=False)
     layer = torch.nn.Module()
     layer.quant_method = method = _shared_method()
     assert moe_method.own_moe_layer(layer, sequence_parallel_variant=sp)
     assert layer.quant_method is method
     assert type(method) is moe_method.Qwen4ExpFp8MoEMethod
-    assert getattr(layer, adaptive_moe.AG_LEAD_AXIS_ATTR) is True
+    assert getattr(layer, adaptive_moe.AG_LEAD_AXIS_ATTR) is ag_lead
     assert getattr(layer, adaptive_moe.SEQUENCE_PARALLEL_VARIANT_ATTR) is sp
 
     other = torch.nn.Module()
