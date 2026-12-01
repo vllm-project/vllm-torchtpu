@@ -11,11 +11,5 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Experimental fused q/k norm, partial rope and gate split for attention."""
-
-from vllm_torchtpu.kernels.experimental.qk_norm_rope_gate.kernel import (
-    qk_norm_rope_gate,
-    reference,
-)
-
-__all__ = ["qk_norm_rope_gate", "reference"]
+"""Kernels the Qwen3.5 model rules run: the fused q/k norm + rope + gate, with
+its custom-op bridge and the rule that says where it runs."""
