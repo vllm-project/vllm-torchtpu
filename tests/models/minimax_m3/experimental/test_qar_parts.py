@@ -56,9 +56,7 @@ _SCRIPT = textwrap.dedent("""
     import types, numpy as np, jax, jax.numpy as jnp
     from jax.sharding import Mesh, PartitionSpec as P, NamedSharding
     from jax.experimental.pallas import tpu as pltpu
-    from vllm_torchtpu.models.minimax_m3.experimental.kernels.collectives import (
-    qar_all_reduce as qar,
-)
+    from vllm_torchtpu.models.minimax_m3.experimental.kernels.collectives import qar_all_reduce as qar
     from jax._src import tpu_info
     tpu_info.registry["cpu"] = lambda: tpu_info._get_tpu_info_impl(tpu_info.ChipVersion.TPU_7X, 2)
     qar._INTERPRET = pltpu.InterpretParams()
