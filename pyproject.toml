@@ -153,6 +153,7 @@ test = [
     "pytest-timeout",
     "pytest-cov",
     "parameterized",
+    "z3-solver",
     # Not published on PyPI; lives in vLLM's tests/ directory.
     "vllm_test_utils @ git+https://github.com/vllm-project/vllm.git@v0.34.0#subdirectory=tests/vllm_test_utils",
 ]
