@@ -514,6 +514,21 @@ def test_packed_copy_fills_the_engine_output(tpu_events, num_logprobs):
         _assert_same_logprobs_lists(out.logprobs, want)
 
 
+@pytest.mark.parametrize("num_logprobs", [-1, 0, 3])
+def test_empty_packed_step_leaves_logprobs_none(tpu_events, num_logprobs):
+    """As on the stock path, an empty batch gets no logprobs."""
+    packed, _, positions, _ = _packed(8, num_logprobs, seed=4)
+    out = AsyncTPUModelRunnerOutput(
+        model_runner_output=SimpleNamespace(sampled_token_ids=None, logprobs=None),
+        copy_state=AsyncTPUCopyState.from_packed(
+            packed, PackedLayout(8, num_logprobs), 0, positions[:0]
+        ),
+        discard_sampled_tokens_req_indices=[],
+    ).get_output()
+    assert out.sampled_token_ids == []
+    assert out.logprobs is None
+
+
 def test_a_wrong_position_echo_fails_every_wait(tpu_events):
     packed, _, positions, _ = _packed(8, 0, seed=2)
     expected = positions[:6].copy()
