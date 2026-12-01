@@ -2823,6 +2823,7 @@ class Eagle3Proposer:
             return
         self._precompile_combine_hidden_states()
         self._precompile_draft_seed()
+        self._precompile_async_draft_seed()
         self._precompile_compute_logits()
         self._precompile_topk_restore()
         self._precompile_draft_gather_rows()
@@ -2966,6 +2967,57 @@ class Eagle3Proposer:
                     nti = torch.zeros(p, dtype=torch.int32).to(runner.device)
                     out = self._draft_seed_input_ids(ids, lti, nti)
                     synchronize_tensors(out)
+
+    def _async_draft_seed_keys(self) -> list[tuple[int, int, int]]:
+        """Every (input length T, width, query_start_loc length) the async seed
+        region can meet at serve time.
+
+        - T is a token bucket.
+        - The width is the rejection sampler's padded request width, a request
+          bucket; md.draft_lengths, overrides and next_tokens all share it.
+        - query_start_loc is the chunk's upload, sized by its kernel request cap
+          plus one (`_prepare_inputs`: max-model-len, and most-model-len when set).
+        """
+        runner = self.runner
+        caps = {int(runner.num_reqs_max_model_len)}
+        most = getattr(runner, "num_reqs_most_model_len", None)
+        if most is not None:
+            caps.add(int(most))
+        return [
+            (T, width, cap + 1)
+            for T in runner.num_tokens_paddings
+            for width in runner.num_reqs_paddings
+            for cap in sorted(caps)
+        ]
+
+    def _precompile_async_draft_seed(self) -> None:
+        """Warm VLLM_TPU_ASYNC_DRAFT_SEED_REGION's compiled region on every key it
+        can meet (`_async_draft_seed_keys`).
+
+        This mirrors `_precompile_draft_seed`, which warms the eager path's seed
+        scatter on every (T, p). Without it, the region compiles only the keys
+        the real-path warm-up batches happen to form, and the rest compile
+        after warm-up. The dtypes are the served ones: int32 input ids, sampler
+        tokens, draft counts, overrides and query_start_loc; int64 request
+        count.
+        """
+        if not self._async_draft_seed_region:
+            return
+        runner = self.runner
+        k = self.speculative_config.num_speculative_tokens
+        dev = runner.device
+        with runner._precompile_timed("drafter async_draft_seed region"):
+            for T, width, qsl_len in self._async_draft_seed_keys():
+                out = self._async_draft_seed(
+                    torch.zeros(T, dtype=torch.int32).to(dev),
+                    torch.zeros((width, k + 1), dtype=torch.int32).to(dev),
+                    torch.zeros(width, dtype=torch.int32).to(dev),
+                    torch.zeros(qsl_len, dtype=torch.int32).to(dev),
+                    torch.full((width,), INVALID_TOKEN_ID, dtype=torch.int32).to(dev),
+                    torch.ones(1, dtype=torch.int64).to(dev),
+                )
+                # synchronize_tensors takes a tensor or a list, not a tuple.
+                synchronize_tensors(list(out))
 
     def _precompile_draft_gather_rows(self) -> None:
         """Warm the two-pass step 0's pass-2 input gather on every (T, p) it
