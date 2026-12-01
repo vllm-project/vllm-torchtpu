@@ -44,7 +44,7 @@ every override still names a `TPUModelRunner` method.
 import contextlib
 import os
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
@@ -322,6 +322,32 @@ class SkipUnchangedTokenPaddingState(TokenPaddingState):
         if "_preflat_base" in self.__dict__:
             self._preflat_base_key = key
 
+    def update_from_device(
+        self,
+        local_valid_tokens: int,
+        local_padded_tokens: int,
+        device_mask: Callable[[], torch.Tensor],
+    ) -> None:
+        """update(), but the mask comes from ``device_mask()`` (a cached device
+        tensor of the same shape, e.g. Eagle3Proposer._device_constant) rather
+        than a host build and a synchronous H2D. Keeps the REUSE and PREFLAT
+        bookkeeping update() keeps (VLLM_TPU_MTP_DRAFT_PADDING_MASK)."""
+        if self.local_valid_tokens is not None:
+            self.update(local_valid_tokens, local_padded_tokens)
+            return
+        key = (local_valid_tokens, local_padded_tokens)
+        if envs.VLLM_TPU_PREFLAT_FWD_ARGS and self._preflat_swap(key):
+            return
+        if "_preflat_base" in self.__dict__:
+            self._preflat_restore()
+        if envs.VLLM_TPU_TOKEN_PADDING_REUSE:
+            if self._last_key == key:
+                return
+            self._last_key = key
+        self.local_padding_mask.copy_(device_mask())
+        if "_preflat_base" in self.__dict__:
+            self._preflat_base_key = key
+
     def _preflat_swap(self, key: tuple[int, int]) -> bool:
         """VLLM_TPU_PREFLAT_FWD_ARGS: point the mask at an owned device buffer
         built once for `key` (same shape, dtype and values as a write of
@@ -593,7 +619,9 @@ class Qwen38Runner(TPUModelRunner):
         # VLLM_TPU_TOKEN_PADDING_REUSE in the served reference.
         state = self._token_padding_state
         if state is not None and (
-            envs.VLLM_TPU_TOKEN_PADDING_REUSE or envs.VLLM_TPU_PREFLAT_FWD_ARGS
+            envs.VLLM_TPU_TOKEN_PADDING_REUSE
+            or envs.VLLM_TPU_PREFLAT_FWD_ARGS
+            or envs.VLLM_TPU_MTP_DRAFT_PADDING_MASK
         ):
             self._token_padding_state = SkipUnchangedTokenPaddingState(
                 local_padding_mask=state.local_padding_mask,

@@ -586,3 +586,33 @@ def test_init_swaps_in_the_sink_stage_timing(monkeypatch):
     runner = Qwen38Runner()
     assert isinstance(runner._stage_timing, SinkStageTiming)
     assert runner._stage_timing._rank == "3"
+
+
+@pytest.mark.parametrize("preflat", ["0", "1"])
+@pytest.mark.parametrize("reuse", ["0", "1"])
+def test_padding_state_switches_keep_the_shared_mask_values(
+    monkeypatch, preflat, reuse
+):
+    """VLLM_TPU_PREFLAT_FWD_ARGS / TOKEN_PADDING_REUSE / the draft's
+    update_from_device (VLLM_TPU_MTP_DRAFT_PADDING_MASK): after every write the
+    mask holds what the shared state's write would hold."""
+    monkeypatch.setenv("VLLM_TPU_PREFLAT_FWD_ARGS", preflat)
+    monkeypatch.setenv("VLLM_TPU_TOKEN_PADDING_REUSE", reuse)
+    state = SkipUnchangedTokenPaddingState.create(128, "cpu")
+    ref = token_padding.TokenPaddingState.create(128, "cpu")
+    steps = [(3, 8), (3, 8), (2, 16), (100, 128), (3, 8), (5, 64), (5, 64)]
+    for i, (valid, padded) in enumerate(steps):
+        if i % 2:
+
+            def device_mask(v=valid, p=padded):
+                host = torch.zeros(128, dtype=torch.bool)
+                host[v:p] = True
+                return host
+
+            state.update_from_device(valid, padded, device_mask)
+        else:
+            state.update(valid, padded)
+        ref.update(valid, padded)
+        assert torch.equal(
+            state.get_local_padding_mask(padded), ref.local_padding_mask[:padded]
+        )
