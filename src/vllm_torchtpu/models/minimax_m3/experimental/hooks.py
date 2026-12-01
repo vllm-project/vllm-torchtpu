@@ -200,8 +200,10 @@ def _drop_token_buckets(vllm_config: "VllmConfig") -> None:
     always kept. Explicit compile sizes are left alone, as in the reference."""
     from vllm_torchtpu.models.minimax_m3.experimental import envs
 
+    if not envs.TPU_TOKEN_BUCKET_DROP:
+        return
     compilation_config = vllm_config.compilation_config
-    if not envs.TPU_TOKEN_BUCKET_DROP or compilation_config.compile_sizes is not None:
+    if compilation_config.compile_sizes is not None:
         return
     from vllm_torchtpu.platforms.tpu_platform import default_compile_sizes
 
