@@ -93,6 +93,7 @@ class SparseMQAIndexer(torch.nn.Module):
                 candidates.shape[1],
                 block_size,
                 score_width,
+                topk,
                 cache.layout,
             )
             gathered_candidates = stage_cache.get(key)
@@ -102,9 +103,11 @@ class SparseMQAIndexer(torch.nn.Module):
                     page_table.int(),
                     candidates.int(),
                     requests.int(),
+                    batch_max.reshape(1).int(),
                     cache._layout_args(),
                     block_size,
                     score_width,
+                    topk,
                 )
                 stage_cache[key] = gathered_candidates
             selected = _ops["select_prepared"](
@@ -183,7 +186,9 @@ def register_indexer_ops() -> None:
             (q.shape[0], min(topk, score_width)), dtype=torch.int32
         ), torch.empty_like(candidates)
 
-    def fake_prepare(banks, page_table, candidates, requests, layout, block, width):
+    def fake_prepare(
+        banks, page_table, candidates, requests, batch_max, layout, block, width, topk
+    ):
         tokens, count = candidates.shape
         key_pages = (2 * count * block + PAGE_RECORDS - 1) // PAGE_RECORDS
         return (
@@ -215,7 +220,7 @@ def register_indexer_ops() -> None:
         ("write", _write_index_k, fake_write, (0,)),
         ("read", _read_index_k, fake_read, ()),
         ("select", select_indices_and_blocks, fake_select, ()),
-        ("prepare_candidates", prepare_candidate_keys, fake_prepare, ()),
+        ("prepare_candidates", _prepare_candidates, fake_prepare, ()),
         ("select_prepared", select_from_prepared_candidates, fake_prepared, ()),
     )
     mesh = get_pallas_op_mesh()
@@ -253,6 +258,23 @@ def _write_index_k(
 ) -> tuple[jax.Array, ...]:
     banks, _ = jax.lax.optimization_barrier((banks, after))
     return write_fp8_records(banks, records, keys, PackedFP8Layout(*layout))
+
+
+def _prepare_candidates(
+    banks: tuple[jax.Array, ...],
+    page_table: jax.Array,
+    candidates: jax.Array,
+    requests: jax.Array,
+    batch_max: jax.Array,
+    layout: tuple[int, ...],
+    block: int,
+    width: int,
+    topk: int,
+) -> tuple[jax.Array, ...]:
+    skip = jnp.minimum(batch_max.max(), width) <= topk
+    return prepare_candidate_keys(
+        banks, page_table, candidates, requests, layout, block, width, skip=skip
+    )
 
 
 def _read_index_k(

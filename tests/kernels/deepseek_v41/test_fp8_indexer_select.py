@@ -15,10 +15,18 @@ from vllm_torchtpu.kernels.deepseek_v41.index_selection.fp8.cache import (
     PackedFP8Layout,
     quantize_index_rows,
 )
+from vllm_torchtpu.kernels.deepseek_v41.index_selection.fp8.candidates import (
+    prepare_candidate_keys,
+)
 from vllm_torchtpu.kernels.deepseek_v41.index_selection.fp8.dense_logits import (
     fp8_paged_mqa_logits,
 )
+from vllm_torchtpu.kernels.deepseek_v41.index_selection.fp8.tuned import (
+    PACKED_FP8_MQA_CONFIG,
+    paged_mqa_key_tile,
+)
 from vllm_torchtpu.models.vllm.deepseek_v41.v2.index_candidates import (
+    select_from_prepared_candidates,
     select_indices_and_blocks,
 )
 
@@ -34,10 +42,11 @@ def _pack(keys, layout):
     fields = np.concatenate(
         (words.view(np.int32), np.asarray(scales).view(np.int32)[:, None]), axis=1
     )
+    size = layout.page_size
     records = np.arange(len(keys))
-    words_at = (records // PAGE * layout.page_stride * 128)[:, None]
-    words_at = words_at + np.arange(PAGE_ROWS)[None, :] * PAGE
-    words_at = words_at + (records % PAGE)[:, None]
+    words_at = (records // size * layout.page_stride * 128)[:, None]
+    words_at = words_at + np.arange(PAGE_ROWS)[None, :] * size
+    words_at = words_at + (records % size)[:, None]
     pool = np.zeros(layout.pages * layout.page_stride * 128, np.int32)
     pool[words_at] = fields
     return jnp.asarray(pool.reshape(-1, 128))
@@ -200,3 +209,184 @@ def test_decode_pipeline_with_serial_padding(requests, width, publish):
             winners[-1] = blocks - 1
         np.testing.assert_array_equal(published_row[: winners.size], winners)
         assert np.all(published_row[winners.size :] == -1)
+
+
+@pytest.mark.parametrize("width", [49416, 98832, 98816, 98304, 524288, 1048576])
+@pytest.mark.parametrize("page_size", [128, 256])
+def test_paged_mqa_key_tile_aligns_v7_fragment_groups(width, page_size):
+    """TPU v7 key tiles stay 1024-aligned so dense_logits_v2 does not fall back."""
+    if jax.default_backend() != "tpu" or pltpu.get_tpu_info().generation != 7:
+        pytest.skip("Packed 4-fragment alignment check requires TPU v7")
+    tile = paged_mqa_key_tile(width, page_size, PACKED_FP8_MQA_CONFIG.key_tile)
+    assert tile % (4 * pltpu.get_tpu_info().mxu_column_size) == 0
+    assert tile % page_size == 0
+
+
+@pytest.mark.parametrize("publish", [False, True], ids=["dense", "publish"])
+def test_short_context_entry_bypass_and_candidate_skip(publish):
+    """Short batches (batch_max <= topk) bypass scoring, publishing and gather."""
+    if jax.default_backend() != "tpu":
+        pytest.skip("Packed FP8 selection requires TPU")
+    tokens, width, page_size, count, block = 48, 98832, 256, 2048 if publish else 0, 8
+    layout = PackedFP8Layout(8, page_size=page_size)
+    layout_args = (layout.pages, layout.page_stride, layout.page_offset, page_size)
+    pool = _pack(jnp.ones((layout.pages * page_size, 128), jnp.bfloat16), layout)
+    table = jnp.zeros((8, -(-width // page_size)), jnp.int32)
+    q = jnp.ones((tokens, 32, 128), jnp.float8_e4m3fn)
+    weights = jnp.ones((tokens, 32), jnp.float32)
+    # 7 active requests (42 rows) + 6 trailing padding rows (-1)
+    requests = jnp.concatenate(
+        (jnp.repeat(jnp.arange(7, dtype=jnp.int32), 6), jnp.full((6,), -1, jnp.int32))
+    )
+    row_lens = np.tile(np.array([0, 1, 8, 9, 511, 512], dtype=np.int32), 7)
+    lengths = jnp.asarray(np.concatenate((row_lens, np.zeros(6, dtype=np.int32))))
+    offsets = jnp.array([0, 6, 12, 18, 24, 30, 36, 42, 42], dtype=jnp.int32)
+    cands = jnp.full((tokens, count), -1, jnp.int32)
+
+    selected, published = jax.jit(
+        lambda: select_indices_and_blocks(
+            q,
+            (pool,),
+            table,
+            weights,
+            lengths,
+            cands,
+            requests,
+            lengths.max().reshape(1),
+            offsets,
+            layout_args,
+            TOPK,
+            block,
+            publish,
+            False,
+            True,
+            width,
+        )
+    )()
+    selected_np, published_np = np.asarray(selected), np.asarray(published)
+    assert (selected_np[42:] == -1).all()
+    for row in range(42):
+        length = int(row_lens[row])
+        np.testing.assert_array_equal(selected_np[row, :length], np.arange(length))
+        assert (selected_np[row, length:] == -1).all()
+        if publish:
+            nblk = (length + block - 1) // block
+            np.testing.assert_array_equal(published_np[row, :nblk], np.arange(nblk))
+            assert (published_np[row, nblk:] == -1).all()
+    if publish:
+        assert (published_np[42:] == -1).all()
+        gathered = jax.jit(
+            lambda: prepare_candidate_keys(
+                (pool,),
+                table,
+                published,
+                requests,
+                layout_args,
+                block,
+                width,
+                skip=jnp.bool_(True),
+            )
+        )()
+        sel_prep = np.asarray(
+            jax.jit(
+                lambda: select_from_prepared_candidates(
+                    q, weights, lengths, gathered, TOPK, block, True, width
+                )
+            )()
+        )
+        np.testing.assert_array_equal(sel_prep, selected_np)
+
+
+@pytest.mark.parametrize(
+    "tokens,score_width,max_len",
+    [
+        (2048, 49416, 4096),
+        (2048, 524288, 4096),
+        (192, 49416, 8192),
+        (192, 524288, 8192),
+    ],
+)
+def test_narrow_prefill_and_decode_match_reference(tokens, score_width, max_len):
+    """Dynamic narrow prefill (8K) and decode (16K) paths match reference top-k."""
+    if jax.default_backend() != "tpu" or pltpu.get_tpu_info().generation != 7:
+        pytest.skip("TPU v7 narrow selection check requires TPU v7")
+    rng = np.random.default_rng(23)
+    page_size = 128
+    num_pages = 128
+    layout = PackedFP8Layout(num_pages, page_size=page_size)
+    layout_args = (layout.pages, layout.page_stride, layout.page_offset, page_size)
+    keys = jax.random.normal(
+        jax.random.key(5), (num_pages * page_size, 128), jnp.bfloat16
+    )
+    pool = _pack(keys, layout)
+    if tokens == 2048:
+        num_reqs = 1
+        requests = jnp.zeros((tokens,), jnp.int32)
+        lengths = jnp.arange(max_len - tokens + 1, max_len + 1, dtype=jnp.int32)
+        offsets = jnp.array([0, tokens], dtype=jnp.int32)
+    else:
+        num_reqs = tokens // 6
+        requests = jnp.repeat(jnp.arange(num_reqs, dtype=jnp.int32), 6)
+        bases = rng.integers(TOPK + 1, max_len - 6, size=num_reqs)
+        lengths = jnp.asarray(
+            np.concatenate([b + np.arange(6, dtype=np.int32) for b in bases])
+        )
+        offsets = jnp.arange(num_reqs + 1, dtype=jnp.int32) * 6
+    pages_per_req = -(-score_width // page_size)
+    table = jnp.asarray(
+        rng.integers(0, num_pages, (num_reqs, pages_per_req), dtype=np.int32)
+    )
+    q = jnp.asarray(rng.normal(size=(tokens, 32, 128)), jnp.float8_e4m3fn)
+    weights = jnp.asarray(rng.uniform(0.01, 0.1, (tokens, 32)), jnp.float32)
+
+    select_fn = jax.jit(
+        lambda: select_indices_and_blocks(
+            q,
+            (pool,),
+            table,
+            weights,
+            lengths,
+            jnp.empty((tokens, 0), jnp.int32),
+            requests,
+            lengths.max().reshape(1),
+            offsets,
+            layout_args,
+            TOPK,
+            8,
+            False,
+            False,
+            True,
+            score_width,
+        )[0]
+    )
+    lowered_text = select_fn.lower().as_text()
+    if tokens == 192:
+        assert "fp8_paged_mqa_logits_dense_v2" in lowered_text
+    selected = np.asarray(select_fn())
+
+    ref_width = max_len
+    ref_table = table[:, : -(-ref_width // page_size)]
+    scores = np.asarray(
+        fp8_paged_mqa_logits(
+            q,
+            pool,
+            weights,
+            lengths,
+            ref_table,
+            query_start_loc=offsets,
+            max_model_len=ref_width,
+            q_scale=jnp.ones_like(weights),
+            query_size=6,
+            cache_layout=layout,
+        )
+    )
+    # Sample rows across the batch to verify exact top-k quality.
+    sample_rows = np.linspace(0, tokens - 1, min(tokens, 32), dtype=int)
+    lengths_np = np.asarray(lengths)
+    for row in sample_rows:
+        ids = selected[row][selected[row] >= 0]
+        assert np.unique(ids).size == ids.size == TOPK
+        assert (ids < lengths_np[row]).all()
+        kth = np.sort(scores[row, : lengths_np[row]])[-TOPK]
+        tolerance = 2e-2 * np.abs(scores[row, : lengths_np[row]]).max()
+        assert scores[row, ids].min() >= kth - tolerance

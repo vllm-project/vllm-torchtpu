@@ -18,6 +18,8 @@ from .fp8.cache import PackedFP8Layout
 from .fp8.dense_logits import fp8_paged_mqa_logits as score_resident_keys
 from .fp8.dense_logits_v2 import fp8_paged_mqa_logits
 from .fp8.tuned import (
+    PACKED_FP8_DENSE_NARROW_KEY_TILE,
+    PACKED_FP8_DENSE_SHORT_KEY_TILE,
     PACKED_FP8_MQA_CONFIG,
     indexer_query_rows,
     paged_mqa_key_tile,
@@ -30,6 +32,9 @@ _BLOCK_TOPK_BLOCK = 8
 
 # Limit the live FP32 score buffer to 512 MiB.
 _INDEX_UNTILED_SCORE_ELEMENTS = 1 << 27
+
+# Row chunk size for narrow resident-key prefill pipelining.
+_INDEX_NARROW_PREFILL_CHUNK = 256
 
 
 @dataclass(frozen=True)
@@ -288,31 +293,93 @@ def select_topk_indices(
             return jax.tree.map(lambda x: x[:tokens], selected)
         return finalize(selected, tile_lengths, width)
 
-    if blocks or not narrow_prefill or not unordered:
-        return select_width(score_width)
-    width = paged_mqa_key_tile(
-        score_width, layout.page_size, PACKED_FP8_MQA_CONFIG.key_tile
-    )
-    capacity = (score_width + width - 1) // width * width
-    chunk = max(
-        PACKED_FP8_MQA_CONFIG.query_tile,
-        _INDEX_UNTILED_SCORE_ELEMENTS // max(capacity, 1),
-    )
-    if (
-        width >= score_width
-        or chunk >= q.shape[0]
-        or q.shape[0] % chunk
-        or topk > width
-        or jax.default_backend() != "tpu"
-    ):
+    def short_result():
+        ids = jnp.arange(min(topk, score_width), dtype=jnp.int32)
+        visible = jnp.where(ids < lengths[:, None], ids, -1)
+        if blocks is None:
+            return visible
+        block_ids = jnp.arange(blocks.count, dtype=jnp.int32)
+        num_blocks = (lengths + blocks.block_size - 1) // blocks.block_size
+        published = jnp.where(
+            valid[:, None] & (block_ids < num_blocks[:, None]), block_ids, -1
+        )
+        return visible, published
+
+    def run_selection():
+        if (
+            blocks
+            or not narrow_prefill
+            or not unordered
+            or jax.default_backend() != "tpu"
+        ):
+            return select_width(score_width)
+
+        tile_width = paged_mqa_key_tile(
+            score_width, layout.page_size, PACKED_FP8_MQA_CONFIG.key_tile
+        )
+        capacity = (score_width + tile_width - 1) // tile_width * tile_width
+        chunk = max(
+            PACKED_FP8_MQA_CONFIG.query_tile,
+            _INDEX_UNTILED_SCORE_ELEMENTS // max(capacity, 1),
+        )
+        has_padding = (requests[0] >= 0) & (requests[-1] < 0)
+        longest = lengths.max()
+
+        # Prefill-shaped batches (e.g. T=2048): narrow short/medium contexts to
+        # an 8K resident K tile (covers compressed L <= 16K) for both 98K and 1M
+        # configs, while preserving the 1-tile resident path (e.g. 64K for 1M).
+        narrow_width = PACKED_FP8_DENSE_NARROW_KEY_TILE
+        narrow_chunk = _INDEX_NARROW_PREFILL_CHUNK
+        can_narrow_prefill = (
+            narrow_width < score_width
+            and topk < narrow_width
+            and tokens >= 2 * narrow_chunk
+            and tokens % narrow_chunk == 0
+        )
+        can_tile_prefill = (
+            tile_width < score_width
+            and chunk < tokens
+            and tokens % chunk == 0
+            and topk <= tile_width
+        )
+
+        if can_narrow_prefill or can_tile_prefill:
+
+            def select_wide_prefill():
+                if can_tile_prefill:
+                    return jax.lax.cond(
+                        ~has_padding & (longest <= tile_width),
+                        lambda: select_width(tile_width, chunk),
+                        lambda: select_width(score_width, chunk),
+                    )
+                return select_width(score_width)
+
+            if can_narrow_prefill:
+                return jax.lax.cond(
+                    ~has_padding & (longest <= narrow_width),
+                    lambda: select_width(narrow_width, narrow_chunk),
+                    select_wide_prefill,
+                )
+            return select_wide_prefill()
+
+        # Decode-shaped batches: narrow to a single 16K K tile when the batch
+        # fits (covers compressed L <= 32K), keeping block_topk resident in
+        # SparseCore VMEM even at 1M max_model_len.
+        short_width = PACKED_FP8_DENSE_SHORT_KEY_TILE
+        if short_width < score_width and topk < short_width:
+            return jax.lax.cond(
+                longest <= short_width,
+                lambda: select_width(short_width),
+                lambda: select_width(score_width),
+            )
         return select_width(score_width)
 
-    # Preserve score-buffer row boundaries for both widths. Only contexts
-    # covered by one K tile can narrow the scores and retain their keys.
-    # A negative padding ID keeps the original full-width prefill tile.
-    has_padding = (requests[0] >= 0) & (requests[-1] < 0)
-    return jax.lax.cond(
-        ~has_padding & (lengths.max() <= width),
-        lambda: select_width(width, chunk),
-        lambda: select_width(score_width, chunk),
-    )
+    k_out = min(topk, score_width)
+    can_bypass_blocks = blocks is None or blocks.count * blocks.block_size >= k_out
+    if unordered and can_bypass_blocks:
+        return jax.lax.cond(
+            jnp.minimum(batch_max.max(), score_width) <= topk,
+            short_result,
+            run_selection,
+        )
+    return run_selection()

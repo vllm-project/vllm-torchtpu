@@ -42,13 +42,23 @@ PACKED_FP8_PREPARED_PREFIX_TOKENS = 4096
 # Round the work for each request within a dense K tile to this many keys.
 PACKED_FP8_DENSE_SHORT_KEY_TILE = 16384
 
+# Narrow prefill resident K tile for short/medium compressed contexts (L <= 16K).
+PACKED_FP8_DENSE_NARROW_KEY_TILE = 8192
+
 # Bound short-output padding to one tile; 4K is the smallest measured choice.
 PACKED_FP8_DENSE_MIN_KEY_TILE = 4096
 
 
 def paged_mqa_key_tile(width: int, page_size: int, cap: int) -> int:
     """Balance tiles at the device MXU-column granularity."""
-    alignment = math.lcm(page_size, pltpu.get_tpu_info().mxu_column_size)
+    info = pltpu.get_tpu_info()
+    # TPU v7 dense_logits_v2 packs 4-fragment K groups (_GROUP = 4); align tiles
+    # to 4 * mxu_column_size (1024) so non-1024-aligned widths such as 98,832
+    # stay on dense_logits_v2 instead of falling back to the generic v1 scorer.
+    granularity = (
+        4 * info.mxu_column_size if info.generation == 7 else info.mxu_column_size
+    )
+    alignment = math.lcm(page_size, granularity)
     # Tiny storage pages use padded owner rows; keep the same K-buffer budget.
     page_rows = (PAGE_ROWS * page_size + PAGE_RECORDS - 1) // PAGE_RECORDS
     cap = cap * PAGE_ROWS * page_size // (PAGE_RECORDS * page_rows)
