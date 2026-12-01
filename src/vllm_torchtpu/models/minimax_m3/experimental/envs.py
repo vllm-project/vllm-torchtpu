@@ -261,9 +261,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "MOE_FUSED_EP_KERNEL_IMPL", None, ["v2", "adaptive"]
     ),
     "MOE_REQUANTIZE_BLOCK_SIZE": lambda: int(block_size)
-    if (
-        block_size := os.getenv("MOE_REQUANTIZE_BLOCK_SIZE")  # experimental-env-read: served reference flags  # noqa: E501
-    )  # experimental-env-read: served reference flags  # noqa: E501
+    if (block_size := os.getenv("MOE_REQUANTIZE_BLOCK_SIZE"))  # experimental-env-read: served reference flags  # noqa: E501
     is not None  # experimental-env-read: served reference flags
     else None,
     "ONEHOT_MOE_PERMUTE_THRESHOLD": env_optional_int("ONEHOT_MOE_PERMUTE_THRESHOLD"),
@@ -573,15 +571,62 @@ environment_variables: dict[str, Callable[[], Any]] = {
         or env_bool("USE_MOE_FUSED_EP_KERNEL")()
     ),
     "USE_MOE_SPARSE_CORE": lambda: bool(
-        int(
-            os.getenv("USE_MOE_SPARSE_CORE") or "1"  # experimental-env-read: served reference flags  # noqa: E501
-        )  # experimental-env-read: served reference flags  # noqa: E501
+        int(os.getenv("USE_MOE_SPARSE_CORE") or "1")  # experimental-env-read: served reference flags  # noqa: E501
     ),  # experimental-env-read: served reference flags
+    "VLLM_TPU_EVICT_DECODE_FIRST": env_bool("VLLM_TPU_EVICT_DECODE_FIRST"),
+    "VLLM_TPU_EVICT_PROTECTED_FRAC": env_nonnegative_float(
+        "VLLM_TPU_EVICT_PROTECTED_FRAC", 0.3
+    ),
+    "VLLM_TPU_EVICT_PROTECT_HITS": env_nonnegative_int(
+        "VLLM_TPU_EVICT_PROTECT_HITS", 0
+    ),
     "VLLM_TPU_MOE_EXPERT_PERMUTATION": env_str("VLLM_TPU_MOE_EXPERT_PERMUTATION", ""),
     "VLLM_TPU_MOE_REDUNDANT_EXPERTS": env_nonnegative_int(
         "VLLM_TPU_MOE_REDUNDANT_EXPERTS", 0
     ),
     "VLLM_TPU_MOE_REDUNDANT_PLACEMENT": env_str("VLLM_TPU_MOE_REDUNDANT_PLACEMENT", ""),
+    "VLLM_TPU_PREFILL_CADENCE_MAX_WAIT_S": env_nonnegative_float(
+        "VLLM_TPU_PREFILL_CADENCE_MAX_WAIT_S", 10.0
+    ),
+    "VLLM_TPU_PREFILL_COALESCE_MAX_WAIT_S": env_nonnegative_float(
+        "VLLM_TPU_PREFILL_COALESCE_MAX_WAIT_S", 0.5
+    ),
+    "VLLM_TPU_PREFILL_COALESCE_TOKENS": env_nonnegative_int(
+        "VLLM_TPU_PREFILL_COALESCE_TOKENS", 0
+    ),
+    "VLLM_TPU_PREFILL_DECODE_CADENCE": env_nonnegative_int(
+        "VLLM_TPU_PREFILL_DECODE_CADENCE", 0
+    ),
+    "VLLM_TPU_PREFILL_SPACING_FRAC": env_nonnegative_float(
+        "VLLM_TPU_PREFILL_SPACING_FRAC", 0.5
+    ),
+    "VLLM_TPU_PREFILL_SPACING_MIN_TOKENS": env_nonnegative_int(
+        "VLLM_TPU_PREFILL_SPACING_MIN_TOKENS", 8192
+    ),
+    "VLLM_TPU_PREFILL_SRPT": env_bool("VLLM_TPU_PREFILL_SRPT"),
+    "VLLM_TPU_PREFILL_SRPT_AGING_TOKENS_PER_S": env_nonnegative_float(
+        "VLLM_TPU_PREFILL_SRPT_AGING_TOKENS_PER_S", 256.0
+    ),
+    "VLLM_TPU_PREFILL_TPOT_HOLD_HORIZON": env_nonnegative_float(
+        "VLLM_TPU_PREFILL_TPOT_HOLD_HORIZON", 1.0
+    ),
+    "VLLM_TPU_PREFILL_TPOT_MAX_HOLD_S": env_nonnegative_float(
+        "VLLM_TPU_PREFILL_TPOT_MAX_HOLD_S", 10.0
+    ),
+    "VLLM_TPU_PREFILL_TPOT_MAX_WAIT_S": env_nonnegative_float(
+        "VLLM_TPU_PREFILL_TPOT_MAX_WAIT_S", 0.0
+    ),
+    "VLLM_TPU_PREFILL_TPOT_PRICED": env_bool("VLLM_TPU_PREFILL_TPOT_PRICED"),
+    "VLLM_TPU_PREFILL_TPOT_TARGET_MS": env_nonnegative_float(
+        "VLLM_TPU_PREFILL_TPOT_TARGET_MS", 0.0
+    ),
+    "VLLM_TPU_SIBLING_HOLD": env_bool("VLLM_TPU_SIBLING_HOLD"),
+    "VLLM_TPU_SIBLING_HOLD_MAX_S": env_nonnegative_float(
+        "VLLM_TPU_SIBLING_HOLD_MAX_S", 4.0
+    ),
+    "VLLM_TPU_SRPT_MAX_CONSECUTIVE_HOLDS": env_nonnegative_int(
+        "VLLM_TPU_SRPT_MAX_CONSECUTIVE_HOLDS", 8
+    ),
 }
 
 
