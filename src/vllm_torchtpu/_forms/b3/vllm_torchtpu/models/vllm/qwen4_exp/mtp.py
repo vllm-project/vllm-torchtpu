@@ -213,15 +213,29 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
         return (hidden + embeds.unsqueeze(1)).reshape(tokens, -1)
 
     def forward(
-        self, input_ids, positions, hidden_states, inputs_embeds, step, rows=None
+        self,
+        input_ids,
+        positions,
+        hidden_states,
+        inputs_embeds,
+        step,
+        rows=None,
+        query_start_loc=None,
+        seq_lens=None,
     ):
         hidden = self.fuse_inputs(input_ids, hidden_states, inputs_embeds)
         layer = cast(Qwen4ExpDecoderLayer, self.layers[step % len(self.layers)])
         metadata = cast(
             dict[str, AttentionMetadata], get_forward_context().attn_metadata
         )[layer.self_attn.prefix]
-        starts = cast(torch.Tensor, metadata.query_start_loc)
-        seq_lens = cast(torch.Tensor, metadata.seq_lens)
+        # q38 VLLM_TPU_FUSED_DRAFT_ALL_STEPS: a loop step inside the all-steps program
+        # passes its own query_start_loc / seq_lens (the context holds step 0's);
+        # None (every other caller) reads them from the context as before.
+        starts = cast(
+            torch.Tensor,
+            metadata.query_start_loc if query_start_loc is None else query_start_loc,
+        )
+        seq_lens = cast(torch.Tensor, metadata.seq_lens if seq_lens is None else seq_lens)
         # The same ragged geometry the target adapter derives: context is the
         # length before this chunk. Loop steps advance seq_lens in place.
         context = (seq_lens - (starts[1:] - starts[:-1])).to(torch.int64)
@@ -317,6 +331,9 @@ class Qwen4ExpMTP(nn.Module):
     # draft then writes its QSA caches for every token but evaluates the
     # layer, and returns both outputs, at those rows only.
     supports_draft_rows = True
+    # q38 VLLM_TPU_FUSED_DRAFT_ALL_STEPS: forward takes optional explicit
+    # query_start_loc / seq_lens (a loop step inside the all-steps program).
+    supports_explicit_step_metadata = True
     # Identical to the target's: vLLM writes this onto the shared quant config.
     packed_modules_mapping = Qwen4ExpForCausalLM.packed_modules_mapping
     # q38 F2 (config.pd_prefill_mtp_producer): a pipeline producer runs this draft
@@ -364,6 +381,8 @@ class Qwen4ExpMTP(nn.Module):
         inputs_embeds=None,
         spec_step_idx: int = 0,
         draft_rows: torch.Tensor | None = None,
+        query_start_loc: torch.Tensor | None = None,
+        seq_lens: torch.Tensor | None = None,
     ):
         if intermediate_tensors is not None:
             raise NotImplementedError("Qwen4Exp MTP runs whole on one stage")
@@ -374,6 +393,8 @@ class Qwen4ExpMTP(nn.Module):
             inputs_embeds,
             spec_step_idx,
             draft_rows,
+            query_start_loc=query_start_loc,
+            seq_lens=seq_lens,
         )
 
     def bind_shared_selection(self, target_model: nn.Module, max_tokens: int) -> bool:
