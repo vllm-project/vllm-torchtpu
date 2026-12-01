@@ -262,7 +262,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "MOE_REQUANTIZE_BLOCK_SIZE": lambda: int(block_size)
     if (
-        block_size := os.getenv("MOE_REQUANTIZE_BLOCK_SIZE")
+        block_size := os.getenv("MOE_REQUANTIZE_BLOCK_SIZE")  # experimental-env-read: served reference flags  # noqa: E501
     )  # experimental-env-read: served reference flags  # noqa: E501
     is not None  # experimental-env-read: served reference flags
     else None,
@@ -574,7 +574,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "USE_MOE_SPARSE_CORE": lambda: bool(
         int(
-            os.getenv("USE_MOE_SPARSE_CORE") or "1"
+            os.getenv("USE_MOE_SPARSE_CORE") or "1"  # experimental-env-read: served reference flags  # noqa: E501
         )  # experimental-env-read: served reference flags  # noqa: E501
     ),  # experimental-env-read: served reference flags
     "VLLM_TPU_MOE_EXPERT_PERMUTATION": env_str("VLLM_TPU_MOE_EXPERT_PERMUTATION", ""),

@@ -33,7 +33,7 @@ def _fake(x, weight, scale):
 
 
 # Registered at import: Dynamo cannot trace a registration inside a forward.
-_op = pallas.jax_op("pallas::fp8_lm_head", kernel.fp8_lm_head)
+_op = pallas.jax_op("pallas::minimax_m3_fp8_lm_head", kernel.fp8_lm_head)
 _op.register_fake(_fake)
 
 
