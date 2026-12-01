@@ -29,6 +29,7 @@ from vllm.v1.core.sched.output import SchedulerOutput as VllmSchedulerOutput
 
 from vllm_torchtpu import profiler_trace
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.worker import cpu_pinning, kv_budget_pin
 
 logger = init_logger(__name__)
 
@@ -55,8 +56,8 @@ RAIDEN_TELEMETRY_BACKENDS_CONFIG_KEY = "raiden_telemetry_backends"
 # backbone forward graph, so toggling it keeps the backbone compile cache.
 VOCAB_PARALLEL_SAMPLING_KEY = "tpu_vocab_parallel_sampling"
 
-# Keys that steer profiling, telemetry, or standalone sampling subgraphs and
-# never change the compiled backbone graph, so
+# Keys that steer profiling, telemetry, host CPU pinning, or standalone sampling
+# subgraphs and never change the compiled backbone graph, so
 # `_patch_vllm_config_hash_ignore_diagnostics` keeps them out of the TPU
 # compile cache key.
 HASH_IGNORED_ADDITIONAL_CONFIG_KEYS = frozenset(
@@ -65,6 +66,8 @@ HASH_IGNORED_ADDITIONAL_CONFIG_KEYS = frozenset(
         PHASED_PROFILER_PREFILL_ONLY_KV_LEN_THRESHOLD_KEY,
         RAIDEN_TELEMETRY_BACKENDS_CONFIG_KEY,
         VOCAB_PARALLEL_SAMPLING_KEY,
+        cpu_pinning.KEY,
+        kv_budget_pin.KEY,
     }
 )
 

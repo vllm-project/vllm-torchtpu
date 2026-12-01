@@ -348,6 +348,54 @@ def extract_draft_token_ids(
     return input_ids[logits_indices[target_logits_indices + 1]]
 
 
+# The async-spec glue around the verify forward, compiled on TPU so each is one
+# program keyed on its input shapes alone (as eager ops, torch-tpu fuses them
+# with whatever the step dispatches around them). Both read the step's token
+# axis, so the runner's `_precompile_async_spec_glue` warms every token bucket
+# against every request-side shape they can see: the real spec-decode warmup
+# pairs large token buckets with only one request count, and a mid-serving
+# compile allocates HBM scratch. Other devices run the eager functions.
+_tpu_compile = torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+_subtract_num_rejected_tokens_tpu = _tpu_compile(subtract_num_rejected_tokens)
+_extract_draft_token_ids_tpu = _tpu_compile(extract_draft_token_ids)
+
+
+def compiled_subtract_num_rejected_tokens(
+    seq_lens: torch.Tensor,
+    positions: torch.Tensor,
+    num_rejected: torch.Tensor,
+    seq_lens_subtract_indices: torch.Tensor,
+    positions_subtract_indices: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """`subtract_num_rejected_tokens`, as one compiled program on TPU."""
+    fn = (
+        _subtract_num_rejected_tokens_tpu
+        if positions.device.type == "tpu"
+        else subtract_num_rejected_tokens
+    )
+    return fn(
+        seq_lens,
+        positions,
+        num_rejected,
+        seq_lens_subtract_indices,
+        positions_subtract_indices,
+    )
+
+
+def compiled_extract_draft_token_ids(
+    input_ids: torch.Tensor,
+    logits_indices: torch.Tensor,
+    target_logits_indices: torch.Tensor,
+) -> torch.Tensor:
+    """`extract_draft_token_ids`, as one compiled program on TPU."""
+    fn = (
+        _extract_draft_token_ids_tpu
+        if input_ids.device.type == "tpu"
+        else extract_draft_token_ids
+    )
+    return fn(input_ids, logits_indices, target_logits_indices)
+
+
 def compute_num_rejected(
     next_tokens: torch.Tensor, num_draft: torch.Tensor
 ) -> torch.Tensor:

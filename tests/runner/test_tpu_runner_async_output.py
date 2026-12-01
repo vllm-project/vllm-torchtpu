@@ -32,6 +32,8 @@ from vllm_torchtpu.runner.tpu_runner_async_output import (
     AsyncTPUModelRunnerOutput,
     LogprobsChunk,
     assemble_spec_next_tokens,
+    compiled_extract_draft_token_ids,
+    compiled_subtract_num_rejected_tokens,
     compute_num_rejected,
     extract_draft_token_ids,
     logprobs_lists,
@@ -82,7 +84,12 @@ def test_assemble_spec_next_tokens_ignores_padded_rows(device):
 
 
 @pytest.mark.tpu_test
-def test_subtract_num_rejected_tokens(device):
+@pytest.mark.parametrize(
+    "subtract_num_rejected_tokens",
+    [subtract_num_rejected_tokens, compiled_subtract_num_rejected_tokens],
+    ids=["eager", "compiled"],
+)
+def test_subtract_num_rejected_tokens(device, subtract_num_rejected_tokens):
     # 2 reqs, K=3, n_sched=4 each → positions flat length 8. req0 rejected 1
     # draft, req1 rejected none; seq_lens/positions advanced optimistically.
     seq_lens = torch.tensor([10, 20], dtype=torch.int32, device=device)
@@ -103,7 +110,14 @@ def test_subtract_num_rejected_tokens(device):
 
 
 @pytest.mark.tpu_test
-def test_subtract_num_rejected_tokens_skips_invalid(device):
+@pytest.mark.parametrize(
+    "subtract_num_rejected_tokens",
+    [subtract_num_rejected_tokens, compiled_subtract_num_rejected_tokens],
+    ids=["eager", "compiled"],
+)
+def test_subtract_num_rejected_tokens_skips_invalid(
+    device, subtract_num_rejected_tokens
+):
     # A -1 index leaves the slot unchanged (e.g. a new request with no prior
     # spec step).
     seq_lens = torch.tensor([10, 20], dtype=torch.int32, device=device)
@@ -121,7 +135,12 @@ def test_subtract_num_rejected_tokens_skips_invalid(device):
 
 
 @pytest.mark.tpu_test
-def test_extract_draft_token_ids(device):
+@pytest.mark.parametrize(
+    "extract_draft_token_ids",
+    [extract_draft_token_ids, compiled_extract_draft_token_ids],
+    ids=["eager", "compiled"],
+)
+def test_extract_draft_token_ids(device, extract_draft_token_ids):
     input_ids = torch.tensor(
         [10, 11, 12, 13, 14, 15, 16, 17], dtype=torch.int32, device=device
     )
