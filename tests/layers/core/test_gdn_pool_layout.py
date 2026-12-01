@@ -117,8 +117,10 @@ def test_packed_fp8_qwen38_64_heads_size_and_validation():
         pooled_gdn_ssm_state_bytes(
             num_v_heads=8, head_k_dim=128, head_v_dim=64, recurrent_state_format="fp8"
         )
-    with pytest.raises(ValueError, match="multiple of 4"):
+    with pytest.raises(ValueError, match="multiple of 32"):
         packed_fp8_ssm_rows(8, 126)
+    with pytest.raises(ValueError, match="multiple of 32"):
+        packed_fp8_ssm_rows(8, 16)
     with pytest.raises(ValueError, match="Unsupported recurrent_state_format"):
         pooled_gdn_ssm_state_bytes(
             num_v_heads=8, head_k_dim=128, head_v_dim=128, recurrent_state_format="int4"

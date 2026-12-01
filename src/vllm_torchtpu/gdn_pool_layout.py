@@ -87,10 +87,10 @@ def packed_fp8_ssm_rows(num_v_heads: int, head_k_dim: int) -> int:
     """
     if num_v_heads <= 0:
         raise ValueError(f"num_v_heads must be positive; got {num_v_heads}.")
-    if head_k_dim <= 0 or head_k_dim % _FP8_PACKING != 0:
+    k_align = _FP8_PACKING * _FP8_SCALE_ALIGN
+    if head_k_dim <= 0 or head_k_dim % k_align != 0:
         raise ValueError(
-            f"head_k_dim must be a positive multiple of {_FP8_PACKING}; "
-            f"got {head_k_dim}."
+            f"head_k_dim must be a positive multiple of {k_align}; got {head_k_dim}."
         )
     data_rows = num_v_heads * (head_k_dim // _FP8_PACKING)
     scale_rows = ((num_v_heads + _FP8_SCALE_ALIGN - 1) // _FP8_SCALE_ALIGN) * (

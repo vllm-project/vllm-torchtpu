@@ -519,9 +519,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # scheduler requires identical MambaSpecs.
     "TPU_GDN_PREFILL_CHECKPOINT": env_bool("TPU_GDN_PREFILL_CHECKPOINT", default=True),
     # Override GDN v3 chunked prefill recurrence mode. Unset (None) defaults to
-    # "block_doubling_bf16" for eligible GDN (covering Qwen 3.8 and Qwen 3.5);
-    # set "block_doubling_fp8" to opt into 3-pass FP8 on hardware with >3x
-    # FP8-to-BF16 MXU throughput, or "sequential" to opt out.
+    # "block_doubling_bf16" for GDN with lane-aligned d_k/d_v and a supported
+    # chunk size; set "block_doubling_fp8" to opt into 3-pass FP8 on hardware
+    # with >3x FP8-to-BF16 MXU throughput, or "sequential" to opt out.
     "TPU_GDN_PREFILL_MODE": env_with_choices(
         "TPU_GDN_PREFILL_MODE",
         None,
@@ -529,11 +529,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Override GDN v3 recurrent state storage format. Unset (None) infers "f32"
     # or "bf16" from mamba_ssm_cache_dtype. Set "fp8" to pack recurrent state
-    # into 1-byte float8_e4m3fn with per-column power-of-two scales (~3.88x
-    # smaller than float32, ~1.94x smaller than bfloat16). Opt-in only: 4-bit
-    # mantissa quantization is lossy and must be gated by model-level evals.
-    # Supported for Qwen GDN (including Raiden disaggregated KV transfer with
-    # pcp_size=1); rejected for KDA, sequential prefill, and PCP.
+    # into 1-byte float8_e4m3fn with per-column power-of-two scales (up to
+    # ~3.88x smaller than float32 and ~1.94x smaller than bfloat16 at large
+    # head counts). Opt-in only: 4-bit mantissa quantization is lossy and must
+    # be gated by model-level evals. Qwen GDN architectures only (including
+    # Raiden disaggregated KV transfer with pcp_size=1); rejected for
+    # sequential prefill and PCP.
     "TPU_GDN_RECURRENT_STATE_FORMAT": env_with_choices(
         "TPU_GDN_RECURRENT_STATE_FORMAT",
         None,

@@ -262,10 +262,11 @@ def _hybrid_mamba_state_layout(
         )
 
     # Byte widths come from the pool's own layout helper. Conv remains fixed
-    # BF16, while SSM follows the model class's configured dtype. Every other
-    # reader of pool bytes (the kernel state plan and the Raiden manifest) is
-    # sourced from the same helper, so slot sizing cannot use a different
-    # dtype source without contradicting the physical layout.
+    # FP32 in the pool, while SSM follows the model class's configured dtype
+    # unless overridden by `TPU_GDN_RECURRENT_STATE_FORMAT` (`f32`/`bf16`/`fp8`).
+    # Every other reader of pool bytes (the kernel state plan and the Raiden
+    # manifest) is sourced from the same helper, so slot sizing cannot use a
+    # different dtype source without contradicting the physical layout.
     #
     # Shapes still come from the model class, which is a different kind of
     # fact: kernel taps and head counts are architecture, not layout. They do

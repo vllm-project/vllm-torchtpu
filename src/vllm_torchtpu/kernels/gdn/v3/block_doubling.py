@@ -90,7 +90,7 @@ def _g_lanes(gating_log: jax.Array, chunk: int) -> jax.Array:
 
 
 def _head_groups(cfg: config.GDNConfig) -> list[list[int]]:
-    """Partitions V heads into pipeline groups of up to `max(32, v_per_kq_head)`."""
+    """Partitions V heads into groups rounded down to a `v_per_kq_head` multiple."""
     num_heads, vpk = cfg.num_v_heads, cfg.v_per_kq_head
     group = min(num_heads, max(vpk, (32 // vpk) * vpk))
     return [

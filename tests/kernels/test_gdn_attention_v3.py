@@ -3446,10 +3446,9 @@ class GDNAttentionTest(parameterized.TestCase):
             )
 
         # Independent float32 reference for full batch and 64-token checkpoint.
-        (c_ref, r_ref), o_ref_flat = gdn_attention_ref(
+        (c_ref, r_ref), o_ref = gdn_attention_ref(
             **common, states=(conv_init, rec_ref_init)
         )
-        o_ref = o_ref_flat.reshape(tok, n_v, d_v)
         (c_ckpt_ref, r_ckpt_ref), _ = gdn_attention_ref(
             qkv=qkv[2 : 2 + 64],
             b=b[2 : 2 + 64],
@@ -3519,13 +3518,11 @@ class GDNAttentionTest(parameterized.TestCase):
         r_sm_unpacked = recurrent_state_lib.unpack_state(
             r_sm_fp8, "fp8", n_v=n_v, d_k=d_k
         )
-        self.assertLess(
-            self._rel_l2(o_sm_ref_flat.reshape(small_tok, n_v, d_v), o_sm_fp8), 1.5e-2
-        )
+        self.assertLess(self._rel_l2(o_sm_ref_flat, o_sm_fp8), 1.5e-2)
         self.assertLess(self._rel_l2(r_sm_ref[1], r_sm_unpacked[1]), 5e-2)
 
     def test_fp8_recurrent_state_edge_paths(self):
-        """Tests FP8 state with NaN uninit, n_v=6, bf16, spec verify, and FP8 MXU."""
+        """Tests FP8 state with NaN uninit, n_v=6, bf16 I/O, verify, and FP8 MXU."""
         rng = np.random.default_rng(97)
         n_kq, n_v, d_k, d_v, kernel_size = 2, 6, 128, 128, 4
         dim = 2 * n_kq * d_k + n_v * d_v
@@ -3568,10 +3565,9 @@ class GDNAttentionTest(parameterized.TestCase):
             d_v=d_v,
             kernel_size=kernel_size,
         )
-        (_, r_ref), o_ref_flat = gdn_attention_ref(
+        (_, r_ref), o_ref = gdn_attention_ref(
             **common, states=(conv_init, rec_ref_init)
         )
-        o_ref = o_ref_flat.reshape(tok, n_v, d_v)
         (_, r_fp8), o_fp8 = wrapper.fused_conv1d_gdn(
             **common,
             states=(conv_init.copy(), rec_poison.copy()),
@@ -3652,9 +3648,7 @@ class GDNAttentionTest(parameterized.TestCase):
         r_spec_unpacked = recurrent_state_lib.unpack_state(
             r_spec_fp8, "fp8", n_v=n_v, d_k=d_k
         )
-        self.assertLess(
-            self._rel_l2(o_spec_ref_flat.reshape(spec_len, n_v, d_v), o_spec_fp8), 2e-2
-        )
+        self.assertLess(self._rel_l2(o_spec_ref_flat, o_spec_fp8), 2e-2)
         self.assertLess(
             self._rel_l2(
                 r_spec_ref[1 : 1 + spec_len], r_spec_unpacked[1 : 1 + spec_len]
@@ -3695,7 +3689,8 @@ class GDNAttentionTest(parameterized.TestCase):
             rng.standard_normal((n_seq + 1, n_v, d_k, d_v)), jnp.float32
         )
         rec_packed = recurrent_state_lib.pack_state(rec_init, "fp8")
-        # Poison slot 1 with 0xFFFFFFFF to exercise has_init=False masking on TPU.
+        # Fill slot 1 with 0xFFFFFFFF to verify stale HBM slot is never read
+        # when has_init=False (VMEM NaN masking is covered by CPU unit tests).
         rec_packed = rec_packed.at[1].set(jnp.uint32(0xFFFFFFFF))
         rec_ref = (
             recurrent_state_lib.unpack_state(rec_packed, "fp8", n_v=n_v, d_k=d_k)
@@ -3710,61 +3705,70 @@ class GDNAttentionTest(parameterized.TestCase):
 
         # Run 4 consecutive 1-token decode steps (seq 0 starts fresh, seqs 1..3
         # resume) and verify outputs and packed states against gdn_attention_ref.
-        for step in range(4):
-            qkv = jnp.asarray(rng.standard_normal((n_seq, dim)), jnp.bfloat16)
-            b = jnp.asarray(0.2 * rng.standard_normal((n_seq, n_v)), jnp.bfloat16)
-            a = jnp.asarray(0.2 * rng.standard_normal((n_seq, n_v)), jnp.bfloat16)
-            # Step 0 has seq_lens=1 for seq 0 (has_init=False), >1 thereafter.
-            slens = jnp.array([1 + step, 64 + step, 64 + step, 64 + step], jnp.int32)
-            (conv_ref, rec_ref), o_ref_flat = gdn_attention_ref(
-                qkv=qkv,
-                b=b,
-                a=a,
-                states=(conv_ref, rec_ref),
-                conv_weight=conv_w,
-                conv_bias=conv_b,
-                a_log=a_log,
-                dt_bias=dt_bias,
-                query_start_loc=qsl,
-                state_indices=sidx,
-                distribution=dist,
-                seq_lens=slens,
-                n_kq=n_kq,
-                n_v=n_v,
-                d_k=d_k,
-                d_v=d_v,
-                kernel_size=kernel_size,
-            )
-            (conv_fp8, rec_packed), o_fp8 = wrapper.fused_conv1d_gdn(
-                qkv=qkv,
-                b=b,
-                a=a,
-                states=(conv_fp8, rec_packed),
-                conv_weight=conv_w,
-                conv_bias=conv_b,
-                a_log=a_log,
-                dt_bias=dt_bias,
-                query_start_loc=qsl,
-                state_indices=sidx,
-                distribution=dist,
-                seq_lens=slens,
-                n_kq=n_kq,
-                n_v=n_v,
-                d_k=d_k,
-                d_v=d_v,
-                kernel_size=kernel_size,
-                batched_only=True,
-                recurrent_state_format="fp8",
-            )
-            rec_unpacked = recurrent_state_lib.unpack_state(
-                rec_packed, "fp8", n_v=n_v, d_k=d_k
-            )
-            self.assertTrue(bool(jnp.all(jnp.isfinite(o_fp8))))
-            self.assertTrue(bool(jnp.all(jnp.isfinite(rec_unpacked[1:]))))
-            self.assertLess(
-                self._rel_l2(o_ref_flat.reshape(n_seq, n_v, d_v), o_fp8), 6e-2
-            )
-            self.assertLess(self._rel_l2(rec_ref[1:], rec_unpacked[1:]), 1e-1)
+        with mock.patch.object(
+            recurrent_state_lib,
+            "RecurrentStateStream",
+            wraps=recurrent_state_lib.RecurrentStateStream,
+        ) as stream_spy:
+            for step in range(4):
+                qkv = jnp.asarray(rng.standard_normal((n_seq, dim)), jnp.bfloat16)
+                b = jnp.asarray(0.2 * rng.standard_normal((n_seq, n_v)), jnp.bfloat16)
+                a = jnp.asarray(0.2 * rng.standard_normal((n_seq, n_v)), jnp.bfloat16)
+                # Step 0 has seq_lens=1 for seq 0 (has_init=False), >1 thereafter.
+                slens = jnp.array(
+                    [1 + step, 64 + step, 64 + step, 64 + step], jnp.int32
+                )
+                (conv_ref, rec_ref), o_ref_flat = gdn_attention_ref(
+                    qkv=qkv,
+                    b=b,
+                    a=a,
+                    states=(conv_ref, rec_ref),
+                    conv_weight=conv_w,
+                    conv_bias=conv_b,
+                    a_log=a_log,
+                    dt_bias=dt_bias,
+                    query_start_loc=qsl,
+                    state_indices=sidx,
+                    distribution=dist,
+                    seq_lens=slens,
+                    n_kq=n_kq,
+                    n_v=n_v,
+                    d_k=d_k,
+                    d_v=d_v,
+                    kernel_size=kernel_size,
+                )
+                (conv_fp8, rec_packed), o_fp8 = wrapper.fused_conv1d_gdn(
+                    qkv=qkv,
+                    b=b,
+                    a=a,
+                    states=(conv_fp8, rec_packed),
+                    conv_weight=conv_w,
+                    conv_bias=conv_b,
+                    a_log=a_log,
+                    dt_bias=dt_bias,
+                    query_start_loc=qsl,
+                    state_indices=sidx,
+                    distribution=dist,
+                    seq_lens=slens,
+                    n_kq=n_kq,
+                    n_v=n_v,
+                    d_k=d_k,
+                    d_v=d_v,
+                    kernel_size=kernel_size,
+                    batched_only=True,
+                    recurrent_state_format="fp8",
+                )
+                rec_unpacked = recurrent_state_lib.unpack_state(
+                    rec_packed, "fp8", n_v=n_v, d_k=d_k
+                )
+                self.assertTrue(bool(jnp.all(jnp.isfinite(o_fp8))))
+                self.assertTrue(bool(jnp.all(jnp.isfinite(rec_unpacked[1:]))))
+                self.assertLess(self._rel_l2(o_ref_flat, o_fp8), 6e-2)
+                self.assertLess(self._rel_l2(rec_ref[1:], rec_unpacked[1:]), 1e-1)
+        self.assertGreaterEqual(stream_spy.call_count, 1)
+        self.assertEqual(
+            stream_spy.call_args_list[0].kwargs["load_dtype"], jnp.bfloat16
+        )
 
     @parameterized.named_parameters(
         dict(testcase_name="bf16_pool", pool_dtype=jnp.bfloat16, packing=2),
@@ -3896,7 +3900,7 @@ class GDNAttentionTest(parameterized.TestCase):
             rtol=1e-5,
             atol=1e-5,
         )
-        self.assertLess(self._rel_l2(ref_out.reshape(tok, n_v, d_v), pooled_out), 6e-2)
+        self.assertLess(self._rel_l2(ref_out, pooled_out), 6e-2)
         check_idx = jnp.array([1, 2, 3], dtype=jnp.int32)
         pooled_ssm, pooled_conv = read_states(
             new_pool,
