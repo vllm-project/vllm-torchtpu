@@ -307,11 +307,13 @@ def value(name: str) -> Any:
     return feats[name]
 
 
-def compile_key_factors() -> dict[str, Any]:
+def compile_key_factors(vllm_config: Any = None) -> dict[str, Any]:
     """The bound plan and its feature values, for the compile-cache key.
 
     Both change graphs: the features tell the always-served set from the
     plain one, and catch an edit of a variant's values in `variants`, which
-    is not one of the hashed source paths.
+    is not one of the hashed source paths. `vllm_config` is the argument
+    `register_compile_cache_key` passes its `env_factors`; the plan is
+    already bound to it.
     """
     return {"model_plan": bound_plan(), "model_plan_features": features()}
