@@ -171,6 +171,24 @@ def test_fake_kernel_with_multi_axis_and_trailing_dims() -> None:
         odd.op([torch.empty(8, device="meta")])
 
 
+def test_fake_kernel_passes_input_sharding_to_eval_shape(
+    tp2: jax.sharding.Mesh,
+) -> None:
+    """On the sharded path, `_out_structs` attaches each operand's
+    `NamedSharding` to its `ShapeDtypeStruct`, matching `jax_placeholder`."""
+    seen_meshes: list[Any] = []
+
+    def fn(x: jax.Array) -> jax.Array:
+        seen_meshes.append(jax.typeof(x).sharding.mesh)
+        return x
+
+    step = build_jax_step_op(fn, mesh=tp2, in_specs=(P("tp"),), out_specs=P("tp"))
+    with FakeTensorMode():
+        out = step.op([torch.empty(4, device="meta")])
+    assert _shapes(out) == [(4,)]
+    assert seen_meshes == [tp2.abstract_mesh]
+
+
 def test_every_build_registers_its_own_op() -> None:
     """The driver builds a step per bucket and again on each bind, so even a
     full `namespace::op` name gets a per-op suffix."""
@@ -201,11 +219,14 @@ def test_cpu_conversions_round_trip_bit_exactly(dtype: torch.dtype) -> None:
     assert torch.equal(back.view(torch.uint8), src.view(torch.uint8))
 
 
-@pytest.mark.parametrize("dtype", [torch.int64, torch.float64])
+@pytest.mark.parametrize("dtype", [torch.int64, torch.float64, torch.complex128])
 def test_cpu_conversion_of_64_bit_dtypes(dtype: torch.dtype) -> None:
     """Without `jax_enable_x64`, a 64-bit tensor raises instead of narrowing
     silently; with it, the round trip is bit-exact."""
     src = torch.tensor([[2**40 + 3, -(2**33)], [7, -1]]).to(dtype)
+    if dtype == torch.complex128:
+        imag = torch.tensor([[-(2**35) + 1, 2**40 + 5], [-3, 9]], dtype=torch.float64)
+        src = src + 1j * imag
     match = f"{dtype} tensor needs jax_enable_x64"
     with jax.enable_x64(False), pytest.raises(ValueError, match=match):
         torch_cpu_to_jax(src)
@@ -350,6 +371,12 @@ def test_sharded_jax_callable_groups_operands_by_spec_and_donation(
     a, b, pool, c = (torch.full((2,), float(v)) for v in (1, 2, 3, 4))
     out, new_pool = call(a, b, pool, c)
     assert out.tolist() == [421.0, 421.0] and new_pool.tolist() == [4.0, 4.0]
+    for bad_args in ((a, b, pool), (a, b, pool, c, a)):
+        with pytest.raises(
+            ValueError,
+            match=f"{len(bad_args)} operands, input_partition_specs has 4",
+        ):
+            call(*bad_args)
     with pytest.raises(ValueError, match="one '::'"):
         sharded_jax_callable(
             "bad",
