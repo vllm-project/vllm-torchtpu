@@ -134,6 +134,7 @@ if TYPE_CHECKING:
     TPU_PRECOMPILE_PEER_REPLAY: bool = False
     TPU_PRECOMPILE_PEER_WAIT_S: float = 600.0
     TPU_PRECOMPILE_TRACE_FIRST: bool = False
+    TPU_HOST_TOKEN_PADDING_REUSE: bool = False
     VLLM_TPU_RELOAD_COMPILED_EXECUTABLE: bool = False
     TPU_STREAMIDX_CHUNK_TOKENS: int | None = None
     TPU_SPEC_STATIC_VERIFY: bool = True
@@ -989,6 +990,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # before the next group is even traced, so the groups run one after
     # another and most ranks wait. Needs TPU_PARALLEL_PRECOMPILE.
     "TPU_PRECOMPILE_TRACE_FIRST": env_bool("TPU_PRECOMPILE_TRACE_FIRST", default=False),
+    # Skip a token-padding mask update (a host build plus a synchronous H2D
+    # copy, twice per spec-decode cycle: target forward and drafter) when the
+    # mask already holds the same (valid, padded) rows.
+    "TPU_HOST_TOKEN_PADDING_REUSE": env_bool(
+        "TPU_HOST_TOKEN_PADDING_REUSE", default=False
+    ),
     # Temporary opt-in workaround: reloads each newly compiled PJRT executable
     # from its serialized artifact to free compile-only host DRAM, until
     # torch_tpu / libtpu release that metadata natively. Mechanism:
