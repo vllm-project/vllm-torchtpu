@@ -1010,6 +1010,7 @@ class TPUModelRunner(GPUModelRunner):
         self._input_staging_fence: Any = None
         self._cached_query_start_loc: torch.Tensor | None = None
         self._cached_logits_indices: torch.Tensor | None = None
+        self._idle_logits_indices: dict[int, torch.Tensor] = {}
         self._cached_request_distribution: torch.Tensor | None = None
         # Last upload per `_upload_unless_unchanged` slot:
         # (key, device tensor, host source).
@@ -5800,7 +5801,14 @@ class TPUModelRunner(GPUModelRunner):
             if dp_lockstep:
                 # Idle DP engines must issue the same TP logits collective as
                 # busy engines before the next DP synchronization.
-                _idx = torch.zeros(num_reqs, dtype=torch.int32, device=out.device)
+                # Idle ranks always select row zero. Keep one read-only tensor
+                # per request bucket so later idle steps queue the logits op
+                # without a fresh device allocation (ported from
+                # develop/glm52-serving f3d0963115).
+                _idx = self._idle_logits_indices.get(num_reqs)
+                if _idx is None:
+                    _idx = torch.zeros(num_reqs, dtype=torch.int32).to(out.device)
+                    self._idle_logits_indices[num_reqs] = _idx
                 _ = self.compute_selected_logits(out, _idx)
             if not dp_lockstep:
                 synchronize_tensors(out)
