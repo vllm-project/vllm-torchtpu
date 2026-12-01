@@ -68,11 +68,14 @@ done
 
 # With GDN internal prefill checkpoints, cold requests prefill the full prompt
 # in one chunk while warm requests compute only the uncached tail from the
-# saved checkpoint state. This chunking difference shifts logprobs by ~1e-3 on
-# confident tokens (whereas a wrong state drifts by >0.1), so use a 1e-2 atol.
+# saved checkpoint state. Across 203 cold/warm CI pairs, this chunking
+# difference gives p50 ~1.9e-3, p99 ~1.04e-2, and max ~1.36e-2 on confident
+# tokens (whereas a wrong state drifts by >0.1). Keep the 1e-2 bound on the
+# run median while allowing isolated tail spikes up to 3e-2.
 python3 "$HERE/smoke_prefix_cache_e2e_divergence.py" \
   --host localhost --port "$PORT" --model "$MODEL" \
-  --logprob-atol "${PREFIX_E2E_DIVERGENCE_LOGPROB_ATOL:-1e-2}"
+  --logprob-atol "${PREFIX_E2E_DIVERGENCE_LOGPROB_ATOL:-3e-2}" \
+  --logprob-median-atol "${PREFIX_E2E_DIVERGENCE_LOGPROB_MEDIAN_ATOL:-1e-2}"
 python3 "$HERE/smoke_prefix_cache_correctness.py" \
   --host localhost --port "$PORT" --model "$MODEL"
 # The one above repeat a single prompt, so a resumed request gets back a slot
