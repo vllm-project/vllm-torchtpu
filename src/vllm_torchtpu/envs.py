@@ -105,6 +105,8 @@ if TYPE_CHECKING:
     TPU_MLA_MASKED_DENSE_ANALYTIC_MAX_KV_LEN: int | None = None
     TPU_MLA_MASKED_DENSE_MAX_KV_LEN: int | None = None
     VLLM_TPU_MOST_MODEL_LEN: int | None = None
+    TPU_GDN_SCHUR_TRI_INV: bool = False
+    TPU_GDN_PREFILL_CHUNK_SIZE: int | None = None
     TPU_GDN_CONV_QK_PAIR_LAYOUT: bool = False
     TPU_GDN_QKVZ_KERNEL_LAYOUT: bool = False
     TPU_ENABLE_GDN_DYNAMIC_TILING: bool = False
@@ -492,6 +494,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_PCP_KV_WORKSPACE_TOKENS": env_int("TPU_PCP_KV_WORKSPACE_TOKENS", 1048576),
     # PCP manager: context tokens gathered per all-gather chunk.
     "TPU_PCP_KV_CHUNK_TOKENS": env_int("TPU_PCP_KV_CHUNK_TOKENS", 65536),
+    # Opt-in masked recursive Schur complement doubling for GDN v3 PER_SEQ
+    # unit lower-triangular inversion (replaces block forward substitution with
+    # log2(C)-1 masked MXU doubling stages; never forms L^k powers, and masks
+    # upper-triangle gate differences before exp). Default False keeps
+    # bit-exact upstream forward substitution.
+    "TPU_GDN_SCHUR_TRI_INV": env_bool("TPU_GDN_SCHUR_TRI_INV", default=False),
+    # Optional static prefill chunk size override for GDN v3 PER_SEQ when
+    # TPU_ENABLE_GDN_DYNAMIC_TILING is False (clipped to a power of two <=
+    # batch_size). Default None uses the wrapper default (64).
+    "TPU_GDN_PREFILL_CHUNK_SIZE": env_positive_int_or_none(
+        "TPU_GDN_PREFILL_CHUNK_SIZE"
+    ),
     # QK pair-blocked GDN conv layout for Raiden transfers.  Not supported
     # with the unified GDN state pool: its kernel reads segment-major
     # [Q | K | V] conv rows, so the pool manifest rejects this flag.  Must

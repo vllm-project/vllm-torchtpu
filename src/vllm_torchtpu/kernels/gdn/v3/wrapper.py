@@ -981,6 +981,13 @@ def fused_conv1d_gdn(
             mixed_tile_size,
         )
     else:
+        if envs.TPU_GDN_PREFILL_CHUNK_SIZE is not None:
+            mixed_tile_size = envs.TPU_GDN_PREFILL_CHUNK_SIZE
+            logger.info_once(
+                "%s prefill chunk override: TPU_GDN_PREFILL_CHUNK_SIZE=%d",
+                attention_mode.value.upper(),
+                mixed_tile_size,
+            )
         # Round the static clip down to a power of two so a small
         # non-power-of-two token bucket (e.g. TPU_TOKEN_BUCKET_EXTRA or tiny
         # max_num_batched_tokens) stays divisible by triangular_block_size.
@@ -1081,6 +1088,16 @@ def fused_conv1d_gdn(
     hbm_spec = pl.BlockSpec(memory_space=pltpu.HBM)
     weights_spec = jax.tree.map(lambda _: vmem_spec, weights)
 
+    use_schur_tri_inv = (
+        attention_mode == config.AttentionMode.GDN and envs.TPU_GDN_SCHUR_TRI_INV
+    )
+    if use_schur_tri_inv:
+        logger.info_once(
+            "GDN PER_SEQ triangular inversion: masked recursive Schur doubling "
+            "(TPU_GDN_SCHUR_TRI_INV=1, mixed_tile_size=%d)",
+            mixed_tile_size,
+        )
+
     def _make_cfg(
         mode: config.GDNMode, *, use_2d_act: bool = False
     ) -> config.GDNConfig:
@@ -1115,6 +1132,9 @@ def fused_conv1d_gdn(
             ),
             is_shared=is_shared,
             use_2d_act=use_2d_act,
+            use_schur_tri_inv=(
+                use_schur_tri_inv and mode == config.GDNMode.PER_SEQ
+            ),
         )
 
     def call_kernel(

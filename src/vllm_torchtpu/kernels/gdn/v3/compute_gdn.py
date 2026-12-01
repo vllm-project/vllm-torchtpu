@@ -97,6 +97,44 @@ def invert_triangular_matrix(t: jax.Array, block_size=16) -> jax.Array:
     return jnp.concatenate(x_blocks, axis=1)
 
 
+def invert_triangular_matrix_schur(t: jax.Array) -> jax.Array:
+    """Invert unit lower-triangular batch [H, C, C] via masked Schur doubling.
+
+    Applies [[A, 0], [B, D]]^-1 = [[A^-1, 0], [-D^-1 B A^-1, D^-1]] bottom-up
+    for bs = 1, 2, 4, ..., C // 2 using masked full-matrix MXU dots (zero block
+    slicing/concatenation). Never forms powers L^k, avoiding the binomial
+    cancellation C(i - j - 1, k - 1) of Euler-product inversion on aligned keys.
+    Falls back to `invert_triangular_matrix` for non-power-of-two chunk sizes.
+    """
+    out_dtype = t.dtype
+    chunk = t.shape[-1]
+    if chunk <= 1 or (chunk & (chunk - 1)) != 0:
+        return invert_triangular_matrix(t)
+
+    iota_r = jax.lax.broadcasted_iota(jnp.int32, t.shape, 1)
+    iota_c = jax.lax.broadcasted_iota(jnp.int32, t.shape, 2)
+    eye = jnp.where(iota_r == iota_c, 1.0, 0.0).astype(jnp.float32)
+    l_mat = jnp.where(iota_r > iota_c, t.astype(jnp.float32), 0.0)
+    # Base bs=1: exact 2x2 diagonal block inverses I - B_1 (0 MXU dots).
+    m1 = (iota_r == (iota_c + 1)) & ((iota_c % 2) == 0)
+    inv = eye - jnp.where(m1, l_mat, 0.0)
+    dn = (((2,), (1,)), ((0,), (0,)))
+    bs = 2
+    while bs < chunk:
+        rb = iota_r // bs
+        cb = iota_c // bs
+        mask = (rb == (cb + 1)) & ((cb % 2) == 0)
+        off_b = jnp.where(mask, l_mat, 0.0)
+        inv_b = jax.lax.dot(
+            inv, off_b, dimension_numbers=dn, preferred_element_type=jnp.float32
+        )
+        inv = inv - jax.lax.dot(
+            inv_b, inv, dimension_numbers=dn, preferred_element_type=jnp.float32
+        )
+        bs *= 2
+    return inv.astype(out_dtype)
+
+
 def fused_transpose_broadcast(x: jax.Array, src_dim: int, dst_dim: int) -> jax.Array:
     """Perform 1D transpose where results are broadcasted along src_dim."""
     assert x.shape[dst_dim] == 1
@@ -145,7 +183,18 @@ def chunked_gdn_per_seq(
     g_cum_sum_log_t = fused_transpose_broadcast(g_cum_sum_log, src_dim=1, dst_dim=2)
     # [num_v_heads, chunk, chunk]
     g_cum_sum_diff_log = g_cum_sum_log - g_cum_sum_log_t
-    gating_map = jnp.exp(g_cum_sum_diff_log)
+    mask_dtype = get_mask_dtype(cfg.dtypes.compute)
+    iota_r = jax.lax.broadcasted_iota(mask_dtype, g_cum_sum_diff_log.shape, 1)
+    iota_c = jax.lax.broadcasted_iota(mask_dtype, g_cum_sum_diff_log.shape, 2)
+    identity_mask = iota_r == iota_c
+    strictly_lower_mask = iota_r > iota_c
+    lower_mask = iota_r >= iota_c
+    if cfg.use_schur_tri_inv:
+        # Mask strictly upper-triangular positive gate differences before exp to
+        # prevent +inf on sharp decay (e.g. g_log ~ -45 per token).
+        gating_map = jnp.exp(jnp.where(lower_mask, g_cum_sum_diff_log, 0.0))
+    else:
+        gating_map = jnp.exp(g_cum_sum_diff_log)
     # [num_v_heads, chunk, 1]
     gating_backward = jnp.exp(-g_cum_sum_diff_log[..., -1:])
     # [num_v_heads, chunk, 1]
@@ -153,12 +202,6 @@ def chunked_gdn_per_seq(
     # [num_v_heads, 1, 1]
     gating_last = gating_forward[:, -1:]
 
-    mask_dtype = get_mask_dtype(cfg.dtypes.compute)
-    iota_r = jax.lax.broadcasted_iota(mask_dtype, gating_map.shape, 1)
-    iota_c = jax.lax.broadcasted_iota(mask_dtype, gating_map.shape, 2)
-    identity_mask = iota_r == iota_c
-    strictly_lower_mask = iota_r > iota_c
-    lower_mask = iota_r >= iota_c
     # [num_v_heads, chunk, chunk]
     gating_map_masked = jnp.where(strictly_lower_mask, gating_map, 0)
 
@@ -176,7 +219,10 @@ def chunked_gdn_per_seq(
     t = jnp.where(identity_mask, 1, gating_beta_k_k_t)
 
     # [num_v_heads, chunk, chunk]
-    t_inv = invert_triangular_matrix(t, block_size=cfg.triangular_block_size)
+    if cfg.use_schur_tri_inv:
+        t_inv = invert_triangular_matrix_schur(t)
+    else:
+        t_inv = invert_triangular_matrix(t, block_size=cfg.triangular_block_size)
 
     # [num_v_heads, chunk, v_head_dim]
     v_beta_large = v_large * beta_large

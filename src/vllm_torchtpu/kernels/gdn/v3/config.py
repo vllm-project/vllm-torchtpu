@@ -84,6 +84,8 @@ class GDNConfig:
     is_shared: bool = False
     # Read 16-row-aligned 2D [T, D] activations directly without HBM reshape/cast.
     use_2d_act: bool = False
+    # Use masked recursive Schur doubling for GDN PER_SEQ triangular inversion.
+    use_schur_tri_inv: bool = False
 
     @property
     def conv_hbm_offset(self) -> int:
@@ -213,6 +215,8 @@ class GDNConfig:
             suffix += "_beta_scaled"
         if self.use_2d_act:
             suffix += "_2d"
+        if self.use_schur_tri_inv:
+            suffix += "_schur"
         return (
             f"fused_conv1d_{self.attention_mode.value}_{self.mode.value}"
             f"_b{self.seq_tile_size}_c{self.chunk_size}{suffix}"
