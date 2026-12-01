@@ -1042,11 +1042,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # decode token counts in lse_rescale.LSE_RESCALE_RIGHT_SIZE_TOKENS (64)
     # instead of reserving 3/4 of VMEM, so the o_proj weight prefetch that follows
     # can start while it runs. Read at trace time, at the call site (dcp_comm).
-    # Off by default: measured faster only at 64 tokens, on GLM-5.2 NVFP4 DCP8
-    # decode with the 64-token MLA output in VMEM (TPU_DCP_MLA_OUT_VMEM_MAX_TOKENS
-    # = 64) and the backbone's bf16 reduce-scatter wire (TPU_DCP_RS_OUT_PRECISION,
-    # on by default); other models, DCP sizes and token counts are unmeasured
-    # (80 tokens gave a smaller gain and is not in the table). A serving A/B that
+    # Off by default: measured on GLM-5.2 NVFP4 DCP8 decode with the 64-token MLA
+    # output in VMEM (TPU_DCP_MLA_OUT_VMEM_MAX_TOKENS=64) and the backbone's bf16
+    # reduce-scatter wire (TPU_DCP_RS_OUT_PRECISION, on by default). The table holds
+    # 64 because a serving A/B measured it faster there against its control; 80
+    # tokens also ran faster, by less and without that check, so it is not in the
+    # table. Other models and DCP sizes are unmeasured. A serving A/B that
     # shows the sized limit faster in another configuration adds that token count
     # to the table and turns this on by default there; once it is on by default
     # wherever it applies, the flag goes. A slowdown keeps it off there.
