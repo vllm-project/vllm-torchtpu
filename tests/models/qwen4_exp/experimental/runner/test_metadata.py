@@ -277,9 +277,9 @@ class TestStagedMetadataCopy:
         from types import SimpleNamespace
 
         import numpy as np
-        from vllm.v1.worker.block_table import BlockTable
 
         from vllm_torchtpu.models.qwen4_exp.experimental.runner import metadata as am
+        from vllm_torchtpu.runner.vllm_v1.worker.block_table import BlockTable
 
         for name in (
             "append_row",

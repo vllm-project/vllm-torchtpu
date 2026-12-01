@@ -52,7 +52,6 @@ import torch
 from torch_tpu._internal.stream.streams import TpuEvent
 from vllm.distributed.kv_transfer import has_kv_transfer_group
 from vllm.v1.outputs import ModelRunnerOutput
-from vllm.v1.spec_decode.ngram_proposer import NgramProposer
 
 from vllm_torchtpu.layers.adapter import token_padding
 from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v4.deepseek_v4_indexer import (
@@ -87,6 +86,7 @@ from vllm_torchtpu.runner.tpu_runner_async_output import (
     AsyncTPUModelRunnerOutput,
     LogprobsChunk,
 )
+from vllm_torchtpu.runner.vllm_v1.spec_decode.ngram_proposer import NgramProposer
 from vllm_torchtpu.spec_decode.dflash import DFlashProposer
 from vllm_torchtpu.spec_decode.dspark import DSparkProposer
 from vllm_torchtpu.spec_decode.eagle3 import (

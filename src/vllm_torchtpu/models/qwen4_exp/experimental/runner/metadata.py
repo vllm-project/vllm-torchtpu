@@ -346,7 +346,7 @@ _BLOCK_TABLE_VERSION = [0]
 
 
 def _install_block_table_version() -> None:
-    from vllm.v1.worker.block_table import BlockTable
+    from vllm_torchtpu.runner.vllm_v1.worker.block_table import BlockTable
 
     if getattr(BlockTable, "_tpu_version_patch", False):
         return

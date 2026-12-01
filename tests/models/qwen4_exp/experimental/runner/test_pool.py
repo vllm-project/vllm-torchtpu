@@ -200,11 +200,14 @@ def test_ple_geometry_can_determine_the_pool_page():
 def test_pool_warmup_tables_match_native_ring_padding():
     """The first request supplied 256 ring integers to an 8-integer warmup."""
     from vllm.v1.kv_cache_interface import MambaSpec
-    from vllm.v1.worker.block_table import MultiGroupBlockTable, SlotMappingMode
 
     from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
     from vllm_torchtpu.models.qwen4_exp.experimental.pooled_cache import (
         Qwen4ExpPooledCache,
+    )
+    from vllm_torchtpu.runner.vllm_v1.worker.block_table import (
+        MultiGroupBlockTable,
+        SlotMappingMode,
     )
 
     cfg = pool_config()
@@ -256,11 +259,14 @@ def test_pool_warmup_state_tables_match_serving(num_spec):
     prefill: attention tables take the served shape, state groups carry no
     prefill checkpoint (the tail fold is retired) and keep the window table."""
     from vllm.v1.kv_cache_interface import MambaSpec
-    from vllm.v1.worker.block_table import MultiGroupBlockTable, SlotMappingMode
 
     from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
     from vllm_torchtpu.models.qwen4_exp.experimental.pooled_cache import (
         Qwen4ExpPooledCache,
+    )
+    from vllm_torchtpu.runner.vllm_v1.worker.block_table import (
+        MultiGroupBlockTable,
+        SlotMappingMode,
     )
 
     cfg = pool_config()

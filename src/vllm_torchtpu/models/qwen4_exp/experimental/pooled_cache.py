@@ -26,7 +26,6 @@ from vllm.v1.core.kv_cache_planning import (
     get_kv_cache_groups,
 )
 from vllm.v1.kv_cache_interface import CircularBufferSpec, MambaSpec
-from vllm.v1.worker.block_table import get_block_table_width
 from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_torchtpu.kv_cache_materializer import (
@@ -34,6 +33,7 @@ from vllm_torchtpu.kv_cache_materializer import (
     materialize_kv_cache_tensors,
 )
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadataBuilder
+from vllm_torchtpu.runner.vllm_v1.worker.block_table import get_block_table_width
 from vllm_torchtpu.utils import compute_hbm_budget, synchronize_tensors
 
 from .attention import Qwen4ExpPooledQSABackend
