@@ -62,6 +62,7 @@ from vllm_torchtpu.spec_decode.utils import (
 from vllm_torchtpu.utils import synchronize_tensors
 
 from .. import envs
+from ..compilation.direct_dispatch import tpu_compile
 from .shard_argmax import attach_fp8_head, greedy_draft_token
 
 # Sentinel for rejected / padding slots in the rejection-sampler output (and the
@@ -179,9 +180,7 @@ def _async_draft_seed_impl(
     return last_token_indices, next_token_ids, num_rejected
 
 
-_async_draft_seed_compiled = _static_shape_args(
-    torch.compile(backend="tpu", fullgraph=True, dynamic=False)(_async_draft_seed_impl)
-)
+_async_draft_seed_compiled = _static_shape_args(tpu_compile(_async_draft_seed_impl))
 
 
 def _async_seed_inputs_impl(
@@ -221,9 +220,7 @@ def _async_seed_inputs_impl(
 
 # The chunk's input_ids carry the draft forward's dynamic-dim marks; see
 # _static_shape_args.
-_async_seed_inputs_compiled = _static_shape_args(
-    torch.compile(backend="tpu", fullgraph=True, dynamic=False)(_async_seed_inputs_impl)
-)
+_async_seed_inputs_compiled = _static_shape_args(tpu_compile(_async_seed_inputs_impl))
 
 
 def _async_draft_seed_eager(

@@ -26,10 +26,12 @@ from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
     apply_top_k_top_p,
 )
 from vllm_torchtpu.models.qwen4_exp.experimental import envs
+from vllm_torchtpu.models.qwen4_exp.experimental.compilation.direct_dispatch import (
+    tpu_compile as _tpu_compile,
+)
 from vllm_torchtpu.models.qwen4_exp.experimental.sample.rejection_sampler import (
     _random_rejection_sample_impl,
 )
-from vllm_torchtpu.runner.tpu_runner import _tpu_compile
 from vllm_torchtpu.runner.tpu_runner_async_output import INVALID_TOKEN_ID
 from vllm_torchtpu.spec_decode.eagle3 import _static_shape_args
 

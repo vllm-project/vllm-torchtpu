@@ -18,7 +18,9 @@ the reference runner."""
 
 import torch
 
-from vllm_torchtpu.runner.tpu_runner import _tpu_compile
+from vllm_torchtpu.models.qwen4_exp.experimental.compilation.direct_dispatch import (
+    tpu_compile as _tpu_compile,
+)
 from vllm_torchtpu.spec_decode.eagle3 import _static_shape_args
 
 

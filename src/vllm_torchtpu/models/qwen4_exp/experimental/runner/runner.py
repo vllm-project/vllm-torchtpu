@@ -66,6 +66,9 @@ from vllm_torchtpu.layers.adapter.token_padding import TokenPaddingState
 from vllm_torchtpu.layers.core.attention_metadata import stage_h2d_upload
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.qwen4_exp.experimental import envs
+from vllm_torchtpu.models.qwen4_exp.experimental.compilation.direct_dispatch import (
+    tpu_compile as _tpu_compile,
+)
 from vllm_torchtpu.models.qwen4_exp.experimental.runner import verify
 from vllm_torchtpu.runner import (
     greedy_top_tokens,
@@ -85,7 +88,6 @@ from vllm_torchtpu.runner.tpu_runner import (
     _rollback_offsets_migrate_compiled,
     _rollback_offsets_seed,
     _rollback_offsets_seed_compiled,
-    _tpu_compile,
 )
 from vllm_torchtpu.runner.tpu_runner_async_output import (
     INVALID_TOKEN_ID,
@@ -309,6 +311,13 @@ class Qwen38Runner(TPUModelRunner):
         super().__init__(*args, **kwargs)
         # #2723: stage timings are recorded only with a KV connector sink.
         self._stage_timing = SinkStageTiming(int(self._stage_timing._rank))
+
+    def _on_dynamo_reset(self) -> None:
+        # VLLM_TPU_DIRECT_DISPATCH: the direct calls call graphs the reset
+        # dropped (the served reference resets them with torch._dynamo).
+        from ..compilation import direct_dispatch
+
+        direct_dispatch.reset()
 
     def load_model(self) -> None:
         super().load_model()
