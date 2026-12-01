@@ -40,6 +40,7 @@ from vllm_torchtpu.models.qwen4_exp.experimental.kernels.pooled_qsa import (
     write_compressed_pairs,
     write_compressed_pairs_unique,
     write_main_cache,
+    write_main_rows,
 )
 from vllm_torchtpu.models.qwen4_exp.experimental.kernels.qsa import (
     _indexer_updates,
@@ -47,9 +48,6 @@ from vllm_torchtpu.models.qwen4_exp.experimental.kernels.qsa import (
     produce_kv,
 )
 from vllm_torchtpu.models.qwen4_exp.experimental.kernels.qsa_rpa import pack_rows
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.main_rows import (
-    write_main_rows,
-)
 from vllm_torchtpu.models.qwen4_exp.experimental.kernels.qsa_state import (
     read_ring_and_tags,
     write_ring_and_tags,
