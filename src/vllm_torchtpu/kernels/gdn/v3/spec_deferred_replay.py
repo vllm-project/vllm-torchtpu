@@ -29,6 +29,7 @@ zero jax.lax.cond inside tile bodies, and full double-buffered DMAs.
 
 import dataclasses
 import functools
+import math
 from typing import Any, cast
 
 import jax
@@ -102,6 +103,7 @@ class DeferredReplayConfig:
     act_out_dtype: jnp.dtype
     compute_precision: jax.lax.Precision
     wy_state_split: bool = True
+    rec_head_chunk: int = 24
 
     @property
     def prev_kernel_size(self) -> int:
@@ -918,6 +920,115 @@ def _wy_step_per_seq(
     return out_upd + out_new, state
 
 
+def _rec_step_per_seq(
+    q_seq: jax.Array | None,  # [n_kq, chunk, d_k]
+    k_seq: jax.Array,  # [n_kq, chunk, d_k]
+    v_seq: jax.Array,  # [n_v, chunk, d_v]
+    g_log_seq: jax.Array,  # [1, chunk, aligned_nv]
+    beta_seq: jax.Array,  # [1, chunk, aligned_nv]
+    rec_src: Any,  # Ref or Array of shape [n_v, d_k, d_v]
+    has_init: jax.Array | None,
+    rec_dst: Any | None,  # Ref of shape [n_v, d_k, d_v] or None
+    gdn_cfg: config.GDNConfig,
+    *,
+    head_chunk: int,
+    compute_out: bool,
+    rlen_scalar: jax.Array | None = None,
+) -> tuple[jax.Array | None, jax.Array | None]:
+    """Bit-exact recurrent GDN over one seq, streamed in VREG-sized head chunks."""
+    chunk = k_seq.shape[1]
+    n_v = gdn_cfg.num_v_heads
+    v_per_kq = gdn_cfg.v_per_kq_head
+    assert n_v % head_chunk == 0, f"n_v ({n_v}) must be divisible by {head_chunk}"
+
+    g_v = compute_gdn.fused_transpose_broadcast(
+        jnp.exp(g_log_seq), src_dim=2, dst_dim=0
+    )[:n_v]  # [n_v, chunk, 1]
+    beta_v = compute_gdn.fused_transpose_broadcast(beta_seq, src_dim=2, dst_dim=0)[
+        :n_v
+    ]  # [n_v, chunk, 1]
+    k_t_kq = compute_gdn.fused_transpose_broadcast(
+        k_seq[:, :, None, :], src_dim=3, dst_dim=2
+    )  # [n_kq, chunk, d_k, 1]
+
+    k_rep = jnp.repeat(k_seq, v_per_kq, axis=0)
+    k_t_rep = jnp.repeat(k_t_kq, v_per_kq, axis=0)
+    if compute_out:
+        assert q_seq is not None
+        q_rep = jnp.repeat(q_seq, v_per_kq, axis=0)
+        qk_rep = jnp.repeat(
+            jnp.sum(q_seq * k_seq, axis=-1, keepdims=True), v_per_kq, axis=0
+        )
+    else:
+        q_rep = None
+        qk_rep = None
+
+    def _read_chunk(h_start: int, h_end: int) -> jax.Array:
+        raw = rec_src[h_start:h_end]
+        val = pltpu.bitcast(raw, jnp.float32) if raw.dtype == jnp.uint32 else raw
+        if has_init is not None:
+            return jnp.where(has_init, val, 0.0)
+        return val
+
+    out_chunks = []
+    state_chunks = []
+    for h_start in range(0, n_v, head_chunk):
+        h_end = h_start + head_chunk
+        s_init = _read_chunk(h_start, h_end)
+        s_h = s_init
+        k_h = k_rep[h_start:h_end]
+        kt_h = k_t_rep[h_start:h_end]
+        v_h = v_seq[h_start:h_end]
+        g_h = g_v[h_start:h_end]
+        b_h = beta_v[h_start:h_end]
+        if compute_out:
+            assert q_rep is not None and qk_rep is not None
+            q_h = q_rep[h_start:h_end]
+            qk_h = qk_rep[h_start:h_end]
+
+        c_outs = []
+        for c_idx in range(chunk):
+            s_upd = s_h * g_h[:, c_idx : c_idx + 1, :]
+            if compute_out:
+                kq_step = jnp.concat(
+                    [k_h[:, c_idx : c_idx + 1], q_h[:, c_idx : c_idx + 1]], axis=1
+                )
+                kq_proj = jax.lax.dot_general(
+                    kq_step,
+                    s_upd,
+                    dimension_numbers=(((2,), (1,)), ((0,), (0,))),
+                    preferred_element_type=jnp.float32,
+                )
+                v_upd = kq_proj[:, :1, :]
+                o_dec = kq_proj[:, 1:, :]
+                v_new = b_h[:, c_idx : c_idx + 1] * (v_h[:, c_idx : c_idx + 1] - v_upd)
+                c_outs.append(o_dec + qk_h[:, c_idx : c_idx + 1] * v_new)
+            else:
+                v_upd = jax.lax.dot_general(
+                    k_h[:, c_idx : c_idx + 1],
+                    s_upd,
+                    dimension_numbers=(((2,), (1,)), ((0,), (0,))),
+                    preferred_element_type=jnp.float32,
+                )
+                v_new = b_h[:, c_idx : c_idx + 1] * (v_h[:, c_idx : c_idx + 1] - v_upd)
+            s_h = s_upd + kt_h[:, c_idx] * v_new
+
+        if rlen_scalar is not None:
+            s_h = jnp.where(rlen_scalar > 0, s_h, s_init)
+        if rec_dst is not None:
+            rec_dst[h_start:h_end] = pltpu.bitcast(s_h, jnp.uint32)
+        else:
+            state_chunks.append(s_h)
+        if compute_out:
+            out_chunks.append(jnp.concatenate(c_outs, axis=1))
+
+    out_arr = (
+        jnp.concatenate(out_chunks, axis=0).swapaxes(0, 1) if compute_out else None
+    )
+    state_arr = jnp.concatenate(state_chunks, axis=0) if rec_dst is None else None
+    return out_arr, state_arr
+
+
 def _prepare_wy_tensors(
     rlen: jax.Array,  # [T] int32
     q_large: jax.Array | None,
@@ -986,64 +1097,7 @@ def _resolve_replay(
         lhs_hist[..., k_offset:], cw_kv, cb_kv, cfg.num_spec_tokens, cfg.kernel_size
     )
 
-    if cfg.mode == "rec":
-        if prev_ssm is None:
-            assert rec_in_ref is not None and tables is not None and p_id is not None
-            prev_ssm = jnp.stack(
-                [
-                    jnp.where(
-                        tables.p_id_to_has_init[p_id, idx],
-                        pltpu.bitcast(rec_in_ref[idx, 0], jnp.float32),
-                        0.0,
-                    )
-                    for idx in range(tile)
-                ],
-                axis=0,
-            )
-        pad_q = jnp.concatenate(
-            [
-                jnp.zeros((tile, cfg.num_spec_tokens, 1, k_offset), jnp.float32),
-                rep_kv_silu,
-            ],
-            axis=-1,
-        )
-        pad_q = jnp.concatenate(
-            [pad_q, jnp.zeros((tile, 1, 1, cfg.dim_size), jnp.float32)], axis=1
-        )
-        qkv_vmem_ref[...] = pad_q
-        k_c = vmem_ldst.load_compact_heads(
-            qkv_vmem_ref, cfg.num_kq_heads, cfg.kq_head_dim, k_offset
-        )
-        v_offset = 2 * k_offset
-        v_c = vmem_ldst.load_compact_heads(
-            qkv_vmem_ref, cfg.num_v_heads, cfg.v_head_dim, v_offset
-        )
-        pad_b = jnp.concatenate(
-            [rep_b, jnp.zeros((tile, 1, 1, cfg.aligned_num_v_heads), jnp.float32)],
-            axis=1,
-        )
-        pad_a = jnp.concatenate(
-            [rep_a, jnp.zeros((tile, 1, 1, cfg.aligned_num_v_heads), jnp.float32)],
-            axis=1,
-        )
-        b_c = jnp.expand_dims(pad_b, axis=1)
-        a_c = jnp.expand_dims(pad_a, axis=1)
-        _, rec_ckpts = compute_gdn.recurrent_gdn(
-            real_sizes=rlen,
-            q_compact=k_c,  # unused by state recurrence
-            k_compact=k_c,
-            v_compact=v_c,
-            b_compact=b_c,
-            a_compact=a_c,
-            state_prev=prev_ssm,
-            a_log=a_log,
-            dt_bias=dt_bias,
-            cfg=gdn_cfg,
-        )
-        assert rec_ckpts is not None
-        return c_prev, rec_ckpts[:, -1]
-
-    # Fast WY replay: write only [k_offset:] -> read K + V heads directly (no Q!).
+    # Both WY and streamed-rec replay write [k_offset:] and load K+V (no Q).
     pad_kv = jnp.concatenate(
         [
             rep_kv_silu,
@@ -1082,8 +1136,42 @@ def _resolve_replay(
     _, k_l, v_l, g_log_r, beta_r = _prepare_wy_tensors(
         rlen, None, k_l, v_l, pad_b, pad_a, a_log, dt_bias, gdn_cfg
     )
-    assert rec_in_ref is not None and tables is not None and p_id is not None
     s_prev_list = []
+    if cfg.mode == "rec":
+        k_toks = cfg.num_spec_tokens
+        for idx in range(tile):
+            if prev_ssm is not None:
+                rec_src = prev_ssm[idx]
+                has_init_idx = None
+            else:
+                assert (
+                    rec_in_ref is not None and tables is not None and p_id is not None
+                )
+                rec_src = rec_in_ref.at[idx, 0]
+                has_init_idx = tables.p_id_to_has_init[p_id, idx]
+            rec_dst = rec_out_ref.at[idx, 0] if rec_out_ref is not None else None
+            _, sp = _rec_step_per_seq(
+                None,
+                k_l[idx, :, :k_toks],
+                v_l[idx, :, :k_toks],
+                g_log_r[idx, :, :k_toks],
+                beta_r[idx, :, :k_toks],
+                rec_src,
+                has_init_idx,
+                rec_dst,
+                gdn_cfg,
+                head_chunk=cfg.rec_head_chunk,
+                compute_out=False,
+                rlen_scalar=rlen[idx],
+            )
+            if rec_out_ref is None:
+                assert sp is not None
+                s_prev_list.append(sp)
+        if rec_out_ref is not None:
+            return c_prev, None
+        return c_prev, jnp.stack(s_prev_list, axis=0)
+
+    assert rec_in_ref is not None and tables is not None and p_id is not None
     for idx in range(tile):
         s_i = jnp.where(
             tables.p_id_to_has_init[p_id, idx],
@@ -1156,63 +1244,11 @@ def _run_deferred_window(
     *,
     tile: int,
     end_slot: int,
-    s_prev_arr: jax.Array | None = None,
     rec_in_ref=None,
     tables: BucketTables | None = None,
     p_id: jax.Array | None = None,
-    write_prev: bool = False,
 ):
     r_full = jnp.full((tile,), cfg.window_size, dtype=jnp.int32)
-    if cfg.mode == "rec":
-        if s_prev_arr is not None:
-            s_prev = s_prev_arr
-        elif rec_in_ref is not None:
-            assert tables is not None and p_id is not None
-            s_prev = jnp.stack(
-                [
-                    jnp.where(
-                        tables.p_id_to_has_init[p_id, idx],
-                        pltpu.bitcast(rec_in_ref[idx, 0], jnp.float32),
-                        0.0,
-                    )
-                    for idx in range(tile)
-                ],
-                axis=0,
-            )
-        else:
-            s_prev = pltpu.bitcast(rec_out_ref[:, 0], jnp.float32)
-
-        q_c, k_c, v_c, b_c, a_c = vmem_ldst.load_activation_as_compact(
-            qkv_vreg=conv_silu,
-            qkv_vmem_ref=qkv_ref,
-            b_vmem_ref=b_ref,
-            a_vmem_ref=a_ref,
-            cfgs=gdn_cfg,
-        )
-        out, rec_ckpts = compute_gdn.recurrent_gdn(
-            real_sizes=r_full,
-            q_compact=q_c,
-            k_compact=k_c,
-            v_compact=v_c,
-            b_compact=b_c,
-            a_compact=a_c,
-            state_prev=s_prev,
-            a_log=a_log,
-            dt_bias=dt_bias,
-            cfg=gdn_cfg,
-        )
-        assert rec_ckpts is not None
-        out_ref[...] = out.astype(out_ref.dtype)
-        if write_prev:
-            rec_out_ref[...] = pltpu.bitcast(
-                jnp.stack([s_prev, rec_ckpts[:, -1]], axis=1), jnp.uint32
-            )
-        elif end_slot == 0:
-            rec_out_ref[...] = pltpu.bitcast(rec_ckpts[:, -1:], jnp.uint32)
-        else:
-            rec_out_ref[:, end_slot] = pltpu.bitcast(rec_ckpts[:, -1], jnp.uint32)
-        return
-
     q_l, k_l, v_l, b_l, a_l = vmem_ldst.load_activation_as_large(
         qkv_vreg=conv_silu,
         qkv_vmem_ref=qkv_ref,
@@ -1224,37 +1260,57 @@ def _run_deferred_window(
         r_full, q_l, k_l, v_l, b_l, a_l, a_log, dt_bias, gdn_cfg
     )
     outs = []
-    # Stream 1 [n_v, d_k, d_v] state at a time in registers to eliminate spills.
+    # Stream 1 seq (and rec head chunks) in VREGs to eliminate VMEM state spills.
     for idx in range(tile):
-        if rec_in_ref is not None:
-            assert tables is not None and p_id is not None
-            sp_i = jnp.where(
-                tables.p_id_to_has_init[p_id, idx],
-                pltpu.bitcast(rec_in_ref[idx, 0], jnp.float32),
-                0.0,
+        if cfg.mode == "rec":
+            if rec_in_ref is not None:
+                assert tables is not None and p_id is not None
+                rec_src = rec_in_ref.at[idx, 0]
+                has_init_idx = tables.p_id_to_has_init[p_id, idx]
+            else:
+                rec_src = rec_out_ref.at[idx, 0]
+                has_init_idx = None
+            o_i, _ = _rec_step_per_seq(
+                q_l[idx],
+                k_l[idx],
+                v_l[idx],
+                g_log[idx],
+                beta[idx],
+                rec_src,
+                has_init_idx,
+                rec_out_ref.at[idx, end_slot],
+                gdn_cfg,
+                head_chunk=cfg.rec_head_chunk,
+                compute_out=True,
             )
-        elif s_prev_arr is not None:
-            sp_i = s_prev_arr[idx]
+            assert o_i is not None
+            outs.append(o_i)
         else:
-            sp_i = pltpu.bitcast(rec_out_ref[idx, 0], jnp.float32)
-        o_i, se_i = _wy_step_per_seq(
-            q_l[idx],
-            k_l[idx],
-            v_l[idx],
-            g_log[idx],
-            beta[idx],
-            sp_i,
-            gdn_cfg,
-            cfg.compute_precision,
-            cfg.wy_dot_dtype,
-            compute_out=True,
-            state_split=cfg.wy_state_split,
-        )
-        assert o_i is not None
-        if write_prev:
-            rec_out_ref[idx, 0] = pltpu.bitcast(sp_i, jnp.uint32)
-        rec_out_ref[idx, end_slot] = pltpu.bitcast(se_i, jnp.uint32)
-        outs.append(o_i.swapaxes(0, 1))
+            if rec_in_ref is not None:
+                assert tables is not None and p_id is not None
+                sp_i = jnp.where(
+                    tables.p_id_to_has_init[p_id, idx],
+                    pltpu.bitcast(rec_in_ref[idx, 0], jnp.float32),
+                    0.0,
+                )
+            else:
+                sp_i = pltpu.bitcast(rec_out_ref[idx, 0], jnp.float32)
+            o_i, se_i = _wy_step_per_seq(
+                q_l[idx],
+                k_l[idx],
+                v_l[idx],
+                g_log[idx],
+                beta[idx],
+                sp_i,
+                gdn_cfg,
+                cfg.compute_precision,
+                cfg.wy_dot_dtype,
+                compute_out=True,
+                state_split=cfg.wy_state_split,
+            )
+            assert o_i is not None
+            rec_out_ref[idx, end_slot] = pltpu.bitcast(se_i, jnp.uint32)
+            outs.append(o_i.swapaxes(0, 1))
     out_ref[...] = jnp.stack(outs, axis=0).astype(out_ref.dtype)
 
 
@@ -1338,7 +1394,7 @@ def _rej_inner_kernel(
     replay_out_ref[...] = _pack_replay(qkv_curr, b_curr, a_curr, cfg)
 
     a_log, dt_bias, conv_w, conv_b = _pad_a_log_dt_bias(weights_ref, cfg)
-    c_prev, s_prev = _resolve_replay(
+    c_prev, _ = _resolve_replay(
         prev_conv=prev_conv,
         replay_in=replay_in_ref[...],
         rlen=rlen,
@@ -1350,10 +1406,10 @@ def _rej_inner_kernel(
         gdn_cfg=gdn_cfg,
         cfg=cfg,
         rec_in_ref=rec_in_ref,
+        rec_out_ref=rec_out_ref,
         tables=tables,
         p_id=p_id,
     )
-    assert s_prev is not None
     conv_silu = _run_conv1d_window(
         jnp.concatenate([c_prev, qkv_curr], axis=1),
         conv_w,
@@ -1376,8 +1432,6 @@ def _rej_inner_kernel(
         gdn_cfg,
         tile=tile,
         end_slot=1,
-        s_prev_arr=s_prev,
-        write_prev=True,
     )
 
 
@@ -1414,7 +1468,7 @@ def _spec_inner_kernel(
 
     @pl.when(has_replay)
     def _do_replay():
-        c_p, s_p = _resolve_replay(
+        c_p, _ = _resolve_replay(
             prev_conv=prev_conv,
             replay_in=replay_in_ref[...],
             rlen=rlen,
@@ -1426,39 +1480,22 @@ def _spec_inner_kernel(
             gdn_cfg=gdn_cfg,
             cfg=cfg,
             rec_in_ref=rec_in_ref,
-            rec_out_ref=rec_out_ref if cfg.mode == "wy" else None,
+            rec_out_ref=rec_out_ref,
             tables=tables,
             p_id=p_id,
         )
         conv_out_ref[:, 0] = c_p
-        if cfg.mode == "rec":
-            assert s_p is not None
-            rec_out_ref[:, 0] = pltpu.bitcast(s_p, jnp.uint32)
 
     @pl.when(~has_replay)
     def _skip_replay():
         conv_out_ref[:, 0] = prev_conv
-        if cfg.mode == "rec":
-            prev_s = jnp.stack(
-                [
-                    jnp.where(
-                        tables.p_id_to_has_init[p_id, idx],
-                        pltpu.bitcast(rec_in_ref[idx, 0], jnp.float32),
-                        0.0,
-                    )
-                    for idx in range(tile)
-                ],
-                axis=0,
+        for idx in range(tile):
+            sp_i = jnp.where(
+                tables.p_id_to_has_init[p_id, idx],
+                pltpu.bitcast(rec_in_ref[idx, 0], jnp.float32),
+                0.0,
             )
-            rec_out_ref[:, 0] = pltpu.bitcast(prev_s, jnp.uint32)
-        else:
-            for idx in range(tile):
-                sp_i = jnp.where(
-                    tables.p_id_to_has_init[p_id, idx],
-                    pltpu.bitcast(rec_in_ref[idx, 0], jnp.float32),
-                    0.0,
-                )
-                rec_out_ref[idx, 0] = pltpu.bitcast(sp_i, jnp.uint32)
+            rec_out_ref[idx, 0] = pltpu.bitcast(sp_i, jnp.uint32)
 
     c_prev = conv_out_ref[:, 0].astype(jnp.float32)
     conv_silu = _run_conv1d_window(
@@ -1911,6 +1948,7 @@ def run_spec_deferred_replay_batched(
     dot_precision: jax.lax.Precision = jax.lax.Precision.DEFAULT,
     unified_low_batch: bool | None = None,
     wy_state_split: bool = True,
+    rec_head_chunk: int | None = None,
 ) -> tuple[jax.Array | tuple[jax.Array, jax.Array], jax.Array]:
     """Run 1-phase deferred-replay GDN speculative verification across Buckets A/B/C."""
     del compute_precision, state_indices
@@ -1964,6 +2002,15 @@ def run_spec_deferred_replay_batched(
         unified_low_batch=unified_low_batch,
     )
 
+    chosen_rec_hc = (
+        n_v
+        if rec_head_chunk is None
+        else (
+            rec_head_chunk
+            if n_v % rec_head_chunk == 0
+            else math.gcd(n_v, rec_head_chunk)
+        )
+    )
     conv_hbm_offset = rec_granules if is_shared else 0
     cfg = DeferredReplayConfig(
         mode=mode,
@@ -1996,6 +2043,7 @@ def run_spec_deferred_replay_batched(
         act_out_dtype=act_out_dtype,
         compute_precision=dot_precision,
         wy_state_split=wy_state_split,
+        rec_head_chunk=chosen_rec_hc,
     )
 
     conv_state_shape = None
