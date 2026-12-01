@@ -143,6 +143,7 @@ def _async_draft_seed_impl(
     num_draft: torch.Tensor,
     query_start_loc: torch.Tensor,
     num_reqs: torch.Tensor,
+    seed_override: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Async draft seed from the on-device rejection-sampler output, as one
     program per request-padding bucket instead of ~15 eager ones.
@@ -155,6 +156,11 @@ def _async_draft_seed_impl(
     `(last_token_indices int64, next_token_ids int32, num_rejected int32)`,
     all `[width]`; padding rows repeat the last real request's seed position
     and token and report no rejections.
+
+    `seed_override` (VLLM_TPU_FUSED_DRAFT_SEED_PARTIAL): `[width]` int32, the
+    seed token of each partial-prefill request (its known next prompt token)
+    and -1 elsewhere. It replaces the sampled token before the padding rows
+    copy the last real request, as the eager path does.
     """
     width = next_tokens.shape[0]
     num_valid = (next_tokens != INVALID_TOKEN_ID).sum(dim=1).clamp(min=1)
@@ -168,6 +174,9 @@ def _async_draft_seed_impl(
     if qsl_end.shape[0] < width:
         qsl_end = torch.cat([qsl_end, qsl_end[-1:].expand(width - qsl_end.shape[0])])
     last_token_indices = qsl_end - 1 - num_rejected.to(torch.int64)
+    if seed_override is not None:
+        seed_override = seed_override[:width].to(torch.int32)
+        next_token_ids = torch.where(seed_override >= 0, seed_override, next_token_ids)
     valid = torch.arange(width, device=next_tokens.device) < num_reqs
     last = (num_reqs - 1).view(1)
     last_token_indices = torch.where(
@@ -190,13 +199,17 @@ def _async_seed_inputs_impl(
     num_reqs: torch.Tensor,
     input_ids: torch.Tensor,
     p: int,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    num_rows: int = 0,
+    seed_override: torch.Tensor | None = None,
+):
     """`_async_draft_seed_impl`, the eagle3 input shift + seed scatter
     (`Eagle3Proposer._draft_seed_input_ids`) and the loop-bucket pad of the
     gather index as one program. Returns
-    `(draft_input_ids, gather_indices [p], num_rejected)`."""
+    `(draft_input_ids, gather_indices [p], num_rejected)`; with `num_rows`
+    (the chunk's request capacity) also step 0's `draft_rows` and the
+    loop's padded rejected counts, so neither is padded eagerly."""
     last_token_indices, next_token_ids, num_rejected = _async_draft_seed_impl(
-        next_tokens, num_draft, query_start_loc, num_reqs
+        next_tokens, num_draft, query_start_loc, num_reqs, seed_override
     )
     shifted = input_ids
     if input_ids.shape[0] > 1:
@@ -205,7 +218,14 @@ def _async_seed_inputs_impl(
         (last_token_indices,), next_token_ids.to(input_ids.dtype)
     )
     gather_indices = _maybe_pad_dim0(last_token_indices[:p], p)
-    return draft_input_ids, gather_indices, num_rejected
+    if not num_rows:
+        return draft_input_ids, gather_indices, num_rejected
+    # Eagle3Proposer._padded_draft_rows and the loop's rejected-count pad.
+    rows = gather_indices[:num_rows]
+    if rows.shape[0] < num_rows:
+        rows = torch.nn.functional.pad(rows, (0, num_rows - rows.shape[0]), value=-1)
+    rejected = _maybe_pad_dim0(num_rejected[:num_rows], num_rows)
+    return draft_input_ids, gather_indices, num_rejected, rows, rejected
 
 
 # The chunk's input_ids carry the draft forward's dynamic-dim marks; see
@@ -400,6 +420,10 @@ class Eagle3Proposer(_SharedEagle3Proposer):
         # recomputing it or paying the full upstream builder walk.
         self._draft_md_cache: dict[int, tuple[dict, torch.Tensor, int]] = {}
         self._seed_checks_done = 0
+        self._seed_extras: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+        # VLLM_TPU_CANDIDATE_VERIFY_SEED: chunk id -> (chunk, verify output,
+        # the fused async seed's outputs) computed by the verify program.
+        self._verify_seeds: dict[int, tuple] = {}
         self._carry_checks_done = 0
         self._carry_mismatches: torch.Tensor | None = None
         self._seed_mismatches: torch.Tensor | None = None
@@ -524,6 +548,20 @@ class Eagle3Proposer(_SharedEagle3Proposer):
             capacity = runner.num_reqs_most_model_len
         assert capacity is not None
         return int(capacity)
+
+    def _seed_extras_rows(self, chunk: DraftChunkInputs) -> int:
+        """`num_rows` for the fused async seed: the chunk's draft-rows length
+        when the seed program also returns step 0's draft rows and padded
+        rejected counts (draft rows on, default sequence layout), else 0.
+        `_precompile_async_seed_inputs` warms the same values."""
+        if (
+            self._draft_rows
+            and envs.VLLM_TPU_DRAFT_SEED_EXTRAS
+            and chunk.sequence_layout_plan.descriptor
+            == DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR
+        ):
+            return self._draft_rows_len(chunk)
+        return 0
 
     def _padded_draft_rows(
         self, last_token_indices: torch.Tensor, num_rows: int
@@ -1475,9 +1513,7 @@ class Eagle3Proposer(_SharedEagle3Proposer):
             torch.cat((aux0, aux1, aux2), dim=-1)
         )
 
-    @_static_shape_args
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
-    def _draft_seed_input_ids(
+    def _draft_seed_input_ids_impl(
         self,
         input_ids: torch.Tensor,
         last_token_indices: torch.Tensor,
@@ -1497,6 +1533,32 @@ class Eagle3Proposer(_SharedEagle3Proposer):
             shifted = torch.cat((input_ids[1:], input_ids[-1:]), dim=0)
         return shifted.index_put(
             (last_token_indices,), next_token_ids.to(input_ids.dtype)
+        )
+
+    @_static_shape_args
+    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    def _draft_seed_input_ids_compiled(
+        self,
+        input_ids: torch.Tensor,
+        last_token_indices: torch.Tensor,
+        next_token_ids: torch.Tensor,
+    ) -> torch.Tensor:
+        return self._draft_seed_input_ids_impl(
+            input_ids, last_token_indices, next_token_ids
+        )
+
+    def _draft_seed_input_ids(
+        self,
+        input_ids: torch.Tensor,
+        last_token_indices: torch.Tensor,
+        next_token_ids: torch.Tensor,
+    ) -> torch.Tensor:
+        if input_ids.device.type == "tpu":
+            return self._draft_seed_input_ids_compiled(
+                input_ids, last_token_indices, next_token_ids
+            )
+        return self._draft_seed_input_ids_impl(
+            input_ids, last_token_indices, next_token_ids
         )
 
     def propose(
@@ -1536,6 +1598,7 @@ class Eagle3Proposer(_SharedEagle3Proposer):
         """
         runner = self.runner
         self._draft_md_cache.clear()
+        self._seed_extras.clear()
         num_reqs = runner.input_batch.num_reqs
         if num_reqs == 0:
             return []
@@ -1610,7 +1673,13 @@ class Eagle3Proposer(_SharedEagle3Proposer):
                 None if isinstance(num_rejected, torch.Tensor) else num_rejected
             )
             capacity_rows = (
-                self._padded_draft_rows(last_token_indices, self._draft_rows_len(chunk))
+                (
+                    self._seed_extras[id(chunk)][0]
+                    if id(chunk) in self._seed_extras
+                    else self._padded_draft_rows(
+                        last_token_indices, self._draft_rows_len(chunk)
+                    )
+                )
                 if self._draft_rows
                 else None
             )
@@ -1737,7 +1806,7 @@ class Eagle3Proposer(_SharedEagle3Proposer):
             # seq_lens subtraction is full-length (constant) — no per-num_reqs
             # recompile. Sync pads on the host (free, reused across the K-1 loop
             # steps); async pads the device tensor.
-            rejected_dev_per_chunk = []
+            rejected_dev_per_chunk: list[torch.Tensor | None] = []
             for c, nr in zip(chunks, rejected_per_chunk):
                 knr = (
                     runner.num_reqs_max_model_len
@@ -1745,7 +1814,10 @@ class Eagle3Proposer(_SharedEagle3Proposer):
                     else runner.num_reqs_most_model_len
                 )
                 assert knr is not None
-                if is_async:
+                if is_async and id(c) in self._seed_extras:
+                    # Padded to knr inside the fused seed program.
+                    rejected_dev_per_chunk.append(self._seed_extras[id(c)][1])
+                elif is_async:
                     # nr is at the sampler's request-padding width, which can
                     # sit above a chunk's kernel_num_reqs; the rows past the
                     # chunk's requests are zeros either way.
@@ -1857,6 +1929,9 @@ class Eagle3Proposer(_SharedEagle3Proposer):
                         run_draft_step(ci, step)
                     pad_dp_draft_step(step)
 
+        # VLLM_TPU_CANDIDATE_VERIFY_SEED: a seed the step's propose did not
+        # take must not pin its chunk's buffers past the step.
+        self._verify_seeds.clear()
         # Assemble [total_num_reqs, K]. Each chunk's tokens are padded to p; slice
         # to the real num_reqs at the end. Sync slices on the host (the [p, K] D2H
         # is constant-shape, so no recompile); async keeps the device slice
@@ -1993,21 +2068,34 @@ class Eagle3Proposer(_SharedEagle3Proposer):
             # compiled program keeps the views from materializing as their own
             # eager programs.
             query_start_loc = chunk.attn_ctx.query_start_loc
-            if _use_fused_async_draft_seed(nt, overrides):
+            # VLLM_TPU_FUSED_DRAFT_SEED_PARTIAL: the partial-prefill seeds
+            # enter the fused program as an override vector, so a mixed step
+            # keeps it. Always passed while the flag is on (all -1 without a
+            # partial prefill): one program variant per warmed key.
+            seed_override = None
+            if (
+                envs.VLLM_TPU_FUSED_ASYNC_DRAFT_SEED
+                and envs.VLLM_TPU_FUSED_DRAFT_SEED_PARTIAL
+            ):
+                seed_override = self._seed_override(overrides, width)
+            if _use_fused_async_draft_seed(
+                nt, overrides if seed_override is None else {}
+            ):
                 # Seed, input shift/scatter and gather pad in one program.
-                draft_input_ids, gather_indices, num_rejected_out = (
-                    _async_seed_inputs_compiled(
-                        nt,
-                        num_draft,
-                        query_start_loc,
-                        self._device_constant(
-                            ("num_reqs", num_reqs),
-                            lambda: torch.tensor(num_reqs, dtype=torch.int64),
-                        ),
-                        chunk.input_ids,
-                        self._loop_bucket(num_reqs),
+                num_rows = self._seed_extras_rows(chunk)
+                verified = self._verify_seeds.get(id(chunk))
+                if verified is not None and verified[0] is chunk and verified[1] is nt:
+                    # VLLM_TPU_CANDIDATE_VERIFY_SEED: the verify program ran
+                    # this program on `nt` with the same arguments.
+                    del self._verify_seeds[id(chunk)]
+                    seed_out = verified[2]
+                else:
+                    seed_out = _async_seed_inputs_compiled(
+                        nt, *self._fused_seed_args(chunk, num_draft, seed_override)
                     )
-                )
+                draft_input_ids, gather_indices, num_rejected_out = seed_out[:3]
+                if num_rows:
+                    self._seed_extras[id(chunk)] = (seed_out[3], seed_out[4])
                 if self._seed_checks_done < 0:
                     self._check_seed_fused(
                         nt,
@@ -2017,6 +2105,7 @@ class Eagle3Proposer(_SharedEagle3Proposer):
                         draft_input_ids,
                         gather_indices,
                         num_rejected_out,
+                        self._seed_extras.get(id(chunk)),
                     )
                 draft_input_ids, gather_indices = (
                     chunk.sequence_layout_plan.localize_token_tensor_and_gather_indices(
@@ -2107,8 +2196,27 @@ class Eagle3Proposer(_SharedEagle3Proposer):
             gather_indices = last_token_indices
         else:
             # Async: the seed scatter runs at the sampler's padded request
-            # width (bucket-shaped, see above). Bootstrap: it stays real
-            # [num_reqs]. Pad just the returned gather index.
+            # width (bucket-shaped, see above). Bootstrap: pad to the loop
+            # bucket p so the scatter hits a precompiled (T, p) key.
+            if (
+                envs.VLLM_TPU_DRAFT_SEED_BOOTSTRAP_PAD
+                and next_tokens_device is None
+                and 0 < num_reqs < p <= chunk.input_ids.shape[0]
+            ):
+                # Bootstrap at the loop bucket p instead, so the scatter hits a
+                # precompiled (T, p) key (a real [num_reqs] width compiles mid-
+                # serve). The pad repeats the last real (index, token) pair, so
+                # the duplicate writes are value-identical.
+                lti_p_np = np.full(p, last_token_indices_np[-1], dtype=np.int64)
+                lti_p_np[:num_reqs] = last_token_indices_np
+                last_token_indices = torch.from_numpy(lti_p_np).to(runner.device)
+                next_token_ids = next_token_ids.index_select(
+                    0,
+                    self._device_constant(
+                        ("seed_pad", num_reqs, p),
+                        lambda: torch.arange(p).clamp(max=num_reqs - 1),
+                    ),
+                )
             draft_input_ids = self._draft_seed_input_ids(
                 # pyrefly: ignore[unbound-name]
                 chunk.input_ids,
@@ -2133,6 +2241,148 @@ class Eagle3Proposer(_SharedEagle3Proposer):
 
         return (draft_input_ids, chunk.position_ids, gather_indices, num_rejected_out)
 
+    def _fused_seed_args(
+        self,
+        chunk: DraftChunkInputs,
+        num_draft: torch.Tensor,
+        seed_override: torch.Tensor | None,
+    ) -> tuple:
+        """The fused async seed program's arguments after `next_tokens`."""
+        num_reqs = chunk.num_reqs
+        return (
+            num_draft,
+            chunk.attn_ctx.query_start_loc,
+            self._device_constant(
+                ("num_reqs", num_reqs),
+                lambda: torch.tensor(num_reqs, dtype=torch.int64),
+            ),
+            chunk.input_ids,
+            self._loop_bucket(num_reqs),
+            self._seed_extras_rows(chunk),
+            seed_override,
+        )
+
+    def verify_seed_args(
+        self,
+        chunk: DraftChunkInputs,
+        width: int,
+        discard_sampled_tokens_req_indices: list[int],
+        scheduler_output,
+    ) -> tuple | None:
+        """VLLM_TPU_CANDIDATE_VERIFY_SEED: the fused async seed program's
+        arguments after `next_tokens` (a `[width, K+1]` verify output) for
+        this chunk, the ones `_prepare_draft_inputs` would pass, or None when
+        the chunk takes another seed path. The verify program runs the seed
+        on its output and hands the result over with `stash_verify_seed`."""
+        if (
+            chunk.draft_lengths is None
+            or not envs.VLLM_TPU_FUSED_ASYNC_DRAFT_SEED
+            or not envs.VLLM_TPU_DRAFT_SEED_FUSED
+        ):
+            return None
+        runner = self.runner
+        num_reqs, start = chunk.num_reqs, chunk.start_index
+        discard_set = set(discard_sampled_tokens_req_indices)
+        req_ids = runner.input_batch.req_ids[start : start + num_reqs]
+        overrides: dict[int, int] = {}
+        for i in range(num_reqs):
+            if start + i in discard_set:
+                req_state = runner.requests[req_ids[i]]
+                seq_len = (
+                    req_state.num_computed_tokens
+                    + scheduler_output.num_scheduled_tokens[req_ids[i]]
+                )
+                overrides[i] = req_state.get_token_id(seq_len)
+        seed_override = None
+        if envs.VLLM_TPU_FUSED_DRAFT_SEED_PARTIAL:
+            seed_override = self._seed_override(overrides, width)
+        elif overrides:
+            return None
+        return self._fused_seed_args(chunk, chunk.draft_lengths, seed_override)
+
+    def stash_verify_seed(
+        self, chunk: DraftChunkInputs, next_tokens: torch.Tensor, seed_out: tuple
+    ) -> None:
+        """Hand `_prepare_draft_inputs` the seed the verify program computed
+        for `chunk` from `next_tokens` (VLLM_TPU_CANDIDATE_VERIFY_SEED).
+        Entries of earlier steps' chunks are dropped here."""
+        current = self.draft_chunks or ()
+        self._verify_seeds = {
+            key: entry
+            for key, entry in self._verify_seeds.items()
+            if any(entry[0] is c for c in current)
+        }
+        self._verify_seeds[id(chunk)] = (chunk, next_tokens, seed_out)
+
+    def async_seed_warm_args(self, num_tokens: int, width: int) -> list[tuple]:
+        """The seed arguments `verify_seed_args` can produce for a verify
+        chunk of `num_tokens` tokens at request bucket `width`, for the
+        verify warmup (the keys `_precompile_async_seed_inputs` warms)."""
+        runner = self.runner
+        pcp = self.vllm_config.parallel_config.prefill_context_parallel_size > 1
+        out = []
+        for p, q in self._async_seed_warm_keys(num_tokens, width):
+            rows = (
+                (q - 1,) if self._draft_rows and envs.VLLM_TPU_DRAFT_SEED_EXTRAS else ()
+            )
+            # A chunk with a non-default sequence layout takes no extras.
+            rows += (0,) if (pcp or not rows) else ()
+            for num_rows in rows:
+                out.append(
+                    (
+                        torch.zeros(width, dtype=torch.int32).to(runner.device),
+                        torch.zeros(q, dtype=torch.int32).to(runner.device),
+                        torch.tensor(1, dtype=torch.int64).to(runner.device),
+                        torch.zeros(num_tokens, dtype=torch.int32).to(runner.device),
+                        p,
+                        num_rows,
+                        torch.full((width,), -1, dtype=torch.int32).to(runner.device)
+                        if envs.VLLM_TPU_FUSED_DRAFT_SEED_PARTIAL
+                        else None,
+                    )
+                )
+        return out
+
+    def _async_seed_warm_keys(self, T: int, width: int) -> list[tuple[int, int]]:
+        """(loop bucket p, query-start width) pairs the fused async seed
+        reaches at token bucket `T` and request bucket `width`."""
+        import bisect
+
+        from vllm_torchtpu.runner.tpu_runner import _get_padded_token_len
+
+        runner = self.runner
+        reqs = sorted(runner.num_reqs_paddings)
+        qsl_widths = {
+            w + 1
+            for w in (runner.num_reqs_max_model_len, runner.num_reqs_most_model_len)
+            if w
+        }
+        prev = reqs[bisect.bisect_left(reqs, width) - 1] if width != reqs[0] else 0
+        ps = {
+            _get_padded_token_len(runner.num_tokens_paddings, n)
+            for n in range(prev + 1, width + 1)
+        }
+        return [
+            (p, q) for p in sorted(x for x in ps if x <= T) for q in sorted(qsl_widths)
+        ]
+
+    def _seed_override(self, overrides: dict[int, int], width: int) -> torch.Tensor:
+        """`[width]` int32 seed override of the fused async seed
+        (VLLM_TPU_FUSED_DRAFT_SEED_PARTIAL): each partial-prefill request's
+        next prompt token, the value the eager path scatters, and -1 for every
+        other row. Without a partial prefill it is a cached all -1 constant."""
+        if not overrides:
+            return self._device_constant(
+                ("seed_override_none", width),
+                lambda: torch.full((width,), -1, dtype=torch.int32),
+            )
+        ov_np = np.full(width, -1, dtype=np.int32)
+        for i, token in overrides.items():
+            # -1 is the no-override marker; a prompt token is never negative.
+            assert int(token) >= 0, (i, token)
+            ov_np[i] = int(token)
+        return torch.from_numpy(ov_np).to(self.runner.device)
+
     def _check_seed_fused(
         self,
         nt: torch.Tensor,
@@ -2142,6 +2392,7 @@ class Eagle3Proposer(_SharedEagle3Proposer):
         draft_input_ids: torch.Tensor,
         gather_indices: torch.Tensor,
         num_rejected: torch.Tensor,
+        extras: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> None:
         """VLLM_TPU_VERIFY_FUSED_CHECK for the fused draft seed: rerun the
         separate seed, scatter and pad on the same inputs and count mismatching
@@ -2166,6 +2417,13 @@ class Eagle3Proposer(_SharedEagle3Proposer):
             + (gather_indices != ref_g).sum()
             + (num_rejected != nrej).sum()
         ).to(torch.int64)
+        if extras is not None:
+            num_rows = self._draft_rows_len(chunk)
+            ref_rows = self._padded_draft_rows(ref_g, num_rows)
+            ref_rej = _maybe_pad_dim0(nrej[:num_rows], num_rows)
+            mism = mism + (
+                (extras[0] != ref_rows).sum() + (extras[1] != ref_rej).sum()
+            ).to(torch.int64)
         delta = torch.stack(
             [
                 mism * (0 if faulted else 1),
@@ -2807,48 +3065,22 @@ class Eagle3Proposer(_SharedEagle3Proposer):
 
     def _precompile_async_seed_inputs(self) -> None:
         """`_async_seed_inputs_compiled` at every reachable (token bucket T,
-        sampler request bucket width, loop bucket p, query-start width)."""
-        import bisect
-
-        from vllm_torchtpu.runner.tpu_runner import _get_padded_token_len
-
+        sampler request bucket width, loop bucket p, query-start width), the
+        keys of `async_seed_warm_args`."""
         runner = self.runner
         if runner.device.type != "tpu":
             return
         k = self.speculative_config.num_speculative_tokens
-        reqs = sorted(runner.num_reqs_paddings)
-        qsl_widths = {
-            w + 1
-            for w in (runner.num_reqs_max_model_len, runner.num_reqs_most_model_len)
-            if w
-        }
         with runner._precompile_timed("drafter fused async seed"):
             for T in runner.num_tokens_paddings:
-                for width in reqs:
+                for width in sorted(runner.num_reqs_paddings):
                     # Mixed chunks carry prefill tokens too, so T is not
                     # bounded by the verify width: warm every token bucket.
-                    prev = (
-                        reqs[bisect.bisect_left(reqs, width) - 1]
-                        if width != reqs[0]
-                        else 0
+                    nt = torch.zeros((width, k + 1), dtype=torch.int32).to(
+                        runner.device
                     )
-                    ps = {
-                        _get_padded_token_len(runner.num_tokens_paddings, n)
-                        for n in range(prev + 1, width + 1)
-                    }
-                    for p in sorted(x for x in ps if x <= T):
-                        for q in sorted(qsl_widths):
-                            nt = torch.zeros((width, k + 1), dtype=torch.int32).to(
-                                runner.device
-                            )
-                            nd = torch.zeros(width, dtype=torch.int32).to(runner.device)
-                            qsl = torch.zeros(q, dtype=torch.int32).to(runner.device)
-                            n_dev = torch.tensor(1, dtype=torch.int64).to(runner.device)
-                            ids = torch.zeros(T, dtype=torch.int32).to(runner.device)
-                            out = _async_seed_inputs_compiled(
-                                nt, nd, qsl, n_dev, ids, p
-                            )
-                            synchronize_tensors(out)
+                    for args in self.async_seed_warm_args(T, width):
+                        synchronize_tensors(_async_seed_inputs_compiled(nt, *args))
 
     def _precompile_draft_rows_carry_and_token(self) -> None:
         """`_draft_rows_carry_and_token` at every (token bucket T, loop bucket

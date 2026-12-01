@@ -134,3 +134,30 @@ def test_copy_is_a_drop_in_for_the_shared_proposer():
     )
     built = hooks._make_draft_proposer(proposer.runner, proposer.vllm_config)
     assert type(built) is type(proposer)
+
+
+@pytest.mark.parametrize("rows", [[], [0], [1], [2], [0, 2]])
+def test_seed_override_matches_eager_overrides(rows):
+    """VLLM_TPU_FUSED_DRAFT_SEED_PARTIAL: the fused seed with the override
+    vector equals the eager seed with the partial-prefill overrides applied
+    (padding rows copy the last real request's override too)."""
+    from vllm_torchtpu.models.qwen4_exp.experimental.spec_decode.eagle3 import (
+        _async_draft_seed_eager,
+    )
+
+    g = torch.Generator().manual_seed(0)
+    width, num_reqs, k = 4, 3, 3
+    nt = torch.randint(0, 100, (width, k + 1), generator=g, dtype=torch.int32)
+    nt[1, 2:] = -1
+    num_draft = torch.full((width,), k, dtype=torch.int32)
+    qsl = torch.tensor([0, 4, 8, 12, 16], dtype=torch.int32)
+    overrides = {r: 500 + r for r in rows}
+    override = torch.full((width,), -1, dtype=torch.int32)
+    for r, tok in overrides.items():
+        override[r] = tok
+    got = _async_draft_seed_impl(
+        nt, num_draft, qsl, torch.tensor(num_reqs, dtype=torch.int64), override
+    )
+    want = _async_draft_seed_eager(nt, num_draft, qsl, num_reqs, overrides)
+    for a, b in zip(got, want):
+        assert torch.equal(a, b)
