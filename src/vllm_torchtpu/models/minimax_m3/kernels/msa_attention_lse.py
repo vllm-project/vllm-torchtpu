@@ -1361,7 +1361,12 @@ def _kernel(
         def k16_epilogue(single, l_cur, pv, part, rows_at):
             """A max-free tile's end of `attend` with `single` a run-time
             bool (`k16_levers` "one": one width body for single and carried
-            groups); the same values as the static branches."""
+            groups); the same values as the static branches. A static
+            ``single=True`` (`_pair_loop`, whose `sink` collects the output
+            outside any branch) finishes in line."""
+            if single is True:
+                finish(0.0, l_cur, pv, part, row_split)
+                return
             pl.when(single)(functools.partial(finish, 0.0, l_cur, pv, part, row_split))
 
             @pl.when(jnp.logical_not(single))
@@ -1826,6 +1831,11 @@ def _kernel(
         work_meta_ref, work_count_ref, page_table_ref, kv_hbm_ref, buf_ref, sem_ref,
         scale_hbm_ref, scale_buf_ref, scale_sem_ref, pages_per_step, step_widths,
         group_head, o_ref,
+        rows=(
+            None
+            if table_rows is None
+            else (copy_rows, wait_rows, row_page, table_rows[2], row_slots)
+        ),
     )
 
 
@@ -1833,7 +1843,7 @@ def _pair_loop(
     group, b, block_start_ref, num_groups, tiles_per_step, work_page_ref,
     work_meta_ref, work_count_ref, page_table_ref, kv_hbm_ref, buf_ref, sem_ref,
     scale_hbm_ref, scale_buf_ref, scale_sem_ref, pages_per_step, step_widths,
-    group_head, o_ref,
+    group_head, o_ref, rows=None,
 ):
     """`_kernel`'s group loop with `pair` (decode, streamed pages): a grid
     step whose tiles hold one group each runs them two at a time, both
@@ -1845,7 +1855,15 @@ def _pair_loop(
     each merging into a shared one. Other steps run their groups one by one.
     Pages stream through a ring of 4 group slots, group ``g`` in slot
     ``g % 4``: before the groups ``[w, w + n)`` run, groups ``w + 2 ..
-    w + n + 1`` start (2 groups in flight ahead of the running ones)."""
+    w + n + 1`` start (2 groups in flight ahead of the running ones).
+
+    With `rows` ``(copy_rows, wait_rows, row_page, window_ref, row_slots)``
+    (`_kernel`'s table-row ring; the table is not in SMEM), group ``g``'s
+    table rows go to ring slot ``g % row_slots``: groups 0 and 1's at the
+    call's start, group ``g + 2``'s when group ``g``'s page copies start
+    (after they read their own rows), so every group's rows are in flight
+    for a group's start before they are waited on. The page copies are the
+    same: the same pages into the same slots."""
     ring = sem_ref.shape[0]
     row_width = buf_ref.shape[-1]
     fp4 = scale_hbm_ref is not None
@@ -1867,13 +1885,26 @@ def _pair_loop(
             )
         return out
 
+    if rows is not None:
+        copy_rows, wait_rows, row_page, window_ref, row_slots = rows
+        assert row_slots >= 4, row_slots  # slot g + 2 is free once g starts
+
     def start(group_id):
         slot = group_id % ring
         base = msa_attention._slot(work_meta_ref[group_id], pages_per_step, 0)
         kv_head = group_head(group_id)
+        if rows is not None:
+            row_slot = group_id % row_slots
+            fits = window_ref[2 * row_slot] != 0
+            row_start = window_ref[2 * row_slot + 1]
+            wait_rows(group_id, row_slot, fits)
 
         def one(g, queue=0):
-            page = page_table_lib.load(page_table_ref, work_page_ref[base + g])
+            key = work_page_ref[base + g]
+            if rows is None:
+                page = page_table_lib.load(page_table_ref, key)
+            else:
+                page = row_page(row_slot, g, key, fits, row_start)
             for copy in copies(slot, slot, page, kv_head, g=g):
                 copy.start(priority=queue)
 
@@ -1891,6 +1922,11 @@ def _pair_loop(
             return carry
 
         jax.lax.fori_loop(count - count % _START_UNROLL, count, start1, 0)
+        if rows is not None:
+            # Slot (g + 2) % row_slots last held group g - 2's rows (started).
+            pl.when(group_id + 2 < num_groups)(
+                functools.partial(copy_rows, group_id + 2)
+            )
 
     def start_if(group_id):
         pl.when(group_id < num_groups)(functools.partial(start, group_id))
@@ -1908,6 +1944,9 @@ def _pair_loop(
 
     @pl.when(lo == 0)
     def _first():
+        if rows is not None:
+            for d in range(2):
+                pl.when(d < num_groups)(functools.partial(copy_rows, d))
         start_if(0)
         start_if(1)
 
@@ -2024,6 +2063,7 @@ def _attention_call(
     tiles_per_head=0,
     precision=frozenset(),
     pair=False,
+    pair_rows=False,
 ):
     """One kernel call over the tiles ``tile_offset + [0, tiles)`` of the
     head-major ``q [G * Hg, T, D]``, ``selected [G, T, K]``, ``local_page``
@@ -2114,13 +2154,15 @@ def _attention_call(
     pair = bool(pair) and not cache_size and not transposed and row_split == 1
     if pair:
         ring = 4
-    # Streamed pages (no page cache, no `pair`): the table stays out of SMEM,
-    # its rows copied a group ahead (two ahead measured the same).
-    # A table copies in whole rows: a plain one is padded to them, a packed
-    # one (its halves split at its length) must hold them.
+    # Streamed pages (no page cache; `pair` only with `pair_rows`): the table
+    # stays out of SMEM, its rows copied a group ahead (two ahead measured the
+    # same). A table copies in whole rows: a plain one is padded to them, a
+    # packed one (its halves split at its length) must hold them.
     rows_short = page_table.shape[0] % _TABLE_ROW
     packed_short = rows_short and page_table_lib.is_packed(page_table)
-    table_rows = not cache_size and not pair and not packed_short
+    table_rows = (
+        not cache_size and (not pair or bool(pair_rows)) and not packed_short
+    )
     row_slots = ring
     if table_rows and rows_short:
         page_table = jnp.pad(page_table, (0, _TABLE_ROW - rows_short))
@@ -2547,7 +2589,11 @@ def decode_opt() -> dict:
     lists): ``widths=<w/w/...>`` the step widths below
     the full group; ``pps=<n>`` pages per group; ``pair``: every decode call
     (`_chunked_call`, any batch) runs its one-group tiles two at a time
-    (`_pair_loop`). Empty = off (the defaults)."""
+    (`_pair_loop`); ``rows`` (with ``pair``): the paired calls keep the
+    page table out of SMEM and copy each group's table rows into an SMEM
+    ring, as streamed unpaired calls do (`_pair_loop`), instead of
+    scalar-prefetching the whole table (~8.5 us a call at 512 KiB). Empty =
+    off (the defaults)."""
     spec = os.environ.get(DECODE_OPT_ENV, "").strip()
     opt = {}
     for item in filter(None, (x.strip() for x in spec.replace("+", ",").split(","))):
@@ -2558,6 +2604,8 @@ def decode_opt() -> dict:
             opt["pages_per_step"] = int(val)
         elif key == "pair" and not val:
             opt["pair"] = True
+        elif key == "rows" and not val:
+            opt["rows"] = True
         else:
             raise ValueError(f"{DECODE_OPT_ENV}: unknown item {item!r} in {spec!r}")
     if opt:
@@ -2565,10 +2613,19 @@ def decode_opt() -> dict:
     return opt
 
 
+def _decode_items() -> set:
+    spec = os.environ.get(DECODE_OPT_ENV, "")
+    return {x.strip() for x in spec.replace("+", ",").split(",")}
+
+
 def decode_pair() -> bool:
     """`TPU_MINIMAX_M3_MSA_DECODE_OPT` holds ``pair``."""
-    spec = os.environ.get(DECODE_OPT_ENV, "")
-    return "pair" in (x.strip() for x in spec.replace("+", ",").split(","))
+    return "pair" in _decode_items()
+
+
+def decode_pair_rows() -> bool:
+    """`TPU_MINIMAX_M3_MSA_DECODE_OPT` holds ``pair`` and ``rows``."""
+    return {"pair", "rows"} <= _decode_items()
 
 
 # 4-bit prefill calls with a page cache pick their tiles per call from the
@@ -2784,8 +2841,13 @@ def _chunked_call(
     tiles_per_step = _tiles_per_step(num_tiles, block_q, align)
     decode = num_chunks == 1 and num_tokens <= _DECODE_MAX_TOKENS and not cache_size
     if decode and decode_pair():
-        _proof(DECODE_OPT_ENV, "MSA decode tiles run two at a time (pair)")
-        call = functools.partial(call, pair=True)
+        rows = decode_pair_rows()
+        _proof(
+            DECODE_OPT_ENV,
+            "MSA decode tiles run two at a time (pair"
+            + (", table rows streamed)" if rows else ")"),
+        )
+        call = functools.partial(call, pair=True, pair_rows=rows)
     if decode and num_heads > 1 and _env_flag(ONE_CALL_ENV):
         _proof(ONE_CALL_ENV, f"{num_heads} KV heads in one MSA decode call")
         return _one_call_heads(
