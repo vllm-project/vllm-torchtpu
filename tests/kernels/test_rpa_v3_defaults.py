@@ -54,6 +54,55 @@ def test_shared_prefix_decode_env_default_and_block_sizes():
 
 
 @pytest.mark.parametrize(
+    ("kv_dtype", "page_size", "expected_bkv_sz"),
+    [
+        (jnp.float8_e4m3fn, 1600, 12800),
+        (jnp.float8_e4m3fn, 1664, 13312),
+        (jnp.float8_e4m3fn, 1792, 14336),
+        (jnp.bfloat16, 800, 8000),
+        (jnp.bfloat16, 1024, 8192),
+    ],
+)
+def test_small_static_verify_reuses_decode_tiling(kv_dtype, page_size, expected_bkv_sz):
+    with mock.patch.object(rpa_v3, "get_tpu_version", return_value=7):
+        pps = (262144 + page_size - 1) // page_size
+        sv = rpa_v3.get_default_block_sizes(
+            jnp.bfloat16,
+            kv_dtype,
+            12,
+            2,
+            256,
+            page_size,
+            256,
+            64,
+            pps,
+            case=rpa_v3.RpaCase.PREFILL,
+            static_q_len=4,
+        )
+        assert sv == {
+            "bq_sz": 4,
+            "bkv_sz": expected_bkv_sz,
+            "bq_csz": 4,
+            "bkv_csz": page_size,
+        }
+        # Large chunked prefill (>8) keeps prefill tiling unchanged.
+        big = rpa_v3.get_default_block_sizes(
+            jnp.bfloat16,
+            kv_dtype,
+            12,
+            2,
+            256,
+            page_size,
+            4096,
+            64,
+            pps,
+            case=rpa_v3.RpaCase.PREFILL,
+            static_q_len=64,
+        )
+        assert big["bq_sz"] >= 256
+
+
+@pytest.mark.parametrize(
     ("kv_dtype", "page_size", "expected_decode", "expected_mixed"),
     [
         (jnp.bfloat16, 800, (1, 8000, 1, 800), (512, 1600, 128, 800)),

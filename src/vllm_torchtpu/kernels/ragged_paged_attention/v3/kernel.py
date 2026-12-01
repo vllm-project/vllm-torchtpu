@@ -2215,6 +2215,7 @@ def get_default_block_sizes(
     *,
     case: RpaCase = RpaCase.MIXED,
     share_decode_prefix: bool = False,
+    static_q_len: int | None = None,
 ):
     """Get (bq, bkv_sz, bq_csz, bkv_csz) by some heuristic formulas.
 
@@ -2247,9 +2248,18 @@ def get_default_block_sizes(
                 bq_csz = min(512 // num_q_heads_per_kv_head, max_q)
                 bkv_csz = min(512, align_to(max_kv // 2, page_size))
         case 7:
-            if case == RpaCase.DECODE:
-                bq_sz = 1
-                bq_csz = 1
+            is_small_static_verify = (
+                case == RpaCase.PREFILL
+                and static_q_len is not None
+                and static_q_len <= 8
+            )
+            if case == RpaCase.DECODE or is_small_static_verify:
+                bq_sz = (
+                    1
+                    if (case == RpaCase.DECODE or static_q_len is None)
+                    else min(static_q_len, max(1, max_q))
+                )
+                bq_csz = bq_sz
                 decode_vmem_target_bytes = (
                     13 * 1024 * 1024
                     if (share_decode_prefix and kv_packing <= 2)
@@ -2739,7 +2749,7 @@ def ragged_paged_attention(
             q_out = q_out[:, :, :orig_q_packing_dim]
         return q_out, kv_cache
 
-    def _prepare_block_sizes(block_sizes, case):
+    def _prepare_block_sizes(block_sizes, case, static_q_len=None):
         if block_sizes is None:
             return get_default_block_sizes(
                 q.dtype,
@@ -2753,6 +2763,7 @@ def ragged_paged_attention(
                 pages_per_seq,
                 case=case,
                 share_decode_prefix=share_decode_prefix,
+                static_q_len=static_q_len,
             )
         return {
             "bq_sz": block_sizes[0],
@@ -2774,7 +2785,9 @@ def ragged_paged_attention(
         q, kv_cache = run_rpa_kernel(
             q,
             kv_cache,
-            **_prepare_block_sizes(p_block_sizes, RpaCase.PREFILL),
+            **_prepare_block_sizes(
+                p_block_sizes, RpaCase.PREFILL, static_q_len=chunk_prefill_size
+            ),
             static_q_len=chunk_prefill_size,
             case=RpaCase.PREFILL,
         )
