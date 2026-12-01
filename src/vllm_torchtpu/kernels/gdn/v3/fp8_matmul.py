@@ -20,9 +20,10 @@ from collections.abc import Mapping, Sequence
 import jax
 import jax.numpy as jnp
 
-# Dot orders for 1- or 2-part (high, low) operands. Skips the negligible
-# low @ low term and orders pairs so lhs[0] stays resident across the first two
-# dots and rhs[0] stays resident across the last two.
+# Dot orders for 1- or 2-part (high, low) operands (following Qwix's 3-pass
+# residual decomposition, dropping the negligible low @ low term). Orders pairs
+# so lhs[0] stays resident across the first two dots and rhs[0] stays resident
+# across the last two.
 _PAIR_DOT_ORDERS: Mapping[tuple[int, int], tuple[tuple[int, int], ...]] = (
     types.MappingProxyType(
         {
@@ -132,10 +133,12 @@ def split_high_low(
     """Splits an array into one BF16 array or an FP8 `[high, low]` residual pair.
 
     Splitting each 16-bit value into `high + low` lets two 8-bit matrix-unit
-    operands recover near-bfloat16 precision.
+    operands recover near-bfloat16 precision. Callers must ensure inputs already
+    fit the target FP8 finite range (for example via `compute_column_pow2_scales`;
+    values with `|x| > 448` cast to NaN in `float8_e4m3fn`).
 
     Args:
-      x: Input float32 or bfloat16 array.
+      x: Input float32 or bfloat16 array within the target FP8 finite range.
       fp8_dtype: Target 8-bit FP8 dtype, or `None` for single-part BF16 mode.
       truncate_e4m3: When `True` and `fp8_dtype` is `float8_e4m3fn`, truncates the
         low 4 bfloat16 mantissa bits for `high` instead of rounding and upcasting
@@ -149,7 +152,8 @@ def split_high_low(
         return [x_bf16]
     if truncate_e4m3 and fp8_dtype == jnp.float8_e4m3fn:
         u16 = jax.lax.bitcast_convert_type(x_bf16, jnp.uint16)
-        # 0xFFF0 keeps sign, exponent, and the top 3 mantissa bits (matching e4m3),
+        # 0xFFF0 keeps sign, exponent, and the top 3 mantissa bits (matching
+        # normal e4m3 values >= 2**-6; below 2**-6 the FP8 cast rounds hi_bf16),
         # avoiding a round-and-upcast step before subtracting to form the low part.
         hi_bf16 = jax.lax.bitcast_convert_type(
             jnp.bitwise_and(u16, jnp.uint16(0xFFF0)), jnp.bfloat16
