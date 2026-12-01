@@ -41,8 +41,11 @@ TPU_MINIMAX_M3_MSA_PREFILL_K27 ("+"-separated, default off; "1" =
 `_DEFAULT`): w<W> window tokens, i<I> item tokens (2 or 4), u<U> items
 per unrolled loop body, b<B> accumulator buffers (1 or 2: alternate items
 of a body update separate scratch, so their loads and stores need no
-ordering), n2: QK dots of two items at once (256-wide weights), z1: probe
-(no items)."""
+ordering), n2: QK dots of two items at once (256-wide weights), p1: two-stage
+software pipeline (a loop body runs the p @ v half of the previous U items
+beside the QK / softmax half of the next U, through a VMEM stage), z1:
+probe (no items), g1: a page's 4-token items run two at a time as one
+8-token item (128 rows: half the weight pushes per row; padding as I4)."""
 
 import functools
 import math
@@ -64,7 +67,7 @@ _INT_MAX = 2**31 - 1
 
 
 def levers(spec: str | None = None) -> dict | None:
-    """``{"w": W, "i": I, "u": U, "b": B, "n": N, "z": probe}`` of TPU_MINIMAX_M3_MSA_PREFILL_K27 (or
+    """``{"w": W, "i": I, "u": U, "b": B, "n": N, "z": probe, "p": P}`` of TPU_MINIMAX_M3_MSA_PREFILL_K27 (or
     `spec`), None when off; read when a program is traced."""
     if spec is None:
         spec = os.environ.get(ENV, "0")
@@ -73,13 +76,13 @@ def levers(spec: str | None = None) -> dict | None:
         return None
     if spec == "1":
         spec = _DEFAULT
-    out = {"w": 128, "i": 4, "u": 4, "b": 2, "n": 1, "z": 0}
+    out = {"w": 128, "i": 4, "u": 4, "b": 2, "n": 1, "z": 0, "p": 0, "g": 0, "c": 1}
     for x in spec.split("+"):
-        m = re.fullmatch(r"([wiubnz])(\d+)", x.strip())
+        m = re.fullmatch(r"([wiubnzpgc])(\d+)", x.strip())
         if not m:
             raise ValueError(f"{ENV}={spec!r}: unknown lever {x!r}")
         out[m.group(1)] = int(m.group(2))
-    if out["w"] % 8 or out["w"] > 512 or out["i"] < 1 or out["u"] < 1 or out["b"] not in (1, 2) or out["n"] not in (1, 2):
+    if out["w"] % 8 or out["w"] > 512 or out["i"] < 1 or out["u"] < 1 or out["b"] not in (1, 2) or out["n"] not in (1, 2, 3, 4):
         raise ValueError(f"{ENV}={spec!r}: bad values {out}")
     return out
 
@@ -99,13 +102,14 @@ def supported(num_tokens_step: int, topk: int, q_per_head: int, cache_size: int,
         and (key_bound + 1) < (1 << (30 - pos_bits))
         and win_bits + 1 + slot_bits + _TOK_BITS <= 30
         and 4 + _TOK_BITS + slot_bits <= 31
+        and win_bits + 2 + pos_bits <= 31
     )
 
 
 _TOK_BITS = 9
 
 
-def _plan(sel, local_page, *, W, I, cache_size, key_bound):
+def _plan(sel, local_page, *, W, I, cache_size, key_bound, G=0):
     """One call's plan. ``sel [T, K]`` page keys (-1 pad), ``local_page [T]``.
 
     Returns ``(item_a [T * K], item_b [T * K], starts [2 * T / W + 1],
@@ -177,13 +181,26 @@ def _plan(sel, local_page, *, W, I, cache_size, key_bound):
     # them with an and (and a shift), with no multiply.
     rec_a = (toks[0] << 4) | (toks[1] << (4 + tb)) | (toks[2] << (4 + 2 * tb))
     rec_b = (toks[3] << 4) | ((run & ((1 << slot_bits) - 1)) << (4 + tb))
-    items = jax.lax.sort(jnp.where(is_item, idx, _INT_MAX), is_stable=False)
-    at = jnp.minimum(items, n - 1)
+    cls = e >> (slot_bits + tb)  # 2 * window + local
+    ncls = 2 * nw
+    if G:
+        # g1: item pairs (ranks 8j, 8j + 4 of a run) first in each class,
+        # then the runs' unpaired last items: class 2 * (2 * window + local)
+        # + single.
+        rank = idx - run_start
+        has_next = (ep[4 : 4 + n] >> tb) == run
+        single = (rank % 8 == 0) & jnp.logical_not(has_next)
+        cls = 2 * cls + single.astype(jnp.int32)
+        ncls = 4 * nw
+    pos_bits_i = max(1, (n - 1).bit_length())
+    items = jax.lax.sort(
+        jnp.where(is_item, (cls << pos_bits_i) | idx, _INT_MAX), is_stable=False
+    )
+    at = jnp.minimum(items & ((1 << pos_bits_i) - 1), n - 1)
     item_a = jnp.take(rec_a, at)
     item_b = jnp.take(rec_b, at)
-    cls = e >> (slot_bits + tb)  # 2 * window + local
     counts = jnp.sum(
-        (is_item[None, :] & (cls[None, :] == jnp.arange(2 * nw, dtype=jnp.int32)[:, None]))
+        (is_item[None, :] & (cls[None, :] == jnp.arange(ncls, dtype=jnp.int32)[:, None]))
         .astype(jnp.int32),
         axis=1,
     )
@@ -209,11 +226,12 @@ def _fp4_kv(kv_ref):
 def _kernel(
     item_a_ref, item_b_ref, starts_ref, pages_ref, misc_ref, limit_ref,
     q_ref, kv_hbm_ref, scale_hbm_ref, *refs,
-    W, I, U, B, N, Z, Hg, sm_scale, k_row, v_row, aliased,
+    W, I, U, B, N, Z, P, G, Hg, sm_scale, k_row, v_row, aliased,
 ):
     if aliased:
         refs = refs[2:]
     o_ref, lse_ref, *bufs, kv_buf, scale_buf, sem = refs
+    stage_ref = bufs.pop() if P else None
     accs, ls = bufs[:B], bufs[B:]
     w = pl.program_id(0)
     num_cached = misc_ref[0]
@@ -283,26 +301,53 @@ def _kernel(
             mask = jnp.concatenate(parts, axis=0)
         return offs, kk, v, sk, sv, q, mask
 
-    def finish_item(toks, sc, v, sk, sv, mask, buf):
-        """Softmax numerators of scores `sc`, p @ v, and the loads-first
-        update of accumulator buffer `buf` (buffers are separate scratch
-        refs, so the next item's loads need not wait for these stores)."""
+    def load_offsets(k, masked):
+        """Item k's row offsets, q rows and mask (no page operands)."""
+        a = item_a_ref[k]
+        bw = item_b_ref[k]
+        rmask = tmask << 4
+        offs = [a & rmask, (a >> _TOK_BITS) & rmask]
+        if I > 2:
+            offs += [(a >> (2 * _TOK_BITS)) & rmask, bw & rmask]
+        q = jnp.concatenate(
+            [q_ref[pl.ds(pl.multiple_of(r, Hg), Hg), :] for r in offs], axis=0
+        ).astype(jnp.float8_e4m3fn)
+        mask = None
+        if masked:
+            parts = []
+            for r in offs:
+                t = r >> 4
+                lim = jnp.where(t < W, limit_ref[w * W + jnp.minimum(t, W - 1)], 0)
+                parts.append(lanes < lim)
+            mask = jnp.concatenate(parts, axis=0)
+        return offs, q, mask
+
+    def softmax(sc, sk, sv, mask):
         sc = sc * sk
         if mask is not None:
             sc = jnp.where(mask, sc, -jnp.inf)
         p = jnp.exp2(sc)
-        pv = jax.lax.dot_general(
-            (p * sv).astype(jnp.bfloat16), v, (((1,), (0,)), ((), ())),
-            preferred_element_type=jnp.float32,
-        )
-        # The item's tokens are distinct (repeated padding rows hit the
-        # trash row, whose value is unused): all loads, then all stores.
+        return p, (p * sv).astype(jnp.bfloat16)
+
+    def update(toks, pv, p, buf):
+        """Loads-first update of accumulator buffer `buf` (buffers are
+        separate scratch refs, so the next item's loads need not wait for
+        these stores). The item's tokens are distinct (repeated padding rows
+        hit the trash row, whose value is unused)."""
         acc_ref, l_ref = accs[buf], ls[buf]
         ats = [pl.ds(pl.multiple_of(r, Hg), Hg) for r in toks]
         old = [(acc_ref[at], l_ref[at]) for at in ats]
         for j, at in enumerate(ats):
             acc_ref[at] = old[j][0] + pv[j * Hg : (j + 1) * Hg]
             l_ref[at] = old[j][1] + p[j * Hg : (j + 1) * Hg]
+
+    def finish_item(toks, sc, v, sk, sv, mask, buf):
+        """Softmax numerators of scores `sc`, p @ v, and the update."""
+        p, x = softmax(sc, sk, sv, mask)
+        pv = jax.lax.dot_general(
+            x, v, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32
+        )
+        update(toks, pv, p, buf)
 
     def item(k, masked, buf=0):
         toks, kk, v, sk, sv, q, mask = load(k, masked)
@@ -312,21 +357,123 @@ def _kernel(
         finish_item(toks, sc, v, sk, sv, mask, buf)
 
     def item_pair(k, masked, buf0, buf1):
-        """Items k, k + 1 with one QK dot over both pages' keys (256 wide:
-        the two 128-key weight tiles go to both MXUs); each item keeps its
-        diagonal block."""
+        """Items k, k + 1. n2 / n3: one QK dot over both pages' keys (256
+        wide: the two 128-key weight tiles go to both MXUs), each item keeps
+        its diagonal block; n3 / n4: one block-diagonal p @ v dot ([p_a | 0;
+        0 | p_b] . [v_a; v_b], a 256-deep contraction: the 128-deep one pads
+        its weight pushes to the MXU depth)."""
         a = load(k, masked)
         b = load(k + 1, masked)
         rows = a[5].shape[0]
-        sc = jax.lax.dot_general(
-            jnp.concatenate([a[5], b[5]], axis=0),
-            jnp.concatenate([a[1], b[1]], axis=0),
-            (((1,), (1,)), ((), ())),
+        S = a[1].shape[0]
+        if N in (2, 3):
+            sc = jax.lax.dot_general(
+                jnp.concatenate([a[5], b[5]], axis=0),
+                jnp.concatenate([a[1], b[1]], axis=0),
+                (((1,), (1,)), ((), ())),
+                preferred_element_type=jnp.float32,
+            )
+            sa, sb = sc[:rows, :S], sc[rows:, S:]
+        else:
+            dims = (((1,), (1,)), ((), ()))
+            sa = jax.lax.dot_general(a[5], a[1], dims, preferred_element_type=jnp.float32)
+            sb = jax.lax.dot_general(b[5], b[1], dims, preferred_element_type=jnp.float32)
+        if N == 2:
+            finish_item(a[0], sa, a[2], a[3], a[4], a[6], buf0)
+            finish_item(b[0], sb, b[2], b[3], b[4], b[6], buf1)
+            return
+        pa, xa = softmax(sa, a[3], a[4], a[6])
+        pb, xb = softmax(sb, b[3], b[4], b[6])
+        z = jnp.zeros_like(xa)
+        pv = jax.lax.dot_general(
+            jnp.concatenate(
+                [jnp.concatenate([xa, z], axis=1), jnp.concatenate([z, xb], axis=1)], axis=0
+            ),
+            jnp.concatenate([a[2], b[2]], axis=0),
+            (((1,), (0,)), ((), ())),
             preferred_element_type=jnp.float32,
         )
-        S = a[1].shape[0]
-        finish_item(a[0], sc[:rows, :S], a[2], a[3], a[4], a[6], buf0)
-        finish_item(b[0], sc[rows:, S:], b[2], b[3], b[4], b[6], buf1)
+        update(a[0], pv[:rows], pa, buf0)
+        update(b[0], pv[rows:], pb, buf1)
+
+    def stage_a(k, masked, par, u, buf):
+        """Pipeline half 1 of item k: scores, p, the row sums (into l) and
+        p * v_scale (bf16) into stage slot (par, u)."""
+        offs, kk, _, sk, sv, q, mask = load(k, masked)
+        sc = jax.lax.dot_general(
+            q, kk, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32
+        )
+        sc = sc * sk
+        if mask is not None:
+            sc = jnp.where(mask, sc, -jnp.inf)
+        p = jnp.exp2(sc)
+        stage_ref[par, u] = (p * sv).astype(jnp.bfloat16)
+        l_ref = ls[buf]
+        ats = [pl.ds(pl.multiple_of(r, Hg), Hg) for r in offs]
+        old = [l_ref[at] for at in ats]
+        for j, at in enumerate(ats):
+            l_ref[at] = old[j] + p[j * Hg : (j + 1) * Hg]
+
+    def stage_b(k, par, u, buf):
+        """Pipeline half 2 of item k: p @ v from stage slot (par, u) into acc."""
+        a = item_a_ref[k]
+        bw = item_b_ref[k]
+        rmask = tmask << 4
+        offs = [a & rmask, (a >> _TOK_BITS) & rmask]
+        if I > 2:
+            offs += [(a >> (2 * _TOK_BITS)) & rmask, bw & rmask]
+        slot = bw >> (4 + _TOK_BITS)
+        _, v = _fp4_kv(kv_buf.at[slot])
+        pv = jax.lax.dot_general(
+            stage_ref[par, u], v, (((1,), (0,)), ((), ())),
+            preferred_element_type=jnp.float32,
+        )
+        acc_ref = accs[buf]
+        ats = [pl.ds(pl.multiple_of(r, Hg), Hg) for r in offs]
+        old = [acc_ref[at] for at in ats]
+        for j, at in enumerate(ats):
+            acc_ref[at] = old[j] + pv[j * Hg : (j + 1) * Hg]
+
+    def run_class_pipelined(c, masked):
+        lo = starts_ref[c]
+        hi = starts_ref[c + 1]
+        groups = (hi - lo) // U
+
+        def a_group(g):
+            for u in range(U):
+                stage_a(lo + g * U + u, masked, g % 2, u, u % B)
+
+        def b_group(g):
+            for u in range(U):
+                stage_b(lo + g * U + u, g % 2, u, u % B)
+
+        pl.when(groups > 0)(lambda: a_group(0))
+
+        def body(g, carry):
+            b_group(g - 1)
+            a_group(g)
+            return carry
+
+        jax.lax.fori_loop(1, groups, body, 0)
+        pl.when(groups > 0)(lambda: b_group(groups - 1))
+
+        def one(k, carry):
+            item(k, masked)
+            return carry
+
+        jax.lax.fori_loop(lo + groups * U, hi, one, 0)
+
+    def item8(k, masked, buf=0):
+        """g1: items k, k + 1 (one page) as one 8-token item."""
+        a = load(k, masked)
+        b_rec = load_offsets(k + 1, masked)
+        offs = a[0] + b_rec[0]
+        q = jnp.concatenate([a[5], b_rec[1]], axis=0)
+        mask = None if a[6] is None else jnp.concatenate([a[6], b_rec[2]], axis=0)
+        sc = jax.lax.dot_general(
+            q, a[1], (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32
+        )
+        finish_item(offs, sc, a[2], a[3], a[4], mask, buf)
 
     def run_class(c, masked):
         lo = starts_ref[c]
@@ -334,7 +481,7 @@ def _kernel(
         n = hi - lo
 
         def body(g, carry):
-            if N == 2:
+            if N > 1:
                 for u in range(0, U, 2):
                     item_pair(lo + g * U + u, masked, u % B, (u + 1) % B)
             else:
@@ -350,9 +497,34 @@ def _kernel(
 
         jax.lax.fori_loop(lo + n // U * U, hi, one, 0)
 
+    def run_pairs(c, masked):
+        lo = starts_ref[c]
+        hi = starts_ref[c + 1]
+        n = (hi - lo) // 2
+
+        def body(g, carry):
+            for u in range(U):
+                item8(lo + 2 * (g * U + u), masked, u % B)
+            return carry
+
+        jax.lax.fori_loop(0, n // U, body, 0)
+
+        def one(j, carry):
+            item8(lo + 2 * j, masked)
+            return carry
+
+        jax.lax.fori_loop(n // U * U, n, one, 0)
+
     if not Z:  # probe z1: plan, cache fill and finish only
-        run_class(2 * w, False)
-        run_class(2 * w + 1, True)
+        run = run_class_pipelined if P else run_class
+        if G:
+            run_pairs(4 * w, False)
+            run(4 * w + 1, False)
+            run_pairs(4 * w + 2, True)
+            run(4 * w + 3, True)
+        else:
+            run(2 * w, False)
+            run(2 * w + 1, True)
 
     # Finish: out = acc / l (max-free: a row that saw nothing has l = 0, a
     # zero output and lse -inf), lse lane-dense (row r at [r // 128, r % 128]).
@@ -383,8 +555,9 @@ def call(q_tok, kv_cache, scale_cache, sel, local_page, local_limit, page_table,
     T, Hg, D = q_tok.shape
     K = sel.shape[1]
     W, I, U, B, N = lv["w"], lv["i"], lv["u"], lv["b"], lv["n"]
-    if N == 2 and U % 2:
+    if N > 1 and U % 2:
         U += 1
+    G = lv["g"] if I == 4 else 0
     limit = msa_attention.MAX_TOKENS_PER_CALL
     step = min(T, limit - limit % W)
     key_bound = page_table_lib.num_keys(page_table)
@@ -393,7 +566,7 @@ def call(q_tok, kv_cache, scale_cache, sel, local_page, local_limit, page_table,
     num_chunks = T // step
     nw = step // W
     plan = jax.vmap(
-        functools.partial(_plan, W=W, I=I, cache_size=cache_size, key_bound=key_bound)
+        functools.partial(_plan, W=W, I=I, cache_size=cache_size, key_bound=key_bound, G=G)
     )(sel.reshape(num_chunks, step, K), local_page.reshape(num_chunks, step))
     item_a, item_b, starts, distinct, num_distinct, fits = plan
     table = page_table_lib.unpack(page_table) if page_table_lib.is_packed(page_table) else page_table
@@ -429,6 +602,7 @@ def call(q_tok, kv_cache, scale_cache, sel, local_page, local_limit, page_table,
             scratch_shapes=[
                 *[pltpu.VMEM(((W + 1) * Hg, D), jnp.float32) for _ in range(B)],
                 *[pltpu.VMEM(((W + 1) * Hg, 128), jnp.float32) for _ in range(B)],
+                *([pltpu.VMEM((2, U, I * Hg, 128), jnp.bfloat16)] if lv["p"] else []),
                 pltpu.VMEM((cache_size, 1, rows_per_page, packing, row_width), kv_cache.dtype),
                 pltpu.VMEM((cache_size, 1) + scale_cache.shape[1:], jnp.float32),
                 pltpu.SemaphoreType.DMA((2,)),
@@ -440,7 +614,7 @@ def call(q_tok, kv_cache, scale_cache, sel, local_page, local_limit, page_table,
         num_inputs = 6 + 3
         return tight_vmem.pallas_call(
             functools.partial(
-                _kernel, W=W, I=I, U=U, B=B, N=N, Z=lv["z"], Hg=Hg, sm_scale=sm_scale, k_row=k_row,
+                _kernel, W=W, I=I, U=U, B=B, N=N, Z=lv["z"], P=lv["p"], G=G, Hg=Hg, sm_scale=sm_scale, k_row=k_row,
                 v_row=v_row, aliased=aliased,
             ),
             grid_spec=grid_spec,
@@ -463,10 +637,16 @@ def call(q_tok, kv_cache, scale_cache, sel, local_page, local_limit, page_table,
         )
 
     def run():
+        if lv["z"] >= 3:  # probe z3: the plan only
+            tot = sum(jnp.sum(x).astype(jnp.float32) for x in (item_a, item_b, starts, pages))
+            o = jnp.zeros((T, Hg, D), q_tok.dtype) + (tot == -1.5).astype(q_tok.dtype)
+            return o, jnp.zeros((T, Hg), jnp.float32)
         out = one(0, None)
         if num_chunks > 1:
             out = jax.lax.fori_loop(1, num_chunks, one, out)
         o, lse = out
         return o.reshape(T, Hg, D), lse.reshape(T, Hg)
 
+    if not lv["c"]:  # probe c0: no overflow fallback (wrong if a chunk overflows)
+        return run()
     return jax.lax.cond(jnp.all(fits), run, fallback)
