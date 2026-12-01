@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
-from dataclasses import fields, is_dataclass
 from typing import TYPE_CHECKING, TypedDict, Unpack, cast
 
 from .chips import (
@@ -61,6 +60,7 @@ from .schema import (
     _point_struct_key,
     candidate_sort_key,
     effective_slo_verdict,
+    fast_asdict,
     format_parallelism,
     format_submodule_parallelism,
 )
@@ -275,30 +275,9 @@ def _build_provenance_payload(
     return provenance
 
 
-_DATACLASS_FIELDS_CACHE: dict[type[object], tuple[str, ...]] = {}
-
-
-def _fast_asdict(value: object) -> object:
-    """Convert frozen dataclass graphs to nested dicts without deepcopy overhead."""
-    if is_dataclass(value) and not isinstance(value, type):
-        cls = type(value)
-        field_names = _DATACLASS_FIELDS_CACHE.get(cls)
-        if field_names is None:
-            field_names = tuple(dc_field.name for dc_field in fields(cls))
-            _DATACLASS_FIELDS_CACHE[cls] = field_names
-        return {name: _fast_asdict(getattr(value, name)) for name in field_names}
-    if isinstance(value, tuple):
-        return tuple(_fast_asdict(item) for item in value)
-    if isinstance(value, list):
-        return [_fast_asdict(item) for item in value]
-    if isinstance(value, dict):
-        return {key: _fast_asdict(item) for key, item in value.items()}
-    return value
-
-
 def _dataclass_to_dict(instance: object) -> dict[str, object]:
     """Serialize a dataclass instance into a plain JSON-ready dictionary."""
-    return cast("dict[str, object]", _fast_asdict(instance))
+    return cast("dict[str, object]", fast_asdict(instance))
 
 
 def _is_2d_dominated(
@@ -846,6 +825,8 @@ def build_solve_payload(
     payload["activation_regime"] = plan.activation_model.regime
     payload["spec_tokens"] = plan.spec_tokens
     payload["mtp_layers"] = plan.mtp_layers
+    payload["winner_prefix_hit_range"] = plan.winner_prefix_hit_range
+    payload["prefix_hit_crossover_rate"] = plan.prefix_hit_crossover_rate
     if dtypes is not None:
         dtypes_dict: dict[str, object] = dict(_dataclass_to_dict(dtypes).items())
         dtypes_dict["hf_config_diffs"] = diff_entries
