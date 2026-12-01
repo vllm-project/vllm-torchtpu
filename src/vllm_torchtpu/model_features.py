@@ -53,6 +53,15 @@ class SharedFeatures:
     is accepted for a ``float``; a ``bool`` only for a ``bool``).
     """
 
+    # Every TorchTPU-compiled graph calls its split GraphModule and compiled
+    # pieces' forward directly when no nn.Module hook could run
+    # (compilation/split_direct_call.py). Host-side call path only.
+    # Off by default: it bypasses torch_tpu's split GraphModule call path, checked
+    # against torch_tpu's current split_compiler only. TODO(DRZDONG): upstream issue
+    # pending (torch_tpu); remove once the pinned torch_tpu calls its split pieces
+    # directly.
+    split_direct_call: bool = False
+
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):
             value = self.__dict__[field.name]
