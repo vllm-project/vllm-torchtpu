@@ -167,9 +167,9 @@ def test_block_maxima_match_scores(weight_sign, max_model_len):
         pytest.skip("Packed FP8 scoring requires TPU")
     rng = np.random.default_rng(7)
     page_size, block = 256, 8
-    counts = np.array([6, 6, 4])
+    counts = np.array([6, 6, 4, 6])
     # Half and whole tiles, a short row, a row ending inside a block, empty rows.
-    bases = np.array([1000, max_model_len // 2 + 3, 0])
+    bases = np.array([1000, max_model_len // 2 + 3, 0, 49152])
     lengths = np.concatenate([b + 5 * np.arange(c) for b, c in zip(bases, counts)])
     per_request = max_model_len // page_size
     layout = PackedFP8Layout(len(counts) * per_request, page_size=page_size)
@@ -177,6 +177,11 @@ def test_block_maxima_match_scores(weight_sign, max_model_len):
     table[1, per_request // 2 - 1] = -1
     keys = jnp.asarray(rng.normal(size=(layout.pages * page_size, 128)), jnp.bfloat16)
     pool, _ = _pack(keys, layout)
+    # Unused FP8 NaNs in the final page must not leak into a visible packed dot.
+    last = lengths[-1]
+    page = table[-1, last // page_size]
+    key_fields = pool.reshape(layout.pages, PAGE_ROWS, page_size)[page, :-1]
+    key_fields[:, last % page_size :] = 0x7F7F7F7F
     tokens = len(lengths)
     q = jnp.asarray(rng.normal(size=(tokens, 32, 128)), jnp.float8_e4m3fn)
     # Negative weights give negative and signed-zero scores.
@@ -199,6 +204,7 @@ def test_block_maxima_match_scores(weight_sign, max_model_len):
             query_size=6,
             cache_layout=layout,
             block_maxima=block_maxima,
+            visible_only=bool(block_maxima),
         )
 
     plain = np.asarray(run(0))

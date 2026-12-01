@@ -68,6 +68,9 @@ class _DenseKernel(common.DenseKernel):
             self.transfers.append((self.maxima, self.maxima_out, self.maxima_sem))
         self.half = min(self.fragments, _GROUP * pl.cdiv(self.fragments, 2 * _GROUP))
         self.issue_step = tuned.PACKED_FP8_DENSE_SHORT_KEY_TILE // self.mxu_size
+        self.split_tail = bool(self.plan and self.trim and not self.reuse_keys) and (
+            min(self.issue_step, self.fragments) % _GROUP == 0
+        )
         self.selector = self.head_selector(self.head_rows.T)
 
     def copy_queries(self, query, slot, wait=False):
@@ -349,11 +352,21 @@ class _QueryBlock(common.DenseQueryBlock):
             self.future_table = self.page_slot(jnp.where(active, future, tile))
             pl.when(active)(partial(self.load_table, future, wait=True))
             fetch = partial(self.prefill, future, pages, wait=False)
+            if k.split_tail:
+                split = tile == self.split_tile
+                issued = jnp.where(split, self.prefix_fragments, issued)
+                clean = clean | split
             pl.when(active & jnp.logical_not(clean))(fetch)
 
             sizes = (*range(step, k.fragments, step), k.fragments)
-            branches = tuple(partial(emit, n, prefetch=True) for n in sizes)
-            ready = partial(lax.switch, pl.cdiv(count, step) - 1, branches)
+
+            def ready_window(n):
+                emit(n, prefetch=True)
+                if k.split_tail and n < k.fragments:
+                    pl.when(count > n)(lambda: emit(_GROUP, n, masked=True))
+
+            branches = tuple(partial(ready_window, n) for n in sizes)
+            ready = partial(lax.switch, pl.cdiv(issued, step) - 1, branches)
             lax.cond(clean, ready, partial(drain, True))
         self.publish(tile, fragments=count if k.trim else None)
         if fetch is not None:
@@ -393,6 +406,22 @@ class _QueryBlock(common.DenseQueryBlock):
         q = k.queries[pl.ds(q_slot * k.q_tile, k.q_tile)].reshape(-1, k.dim)
         if k.plan:
             self.prefix = k.valid_pages[query.page_row] * k.layout.page_size
+            if k.split_tail:
+                # Only the final K tile can end in a partial page. Compute its
+                # clean issue windows once for all tiles of this query group.
+                limit = self.limits[0]
+                tail_keys = limit % k.key_tile
+                issue_keys = min(k.issue_step, k.fragments) * k.mxu_size
+                suffix = tail_keys % issue_keys
+                self.prefix_fragments = (tail_keys - suffix) // k.mxu_size
+                split = (
+                    (tail_keys % k.layout.page_size != 0)
+                    & (self.prefix_fragments > 0)
+                    & (suffix > 0)
+                    & (suffix <= _GROUP * k.mxu_size)
+                    & (limit - suffix <= self.prefix)
+                )
+                self.split_tile = jnp.where(split, self.tile_count - 1, -1)
             peaks = [jnp.max(jnp.abs(w)) for w in weights]
             peaks = [jnp.where(p > 0, p, 1.0) for p in peaks]
             self.weight_scale = jnp.stack(peaks)[:, None]
