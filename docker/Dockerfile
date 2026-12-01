@@ -167,7 +167,8 @@ ENV UV_TORCH_BACKEND=cpu
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv pip install --system \
       -r pyproject.toml \
-      --group vllm
+      --group vllm \
+      --extra multimodal
 
 # The Rust frontend, with BUILD_VLLM_RS=true: on PATH, and inside the vllm
 # package, where vLLM's build would install it and where
@@ -229,14 +230,15 @@ FROM ci AS dev
 # Pre-install test and benchmarking dependencies before copying full source tree
 # so that changes to folders like src/ or tests/ do not invalidate the
 # dependency installation layer cache.
-# --group vllm keeps vLLM (already installed in base) in this resolution, so
-# the test/benchmarking deps cannot move shared packages outside vLLM's pins.
+# --group vllm and --extra multimodal keep base's packages in this resolution,
+# so the test/benchmarking deps cannot move them outside their pins.
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv pip install --system \
       -r pyproject.toml \
       --group vllm \
       --group test \
-      --extra benchmarking
+      --extra benchmarking \
+      --extra multimodal
 
 COPY . .
 
