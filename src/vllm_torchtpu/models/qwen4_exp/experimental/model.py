@@ -28,6 +28,7 @@ from vllm.compilation.backends import set_model_tag
 from vllm.compilation.decorators import support_torch_compile
 from vllm.distributed import (
     get_tp_group,
+    tensor_model_parallel_all_reduce,
 )
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.linear import ReplicatedLinear
@@ -73,7 +74,7 @@ from .ops.gdn_attention_op import (
     GdnStepMetadataCache,
 )
 from .parallel import PLEParallel
-from .ple import PLEInputs
+from .ple import PLEInputs, merged_embed_all_reduce
 from .ple_geometry import ple_state_shape
 from .pool_layout import POOLED_GDN_CONV_STATE_DTYPE
 from .pooled_ple import Qwen4ExpPooledPLE
@@ -1036,6 +1037,364 @@ class Qwen4ExpBackbone(nn.Module):
         part = part.masked_fill(mask.unsqueeze(-1), 0)
         return sp.reduce(part, True)
 
+    def _megakernel_host_ple(self, input_ids, query_start_loc, ngram_context):
+        """With PLE CPU offload, the per-layer embedding rows of the megakernel
+        programs'
+        PLE layer, looked up on the host as ``_forward_impl`` does (None with the table
+        on HBM). The kernels never read the PLE table: apply_ple runs before the head
+        group that starts at the PLE layer, so the host rows go in there."""
+        if self.host_ple_index is None:
+            return None
+        from .megakernel import envs as mk_envs
+
+        if not mk_envs.VLLM_TPU_MK_HOST_PLE:
+            raise AssertionError(
+                "segments need the PLE table on HBM (or VLLM_TPU_MK_HOST_PLE=1)"
+            )
+        ple = cast(Qwen4ExpDecoderLayer, self.layers[self.host_ple_index]).ple
+        assert ple is not None
+        return ple.lookup_for_model(
+            PLEInputs(input_ids, query_start_loc, ngram_context), query_start_loc[-1:]
+        )
+
+    def _merged_head_embed(
+        self, input_ids, ids64, query_start_loc, ngram_context, groups
+    ):
+        """VLLM_TPU_MK_PLE_TRIM: the token embedding and the resident PLE raw rows of
+        the head groups ``groups`` (lists of layer ids) reduced by ONE all-reduce
+        (``merged_embed_all_reduce``); ``(embedding, {layer: combined raw})``, or
+        None where the layout does not allow it (the separate collectives then run).
+        """
+        from .megakernel import envs as mk_envs
+
+        emb = self.embed_tokens
+        if (
+            not mk_envs.VLLM_TPU_MK_PLE_TRIM
+            or emb.tp_size == 1
+            # The pinned vLLM's VocabParallelEmbedding has no `reduce_results` field
+            # (newer releases do): its forward always all-reduces, so a missing field
+            # means True. A direct read raised inside the whole-step trace (za8d).
+            or getattr(emb, "reduce_results", True) is not True
+            or getattr(emb, "parallel_group", None) is not None
+            or getattr(emb, "use_fused_embedding", False)
+            or emb.weight.dtype != torch.bfloat16
+            # Measured (v7x, 8 ranks): one merged all-reduce wins at 4 rows
+            # (19 -> 11 us) and loses from 16 rows on (36 -> 45 us).
+            or input_ids.shape[0] > 8
+        ):
+            return None
+        layers = cast(Sequence[Qwen4ExpDecoderLayer], self.layers)
+        tp = get_tp_group()
+        ples = [
+            (group[0], layers[group[0]].ple)
+            for group in groups
+            if layers[group[0]].ple is not None
+        ]
+        if not ples or any(
+            p.cpu_offload or p.parallel.across_dp or p.parallel.group is not tp
+            for _, p in ples
+        ):
+            return None
+        masked, mask = get_masked_input_and_mask(
+            input_ids,
+            emb.shard_indices.org_vocab_start_index,
+            emb.shard_indices.org_vocab_end_index,
+            emb.shard_indices.num_org_vocab_padding,
+            emb.shard_indices.added_vocab_start_index,
+            emb.shard_indices.added_vocab_end_index,
+        )
+        part = emb.quant_method.embedding(emb, masked.long())
+        part = part.masked_fill(mask.unsqueeze(-1), 0)
+        inputs = PLEInputs(ids64, query_start_loc, ngram_context)
+        raws = [p.lookup_partial(inputs, query_start_loc[-1:]) for _, p in ples]
+        embedding, combined = merged_embed_all_reduce(
+            part, raws, tensor_model_parallel_all_reduce
+        )
+        return embedding, {i: raw for (i, _), raw in zip(ples, combined, strict=True)}
+
+    def forward_segments(
+        self,
+        input_ids,
+        positions,
+        segment_call,
+        *,
+        query_start_loc,
+        ngram_context,
+        state_slots,
+        context_lens,
+        valid_tokens,
+        main_block_table,
+        compressed_block_table,
+    ):
+        """``forward`` with the layers between QSA attention cores in megakernels.
+
+        Layers before the first QSA layer run as in ``forward``. For each QSA
+        layer ``l`` this runs its attention hyper-connection mix and attention
+        core (cache writes, indexer, sparse attention), then
+        ``segment_call(s, hidden, attention)`` returns the residual after the
+        layers that follow, up to the next QSA attention core: ``l``'s output
+        projection and MoE, then the linear-attention layers until the next QSA
+        layer (the last segment ends after ``l``'s MoE).
+        """
+        ple_raw = self._megakernel_host_ple(input_ids, query_start_loc, ngram_context)
+        positions64 = positions.to(torch.int64)
+        ids64 = input_ids.to(torch.int64)
+        head_groups = getattr(segment_call, "head_groups", None)
+        head_set = getattr(segment_call, "mk_head_set", None)
+        merged = (
+            self._merged_head_embed(
+                input_ids,
+                ids64,
+                query_start_loc,
+                ngram_context,
+                [
+                    g
+                    for h, g in enumerate(head_groups)
+                    if head_set is None or h in head_set
+                ],
+            )
+            if head_groups
+            else None
+        )
+        combined = {} if merged is None else merged[1]
+        embedding = self.embed_tokens(input_ids) if merged is None else merged[0]
+        hidden = embedding.repeat(1, self.hc_count)
+        layers = cast(Sequence[Qwen4ExpDecoderLayer], self.layers)
+        qsa_layers = [
+            i for i, layer in enumerate(layers) if layer.layer_type == "full_attention"
+        ]
+        if head_groups:
+            # Layers before the first QSA layer: one kernel call per group, the
+            # per-layer embedding added before the group that starts at its layer.
+            for h, group in enumerate(head_groups):
+                if head_set is not None and h not in head_set:
+                    for stock in layers[group[0] : group[-1] + 1]:
+                        hidden = stock(
+                            hidden,
+                            positions64,
+                            ids64,
+                            query_start_loc,
+                            ngram_context,
+                            state_slots,
+                            context_lens,
+                            valid_tokens,
+                            main_block_table,
+                            compressed_block_table,
+                        )
+                    continue
+                hidden = layers[group[0]].apply_ple(
+                    hidden,
+                    ids64,
+                    query_start_loc,
+                    ngram_context,
+                    state_slots,
+                    context_lens,
+                    ple_raw if group[0] == self.host_ple_index else None,
+                    ple_combined_raw=combined.get(group[0]),
+                )
+                hidden = segment_call.head(h, hidden)
+        else:
+            for layer in layers[: qsa_layers[0]]:
+                hidden = layer(
+                    hidden,
+                    positions64,
+                    ids64,
+                    query_start_loc,
+                    ngram_context,
+                    state_slots,
+                    context_lens,
+                    valid_tokens,
+                    main_block_table,
+                    compressed_block_table,
+                )
+        metadata = QSAMetadata(
+            query_start_loc,
+            context_lens,
+            state_slots,
+            main_block_table,
+            compressed_block_table,
+        )
+        # Small buckets run the QSA sparse attention inside the segment kernel:
+        # the stock op then stops after the indexer (`select_for_kernel`).
+        # Only read the token count when enabled: a branch on it in a traced
+        # graph is rejected, so the default (0) must not touch it.
+        cap = getattr(segment_call, "attention_rows", 0)
+        in_kernel = bool(cap) and int(hidden.shape[0]) <= cap
+        # `mk_segments`: segments from this index on run their stock layers
+        # (a config int, not a shape; for bisecting the served program).
+        n_mk = getattr(segment_call, "mk_segments", None)
+        n_mk = len(qsa_layers) if n_mk is None else int(n_mk)
+        # `mk_segment_set`: only these segments run their kernel (bisection).
+        mk_set = getattr(segment_call, "mk_segment_set", None)
+        ends = qsa_layers[1:] + [len(layers)]
+        stop_last = bool(getattr(segment_call, "stop_before_last", False))
+        for s, i in enumerate(qsa_layers):
+            if stop_last and s == len(qsa_layers) - 1:
+                # `wholecheck` cut reference: the residual entering the last QSA layer,
+                # before its cache-writing attention core.
+                return hidden
+            layer = layers[i]
+            if s >= n_mk or (mk_set is not None and s not in mk_set):
+                for stock in layers[i : ends[s]]:
+                    hidden = stock(
+                        hidden,
+                        positions64,
+                        ids64,
+                        query_start_loc,
+                        ngram_context,
+                        state_slots,
+                        context_lens,
+                        valid_tokens,
+                        main_block_table,
+                        compressed_block_table,
+                    )
+                continue
+            block, _ = layer.attn_hyper_connection.mix(hidden, small_rows=True)
+            if in_kernel:
+                attention = layer.self_attn.select_for_kernel(
+                    block, positions64, metadata
+                )
+            else:
+                attention = layer.self_attn.attend(block, positions64, metadata)
+            hidden = segment_call(s, hidden, attention)
+        mixed = self.hyper_connection_mixer.mix(hidden, small_rows=True)[0]
+        if self.emit_mtp_hidden:
+            return mixed, hidden
+        return mixed
+
+    def forward_wholestep(
+        self,
+        input_ids,
+        positions,
+        segment_call,
+        whole,
+        *,
+        query_start_loc,
+        ngram_context,
+        state_slots,
+        context_lens,
+        valid_tokens,
+        main_block_table,
+        compressed_block_table,
+        with_pre_last=False,
+    ):
+        """``forward_segments`` with layers ``whole``'s first .. last-1 in ONE
+        whole-step
+        megakernel call (attention, indexer and cache writes in-kernel / in-call).
+
+        Head groups as in ``forward_segments``; then ``whole`` (layers 3..46); the last
+        QSA
+        layer keeps its stock attention core and the segment kernel for the rest.
+        """
+        ple_raw = self._megakernel_host_ple(input_ids, query_start_loc, ngram_context)
+        ids64 = input_ids.to(torch.int64)
+        positions64 = positions.to(torch.int64)
+        merged = self._merged_head_embed(
+            input_ids, ids64, query_start_loc, ngram_context, segment_call.head_groups
+        )
+        combined = {} if merged is None else merged[1]
+        embedding = self.embed_tokens(input_ids) if merged is None else merged[0]
+        hidden = embedding.repeat(1, self.hc_count)
+        layers = cast(Sequence[Qwen4ExpDecoderLayer], self.layers)
+        for h, group in enumerate(segment_call.head_groups):
+            hidden = layers[group[0]].apply_ple(
+                hidden,
+                ids64,
+                query_start_loc,
+                ngram_context,
+                state_slots,
+                context_lens,
+                ple_raw if group[0] == self.host_ple_index else None,
+                ple_combined_raw=combined.get(group[0]),
+            )
+            hidden = segment_call.head(h, hidden)
+        hidden = whole(hidden, positions, query_start_loc, context_lens)
+        if getattr(whole, "tail", False):  # VLLM_TPU_MK_WHOLE_L47: L47 ran in the call
+            assert not with_pre_last, "wholecheck needs the stock last QSA layer"
+            mixed = self.hyper_connection_mixer.mix(hidden, small_rows=True)[0]
+            if self.emit_mtp_hidden:
+                return mixed, hidden
+            return mixed
+        pre_last = hidden
+        qsa_layers = [
+            i for i, layer in enumerate(layers) if layer.layer_type == "full_attention"
+        ]
+        last = layers[qsa_layers[-1]]
+        metadata = QSAMetadata(
+            query_start_loc,
+            context_lens,
+            state_slots,
+            main_block_table,
+            compressed_block_table,
+        )
+        cap = getattr(segment_call, "attention_rows", 0)  # as forward_segments
+        in_kernel = bool(cap) and int(hidden.shape[0]) <= cap
+        block, _ = last.attn_hyper_connection.mix(hidden, small_rows=True)
+        if in_kernel:
+            attention = last.self_attn.select_for_kernel(block, positions64, metadata)
+        else:
+            attention = last.self_attn.attend(block, positions64, metadata)
+        hidden = segment_call(len(qsa_layers) - 1, hidden, attention)
+        mixed = self.hyper_connection_mixer.mix(hidden, small_rows=True)[0]
+        if (
+            with_pre_last
+        ):  # `wholecheck` shadow: also the residual entering the last QSA layer
+            return mixed, pre_last
+        if self.emit_mtp_hidden:
+            return mixed, hidden
+        return mixed
+
+
+@support_torch_compile(
+    dynamic_arg_dims={
+        "input_ids": 0,
+        "positions": 0,
+        "inputs_embeds": 0,
+        "valid_tokens": 0,
+    }
+)
+class Qwen4ExpSegmentModel(nn.Module):
+    """A second compiled program: the backbone with segment megakernels.
+
+    Runs ``Qwen4ExpBackbone.forward_segments`` over the same weights and
+    caches as the main program; ``segments`` supplies the per-segment call
+    and owns the packed kernel operands as buffers.
+    """
+
+    def __init__(self, *, vllm_config, prefix: str = "", backbone, segments) -> None:
+        super().__init__()
+        self.prefix = prefix
+        self.backbone = backbone
+        self.segments = segments
+
+    def forward(
+        self,
+        input_ids,
+        positions,
+        inputs_embeds=None,
+        *,
+        query_start_loc,
+        ngram_context,
+        state_slots,
+        context_lens,
+        valid_tokens,
+        main_block_table,
+        compressed_block_table,
+    ):
+        return type(self.backbone).forward_segments(
+            self.backbone,
+            input_ids,
+            positions,
+            self.segments,
+            query_start_loc=query_start_loc,
+            ngram_context=ngram_context,
+            state_slots=state_slots,
+            context_lens=context_lens,
+            valid_tokens=valid_tokens,
+            main_block_table=main_block_table,
+            compressed_block_table=compressed_block_table,
+        )
+
 
 @support_torch_compile(
     dynamic_arg_dims={
@@ -1144,6 +1503,212 @@ class Qwen4ExpBackboneRP(nn.Module):
             main_block_table=main_block_table,
             compressed_block_table=compressed_block_table,
             replicated_token_shard=True,
+        )
+
+
+@support_torch_compile(
+    dynamic_arg_dims={
+        "input_ids": 0,
+        "positions": 0,
+        "inputs_embeds": 0,
+        "valid_tokens": 0,
+    }
+)
+class Qwen4ExpWholeStepModel(nn.Module):
+    """A third compiled program: the backbone with the whole-step megakernel.
+
+    Its own class (not a ``Qwen4ExpSegmentModel`` instance): two instances of one
+    ``support_torch_compile`` class over the same backbone share one compiled graph.
+    """
+
+    def __init__(
+        self, *, vllm_config, prefix: str = "", backbone, segments, whole
+    ) -> None:
+        super().__init__()
+        self.prefix = prefix
+        self.backbone = backbone
+        self.segments = segments
+        self.whole = whole
+
+    def forward(
+        self,
+        input_ids,
+        positions,
+        inputs_embeds=None,
+        *,
+        query_start_loc,
+        ngram_context,
+        state_slots,
+        context_lens,
+        valid_tokens,
+        main_block_table,
+        compressed_block_table,
+    ):
+        return type(self.backbone).forward_wholestep(
+            self.backbone,
+            input_ids,
+            positions,
+            self.segments,
+            self.whole,
+            query_start_loc=query_start_loc,
+            ngram_context=ngram_context,
+            state_slots=state_slots,
+            context_lens=context_lens,
+            valid_tokens=valid_tokens,
+            main_block_table=main_block_table,
+            compressed_block_table=compressed_block_table,
+        )
+
+
+@support_torch_compile(
+    dynamic_arg_dims={
+        "input_ids": 0,
+        "positions": 0,
+        "inputs_embeds": 0,
+        "valid_tokens": 0,
+    }
+)
+class Qwen4ExpWholeStepShadowModel(nn.Module):
+    """`wholecheck`: the whole-step program built over write-free kernels, returning the
+    output and the residual entering the last QSA layer. Its own class and forward: a
+    second ``Qwen4ExpWholeStepModel`` instance would share the served program's
+    compiled graph."""
+
+    def __init__(
+        self, *, vllm_config, prefix: str = "", backbone, segments, whole
+    ) -> None:
+        super().__init__()
+        self.prefix = prefix
+        self.backbone = backbone
+        self.segments = segments
+        self.whole = whole
+
+    def forward(
+        self,
+        input_ids,
+        positions,
+        inputs_embeds=None,
+        *,
+        query_start_loc,
+        ngram_context,
+        state_slots,
+        context_lens,
+        valid_tokens,
+        main_block_table,
+        compressed_block_table,
+    ):
+        backbone = self.backbone
+        return type(backbone).forward_wholestep(
+            backbone,
+            input_ids,
+            positions,
+            self.segments,
+            self.whole,
+            query_start_loc=query_start_loc,
+            ngram_context=ngram_context,
+            state_slots=state_slots,
+            context_lens=context_lens,
+            valid_tokens=valid_tokens,
+            main_block_table=main_block_table,
+            compressed_block_table=compressed_block_table,
+            with_pre_last=True,
+        )
+
+
+@support_torch_compile(
+    dynamic_arg_dims={
+        "input_ids": 0,
+        "positions": 0,
+        "inputs_embeds": 0,
+        "valid_tokens": 0,
+    }
+)
+class Qwen4ExpSegmentShadowModel(nn.Module):
+    """`check=N`: the segment program over write-free kernels. Its own class and
+    forward: a second ``Qwen4ExpSegmentModel`` instance would share the served
+    program's compiled graph."""
+
+    def __init__(self, *, vllm_config, prefix: str = "", backbone, segments) -> None:
+        super().__init__()
+        self.prefix = prefix
+        self.backbone = backbone
+        self.segments = segments
+
+    def forward(
+        self,
+        input_ids,
+        positions,
+        inputs_embeds=None,
+        *,
+        query_start_loc,
+        ngram_context,
+        state_slots,
+        context_lens,
+        valid_tokens,
+        main_block_table,
+        compressed_block_table,
+    ):
+        shadow_backbone = self.backbone
+        return type(shadow_backbone).forward_segments(
+            shadow_backbone,
+            input_ids,
+            positions,
+            self.segments,
+            query_start_loc=query_start_loc,
+            ngram_context=ngram_context,
+            state_slots=state_slots,
+            context_lens=context_lens,
+            valid_tokens=valid_tokens,
+            main_block_table=main_block_table,
+            compressed_block_table=compressed_block_table,
+        )
+
+
+@support_torch_compile(
+    dynamic_arg_dims={
+        "input_ids": 0,
+        "positions": 0,
+        "inputs_embeds": 0,
+        "valid_tokens": 0,
+    }
+)
+class Qwen4ExpSegmentCutModel(nn.Module):
+    """`wholecheck` reference: the segment program over write-free kernels, stopped
+    at the residual entering the last QSA layer (``segments.stop_before_last``)."""
+
+    def __init__(self, *, vllm_config, prefix: str = "", backbone, segments) -> None:
+        super().__init__()
+        self.prefix = prefix
+        self.backbone = backbone
+        self.segments = segments
+
+    def forward(
+        self,
+        input_ids,
+        positions,
+        inputs_embeds=None,
+        *,
+        query_start_loc,
+        ngram_context,
+        state_slots,
+        context_lens,
+        valid_tokens,
+        main_block_table,
+        compressed_block_table,
+    ):
+        backbone = self.backbone
+        return type(backbone).forward_segments(
+            backbone,
+            input_ids,
+            positions,
+            self.segments,
+            query_start_loc=query_start_loc,
+            ngram_context=ngram_context,
+            state_slots=state_slots,
+            context_lens=context_lens,
+            valid_tokens=valid_tokens,
+            main_block_table=main_block_table,
+            compressed_block_table=compressed_block_table,
         )
 
 
