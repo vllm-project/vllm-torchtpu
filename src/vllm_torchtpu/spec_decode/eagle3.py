@@ -52,12 +52,64 @@ from vllm_torchtpu.spec_decode.utils import (
     maybe_share_embeddings,
     maybe_share_lm_head,
 )
-from vllm_torchtpu.utils import synchronize_tensors
+from vllm_torchtpu.utils import fresh_buffer, synchronize_tensors
 
 # Sentinel for rejected / padding slots in the rejection-sampler output (and the
 # async substitution tensors). Matches RejectionSampler.PLACEHOLDER_TOKEN_ID and
 # the async runner's INVALID_TOKEN_ID.
 INVALID_TOKEN_ID = -1
+
+_DRAFT_FP8_LM_HEAD_MODES = frozenset({"off", "w8a8", "w8a16"})
+_DRAFT_FP8_UNBOUNDED_W8A16_ROWS = 1 << 30
+
+
+class _DraftFp8LMHeadMethod:
+    """Minimal quant_method bridge for the standalone draft-only FP8 lm_head."""
+
+    def __init__(self, matmul_fn: Callable[..., torch.Tensor], w8a16_max_rows: int):
+        self._matmul_fn = matmul_fn
+        self.w8a16_max_rows = w8a16_max_rows
+
+    def apply(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        out = self._matmul_fn(
+            x,
+            cast(torch.Tensor, layer.weight),
+            cast(torch.Tensor, layer.weight_scale),
+            w8a16_max_rows=self.w8a16_max_rows,
+        )
+        if bias is not None:
+            out = out + bias
+        return out
+
+
+class _DraftFp8LMHead(torch.nn.Module):
+    """Standalone per-channel FP8 (H, V) lm_head copy for draft argmax only.
+
+    Holds its own quantized buffers so the target model's lm_head is never
+    mutated or aliased.
+    """
+
+    def __init__(
+        self,
+        weight: torch.Tensor,
+        weight_scale: torch.Tensor,
+        *,
+        tp_size: int,
+        shard_indices: Any,
+        matmul_fn: Callable[..., torch.Tensor],
+        w8a16_max_rows: int,
+    ) -> None:
+        super().__init__()
+        self.weight = torch.nn.Parameter(weight, requires_grad=False)
+        self.weight_scale = torch.nn.Parameter(weight_scale, requires_grad=False)
+        self.tp_size = tp_size
+        self.shard_indices = shard_indices
+        self.quant_method = _DraftFp8LMHeadMethod(matmul_fn, w8a16_max_rows)
 
 
 def _static_shape_args(fn):
@@ -248,6 +300,7 @@ class Eagle3Proposer:
         )
         self.draft_model = None
         self._draft_greedy_head_owner: torch.nn.Module | None = None
+        self._draft_fp8_lm_head: torch.nn.Module | None = None
         self.draft_vllm_config: VllmConfig
         # Attention-layer names belonging to the draft model. Populated in
         # load_model by diffing the global attention-layer registry before
@@ -333,6 +386,7 @@ class Eagle3Proposer:
             materialize_if_mismatched=False,
         )
         self._resolve_draft_greedy_head_owner()
+        self._maybe_build_draft_fp8_lm_head()
         if self.speculative_config.method == "eagle3":
             # Lazy + guarded: only eagle3 needs this vLLM internal, so a wrong vLLM
             # checkout shouldn't break unrelated TPU runs at import time.
@@ -584,6 +638,116 @@ class Eagle3Proposer:
                 "draft argmax on %s.",
                 type(self._draft_greedy_head_owner).__name__,
             )
+
+    def _maybe_build_draft_fp8_lm_head(self) -> None:
+        """Build a standalone per-channel FP8 (H, V) copy of the draft lm_head.
+
+        Leaves the target model's lm_head untouched so the target distribution
+        is strictly unchanged; only draft proposal argmax consumes this copy.
+        """
+        self._draft_fp8_lm_head = None
+        mode = envs.TPU_DRAFT_FP8_LM_HEAD
+        if mode not in _DRAFT_FP8_LM_HEAD_MODES:
+            raise ValueError(
+                f"Invalid TPU_DRAFT_FP8_LM_HEAD={mode!r}; expected one of "
+                f"{sorted(_DRAFT_FP8_LM_HEAD_MODES)}."
+            )
+        if mode == "off":
+            return
+        owner = self._draft_greedy_head_owner
+        if owner is None:
+            logger.warning_once(
+                "Ignoring TPU_DRAFT_FP8_LM_HEAD=%s: requires "
+                "TPU_DRAFT_GREEDY_TOP_TOKENS=1 on an eligible sharded draft.",
+                mode,
+            )
+            return
+
+        from vllm.lora.layers import LogitsProcessorWithLoRA
+
+        from vllm_torchtpu.layers.adapter.linear_common import (
+            WEIGHT_FLIPPED_ATTR,
+            _get_quantized_matmul_op,
+            quantized_matmul,
+        )
+        from vllm_torchtpu.layers.core.quantization import quantize_tensor
+
+        processor = getattr(owner, "logits_processor", None)
+        head = getattr(owner, "lm_head", None)
+        if (
+            processor is None
+            or head is None
+            or isinstance(processor, LogitsProcessorWithLoRA)
+        ):
+            logger.warning_once(
+                "Ignoring TPU_DRAFT_FP8_LM_HEAD=%s: incompatible logits "
+                "processor (%s).",
+                mode,
+                type(processor).__name__,
+            )
+            return
+        weight: Any = getattr(head, "weight", None)
+        if (
+            not isinstance(weight, torch.Tensor)
+            or weight.ndim != 2
+            or weight.dtype not in (torch.bfloat16, torch.float16, torch.float32)
+            or getattr(head, WEIGHT_FLIPPED_ATTR, False)
+        ):
+            logger.warning_once(
+                "Ignoring TPU_DRAFT_FP8_LM_HEAD=%s: lm_head.weight is not an "
+                "unflipped 2-D float16/bfloat16/float32 tensor.",
+                mode,
+            )
+            return
+        head_dtype = getattr(processor, "head_dtype", None)
+        if head_dtype is not None and head_dtype != weight.dtype:
+            logger.warning_once(
+                "Ignoring TPU_DRAFT_FP8_LM_HEAD=%s: logits_processor.head_dtype "
+                "(%s) differs from lm_head.weight dtype (%s).",
+                mode,
+                head_dtype,
+                weight.dtype,
+            )
+            return
+
+        with torch.no_grad():
+            weight_f32 = weight.data.to(torch.float32)
+            weight_q, weight_scale = quantize_tensor(
+                weight_f32, quant_dtype=torch.float8_e4m3fn, axis=-1
+            )
+            del weight_f32
+            if weight_scale.ndim == 2 and weight_scale.shape[-1] == 1:
+                weight_scale = weight_scale.squeeze(-1)
+            weight_q = fresh_buffer(weight_q.transpose(0, 1))
+            weight_scale = fresh_buffer(weight_scale.to(torch.float32))
+            if weight_q.device.type == "tpu":
+                synchronize_tensors([weight_q, weight_scale])
+                # Warm the cached pallas::quantized_matmul_kernel op eagerly so
+                # torch.compile(fullgraph=True) never traces into its init lock
+                # (e.g. on BF16 models or draft-first warmup).
+                _get_quantized_matmul_op()
+
+        w8a16_max_rows = 0 if mode == "w8a8" else _DRAFT_FP8_UNBOUNDED_W8A16_ROWS
+        self._draft_fp8_lm_head = _DraftFp8LMHead(
+            weight_q,
+            weight_scale,
+            tp_size=int(head.tp_size),
+            shard_indices=head.shard_indices,
+            matmul_fn=quantized_matmul,
+            w8a16_max_rows=w8a16_max_rows,
+        )
+        extra_bytes = (
+            weight_q.numel() * weight_q.element_size()
+            + weight_scale.numel() * weight_scale.element_size()
+        )
+        logger.info(
+            "TPU_DRAFT_FP8_LM_HEAD=%s: built standalone draft-only FP8 "
+            "lm_head %s (scale %s, +%.2f MiB/rank; target lm_head untouched).",
+            mode,
+            list(weight_q.shape),
+            list(weight_scale.shape),
+            extra_bytes / (1024 * 1024),
+        )
 
     def _build_mtp_fused_loop(self) -> None:
         """Compile an MTP draft's loop steps 1..K-1 as one program, so the
@@ -1145,6 +1309,14 @@ class Eagle3Proposer:
         assert self.draft_model is not None
         d2t = getattr(self.draft_model, "draft_id_to_target_id", None)
         if d2t is None:
+            if self._draft_fp8_lm_head is not None:
+                assert self._draft_greedy_head_owner is not None
+                processor = cast(Any, self._draft_greedy_head_owner).logits_processor
+                return (
+                    processor.get_top_tokens(self._draft_fp8_lm_head, hidden)
+                    .view(-1)
+                    .to(torch.int32)
+                )
             if self._draft_greedy_head_owner is not None:
                 return (
                     greedy_top_tokens.top_tokens(self._draft_greedy_head_owner, hidden)

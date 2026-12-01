@@ -3204,3 +3204,179 @@ def test_draft_propose_token_top_tokens_matches_full_argmax(
     assert got.dtype == torch.int32
     assert got.shape == (batch,)
     assert torch.equal(got, expected)
+
+
+def test_draft_fp8_lm_head_guards_and_target_untouched(monkeypatch):
+    from vllm.lora.layers import LogitsProcessorWithLoRA
+
+    from vllm_torchtpu.layers.adapter.linear_common import WEIGHT_FLIPPED_ATTR
+
+    w = torch.randn(32, 16, dtype=torch.bfloat16)
+    orig_clone = w.clone()
+    orig_ptr = w.data_ptr()
+
+    proposer = _make_proposer(draft_tp=2, target_tp=2, method="mtp")
+    proposer.runner._dp_lockstep_enabled.return_value = False
+    draft = _make_sharded_draft(w, 0, tp_size=2, num_pad=0)
+    orig_head = draft.lm_head
+    orig_qm = draft.lm_head.quant_method
+    proposer.draft_model = draft
+
+    # Default off -> None
+    monkeypatch.delenv("TPU_DRAFT_FP8_LM_HEAD", raising=False)
+    monkeypatch.setenv("TPU_DRAFT_GREEDY_TOP_TOKENS", "1")
+    proposer._resolve_draft_greedy_head_owner()
+    proposer._maybe_build_draft_fp8_lm_head()
+    assert proposer._draft_fp8_lm_head is None
+
+    # Invalid mode -> ValueError
+    monkeypatch.setenv("TPU_DRAFT_FP8_LM_HEAD", "int4")
+    with pytest.raises(ValueError, match="TPU_DRAFT_FP8_LM_HEAD"):
+        proposer._maybe_build_draft_fp8_lm_head()
+
+    # Requires TPU_DRAFT_GREEDY_TOP_TOKENS=1
+    monkeypatch.setenv("TPU_DRAFT_FP8_LM_HEAD", "w8a8")
+    monkeypatch.delenv("TPU_DRAFT_GREEDY_TOP_TOKENS", raising=False)
+    proposer._resolve_draft_greedy_head_owner()
+    proposer._maybe_build_draft_fp8_lm_head()
+    assert proposer._draft_fp8_lm_head is None
+
+    # Incompatible head_dtype -> skipped
+    monkeypatch.setenv("TPU_DRAFT_GREEDY_TOP_TOKENS", "1")
+    proposer._resolve_draft_greedy_head_owner()
+    draft.logits_processor.head_dtype = torch.float32
+    proposer._maybe_build_draft_fp8_lm_head()
+    assert proposer._draft_fp8_lm_head is None
+    draft.logits_processor.head_dtype = None
+
+    # Already-flipped weight -> skipped
+    setattr(draft.lm_head, WEIGHT_FLIPPED_ATTR, True)
+    proposer._maybe_build_draft_fp8_lm_head()
+    assert proposer._draft_fp8_lm_head is None
+    delattr(draft.lm_head, WEIGHT_FLIPPED_ATTR)
+
+    # Already-FP8 weight -> skipped
+    fp8_draft = _make_sharded_draft(w.to(torch.float8_e4m3fn), 0, tp_size=2, num_pad=0)
+    proposer.draft_model = fp8_draft
+    proposer._resolve_draft_greedy_head_owner()
+    proposer._maybe_build_draft_fp8_lm_head()
+    assert proposer._draft_fp8_lm_head is None
+
+    # LoRA logits processor -> skipped
+    lora_draft = _make_sharded_draft(w, 0, tp_size=2, num_pad=0)
+    lora_draft.logits_processor = LogitsProcessorWithLoRA.__new__(
+        LogitsProcessorWithLoRA
+    )
+    proposer.draft_model = lora_draft
+    proposer._draft_greedy_head_owner = lora_draft
+    proposer._maybe_build_draft_fp8_lm_head()
+    assert proposer._draft_fp8_lm_head is None
+
+    # Valid w8a8 and w8a16: builds standalone (H, V) FP8 copy; target lm_head untouched
+    proposer.draft_model = draft
+    proposer._resolve_draft_greedy_head_owner()
+    for mode, expect_w8a8 in (("w8a8", True), ("w8a16", False)):
+        monkeypatch.setenv("TPU_DRAFT_FP8_LM_HEAD", mode)
+        proposer._maybe_build_draft_fp8_lm_head()
+        fp8_head = proposer._draft_fp8_lm_head
+        assert fp8_head is not None
+        assert fp8_head is not orig_head
+        assert fp8_head.weight.dtype == torch.float8_e4m3fn
+        assert tuple(fp8_head.weight.shape) == (16, 32)
+        assert fp8_head.weight_scale.dtype == torch.float32
+        assert tuple(fp8_head.weight_scale.shape) == (32,)
+        assert (fp8_head.quant_method.w8a16_max_rows == 0) is expect_w8a8
+        # Verify shared target lm_head was never mutated or aliased
+        assert draft.lm_head is orig_head
+        assert draft.lm_head.quant_method is orig_qm
+        assert draft.lm_head.weight.data_ptr() == orig_ptr
+        assert draft.lm_head.weight.dtype == torch.bfloat16
+        assert torch.equal(draft.lm_head.weight, orig_clone)
+
+
+@pytest.mark.parametrize("mode", ["w8a8", "w8a16"])
+@pytest.mark.parametrize("tp_size", [2, 4])
+def test_draft_fp8_lm_head_top_tokens_parity_and_tiebreak(monkeypatch, mode, tp_size):
+    import inspect
+    import math
+
+    from vllm.model_executor.layers import logits_processor as lp_module
+
+    from vllm_torchtpu.layers.adapter import linear_common
+
+    seen_w8a16_rows: list[int] = []
+
+    def fake_qmm(x, w_q, w_s, w8a16_max_rows=0):
+        seen_w8a16_rows.append(w8a16_max_rows)
+        if w8a16_max_rows == 0:
+            am = x.float().abs().amax(dim=-1, keepdim=True).clamp(min=1e-12)
+            sx = am / 448.0
+            xq = (x.float() / sx).to(torch.float8_e4m3fn).float()
+            out = (xq @ w_q.float()) * sx * w_s.unsqueeze(0)
+        else:
+            out = (x.float() @ w_q.float()) * w_s.unsqueeze(0)
+        return out.to(x.dtype)
+
+    monkeypatch.setattr(linear_common, "quantized_matmul", fake_qmm)
+    monkeypatch.setenv("TPU_DRAFT_GREEDY_TOP_TOKENS", "1")
+    monkeypatch.setenv("TPU_DRAFT_FP8_LM_HEAD", mode)
+
+    gen = torch.Generator().manual_seed(200 + tp_size)
+    vocab, hidden_dim, batch = 301, 64, 16
+    weight = torch.randn(vocab, hidden_dim, generator=gen, dtype=torch.bfloat16)
+    # Construct peaked hidden states along distinct real vocab rows so FP8 matches BF16.
+    target_ids = torch.randint(0, vocab, (batch,), generator=gen)
+    hidden = (
+        weight[target_ids].float() * 4.0
+        + torch.randn(batch, hidden_dim, generator=gen) * 0.25
+    ).to(torch.bfloat16)
+    # Force an exact cross-shard tie on row 0 to verify lowest-index tie-breaking
+    per_rank = math.ceil(vocab / tp_size)
+    weight[per_rank] = weight[0]
+    hidden[0] = (weight[0].float() * 8.0).to(torch.bfloat16)
+
+    pad_rows = torch.full(
+        (per_rank * tp_size - vocab, hidden_dim), 1e2, dtype=torch.bfloat16
+    )
+    padded = torch.cat([weight, pad_rows])
+
+    proposers = []
+    for rank in range(tp_size):
+        start = rank * per_rank
+        num_pad = max(0, start + per_rank - vocab) if start < vocab else per_rank
+        d = _make_sharded_draft(
+            padded[start : start + per_rank].clone(), start, tp_size, num_pad
+        )
+        d.logits_processor.org_vocab_size = vocab
+        p = _make_proposer(draft_tp=tp_size, target_tp=tp_size, method="mtp")
+        p.runner._dp_lockstep_enabled.return_value = False
+        p.draft_model = d
+        p._resolve_draft_greedy_head_owner()
+        p._maybe_build_draft_fp8_lm_head()
+        assert p._draft_fp8_lm_head is not None
+        proposers.append(p)
+
+    raw_fn = inspect.unwrap(type(proposers[0])._draft_propose_token)
+    pairs = []
+
+    def record(pair, dim):
+        pairs.append(pair)
+        return pair.repeat(1, tp_size)
+
+    monkeypatch.setattr(lp_module, "tensor_model_parallel_all_gather", record)
+    for p in proposers:
+        raw_fn(p, hidden)
+
+    monkeypatch.setattr(
+        lp_module,
+        "tensor_model_parallel_all_gather",
+        lambda pair, dim: torch.cat(pairs, dim=-1),
+    )
+    got = raw_fn(proposers[0], hidden)
+    expected = (hidden.float() @ weight.float().T).argmax(dim=-1).to(torch.int32)
+
+    assert got.dtype == torch.int32
+    assert got.shape == (batch,)
+    assert got[0].item() == 0
+    assert torch.equal(got, expected)
+    assert all((r == 0) is (mode == "w8a8") for r in seen_w8a16_rows)

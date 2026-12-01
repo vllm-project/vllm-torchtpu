@@ -93,6 +93,7 @@ if TYPE_CHECKING:
     TPU_KERNEL_RELOAD_MODULES: str = ""
     TPU_GREEDY_TOP_TOKENS: bool = False
     TPU_DRAFT_GREEDY_TOP_TOKENS: bool = False
+    TPU_DRAFT_FP8_LM_HEAD: str = "off"
     TPU_DP_VOCAB_PARALLEL: bool = False
     DP_SCHED_ENABLED: bool = False
     MLA_XPOSE_N_TILE_SIZE: int = 160
@@ -825,6 +826,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # inside EagleProposer._draft_propose_token for sharded greedy drafts with
     # passthrough compute_logits and no draft_id_to_target_id mapping.
     "TPU_DRAFT_GREEDY_TOP_TOKENS": env_bool("TPU_DRAFT_GREEDY_TOP_TOKENS"),
+    # Opt in to a standalone per-channel FP8 (e4m3fn) copy of the draft lm_head
+    # in canonical (H, V) layout inside EagleProposer._draft_propose_token,
+    # leaving the target lm_head untouched (lossless for target distribution;
+    # adds ~1 byte/param + 4 bytes/row per rank, e.g. +606.72 MiB/rank for
+    # vocab=248320, hidden=5120 at TP=2). Requires TPU_DRAFT_GREEDY_TOP_TOKENS=1.
+    # Values: "off" (default), "w8a8", "w8a16".
+    "TPU_DRAFT_FP8_LM_HEAD": lambda: os.getenv("TPU_DRAFT_FP8_LM_HEAD", "off")
+    .strip()
+    .lower(),
     # Shard the input embedding and lm_head over every DP x TP rank (the EP
     # group) instead of the TP group. Needs DP with EP (lockstep DP engines);
     # ignored with PP, context parallelism, speculative decoding, LoRA, pooling
