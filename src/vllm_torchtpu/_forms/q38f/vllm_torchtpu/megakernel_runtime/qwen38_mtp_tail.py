@@ -118,6 +118,14 @@ class MtpTailKind:
             return [torch.empty_like(hidden)]
 
         self.op = op
+        # q38 PRECKEY-LOG (log only): the draft tail's HC precision as built (segment_spec L=1, never the whole-step HC flags):
+        # the InferenceX Check 13 exclusion line for VLLM_TPU_MK_HC_FP8 / VLLM_TPU_MK_HC_MOE_FUSED / VLLM_TPU_MK_GDN_VEC_REC.
+        from vllm_torchtpu.megakernel.models import qwen38 as preckey_q38
+
+        from .qwen38_wholestep import preckey_hc_flags
+
+        logger.info("q38 PRECKEY MTP draft tail (%s): HC sublayers %s (draft at shipped precision; no GDN block at L=1)",
+                    self.tag, preckey_hc_flags(preckey_q38.segment_spec(g, mesh.size, L=1)))
 
     def callable_for(self, B: int) -> Any:
         if B not in self._calls:
