@@ -603,7 +603,7 @@ _k25_logged = ""
 
 def decode_glue_k25() -> frozenset:
     """`TPU_MINIMAX_M3_DECODE_GLUE_K25` tokens (read at trace time):
-    ``merge`` / ``mergeh`` (``mergeb<n>``), ``fold``, ``kmaj``; see `envs`."""
+    ``merge``, ``fold``; see `envs`."""
     global _k25_logged
     from vllm_torchtpu import envs
 
