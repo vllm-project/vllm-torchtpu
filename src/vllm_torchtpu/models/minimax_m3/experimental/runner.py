@@ -15,7 +15,7 @@
 runner-side registrations (`hooks.register_runtime`), which worker processes
 need before the model loads."""
 
-from vllm_torchtpu.models.minimax_m3.experimental import hooks
+from vllm_torchtpu.models.minimax_m3.experimental import envs, hooks
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 
 
@@ -23,3 +23,13 @@ class MiniMaxM3Runner(TPUModelRunner):
     def __init__(self, *args, **kwargs) -> None:
         hooks.register_runtime()
         super().__init__(*args, **kwargs)
+
+    def load_model(self) -> None:
+        super().load_model()
+        if envs.TPU_DRAFT_DCP_PAIR_MERGE and self._is_async_drafter:
+            # After the Pallas all-reduce: the exchange runs over its mesh.
+            from vllm_torchtpu.models.minimax_m3.experimental.cp_draft_attention import (  # noqa: E501
+                arm_pair_merge,
+            )
+
+            arm_pair_merge(self._async_drafter.draft_model)
