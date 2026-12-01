@@ -398,6 +398,9 @@ def test_resent_and_resubmitted_requests_get_a_fresh_slot(monkeypatch):
         assert (int(slots.seed_lo[slot]), int(slots.seed_hi[slot])) == (
             derive_request_seed(0, i, req_id)
         )
+    # The re-send freed "a"'s old slot: nothing leaked.
+    assert [slots.slot_of(r) for r in "ab"] == [0, 1]
+    assert len(slots._free) == runner.max_num_reqs - 2
 
 
 def test_requests_the_runner_dropped_are_freed(monkeypatch):
@@ -565,21 +568,23 @@ def test_plan_follows_the_stock_discard_rule(monkeypatch):
 
 
 def test_plan_of_a_later_chunk_starts_at_chunk_index_0(monkeypatch):
-    """A chunk of batch rows [1, 3) fills plan rows from 0; its row without a
-    slot stays on the null slot like the padding."""
+    """A chunk of batch rows [1, 4) fills plan rows from 0; its row without a
+    slot stays on the null slot like the padding, and the live row after it
+    keeps its chunk index."""
     runner = make_runner(monkeypatch)
     sched = Scheduler(runner)
     slots = make_slots(runner)
-    output = sched.step(new={r: SamplingParams() for r in "abc"})
+    output = sched.step(new={r: SamplingParams() for r in "abcd"})
     sync(slots, runner, output)
     req_ids = runner.input_batch.req_ids
     slots._free_slot(req_ids[2])
-    plan = slots.plan_stock_chunk(runner, output, 1, 3, 8)
+    plan = slots.plan_stock_chunk(runner, output, 1, 4, 8)
     null = slots.config.null_slot
-    assert plan.slots.tolist() == [slots.slot_of(req_ids[1])] + [null] * 7
-    assert plan.positions.tolist() == [39] + [0] * 7
-    assert plan.produced.tolist() == [True] + [False] * 7
-    assert plan.new_num_computed.tolist() == [40] + [0] * 7
+    first, last = slots.slot_of(req_ids[1]), slots.slot_of(req_ids[3])
+    assert plan.slots.tolist() == [first, null, last] + [null] * 5
+    assert plan.positions.tolist() == [39, 0, 39] + [0] * 5
+    assert plan.produced.tolist() == [True, False, True] + [False] * 5
+    assert plan.new_num_computed.tolist() == [40, 0, 40] + [0] * 5
 
 
 def _decoding(monkeypatch, **kwargs):
