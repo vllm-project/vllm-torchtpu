@@ -113,6 +113,7 @@ if TYPE_CHECKING:
     MOE_FUSED_EP_KERNEL_IMPL: str | None = None
     MOE_FUSED_EP_ENABLE_W4A8: bool = False
     MOE_ADAPTIVE_COMBINE_LANDED: bool = False
+    MOE_ADAPTIVE_PREFILL_RUNGS: bool = False
     MOE_FUSED_EP_KERNEL_MIN_TOKENS: int = 1024
     MOE_FUSED_EP_V2_SHARDED_PLAN: bool = False
     MOE_FUSED_EP_SORTED_GATHER: bool = False
@@ -893,6 +894,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # from there, where it fits, instead of one DMA per arrival row.
     # Bit-identical output. Default off.
     "MOE_ADAPTIVE_COMBINE_LANDED": env_bool("MOE_ADAPTIVE_COMBINE_LANDED"),
+    # Adaptive fused EP MoE: emit the tail-tile height rungs on prefill-sized
+    # builds too (a routed expert spans several tiles there, but its last tile
+    # still rounds up to a full height). Default off.
+    "MOE_ADAPTIVE_PREFILL_RUNGS": env_bool("MOE_ADAPTIVE_PREFILL_RUNGS"),
     # Largest node-wide token count, out of the scheduler's cap, at or above
     # which the fused kernel is armed for the whole deployment. Decided once at
     # weight load, not per step: a per-step choice would need the token count
