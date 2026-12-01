@@ -1,0 +1,152 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""4-bit MSA writes (`msa.write_fp4`), interpret mode, against an XLA
+reference over batches shorter and longer than a run's row window (decode
+buckets 8 to 96 tokens, a 200-token batch, a prefill-like run filling most of
+a page), with both run finders."""
+
+import jax.numpy as jnp
+import numpy as np
+import pytest
+
+from vllm_torchtpu.models.minimax_m3.experimental.kernels import msa, msa_fp4, msa_write
+
+PAGE, D, PAGES = 128, 128, 64
+ENV = "TPU_MINIMAX_M3_MSA_WRITE_RUNS_IN_KERNEL_MAX_TOKENS"
+
+
+def _batch(rng, q_lens, num_tokens):
+    """Requests of `q_lens` rows at random slots, each over two pages; tokens
+    past the requests padded (page -1), every third request on another DCP
+    rank (page -1)."""
+    free = list(rng.permutation(np.arange(1, PAGES)))
+    pages = np.full(num_tokens, -1, np.int32)
+    pos = np.zeros(num_tokens, np.int32)
+    t = 0
+    for i, q in enumerate(q_lens):
+        first, second = free.pop(), free.pop()
+        start = int(rng.integers(0, PAGE))
+        for j in range(q):
+            p = start + j
+            pos[t] = p
+            if i % 3 != 2:
+                pages[t] = first if p < PAGE else second
+            t += 1
+    return jnp.asarray(pages), jnp.asarray(pos)
+
+
+def _reference(kv, idx, sc, k, v, ik, pages, pos, row0=0):
+    """The same writes as numpy scatters over unpacked caches."""
+    k_nib, k_scale = msa_fp4.quantize(msa_fp4.rotate_keys(k))
+    v_nib, v_scale = msa_fp4.quantize(msa_fp4.rotate_keys(v))
+    i_nib, i_scale = msa_fp4.quantize(msa_fp4.rotate_keys(ik))
+    t = k.shape[0]
+    kv_rows = np.asarray(jnp.concatenate([k_nib, v_nib], -1).reshape(t, -1))
+    kv_nib = np.array(msa_fp4.unpack_rows(kv))
+    idx_nib = np.array(msa_fp4.unpack_rows(idx))
+    idx_scale = np.array(msa_fp4.folded_scales(idx))
+    sc = np.array(sc)
+    scales = np.stack([np.asarray(k_scale), np.asarray(v_scale)], -1).reshape(t, -1)
+    for i, (page, p) in enumerate(zip(np.asarray(pages), np.asarray(pos))):
+        if page < 0:
+            continue
+        slot = p % PAGE
+        kv_nib[page, slot] = kv_rows[i]
+        idx_nib[page, slot] = np.asarray(i_nib)[i]
+        idx_scale[page, slot] = np.asarray(i_scale)[i]
+        sc[page, row0 : row0 + scales.shape[1], slot] = scales[i]
+    return (
+        msa_fp4.pack_rows(jnp.asarray(kv_nib)),
+        msa_fp4.pack_rows(jnp.asarray(idx_nib), jnp.asarray(idx_scale)),
+        jnp.asarray(sc),
+    )
+
+
+@pytest.mark.parametrize("in_kernel", ["0", "512"])
+@pytest.mark.parametrize(
+    "q_lens,num_tokens",
+    [
+        ([8], 8),
+        ([8, 8], 16),
+        ([8, 8, 8], 32),
+        ([8] * 4, 32),
+        ([8] * 6, 48),
+        ([8] * 7, 64),
+        ([8] * 11, 96),
+        ([8] * 16, 136),
+        ([8] * 25, 200),
+        ([8, 100, 8], 128),  # a long run inside a short batch
+    ],
+)
+def test_write_fp4_matches_reference(monkeypatch, in_kernel, q_lens, num_tokens):
+    rng = np.random.default_rng(num_tokens + len(q_lens))
+    pages, pos = _batch(rng, q_lens, num_tokens)
+    kv = jnp.asarray(rng.integers(0, 256, (PAGES, PAGE // 8, 4, 2 * D)), jnp.uint8)
+    idx = jnp.asarray(rng.integers(0, 256, (PAGES, PAGE // 8 + 1, 4, D)), jnp.uint8)
+    sc = jnp.asarray(
+        rng.uniform(0.0, 1.0, (PAGES, msa_fp4.SCALE_ROWS, PAGE)), jnp.float32
+    )
+    k = jnp.asarray(rng.standard_normal((num_tokens, 1, D)), jnp.bfloat16)
+    v = jnp.asarray(rng.standard_normal((num_tokens, 1, D)), jnp.bfloat16)
+    ik = jnp.asarray(rng.standard_normal((num_tokens, D)), jnp.bfloat16)
+    monkeypatch.setenv(ENV, in_kernel)
+    got = msa.write_fp4(
+        kv, idx, sc, k, v, ik, pages, pos, max_num_seqs=32, interpret=True
+    )
+    want = _reference(kv, idx, sc, k, v, ik, pages, pos)
+    for a, b in zip(got, want):
+        np.testing.assert_array_equal(
+            np.asarray(msa_fp4.pages_of(a)).view(np.uint8),
+            np.asarray(b).view(np.uint8),
+        )
+
+
+@pytest.mark.parametrize("heads", [1, 2])
+@pytest.mark.parametrize(
+    "q_lens,num_tokens,row0",
+    [
+        ([8, 8], 16, 0),
+        ([8] * 6, 48, 0),
+        ([8] * 11, 96, 2),
+        ([8, 100, 8], 128, 0),
+        ([8] * 30, 240, 0),  # past one run window
+        ([100] * 5, 512, 2),
+    ],
+)
+def test_write_fp4_runs_matches_reference(heads, q_lens, num_tokens, row0):
+    """The in-kernel quantize (`msa_write.write_fp4_runs`) against the XLA reference."""
+    rng = np.random.default_rng(num_tokens + heads)
+    pages, pos = _batch(rng, q_lens, num_tokens)
+    kv = jnp.asarray(
+        rng.integers(0, 256, (PAGES, PAGE // 8, 4, 2 * heads * D)), jnp.uint8
+    )
+    idx = jnp.asarray(rng.integers(0, 256, (PAGES, PAGE // 8 + 1, 4, D)), jnp.uint8)
+    sc = jnp.asarray(
+        rng.uniform(0.0, 1.0, (PAGES, msa_fp4.SCALE_ROWS, PAGE)), jnp.float32
+    )
+    k = rng.standard_normal((num_tokens, heads, D)) * rng.uniform(
+        0.1, 4.0, (num_tokens, heads, 1)
+    )
+    k[0, 0] = 0.0  # scale 0
+    k = jnp.asarray(k, jnp.bfloat16)
+    v = jnp.asarray(rng.standard_normal((num_tokens, heads, D)), jnp.bfloat16)
+    ik = jnp.asarray(rng.standard_normal((num_tokens, D)), jnp.bfloat16)
+    got = msa_write.write_fp4_runs(
+        kv, idx, sc, row0, k, v, ik, pages, pos % PAGE, max_runs=64, interpret=True
+    )
+    want = _reference(kv, idx, sc, k, v, ik, pages, pos, row0)
+    for a, b in zip(got, want):
+        np.testing.assert_array_equal(
+            np.asarray(a).view(np.uint8), np.asarray(b).view(np.uint8)
+        )

@@ -27,6 +27,7 @@ from vllm.config import (
 )
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.model_executor.model_loader.utils import configure_quant_config
+
 try:
     from vllm.transformers_utils.configs.minimax_m3 import MiniMaxM3TextConfig
 except ImportError:  # vLLM >= 0.34 takes the text config from transformers.
