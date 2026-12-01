@@ -76,7 +76,9 @@ EARLY_Q_GATHER_ENV = "TPU_MINIMAX_M3_DCP_EARLY_Q_GATHER"
 
 def early_q_gather_enabled() -> bool:
     return (
-        os.environ.get(EARLY_Q_GATHER_ENV, "0")  # experimental-env-read: served reference flags  # noqa: E501
+        os.environ.get(  # experimental-env-read: served reference flags
+            EARLY_Q_GATHER_ENV, "0"
+        )  # experimental-env-read: served reference flags  # noqa: E501
         == "1"  # experimental-env-read: served reference flags  # noqa: E501
     )  # experimental-env-read: served reference flags  # noqa: E501
 

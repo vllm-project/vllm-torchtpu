@@ -1110,10 +1110,14 @@ def inner_kernel(
             k1_idx = sum((m_end_local > b).astype(jnp.int32) for b in bucket_sizes[:-1])
         else:
             k1_idx = (m_end_local - 1) // cfgs.tiles.bucket_base
-        if os.environ.get("TPU_GMM_V2_K1_PROBE") == "dummy":  # experimental-env-read: served reference flags  # noqa: E501
+        if (
+            os.environ.get("TPU_GMM_V2_K1_PROBE") == "dummy"  # experimental-env-read: served reference flags  # noqa: E501
+        ):  # experimental-env-read: served reference flags  # noqa: E501
             # Diagnostic: one extra never-taken branch with no body.
             k1_branches.append(lambda: None)
-        elif os.environ.get("TPU_GMM_V2_K1_PROBE") == "dupe":  # experimental-env-read: served reference flags  # noqa: E501
+        elif (
+            os.environ.get("TPU_GMM_V2_K1_PROBE") == "dupe"  # experimental-env-read: served reference flags  # noqa: E501
+        ):  # experimental-env-read: served reference flags  # noqa: E501
             # Diagnostic: one extra never-taken full-size body.
             k1_branches.append(
                 functools.partial(
@@ -1186,7 +1190,9 @@ _K1_BODY_ENV = "TPU_GMM_V2_K1_BODY"
 
 @functools.cache
 def _k1_body_env() -> str | None:
-    raw = os.environ.get(_K1_BODY_ENV, "").strip().lower()  # experimental-env-read: served reference flags  # noqa: E501
+    raw = (
+        os.environ.get(_K1_BODY_ENV, "").strip().lower()  # experimental-env-read: served reference flags  # noqa: E501
+    )  # experimental-env-read: served reference flags  # noqa: E501
     if raw in ("", "0", "off"):
         return None
     if raw not in ("single", "hoist", "roll", "chunk") and not (
@@ -1202,7 +1208,9 @@ def _k1_body_env() -> str | None:
 def _pipe_buckets_env() -> dict[int, int | None] | None:
     """TPU_GMM_V2_K1_PIPE_BUCKETS=b[:iters],...: buckets that take the chunk
     mode, optionally with their own pipe iteration count."""
-    raw = os.environ.get("TPU_GMM_V2_K1_PIPE_BUCKETS", "").strip()  # experimental-env-read: served reference flags  # noqa: E501
+    raw = os.environ.get(  # experimental-env-read: served reference flags
+        "TPU_GMM_V2_K1_PIPE_BUCKETS", ""
+    ).strip()  # experimental-env-read: served reference flags  # noqa: E501
     if not raw:
         return None
     out: dict[int, int | None] = {}
@@ -1770,7 +1778,9 @@ def _tile_env() -> tuple[
     tuple[int, tuple[int, ...], int | None] | None, tuple[int, int, int] | None
 ]:
     prefill = decode_w13 = None
-    raw = os.environ.get(_PREFILL_TILES_ENV, "").strip()  # experimental-env-read: served reference flags  # noqa: E501
+    raw = os.environ.get(  # experimental-env-read: served reference flags
+        _PREFILL_TILES_ENV, ""
+    ).strip()  # experimental-env-read: served reference flags  # noqa: E501
     if raw:
         spec, _, max_m = raw.partition("@")
         tm, _, bks = spec.partition(":")
@@ -1783,7 +1793,9 @@ def _tile_env() -> tuple[
                 f"{_PREFILL_TILES_ENV}={raw!r}: buckets must end at tile_m"
             )
         prefill = (int(tm), buckets, int(max_m) if max_m else None)
-    raw = os.environ.get(_DECODE_W13_ENV, "").strip()  # experimental-env-read: served reference flags  # noqa: E501
+    raw = os.environ.get(  # experimental-env-read: served reference flags
+        _DECODE_W13_ENV, ""
+    ).strip()  # experimental-env-read: served reference flags  # noqa: E501
     if raw:
         parts = [int(x) for x in raw.split(":")]
         decode_w13 = (parts[0], *(parts[1:] + [3, 3])[:2])
@@ -2624,7 +2636,9 @@ def _log_stream_once(size_m: int, chunk: int, slots: int, max_m: int) -> None:
     args = (
         "TPU_GMM_V2_DECODE_STREAM=%s on: gmm_v2_mlp size_m=%d runs the streamed "
         "decode MLP kernel (chunk rows %d, slots %d, max size_m %d)",
-        os.environ.get("TPU_GMM_V2_DECODE_STREAM"),  # experimental-env-read: served reference flags  # noqa: E501
+        os.environ.get(  # experimental-env-read: served reference flags
+            "TPU_GMM_V2_DECODE_STREAM"
+        ),  # experimental-env-read: served reference flags  # noqa: E501
         size_m,
         chunk,
         slots,

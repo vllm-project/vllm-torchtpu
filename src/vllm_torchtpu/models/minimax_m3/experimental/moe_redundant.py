@@ -707,7 +707,7 @@ def _get_assign_op():
     if _assign_op is None:
         from torch_tpu._internal import pallas
 
-        op = pallas.jax_op("pallas::moe_replica_assign", _assign_jax)
+        op = pallas.jax_op("pallas::minimax_m3_moe_replica_assign", _assign_jax)
         op.register_fake(
             lambda ids, copies, ep, slots: torch.empty_like(ids, dtype=torch.int32)
         )
@@ -735,7 +735,9 @@ def _get_assign_fast_op():
     if _assign_fast_op is None:
         from torch_tpu._internal import pallas
 
-        op = pallas.jax_op("pallas::moe_replica_assign_fast", _assign_fast_jax)
+        op = pallas.jax_op(
+            "pallas::minimax_m3_moe_replica_assign_fast", _assign_fast_jax
+        )
         op.register_fake(
             lambda ids, table, num_experts, ep: torch.empty_like(ids, dtype=torch.int32)
         )

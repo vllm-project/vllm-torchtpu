@@ -97,7 +97,7 @@ def _make_op(mesh, vs: int):
 
     # pyrefly: ignore[no-matching-overload]
     op = pallas.jax_op(
-        "pallas::dspark_markov_argmax",
+        "pallas::minimax_m3_dspark_markov_argmax",
         fn,
         mesh=mesh,
         input_partition_specs=specs,

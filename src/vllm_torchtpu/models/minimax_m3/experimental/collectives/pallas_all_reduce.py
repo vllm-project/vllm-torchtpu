@@ -325,14 +325,14 @@ def _make_op(
     # PartitionSpecs, as other jax_op call sites pass them (torch_tpu's
     # annotation is narrower).
     # pyrefly: ignore[no-matching-overload]
-    op = pallas.jax_op(
-        "pallas::tp_all_reduce"
-        + ("_qdq" if qdq_min_rows else "")
+    op_suffix = (
+        ("_qdq" if qdq_min_rows else "")
         + ("_qar" if qar_min_rows else "")
         + (f"_hier_{envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_MODE}" if hier_rows else "")
-        + (
-            f"_rh_{envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE}" if rh_tab is not None else ""
-        ),
+        + (f"_rh_{envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE}" if rh_tab is not None else "")
+    )
+    op = pallas.jax_op(
+        f"pallas::minimax_m3_tp_all_reduce{op_suffix}",
         fn,
         mesh=mesh,
         input_partition_specs=specs,
@@ -443,8 +443,11 @@ def _make_rs_op(mesh, min_rows: int, hier: bool = False):
         )
 
     # pyrefly: ignore[no-matching-overload]
+    op_name = "pallas::minimax_m3_tp_hier_reduce_scatter"
+    if not hier:
+        op_name = "pallas::minimax_m3_tp_qar_reduce_scatter"
     op = pallas.jax_op(
-        "pallas::tp_hier_reduce_scatter" if hier else "pallas::tp_qar_reduce_scatter",
+        op_name,
         fn,
         mesh=mesh,
         input_partition_specs=specs,
@@ -501,7 +504,7 @@ def _make_gather_op(mesh):
 
     # pyrefly: ignore[no-matching-overload]
     op = pallas.jax_op(
-        "pallas::tp_all_gather_small",
+        "pallas::minimax_m3_tp_all_gather_small",
         fn,
         mesh=mesh,
         input_partition_specs=specs,

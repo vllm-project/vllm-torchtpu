@@ -116,7 +116,9 @@ PREFILL_PAGE_CACHE_BF16 = (
 # union. Not bitwise: a row's scores then sit in other columns of the step, so
 # sums over them may round in another order.
 PREFILL_BLOCK_Q = int(
-    os.environ.get("TPU_MINIMAX_M3_MSA_PREFILL_BLOCK_Q", "0")  # experimental-env-read: served reference flags  # noqa: E501
+    os.environ.get(  # experimental-env-read: served reference flags
+        "TPU_MINIMAX_M3_MSA_PREFILL_BLOCK_Q", "0"
+    )  # experimental-env-read: served reference flags  # noqa: E501
     or 0  # experimental-env-read: served reference flags  # noqa: E501
 )  # experimental-env-read: served reference flags  # noqa: E501
 # TPU_MINIMAX_M3_MSA_PREFILL_PAGES_PER_STEP=<n> (default 16): pages a prefill
@@ -129,7 +131,9 @@ PREFILL_PAGES_PER_STEP = int(
     or 0  # experimental-env-read: served reference flags  # noqa: E501
 )
 PREFILL_ROW_SPLIT = int(
-    os.environ.get("TPU_MINIMAX_M3_MSA_PREFILL_ROW_SPLIT", "1")  # experimental-env-read: served reference flags  # noqa: E501
+    os.environ.get(  # experimental-env-read: served reference flags
+        "TPU_MINIMAX_M3_MSA_PREFILL_ROW_SPLIT", "1"
+    )  # experimental-env-read: served reference flags  # noqa: E501
     or 1  # experimental-env-read: served reference flags  # noqa: E501
 )  # experimental-env-read: served reference flags  # noqa: E501
 if PREFILL_PAGE_CACHE_SLOTS:
@@ -3030,7 +3034,9 @@ def _packed_plan(
 def _env_flag(name: str) -> bool:
     """A default-off switch, read when the calling program is traced."""
     return (
-        os.environ.get(name, "0").strip().lower()  # experimental-env-read: served reference flags  # noqa: E501
+        os.environ.get(name, "0")  # experimental-env-read: served reference flags
+        .strip()
+        .lower()  # experimental-env-read: served reference flags  # noqa: E501
         in (  # experimental-env-read: served reference flags  # noqa: E501
             "1",
             "true",

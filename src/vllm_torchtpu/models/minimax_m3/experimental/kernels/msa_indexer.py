@@ -105,7 +105,9 @@ _FP8_Q_MAX = 256.0
 
 def fp8_queries_enabled() -> bool:
     return (
-        os.environ.get(INDEXER_V2_ENV, "0")  # experimental-env-read: served reference flags  # noqa: E501
+        os.environ.get(  # experimental-env-read: served reference flags
+            INDEXER_V2_ENV, "0"
+        )  # experimental-env-read: served reference flags  # noqa: E501
         == "1"  # experimental-env-read: served reference flags  # noqa: E501
     )  # experimental-env-read: served reference flags  # noqa: E501
 

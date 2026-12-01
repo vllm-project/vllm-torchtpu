@@ -151,7 +151,7 @@ def load_kmajor_fp4(w_u8: torch.Tensor) -> torch.Tensor:
     global _load_kmajor_fp4_op
     if _load_kmajor_fp4_op is None:
         _load_kmajor_fp4_op = pallas.jax_op(
-            "pallas::nvfp4_load_kmajor", unpack_fp4_to_e2m1
+            "pallas::minimax_m3_nvfp4_load_kmajor", unpack_fp4_to_e2m1
         )
     return _load_kmajor_fp4_op(w_u8)
 
@@ -169,7 +169,7 @@ def requant_load_kmajor_fp4(
     op = _requant_kmajor_fp4_ops.get(block)
     if op is None:
         op = pallas.jax_op(
-            f"pallas::nvfp4_requant_kmajor_b{block}",
+            f"pallas::minimax_m3_nvfp4_requant_kmajor_b{block}",
             functools.partial(requant_unpack_kmajor, block=block),
         )
         _requant_kmajor_fp4_ops[block] = op
@@ -191,7 +191,7 @@ def quantize_native_fp4_kmajor(
     op = _quantize_native_fp4_kmajor_ops.get(key)
     if op is None:
         op = pallas.jax_op(
-            f"pallas::nvfp4_quantize_native_kmajor_b{block}"
+            f"pallas::minimax_m3_nvfp4_quantize_native_kmajor_b{block}"
             f"{'' if pack else '_unpacked'}",
             functools.partial(quantize_to_native_fp4_kmajor, block=block, pack=pack),
         )
@@ -217,7 +217,7 @@ def _build_fused_moe_custom_op(
     return_rows: bool = False,
 ) -> Callable:
     kernel_instance_id = _allocate_kernel_instance_id()
-    op_name = f"pallas::fused_moe_kernel_{kernel_instance_id}"
+    op_name = f"pallas::minimax_m3_fused_moe_kernel_{kernel_instance_id}"
 
     # TODO: once the pod's vLLM includes --moe-backend (added upstream in
     # vLLM PR #33807, 2026-03-01; absent in the 0.19.0 we run), register the
@@ -436,7 +436,7 @@ def _get_fused_moe_shared_custom_op(
         skip_padded_tokens=skip_padded_tokens,
     )
     op = pallas.jax_op(
-        f"pallas::fused_moe_shared_kernel_{kernel_instance_id}", wrapped_fn
+        f"pallas::minimax_m3_fused_moe_shared_kernel_{kernel_instance_id}", wrapped_fn
     )
 
     def _fake(hidden_states, *args, **kwargs):

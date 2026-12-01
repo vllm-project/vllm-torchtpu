@@ -2151,8 +2151,7 @@ def _get_msa_dcp_heads_op(
     # pyrefly: ignore[no-matching-overload]
     op = pallas.jax_op(
         f"pallas::minimax_m3_msa_dcp_heads_attend_{suffix}_r{decode_rows}"
-        + ("_qg" if q_gathered else "")
-        + ("_qd" if q_dec else ""),
+        f"{'_qg' if q_gathered else ''}{'_qd' if q_dec else ''}",
         _attend_dec_jax if q_dec else _attend_jax,
         mesh=mesh,
         input_partition_specs=specs,

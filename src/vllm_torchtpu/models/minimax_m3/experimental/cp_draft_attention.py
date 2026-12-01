@@ -1155,7 +1155,9 @@ def _write_op(dcp: int, head_ranks: int, k_scale: float | None, v_scale: float |
             v_scale=v_scale,
         )
 
-    name = f"pallas::dcp_draft_write_d{dcp}_h{head_ranks}_k{k_scale}_v{v_scale}"
+    name = (
+        f"pallas::minimax_m3_dcp_draft_write_d{dcp}_h{head_ranks}_k{k_scale}_v{v_scale}"
+    )
     name = name.replace(".", "p")
     op = pallas.jax_op(name, _write, donate_argnums=(0,))
     op.register_fake(lambda kv_cache, *args: torch.empty_like(kv_cache))
@@ -1203,7 +1205,7 @@ def _attend_op(
         )
 
     name = (
-        f"pallas::dcp_draft_attend_h{head_ranks}_q{max_query_len}_w{sliding_window}"
+        f"pallas::minimax_m3_dcp_draft_attend_h{head_ranks}_q{max_query_len}_w{sliding_window}"
         f"_s{sm_scale:.8f}_d{dcp}_k{k_scale}_v{v_scale}_u{int(uniform_blocks)}"
         f"{'_raw' if raw else ''}"
     ).replace(".", "p")
@@ -1256,7 +1258,7 @@ def _block_op(max_query_len: int, sm_scale: float, causal: bool, uniform_blocks:
         return merge(ctx_out.astype(out.dtype), ctx_lse, out, lse)[0]
 
     name = (
-        f"pallas::dcp_draft_block_q{max_query_len}_s{sm_scale:.8f}_c{int(causal)}"
+        f"pallas::minimax_m3_dcp_draft_block_q{max_query_len}_s{sm_scale:.8f}_c{int(causal)}"
         f"_u{int(uniform_blocks)}"
     ).replace(".", "p")
     op = pallas.jax_op(name, _block)
@@ -1357,7 +1359,7 @@ def write_layers_op(
         ),
     )
     name = (
-        f"pallas::dcp_draft_write_l{num_layers}_d{dcp}_h{head_ranks}"
+        f"pallas::minimax_m3_dcp_draft_write_l{num_layers}_d{dcp}_h{head_ranks}"
         f"_k{k_scale}_v{v_scale}"
     )
     op = pallas.jax_op(
@@ -1540,7 +1542,7 @@ def _pair_merge_op(mesh: Any, perm: tuple[tuple[int, int], ...]):
 
     # pyrefly: ignore[no-matching-overload]
     op = pallas.jax_op(
-        "pallas::dcp_draft_pair_merge",
+        "pallas::minimax_m3_dcp_draft_pair_merge",
         fn,
         mesh=mesh,
         input_partition_specs=specs,
@@ -1681,7 +1683,7 @@ def _pair_merge_block_op(
         )
 
     name = (
-        f"pallas::dcp_draft_pair_merge_block_q{max_query_len}_s{sm_scale:.8f}"
+        f"pallas::minimax_m3_dcp_draft_pair_merge_block_q{max_query_len}_s{sm_scale:.8f}"
         f"_c{int(causal)}_k{k_scale}_v{v_scale}_{cache_dtype}"
     ).replace(".", "p")
     # pyrefly: ignore[no-matching-overload]

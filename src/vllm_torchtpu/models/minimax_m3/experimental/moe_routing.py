@@ -14,7 +14,7 @@
 """Routing helpers for TPU local MoE kernels."""
 
 import torch
-import vllm.envs as vllm_envs
+import vllm.envs as vllm_envs  # experimental-env-read: served reference flags
 
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.minimax_m3.experimental import envs as envs
@@ -69,7 +69,9 @@ def _topk(scores: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor]:
 _UNIFORM_RANDOM = "uniform_random"
 
 _SIMULATION_STRATEGY = None
-_strategy_name = vllm_envs.VLLM_MOE_ROUTING_SIMULATION_STRATEGY
+_strategy_name = (
+    vllm_envs.VLLM_MOE_ROUTING_SIMULATION_STRATEGY  # experimental-env-read: served reference flags  # noqa: E501
+)  # experimental-env-read: served reference flags
 if _strategy_name:
     from vllm.model_executor.layers.fused_moe.router.routing_simulator_router import (
         RoutingSimulator,

@@ -48,7 +48,9 @@ _SHARED_N_CHUNK = 512
 # Shared expert's product computed before the block's tile wait (overlaps the
 # tile DMAs; one more bf16 [TB, H] scratch). TPU_MOE_TC_COMBINE_SHARED_EARLY.
 _SHARED_EARLY = (
-    os.environ.get("TPU_MOE_TC_COMBINE_SHARED_EARLY", "0")  # experimental-env-read: served reference flags  # noqa: E501
+    os.environ.get(  # experimental-env-read: served reference flags
+        "TPU_MOE_TC_COMBINE_SHARED_EARLY", "0"
+    )  # experimental-env-read: served reference flags  # noqa: E501
     == "1"  # experimental-env-read: served reference flags  # noqa: E501
 )  # experimental-env-read: served reference flags  # noqa: E501
 # VMEM limit when the shared expert's down weight is resident.

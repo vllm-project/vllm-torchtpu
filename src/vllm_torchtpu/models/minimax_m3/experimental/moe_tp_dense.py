@@ -364,7 +364,7 @@ def _pack_op():
     if _PACK_OP is None:
         from torch_tpu._internal import pallas
 
-        _PACK_OP = pallas.jax_op("pallas::moe_tp_dense_pack", _pack_jax)
+        _PACK_OP = pallas.jax_op("pallas::minimax_m3_moe_tp_dense_pack", _pack_jax)
     return _PACK_OP
 
 
@@ -464,7 +464,7 @@ def get_op(*, topk: int, fs: int, activation: str = "silu"):
     from torch_tpu._internal import pallas
 
     # Statics go in as trailing call arguments (as moe_redundant's assign op).
-    op = pallas.jax_op(f"pallas::fused_moe_tp_dense_{len(_OPS)}", _op_body)
+    op = pallas.jax_op(f"pallas::minimax_m3_fused_moe_tp_dense_{len(_OPS)}", _op_body)
     op.register_fake(
         lambda hidden_states,
         w1,

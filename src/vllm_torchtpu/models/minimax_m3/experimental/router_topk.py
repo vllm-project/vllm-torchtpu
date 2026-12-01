@@ -40,9 +40,11 @@ def _fake_router_topk(scores: torch.Tensor, topk: int):
 
 # Registered at import, not lazily: this op is called from inside the MoE
 # forward, and Dynamo cannot trace a lock-guarded registration there.
-_op = pallas.jax_op("pallas::moe_router_topk", router_topk)
+_op = pallas.jax_op("pallas::minimax_m3_moe_router_topk", router_topk)
 _op.register_fake(_fake_router_topk)
-_values_op = pallas.jax_op("pallas::moe_router_topk_values", router_topk_values)
+_values_op = pallas.jax_op(
+    "pallas::minimax_m3_moe_router_topk_values", router_topk_values
+)
 _values_op.register_fake(lambda scores, values, topk: _fake_router_topk(scores, topk))
 
 
@@ -50,7 +52,9 @@ def _fake_router_topk_biased(scores: torch.Tensor, bias: torch.Tensor, topk: int
     return _fake_router_topk(scores, topk)
 
 
-_op_biased = pallas.jax_op("pallas::moe_router_topk_biased", router_topk_biased)
+_op_biased = pallas.jax_op(
+    "pallas::minimax_m3_moe_router_topk_biased", router_topk_biased
+)
 _op_biased.register_fake(_fake_router_topk_biased)
 
 
