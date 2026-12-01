@@ -24,7 +24,7 @@ _DSV4_DSPARK_MODEL = (
 )
 _QWEN35_MTP_MODEL = "vllm_torchtpu.models.vllm.qwen3_5_mtp:Qwen3_5MTP"
 _QWEN35_MOE_MTP_MODEL = "vllm_torchtpu.models.vllm.qwen3_5_mtp:Qwen3_5MoeMTP"
-_QWEN4_EXP_MODEL = "vllm_torchtpu.models.vllm.qwen4_exp.model:Qwen4ExpForCausalLM"
+_QWEN4_EXP_MODEL = "vllm_torchtpu.models.qwen4_exp.model:Qwen4ExpForCausalLM"
 
 
 class _TPUKimiK3Config(VerifyAndUpdateConfig):
@@ -48,7 +48,7 @@ def register_models() -> None:
 
     from vllm_torchtpu.models.qwen3_5.hooks import TPUQwen35MoeConfig
     from vllm_torchtpu.models.qwen3_5.settings import ARCHITECTURES as QWEN3_5_ARCHS
-    from vllm_torchtpu.models.vllm.qwen4_exp.config import TPUQwen4ExpConfig
+    from vllm_torchtpu.models.qwen4_exp.config import TPUQwen4ExpConfig
 
     ModelRegistry.register_model("KimiLinearForCausalLM", _KIMI_MODEL)
     ModelRegistry.register_model("KimiK3ForConditionalGeneration", _KIMI_K3_MODEL)
@@ -69,3 +69,11 @@ def register_models() -> None:
     # Qwen3.5 serving defaults and settings; see models/qwen3_5/hooks.py.
     for arch in QWEN3_5_ARCHS:
         MODELS_CONFIG_MAP[arch] = TPUQwen35MoeConfig
+
+    # The released checkpoints declare MuseSparkForConditionalGeneration; TPU
+    # serves their text model.
+    for architecture in ("MuseSparkForCausalLM", "MuseSparkForConditionalGeneration"):
+        ModelRegistry.register_model(
+            architecture,
+            "vllm_torchtpu.models.vllm.muse_spark.model:MuseSparkForCausalLM",
+        )
