@@ -136,6 +136,8 @@ if TYPE_CHECKING:
     TPU_PRECOMPILE_TRACE_FIRST: bool = False
     TPU_HOST_TOKEN_PADDING_REUSE: bool = False
     TPU_RELEASE_JAX_CACHES: bool = False
+    TPU_COMPACT_NEW_REQ_TOKENS_MIN: int = 4096
+    TPU_COMPACT_NEW_REQ_TOKENS: bool = False
     VLLM_TPU_DETOK_PRIME_SUFFIX: bool = False
     VLLM_TPU_SEGMENT_TOKENIZE_PREFIX_PROMPTS: int = 0
     VLLM_TPU_SEGMENT_TOKENIZE_CACHE_TOKENS: int = 33554432
@@ -1006,6 +1008,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # compiled programs; the cached jaxprs only serve a re-trace. Frees about
     # 0.9 GiB host per worker on MiniMax-M3.1 at concurrency 48. Host-only.
     "TPU_RELEASE_JAX_CACHES": env_bool("TPU_RELEASE_JAX_CACHES", default=False),
+    "TPU_COMPACT_NEW_REQ_TOKENS_MIN": env_nonnegative_int(
+        "TPU_COMPACT_NEW_REQ_TOKENS_MIN", 4096
+    ),
+    # Engine core -> worker: ship a new request's prompt ids as an int32 array
+    # tail (prompts of at least TPU_COMPACT_NEW_REQ_TOKENS_MIN tokens).
+    "TPU_COMPACT_NEW_REQ_TOKENS": env_bool("TPU_COMPACT_NEW_REQ_TOKENS", default=False),
     # API server: prime the first-token incremental detokenizer with the
     # prompt tail instead of the whole prompt.
     "VLLM_TPU_DETOK_PRIME_SUFFIX": env_bool("VLLM_TPU_DETOK_PRIME_SUFFIX"),
