@@ -547,6 +547,7 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
                 topk=layer.moe_config.experts_per_token,
                 activation=activation_str,
                 use_ep=layer.moe_config.moe_parallel_config.use_ep,
+                native_experts=moe_redundant.native_experts(layer),
             )
             if envs.TPU_MINIMAX_M3_SHARED_IN_COMBINE:
                 prebuild_fused_moe_shared_kernel(
@@ -554,6 +555,7 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
                     activation=activation_str,
                     use_ep=layer.moe_config.moe_parallel_config.use_ep,
                     tp_dense=moe_tp_dense.active(layer),
+                    native_experts=moe_redundant.native_experts(layer),
                 )
 
         if self._use_adaptive_fused_moe:
@@ -632,7 +634,8 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
         if moe_tp_dense.active(layer):
             return moe_tp_dense.fused_moe(layer, kwargs, logical_ids)
 
-        return fused_moe_gmm(**kwargs)
+        native = moe_redundant.native_experts(layer)
+        return fused_moe_gmm(**kwargs, native_experts=native)
 
     def _gmm_route(
         self, layer: TpuRoutedExperts, x: torch.Tensor, router_logits: torch.Tensor
@@ -725,6 +728,7 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
             tp_dense=(
                 (layer._tpd_w, layer._tpd_s) if moe_tp_dense.active(layer) else None
             ),
+            native_experts=moe_redundant.native_experts(layer),
         )
 
 

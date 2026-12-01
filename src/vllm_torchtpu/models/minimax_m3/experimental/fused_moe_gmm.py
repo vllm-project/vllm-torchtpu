@@ -36,6 +36,7 @@ from vllm_torchtpu.kernels.sparse_core.ragged_gather_v2 import ragged_gather_v2
 from vllm_torchtpu.kernels.sparse_core.support import get_sparse_core_info
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.minimax_m3.experimental import envs as envs
+from vllm_torchtpu.models.minimax_m3.experimental.kernels import moe_replica_assign
 from vllm_torchtpu.models.minimax_m3.experimental.kernels.megablox import (
     tc_combine as tc_combine_mod,
 )
@@ -663,8 +664,12 @@ def moe_gmm(
     rhs_quant_dtype: jnp.dtype | None = None,
     shared: tuple | None = None,
     valid_count: jax.Array | None = None,
+    combine_experts: int | None = None,
 ) -> jax.Array:
     """Run grouped GEMM for routed tokens and reduce back to tokens.
+
+    ``combine_experts``: the TensorCore combine takes only the first that
+    many groups (the trailing ones are known empty); None = all.
 
     ``shared`` (act, w, scale, routed_scale), only passed when
     ``_tc_shared_applies``: the TensorCore combine also adds the shared
@@ -851,7 +856,8 @@ def moe_gmm(
                 axis=1
             )
             return (combine @ gmm2_res).astype(x.dtype)
-        tc_args = (gmm2_res.shape[-1], topk, group_sizes.shape[0], gmm2_res.dtype)
+        combine_sizes = group_sizes[:combine_experts]
+        tc_args = (gmm2_res.shape[-1], topk, combine_sizes.shape[0], gmm2_res.dtype)
         if shared is not None or (
             envs.TPU_MOE_TC_COMBINE and tc_combine_mod.supported(num_tokens, *tc_args)
         ):
@@ -865,7 +871,7 @@ def moe_gmm(
                     argsort_revert_indices[routes],
                     topk_weights_flat[routes],
                     valid_mask_flat[routes],
-                    group_sizes,
+                    combine_sizes,
                 )
                 # The routes are sorted stably by expert, so each expert's
                 # rows are in token order and a piece never needs the gather
@@ -1044,6 +1050,7 @@ def _tc_shared_applies(
         "topk_weights_float32",
         "return_rows",
         "shared_routed_scale",
+        "native_experts",
     ),
 )
 def fused_moe_func(
@@ -1071,8 +1078,17 @@ def fused_moe_func(
     shared_w: jax.Array | None = None,
     shared_scale: jax.Array | None = None,
     shared_routed_scale: float = 1.0,
+    native_experts: int | None = None,
 ) -> jax.Array:
     """Run MoE with precomputed expert ids and weights.
+
+    ``native_experts``: under redundant experts (``moe_redundant``), the
+    local experts before this rank's replica slots. Batches above the
+    replica assignment's route cap only route to native slots, so their
+    TensorCore combine plans for these groups only (a replica group more
+    would push the combine past its VMEM budget). This holds because
+    ``moe_redundant.to_physical`` maps to native slots on the same
+    ``T * K > MAX_ROUTES`` gate, over the same routes.
 
     With ``shared_act`` [T, Ks], ``shared_w`` [Ks, H] and ``shared_scale``
     [H], the result is ``bf16(routed) * shared_routed_scale`` plus the shared
@@ -1290,13 +1306,19 @@ def fused_moe_func(
             rhs_quant_dtype=rhs_quant_dtype,
         )
         return rows[..., :hidden_size]
+    combine_experts = (
+        native_experts
+        if native_experts is not None
+        and num_tokens * topk > moe_replica_assign.MAX_ROUTES
+        else None
+    )
     tc_shared = (
         shared is not None
         and _tc_shared_applies(
             num_tokens,
             padded_hidden_size,
             topk,
-            w1.shape[0],
+            combine_experts or w1.shape[0],
             x.dtype,
             shared[0].shape[1],
             use_ep=use_ep,
@@ -1327,6 +1349,7 @@ def fused_moe_func(
         rhs_quant_dtype=rhs_quant_dtype,
         shared=shared if tc_shared else None,
         valid_count=sorted_valid_count[0] if sorted_valid_count else None,
+        combine_experts=combine_experts,
     )
     x = x[:num_tokens, :hidden_size]
     return x if tc_shared else _with_shared(x, shared)
