@@ -313,7 +313,11 @@ class Qwen4ExpAdapter(ModelAdapter):
         # pyrefly: ignore[missing-import]
         from .moe_decode import arm_model
 
-        arm_model(model, "target model")
+        arm_model(
+            model,
+            "target model",
+            padding_mask=envs.FUSED_MOE_DECODE_KERNEL_PADDING_MASK,
+        )
 
     def bind_draft(self, drafter):
         """Attach the MTP proposer once the draft model has loaded.

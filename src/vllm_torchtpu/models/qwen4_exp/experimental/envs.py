@@ -233,6 +233,19 @@ def env_positive_int_or_none(env_name: str) -> Callable[[], int | None]:
 
 
 environment_variables: dict[str, Callable[[], Any]] = {
+    "FUSED_MOE_DECODE_EXACT_WIDTH": env_bool("FUSED_MOE_DECODE_EXACT_WIDTH"),
+    "FUSED_MOE_DECODE_KERNEL_AR2D_MIN_TOKENS": env_nonnegative_int(
+        "FUSED_MOE_DECODE_KERNEL_AR2D_MIN_TOKENS", 0
+    ),
+    "FUSED_MOE_DECODE_KERNEL_FOLD": env_with_choices(
+        "FUSED_MOE_DECODE_KERNEL_FOLD", "off", ["off", "xla", "kernel"]
+    ),
+    "FUSED_MOE_DECODE_KERNEL_PADDING_MASK": env_bool(
+        "FUSED_MOE_DECODE_KERNEL_PADDING_MASK"
+    ),
+    "FUSED_MOE_DECODE_KERNEL_ROUTED_MIN_TOKENS": env_nonnegative_int(
+        "FUSED_MOE_DECODE_KERNEL_ROUTED_MIN_TOKENS", 0
+    ),
     "MOE_ADAPTIVE_SKIP_UNROUTED": env_bool("MOE_ADAPTIVE_SKIP_UNROUTED"),
     "QWEN4_EXP_MAX_STEP_TOKENS": env_int("QWEN4_EXP_MAX_STEP_TOKENS", 8192),
     "QWEN4_EXP_PREFILL_SP_EXIT_ALL_TO_ALL": env_bool(
