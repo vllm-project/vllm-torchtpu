@@ -53,6 +53,15 @@ class SharedFeatures:
     is accepted for a ``float``; a ``bool`` only for a ``bool``).
     """
 
+    # Engine core: PrefixAwareScheduler skips the warmth scoring (one prefix-
+    # cache lookup per waiting request, every step) when no seat is free and
+    # the whole queue fits the window; admission order is unchanged.
+    # Off by default: it changes when PrefixAwareScheduler scores warmth, and only
+    # Qwen3.8 has measured it. TODO(DRZDONG): default once a second
+    # PrefixAwareScheduler user shows the same admission order and no p90 E2EL
+    # regression; then the field is removed.
+    paw_skip_full: bool = False
+
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):
             value = self.__dict__[field.name]
