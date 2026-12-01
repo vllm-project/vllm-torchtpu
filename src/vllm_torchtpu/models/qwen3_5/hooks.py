@@ -36,8 +36,12 @@ entries (``validation/``). Every other engine keeps main's behaviour.
   setting is unset, on exactly the validation entries' legs
   (:func:`is_fused_kernel_leg`) and off on every other engine.
 
+- The fused GDN gated norm + FP8 output projection: on Qwen3.5-397B-A17B on
+  TPU7x at the GDN value heads per device of TP1, TP2 and TP8.
+
 The patches the Qwen3.5 kernels need are registered in ``patch_registry``
-from here as well (:func:`maybe_install_fused_qk_norm_rope`).
+from here as well (:func:`maybe_install_fused_qk_norm_rope`,
+:func:`maybe_install_fused_gdn_norm_quant`).
 """
 
 from __future__ import annotations
@@ -214,6 +218,31 @@ def maybe_install_fused_qk_norm_rope(model_config) -> bool | None:
     from vllm_torchtpu.models.qwen3_5.ops import fused_qk_norm_rope as bridge
 
     bridge.install()
+    return None
+
+
+# Value heads per device of the 397B GDN layers at TP1, TP2 and TP8 (64 in all).
+GDN_VALUE_HEADS = frozenset({64, 32, 8})
+
+
+def maybe_install_fused_gdn_norm_quant(model_config) -> bool | None:
+    """On the engine the fused GDN gated norm + FP8 output projection was
+    measured on (Qwen3.5-397B-A17B on TPU7x), route the GDN layers of every
+    model vLLM's loader finishes through it
+    (``ops/gated_norm_quant_op.install_after_loading``).
+
+    Registered as a model-specific patch (``patch_registry``). Returns False
+    until such a model config is available, so other models, Qwen3-Next
+    (which shares the GDN layer class) among them, never install it.
+    """
+    if getattr(model_config, "architectures", None) is None:
+        return False
+    if not settings.is_qwen3_5(model_config) or not _is_calibrated(model_config):
+        return False
+    # Imported here: the bridge imports this module for the rule.
+    from vllm_torchtpu.models.qwen3_5.ops import gated_norm_quant_op as bridge
+
+    bridge.install_after_loading()
     return None
 
 

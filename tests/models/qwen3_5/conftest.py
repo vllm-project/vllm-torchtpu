@@ -11,11 +11,10 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Experimental gated RMS norm fused with the next linear's fp8 quantization."""
+"""Shared fixtures of the Qwen3.5 model tests."""
 
-from vllm_torchtpu.kernels.experimental.gated_norm_quant.kernel import (
-    gated_norm_quant,
-    reference,
+# The real GDN layer fixtures, for the fused gated-norm op's tests.
+from tests.layers.adapter.gdn_fixtures import (  # noqa: F401
+    _empty_shared_gdn_ops,
+    make_gdn_attention,
 )
-
-__all__ = ["gated_norm_quant", "reference"]

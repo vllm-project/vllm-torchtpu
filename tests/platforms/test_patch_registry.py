@@ -246,6 +246,7 @@ def test_manifest_preserves_lifecycle_dependencies():
         "maybe_patch_qwen2",
         "maybe_patch_qwen3_5_attn_moe_overlap",
         "maybe_install_fused_qk_norm_rope",
+        "maybe_install_fused_gdn_norm_quant",
     ]
     assert "patch_moe_expert_write_staging" in stages["worker_init"]
 
