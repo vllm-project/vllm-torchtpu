@@ -16,7 +16,7 @@
 
 Usage:
     check_regression.py --mode <perf|eval> --results-dir <dir> --baseline <baseline.json> [--tolerance 0.05]
-    check_regression.py --mode perf --results-dir <dir> --roofline-targets <targets.json> --config-name <config> [--chips <N>] [--min-roofline-ratio 0.8]
+    check_regression.py --mode perf --results-dir <dir> --roofline-targets <targets.json> --config-name <config> [--chips <N>] [--min-roofline-ratio 0.05]
     check_regression.py --mode <perf|eval> --calibrate --results-dir <dir> [<dir2> ...]
     check_regression.py --mode update [--baseline <new.json>] [--previous-baseline <old.json>]
 """  # noqa: E501
@@ -40,7 +40,7 @@ if _SCRIPT_DIR not in sys.path:
 
 import baseline_policy  # noqa: E402
 import roofline_gate  # noqa: E402
-from baseline_policy import FLOAT_EPSILON  # noqa: E402
+from baseline_policy import COMPLETION_FLOOR_RATIO, FLOAT_EPSILON  # noqa: E402
 
 
 class Metric(NamedTuple):
@@ -66,8 +66,6 @@ GATED_METRICS = [
         ("output_throughput",),
     ),
 ]
-
-COMPLETION_FLOOR_RATIO = 0.95
 
 RESULT_FILENAME_RE = re.compile(r"^isl(\d+)_osl(\d+)_c(\d+)\.json$")
 
@@ -123,8 +121,14 @@ def load_perf_results(results_dir: Path) -> dict[str, dict]:
         key = key_from_filename(f.name)
         if key is None:
             continue
-        with f.open() as fh:
-            out[key] = json.load(fh)
+        try:
+            with f.open() as fh:
+                data = json.load(fh)
+        except (OSError, ValueError) as e:
+            raise ValueError(f"cannot read {f}: {e}") from e
+        if not isinstance(data, dict):
+            raise ValueError(f"cannot read {f}: expected a JSON object")
+        out[key] = data
     return out
 
 
@@ -531,7 +535,18 @@ def _run_update(parser: argparse.ArgumentParser, args: argparse.Namespace) -> in
 def _run_perf_check(
     parser: argparse.ArgumentParser, args: argparse.Namespace, tolerance: float
 ) -> int:
-    roofline_gate.validate_roofline_flags(parser, args)
+    if args.roofline_targets is None:
+        for flag, value in (
+            ("--config-name", args.config_name),
+            ("--chips", args.chips),
+            ("--min-roofline-ratio", args.min_roofline_ratio),
+        ):
+            if value is not None:
+                parser.error(f"{flag} requires --roofline-targets")
+    elif not args.config_name:
+        parser.error("--config-name is required with --roofline-targets")
+    if args.enforce_unverified_rooflines and args.min_roofline_ratio is None:
+        parser.error("--enforce-unverified-rooflines requires --min-roofline-ratio")
 
     not_modeled = None
     resolved_roofline: roofline_gate.ResolvedRoofline | None = None

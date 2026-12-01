@@ -33,6 +33,9 @@ from typing import Any, NamedTuple
 # error (e.g. 0.88 - 0.90 == -0.020000000000000018, not -0.02).
 FLOAT_EPSILON = 1e-9
 
+# Minimum fraction of requests that must complete for a gated perf cell to pass.
+COMPLETION_FLOOR_RATIO = 0.95
+
 POLICY_KEY = "_policy"
 DEVELOPMENT = "development"
 FROZEN = "frozen"

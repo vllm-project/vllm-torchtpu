@@ -27,7 +27,7 @@ if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
 import baseline_policy  # noqa: E402
-from baseline_policy import FLOAT_EPSILON  # noqa: E402
+from baseline_policy import COMPLETION_FLOOR_RATIO, FLOAT_EPSILON  # noqa: E402
 
 ROOFLINE_CELL_STATUSES = ("ok", "unverified", "oom")
 ROOFLINE_ARG_NAMES = frozenset(
@@ -66,7 +66,7 @@ def add_roofline_args(parser: argparse.ArgumentParser) -> None:
         type=float,
         default=None,
         help="Perf check mode: minimum fraction of roofline throughput required "
-        "(for example 0.8). Advisory when omitted.",
+        "(for example 0.04). Advisory when omitted.",
     )
     parser.add_argument(
         "--enforce-unverified-rooflines",
@@ -74,25 +74,6 @@ def add_roofline_args(parser: argparse.ArgumentParser) -> None:
         help="Perf check mode: enforce --min-roofline-ratio on status=='unverified' "
         "roofline cells too.",
     )
-
-
-def validate_roofline_flags(
-    parser: argparse.ArgumentParser, args: argparse.Namespace
-) -> None:
-    """Enforce companion-flag requirements for roofline flags."""
-    if args.roofline_targets is None:
-        for flag, value in (
-            ("--config-name", args.config_name),
-            ("--chips", args.chips),
-        ):
-            if value is not None:
-                parser.error(f"{flag} requires --roofline-targets")
-    elif not args.config_name:
-        parser.error("--config-name is required with --roofline-targets")
-    if args.min_roofline_ratio is not None and args.roofline_targets is None:
-        parser.error("--min-roofline-ratio requires --roofline-targets")
-    if args.enforce_unverified_rooflines and args.min_roofline_ratio is None:
-        parser.error("--enforce-unverified-rooflines requires --min-roofline-ratio")
 
 
 class RooflineCellTarget(NamedTuple):
@@ -123,6 +104,7 @@ class RooflineRow(NamedTuple):
     ratio: float
     status: str
     failure_reason: str | None = None
+    completion_failure: str | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -314,6 +296,31 @@ def warn_if_chip_count_differs(resolved: ResolvedRoofline) -> None:
         )
 
 
+def _check_cell_completion(result: dict[str, Any]) -> str | None:
+    """Return a failure detail when `completed` falls below the floor, or None."""
+    if "num_prompts" not in result:
+        return "missing num_prompts"
+    raw_prompts = result.get("num_prompts")
+    num_prompts = finite_number(raw_prompts)
+    if num_prompts is None or num_prompts <= 0:
+        return f"invalid num_prompts ({raw_prompts!r})"
+    raw_completed = result.get("completed")
+    completed = finite_number(raw_completed)
+    if completed is None or completed < 0:
+        return (
+            f"completed=invalid ({raw_completed!r}) for "
+            f"num_prompts={num_prompts:g} "
+            f"target>={COMPLETION_FLOOR_RATIO * 100:.2f}%"
+        )
+    ratio = completed / num_prompts
+    if ratio + FLOAT_EPSILON < COMPLETION_FLOOR_RATIO:
+        return (
+            f"completed={completed:g}/{num_prompts:g} ({ratio * 100:.2f}%) "
+            f"target>={COMPLETION_FLOOR_RATIO * 100:.2f}%"
+        )
+    return None
+
+
 def check_roofline(
     results: dict[str, dict[str, Any]],
     cells: dict[str, RooflineCellTarget],
@@ -386,13 +393,28 @@ def check_roofline(
             continue
         actual_per_chip = measured / num_chips
         ratio = actual_per_chip / cell.output_token_throughput_per_chip
+        completion_failure: str | None = None
         if not gated:
             status = "ADVISORY (unverified)" if unverified else "ADVISORY"
         else:
             assert min_ratio is not None
-            ok = ratio + FLOAT_EPSILON >= min_ratio
-            suffix = " (unverified)" if unverified else ""
-            status = f"{'PASS' if ok else 'FAIL'}{suffix}"
+            completion_failure = _check_cell_completion(results[key])
+            tput_ok = ratio + FLOAT_EPSILON >= min_ratio
+            if completion_failure is not None and not tput_ok:
+                status = (
+                    "FAIL (throughput, incomplete, unverified)"
+                    if unverified
+                    else "FAIL (throughput, incomplete)"
+                )
+            elif completion_failure is not None:
+                status = (
+                    "FAIL (incomplete, unverified)"
+                    if unverified
+                    else "FAIL (incomplete)"
+                )
+            else:
+                suffix = " (unverified)" if unverified else ""
+                status = f"{'PASS' if tput_ok else 'FAIL'}{suffix}"
         rows.append(
             RooflineRow(
                 key,
@@ -401,6 +423,7 @@ def check_roofline(
                 cell.output_token_throughput_per_chip,
                 ratio,
                 status,
+                completion_failure=completion_failure,
             )
         )
 
@@ -446,7 +469,8 @@ def format_roofline_failures(
                 f"target>={min_target:.2f} tok/s/chip "
                 f"({min_ratio * 100:.2f}% of {row.target_per_chip:.2f})"
             )
-        else:
+            continue
+        if row.ratio + FLOAT_EPSILON < min_ratio:
             lines.append(
                 f"FAILED: config={result.config_name} cell={row.cell} "
                 f"metric={row.metric} "
@@ -454,5 +478,10 @@ def format_roofline_failures(
                 f"({row.ratio * 100:.2f}%) "
                 f"target>={min_target:.2f} tok/s/chip "
                 f"({min_ratio * 100:.2f}% of {row.target_per_chip:.2f})"
+            )
+        if row.completion_failure is not None:
+            lines.append(
+                f"FAILED: config={result.config_name} cell={row.cell} "
+                f"metric=completed {row.completion_failure}"
             )
     return lines

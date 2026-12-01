@@ -18,6 +18,7 @@ import importlib.util
 import json
 import math
 import pathlib
+import re
 import sys
 
 import pytest
@@ -1304,6 +1305,7 @@ def test_cli_rejects_flags_the_mode_does_not_take(
 
 def test_cli_help_renders(monkeypatch, capsys):
     """argparse %-formats each help string, so a bare % in one breaks --help."""
+    monkeypatch.setenv("COLUMNS", "1000")
     with pytest.raises(SystemExit) as exc_info:
         _run_cli(monkeypatch, "--help")
     assert exc_info.value.code == 0
@@ -2111,10 +2113,9 @@ def test_cli_perf_min_roofline_ratio_and_unverified_gate(tmp_path, monkeypatch, 
         "0.8",
     ]
     assert _run_cli(monkeypatch, *base_argv) == 0
-    assert (
-        f"| {target * 0.8:.2f} | {target:.2f} | 80.00% | PASS |"
-        in capsys.readouterr().out
-    )
+    out = capsys.readouterr().out
+    assert f"| {target * 0.8:.2f} | {target:.2f} | 80.00% | PASS |" in out
+    assert out.endswith("PASS: all gated metrics within tolerance.\n")
 
     # 70.00% of target -> FAIL with config, metric, measured, target.
     _write_perf_cell(run_dir, "isl1024_osl8192_c64", output_throughput=target * 4 * 0.7)
@@ -2165,17 +2166,20 @@ def test_cli_perf_min_roofline_ratio_and_unverified_gate(tmp_path, monkeypatch, 
         "0.8",
     ]
     assert _run_cli(monkeypatch, *unverified_argv) == 0
-    assert "ADVISORY (unverified)" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "ADVISORY (unverified)" in out
+    assert out.endswith("PASS: advisory roofline check complete.\n")
 
     assert (
         _run_cli(monkeypatch, *unverified_argv, "--enforce-unverified-rooflines") == 1
     )
-    err = capsys.readouterr().err
+    captured = capsys.readouterr()
+    assert "| FAIL (unverified) |" in captured.out
     assert (
         "FAILED: config=unverified-cfg cell=isl8192_osl1024_c1 "
         "metric=output_token_throughput_per_chip "
         "measured=100.00 tok/s/chip (50.00%) "
-        "target>=160.00 tok/s/chip (80.00% of 200.00)" in err
+        "target>=160.00 tok/s/chip (80.00% of 200.00)" in captured.err
     )
 
 
@@ -2221,6 +2225,18 @@ def test_cli_perf_blocking_roofline_zero_match_and_all_oom_exit_2_without_table(
     assert ret == 2
     assert out == ""
     assert "no non-oom measured cells match roofline targets for 'cfg'" in err
+
+    # Advisory mode (without --min-roofline-ratio or --baseline) exits 0 on
+    # both zero-match and oom-only directories.
+    ret, out, err = roofline_run("cfg", results=mismatch_dir)
+    assert (ret, err) == (0, "")
+    assert "| (no roofline cell) |" in out
+    assert out.endswith(_ROOFLINE_PASS)
+
+    ret, out, err = roofline_run("cfg", results=oom_dir)
+    assert (ret, err) == (0, "")
+    assert "| SKIP (oom) |" in out
+    assert out.endswith(_ROOFLINE_PASS)
 
 
 def test_cli_perf_blocking_roofline_fails_gated_cells_without_results(roofline_run):
@@ -2388,3 +2404,211 @@ def test_cli_perf_combined_baseline_and_roofline_gates(
     if expected_rc == 0:
         assert err == ""
         assert out.endswith("PASS: all gated metrics within tolerance.\n")
+
+
+def test_cli_perf_truncated_result_file_exits_2_with_filename(
+    tmp_path, monkeypatch, capsys
+):
+    """A truncated perf JSON names the file in ValueError and exits 2."""
+    results_dir = tmp_path / "results"
+    results_dir.mkdir()
+    bad_file = results_dir / "isl1024_osl1024_c1.json"
+    bad_file.write_text('{"output_throughput": 100.0,\n')
+    with pytest.raises(ValueError, match=f"cannot read {re.escape(str(bad_file))}: "):
+        check_regression.load_perf_results(results_dir)
+
+    baseline_file = tmp_path / "perf.baseline.json"
+    baseline_file.write_text(
+        json.dumps({"isl1024_osl1024_c1": {"output_token_throughput": 100.0}})
+    )
+    ret = _run_cli(
+        monkeypatch,
+        "--mode", "perf",
+        "--results-dir", str(results_dir),
+        "--baseline", str(baseline_file),
+    )  # fmt: skip
+    captured = capsys.readouterr()
+    assert ret == 2
+    assert captured.out == ""
+    assert captured.err.startswith(f"ERROR: cannot read {bad_file}: ")
+
+    bad_file.write_text("[]")
+    with pytest.raises(
+        ValueError, match=f"cannot read {re.escape(str(bad_file))}: expected a JSON"
+    ):
+        check_regression.load_perf_results(results_dir)
+
+
+def test_cli_perf_blocking_roofline_checks_completion_floor(roofline_run, tmp_path):
+    """Gated roofline cells fail below COMPLETION_FLOOR_RATIO * num_prompts."""
+    results_dir = tmp_path / "completion"
+    # Populate the second gated cell in _TARGETS ("cfg") cleanly.
+    _write_perf_cell(results_dir, "isl1024_osl1024_c8", output_throughput=2000.0)
+
+    # 3/64 completed with 80% throughput fails the blocking gate.
+    _write_perf_cell(
+        results_dir,
+        "isl1024_osl1024_c1",
+        output_throughput=3200.0,
+        completed=3,
+        num_prompts=64,
+    )
+    ret, out, err = roofline_run(
+        "cfg", "--min-roofline-ratio", "0.8", results=results_dir
+    )
+    assert ret == 1
+    assert "| 800.00 | 1000.00 | 80.00% | FAIL (incomplete) |" in out
+    assert (
+        err == "FAILED: config=cfg cell=isl1024_osl1024_c1 metric=completed "
+        "completed=3/64 (4.69%) target>=95.00%\n"
+    )
+
+    # Advisory mode (no --min-roofline-ratio) does not fail on incomplete cells.
+    ret, out, err = roofline_run("cfg", results=results_dir)
+    assert (ret, err) == (0, "")
+    assert "| 800.00 | 1000.00 | 80.00% | ADVISORY |" in out
+
+    # Failing both throughput and completion reports both FAILED lines and
+    # labels the row FAIL (throughput, incomplete).
+    _write_perf_cell(
+        results_dir,
+        "isl1024_osl1024_c1",
+        output_throughput=2000.0,
+        completed=3,
+        num_prompts=64,
+    )
+    ret, out, err = roofline_run(
+        "cfg", "--min-roofline-ratio", "0.8", results=results_dir
+    )
+    assert ret == 1
+    assert "| 500.00 | 1000.00 | 50.00% | FAIL (throughput, incomplete) |" in out
+    assert "metric=output_token_throughput_per_chip" in err
+    assert "metric=completed completed=3/64 (4.69%) target>=95.00%" in err
+
+    # Same combined failure on an enforced unverified cell appends unverified.
+    _write_perf_cell(
+        results_dir,
+        "isl1024_osl1024_c2",
+        output_throughput=400.0,
+        completed=3,
+        num_prompts=64,
+    )
+    ret, out, err = roofline_run(
+        "cfg",
+        "--min-roofline-ratio",
+        "0.8",
+        "--enforce-unverified-rooflines",
+        results=results_dir,
+    )
+    assert ret == 1
+    assert (
+        "| 100.00 | 200.00 | 50.00% | FAIL (throughput, incomplete, unverified) |"
+        in out
+    )
+    (results_dir / "isl1024_osl1024_c2.json").unlink()
+
+    # 60/64 (93.75%) still fails; 61/64 (95.31%) passes.
+    _write_perf_cell(
+        results_dir,
+        "isl1024_osl1024_c1",
+        output_throughput=3200.0,
+        completed=60,
+        num_prompts=64,
+    )
+    ret, _, err = roofline_run(
+        "cfg", "--min-roofline-ratio", "0.8", results=results_dir
+    )
+    assert ret == 1
+    assert "completed=60/64 (93.75%) target>=95.00%" in err
+
+    _write_perf_cell(
+        results_dir,
+        "isl1024_osl1024_c1",
+        output_throughput=3200.0,
+        completed=61,
+        num_prompts=64,
+    )
+    ret, out, err = roofline_run(
+        "cfg", "--min-roofline-ratio", "0.8", results=results_dir
+    )
+    assert (ret, err) == (0, "")
+    assert "| 800.00 | 1000.00 | 80.00% | PASS |" in out
+    assert out.endswith("PASS: all gated metrics within tolerance.\n")
+
+    # Missing num_prompts fails closed when gated, but stays ADVISORY when ungated.
+    (results_dir / "isl1024_osl1024_c1.json").write_text(
+        json.dumps({"output_throughput": 3200.0, "completed": 64})
+    )
+    ret, out, err = roofline_run(
+        "cfg", "--min-roofline-ratio", "0.8", results=results_dir
+    )
+    assert ret == 1
+    assert "| 800.00 | 1000.00 | 80.00% | FAIL (incomplete) |" in out
+    assert (
+        err == "FAILED: config=cfg cell=isl1024_osl1024_c1 metric=completed "
+        "missing num_prompts\n"
+    )
+
+    ret, out, err = roofline_run("cfg", results=results_dir)
+    assert (ret, err) == (0, "")
+    assert "| 800.00 | 1000.00 | 80.00% | ADVISORY |" in out
+
+    # Missing completed or non-positive num_prompts also fails when gated.
+    (results_dir / "isl1024_osl1024_c1.json").write_text(
+        json.dumps({"output_throughput": 3200.0, "num_prompts": 64})
+    )
+    ret, _, err = roofline_run(
+        "cfg", "--min-roofline-ratio", "0.8", results=results_dir
+    )
+    assert ret == 1
+    assert "completed=invalid (None) for num_prompts=64 target>=95.00%" in err
+
+    (results_dir / "isl1024_osl1024_c1.json").write_text(
+        json.dumps({"output_throughput": 3200.0, "completed": 0, "num_prompts": 0})
+    )
+    ret, _, err = roofline_run(
+        "cfg", "--min-roofline-ratio", "0.8", results=results_dir
+    )
+    assert ret == 1
+    assert "invalid num_prompts (0)" in err
+
+
+def test_cli_perf_blocking_roofline_shipped_v7x_baselines_pass(
+    tmp_path, monkeypatch, capsys
+):
+    """All 4 checked-in modeled v7x baselines clear --min-roofline-ratio 0.04."""
+    v7x_dir = _ROOFLINE_TARGETS_PATH.parent
+    shipped = roofline_gate.load_roofline_targets(_ROOFLINE_TARGETS_PATH)
+    assert len(shipped.targets) == 4
+    for config_name in sorted(shipped.targets):
+        baseline_path = v7x_dir / f"{config_name}.baseline.json"
+        baseline = baseline_policy.load_json_object(baseline_path)
+        results_dir = tmp_path / config_name
+        results_dir.mkdir()
+        for cell_key, metrics in baseline_policy.gated_entries(baseline).items():
+            (results_dir / f"{cell_key}.json").write_text(
+                json.dumps(
+                    {
+                        "output_throughput": metrics["output_token_throughput"],
+                        "completed": metrics["completed"],
+                        "num_prompts": metrics["num_prompts"],
+                    }
+                )
+            )
+        ret = _run_cli(
+            monkeypatch,
+            "--mode",
+            "perf",
+            "--results-dir",
+            str(results_dir),
+            "--roofline-targets",
+            str(_ROOFLINE_TARGETS_PATH),
+            "--config-name",
+            config_name,
+            "--min-roofline-ratio",
+            "0.04",
+        )
+        captured = capsys.readouterr()
+        assert ret == 0, f"{config_name} failed:\n{captured.out}\n{captured.err}"
+        assert captured.err == ""
+        assert captured.out.endswith("PASS: all gated metrics within tolerance.\n")

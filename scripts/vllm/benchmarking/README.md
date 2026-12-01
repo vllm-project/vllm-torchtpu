@@ -107,13 +107,23 @@ The report stays advisory (`exit 0`) until `--min-roofline-ratio` is passed.
   chip count (`--chips <N>`, or else the config's `num_chips`). When an explicit
   chip count differs from the modeled `num_chips`, a `NOTE:` line is printed to
   stderr.
-- Add `--min-roofline-ratio <float>` (for example `0.8`) to turn the roofline
+- Add `--min-roofline-ratio <float>` (for example `0.04`) to turn the roofline
   report into a blocking gate on `status == "ok"` cells. Cells with
   `status == "unverified"` stay advisory unless `--enforce-unverified-rooflines`
   is also passed. A gated cell fails the gate when it has no result file, like
-  a baseline cell with no result, or when its `output_throughput` is missing,
-  negative, or non-finite. If no non-`oom` measured cell matches a target cell
-  in blocking mode, the run exits `2` before printing any table.
+  a baseline cell with no result, when its `output_throughput` is missing,
+  negative, or non-finite, or when `num_prompts` is missing or non-positive or
+  `completed` is missing, invalid, or below 95% (`COMPLETION_FLOOR_RATIO`) of
+  `num_prompts` (`FAIL (incomplete)`, or `FAIL (throughput, incomplete)` when
+  both throughput and completion fail, with `, unverified` appended when
+  `--enforce-unverified-rooflines` gates an unverified cell). If no non-`oom`
+  measured cell matches a target cell in blocking mode, the run exits `2`
+  before printing any table.
+- Checked-in v7x baselines currently reach `5.52%` to `17.67%` of the
+  hard-floor roofline targets on `qwen3.5-397b-fp8-tp1-dp8-ep` (`4.78%` to
+  `17.67%` across all four modeled v7x baselines). Pick a
+  `--min-roofline-ratio` that your config's healthy baseline clears (for
+  example `0.04` below).
 - A measured cell is listed as `SKIP` when the config has no target for it,
   when its target has `status` `oom`, or (when the cell is not gated) when its
   result has a missing, negative, or non-finite `output_throughput`. A
@@ -137,7 +147,7 @@ python3 scripts/vllm/benchmarking/check_regression.py \
   --roofline-targets scripts/vllm/benchmarking/baselines/perf/v7x/roofline_targets.json \
   --config-name qwen3.5-397b-fp8-tp1-dp8-ep \
   --chips 4 \
-  --min-roofline-ratio 0.8
+  --min-roofline-ratio 0.04
 ```
 
 ### Accuracy (`--mode eval`)
