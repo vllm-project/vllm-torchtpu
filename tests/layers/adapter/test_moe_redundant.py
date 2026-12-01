@@ -114,6 +114,16 @@ def test_explicit_placement_and_fitted_builtin():
         assert len(set(plan.rep_logical)) == 64, key
 
 
+def test_low_token_rx2_builtin():
+    # Two copies per rank for the MoE layers L3..L59, fitted for decode
+    # steps of at most 48 tokens.
+    fitted = rx._load_source("builtin:minimax_m31_agentx_perm_r5_rx2_lowt")
+    assert sorted(fitted) == sorted(f"L{i}" for i in range(3, 60))
+    for key, value in fitted.items():
+        plan = rx.explicit_placement(128, 8, 2, value["rep"])
+        assert len(set(plan.rep_logical)) == 16, key
+
+
 # --------------------------------------------------------------------------
 # Router remap
 # --------------------------------------------------------------------------
