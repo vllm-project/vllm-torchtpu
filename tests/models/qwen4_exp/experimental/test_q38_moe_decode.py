@@ -46,15 +46,14 @@ def test_unarmed_forward_returns_none_and_no_moe_layer_arms_nothing(monkeypatch)
     assert bridge.arm_model(torch.nn.Linear(1, 1), "draft model") == 0
 
 
-def test_arm_model_stands_down_for_the_shared_flag(monkeypatch):
-    import vllm_torchtpu.envs as envs
-
-    monkeypatch.setenv("FUSED_MOE_DECODE_KERNEL", "1")
-    assert envs.FUSED_MOE_DECODE_KERNEL is True
+def test_arm_model_needs_the_switch(monkeypatch):
+    """The served reference arms only under FUSED_MOE_DECODE_KERNEL: unset, the
+    model is not walked."""
+    monkeypatch.delenv("FUSED_MOE_DECODE_KERNEL", raising=False)
 
     class Model(torch.nn.Module):
         def modules(self):
-            raise AssertionError("arm_model walked the model under the shared flag")
+            raise AssertionError("arm_model walked the model without the switch")
 
     assert bridge.arm_model(Model()) == 0
 
