@@ -61,6 +61,9 @@ from vllm_torchtpu.spec_decode.utils import (
 )
 from vllm_torchtpu.utils import synchronize_tensors
 
+from .. import envs
+from .shard_argmax import attach_fp8_head, greedy_draft_token
+
 # Sentinel for rejected / padding slots in the rejection-sampler output (and the
 # async substitution tensors). Matches RejectionSampler.PLACEHOLDER_TOKEN_ID and
 # the async runner's INVALID_TOKEN_ID.
@@ -475,6 +478,13 @@ class Eagle3Proposer(_SharedEagle3Proposer):
             self._draft_tp_matches_target,
             materialize_if_mismatched=False,
         )
+        if envs.VLLM_TPU_DRAFT_LM_HEAD_FP8:
+            if not attach_fp8_head(self.draft_model):
+                raise ValueError(
+                    "VLLM_TPU_DRAFT_LM_HEAD_FP8 needs VLLM_TPU_DRAFT_SHARD_ARGMAX "
+                    "and a vocab-parallel draft lm_head over the TP group"
+                )
+            logger.info("MTP draft greedy token reads an FP8 lm_head shard copy.")
         if self.speculative_config.method == "eagle3":
             # Lazy + guarded: only eagle3 needs this vLLM internal, so a wrong vLLM
             # checkout shouldn't break unrelated TPU runs at import time.
@@ -1355,9 +1365,7 @@ class Eagle3Proposer(_SharedEagle3Proposer):
             # No draft->target mapping table. Upstream compute_logits then asserts
             # the head is already target-vocab-width, so plain argmax yields
             # target ids.
-            return (
-                self.draft_model.compute_logits(hidden).argmax(dim=-1).to(torch.int32)
-            )
+            return greedy_draft_token(self.draft_model, hidden)
         draft_id = self.draft_model.logits_processor(
             self.draft_model.lm_head, hidden
         ).argmax(dim=-1)
@@ -1421,7 +1429,9 @@ class Eagle3Proposer(_SharedEagle3Proposer):
         indices = indices.clamp_min(0)
         positions_carry = torch.index_select(positions, positions.ndim - 1, indices)
         d2t = getattr(self.draft_model, "draft_id_to_target_id", None)
-        if d2t is None:
+        if d2t is None and envs.VLLM_TPU_DRAFT_CARRY_SHARD_ARGMAX:
+            token = greedy_draft_token(self.draft_model, last_hidden)
+        elif d2t is None:
             token = (
                 self.draft_model.compute_logits(last_hidden)
                 .argmax(dim=-1)

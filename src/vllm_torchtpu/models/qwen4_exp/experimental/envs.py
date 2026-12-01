@@ -257,6 +257,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
         case_sensitive=False,
     ),
     "VLLM_TPU_DIRECT_DISPATCH": env_bool("VLLM_TPU_DIRECT_DISPATCH"),
+    "VLLM_TPU_DRAFT_CARRY_SHARD_ARGMAX": env_bool(
+        "VLLM_TPU_DRAFT_CARRY_SHARD_ARGMAX", default=False
+    ),
+    "VLLM_TPU_DRAFT_LM_HEAD_FP8": env_bool("VLLM_TPU_DRAFT_LM_HEAD_FP8", default=False),
+    "VLLM_TPU_DRAFT_SHARD_ARGMAX": env_bool(
+        "VLLM_TPU_DRAFT_SHARD_ARGMAX", default=False
+    ),
     "VLLM_TPU_FUSED_READ_OFFSET_UPDATE": env_bool(
         "VLLM_TPU_FUSED_READ_OFFSET_UPDATE", default=True
     ),
