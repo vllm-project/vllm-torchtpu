@@ -57,8 +57,10 @@ from vllm_torchtpu.models.minimax_m3.kernels import (  # noqa: E402
     msa_fp4,
 )
 
-DCP, PAGE, D, HQ, G, TOPK, ROWS, RANK, ROW0 = 4, 128, 128, 32, 2, 16, 8, 1, 4
-PPS_SEQ = 2048  # 1M tokens / (DCP * PAGE)
+PAGE, D, TOPK, ROWS, RANK, ROW0 = 128, 128, 16, 8, 1, 4
+# --dcp 4 (c48 / c64): 2 KV heads a rank, 32 query heads; --dcp 2 (c4 / c16 /
+# c32): 1 KV head, 16 query heads. Table: 1M tokens / (DCP * PAGE) a sequence.
+DCP, G, HQ, PPS_SEQ, MAX_SEQS = 4, 2, 32, 2048, 64
 K16 = "rls+one+k2560"
 VARIANTS = {
     "base": {"K16": K16, "OPT": ""},
@@ -79,6 +81,8 @@ def _parse():
     p.add_argument("--ctx", default="100000:150000")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--smoke", action="store_true", help="CPU interpret, tiny")
+    p.add_argument("--dcp", type=int, default=4, choices=(2, 4))
+    p.add_argument("--max-seqs", type=int, default=0, help="table rows (0: 64 / 32)")
     return p.parse_args()
 
 
@@ -87,7 +91,7 @@ def build(args, num_tokens, pool, rng):
     lo, hi = (int(x) for x in args.ctx.split(":"))
     ctx = rng.integers(lo, hi + 1, reqs)
     seq_lens = ctx + ROWS
-    max_seqs = max(reqs, 64)
+    max_seqs = max(reqs, MAX_SEQS)
     mine = -(-seq_lens // (DCP * PAGE))  # this rank's logical pages per seq
     num_pages = int(mine.sum()) + 1
     tables = np.zeros((max_seqs, PPS_SEQ), np.int32)
@@ -182,6 +186,10 @@ def run_variant(name, ops, args):
 
 def main():
     args = _parse()
+    global DCP, G, HQ, PPS_SEQ, MAX_SEQS
+    if args.dcp == 2:
+        DCP, G, HQ, PPS_SEQ, MAX_SEQS = 2, 1, 16, 4096, 32
+    MAX_SEQS = args.max_seqs or MAX_SEQS
     msa_attention_lse.MAX_FREE = True
     msa_attention_lse.MXU_MASK = True
     if args.smoke:

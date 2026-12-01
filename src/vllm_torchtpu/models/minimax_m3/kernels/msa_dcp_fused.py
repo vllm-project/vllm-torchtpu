@@ -62,6 +62,36 @@ from vllm_torchtpu.models.minimax_m3.kernels import (
 from vllm_torchtpu.models.minimax_m3.kernels import page_table as page_table_lib
 
 FUSED_ENV = "TPU_MINIMAX_M3_DCP_FUSED_DECODE_MAX_TOKENS"
+# TPU_MINIMAX_M3_DCP_FUSED_DECODE_OPT ("+" / "," separated; empty = off, the
+# default), read when a program is traced:
+#   rows: the page table stays out of SMEM (no scalar prefetch of the whole
+#     table, ~8.5 us a call at 512 KiB); each page group copies its table
+#     rows into an SMEM ring a group ahead (`msa_attention_lse._kernel`'s
+#     `table_rows`, as the streamed unfused calls do).
+#   pair: one-group tiles run two at a time (`msa_attention_lse._pair_loop`,
+#     a ring of 4 group slots); with "rows" its table rows stream too.
+# The same pages into the same slots and the same per-tile softmax: bitwise.
+FUSED_OPT_ENV = "TPU_MINIMAX_M3_DCP_FUSED_DECODE_OPT"
+_FUSED_OPT_ITEMS = ("rows", "pair")
+
+
+def fused_opt(spec: str | None = None) -> frozenset:
+    """`FUSED_OPT_ENV` (or `spec`) as a set of items."""
+    import os
+
+    if spec is None:
+        spec = os.environ.get(FUSED_OPT_ENV, "")
+    items = frozenset(
+        x.strip() for x in spec.replace("+", ",").split(",") if x.strip()
+    )
+    bad = items - frozenset(_FUSED_OPT_ITEMS)
+    if bad:
+        raise ValueError(f"{FUSED_OPT_ENV}={spec!r}: unknown items {sorted(bad)}")
+    if items:
+        msa_attention_lse._proof(
+            FUSED_OPT_ENV, f"MSA fused DCP-2 decode options {sorted(items)}"
+        )
+    return items
 # The fused call's barrier semaphore (the DCP pair's exchange kernels and the
 # TP all-reduce use 0 too: every use waits for data its partner sends after
 # its own barrier, so the counts cannot run ahead).
@@ -129,10 +159,20 @@ def _device(axis, device, interpret):
     return device if interpret else {axis: device}
 
 
-def _kernel(*refs, fp4: bool, selection: str = "candidates", **kwargs):
+def _kernel(
+    *refs, fp4: bool, selection: str = "candidates", rows: bool = False, **kwargs
+):
     """`_body` with the 4-bit-only refs (scale pages, hadamard, scale page
     buffers) absent for 8/16-bit caches, and the selection output present
-    only for selection "return"."""
+    only for selection "return". `rows`: the page table is the input after
+    `base_ref` (HBM), not a scalar prefetch, and the last three scratch refs
+    are the table-row ring (rows, semaphores, windows)."""
+    if rows:
+        kwargs["table_rows"] = refs[-3:]
+        refs = refs[:-3]
+        rank_ref, head_ref, offset_ref = refs[:3]
+        ins = refs[3:]
+        refs = (rank_ref, ins[5], head_ref, offset_ref, *ins[:5], *ins[6:])
     n_in = 8 if fp4 else 6
     n_out = 2 if selection == "return" else 1
     prefetch, inputs = refs[:4], refs[4 : 4 + n_in]
@@ -192,6 +232,8 @@ def _body(
     scale_row0: int = 0,
     selection: str = "candidates",
     sel_out_ref=None,  # [T, topk] i32, selection "return"
+    table_rows=None,
+    pair: bool = False,
 ):
     """``selection`` (MSA index reuse, `msa_dcp.SELECTIONS`): "candidates"
     as served; "return" also writes the merged selection to `sel_out_ref`
@@ -313,6 +355,8 @@ def _body(
         carry_full_width=True,
         pages_per_step=pages_per_step,
         precision=msa_attention_lse.max_free_levers(),
+        table_rows=table_rows,
+        pair=pair,
     )
 
     # 4. The partner's heads' partial and every LSE go to the partner.
@@ -439,6 +483,26 @@ def fused_attend_and_merge(
     group_heads = 2 * num_heads
     rows = group_heads * _BLOCK_Q
     ring = 1 + (msa_attention_lse._FP4_PREFETCH if scale_cache is not None else 1)
+    opt = fused_opt()
+    pair = "pair" in opt
+    if pair:  # `_pair_loop`: two running groups + two in flight
+        ring = 4
+    table = page_table_lib.prefetch(block_tables, kv_cache.shape[0])
+    rows_short = table.shape[0] % msa_attention_lse._TABLE_ROW
+    rows = "rows" in opt and not (rows_short and page_table_lib.is_packed(table))
+    if rows and rows_short:
+        table = jnp.pad(table, (0, msa_attention_lse._TABLE_ROW - rows_short))
+    rows_scratch = (
+        [
+            pltpu.SMEM(
+                (ring * pages_per_step * msa_attention_lse._TABLE_ROW,), table.dtype
+            ),
+            pltpu.SemaphoreType.DMA((ring,)),
+            pltpu.SMEM((2 * ring,), jnp.int32),
+        ]
+        if rows
+        else []
+    )
     fp4 = scale_cache is not None
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
     hbm = pl.BlockSpec(memory_space=pl.ANY)
@@ -451,9 +515,11 @@ def fused_attend_and_merge(
         else []
     )
     grid_spec = pltpu.PrefetchScalarGridSpec(
-        num_scalar_prefetch=4,
+        num_scalar_prefetch=3 if rows else 4,
         grid=(1,),
-        in_specs=[vmem] * 5 + ([hbm, hbm, vmem] if fp4 else [hbm]),
+        in_specs=[vmem] * 5
+        + ([hbm] if rows else [])
+        + ([hbm, hbm, vmem] if fp4 else [hbm]),
         out_specs=(vmem, vmem) if selection == "return" else vmem,
         scratch_shapes=[
             pltpu.VMEM((group_heads, num_tokens, head_dim), q.dtype),
@@ -483,6 +549,7 @@ def fused_attend_and_merge(
             pltpu.SemaphoreType.DMA((4,)),
             pltpu.SemaphoreType.DMA((4,)),
             pltpu.SemaphoreType.DMA((1,)),
+            *rows_scratch,
         ],
     )
     out_shape = jax.ShapeDtypeStruct((num_tokens, num_heads * head_dim), q.dtype)
@@ -497,6 +564,8 @@ def fused_attend_and_merge(
             _kernel,
             fp4=fp4,
             selection=selection,
+            rows=rows,
+            pair=pair,
             axis=axis,
             sm_scale=sm_scale,
             topk=topk,
@@ -514,7 +583,7 @@ def fused_attend_and_merge(
         name="minimax_m3_msa_dcp_fused_decode",
     )(
         rank,
-        page_table_lib.prefetch(block_tables, kv_cache.shape[0]),
+        *(() if rows else (table,)),
         jnp.zeros((2,), jnp.int32),
         jnp.zeros((1,), jnp.int32),
         q,
@@ -522,6 +591,7 @@ def fused_attend_and_merge(
         local_page[:, None],
         local_limit[:, None],
         base[:, None],
+        *((table,) if rows else ()),
         kv_cache,
         *((scale_cache, hadamard.astype(q.dtype)) if fp4 else ()),
     )

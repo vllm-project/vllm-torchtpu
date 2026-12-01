@@ -24,6 +24,7 @@ over the layer's own page.
 8 verify rows per request over the given contexts, then the padding rows.
 """
 
+import os
 import sys
 
 import jax
@@ -177,13 +178,32 @@ def main():
         print("OK")
         return
     want = run(msa_dcp.attend_and_merge, cand)
+    for m in modes:  # TPU_MINIMAX_M3_DCP_FUSED_DECODE_OPT for the fused calls
+        if m.startswith("opt="):
+            os.environ[msa_dcp_fused.FUSED_OPT_ENV] = m[4:]
+    mutate = "mutrows" in modes
+    if mutate:  # a wrong page from the table-row ring must show
+        from vllm_torchtpu.models.minimax_m3.kernels import page_table as pt
+
+        orig, orig_load = pt.from_word, pt.load
+        # `load` (whole-table SMEM path) keeps the right pages; only the
+        # row ring's `from_word` calls see the wrong ones.
+        pt.load = lambda ref, key: orig(ref, key, ref[pt.word_index(ref, key)])
+        pt.from_word = lambda *x: jnp.maximum(orig(*x) - 1, 0)
     if shared:
         own = extra[0]  # [2 * pages, 8, S]: rows 0 / 1 hold this layer's scales
         page = jnp.asarray(rng.uniform(0.5, 3.0, own.shape), jnp.float32)
         page = page.at[:, 6:8].set(own[:, :2])
         extra = (page, extra[1])
         got = run(msa_dcp_fused.fused_attend_and_merge, cand, row0=6)
-        assert np.array_equal(got, run(msa_dcp.attend_and_merge, cand, row0=6))
+        if mutate:
+            pt.from_word, pt.load = orig, orig_load
+        same = np.array_equal(got, run(msa_dcp.attend_and_merge, cand, row0=6))
+        if mutate:
+            assert not same, "mutation not detected"
+            print("OK")
+            return
+        assert same
     else:
         got = run(msa_dcp_fused.fused_attend_and_merge, cand)
     rows = np.arange(DCP * num_tokens) % num_tokens

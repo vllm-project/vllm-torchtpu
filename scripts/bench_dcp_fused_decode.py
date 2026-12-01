@@ -69,6 +69,20 @@ def _parse():
     p.add_argument("--json", default="")
     p.add_argument("--xprof", default="")
     p.add_argument("--smoke", action="store_true", help="CPU interpret, tiny shapes")
+    p.add_argument(
+        "--opts",
+        default="",
+        help="extra fused variants: TPU_MINIMAX_M3_DCP_FUSED_DECODE_OPT values "
+        "(comma separated, e.g. rows,pair,pair+rows); bitwise vs the default fused",
+    )
+    p.add_argument(
+        "--max-seqs", type=int, default=0, help="table rows (0: max(reqs, 16))"
+    )
+    p.add_argument(
+        "--table-pages", type=int, default=0,
+        help="table pages per sequence (0: the context's; 4096 = 1M at DCP 2)",
+    )  # fmt: skip
+    p.add_argument("--maxfree", action="store_true", help="served max-free + MXU mask")
     return p.parse_args()
 
 
@@ -89,8 +103,8 @@ def build_step(args, num_tokens, rng):
     ctx = rng.integers(lo, hi + 1, reqs)
     seq_lens = ctx + ROWS
     logical = -(-seq_lens // (2 * PAGE))
-    max_seqs = max(reqs, 16)
-    pps = int(-(-(hi + ROWS) // (2 * PAGE)))
+    max_seqs = args.max_seqs or max(reqs, 16)
+    pps = args.table_pages or int(-(-(hi + ROWS) // (2 * PAGE)))
     num_pages = int(logical.sum()) + 1
     tables = np.zeros((max_seqs, pps), np.int32)
     pages = rng.permutation(np.arange(1, num_pages))
@@ -209,6 +223,11 @@ def program(mesh, num_layers, fused, interpret, fp4):
 
 def main():
     args = _parse()
+    if args.maxfree:
+        from vllm_torchtpu.models.minimax_m3.kernels import msa_attention_lse
+
+        msa_attention_lse.MAX_FREE = True
+        msa_attention_lse.MXU_MASK = True
     if args.smoke:
         args.layers, args.iters, args.ctx = 3, 1, "3000:6000"
     mesh = Mesh(np.asarray(_pair()), (AXIS,))
@@ -223,7 +242,15 @@ def main():
         inputs = build_inputs(mesh, meta, num_pages, q, cands, rng, fp4)
         row = {"tokens": T, "kv": args.kv, "pages_per_rank": num_pages}
         outs = {}
-        for name, fused in (("unfused", False), ("fused", True)):
+        variants = [("unfused", False, ""), ("fused", True, "")] + [
+            ("fused_" + o.replace("+", "_"), True, o) for o in args.opts.split(",") if o
+        ]
+        for name, fused, opt in variants:
+            if opt:
+                os.environ[msa_dcp_fused.FUSED_OPT_ENV] = opt
+            else:
+                os.environ.pop(msa_dcp_fused.FUSED_OPT_ENV, None)
+            jax.clear_caches()
             p1 = program(mesh, 1, fused, args.smoke, fp4)
             pl_ = program(mesh, args.layers, fused, args.smoke, fp4)
 
@@ -236,7 +263,12 @@ def main():
                     samples.append(time.perf_counter() - t0)
                 return statistics.median(samples) * 1e3, min(samples) * 1e3
 
-            (t1, t1m), (tl, tlm) = timed(p1), timed(pl_)
+            try:
+                (t1, t1m), (tl, tlm) = timed(p1), timed(pl_)
+            except Exception as e:  # noqa: BLE001
+                print(f"T {T:4d} {name} ERR {type(e).__name__}: {str(e)[:1500]}", flush=True)
+                row[name] = f"ERR {type(e).__name__}"
+                continue
             slope = (tl - t1) / max(args.layers - 1, 1) * 1e3
             slope_min = (tlm - t1m) / max(args.layers - 1, 1) * 1e3
             outs[name] = np.asarray(pl_(*inputs).astype(jnp.float32))
@@ -251,6 +283,17 @@ def main():
             if args.xprof:
                 with jax.profiler.trace(os.path.join(args.xprof, f"t{T}_{name}")):
                     jax.block_until_ready(pl_(*inputs))
+        for name in outs:
+            if name.startswith("fused_") and "fused" in outs:
+                row[name + "_bitwise_vs_fused"] = bool(
+                    np.array_equal(outs[name], outs["fused"])
+                )
+                row[name + "_saving_ms_per_fwd60"] = (
+                    row["fused"]["us_per_layer"] - row[name]["us_per_layer"]
+                ) * 0.06
+        if "unfused" not in outs or "fused" not in outs:
+            print("DCP2OPT " + json.dumps(row, default=str), flush=True)
+            continue
         a, b = outs["unfused"], outs["fused"]
         row["bitwise"] = bool(np.array_equal(a, b))
         row["differ"] = int(np.sum(a != b))
@@ -265,6 +308,7 @@ def main():
             f"max {row['max_abs']:.3g}, finite {row['finite']})",
             flush=True,
         )
+        print("DCP2OPT " + json.dumps(row, default=str), flush=True)
         results.append(row)
     if args.json:
         with open(args.json, "w") as f:
