@@ -372,6 +372,21 @@ def test_configure_refuses_past_limit(monkeypatch):
     assert msa_attention_lse.max_free_levers() == {"maxfree"}
 
 
+def test_bf16_query_bound(monkeypatch):
+    """fp8 ("qk8") query rounding can push the tiles' bound past the limit
+    while kernels that keep bf16 queries (`msa_prefill_pairs`) stay under it."""
+    for name in ("MAX_FREE", "MXU_MASK", "MAX_FREE_BF16_QUERIES"):
+        monkeypatch.setattr(msa_attention_lse, name, False)
+    assert not msa_attention_lse.configure_max_free(
+        76.7, enabled=True, mxu_mask=True, bf16_query_bound=72.2
+    )
+    assert msa_attention_lse.MAX_FREE_BF16_QUERIES and not msa_attention_lse.MXU_MASK
+    assert msa_attention_lse.configure_max_free(72.2, enabled=True, mxu_mask=True)
+    assert msa_attention_lse.MAX_FREE_BF16_QUERIES
+    msa_attention_lse.configure_max_free(76.7, enabled=False, bf16_query_bound=72.2)
+    assert not msa_attention_lse.MAX_FREE_BF16_QUERIES
+
+
 def test_configure_reads_env(monkeypatch):
     from vllm_torchtpu.models.minimax_m3.experimental import envs
 
@@ -399,9 +414,9 @@ def test_model_hook_off_is_noop(monkeypatch):
         def __init__(self, b):  # no nn.Module state needed
             object.__setattr__(self, "b", b)
 
-        def score_bound(self):
+        def score_bound(self, fp8_queries=True):
             calls.append(self.b)
-            return self.b
+            return self.b if fp8_queries else self.b - 5.0
 
     class Layer:
         def __init__(self, b):
@@ -411,14 +426,16 @@ def test_model_hook_off_is_noop(monkeypatch):
     fake.layers = [Layer(50.0), Layer(70.0), object()]
     got = []
     monkeypatch.setattr(
-        msa_attention_lse, "configure_max_free", lambda b: got.append(b) or True
+        msa_attention_lse,
+        "configure_max_free",
+        lambda b, bf16_query_bound=None: got.append((b, bf16_query_bound)) or True,
     )
     monkeypatch.setattr(envs, "TPU_MINIMAX_M3_MSA_MAX_FREE", False, raising=False)
     model_mod.MiniMaxM3Model._configure_max_free(fake)
     assert calls == [] and got == []
     monkeypatch.setattr(envs, "TPU_MINIMAX_M3_MSA_MAX_FREE", True, raising=False)
     model_mod.MiniMaxM3Model._configure_max_free(fake)
-    assert calls == [50.0, 70.0] and got == [70.0]
+    assert calls == [50.0, 70.0] * 2 and got == [(70.0, 65.0)]
 
 
 # ------------------------------------------------------------ Mosaic lowering

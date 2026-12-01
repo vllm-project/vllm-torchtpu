@@ -419,6 +419,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MINIMAX_M3_MSA_PREFILL_FP8_OPT": env_str(
         "TPU_MINIMAX_M3_MSA_PREFILL_FP8_OPT", ""
     ),
+    "TPU_MINIMAX_M3_MSA_PREFILL_PAIRS": env_nonnegative_float(
+        "TPU_MINIMAX_M3_MSA_PREFILL_PAIRS", 0.0
+    ),
     "TPU_MINIMAX_M3_MSA_PREFILL_PRECISION": env_str(
         "TPU_MINIMAX_M3_MSA_PREFILL_PRECISION", ""
     ),
