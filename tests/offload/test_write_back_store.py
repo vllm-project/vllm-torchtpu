@@ -1,0 +1,439 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Write-back store policy of the Raiden offloading scheduler: finished
+requests are stored only when their blocks near eviction, never on compute."""
+
+import unittest
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+from tests.offload import test_raiden_store_offload as base
+from tests.offload.test_raiden_store_offload import (
+    FakeKVCacheStore,
+    _FakeFinishedRequest,
+    _key,
+    make_manager,
+)
+from vllm_torchtpu.offload.raiden_write_back import WriteBackPolicy, WriteBackScheduler
+
+
+def _pool(free_order):
+    """A block pool whose (real) free queue hands out ``free_order`` first."""
+    from vllm.v1.core.kv_cache_utils import FreeKVCacheBlockQueue, KVCacheBlock
+
+    queue = FreeKVCacheBlockQueue([KVCacheBlock(bid) for bid in free_order])
+    return SimpleNamespace(free_block_queue=queue)
+
+
+def _output(finished=(), new_blocks=None):
+    from vllm.v1.core.sched.output import SchedulerOutput
+
+    out = SchedulerOutput.make_empty()
+    out.finished_req_ids = set(finished)
+    out.num_scheduled_tokens = {"running": 4}
+    if new_blocks:
+        out.scheduled_cached_reqs.req_ids = ["running"]
+        out.scheduled_cached_reqs.new_block_ids = [(list(new_blocks),)]
+        out.scheduled_cached_reqs.resumed_req_ids = set()
+    return out
+
+
+class TestWriteBackPolicyConfig(unittest.TestCase):
+    def test_parse(self):
+        self.assertIsNone(WriteBackPolicy.from_extra_config({}))
+        self.assertIsNone(
+            WriteBackPolicy.from_extra_config({"store_policy": "write_through"})
+        )
+        self.assertEqual(
+            WriteBackPolicy.from_extra_config({"store_policy": "write_back"}),
+            WriteBackPolicy(),
+        )
+        policy = WriteBackPolicy.from_extra_config(
+            {"store_policy": {"mode": "write_back", "window_blocks": 7}}
+        )
+        self.assertEqual(policy, WriteBackPolicy(window_blocks=7))
+        for bad in ("lru", {"mode": "write_back", "w": 1}, {"mode": "x"}):
+            with self.assertRaises(ValueError):
+                WriteBackPolicy.from_extra_config({"store_policy": bad})
+
+    def test_rejects_values_of_the_wrong_type(self):
+        for name, value in (
+            ("late_store", "false"),
+            ("hold_all_chunks", 1),
+            ("window_blocks", 2.0),
+            ("window_blocks", True),
+            ("max_requests_per_step", "8"),
+            ("granularity", 1),
+        ):
+            policy = {"mode": "write_back", "granularity": "block", name: value}
+            with self.assertRaisesRegex(ValueError, f"store_policy {name} must be"):
+                WriteBackPolicy.from_extra_config({"store_policy": policy})
+        policy = {"mode": "write_back", "granularity": "block", "late_store": False}
+        self.assertEqual(
+            WriteBackPolicy.from_extra_config({"store_policy": policy}),
+            WriteBackPolicy(granularity="block"),
+        )
+
+
+_POLICY = WriteBackPolicy(window_blocks=2, max_requests_per_step=1)
+
+
+class TestWriteBackScheduling(unittest.TestCase):
+    TPC = base.TestFinishedRequestStoreBuild.TPC
+
+    def _sched(self, policy=_POLICY):
+        helper = base.TestFinishedRequestStoreBuild()
+        sched = helper._make_sched(make_manager(FakeKVCacheStore()))
+        sched.manager = MagicMock(wraps=sched.manager)
+        sched._write_back = WriteBackScheduler(
+            policy, sched._req_status, sched.manager, 1
+        )
+        self.helper = helper
+        return sched
+
+    @staticmethod
+    def _wb_output(sched, out, alloc_block_ids=()):
+        return sched._write_back.scheduler_output(out, set(alloc_block_ids))
+
+    def _finished(self, sched, req_id, block_ids):
+        from vllm.v1.request import RequestStatus
+
+        n = len(block_ids)
+        req = _FakeFinishedRequest(
+            req_id, n * self.TPC + 1, n * self.TPC, RequestStatus.FINISHED_STOPPED
+        )
+        keys = [_key(100 * len(req_id) + i) for i in range(n)]
+        self.helper._track(sched, req, keys, list(block_ids))
+        return keys
+
+    def test_held_until_near_eviction_and_no_write_through(self):
+        sched = self._sched()
+        keys = self._finished(sched, "a", [5, 6])
+        sched.bind_gpu_block_pool(_pool([1, 2, 3, 5, 6]))
+        out = self._wb_output(sched, _output(finished={"a"}))
+        # Held: neither stored nor finished; running requests never store.
+        self.assertEqual(out.finished_req_ids, set())
+        self.assertEqual(out.num_scheduled_tokens, {})
+        self.assertEqual(sched._build_store_jobs(out), {})
+        self.assertIn("a", sched._write_back.blocks)
+        sched.manager.on_request_finished.assert_not_called()
+        # Its blocks reach the head of the free queue: stored now.
+        sched.bind_gpu_block_pool(_pool([5, 6, 1]))
+        out = self._wb_output(sched, _output())
+        self.assertEqual(out.finished_req_ids, {"a"})
+        (job,) = sched._build_store_jobs(out).values()
+        self.assertEqual(job.dst_spec.keys, keys)
+        self.assertEqual(job.src_spec.block_ids.tolist(), [5, 6])
+        self.assertEqual(sched._write_back.blocks, {})
+        self.assertEqual(sched._write_back.owners, {})
+
+    def test_reused_block_drops_the_request_without_storing(self):
+        sched = self._sched()
+        self._finished(sched, "a", [5, 6])
+        sched.bind_gpu_block_pool(_pool([1, 2, 5, 6]))
+        self._wb_output(sched, _output(finished={"a"}))
+        out = self._wb_output(sched, _output(new_blocks=[6]))
+        self.assertEqual(out.finished_req_ids, set())
+        self.assertNotIn("a", sched._req_status)
+        self.assertEqual(sched._write_back.owners, {})
+        sched.manager.on_request_finished.assert_called_once()
+        self.assertEqual(sched._write_back.counters["dropped_requests"], 1)
+
+    def test_block_reused_in_the_finishing_step_drops_the_request(self):
+        sched = self._sched()
+        self._finished(sched, "a", [5, 6])
+        sched.bind_gpu_block_pool(_pool([5, 6]))
+        out = self._wb_output(sched, _output(finished={"a"}, new_blocks=[5]))
+        self.assertEqual(out.finished_req_ids, set())
+        self.assertNotIn("a", sched._req_status)
+        self.assertEqual(sched._write_back.owners, {})
+
+    def test_partial_tail_block_is_not_held(self):
+        sched = self._sched()
+        keys = self._finished(sched, "a", [5, 6])
+        # A third, partial block (no key) is the first the pool reuses.
+        sched._req_status["a"].group_states[0].block_ids.append(7)
+        sched.bind_gpu_block_pool(_pool([7, 1, 2]))
+        self._wb_output(sched, _output(finished={"a"}))
+        self.assertEqual(sched._write_back.blocks["a"], {5, 6})
+        out = self._wb_output(sched, _output(new_blocks=[7]))
+        self.assertIn("a", sched._write_back.blocks)  # reusing 7 drops nothing
+        sched.bind_gpu_block_pool(_pool([5, 6]))
+        out = self._wb_output(sched, _output())
+        (job,) = sched._build_store_jobs(out).values()
+        self.assertEqual(job.dst_spec.keys, keys)
+
+    def test_without_a_block_pool_stores_at_finish(self):
+        sched = self._sched()
+        keys = self._finished(sched, "a", [5, 6])
+        out = self._wb_output(sched, _output(finished={"a"}))
+        self.assertEqual(out.finished_req_ids, {"a"})
+        (job,) = sched._build_store_jobs(out).values()
+        self.assertEqual(job.dst_spec.keys, keys)
+
+    def test_flush_is_bounded_per_step_and_shared_blocks_have_owners(self):
+        sched = self._sched()
+        self._finished(sched, "a", [5, 6])
+        self._finished(sched, "bb", [5, 7])  # shares block 5
+        sched.bind_gpu_block_pool(_pool([9, 9, 9]))
+        self._wb_output(sched, _output(finished={"a", "bb"}))
+        self.assertEqual(sched._write_back.owners[5], {"a", "bb"})
+        sched.bind_gpu_block_pool(_pool([5, 7]))
+        first = self._wb_output(sched, _output()).finished_req_ids
+        second = self._wb_output(sched, _output()).finished_req_ids
+        self.assertEqual(len(first), 1)
+        self.assertEqual(first | second, {"a", "bb"})
+        self.assertEqual(sched._write_back.owners, {})
+
+
+def _real_wb(policy):
+    """The connector scheduler on the real upstream base (not patched), one
+    request of three full blocks (5, 6, 7) computed and finished, over a
+    manager whose prepare_store calls are recorded."""
+    from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+    from vllm.v1.core.kv_cache_utils import KVCacheBlock
+    from vllm.v1.core.sched.output import SchedulerOutput
+    from vllm.v1.request import RequestStatus
+
+    from vllm_torchtpu.offload.raiden_connector import TPURaidenOffloadingScheduler
+
+    block = 16
+    manager = make_manager(FakeKVCacheStore())
+    manager.prepare_store = MagicMock(wraps=manager.prepare_store)
+    spec, vllm_config, kv_cache_config = base._make_scheduler_args(
+        manager, block_size=block
+    )
+    spec.extra_config = {"store_policy": {"mode": "write_back", **policy}}
+    sched = TPURaidenOffloadingScheduler(spec, vllm_config, kv_cache_config)
+    req = base._make_hashed_request("a", 3 * block + 1, block)
+    sched.on_new_request(req)
+    sched.get_num_new_matched_tokens(req, 0)
+    blocks = [KVCacheBlock(b) for b in (5, 6, 7, 8)]
+    sched.update_state_after_alloc(req, KVCacheBlocks(blocks=(blocks,)), 0)
+    out = SchedulerOutput.make_empty()
+    out.scheduled_new_reqs = [SimpleNamespace(req_id="a", block_ids=([5, 6, 7, 8],))]
+    out.num_scheduled_tokens = {"a": 3 * block + 1}
+    sched.build_connector_meta(out)
+    req.num_computed_tokens = 3 * block + 1
+    req.status = RequestStatus.FINISHED_STOPPED
+    sched.request_finished(req)
+    keys = [base.make_offload_key(req.block_hashes[i], 0) for i in range(3)]
+    return sched, manager, keys
+
+
+def _real_wb_tail(policy, *, aborted):
+    """As `_real_wb`, but the third keyed block (7) is not storable at
+    finish: either the request aborts mid-prefill after two blocks, or it
+    decodes to exactly three blocks, whose last slot (the final sampled
+    token) the prefix cache never commits."""
+    from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+    from vllm.v1.core.kv_cache_utils import KVCacheBlock
+    from vllm.v1.core.sched.output import SchedulerOutput
+    from vllm.v1.request import RequestStatus
+
+    from vllm_torchtpu.offload.raiden_connector import TPURaidenOffloadingScheduler
+
+    block = 16
+    manager = make_manager(FakeKVCacheStore())
+    manager.prepare_store = MagicMock(wraps=manager.prepare_store)
+    spec, vllm_config, kv_cache_config = base._make_scheduler_args(
+        manager, block_size=block
+    )
+    spec.extra_config = {"store_policy": {"mode": "write_back", **policy}}
+    sched = TPURaidenOffloadingScheduler(spec, vllm_config, kv_cache_config)
+    prompt = 3 * block + 1 if aborted else 2 * block + 1
+    req = base._make_hashed_request("a", prompt, block)
+    sched.on_new_request(req)
+    sched.get_num_new_matched_tokens(req, 0)
+    blocks = [KVCacheBlock(b) for b in (5, 6, 7, 8)]
+    sched.update_state_after_alloc(req, KVCacheBlocks(blocks=(blocks,)), 0)
+    out = SchedulerOutput.make_empty()
+    out.scheduled_new_reqs = [SimpleNamespace(req_id="a", block_ids=([5, 6, 7, 8],))]
+    out.num_scheduled_tokens = {"a": prompt}
+    sched.build_connector_meta(out)
+    if aborted:
+        req.num_computed_tokens = 2 * block
+        req.status = RequestStatus.FINISHED_ABORTED
+    else:
+        # Decode to exactly three blocks; the last token is sampled, not
+        # computed.
+        req.append_output_token_ids(list(range(1000, 1000 + block - 1)))
+        req.num_computed_tokens = 3 * block - 1
+        step = SchedulerOutput.make_empty()
+        step.scheduled_cached_reqs.req_ids = ["a"]
+        step.scheduled_cached_reqs.new_block_ids = [None]
+        step.num_scheduled_tokens = {"a": 1}
+        sched.build_connector_meta(step)
+        req.status = RequestStatus.FINISHED_LENGTH_CAPPED
+    sched.request_finished(req)
+    group = sched._req_status["a"].group_states[0]
+    assert len(group.offload_keys) == 3, len(group.offload_keys)
+    keys = [base.make_offload_key(req.block_hashes[i], 0) for i in range(2)]
+    return sched, manager, keys
+
+
+def _finished_step(finished=()):
+    from vllm.v1.core.sched.output import SchedulerOutput
+
+    out = SchedulerOutput.make_empty()
+    out.finished_req_ids = set(finished)
+    return out
+
+
+class TestWriteBackOnTheRealBase(unittest.TestCase):
+    """Write-back through the connector's build_connector_meta on the pinned
+    upstream base: which keys reach prepare_store, and when."""
+
+    def test_request_granularity(self):
+        sched, manager, keys = _real_wb({"window_blocks": 2})
+        # Computing the request stored nothing (no write-through).
+        manager.prepare_store.assert_not_called()
+        sched.bind_gpu_block_pool(_pool([1, 2, 3, 5, 6, 7]))
+        sched.build_connector_meta(_finished_step({"a"}))
+        manager.prepare_store.assert_not_called()
+        sched.bind_gpu_block_pool(_pool([5, 6, 7, 1]))
+        meta = sched.build_connector_meta(_finished_step())
+        (call,) = manager.prepare_store.call_args_list
+        self.assertEqual(list(call.args[0]), keys)
+        (parked,) = sched._fence_pending.values()
+        self.assertEqual(parked.device_block_ids, [5, 6, 7])
+        self.assertEqual(set(meta.fence_job_ids), set(sched._fence_pending))
+
+    def test_block_granularity(self):
+        sched, manager, keys = _real_wb({"window_blocks": 2, "granularity": "block"})
+        # Computing the request stored nothing (no write-through).
+        manager.prepare_store.assert_not_called()
+        sched.bind_gpu_block_pool(_pool([1, 2, 3, 5, 6, 7]))
+        sched.build_connector_meta(_finished_step({"a"}))
+        manager.prepare_store.assert_not_called()
+        # Only block 5 is within the window: only its chunk is stored
+        # (RaidenOffloadingManager.prepare_store drops the other keys).
+        sched.bind_gpu_block_pool(_pool([1, 5, 2, 6, 7]))
+        sched.build_connector_meta(_finished_step())
+        manager.prepare_store.assert_called_once()
+        (parked,) = sched._fence_pending.values()
+        self.assertEqual(parked.keys, keys[:1])
+        self.assertEqual(parked.device_block_ids, [5])
+
+    def _check_uncommitted_tail_is_not_held(self, aborted):
+        from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+        from vllm.v1.core.kv_cache_utils import KVCacheBlock
+
+        sched, manager, keys = _real_wb_tail({"window_blocks": 2}, aborted=aborted)
+        sched.bind_gpu_block_pool(_pool([1, 2, 3, 5, 6, 7]))
+        sched.build_connector_meta(_finished_step({"a"}))
+        # Block 7 has no committed hash: only the storable blocks are held.
+        self.assertEqual(sched._write_back.blocks["a"], {5, 6})
+        # The pool reuses block 7 first: the holder is kept, not dropped.
+        other = base._make_hashed_request("b", 16 + 1, 16, first_token=500)
+        sched.update_state_after_alloc(
+            other, KVCacheBlocks(blocks=([KVCacheBlock(7), KVCacheBlock(9)],)), 0
+        )
+        sched.bind_gpu_block_pool(_pool([1, 2, 3, 5, 6]))
+        sched.build_connector_meta(_finished_step())
+        self.assertIn("a", sched._write_back.blocks)
+        self.assertEqual(sched._write_back.counters["dropped_requests"], 0)
+        manager.prepare_store.assert_not_called()
+        # Its storable blocks reach the window: both chunks are stored.
+        sched.bind_gpu_block_pool(_pool([5, 6, 1]))
+        sched.build_connector_meta(_finished_step())
+        (call,) = manager.prepare_store.call_args_list
+        self.assertEqual(list(call.args[0]), keys)
+
+    def test_request_granularity_block_boundary_finish(self):
+        self._check_uncommitted_tail_is_not_held(aborted=False)
+
+    def test_request_granularity_abort_mid_prefill(self):
+        self._check_uncommitted_tail_is_not_held(aborted=True)
+
+    def test_block_taken_by_a_request_waiting_for_its_load_drops_the_holder(self):
+        # A request parked in WAITING_FOR_REMOTE_KVS is not in the scheduler
+        # output, but update_state_after_alloc saw its blocks: a held block
+        # among them is reused, so the holder is dropped, not stored later
+        # under its old key.
+        from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+        from vllm.v1.core.kv_cache_utils import KVCacheBlock
+
+        sched, manager, keys = _real_wb({"window_blocks": 2})
+        sched.bind_gpu_block_pool(_pool([1, 2, 3, 5, 6, 7]))
+        sched.build_connector_meta(_finished_step({"a"}))
+        self.assertIn("a", sched._write_back.blocks)
+        waiting = base._make_hashed_request("b", 2 * 16 + 1, 16, first_token=500)
+        blocks = [KVCacheBlock(b) for b in (6, 9, 10)]
+        sched.update_state_after_alloc(waiting, KVCacheBlocks(blocks=(blocks,)), 0)
+        sched.build_connector_meta(_finished_step())
+        self.assertNotIn("a", sched._write_back.blocks)
+        self.assertNotIn("a", sched._req_status)
+        self.assertEqual(sched._write_back.counters["dropped_requests"], 1)
+        # Its blocks reach the window later: nothing is stored.
+        sched.bind_gpu_block_pool(_pool([5, 6, 7, 1]))
+        sched.build_connector_meta(_finished_step())
+        manager.prepare_store.assert_not_called()
+
+    def test_rejects_offloaded_sliding_window_or_mamba_groups(self):
+        from vllm_torchtpu.offload.raiden_connector import TPURaidenOffloadingScheduler
+
+        spec, vllm_config, kv_cache_config = base._make_scheduler_args(
+            make_manager(FakeKVCacheStore()), hybrid=True
+        )
+        spec.extra_config = {"store_policy": "write_back"}
+        with self.assertRaisesRegex(NotImplementedError, "sliding-window or Mamba"):
+            TPURaidenOffloadingScheduler(spec, vllm_config, kv_cache_config)
+        spec.extra_config = {}
+        TPURaidenOffloadingScheduler(spec, vllm_config, kv_cache_config)
+
+
+def test_urgent_packs_alone_free_their_index_uploads_after_the_fence():
+    # A step whose only packs are late stores (start_load_kv) takes the
+    # staging index uploads and frees them once the fence retires.
+    from unittest.mock import patch
+
+    import torch
+
+    from vllm_torchtpu.offload import raiden_connector as rc
+
+    c = object.__new__(rc.TPURaidenOffloadingConnector)
+    c.connector_worker = MagicMock()
+    c._staging = MagicMock()
+    c._staging.take_host_indices.return_value = ["urgent-indices"]
+    c._pool_sync_tensors = [torch.zeros(1)]
+    c._pending_fences = []
+    c._fenced_jobs = {}
+    c._completed_jobs = {}
+    c._pending_unpacks = []
+    c._unpacked_jobs = {}
+    c._staging_host_indices = []
+    c._connector_metadata = rc.RaidenOffloadingConnectorMetadata(
+        load_jobs={},
+        store_jobs={},
+        jobs_to_flush=set(),
+        fence_job_ids={11},
+        staging_urgent_packs={11: ([6], [0])},
+    )
+    retired = []
+    with (
+        patch.object(rc, "_enqueue_pool_writes"),
+        patch.object(rc, "_record_fence_event", return_value="event"),
+        patch.object(rc, "_event_is_retired", side_effect=lambda e: bool(retired)),
+    ):
+        c.get_transfer_results(set())
+        c._staging.pack.assert_not_called()  # packed in start_load_kv
+        assert c._staging_host_indices == [(["urgent-indices"], "event")]
+        retired.append(True)
+        c._connector_metadata = rc.RaidenOffloadingConnectorMetadata(
+            load_jobs={}, store_jobs={}, jobs_to_flush=set()
+        )
+        c.get_transfer_results(set())
+    assert c._staging_host_indices == []
+    assert c._fenced_jobs == {11: 1}
