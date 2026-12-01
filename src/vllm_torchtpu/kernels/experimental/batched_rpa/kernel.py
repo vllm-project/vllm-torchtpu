@@ -588,13 +588,19 @@ def rpa_body(
                 else None
             )
             heads_per_load = pl.cdiv(cfgs.serve.packing_kv, 2)
+            # A folded head spans `num_folds` (K, V) slot pairs, fold-major:
+            # chunk f * num_kv_heads + h holds lanes [f * D_s, (f + 1) * D_s) of
+            # head h, where D_s = aligned_kv_head_dim.
+            num_kv_heads = cfgs.model.num_kv_heads
+            num_folds = cfgs.num_lane_folds_in_head_dim
+            num_kv_chunks = num_kv_heads * num_folds
             ks = []
             vs = []
-            for kv_head_start in range(0, cfgs.model.num_kv_heads, heads_per_load):
+            for kv_chunk_start in range(0, num_kv_chunks, heads_per_load):
                 bkv_lst = strided_load_bkv(
                     kv_in_vref,
                     b_idx,
-                    kv_head_start * 2,
+                    kv_chunk_start * 2,
                     valid_mask=valid,
                     cfgs=cfgs,
                 )
@@ -604,8 +610,12 @@ def rpa_body(
             k = k.reshape(-1, cfgs.bkv_sz, cfgs.aligned_kv_head_dim)
             v = v.reshape(-1, cfgs.bkv_sz, cfgs.aligned_kv_head_dim)
 
-            k = k[: cfgs.model.num_kv_heads]
-            v = v[: cfgs.model.num_kv_heads]
+            k = k[:num_kv_chunks]
+            v = v[:num_kv_chunks]
+            if num_folds > 1:
+                folds = range(0, num_kv_chunks, num_kv_heads)
+                k = jnp.concat([k[f : f + num_kv_heads] for f in folds], axis=-1)
+                v = jnp.concat([v[f : f + num_kv_heads] for f in folds], axis=-1)
             k_b.append(k)
             v_b.append(v)
 

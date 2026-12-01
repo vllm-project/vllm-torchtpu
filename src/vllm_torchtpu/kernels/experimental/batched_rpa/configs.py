@@ -100,6 +100,33 @@ class KVLayout(enum.StrEnum):
                 return "nhs"
 
 
+def num_lane_folds_in_head_dim(
+    head_dim: int,
+    dtype_kv: jax.typing.DTypeLike,
+    kv_layout: KVLayout,
+    num_lanes: int,
+) -> int:
+    """Number of lane-wide slots one K/V head is folded into.
+
+    A `HEAD_ALONG_SUBLANE` page packs `kv_packing` K/V slots into one 32-bit
+    sublane word. With 8-bit KV and one KV head per device, K and V fill only
+    half of the word, so the page is padded to twice its payload. Splitting
+    each head's `head_dim` into `num_lanes`-wide slots fills the word instead:
+    `num_kv_heads=1, head_dim=256` in fp8 becomes `(..., 1, 4, 128)` rather than
+    `(..., 1, 4, 256)`. Returns 1 (no fold) for `SEQ_ALONG_LANE`, packed fp4
+    (`uint8`), KV dtypes wider than 8 bits, and `head_dim` that does not split
+    into whole lane tiles.
+    """
+    if kv_layout != KVLayout.HEAD_ALONG_SUBLANE or jnp.dtype(dtype_kv) == jnp.uint8:
+        return 1
+    if utils.get_dtype_packing(dtype_kv) < 4:
+        return 1
+    fold = utils.align_to(head_dim, num_lanes) // num_lanes
+    while fold > 1 and head_dim % (fold * num_lanes) != 0:
+        fold //= 2
+    return fold
+
+
 class RpaCase(enum.StrEnum):
     """Represents the different cases for Ragged Paged Attention.
 
@@ -174,6 +201,10 @@ class ServingConfigs:
     return_lse: bool = False
     skip_kv_update: bool = False
     mask_invalid_v: bool | None = None
+    # Opt-in: store each K/V head as `num_lane_folds_in_head_dim` lane-wide
+    # slots (see that function). Off by default because the attention backends
+    # allocate the unfolded page.
+    fold_kv_head_dim: bool = False
 
     def __post_init__(self):
         if self.mask_invalid_v is None:
@@ -341,8 +372,22 @@ class RpaConfigs:
         return self.bkv_p
 
     @property
+    def num_lane_folds_in_head_dim(self) -> int:
+        if not self.serve.fold_kv_head_dim:
+            return 1
+        return num_lane_folds_in_head_dim(
+            self.model.head_dim,
+            self.serve.dtype_kv,
+            self.serve.kv_layout,
+            pltpu.get_tpu_info().num_lanes,
+        )
+
+    @property
     def bkv_stride(self) -> int:
-        bkv_stride = pl.cdiv(self.model.num_kv_heads * 2, self.serve.packing_kv)
+        bkv_stride = pl.cdiv(
+            self.model.num_kv_heads * 2 * self.num_lane_folds_in_head_dim,
+            self.serve.packing_kv,
+        )
 
         if utils.has_bank_conflicts(bkv_stride):
             bkv_stride += 1
@@ -363,10 +408,10 @@ class RpaConfigs:
             return utils.align_to(self.model.head_dim, num_sublanes * kv_packing)
         return utils.align_to(self.model.head_dim, num_lanes)
 
-    # Head dimension used for storing kv in VMEM, includes scale factors if
-    # per_token_scale is enabled.
+    # Head dimension used for storing kv in HBM and VMEM, includes scale factors
+    # if per_token_scale is enabled, and is one lane slot of a folded head.
     @property
-    def aligned_kv_head_dim(self) -> int:
+    def storage_kv_head_dim(self) -> int:
         num_lanes = pltpu.get_tpu_info().num_lanes
         num_sublanes = pltpu.get_tpu_info().num_sublanes
         kv_packing = utils.get_dtype_packing(self.serve.dtype_kv)
@@ -382,14 +427,22 @@ class RpaConfigs:
 
             return utils.align_to(total_head_dim, num_sublanes * kv_packing)
 
-        return utils.align_to(self.model.head_dim, num_lanes)
+        return utils.align_to(
+            self.model.head_dim // self.num_lane_folds_in_head_dim, num_lanes
+        )
+
+    @property
+    def aligned_kv_head_dim(self) -> int:
+        return self.storage_kv_head_dim
 
     @property
     def aligned_num_kv_heads_x2(self) -> int:
         if self.serve.kv_layout == KVLayout.SEQ_ALONG_LANE:
             return self.model.num_kv_heads * 2
         packing_kv = self.serve.packing_kv
-        return utils.align_to(self.model.num_kv_heads * 2, packing_kv)
+        return utils.align_to(
+            self.model.num_kv_heads * 2 * self.num_lane_folds_in_head_dim, packing_kv
+        )
 
     @property
     def aligned_num_q_heads_per_kv_head(self) -> int:
@@ -400,8 +453,7 @@ class RpaConfigs:
     def kv_hbm_stride(self) -> int:
         if self.serve.kv_layout == KVLayout.SEQ_ALONG_LANE:
             return self.model.num_kv_heads * 2
-        kv_packing = utils.get_dtype_packing(self.serve.dtype_kv)
-        return utils.align_to(self.model.num_kv_heads * 2, kv_packing) // kv_packing
+        return self.aligned_num_kv_heads_x2 // self.serve.packing_kv
 
     @property
     def fuse_accum(self) -> bool:

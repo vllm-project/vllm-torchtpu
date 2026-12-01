@@ -39,6 +39,7 @@ def prepare_inputs(
     v_scale: jax.Array | None = None,
     kv_layout: configs.KVLayout = configs.KVLayout.HEAD_ALONG_SUBLANE,
     page_size: int = 128,
+    fold_kv_head_dim: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
     total_q_tokens, actual_num_q_heads, actual_q_head_dim = q.shape
     _, actual_num_kv_heads, actual_kv_head_dim = k.shape
@@ -51,6 +52,11 @@ def prepare_inputs(
     num_lanes = pltpu.get_tpu_info().num_lanes
     num_sublanes = pltpu.get_tpu_info().num_sublanes
     aligned_q_head_dim = utils.align_to(actual_q_head_dim, num_lanes)
+    num_folds = 1
+    if fold_kv_head_dim:
+        num_folds = configs.num_lane_folds_in_head_dim(
+            actual_q_head_dim, kv_dtype, kv_layout, num_lanes
+        )
 
     # Compute aligned kv head dimension, accounting for per-token scale if
     # present.
@@ -67,7 +73,7 @@ def prepare_inputs(
                 actual_kv_head_dim, num_sublanes * kv_packing
             )
     else:
-        aligned_kv_head_dim = utils.align_to(actual_kv_head_dim, num_lanes)
+        aligned_kv_head_dim = utils.align_to(actual_kv_head_dim // num_folds, num_lanes)
 
     # queries: (T, H, D) -> (T, H_kv, G, D)
     o_hbm_alias_q_hbm = (
@@ -98,7 +104,9 @@ def prepare_inputs(
 
     # Pad keys and values head_dim
     actual_num_kv_heads_x2 = actual_num_kv_heads * 2
-    num_kv_heads_x2_aligned = utils.align_to(actual_num_kv_heads_x2, kv_packing)
+    num_kv_heads_x2_aligned = utils.align_to(
+        actual_num_kv_heads_x2 * num_folds, kv_packing
+    )
 
     if k_scale is not None and v_scale is not None:
         k_scale = k_scale.reshape(total_q_tokens, actual_num_kv_heads)
@@ -148,10 +156,25 @@ def prepare_inputs(
             .transpose(1, 2, 3, 0)
         )
     else:
+        kv = jnp.concatenate([k, v], axis=-1).reshape(
+            total_q_tokens, actual_num_kv_heads_x2, actual_kv_head_dim
+        )
+        if num_folds > 1:
+            # Fold-major slots: [fold 0: K0, V0, K1, V1, ...][fold 1: ...].
+            actual_kv_head_dim //= num_folds
+            kv = (
+                kv.reshape(
+                    total_q_tokens,
+                    actual_num_kv_heads_x2,
+                    num_folds,
+                    actual_kv_head_dim,
+                )
+                .transpose(0, 2, 1, 3)
+                .reshape(total_q_tokens, -1, actual_kv_head_dim)
+            )
+            actual_num_kv_heads_x2 *= num_folds
         new_kv_hbm = jnp.pad(
-            jnp.concatenate([k, v], axis=-1).reshape(
-                total_q_tokens, actual_num_kv_heads_x2, actual_kv_head_dim
-            ),
+            kv,
             (
                 (0, 0),
                 (0, num_kv_heads_x2_aligned - actual_num_kv_heads_x2),
@@ -182,6 +205,7 @@ def get_kv_cache_shape(
     chip_version: pltpu.ChipVersion = pltpu.ChipVersion.TPU_7X,
     use_per_token_scale: bool = False,
     scale_dtype: jnp.dtype | None = None,
+    fold_kv_head_dim: bool = False,
 ):
     chip_info = pltpu.get_tpu_info_for_chip(chip_version, 1)
     num_lanes, num_sublanes = chip_info.num_lanes, chip_info.num_sublanes
@@ -201,13 +225,114 @@ def get_kv_cache_shape(
             kv_packing,
             page_size,
         )
+    num_folds = 1
+    if fold_kv_head_dim:
+        num_folds = configs.num_lane_folds_in_head_dim(
+            actual_head_dim, kv_dtype, kv_layout, num_lanes
+        )
     return (
         total_num_pages,
         page_size,
-        utils.align_to(actual_num_kv_heads * 2, kv_packing) // kv_packing,
+        utils.align_to(actual_num_kv_heads * 2 * num_folds, kv_packing) // kv_packing,
         kv_packing,
-        utils.align_to(actual_head_dim, num_lanes),
+        utils.align_to(actual_head_dim // num_folds, num_lanes),
     )
+
+
+def fold_kv_cache_head_dim(
+    kv_cache: jax.Array,
+    actual_num_kv_heads: int,
+    actual_head_dim: int,
+    chip_version: pltpu.ChipVersion = pltpu.ChipVersion.TPU_7X,
+) -> jax.Array:
+    """Converts an unfolded `HEAD_ALONG_SUBLANE` cache to the folded layout.
+
+    The input has the `get_kv_cache_shape(..., fold_kv_head_dim=False)` shape and
+    the output the `fold_kv_cache_head_dim=True` one. Returns `kv_cache` as is
+    when `num_lane_folds_in_head_dim` is 1.
+    """
+    kv_layout = configs.KVLayout.HEAD_ALONG_SUBLANE
+    num_lanes = pltpu.get_tpu_info_for_chip(chip_version, 1).num_lanes
+    fold = configs.num_lane_folds_in_head_dim(
+        actual_head_dim, kv_cache.dtype, kv_layout, num_lanes
+    )
+    if fold == 1:
+        return kv_cache
+    num_pages, page_size = kv_cache.shape[:2]
+    num_kv_heads_x2 = actual_num_kv_heads * 2
+    folded_head_dim = actual_head_dim // fold
+    folded_shape = get_kv_cache_shape(
+        num_pages,
+        page_size,
+        actual_num_kv_heads,
+        actual_head_dim,
+        kv_cache.dtype,
+        kv_layout=kv_layout,
+        chip_version=chip_version,
+        fold_kv_head_dim=True,
+    )
+    kv = kv_cache.reshape(num_pages, page_size, -1, kv_cache.shape[-1])
+    kv = kv[:, :, :num_kv_heads_x2, :actual_head_dim]
+    kv = (
+        kv.reshape(num_pages, page_size, num_kv_heads_x2, fold, folded_head_dim)
+        .transpose(0, 1, 3, 2, 4)
+        .reshape(num_pages, page_size, num_kv_heads_x2 * fold, folded_head_dim)
+    )
+    kv = jnp.pad(
+        kv,
+        (
+            (0, 0),
+            (0, 0),
+            (0, folded_shape[2] * folded_shape[3] - num_kv_heads_x2 * fold),
+            (0, folded_shape[4] - folded_head_dim),
+        ),
+    )
+    return kv.reshape(folded_shape)
+
+
+def unfold_kv_cache_head_dim(
+    kv_cache: jax.Array,
+    actual_num_kv_heads: int,
+    actual_head_dim: int,
+    chip_version: pltpu.ChipVersion = pltpu.ChipVersion.TPU_7X,
+) -> jax.Array:
+    """Inverse of `fold_kv_cache_head_dim`."""
+    kv_layout = configs.KVLayout.HEAD_ALONG_SUBLANE
+    num_lanes = pltpu.get_tpu_info_for_chip(chip_version, 1).num_lanes
+    fold = configs.num_lane_folds_in_head_dim(
+        actual_head_dim, kv_cache.dtype, kv_layout, num_lanes
+    )
+    if fold == 1:
+        return kv_cache
+    num_pages, page_size = kv_cache.shape[:2]
+    num_kv_heads_x2 = actual_num_kv_heads * 2
+    folded_head_dim = actual_head_dim // fold
+    unfolded_shape = get_kv_cache_shape(
+        num_pages,
+        page_size,
+        actual_num_kv_heads,
+        actual_head_dim,
+        kv_cache.dtype,
+        kv_layout=kv_layout,
+        chip_version=chip_version,
+    )
+    kv = kv_cache.reshape(num_pages, page_size, -1, kv_cache.shape[-1])
+    kv = kv[:, :, : num_kv_heads_x2 * fold, :folded_head_dim]
+    kv = (
+        kv.reshape(num_pages, page_size, fold, num_kv_heads_x2, folded_head_dim)
+        .transpose(0, 1, 3, 2, 4)
+        .reshape(num_pages, page_size, num_kv_heads_x2, actual_head_dim)
+    )
+    kv = jnp.pad(
+        kv,
+        (
+            (0, 0),
+            (0, 0),
+            (0, unfolded_shape[2] * unfolded_shape[3] - num_kv_heads_x2),
+            (0, unfolded_shape[4] - actual_head_dim),
+        ),
+    )
+    return kv.reshape(unfolded_shape)
 
 
 def _is_sfs(tpu_info) -> bool:
@@ -241,11 +366,18 @@ def calculate_block_sizes(
         model_cfgs.num_q_heads_per_kv_head, serve_cfgs.packing_q
     )
     aligned_num_q_heads = aligned_num_q_heads_per_kv_head * model_cfgs.num_kv_heads
+    num_folds = 1
+    if serve_cfgs.fold_kv_head_dim:
+        num_folds = configs.num_lane_folds_in_head_dim(
+            model_cfgs.head_dim, serve_cfgs.dtype_kv, serve_cfgs.kv_layout, num_lanes
+        )
 
     if serve_cfgs.kv_layout == configs.KVLayout.SEQ_ALONG_LANE:
         aligned_num_kv_heads_x2 = model_cfgs.num_kv_heads * 2
     else:
-        bkv_stride = pl.cdiv(model_cfgs.num_kv_heads * 2, serve_cfgs.packing_kv)
+        bkv_stride = pl.cdiv(
+            model_cfgs.num_kv_heads * 2 * num_folds, serve_cfgs.packing_kv
+        )
         if utils.has_bank_conflicts(bkv_stride):
             bkv_stride += 1
         aligned_num_kv_heads_x2 = bkv_stride * serve_cfgs.packing_kv
@@ -267,7 +399,9 @@ def calculate_block_sizes(
         base_dim = physical_kv_head_dim + num_scale_channels
         aligned_kv_head_dim_val = utils.align_to(base_dim, num_sublanes * packing_kv)
     else:
-        aligned_kv_head_dim_val = utils.align_to(model_cfgs.head_dim, num_lanes)
+        aligned_kv_head_dim_val = utils.align_to(
+            model_cfgs.head_dim // num_folds, num_lanes
+        )
 
     def calculate_vmem_usage(batch_size: int, bq_sz: int, bkv_sz: int) -> int:
         """Given tile size, calculate VMEM usage of the kernel."""
@@ -526,6 +660,7 @@ def calculate_block_sizes(
         "return_lse",
         "mask_invalid_v",
         "return_raw_output",
+        "fold_kv_head_dim",
     ),
     # Donation of transient inputs can fail for some runtime buffer layouts in
     # the experimental tuning path. Keep donation only for kv_cache, which is
@@ -571,6 +706,7 @@ def ragged_paged_attention(
     mask_invalid_v: bool | None = None,
     prepared_inputs: tuple[jax.Array, jax.Array] | None = None,
     return_raw_output: bool = False,
+    fold_kv_head_dim: bool = False,
 ) -> tuple[jax.Array, jax.Array] | tuple[jax.Array, jax.Array, jax.Array]:
     """Perform batched ragged paged attention.
 
@@ -638,6 +774,11 @@ def ragged_paged_attention(
             dynamic_v_scale must be None (prepare_inputs applies them).
         return_raw_output: If True, return the kernel's output buffer as is,
             without prepare_outputs, slicing or reshaping.
+        fold_kv_head_dim: If True, kv_cache uses the folded HEAD_ALONG_SUBLANE
+            layout of `get_kv_cache_shape(..., fold_kv_head_dim=True)`: each K/V
+            head is stored as `configs.num_lane_folds_in_head_dim` lane-wide
+            slots, e.g. [num_pages, page_size, 1, 4, 128] for one fp8 KV head of
+            head_dim 256. No effect where that function returns 1.
 
     Returns:
         out: [max_num_tokens, num_q_heads, head_dim]. Output of self attention.
@@ -735,6 +876,7 @@ def ragged_paged_attention(
         return_lse=return_lse,
         skip_kv_update=skip_kv_update,
         mask_invalid_v=mask_invalid_v,
+        fold_kv_head_dim=fold_kv_head_dim,
     )
 
     if prepared_inputs is None:
@@ -748,6 +890,7 @@ def ragged_paged_attention(
             v_scale_tensor,
             kv_layout=kv_layout,
             page_size=page_size,
+            fold_kv_head_dim=fold_kv_head_dim,
         )
     else:
         # Same shapes and dtypes as prepare_inputs would return for this call;
@@ -769,6 +912,7 @@ def ragged_paged_attention(
                 vs,
                 kv_layout=kv_layout,
                 page_size=page_size,
+                fold_kv_head_dim=fold_kv_head_dim,
             ),
             queries,
             keys,
