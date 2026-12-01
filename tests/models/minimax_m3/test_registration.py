@@ -68,3 +68,18 @@ def test_experimental_flags_enter_the_compile_cache_key(monkeypatch) -> None:
     monkeypatch.setenv("TPU_MINIMAX_M3_SP_MODE", "full")
     assert compile_key.env_factors() != off
     assert all(name not in off for name in compile_key.IGNORED)
+
+
+def test_int4_kv_cache_dtype_is_registered() -> None:
+    from types import SimpleNamespace
+
+    import torch
+
+    from vllm_torchtpu.layers.adapter.attention import TPU_STR_DTYPE_TO_TORCH_DTYPE
+    from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
+
+    register_layers()
+    for arch in ("MiniMaxM3SparseForCausalLM", ARCHITECTURE):
+        cfg = SimpleNamespace(architectures=[arch])
+        assert TpuPlatform.is_kv_cache_dtype_supported("int4_per_token_head", cfg)
+    assert TPU_STR_DTYPE_TO_TORCH_DTYPE["int4_per_token_head"] is torch.float8_e4m3fn
