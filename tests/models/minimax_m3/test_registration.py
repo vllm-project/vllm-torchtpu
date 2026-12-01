@@ -28,6 +28,7 @@ from vllm_torchtpu.models.minimax_m3.experimental.model import (
     MiniMaxM3SparseForCausalLM,
 )
 from vllm_torchtpu.models.minimax_m3.experimental.quant import MiniMaxM3QuantConfig
+from vllm_torchtpu.runner.model_runner_registry import _RUNNERS
 
 
 def test_minimax_m3_is_registered() -> None:
@@ -39,13 +40,21 @@ def test_minimax_m3_is_registered() -> None:
         assert ModelRegistry.models[arch].load_model_cls() is (
             MiniMaxM3SparseForCausalLM
         )
-        assert MODELS_CONFIG_MAP[arch] is TPUMiniMaxM3Config
+        # A lazy hook class delegating to the experimental config hook.
+        hook = MODELS_CONFIG_MAP[arch]
+        assert hook.__name__ == "TPUMiniMaxM3ConfigHook"
+        assert _RUNNERS[arch] == (
+            "vllm_torchtpu.models.minimax_m3.experimental.runner:MiniMaxM3Runner"
+        )
+    # The quant config registers from the model config hook (and the runner).
+    hook.verify_and_update_model_config(None)
     assert _MODEL_QUANT_CONFIGS["mxfp8"] is MiniMaxM3QuantConfig
 
 
 def test_dspark_is_registered() -> None:
     register_layers()
     entry = ModelRegistry.models[ARCHITECTURE]
+    TPUMiniMaxM3Config.verify_and_update_model_config(None)
     assert entry.load_model_cls() is MiniMaxM3DSparkForCausalLM
     # The draft's MXFP8 linears resolve to the TPU MiniMax config.
     assert get_quantization_config("tpu-mxfp8") is MiniMaxM3QuantConfig
