@@ -32,8 +32,34 @@ _INDEXER_DTYPE_BY_KV_CACHE_DTYPE = {
 }
 
 
+def register_runtime() -> None:
+    """Registrations that import model code, so `register()` (which runs at
+    plugin load and stays import-free) cannot make them: the MXFP8 / NVFP4
+    checkpoint quant config and DCP up to the TP size. Called from the model
+    config hook (before vLLM validates the quant method and the DCP size) and
+    from the runner subclass (worker processes do not rerun the hook).
+    Idempotent."""
+    from vllm_torchtpu.distributed.dcp import (
+        register_kv_head_spanning_dcp_architectures,
+    )
+    from vllm_torchtpu.layers.adapter.quantization import register_tpu_quant_config
+    from vllm_torchtpu.models.minimax_m3 import ARCHITECTURES
+    from vllm_torchtpu.models.minimax_m3.experimental.quant import (
+        QUANT_METHOD,
+        MiniMaxM3QuantConfig,
+    )
+
+    register_tpu_quant_config(QUANT_METHOD, MiniMaxM3QuantConfig)
+    # DCP up to the TP size: a wide group stores several KV heads per rank.
+    register_kv_head_spanning_dcp_architectures(*ARCHITECTURES)
+
+
 class TPUMiniMaxM3Config(VerifyAndUpdateConfig):
     """Pin the KV page size to the sparse block and reject unported features."""
+
+    @staticmethod
+    def verify_and_update_model_config(model_config) -> None:
+        register_runtime()
 
     @staticmethod
     def verify_and_update_config(vllm_config: "VllmConfig") -> None:

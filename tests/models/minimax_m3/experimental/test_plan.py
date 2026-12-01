@@ -21,6 +21,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from vllm_torchtpu.models import minimax_m3
 from vllm_torchtpu.models.minimax_m3 import experimental
 from vllm_torchtpu.models.minimax_m3.experimental import plan, profiles, variants
 
@@ -73,8 +74,8 @@ def test_every_variant_resolves_and_imports(slot, name):
 
 
 def test_registered_classes_match_the_catalog():
-    assert variants.VARIANTS["model"]["msa_sparse"].impl == experimental._MODEL
-    assert variants.VARIANTS["draft"]["dspark"].impl == experimental._DSPARK_MODEL
+    assert variants.VARIANTS["model"]["msa_sparse"].impl == minimax_m3._MODEL
+    assert variants.VARIANTS["draft"]["dspark"].impl == minimax_m3._DSPARK_MODEL
 
 
 def test_default_plan_matches_snapshot():
@@ -130,14 +131,30 @@ _GLOBAL_READS = re.compile(
 )
 
 
+# Reads of the served reference config: its flags through the experimental
+# envs module, and the additional_config keys the reference code reads
+# (index-cache sharding, main's MoE keys in the forked MoE method).
+_ENV_MODULE_READ = re.compile(
+    r"\b(?:tpu_)?envs\.[A-Z][A-Z0-9_]+|import envs\b|\benvs\b,|additional_config"
+)
+
+
 def test_experimental_reads_no_global_switches():
-    """Only plan.py reads additional_config (model_plan); nothing reads env."""
+    """Only plan.py reads additional_config (model_plan); nothing reads env
+    except the served reference config's flags: the experimental envs module
+    and the reads marked ``experimental-env-read`` (kept on this branch with
+    the reference's names, parsers and defaults; likewise its
+    additional_config reads)."""
     offenders = []
     for path in sorted(_EXPERIMENTAL.rglob("*.py")):
-        if path.name == "plan.py":
+        if path.name == "plan.py" or path == _EXPERIMENTAL / "envs.py":
             continue
         for lineno, line in enumerate(path.read_text().splitlines(), 1):
+            if "experimental-env-read" in line:
+                continue
             code = line.split("#", 1)[0]
+            if _ENV_MODULE_READ.search(code):
+                continue
             if _GLOBAL_READS.search(code):
                 offenders.append(f"{path.relative_to(_EXPERIMENTAL)}:{lineno}")
     assert not offenders, offenders
