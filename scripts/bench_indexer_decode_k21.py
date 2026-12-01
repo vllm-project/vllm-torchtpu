@@ -106,8 +106,10 @@ def op_sums(trace_dir, n):
                 if line.name != "XLA Ops":
                     continue
                 for ev in line.events:
-                    name = plane.event_metadata[ev.metadata_id].name
-                    name = name.split(" = ")[0].lstrip("%").split(".")[0]
+                    raw = plane.event_metadata[ev.metadata_id].name
+                    name = raw.split(" = ")[0].lstrip("%").split(".")[0]
+                    if os.environ.get("K21_RAW_OPS"):
+                        name = raw.lstrip("%")[:150]
                     sums[name] = sums.get(name, 0.0) + ev.duration_ps / 1e6 / n
     return sorted(sums.items(), key=lambda kv: -kv[1])
 
@@ -250,7 +252,7 @@ def main():
                         top = op_sums(d, nhi)
                         total = sum(t for _, t in top)
                         print(f"OPS {case} {name}: device {total:.1f} us/layer", flush=True)
-                        for n_, t in top[:10]:
+                        for n_, t in top[: 16 if os.environ.get("K21_RAW_OPS") else 10]:
                             print(f"OPS   {t:8.2f}  {n_[:110]}", flush=True)
                 print(f"RES {case:16s} {name:12s} " + " | ".join(out)
                       + f" | cands_bitwise {same_c} scores_bitwise {same_s}", flush=True)  # fmt: skip
