@@ -330,11 +330,12 @@ def test_check_flags_an_op_outside_aten():
 
 
 class _KwargsSampler:
-    """Records the static kwargs of every non-greedy (do_sampling) warmup call."""
+    """Records the static kwargs of every non-greedy (do_sampling) warmup call,
+    per verify-trim bucket (``verify_rows``; 0 = untrimmed)."""
 
     def __init__(self, synthetic_mode):
         self.synthetic_mode = synthetic_mode
-        self.non_greedy: set[frozenset] = set()
+        self.non_greedy: dict[int, set[frozenset]] = {}
 
     def __call__(self, *, draft_token_ids, do_sampling=False, **kwargs):
         if do_sampling and "topk_candidates" not in kwargs:
@@ -343,7 +344,8 @@ class _KwargsSampler:
                 for key in ("need_top_k", "need_top_p", "radix_bits", "fast_top_p")
                 if key in kwargs
             }
-            self.non_greedy.add(frozenset(static.items()))
+            rows = kwargs.get("verify_rows") or 0
+            self.non_greedy.setdefault(rows, set()).add(frozenset(static.items()))
         return draft_token_ids
 
 
@@ -398,6 +400,11 @@ def test_sweep_warms_exactly_what_serving_can_call(
             runner._sampler_need_top_p = need_top_p
             kwargs = TPUModelRunner._sampler_kwargs(runner)  # type: ignore[arg-type]
             callable_kwargs.add(frozenset(kwargs.items()))
-    assert runner.rejection_sampler.non_greedy == callable_kwargs
+    # Each sweep on its own: the untrimmed one, and with trim every trimmed
+    # bucket, warms exactly what serving can call.
+    warmed = runner.rejection_sampler.non_greedy
+    assert set(warmed) == ({0, 32, 48} if trim else {0}), sorted(warmed)
+    for rows, kwargs_set in warmed.items():
+        assert kwargs_set == callable_kwargs, rows
     assert (frozenset() in callable_kwargs) == (not light and not fast_top_p)
     assert bool(fused_warmups) == (not synthetic)
