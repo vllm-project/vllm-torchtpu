@@ -66,6 +66,8 @@ def run(monkeypatch, tmp_path, sources):
         vllm_config.compilation_config.traced_files.update(inlined)
         if source_info == "changed":
             raise RuntimeError("source changed")
+        if source_info == "explode":
+            raise ValueError("unexpected failure inside the load")
 
     def try_load(model, aot_compilation_path):
         if not os.path.exists(aot_compilation_path):
@@ -109,7 +111,7 @@ def run(monkeypatch, tmp_path, sources):
     def warm_load(traced=()):
         return decorators._try_load_aot_compiled_fn(model(traced), path)
 
-    return SimpleNamespace(
+    yield SimpleNamespace(
         hashed=hashed,
         state=state,
         path=path,
@@ -119,6 +121,8 @@ def run(monkeypatch, tmp_path, sources):
         cold=cold,
         inlined=inlined,
     )
+    # A test that ends after a missed load must not hand its path to the next.
+    aot_traced_files._COLD_PATH.set(None)
 
 
 def test_warm_load_hashes_the_cold_list(run):
@@ -151,6 +155,7 @@ def _write_list(path, content):
         "{not json",
         json.dumps({"a": 1}),
         json.dumps([]),
+        json.dumps([1, 2]),
         "MISSING_INLINED",
         "UNREADABLE",
     ],
@@ -214,3 +219,44 @@ def test_a_failed_save_does_not_fail_the_compile(run, monkeypatch):
     assert run.hashed == [run.cold]
     assert run.warm_load() == "loaded"
     assert run.hashed[-1] == run.inlined
+
+
+def test_a_string_entry_does_not_block_the_replay(run):
+    """Dynamo records generated code as "<string>"; it has no file to read, so
+    it does not make the list unusable."""
+    run.cold_compile()
+    _write_list(run.path, json.dumps(sorted(run.cold | {"<string>"})))
+    assert run.warm_load() == "loaded"
+    assert run.hashed[-1] == run.cold | {"<string>"}
+
+
+def test_a_load_that_raises_restores_the_traced_set(run):
+    """An unexpected error inside the load still restores the traced set it
+    started with, and the error reaches the caller."""
+    run.cold_compile()
+    run.state["source"] = "explode"
+    m = run.model({"/earlier.py"})
+    with pytest.raises(ValueError):
+        decorators._try_load_aot_compiled_fn(m, run.path)
+    assert m.compilation_config.traced_files == {"/earlier.py"}
+
+
+@pytest.mark.parametrize("present", [False, True])
+def test_a_missing_or_unreadable_list_is_logged(run, monkeypatch, present):
+    """When there is no usable list the load hashes the artifact's sources, and
+    says so: absent, or present but unreadable."""
+    run.cold_compile()
+    if present:
+        _write_list(run.path, "{not json")
+    else:
+        os.unlink(traced_files_path(run.path))
+    logged = []
+    monkeypatch.setattr(
+        aot_traced_files.logger, "info", lambda msg, *args: logged.append(msg % args)
+    )
+    assert run.warm_load() == "loaded"
+    assert run.hashed[-1] == run.inlined
+    reason = "unreadable or not a list of paths" if present else "absent"
+    assert any(m.startswith("Not hashing") and f"({reason})" in m for m in logged), (
+        logged
+    )

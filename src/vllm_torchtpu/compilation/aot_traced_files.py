@@ -50,7 +50,7 @@ logger = init_logger(__name__)
 
 _SUFFIX = ".traced_files.json"
 # The AOT artifact path while vLLM loads it: tells the backend hook it runs
-# inside a warm load, and the source-check hook which list to restore.
+# inside a warm load, and the source-check hook which saved list to replay.
 _LOADING_PATH: contextvars.ContextVar[str | None] = contextvars.ContextVar(
     "tpu_aot_loading_path", default=None
 )
@@ -125,7 +125,14 @@ def _in_set_type(traced_files: set[Any], names: list[str]) -> set[Any]:
 
 
 def patch_vllm_aot_traced_files() -> None:
-    """Persist the cold traced-file list and hash it again on AOT load."""
+    """Persist the cold traced-file list and hash it again on AOT load.
+
+    TODO: vLLM 0.29 fills ``compilation_config.traced_files`` from Dynamo's
+    inlined code objects on the first compile and from the artifact's
+    ``inlined_sources`` modules on an AOT load, so the two can hash to
+    different piecewise dirs. Remove this patch once vLLM hashes the same set
+    on both paths.
+    """
     from vllm.compilation import decorators
     from vllm.compilation.backends import VllmBackend
 
@@ -161,6 +168,16 @@ def patch_vllm_aot_traced_files() -> None:
             return
         files = read_traced_files(path)
         if files is None:
+            reason = (
+                "unreadable or not a list of paths"
+                if os.path.exists(traced_files_path(path))
+                else "absent"
+            )
+            logger.info(
+                "Not hashing %s (%s); hashing the artifact's sources.",
+                traced_files_path(path),
+                reason,
+            )
             return
         traced_files = vllm_config.compilation_config.traced_files
         reason = replayable(files, {str(name) for name in traced_files})
@@ -171,7 +188,9 @@ def patch_vllm_aot_traced_files() -> None:
                 reason,
             )
             return
-        logger.info("Hashing the cold compile's traced files from %s.", path)
+        logger.info(
+            "Hashing the cold compile's traced files from %s.", traced_files_path(path)
+        )
         replay = _in_set_type(traced_files, files)
         traced_files.clear()
         traced_files.update(replay)
@@ -193,8 +212,7 @@ def patch_vllm_aot_traced_files() -> None:
                     logger.warning("Could not save %s: %s", traced_files_path(path), e)
         return orig_backend_call(self, graph, example_inputs)
 
-    for fn in (try_load, verify):
-        setattr(fn, marker, True)
+    setattr(try_load, marker, True)
     decorators._try_load_aot_compiled_fn = try_load
     decorators._verify_source_unchanged = verify
     VllmBackend.__call__ = backend_call
