@@ -218,10 +218,8 @@ def _gather_sc_banked_deep(words, scales, records):
 
     The gather for step i + 2 is issued while step i's rows are written, so
     two gathers are in flight instead of one. Each 16-id stream is filled by
-    one masked gather per bank plus a masked gather of zero rows for negative
+    one masked gather per bank plus a masked gather of a zero row for negative
     ids, so every staged row has exactly one writer and no slot is cleared.
-    Each negative id in flight reads its own zero row (per gather in flight,
-    core, stream and lane): reads that all hit one row queue behind each other.
     Copies of one slot and stream share a semaphore; with one semaphore per
     source, kind and slot, three- and four-slot versions hung on v7x.
     """
