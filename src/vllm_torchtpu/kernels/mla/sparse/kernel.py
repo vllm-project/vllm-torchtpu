@@ -82,12 +82,13 @@ def _gather_page_ids_kernel(windows_ref, logical_ref, out_ref, *, num_chunks):
 def gather_page_ids(
     page_indices: jax.Array,  # i32[max_num_seqs * pages_per_seq]
     seq_page_ids: jax.Array,  # i32[num_tokens, topk]  (logical page within seq)
-    seq_ids_segment: jax.Array,  # i32[num_tokens]  (token -> seq id)
+    seq_ids_segment: jax.Array | None,  # i32[num_tokens]  (token -> seq id)
     max_num_seqs: int,
     *,
     block_tokens: int = 8,
 ) -> jax.Array:
-    """Gathers physical page ids for the CSA top-k tokens."""
+    """Gathers physical page ids for the CSA top-k tokens. `seq_ids_segment=None`:
+    token t is sequence t (`num_tokens == max_num_seqs`), so no window gather."""
     num_tokens, topk = seq_page_ids.shape
     pages_per_seq = page_indices.shape[0] // max_num_seqs
     num_chunks = cdiv(pages_per_seq, _GATHER_PAGE_CHUNK)
@@ -97,7 +98,11 @@ def gather_page_ids(
     if padded_pps != pages_per_seq:
         page_table = jnp.pad(page_table, ((0, 0), (0, padded_pps - pages_per_seq)))
     # Per-token page-table window. This is a whole-row gather.
-    windows = page_table[seq_ids_segment]  # i32[num_tokens, padded_pps]
+    if seq_ids_segment is None:
+        assert num_tokens == max_num_seqs, (num_tokens, max_num_seqs)
+        windows = page_table
+    else:
+        windows = page_table[seq_ids_segment]  # i32[num_tokens, padded_pps]
     logical = jnp.clip(seq_page_ids, 0, pages_per_seq - 1)
 
     padded_tokens = align_to(num_tokens, block_tokens)

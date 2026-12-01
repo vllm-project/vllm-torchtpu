@@ -77,7 +77,7 @@ def virtual_page_metadata(
     physical = gather_page_ids(
         table.reshape(-1),
         safe // (page_size // ratio),
-        jnp.arange(batch, dtype=jnp.int32),
+        None,  # row i is sequence i
         batch,
     )
     pages = jnp.where(
@@ -190,7 +190,7 @@ def _dcp_page_metadata(
     physical = gather_page_ids(
         table.reshape(-1),
         safe // (world * page_groups),
-        jnp.arange(batch, dtype=jnp.int32),
+        None,  # row i is sequence i
         batch,
     )
     pages = jnp.where(valid, physical * page_groups + safe % page_groups, 0)
