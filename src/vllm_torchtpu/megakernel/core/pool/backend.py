@@ -176,6 +176,13 @@ def check_ckpt_bounds(
                         f"capacity [0, {num_pages})"
                     )
                 if is_3d and slot_i > 0:
+                    if pb < layout.reserved_pages:
+                        raise ValueError(
+                            f"3D ckpt_indices live slot {slot_i} (sub={sub}, s={s}) "
+                            f"maps to pages [{pb}, {pb + pps}), inside reserved "
+                            f"null region [0, {layout.reserved_pages}); live 3D "
+                            f"slots must be >= slots_per_pool ({g_per_att})"
+                        )
                     prev_sub = seen_slots.get(slot_i)
                     if prev_sub is not None and prev_sub != sub:
                         raise ValueError(

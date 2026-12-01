@@ -35,9 +35,11 @@ Checkpoint index conventions (`page_base`): a 3D `ckpt_indices`
 `[slots_per_pool, NS, K]` maps slot `c` to pages `[c * pps, (c + 1) * pps)`; a
 2D `ckpt_indices` `[NS, K]` shares one slot id across the sub-layers, mapping
 `(c, sub)` to `c * (pps * slots_per_pool) + sub * pps`. Pages
-`[0, reserved_pages)` are null / dummy pages and slot id `0` is the null slot:
-padded or inactive rows that default to page or slot `0` never overwrite live
-state, and `ckpt_indices[..., 0] > 0` marks an active sequence (`"from_ckpt"`).
+`[0, reserved_pages)` (`reserved_pages = pps * slots_per_pool`) are null / dummy
+pages and slot id `0` is the null slot: padded or inactive rows that default to
+page or slot `0` never overwrite live state, and `ckpt_indices[..., 0] > 0`
+marks an active sequence (`"from_ckpt"`). Live 2D slots start at `1`, while live
+3D slots must start at `slots_per_pool` so `page_base >= reserved_pages`.
 
 Recurrent head counts are stored **globally** (`kh`, `vh`); the tensor-parallel
 gather / scatter kernels see the per-rank values `kh // R`, `vh // R`
