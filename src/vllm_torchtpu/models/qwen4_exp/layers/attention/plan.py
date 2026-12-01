@@ -49,6 +49,37 @@ from vllm_torchtpu.models.qwen4_exp.layers.attention.qsa import (
 if TYPE_CHECKING:
     from vllm.config import CacheConfig, ModelConfig
 
+_TPU_LANE_SIZE = 128
+# Layouts that keep K/V heads along sublanes (NHD), the only ones that fold.
+_NHD_KV_LAYOUTS = frozenset({KVCacheLayout.LBNHC, KVCacheLayout.BLNHC})
+
+
+def folded_fp8_kv_geometry(
+    *,
+    num_kv_heads: int,
+    head_dim: int,
+    kv_cache_dtype: torch.dtype,
+    kv_layout: KVCacheLayout,
+) -> tuple[int, int] | None:
+    """Returns the per-rank ``(num_kv_heads, head_size)`` of a folded fp8 KV page.
+
+    A 32-bit sublane word holds four 8-bit rows, but a KV head fills only its
+    K and V rows, so an NHD page of one 256-wide head pads to ``(1, 4, 256)``.
+    Folding each head into ``head_dim // 128`` lane rows fills all four slots,
+    ``(1, 4, 128)``, at half the bytes per token (``kv_nhd(fold_lanes=True)``).
+    Returns ``None`` (keep the unfolded page) unless the KV cache is 8-bit
+    float, ``head_dim`` is a multiple of 128 above 128, and the layout is NHD.
+    """
+    if (
+        kv_cache_dtype.itemsize != 1
+        or not kv_cache_dtype.is_floating_point
+        or head_dim <= _TPU_LANE_SIZE
+        or head_dim % _TPU_LANE_SIZE != 0
+        or kv_layout not in _NHD_KV_LAYOUTS
+    ):
+        return None
+    return num_kv_heads * (head_dim // _TPU_LANE_SIZE), _TPU_LANE_SIZE
+
 
 @dataclass(frozen=True)
 class AttentionDesc:
@@ -94,6 +125,16 @@ class AttentionDesc:
             kv_cache_dtype=kv_dtype,
             kv_layout=kv_layout,
             sparse=sparse,
+        )
+
+    @property
+    def folded_kv_geometry(self) -> tuple[int, int] | None:
+        """Folded fp8 ``(num_kv_heads, head_size)`` of the KV caches, if any."""
+        return folded_fp8_kv_geometry(
+            num_kv_heads=self.num_kv_heads,
+            head_dim=self.head_dim,
+            kv_cache_dtype=self.kv_cache_dtype,
+            kv_layout=self.kv_layout,
         )
 
 

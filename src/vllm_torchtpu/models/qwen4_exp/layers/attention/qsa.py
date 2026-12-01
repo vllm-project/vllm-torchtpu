@@ -92,6 +92,7 @@ class Qwen4ExpQSA(nn.Module):
         head_dim: int,
         scaling: float,
         qkv_layout: QKVLayout,
+        cache_geometry: tuple[int, int, int],
         cache_config: CacheConfig | None,
         quant_config: QuantizationConfig | None,
         prefix: str,
@@ -137,11 +138,13 @@ class Qwen4ExpQSA(nn.Module):
         self.k_layernorm = GemmaRMSNorm(self.index_head_dim, eps=config.rms_norm_eps)
         # Same spec as main_attn so index keys share its cache group and block
         # table. Its forward is never called: adapter/qsa.py writes it directly.
+        # cache_geometry is main_attn's (num_heads, num_kv_heads, head_size).
+        cache_heads, cache_kv_heads, cache_head_size = cache_geometry
         self.index_cache = Attention(
-            num_heads,
-            head_dim,
+            cache_heads,
+            cache_head_size,
             scaling,
-            num_kv_heads=num_kv_heads,
+            num_kv_heads=cache_kv_heads,
             cache_config=cache_config,
             quant_config=quant_config,
             prefix=f"{prefix}.index_cache",
