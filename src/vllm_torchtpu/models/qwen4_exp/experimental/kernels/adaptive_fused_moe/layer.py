@@ -14,7 +14,8 @@
 # Provenance: model-owned copy of
 #   src/vllm_torchtpu/kernels/experimental/adaptive_fused_moe/layer.py
 #   (reference at 7d62e73201948ae35d23dbb6574ed14d5917784e). Qwen3.8 change:
-#   optional all-gather of the FP8 activations over a leading axis.
+#   optional all-gather of the FP8 activations over a leading axis. The served
+#   reference's unrouted-row skip (MOE_ADAPTIVE_SKIP_UNROUTED).
 """Serving layer for the fused expert-parallel MoE kernel.
 
 adaptive_fused_moe wraps the kernel builder in a shard_map over the
@@ -68,6 +69,8 @@ from vllm_torchtpu.kernels.fused_moe.v2.kernel import (
     build_combine_kernel,
     combine_step_tokens,
 )
+
+from ... import envs
 
 
 def _combine_arrivals(
@@ -499,6 +502,19 @@ def adaptive_fused_moe(
             denom = topk_weights.sum(axis=-1, keepdims=True)
             topk_weights = topk_weights / jnp.where(row_routes, denom, 1.0)
         topk_weights = jnp.where(row_routes, topk_weights, 0.0)
+        skip_unrouted = envs.MOE_ADAPTIVE_SKIP_UNROUTED
+        if skip_unrouted:
+            # MOE_ADAPTIVE_SKIP_UNROUTED: a row that routes nowhere (token
+            # padding, NaN-masked by the adapter; split fill, -inf) takes the
+            # out-of-range expert id `e_total` on every slot instead of expert
+            # 0. The histograms compare against `arange(e_total)` and the slab
+            # row of an id no shard owns is the off-shard drop row, so such a
+            # row is neither counted, pushed, gathered nor computed. Without
+            # this, padding rows all land on one expert per layer and the
+            # whole step waits for it (~1.4 ms/layer at ~65% padding).
+            topk_idx = jnp.where(
+                row_routes, topk_idx, jnp.asarray(e_total, topk_idx.dtype)
+            )
         # A count of the masked rows would be the other half of this: an
         # incident today is degraded output against a completely clean log.
         # It is not added here because the only in-trace channel for it,
@@ -654,6 +670,10 @@ def adaptive_fused_moe(
         combined = _combine_arrivals(
             arrivals, arrival_scales, pos, mirror_pos, topk_weights, x_l.dtype
         )
+        if skip_unrouted:
+            # An unrouted row's slots point at no arrival of its own; its
+            # output is defined as zero (the real rows are untouched).
+            combined = jnp.where(row_routes, combined, jnp.zeros((), combined.dtype))
         return token_layout.restore(combined, ax)
 
     # The biases ride the same expert-axis sharding as the weights they
