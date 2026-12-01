@@ -26,7 +26,7 @@ from vllm.model_executor.models.config import (
 )
 
 from tests.models.qwen3_5 import validation_entries as entries
-from vllm_torchtpu import additional_config_sections, tpu_info
+from vllm_torchtpu import tpu_info
 from vllm_torchtpu.models.qwen3_5 import hooks, settings
 from vllm_torchtpu.models.qwen3_5.hooks import TPUQwen35MoeConfig
 from vllm_torchtpu.models.vllm import register_models
@@ -271,43 +271,6 @@ def test_our_model_resolves_through_the_hook(restore_config_map):
     cfg = _measured_prefill_leg()
     VllmConfig.try_verify_and_update_config(cfg)
     assert cfg.cache_config.prefix_match_unit == 128
-
-
-# Names no change will register: real section names (tpu_scheduler, ...) stop
-# being "unread" once their change lands in the same tree.
-@pytest.mark.parametrize("key", ["tpu_typo", "tpu_not_a_section"])
-def test_unread_tpu_section_fails_at_engine_start(key):
-    """A tpu_* section no reader in this build claims would be ignored by
-    vLLM; the hook refuses it and names the sections it reads."""
-    assert key not in additional_config_sections.KNOWN_SECTIONS
-    with pytest.raises(ValueError, match=rf"section\(s\) \['{key}'\].*qwen3_5"):
-        _run_hook(_vllm_config(additional={key: {"x": 1}}))
-
-
-def test_known_and_foreign_sections_pass():
-    cfg = _measured_prefill_leg(
-        additional={
-            "qwen3_5": {},
-            "tpu_online_fp8": {},
-            # Outside the qwen3_5 / tpu_* namespaces: main's keys and other
-            # plugins' keys keep vLLM's pass-through behaviour.
-            "abort_on_preemption": False,
-            "megakernel": {},
-            "phased_profiler_decode_only_kv_len_threshold": 1,
-            "some_other_plugin": {"a": 1},
-        }
-    )
-    _run_hook(cfg)
-    assert cfg.cache_config.prefix_match_unit == 128
-
-
-@pytest.mark.parametrize("arch", OTHER_ARCHS)
-def test_other_models_are_not_checked(restore_config_map, arch):
-    from vllm.config import VllmConfig
-
-    register_models()
-    cfg = _vllm_config(arch, additional={"tpu_typo": {}})
-    VllmConfig.try_verify_and_update_config(cfg)
 
 
 @pytest.mark.parametrize(

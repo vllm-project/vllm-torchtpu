@@ -114,7 +114,7 @@ python examples/disagg/toy_proxy_server.py \
 
 `vllm-torchtpu` registers a config hook for `Qwen3_5MoeForConditionalGeneration`
 (`src/vllm_torchtpu/models/qwen3_5/hooks.py`). It runs at engine start, on
-Qwen3.5 engines only, and does two things:
+Qwen3.5 engines only, and sets one serving default:
 
 * **Prefix match unit.** On a prefill instance (`kv_role="kv_producer"`) of
   Qwen3.5-397B-A17B (512 experts, hidden size 4096, 60 layers) on a TPU7x
@@ -126,10 +126,10 @@ Qwen3.5 engines only, and does two things:
   (decode instances, other checkpoints such as Qwen3.5-35B-A3B, PCP or DCP
   prefill, other or unknown devices) keeps the unit unset. An explicit
   `--prefix-match-unit` is always kept.
-* **Section check.** It refuses, at engine start, an `--additional-config`
-  key named `qwen3_5` or starting with `tpu_` that no reader in the installed
-  build claims, instead of ignoring it, and names the sections the build
-  reads. Other keys, and engines of other architectures, are not checked.
+
+The platform also checks every engine's `--additional-config` sections
+(`docs/reference/env_vars.md`): a `qwen3_5` or `tpu_*` key that no reader in
+the installed build claims fails at engine start.
 
 ---
 
