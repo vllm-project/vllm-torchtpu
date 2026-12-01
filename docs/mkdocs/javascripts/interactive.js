@@ -212,7 +212,7 @@ function updateProvisionGenerator() {
 
         if (hw === 'v7x' || hw === 'v6e' || hw === 'v5p') {
             const machineType = {
-                v7x: 'tpu7x-standard-4t',
+                v7x: `tpu7x-standard-${chips}t`,
                 v6e: `ct6e-standard-${chips}t`,
                 v5p: `ct5p-hightpu-${chips}t`,
             }[hw];
@@ -248,9 +248,6 @@ function updateProvisionGenerator() {
                 const cores = parseInt(chips, 10) * 2;
                 accelerator = data.accel_prefix + cores;
                 coreNote = ` (${cores} TensorCores)`;
-                if (parseInt(chips, 10) === 1) {
-                    coreNote += ` — <em>Note: minimum standard slice for ${hw.toUpperCase()} is 4 chips (${data.accel_prefix}8)</em>`;
-                }
             } else {
                 accelerator = data.accel_prefix + chips;
             }

@@ -145,7 +145,7 @@ Select your target TPU generation, chip count, and provisioning model below to g
 | `PROJECT_ID` | Your Google Cloud project ID. |
 | `ZONE` | The Google Cloud zone where you have TPU quota (e.g., `us-central1-c`, `us-east5-a`, `europe-west4-a`, `us-central2-b`). See [TPU regions and zones](https://cloud.google.com/tpu/docs/regions-zones) for availability. |
 | `SERVICE_ACCOUNT` | The email address for your service account, found in the Cloud Console under IAM Service Accounts (e.g., `tpu-service-account@<your_project_ID>.iam.gserviceaccount.com`). Optional for Cloud TPU API (queued resources) commands; if you omit `--service-account`, the Compute Engine default service account is used. |
-| `RUNTIME_VERSION` | Automatically populated by the generator above based on your selected TPU hardware generation. |
+| `RUNTIME_VERSION` | Automatically populated by the generator above based on your selected TPU hardware generation. Used only by Cloud TPU API (queued resources) commands; Compute Engine commands select the OS image with `--image-family` instead. |
 
 !!! note "TPU v7x dual-core architecture"
     Each physical **TPU v7x (Ironwood)** chip exposes **2 logical TensorCore devices** to PyTorch and JAX. A single 4-chip TPU v7x host (`tpu7x-standard-4t`) provides **8 logical TPU devices** (`--tensor-parallel-size=8`) and 768 GB of total HBM.
