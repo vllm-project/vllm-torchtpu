@@ -256,6 +256,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ["vpu", "rows64", "gram", "gram64", "bf16ep", "bf16ep64"],
         case_sensitive=False,
     ),
+    "VLLM_TPU_DIRECT_DISPATCH": env_bool("VLLM_TPU_DIRECT_DISPATCH"),
     "VLLM_TPU_FUSED_READ_OFFSET_UPDATE": env_bool(
         "VLLM_TPU_FUSED_READ_OFFSET_UPDATE", default=True
     ),
@@ -526,6 +527,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_QSA_TOPK_STATS": env_nonnegative_int("VLLM_TPU_QSA_TOPK_STATS", 0),
     "VLLM_TPU_QSA_VISIBLE_BYPASS": env_bool("VLLM_TPU_QSA_VISIBLE_BYPASS"),
     "VLLM_TPU_QWEN4_EXP_SP_EMBED_RS": env_bool("VLLM_TPU_QWEN4_EXP_SP_EMBED_RS"),
+    "VLLM_TPU_QWEN4_FUSED_PREP_CHECK": lambda: os.getenv(  # experimental-env-read: served reference flags  # noqa: E501
+        "VLLM_TPU_QWEN4_FUSED_PREP_CHECK", ""
+    ),
     "VLLM_TPU_RPA_SCHEDULE_HBM": env_bool("VLLM_TPU_RPA_SCHEDULE_HBM"),
     "VLLM_TPU_SAMPLER_CANDIDATES_ONLY": env_bool("VLLM_TPU_SAMPLER_CANDIDATES_ONLY"),
     "VLLM_TPU_SHAPE_TUNED": env_bool("VLLM_TPU_SHAPE_TUNED", default=False),
@@ -535,6 +539,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_SP_MICROBATCH_OVERLAP_FORCE_OFF": env_bool(
         "VLLM_TPU_SP_MICROBATCH_OVERLAP_FORCE_OFF"
     ),
+    "VLLM_TPU_SUBST_IN_STEP_INPUTS": env_bool("VLLM_TPU_SUBST_IN_STEP_INPUTS"),
     "VLLM_TPU_VERIFY_FUSED": env_bool("VLLM_TPU_VERIFY_FUSED"),
     "VLLM_TPU_VERIFY_FUSED_READ_OFFSETS": env_bool(
         "VLLM_TPU_VERIFY_FUSED_READ_OFFSETS"
