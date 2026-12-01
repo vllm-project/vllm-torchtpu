@@ -57,7 +57,7 @@ from .qwen38_segment_call import (
 from vllm_torchtpu.models.vllm.qwen4_exp.pool_layout import main_kv_dcp
 
 from .qwen38_wholestep_cache import QSALayerCache, wholestep_qsa_writes
-from .qwen38_wholestep_inputs import qsa_step_inputs, ring_page_ids
+from .qwen38_wholestep_inputs import GROUP, qsa_step_inputs, ring_page_ids
 
 QSA_TABLES = 3  # per QSA layer: ring ids, main table, compressed table
 # Served indexer options: page tables in HBM with per-layer SMEM windows, one request's
@@ -435,7 +435,10 @@ def build_wholestep_call(
     n_gdn = L - n_att
     n_qsa = n_att + int(tail)  # QSA layers written by this call
     assert len(qsa_layers) == n_qsa, (len(qsa_layers), n_qsa)
-    pps = max_groups * 4 // 128
+    # Main page-table columns up to the context cap (`max_groups` groups of GROUP
+    # tokens): one per pool block, as wide as the runner's tables (512 at 512-token
+    # blocks; a wider table is padding the kernel never reads, `_fit` / crop).
+    pps = max_groups * GROUP // layout.pool_shape[1]
 
     def spec_for(layers: int, n_layers: int):
         return wholestep_spec(
