@@ -37,6 +37,19 @@ from vllm_torchtpu.runner import stage_timing
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.runner.tpu_runner_async_output import INVALID_TOKEN_ID
 
+
+@pytest.fixture(autouse=True)
+def _served_runner_flags(monkeypatch):
+    """The served reference's runner flags these overrides follow (on at
+    c1-c32; off at c48, where the shared paths run)."""
+    for name in (
+        "VLLM_TPU_SAMPLING_PARAMS_REUSE",
+        "VLLM_TPU_SPEC_TAIL_COMPILED",
+        "VLLM_TPU_TOKEN_PADDING_REUSE",
+    ):
+        monkeypatch.setenv(name, "1")
+
+
 # Methods Qwen38Runner adds; every other method it defines overrides one of
 # TPUModelRunner's.
 NEW_METHODS = {
@@ -496,6 +509,25 @@ def test_load_model_swaps_in_the_skipping_padding_state(monkeypatch, with_state)
         else:
             assert state is None
         assert token_padding._padding_state is state
+    finally:
+        token_padding.set_padding_state(None)
+
+
+def test_load_model_keeps_the_shared_padding_state_without_reuse(monkeypatch):
+    monkeypatch.setenv("VLLM_TPU_TOKEN_PADDING_REUSE", "0")
+    mask = torch.zeros(8, dtype=torch.bool)
+
+    def load(self):
+        self._token_padding_state = token_padding.TokenPaddingState(
+            local_padding_mask=mask
+        )
+        token_padding.set_padding_state(self._token_padding_state)
+
+    monkeypatch.setattr(TPUModelRunner, "load_model", load)
+    runner = object.__new__(Qwen38Runner)
+    try:
+        runner.load_model()
+        assert type(runner._token_padding_state) is token_padding.TokenPaddingState
     finally:
         token_padding.set_padding_state(None)
 

@@ -314,8 +314,9 @@ class Qwen38Runner(TPUModelRunner):
         super().load_model()
         # #2651: the padding mask skips its upload when its rows are unchanged
         # (same mask tensor, so whatever captured it still reads it).
+        # VLLM_TPU_TOKEN_PADDING_REUSE in the served reference.
         state = self._token_padding_state
-        if state is not None:
+        if state is not None and envs.VLLM_TPU_TOKEN_PADDING_REUSE:
             self._token_padding_state = SkipUnchangedTokenPaddingState(
                 local_padding_mask=state.local_padding_mask
             )
@@ -393,8 +394,9 @@ class Qwen38Runner(TPUModelRunner):
     def _precompile_spec_boundary_copies(self) -> None:
         super()._precompile_spec_boundary_copies()
         # #2650: `capture_model` compiles the one-chunk spec tail right after
-        # the boundary copies.
-        self._precompile_spec_tail()
+        # the boundary copies (VLLM_TPU_SPEC_TAIL_COMPILED).
+        if envs.VLLM_TPU_SPEC_TAIL_COMPILED:
+            self._precompile_spec_tail()
 
     def _init_speculative_decoding(self) -> None:
         self.drafter = None
@@ -563,7 +565,7 @@ class Qwen38Runner(TPUModelRunner):
             self.input_batch.top_p_cpu_tensor[cur_start_idx:cur_end_idx]
         )
 
-        if device == self.device:
+        if device == self.device and envs.VLLM_TPU_SAMPLING_PARAMS_REUSE:
             # Requests' sampling parameters rarely change between steps: reuse
             # the previous uploads while the values match (keyed in float32,
             # as numpy has no bfloat16).
@@ -842,7 +844,12 @@ class Qwen38Runner(TPUModelRunner):
         ``next_token_indices``, and computes the per-request rejected count.
         Returns ``(next_tokens_tpu_chunks, next_token_indices,
         spec_decode_num_rejected_tokens, num_draft_per_req)``.
+        Without VLLM_TPU_SPEC_TAIL_COMPILED the shared assembler runs.
         """
+        if not envs.VLLM_TPU_SPEC_TAIL_COMPILED:
+            return super()._assemble_async_spec_substitution(
+                drafts, next_tokens_per_chunk, state
+            )
         from vllm_torchtpu.runner.tpu_runner_async_output import (
             assemble_spec_next_tokens,
             compute_num_rejected,

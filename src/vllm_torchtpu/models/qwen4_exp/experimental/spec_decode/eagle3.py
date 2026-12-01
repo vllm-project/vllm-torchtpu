@@ -261,7 +261,11 @@ def _use_fused_async_draft_seed(
     overrides; chunks with overrides take `_async_draft_seed_eager`. Serving
     tensors are always on TPU; the device check only routes the CPU unit tests,
     which the tpu backend cannot trace, to the eager path."""
-    return not overrides and next_tokens.device.type == "tpu"
+    return (
+        bool(envs.VLLM_TPU_FUSED_ASYNC_DRAFT_SEED and envs.VLLM_TPU_DRAFT_SEED_FUSED)
+        and not overrides
+        and next_tokens.device.type == "tpu"
+    )
 
 
 if TYPE_CHECKING:
@@ -549,6 +553,7 @@ class Eagle3Proposer(_SharedEagle3Proposer):
         `_precompile_async_seed_inputs` warms the same values."""
         if (
             self._draft_rows
+            and envs.VLLM_TPU_DRAFT_SEED_EXTRAS
             and chunk.sequence_layout_plan.descriptor
             == DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR
         ):
@@ -1678,7 +1683,11 @@ class Eagle3Proposer(_SharedEagle3Proposer):
                 != DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR
             )
             fused_token0 = None
-            if self._draft_rows and not has_non_default_layout:
+            if (
+                self._draft_rows
+                and envs.VLLM_TPU_DRAFT_CARRY_FUSED
+                and not has_non_default_layout
+            ):
                 # Position carry + first draft token in one program.
                 hidden_carry, last_hidden_carry = hidden, last_hidden
                 with set_model_tag("eagle_head"):
@@ -2140,7 +2149,8 @@ class Eagle3Proposer(_SharedEagle3Proposer):
             # width (bucket-shaped, see above). Bootstrap: pad to the loop
             # bucket p so the scatter hits a precompiled (T, p) key.
             if (
-                next_tokens_device is None
+                envs.VLLM_TPU_DRAFT_SEED_BOOTSTRAP_PAD
+                and next_tokens_device is None
                 and 0 < num_reqs < p <= chunk.input_ids.shape[0]
             ):
                 # Bootstrap at the loop bucket p instead, so the scatter hits a
@@ -2691,9 +2701,10 @@ class Eagle3Proposer(_SharedEagle3Proposer):
             return
         self._precompile_combine_hidden_states()
         self._precompile_draft_seed()
-        self._precompile_async_seed_inputs()
+        if envs.VLLM_TPU_DRAFT_SEED_FUSED and envs.VLLM_TPU_FUSED_ASYNC_DRAFT_SEED:
+            self._precompile_async_seed_inputs()
         self._precompile_compute_logits()
-        if self._draft_rows:
+        if envs.VLLM_TPU_DRAFT_CARRY_FUSED and self._draft_rows:
             self._precompile_draft_rows_carry_and_token()
 
     def _draft_hidden_size(self) -> int:

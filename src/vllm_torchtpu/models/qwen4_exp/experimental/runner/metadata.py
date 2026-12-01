@@ -46,6 +46,7 @@ from vllm_torchtpu.layers.core.attention_metadata import (
     stage_h2d_upload,
     zeros_h2d_source,
 )
+from vllm_torchtpu.models.qwen4_exp.experimental import envs
 
 
 def _staged_walk_products(
@@ -409,7 +410,13 @@ def stage_block_table_uploads(
         ctx.mamba_ckpt_window,
         None if gids is None else frozenset(gids),
     )
-    cached_entries = runner.__dict__.get("_stage_entries_cache")
+    # VLLM_TPU_STAGE_ENTRIES_CACHE keeps the walk instead of re-walking all
+    # groups every step.
+    cached_entries = (
+        runner.__dict__.get("_stage_entries_cache")
+        if envs.VLLM_TPU_STAGE_ENTRIES_CACHE
+        else None
+    )
     if cached_entries is not None and cached_entries[0] == entries_key:
         entries, entry_builders = cached_entries[1], cached_entries[2]
     else:
@@ -703,7 +710,12 @@ def build_attention_metadata(
         # dummy runs); see `stage_block_table_uploads`.
         stage_block_table_uploads(self, ctx, effective_num_reqs_padded)
 
-    if ctx.staged_block_tables is not None and ctx.position_ids_override is None:
+    if (
+        # A steady-decode step builds the same objects inline as well.
+        (envs.VLLM_TPU_FAST_METADATA_BUILD or getattr(ctx, "steady_hit", False))
+        and ctx.staged_block_tables is not None
+        and ctx.position_ids_override is None
+    ):
         fast = _build_attention_metadata_staged(self, ctx)
         if fast is not None:
             return fast
