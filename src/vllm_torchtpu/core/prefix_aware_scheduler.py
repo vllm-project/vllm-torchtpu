@@ -393,8 +393,17 @@ class PrefixAwareScheduler(AsyncScheduler):
         every worker unpickles before that step's forward. The builder skips
         ids it takes as scheduled last step, so those requests are added to
         that set for the call (checked against vLLM 0.32.0, where nothing else
-        in the builder reads it).
+        in the builder reads it). Only under TPU_SKIP_UNREAD_CACHED_TOKEN_IDS;
+        otherwise vLLM's builder as is.
         """
+        if not envs.TPU_SKIP_UNREAD_CACHED_TOKEN_IDS:
+            return super()._make_cached_request_data(
+                running_reqs,
+                resumed_reqs,
+                num_scheduled_tokens,
+                spec_decode_tokens,
+                req_to_new_blocks,
+            )
         prev = self.prev_step_scheduled_req_ids
         unread = {
             r.request_id

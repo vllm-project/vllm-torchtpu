@@ -15,12 +15,19 @@
 token ids no worker reads, on a real async vLLM scheduler over a CPU KV cache
 (PrefillSpacingScheduler, a PrefixAwareScheduler)."""
 
+import pytest
+
 from tests.core import test_prefill_spacing_srpt as srpt
 from tests.core.test_prefill_spacing_cadence import _req, _step, _with_decoder
 
 # Shared fixtures.
 clock = srpt.clock
 model_config = srpt.model_config
+
+
+@pytest.fixture(autouse=True)
+def _skip_unread(monkeypatch):
+    monkeypatch.setenv("TPU_SKIP_UNREAD_CACHED_TOKEN_IDS", "1")
 
 
 def test_paced_prefill_chunk_ships_no_token_ids(model_config, monkeypatch, clock):
@@ -51,3 +58,21 @@ def test_request_with_outputs_keeps_its_token_ids(model_config, monkeypatch, clo
     assert out.scheduled_cached_reqs.all_token_ids["dec"] == list(
         s.requests["dec"].all_token_ids
     )
+
+
+def test_flag_off_keeps_vllm_builder(model_config, monkeypatch, clock):
+    """Without TPU_SKIP_UNREAD_CACHED_TOKEN_IDS a paced prefill chunk after a
+    skipped step ships its token ids, as vLLM builds them."""
+    monkeypatch.setenv("TPU_SKIP_UNREAD_CACHED_TOKEN_IDS", "0")
+    s, h = _with_decoder(model_config, monkeypatch, clock, cadence=2)
+    s.add_request(_req("long", 200, h, 2, clock.t))
+    prev: set[str] = set()
+    shipped = 0
+    for _ in range(9):
+        out = s.schedule()
+        cached = out.scheduled_cached_reqs
+        if "long" in cached.req_ids and "long" not in prev:
+            assert "long" in cached.all_token_ids
+            shipped += 1
+        prev = set(out.num_scheduled_tokens)
+    assert shipped == 2

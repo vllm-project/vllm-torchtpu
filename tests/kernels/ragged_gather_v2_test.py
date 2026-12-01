@@ -23,6 +23,9 @@ from jax._src import test_util as jtu
 
 from vllm_torchtpu.kernels.sparse_core.ragged_gather import ragged_gather
 from vllm_torchtpu.kernels.sparse_core.ragged_gather_v2 import ragged_gather_v2
+from vllm_torchtpu.kernels.sparse_core.ragged_gather_v2_even import (
+    ragged_gather_v2 as ragged_gather_v2_even,
+)
 
 pytestmark = pytest.mark.tpu_test
 
@@ -36,7 +39,7 @@ class GatherTest(jtu.JaxTestCase):
         start_end=[(3, 338), (10, 422)],
         hidden_size=[128, 512, 8192],
         dtype=[jnp.int4, jnp.int8, jnp.bfloat16, jnp.float32],
-        kernel_version=[2],
+        kernel_version=[2, 3],  # 3: ragged_gather_v2_even
     )
     def test_sc_gather(
         self, in_out_size, hidden_size, start_end, dtype, kernel_version
@@ -53,7 +56,9 @@ class GatherTest(jtu.JaxTestCase):
         start_arr = jnp.array([start], jnp.int32)
         end_arr = jnp.array([end], jnp.int32)
 
-        kernel = ragged_gather if kernel_version == 1 else ragged_gather_v2
+        kernel = {1: ragged_gather, 2: ragged_gather_v2, 3: ragged_gather_v2_even}[
+            kernel_version
+        ]
 
         actual = kernel(x, indices, start_arr, end_arr)
         actual.block_until_ready()

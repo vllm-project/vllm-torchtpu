@@ -134,6 +134,8 @@ if TYPE_CHECKING:
     TPU_TP_PALLAS_ALL_REDUCE_RH_MODE: str = "f32"
     TPU_TP_PALLAS_ALL_REDUCE_RH_PARTS: int = 2
     TPU_MOE_TC_COMBINE: bool = False
+    TPU_MOE_TC_COMBINE_V2: bool = False
+    TPU_SC_RAGGED_GATHER_EVEN_SPLIT: bool = False
     TPU_MOE_TC_COMBINE_PIECES: int = 1
     RAGGED_GATHER_REDUCE_VERSION: str = "v2"
     TPU_MOE_TC_COMBINE_MIN_TOKENS: int = 0
@@ -390,6 +392,7 @@ if TYPE_CHECKING:
     TPU_COMPACT_NEW_REQ_TOKENS: bool = False
     TPU_COMPACT_NEW_REQ_TOKENS_MIN: int = 4096
     TPU_COMPACT_SCHED_OUTPUT: bool = False
+    TPU_SKIP_UNREAD_CACHED_TOKEN_IDS: bool = False
     TPU_SAMPLER_TOP_P_KERNEL: bool = False
     TPU_MOE_ONEHOT_BOUNDED_SUBLANE_TOKENS: bool = False
     TPU_MINIMAX_M3_KV4_INDEXER_LARGE_BLOCK_Q: int = 0
@@ -1286,6 +1289,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (kernels/megablox/tc_combine.py) instead of the SparseCore
     # gather-reduce, where its shape admits it.
     "TPU_MOE_TC_COMBINE": env_bool("TPU_MOE_TC_COMBINE"),
+    # With TPU_MOE_TC_COMBINE: the leaner TensorCore combine kernel
+    # (kernels/megablox/tc_combine_v2.py: straight-line one / two chunk
+    # blocks, 256-column slices, lane-dense routes, fp8 shared weight cast
+    # in VMEM; TensorCore only for top-k dividing 128, <= 16), and no gather
+    # fallback conditional on one-piece calls. Same results. Default off.
+    "TPU_MOE_TC_COMBINE_V2": env_bool("TPU_MOE_TC_COMBINE_V2"),
+    # EP MoE row gather (kernels/sparse_core/ragged_gather_v2_even.py): rows
+    # [start, end) in 16-row sub-chunks split evenly over all SparseCore
+    # subcores (cost follows `end` in 512-row steps; rows outside are not
+    # written), unpacking 32 columns a step. Default off: 2048-row blocks,
+    # a fixed 64-row chunk per subcore.
+    "TPU_SC_RAGGED_GATHER_EVEN_SPLIT": env_bool("TPU_SC_RAGGED_GATHER_EVEN_SPLIT"),
     # TPU_MOE_TC_COMBINE on steps of at least 4096 tokens: combine the tokens
     # in this many consecutive row pieces (one kernel call each, without the
     # out-of-order gather fallback), so a consumer of the first piece (an SP
@@ -2714,6 +2729,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # idle. The worker reads only all_token_ids[req][-num_output_tokens:],
     # so its state is bit-identical.
     "TPU_COMPACT_SCHED_OUTPUT": env_bool("TPU_COMPACT_SCHED_OUTPUT", default=False),
+    # PrefixAwareScheduler (and PrefillSpacingScheduler) leaves out of
+    # CachedRequestData.all_token_ids the requests without output tokens
+    # that the previous step did not schedule (a paced prefill's later
+    # chunks): no worker reads them. Default off (vLLM's builder).
+    "TPU_SKIP_UNREAD_CACHED_TOKEN_IDS": env_bool(
+        "TPU_SKIP_UNREAD_CACHED_TOKEN_IDS", default=False
+    ),
     # Token recovery without top-k or draft probabilities (the synthetic
     # verify's sampler) runs on a Pallas kernel holding each row as a dense
     # [vocab / 128, 128] slab (kernels/top_p_sample.py), 8 rows per call,

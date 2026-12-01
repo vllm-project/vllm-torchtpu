@@ -43,15 +43,11 @@ _CHUNK_ROWS = 256
 _TILES_PER_CHUNK = _CHUNK_ROWS // TILE_ROWS
 TOKEN_BLOCK = 256
 _VMEM_LIMIT_BYTES = 60 * 1024 * 1024
-# Output pass: columns per MXU product / store (routed and shared products).
-_SHARED_N_CHUNK = 256
-# Blocks of up to this many chunks take the straight-line (unrolled) path.
-_FUSED_MAX_CHUNKS = 2
+# Shared-expert epilogue: output columns per MXU product / store.
+_SHARED_N_CHUNK = 512
 # Shared expert's product computed before the block's tile wait (overlaps the
 # tile DMAs; one more bf16 [TB, H] scratch). TPU_MOE_TC_COMBINE_SHARED_EARLY.
 _SHARED_EARLY = os.environ.get("TPU_MOE_TC_COMBINE_SHARED_EARLY", "0") == "1"
-# Shared down weights the kernel takes as they are and converts in VMEM.
-_FP8_WEIGHTS = (jnp.float8_e4m3fn, jnp.float8_e5m2)
 # VMEM limit when the shared expert's down weight is resident.
 _SHARED_VMEM_LIMIT_BYTES = 64 * 1024 * 1024
 
@@ -66,13 +62,7 @@ def max_tiles(token_block: int, topk: int, num_experts: int) -> int:
 def supported(num_tokens: int, hidden: int, topk: int, num_experts: int, dtype) -> bool:
     if dtype != jnp.bfloat16 or hidden % 128 or num_tokens % TOKEN_BLOCK:
         return False
-    # Lane-dense route blocks of >= 8 tokens per 128 lanes (top-1..16 dividing
-    # 128); other top-k take the SparseCore combine.
-    if topk > 16 or 128 % topk or TOKEN_BLOCK * topk % 128:
-        return False
     tiles = max_tiles(TOKEN_BLOCK, topk, num_experts)
-    if tiles * TILE_ROWS >= 2**14:  # buffer rows pass the MXU as 2 x 7 bits
-        return False
     vmem = (
         2 * tiles * TILE_ROWS * hidden * 2  # double-buffered tiles
         + TOKEN_BLOCK * hidden * 4  # f32 accumulator
@@ -82,17 +72,10 @@ def supported(num_tokens: int, hidden: int, topk: int, num_experts: int, dtype) 
 
 
 def supported_shared(
-    num_tokens: int,
-    hidden: int,
-    topk: int,
-    num_experts: int,
-    dtype,
-    shared_k: int,
-    weight_dtype=jnp.bfloat16,
+    num_tokens: int, hidden: int, topk: int, num_experts: int, dtype, shared_k: int
 ) -> bool:
     """`supported` plus the shared expert's resident bf16 down weight
-    [shared_k, hidden] (and, for an fp8 `weight_dtype`, its staging copy)
-    and double-buffered activation blocks."""
+    [shared_k, hidden] and double-buffered activation blocks."""
     if not supported(num_tokens, hidden, topk, num_experts, dtype):
         return False
     if shared_k % 128 or hidden % _SHARED_N_CHUNK:
@@ -103,7 +86,6 @@ def supported_shared(
         + TOKEN_BLOCK * hidden * 4
         + 2 * TOKEN_BLOCK * hidden * 2
         + shared_k * hidden * 2  # resident down weight
-        + (shared_k * hidden if weight_dtype in _FP8_WEIGHTS else 0)  # staging
         + 2 * TOKEN_BLOCK * shared_k * 2  # activation blocks
         + 2 * hidden * 2  # scale
         + (TOKEN_BLOCK * hidden * 2 if _SHARED_EARLY else 0)  # early product
@@ -113,8 +95,7 @@ def supported_shared(
 
 def _plan(pos, valid, group_sizes, num_tokens: int, topk: int, token_block: int):
     """Per block: the x tiles to load (in buffer order) and their count, and
-    each route's row in the block's buffer (-1: not a local route), flat in
-    route order as [nb, token_block * topk // 128, 128]: lane-dense blocks."""
+    each route's row in the block's buffer (-1: not a local route)."""
     num_experts = group_sizes.shape[0]
     nb = num_tokens // token_block
     ends = jnp.cumsum(group_sizes)
@@ -156,58 +137,7 @@ def _plan(pos, valid, group_sizes, num_tokens: int, topk: int, token_block: int)
     return (
         tiles.reshape(-1).astype(jnp.int32),
         total.astype(jnp.int32),
-        row.reshape(nb, -1, 128).astype(jnp.int32),
-    )
-
-
-def _bf16_parts(v):
-    """bf16 terms that sum to `v` (f32) exactly (bf16 shares f32's exponent
-    range; values within a bf16 ulp of the f32 max would round to inf)."""
-    if v.dtype == jnp.bfloat16:
-        return [v]
-    parts = []
-    for _ in range(3):  # 3 x 8 significant bits cover f32's 24
-        p = v.astype(jnp.bfloat16)
-        parts.append(p)
-        v = v - p.astype(jnp.float32)
-    return parts
-
-
-def _routes_by_slot(rows, w, topk):
-    """Splits a block's token-major routes ([G, 128]: lane l of row g is
-    token (128 // topk) * g + l // topk, slot l % topk) by slot: per slot j,
-    [128 // topk, G] arrays with token (128 // topk) * g + m at [m, g].
-
-    A 0/1 selection matrix on the MXU moves the values across lanes; integers
-    go through as two bf16-exact halves and f32 weights as exact bf16 terms,
-    so every output is one exact product."""
-    per_group = 128 // topk
-    sel_row = lax.broadcasted_iota(jnp.int32, (128, 128), 0)
-    sel_col = lax.broadcasted_iota(jnp.int32, (128, 128), 1)
-    sel = (sel_col == topk * (sel_row % per_group) + sel_row // per_group).astype(
-        jnp.bfloat16
-    )
-
-    def by_slot(v):  # v [G, 128] bf16 -> [128, G] f32, row j * per_group + m
-        return lax.dot_general(
-            sel, v, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32
-        )
-
-    # Every output sums all 128 lanes (0 * NaN = NaN): a non-finite weight
-    # would reach the other tokens of its group. Zero it, so only its own
-    # token loses that route, as a dropped route.
-    w = jnp.where(jnp.isfinite(w.astype(jnp.float32)), w, jnp.zeros_like(w))
-    biased = rows + 1  # -1 (no local route) -> 0; buffer rows < 2**14
-    hi = by_slot((biased >> 7).astype(jnp.bfloat16))
-    lo = by_slot((biased & 127).astype(jnp.bfloat16))
-    row = (hi * 128 + lo).astype(jnp.int32) - 1
-    wsum = None
-    for part in _bf16_parts(w):
-        t = by_slot(part)
-        wsum = t if wsum is None else wsum + t
-    return (
-        [row[j * per_group : (j + 1) * per_group] for j in range(topk)],
-        [wsum[j * per_group : (j + 1) * per_group] for j in range(topk)],
+        row.reshape(num_tokens, topk).astype(jnp.int32),
     )
 
 
@@ -215,8 +145,8 @@ def _kernel(
     tiles_ref,  # SMEM [nb * maxt]
     count_ref,  # SMEM [nb]
     valid_rows_ref,  # SMEM [1]: rows of x the GMM wrote
-    row_ref,  # VMEM [TB * k // 128, 128]: the block's routes, token-major
-    w_ref,  # VMEM [TB * k // 128, 128]
+    row_ref,  # VMEM [TB, k]
+    w_ref,  # VMEM [TB, k]
     x_hbm,  # ANY [Mx, H]
     *rest,
     maxt: int,
@@ -224,13 +154,8 @@ def _kernel(
     shared: bool = False,
     routed_scale: float = 1.0,
     early: bool = False,
-    convert_w: bool = False,
 ):
     sbuf = None
-    ws_stage = None
-    if shared and convert_w:
-        # VMEM [Ks, H] in the weight's own (fp8) dtype, converted once.
-        *rest, ws_stage = rest
     if shared and early:
         (act_ref, ws_hbm, wscale_ref, out_ref, buf, acc, sems, ws_vmem, ws_sem,
          sbuf) = rest
@@ -249,22 +174,7 @@ def _kernel(
         # overlaps the first block's tile loads and combine products.
         @pl.when(b == 0)
         def _():
-            ws_dst = ws_vmem if ws_stage is None else ws_stage
-            pltpu.make_async_copy(ws_hbm, ws_dst, ws_sem.at[0]).start()
-
-    def wait_shared_weight():
-        @pl.when(b == 0)
-        def _():
-            if ws_stage is None:
-                pltpu.make_async_copy(ws_hbm, ws_vmem, ws_sem.at[0]).wait()
-                return
-            pltpu.make_async_copy(ws_hbm, ws_stage, ws_sem.at[0]).wait()
-            # Exact: bf16 holds every fp8 value, as the unfused graph's cast.
-            step = 32
-            for k0 in range(0, ws_vmem.shape[0], step):
-                ws_vmem[k0 : k0 + step, :] = ws_stage[k0 : k0 + step, :].astype(
-                    jnp.bfloat16
-                )
+            pltpu.make_async_copy(ws_hbm, ws_vmem, ws_sem.at[0]).start()
 
     def tile_copy(block, i, parity):
         t = tiles_ref[block * maxt + i]
@@ -276,20 +186,12 @@ def _kernel(
 
     def issue(block):
         parity = block % 2
-        count = count_ref[block]
-
-        # Four starts per iteration: the scalar address chains overlap.
-        def body4(g, c):
-            for u in range(4):
-                tile_copy(block, g * 4 + u, parity).start()
-            return c
 
         def body(i, c):
             tile_copy(block, i, parity).start()
             return c
 
-        lax.fori_loop(0, count // 4, body4, 0)
-        lax.fori_loop(count // 4 * 4, count, body, 0)
+        lax.fori_loop(0, count_ref[block], body, 0)
 
     @pl.when(b == 0)
     def _():
@@ -302,22 +204,16 @@ def _kernel(
     parity = b % 2
     n = count_ref[b]
 
-    def wait_tiles(k):
-        # A DMA semaphore counts bytes: one wait for k same-sized tiles.
-        def body(i, c):
-            pltpu.make_async_copy(
-                x_hbm.at[pl.ds(0, k * TILE_ROWS)],
-                buf.at[parity, pl.ds(0, k * TILE_ROWS)],
-                sems.at[parity],
-            ).wait()
-            return c
-
-        return body
+    def wait(i, c):
+        tile_copy(b, 0, parity).wait()
+        return c
 
     if early:
         # The shared down projection does not need this block's tiles: run
         # it while their DMAs (issued during the previous block) land.
-        wait_shared_weight()
+        @pl.when(b == 0)
+        def _():
+            pltpu.make_async_copy(ws_hbm, ws_vmem, ws_sem.at[0]).wait()
 
         act0 = act_ref[...]
         for n0 in range(0, buf.shape[-1], _SHARED_N_CHUNK):
@@ -325,8 +221,7 @@ def _kernel(
             s0 = jnp.dot(act0, ws_vmem[:, sl0], preferred_element_type=jnp.float32)
             sbuf[:, sl0] = s0.astype(jnp.bfloat16) * wscale_ref[:, sl0]
 
-    lax.fori_loop(0, n // _TILES_PER_CHUNK, wait_tiles(_TILES_PER_CHUNK), 0)
-    lax.fori_loop(0, n % _TILES_PER_CHUNK, wait_tiles(1), 0)
+    lax.fori_loop(0, n, wait, 0)
 
     n_chunks = -(-n // _TILES_PER_CHUNK)
     hidden = buf.shape[-1]
@@ -341,133 +236,92 @@ def _kernel(
         )
         return c
 
+    lax.fori_loop(n, n_chunks * _TILES_PER_CHUNK, zero_tile, 0)
     valid_rows = valid_rows_ref[0]
     edge = valid_rows // TILE_ROWS
-    edge_rows = valid_rows % TILE_ROWS
 
-    # The block's tiles ascend, so the copies of the edge tile (one per expert
-    # whose range ends in it) are a suffix of the buffer.
-    def is_edge(i):
-        return (i >= 0) & (tiles_ref[b * maxt + jnp.maximum(i, 0)] == edge)
+    def mask_edge(i, c):
+        @pl.when((tiles_ref[b * maxt + i] == edge) & (valid_rows % TILE_ROWS != 0))
+        def _():
+            start = pl.multiple_of(i * TILE_ROWS, TILE_ROWS)
+            tile = buf[parity, pl.ds(start, TILE_ROWS), :]
+            row = lax.broadcasted_iota(jnp.int32, (TILE_ROWS, 1), 0)
+            buf[parity, pl.ds(start, TILE_ROWS), :] = jnp.where(
+                row < valid_rows % TILE_ROWS, tile, jnp.zeros_like(tile)
+            )
 
-    def mask_edge(i):
-        start = pl.multiple_of(i * TILE_ROWS, TILE_ROWS)
-        tile = buf[parity, pl.ds(start, TILE_ROWS), :]
-        row = lax.broadcasted_iota(jnp.int32, (TILE_ROWS, 1), 0)
-        buf[parity, pl.ds(start, TILE_ROWS), :] = jnp.where(
-            row < edge_rows, tile, jnp.zeros_like(tile)
-        )
-        return i - 1
+        return c
 
-    @pl.when(edge_rows != 0)
-    def _():
-        lax.while_loop(is_edge, mask_edge, n - 1)
-
-    if shared and not early:
-        # Here rather than in the output pass, which then stays one region.
-        wait_shared_weight()
+    lax.fori_loop(0, n, mask_edge, 0)
 
     # One MXU product per chunk of buffer rows against the block's weight
     # matrix for that chunk (at most `topk` nonzeros per token row).
+    rows = row_ref[...]
+    w = w_ref[...].astype(jnp.float32)
     p_dtype = jnp.bfloat16 if w_ref.dtype == jnp.bfloat16 else jnp.float32
     lane = lax.broadcasted_iota(jnp.int32, (1, _CHUNK_ROWS), 1)
-    route_rows, route_w = _routes_by_slot(row_ref[...], w_ref[...], topk)
-    groups = row_ref.shape[0]
-    per_group = route_rows[0].shape[0]
 
-    def weights_of(c):
-        # Token t = per_group * g + m: group g's rows, built from column g.
-        parts = []
-        for g in range(groups):
-            p = jnp.zeros((per_group, _CHUNK_ROWS), jnp.float32)
-            for j in range(topk):
-                local = route_rows[j][:, g : g + 1] - c * _CHUNK_ROWS
-                p = jnp.where(local == lane, route_w[j][:, g : g + 1], p)
-            parts.append(p)
-        return jnp.concatenate(parts, axis=0).astype(p_dtype)
-
-    def rows_of(c, cols=slice(None), masked=False):
+    def chunk(c, carry):
+        local = rows - c * _CHUNK_ROWS
+        p = jnp.zeros((rows.shape[0], _CHUNK_ROWS), jnp.float32)
+        for j in range(topk):
+            p = jnp.where(local[:, j : j + 1] == lane, w[:, j : j + 1], p)
         start = pl.multiple_of(c * _CHUNK_ROWS, _CHUNK_ROWS)
-        xs = buf[parity, pl.ds(start, _CHUNK_ROWS), cols]
-        if masked:
-            # Rows past the block's tiles are stale (maybe NaN, which a zero
-            # weight does not cancel): read them as zero.
-            row = lax.broadcasted_iota(jnp.int32, (_CHUNK_ROWS, 1), 0)
-            live = row < n * TILE_ROWS - c * _CHUNK_ROWS
-            xs = jnp.where(live, xs, jnp.zeros_like(xs))
-        return xs.astype(p_dtype)
+        xs = buf[parity, pl.ds(start, _CHUNK_ROWS), :]
+        p = p.astype(p_dtype)
+        xs = xs.astype(p_dtype)
 
-    def output_pass(routed):
-        """Writes the block's output from `routed(cols)`, its f32 combine
-        for a column slice."""
-        if not shared:
-            for n0 in range(0, hidden, _SHARED_N_CHUNK):
-                sl = slice(n0, n0 + _SHARED_N_CHUNK)
-                out_ref[:, sl] = routed(sl).astype(out_ref.dtype)
-            return
-        # Shared expert down projection fused into the output pass, rounded
-        # as the unfused graph rounds: routed = bf16(acc) * routed_scale
-        # (bf16), shared = bf16(act @ W) * w_scale (bf16),
-        # out = bf16(routed + shared).
-        if not early:
-            act = act_ref[...]
-        for n0 in range(0, hidden, _SHARED_N_CHUNK):
-            sl = slice(n0, n0 + _SHARED_N_CHUNK)
-            if early:
-                s = sbuf[:, sl]
-            else:
-                s = jnp.dot(act, ws_vmem[:, sl], preferred_element_type=jnp.float32)
-                s = s.astype(jnp.bfloat16) * wscale_ref[:, sl]
-            r = routed(sl).astype(jnp.bfloat16)
-            if routed_scale != 1.0:
-                r = r * jnp.asarray(routed_scale, jnp.bfloat16)
-            out_ref[:, sl] = (r.astype(jnp.float32) + s.astype(jnp.float32)).astype(
-                out_ref.dtype
-            )
+        @pl.when(c == 0)
+        def _():
+            acc[...] = jnp.dot(p, xs, preferred_element_type=jnp.float32)
 
-    # Blocks of one or two chunks (the common case) run as one straight-line
-    # region per output column slice, so the scheduler overlaps the weight
-    # matrices' construction and the epilogue with the MXU products.
-    for nc in range(1, _FUSED_MAX_CHUNKS + 1):
+        @pl.when(c > 0)
+        def _():
+            acc[...] += jnp.dot(p, xs, preferred_element_type=jnp.float32)
 
-        @pl.when(n_chunks == nc)
-        def _(*, nc=nc):
-            ps = [weights_of(c) for c in range(nc)]
+        return carry
 
-            def routed(cols):
-                xs = [rows_of(c, cols, masked=c == nc - 1) for c in range(nc)]
-                r = jnp.dot(ps[0], xs[0], preferred_element_type=jnp.float32)
-                for c in range(1, nc):
-                    r += jnp.dot(ps[c], xs[c], preferred_element_type=jnp.float32)
-                return r
+    lax.fori_loop(0, n_chunks, chunk, 0)
 
-            output_pass(routed)
-
-    @pl.when((n_chunks == 0) | (n_chunks > _FUSED_MAX_CHUNKS))
-    def _():
-        lax.fori_loop(n, n_chunks * _TILES_PER_CHUNK, zero_tile, 0)
-
-        def chunk(c, carry):
-            p = weights_of(c)
-            xs = rows_of(c)
-
-            @pl.when(c == 0)
-            def _():
-                acc[...] = jnp.dot(p, xs, preferred_element_type=jnp.float32)
-
-            @pl.when(c > 0)
-            def _():
-                acc[...] += jnp.dot(p, xs, preferred_element_type=jnp.float32)
-
-            return carry
-
-        lax.fori_loop(0, n_chunks, chunk, 0)
+    if not shared:
 
         @pl.when(n_chunks == 0)
         def _():
-            acc[...] = jnp.zeros_like(acc)
+            out_ref[...] = jnp.zeros_like(out_ref)
 
-        output_pass(lambda cols: acc[:, cols])
+        @pl.when(n_chunks > 0)
+        def _():
+            out_ref[...] = acc[...].astype(out_ref.dtype)
+
+        return
+
+    # Shared expert down projection fused into the output pass, rounded as
+    # the unfused graph rounds: routed = bf16(acc) * routed_scale (bf16),
+    # shared = bf16(act @ W) * w_scale (bf16), out = bf16(routed + shared).
+    @pl.when(n_chunks == 0)
+    def _():
+        acc[...] = jnp.zeros_like(acc)
+
+    if not early:
+
+        @pl.when(b == 0)
+        def _():
+            pltpu.make_async_copy(ws_hbm, ws_vmem, ws_sem.at[0]).wait()
+
+        act = act_ref[...]
+    for n0 in range(0, hidden, _SHARED_N_CHUNK):
+        sl = slice(n0, n0 + _SHARED_N_CHUNK)
+        if early:
+            s = sbuf[:, sl]
+        else:
+            s = jnp.dot(act, ws_vmem[:, sl], preferred_element_type=jnp.float32)
+            s = s.astype(jnp.bfloat16) * wscale_ref[:, sl]
+        r = acc[:, sl].astype(jnp.bfloat16)
+        if routed_scale != 1.0:
+            r = r * jnp.asarray(routed_scale, jnp.bfloat16)
+        out_ref[:, sl] = (r.astype(jnp.float32) + s.astype(jnp.float32)).astype(
+            out_ref.dtype
+        )
 
 
 @functools.partial(jax.jit, static_argnames=("topk", "fallback", "interpret"))
@@ -487,8 +341,7 @@ def tc_combine(
     grouped by local expert (sizes `group_sizes`), tokens ascending within a
     group; `pos`, `weights`, `valid` are flat [T * topk] in token-major order.
     The tokens may be any whole-block run of a step's tokens (a row piece:
-    `pos` still indexes the step's `x`). A non-finite weight drops its route
-    in the kernel (the gather fallback would give its token NaN).
+    `pos` still indexes the step's `x`).
 
     ``fallback=False`` drops the gather fallback for rows out of token order
     (a caller whose routes come from a stable sort by expert never takes
@@ -524,12 +377,11 @@ def tc_combine_shared(
     shared_scale), the roundings of the unfused graph (combine, routed scale,
     shared down_proj with its per-channel power-of-two scale, bf16 add).
 
-    `shared_act` [T, Ks] bf16, `shared_w` [Ks, H] (fp8 is converted to bf16
-    in VMEM, once), and `shared_scale` [H]. The shared [T, H] partial never
-    round-trips HBM."""
+    `shared_act` [T, Ks] bf16, `shared_w` [Ks, H] (cast to bf16), and
+    `shared_scale` [H]. The shared [T, H] partial never round-trips HBM."""
     shared = (
         shared_act.astype(jnp.bfloat16),
-        shared_w if shared_w.dtype in _FP8_WEIGHTS else shared_w.astype(jnp.bfloat16),
+        shared_w.astype(jnp.bfloat16),
         shared_scale.astype(jnp.bfloat16).reshape(1, -1),
         float(routed_scale),
         _SHARED_EARLY if early is None else bool(early),
@@ -541,7 +393,6 @@ def tc_combine_shared(
 
 def _shared_epilogue(routed, shared):
     act, w, scale, routed_scale = shared[:4]
-    w = w.astype(jnp.bfloat16)
     s = jnp.dot(act, w, preferred_element_type=jnp.float32).astype(jnp.bfloat16)
     s = s * scale
     r = routed.astype(jnp.bfloat16)
@@ -565,13 +416,12 @@ def _tc_combine(
     if x.shape[0] % TILE_ROWS:
         x = jnp.pad(x, ((0, TILE_ROWS - x.shape[0] % TILE_ROWS), (0, 0)))
     valid_rows = jnp.sum(group_sizes, dtype=jnp.int32)[None]
-    w = weights.reshape(nb, -1, 128)
+    w = weights.reshape(num_tokens, topk)
     if w.dtype != jnp.bfloat16:
         w = w.astype(jnp.float32)
-    groups = token_block * topk // 128
     in_specs = [
-        pl.BlockSpec((None, groups, 128), lambda b, *_: (b, 0, 0)),
-        pl.BlockSpec((None, groups, 128), lambda b, *_: (b, 0, 0)),
+        pl.BlockSpec((token_block, topk), lambda b, *_: (b, 0)),
+        pl.BlockSpec((token_block, topk), lambda b, *_: (b, 0)),
         pl.BlockSpec(memory_space=pl.ANY),
     ]
     scratch = [
@@ -598,14 +448,7 @@ def _tc_combine(
             scratch.append(pltpu.VMEM((token_block, hidden), jnp.bfloat16))
         operands += [act, ws, wscale]
         vmem_limit = _SHARED_VMEM_LIMIT_BYTES
-        if ws.dtype != jnp.bfloat16:
-            scratch.append(pltpu.VMEM((shared_k, hidden), ws.dtype))
-        kernel_kw.update(
-            shared=True,
-            routed_scale=routed_scale,
-            early=early,
-            convert_w=ws.dtype != jnp.bfloat16,
-        )
+        kernel_kw.update(shared=True, routed_scale=routed_scale, early=early)
     grid_spec = pltpu.PrefetchScalarGridSpec(
         num_scalar_prefetch=3,
         grid=(nb,),
