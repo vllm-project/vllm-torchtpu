@@ -145,6 +145,7 @@ def test_split_vmem_and_blocked_bitwise(rows):
 
 
 def test_default_block_n():
-    assert fp8_rows.default_block_n(6144, 1536) == 1536
-    assert fp8_rows.default_block_n(6144, 3072) == 512  # 18.9 MB -> 3 MB blocks
+    assert fp8_rows.default_block_n(6144, 1536) == 256
+    assert fp8_rows.default_block_n(1024, 6144) == 1536
+    assert fp8_rows.default_block_n(6144, 768) == 256
     assert 6144 % fp8_rows.default_block_n(1536, 6144) == 0

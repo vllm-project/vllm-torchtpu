@@ -72,12 +72,13 @@ def _kernel(x_ref, w_ref, ws_ref, o_ref, *, mode: str, rows: int, pad_rows: int)
 
 
 def default_block_n(k: int, n: int, itemsize: int = 1) -> int:
-    """Column block: the whole weight up to 12 MB (one step: at 8-32 rows the
-    per-step cost outweighs the exposed first DMA, tpu7x), else ~4 MB blocks,
-    a multiple of 128 dividing ``n``."""
-    if k * n * itemsize <= (12 << 20) or n % 128:
+    """Column block: ~1.5 MB of weight per step, at least 3 steps when the
+    weight allows, a multiple of 128 dividing ``n`` (the best of 128..1536 at
+    8 rows on tpu7x for qkv and o_proj; whole-N blocks measured slower)."""
+    if n % 128:
         return n
-    bn = max(128, (4 << 20) // (k * itemsize) // 128 * 128)
+    target = max(128, (1536 * 1024) // max(1, k * itemsize) // 128 * 128)
+    bn = min(target, max(128, n // 3 // 128 * 128), n)
     while n % bn:
         bn -= 128
     return bn
@@ -132,7 +133,7 @@ def e4m3_rows_matmul(
         out_specs=pl.BlockSpec((rows, bn), lambda j: (0, j)),
         out_shape=out_shape,
         compiler_params=pltpu.CompilerParams(
-            dimension_semantics=("parallel",), vmem_limit_bytes=48 << 20
+            dimension_semantics=("parallel",), vmem_limit_bytes=32 << 20
         ),
         interpret=interpret,
     )(x2, w, w_scale.reshape(1, n))
