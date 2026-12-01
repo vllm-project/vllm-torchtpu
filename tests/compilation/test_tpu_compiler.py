@@ -1618,13 +1618,15 @@ class TestTpuArtifactStore:
             cfg=None,
             hash_it=True,
             tag=0,
+            disable_cache=False,
         ):
             from vllm.config.utils import Range
 
             compiler = tpu_compiler.TpuCompilerAdaptor()
             compiler.initialize_cache(
                 cache_dir=cache_dir
-                or str(root / "torch_compile_cache" / vllm_hash / rank / "backbone")
+                or str(root / "torch_compile_cache" / vllm_hash / rank / "backbone"),
+                disable_cache=disable_cache,
             )
             if hash_it:
                 compiler.compile_factors(cfg if cfg is not None else config())
@@ -1772,6 +1774,34 @@ class TestTpuArtifactStore:
 
         assert t.fb.compiled == [0, 0]
         assert not t.store.exists()
+
+    @pytest.mark.parametrize("store", [True, False])
+    def test_a_disabled_compile_cache_warns_once_with_the_store_on(
+        self, tmp_path, monkeypatch, store
+    ):
+        """vLLM can turn its compile cache off (e.g. force_disable_caches)
+        after startup's VLLM_DISABLE_COMPILE_CACHE check: the store cannot
+        work then, so say so instead of compiling every bucket silently."""
+        from vllm_torchtpu.compilation import tpu_compiler
+
+        warnings = []
+        monkeypatch.setattr(
+            tpu_compiler.logger,
+            "warning_once",
+            lambda msg, *args, **kwargs: warnings.append(msg),
+        )
+        t = self._setup(tmp_path, monkeypatch)
+        t.compile(vllm_hash="hashA", cfg=t.config(store=store), disable_cache=True)
+        t.compile(vllm_hash="hashB", cfg=t.config(store=store), disable_cache=True)
+
+        assert t.fb.compiled == [0, 0]
+        assert not t.store.exists()
+        store_warnings = [w for w in warnings if "tpu_artifact_store" in w]
+        if store:
+            assert store_warnings
+            assert "compile cache is disabled" in store_warnings[0]
+        else:
+            assert not store_warnings
 
     def test_compile_factors_records_the_hashes_and_the_switch(self, monkeypatch):
         from vllm_torchtpu.compilation import tpu_compiler

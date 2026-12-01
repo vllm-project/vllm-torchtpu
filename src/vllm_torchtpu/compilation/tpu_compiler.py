@@ -663,14 +663,11 @@ class TpuCompilerAdaptor(CompilerInterface):
         not the profile run's `profile_cache`, kept off persistent storage so
         the free-HBM probe runs fresh, nor a cache dir set elsewhere.
         """
+        # compile_factors sets the switch together with both hashes, so the
+        # store is on only once they are known.
         if not self._store_enabled:
             return None
-        if self._tpu_hash is None or self._config_hash is None:
-            logger.warning_once(
-                "[TpuCompilerAdaptor] tpu_artifact_store is on, but vLLM did "
-                "not call compile_factors; the store is not used."
-            )
-            return None
+        assert self._tpu_hash is not None and self._config_hash is not None
         if fingerprint is None:
             return None
         rank = self._rank_cache_dir()
@@ -1263,6 +1260,16 @@ class TpuCompilerAdaptor(CompilerInterface):
             and not self._disable_cache
             else None
         )
+        if self._store_enabled and self._disable_cache:
+            # VLLM_DISABLE_COMPILE_CACHE=1 is rejected at startup; this covers
+            # vLLM turning its compile cache off for any other reason (e.g.
+            # force_disable_caches), as compile_ranges does for peer replay.
+            logger.warning_once(
+                "[TpuCompilerAdaptor] tpu_artifact_store has no effect while "
+                "vLLM's compile cache is disabled: the store keeps and replays "
+                "that cache's artifacts. Every bucket compiles; enable the "
+                "compile cache to use the store."
+            )
 
         # Another rank of this host compiled, or is compiling, this bucket:
         # replay its artifact instead of tracing, lowering and compiling it

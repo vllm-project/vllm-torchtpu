@@ -26,6 +26,14 @@ export TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT="/path/to/persistent_cache"
     - **Scope**: Stores PyTorch Dynamo FX graph bytecode, Guard expressions, AOTAutograd tracing artifacts (`torch_compile_cache/torch_aot_compile`), and `TpuCompilerAdaptor` bundled pickle handles (`artifact_compile_range_*`).
     - **Note**: `VLLM_CACHE_ROOT` manages Python framework artifacts and is independent of the C++ PJRT compiled binary executables managed by Tier-1/Tier-2/Tier-3.
 
+5. **TPU artifact store** (opt-in, `--additional-config '{"tpu_artifact_store": true}'`, under `VLLM_CACHE_ROOT/tpu_artifact_store`):
+    - **Purpose**: Replays a compiled bucket when vLLM's `torch_compile_cache/<hash>` directory misses only because a vLLM env var or a traced file changed. Each artifact is keyed by the TPU compilation hash, vLLM's config hash, the graph fingerprint, the concrete inputs and the per-bucket key. Only buckets compiled under `VLLM_CACHE_ROOT/torch_compile_cache` use it, not the profile run's `profile_cache`.
+    - **Requires**: vLLM's compile cache; startup fails with `VLLM_DISABLE_COMPILE_CACHE=1`; if vLLM turns the cache off for another reason, a warning is logged and every bucket compiles.
+    - **Disk**: Entries are hard links to the artifacts in `torch_compile_cache`, so the run that writes them adds no disk. On a filesystem without hard links, such as a Cloud Storage FUSE mount for `VLLM_CACHE_ROOT`, each entry is a full copy. Entries are not evicted. Clearing `torch_compile_cache` alone does not clear the store: delete `VLLM_CACHE_ROOT/tpu_artifact_store` as well to force a full recompile.
+    - **Peer replay**: With the store on, a rank can replay a bucket that another rank compiled, through the store, also with `TPU_PRECOMPILE_PEER_REPLAY=0`.
+    - **Filling**: Only a compile fills the store (including the recompile of a stale entry on load). A `torch_compile_cache` that was already warm when the store was turned on adds no entries until its buckets compile again.
+    - **Limit**: An edit to a traced file that changes a value baked into a custom op, without changing the graph, is not caught: the store replays the old program. Follow-ups: [#3924](https://github.com/vllm-project/vllm-torchtpu/issues/3924).
+
 ### `VLLM_TPU_RELOAD_COMPILED_EXECUTABLE` (Cold-Start Host DRAM Reduction)
 
 - **Default**: `0` (Disabled; opt-in temporary workaround until `torch_tpu` / `libtpu` frees compile-only PJRT host metadata natively).
@@ -44,14 +52,6 @@ What this costs an operator:
 - **Cold start per new placement**: a start with a placement the cache has not seen compiles from scratch. For DeepSeek-V4-Pro on a 2-host v7x-16 slice, that is about 20 minutes of compilation instead of under 2 minutes.
 - **Disk**: each placement gets its own cache directory, so the cache grows with every placement seen. A slice with H hosts can have up to H! placements: 2 on a 2-host slice, 24 on a 4-host slice.
 - **Single host**: the placement on one host does not change between starts, so it compiles once.
-
-1. **TPU artifact store** (opt-in, `--additional-config '{"tpu_artifact_store": true}'`, under `VLLM_CACHE_ROOT/tpu_artifact_store`):
-    - **Purpose**: Replays a compiled bucket when vLLM's `torch_compile_cache/<hash>` directory misses only because a vLLM env var or a traced file changed. Each artifact is keyed by the TPU compilation hash, vLLM's config hash, the graph fingerprint, the concrete inputs and the per-bucket key. Only buckets compiled under `VLLM_CACHE_ROOT/torch_compile_cache` use it, not the profile run's `profile_cache`.
-    - **Requires**: vLLM's compile cache; startup fails with `VLLM_DISABLE_COMPILE_CACHE=1`.
-    - **Disk**: Entries are hard links to the artifacts in `torch_compile_cache`, so the run that writes them adds no disk. On a filesystem without hard links, such as a Cloud Storage FUSE mount for `VLLM_CACHE_ROOT`, each entry is a full copy. Entries are not evicted. Clearing `torch_compile_cache` alone does not clear the store: delete `VLLM_CACHE_ROOT/tpu_artifact_store` as well to force a full recompile.
-    - **Peer replay**: With the store on, a rank can replay a bucket that another rank compiled, through the store, also with `TPU_PRECOMPILE_PEER_REPLAY=0`.
-    - **Filling**: Only a compile fills the store (including the recompile of a stale entry on load). A `torch_compile_cache` that was already warm when the store was turned on adds no entries until its buckets compile again.
-    - **Limit**: An edit to a traced file that changes a value baked into a custom op, without changing the graph, is not caught: the store replays the old program. Follow-ups: [#3924](https://github.com/vllm-project/vllm-torchtpu/issues/3924).
 
 ## Compilation Debugging & Telemetry
 
