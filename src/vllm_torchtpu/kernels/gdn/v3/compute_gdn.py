@@ -120,7 +120,6 @@ def chunked_gdn_per_seq(
     cfg: config.GDNConfig,
 ) -> tuple[jax.Array, jax.Array]:
     """Perform chunked GDN over input [num_heads, chunk, head_dim]."""
-
     # Compute cumulative sum of decay.
     # [1, 1, num_v_heads]
     g_cum_sum_list = [gating_log[:, :1]]
