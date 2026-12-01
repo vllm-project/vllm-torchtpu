@@ -133,6 +133,7 @@ if TYPE_CHECKING:
     TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS: int = 0
     TPU_TP_PALLAS_ALL_REDUCE_RH_MODE: str = "f32"
     TPU_TP_PALLAS_ALL_REDUCE_RH_PARTS: int = 2
+    TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS: int = 0
     TPU_MOE_TC_COMBINE: bool = False
     TPU_MOE_TC_COMBINE_PIECES: int = 1
     RAGGED_GATHER_REDUCE_VERSION: str = "v2"
@@ -1287,6 +1288,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Column parts per chunk that kernel pipelines (same bits for any value).
     "TPU_TP_PALLAS_ALL_REDUCE_RH_PARTS": env_int(
         "TPU_TP_PALLAS_ALL_REDUCE_RH_PARTS", 2
+    ),
+    # Modes i8 / i8rs only: that kernel also takes buckets above its 4 MiB
+    # byte cap (336 rows of 6144) up to this many rows (multiples of 64 whose
+    # VMEM fits 48 MiB, e.g. 512), ahead of qar_all_reduce
+    # (TPU_TP_QAR_MIN_TOKENS keeps every other bucket from its minimum).
+    # 0 (default) = the byte cap only.
+    "TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS": env_int(
+        "TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS", 0
     ),
     # Expert-parallel MoE combine of large batches on the TensorCore
     # (kernels/megablox/tc_combine.py) instead of the SparseCore

@@ -85,6 +85,7 @@ class _Armed:
 _ARMED: _Armed | None = None
 _QAR_TRACED: set[int] = set()
 _QRS_TRACED: set[int] = set()
+_RH_EXT_TRACED: set[int] = set()
 
 
 def _qdq(x: jax.Array) -> jax.Array:
@@ -101,11 +102,15 @@ def _body(n: int, max_bytes: int, axis: str, direct_rows: int = 0,
           qar_tab: np.ndarray | None = None, hier_rows: int = 0,
           hier_tab: np.ndarray | None = None, hier_mode: str = "ag",
           hier_min_rows: int = 0, rh_tab: np.ndarray | None = None,
-          rh_min_rows: int = 0, rh_mode: str = "f32", rh_parts: int = 2):
+          rh_min_rows: int = 0, rh_mode: str = "f32", rh_parts: int = 2,
+          rh_max_rows: int = 0):
     def body(x, rank):
         rows, hidden = x.shape
-        # Static per bucket: decided at trace time inside the op.
-        if qar_tab is not None and 0 < qar_min_rows <= rows:
+        rh_min = rh_min_rows if rh_tab is not None else 0
+        # Static per bucket: decided at trace time inside the op. Buckets the
+        # int8 RH modes take above the byte cap (rh_max_rows) go before qar.
+        if (qar_tab is not None and 0 < qar_min_rows <= rows
+                and not rh_extended(rows, hidden, n, rh_min, rh_max_rows, rh_mode)):
             if rows not in _QAR_TRACED:
                 # JAX trace time (once per bucket), not the torch forward.
                 _QAR_TRACED.add(rows)
@@ -115,7 +120,15 @@ def _body(n: int, max_bytes: int, axis: str, direct_rows: int = 0,
         qdq = 0 < qdq_min_rows <= rows
         if qdq:
             x = _qdq(x)
-        if rh_applies(rows, hidden, n, rh_min_rows if rh_tab is not None else 0):
+        if rh_applies(rows, hidden, n, rh_min, rh_max_rows, rh_mode):
+            if (rows not in _RH_EXT_TRACED
+                    and (rows * hidden * 2 > kernel.MAX_VIEW_BYTES
+                         or (qar_tab is not None and 0 < qar_min_rows <= rows))
+                    and rh_extended(rows, hidden, n, rh_min, rh_max_rows, rh_mode)):
+                _RH_EXT_TRACED.add(rows)
+                logger.warning("tp_all_reduce: tp_all_reduce_rh %s lowered for [%d, %d]"
+                               " (qar or byte-cap range, TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS)",
+                               rh_mode, rows, hidden)
             # Its own range (up to the kernel's VMEM cap), independent of the
             # flat kernel's byte cap.
             out = rh_ar.all_reduce(x, rank, rh_tab, rh_mode, rh_parts)
@@ -132,15 +145,35 @@ def _body(n: int, max_bytes: int, axis: str, direct_rows: int = 0,
     return body
 
 
-def rh_applies(rows: int, hidden: int, n: int, rh_min_rows: int) -> bool:
+def rh_applies(rows: int, hidden: int, n: int, rh_min_rows: int, rh_max_rows: int = 0,
+               rh_mode: str = "f32") -> bool:
     """Whether a Pallas all-reduce of [rows, hidden] runs the recursive-halving
     kernel (TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS): at least rh_min_rows > 0
     rows, 8 ranks, 8 lane-aligned column chunks of x's own layout, and at
-    most the kernel cap (MAX_VIEW_BYTES) of bf16. TPU_TP_PALLAS_ALL_REDUCE_
-    MAX_BYTES does not bound it: it keeps capping the flat/two-level kernels,
-    so other shapes keep their psum fallback."""
-    return (0 < rh_min_rows <= rows and n == 8 and rh_ar.supported(rows, hidden)
-            and rows * hidden * 2 <= kernel.MAX_VIEW_BYTES)
+    most the kernel cap (MAX_VIEW_BYTES) of bf16, or `rh_extended`.
+    TPU_TP_PALLAS_ALL_REDUCE_MAX_BYTES does not bound it: it keeps capping
+    the flat/two-level kernels, so other shapes keep their psum fallback."""
+    if not (0 < rh_min_rows <= rows and n == 8 and rh_ar.supported(rows, hidden)):
+        return False
+    return (rows * hidden * 2 <= kernel.MAX_VIEW_BYTES
+            or rh_extended(rows, hidden, n, rh_min_rows, rh_max_rows, rh_mode))
+
+
+# Scoped VMEM the int8 RH kernel may ask for above the byte cap (a tpu7x
+# TensorCore has 64 MiB).
+RH_EXT_VMEM_BYTES = 48 << 20
+
+
+def rh_extended(rows: int, hidden: int, n: int, rh_min_rows: int, rh_max_rows: int,
+                rh_mode: str) -> bool:
+    """Whether [rows, hidden] is within TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS,
+    which only the int8 modes use (rows a multiple of 64, VMEM within
+    RH_EXT_VMEM_BYTES; it may be above the byte cap). Such buckets take the
+    RH kernel before qar (TPU_TP_QAR_MIN_TOKENS)."""
+    return (rh_mode in rh_ar.Q_MODES and 0 < rh_min_rows <= rows <= rh_max_rows
+            and n == 8 and rh_ar.supported(rows, hidden) and rh_ar.q_supported(rows)
+            and rh_ar.q_vmem_bytes(rows, hidden, rh_mode == "i8") + (4 << 20)
+            <= RH_EXT_VMEM_BYTES)
 
 
 def _rh_table(mesh, n: int) -> np.ndarray | None:
@@ -254,7 +287,8 @@ def _make_op(mesh, max_bytes: int, direct_rows: int = 0,
               envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_MIN_ROWS, rh_tab,
               max(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS, 0),
               envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE,
-              max(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_PARTS, 1)),
+              max(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_PARTS, 1),
+              max(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS, 0)),
         mesh=mesh,
         in_specs=specs,
         out_specs=P(axis),
@@ -617,6 +651,22 @@ def arm(hidden: int, device: torch.device) -> bool:
                 envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS, kernel.MAX_VIEW_BYTES, rh_rows,
                 [round(r["rel"], 5) for r in seen],
             )
+            ext = envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS // 64 * 64
+            if ext > 0 and not rh_extended(ext, hidden, n, rh_rows, ext,
+                                           envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE):
+                logger.warning(
+                    "tp_all_reduce_rh: TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS=%d unused (needs"
+                    " mode i8/i8rs, a multiple of 64, VMEM <= %d B)",
+                    envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS, RH_EXT_VMEM_BYTES)
+            elif ext > 0:
+                seen = _gather(_qar_selftest(op, rank, n, hidden, device, ext))
+                if len({r["digest"] for r in seen}) != 1 or max(r["rel"] for r in seen) >= 0.03:
+                    raise RuntimeError(f"tp_all_reduce_rh: extended self-test failed: {seen}")
+                logger.warning(
+                    "tp_all_reduce_rh: mode %s on buckets up to %d rows (TPU_TP_PALLAS_ALL_REDUCE_"
+                    "RH_MAX_ROWS, above the byte cap too), ahead of qar; self-test"
+                    " at %d rows passed: rel %s", envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE, ext,
+                    ext, [round(r["rel"], 5) for r in seen])
     qar_min_rows = envs.TPU_TP_QAR_MIN_TOKENS
     if qar_min_rows > 0:
         op = _make_op(mesh, max_bytes, direct_rows, _qdq_min_rows(), qar_min_rows,
