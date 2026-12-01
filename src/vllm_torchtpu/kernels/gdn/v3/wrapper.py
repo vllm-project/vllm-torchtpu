@@ -837,16 +837,9 @@ def fused_conv1d_gdn(
     hbm_spec = pl.BlockSpec(memory_space=pltpu.HBM)
     weights_spec = jax.tree.map(lambda _: vmem_spec, weights)
 
-    def call_kernel(
-        in_states: jax.Array | tuple[jax.Array, jax.Array],
-        in_act: jax.Array | None,
-        mode: config.GDNMode,
-        qkv_in: jax.Array,
-        b_in: jax.Array,
-        a_in: jax.Array,
-        *,
-        use_2d_act: bool = False,
-    ) -> tuple[jax.Array, jax.Array | tuple[jax.Array, jax.Array]]:
+    def _make_cfg(
+        mode: config.GDNMode, *, use_2d_act: bool = False
+    ) -> config.GDNConfig:
         if mode == config.GDNMode.PER_SEQ:
             tile_size = mixed_tile_size
             # Prefill / mixed sequences keep a single state checkpoint.
@@ -855,7 +848,7 @@ def fused_conv1d_gdn(
             tile_size = decode_tile_size
             window_size = num_spec_tokens + 1
 
-        cfg = config.GDNConfig(
+        return config.GDNConfig(
             mode=mode,
             batch_size=padded_batch_size,
             kernel_size=kernel_size,
@@ -880,9 +873,25 @@ def fused_conv1d_gdn(
             use_2d_act=use_2d_act,
         )
 
+    def call_kernel(
+        in_states: jax.Array | tuple[jax.Array, jax.Array],
+        in_act: jax.Array | None,
+        mode: config.GDNMode,
+        qkv_in: jax.Array,
+        b_in: jax.Array,
+        a_in: jax.Array,
+        *,
+        use_2d_act: bool = False,
+        precomputed_metadata: memory_ref.MetadataRef | None = None,
+    ) -> tuple[jax.Array, jax.Array | tuple[jax.Array, jax.Array]]:
+        cfg = _make_cfg(mode, use_2d_act=use_2d_act)
+        window_size = cfg.window_size
+
         # Step 6: Metadata preprocessing. Will be executed multiple times per-layer
-        # but will be CSEed by compiler.
-        if mode != config.GDNMode.PER_SEQ:
+        # but will be CSEed by compiler when computed outside jax.lax.cond.
+        if precomputed_metadata is not None:
+            metadata_obj = precomputed_metadata
+        elif mode != config.GDNMode.PER_SEQ:
             metadata_obj = metadata.compute_batched_seq_metadata(
                 cfg=cfg,
                 seq_lens=seq_lens,
@@ -983,6 +992,20 @@ def fused_conv1d_gdn(
     )
 
     if can_2d_per_seq:
+        # Compute PER_SEQ metadata outside jax.lax.cond so XLA CSEs the
+        # s32[batch] gathers once across all layers instead of 48x per chunk.
+        per_seq_metadata = metadata.compute_per_seq_metadata(
+            cfg=_make_cfg(config.GDNMode.PER_SEQ),
+            seq_lens=seq_lens,
+            query_start_loc=query_start_loc,
+            state_indices=state_indices,
+            read_offsets=read_offsets,
+            start_seq=distribution[0],
+            end_seq=distribution[-1],
+            ckpt_indices=ckpt_indices,
+            prefill_ckpt_offsets=prefill_ckpt_offsets,
+            prefill_ckpt_indices=prefill_ckpt_indices,
+        )
         seq_ids = jnp.arange(num_seqs + 1)
         starts_ok = jnp.all(
             (
@@ -1019,6 +1042,7 @@ def fused_conv1d_gdn(
                 b_,
                 a_,
                 use_2d_act=True,
+                precomputed_metadata=per_seq_metadata,
             )
 
         def _run_3d(st_in, q_, b_, a_):
@@ -1028,7 +1052,15 @@ def fused_conv1d_gdn(
                 oa, os = call_kernel(
                     os, None, config.GDNMode.BATCHED, q3, b3, a3
                 )
-            oa, os = call_kernel(os, oa, config.GDNMode.PER_SEQ, q3, b3, a3)
+            oa, os = call_kernel(
+                os,
+                oa,
+                config.GDNMode.PER_SEQ,
+                q3,
+                b3,
+                a3,
+                precomputed_metadata=per_seq_metadata,
+            )
             return oa, os
 
         out_act, out_states = jax.lax.cond(
