@@ -75,14 +75,24 @@ branch's `examples/disagg/_q38_proxy_forms/toy_proxy_server_opener.py`, so re-ru
 "Served == git" below was measured on the VM (stage_cb3_m5_v2.sh): each served form dir has the same per-file git blob ids
 as the dir named here.
 
+Correction (2026-12-01): the previous revision of this file left `Q38_PROXY_FORM=opener` out of the re-run recipe of the
+rows below whose proxy is tree `cc23d50903`. Without it, `toy_proxy_server.py` on this branch runs Jiaxin's default proxy
+(`304fc5bd16`), not the proxy those cars ran. Each such row now names it.
+
 | Car (job) | Prefill leg ran | Decode leg ran | Re-run here with | Code equality on this branch |
 |---|---|---|---|---|
-| car 1 T36x `q38-s8pk-p4d-c192s8` (`j-420f9399-7171-497c-9a23`) | `Q38_FORM=b3` at `5626375c76` (dir `97d3b886fa`) | `Q38_FORM=q38f` at `5626375c76` (dir `6057773e72`), `QWEN4_EXP_PACK_MAIN_KV=1` | prefill `Q38_FORM=b3f`, decode `Q38_FORM=q38fpk` (same env otherwise) | exact: `b3f` == `97d3b886fa`, `q38fpk` == `6057773e72` |
-| car 1b T37l `q38-s8pk-p4d-c208s8` (`j-1e2374fb-1961-42b6-a742`) | `Q38_FORM=b3` at `5626375c76` (dir `97d3b886fa`) | `Q38_FORM=q38f` at `5626375c76` (dir `6057773e72`), `QWEN4_EXP_PACK_MAIN_KV=1` | prefill `Q38_FORM=b3f`, decode `Q38_FORM=q38fpk` (same env otherwise) | exact: `b3f` == `97d3b886fa`, `q38fpk` == `6057773e72` |
-| car 3 T37j `q38-s4pk-p6d-c168s4` (`j-7fe3907d-f585-45bb-a3f5`) | `Q38_FORM=b3` at `5626375c76` (dir `97d3b886fa`) | `Q38_FORM=q38f` at `5626375c76` (dir `6057773e72`), `QWEN4_EXP_PACK_MAIN_KV=1` | prefill `Q38_FORM=b3f`, decode `Q38_FORM=q38fpk` (same env otherwise) | exact: `b3f` == `97d3b886fa`, `q38fpk` == `6057773e72` |
-| C1 `q38-b3pdfp4-2d192-r1` (`j-2a7af891-5c63-482d-ab60`) | `Q38_FORM=b3` at M3 `4f6d9fd52b` (dir `fb68add9e6`) | same form, `VLLM_TPU_FP4_DECODE_EXPERTS=1` | `Q38_FORM=b3` | exact: `b3` == `fb68add9e6` |
-| C2 `q38-b3pdfp4-3d192-r1` (`j-3e2d3d20-f94b-4425-8c82`) | `Q38_FORM=b3` at M3 `4f6d9fd52b` (dir `fb68add9e6`) | same form, `VLLM_TPU_FP4_DECODE_EXPERTS=1` | `Q38_FORM=b3` | exact: `b3` == `fb68add9e6` |
-| H1 `q38-pdhx-fp4f0-p6d-c168s4` (`j-9110d143-1620-4c05-810b`) | `Q38_FORM=b3` at `5626375c76` (dir `97d3b886fa`) | `Q38_FORM=q38f` = `5626375c76` + the 9 FP4MK files of `92dc54a842` | prefill `Q38_FORM=b3f`, decode `Q38_FORM=q38f` | exact: `b3f`; decode == this branch's `q38f` `29fe8963e3` |
+| car 1 T36x `q38-s8pk-p4d-c192s8` (`j-420f9399-7171-497c-9a23`) | `Q38_FORM=b3` at `5626375c76` (dir `97d3b886fa`) | `Q38_FORM=q38f` at `5626375c76` (dir `6057773e72`), `QWEN4_EXP_PACK_MAIN_KV=1` | prefill `Q38_FORM=b3f`, decode `Q38_FORM=q38fpk`, proxy `Q38_PROXY_FORM=opener` (same env otherwise) | exact: `b3f` == `97d3b886fa`, `q38fpk` == `6057773e72` |
+| car 1b T37l `q38-s8pk-p4d-c208s8` (`j-1e2374fb-1961-42b6-a742`) | `Q38_FORM=b3` at `5626375c76` (dir `97d3b886fa`) | `Q38_FORM=q38f` at `5626375c76` (dir `6057773e72`), `QWEN4_EXP_PACK_MAIN_KV=1` | prefill `Q38_FORM=b3f`, decode `Q38_FORM=q38fpk`, proxy `Q38_PROXY_FORM=opener` (same env otherwise) | exact: `b3f` == `97d3b886fa`, `q38fpk` == `6057773e72` |
+| car 3 T37j `q38-s4pk-p6d-c168s4` (`j-7fe3907d-f585-45bb-a3f5`) | `Q38_FORM=b3` at `5626375c76` (dir `97d3b886fa`) | `Q38_FORM=q38f` at `5626375c76` (dir `6057773e72`), `QWEN4_EXP_PACK_MAIN_KV=1` | prefill `Q38_FORM=b3f`, decode `Q38_FORM=q38fpk`, proxy `Q38_PROXY_FORM=opener` (same env otherwise) | exact: `b3f` == `97d3b886fa`, `q38fpk` == `6057773e72` |
+| C1 `q38-b3pdfp4-2d192-r1` (`j-2a7af891-5c63-482d-ab60`) | `Q38_FORM=b3` at M3 `4f6d9fd52b` (dir `fb68add9e6`) | same form, `VLLM_TPU_FP4_DECODE_EXPERTS=1` | `Q38_FORM=b3`, proxy `Q38_PROXY_FORM=opener` | exact: `b3` == `fb68add9e6` |
+| C2 `q38-b3pdfp4-3d192-r1` (`j-3e2d3d20-f94b-4425-8c82`) | `Q38_FORM=b3` at M3 `4f6d9fd52b` (dir `fb68add9e6`) | same form, `VLLM_TPU_FP4_DECODE_EXPERTS=1` | `Q38_FORM=b3`, proxy `Q38_PROXY_FORM=opener` | exact: `b3` == `fb68add9e6` |
+| H1 `q38-pdhx-fp4f0-p6d-c168s4` (`j-9110d143-1620-4c05-810b`) | `Q38_FORM=b3` at `5626375c76` (dir `97d3b886fa`) | `Q38_FORM=q38f` = `5626375c76` + the 9 FP4MK files of `92dc54a842` | prefill `Q38_FORM=b3f`, decode `Q38_FORM=q38f`, proxy `Q38_PROXY_FORM=opener` | exact: `b3f`; decode == this branch's `q38f` `29fe8963e3` |
+| T37w `q38-b3pds16-2d144-r1` (1P2D c144, 16 decode seats; filed, job id added when created) | `Q38_FORM=b3` at M3 `4f6d9fd52b` (dir `fb68add9e6`) | same form, `VLLM_TPU_FP4_DECODE_EXPERTS=1`, the C1 / C2 decode env with 16 seats and 48 extra token buckets (max-num-batched-tokens 128); car file of record sha256 `07a36ae0` | `Q38_FORM=b3`, proxy `Q38_PROXY_FORM=opener` | exact: `b3` == `fb68add9e6` |
+| T37w `q38-b3pds16-2d136-r1` (1P2D c136, 16 decode seats; filed, job id added when created) | `Q38_FORM=b3` at M3 `4f6d9fd52b` (dir `fb68add9e6`) | as 2d144 at c136; car file of record sha256 `f67a9da9` | `Q38_FORM=b3`, proxy `Q38_PROXY_FORM=opener` | exact: `b3` == `fb68add9e6` |
+
+Not a curve point: the MB8 microbench T37x `q38-mb8-wsb-dev` (`j-be1a56de-6d55-443e-8ef8`, Exos bench4, 4 chips, not for the dash)
+ran tree `8171214140` = the earlier PD docs commit `c1a9b04fc4` (same `src/` as M4) + the MB8 commits, which are not on this
+branch. MB8 lands here as a commit only if it is kept and its proofs pass.
 
 ## How to re-run a point
 
@@ -125,8 +135,9 @@ as the dir named here.
 
 ## Proofs of record for this tree
 
-- Head proved: `937074d386` (M5 = `af05b50fa8` M4 + frozen forms `q38fpk` / `q38fx`; SRC `dd0b78ba58`). This file's commit merges
-  the previous head of this branch with M5 and adds only `CURVE_POINTS.md`, so `src/` equals M5's.
+- Head proved: `937074d386` (M5 = `af05b50fa8` M4 + frozen forms `q38fpk` / `q38fx`; SRC `dd0b78ba58`). The pushed merge
+  commit `58d51f8563` joined the previous head of this branch with M5 and added only `CURVE_POINTS.md`; this file's commit
+  changes only `CURVE_POINTS.md` on top of it, so `src/` equals M5's.
 - P1b (M5): the M1124 kit v5p on `937074d386`: 24 F rows (the 12 form-keyed posted points incl. `j-2cac7223` on `q38fx`, and the
   in-flight legs above), gate tests (42), living-form pins and 5 planted form-byte mutants. CPU job `q38-cpu-cb3-m1124v5p-dev1`
   = `j-53ebc480-5216-4e21-a10e`; its pass line is `M1124_SUMMARY PASS head 937074d386 src dd0b78ba58 base 54e26bac92 points 23`.
