@@ -11,7 +11,8 @@ against:
   prefill and decode replica counts (`4p3d`: four prefill and three decode
   replicas), the decode leg's `--max-num-seqs` (`capN`) and the benchmark
   concurrency (`cN`). The `t3` at the end of p12's name stands for the
-  batch-1 host trims that its `decode_layout` lists.
+  batch-1 host trims of its record run, which its `record.host_trims` lists
+  per leg, each with what it does and what runs it.
 - `gate-*.yaml`: the 1P1D accuracy gates, one per decode layout. Each runs
   its `arms` back to back and reports the `suite`.
 
@@ -21,7 +22,9 @@ against:
 interactivity (tokens per second per user). The record run used an earlier,
 unreleased tree of this repository (the record tree), so `record` also
 notes that tree's decode megakernel mode, which this tree does not have: run
-the decode megakernel off here.
+the decode megakernel off here. p12's `record.host_trims` lists the record
+run's batch-1 host trims, which the record tree turned on with environment
+variables this tree does not declare; each says what runs it.
 
 Each leg (`prefill`, `decode`) lists:
 

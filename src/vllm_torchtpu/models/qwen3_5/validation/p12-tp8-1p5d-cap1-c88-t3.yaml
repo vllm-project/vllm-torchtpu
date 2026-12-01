@@ -21,6 +21,22 @@ record:
   p90_interactivity: 1066.36
   # The record run's decode megakernel mode; this tree has no decode megakernel.
   decode_megakernel: "on (mode tp)"
+  # The batch-1 host trims of the record run (the "t3" of the name). The
+  # record tree turned them on with environment variables this tree does not
+  # declare, so the legs' env cannot carry them. None of them changes what the
+  # device computes. Each value says what the trim does and what runs it.
+  host_trims:
+    prefill:
+      cached_forward_context: "vLLM's forward context built once per batch shape and reused; needs a forward-context cache for a prefill (KV producer) leg, which the batch-1 host-trim rule does not cover"
+    decode:
+      aot_guard_skip: "the MTP draft programs skip their per-call guard check after their first run, as vLLM does for an AOT program it loads with evaluate_guards off; needs the batch-1 host-trim rule"
+      cached_forward_context: "vLLM's forward context built once per batch shape and reused; needs the batch-1 host-trim rule (a decoding engine with --max-num-seqs 1)"
+      cached_process_constants: "the KV connector's transport predicates and the DP size read once per process; needs the batch-1 host-trim rule"
+      connector_stats_every_16_steps: "the KV connector's transfer stats polled every 16 steps, or at once when stage timings are pending; needs the batch-1 host-trim rule"
+      decode_input_carry: "the steady-state decode inputs kept on device between steps of batch-1 MTP async decode; needs the decode-input carry"
+      gc_freeze: "gc.collect() and gc.freeze() once the engine is warm, with a higher gen-0 threshold; needs the tpu_runner gc_freeze option"
+      gil_switch_interval_us: "200 (sys.setswitchinterval); needs the tpu_runner switch_interval_us option"
+      guard_memo: "the direct dispatch of compiled TPU functions skips a guard check it already passed for the same argument signature; needs guard-checked direct dispatch and the batch-1 host-trim rule"
 decode_layout: "TP8 + DCP4, batch-1 host trims"
 concurrency: 88
 chips: 24

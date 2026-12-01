@@ -61,6 +61,14 @@ def test_point_entry_is_well_formed(path):
         assert isinstance(leg["additional_config"], dict)
         chips += leg["replicas"] * leg["chips_per_replica"]
     assert entry["chips"] == chips <= MAX_CHIPS
+    # A name that ends in "-t3" ran the batch-1 host trims, and its record
+    # says per leg what each trim does and what runs it.
+    trims = record.get("host_trims", {})
+    assert bool(trims) == path.stem.endswith("-t3")
+    assert set(trims) <= set(entry["legs"])
+    for leg_trims in trims.values():
+        assert leg_trims
+        assert all(isinstance(t, str) and "needs" in t for t in leg_trims.values())
 
 
 @pytest.mark.parametrize("path", POINTS, ids=lambda p: p.stem)
