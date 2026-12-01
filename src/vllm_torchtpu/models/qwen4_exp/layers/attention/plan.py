@@ -29,22 +29,25 @@ from __future__ import annotations
 import enum
 import itertools
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import torch
-from vllm.config import CacheConfig, ModelConfig
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
-from vllm_torchtpu.layers.adapter.attention import TPU_STR_DTYPE_TO_TORCH_DTYPE
-from vllm_torchtpu.models.qwen4_exp.attention.layout import (
+from vllm_torchtpu.dtype_utils import to_torch_dtype
+from vllm_torchtpu.models.qwen4_exp.layers.attention.layout import (
     QKVLayout,
     TensorLayout,
     unfused_o,
     unfused_qkv,
 )
-from vllm_torchtpu.models.qwen4_exp.attention.qsa import (
+from vllm_torchtpu.models.qwen4_exp.layers.attention.qsa import (
     qsa_input_layouts,
     qsa_output_layouts,
 )
+
+if TYPE_CHECKING:
+    from vllm.config import CacheConfig, ModelConfig
 
 
 @dataclass(frozen=True)
@@ -77,11 +80,7 @@ class AttentionDesc:
             if cache_config is not None and cache_config.cache_dtype
             else "auto"
         )
-        kv_dtype = (
-            dtype
-            if raw_kv_dtype == "auto"
-            else TPU_STR_DTYPE_TO_TORCH_DTYPE[raw_kv_dtype.lower().strip()]
-        )
+        kv_dtype = dtype if raw_kv_dtype == "auto" else to_torch_dtype(raw_kv_dtype)
         kv_layout = (
             cache_config.get_resolved_kv_cache_layout()
             if cache_config is not None
