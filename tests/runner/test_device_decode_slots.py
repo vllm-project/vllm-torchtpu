@@ -323,6 +323,19 @@ def test_allocation_is_sorted_and_identical_on_every_rank(monkeypatch):
         )
 
 
+@pytest.mark.parametrize(("model_seed", "want"), [(None, 0), (1234, 1234)])
+def test_slot_seeds_follow_the_model_seed(monkeypatch, model_seed, want):
+    runner = make_runner(monkeypatch, model_seed=model_seed)
+    sched = Scheduler(runner)
+    slots = make_slots(runner)
+    assert slots.config.model_seed == want
+    sync(slots, runner, sched.step(new={"a": SamplingParams()}))
+    slot = slots.slot_of("a")
+    assert (int(slots.seed_lo[slot]), int(slots.seed_hi[slot])) == (
+        derive_request_seed(want, 0, "a")
+    )
+
+
 def test_new_slots_copy_the_input_batch_rows(monkeypatch):
     runner = make_runner(monkeypatch)
     sched = Scheduler(runner)
@@ -690,7 +703,16 @@ def test_precompile_runs_every_bucket_without_changing_state(monkeypatch):
             write_back_key(rows),
         )
     ]
-    assert len(spy.programs) == len(keys)
+    assert spy.programs == [
+        program
+        for rows in (8, 16, 32)
+        for program in (
+            ("_write_scalar_rows_impl", (rows * 8,)),
+            ("_write_block_rows_impl", (rows * (1 + 8),)),
+            ("_write_block_rows_impl", (rows * (1 + 4),)),
+            ("_write_back_impl", (rows, 4)),
+        )
+    ]
     for got, want in zip(device_state(slots), before):
         assert torch.equal(got, want)
 
@@ -706,9 +728,10 @@ def test_num_reqs_padding_matches_the_stock_padding(monkeypatch):
 @pytest.mark.parametrize("backend", ["eager", "aot_eager"])
 def test_write_programs_trace_as_one_graph(monkeypatch, backend):
     """No graph break in the write programs (backend-independent), and the
-    traced programs write what the eager ones do. Under aot_eager, AOT
-    autograd functionalizes their in-place `index_put_` updates, as it does
-    the head's; the slots still end as the eager programs leave them."""
+    traced programs write the expected values. Under aot_eager, AOT autograd
+    functionalizes their in-place `index_put_` updates, as it does the
+    head's; the slot tensors still get the writes, and the null slot keeps
+    its values."""
     runner, _, slots, _ = _decoding(monkeypatch)
     a, null = slots.slot_of("a"), slots.config.null_slot
     # Each backend traces the programs afresh.
