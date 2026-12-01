@@ -1,0 +1,57 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Shared-core interface implementations for experimental Qwen3.8-Flash.
+
+`models/qwen4_exp.register()` registers the architectures, the MTP draft and
+the runner subclass by path without importing this package (the model
+directory contract). The runner subclass calls `register_runtime()` before the
+shared runner builds anything, in every process that serves the model.
+"""
+
+from . import plan
+
+QWEN4_EXP_ARCHITECTURES = (
+    "Qwen4ExpForCausalLM",
+    "Qwen4ExpForConditionalGeneration",
+)
+
+
+def _make_adapter(runner):
+    # Deferred: inputs imports the model cache, which only a runner needs.
+    from .inputs import Qwen4ExpAdapter
+
+    return Qwen4ExpAdapter(runner)
+
+
+def register_runtime() -> None:
+    """Register the runner-side extensions of the experimental model.
+
+    Called by `Qwen38Runner.__init__` before `TPUModelRunner.__init__`, which
+    selects the adapter and draft proposer and later computes the compile
+    hash. Idempotent.
+    """
+    from vllm_torchtpu.compilation.tpu_compiler import register_compile_cache_key
+
+    # The runner hands this model its inputs and cache through the adapter.
+    from vllm_torchtpu.runner.model_adapters import register_model_adapter
+
+    register_model_adapter(QWEN4_EXP_ARCHITECTURES, _make_adapter)
+
+    # kernels/ and ops/ are hashed by the shared rule; the pooled cache layout
+    # changes graph argument extents, and the model plan changes graphs.
+    register_compile_cache_key(
+        "qwen4_exp",
+        paths=("vllm_torchtpu/models/qwen4_exp/experimental/pool_layout.py",),
+        env_factors=plan.compile_key_factors,
+    )
