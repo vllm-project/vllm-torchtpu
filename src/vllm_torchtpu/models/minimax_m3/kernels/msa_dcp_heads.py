@@ -206,11 +206,15 @@ def merge_partials(
     lse = lse.astype(jnp.float32).T  # token-major across the gather
     lses = jax.lax.all_gather(lse, axis, axis=0)
     weight_tm = jnp.exp(lse - jax.nn.logsumexp(lses, axis=0))  # [T, H]
-    if "merge" in msa.decode_glue_k25() and _weight_partials_fits(out):
+    k25 = msa.decode_glue_k25()
+    head_major = "mergeh" in k25
+    if (head_major or "merge" in k25) and _weight_partials_fits(out):
         weighted = weight_partials(
             out,
-            weight_tm,
+            weight_tm.T if head_major else weight_tm,
             out_dtype=out.dtype if rs_out_precision else jnp.float32,
+            head_major=head_major,
+            block=_k25_block(k25),
             interpret=interpret,
         )
     else:
@@ -223,52 +227,82 @@ def merge_partials(
     return msa_fp4.unrotate_output(merged.astype(out.dtype)).transpose(1, 0, 2)
 
 
-# K25 (TPU_MINIMAX_M3_DECODE_GLUE_K25 "merge"): rows per grid step of
-# `weight_partials`, and the largest step it takes (decode buckets).
+# K25 (TPU_MINIMAX_M3_DECODE_GLUE_K25 "merge" / "mergeh"): rows (token-major
+# weights) or heads (head-major) per grid step of `weight_partials`
+# ("mergeb<n>" overrides), and the largest step it takes (decode buckets).
 _WEIGHT_BLOCK_T = 32
+_WEIGHT_BLOCK_H = 8
 _WEIGHT_MAX_TOKENS = 1024
+
+
+def _k25_block(opts) -> int:
+    for o in opts:
+        if o.startswith("mergeb") and o[6:].isdigit():
+            return int(o[6:])
+    return 0
 
 
 def _weight_partials_fits(out: jax.Array) -> bool:
     num_heads, num_tokens, head_dim = out.shape
     return (
         num_tokens <= _WEIGHT_MAX_TOKENS
-        and num_tokens % 8 == 0
+        and num_tokens % 16 == 0
         and head_dim % 128 == 0
+        and num_heads % 8 == 0
         and num_heads <= 64
     )
 
 
-def _weight_partials_kernel(w_ref, x_ref, o_ref):
-    """``w_ref [Bt, H]`` f32 (token-major), ``x_ref / o_ref [H, Bt, D]``."""
+def _weight_partials_kernel(w_ref, x_ref, o_ref, *, head_major):
+    """Token-major ``w_ref [Bt, H]`` f32 or head-major ``w_ref [Bh, Tp]``
+    (``Tp``: T padded to lanes), ``x_ref / o_ref [Bh, Bt, D]``."""
+    num_heads, num_tokens, _ = x_ref.shape
     w = w_ref[...]
-    for h in range(x_ref.shape[0]):
+    if head_major:
+        w = w.T[:num_tokens]  # [T, Bh], an exact XLU transpose
+    for h in range(num_heads):
         wh = jnp.broadcast_to(w[:, h : h + 1], x_ref.shape[1:])
         prod = x_ref[h].astype(jnp.float32) * wh
         o_ref[h] = jnp.where(wh > 0, prod, 0.0).astype(o_ref.dtype)
 
 
-@functools.partial(jax.jit, static_argnames=("out_dtype", "interpret"))
+@functools.partial(
+    jax.jit, static_argnames=("out_dtype", "head_major", "block", "interpret")
+)
 def weight_partials(
-    out: jax.Array, weight: jax.Array, *, out_dtype, interpret: bool = False
+    out: jax.Array,
+    weight: jax.Array,
+    *,
+    out_dtype,
+    head_major: bool = False,
+    block: int = 0,
+    interpret: bool = False,
 ) -> jax.Array:
     """``where(w > 0, out * w, 0)`` in f32, rounded to `out_dtype`, for
-    head-major partials ``out [H, T, D]`` and token-major weights
-    ``weight [T, H]`` f32: the reduce-scatter merge's input in one pass.
-    XLA's fusion of the same expression broadcasts the transposed weights
-    across lanes and ran 3.4 us per layer at c64 T=128 (j-4e1e4a31, 60 per
-    step); here each head's weight column is a static lane slice of the
-    token-major tile. Same f32 product and rounding: bit-identical."""
+    head-major partials ``out [H, T, D]`` and weights ``[T, H]`` f32
+    (token-major) or ``[H, T]`` (`head_major`): the reduce-scatter merge's
+    input in one pass. XLA's fusion of the same expression broadcasts the
+    transposed weights across lanes and ran 3.4 us per layer at c64 T=128
+    (j-4e1e4a31, 60 per step); here each head's weight column is a static
+    lane slice of a token-major tile. Same f32 product and rounding."""
     num_heads, num_tokens, head_dim = out.shape
-    block_t = min(num_tokens, _WEIGHT_BLOCK_T)
+    if head_major:
+        block_h = min(num_heads, block or _WEIGHT_BLOCK_H)
+        padded = -(-num_tokens // 128) * 128
+        weight = jnp.pad(weight.astype(jnp.float32), ((0, 0), (0, padded - num_tokens)))
+        grid = (pl.cdiv(num_heads, block_h),)
+        w_spec = pl.BlockSpec((block_h, padded), lambda i: (i, 0))
+        x_spec = pl.BlockSpec((block_h, num_tokens, head_dim), lambda i: (i, 0, 0))
+    else:
+        block_t = min(num_tokens, block or _WEIGHT_BLOCK_T)
+        grid = (pl.cdiv(num_tokens, block_t),)
+        w_spec = pl.BlockSpec((block_t, num_heads), lambda i: (i, 0))
+        x_spec = pl.BlockSpec((num_heads, block_t, head_dim), lambda i: (0, i, 0))
     return pl.pallas_call(
-        _weight_partials_kernel,
-        grid=(pl.cdiv(num_tokens, block_t),),
-        in_specs=[
-            pl.BlockSpec((block_t, num_heads), lambda i: (i, 0)),
-            pl.BlockSpec((num_heads, block_t, head_dim), lambda i: (0, i, 0)),
-        ],
-        out_specs=pl.BlockSpec((num_heads, block_t, head_dim), lambda i: (0, i, 0)),
+        functools.partial(_weight_partials_kernel, head_major=head_major),
+        grid=grid,
+        in_specs=[w_spec, x_spec],
+        out_specs=x_spec,
         out_shape=jax.ShapeDtypeStruct(out.shape, out_dtype),
         compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
         interpret=interpret,

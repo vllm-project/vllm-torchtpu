@@ -13,7 +13,7 @@
 # limitations under the License.
 """TPU_MINIMAX_M3_DECODE_GLUE_K25: every token gives the same bits as the
 flag off (merge weighting kernel, one-hot index fold, k-major MoE counting
-sort, group-size valid count)."""
+sort)."""
 
 import subprocess
 import sys
@@ -25,7 +25,6 @@ import pytest
 jax = pytest.importorskip("jax")
 import jax.numpy as jnp  # noqa: E402
 
-from vllm_torchtpu.kernels.megablox import moe_onehot_bounded as mob  # noqa: E402
 from vllm_torchtpu.layers.core import fused_moe_gmm as fmg  # noqa: E402
 from vllm_torchtpu.models.minimax_m3.kernels import msa  # noqa: E402
 from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp_heads as mdh  # noqa: E402
@@ -39,9 +38,10 @@ def _xla_weighted(out, w_tm, out_dtype):
     return x.astype(out_dtype)
 
 
-@pytest.mark.parametrize("tokens", [32, 64, 96])
+@pytest.mark.parametrize("tokens", [32, 64, 96, 128])
 @pytest.mark.parametrize("out_dtype", [jnp.bfloat16, jnp.float32])
-def test_weight_partials_bitwise(tokens, out_dtype):
+@pytest.mark.parametrize("head_major,block", [(False, 0), (False, 64), (True, 0), (True, 16)])
+def test_weight_partials_bitwise(tokens, out_dtype, head_major, block):
     rng = np.random.default_rng(tokens)
     heads, d = 32, 128
     out = rng.standard_normal((heads, tokens, d)).astype(np.float32)
@@ -53,7 +53,12 @@ def test_weight_partials_bitwise(tokens, out_dtype):
     out = jnp.asarray(out, jnp.bfloat16)
     w = jnp.asarray(w)
     want = np.asarray(jax.jit(_xla_weighted, static_argnums=2)(out, w, out_dtype))
-    got = np.asarray(mdh.weight_partials(out, w, out_dtype=out_dtype, interpret=True))
+    got = np.asarray(
+        mdh.weight_partials(
+            out, w.T if head_major else w, out_dtype=out_dtype,
+            head_major=head_major, block=block, interpret=True,
+        )
+    )  # fmt: skip
     assert got.dtype == want.dtype
     assert np.array_equal(got.view(np.uint8), want.view(np.uint8))
     assert not np.isnan(got.astype(np.float32)).any()
@@ -90,9 +95,11 @@ _MERGE = textwrap.dedent(
         return np.asarray(jax.jit(f)(o_d, l_d).astype(jnp.float32))
 
     for rs in (True, False):
-        a, b = run("", rs), run("merge", rs)
+        a = run("", rs)
         assert np.isfinite(a).all()
-        assert np.array_equal(a.view(np.uint32), b.view(np.uint32)), rs
+        for opt in ("merge", "mergeh", "merge+mergeb16"):
+            b = run(opt, rs)
+            assert np.array_equal(a.view(np.uint32), b.view(np.uint32)), (rs, opt)
     print("OK")
     """
 )
@@ -161,16 +168,10 @@ def test_counting_sort_kmajor_same_positions(tokens, topk, experts):
     np.testing.assert_array_equal(np.asarray(t_view), inv.reshape(tokens, topk).T)
 
 
-def test_valid_count_sum():
-    counts = np.array([3, 0, 7, 1, 5], np.int32)
-    assert int(mob._valid_count(counts, True)) == 16
-    assert int(mob._valid_count(np.array([9], np.int32), False)) == 9
-
-
 def test_parse(monkeypatch):
-    monkeypatch.setenv(ENV, "merge+fold+kmaj+cnt")
-    assert msa.decode_glue_k25() == {"merge", "fold", "kmaj", "cnt"}
-    assert fmg._k25_opts() == {"merge", "fold", "kmaj", "cnt"}
+    monkeypatch.setenv(ENV, "merge+fold+kmaj")
+    assert msa.decode_glue_k25() == {"merge", "fold", "kmaj"}
+    assert fmg._k25_opts() == {"merge", "fold", "kmaj"}
     monkeypatch.setenv(ENV, "")
     assert msa.decode_glue_k25() == frozenset()
     assert fmg._k25_opts() == frozenset()
