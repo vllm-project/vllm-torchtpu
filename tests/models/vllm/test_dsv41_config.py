@@ -247,3 +247,61 @@ def test_legacy_placement_env_is_an_alias_and_may_not_conflict(
         verify_and_update_config(
             config(moe="fused_ep_w4a8", expert_layout="dsv41_flash_dp8_c384_perm")
         )
+
+
+def test_pcp_accepts_full_tp1_dp1_ep_and_rejects_ced_and_speculative():
+    cfg = config(execution="full", moe="fused_ep_w4a8")
+    cfg.parallel_config = SimpleNamespace(
+        enable_expert_parallel=True,
+        prefill_context_parallel_size=8,
+        tensor_parallel_size=1,
+        data_parallel_size=1,
+        pipeline_parallel_size=1,
+        decode_context_parallel_size=1,
+    )
+    cfg.model_config.hf_config.n_routed_experts = 384
+    cfg.speculative_config = None
+    verify_and_update_config(cfg)
+
+    ced_cfg = copy.deepcopy(cfg)
+    ced_cfg.additional_config["deepseek_v41"]["execution"] = "ced"
+    with pytest.raises(ValueError, match="prefill-context-parallel-size=1"):
+        verify_and_update_config(ced_cfg)
+
+    spec_cfg = copy.deepcopy(cfg)
+    spec_cfg.speculative_config = SimpleNamespace(method="dspark")
+    with pytest.raises(ValueError, match="speculative decoding"):
+        verify_and_update_config(spec_cfg)
+
+
+@pytest.mark.parametrize(
+    "field,value,match",
+    [
+        ("tensor_parallel_size", 2, "tensor-parallel-size=1"),
+        ("data_parallel_size", 2, "data-parallel-size=1"),
+        ("pipeline_parallel_size", 2, "pipeline-parallel-size=1"),
+        ("decode_context_parallel_size", 2, "decode-context-parallel-size=1"),
+        ("enable_expert_parallel", False, "enable-expert-parallel"),
+    ],
+)
+def test_pcp_rejects_unsupported_topologies(field, value, match):
+    cfg = config(execution="full", moe="gmm")
+    cfg.parallel_config = SimpleNamespace(
+        enable_expert_parallel=True,
+        prefill_context_parallel_size=4,
+        tensor_parallel_size=1,
+        data_parallel_size=1,
+        pipeline_parallel_size=1,
+        decode_context_parallel_size=1,
+    )
+    cfg.model_config.hf_config.n_routed_experts = 384
+    cfg.speculative_config = None
+    setattr(cfg.parallel_config, field, value)
+    with pytest.raises(ValueError, match=match):
+        verify_and_update_config(cfg)
+
+
+def test_cp1_keeps_ced_and_speculative_allowed():
+    cfg = config(execution="ced", moe="fused_ep_w4a8")
+    cfg.speculative_config = SimpleNamespace(method="dspark")
+    verify_and_update_config(cfg)

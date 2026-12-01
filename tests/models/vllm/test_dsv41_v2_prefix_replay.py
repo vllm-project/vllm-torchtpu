@@ -60,7 +60,9 @@ def test_small_bucket_skips_the_dp_all_reduce(monkeypatch, local_rows):
 
     monkeypatch.setattr(torch.distributed, "all_reduce", reduce)
     plan = ced.DecoderReplayPlan(
-        tuple(range(local_rows)), tuple(range(local_rows + 1)), (0,) * local_rows,
+        tuple(range(local_rows)),
+        tuple(range(local_rows + 1)),
+        (0,) * local_rows,
         4 if local_rows else 0,
     )
     coordinated = ced.coordinate_decoder_replay(plan, 4, local_bucket_max=8)
@@ -171,7 +173,7 @@ def test_replayed_marks_only_the_hit_window():
         (False, True, True, 1, True),
         (True, False, True, 1, False),
         (True, True, False, 1, False),
-        (True, True, True, 2, False),
+        (False, True, True, 2, True),
     ],
 )
 def test_prefix_replay_enabled(monkeypatch, ced, caching, bounded, pcp, expected):

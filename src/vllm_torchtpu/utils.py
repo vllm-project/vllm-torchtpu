@@ -3,6 +3,7 @@ import importlib
 import os
 import time
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from functools import wraps
 from typing import Any, NamedTuple
 
@@ -408,3 +409,18 @@ def synchronize_tensors(
     from torch_tpu._internal import sync
 
     sync.synchronize(tensors=tensors, wait=wait)
+
+
+LOOKBACK_PAD_TOKEN_ID: int = -1
+
+
+@dataclass(frozen=True)
+class HostSequenceLookbackInputs:
+    """Host-side request-major inputs for sequence-parallel n-gram lookback."""
+
+    tokens: torch.Tensor
+    positions: torch.Tensor
+    query_start_loc: torch.Tensor
+    lookback_token_ids: torch.Tensor
+    local_start: int
+    num_local: int

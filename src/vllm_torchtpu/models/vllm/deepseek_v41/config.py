@@ -230,6 +230,50 @@ def verify_and_update_config(config: "VllmConfig") -> None:
             and not config.cache_config.swa_bounded_replay
         ):
             raise ValueError("CED with prefix caching requires --swa-bounded-replay")
+    elif getattr(parallel, "prefill_context_parallel_size", 1) > 1:
+        pcp_size = int(parallel.prefill_context_parallel_size)
+        tp_size = int(getattr(parallel, "tensor_parallel_size", 1))
+        dp_size = int(getattr(parallel, "data_parallel_size", 1))
+        pp_size = int(getattr(parallel, "pipeline_parallel_size", 1))
+        dcp_size = int(getattr(parallel, "decode_context_parallel_size", 1))
+        if tp_size != 1:
+            raise ValueError(
+                "DeepSeek-V4.1 PCP requires tensor-parallel-size=1, "
+                f"got tensor_parallel_size={tp_size} with "
+                f"prefill_context_parallel_size={pcp_size}."
+            )
+        if dp_size != 1:
+            raise ValueError(
+                "DeepSeek-V4.1 PCP requires data-parallel-size=1, "
+                f"got data_parallel_size={dp_size} with "
+                f"prefill_context_parallel_size={pcp_size}."
+            )
+        if pp_size != 1:
+            raise ValueError(
+                "DeepSeek-V4.1 PCP requires pipeline-parallel-size=1, "
+                f"got pipeline_parallel_size={pp_size} with "
+                f"prefill_context_parallel_size={pcp_size}."
+            )
+        if dcp_size != 1:
+            raise ValueError(
+                "DeepSeek-V4.1 PCP requires decode-context-parallel-size=1, "
+                f"got decode_context_parallel_size={dcp_size} with "
+                f"prefill_context_parallel_size={pcp_size}."
+            )
+        if getattr(config, "speculative_config", None) is not None:
+            raise ValueError(
+                "DeepSeek-V4.1 PCP does not support speculative decoding "
+                "(DSpark/MTP); disable speculative decoding on PCP-enabled nodes."
+            )
+        model_cfg = getattr(config, "model_config", None)
+        hf_cfg = getattr(model_cfg, "hf_config", None)
+        if getattr(hf_cfg, "n_routed_experts", 0) > 0 and not getattr(
+            parallel, "enable_expert_parallel", False
+        ):
+            raise ValueError(
+                "DeepSeek-V4.1 PCP requires --enable-expert-parallel when "
+                "routed experts are present."
+            )
     validate_environment(policy)
     policy.publish(config)
 

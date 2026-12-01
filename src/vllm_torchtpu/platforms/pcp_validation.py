@@ -16,6 +16,7 @@ class PcpStaticConfig:
     num_speculative_tokens: int
     is_moe: bool
     expert_parallel: bool
+    uses_contiguous_pcp_layout: bool = False
 
     @property
     def enabled(self) -> bool:
@@ -42,6 +43,7 @@ class PcpStaticSupportValidator:
         parallel_config = vllm_config.parallel_config
         scheduler_config = vllm_config.scheduler_config
         speculative_config = vllm_config.speculative_config
+        model_config = getattr(vllm_config, "model_config", None)
 
         speculative_method = None
         num_speculative_tokens = 0
@@ -60,6 +62,9 @@ class PcpStaticSupportValidator:
             num_speculative_tokens=num_speculative_tokens,
             is_moe=parallel_config.is_moe_model is True,
             expert_parallel=bool(parallel_config.enable_expert_parallel),
+            uses_contiguous_pcp_layout=bool(
+                getattr(model_config, "uses_contiguous_pcp_layout", False)
+            ),
         )
 
     @staticmethod
@@ -71,6 +76,7 @@ class PcpStaticSupportValidator:
         config = PcpStaticSupportValidator.from_vllm_config(vllm_config)
         if (
             config.enabled
+            and not config.uses_contiguous_pcp_layout
             and kv_cache_layout == "HND"
             and config.interleave_size % 128 != 0
         ):

@@ -2,7 +2,7 @@
 
 from typing import TYPE_CHECKING
 
-from vllm.distributed.parallel_state import get_ep_group
+from vllm.distributed.parallel_state import get_ep_group, get_pcp_group
 from vllm.model_executor.layers.quantization import register_quantization_config
 from vllm.model_executor.models.utils import extract_layer_index
 from vllm.models.deepseek_v4.nvidia import model as v4_upstream
@@ -92,15 +92,30 @@ class DeepseekV41MoE(DeepseekV4MoE):
             object.__setattr__(experts, "image_sentinel_hi", lo + 5)
 
     def forward(self, hidden_states, input_ids=None, mega_gate_metadata=None):
-        if (
-            self.use_sequence_parallel
-            and input_ids is not None
-            and self.gate.tid2eid is not None
-            and self.experts.do_naive_dispatch_combine
-        ):
-            # Hash routing indexes its table by token id, so the ids must line
-            # up row-for-row with the hidden states the experts see. Under SP
-            # the runner gathers those over the EP group (TpuDeviceCommunicator)
-            # but passes input_ids through as this rank's shard.
-            input_ids = get_ep_group().all_gather(input_ids, dim=0)
+        if input_ids is not None:
+            needs_ids = (
+                self.gate.tid2eid is not None
+                or getattr(self.experts.routed_experts, "bias_vl", None) is not None
+            )
+            if (
+                self.use_sequence_parallel
+                and self.gate.tid2eid is not None
+                and self.experts.do_naive_dispatch_combine
+            ):
+                # Hash routing indexes its table by token id, so the ids must line
+                # up row-for-row with the hidden states the experts see. Under SP
+                # the runner gathers those over the EP group (TpuDeviceCommunicator)
+                # but passes input_ids through as this rank's shard.
+                input_ids = get_ep_group().all_gather(input_ids, dim=0)
+            elif (
+                needs_ids
+                and self.experts.moe_config.pcp_size > 1
+                and not self.experts.moe_config.moe_parallel_config.use_all2all_kernels
+                and not getattr(
+                    self.experts, "_fused_ep_owns_pcp_collectives", lambda: False
+                )()
+            ):
+                # Under GMM + PCP, MoERunner._maybe_dispatch gathers hidden_states
+                # and router_logits across PCP; align input_ids to the same rows.
+                input_ids = get_pcp_group().all_gather(input_ids, dim=0)
         return super().forward(hidden_states, input_ids, mega_gate_metadata)

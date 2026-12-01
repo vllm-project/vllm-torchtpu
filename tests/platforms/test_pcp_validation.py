@@ -216,6 +216,19 @@ def test_pcp_hnd_rejects_unaligned_interleave():
         )
 
 
+def test_pcp_hnd_allows_unaligned_interleave_for_contiguous_pcp_layout():
+    cfg = _vllm_config(pcp_size=8, interleave_size=1)
+    cfg.model_config = SimpleNamespace(uses_contiguous_pcp_layout=True)
+    config = PcpStaticSupportValidator.validate_platform_config(
+        cfg,
+        kv_cache_layout="HND",
+    )
+
+    assert config.enabled is True
+    assert config.uses_contiguous_pcp_layout is True
+    assert config.interleave_size == 1
+
+
 def test_hnd_without_pcp_remains_valid():
     config = PcpStaticSupportValidator.validate_platform_config(
         _vllm_config(pcp_size=1, interleave_size=64),

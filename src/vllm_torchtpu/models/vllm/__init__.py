@@ -1,9 +1,13 @@
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
+from vllm.config import ModelConfig
 from vllm.model_executor.models.config import (
+    MODELS_CONFIG_MAP,
     DeepseekV4ForCausalLMConfig,
     VerifyAndUpdateConfig,
 )
+
+from vllm_torchtpu import patch_registry
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -25,19 +29,57 @@ class _TPUKimiK3Config(VerifyAndUpdateConfig):
 
 
 class _TPUDeepseekV41Config(DeepseekV4ForCausalLMConfig):
+    uses_contiguous_pcp_layout: bool = True
+    shares_engram_host_table_across_pcp: bool = True
+
     @staticmethod
-    def verify_and_update_config(config: "VllmConfig") -> None:
+    def verify_and_update_model_config(model_config: ModelConfig) -> None:
+        patch_registry.apply("platform_activation", model_config=model_config)
+        DeepseekV4ForCausalLMConfig.verify_and_update_model_config(model_config)
+
+    @staticmethod
+    def verify_and_update_config(vllm_config: "VllmConfig") -> None:
         from vllm_torchtpu.models.vllm.deepseek_v41.config import (
             verify_and_update_config,
         )
 
-        verify_and_update_config(config)
+        verify_and_update_config(vllm_config)
+
+
+def install_pcp_model_capabilities() -> None:
+    """Install TPU PCP capability properties on ``ModelConfig``."""
+    for attr_name in (
+        "uses_contiguous_pcp_layout",
+        "shares_engram_host_table_across_pcp",
+    ):
+        if not hasattr(VerifyAndUpdateConfig, attr_name):
+            setattr(VerifyAndUpdateConfig, attr_name, False)
+
+    MODELS_CONFIG_MAP["DeepseekV41ForCausalLM"] = _TPUDeepseekV41Config
+
+    def _uses_contiguous_pcp_layout(self: ModelConfig) -> bool:
+        cfg_cls: Any = MODELS_CONFIG_MAP.get(self.architecture)
+        return bool(cfg_cls is not None and cfg_cls.uses_contiguous_pcp_layout)
+
+    def _shares_engram_host_table_across_pcp(self: ModelConfig) -> bool:
+        cfg_cls: Any = MODELS_CONFIG_MAP.get(self.architecture)
+        return bool(cfg_cls is not None and cfg_cls.shares_engram_host_table_across_pcp)
+
+    for attr_name, getter in (
+        ("uses_contiguous_pcp_layout", _uses_contiguous_pcp_layout),
+        (
+            "shares_engram_host_table_across_pcp",
+            _shares_engram_host_table_across_pcp,
+        ),
+    ):
+        if attr_name not in ModelConfig.__dict__:
+            setattr(ModelConfig, attr_name, property(getter))
 
 
 def register_models() -> None:
     from vllm.model_executor.models import ModelRegistry
-    from vllm.model_executor.models.config import MODELS_CONFIG_MAP
 
+    install_pcp_model_capabilities()
     v41_model = "vllm_torchtpu.models.vllm.deepseek_v41.v2.model"
     ModelRegistry.register_model("KimiLinearForCausalLM", _KIMI_MODEL)
     ModelRegistry.register_model("KimiK3ForConditionalGeneration", _KIMI_K3_MODEL)
@@ -53,3 +95,6 @@ def register_models() -> None:
     ModelRegistry.register_model("DSparkV41DraftModel", _DSV41_DSPARK_MODEL)
     MODELS_CONFIG_MAP["KimiK3ForConditionalGeneration"] = _TPUKimiK3Config
     MODELS_CONFIG_MAP["DeepseekV41ForCausalLM"] = _TPUDeepseekV41Config
+
+
+install_pcp_model_capabilities()

@@ -69,6 +69,7 @@ PATCHES = (
     Patch("vllm_torchtpu:_patch_disable_sequence_parallel_moe", _ACTIVE),
     Patch("vllm_torchtpu:_patch_expert_map_host_lookup", _ACTIVE),
     Patch("vllm_torchtpu:_patch_moe_explicit_pcp_collectives", _ACTIVE),
+    Patch("vllm_torchtpu:_patch_vllm_engram_dp_group_pcp", _ENGINE),
     # KV cache, scheduling, and offloading.
     Patch(
         "vllm_torchtpu:_patch_vllm_hybrid_pcp_block_sizes",

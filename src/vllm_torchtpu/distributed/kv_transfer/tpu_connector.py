@@ -572,8 +572,10 @@ def _register_request_blocks_prelowered(
     registrations' pre-built wire tuples (DSv4 spans: ~10^5 per long request,
     whose per-field conversion in the Python wrapper took ~70 ms)."""
     impl = getattr(facade, "_impl", None)
-    if impl is None or not pool_spans or any(
-        getattr(entry, "wire_spans", None) is None for entry in pool_spans
+    if (
+        impl is None
+        or not pool_spans
+        or any(getattr(entry, "wire_spans", None) is None for entry in pool_spans)
     ):
         facade.register_request_blocks(
             req_id=req_id,
@@ -1739,18 +1741,19 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
         tp_size = int(self.vllm_config.parallel_config.tensor_parallel_size)
         dcp_size = int(self.vllm_config.parallel_config.decode_context_parallel_size)
         if _use_raiden_dsv4_admission():
-            # DSv4 admission transfers whole requests rank-for-rank: the
-            # producer registers one transfer rank per TP rank
-            # (src_parallelism == its TP size) and never stripes pages, so
-            # the consumer must present the same number of ranks. The layout
-            # fingerprint catches a differing page layout later; this catches
-            # a differing rank count before any pull is attempted, and the
-            # request falls back to a local prefill with a logged reason.
-            if src_parallelism != tp_size or dcp_size != 1:
+            # DSv4 admission transfers replicated caches from either TP, DP, or
+            # PCP producer ranks (striping pages round-robin when
+            # src_parallelism > 1). The consumer's worker pull enumerates
+            # TPU_RAIDEN_TRANSFER_PARALLELISM source work units, so verify that
+            # both sides agree on parallelism (and DCP=1) before attempting a
+            # pull.
+            expected_src_parallelism = int(tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM)
+            if src_parallelism != expected_src_parallelism or dcp_size != 1:
                 return (
-                    "Stage-3 DSv4 admission requires the producer's TP size "
-                    f"(src_parallelism={src_parallelism}) to equal the "
-                    f"consumer's TP size ({tp_size}) with DCP 1 "
+                    "Stage-3 DSv4 admission requires the producer's transfer "
+                    f"parallelism (src_parallelism={src_parallelism}) to match "
+                    "consumer TPU_RAIDEN_TRANSFER_PARALLELISM "
+                    f"({expected_src_parallelism}) with DCP 1 "
                     f"(decode_context_parallel_size={dcp_size})"
                 )
         elif not _uses_tp_stage3_source(self.vllm_config) and (
@@ -1812,9 +1815,7 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
             # Do not replace it with prompt length here.
             transfer_tokens = request.kv_transfer_params["num_tokens"]
             count = max(transfer_tokens - num_computed_tokens, 0)
-            self._stage3_local_hit_tokens[request.request_id] = int(
-                num_computed_tokens
-            )
+            self._stage3_local_hit_tokens[request.request_id] = int(num_computed_tokens)
             if count > 0 and self._stage3_exact_loads_enabled():
                 self._stage3_exact_load_reqs.add(request.request_id)
             if count > 0 and dist_utils.get_raiden_inline_load():
@@ -2372,15 +2373,19 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
             else self.block_size
         )
 
+        # DSv4 local-query PCP replicates KV caches across PCP ranks, so its
+        # scheduler block sizes are unscaled (1 * page_tokens, not pcp * page_tokens).
+        norm_pcp_size = 1 if _use_raiden_dsv4_admission() else pcp_size
+
         def _normalize(ids: Sequence[int], page_tokens: int) -> tuple[int, ...] | None:
             normalized = self._stage3_normalize_producer_blocks(
                 ids,
                 num_tokens=num_tokens,
                 page_tokens=page_tokens,
-                pcp_size=pcp_size,
+                pcp_size=norm_pcp_size,
             )
             if normalized is None:
-                scheduler_block_tokens = page_tokens * pcp_size
+                scheduler_block_tokens = page_tokens * norm_pcp_size
                 expected = (
                     num_tokens + scheduler_block_tokens - 1
                 ) // scheduler_block_tokens
@@ -2394,7 +2399,7 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
                     expected,
                     num_tokens,
                     page_tokens,
-                    pcp_size,
+                    norm_pcp_size,
                 )
             return normalized
 
@@ -2494,10 +2499,11 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
             raise ValueError("TPU_RAIDEN_TRANSFER_PARALLELISM must be positive")
         if _use_raiden_dsv4_admission():
             tp_size = int(parallel_config.tensor_parallel_size or 1)
-            if src_parallelism != tp_size:
+            expected_parallelism = pcp_size * tp_size
+            if src_parallelism != expected_parallelism:
                 raise ValueError(
                     "Stage-3 DSv4 producer transfer parallelism must equal "
-                    f"TP size ({tp_size}); got {src_parallelism}"
+                    f"PCP * TP size ({expected_parallelism}); got {src_parallelism}"
                 )
         elif _uses_tp_stage3_source(self.vllm_config):
             tp_size = int(parallel_config.tensor_parallel_size or 1)
@@ -2640,9 +2646,7 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
         # that consumed its own first output token then covers the same
         # positions as a PD request for the one-token-longer prompt.
         num_tokens = int(request.num_computed_tokens)
-        if num_tokens <= 0 or len(group_block_ids) != len(
-            self._stage3_transfer_groups
-        ):
+        if num_tokens <= 0 or len(group_block_ids) != len(self._stage3_transfer_groups):
             return
         tables: list[list[int]] = []
         for group, ids in zip(self._stage3_transfer_groups, group_block_ids):
@@ -2712,7 +2716,11 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
             return int(
                 parallel_config.tensor_parallel_size or 1
             ) * _pipeline_parallel_size(self.vllm_config)
-        if _uses_tp_stage3_source(self.vllm_config) or _use_raiden_dsv4_admission():
+        if _use_raiden_dsv4_admission():
+            return int(parallel_config.prefill_context_parallel_size or 1) * int(
+                parallel_config.tensor_parallel_size or 1
+            )
+        if _uses_tp_stage3_source(self.vllm_config):
             return int(parallel_config.tensor_parallel_size or 1)
         if _engine_is_pipeline(self.vllm_config):
             return _pipeline_parallel_size(self.vllm_config)
@@ -3430,16 +3438,30 @@ class TPURaidenConnectorWorker:
         return tuple(pools)
 
     def _raiden_dsv4_admission_topology(self) -> str:
-        """Supports DP attention (tp1/dp{N}) and TP-replicated KV (tp{N}/dp1)."""
+        """Supports DP attention (tp1/dp{N}), TP-replicated KV (tp{N}/dp1), and
+        PCP-replicated prefill (tp1/dp1/pcp{N})."""
         parallel_config = self.vllm_config.parallel_config
         pcp_size = int(parallel_config.prefill_context_parallel_size or 1)
         dcp_size = int(parallel_config.decode_context_parallel_size or 1)
         tp_size = int(self.tp_size)
         dp_size = int(parallel_config.data_parallel_size or 1)
-        if pcp_size != 1 or dcp_size != 1 or (tp_size > 1 and dp_size > 1):
+        if pcp_size > 1:
+            if self.is_producer and tp_size == 1 and dp_size == 1 and dcp_size == 1:
+                return f"pcp{pcp_size}_prefill"
             raise ValueError(
-                "Raiden DSv4 admission supports tp1/dp{N} or tp{N}/dp1 only "
-                f"(pcp1, dcp1); got tensor_parallel_size={tp_size}, "
+                "Raiden DSv4 PCP admission supports prefill producer with "
+                "tp1/dp1/dcp1 only; got "
+                f"is_producer={self.is_producer}, "
+                f"tensor_parallel_size={tp_size}, "
+                f"data_parallel_size={dp_size}, "
+                f"prefill_context_parallel_size={pcp_size}, "
+                f"decode_context_parallel_size={dcp_size}"
+            )
+        if dcp_size != 1 or (tp_size > 1 and dp_size > 1):
+            raise ValueError(
+                "Raiden DSv4 admission supports tp1/dp{N}, tp{N}/dp1, or "
+                "prefill tp1/dp1/pcp{N} only (dcp1); got "
+                f"tensor_parallel_size={tp_size}, "
                 f"data_parallel_size={dp_size}, "
                 f"prefill_context_parallel_size={pcp_size}, "
                 f"decode_context_parallel_size={dcp_size}"
@@ -3550,10 +3572,14 @@ class TPURaidenConnectorWorker:
         byte-span lowering assumes: TP ranks for GLM and Kimi, a single rank
         for DSv4, PCP ranks otherwise."""
         if _use_raiden_dsv4_admission():
-            if transfer_parallelism != int(self.tp_size):
+            pcp_size = int(
+                self.vllm_config.parallel_config.prefill_context_parallel_size or 1
+            )
+            expected_parallelism = pcp_size * int(self.tp_size)
+            if transfer_parallelism != expected_parallelism:
                 raise ValueError(
-                    "DSv4 producer transfer parallelism must equal TP size "
-                    f"({self.tp_size}); got {transfer_parallelism}"
+                    "DSv4 producer transfer parallelism must equal PCP * TP size "
+                    f"({expected_parallelism}); got {transfer_parallelism}"
                 )
             return
         if _uses_tp_stage3_source(self.vllm_config):
@@ -3625,6 +3651,13 @@ class TPURaidenConnectorWorker:
         if _uses_tp_stage3_source(self.vllm_config):
             return int(self.tp_rank)
         if _use_raiden_dsv4_admission():
+            pcp_size = int(
+                self.vllm_config.parallel_config.prefill_context_parallel_size or 1
+            )
+            if pcp_size > 1:
+                from vllm_torchtpu.distributed.pcp import get_pcp_rank
+
+                return int(get_pcp_rank())
             return int(self.tp_rank)
         # The chunk whose KV this worker holds is the one its kernels computed,
         # so this is the kernels' partition index. That index is the position
@@ -4838,7 +4871,9 @@ class TPURaidenConnectorWorker:
             row_bytes = int(plan_pool.row_bytes or 0)
             for span in spans:
                 block = int(group.pages[span.src_block_ordinal])
-                base = int(pool.base_offset_bytes) + block * int(pool.block_stride_bytes)
+                base = int(pool.base_offset_bytes) + block * int(
+                    pool.block_stride_bytes
+                )
                 stride = int(pool.block_stride_bytes)
                 off, size = int(span.src_offset_bytes), int(span.size_bytes)
                 # One fetch per page; the live region is a slice of that window
@@ -4911,7 +4946,10 @@ class TPURaidenConnectorWorker:
                 )
             t_lower = time.perf_counter()
             group_blocks = self._stage3_dsv4_group_blocks(req_meta, num_tokens)
-            if self._stage3_dsv4_debug_enabled() and req_id not in self._stage3_registered_sends:
+            if (
+                self._stage3_dsv4_debug_enabled()
+                and req_id not in self._stage3_registered_sends
+            ):
                 logger.info(
                     "%s",
                     json.dumps(
@@ -4921,7 +4959,9 @@ class TPURaidenConnectorWorker:
                             "req_id": req_id,
                             "uuid": uuid,
                             "num_tokens": num_tokens,
-                            "digests": self._stage3_dsv4_page_digests(req_meta, num_tokens),
+                            "digests": self._stage3_dsv4_page_digests(
+                                req_meta, num_tokens
+                            ),
                         },
                         sort_keys=True,
                     ),
@@ -4929,18 +4969,18 @@ class TPURaidenConnectorWorker:
             pool_spans = []
             for pool in self._stage3_dsv4_plan:
                 group = group_blocks[pool.plan_position]
-                pool_spans.append(
-                    lower_dsv4_row_spans(
-                        tag=pool.tag,
-                        num_tokens=group.num_tokens,
-                        transfer_rank=transfer_rank,
-                        parallelism=parallelism,
-                        page_tokens=pool.page_tokens,
-                        live_bytes_per_block=pool.live_bytes_per_block,
-                        row_bytes=pool.row_bytes,
-                        block_ids=group.pages,
-                    )
+                reg = lower_dsv4_row_spans(
+                    tag=pool.tag,
+                    num_tokens=group.num_tokens,
+                    transfer_rank=transfer_rank,
+                    parallelism=parallelism,
+                    page_tokens=pool.page_tokens,
+                    live_bytes_per_block=pool.live_bytes_per_block,
+                    row_bytes=pool.row_bytes,
+                    block_ids=group.pages,
                 )
+                if reg.spans:
+                    pool_spans.append(reg)
             owned_spans = sum(len(reg.spans) for reg in pool_spans)
             # The controller keys D5 on one block list per request, so the
             # per-tag pages ride in the span registrations and this list is
@@ -6150,10 +6190,17 @@ class TPURaidenConnectorWorker:
                     "controller_submit_ms": outcome.submit_ms,
                     "stage_ms": round(getattr(pending, "stage_ms", 0.0), 1),
                     "queued_ms": round(
-                        (outcome.attempted_at - getattr(pending, "dispatched_at", outcome.attempted_at)) * 1000, 1
+                        (
+                            outcome.attempted_at
+                            - getattr(pending, "dispatched_at", outcome.attempted_at)
+                        )
+                        * 1000,
+                        1,
                     ),
                     "apply_delay_ms": round(
-                        (time.perf_counter() - outcome.attempted_at) * 1000 - outcome.submit_ms, 1
+                        (time.perf_counter() - outcome.attempted_at) * 1000
+                        - outcome.submit_ms,
+                        1,
                     ),
                 },
                 sort_keys=True,
@@ -6786,7 +6833,9 @@ class TPURaidenConnectorWorker:
                                 sort_keys=True,
                             ),
                         )
-                    debug_load = getattr(self, "_stage3_dsv4_debug_loads", {}).pop(req_id, None)
+                    debug_load = getattr(self, "_stage3_dsv4_debug_loads", {}).pop(
+                        req_id, None
+                    )
                     if debug_load is not None and uuid is not None:
                         debug_meta, debug_tokens = debug_load
                         logger.info(
@@ -6799,7 +6848,9 @@ class TPURaidenConnectorWorker:
                                     "destination_req_id": req_id,
                                     "uuid": uuid,
                                     "num_tokens": debug_tokens,
-                                    "digests": self._stage3_dsv4_page_digests(debug_meta, debug_tokens),
+                                    "digests": self._stage3_dsv4_page_digests(
+                                        debug_meta, debug_tokens
+                                    ),
                                 },
                                 sort_keys=True,
                             ),

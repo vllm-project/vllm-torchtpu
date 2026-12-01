@@ -24,6 +24,7 @@ from vllm_torchtpu.kernels.experimental.pcp_streaming_rpa.pcp_layout import (
     build_pcp_rank_major_token_order,
 )
 from vllm_torchtpu.layers.core.pcp_sequence_layout import (
+    PCP_CONTIGUOUS_SEQUENCE_LAYOUT_DESCRIPTOR,
     PCP_STREAMING_SEQUENCE_LAYOUT_DESCRIPTOR,
     PcpSequenceLayoutEligibility,
     PcpSequenceLayoutMode,
@@ -808,3 +809,74 @@ def test_pcp_planner_preinit_and_dummy_share_the_v1_layout_contract():
     assert after_cache.requires_hidden_state_gather is True
 
     assert before_cache == after_cache
+
+
+def test_contiguous_pcp_layout_descriptor_and_bucket_capping():
+    elig = PcpSequenceLayoutEligibility(
+        pcp_size=8,
+        interleave_size=1,
+        contiguous_split=True,
+    )
+    planner = PcpSequenceLayoutPlanner(elig)
+
+    assert planner.descriptor == PCP_CONTIGUOUS_SEQUENCE_LAYOUT_DESCRIPTOR
+    assert planner.descriptor.version == 2
+    assert planner.retains_request_replay_starts is True
+    assert sequence_layout.is_pcp_contiguous_sequence_layout_descriptor(
+        planner.descriptor
+    )
+    assert sequence_layout.is_pcp_partial_sequence_layout_descriptor(planner.descriptor)
+    assert not sequence_layout.is_pcp_streaming_sequence_layout_descriptor(
+        planner.descriptor
+    )
+    assert not sequence_layout.is_pcp_streaming_attention_metadata(
+        SimpleNamespace(
+            sequence_layout_kind=SequenceLayoutKind.PARTIAL.value,
+            sequence_layout_protocol="pcp_streaming",
+            sequence_layout_version=2,
+        )
+    )
+
+    capped = planner.cap_local_token_paddings([16, 64, 256, 512, 1024, 2048], 2048)
+    assert capped == [16, 64, 256]
+
+    dummy = planner.prepare_dummy(num_tokens=256, num_reqs=8, kv_cache_initialized=True)
+    assert dummy.descriptor == PCP_CONTIGUOUS_SEQUENCE_LAYOUT_DESCRIPTOR
+    assert dummy.is_dummy is True
+    assert dummy.interleave_size == 256
+    assert dummy.global_padded_num_tokens == 8 * 256
+
+    all_planner = AllSequenceLayoutPlanner()
+    assert all_planner.retains_request_replay_starts is False
+    assert all_planner.cap_local_token_paddings([16, 64, 256], 64) == [16, 64, 256]
+    assert (
+        all_planner.prepare_dummy(
+            num_tokens=64, num_reqs=4, kv_cache_initialized=False
+        ).is_dummy
+        is True
+    )
+
+
+def test_contiguous_pcp_aggregate_request_aligned_tensor(monkeypatch):
+    monkeypatch.setattr(
+        sequence_layout,
+        "_pcp_all_reduce_sum",
+        lambda tensor: tensor * 2,
+    )
+    plan = SequenceLayoutPlan(
+        descriptor=PCP_CONTIGUOUS_SEQUENCE_LAYOUT_DESCRIPTOR,
+        token_slice=slice(0, 4),
+        global_num_tokens=8,
+        global_padded_num_tokens=8,
+        local_num_tokens=4,
+        local_padded_num_tokens=4,
+        _request_major_to_packed_token_indices=np.arange(8, dtype=np.int32),
+    )
+    assert np.array_equal(
+        plan.request_major_to_packed_token_indices, np.arange(8, dtype=np.int32)
+    )
+    out = plan.aggregate_request_aligned_tensor(
+        torch.tensor([[1.0, 2.0], [3.0, 4.0]]),
+        torch.tensor([True, False]),
+    )
+    assert torch.equal(out, torch.tensor([[2.0, 4.0], [0.0, 0.0]]))

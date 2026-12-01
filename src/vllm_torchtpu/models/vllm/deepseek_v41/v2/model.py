@@ -18,6 +18,7 @@ from vllm.models.deepseek_v41.nvidia import vl_model as upstream_vl
 from vllm.v1.worker.encoder_cudagraph_defs import EncoderCudaGraphConfig
 
 from vllm_torchtpu import envs
+from vllm_torchtpu.distributed.pcp import get_pcp_rank
 from vllm_torchtpu.kernels.experimental import decode_preparation
 from vllm_torchtpu.kernels.logits_head import (
     is_supported_shape as is_supported_logits_head_shape,
@@ -28,7 +29,7 @@ from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v41.deepseek_v41_mhc_op im
 from vllm_torchtpu.layers.adapter.fused_moe_ep import mark_split_exchange_moe
 from vllm_torchtpu.layers.adapter.quantization.deepseek_v41 import DeepseekV41MoE
 from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.utils import synchronize_tensors
+from vllm_torchtpu.utils import HostSequenceLookbackInputs, synchronize_tensors
 
 from ..common.mhc import (
     flat_collapse,
@@ -45,6 +46,7 @@ from ..config import (
     ExecutionMode,
     engram_cpu_offload,
 )
+from . import pcp
 from .attention import (
     DeepseekV41Attention,
     _block_table,
@@ -301,13 +303,149 @@ class DeepseekV41DecoderLayer(upstream.DeepseekV4DecoderLayer):
                 getattr(self, "use_sequence_parallel", False)
             )
 
-    forward = bind_device_ops(
+    _base_forward = bind_device_ops(
         upstream.DeepseekV4DecoderLayer.forward,
         mhc_pre_delayed_tilelang=pre,
         mhc_post_tilelang=post,
         mhc_shifted_post_pre=partial(shifted_post_pre, fuse_rms=True),
         sp_all_gather=lambda x: x,
     )
+
+    def forward(
+        self,
+        x,
+        positions: torch.Tensor,
+        input_ids: torch.Tensor | None,
+        pre_mix: torch.Tensor | None = None,
+        post_mix: torch.Tensor | None = None,
+        res_mix: torch.Tensor | None = None,
+        residual: torch.Tensor | None = None,
+        engram_hashes: torch.Tensor | None = None,
+        engram_mask: torch.Tensor | None = None,
+        *,
+        capture_previous_aux: bool = False,
+        mega_gate_metadata=None,
+        pcp_step: pcp.PcpStep | None = None,
+    ):
+        if pcp_step is None:
+            return self._base_forward(
+                x,
+                positions,
+                input_ids,
+                pre_mix,
+                post_mix,
+                res_mix,
+                residual,
+                engram_hashes,
+                engram_mask,
+                capture_previous_aux=capture_previous_aux,
+                mega_gate_metadata=mega_gate_metadata,
+            )
+        previous_aux: torch.Tensor | None = None
+        if residual is None:
+            assert isinstance(x, torch.Tensor)
+            if x.dim() == 2:
+                assert self.hc_attn_fn_broadcast is not None
+                residual = x.unsqueeze(1).expand(-1, self.hc_mult, -1).contiguous()
+                post_mix, res_mix, x, attn_pre = pre(
+                    residual,
+                    self.hc_attn_fn_broadcast,
+                    self.hc_attn_scale,
+                    self.hc_attn_base,
+                    self.rms_norm_eps,
+                    self.hc_eps,
+                    self.hc_eps,
+                    self.hc_post_alpha,
+                    self.hc_sinkhorn_iters,
+                    x=x,
+                    norm_weight=self.attn_norm.weight,
+                    norm_eps=self.attn_norm.variance_epsilon,
+                )
+            else:
+                residual = x
+                post_mix, res_mix, x, attn_pre = pre(
+                    residual,
+                    self.hc_attn_fn,
+                    self.hc_attn_scale,
+                    self.hc_attn_base,
+                    self.rms_norm_eps,
+                    self.hc_eps,
+                    self.hc_eps,
+                    self.hc_post_alpha,
+                    self.hc_sinkhorn_iters,
+                    pre_mix=pre_mix,
+                    norm_weight=self.attn_norm.weight,
+                    norm_eps=self.attn_norm.variance_epsilon,
+                )
+        elif self.engram is not None and engram_hashes is not None:
+            assert isinstance(x, torch.Tensor)
+            previous_post = post(x, residual, post_mix, res_mix)
+            if capture_previous_aux:
+                previous_aux = previous_post.mean(dim=1)
+            residual = self.engram(
+                previous_post,
+                engram_hashes[:, self.engram.layer_hash_index],
+                engram_mask,
+            )
+            post_mix, res_mix, x, attn_pre = pre(
+                residual,
+                self.hc_attn_fn,
+                self.hc_attn_scale,
+                self.hc_attn_base,
+                self.rms_norm_eps,
+                self.hc_eps,
+                self.hc_eps,
+                self.hc_post_alpha,
+                self.hc_sinkhorn_iters,
+                pre_mix=pre_mix,
+                norm_weight=self.attn_norm.weight,
+                norm_eps=self.attn_norm.variance_epsilon,
+            )
+        else:
+            residual, post_mix, res_mix, x, attn_pre, aux = shifted_post_pre(
+                x,
+                residual,
+                post_mix,
+                res_mix,
+                self.hc_attn_fn,
+                self.hc_attn_scale,
+                self.hc_attn_base,
+                self.rms_norm_eps,
+                self.hc_eps,
+                self.hc_eps,
+                self.hc_post_alpha,
+                self.hc_sinkhorn_iters,
+                pre_mix=pre_mix,
+                norm_weight=self.attn_norm.weight,
+                norm_eps=self.attn_norm.variance_epsilon,
+                capture_aux=capture_previous_aux,
+                fuse_rms=True,
+            )
+            if capture_previous_aux:
+                previous_aux = aux
+
+        x = self.attn(positions, x, None, pcp_step=pcp_step)
+
+        residual, post_mix, res_mix, x, ffn_pre, _ = shifted_post_pre(
+            x,
+            residual,
+            post_mix,
+            res_mix,
+            self.hc_ffn_fn,
+            self.hc_ffn_scale,
+            self.hc_ffn_base,
+            self.rms_norm_eps,
+            self.hc_eps,
+            self.hc_eps,
+            self.hc_post_alpha,
+            self.hc_sinkhorn_iters,
+            pre_mix=attn_pre,
+            norm_weight=self.ffn_norm.weight,
+            norm_eps=self.ffn_norm.variance_epsilon,
+            fuse_rms=True,
+        )
+        x = self.ffn(x, input_ids, mega_gate_metadata)
+        return x, residual, post_mix, res_mix, ffn_pre, previous_aux
 
 
 _upstream_use_sequence_parallel = upstream._use_sequence_parallel
@@ -561,6 +699,8 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
     _hbm_engram_cached: bool | None = None
     # Device hashes handed to the stage that runs the HBM Engram layer.
     _stage_engram_hashes: torch.Tensor | None = None
+    # Local-query PCP (see pcp.py); 1 disables it.
+    _pcp_size = 1
 
     @cached_property
     def _window_starts_upload(self) -> dict:
@@ -636,7 +776,9 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
         ):
             return None
         host = upstream.get_forward_context().additional_kwargs.get(HOST_ENGRAM_KEY)
-        if host is None or not host.can_hash_on_host:
+        if host is None or isinstance(host, HostSequenceLookbackInputs):
+            return None
+        if not host.can_hash_on_host:
             return None
         if self._raw_dma_enabled and host.all_prompt:
             self._current_host_inputs = host.snapshot(
@@ -655,11 +797,122 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
             upstream.image_sentinel_mask(lookback),
         )
 
+    def _pcp_step(self, positions: torch.Tensor) -> pcp.PcpStep | None:
+        """Build per-step local-query PCP mappings when ``_pcp_size > 1``."""
+        if (
+            getattr(self, "_pcp_size", 1) <= 1
+            or not upstream.is_forward_context_available()
+        ):
+            return None
+        context = upstream.get_forward_context()
+        metadata = context.attn_metadata
+        if not isinstance(metadata, dict) or not metadata:
+            return None
+        window_starts = context.additional_kwargs.get("deepseek_v41_window_starts")
+        return pcp.PcpStep.build(
+            metadata,
+            positions,
+            cast(torch.Tensor, self._pcp_rank),
+            self._pcp_size,
+            window_starts=(
+                window_starts if isinstance(window_starts, torch.Tensor) else None
+            ),
+        )
+
+    def _pcp_host_engram_hashes(
+        self, host: HostSequenceLookbackInputs, local_tokens: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Hash full request-major sequence on CPU and slice this rank's rows."""
+        engram_hash = cast(NgramHashState, self.engram_hash)
+        num_layers, ngram_size = engram_hash.multipliers.shape
+        num_cols = (ngram_size - 1) * engram_hash.primes.shape[-1]
+        # Padding rows must hold an in-bounds host table row index (0) for
+        # gather_weight_scale; raw_mask[count:] stays False.
+        raw_hashes = torch.zeros(
+            (local_tokens, num_layers, num_cols),
+            dtype=torch.int32,
+            device="cpu",
+        )
+        raw_mask = torch.zeros(local_tokens, dtype=torch.bool, device="cpu")
+        count = host.num_local
+        if count > local_tokens:
+            raise ValueError(
+                f"Host local token count ({count}) exceeds device bucket "
+                f"({local_tokens})."
+            )
+        if host.tokens.numel() > 0 and count > 0:
+            dead_cpu = upstream.image_sentinel_mask(host.tokens)
+            lb_dead_cpu = upstream.image_sentinel_mask(host.lookback_token_ids)
+            all_hashes = engram_hash.hash_on_host(
+                host.tokens,
+                host.positions,
+                host.query_start_loc,
+                dead_cpu,
+                host.lookback_token_ids,
+                lb_dead_cpu,
+            )
+            start = host.local_start
+            end = start + count
+            if start < 0 or end > all_hashes.shape[0]:
+                raise ValueError(
+                    f"Host local slice [{start}:{end}] out of bounds for "
+                    f"{all_hashes.shape[0]} request-major tokens."
+                )
+            raw_hashes[:count] = all_hashes[start:end]
+            raw_mask[:count] = ~dead_cpu[start:end]
+        return raw_hashes, raw_mask
+
+    def _pcp_engram_hashes(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        swa_metadata,
+        lookback: torch.Tensor,
+        *,
+        pcp_step: pcp.PcpStep | None = None,
+    ) -> torch.Tensor:
+        """Hash all ranks' tokens in request-major order on device; keep local rows."""
+        engram_hash = cast(NgramHashState, self.engram_hash)
+        local_tokens = input_ids.shape[0]
+        step = pcp_step
+        if step is None:
+            step = pcp.PcpStep.build(
+                {"swa": swa_metadata},
+                positions,
+                cast(torch.Tensor, self._pcp_rank),
+                self._pcp_size,
+            )
+        ids = step.gather(input_ids)
+        rows = step.positions
+        image_mask = upstream.image_sentinel_mask(ids)
+        fuse_masks = engram_hash.fuses_dead_masks(ids)
+        hashes = engram_hash(
+            ids,
+            rows,
+            swa_metadata.query_start_loc,
+            None if fuse_masks else image_mask,
+            lookback,
+            None if fuse_masks else upstream.image_sentinel_mask(lookback),
+            (
+                engram_cache_slots
+                if envs.TPU_DEEPSEEK_V41_ENGRAM_INT32_SLOT_WRITE
+                and rows.device.type != "cpu"
+                else _cache_slots
+            )(
+                engram_hash.swa_cache_module.kv_cache,
+                swa_metadata,
+                rows,
+            ),
+            _block_table(swa_metadata),
+        )
+        return step.local_rows(hashes, local_tokens)
+
     def _fuses_engram_prep(self, input_ids, swa_metadata) -> bool:
         """TPU_DEEPSEEK_V41_ENGRAM_FUSED_PREP: slot write and hash in one op."""
         engram_hash = self.engram_hash
         return (
-            envs.TPU_DEEPSEEK_V41_ENGRAM_FUSED_PREP
+            getattr(self, "_pcp_size", 1) <= 1
+            and envs.TPU_DEEPSEEK_V41_ENGRAM_FUSED_PREP
             and envs.TPU_DEEPSEEK_V41_ENGRAM_INT32_SLOT_WRITE
             and engram_hash.use_slot_cache
             and engram_hash.fuses_dead_masks(input_ids)
@@ -678,6 +931,7 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
         *,
         stage: str = "full",
         skip_lookup: bool = False,
+        pcp_step: pcp.PcpStep | None = None,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
         engram_hashes: torch.Tensor | None = None
         engram_mask: torch.Tensor | None = None
@@ -715,10 +969,22 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
                     lookback_token_ids = input_ids.new_full(
                         (num_reqs, self.engram_hash.lookback_depth), -1
                     )
+                raw_host = upstream.get_forward_context().additional_kwargs.get(
+                    HOST_ENGRAM_KEY
+                )
                 host = self._host_hash_inputs(
                     input_ids, swa_metadata, lookback_token_ids
                 )
-                if host is not None:
+                if (
+                    isinstance(raw_host, HostSequenceLookbackInputs)
+                    and not torch.compiler.is_compiling()
+                    and self._has_cpu_offloaded_engram()
+                ):
+                    self._engram_prefetch = None
+                    engram_hashes, engram_mask = self._pcp_host_engram_hashes(
+                        raw_host, input_ids.shape[0]
+                    )
+                elif host is not None:
                     prefetched = self._engram_prefetch
                     self._engram_prefetch = None
                     current = self._current_host_inputs
@@ -746,30 +1012,39 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
                 else:
                     image_mask = upstream.image_sentinel_mask(input_ids)
                     engram_mask = ~image_mask
-                    # The fused hash derives the dead masks from the ids
-                    # itself, so the mask programs do not run ahead of it.
-                    fuse_masks = self.engram_hash.fuses_dead_masks(input_ids)
-                    engram_hashes = self.engram_hash(
-                        input_ids,
-                        positions,
-                        swa_metadata.query_start_loc,
-                        None if fuse_masks else image_mask,
-                        lookback_token_ids,
-                        None
-                        if fuse_masks
-                        else upstream.image_sentinel_mask(lookback_token_ids),
-                        (
-                            engram_cache_slots
-                            if envs.TPU_DEEPSEEK_V41_ENGRAM_INT32_SLOT_WRITE
-                            and positions.device.type != "cpu"
-                            else _cache_slots
-                        )(
-                            self.engram_hash.swa_cache_module.kv_cache,
-                            swa_metadata,
+                    if getattr(self, "_pcp_size", 1) > 1:
+                        engram_hashes = self._pcp_engram_hashes(
+                            input_ids,
                             positions,
-                        ),
-                        _block_table(swa_metadata),
-                    )
+                            swa_metadata,
+                            lookback_token_ids,
+                            pcp_step=pcp_step,
+                        )
+                    else:
+                        # The fused hash derives the dead masks from the ids
+                        # itself, so the mask programs do not run ahead of it.
+                        fuse_masks = self.engram_hash.fuses_dead_masks(input_ids)
+                        engram_hashes = self.engram_hash(
+                            input_ids,
+                            positions,
+                            swa_metadata.query_start_loc,
+                            None if fuse_masks else image_mask,
+                            lookback_token_ids,
+                            None
+                            if fuse_masks
+                            else upstream.image_sentinel_mask(lookback_token_ids),
+                            (
+                                engram_cache_slots
+                                if envs.TPU_DEEPSEEK_V41_ENGRAM_INT32_SLOT_WRITE
+                                and positions.device.type != "cpu"
+                                else _cache_slots
+                            )(
+                                self.engram_hash.swa_cache_module.kv_cache,
+                                swa_metadata,
+                                positions,
+                            ),
+                            _block_table(swa_metadata),
+                        )
             elif not self.engram_dp_shared_memory and upstream.get_engram_dp_size() > 1:
                 # DP-sharded lookups are collective, so a replica skipping the
                 # hash still has to reach them.
@@ -977,12 +1252,16 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
             inputs_embeds is None
             and input_ids is not None
             and input_ids.device.type == "tpu"
-            and self.parallel_config.data_parallel_size > 1
+            and (
+                self.parallel_config.data_parallel_size > 1
+                or getattr(self, "_pcp_size", 1) > 1
+            )
         ):
-            # TP1/DP8 full-graph compilation can misinterpret the BF16 tiles
-            # of the unsharded embedding lookup. The same lookup is exact
-            # outside the graph. Materialize it before either compiled stage;
-            # retain input_ids for Engram hashing and token-based MoE routing.
+            # TP1/DP8 and TP1/PCP8 full-graph compilation can misinterpret the
+            # BF16 tiles of the unsharded embedding lookup. The same lookup is
+            # exact outside the graph. Materialize it before either compiled
+            # stage; retain input_ids for Engram hashing and token-based MoE
+            # routing.
             inputs_embeds = self.embed_input_ids(input_ids)
             # Enqueue the lookup without blocking CPU Engram preparation behind
             # the previous chunk. The compiled stage consumes its device buffer.
@@ -1402,6 +1681,11 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
         skip_lookup = getattr(self, "_engram_prepared_outside_stage", False) or (
             torch.compiler.is_compiling() and self._has_cpu_offloaded_engram()
         )
+        pcp_step = (
+            self._pcp_step(positions)
+            if stage != "decoder" and getattr(self, "_pcp_size", 1) > 1
+            else None
+        )
         stage_hashes = engram_hashes
         engram_hashes, engram_mask = self._prepare_engram(
             input_ids,
@@ -1409,6 +1693,7 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
             lookback_token_ids,
             stage=stage,
             skip_lookup=skip_lookup,
+            pcp_step=pcp_step,
         )
         if stage_hashes is not None and engram_hashes is not None:
             # TPU_DEEPSEEK_V41_ENGRAM_HBM: the real hashes, prepared outside
@@ -1466,6 +1751,7 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
                 islice(self.layers, start_layer, end_layer),
                 start=start_layer,
             ):
+                layer_kwargs = {"pcp_step": pcp_step} if pcp_step is not None else {}
                 (
                     hidden_states,
                     residual,
@@ -1486,6 +1772,7 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
                     capture_previous_aux=(
                         idx in self.aux_hidden_state_layers and residual is not None
                     ),
+                    **layer_kwargs,
                 )
                 if previous_aux is not None:
                     # idx is the one-based id of the layer whose post this is.
@@ -1755,6 +2042,22 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
                 vllm_config=vllm_config,
                 prefix=f"{prefix}.full_stage",
             )
+        self._pcp_size = int(
+            getattr(vllm_config.parallel_config, "prefill_context_parallel_size", 1)
+        )
+        if self._pcp_size > 1:
+            # The PCP rank as data, not a Python constant, so every rank
+            # compiles the same program (see `_tp_rank` in attention.py).
+            self.register_buffer(
+                "_pcp_rank",
+                torch.tensor(
+                    get_pcp_rank(),
+                    dtype=torch.int32,
+                    device=self.layers[self.start_layer].attn._tp_rank.device,
+                ),
+                persistent=False,
+            )
+            logger.info("DeepSeek V4.1 local-query PCP=%d enabled", self._pcp_size)
 
 
 class DeepseekV41ForCausalLM(upstream.DeepseekV41LLMForCausalLM):
@@ -1822,6 +2125,26 @@ class DeepseekV41ForCausalLM(upstream.DeepseekV41LLMForCausalLM):
                 engram_dp_size,
                 parallel.data_parallel_size,
             )
+        if parallel.prefill_context_parallel_size > 1 and engram_cpu_offload(
+            vllm_config
+        ):
+            engram_dp_size = upstream.get_engram_dp_size()
+            if (
+                engram_dp_size <= 1
+                or parallel.prefill_context_parallel_size % engram_dp_size != 0
+            ):
+                logger.warning_once(
+                    "V4.1 TPU PCP Engram: node-local Engram group size=%d does "
+                    "not span PCP=%d; each worker holds its own host table",
+                    engram_dp_size,
+                    parallel.prefill_context_parallel_size,
+                )
+            else:
+                logger.info_once(
+                    "V4.1 TPU Engram: node-local PCP size=%d, global PCP size=%d",
+                    engram_dp_size,
+                    parallel.prefill_context_parallel_size,
+                )
         spec_cfg = getattr(vllm_config, "speculative_config", None)
         if spec_cfg is not None and getattr(spec_cfg, "method", None) not in (
             "dspark",

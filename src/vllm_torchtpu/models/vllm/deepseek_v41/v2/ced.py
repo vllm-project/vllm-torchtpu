@@ -12,15 +12,13 @@ def prefix_replay_enabled(vllm_config) -> bool:
 
     Upstream's contract: the SWA group leaves prefix caching, and the
     scheduler resumes each hit one window early so replay rebuilds it. This
-    holds for CED and full execution alike. Replay requires unsharded token
-    rows, so prefill context parallelism stays out.
+    holds for CED and full execution alike. Local-query PCP (pcp.py) replays
+    on request-major rows with the global metadata; CED rejects PCP.
     """
     cache_config = getattr(vllm_config, "cache_config", None)
-    parallel_config = getattr(vllm_config, "parallel_config", None)
     return bool(
         getattr(cache_config, "enable_prefix_caching", False)
         and getattr(cache_config, "swa_bounded_replay", False)
-        and getattr(parallel_config, "prefill_context_parallel_size", 1) == 1
     )
 
 

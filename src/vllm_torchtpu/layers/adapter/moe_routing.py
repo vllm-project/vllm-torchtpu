@@ -210,12 +210,22 @@ def _route_logical(
         )
         return weights, ids, False
     if router_logits.shape[0] < hidden_states.shape[0]:
-        from vllm.distributed.parallel_state import get_dp_group, get_ep_group
-
-        is_sp = bool(
-            getattr(getattr(layer, "moe_config", None), "is_sequence_parallel", False)
+        from vllm.distributed.parallel_state import (
+            get_dp_group,
+            get_ep_group,
+            get_pcp_group,
         )
-        group = get_ep_group() if is_sp else get_dp_group()
+
+        moe_cfg = getattr(layer, "moe_config", None)
+        is_sp = bool(getattr(moe_cfg, "is_sequence_parallel", False))
+        pcp_size = int(getattr(moe_cfg, "pcp_size", 1))
+        dp_size = int(getattr(moe_cfg, "dp_size", 1))
+        if is_sp:
+            group = get_ep_group()
+        elif pcp_size > 1 and dp_size == 1:
+            group = get_pcp_group()
+        else:
+            group = get_dp_group()
         local_t = router_logits.shape[0]
         local_input_ids = input_ids
         if input_ids is not None and input_ids.numel() == hidden_states.shape[0]:

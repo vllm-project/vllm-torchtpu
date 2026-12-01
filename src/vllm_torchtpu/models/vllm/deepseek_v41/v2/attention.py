@@ -30,7 +30,7 @@ from vllm_torchtpu.layers.adapter.linear_common import (
 from vllm_torchtpu.layers.core import table_lookup
 from vllm_torchtpu.utils import synchronize_tensors
 
-from . import csa2_adapter, indexer_fp8, preprocess_ops
+from . import csa2_adapter, indexer_fp8, pcp, preprocess_ops
 from .attention_kernels import (
     gathered_kv_cache_scope,
     paged_attention,
@@ -56,6 +56,7 @@ from .sparse_mqa_indexer import SparseMQAIndexer
 logger = init_logger(__name__)
 
 _active_stage_attn_cache: dict[Any, Any] | None = None
+_UNSET = object()
 
 
 @contextlib.contextmanager
@@ -187,6 +188,7 @@ def _cache_slots(
     ring=False,
     wide=True,
     offset=0,
+    stage_cache: Any = _UNSET,
 ):
     """Addresses of ``positions + offset`` from the shared TPU metadata contract.
 
@@ -194,10 +196,10 @@ def _cache_slots(
     Layers of one cache group read the same tables, so a stage computes each
     address set once (~4 us of lookups per call).
     """
-    stage_cache = _active_stage_attn_cache
+    resolved_cache = _active_stage_attn_cache if stage_cache is _UNSET else stage_cache
     key = ("cache_slots", cache.shape[1], compress_ratio, ring, wide, offset)
-    if stage_cache is not None:
-        for tables, starts, cached_positions, slots in stage_cache.get(key, ()):
+    if resolved_cache is not None:
+        for tables, starts, cached_positions, slots in resolved_cache.get(key, ()):
             if (
                 tables is metadata.block_tables
                 and starts is metadata.query_start_loc
@@ -212,9 +214,9 @@ def _cache_slots(
         ring=ring,
         wide=wide,
     )
-    if stage_cache is not None:
+    if resolved_cache is not None:
         entry = (metadata.block_tables, metadata.query_start_loc, positions, slots)
-        stage_cache.setdefault(key, []).append(entry)
+        resolved_cache.setdefault(key, []).append(entry)
     return slots
 
 
@@ -330,31 +332,39 @@ class DeepseekCompressor(compressor_upstream.DeepseekCompressor):
         # Keep that precision through pooling and normalization.
         return torch.mm(hidden_states.float(), weight)
 
-    def forward(self, kv_score, positions):
-        metadata = get_forward_context().attn_metadata
+    def forward(self, kv_score, positions, *, metadata=None, stage_cache: Any = _UNSET):
+        if metadata is None:
+            metadata = get_forward_context().attn_metadata
         if not isinstance(metadata, dict):
             return None
+        resolved_cache = (
+            _active_stage_attn_cache if stage_cache is _UNSET else stage_cache
+        )
         if self.state_cache is None:
             state_cache = query_start_loc = requests = None
             cache = self._static_forward_context[self.k_cache_prefix].kv_cache
-            slots = _cache_slots(cache, metadata[self.k_cache_prefix], positions)
+            slots = _cache_slots(
+                cache,
+                metadata[self.k_cache_prefix],
+                positions,
+                stage_cache=resolved_cache,
+            )
         else:
             state_metadata = metadata[self.state_cache.prefix]
             state_cache = self.state_cache.kv_cache
-            stage_cache = _active_stage_attn_cache
             state_rows = (
                 state_cache.shape[1]
                 if isinstance(getattr(state_cache, "shape", None), tuple)
                 else None
             )
             if (
-                stage_cache is not None
+                resolved_cache is not None
                 and state_rows is not None
                 and state_metadata.seq_lens.numel() > 0
             ):
                 table = _block_table(state_metadata)
                 state_key = ("compressor_state_addr", table.shape, state_rows)
-                cached_state = stage_cache.get(state_key)
+                cached_state = resolved_cache.get(state_key)
                 if cached_state is None:
                     query_start_loc = state_metadata.query_start_loc
                     requests = _token_requests(state_metadata, positions)
@@ -371,7 +381,7 @@ class DeepseekCompressor(compressor_upstream.DeepseekCompressor):
                         ring_rem,
                         valid_token,
                     )
-                    stage_cache[state_key] = cached_state
+                    resolved_cache[state_key] = cached_state
                 else:
                     (
                         query_start_loc,
@@ -383,7 +393,13 @@ class DeepseekCompressor(compressor_upstream.DeepseekCompressor):
                 blocks = table[clamped_requests, 0].long()
                 slots = (blocks * state_rows + ring_rem).masked_fill(~valid_token, -1)
             else:
-                slots = _cache_slots(state_cache, state_metadata, positions, ring=True)
+                slots = _cache_slots(
+                    state_cache,
+                    state_metadata,
+                    positions,
+                    ring=True,
+                    stage_cache=resolved_cache,
+                )
                 query_start_loc = state_metadata.query_start_loc
                 requests = _token_requests(state_metadata, positions)
         latent = (
@@ -682,6 +698,8 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         llama_4_scaling: torch.Tensor | None = None,
+        *,
+        pcp_step: pcp.PcpStep | None = None,
     ) -> torch.Tensor:
         del llama_4_scaling
         num_tokens = positions.shape[0]
@@ -736,6 +754,9 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
                 )
             if kv_score is not None:
                 kv_score = sp_all_gather(kv_score)[:num_tokens]
+        if pcp_step is not None:
+            # Local-query PCP Phase 1: publish replicated step KV rows globally.
+            self._pcp_publish_kv(pcp_step, hidden_states, kv, kv_score)
         args = (
             hidden_states,
             qr,
@@ -746,7 +767,12 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
             positions,
             o_padded,
         )
-        self._prepare_and_attn_fn(*args)
+        if pcp_step is None:
+            self._prepare_and_attn_fn(*args)
+        else:
+            cast(Callable[..., Any], self._prepare_and_attn_fn)(
+                *args, pcp_step=pcp_step
+            )
         o = o_padded[:, : self.n_local_heads, :]
         return self._o_proj(o, positions)
 
@@ -798,7 +824,7 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
             self._rope_rows(positions),
         )
 
-    def _rope_rows(self, positions, ratio=1):
+    def _rope_rows(self, positions, ratio=1, *, stage_cache: Any = _UNSET):
         """``_tpu_rope_cache`` rows at ``positions``, gathered once per stage.
 
         ``ratio`` > 1 marks ``_group_positions(positions)``; ratio-1 groups
@@ -806,9 +832,11 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
         """
         assert positions.dtype == torch.int32
         table = self._tpu_rope_cache
-        stage_cache = _active_stage_attn_cache
+        resolved_cache = (
+            _active_stage_attn_cache if stage_cache is _UNSET else stage_cache
+        )
         key = ("rope_rows", id(table), ratio)
-        cached = stage_cache.get(key) if stage_cache is not None else None
+        cached = resolved_cache.get(key) if resolved_cache is not None else None
         if cached is not None and cached[0] is positions and cached[1] is table:
             return cached[2]
         # Set at load (runner.utils.relayout_rope_tables) for 64-wide tables.
@@ -819,14 +847,14 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
             rows = preprocess_ops.rope_paired_rows()(pairs, positions)
         else:
             rows = preprocess_ops.rope_rows()(table, positions)
-        if stage_cache is not None:
-            stage_cache[key] = (positions, table, rows)
+        if resolved_cache is not None:
+            resolved_cache[key] = (positions, table, rows)
         return rows
 
-    def _group_positions(self, positions):
+    def _group_positions(self, positions, *, stage_cache: Any = _UNSET):
         if self.compress_ratio == 1:
             return positions
-        cache = _active_stage_attn_cache
+        cache = _active_stage_attn_cache if stage_cache is _UNSET else stage_cache
         key = ("compress_group_positions", self.compress_ratio)
         previous = cache.get(key) if cache is not None else None
         if previous is not None and previous[0] is positions:
@@ -858,16 +886,29 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
             inverse=inverse,
         ).squeeze(0)
 
-    def _produce_index_k(self, latent, positions, cache, slots, valid) -> None:
+    def _produce_index_k(
+        self,
+        latent,
+        positions,
+        cache,
+        slots,
+        valid,
+        *,
+        stage_cache: Any = _UNSET,
+        extra_stage_cache: dict[Any, Any] | None = None,
+    ) -> None:
         """Publish index keys from the compressor's pre-RoPE latent."""
         indexer = self.indexer
         keys = indexer.k_norm(_value(indexer.wk(latent)))
         keys = self._rotate(keys, positions)
         _insert(cache, slots, keys, valid)
-        stage_cache = _active_stage_attn_cache
-        if stage_cache is not None:
-            version_key = ("candidate_index_version", indexer.k_cache.prefix)
-            stage_cache[version_key] = stage_cache.get(version_key, 0) + 1
+        primary = _active_stage_attn_cache if stage_cache is _UNSET else stage_cache
+        version_key = ("candidate_index_version", indexer.k_cache.prefix)
+        for scope in (primary, extra_stage_cache):
+            if scope is not None and not (
+                scope is extra_stage_cache and extra_stage_cache is primary
+            ):
+                scope[version_key] = scope.get(version_key, 0) + 1
 
     def _compressor_layout_admitted(
         self, region, state_cache, main_cache=None, index_cache=None
@@ -922,23 +963,36 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
         )
         self._compressor_layout_fields = dataclasses.astuple(layout)
 
-    def _write_csa2_global_kv(self, hidden_states, positions):
+    def _write_csa2_global_kv(
+        self,
+        hidden_states,
+        positions,
+        *,
+        metadata=None,
+        window_starts: Any = _UNSET,
+        stage_cache: Any = _UNSET,
+        main_stage_cache: dict[Any, Any] | None = None,
+    ):
         """Fused compressor: one kernel projects, pools (reading and writing the
         ratio-2 state ring), normalizes, rotates and CSA2-encodes the records."""
-        metadata = get_forward_context().attn_metadata
+        if metadata is None:
+            metadata = get_forward_context().attn_metadata
         if not isinstance(metadata, dict):
             return
+        resolved_cache = (
+            _active_stage_attn_cache if stage_cache is _UNSET else stage_cache
+        )
         compressor = self.compressor
         ratio = self.compress_ratio
         kv_meta = metadata[self.prefix]
         index_k = self.indexer.k_cache
-        starts = _window_starts()
-        group_positions = self._group_positions(positions)
+        starts = _window_starts() if window_starts is _UNSET else window_starts
+        group_positions = self._group_positions(positions, stage_cache=resolved_cache)
         args = [
             hidden_states,
             compressor.fused_wkv_wgate.weight,
             compressor.norm.weight,
-            self._rope_rows(group_positions, ratio),
+            self._rope_rows(group_positions, ratio, stage_cache=resolved_cache),
         ]
         state_meta = metadata[compressor.state_cache.prefix] if ratio == 2 else None
         state_cache = compressor.state_cache.kv_cache if ratio == 2 else None
@@ -971,13 +1025,18 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
         compressed_slots = index_slots = records = None
         if not addresses:
             compressed_slots = _cache_slots(
-                self.kv_cache, kv_meta, positions, compress_ratio=ratio
+                self.kv_cache,
+                kv_meta,
+                positions,
+                compress_ratio=ratio,
+                stage_cache=resolved_cache,
             )
             index_slots = _cache_slots(
                 index_k.kv_cache,
                 metadata[index_k.prefix],
                 positions,
                 compress_ratio=index_k.compress_ratio,
+                stage_cache=resolved_cache,
             )
         if addresses:
             assert state_meta is not None and state_cache is not None
@@ -1036,9 +1095,20 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
                 # A request's first row pools with the ring's stored predecessor;
                 # only its last ring-capacity rows are stored.
                 has_prev = rows != table_lookup.take(starts_loc, requests)
-                slots = _cache_slots(state_cache, state_meta, positions, ring=True)
+                slots = _cache_slots(
+                    state_cache,
+                    state_meta,
+                    positions,
+                    ring=True,
+                    stage_cache=resolved_cache,
+                )
                 previous = _cache_slots(
-                    state_cache, state_meta, positions, ring=True, offset=-1
+                    state_cache,
+                    state_meta,
+                    positions,
+                    ring=True,
+                    offset=-1,
+                    stage_cache=resolved_cache,
                 )
                 stored = (slots >= 0) & (
                     rows
@@ -1067,17 +1137,37 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
         assert records is not None and index_slots is not None
         csa2_adapter.publish_main(self.kv_cache, records, words, scales)
         self._produce_index_k(
-            latent, group_positions, index_k.kv_cache, index_slots, valid
+            latent,
+            group_positions,
+            index_k.kv_cache,
+            index_slots,
+            valid,
+            stage_cache=resolved_cache,
+            extra_stage_cache=main_stage_cache,
         )
 
-    def _write_global_kv(self, kv_score, positions):
-        metadata = get_forward_context().attn_metadata
-        latent = self.compressor(kv_score, positions)
+    def _write_global_kv(
+        self,
+        kv_score,
+        positions,
+        *,
+        metadata=None,
+        window_starts: Any = _UNSET,
+        stage_cache: Any = _UNSET,
+        main_stage_cache: dict[Any, Any] | None = None,
+    ):
+        if metadata is None:
+            metadata = get_forward_context().attn_metadata
+        resolved_cache = (
+            _active_stage_attn_cache if stage_cache is _UNSET else stage_cache
+        )
+        latent = self.compressor(
+            kv_score, positions, metadata=metadata, stage_cache=resolved_cache
+        )
         indexer = self.indexer
         index_cache = indexer.k_cache.kv_cache
         kv_meta = metadata[self.prefix]
         idx_meta = metadata[indexer.k_cache.prefix]
-        stage_cache = _active_stage_attn_cache
         kv_rows = (
             self.kv_cache.shape[1]
             if isinstance(getattr(self.kv_cache, "shape", None), tuple)
@@ -1090,7 +1180,7 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
         )
         idx_ratio = indexer.k_cache.compress_ratio
         if (
-            stage_cache is not None
+            resolved_cache is not None
             and kv_rows is not None
             and idx_rows is not None
             and kv_meta.seq_lens.numel() > 0
@@ -1107,7 +1197,7 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
                 idx_ratio,
                 idx_rows,
             )
-            cached_addr = stage_cache.get(slot_key)
+            cached_addr = resolved_cache.get(slot_key)
             if cached_addr is None:
                 requests = _token_requests(kv_meta, positions).clamp(
                     max=kv_table.shape[0] - 1
@@ -1144,7 +1234,7 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
                     valid_group,
                     group_positions,
                 )
-                stage_cache[slot_key] = cached_addr
+                resolved_cache[slot_key] = cached_addr
             else:
                 (
                     requests,
@@ -1171,6 +1261,7 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
                 kv_meta,
                 positions,
                 compress_ratio=self.compress_ratio,
+                stage_cache=resolved_cache,
             )
             valid = (compressed_slots >= 0) & (
                 (positions + 1) % self.compress_ratio == 0
@@ -1181,8 +1272,9 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
                 idx_meta,
                 positions,
                 compress_ratio=idx_ratio,
+                stage_cache=resolved_cache,
             )
-        starts = _window_starts()
+        starts = _window_starts() if window_starts is _UNSET else window_starts
         if starts is not None:
             # Shared prefix rows must survive replay unchanged in both paths.
             valid = valid & ~_replayed(kv_meta, positions, starts, self.window_size)
@@ -1192,7 +1284,105 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
             self._rotate(latent, group_positions),
             valid,
         )
-        self._produce_index_k(latent, group_positions, index_cache, index_slots, valid)
+        self._produce_index_k(
+            latent,
+            group_positions,
+            index_cache,
+            index_slots,
+            valid,
+            stage_cache=resolved_cache,
+            extra_stage_cache=main_stage_cache,
+        )
+
+    def _pcp_publish_kv(
+        self, pcp_step: pcp.PcpStep, hidden_states, kv, kv_score
+    ) -> None:
+        """Local-query PCP Phase 1: all-gather KV inputs and publish globally."""
+        metadata = get_forward_context().attn_metadata
+        if not isinstance(metadata, dict) or not self.swa_cache_layer.kv_cache.numel():
+            return
+        compress = self.compressor is not None and not self._ced_global_from_encoder
+        # The fused compressor projects ``hidden_states`` itself.
+        source = hidden_states if self._fused_preprocess else kv_score
+        if compress and source is not None and source.dtype == kv.dtype:
+            packed = pcp_step.gather(torch.cat((kv, source), dim=-1))
+            kv_all, source_all = (
+                part.contiguous()
+                for part in packed.split((kv.shape[-1], source.shape[-1]), dim=-1)
+            )
+        else:
+            kv_all = pcp_step.gather(kv)
+            source_all = (
+                pcp_step.gather(source) if compress and source is not None else None
+            )
+        positions = pcp_step.positions
+        window_starts = _window_starts()
+        kv_stage_cache = (
+            pcp_step.kv_stage_cache if _active_stage_attn_cache is not None else None
+        )
+        self._publish_swa_rows(kv_all, positions, metadata, stage_cache=kv_stage_cache)
+        if compress:
+            if self._fused_preprocess:
+                self._write_csa2_global_kv(
+                    source_all,
+                    positions,
+                    metadata=metadata,
+                    window_starts=window_starts,
+                    stage_cache=kv_stage_cache,
+                    main_stage_cache=_active_stage_attn_cache,
+                )
+            else:
+                self._write_global_kv(
+                    source_all,
+                    positions,
+                    metadata=metadata,
+                    window_starts=window_starts,
+                    stage_cache=kv_stage_cache,
+                    main_stage_cache=_active_stage_attn_cache,
+                )
+
+    def _publish_swa_rows(
+        self, kv, positions, metadata, *, stage_cache: dict[Any, Any] | None
+    ) -> None:
+        """Insert request-major ``kv`` into this layer's SWA cache."""
+        swa = metadata[self.swa_cache_layer.prefix]
+        swa_cache = self.swa_cache_layer.kv_cache
+        if not self._fused_preprocess:
+            kv = self._rotate(kv, positions)
+        if not self._csa2:
+            slots = _cache_slots(swa_cache, swa, positions, stage_cache=stage_cache)
+            _insert(swa_cache, slots, kv, slots >= 0)
+            return
+        if not isinstance(swa_cache, PagedCacheRows):
+            raise ValueError("CSA2 requires a native shared word-row cache")
+        rows_per_page = (
+            swa_cache.shape[1]
+            if isinstance(getattr(swa_cache, "shape", None), tuple)
+            else None
+        )
+        key = ("pcp_csa2_swa_records", rows_per_page, swa_cache.page_stride)
+        entries = stage_cache.setdefault(key, []) if stage_cache is not None else []
+        cached = next((e for e in entries if e[0] is swa.block_tables), None)
+        if cached is None:
+            # Write records depend only on table, starts, positions, and offset.
+            _, _, records = csa2_adapter.prepare_swa(
+                _block_table(swa),
+                swa.query_start_loc,
+                positions,
+                torch.zeros_like(swa.query_start_loc[:-1]),
+                swa_cache,
+                False,
+            )
+            entries.append((swa.block_tables, swa_cache.row_offset, records))
+        else:
+            _, offset, cached_records = cached
+            shift = swa_cache.row_offset - offset
+            records = (
+                torch.where(cached_records >= 0, cached_records + shift, cached_records)
+                if shift
+                else cached_records
+            )
+        csa2_adapter.publish_swa(swa_cache, records, kv.reshape(-1, 512))
 
     def write_encoder_global_kv(
         self, hidden_states, positions, *, sp_sharded: bool = False
@@ -1220,14 +1410,25 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
         index_weights,
         positions,
         output,
+        *,
+        pcp_step: pcp.PcpStep | None = None,
     ):
         """Attend into ``output``.
 
         With ``_fused_preprocess``, ``kv`` already carries its SWA RoPE."""
-        metadata = get_forward_context().attn_metadata
-        if not isinstance(metadata, dict) or not self.swa_cache_layer.kv_cache.numel():
+        raw_metadata = get_forward_context().attn_metadata
+        if (
+            not isinstance(raw_metadata, dict)
+            or not self.swa_cache_layer.kv_cache.numel()
+        ):
             output.zero_()
             return None
+        metadata = (
+            pcp_step.local_dict(raw_metadata) if pcp_step is not None else raw_metadata
+        )
+        window_starts = (
+            pcp_step.local_window_starts if pcp_step is not None else _window_starts()
+        )
         swa = metadata[self.swa_cache_layer.prefix]
         swa_cache = self.swa_cache_layer.kv_cache
         swa_table = _block_table(swa)
@@ -1257,7 +1458,7 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
                 minimum = get_forward_context().additional_kwargs[
                     "deepseek_v41_replay_starts"
                 ]
-            elif (window_starts := _window_starts()) is not None:
+            elif window_starts is not None:
                 minimum = window_starts
             minimum = minimum[: swa_table.shape[0]]
             # Block-outer groups give each SWA layer its own row offset within
@@ -1291,7 +1492,10 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
                         non_causal,
                     )
                     group_records = [records[g] for g in range(len(tables))]
-                    if records.shape[1] <= paged_swa.SWA_PLAN_MAX_TOKENS:
+                    if (
+                        pcp_step is None
+                        and records.shape[1] <= paged_swa.SWA_PLAN_MAX_TOKENS
+                    ):
                         # One plan program for every group's records, too.
                         plan = csa2_adapter.swa_publish_plan_for(records)
                         stage_cache.setdefault("csa2_swa_plan", []).extend(
@@ -1304,7 +1508,8 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
                     cached = next(e for e in entries if e[0] is swa.block_tables)
             if cached is None:
                 if (
-                    self._fused_preprocess
+                    pcp_step is None
+                    and self._fused_preprocess
                     and swa_cache.swa_words
                     # Stride and offset are whole pages (`PagedCacheRows`
                     # checks this for word-pool owners); block-outer groups
@@ -1572,12 +1777,13 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
                     and rows_per_page is not None
                     else raw_row_slots
                 )
-            if not self._ced_decoder and (starts := _window_starts()) is not None:
+            if not self._ced_decoder and window_starts is not None:
                 # Apply before records are built, including the tiled/local-Q path.
                 valid_window = valid_window & (
                     logical
                     >= table_lookup.take(
-                        starts, requests.clamp(max=starts.shape[0] - 1)
+                        window_starts,
+                        requests.clamp(max=window_starts.shape[0] - 1),
                     )[:, None]
                 )
             records = (
@@ -1619,9 +1825,11 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
                 q = self._rotate(q, positions)
         # Match upstream's plain BF16 cache selected by this backend. Packed
         # FP8/NVFP4 cache numerics must not be imposed on BF16 cache rows.
-        if not self._fused_preprocess:
+        # Under PCP, Phase 1 (`_pcp_publish_kv`) already wrote every KV row.
+        kv_published = pcp_step is not None
+        if not self._fused_preprocess and not kv_published:
             kv = self._rotate(kv, positions)
-        if self._csa2:
+        if self._csa2 and not kv_published:
             assert csa2_write_records is not None
             planned = csa2_write_records.shape[0] <= paged_swa.SWA_PLAN_MAX_TOKENS
             if not swa_published and planned:
@@ -1637,10 +1845,14 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
                 csa2_adapter.publish_swa(
                     swa_cache, csa2_write_records, kv.reshape(-1, 512)
                 )
-        else:
+        elif not kv_published:
             _insert(swa_cache, swa_slots, kv, swa_valid)
         weights = None
-        if self.compressor is not None and not self._ced_global_from_encoder:
+        if (
+            self.compressor is not None
+            and not self._ced_global_from_encoder
+            and not kv_published
+        ):
             if self._fused_preprocess:
                 self._write_csa2_global_kv(hidden_states, positions)
             else:

@@ -20,7 +20,7 @@ from typing import Any
 
 import numpy as np
 import torch
-from vllm.distributed import get_dp_group, get_engram_dp_group
+from vllm.distributed import get_dp_group, get_engram_dp_group, get_pcp_group
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.models.deepseek_v41.common.engram import (
     DEAD_ID,
@@ -30,6 +30,7 @@ from vllm.models.deepseek_v41.common.engram import (
 )
 
 from vllm_torchtpu import envs
+from vllm_torchtpu.utils import HostSequenceLookbackInputs
 
 HOST_ENGRAM_KEY = "deepseek_v41_host_engram"
 
@@ -166,12 +167,111 @@ def _resolve_decode_lookback_cpu(
     return lookback
 
 
-def capture_host_engram_inputs(runner, num_reqs: int) -> HostEngramInputs | None:
+def _capture_pcp_host_engram_inputs(
+    runner, plan, num_reqs: int
+) -> HostSequenceLookbackInputs | None:
+    """Reconstruct request-major CPU tokens, positions, and lookback for PCP."""
+    if getattr(plan, "is_dummy", False):
+        return None
+    ctx = getattr(runner, "_attn_metadata_builder_ctx", None)
+    start_index = int(getattr(ctx, "start_index", getattr(plan, "start_index", 0)))
+    chunk_num_reqs = min(
+        num_reqs,
+        int(getattr(ctx, "num_reqs", getattr(plan, "num_reqs", num_reqs))),
+    )
+    lookback_buf = getattr(runner, "lookback_token_ids", None)
+    depth = int(lookback_buf.cpu.shape[1]) if lookback_buf is not None else 0
+    if chunk_num_reqs <= 0:
+        return HostSequenceLookbackInputs(
+            tokens=torch.empty(0, dtype=torch.int32),
+            positions=torch.empty(0, dtype=torch.int32),
+            query_start_loc=torch.zeros(1, dtype=torch.int32),
+            lookback_token_ids=torch.empty((0, depth), dtype=torch.int32),
+            local_start=0,
+            num_local=0,
+        )
+
+    qsl = runner.query_start_loc_cpu[: chunk_num_reqs + 1].to(torch.int32).clone()
+    total = int(qsl[chunk_num_reqs].item())
+    packed_idx = plan.request_major_to_packed_token_indices
+    if packed_idx is None or packed_idx.size != total:
+        return None
+    idx_t = torch.from_numpy(packed_idx).long()
+    tokens = runner.input_ids_cpu.index_select(0, idx_t).to(torch.int32)
+    positions = runner.positions_cpu.index_select(0, idx_t).to(torch.int32)
+
+    batch = runner.input_batch
+    if (
+        getattr(batch, "num_computed_tokens_cpu", None) is None
+        or getattr(batch, "token_ids_cpu", None) is None
+        or lookback_buf is None
+    ):
+        return None
+    lookback = _resolve_decode_lookback_cpu(runner, batch, chunk_num_reqs, start_index)[
+        :chunk_num_reqs
+    ].to(torch.int32)
+
+    pre_async = getattr(runner, "_pre_async_results", None)
+    req_id_to_index = (
+        getattr(pre_async, "req_id_to_index_copy", None)
+        if pre_async is not None
+        else None
+    )
+    req_ids = getattr(batch, "req_ids", None)
+    if req_id_to_index and req_ids is not None:
+        dst_idx: list[int] = []
+        src_idx: list[int] = []
+        qsl_list = qsl.tolist()
+        for i in range(chunk_num_reqs):
+            req_id = req_ids[start_index + i]
+            if req_id in req_id_to_index:
+                q_start = int(qsl_list[i])
+                q_end = int(qsl_list[i + 1])
+                if q_end > q_start:
+                    n_sched = q_end - q_start
+                    src_start = int(req_id_to_index[req_id])
+                    dst_idx.extend(range(q_start, q_end))
+                    src_idx.extend(range(src_start, src_start + n_sched))
+        if dst_idx:
+            flat_src = _async_source_tokens_cpu(pre_async)
+            if flat_src is None:
+                return None
+            tokens[dst_idx] = flat_src[src_idx].to(dtype=tokens.dtype)
+
+    parallel_config = getattr(runner, "parallel_config", None)
+    pcp_size = max(1, int(getattr(parallel_config, "prefill_context_parallel_size", 1)))
+    pcp_rank = int(get_pcp_group().rank_in_group) if pcp_size > 1 else 0
+    span = int(getattr(plan, "interleave_size", 1)) if total > 0 else 0
+    local_start = min(pcp_rank * span, total)
+    num_local = min(local_start + span, total) - local_start
+    return HostSequenceLookbackInputs(
+        tokens=tokens,
+        positions=positions,
+        query_start_loc=qsl,
+        lookback_token_ids=lookback,
+        local_start=local_start,
+        num_local=num_local,
+    )
+
+
+def capture_host_engram_inputs(
+    runner, num_reqs: int
+) -> HostEngramInputs | HostSequenceLookbackInputs | None:
     """Snapshot the runner's host hash inputs, or None if they do not apply."""
-    from vllm_torchtpu.layers.core.sequence_layout import SequenceLayoutKind
+    from vllm_torchtpu.layers.core.sequence_layout import (
+        SequenceLayoutKind,
+        is_pcp_contiguous_sequence_layout_descriptor,
+    )
 
     plan = getattr(runner, "_last_sequence_layout_plan", None)
-    if plan is None or plan.kind is not SequenceLayoutKind.ALL:
+    if plan is None:
+        return None
+    descriptor = getattr(plan, "descriptor", None)
+    if descriptor is not None and is_pcp_contiguous_sequence_layout_descriptor(
+        descriptor
+    ):
+        return _capture_pcp_host_engram_inputs(runner, plan, num_reqs)
+    if plan.kind is not SequenceLayoutKind.ALL:
         return None
     ctx = getattr(runner, "_attn_metadata_builder_ctx", None)
     start_index = int(getattr(ctx, "start_index", getattr(plan, "start_index", 0)))
@@ -281,11 +381,12 @@ def engram_gathered_num_tokens() -> int:
     """Read the host snapshot, before any work waiting on the device stream."""
     context = get_forward_context()
     sizes = context.additional_kwargs.get("tpu_num_tokens_across_dp_cpu")
-    if sizes is None:
+    dp_group = get_dp_group()
+    if sizes is None or getattr(dp_group, "world_size", len(sizes)) <= 1:
         return upstream_engram_gathered_num_tokens()
     group = get_engram_dp_group()
     assert group is not None
-    start = get_dp_group().rank_in_group - group.rank_in_group
+    start = dp_group.rank_in_group - group.rank_in_group
     # Engram groups are contiguous slices of the global DP group.
     return max(sizes[start : start + group.world_size])
 
