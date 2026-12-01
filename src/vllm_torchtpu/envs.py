@@ -296,6 +296,7 @@ if TYPE_CHECKING:
     TPU_HOST_HEAP_USAGE_AFTER_S: int = 900
     TPU_RELEASE_JAX_CACHES: bool = False
     TPU_SPEC_PRECOMPILE_SYNTHETIC_VERIFY_ONLY: bool = False
+    TPU_SPEC_WARMUP_FULL_GRID: bool = False
     TPU_SPEC_PRECOMPILE_SAMPLER_VARIANTS: str = ""
     TPU_RAIDEN_OFFLOAD_STATS: bool = False
     TPU_RAIDEN_FLUSH_REAL_REUSE: bool = False
@@ -2101,6 +2102,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_SPEC_PRECOMPILE_SYNTHETIC_VERIFY_ONLY": env_bool(
         "TPU_SPEC_PRECOMPILE_SYNTHETIC_VERIFY_ONLY", default=False
     ),
+    # Spec-decode warmup bucket grid keyed on the drafter's own draft-forward
+    # bucket (`_get_padded_len`, which includes the TPU_DRAFT_BUCKET_STEP fine
+    # buckets) instead of the target's token bucket of R * block. The draft
+    # input builders are keyed on (request pad, token bucket, draft bucket),
+    # so request counts whose draft bucket is a fine bucket (e.g. 192 / 224
+    # rows at c48) were never warmed and compiled mid-serving at the first
+    # mixed step that reached them. Adds a few request counts to the grid;
+    # warmup only, same programs and tokens.
+    "TPU_SPEC_WARMUP_FULL_GRID": env_bool("TPU_SPEC_WARMUP_FULL_GRID", default=False),
     # Which sampler variants of the synthetic one-row verify
     # (synthetic_sample_and_assemble[_rng], synthetic_verify_head) warm-up
     # compiles at each rejection-sampler bucket. Each step picks one of
