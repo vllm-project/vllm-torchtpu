@@ -520,12 +520,15 @@ def test_spec_warmup_ownership_plan_capacity_and_empty_groups(
     assert tpu_runner._spec_warmup_block_plan(counts, capacity) == expected
 
 
-@pytest.mark.parametrize("capacity, expected_extras", [(67, 3), (66, 1), (34, 0)])
+# Every mixed step also advances the two decode requests by one window, so
+# their blocks cover those steps too (3 mixed variants need 69 blocks).
+@pytest.mark.parametrize("capacity, expected_extras", [(69, 3), (68, 1), (36, 0)])
 def test_spec_warmup_ownership_mixed_variants_disjoint(
     capacity, expected_extras, caplog
 ):
     runner, calls, cleanups = _make_ownership_runner(capacity)
     runner.max_num_tokens = 48
+    runner.num_tokens_paddings = [48]
     TPUModelRunner._warmup_spec_batch(runner, R=2, P=6, mixed=True)
     requests = [
         req for call in calls for req in getattr(call, "scheduled_new_reqs", [])
