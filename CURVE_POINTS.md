@@ -52,12 +52,21 @@ point was posted before the branch-first rule.
 Labels: "exact" means the form dir (or package dir) on this branch has the same git tree id as the code the point ran. "(I)" marks a
 tree inferred from identical tarball bytes and the same form key as a sibling whose tree is measured (CURVE-AUDIT-1 1.5).
 
-## Points in flight (each posts only after `curve_postcheck.py` passes on the pushed head)
+## Points in flight, and points read but not posted (each posts only after `curve_postcheck.py` passes on the pushed head)
 
 | Car (job) | Ran (both legs) | Re-run here with | Code equality on this branch |
 |---|---|---|---|
-| F16 `q38-jxexos2-sheet-x-c56s16-h224-fp4` (`j-751ce8a7-0c8a-4a9f-9079`, Exos) | Exos tree `tree_475cf570b2_fp4mkasfix12`, `Q38_FORM=q38f` | `Q38_FORM=q38fx` | exact: `q38fx` == that tree's `q38f` file by file (measured on the VM) |
-| F12 `q38-jxexos2-sheet-x-c48s12-h224-fp4` (`j-b51183e2-7ab2-4597-bc91`, Exos) | Exos tree `tree_475cf570b2_fp4mkasfix12`, `Q38_FORM=q38f` | `Q38_FORM=q38fx` | exact: `q38fx` == that tree's `q38f` file by file (measured on the VM) |
+| F16 r2 `q38-jxexos2-sheet-x-c56s16-h224-fp4-r2` (`j-d9ca650f-4165-4046-85e9`, Exos): **read, VALID, not posted**: 101.65 Mtok/$ @ x 214.63 (TTFT p90 6.17 s); D2 FAIL (draft-KV rows zeroed / landed = 0.509, bar < 0.10). Same form dirs as r1; only the salt and the name changed. | Exos tree `tree_475cf570b2_fp4mkasfix12`, `Q38_FORM=q38f` | `Q38_FORM=q38fx` | exact: `q38fx` == that tree's `q38f` file by file (measured on the VM) |
+| F12 `q38-jxexos2-sheet-x-c48s12-h224-fp4` (`j-b51183e2-7ab2-4597-bc91`, Exos): **read, VALID, not posted**: 86.33 Mtok/$ @ x 246.79 (TTFT p90 5.20 s); D2 FAIL (0.353, bar < 0.10) | Exos tree `tree_475cf570b2_fp4mkasfix12`, `Q38_FORM=q38f` | `Q38_FORM=q38fx` | exact: `q38fx` == that tree's `q38f` file by file (measured on the VM) |
+| F16 r1 `q38-jxexos2-sheet-x-c56s16-h224-fp4` (`j-751ce8a7-0c8a-4a9f-9079`, Exos): **VOID-INFRA**, no data (the A0 memory guard stopped the prefill leg: MemAvailable 540.1 GiB, other jobs' leftovers on the host) | Exos tree `tree_475cf570b2_fp4mkasfix12`, `Q38_FORM=q38f` | `Q38_FORM=q38fx` (its code; the run itself is void) | as F16 r2 |
+| s24 `q38-fp4a-b3fp4d-c80s24` (FP4-A form at 24 decode seats, c80, 8 chips; filed 2026-12-01 03:10Z, job id added when created) | `Q38_FORM=b3` at M5 `937074d386` (dir `fb68add9e6`), decode `VLLM_TPU_FP4_DECODE_EXPERTS=1`; proxy tree `cc23d50903`; car file of record sha256 `73b3dc17` | `Q38_FORM=b3`, proxy `Q38_PROXY_FORM=opener` | exact: `b3` == `fb68add9e6` |
+
+The s24 car's exact-form gate pair GFA-24 (`q38-fp4a24gate-gsm` / `q38-fp4a24gate-lb`, prereg `2033bf8b`) is filed. Gates are not
+points. The s24 car posts only after GFA-24 passes and `curve_postcheck.py` passes on the pushed head.
+
+The s24 car's proxy is tree `cc23d50903`. Its `toy_proxy_server.py` (blob `0532c97577`) is byte-identical to this branch's
+`examples/disagg/_q38_proxy_forms/toy_proxy_server_opener.py`, so re-run with `Q38_PROXY_FORM=opener`. The Exos rows ran
+the default proxy (`304fc5bd16`, the same blob as this branch's default), so they need no proxy key.
 
 ## How to re-run a point
 
@@ -100,8 +109,9 @@ tree inferred from identical tarball bytes and the same form key as a sibling wh
 
 ## Proofs of record for this tree
 
-- Head proved: `937074d386` (M5 = `af05b50fa8` M4 + frozen forms `q38fpk` / `q38fx`; SRC `dd0b78ba58`). This file's commit merges
-  the previous head of this branch with M5 and adds only `CURVE_POINTS.md`, so `src/` equals M5's.
+- Head proved: `937074d386` (M5 = `af05b50fa8` M4 + frozen forms `q38fpk` / `q38fx`; SRC `dd0b78ba58`). The pushed merge
+  commit `3551a72836` joined the previous head of this branch with M5 and added only `CURVE_POINTS.md`; this file's commit
+  changes only `CURVE_POINTS.md` on top of it, so `src/` equals M5's.
 - P1b (M5): the M1124 kit v5p on `937074d386`: 24 F rows (the 12 form-keyed posted points incl. `j-2cac7223` on `q38fx`, and the
   in-flight legs above), gate tests (42), living-form pins and 5 planted form-byte mutants. CPU job `q38-cpu-cb3-m1124v5p-dev1`
   = `j-53ebc480-5216-4e21-a10e`; its pass line is `M1124_SUMMARY PASS head 937074d386 src dd0b78ba58 base 54e26bac92 points 23`.
