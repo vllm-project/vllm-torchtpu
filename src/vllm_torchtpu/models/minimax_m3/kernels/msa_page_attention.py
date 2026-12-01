@@ -112,12 +112,15 @@ def plan(keys, local_key, local_limit, page_size, num_keys):
     tok = jax.lax.broadcasted_iota(jnp.int32, keys.shape, 0)
     seen = jnp.where(keys == local_key[:, None], local_limit[:, None], page_size)
     valid = keys >= 0
+    # Unstable: equal pairs (a repeated key) carry equal `seen`, and a stable
+    # sort adds an index operand (kernel bench: 17.6 -> 7.9 us per block).
     pairs, seen = jax.lax.sort(
         (
             jnp.where(valid, (keys << _TOKEN_BITS) | tok, _INT_MAX).reshape(-1),
             seen.reshape(-1),
         ),
         num_keys=1,
+        is_stable=False,
     )
     used = (pairs != _INT_MAX) & (pairs != jnp.roll(pairs, 1).at[0].set(-1))
     token = jnp.where(used, pairs & ((1 << _TOKEN_BITS) - 1), num_tokens)
