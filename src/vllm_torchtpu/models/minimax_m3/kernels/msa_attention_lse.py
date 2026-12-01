@@ -3298,6 +3298,7 @@ def _chunked_call(
     page_cache_tile_pages=0,
     q_head_major=False,
     prefill_precision=None,
+    _no_k27=False,
 ):
     """`_attention_call` per KV head and chunk of at most
     `MAX_TOKENS_PER_CALL` tokens (the work list lives in SMEM).
@@ -3315,6 +3316,18 @@ def _chunked_call(
     emitted twice per call site (the first call creates the output) rather
     than once per head and chunk. With `q_head_major`, q comes ``[G * Hg, T,
     D]``, as the kernel reads it."""
+    if not _no_k27:
+        routed = _k27_route(
+            q, kv_cache, selected, local_page, local_limit, page_table, first_head,
+            sm_scale=sm_scale, block_q=block_q, pages_per_step=pages_per_step,
+            interpret=interpret, scale_cache=scale_cache, scale_rows=scale_rows,
+            head_major=head_major, step_widths=step_widths,
+            page_cache_slots=page_cache_slots, page_cache_bf16=page_cache_bf16,
+            row_split=row_split, page_cache_tile_pages=page_cache_tile_pages,
+            q_head_major=q_head_major, prefill_precision=prefill_precision,
+        )
+        if routed is not None:
+            return routed
     if not q_head_major:
         q = q.transpose(1, 0, 2)
     num_q_heads, num_tokens, _ = q.shape
@@ -3481,6 +3494,72 @@ def _chunked_call(
     if num_heads * num_chunks > 1:
         out = jax.lax.fori_loop(1, num_heads * num_chunks, head_chunk, out)
     return _finish(out, num_tokens, block_q, head_major)
+
+
+def _k27_route(q, kv_cache, selected, local_page, local_limit, page_table,
+               first_head, **kw):
+    """TPU_MINIMAX_M3_MSA_PREFILL_K27 (`msa_attention_k27`): the page-major
+    kernel for 4-bit, max-free, qk8 prefill calls of one KV head with a page
+    cache; None when off or not applicable (the caller's path runs). A call
+    whose chunks overflow the cache runs the caller's path under a cond."""
+    from vllm_torchtpu.models.minimax_m3.kernels import msa_attention_k27 as k27
+
+    lv = k27.levers()
+    cache_size = kw["page_cache_slots"] if kw["scale_cache"] is not None else 0
+    scale_rows = kw["scale_rows"]
+    num_tokens = selected.shape[0]
+    if (
+        lv is None
+        or not cache_size
+        or kw["page_cache_bf16"]
+        or selected.shape[1] != 1
+        or not isinstance(first_head, int)
+        or not (isinstance(scale_rows, tuple) and all(isinstance(r, int) for r in scale_rows))
+        or "maxfree" not in max_free_levers()
+        or "qk8" not in prefill_precision_levers(kw["prefill_precision"])
+        or "pv8" in prefill_precision_levers(kw["prefill_precision"])
+        or num_tokens <= _DECODE_MAX_TOKENS
+    ):
+        return None
+    q_tok = q.transpose(1, 0, 2) if kw["q_head_major"] else q
+    W = lv["w"]
+    limit = msa_attention.MAX_TOKENS_PER_CALL
+    step = limit - limit % W
+    t_pad = _round_up(num_tokens, W)
+    if t_pad > step:
+        t_pad = _round_up(t_pad, step)
+    pad = t_pad - num_tokens
+    sel = jnp.pad(selected[:, 0], ((0, pad), (0, 0)), constant_values=-1)
+    lp = jnp.pad(local_page, (0, pad), constant_values=-1)
+    ll = jnp.pad(local_limit, (0, pad))
+    q_tok = jnp.pad(q_tok, ((0, pad), (0, 0), (0, 0)))
+    head_major = kw["head_major"]
+
+    def fallback():
+        out, lse = _chunked_call(
+            q, kv_cache, selected, local_page, local_limit, page_table, first_head,
+            _no_k27=True, **kw,
+        )
+        if head_major:
+            out, lse = out.transpose(1, 0, 2), lse.T
+        return (
+            jnp.pad(out, ((0, pad), (0, 0), (0, 0))),
+            jnp.pad(lse, ((0, pad), (0, 0)), constant_values=-jnp.inf),
+        )
+
+    res = k27.call(
+        q_tok, kv_cache, kw["scale_cache"], sel, lp, ll, page_table,
+        head=first_head, k_row=scale_rows[0], v_row=scale_rows[1],
+        sm_scale=kw["sm_scale"], cache_size=cache_size, lv=lv, fallback=fallback,
+        interpret=kw["interpret"],
+    )
+    if res is None:
+        return None
+    _proof(k27.ENV, f"MSA prefill page-major attention {lv}")
+    out, lse = res[0][:num_tokens], res[1][:num_tokens]
+    if head_major:
+        return out.transpose(1, 0, 2), lse.T
+    return out, lse
 
 
 def _finish(out, num_tokens, block_q, head_major):
