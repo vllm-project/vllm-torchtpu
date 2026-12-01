@@ -284,6 +284,7 @@ class QkvPadScratchTest(parameterized.TestCase):
         mock_logger = mock.MagicMock()
         with (
             use_abstract_mesh(mesh),
+            mock.patch.object(wrapper.envs, "TPU_ENABLE_GDN_DYNAMIC_TILING", False),
             mock.patch.object(wrapper, "logger", new=mock_logger),
         ):
             jaxpr_str = str(
@@ -516,10 +517,20 @@ class BlockDoublingWrapperValidationTest(parameterized.TestCase):
             self._trace(gdn_prefill_mode="sequential", mixed_tile_size=64),
         )
         # Unsupported chunk sizes, KDA, and non-128 head dims fall back to sequential.
-        self.assertNotIn(
-            "_block_doubling",
-            self._trace(gdn_prefill_mode="block_doubling_bf16", mixed_tile_size=16),
-        )
+        mock_logger = mock.MagicMock()
+        with mock.patch.object(wrapper, "logger", new=mock_logger):
+            self.assertNotIn(
+                "_block_doubling",
+                self._trace(gdn_prefill_mode="block_doubling_bf16", mixed_tile_size=16),
+            )
+        mock_logger.warning_once.assert_called_once()
+        mock_logger.reset_mock()
+        with mock.patch.object(wrapper, "logger", new=mock_logger):
+            self.assertNotIn(
+                "_block_doubling",
+                self._trace(mixed_tile_size=16),
+            )
+        mock_logger.warning_once.assert_not_called()
         self.assertNotIn(
             "_block_doubling",
             self._trace(
@@ -528,15 +539,29 @@ class BlockDoublingWrapperValidationTest(parameterized.TestCase):
                 mixed_tile_size=64,
             ),
         )
-        self.assertNotIn(
-            "_block_doubling",
-            self._trace(
-                head_dim=64,
-                tok=1,
-                input_overrides={"distribution": jnp.array([1, 1, 1], jnp.int32)},
-                batched_only=True,
-            ),
+        # Non-lane-aligned head dims fall back to sequential in mode resolution.
+        mesh = AbstractMesh(
+            (), (), (), abstract_device=AbstractDevice("TPU7x", 1, "tpu")
         )
+        with use_abstract_mesh(mesh):
+            self.assertEqual(
+                wrapper._resolve_gdn_prefill_mode(
+                    None,
+                    attention_mode=config.AttentionMode.GDN,
+                    d_k=64,
+                    d_v=64,
+                ),
+                config.GDNPrefillMode.SEQUENTIAL,
+            )
+            self.assertEqual(
+                wrapper._resolve_gdn_prefill_mode(
+                    None,
+                    attention_mode=config.AttentionMode.GDN,
+                    d_k=128,
+                    d_v=128,
+                ),
+                config.GDNPrefillMode.BLOCK_DOUBLING_BF16,
+            )
 
 
 if __name__ == "__main__":
