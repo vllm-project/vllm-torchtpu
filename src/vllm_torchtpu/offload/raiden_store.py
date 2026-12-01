@@ -76,6 +76,7 @@ See `raiden_connector.py` for connector wiring, device fencing, and echo channel
 
 from __future__ import annotations
 
+import contextlib
 import enum
 import hashlib
 import itertools
@@ -85,8 +86,9 @@ import socket
 import threading
 import time
 from collections import Counter, defaultdict
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence, Set
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, cast
 
 from vllm.config import VllmConfig
@@ -499,6 +501,22 @@ class RaidenOffloadingManager(OffloadingManager):
     vLLM's manager contract onto it and owns the failure-aware job finalizer
     (`poll_finished_jobs`).
     """
+
+    # Request id -> the only keys `prepare_store` offers for that request,
+    # while `only_store_keys` is active (write-back per block).
+    _store_keys_by_req: Mapping[str, Set[OffloadKey]] = MappingProxyType({})
+
+    @contextlib.contextmanager
+    def only_store_keys(
+        self, keys_by_req: Mapping[str, Set[OffloadKey]]
+    ) -> Iterator[None]:
+        """Within the block, `prepare_store` for a request in `keys_by_req`
+        stores only the keys listed for it."""
+        self._store_keys_by_req = keys_by_req
+        try:
+            yield
+        finally:
+            self._store_keys_by_req = MappingProxyType({})
 
     def __init__(
         self,
@@ -1014,6 +1032,9 @@ class RaidenOffloadingManager(OffloadingManager):
         # or whose recall found no host room. The save puts it back in host
         # DRAM and rewrites the files, which also repairs a copy that could
         # not be read.
+        only = self._store_keys_by_req.get(req_context.req_id)
+        if only is not None:
+            keys = [key for key in keys if key in only]
         keys_to_store: list[OffloadKey] = []
         resident_statuses = (
             self._block_status.HOST,

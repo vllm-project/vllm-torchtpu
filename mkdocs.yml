@@ -75,6 +75,7 @@ nav:
     - 'Speculative Decoding': user_guide/speculative_decoding.md
     - 'Thinking Token Budget': user_guide/thinking_budget.md
     - 'Compilation & Warmup Cache': user_guide/compilation_cache.md
+    - 'KV Cache Offloading: Store Policy': user_guide/kv_offload.md
     - 'Code Examples':
       - 'Offline Inference': api_and_code_examples/offline_inference.md
       - 'Multi Modal Inference': api_and_code_examples/multi_modal_inference.md
