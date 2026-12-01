@@ -3255,6 +3255,12 @@ def test_draft_fp8_lm_head_guards_and_target_untouched(monkeypatch):
     assert proposer._draft_fp8_lm_head is None
     delattr(draft.lm_head, WEIGHT_FLIPPED_ATTR)
 
+    # Non-None lm_head.bias -> skipped
+    draft.lm_head.bias = torch.zeros(32, dtype=torch.bfloat16)
+    proposer._maybe_build_draft_fp8_lm_head()
+    assert proposer._draft_fp8_lm_head is None
+    delattr(draft.lm_head, "bias")
+
     # Already-FP8 weight -> skipped
     fp8_draft = _make_sharded_draft(w.to(torch.float8_e4m3fn), 0, tp_size=2, num_pad=0)
     proposer.draft_model = fp8_draft

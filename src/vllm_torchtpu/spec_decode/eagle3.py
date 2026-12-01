@@ -687,6 +687,12 @@ class Eagle3Proposer:
             )
             return
         weight: Any = getattr(head, "weight", None)
+        if getattr(head, "bias", None) is not None:
+            logger.warning_once(
+                "Ignoring TPU_DRAFT_FP8_LM_HEAD=%s: lm_head.bias is not supported.",
+                mode,
+            )
+            return
         if (
             not isinstance(weight, torch.Tensor)
             or weight.ndim != 2
