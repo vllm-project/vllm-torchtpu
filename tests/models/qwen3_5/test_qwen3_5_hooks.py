@@ -229,8 +229,9 @@ def _snapshot(obj):
 
 
 # The Qwen3.5 siblings vLLM itself registers: the closest architectures our
-# registration could capture by mistake. Each maps to the hook class vLLM 0.33
-# registers for it in vllm.model_executor.models.config.MODELS_CONFIG_MAP.
+# registration could capture by mistake. Each maps to the hook class vLLM
+# registers for it in vllm.model_executor.models.config.MODELS_CONFIG_MAP (the
+# same classes in vLLM 0.33 and 0.34).
 UPSTREAM_HOOKS = {
     "Qwen3_5ForConditionalGeneration": "Qwen3_5ForConditionalGenerationConfig",
     "Qwen3_5ForCausalLM": "Qwen3_5ForCausalLMConfig",
