@@ -38,6 +38,16 @@ from tests.megakernel_runtime import test_qwen38_qsa_write_kval as kt
 from tests.megakernel_runtime.test_qwen38_qsa_write_kval import counters  # noqa: F401  (fixture)
 
 SEL_ENV, L47_ENV = "VLLM_TPU_MK_SELECT_OWNED", "VLLM_TPU_MK_L47_FOLD"
+
+
+def _mkglue_p1a() -> bool:  # q38 MKGLUE-1: True on a form whose layer-47 fold composes SELLOOP / QX / rel_fetch (P1a)
+    from vllm_torchtpu.megakernel.wholestep import qsa_full_l47f
+
+    return hasattr(qsa_full_l47f, "HXP1A_TRACES")
+
+
+_P1A_SKIP = pytest.mark.skipif(_mkglue_p1a(), reason="q38 MKGLUE-1: this form composes the pair (P1a); the composed "
+                               "expectation is tests_oxpd/megakernel/test_mkglue_p1a.py")
 V6_SELECT_OWNED = 1
 MARKERS = {
     "selloop": r"q38 L1-SELLOOP whole step: VLLM_TPU_MK_SELECT_OWNED=1 ",
@@ -258,6 +268,7 @@ def test_v6_kvw_dispatch_write_all_alone(monkeypatch, counters):  # noqa: F811
           f"bytes == stock; line {[m for m in msgs if 'L1-KVW' in m][:1]}", flush=True)
 
 
+@_P1A_SKIP
 def test_v6_selloop_refused_with_l47_fold(monkeypatch):
     """C4: SELECT_OWNED with L47_FOLD raises; either alone builds its usual options."""
     from vllm_torchtpu.megakernel_runtime import qwen38_wholestep_call as wsc
