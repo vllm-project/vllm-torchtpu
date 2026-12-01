@@ -13,12 +13,61 @@
 # limitations under the License.
 """MiniMax M3 model directory (see README.md).
 
-Import-free, so that a model-directory loader can call `register` at plugin
-load in every process, before vLLM selects a model. No loader calls it yet.
+Import-free (the model directory contract): `register()` names the model,
+the DSpark draft and the runner subclass by their "module:Class" paths, and
+its config hook imports the experimental tier only when vLLM calls it. The
+registrations that need model code (quant config, DCP across KV heads) run
+from that hook and from the runner (`experimental.hooks.register_runtime`).
 """
+
+ARCHITECTURES = (
+    "MiniMaxM3SparseForCausalLM",
+    # The released checkpoint declares the vision-language arch; serve it
+    # with the text-only model.
+    "MiniMaxM3SparseForConditionalGeneration",
+)
+
+_EXPERIMENTAL = "vllm_torchtpu.models.minimax_m3.experimental"
+# Keep in sync with experimental.variants.VARIANTS["model"] / ["draft"].
+_MODEL = f"{_EXPERIMENTAL}.model:MiniMaxM3SparseForCausalLM"
+# The checkpoint's dspark/ draft; keep in sync with dspark.ARCHITECTURE.
+_DSPARK_ARCHITECTURE = "DSparkMiniMaxDraftModel"
+_DSPARK_MODEL = f"{_EXPERIMENTAL}.dspark:MiniMaxM3DSparkForCausalLM"
+_RUNNER = f"{_EXPERIMENTAL}.runner:MiniMaxM3Runner"
 
 
 def register() -> None:
-    from vllm_torchtpu.models.minimax_m3.experimental import register as _register
+    """Register the MiniMax M3 architectures, their config hook, the DSpark
+    draft architecture and the runner subclass."""
+    from vllm.model_executor.models import ModelRegistry
+    from vllm.model_executor.models.config import (
+        MODELS_CONFIG_MAP,
+        VerifyAndUpdateConfig,
+    )
 
-    _register()
+    from vllm_torchtpu.runner.model_runner_registry import register_model_runner
+
+    class TPUMiniMaxM3ConfigHook(VerifyAndUpdateConfig):
+        """Runs the experimental tier's config hooks, imported on first use."""
+
+        @staticmethod
+        def verify_and_update_model_config(model_config) -> None:
+            from vllm_torchtpu.models.minimax_m3.experimental.hooks import (
+                TPUMiniMaxM3Config,
+            )
+
+            TPUMiniMaxM3Config.verify_and_update_model_config(model_config)
+
+        @staticmethod
+        def verify_and_update_config(vllm_config) -> None:
+            from vllm_torchtpu.models.minimax_m3.experimental.hooks import (
+                TPUMiniMaxM3Config,
+            )
+
+            TPUMiniMaxM3Config.verify_and_update_config(vllm_config)
+
+    for arch in ARCHITECTURES:
+        ModelRegistry.register_model(arch, _MODEL)
+        MODELS_CONFIG_MAP[arch] = TPUMiniMaxM3ConfigHook
+    ModelRegistry.register_model(_DSPARK_ARCHITECTURE, _DSPARK_MODEL)
+    register_model_runner(_RUNNER, *ARCHITECTURES)
