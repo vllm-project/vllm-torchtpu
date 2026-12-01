@@ -147,6 +147,7 @@ if TYPE_CHECKING:
     TPU_MOE_REPLICA_ASSIGN_REFINE: int = 0
     TPU_MOE_TP_DENSE_FP4_MAX_TOKENS: int = 0
     TPU_MOE_TP_DENSE_FP4_BD2: bool = False
+    TPU_MOE_TP_DENSE_FUSED_PROLOGUE: bool = False
     TPU_MOE_REPLICA_ASSIGN_FAST: bool = False
     TPU_MOE_REPLICA_ASSIGN_MOVES: bool = False
     TPU_MOE_NVFP4_SKIP_PADDED: bool = False
@@ -1438,6 +1439,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # With TPU_MOE_TP_DENSE_FP4_MAX_TOKENS: two 128-row quant blocks per MXU
     # pass (block-diagonal LHS) in the TP-dense kernel. Same output bits.
     "TPU_MOE_TP_DENSE_FP4_BD2": env_bool("TPU_MOE_TP_DENSE_FP4_BD2"),
+    # With TPU_MOE_TP_DENSE_FP4_MAX_TOKENS: the TP-dense kernel builds its hit
+    # list and routing weights from the top-k ids and weights itself (scalar
+    # scan + in-kernel one-hot) instead of the XLA one-hot, broadcast, sort
+    # and count that ran before it. Same output bits.
+    "TPU_MOE_TP_DENSE_FUSED_PROLOGUE": env_bool("TPU_MOE_TP_DENSE_FUSED_PROLOGUE"),
     # With redundant experts: the same copy assignment from a leaner kernel
     # (copy table flattened with each copy's rank at load, no per-step init
     # input or table reshape, branch-free scalar loops). Same output.
