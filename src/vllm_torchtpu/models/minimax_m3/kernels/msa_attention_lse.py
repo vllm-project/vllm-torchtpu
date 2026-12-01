@@ -3391,13 +3391,20 @@ def _k27_route(q, kv_cache, selected, local_page, local_limit, page_table,
     q_tok = jnp.pad(q_tok, ((0, pad), (0, 0), (0, 0)))
     head_major = kw["head_major"]
 
+    k27_hm = bool(lv["h"])  # the kernel writes head-major blocks
+
     def fallback():
         out, lse = _chunked_call(
             q, kv_cache, selected, local_page, local_limit, page_table, first_head,
             _no_k27=True, **kw,
         )
-        if head_major:
+        if head_major != k27_hm:
             out, lse = out.transpose(1, 0, 2), lse.T
+        if k27_hm:
+            return (
+                jnp.pad(out, ((0, 0), (0, pad), (0, 0))),
+                jnp.pad(lse, ((0, 0), (0, pad)), constant_values=-jnp.inf),
+            )
         return (
             jnp.pad(out, ((0, pad), (0, 0), (0, 0))),
             jnp.pad(lse, ((0, pad), (0, 0)), constant_values=-jnp.inf),
@@ -3412,6 +3419,11 @@ def _k27_route(q, kv_cache, selected, local_page, local_limit, page_table,
     if res is None:
         return None
     _proof(k27.ENV, f"MSA prefill page-major attention {lv}")
+    if k27_hm:
+        out, lse = res[0][:, :num_tokens], res[1][:, :num_tokens]
+        if head_major:
+            return out, lse
+        return out.transpose(1, 0, 2), lse.T
     out, lse = res[0][:num_tokens], res[1][:num_tokens]
     if head_major:
         return out.transpose(1, 0, 2), lse.T

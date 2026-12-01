@@ -76,9 +76,9 @@ def levers(spec: str | None = None) -> dict | None:
         return None
     if spec == "1":
         spec = _DEFAULT
-    out = {"w": 128, "i": 4, "u": 4, "b": 2, "n": 1, "z": 0, "p": 0, "g": 0, "c": 1, "q": 1}
+    out = {"w": 128, "i": 4, "u": 4, "b": 2, "n": 1, "z": 0, "p": 0, "g": 0, "c": 1, "q": 1, "h": 0}
     for x in spec.split("+"):
-        m = re.fullmatch(r"([wiubnzpgcq])(\d+)", x.strip())
+        m = re.fullmatch(r"([wiubnzpgcqh])(\d+)", x.strip())
         if not m:
             raise ValueError(f"{ENV}={spec!r}: unknown lever {x!r}")
         out[m.group(1)] = int(m.group(2))
@@ -488,7 +488,7 @@ def _fp4_kv(kv_ref):
 def _kernel(
     item_a_ref, item_b_ref, starts_ref, pages_ref, misc_ref, limit_ref,
     q_ref, kv_hbm_ref, scale_hbm_ref, *refs,
-    W, I, U, B, N, Z, P, G, Hg, sm_scale, k_row, v_row, aliased,
+    W, I, U, B, N, Z, P, G, Hg, sm_scale, k_row, v_row, aliased, HM=0,
 ):
     if aliased:
         refs = refs[2:]
@@ -803,6 +803,31 @@ def _kernel(
     # zero output and lse -inf), lse lane-dense (row r at [r // 128, r % 128]).
     tiny = float(jnp.finfo(jnp.float32).tiny)
     n_rows = W * Hg
+    if HM:
+        # h1: head-major blocks out [Hg, W, D], lse [Hg, W]: a head's rows of
+        # 16 (128) tokens are a sublane-strided load of the token-major rows.
+        for h in range(Hg):
+            for t0 in range(0, W, 16):
+                at = pl.ds(t0 * Hg + h, 16, stride=Hg)
+                lp = ls[0][at]
+                acc = accs[0][at]
+                for j in range(1, B):
+                    lp = lp + ls[j][at]
+                    acc = acc + accs[j][at]
+                l_rows = jnp.sum(lp, axis=1, keepdims=True)
+                o_ref[h, pl.ds(t0, 16), :] = (
+                    acc * (1.0 / jnp.maximum(l_rows, tiny))
+                ).astype(o_ref.dtype)
+            gs = min(W, 128)
+            for g0 in range(0, W, gs):
+                at = pl.ds(g0 * Hg + h, gs, stride=Hg)
+                lp = ls[0][at]
+                for j in range(1, B):
+                    lp = lp + ls[j][at]
+                lse_ref[pl.ds(h, 1), pl.ds(g0, gs)] = jnp.log(
+                    jnp.sum(lp.T, axis=0, keepdims=True)
+                )
+        return
     for c in range(n_rows // 128):
         at = pl.ds(c * 128, 128)
         lp = ls[0][at]
@@ -820,7 +845,8 @@ def call(q_tok, kv_cache, scale_cache, sel, local_page, local_limit, page_table,
          *, head, k_row, v_row, sm_scale, cache_size, lv, fallback, interpret=False):
     """K27 attention of one KV head: ``q_tok [T, Hg, D]`` token-major (T a
     multiple of the chunk step), ``sel [T, K]`` page keys, ``local_page`` /
-    ``local_limit [T]``. Returns ``(out [T, Hg, D], lse [T, Hg])``, or
+    ``local_limit [T]``. Returns ``(out [T, Hg, D], lse [T, Hg])`` (h1:
+    head-major ``[Hg, T, D]``, ``[Hg, T]``), or
     `fallback()` (the same) when some chunk's distinct pages overflow the
     cache (a run-time `lax.cond`); None when the shapes are not supported."""
     from vllm_torchtpu.models.minimax_m3.kernels import msa_attention
@@ -831,6 +857,7 @@ def call(q_tok, kv_cache, scale_cache, sel, local_page, local_limit, page_table,
     if N > 1 and U % 2:
         U += 1
     G = lv["g"] if I == 4 else 0
+    HM = lv["h"]
     limit = msa_attention.MAX_TOKENS_PER_CALL
     step = min(T, limit - limit % W)
     key_bound = page_table_lib.num_keys(page_table)
@@ -869,6 +896,12 @@ def call(q_tok, kv_cache, scale_cache, sel, local_page, local_limit, page_table,
         def blk(w, *prefetch):
             return (prefetch[4][2] + w, 0)
 
+        def hm_blk(w, *prefetch):
+            return (0, prefetch[4][2] + w, 0)
+
+        def hm_blk2(w, *prefetch):
+            return (0, prefetch[4][2] + w)
+
         def q_blk(w, *prefetch):  # element offsets: W + 1 tokens from the window's first
             return ((prefetch[4][2] + w) * (W * Hg), 0)
 
@@ -882,8 +915,8 @@ def call(q_tok, kv_cache, scale_cache, sel, local_page, local_limit, page_table,
                 *((pl.BlockSpec(memory_space=pl.ANY),) * 2 if aliased else ()),
             ],
             out_specs=[
-                pl.BlockSpec((W * Hg, D), blk),
-                pl.BlockSpec((W * Hg // 128, 128), blk),
+                pl.BlockSpec((Hg, W, D), hm_blk) if HM else pl.BlockSpec((W * Hg, D), blk),
+                pl.BlockSpec((Hg, W), hm_blk2) if HM else pl.BlockSpec((W * Hg // 128, 128), blk),
             ],
             scratch_shapes=[
                 *[pltpu.VMEM(((W + 1) * Hg, D), jnp.float32) for _ in range(B)],
@@ -901,13 +934,13 @@ def call(q_tok, kv_cache, scale_cache, sel, local_page, local_limit, page_table,
         num_inputs = 6 + 3
         return tight_vmem.pallas_call(
             functools.partial(
-                _kernel, W=W, I=I, U=U, B=B, N=N, Z=lv["z"], P=lv["p"], G=G, Hg=Hg, sm_scale=sm_scale, k_row=k_row,
+                _kernel, W=W, I=I, U=U, B=B, N=N, Z=lv["z"], P=lv["p"], G=G, HM=HM, Hg=Hg, sm_scale=sm_scale, k_row=k_row,
                 v_row=v_row, aliased=aliased,
             ),
             grid_spec=grid_spec,
             out_shape=[
-                jax.ShapeDtypeStruct((T * Hg, D), q_tok.dtype),
-                jax.ShapeDtypeStruct((T * Hg // 128, 128), jnp.float32),
+                jax.ShapeDtypeStruct((Hg, T, D) if HM else (T * Hg, D), q_tok.dtype),
+                jax.ShapeDtypeStruct((Hg, T) if HM else (T * Hg // 128, 128), jnp.float32),
             ],
             input_output_aliases=({num_inputs: 0, num_inputs + 1: 1} if aliased else {}),
             compiler_params=pltpu.CompilerParams(
@@ -926,12 +959,15 @@ def call(q_tok, kv_cache, scale_cache, sel, local_page, local_limit, page_table,
     def run():
         if lv["z"] >= 3:  # probes z3 / z4: the plan only / nothing
             tot = sum(jnp.sum(x).astype(jnp.float32) for x in (item_a, item_b, starts, pages))
-            o = jnp.zeros((T, Hg, D), q_tok.dtype) + (tot == -1.5).astype(q_tok.dtype)
-            return o, jnp.zeros((T, Hg), jnp.float32)
+            shp = ((Hg, T, D), (Hg, T)) if HM else ((T, Hg, D), (T, Hg))
+            o = jnp.zeros(shp[0], q_tok.dtype) + (tot == -1.5).astype(q_tok.dtype)
+            return o, jnp.zeros(shp[1], jnp.float32)
         out = one(0, None)
         if num_chunks > 1:
             out = jax.lax.fori_loop(1, num_chunks, one, out)
         o, lse = out
+        if HM:  # head-major [Hg, T, D], [Hg, T]
+            return o, lse
         return o.reshape(T, Hg, D), lse.reshape(T, Hg)
 
     if not lv["c"]:  # probe c0: no overflow fallback (wrong if a chunk overflows)
