@@ -388,7 +388,7 @@ def test_packed_layout_widths():
         assert (layout.logprob_cols, layout.width) == (cols, width)
 
 
-def test_unpack_keeps_every_logprob_bit():
+def test_unpack_copies_every_logprob_bit():
     special = np.array(
         [-0.0, -np.inf, np.inf, 1e-45, -1.5, 0.0], dtype=np.float32
     ).view(np.int32)
@@ -408,7 +408,7 @@ def test_unpack_keeps_every_logprob_bit():
     assert logprobs.logprob_token_ids.tolist() == [[7, 1, 2], [8, 3, 4], [9, 5, 6]]
     np.testing.assert_array_equal(_bits(logprobs.logprobs[:2]), special.reshape(2, 3))
     assert logprobs.sampled_token_ranks.tolist() == [1, 2, 3]
-    # The host arrays own their memory.
+    # The host arrays are copies: zeroing the buffer changes none of them.
     packed.zero_()
     assert tokens.tolist() == [[7], [8], [9]]
     assert echo.tolist() == [100, 200, 300]

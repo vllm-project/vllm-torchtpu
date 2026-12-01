@@ -194,9 +194,10 @@ def test_uniform_is_the_hash_midpoint_rounded_once():
     got = rng._uniform_from_bits(torch.from_numpy(bits.view(np.int32))).numpy()
     want = ((bits.astype(np.float64) + 0.5) * 2.0**-32).astype(np.float32)
     np.testing.assert_array_equal(_bits(got), _bits(want))
-    # The smallest draw keeps all 32 bits; the largest rounds up to 1.0, which
-    # the sampler's clamp keeps finite.
+    # The smallest draw keeps all 32 bits; the 128 largest, from 0xFFFFFF80
+    # up, round up to 1.0, which the sampler's clamp keeps finite.
     assert got[0] == 2.0**-33
+    assert got[-3] < 1.0 and got[-2] == 1.0
     assert got[-1] == 1.0
 
 
