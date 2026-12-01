@@ -81,7 +81,7 @@ def inner_kernel(
         qkv_pad_scratch_ref: Optional VMEM scratch reference holding this tile's
             Q/K/V widened to an odd number of lane-width columns
             (`cfg.qkv_pad_scratch_shape`) so strided per-head loads hit distinct
-            VMEM banks instead of colliding on `qkv_slot_ref`'s even HBM width.
+            VMEM banks instead of colliding on `qkv_slot_ref`'s even VMEM width.
             Falls back to `qkv_slot_ref` when `None`.
         cfg: GDN configuration object.
         p_id: Optional explicit tile index. Communication-fused outer kernels
