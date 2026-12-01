@@ -28,6 +28,23 @@ _EXPERIMENTAL = "vllm_torchtpu.models.qwen4_exp.experimental"
 _MODEL = f"{_EXPERIMENTAL}.model:Qwen4ExpForCausalLM"
 _MTP_MODEL = f"{_EXPERIMENTAL}.mtp:Qwen4ExpMTP"
 _RUNNER = f"{_EXPERIMENTAL}.runner.runner:Qwen38Runner"
+_OFFLOAD_HOOKS = f"{_EXPERIMENTAL}.offload:get_offload_hooks"
+_DMA_ROW_GATHER = f"{_EXPERIMENTAL}.pd_staging:dma_row_gather"
+
+
+def register_offload_hooks() -> None:
+    """Register lazy offload and PCP hooks without importing experimental code."""
+    from vllm_torchtpu.offload.model_hooks import (
+        register_dma_row_gather,
+        register_whole_step_pcp_architectures,
+    )
+    from vllm_torchtpu.offload.model_hooks import (
+        register_offload_hooks as _register_offload_hooks,
+    )
+
+    _register_offload_hooks(ARCHITECTURES, _OFFLOAD_HOOKS)
+    register_whole_step_pcp_architectures(*ARCHITECTURES)
+    register_dma_row_gather(_DMA_ROW_GATHER)
 
 
 def register() -> None:
@@ -40,6 +57,8 @@ def register() -> None:
     )
 
     from vllm_torchtpu.runner.model_runner_registry import register_model_runner
+
+    register_offload_hooks()
 
     class TPUQwen4ExpConfigHook(VerifyAndUpdateConfig):
         """Runs the experimental tier's config hook, imported on first use."""

@@ -3732,6 +3732,8 @@ class TestRaidenStoreWorkerStub(unittest.TestCase):
         worker._rank = 0
         worker._mgr = None
         worker._backend_configs = []
+        worker._label = ""
+        worker._row_bytes = None
         worker._stop_registration = threading.Event()
 
         self_connected_sock = MagicMock()
@@ -5102,6 +5104,7 @@ def _make_scheduler_args(manager, *, block_size: int = 16, hybrid: bool = False)
         tokens_per_hash=block_size,
         offload_prompt_only=False,
         extra_config={},
+        bytes_per_block_all_ranks=0,
         kv_events_config=OffloadingKVEventsConfig(
             enable_kv_cache_events=False, self_describing_kv_events=False
         ),

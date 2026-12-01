@@ -367,8 +367,15 @@ def _build_fp4_transcoder(
     ``kind`` (``main``; ``gdn`` with VLLM_TPU_OFFLOAD_FP4_GDN) as the model's typed
     region tensors, with one staging buffer each; registered for
     raiden_store._tier_worker."""
-    from vllm_torchtpu.models.qwen4_exp.offload import tier_group_kind
     from vllm_torchtpu.offload import fp4
+    from vllm_torchtpu.offload.model_hooks import get_default_offload_hooks
+
+    hooks = get_default_offload_hooks()
+    if hooks is None:
+        raise ValueError(
+            "VLLM_TPU_OFFLOAD_FP4: no model offload hooks registered"
+        )
+    tier_group_kind = hooks.tier_group_kind
 
     regions: set[int] = set()
     for gid, group in enumerate(kv_cache_config.kv_cache_groups):
@@ -379,19 +386,17 @@ def _build_fp4_transcoder(
             regions.update(group_regions[gid])
             if kind == "gdn":
                 # The GDN transform reads every row as FP32 words (fp4.quantize_gdn_pages).
-                from vllm_torchtpu.models.qwen4_exp.pool_layout import (
-                    POOLED_GDN_CONV_STATE_DTYPE,
-                )
+                gdn_conv_dtype = hooks.gdn_conv_state_dtype
 
                 dtypes = tuple(getattr(group.kv_cache_spec, "dtypes", ()))
                 if (
-                    POOLED_GDN_CONV_STATE_DTYPE != torch.float32
+                    gdn_conv_dtype != torch.float32
                     or len(dtypes) < 2
                     or dtypes[1] != torch.float32
                 ):
                     raise ValueError(
                         "VLLM_TPU_OFFLOAD_FP4_GDN needs FP32 GDN state (conv "
-                        f"{POOLED_GDN_CONV_STATE_DTYPE}, spec dtypes {dtypes})"
+                        f"{gdn_conv_dtype}, spec dtypes {dtypes})"
                     )
     pools: dict[int, torch.Tensor] = {}
     page = None
@@ -1406,7 +1411,7 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
                 storage = tensor.untyped_storage()
                 pool_storages.setdefault(storage.data_ptr(), (storage, tensor.device))
 
-        from vllm_torchtpu.models.qwen4_exp.offload import is_qwen4_exp, pool_regions
+        from vllm_torchtpu.offload.model_hooks import get_offload_hooks
 
         group_regions = None
         if tpu_envs.VLLM_TPU_OFFLOAD_TIER_CLASSES:
@@ -1417,10 +1422,11 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
                 self.connector_worker.kv_cache_config, kv_caches
             )
 
-        if is_qwen4_exp(getattr(self, "_vllm_config", None)):
+        hooks = get_offload_hooks(getattr(self, "_vllm_config", None))
+        if hooks is not None:
             # A worker's unified pool is several raw regions under the gcd
             # group rule (2 per PP8 stage); every one must be registered.
-            expected = pool_regions(self.connector_worker.kv_cache_config)
+            expected = hooks.pool_regions(self.connector_worker.kv_cache_config)
             assert len(pool_storages) == expected, (
                 "Qwen4Exp offload registers every pool region: found "
                 f"{len(pool_storages)} distinct storages, the KV cache config "
@@ -1432,12 +1438,8 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
         # page is the plan's, and the view covers the whole storage (block b is
         # still row b; the merged-key mirror class addresses the region).
         merged_page = None
-        if is_qwen4_exp(getattr(self, "_vllm_config", None)):
-            from vllm_torchtpu.models.qwen4_exp.pool_layout import (
-                merge_compressed_k_enabled,
-            )
-
-            if merge_compressed_k_enabled():
+        if hooks is not None:
+            if hooks.merge_compressed_k_enabled():
                 merged_page = max(
                     g.kv_cache_spec.page_size_bytes
                     for g in self.connector_worker.kv_cache_config.kv_cache_groups

@@ -16,7 +16,10 @@
 #   Owned by models/qwen4_exp from this copy on.
 """Single admission boundary for the FP8, text-only TPU S1 implementation."""
 
+import dataclasses
 import math
+from collections import defaultdict
+from types import SimpleNamespace
 
 import torch
 from vllm.logger import init_logger
@@ -33,6 +36,176 @@ from . import envs, plan
 from .ple_host import host_available_memory
 
 logger = init_logger(__name__)
+
+PD_CONNECTOR = "Qwen4ExpRaidenConnector"
+PD_CONNECTOR_MODULE = "vllm_torchtpu.models.qwen4_exp.experimental.pd_connector"
+OFFLOAD_CONNECTOR = "TPURaidenOffloadingConnector"
+OFFLOAD_CONNECTOR_MODULE = "vllm_torchtpu.offload.raiden_connector"
+MULTI_CONNECTOR = "TPUMultiConnector"
+MULTI_CONNECTOR_MODULE = (
+    "vllm_torchtpu.distributed.kv_transfer.tpu_multi_connector"
+)
+
+_NON_CACHEABLE_SPEC_TYPES: dict[type, type] = {}
+
+
+def non_prefix_cacheable(spec: KVCacheSpec) -> KVCacheSpec:
+    """Return a copy of ``spec`` whose ``prefix_cacheable`` is False."""
+    if not spec.prefix_cacheable:
+        return spec
+    cls = type(spec)
+    sub = _NON_CACHEABLE_SPEC_TYPES.get(cls)
+    if sub is None:
+
+        @dataclasses.dataclass(frozen=True, kw_only=True)
+        class _NonCacheable(cls):  # type: ignore[valid-type, misc]
+            @property
+            def prefix_cacheable(self) -> bool:
+                return False
+
+        _NonCacheable.__name__ = f"NonCacheable{cls.__name__}"
+        _NonCacheable.__qualname__ = _NonCacheable.__name__
+        _NON_CACHEABLE_SPEC_TYPES[cls] = sub = _NonCacheable
+    fields = {
+        f.name: getattr(spec, f.name) for f in dataclasses.fields(spec) if f.init
+    }
+    return sub(**fields)
+
+
+def _child_transfer_config(child):
+    if isinstance(child, dict):
+        role = child.get("kv_role")
+        return SimpleNamespace(
+            kv_connector=child.get("kv_connector"),
+            kv_connector_module_path=child.get("kv_connector_module_path"),
+            kv_role=role,
+            kv_connector_extra_config=child.get("kv_connector_extra_config") or {},
+            is_kv_producer=role == "kv_producer",
+        )
+    return child
+
+
+def _multi_transfer_children(transfer):
+    if getattr(transfer, "kv_connector", None) != MULTI_CONNECTOR:
+        return None
+    extra = getattr(transfer, "kv_connector_extra_config", None) or {}
+    children = extra.get("connectors") if isinstance(extra, dict) else None
+    return children if isinstance(children, list) else None
+
+
+def _connector_from_transfer(cfg, connector_name: str):
+    transfer = getattr(cfg, "kv_transfer_config", None)
+    if transfer is None:
+        return None
+    if getattr(transfer, "kv_connector", None) == connector_name:
+        return transfer
+    children = _multi_transfer_children(transfer)
+    if children is not None:
+        for child in children:
+            name = (
+                child.get("kv_connector")
+                if isinstance(child, dict)
+                else getattr(child, "kv_connector", None)
+            )
+            if name == connector_name:
+                return _child_transfer_config(child)
+    return None
+
+
+def pd_transfer_config(cfg):
+    """Return the Qwen PD connector config (standalone or inside multi)."""
+    return _connector_from_transfer(cfg, PD_CONNECTOR)
+
+
+def pd_transfer_enabled(cfg) -> bool:
+    """Whether Qwen PD transfer is configured on ``cfg``."""
+    return pd_transfer_config(cfg) is not None
+
+
+def host_offload_transfer_config(cfg):
+    """Return the Raiden host-offload connector config (standalone or multi)."""
+    return _connector_from_transfer(cfg, OFFLOAD_CONNECTOR)
+
+
+def host_offload_enabled(cfg) -> bool:
+    """Whether Raiden host-DRAM prefix offload is configured on ``cfg``."""
+    return host_offload_transfer_config(cfg) is not None
+
+
+def _transfer_is_producer(transfer) -> bool:
+    if transfer is None:
+        return False
+    is_prod = getattr(transfer, "is_kv_producer", None)
+    if is_prod is not None:
+        return bool(is_prod)
+    return getattr(transfer, "kv_role", None) == "kv_producer"
+
+
+def pd_prefill_mtp_producer(cfg) -> bool:
+    """Whether ``cfg`` is the flagged PP x TP1 prefill-only MTP K=1 producer."""
+    from vllm_torchtpu import envs as shared_envs  # experimental-env-read: shared Raiden pool tags
+
+    if not envs.QWEN4_EXP_PD_DRAFT_KV:
+        return False
+    if not shared_envs.TPU_RAIDEN_POOL_TAGS_PER_LAYER:  # experimental-env-read: shared Raiden pool tags
+        return False
+    spec = getattr(cfg, "speculative_config", None)
+    if (
+        spec is None
+        or getattr(spec, "method", None) != "mtp"
+        or int(getattr(spec, "num_speculative_tokens", 0) or 0) != 1
+    ):
+        return False
+    p = cfg.parallel_config
+    if int(getattr(p, "pipeline_parallel_size", 1) or 1) <= 1:
+        return False
+    if int(getattr(p, "tensor_parallel_size", 1) or 1) != 1:
+        return False
+    transfer = pd_transfer_config(cfg) or getattr(cfg, "kv_transfer_config", None)
+    return _transfer_is_producer(transfer)
+
+
+def ensure_kv_group_size_rule() -> None:
+    """Install the TPU GCD group-size rule for uniform-page hybrid models."""
+    from vllm.v1.core import kv_cache_planning as kcp
+
+    if getattr(kcp, "_tpu_group_size_patch", False):
+        return
+    orig = kcp._get_kv_cache_groups_uniform_page_size
+
+    def _get_kv_cache_groups_uniform_page_size_gcd(kv_cache_spec):
+        if envs.TPU_KV_CACHE_GROUP_SIZE_RULE != "gcd":
+            return orig(kv_cache_spec)
+        same_type_layers: dict[KVCacheSpec, list[str]] = defaultdict(list)
+        for layer_name, layer_spec in kv_cache_spec.items():
+            same_type_layers[layer_spec].append(layer_name)
+        layer_buckets: list[list[str]] = []
+        spec_buckets: list[list[KVCacheSpec]] = []
+        for layer_spec, layer_names in same_type_layers.items():
+            for names, specs in zip(layer_buckets, spec_buckets):
+                try:
+                    type(specs[0]).merge([*specs, layer_spec])
+                except (AssertionError, ValueError):
+                    continue
+                names.extend(layer_names)
+                specs.append(layer_spec)
+                break
+            else:
+                layer_buckets.append(list(layer_names))
+                spec_buckets.append([layer_spec])
+        multi = [len(layers) for layers in layer_buckets if len(layers) > 1]
+        group_size = math.gcd(*multi) if multi else 1
+        grouped_layers: list[list[str]] = []
+        for layers in layer_buckets:
+            num_groups = math.ceil(len(layers) / group_size)
+            for i in range(num_groups):
+                grouped_layers.append(layers[i::num_groups])
+        return kcp.create_kv_cache_group_specs(kv_cache_spec, grouped_layers)
+
+    kcp._get_kv_cache_groups_uniform_page_size = (
+        _get_kv_cache_groups_uniform_page_size_gcd
+    )
+    kcp._tpu_group_size_patch = True
 
 
 def use_unified_pool() -> bool:
@@ -150,9 +323,20 @@ def native_cache_specs(cfg) -> dict[str, KVCacheSpec]:
                 num_speculative_blocks=num_speculative_tokens(cfg),
             )
     # The MTP draft's full-attention QSA layers own ordinary request pages in
-    # the same native pool (main KV, compressed keys and raw ring).
+    # the same native pool (main KV, compressed keys and raw ring). On a
+    # prefill-only MTP producer, draft KV stays out of the prefix cache.
+    draft_non_cacheable = pd_prefill_mtp_producer(cfg)
     for prefix in mtp_layer_prefixes(cfg):
-        add_qsa(prefix)
+        if draft_non_cacheable:
+            specs[prefix + ".self_attn"] = non_prefix_cacheable(main)
+            specs.update(
+                {
+                    prefix + ".self_attn." + role: non_prefix_cacheable(spec)
+                    for role, spec in auxiliary.items()
+                }
+            )
+        else:
+            add_qsa(prefix)
     return specs
 
 
@@ -223,11 +407,12 @@ POOL_HEADROOM_BYTES = 6 * 1024**3
 def hbm_pool_sizing(cfg) -> bool:
     """Size the unified pool from profiled HBM instead of a static formula.
 
-    The default for the unified pool. An explicit
-    ``--num-gpu-blocks-override`` keeps ``native_cache_capacity``.
+    The default for the unified pool. PD engines and an explicit
+    ``--num-gpu-blocks-override`` keep ``native_cache_capacity``.
     """
     return (
         use_unified_pool()
+        and not pd_transfer_enabled(cfg)
         and getattr(cfg.cache_config, "num_gpu_blocks_override", None) is None
     )
 
@@ -560,9 +745,9 @@ def validate_config(cfg):
     # use_sequence_parallel_moe is derived by upstream before this model
     # hook. TPU's existing platform_activation patch disables it afterward;
     # rejecting that intermediate property would block every mixed TP/DP.
+    pp = int(p.pipeline_parallel_size or 1)
     if (
-        p.pipeline_parallel_size != 1
-        or p.prefill_context_parallel_size != 1
+        p.prefill_context_parallel_size != 1
         or p.decode_context_parallel_size != 1
         or p.enable_dbo
         or p.enable_eplb
@@ -573,6 +758,25 @@ def validate_config(cfg):
             "Qwen4Exp TPU requires PP/CP1, "
             "linear expert placement and no DBO/EPLB/elastic EP"
         )
+    if pp != 1:
+        if pp < 1 or p.data_parallel_size != 1:
+            raise ValueError(
+                "Qwen4Exp TPU requires PP/CP1 with DP>1 "
+                "(pipeline parallelism requires TP1 stages with DP1)"
+            )
+        if (
+            not pooled
+            or tp != 1
+            or (
+                cfg.speculative_config is not None
+                and not pd_prefill_mtp_producer(cfg)
+            )
+        ):
+            raise ValueError(
+                "Qwen4Exp TPU pipeline parallelism requires TP1 stages, "
+                "the unified pool, and MTP off (or prefill-only MTP K=1 on a "
+                "PD producer with QWEN4_EXP_PD_DRAFT_KV=1)"
+            )
     from .pool_layout import main_kv_dcp
 
     # The QSA main-KV split over TP rank pairs is this model's own path (vLLM's
@@ -627,9 +831,7 @@ def validate_config(cfg):
     if cfg.speculative_config is not None:
         validate_mtp_config(cfg)
     if cfg.kv_transfer_config is not None:
-        raise ValueError(
-            "Qwen4Exp TPU takes no KV connector (no PD transfer, no KV offload)"
-        )
+        _validate_kv_transfer_config(cfg, pooled)
     if pooled and c.enable_prefix_caching and c.mamba_cache_mode != "align":
         raise ValueError("Qwen4Exp unified pool requires mamba_cache_mode='align'")
     offload = bool(plan.value("PLE_CPU_OFFLOAD"))
@@ -714,3 +916,111 @@ def validate_mtp_config(cfg):
         raise ValueError("Qwen4Exp TPU MTP currently requires data_parallel_size=1")
     if getattr(cfg.cache_config, "mamba_cache_mode", "none") not in ("none", "align"):
         raise ValueError("Qwen4Exp MTP requires mamba_cache_mode 'none' or 'align'")
+
+
+def _validate_pd_transfer(cfg, transfer, pooled: bool) -> None:
+    p, c = cfg.parallel_config, cfg.cache_config
+    role = getattr(transfer, "kv_role", None)
+    module_path = getattr(transfer, "kv_connector_module_path", None)
+    if (
+        not pooled
+        or module_path not in (None, PD_CONNECTOR_MODULE)
+        or c.cache_dtype not in ("fp8", "fp8_e4m3")
+        or role not in ("kv_producer", "kv_consumer", "kv_both")
+    ):
+        raise ValueError(
+            "Qwen4Exp PD requires the unified pool, FP8 KV cache, and "
+            f"{PD_CONNECTOR} with a valid kv_role"
+        )
+    if cfg.speculative_config is not None:
+        is_prod = _transfer_is_producer(transfer)
+        decode_only_mtp = (
+            not is_prod
+            and int(p.pipeline_parallel_size or 1) == 1
+            and int(p.tensor_parallel_size or 1) > 1
+        )
+        if not (decode_only_mtp or pd_prefill_mtp_producer(cfg)):
+            raise ValueError(
+                "Qwen4Exp PD requires MTP off (MTP is admitted only on a "
+                "staged TP>1 decode or a flagged PP TP1 K=1 producer)"
+            )
+
+
+def _validate_offload_transfer(cfg, transfer, pooled: bool) -> None:
+    c = cfg.cache_config
+    if not pooled:
+        raise ValueError("Qwen4Exp host offload requires the unified pool")
+    role = getattr(transfer, "kv_role", None)
+    module_path = getattr(transfer, "kv_connector_module_path", None)
+    if role != "kv_both" or module_path not in (None, OFFLOAD_CONNECTOR_MODULE):
+        raise ValueError(
+            "Qwen4Exp host offload requires kv_role='kv_both' and "
+            f"{OFFLOAD_CONNECTOR}"
+        )
+    if not c.enable_prefix_caching:
+        raise ValueError("Qwen4Exp host offload requires prefix caching")
+    if getattr(c, "mamba_cache_mode", "none") != "align":
+        raise ValueError("Qwen4Exp host offload requires mamba_cache_mode='align'")
+    extra = getattr(transfer, "kv_connector_extra_config", None)
+    extra = extra if isinstance(extra, dict) else {}
+    cpu_bytes = extra.get("cpu_bytes_to_use")
+    if (
+        isinstance(cpu_bytes, bool)
+        or not isinstance(cpu_bytes, (int, float))
+        or cpu_bytes <= 0
+    ):
+        raise ValueError("Qwen4Exp host offload requires positive cpu_bytes_to_use")
+    if extra.get("blocks_per_chunk") not in (None, 1) or (
+        extra.get("block_size") is not None
+    ):
+        raise ValueError(
+            "Qwen4Exp host offload moves one pool page per block "
+            "(leave blocks_per_chunk=1 and block_size unset)"
+        )
+    if int(envs.QWEN4_EXP_PP_LOGICAL_BLOCKS_FACTOR) != 1:
+        raise ValueError(
+            "Qwen4Exp host offload does not support "
+            "QWEN4_EXP_PP_LOGICAL_BLOCKS_FACTOR != 1"
+        )
+
+
+def _validate_kv_transfer_config(cfg, pooled: bool) -> None:
+    transfer = cfg.kv_transfer_config
+    connector = getattr(transfer, "kv_connector", None)
+    if connector == PD_CONNECTOR:
+        _validate_pd_transfer(cfg, transfer, pooled)
+        return
+    if connector == OFFLOAD_CONNECTOR:
+        _validate_offload_transfer(cfg, transfer, pooled)
+        return
+    if connector == MULTI_CONNECTOR:
+        module_path = getattr(transfer, "kv_connector_module_path", None)
+        role = getattr(transfer, "kv_role", None)
+        children = _multi_transfer_children(transfer)
+        if (
+            module_path not in (None, MULTI_CONNECTOR_MODULE)
+            or role != "kv_producer"
+            or children is None
+            or len(children) != 2
+        ):
+            raise ValueError(
+                "Qwen4Exp TPUMultiConnector admits a PD producer with "
+                f"{OFFLOAD_CONNECTOR} only"
+            )
+        wrapped = [_child_transfer_config(ch) for ch in children]
+        by_name = {getattr(ch, "kv_connector", None): ch for ch in wrapped}
+        if (
+            set(by_name) != {PD_CONNECTOR, OFFLOAD_CONNECTOR}
+            or getattr(by_name[PD_CONNECTOR], "kv_role", None) != "kv_producer"
+        ):
+            raise ValueError(
+                "Qwen4Exp TPUMultiConnector admits a PD producer with "
+                f"{OFFLOAD_CONNECTOR} only"
+            )
+        _validate_pd_transfer(cfg, by_name[PD_CONNECTOR], pooled)
+        _validate_offload_transfer(cfg, by_name[OFFLOAD_CONNECTOR], pooled)
+        return
+    raise ValueError(
+        f"Qwen4Exp PD requires {PD_CONNECTOR}, {OFFLOAD_CONNECTOR}, or "
+        f"{MULTI_CONNECTOR}, got {connector!r}"
+    )

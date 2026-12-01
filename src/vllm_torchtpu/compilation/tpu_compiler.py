@@ -207,6 +207,14 @@ _TPU_COMPILE_ENV_IGNORED = {
     # The depth of the hand-off between pipeline stages: it runs outside the
     # compiled forwards, which take the same inputs at any depth.
     "TPU_PP_HANDOFF_DEPTH",
+    "TPU_PP_LAZY_PUSH",
+    "TPU_PP_HANDOFF",
+    "TPU_PP_RING_DEPTH",
+    "TPU_PP_EXTRA_STEPS_IN_FLIGHT",
+    "TPU_PP_RING_VERIFY",
+    "TPU_PP_RING_VERIFY_MUTANT",
+    "VLLM_TPU_PP_LAST_ASYNC_OUTPUT",
+    "TPU_RAIDEN_HANDOFF_ALIGN_TOKENS",
     # Startup and host-side knobs: ports, two raiden startup checks, the
     # raiden offload storage tier, offload retry and drain limits, a
     # weight-load sync cadence, a debug log switch, and the local-rank
@@ -230,6 +238,19 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_DEBUG_PCP_LAYOUT",
     "VLLM_TPU_OFFLOAD_SAVE_RETRIES",
     "VLLM_TPU_OFFLOAD_WAIT_TIMEOUT_S",
+    "VLLM_TPU_OFFLOAD_TIER_CLASSES",
+    "VLLM_TPU_OFFLOAD_TIER_CLASS_RATIO",
+    "VLLM_TPU_OFFLOAD_TIER_KEY_ROWS",
+    "VLLM_TPU_OFFLOAD_TIER_CHECK",
+    "VLLM_TPU_OFFLOAD_TIER_EVICT_POLICY",
+    "VLLM_TPU_OFFLOAD_TIER_SLRU_PROBATION_FRAC",
+    "VLLM_TPU_OFFLOAD_TIER_SKIP_SUPERSEDED",
+    "VLLM_TPU_OFFLOAD_FP4",
+    "VLLM_TPU_OFFLOAD_FP4_SLOTS",
+    "VLLM_TPU_OFFLOAD_FP4_GDN",
+    "VLLM_TPU_OFFLOAD_FP4_GDN_SLOTS",
+    "VLLM_TPU_OFFLOAD_DIVERGENT_HITS",
+    "VLLM_TPU_PREFIX_LOOKUP_LOG",
     # Affects only scheduler prefix-cache hit length and runtime GDN checkpoint
     # offsets.
     "VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP",
@@ -329,6 +350,9 @@ _RUNTIME_CACHE_KEY_PATHS = (
     "vllm_torchtpu/models/vllm/kimi_k3/layers.py",
     # Qwen4Exp PLE state and QSA custom ops.
     "vllm_torchtpu/models/qwen4_exp/ops",
+    # Host-tier offload FP4 transcoding and checksum-verify custom ops.
+    "vllm_torchtpu/offload/fp4.py",
+    "vllm_torchtpu/offload/tier_check.py",
 )
 
 # vLLM-Omni diffusion code, dropped from the hashed set above. Diffusion

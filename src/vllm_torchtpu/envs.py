@@ -75,6 +75,7 @@ if TYPE_CHECKING:
     TPU_RAIDEN_RESHARD_PORT_BASE: int = 27000
     TPU_RAIDEN_STORE_DISPATCH_PORT_BASE: int = 27100
     TPU_RAIDEN_PREFIX_AWARE_LOAD: bool = False
+    TPU_RAIDEN_HANDOFF_ALIGN_TOKENS: int = 0
     USE_MOE_SPARSE_CORE: bool = True
     ONEHOT_MOE_PERMUTE_THRESHOLD: int | None = None
     TPU_MOE_SEQUENCE_PARALLEL: bool = False
@@ -128,6 +129,12 @@ if TYPE_CHECKING:
     TPU_PP_EQUAL_COST_CHUNKS: bool = True
     TPU_PP_CHUNK_SLACK: float = 0.1
     TPU_PP_HANDOFF_DEPTH: int = 2
+    TPU_PP_LAZY_PUSH: bool = False
+    TPU_PP_HANDOFF: str = "wave"
+    TPU_PP_RING_DEPTH: int = 2
+    TPU_PP_EXTRA_STEPS_IN_FLIGHT: int = -1
+    TPU_PP_RING_VERIFY: int = 0
+    TPU_PP_RING_VERIFY_MUTANT: int = -1
     TPU_ROPE_CACHE_TRUNCATE: bool = False
     TPU_ROPE_CACHE_ROW_MAJOR: bool = False
     TPU_MOE_HASH_TABLE_ROW_MAJOR: bool = False
@@ -189,6 +196,20 @@ if TYPE_CHECKING:
     EXPERIMENTAL_RAIDEN_STORAGE_SKIP_PARALLELISM_CHECK: bool = False
     VLLM_TPU_OFFLOAD_WAIT_TIMEOUT_S: float = 30.0
     VLLM_TPU_OFFLOAD_SAVE_RETRIES: int = 1
+    VLLM_TPU_OFFLOAD_TIER_CLASSES: bool = False
+    VLLM_TPU_OFFLOAD_TIER_CLASS_RATIO: float = 4.7
+    VLLM_TPU_OFFLOAD_TIER_KEY_ROWS: bool = False
+    VLLM_TPU_OFFLOAD_TIER_CHECK: bool = False
+    VLLM_TPU_OFFLOAD_TIER_EVICT_POLICY: str = ""
+    VLLM_TPU_OFFLOAD_TIER_SLRU_PROBATION_FRAC: float = 0.25
+    VLLM_TPU_OFFLOAD_TIER_SKIP_SUPERSEDED: bool = False
+    VLLM_TPU_OFFLOAD_FP4: bool = False
+    VLLM_TPU_OFFLOAD_FP4_SLOTS: int = 256
+    VLLM_TPU_OFFLOAD_FP4_GDN: bool = False
+    VLLM_TPU_OFFLOAD_FP4_GDN_SLOTS: int = 0
+    VLLM_TPU_OFFLOAD_DIVERGENT_HITS: bool = False
+    VLLM_TPU_PREFIX_LOOKUP_LOG: bool = False
+    VLLM_TPU_PP_LAST_ASYNC_OUTPUT: bool = False
     VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP: bool = False
     TPU_SHARDED_LOAD_SYNC_EVERY: int = 512
     VLLM_TPU_MXFP4_DEVICE_DEQUANT: bool = True
@@ -732,6 +753,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # installed client lacks dst_skip_bytes support, local hits are ignored
     # and the full payload is pulled into every destination page.
     "TPU_RAIDEN_PREFIX_AWARE_LOAD": env_bool("TPU_RAIDEN_PREFIX_AWARE_LOAD", False),
+    # Stage-3 producers of state-bearing (Mamba / request-state) models: end
+    # the handoff on a multiple of this many tokens instead of one token short
+    # of the prompt, and let the decode peer recompute the rest. Set it to the
+    # decode peer's prefix-hit alignment (its largest token page, e.g. 512-row
+    # pages x main-KV DCP 4 = 2048): the transferred running state then sits on
+    # a decode block boundary, which is the decode's replay checkpoint, so the
+    # decode can cache it and the next turn can hit there. 0 keeps the
+    # one-token handoff. Prompts shorter than one alignment unit also keep it.
+    "TPU_RAIDEN_HANDOFF_ALIGN_TOKENS": env_int("TPU_RAIDEN_HANDOFF_ALIGN_TOKENS", 0),
     # Selects the #193 SparseCore MoE token-movement path. When 0, the EP
     # ragged gather + gather-reduce fall back to the pre-#193 plain-JAX
     # path (functionally equivalent; valid-mask gating unchanged). Mirrors
@@ -987,6 +1017,38 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Pipeline parallelism: the forwards a stage may queue for sending to the
     # next stage before end_forward waits for room (distributed/pp_buffered.py).
     "TPU_PP_HANDOFF_DEPTH": env_int("TPU_PP_HANDOFF_DEPTH", 2),
+    # Pipeline parallelism over more than two stages: the engine core pushes
+    # the pipeline only when stage 0 would otherwise idle and drops empty
+    # steps, so requests share the pipeline (core/pp_lazy_step.py).
+    "TPU_PP_LAZY_PUSH": env_bool("TPU_PP_LAZY_PUSH", default=False),
+    # How pipeline stages hand activations on: "wave" runs one collective
+    # launch on every stage per forward (distributed/pp_wave.py), "ring"
+    # sends each forward's output point to point (distributed/pp_ring.py).
+    # Goes once the ring replaces the wave.
+    "TPU_PP_HANDOFF": env_with_choices("TPU_PP_HANDOFF", "wave", ["wave", "ring"]),
+    # With TPU_PP_HANDOFF=ring: the forwards a stage may queue for sending
+    # to the next stage before end_forward waits for room.
+    "TPU_PP_RING_DEPTH": env_int("TPU_PP_RING_DEPTH", 2),
+    # Steps the engine keeps in flight beyond the pipeline's stage count, for
+    # either hand-off (distributed/pp_push.py extra_steps_in_flight). -1 keeps
+    # each hand-off's default: 0 for the wave, stages // 2 for the ring.
+    "TPU_PP_EXTRA_STEPS_IN_FLIGHT": env_int("TPU_PP_EXTRA_STEPS_IN_FLIGHT", -1),
+    # With TPU_PP_HANDOFF=ring: check the first N sampled transfers byte for
+    # byte. The sender and the receiver each log an integer digest of the
+    # activations of every 64th transfer (distributed/pp_ring.py); equal
+    # digests on both ends show the hand-off moved the bytes unchanged.
+    # Each check syncs the host with the device once on both ends. 0: off.
+    "TPU_PP_RING_VERIFY": env_int("TPU_PP_RING_VERIFY", 0),
+    # Test control for TPU_PP_RING_VERIFY: the receiving stage of this rank
+    # digests a copy of what it received with one bit flipped, so its link
+    # must report mismatches; the forward reads the unchanged tensor. -1: off.
+    "TPU_PP_RING_VERIFY_MUTANT": env_int("TPU_PP_RING_VERIFY_MUTANT", -1),
+    # With async scheduling off, the last pipeline stage returns its sampled
+    # tokens unwaited and replies from the worker's output thread, so its next
+    # step's host work overlaps the forward (runner/pp_last_async_output.py).
+    "VLLM_TPU_PP_LAST_ASYNC_OUTPUT": env_bool(
+        "VLLM_TPU_PP_LAST_ASYNC_OUTPUT", default=False
+    ),
     # Enable pre-compile rotation to speed up the startup time.
     "TPU_PARALLEL_PRECOMPILE": env_bool("TPU_PARALLEL_PRECOMPILE", default=False),
     # Under TPU_PARALLEL_PRECOMPILE, take a subgraph's ranges biggest first,
@@ -1250,6 +1312,89 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # How many times an offload save whose transfer failed is retried.
     "VLLM_TPU_OFFLOAD_SAVE_RETRIES": env_int("VLLM_TPU_OFFLOAD_SAVE_RETRIES", 1),
+    # Host tier in size classes: one Raiden store for each set of pool regions
+    # a group of offloaded caches uses, so an entry moves only the rows its
+    # group occupies (offload/tier_classes.py). Local host DRAM tier only.
+    # Host-only.
+    "VLLM_TPU_OFFLOAD_TIER_CLASSES": env_bool(
+        "VLLM_TPU_OFFLOAD_TIER_CLASSES", default=False
+    ),
+    # Token-blocks held per checkpoint when the tier classes split the byte
+    # budget: attention classes hold this many entries per state-class entry.
+    # Host-only.
+    "VLLM_TPU_OFFLOAD_TIER_CLASS_RATIO": env_float(
+        "VLLM_TPU_OFFLOAD_TIER_CLASS_RATIO", 4.7
+    ),
+    # With the tier classes: the compressed-key class keeps only the keys'
+    # leading bytes of each page, registering each region as a view of
+    # finer rows. Needs a Raiden build that accepts that view. Host-only.
+    "VLLM_TPU_OFFLOAD_TIER_KEY_ROWS": env_bool(
+        "VLLM_TPU_OFFLOAD_TIER_KEY_ROWS", default=False
+    ),
+    # With the tier classes, smokes only: every worker hashes the device rows
+    # its class owns of each entry a store saved, and compares after a load
+    # of that key; counts go on the offload-tier telemetry line. Reads rows
+    # back to the host on every store and load. Host-only.
+    "VLLM_TPU_OFFLOAD_TIER_CHECK": env_bool(
+        "VLLM_TPU_OFFLOAD_TIER_CHECK", default=False
+    ),
+    # Host-tier eviction policy layered over Raiden's stock KVCacheStore LRU
+    # (offload/slru.py). Empty or "lru" (default): untouched C++ LRU. "slru":
+    # scan-resistant Segmented LRU on attention (token-block) classes / flat
+    # store. "slru_all": SLRU on all classes (state checkpoints require 2 reuse
+    # hits to promote so single-line turn-t checkpoints stay in probation).
+    # 100% lossless; requires no custom tpu_sync wheel. Host-only.
+    "VLLM_TPU_OFFLOAD_TIER_EVICT_POLICY": env_with_choices(
+        "VLLM_TPU_OFFLOAD_TIER_EVICT_POLICY",
+        "",
+        ["", "lru", "slru", "slru_all"],
+        case_sensitive=False,
+    ),
+    # Fraction of each SLRU-managed host-tier class reserved for probation
+    # (strictly in (0, 1); default 0.25 -> 25% probation, 75% protected).
+    # Only read when VLLM_TPU_OFFLOAD_TIER_EVICT_POLICY enables SLRU. Host-only.
+    "VLLM_TPU_OFFLOAD_TIER_SLRU_PROBATION_FRAC": env_float(
+        "VLLM_TPU_OFFLOAD_TIER_SLRU_PROBATION_FRAC", 0.25
+    ),
+    # With QWEN4_EXP_HOST_TIER_POLICY=victim: skip saving superseded turn-t
+    # Mamba/GDN/PLE checkpoints to the host tier when a single-line request
+    # resumed from checkpoint t and completed a strictly deeper prompt
+    # checkpoint t+1. Shared fork/branch checkpoints (resumed by >= 2 distinct
+    # requests) are kept. When SLRU is also active on state classes (slru_all),
+    # superseded checkpoints are demoted from protected to probation.
+    # 100% lossless; default off. Host-only.
+    "VLLM_TPU_OFFLOAD_TIER_SKIP_SUPERSEDED": env_bool(
+        "VLLM_TPU_OFFLOAD_TIER_SKIP_SUPERSEDED", default=False
+    ),
+    # With the tier classes and the victim policy: the main-KV class keeps FP4 (MXFP4:
+    # e2m1 values, one power-of-two scale per 32) on the host instead of the FP8 pool
+    # bytes. Each worker quantizes a victim block into an HBM staging slot before
+    # the step's forward and Raiden saves the slot; a load lands in a slot and is
+    # dequantized into the pool block before the request runs (offload/fp4.py).
+    # Lossy. Host-only.
+    "VLLM_TPU_OFFLOAD_FP4": env_bool("VLLM_TPU_OFFLOAD_FP4", default=False),
+    # HBM staging slots per main-KV region for VLLM_TPU_OFFLOAD_FP4 (one FP4 page each).
+    "VLLM_TPU_OFFLOAD_FP4_SLOTS": env_int("VLLM_TPU_OFFLOAD_FP4_SLOTS", 256),
+    # With VLLM_TPU_OFFLOAD_FP4: the GDN state classes (gdn-*) keep MXFP4 on the host
+    # too, quantized from the pages' FP32 state words (13% of the page). Lossy:
+    # the recurrent state resumes from the dequantized values. Host-only.
+    "VLLM_TPU_OFFLOAD_FP4_GDN": env_bool("VLLM_TPU_OFFLOAD_FP4_GDN", default=False),
+    # HBM staging slots per GDN region for VLLM_TPU_OFFLOAD_FP4_GDN (0: as
+    # VLLM_TPU_OFFLOAD_FP4_SLOTS).
+    "VLLM_TPU_OFFLOAD_FP4_GDN_SLOTS": env_int("VLLM_TPU_OFFLOAD_FP4_GDN_SLOTS", 0),
+    # Prefill with the host tier (TPURaidenOffloadingConnector) on a hybrid model:
+    # report "divergent local hybrid hits", so the local prefix hit is the
+    # attention groups' cached run (core/divergent_hybrid_hits.py) even when HBM
+    # keeps no recurrent-state checkpoint at its end, and the host tier's load
+    # supplies the state at the boundary it restores. A pure PD producer child of
+    # the multi connector never loads and does not veto. 100% lossless; host-only.
+    "VLLM_TPU_OFFLOAD_DIVERGENT_HITS": env_bool(
+        "VLLM_TPU_OFFLOAD_DIVERGENT_HITS", default=False
+    ),
+    # Offload connector: one line per request at its first lookup with the HBM
+    # and tier hits and what each level held of its blocks
+    # (offload/lookup_log.py). Host-only.
+    "VLLM_TPU_PREFIX_LOOKUP_LOG": env_bool("VLLM_TPU_PREFIX_LOOKUP_LOG", default=False),
     # Keep the trailing prefix-cache block that EAGLE/MTP normally drops
     # (sets SpeculativeConfig.disable_eagle_block_drop). Host-only.
     "VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP": env_bool(

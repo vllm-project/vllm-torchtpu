@@ -53,7 +53,9 @@ def read_rows_fn(interpret: bool = False):
     import jax
     import jax.numpy as jnp
 
-    from vllm_torchtpu.models.vllm.qwen4_exp.pd_staging import dma_row_gather
+    from vllm_torchtpu.offload.model_hooks import get_dma_row_gather
+
+    dma_row_gather = get_dma_row_gather()
 
     gather = functools.partial(dma_row_gather, out_dtype=jnp.uint8, interpret=interpret)
 

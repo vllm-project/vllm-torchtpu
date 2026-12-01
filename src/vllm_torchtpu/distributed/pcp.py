@@ -53,9 +53,9 @@ def pcp_splits_tokens(vllm_config: Any) -> bool:
     only its QSA main KV, by token, inside the model (pool_layout,
     qsa_op.build_pooled_qsa_pcp_op); for it the runner keeps the whole-step
     layout and block strides, as without PCP."""
-    from vllm_torchtpu.models.vllm.qwen4_exp.offload import is_qwen4_exp
+    from vllm_torchtpu.offload.model_hooks import is_whole_step_pcp_architecture
 
-    return not is_qwen4_exp(vllm_config)
+    return not is_whole_step_pcp_architecture(vllm_config)
 
 
 def token_pcp_world_size(vllm_config: Any) -> int:

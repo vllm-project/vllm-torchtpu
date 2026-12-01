@@ -85,6 +85,15 @@ class Qwen4ExpPooledCache:
     def get_specs(self):
         return self.specs
 
+    def get_transfer_groups(self):
+        if self.materialized is None or self.native_config is None:
+            raise ValueError(
+                "Initialize Qwen caches before planning PD transfer groups"
+            )
+        from .pd import build_transfer_groups
+
+        return build_transfer_groups(self.native_config.kv_cache_groups)
+
     def dummy_pages(self, seq_lens: list[int], active_rows: int) -> int:
         """Pages ``dummy_metadata`` hands out for these rows, null page included."""
         window = num_speculative_tokens(self.runner.vllm_config) + 1

@@ -370,13 +370,11 @@ def resolve_model_owned_pool_geometry(
     one page, so the model describes the pool's carrier rows and every
     group's page moves as opaque bytes.
     """
-    from vllm_torchtpu.models.qwen4_exp.offload import (
-        is_qwen4_exp,
-        offload_pool_geometry,
-    )
+    from vllm_torchtpu.offload.model_hooks import get_offload_hooks
 
-    if is_qwen4_exp(vllm_config):
-        return offload_pool_geometry(vllm_config, kv_cache_config)
+    hooks = get_offload_hooks(vllm_config)
+    if hooks is not None:
+        return hooks.offload_pool_geometry(vllm_config, kv_cache_config)
     return None
 
 
@@ -3431,15 +3429,13 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
         """The classes from every worker's own plan, refused outside the local
         DRAM tier and outside the served geometry. A shared-memory host pool
         is refused before this, with the flag or without."""
-        from vllm_torchtpu.models.qwen4_exp.offload import (
-            is_qwen4_exp,
-            tier_group_kind,
-        )
+        from vllm_torchtpu.offload.model_hooks import get_offload_hooks
         from vllm_torchtpu.offload.tier_classes import (
             build_tier_plan,
             check_served_plan,
         )
 
+        hooks = get_offload_hooks(vllm_config)
         refused = []
         if self.global_registry_address:
             refused.append("a global registry (global_registry_address)")
@@ -3449,7 +3445,7 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
             refused.append("a storage tier (raiden_storage_path / RAIDEN_STORAGE_PATH)")
         if self.block_major_contract is not None:
             refused.append("the block-major pool (VLLM_TPU_BLOCK_MAJOR_KV)")
-        if not is_qwen4_exp(vllm_config):
+        if hooks is None:
             refused.append(
                 f"model {vllm_config.model_config.architecture!r} (Qwen4Exp only)"
             )
@@ -3510,7 +3506,7 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
         plan = build_tier_plan(
             worker_configs,
             [group.group_id for group in config.groups],
-            tier_group_kind,
+            hooks.tier_group_kind,
             budget,
             envs.VLLM_TPU_OFFLOAD_TIER_CLASS_RATIO,
             key_row_bytes=key_row_bytes,
@@ -3541,40 +3537,22 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
 
     @staticmethod
     def _compressed_key_live_bytes(vllm_config: VllmConfig) -> int:
-        from vllm_torchtpu.models.qwen4_exp.pd_manifest import (
-            compressed_live_bytes,
-        )
-        from vllm_torchtpu.models.qwen4_exp.pool_layout import (
-            pooled_cache_specs,
-        )
+        from vllm_torchtpu.offload.model_hooks import get_offload_hooks
 
-        layout, _ = pooled_cache_specs(vllm_config)
-        live = compressed_live_bytes(layout)
-        if live is None:
-            raise ValueError(
-                "TPURaidenOffloadingConnector: VLLM_TPU_OFFLOAD_TIER_KEY_ROWS needs "
-                "unpacked, unmerged compressed keys (one layer's keys at the start "
-                "of each page)"
-            )
-        return live
+        hooks = get_offload_hooks(vllm_config)
+        assert hooks is not None
+        return hooks.compressed_key_live_bytes(vllm_config)
 
     @staticmethod
     def _merged_key_row_bytes(vllm_config: VllmConfig) -> int | None:
         """Bytes of one block's merged compressed keys (one key-region column), or
         None when this engine does not merge them."""
-        from vllm_torchtpu.models.qwen4_exp.pool_layout import (
-            pooled_cache_specs,
-        )
+        from vllm_torchtpu.offload.model_hooks import get_offload_hooks
 
-        layout, _ = pooled_cache_specs(vllm_config)
-        if not getattr(layout, "merged_compressed", False):
+        hooks = get_offload_hooks(vllm_config)
+        if hooks is None:
             return None
-        if layout.merged_key_span != 1 or layout.split_compressed:
-            raise ValueError(
-                "TPURaidenOffloadingConnector: the host tier carries merged compressed "
-                "keys of one column per block ID only (no PCP span or split)"
-            )
-        return layout.page_bytes // layout.compressed_columns_per_page
+        return hooks.merged_key_row_bytes(vllm_config)
 
     def tier_controller_port(self, tier_class: TierClass) -> int:
         """Controller port of a class's store: one block of ports per local DP rank."""
