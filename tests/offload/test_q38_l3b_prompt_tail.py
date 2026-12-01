@@ -259,6 +259,7 @@ class Harness:
         from vllm.v1.request import RequestStatus
 
         req = self.request(rid, tokens)
+        self.kvm.new_step_starts()   # each turn is its own scheduler step (Scheduler.schedule calls this first)
         self.sched.on_new_request(req)
         blocks, local = self.kvm.get_computed_blocks(req)[:2]
         ext, _ = self.sched.get_num_new_matched_tokens(req, local)
@@ -270,6 +271,9 @@ class Harness:
         return req, local, ext, ends
 
     def lookup(self, req):
+        # A later turn is scheduled in a later step: without this, MambaManager.get_num_blocks_to_allocate returns
+        # num_gpu_blocks + 1 for a hit whose last state block the previous turn cached "this step" (allocate_slots -> None).
+        self.kvm.new_step_starts()
         self.sched.on_new_request(req)
         blocks, local = self.kvm.get_computed_blocks(req)[:2]
         ext, load = self.sched.get_num_new_matched_tokens(req, local)
@@ -426,6 +430,7 @@ def test_l3b_draft_rows(monkeypatch):
     h.sched.__dict__["_q38_draft_tier_tel"] = dict(lookups=0, deferred=0, windows=0, window_tokens=0, loads=0,
                                                    load_tokens=0)
     tail = h.tail
+    tail.sync(h.sched)   # fix E installs its draft groups after __init__; draft_valid's caller (_save) syncs first
     req = h.request("x", P1)
     req._q38_producer_draft_hit, req.num_cached_tokens = 0, 0
     assert tail.draft_valid(req, 6400, 7296)
@@ -488,6 +493,9 @@ def test_l3b_age_order(monkeypatch):
         def supersede_by(self, parent, rec):
             mapped[parent] = rec
             return 1
+
+        def on_finished(self, block_hashes):   # SupersedeTracker.on_finished -> (boundaries recorded, keys demoted)
+            return 0, 0
 
     h2 = Harness(monkeypatch)
     h2.sched.__dict__["_supersede"] = Sup()
