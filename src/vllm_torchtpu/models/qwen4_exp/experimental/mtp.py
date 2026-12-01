@@ -58,9 +58,9 @@ from vllm.model_executor.models.utils import AutoWeightsLoader
 
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
 
-from . import plan
+from . import envs, plan
 from .config import mtp_layer_prefixes
-from .hyperconnection import GatedResidual
+from .hyperconnection import GatedResidual, legacy_prefill_policy
 from .model import (
     Qwen4ExpDecoderLayer,
     Qwen4ExpForCausalLM,
@@ -155,18 +155,26 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
             )
             for i, prefix in enumerate(prefixes)
         )
-        # The tiled HC kernels are chosen by `tokens >= tile and tokens % tile
-        # == 0` while tracing. The backbone is re-traced per token-bucket
-        # group, but the draft is traced once and its graph serves every
-        # bucket, so a draft traced at fewer than `tile` tokens cannot serve a
-        # larger bucket (ShapeSpecializationError) and vice versa. The draft's
-        # HCs (its layers' too, see `Qwen4ExpDecoderLayer`) therefore keep the
-        # untiled path at every token count.
-        self.hyper_connection_mixer = GatedResidual(hc_config(t), use_combine=False)
-        # Its attention must not choose its structure by the token count
-        # either.
+        tiles = cfg.additional_config.get("qwen4_exp", {})
+        hc_full_tile = tiles.get("hc_prefill_full_tile", 0)
+        self.hyper_connection_mixer = GatedResidual(
+            hc_config(t),
+            use_combine=False,
+            prefill_up_tile=int(tiles.get("hc_prefill_up_tile", 0)),
+            prefill_norm_tile=int(tiles.get("hc_prefill_norm_tile", 0)),
+            prefill_full_tile=hc_full_tile if isinstance(hc_full_tile, int) else 0,
+        )
+        # The draft is traced once for every token bucket (see
+        # draft_additional_config): its attention must not choose its
+        # structure by the token count either, and its HCs keep the unfused
+        # decode/prefill mix (auto prefill and decode fusion pick by token count).
         for layer in self.layers:
             cast(Any, layer.self_attn).single_graph = True
+        for module in self.modules():
+            if isinstance(module, GatedResidual):
+                module.disable_decode_fused()
+                if not legacy_prefill_policy():
+                    module.disable_prefill_fused()
 
     def fuse_inputs(self, input_ids, hidden_states, inputs_embeds=None):
         """[T, hc*H] decoder input from the token and the previous hidden."""
@@ -318,6 +326,11 @@ class Qwen4ExpMTP(nn.Module):
             return False
         target = layers[-1].self_attn
         width = target.max_selected_tokens
+        # VLLM_TPU_MTP_DRAFT_DECODE_ROWS: one row past the budget. The draft
+        # slices the carried rows by its token count, and a bound at the largest
+        # bucket can pin that bucket's trace (compilation/shape_variants.py).
+        if envs.VLLM_TPU_MTP_DRAFT_DECODE_ROWS:
+            max_tokens += 1
         sink = torch.full(
             (max_tokens, width), -1, dtype=torch.int32, device=target.rope_cache.device
         )
@@ -434,4 +447,7 @@ class Qwen4ExpMTP(nn.Module):
         }
         if missing:
             raise ValueError(f"Incomplete Qwen4Exp MTP checkpoint: {sorted(missing)}")
+        for module in self.modules():
+            if isinstance(module, GatedResidual) and module.use_mix:
+                module.transpose_up_weight()
         return set(parameters)
