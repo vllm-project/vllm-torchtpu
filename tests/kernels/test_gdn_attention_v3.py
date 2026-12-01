@@ -2517,3 +2517,94 @@ class GDNAttentionTest(parameterized.TestCase):
             np.testing.assert_allclose(
                 rec_out[slot], rec_ref[slot], rtol=2e-2, atol=2e-2
             )
+
+    def test_streaming_ckpt_unaligned_seqs_mixed_window_parity(self):
+        """Verifies streaming checkpoint writes when num_seqs % tile_size != 0."""
+        n_kq, n_v, d_k, d_v, kernel_size = 8, 24, 128, 128, 4
+        dim = 2 * n_kq * d_k + n_v * d_v
+        num_seqs, window = 5, 4
+        query_lens = [1, 4, 2, 3, 2]
+        batch_size = sum(query_lens)
+        num_blocks = num_seqs * window + 4
+        rng = jax.random.key(99)
+        k1, k2, k3, k4, k5, k6, k7, k8, k9 = jax.random.split(rng, 9)
+        init_conv = jax.random.normal(
+            k8, (num_blocks, kernel_size - 1, dim), dtype=jnp.float32
+        )
+        init_rec = jax.random.normal(k9, (num_blocks, n_v, d_k, d_v), dtype=jnp.float32)
+        qsl = jnp.array([0, 1, 5, 7, 10, 12], dtype=jnp.int32)
+        si = jnp.arange(num_seqs, dtype=jnp.int32) * window
+        ci = si[:, None] + jnp.arange(window, dtype=jnp.int32)[None, :]
+        qkv = jax.random.normal(k1, (batch_size, dim), dtype=jnp.bfloat16)
+        b = jax.random.normal(k2, (batch_size, n_v), dtype=jnp.bfloat16)
+        a = jax.random.normal(k3, (batch_size, n_v), dtype=jnp.bfloat16)
+        conv_weight = jax.random.normal(k4, (dim, 1, kernel_size), dtype=jnp.bfloat16)
+        conv_bias = jax.random.normal(k5, (dim,), dtype=jnp.bfloat16)
+        a_log = jax.random.normal(k6, (n_v,), dtype=jnp.float32)
+        dt_bias = jax.random.normal(k7, (n_v,), dtype=jnp.float32)
+        seq_lens = jnp.array([8 + q for q in query_lens], dtype=jnp.int32)
+        read_offsets = jnp.zeros((num_seqs,), dtype=jnp.int32)
+
+        (conv_ref, rec_ref), out_ref = gdn_attention_spec_ref(
+            qkv=qkv,
+            b=b,
+            a=a,
+            states=(init_conv, init_rec),
+            conv_weight=conv_weight,
+            conv_bias=conv_bias,
+            a_log=a_log,
+            dt_bias=dt_bias,
+            query_start_loc=qsl,
+            state_indices=si,
+            read_offsets=read_offsets,
+            num_spec_seqs=num_seqs,
+            seq_lens=seq_lens,
+            n_kq=n_kq,
+            n_v=n_v,
+            d_k=d_k,
+            d_v=d_v,
+            kernel_size=kernel_size,
+        )
+        for dyn in (False, True):
+            with self.subTest(dynamic_tiling=dyn):
+                with mock.patch.object(envs, "TPU_ENABLE_GDN_DYNAMIC_TILING", dyn):
+                    fn = jax.jit(
+                        wrapper.fused_conv1d_gdn.__wrapped__,
+                        static_argnames=[
+                            "n_kq",
+                            "n_v",
+                            "d_k",
+                            "d_v",
+                            "kernel_size",
+                            "num_spec_tokens",
+                            "decode_tile_size",
+                        ],
+                    )
+                    (conv_out, rec_out), out = fn(
+                        qkv=qkv,
+                        b=b,
+                        a=a,
+                        states=(init_conv.copy(), init_rec.copy()),
+                        conv_weight=conv_weight,
+                        conv_bias=conv_bias,
+                        a_log=a_log,
+                        dt_bias=dt_bias,
+                        query_start_loc=qsl,
+                        state_indices=si,
+                        distribution=jnp.array(
+                            [num_seqs, num_seqs, num_seqs], dtype=jnp.int32
+                        ),
+                        seq_lens=seq_lens,
+                        read_offsets=read_offsets,
+                        ckpt_indices=ci,
+                        n_kq=n_kq,
+                        n_v=n_v,
+                        d_k=d_k,
+                        d_v=d_v,
+                        kernel_size=kernel_size,
+                        num_spec_tokens=window - 1,
+                        decode_tile_size=4,
+                    )
+                np.testing.assert_allclose(out, out_ref, rtol=1e-2, atol=1e-2)
+                np.testing.assert_allclose(conv_out, conv_ref, rtol=1e-2, atol=1e-2)
+                np.testing.assert_allclose(rec_out, rec_ref, rtol=1e-2, atol=1e-2)

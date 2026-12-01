@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from collections.abc import Callable
+
 import jax
 import jax.numpy as jnp
 
@@ -342,11 +344,13 @@ def recurrent_gdn(
     a_log: jax.Array,
     dt_bias: jax.Array,
     cfg: config.GDNConfig,
-) -> tuple[jax.Array, jax.Array]:
+    on_step_state: Callable[[int, jax.Array], None] | None = None,
+) -> tuple[jax.Array, jax.Array | None]:
     """Perform recurrent GDN over input [seq, num_heads, chunk, 1, head_dim].
 
     The returned state has one checkpoint per window position: [seq,
-    window_size, num_v_heads, kq_head_dim, v_head_dim]. Positions >=
+    window_size, num_v_heads, kq_head_dim, v_head_dim], or ``None`` when
+    ``on_step_state`` streams each checkpoint out directly. Positions >=
     real_sizes repeat the last valid state; they are never written back to
     HBM.
     """
@@ -455,6 +459,13 @@ def recurrent_gdn(
         # real token. Checkpoints of the positions dropped here are dead code
         # that the compiler eliminates.
         if c_idx >= cfg.chunk_size - cfg.window_size:
-            state_list.append(state)
+            ckpt_idx = c_idx - (cfg.chunk_size - cfg.window_size)
+            if on_step_state is not None:
+                on_step_state(ckpt_idx, state)
+            else:
+                state_list.append(state)
 
-    return jnp.stack(out_list, axis=1), jnp.stack(state_list, axis=1)
+    new_recurrent_state = (
+        None if on_step_state is not None else jnp.stack(state_list, axis=1)
+    )
+    return jnp.stack(out_list, axis=1), new_recurrent_state

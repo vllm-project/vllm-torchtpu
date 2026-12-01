@@ -111,6 +111,8 @@ def get_declared_vmem_bytes(spec: VmemTileSpec) -> int:
     # 2. Double-buffered state cache buffers (convolution and recurrent states).
     # Input state windows hold 1 state per sequence; output state windows hold
     # `window_size` checkpoints per sequence (`1 + window_size` slots/buffer).
+    # Non-KDA windowed decode streams recurrent checkpoints per step through
+    # `window_size` single-buffered staging slots (`2 + window_size` total).
     state_slots_per_seq = 1 + spec.window_size
     conv_state_buffer_bytes = (
         2
@@ -120,10 +122,13 @@ def get_declared_vmem_bytes(spec: VmemTileSpec) -> int:
         * spec.conv_state_dim_size
         * spec.carry_scratch_bytes
     )
+    use_streaming_ckpt = spec.is_decode and spec.window_size > 1 and not is_kda
+    rec_slots_total = (
+        2 + spec.window_size if use_streaming_ckpt else 2 * state_slots_per_seq
+    )
     recurrent_state_buffer_bytes = (
-        2
-        * spec.tile_b
-        * state_slots_per_seq
+        spec.tile_b
+        * rec_slots_total
         * spec.n_v
         * spec.d_v
         * spec.d_k

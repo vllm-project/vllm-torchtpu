@@ -181,6 +181,11 @@ class GDNConfig:
         return self.chunk_size == 1 or self.window_size > 1
 
     @property
+    def use_streaming_ckpt(self) -> bool:
+        """Whether windowed GDN streams recurrent checkpoints per step."""
+        return self.mode == GDNMode.BATCHED and self.window_size > 1 and not self.is_kda
+
+    @property
     def v_dim_size(self) -> int:
         return self.num_v_heads * self.v_head_dim
 
@@ -286,14 +291,28 @@ class GDNConfig:
             self.v_head_dim,
         )
 
-        carry_conv_scratch = carry_recurrent_scratch = None
+        carry_conv_scratch = carry_recurrent_scratch = rec_stage = None
         # NOTE: In batched mode 1 seq = 1 tile, so inter-tile carry is not
         # needed.
         if self.mode == GDNMode.PER_SEQ:
             carry_conv_scratch = pltpu.VMEM(conv_shape, jnp.float32)
             carry_recurrent_scratch = pltpu.VMEM(recurrent_shape, jnp.float32)
+        elif self.use_streaming_ckpt:
+            packing = 4 // jnp.dtype(self.dtypes.recurrent_state).itemsize
+            rec_stage = pltpu.VMEM(
+                (
+                    self.window_size,
+                    self.seq_tile_size,
+                    1,
+                    self.num_v_heads,
+                    self.kq_head_dim // packing,
+                    self.v_head_dim,
+                ),
+                jnp.uint32,
+            )
 
         return dict(
             carry_conv_scratch_ref=carry_conv_scratch,
             carry_recurrent_scratch_ref=carry_recurrent_scratch,
+            rec_stage_ref=rec_stage,
         )

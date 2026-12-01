@@ -13,6 +13,8 @@
 # limitations under the License.
 
 import functools
+from collections.abc import Callable
+from typing import Any
 
 import jax
 import jax.numpy as jnp
@@ -58,9 +60,7 @@ def _run_2d_conv1d_and_load_large(
     qkv_2d = qkv_slot_ref[...].astype(jnp.float32)
     conv_weight_2d = conv_weight[:, 0, :]
     if prev_k > 0:
-        prev_conv_2d = jnp.concatenate(
-            [prev_conv[0, k] for k in range(prev_k)], axis=0
-        )
+        prev_conv_2d = jnp.concatenate([prev_conv[0, k] for k in range(prev_k)], axis=0)
         buf = jnp.concatenate([prev_conv_2d, qkv_2d], axis=0)
     else:
         buf = qkv_2d
@@ -92,12 +92,8 @@ def _run_2d_conv1d_and_load_large(
         def _update_tail_conv():
             total_rows = prev_k + c_sz
             pad_rows = (8 - (total_rows % 8)) % 8
-            buf_p = (
-                jnp.pad(buf, ((0, pad_rows), (0, 0))) if pad_rows > 0 else buf
-            )
-            iota = jax.lax.broadcasted_iota(
-                jnp.int32, (total_rows + pad_rows, dim), 0
-            )
+            buf_p = jnp.pad(buf, ((0, pad_rows), (0, 0))) if pad_rows > 0 else buf
+            iota = jax.lax.broadcasted_iota(jnp.int32, (total_rows + pad_rows, dim), 0)
             rows = [
                 jnp.sum(
                     jnp.where(iota == real_size + j, buf_p, 0.0),
@@ -158,7 +154,7 @@ def inner_kernel(
     # Outputs.
     out_slot_ref: jax.Ref,  # [seq, chunk, num_v_heads, v_head]
     conv_state_out_slot_ref: jax.Ref,  # [seq, window, prev_kernel_size, 1, dim]
-    recurrent_out_slot_ref: jax.Ref,  # [seq, window, num_v_heads, kq, v]
+    recurrent_out_slot_ref: jax.Ref | None,  # [seq, window, num_v_heads, kq, v]
     # Scratches.
     metadata_ref: memory_ref.MetadataRef,
     weights_ref: memory_ref.WeightRefs,
@@ -167,6 +163,9 @@ def inner_kernel(
     *,
     cfg: config.GDNConfig,
     p_id: jax.Array | None = None,
+    on_step_state_fn: (
+        Callable[[jax.Array, memory_ref.MetadataRef, int, jax.Array], None] | None
+    ) = None,
 ):
     """Orchestrates computation of Conv1D and GDN for a single tile.
 
@@ -301,6 +300,12 @@ def inner_kernel(
                 )
             )
 
+            step_cb = (
+                functools.partial(on_step_state_fn, p_id, metadata_ref)
+                if on_step_state_fn is not None and not cfg.is_kda
+                else None
+            )
+            rec_kwargs = {"on_step_state": step_cb} if step_cb is not None else {}
             out, new_recurrent_state = recurrent_fn(
                 q_compact=q_compact,
                 k_compact=k_compact,
@@ -312,6 +317,7 @@ def inner_kernel(
                 dt_bias=dt_bias,
                 cfg=cfg,
                 real_sizes=real_sizes,
+                **rec_kwargs,
             )
 
         else:
@@ -344,11 +350,14 @@ def inner_kernel(
     # Store output and recurrent to vmem.
     out_slot_ref[...] = out.astype(out_slot_ref.dtype)
     # Round to the state dtype, then pack into the uint32 window.
-    recurrent_out_slot_ref[...] = pltpu.bitcast(
-        new_recurrent_state.astype(cfg.dtypes.recurrent_state), jnp.uint32
-    )
+    if recurrent_out_slot_ref is not None:
+        assert new_recurrent_state is not None
+        recurrent_out_slot_ref[...] = pltpu.bitcast(
+            new_recurrent_state.astype(cfg.dtypes.recurrent_state), jnp.uint32
+        )
 
     if carry_recurrent_scratch_ref is not None:
+        assert new_recurrent_state is not None
         carry_recurrent_scratch_ref[...] = new_recurrent_state[:, -1]
 
 
@@ -367,6 +376,9 @@ def outer_kernel(
     # Scratches.
     carry_conv_scratch_ref: jax.Array | None,
     carry_recurrent_scratch_ref: jax.Array | None,
+    rec_stage_ref: jax.Array | None = None,
+    pending_cnt_ref: jax.Array | None = None,
+    sem_stream: Any | None = None,
     *,
     cfg: config.GDNConfig,
 ):
@@ -404,7 +416,6 @@ def outer_kernel(
         cfg=cfg,
     )
     num_tiles = metadata_ref.num_tiles[...]
-    body = functools.partial(inner_kernel, cfg=cfg)
     scratches = (
         metadata_ref,
         weights_ref,
@@ -412,8 +423,92 @@ def outer_kernel(
         carry_recurrent_scratch_ref,
     )
     state_allocs = (conv_in_alloc, recurrent_in_alloc)
-    out_allocs = (out_alloc, conv_out_alloc, recurrent_out_alloc)
-    state_out_args = (conv_state_out_ref, recurrent_state_out_ref)
+
+    if cfg.use_streaming_ckpt:
+        assert rec_stage_ref is not None
+        assert pending_cnt_ref is not None
+        assert sem_stream is not None
+        for c in range(cfg.window_size):
+            pending_cnt_ref[c] = jnp.int32(0)
+
+        granule_width = memory_ref.get_granule_width(recurrent_state_out_ref, cfg)
+        hbm_pool_view = memory_ref.granule_view(
+            recurrent_state_out_ref, recurrent_state_out_ref.shape[:1], granule_width
+        )
+        stage_view = memory_ref.granule_view(
+            rec_stage_ref, rec_stage_ref.shape[:3], granule_width
+        )
+        num_granules = stage_view.shape[3]
+
+        def stream_step_state(
+            p_id: jax.Array,
+            m_ref: memory_ref.MetadataRef,
+            ckpt_idx: int,
+            state: jax.Array,
+        ) -> None:
+            # Wait only if a previous tile already issued DMAs on this step slot.
+            @pl.when(p_id > 0)
+            def _wait_prev_tile():
+                cnt = pending_cnt_ref[ckpt_idx]
+
+                @pl.when(cnt > 0)
+                def _w():
+                    wait_ref = stage_view.at[ckpt_idx, pl.ds(0, cnt), 0]
+                    pltpu.make_async_copy(
+                        wait_ref, wait_ref, sem_stream.at[ckpt_idx]
+                    ).wait()
+
+            rec_stage_ref.at[ckpt_idx, :, 0][...] = pltpu.bitcast(
+                state.astype(cfg.dtypes.recurrent_state), jnp.uint32
+            )
+            issued = jnp.int32(0)
+            for idx in range(cfg.seq_tile_size):
+                is_last_tile = m_ref.p_id_is_last_tile[p_id, idx]
+                s_idx = m_ref.p_id_to_s_idx[p_id, idx]
+                r_size = m_ref.p_id_to_r_size[p_id, idx]
+                should_write = jnp.logical_and(
+                    is_last_tile, ckpt_idx < jnp.minimum(r_size, cfg.window_size)
+                )
+                dma_size = jnp.where(should_write, 1, 0)
+                state_idx = memory_ref.ckpt_state_idx(m_ref, s_idx, ckpt_idx)
+                pltpu.make_async_copy(
+                    stage_view.at[ckpt_idx, pl.ds(idx, dma_size), 0],
+                    hbm_pool_view.at[
+                        pl.ds(state_idx, dma_size),
+                        pl.ds(cfg.recurrent_hbm_offset, num_granules),
+                    ],
+                    sem_stream.at[ckpt_idx],
+                ).start()
+                issued += dma_size
+            pending_cnt_ref[ckpt_idx] = issued
+
+        def _streaming_body(
+            qkv_s, b_s, a_s, ci_s, ri_s, out_s, co_s, m_r, w_r, cc_s, cr_s
+        ):
+            inner_kernel(
+                qkv_s,
+                b_s,
+                a_s,
+                ci_s,
+                ri_s,
+                out_s,
+                co_s,
+                None,
+                m_r,
+                w_r,
+                cc_s,
+                cr_s,
+                cfg=cfg,
+                on_step_state_fn=stream_step_state,
+            )
+
+        body = _streaming_body
+        out_allocs = (out_alloc, conv_out_alloc)
+        state_out_args = (conv_state_out_ref,)
+    else:
+        body = functools.partial(inner_kernel, cfg=cfg)
+        out_allocs = (out_alloc, conv_out_alloc, recurrent_out_alloc)
+        state_out_args = (conv_state_out_ref, recurrent_state_out_ref)
 
     pipeline_func = pltpu.emit_pipeline(
         body=body,
@@ -450,6 +545,15 @@ def outer_kernel(
         )
 
     _run()
+
+    if cfg.use_streaming_ckpt:
+        for c in range(cfg.window_size):
+            cnt = pending_cnt_ref[c]
+
+            @pl.when(cnt > 0)
+            def _drain(slot=c, n=cnt):
+                wait_ref = stage_view.at[slot, pl.ds(0, n), 0]
+                pltpu.make_async_copy(wait_ref, wait_ref, sem_stream.at[slot]).wait()
 
 
 FUSED_CONV1D_GDN_STATIC_ARGNAMES: tuple[str, ...] = (
@@ -718,7 +822,7 @@ def fused_conv1d_gdn(
         )
     packing = 4 // act_in_dtype.itemsize
     padded_batch_size = pl.cdiv(batch_size, packing) * packing
-    decode_tile_size = min(decode_tile_size, batch_size)
+    decode_tile_size = min(decode_tile_size, batch_size, num_seqs)
     aligned_num_v_heads = pl.cdiv(n_v, num_lanes) * num_lanes
     window_size = num_spec_tokens + 1
     decode_vmem_limit_bytes = config.GDNConfig.get_vmem_limit_bytes(window_size)
@@ -766,21 +870,37 @@ def fused_conv1d_gdn(
         window = num_spec_tokens + 1
         num_buffers = config.GDNConfig.__dataclass_fields__["num_buffers"].default
         state_positions = 1 + window
-        recurrent_bytes_per_seq = (
-            state_positions * n_v * d_k * d_v * jnp.dtype(recurrent_dtype).itemsize
-        )
-        bytes_per_seq = (
-            # Recurrent checkpoints — the dominant term.
-            recurrent_bytes_per_seq
-            # Conv checkpoints (fp32).
-            + state_positions * (kernel_size - 1) * dim * 4
-            # qkv (fp32), b/a (fp32), out (act_out).
-            + window * (dim * 4 + 2 * aligned_num_v_heads * 4 + n_v * d_v * 2)
-        )
-        spec_tile_budget = (decode_vmem_limit_bytes // 2) // num_buffers
-        decode_tile_size = max(
-            1, min(decode_tile_size, spec_tile_budget // bytes_per_seq)
-        )
+        rec_itemsize = jnp.dtype(recurrent_dtype).itemsize
+        if window > 1 and not is_kda:
+            # Streaming keeps double-buffered inputs plus single-buffered
+            # per-step checkpoint staging (`2 + window` slots total) instead of
+            # double-buffering every checkpoint window.
+            recurrent_bytes_total = (2 + window) * n_v * d_k * d_v * rec_itemsize
+            other_bytes_per_buffer = state_positions * (
+                kernel_size - 1
+            ) * dim * 4 + window * (
+                dim * 4 + 2 * aligned_num_v_heads * 4 + n_v * d_v * 2
+            )
+            bytes_per_seq = recurrent_bytes_total + num_buffers * other_bytes_per_buffer
+            # Reserve ~28% of scoped VMEM for working state, weights, and spills.
+            stream_budget = int(0.72 * decode_vmem_limit_bytes)
+            fit = max(1, stream_budget // bytes_per_seq)
+            pow2_fit = 1 << (fit.bit_length() - 1)
+            decode_tile_size = max(1, min(decode_tile_size, pow2_fit))
+        else:
+            recurrent_bytes_per_seq = state_positions * n_v * d_k * d_v * rec_itemsize
+            bytes_per_seq = (
+                # Recurrent checkpoints — the dominant term.
+                recurrent_bytes_per_seq
+                # Conv checkpoints (fp32).
+                + state_positions * (kernel_size - 1) * dim * 4
+                # qkv (fp32), b/a (fp32), out (act_out).
+                + window * (dim * 4 + 2 * aligned_num_v_heads * 4 + n_v * d_v * 2)
+            )
+            spec_tile_budget = (decode_vmem_limit_bytes // 2) // num_buffers
+            decode_tile_size = max(
+                1, min(decode_tile_size, spec_tile_budget // bytes_per_seq)
+            )
         if num_spec_tokens > 0 and is_kda:
             # Static fallback keeps one sequence per KDA verify tile when
             # TPU_ENABLE_GDN_DYNAMIC_TILING is off.
@@ -918,6 +1038,12 @@ def fused_conv1d_gdn(
         metadata_spec = jax.tree.map(lambda _: smem_spec, metadata_obj)
         state_spec = jax.tree.map(lambda _: hbm_spec, in_states)
         scratch_shapes = cfg.get_scratch_shape_dict()
+        if cfg.use_streaming_ckpt:
+            scratch_shapes["pending_cnt_ref"] = pltpu.SMEM((window_size,), jnp.int32)
+            scratch_shapes["sem_stream"] = pltpu.SemaphoreType.DMA((window_size,))
+        else:
+            scratch_shapes["pending_cnt_ref"] = None
+            scratch_shapes["sem_stream"] = None
 
         # Step 7: Handle case where write needs to be done in existing out.
         input_output_aliases = {}
@@ -1008,10 +1134,7 @@ def fused_conv1d_gdn(
         )
         seq_ids = jnp.arange(num_seqs + 1)
         starts_ok = jnp.all(
-            (
-                jnp.where(seq_ids < distribution[-1], query_start_loc, 0)
-                % row_align_2d
-            )
+            (jnp.where(seq_ids < distribution[-1], query_start_loc, 0) % row_align_2d)
             == 0
         )
         if prefill_ckpt_offsets is not None:
@@ -1049,9 +1172,7 @@ def fused_conv1d_gdn(
             q3, b3, a3 = _prepare_3d_act(q_, b_, a_)
             oa, os = None, st_in
             if not prefill_only:
-                oa, os = call_kernel(
-                    os, None, config.GDNMode.BATCHED, q3, b3, a3
-                )
+                oa, os = call_kernel(os, None, config.GDNMode.BATCHED, q3, b3, a3)
             oa, os = call_kernel(
                 os,
                 oa,

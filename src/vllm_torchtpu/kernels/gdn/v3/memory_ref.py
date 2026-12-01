@@ -323,6 +323,31 @@ class OutBufferedRef(BaseBufferedRef):
         ).wait()
 
 
+def get_granule_width(ref: jax.Ref, cfg: config.GDNConfig) -> int:
+    """Number of 32-bit words per DMA granule (see `granule_view`)."""
+    num_lanes = pltpu.get_tpu_info().num_lanes
+    if cfg.is_shared:
+        return num_lanes
+    if ref.shape[-1] > num_lanes:
+        return ref.shape[-1]
+    return num_lanes
+
+
+def ckpt_state_idx(metadata_ref: "MetadataRef", s_idx, ckpt):
+    """Source/destination block holding checkpoint `ckpt` of sequence `s_idx`."""
+    ckpt_indices = metadata_ref.s_idx_to_ckpt_indices
+    if ckpt_indices is None:
+        return metadata_ref.s_idx_to_state_indices[s_idx]
+    return ckpt_indices[s_idx, ckpt]
+
+
+@dataclasses.dataclass(frozen=True)
+class _NullOutAlloc:
+    """Placeholder when recurrent checkpoints stream directly without window_ref."""
+
+    window_ref: Any = None
+
+
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class _GranuleStateRef(BaseBufferedRef):
@@ -341,27 +366,8 @@ class _GranuleStateRef(BaseBufferedRef):
     offset: int = dataclasses.field(default=0, metadata=dict(static=True))
 
     def _granule_width(self, ref: jax.Ref) -> int:
-        """Number of 32-bit words per DMA granule (see `granule_view`).
-
-        fp32 VMEM is tiled (8, 128), and Mosaic only reshapes a VMEM ref if
-        its last (lane) axis stays intact. That gives three cases:
-
-          * Unified pool: 128 words (one lane row). Region offsets are in lane
-            rows, and `ref` is the KV pool, not the state. The wrapper requires
-            d_v == 128 for the unified pool.
-          * Dense, last axis of exactly 128 words: one row per granule.
-          * Dense, last axis > 128 words: the whole row, since one row already
-            spans several tiles. This covers an fp32 recurrent state with
-            d_v > 128 (e.g. OLMo 3.5's 512) and the fp32 conv state of every
-            dense model, whose last axis is the conv width (q + k + v channels).
-            The wrapper rejects a bf16 recurrent state with d_v > 128.
-        """
-        num_lanes = pltpu.get_tpu_info().num_lanes
-        if self.cfg.is_shared:
-            return num_lanes
-        if ref.shape[-1] > num_lanes:
-            return ref.shape[-1]
-        return num_lanes
+        """Number of 32-bit words per DMA granule (see `granule_view`)."""
+        return get_granule_width(ref, self.cfg)
 
     def _ckpt_state_idx(self, s_idx, ckpt):
         """Source block holding checkpoint `ckpt` of sequence `s_idx`.
@@ -371,10 +377,7 @@ class _GranuleStateRef(BaseBufferedRef):
         base. Without it there is only checkpoint 0, in the slot's own
         state block.
         """
-        ckpt_indices = self.metadata_ref.s_idx_to_ckpt_indices
-        if ckpt_indices is None:
-            return self.metadata_ref.s_idx_to_state_indices[s_idx]
-        return ckpt_indices[s_idx, ckpt]
+        return ckpt_state_idx(self.metadata_ref, s_idx, ckpt)
 
 
 @jax.tree_util.register_dataclass
@@ -671,13 +674,16 @@ def create_allocs(
         dtype_or_type=cfg.dtypes.conv_state,
         offset=cfg.conv_hbm_offset,
     )
-    recurrent_out_alloc = state_out_partial(
-        spec=block_spec_partial(
-            block_shape=(cfg.seq_tile_size, cfg.window_size, *recurrent_shape)
-        ),
-        dtype_or_type=jnp.uint32,
-        offset=cfg.recurrent_hbm_offset,
-    )
+    if cfg.use_streaming_ckpt:
+        recurrent_out_alloc: Any = _NullOutAlloc()
+    else:
+        recurrent_out_alloc = state_out_partial(
+            spec=block_spec_partial(
+                block_shape=(cfg.seq_tile_size, cfg.window_size, *recurrent_shape)
+            ),
+            dtype_or_type=jnp.uint32,
+            offset=cfg.recurrent_hbm_offset,
+        )
 
     return (
         qkv_alloc,

@@ -65,14 +65,29 @@ def compute_batched_seq_metadata(
     has_initial_state = (seq_lens - query_lens) > 0
     all_valid_seqs = jnp.where(is_valid_seqs, all_seqs, 0)
 
+    # Pad per-tile SMEM tables up to a multiple of cfg.tile_size so partial
+    # final tiles never index past max_seqs in SmemWrapper.
+    pad_seqs = (-max_seqs) % cfg.tile_size
+    p_id_to_s_idx = all_valid_seqs
+    p_id_to_r_base = query_start_loc[all_valid_seqs]
+    p_id_to_r_size = jnp.where(is_valid_seqs, query_lens, 0)
+    p_id_is_first_tile = is_valid_seqs
+    p_id_is_last_tile = is_valid_seqs
+    if pad_seqs > 0:
+        p_id_to_s_idx = jnp.pad(p_id_to_s_idx, (0, pad_seqs))
+        p_id_to_r_base = jnp.pad(p_id_to_r_base, (0, pad_seqs))
+        p_id_to_r_size = jnp.pad(p_id_to_r_size, (0, pad_seqs))
+        p_id_is_first_tile = jnp.pad(p_id_is_first_tile, (0, pad_seqs))
+        p_id_is_last_tile = jnp.pad(p_id_is_last_tile, (0, pad_seqs))
+
     return memory_ref.MetadataRef.create(
         cfgs=cfg,
         num_tiles=pl.cdiv(end_seq, cfg.tile_size),
-        p_id_to_s_idx=all_valid_seqs,
-        p_id_to_r_base=query_start_loc[all_valid_seqs],
-        p_id_to_r_size=jnp.where(is_valid_seqs, query_lens, 0),
-        p_id_is_first_tile=is_valid_seqs,
-        p_id_is_last_tile=is_valid_seqs,
+        p_id_to_s_idx=p_id_to_s_idx,
+        p_id_to_r_base=p_id_to_r_base,
+        p_id_to_r_size=p_id_to_r_size,
+        p_id_is_first_tile=p_id_is_first_tile,
+        p_id_is_last_tile=p_id_is_last_tile,
         s_idx_has_initial_state=has_initial_state,
         s_idx_to_state_indices=state_indices,
         s_idx_to_read_offset=read_offsets,
