@@ -31,7 +31,12 @@ from torch_tpu._internal import compile as _register_tpu_backend  # noqa: F401
 from torch_tpu._internal.utils import hardware
 from vllm.platforms.interface import Platform, PlatformEnum
 
-from vllm_torchtpu import envs, patch_registry, rope_in_graph_flag
+from vllm_torchtpu import (
+    additional_config_flags,
+    envs,
+    patch_registry,
+    rope_in_graph_flag,
+)
 from vllm_torchtpu.core.eagle_block_drop import apply_eagle_block_drop_override
 from vllm_torchtpu.distributed.kv_transfer.connector_names import (
     RAIDEN_PD_CONNECTOR_NAMES,
@@ -42,7 +47,14 @@ from vllm_torchtpu.distributed.kv_transfer.raiden_pd_validation import (
 )
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.moe_reference_parity import get_moe_reference_parity
-from vllm_torchtpu.platforms.pcp_validation import PcpStaticSupportValidator
+from vllm_torchtpu.platforms.pcp_validation import (
+    PcpStaticSupportValidator,
+    effective_step_token_budget,
+    interleaved_max_local_tokens,
+    is_interleaved_pcp_manager_enabled,
+    pcp_rank0_token_count,
+    pcp_streaming_local_token_multiple,
+)
 from vllm_torchtpu.platforms.pp_validation import validate_pipeline_parallel_config
 from vllm_torchtpu.platforms.tpu_block_size_utils import (
     unified_kv_layout_enabled,
@@ -218,11 +230,95 @@ _DYNAMIC_COMPILE_TARGETS: list[tuple[str, str]] = [
         "get_masked_input_and_mask",
     ),
     ("vllm.model_executor.layers.fused_moe.router.grouped_topk_router", "grouped_topk"),
-    ("vllm.v1.sample.ops.logprobs", "batched_count_greater_than"),
     ("vllm.utils.deep_gemm", "per_block_cast_to_fp8"),
 ]
 
 _dynamic_compile_unwrapped = False
+
+# Draft architectures TPUModelRunner does not implement: their feature name and
+# the speculative method under which they are rejected (None: any method).
+# XPress refiners and DFlash candidate heads exist only in vLLM's GPU
+# speculator, so TPU's DFlashProposer would serve them as plain DFlash.
+_UNSUPPORTED_DRAFT_ARCHITECTURES: dict[str, tuple[str, str | None]] = {
+    "Qwen3XPressModel": ("xpress speculative decoding", "dflash"),
+    "DFlashQwen3XPressModel": ("xpress speculative decoding", "dflash"),
+    "DFlash2DraftModel": ("DFlash candidate-head drafts", "dflash"),
+    "DFlash2BeamDraftModel": ("DFlash candidate-head drafts", "dflash"),
+    "DFlash2RicursiveDraftModel": ("DFlash candidate-head drafts", "dflash"),
+    "LiLiCorrDraftModel": ("DFlash candidate-head drafts", "dflash"),
+    "ParseAuxMTPModel": ("Parse 3.5 MTP", None),
+}
+_UNSUPPORTED_ARCHITECTURES = {
+    "Step5ForCausalLM": "Step5",
+    "Step5ForConditionalGeneration": "Step5",
+}
+
+
+def _tpu_async_scheduling_incompatibility(vllm_config: VllmConfig) -> str | None:
+    """Feature incompatible with TPUModelRunner's async scheduling, or None.
+
+    The single list of what TPU's async scheduling does not support:
+    speculative methods other than the EAGLE-style ones (ngram needs the
+    sampled tokens on the host, which async scheduling defers), and pipeline
+    parallelism. ``VllmConfig.__post_init__``
+    (``_patch_vllm_tpu_runner_validation``) turns unrequested async scheduling
+    (``async_scheduling is None``) off for them; under explicit
+    ``async_scheduling=True``, ``check_and_update_config`` raises with the
+    returned name. ``validate_pipeline_parallel_config`` runs first and rejects
+    pipeline parallelism under async scheduling with a PP-specific remedy.
+    """
+    spec = vllm_config.speculative_config
+    if spec is not None and not spec.use_eagle():
+        return f"{spec.method}-based speculative decoding"
+    if vllm_config.parallel_config.pipeline_parallel_size > 1:
+        return "pipeline parallelism"
+    return None
+
+
+def _validate_tpu_runner_features(vllm_config: VllmConfig) -> None:
+    """Reject features TPUModelRunner does not implement.
+
+    vLLM v0.33.0 rejected these for its V1 model runner
+    (``VllmConfig._get_v1_model_runner_unsupported_features``), which TPU relied
+    on; v0.34.0 removed V1 and that check with it. On TPU this runs from
+    ``VllmConfig._validate_model_runner`` (``_patch_vllm_tpu_runner_validation``),
+    where the V1 check ran. Prefill context parallelism, DSpark (with adaptive
+    verification) and mixed sliding/full DFlash drafts are implemented by
+    TPUModelRunner and stay allowed.
+    """
+    unsupported: list[str] = []
+    spec = vllm_config.speculative_config
+    if spec is not None:
+        if spec.enable_adaptive_verification and spec.method != "dspark":
+            unsupported.append("adaptive draft verification outside DSpark")
+        if spec.draft_lm_head_quantization is not None:
+            unsupported.append("draft lm_head quantization")
+        draft_config = spec.draft_model_config
+        for arch in (draft_config.architectures or []) if draft_config else []:
+            entry = _UNSUPPORTED_DRAFT_ARCHITECTURES.get(arch)
+            if entry is not None and entry[1] in (None, spec.method):
+                unsupported.append(entry[0])
+    model_config = vllm_config.model_config
+    if model_config is not None:
+        if model_config.is_diffusion:
+            unsupported.append("diffusion models")
+        if model_config.architecture in _UNSUPPORTED_ARCHITECTURES:
+            unsupported.append(_UNSUPPORTED_ARCHITECTURES[model_config.architecture])
+        # TPUModelRunner applies no custom logits processors: the copied
+        # runner/vllm_v1 loader (_load_custom_logitsprocs) loads none, neither
+        # these nor installed vllm.logits_processors plugins. Reject them
+        # rather than ignore them silently, until TPU moves onto Model Runner
+        # V2: https://github.com/vllm-project/vllm-torchtpu/issues/3723
+        if model_config.logits_processors:
+            unsupported.append("custom logits processors")
+    if vllm_config.parallel_config.enable_batch_sharded_sampling:
+        unsupported.append("batch-sharded sampling")
+    if unsupported:
+        raise ValueError(
+            f"TPU does not support: {', '.join(dict.fromkeys(unsupported))}"
+        )
+
+
 _tpu_kv_connectors_registered = False
 
 
@@ -622,12 +718,18 @@ class TpuPlatform(Platform):
         "TPU_USE_RAIDEN_KV_CACHE_MANAGER",
         "TPU_RAIDEN_GLM_ADMISSION",
         "TPU_KV_RESHARD_TRANSPORT",
+        "USE_TPU_PCP_MANAGER",
+        "TPU_PCP_KV_WORKSPACE_TOKENS",
+        "TPU_PCP_KV_CHUNK_TOKENS",
     ]
 
     @classmethod
     def pre_register_and_update(
         cls, parser: "FlexibleArgumentParser | None" = None
     ) -> None:
+        # vLLM calls this before EngineArgs builds the first VllmConfig, so the
+        # pre_register patches see that config's __post_init__.
+        patch_registry.apply("pre_register")
         if parser is not None:
             # Default EP weight filtering on for CLI entry points (`vllm serve`).
             # Both model loaders gate on MoE + EP (+ non-EPLB for Run:AI), so
@@ -984,10 +1086,15 @@ class TpuPlatform(Platform):
             )
         # Rejects non-bool MoE reference-parity values before any worker starts.
         get_moe_reference_parity(vllm_config)
-        # Likewise for a non-bool in-graph RoPE value.
+        # Likewise for a non-bool in-graph RoPE or dense SP value.
         rope_in_graph_flag.in_graph_enabled(vllm_config)
+        additional_config_flags.additional_config_bool(
+            vllm_config, additional_config_flags.DENSE_SEQUENCE_PARALLEL_KEY
+        )
         patch_registry.apply(
-            "platform_activation", model_config=vllm_config.model_config
+            "platform_activation",
+            model_config=vllm_config.model_config,
+            vllm_config=vllm_config,
         )
         _register_tpu_kv_connectors()
         # Apply before VllmConfig is pickled so EngineCore and all workers see
@@ -1148,11 +1255,16 @@ class TpuPlatform(Platform):
                     vllm_config.model_config.max_model_len
                     + scheduler_config.max_num_seqs,
                 )
+            max_token_size = budget
+            if is_interleaved_pcp_manager_enabled(vllm_config):
+                max_token_size = max(
+                    max_token_size, pcp_streaming_local_token_multiple()
+                )
             compilation_config.compile_sizes = cast(
                 list[int | str],
                 _get_token_paddings(
                     min_token_size=16,
-                    max_token_size=budget,
+                    max_token_size=max_token_size,
                     extra_bucket_sizes=extra_bucket_sizes,
                 ),
             )
@@ -1170,6 +1282,7 @@ class TpuPlatform(Platform):
 
         if envs.TPU_MOE_SEQUENCE_PARALLEL:
             _configure_sequence_parallel_moe(vllm_config)
+        _validate_dense_sequence_parallel(vllm_config)
         # After the sequence-parallel filter, which can drop the largest size.
         _validate_token_budget_fits_compile_sizes(vllm_config)
 
@@ -1236,16 +1349,16 @@ class TpuPlatform(Platform):
             model_config.is_attention_free if model_config is not None else False
         )
         if (
-            vllm_config.speculative_config is not None
-            and scheduler_config.async_scheduling
+            scheduler_config.async_scheduling
+            and (incompat := _tpu_async_scheduling_incompatibility(vllm_config))
+            is not None
         ):
-            method = vllm_config.speculative_config.method
-            if not vllm_config.speculative_config.use_eagle():
-                # Ngram needs the sampled tokens on the host, which async defers.
-                raise NotImplementedError(
-                    f"Async scheduling with speculative method '{method}' is "
-                    "not supported on TPU; Run with async_scheduling=False."
-                )
+            # Pipeline parallelism under async scheduling is rejected earlier,
+            # by validate_pipeline_parallel_config with its own remedy.
+            raise NotImplementedError(
+                f"Async scheduling with {incompat} is not supported on TPU; "
+                "Run with async_scheduling=False."
+            )
         # Real hybrid prefix hits need pooled Mamba state seed copies.
         # DecodeBench installs synthetic state for each request instead.
         transfer_config = vllm_config.kv_transfer_config
@@ -1626,7 +1739,7 @@ class TpuPlatform(Platform):
     @classmethod
     def register_custom_kv_cache_specs(cls, vllm_config: VllmConfig) -> None:
         # Unconditional: the manager is only used for the specs the runner
-        # emits where it owns the GDN state slots (core/runner_slot_mamba.py).
+        # emits where it owns the GDN/KDA state slots (core/runner_slot_mamba.py).
         from vllm_torchtpu.core.runner_slot_mamba import (
             register_runner_slot_mamba_spec,
         )
@@ -1823,6 +1936,61 @@ def _configure_sequence_parallel_moe(vllm_config: VllmConfig) -> None:
     cc.compile_sizes = cast(list[int | str], kept)
 
 
+def _validate_dense_sequence_parallel(vllm_config: VllmConfig) -> None:
+    """Rejects server configs incompatible with `tpu_dense_sequence_parallel`."""
+    if not additional_config_flags.additional_config_bool(
+        vllm_config, additional_config_flags.DENSE_SEQUENCE_PARALLEL_KEY
+    ):
+        return
+    if vllm_config.model_config is None:
+        return
+    model_type = vllm_config.model_config.hf_text_config.model_type
+    if model_type != "gemma4_text":
+        logger.warning_once(
+            "tpu_dense_sequence_parallel has no effect on model_type=%s "
+            "(only gemma4_text is supported).",
+            model_type,
+        )
+        return
+    parallel_config = vllm_config.parallel_config
+    if parallel_config.tensor_parallel_size <= 1:
+        raise ValueError(
+            "tpu_dense_sequence_parallel requires tensor_parallel_size > 1, "
+            f"got {parallel_config.tensor_parallel_size}."
+        )
+    if parallel_config.pipeline_parallel_size > 1:
+        raise NotImplementedError(
+            "tpu_dense_sequence_parallel does not support pipeline "
+            f"parallelism (pipeline_parallel_size="
+            f"{parallel_config.pipeline_parallel_size})."
+        )
+    if (
+        parallel_config.prefill_context_parallel_size > 1
+        or parallel_config.decode_context_parallel_size > 1
+    ):
+        raise NotImplementedError(
+            "tpu_dense_sequence_parallel does not support context "
+            f"parallelism (prefill_context_parallel_size="
+            f"{parallel_config.prefill_context_parallel_size}, "
+            f"decode_context_parallel_size="
+            f"{parallel_config.decode_context_parallel_size})."
+        )
+    if vllm_config.lora_config is not None:
+        raise NotImplementedError(
+            "tpu_dense_sequence_parallel does not support LoRA adapters."
+        )
+    if (
+        vllm_config.speculative_config is not None
+        and vllm_config.speculative_config.method != "ngram"
+    ):
+        raise NotImplementedError(
+            "tpu_dense_sequence_parallel does not support speculative "
+            f"method {vllm_config.speculative_config.method!r} (only 'ngram', "
+            "which uses no draft model or auxiliary hidden states, is "
+            "compatible)."
+        )
+
+
 def _validate_token_budget_fits_compile_sizes(vllm_config: VllmConfig) -> None:
     """Reject a per-step token budget larger than the largest compile size.
 
@@ -1852,21 +2020,31 @@ def _validate_token_budget_fits_compile_sizes(vllm_config: VllmConfig) -> None:
     sc = vllm_config.scheduler_config
     if not cc.compile_sizes:
         return
+    compile_sizes = [int(s) for s in cc.compile_sizes]
     pc = vllm_config.parallel_config
     pcp = max(1, int(pc.prefill_context_parallel_size))
     interleave = max(1, int(pc.cp_kv_cache_interleave_size)) if pcp > 1 else 1
+    interleaved_manager = is_interleaved_pcp_manager_enabled(vllm_config)
+    budget_flag, budget = effective_step_token_budget(sc)
+    if interleaved_manager:
+        multiple = pcp_streaming_local_token_multiple()
+        compile_sizes = [s for s in compile_sizes if s % multiple == 0]
+        min_compile_size = interleaved_max_local_tokens(budget, pcp, interleave)
+        if not compile_sizes:
+            raise ValueError(
+                f"Interleaved PCP requires a compile_sizes entry divisible by "
+                f"{multiple} and >= {min_compile_size} (got {list(cc.compile_sizes)}); "
+                f"add a {min_compile_size} bucket to "
+                "--compilation-config compile_sizes."
+            )
+    else:
+        min_compile_size = pcp_rank0_token_count(budget, pcp, interleave)
     cycle = pcp * interleave
-    largest = max(int(s) for s in cc.compile_sizes)
+    largest = max(compile_sizes)
     # The largest step whose rank-0 rows fit `largest`.
     limit = (largest // interleave) * cycle + largest % interleave
-    budget_flag, budget = "--max-num-batched-tokens", sc.max_num_batched_tokens
-    scheduled = sc.max_num_scheduled_tokens
-    if scheduled is not None and scheduled < budget:
-        budget_flag, budget = "--max-num-scheduled-tokens", scheduled
     if budget <= limit:
         return
-    # Rank-0 rows of a full-budget step: the smallest compile size that fits.
-    min_compile_size = (budget // cycle) * interleave + min(budget % cycle, interleave)
     layout = (
         f", {pcp} prefill context parallel ranks, interleave {interleave}"
         if pcp > 1
