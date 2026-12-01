@@ -31,6 +31,13 @@ entries (``validation/``). Every other engine keeps main's behaviour.
   without prefill or decode context parallelism (the entries' PP8 prefill
   legs). Every other engine keeps the unit unset, so a PCP prefill leg
   resolves its hash block size from its KV cache groups.
+
+- The fused q/k norm + rope (setting ``fused_qk_norm_rope``): when the
+  setting is unset, on exactly the validation entries' legs
+  (:func:`is_fused_kernel_leg`) and off on every other engine.
+
+The patches the Qwen3.5 kernels need are registered in ``patch_registry``
+from here as well (:func:`maybe_install_fused_qk_norm_rope`).
 """
 
 from __future__ import annotations
@@ -104,6 +111,94 @@ def _apply_prefix_match_unit(vllm_config: VllmConfig, calibrated: bool) -> None:
         )
         return
     cache_config.prefix_match_unit = 128
+
+
+# The (tensor, decode context) parallel sizes of the validation entries'
+# decode legs: DP4 x TP2, and TP8 with DCP4.
+_FUSED_KERNEL_DECODE_LAYOUTS = frozenset({(2, 1), (8, 4)})
+
+
+def is_fused_kernel_leg(vllm_config: VllmConfig) -> bool:
+    """Whether the engine is a leg of the validation entries, where the fused
+    Qwen3.5 kernels ran: Qwen3.5-397B-A17B on TPU7x (:func:`_is_calibrated`),
+    either a prefill leg (``kv_producer``) at TP1 without prefill or decode
+    context parallelism (the entries' PP8 x TP1 legs) or a decode leg
+    (``kv_consumer``) at TP2 without decode context parallelism or at TP8
+    with DCP4. Every other engine, main's C1 (TP1 x DP8, not disaggregated)
+    and C3 (a PCP8 prefill leg and a TP1 x DP8 decode leg) among them, is
+    not. The layout is checked before the checkpoint and the device."""
+    parallel = vllm_config.parallel_config
+    kv_cfg = vllm_config.kv_transfer_config
+    role = None if kv_cfg is None else kv_cfg.kv_role
+    layout = (parallel.tensor_parallel_size, parallel.decode_context_parallel_size)
+    if parallel.prefill_context_parallel_size != 1:
+        return False
+    if role == "kv_producer":
+        measured_layout = layout == (1, 1)
+    elif role == "kv_consumer":
+        measured_layout = layout in _FUSED_KERNEL_DECODE_LAYOUTS
+    else:
+        measured_layout = False
+    return (
+        measured_layout
+        and settings.is_qwen3_5(vllm_config.model_config)
+        and _is_calibrated(vllm_config.model_config)
+    )
+
+
+def _fused_kernel_on(
+    vllm_config: VllmConfig, chosen: bool | None, setting: str, kernel: str
+) -> bool:
+    """A fused kernel's setting (``chosen``, named ``setting``) when the user
+    set it, else whether the engine is one of the validation entries' legs
+    (:func:`is_fused_kernel_leg`)."""
+    if chosen is not None:
+        return chosen
+    if is_fused_kernel_leg(vllm_config):
+        return True
+    if settings.is_qwen3_5(vllm_config.model_config):
+        logger.info_once(
+            "Qwen3.5 %s off: by default it runs only on the validation "
+            "entries' legs (Qwen3.5-397B-A17B on TPU7x: prefill legs at TP1 "
+            "without context parallelism, decode legs at TP2, or at TP8 with "
+            'DCP4). Set additional_config {"%s": {"%s": true}} to run it.',
+            kernel,
+            settings.SECTION,
+            setting,
+        )
+    return False
+
+
+def fused_qk_norm_rope(vllm_config: VllmConfig) -> bool:
+    """Whether the engine runs the fused q/k norm + rope (setting
+    ``fused_qk_norm_rope``; unset: :func:`is_fused_kernel_leg`)."""
+    return _fused_kernel_on(
+        vllm_config,
+        settings.get(vllm_config).fused_qk_norm_rope,
+        "fused_qk_norm_rope",
+        "fused q/k norm + rope",
+    )
+
+
+def maybe_install_fused_qk_norm_rope(model_config) -> bool | None:
+    """Wrap ``Qwen3NextAttention`` for the fused q/k norm + rope
+    (``ops/fused_qk_norm_rope.install``) in a Qwen3.5 engine. The wrapper is
+    inert until a layer is built in an engine where :func:`fused_qk_norm_rope`
+    holds; it reads that from the engine's config when the layer is built.
+
+    Registered as a model-specific patch (``patch_registry``). Returns False
+    until a Qwen3.5 model config is available, so other models, Qwen3-Next
+    (which shares ``Qwen3NextAttention``) among them, never install it.
+    """
+    if getattr(model_config, "architectures", None) is None:
+        return False
+    if not settings.is_qwen3_5(model_config):
+        return False
+    # Imported here: the bridge imports this module for the rule.
+    from vllm_torchtpu.models.qwen3_5.ops import fused_qk_norm_rope as bridge
+
+    bridge.install()
+    return None
 
 
 def apply_serving_defaults(vllm_config: VllmConfig) -> None:

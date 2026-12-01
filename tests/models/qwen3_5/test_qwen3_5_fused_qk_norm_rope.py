@@ -39,8 +39,7 @@ from vllm.model_executor.layers.rotary_embedding import RotaryEmbedding
 from vllm.model_executor.models.qwen3_next import Qwen3NextAttention
 
 from vllm_torchtpu.models.qwen3_5 import hooks
-from vllm_torchtpu.models.qwen3_5.kernels import fused_qk_norm_rope as fused
-from vllm_torchtpu.models.qwen3_5.kernels import measured
+from vllm_torchtpu.models.qwen3_5.ops import fused_qk_norm_rope as fused
 
 pytestmark = pytest.mark.cpu_test
 
@@ -237,7 +236,7 @@ def patched(monkeypatch):
         "_project_qkv_gate",
         Qwen3NextAttention._project_qkv_gate,
     )
-    fused.install_qk_norm_rope_patch()
+    fused.install()
 
 
 @pytest.mark.parametrize(
@@ -312,27 +311,20 @@ def _model_config(architectures, shape=None):
 
 
 @pytest.mark.parametrize(
-    "case, chip, installs",
+    "case, installs",
     [
-        ("none", "7x", False),
+        ("none", False),
         # A stand-in without architectures, as the patch registry's tests pass.
-        ("no-architectures", "7x", False),
-        ("qwen3-next", "7x", False),
-        ("35b", "7x", False),
-        ("397b", "7x", True),
-        ("397b", "v6e", False),
-        ("397b", None, False),
-        ("397b-hidden-2048", "7x", False),
+        ("no-architectures", False),
+        ("qwen3-next", False),
+        ("35b", True),
+        ("397b", True),
     ],
 )
-def test_the_rule_installs_the_patch_where_it_was_measured_only(
-    restore_attention, monkeypatch, case, chip, installs
-):
-    """Only Qwen3.5-397B-A17B on TPU7x, the engine the kernel was measured
-    on, installs the fused path. Main's CI model (35B), the 397B on another
-    or an unknown device, and any other model keep vLLM's own attention
-    methods, so they compute what main computes."""
-    monkeypatch.setattr(hooks, "_chip_family", lambda: chip)
+def test_the_patch_installs_for_qwen3_5_engines_only(restore_attention, case, installs):
+    """Every Qwen3.5 engine gets the wrapper (each layer then follows the
+    engine's rule, ``hooks.fused_qk_norm_rope``); any other model, Qwen3-Next
+    among them, keeps vLLM's own attention methods."""
     original_init = Qwen3NextAttention.__init__
     original_project = Qwen3NextAttention._project_qkv_gate
     model_config = {
@@ -343,9 +335,8 @@ def test_the_rule_installs_the_patch_where_it_was_measured_only(
         "qwen3-next": _model_config(["Qwen3NextForCausalLM"], SHAPE_397B),
         "35b": _model_config(QWEN35, SHAPE_35B),
         "397b": _model_config(QWEN35, SHAPE_397B),
-        "397b-hidden-2048": _model_config(QWEN35, {**SHAPE_397B, "hidden_size": 2048}),
     }[case]
-    result = measured.maybe_install_fused_norm_kernels(model_config)
+    result = hooks.maybe_install_fused_qk_norm_rope(model_config)
     # False keeps the patch eligible for the next lifecycle stage.
     assert result is (None if installs else False)
     assert (Qwen3NextAttention._project_qkv_gate is not original_project) is installs
@@ -355,15 +346,18 @@ def test_the_rule_installs_the_patch_where_it_was_measured_only(
 def test_main_ci_model_computes_mains_projection_bit_for_bit(
     restore_attention, monkeypatch
 ):
-    """With the rule off (Qwen3.5-35B-A3B), the attention's projection is
-    vLLM's own method, so its outputs equal main's exactly."""
+    """On main's CI model (Qwen3.5-35B-A3B), whose engine the rule leaves off,
+    a layer keeps vLLM's own projection, so its outputs equal main's
+    exactly."""
     monkeypatch.setattr(hooks, "_chip_family", lambda: "7x")
     original_project = Qwen3NextAttention._project_qkv_gate
     assert (
-        measured.maybe_install_fused_norm_kernels(_model_config(QWEN35, SHAPE_35B))
-        is False
+        hooks.maybe_install_fused_qk_norm_rope(_model_config(QWEN35, SHAPE_35B)) is None
     )
     layer = _layer(fused_qk_norm_rope=False)
+    with set_current_vllm_config(_vllm_config(16, 0, setting=None, shape=SHAPE_35B)):
+        layer.fused_qk_norm_rope = fused._prebuild(layer, model_config=None)
+    assert layer.fused_qk_norm_rope is False
     qkv, positions = _inputs(13)
     got = Qwen3NextAttention._project_qkv_gate(layer, qkv, positions)
     want = original_project(layer, qkv, positions)
@@ -373,43 +367,71 @@ def test_main_ci_model_computes_mains_projection_bit_for_bit(
 
 
 @pytest.mark.parametrize(
-    "heads, kv_heads, arms",
+    "heads, kv_heads",
     [
         # Qwen3.5-397B-A17B at TP1 (prefill legs), TP2 and TP8 (decode legs).
-        (32, 2, True),
-        (16, 1, True),
-        (4, 1, True),
-        # The 397B at TP4, and Qwen3.5-35B-A3B at TP1 and TP2: not measured.
-        (8, 1, False),
-        (16, 2, False),
+        (32, 2),
+        (16, 1),
+        (4, 1),
+        # The 397B at TP4, and Qwen3.5-35B-A3B at TP1 and TP2.
+        (8, 1),
+        (16, 2),
     ],
 )
-def test_prebuild_arms_the_measured_head_counts_only(
-    monkeypatch, heads, kv_heads, arms
-):
-    warnings = []
-    monkeypatch.setattr(
-        fused.logger, "warning_once", lambda msg, *args: warnings.append(msg % args)
-    )
+def test_prebuild_arms_any_head_count_when_the_setting_is_on(heads, kv_heads):
+    """``fused_qk_norm_rope: true`` runs the kernel at any head count it can
+    compute, not only the validation entries'."""
     layer = _layer(fused_qk_norm_rope=False, heads=heads, kv_heads=kv_heads)
     with set_current_vllm_config(_vllm_config(16, 0)):
+        assert fused._prebuild(layer, model_config=None)
+    assert bool(fused._ops)
+
+
+@pytest.mark.parametrize(
+    "setting, kv_role, tp, dcp, arms",
+    [
+        # Unset: on at a validation entry's decode leg (TP8 + DCP4), off on
+        # main's C1 (TP1, no KV transfer).
+        (None, "kv_consumer", 8, 4, True),
+        (None, None, 1, 1, False),
+        (False, "kv_consumer", 8, 4, False),
+        (True, None, 1, 1, True),
+    ],
+)
+def test_prebuild_follows_the_engines_rule(
+    monkeypatch, setting, kv_role, tp, dcp, arms
+):
+    """A layer reads the rule from the engine config it is built under."""
+    monkeypatch.setattr(hooks, "_chip_family", lambda: "7x")
+    config = _vllm_config(16, 0, setting=setting)
+    config.kv_transfer_config = (
+        None if kv_role is None else SimpleNamespace(kv_role=kv_role)
+    )
+    config.parallel_config.tensor_parallel_size = tp
+    config.parallel_config.decode_context_parallel_size = dcp
+    layer = _layer(fused_qk_norm_rope=False)
+    with set_current_vllm_config(config):
         assert fused._prebuild(layer, model_config=None) is arms
     assert bool(fused._ops) is arms
-    if not arms:
-        assert "were not measured" in warnings[0]
 
 
 def test_install_wraps_the_attention_once(restore_attention):
-    fused.install_qk_norm_rope_patch()
+    fused.install()
     project = Qwen3NextAttention._project_qkv_gate
     init = Qwen3NextAttention.__init__
-    fused.install_qk_norm_rope_patch()
+    fused.install()
     assert Qwen3NextAttention._project_qkv_gate is project
     assert Qwen3NextAttention.__init__ is init
 
 
-def _vllm_config(max_num_seqs, num_speculative_tokens):
+def _vllm_config(max_num_seqs, num_speculative_tokens, setting=True, shape=None):
+    """An engine config for a Qwen3.5 model (the 397B's checkpoint shape by
+    default) with ``fused_qk_norm_rope`` set to ``setting`` (None: unset)."""
     config = VllmConfig(device_config=DeviceConfig(device="cpu"))
+    config.model_config = _model_config(QWEN35, SHAPE_397B if shape is None else shape)
+    config.additional_config = (
+        {} if setting is None else {"qwen3_5": {"fused_qk_norm_rope": setting}}
+    )
     config.scheduler_config.max_num_seqs = max_num_seqs
     if num_speculative_tokens:
         config.speculative_config = SimpleNamespace(
@@ -452,7 +474,8 @@ def test_prebuild_declines_what_the_kernel_cannot_compute(
     )
     model_config = SimpleNamespace(multimodal_config=multimodal)
     layer = _layer(fused_qk_norm_rope=False, is_neox_style=is_neox_style)
-    assert not fused._prebuild(layer, model_config)
+    with set_current_vllm_config(_vllm_config(16, 0)):
+        assert not fused._prebuild(layer, model_config)
     assert not fused._ops
     assert reason in warnings[0]
 
@@ -471,7 +494,8 @@ def test_prebuild_declines_a_compacted_rope_cache(monkeypatch):
         (rope.cos_sin_cache[:, : half - 4], rope.cos_sin_cache[:, half : ROT - 4]), -1
     )
     rope.register_buffer("cos_sin_cache", compact, persistent=False)
-    assert not fused._prebuild(layer, SimpleNamespace(multimodal_config=None))
+    with set_current_vllm_config(_vllm_config(16, 0)):
+        assert not fused._prebuild(layer, SimpleNamespace(multimodal_config=None))
     assert not fused._ops
     assert f"holds {ROT - 8} of the {ROT} rotary columns" in warnings[0]
 
@@ -489,7 +513,8 @@ def test_prebuild_declines_an_odd_rotary_width(monkeypatch):
     rope.register_buffer(
         "cos_sin_cache", rope.cos_sin_cache[:, : ROT - 1].clone(), persistent=False
     )
-    assert not fused._prebuild(layer, SimpleNamespace(multimodal_config=None))
+    with set_current_vllm_config(_vllm_config(16, 0)):
+        assert not fused._prebuild(layer, SimpleNamespace(multimodal_config=None))
     assert not fused._ops
     assert f"rotary_dim {ROT - 1} is not an even width" in warnings[0]
 

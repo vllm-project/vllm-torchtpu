@@ -275,6 +275,7 @@ _RUNTIME_CACHE_KEY_PATHS = (
     "vllm_torchtpu/kernels",
     # The Qwen3.5 kernels and their custom-op bridges.
     "vllm_torchtpu/models/qwen3_5/kernels",
+    "vllm_torchtpu/models/qwen3_5/ops",
     "vllm_torchtpu/layers/core",
     "vllm_torchtpu/layers/adapter/attention.py",
     "vllm_torchtpu/layers/adapter/cp_attention.py",

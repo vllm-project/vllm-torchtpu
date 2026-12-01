@@ -26,6 +26,8 @@ that needs it:
 
 - `kernels/`: Qwen3.5-only kernels and model-owned copies of reference kernels
   (each copy records its source path and commit hash in its header).
+- `ops/`: the torch custom-op bridges that run those kernels inside vLLM's
+  layers.
 - `settings.py`: settings that apply only to Qwen3.5. They are read from
   `--additional-config '{"qwen3_5": {...}}'` for
   `Qwen3_5MoeForConditionalGeneration`, whose config hook parses them at
@@ -36,7 +38,9 @@ that needs it:
   hook is registered in vLLM's `MODELS_CONFIG_MAP`: it keeps vLLM's own
   Qwen3.5 checks, validates the settings and the `qwen3_5` and `tpu_*`
   sections of `additional_config`, and fills TPU serving defaults the user
-  left unset where they were measured (see its docstring).
+  left unset where they were measured (see its docstring). It also holds the
+  rules that turn the fused kernels on, and the patches they need, which
+  `patch_registry.PATCHES` registers.
 - `validation/`: serving configs, golden outputs, and accuracy and performance
   baselines for this model's production configs. The first entries are the
   serving configs of five benchmark points (prefill/decode
@@ -48,8 +52,9 @@ that needs it:
 
 | Setting | Type | Default | What it does |
 | --- | --- | --- | --- |
+| `fused_qk_norm_rope` | bool or null | null: on on the validation entries' legs, off elsewhere | `true` runs the attention layers' gated q split, q/k norms and rope as one kernel on any Qwen3.5 engine; `false` keeps vLLM's eager path. |
 
-No setting exists yet. Each change that adds one adds its row here.
+Each change that adds a setting adds its row here.
 
 ## Production Configs
 

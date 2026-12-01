@@ -176,8 +176,7 @@ PATCHES = (
         model_config=True,
     ),
     Patch(
-        "vllm_torchtpu.models.qwen3_5.kernels.measured:"
-        "maybe_install_fused_norm_kernels",
+        "vllm_torchtpu.models.qwen3_5.hooks:maybe_install_fused_qk_norm_rope",
         ("platform_activation", "model_load"),
         model_config=True,
     ),
