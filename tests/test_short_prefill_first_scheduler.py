@@ -260,3 +260,21 @@ def test_a_reservation_the_kv_cache_cannot_hold_does_not_stall_the_prefill(
     for _ in range(3):
         _step(scheduler)
     assert scheduler.requests["long"].num_computed_tokens >= 4_500
+
+
+def test_decode_behind_a_running_prefill_is_scheduled_first(model_dir, monkeypatch):
+    # "dec" joins after "long" started prefilling, so it sits behind it in
+    # `running`. vLLM walks `running` in order and a prefill chunk takes the
+    # whole remaining budget: without TPU_DECODE_BEFORE_PREFILL the decode gets
+    # no tokens until the long prefill ends; with it the decode runs first.
+    steps = {}
+    for flag in ("0", "1"):
+        monkeypatch.setenv("TPU_DECODE_BEFORE_PREFILL", flag)
+        scheduler = _scheduler(ShortPrefillFirstScheduler, model_dir, monkeypatch)
+        scheduler.add_request(_request("long", 20_000))
+        assert _step(scheduler) == {"long": BUDGET}
+        scheduler.add_request(_request("dec", 100, first_token=50_000))
+        assert _step(scheduler) == {"dec": 100, "long": BUDGET - 100}
+        steps[flag] = _step(scheduler)
+    assert steps["0"] == {"long": BUDGET}
+    assert steps["1"] == {"dec": 1, "long": BUDGET - 1}

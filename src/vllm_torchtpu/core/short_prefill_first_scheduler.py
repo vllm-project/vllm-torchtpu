@@ -49,11 +49,16 @@ class ShortPrefillFirstScheduler(AsyncScheduler):
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self.short_prompt_tokens = envs.TPU_SHORT_PREFILL_FIRST_TOKENS
+        self.decode_before_prefill = envs.TPU_DECODE_BEFORE_PREFILL
         self._running_prefill_budget: int | None = None
         self._uncached_by_request: dict[str, int | None] = {}
         self._skip_promotion = False
 
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
+        if self.decode_before_prefill and len(self.running) > 1:
+            # Stable: decodes keep their order, then the prefill chunks keep
+            # theirs. Preemption pops from the end, so prefills go first.
+            self.running.sort(key=lambda r: r.is_prefill_chunk)
         promoted: list[Request] = []
         if not self._skip_promotion:
             promoted = self._promote_short_waiting()

@@ -142,6 +142,7 @@ if TYPE_CHECKING:
     TPU_GREEDY_TOP_TOKENS: bool = False
     DP_SCHED_ENABLED: bool = False
     TPU_SHORT_PREFILL_FIRST_TOKENS: int = 0
+    TPU_DECODE_BEFORE_PREFILL: bool = False
     MLA_XPOSE_N_TILE_SIZE: int = 160
     MIXED_Q_SPLIT: int | None = None
     MIXED_NUM_QUERIES_PER_BLOCK: int | None = None
@@ -1504,6 +1505,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_SHORT_PREFILL_FIRST_TOKENS": env_nonnegative_int(
         "TPU_SHORT_PREFILL_FIRST_TOKENS", 0
     ),
+    # With TPU_SHORT_PREFILL_FIRST_TOKENS: schedule running decodes before
+    # running prefill chunks. vLLM walks `running` in order and a prefill
+    # chunk takes the whole remaining token budget, so decodes queued behind
+    # a long prefill get no tokens until it ends (seconds per long prompt).
+    "TPU_DECODE_BEFORE_PREFILL": env_bool("TPU_DECODE_BEFORE_PREFILL"),
     # Tile size for MLA transpose pipeline.
     "MLA_XPOSE_N_TILE_SIZE": lambda: int(os.getenv("MLA_XPOSE_N_TILE_SIZE", "160")),
     "MIXED_Q_SPLIT": env_optional_int("MIXED_Q_SPLIT"),
