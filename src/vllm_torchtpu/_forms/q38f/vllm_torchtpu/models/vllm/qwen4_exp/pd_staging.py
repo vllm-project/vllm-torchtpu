@@ -192,8 +192,8 @@ def draft_cache_enabled() -> bool:
     """QWEN4_EXP_PD_DRAFT_CACHE (q38 DKV-E, fix E; default off). On this
     form's decode: land the producer's draft rows below its published draft
     end (PRODUCER_DRAFT_HIT_PARAM) and zero-fill only [max(Hd, Dp), Hp). The
-    b3 producer caches its draft KV under the same flag; v1 refuses it on a
-    q38f producer (config.validate_config). Unset or "0" is off, "1" is on;
+    producer (b3, and since P-E2 the q38f F2 producer) caches its draft KV
+    under the same flag (core/producer_draft_cache). Unset or "0" is off, "1" is on;
     any other value is refused. On needs QWEN4_EXP_PD_DRAFT_KV, and refuses
     F2-HOLD and the forced-gap arm (both assume a one-bound zero-fill)."""
     import os

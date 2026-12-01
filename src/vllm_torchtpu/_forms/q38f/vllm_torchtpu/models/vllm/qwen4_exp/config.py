@@ -173,6 +173,85 @@ def _non_prefix_cacheable_type(cls: type) -> type:
     return sub
 
 
+_DRAFT_BUCKET = "q38-f2-producer-draft"
+
+
+def draft_cacheable_bucketed(spec):
+    """q38 DKV-E (QWEN4_EXP_PD_DRAFT_CACHE): ``spec`` as a prefix-cacheable
+    spec that still carries the F2 draft's bucket tag, so the producer caches
+    its MTP draft KV (hashed, evictable, hit by its own per-group run) while
+    the KV-cache grouping and pool size stay exactly those of
+    ``non_prefix_cacheable`` (check_producer_draft_grouping). A spec that is
+    not prefix-cacheable by nature (the raw ring, a per-request circular
+    buffer) stays ``non_prefix_cacheable``."""
+    import dataclasses
+
+    if not spec.prefix_cacheable:
+        return non_prefix_cacheable(spec)
+    cls = _DRAFT_CACHEABLE.get(type(spec)) or _draft_cacheable_type(type(spec))
+    out = cls(**{f.name: getattr(spec, f.name) for f in dataclasses.fields(spec) if f.init})
+    if not out.prefix_cacheable or getattr(out, "q38_kv_bucket", None) != _DRAFT_BUCKET:
+        raise ValueError(f"Qwen4Exp could not make {type(spec).__name__} a bucketed cacheable draft spec")
+    return out
+
+
+# Spec type -> its bucketed prefix-cacheable subclass (draft_cacheable_bucketed);
+# registered at import like _NON_PREFIX_CACHEABLE, for the same pickling reason.
+_DRAFT_CACHEABLE: dict[type, type] = {}
+
+
+def _draft_cacheable_type(cls: type) -> type:
+    name = f"DraftCacheable{cls.__name__}"
+    sub = type(
+        name,
+        (cls,),
+        {
+            # prefix_cacheable is inherited (True); only the bucket differs.
+            "q38_kv_bucket": _DRAFT_BUCKET,
+            "__module__": __name__,
+            "__qualname__": name,
+        },
+    )
+    globals()[name] = sub
+    _DRAFT_CACHEABLE[cls] = sub
+    return sub
+
+
+def check_draft_cache_config(cfg) -> None:
+    """q38 DKV-E: refuse QWEN4_EXP_PD_DRAFT_CACHE=1 where its producer rules
+    cannot hold (design s3.1, s13.4 R4). Called on the F2 producer only.
+
+    q38f (P-E2, main ruling 12-01): divergent hits are NOT required. The X
+    producer serves the upstream hybrid hit; the E patch takes the draft
+    groups out of the coordinator's hit lookup and fills their own runs
+    (core/producer_draft_cache.get_computed_blocks), so the hit stays
+    target-only. F2-HOLD is refused at parse (pd_staging.draft_cache_enabled)."""
+    import os
+
+    from vllm_torchtpu import envs as tpu_envs
+
+    problems = []
+    if not getattr(cfg.cache_config, "enable_prefix_caching", False):
+        problems.append("prefix caching is off on the producer")
+    if not tpu_envs.VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP:
+        problems.append(
+            "VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP must be 1 (an EAGLE drop on the draft group "
+            "alone would cut one block off every draft hit)"
+        )
+    # P-E2 v2: the q38f form has no KV decode fast path (the key is b3-only), so
+    # read it with a default; the check stays meaningful if the key is ported.
+    if getattr(tpu_envs, "VLLM_TPU_KV_DECODE_FAST_PATH", False):
+        # Its thresholds assume every caching group caches the same length; the
+        # draft hole guard clips the draft groups (core/producer_draft_cache).
+        problems.append("VLLM_TPU_KV_DECODE_FAST_PATH must be off on the producer")
+    if os.environ.get("QWEN4_EXP_PD_ZERO_DRAFT_KV", "").strip() not in ("", "0"):
+        problems.append("QWEN4_EXP_PD_ZERO_DRAFT_KV is set")
+    if os.environ.get("QWEN4_EXP_PD_DRAFT_KV_FORCE_GAP", "").strip() not in ("", "0", "0.0"):
+        problems.append("QWEN4_EXP_PD_DRAFT_KV_FORCE_GAP is set")
+    if problems:
+        raise ValueError("QWEN4_EXP_PD_DRAFT_CACHE=1 refused: " + "; ".join(problems))
+
+
 def _register_non_prefix_cacheable_types() -> None:
     import inspect
 
@@ -184,6 +263,10 @@ def _register_non_prefix_cacheable_types() -> None:
             inspect.getattr_static(cls, "prefix_cacheable", None) is not None
         ):
             _non_prefix_cacheable_type(cls)
+    # q38 DKV-E: the bucketed cacheable draft types (only cacheable spec types).
+    for cls in (FullAttentionSpec, MLAAttentionSpec):
+        if "prefix_cacheable" not in getattr(cls, "__dataclass_fields__", {}):
+            _draft_cacheable_type(cls)
 
 
 def host_offload_enabled(cfg) -> bool:
@@ -288,6 +371,13 @@ def native_cache_specs(
     tp = cfg.parallel_config.tensor_parallel_size if tp is None else tp
     if draft_prefix_cacheable is None:
         draft_prefix_cacheable = not pd_prefill_mtp_producer(cfg)
+        if not draft_prefix_cacheable:
+            from .pd_staging import draft_cache_enabled
+
+            if draft_cache_enabled():
+                # q38 DKV-E: the F2 producer caches its draft KV, bucketed.
+                check_draft_cache_config(cfg)
+                draft_prefix_cacheable = "bucketed"
     from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
     from vllm.v1.kv_cache_interface import MambaSpec
 
@@ -299,7 +389,10 @@ def native_cache_specs(
     specs: dict[str, KVCacheSpec] = {}
 
     def add_qsa(prefix, cacheable=True):
-        wrap = (lambda spec: spec) if cacheable else non_prefix_cacheable
+        if cacheable == "bucketed":  # q38 DKV-E (draft_cacheable_bucketed)
+            wrap = draft_cacheable_bucketed
+        else:
+            wrap = (lambda spec: spec) if cacheable else non_prefix_cacheable
         specs[prefix + ".self_attn"] = wrap(main)
         specs.update(
             {
