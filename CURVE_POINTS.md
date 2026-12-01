@@ -28,6 +28,13 @@ point ran, which form key re-runs it here, and whether that form's code is byte-
   `hix` byte for byte (trees `37473cc677` / `fb68add9e6` / `29fe8963e3` / `513dfe3702`). They were frozen before any q38 lever edits
   the living forms, so the points that ran those living dirs (h0, FP4-A, C1, C2, the H1 decode leg, and the T37w, C3 and s24
   cars) keep re-running exactly.
+- **Frozen union form `q38fxp` (added on top of the stack, no point yet):** `q38fx` + the 3 PAIRKV files of M5's `q38f`
+  (`pd_paired.py` added, `pd_staging.py`, `pool_layout.py`), git tree `e7c513f720`. Built the other way, `q38fh1` (M5's `q38f`)
+  + `q38fx`'s 7 Exos files, it is the same tree: the 10 paths where `q38fx` and `q38fh1` differ split into 7 Exos files and 3
+  PAIRKV files with no overlap. It is the Exos-patched `q38f` with paired draft KV, for the DEV-Z2 draft-KV fix on Exos
+  (`QWEN4_EXP_PACK_MAIN_KV=1`; `q38fx`'s `pd_staging.py` refuses that key, the union's does not). Serve it with
+  `Q38_FORM=q38fxp`: the Exos bootstrap patches only the main package's 7 files. `QWEN4_EXP_PACK_MAIN_KV` is not in the
+  compile-cache key, so arms that differ in it need separate cold caches. No new code.
 - Fact worth knowing: Jiaxin's `_forms/oxpd/vllm_torchtpu` (tree `e065b7fd65`) is byte-identical to our `q38f` package at `7af8e6ca0b`
   (shagarw's q38f-1124-opt). His PD-proposal decode form is the q38f code we serve, without our FP4MK / PAIRKV additions.
 
@@ -143,7 +150,7 @@ Every posted row of this sheet now has a D2 value. F16 r2 and F12 above read 0.5
 
 1. **Commit on top of this branch**, never a side branch: put the change in the living form the point uses (`b1`, `b3`, `d1121`,
    `hix` or `q38f`), behind a new env key that defaults off, and add the key to that form's compile-cache key when it changes a program.
-   Never edit a frozen form (`k_*`, `oxk`, `w3`, `b1f`, `b3f`, `q38fpk`, `q38fx`, `b1h0`, `b3fa`, `q38fh1`, `hixf`) or Jiaxin's main package / `_forms/oxpd` in a q38
+   Never edit a frozen form (`k_*`, `oxk`, `w3`, `b1f`, `b3f`, `q38fpk`, `q38fx`, `b1h0`, `b3fa`, `q38fh1`, `hixf`, `q38fxp`) or Jiaxin's main package / `_forms/oxpd` in a q38
    lever commit.
 2. **CPU proof before any car:** key unset == the parent commit (compile factors, the touched kernels' jaxpr at the served shapes,
    the form's tests), key set == the intended change, planted mutants caught; plus the M1124 kit with the living form's FORMHASH
@@ -160,7 +167,12 @@ Every posted row of this sheet now has a D2 value. F16 r2 and F12 above read 0.5
   PAIRKV custom-op modules and `QWEN4_EXP_PACK_MAIN_KV`) and STARTUP-1 (startup levers in the living `b1` / `b3` / `hix` / `q38f`,
   env-keyed and default off, plus their tests). Their joint CPU proof (the M1124 kit on the stacked head with the F rows on the
   frozen names, plus the FU1 and STARTUP-1 tests) is pending; a docs commit names it before this stack is pushed. Other lever
-  commits (MKGLUE, PRECKEY-LOG) wait for their own proofs; MB8 is parked.
+  commit MKGLUE waits for its own proof; MB8 is parked.
+- On top of STARTUP-1: PRECKEY-LOG (log-only path lines for the decode precision keys, 2 files of the living `q38f`; proof of
+  record: the PKLOG CPU job `j-ef857526-5a72-4f1b-8667` PASS, 6 / 6 legs, on its own commit `84fee9ba50`, whose parent is the
+  pushed PD head; the stack carries the same 2 blobs). Then the `q38fxp` commit (the form dir, its gate name and gate test; no living form changes). Its proof rides
+  the same joint proof: an M1124 form row and FORMHASH pin for `q38fxp`, a planted-byte mutant that must be caught, and a CPU
+  check that the paired path engages under the Exos patches. A car that runs it is a DEV car until that proof passes.
 - P1b (M5): the M1124 kit v5p on `937074d386`: 24 F rows (the 12 form-keyed posted points incl. `j-2cac7223` on `q38fx`, and the
   in-flight legs above), gate tests (42), living-form pins and 5 planted form-byte mutants. CPU job `q38-cpu-cb3-m1124v5p-dev1`
   = `j-53ebc480-5216-4e21-a10e`; its pass line is `M1124_SUMMARY PASS head 937074d386 src dd0b78ba58 base 54e26bac92 points 23`.

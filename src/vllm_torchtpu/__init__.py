@@ -47,7 +47,9 @@ byte for byte: the dash points that ran them re-run on these names), ``q38fpk`` 
 ``_forms/q38f`` byte for byte: 3b578d14ad's q38f package + the 7 files of the Exos q38fpp1 pre-patch; the Exos FP4
 points re-run on it), ``b1h0`` / ``b3fa`` / ``q38fh1`` / ``hixf`` (``_forms/<name>`` = 937074d386's living
 ``_forms/b1`` / ``_forms/b3`` / ``_forms/q38f`` / ``_forms/hix`` byte for byte, frozen before q38 levers edit the
-living forms: the h0, FP4-A / C1 / C2, H1-decode and hix points re-run on these names); and the LIVING forms ``b1``, ``hix`` and ``b3``, where new q38 levers land env-keyed
+living forms: the h0, FP4-A / C1 / C2, H1-decode and hix points re-run on these names), ``q38fxp`` (``_forms/q38fxp`` = ``_forms/q38fx`` + the 3 PAIRKV
+files of 937074d386's ``_forms/q38f`` (``pd_paired.py``, ``pd_staging.py``, ``pool_layout.py``): the Exos-patched q38f
+with paired draft KV, a frozen union of two frozen packages); and the LIVING forms ``b1``, ``hix`` and ``b3``, where new q38 levers land env-keyed
 and default-off (``_forms/<form>/__init__.py`` names the lineage). ``q38f`` (Phase 3, 2026-11-25) is the oxpd
 package of shagarw/q38f-1124-opt 022524d309 (the q38f-1124-final c4-c64 points), byte for byte
 (``_forms/q38f/__init__.py``). Any other name is refused, and so is ``Q38_FORM`` together with
@@ -63,9 +65,9 @@ if _q38_form not in ("", "0", "1"):
     )
 _q38_named = _q38_os.environ.get("Q38_FORM", "").strip()
 if _q38_named:
-    if _q38_named not in ("k_cut1", "k_pkg", "k_sup", "oxk", "d1121", "k_sb11", "b1", "hix", "b3", "q38f", "w3", "b1f", "b3f", "q38fpk", "q38fx", "b1h0", "b3fa", "q38fh1", "hixf"):
+    if _q38_named not in ("k_cut1", "k_pkg", "k_sup", "oxk", "d1121", "k_sb11", "b1", "hix", "b3", "q38f", "w3", "b1f", "b3f", "q38fpk", "q38fx", "b1h0", "b3fa", "q38fh1", "hixf", "q38fxp"):
         raise RuntimeError(
-            f"Q38_FORM must be unset or one of k_cut1, k_pkg, k_sup, oxk, d1121, k_sb11, b1, hix, b3, q38f, w3, b1f, b3f, q38fpk, q38fx, b1h0, b3fa, q38fh1, hixf (got {_q38_named!r});"
+            f"Q38_FORM must be unset or one of k_cut1, k_pkg, k_sup, oxk, d1121, k_sb11, b1, hix, b3, q38f, w3, b1f, b3f, q38fpk, q38fx, b1h0, b3fa, q38fh1, hixf, q38fxp (got {_q38_named!r});"
             " refusing to guess a form"
         )
     if _q38_form == "1":
