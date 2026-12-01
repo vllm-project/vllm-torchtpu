@@ -408,8 +408,10 @@ def decode_opt() -> DecodeOpt:
 # `msa_dcp.local_candidates` picks a scan width on decode batches too; "ct":
 # decode batches take its transposed (lane-aligned row block) picks;
 # "tw<N>": a decode step whose requests fit N block-table columns scores
-# over those only (`msa_dcp.decode_candidates`).
-_K21_ITEMS = ("one", "cw", "ct", "probe_nodma", "probe_nocomp")
+# over those only (`msa_dcp.decode_candidates`); "tb": the decode kernel
+# copies each page group's block-table entries into SMEM as it goes
+# (`_TableWindow`) instead of scalar-prefetching the whole table.
+_K21_ITEMS = ("one", "cw", "ct", "ctw", "tb", "probe_nodma", "probe_nocomp")
 _K21_LOGGED = False
 
 
@@ -721,6 +723,52 @@ def _v3_chunk(
     return chunk
 
 
+class _TableWindow:
+    """K21 ``tb``: `_kernel_v3`'s block table left in HBM. Each work item's
+    `pages_per_step` entries are copied into a ring of SMEM rows (`tbl`
+    ``[4, 2 * pages_per_step]``, DMA semaphores `tsem`) two items before its
+    page copies start; ``window[key]`` reads entry `key` of the item set
+    by `use` (the 512 KiB scalar prefetch of a 1M-token c64 table cost
+    ~10 us per call, mb2)."""
+
+    dtype = jnp.int32
+    slots = 4
+
+    def __init__(self, table_hbm, tbl, tsem):
+        self.table_hbm, self.tbl, self.tsem = table_hbm, tbl, tsem
+        self.shape = table_hbm.shape
+        self.width = tbl.shape[1] // 2
+        self.cur = None
+
+    def _src(self, base):
+        return jnp.clip(base, 0, self.shape[0] - self.width)
+
+    def copy(self, k, base):
+        return pltpu.make_async_copy(
+            self.table_hbm.at[pl.ds(self._src(base), self.width)],
+            self.tbl.at[k % self.slots, pl.ds(0, self.width)],
+            self.tsem.at[k % self.slots],
+        )
+
+    def use(self, k, base):
+        self.cur = (k % self.slots, self._src(base))
+
+    def __getitem__(self, key):
+        slot, src = self.cur
+        return self.tbl[slot, key - src]
+
+
+def _kernel_v3_tb(
+    work_ref, tile_seq_ref, _unused_table, seq_pages_ref, q_ref, cache_ref,
+    table_hbm, o_ref, buf, sems, tbl, tsem, *rest, **kwargs,
+):  # fmt: skip
+    """`_kernel_v3` with K21 ``tb``: the block table is an HBM input."""
+    return _kernel_v3(
+        work_ref, tile_seq_ref, _TableWindow(table_hbm, tbl, tsem), seq_pages_ref,
+        q_ref, cache_ref, o_ref, buf, sems, *rest, **kwargs,
+    )  # fmt: skip
+
+
 def _kernel_v3(
     # Scalar prefetch
     work_ref,  # [groups] tile << _TILE_SHIFT | page group within the request
@@ -886,8 +934,23 @@ def _kernel_v3(
         k_base, k_live = group(jnp.minimum(k, num_steps - 1))
         return k_base, jnp.where(k < num_steps, k_live, 0)
 
+    window = block_tables_ref if isinstance(block_tables_ref, _TableWindow) else None
+
+    def table_item(k, op):
+        """`window`'s copy of work item `k`'s entries (none past the grid)."""
+        pl.when(k < num_steps)(
+            lambda: getattr(window.copy(k, group(jnp.minimum(k, num_steps - 1))[0]), op)()
+        )
+
     def prologue():
+        if window is not None:
+            for k in range(ahead + 1):
+                table_item(k, "start")
+            for k in range(ahead):
+                table_item(k, "wait")
         for k in range(ahead):
+            if window is not None:
+                window.use(k, ahead_group(k)[0])
             start(*ahead_group(k), range(pages_per_step), k)
         if defer:
             entry0 = work_ref[0]
@@ -926,6 +989,12 @@ def _kernel_v3(
     def run_step(step):
         base, live = group(step)
         next_base, next_live = ahead_group(step + ahead)
+        if window is not None:
+            # Item step + ahead's entries (copied one step ago) are in; the
+            # next item's copy runs under this step.
+            table_item(step + ahead, "wait")
+            table_item(step + ahead + 1, "start")
+            window.use(step + ahead, next_base)
         if defer:
             # o_ref holds the whole [tiles * Bq, pages] output.
             pend_ref, pend_pos = defer_refs
@@ -1446,6 +1515,18 @@ def _class_scores(
             dopt = dopt._replace(defer=False)
         else:
             k21 = k21 - {"one"}
+        # K21 "tb": the table left in HBM, copied per work item (int32
+        # tables; unclamped reads so a group's entries are one window).
+        tb = (
+            "tb" in k21
+            and not one
+            and dopt.noclamp
+            and not dopt.issue
+            and not page_table_lib.is_packed(table)
+            and table.shape[0] >= 2 * pages_per_step
+        )
+        if not tb:
+            k21 = k21 - {"tb"}
         defer_scratch = []
         q_spec = grid_spec.in_specs[0]
         v3_grid = grid_spec.grid
@@ -1477,9 +1558,17 @@ def _class_scores(
                 + ring
                 + (16 << 20),
             )
+        tb_scratch = (
+            [
+                pltpu.SMEM((_TableWindow.slots, 2 * pages_per_step), jnp.int32),
+                pltpu.SemaphoreType.DMA((_TableWindow.slots,)),
+            ]
+            if tb
+            else []
+        )
         scores_t = pl.pallas_call(
             functools.partial(
-                _kernel_v3,
+                _kernel_v3_tb if tb else _kernel_v3,
                 transposed=token_major,
                 # fp8 x fp8 only for fp8 / 4-bit pages (keys exact in fp8).
                 fp8_q=fp8_q and index_cache.dtype in (jnp.float8_e4m3fn, jnp.uint8),
@@ -1501,7 +1590,8 @@ def _class_scores(
             grid_spec=pltpu.PrefetchScalarGridSpec(
                 num_scalar_prefetch=4,
                 grid=v3_grid,
-                in_specs=[q_spec, pl.BlockSpec(memory_space=pl.ANY)],
+                in_specs=[q_spec, pl.BlockSpec(memory_space=pl.ANY)]
+                + ([pl.BlockSpec(memory_space=pl.ANY)] if tb else []),
                 out_specs=out_specs,
                 scratch_shapes=[
                     pltpu.VMEM(
@@ -1509,6 +1599,7 @@ def _class_scores(
                         jnp.uint32,
                     ),
                     pltpu.SemaphoreType.DMA((dopt.slots,)),
+                    *tb_scratch,
                     *defer_scratch,
                 ],
             ),
@@ -1516,7 +1607,15 @@ def _class_scores(
             compiler_params=params,
             interpret=interpret,
             name="minimax_m3_msa_block_scores",
-        )(v3_work, tile_info, table, seq_pages, q_rows, index_cache)
+        )(
+            v3_work,
+            tile_info,
+            jnp.zeros((1,), table.dtype) if tb else table,
+            seq_pages,
+            q_rows,
+            index_cache,
+            *([table] if tb else []),
+        )
     else:
         kernel_fn = _KERNELS[kernel]
         if fp4:

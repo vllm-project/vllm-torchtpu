@@ -351,14 +351,14 @@ def local_candidates(
     if (
         not pretransposed
         and num_tokens <= _MIN_CANDIDATE_TOKENS
-        and num_cols <= _K21_CT_MAX_COLS
-        and "ct" in k21
+        and (("ct" in k21 and num_cols <= _K21_CT_MAX_COLS) or "ctw" in k21)
     ):
         # K21 "ct": a decode batch over a narrow table (`decode_candidates`'
         # tw<N>) in lane-aligned row blocks, so it takes the transposed picks
         # (VPU reductions) instead of the row-major ones (lane reductions on
         # the XLU); padding rows are dropped. On the full 2048-column table
-        # the padded rows cost more than they save (mb2).
+        # the padded rows cost more than they save (mb2); "ctw" pads there
+        # too (with cw's narrow scans).
         block_rows = min(
             max(block_rows, _TRANSPOSED_ROWS),
             -(-num_tokens // _TRANSPOSED_ROWS) * _TRANSPOSED_ROWS,

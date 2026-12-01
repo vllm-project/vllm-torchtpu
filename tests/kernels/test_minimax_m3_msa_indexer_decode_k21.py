@@ -73,6 +73,8 @@ CTX = [128 * 150, 128 * 33 + 1, 128 * 260 + 77]
     [
         ("noclamp+defer+lanes", "one", 1),
         ("noclamp+lanes", "one", 2),
+        ("noclamp+lanes", "tb", 2),
+        ("noclamp+defer+lanes", "tb", 1),
     ],
 )
 def test_decode_k21_same_bits(monkeypatch, opt, k21, heads):
