@@ -191,6 +191,13 @@ class HostStoreTuning:
     - max_inflight_load_runs: Raiden copies (runs of host- and
       HBM-consecutive sub-blocks) local loads may have in flight at once
       (0: no bound); applies only with max_inflight_load_mib on.
+    - lru_refresh: host-LRU refresh of chains a request finds resident. The
+      store skips a resident key without touching it, and a key served from
+      HBM is never looked up on the host, so the head of a long-lived prefix
+      ages out of the host LRU first and strands the rest of the chain behind
+      a miss. 1 refreshes the resident keys a store skips (head released
+      last, `refresh_resident`); 2 also refreshes a finished request's
+      resident leading chain, as vLLM's CPU offload manager touches at finish.
     """
 
     host_order_dma: bool = False
@@ -198,6 +205,7 @@ class HostStoreTuning:
     max_inflight_load_mib: int = 0
     max_inflight_store_mib: int = 0
     max_inflight_load_runs: int = 0
+    lru_refresh: int = 0
 
     @classmethod
     def from_extra_config(cls, extra_config: Mapping[str, Any]) -> HostStoreTuning:
@@ -698,6 +706,9 @@ class RaidenOffloadingManager(OffloadingManager):
     # `HostStoreTuning.host_order_dma`. Class-level so instances built without
     # __init__ (tests) work.
     _host_order_dma: bool = False
+    # `HostStoreTuning.lru_refresh` >= 1: `prepare_store` refreshes the
+    # resident keys it skips.
+    _lru_refresh_on_store: bool = False
 
     def __init__(
         self,
@@ -719,6 +730,8 @@ class RaidenOffloadingManager(OffloadingManager):
         # `HostStoreTuning.host_order_dma`: report host blocks from
         # `prepare_load`, load in host-block and store in device-block order.
         host_order_dma: bool = False,
+        # `HostStoreTuning.lru_refresh` >= 1 (see `refresh_resident`).
+        lru_refresh_on_store: bool = False,
         # Most local load sub-blocks in flight at once (0: no bound); see
         # `_launch_queued_loads`.
         max_inflight_load_sub_blocks: int = 0,
@@ -855,6 +868,7 @@ class RaidenOffloadingManager(OffloadingManager):
         # probes the directory itself.
         self._inflight_store_keys: set[OffloadKey] = set()
         self._host_order_dma = host_order_dma
+        self._lru_refresh_on_store = lru_refresh_on_store
 
         # Per request: keys whose load failed (could not pin, or the transfer
         # failed). That request's lookups answer MISS for them so it
@@ -1138,6 +1152,40 @@ class RaidenOffloadingManager(OffloadingManager):
             if held:
                 self._store.release(held)
 
+    def refresh_resident(self, keys: Sequence[OffloadKey]) -> int:
+        """Move the host-resident leading run of `keys` to the LRU's MRU end.
+
+        One pinned lookup over the chain's sub-hashes (it stops at the first
+        one that is not resident, which is also where a prefix lookup would
+        stop), then one release in reverse, so the chain head is released
+        last and is the last of the chain to be evicted: without it the head,
+        stored first and then served from HBM where the host is never asked,
+        ages out first and strands the rest of the chain behind a miss.
+        Entries a store or load holds keep their pins (the lookup's pin is
+        handed straight back); storage-tier and peer entries hold no pin and
+        are not released, as in `touch`. Returns the entries refreshed.
+        """
+        if not keys:
+            return 0
+        host = (self._block_status.HOST, self._block_status.HOST_AND_HBM)
+        held: list[bytes] = []
+        stop = False
+        for sub_hash, block in self._store.lookup(self._expand_keys(list(keys))):
+            # The lookup pinned every local hit; give back the ones past the
+            # host run (an in-flight save's HBM entry) right away, unrefreshed.
+            if stop or block.status not in host:
+                stop = True
+                if block.status not in (
+                    self._block_status.REMOTE,
+                    self._block_status.SHARED_STORAGE,
+                ):
+                    self._store.release([sub_hash])
+                continue
+            held.append(sub_hash)
+        if held:
+            self._store.release(held[::-1])
+        return len(held)
+
     def prepare_load(self, keys, req_context: ReqContext) -> LoadStoreSpec:
         keys = list(keys)
         sub_hashes = self._expand_keys(keys)
@@ -1290,6 +1338,7 @@ class RaidenOffloadingManager(OffloadingManager):
             self._block_status.HOST_AND_HBM,
             self._block_status.REMOTE,
         )
+        resident_keys: list[OffloadKey] = []
         for key in keys:
             if key in self._inflight_store_keys:
                 continue
@@ -1298,8 +1347,16 @@ class RaidenOffloadingManager(OffloadingManager):
             if len(matches) == len(sub_hashes) and all(
                 block.status in resident_statuses for _, block in matches
             ):
+                if all(
+                    block.status != self._block_status.REMOTE for _, block in matches
+                ):
+                    resident_keys.append(key)
                 continue
             keys_to_store.append(key)
+        if self._lru_refresh_on_store and resident_keys:
+            # The store skips these, and nothing else refreshes them while HBM
+            # serves the chain; this flush is the last look before HBM evicts it.
+            self.refresh_resident(resident_keys)
         if len(keys_to_store) > self._capacity_keys:
             return None
         # Atomic admission happens at job-submit time via insert; in-flight
@@ -3636,6 +3693,7 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
                 secondary_backend_configs=secondary_backend_configs,
                 dp_rank=self.dp_rank,
                 host_order_dma=self.host_store.host_order_dma,
+                lru_refresh_on_store=self.host_store.lru_refresh >= 1,
                 max_inflight_load_sub_blocks=self._sub_blocks(
                     self.host_store.max_inflight_load_mib
                 ),
