@@ -71,11 +71,18 @@ def _inputs(num_rows, num_cols, *, dcp, seed, crowd=False):
     return scores, pos
 
 
-def _both(scores, pos, depth, **kw):
+def _both(scores, pos, depth, pair=2, **kw):
     s = jnp.asarray(scores[:, None, :])
     p = jnp.asarray(pos)
     got = msa_dcp.decode_candidates_packed(
-        s, p, block_size=BLOCK_SIZE, topk=TOPK, depth=depth, interpret=True, **kw
+        s,
+        p,
+        block_size=BLOCK_SIZE,
+        topk=TOPK,
+        depth=depth,
+        pair=pair,
+        interpret=True,
+        **kw,
     )
     base = msa_dcp.pack_candidates(
         *msa_dcp.local_candidates(
@@ -106,6 +113,15 @@ def test_slot_candidates_bitwise(num_rows, num_cols, depth, crowd, rank, dcp):
     want = _reference(scores, pos, **kw)
     np.testing.assert_array_equal(got.view(np.uint32), base.view(np.uint32))
     np.testing.assert_array_equal(got, want)
+
+
+@pytest.mark.parametrize("pair", [1, 2])
+def test_slot_candidates_block_pairs(pair):
+    """Blocks picking alone or in pairs, with an odd block count."""
+    scores, pos = _inputs(300, 256, dcp=4, seed=11, crowd=True)
+    kw = dict(init_blocks=1, local_blocks=2, rank=1, dcp=4)
+    got, base = _both(scores, pos, 3, pair=pair, **kw)
+    np.testing.assert_array_equal(got.view(np.uint32), base.view(np.uint32))
 
 
 def test_slot_candidates_all_equal_scores():
