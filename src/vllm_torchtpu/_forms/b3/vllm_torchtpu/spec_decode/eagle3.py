@@ -373,6 +373,21 @@ class Eagle3Proposer:
         # load_model; None means the per-step loop.
         self._mtp_fused_loop: torch.nn.Module | None = None
         self._mtp_fused_loop_warm = False
+        # q38 VLLM_TPU_FUSED_DRAFT_ALL_STEPS (mtp_fused_loop._MtpFusedAllSteps):
+        # draft steps 0..K-1 as one program per row kind, whether each has run
+        # once and the request capacity it was first run at. Built in load_model;
+        # None (the default) means stock step 0 + loop.
+        self._mtp_fused_all_steps_decode: torch.nn.Module | None = None
+        self._mtp_fused_all_steps_capacity: torch.nn.Module | None = None
+        self._mtp_fused_all_steps_decode_warm = False
+        self._mtp_fused_all_steps_capacity_warm = False
+        self._mtp_fused_all_steps_decode_knr: int | None = None
+        self._mtp_fused_all_steps_capacity_knr: int | None = None
+        # VLLM_TPU_MTP_DRAFT_CHECK with the all-steps program: mismatches of the
+        # served stock path ("auto" reference) against the all-steps tokens.
+        self._check_fused_mismatch: torch.Tensor | None = None
+        self._check_fused_rows = 0
+        self._check_fused_calls = 0
         # Draft step 0 evaluated at each request's last token only
         # (VLLM_TPU_MTP_DRAFT_ROWS). Resolved in load_model.
         self._draft_rows = False
@@ -473,6 +488,7 @@ class Eagle3Proposer:
         self._build_mtp_fused_loop()
         self._draft_rows = self._resolve_draft_rows()
         self._build_step0_programs()
+        self._build_mtp_fused_all_steps()
 
         # IndexShare assumes the draft owns its KV cache and advances
         # positions once per step; cross-model KV sharing freezes them and
@@ -1001,6 +1017,242 @@ class Eagle3Proposer:
                 else:
                     self._mtp_fused_loop_warm = True
             return program(input_ids, positions, hidden_states, seq_lens)
+
+    def _all_steps_decode_serves(self, tokens: int) -> bool:
+        """q38 VLLM_TPU_FUSED_DRAFT_ALL_STEPS: whether the decode-rows all-steps
+        program serves a ``tokens`` bucket (the decode-rows step-0 program's
+        buckets that are at least 16 tokens and hold their own decode rows)."""
+        from vllm_torchtpu.spec_decode.mtp_loop_model import decode_rows_count
+
+        K = self.speculative_config.num_speculative_tokens
+        return (
+            tokens >= 16
+            and self._decode_rows_serves(tokens)
+            and decode_rows_count(tokens, K + 1) <= tokens
+        )
+
+    def _all_steps_capacity_serves(self, tokens: int) -> bool:
+        """The capacity-rows all-steps program's buckets when the decode-rows
+        one is also built."""
+        return not self._all_steps_decode_serves(tokens)
+
+    def _build_mtp_fused_all_steps(self) -> None:
+        """q38 VLLM_TPU_FUSED_DRAFT_ALL_STEPS: compile an MTP draft's step 0
+        (row-selected) + token + loop steps 1..K-1 as ONE program (port of
+        Shubham Agarwal's za16 key, credited). Needs VLLM_TPU_MTP_DRAFT_ROWS on
+        a compiled MTP draft that takes explicit step metadata; a chunk the
+        program does not fit runs stock step 0 + loop. Unset: returns at once."""
+        from vllm_torchtpu.spec_decode.mtp_fused_loop import (
+            build_mtp_fused_all_steps,
+            fused_draft_all_steps_requested,
+        )
+
+        if not fused_draft_all_steps_requested():
+            return
+        draft_model = self.draft_model
+        if (
+            draft_model is None
+            or self.speculative_config.method != "mtp"
+            or self._share_mtp_indices
+            or not self.advance_draft_positions
+            or getattr(draft_model, "draft_id_to_target_id", None) is not None
+        ):
+            logger.warning(
+                "VLLM_TPU_FUSED_DRAFT_ALL_STEPS: not a plain MTP draft (IndexShare, "
+                "KV-sharing or a draft->target id map); ignoring it."
+            )
+            return
+        draft_dims = getattr(draft_model, "_dynamic_arg_dims", None)
+        if (
+            draft_dims is None
+            or not self._draft_rows
+            or not getattr(draft_model, "supports_explicit_step_metadata", False)
+        ):
+            logger.warning(
+                "VLLM_TPU_FUSED_DRAFT_ALL_STEPS needs VLLM_TPU_MTP_DRAFT_ROWS on a "
+                "compiled MTP draft taking explicit step metadata; ignoring it."
+            )
+            return
+        K = self.speculative_config.num_speculative_tokens
+        if K < 2:
+            return
+        owner = self._draft_head_owner
+        if owner is not None and owner is not draft_model:
+            logger.warning(
+                "VLLM_TPU_DRAFT_TOP_TOKENS: the draft's LM head sits on a "
+                "submodule; VLLM_TPU_FUSED_DRAFT_ALL_STEPS disabled."
+            )
+            return
+        try:
+            with (
+                set_model_tag("eagle_head"),
+                set_vllm_model_wrapper_context(
+                    mesh=self.runner.mesh, vllm_config=self.draft_vllm_config
+                ),
+                set_current_vllm_config(self.draft_vllm_config),
+            ):
+                if envs.VLLM_TPU_MTP_DRAFT_DECODE_ROWS:
+                    decode_prog = build_mtp_fused_all_steps(
+                        vllm_config=self.draft_vllm_config,
+                        prefix=f"mtp_fused_all_steps_decode_k{K}",
+                        mtp=draft_model,
+                        num_steps=K,
+                        dynamic_arg_dims=draft_dims,
+                        tokens_per_request=K + 1,
+                        top_tokens=owner is not None,
+                    )
+                    bucket_filter.assign(decode_prog, self._all_steps_decode_serves)
+                    self._mtp_fused_all_steps_decode = decode_prog
+                cap_prog = build_mtp_fused_all_steps(
+                    vllm_config=self.draft_vllm_config,
+                    prefix=f"mtp_fused_all_steps_cap_k{K}",
+                    mtp=draft_model,
+                    num_steps=K,
+                    dynamic_arg_dims=draft_dims,
+                    tokens_per_request=0,
+                    top_tokens=owner is not None,
+                )
+                if self._mtp_fused_all_steps_decode is not None:
+                    bucket_filter.assign(cap_prog, self._all_steps_capacity_serves)
+                self._mtp_fused_all_steps_capacity = cap_prog
+        except Exception:
+            logger.warning(
+                "Could not build the fused all-steps MTP draft program; "
+                "falling back to stock step 0 + loop.",
+                exc_info=True,
+            )
+            self._mtp_fused_all_steps_decode = None
+            self._mtp_fused_all_steps_capacity = None
+            return
+        self._mtp_fused_all_steps_decode_warm = False
+        self._mtp_fused_all_steps_capacity_warm = False
+        self._mtp_fused_all_steps_decode_knr = None
+        self._mtp_fused_all_steps_capacity_knr = None
+        logger.info(
+            "q38 FUSED_DRAFT_ALL_STEPS engaged: MTP draft steps 0..%d run as ONE "
+            "compiled program (decode_rows=%s).",
+            K - 1,
+            self._mtp_fused_all_steps_decode is not None,
+        )
+
+    def _run_mtp_fused_all_steps(
+        self,
+        chunk: DraftChunkInputs,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        target_hidden_states: torch.Tensor,
+        last_token_indices: torch.Tensor,
+        num_rejected: np.ndarray | torch.Tensor | None,
+        num_rejected_np: np.ndarray | None,
+        is_async: bool,
+    ) -> torch.Tensor | None:
+        """q38 VLLM_TPU_FUSED_DRAFT_ALL_STEPS: all K draft steps of one chunk in
+        ONE dispatch. Returns the ``[R, K]`` int32 tokens (R >= chunk.num_reqs),
+        or None when the chunk does not fit the program (the caller then runs
+        stock step 0 + loop)."""
+        if (
+            self._mtp_fused_all_steps_decode is None
+            and self._mtp_fused_all_steps_capacity is None
+        ):
+            return None
+        if chunk.sequence_layout_plan.descriptor != DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR:
+            return None
+        from vllm_torchtpu.spec_decode.mtp_loop_model import decode_rows_count
+
+        tokens = int(input_ids.shape[0])
+        K = self.speculative_config.num_speculative_tokens
+        capacity = self._draft_rows_len(chunk)
+        if (
+            self._mtp_fused_all_steps_decode is not None
+            and self._all_steps_decode_serves(tokens)
+        ):
+            evaluated = decode_rows_count(tokens, K + 1)
+            if chunk.num_reqs > evaluated:
+                return None
+            use_decode = True
+            program = self._mtp_fused_all_steps_decode
+            rows_len = tokens
+            serves: Callable[[int], bool] | None = self._all_steps_decode_serves
+            warm = self._mtp_fused_all_steps_decode_warm
+            traced_knr = self._mtp_fused_all_steps_decode_knr
+        else:
+            program = self._mtp_fused_all_steps_capacity
+            if program is None:
+                return None
+            use_decode = False
+            rows_len = capacity
+            evaluated = capacity
+            serves = (
+                self._all_steps_capacity_serves
+                if self._mtp_fused_all_steps_decode is not None
+                else None
+            )
+            warm = self._mtp_fused_all_steps_capacity_warm
+            traced_knr = self._mtp_fused_all_steps_capacity_knr
+        if traced_knr is not None and capacity != traced_knr:
+            return None
+        attn_metadata = self._build_draft_attn_metadata(
+            chunk=chunk,
+            step_idx=0,
+            seq_lens_delta=0,
+            num_rejected_np=num_rejected_np,
+            num_tokens_padded=tokens,
+        )
+        seq_lens_set = {id(md.seq_lens): md.seq_lens for md in attn_metadata.values()}
+        if len(seq_lens_set) != 1:
+            return None
+        (step0_seq_lens,) = seq_lens_set.values()
+        if step0_seq_lens.shape[0] != capacity:
+            return None
+        rejected_dev, loop_qsl, _ = self._loop_inputs(chunk, num_rejected, is_async)
+        if rejected_dev is None:
+            rejected_dev = self._device_constant(
+                ("zero_rejected", capacity),
+                lambda: torch.zeros(capacity, dtype=torch.int32),
+            )
+        if rejected_dev.shape[0] != capacity or loop_qsl.shape[0] != capacity + 1:
+            return None
+        draft_rows = self._padded_draft_rows(last_token_indices, rows_len)
+        self._draft_md_cache.pop(id(chunk), None)
+        self._mark_draft_padding(chunk.num_reqs, evaluated)
+        args = (
+            input_ids,
+            positions,
+            target_hidden_states,
+            draft_rows,
+            step0_seq_lens,
+            rejected_dev,
+            loop_qsl,
+        )
+        with (
+            bucket_filter.serving(serves) if serves is not None else contextlib.nullcontext(),
+            set_model_tag("eagle_head"),
+            set_forward_context(
+                attn_metadata,
+                self.draft_vllm_config,
+                num_tokens=tokens,
+                num_tokens_across_dp=self.runner._dp_num_tokens_across_dp(tokens),
+            ),
+            set_vllm_model_wrapper_context(
+                mesh=self.runner.mesh, vllm_config=self.draft_vllm_config
+            ),
+            self._draft_moe_ctx(),
+        ):
+            if not warm:
+                # The first call traces and compiles; its outputs can carry symbolic
+                # sizes, so run again compiled (all inputs are read-only, and the KV
+                # and selection writes repeat the same values).
+                program(*args)
+                if use_decode:
+                    self._mtp_fused_all_steps_decode_warm = True
+                    self._mtp_fused_all_steps_decode_knr = capacity
+                else:
+                    self._mtp_fused_all_steps_capacity_warm = True
+                    self._mtp_fused_all_steps_capacity_knr = capacity
+            out = program(*args)
+        if self._check_left > 0 and use_decode:
+            self._check_decode_calls += 1
+        return out[0] if isinstance(out, (list, tuple)) else out
 
     def _draft_model_for_step(self, step_idx: int) -> torch.nn.Module:
         """The compiled program draft step `step_idx` runs.
@@ -1660,6 +1912,13 @@ class Eagle3Proposer:
         checking = self._check_left > 0
         check_tokens_per_chunk: list[tuple[torch.Tensor | None, ...]] = []
         host_phases.mark("dp_entry")
+        # q38 VLLM_TPU_FUSED_DRAFT_ALL_STEPS: each chunk's [R, K] tokens when the
+        # all-steps program drafted it; None runs stock step 0 + loop.
+        all_steps_enabled = (
+            self._mtp_fused_all_steps_decode is not None
+            or self._mtp_fused_all_steps_capacity is not None
+        ) and not runner._dp_lockstep_enabled()
+        all_steps_stacked_per_chunk: list[torch.Tensor | None] = [None] * len(chunks)
         for ci, chunk in enumerate(chunks):
             if uses_aux_hidden_state:
                 with set_model_tag("eagle_head"):
@@ -1716,9 +1975,31 @@ class Eagle3Proposer:
                             is_async,
                             program,
                         )
-                        for program in ("check", "capacity")
+                        for program in (
+                            ("check", "capacity", "auto")
+                            if all_steps_enabled
+                            else ("check", "capacity")
+                        )
                     )
                 )
+            if all_steps_enabled:
+                fused_all = self._run_mtp_fused_all_steps(
+                    chunk=chunk,
+                    input_ids=input_ids,
+                    positions=positions,
+                    target_hidden_states=target_hidden_states,
+                    last_token_indices=last_token_indices,
+                    num_rejected=num_rejected,
+                    num_rejected_np=rejected_np_per_chunk[ci],
+                    is_async=is_async,
+                )
+                if fused_all is not None:
+                    host_phases.mark("dp_all_steps")
+                    all_steps_stacked_per_chunk[ci] = fused_all
+                    hidden_carry_per_chunk.append(None)
+                    positions_carry_per_chunk.append(None)
+                    draft_tokens_per_chunk.append(None)
+                    continue
             last_hidden, hidden = self._forward_draft_step0(
                 chunk,
                 input_ids,
@@ -1790,25 +2071,32 @@ class Eagle3Proposer:
 
         pad_dp_draft_step(0)
 
-        if K > 1:
+        if K > 1 and any(s is None for s in all_steps_stacked_per_chunk):
             # Loop steps: uniform decode shape, one query per request. The
             # carries are already padded to the chunk's bucket p, so the loop
             # draft forward hits a precompiled trace with no per-num_reqs
-            # recompile.
+            # recompile. (q38 FUSED_DRAFT_ALL_STEPS: chunks the all-steps
+            # program drafted carry None here and are skipped.)
             padded_nr_per_chunk = [self._loop_bucket(c.num_reqs) for c in chunks]
             loop_hidden = [
-                _maybe_pad_dim0(h, p)
+                None if h is None else _maybe_pad_dim0(h, p)
                 for h, p in zip(hidden_carry_per_chunk, padded_nr_per_chunk)
             ]
             loop_positions = [
-                _maybe_pad_dim1(pos, p)
-                if (runner.uses_mrope and pos.ndim == 2)
-                else _maybe_pad_dim0(pos, p)
+                None
+                if pos is None
+                else (
+                    _maybe_pad_dim1(pos, p)
+                    if (runner.uses_mrope and pos.ndim == 2)
+                    else _maybe_pad_dim0(pos, p)
+                )
                 for pos, p in zip(positions_carry_per_chunk, padded_nr_per_chunk)
             ]
             loop_inputs = [
-                self._loop_inputs(c, nr, is_async)
-                for c, nr in zip(chunks, rejected_per_chunk)
+                (None, None, None)
+                if s is not None
+                else self._loop_inputs(c, nr, is_async)
+                for s, c, nr in zip(all_steps_stacked_per_chunk, chunks, rejected_per_chunk)
             ]
             rejected_dev_per_chunk = [x[0] for x in loop_inputs]
             loop_qsl_per_chunk = [x[1] for x in loop_inputs]
@@ -1848,6 +2136,8 @@ class Eagle3Proposer:
                 # IndexShare's shared top-k buffer, which the fused program
                 # never runs with.
                 for ci, chunk in enumerate(chunks):
+                    if all_steps_stacked_per_chunk[ci] is not None:
+                        continue
                     fused = self._run_mtp_fused_loop(
                         chunk=chunk,
                         input_ids=draft_tokens_per_chunk[ci][-1],
@@ -1868,6 +2158,8 @@ class Eagle3Proposer:
                 # Separate: one draft forward and one lm-head per step.
                 for step in range(1, K):
                     for ci in range(len(chunks)):
+                        if all_steps_stacked_per_chunk[ci] is not None:
+                            continue
                         if self._share_mtp_indices:
                             # The loop is step-major, so chunks interleave and
                             # each one finds the buffer holding its
@@ -1886,10 +2178,16 @@ class Eagle3Proposer:
         # is constant-shape, so no recompile); async keeps the device slice
         # (matches prior behaviour for the substitution source).
         per_chunk_stacked = [
-            torch.stack(toks, dim=1) for toks in draft_tokens_per_chunk
+            stacked if stacked is not None else torch.stack(toks, dim=1)
+            for stacked, toks in zip(all_steps_stacked_per_chunk, draft_tokens_per_chunk)
         ]
         if checking:
-            self._check_draft_tokens(check_tokens_per_chunk, per_chunk_stacked, chunks)
+            self._check_draft_tokens(
+                check_tokens_per_chunk,
+                per_chunk_stacked,
+                chunks,
+                [s is not None for s in all_steps_stacked_per_chunk],
+            )
         if return_device:
             if _pparf.enabled() and getattr(runner, "_pp_last_async_output", False):
                 # q38 PPARF (VLLM_TPU_PP_LAST_ASYNC_PREFILL_DRAFTER): the
@@ -2059,7 +2357,9 @@ class Eagle3Proposer:
         reference: ``program`` "check" (the check copies of the capacity-row
         step 0 and the fused loop, both with the indexer cache writes) or
         "capacity" (the draft's own capacity-row step 0 and fused loop, as
-        built for this run).
+        built for this run) or, with q38 VLLM_TPU_FUSED_DRAFT_ALL_STEPS, "auto"
+        (the served stock path: the step-0 program the step would pick, then
+        the fused loop).
 
         Runs before the chunk's own step 0. Every cache it writes the chunk's
         own programs write again before reading (the same tokens' main KV and
@@ -2125,6 +2425,7 @@ class Eagle3Proposer:
         references: list[tuple[torch.Tensor | None, ...]],
         drafted: list[torch.Tensor],
         chunks: list[DraftChunkInputs],
+        all_steps: list[bool] | None = None,
     ) -> None:
         """Counts requests whose draft tokens differ, per position and in
         any position, on device, for three pairs: "skip" (check reference
@@ -2137,7 +2438,24 @@ class Eagle3Proposer:
             self._check_mismatch = torch.zeros(
                 3, K + 1, dtype=torch.int32, device=self.runner.device
             )
-        for (check, capacity), new, c in zip(references, drafted, chunks):
+        # q38 FUSED_DRAFT_ALL_STEPS: a chunk the all-steps program drafted is also
+        # compared with the "auto" reference (the served stock path on the same
+        # inputs): the 'fused' pair, logged on its own line below.
+        flags = all_steps if all_steps is not None else [False] * len(chunks)
+        for refs, new, c, fused_chunk in zip(references, drafted, chunks, flags):
+            check, capacity = refs[0], refs[1]
+            if fused_chunk and len(refs) > 2 and refs[2] is not None:
+                if self._check_fused_mismatch is None:
+                    self._check_fused_mismatch = torch.zeros(
+                        K + 1, dtype=torch.int32, device=self.runner.device
+                    )
+                nf = c.num_reqs
+                fdiff = refs[2][:nf].to(torch.int32) != new[:nf].to(torch.int32)
+                self._check_fused_mismatch += torch.cat(
+                    [fdiff.sum(dim=0), fdiff.any(dim=1).sum().reshape(1)]
+                ).to(torch.int32)
+                self._check_fused_rows += nf
+                self._check_fused_calls += 1
             if check is None or capacity is None:
                 continue
             n = c.num_reqs
@@ -2163,6 +2481,15 @@ class Eagle3Proposer:
                 total,
                 self._check_decode_calls,
             )
+            if self._check_fused_mismatch is not None:
+                logger.info(
+                    "MTP_DRAFT_CHECK FUSED_DRAFT_ALL_STEPS proposes=%d requests=%d "
+                    "fused=%s (served stock path vs the all-steps program on the same "
+                    "inputs; per position, then any position)",
+                    self._check_fused_calls,
+                    self._check_fused_rows,
+                    self._check_fused_mismatch.cpu().tolist(),
+                )
 
     def _prepare_draft_inputs(
         self,
