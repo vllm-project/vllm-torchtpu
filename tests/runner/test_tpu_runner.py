@@ -1485,7 +1485,6 @@ class TestReorderBatchForRpa:
     def _make_runner(self, groups_requests=False):
         runner = MagicMock(spec=TPUModelRunner)
         runner.input_batch = MagicMock()
-        runner._indexer_schedule = None
         runner._masked_dense_groups_requests = groups_requests
         runner._reorder_batch_for_rpa = TPUModelRunner._reorder_batch_for_rpa.__get__(
             runner
@@ -1529,12 +1528,14 @@ class TestReorderBatchForRpa:
         self._batch(runner, ids, computed=computed)
         sched = self._sched(dict(zip(ids, widths, strict=True)), spec_reqs=ids)
 
-        for _ in range(2):
-            assert runner._reorder_batch_for_rpa(sched) == (0, 3)
-            assert runner.input_batch.req_ids == expected
-            assert runner.input_batch.num_computed_tokens_cpu == [
-                computed[ids.index(r)] for r in expected
-            ]
+        with patch.object(GPUModelRunner, "_may_reorder_batch") as upstream:
+            for _ in range(2):
+                TPUModelRunner._may_reorder_batch(runner, sched)
+                assert runner.input_batch.req_ids == expected
+                assert runner.input_batch.num_computed_tokens_cpu == [
+                    computed[ids.index(r)] for r in expected
+                ]
+            assert upstream.call_count == 2
         assert runner.input_batch.swap_states.call_count == swaps
 
     def test_empty_batch(self):

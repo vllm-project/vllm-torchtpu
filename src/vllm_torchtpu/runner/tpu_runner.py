@@ -1508,6 +1508,31 @@ class TPUModelRunner(GPUModelRunner):
 
         self.num_xla_graphs += new_compiled_graphs
 
+    def _may_reorder_batch(self, scheduler_output: "SchedulerOutput") -> None:
+        super()._may_reorder_batch(scheduler_output)
+        # vLLM refreshes sampling metadata immediately after this hook.
+        if self._indexer_schedule is None:
+            return
+        batch = self.input_batch
+        num_reqs = batch.num_reqs
+        drafts = scheduler_output.scheduled_spec_decode_tokens
+        if num_reqs < 2 or len(drafts) < num_reqs:
+            return
+        from vllm_torchtpu.kernels.deepseek_v41.index_selection.fp8.tuned import (
+            PACKED_FP8_MQA_CONFIG,
+        )
+
+        width = PACKED_FP8_MQA_CONFIG.query_tile
+        scheduled = scheduler_output.num_scheduled_tokens
+        if any(
+            req not in drafts or scheduled[req] != width
+            for req in batch.req_ids[:num_reqs]
+        ):
+            return
+        lengths = [int(n) + width for n in batch.num_computed_tokens_cpu[:num_reqs]]
+        for dst, src in self._indexer_schedule(lengths):
+            batch.swap_states(dst, src)
+
     def _reorder_batch_for_rpa(
         self, scheduler_output: "SchedulerOutput"
     ) -> tuple[int, int]:
@@ -1570,20 +1595,6 @@ class TPUModelRunner(GPUModelRunner):
         num_windowed = num_decode
         if spec_decode_tokens and num_decode < num_reqs:
             num_windowed = partition(num_decode, num_reqs - 1, 1)
-        if num_decode == 0 and num_windowed == num_reqs and self._indexer_schedule:
-            from vllm_torchtpu.kernels.deepseek_v41.index_selection.fp8.tuned import (
-                PACKED_FP8_MQA_CONFIG,
-            )
-
-            scheduled = scheduler_output.num_scheduled_tokens
-            width = PACKED_FP8_MQA_CONFIG.query_tile
-            if all(scheduled[r] == width for r in self.input_batch.req_ids[:num_reqs]):
-                lengths = [
-                    int(n) + width
-                    for n in self.input_batch.num_computed_tokens_cpu[:num_reqs]
-                ]
-                for dst, src in self._indexer_schedule(lengths):
-                    self.input_batch.swap_states(dst, src)
         mla_dispatch.maybe_order_prefills_by_kv_len(
             self, num_decode, num_reqs, scheduler_output, spec_decode_tokens
         )
