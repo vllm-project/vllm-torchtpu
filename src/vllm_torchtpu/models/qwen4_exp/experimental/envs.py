@@ -345,6 +345,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "VLLM_TPU_QSA_COMPRESSED_RUN_WRITE_MIN_TOKENS", 512
     ),
     "VLLM_TPU_QSA_DCP_META_PARTITION": env_bool("VLLM_TPU_QSA_DCP_META_PARTITION"),
+    "VLLM_TPU_QSA_DCP_PACK_LISTS": env_bool("VLLM_TPU_QSA_DCP_PACK_LISTS"),
     "VLLM_TPU_QSA_DCP_PREFILL_QUERY_BLOCK": env_nonnegative_int(
         "VLLM_TPU_QSA_DCP_PREFILL_QUERY_BLOCK", 1024
     ),
