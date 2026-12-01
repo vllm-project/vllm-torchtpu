@@ -56,14 +56,16 @@ class _FakeExperts(torch.nn.Module):
         expert_id,
         return_success=False,
     ):
-        from vllm_torchtpu import model_loader_patches as mlp
+        from vllm_torchtpu.models.minimax_m3.experimental import expert_load
 
         e = self._map_global_expert_id_to_local_expert_id(expert_id)
         if e == -1:
             return False if return_success else None
         param.data[e].copy_(loaded_weight)
         # What the staging hook in model_loader_patches records.
-        mlp._note_permuted_write(self, e, None, expert_id, weight_name, shard_id)
+        expert_load.MiniMaxExpertLoadPolicy().note_write(
+            self, e, None, expert_id, weight_name, shard_id
+        )
         return True if return_success else None
 
 
@@ -87,6 +89,14 @@ def _setup(monkeypatch, table):
     )
     monkeypatch.setattr(mp, "write_tracking", lambda: True)
     monkeypatch.setattr(rx, "ENABLED", False)
+    # The policy MiniMax registers with the shared loader when a permutation
+    # is set (experimental.expert_load).
+    from vllm_torchtpu import model_loader_patches as mlp
+    from vllm_torchtpu.models.minimax_m3.experimental import expert_load
+
+    monkeypatch.setattr(
+        mlp, "_EXPERT_LOAD_POLICY", expert_load.MiniMaxExpertLoadPolicy()
+    )
 
 
 def _ep_moe(x, ids, w, w1_local, w2_local, starts):

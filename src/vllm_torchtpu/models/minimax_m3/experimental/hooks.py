@@ -49,7 +49,11 @@ def register_runtime() -> None:
         MiniMaxM3QuantConfig,
     )
 
+    from vllm_torchtpu.models.minimax_m3.experimental import expert_load
+
     register_tpu_quant_config(QUANT_METHOD, MiniMaxM3QuantConfig)
+    # Static expert permutations / redundant experts at weight load.
+    expert_load.register()
     # DCP up to the TP size: a wide group stores several KV heads per rank.
     register_kv_head_spanning_dcp_architectures(*ARCHITECTURES)
 
