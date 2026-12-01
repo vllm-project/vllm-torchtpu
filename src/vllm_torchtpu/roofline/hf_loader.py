@@ -107,6 +107,7 @@ _KNOWN_QUANT_CFG_KEYS: frozenset[str] = frozenset(
         "config_groups",
         "ignore",
         "ignored_layers",
+        "modules_to_convert",
         "modules_to_not_convert",
         "kv_cache_scheme",
         "kv_cache_dtype",
@@ -138,6 +139,10 @@ _KNOWN_MTP_KEYS: frozenset[str] = frozenset(
         "num_nextn_predict_layers",
         "intermediate_size",
         "use_dedicated_embeddings",
+        "hybrid",
+        "layer_types",
+        "mtp_use_hidden_state_from_layer",
+        "rope_theta",
     }
 )
 _KNOWN_SPARSE_ATTN_KEYS: frozenset[str] = frozenset(
