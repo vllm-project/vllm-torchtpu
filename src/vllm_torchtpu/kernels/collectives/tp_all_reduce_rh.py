@@ -46,6 +46,12 @@ Modes (numerics):
         add order, which is a tree here and rank order there).
   bf16  partial sums are rounded to bf16 after stages 1 and 2: a bf16 tree
         reduction, as XLA's all-reduce rounds.
+  i8    (`_call_q`) stages 2-3 and the chip-to-chip all-gather send int8
+        with one f32 absmax scale per (rows / 8, lane): ~0.56x the ICI
+        bytes; qar_all_reduce's precision class (~0.6-0.8% rel L2 per call),
+        not bitwise with the other modes.
+  i8rs  int8 on stages 2-3 only; the total is rounded to bf16 and
+        all-gathered in bf16 (between bf16 and i8 in bytes and error).
 
 Each chunk can be split in `parts` column parts so a part moves to the next
 stage while later parts are still in flight; chunks are sent in the order the
@@ -74,7 +80,9 @@ _MESH = pl.DeviceIdType.MESH
 _N = 8
 _CHIPS = 4
 _LANES = 128
-MODES = ("f32", "bf16")
+MODES = ("f32", "bf16", "i8", "i8rs")
+Q_MODES = ("i8", "i8rs")
+QSCALE_ROWS = 8  # int8 modes: scale rows per [rows, lanes] chunk part
 # Rows of the layout table (columns = mesh index).
 SIB, P2, P3, OWN, P3OWN = 0, 1, 2, 3, 4
 ORDER = 5  # 4 rows: this core's half, chunks in the order it consumes them
@@ -311,18 +319,262 @@ def _call(m: int, h: int, mode: str, parts: int, fused: bool, eps: float):
     )
 
 
+def q_supported(rows: int) -> bool:
+    """Whether the int8 modes tile rows: QSCALE_ROWS scale rows of
+    rows / QSCALE_ROWS rows each, whole f32 row tiles."""
+    return rows > 0 and rows % (QSCALE_ROWS * 8) == 0
+
+
+def quantize(v: jax.Array) -> tuple[jax.Array, jax.Array]:
+    """f32 [m, n] -> int8 [m, n], f32 scales [QSCALE_ROWS, n]: one absmax
+    scale per (m / QSCALE_ROWS rows, lane), q = floor(v * 127 / absmax + 1/2).
+    The int8 modes' payload rounding (also the host reference)."""
+    m, n = v.shape
+    v3 = v.reshape(QSCALE_ROWS, m // QSCALE_ROWS, n)
+    amax = jnp.max(jnp.abs(v3), axis=1)
+    scale = amax * F32(1.0 / 127.0)
+    inv = jnp.where(amax > 0, F32(127.0) / jnp.where(amax > 0, amax, 1.0), 0.0)
+    q = jnp.clip(jnp.floor(v3 * inv[:, None, :] + 0.5), -127.0, 127.0)
+    return q.reshape(m, n).astype(jnp.int32).astype(jnp.int8), scale
+
+
+def dequantize(q: jax.Array, s: jax.Array) -> jax.Array:
+    """int8 [m, n], f32 [QSCALE_ROWS, n] -> f32 [m, n]."""
+    m, n = q.shape
+    qf = q.astype(jnp.int32).astype(F32).reshape(QSCALE_ROWS, m // QSCALE_ROWS, n)
+    return (qf * s[:, None, :]).reshape(m, n)
+
+
+def q_vmem_bytes(m: int, h: int, q_ag: bool) -> int:
+    w = h // _N
+    total = 2 * m * h * 2  # x, y
+    total += 4 * m * w * 2  # stage-1 receive slots
+    qb = m * w + QSCALE_ROWS * w * 4  # one int8 chunk + its scales
+    total += 4 * qb + 2 * m * w * 4  # s2 src/in, s2 keep (f32)
+    total += 2 * qb + m * w * 4  # s3 src/in, s3 keep
+    total += (5 * qb) if q_ag else m * w * 2  # red (+ 4 all-gather slots)
+    return total
+
+
+@functools.cache
+def _call_q(m: int, h: int, parts: int, q_ag: bool):
+    """Modes i8 (q_ag) and i8rs: the same tree and DMA pattern as `_call`,
+    with the two chip-to-chip reduce-scatter stages (and with q_ag the
+    chip-to-chip all-gather) carrying int8 + per-(m/8 rows, lane) f32 scales
+    (`quantize`) instead of bf16: 0.56x the ICI bytes at 256 rows. The d2d
+    stages stay bf16. Partial sums are f32 between legs; each sent partial
+    is quantized once by its sender, the receiver dequantizes and adds. With
+    q_ag the owner quantizes the chunk total once and every core (the owner
+    too) dequantizes those bytes, so all 8 cores get the same bits; i8rs
+    rounds the total to bf16 and all-gathers it as mode bf16 does."""
+    w = h // _N
+    parts = parts_for(w, parts)
+    wp = w // parts
+    S = QSCALE_ROWS
+
+    def kernel(rank_ref, tab_ref, x_ref, y_ref, s1_in, s2_src_q, s2_src_s, s2_keep,
+               s2_in_q, s2_in_s, s3_src_q, s3_src_s, s3_keep, s3_in_q, s3_in_s, *rest):
+        if q_ag:
+            red_q, red_s, agq, ags, *sems = rest
+        else:
+            red, *sems = rest
+        (s1_send, s1_recv, s2_send, s2_recv, s3_send, s3_recv, ag_send, ag_recv,
+         agq_recv) = sems
+        me = rank_ref[0]
+        sib = tab_ref[SIB, me]
+        p2 = tab_ref[P2, me]
+        p3 = tab_ref[P3, me]
+        own = tab_ref[OWN, me]
+        p3own = tab_ref[P3OWN, me]
+
+        barrier = pltpu.get_barrier_semaphore()
+        for d in (sib, p2, p3):
+            pl.semaphore_signal(barrier, inc=1, device_id=(d,), device_id_type=_MESH)
+        pl.semaphore_wait(barrier, 3)
+
+        def col(ref, k, p):
+            return ref.at[:, pl.ds(pl.multiple_of(k * w + p * wp, wp), wp)]
+
+        def part(ref, p):
+            return ref.at[:, pl.ds(p * wp, wp)]
+
+        def remote(src, dst, ssem, rsem, dev):
+            c = pltpu.make_async_remote_copy(src, dst, ssem, rsem, device_id=(dev,),
+                                             device_id_type=_MESH)
+            c.start()
+            return c
+
+        def wait(ref, sem):
+            pltpu.make_async_copy(ref, ref, sem).wait_recv()
+
+        def put_q(v, qref, sref, p):
+            q, s = quantize(v)
+            part(qref, p)[...] = q
+            part(sref, p)[...] = s
+
+        def get_q(qref, sref, p):
+            return dequantize(part(qref, p)[...], part(sref, p)[...])
+
+        sends = []
+        for i in range(4):
+            k = tab_ref[SIBORDER + i, me]
+            for p in range(parts):
+                sends.append(remote(col(x_ref, k, p), part(s1_in.at[lax.rem(k, 4)], p),
+                                    s1_send.at[i, p], s1_recv.at[lax.rem(k, 4), p], sib))
+        for i in range(4):
+            k = tab_ref[ORDER + i, me]
+            j = lax.rem(k, 4)
+            for p in range(parts):
+                wait(part(s1_in.at[j], p), s1_recv.at[j, p])
+                v = (x_ref[:, pl.ds(pl.multiple_of(k * w + p * wp, wp), wp)].astype(F32)
+                     + s1_in[j, :, pl.ds(p * wp, wp)].astype(F32))
+                if i < 2:
+                    put_q(v, s2_src_q.at[i], s2_src_s.at[i], p)
+                    s = lax.rem(k, 2)
+                    sends.append(remote(part(s2_src_q.at[i], p), part(s2_in_q.at[s], p),
+                                        s2_send.at[i, 0, p], s2_recv.at[s, 0, p], p2))
+                    sends.append(remote(part(s2_src_s.at[i], p), part(s2_in_s.at[s], p),
+                                        s2_send.at[i, 1, p], s2_recv.at[s, 1, p], p2))
+                else:
+                    part(s2_keep.at[lax.rem(k, 2)], p)[...] = v
+        for idx, k in enumerate((p3own, own)):
+            s = lax.rem(k, 2)
+            for p in range(parts):
+                wait(part(s2_in_q.at[s], p), s2_recv.at[s, 0, p])
+                wait(part(s2_in_s.at[s], p), s2_recv.at[s, 1, p])
+                v = (s2_keep[s, :, pl.ds(p * wp, wp)]
+                     + get_q(s2_in_q.at[s], s2_in_s.at[s], p))
+                if idx == 0:
+                    put_q(v, s3_src_q, s3_src_s, p)
+                    sends.append(remote(part(s3_src_q, p), part(s3_in_q, p),
+                                        s3_send.at[0, p], s3_recv.at[0, p], p3))
+                    sends.append(remote(part(s3_src_s, p), part(s3_in_s, p),
+                                        s3_send.at[1, p], s3_recv.at[1, p], p3))
+                else:
+                    part(s3_keep, p)[...] = v
+        for p in range(parts):
+            wait(part(s3_in_q, p), s3_recv.at[0, p])
+            wait(part(s3_in_s, p), s3_recv.at[1, p])
+            v = s3_keep[:, pl.ds(p * wp, wp)] + get_q(s3_in_q, s3_in_s, p)
+            if q_ag:
+                put_q(v, red_q, red_s, p)
+                col(y_ref, own, p)[...] = get_q(red_q, red_s, p).astype(BF16)
+                slot = lax.rem(own, 4)
+                for a, dev in enumerate((p3, p2)):
+                    sends.append(remote(part(red_q, p), part(agq.at[slot], p),
+                                        ag_send.at[2 * a, p], agq_recv.at[slot, 0, p], dev))
+                    sends.append(remote(part(red_s, p), part(ags.at[slot], p),
+                                        ag_send.at[2 * a + 1, p], agq_recv.at[slot, 1, p], dev))
+                sends.append(remote(col(y_ref, own, p), col(y_ref, own, p), ag_send.at[4, p],
+                                    ag_recv.at[own, p], sib))
+            else:
+                part(red, p)[...] = v.astype(BF16)
+                col(y_ref, own, p)[...] = v.astype(BF16)
+                for a, dev in enumerate((p3, p2, sib)):
+                    sends.append(remote(part(red, p), col(y_ref, own, p), ag_send.at[a, p],
+                                        ag_recv.at[own, p], dev))
+        if q_ag:
+            # p3's chunk (int8): into y, on to p2 (int8) and the sibling (bf16).
+            slot = lax.rem(p3own, 4)
+            for p in range(parts):
+                wait(part(agq.at[slot], p), agq_recv.at[slot, 0, p])
+                wait(part(ags.at[slot], p), agq_recv.at[slot, 1, p])
+                got = col(y_ref, p3own, p)
+                got[...] = get_q(agq.at[slot], ags.at[slot], p).astype(BF16)
+                sends.append(remote(part(agq.at[slot], p), part(agq.at[slot], p),
+                                    ag_send.at[5, p], agq_recv.at[slot, 0, p], p2))
+                sends.append(remote(part(ags.at[slot], p), part(ags.at[slot], p),
+                                    ag_send.at[6, p], agq_recv.at[slot, 1, p], p2))
+                sends.append(remote(got, got, ag_send.at[7, p], ag_recv.at[p3own, p], sib))
+            for i in range(2):  # p2's owned chunk and its p3's (int8)
+                k = tab_ref[ORDER + i, me]
+                slot = lax.rem(k, 4)
+                for p in range(parts):
+                    wait(part(agq.at[slot], p), agq_recv.at[slot, 0, p])
+                    wait(part(ags.at[slot], p), agq_recv.at[slot, 1, p])
+                    got = col(y_ref, k, p)
+                    got[...] = get_q(agq.at[slot], ags.at[slot], p).astype(BF16)
+                    sends.append(remote(got, got, ag_send.at[8 + i, p], ag_recv.at[k, p], sib))
+        else:
+            for p in range(parts):
+                got = col(y_ref, p3own, p)
+                wait(got, ag_recv.at[p3own, p])
+                sends.append(remote(got, got, ag_send.at[3, p], ag_recv.at[p3own, p], p2))
+                sends.append(remote(got, got, ag_send.at[4, p], ag_recv.at[p3own, p], sib))
+            for i in range(2):
+                k = tab_ref[ORDER + i, me]
+                for p in range(parts):
+                    got = col(y_ref, k, p)
+                    wait(got, ag_recv.at[k, p])
+                    sends.append(remote(got, got, ag_send.at[5 + i, p], ag_recv.at[k, p], sib))
+        for i in range(4):  # the sibling's half (bf16)
+            k = tab_ref[SIBORDER + i, me]
+            for p in range(parts):
+                wait(col(y_ref, k, p), ag_recv.at[k, p])
+        for c in sends:
+            c.wait_send()
+
+    vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+    I8 = jnp.int8
+    scratch = [
+        pltpu.VMEM((4, m, w), BF16),  # s1_in
+        pltpu.VMEM((2, m, w), I8), pltpu.VMEM((2, S, w), F32),  # s2_src
+        pltpu.VMEM((2, m, w), F32),  # s2_keep
+        pltpu.VMEM((2, m, w), I8), pltpu.VMEM((2, S, w), F32),  # s2_in
+        pltpu.VMEM((m, w), I8), pltpu.VMEM((S, w), F32),  # s3_src
+        pltpu.VMEM((m, w), F32),  # s3_keep
+        pltpu.VMEM((m, w), I8), pltpu.VMEM((S, w), F32),  # s3_in
+    ]
+    if q_ag:
+        scratch += [pltpu.VMEM((m, w), I8), pltpu.VMEM((S, w), F32),  # red
+                    pltpu.VMEM((4, m, w), I8), pltpu.VMEM((4, S, w), F32)]  # ag slots
+    else:
+        scratch += [pltpu.VMEM((m, w), BF16)]  # red
+    scratch += [
+        pltpu.SemaphoreType.DMA((4, parts)),  # s1_send
+        pltpu.SemaphoreType.DMA((4, parts)),  # s1_recv
+        pltpu.SemaphoreType.DMA((2, 2, parts)),  # s2_send
+        pltpu.SemaphoreType.DMA((2, 2, parts)),  # s2_recv
+        pltpu.SemaphoreType.DMA((2, parts)),  # s3_send
+        pltpu.SemaphoreType.DMA((2, parts)),  # s3_recv
+        pltpu.SemaphoreType.DMA((10, parts)),  # ag_send
+        pltpu.SemaphoreType.DMA((_N, parts)),  # ag_recv (bf16 into y)
+        pltpu.SemaphoreType.DMA((4, 2, parts)),  # agq_recv (int8 slots)
+    ]
+    return pl.pallas_call(
+        kernel,
+        out_shape=jax.ShapeDtypeStruct((m, h), BF16),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=2,
+            in_specs=[vmem],
+            out_specs=vmem,
+            scratch_shapes=scratch,
+        ),
+        compiler_params=pltpu.CompilerParams(
+            collective_id=COLLECTIVE_ID,
+            vmem_limit_bytes=q_vmem_bytes(m, h, q_ag) + (4 << 20),
+        ),
+        name=f"tp_all_reduce_rh_{'i8' if q_ag else 'i8rs'}-m_{m}-h_{h}-p_{parts}",
+    )
+
+
 def all_reduce(x: jax.Array, rank: jax.Array, tab: np.ndarray, mode: str = "f32",
                parts: int = 1) -> jax.Array:
     """Sum of bf16 x [rows, hidden] over the 8 cores; call under shard_map
     over the 1-D mesh whose order `tab` (layout_table) describes. rank (int32,
-    one element) is this device's mesh index. Needs supported(rows, hidden)."""
+    one element) is this device's mesh index. Needs supported(rows, hidden).
+    Modes i8 / i8rs need q_supported(rows) too; other rows run mode bf16."""
     if mode not in MODES:
         raise ValueError(f"tp_all_reduce_rh mode {mode!r} not in {MODES}")
     rows, hidden = x.shape
     if not supported(rows, hidden):
         raise ValueError(f"tp_all_reduce_rh: unsupported shape {x.shape}")
-    return _call(rows, hidden, mode, parts, False, 0.0)(
-        rank.reshape(1).astype(jnp.int32), jnp.asarray(tab), x)
+    args = (rank.reshape(1).astype(jnp.int32), jnp.asarray(tab), x)
+    if mode in Q_MODES:
+        if q_supported(rows):
+            return _call_q(rows, hidden, parts, mode == "i8")(*args)
+        mode = "bf16"
+    return _call(rows, hidden, mode, parts, False, 0.0)(*args)
 
 
 def all_reduce_add_norm(x: jax.Array, res: jax.Array, w: jax.Array, rank: jax.Array,
@@ -330,8 +582,8 @@ def all_reduce_add_norm(x: jax.Array, res: jax.Array, w: jax.Array, rank: jax.Ar
                         parts: int = 1) -> tuple[jax.Array, jax.Array]:
     """(normed, r): r = bf16(res + all_reduce(x)), normed = RMSNorm(r) * w
     (f32 math, rounded to bf16), in one Pallas call."""
-    if mode not in MODES:
-        raise ValueError(f"tp_all_reduce_rh mode {mode!r} not in {MODES}")
+    if mode not in ("f32", "bf16"):
+        raise ValueError(f"tp_all_reduce_rh add_norm mode {mode!r} not in (f32, bf16)")
     rows, hidden = x.shape
     if not supported(rows, hidden):
         raise ValueError(f"tp_all_reduce_rh: unsupported shape {x.shape}")
