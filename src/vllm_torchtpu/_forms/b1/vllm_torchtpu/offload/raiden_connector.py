@@ -729,8 +729,11 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 for chunk in range(first, stop)
             ]
 
-        for group in groups:
-            if group.sliding_window_size_in_chunks is not None:
+        # q38 DKV-E stage 2: the cached draft groups never shrink the target
+        # estimate (empty unless QWEN4_EXP_PD_DRAFT_CACHE=1).
+        draft = self.__dict__.get("_q38_draft_tier_cfg", ())
+        for index, group in enumerate(groups):
+            if group.sliding_window_size_in_chunks is not None or index in draft:
                 continue
             tpc = group.tokens_per_chunk
             first = num_local_tokens // tpc
