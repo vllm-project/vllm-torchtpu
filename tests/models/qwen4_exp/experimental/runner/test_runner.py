@@ -62,6 +62,22 @@ NEW_METHODS = {
     "_precompile_verify_fused",
     "_steady_decode_lookup",
     "_steady_walk_margin",
+    "_padded_sampling_params_uncached",
+    "_init_candidate_sampling",
+    "_samples_candidates",
+    "_local_logits",
+    "compute_selected_local_logits",
+    "_sample_spec_verify_candidates",
+    "_candidate_seed_args",
+    "_partial_request_indices",
+    "_ro_slot_group_shapes",
+    "_candidate_read_offsets",
+    "_sample_spec_verify_candidate_chunk",
+    "_precompile_candidate_verify",
+    "_substitution_in_step_inputs",
+    "_step_substitution_sources",
+    "_stage_seed_copies_late",
+    "_precompile_sampling_copies",
 }
 
 
@@ -93,11 +109,16 @@ def test_every_override_names_a_runner_method():
 def test_overridden_methods_are_called_by_the_runner():
     """Every override and added method is reached from main's runner (or
     from another override), so none is dead after a refactor on main."""
+    from vllm_torchtpu.models.qwen4_exp.experimental import inputs
+    from vllm_torchtpu.runner import kv_cache_manager
+
     sources = inspect.getsource(TPUModelRunner) + inspect.getsource(qr)
+    # The model adapter and the KV cache manager call back into the runner.
+    adapter = inspect.getsource(inputs) + inspect.getsource(kv_cache_manager)
     for name in _own_methods():
-        if name in ("load_model", "sample_tokens"):
+        if name in ("load_model", "sample_tokens", "execute_model"):
             continue  # entry points the worker calls
-        assert f"self.{name}(" in sources, name
+        assert f"self.{name}(" in sources or f"runner.{name}" in adapter, name
 
 
 # --- #2605 + #2609: post-verify read-offset update ---------------------------
@@ -226,6 +247,7 @@ def test_padded_sampling_params_reuses_until_inputs_change():
         "_upload_keyed",
         "_upload_unless_unchanged",
         "_padded_sampling_params",
+        "_padded_sampling_params_uncached",
     ):
         setattr(runner, name, getattr(Qwen38Runner, name).__get__(runner))
     cpu = torch.device("cpu")

@@ -759,6 +759,10 @@ class Qwen4ExpAdapter(ModelAdapter):
         if not plan.value("VLLM_TPU_QWEN4_FUSED_PREP"):
             return
         runner = self.runner
+        if not substitution_sources:
+            # The shared capture passes none: take Qwen38Runner's.
+            if hasattr(runner, "_step_substitution_sources"):
+                substitution_sources = runner._step_substitution_sources()
         device = runner.device
         window = _ngram_window()
         store_rows = runner.input_batch.token_ids_cpu_tensor.shape[0]
