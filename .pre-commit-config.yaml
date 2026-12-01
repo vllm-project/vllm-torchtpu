@@ -94,6 +94,15 @@ repos:
     language: script
     always_run: true
     pass_filenames: false
+  - id: check-torchtpu-internal-apis
+    name: No new internal TorchTPU APIs
+    # Ratchet against tools/torchtpu_internal_apis_baseline.txt: existing
+    # torch_tpu._internal imports, torch.tpu._* private accesses, and
+    # TORCH_TPU_INTERNAL_* env vars stay until migrated; new ones fail.
+    entry: tools/check_torchtpu_internal_apis.py
+    language: script
+    always_run: true
+    pass_filenames: false
   - id: check-b023-baseline
     name: Kernels must not gain closures over loop variables
     # Ratchet against tools/b023_baseline.txt. B023 is switched off for
