@@ -324,7 +324,7 @@ def inner_kernel(
         qkv_pad_scratch_ref: Optional VMEM scratch reference holding this tile's
             Q/K/V widened to an odd number of lane-width columns
             (`cfg.qkv_pad_scratch_shape`) so strided per-head loads hit distinct
-            VMEM banks instead of colliding on `qkv_slot_ref`'s even HBM width.
+            VMEM banks instead of colliding on `qkv_slot_ref`'s even VMEM width.
             Falls back to `qkv_slot_ref` when `None`.
         cfg: GDN configuration object.
         p_id: Optional explicit tile index. Communication-fused outer kernels
@@ -793,15 +793,16 @@ def fused_conv1d_gdn(
         gdn_prefill_mode: Chunked GDN prefill recurrence mode, a
             `GDNPrefillMode`, its string value, or `None`. `None` (the default)
             selects `"block_doubling_bf16"` for GDN when `d_k` and `d_v` are
-            multiples of the TPU lane count (covering both Qwen 3.8 and
-            Qwen 3.5) or when using a scaled `recurrent_state_format`, and
-            `"sequential"` for KDA or non-lane-aligned head dims. `"sequential"`
-            opts out to the sequential chunked kernel; `"block_doubling_bf16"`
-            and `"block_doubling_fp8"` select Schur block doubling with 16-bit
-            or 8-bit (`float8_e4m3fn`) MXU operands for supported chunk sizes
-            (`32`, `64`, or `>= 128` divisible by `128`), falling back to
-            `"sequential"` on other chunk sizes (GDN only; explicit
-            block-doubling modes raise `ValueError` under KDA or
+            multiples of the TPU lane count or when using a scaled
+            `recurrent_state_format` (raising `ValueError` if non-lane-aligned),
+            and `"sequential"` for KDA or unscaled non-lane-aligned head dims.
+            `"sequential"` opts out to the sequential chunked kernel;
+            `"block_doubling_bf16"` and `"block_doubling_fp8"` select Schur
+            block doubling with 16-bit or 8-bit (`float8_e4m3fn`) MXU operands
+            for supported chunk sizes (`32`, `64`, or `>= 128` divisible by
+            `128`), falling back to `"sequential"` for unscaled states or the
+            streamed recurrent scan for scaled states on other chunk sizes (GDN
+            only; explicit block-doubling modes raise `ValueError` under KDA or
             non-lane-aligned `d_k`/`d_v`, and `NotImplementedError` when FP8
             MXU is unavailable).
         recurrent_state_format: Optional packed storage format for the recurrent
@@ -937,6 +938,7 @@ def fused_conv1d_gdn(
     act_in_dtype = qkv.dtype
     assert a.dtype == b.dtype == qkv.dtype == act_in_dtype
 
+    explicit_prefill_mode = gdn_prefill_mode
     gdn_prefill_mode = _resolve_gdn_prefill_mode(
         gdn_prefill_mode,
         attention_mode=attention_mode,
@@ -1116,6 +1118,18 @@ def fused_conv1d_gdn(
             num_lanes=num_lanes,
             mxu_column_size=mxu_column_size,
         )
+        if (
+            mode == config.GDNMode.PER_SEQ
+            and explicit_prefill_mode is not None
+            and gdn_prefill_mode != config.GDNPrefillMode.SEQUENTIAL
+            and not cfg.use_block_doubling
+        ):
+            logger.warning_once(
+                "Requested gdn_prefill_mode=%r is unsupported for chunk_size=%d;"
+                " falling back to sequential chunked GDN.",
+                gdn_prefill_mode.value,
+                cfg.chunk_size,
+            )
 
         # Step 6: Metadata preprocessing. Will be executed multiple times per-layer
         # but will be CSEed by compiler.

@@ -31,7 +31,7 @@ from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.gdn.v3 import fp8_matmul
 
-# Upper bound for scaled FP8 columns (float8_e4m3fn max is 448).
+# Upper bound for scaled FP8 columns (1 binade headroom below e4m3fn max 448).
 _COLUMN_MAX = 256.0
 # TPU vector-register sublane count (row alignment granularity for VMEM slices).
 _SUBLANES = 8
@@ -113,7 +113,7 @@ def slot_bytes(fmt: RecurrentStateFormat, n_v: int, d_k: int, d_v: int) -> int:
 def slot_granules(
     fmt: RecurrentStateFormat, n_v: int, d_k: int, d_v: int, num_lanes: int
 ) -> int:
-    """Returns 512-byte granules (`num_lanes * 4` bytes) per sequence slot."""
+    """Returns `num_lanes * 4`-byte granules per sequence slot."""
     lane_bytes = num_lanes * 4
     total_bytes = slot_bytes(fmt, n_v, d_k, d_v)
     if total_bytes % lane_bytes != 0:
@@ -151,7 +151,7 @@ def _pow2_scale_from_amax_bf16(
 def _pow2_column_scale_bf16(
     x_bf16: jax.Array,
 ) -> tuple[jax.Array, jax.Array]:
-    """Returns exact bfloat16 power-of-two `(scale, inverse_scale)` on `-2`."""
+    """Reduces max-abs over axis `-2` (`d_k`) per column to bfloat16 pow2 scales."""
     return _pow2_scale_from_amax_bf16(jnp.max(jnp.abs(x_bf16), axis=-2, keepdims=True))
 
 
