@@ -16,9 +16,11 @@ import socket
 from unittest.mock import MagicMock, patch
 
 import pytest
+import ray.cloudpickle as cloudpickle
 from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 from vllm.config import CacheConfig
 
+from vllm_torchtpu.distributed import slicebuilder_hosts as sb
 from vllm_torchtpu.executors import ray_distributed_executor_v2 as rde2
 from vllm_torchtpu.executors.ray_distributed_executor_v2 import (
     RayDistributedExecutorV2,
@@ -1349,3 +1351,104 @@ def test_resolve_slice_host_layout_probe_timeout_and_duplicate_rejection(monkeyp
     executor2 = RayDistributedExecutorV2.__new__(RayDistributedExecutorV2)
     with pytest.raises(ValueError, match="same slicebuilder host"):
         executor2._resolve_slice_host_layout("TPU")
+
+
+@pytest.mark.parametrize(
+    "remote_resolves_driver",
+    [
+        pytest.param(False, id="driver_host_only_in_driver_hosts_file"),
+        pytest.param(True, id="driver_host_resolves_after_dns_retry"),
+    ],
+)
+def test_resolve_slice_host_layout_remote_probe_resolves_driver_host(
+    monkeypatch, remote_resolves_driver
+):
+    """Remote probes resolve the driver's self-published IPv6 slicebuilder host.
+
+    The driver validates every published host with its own resolver, so a name
+    that only its /etc/hosts knows must fail on the remote node instead.
+    """
+    driver_host, worker_host = "tpu-host-0.internal", "tpu-host-1.internal"
+    host_ips = {driver_host: "fd00::1", worker_host: "fd00::2"}
+    node0_id, node1_id = "0" * 56, "1" * 56
+    monkeypatch.delenv("LWS_LEADER_ADDRESS", raising=False)
+    monkeypatch.delenv("LWS_WORKER_INDEX", raising=False)
+    monkeypatch.setattr(sb, "_PEER_RESOLVE_RETRY_INTERVAL_S", 0.0)
+    if not remote_resolves_driver:
+        monkeypatch.setattr(sb, "_PEER_RESOLVE_TIMEOUT_S", 0.0)
+
+    on_remote = {"active": False, "driver_lookups": 0}
+
+    def _getaddrinfo(host, *args, **kwargs):
+        ip = host_ips.get(host)
+        if host == driver_host and on_remote["active"]:
+            # Remote DNS never has the driver's name, or has it after one miss.
+            on_remote["driver_lookups"] += 1
+            if not remote_resolves_driver or on_remote["driver_lookups"] == 1:
+                ip = None
+        if ip is None:
+            raise socket.gaierror(f"unknown {host}")
+        return [(socket.AF_INET6, socket.SOCK_STREAM, 6, "", (ip, 0, 0, 0))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", _getaddrinfo)
+    monkeypatch.setattr(socket, "getfqdn", lambda: worker_host)
+    monkeypatch.setattr(
+        rde2, "resolve_local_slicebuilder_host", lambda _ip: driver_host
+    )
+
+    shipped = []
+
+    def _fake_remote(fn):
+        # Ship the probe the way Ray does: pickled by value.
+        shipped.append(cloudpickle.loads(cloudpickle.dumps(fn)))
+        return probe_remote
+
+    def _run_on_remote(*args):
+        on_remote["active"] = True
+        try:
+            return shipped[0](*args)
+        finally:
+            on_remote["active"] = False
+
+    probe_remote = MagicMock()
+    probe_remote.options.return_value.remote.side_effect = _run_on_remote
+    monkeypatch.setattr(rde2.ray, "remote", _fake_remote)
+    monkeypatch.setattr(rde2.ray, "get", lambda refs, timeout: refs)
+    monkeypatch.setattr(rde2.ray, "is_initialized", lambda: True)
+    monkeypatch.setattr(
+        rde2.ray,
+        "get_runtime_context",
+        lambda: MagicMock(get_node_id=lambda: node0_id),
+    )
+    monkeypatch.setattr(
+        rde2.ray,
+        "nodes",
+        lambda: [
+            {
+                "NodeID": node0_id,
+                "NodeManagerAddress": "fd00::1",
+                "Resources": {"TPU": 4},
+                "labels": {"ray.io/tpu-worker-id": "0"},
+            },
+            {
+                "NodeID": node1_id,
+                "NodeManagerAddress": "fd00::2",
+                "Resources": {"TPU": 4},
+                "labels": {"ray.io/tpu-worker-id": "1"},
+            },
+        ],
+    )
+
+    executor = RayDistributedExecutorV2.__new__(RayDistributedExecutorV2)
+    if remote_resolves_driver:
+        layout = executor._resolve_slice_host_layout("TPU")
+        assert layout.sb_host_by_ip == {"fd00::1": driver_host, "fd00::2": worker_host}
+        assert on_remote["driver_lookups"] == 2
+    else:
+        with pytest.raises(
+            RuntimeError, match="Driver slicebuilder host 'tpu-host-0.internal'"
+        ):
+            executor._resolve_slice_host_layout("TPU")
+    probe_remote.options.return_value.remote.assert_called_once_with(
+        "fd00::2", "", driver_host
+    )

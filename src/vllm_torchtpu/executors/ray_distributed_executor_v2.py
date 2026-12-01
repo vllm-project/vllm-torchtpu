@@ -153,16 +153,20 @@ class RayDistributedExecutorV2(RayExecutorV2):
         Defines a local stdlib-only task so Ray pickles it by value and remote
         probe workers never import ``vllm``, ``torch``, or ``libtpu``. Raises
         instead of falling back, so every DP engine either derives the same
-        host layout or fails.
+        host layout or fails. Remote probes also resolve the driver's IPv6
+        slicebuilder host, which the driver can only check with its own
+        resolver.
         """
         probed: dict[str, tuple[int | None, str | None]] = {}
         remote_nodes: list[tuple[str, str]] = []
+        driver_sb_host: str | None = None
         for node_id, node_ip in nodes:
             if current_node_id is not None and node_id == current_node_id:
-                probed[node_ip] = (
-                    tpu_envs.LWS_WORKER_INDEX,
-                    resolve_local_slicebuilder_host(node_ip),
-                )
+                sb_host = resolve_local_slicebuilder_host(node_ip)
+                probed[node_ip] = (tpu_envs.LWS_WORKER_INDEX, sb_host)
+                if ":" in node_ip:
+                    # An IPv4 driver publishes its IP, which peers need not resolve.
+                    driver_sb_host = sb_host
             elif not node_id:
                 raise RuntimeError(
                     f"Ray node {node_ip} has no NodeID; cannot probe it for its "
@@ -183,7 +187,7 @@ class RayDistributedExecutorV2(RayExecutorV2):
                     scheduling_strategy=NodeAffinitySchedulingStrategy(
                         node_id=node_id, soft=False
                     ),
-                ).remote(node_ip, leader_address)
+                ).remote(node_ip, leader_address, driver_sb_host)
                 for node_id, node_ip in remote_nodes
             ]
             reported = ray.get(refs, timeout=_RAY_NODE_PROBE_TIMEOUT_S)

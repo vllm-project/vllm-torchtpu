@@ -103,17 +103,23 @@ def _unresolvable_hostnames(hosts: list[str]) -> list[str]:
         time.sleep(_PEER_RESOLVE_RETRY_INTERVAL_S)
 
 
-def make_node_identity_probe() -> Callable[[str, str], tuple[int | None, str | None]]:
+def make_node_identity_probe() -> Callable[..., tuple[int | None, str | None]]:
     """Return a stdlib-only probe closure pickled by value for remote Ray nodes.
 
     Returns ``(lws_worker_index, local_sb_host)`` without importing ``vllm``,
-    ``vllm_torchtpu``, ``torch``, or ``libtpu`` on remote probe workers.
+    ``vllm_torchtpu``, ``torch``, or ``libtpu`` on remote probe workers. Given
+    ``verify_host`` (the driver's slicebuilder host), first raises
+    ``ValueError`` unless this node resolves it to a non-loopback address,
+    retrying for up to ``_PEER_RESOLVE_TIMEOUT_S``.
     """
 
-    def _probe(ip: str, leader_address: str) -> tuple[int | None, str | None]:
+    def _probe(
+        ip: str, leader_address: str, verify_host: str | None = None
+    ) -> tuple[int | None, str | None]:
         import ipaddress as _ipaddress
         import os as _os
         import socket as _socket
+        import time as _time
 
         loopback_names = (
             "localhost",
@@ -130,9 +136,6 @@ def make_node_identity_probe() -> Callable[[str, str], tuple[int | None, str | N
                     worker_idx = parsed
             except ValueError:
                 worker_idx = None
-
-        if ":" not in ip:
-            return worker_idx, ip
 
         def _norm(addr: str) -> str:
             raw = addr.strip().strip("[]").split("%", 1)[0]
@@ -162,6 +165,21 @@ def make_node_identity_probe() -> Callable[[str, str], tuple[int | None, str | N
                 if target_ip is None or addr_norm == target_ip:
                     return True
             return False
+
+        if verify_host:
+            deadline = _time.monotonic() + _PEER_RESOLVE_TIMEOUT_S
+            while not _resolves(verify_host):
+                if _time.monotonic() >= deadline:
+                    raise ValueError(
+                        f"Driver slicebuilder host {verify_host!r} does not "
+                        f"resolve to a non-loopback address from {ip!r} after "
+                        f"{_PEER_RESOLVE_TIMEOUT_S:.0f}s; every slice host must "
+                        "be resolvable through DNS shared by all peers."
+                    )
+                _time.sleep(_PEER_RESOLVE_RETRY_INTERVAL_S)
+
+        if ":" not in ip:
+            return worker_idx, ip
 
         norm_ip = _norm(ip)
         leader = leader_address.strip()
