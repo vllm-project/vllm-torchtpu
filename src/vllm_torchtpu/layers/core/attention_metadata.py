@@ -371,6 +371,13 @@ def stage_h2d_upload(runner: Any, host: torch.Tensor) -> torch.Tensor:
     return host.to(runner.device, non_blocking=True)
 
 
+def retain_h2d_source(runner: Any, host: torch.Tensor) -> None:
+    """Keep `host` alive until the runner's next input-staging fence has been
+    synchronized, for a host tensor that code outside the runner may upload
+    with `non_blocking=True` (see `stage_h2d_upload`)."""
+    runner._unfenced_h2d_sources.append((host, _noop_release))
+
+
 def zeros_h2d_source(
     runner: Any,
     numel: int,
