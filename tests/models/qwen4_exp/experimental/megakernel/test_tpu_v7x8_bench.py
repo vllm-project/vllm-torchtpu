@@ -25,7 +25,7 @@ import time
 from typing import Any
 
 _THIS_DIR = str(pathlib.Path(__file__).resolve().parent)
-_REPO_ROOT = pathlib.Path(__file__).resolve().parents[6]
+_REPO_ROOT = pathlib.Path(__file__).resolve().parents[5]
 _SRC_DIR = str(_REPO_ROOT / "src")
 for _p in (_SRC_DIR, _THIS_DIR):
     if _p not in sys.path:

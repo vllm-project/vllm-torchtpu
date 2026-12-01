@@ -64,7 +64,13 @@ def _check_megakernel_portability(pkg_root: Path) -> None:
     forbidden_roots = {"vllm", "vllm_torchtpu", "torch"}
     allowed_external_roots = sys.stdlib_module_names | {"jax", "numpy"}
 
-    py_files = sorted(pkg_root.rglob("*.py"))
+    # runtime/ (the PyTorch/vLLM bridge) and envs.py moved in beside the
+    # library; they were never part of the portable core.
+    py_files = sorted(
+        p
+        for p in pkg_root.rglob("*.py")
+        if not p.relative_to(pkg_root).as_posix().startswith(("runtime/", "envs.py"))
+    )
     rel_paths = {p.relative_to(pkg_root).as_posix() for p in py_files}
     required_modules = _derive_required_modules(pkg_root, py_files, rel_paths)
     assert len(required_modules) > 1

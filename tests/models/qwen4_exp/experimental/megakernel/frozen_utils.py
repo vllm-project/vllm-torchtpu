@@ -25,7 +25,7 @@ from typing import Any
 
 import pytest
 
-_REPO_ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), *[".."] * 6))
+_REPO_ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), *[".."] * 5))
 DEFAULT_FROZEN_DIR = os.path.join(_REPO_ROOT_DIR, "frozen_qwen35")
 FROZEN_MK_SHA256 = "db407b8fb41a9365bdb54c8bb4a9c7992167f642d75dcd04bab0d7d18293125a"
 FROZEN_PIO_SHA256 = "5acd73afccb9cea48382138f1428af2d1f1df5b43faa8817e0a8ed962d28bef6"

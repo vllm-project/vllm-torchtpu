@@ -119,7 +119,7 @@ def test_vmem_cuts_bitwise(case):
         + " --xla_force_host_platform_device_count=8"
     )
     env["JAX_PLATFORMS"] = "cpu"
-    root = str(pathlib.Path(__file__).resolve().parents[6])
+    root = str(pathlib.Path(__file__).resolve().parents[5])
     env["PYTHONPATH"] = os.pathsep.join([root, env.get("PYTHONPATH", "")])
     r = subprocess.run(
         [sys.executable, os.path.abspath(__file__), case],
