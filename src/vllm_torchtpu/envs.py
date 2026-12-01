@@ -10,6 +10,8 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     TPU_DEEPSEEK_V41_CED: bool = False
     TPU_DEEPSEEK_V41_CED_IDENTITY_REPLAY: bool = True
+    TPU_DEEPSEEK_V41_CED_PREFIX_IDENTITY: bool = False
+    TPU_DEEPSEEK_V41_CED_LOCAL_BUCKET_MAX: int = 0
     TPU_DEEPSEEK_V41_ENGRAM_FUSED_HASH: bool = True
     TPU_DEEPSEEK_V41_ENGRAM_MASKS_IN_HASH: bool = True
     TPU_DEEPSEEK_V41_ENGRAM_INT32_SLOT_WRITE: bool = True
@@ -18,6 +20,7 @@ if TYPE_CHECKING:
     TPU_DEEPSEEK_V41_INDEXER_SCHEDULE: str = "identity"
     TPU_DEEPSEEK_V41_IMPL: str = "v2"
     TPU_DEEPSEEK_V41_ENGRAM_CPU_OFFLOAD: bool = False
+    TPU_DEEPSEEK_V41_ENGRAM_SHM_SHARE_KEY: str = ""
     TPU_DEEPSEEK_V41_ENGRAM_HBM: str = "auto"
     TPU_DEEPSEEK_V41_DECODE_FUSION: str = "auto"
     TPU_DEEPSEEK_V41_INDEXER_ISSUE_DEPTH: int | None = None
@@ -25,6 +28,8 @@ if TYPE_CHECKING:
     TPU_DEEPSEEK_V41_MHC_RESIDENT_GATES: bool = True
     TPU_DEEPSEEK_V41_MHC_EARLY_PREP: bool = True
     TPU_DEEPSEEK_V41_MHC_SHIFTED_T16: bool = True
+    TPU_DEEPSEEK_V41_MHC_PAD_SMALL_T: bool = False
+    TPU_DEEPSEEK_V41_ENGRAM_ASYNC_DEVICE_HASH: bool = False
     TPU_DEEPSEEK_V41_DSPARK_PALLAS_LOGITS: bool = True
     TPU_DEEPSEEK_V41_BLOCKED_ROPE_GATHER: bool = True
     TPU_DEEPSEEK_V41_QB_ROPE_EXACT_ROWS: bool = True
@@ -193,6 +198,9 @@ if TYPE_CHECKING:
     VLLM_TORCHTPU_IPC_KEY: str = ""
     TPU_SHARDED_LOAD_SYNC_EVERY: int = 512
     VLLM_TPU_MXFP4_DEVICE_DEQUANT: bool = True
+    VLLM_TPU_MXFP4_PREPARE_CHUNK_EXPERTS: int = 8
+    VLLM_TPU_MXFP4_PREPARE_LOG_HBM: bool = False
+    VLLM_TPU_MXFP4_RELEASE_UNPADDED_SCALES: bool = False
     VLLM_TPU_DEBUG_PCP_LAYOUT: bool = False
     TPU_LOCAL_RANK_OFFSET: int = 0
     DEBUG_TPU_LOCAL_RANK_OFFSET: int = 0
@@ -466,6 +474,23 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_DEEPSEEK_V41_CED_IDENTITY_REPLAY": env_bool(
         "TPU_DEEPSEEK_V41_CED_IDENTITY_REPLAY", default=True
     ),
+    # CED: also take the identity path when the decoder keeps the first `kept`
+    # rows in place and pads to the full token bucket, for example 3 decode
+    # rows in bucket 4. The padding rows then carry the encoder's padding rows
+    # instead of copies of the last row; both are masked and never sampled.
+    # Saves the eager index upload, four row gathers and the index_copy
+    # scatter of every such step. Real rows are unchanged.
+    "TPU_DEEPSEEK_V41_CED_PREFIX_IDENTITY": env_bool(
+        "TPU_DEEPSEEK_V41_CED_PREFIX_IDENTITY", default=False
+    ),
+    # CED with DP: for a token bucket of at most this many tokens, every DP
+    # rank runs the decoder at the full bucket without the Gloo all-reduce
+    # that agrees on the decoder bucket. The bucket itself is already the
+    # same on every rank, so the ranks still agree. 0 keeps the all-reduce
+    # for every bucket. Example: 8 skips it for decode buckets 4 and 8.
+    "TPU_DEEPSEEK_V41_CED_LOCAL_BUCKET_MAX": env_int(
+        "TPU_DEEPSEEK_V41_CED_LOCAL_BUCKET_MAX", default=0
+    ),
     # Engram n-gram hash on device as one fused program with exact 64-bit
     # arithmetic on uint32 pairs (kernels/engram_hash.py), instead of the
     # eager int64 torch ops XLA emulates op by op. Hash ids are unchanged.
@@ -511,6 +536,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Opt-in (default False) to trade a small host-staging overhead for HBM.
     "TPU_DEEPSEEK_V41_ENGRAM_CPU_OFFLOAD": env_bool(
         "TPU_DEEPSEEK_V41_ENGRAM_CPU_OFFLOAD", default=False
+    ),
+    # With --engram-config '{"dp_shared_memory": true}', a non-empty key makes
+    # every vLLM instance on the host that uses the same key and checkpoint map
+    # ONE /dev/shm copy of the Engram tables, instead of one copy per instance
+    # (189 GiB per copy for DeepSeek-V4.1-Flash). The first instance creates and
+    # fills the named files /dev/shm/vllm_engram_shared_<key>_<n>_<bytes> and
+    # marks each complete with a ".ready" file; a later instance maps a complete
+    # file and skips writing it. The files are not unlinked, so they live until
+    # /dev/shm is cleared. Empty (default): one private, unlinked copy per
+    # instance.
+    "TPU_DEEPSEEK_V41_ENGRAM_SHM_SHARE_KEY": env_str(
+        "TPU_DEEPSEEK_V41_ENGRAM_SHM_SHARE_KEY", default=""
     ),
     # With Engram CPU offload and head-sharded host tables (dp_shared_memory
     # off, or its /dev/shm fallback), serve Engram layers from an HBM copy of
@@ -569,6 +606,23 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # only the drafter's rounding.
     "TPU_DEEPSEEK_V41_MHC_SHIFTED_T16": env_bool(
         "TPU_DEEPSEEK_V41_MHC_SHIFTED_T16", default=True
+    ),
+    # Shifted mHC: pad a token count that is not a multiple of 16 (decode
+    # buckets 4 and 8) with zero rows to the next multiple of 16 and run the
+    # fused kernel, instead of the unfused JAX fallback that XLA emits as many
+    # small ops per layer. Real rows get the fused kernel's rounding (the
+    # rounding of every prefill step) instead of the fallback's.
+    "TPU_DEEPSEEK_V41_MHC_PAD_SMALL_T": env_bool(
+        "TPU_DEEPSEEK_V41_MHC_PAD_SMALL_T", default=False
+    ),
+    # Engram with host tables under async scheduling: in a decode step whose
+    # input tokens are still being sampled on the device, compute the Engram
+    # hashes on the device instead of waiting for the tokens' copy to the
+    # host before the step dispatches anything. The encoder head (the layers
+    # before the first Engram layer) is then enqueued first, and the hash
+    # download waits after it. Same hash ids.
+    "TPU_DEEPSEEK_V41_ENGRAM_ASYNC_DEVICE_HASH": env_bool(
+        "TPU_DEEPSEEK_V41_ENGRAM_ASYNC_DEVICE_HASH", default=False
     ),
     # DSpark decode sampler: compute the drafter's BF16 base logits with the
     # Pallas full-K head (kernels/logits_head.py) instead of the XLA dot.
@@ -1278,6 +1332,21 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Dequantize and pad MXFP4 expert weights on the TPU, where they already
     # sit after loading, instead of round-tripping them through host memory.
     "VLLM_TPU_MXFP4_DEVICE_DEQUANT": env_bool("VLLM_TPU_MXFP4_DEVICE_DEQUANT", True),
+    # Experts per slice when MXFP4 expert weights are prepared on the TPU
+    # (dequantize, pad, requantize). Bounds the device memory of the
+    # intermediates to that many experts; the result is bit-identical for any
+    # value. 0 prepares the whole layer at once.
+    "VLLM_TPU_MXFP4_PREPARE_CHUNK_EXPERTS": env_int(
+        "VLLM_TPU_MXFP4_PREPARE_CHUNK_EXPERTS", 8
+    ),
+    # Log device memory before and after each MXFP4 expert layer is prepared.
+    "VLLM_TPU_MXFP4_PREPARE_LOG_HBM": env_bool("VLLM_TPU_MXFP4_PREPARE_LOG_HBM"),
+    # Free the unpadded float32 MXFP4 expert scales of a fused EP layer once
+    # the row-padded copies the kernel reads exist (1.1 GiB per device for
+    # DeepSeek-V4.1-Flash at EP4).
+    "VLLM_TPU_MXFP4_RELEASE_UNPADDED_SCALES": env_bool(
+        "VLLM_TPU_MXFP4_RELEASE_UNPADDED_SCALES"
+    ),
     # Log the PCP sequence layout window on every step.
     "VLLM_TPU_DEBUG_PCP_LAYOUT": env_bool("VLLM_TPU_DEBUG_PCP_LAYOUT"),
     # Added to every worker's local rank when it binds to a physical chip.

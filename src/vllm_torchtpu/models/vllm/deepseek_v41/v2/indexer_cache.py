@@ -120,8 +120,8 @@ class IndexerCache(NativeCacheView, upstream.DeepseekV4IndexerCache):
 
     def __init__(self, *args, **kwargs):
         config = get_current_vllm_config()
-        if getattr(config, "kv_transfer_config", None) is not None:
-            raise ValueError("Packed FP8 Index-K does not support external KV transfer")
+        # Stage-3 transfer moves Index-K pages as whole packed FP8 owner rows
+        # (see the DSv4.1 Index-K pools in raiden/pool_manifest.py).
         if getattr(config.cache_config, "kv_offloading_size", 0):
             raise ValueError("Packed FP8 Index-K does not support external KV offload")
         indexer_uses_fp4(config)

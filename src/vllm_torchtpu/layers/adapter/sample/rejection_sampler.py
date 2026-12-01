@@ -70,6 +70,8 @@ class RejectionSampler:
         accept_u: torch.Tensor | None = None,
         recover_u: torch.Tensor | None = None,
         do_sampling: bool = False,
+        draft_logits: torch.Tensor | None = None,
+        draft_valid: torch.Tensor | None = None,
         use_top_k: bool = True,
         use_top_p: bool = True,
     ) -> torch.Tensor:
@@ -87,6 +89,8 @@ class RejectionSampler:
             accept_u=accept_u,
             recover_u=recover_u,
             do_sampling=do_sampling,
+            draft_logits=draft_logits,
+            draft_valid=draft_valid,
             use_top_k=use_top_k,
             use_top_p=use_top_p,
         )
@@ -106,6 +110,8 @@ class RejectionSampler:
         accept_u: torch.Tensor | None = None,
         recover_u: torch.Tensor | None = None,
         do_sampling: bool = False,
+        draft_logits: torch.Tensor | None = None,
+        draft_valid: torch.Tensor | None = None,
         use_top_k: bool = True,
         use_top_p: bool = True,
     ) -> torch.Tensor:
@@ -129,6 +135,12 @@ class RejectionSampler:
           recover_u: Uniform random values used to sample recovered tokens.
           do_sampling: Whether to use probabilistic rejection sampling. False
             keeps the existing greedy rejection path.
+          draft_logits: Optional pre-temperature draft logits [num_tokens,
+            vocab] of drafts SAMPLED from softmax(draft_logits / T) (DSpark
+            TPU_DSPARK_SAMPLED_DRAFT). With them the accept test is
+            u * q(x) <= p(x) and a rejection resamples from max(0, p - q);
+            rows with draft_valid False keep the greedy-draft (q = delta) test.
+          draft_valid: [num_tokens] bool, required with draft_logits.
           use_top_k: False when no row applies top-k, so its search is left
             out (see apply_top_k_top_p).
           use_top_p: False when no row applies top-p, so its search is left
@@ -165,6 +177,8 @@ class RejectionSampler:
                 recover_u,
                 self.synthetic_conditional_rates,
                 self.synthetic_mode,
+                draft_logits,
+                draft_valid,
                 use_top_k=use_top_k,
                 use_top_p=use_top_p,
             )
@@ -482,6 +496,8 @@ def _random_rejection_sample_with_segment(
     recover_u: torch.Tensor,
     synthetic_conditional_rates: torch.Tensor | None,
     synthetic_mode: bool,
+    draft_logits: torch.Tensor | None = None,
+    draft_valid: torch.Tensor | None = None,
     *,
     use_top_k: bool,
     use_top_p: bool,
@@ -513,10 +529,28 @@ def _random_rejection_sample_with_segment(
     target_token_probs = target_probs.gather(
         -1, safe_draft_token_ids.unsqueeze(-1)
     ).squeeze(-1)
+    draft_probs = None
     if synthetic_mode:
         assert synthetic_conditional_rates is not None
         conditional_rates = synthetic_conditional_rates[group_indices.to(torch.int64)]
         accepted = accept_u < conditional_rates
+    elif draft_logits is not None:
+        # Sampled drafts (x ~ q = softmax(draft_logits / T)): Leviathan test
+        # u < p(x) / q(x), written as u * q(x) <= p(x). Rows whose cached
+        # draft logits do not belong to this draft keep q = delta(x).
+        assert draft_valid is not None
+        draft_probs = torch.softmax(
+            draft_logits.to(torch.float32)
+            / (temperatures.to(torch.float32) + TEMPERATURE_EPS),
+            dim=-1,
+        )
+        draft_token_q = draft_probs.gather(
+            -1, safe_draft_token_ids.unsqueeze(-1)
+        ).squeeze(-1)
+        draft_token_q = torch.where(
+            draft_valid, draft_token_q, torch.ones_like(draft_token_q)
+        )
+        accepted = target_token_probs >= accept_u * draft_token_q
     else:
         accepted = target_token_probs >= accept_u
     accepted = accepted & valid_draft_token_ids
@@ -536,6 +570,15 @@ def _random_rejection_sample_with_segment(
         torch.tensor(0.0, dtype=target_probs.dtype, device=device),
         target_probs,
     )
+    if draft_probs is not None:
+        # Residual max(0, p - q) for sampled drafts (q = delta(x) rows keep
+        # the masked p above).
+        assert draft_valid is not None
+        recovered_dist = torch.where(
+            (draft_valid & valid_draft_token_ids).unsqueeze(-1),
+            torch.clamp(target_probs - draft_probs, min=0.0),
+            recovered_dist,
+        )
     recover_u = torch.clamp(
         recover_u,
         min=torch.finfo(target_probs.dtype).tiny,

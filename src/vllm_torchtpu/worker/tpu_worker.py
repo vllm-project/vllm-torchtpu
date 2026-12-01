@@ -585,9 +585,14 @@ class TPUWorker(WorkerBase):
     def execute_dummy_batch(self) -> None:
         """Run an idle DP step with the same collective pattern as active DP."""
         runner = self.model_runner
+        timing = os.environ.get("TPU_DUMMY_STEP_TIMING") == "1"
+        t0 = time.perf_counter() if timing else 0.0
         bucket, target_num_chunks = runner._dp_coordinated_step(
             0, 0, needs_draft_proposals=False
         )
+        if timing:
+            t1 = time.perf_counter()
+            self._dummy_timing = getattr(self, "_dummy_timing", [])
         if bucket is None:
             # TPU compiles exact token buckets, so the idle-engine dummy must
             # use one of the precompiled model-forward shapes.
@@ -602,6 +607,20 @@ class TPUWorker(WorkerBase):
         # Single DP-EP pairing entry: all target dummy forwards, then all draft
         # dummy forwards, in the runner that owns the state.
         runner._run_dp_idle_pairing(bucket, target_num_chunks)
+        if timing:
+            t2 = time.perf_counter()
+            self._dummy_timing.append((t1 - t0, t2 - t1, bucket, target_num_chunks))
+            if len(self._dummy_timing) >= 200:
+                xs = self._dummy_timing
+                self._dummy_timing = []
+                wait = sorted(x[0] for x in xs)[len(xs) // 2] * 1000
+                pair = sorted(x[1] for x in xs)[len(xs) // 2] * 1000
+                logger.info(
+                    "[dummy-step timing] n=%d median coordination wait %.2f ms, "
+                    "idle pairing issue %.2f ms, buckets=%s chunks=%s",
+                    len(xs), wait, pair,
+                    sorted({x[2] for x in xs}), sorted({x[3] for x in xs}),
+                )
 
     def profile(
         self,
@@ -728,6 +747,7 @@ class TPUWorker(WorkerBase):
         # allocator keeps their pages. Return them before initialize_from_config,
         # where a KV connector may allocate its host store.
         _release_free_host_heap()
+        self._log_device_memory("after load_model")
 
     def compile_or_warm_up_model(self) -> CompilationTimes:
         start = time.perf_counter()
@@ -750,7 +770,23 @@ class TPUWorker(WorkerBase):
         CacheArtifactManager.clear()
         gc_policy.arm_after_warmup()
         _release_free_host_heap()
+        self._log_device_memory("after compile_or_warm_up_model")
         return CompilationTimes(language_model=compilation_time, encoder=0.0)
+
+    def _log_device_memory(self, stage: str) -> None:
+        """Log this worker's TPU memory at a start-up stage.
+
+        Enabled by VLLM_TPU_MXFP4_PREPARE_LOG_HBM, which also logs the memory
+        around each MXFP4 expert layer's preparation, so one variable shows
+        where device memory goes from weight loading to serving.
+        """
+        if envs.VLLM_TPU_MXFP4_PREPARE_LOG_HBM:
+            logger.info(
+                "Device memory %s | rank=%s | %s",
+                stage,
+                self.rank,
+                utils.device_memory_summary(),
+            )
 
     def reload_kernels(self, modules: list[str] | None = None) -> dict:
         """Kernel-iteration hot-reload: re-import the reloadable kernel
@@ -798,6 +834,9 @@ class TPUWorker(WorkerBase):
         self.cache_config.num_gpu_blocks = kv_cache_config.num_blocks
         ensure_kv_transfer_initialized(self.vllm_config, kv_cache_config)
         self.model_runner.initialize_kv_cache(kv_cache_config)
+        self._log_device_memory(
+            f"after KV cache allocation ({kv_cache_config.num_blocks} blocks)"
+        )
 
     def get_node_kv_ip_port(self) -> tuple[int, str, int]:
         node_id = dist_utils.get_node_id()

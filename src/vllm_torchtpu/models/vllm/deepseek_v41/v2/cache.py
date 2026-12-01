@@ -57,6 +57,8 @@ def reserve_scale_companion(vllm_config, available: int, *, auto: bool = False) 
         quantum = 1 << max(0, available.bit_length() - 6)
         available = available // quantum * quantum
     main_budget = available * (ROW_BYTES // 4) // (ROW_BYTES // 4 + 1)
+    if envs.TPU_USE_RAIDEN_KV_CACHE_MANAGER:
+        return min(main_budget, SPARSECORE_MAX_POOL_BYTES)
     if main_budget < SPARSECORE_MAX_POOL_BYTES + SPARSECORE_MIN_SECOND_BANK_BYTES:
         return min(main_budget, SPARSECORE_MAX_POOL_BYTES)
     return min(
@@ -72,6 +74,14 @@ class MaterializedNativeKVCache:
     native_raw_cache: dict[str, RawCachePool] = field(default_factory=dict)
     native_cache_layouts: dict[str, tuple] = field(default_factory=dict)
     scale_pools: dict[str, RawCachePool] = field(default_factory=dict)
+    # Attention modules resolved to the CSA2 kernels. Their SWA companions are
+    # written in token pairs (`write_swa_word_pool`): tokens 2p and 2p + 1 of
+    # a page share four 512-byte word rows, not two 1024-byte token rows.
+    csa2_layers: frozenset[str] = frozenset()
+    # SWA cache layers whose module carries `_tpu_swa_words=True`: the exact
+    # per-layer flag `PagedCacheRows.write` branches on. With an FP8 KV cache
+    # every V4.1 layer sets it; other layers write token-major 1024-byte rows.
+    swa_word_layers: frozenset[str] = frozenset()
 
 
 def native_cache_view(raw, shape, dtype, block_stride_bytes, offset_bytes):
@@ -95,6 +105,8 @@ def materialize_upstream_kv_cache(
     layout,
     *,
     word_rows=False,
+    csa2_layers: frozenset[str] = frozenset(),
+    swa_word_layers: frozenset[str] = frozenset(),
 ) -> MaterializedNativeKVCache:
     """Keep upstream placements, with one TPU input per shared physical region."""
     from vllm_torchtpu.kv_cache_materializer import layer_to_pool_index
@@ -146,9 +158,16 @@ def materialize_upstream_kv_cache(
             for bank in pair
         ]
     else:
+        pool_rows = pool_bytes // ROW_BYTES
+        if word_rows and envs.TPU_USE_RAIDEN_KV_CACHE_MANAGER:
+            # Pad the leading row dimension to a multiple of 1024 so 1D FP32
+            # CSA2 scale companions (which TPU tiles to 1024 elements) have
+            # zero device-side tile padding and satisfy Raiden's
+            # `physical_size % major_dim_size == 0` invariant for any block count.
+            pool_rows = ((pool_rows + 1023) // 1024) * 1024
         raw_tensors = [
             torch.zeros(
-                (pool_bytes // ROW_BYTES, ROW_WORDS) if word_rows else (pool_bytes,),
+                (pool_rows, ROW_WORDS) if word_rows else (pool_bytes,),
                 dtype=torch.int32 if word_rows else torch.int8,
                 device=device,
             )
@@ -224,6 +243,8 @@ def materialize_upstream_kv_cache(
         native_raw_cache=native_raw_cache,
         native_cache_layouts=native_cache_layouts,
         scale_pools=scale_pools,
+        csa2_layers=frozenset(csa2_layers),
+        swa_word_layers=frozenset(swa_word_layers),
     )
 
 
