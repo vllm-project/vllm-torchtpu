@@ -113,6 +113,12 @@ PATCHES = (
         "vllm_torchtpu.core.divergent_hybrid_hits:patch_divergent_hybrid_hits",
         _ENGINE,
     ),
+    # q38 DKV-E (P-E2) producer draft-KV caching and (stage 2) its host-tier
+    # lookup and load window in the connector scheduler (inert unless
+    # QWEN4_EXP_PD_DRAFT_CACHE=1; nothing installs on a decode, whose specs
+    # carry no F2 draft bucket).
+    Patch("vllm_torchtpu.core.producer_draft_cache:patch_producer_draft_cache", _ENGINE),
+    Patch("vllm_torchtpu.core.producer_draft_cache:patch_draft_tier", ("engine_core",)),
     # After the retention patch: wraps its _release.
     Patch(
         "vllm_torchtpu.core.prefix_cache_policy:patch_demote_stale_checkpoints",

@@ -39,11 +39,17 @@ _PATCH_FLAG = "_tpu_divergent_hybrid_hits_patch"
 def _token_groups(kv_cache_config) -> list[int]:
     from vllm.v1.kv_cache_interface import MambaSpec
 
+    from .producer_draft_cache import draft_group_ids
+
+    # q38 DKV-E: the producer's cached draft groups never set the target hit
+    # (empty unless QWEN4_EXP_PD_DRAFT_CACHE made them cacheable).
+    draft = set(draft_group_ids(kv_cache_config))
     return [
         gid
         for gid, group in enumerate(kv_cache_config.kv_cache_groups)
         if group.kv_cache_spec.prefix_cacheable
         and not isinstance(group.kv_cache_spec, MambaSpec)
+        and gid not in draft
     ]
 
 
@@ -81,7 +87,13 @@ def divergent_local_hit(manager, request):
     token_groups = _token_groups(config)
     hit = min(per_group[gid] for gid in token_groups)
     if hit <= 0:
-        return manager.empty_kv_cache_blocks, 0, 0, False
+        # q38 DKV-E stage 2 (gap a): the draft's own run is filled on a target
+        # miss too (the target may come from the host tier; allocate_slots
+        # trims the draft to Hp, 0 without external tokens). No-op without the
+        # E state.
+        from .producer_draft_cache import fill_draft_blocks
+
+        return fill_draft_blocks(manager, request, manager.empty_kv_cache_blocks, max_length), 0, 0, False
     blocks = []
     diverged = False
     managers = coordinator.single_type_managers
@@ -99,7 +111,12 @@ def divergent_local_hit(manager, request):
         else:
             del group_blocks[cdiv(hit, managers[gid].block_size) :]
         blocks.append(group_blocks)
-    return manager.create_kv_cache_blocks(tuple(blocks)), hit, 0, diverged
+    result = manager.create_kv_cache_blocks(tuple(blocks))
+    # q38 DKV-E: the cached draft groups keep their own run (trimmed to Hp at
+    # allocation, core/producer_draft_cache); no-op without its state.
+    from .producer_draft_cache import fill_draft_blocks
+
+    return fill_draft_blocks(manager, request, result, max_length), hit, 0, diverged
 
 
 def patch_divergent_hybrid_hits() -> None:
