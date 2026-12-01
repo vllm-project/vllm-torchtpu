@@ -34,6 +34,8 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.models.qwen3_5.kernels.row_tiles import pad_rows, row_tile, trim_rows
+
 
 def _norm(x, w, eps):
     var = jnp.mean(x * x, axis=-1, keepdims=True)
@@ -95,18 +97,6 @@ def _kernel(
 MAX_Q_BLOCK_ELEMENTS = 1 << 20
 
 
-def legal_tile(rows: int, cap: int) -> int:
-    """The largest multiple of 8 up to ``cap`` dividing ``rows``, else ``rows``.
-
-    A block equal to the full dimension is always legal, which covers row
-    counts such as 13 or 36 that have no multiple-of-8 divisor.
-    """
-    for t in range(min(cap, rows), 7, -1):
-        if rows % t == 0 and t % 8 == 0:
-            return t
-    return rows
-
-
 @functools.partial(
     jax.jit,
     static_argnames=("heads", "kv_heads", "dim", "rot", "eps", "tile", "interpret"),
@@ -128,16 +118,17 @@ def qk_norm_rope_gate(
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     tokens = q_gate.shape[0]
     vmem_tile_cap = max(8, MAX_Q_BLOCK_ELEMENTS // max(heads * dim, 1))
-    tile = legal_tile(tokens, min(tile, vmem_tile_cap))
+    tile, rows = row_tile(tokens, min(tile, vmem_tile_cap))
+    q_gate, k, cos_sin = pad_rows(rows, q_gate, k, cos_sin)
     kernel = functools.partial(
         _kernel, heads=heads, kv_heads=kv_heads, dim=dim, rot=rot, eps=eps
     )
     out_shape = (
-        jax.ShapeDtypeStruct((tokens, heads * dim), q_gate.dtype),
-        jax.ShapeDtypeStruct((tokens, kv_heads * dim), k.dtype),
-        jax.ShapeDtypeStruct((tokens, heads * dim), q_gate.dtype),
+        jax.ShapeDtypeStruct((rows, heads * dim), q_gate.dtype),
+        jax.ShapeDtypeStruct((rows, kv_heads * dim), k.dtype),
+        jax.ShapeDtypeStruct((rows, heads * dim), q_gate.dtype),
     )
-    if tile == tokens:
+    if tile == rows:
         vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
         call = pl.pallas_call(
             kernel,
@@ -153,7 +144,7 @@ def qk_norm_rope_gate(
         k_out_spec = pl.BlockSpec((tile, kv_heads * dim), lambda i: (i, 0))
         call = pl.pallas_call(
             kernel,
-            grid=(tokens // tile,),
+            grid=(rows // tile,),
             out_shape=out_shape,
             in_specs=[
                 pl.BlockSpec((tile, heads * 2 * dim), lambda i: (i, 0)),
@@ -167,13 +158,15 @@ def qk_norm_rope_gate(
             name="qk_norm_rope_gate",
             interpret=pltpu.InterpretParams() if interpret else False,
         )
-    return call(
+    outs = call(
         q_gate,
         k,
         q_w.reshape(1, dim).astype(jnp.float32),
         k_w.reshape(1, dim).astype(jnp.float32),
         cos_sin.astype(jnp.float32),
     )
+    q, k_out, gate = trim_rows(tokens, *outs)
+    return q, k_out, gate
 
 
 def reference(
