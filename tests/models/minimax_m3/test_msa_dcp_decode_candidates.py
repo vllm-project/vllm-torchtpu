@@ -173,7 +173,6 @@ def test_wide_4bit_groups_match_256_page_groups():
     )
 
 
-@pytest.mark.parametrize("cache_kind", ["fp4"])
 @pytest.mark.parametrize("rank", [0, 1])
 @pytest.mark.parametrize(
     "ctx_lens",
@@ -185,14 +184,14 @@ def test_wide_4bit_groups_match_256_page_groups():
         [16_300, 16_400, 300],
     ],
 )
-def test_packed_steps_match_scores_then_picks(ctx_lens, rank, cache_kind):
+def test_packed_steps_match_scores_then_picks(ctx_lens, rank):
     """Decode steps of several requests over 4-bit pages score every tile's
     page chunks packed into full steps (`msa_indexer._kernel_packed`): the
     candidates of the block scores, bit for bit."""
     dcp, max_seqs = 2, 8
     q_lens = [8] * len(ctx_lens)
     index_q, cache, seq_lens, tables, cu_q, num_seqs, num_real = _case(
-        q_lens, ctx_lens, 1024, cache_kind, 3, rank + len(ctx_lens), max_seqs
+        q_lens, ctx_lens, 1024, "fp4", 3, rank + len(ctx_lens), max_seqs
     )
     assert msa._wide_decode_scores(index_q, cache, seq_lens, tables, 1) > 1
     num_tokens = index_q.shape[0]

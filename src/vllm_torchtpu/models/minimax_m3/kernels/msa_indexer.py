@@ -347,17 +347,14 @@ def _transposed_keys(buf, p, live, dtype, folded, masked):
 
 
 def _chunk_maxima_t(
-    q_pair, buf, first, chunk, live, issue, *, dtype, folded, left_live=None
+    q_pair, buf, first, chunk, live, issue, *, dtype, folded
 ) -> jax.Array:
     """``[Bq, chunk]`` block maxima of the pages ``buf[first : first + chunk]``
     with the scores computed transposed, ``[2 Bq, tokens]``: the MXU result
     is ``2 Bq`` rows rather than ``chunk * S / 2``, the dim-major keys its
     weights. A folded 4-bit page's per-token scales are a lane vector (the
     page's last word row), applied by a sublane broadcast. `issue(j)` runs
-    among the keys of page pair ``j``. With `left_live` (the two halves of
-    the chunk belong to different requests, each half its own query rows in
-    `q_pair`) left pages from `left_live` on are masked as right ones from
-    `live` on.
+    among the keys of page pair ``j``.
     """
     rows = buf.shape[1]
     half = chunk // 2
@@ -369,10 +366,7 @@ def _chunk_maxima_t(
         for side, p in enumerate((first + j, first + half + j)):
             # Only the right page of a pair can be past the end while its
             # partner is not.
-            if side == 0 and left_live is not None:
-                pair.append(_transposed_keys(buf, p, left_live, dtype, folded, True))
-            else:
-                pair.append(_transposed_keys(buf, p, live, dtype, folded, side == 1))
+            pair.append(_transposed_keys(buf, p, live, dtype, folded, side == 1))
             if folded:
                 # Unmasked (AOT c48 decode body 5.88 -> 5.32 bundles per page):
                 # the writer zeroes unwritten slots' scales (`msa_write`), and
@@ -789,7 +783,10 @@ def _kernel_packed(
     per_step = step_pages // chunk
     ahead = slots - 1
     max_items = chunks_ref.shape[0]
-    folded = msa_fp4.scales_in_page(rows, cache_ref.dtype)
+    if not msa_fp4.scales_in_page(rows, cache_ref.dtype):
+        # A dot's halves may be two requests' chunks: only folded 4-bit keys
+        # (never NaN) need no mask on a dead left page.
+        raise NotImplementedError("packed steps take folded 4-bit index pages")
     step, num_steps = pl.program_id(0), pl.num_programs(0)
     words = cache_ref.bitcast(jnp.uint32).reshape(cache_ref.shape[0], rows, -1)
     num_items = num_items_ref[0]
@@ -882,8 +879,7 @@ def _kernel_packed(
             b * chunk + lives[b],
             issue,
             dtype=cache_ref.dtype,
-            folded=folded,
-            left_live=a * chunk + lives[a],
+            folded=True,
         )  # [Bq, 2 C]: chunk a's maxima, then chunk b's
         for k, half in ((a, m[:, :chunk]), (b, m[:, chunk:])):
             seq, row0, c, _ = metas[k]
