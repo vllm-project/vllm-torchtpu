@@ -812,6 +812,12 @@ _ASYNC_MIN_CACHE_BYTES = 64 << 20
 _async_logged = False
 
 
+def _envs():
+    from vllm_torchtpu import envs
+
+    return envs
+
+
 def exchange_async() -> bool:
     """TPU_MINIMAX_M3_DCP_EXCHANGE_ASYNC, read at trace time via `envs`."""
     global _async_logged
@@ -1661,7 +1667,8 @@ def _head_parallel_attend(
         )
 
     def attend_round(
-        plan, acc, merge, selected, future=None, deps=(), part=part, sel=None
+        plan, acc, merge, selected, future=None, deps=(), part=part, sel=None,
+        received=None,
     ):
         csum, in_round, base, total, _ = plan
         num_pages = part * replicas
@@ -1680,23 +1687,26 @@ def _head_parallel_attend(
             mine[:, None] & (selected >= 0), slot(tok_base[:, None], sel_block), -1
         )
         local = jnp.where(mine, slot(tok_base, own_block), -1)
-        if sel_mode and sel is None and future is None and not exchange_direct(replicas):
-            sel = round_selection(plan, keys, local, part)
-        kv, sc = _exchange_pages(
-            kv_cache,
-            scale_cache,
-            pages,
-            total,
-            rank,
-            dcp=dcp,
-            replicas=replicas,
-            head_width=head_width,
-            axis=axis,
-            interpret=interpret,
-            future=future,
-            deps=(keys, local, *deps),
-            sel=sel,
-        )
+        if received is not None:
+            kv, sc = received
+        else:
+            if sel_mode and sel is None and future is None and not exchange_direct(replicas):
+                sel = round_selection(plan, keys, local, part)
+            kv, sc = _exchange_pages(
+                kv_cache,
+                scale_cache,
+                pages,
+                total,
+                rank,
+                dcp=dcp,
+                replicas=replicas,
+                head_width=head_width,
+                axis=axis,
+                interpret=interpret,
+                future=future,
+                deps=(keys, local, *deps),
+                sel=sel,
+            )
         lo = cu[jnp.min(jnp.where(in_round, seq_idx, max_num_seqs - 1))]
         hi = cu[jnp.max(jnp.where(in_round, seq_idx + 1, 0))]
         page_table = jnp.arange(dcp * num_pages, dtype=jnp.int32)
@@ -1831,7 +1841,7 @@ def _head_parallel_attend(
         and kv_cache.size * kv_cache.dtype.itemsize >= _ASYNC_MIN_CACHE_BYTES
     )
 
-    def start(sel=None):
+    def start(sel=None, live=None, init=None):
         sc_kw, keep = {}, (kv_cache,)
         if exchange_scales():
             # The scale rows ride the page copies (pinned and kept alive
@@ -1839,14 +1849,15 @@ def _head_parallel_attend(
             sc_pages, row0 = msa_fp4.split_scales(scale_cache)
             sc_pages = pltpu.with_memory_space_constraint(sc_pages, pltpu.HBM)
             sc_kw = dict(scale_cache=sc_pages, scale_row0=row0)
-            sc_kw["init"] = _poison_init(
-                kv_cache, sc_pages, part * replicas, dcp, replicas, head_width
-            )
+            if init is None:
+                init = _poison_init(
+                    kv_cache, sc_pages, part * replicas, dcp, replicas, head_width
+                )
             keep = (kv_cache, sc_pages)
         return exchange_head_pages_start(
             pltpu.with_memory_space_constraint(kv_cache, pltpu.HBM),
             round_pages(plan),
-            plan[3].reshape(1),
+            (plan[3] if live is None else live).reshape(1),
             jnp.reshape(rank, (1,)),
             axis=axis,
             dcp=dcp,
@@ -1855,6 +1866,7 @@ def _head_parallel_attend(
             direct=exchange_direct(replicas),
             interpret=interpret,
             sel=sel,
+            init=init,
             **sc_kw,
         ) + keep
 
@@ -1925,20 +1937,90 @@ def _head_parallel_attend(
         )
         return acc, extra, selected
 
+    def first_round_gated(q, candidates, min_live):
+        """K28 "min=<N>": two starts, one program path. A round of < N live
+        logical blocks exchanges in full from a start ahead of the indexer
+        (today's overlap); a longer one exchanges its selected slots from a
+        start after the selection merge. The start / wait of the other
+        kind runs with 0 live pages (a barrier). The late start writes into
+        the early one's received buffers (aliased), and each wait retires
+        its own start's semaphores (then forwards). No duplicated indexer
+        or attention (a `lax.cond` over the whole first round doubled the
+        program: +148 GiB host memory at c48 compile, j-5bb2bc60)."""
+        total = plan[3]
+        long_ = total >= min_live
+        zero = jnp.zeros_like(total)
+        live_e = jnp.where(long_, zero, total)
+        live_l = jnp.where(long_, total, zero)
+        fut_e = start(live=live_e)
+        nb = 2 if len(fut_e) == 10 else 1
+        if indexer is not None:
+            fut_e, q, args = jax.lax.optimization_barrier((fut_e, q, indexer[1]))
+            candidates = indexer[0](*args)
+        else:
+            fut_e, q, candidates = jax.lax.optimization_barrier((fut_e, q, candidates))
+        selected = own(candidates)
+        keys, local = round_keys(plan, selected)
+        num_slots = replicas * dcp * part
+        words = -(-num_slots // (_SEL_LANES * 32)) * _SEL_LANES
+        sel = jax.lax.cond(
+            long_,
+            lambda kl: round_selection(plan, *kl),
+            lambda kl: (
+                jnp.zeros((dcp * words,), jnp.int32),
+                jnp.zeros((4,), jnp.int32),
+            ),
+            (keys, local),
+        )
+        # The early buffers' last use is the late start (aliased in place:
+        # the peers' early copies keep landing there); only the early
+        # semaphores (and the kept sources) live on.
+        fut_l = start(sel=sel, live=live_l, init=tuple(fut_e[:nb]))
+        sems_e = tuple(fut_e[nb:])
+        fut_l, sems_e, q, candidates, selected = jax.lax.optimization_barrier(
+            (fut_l, sems_e, q, candidates, selected)
+        )
+        extra = None if between is None else between(q, candidates)
+        deps = (keys, local) + (() if extra is None else (extra,))
+        fut_l, _ = jax.lax.optimization_barrier((fut_l, deps))
+        wkw = dict(
+            axis=axis,
+            dcp=dcp,
+            replicas=replicas,
+            direct=False,
+            in_flight=max(1, int(_envs().TPU_MINIMAX_M3_DCP_EXCHANGE_IN_FLIGHT)),
+            interpret=interpret,
+        )
+        rk = jnp.reshape(rank, (1,))
+        # Early wait on the late start's (aliased) buffers, then the late one.
+        got = exchange_head_pages_wait(
+            tuple(fut_l[:nb]) + sems_e, live_e.reshape(1), rk, **wkw
+        )
+        got = got if isinstance(got, tuple) else (got,)
+        got = exchange_head_pages_wait(
+            got + tuple(fut_l[nb:]), live_l.reshape(1), rk, sel=sel, **wkw
+        )
+        got = got if isinstance(got, tuple) else (got,)
+        rows, packing = kv_cache.shape[1], kv_cache.shape[2]
+        num_pages = part * replicas
+        kv = got[0].reshape(num_pages * dcp, rows, packing, head_width)
+        if nb == 2:
+            sc = got[1].reshape(num_pages * dcp, *got[1].shape[3:])
+        else:
+            raise ValueError("min=<N> needs TPU_MINIMAX_M3_DCP_EXCHANGE_SCALES=1")
+        acc = attend_round(
+            plan, None, merge=False, selected=selected, received=(kv, sc)
+        )
+        return acc, extra, selected
+
     if not (use_async and sel_mode) or exchange_direct(replicas):
         acc, extra, selected = first_round_full(q, candidates)
-    elif sel_mode == "1":
+    elif sel_mode == "1" or not exchange_scales():
         acc, extra, selected = first_round_selected(q, candidates)
     else:
         # Long rounds only: shorter ones select almost every live page and
         # keep the exchange's overlap with the indexer.
-        min_live = int(sel_mode[4:])
-        acc, extra, selected = jax.lax.cond(
-            plan[3] >= min_live,
-            lambda ops: first_round_selected(*ops),
-            lambda ops: first_round_full(*ops),
-            (q, candidates),
-        )
+        acc, extra, selected = first_round_gated(q, candidates, int(sel_mode[4:]))
     acc = more_rounds_from(plan[4], acc, selected)
     return acc if between is None else (acc, extra)
 
