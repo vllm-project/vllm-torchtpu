@@ -517,3 +517,81 @@ def test_max_consecutive_holds_env_var_and_compile_cache(
         "VLLM_TPU_SRPT_MAX_CONSECUTIVE_HOLDS"
         not in tpu_compiler._tpu_compile_env_factors()
     )
+
+
+def _cadence_scheduler(model_config, monkeypatch, *, cadence=4, window=16, **kw):
+    """A real SRPT scheduler with the CED decoder cadence forced on. The
+    tests' model has no CED decoder, so the window is set directly, and the
+    DP lockstep counter is set through the probe's slot."""
+    from vllm_torchtpu.core.experimental import srpt_prefill_scheduler as srpt
+
+    scheduler, hasher = _build_real_scheduler(model_config, **kw)
+    scheduler.ced_decoder_cadence = cadence
+    scheduler.ced_window = window
+    monkeypatch.setitem(srpt._DP_STEP, "counter", None)
+    return scheduler, hasher, srpt._DP_STEP
+
+
+def test_decoder_cadence_defers_prompt_tails_to_cadence_steps(
+    shared_model_config, monkeypatch
+):
+    # Budget 64, window 16, cadence 2. `a` (80 tokens), then `b` (200).
+    scheduler, hasher, step = _cadence_scheduler(
+        shared_model_config, monkeypatch, cadence=2, num_blocks=64
+    )
+    scheduler.add_request(_make_real_request("a", 80, hasher, seed=1))
+    scheduler.add_request(_make_real_request("b", 200, hasher, seed=2))
+    step["counter"] = 0  # A cadence step: nothing is capped.
+    assert scheduler.schedule().num_scheduled_tokens == {"a": 64}
+    # Step 1: `a` has 16 tokens left, all in its tail; waiting `b` has 184
+    # outside its tail, so the step caps `a` to 0 and admits `b`.
+    step["counter"] = 1
+    assert scheduler.schedule().num_scheduled_tokens == {"b": 64}
+    # Step 2 is a cadence step: `a` finishes beside `b`'s next chunk.
+    step["counter"] = 2
+    assert scheduler.schedule().num_scheduled_tokens == {"a": 16, "b": 48}
+    # `a` now decodes one token per step. Step 3 caps `b` at 200 - 16 = 184
+    # computed tokens (72 left outside its tail >= 64): it gets the other 63
+    # and stops at 175, outside its tail; step 4 runs its last 25.
+    step["counter"] = 3
+    assert scheduler.schedule().num_scheduled_tokens == {"a": 1, "b": 63}
+    step["counter"] = 4
+    assert scheduler.schedule().num_scheduled_tokens == {"a": 1, "b": 25}
+
+
+def test_decoder_cadence_admits_a_tail_only_waiting_prompt(
+    shared_model_config, monkeypatch
+):
+    # `big` keeps the step capped; `tiny` (10 tokens, all tail) is admitted
+    # uncapped instead of ending the WAITING pass.
+    scheduler, hasher, step = _cadence_scheduler(
+        shared_model_config, monkeypatch, num_blocks=64
+    )
+    scheduler.add_request(_make_real_request("tiny", 10, hasher, seed=2))
+    scheduler.add_request(_make_real_request("big", 300, hasher, seed=1))
+    step["counter"] = 1
+    assert scheduler.schedule().num_scheduled_tokens == {"tiny": 10, "big": 54}
+
+
+def test_decoder_cadence_does_not_cap_without_a_full_step_of_other_work(
+    shared_model_config, monkeypatch
+):
+    scheduler, hasher, step = _cadence_scheduler(
+        shared_model_config, monkeypatch, num_blocks=64
+    )
+    scheduler.add_request(_make_real_request("a", 100, hasher, seed=1))
+    step["counter"] = 0
+    assert scheduler.schedule().num_scheduled_tokens == {"a": 64}
+    # 36 tokens left, 20 outside the tail < budget 64: capping would leave
+    # the budget unused, so the tail runs now.
+    step["counter"] = 1
+    assert scheduler.schedule().num_scheduled_tokens == {"a": 36}
+
+
+def test_decoder_cadence_off_by_default_and_ignored_by_compile_cache(
+    shared_model_config,
+):
+    scheduler, _ = _build_real_scheduler(shared_model_config)
+    assert scheduler.ced_decoder_cadence == 0
+    assert scheduler.ced_window == 0  # No CED execution in this config.
+    assert "VLLM_TPU_SRPT_CED_DECODER_CADENCE" in tpu_compiler._TPU_COMPILE_ENV_IGNORED
