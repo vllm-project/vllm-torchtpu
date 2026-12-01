@@ -638,6 +638,68 @@ def test_adapter_make_streaming_kernel_has_eight_tensor_signature_and_calls_wrap
 
 
 @pytest.mark.parametrize(
+    ("env_val", "explicit_impl", "expected_impl"),
+    [
+        (None, None, "ring"),
+        ("splash", None, "splash"),
+        ("SPLASH", None, "splash"),
+        ("splash", "ring", "ring"),
+        (None, "SPLASH", "splash"),
+    ],
+)
+def test_adapter_make_streaming_kernel_forwards_impl_and_validates(
+    monkeypatch: pytest.MonkeyPatch,
+    env_val: str | None,
+    explicit_impl: str | None,
+    expected_impl: str,
+) -> None:
+    """make_pcp_streaming_rpa_kernel forwards validated impl and fails eagerly."""
+    real_sig = inspect.signature(pcp_adapter.sharded_pcp_ragged_paged_attention)
+    captured: dict[str, object] = {}
+
+    def spy_wrapper(**kwargs: object) -> tuple[object, object]:
+        """Bind forwarded kwargs to the real wrapper signature and record them."""
+        real_sig.bind(**kwargs)
+        captured.update(kwargs)
+        return object(), object()
+
+    monkeypatch.setattr(pcp_adapter, "sharded_pcp_ragged_paged_attention", spy_wrapper)
+    if env_val is None:
+        monkeypatch.delenv("VLLM_TPU_PCP_RPA_IMPL", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_TPU_PCP_RPA_IMPL", env_val)
+
+    kernel = pcp_adapter.make_pcp_streaming_rpa_kernel(
+        q_scale=None,
+        k_scale=None,
+        v_scale=None,
+        mesh=object(),
+        sliding_window=None,
+        sm_scale=1.0,
+        soft_cap=None,
+        skip_kv_update=False,
+        cp_kv_cache_interleave_size=4,
+        impl=explicit_impl,
+    )
+    kernel(*(object() for _ in range(8)))
+    assert captured["impl"] == expected_impl
+
+    with pytest.raises(ValueError, match="Unsupported PCP RPA impl"):
+        pcp_adapter.make_pcp_streaming_rpa_kernel(
+            q_scale=None,
+            k_scale=None,
+            v_scale=None,
+            mesh=object(),
+            sliding_window=None,
+            sm_scale=1.0,
+            soft_cap=None,
+            skip_kv_update=False,
+            cp_kv_cache_interleave_size=4,
+            impl="bogus",
+        )
+
+
+@pytest.mark.parametrize(
     ("kwargs", "expected_message"),
     [
         ({"soft_cap": 30.0, "skip_kv_update": False}, "logits soft cap"),
@@ -1121,3 +1183,83 @@ def test_non_cp_keeps_page_table_lower_bound(max_num_seqs, expected):
         ),
     )
     assert get_tpu_min_page_size(config) == expected
+
+
+@pytest.mark.usefixtures("cpu_vllm_config_context")
+def test_attention_build_rpa_kernel_keys_cache_and_registry_on_pcp_rpa_impl(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify same-instance VLLM_TPU_PCP_RPA_IMPL toggle isolates both caches."""
+
+    class _CacheProbeImpl(PallasAttentionBackendImpl):
+        """Thin subclass exposing _build_rpa_kernel and cache sizes."""
+
+        def probe_pcp_kernel(self) -> tuple[object, int, int]:
+            """Build PCP kernel and return (op, config_cache_len, registry_len)."""
+            op = self._build_rpa_kernel(
+                None,
+                None,
+                None,
+                use_pcp_streaming=True,
+                cp_kv_cache_interleave_size=128,
+            )
+            return op, len(self._kernel_config_cache), len(self._kernel_registry)
+
+    impl = _CacheProbeImpl(
+        num_heads=2,
+        head_size=128,
+        scale=1.0,
+        num_kv_heads=1,
+        alibi_slopes=None,
+        sliding_window=None,
+        kv_cache_dtype="bfloat16",
+    )
+    _reset_kernel_registry(monkeypatch)
+    seen_impls: list[object] = []
+    registered_names: list[str] = []
+    expected_entries = 2
+
+    def fake_make_pcp_streaming_rpa_kernel(**kwargs: object) -> object:
+        """Record dispatched impl and return a dummy kernel callable."""
+        seen_impls.append(kwargs["impl"])
+        return lambda *args: args
+
+    def fake_pcp_streaming_jax_op(
+        name: str, _wrapped_fn: object, **_kwargs: object
+    ) -> object:
+        """Record registered op name and return a distinct fake op."""
+        registered_names.append(name)
+        return SimpleNamespace(register_fake=lambda _fn: None)
+
+    monkeypatch.setattr(
+        impl,
+        "_select_kernel_mesh",
+        lambda mesh, _use_pcp: (
+            mesh,
+            mesh,
+            tuple(PartitionSpec() for _ in range(8)),
+        ),
+    )
+    monkeypatch.setattr(
+        "vllm_torchtpu.layers.adapter.attention.make_pcp_streaming_rpa_kernel",
+        fake_make_pcp_streaming_rpa_kernel,
+    )
+    monkeypatch.setattr(
+        "vllm_torchtpu.layers.adapter.attention.pcp_streaming_jax_op",
+        fake_pcp_streaming_jax_op,
+    )
+
+    with set_vllm_model_wrapper_context(mesh=_mesh(), vllm_config=_vllm_config()):
+        monkeypatch.delenv("VLLM_TPU_PCP_RPA_IMPL", raising=False)
+        ring_op, _, _ = impl.probe_pcp_kernel()
+        monkeypatch.setenv("VLLM_TPU_PCP_RPA_IMPL", "splash")
+        splash_op, _, _ = impl.probe_pcp_kernel()
+        monkeypatch.setenv("VLLM_TPU_PCP_RPA_IMPL", "SPLASH")
+        splash_upper_op, cfg_len, reg_len = impl.probe_pcp_kernel()
+
+    assert ring_op is not splash_op
+    assert splash_upper_op is splash_op
+    assert seen_impls == ["ring", "splash"]
+    assert len(registered_names) == expected_entries
+    assert registered_names[0] != registered_names[1]
+    assert (cfg_len, reg_len) == (expected_entries, expected_entries)

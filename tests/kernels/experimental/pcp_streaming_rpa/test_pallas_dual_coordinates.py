@@ -21,13 +21,19 @@ import numpy as np
 import pytest
 
 from vllm_torchtpu.kernels.experimental.pcp_streaming_rpa import kernel
+from vllm_torchtpu.kernels.experimental.pcp_streaming_rpa import (
+    splash_kernel as pcp_splash_kernel,
+)
+from vllm_torchtpu.kernels.experimental.pcp_streaming_rpa import (
+    stage_plan as pcp_stage_plan,
+)
 from vllm_torchtpu.kernels.experimental.pcp_streaming_rpa import wrapper as pcp_wrapper
 from vllm_torchtpu.kernels.experimental.pcp_streaming_rpa.pcp_layout import (
     build_pcp_rank_major_token_order,
 )
 from vllm_torchtpu.kernels.experimental.pcp_streaming_rpa.schedule import TilePlanField
 
-pytestmark = pytest.mark.multichip
+pytestmark = [pytest.mark.tpu_test, pytest.mark.multichip]
 
 P = jax.sharding.PartitionSpec
 AXIS = "pcp"
@@ -168,8 +174,17 @@ def _naive_causal_attention(q, k, v, request_absolute_start, sm_scale):
 
 
 def _run_real_pallas(
-    q, current_kv, kv_cache, kv_lens, page_indices, cu_q_lens, distribution, mesh
-):
+    q: jax.Array,
+    current_kv: jax.Array,
+    kv_cache: jax.Array,
+    kv_lens: jax.Array,
+    page_indices: jax.Array,
+    cu_q_lens: jax.Array,
+    distribution: jax.Array,
+    mesh: jax.sharding.Mesh,
+    *,
+    impl: str = pcp_wrapper.DEFAULT_PCP_RPA_IMPL,
+) -> tuple[jax.Array, jax.Array]:
     pallas_attention = (
         kernel.pcp_streaming_attention_page_groups_packed_local_from_metadata
     )
@@ -183,6 +198,24 @@ def _run_real_pallas(
         cu_q_lens_local,
         distribution_local,
     ):
+        if impl == "splash":
+            return pcp_splash_kernel.pcp_splash_attention_from_metadata(
+                q_local,
+                current_kv_local,
+                kv_cache_local,
+                pcp_stage_plan.PCPStageMetadata(
+                    kv_lens=kv_lens_local,
+                    page_indices=page_indices_local,
+                    cu_q_lens=cu_q_lens_local,
+                    distribution=distribution_local,
+                ),
+                pcp_splash_kernel.PCPSplashConfig(
+                    pcp_size=PCP_SIZE,
+                    interleave_size=INTERLEAVE_SIZE,
+                    sm_scale=1.0 / math.sqrt(HEAD_DIM),
+                    pcp_axis_name=AXIS,
+                ),
+            )
         rank_major_query_rows = (
             pcp_wrapper._compute_pcp_rank_major_query_row_mapping_from_metadata(
                 kv_lens_local,
@@ -266,9 +299,11 @@ def _cache_row_coordinates(absolute_pos, num_local_pages):
     return owner_rank * num_local_pages + local_page, local_offset
 
 
+@pytest.mark.usefixtures("release_jax_backend")
+@pytest.mark.parametrize("pcp_impl", ["ring", "splash"])
 def test_real_pallas_uses_batch_flat_owner_with_long_history_and_padding(
-    release_jax_backend,
-):
+    pcp_impl: str,
+) -> None:
     devices = _require_tpu_devices()
     q_len = 192
     request_absolute_start = 301
@@ -334,6 +369,7 @@ def test_real_pallas_uses_batch_flat_owner_with_long_history_and_padding(
         cu_q_lens,
         distribution,
         mesh,
+        impl=pcp_impl,
     )
     output.block_until_ready()
     new_cache.block_until_ready()
@@ -373,7 +409,12 @@ def test_real_pallas_uses_batch_flat_owner_with_long_history_and_padding(
         )
 
 
-def test_real_pallas_no_q_rank_captures_current_kv_for_cache_owner(release_jax_backend):
+@pytest.mark.usefixtures("release_jax_backend")
+@pytest.mark.parametrize("pcp_impl", ["ring", "splash"])
+def test_real_pallas_no_q_rank_captures_current_kv_for_cache_owner(
+    pcp_impl: str,
+) -> None:
+    """Verify a cache-owning rank with zero local Q rows still captures fresh KV."""
     devices = _require_tpu_devices()
     q_len = 1
     request_absolute_start = INTERLEAVE_SIZE + 1
@@ -412,6 +453,7 @@ def test_real_pallas_no_q_rank_captures_current_kv_for_cache_owner(release_jax_b
         jnp.asarray([0, q_len], dtype=jnp.int32),
         jnp.asarray([0, 0, 1], dtype=jnp.int32),
         mesh,
+        impl=pcp_impl,
     )
     output.block_until_ready()
     new_cache.block_until_ready()
@@ -439,7 +481,12 @@ def test_real_pallas_no_q_rank_captures_current_kv_for_cache_owner(release_jax_b
     )
 
 
-def test_real_wrapper_writes_ring_captured_kv_before_history(release_jax_backend):
+@pytest.mark.usefixtures("release_jax_backend")
+@pytest.mark.parametrize("pcp_impl", ["ring", "splash"])
+def test_real_wrapper_writes_ring_captured_kv_before_history(
+    pcp_impl: str,
+) -> None:
+    """Verify wrapper writes captured KV into cache before history attention."""
     devices = _require_tpu_devices()
     q_len = 1
     request_absolute_start = INTERLEAVE_SIZE + 1
@@ -484,7 +531,8 @@ def test_real_wrapper_writes_ring_captured_kv_before_history(release_jax_backend
         sm_scale=1.0 / math.sqrt(HEAD_DIM),
         cp_kv_cache_interleave_size=INTERLEAVE_SIZE,
         q_block_size=Q_BLOCK_SIZE,
-        q_compute_size=Q_BLOCK_SIZE,
+        q_compute_size=Q_BLOCK_SIZE if pcp_impl == "ring" else None,
+        impl=pcp_impl,
     )
     output.block_until_ready()
     new_cache.block_until_ready()
@@ -514,10 +562,12 @@ def test_real_wrapper_writes_ring_captured_kv_before_history(release_jax_backend
     )
 
 
+@pytest.mark.usefixtures("release_jax_backend")
+@pytest.mark.parametrize("pcp_impl", ["ring", "splash"])
 @pytest.mark.parametrize("request_length", [95, 96, 97, 127])
 def test_real_pallas_multi_request_causal_positions(
-    release_jax_backend, request_length
-):
+    pcp_impl: str, request_length: int
+) -> None:
     devices = _require_tpu_devices()
     q_lens = [request_length, request_length]
     token_owner_starts = [0, q_lens[0]]
@@ -570,6 +620,7 @@ def test_real_pallas_multi_request_causal_positions(
         cu_q_lens,
         distribution,
         mesh,
+        impl=pcp_impl,
     )
     output.block_until_ready()
     new_cache.block_until_ready()

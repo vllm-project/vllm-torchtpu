@@ -1063,6 +1063,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
             if use_pcp_streaming
             else batched_rpa_configs.KVLayout.HEAD_ALONG_SUBLANE
         )
+        pcp_rpa_impl = envs.VLLM_TPU_PCP_RPA_IMPL if use_pcp_streaming else None
         config_key = (
             self._kernel_op_prefix,
             self.sliding_window,
@@ -1076,6 +1077,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
             self.decode_query_size,
             block_major,
             self._subpage_split,
+            pcp_rpa_impl,
         )
         existing = self._kernel_config_cache.get(config_key)
         if existing is not None:
@@ -1119,6 +1121,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
             self.decode_query_size,
             block_major,
             self._subpage_split,
+            pcp_rpa_impl,
         )
         existing = self._kernel_registry.get(registry_key)
         if existing is not None:
@@ -1142,6 +1145,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
                 cp_kv_cache_interleave_size=cp_kv_cache_interleave_size,
                 kv_layout=pcp_kv_layout,
                 block_major=block_major,
+                impl=pcp_rpa_impl,
             )
             wrapped_fn = make_pcp_streaming_rpa_kernel(**pcp_make_kwargs)
         else:

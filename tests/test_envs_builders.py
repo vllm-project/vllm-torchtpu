@@ -26,6 +26,7 @@ import os
 
 import pytest
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.envs import (
     env_bool,
     env_float,
@@ -351,3 +352,35 @@ def test_spec_warmup_off_spellings(monkeypatch):
     monkeypatch.setenv("SPEC_WARMUP", "nope")
     with pytest.raises(ValueError, match="SPEC_WARMUP"):
         _ = envs.SPEC_WARMUP
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (None, "ring"),
+        ("ring", "ring"),
+        ("RING", "ring"),
+        ("splash", "splash"),
+        ("SPLASH", "splash"),
+    ],
+)
+def test_vllm_tpu_pcp_rpa_impl_env_choices(
+    monkeypatch: pytest.MonkeyPatch, raw: str | None, expected: str
+) -> None:
+    """VLLM_TPU_PCP_RPA_IMPL defaults to ring and lowercases valid choices."""
+    if raw is None:
+        monkeypatch.delenv("VLLM_TPU_PCP_RPA_IMPL", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_TPU_PCP_RPA_IMPL", raw)
+    actual = envs.VLLM_TPU_PCP_RPA_IMPL
+    assert actual == expected
+
+
+@pytest.mark.parametrize("raw", ["invalid", "flash", ""])
+def test_vllm_tpu_pcp_rpa_impl_rejects_invalid_values(
+    monkeypatch: pytest.MonkeyPatch, raw: str
+) -> None:
+    """Unknown or empty VLLM_TPU_PCP_RPA_IMPL values fail on read."""
+    monkeypatch.setenv("VLLM_TPU_PCP_RPA_IMPL", raw)
+    with pytest.raises(ValueError, match="VLLM_TPU_PCP_RPA_IMPL"):
+        _ = envs.VLLM_TPU_PCP_RPA_IMPL

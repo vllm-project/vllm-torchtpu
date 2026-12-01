@@ -332,6 +332,8 @@ def test_qwen35_stale_slot_control_exceeds_rmse_tolerance():
 
 @pytest.mark.tpu_test
 @pytest.mark.multichip
+@pytest.mark.usefixtures("release_jax_backend")
+@pytest.mark.parametrize("pcp_impl", ["ring", "splash"])
 @pytest.mark.parametrize(
     ("kv_dtype", "kv_layout"),
     [
@@ -341,9 +343,9 @@ def test_qwen35_stale_slot_control_exceeds_rmse_tolerance():
     ],
 )
 def test_3slot_ring_matches_fp64_at_qwen35_pcp8(
-    release_jax_backend, kv_dtype, kv_layout
-):
-    """Run the 3-slot kernel at the Qwen3.5 PCP8 geometry and compare to float64."""
+    pcp_impl: str, kv_dtype: jax.typing.DTypeLike, kv_layout: KVLayout
+) -> None:
+    """Run PCP streaming RPA backends at Qwen3.5 PCP8 geometry against float64."""
     mesh = _require_tpu_mesh((QWEN35_PCP_SIZE,))
     q_block_size = PCP_STREAMING_RPA_LOCAL_COMPILE_TOKEN_MULTIPLE
     global_tokens = QWEN35_PCP_SIZE * q_block_size
@@ -395,7 +397,20 @@ def test_3slot_ring_matches_fp64_at_qwen35_pcp8(
         v_scale=scale,
     )
 
-    output, _ = pcp_wrapper.sharded_pcp_ragged_paged_attention(
+    expected_cache, _ = _pack_multi_request_kv_cache(
+        fx["k_reqs"],
+        fx["v_reqs"],
+        pcp_size=QWEN35_PCP_SIZE,
+        tp_size=1,
+        page_size=QWEN35_PAGE_SIZE,
+        interleave_size=QWEN35_INTERLEAVE_SIZE,
+        kv_dtype=kv_dtype,
+        kv_layout=kv_layout,
+        k_scale=scale,
+        v_scale=scale,
+    )
+
+    output, updated_cache = pcp_wrapper.sharded_pcp_ragged_paged_attention(
         mesh=mesh,
         q=jnp.asarray(q_packed, dtype=jnp.bfloat16),
         k=jnp.asarray(k_packed, dtype=jnp.bfloat16),
@@ -412,10 +427,16 @@ def test_3slot_ring_matches_fp64_at_qwen35_pcp8(
         cp_kv_cache_interleave_size=QWEN35_INTERLEAVE_SIZE,
         q_block_size=q_block_size,
         kv_layout=kv_layout,
+        impl=pcp_impl,
     )
     out = np.asarray(jax.device_get(output), dtype=np.float64)[inverse_order]
+    actual_cache = np.asarray(jax.device_get(updated_cache), dtype=np.float32)
 
     assert np.all(np.isfinite(out))
+    assert np.all(np.isfinite(actual_cache))
+    np.testing.assert_array_equal(
+        actual_cache, np.asarray(expected_cache, dtype=np.float32)
+    )
     assert _rms(out - fx["expected"]) <= fx["tol_rmse"]
     assert float(np.max(np.abs(out - fx["expected"]))) <= fx["tol_max_abs"]
     assert _rms(out - fx["stale"]) > 5.0 * fx["tol_rmse"]

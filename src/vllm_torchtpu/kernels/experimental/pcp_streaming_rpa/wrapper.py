@@ -13,6 +13,7 @@
 # limitations under the License.
 """Composite wrappers for PCP streaming RPA."""
 
+import importlib
 import math
 from typing import NamedTuple
 
@@ -38,8 +39,19 @@ from vllm_torchtpu.kernels.experimental.pcp_streaming_rpa.schedule import (
 
 PCP_AXIS_NAME = "pcp"
 TP_AXIS_NAME = "tp"
+DEFAULT_PCP_RPA_IMPL = "ring"
+PCP_RPA_IMPLS: tuple[str, ...] = ("ring", "splash")
 
 KVLayout = batched_rpa_configs.KVLayout
+
+
+def _normalize_pcp_rpa_impl(impl: str) -> str:
+    """Validate and lowercase a PCP streaming RPA backend name."""
+    normalized = impl.lower()
+    if normalized not in PCP_RPA_IMPLS:
+        msg = f"Unsupported PCP RPA impl {impl!r}. Valid options: {PCP_RPA_IMPLS}."
+        raise ValueError(msg)
+    return normalized
 
 
 class _PCPQueryRowMapping(NamedTuple):
@@ -644,8 +656,19 @@ def sharded_pcp_ragged_paged_attention(
     q_block_size: int = PCP_STREAMING_RPA_LOCAL_COMPILE_TOKEN_MULTIPLE,
     q_compute_size: int | None = None,
     kv_layout: KVLayout = KVLayout.HEAD_ALONG_SUBLANE,
+    impl: str = DEFAULT_PCP_RPA_IMPL,
 ):
     """Runs streaming PCP RPA over local Q/K/V shards."""
+    resolved_impl = _normalize_pcp_rpa_impl(impl)
+    if resolved_impl == "splash" and (
+        q_block_size != PCP_STREAMING_RPA_LOCAL_COMPILE_TOKEN_MULTIPLE
+        or q_compute_size is not None
+    ):
+        msg = (
+            "PCP unified Splash fixes block_q=128 and does not accept custom "
+            f"q_block_size={q_block_size} or q_compute_size={q_compute_size}."
+        )
+        raise ValueError(msg)
     if attention_sink is not None:
         raise NotImplementedError("PCP RPA does not support attention sinks.")
     if q.shape[-1] == 64:
@@ -738,6 +761,32 @@ def sharded_pcp_ragged_paged_attention(
         cu_q_lens,
         distribution,
     ):
+        if resolved_impl == "splash":
+            splash_mod = importlib.import_module(
+                "vllm_torchtpu.kernels.experimental.pcp_streaming_rpa.splash_kernel"
+            )
+            return splash_mod.run_pcp_splash_local(
+                splash_mod.PCPSplashUnpackedInputs(
+                    q_local=q_local,
+                    k_local=k_local,
+                    v_local=v_local,
+                    kv_cache=kv_cache,
+                ),
+                splash_mod.PCPStageMetadata(
+                    kv_lens=kv_lens,
+                    page_indices=page_indices,
+                    cu_q_lens=cu_q_lens,
+                    distribution=distribution,
+                ),
+                splash_mod.PCPSplashConfig(
+                    pcp_size=pcp_size,
+                    interleave_size=cp_kv_cache_interleave_size,
+                    sm_scale=sm_scale,
+                    k_scale=k_scale,
+                    v_scale=v_scale,
+                    kv_layout=kv_layout,
+                ),
+            )
         rank_major_query_rows = _compute_pcp_rank_major_query_row_mapping_from_metadata(
             kv_lens,
             cu_q_lens,

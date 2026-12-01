@@ -173,6 +173,21 @@ class TestTpuCompilerCache:
 
         assert disabled != enabled
 
+    def test_tpu_compilation_hash_changes_on_pcp_rpa_impl(self) -> None:
+        """Switching VLLM_TPU_PCP_RPA_IMPL between ring and splash changes hash."""
+        compute_hash = tpu_compiler_module.compute_tpu_compilation_hash
+
+        with patch(
+            "vllm_torchtpu.compilation.tpu_compiler._iter_runtime_cache_key_files",
+            return_value=[],
+        ):
+            with patch.dict(os.environ, {"VLLM_TPU_PCP_RPA_IMPL": "ring"}):
+                ring_hash = compute_hash(self._config())
+            with patch.dict(os.environ, {"VLLM_TPU_PCP_RPA_IMPL": "splash"}):
+                splash_hash = compute_hash(self._config())
+
+        assert ring_hash != splash_hash
+
     def test_tpu_hash_ignores_the_phased_profiler_switch(self):
         """Selecting a profiler must not bust the compile cache: otherwise a
         profiled run recompiles everything, and so does the next plain one."""
