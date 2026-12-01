@@ -651,6 +651,8 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
         self._fused_wo_b = False
         # TPU_DEEPSEEK_V41_OPROJ_CHIP_SPLIT (``pair_output_projection``).
         self._oproj_pairs_op = None
+        # TPU_DEEPSEEK_V41_QB_CHIP_SPLIT (``pair_q_projection``).
+        self._qb_pairs_op = None
         # The fused Q-A/KV, Q-B and compressor kernels are TP1, 64-head kernels;
         # other TP sizes write the same CSA2 records through the unfused path.
         self._fused_preprocess = (
@@ -1624,7 +1626,16 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
                 if swa_row_slots is not None
                 else None
             )
-        if self._fused_preprocess:
+        if self._qb_pairs_op is not None:
+            q = self._qb_pairs_op(
+                qr,
+                self.wq_b.weight,
+                self.wq_b.weight_scale.reshape(1, -1),
+                self._wq_b_head,
+                self._rope_rows(positions),
+                self._qb_pair_ids,
+            )
+        elif self._fused_preprocess:
             # Shares the step's gathered rows with the Q-A/KV kernel.
             q = preprocess_ops.qb_rope()(
                 qr,
@@ -2219,11 +2230,7 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
         if self._fused_preprocess:
             self._flip_compressor_weight()
             self._check_fused_weights()
-            # A copy: rebuilt here whenever wq_b is (re)loaded.
-            head = preprocess_ops.qb_rope_head(self.wq_b.weight)
-            if head.device.type == "tpu":
-                synchronize_tensors([head])
-            self.register_buffer("_wq_b_head", head, persistent=False)
+            self._stage_qb_head()
             # Register before TorchDynamo captures the first model forward.
             eps = self.kv_norm.variance_epsilon
             preprocess_ops.rope_rows()
@@ -2295,6 +2302,37 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
         )
         self.register_buffer("_oproj_pair_ids", ids, persistent=False)
         self._oproj_pairs_op = csa2_adapter.build_project_out_pairs()
+
+    def pair_q_projection(self) -> None:
+        """Split decode steps' fused Q-B projection with the chip-mate
+        (``preprocess_ops.build_qb_rope_pairs``); the runner calls this once
+        the weights are processed."""
+        if not self._fused_preprocess:
+            raise ValueError(
+                f"{self.prefix}: TPU_DEEPSEEK_V41_QB_CHIP_SPLIT=1 needs the "
+                "fused TP1 Q-B projection (CSA2 FP8 KV)"
+            )
+        ids = torch.tensor(
+            [csa2_adapter.chip_pair_ids()],
+            dtype=torch.int32,
+            device=self.wq_b.weight.device,
+        )
+        self.register_buffer("_qb_pair_ids", ids, persistent=False)
+        self._qb_pairs_op = preprocess_ops.build_qb_rope_pairs()
+        self._stage_qb_head()
+
+    def _stage_qb_head(self) -> None:
+        """The Q-B kernel's ``head`` columns: a copy, rebuilt whenever wq_b is
+        (re)loaded or paired; a paired layer's covers its core's half."""
+        weight = self.wq_b.weight
+        if self._qb_pairs_op is None:
+            head = preprocess_ops.qb_rope_head(weight)
+        else:
+            half = csa2_adapter.chip_pair_ids()[1]
+            head = preprocess_ops.qb_rope_pair_head(weight, half)
+        if head.device.type == "tpu":
+            synchronize_tensors([head])
+        self.register_buffer("_wq_b_head", head, persistent=False)
 
     def _flip_compressor_weight(self):
         """Store the compressor projection as (k, n) for the fused kernel.

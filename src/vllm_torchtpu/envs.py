@@ -21,6 +21,7 @@ if TYPE_CHECKING:
     TPU_DEEPSEEK_V41_ENGRAM_HBM: str = "auto"
     TPU_DEEPSEEK_V41_ENGRAM_COLUMN_PARALLEL: bool = False
     TPU_DEEPSEEK_V41_OPROJ_CHIP_SPLIT: bool = False
+    TPU_DEEPSEEK_V41_QB_CHIP_SPLIT: bool = False
     TPU_DEEPSEEK_V41_DECODE_FUSION: str = "auto"
     TPU_DEEPSEEK_V41_INDEXER_ISSUE_DEPTH: int | None = 8
     TPU_DEEPSEEK_V41_REUSE_WINDOW_STARTS: bool = True
@@ -550,6 +551,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # projection; no extra HBM. Every rank must run the same token bucket.
     "TPU_DEEPSEEK_V41_OPROJ_CHIP_SPLIT": env_bool(
         "TPU_DEEPSEEK_V41_OPROJ_CHIP_SPLIT", default=False
+    ),
+    # DP>1 / EP / TP1 / FP8 KV: in target-model steps of up to 64 tokens per
+    # rank (a multiple of 16), each chip's two TensorCores split the fused
+    # Q-B projection: each projects half of the heads for both cores' rows,
+    # so a core streams half of the q_b weight (fused_qb_rope_pair). Same
+    # outputs as the replicated projection; no extra HBM. Every rank must run
+    # the same token bucket.
+    "TPU_DEEPSEEK_V41_QB_CHIP_SPLIT": env_bool(
+        "TPU_DEEPSEEK_V41_QB_CHIP_SPLIT", default=False
     ),
     # DSv4.1 decode preparation region fusions (decode_preparation.admit).
     # "auto" (default): fuse measured decode buckets and log one warning per

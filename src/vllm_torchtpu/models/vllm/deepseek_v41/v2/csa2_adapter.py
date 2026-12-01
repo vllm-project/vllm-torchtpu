@@ -1152,8 +1152,9 @@ def project_out(
 
 
 def chip_pair_ids() -> tuple[int, int]:
-    """(the chip-mate's EP mesh index, this rank's half) for
-    ``build_project_out_pairs``."""
+    """(the chip-mate's EP mesh index, this rank's half) for the ops that
+    split work over a chip's two cores (``build_project_out_pairs``,
+    ``preprocess_ops.build_qb_rope_pairs``)."""
     from vllm_torchtpu.distributed.ep_mesh import ep_mesh_index
 
     from ..common.engram_columns import ep_mesh_and_chip_groups
@@ -1162,7 +1163,7 @@ def chip_pair_ids() -> tuple[int, int]:
     rank = ep_mesh_index()
     group = next(group for group in groups if rank in group)
     if len(group) != 2:
-        raise ValueError(f"the paired output projection needs chip pairs: {groups}")
+        raise ValueError(f"a split over a chip's cores needs chip pairs: {groups}")
     half = group.index(rank)
     return group[1 - half], half
 
