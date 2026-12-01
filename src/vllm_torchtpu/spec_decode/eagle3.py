@@ -42,6 +42,7 @@ from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     set_vllm_model_wrapper_context,
 )
 from vllm_torchtpu.platforms.pcp_validation import PcpStaticSupportValidator
+from vllm_torchtpu.runner import distributed_sampling, greedy_top_tokens
 from vllm_torchtpu.spec_decode.utils import (
     DraftChunkInputs,
     _force_draft_tp1,
@@ -246,6 +247,7 @@ class Eagle3Proposer:
             draft_tp,
         )
         self.draft_model = None
+        self._draft_greedy_head_owner: torch.nn.Module | None = None
         self.draft_vllm_config: VllmConfig
         # Attention-layer names belonging to the draft model. Populated in
         # load_model by diffing the global attention-layer registry before
@@ -330,6 +332,7 @@ class Eagle3Proposer:
             self._draft_tp_matches_target,
             materialize_if_mismatched=False,
         )
+        self._resolve_draft_greedy_head_owner()
         if self.speculative_config.method == "eagle3":
             # Lazy + guarded: only eagle3 needs this vLLM internal, so a wrong vLLM
             # checkout shouldn't break unrelated TPU runs at import time.
@@ -560,6 +563,27 @@ class Eagle3Proposer:
             "(%d buffer(s)).",
             len(self._mtp_topk_buffers),
         )
+
+    def _resolve_draft_greedy_head_owner(self) -> None:
+        self._draft_greedy_head_owner = None
+        if (
+            not envs.TPU_DRAFT_GREEDY_TOP_TOKENS
+            or self.draft_model is None
+            or self._draft_replicated
+            or getattr(self.draft_model, "draft_id_to_target_id", None) is not None
+        ):
+            return
+        self._draft_greedy_head_owner = distributed_sampling.resolve_greedy_head_owner(
+            self.draft_model,
+            self.runner._dp_lockstep_enabled(),
+            distributed_sampling.VocabParallelSamplingConfig.GREEDY,
+        )
+        if self._draft_greedy_head_owner is not None:
+            logger.info(
+                "TPU_DRAFT_GREEDY_TOP_TOKENS: enabled vocabulary-parallel "
+                "draft argmax on %s.",
+                type(self._draft_greedy_head_owner).__name__,
+            )
 
     def _build_mtp_fused_loop(self) -> None:
         """Compile an MTP draft's loop steps 1..K-1 as one program, so the
@@ -1121,6 +1145,12 @@ class Eagle3Proposer:
         assert self.draft_model is not None
         d2t = getattr(self.draft_model, "draft_id_to_target_id", None)
         if d2t is None:
+            if self._draft_greedy_head_owner is not None:
+                return (
+                    greedy_top_tokens.top_tokens(self._draft_greedy_head_owner, hidden)
+                    .view(-1)
+                    .to(torch.int32)
+                )
             # No draft->target mapping table. Upstream compute_logits then asserts
             # the head is already target-vocab-width, so plain argmax yields
             # target ids.

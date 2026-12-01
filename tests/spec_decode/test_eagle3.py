@@ -3058,3 +3058,149 @@ def test_mtp_draft_borrows_target_head_before_loading_weights(
     assert seen["names"] == expected
     assert processed == [proposer.draft_model]
     assert "load_weights" not in proposer.draft_model.__dict__
+
+
+def _make_sharded_draft(
+    weight: torch.Tensor,
+    start: int,
+    tp_size: int,
+    num_pad: int,
+    custom_post: bool = False,
+):
+    from unittest.mock import patch
+
+    from vllm.model_executor.layers import logits_processor as lp_module
+    from vllm.model_executor.layers.logits_processor import LogitsProcessor
+
+    class _Head(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = weight
+            self.tp_size = tp_size
+            self.shard_indices = SimpleNamespace(
+                org_vocab_start_index=start, num_org_vocab_padding=num_pad
+            )
+            self.quant_method = SimpleNamespace(
+                apply=lambda layer, x, bias=None: x @ layer.weight.T
+            )
+
+    class _Draft(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.lm_head = _Head()
+            with patch.object(
+                lp_module,
+                "get_current_vllm_config",
+                return_value=SimpleNamespace(model_config=None),
+            ):
+                self.logits_processor = LogitsProcessor(weight.shape[0])
+
+        def compute_logits(self, hidden_states: torch.Tensor, spec_step_idx: int = 0):
+            out = self.logits_processor(self.lm_head, hidden_states)
+            return out * 0.5 if custom_post else out
+
+    return _Draft()
+
+
+def test_resolve_draft_greedy_head_owner_guards(monkeypatch):
+    w = torch.randn(32, 16)
+    proposer = _make_proposer(draft_tp=2, target_tp=2, method="mtp")
+    proposer.runner._dp_lockstep_enabled.return_value = False
+    proposer.draft_model = _make_sharded_draft(w, 0, tp_size=2, num_pad=0)
+
+    # Default off -> stays None
+    monkeypatch.delenv("TPU_DRAFT_GREEDY_TOP_TOKENS", raising=False)
+    proposer._resolve_draft_greedy_head_owner()
+    assert proposer._draft_greedy_head_owner is None
+
+    # Opt-in on passthrough Qwen3_5MTP-style draft -> resolves draft_model
+    monkeypatch.setenv("TPU_DRAFT_GREEDY_TOP_TOKENS", "1")
+    proposer._resolve_draft_greedy_head_owner()
+    assert proposer._draft_greedy_head_owner is proposer.draft_model
+
+    # Custom compute_logits post-processing -> rejected (None)
+    proposer.draft_model = _make_sharded_draft(
+        w, 0, tp_size=2, num_pad=0, custom_post=True
+    )
+    proposer._resolve_draft_greedy_head_owner()
+    assert proposer._draft_greedy_head_owner is None
+
+    # draft_id_to_target_id mapping -> skipped (None)
+    d_map = _make_sharded_draft(w, 0, tp_size=2, num_pad=0)
+    d_map.draft_id_to_target_id = torch.arange(32, dtype=torch.int32)
+    proposer.draft_model = d_map
+    proposer._resolve_draft_greedy_head_owner()
+    assert proposer._draft_greedy_head_owner is None
+
+    # EP-DP lockstep with TP > 1 -> rejected (None)
+    proposer.draft_model = _make_sharded_draft(w, 0, tp_size=2, num_pad=0)
+    proposer.runner._dp_lockstep_enabled.return_value = True
+    proposer._resolve_draft_greedy_head_owner()
+    assert proposer._draft_greedy_head_owner is None
+
+    # Replicated draft (draft_tp=1) -> skipped (None)
+    rep_proposer = _make_proposer(draft_tp=1, target_tp=2, method="mtp")
+    rep_proposer.runner._dp_lockstep_enabled.return_value = False
+    rep_proposer.draft_model = _make_sharded_draft(w, 0, tp_size=1, num_pad=0)
+    rep_proposer._resolve_draft_greedy_head_owner()
+    assert rep_proposer._draft_greedy_head_owner is None
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("tp_size", [2, 4])
+def test_draft_propose_token_top_tokens_matches_full_argmax(
+    monkeypatch, dtype, tp_size
+):
+    import inspect
+    import math
+
+    from vllm.model_executor.layers import logits_processor as lp_module
+
+    gen = torch.Generator().manual_seed(100 + tp_size)
+    vocab, hidden_dim, batch = 301, 32, 17
+    weight = torch.randn(vocab, hidden_dim, generator=gen).to(dtype)
+    hidden = torch.randn(batch, hidden_dim, generator=gen).to(dtype)
+    # Force an exact cross-shard tie on row 0 to verify lowest-index tie-breaking.
+    per_rank = math.ceil(vocab / tp_size)
+    weight[per_rank] = weight[0]
+    hidden[0] = weight[0] * 10.0
+
+    pad_rows = torch.full((per_rank * tp_size - vocab, hidden_dim), 1e4, dtype=dtype)
+    padded = torch.cat([weight, pad_rows])
+    drafts = []
+    for rank in range(tp_size):
+        start = rank * per_rank
+        num_pad = max(0, start + per_rank - vocab) if start < vocab else per_rank
+        drafts.append(
+            _make_sharded_draft(
+                padded[start : start + per_rank], start, tp_size, num_pad
+            )
+        )
+
+    proposer = _make_proposer(draft_tp=tp_size, target_tp=tp_size, method="mtp")
+    raw_fn = inspect.unwrap(type(proposer)._draft_propose_token)
+    pairs = []
+
+    def record(pair, dim):
+        pairs.append(pair)
+        return pair.repeat(1, tp_size)
+
+    monkeypatch.setattr(lp_module, "tensor_model_parallel_all_gather", record)
+    for d in drafts:
+        proposer.draft_model = d
+        proposer._draft_greedy_head_owner = d
+        raw_fn(proposer, hidden)
+
+    monkeypatch.setattr(
+        lp_module,
+        "tensor_model_parallel_all_gather",
+        lambda pair, dim: torch.cat(pairs, dim=-1),
+    )
+    proposer.draft_model = drafts[0]
+    proposer._draft_greedy_head_owner = drafts[0]
+    got = raw_fn(proposer, hidden)
+    expected = (hidden @ weight.T).argmax(dim=-1).to(torch.int32)
+
+    assert got.dtype == torch.int32
+    assert got.shape == (batch,)
+    assert torch.equal(got, expected)
