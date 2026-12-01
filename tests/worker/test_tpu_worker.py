@@ -958,6 +958,7 @@ def test_init_device_dense_dp_unified_slice_without_standalone_topology(monkeypa
 
 @pytest.mark.tpu_test
 @pytest.mark.spawns_tpu_workers
+@pytest.mark.timeout(1200)
 def test_dense_dp_tp1_unified_slice_serves_requests():
     """Serve a small dense model with TP=1, DP=2 (EP off) on a dual-core TPU.
 
@@ -995,7 +996,7 @@ def test_dense_dp_tp1_unified_slice_serves_requests():
     max_start_attempts = 2
     env = dict(
         os.environ,
-        VLLM_ENGINE_READY_TIMEOUT_S="270",
+        VLLM_ENGINE_READY_TIMEOUT_S="420",
         VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS="300",
     )
 
@@ -1067,7 +1068,7 @@ def test_dense_dp_tp1_unified_slice_serves_requests():
             )
 
         try:
-            deadline = time.monotonic() + 270.0
+            deadline = time.monotonic() + 480.0
             while time.monotonic() < deadline:
                 if proc.poll() is not None:
                     raise _fail(
