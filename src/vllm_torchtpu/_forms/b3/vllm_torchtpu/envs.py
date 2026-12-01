@@ -434,6 +434,7 @@ if TYPE_CHECKING:
     VLLM_TPU_PLE_HOST_OVERLAP_CHECK: int = 0
     VLLM_TPU_FUSED_ASYNC_DRAFT_SEED: bool = True
     VLLM_TPU_DEFER_PREV_RESULTS_WAIT: bool = False
+    VLLM_TPU_PD_CONSUMER_DEFER: bool = False
     VLLM_TPU_PP_LAST_ASYNC_OUTPUT: bool = False
     VLLM_TPU_PP_LAST_ASYNC_PREFILL_DRAFTER: bool = False
     VLLM_TPU_LOG_POST_WARMUP_COMPILES: bool = False
@@ -3047,6 +3048,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_DEFER_PREV_RESULTS_WAIT": env_bool(
         "VLLM_TPU_DEFER_PREV_RESULTS_WAIT", default=False
     ),
+    # Consumer (q38 CDEFER): let VLLM_TPU_DEFER_PREV_RESULTS_WAIT apply with a
+    # KV connector when this engine is a pure KV consumer whose connector has
+    # no save path (a Raiden PD decode: kv_role kv_consumer, TPUConnector's
+    # no-op wait_for_save and save_kv_layer; runner kv_consumer_defer_refusals).
+    # The stock gate keeps the early wait whenever a connector exists. The
+    # draft's host preparation and launch then precede the wait for the
+    # previous step's sampled tokens, as with no connector. A producer,
+    # kv_both or a connector with a save path keeps the early wait (logged
+    # once: 'q38 CDEFER engaged=0'). Host order only: the same programs with
+    # the same inputs. Default off: off, the gate is the stock one.
+    "VLLM_TPU_PD_CONSUMER_DEFER": env_bool("VLLM_TPU_PD_CONSUMER_DEFER"),
     # With async scheduling off, the last pipeline stage returns its sampled
     # tokens unwaited and replies from the worker's output thread, so its next
     # step's host work overlaps the forward (runner/pp_last_async_output.py).
