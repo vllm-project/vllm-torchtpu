@@ -31,6 +31,7 @@ from vllm_torchtpu.runner.utils import (
     PHASED_PROFILER_DECODE_ONLY_KV_LEN_THRESHOLD_KEY,
     PHASED_PROFILER_PREFILL_ONLY_KV_LEN_THRESHOLD_KEY,
     RAIDEN_TELEMETRY_BACKENDS_CONFIG_KEY,
+    TPU_AUTO_RUNAI_MEMORY_LIMIT_KEY,
     VOCAB_PARALLEL_SAMPLING_KEY,
 )
 from vllm_torchtpu.worker import cpu_pinning
@@ -38,6 +39,7 @@ from vllm_torchtpu.worker import cpu_pinning
 KEY = PHASED_PROFILER_DECODE_ONLY_KV_LEN_THRESHOLD_KEY
 PREFILL_KEY = PHASED_PROFILER_PREFILL_ONLY_KV_LEN_THRESHOLD_KEY
 RAIDEN_TELEMETRY_KEY = RAIDEN_TELEMETRY_BACKENDS_CONFIG_KEY
+RUNAI_MEM_KEY = TPU_AUTO_RUNAI_MEMORY_LIMIT_KEY
 SAMPLING_KEY = VOCAB_PARALLEL_SAMPLING_KEY
 
 # Class attributes the patch stamps onto VllmConfig, which monkeypatch cannot
@@ -183,14 +185,18 @@ def test_patch_is_idempotent(patched_compile_factors):
     assert VllmConfig.compile_factors is patched_compile_factors
 
 
-def test_ignored_keys_match_the_keys_the_runner_reads():
+def test_ignored_keys_match_the_keys_the_runner_reads(patched_compile_factors):
     assert {
         KEY,
         PREFILL_KEY,
         RAIDEN_TELEMETRY_KEY,
+        RUNAI_MEM_KEY,
         SAMPLING_KEY,
         cpu_pinning.KEY,
     } == HASH_IGNORED_ADDITIONAL_CONFIG_KEYS
+    assert patched_compile_factors(_StubVllmConfig({})) == patched_compile_factors(
+        _StubVllmConfig({RUNAI_MEM_KEY: 5 << 30})
+    )
 
 
 def test_cpu_pinning_setting_reuses_compile_cache(patched_compute_hash):
