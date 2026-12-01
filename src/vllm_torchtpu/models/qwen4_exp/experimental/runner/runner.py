@@ -428,9 +428,15 @@ class Qwen38Runner(TPUModelRunner):
         cur_start_idx: int,
         cur_end_idx: int,
         logits: torch.Tensor,
+        *,
+        temp_dtype: torch.dtype | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         return self._padded_sampling_params(
-            cur_start_idx, cur_end_idx, logits.shape[0], logits.dtype, logits.device
+            cur_start_idx,
+            cur_end_idx,
+            logits.shape[0],
+            temp_dtype or logits.dtype,
+            logits.device,
         )
 
     def _padded_sampling_params(
