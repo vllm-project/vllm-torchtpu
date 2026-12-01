@@ -58,7 +58,8 @@ from vllm_torchtpu.runner.vllm_v1.worker.gpu_input_batch import (
 MAX_NUM_REQS = 256
 TOKEN_PADDINGS = (16, 32, 64, 128, 256)
 BLOCK = 16
-# Qwen3.5-0.8B's attention row: 19 blocks at max_model_len 10240.
+# Qwen3.5-0.8B's attention row is 19 blocks wide; the tests keep that width
+# with 16-token blocks.
 ATTN_WIDTH = 19
 MAX_MODEL_LEN = BLOCK * ATTN_WIDTH
 VOCAB = 1000
@@ -586,13 +587,17 @@ def _guard_signature(args):
     return tuple(signature(a) for a in args)
 
 
+@pytest.mark.parametrize("target_rows", [MAX_NUM_REQS, 100])
 @pytest.mark.parametrize("geometry_name", list(GEOMETRIES))
-def test_serving_calls_the_prepare_program_as_warmup_did(geometry_name, monkeypatch):
+def test_serving_calls_the_prepare_program_as_warmup_did(
+    geometry_name, target_rows, monkeypatch
+):
     """A 9-request serving step passes the prepare program the arguments
     precompile_prepare warmed for its program key: no None where serving
-    passes a tensor, and the same shapes, dtypes, strides and static values."""
+    passes a tensor, and the same shapes, dtypes, strides and static values,
+    also with fewer metadata rows than max_num_reqs."""
     geometry = GEOMETRIES[geometry_name]
-    runner = make_runner(geometry)
+    runner = make_runner(geometry, target_rows=target_rows)
     last_tokens = add_decoding_requests(runner, geometry, 9)
     slots, _, _ = ready_slots(runner, last_tokens)
     calls = []
