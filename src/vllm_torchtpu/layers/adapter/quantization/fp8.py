@@ -1072,11 +1072,12 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
                 activation=activation_str,
             )
             return
-        prebuild_fused_moe_kernel(
-            topk=layer.moe_config.experts_per_token,
-            activation=activation_str,
-            use_ep=layer.moe_config.moe_parallel_config.use_ep,
-        )
+        if not envs.USE_ROUTING_MOE:
+            prebuild_fused_moe_kernel(
+                topk=layer.moe_config.experts_per_token,
+                activation=activation_str,
+                use_ep=layer.moe_config.moe_parallel_config.use_ep,
+            )
         # Resolve the EP mesh here, not on the first forward: it maps ranks to
         # TPU device ids with an all_gather_object, and Dynamo cannot trace a
         # collective inside the compiled graph. The result is recorded on this
@@ -1120,6 +1121,7 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
                 topk=layer.moe_config.experts_per_token,
                 renormalize=layer.renormalize,
                 activation=activation_str,
+                reinterpret_weight_dtype=getattr(self, "_rhs_quant_dtype", None),
             ),
         )
 

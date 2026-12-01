@@ -364,3 +364,84 @@ class TestOutputIsReduced:
     def test_defers_to_upstream_without_the_flag(self):
         with patch.object(envs, "USE_ROUTING_MOE", False):
             assert self._answer(armed=True) is False
+
+
+class TestReinterpretWeightDtypeCompat:
+    """Zero-copy 4-bit carrier uses VREG bitcast when supported and falls back
+    to XLA bitcast on older Tokamax builds."""
+
+    def test_plan_with_reinterpret_field_uses_zero_copy(self):
+        import dataclasses
+
+        @dataclasses.dataclass(frozen=True, kw_only=True)
+        class ModernPlan:
+            acc_dtype: object = None
+            reinterpret_weight_dtype: object = None
+
+        assert bridge._plan_supports_reinterpret_weight_dtype(ModernPlan) is True
+        plan = bridge._make_routing_gmm_plan(ModernPlan, jnp.int4)
+        assert plan.acc_dtype == jnp.float32
+        assert plan.reinterpret_weight_dtype == jnp.int4
+
+        w_carrier = lax.bitcast_convert_type(
+            jnp.array([[-8, 7]], dtype=jnp.int4), jnp.float4_e2m1fn
+        )
+        prepared = bridge._prepare_routing_moe_weight(
+            w_carrier, reinterpret_weight_dtype=jnp.int4, has_vreg_reinterpret=True
+        )
+        assert prepared.dtype == jnp.float4_e2m1fn
+        np.testing.assert_array_equal(
+            np.asarray(lax.bitcast_convert_type(prepared, jnp.int4)),
+            np.array([[-8, 7]], dtype=np.int8),
+        )
+
+    def test_legacy_plan_without_reinterpret_field_falls_back_to_xla_bitcast(self):
+        import dataclasses
+
+        @dataclasses.dataclass(frozen=True, kw_only=True)
+        class LegacyPlan:
+            acc_dtype: object = None
+
+        assert bridge._plan_supports_reinterpret_weight_dtype(LegacyPlan) is False
+        plan = bridge._make_routing_gmm_plan(LegacyPlan, jnp.int4)
+        assert plan.acc_dtype == jnp.float32
+
+        w_carrier = lax.bitcast_convert_type(
+            jnp.array([[-8, 7]], dtype=jnp.int4), jnp.float4_e2m1fn
+        )
+        prepared = bridge._prepare_routing_moe_weight(
+            w_carrier, reinterpret_weight_dtype=jnp.int4, has_vreg_reinterpret=False
+        )
+        assert prepared.dtype == jnp.int4
+        np.testing.assert_array_equal(
+            np.asarray(prepared), np.array([[-8, 7]], dtype=np.int8)
+        )
+
+    def test_prebuild_forwards_reinterpret_weight_dtype(self):
+        seen_kw = []
+        _prebuild(
+            _tp_layer(),
+            build_tp_op=lambda *_args, **kw: seen_kw.append(kw) or "tp_op",
+        )
+        assert seen_kw[0].get("reinterpret_weight_dtype") is None
+
+
+def test_make_routing_gmm_plan_acc_dtype_only_for_4bit(monkeypatch):
+    import dataclasses
+
+    @dataclasses.dataclass
+    class DummyPlan:
+        acc_dtype: object = None
+        reinterpret_weight_dtype: object = None
+
+    monkeypatch.delenv("TPU_ROUTING_MOE_ACC_DTYPE", raising=False)
+    # FP8 default: acc_dtype must remain unset (Tokamax default bf16)
+    p_fp8 = bridge._make_routing_gmm_plan(DummyPlan, None, is_4bit=False)
+    assert p_fp8.acc_dtype is None
+    # 4-bit FP4: acc_dtype must default to float32
+    p_fp4 = bridge._make_routing_gmm_plan(DummyPlan, None, is_4bit=True)
+    assert p_fp4.acc_dtype == jnp.float32
+    # 4-bit INT4 carrier: acc_dtype must default to float32
+    p_int4 = bridge._make_routing_gmm_plan(DummyPlan, jnp.int4, is_4bit=True)
+    assert p_int4.acc_dtype == jnp.float32
+    assert p_int4.reinterpret_weight_dtype == jnp.int4
