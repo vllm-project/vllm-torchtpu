@@ -18,19 +18,12 @@ import hashlib
 import inspect
 
 import pytest
-import vllm
 from vllm.model_executor.models import qwen3_vl
 
 from vllm_torchtpu.models.vllm import sp_vision
 
-# SequenceParallelVision copies these from vLLM v0.33.0 (pyproject.toml pin).
-PINNED_VLLM_VERSION = "0.33.0"
 
-
-@pytest.mark.skipif(
-    vllm.__version__ != PINNED_VLLM_VERSION,
-    reason=f"the mirrored forwards are copies of vLLM {PINNED_VLLM_VERSION}",
-)
+# SequenceParallelVision copies these from vLLM v0.34.0; the hashes pin them.
 @pytest.mark.parametrize(
     "forward, pinned_hash",
     [

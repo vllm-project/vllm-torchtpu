@@ -19,7 +19,6 @@ import inspect
 import numpy as np
 import pytest
 import torch
-import vllm
 from transformers.models.qwen2_vl.image_processing_qwen2_vl import (
     Qwen2VLImageProcessor,
 )
@@ -30,7 +29,6 @@ from vllm.renderers import base
 
 from vllm_torchtpu import mm_processor_threads_patch as patch_mod
 
-PINNED_VLLM_VERSION = "0.33.0"
 # The sha256 of each pinned upstream source.
 PINNED_SOURCES = {
     "bbeb6d6bbba030f9633550ce20fa0055645aa1bc80a9ac603d331a499d889d4c": (
@@ -42,10 +40,6 @@ PINNED_SOURCES = {
 }
 
 
-@pytest.mark.skipif(
-    vllm.__version__ != PINNED_VLLM_VERSION,
-    reason=f"the patch relies on vLLM {PINNED_VLLM_VERSION}'s renderer",
-)
 @pytest.mark.parametrize(("digest", "fn"), PINNED_SOURCES.items())
 def test_upstream_sources_unchanged(digest, fn):
     """Fail when upstream changes how the renderer sets the processor's threads."""

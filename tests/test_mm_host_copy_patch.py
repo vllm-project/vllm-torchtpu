@@ -18,13 +18,11 @@ import inspect
 
 import pytest
 import torch
-import vllm
 from vllm.distributed.device_communicators.shm_tensor_arena import ShmTensorArena
 from vllm.multimodal.inputs import MultiModalFlatField
 
 from vllm_torchtpu import mm_host_copy_patch as patch_mod
 
-PINNED_VLLM_VERSION = "0.33.0"
 PINNED_SOURCE_HASHES = {
     "__init__": ("f550f1794a43766b415fbf3adf0728becc071a585e00d45d0b63cc43ff26b1e7"),
     "write_tensor": (
@@ -36,10 +34,6 @@ PINNED_SOURCE_HASHES = {
 }
 
 
-@pytest.mark.skipif(
-    vllm.__version__ != PINNED_VLLM_VERSION,
-    reason=f"write_tensor reproduces vLLM {PINNED_VLLM_VERSION}",
-)
 @pytest.mark.parametrize(
     ("name", "fn"),
     [

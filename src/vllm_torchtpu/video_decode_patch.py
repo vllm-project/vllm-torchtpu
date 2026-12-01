@@ -28,8 +28,8 @@ takes upstream's path.
 `DECODE_THREADS`).
 
 Both functions are drop-ins for their namesakes in `vllm.multimodal.
-video_decoders.opencv` of vLLM 0.33.0 (the tests pin the sources), written to
-move there unchanged; this module goes once they are upstream.
+video_decoders.opencv` of vLLM 0.34.0 (the tests pin the upstream sources by
+hash), written to move there unchanged.
 """
 
 from __future__ import annotations
@@ -45,6 +45,9 @@ from vllm.multimodal.video_decoders.base import (
     VideoTargetMetadata,
     check_frame_pixel_limit,
 )
+
+# TODO(syhuang22): upstream the one-pass decode and the capture thread count to
+# vLLM's video_decoders.opencv, then delete this module.
 
 # The upstream functions this module reproduces or relies on; the tests pin
 # their sources.

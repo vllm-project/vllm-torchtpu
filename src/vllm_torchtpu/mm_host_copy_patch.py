@@ -35,9 +35,8 @@ gates a release on an upload's completion only for pinned ones. The pool also
 runs the API server's image resizes (`mm_resize_patch`).
 
 `write_tensor` is a drop-in for its namesake in `vllm.distributed.
-device_communicators.shm_tensor_arena` of vLLM 0.33.0 (the tests pin the
-sources), written to move there unchanged; this module goes once the pooled
-copies and the slot touch are upstream.
+device_communicators.shm_tensor_arena` of vLLM 0.34.0 (the tests pin the
+upstream sources by hash), written to move there unchanged.
 """
 
 from __future__ import annotations
@@ -50,6 +49,9 @@ from collections.abc import Sequence
 import torch
 from vllm.distributed.device_communicators import shm_tensor_arena
 from vllm.multimodal import inputs
+
+# TODO(syhuang22): upstream the pooled copies and the slot touch to vLLM's
+# shm_tensor_arena and MultiModalFlatField, then delete this module.
 
 # The upstream code this module reproduces or wraps; the tests pin their sources.
 UPSTREAM_ARENA_INIT = shm_tensor_arena.ShmTensorArena.__init__

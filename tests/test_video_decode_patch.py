@@ -20,7 +20,6 @@ from unittest.mock import patch
 import cv2
 import numpy as np
 import pytest
-import vllm
 from vllm.multimodal.video import (
     Qwen2VLVideoBackend,
     Qwen3VLVideoBackend,
@@ -31,7 +30,6 @@ from vllm.multimodal.video_decoders.base import VideoTargetMetadata
 
 from vllm_torchtpu import video_decode_patch
 
-PINNED_VLLM_VERSION = "0.33.0"
 PINNED_SOURCE_HASHES = {
     "decode_opencv": (
         "a8725e87614ddcbe2742be11cefaecd8b8bce68fd038f88e62fc5f05b978aed8"
@@ -45,10 +43,6 @@ PINNED_SOURCE_HASHES = {
 }
 
 
-@pytest.mark.skipif(
-    vllm.__version__ != PINNED_VLLM_VERSION,
-    reason=f"decode_opencv reproduces vLLM {PINNED_VLLM_VERSION}",
-)
 @pytest.mark.parametrize(
     ("name", "fn"),
     [
