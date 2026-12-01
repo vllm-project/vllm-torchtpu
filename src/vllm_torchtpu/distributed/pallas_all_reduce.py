@@ -159,21 +159,31 @@ def rh_applies(rows: int, hidden: int, n: int, rh_min_rows: int, rh_max_rows: in
             or rh_extended(rows, hidden, n, rh_min_rows, rh_max_rows, rh_mode))
 
 
-# Scoped VMEM the int8 RH kernel may ask for above the byte cap (a tpu7x
+# Scoped VMEM the RH kernel may ask for above the byte cap (a tpu7x
 # TensorCore has 64 MiB).
 RH_EXT_VMEM_BYTES = 48 << 20
+# Mode bf16 takes TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS up to this many rows.
+RH_EXT_BF16_MAX_ROWS = 384
 
 
 def rh_extended(rows: int, hidden: int, n: int, rh_min_rows: int, rh_max_rows: int,
                 rh_mode: str) -> bool:
-    """Whether [rows, hidden] is within TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS,
-    which only the int8 modes use (rows a multiple of 64, VMEM within
-    RH_EXT_VMEM_BYTES; it may be above the byte cap). Such buckets take the
-    RH kernel before qar (TPU_TP_QAR_MIN_TOKENS)."""
-    return (rh_mode in rh_ar.Q_MODES and 0 < rh_min_rows <= rows <= rh_max_rows
-            and n == 8 and rh_ar.supported(rows, hidden) and rh_ar.q_supported(rows)
-            and rh_ar.q_vmem_bytes(rows, hidden, rh_mode == "i8") + (4 << 20)
-            <= RH_EXT_VMEM_BYTES)
+    """Whether [rows, hidden] is within TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS:
+    modes i8 / i8rs (rows a multiple of 64) and bf16 (at most
+    RH_EXT_BF16_MAX_ROWS rows), VMEM within RH_EXT_VMEM_BYTES; it may be
+    above the byte cap. Such buckets take the RH kernel before qar
+    (TPU_TP_QAR_MIN_TOKENS)."""
+    if rh_mode in rh_ar.Q_MODES:
+        ok = rh_ar.q_supported(rows)
+        vmem = rh_ar.q_vmem_bytes(rows, hidden, rh_mode == "i8")
+    elif rh_mode == "bf16":
+        rh_max_rows = min(rh_max_rows, RH_EXT_BF16_MAX_ROWS)
+        ok = True
+        vmem = rh_ar.vmem_bytes(rows, hidden, rh_mode, False)
+    else:
+        return False
+    return (ok and 0 < rh_min_rows <= rows <= rh_max_rows and n == 8
+            and rh_ar.supported(rows, hidden) and vmem + (4 << 20) <= RH_EXT_VMEM_BYTES)
 
 
 def _rh_table(mesh, n: int) -> np.ndarray | None:
@@ -651,16 +661,22 @@ def arm(hidden: int, device: torch.device) -> bool:
                 envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS, kernel.MAX_VIEW_BYTES, rh_rows,
                 [round(r["rel"], 5) for r in seen],
             )
-            ext = envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS // 64 * 64
+            ext = envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS
+            if envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE == "bf16":
+                ext = min(ext, RH_EXT_BF16_MAX_ROWS) // 8 * 8
+            else:
+                ext = ext // 64 * 64
             if ext > 0 and not rh_extended(ext, hidden, n, rh_rows, ext,
                                            envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE):
                 logger.warning(
                     "tp_all_reduce_rh: TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS=%d unused (needs"
-                    " mode i8/i8rs, a multiple of 64, VMEM <= %d B)",
+                    " mode i8/i8rs on multiples of 64 or bf16 up to 384 rows, VMEM <= %d B)",
                     envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS, RH_EXT_VMEM_BYTES)
             elif ext > 0:
                 seen = _gather(_qar_selftest(op, rank, n, hidden, device, ext))
-                if len({r["digest"] for r in seen}) != 1 or max(r["rel"] for r in seen) >= 0.03:
+                ext_bound = 0.03 if quantized else 0.01
+                if (len({r["digest"] for r in seen}) != 1
+                        or max(r["rel"] for r in seen) >= ext_bound):
                     raise RuntimeError(f"tp_all_reduce_rh: extended self-test failed: {seen}")
                 logger.warning(
                     "tp_all_reduce_rh: mode %s on buckets up to %d rows (TPU_TP_PALLAS_ALL_REDUCE_"

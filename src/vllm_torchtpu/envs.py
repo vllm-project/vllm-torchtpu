@@ -1289,9 +1289,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_TP_PALLAS_ALL_REDUCE_RH_PARTS": env_int(
         "TPU_TP_PALLAS_ALL_REDUCE_RH_PARTS", 2
     ),
-    # Modes i8 / i8rs only: that kernel also takes buckets above its 4 MiB
-    # byte cap (336 rows of 6144) up to this many rows (multiples of 64 whose
-    # VMEM fits 48 MiB, e.g. 512), ahead of qar_all_reduce
+    # Modes i8 / i8rs (multiples of 64 rows) and bf16 (capped at 384 rows):
+    # that kernel takes every bucket up to this many rows, also above its
+    # 4 MiB byte cap (336 rows of 6144), VMEM within 48 MiB (e.g. 512 for
+    # i8, 384 for bf16), ahead of qar_all_reduce
     # (TPU_TP_QAR_MIN_TOKENS keeps every other bucket from its minimum).
     # 0 (default) = the byte cap only.
     "TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS": env_int(
