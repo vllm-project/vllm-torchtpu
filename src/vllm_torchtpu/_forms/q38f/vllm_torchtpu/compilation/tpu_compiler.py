@@ -696,6 +696,13 @@ _RUNTIME_CACHE_KEY_PATHS = (
     # boundary Dynamo cannot see through, so their source must move the runtime cache key (wrapper name kept out of
     # this file, as above).
     "vllm_torchtpu/megakernel_runtime/qwen38_gdn_commit.py",
+    # q38 FP4MK (VLLM_TPU_FP4_DECODE_EXPERTS): weight_collector.py registers the q38_fp4mk_native op with the same
+    # Pallas jax-op wrapper, from the JAX function in fp4mk_native_op.py: both sit behind that custom-op boundary.
+    "vllm_torchtpu/megakernel_runtime/fp4mk_native_op.py",
+    "vllm_torchtpu/megakernel_runtime/weight_collector.py",
+    # q38 PAIRKV (QWEN4_EXP_PACK_MAIN_KV): the paired staged-repack ops (generic, v2 and L2 landing) are built in
+    # pd_paired.py with the same wrapper as pd_staging.py above.
+    "vllm_torchtpu/models/vllm/qwen4_exp/pd_paired.py",
 )
 
 # vLLM-Omni diffusion code, dropped from the hashed set above. Diffusion
@@ -794,10 +801,13 @@ def _tpu_compile_env_factors() -> dict[str, Any]:
     # q38 L3-HCX (port of q38mm 20e6fcf23): the HCX row limit
     # (hc_decode.DECODE_XLA_MAX_ROWS_ENV) changes which HC mixes trace the
     # prefill-tile ops: keyed the same way.
+    # q38 PAIRKV: paired main KV (pool_layout.PACK_MAIN_KV_ENV) changes the traced
+    # KV writes (static main_slot) at an equal block count: keyed the same way.
     for switch in (
         "VLLM_TPU_QSA_FUSED_KV_WRITE_LEAN",
         "VLLM_TPU_QSA_DECODE_KV_BLOCK_ONE_WINDOW",
         "VLLM_TPU_HC_XLA_MAX_ROWS",
+        "QWEN4_EXP_PACK_MAIN_KV",
     ):
         value = os.environ.get(switch, "").strip()
         if value:
