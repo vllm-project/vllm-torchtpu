@@ -180,13 +180,50 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
         # VLLM_TPU_MK_DRAFT: the whole draft step as one kernel call
         # (megakernel_runtime.qwen38_draft.MkDraft), attached by the MK driver.
         self.mk_draft: nn.Module | None = None
+        # VLLM_TPU_MTP_REPLICATED_EMBED: [vocab, H], set by `replicate_embedding`.
+        self.embed_full: torch.Tensor | None
+        self.register_buffer("embed_full", None, persistent=False)
+
+    def replicate_embedding(self) -> bool:
+        """Hold the whole (shared, vocab-parallel) embedding table on this rank as
+        `embed_full`, gathered once from every TP rank's shard. Returns whether it
+        could: the shards must be the vocabulary in rank order, with no padding or
+        added rows, and hold the values themselves (no quantization scales)."""
+        from vllm.distributed import tensor_model_parallel_all_gather
+
+        emb = self.embed_tokens  # a plain nn.Embedding when sharing gave it whole
+        vocab = int(getattr(emb, "org_vocab_size", emb.weight.shape[0]))
+        if getattr(emb, "num_added_embeddings", 0) or (
+            getattr(emb, "num_embeddings_padded", vocab) != vocab
+        ):
+            return False
+        weight = emb.weight.data
+        floats = (torch.bfloat16, torch.float16, torch.float32)
+        if hasattr(emb, "weight_scale") or weight.dtype not in floats:
+            return False
+        full = weight
+        if getattr(emb, "tp_size", 1) > 1:
+            full = tensor_model_parallel_all_gather(weight.contiguous(), dim=0)
+        if full.shape[0] != vocab:
+            return False
+        self.register_buffer("embed_full", full, persistent=False)
+        return True
+
+    def _embed(self, input_ids):
+        """The vocab-parallel embedding's values: the token's row, zero for an id
+        outside the vocabulary."""
+        if self.embed_full is None:
+            return self.embed_tokens(input_ids)
+        vocab = self.embed_full.shape[0]
+        ids = input_ids.to(torch.int64)
+        rows = self.embed_full[ids.clamp(0, vocab - 1)]
+        valid = (ids >= 0) & (ids < vocab)
+        return torch.where(valid.unsqueeze(-1), rows, torch.zeros_like(rows))
 
     def fuse_inputs(self, input_ids, hidden_states, inputs_embeds=None):
         """[T, hc*H] decoder input from the token and the previous hidden."""
         tokens = hidden_states.shape[0]
-        embeds = (
-            self.embed_tokens(input_ids) if inputs_embeds is None else inputs_embeds
-        )
+        embeds = self._embed(input_ids) if inputs_embeds is None else inputs_embeds
         embeds = self.fc_embedding(self.pre_fc_norm_embedding(embeds))
         hidden = self.pre_fc_norm_hidden(hidden_states)
         hidden = self.fc_hidden(hidden.reshape(tokens * self.hc_count, -1))

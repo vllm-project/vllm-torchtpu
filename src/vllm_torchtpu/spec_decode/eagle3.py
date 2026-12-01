@@ -564,6 +564,15 @@ class Eagle3Proposer:
             self._draft_tp_matches_target,
             materialize_if_mismatched=False,
         )
+        if envs.VLLM_TPU_MTP_REPLICATED_EMBED:
+            inner = getattr(self.draft_model, "model", None)
+            replicate = getattr(inner, "replicate_embedding", None)
+            if replicate is None or not replicate():
+                raise ValueError(
+                    "VLLM_TPU_MTP_REPLICATED_EMBED needs a Qwen4Exp MTP draft whose "
+                    "vocab-parallel embedding holds the vocabulary in rank order"
+                )
+            logger.info("MTP draft looks its tokens up in a replicated embedding.")
         if envs.VLLM_TPU_MK_DRAFT_FUSED_LOOP and not envs.MOE_FUSED_EP_SORTED_GATHER:
             # One program cannot hold the MK draft kernel (rank-ordered mesh) and
             # the draft MoE kernel on an EP mesh in device-id order.
