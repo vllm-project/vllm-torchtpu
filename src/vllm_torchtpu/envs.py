@@ -227,6 +227,7 @@ if TYPE_CHECKING:
     VLLM_TPU_KV_COORD_TAIL_SCAN: bool = False
     VLLM_TPU_KV_COORD_GROUP_REPLAY: bool = False
     VLLM_TPU_PAW_SKIP_FULL: bool = False
+    VLLM_TPU_SPLIT_DIRECT_CALL: bool = False
 
 
 def env_with_choices(
@@ -1438,6 +1439,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # per waiting request, every step) when no seat is free and the whole
     # queue fits the window; the admission order is unchanged.
     "VLLM_TPU_PAW_SKIP_FULL": env_bool("VLLM_TPU_PAW_SKIP_FULL"),
+    # Every TorchTPU-compiled graph calls its split GraphModule and compiled
+    # pieces' forward directly when no nn.Module hook could run
+    # (compilation/split_direct_call.py).
+    "VLLM_TPU_SPLIT_DIRECT_CALL": env_bool("VLLM_TPU_SPLIT_DIRECT_CALL"),
 }
 
 
