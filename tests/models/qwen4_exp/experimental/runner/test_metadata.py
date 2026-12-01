@@ -37,6 +37,22 @@ from vllm_torchtpu.models.qwen4_exp.experimental.runner.metadata import (
 )
 
 
+# The served reference config's metadata switches (c1-c32).
+SERVED_ENV = (
+    "VLLM_TPU_BLOCK_TABLE_UPLOAD_REUSE",
+    "VLLM_TPU_BLOCK_TABLE_PACK_DELTA",
+    "VLLM_TPU_STAGED_WALK_CLASS_GATHER",
+    "VLLM_TPU_STAGE_ENTRIES_CACHE",
+    "VLLM_TPU_FAST_METADATA_BUILD",
+)
+
+
+@pytest.fixture(autouse=True)
+def _served_env(monkeypatch):
+    for name in SERVED_ENV:
+        monkeypatch.setenv(name, "1")
+
+
 class TestStagedMetadataCopy:
     def _make_runner_mock(
         self,
@@ -162,6 +178,97 @@ class TestStagedMetadataCopy:
 
         stage_block_table_uploads(runner, ctx(num_reqs=1), 4)  # new window
         assert source.call_count == calls + 2
+
+    def test_upload_reuse_off_repacks_every_walk(self, monkeypatch):
+        """VLLM_TPU_BLOCK_TABLE_UPLOAD_REUSE off: every walk re-reads the CPU
+        tables (the served c48 config)."""
+        monkeypatch.setenv("VLLM_TPU_BLOCK_TABLE_UPLOAD_REUSE", "0")
+        monkeypatch.setenv("VLLM_TPU_BLOCK_TABLE_PACK_DELTA", "0")
+        runner = self._make_runner_mock(num_groups=2)
+        runner._block_table_stage_cpu = None
+        builders = [
+            self._make_builder(runner, kv_cache_group_id=gid) for gid in range(2)
+        ]
+        self._make_attn_groups(runner, builders)
+        source = runner.input_batch.block_table[0].get_cpu_tensor
+        for i in range(3):
+            c = AttentionMetadataBuilderContext(
+                num_reqs=2,
+                start_index=0,
+                use_max_model_len=True,
+                seq_lens=torch.ones((4,), dtype=torch.int32),
+                query_start_loc=torch.arange(5, dtype=torch.int32),
+                request_distribution=torch.tensor([2, 2, 2], dtype=torch.int32),
+            )
+            runner._attn_metadata_builder_ctx = c
+            stage_block_table_uploads(runner, c, 4)
+            assert source.call_count == i + 1
+        assert "_block_table_stage_prev" not in runner.__dict__
+
+    def test_steady_walk_reuses_products_while_offsets_hold(self, monkeypatch):
+        """VLLM_TPU_STEADY_DECODE_METADATA: a steady step over a reused upload
+        whose rows stay in their mamba blocks reuses the previous walk's
+        products; a block crossing runs the walk again. Values always equal
+        the plain per-group build."""
+        from vllm_torchtpu.models.qwen4_exp.experimental.runner import metadata as am
+        from vllm_torchtpu.models.qwen4_exp.experimental.runner import (
+            steady_decode_metadata as steady_md,
+        )
+
+        monkeypatch.setenv("VLLM_TPU_STEADY_METADATA_REUSE", "1")
+        runner = self._make_runner_mock(num_groups=3, max_num_blocks_per_req=6)
+        runner._unified_kv_layout = True
+        runner._block_table_stage_cpu = None
+        runner._steady_decode_cache = steady_md.SteadyDecodeMetadataCache()
+        attn = self._make_builder(runner, kv_cache_group_id=0)
+        mambas = [
+            self._make_mamba_builder(runner, kv_cache_group_id=gid) for gid in (1, 2)
+        ]
+        self._make_attn_groups(runner, [attn] + mambas)
+        walks = []
+        real_walk = am._staged_walk_products
+        monkeypatch.setattr(
+            am,
+            "_staged_walk_products",
+            lambda *a: walks.append(1) or real_walk(*a),
+        )
+
+        def walk(seq_lens, steady, staged=True):
+            seq = torch.tensor(seq_lens, dtype=torch.int32)
+            ctx = AttentionMetadataBuilderContext(
+                num_reqs=4,
+                start_index=0,
+                use_max_model_len=True,
+                seq_lens=seq,
+                query_start_loc=torch.arange(5, dtype=torch.int32),
+                request_distribution=torch.tensor([4, 4, 4], dtype=torch.int32),
+                unified_mamba_state_indices=[],
+            )
+            ctx.steady_walk_bounds = steady_md.walk_seq_bounds(seq.numpy(), 4, 4, 0)
+            ctx.steady_hit = steady
+            runner._attn_metadata_builder_ctx = ctx
+            if staged:
+                stage_block_table_uploads(runner, ctx, 4)
+            return [
+                _build_group(
+                    b, common_prefix_len=0, common_attn_metadata=self._make_cm(4)
+                )
+                for b in [attn] + mambas
+            ]
+
+        def check(a_metas, b_metas):
+            for a, b in zip(a_metas, b_metas):
+                assert torch.equal(a.block_tables, b.block_tables)
+                if b.mamba_state_indices is not None:
+                    assert torch.equal(a.mamba_state_indices, b.mamba_state_indices)
+
+        check(walk([5, 17, 33, 40], steady=False), walk([5, 17, 33, 40], False, False))
+        n = len(walks)
+        check(walk([6, 18, 34, 41], steady=True), walk([6, 18, 34, 41], False, False))
+        assert len(walks) == n  # reused: every row stays in its block
+        assert runner._steady_decode_cache.walk_skips == 1
+        check(walk([7, 19, 35, 49], steady=True), walk([7, 19, 35, 49], False, False))
+        assert len(walks) == n + 1  # 49 crosses a block: the walk runs
 
     def test_reused_upload_reuses_tables_and_rederives_mamba_indices(self):
         """A reused upload keeps the previous walk's table outputs and
@@ -321,9 +428,13 @@ class TestStagedMetadataCopy:
         assert am._BLOCK_TABLE_VERSION[0] > v
         assert bt._tpu_version == am._BLOCK_TABLE_VERSION[0]
 
-    def test_staged_walk_class_gather_matches_per_group(self):
-        """Class-batched mamba gathers produce bit-identical results across multiple
-        distinct (num_blocks, block_size) geometries compared to eager execution."""
+    @pytest.mark.parametrize("class_gather", ["0", "1"])
+    def test_staged_walk_class_gather_matches_per_group(self, class_gather, monkeypatch):
+        """Class-batched mamba gathers (and the per-group gathers with
+        VLLM_TPU_STAGED_WALK_CLASS_GATHER off) produce bit-identical results
+        across multiple distinct (num_blocks, block_size) geometries compared
+        to eager execution."""
+        monkeypatch.setenv("VLLM_TPU_STAGED_WALK_CLASS_GATHER", class_gather)
         window = 3
         runner = self._make_runner_mock(num_groups=4, max_num_blocks_per_req=6)
         # Group 3 uses a distinct (num_blocks, block_size) class from groups 1 & 2.

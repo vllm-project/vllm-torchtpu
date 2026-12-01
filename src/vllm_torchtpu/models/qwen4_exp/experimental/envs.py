@@ -272,6 +272,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ["vpu", "rows64", "gram", "gram64", "bf16ep", "bf16ep64"],
         case_sensitive=False,
     ),
+    "VLLM_TPU_BLOCK_TABLE_PACK_DELTA": env_bool("VLLM_TPU_BLOCK_TABLE_PACK_DELTA"),
+    "VLLM_TPU_BLOCK_TABLE_UPLOAD_REUSE": env_bool(
+        "VLLM_TPU_BLOCK_TABLE_UPLOAD_REUSE", default=False
+    ),
+    "VLLM_TPU_CANDIDATE_VERIFY_RO": env_bool("VLLM_TPU_CANDIDATE_VERIFY_RO"),
     "VLLM_TPU_DIRECT_DISPATCH": env_bool("VLLM_TPU_DIRECT_DISPATCH"),
     "VLLM_TPU_DRAFT_CARRY_FUSED": env_bool("VLLM_TPU_DRAFT_CARRY_FUSED"),
     "VLLM_TPU_DRAFT_CARRY_SHARD_ARGMAX": env_bool(
@@ -574,7 +579,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_SP_MICROBATCH_OVERLAP_FORCE_OFF": env_bool(
         "VLLM_TPU_SP_MICROBATCH_OVERLAP_FORCE_OFF"
     ),
+    "VLLM_TPU_STAGED_WALK_CLASS_GATHER": env_bool(
+        "VLLM_TPU_STAGED_WALK_CLASS_GATHER", default=False
+    ),
     "VLLM_TPU_STAGE_ENTRIES_CACHE": env_bool("VLLM_TPU_STAGE_ENTRIES_CACHE"),
+    "VLLM_TPU_STEADY_METADATA_REUSE": env_bool("VLLM_TPU_STEADY_METADATA_REUSE"),
     "VLLM_TPU_SUBST_IN_STEP_INPUTS": env_bool("VLLM_TPU_SUBST_IN_STEP_INPUTS"),
     "VLLM_TPU_TOKEN_PADDING_REUSE": env_bool("VLLM_TPU_TOKEN_PADDING_REUSE"),
     "VLLM_TPU_TP_ONESHOT_AR_MAX_ROWS": env_nonnegative_int(
