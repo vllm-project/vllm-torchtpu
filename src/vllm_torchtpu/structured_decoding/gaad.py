@@ -69,7 +69,9 @@ def draft_limit(vllm_config: VllmConfig) -> int:
     options = _options(vllm_config)
     if options is None:
         return k
-    return options.get("draft_tokens", k)
+    limit = options.get("draft_tokens", k)
+    assert 1 <= limit <= k, f"draft_tokens must be in [1, {k}], got {limit!r}"
+    return limit
 
 
 def check_config(vllm_config: VllmConfig) -> None:
