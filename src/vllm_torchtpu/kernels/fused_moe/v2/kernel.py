@@ -2781,7 +2781,7 @@ def _build_combine_kernel(
                 f"{pos.shape} and coef {coef.shape}"
             )
         use = call
-        if landed:
+        if landed or envs.MOE_ADAPTIVE_COMBINE_LANDED:
             use = landed_call(arrivals.shape[0]) or call
         return use(pos.astype(jnp.int32).reshape(-1), coef.reshape(-1), arrivals)
 
