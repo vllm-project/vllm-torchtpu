@@ -119,10 +119,12 @@ GDN_BLOCKS = 3
 
 
 def gdn_meta_count(
-    n_layers: int, stack_rows: tuple[int, ...] | None, pre_blocks: bool = False
+    n_layers: int,
+    stack_rows: tuple[int, ...] | None,
+    pre_rows: tuple[int, int] | None = None,
 ) -> int:
     """GDN metadata operands of `n_layers` GDN layers (see `gdn_blocks`)."""
-    if pre_blocks:
+    if pre_rows is not None:
         return GDN_BLOCKS
     if stack_rows is None:
         return GDN_META * n_layers
@@ -323,7 +325,7 @@ def build_segment_call(
     pos = jnp.zeros((B,), jnp.int32)
     n_lead = 1 if head else 2
     n_gdn = L if head else L - 1
-    n_meta = gdn_meta_count(n_gdn, stack_rows, pre_rows is not None) if has_gdn else 0
+    n_meta = gdn_meta_count(n_gdn, stack_rows, pre_rows) if has_gdn else 0
     if pre_rows is not None:
         assert pool_gdn and pre_rows[0] + n_gdn <= pre_rows[1], (pre_rows, n_gdn)
 

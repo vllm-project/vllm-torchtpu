@@ -330,7 +330,7 @@ def test_gdn_prep_matches_each_calls_gdn_blocks(n_blocks):
         jnp.asarray(rng.integers(0, 9, size=n), jnp.int32),
     ]
     groups = ((0,), (1, 2), (3, 4, 5, 6))
-    assert gdn_meta_count(2, (1, 2), pre_blocks=True) == GDN_BLOCKS
+    assert gdn_meta_count(2, None, pre_rows=(1, 7)) == GDN_BLOCKS
     out = gdn_prep(stacked, NS, groups)
     assert len(out) == GDN_BLOCKS
     assert prep_rows(groups) == [(0, 7), (1, 7), (3, 7)]

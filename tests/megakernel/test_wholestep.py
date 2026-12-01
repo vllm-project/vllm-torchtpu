@@ -1679,13 +1679,13 @@ def test_pool_gdn_in_kernel_ckpt_writes_match_the_scatter(kb):
         pos_mk, hid_mk, w_mk, st_mk = shard_step_inputs(
             mesh, ex, d["inp"].pos, d["inp"].x, w_mk, {}
         )
-        gdn = [
+        gdn = [  # the kernel's flat block-id tables
             jax.device_put(pool, tp),
-            jax.device_put(jnp.asarray(rb), rep),
-            jax.device_put(jnp.asarray(hi), rep),
+            jax.device_put(jnp.asarray(rb).reshape(-1), rep),
+            jax.device_put(jnp.asarray(hi).reshape(-1), rep),
         ]
         if ckpt_write:
-            gdn.append(jax.device_put(jnp.asarray(wb.reshape(NGDN, NS * T)), rep))
+            gdn.append(jax.device_put(jnp.asarray(wb).reshape(-1), rep))
         names = [x.name for x in kernel.extra_inputs(spec, ex)]
         assert names == wi.EXTRA_NAMES + ["gdn_pool", "gdn_rb", "gdn_hi"] + (
             ["gdn_wb"] if ckpt_write else []

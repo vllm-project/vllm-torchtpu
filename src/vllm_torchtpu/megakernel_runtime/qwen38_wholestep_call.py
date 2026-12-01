@@ -510,7 +510,7 @@ def build_wholestep_call(
         lambda r: r[:B], mesh=mesh, in_specs=tp, out_specs=tp, check_vma=False
     )
     pos0 = jnp.zeros((B,), jnp.int32)
-    n_meta = gdn_meta_count(n_gdn, stack_rows, pre_rows is not None)
+    n_meta = gdn_meta_count(n_gdn, stack_rows, pre_rows)
     assert pre_rows is None or pre_rows[0] + n_gdn <= pre_rows[1], (pre_rows, n_gdn)
     n_tab = QSA_TABLES * n_qsa
     slots = [(lay.main_slot, lay.compressed_slot) for lay in qsa_layers]
