@@ -1,7 +1,11 @@
 # Qwen3.5 validation entries
 
 One YAML file per serving configuration that Qwen3.5 changes are validated
-against:
+against. The tests in `tests/models/qwen3_5` check every entry against this
+tree (its `envs.py`, settings, `additional_config` readers, Raiden pool
+manifest and config hook); nothing in the tree renders an entry into
+commands, so a run is launched by hand or by a deployment
+([Launching an entry](#launching-an-entry)):
 
 - `pNN-*.yaml`: five benchmark points of Qwen3.5-397B-A17B-FP8, each a
   prefill/decode disaggregated deployment.
@@ -82,6 +86,26 @@ Two serve arguments need a capability that a tree may lack, and
 - A leg that names `--scheduler-cls` keeps the pipeline chunk scheduler off
   on a PP > 1 leg, and with it `TPU_PP_CHUNK_SLACK`, on a tree where the two
   schedulers do not compose; the prefill legs therefore name no class.
+
+## Launching an entry
+
+A point entry is one P/D deployment, launched as in
+`docs/user_guide/disaggregated_serving.md` (Raiden controller, prefill and
+decode engines, proxy):
+
+1. For each leg, start `replicas` engines, one per TPU7x host.
+2. In each engine's environment, export the leg's `env` without the values
+   `not_yet_supported` lists for that leg, plus the per-pod Raiden wiring
+   (controller address, engine id) the deployment assigns.
+3. Run `vllm serve` with the leg's `serve_args`, `$MODEL` and
+   `$SERVED_MODEL` replaced, and, if the leg's `additional_config` is not
+   empty, `--additional-config '<that mapping as JSON>'`. Drop the serve
+   arguments that the notes above name for a tree without their capability.
+4. Point the proxy at the prefill and decode engines and run the benchmark at
+   the entry's `concurrency`.
+
+A gate entry is launched the same way from its `base_point`'s legs (see
+below), once per arm, and runs its `suite`.
 
 ## Reading a gate entry
 
