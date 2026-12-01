@@ -756,6 +756,12 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             x2 = manager.x2_stats()
             if x2 is not None:
                 line += " tier_x2=" + ",".join(f"{k}:{v}" for k, v in x2.items())
+        # q38 TIER-X2 with DKV-E (CACHEHIT-CLIMB-2, 12-01): E's draft tier lookup counters on this scheduler (the
+        # dict producer_draft_cache._install_tier sets). A deferred draft lookup (HIT_PENDING: a save or a peer read
+        # in flight) loads no draft window and leaves the producer a hole [Dp, Hp); this is its only counter in a log.
+        e_tel = self.__dict__.get("_q38_draft_tier_tel")
+        if e_tel:
+            line += " e_draft_tier=" + ",".join(f"{k}:{v}" for k, v in e_tel.items())
         unhashed = self.__dict__.get("_tier_check_unhashed", {})
         for name, counts in sorted(self.__dict__.get("_tier_check_totals", {}).items()):
             fields = " ".join(f"{k}={v}" for k, v in zip(CHECK_FIELDS, counts))

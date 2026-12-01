@@ -3,7 +3,8 @@
 
 The served recipes take environment variables per leg but no extra commands, so the processes TIER-X2 needs
 next to the engines are started from here, once per pod, by the first process that imports vllm_torchtpu while
-the pod's environment asks for them. Inert unless ``Q38X2_REGISTRY_PORT`` or ``Q38X2_NODES`` is set.
+the pod's environment asks for them. Inert unless ``Q38X2_REGISTRY_PORT``, ``Q38X2_NODES`` or ``Q38X2_NODES_BY_DECODE``
+is set.
 
 - ``Q38X2_REGISTRY_PORT=<port>`` (prefill): run ``global_registry_server --port=<port>`` from the installed
   tpu_sync wheel. The prefill's shard stores dial it on 127.0.0.1 (``VLLM_TPU_OFFLOAD_TIER_X2``).
@@ -54,6 +55,16 @@ LOCK_DIR = "Q38X2_LOCK_DIR"
 BIN_DIR = "Q38X2_BIN_DIR"
 # The tpu_sync package directory holding the binaries (default: the installed tpu_sync's).
 TPU_SYNC_DIR = "Q38X2_TPU_SYNC_DIR"
+# CACHEHIT-CLIMB (12-01): one store node per shard across a multi-decode job. Raiden's ReadRemote refuses mixed node ids in
+# one call, so a pool group must have exactly one node. ``Q38X2_NODES_BY_DECODE=<i>=<spec>|<j>=<spec>`` (each <spec> as
+# ``Q38X2_NODES``) gives decode pod <i> its own shards; a pod with no row starts none. The pod's index comes from the first
+# set of ``INDEX_SOURCES`` (``Q38X2_DECODE_INDEX``; ``JOBSET_JOB_INDEX``, the job-index label the served disagg recipe puts
+# on a multi-replica leg; ``PD_DECODE_INDEX``, the Exos legs'), else from the hostname ``...-decode-<i>-<pod>[-<suffix>]``;
+# with none of them the sidecar is refused (a loud line, never a silent no-op). Exclusive with ``Q38X2_NODES``; unset
+# changes nothing.
+NODES_BY_DECODE = "Q38X2_NODES_BY_DECODE"
+DECODE_INDEX = "Q38X2_DECODE_INDEX"
+INDEX_SOURCES = (DECODE_INDEX, "JOBSET_JOB_INDEX", "PD_DECODE_INDEX")
 
 REGISTRY_BIN = ("kv_cache", "global_registry", "global_registry_server")
 NODE_BIN = ("store_node", "kv_cache_host_store_node_main")
@@ -83,6 +94,62 @@ def parse_nodes(spec: str) -> list[tuple[str, int]]:
         if shard in {s for s, _ in out}:
             raise ValueError(f"{NODES} names shard {shard!r} twice")
         out.append((shard, int(size)))
+    return out
+
+
+def parse_nodes_by_decode(spec: str) -> dict[int, str]:
+    """``<i>=<spec>|...`` -> {i: spec}; refuses a malformed row, a repeated index, or a shard named in two rows."""
+    rows: dict[int, str] = {}
+    seen: set[str] = set()
+    for row in spec.split("|"):
+        idx, sep, nodes = row.strip().partition("=")
+        if not sep or not idx.isdigit():
+            raise ValueError(f"{NODES_BY_DECODE} row {row!r} is not <decode index>=<shard>:<bytes>;...")
+        i = int(idx)
+        if i in rows:
+            raise ValueError(f"{NODES_BY_DECODE} names decode {i} twice")
+        shards = {s for s, _ in parse_nodes(nodes)}
+        if shards & seen:
+            raise ValueError(f"{NODES_BY_DECODE} gives shard(s) {sorted(shards & seen)} to two decodes (one node per shard)")
+        seen |= shards
+        rows[i] = nodes.strip()
+    return rows
+
+
+def decode_index(env) -> tuple[int | None, str]:
+    """(this pod's decode index, where it came from): the first set ``INDEX_SOURCES`` variable, else the hostname's
+    ``-decode-<i>-<pod>`` (a pod-name suffix allowed); (None, why) if none names one. A set variable that is not a
+    non-negative integer is refused."""
+    import re
+
+    for name in INDEX_SOURCES:
+        v = env.get(name, "")
+        if v != "":
+            if not v.isdigit():
+                raise ValueError(f"{name}={v!r} is not a non-negative integer")
+            return int(v), name
+    host = socket.gethostname()
+    m = re.search(r"-decode-(\d+)-\d+(?:-[a-z0-9]+)?$", host)
+    if m:
+        return int(m.group(1)), f"hostname {host}"
+    return None, f"none of {', '.join(INDEX_SOURCES)} set and hostname {host!r} names no decode index"
+
+
+def resolve_nodes(env):
+    """The environment with ``Q38X2_NODES_BY_DECODE`` resolved to this pod's ``Q38X2_NODES`` (none if the pod has no
+    row); the same object, unchanged, if unset. Refuses both set, a bad spec, or an unknown decode index."""
+    if not env.get(NODES_BY_DECODE):
+        return env
+    if env.get(NODES):
+        raise ValueError(f"set {NODES} or {NODES_BY_DECODE}, not both")
+    rows = parse_nodes_by_decode(env[NODES_BY_DECODE])
+    i, source = decode_index(env)
+    if i is None:
+        raise ValueError(f"{NODES_BY_DECODE} is set but this pod's decode index is unknown ({source})")
+    out = dict(env)
+    del out[NODES_BY_DECODE]
+    if i in rows:
+        out[NODES] = rows[i]
     return out
 
 
@@ -179,9 +246,17 @@ def _tpu_sync_version() -> str | None:
 def maybe_start(env=None) -> bool:
     """Starts the pod's sidecar watcher if the environment asks for one and none has started; never raises."""
     env = os.environ if env is None else env
-    if not (env.get(REGISTRY_PORT) or env.get(NODES)):
+    if not (env.get(REGISTRY_PORT) or env.get(NODES) or env.get(NODES_BY_DECODE)):
         return False
     try:
+        if env.get(NODES_BY_DECODE):
+            resolved = resolve_nodes(env)
+            i, source = decode_index(env)
+            _say(f"Q38X2_SIDECAR decode index {i} from {source}: shards {resolved.get(NODES) or 'none'}", resolved)
+            env = resolved
+            if not (env.get(REGISTRY_PORT) or env.get(NODES)):
+                _say("Q38X2_SIDECAR no shards for this decode pod (Q38X2_NODES_BY_DECODE)", env)
+                return False
         return _start(env)
     except Exception as e:  # an import hook must never take the importing process down
         _say(f"Q38X2_SIDECAR not started: {type(e).__name__}: {e}", env)

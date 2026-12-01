@@ -121,6 +121,24 @@ SERVED_CLASSES_DRAFT_CACHE = {
 }
 
 
+# CACHEHIT-CLIMB (12-01): TIER-X2 under DKV-E stage 2. shard_plan on SERVED_CLASSES_DRAFT_CACHE: the target
+# classes split by per-worker region count as in SERVED_SHARDS; the draft classes (one region on one worker)
+# stay whole under their own names.
+SERVED_SHARDS_DRAFT_CACHE = {
+    "main-a.r1": (4, 4),
+    "main-a.r2": (8, 4),
+    "main-b": (1, 1),
+    "keys-a.r1": (4, 4),
+    "keys-a.r2": (8, 4),
+    "keys-b": (1, 1),
+    "gdn-ab.r1": (4, 4),
+    "gdn-ab.r2": (8, 4),
+    "gdn-c.r1": (4, 4),
+    "gdn-c.r2": (8, 4),
+    "ple": (1, 1),
+}
+
+
 def _draft_cache_on() -> bool:
     from vllm_torchtpu.models.vllm.qwen4_exp.pd_staging import draft_cache_enabled
 
@@ -383,17 +401,13 @@ def shard_plan(plan: TierPlan) -> TierPlan:
 
 
 def check_served_shards(plan: TierPlan) -> None:
-    """Holds a sharded plan to the reviewed served table."""
-    if _draft_cache_on():
-        raise ValueError(
-            "VLLM_TPU_OFFLOAD_TIER_X2 is not built for QWEN4_EXP_PD_DRAFT_CACHE=1 "
-            "(no reviewed shard table with the draft classes)"
-        )
+    """Holds a sharded plan to the reviewed served table (the draft-cache table under DKV-E)."""
+    want = SERVED_SHARDS_DRAFT_CACHE if _draft_cache_on() else SERVED_SHARDS
     got = {c.name: (c.num_regions, c.num_workers) for c in plan.classes}
-    if got != SERVED_SHARDS:
+    if got != want:
         raise ValueError(
             "VLLM_TPU_OFFLOAD_TIER_X2: the model's plan gives shards (regions, "
-            f"workers) {got}, not the served prefill's {SERVED_SHARDS}. The shards are "
+            f"workers) {got}, not the served prefill's {want}. The shards are "
             "sized and validated for that geometry only."
         )
 
