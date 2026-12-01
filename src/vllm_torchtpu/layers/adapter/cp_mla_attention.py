@@ -1437,10 +1437,12 @@ _SEND_SMALL_OPS: dict = {}
 _SEND_SMALL_MERGE_OPS: dict = {}
 _LSE_SMALL_AG_OPS: dict = {}
 # Largest step whose reduce-scatter merge gathers the lse with the Pallas small
-# all-gather (TPU_DCP_LSE_SMALL_AG). The steps that reach the reduce-scatter
-# below it are the 48 / 64-token decode buckets (32 when the all-to-all cap is
-# lowered), the ones measured. A bound, not a list: the forward traces with
-# the token dim symbolic, and an equality test would specialize it.
+# all-gather (TPU_DCP_LSE_SMALL_AG). Measured only at the 48 / 64-token decode
+# buckets, the steps that reach the reduce-scatter below it with the default
+# all-to-all cap (32 tokens). The bound also admits smaller steps that reach the
+# reduce-scatter when that cap is lowered or the all-to-all is off; those were
+# not measured. A bound, not a list: the forward traces with the token dim
+# symbolic, and an equality test would specialize it.
 LSE_SMALL_AG_MAX_TOKENS = 64
 
 
