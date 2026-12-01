@@ -605,6 +605,8 @@ class Qwen38Runner(TPUModelRunner):
         self._verify_seed_chunk = None
         # VLLM_TPU_MEGAKERNEL: the Qwen3.8 megakernel driver (load_model).
         self._megakernel: Any = None
+        # Set once capture_model has warmed every program (see there).
+        self.warmup_done = False
 
     def _on_dynamo_reset(self) -> None:
         # VLLM_TPU_DIRECT_DISPATCH: the direct calls call graphs the reset
@@ -653,6 +655,11 @@ class Qwen38Runner(TPUModelRunner):
         if megakernel is not None:
             megakernel.bind_and_warmup(self)
         super().capture_model()
+        # Warmup (dummy runs, spec-decode warmup requests) is over: steps from
+        # here on serve real requests (read by the megakernel's check modes
+        # and self-checks; the served reference's worker set it right after
+        # capture_model).
+        self.warmup_done = True
 
     def forward_model(
         self,
