@@ -102,7 +102,7 @@ def _ends(ranges):
 def test_step0_program_compiles_only_kernel_rows(cfg, ranges_seen):
     from vllm.config import set_current_vllm_config
 
-    from vllm_torchtpu.spec_decode.mtp_fused_loop import (
+    from vllm_torchtpu.models.qwen4_exp.experimental.spec_decode.mtp_fused_loop import (
         build_mk_draft_step0,
         mk_draft_compile_config,
     )
@@ -131,7 +131,7 @@ def test_step0_program_compiles_only_kernel_rows(cfg, ranges_seen):
 def test_fused_loop_program_compiles_only_kernel_rows(cfg, ranges_seen):
     from vllm.config import set_current_vllm_config
 
-    from vllm_torchtpu.spec_decode.mtp_fused_loop import (
+    from vllm_torchtpu.models.qwen4_exp.experimental.spec_decode.mtp_fused_loop import (
         build_mtp_fused_loop,
         mk_draft_compile_config,
     )

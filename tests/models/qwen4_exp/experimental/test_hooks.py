@@ -37,7 +37,8 @@ def test_register_runtime_registers_runner_extensions():
         ) as block_table_version,
     ):
         hooks.register_runtime()
-    assert cache_key.call_args.args == ("qwen4_exp",)
+    owners = {c.args[0]: c.kwargs for c in cache_key.call_args_list}
+    assert set(owners) == {"qwen4_exp", "qwen4_exp_megakernel"}
     adapter_archs, make_adapter = model_adapter.call_args.args
     assert set(adapter_archs) == set(hooks.QWEN4_EXP_ARCHITECTURES)
     assert make_adapter is hooks._make_adapter
@@ -45,8 +46,14 @@ def test_register_runtime_registers_runner_extensions():
     assert tuple(draft_archs) == ("Qwen4ExpMTP",)
     assert make_draft is hooks._make_draft_proposer
     block_table_version.assert_called_once_with()
-    factors = cache_key.call_args.kwargs["env_factors"]()
+    # The registry calls env_factors(vllm_config).
+    factors = owners["qwen4_exp"]["env_factors"](None)
     assert {"model_plan", "model_plan_features"} <= set(factors)
+    mk_factors = owners["qwen4_exp_megakernel"]["env_factors"](None)
+    assert "VLLM_TPU_MK_DRAFT" in mk_factors["mk_env"]
+    from vllm_torchtpu import envs as shared_envs
+
+    assert hooks._freeze_mk_envs in shared_envs._freeze_hooks
 
 
 def test_runner_registers_runtime_before_the_shared_init():

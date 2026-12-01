@@ -73,7 +73,7 @@ def test_stock_and_mk_draft_configs_compile_two_modules(monkeypatch):
     )
     from vllm.config.compilation import CompilationMode
 
-    from vllm_torchtpu.spec_decode.mtp_fused_loop import mk_draft_compile_config
+    from vllm_torchtpu.models.qwen4_exp.experimental.spec_decode.mtp_fused_loop import mk_draft_compile_config
 
     monkeypatch.setattr(vllm.envs, "VLLM_USE_AOT_COMPILE", False, raising=False)
 

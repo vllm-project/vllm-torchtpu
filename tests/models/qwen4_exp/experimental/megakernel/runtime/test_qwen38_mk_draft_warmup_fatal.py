@@ -27,8 +27,8 @@ import pytest
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import envs
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.errors import MegakernelConfigError, MegakernelSetupError
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime import qwen38_driver as drv
-from vllm_torchtpu.runner import tpu_runner as tr
-from vllm_torchtpu.spec_decode import eagle3
+from vllm_torchtpu.models.qwen4_exp.experimental.runner.runner import Qwen38Runner
+from vllm_torchtpu.models.qwen4_exp.experimental.spec_decode import eagle3
 
 
 @pytest.fixture
@@ -70,7 +70,7 @@ def test_mk_program_fallback_keeps_original(fallback):
 
 
 def _runner(exc):
-    r = tr.TPUModelRunner.__new__(tr.TPUModelRunner)
+    r = Qwen38Runner.__new__(Qwen38Runner)
     group = SimpleNamespace(
         kv_cache_spec=SimpleNamespace(max_num_blocks_per_req=lambda cfg, pos: 2)
     )

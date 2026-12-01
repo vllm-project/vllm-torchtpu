@@ -28,7 +28,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from vllm_torchtpu.spec_decode import mtp_fused_loop as fl
+from vllm_torchtpu.models.qwen4_exp.experimental.spec_decode import mtp_fused_loop as fl
 
 
 def _inner(max_rows):
