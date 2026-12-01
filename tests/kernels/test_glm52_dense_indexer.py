@@ -106,6 +106,10 @@ def test_resolve_chunk_rows_glm52_buckets():
     assert glm52_dense._resolve_chunk_rows(256, 1048576, None) == 256
     assert glm52_dense._resolve_chunk_rows(512, 1048576, None) == 256
     assert glm52_dense._resolve_chunk_rows(1024, 1048576, None) == 256
+    # DCP1 short prefill window (64K width): fits <= 256 MiB unchunked.
+    assert glm52_dense._resolve_chunk_rows(256, 65536, None) == 256
+    assert glm52_dense._resolve_chunk_rows(512, 65536, None) == 512
+    assert glm52_dense._resolve_chunk_rows(1024, 65536, None) == 1024
 
     # Explicit chunk_rows is respected when it divides tokens.
     assert glm52_dense._resolve_chunk_rows(1024, 1048576, 128) == 128

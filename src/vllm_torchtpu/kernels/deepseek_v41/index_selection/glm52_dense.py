@@ -74,6 +74,10 @@ def _resolve_chunk_rows(
     """Choose a query chunk size dividing `tokens` that bounds live score HBM."""
     if chunk_rows is not None and 0 < chunk_rows <= tokens and tokens % chunk_rows == 0:
         return chunk_rows
+    # Small score buffers (<= 256 MiB, e.g. T=1024 at 64K prefill window) run
+    # unchunked in a single TC+SC launch without chunk pipelining overhead.
+    if tokens * score_width <= _MAX_SCORE_BUFFER_ELEMENTS // 4:
+        return tokens
     if tokens <= 128 and tokens * score_width <= _MAX_SCORE_BUFFER_ELEMENTS:
         return tokens
     cap = max(1, min(256, _MAX_SCORE_BUFFER_ELEMENTS // max(score_width, 1)))

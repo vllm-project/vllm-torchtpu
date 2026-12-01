@@ -553,18 +553,33 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 dcp_size=1,
                 chunk_rows=chunk_tokens,
             ):
-                topk_indices = glm52_dense_indexer(
+                select_dense = partial(
+                    glm52_dense_indexer,
                     q,
                     weights,
                     cache_kv,
                     seq_lens,
-                    page_indices,
-                    cu_q_lens,
-                    distribution,
+                    cu_q_lens=cu_q_lens,
+                    distribution=distribution,
                     k=topk,
                     chunk_rows=chunk_tokens,
                     scheduling_group_slot=scheduling_group_slot,
                 )
+                if (
+                    glm52_prefill
+                    and topk == 2048
+                    and q.shape[0] in (256, 512, 1024)
+                    and kv_layout == KVLayout.SEQ_ALONG_LANE
+                    and cache_kv.shape[-1] == 1024
+                ):
+                    topk_indices = select_with_glm52_prefill_window(
+                        select_dense,
+                        page_indices,
+                        seq_lens,
+                        distribution,
+                    )
+                else:
+                    topk_indices = select_dense(page_indices)
                 return cache_kv, topk_indices
 
             kv_pages_per_block, queries_per_block = _streamidx_block_sizes(
