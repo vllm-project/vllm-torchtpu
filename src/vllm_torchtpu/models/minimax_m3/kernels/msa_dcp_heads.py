@@ -561,27 +561,26 @@ _k22_logged = False
 
 
 def exchange_k22_opts() -> dict:
-    """TPU_MINIMAX_M3_DCP_EXCHANGE_K22 ("+"-joined, read at trace time via
-    `envs`; empty = off, `exchange_head_pages` unchanged): the synchronous
-    page exchange with scales (TPU_MINIMAX_M3_DCP_EXCHANGE_SCALES=1) by
-    `exchange_head_pages_k22`. Items: ``v<K>`` stage each own page whole
-    (both heads, one contiguous copy) in a ring of K VMEM slots and send
-    the heads' columns from there; ``a<A>`` loads ahead (default 2);
-    ``c<N>`` forward N received slots per copy; ``i<N>`` pages in flight.
-    Probes (wrong pages, timing only): ``pc`` contiguous source pages,
-    ``pv`` send from VMEM without loading, ``nf`` no forwarding stage."""
+    """TPU_MINIMAX_M3_DCP_EXCHANGE_K22, read at trace time via `envs`; empty =
+    off (`exchange_head_pages` unchanged). See `parse_k22`."""
     from vllm_torchtpu import envs
 
     return parse_k22(envs.TPU_MINIMAX_M3_DCP_EXCHANGE_K22)
 
 
 def parse_k22(spec: str) -> dict:
+    """"+"-joined items of the synchronous page exchange with scales by
+    `exchange_head_pages_k22`: ``f<N>`` forward each source's received
+    slots in chunks of N as soon as the chunk has landed (per-chunk receive
+    semaphores; the forwarding overlaps the first stage); ``c<N>`` forward
+    N slots per copy (without ``f``); ``i<N>`` pages in flight. Probe
+    ``nf`` (timing only, wrong output): no forwarding stage."""
     global _k22_logged
     opts = {}
     for item in filter(None, (spec or "").replace(",", "+").split("+")):
-        if item in ("pc", "pv", "nf"):
+        if item == "nf":
             opts[item] = True
-        elif item[0] in "vaci" and item[1:].isdigit():
+        elif item[0] in "fci" and item[1:].isdigit() and int(item[1:]) > 0:
             opts[item[0]] = int(item[1:])
         else:
             raise ValueError(f"{EXCHANGE_K22_ENV}: unknown item {item!r}")
@@ -611,38 +610,29 @@ def exchange_head_pages_k22(
     opts: dict,
     interpret: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
-    """`exchange_head_pages` with scales (same outputs, bit for bit, on the
-    live slots), forwarding variant only (no `direct`).
+    """`exchange_head_pages` with scales, forwarding variant (no `direct`):
+    the same two outputs, bit for bit, on the live slots.
 
-    ``v<K>``: rank ``src`` loads each live own page whole (all heads, one
-    contiguous HBM read) into a ring of K VMEM slots, ``a`` pages ahead,
-    and sends each head's columns from the slot, instead of one strided
-    HBM read per head. ``c<N>``: the forwarding stage copies N consecutive
-    received slots of a source per DMA (they are contiguous in the output).
-    Probes ``pc`` / ``pv`` / ``nf`` time contiguous sources, VMEM sources
-    without loads and no forwarding (wrong pages)."""
-    num_slots_pool, rows, packing, width = kv_cache.shape
+    ``f<N>``: a source's copies of slot ``i`` signal receive semaphore
+    ``[source, i // N]`` of the destination, so a destination knows when
+    each chunk of N slots of a source has landed and forwards it to the
+    head's other replicas right away (one copy per chunk, plus per-slot
+    copies for a partial last chunk) while the other chunks still arrive,
+    instead of after its whole first stage. ``c<N>``: the serial
+    forwarding stage copies N slots per DMA."""
+    _, rows, packing, _ = kv_cache.shape
     heads = dcp // replicas
     num_pages = pages.shape[0]
     part = num_pages // replicas
-    stage = int(opts.get("v", 0))
-    ahead = max(1, int(opts.get("a", 2)))
-    chunk = max(1, int(opts.get("c", 1)))
-    in_flight = max(1, int(opts.get("i", _EXCHANGE_PAGES_IN_FLIGHT)))
-    probe_contig = bool(opts.get("pc"))
-    probe_vmem = bool(opts.get("pv"))
+    pipe = int(opts.get("f", 0))
+    chunk = int(opts.get("c", 1))
+    in_flight = int(opts.get("i", _EXCHANGE_PAGES_IN_FLIGHT))
     no_fwd = bool(opts.get("nf"))
-    if stage:
-        ahead = min(ahead, stage - 1)
-        if ahead < 1:
-            raise ValueError("v<K>: K >= 2")
-    if probe_contig:
-        # [pool, rows, packing, heads * hw] viewed as [pool * heads, rows / heads ... ]:
-        # a contiguous run of one head's page size per (page, head).
-        kv_src = kv_cache.reshape(num_slots_pool * heads, rows, packing, head_width)
-    else:
-        kv_src = kv_cache
-    sc_rows = scale_cache.shape[1:]
+    if kv_cache.dtype != jnp.uint8:
+        raise ValueError(f"4-bit (uint8) caches only, got {kv_cache.dtype}")
+    if scale_cache.dtype != jnp.float32 or scale_cache.shape[1] < scale_row0 + 2 * heads:
+        raise ValueError(f"scale pages {scale_cache.shape} miss K/V rows")
+    n_chunks = pl.cdiv(part, pipe) if pipe else 1
 
     def remote(src, dst, send_sem, recv_sem, device):
         return pltpu.make_async_remote_copy(
@@ -654,10 +644,8 @@ def exchange_head_pages_k22(
             device_id_type=pl.DeviceIdType.MESH,
         )
 
-    def kernel(pages_ref, live_ref, rank_ref, kv_ref, sc_ref, out_ref, sc_out_ref, *scratch):
-        send_sem, recv_sem, fwd_sem, sc_send_sem, sc_recv_sem, sc_fwd_sem = scratch[:6]
-        if stage or probe_vmem:
-            buf, load_sem = scratch[6:8]
+    def kernel(pages_ref, live_ref, rank_ref, kv_ref, sc_ref, out_ref, sc_out_ref, *sems):
+        send_sem, fwd_sem, sc_send_sem, sc_fwd_sem, fsend_sem, sc_fsend_sem, recv_sems, sc_recv_sems = sems
         me = rank_ref[0]
         replica = me % replicas
         counts = [live_part(live_ref[0], j, replicas, part) for j in range(replicas)]
@@ -669,124 +657,47 @@ def exchange_head_pages_k22(
                 device_id={axis: jnp.int32(d)},
                 device_id_type=pl.DeviceIdType.MESH,
             )
+        # Every rank has entered the call: its output buffer is live.
         pl.semaphore_wait(barrier, dcp)
 
-        def page_src(j, i, head, slot=None):
-            if slot is not None:
-                return buf.at[slot, :, :, pl.ds(head * head_width, head_width)]
-            page = pages_ref[j * part + i]
-            if probe_contig:
-                return kv_ref.at[page * heads + head]
-            return kv_ref.at[page, :, :, pl.ds(head * head_width, head_width)]
+        def recv_at(i):
+            # f<N>: the destination's [source, chunk] semaphores; else one.
+            if pipe:
+                return recv_sems.at[me, i // pipe], sc_recv_sems.at[me, i // pipe]
+            return recv_sems.at[0, 0], sc_recv_sems.at[0, 0]
 
-        def sends(j, i, op, slot=None):
-            """Own page (part j, index i) to rank h * replicas + j, every head."""
-            page = pages_ref[j * part + i]
-            for head in range(heads):
-                d = head * replicas + j
-                op(remote(page_src(j, i, head, slot), out_ref.at[j, me, i], send_sem, recv_sem, d))
-                op(
-                    remote(
-                        sc_ref.at[page, pl.ds(scale_row0 + 2 * head, 2)],
-                        sc_out_ref.at[j, me, i, pl.ds(0, 2)],
-                        sc_send_sem,
-                        sc_recv_sem,
-                        d,
+        def sends(i, op):
+            for d in range(dcp):
+                head, jd = divmod(d, replicas)
+
+                def send(d=d, head=head, jd=jd):
+                    page = pages_ref[jd * part + i]
+                    rsem, rsc = recv_at(i)
+                    op(
+                        remote(
+                            kv_ref.at[page, :, :, pl.ds(head * head_width, head_width)],
+                            out_ref.at[jd, me, i],
+                            send_sem,
+                            rsem,
+                            d,
+                        )
                     )
-                )
+                    op(
+                        remote(
+                            sc_ref.at[page, pl.ds(scale_row0 + 2 * head, 2)],
+                            sc_out_ref.at[jd, me, i, pl.ds(0, 2)],
+                            sc_send_sem,
+                            rsc,
+                            d,
+                        )
+                    )
 
-        # Stage 1: every own live page of part j to replica j of each head.
-        total = sum(counts)
+                pl.when(i < counts[jd])(send)
 
-        def ji(t):
-            j = jnp.int32(0)
-            base = jnp.int32(0)
-            for k in range(1, replicas):
-                past = t >= base + counts[k - 1]
-                base = jnp.where(past, base + counts[k - 1], base)
-                j = jnp.where(past, k, j)
-            return j, t - base
+        def pipelined(n, copies):
+            """Start ``copies(i, op)`` for ``i < n``, `in_flight` in flight
+            (equal-sized copies per semaphore: any wait retires one)."""
 
-        if stage:
-            def load(t):
-                j, i = ji(t)
-                return pltpu.make_async_copy(
-                    kv_ref.at[pages_ref[j * part + i]], buf.at[t % stage], load_sem
-                )
-
-            def send_t(t, op):
-                j, i = ji(t)
-                sends(j, i, op, slot=t % stage)
-
-            for t0 in range(ahead):
-                pl.when(t0 < total)(lambda t0=t0: load(jnp.int32(t0)).start())
-
-            def step(t, carry):
-                # Slot of page t + ahead was last used by page t + ahead - stage.
-                nxt = t + ahead
-                prev = nxt - stage
-                pl.when((prev >= 0) & (nxt < total))(
-                    lambda: send_t(prev, lambda c: c.wait_send())
-                )
-                pl.when(nxt < total)(lambda: load(nxt).start())
-                load(t).wait()
-                send_t(t, lambda c: c.start())
-                return carry
-
-            jax.lax.fori_loop(0, total, step, 0)
-
-            def drain(t, carry):
-                send_t(t, lambda c: c.wait_send())
-                return carry
-
-            # Pages [0, total - stage) were retired before their slot's reuse.
-            jax.lax.fori_loop(jnp.maximum(total - stage, 0), total, drain, 0)
-        else:
-            def send_t(t, op):
-                j, i = ji(t)
-                sends(j, i, op, slot=0 if probe_vmem else None)
-
-            def step(t, carry):
-                send_t(t, lambda c: c.start())
-                pl.when(t >= in_flight)(lambda: send_t(t - in_flight, lambda c: c.wait_send()))
-                return carry
-
-            def drain(t, carry):
-                send_t(t, lambda c: c.wait_send())
-                return carry
-
-            jax.lax.fori_loop(0, total, step, 0)
-            jax.lax.fori_loop(jnp.maximum(total - in_flight, 0), total, drain, 0)
-
-        def page_wait(sem, sc_sem):
-            def wait(i, carry):
-                page = out_ref.at[0, 0, 0]
-                pltpu.make_async_copy(page, page, sem).wait()
-                rows_ = sc_out_ref.at[0, 0, 0, pl.ds(0, 2)]
-                pltpu.make_async_copy(rows_, rows_, sc_sem).wait()
-                return carry
-
-            return wait
-
-        mine = jnp.where(replica == 0, counts[0], counts[-1])
-        for j in range(1, replicas - 1):
-            mine = jnp.where(replica == j, counts[j], mine)
-        jax.lax.fori_loop(0, mine * dcp, page_wait(recv_sem, sc_recv_sem), 0)
-        if no_fwd or replicas == 1:
-            return
-
-        # Stage 2: forward the received part to the head's other replicas,
-        # `chunk` consecutive slots of a source per copy.
-        def forwards(i0, n, op):
-            for k in range(1, replicas):
-                peer = me - replica + (replica + k) % replicas
-                for src in range(dcp):
-                    pg = out_ref.at[replica, src, pl.ds(i0, n)]
-                    op(remote(pg, pg, send_sem, fwd_sem, peer))
-                    rw = sc_out_ref.at[replica, src, pl.ds(i0, n), pl.ds(0, 2)]
-                    op(remote(rw, rw, sc_send_sem, sc_fwd_sem, peer))
-
-        def pipelined(n_items, copies):
             def step(i, carry):
                 copies(i, lambda c: c.start())
                 pl.when(i >= in_flight)(lambda: copies(i - in_flight, lambda c: c.wait_send()))
@@ -796,27 +707,130 @@ def exchange_head_pages_k22(
                 copies(i, lambda c: c.wait_send())
                 return carry
 
-            jax.lax.fori_loop(0, n_items, step, 0)
-            jax.lax.fori_loop(jnp.maximum(n_items - in_flight, 0), n_items, drain, 0)
+            jax.lax.fori_loop(0, n, step, 0)
+            jax.lax.fori_loop(jnp.maximum(n - in_flight, 0), n, drain, 0)
 
-        full = mine // chunk
-        if chunk > 1:
-            pipelined(full, lambda c, op: forwards(c * chunk, chunk, op))
-        pipelined(mine - full * chunk, lambda i, op: forwards(full * chunk + i, 1, op))
-        theirs = total - mine
-        jax.lax.fori_loop(0, theirs * dcp, page_wait(fwd_sem, sc_fwd_sem), 0)
+        def wait_pages(n, sem, sc_sem):
+            def wait(i, carry):
+                page = out_ref.at[0, 0, 0]
+                pltpu.make_async_copy(page, page, sem).wait()
+                rw = sc_out_ref.at[0, 0, 0, pl.ds(0, 2)]
+                pltpu.make_async_copy(rw, rw, sc_sem).wait()
+                return carry
+
+            jax.lax.fori_loop(0, n, wait, 0)
+
+        def forward(src, i0, n, op):
+            for k in range(1, replicas):
+                peer = me - replica + (replica + k) % replicas
+                pg = out_ref.at[replica, src, pl.ds(i0, n)]
+                op(remote(pg, pg, fsend_sem, fwd_sem, peer))
+                rw = sc_out_ref.at[replica, src, pl.ds(i0, n), pl.ds(0, 2)]
+                op(remote(rw, rw, sc_fsend_sem, sc_fwd_sem, peer))
+
+        mine = jnp.where(replica == 0, counts[0], counts[-1])
+        for j in range(1, replicas - 1):
+            mine = jnp.where(replica == j, counts[j], mine)
+        theirs = sum(counts) - mine
+
+        if not pipe:
+            pipelined(counts[0], sends)
+            wait_pages(mine * dcp, recv_sems.at[0, 0], sc_recv_sems.at[0, 0])
+            if no_fwd or replicas == 1:
+                return
+
+            def chunks(c, op):
+                for src in range(dcp):
+                    forward(src, c * chunk, chunk, op)
+
+            def singles(i, op):
+                for src in range(dcp):
+                    forward(src, full * chunk + i, 1, op)
+
+            full = mine // chunk
+            if chunk > 1:
+                pipelined(full, chunks)
+            pipelined(mine - full * chunk, singles)
+            wait_pages(theirs * dcp, fwd_sem, sc_fwd_sem)
+            return
+
+        # f<N>: chunk c of our sends is issued, then chunk c - 1 of every
+        # source (which has had a chunk's time to land) is waited for and
+        # forwarded; sends and forwards retire two chunks behind.
+        nc0 = pl.cdiv(counts[0], pipe)
+
+        def issue(c, op):
+            def body(i, carry):
+                sends(i, op)
+                return carry
+
+            jax.lax.fori_loop(c * pipe, jnp.minimum((c + 1) * pipe, counts[0]), body, 0)
+
+        def chunk_fwd(c, src, op):
+            n = jnp.clip(mine - c * pipe, 0, pipe)
+            pl.when(n == pipe)(lambda: forward(src, c * pipe, pipe, op))
+
+            def one(i, carry):
+                forward(src, c * pipe + i, 1, op)
+                return carry
+
+            @pl.when(n < pipe)
+            def _():
+                jax.lax.fori_loop(0, n, one, 0)
+
+        def land_fwd(c):
+            n = jnp.clip(mine - c * pipe, 0, pipe)
+            for src in range(dcp):
+                def wait(i, carry, src=src):
+                    page = out_ref.at[0, 0, 0]
+                    pltpu.make_async_copy(page, page, recv_sems.at[src, c]).wait()
+                    rw = sc_out_ref.at[0, 0, 0, pl.ds(0, 2)]
+                    pltpu.make_async_copy(rw, rw, sc_recv_sems.at[src, c]).wait()
+                    return carry
+
+                jax.lax.fori_loop(0, n, wait, 0)
+                if fwd_on:
+                    chunk_fwd(c, src, lambda cp: cp.start())
+
+        def retire_fwd(c):
+            for src in range(dcp):
+                chunk_fwd(c, src, lambda cp: cp.wait_send())
+
+        fwd_on = replicas > 1 and not no_fwd
+
+        def step(c, carry):
+            pl.when(c < nc0)(lambda: issue(c, lambda cp: cp.start()))
+            pl.when((c >= 2) & (c - 2 < nc0))(lambda: issue(c - 2, lambda cp: cp.wait_send()))
+            pl.when(c >= 1)(lambda: land_fwd(c - 1))
+            if fwd_on:
+                pl.when(c >= 3)(lambda: retire_fwd(c - 3))
+            return carry
+
+        # Chunks of the received part never outnumber our send chunks
+        # (mine <= counts[0]); c - 1 runs over all of them.
+        jax.lax.fori_loop(0, nc0 + 1, step, 0)
+
+        def tail_sends(c, carry):
+            issue(c, lambda cp: cp.wait_send())
+            return carry
+
+        jax.lax.fori_loop(jnp.maximum(nc0 - 1, 0), nc0, tail_sends, 0)
+        if fwd_on:
+            def tail_fwd(c, carry):
+                retire_fwd(c)
+                return carry
+
+            jax.lax.fori_loop(jnp.maximum(nc0 - 2, 0), nc0, tail_fwd, 0)
+            wait_pages(theirs * dcp, fwd_sem, sc_fwd_sem)
 
     out_shape = jax.ShapeDtypeStruct(
         (replicas, dcp, part, rows, packing, head_width), kv_cache.dtype
     )
-    sc_shape = jax.ShapeDtypeStruct((replicas, dcp, part, *sc_rows), jnp.float32)
+    sc_shape = jax.ShapeDtypeStruct(
+        (replicas, dcp, part, *scale_cache.shape[1:]), jnp.float32
+    )
     any_spec = pl.BlockSpec(memory_space=pl.ANY)
-    scratch = [pltpu.SemaphoreType.DMA(())] * 6
-    if stage or probe_vmem:
-        scratch += [
-            pltpu.VMEM((max(stage, 1), rows, packing, width), kv_cache.dtype),
-            pltpu.SemaphoreType.DMA(()),
-        ]
+    dma = pltpu.SemaphoreType.DMA
     return pl.pallas_call(
         kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
@@ -824,13 +838,13 @@ def exchange_head_pages_k22(
             grid=(1,),
             in_specs=[any_spec, any_spec],
             out_specs=(any_spec, any_spec),
-            scratch_shapes=scratch,
+            scratch_shapes=[dma(())] * 6 + [dma((dcp, n_chunks))] * 2,
         ),
         out_shape=(out_shape, sc_shape),
         compiler_params=pltpu.CompilerParams(collective_id=_EXCHANGE_COLLECTIVE_ID),
         interpret=pltpu.InterpretParams() if interpret else False,
         name="minimax_m3_msa_dcp_exchange_head_pages_scales_k22",
-    )(pages, live, rank, kv_src, scale_cache)
+    )(pages, live, rank, kv_cache, scale_cache)
 
 
 EXCHANGE_ASYNC_ENV = "TPU_MINIMAX_M3_DCP_EXCHANGE_ASYNC"

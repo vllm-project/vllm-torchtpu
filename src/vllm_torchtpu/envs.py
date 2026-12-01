@@ -2534,9 +2534,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "TPU_MINIMAX_M3_DCP_EXCHANGE_SCALES", default=False
     ),
     # K22 (with SCALES=1, sync, not DIRECT): the page exchange by
-    # `msa_dcp_heads.exchange_head_pages_k22` ("+"-joined items: v<K> stage
-    # whole own pages in K VMEM slots, a<A> loads ahead, c<N> forward N slots
-    # per copy, i<N> in flight; pc/pv/nf timing probes). Same outputs.
+    # `msa_dcp_heads.exchange_head_pages_k22` ("+"-joined items: f<N> forward
+    # each landed chunk of N slots while the first stage runs, c<N> forward N
+    # slots per copy, i<N> pages in flight; nf timing probe). Same outputs.
     "TPU_MINIMAX_M3_DCP_EXCHANGE_K22": lambda: os.getenv(
         "TPU_MINIMAX_M3_DCP_EXCHANGE_K22", ""
     ),
