@@ -207,6 +207,61 @@ def test_served_page_groups_match_reference_tpu(cache_kind, q_lens, ctx_lens):
     )
 
 
+@pytest.mark.parametrize("cache_kind", [jnp.float8_e4m3fn, "fp4"])
+def test_transposed_partial_chunks_match_reference(cache_kind, monkeypatch):
+    """Transposed decode tiles stop after one chunk or at a partial last
+    chunk (`_TAIL_PAGES`), shrunk here to 16-page chunks in 32-page groups:
+    last groups of 20 (a 12-page tail), 31 (whole group) and 7 live pages,
+    one request over three groups."""
+    monkeypatch.setattr(msa_indexer, "_PAGES_PER_CHUNK", 16)
+    monkeypatch.setattr(msa_indexer, "_TAIL_PAGES", (12,))
+    q_lens, ctx_lens = [8, 8, 8], [52 * PAGE - 8, 31 * PAGE - 8, 70 * PAGE]
+    index_q, cache, keys, seq_lens, tables, cu_q, num_seqs = _served_case(
+        q_lens, ctx_lens, cache_kind, 7
+    )
+    scores = block_scores.__wrapped__(
+        index_q,
+        cache,
+        jnp.asarray(seq_lens),
+        jnp.asarray(tables.reshape(-1)),
+        jnp.asarray(cu_q),
+        jnp.int32(num_seqs),
+        block_q=msa_indexer._SMALL_TILE_Q_FOLDED,
+        small_pages_per_step=32,
+        interpret=True,
+    )
+    _assert_served_matches(
+        index_q, scores, keys, seq_lens, tables, cu_q, num_seqs, cache_kind
+    )
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("cache_kind", [jnp.float8_e4m3fn, "fp4"])
+def test_transposed_partial_chunks_match_reference_tpu(cache_kind):
+    """Real TPU v7x execution of 256-page decode groups hitting 80-page (200),
+    96-page (220), and full-group + 44-page (300) tails."""
+    _require_tpu_v7()
+    q_lens = [8, 8, 8]
+    ctx_lens = [p * PAGE - 8 for p in (200, 220, 300)]
+    index_q, cache, keys, seq_lens, tables, cu_q, num_seqs = _served_case(
+        q_lens, ctx_lens, cache_kind, 13
+    )
+    scores = block_scores(
+        index_q,
+        cache,
+        jnp.asarray(seq_lens),
+        jnp.asarray(tables.reshape(-1)),
+        jnp.asarray(cu_q),
+        jnp.int32(num_seqs),
+        folded_tile_q=8,
+        small_pages_per_step=256,
+        interpret=False,
+    )
+    _assert_served_matches(
+        index_q, scores, keys, seq_lens, tables, cu_q, num_seqs, cache_kind
+    )
+
+
 @pytest.mark.parametrize("kernel", ["v1", "v2", "v3"])
 @pytest.mark.parametrize("dtype", CACHE_DTYPES)
 def test_lowers_for_tpu(dtype, kernel):
