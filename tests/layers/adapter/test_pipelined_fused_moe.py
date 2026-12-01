@@ -1407,3 +1407,16 @@ def test_sequence_parallel_fixed_chunks_never_split_a_shard_into_single_rows(
     with pfm.fixed_moe_collection_chunks([16, 32, 64, 512, 4096]):
         assert pfm.collection_chunks(1024, 8, is_sequence_parallel=True) == (2, 512)
         assert pfm.collection_chunks(4, 8, is_sequence_parallel=True) == (2, 2)
+
+
+def test_fixed_chunk_count_row_floor_uses_the_smallest_bucket():
+    """The smallest bucket bounds the count, not the buckets' common divisor."""
+    from vllm_torchtpu.layers.adapter import pipelined_fused_moe as pfm
+
+    # gcd(16, 24) = 8 < 16. Eight chunks are needed (24 * 8 / 24) and leave
+    # 2 and 3 rows, so the floor of 2 allows them.
+    assert pfm.fixed_chunk_count([16, 24], 8, 24, min_chunk_rows=2) == 8
+    # A floor of 3 rules 8 out (16 / 8 = 2 rows) and 4 is the next divisor.
+    assert pfm.fixed_chunk_count([16, 24], 8, 24, min_chunk_rows=3) == 4
+    # A floor above the smallest bucket leaves nothing to split.
+    assert pfm.fixed_chunk_count([16, 24], 8, 24, min_chunk_rows=17) == 1

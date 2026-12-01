@@ -80,7 +80,10 @@ def fixed_chunk_count(
         return 1
     needed = -(-max(buckets) * parallel_size // chunk_size)
     common = math.gcd(*buckets)
-    counts = [c for c in range(1, common // min_chunk_rows + 1) if common % c == 0]
+    # The smallest bucket sets the row floor, not the common divisor: buckets
+    # [16, 24] share only 8, yet 8 chunks still leave 2 and 3 rows.
+    most = min(common, min(buckets) // min_chunk_rows)
+    counts = [c for c in range(1, most + 1) if common % c == 0]
     if not counts:
         return 1
     return next((c for c in counts if c >= needed), counts[-1])
