@@ -101,6 +101,7 @@ class DeferredReplayConfig:
     num_sublanes: int
     act_out_dtype: jnp.dtype
     compute_precision: jax.lax.Precision
+    wy_state_split: bool = True
 
     @property
     def prev_kernel_size(self) -> int:
@@ -800,8 +801,10 @@ def _wy_step_per_seq(
     prec: jax.lax.Precision,
     dot_dt: jnp.dtype,
     compute_out: bool,
+    *,
+    state_split: bool = True,
 ) -> tuple[jax.Array | None, jax.Array]:
-    """Single-pass w=4 WY GDN update with bf16 MXU dot operands."""
+    """Chunk w=4 WY GDN update with optional 2-pass bf16 state_prev residual split."""
     w_len = gdn_cfg.chunk_size  # 4
     k_rep = jnp.repeat(k_large, gdn_cfg.v_per_kq_head, axis=0)
 
@@ -851,27 +854,33 @@ def _wy_step_per_seq(
     )
     u, w = jnp.split(merged_uw, [gdn_cfg.v_head_dim], axis=-1)
 
-    s_dot = state_prev.astype(dot_dt)
+    def _dot_state(lhs: jax.Array) -> jax.Array:
+        s_hi = state_prev.astype(dot_dt)
+        res = jax.lax.dot(
+            lhs,
+            s_hi,
+            dimension_numbers=(((2,), (1,)), ((0,), (0,))),
+            precision=prec,
+            preferred_element_type=jnp.float32,
+        )
+        if state_split and dot_dt != jnp.float32:
+            s_lo = (state_prev - s_hi.astype(jnp.float32)).astype(dot_dt)
+            res = res + jax.lax.dot(
+                lhs,
+                s_lo,
+                dimension_numbers=(((2,), (1,)), ((0,), (0,))),
+                precision=prec,
+                preferred_element_type=jnp.float32,
+            )
+        return res
+
     if compute_out:
         assert q_large is not None
         q_rep = jnp.repeat(q_large, gdn_cfg.v_per_kq_head, axis=0)
         merged_wq = jnp.concat([w, q_rep * g_fwd], axis=1).astype(dot_dt)
-        merged_wso = jax.lax.dot(
-            merged_wq,
-            s_dot,
-            dimension_numbers=(((2,), (1,)), ((0,), (0,))),
-            precision=prec,
-            preferred_element_type=jnp.float32,
-        )
-        ws, out_upd = jnp.split(merged_wso, 2, axis=1)
+        ws, out_upd = jnp.split(_dot_state(merged_wq), 2, axis=1)
     else:
-        ws = jax.lax.dot(
-            w.astype(dot_dt),
-            s_dot,
-            dimension_numbers=(((2,), (1,)), ((0,), (0,))),
-            precision=prec,
-            preferred_element_type=jnp.float32,
-        )
+        ws = _dot_state(w.astype(dot_dt))
         out_upd = None
 
     u_ws = (u - ws).astype(dot_dt)
@@ -1092,6 +1101,7 @@ def _resolve_replay(
             cfg.compute_precision,
             cfg.wy_dot_dtype,
             compute_out=False,
+            state_split=cfg.wy_state_split,
         )
         sp = jnp.where(rlen[idx] > 0, sp, s_i)
         if rec_out_ref is not None:
@@ -1238,6 +1248,7 @@ def _run_deferred_window(
             cfg.compute_precision,
             cfg.wy_dot_dtype,
             compute_out=True,
+            state_split=cfg.wy_state_split,
         )
         assert o_i is not None
         if write_prev:
@@ -1821,6 +1832,50 @@ def _outer_fused_kernel(
         )
 
 
+def _select_pipe_schedule(
+    *,
+    num_seqs: int,
+    batch_size: int,
+    window_size: int,
+    acc_tile_size: int,
+    rej_tile_size: int,
+    spec_tile_size: int | None,
+    spec_buffer_count: int | None,
+    unified_low_batch: bool | None,
+) -> tuple[bool, int, int, int, int, int]:
+    """Select 1-pipe vs 2-pipe regime using token-bounded active spec capacity."""
+    max_spec_seqs = min(num_seqs, max(1, batch_size // window_size))
+    unified_spec = (
+        (max_spec_seqs <= 16) if unified_low_batch is None else unified_low_batch
+    )
+    chosen_acc_tile = max(1, min(acc_tile_size, batch_size, max_spec_seqs))
+    chosen_rej_tile = max(1, min(rej_tile_size, batch_size, max_spec_seqs))
+    if spec_tile_size is None:
+        chosen_spec_tile = (
+            (1 if max_spec_seqs <= 8 else 2)
+            if unified_spec
+            else min(chosen_acc_tile, chosen_rej_tile)
+        )
+    else:
+        chosen_spec_tile = spec_tile_size
+    chosen_spec_tile = max(1, min(chosen_spec_tile, batch_size, max_spec_seqs))
+    if spec_buffer_count is None:
+        chosen_spec_bc = (
+            (1 if max_spec_seqs <= chosen_spec_tile else 2) if unified_spec else 2
+        )
+    else:
+        chosen_spec_bc = spec_buffer_count
+    chosen_mat_bc = 1 if unified_spec else 2
+    return (
+        unified_spec,
+        chosen_spec_tile,
+        chosen_acc_tile,
+        chosen_rej_tile,
+        chosen_spec_bc,
+        chosen_mat_bc,
+    )
+
+
 def run_spec_deferred_replay_batched(
     qkv: jax.Array,  # [batch_size, qkv_cols >= dim]
     b: jax.Array,  # [batch_size, n_v]
@@ -1855,6 +1910,7 @@ def run_spec_deferred_replay_batched(
     spec_buffer_count: int | None = None,
     dot_precision: jax.lax.Precision = jax.lax.Precision.DEFAULT,
     unified_low_batch: bool | None = None,
+    wy_state_split: bool = True,
 ) -> tuple[jax.Array | tuple[jax.Array, jax.Array], jax.Array]:
     """Run 1-phase deferred-replay GDN speculative verification across Buckets A/B/C."""
     del compute_precision, state_indices
@@ -1890,26 +1946,23 @@ def run_spec_deferred_replay_batched(
         )
 
     num_seqs = seq_lens.size
-    unified_spec = (num_seqs <= 16) if unified_low_batch is None else unified_low_batch
-    chosen_acc_tile = max(1, min(acc_tile_size, batch_size, num_seqs))
-    chosen_rej_tile = max(1, min(rej_tile_size, batch_size, num_seqs))
-    if spec_tile_size is None:
-        chosen_spec_tile = (
-            (1 if num_seqs <= 8 else 2)
-            if unified_spec
-            else min(chosen_acc_tile, chosen_rej_tile)
-        )
-    else:
-        chosen_spec_tile = spec_tile_size
-    chosen_spec_tile = max(1, min(chosen_spec_tile, batch_size, num_seqs))
-
-    if spec_buffer_count is None:
-        chosen_spec_bc = (
-            (1 if num_seqs <= chosen_spec_tile else 2) if unified_spec else 2
-        )
-    else:
-        chosen_spec_bc = spec_buffer_count
-    chosen_mat_bc = 1 if unified_spec else 2
+    (
+        unified_spec,
+        chosen_spec_tile,
+        chosen_acc_tile,
+        chosen_rej_tile,
+        chosen_spec_bc,
+        chosen_mat_bc,
+    ) = _select_pipe_schedule(
+        num_seqs=num_seqs,
+        batch_size=batch_size,
+        window_size=window_size,
+        acc_tile_size=acc_tile_size,
+        rej_tile_size=rej_tile_size,
+        spec_tile_size=spec_tile_size,
+        spec_buffer_count=spec_buffer_count,
+        unified_low_batch=unified_low_batch,
+    )
 
     conv_hbm_offset = rec_granules if is_shared else 0
     cfg = DeferredReplayConfig(
@@ -1942,6 +1995,7 @@ def run_spec_deferred_replay_batched(
         num_sublanes=num_sublanes,
         act_out_dtype=act_out_dtype,
         compute_precision=dot_precision,
+        wy_state_split=wy_state_split,
     )
 
     conv_state_shape = None

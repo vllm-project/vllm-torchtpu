@@ -257,6 +257,30 @@ def test_partition_tables_routing_and_padding():
     assert list(np.asarray(t_rej.p_id_to_rlen.data[:3])) == [0, 3, 1]
 
 
+def test_live_padded_pipe_schedule_dispatch():
+    """With live max_num_seqs=128 padding, batch_size // window_size selects 1-pipe."""
+    expected = {
+        4: (True, 1, 1, 1),  # M=4  (1 spec seq) -> 1-pipe t=1, bc=1, mat_bc=1
+        16: (True, 1, 2, 1),  # M=16 (4 spec seqs) -> 1-pipe t=1, bc=2, mat_bc=1
+        32: (True, 1, 2, 1),  # M=32 (8 spec seqs) -> 1-pipe t=1, bc=2, mat_bc=1
+        64: (True, 2, 2, 1),  # M=64 (16 spec seqs) -> 1-pipe t=2, bc=2, mat_bc=1
+        128: (False, 4, 2, 2),  # M=128 (32 spec seqs) -> 2-pipe a=4/r=4, mat_bc=2
+        512: (False, 4, 2, 2),  # M=512 (128 spec seqs) -> 2-pipe a=4/r=4, mat_bc=2
+    }
+    for m_tok, (exp_uni, exp_t, exp_sbc, exp_mbc) in expected.items():
+        uni, s_t, _, _, s_bc, m_bc = spec_deferred_replay._select_pipe_schedule(
+            num_seqs=128,
+            batch_size=m_tok,
+            window_size=4,
+            acc_tile_size=4,
+            rej_tile_size=4,
+            spec_tile_size=None,
+            spec_buffer_count=None,
+            unified_low_batch=None,
+        )
+        assert (uni, s_t, s_bc, m_bc) == (exp_uni, exp_t, exp_sbc, exp_mbc)
+
+
 @pytest.mark.tpu_test
 @pytest.mark.parametrize("is_shared", [False, True])
 def test_rec_mode_bit_exact_multi_step(is_shared):
