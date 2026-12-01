@@ -11,9 +11,10 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""The VMEM-weight e4m3 dot of the split-e4m3 qkv projection
-(TPU_MINIMAX_M3_FP8_SPLIT_QKV_VMEM, `kernels/e4m3_dot.py`) against XLA's dot, in
-Pallas interpret mode, at the decode qkv shape of TP8 and at smaller ones."""
+"""The split-e4m3 terms + VMEM-weight dot kernel of the qkv projection
+(TPU_MINIMAX_M3_FP8_SPLIT_QKV_VMEM, `kernels/e4m3_dot.py`) against the XLA
+path, in Pallas interpret mode, at the decode qkv shape of TP8 and smaller
+ones. Bit-exactness on the device is checked on a TPU, not here."""
 
 import importlib.util
 import pathlib
@@ -62,7 +63,7 @@ def test_split_matmul_matches_xla_dot(rows, k, n):
     x, w, s = _case(rows, k, n, rows + n)
     ref = fp8_split.split_e4m3_matmul(x, w, s)
     with pltpu.force_tpu_interpret_mode(pltpu.InterpretParams()):
-        out = fp8_split.split_e4m3_matmul(x, w, s, e4m3_dot.vmem_dot)
+        out = fp8_split.split_e4m3_matmul(x, w, s, e4m3_dot.split_dot)
     assert out.shape == ref.shape and out.dtype == ref.dtype
     _close(out, ref)
 
@@ -72,10 +73,14 @@ def test_fault_dropped_low_term_fails():
     x, w, s = _case(8, 512, 1024, 3)
     ref = fp8_split.split_e4m3_matmul(x, w, s)
 
-    def hi_only(lhs, w):
-        return e4m3_dot.vmem_dot(lhs.at[lhs.shape[0] // 2 :].set(0), w)
+    def hi_only(rows, scales, w):
+        return e4m3_dot.split_dot(rows, scales, w).at[rows.shape[0] :].set(0)
 
     with pltpu.force_tpu_interpret_mode(pltpu.InterpretParams()):
         out = fp8_split.split_e4m3_matmul(x, w, s, hi_only)
     with pytest.raises(AssertionError):
         _close(out, ref)
+
+
+def test_low_term_scale_matches_xla_path():
+    assert e4m3_dot._SPLIT_LO == fp8_split._SPLIT_LO

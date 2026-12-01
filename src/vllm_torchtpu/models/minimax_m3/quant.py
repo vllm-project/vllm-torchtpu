@@ -79,9 +79,9 @@ _materialized_bf16 = pallas.jax_op("pallas::minimax_m3_upcast_e4m3", _upcast_e4m
 _materialized_bf16.register_fake(lambda w: torch.empty_like(w, dtype=torch.bfloat16))
 
 
-def _split_e4m3_op(name: str, dot=fp8_split.xla_dot):
+def _split_e4m3_op(name: str, split_dot=fp8_split.xla_split_dot):
     def fn(x: jax.Array, w: jax.Array, w_scale: jax.Array) -> jax.Array:
-        return fp8_split.split_e4m3_matmul(x, w, w_scale, dot)
+        return fp8_split.split_e4m3_matmul(x, w, w_scale, split_dot)
 
     op = pallas.jax_op(f"pallas::{name}", fn)
     op.register_fake(
@@ -94,9 +94,10 @@ def _split_e4m3_op(name: str, dot=fp8_split.xla_dot):
 
 # Built at import: torch_tpu cannot create a jax_op inside a traced forward.
 _split_e4m3 = _split_e4m3_op("minimax_m3_split_e4m3_matmul")
-# TPU_MINIMAX_M3_FP8_SPLIT_QKV_VMEM: the qkv projection's dot reads its
-# weight from VMEM (`kernels.e4m3_dot`), which XLA stages ahead of the call.
-_split_e4m3_vmem = _split_e4m3_op("minimax_m3_split_e4m3_vmem", e4m3_dot.vmem_dot)
+# TPU_MINIMAX_M3_FP8_SPLIT_QKV_VMEM: the qkv projection's terms and dot in one
+# kernel that reads the weight from VMEM (`kernels.e4m3_dot`), which XLA
+# stages ahead of the call.
+_split_e4m3_vmem = _split_e4m3_op("minimax_m3_split_e4m3_vmem", e4m3_dot.split_dot)
 
 
 def _vmem_dot_applies(layer: torch.nn.Module, w8: torch.Tensor, rows: int) -> bool:
@@ -106,7 +107,7 @@ def _vmem_dot_applies(layer: torch.nn.Module, w8: torch.Tensor, rows: int) -> bo
     return (
         envs.TPU_MINIMAX_M3_FP8_SPLIT_QKV_VMEM
         and getattr(layer, "prefix", "").endswith("qkv_proj")
-        and e4m3_dot.vmem_limit_bytes(2 * rows, k, n) <= e4m3_dot.MAX_VMEM_LIMIT
+        and e4m3_dot.vmem_limit_bytes(rows, k, n) <= e4m3_dot.MAX_VMEM_LIMIT
     )
 
 
