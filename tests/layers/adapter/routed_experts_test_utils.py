@@ -88,7 +88,7 @@ def make_capturer(
 
 
 class HostEvent:
-    """Stands in for `TpuEvent` on the host, where a copy to the host is done
+    """Stands in for `torch.tpu.Event` on the host, where a copy to the host is done
     when it returns. Records every instance in `HostEvent.events`."""
 
     events: list["HostEvent"] = []
@@ -110,7 +110,7 @@ def use_host_events(monkeypatch):
     to."""
     events = []
     monkeypatch.setattr(HostEvent, "events", events)
-    monkeypatch.setattr(routed_experts_capturer, "TpuEvent", HostEvent)
+    monkeypatch.setattr(routed_experts_capturer, "Event", HostEvent)
     return events
 
 
