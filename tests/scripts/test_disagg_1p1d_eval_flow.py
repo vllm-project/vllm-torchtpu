@@ -53,13 +53,6 @@ def _valid_schema_reply(payload: dict[str, Any]) -> dict[str, Any]:
                 for _ in range(10)
             ]
         }
-    elif "expressions" in props:
-        obj = {
-            "expressions": [
-                {"ast": {"op": "+", "left": 1, "right": 2}, "description": "d"}
-                for _ in range(10)
-            ]
-        }
     elif "house" in props:
         obj = {
             "name": "Harry Potter",
@@ -391,8 +384,8 @@ def test_qwen35_disagg_benchmark_starts_vllm_router_and_runs_eval_flow(
     assert f"http://127.0.0.1:{endpoint.port}" in router_args
 
     # mmlu_pro and json_schema ran through run_eval_flow.sh against the router's
-    # --base-url and passed their regression checks; json_schema used the flat
-    # task config's 24 prompts.
+    # --base-url and passed their regression checks; json_schema used the
+    # default task config's 24 prompts.
     eval_dir = tmp_path / "artifacts" / "qwen3.5-397b-fp8-1p1d"
     assert (eval_dir / "eval_check_mmlu_pro.md").exists()
     assert (eval_dir / "eval_check_json_schema.md").exists()

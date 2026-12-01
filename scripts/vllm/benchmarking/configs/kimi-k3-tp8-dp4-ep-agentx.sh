@@ -64,11 +64,12 @@ AGENTX_POST_EVAL_SUITES="kimi_tool_call_schema_full"
 # (examples/disagg/toy_proxy_server.py). Same two-hop protocol.
 AGENTX_PROXY="${AGENTX_PROXY:-router}"
 # agentx_client.sh already runs InferenceX's reasoning-patched 100-sample GSM8K
-# probe before the replay, so run_eval_flow.sh gates mmlu_pro without running
-# GSM8K a second time on 32 chips. json_schema is left out: eval_json_schema.py
-# sends 16 concurrent non-streaming requests with a 120 s timeout, twice the
-# MAX_NUM_SEQS=8 this pair serves, and it has no concurrency setting. AgentX
-# replay drives perf outside run_eval_flow.sh, so PERF_SUITES stays "none".
+# probe before the replay, and AGENTX_POST_EVAL_SUITES checks Kimi's own
+# tool-call schema eval, so run_eval_flow.sh keeps this 32-chip AgentX lane
+# focused on mmlu_pro without duplicating GSM8K or adding json_schema (even
+# though run_eval_flow.sh caps eval_json_schema.py's --concurrency at
+# min(16, max_num_seqs)). AgentX replay drives perf outside run_eval_flow.sh,
+# so PERF_SUITES stays "none".
 EVAL_SUITES="mmlu_pro"
 PERF_SUITES="none"
 

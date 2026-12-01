@@ -27,8 +27,6 @@ source "$(dirname "${BASH_SOURCE[0]}")/qwen3.5-397b-fp8-tp1-dp8-ep.sh"
 MAX_MODEL_LEN=66560
 MAX_NUM_SEQS=32
 # gsm8k is left out: the TP1xDP8 config has no gsm8k baseline, so it would gate
-# nothing. json_schema uses the flat task config, which drops complex_ast, a case
-# that has not passed on any model yet.
+# nothing.
 EVAL_SUITES="mmlu_pro,json_schema"
-JSON_SCHEMA_TASK_CONFIG="$SCRIPT_DIR/task_configs/json_schema_flat.yaml"
 PERF_SUITES="bench_serve"
