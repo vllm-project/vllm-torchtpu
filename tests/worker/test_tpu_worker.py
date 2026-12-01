@@ -1396,9 +1396,11 @@ class TestRaidenRLWeightSync:
         fake_sync.shutdown.assert_called_once()
         assert worker._raiden_rl_weight_sync is None
 
-    def test_bind_raiden_sync_falls_back_to_data_parallel_index(self):
+    def test_bind_raiden_sync_uses_worker_dp_attrs_without_fallback(self):
         cfg, worker = self._make_raiden_worker(tp_size=2)
-        cfg.parallel_config.data_parallel_index = 1
+        # _resolve_sharding_coords reads worker._dp_size/_dp_rank directly and
+        # does not fall back to parallel_config.data_parallel_index.
+        cfg.parallel_config.data_parallel_index = 3
         fake_sync = MagicMock(
             metadata_dict=MagicMock(return_value={"unit": {"job_replica_id": "3"}})
         )
@@ -1409,34 +1411,8 @@ class TestRaidenRLWeightSync:
             ),
             patch(
                 "vllm_torchtpu.worker.tpu_worker.get_tensor_model_parallel_rank",
-                return_value=1,
-            ),
-            patch("vllm_torchtpu.worker.tpu_worker.utils.get_dp_size", return_value=2),
-            patch(
-                "vllm_torchtpu.rl.raiden_worker_sync.RaidenWorkerSync",
-                return_value=fake_sync,
-            ) as mock_cls,
-        ):
-            worker.bind_raiden_sync(
-                worker_index=0,
-                parallelism=4,
-                job_name="rollout",
-            )
-        assert mock_cls.call_args.kwargs["dp_rank"] == 1
-        assert mock_cls.call_args.kwargs["dp_size"] == 2
-
-        worker._raiden_rl_weight_sync = None
-        cfg.parallel_config.data_parallel_index = 3
-        with (
-            patch(
-                "vllm_torchtpu.worker.tpu_worker.get_tensor_model_parallel_world_size",
-                return_value=2,
-            ),
-            patch(
-                "vllm_torchtpu.worker.tpu_worker.get_tensor_model_parallel_rank",
                 return_value=0,
             ),
-            patch("vllm_torchtpu.worker.tpu_worker.utils.get_dp_size", return_value=1),
             patch(
                 "vllm_torchtpu.rl.raiden_worker_sync.RaidenWorkerSync",
                 return_value=fake_sync,
@@ -1449,6 +1425,31 @@ class TestRaidenRLWeightSync:
             )
         assert mock_single.call_args.kwargs["dp_rank"] == 0
         assert mock_single.call_args.kwargs["dp_size"] == 1
+
+        worker._raiden_rl_weight_sync = None
+        worker._dp_rank = 1
+        worker._dp_size = 2
+        with (
+            patch(
+                "vllm_torchtpu.worker.tpu_worker.get_tensor_model_parallel_world_size",
+                return_value=2,
+            ),
+            patch(
+                "vllm_torchtpu.worker.tpu_worker.get_tensor_model_parallel_rank",
+                return_value=1,
+            ),
+            patch(
+                "vllm_torchtpu.rl.raiden_worker_sync.RaidenWorkerSync",
+                return_value=fake_sync,
+            ) as mock_multi,
+        ):
+            worker.bind_raiden_sync(
+                worker_index=0,
+                parallelism=4,
+                job_name="rollout",
+            )
+        assert mock_multi.call_args.kwargs["dp_rank"] == 1
+        assert mock_multi.call_args.kwargs["dp_size"] == 2
 
     def test_bind_raiden_sync_reuses_sync_when_env_parallelism_set(
         self,
