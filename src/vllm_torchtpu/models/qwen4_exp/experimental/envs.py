@@ -233,8 +233,18 @@ def env_positive_int_or_none(env_name: str) -> Callable[[], int | None]:
 
 
 environment_variables: dict[str, Callable[[], Any]] = {
+    "QWEN4_EXP_MAX_STEP_TOKENS": env_int("QWEN4_EXP_MAX_STEP_TOKENS", 8192),
+    "TPU_GDN_CHUNK_PAIR": env_bool("TPU_GDN_CHUNK_PAIR", default=False),
     "VLLM_TPU_FUSED_READ_OFFSET_UPDATE": env_bool(
         "VLLM_TPU_FUSED_READ_OFFSET_UPDATE", default=True
+    ),
+    "VLLM_TPU_MAMBA_TAIL_FOLD": env_bool("VLLM_TPU_MAMBA_TAIL_FOLD", default=False),
+    "VLLM_TPU_MAMBA_TAIL_FOLD_DCP": env_bool(
+        "VLLM_TPU_MAMBA_TAIL_FOLD_DCP", default=False
+    ),
+    "VLLM_TPU_MAMBA_TAIL_FOLD_UNIT": env_int("VLLM_TPU_MAMBA_TAIL_FOLD_UNIT", 0),
+    "VLLM_TPU_MAMBA_TAIL_FOLD_UNIT_CP": env_bool(
+        "VLLM_TPU_MAMBA_TAIL_FOLD_UNIT_CP", default=False
     ),
     "VLLM_TPU_QSA_COMPRESSED_PAIR_SHIFT": env_bool(
         "VLLM_TPU_QSA_COMPRESSED_PAIR_SHIFT"

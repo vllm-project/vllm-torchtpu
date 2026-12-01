@@ -36,9 +36,10 @@ from vllm.v1.kv_cache_interface import (
 
 from vllm_torchtpu.gdn_pool_layout import derive_pooled_gdn_state_layout
 
-from . import plan
+from . import envs, plan
 from .attention import QSA_BLOCK_SIZE
 from .config import first_qsa_layer_index, mtp_layer_prefixes, native_cache_specs
+from .mamba_tail_fold import fold_blocked_by_context_parallel, with_prefill_checkpoint
 
 # Explicit physical format shared by this model's page planner and GDN ops.
 POOLED_GDN_CONV_STATE_DTYPE = torch.float32
@@ -333,6 +334,15 @@ def pooled_cache_specs(cfg):
                 dtypes=dtypes,
                 mamba_cache_mode=mamba_mode,
             )
+            if (
+                mamba_mode == "align"
+                and envs.VLLM_TPU_MAMBA_TAIL_FOLD
+                and fold_blocked_by_context_parallel(cfg, dcp) is None
+            ):
+                # The GDN kernel and the PLE layer write the state at the
+                # prompt's last block boundary from inside the step, so the
+                # scheduler need not split the tail off (mamba_tail_fold.py).
+                pooled[name] = with_prefill_checkpoint(pooled[name])
         else:
             assert isinstance(spec, AttentionSpec)
             if name.endswith(".compressed_k"):

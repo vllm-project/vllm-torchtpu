@@ -50,9 +50,13 @@ from typing import TYPE_CHECKING, cast
 import numpy as np
 import torch
 from torch_tpu._internal.stream.streams import TpuEvent
+from vllm.distributed import get_pcp_group
 from vllm.distributed.kv_transfer import has_kv_transfer_group
+from vllm.utils.torch_utils import PIN_MEMORY
+from vllm.v1.kv_cache_interface import MambaSpec
 from vllm.v1.outputs import ModelRunnerOutput
 
+from vllm_torchtpu.gdn_pool_layout import PrefillCheckpointUnits
 from vllm_torchtpu.layers.adapter import token_padding
 from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v4.deepseek_v4_indexer import (
     static_verify_q_len,
@@ -105,6 +109,7 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
+    from vllm.v1.kv_cache_interface import KVCacheConfig
 
     from vllm_torchtpu.runner import chunk_processors
     from vllm_torchtpu.runner import min_tokens as min_tokens_mask
@@ -315,6 +320,75 @@ class Qwen38Runner(TPUModelRunner):
                 local_padding_mask=state.local_padding_mask
             )
             token_padding.set_padding_state(self._token_padding_state)
+
+    def _init_prefill_checkpoint_units(self, kv_cache_config: "KVCacheConfig") -> None:
+        """VLLM_TPU_MAMBA_TAIL_FOLD: the pooled Mamba specs request the internal
+        prefill checkpoint (`mamba_tail_fold.with_prefill_checkpoint`) also
+        where the shared gate (`prefill_checkpoint_enabled`) keeps it off, e.g.
+        with a fold unit finer than the Mamba block; the engine core then
+        reserves the checkpoint blocks, so place the checkpoints with its units
+        (the shared method's body past that gate)."""
+        super()._init_prefill_checkpoint_units(kv_cache_config)
+        if self._prefill_ckpt_units is not None or not envs.VLLM_TPU_MAMBA_TAIL_FOLD:
+            return
+        specs = [
+            group.kv_cache_spec
+            for group in kv_cache_config.kv_cache_groups
+            if isinstance(group.kv_cache_spec, MambaSpec)
+            and group.kv_cache_spec.num_prefill_checkpoint_blocks > 0
+        ]
+        if not specs:
+            return
+        alignments = {spec.prefill_checkpoint_alignment for spec in specs}
+        block_sizes = {spec.block_size for spec in specs}
+        if len(alignments) != 1 or len(block_sizes) != 1:
+            raise ValueError(
+                "Mamba groups with prefill checkpoint blocks must share one "
+                f"alignment and block size: alignments={alignments}, "
+                f"block sizes={block_sizes}."
+            )
+        (alignment,) = alignments
+        assert alignment is not None
+        hash_block_size = kv_cache_config.hash_block_size
+        cache_hit_alignment_tokens = kv_cache_config.cache_hit_alignment_tokens
+        if hash_block_size is None or cache_hit_alignment_tokens is None:
+            # MambaManager reserves a checkpoint block either way; a worker
+            # that skipped the export would leave it hashed but unwritten.
+            raise ValueError(
+                "GDN prefill checkpoints need the hash_block_size and "
+                "cache_hit_alignment_tokens the engine core resolves into "
+                f"kv_cache_config; got {hash_block_size=} "
+                f"{cache_hit_alignment_tokens=}."
+            )
+        speculative_config = self.vllm_config.speculative_config
+        num_hash_lookahead_tokens = self.vllm_config.num_hash_lookahead_tokens
+        units = PrefillCheckpointUnits(
+            hash_block_size=hash_block_size,
+            cache_hit_alignment_tokens=cache_hit_alignment_tokens,
+            mamba_block_size=specs[0].block_size * get_pcp_group().world_size,
+            alignment=alignment,
+            drop_eagle_block=(
+                speculative_config is not None
+                and speculative_config.use_eagle_block_drop()
+                and not num_hash_lookahead_tokens
+            ),
+            num_hash_lookahead_tokens=num_hash_lookahead_tokens,
+        )
+        self._prefill_ckpt_units = units
+        self._prefill_ckpt_offsets_cpu = torch.zeros(
+            self.max_num_reqs, dtype=torch.int32, device="cpu", pin_memory=PIN_MEMORY
+        )
+        logger.info(
+            "GDN internal prefill checkpoints enabled: hash_block_size=%d "
+            "cache_hit_alignment_tokens=%d mamba_block_size=%d alignment=%d "
+            "drop_eagle_block=%s num_hash_lookahead_tokens=%d",
+            units.hash_block_size,
+            units.cache_hit_alignment_tokens,
+            units.mamba_block_size,
+            units.alignment,
+            units.drop_eagle_block,
+            units.num_hash_lookahead_tokens,
+        )
 
     def _precompile_spec_boundary_copies(self) -> None:
         super()._precompile_spec_boundary_copies()
