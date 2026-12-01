@@ -63,7 +63,7 @@ def test_levers_parse(monkeypatch):
     monkeypatch.delenv(ENV, raising=False)
     assert L.k23_levers() == frozenset()
     assert L.k23_levers("0") == frozenset()
-    assert L.k23_levers("1") == {"k23", "k23:srt16", "k23:w4", "k23:rot"}
+    assert L.k23_levers("1") == {"k23", "k23:srt32", "k23:rot"}
     assert L.k23_levers("srt8") == {"k23", "k23:srt8"}
     for bad in ("srt6", "bogus", "srt2"):
         with pytest.raises(ValueError):
@@ -145,8 +145,8 @@ def test_rot_matches_xla(monkeypatch, heads):
     monkeypatch.delenv(ENV, raising=False)
     want_q = np.asarray(msa_fp4.rotate_queries(q).astype(jnp.float32))
     want_o = np.asarray(msa_fp4.unrotate_head_major(q.transpose(1, 0, 2)).astype(jnp.float32))
-    monkeypatch.setenv(ENV, "rot")
-    assert msa_fp4._k23_rot()
+    monkeypatch.setenv(ENV, "rot+rotu")
+    assert msa_fp4._k23_rot() and msa_fp4._k23_rot("rotu")
     got_q = np.asarray(msa_fp4.rotate_queries(q).astype(jnp.float32))
     got_o = np.asarray(msa_fp4.unrotate_head_major(q.transpose(1, 0, 2)).astype(jnp.float32))
     assert got_q.shape == want_q.shape and got_o.shape == want_o.shape == (4096, heads, 128)
