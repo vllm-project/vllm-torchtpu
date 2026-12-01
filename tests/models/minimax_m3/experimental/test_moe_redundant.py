@@ -583,3 +583,114 @@ def test_assign_op_signature_resolves():
 
     hints = typing.get_type_hints(rx._assign_jax)
     assert hints["ep"] is int and hints["slots"] is int
+
+
+# --------------------------------------------------------------------------
+# Moves from the native assignment (TPU_MOE_REPLICA_ASSIGN_MOVES)
+# --------------------------------------------------------------------------
+
+
+def _moves_rule(ids, plan):
+    """Independent restatement: all-native loads, then one in-order pass over
+    the copies (slot j of every rank before slot j + 1)."""
+    local, ep = plan.local_native, plan.ep
+    hit = {e for e in ids.reshape(-1).tolist() if e >= 0}
+    load = [0] * ep
+    for e in hit:
+        load[e // local] += 1
+    pick = {e: plan.native_physical(e) for e in range(plan.num_logical)}
+    for j in range(plan.slots):
+        for r in range(ep):
+            i = r * plan.slots + j
+            e = plan.rep_logical[i]
+            h = e // local
+            if e in hit and load[h] > load[r] + 1:
+                load[h] -= 1
+                load[r] += 1
+                pick[e] = plan.alt_physical(i)
+    pick[-1] = -1
+    return np.vectorize(pick.get)(ids)
+
+
+@pytest.mark.parametrize(
+    "tokens,slots,padded", [(1, 1, 0), (8, 2, 0), (24, 4, 8), (96, 2, 16), (512, 4, 0)]
+)
+def test_moves_match_rule_and_keep_experts_whole(tokens, slots, padded):
+    jnp = pytest.importorskip("jax.numpy")
+    from vllm_torchtpu.models.minimax_m3.experimental.kernels.moe_replica_assign import (
+        replica_moves,
+    )
+
+    plan = rx.compute_placement(128, 8, slots, list(range(0, 48, 2)))
+    moves = jnp.asarray(rx.moves_tensor(plan).numpy())
+    rng = np.random.default_rng(tokens)
+    # Skewed: half the routes go to experts 0..47 (ranks 0..2).
+    hot = [rng.choice(48, 2, replace=False) for _ in range(tokens)]
+    cold = [rng.choice(80, 2, replace=False) + 48 for _ in range(tokens)]
+    ids = np.concatenate([np.stack(hot), np.stack(cold)], axis=1)
+    if padded:
+        ids[-padded:] = -1
+    want = _moves_rule(ids, plan)
+    kw = dict(num_experts=128, ep=8, local=plan.local_native, slots=plan.slots_total)
+    host = np.asarray(replica_moves(jnp.asarray(ids), moves, **kw))
+    np.testing.assert_array_equal(host, want)
+    p2l = np.array(plan.physical_to_logical() + [-1])
+    np.testing.assert_array_equal(p2l[host], ids)
+    for e in set(ids.reshape(-1).tolist()) - {-1}:
+        assert len(set(host[ids == e].tolist())) == 1
+    before = _max_load(ids, plan.local_native)
+    assert _max_load(host, plan.slots_total) <= before
+    try:
+        got = replica_moves(jnp.asarray(ids), moves, interpret=True, **kw)
+    except Exception as exc:  # pragma: no cover - no Pallas interpreter here
+        pytest.skip(f"pallas interpret unavailable: {exc}")
+    np.testing.assert_array_equal(np.asarray(got), want)
+
+
+def test_moves_table_order():
+    from vllm_torchtpu.models.minimax_m3.experimental.kernels.moe_replica_assign import (
+        moves_table,
+    )
+
+    # rep[r * slots + j]: slot j of every rank comes before slot j + 1.
+    got = moves_table([10, 11, 20, 21], [100, 101, 200, 201], ep=2, slots=2)
+    assert got == [10, 100, 20, 200, 11, 101, 21, 201]
+
+
+def test_moves_op_signature_resolves():
+    import typing
+
+    hints = typing.get_type_hints(rx._moves_jax)
+    assert hints["local"] is int and hints["slots"] is int
+
+
+def test_kernels_map_large_batches_to_native_copies():
+    jnp = pytest.importorskip("jax.numpy")
+    from vllm_torchtpu.models.minimax_m3.experimental.kernels.moe_replica_assign import (
+        replica_assign,
+        replica_moves,
+    )
+
+    plan = rx.compute_placement(128, 8, 2, list(range(0, 48, 2)))
+    tokens = rx.MAX_ROUTES // 4 + 1
+    rng = np.random.default_rng(1)
+    ids = rng.integers(-1, 128, size=(tokens, 4)).astype(np.int32)
+    want = [plan.native_physical(e) if e >= 0 else -1 for e in ids.reshape(-1)]
+    moves = jnp.asarray(rx.moves_tensor(plan).numpy())
+    kw = dict(num_experts=128, ep=8, local=plan.local_native, slots=plan.slots_total)
+    got = replica_moves(jnp.asarray(ids), moves, **kw)
+    assert np.asarray(got).reshape(-1).tolist() == want
+    table = jnp.asarray(rx.copies_table(plan).numpy())
+    old = replica_assign(jnp.asarray(ids), table, ep=8, slots=plan.slots_total)
+    assert np.asarray(old).reshape(-1).tolist() == want
+
+
+@pytest.mark.parametrize("moves", [False, True])
+def test_native_experts_only_under_moves(monkeypatch, moves):
+    """The combine plans for the native groups only under
+    TPU_MOE_REPLICA_ASSIGN_MOVES; otherwise for every local group."""
+    plan = rx.compute_placement(128, 8, 2, list(range(0, 48, 2)))
+    layer = SimpleNamespace(_rx_plan=plan)
+    monkeypatch.setattr(rx, "MOVES", moves)
+    assert rx.native_experts(layer) == (plan.local_native if moves else None)
+    assert rx.native_experts(SimpleNamespace()) is None

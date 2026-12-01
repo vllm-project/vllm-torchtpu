@@ -215,6 +215,7 @@ def _build_fused_moe_custom_op(
     rhs_quant_dtype=None,
     topk_weights_float32: bool = False,
     return_rows: bool = False,
+    native_experts: int | None = None,
 ) -> Callable:
     kernel_instance_id = _allocate_kernel_instance_id()
     op_name = f"pallas::minimax_m3_fused_moe_kernel_{kernel_instance_id}"
@@ -241,6 +242,7 @@ def _build_fused_moe_custom_op(
         skip_padded_tokens=skip_padded_tokens,
         topk_weights_float32=topk_weights_float32,
         return_rows=return_rows,
+        native_experts=native_experts,
     )
 
     fused_moe_kernel_impl = pallas.jax_op(op_name, wrapped_fn)
@@ -267,6 +269,7 @@ def _get_fused_moe_custom_op(
     has_row_info: bool,
     topk_weights_float32: bool = False,
     return_rows: bool = False,
+    native_experts: int | None = None,
 ) -> Callable:
     # A custom op is always called with the same operands, so the variant that
     # takes ``row_info`` (the BF16 row-count filter) is a separate op.
@@ -279,6 +282,7 @@ def _get_fused_moe_custom_op(
         topk_weights_float32,
         has_row_info,
         return_rows,
+        native_experts,
     )
     kernel = _fused_moe_kernel_cache.get(cache_key)
     if kernel is None:
@@ -290,6 +294,7 @@ def _get_fused_moe_custom_op(
             skip_padded_tokens=skip_padded_tokens,
             topk_weights_float32=topk_weights_float32,
             return_rows=return_rows,
+            native_experts=native_experts,
         )
         _fused_moe_kernel_cache[cache_key] = kernel
     return kernel
@@ -305,6 +310,7 @@ def prebuild_fused_moe_kernel(
     topk_weights_float32: bool = False,
     has_row_info: bool = False,
     return_rows: bool = False,
+    native_experts: int | None = None,
 ) -> None:
     """Prebuild and cache fused MoE custom op outside compile-time tracing.
 
@@ -322,6 +328,7 @@ def prebuild_fused_moe_kernel(
         has_row_info=has_row_info,
         topk_weights_float32=topk_weights_float32,
         return_rows=return_rows,
+        native_experts=native_experts,
     )
 
 
@@ -343,6 +350,7 @@ def fused_moe_gmm(
     topk_weights_float32: bool = False,
     row_info: torch.Tensor | None = None,
     return_rows: bool = False,
+    native_experts: int | None = None,
 ) -> torch.Tensor:
     """Fused MoE forward pass with precomputed routing.
 
@@ -375,6 +383,7 @@ def fused_moe_gmm(
         has_row_info=row_info is not None,
         topk_weights_float32=topk_weights_float32,
         return_rows=return_rows,
+        native_experts=native_experts,
     )
     if experts_start is None:
         # The compiled program for use_ep=False never reads this operand
@@ -410,6 +419,7 @@ def _get_fused_moe_shared_custom_op(
     rhs_quant_dtype=None,
     skip_padded_tokens: bool | None = None,
     tp_dense: bool = False,
+    native_experts: int | None = None,
 ):
     if skip_padded_tokens is None:
         skip_padded_tokens = envs.TPU_MOE_SKIP_PADDED_TOKENS
@@ -420,6 +430,7 @@ def _get_fused_moe_shared_custom_op(
         rhs_quant_dtype,
         skip_padded_tokens,
         tp_dense,
+        native_experts,
     )
     op = _fused_moe_shared_kernel_cache.get(cache_key)
     if op is not None:
@@ -434,6 +445,7 @@ def _get_fused_moe_shared_custom_op(
         onehot_moe_permute_threshold=resolve_onehot_permute_threshold(),
         rhs_quant_dtype=rhs_quant_dtype,
         skip_padded_tokens=skip_padded_tokens,
+        native_experts=native_experts,
     )
     op = pallas.jax_op(
         f"pallas::minimax_m3_fused_moe_shared_kernel_{kernel_instance_id}", wrapped_fn
@@ -465,6 +477,7 @@ def _fused_moe_plain_func(
     onehot_moe_permute_threshold: int = 0,
     rhs_quant_dtype: jnp.dtype | None = None,
     skip_padded_tokens: bool = False,
+    native_experts: int | None = None,
 ) -> jax.Array:
     """`fused_moe_func` without its shared-expert operands: the op's schema
     comes from this signature, and unbound Tensor keywords (shared_act, ...)
@@ -487,6 +500,7 @@ def _fused_moe_plain_func(
         onehot_moe_permute_threshold=onehot_moe_permute_threshold,
         rhs_quant_dtype=rhs_quant_dtype,
         skip_padded_tokens=skip_padded_tokens,
+        native_experts=native_experts,
     )
 
 
@@ -509,6 +523,7 @@ def _fused_moe_shared_func(
     onehot_moe_permute_threshold: int = 0,
     rhs_quant_dtype: jnp.dtype | None = None,
     skip_padded_tokens: bool = False,
+    native_experts: int | None = None,
 ) -> jax.Array:
     """The shared-in-combine op's function (annotated: jax_op builds the op
     schema from these annotations)."""
@@ -533,6 +548,7 @@ def _fused_moe_shared_func(
         shared_act=shared_act,
         shared_w=shared_w,
         shared_scale=shared_scale,
+        native_experts=native_experts,
     )
 
 
@@ -557,6 +573,7 @@ def _fused_moe_shared_tp_dense_func(
     onehot_moe_permute_threshold: int = 0,
     rhs_quant_dtype: jnp.dtype | None = None,
     skip_padded_tokens: bool = False,
+    native_experts: int | None = None,
 ) -> jax.Array:
     """`_fused_moe_shared_func` for a layer that also holds the TP-dense
     decode copy (TPU_MOE_TP_DENSE_FP4_MAX_TOKENS). The copy is taken and not
@@ -585,6 +602,7 @@ def _fused_moe_shared_tp_dense_func(
         onehot_moe_permute_threshold=onehot_moe_permute_threshold,
         rhs_quant_dtype=rhs_quant_dtype,
         skip_padded_tokens=skip_padded_tokens,
+        native_experts=native_experts,
     )
 
 
@@ -610,6 +628,7 @@ def fused_moe_gmm_shared(
     rhs_quant_dtype=None,
     skip_padded_tokens: bool | None = None,
     tp_dense: tuple[torch.Tensor, torch.Tensor] | None = None,
+    native_experts: int | None = None,
 ) -> torch.Tensor:
     """``fused_moe_gmm`` (no biases) plus the shared expert's down projection
     ``bf16(shared_act @ bf16(shared_w)) * shared_scale``, added with the
@@ -625,6 +644,7 @@ def fused_moe_gmm_shared(
         rhs_quant_dtype=rhs_quant_dtype,
         skip_padded_tokens=skip_padded_tokens,
         tp_dense=tp_dense is not None,
+        native_experts=native_experts,
     )
     if experts_start is None:
         experts_start = torch.zeros((), dtype=torch.int32, device=hidden_states.device)
