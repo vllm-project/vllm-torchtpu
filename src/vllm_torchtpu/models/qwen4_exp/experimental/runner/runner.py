@@ -91,6 +91,11 @@ from vllm_torchtpu.models.qwen4_exp.experimental import envs
 from vllm_torchtpu.models.qwen4_exp.experimental.compilation.direct_dispatch import (
     tpu_compile as _tpu_compile,
 )
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import envs as mk_envs
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.errors import (
+    MegakernelConfigError,
+    MegakernelSetupError,
+)
 from vllm_torchtpu.models.qwen4_exp.experimental.runner import (
     async_output as async_output_types,
 )
@@ -598,6 +603,8 @@ class Qwen38Runner(TPUModelRunner):
         # VLLM_TPU_CANDIDATE_VERIFY_SEED: the drafter chunk of the verify
         # chunk being sampled (sample_tokens).
         self._verify_seed_chunk = None
+        # VLLM_TPU_MEGAKERNEL: the Qwen3.8 megakernel driver (load_model).
+        self._megakernel: Any = None
 
     def _on_dynamo_reset(self) -> None:
         # VLLM_TPU_DIRECT_DISPATCH: the direct calls call graphs the reset
@@ -614,6 +621,14 @@ class Qwen38Runner(TPUModelRunner):
             and not self.is_pooling_model
         ):
             self._init_candidate_sampling()
+        # VLLM_TPU_MEGAKERNEL: the Qwen3.8 megakernel driver, or None (the
+        # runtime and its driver are imported only when the megakernel is
+        # requested).
+        from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import (
+            runtime as megakernel_runtime,
+        )
+
+        self._megakernel = megakernel_runtime.maybe_create(self)
         # #2651: the padding mask skips its upload when its rows are unchanged
         # (same mask tensor, so whatever captured it still reads it).
         # VLLM_TPU_TOKEN_PADDING_REUSE in the served reference.
@@ -628,6 +643,55 @@ class Qwen38Runner(TPUModelRunner):
                 local_valid_tokens=state.local_valid_tokens,
             )
             token_padding.set_padding_state(self._token_padding_state)
+
+    def capture_model(self) -> None:
+        # The megakernel binds to the KV pools and compiles its programs
+        # before the stock precompile, once the token buckets are final (the
+        # pipeline-chunk buckets are added first; the call is idempotent).
+        self._add_pipeline_chunk_buckets()
+        megakernel = getattr(self, "_megakernel", None)
+        if megakernel is not None:
+            megakernel.bind_and_warmup(self)
+        super().capture_model()
+
+    def forward_model(
+        self,
+        input_ids,
+        positions,
+        inputs_embeds=None,
+        intermediate_tensors=None,
+        model_kwargs=None,
+    ):
+        megakernel = getattr(self, "_megakernel", None)
+        if megakernel is not None:
+            extra = (
+                {"model_kwargs": model_kwargs}
+                if getattr(megakernel, "takes_model_kwargs", False)
+                else {}
+            )
+            hit, out = megakernel.try_forward(
+                self, input_ids, positions, inputs_embeds, intermediate_tensors, **extra
+            )
+            if hit:
+                # A driver may return (hidden_states, aux_hidden_states).
+                if isinstance(out, tuple) and len(out) == 2:
+                    return out
+                return out, None
+        return super().forward_model(
+            input_ids,
+            positions,
+            inputs_embeds=inputs_embeds,
+            intermediate_tensors=intermediate_tensors,
+            model_kwargs=model_kwargs,
+        )
+
+    def _spec_warmup_failure_is_fatal(self, exc: Exception) -> bool:
+        # A requested MK program failed (compile or run): fatal unless
+        # VLLM_TPU_MK_ALLOW_FALLBACK=1. "Continuing" served a dead draft
+        # (all requests failed after the warmup swallowed it).
+        return isinstance(
+            exc, (MegakernelSetupError, MegakernelConfigError)
+        ) and not bool(mk_envs.VLLM_TPU_MK_ALLOW_FALLBACK)
 
     def _init_prefill_checkpoint_units(self, kv_cache_config: "KVCacheConfig") -> None:
         """VLLM_TPU_MAMBA_TAIL_FOLD: the pooled Mamba specs request the internal
