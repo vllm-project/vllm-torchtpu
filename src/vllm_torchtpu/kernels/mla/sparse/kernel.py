@@ -2932,6 +2932,15 @@ def _attention_kernel(
         chunk = small_all_to_all.MERGE_CHUNK_ROWS
         assert send_wbuf is not None and merge_w_ref is not None
         assert merge_out_ref is not None and tl % chunk == 0
+        # Trace-time: merge_weights fills one [LANES, LANES] weight tile from
+        # the first LANES lanes of the lse word row, so the merge covers at
+        # most LANES send rows (the bound small_all_to_all's own merge mode
+        # checks); past it merge_chunk would read beyond the weight tile.
+        assert tl <= small_all_to_all.LANES, (
+            "multi-step in-kernel merge needs send_rows <= LANES",
+            tl,
+            small_all_to_all.LANES,
+        )
         build_send_lse_words()
         pl.when(jnp.logical_not(has_work))(xchg_barrier_wait)
         xchg_push(send_wbuf, pl.ds(0, SEND_PAD_ROWS), xchg_sems.at[0])

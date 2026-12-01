@@ -1496,6 +1496,7 @@ def fused_small_a2a_applies(num_tokens: int, num_q_heads: int | None = None) -> 
     merge's limit."""
     from vllm_torchtpu.kernels.mla.sparse import kernel as sparse_kernel
     from vllm_torchtpu.layers.core.attention_interface import (
+        IN_KERNEL_MERGE_MAX_SEND_ROWS,
         dcp_mla_topk_cap,
         resolve_fused_small_a2a_config,
     )
@@ -1526,6 +1527,15 @@ def fused_small_a2a_applies(num_tokens: int, num_q_heads: int | None = None) -> 
             cfg.send_max_tokens,
             sparse_kernel.FUSED_PREP_MAX_TOKENS,
         )
+        if num_q_heads and dcp_size:
+            # The multi-step exchange merges in the kernel: a bucket's
+            # T * (num_q_heads // dcp_size) send rows must fit the 128-row
+            # merge, as TPU_MLA_FUSED_SMALL_A2A_4CHIP_BUCKETS' buckets require
+            # (on 4-chip DCP8 at 64 heads: T <= 16, so 32 never takes it).
+            steps_cap = min(
+                steps_cap,
+                IN_KERNEL_MERGE_MAX_SEND_ROWS // max(1, num_q_heads // dcp_size),
+            )
         cap = max(cap, steps_cap)
     return bool(
         cap

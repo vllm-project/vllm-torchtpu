@@ -62,13 +62,13 @@ def _fp8_bytes(rng, shape):
     return rng.integers(0, 0x60, size=shape, dtype=np.uint8) | sign
 
 
-def _problem(tokens, real):
+def _problem(tokens, real, heads=HEADS):
     """Each rank's pre-gathered decode inputs, stacked over the 16 ranks: q
     replicated over a lane's DCP ranks, KV and kv_lens per rank."""
     rng = np.random.default_rng(1000 + 31 * tokens + real)
     n = LANES_N * W
-    q = np.repeat(rng.standard_normal((LANES_N, tokens, HEADS, V)), W, 0)
-    q_pe = np.repeat(rng.standard_normal((LANES_N, tokens, HEADS, 256)), W, 0)
+    q = np.repeat(rng.standard_normal((LANES_N, tokens, heads, V)), W, 0)
+    q_pe = np.repeat(rng.standard_normal((LANES_N, tokens, heads, 256)), W, 0)
     ang = rng.integers(0, 4096, size=(LANES_N, tokens, 1)) / 10000 ** (
         np.arange(32) / 32
     )
@@ -196,3 +196,13 @@ def test_misrouted_partials_fail(mesh, interpret):
     want = _run(mesh, _separate(16, 16), args)
     bad = _run(mesh, _fused(16, 16, fault="send_peer_misorder"), args)
     assert (bad != want).mean() > 0.5
+
+
+def test_multi_step_merge_refuses_rows_past_the_weight_tile(mesh, interpret):
+    """At 64 heads over DCP 8 (8 send rows per token) a 32-token multi-step
+    bucket would merge 256 rows, past the merge weight tile's 128 rows
+    (all_to_all.LANES): the kernel refuses at trace time instead of reading
+    past the tile. (fused_small_a2a_applies admits no such bucket.)"""
+    args = _problem(32, 32, heads=64)
+    with pytest.raises(AssertionError, match="multi-step in-kernel merge needs"):
+        _run(mesh, _fused(32, 32), args)

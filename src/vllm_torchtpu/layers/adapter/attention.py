@@ -3055,7 +3055,7 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
                     if (
                         fused_op is not None
                         and _cp_mla_attention.fused_small_a2a_applies(
-                            ql_nope_dcp.shape[0]
+                            ql_nope_dcp.shape[0], num_q_heads=ql_nope_dcp.shape[1]
                         )
                     ):
                         # TPU_MLA_FUSED_SMALL_A2A: the kernel also runs the
