@@ -16,17 +16,16 @@
 An XLA scatter into the packed layout ``[pages, S / p, p, W]`` cannot index
 the packed axis in place: XLA relayouts the whole cache to ``[rows, W]`` and
 back around it, two full-cache copies per cache per layer. This kernel
-instead rewrites only the pages that receive rows. A step of a token run
-(consecutive tokens of one request landing in one page) reads the page as
-32-bit words, merges the run's rows into their packing slots, and writes the
-page back over the aliased cache.
-
-All the caches a step writes at the same slots (K/V rows, index rows, the
-4-bit scale page) go through one kernel: one grid over the runs, one page
-of each cache per step (`write_fp4_caches`, `write_rows_many`).
+instead rewrites only the pages that receive rows: per token run
+(consecutive tokens of one request landing in one page) it copies the page in
+as 32-bit words, merges the run's rows into their packing slots and copies
+the page back over the aliased cache. One call writes every cache of a layer
+(K/V rows, index keys, scales) per run, with up to `_DEPTH` runs' copies in
+flight.
 """
 
 import functools
+from collections.abc import Sequence
 from typing import NamedTuple
 
 import jax
@@ -34,418 +33,646 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-from vllm_torchtpu.models.minimax_m3.experimental.kernels import msa_fp4
+from vllm_torchtpu.models.minimax_m3.experimental.kernels import msa_fp4, tight_vmem
 
 _UINT_BY_BITS = {16: jnp.uint16, 8: jnp.uint8}
-
-# Steps of at most this many tokens (decode, MTP verify, small prefill chunks)
-# write token by token, rows and 4-bit scale pages alike
-# (`_rows_by_token`): gathering max_runs x page_size rows per layer cost
-# 6 us per layer for 8 tokens in the b1 decode twin (j-3847708e), whatever
-# their width, and 0.12-0.17 ms per layer for the 312-456-token decode
-# batches of c48 / c64 (j-fd793d3b, j-7df0161c). A run then costs one merge
-# per token instead of one per page.
-_BY_TOKEN_MAX_TOKENS = 512
-# Lanes of the per-row scale bits `_rows_by_page` reads (one f32 tile).
-_SCALE_BLOCK_LANES = 128
-# Rows of a 32-bit sublane tile: by-page row blocks start at a multiple.
-_ROW_TILE = 8
-
-
-def _strided_rows(ref, start, count: int, stride: int, folds: int) -> jax.Array:
-    """Rows ``start, start + stride, ...`` (`count` of them) of a 32-bit
-    ``[R, 128 * folds]`` array held as ``[R * folds, 128]`` in `ref` (row
-    ``r``'s lanes ``[128 i, 128 (i + 1))`` at ref row ``r * folds + i``):
-    Mosaic's strided loads need 128-lane rows, as in `ragged_paged_attention` v3."""
-    return jnp.concatenate(
-        [
-            ref[pl.ds(start * folds + i, count, stride=stride * folds)]
-            for i in range(folds)
-        ],
-        axis=1,
-    )
+# Runs whose page copies are in flight at once: a run's merge is a few
+# hundred bundles, so its copies' latency, not their bytes, bounds a
+# one-run-at-a-time pipeline (~0.5 us per run and cache in the c48 twins,
+# j-efdac848). At 4 a 4-bit decode run still took ~0.37 us for a ~360-bundle
+# body (c48 decode twin j-c22c589e: 37 runs, 13.9 us per layer).
+_DEPTH = 8
+# Rows of an 8-bit sublane tile: row windows start at a multiple.
+_ROW_ALIGN = 32
+_LANES = 128
+# Batches `write_fp4_runs` stages whole in VMEM: (2G + 2) folds of
+# ``2S + T + 8`` 32-bit rows plus the bf16 keys, ~3 MiB at G = 2.
+_FP4_MAX_TOKENS = 512
 
 
-# Merges of one run into one page. Each gets the run's first and end slot,
-# its first token (by token) or first token - first slot (by page), the
-# cache's data refs, the page before the write and the aliased output page.
+class Rows(NamedTuple):
+    """One token row per slot of a packed ``[pages, S / p (+ 1), p, W]`` cache.
+
+    ``rows [T, W]`` are in the cache dtype, or uint8 nibbles below 16 with
+    ``bits=4`` (the 4-bit caches of `msa_fp4`, 8 slots per 32-bit word).
+    `scales` (f32 ``[T]``) go to the last word row of a page with folded
+    scales (`msa_fp4.scales_in_page`), lane = slot.
+    """
+
+    cache: jax.Array
+    rows: jax.Array
+    bits: int | None = None
+    scales: jax.Array | None = None
 
 
-def _rows_by_page(lo, hi, base, new_ref, *refs, bits: int, pad: int):
-    """``new_ref [(S + 8) * W / 128, 128]`` uint32: the run page's slot s at
-    row ``(base + pad) % 8 + s`` of the ``[S + 8, W]`` rows (`_strided_rows`);
-    with folded scales then ``[S + 8, lanes]`` uint32 scale bits of slot s on
-    every lane of the same row."""
-    scale_ref = refs[0] if len(refs) == 3 else None
-    page_ref, o_ref = refs[-2:]
-    rows, _, width = page_ref.shape[1:]
-    packing = 32 // bits
-    words = page_ref.bitcast(jnp.uint32)[0, :, 0, :]
-    row = jax.lax.broadcasted_iota(jnp.int32, (rows, width), 0)
-    data_rows = rows - 1 if scale_ref is not None else rows
-    off = (base + pad) % _ROW_TILE
-    for j in range(packing):
-        slot = row * packing + j
-        take = (slot >= lo) & (slot < hi)
-        keep = jnp.uint32(~(((1 << bits) - 1) << (bits * j)) & 0xFFFFFFFF)
-        # Slots j, p + j, ...: rows of the run's page at stride p.
-        new = _strided_rows(new_ref, off + j, data_rows, packing, width // 128)
-        if data_rows < rows:
-            new = jnp.pad(new, ((0, rows - data_rows), (0, 0)))
-        merged = (words & keep) | (new << jnp.uint32(bits * j))
-        words = jnp.where(take, merged, words)
-    if scale_ref is not None:  # last word row: one f32 scale per slot (lane)
-        lanes = scale_ref.shape[1]
-        # [1, lanes]: slot s's bits at lane s.
-        by_slot = scale_ref[pl.ds(off, lanes), :].T[:1]
-        if width > lanes:
-            by_slot = jnp.pad(by_slot, ((0, 0), (0, width - lanes)))
-        lane = jax.lax.broadcasted_iota(jnp.int32, (rows, width), 1)
-        take = (row == rows - 1) & (lane >= lo) & (lane < hi)
-        words = jnp.where(take, by_slot[:, :width], words)
-    o_ref.bitcast(jnp.uint32)[0, :, 0, :] = words
+class SlotValues(NamedTuple):
+    """Per-slot f32 ``values [T, n]`` into rows ``[row0, row0 + n)`` of an f32
+    ``[pages, rows, S]`` cache, lane = slot; the page's other rows keep their
+    values (a scale page shared by several layers)."""
+
+    cache: jax.Array
+    values: jax.Array
+    row0: int = 0
 
 
-def _rows_by_token(lo, hi, tok0, rows_ref, *refs, bits: int):
-    """`_rows_by_page` that merges a run's tokens one by one from the batch's
-    rows (``rows_ref [T, W]`` uint32, one value per word; with folded scales
-    then ``[T, W]`` uint32 scale bits per token), so no per-run page of rows
-    is gathered first."""
-    scale_ref = refs[0] if len(refs) == 3 else None
-    page_ref, o_ref = refs[-2:]
-    rows, _, width = page_ref.shape[1:]
-    packing = 32 // bits
-    row = jax.lax.broadcasted_iota(jnp.int32, (rows, width), 0)
-    lane = jax.lax.broadcasted_iota(jnp.int32, (rows, width), 1)
-
-    def put(i, words):
-        slot = lo + i
-        shift = (slot % packing * bits).astype(jnp.uint32)
-        keep = ~(jnp.uint32((1 << bits) - 1) << shift)
-        new = rows_ref[pl.ds(tok0 + i, 1), :]
-        words = jnp.where(
-            row == slot // packing, (words & keep) | (new << shift), words
-        )
-        if scale_ref is not None:  # last word row: the scale at lane = slot
-            take = (row == rows - 1) & (lane == slot)
-            words = jnp.where(take, scale_ref[pl.ds(tok0 + i, 1), :], words)
-        return words
-
-    words = page_ref.bitcast(jnp.uint32)[0, :, 0, :]
-    words = jax.lax.fori_loop(0, hi - lo, put, words)
-    o_ref.bitcast(jnp.uint32)[0, :, 0, :] = words
+class _RowsSpec(NamedTuple):
+    bits: int
+    folds: int  # 128-lane blocks of a row
+    data_rows: int  # word rows holding slots
+    scale_lane: int | None  # lane of the lane values holding folded scales
 
 
-def _slot_scales_by_token(lo, hi, tok0, values_ref, page_ref, o_ref, *, num_values):
-    """Per-slot values (lane = slot) of a run's tokens, one by one, into rows
-    ``[0, num_values)`` of its ``[1, rows, S]`` scale page; ``values_ref [T,
-    rows, S]`` f32: every token's values, broadcast over lanes."""
-    shape = page_ref.shape[1:]
-    row = jax.lax.broadcasted_iota(jnp.int32, shape, 0)
-    lane = jax.lax.broadcasted_iota(jnp.int32, shape, 1)
-
-    def put(i, page):
-        take = (lane == lo + i) & (row < num_values)
-        return jnp.where(take, values_ref[tok0 + i], page)
-
-    o_ref[0] = jax.lax.fori_loop(0, hi - lo, put, page_ref[0])
-
-
-def _slot_scales_by_page(lo, hi, base, values_ref, page_ref, o_ref, *, num_values, pad):
-    """A run's per-slot values into rows ``[0, num_values)`` of its scale
-    page, all at once: ``values_ref [S + 8, 128]`` f32 holds slot s's values
-    in lanes ``[0, n)`` of row ``(base + pad) % 8 + s``, transposed."""
-    rows, lanes = page_ref.shape[1:]
-    off = (base + pad) % _ROW_TILE
-    by_slot = values_ref[pl.ds(off, lanes), :].T[:rows]  # [rows, S]
-    row = jax.lax.broadcasted_iota(jnp.int32, (rows, lanes), 0)
-    lane = jax.lax.broadcasted_iota(jnp.int32, (rows, lanes), 1)
-    take = (row < num_values) & (lane >= lo) & (lane < hi)
-    o_ref[0] = jnp.where(take, by_slot, page_ref[0])
+class _ValuesSpec(NamedTuple):
+    num_values: int  # lanes [row0, row0 + num_values) of the lane values
+    row0: int = 0  # = their first row in the page
 
 
 def _kernel(
     # Scalar prefetch
     num_runs_ref,  # [1]
-    run_page_ref,  # [R + 1] page of each run (padding runs repeat the last one)
-    run_lo_ref,  # [R + 1] first slot of each run within its page
-    run_hi_ref,  # [R + 1] one past the last slot
-    run_x_ref,  # [R + 1] by token: first token; by page: first token - first slot
-    # Per cache: its data inputs, then its page before the write; then the
-    # output pages, aliased with the caches.
+    run_page_ref,  # [R] page of each run
+    run_lo_ref,  # [R] first slot of each run within its page
+    run_hi_ref,  # [R] one past the last slot
+    run_tok0_ref,  # [R] first token of each run
     *refs,
-    merges: tuple,  # per cache: (number of data inputs, merge)
+    specs: tuple,
+    page_size: int,
+    num_tokens: int,
+    window: int,
+    has_lanes: bool,
+    stage=None,
 ):
-    num_in = sum(n + 1 for n, _ in merges)
-    ins, outs = refs[:num_in], refs[num_in:]
-    run = pl.program_id(0)
-    active = run < num_runs_ref[0]
+    """In (HBM): each `Rows` target's rows ``[T, W]`` as unsigned ints of its
+    slot width (8 bits for 4-bit slots), the lane values ``[T, 128]`` (if
+    any), then the caches; out: the caches, aliased.
 
-    @pl.when(active)
-    def _():
-        lo, hi, x = run_lo_ref[run], run_hi_ref[run], run_x_ref[run]
-        i = 0
-        for (n, merge), o_ref in zip(merges, outs):
-            merge(lo, hi, x, *ins[i : i + n + 1], o_ref)
-            i += n + 1
+    A run's tokens ``tok0 + i`` take slots ``lo + i`` of its page: slot ``s``
+    reads batch row ``tok0 - lo + s``. Each run copies in a `window` of
+    ``S + 32`` batch rows (the whole batch, if shorter) holding all of its
+    tokens (clamped into the batch; rows past its tokens are never selected),
+    widened to 32 bits at row ``S`` of a ``[W / 128, 2S + window + 8, 128]``
+    staging buffer (Mosaic's strided loads need 32-bit 128-lane rows), so
+    slot 0's row there is ``S + tok0 - lo - start`` >= 1.
 
-    # With no run at all the output pages must still be written back
-    # unchanged (a static grid's later padding steps revisit the last run's
-    # pages and leave their already written output blocks alone).
-    @pl.when(jnp.logical_and(jnp.logical_not(active), run == 0))
-    def _():
-        i = 0
-        for (n, _), o_ref in zip(merges, outs):
-            o_ref[...] = ins[i + n][...]
-            i += n + 1
+    With `stage` there are no row inputs and the batch is one window:
+    ``stage(staging, lane_window)`` fills slot 0 of both once, before the
+    first merge, and runs copy only their pages."""
+    num_rows = sum(isinstance(s, _RowsSpec) for s in specs)
+    staged = stage is not None
+    it = iter(refs)
+    words_hbm = [] if staged else [next(it) for _ in range(num_rows)]
+    lanes_hbm = next(it) if has_lanes and not staged else None
+    for _ in specs:  # the aliased inputs: `caches` below are the same buffers
+        next(it)
+    caches = [next(it) for _ in specs]
+    windows = [] if staged else [next(it) for _ in range(num_rows)]
+    staging = [next(it) for _ in range(num_rows)]
+    lane_window = next(it) if has_lanes else None
+    in_bufs = [next(it) for _ in specs]
+    out_bufs = [next(it) for _ in specs]
+    in_sem, out_sem = next(it), next(it)
+
+    def placement(r):  # start is 0 when the window is the whole batch
+        base = run_tok0_ref[r] - run_lo_ref[r]
+        start = jnp.minimum(
+            jnp.maximum(base, 0) // _ROW_ALIGN * _ROW_ALIGN, num_tokens - window
+        )
+        return pl.multiple_of(start, _ROW_ALIGN), page_size + base - start
+
+    def in_copies(r, slot):
+        start, _ = placement(r)
+        page = run_page_ref[r]
+        rows = pl.ds(start, window)
+        copies = [
+            pltpu.make_async_copy(w.at[rows], buf.at[slot], in_sem.at[slot])
+            for w, buf in zip(words_hbm, windows)
+        ]
+        if has_lanes and not staged:
+            copies.append(
+                pltpu.make_async_copy(
+                    lanes_hbm.at[rows],
+                    lane_window.at[slot, pl.ds(page_size, window)],
+                    in_sem.at[slot],
+                )
+            )
+        copies += [
+            pltpu.make_async_copy(cache.at[page], buf.at[slot], in_sem.at[slot])
+            for cache, buf in zip(caches, in_bufs)
+        ]
+        return copies
+
+    def out_copies(r, slot):
+        page = run_page_ref[r]
+        return [
+            pltpu.make_async_copy(buf.at[slot], cache.at[page], out_sem.at[slot])
+            for cache, buf in zip(caches, out_bufs)
+        ]
+
+    def merge(r, slot):
+        lo, hi = run_lo_ref[r], run_hi_ref[r]
+        _, row0 = placement(r)
+        # [lane value, slot]: the run's lane values, one row per value.
+        by_slot = None
+        if has_lanes:
+            lane_rows = lane_window.at[0 if staged else slot]
+            by_slot = lane_rows[pl.ds(row0, page_size), :].T
+        staging_left = iter(staging)
+        windows_left = iter(windows)
+        for spec, in_buf, out_buf in zip(specs, in_bufs, out_bufs):
+            if isinstance(spec, _ValuesSpec):
+                page = in_buf[slot]
+                rows, lanes = page.shape
+                row = jax.lax.broadcasted_iota(jnp.int32, page.shape, 0)
+                lane = jax.lax.broadcasted_iota(jnp.int32, page.shape, 1)
+                take = (row < spec.row0 + spec.num_values) & (lane >= lo) & (lane < hi)
+                if spec.row0:
+                    take &= row >= spec.row0
+                values = pltpu.bitcast(by_slot[:rows], jnp.float32)
+                out_buf[slot] = jnp.where(take, values, page)
+                continue
+            buf = next(staging_left)
+            if not staged:
+                new_rows = next(windows_left)[slot].astype(jnp.uint32)
+                if spec.bits == 4:
+                    new_rows = new_rows & 0xF
+                for f in range(spec.folds):
+                    buf[f, pl.ds(page_size, window)] = new_rows[
+                        :, f * _LANES : (f + 1) * _LANES
+                    ]
+            words = in_buf.bitcast(jnp.uint32)[slot, :, 0, :]
+            rows, width = words.shape
+            packing = 32 // spec.bits
+            row = jax.lax.broadcasted_iota(jnp.int32, (rows, width), 0)
+            for j in range(packing):
+                slot_j = row * packing + j  # past the data rows: >= S, never taken
+                take = (slot_j >= lo) & (slot_j < hi)
+                keep = jnp.uint32(
+                    ~(((1 << spec.bits) - 1) << (spec.bits * j)) & 0xFFFFFFFF
+                )
+                # Slots j, p + j, ...: rows at stride p.
+                new = jnp.concatenate(
+                    [
+                        buf.at[f][pl.ds(row0 + j, spec.data_rows, stride=packing)]
+                        for f in range(spec.folds)
+                    ],
+                    axis=1,
+                )
+                if spec.data_rows < rows:
+                    new = jnp.pad(new, ((0, rows - spec.data_rows), (0, 0)))
+                merged = (words & keep) | (new << jnp.uint32(spec.bits * j))
+                words = jnp.where(take, merged, words)
+            if spec.scale_lane is not None:  # last word row: one scale per slot (lane)
+                bits = by_slot[spec.scale_lane : spec.scale_lane + 1]
+                if width > _LANES:
+                    bits = jnp.pad(bits, ((0, 0), (0, width - _LANES)))
+                lane = jax.lax.broadcasted_iota(jnp.int32, (rows, width), 1)
+                take = (row == rows - 1) & (lane >= lo) & (lane < hi)
+                words = jnp.where(take, bits[:, :width], words)
+            out_buf.bitcast(jnp.uint32)[slot, :, 0, :] = words
+
+    num_runs = num_runs_ref[0]
+
+    def start(r, slot):
+        for c in in_copies(r, slot):
+            c.start()
+
+    for i in range(_DEPTH):
+        pl.when(i < num_runs)(functools.partial(start, i, i))
+    if staged:  # behind the first runs' page copies
+        pl.when(num_runs > 0)(functools.partial(stage, staging, lane_window))
+
+    def body(r, carry):
+        slot = r % _DEPTH
+        for c in in_copies(r, slot):
+            c.wait()
+
+        @pl.when(r >= _DEPTH)
+        def _():  # the out buffer's previous run
+            for c in out_copies(r - _DEPTH, slot):
+                c.wait()
+
+        merge(r, slot)
+        for c in out_copies(r, slot):
+            c.start()
+
+        pl.when(r + _DEPTH < num_runs)(functools.partial(start, r + _DEPTH, slot))
+
+        return carry
+
+    jax.lax.fori_loop(0, num_runs, body, 0)
+
+    def drain(r, carry):
+        for c in out_copies(r, r % _DEPTH):
+            c.wait()
+        return carry
+
+    jax.lax.fori_loop(jnp.maximum(num_runs - _DEPTH, 0), num_runs, drain, 0)
 
 
-class _Write(NamedTuple):
-    """One cache a step writes: rows (``bits`` per slot, optionally folded
-    f32 `scales [T]`) or, with ``bits=None``, f32 slot values ``[T, n]``
-    into rows ``[0, n)`` of a ``[pages, rows, S]`` scale page."""
+def _runs_kernel(pages_ref, slots_ref, *refs, num_pages: int, max_runs: int, **kw):
+    """`_kernel` with the token runs (`token_runs`) found in the kernel: a
+    scalar pass over the tokens' ``(page, slot)`` (SMEM) fills the run
+    tables in SMEM scratch, then the run loop reads them. The last five
+    refs are those tables (count, page, first slot, end slot, first token)."""
+    *refs, n_ref, page_ref, lo_ref, hi_ref, tok0_ref = refs
+    num_tokens = pages_ref.shape[0]
 
-    cache: jax.Array
-    data: jax.Array
-    bits: int | None = None
-    scales: jax.Array | None = None
+    def token(t, carry):
+        n, prev_page, prev_slot, live = carry
+        page, slot = pages_ref[t], slots_ref[t]
+        valid = (page >= 0) & (page < num_pages)
+        start = valid & ((page != prev_page) | (slot != prev_slot + 1))
+        new = start & (n < max_runs)
+        # `live`: the token's run is recorded (runs past `max_runs` are not).
+        live = jnp.where(start, new, live)
+        r = jnp.where(new, n, n - 1)
+
+        @pl.when(new)
+        def _():
+            page_ref[r] = page
+            lo_ref[r] = slot
+            tok0_ref[r] = t
+
+        @pl.when(valid & live)
+        def _():  # one past the run's last token's slot so far
+            hi_ref[r] = slot + 1
+
+        return n + new.astype(jnp.int32), page, slot, live
+
+    n, _, _, _ = jax.lax.fori_loop(
+        0,
+        num_tokens,
+        token,
+        (jnp.int32(0), jnp.int32(-1), jnp.int32(-2), jnp.bool_(False)),
+        unroll=8,  # a decode request's 8 rows per loop step
+    )
+    n_ref[0] = n
+    _kernel(n_ref, page_ref, lo_ref, hi_ref, tok0_ref, *refs, **kw)
 
 
-def _rows_operands(w: _Write, by_token: bool):
-    """Data inputs, their specs and the merge of a rows write."""
-    _, rows_per_page, _, width = w.cache.shape
-    bits = w.bits
-    assert bits is not None, "a rows write has bits"
-    packing = 32 // bits
-    folded = w.scales is not None
+def _window(page_size: int) -> int:
+    """Batch rows a run copies: its page's slots and the alignment slack,
+    a multiple of `_ROW_ALIGN` so that a window clamped to the batch's end
+    starts aligned too."""
+    return -(-page_size // _ROW_ALIGN) * _ROW_ALIGN + _ROW_ALIGN
+
+
+def _slot_words(target: Rows) -> tuple[jax.Array, _RowsSpec, int]:
+    """A `Rows` target's rows ``[T, W]`` as unsigned ints of its slot width
+    (uint8 nibbles for 4-bit slots; the kernel widens a run's window to 32
+    bits, so XLA moves the rows at their own width), its spec (no scale lane
+    yet) and its page's slot count."""
+    cache = target.cache
+    _, rows_per_page, word_bytes, width = cache.shape
+    bits = target.bits or 32 // word_bytes
+    folded = target.scales is not None
     if folded and not (
-        bits == 4 and msa_fp4.scales_in_page(rows_per_page, w.cache.dtype)
+        bits == 4 and msa_fp4.scales_in_page(rows_per_page, cache.dtype)
     ):
         raise ValueError(
-            f"scales need a 4-bit cache with a scale row, got {w.cache.shape}"
+            f"scales need a 4-bit cache with a scale row, got {cache.shape}"
         )
-    page_size = (rows_per_page - 1 if folded else rows_per_page) * packing
-    num_tokens = w.data.shape[0]
+    if width % _LANES:
+        raise ValueError(f"cache rows must be whole 128-lane blocks, got {cache.shape}")
     if bits == 4:
-        word_bits = w.data.astype(jnp.uint32) & 0xF
+        words = target.rows.astype(jnp.uint8)
     else:
-        word_bits = jax.lax.bitcast_convert_type(w.data, _UINT_BY_BITS[bits]).astype(
-            jnp.uint32
-        )
-    scale_bits = None
-    if folded:
-        assert w.scales is not None
-        scale_bits = jax.lax.bitcast_convert_type(
-            w.scales.astype(jnp.float32), jnp.uint32
-        )
-    if by_token:
-        tokens_block = pl.BlockSpec((num_tokens, width), lambda r, *_: (0, 0))
-        data = [word_bits]
-        if folded:  # each token's scale bits on every lane
-            assert scale_bits is not None
-            data.append(jnp.broadcast_to(scale_bits[:, None], (num_tokens, width)))
-        merge = functools.partial(_rows_by_token, bits=bits)
-        return data, [tokens_block] * len(data), merge
-    # Each run reads its page's worth of rows straight from the batch, padded
-    # by a page each side so that slot s of the run's page is row
-    # tok0 - lo + s + S: no [runs, S, W] gather of rows (and of the scale
-    # bits) is built first (XLA gathers of 0.06-0.16 ms per write at 8K
-    # tokens, the 4-bit scale-bit element gather 0.1 ms, c48 twin j-b0a2e4d7).
-    # Blocks start at the row tile below; the merge reads from row0 % tile.
-    tile = _ROW_TILE
-    padded = jnp.pad(word_bits, ((page_size, page_size + tile), (0, 0)))
-    data = [padded.reshape(-1, 128)]  # row r's 128-lane blocks consecutive
-
-    def block(lanes, folds=1):
-        return pl.BlockSpec(
-            (pl.Element((page_size + tile) * folds), pl.Element(lanes)),
-            lambda r, n, run_page, lo, hi, base: (
-                pl.multiple_of((_at(base, r) + page_size) // tile * tile * folds, tile),
-                0,
-            ),
-        )
-
-    specs = [block(128, width // 128)]
-    if folded:  # each token's scale bits on every lane, read as the rows
-        # The merge reads a lane tile of rows from within the page's block.
-        assert page_size >= _SCALE_BLOCK_LANES, page_size
-        assert scale_bits is not None
-        data.append(
-            jnp.broadcast_to(
-                jnp.pad(scale_bits, (page_size, page_size + tile))[:, None],
-                (num_tokens + 2 * page_size + tile, _SCALE_BLOCK_LANES),
-            )
-        )
-        specs.append(block(_SCALE_BLOCK_LANES))
-    return data, specs, functools.partial(_rows_by_page, bits=bits, pad=page_size)
+        words = jax.lax.bitcast_convert_type(target.rows, _UINT_BY_BITS[bits])
+    data_rows = rows_per_page - 1 if folded else rows_per_page
+    spec = _RowsSpec(bits, width // _LANES, data_rows, None)
+    return words, spec, data_rows * 32 // bits
 
 
-def _slot_scales_operands(w: _Write, by_token: bool):
-    """Data inputs, their specs and the merge of a scale-page write. Small
-    batches go token by token: XLA's scatter cost 0.1 ms per layer for a c48
-    decode batch (j-fd793d3b); larger ones page by page, each run reading
-    its page's worth of value rows straight from the batch: XLA's scatter
-    there passed over the whole scale cache, 0.11-0.18 ms per layer at 8K
-    tokens (c48 / c64 twins, j-b0a2e4d7, j-f1b20471)."""
-    num_tokens, num_values = w.data.shape
-    _, rows, lanes = w.cache.shape
-    values = w.data.astype(jnp.float32)
-    if by_token:
-        padded = jnp.pad(values, ((0, 0), (0, rows - num_values)))
-        broadcast = jnp.broadcast_to(padded[:, :, None], (num_tokens, rows, lanes))
-        spec = pl.BlockSpec((num_tokens, rows, lanes), lambda r, *_: (0, 0, 0))
-        merge = functools.partial(_slot_scales_by_token, num_values=num_values)
-        return [broadcast], [spec], merge
-    tile = _ROW_TILE
-    padded = jnp.pad(
-        values, ((lanes, lanes + tile), (0, _SCALE_BLOCK_LANES - num_values))
-    )
-    spec = pl.BlockSpec(
-        (pl.Element(lanes + tile), pl.Element(_SCALE_BLOCK_LANES)),
-        lambda r, n, run_page, lo, hi, base: (
-            pl.multiple_of((_at(base, r) + lanes) // tile * tile, tile),
-            0,
-        ),
-    )
-    merge = functools.partial(_slot_scales_by_page, num_values=num_values, pad=lanes)
-    return [padded], [spec], merge
-
-
-def _page_block(cache: jax.Array) -> pl.BlockSpec:
-    trailing = (0,) * (cache.ndim - 1)
-    return pl.BlockSpec(
-        (1, *cache.shape[1:]),
-        lambda r, n, run_page, *_: (_at(run_page, r), *trailing),
-    )
-
-
-def _grid(num_runs: jax.Array, max_runs: int, traced_grid: bool) -> tuple:
-    """One grid step per run (`traced_grid`), else `max_runs` steps of which
-    those past `num_runs` write nothing. A traced grid keeps one step when
-    there is no run, which writes the pages back unchanged (`_kernel`'s
-    ``run == 0`` branch)."""
-    return (jnp.maximum(num_runs, 1),) if traced_grid else (max_runs,)
-
-
-def _at(ref, r):
-    """Entry `r` of a run array, clamped to its last (padding) entry: the
-    pipeline evaluates the index maps of the step after the last one."""
-    return ref[jnp.minimum(r, ref.shape[0] - 1)]
-
-
-def _write(
-    writes: list[_Write],
+def write_runs(
+    targets: Sequence[Rows | SlotValues],
     pages: jax.Array,
     slots: jax.Array,
     *,
     max_runs: int,
-    traced_grid: bool,
-    interpret: bool,
-    name: str,
+    interpret: bool = False,
+    runs_in_kernel: bool = False,
 ) -> list[jax.Array]:
-    """Every write of `writes` at ``(pages[t], slots[t])`` in one kernel."""
-    num_pages = writes[0].cache.shape[0]
-    num_runs, run_page, run_lo, run_hi, run_tok0 = token_runs(
-        pages, slots, num_pages, max_runs
+    """Write token ``t``'s rows / values of every target at ``(pages[t],
+    slots[t])`` of its cache; returns the caches in `targets` order.
+    `runs_in_kernel`: the kernel finds the token runs itself (`_runs_kernel`)
+    instead of XLA (`token_runs`); the same writes.
+
+    The caches share the page geometry (same pages, slots per page). Tokens
+    with a page outside the caches are dropped. Consecutive tokens of a run
+    must take consecutive slots of one page, as a request's new tokens do;
+    a run boundary is wherever that breaks, and no two runs may share a page
+    (the kernel copies a run's page in while earlier runs' pages are still
+    being written back; tokens map to pages by whole blocks, so a request's
+    tokens in one page are one run).
+    `max_runs` bounds the number of runs (see `max_write_runs`).
+    """
+    num_tokens = pages.shape[0]
+    num_pages = targets[0].cache.shape[0]
+    if any(t.cache.shape[0] != num_pages for t in targets):
+        raise ValueError("write_runs targets must share their pages")
+    if not runs_in_kernel:
+        num_runs, run_page, run_lo, run_hi, run_tok0 = token_runs(
+            pages, slots, num_pages, max_runs
+        )
+    words, specs, scale_lanes = [], [], []
+    lane_values = None
+    page_size = None
+    for target in targets:
+        if isinstance(target, SlotValues):
+            if lane_values is not None:
+                raise ValueError("write_runs takes at most one SlotValues target")
+            n = target.values.shape[1]
+            if target.row0 + n > min(target.cache.shape[1], _LANES):
+                raise ValueError(
+                    f"rows [{target.row0}, {target.row0 + n}) past the "
+                    f"{target.cache.shape[1]} rows of {target.cache.shape}"
+                )
+            specs.append(_ValuesSpec(n, target.row0))
+            lane_values = jax.lax.bitcast_convert_type(
+                target.values.astype(jnp.float32), jnp.uint32
+            )
+            if target.row0:  # value i at lane (= page row) row0 + i
+                lane_values = jnp.pad(lane_values, ((0, 0), (target.row0, 0)))
+            size = target.cache.shape[2]
+        else:
+            w, spec, size = _slot_words(target)
+            if target.scales is not None:  # folded scales from the last lanes down
+                lane = _LANES - 1 - len(scale_lanes)
+                bits = jax.lax.bitcast_convert_type(
+                    target.scales.astype(jnp.float32), jnp.uint32
+                )
+                scale_lanes.append((lane, bits))
+                spec = spec._replace(scale_lane=lane)
+            words.append(w)
+            specs.append(spec)
+        if page_size not in (None, size):
+            raise ValueError("write_runs targets must share their page size")
+        page_size = size
+    has_lanes = lane_values is not None or bool(scale_lanes)
+    if has_lanes and page_size != _LANES:
+        raise ValueError(f"per-slot values need {_LANES}-slot pages, got {page_size}")
+    padded = max(-(-num_tokens // _ROW_ALIGN) * _ROW_ALIGN, _ROW_ALIGN)
+    # A batch shorter than a window is every run's window: no rows to pad.
+    window = min(_window(page_size), padded)
+    pad = ((0, padded - num_tokens), (0, 0))
+    inputs = [jnp.pad(w, pad) for w in words]
+    if has_lanes:  # one elementwise fusion: no column concatenates
+        if lane_values is None:
+            lanes = jnp.zeros((num_tokens, _LANES), jnp.uint32)
+        else:
+            lanes = jnp.pad(lane_values, ((0, 0), (0, _LANES - lane_values.shape[1])))
+        lane = jnp.arange(_LANES, dtype=jnp.int32)
+        for i, bits in scale_lanes:
+            lanes = jnp.where(lane == i, bits[:, None], lanes)
+        inputs.append(jnp.pad(lanes, pad))
+    caches = [t.cache for t in targets]
+    buffer_rows = 2 * page_size + window + 8
+    scratch = [pltpu.VMEM((_DEPTH, window) + w.shape[1:], w.dtype) for w in words]
+    scratch += [
+        pltpu.VMEM((w.shape[1] // _LANES, buffer_rows, _LANES), jnp.uint32)
+        for w in words
+    ]
+    if has_lanes:
+        scratch.append(pltpu.VMEM((_DEPTH, buffer_rows, _LANES), jnp.uint32))
+    pages_scratch = [pltpu.VMEM((_DEPTH,) + c.shape[1:], c.dtype) for c in caches]
+    scratch += pages_scratch + pages_scratch
+    scratch += [pltpu.SemaphoreType.DMA((_DEPTH,))] * 2
+    vmem_bytes = sum(
+        (_DEPTH * window * w.dtype.itemsize + buffer_rows * 4) * w.shape[1]
+        for w in words
     )
-    by_token = pages.shape[0] <= _BY_TOKEN_MAX_TOKENS
-    run_x = run_tok0 if by_token else run_tok0 - run_lo
-    inputs, in_specs, merges, aliases = [], [], [], {}
-    for k, w in enumerate(writes):
-        if w.cache.shape[0] != num_pages:
-            raise ValueError(f"caches of {num_pages} and {w.cache.shape[0]} pages")
-        operands = _slot_scales_operands if w.bits is None else _rows_operands
-        data, specs, merge = operands(w, by_token)
-        inputs += data
-        in_specs += specs
-        aliases[5 + len(inputs)] = k  # after the 5 scalar-prefetch operands
-        inputs.append(w.cache)
-        in_specs.append(_page_block(w.cache))
-        merges.append((len(data), merge))
-    return pl.pallas_call(
-        functools.partial(_kernel, merges=tuple(merges)),
+    vmem_bytes += _DEPTH * buffer_rows * _LANES * 4 * has_lanes
+    vmem_bytes += 2 * sum(_DEPTH * c[0].size * c.dtype.itemsize for c in caches)
+    any_spec = pl.BlockSpec(memory_space=pl.ANY)
+    kernel_kw = dict(
+        specs=tuple(specs),
+        page_size=page_size,
+        num_tokens=padded,
+        window=window,
+        has_lanes=has_lanes,
+    )
+    if runs_in_kernel:
+        kernel = functools.partial(
+            _runs_kernel, num_pages=num_pages, max_runs=max_runs, **kernel_kw
+        )
+        scalars = (pages.astype(jnp.int32), slots.astype(jnp.int32))
+        scratch += [pltpu.SMEM((1,), jnp.int32)] + [
+            pltpu.SMEM((max_runs,), jnp.int32) for _ in range(4)
+        ]
+    else:
+        kernel = functools.partial(_kernel, **kernel_kw)
+        scalars = (num_runs[None], run_page, run_lo, run_hi, run_tok0)
+    first_cache = len(scalars) + len(inputs)
+    return tight_vmem.pallas_call(
+        kernel,
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=len(scalars),
+            grid=(1,),
+            in_specs=[any_spec] * (len(inputs) + len(caches)),
+            out_specs=[any_spec] * len(caches),
+            scratch_shapes=scratch,
+        ),
+        out_shape=[jax.ShapeDtypeStruct(c.shape, c.dtype) for c in caches],
+        input_output_aliases={first_cache + i: i for i in range(len(caches))},
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=("arbitrary",),
+            vmem_limit_bytes=max(32 << 20, vmem_bytes + (16 << 20)),
+        ),
+        interpret=interpret,
+        name="minimax_m3_msa_write_runs",
+    )(*scalars, *inputs, *caches)
+
+
+def _hadamard(n: int) -> jax.Array:
+    """`msa_fp4.hadamard` (``H[i, j] = (-1)^popcount(i & j)``) built in-kernel."""
+    i = jax.lax.broadcasted_iota(jnp.int32, (n, n), 0)
+    v = i & jax.lax.broadcasted_iota(jnp.int32, (n, n), 1)
+    shift = 1
+    while shift < n:
+        v ^= v >> shift
+        shift *= 2
+    return jnp.where((v & 1) == 1, -1.0, 1.0).astype(jnp.bfloat16)
+
+
+def _quantize(x: jax.Array) -> tuple[jax.Array, jax.Array]:
+    """`msa_fp4.quantize` of f32 rows, bit for bit: (uint32 nibbles, f32
+    ``[T, 1]`` scales)."""
+    amax = jnp.max(jnp.abs(x), axis=-1, keepdims=True)
+    scale = amax / msa_fp4.INT4_MAX
+    inv = jnp.where(amax > 0, msa_fp4.INT4_MAX / jnp.where(amax > 0, amax, 1.0), 0.0)
+    q = jnp.clip(jnp.round(x * inv), -msa_fp4.INT4_MAX, msa_fp4.INT4_MAX)
+    return (q.astype(jnp.int32) & 0xF).astype(jnp.uint32), scale
+
+
+def _fp4_kernel(*refs, row0: int, **kw):
+    """`_kernel` over `write_fp4`'s three caches, rotating and quantizing
+    the step's keys in the kernel (`stage`) instead of in XLA: K/V nibbles of
+    head ``g`` into folds ``2g`` / ``2g + 1``, their scales into lanes
+    ``row0 + 2g`` / ``row0 + 2g + 1``, index-key nibbles into the index
+    staging and its scale into lane 127 (`write_fp4`'s targets)."""
+    run_tables, (k_hbm, v_hbm, ik_hbm), refs = refs[:5], refs[5:8], refs[8:]
+    caches = refs[:6]  # aliased inputs, then outputs
+    k_buf, v_buf, ik_buf, sem = refs[6:10]
+    page_size = kw["page_size"]
+
+    def stage(staging, lane_window):
+        copies = [
+            pltpu.make_async_copy(src, dst, sem.at[0])
+            for src, dst in ((k_hbm, k_buf), (v_hbm, v_buf), (ik_hbm, ik_buf))
+        ]
+        for c in copies:
+            c.start()
+        for c in copies:
+            c.wait()
+        num_tokens, width = ik_buf.shape
+        h = _hadamard(width)
+        rows = pl.ds(page_size, num_tokens)
+        lane = jax.lax.broadcasted_iota(jnp.int32, (num_tokens, _LANES), 1)
+        lanes = jnp.zeros((num_tokens, _LANES), jnp.uint32)
+
+        def rotated(x):
+            return jnp.dot(x, h, preferred_element_type=jnp.float32)
+
+        for g in range(k_buf.shape[1] // width):
+            for j, buf in enumerate((k_buf, v_buf)):
+                nib, scale = _quantize(rotated(buf[:, g * width : (g + 1) * width]))
+                staging[0][2 * g + j, rows] = nib
+                bits = pltpu.bitcast(scale, jnp.uint32)
+                lanes = jnp.where(lane == row0 + 2 * g + j, bits, lanes)
+        nib, scale = _quantize(rotated(ik_buf[...]))
+        staging[1][0, rows] = nib
+        lanes = jnp.where(lane == _LANES - 1, pltpu.bitcast(scale, jnp.uint32), lanes)
+        lane_window[0, rows, :] = lanes
+
+    _kernel(*run_tables, *caches, *refs[10:], stage=stage, **kw)
+
+
+def fp4_fits(kv_cache, scale_pages, row0, k, v, index_k) -> bool:
+    """Whether `write_fp4_runs` takes these writes: a decode-sized batch of
+    whole bf16 tiles, 128-wide bf16 heads, the K/V scale rows inside the page."""
+    num_tokens, num_heads, width = k.shape
+    return (
+        0 < num_tokens <= _FP4_MAX_TOKENS
+        and num_tokens % 16 == 0
+        and width == index_k.shape[-1] == _LANES
+        and all(x.dtype == jnp.bfloat16 for x in (k, v, index_k))
+        and row0 + 2 * num_heads <= min(scale_pages.shape[1], _LANES)
+    )
+
+
+def write_fp4_runs(
+    kv_cache: jax.Array,
+    index_cache: jax.Array,
+    scale_pages: jax.Array,
+    row0: int,
+    k: jax.Array,
+    v: jax.Array,
+    index_k: jax.Array,
+    pages: jax.Array,
+    slots: jax.Array,
+    *,
+    max_runs: int,
+    interpret: bool = False,
+) -> list[jax.Array]:
+    """`write_runs` of `msa.write_fp4`'s targets (``Rows(kv_cache, K/V
+    nibbles)``, ``Rows(index_cache, index nibbles, 4, index scales)``,
+    ``SlotValues(scale_pages, K/V scales, row0)``) from the bf16 ``k`` / ``v``
+    ``[T, G, D]`` and ``index_k [T, D]``, rotated and quantized in the kernel:
+    the same cache bytes. For a batch that `fp4_fits`."""
+    num_tokens, num_heads, width = k.shape
+    num_pages, rows_per_page = kv_cache.shape[:2]
+    page_size = rows_per_page * 32 // 4
+    if not fp4_fits(kv_cache, scale_pages, row0, k, v, index_k):
+        raise ValueError(
+            f"write_fp4_runs takes <= {_FP4_MAX_TOKENS} tokens (a multiple of 16) "
+            f"of bf16 {_LANES}-wide heads, got k {k.shape} {k.dtype}"
+        )
+    specs = (
+        _RowsSpec(4, 2 * num_heads, rows_per_page, None),
+        _RowsSpec(4, 1, msa_fp4.data_rows(index_cache.shape[1]), _LANES - 1),
+        _ValuesSpec(2 * num_heads, row0),
+    )
+    caches = [kv_cache, index_cache, scale_pages]
+    buffer_rows = 2 * page_size + num_tokens + 8
+    inputs = [k.reshape(num_tokens, -1), v.reshape(num_tokens, -1), index_k]
+    pages_scratch = [pltpu.VMEM((_DEPTH,) + c.shape[1:], c.dtype) for c in caches]
+    scratch = [pltpu.VMEM(x.shape, x.dtype) for x in inputs]
+    scratch += [pltpu.SemaphoreType.DMA((1,))]
+    scratch += [
+        pltpu.VMEM((2 * num_heads, buffer_rows, _LANES), jnp.uint32),
+        pltpu.VMEM((1, buffer_rows, _LANES), jnp.uint32),
+        pltpu.VMEM((1, buffer_rows, _LANES), jnp.uint32),
+    ]
+    scratch += pages_scratch + pages_scratch
+    scratch += [pltpu.SemaphoreType.DMA((_DEPTH,))] * 2
+    vmem_bytes = sum(x.size * x.dtype.itemsize for x in inputs)
+    vmem_bytes += (2 * num_heads + 2) * buffer_rows * _LANES * 4
+    vmem_bytes += 2 * sum(_DEPTH * c[0].size * c.dtype.itemsize for c in caches)
+    kernel = functools.partial(
+        _fp4_kernel,
+        row0=row0,
+        specs=specs,
+        page_size=page_size,
+        num_tokens=num_tokens,
+        window=num_tokens,
+        has_lanes=True,
+    )
+    # XLA's run tables: every layer's write of a step shares one computation
+    # (the same pages), and the kernel starts its page copies on entry.
+    num_runs, *run_tables = token_runs(pages, slots, num_pages, max_runs)
+    any_spec = pl.BlockSpec(memory_space=pl.ANY)
+    first_cache = 5 + len(inputs)
+    return tight_vmem.pallas_call(
+        kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=5,
-            grid=_grid(num_runs, max_runs, traced_grid),
-            in_specs=in_specs,
-            out_specs=[_page_block(w.cache) for w in writes],
+            grid=(1,),
+            in_specs=[any_spec] * (len(inputs) + len(caches)),
+            out_specs=[any_spec] * len(caches),
+            scratch_shapes=scratch,
         ),
-        out_shape=[jax.ShapeDtypeStruct(w.cache.shape, w.cache.dtype) for w in writes],
-        input_output_aliases=aliases,
-        compiler_params=pltpu.CompilerParams(dimension_semantics=("arbitrary",)),
+        out_shape=[jax.ShapeDtypeStruct(c.shape, c.dtype) for c in caches],
+        input_output_aliases={first_cache + i: i for i in range(len(caches))},
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=("arbitrary",),
+            vmem_limit_bytes=max(32 << 20, vmem_bytes + (16 << 20)),
+        ),
         interpret=interpret,
-        name=name,
-    )(num_runs[None], run_page, run_lo, run_hi, run_x, *inputs)
-
-
-@functools.partial(jax.jit, static_argnames=("max_runs", "traced_grid", "interpret"))
-def write_slot_scales(
-    scale_cache: jax.Array,
-    values: jax.Array,
-    pages: jax.Array,
-    slots: jax.Array,
-    *,
-    max_runs: int,
-    traced_grid: bool = True,
-    interpret: bool = False,
-) -> jax.Array:
-    """Write f32 ``values [T, n]`` into rows ``[0, n)`` of the ``[pages, rows,
-    S]`` scale cache at ``(pages[t], lane slots[t])``; runs as `write_rows`."""
-    (out,) = _write(
-        [_Write(scale_cache, values)],
-        pages,
-        slots,
-        max_runs=max_runs,
-        traced_grid=traced_grid,
-        interpret=interpret,
-        name="minimax_m3_msa_write_slot_scales",
-    )
-    return out
+        name="minimax_m3_msa_write_runs",
+    )(num_runs[None], *run_tables, *inputs, *caches)
 
 
 def token_runs(pages: jax.Array, slots: jax.Array, num_pages: int, max_runs: int):
-    """Token runs: maximal spans of consecutive tokens writing one page.
+    """Token runs: maximal spans of consecutive tokens writing one page;
+    ``(count, page, first slot, end slot, first token)`` (unset past `count`).
 
-    Returns ``num_runs`` and ``[max_runs + 1]`` arrays of each run's page,
-    first slot, end slot and first token. Entries from ``num_runs`` on
-    repeat the last run, so that the pipeline's look-ahead past the last grid
-    step (entry ``num_runs``, at most ``max_runs``) neither reads out of
-    bounds nor fetches a new block."""
+    Compares of every run against every token (``[max_runs, T]``, fused into
+    reductions) and two small gathers: XLA's scatters of each token to its run
+    cost ~27 us each per step at 8K tokens (twins j-a4c2ab21, j-0a66fa2e).
+    """
     num_tokens = pages.shape[0]
-    tok = jnp.arange(num_tokens, dtype=jnp.int32)
+    if num_tokens == 0:
+        zeros = jnp.zeros((max_runs,), jnp.int32)
+        return jnp.int32(0), zeros, zeros, zeros, zeros
     valid = (pages >= 0) & (pages < num_pages)
     prev_page = jnp.concatenate([jnp.full((1,), -1, pages.dtype), pages[:-1]])
     prev_slot = jnp.concatenate([jnp.full((1,), -2, slots.dtype), slots[:-1]])
     start = valid & ((pages != prev_page) | (slots != prev_slot + 1))
-    run_id = jnp.cumsum(start.astype(jnp.int32)) - 1
-    num_runs = jnp.minimum(jnp.sum(start.astype(jnp.int32)), max_runs)
-    size = max_runs + 1
-    at_start = jnp.where(start & (run_id < max_runs), run_id, size)
-    run_page = jnp.zeros(size, jnp.int32).at[at_start].set(pages, mode="drop")
-    run_lo = jnp.zeros(size, jnp.int32).at[at_start].set(slots, mode="drop")
-    run_tok0 = jnp.zeros(size, jnp.int32).at[at_start].set(tok, mode="drop")
-    count = (
-        jnp.zeros(size, jnp.int32)
-        .at[jnp.where(valid & (run_id < max_runs), run_id, size)]
-        .add(1, mode="drop")
+    # Starts up to each token: token t is in run starts[t] - 1 (if valid).
+    starts = jnp.cumsum(start.astype(jnp.int32))
+    num_runs = jnp.minimum(starts[-1], max_runs)
+    run = jnp.arange(max_runs, dtype=jnp.int32)[:, None]
+    # Run r starts after every token with at most r starts up to it.
+    run_tok0 = jnp.sum(starts[None, :] <= run, axis=1, dtype=jnp.int32)
+    count = jnp.sum(
+        valid[None, :] & (starts[None, :] == run + 1), axis=1, dtype=jnp.int32
     )
-    run_hi = run_lo + count
-    last = jnp.maximum(num_runs - 1, 0)
-    padding = jnp.arange(size) >= num_runs
-    return (
-        num_runs,
-        *(jnp.where(padding, a[last], a) for a in (run_page, run_lo, run_hi, run_tok0)),
-    )
+    first = jnp.minimum(run_tok0, num_tokens - 1)
+    run_lo = slots[first].astype(jnp.int32)
+    return num_runs, pages[first].astype(jnp.int32), run_lo, run_lo + count, run_tok0
 
 
-def _default_bits(cache: jax.Array, bits: int | None) -> int:
-    """`bits` per slot, by default the cache dtype's width."""
-    return 32 // cache.shape[2] if bits is None else bits
-
-
-@functools.partial(
-    jax.jit, static_argnames=("max_runs", "bits", "traced_grid", "interpret")
-)
+@functools.partial(jax.jit, static_argnames=("max_runs", "bits", "interpret"))
 def write_rows(
     cache: jax.Array,
     rows: jax.Array,
@@ -455,98 +682,36 @@ def write_rows(
     max_runs: int,
     bits: int | None = None,
     scales: jax.Array | None = None,
-    traced_grid: bool = True,
     interpret: bool = False,
 ) -> jax.Array:
-    """Write ``rows [T, W]`` (cache dtype) at ``(pages[t], slots[t])``.
-
-    Tokens with a page outside the cache are dropped. Consecutive tokens of a
-    run must take consecutive slots of one page, as a request's new tokens do;
-    a run boundary is wherever that breaks. `max_runs` bounds the number of
-    runs (see `max_write_runs`). The grid has one step per run
-    (`traced_grid`); ``traced_grid=False`` runs all `max_runs` steps, the
-    reference the traced grid is checked against.
-
-    `bits` per slot defaults to the cache dtype's width. With ``bits=4`` (the
-    uint8 4-bit caches of `msa_fp4`) `rows` are uint8 values below 16, and
-    each 32-bit word holds 8 slots. `scales` (f32 ``[T]``) go to the last word
-    row of a page with folded scales (`msa_fp4.scales_in_page`), lane = slot.
-    """
-    (out,) = _write(
-        [_Write(cache, rows, _default_bits(cache, bits), scales)],
+    """`write_runs` of one packed cache's `Rows`."""
+    return write_runs(
+        [Rows(cache, rows, bits, scales)],
         pages,
         slots,
         max_runs=max_runs,
-        traced_grid=traced_grid,
         interpret=interpret,
-        name="minimax_m3_msa_write_rows",
-    )
-    return out
+    )[0]
 
 
-@functools.partial(
-    jax.jit, static_argnames=("max_runs", "bits", "traced_grid", "interpret")
-)
-def write_rows_many(
-    caches: tuple[jax.Array, ...],
-    rows: tuple[jax.Array, ...],
-    pages: jax.Array,
-    slots: jax.Array,
-    *,
-    max_runs: int,
-    bits: int | None = None,
-    traced_grid: bool = True,
-    interpret: bool = False,
-) -> tuple[jax.Array, ...]:
-    """`write_rows` of ``rows[i]`` into ``caches[i]`` at the same pages and
-    slots (the fp8 K/V and index caches), in one kernel."""
-    return tuple(
-        _write(
-            [_Write(c, r, _default_bits(c, bits)) for c, r in zip(caches, rows)],
-            pages,
-            slots,
-            max_runs=max_runs,
-            traced_grid=traced_grid,
-            interpret=interpret,
-            name="minimax_m3_msa_write_caches",
-        )
-    )
-
-
-@functools.partial(jax.jit, static_argnames=("max_runs", "traced_grid", "interpret"))
-def write_fp4_caches(
-    kv_cache: jax.Array,
-    index_cache: jax.Array,
+@functools.partial(jax.jit, static_argnames=("max_runs", "interpret"))
+def write_slot_scales(
     scale_cache: jax.Array,
-    kv_rows: jax.Array,
-    index_rows: jax.Array,
-    index_scales: jax.Array,
-    kv_scales: jax.Array,
+    values: jax.Array,
     pages: jax.Array,
     slots: jax.Array,
     *,
     max_runs: int,
-    traced_grid: bool = True,
     interpret: bool = False,
-) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """A step's 4-bit writes at ``(pages[t], slots[t])`` in one kernel: K/V
-    nibble rows ``[T, W]``, index nibble rows ``[T, D]`` with their folded f32
-    scales ``[T]``, and f32 K/V scales ``[T, n]`` into rows ``[0, n)`` of the
-    scale page; as `write_rows` twice and `write_slot_scales`."""
-    kv_cache, index_cache, scale_cache = _write(
-        [
-            _Write(kv_cache, kv_rows, 4),
-            _Write(index_cache, index_rows, 4, index_scales),
-            _Write(scale_cache, kv_scales),
-        ],
+) -> jax.Array:
+    """`write_runs` of one f32 scale cache's `SlotValues`."""
+    return write_runs(
+        [SlotValues(scale_cache, values)],
         pages,
         slots,
         max_runs=max_runs,
-        traced_grid=traced_grid,
         interpret=interpret,
-        name="minimax_m3_msa_write_caches",
-    )
-    return kv_cache, index_cache, scale_cache
+    )[0]
 
 
 def max_write_runs(num_tokens: int, max_num_seqs: int, page_size: int) -> int:

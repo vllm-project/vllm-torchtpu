@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""4-bit MSA caches (int4 values with per-token-head scales).
+"""4-bit MSA caches (``--kv-cache-dtype int4_per_token_head``).
 
 Storage. A cache page holds 8 tokens per 32-bit word: the packed MLA layout
 of `packed_page` with uint8 storage ``[pages, S / 8, 4, W]``, each byte two
@@ -84,15 +84,13 @@ def rotate_queries(x: jax.Array) -> jax.Array:
 
 
 def unrotate_output(x: jax.Array) -> jax.Array:
-    """``x @ H^T / n``: undoes `rotate_keys` on an attention output over
-    rotated values."""
+    """``x @ H^T / n``: undoes `rotate_keys` on an attention output over rotated values."""
     n = x.shape[-1]
     return (_hadamard_dot(x, hadamard(n).T) * (1.0 / n)).astype(x.dtype)
 
 
 def quantize(x: jax.Array) -> tuple[jax.Array, jax.Array]:
-    """``[..., D]`` -> (int4 values as uint8 nibbles ``[..., D]``, f32 scales
-    ``[...]``).
+    """``[..., D]`` -> (int4 values as uint8 nibbles ``[..., D]``, f32 scales ``[...]``).
 
     Symmetric round-to-nearest-even with ``scale = amax / 7``; an all-zero
     vector gets scale 0 and zero values.
@@ -106,8 +104,7 @@ def quantize(x: jax.Array) -> tuple[jax.Array, jax.Array]:
 
 
 def dequantize(nibbles: jax.Array, scale: jax.Array) -> jax.Array:
-    """Inverse of `quantize`: f32 ``nibbles`` read as int4, times
-    ``scale[..., None]``."""
+    """Inverse of `quantize`: f32 ``nibbles`` read as int4, times ``scale[..., None]``."""
     q = nibbles.astype(jnp.int32)
     q = jnp.where(q >= 8, q - 16, q)
     return q.astype(jnp.float32) * scale[..., None]
@@ -143,6 +140,61 @@ def scale_rows(kv_heads: int) -> int:
     return -(-(2 * kv_heads) // SCALE_ROWS) * SCALE_ROWS
 
 
+def layers_per_scale_page(kv_heads: int) -> int:
+    """Layers whose K/V scale rows fit one scale page (shared scale pages,
+    TPU_MINIMAX_M3_KV4_SHARED_SCALES): 4 at one KV head per rank, 2 at two,
+    1 (no sharing) from three."""
+    return max(1, SCALE_ROWS // (2 * kv_heads))
+
+
+@jax.tree_util.register_pytree_node_class
+class SharedScales:
+    """A layer's view of a scale page shared by several layers: the page
+    array ``[pages, R, S]`` and the static first row of this layer's K/V
+    rows (``row0 + 2h`` / ``row0 + 2h + 1`` for KV head ``h``).
+
+    A pytree whose only leaf is the array, so it passes through jit, cond
+    and shard_map like the array; `row0` is static (part of the treedef).
+    It is deliberately not array-like: every reader unpacks it with
+    `split_scales`.
+    """
+
+    def __init__(self, pages: jax.Array, row0: int) -> None:
+        self.pages = pages
+        self.row0 = int(row0)
+
+    def tree_flatten(self):
+        return (self.pages,), self.row0
+
+    @classmethod
+    def tree_unflatten(cls, row0, children):
+        return cls(children[0], row0)
+
+
+def with_row0(scale_cache, row0: int):
+    """`scale_cache` as a layer's view at `row0` (the array itself at 0)."""
+    if scale_cache is None or row0 == 0:
+        return scale_cache
+    return SharedScales(scale_cache, row0)
+
+
+def split_scales(scale_cache):
+    """``(pages, row0)`` of a scale cache or its `SharedScales` view."""
+    if isinstance(scale_cache, SharedScales):
+        return scale_cache.pages, scale_cache.row0
+    return scale_cache, 0
+
+
+def pages_of(scale_cache):
+    """The page array of a scale cache or its view (None stays None)."""
+    return split_scales(scale_cache)[0]
+
+
+def like(scale_cache, pages):
+    """`pages` wrapped as `scale_cache` is (a view at the same row)."""
+    return with_row0(pages, split_scales(scale_cache)[1])
+
+
 def index_scale_row(kv_heads: int) -> int:
     """Scale-page row of the index-key scales, after the K and V rows of every head."""
     return 2 * kv_heads
@@ -156,8 +208,7 @@ def folded_scales(cache: jax.Array) -> jax.Array:
 
 
 def unpack_rows(cache: jax.Array) -> jax.Array:
-    """``[pages, S / 8, 4, W]`` uint8 -> ``[pages, S, W]`` nibbles in slot order
-    (XLA reference)."""
+    """``[pages, S / 8, 4, W]`` uint8 -> ``[pages, S, W]`` nibbles in slot order (XLA reference)."""
     cache = cache[:, : data_rows(cache.shape[1])]
     pages, rows, _, width = cache.shape
     words = jax.lax.bitcast_convert_type(
@@ -169,8 +220,7 @@ def unpack_rows(cache: jax.Array) -> jax.Array:
 
 
 def pack_rows(nibbles: jax.Array, scales: jax.Array | None = None) -> jax.Array:
-    """Inverse of `unpack_rows`: ``[pages, S, W]`` nibbles -> uint8
-    ``[pages, S / 8, 4, W]``."""
+    """Inverse of `unpack_rows`: ``[pages, S, W]`` nibbles -> uint8 ``[pages, S / 8, 4, W]``."""
     pages, tokens, width = nibbles.shape
     nib = nibbles.astype(jnp.uint32).reshape(
         pages, tokens // TOKENS_PER_WORD, TOKENS_PER_WORD, width

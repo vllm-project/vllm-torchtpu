@@ -33,6 +33,10 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.models.minimax_m3.experimental.kernels import msa_fp4, tight_vmem
+from vllm_torchtpu.models.minimax_m3.experimental.kernels import (
+    page_table as page_table_lib,
+)
 from vllm_torchtpu.models.minimax_m3.experimental.kernels.packed_page import (
     check_page_dtype,
     slot_ids,
@@ -44,10 +48,31 @@ DEFAULT_BLOCK_Q = 16
 # an 8-token verify group then fills a tile alone instead of sharing a
 # 16-token tile (and its page union) with the next request. Twin, c64 verify
 # (32 req x 8 tokens): 416 -> 350 us per call (j-cae78264 vs j-2c36aed7);
-# prefill chunks keep 16 (8 is 7% slower there, j-3eb5e8aa).
+# non-DCP prefill chunks keep 16 (8 is 7% slower there, j-3eb5e8aa).
 SMALL_BATCH_TOKENS = 1024
+# Prefill / mixed-step tiles of the DCP LSE calls over 8/16-bit caches: a
+# page's fixed per-visit cost (DMA, unpacking) spreads over twice the rows, and
+# neighbouring tokens share most of their pages. Served c4 xprof, every
+# 8192-token call of one capture timed at 8/16/32-token tiles on the same
+# selections (j-4396c8a5): 11.8 / 7.7 / 5.5 ms in total; twin c4 mixed step
+# 332.8 -> 328.0 ms (j-e1f0a4fa). 4-bit caches take `PREFILL_BLOCK_Q_4BIT`.
+# Outputs change by accumulation order only.
+PREFILL_BLOCK_Q = 32
 SMALL_BATCH_BLOCK_Q = 8
 DEFAULT_PAGES_PER_STEP = 16
+# Prefill / mixed-step tiles of the DCP LSE calls over 4-bit caches: 8-token
+# tiles and 32-page groups. A kernel step costs ~0.7 us besides its score work
+# (unpack, selection compares, loop and scratch traffic: timing-only removal
+# arms, j-aec3278d), so fewer, wider groups win, and an 8-token tile's union is
+# small enough to fit one. Standalone call, 8192 tokens with served-c48-like
+# dispersion (5.0 us per 16-token tile as served, j-da859161): 2.60 -> 2.00 ms
+# (j-ac9898cc).
+PREFILL_BLOCK_Q_4BIT = 8
+PREFILL_PAGES_PER_STEP_4BIT = 32
+# 8/16-bit prefill / mixed-step groups: 32 pages, with the 24-page step width
+# (`msa_attention_lse._STEP_WIDTHS`). Standalone fp8 32-token tiles: 1.62-1.66
+# -> 1.55 ms (moderate dispersion), 0.886 -> 0.870 ms (low; j-492a1bb9).
+PREFILL_PAGES_PER_STEP = 32
 DEFAULT_KERNEL = "v2"
 # Tokens per kernel call. The work list lives in SMEM, sized for the worst
 # case of tokens * topk pages.
@@ -305,7 +330,7 @@ def _kernel_v2(
         # dtype on v7x (j-3eb5e8aa, j-a9135755): a select on the converted
         # fp8 value rows; an AND on the packed bf16 words.
         seen = jnp.max(limit)
-        if fp4_rows is not None:
+        if fp4:
             rows, sk, sv = _fp4_page(kv_ref, scale_refs[g], *fp4_rows)
             values.append(rows[:, head_dim:])
             k_scales.append(sk)
@@ -357,8 +382,11 @@ _KERNELS = {"v1": _kernel_v1, "v2": _kernel_v2}
 
 
 # `_work_list` builds small batches' unions from dense compares when the
-# pairwise array (tiles x union^2) is at most this.
-_DENSE_WORK_LIST_ELEMS = 1 << 20
+# pairwise array (tiles x union^2) is at most this. Past it two row sorts
+# cost less: 4 heads x 64 decode tiles of 8 tokens (c64 b56, 2^20 elements
+# per call) took 31.5 us per layer dense against 17.6 sorted (twins
+# j-8b8e2662, j-dcfd577a).
+_DENSE_WORK_LIST_ELEMS = 1 << 18
 
 
 def _dense_unions(per_tile: jax.Array) -> jax.Array:
@@ -387,9 +415,12 @@ def _sorted_unions(per_tile: jax.Array) -> jax.Array:
     `_NO_PAGE`, which the second sort moves past the distinct pages. No
     scatter or gather (`jnp.unique` compacts with both, SparseCore offloads
     of ~25 us per call in the c4 prefill twin, j-3c651507)."""
-    s = jnp.sort(per_tile, axis=1)
+    # Unstable: equal pages are indistinguishable, and a stable sort (jnp.sort)
+    # carries an iota operand through both sorts as its tie-breaker.
+    sort = functools.partial(jax.lax.sort, dimension=1, is_stable=False)
+    s = sort(per_tile)
     dup = jnp.pad(s[:, 1:] == s[:, :-1], ((0, 0), (1, 0)))
-    return jnp.sort(jnp.where(dup, _NO_PAGE, s), axis=1)
+    return sort(jnp.where(dup, _NO_PAGE, s))
 
 
 def _work_list(selected: jax.Array, block_q: int, pages_per_step: int):
@@ -486,17 +517,14 @@ def _attention_call(
         def index_map(w, pages, meta, *rest):
             page = jnp.maximum(pages[_slot(meta[w], pages_per_step, g)], 0)
             if page_table is not None:
-                page = rest[-1][page]
+                page = page_table_lib.load(rest[-1], page)
             return (page, 0, 0, 0)
 
         return pl.BlockSpec((1, rows_per_page, packing, row_width), index_map)
 
     def scale_block(g):  # the page's scale page, same page index
-        page_map = page_block(g).index_map
-        assert page_map is not None and scale_cache is not None
-
         def index_map(*args):
-            return page_map(*args)[:3]
+            return page_block(g).index_map(*args)[:3]
 
         return pl.BlockSpec((1,) + scale_cache.shape[1:], index_map)
 
@@ -522,7 +550,7 @@ def _attention_call(
             pltpu.VMEM((num_heads * block_q, head_dim), jnp.float32),
         ],
     )
-    out = pl.pallas_call(
+    out = tight_vmem.pallas_call(
         functools.partial(
             _KERNELS[kernel],
             sm_scale=sm_scale,
@@ -599,6 +627,8 @@ def msa_sparse_attention(
       ``[T, H, D]`` outputs; padding tokens get zeros.
     """
     num_tokens, _, head_dim = q.shape
+    scale_cache, row0 = msa_fp4.split_scales(scale_cache)
+    k_scale_row, v_scale_row = k_scale_row + row0, v_scale_row + row0
     check_cache(kv_cache, scale_cache)
     if kv_cache.shape[3] != 2 * head_dim:
         raise ValueError(

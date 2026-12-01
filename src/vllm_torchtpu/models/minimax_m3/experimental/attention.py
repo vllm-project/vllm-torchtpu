@@ -14,15 +14,16 @@
 """MiniMax Sparse Attention layer on TPU."""
 
 import functools
-from typing import Any
+from collections.abc import Callable
 
 import torch
 from torch import nn
 from transformers import PreTrainedConfig
-from vllm import ir
 from vllm.config import CacheConfig, VllmConfig, get_current_vllm_config
 from vllm.distributed import (
+    get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
+    get_tp_group,
 )
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm
@@ -36,14 +37,25 @@ from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.kv_cache_interface import KVCacheSpec, MLAAttentionSpec
 
 from vllm_torchtpu.layers.adapter.attention import PallasMLAttentionBackend
-from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
 from vllm_torchtpu.layers.adapter.owned_kv_cache import TpuOwnedKVCache
-from vllm_torchtpu.models.minimax_m3.experimental import plan
-from vllm_torchtpu.models.minimax_m3.experimental.kernels import msa_fp4
+from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
+from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.models.minimax_m3.experimental import envs, norm_hoist, sp_o_proj
+from vllm_torchtpu.models.minimax_m3.experimental import index_reuse as msa_index_reuse
+from vllm_torchtpu.models.minimax_m3.experimental.kernels import (
+    msa_attention_lse,
+    msa_fp4,
+)
 from vllm_torchtpu.models.minimax_m3.experimental.ops.msa import (
     get_msa_dcp_op,
     get_msa_op,
+    get_msa_sharded_op,
 )
+from vllm_torchtpu.models.minimax_m3.experimental.ops.qk_norm_rope import (
+    get_qk_norm_rope_op,
+)
+
+logger = init_logger(__name__)
 
 
 class MiniMaxM3Cache(nn.Module, TpuOwnedKVCache):
@@ -51,8 +63,11 @@ class MiniMaxM3Cache(nn.Module, TpuOwnedKVCache):
 
     Holds ``[K | V]`` rows for the attention cache and index keys for the
     indexer cache; only the MSA kernels read it, so no attention backend's
-    layout is involved. Under DCP a page holds whole blocks: vLLM's logical
-    block ``j`` of ``dcp * S`` tokens is block ``j * dcp + r`` on DCP rank ``r``
+    layout is involved. With ``token_shards > 1`` a page holds only every
+    ``token_shards``-th token of its block (the index-cache shard of one
+    tensor-parallel rank), packed as ``[pages, S / shards / p, p, W]``.
+    Under DCP a page holds whole blocks: vLLM's logical block ``j`` of
+    ``dcp * S`` tokens is block ``j * dcp + r`` on DCP rank ``r``
     (`kernels.msa_dcp`); the spec is per rank and DCP-sharded, so the
     scheduler counts ``dcp`` times the tokens per page. A DCP group wider
     than a KV head's replicas stores all of its ``G`` KV heads per row,
@@ -64,6 +79,7 @@ class MiniMaxM3Cache(nn.Module, TpuOwnedKVCache):
         row_width: int,
         dtype: torch.dtype,
         prefix: str,
+        token_shards: int = 1,
         scales_in_page: bool = False,
     ) -> None:
         super().__init__()
@@ -73,9 +89,15 @@ class MiniMaxM3Cache(nn.Module, TpuOwnedKVCache):
         self.scales_in_page = scales_in_page and dtype == torch.uint8
         self.dtype = dtype
         self.prefix = prefix
+        self.token_shards = token_shards
         self.kv_cache = torch.tensor([])
         vllm_config = get_current_vllm_config()
         self.block_size = vllm_config.cache_config.block_size
+        if self.block_size % token_shards:
+            raise ValueError(
+                f"block size {self.block_size} is not a multiple of the "
+                f"{token_shards} index-cache shards"
+            )
         static_forward_context = vllm_config.compilation_config
         static_forward_context = static_forward_context.static_forward_context
         if prefix in static_forward_context:
@@ -83,7 +105,8 @@ class MiniMaxM3Cache(nn.Module, TpuOwnedKVCache):
         static_forward_context[prefix] = self
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
-        # MLAAttentionSpec budgets one row of row_width per token.
+        # MLAAttentionSpec budgets one row of row_width per token; a shard
+        # stores 1 / token_shards of the rows, budgeted as a narrower row.
         # A 4-bit (uint8) row takes row_width / 2 bytes.
         width = self.row_width // 2 if self.dtype == torch.uint8 else self.row_width
         if self.scales_in_page:  # + one f32 scale per token
@@ -91,12 +114,12 @@ class MiniMaxM3Cache(nn.Module, TpuOwnedKVCache):
         return MLAAttentionSpec(
             block_size=vllm_config.cache_config.block_size,
             num_kv_heads=1,
-            head_size=width,
+            head_size=width // self.token_shards,
             dtype=self.dtype,
         )
 
     def kv_cache_shape(self, num_blocks: int) -> tuple[int, ...] | None:
-        tokens = self.block_size
+        tokens = self.block_size // self.token_shards
         if self.dtype == torch.uint8:
             # 4-bit: 8 tokens per 32-bit word of 4 bytes (`kernels.msa_fp4`),
             # plus the scale row when the page carries its scales.
@@ -105,7 +128,10 @@ class MiniMaxM3Cache(nn.Module, TpuOwnedKVCache):
                     f"folded scales need a {tokens}-wide row, got {self.row_width}"
                 )
             return (num_blocks, tokens // 8 + self.scales_in_page, 4, self.row_width)
-        return None
+        if self.token_shards == 1:
+            return None
+        packing = 32 // (8 * self.dtype.itemsize)
+        return (num_blocks, tokens // packing, packing, self.row_width)
 
     def get_attn_backend(self) -> type[AttentionBackend]:
         return PallasMLAttentionBackend
@@ -136,6 +162,21 @@ class MiniMaxM3ScaleCache(MiniMaxM3Cache):
         return (num_blocks, self.row_width, msa_fp4.SCALE_LANES)
 
 
+# --additional-config key: shard the MSA index-K cache over the TP group
+# (`kernels.msa` index-cache sharding). Part of the compile-cache key.
+SHARD_INDEX_CACHE_KEY = "minimax_shard_index_cache"
+
+
+def shard_index_cache_enabled(vllm_config: VllmConfig) -> bool:
+    config = vllm_config.additional_config
+    if not isinstance(config, dict):
+        return False
+    enabled = config.get(SHARD_INDEX_CACHE_KEY, False)
+    if not isinstance(enabled, bool):
+        raise ValueError(f"additional_config.{SHARD_INDEX_CACHE_KEY} must be a bool")
+    return enabled
+
+
 @functools.cache
 def _dcp_rank_tensor(rank: int, device: str) -> torch.Tensor:
     """One ``int32[1]`` rank tensor shared by every MSA layer's buffer.
@@ -157,34 +198,20 @@ def _hadamard_tensor(n: int, device: str) -> torch.Tensor:
     return torch.tensor(msa_fp4.hadamard(n), dtype=torch.bfloat16, device=device)
 
 
-def cache_dtype(cache_config: CacheConfig | None, *, int4: bool = False) -> torch.dtype:
-    """Storage dtype of both MSA caches: ``--kv-cache-dtype``'s, or with
-    `int4` 4-bit caches with per-token-head scales (`kernels.msa_fp4`,
-    stored as uint8). The model chooses `int4` itself: the MSA caches are
-    model-owned (`MiniMaxM3Cache`), so no --kv-cache-dtype name is needed."""
-    if int4:
-        return torch.uint8
+def cache_dtype(cache_config: CacheConfig | None) -> torch.dtype:
+    """Storage dtype of both MSA caches for ``--kv-cache-dtype``."""
     name = cache_config.cache_dtype if cache_config is not None else "auto"
     if name in ("auto", "bfloat16"):
         return torch.bfloat16
     if name in ("fp8", "fp8_e4m3"):
         return torch.float8_e4m3fn
+    if name == "int4_per_token_head":
+        # 4-bit caches with per-token-head scales (`kernels.msa_fp4`).
+        return torch.uint8
     raise NotImplementedError(
-        f"MiniMax M3 on TPU supports --kv-cache-dtype auto, bfloat16 or fp8, "
-        f"got {name!r}."
+        f"MiniMax M3 on TPU supports --kv-cache-dtype auto, bfloat16, fp8 or "
+        f"int4_per_token_head, got {name!r}."
     )
-
-
-def neox_swap_matrix(head_dim: int, rot: int, dtype: torch.dtype) -> torch.Tensor:
-    """``P`` with ``(x @ P)[j] = x[j + rot/2]``, ``(x @ P)[j + rot/2] = x[j]``
-    for ``j < rot/2`` and zero on the pass-through lanes: one term per
-    output, so a bf16 matmul is exact (up to the sign of a zero input)."""
-    half = rot // 2
-    p = [[0.0] * head_dim for _ in range(head_dim)]
-    for j in range(half):
-        p[j + half][j] = 1.0
-        p[j][j + half] = 1.0
-    return torch.tensor(p, dtype=dtype)
 
 
 def norm_rope_heads(
@@ -194,77 +221,49 @@ def norm_rope_heads(
     num_kv_heads: int,
     head_dim: int,
     norms: tuple[GemmaRMSNorm, GemmaRMSNorm, GemmaRMSNorm, GemmaRMSNorm],
-    rotary_emb: Any,  # vLLM RotaryEmbedding (get_rope)
-    swap: torch.Tensor,
+    rotary_emb: nn.Module,
+    op: Callable[..., tuple[torch.Tensor, ...]],
+    weight_table: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Split ``[q | k | v | index_q | index_k]`` and norm + rotate all but v.
-
-    ``swap`` is `neox_swap_matrix` for the rotary dims, in ``qkv``'s dtype.
+    """Split ``[q | k | v | index_q | index_k]`` and norm + rotate all but v
+    in one kernel, `op` (`ops.qk_norm_rope.get_qk_norm_rope_op` for these
+    head counts; it also fixes q's layout).
 
     The four Gemma RMSNorms differ only in their weights and RoPE acts on each
-    head alone, so one norm over all the stacked heads with a per-head
-    ``1 + w`` table, then one rotation, gives the same values as four norms
-    and two rotations in fewer, larger ops. The v heads go through the norm
-    and rotation too (their results are dropped and v is taken from `qkv`):
-    that avoids a concatenation that skips them, which kept XLA from fusing
-    the norm, the rotation and the pass-through lanes into one pass.
-
-    The rotation is `RotaryEmbedding.forward_static` with FP32 compute (the
-    TPU rotary op, `layers.adapter.rotary_embedding`) written without slices
-    or concatenations of the heads: ``x * cos2 + (x @ P) * sin2`` with the
-    half swap ``P`` on the MXU (exact in bf16, one term per output, as in
-    `vllm_torchtpu.omni.rope`) and ``-sin`` on the first half, the same bf16
-    cos/sin cache values and the same FP32 products and sums (``a + b * -s``
-    is ``a - b * s``), so the results are equal value for value. Only an
-    output that is exactly zero can differ, in the sign of that zero, when an
-    input lane is ``-0.0`` (the matmul sums it with ``+0.0``).
-
-    Returns ``(q, k, v, index_q, index_k)`` with shapes ``[T, num_heads * D]``,
-    ``[T, num_kv_heads * D]`` (x3) and ``[T, D]``.
+    head alone, so the kernel norms every head with its row of a per-head
+    ``1 + w`` table, then rotates it, with the numerics of the TPU
+    ``rms_norm`` provider and the FP32 rotary embedding.
     """
-    num_tokens = qkv.shape[0]
-    heads = qkv.view(num_tokens, -1, head_dim)
-    nq, nkv = num_heads, num_kv_heads
+    if not rotary_emb.is_neox_style or rotary_emb.head_size != head_dim:
+        raise NotImplementedError("MiniMax M3 rotates NeoX-style within each head.")
     q_norm, k_norm, index_q_norm, index_k_norm = norms
-    weight = (
-        torch.cat(
-            [
-                q_norm.weight.expand(nq, head_dim),
-                k_norm.weight.expand(nkv, head_dim),
-                torch.zeros_like(k_norm.weight).expand(nkv, head_dim),
-                index_q_norm.weight.expand(nkv, head_dim),
-                index_k_norm.weight.expand(1, head_dim),
-            ]
-        ).float()
-        + 1.0
-    )
-    eps = q_norm.variance_epsilon
-    assert all(n.variance_epsilon == eps for n in norms)
-    x = ir.ops.rms_norm(heads, weight, eps)
+    if weight_table is not None:
+        weight = weight_table
+    else:
+        weight = (
+            torch.cat(
+                [
+                    q_norm.weight.expand(num_heads, head_dim),
+                    k_norm.weight.expand(num_kv_heads, head_dim),
+                    index_q_norm.weight.expand(num_kv_heads, head_dim),
+                    index_k_norm.weight.expand(1, head_dim),
+                ]
+            ).float()
+            + 1.0
+        )
+    assert all(n.variance_epsilon == q_norm.variance_epsilon for n in norms)
+    cos_sin = rotary_emb._match_cos_sin_cache_dtype(qkv)
+    cos_sin = cos_sin.index_select(0, positions.flatten())
+    return op(qkv, cos_sin, weight)
 
-    assert rotary_emb.is_neox_style
-    rot = rotary_emb.rotary_dim
-    cos_sin = rotary_emb._match_cos_sin_cache_dtype(x).index_select(
-        0, positions.flatten()
-    )
-    cos, sin = cos_sin.float().chunk(2, dim=-1)  # [T, rot / 2] each
-    pass_lanes = head_dim - rot
-    ones = cos.new_ones(num_tokens, pass_lanes)
-    # -0.0 on the pass-through lanes: x * 1 + (+0) * (-0) is x, signed zeros too.
-    neg_zeros = cos.new_full((num_tokens, pass_lanes), -0.0)
-    cos2 = torch.cat([cos, cos, ones], dim=-1).unsqueeze(1)
-    sin2 = torch.cat([-sin, sin, neg_zeros], dim=-1).unsqueeze(1)
-    swapped = torch.matmul(x, swap.to(x.dtype))
-    x = (x.float() * cos2 + swapped.float() * sin2).to(x.dtype)
-    q, k, _, index_q, index_k = x.split([nq, nkv, nkv, nkv, 1], dim=1)
-    v = heads[:, nq + nkv : nq + 2 * nkv]
-    return (
-        q.reshape(num_tokens, -1),
-        k.reshape(num_tokens, -1),
-        v.reshape(num_tokens, -1),
-        index_q.reshape(num_tokens, -1),
-        index_k.reshape(num_tokens, -1),
-    )
+
+def _step_rows(pieces: list[torch.Tensor]) -> torch.Tensor:
+    """Rows of the all-gathered pieces (piece i: every rank's i-th row block
+    of its shard) back in step order."""
+    tp = get_tensor_model_parallel_world_size()
+    x = torch.stack(pieces)
+    n, rows = x.shape[:2]
+    return x.view(n, tp, rows // tp, -1).transpose(0, 1).reshape(n * rows, -1)
 
 
 class MiniMaxM3SparseAttention(nn.Module):
@@ -281,6 +280,7 @@ class MiniMaxM3SparseAttention(nn.Module):
         quant_config: QuantizationConfig | None,
         cache_config: CacheConfig | None,
         prefix: str,
+        layer_id: int | None = None,
     ) -> None:
         super().__init__()
         tp_size = get_tensor_model_parallel_world_size()
@@ -315,6 +315,7 @@ class MiniMaxM3SparseAttention(nn.Module):
             quant_config=quant_config,
             prefix=f"{prefix}.o_proj",
         )
+        sp_o_proj.mark(self.o_proj)
         eps = config.rms_norm_eps
         self.q_norm = GemmaRMSNorm(self.head_dim, eps=eps)
         self.k_norm = GemmaRMSNorm(self.head_dim, eps=eps)
@@ -328,24 +329,30 @@ class MiniMaxM3SparseAttention(nn.Module):
                 "partial_rotary_factor": config.partial_rotary_factor,
             },
         )
-        self.register_buffer(
-            "rope_swap",
-            neox_swap_matrix(
-                self.head_dim, self.rotary_emb.rotary_dim, torch.get_default_dtype()
-            ),
-            persistent=False,
-        )
+        # With one index head per rank, each rank can keep a 1 / tp share of
+        # the index keys (`kernels.msa` index-cache sharding).
+        shard = shard_index_cache_enabled(get_current_vllm_config())
+        self.index_shards = tp_size if shard else 1
+        if self.index_shards > 1 and tp_size != config.num_key_value_heads:
+            raise NotImplementedError(
+                f"additional_config.{SHARD_INDEX_CACHE_KEY} needs one index head "
+                f"per rank (tensor parallel size {config.num_key_value_heads}), "
+                f"got {tp_size}."
+            )
         # Decode context parallelism: the ranks sharing this KV head split its
         # context by whole sparse blocks (`kernels.msa_dcp`).
         vllm_config = get_current_vllm_config()
         self.dcp_size = vllm_config.parallel_config.decode_context_parallel_size
+        if self.dcp_size > 1 and self.index_shards > 1:
+            raise NotImplementedError(
+                f"additional_config.{SHARD_INDEX_CACHE_KEY} does not combine with "
+                "--decode-context-parallel-size."
+            )
         # TP ranks per KV head; a DCP group wider than that spans several KV
         # heads, and each rank stores all of their rows for its blocks.
         self.kv_head_replicas = max(1, tp_size // config.num_key_value_heads)
         self.dcp_kv_heads = max(1, self.dcp_size // self.kv_head_replicas)
-        # The model plan's msa_cache slot: 4-bit (`kernels.msa_fp4`) or
-        # --kv-cache-dtype's.
-        dtype = cache_dtype(cache_config, int4=plan.selected(vllm_config, "msa_cache"))
+        dtype = cache_dtype(cache_config)
         self.kv_cache = MiniMaxM3Cache(
             2 * self.head_dim * self.dcp_kv_heads, dtype, prefix=f"{prefix}.attn"
         )
@@ -353,21 +360,67 @@ class MiniMaxM3SparseAttention(nn.Module):
             self.index_head_dim,
             dtype,
             prefix=f"{prefix}.attn.index_cache",
+            token_shards=self.index_shards,
             # One DMA per page in the indexer instead of a page plus a scale page.
             scales_in_page=True,
         )
         self.fp4 = dtype == torch.uint8
+        # Cached keys' norm over the exact ones' (`score_bound`).
+        self.key_rounding = msa_attention_lse.KEY_ROUNDING[
+            "int4" if self.fp4 else "fp8" if dtype.itemsize == 1 else "bf16"
+        ]
         self.scale_cache = None
+        # First K/V scale row of this layer in its scale page (> 0: a page
+        # shared with the layers before it, TPU_MINIMAX_M3_KV4_SHARED_SCALES).
+        self.scale_row0 = 0
         if self.fp4:
-            self.scale_cache = MiniMaxM3ScaleCache(
-                self.dcp_kv_heads, prefix=f"{prefix}.attn.scale_cache"
-            )
+            if self.index_shards > 1:
+                raise NotImplementedError(
+                    "--kv-cache-dtype int4_per_token_head needs an unsharded "
+                    f"index cache; got {self.index_shards} index shards."
+                )
+            share = self._scale_page_share(layer_id)
+            owner = None if layer_id is None else layer_id - layer_id % share
+            if share > 1 and owner != layer_id:
+                # The owner layer (built first) holds the page; keep a plain
+                # reference, not a submodule, so the page is allocated once.
+                key = (
+                    prefix.replace(f".layers.{layer_id}.", f".layers.{owner}.", 1)
+                    + ".attn.scale_cache"
+                )
+                static = get_current_vllm_config().compilation_config
+                object.__setattr__(
+                    self, "scale_cache", static.static_forward_context[key]
+                )
+                self.scale_row0 = (layer_id - owner) * 2 * self.dcp_kv_heads
+            else:
+                self.scale_cache = MiniMaxM3ScaleCache(
+                    self.dcp_kv_heads, prefix=f"{prefix}.attn.scale_cache"
+                )
         msa_config = (
             scaling,
             sparse_cfg["sparse_topk_blocks"],
             sparse_cfg.get("sparse_init_block", 0),
             sparse_cfg.get("sparse_local_block", 0),
         )
+        # Cross-layer reuse of the block selection on decode steps
+        # (`index_reuse`, TPU_MINIMAX_M3_MSA_INDEX_REUSE_DECODE; lossy).
+        plan = (
+            msa_index_reuse.plan_from_env(config.num_hidden_layers)
+            if layer_id is not None
+            else None
+        )
+        if plan is not None and self.dcp_size == 1:
+            logger.warning_once(
+                "%s: MSA index reuse needs --decode-context-parallel-size > 1; "
+                "refused, every layer stays Full.",
+                msa_index_reuse.ENV,
+            )
+            plan = None
+        spec = vllm_config.speculative_config
+        # The most query rows of a decode request (`index_reuse.is_decode_step`).
+        self.decode_rows = 1 + (spec.num_speculative_tokens if spec else 0)
+        self.layer_id = layer_id
         if self.dcp_size > 1:
             from vllm_torchtpu.distributed.dcp import get_dcp_rank, get_dcp_world_size
 
@@ -376,9 +429,19 @@ class MiniMaxM3SparseAttention(nn.Module):
                     f"DCP group of {get_dcp_world_size()} ranks, expected "
                     f"{self.dcp_size}."
                 )
+            reuse_kwargs = {"index_reuse": True} if plan is not None else {}
+            if self.scale_row0:
+                reuse_kwargs["scale_row0"] = self.scale_row0
             self.msa_op = get_msa_dcp_op(
-                *msa_config, self.dcp_size, self.kv_head_replicas, fp4=self.fp4
+                *msa_config,
+                self.dcp_size,
+                self.kv_head_replicas,
+                fp4=self.fp4,
+                decode_rows=self.decode_rows,
+                **reuse_kwargs,
             )
+            if plan is not None and not self.msa_op.index_reuse:
+                plan = None  # refused by the op's paths (logged there)
             # A buffer, not a Python int, so the rank is a graph input and
             # every DCP rank compiles the same program (see get_msa_dcp_op).
             self.register_buffer(
@@ -386,19 +449,108 @@ class MiniMaxM3SparseAttention(nn.Module):
                 _dcp_rank_tensor(get_dcp_rank(), str(torch.get_default_device())),
                 persistent=False,
             )
+            # TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MAX_TOKENS: this rank's DCP group
+            # (TP rank // DCP), its part of the split index scoring.
+            # (A buffer slot either way: a plain attribute of the same name
+            # would make register_buffer raise.)
+            lane = None
+            if self.fp4 and envs.TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MAX_TOKENS:
+                lane = _dcp_rank_tensor(
+                    get_tensor_model_parallel_rank() // self.dcp_size,
+                    str(torch.get_default_device()),
+                )
+            self.register_buffer("dcp_lane", lane, persistent=False)
             if self.fp4:  # each rank rotates its own query heads (get_msa_dcp_op)
                 self.register_buffer(
                     "hadamard",
                     _hadamard_tensor(self.head_dim, str(torch.get_default_device())),
                     persistent=False,
                 )
+        elif self.index_shards > 1:
+            self.msa_op = get_msa_sharded_op(
+                *msa_config, get_tensor_model_parallel_rank(), self.index_shards
+            )
         else:
             self.msa_op = get_msa_op(*msa_config, fp4=self.fp4)
+        # Set only when reuse runs: whether this layer scores on decode steps.
+        self.index_reuse_full = None if plan is None else plan.is_full(layer_id)
+        # A DCP group over one KV head reads q head-major (`get_msa_dcp_op`).
+        self.q_head_major = self.dcp_size > 1 and self.dcp_kv_heads == 1
+        self.norm_rope_op = get_qk_norm_rope_op(
+            self.num_heads,
+            self.num_kv_heads,
+            self.head_dim,
+            eps,
+            self.q_head_major,
+        )
+
+    def _scale_page_share(self, layer_id: int | None) -> int:
+        """Layers per scale page: `msa_fp4.layers_per_scale_page` with
+        TPU_MINIMAX_M3_KV4_SHARED_SCALES under DCP (whose ops take the row
+        offset), else 1."""
+        if not envs.TPU_MINIMAX_M3_KV4_SHARED_SCALES or layer_id is None:
+            return 1
+        if self.dcp_size == 1:
+            logger.warning_once(
+                "TPU_MINIMAX_M3_KV4_SHARED_SCALES needs "
+                "--decode-context-parallel-size > 1; every layer keeps its "
+                "own scale page."
+            )
+            return 1
+        share = msa_fp4.layers_per_scale_page(self.dcp_kv_heads)
+        logger.info_once(
+            "MiniMax M3 4-bit caches: %d layers share each scale page "
+            "(TPU_MINIMAX_M3_KV4_SHARED_SCALES).",
+            share,
+        )
+        return share
+
+    def score_bound(self) -> float:
+        """``|q . k| * head_dim**-0.5`` bound from the loaded norms (see
+        `msa_attention_lse.score_bound`), times the cache's key rounding and,
+        for 4-bit caches with fp8 queries ("qk8"), the queries' rounding."""
+        rounding = self.key_rounding
+        if self.fp4 and "qk8" in msa_attention_lse.prefill_precision_levers():
+            rounding *= msa_attention_lse._QK8_ROUNDING
+        return msa_attention_lse.score_bound(
+            self.q_norm.weight, self.k_norm.weight, self.head_dim, rounding
+        )
+
+    def _qkv(
+        self, hidden_states: torch.Tensor | tuple[torch.Tensor, torch.Tensor]
+    ) -> torch.Tensor:
+        if isinstance(hidden_states, tuple):
+            e4m3_apply = getattr(self.qkv_proj.quant_method, "apply_e4m3_rows", None)
+            if e4m3_apply is None:
+                q8, row_scale = hidden_states
+                qkv, _ = self.qkv_proj((q8.float() * row_scale).to(torch.bfloat16))
+                return qkv
+            # qkv_proj is bias-free and keeps the linear's forward = apply.
+            return e4m3_apply(self.qkv_proj, *hidden_states)
+        qkv, _ = self.qkv_proj(hidden_states)
+        return qkv
 
     def forward(
-        self, positions: torch.Tensor, hidden_states: torch.Tensor
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor | tuple[torch.Tensor, torch.Tensor] | list,
+        index_reuse: dict | None = None,
+        project: bool = True,
     ) -> torch.Tensor:
-        qkv, _ = self.qkv_proj(hidden_states)
+        """``index_reuse`` (MSA index reuse on) is a dict the step's layers
+        share: on a decode step a Full layer leaves its selection in it for
+        the Shared layers after it.
+
+        ``hidden_states`` may come as e4m3 rows with per-row f32 scales
+        (an SP step's e4m3 all-gather), which qkv_proj contracts as e4m3, or
+        as a list of such gathered row pieces (model.py `_norm_gather_pieces`).
+        ``project=False`` returns this rank's heads before o_proj."""
+        if isinstance(hidden_states, list):
+            # An SP step's gathered row pieces (TPU_MINIMAX_M3_SP_ATTN_PIECES):
+            # project each as it lands, then put the rows in step order.
+            qkv = _step_rows([self._qkv(p) for p in hidden_states])
+        else:
+            qkv = self._qkv(hidden_states)
         q, k, v, index_q, index_k = norm_rope_heads(
             qkv,
             positions,
@@ -407,26 +559,44 @@ class MiniMaxM3SparseAttention(nn.Module):
             self.head_dim,
             (self.q_norm, self.k_norm, self.index_q_norm, self.index_k_norm),
             self.rotary_emb,
-            self.rope_swap,
+            self.norm_rope_op,
+            getattr(self, norm_hoist.QK_TABLE, None),
         )
-
-        num_tokens = hidden_states.shape[0]
+        num_tokens = qkv.shape[0]
+        if not self.q_head_major:
+            q = q.view(num_tokens, self.num_heads, self.head_dim)
         metadata = get_forward_context().attn_metadata
         kv_cache = self.kv_cache.kv_cache
         if not isinstance(metadata, dict) or kv_cache.numel() == 0:
             # Memory profiling runs before the caches are bound.
-            attn_output = q
+            attn_output = (q.transpose(0, 1) if self.q_head_major else q).reshape(
+                num_tokens, self.q_size
+            )
         else:
             layer_metadata = metadata[self.kv_cache.prefix]
             assert isinstance(layer_metadata, AttentionMetadata)
             index_q = index_q.view(num_tokens, self.num_kv_heads, self.index_head_dim)
+            if self.index_shards > 1:
+                # Every rank scores all index heads on its share of the keys.
+                index_q = get_tp_group().all_gather(index_q.contiguous(), dim=1)
             extra = {"dcp_rank": self.dcp_rank} if self.dcp_size > 1 else {}
             if self.scale_cache is not None:
                 extra["scale_cache"] = self.scale_cache.kv_cache
                 if self.dcp_size > 1:
                     extra["hadamard"] = self.hadamard
+                    if self.dcp_lane is not None:
+                        extra["dcp_lane"] = self.dcp_lane
+            if (
+                index_reuse is not None
+                and self.index_reuse_full is not None
+                and msa_index_reuse.is_decode_step(
+                    num_tokens, layer_metadata.seq_lens.shape[0], self.decode_rows
+                )
+            ):
+                extra["index_reuse"] = index_reuse
+                extra["full"] = self.index_reuse_full
             attn_output = self.msa_op(
-                q.view(num_tokens, self.num_heads, self.head_dim),
+                q,
                 k.view(num_tokens, self.num_kv_heads, self.head_dim),
                 v.view(num_tokens, self.num_kv_heads, self.head_dim),
                 index_q,
@@ -436,5 +606,7 @@ class MiniMaxM3SparseAttention(nn.Module):
                 layer_metadata,
                 **extra,
             ).reshape(num_tokens, self.q_size)
+        if not project:
+            return attn_output
         output, _ = self.o_proj(attn_output)
         return output
