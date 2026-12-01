@@ -166,10 +166,12 @@ class TriangularSolveTest(parameterized.TestCase):
         (48, 64, False),
         (64, 64, True),
         (96, 64, False),
+        (96, 128, False),
         (128, 64, True),
         (160, 64, False),
         (192, 64, False),
         (256, 64, True),
+        (384, 512, False),
         (128, 8, False),
         (128, 48, False),
     )
@@ -185,6 +187,11 @@ class TriangularSolveTest(parameterized.TestCase):
                 triangular_solve.BlockDoublingSolver(
                     chunk, None, target_block_size=target_block_size
                 )
+        else:
+            solver = triangular_solve.BlockDoublingSolver(
+                chunk, None, target_block_size=target_block_size
+            )
+            self.assertEqual(solver.tb, min(target_block_size, chunk))
 
     def test_block_doubling_invalid_fp8_dtype_raises(self):
         with self.assertRaisesRegex(ValueError, "fp8_dtype"):
