@@ -239,6 +239,7 @@ def test_manifest_preserves_lifecycle_dependencies():
         "_patch_dflash_drafting_slot_budget",
         "_patch_vllm_merge_multimodal_embeddings",
         "install_compact_prompt_tokens",
+        "install_compact_sched_output",
     ]
     assert stages["platform_activation"] == (
         stages["worker_init"] + stages["model_load"]

@@ -380,6 +380,7 @@ if TYPE_CHECKING:
     TPU_REUSE_UNCHANGED_BLOCK_TABLES: bool = False
     TPU_COMPACT_NEW_REQ_TOKENS: bool = False
     TPU_COMPACT_NEW_REQ_TOKENS_MIN: int = 4096
+    TPU_COMPACT_SCHED_OUTPUT: bool = False
     TPU_SAMPLER_TOP_P_KERNEL: bool = False
     TPU_MOE_ONEHOT_BOUNDED_SUBLANE_TOKENS: bool = False
     TPU_MINIMAX_M3_KV4_INDEXER_LARGE_BLOCK_Q: int = 0
@@ -2626,6 +2627,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_COMPACT_NEW_REQ_TOKENS_MIN": env_nonnegative_int(
         "TPU_COMPACT_NEW_REQ_TOKENS_MIN", 4096
     ),
+    # A request that the previous step did not schedule sends only its
+    # output-token tail in CachedRequestData.all_token_ids, not its whole
+    # context (core/compact_sched_output.py). With prefill spacing, every
+    # chunk after a long prompt's first one is such a request: the full
+    # ~184K-token list cost ~5 ms of engine-core copy + pickle and ~10 ms of
+    # worker unpickle (17-21 ms traced) before each chunk, with the device
+    # idle. The worker reads only all_token_ids[req][-num_output_tokens:],
+    # so its state is bit-identical.
+    "TPU_COMPACT_SCHED_OUTPUT": env_bool("TPU_COMPACT_SCHED_OUTPUT", default=False),
     # Token recovery without top-k or draft probabilities (the synthetic
     # verify's sampler) runs on a Pallas kernel holding each row as a dense
     # [vocab / 128, 128] slab (kernels/top_p_sample.py), 8 rows per call,
