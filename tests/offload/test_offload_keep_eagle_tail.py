@@ -31,6 +31,8 @@ def _group(idx, is_eagle_group):
         hashes_per_chunk=16,
         kv_event_group_spec=MagicMock(),
         sliding_window_size_in_chunks=None,
+        kv_cache_spec=MagicMock(),
+        manager_cls=MagicMock(),
         is_eagle_group=is_eagle_group,
     )
 
