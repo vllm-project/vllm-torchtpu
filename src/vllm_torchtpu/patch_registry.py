@@ -141,6 +141,12 @@ PATCHES = (
     # Data-parallel engine choice (VLLM_TPU_DP_PROMPT_BACKLOG): the engine
     # core publishes pending prompt tokens, the API server's client routes.
     Patch("vllm_torchtpu.core.dp_prompt_backlog:install_if_enabled", _ENGINE),
+    # Asynchronous KV loads (host prefix tier, P/D decode) must leave room for
+    # the loaded request's next chunk (VLLM_TPU_ASYNC_LOAD_ADMISSION).
+    Patch(
+        "vllm_torchtpu.core.async_load_admission:install_if_enabled",
+        ("engine_core",),
+    ),
     # After the backlog choice, which it wraps and falls back to
     # (VLLM_TPU_DP_PREFIX_AFFINITY); the API server's client routes.
     Patch("vllm_torchtpu.core.dp_prefix_affinity:install_if_enabled", _ACTIVE),
