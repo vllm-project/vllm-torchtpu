@@ -55,9 +55,7 @@ from vllm_torchtpu.kernels.experimental.adaptive_fused_moe.host import (
     weight_format_of_dtype,
 )
 from vllm_torchtpu.kernels.experimental.adaptive_fused_moe.kernel import (
-    build_combine_kernel,
     build_fused_ep_moe_kernel,
-    combine_step_tokens,
     rowquant_fp8,
 )
 from vllm_torchtpu.kernels.experimental.adaptive_fused_moe.router_ops import (
@@ -65,6 +63,10 @@ from vllm_torchtpu.kernels.experimental.adaptive_fused_moe.router_ops import (
 )
 from vllm_torchtpu.kernels.experimental.adaptive_fused_moe.token_parallel import (
     TokenReplicaLayout,
+)
+from vllm_torchtpu.kernels.fused_moe.v2.kernel import (
+    build_combine_kernel,
+    combine_step_tokens,
 )
 
 
