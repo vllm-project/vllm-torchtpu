@@ -1,0 +1,224 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Raiden host-store tuning keys (`HostStoreTuning`): parsing, host-order
+DMA and consecutive-run block allocation."""
+
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+from vllm.v1.core.block_pool import BlockPool
+
+from tests.offload.test_raiden_store_offload import (
+    FakeKVCacheStore,
+    _key,
+    make_manager,
+    sub_hashes,
+)
+from vllm_torchtpu.offload import contiguous_alloc
+from vllm_torchtpu.offload.raiden_connector import TPURaidenOffloadingScheduler
+from vllm_torchtpu.offload.raiden_store import (
+    HostStoreTuning,
+    RaidenLoadStoreSpec,
+    _dma_order,
+)
+
+
+def test_defaults_are_off():
+    tuning = HostStoreTuning.from_extra_config({})
+    assert tuning == HostStoreTuning()
+    assert tuning.host_order_dma is False
+    assert tuning.contiguous_alloc_scan_factor <= 1
+
+
+def test_parse_like_env_vars():
+    tuning = HostStoreTuning.from_extra_config(
+        {"host_order_dma": "1", "contiguous_alloc_scan_factor": "3"}
+    )
+    assert tuning.host_order_dma is True
+    assert tuning.contiguous_alloc_scan_factor == 3
+    tuning = HostStoreTuning.from_extra_config(
+        {"host_order_dma": True, "contiguous_alloc_scan_factor": 3}
+    )
+    assert tuning.host_order_dma is True
+    assert tuning.contiguous_alloc_scan_factor == 3
+    assert HostStoreTuning.from_extra_config({"host_order_dma": ""}) == (
+        HostStoreTuning()
+    )
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"host_order_dma": "maybe"},
+        {"contiguous_alloc_scan_factor": "three"},
+        {"contiguous_alloc_scan_factor": True},
+        {"contiguous_alloc_scan_factor": 2.5},
+    ],
+)
+def test_bad_values_raise(extra):
+    with pytest.raises(ValueError, match="kv_connector_extra_config"):
+        HostStoreTuning.from_extra_config(extra)
+
+
+def test_dma_order_returns_host_ids_sorted():
+    hashes, dev, host = _dma_order([b"a", b"b", b"c"], [7, 8, 9], [5, 3, 4])
+    assert hashes == [b"b", b"c", b"a"] and dev == [8, 9, 7] and host == [3, 4, 5]
+
+
+def _seed_host(store, key, host_ids):
+    from tests.offload.test_raiden_store_offload import FakeBlockStatus, _Entry
+
+    for sub_hash in sub_hashes(key):
+        store.entries[sub_hash] = _Entry(status=FakeBlockStatus.HOST)
+    host_of = dict(zip(sub_hashes(key), host_ids))
+    lookup = store.lookup
+
+    def lookup_with_host_ids(*args, **kwargs):
+        out = lookup(*args, **kwargs)
+        for sub_hash, block in out:
+            if sub_hash in host_of:
+                block.host_block_id = host_of[sub_hash]
+        return out
+
+    store.lookup = lookup_with_host_ids
+
+
+@pytest.mark.parametrize("on", [False, True])
+def test_prepare_load_reports_host_blocks_only_when_on(on):
+    store = FakeKVCacheStore()
+    m = make_manager(store, host_order_dma=on)
+    key = _key(1)
+    _seed_host(store, key, [13, 12, 11, 10])
+    spec = m.prepare_load([key], SimpleNamespace(req_id="r"))
+    assert spec.pinned
+    assert spec.host_block_ids == ([13, 12, 11, 10] if on else None)
+
+
+def test_local_load_runs_in_host_block_order():
+    store = FakeKVCacheStore()
+    m = make_manager(store, host_order_dma=True)
+    key = _key(1)
+    _seed_host(store, key, [13, 12, 11, 10])
+    spec = m.prepare_load([key], SimpleNamespace(req_id="r"))
+    m.submit_load_job(1, [key], [5], "r", host_block_ids=spec.host_block_ids)
+    (load,) = [c for c in store.calls if c.name == "load"]
+    assert load.args[0] == sub_hashes(key)[::-1]
+    assert load.args[1] == [23, 22, 21, 20]
+
+
+@pytest.mark.parametrize("on", [False, True])
+def test_store_runs_in_device_block_order_only_when_on(on):
+    store = FakeKVCacheStore()
+    m = make_manager(store, host_order_dma=on)
+    keys = [_key(1), _key(2)]
+    m.prepare_store(keys, SimpleNamespace(req_id="r"))
+    m.submit_store_job(1, keys, [6, 2])
+    (insert,) = [c for c in store.calls if c.name == "insert"]
+    first = keys[1] if on else keys[0]
+    assert insert.args[0][:4] == sub_hashes(first)
+
+
+def _bare_scheduler():
+    from unittest.mock import MagicMock
+
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
+        GroupOffloadConfig,
+        SchedulerOffloadConfig,
+    )
+
+    s = TPURaidenOffloadingScheduler.__new__(TPURaidenOffloadingScheduler)
+    s.config = SchedulerOffloadConfig(
+        kv_group_configs=(
+            GroupOffloadConfig(
+                group_idx=0,
+                tokens_per_block=16,
+                tokens_per_chunk=16,
+                hashes_per_chunk=1,
+                kv_event_group_spec=MagicMock(),
+                sliding_window_size_in_chunks=None,
+                kv_cache_spec=MagicMock(),
+                manager_cls=MagicMock(),
+            ),
+        ),
+        blocks_per_chunk=1,
+        tokens_per_hash=16,
+        num_workers=1,
+        offload_prompt_only=False,
+        supports_partial_tail=False,
+    )
+    return s
+
+
+def test_align_load_blocks_to_host_order():
+    s = _bare_scheduler()
+    pool = BlockPool(num_gpu_blocks=16, enable_caching=True, hash_block_size=16)
+    fresh = pool.get_new_blocks(3)  # ids 1, 2, 3
+    keys = [_key(i) for i in range(3)]
+    # Host blocks per key (factor 1): key 0 -> 30, key 1 -> 10, key 2 -> 20.
+    src = RaidenLoadStoreSpec(keys, host_block_ids=[30, 10, 20])
+    dst = SimpleNamespace(
+        block_ids=np.array([b.block_id for b in fresh]), block_indices=[0]
+    )
+    s._req_status = {"r": SimpleNamespace(transfer_jobs={7})}
+    s._current_batch_load_jobs = {7: SimpleNamespace(src_spec=src, dst_spec=dst)}
+    group = list(fresh)
+    s._align_load_blocks_to_host_order(
+        SimpleNamespace(request_id="r"), SimpleNamespace(blocks=(group,))
+    )
+    # Lowest device block to the lowest host block.
+    assert dst.block_ids.tolist() == [3, 1, 2]
+    assert [b.block_id for b in group] == [3, 1, 2]
+
+
+def test_align_is_a_noop_without_host_blocks():
+    s = _bare_scheduler()
+    pool = BlockPool(num_gpu_blocks=16, enable_caching=True, hash_block_size=16)
+    fresh = pool.get_new_blocks(3)
+    src = RaidenLoadStoreSpec([_key(i) for i in range(3)])
+    dst = SimpleNamespace(
+        block_ids=np.array([b.block_id for b in fresh]), block_indices=[0]
+    )
+    s._req_status = {"r": SimpleNamespace(transfer_jobs={7})}
+    s._current_batch_load_jobs = {7: SimpleNamespace(src_spec=src, dst_spec=dst)}
+    s._align_load_blocks_to_host_order(
+        SimpleNamespace(request_id="r"), SimpleNamespace(blocks=(list(fresh),))
+    )
+    assert dst.block_ids.tolist() == [1, 2, 3]
+
+
+def _scatter(pool):
+    """Free blocks 1..12 in a scattered order: odd ids first, then even."""
+    blocks = pool.get_new_blocks(12)
+    by_id = {b.block_id: b for b in blocks}
+    pool.free_blocks([by_id[i] for i in (1, 3, 5, 7, 9, 11, 2, 4, 6, 8, 10, 12)])
+
+
+def test_contiguous_alloc_takes_runs_from_the_oldest_blocks():
+    pool = BlockPool(num_gpu_blocks=16, enable_caching=True, hash_block_size=16)
+    _scatter(pool)
+    contiguous_alloc.install(pool, scan_factor=3, max_scan=64)
+    got = [b.block_id for b in pool.get_new_blocks(4)]
+    ids = sorted(got)
+    assert ids == list(range(ids[0], ids[0] + 4))
+
+
+@pytest.mark.parametrize("factor", [None, 1, 3])
+def test_scheduler_installs_contiguous_alloc_only_when_asked(factor):
+    s = _bare_scheduler()
+    extra = {} if factor is None else {"contiguous_alloc_scan_factor": factor}
+    s._host_store = HostStoreTuning.from_extra_config(extra)
+    pool = BlockPool(num_gpu_blocks=16, enable_caching=True, hash_block_size=16)
+    s.bind_gpu_block_pool(pool)
+    assert getattr(pool, "_tpu_contiguous_alloc", False) == (factor == 3)

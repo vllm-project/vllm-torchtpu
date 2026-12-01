@@ -57,6 +57,7 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
+import numpy as np
 import torch
 from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.utils import yield_req_data
@@ -88,6 +89,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
     OffloadingConnector,
 )
+from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
 from vllm.v1.kv_offload.base import (
@@ -105,6 +107,7 @@ from vllm.v1.request import Request
 from vllm_torchtpu import envs as tpu_envs
 from vllm_torchtpu.distributed import utils as dist_utils
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.offload import contiguous_alloc
 from vllm_torchtpu.offload.metrics import (
     RaidenOffloadingConnectorStats,
     TPURaidenOffloadingPromMetrics,
@@ -122,6 +125,7 @@ from vllm_torchtpu.offload.raiden_staging import (
 )
 from vllm_torchtpu.offload.raiden_store import (
     AdmissionOp,
+    HostStoreTuning,
     RaidenLoadStoreSpec,
     RaidenOffloadingManager,
     TPURaidenStoreOffloadingSpec,
@@ -351,6 +355,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
     # without __init__).
     _staged: StagedTransferScheduler | None = None
     _write_back: WriteBackPolicy | None = None
+    _host_store: HostStoreTuning = HostStoreTuning()
     _block_pool = None
     # late_store only: blocks the pool hands out between two connector metas.
     _fresh_block_ids: set[int] | None = None
@@ -377,6 +382,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         self._raiden_manager: RaidenOffloadingManager = self.manager
         self._fence_pending: dict[int, _ParkedStore] = {}
         self._write_back = WriteBackPolicy.from_extra_config(spec.extra_config or {})
+        self._host_store = HostStoreTuning.from_extra_config(spec.extra_config or {})
         # Write-back state: finished requests whose chunks are not stored yet
         # (their finish is deferred), the blocks each one would store, and
         # each such block's owners (shared prefix blocks have several).
@@ -412,8 +418,21 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         its free queue tells write-back which finished requests near
         eviction. With ``late_store`` the pool's fresh blocks are watched, so
         a held chunk reallocated before the window reached it is stored in
-        that step."""
+        that step. With ``contiguous_alloc_scan_factor`` > 1 its fresh blocks
+        come out as consecutive runs (`contiguous_alloc`)."""
         self._block_pool = gpu_block_pool
+        # No deeper than the write-back window looks for requests to flush, so
+        # a held request's blocks are reused no earlier than write-back can see
+        # them coming (one it has not flushed yet is dropped, as before).
+        contiguous_alloc.install(
+            gpu_block_pool,
+            scan_factor=self._host_store.contiguous_alloc_scan_factor,
+            max_scan=(
+                self._write_back.window_blocks
+                if self._write_back
+                else WriteBackPolicy.window_blocks
+            ),
+        )
         if self._write_back is None or not self._write_back.late_store:
             return
         fresh: set[int] = set()
@@ -828,6 +847,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 device_block_ids,
                 job.req_id,
                 pinned=src_spec.pinned,
+                host_block_ids=src_spec.host_block_ids,
             )
 
         # Handle jobs_to_flush (source blocks are about to be recycled):
@@ -875,6 +895,63 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             finished_store_job_ids=finished_store_ids,
             finished_load_jobs=finished_loads,
             failed_load_req_ids=failed_load_req_ids,
+        )
+
+    def update_state_after_alloc(
+        self, request: Request, blocks: KVCacheBlocks, num_external_tokens: int
+    ) -> None:
+        super().update_state_after_alloc(request, blocks, num_external_tokens)
+        if num_external_tokens:
+            self._align_load_blocks_to_host_order(request, blocks)
+
+    def _align_load_blocks_to_host_order(
+        self, request: Request, blocks: KVCacheBlocks
+    ) -> None:
+        """Give the load's fresh blocks to its keys in host-block order
+        (`HostStoreTuning.host_order_dma`; a no-op without host blocks).
+
+        A load moves fastest into device blocks that ascend with the host
+        blocks it reads (`raiden_store._dma_order`). The blocks the scheduler
+        just allocated for the load hold nothing yet, so which key lands in
+        which of them is free: sort them, and hand the lowest one to the key
+        with the lowest host block. The request's block list is permuted in
+        place, so its block table and later prefix caching follow: `blocks`
+        must wrap the KV cache manager's own lists, as the scheduler's
+        `get_blocks()` does on the async-load path this connector takes.
+        """
+        req_status = self._req_status.get(request.request_id)
+        if req_status is None or len(req_status.transfer_jobs) != 1:
+            return
+        job = self._current_batch_load_jobs.get(next(iter(req_status.transfer_jobs)))
+        if job is None or len(self.config.kv_group_configs) != 1:
+            return
+        src_spec, dst_spec = job.src_spec, job.dst_spec
+        assert isinstance(src_spec, RaidenLoadStoreSpec)
+        num_blocks = len(dst_spec.block_ids)
+        host_ids = src_spec.host_block_ids
+        if not src_spec.pinned or not host_ids or num_blocks < 2:
+            return
+        if len(src_spec.keys) != num_blocks or len(host_ids) % num_blocks:
+            return
+        if min(host_ids) < 0:
+            return  # some bytes come from a peer or the storage tier
+        # Every key expands to the same number of sub-hashes, which travel
+        # together: order keys by their first one. Any assignment of the fresh
+        # blocks is correct; the order only decides how well the copy coalesces.
+        key_host_ids = host_ids[:: len(host_ids) // num_blocks]
+        start = dst_spec.block_indices[0]
+        group_blocks = blocks.blocks[self.config.kv_group_configs[0].group_idx]
+        fresh = group_blocks[start : start + num_blocks]
+        if [b.block_id for b in fresh] != dst_spec.block_ids.tolist() or any(
+            b.block_hash is not None or b.ref_cnt != 1 for b in fresh
+        ):
+            return
+        by_host = sorted(range(num_blocks), key=key_host_ids.__getitem__)
+        block_at = dict(zip(by_host, sorted(fresh, key=lambda b: b.block_id)))
+        aligned = [block_at[pos] for pos in range(num_blocks)]
+        group_blocks[start : start + num_blocks] = aligned
+        dst_spec.block_ids = np.array(
+            [b.block_id for b in aligned], dtype=dst_spec.block_ids.dtype
         )
 
     def peek_external_prefix_tokens(
