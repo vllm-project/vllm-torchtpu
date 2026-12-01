@@ -20,7 +20,10 @@ point ran, which form key re-runs it here, and whether that form's code is byte-
   (the living `b1` / `b3` / `d1121` with every lever merged there: FP4D, P-AR384, PLEFAST, PRIME-EARLY, LAND-PREP, FAST_COMPILED_CALL,
   H0a, MOED XCHG / MFC h8, QSA step plan; each env-keyed and default off).
 - **Frozen forms added for old points:** `w3` (the `2bc75911f5` package our older oxpd points ran, because `_forms/oxpd` is now Jiaxin's);
-  `b1f` / `b3f` (the `99b8276fa8` `b1` / `b3` packages the C2 and b3-PD points ran, because `b1` / `b3` are now `b7261403bd`'s).
+  `b1f` / `b3f` (the `99b8276fa8` `b1` / `b3` packages the C2 and b3-PD points ran, because `b1` / `b3` are now `b7261403bd`'s);
+  `q38fpk` (`5626375c76`'s `q38f`, tree `6057773e72`: the decode package of the PAIRKV cars, because this branch's living `q38f`
+  carries the 9 FP4MK files on top of it); `q38fx` (the Exos tree's `q38f`, tree `8db034be2e` = `3b578d14ad` + the 7 files of the
+  Exos `q38fpp1` pre-patch: the Exos FP4 points ran it). Added by the commit `937074d386` (M5).
 - Fact worth knowing: Jiaxin's `_forms/oxpd/vllm_torchtpu` (tree `e065b7fd65`) is byte-identical to our `q38f` package at `7af8e6ca0b`
   (shagarw's q38f-1124-opt). His PD-proposal decode form is the q38f code we serve, without our FP4MK / PAIRKV additions.
 
@@ -40,14 +43,21 @@ levers env-keyed and default off.
 | `j-23d6b74d-e32c-4529-b83d` | 278.46 @ 123.97 (TTFT 5.05) | 1P1D c176, d64 k3 / p14 (C2 form) | 99b8276fa8 (I: same tarball bytes as c184-f), Q38_FORM=b1 | `Q38_FORM=b1f` | exact (as c184-f) | stored render |
 | `j-fb22a973-bd48-48b4-932a` | 258.02 @ 126.38 (TTFT 4.30) | 1P1D c160, d64 k3 / p14 (C2 form) | 99b8276fa8, Q38_FORM=b1 | `Q38_FORM=b1f` | exact (as c184-f) | stored render |
 | `j-b157161f-b75d-4283-ac5e` | 180.10 @ 169.53 (TTFT 7.43) | 1P1D c108, d32 k3 / p14, FP4-A | b7261403bd, Q38_FORM=b3 | `Q38_FORM=b3` | exact: _forms/b3 == b7261403bd's (tree fb68add9e6) | stored render |
-| `j-2cac7223-f494-44fe-9944` | 56.71 @ 425.82 (TTFT 8.97) | Exos 1P1D c28, d4 k3 / p8, FP4 decode | Exos tree `tree_475cf570b2_fp4mkasfix12`, Q38_FORM=q38f (that q38f = `3b578d14ad` + the 7 Exos `q38fpp1` pre-patched files) | not yet: needs the frozen form `q38fx` (next commit on this branch) | GAP: no dir on this head equals what it ran (this head's `q38f` = `3b578d14ad` + 3 PAIRKV files, without the Exos pre-patch) | stored render (Exos) |
+| `j-2cac7223-f494-44fe-9944` | 56.71 @ 425.82 (TTFT 8.97) | Exos 1P1D c28, d4 k3 / p8, FP4 decode | Exos tree `tree_475cf570b2_fp4mkasfix12`, Q38_FORM=q38f (that q38f = `3b578d14ad` + the 7 Exos `q38fpp1` pre-patched files) | `Q38_FORM=q38fx` | exact: _forms/q38fx (tree 8db034be2e) == that tree's _forms/q38f, file by file (blob ids measured on the VM) | stored render (Exos) |
 
-Correction (2026-11-30): an earlier draft of this file gave `j-2cac7223` the form `q38f` = `3b578d14ad` + PAIRKV with a flag-off
-proof. That missed the 7-file Exos pre-patch its tree carried. The frozen form `q38fx` that equals it lands in the next commit on
-this branch. This point was posted before the branch-first rule.
+Correction (2026-11-30): an earlier draft of this file gave `j-2cac7223` the form `q38f` = `3b578d14ad` + PAIRKV. That missed the
+7-file Exos pre-patch its tree carried, so no dir on the branch equalled what it ran until `q38fx` was added (commit M5). This
+point was posted before the branch-first rule.
 
 Labels: "exact" means the form dir (or package dir) on this branch has the same git tree id as the code the point ran. "(I)" marks a
 tree inferred from identical tarball bytes and the same form key as a sibling whose tree is measured (CURVE-AUDIT-1 1.5).
+
+## Points in flight (each posts only after `curve_postcheck.py` passes on the pushed head)
+
+| Car (job) | Ran (both legs) | Re-run here with | Code equality on this branch |
+|---|---|---|---|
+| F16 `q38-jxexos2-sheet-x-c56s16-h224-fp4` (`j-751ce8a7-0c8a-4a9f-9079`, Exos) | Exos tree `tree_475cf570b2_fp4mkasfix12`, `Q38_FORM=q38f` | `Q38_FORM=q38fx` | exact: `q38fx` == that tree's `q38f` file by file (measured on the VM) |
+| F12 `q38-jxexos2-sheet-x-c48s12-h224-fp4` (`j-b51183e2-7ab2-4597-bc91`, Exos) | Exos tree `tree_475cf570b2_fp4mkasfix12`, `Q38_FORM=q38f` | `Q38_FORM=q38fx` | exact: `q38fx` == that tree's `q38f` file by file (measured on the VM) |
 
 ## How to re-run a point
 
@@ -61,13 +71,28 @@ tree inferred from identical tarball bytes and the same form key as a sibling wh
 3. **Exos rows** also need `Q38X_EXPECT_SRC_HASH` set to this tree's SRC (`find src -type f -name '*.py' -print0 | LC_ALL=C sort -z |
    xargs -0 sha1sum | sha1sum | cut -c1-10`), and see the Exos caveat in REPRODUCE.md step 3 (the Exos bootstrap patches the main
    package, not `_forms/<form>`).
+   - `q38fx` already carries the Exos pre-patch in its bytes, so the Exos FP4 points re-run on it with `Q38_FORM=q38fx`.
+   - **Gap: the w3 Exos rows** (`j-8f66f71f`, `j-c325b23f`, `j-ebb63496`, `j-15ca9825`, `j-a8bff01e`). These ran the `2bc75911f5`
+     main package with the Exos bootstrap patching that main package at run time. Under `Q38_FORM=w3` the bootstrap still patches the
+     main package, not `_forms/w3`, so an Exos re-run of these rows needs an Exos-patched frozen form (as `q38fx` is for `q38f`).
+     That form is owed. The "exact" in their rows is for the package bytes before the Exos patch.
 4. **Basis.** Every posted point here runs thinking ON, a k1 prefill drafter and golden AL (IX basis). Keep it.
+5. **Shared files every point runs** (`curve_postcheck.py` check (d) compares them by blob).
+   - `src/sitecustomize.py` here is `b4aefd63a0`. Points from the older trees (`9f0c924d16`, `139d15a14e`, `2bc75911f5`, `1ea5a165a7`,
+     `859e11f16e`) ran `2ba2df762a`. The only difference is an env-gated `CDK_MEMLOG` diagnostics block (66 added lines, nothing
+     removed; it returns at once unless `CDK_MEMLOG=1`), so keep `CDK_MEMLOG` unset when re-running those points.
+   - The gate `src/vllm_torchtpu/__init__.py` differs from the gate in each point's own tree only in the accepted-names list and the
+     docstring (identical routing code, checked by AST). The exceptions are the pre-forms and oxpd gates of the re-keyed rows
+     (`k_pkg`, `w3`, `oxk`): those points re-run through `Q38_FORM`, and the routing on this tree is proven by M1124 leg B.
+   - The default proxy `examples/disagg/toy_proxy_server.py` is Jiaxin's (`304fc5bd16`). Older points re-run their own proxy through
+     `Q38_PROXY_FORM`, as their rows say.
 
 ## How to add a lever (every new car and lever lands on this branch)
 
 1. **Commit on top of this branch**, never a side branch: put the change in the living form the point uses (`b1`, `b3`, `d1121`,
    `hix` or `q38f`), behind a new env key that defaults off, and add the key to that form's compile-cache key when it changes a program.
-   Never edit a frozen form (`k_*`, `oxk`, `w3`, `b1f`, `b3f`) or Jiaxin's main package / `_forms/oxpd` in a q38 lever commit.
+   Never edit a frozen form (`k_*`, `oxk`, `w3`, `b1f`, `b3f`, `q38fpk`, `q38fx`) or Jiaxin's main package / `_forms/oxpd` in a q38
+   lever commit.
 2. **CPU proof before any car:** key unset == the parent commit (compile factors, the touched kernels' jaxpr at the served shapes,
    the form's tests), key set == the intended change, planted mutants caught; plus the M1124 kit with the living form's FORMHASH
    re-pinned. Pre-state it in runs.md.
@@ -75,8 +100,13 @@ tree inferred from identical tarball bytes and the same form key as a sibling wh
 
 ## Proofs of record for this tree
 
-- Head proved: `af05b50fa8`. This file is a docs-only commit on top of it: it adds only `CURVE_POINTS.md`, so `src/` and its SRC
-  hash `d6f8388f4b` are unchanged and the proofs below carry.
+- Head proved: `937074d386` (M5 = `af05b50fa8` M4 + frozen forms `q38fpk` / `q38fx`; SRC `dd0b78ba58`). This file's commit merges
+  the previous head of this branch with M5 and adds only `CURVE_POINTS.md`, so `src/` equals M5's.
+- P1b (M5): the M1124 kit v5p on `937074d386`: 24 F rows (the 12 form-keyed posted points incl. `j-2cac7223` on `q38fx`, and the
+  in-flight legs above), gate tests (42), living-form pins and 5 planted form-byte mutants. CPU job `q38-cpu-cb3-m1124v5p-dev1`
+  = `j-53ebc480-5216-4e21-a10e`; its pass line is `M1124_SUMMARY PASS head 937074d386 src dd0b78ba58 base 54e26bac92 points 23`.
+- P1 and P3 below are about M4 `af05b50fa8` (P3 with the disclosed `test_wholestep.py` gap), which M5 extends only by
+  the two new form dirs and two gate names.
 - P1: the M1124 kit v5o on `af05b50fa8`: every M1124 point via its form key, F rows (both curve sheets) for the 12 form-keyed points (`k_pkg`, `w3`,
   `oxk`) and the 9 `b1f` / `b3f` points, living-form pins, gate tests and 3 planted form-byte mutants. CPU job
   `q38-cpu-cb1-m1124v5o-dev1` = `j-66fe38aa-ee51-4f9a-b0d1`; its pass line is
@@ -96,6 +126,6 @@ tree inferred from identical tarball bytes and the same form key as a sibling wh
     per tree, 3600 s each, + mutant MC) is pending; its job ids and result will be added in a later docs commit.
   - Two earlier single-job runs are not proofs: `j-9c7424b0` (kit defect: the `tests_oxpd` group never collected) and
     `j-e1ce0c6f` (that group was killed by its 4200 s timeout on both trees, so its outcomes were never compared).
-- `b1` (`j-c275c999`) and `b3` (`j-b157161f`) are exact by tree id against `b7261403bd`. `j-2cac7223` is a disclosed gap until
-  `q38fx` lands (see its row).
+- `b1` (`j-c275c999`) and `b3` (`j-b157161f`) are exact by tree id against `b7261403bd`; `j-2cac7223` is exact on `q38fx`
+  (P1b F row).
 - Read results (exit codes, last lines, log md5s): reports/runs.md under CURVEBR-2, CURVEBR-3 and CURVEBR-4.
