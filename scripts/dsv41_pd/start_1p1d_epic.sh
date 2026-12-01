@@ -12,10 +12,11 @@
 # 代码目录用 CODE_DIR 指定；PYTHONPATH 放在前面，盖过 venv 里 editable 安装的旧目录。
 set -euo pipefail
 ROLE="${1:?usage: start_1p1d_epic.sh <prefill|decode>}"
-CODE_DIR="${CODE_DIR:-/zzlfs/temu/src/vllm-torchtpu-cszhz}"
+CODE_DIR="${CODE_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
 
 # 新代码要求 torch-tpu 0.2 / jax 0.11.2 / libtpu 0.0.50，用单独的 venv（旧 .venv 留给旧 PD 部署）。
-source "${VENV:-/zzlfs/temu/.venv-epic}/bin/activate"
+# VENV="": use the current python (a container image with the runtime installed).
+if [[ -n "${VENV-/zzlfs/temu/.venv-epic}" ]]; then source "${VENV-/zzlfs/temu/.venv-epic}/bin/activate"; fi
 cd "${CODE_DIR}"
 export PYTHONPATH="${CODE_DIR}/src${PYTHONPATH:+:$PYTHONPATH}"
 # Rocky/RHEL 宿主（glibc 2.34）：venv 里自编的 tpu_sync _tpu_raiden_torch_2_13_0.so 是 Ubuntu 24.04 编的（要 glibc 2.38），
@@ -25,8 +26,8 @@ if [[ -f /etc/redhat-release && -d /zzlfs/temu/overlay-el9/tpu_sync ]]; then
 fi
 ulimit -c 0
 
-export MODEL_URI="gs://zzl-bucket/models/DeepSeek-V4.1-Flash"
-export TOKENIZER_DIR="/tmp/dsv41-tokenizer"
+export MODEL_URI="${MODEL_URI:-gs://zzl-bucket/models/DeepSeek-V4.1-Flash}"
+export TOKENIZER_DIR="${TOKENIZER_DIR:-/tmp/dsv41-tokenizer}"
 export POD_IP="${POD_IP:-$(hostname -I | awk '{print $1}')}"
 export VLLM_HOST_IP="${POD_IP}"
 # --- 单机模式：只用本机 4 颗芯片（这台机器是 tpu7x-32 多机 slice 的一个 worker）---

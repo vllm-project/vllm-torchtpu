@@ -13,9 +13,10 @@ ap.add_argument("--tokens", type=int, nargs="+", default=[3000, 20000])
 ap.add_argument("--offset", type=int, default=3000000)
 ap.add_argument("--proxy", default="http://10.128.0.175:8000")
 ap.add_argument("--direct", default="http://10.128.0.177:8200")
+ap.add_argument("--corpus-glob", default="/zzlfs/temu/vllm-torchtpu/**/*.py")
 args = ap.parse_args()
 corpus = "".join(open(p, errors="replace").read() for p in
-                 sorted(glob.glob("/zzlfs/temu/vllm-torchtpu/**/*.py", recursive=True)))
+                 sorted(glob.glob(args.corpus_glob, recursive=True)))
 QUESTION = "\n\n# Question: what does the code above do? Answer in two sentences.\n# Answer:"
 
 

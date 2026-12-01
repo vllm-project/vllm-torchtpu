@@ -14,7 +14,7 @@ DECODE_HOST=${DECODE_HOST:-10.128.0.177}
 export VLLM_PLUGINS="" TORCH_DEVICE_BACKEND_AUTOLOAD=0 PYTHONUNBUFFERED=1
 export PROXY_TOKENIZER="${PROXY_TOKENIZER-/tmp/dsv41-tokenizer}"
 # 用 .venv-epic：有 orjson（请求体序列化，见 toy_proxy_server._json_body）。
-exec "${PROXY_PYTHON:-/zzlfs/temu/.venv-epic/bin/python}" /zzlfs/temu/scripts/toy_proxy_server.py \
+exec "${PROXY_PYTHON:-/zzlfs/temu/.venv-epic/bin/python}" "$(dirname "${BASH_SOURCE[0]}")/toy_proxy_server.py" \
   --host 0.0.0.0 --port "${PORT:-8000}" \
   --prefiller-host "$PREFILL_HOST" --prefiller-port 8100 \
   --decoder-host "$DECODE_HOST" --decoder-port 8200
