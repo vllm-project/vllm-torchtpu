@@ -234,7 +234,8 @@ class RoutedExpertsCapture:
         _reject_uncapturable_layers(model)
         moe_layer_ids = _moe_layer_ids(model)
         num_gathered_dp_ranks, gathered_rows_index = _gathered_dp_rows(model)
-        self._connector = get_aux_output_connector(model, vllm_config, kv_cache_config)
+        self._connector = get_aux_output_connector(model, vllm_config)
+        self._connector.initialize_output_storage(kv_cache_config)
         # Every rank runs the same compiled forward, but vLLM's connector takes
         # the step's rows only from the first TP rank, so only that rank copies
         # them to the host.

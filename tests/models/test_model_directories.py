@@ -68,6 +68,13 @@ for mod_name, attrs in stubs.items():
     mod.__dict__.update(attrs)
     sys.modules[mod_name] = mod
 register()
+# An import inside register() still runs at plugin load, so register() must
+# not pull in the package's experimental code either.
+experimental = f"{{package.__name__}}.experimental"
+loaded = [
+    m for m in sys.modules if m == experimental or m.startswith(experimental + ".")
+]
+assert not loaded, f"register() imported experimental code: {{loaded}}"
 print(sorted(registered))
 """
 
@@ -223,6 +230,22 @@ def test_import_free_check_runs_register_against_vllm_registries(tmp_path) -> No
     res = _check_import_free("_test_reg", str(tmp_path))
     assert res.returncode == 0, res.stderr[-3000:]
     assert "XForCausalLM" in res.stdout
+
+
+def test_import_free_check_fails_when_register_imports_experimental(
+    tmp_path,
+) -> None:
+    pkg = tmp_path / "_test_exp"
+    (pkg / "experimental").mkdir(parents=True)
+    (pkg / "experimental" / "__init__.py").write_text("")
+    (pkg / "experimental" / "hooks.py").write_text("X = 1\n")
+    (pkg / "__init__.py").write_text(
+        "def register():\n    from .experimental import hooks\n"
+    )
+
+    res = _check_import_free("_test_exp", str(tmp_path))
+    assert res.returncode != 0, res.stdout
+    assert "register() imported experimental code" in res.stderr, res.stderr[-3000:]
 
 
 def test_import_free_check_fails_without_register(tmp_path) -> None:
