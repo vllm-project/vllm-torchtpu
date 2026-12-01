@@ -47,7 +47,11 @@ class TpuDpScheduler(AsyncScheduler):
         if not throttle_prefills:
             # Open window for draining accumulated prefills.
             self._drain_prefill = True
-        if self._drain_prefill and not (self.waiting or self.skipped_waiting):
+        if self._drain_prefill and not (
+            self.waiting
+            or getattr(self, "kv_holding_waiting", None)
+            or getattr(self, "async_kv_waiting", None)
+        ):
             # In drain mode until all accumulated prefills are scheduled.
             self._drain_prefill = False
         if self._drain_prefill:

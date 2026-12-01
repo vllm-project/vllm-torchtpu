@@ -310,7 +310,8 @@ def _ep_dp_worker(monkeypatch, dp_size, expert_parallel, local, peer):
     monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
     worker = TPUWorker.__new__(TPUWorker)
     worker.cache_config = SimpleNamespace(
-        kv_cache_memory_bytes=None, gpu_memory_utilization=0.9
+        kv_cache_memory_bytes=None, gpu_memory_utilization=0.9,
+        resolved_gpu_memory_utilization=0.9,
     )
     worker.parallel_config = SimpleNamespace(
         data_parallel_size=1, enable_expert_parallel=expert_parallel

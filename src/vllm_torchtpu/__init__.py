@@ -1077,6 +1077,7 @@ def _patch_vllm_hybrid_pcp_block_sizes() -> None:
             metrics_collector=None,
             num_hash_lookahead_tokens=0,
             num_prefill_lookahead=0,
+            allow_partial_hash_hits: bool = True,
         ):
             groups = kv_cache_config.kv_cache_groups
             logical_pcp_world_size = pcp_world_size
@@ -1149,6 +1150,7 @@ def _patch_vllm_hybrid_pcp_block_sizes() -> None:
                 metrics_collector,
                 num_hash_lookahead_tokens=num_hash_lookahead_tokens,
                 num_prefill_lookahead=num_prefill_lookahead,
+                allow_partial_hash_hits=allow_partial_hash_hits,
             )
 
         _get_coordinator_with_logical_pcp_blocks._tpu_hybrid_pcp_coordinator_patch = (
@@ -1906,42 +1908,6 @@ if "proxy" in envs.JAX_PLATFORMS:
         logger.error(
             "Error occurred while importing pathwaysutils or logging TPU info: %s", e
         )
-
-
-def _patch_vllm_block_pool_lifo_free() -> None:
-    """Restore pre-#48017 LIFO block reuse when prefix caching is off.
-
-    vllm a82f1b38 switched hashless freed blocks from prepend (LIFO reuse
-    of a small hot set of block ids) to append (FIFO) when prefix caching
-    is disabled. On TPU v7x the FIFO order cycles the entire KV block-id
-    space under sustained load and an indexed SparseCore-offloaded op on
-    the paged-KV path traps with E0200 RuntimeUnexpectedCoreHalt (UserFatal
-    on SC2). Bisect evidence: docs/sc2-sparsecore-halt-2026-08.md on branch
-    mhhua/sc2-sparsecore-halt-evidence, vllm-torchtpu-dev builds 136-146.
-    Behavior with prefix caching enabled is unchanged. Remove once the
-    SparseCore index handling is fixed in the TPU runtime.
-    """
-    from vllm.v1.core.block_pool import BlockPool
-
-    if BlockPool.__dict__.get("_tpu_lifo_free_patch", False):
-        return
-
-    def free_blocks(self, ordered_blocks) -> None:
-        blocks_with_hash = []
-        blocks_without_hash = []
-        for block in ordered_blocks:
-            block.ref_cnt -= 1
-            if block.ref_cnt == 0 and not block.is_null:
-                if block.block_hash is None:
-                    blocks_without_hash.append(block)
-                else:
-                    blocks_with_hash.append(block)
-        self.free_block_queue.prepend_n(blocks_without_hash)
-        self.free_block_queue.append_n(blocks_with_hash)
-
-    BlockPool.free_blocks = free_blocks
-    BlockPool._tpu_lifo_free_patch = True
-    logger.info("Applied LIFO free-block patch (pre-vllm#48017 order) to BlockPool")
 
 
 def _patch_vllm_same_step_prefix_hits() -> None:

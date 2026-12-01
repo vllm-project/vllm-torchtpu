@@ -135,7 +135,6 @@ def _output(reqs, received=(), eos=()) -> ModelRunnerOutput:
     ids = [r.request_id for r in reqs]
     return ModelRunnerOutput(
         req_ids=ids,
-        req_id_to_index={rid: i for i, rid in enumerate(ids)},
         sampled_token_ids=[[EOS if r in eos else 0] for r in reqs],
         logprobs=None,
         prompt_logprobs_dict={},

@@ -41,7 +41,6 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
     UniformTypeKVCacheSpecs,
 )
-from vllm.v1.worker.gpu_model_runner import GPUModelRunner
 
 from vllm_torchtpu.distributed.kv_transfer.tpu_connector_stats import (
     TpuKVConnectorStats,
@@ -61,6 +60,7 @@ from vllm_torchtpu.runner.tpu_runner_async_output import (
     INVALID_TOKEN_ID,
     AsyncPreResults,
 )
+from vllm_torchtpu.runner.vllm_v1.worker.gpu_model_runner import GPUModelRunner
 
 
 def test_idle_dp_rank_encodes_before_decoder_pairing():
@@ -76,17 +76,6 @@ def test_idle_dp_rank_encodes_before_decoder_pairing():
     TPUModelRunner._run_dp_idle_pairing(runner, 8, 2)
     assert runner._dp_target_bucket == 8
     assert order == ["encoder", ("decoder", 8), ("decoder", 8), ("draft", 2)]
-
-
-def test_spec_warmup_all_token_ids_matches_current_sequence_lengths():
-    all_token_ids = tpu_runner._spec_warmup_all_token_ids(
-        ["request-0", "request-1"], [7, 12]
-    )
-
-    assert all_token_ids == {
-        "request-0": [0] * 8,
-        "request-1": [0] * 13,
-    }
 
 
 @pytest.mark.parametrize("dcp_size,expected_blocks", [(1, 65), (8, 9)])

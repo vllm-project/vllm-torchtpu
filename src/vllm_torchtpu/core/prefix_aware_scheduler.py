@@ -242,10 +242,24 @@ class PrefixAwareScheduler(AsyncScheduler):
         return (tier, cold_tokens, request.arrival_time), warmth, tier_tokens
 
     def _select_waiting_queue_for_scheduling(self) -> RequestQueue | None:
-        queue = super()._select_waiting_queue_for_scheduling()
+        # Kept for callers and tests that drive the promotion directly.
+        queue = getattr(self, "kv_holding_waiting", None) or getattr(
+            self, "waiting", None
+        )
         if queue is not None:
             self._promote_warmest(queue)
         return queue
+
+    def schedule(self, throttle_prefills: bool = False):
+        # vLLM 0.34 dropped the _select_waiting_queue_for_scheduling hook: promote
+        # in the queue its scheduling loop drains first (KV-holding requests,
+        # else the waiting queue) before the stock schedule() runs.
+        queue = getattr(self, "kv_holding_waiting", None) or getattr(
+            self, "waiting", None
+        )
+        if queue is not None:
+            self._promote_warmest(queue)
+        return super().schedule(throttle_prefills)
 
     def _promote_warmest(self, queue: RequestQueue) -> None:
         """Promote the request with the fewest uncached tokens within WINDOW."""

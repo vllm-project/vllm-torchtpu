@@ -24,7 +24,7 @@ requests waiting lifts the loop's cap and enforces the real one itself, so the
 loop can only start async loads:
 
 * a request whose load finished is not promoted while the set is full
-  (``_try_promote_blocked_waiting_request``): it waits, KV-ready, for a slot;
+  (``_handle_blocked_waiting_request``): it waits, KV-ready, for a slot;
 * a request that would run without an async load stops the scan
   (``_reserve_prefill_lookahead`` returns 0 for a request not yet running);
 * a new load is refused once N requests are held (loading or loaded, not yet
@@ -32,7 +32,7 @@ loop can only start async loads:
   blocks for the running set beyond the in-flight loads' reservation
   (``_inflight_prefill_reserved_blocks``).
 
-When a slot frees, FCFS selection serves ``skipped_waiting`` (the held
+When a slot frees, vLLM drains ``kv_holding_waiting`` (the held
 requests) first, so a KV-ready request takes the slot on the same step. Ported
 from the Qwen3.5 PrefixAwareScheduler's decode prefetch.
 """
@@ -139,7 +139,7 @@ class _KvPrefetchMixin(_SchedulerBase):
         self._kv_prefetch_maybe_log()
         return output
 
-    def _try_promote_blocked_waiting_request(self, request: Request) -> bool:
+    def _handle_blocked_waiting_request(self, request: Request) -> bool:
         if (
             request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
             and self._kv_prefetch_at_cap()
@@ -147,7 +147,7 @@ class _KvPrefetchMixin(_SchedulerBase):
             # Held, KV-ready or still loading, until a slot frees.
             self._kv_prefetch_held_skips += 1
             return False
-        return super()._try_promote_blocked_waiting_request(request)
+        return super()._handle_blocked_waiting_request(request)
 
     def _reserve_prefill_lookahead(
         self, request: Request, num_computed_tokens: int, num_new_tokens: int
@@ -182,7 +182,9 @@ class _KvPrefetchMixin(_SchedulerBase):
             self._kv_prefetch_full_refusals,
             self._kv_prefetch_num_held(),
             len(self.running),
-            len(self.waiting) + len(self.skipped_waiting),
+            len(self.waiting)
+            + len(self.kv_holding_waiting)
+            + len(self.async_kv_waiting),
         )
 
 

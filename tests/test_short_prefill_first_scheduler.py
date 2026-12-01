@@ -122,7 +122,6 @@ def _step(scheduler):
         output,
         ModelRunnerOutput(
             req_ids=req_ids,
-            req_id_to_index={r: i for i, r in enumerate(req_ids)},
             sampled_token_ids=sampled,
         ),
     )
