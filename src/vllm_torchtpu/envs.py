@@ -608,7 +608,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Opt in to 1-pass Pallas VMEM fusion of RMSNorm / SiLU*mul with dynamic
     # per-token FP8 activation quantization for per-channel FP8 dense layers
     # (M >= TPU_FUSED_FP8_MLP_MIN_ROWS, M % 8 == 0). Values: "off" (default),
-    # "silu", "mlp", "all".
+    # "silu", "mlp", "all", "outproj", "full".
     "TPU_FUSED_FP8_MLP": lambda: os.getenv("TPU_FUSED_FP8_MLP", "off"),
     # Minimum 2-D batch size M to route through the fused Pallas FP8 quant
     # path (default 128; set to 1 to force execution on small decode buckets

@@ -30,6 +30,9 @@ Controlled via ``TPU_FUSED_FP8_MLP``:
   ``None``) into ``Qwen3NextAttention.qkv_proj`` (no BF16 norm write) and GDN
   ``in_proj_qkvz`` (or split ``in_proj_qkv`` + ``in_proj_z``), emitting BF16
   for ``in_proj_ba`` (``in_proj_a``/``in_proj_b``).
+- ``"outproj"``: fuse GDN ``RMSNormGated`` + FP8 quant into ``out_proj`` and
+  GQA ``attn * sigmoid(gate)`` + FP8 quant into ``o_proj``.
+- ``"full"``: ``"all"`` plus ``"outproj"`` (all dynamic FP8 linear inputs).
 """
 
 from __future__ import annotations
@@ -46,7 +49,11 @@ from jax.experimental.pallas import tpu as pltpu
 from torch.tpu import pallas
 from vllm.distributed import tensor_model_parallel_all_reduce
 from vllm.model_executor.layers.activation import SiluAndMul
-from vllm.model_executor.layers.layernorm import GemmaRMSNorm, RMSNorm
+from vllm.model_executor.layers.layernorm import (
+    GemmaRMSNorm,
+    RMSNorm,
+    RMSNormGated,
+)
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     MergedColumnParallelLinear,
@@ -56,6 +63,7 @@ from vllm.model_executor.layers.linear import (
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.layers.adapter.quantization.fp8 import (
+    ATTN_OUT_FENCE_OP_ATTR,
     KEEP_VLLM_LAYOUT_ATTR,
     VllmFp8LinearMethodTPU,
 )
@@ -63,7 +71,7 @@ from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
 
-VALID_MODES = frozenset({"off", "silu", "mlp", "all"})
+VALID_MODES = frozenset({"off", "silu", "mlp", "all", "outproj", "full"})
 _ROW_ALIGN = 8
 _COL_ALIGN = 128
 # Keep double-buffered tile footprints comfortably below the 32 MiB default
@@ -87,7 +95,7 @@ def get_fused_fp8_mlp_min_rows() -> int:
 
 
 def _pick_bm(num_rows: int, width: int, bytes_per_elem: int) -> int:
-    for bm in (256, 128, 64, 32, 16, 8):
+    for bm in (512, 256, 128, 64, 32, 16, 8):
         if num_rows % bm == 0 and bm * width * bytes_per_elem <= _VMEM_BUDGET_BYTES:
             return bm
     return 0
@@ -256,6 +264,118 @@ def _add_rmsnorm_bf16_and_fp8_quant_jax(
     )(x, residual, w_2d)
 
 
+def _rmsnorm_gated_fp8_quant_jax(
+    x: jax.Array,
+    z: jax.Array,
+    weight: jax.Array,
+    eps: float,
+) -> tuple[jax.Array, jax.Array]:
+    num_rows, width = x.shape
+    head_dim = weight.shape[0]
+    if head_dim % _COL_ALIGN != 0 or width % head_dim != 0:
+        raise ValueError(
+            f"Unsupported shape x={x.shape}, weight={weight.shape} "
+            "for fused_rmsnorm_gated_fp8_quant."
+        )
+    num_heads = width // head_dim
+    # Double-buffered: x(2B) + z(2B) + xq(1B) = 5B * 2 = 10B per elem.
+    bm = _pick_bm(num_rows, width, 10)
+    if bm == 0:
+        raise ValueError(
+            f"Unsupported shape {x.shape} for fused_rmsnorm_gated_fp8_quant."
+        )
+    inv_d = 1.0 / float(head_dim)
+    w_tiled = jnp.tile(weight.astype(jnp.float32), num_heads)
+    w_2d = jnp.broadcast_to(w_tiled[None, :], (8, width))
+
+    def _kernel(x_ref, z_ref, w_ref, xq_ref, sc_ref):
+        xf = x_ref[...].astype(jnp.float32)
+        zf = z_ref[...].astype(jnp.float32)
+        wf = w_ref[0:1, :]
+        sz = zf * jax.nn.sigmoid(zf)
+        xsq = xf * xf
+        inv_rms_parts = []
+        for h in range(num_heads):
+            s = h * head_dim
+            msq = jnp.sum(xsq[:, s : s + head_dim], axis=-1, keepdims=True) * inv_d
+            inv_rms_parts.append(
+                jnp.broadcast_to(jax.lax.rsqrt(msq + eps), (bm, head_dim))
+            )
+        inv_rms = jnp.concatenate(inv_rms_parts, axis=-1)
+        y = (xf * inv_rms * wf * sz).astype(jnp.bfloat16).astype(jnp.float32)
+        amax = jnp.max(jnp.abs(y), axis=-1, keepdims=True)
+        sc = amax * _INV_FP8_E4M3_MAX
+        sc = jnp.where(sc == 0.0, 1.0, sc)
+        xq_ref[...] = jnp.clip(y / sc, -_FP8_E4M3_MAX, _FP8_E4M3_MAX).astype(
+            jnp.float8_e4m3fn
+        )
+        sc_ref[...] = sc
+
+    return pl.pallas_call(
+        _kernel,
+        out_shape=(
+            jax.ShapeDtypeStruct((num_rows, width), jnp.float8_e4m3fn),
+            jax.ShapeDtypeStruct((num_rows, 1), jnp.float32),
+        ),
+        grid=(num_rows // bm,),
+        in_specs=[
+            pl.BlockSpec((bm, width), lambda i: (i, 0)),
+            pl.BlockSpec((bm, width), lambda i: (i, 0)),
+            pl.BlockSpec((8, width), lambda i: (0, 0)),
+        ],
+        out_specs=[
+            pl.BlockSpec((bm, width), lambda i: (i, 0)),
+            pl.BlockSpec((bm, 1), lambda i: (i, 0)),
+        ],
+        compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
+    )(x, z, w_2d)
+
+
+def _sigmoid_gate_fp8_quant_jax(
+    attn_out: jax.Array,
+    gate: jax.Array,
+) -> tuple[jax.Array, jax.Array]:
+    num_rows, width = attn_out.shape
+    # Double-buffered: attn_out(2B) + gate(2B) + xq(1B) = 5B * 2 = 10B per elem.
+    bm = _pick_bm(num_rows, width, 10)
+    if bm == 0:
+        raise ValueError(
+            f"Unsupported shape {attn_out.shape} for fused_sigmoid_gate_fp8_quant."
+        )
+
+    def _kernel(a_ref, g_ref, xq_ref, sc_ref):
+        af = a_ref[...].astype(jnp.float32)
+        gf = g_ref[...].astype(jnp.float32)
+        # Match PyTorch bf16 `attn_output * torch.sigmoid(gate)` rounding.
+        sig_bf = jax.nn.sigmoid(gf).astype(jnp.bfloat16).astype(jnp.float32)
+        y = (af * sig_bf).astype(jnp.bfloat16).astype(jnp.float32)
+        amax = jnp.max(jnp.abs(y), axis=-1, keepdims=True)
+        sc = amax * _INV_FP8_E4M3_MAX
+        sc = jnp.where(sc == 0.0, 1.0, sc)
+        xq_ref[...] = jnp.clip(y / sc, -_FP8_E4M3_MAX, _FP8_E4M3_MAX).astype(
+            jnp.float8_e4m3fn
+        )
+        sc_ref[...] = sc
+
+    return pl.pallas_call(
+        _kernel,
+        out_shape=(
+            jax.ShapeDtypeStruct((num_rows, width), jnp.float8_e4m3fn),
+            jax.ShapeDtypeStruct((num_rows, 1), jnp.float32),
+        ),
+        grid=(num_rows // bm,),
+        in_specs=[
+            pl.BlockSpec((bm, width), lambda i: (i, 0)),
+            pl.BlockSpec((bm, width), lambda i: (i, 0)),
+        ],
+        out_specs=[
+            pl.BlockSpec((bm, width), lambda i: (i, 0)),
+            pl.BlockSpec((bm, 1), lambda i: (i, 0)),
+        ],
+        compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
+    )(attn_out, gate)
+
+
 def _fp8_dot_prequant_jax(
     x_q: jax.Array,
     x_scale: jax.Array,
@@ -276,6 +396,8 @@ _op_lock = Lock()
 _silu_mul_op: Callable[..., Any] | None = None
 _add_rmsnorm_op: Callable[..., Any] | None = None
 _add_rmsnorm_bf16_op: Callable[..., Any] | None = None
+_rmsnorm_gated_op: Callable[..., Any] | None = None
+_sigmoid_gate_op: Callable[..., Any] | None = None
 _fp8_dot_op: Callable[..., Any] | None = None
 
 
@@ -368,6 +490,59 @@ def _get_add_rmsnorm_bf16_op() -> Callable[..., Any]:
         return op
 
 
+def _get_rmsnorm_gated_op() -> Callable[..., Any]:
+    global _rmsnorm_gated_op
+    if _rmsnorm_gated_op is not None:
+        return _rmsnorm_gated_op
+    with _op_lock:
+        if _rmsnorm_gated_op is not None:
+            return _rmsnorm_gated_op
+        op = pallas.jax_op(
+            "pallas::fused_rmsnorm_gated_fp8_quant", _rmsnorm_gated_fp8_quant_jax
+        )
+
+        def _fake(
+            x: torch.Tensor,
+            z: torch.Tensor,
+            weight: torch.Tensor,
+            eps: float,
+        ):
+            del z, weight, eps
+            m, k = x.shape
+            return (
+                torch.empty((m, k), dtype=torch.float8_e4m3fn, device=x.device),
+                torch.empty((m, 1), dtype=torch.float32, device=x.device),
+            )
+
+        op.register_fake(_fake)
+        _rmsnorm_gated_op = op
+        return op
+
+
+def _get_sigmoid_gate_op() -> Callable[..., Any]:
+    global _sigmoid_gate_op
+    if _sigmoid_gate_op is not None:
+        return _sigmoid_gate_op
+    with _op_lock:
+        if _sigmoid_gate_op is not None:
+            return _sigmoid_gate_op
+        op = pallas.jax_op(
+            "pallas::fused_sigmoid_gate_fp8_quant", _sigmoid_gate_fp8_quant_jax
+        )
+
+        def _fake(attn_out: torch.Tensor, gate: torch.Tensor):
+            del gate
+            m, k = attn_out.shape
+            return (
+                torch.empty((m, k), dtype=torch.float8_e4m3fn, device=attn_out.device),
+                torch.empty((m, 1), dtype=torch.float32, device=attn_out.device),
+            )
+
+        op.register_fake(_fake)
+        _sigmoid_gate_op = op
+        return op
+
+
 def _get_fp8_dot_op() -> Callable[..., Any]:
     global _fp8_dot_op
     if _fp8_dot_op is not None:
@@ -425,6 +600,8 @@ def _is_eligible_fp8_linear(
     if getattr(layer, "skip_bias_add", False):
         return False
     if getattr(layer, "gather_output", False):
+        return False
+    if getattr(layer, ATTN_OUT_FENCE_OP_ATTR, None) is not None:
         return False
     keep_layout = bool(getattr(layer, KEEP_VLLM_LAYOUT_ATTR, False))
     if keep_layout and not allow_vllm_layout:
@@ -680,6 +857,150 @@ def _wrap_decoder_layer(
     return True, in_mode
 
 
+def _wrap_gdn_output_proj(attn: torch.nn.Module, min_rows: int) -> bool:
+    if getattr(attn, "_tpu_fused_fp8_out_wrapped", False):
+        return False
+    orig_apply = getattr(attn, "_apply_output_projection", None)
+    if not callable(orig_apply):
+        return False
+    norm = getattr(attn, "norm", None)
+    if not isinstance(norm, RMSNormGated):
+        return False
+    if (
+        getattr(norm, "group_size", None) is not None
+        or not bool(getattr(norm, "norm_before_gate", False))
+        or getattr(norm, "activation", None) not in ("silu", "swish")
+        or getattr(norm, "bias", None) is not None
+    ):
+        return False
+    nw: Any = getattr(norm, "weight", None)
+    if (
+        not isinstance(nw, torch.Tensor)
+        or nw.ndim != 1
+        or nw.shape[0] % _COL_ALIGN != 0
+    ):
+        return False
+    num_v_heads = getattr(attn, "num_v_heads", None)
+    tp_size = getattr(attn, "tp_size", None)
+    head_v_dim = getattr(attn, "head_v_dim", None)
+    if (
+        type(num_v_heads) is not int
+        or type(tp_size) is not int
+        or type(head_v_dim) is not int
+        or num_v_heads <= 0
+        or tp_size <= 0
+        or num_v_heads % tp_size != 0
+        or head_v_dim != nw.shape[0]
+    ):
+        return False
+    local_num_v_heads = num_v_heads // tp_size
+    out_in_dim = local_num_v_heads * head_v_dim
+    out_proj = getattr(attn, "out_proj", None)
+    if not isinstance(out_proj, RowParallelLinear):
+        return False
+    if not _is_eligible_fp8_linear(out_proj, bytes_per_elem=10):
+        return False
+    out_proj_m = cast(Any, out_proj)
+    if cast(torch.Tensor, out_proj_m.weight).shape[0] != out_in_dim:
+        return False
+
+    norm_m = cast(Any, norm)
+    eps = float(norm_m.eps)
+    reduce_results = bool(out_proj_m.reduce_results and out_proj_m.tp_size > 1)
+    rmsnorm_gated_op = _get_rmsnorm_gated_op()
+    fp8_dot_op = _get_fp8_dot_op()
+
+    def _fused_apply_output_projection(
+        core_attn_out: torch.Tensor,
+        z: torch.Tensor,
+        num_tokens: int,
+    ) -> torch.Tensor:
+        if (
+            isinstance(num_tokens, int)
+            and num_tokens >= min_rows
+            and num_tokens % _ROW_ALIGN == 0
+            and core_attn_out.dtype == torch.bfloat16
+            and isinstance(z, torch.Tensor)
+            and z.dtype == torch.bfloat16
+        ):
+            shape_3d = (num_tokens, local_num_v_heads, head_v_dim)
+            shape_2d = (num_tokens, out_in_dim)
+            if core_attn_out.shape in (shape_3d, shape_2d) and z.shape in (
+                shape_3d,
+                shape_2d,
+            ):
+                xq, xs = rmsnorm_gated_op(
+                    core_attn_out.reshape(num_tokens, out_in_dim),
+                    z.reshape(num_tokens, out_in_dim),
+                    norm_m.weight,
+                    eps,
+                )
+                out = fp8_dot_op(xq, xs, out_proj_m.weight, out_proj_m.weight_scale)
+                if reduce_results:
+                    out = tensor_model_parallel_all_reduce(out)
+                return out
+        return orig_apply(core_attn_out, z, num_tokens)
+
+    cast(Any, attn)._apply_output_projection = _fused_apply_output_projection
+    cast(Any, attn)._tpu_fused_fp8_out_wrapped = True
+    return True
+
+
+def _wrap_gqa_output_proj(attn: torch.nn.Module, min_rows: int) -> bool:
+    if getattr(attn, "_tpu_fused_fp8_out_wrapped", False):
+        return False
+    if type(attn).__name__ != "Qwen3NextAttention":
+        return False
+    if not bool(getattr(attn, "attn_output_gate", False)):
+        return False
+    if (
+        not callable(getattr(attn, "_project_qkv_gate", None))
+        or getattr(attn, "qkv_proj", None) is None
+        or getattr(attn, "attn", None) is None
+    ):
+        return False
+    o_proj = getattr(attn, "o_proj", None)
+    if not isinstance(o_proj, RowParallelLinear) or not _is_eligible_fp8_linear(
+        o_proj, bytes_per_elem=10
+    ):
+        return False
+
+    attn_m = cast(Any, attn)
+    o_proj_m = cast(Any, o_proj)
+    o_in_dim = int(cast(torch.Tensor, o_proj_m.weight).shape[0])
+    reduce_results = bool(o_proj_m.reduce_results and o_proj_m.tp_size > 1)
+    sigmoid_gate_op = _get_sigmoid_gate_op()
+    fp8_dot_op = _get_fp8_dot_op()
+
+    def _fused_attn_forward(
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+    ) -> torch.Tensor:
+        qkv, _ = attn_m.qkv_proj(hidden_states)
+        q, k, v, gate = attn_m._project_qkv_gate(qkv, positions)
+        attn_output = attn_m.attn(q, k, v)
+        if (
+            gate is not None
+            and _can_run_fused_rows(attn_output, min_rows)
+            and attn_output.shape[1] == o_in_dim
+            and gate.shape == attn_output.shape
+            and gate.dtype == torch.bfloat16
+        ):
+            xq, xs = sigmoid_gate_op(attn_output, gate)
+            out = fp8_dot_op(xq, xs, o_proj_m.weight, o_proj_m.weight_scale)
+            if reduce_results:
+                out = tensor_model_parallel_all_reduce(out)
+            return out
+        if gate is not None:
+            attn_output = attn_output * torch.sigmoid(gate)
+        output, _ = o_proj_m(attn_output)
+        return output
+
+    attn_m.forward = _fused_attn_forward
+    attn_m._tpu_fused_fp8_out_wrapped = True
+    return True
+
+
 def patch_fused_fp8_mlp(model: torch.nn.Module) -> int:
     """Apply opt-in 1-pass Pallas FP8 activation quantization fusions in place."""
     mode = get_fused_fp8_mlp_mode()
@@ -697,8 +1018,8 @@ def patch_fused_fp8_mlp(model: torch.nn.Module) -> int:
     gqa_in_patched = 0
     gdn_in_patched = 0
     patched_mlps: set[int] = set()
-    if mode in ("mlp", "all"):
-        fuse_input = mode == "all"
+    if mode in ("mlp", "all", "full"):
+        fuse_input = mode in ("all", "full")
         for module in model.modules():
             wrapped, in_mode = _wrap_decoder_layer(
                 module, fuse_input_norm=fuse_input, min_rows=min_rows
@@ -712,25 +1033,38 @@ def patch_fused_fp8_mlp(model: torch.nn.Module) -> int:
                 patched_mlps.add(id(module.mlp))
 
     patched_silu_only = 0
-    for module in model.modules():
-        if id(module) in patched_mlps:
-            continue
-        if _is_eligible_mlp(module, require_gate_up=False) and _wrap_mlp_silu(
-            module, min_rows=min_rows
-        ):
-            patched_silu_only += 1
+    if mode in ("silu", "mlp", "all", "full"):
+        for module in model.modules():
+            if id(module) in patched_mlps:
+                continue
+            if _is_eligible_mlp(module, require_gate_up=False) and _wrap_mlp_silu(
+                module, min_rows=min_rows
+            ):
+                patched_silu_only += 1
 
-    total = patched_layers + patched_silu_only
+    gdn_out_patched = 0
+    gqa_out_patched = 0
+    if mode in ("outproj", "full"):
+        for module in model.modules():
+            if _wrap_gdn_output_proj(module, min_rows=min_rows):
+                gdn_out_patched += 1
+            elif _wrap_gqa_output_proj(module, min_rows=min_rows):
+                gqa_out_patched += 1
+
+    total = patched_layers + patched_silu_only + gdn_out_patched + gqa_out_patched
     if total > 0:
         logger.info(
             "TPU_FUSED_FP8_MLP=%s: patched %d decoder layer(s) "
-            "(gqa_in=%d, gdn_in=%d) and %d standalone MLP(s) "
+            "(gqa_in=%d, gdn_in=%d), %d standalone MLP(s), and "
+            "output proj (gdn_out=%d, gqa_out=%d) "
             "(active for 2-D bf16 batches M >= %d, M %% %d == 0).",
             mode,
             patched_layers,
             gqa_in_patched,
             gdn_in_patched,
             patched_silu_only,
+            gdn_out_patched,
+            gqa_out_patched,
             min_rows,
             _ROW_ALIGN,
         )

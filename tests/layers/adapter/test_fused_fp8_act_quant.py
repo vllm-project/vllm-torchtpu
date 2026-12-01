@@ -18,7 +18,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 from vllm.model_executor.layers.activation import SiluAndMul
-from vllm.model_executor.layers.layernorm import GemmaRMSNorm
+from vllm.model_executor.layers.layernorm import GemmaRMSNorm, RMSNormGated
 from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
     RowParallelLinear,
@@ -26,6 +26,7 @@ from vllm.model_executor.layers.linear import (
 
 from vllm_torchtpu.layers.adapter import fused_fp8_act_quant as mod
 from vllm_torchtpu.layers.adapter.quantization.fp8 import (
+    ATTN_OUT_FENCE_OP_ATTR,
     KEEP_VLLM_LAYOUT_ATTR,
     VllmFp8LinearMethodTPU,
 )
@@ -84,7 +85,7 @@ def _fake_mlp(hidden: int = 256, inter: int = 256, **down_kw):
 def test_mode_parsing_and_invalid_raises(monkeypatch):
     monkeypatch.delenv("TPU_FUSED_FP8_MLP", raising=False)
     assert mod.get_fused_fp8_mlp_mode() == "off"
-    for valid in ("off", "silu", "mlp", "all", " MLP "):
+    for valid in ("off", "silu", "mlp", "all", "outproj", "full", " MLP "):
         monkeypatch.setenv("TPU_FUSED_FP8_MLP", valid)
         assert mod.get_fused_fp8_mlp_mode() == valid.strip().lower()
     monkeypatch.setenv("TPU_FUSED_FP8_MLP", "bogus")
@@ -93,7 +94,9 @@ def test_mode_parsing_and_invalid_raises(monkeypatch):
 
 
 def test_pick_bm_respects_alignment_and_vmem_budget():
+    assert mod._pick_bm(16384, 3072, 10) == 512
     assert mod._pick_bm(16384, 8704, 10) == 256
+    assert mod._pick_bm(16384, 5120, 14) == 256
     assert mod._pick_bm(16384, 5120, 18) == 256
     assert mod._pick_bm(128, 5120, 14) == 128
     assert mod._pick_bm(64, 5120, 14) == 64
@@ -221,6 +224,124 @@ def test_patch_skips_draft_models(monkeypatch):
     draft = Qwen3_5MTP()
     draft.mlp = _fake_mlp()
     orig = draft.mlp.forward
+    for mode in ("all", "outproj", "full"):
+        monkeypatch.setenv("TPU_FUSED_FP8_MLP", mode)
+        assert mod.patch_fused_fp8_mlp(draft) == 0
+        assert draft.mlp.forward is orig
+
+
+def _fake_gdn_attn(
+    *,
+    num_v_heads: int = 4,
+    tp_size: int = 2,
+    head_v_dim: int = 128,
+    group_size: int | None = None,
+    norm_before_gate: bool = True,
+    activation: str = "silu",
+    norm_bias: bool = False,
+    fence: bool = False,
+    weight_dim: int | None = None,
+):
+    attn = torch.nn.Module()
+    attn.num_v_heads = num_v_heads
+    attn.tp_size = tp_size
+    attn.head_v_dim = head_v_dim
+    norm = RMSNormGated.__new__(RMSNormGated)
+    torch.nn.Module.__init__(norm)
+    norm.eps = 1e-6
+    norm.group_size = group_size
+    norm.norm_before_gate = norm_before_gate
+    norm.activation = activation
+    norm.weight = torch.nn.Parameter(torch.ones(weight_dim or head_v_dim))
+    norm.bias = torch.zeros(head_v_dim) if norm_bias else None
+    attn.norm = norm
+    in_dim = (num_v_heads // tp_size) * head_v_dim
+    out_proj = _fake_linear(RowParallelLinear, in_dim, 256)
+    if fence:
+        setattr(out_proj, ATTN_OUT_FENCE_OP_ATTR, object())
+    attn.out_proj = out_proj
+    attn.orig_calls = []
+    attn._apply_output_projection = lambda x, z, n: (attn.orig_calls.append(n), x)[1]
+    return attn
+
+
+def _fake_gqa_attn(*, attn_output_gate: bool = True, fence: bool = False):
+    class Qwen3NextAttention(torch.nn.Module):
+        pass
+
+    attn = Qwen3NextAttention()
+    attn.attn_output_gate = attn_output_gate
+    attn.qkv_proj = lambda x: (x, None)
+    attn._project_qkv_gate = lambda qkv, pos: (qkv, qkv, qkv, qkv)
+    attn.attn = lambda q, k, v: q
+    o_proj = _fake_linear(RowParallelLinear, 256, 256)
+    if fence:
+        setattr(o_proj, ATTN_OUT_FENCE_OP_ATTR, object())
+    o_proj.calls = []
+    o_proj.forward = lambda x: (o_proj.calls.append(x.shape[0]), (x, None))[1]
+    attn.o_proj = o_proj
+    attn.forward = lambda positions, hidden_states: hidden_states
+    return attn
+
+
+def test_gdn_and_gqa_output_proj_guards_and_modes(monkeypatch):
+    # Guard rejections on GDN
+    for bad_kw in (
+        {"group_size": 64},
+        {"norm_before_gate": False},
+        {"activation": "sigmoid"},
+        {"norm_bias": True},
+        {"fence": True},
+        {"weight_dim": 256},
+    ):
+        assert not mod._wrap_gdn_output_proj(_fake_gdn_attn(**bad_kw), min_rows=128)
+    assert mod._wrap_gdn_output_proj(_fake_gdn_attn(activation="swish"), min_rows=128)
+
+    # Guard rejections on GQA
+    assert not mod._wrap_gqa_output_proj(
+        _fake_gqa_attn(attn_output_gate=False), min_rows=128
+    )
+    assert not mod._wrap_gqa_output_proj(_fake_gqa_attn(fence=True), min_rows=128)
+
+    # all mode leaves output projections untouched
+    root_all = torch.nn.Module()
+    root_all.mlp = _fake_mlp()
+    root_all.gdn = _fake_gdn_attn()
+    root_all.gqa = _fake_gqa_attn()
     monkeypatch.setenv("TPU_FUSED_FP8_MLP", "all")
-    assert mod.patch_fused_fp8_mlp(draft) == 0
-    assert draft.mlp.forward is orig
+    assert mod.patch_fused_fp8_mlp(root_all) == 1
+    assert not getattr(root_all.gdn, "_tpu_fused_fp8_out_wrapped", False)
+    assert not getattr(root_all.gqa, "_tpu_fused_fp8_out_wrapped", False)
+
+    # outproj mode patches only output projections (leaves MLP untouched)
+    root = torch.nn.Module()
+    root.mlp = _fake_mlp()
+    root.gdn = _fake_gdn_attn()
+    root.gqa = _fake_gqa_attn()
+    orig_mlp = root.mlp.forward
+
+    monkeypatch.setenv("TPU_FUSED_FP8_MLP", "outproj")
+    assert mod.patch_fused_fp8_mlp(root) == 2
+    assert root.mlp.forward is orig_mlp
+    assert getattr(root.gdn, "_tpu_fused_fp8_out_wrapped", False)
+    assert getattr(root.gqa, "_tpu_fused_fp8_out_wrapped", False)
+    # Idempotent
+    assert mod.patch_fused_fp8_mlp(root) == 0
+    # Small-batch fallbacks invoke original paths
+    x_gdn = torch.zeros((64, 2, 128), dtype=torch.bfloat16)
+    root.gdn._apply_output_projection(x_gdn, x_gdn, 64)
+    assert root.gdn.orig_calls == [64]
+    x_gqa = torch.zeros((64, 256), dtype=torch.bfloat16)
+    root.gqa(torch.zeros(64), x_gqa)
+    assert root.gqa.o_proj.calls == [64]
+
+    # full mode patches MLP + GDN out + GQA out
+    root2 = torch.nn.Module()
+    root2.mlp = _fake_mlp()
+    root2.gdn = _fake_gdn_attn()
+    root2.gqa = _fake_gqa_attn()
+    monkeypatch.setenv("TPU_FUSED_FP8_MLP", "full")
+    assert mod.patch_fused_fp8_mlp(root2) == 3
+    assert getattr(root2.mlp, "_tpu_fused_fp8_wrapped", False)
+    assert getattr(root2.gdn, "_tpu_fused_fp8_out_wrapped", False)
+    assert getattr(root2.gqa, "_tpu_fused_fp8_out_wrapped", False)
