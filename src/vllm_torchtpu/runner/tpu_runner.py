@@ -158,6 +158,7 @@ from vllm_torchtpu.layers.core.attention_metadata import (
     AttentionMetadataBuilder,
     AttentionMetadataBuilderContext,
     attention_block_table_width,
+    retain_h2d_source,
     stage_block_table_uploads,
     stage_h2d_upload,
     zeros_h2d_source,
@@ -4192,11 +4193,13 @@ class TPUModelRunner(GPUModelRunner):
         if self.supports_mm_inputs:
             mm_embeds, is_mm_embed = mm_embed_inputs or (None, None)
 
-            # _gather_mm_embeddings returns is_mm_embed sized to the number
-            # of scheduled tokens, but TPU pads input_ids to a fixed bucket.
-            # Pad the multimodal mask (False for pad positions) and move it
-            # to the input device so the masked_scatter in embed_input_ids
-            # aligns with the padded inputs_embeds.
+            # _gather_mm_embeddings returns is_mm_embed on the host, sized to
+            # the number of scheduled tokens, but TPU pads input_ids to a fixed
+            # bucket. Pad the multimodal mask (False for pad positions) so it
+            # aligns with the padded inputs_embeds, and keep it on the host as
+            # vLLM's runner does: the merge reads it there. Models may upload
+            # it with non_blocking=True (vLLM's _embed_text_input_ids, Gemma 4),
+            # so the staging fence keeps it alive.
             if is_mm_embed is not None:
                 n = input_ids.shape[0]
                 if is_mm_embed.shape[0] < n:
@@ -4206,7 +4209,7 @@ class TPUModelRunner(GPUModelRunner):
                         device=is_mm_embed.device,
                     )
                     is_mm_embed = torch.cat([is_mm_embed, pad])
-                is_mm_embed = is_mm_embed.to(input_ids.device)
+                retain_h2d_source(self, is_mm_embed)
 
             # NOTE(woosuk): To unify token ids and soft tokens (vision
             # embeddings), we always use embeddings (rather than token ids)

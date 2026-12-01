@@ -4640,3 +4640,27 @@ class TestLogitsAtDpVocabRows:
             TPUModelRunner._logits_at_dp_vocab_rows(
                 runner, torch.zeros(9, 2), torch.arange(9)
             )
+
+
+def test_model_inputs_keep_the_host_multimodal_mask_alive_until_the_fence():
+    """Models may upload `is_multimodal` with `non_blocking=True`, and TorchTPU
+    does not hold the host source of an async copy, so the padded host mask
+    stays registered until the next input-staging fence."""
+    runner = object.__new__(TPUModelRunner)
+    runner.supports_mm_inputs = True
+    runner._unfenced_h2d_sources = []
+    seen = {}
+
+    def embed_input_ids(input_ids, multimodal_embeddings=None, *, is_multimodal=None):
+        seen["mask"] = is_multimodal
+        return torch.zeros(input_ids.shape[0], 4)
+
+    runner.model = SimpleNamespace(embed_input_ids=embed_input_ids)
+    mask = torch.tensor([False, True, True, False, False])
+    input_ids = torch.zeros(8, dtype=torch.int32)
+    runner._get_model_inputs(input_ids, ([torch.ones(2, 4)], mask))
+
+    assert seen["mask"].device.type == "cpu"
+    assert seen["mask"].tolist() == [False, True, True] + [False] * 5
+    [(source, _)] = runner._unfenced_h2d_sources
+    assert source is seen["mask"]
