@@ -1282,6 +1282,13 @@ class Qwen4ExpForCausalLM(nn.Module, HasInnerState, IsHybrid):
             return rows
         return mb_rows
 
+    def get_model_all_reduce(self):
+        """tpu_communicator.SupportsModelAllReduce: the served reference's
+        one-shot TP all-reduce (VLLM_TPU_TP_ONESHOT_AR_MAX_ROWS), else None."""
+        from .oneshot_all_reduce import model_all_reduce
+
+        return model_all_reduce()
+
     def forward(self, input_ids, positions, inputs_embeds=None, **kwargs):
         # The route reads the padded bucket size outside both compiled graphs.
         if self.model_sp is None and self.model_rp is None:
