@@ -178,15 +178,6 @@ def decode_tile_target(num_seqs: int, n_v: int) -> int:
     return next((t for t in DECODE_TILE_SIZES if t * t * n_v <= budget), 1)
 
 
-# In a mixed batch, use C = 128 only if at least 256 prefill tokens (two
-# 128-token chunks) remain once every other active slot is assumed to be a
-# decode or verify window. Bigger chunks amortize per-chunk setup, but each
-# prefill sequence pads up to a whole chunk; below 256 prefill tokens, that
-# ragged-tail padding outweighs the setup saving.
-_MIN_MIXED_PREFILL_TOKENS = 256
-_CAPPED_MIXED_TILE_SIZE = 64
-
-
 def _has_prefill_tokens(
     batch_size: int, active_num_seqs: int, window_size: int
 ) -> bool:
@@ -251,8 +242,8 @@ def mixed_tile_target(
         effective_prefill_tokens = _min_prefill_tokens_in_batch(
             batch_size, active_num_seqs, window_size
         )
-        if effective_prefill_tokens < _MIN_MIXED_PREFILL_TOKENS:
-            return _CAPPED_MIXED_TILE_SIZE
+        if effective_prefill_tokens < GDNConfig.MIN_MIXED_PREFILL_TOKENS:
+            return GDNConfig.CAPPED_MIXED_TILE_SIZE
 
     return max_chunk
 

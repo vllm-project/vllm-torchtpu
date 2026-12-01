@@ -249,6 +249,13 @@ class GDNConfig:
     # descriptors and register spills without reducing per-slot compute.
     DECODE_TILE_SIZES: ClassVar[tuple[int, ...]] = (16, 8, 4, 2, 1)
     MIXED_TILE_SIZES: ClassVar[tuple[int, ...]] = (128, 64, 32, 16, 8, 4, 2, 1)
+    # In a mixed batch, use C = 128 only if at least 256 prefill tokens (two
+    # 128-token chunks) remain once every other active slot is assumed to be a
+    # decode or verify window. Bigger chunks amortize per-chunk setup, but each
+    # prefill sequence pads up to a whole chunk; below 256 prefill tokens, that
+    # ragged-tail padding outweighs the setup saving.
+    MIN_MIXED_PREFILL_TOKENS: ClassVar[int] = 256
+    CAPPED_MIXED_TILE_SIZE: ClassVar[int] = 64
 
     @classmethod
     def get_vmem_limit_bytes(
