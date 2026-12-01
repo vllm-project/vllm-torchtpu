@@ -13,16 +13,20 @@
 # limitations under the License.
 """TP-dense fp4 decode MoE kernel (routing built in the kernel) vs the host reference.
 
-``interpret=True`` runs the kernel body on the host: the in-kernel hit list (zero-weight and
-padded routes skipped) and per-expert weights are gated without a TPU. It does not gate Mosaic
-lowering.
+``interpret=True`` runs the kernel body on the host: the in-kernel hit list
+(zero-weight and padded routes skipped) and per-expert weights are gated without
+a TPU. It does not gate Mosaic lowering.
 """
 
 import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from vllm_torchtpu.kernels.experimental.moe_tp_dense_fp4 import pack, reference, tp_dense_moe_packed
+from vllm_torchtpu.kernels.experimental.moe_tp_dense_fp4 import (
+    pack,
+    reference,
+    tp_dense_moe_packed,
+)
 
 E, K, FS, N, TOPK = 16, 512, 256, 1024, 4
 
@@ -34,11 +38,13 @@ def _case(rows, pad_rows, seed):
     s1 = jnp.asarray(rng.uniform(1e-3, 1e-2, (E, K // 128, 2 * FS)), jnp.float32)
     w2 = jnp.asarray(rng.uniform(-6, 6, (E, FS, N)), jnp.float4_e2m1fn)
     s2 = jnp.asarray(rng.uniform(1e-3, 1e-2, (E, FS // 128, N)), jnp.float32)
-    ids = np.stack([rng.choice(E, TOPK, replace=False) for _ in range(rows)]).astype(np.int32)
+    ids = np.stack([rng.choice(E, TOPK, replace=False) for _ in range(rows)]).astype(
+        np.int32
+    )
     tw = rng.uniform(0.1, 1.0, (rows, TOPK)).astype(np.float32)
     tw[0, 1] = 0.0  # a zero-weight route
     if pad_rows:
-        tw[rows - pad_rows:] = 0.0  # padded tokens: zero weights, ids arbitrary
+        tw[rows - pad_rows :] = 0.0  # padded tokens: zero weights, ids arbitrary
         ids[rows - 1, 0] = E + 5
     return x, ids, tw, (w1, s1, w2, s2)
 
@@ -60,8 +66,17 @@ def _gw_hit(ids, tw):
 def test_matches_reference(rows, pad_rows, bd2):
     x, ids, tw, (w1, s1, w2, s2) = _case(rows, pad_rows, seed=rows + pad_rows)
     W, S = pack(w1, s1, w2, s2)
-    out = tp_dense_moe_packed(x, jnp.asarray(ids), jnp.asarray(tw), W, S, fs=FS, act="swigluoai",
-                              bd2=bd2, interpret=True)
+    out = tp_dense_moe_packed(
+        x,
+        jnp.asarray(ids),
+        jnp.asarray(tw),
+        W,
+        S,
+        fs=FS,
+        act="swigluoai",
+        bd2=bd2,
+        interpret=True,
+    )
     gw, hit, nhit = _gw_hit(ids, tw)
     ref = reference(x, gw, w1, s1, w2, s2, hit, nhit, act="swigluoai")
     out = np.asarray(out.astype(jnp.float32))

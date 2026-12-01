@@ -168,7 +168,14 @@ def test_grid_rounds_up_over_the_tuned_block(rows, grid):
 
 @pytest.mark.parametrize(
     "rows,experts,topk",
-    [(8, 128, 4), (32, 128, 4), (48, 256, 8), (64, 512, 10), (128, 128, 10), (1040, 512, 10)],
+    [
+        (8, 128, 4),
+        (32, 128, 4),
+        (48, 256, 8),
+        (64, 512, 10),
+        (128, 128, 10),
+        (1040, 512, 10),
+    ],
 )
 @pytest.mark.parametrize("bad_rows", [False, True])
 def test_select_values_is_select_then_gather(rows, experts, topk, bad_rows):
