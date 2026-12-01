@@ -606,7 +606,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # TPU_DCP_RANK_OPERAND, TPU_DCP_INDEXER_SMALL_AG and
     # TPU_SC_TOPK_DCP_MERGE_FLAT (model build raises otherwise). Off by
     # default: its decode gain was measured on one model and topology only
-    # (GLM-5.2, DCP8), together with TPU_DCP_MLA_FUSED_PREP_SHORT_CHUNK.
+    # (GLM-5.2, DCP8), together with another decode change.
     "TPU_DCP_LSE_SMALL_AG": env_bool("TPU_DCP_LSE_SMALL_AG", default=False),
     # Backbone MLA merge: reduce-scatter the weighted outputs in the output's
     # precision (bf16), half f32's bytes. MTP drafter stays f32; 0 = f32.
