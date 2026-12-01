@@ -24,14 +24,19 @@ import torch
 from jax.sharding import Mesh
 from vllm.config import DeviceConfig, VllmConfig, set_current_vllm_config
 from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_torchtpu.layers.adapter.attention import (
+    PallasAttentionBackend,
     PallasBatchedRPAAttentionBackend,
     PallasBatchedRPAAttentionBackendImpl,
 )
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
 from vllm_torchtpu.models.qwen4_exp.adapter.dense_attn import (
     batched_rpa_attention,
+)
+from vllm_torchtpu.models.qwen4_exp.layers.attention.plan import (
+    folded_fp8_kv_geometry,
 )
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     set_vllm_model_wrapper_context,
@@ -194,3 +199,116 @@ def test_qwen4_exp_batched_rpa_matches_vendored_on_tpu(
     tol = 1e-2
     torch.testing.assert_close(out_brpa.float(), out_ref.float(), atol=tol, rtol=tol)
     torch.testing.assert_close(kv_brpa_cpu.float(), kv_ref.float(), atol=0.0, rtol=0.0)
+
+
+def _fold_head_dim(kv: torch.Tensor, num_kv_heads: int, head_dim: int) -> torch.Tensor:
+    """Unfolded HEAD_ALONG_SUBLANE fp8 pool -> the lane-folded page.
+
+    Each K/V row of ``head_dim`` lanes splits into ``head_dim // 128`` rows,
+    fold-major (all K/V rows' first 128 lanes, then the next 128), in the
+    page ``PallasAttentionBackend`` allocates for the folded geometry.
+    """
+    num_pages, page_size = kv.shape[:2]
+    fold = head_dim // 128
+    rows = 2 * num_kv_heads
+    raw = kv.view(torch.uint8)  # Reshuffle fp8 bytes without casts.
+    flat = raw.reshape(num_pages, page_size, -1, kv.shape[-1])[:, :, :rows, :head_dim]
+    folded = (
+        flat.reshape(num_pages, page_size, rows, fold, 128)
+        .permute(0, 1, 3, 2, 4)
+        .reshape(num_pages, page_size, fold * rows, 128)
+    )
+    shape = PallasAttentionBackend.get_kv_cache_shape(
+        num_pages, page_size, num_kv_heads * fold, 128, kv.dtype
+    )
+    pad = shape[2] * shape[3] - fold * rows
+    if pad:
+        folded = torch.cat(
+            [folded, folded.new_zeros(num_pages, page_size, pad, 128)], dim=2
+        )
+    return folded.reshape(shape).view(kv.dtype)
+
+
+def test_qwen4_exp_batched_rpa_folded_fp8_matches_vendored_on_tpu() -> None:
+    """fp8 head_dim=256 on the folded page vs the vendored kernel unfolded."""
+    torch.default_generator.manual_seed(0)
+    head_dim = 256
+    num_q_heads = 8
+    num_kv_heads = 1
+    page_size = 128
+    q_lens = [1, 128]
+    kv_lens = [64, 128]
+    total_q = sum(q_lens)
+    pages_per_seq = 2
+    num_blocks = len(q_lens) * pages_per_seq + 2
+    fp8 = torch.float8_e4m3fn
+
+    config = VllmConfig(device_config=DeviceConfig(device="cpu"))
+    resolve_kv_cache_layout(config, [["LBNHC", "LBHNC"]])
+    with set_current_vllm_config(config):
+        unfolded_shape = PallasBatchedRPAAttentionBackend.get_kv_cache_shape(
+            num_blocks=num_blocks,
+            block_size=page_size,
+            num_kv_heads=num_kv_heads,
+            head_size=head_dim,
+            cache_dtype_str="fp8",
+        )
+    geometry = folded_fp8_kv_geometry(
+        num_kv_heads=num_kv_heads,
+        head_dim=head_dim,
+        kv_cache_dtype=fp8,
+        kv_layout=KVCacheLayout.LBNHC,
+    )
+    assert geometry == (2, 128)
+
+    q_cpu = torch.randn(total_q, num_q_heads, head_dim).to(torch.bfloat16)
+    k_cpu = torch.randn(total_q, num_kv_heads, head_dim).to(torch.bfloat16)
+    v_cpu = torch.randn(total_q, num_kv_heads, head_dim).to(torch.bfloat16)
+    kv_unfolded = torch.randn(unfolded_shape).to(fp8)
+    kv_folded = _fold_head_dim(kv_unfolded, num_kv_heads, head_dim)
+    # The folded page is the one the layer registers for this geometry.
+    assert tuple(kv_folded.shape) == PallasAttentionBackend.get_kv_cache_shape(
+        num_blocks, page_size, *geometry, fp8
+    )
+    seq_lens_cpu = torch.tensor(kv_lens, dtype=torch.int32)
+    block_tables_cpu = torch.arange(len(q_lens) * pages_per_seq, dtype=torch.int32)
+    query_start_loc_cpu = torch.tensor([0, 1, total_q], dtype=torch.int32)
+    distribution_cpu = torch.tensor([1, 1, 2], dtype=torch.int32)
+    k_scale, v_scale = 0.5, 2.0
+
+    # Independent reference: the vendored kernel on the unfolded page.
+    out_ref, kv_ref = _run_vendored_batched_rpa(
+        kv_cache_dtype="fp8",
+        q_cpu=q_cpu,
+        k_cpu=k_cpu,
+        v_cpu=v_cpu,
+        kv_cache_cpu=kv_unfolded,
+        seq_lens_cpu=seq_lens_cpu,
+        block_tables_cpu=block_tables_cpu,
+        query_start_loc_cpu=query_start_loc_cpu,
+        distribution_cpu=distribution_cpu,
+        k_scale=k_scale,
+        v_scale=v_scale,
+    )
+
+    device = torch.device("tpu")
+    kv_brpa = kv_folded.clone().to(device)
+    out_brpa = batched_rpa_attention(
+        q=q_cpu.to(device),
+        k=k_cpu.to(device),
+        v=v_cpu.to(device),
+        kv_cache=kv_brpa,
+        seq_lens=seq_lens_cpu.to(device),
+        block_tables=block_tables_cpu.to(device),
+        query_start_loc=query_start_loc_cpu.to(device),
+        request_distribution=distribution_cpu.to(device),
+        sm_scale=head_dim**-0.5,
+        k_scale=k_scale,
+        v_scale=v_scale,
+    ).cpu()
+
+    tol = 1e-2
+    torch.testing.assert_close(out_brpa.float(), out_ref.float(), atol=tol, rtol=tol)
+    # The folded write holds the same K/V bytes as the unfolded reference.
+    expected_kv = _fold_head_dim(kv_ref, num_kv_heads, head_dim)
+    assert torch.equal(kv_brpa.cpu().view(torch.uint8), expected_kv.view(torch.uint8))
