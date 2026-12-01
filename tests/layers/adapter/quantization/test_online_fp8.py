@@ -36,23 +36,7 @@ from vllm_torchtpu.layers.adapter.quantization.online_fp8 import (
     validate_online_fp8,
 )
 
-
-@pytest.fixture(autouse=True)
-def tensor_parallel_group(monkeypatch):
-    from vllm.distributed import parallel_state
-
-    group = SimpleNamespace(rank_in_group=0, world_size=1)
-    monkeypatch.setattr(parallel_state, "_TP", group)
-    monkeypatch.setattr(parallel_state, "get_tp_group", lambda: group)
-    monkeypatch.setattr(
-        parallel_state, "get_tensor_model_parallel_world_size", lambda: 1
-    )
-    monkeypatch.setattr(parallel_state, "get_tensor_model_parallel_rank", lambda: 0)
-    monkeypatch.setattr(
-        "vllm.distributed.get_tensor_model_parallel_world_size", lambda: 1
-    )
-    monkeypatch.setattr("vllm.distributed.get_tensor_model_parallel_rank", lambda: 0)
-    return group
+pytestmark = pytest.mark.usefixtures("tensor_parallel_group")
 
 
 def make_config(kind="fp8", targets=None, exclude=None, **options):
@@ -146,6 +130,28 @@ def test_dispatch_and_independent_serialized_config(kind):
 def test_prequantized_conflict():
     config = make_config(targets=["quantized"])
     # Its base method must be created before the online conflict is checked.
+    config.get_linear_config = lambda layer: None
+    with pytest.raises(ValueError, match="already has checkpoint"):
+        linear(config, "quantized")
+
+
+@pytest.mark.parametrize("kind", ["fp8", "nvfp4"])
+def test_quantize_on_load_conflict_names_env_var(kind, monkeypatch):
+    monkeypatch.setenv("QUANTIZE_ON_LOAD_PREFIXES", "proj")
+    config = make_config(kind)
+    config.get_linear_config = lambda layer: None
+    with pytest.raises(ValueError, match="QUANTIZE_ON_LOAD_PREFIXES"):
+        linear(config, "proj")
+
+
+@pytest.mark.parametrize("kind", ["fp8", "nvfp4"])
+def test_checkpoint_quantized_conflict_not_blamed_on_quantize_on_load(
+    kind, monkeypatch
+):
+    """A checkpoint-quantized layer matching both QUANTIZE_ON_LOAD_PREFIXES and
+    tpu_online_fp8 must still report the checkpoint conflict, not the env var."""
+    monkeypatch.setenv("QUANTIZE_ON_LOAD_PREFIXES", "quantized")
+    config = make_config(kind, targets=["quantized"])
     config.get_linear_config = lambda layer: None
     with pytest.raises(ValueError, match="already has checkpoint"):
         linear(config, "quantized")
