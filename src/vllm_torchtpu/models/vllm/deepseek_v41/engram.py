@@ -42,10 +42,6 @@ _TPU_LANE_ALIGNMENT: int = 128
 _WORD_BYTES: int = 4
 _DEFAULT_ENGRAM_BLOCK_SIZE: int = 32
 _DUMMY_SCALE_INV: int = 127
-# vLLM's BlockPool reserves physical block 0 as the null block: it never holds
-# a live request's tokens, but padded slot_mapping / block_table entries may
-# point into it.
-_NULL_BLOCK_ID: int = 0
 
 
 def _write_slot_cache(
@@ -82,6 +78,9 @@ def dequant_fp8_rows(
     Returns:
         ``bfloat16[..., dim]`` dequantized embedding rows (Created).
     """
+    assert raw.shape[-1] == scale.shape[-1] * block_size, (
+        f"raw width {raw.shape[-1]} != {scale.shape[-1]} scales x {block_size}"
+    )
     fp8_blocks = raw.view(torch.float8_e4m3fn).unflatten(-1, (-1, block_size)).float()
     scale_i32 = scale.to(torch.int32)
     invalid = (scale_i32 == _INVALID_SCALE).unsqueeze(-1)
@@ -138,7 +137,8 @@ def _dp_gather_engram_rows(staged: torch.Tensor, num_tokens: int) -> torch.Tenso
     if dp_group is None or dp_group.world_size <= 1:
         return staged[:num_tokens]
     dp_size = dp_group.world_size
-    tokens_per_rank = staged.shape[0] // dp_size
+    tokens_per_rank, remainder = divmod(staged.shape[0], dp_size)
+    assert remainder == 0 and 0 <= num_tokens <= tokens_per_rank
     num_heads = staged.shape[1]
     width = staged.shape[2]
     pad = (-width) % _TPU_LANE_ALIGNMENT
@@ -198,6 +198,11 @@ class TpuDPSharedEngramStorage(upstream.DPSharedEngramStorage):
             tensor: torch.Tensor | None = None
             try:
                 assert path is not None
+                # from_file(shared=True) opens with O_CREAT, so a peer that cannot
+                # see rank 0's file would silently map a new zero-filled one.
+                # Open it first, as upstream does, so a missing path raises.
+                with open(path, "r+b"):
+                    pass
                 untyped = torch.UntypedStorage.from_file(
                     path, shared=True, nbytes=num_bytes
                 )
@@ -252,8 +257,8 @@ class NgramHashState(upstream.NgramHashState):
         - Used: ``input_ids``, ``positions``, ``query_start_loc``, ``dead_mask``,
           ``lookback_token_ids``, ``lookback_dead_mask``, and ``block_table``.
         - Changed: ``ensure_cache`` updates ``block_size`` and ``_cache``;
-          ``forward`` updates ``_cache`` at active ``slot_mapping`` slots outside
-          the null block ``0``.
+          ``forward`` updates ``_cache`` at valid (non-negative)
+          ``slot_mapping`` slots.
     """
 
     def ensure_cache(self) -> bool:
@@ -297,7 +302,7 @@ class NgramHashState(upstream.NgramHashState):
         slot_mapping: Tensor | None,
         block_table: Tensor | None,
     ) -> Tensor:
-        """Update slot cache (skipping the null block) and compute n-gram hashes."""
+        """Update the slot cache and compute n-gram hashes."""
         token_count = input_ids.numel()
         mapped_batch: Tensor | None = None
         if token_count > 0 and self.use_slot_cache:
@@ -305,11 +310,8 @@ class NgramHashState(upstream.NgramHashState):
             slots = slot_mapping[:token_count]
             mapped_raw = self.token_map.index_select(0, input_ids.int())
             mapped_batch = mapped_raw.masked_fill(dead_mask, upstream.DEAD_ID)
-            # Also drops padded slots (-1), like upstream's `slot >= 0`.
-            first_live_slot = (_NULL_BLOCK_ID + 1) * self.block_size
-            _write_slot_cache(
-                self._cache, slots, mapped_batch, slots >= first_live_slot
-            )
+            # Padded slots (-1) are masked, like upstream's `slot >= 0`.
+            _write_slot_cache(self._cache, slots, mapped_batch, slots >= 0)
 
         def fallback_slot_lookup(past: Tensor, reqs: Tensor, window: Tensor) -> Tensor:
             if not self.use_slot_cache:
@@ -334,8 +336,8 @@ class NgramHashState(upstream.NgramHashState):
             gathered = self._cache.index_select(0, cache_slots.reshape(-1)).view_as(
                 cache_slots
             )
-            # Null-block (and unmapped -1) entries hold no history.
-            return gathered.masked_fill(blocks <= _NULL_BLOCK_ID, upstream.DEAD_ID)
+            # Unmapped (-1) block-table entries hold no history.
+            return gathered.masked_fill(blocks < 0, upstream.DEAD_ID)
 
         tables = (self.token_map, self.multipliers, self.primes, self.offsets)
         return self._hash(
@@ -371,6 +373,14 @@ class NgramHashState(upstream.NgramHashState):
             return input_ids.new_empty((0, num_layers, num_cols), dtype=torch.int32)
 
         device = input_ids.device
+        if lookback_ids.shape[1] == 0:
+            # An empty window: one all-unknown (-1) column keeps the gathers below
+            # in bounds and sends every pre-chunk position to the fallback.
+            lookback_ids = F.pad(lookback_ids, (0, 1), value=-1)
+            lookback_dead = F.pad(lookback_dead, (0, 1), value=False)
+        # Like upstream, the window width comes from the runner's buffer, so a
+        # narrower buffer can never read into the next request's row.
+        lookback_depth = lookback_ids.shape[1]
         rows = torch.arange(token_count, dtype=torch.int32, device=device)
         query_bounds = query_start_loc.int()
         pos_i32 = positions.int()
@@ -398,13 +408,10 @@ class NgramHashState(upstream.NgramHashState):
         )
 
         lookback_cols = chunk_start_pos[:, None] - 1 - past
-        in_window = (
-            ~in_chunk & (lookback_cols >= 0) & (lookback_cols < self.lookback_depth)
-        )
+        in_window = ~in_chunk & (lookback_cols >= 0) & (lookback_cols < lookback_depth)
         reqs_col = reqs[:, None]
         lookback_idx = (
-            reqs_col * lookback_ids.shape[1]
-            + lookback_cols.clamp(0, self.lookback_depth - 1)
+            reqs_col * lookback_depth + lookback_cols.clamp(0, lookback_depth - 1)
         ).reshape(-1)
         window_raw_ids = (
             lookback_ids.reshape(-1)
@@ -527,7 +534,9 @@ class ParallelEngramEmbedding(upstream.ParallelEngramEmbedding):
 
     def _allocate_weights(self) -> tuple[torch.Tensor, torch.Tensor]:
         """Allocate weights in HBM, shared ``/dev/shm``, or private CPU RAM."""
-        if not self.cpu_offload:
+        # Under a meta default device, upstream allocates meta tensors only;
+        # skip the host / `/dev/shm` allocation there too.
+        if torch.get_default_device().type == "meta" or not self.cpu_offload:
             return super()._allocate_weights()
         if self.dp_shared_memory:
             group = get_engram_dp_group()
@@ -626,6 +635,24 @@ class ParallelEngramEmbedding(upstream.ParallelEngramEmbedding):
         self.gather_raw(indices, raw, scale)
         out.copy_(dequant_fp8_rows(raw, scale, self.block_size).to(out.dtype))
 
+    def forward(self, indices: torch.Tensor) -> torch.Tensor:
+        """Upstream ``forward``, which works on TPU only without Engram DP.
+
+        With ``dp_size > 1``, upstream DP-gathers rows with the Triton
+        ``_engram_select_rows`` kernel; use ``Engram.prepare_embeddings`` /
+        ``embed`` instead. Without DP it only calls the TPU ``lookup`` above and
+        a TP all-gather.
+
+        Raises:
+            NotImplementedError: If ``dp_size > 1``.
+        """
+        if self.dp_size > 1:
+            raise NotImplementedError(
+                "ParallelEngramEmbedding.forward with Engram DP is not supported "
+                "on TPU; use Engram.prepare_embeddings() and Engram.embed()"
+            )
+        return super().forward(indices)
+
 
 class Engram(upstream.Engram):
     """TPU-adapted ``Engram`` with 1-D ``int32`` host staging and PyTorch gating.
@@ -679,7 +706,13 @@ class Engram(upstream.Engram):
         """Initialize per-bucket 1-D ``int32`` device and host staging state."""
         dp_tokens = max_tokens * self.embed_tokens.dp_size
         cols = self.embed_tokens.part_n_hash_cols
-        self.staged_rows = torch.empty(dp_tokens, cols, head_dim, dtype=torch.bfloat16)
+        # Host offload stages into `_staged_raw` instead, so keep only a 0-row
+        # placeholder there (it still records the target device), as upstream
+        # `EngramBatch` does.
+        staged_tokens = 0 if self.embed_tokens.cpu_offload else dp_tokens
+        self.staged_rows = torch.empty(
+            staged_tokens, cols, head_dim, dtype=torch.bfloat16
+        )
         self._prefetch_stream = None
         self._prefetch_done = None
         self._staged_raw = None
@@ -876,6 +909,10 @@ class Engram(upstream.Engram):
             Updated ``[num_tokens, hc_mult, dim]`` residual stream tensor (Created).
         """
         if hidden_states.shape[0] == 0:
+            # Return before embedding to skip the gather and projection work.
+            # This is safe on TPU because Engram DP runs in lockstep (every rank
+            # pads to the same token bucket), so all ranks skip the collectives
+            # together.
             return torch.empty_like(hidden_states)
         projected_kv = (
             self.wkv(self.embed(hash_ids).flatten(-2))
@@ -898,5 +935,5 @@ class Engram(upstream.Engram):
         gated_mag = dot.abs().clamp(min=self.clamp_value).sqrt()
         gate = torch.where(dot < 0, -gated_mag, gated_mag).sigmoid()
         if token_mask is not None:
-            gate = gate * token_mask[:, None]
+            gate = torch.where(token_mask[:, None], gate, 0.0)
         return (hidden_f32 + gate.unsqueeze(-1) * values).to(hidden_states.dtype)

@@ -36,47 +36,82 @@ from vllm_torchtpu.models.vllm.deepseek_v41 import (
 
 def test_dequant_fp8_rows_and_unpack_bytes() -> None:
     """Verify FP8+E8M0 block dequantization and little-endian int32 byte unpacking."""
-    raw = torch.zeros((2, 32), dtype=torch.uint8)
-    raw[0] = torch.ones(32, dtype=torch.float8_e4m3fn).view(torch.uint8)
-    raw[1] = 255
-    scale = torch.tensor([[127], [255]], dtype=torch.uint8)
+    # Non-unit FP8 values and per-block scales: 128 -> x2, 126 -> x0.5, 127 -> x1,
+    # and 255 marks an invalid block that must read as 0.0.
+    vals = torch.tensor([0.5, -1.5, 2.0, 3.0], dtype=torch.float32).repeat(16)
+    raw = vals.to(torch.float8_e4m3fn).view(torch.uint8).repeat(2, 1)  # [2, 64]
+    scale = torch.tensor([[128, 126], [255, 127]], dtype=torch.uint8)
     deq = dequant_fp8_rows(raw, scale, block_size=32)
-    assert deq.shape == (2, 32) and deq.dtype == torch.bfloat16
-    assert torch.all(deq[0] == 1.0) and torch.all(deq[1] == 0.0)
+    assert deq.shape == (2, 64) and deq.dtype == torch.bfloat16
+    expected = vals.repeat(2, 1)
+    expected[0, :32] *= 2.0
+    expected[0, 32:] *= 0.5
+    expected[1, :32] = 0.0
+    assert torch.equal(deq.float(), expected)
+    # 0xFF raw bytes (NaN in E4M3FN) under an invalid scale stay exactly 0.0.
+    nan_raw = torch.full((1, 32), 255, dtype=torch.uint8)
+    nan_deq = dequant_fp8_rows(nan_raw, torch.tensor([[255]], dtype=torch.uint8), 32)
+    assert torch.all(nan_deq == 0.0)
+    with pytest.raises(AssertionError, match="raw width"):
+        dequant_fp8_rows(raw, scale[:, :1], block_size=32)
 
     words = torch.tensor([0x04030201, 0x08070605], dtype=torch.int32)
     assert engram_mod._unpack_bytes(words, 6).tolist() == [1, 2, 3, 4, 5, 6]
 
 
+def _lane_aligned_gather(parts: int, offset: float) -> Any:
+    """Fake all-gather: asserts 128-lane padding, appends shifted rank copies."""
+
+    def _gather(x: torch.Tensor, dim: int) -> torch.Tensor:
+        assert x.shape[-1] % 128 == 0
+        return torch.cat([x + offset * rank for rank in range(parts)], dim=dim)
+
+    return _gather
+
+
 def test_tp_and_dp_engram_row_gather_helpers(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify 128-lane padded TP and DP all-gather helpers for Engram rows."""
+    # TP: rank r's copy is the local rows + 100 * r, gathered along heads.
     monkeypatch.setattr(
-        engram_mod, "tensor_model_parallel_all_gather", lambda x, dim: x
+        engram_mod, "tensor_model_parallel_all_gather", _lane_aligned_gather(2, 100.0)
     )
-    t_i32 = torch.ones((2, 16), dtype=torch.int32)
-    assert torch.equal(engram_mod._gather_engram_rows(t_i32, 0), t_i32)
-    t_bf16_narrow = torch.ones((2, 64), dtype=torch.bfloat16)
-    assert engram_mod._gather_engram_rows(t_bf16_narrow, 0).shape == (2, 64)
-    t_bf16_wide = torch.ones((2, 128), dtype=torch.bfloat16)
-    assert engram_mod._gather_engram_rows(t_bf16_wide, 0).shape == (2, 128)
+    local = torch.arange(2 * 3 * 64, dtype=torch.float32).reshape(2, 3, 64)
+    tp_rows = engram_mod._gather_engram_rows(local, dim=1)
+    assert torch.equal(tp_rows, torch.cat([local, local + 100.0], dim=1))
+    wide = torch.arange(2 * 128, dtype=torch.float32).reshape(2, 1, 128)
+    assert torch.equal(
+        engram_mod._gather_engram_rows(wide, dim=1), torch.cat([wide, wide + 100.0], 1)
+    )
 
     monkeypatch.setattr(engram_mod, "get_engram_dp_group", lambda: None)
-    assert engram_mod._dp_gather_engram_rows(t_bf16_narrow.unsqueeze(1), 1).shape == (
-        1,
-        1,
-        64,
-    )
+    assert torch.equal(engram_mod._dp_gather_engram_rows(local, 1), local[:1])
 
+    # DP: 2 ranks x 2 token slots; rank r's staged copy is the local one + 1000 * r.
+    # This rank (1) keeps its own token window [2, 4) from every rank's heads.
+    # Width 64 is lane-padded to 128 for the gather; width 128 is sent as is.
+    dp_size, tokens_per_rank, heads, num_tokens = 2, 2, 3, 2
     fake_dp = SimpleNamespace(
-        world_size=2,
+        world_size=dp_size,
         rank_in_group=1,
-        all_gather=lambda x, dim: torch.cat([x, x + 1], dim=0),
+        all_gather=_lane_aligned_gather(dp_size, 1000.0),
     )
     monkeypatch.setattr(engram_mod, "get_engram_dp_group", lambda: fake_dp)
-    staged_n = torch.ones((4, 2, 64), dtype=torch.bfloat16)
-    assert engram_mod._dp_gather_engram_rows(staged_n, 2).shape == (2, 4, 64)
-    staged_w = torch.ones((4, 2, 128), dtype=torch.bfloat16)
-    assert engram_mod._dp_gather_engram_rows(staged_w, 2).shape == (2, 4, 128)
+    start = fake_dp.rank_in_group * tokens_per_rank
+    for width in (64, 128):
+        staged = torch.arange(
+            dp_size * tokens_per_rank * heads * width, dtype=torch.float32
+        ).reshape(dp_size * tokens_per_rank, heads, width)
+        got = engram_mod._dp_gather_engram_rows(staged, num_tokens)
+        expected = torch.cat(
+            [staged[start : start + num_tokens] + 1000.0 * r for r in range(dp_size)],
+            dim=1,
+        )
+        assert got.shape == (num_tokens, dp_size * heads, width)
+        assert torch.equal(got, expected)
+    with pytest.raises(AssertionError):
+        engram_mod._dp_gather_engram_rows(staged, 3)
+    with pytest.raises(AssertionError):
+        engram_mod._dp_gather_engram_rows(staged[:3], 1)
 
 
 def test_tpu_dp_shared_engram_storage_allocation_and_views(
@@ -112,6 +147,18 @@ def test_tpu_dp_shared_engram_storage_allocation_and_views(
     )
     st1 = TpuDPSharedEngramStorage(num_rows=4, dim=32, block_size=32, group=grp1)
     assert st1.weight.shape == (4, 32)
+
+    # A peer that cannot see rank 0's file must fail, not map a new zero file.
+    missing = tmp_path / "missing_shm.bin"
+    grp_missing = SimpleNamespace(
+        rank_in_group=1,
+        world_size=1,
+        cpu_group=None,
+        broadcast_object=lambda obj: (str(missing), None),
+    )
+    with pytest.raises(RuntimeError, match="initialization failed.*FileNotFoundError"):
+        TpuDPSharedEngramStorage(num_rows=4, dim=32, block_size=32, group=grp_missing)
+    assert not missing.exists()
 
 
 def test_tpu_dp_shared_engram_storage_shared_across_ranks(
@@ -408,9 +455,9 @@ def _reference_hashes(
                     row = table[min(req, len(table) - 1)]
                     block = row[logical // block_size]
                     slot = block * block_size + logical % block_size
-                    # TPU deviation: the null block 0 (or an unmapped -1) holds
-                    # no history, so it reads as DEAD instead of clamped slot 0.
-                    if block <= 0:
+                    # TPU deviation: an unmapped (-1) block holds no history, so it
+                    # reads as DEAD instead of upstream's clamped slot 0.
+                    if block < 0:
                         src = dead_id
                     else:
                         src = slots[min(max(slot, 0), len(slots) - 1)]
@@ -516,6 +563,20 @@ def test_ngram_hash_state_matches_reference_hash(
     assert torch.equal(stateless, expected)
     assert not torch.equal(stateless[5], hashes[5])
 
+    # The window width comes from the runner's buffer, not `lookback_depth`: a
+    # 1-wide, row-padded buffer (max_num_reqs > active requests) must not read
+    # into the next request's row, and an empty window falls back everywhere.
+    pad_rows = torch.full((2, 1), -1, dtype=torch.int32)
+    for lb_w, lbd_w in (
+        (torch.cat([lb[:, :1], pad_rows]), torch.zeros((5, 1), dtype=torch.bool)),
+        (lb[:, :0], lbd[:, :0]),
+    ):
+        got = state(ids, pos, qsl, dead, lb_w, lbd_w, None, None)
+        expected = _reference_hashes(
+            state, ids, pos, qsl, dead, lb_w, lbd_w, None, None
+        )
+        assert torch.equal(got, expected)
+
 
 def test_parallel_engram_embedding_modes(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Any
@@ -578,6 +639,29 @@ def test_parallel_engram_embedding_modes(
         20, 32, (10, 10), block_size=32, cpu_offload=True, dp_shared_memory=True
     )
     assert emb_shm.dp_size == 1 and emb_shm._storage()[0].shape == (20, 32)
+    # Without Engram DP, upstream forward runs on TPU: TPU lookup (+ TP gather).
+    fwd_ids = torch.tensor([[1, 11], [-1, 15]], dtype=torch.int32)
+    emb_shm.weight.data.view(torch.uint8).copy_(
+        torch.arange(20 * 32, dtype=torch.int32).reshape(20, 32) % 0x70
+    )
+    emb_shm.weight_scale_inv.data.copy_(
+        torch.randint(124, 130, (20, 1), dtype=torch.uint8)
+    )
+    fwd_ref = torch.empty((2, 2, 32), dtype=torch.bfloat16)
+    emb_shm.lookup(fwd_ids, fwd_ref)
+    assert torch.equal(emb_shm(fwd_ids), fwd_ref)
+    emb_shm.dp_size = 2
+    with pytest.raises(NotImplementedError, match="prepare_embeddings"):
+        emb_shm(fwd_ids)
+    emb_shm.dp_size = 1
+    # Under a meta default device, nothing is allocated on host or /dev/shm.
+    shm_before = set(tmp_path.iterdir())
+    with torch.device("meta"):
+        emb_meta = ParallelEngramEmbedding(
+            20, 32, (10, 10), block_size=32, cpu_offload=True, dp_shared_memory=True
+        )
+    assert emb_meta.weight.is_meta and emb_meta._shared_memory is None
+    assert set(tmp_path.iterdir()) == shm_before
 
     # 6 heads over 4 TP shards (2 per shard) would leave the last shard empty.
     monkeypatch.setattr(engram_mod, "get_engram_dp_size", lambda: 1)
@@ -635,6 +719,8 @@ def test_engram_module_staging_and_forward(monkeypatch: pytest.MonkeyPatch) -> N
     eng_off.q_weight.data.fill_(0.5)
     eng_off.k_weight.data.fill_(0.5)
     assert eng_off.is_staged() is True
+    # Host offload stages through `_staged_raw`; `staged_rows` is a 0-row stub.
+    assert eng_off.staged_rows.shape == (0, 4, 32)
     assert eng_off._staged_raw is not None and eng_off._staged_raw.ndim == 1
     assert eng_off.staged_device_tensors() == ()
     # max_num_batched_tokens=8: a larger batch must not fall back silently.
@@ -775,10 +861,13 @@ def _reference_engram_forward(
     return out
 
 
-def test_ngram_hash_state_skips_null_block_and_padded_slots(
+def test_ngram_hash_state_masks_padded_slots_and_unmapped_blocks(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify writes skip null block 0 and padded slots, and block 0 reads as DEAD."""
+    """Verify padded slots are not written and unmapped blocks read as DEAD.
+
+    No block is assumed reserved: block 0 is written and read like any other.
+    """
     state = _make_ngram_state(monkeypatch)
     state.swa_cache_module = SimpleNamespace(
         block_size=4, kv_cache=torch.zeros((3, 1, 4, 64), dtype=torch.bfloat16)
@@ -788,7 +877,8 @@ def test_ngram_hash_state_skips_null_block_and_padded_slots(
     assert state._cache.numel() == 13
     state._cache[:4].fill_(777)
 
-    # Null-block slot 0 and padded slot -1 are dropped; block 2 (slot 8) writes.
+    # Slot 0 (block 0) and slot 8 (block 2) write; padded slot -1 goes to the
+    # dummy slot and leaves every real slot untouched.
     ids = torch.tensor([5, 6, 7], dtype=torch.int32)
     pos = torch.tensor([0, 0, 0], dtype=torch.int32)
     qsl = torch.tensor([0, 1, 2, 3], dtype=torch.int32)
@@ -806,33 +896,35 @@ def test_ngram_hash_state_skips_null_block_and_padded_slots(
         torch.tensor([[0], [2], [0]], dtype=torch.int32),
     )
     expected_cache = torch.zeros(12, dtype=torch.int32)
-    expected_cache[:4] = 777
+    expected_cache[1:4] = 777
+    expected_cache[0] = state.token_map[5]
     expected_cache[8] = state.token_map[6]
     assert torch.equal(state._cache[:-1], expected_cache)
 
-    # Fallback on null block 0 must read as DEAD_ID -> pad_id, matching an
-    # unmapped (-1) block rather than reading the poisoned 777.
-    h_null = state(
-        torch.tensor([7], dtype=torch.int32),
-        torch.tensor([4], dtype=torch.int32),
-        torch.tensor([0, 1], dtype=torch.int32),
-        torch.zeros(1, dtype=torch.bool),
-        torch.full((1, 3), -1, dtype=torch.int32),
-        torch.zeros((1, 3), dtype=torch.bool),
-        torch.tensor([9], dtype=torch.int32),
-        torch.tensor([[0, 2]], dtype=torch.int32),
-    )
-    h_neg = state(
-        torch.tensor([7], dtype=torch.int32),
-        torch.tensor([4], dtype=torch.int32),
-        torch.tensor([0, 1], dtype=torch.int32),
-        torch.zeros(1, dtype=torch.bool),
-        torch.full((1, 3), -1, dtype=torch.int32),
-        torch.zeros((1, 3), dtype=torch.bool),
-        torch.tensor([9], dtype=torch.int32),
-        torch.tensor([[-1, 2]], dtype=torch.int32),
-    )
-    assert torch.equal(h_null, h_neg)
+    # Position 4's history (positions 3..1) lives in block 0 (slots 3..1 = 777).
+    def _hash_one(slot_cache: bool, table: list[int]) -> torch.Tensor:
+        state.use_slot_cache = slot_cache
+        args = (
+            torch.tensor([7], dtype=torch.int32),
+            torch.tensor([4], dtype=torch.int32),
+            torch.tensor([0, 1], dtype=torch.int32),
+            torch.zeros(1, dtype=torch.bool),
+            torch.full((1, 3), -1, dtype=torch.int32),
+            torch.zeros((1, 3), dtype=torch.bool),
+        )
+        if not slot_cache:
+            return state(*args, None, None)
+        bt = torch.tensor([table], dtype=torch.int32)
+        got = state(*args, torch.tensor([9], dtype=torch.int32), bt)
+        expected = _reference_hashes(state, *args, bt, state._cache[:-1])
+        assert torch.equal(got, expected)
+        return got
+
+    h_pad = _hash_one(False, [])
+    # Block 0 is ordinary history, so it does not hash as pad.
+    assert not torch.equal(_hash_one(True, [0, 2]), h_pad)
+    # An unmapped (-1) block reads as DEAD -> pad, not as clamped slot 0.
+    assert torch.equal(_hash_one(True, [-1, 2]), h_pad)
 
 
 @pytest.mark.tpu_test
