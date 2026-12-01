@@ -630,11 +630,11 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
             shared = None
         tp_experts = dual_operands(layer)
         # The model's e4m3 pieces for the shared expert (see SHARED_ROWS_ATTR);
-        # the dual layout's op variant does not take them, and steps the dense
-        # fp4 kernel routes itself do not use them.
+        # steps the dense fp4 kernel routes itself do not use them, and steps
+        # the dual layout serves (fused_moe_func) ignore them.
         shared_rows = (
             getattr(layer, SHARED_ROWS_ATTR, None)
-            if shared is not None and tp_experts is None and route is None
+            if shared is not None and route is None
             else None
         )
         return fused_moe_gmm(

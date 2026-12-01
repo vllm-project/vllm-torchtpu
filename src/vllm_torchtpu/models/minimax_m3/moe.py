@@ -26,7 +26,6 @@ from vllm.model_executor.layers.linear import (
 from vllm.model_executor.layers.quantization import QuantizationConfig
 
 from vllm_torchtpu.layers.adapter import moe_routing
-from vllm_torchtpu.layers.adapter.dense_fp4_dual import dual_operands
 from vllm_torchtpu.layers.adapter.dense_fp4_shared import (
     SHARED_ROWS_ATTR,
     SHARED_ROWS_PIECES,
@@ -238,7 +237,6 @@ class MiniMaxM3MoE(nn.Module):
         if (
             not shared_rows_enabled()
             or shared_operands(routed_layer) is None
-            or dual_operands(routed_layer) is not None
             or len(pieces) != SHARED_ROWS_PIECES
             or not all(isinstance(p, tuple) for p in pieces)
         ):

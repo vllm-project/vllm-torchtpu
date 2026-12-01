@@ -144,7 +144,11 @@ def arm_dense_fp4_dual(model: torch.nn.Module, what: str = "model") -> int:
     from vllm.distributed.parallel_state import get_ep_group
     from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
 
-    from vllm_torchtpu.layers.adapter.dense_fp4_shared import shared_operands
+    from vllm_torchtpu.layers.adapter.dense_fp4_shared import (
+        SHARED_ROWS_PIECES,
+        shared_operands,
+        shared_rows_enabled,
+    )
     from vllm_torchtpu.layers.adapter.fused_moe import prebuild_fused_moe_kernel
     from vllm_torchtpu.layers.adapter.quantization.nvfp4 import _DENSE_ROUTE_ATTR
 
@@ -184,14 +188,26 @@ def arm_dense_fp4_dual(model: torch.nn.Module, what: str = "model") -> int:
         layer_route = getattr(layer, _DENSE_ROUTE_ATTR, None)
         # A fixed order: op names come from a counter, and must match on
         # every rank.
+        with_shared = shared_operands(layer) is not None
         for route in (None,) if layer_route is None else (None, layer_route):
             prebuild_fused_moe_kernel(
                 topk=layer.moe_config.experts_per_token,
                 activation=runner._quant_method._tpu_activation_str,
                 use_ep=True,
-                with_shared=shared_operands(layer) is not None,
+                with_shared=with_shared,
                 with_dual=True,
                 route=route,
+            )
+        if with_shared and shared_rows_enabled():
+            # SP steps above the cap: the shared expert contracts the
+            # gathered e4m3 rows (dense_fp4_shared.SHARED_ROWS_ATTR).
+            prebuild_fused_moe_kernel(
+                topk=layer.moe_config.experts_per_token,
+                activation=runner._quant_method._tpu_activation_str,
+                use_ep=True,
+                with_shared=True,
+                with_dual=True,
+                with_shared_rows=SHARED_ROWS_PIECES,
             )
         for name, tensor in zip(_DUAL_BUFFERS, copy):
             layer.register_buffer(name, tensor, persistent=False)

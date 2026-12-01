@@ -196,10 +196,10 @@ def _build_fused_moe_custom_op(
 
     # torch_tpu takes only arrays and POD types as op arguments, so the op
     # passes fused_moe_func's SharedExpert and TpSlicedExperts as four tensors
-    # each, after the routed operands (shared first), or after the shared
-    # expert the gathered e4m3 row pieces as (rows, scales) pairs.
+    # each, after the routed operands: shared first, then the gathered e4m3
+    # row pieces as (rows, scales) pairs, then the TP-sliced experts.
     assert with_shared_rows in (0, SHARED_ROWS_PIECES) and not (
-        with_shared_rows and (with_dual or not with_shared)
+        with_shared_rows and not with_shared
     )
 
     def routed(*operands: jax.Array | None) -> jax.Array:
@@ -313,10 +313,61 @@ def _build_fused_moe_custom_op(
             extra7,
         )
 
+    # Only shared + row pieces + TP-sliced experts reach three groups.
+    def routed_and_12(
+        hidden_states: jax.Array,
+        w1: jax.Array,
+        w2: jax.Array,
+        w1_scale: jax.Array | None,
+        w2_scale: jax.Array | None,
+        w1_bias: jax.Array | None,
+        w2_bias: jax.Array | None,
+        topk_weights: jax.Array,
+        topk_ids: jax.Array,
+        experts_start: jax.Array | None,
+        extra0: jax.Array,
+        extra1: jax.Array,
+        extra2: jax.Array,
+        extra3: jax.Array,
+        extra4: jax.Array,
+        extra5: jax.Array,
+        extra6: jax.Array,
+        extra7: jax.Array,
+        extra8: jax.Array,
+        extra9: jax.Array,
+        extra10: jax.Array,
+        extra11: jax.Array,
+    ) -> jax.Array:
+        return routed(
+            hidden_states,
+            w1,
+            w2,
+            w1_scale,
+            w2_scale,
+            w1_bias,
+            w2_bias,
+            topk_weights,
+            topk_ids,
+            experts_start,
+            extra0,
+            extra1,
+            extra2,
+            extra3,
+            extra4,
+            extra5,
+            extra6,
+            extra7,
+            extra8,
+            extra9,
+            extra10,
+            extra11,
+        )
+
     # Two pieces of rows are four tensors, as many as TpSlicedExperts.
     num_extra_groups = int(with_shared) + int(with_dual) + int(with_shared_rows > 0)
     fused_moe_kernel_impl = pallas.jax_op(
-        op_name, (routed_only, routed_and_4, routed_and_8)[num_extra_groups]
+        op_name,
+        (routed_only, routed_and_4, routed_and_8, routed_and_12)[num_extra_groups],
     )
 
     # We must overwrite the default fake implementation as vLLM uses dynamic
