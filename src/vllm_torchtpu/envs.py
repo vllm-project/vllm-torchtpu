@@ -128,6 +128,9 @@ if TYPE_CHECKING:
     TPU_TP_PALLAS_ALL_REDUCE_HIER_ROWS: int = 0
     TPU_TP_PALLAS_ALL_REDUCE_HIER_MODE: str = "ag"
     TPU_TP_PALLAS_ALL_REDUCE_HIER_MIN_ROWS: int = 0
+    TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS: int = 0
+    TPU_TP_PALLAS_ALL_REDUCE_RH_MODE: str = "f32"
+    TPU_TP_PALLAS_ALL_REDUCE_RH_PARTS: int = 2
     TPU_MOE_TC_COMBINE: bool = False
     TPU_MOE_TC_COMBINE_PIECES: int = 1
     RAGGED_GATHER_REDUCE_VERSION: str = "v2"
@@ -1232,6 +1235,26 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (two roundings per element instead of one), so not bitwise.
     "TPU_TP_PALLAS_ALL_REDUCE_HIER_MODE": env_with_choices(
         "TPU_TP_PALLAS_ALL_REDUCE_HIER_MODE", "ag", ["ag", "full"]
+    ),
+    # Pallas TP all-reduces (TPU_TP_PALLAS_ALL_REDUCE_MAX_BYTES) of at least
+    # this many rows run the recursive-halving kernel on a tpu7x 2x2x1 TP8
+    # group (kernels/collectives/tp_all_reduce_rh.py: d2d, chip-x and chip-y
+    # halving, ~1/3 of the flat kernel's ICI bytes per link), for the decode
+    # buckets where the flat kernel is ICI-bound and slower than psum. Raise
+    # TPU_TP_PALLAS_ALL_REDUCE_MAX_BYTES to cover them. Takes precedence over
+    # the two-level kernel. 0 (default) = off.
+    "TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS": env_int(
+        "TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS", 0
+    ),
+    # Partial sums of that kernel: "f32" (default; one rounding to bf16, the
+    # flat kernel's precision, a different f32 add order) or "bf16" (rounded
+    # after each level, a bf16 tree like XLA's all-reduce, fewer bytes).
+    "TPU_TP_PALLAS_ALL_REDUCE_RH_MODE": env_with_choices(
+        "TPU_TP_PALLAS_ALL_REDUCE_RH_MODE", "f32", ["f32", "bf16"]
+    ),
+    # Column parts per chunk that kernel pipelines (same bits for any value).
+    "TPU_TP_PALLAS_ALL_REDUCE_RH_PARTS": env_int(
+        "TPU_TP_PALLAS_ALL_REDUCE_RH_PARTS", 2
     ),
     # Expert-parallel MoE combine of large batches on the TensorCore
     # (kernels/megablox/tc_combine.py) instead of the SparseCore

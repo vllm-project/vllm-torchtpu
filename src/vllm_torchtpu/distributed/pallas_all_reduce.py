@@ -54,6 +54,7 @@ from vllm_torchtpu.kernels.collectives import qar_all_reduce as qar
 from vllm_torchtpu.kernels.collectives import qar_reduce_scatter as qrs
 from vllm_torchtpu.kernels.collectives import tp_all_reduce as kernel
 from vllm_torchtpu.kernels.collectives import tp_all_reduce_hier as hier_ar
+from vllm_torchtpu.kernels.collectives import tp_all_reduce_rh as rh_ar
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
@@ -99,7 +100,8 @@ def _body(n: int, max_bytes: int, axis: str, direct_rows: int = 0,
           qdq_min_rows: int = 0, qar_min_rows: int = 0,
           qar_tab: np.ndarray | None = None, hier_rows: int = 0,
           hier_tab: np.ndarray | None = None, hier_mode: str = "ag",
-          hier_min_rows: int = 0):
+          hier_min_rows: int = 0, rh_tab: np.ndarray | None = None,
+          rh_min_rows: int = 0, rh_mode: str = "f32", rh_parts: int = 2):
     def body(x, rank):
         rows, hidden = x.shape
         # Static per bucket: decided at trace time inside the op.
@@ -114,7 +116,9 @@ def _body(n: int, max_bytes: int, axis: str, direct_rows: int = 0,
         if qdq:
             x = _qdq(x)
         if 0 < kernel.view_bytes(rows, hidden, n) <= max_bytes:
-            if (hier_tab is not None and rows >= hier_min_rows
+            if rh_applies(rows, hidden, n, rh_min_rows if rh_tab is not None else 0):
+                out = rh_ar.all_reduce(x, rank, rh_tab, rh_mode, rh_parts)
+            elif (hier_tab is not None and rows >= hier_min_rows
                     and hier_applies_ar(rows, hidden, n, hier_rows, direct_rows)):
                 out = hier_ar.all_reduce(x, rank, hier_tab, direct_rows, hier_mode)
             else:
@@ -124,6 +128,29 @@ def _body(n: int, max_bytes: int, axis: str, direct_rows: int = 0,
         return _qdq(out) if qdq else out
 
     return body
+
+
+def rh_applies(rows: int, hidden: int, n: int, rh_min_rows: int) -> bool:
+    """Whether a Pallas all-reduce of [rows, hidden] runs the recursive-halving
+    kernel (TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS): at least rh_min_rows > 0
+    rows, 8 ranks, and 8 lane-aligned column chunks of x's own layout."""
+    return 0 < rh_min_rows <= rows and n == 8 and rh_ar.supported(rows, hidden)
+
+
+def _rh_table(mesh, n: int) -> np.ndarray | None:
+    """The recursive-halving kernel's layout table when
+    TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS is set and the mesh is 4 chips x 2
+    cores, else None."""
+    if envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS <= 0:
+        return None
+    if n != 8:
+        logger.warning("tp_all_reduce_rh: not armed: %d ranks", n)
+        return None
+    try:
+        return rh_ar.layout_table(_qar_devices(mesh))
+    except ValueError as e:
+        logger.warning("tp_all_reduce_rh: not armed: %s", e)
+        return None
 
 
 def hier_applies_ar(rows: int, hidden: int, n: int, hier_rows: int,
@@ -208,7 +235,8 @@ def _hier_table(mesh, n: int, hidden: int) -> np.ndarray | None:
 
 def _make_op(mesh, max_bytes: int, direct_rows: int = 0,
              qdq_min_rows: int = 0, qar_min_rows: int = 0,
-             hier_tab: np.ndarray | None = None):
+             hier_tab: np.ndarray | None = None,
+             rh_tab: np.ndarray | None = None):
     axis = mesh.axis_names[0]
     qar_tab = qar.layout_table(_qar_devices(mesh)) if qar_min_rows else None
     hier_rows = max(envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_ROWS, 0) if hier_tab is not None else 0
@@ -217,7 +245,10 @@ def _make_op(mesh, max_bytes: int, direct_rows: int = 0,
         _body(int(mesh.size), max_bytes, axis, direct_rows, qdq_min_rows,
               qar_min_rows, qar_tab, hier_rows, hier_tab,
               envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_MODE,
-              envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_MIN_ROWS),
+              envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_MIN_ROWS, rh_tab,
+              max(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS, 0),
+              envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE,
+              max(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_PARTS, 1)),
         mesh=mesh,
         in_specs=specs,
         out_specs=P(axis),
@@ -238,7 +269,8 @@ def _make_op(mesh, max_bytes: int, direct_rows: int = 0,
         "pallas::tp_all_reduce"
         + ("_qdq" if qdq_min_rows else "")
         + ("_qar" if qar_min_rows else "")
-        + (f"_hier_{envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_MODE}" if hier_rows else ""),
+        + (f"_hier_{envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_MODE}" if hier_rows else "")
+        + (f"_rh_{envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE}" if rh_tab is not None else ""),
         fn,
         mesh=mesh,
         input_partition_specs=specs,
@@ -527,7 +559,8 @@ def arm(hidden: int, device: torch.device) -> bool:
     n = int(mesh.size)
     direct_rows = max(envs.TPU_TP_PALLAS_ALL_REDUCE_DIRECT_ROWS, 0)
     hier_tab = _hier_table(mesh, n, hidden)
-    op = _make_op(mesh, max_bytes, direct_rows, hier_tab=hier_tab)
+    rh_tab = _rh_table(mesh, n)
+    op = _make_op(mesh, max_bytes, direct_rows, hier_tab=hier_tab, rh_tab=rh_tab)
     rank = torch.tensor([[mesh_index]], dtype=torch.int32, device=device)
     failures = _gather(_selftest(op, rank, mesh_index, n, hidden, device))
     if any(failures):
@@ -546,10 +579,37 @@ def arm(hidden: int, device: torch.device) -> bool:
             envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_MODE, envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_ROWS,
             [round(r["rel"], 5) for r in seen],
         )
+    if rh_tab is not None:
+        rh_rows = max(-(-envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS // 8) * 8, 8)
+        if not (0 < kernel.view_bytes(rh_rows, hidden, n) <= max_bytes
+                and rh_applies(rh_rows, hidden, n, rh_rows)):
+            logger.warning(
+                "tp_all_reduce_rh: TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS=%d unused: [%d, %d]"
+                " is above TPU_TP_PALLAS_ALL_REDUCE_MAX_BYTES=%d or not 8 lane-aligned"
+                " chunks", envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS, rh_rows, hidden,
+                max_bytes)
+        else:
+            ints = _selftest_inputs(n, rh_rows, hidden)
+            got = op(torch.from_numpy(ints[mesh_index]).to(torch.bfloat16).to(device), rank)
+            seen = _gather(dict(rank=mesh_index, exact=bool(np.array_equal(
+                got.to(torch.float32).cpu().numpy(), ints.sum(0)))))
+            if not all(r["exact"] for r in seen):
+                raise RuntimeError(f"tp_all_reduce_rh: self-test failed (exact): {seen}")
+            seen = _gather(_qar_selftest(op, rank, n, hidden, device, rh_rows))
+            if len({r["digest"] for r in seen}) != 1 or max(r["rel"] for r in seen) >= 0.01:
+                raise RuntimeError(f"tp_all_reduce_rh: self-test failed: {seen}")
+            logger.info(
+                "tp_all_reduce: recursive-halving kernel (mode %s, %d parts) on Pallas"
+                " all-reduces of >= %d rows (TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS, byte cap"
+                " %d); self-test at %d rows passed: rel %s",
+                envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE, envs.TPU_TP_PALLAS_ALL_REDUCE_RH_PARTS,
+                envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS, max_bytes, rh_rows,
+                [round(r["rel"], 5) for r in seen],
+            )
     qar_min_rows = envs.TPU_TP_QAR_MIN_TOKENS
     if qar_min_rows > 0:
         op = _make_op(mesh, max_bytes, direct_rows, _qdq_min_rows(), qar_min_rows,
-                      hier_tab)
+                      hier_tab, rh_tab)
         seen = _gather(_qar_selftest(op, rank, n, hidden, device, qar_min_rows))
         if len({r["digest"] for r in seen}) != 1 or max(r["rel"] for r in seen) >= 0.03:
             raise RuntimeError(f"qar_all_reduce: self-test failed: {seen}")
@@ -562,7 +622,8 @@ def arm(hidden: int, device: torch.device) -> bool:
     if qdq_min_rows and qar_min_rows <= 0:
         # The self-test checks exact sums; the emulation rounds, so it runs on
         # the plain op above and serving gets the rounding one.
-        op = _make_op(mesh, max_bytes, direct_rows, qdq_min_rows, hier_tab=hier_tab)
+        op = _make_op(mesh, max_bytes, direct_rows, qdq_min_rows, hier_tab=hier_tab,
+                      rh_tab=rh_tab)
         logger.info(
             "tp_all_reduce: int8 payload emulation ON (TPU_TP_AR_QDQ_ROWS=%d) on"
             " all-reduces of >= %d rows",
