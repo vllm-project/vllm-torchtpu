@@ -129,6 +129,34 @@ def test_gate_xchg_max_tokens():
     assert _applies(8, **dict(on, TPU_MLA_FUSED_SMALL_A2A_MERGE="0"))
 
 
+def test_gate_xchg_respects_the_in_kernel_merge_rows():
+    """The multi-step exchange merges in the kernel, so a bucket above the step
+    takes it only while T * (num_q_heads // dcp_size) <= 128 rows: at 64 heads
+    over DCP8 (8 rows per token) 32 tokens would put 256 rows into the 128-row
+    merge, so the cap stops at 16; at 16 heads (2 per token) 32 still fits."""
+    on = dict(
+        TPU_DCP_MLA_SEND_SMALL_A2A_MAX_TOKENS="32",
+        TPU_MLA_FUSED_SMALL_A2A_MERGE="1",
+        TPU_MLA_FUSED_XCHG_MAX_TOKENS="32",
+    )
+    env = {k: v for k, v in dict(GATE_ENV, **on).items() if v is not None}
+    buckets = (4, 8, 16, 32)
+    with (
+        mock.patch.dict(os.environ, env),
+        mock.patch.object(
+            cp_mla, "get_dcp_group", return_value=mock.Mock(world_size=8)
+        ),
+    ):
+        wide = [t for t in buckets if cp_mla.fused_small_a2a_applies(t, num_q_heads=64)]
+        narrow = [
+            t for t in buckets if cp_mla.fused_small_a2a_applies(t, num_q_heads=16)
+        ]
+        unknown = [t for t in buckets if cp_mla.fused_small_a2a_applies(t)]
+    assert wide == [4, 8, 16]
+    assert narrow == [4, 8, 16, 32]
+    assert unknown == [4, 8, 16, 32]  # heads unknown: the cap cannot be applied
+
+
 def test_step_lever_tokens():
     assert sparse_mla.decode_step_tokens(sparse_mla.DECODE_BODY_DEFAULT) == 8
     assert sparse_mla.decode_step_tokens(("tr", "step32")) == 32
