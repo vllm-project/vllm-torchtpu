@@ -98,12 +98,13 @@ def fits(num_tokens: int, num_keys: int, num_heads: int, head_dim: int) -> bool:
 
 def plan(keys, local_key, local_limit, page_size, num_keys):
     """A block's (token, page) pairs sorted by (page key, token): ``(pairs
-    [N], words [N + _WORD_PAD], seg_end [N], starts [2])``. A pair is ``key <<
+    [N], words [N + _WORD_PAD], item_end [N], starts [2])``. A pair is ``key <<
     _TOKEN_BITS | token``; its word holds the token and above `_SEEN_SHIFT`
     the slots of the page the token sees (its `local_limit` on its local page,
     else the whole page). A repeated pair (a key twice in a token's row adds
     nothing) and the words past the valid pairs name the padding token
-    (`num_tokens`). ``seg_end[i]`` is the end of pair ``i``'s key run; the
+    (`num_tokens`). ``item_end[i]`` is the end of an item starting at pair ``i``: of its key
+    run, at most `ITEM_TOKENS` on; the
     valid pairs ``starts[0] .. starts[1] - 1`` (the rest sort last)."""
     num_tokens, topk = keys.shape
     if num_tokens > 1 << _TOKEN_BITS or _bits(num_keys) + _TOKEN_BITS > 31:
@@ -127,18 +128,22 @@ def plan(keys, local_key, local_limit, page_size, num_keys):
     words = token | (seen << _SEEN_SHIFT)
     words = jnp.pad(words, (0, _WORD_PAD), constant_values=num_tokens)
     run = pairs >> _TOKEN_BITS
-    idx = jnp.arange(n, dtype=jnp.int32)
-    last = run != jnp.roll(run, -1).at[n - 1].set(-1)
-    seg_end = jax.lax.cummin(jnp.where(last, idx + 1, n), reverse=True)
+    # A min over the next ITEM_TOKENS - 1 pairs' keys (XLA's reverse cummin
+    # over the whole block, then capped, took ~3x the time: kernel bench).
+    padded = jnp.pad(run, (0, ITEM_TOKENS), constant_values=-1)
+    length = jnp.full((n,), ITEM_TOKENS, jnp.int32)
+    for k in range(ITEM_TOKENS - 1, 0, -1):
+        length = jnp.where(padded[k : k + n] != run, k, length)
+    item_end = jnp.arange(n, dtype=jnp.int32) + length
     count = jnp.sum(valid.astype(jnp.int32))
-    return pairs, words, seg_end, jnp.stack([jnp.int32(0), count]).astype(jnp.int32)
+    return pairs, words, item_end, jnp.stack([jnp.int32(0), count]).astype(jnp.int32)
 
 
 def _kernel(
     block_ref,  # [1] the call's block of tokens
     pairs_ref,  # [N] the block's sorted pairs (`plan`)
     words_ref,  # [N + _WORD_PAD]
-    seg_end_ref,  # [N]
+    item_end_ref,  # [N]
     starts_ref,  # [2]
     page_table_ref,  # page key -> physical page
     q_hbm_ref,  # [T, H, D] token-major, scaled
@@ -175,8 +180,7 @@ def _kernel(
     def advance(o):
         """The first pair of the item after the one at pair `o` (past the
         block's pairs: `ITEM_TOKENS` on, so in-flight copies stay distinct)."""
-        nxt = jnp.minimum(o + ITEM_TOKENS, at_pair(seg_end_ref, o))
-        return jnp.where(o < end, nxt, o + ITEM_TOKENS)
+        return jnp.where(o < end, at_pair(item_end_ref, o), o + ITEM_TOKENS)
 
     def copies(slot, o):
         key = (at_pair(pairs_ref, o) >> _TOKEN_BITS) & key_mask
