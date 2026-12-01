@@ -58,3 +58,13 @@ def test_dspark_is_registered() -> None:
     assert entry.load_model_cls() is MiniMaxM3DSparkForCausalLM
     # The draft's MXFP8 linears resolve to the TPU MiniMax config.
     assert get_quantization_config("tpu-mxfp8") is MiniMaxM3QuantConfig
+
+
+def test_experimental_flags_enter_the_compile_cache_key(monkeypatch) -> None:
+    from vllm_torchtpu.models.minimax_m3.experimental import compile_key
+
+    monkeypatch.delenv("TPU_MINIMAX_M3_SP_MODE", raising=False)
+    off = compile_key.env_factors()
+    monkeypatch.setenv("TPU_MINIMAX_M3_SP_MODE", "full")
+    assert compile_key.env_factors() != off
+    assert all(name not in off for name in compile_key.IGNORED)
