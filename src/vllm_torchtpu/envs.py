@@ -215,6 +215,7 @@ if TYPE_CHECKING:
     VLLM_TPU_SEGMENT_TOKENIZE_CACHE_TOKENS: int = 33554432
     VLLM_TPU_SEGMENT_TOKENIZE_VERIFY: bool = False
     VLLM_TPU_ENVS_FREEZE: bool = False
+    VLLM_TPU_GIL_SWITCH_INTERVAL_US: int = 0
 
 
 def env_with_choices(
@@ -1365,6 +1366,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # as a module attribute, so later reads skip the lazy parse
     # (freeze_reads). Default off.
     "VLLM_TPU_ENVS_FREEZE": env_bool("VLLM_TPU_ENVS_FREEZE"),
+    # sys.setswitchinterval in every vLLM process, in microseconds (0: keep
+    # Python's 5000). A shorter interval lets a thread waiting for the GIL
+    # (the step thread behind a host-side helper) take it sooner.
+    "VLLM_TPU_GIL_SWITCH_INTERVAL_US": env_nonnegative_int(
+        "VLLM_TPU_GIL_SWITCH_INTERVAL_US", 0
+    ),
 }
 
 
