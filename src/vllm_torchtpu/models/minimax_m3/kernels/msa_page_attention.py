@@ -368,6 +368,46 @@ def _kernel(
         out_copy(c).wait()
 
 
+# Tokens per grid step of `_token_major_queries`.
+_QUERY_BLOCK_TOKENS = 256
+
+
+def _token_major_queries(qs, scale: float, interpret) -> jax.Array:
+    """Head-major query arrays ``[Hg, T, D]`` (heads in order) -> the kernel's
+    token-major ``[T, H, D]`` queries times `scale` (in f32, then bf16): each
+    head's rows a strided store of f32 rows. As XLA ops, the transpose of a
+    head-major query pair is a relayout copy of each half and a fusion (c48
+    twin: ~17 us per 2,048 tokens)."""
+    num_tokens, head_dim = qs[0].shape[1:]
+    heads = [x.shape[0] for x in qs]
+    num_heads = sum(heads)
+    block = min(num_tokens, _QUERY_BLOCK_TOKENS)
+
+    def kernel(*refs):
+        o_ref, rows_ref = refs[len(qs)], refs[len(qs) + 1]
+        h = 0
+        for x_ref in refs[: len(qs)]:
+            for g in range(x_ref.shape[0]):
+                y = x_ref[g].astype(jnp.float32) * scale
+                rows_ref[pl.ds(h, block, stride=num_heads), :] = y
+                h += 1
+        o_ref[...] = rows_ref[...].reshape(o_ref.shape).astype(o_ref.dtype)
+
+    return pl.pallas_call(
+        kernel,
+        grid=(pl.cdiv(num_tokens, block),),
+        in_specs=[
+            pl.BlockSpec((g, block, head_dim), lambda i: (0, i, 0)) for g in heads
+        ],
+        out_specs=pl.BlockSpec((block, num_heads, head_dim), lambda i: (i, 0, 0)),
+        out_shape=jax.ShapeDtypeStruct((num_tokens, num_heads, head_dim), jnp.bfloat16),
+        scratch_shapes=[pltpu.VMEM((block * num_heads, head_dim), jnp.float32)],
+        compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
+        interpret=interpret,
+        name="minimax_m3_msa_page_attention_queries",
+    )(*qs)
+
+
 def block_tokens(num_tokens: int) -> int:
     """Tokens per grid step: equal blocks of at most `BLOCK_TOKENS`, whole
     multiples of 8 (``T * H`` whole 128-row blocks)."""
@@ -397,9 +437,12 @@ def msa_page_attention_lse(
     page keys (-1: none), a token's keys a set -> ``(out [H, T, D], lse [H,
     T] f32)``. A token with no page gets a zero output and ``lse = -inf``."""
     msa_attention.check_cache(kv_cache, scale_cache)
+    q_scale = sm_scale * _LOG2_E
     if q_head_major:
         qs = q if isinstance(q, tuple) else (q,)
-        q = jnp.concatenate(qs, axis=0).transpose(1, 0, 2)  # [T, H, D]
+        q = _token_major_queries(qs, q_scale, interpret)
+    else:
+        q = (q.astype(jnp.float32) * q_scale).astype(jnp.bfloat16)
     num_tokens, num_heads, head_dim = q.shape
     num_keys = page_table.shape[0]
     if not fits(num_tokens, num_keys, num_heads, head_dim):
@@ -407,7 +450,6 @@ def msa_page_attention_lse(
     bt = block_tokens(num_tokens)
     num_blocks = -(-num_tokens // bt)
     pad = num_blocks * bt - num_tokens
-    q = (q.astype(jnp.float32) * (sm_scale * _LOG2_E)).astype(jnp.bfloat16)
     if pad:
         q = jnp.pad(q, ((0, pad), (0, 0), (0, 0)))
     keys = jnp.pad(keys, ((0, pad), (0, 0)), constant_values=-1)
