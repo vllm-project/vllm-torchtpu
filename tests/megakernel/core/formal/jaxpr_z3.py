@@ -361,6 +361,15 @@ def eval_jaxpr_z3(
             ]
         elif prim == "abs":
             outs = [_elemwise_unary(invals[0], lambda x: z3.If(x >= 0, x, -x))]
+        elif prim == "sign":
+
+            def _z3_sign(x: z3.ExprRef) -> z3.ExprRef:
+                one = z3.IntVal(1) if z3.is_int(x) else z3.RealVal(1)
+                neg_one = z3.IntVal(-1) if z3.is_int(x) else z3.RealVal(-1)
+                zero = z3.IntVal(0) if z3.is_int(x) else z3.RealVal(0)
+                return z3.If(x > 0, one, z3.If(x < 0, neg_one, zero))
+
+            outs = [_elemwise_unary(invals[0], _z3_sign)]
         elif prim == "eq":
             outs = [
                 _elemwise_binary(invals[0], invals[1], lambda x, y: x == y, np.bool_)
