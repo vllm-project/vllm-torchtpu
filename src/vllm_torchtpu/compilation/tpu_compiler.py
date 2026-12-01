@@ -196,6 +196,10 @@ _TPU_COMPILE_ENV_IGNORED = {
     "TPU_RAIDEN_STAGE3_REGISTRATION_WAIT_S",
     "TPU_RAIDEN_STAGE3_STATUS_PROBE_S",
     "TPU_RAIDEN_TEST_REGISTRATION_DELAY_S",
+    # Run:AI streamer host buffer cap; changes CPU streaming buffers during
+    # weight load. Any downstream shift in post-load HBM fragmentation and
+    # KV block count is already hashed through cache_config.num_gpu_blocks below.
+    "RUNAI_STREAMER_MEMORY_LIMIT",
     # Pipeline chunk sizing: scheduling and the extra token buckets, which
     # are keyed by shape inside the same cache.
     "TPU_PP_LONE_PROMPT_CHUNKS",
