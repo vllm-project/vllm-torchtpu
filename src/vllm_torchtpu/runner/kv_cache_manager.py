@@ -1530,18 +1530,31 @@ class KVCacheManager:
                 ssm_dtype = getattr(
                     self.runner.cache_config, "mamba_ssm_cache_dtype", "auto"
                 )
-                if num_spec == 3 and ssm_dtype != "bfloat16":
+                pp_size = getattr(
+                    self.runner.parallel_config, "pipeline_parallel_size", 1
+                )
+                if num_spec == 3 and ssm_dtype != "bfloat16" and pp_size == 1:
                     self.runner.mamba_slot_replay_meta = torch.zeros(
                         kv_cache_config.num_blocks, dtype=torch.int32
                     ).to(self.runner.device)
+                    logger.info_once(
+                        "TPU_GDN_SPEC_DEFERRED_REPLAY=%s enabled at init "
+                        "(num_blocks=%d, num_spec=%d, ssm_dtype=%s, pp=%d).",
+                        envs.TPU_GDN_SPEC_DEFERRED_REPLAY,
+                        kv_cache_config.num_blocks,
+                        num_spec,
+                        ssm_dtype,
+                        pp_size,
+                    )
                 else:
                     logger.info_once(
                         "TPU_GDN_SPEC_DEFERRED_REPLAY=%s disabled at init "
-                        "(requires num_speculative_tokens=3 and fp32 SSM; "
-                        "got num_spec=%d, mamba_ssm_cache_dtype=%s).",
+                        "(requires num_speculative_tokens=3, fp32 SSM, and pp=1; "
+                        "got num_spec=%d, mamba_ssm_cache_dtype=%s, pp=%d).",
                         envs.TPU_GDN_SPEC_DEFERRED_REPLAY,
                         num_spec,
                         ssm_dtype,
+                        pp_size,
                     )
 
         if not self.runner.enforce_eager:

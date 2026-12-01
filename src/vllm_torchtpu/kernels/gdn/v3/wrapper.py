@@ -1306,6 +1306,17 @@ def fused_conv1d_gdn(
     if use_deferred_replay:
         from vllm_torchtpu.kernels.gdn.v3 import spec_deferred_replay
 
+        logger.info_once(
+            "TPU_GDN_SPEC_DEFERRED_REPLAY=%s active in fused_conv1d_gdn "
+            "(K=%d, batch=%d, qkv_cols=%d, num_seqs=%d, is_shared=%s).",
+            deferred_mode,
+            num_spec_tokens,
+            qkv.shape[0],
+            qkv.shape[1],
+            seq_lens.shape[0],
+            is_shared,
+        )
+
         assert replay_meta is not None and must_materialize is not None
 
         def _run_deferred_batched(st_in, q_, b_, a_):
