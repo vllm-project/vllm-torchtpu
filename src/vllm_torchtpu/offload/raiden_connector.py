@@ -271,7 +271,7 @@ class WriteBackPolicy:
     the holder's other chunks. A whole-request flush writes the request's
     entire chain, mostly still resident in HBM, and pushes useful chains out
     of the host LRU; per-chunk stores keep the host close to a victim cache
-    of HBM. Pair with ``TPU_RAIDEN_LRU_REFRESH=1`` (refresh a resident key
+    of HBM. Pair with ``lru_refresh: 1`` (refresh a resident key
     when it is offered again, not every chain on request finish).
     """
 
@@ -356,6 +356,8 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
     _staged: StagedTransferScheduler | None = None
     _write_back: WriteBackPolicy | None = None
     _host_store: HostStoreTuning = HostStoreTuning()
+    # `HostStoreTuning.lru_refresh` == 2: refresh a finished request's chain.
+    _lru_refresh_on_finish = False
     _block_pool = None
     # late_store only: blocks the pool hands out between two connector metas.
     _fresh_block_ids: set[int] | None = None
@@ -383,6 +385,15 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         self._fence_pending: dict[int, _ParkedStore] = {}
         self._write_back = WriteBackPolicy.from_extra_config(spec.extra_config or {})
         self._host_store = HostStoreTuning.from_extra_config(spec.extra_config or {})
+        self._lru_refresh_on_finish = self._host_store.lru_refresh >= 2
+        if self._host_store.lru_refresh:
+            logger.info(
+                "TPURaidenOffloadingConnector: lru_refresh=%d (refresh resident "
+                "keys on store: %s, on request finish: %s)",
+                self._host_store.lru_refresh,
+                self._host_store.lru_refresh >= 1,
+                self._lru_refresh_on_finish,
+            )
         # Write-back state: finished requests whose chunks are not stored yet
         # (their finish is deferred), the blocks each one would store, and
         # each such block's owners (shared prefix blocks have several).
@@ -896,6 +907,24 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             finished_load_jobs=finished_loads,
             failed_load_req_ids=failed_load_req_ids,
         )
+
+    def request_finished(self, request: Request, *args, **kwargs):
+        if self._lru_refresh_on_finish:
+            self._refresh_chain(request.request_id)
+        return super().request_finished(request, *args, **kwargs)
+
+    def _refresh_chain(self, req_id: str) -> None:
+        """Refresh the request's host-resident leading chain, head last
+        (`RaidenOffloadingManager.refresh_resident`), eagle groups skipped."""
+        req_status = self._req_status.get(req_id)
+        if req_status is None:
+            return
+        for group_config, group_state in zip(
+            self.config.kv_group_configs, req_status.group_states
+        ):
+            if group_config.is_eagle_group or not group_state.offload_keys:
+                continue
+            self._raiden_manager.refresh_resident(group_state.offload_keys)
 
     def update_state_after_alloc(
         self, request: Request, blocks: KVCacheBlocks, num_external_tokens: int
