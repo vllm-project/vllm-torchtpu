@@ -266,6 +266,33 @@ def test_reset_prefix_cache_clears_index():
     assert all(len(c) == 0 for c in router.rank_caches)
 
 
+def test_pause_resume_and_sleep():
+    client = _make_fake_client(dp_size=2, block_size=16)
+    prefix = list(range(64))
+    client.get_core_engine_for_request(_make_request("r1", prefix))
+    router: CacheAwareDPRouter = client.__dict__[_ROUTER_ATTR]
+    assert len(router.rank_caches[0]) == 4
+    assert router.pending_prefill_tokens[0] == 64
+
+    # keep + clear_cache=False preserves both prefix index and pending prefills.
+    if hasattr(client, "pause_generation_async"):
+        asyncio.run(client.pause_generation_async(mode="keep", clear_cache=False))
+        assert len(router.rank_caches[0]) == 4
+        assert router.pending_prefill_tokens[0] == 64
+
+        # abort + clear_cache=True clears both.
+        asyncio.run(client.pause_generation_async(mode="abort", clear_cache=True))
+        assert all(len(c) == 0 for c in router.rank_caches)
+        assert router.pending_prefill_tokens == [0, 0]
+
+    # sleep_async also clears prefix index and aborted pending prefills.
+    client.get_core_engine_for_request(_make_request("r2", prefix))
+    assert len(router.rank_caches[0]) > 0 or len(router.rank_caches[1]) > 0
+    asyncio.run(client.sleep_async(level=1, mode="abort"))
+    assert all(len(c) == 0 for c in router.rank_caches)
+    assert router.pending_prefill_tokens == [0, 0]
+
+
 def test_cache_salt_and_lora_isolation():
     hash_fn = get_hash_fn_by_name("sha256")
     tokens = list(range(64))

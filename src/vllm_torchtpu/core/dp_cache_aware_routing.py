@@ -178,8 +178,11 @@ class CacheAwareDPRouter:
         for cache in self.rank_caches:
             cache.clear()
         if reset_running_requests:
-            self._pending_reqs.clear()
-            self.pending_prefill_tokens[:] = [0] * len(self.pending_prefill_tokens)
+            self.clear_pending_prefills()
+
+    def clear_pending_prefills(self) -> None:
+        self._pending_reqs.clear()
+        self.pending_prefill_tokens[:] = [0] * len(self.pending_prefill_tokens)
 
 
 def _get_router(client: "DPLBAsyncMPClient") -> CacheAwareDPRouter | None:
@@ -213,6 +216,8 @@ def patch_dplb_cache_aware_routing() -> None:
     orig_process_outputs = cls.process_engine_outputs
     orig_abort = cls.abort_requests_async
     orig_reset = cls.reset_prefix_cache_async
+    orig_pause = getattr(cls, "pause_generation_async", None)
+    orig_sleep = getattr(cls, "sleep_async", None)
     get_late = getattr(core_client, "get_late_interaction_engine_index", None)
 
     @wraps(orig_get_engine)
@@ -296,5 +301,43 @@ def patch_dplb_cache_aware_routing() -> None:
     cls.process_engine_outputs = process_engine_outputs
     cls.abort_requests_async = abort_requests_async
     cls.reset_prefix_cache_async = reset_prefix_cache_async
+
+    if orig_pause is not None:
+
+        @wraps(orig_pause)
+        async def pause_generation_async(
+            self: "DPLBAsyncMPClient",
+            mode: Any = "abort",
+            clear_cache: bool = True,
+        ) -> None:
+            await orig_pause(self, mode=mode, clear_cache=clear_cache)
+            router: CacheAwareDPRouter | None = self.__dict__.get(_ROUTER_ATTR)
+            if router is None:
+                return
+            if clear_cache:
+                router.reset_prefix_cache(reset_running_requests=(mode == "abort"))
+            elif mode == "abort":
+                router.clear_pending_prefills()
+
+        cls.pause_generation_async = pause_generation_async
+
+    if orig_sleep is not None:
+
+        @wraps(orig_sleep)
+        async def sleep_async(
+            self: "DPLBAsyncMPClient",
+            level: int = 1,
+            mode: Any = "abort",
+            reset_connector: bool = True,
+        ) -> None:
+            await orig_sleep(
+                self, level=level, mode=mode, reset_connector=reset_connector
+            )
+            router: CacheAwareDPRouter | None = self.__dict__.get(_ROUTER_ATTR)
+            if router is not None:
+                router.reset_prefix_cache(reset_running_requests=(mode == "abort"))
+
+        cls.sleep_async = sleep_async
+
     setattr(cls, _PATCH_MARKER, True)
     logger.info("Applied TPU patch: cache-aware DP routing on DPLBAsyncMPClient.")
