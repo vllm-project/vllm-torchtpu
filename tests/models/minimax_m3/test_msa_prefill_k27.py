@@ -60,8 +60,10 @@ def test_levers_parse(monkeypatch):
     monkeypatch.delenv(k27.ENV, raising=False)
     assert k27.levers() is None
     assert k27.levers("0") is None
-    assert k27.levers("1") == {"w": 128, "i": 4, "u": 4, "b": 2, "n": 1, "z": 0}
-    assert k27.levers("w64+u2") == {"w": 64, "i": 4, "u": 2, "b": 2, "n": 1, "z": 0}
+    lv = k27.levers("1")
+    assert (lv["w"], lv["i"], lv["u"], lv["b"]) == (128, 4, 4, 2)
+    lv = k27.levers("w64+u2+n2+p1")
+    assert (lv["w"], lv["u"], lv["n"], lv["p"]) == (64, 2, 2, 1)
     for bad in ("w60", "x3", "w1024"):
         with pytest.raises(ValueError):
             k27.levers(bad)
@@ -115,7 +117,7 @@ def run(args, sc, slots=128):
     return np.asarray(o.astype(jnp.float32)), np.asarray(l)
 
 
-@pytest.mark.parametrize("spec", ["w64+i4+u4+b2+n2", "w32+i2+u3+b1+n1"])
+@pytest.mark.parametrize("spec", ["w64+i4+u4+b2+n2", "w32+i2+u3+b1+n1", "w64+i4+u2+b2+p1"])
 def test_k27_close(served, spec):
     args, sc = make(128, 7)
     served(None)
