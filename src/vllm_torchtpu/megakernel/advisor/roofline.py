@@ -2162,6 +2162,7 @@ def _build_scope_estimate(
         host_head_us=round(head_us, 2),
         ranking_metric="step_bound_us",
         binding_unit=params.binding_unit,
+        vmem_min_static_mib=round(vmem_budget.min_static_vmem_bytes / (1 << 20), 3),
     )
 
 
@@ -2254,6 +2255,7 @@ def _evaluate_whole_step_microbatched(
     calls = [full_est] * full_calls + ([rest_est] if rest_est is not None else [])
     combined_budget = _ScopeVmemBudget(
         static_vmem_bytes=0,
+        min_static_vmem_bytes=0,
         act_bytes=summed_raw.act_bytes,
         ops_per_step=sum(call.ops_per_step for call in calls),
         max_vmem_tokens=full_est.max_vmem_tokens,
@@ -2289,7 +2291,11 @@ def _evaluate_whole_step_microbatched(
         ),
     )
     return (
-        replace(combined, vmem_static_mib=full_est.vmem_static_mib),
+        replace(
+            combined,
+            vmem_static_mib=full_est.vmem_static_mib,
+            vmem_min_static_mib=full_est.vmem_min_static_mib,
+        ),
         full_calls * full_step_us + rest_step_us + step_head_us,
         sub_pure_us,
     )

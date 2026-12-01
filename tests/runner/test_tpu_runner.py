@@ -1503,6 +1503,14 @@ class TestTPURunner:
         self.runner.vllm_config.compilation_config.compile_sizes = [16, 2048]
         self.runner._make_buffer = GPUModelRunner._make_buffer.__get__(self.runner)
         self.runner.input_batch = SimpleNamespace()
+        # The spec'd mock stubs methods; run the real buffer allocation.
+        for name in (
+            "_init_token_buckets_and_host_buffers",
+            "_backbone_token_paddings",
+        ):
+            setattr(
+                self.runner, name, getattr(TPUModelRunner, name).__get__(self.runner)
+            )
 
         with (
             patch.object(GPUModelRunner, "__init__", return_value=None),
@@ -4632,3 +4640,27 @@ class TestLogitsAtDpVocabRows:
             TPUModelRunner._logits_at_dp_vocab_rows(
                 runner, torch.zeros(9, 2), torch.arange(9)
             )
+
+
+def test_model_inputs_keep_the_host_multimodal_mask_alive_until_the_fence():
+    """Models may upload `is_multimodal` with `non_blocking=True`, and TorchTPU
+    does not hold the host source of an async copy, so the padded host mask
+    stays registered until the next input-staging fence."""
+    runner = object.__new__(TPUModelRunner)
+    runner.supports_mm_inputs = True
+    runner._unfenced_h2d_sources = []
+    seen = {}
+
+    def embed_input_ids(input_ids, multimodal_embeddings=None, *, is_multimodal=None):
+        seen["mask"] = is_multimodal
+        return torch.zeros(input_ids.shape[0], 4)
+
+    runner.model = SimpleNamespace(embed_input_ids=embed_input_ids)
+    mask = torch.tensor([False, True, True, False, False])
+    input_ids = torch.zeros(8, dtype=torch.int32)
+    runner._get_model_inputs(input_ids, ([torch.ones(2, 4)], mask))
+
+    assert seen["mask"].device.type == "cpu"
+    assert seen["mask"].tolist() == [False, True, True] + [False] * 5
+    [(source, _)] = runner._unfenced_h2d_sources
+    assert source is seen["mask"]

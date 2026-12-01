@@ -236,7 +236,7 @@ def _assert_boundary_sync_sensitivity_matches_fd(
             and est.step_achievable_us <= per_op_est.step_achievable_us
         )
     ]
-    fastest = next(est for est in candidates if est.scope == report.fastest_scope)
+    fastest = next(est for est in candidates if est.scope == report.recommended_scope)
     upper_winner = min(
         candidates,
         key=lambda est: (est.step_upper_us, est.step_bound_us, est.ops_per_step),
@@ -767,7 +767,6 @@ def _check_qwen_core_and_dense_scopes(
     r_fp32 = advisor.advise(
         qwen_fp32, advisor.WorkloadSpec(phase="decode", batch=16, tp=8, ep=8), "tpu7x"
     )
-    assert r_fp32.fastest_scope == "whole_step"
     assert r_fp32.recommended_scope == "whole_step"
     assert r_fp32.core_support == "outside_core_limits"
     assert r_fp32.core_ready is False
@@ -802,7 +801,6 @@ def _check_qwen_core_and_dense_scopes(
         advisor.WorkloadSpec(phase="prefill", batch=1, isl=2048, tp=8),
         "tpu7x",
     )
-    assert r_08_pre.fastest_scope == "whole_step"
     assert r_08_pre.recommended_scope == "whole_step"
     assert r_08_pre.core_support == "outside_core_limits"
     assert r_08_pre.core_ready_scope == "per_op"
@@ -828,7 +826,6 @@ def _check_cliff_single_and_group_scopes(
     r_cliff_7x = advisor.advise(
         qwen_bf16, dataclasses.replace(cliff_base, batch=cliff_max_tok + 1), "tpu7x"
     )
-    assert r_cliff_7x.fastest_scope == "per_op"
     assert r_cliff_7x.recommended_scope == "per_op"
     assert _scope_by_name(r_cliff_7x, "whole_step").num_vmem_splits > 1
 
@@ -843,7 +840,6 @@ def _check_cliff_single_and_group_scopes(
         dataclasses.replace(sat_base, batch=(sat_max_tok + 1) * sat_base.dp),
         "tpu7x",
     )
-    assert r_ep8_sat.fastest_scope == "single_layer"
     assert r_ep8_sat.recommended_scope == "single_layer"
     assert r_ep8_sat.core_support == "outside_core_limits"
     assert r_ep8_sat.core_ready is False
@@ -868,7 +864,6 @@ def _check_cliff_single_and_group_scopes(
         ),
         "tpu7x",
     )
-    assert r_stg.fastest_scope == "layer_group"
     assert r_stg.recommended_scope == "layer_group"
     assert r_stg.core_support == "outside_core_limits"
     r_seg = advisor.advise(
@@ -876,7 +871,6 @@ def _check_cliff_single_and_group_scopes(
         advisor.WorkloadSpec(phase="decode", batch=16, tp=8, segment_layers=10),
         "tpu7x",
     )
-    assert r_seg.fastest_scope == "layer_group"
     assert r_seg.recommended_scope == "layer_group"
     expected_ops_per_step = (qwen_bf16.num_layers // 10) * 3
     assert _scope_by_name(r_seg, "layer_group").ops_per_step == expected_ops_per_step
@@ -967,7 +961,6 @@ def test_gain_split_sums_to_total_and_fact_part_ignores_priors() -> None:
         advisor.WorkloadSpec(phase="prefill", batch=1, isl=4096, tp=8),
         "tpu7x",
     )
-    assert per_op_win.fastest_scope == "per_op"
     assert per_op_win.recommended_scope == "per_op"
     for metric_key in (
         "boundary_cost_us",
@@ -992,7 +985,7 @@ def test_gain_split_sums_to_total_and_fact_part_ignores_priors() -> None:
     )
     signed_report = advisor.advise(model_profile, signed_wl, "tpu7x")
     per_op_est = _scope_by_name(signed_report, "per_op")
-    fastest_est = _scope_by_name(signed_report, signed_report.fastest_scope)
+    fastest_est = _scope_by_name(signed_report, signed_report.recommended_scope)
     assert fastest_est.roof_floor_us > per_op_est.roof_floor_us
     assert fastest_est.step_bound_us < per_op_est.step_bound_us
     assert float(signed_report.metrics["boundary_cost_us"]["value"]) == pytest.approx(
@@ -1007,7 +1000,7 @@ def test_gain_split_sums_to_total_and_fact_part_ignores_priors() -> None:
 def test_invalid_sharding_returns_invalid_config(
     bad_layout: advisor.ParallelLayout,
 ) -> None:
-    """Verify HBM-fitting invalid meshes pin fastest_scope and search to per_op/None."""
+    """Verify HBM-fitting invalid meshes pin recommended_scope and search."""
     model_profile = advisor.resolve_model_profile("qwen3.5-397b")
     workload = advisor.WorkloadSpec(
         phase="decode",
@@ -1021,8 +1014,6 @@ def test_invalid_sharding_returns_invalid_config(
     report = advisor.advise(model_profile, workload, "tpu7x")
     assert report.hbm_fits is True
     assert report.verdict.startswith("invalid_config(")
-    assert report.fastest_verdict == report.verdict
-    assert report.fastest_scope == "per_op"
     assert report.recommended_scope == "per_op"
     assert report.build_megakernel is False
 
@@ -1045,7 +1036,6 @@ def test_recommended_scope_metrics_and_hbm_oom_zero_tps() -> None:
         qwen_profile, advisor.WorkloadSpec(phase="decode", batch=16, tp=2), "tpu7x"
     )
     assert invalid_report.verdict == "invalid_config(slice_topology_unsupported)"
-    assert invalid_report.fastest_scope == "per_op"
     assert invalid_report.recommended_scope == "per_op"
     assert invalid_report.core_support == "baseline"
     assert invalid_report.core_ready is False
@@ -1071,7 +1061,6 @@ def test_recommended_scope_metrics_and_hbm_oom_zero_tps() -> None:
         advisor.WorkloadSpec(phase="decode", batch=4, tp=32, ep=32),
         "tpu7x",
     )
-    assert rep_k3.fastest_scope == "whole_step"
     assert rep_k3.recommended_scope == "whole_step"
     assert rep_k3.core_support == "outside_core_limits"
     assert rep_k3.core_ready is False
@@ -1268,8 +1257,8 @@ def test_fastest_tiled_scope_arithmetic_intensity_streams_weights_once() -> None
     )
     chip_tpu7x = advisor.resolve_chip_spec("tpu7x")
     report = advisor.advise(model_profile, workload, chip_tpu7x)
-    assert report.fastest_scope == "whole_step"
-    best = _scope_by_name(report, report.fastest_scope)
+    assert report.recommended_scope == "whole_step"
+    best = _scope_by_name(report, report.recommended_scope)
     assert best.num_vmem_splits > 1
     oracle = _qwen35_oracle_bytes_and_flops(
         model_profile, workload, chip_tpu7x, num_vmem_splits=best.num_vmem_splits
@@ -1856,10 +1845,8 @@ def _collect_invalid_config_issues(
     )
     disallowed_tags = ("whole_step (", "layer_group (", "single_layer (")
     issues: list[str] = []
-    if rep.recommended_scope != "per_op" or rep.fastest_scope != "per_op":
-        issues.append(
-            f"{case_label}: scopes=({rep.recommended_scope}, {rep.fastest_scope})"
-        )
+    if rep.recommended_scope != "per_op":
+        issues.append(f"{case_label}: scope={rep.recommended_scope}")
     if rep.build_megakernel is not False:
         issues.append(f"{case_label}: build={rep.build_megakernel}")
     if "hypothetical_best" in rep.to_dict():
@@ -2003,7 +1990,6 @@ def test_compare_parallelism_matches_advise(
         f"{label} throughput: {cmp_tput} vs {dir_tput}"
     )
     assert row["recommended_scope"] == direct.recommended_scope, label
-    assert row["fastest_scope"] == direct.fastest_scope, label
 
 
 @pytest.mark.parametrize("model_slug", sorted(advisor.MODEL_PRESETS))
@@ -2063,7 +2049,6 @@ def test_unused_axis_keeps_throughput_per_chip(
         f"{label}: pcp=2 verdict={rep_pcp2.verdict}"
     )
     assert rep_pcp1.recommended_scope == rep_pcp2.recommended_scope, label
-    assert rep_pcp1.fastest_scope == rep_pcp2.fastest_scope, label
     tput1 = float(rep_pcp1.metrics["throughput_tok_s_per_chip"]["value"])
     tput2 = float(rep_pcp2.metrics["throughput_tok_s_per_chip"]["value"])
     assert abs(tput1 - tput2) <= TWO_FIELD_ROUND_TOL_US, label
@@ -2299,7 +2284,7 @@ def test_microbatch_unequal_splits_boundary_sync_matches_roofline_fd() -> None:
 
     fused_workload = dataclasses.replace(default_workload, op_overhead_us=150.0)
     fused_report = advisor.advise(profile, fused_workload, chip)
-    assert fused_report.fastest_scope == "whole_step"
+    assert fused_report.recommended_scope == "whole_step"
     _assert_boundary_sync_sensitivity_matches_fd(
         "qwen3.5-397b/microbatch_unequal_splits",
         profile,

@@ -16,7 +16,7 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from math import ceil, gcd, log2
 from typing import TYPE_CHECKING
 
@@ -51,6 +51,7 @@ from .specs import (
     SupportStatus,
     WorkloadSpec,
     default_double_buffer_ring_plan,
+    format_parallel_layout_label,
 )
 
 if TYPE_CHECKING:
@@ -85,6 +86,7 @@ class _ScopeVmemBudget:
     """Per-scope static VMEM bytes, activation traffic, op count, and row tiling."""
 
     static_vmem_bytes: int
+    min_static_vmem_bytes: int
     act_bytes: float
     ops_per_step: int
     max_vmem_tokens: int
@@ -115,6 +117,13 @@ def effective_tp(workload: WorkloadSpec) -> int:
 def effective_pcp(workload: WorkloadSpec) -> int:
     """Return active PCP ranks (`workload.pcp` in prefill/mixed, else 1)."""
     return max(1, workload.pcp) if workload.phase in ("prefill", "mixed") else 1
+
+
+def format_effective_layout_label(workload: WorkloadSpec) -> str:
+    """Format the active priced mesh using `effective_tp` and `effective_pcp`."""
+    return format_parallel_layout_label(
+        replace(workload, tp=effective_tp(workload), pcp=effective_pcp(workload))
+    )
 
 
 def fit_vmem_budget_bytes(
@@ -821,6 +830,7 @@ def _scope_vmem_and_ops(
         per_op_ok = static_vmem_bytes + alpha <= scope_context.vmem_budget
         return _ScopeVmemBudget(
             static_vmem_bytes=static_vmem_bytes,
+            min_static_vmem_bytes=static_vmem_bytes,
             act_bytes=(
                 4.0
                 * max(1, profile.residual_streams)
@@ -930,6 +940,7 @@ def _scope_vmem_and_ops(
     )
     return _ScopeVmemBudget(
         static_vmem_bytes=static_vmem_bytes,
+        min_static_vmem_bytes=min_static_bytes,
         act_bytes=act_bytes,
         ops_per_step=ops_per_step,
         max_vmem_tokens=max_vmem_tokens,
