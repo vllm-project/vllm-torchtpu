@@ -261,6 +261,7 @@ def admitted(req_ids):
             block_ids=(),
             num_computed_tokens=0,
             lora_request=None,
+            prefill_token_ids=[],
         )
         for req_id in req_ids
     ]
