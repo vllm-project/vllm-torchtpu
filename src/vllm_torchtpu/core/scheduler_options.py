@@ -50,6 +50,22 @@ class SchedulerOptions:
     async-load reservation, 128 blocks and 8 blocks x (running + in flight).
     The validation entries' DCP 4 decode legs set it."""
 
+    prefix_aware_levers: bool = False
+    """Run ``PrefixAwareScheduler``'s decode-leg levers on an engine that is
+    not a KV consumer (no KV transfer, a KV producer, or ``kv_both``):
+    decoding requests ahead of partial prefills, warmest-first promotion of
+    both waiting queues (once per step), the cross-step prefix-hit memo,
+    packed prompt ids, the trimmed token-id resend and the per-minute
+    admission telemetry. A KV consumer runs the levers anyway, so there it
+    adds nothing. The cost is host-side: the memo's prefix-cache change log,
+    at most 65536 entries. Only ``PrefixAwareScheduler`` (``--scheduler-cls``)
+    reads it; another scheduler class, the pipeline chunk scheduler (PP > 1)
+    included, ignores it, as it ignores ``kv_prefetch`` and
+    ``decode_inflight_throttle``. A
+    permanent opt-in, off by default: measured on an aggregated
+    Qwen3.5-397B-A17B engine only; an aggregated engine's serving config
+    turns it on."""
+
 
 def parse(raw: Any) -> SchedulerOptions:
     """The ``tpu_scheduler`` section as options; None gives the defaults.
