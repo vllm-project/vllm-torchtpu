@@ -1836,3 +1836,53 @@ def block_scores(
         return with_large()[:, None, :]
     # Decode steps have no large request: skip its kernel call and gather.
     return jax.lax.cond(jnp.any(is_large), with_large, small_only)[:, None, :]
+
+
+def decode_score_tiles(
+    index_q: jax.Array,
+    index_cache: jax.Array,
+    seq_lens: jax.Array,
+    block_tables: jax.Array,
+    cu_q_lens: jax.Array,
+    num_seqs: jax.Array,
+    *,
+    block_q: int = DEFAULT_BLOCK_Q,
+    large_block_q: int = DEFAULT_LARGE_BLOCK_Q,
+    pages_per_step: int = DEFAULT_PAGES_PER_STEP,
+    small_pages_per_step: int = DEFAULT_SMALL_PAGES_PER_STEP,
+    kernel: str = DEFAULT_KERNEL,
+    large_kernel: str = DEFAULT_LARGE_KERNEL,
+    scale_cache: jax.Array | None = None,
+    scale_row: int | None = None,
+    transposed_tile_q: int = _SMALL_TILE_Q_TRANSPOSED,
+    interpret: bool = False,
+    fp8_q: bool | None = None,
+) -> tuple[jax.Array, jax.Array] | None:
+    """`block_scores` (same arguments) of a step with no large tiles, before
+    its row gather: the token-major tiles ``[R, P']`` and each token's row
+    ``[T]``, so that ``block_scores(...)[t, 0, :P'] == tiles[rows[t]]``;
+    `block_scores` may pad more columns, past every token's pages. None for
+    a step `block_scores` scores with large tiles or column-major ones."""
+    plan = class_plan(
+        index_q,
+        index_cache,
+        seq_lens,
+        block_tables,
+        cu_q_lens,
+        num_seqs,
+        block_q=block_q,
+        large_block_q=large_block_q,
+        pages_per_step=pages_per_step,
+        small_pages_per_step=small_pages_per_step,
+        kernel=kernel,
+        large_kernel=large_kernel,
+        scale_cache=scale_cache,
+        scale_row=scale_row,
+        transposed_tile_q=transposed_tile_q,
+        interpret=interpret,
+        fp8_q=fp8_queries_enabled() if fp8_q is None else fp8_q,
+    )
+    if plan.max_large or not plan.token_major:
+        return None
+    small, small_col, *_ = plan.small()
+    return small, small_col

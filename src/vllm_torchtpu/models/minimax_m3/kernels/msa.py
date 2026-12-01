@@ -378,6 +378,33 @@ def _block_scores(
     )
 
 
+def _decode_score_tiles(
+    index_q,
+    index_cache,
+    seq_lens,
+    block_tables,
+    cu_q_lens,
+    num_seqs,
+    interpret,
+    scale_cache=None,
+    scale_row=None,
+):
+    """`_block_scores` (one index head) of a decode step before its row
+    gather (`msa_indexer.decode_score_tiles`), or None."""
+    return msa_indexer.decode_score_tiles(
+        index_q,
+        index_cache,
+        seq_lens,
+        block_tables,
+        cu_q_lens,
+        num_seqs,
+        **block_score_options(),
+        scale_cache=scale_cache,
+        scale_row=scale_row,
+        interpret=interpret,
+    )
+
+
 def msa_forward(
     q: jax.Array,
     k: jax.Array,

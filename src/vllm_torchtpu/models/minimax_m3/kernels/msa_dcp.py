@@ -141,10 +141,57 @@ def _candidates_kernel(
     """`msa_select._kernel` over this rank's columns (column ``c`` is block
     ``c * dcp + rank``), also returning the picked scores. The rank is read
     from SMEM so that every rank runs the same program."""
-    rank = rank_ref[0]
-    rows, width = scores_ref.shape
-    num_visible = pos_ref[...] // block_size + 1
-    s = scores_ref[...]
+    score_out_ref[...], block_out_ref[...] = _local_topk(
+        scores_ref[...],
+        pos_ref[...],
+        rank_ref[0],
+        block_size=block_size,
+        topk=topk,
+        init_blocks=init_blocks,
+        local_blocks=local_blocks,
+        dcp=dcp,
+    )
+
+
+def _gathered_candidates_kernel(
+    rows_ref, rank_ref, tiles_ref, pos_ref, out_ref, *, block_size, topk, **kw
+):
+    """`_candidates_kernel` on rows `rows_ref` (``[1, T]``) of the token-major
+    score tiles, written as `pack_candidates`. Every operand is already in
+    VMEM: the row ids are read as a vector, so no copy precedes the loads.
+    One decode request's 8 rows are a tile-aligned run: one aligned load;
+    other groups of 8 load row by row."""
+    rows = rows_ref[...]
+    lane = jax.lax.broadcasted_iota(jnp.int32, rows.shape, 1)
+
+    def row(t):
+        return jnp.sum(jnp.where(lane == t, rows, 0))
+
+    def group(start):
+        first = row(start)
+        rest = (lane > start) & (lane < start + 8)
+        off_run = jnp.sum(jnp.where(rest & (rows != first + lane - start), 1, 0))
+        return jax.lax.cond(
+            (first % 8 == 0) & (off_run == 0),
+            lambda: tiles_ref[pl.ds(pl.multiple_of(first, 8), 8), :],
+            lambda: jnp.concatenate(
+                [tiles_ref[pl.ds(row(start + t), 1), :] for t in range(8)]
+            ),
+        )
+
+    s = jnp.concatenate([group(start) for start in range(0, rows.shape[1], 8)])
+    rank = jnp.sum(rank_ref[...])
+    picked, picked_blocks = _local_topk(
+        s, pos_ref[...], rank, block_size=block_size, topk=topk, **kw
+    )
+    out_ref[...] = jnp.concatenate([picked, picked_blocks.astype(jnp.float32)], axis=1)
+
+
+def _local_topk(s, pos, rank, *, block_size, topk, init_blocks, local_blocks, dcp):
+    """Top-k ``(scores, blocks)`` of this rank's scores ``s [rows, P]`` for
+    tokens at positions ``pos [rows, 1]``."""
+    rows, width = s.shape
+    num_visible = pos // block_size + 1
     cols = jax.lax.broadcasted_iota(jnp.int32, (rows, width), 1)
     blocks = cols * dcp + rank
     visible = blocks < num_visible
@@ -160,10 +207,8 @@ def _candidates_kernel(
     cols = cols.astype(jnp.float32)
     picks = _chained_picks if rows <= _CHAINED_PICK_MAX_ROWS else _serial_picks
     picked, picked_cols = picks(s, cols, topk)
-    score_out_ref[...] = picked
-    block_out_ref[...] = jnp.where(
-        picked > _NEG_INF, picked_cols.astype(jnp.int32) * dcp + rank, -1
-    )
+    blocks = picked_cols.astype(jnp.int32) * dcp + rank
+    return picked, jnp.where(picked > _NEG_INF, blocks, -1)
 
 
 # Row blocks of up to this many rows pick with `_chained_picks`. Each lane
@@ -501,6 +546,77 @@ def pack_candidates(scores: jax.Array, blocks: jax.Array) -> jax.Array:
     canonicalize, and every id would decode as block 0.
     """
     return jnp.concatenate([scores, blocks.astype(jnp.float32)], axis=-1)
+
+
+# `gathered_candidates` takes the score tiles in place, in VMEM; up to this
+# size (c4 decode: 128 x 4,096 f32, 2 MiB, VMEM-resident already).
+_GATHER_TILES_MAX_BYTES = 4 << 20
+
+
+def gathered_candidates_fit(tiles: jax.Array, num_tokens: int) -> bool:
+    """Whether `gathered_candidates` takes a step: one row-major block of
+    picks, over tiles small enough to keep in VMEM."""
+    tile_bytes = tiles.size * tiles.dtype.itemsize
+    rows = -(-num_tokens // 8) * 8
+    return rows < _TRANSPOSED_ROWS and tile_bytes <= _GATHER_TILES_MAX_BYTES
+
+
+@functools.partial(
+    jax.jit,
+    static_argnames=(
+        "block_size",
+        "topk",
+        "init_blocks",
+        "local_blocks",
+        "dcp",
+        "interpret",
+    ),
+)
+def gathered_candidates(
+    tiles: jax.Array,
+    rows: jax.Array,
+    pos: jax.Array,
+    *,
+    block_size: int,
+    topk: int,
+    init_blocks: int,
+    local_blocks: int,
+    rank: int | jax.Array,
+    dcp: int,
+    interpret: bool = False,
+) -> jax.Array:
+    """``pack_candidates(*local_candidates(tiles[rows][:, None], pos, ...))``
+    of a decode step (`gathered_candidates_fit`), the kernel reading its rows
+    of the token-major score tiles ``[R, P]`` itself instead of after a
+    separate row gather."""
+    num_tokens = rows.shape[0]
+    pad = -num_tokens % 8
+    kernel = functools.partial(
+        _gathered_candidates_kernel,
+        block_size=block_size,
+        topk=topk,
+        init_blocks=init_blocks,
+        local_blocks=local_blocks,
+        dcp=dcp,
+    )
+    vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+    packed = tight_vmem.pallas_call(
+        kernel,
+        in_specs=[vmem] * 4,
+        out_specs=vmem,
+        out_shape=jax.ShapeDtypeStruct((num_tokens + pad, 2 * topk), jnp.float32),
+        compiler_params=pltpu.CompilerParams(
+            vmem_limit_bytes=msa_select._VMEM_LIMIT_BYTES
+        ),
+        interpret=interpret,
+        name="minimax_m3_msa_dcp_candidates",
+    )(
+        jnp.pad(rows, (0, pad))[None, :],
+        rank_array(rank)[None, :],
+        tiles,
+        jnp.pad(pos, (0, pad))[:, None],
+    )
+    return packed[:num_tokens]
 
 
 def merge_candidates(candidates: jax.Array, topk: int) -> jax.Array:
@@ -941,6 +1057,34 @@ def msa_write_and_candidates_dcp(
             interpret=interpret,
             scale_cache=scale_cache,
             scale_row=scale_row,
+        )
+        if fp4:
+            return kv_cache, index_cache, scale_cache, packed
+        return kv_cache, index_cache, packed
+    tiles = None
+    if num_heads == 1 and -(-num_tokens // 8) * 8 < _TRANSPOSED_ROWS:
+        tiles = msa._decode_score_tiles(
+            index_q,
+            index_cache,
+            local_lens,
+            block_tables,
+            cu_q_lens,
+            distribution[2],
+            interpret,
+            scale_cache,
+            scale_row,
+        )
+    if tiles is not None and gathered_candidates_fit(tiles[0], num_tokens):
+        packed = gathered_candidates(
+            *tiles,
+            pos,
+            block_size=block_size,
+            topk=topk,
+            init_blocks=init_blocks,
+            local_blocks=local_blocks,
+            rank=rank,
+            dcp=dcp,
+            interpret=interpret,
         )
         if fp4:
             return kv_cache, index_cache, scale_cache, packed

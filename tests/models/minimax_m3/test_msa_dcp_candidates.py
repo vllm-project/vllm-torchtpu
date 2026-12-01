@@ -93,6 +93,58 @@ def test_local_candidates_matches_reference(num_tokens, num_cols, pretransposed,
         np.testing.assert_array_equal(np.asarray(g), w)
 
 
+@pytest.mark.parametrize("num_tokens", [8, 24, 13])
+@pytest.mark.parametrize("rank", [0, 1])
+@pytest.mark.parametrize("runs", [False, True])
+def test_gathered_candidates_match_gather_then_pick(num_tokens, rank, runs):
+    """The kernel's own row gather from the score tiles equals the gathered
+    rows' `local_candidates`, packed; the other tile rows hold garbage. Rows
+    are scattered, or tile-aligned runs of 8 (decode requests) in shuffled
+    tiles, the last one partial."""
+    dcp, num_cols, tile_rows = 2, 512, 64
+    scores, pos = _inputs(num_tokens, num_cols, dcp=dcp, seed=num_tokens + rank)
+    rng = np.random.default_rng(rank)
+    rows = rng.permutation(tile_rows)[:num_tokens].astype(np.int32)
+    if runs:
+        tiles_at = rng.permutation(tile_rows // 8) * 8
+        rows = tiles_at[np.arange(num_tokens) // 8] + np.arange(num_tokens) % 8
+        rows = rows.astype(np.int32)
+    tiles = np.full((tile_rows, num_cols), np.nan, np.float32)
+    tiles[rows] = scores
+    kw = dict(init_blocks=1, local_blocks=1, rank=rank, dcp=dcp)
+    want = msa_dcp.pack_candidates(
+        *msa_dcp.local_candidates(
+            jnp.asarray(scores[:, None, :]),
+            jnp.asarray(pos),
+            block_size=BLOCK_SIZE,
+            topk=TOPK,
+            interpret=True,
+            **kw,
+        )
+    )
+    tiles = jnp.asarray(tiles)
+    assert msa_dcp.gathered_candidates_fit(tiles, num_tokens)
+    got = msa_dcp.gathered_candidates(
+        tiles,
+        jnp.asarray(rows),
+        jnp.asarray(pos),
+        block_size=BLOCK_SIZE,
+        topk=TOPK,
+        interpret=True,
+        **kw,
+    )
+    np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
+
+
+def test_gathered_candidates_fit_bounds():
+    """Steps with a transposed pick block, or tiles too large to keep in
+    VMEM (many requests' tiles), keep the gather + `local_candidates`."""
+    tiles = jnp.zeros((128, 4096), jnp.float32)
+    assert msa_dcp.gathered_candidates_fit(tiles, 120)
+    assert not msa_dcp.gathered_candidates_fit(tiles, 121)
+    assert not msa_dcp.gathered_candidates_fit(jnp.zeros((4608, 4096)), 64)
+
+
 def test_live_rows_pick_only_live_blocks():
     """With `live_rows` the picks of rows ``[0, live_rows)`` match; the
     grid stops at their last block."""
