@@ -58,10 +58,19 @@ BLOCK_TOKENS = 2048
 # softmax sums, a whole lane tile (stores of all lanes, and the sums come out
 # broadcast along them for the division).
 _SUM_COLS = 128
+# The output leaves in up to this many copies (of whole 128-row blocks), each
+# started once its rows are done.
+_OUT_CHUNKS = 8
 _TOKEN_BITS = 11  # tokens of a block, the low bits of a sorted pair
+# A pair's work word: its token in the low bits, the slots of the page it
+# sees above them.
+_SEEN_SHIFT = 16
 _LOG2_E = math.log2(math.e)
 _INT_MAX = jnp.iinfo(jnp.int32).max
 _LANES = 128
+# Words past a block's pairs: a loop step reads up to `UNROLL` + 1 items past
+# its first one without bounds checks.
+_WORD_PAD = (UNROLL + 1) * ITEM_TOKENS
 # Above `msa_attention._VMEM_LIMIT_BYTES` (48 MiB): a 2,048-token block of 16
 # heads holds ~40 MiB of queries and f32 accumulators (`fits`); 1,024-token
 # blocks fit 48 MiB but cost 13-28 % more kernel time (kernel bench).
@@ -88,11 +97,13 @@ def fits(num_tokens: int, num_keys: int, num_heads: int, head_dim: int) -> bool:
 
 def plan(keys, local_key, local_limit, page_size, num_keys):
     """A block's (token, page) pairs sorted by (page key, token): ``(pairs
-    [N], seen [N], seg_end [N], starts [2])``. A pair is ``key << _TOKEN_BITS
-    | token``; `seen` the slots of the page the token sees (its `local_limit`
-    on its local page, else the whole page, 0 for a repeated pair: a key twice
-    in a token's row adds nothing); ``seg_end[i]`` the end of pair ``i``'s key
-    run; the valid pairs ``starts[0] .. starts[1] - 1`` (the rest sort last)."""
+    [N], words [N + _WORD_PAD], seg_end [N], starts [2])``. A pair is ``key <<
+    _TOKEN_BITS | token``; its word holds the token and above `_SEEN_SHIFT`
+    the slots of the page the token sees (its `local_limit` on its local page,
+    else the whole page). A repeated pair (a key twice in a token's row adds
+    nothing) and the words past the valid pairs name the padding token
+    (`num_tokens`). ``seg_end[i]`` is the end of pair ``i``'s key run; the
+    valid pairs ``starts[0] .. starts[1] - 1`` (the rest sort last)."""
     num_tokens, topk = keys.shape
     if num_tokens > 1 << _TOKEN_BITS or _bits(num_keys) + _TOKEN_BITS > 31:
         raise ValueError(f"{num_tokens} tokens over {num_keys} page keys do not pack")
@@ -107,19 +118,22 @@ def plan(keys, local_key, local_limit, page_size, num_keys):
         ),
         num_keys=1,
     )
-    seen = jnp.where(pairs == jnp.roll(pairs, 1).at[0].set(-1), 0, seen)
+    used = (pairs != _INT_MAX) & (pairs != jnp.roll(pairs, 1).at[0].set(-1))
+    token = jnp.where(used, pairs & ((1 << _TOKEN_BITS) - 1), num_tokens)
+    words = token | (seen << _SEEN_SHIFT)
+    words = jnp.pad(words, (0, _WORD_PAD), constant_values=num_tokens)
     run = pairs >> _TOKEN_BITS
     idx = jnp.arange(n, dtype=jnp.int32)
     last = run != jnp.roll(run, -1).at[n - 1].set(-1)
     seg_end = jax.lax.cummin(jnp.where(last, idx + 1, n), reverse=True)
     count = jnp.sum(valid.astype(jnp.int32))
-    return pairs, seen, seg_end, jnp.stack([jnp.int32(0), count]).astype(jnp.int32)
+    return pairs, words, seg_end, jnp.stack([jnp.int32(0), count]).astype(jnp.int32)
 
 
 def _kernel(
     block_ref,  # [1] the call's block of tokens
     pairs_ref,  # [N] the block's sorted pairs (`plan`)
-    seen_ref,  # [N]
+    words_ref,  # [N + _WORD_PAD]
     seg_end_ref,  # [N]
     starts_ref,  # [2]
     page_table_ref,  # page key -> physical page
@@ -137,8 +151,8 @@ def _kernel(
         scale_hbm_ref, *refs = refs
     if aliased:
         refs = refs[1:]
-    out_hbm_ref, lse_ref, q_ref, acc_ref, sum_ref, buf_ref, sem_ref = refs[:7]
-    scale_buf_ref, scale_sem_ref = refs[7:9] if fp4 else (None, None)
+    out_hbm_ref, lse_ref, q_ref, acc_ref, buf_ref, sem_ref = refs[:6]
+    scale_buf_ref, scale_sem_ref = refs[6:8] if fp4 else (None, None)
     rows_tok, num_heads, head_dim = q_ref.shape
     block_tokens = rows_tok - 1  # the last row: padding rows' (any) query
     rows_per_page, packing = buf_ref.shape[2:4]
@@ -148,7 +162,7 @@ def _kernel(
     num_pairs = pairs_ref.shape[0]
     b = block_ref[0]
     start, end = starts_ref[0], starts_ref[1]
-    tok_mask = (1 << _TOKEN_BITS) - 1
+    token_mask = (1 << _SEEN_SHIFT) - 1
     key_mask = (1 << key_bits) - 1
 
     def at_pair(ref, i):
@@ -194,7 +208,6 @@ def _kernel(
     for cp in q_copies:
         cp.start()
     acc_ref[...] = jnp.zeros_like(acc_ref)
-    sum_ref[...] = jnp.zeros_like(sum_ref)
     if fp4:
         slot_lanes = jax.lax.broadcasted_iota(jnp.int32, (1, page_size), 1)
     else:  # the slot of each key a bitcast 8-bit page puts on each lane
@@ -204,11 +217,14 @@ def _kernel(
         """The item at pair `o` (its page in ring slot `slot`): its tokens and
         their rows ``[R * H, D + _SUM_COLS]`` (the sums past D)."""
         count = jnp.minimum(advance(o), end) - o
+        words = [words_ref[o + r] for r in range(ITEM_TOKENS)]
+        # Slots past the item's pairs (another page's pairs) take the padding
+        # token, so the item's other tokens are distinct (`accumulate`).
         toks = [
-            jnp.where(r < count, at_pair(pairs_ref, o + r) & tok_mask, block_tokens)
-            for r in range(ITEM_TOKENS)
+            jnp.where(r < count, w & token_mask, block_tokens)
+            for r, w in enumerate(words)
         ]
-        seen = [at_pair(seen_ref, o + r) for r in range(ITEM_TOKENS)]
+        seen = [w >> _SEEN_SHIFT for w in words]
         q = jnp.concatenate([q_ref[t] for t in toks], axis=0)  # [R * H, D]
         if fp4:
             k_row, v_row = fp4_rows
@@ -253,15 +269,14 @@ def _kernel(
         return toks, o_rows
 
     def accumulate(toks, o_rows):
+        # An item's tokens are distinct but the padding token: every load
+        # before any store, so they do not wait on each other's stores.
+        old = [acc_ref[t] for t in toks]
         for r, t in enumerate(toks):
-            at = pl.ds(pl.multiple_of(t * num_heads, num_heads), num_heads)
-            rows_r = o_rows[r * num_heads : (r + 1) * num_heads]
-            acc_ref[at, :] = acc_ref[at, :] + rows_r[:, :head_dim]
-            sum_ref[at, :] = sum_ref[at, :] + rows_r[:, head_dim:]
+            acc_ref[t] = old[r] + o_rows[r * num_heads : (r + 1) * num_heads]
 
     def step(state):
-        """`UNROLL` items side by side: copies `AHEAD` items ahead, every
-        item's matmuls before any of their (ordered) accumulations."""
+        """`UNROLL` items side by side, copies `AHEAD` items ahead."""
         n, o, pf = state
         os = [o]
         for _ in range(UNROLL - 1):
@@ -273,9 +288,8 @@ def _kernel(
         for u, o_u in enumerate(os):
             for cp in copies((n + u) % ring, o_u):
                 cp.wait()
-        items = [attend((n + u) % ring, o_u) for u, o_u in enumerate(os)]
-        for toks, o_rows in items:
-            accumulate(toks, o_rows)
+        for u, o_u in enumerate(os):
+            accumulate(*attend((n + u) % ring, o_u))
         return n + UNROLL, advance(os[-1]), pf
 
     pf = start
@@ -292,29 +306,48 @@ def _kernel(
             cp.wait()
 
     # Token-major results (rows t * H + h), normalized into the query buffer
-    # (no longer read) and copied out whole; the logs of the sums go out
-    # lane-dense, one 128-row block per lse row.
+    # (no longer read) and copied out a chunk at a time as they are done; the
+    # logs of the sums go out lane-dense, one 128-row block per lse row.
     floor = jnp.finfo(jnp.float32).tiny
     out_rows = q_ref.reshape(rows_tok * num_heads, head_dim)
+    acc_rows = acc_ref.reshape(rows_tok * num_heads, head_dim + _SUM_COLS)
+    # The sums are equal along the lanes: row j's is on lane j of the diagonal
+    # (no transpose of the block).
+    diagonal = jax.lax.broadcasted_iota(
+        jnp.int32, (_LANES, _LANES), 0
+    ) == jax.lax.broadcasted_iota(jnp.int32, (_LANES, _LANES), 1)
+    block_rows = block_tokens * num_heads
+    chunks = next(c for c in (_OUT_CHUNKS, 4, 2, 1) if block_rows % (c * _LANES) == 0)
+    chunk_rows = block_rows // chunks
+    out_at = pl.multiple_of(b * block_rows, block_rows)
+
+    def out_copy(c):
+        rows = pl.ds(pl.multiple_of(c * chunk_rows, chunk_rows), chunk_rows)
+        return pltpu.make_async_copy(
+            out_rows.at[rows],
+            out_hbm_ref.at[pl.ds(out_at + c * chunk_rows, chunk_rows)],
+            sem_ref.at[ring],
+        )
 
     def finish(i, carry):
         at = pl.ds(pl.multiple_of(i * _LANES, _LANES), _LANES)
-        denom = sum_ref[at, :]  # [128, D]: the sums, equal along the lanes
-        out_rows[at, :] = (acc_ref[at, :] * (1.0 / jnp.maximum(denom, floor))).astype(
-            out_rows.dtype
-        )
-        lse_ref[pl.ds(i, 1), :] = jnp.log(denom.T[:1])
+        denom = acc_rows[at, head_dim:]  # [128, 128]
+        out_rows[at, :] = (
+            acc_rows[at, :head_dim] * (1.0 / jnp.maximum(denom, floor))
+        ).astype(out_rows.dtype)
+        sums = jnp.sum(jnp.where(diagonal, denom, 0.0), axis=0, keepdims=True)
+        lse_ref[pl.ds(i, 1), :] = jnp.log(sums)
         return carry
 
-    jax.lax.fori_loop(0, block_tokens * num_heads // _LANES, finish, 0)
-    block_rows = block_tokens * num_heads
-    cp = pltpu.make_async_copy(
-        out_rows.at[pl.ds(0, block_rows)],
-        out_hbm_ref.at[pl.ds(pl.multiple_of(b * block_rows, block_rows), block_rows)],
-        sem_ref.at[ring],
-    )
-    cp.start()
-    cp.wait()
+    def finish_chunk(c, carry):
+        steps = chunk_rows // _LANES
+        jax.lax.fori_loop(c * steps, (c + 1) * steps, finish, 0)
+        out_copy(c).start()
+        return carry
+
+    jax.lax.fori_loop(0, chunks, finish_chunk, 0)
+    for c in range(chunks):
+        out_copy(c).wait()
 
 
 def block_tokens(num_tokens: int) -> int:
@@ -369,8 +402,7 @@ def msa_page_attention_lse(
     block_rows = bt * num_heads
     scratch = [
         pltpu.VMEM((bt + 1, num_heads, head_dim), q.dtype),
-        pltpu.VMEM(((bt + 1) * num_heads, head_dim), jnp.float32),
-        pltpu.VMEM(((bt + 1) * num_heads, head_dim), jnp.float32),
+        pltpu.VMEM((bt + 1, num_heads, head_dim + _SUM_COLS), jnp.float32),
         pltpu.VMEM((ring, 1, rows_per_page, packing, 2 * head_dim), kv_cache.dtype),
         pltpu.SemaphoreType.DMA((ring + 1,)),
     ]
