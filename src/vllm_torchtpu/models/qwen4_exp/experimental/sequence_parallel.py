@@ -306,7 +306,7 @@ def block_microbatch(reason: str) -> None:
 
 
 def reset_microbatch() -> None:
-    """Forget the decision and any block (tests)."""
+    """Drop the decision and any block (tests)."""
     global _microbatch_blocked, _microbatch_decision
     _microbatch_blocked = None
     _microbatch_decision = None

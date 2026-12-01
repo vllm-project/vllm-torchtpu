@@ -358,7 +358,7 @@ _REGIONS: "weakref.WeakSet[DirectDispatch]" = weakref.WeakSet()
 
 
 def reset() -> None:
-    """Forgets every region's direct calls; call it with `torch._dynamo.reset()`,
+    """Drops every region's direct calls; call it with `torch._dynamo.reset()`,
     which drops the graphs they call."""
     for region in list(_REGIONS):
         region._entries.clear()
