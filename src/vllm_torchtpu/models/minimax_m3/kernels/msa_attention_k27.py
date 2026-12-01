@@ -61,7 +61,7 @@ from vllm_torchtpu.kernels import tight_vmem
 from vllm_torchtpu.models.minimax_m3.kernels import page_table as page_table_lib
 
 ENV = "TPU_MINIMAX_M3_MSA_PREFILL_K27"
-_DEFAULT = "w128+i4+u4+b2"
+_DEFAULT = "w256+i4+u32+b1+g1+q3+h1+r1+t1"
 _LOG2_E = math.log2(math.e)
 _INT_MAX = 2**31 - 1
 
@@ -429,7 +429,20 @@ def _plan_kernel(sel_ref, lp_ref, a_ref, b_ref, d_ref, m_ref, *s_refs, W, I, G, 
     rec_b = (toks[3] << o4) | (slot << (o4 + tb))
     cls = 2 * win + local_s
     ncls = 2 * (n // K // W)
-    if G:
+    if G == 2:
+        # g2: kinds quad (4 records of a page, 16 tokens) / pair / single
+        def same(k):
+            return (_flat_shift(run_start, -k, -1) == run_start) & (
+                _flat_shift(jnp.where(ok, 1, 0), -k, 0) != 0)
+
+        s4, s8, s12 = same(4), same(8), same(12)
+        r16 = rank & 15
+        quad = ((r16 == 0) & s12) | ((r16 == 4) & s8) | ((r16 == 8) & s4) | (r16 == 12)
+        pair = (((rank & 7) == 0) & s4) | ((rank & 7) != 0)
+        kind = jnp.where(quad, 0, jnp.where(pair, 1, 2))
+        cls = 3 * cls + kind
+        ncls *= 3
+    elif G:
         single = ((rank & 7) == 0) & jnp.logical_not(has_next)
         cls = 2 * cls + jnp.where(single, 1, 0)
         ncls *= 2
@@ -461,7 +474,7 @@ def _plan_pallas(sel, local_page, *, W, I, cache_size, key_bound, G=0, R=0, inte
     n = T * K
     rows = n // 128
     nw = T // W
-    ncls = (4 if G else 2) * nw
+    ncls = (2 + 2 * G) * nw if G < 2 else 6 * nw
     sel2 = sel.reshape(C, rows, 128).astype(jnp.int32)
     lp2 = jnp.broadcast_to(local_page[:, :, None], (C, T, K)).reshape(C, rows, 128).astype(jnp.int32)
     spec = pl.BlockSpec((1, rows, 128), lambda c: (c, 0, 0))
@@ -813,6 +826,37 @@ def _kernel(
 
         jax.lax.fori_loop(lo + n // U * U, hi, one, 0)
 
+    def item16(k, masked, buf=0):
+        """g2: items k .. k + 3 (one page) as one 16-token item."""
+        a = load(k, masked)
+        rest = [load_offsets(k + j, masked) for j in (1, 2, 3)]
+        offs = a[0] + sum((r[0] for r in rest), [])
+        q = jnp.concatenate([a[5]] + [r[1] for r in rest], axis=0)
+        mask = None if a[6] is None else jnp.concatenate([a[6]] + [r[2] for r in rest], axis=0)
+        sc = jax.lax.dot_general(
+            q, a[1], (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32
+        )
+        finish_item(offs, sc, a[2], a[3], a[4], mask, buf)
+
+    def run_quads(c, masked):
+        lo = starts_ref[c]
+        hi = starts_ref[c + 1]
+        n = (hi - lo) // 4
+        uq = max(1, U // 4)
+
+        def body(g, carry):
+            for u in range(uq):
+                item16(lo + 4 * (g * uq + u), masked, u % B)
+            return carry
+
+        jax.lax.fori_loop(0, n // uq, body, 0)
+
+        def one(j, carry):
+            item16(lo + 4 * j, masked)
+            return carry
+
+        jax.lax.fori_loop(n // uq * uq, n, one, 0)
+
     def run_pairs(c, masked):
         lo = starts_ref[c]
         hi = starts_ref[c + 1]
@@ -833,7 +877,13 @@ def _kernel(
 
     if not Z:  # probe z1: plan, cache fill and finish only
         run = run_class_pipelined if P else run_class
-        if G:
+        if G == 2:
+            for local in (0, 1):
+                c0 = 6 * w + 3 * local
+                run_quads(c0, bool(local))
+                run_pairs(c0 + 1, bool(local))
+                run(c0 + 2, bool(local))
+        elif G:
             run_pairs(4 * w, False)
             run(4 * w + 1, False)
             run_pairs(4 * w + 2, True)
@@ -900,6 +950,8 @@ def call(q_tok, kv_cache, scale_cache, sel, local_page, local_limit, page_table,
     if N > 1 and U % 2:
         U += 1
     G = lv["g"] if I == 4 else 0
+    if G == 2 and lv["q"] != 3:
+        G = 1  # g2 classes come from the Pallas plan only
     HM = lv["h"]
     R = lv["r"] if lv["q"] == 3 else 0
     item_idx = []
@@ -908,12 +960,14 @@ def call(q_tok, kv_cache, scale_cache, sel, local_page, local_limit, page_table,
     key_bound = page_table_lib.num_keys(page_table)
     if T % step or not supported(step, K, Hg, cache_size, key_bound, lv):
         return None
+    if lv["q"] == 3 and ((step * K) & (step * K - 1) or (step * K) % 128):
+        return None  # the Pallas plan's bitonic sorts need 2^k pairs
     num_chunks = T // step
     nw = step // W
     plan_fn = _plan2 if lv["q"] == 2 else _plan
     if lv["z"] == 4:  # probe z4: no plan (zeros)
         item_a = item_b = jnp.zeros((num_chunks, step * K), jnp.int32)
-        starts = jnp.zeros((num_chunks, (4 if G else 2) * nw + 1), jnp.int32)
+        starts = jnp.zeros((num_chunks, (6 if G == 2 else 4 if G else 2) * nw + 1), jnp.int32)
         distinct = jnp.zeros((num_chunks, cache_size), jnp.int32)
         num_distinct = jnp.zeros((num_chunks,), jnp.int32)
         fits = jnp.ones((num_chunks,), bool)
