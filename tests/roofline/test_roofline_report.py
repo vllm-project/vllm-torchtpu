@@ -30,6 +30,7 @@ from tests.roofline.conftest import LOCKED_FIXTURE_FILES, load_locked_bundle
 from vllm_torchtpu.roofline import (
     CHIPS,
     SLO_VERDICT_RULED_OUT,
+    TOPOLOGIES,
     SolveOptions,
     TrafficScenario,
     build_solve_payload,
@@ -40,14 +41,17 @@ from vllm_torchtpu.roofline import (
 )
 from vllm_torchtpu.roofline.constants import (
     MXFP4_BYTES,
+    SLO_VERDICT_UNDECIDED,
     UNKNOWN_THINK_TIME_WARNING,
 )
 from vllm_torchtpu.roofline.report import (
+    _point_floor_output_tput,
     _pool_inline_label,
     _render_tradeoff_svg,
     _select_explorer_points,
     _tradeoff_view_note,
 )
+from vllm_torchtpu.roofline.schema import PoolVerdictQuery, pool_record_verdict
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -464,7 +468,16 @@ def test_report_verdict_badges_and_slo_banners(
     """Badge text and banners follow no-SLO, met, and undecided states."""
     payload: dict[str, object] = copy.deepcopy(dict(sample_payload))
     if case_id == "no_slo":
-        tbody_html = _tbody(render_html(payload), "explorer-tbody")
+        rec_no_slo = sample_payload["recommended"]
+        assert isinstance(rec_no_slo, dict)
+        floor_tput = rec_no_slo["floor_output_throughput_per_chip"]
+        assert isinstance(floor_tput, (int, float))
+        assert floor_tput > 0.0
+        html_text = render_html(payload)
+        assert "Max Output Ceiling [bound]" in html_text
+        max_html_bytes = 1_000_000
+        assert len(html_text.encode("utf-8")) < max_html_bytes
+        tbody_html = _tbody(html_text, "explorer-tbody")
         assert "No SLO" in tbody_html
         assert "Est. Meets" not in tbody_html
         return
@@ -483,6 +496,7 @@ def test_report_verdict_badges_and_slo_banners(
     payload["warnings"] = []
     html_text = render_html(payload)
     assert "UNDECIDED" in _section(html_text, "physical-envelope")
+    assert "INFEASIBLE" not in _section(html_text, "physical-envelope")
     assert "recommended layout is infeasible" not in html_text
 
 
@@ -755,6 +769,13 @@ def test_family_tab_first_paint(
         assert "No mesh families at this concurrency" in family_tbody
 
 
+def _svg_circle_center(markup: str) -> tuple[str, str]:
+    """Extract cx, cy pixel tuple from an SVG circle attribute fragment."""
+    found = re.search(r'cx="([0-9.]+)" cy="([0-9.]+)"', markup)
+    assert found is not None
+    return found.group(1), found.group(2)
+
+
 @pytest.mark.parametrize("tpot_slo_ms", [None, 50.0])
 def test_tradeoff_legend_and_callouts(
     tpot_slo_ms: float | None,
@@ -799,14 +820,8 @@ def test_tradeoff_legend_and_callouts(
     assert ">Max Est. Output<" in chart_sec
     assert ">Min Bound TPOT<" not in chart_sec
 
-    def _center(markup: str) -> tuple[str, str]:
-        """Extract cx, cy pixel tuple from an SVG circle attribute fragment."""
-        found = re.search(r'cx="([0-9.]+)" cy="([0-9.]+)"', markup)
-        assert found is not None
-        return found.group(1), found.group(2)
-
     point_centers = {
-        title.rsplit(", ", 1)[1]: _center(attrs)
+        title.rsplit(", ", 1)[1]: _svg_circle_center(attrs)
         for attrs, title in re.findall(
             r'<circle ([^>]*style="cursor:pointer")><title>([^<]*)</title>', chart_sec
         )
@@ -816,8 +831,8 @@ def test_tradeoff_legend_and_callouts(
         stroke_match = re.search(r'stroke="(#[0-9a-f]{6})"', attrs)
         assert stroke_match is not None
         rings[stroke_match.group(1)] = attrs
-    assert _center(rings["#d97706"]) == point_centers["20.0 tok/s"]
-    assert _center(rings["#7c3aed"]) == point_centers["30.0 tok/s"]
+    assert _svg_circle_center(rings["#d97706"]) == point_centers["20.0 tok/s"]
+    assert _svg_circle_center(rings["#7c3aed"]) == point_centers["30.0 tok/s"]
     assert 'stroke-dasharray="3,2"' in rings["#7c3aed"]
     assert "stroke-dasharray" not in rings["#d97706"]
 
@@ -1875,6 +1890,49 @@ def test_disagg_explorer_displays_decode_and_prefill_prefix_hit_rates(
     assert cells[disagg_kv_col] == "16k / D:25% · P:80%"
 
 
+@pytest.mark.parametrize("reserve_gb", [8.0, 16.0])
+def test_html_assumptions_renders_hbm_reserve_gb_not_utilization_when_reserve_supplied(
+    reserve_gb: float,
+) -> None:
+    """Verify HTML renders HBM reserve instead of utilization when reserve is set."""
+    bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    chip = CHIPS["tpu7x"]
+    scenario = TrafficScenario(
+        name="reserve-check",
+        isl=2048,
+        osl=256,
+        prefix_hit_rate=0.0,
+        accept_len=1.0,
+        think_time_s=0.0,
+        concurrencies=(32,),
+        kv_working_set_turns=1.0,
+        ttft_slo_ms=5000.0,
+        tpot_slo_ms=100.0,
+    )
+    plan = solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        chip,
+        scenario,
+        SolveOptions(mode="mixed", max_chips=4, hbm_reserve_gb=reserve_gb),
+    )
+    payload = build_solve_payload(plan, chip=chip, model="qwen3_5")
+    provenance = _dict_val(payload["provenance"])
+    assert "hbm_utilization" not in provenance
+    supplied_flags = {
+        entry["flag"] for entry in _list_dicts(provenance["supplied_values"])
+    }
+    assert "--hbm-reserve-gb" in supplied_flags
+    assert "--hbm-utilization" not in supplied_flags
+    assumption_names = {
+        row["name"] for row in _list_dicts(payload["solver_assumptions"])
+    }
+    assert "hbm_utilization" not in assumption_names
+    html_text = render_html(payload)
+    assert f"minus <code>{reserve_gb:.2f} GB</code> HBM reserve" in html_text
+    assert "HBM utilization" not in html_text
+
+
 def test_report_renders_unidir_ici_dense_pool_chip_and_output_qps_headlines(
     sample_payload: SolvePayload,
 ) -> None:
@@ -2073,8 +2131,10 @@ def test_pools_only_disagg_renders_concurrency_pills_active_pool_tab_and_card2_s
         r"Min HBM Footprint \[bound\]</div>\s*<div class=\"stat-value\">([^<]+)",
         env_sec,
     )
-    assert tpot_match is not None and tpot_match.group(1).strip() != "-"
-    assert hbm_match is not None and "N/A" not in hbm_match.group(1)
+    assert tpot_match is not None
+    assert tpot_match.group(1).strip() != "-"
+    assert hbm_match is not None
+    assert "N/A" not in hbm_match.group(1)
 
     prefill_only: dict[str, object] = copy.deepcopy(dict(payload))
     prefill_only["decode_pools"] = []
@@ -2192,3 +2252,140 @@ def test_compact_bound_families_retains_recommended_family_beyond_cap(
     families = _list_dicts(_dict_val(embedded["bound_families_by_concurrency"])["128"])
     ranks = {_int_val(item["rank"]) for item in families}
     assert {43, 45} <= ranks
+
+
+def test_point_floor_output_tput_never_falls_back_to_estimate(
+    sample_payload: SolvePayload,
+) -> None:
+    """Output ceiling extraction returns None when missing rather than [est]."""
+    assert _point_floor_output_tput({"output_throughput_per_chip": 500.0}) is None
+    assert (
+        _point_floor_output_tput(
+            {
+                "floor_output_throughput_per_chip": None,
+                "output_throughput_per_chip": 500.0,
+            }
+        )
+        is None
+    )
+    assert (
+        _point_floor_output_tput(
+            {
+                "floor_output_throughput_per_chip": 0.0,
+                "output_throughput_per_chip": 500.0,
+            }
+        )
+        is None
+    )
+    assert _point_floor_output_tput(
+        {
+            "floor_output_throughput_per_chip": 750.0,
+            "output_throughput_per_chip": 500.0,
+        }
+    ) == pytest.approx(750.0)
+
+    payload: dict[str, object] = copy.deepcopy(dict(sample_payload))
+    cand = copy.deepcopy(dict(sample_payload["candidates"][0]))
+    cand["floor_output_throughput_per_chip"] = None
+    cand["floor_output_throughput_per_slice"] = None
+    cand["floor_request_rate_qps"] = None
+    cand["output_throughput_per_chip"] = 500.0
+    payload["candidates"] = [cand]
+    payload["frontier"] = [cand]
+    payload["top_k"] = [cand]
+    payload["concurrency_top_k"] = {}
+    payload["ruled_out_candidates"] = []
+    payload["recommended"] = cand
+    html_text = render_html(payload)
+    env_sec = _section(html_text, "physical-envelope")
+    assert "Max Output Ceiling [bound]" in env_sec
+    assert "500.0" not in env_sec
+
+    embedded = _embedded_report_payload(html_text)
+    compact_rows = _list_dicts(_dict_val(embedded["explorer"])["rows"])
+    expected_est_tput = 500.0
+    missing_fc_row = next(
+        row
+        for row in compact_rows
+        if row.get("fc") is None and row.get("et") == expected_est_tput
+    )
+    bound_svg = _render_tradeoff_svg(
+        [(0, missing_fc_row)],
+        selected_idx=0,
+        mode="bound",
+        has_slo=True,
+    )
+    assert "Bound ceiling unavailable" in bound_svg
+    assert "500.0" not in bound_svg
+
+
+def test_pool_not_ruled_out_stats_match_html_verdicts_at_multi_concurrency() -> None:
+    """Pools-only SearchStats.not_ruled_out matches HTML pool verdicts at c > 1."""
+    bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    chip = CHIPS["tpu7x"]
+    topo = TOPOLOGIES["2x2x1"]
+    high_conc = 16
+    scenario = TrafficScenario(
+        name="pool-verdict-parity",
+        isl=2048,
+        osl=256,
+        prefix_hit_rate=0.0,
+        accept_len=1.0,
+        think_time_s=0.0,
+        concurrencies=(1, high_conc),
+        kv_working_set_turns=1.0,
+        ttft_slo_ms=60_000.0,
+        tpot_slo_ms=0.65,
+    )
+    plan = solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        chip,
+        scenario,
+        SolveOptions(mode="disagg", include_pairs=False, topologies=(topo,)),
+    )
+    assert plan.search is not None
+    all_records = (*plan.prefill_pools, *plan.decode_pools)
+    rec_verdicts = [
+        pool_record_verdict(
+            PoolVerdictQuery(
+                role=rec.role,
+                concurrency=rec.concurrency,
+                slo_met=rec.slo_met,
+                ttft_floor_ms=rec.ttft_floor_ms,
+                tpot_floor_ms=rec.tpot_floor_ms,
+                ttft_slo_ms=scenario.ttft_slo_ms,
+                tpot_slo_ms=scenario.tpot_slo_ms,
+                osl=scenario.osl,
+            )
+        )
+        for rec in all_records
+    ]
+    expected_not_ruled_out = sum(
+        1 for verdict in rec_verdicts if verdict != SLO_VERDICT_RULED_OUT
+    )
+    assert plan.search.not_ruled_out == expected_not_ruled_out
+    assert plan.search.envelope_feasible == expected_not_ruled_out
+
+    dec_c1 = [
+        verdict
+        for rec, verdict in zip(all_records, rec_verdicts, strict=True)
+        if rec.role == "decode" and rec.concurrency == 1
+    ]
+    dec_c_high = [
+        verdict
+        for rec, verdict in zip(all_records, rec_verdicts, strict=True)
+        if rec.role == "decode" and rec.concurrency == high_conc
+    ]
+    assert SLO_VERDICT_RULED_OUT in dec_c1
+    assert SLO_VERDICT_UNDECIDED in dec_c_high
+    assert SLO_VERDICT_RULED_OUT not in dec_c_high
+
+    html_text = render_html(build_solve_payload(plan, chip=chip))
+    explorer = _dict_val(_embedded_report_payload(html_text)["explorer"])
+    html_dec_verdicts = [
+        (row["c"], row["v"]) for row in _list_dicts(explorer["decode_pools"])
+    ]
+    assert (1, SLO_VERDICT_RULED_OUT) in html_dec_verdicts
+    assert (high_conc, SLO_VERDICT_UNDECIDED) in html_dec_verdicts
+    assert (high_conc, SLO_VERDICT_RULED_OUT) not in html_dec_verdicts
