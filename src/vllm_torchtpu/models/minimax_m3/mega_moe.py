@@ -219,6 +219,18 @@ def _padding(num_tokens: int, device) -> torch.Tensor:
     return torch.zeros((num_tokens,), dtype=torch.bool, device=device)
 
 
+def _note_use(hidden_states: torch.Tensor) -> None:
+    """Log the first use of each step size. Dynamo cannot trace logging calls
+    (and int() of a symbolic size would specialize it), so this is a no-op
+    inside a compiled region and only logs when forward runs eagerly."""
+    if torch.compiler.is_compiling():
+        return
+    t = int(hidden_states.shape[0])
+    if t not in _TRACED:
+        _TRACED.add(t)
+        logger.info("[mega-moe] Kernel A in use: first eager call of a %d-token step (cap %d)", t, MAX_TOKENS)
+
+
 def forward(layer: Any, positions: torch.Tensor, hidden_states: torch.Tensor, residual: torch.Tensor,
             index_reuse: dict | None) -> tuple[torch.Tensor, torch.Tensor]:
     """The decoder layer after its input norm, on a Kernel A step: attention
@@ -228,13 +240,7 @@ def forward(layer: Any, positions: torch.Tensor, hidden_states: torch.Tensor, re
     from vllm_torchtpu.distributed import pallas_all_reduce
     from vllm_torchtpu.models.minimax_m3 import norm_hoist
 
-    # Dynamo cannot trace logging calls (and int() of a symbolic size would
-    # specialize it), so the use log only fires when this runs eagerly.
-    if not torch.compiler.is_compiling():
-        t = int(hidden_states.shape[0])
-        if t not in _TRACED:
-            _TRACED.add(t)
-            logger.info("[mega-moe] Kernel A in use: first eager call of a %d-token step (cap %d)", t, MAX_TOKENS)
+    _note_use(hidden_states)
     with _o_proj_partial(layer):
         if index_reuse is None:
             partial = layer.self_attn(positions, hidden_states)
