@@ -139,6 +139,21 @@ def _drop_traced_module_refs() -> None:
     logger.info("Dropped %d traced-module references from compiled forwards.", dropped)
 
 
+def _release_jax_caches() -> None:
+    """Drop JAX's trace and lowering caches after warm-up (TPU_RELEASE_JAX_CACHES).
+
+    Every bucket is compiled by now and the Pallas kernels live inside those
+    programs, so the cached jaxprs are only needed if a kernel is traced again,
+    which then re-traces it once.
+    """
+    import jax
+
+    jax.clear_caches()
+    logger.info_once(
+        "TPU_RELEASE_JAX_CACHES=1: dropped JAX trace/lowering caches after warm-up."
+    )
+
+
 class TPUWorker(WorkerBase):
     # Runner class to build in init_device(); Omni workers override it with a
     # runner that adds the stage-specific hooks.
@@ -927,6 +942,8 @@ class TPUWorker(WorkerBase):
         # torch records every compile artifact for save_cache_artifacts(), which
         # vLLM never calls; drop the record so its memory can be freed.
         CacheArtifactManager.clear()
+        if envs.TPU_RELEASE_JAX_CACHES:
+            _release_jax_caches()
         # Before freeze_gc_heap(), whose collection then frees the graphs.
         _drop_traced_module_refs()
         # The warmed worker holds a large static heap (model, compiled
