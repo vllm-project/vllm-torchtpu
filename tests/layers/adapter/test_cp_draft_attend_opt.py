@@ -69,12 +69,13 @@ def _nan_uncached_values(bits, ctx, tables, dcp, head_ranks, rank):
 
 @pytest.mark.parametrize("dcp", [2, 4])
 @pytest.mark.parametrize("raw", [False, True])
-@pytest.mark.parametrize("opt", ["pagemask", "selbias", "pagemask+selbias"])
-def test_opt_bitwise(dcp, raw, opt):
+@pytest.mark.parametrize("opt", ["pagemask", "pf3", "pagemask+pf3", "pagemask+pf4"])
+@pytest.mark.parametrize("reqs", [1, 2, 8])
+def test_opt_bitwise(dcp, raw, opt, reqs):
     window = 1024
     # Cached lengths: none, inside one page, inside the window, past it,
     # block-aligned edges.
-    ctx = [0, 5, 127, 128 * dcp, 700, 1500, 128 * dcp * 3 + 1, 4100]
+    ctx = [1500, 0, 5, 127, 128 * dcp, 700, 128 * dcp * 3 + 1, 4100][:reqs]
     q, bits, seq_lens, tables, cu_q, head_ranks = _case(dcp, window, ctx)
     for rank in range(dcp):
         cache = _nan_uncached_values(bits, ctx, tables, dcp, head_ranks, rank)
@@ -116,7 +117,7 @@ def test_page_valid_rows_matches_positions():
 
 
 def test_attend_opt_env(monkeypatch):
-    monkeypatch.setenv("TPU_DRAFT_ATTEND_OPT", "pagemask+bogus,selbias")
-    assert cda.attend_opt() == frozenset({"pagemask", "selbias"})
+    monkeypatch.setenv("TPU_DRAFT_ATTEND_OPT", "pagemask+bogus,pf3")
+    assert cda.attend_opt() == frozenset({"pagemask", "pf3"})
     monkeypatch.setenv("TPU_DRAFT_ATTEND_OPT", "")
     assert cda.attend_opt() == frozenset()

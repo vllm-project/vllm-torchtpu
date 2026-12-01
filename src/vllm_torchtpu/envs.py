@@ -942,7 +942,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Sharded DCP draft attention kernel options (`cp_draft_attention.
     # attend_pages`), "+"-separated, bit-identical outputs; "" = today's
     # kernel. "pagemask": key positions and the value mask built per page
-    # from scalar bounds instead of per-key-row select chains.
+    # from scalar bounds instead of per-key-row select chains; "pf3"/"pf4":
+    # pages prefetched two/three requests ahead.
     "TPU_DRAFT_ATTEND_OPT": lambda: os.getenv("TPU_DRAFT_ATTEND_OPT", ""),
     # MiniMax-M3 e4m3 linears: token buckets of at most this many rows split
     # the bf16 activations into two e4m3 terms (x ~ s * (hi + lo / 16), one

@@ -653,7 +653,9 @@ def attend_pages(
     a page's positions grow with its rows, so the cached keys are a prefix
     of its rows whose length is a scalar (`_page_valid_rows`), and the
     ``[keys, 1]`` value mask is one compare per page row instead of the
-    per-column position select chain over every key row. Options starting
+    per-column position select chain over every key row. ``pf3`` / ``pf4``
+    fetch the pages and query rows two / three requests ahead (three / four
+    buffers) instead of one. Options starting
     with ``x_`` drop work for microbench attribution only (wrong results).
     """
     num_tokens, num_heads, head_dim = q.shape
@@ -670,6 +672,7 @@ def attend_pages(
     # as bf16 with the scales applied to the f32 products; PV stays f32 (P is
     # not bf16-exact, and the kernel is VPU-bound, not MXU-bound).
     mxu_dtype = jnp.bfloat16
+    nbuf = 4 if "pf4" in opt else 3 if "pf3" in opt else 2
     k_mult = sm_scale * (1.0 if k_scale is None else k_scale)
     v_mult = 1.0 if v_scale is None else v_scale
 
@@ -695,7 +698,10 @@ def attend_pages(
         o_sem,
     ):
         r = pl.program_id(0)
+        # Output rows double-buffer (slot); pages and query rows prefetch
+        # nbuf - 1 requests ahead (islot).
         slot = r % 2
+        islot = r % nbuf
 
         def copies(req, dst):
             """(condition or None for always, copy) pairs fetching a request's
@@ -750,12 +756,16 @@ def attend_pages(
         @pl.when(r == 0)
         def _():
             run(copies(0, 0), "start")
+            for ahead in range(1, nbuf - 1):
+                @pl.when(ahead < pl.num_programs(0))
+                def _():
+                    run(copies(ahead, ahead), "start")
 
-        @pl.when(r + 1 < pl.num_programs(0))
+        @pl.when(r + nbuf - 1 < pl.num_programs(0))
         def _():
-            run(copies(r + 1, 1 - slot), "start")
+            run(copies(r + nbuf - 1, (r + nbuf - 1) % nbuf), "start")
 
-        run(copies(r, slot), "wait")
+        run(copies(r, islot), "wait")
 
         def rows_out(req, src):
             full = qlen_ref[req] == q_block
@@ -791,9 +801,9 @@ def attend_pages(
             q_tok = jax.lax.broadcasted_iota(jnp.int32, (rows, 1), 0) // num_heads
             # [L * S * words, width] u32: one word row each, `packing` entries
             # (token-head h's K and V at 2h, 2h + 1), lowest bits first.
-            kv_u32 = buf.at[slot].bitcast(jnp.uint32).reshape(keys, width)[...]
+            kv_u32 = buf.at[islot].bitcast(jnp.uint32).reshape(keys, width)[...]
             # [Q, H, D] -> [Q * H, D]: row q * H + h is token q, head h.
-            qv = q_buf[slot].reshape(rows, head_dim).astype(mxu_dtype)
+            qv = q_buf[islot].reshape(rows, head_dim).astype(mxu_dtype)
 
             def key_positions(index, half):
                 """Global position of half `half` of each word row ``index``."""
@@ -865,10 +875,7 @@ def attend_pages(
                 s = jax.lax.dot_general(
                     qv, k, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32
                 )
-                if "selbias" in opt:
-                    scores.append(jnp.where(visible, s * k_mult, _NEG_INF))
-                else:
-                    scores.append(s * k_mult + bias)
+                scores.append(s * k_mult + bias)
             m = functools.reduce(
                 jnp.maximum, [jnp.max(s, axis=-1, keepdims=True) for s in scores]
             )
@@ -937,12 +944,12 @@ def attend_pages(
             ],
             scratch_shapes=[
                 pltpu.VMEM(
-                    (2, num_cols, page_size, words, packing, width), kv_cache.dtype
+                    (nbuf, num_cols, page_size, words, packing, width), kv_cache.dtype
                 ),
+                pltpu.VMEM((nbuf, q_block, num_heads, head_dim), q.dtype),
                 pltpu.VMEM((2, q_block, num_heads, head_dim), q.dtype),
-                pltpu.VMEM((2, q_block, num_heads, head_dim), q.dtype),
-                pltpu.SemaphoreType.DMA((2,)),
-                pltpu.SemaphoreType.DMA((2,)),
+                pltpu.SemaphoreType.DMA((nbuf,)),
+                pltpu.SemaphoreType.DMA((nbuf,)),
                 pltpu.SemaphoreType.DMA((2,)),
             ],
         ),
@@ -1134,7 +1141,7 @@ def merge(out_a, lse_a, out_b, lse_b):
 # ---------------------------------------------------------------------------
 
 
-ATTEND_OPTS = ("pagemask", "selbias")
+ATTEND_OPTS = ("pagemask", "pf3", "pf4")
 
 
 def attend_opt() -> frozenset:
