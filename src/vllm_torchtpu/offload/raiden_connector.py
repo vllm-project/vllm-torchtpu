@@ -590,6 +590,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         flush = self._wb_near_eviction()
         for req_id in flush:
             self._wb_unregister(req_id)
+            self._touch_on_flush(req_id)
         self.wb_counters["flushed_requests"] += len(flush)
         self.wb_counters["held_requests"] = len(self._wb_blocks)
         self._maybe_log_write_back()
@@ -697,6 +698,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             if keys:
                 allowed[req_id] = keys
                 c["stored_chunks"] += len(keys)
+                self._touch_on_flush(req_id)
             release |= self._wb_forget_blocks(chunk_bids | bids)
         self._wb_allowed = allowed
         self._wb_urgent = urgent & allowed.keys()
@@ -911,7 +913,20 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
     def request_finished(self, request: Request, *args, **kwargs):
         if self._lru_refresh_on_finish:
             self._refresh_chain(request.request_id)
+        elif self._host_store.touch_on_finish and self._write_back is None:
+            # Write-back refreshes at the flush instead (`_touch_on_flush`):
+            # a held chain is device-resident, and refreshing it now would put
+            # host duplicates of live chains ahead of idle conversations'.
+            self._refresh_chain(request.request_id)
         return super().request_finished(request, *args, **kwargs)
+
+    def _touch_on_flush(self, req_id: str) -> None:
+        """`touch_on_finish` in write-back mode: refresh a held request's
+        resident chain as its store is flushed, so its head is not left older
+        on the host than the tail chunks this flush stores. (With
+        `lru_refresh: 2` the finish already refreshed it.)"""
+        if self._host_store.touch_on_finish and not self._lru_refresh_on_finish:
+            self._refresh_chain(req_id)
 
     def _refresh_chain(self, req_id: str) -> None:
         """Refresh the request's host-resident leading chain, head last
