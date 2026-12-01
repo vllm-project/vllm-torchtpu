@@ -301,6 +301,7 @@ class ChipSpec:
     supports_fp8_matmul: bool | None = None
     supports_int8_matmul: bool | None = None
     supports_int4_matmul: bool | None = None
+    dcn_bw_overridden: bool = False
 
     def matmul_peak_kind(
         self,

@@ -26,7 +26,6 @@ from .schema import (
     ParetoPoint,
     PoolFloorRecord,
     PoolMeshPlan,
-    PoolStructKey,
     ReferenceLayoutReport,
     ServingPlan,
     SolvePayload,
@@ -40,6 +39,8 @@ from .schema import (
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
+
+type _PoolAxisKey = tuple[str, int, int, int, int, int, int, int]
 
 _REF_AXIS_MAP: Final[dict[str, str]] = {
     "TP": "tp",
@@ -592,7 +593,7 @@ def _candidate_matches_layout(
     return candidate.prefill_pool is None
 
 
-def _pool_axis_key(pool: PoolMeshPlan | None) -> PoolStructKey | None:
+def _pool_axis_key(pool: PoolMeshPlan | None) -> _PoolAxisKey | None:
     """Return topology, instance count, and parallelism axes for peer grouping."""
     if pool is None:
         return None
@@ -610,7 +611,7 @@ def _pool_axis_key(pool: PoolMeshPlan | None) -> PoolStructKey | None:
 
 def _point_axis_layout_key(
     point: ParetoPoint,
-) -> tuple[str, PoolStructKey | None, PoolStructKey | None]:
+) -> tuple[str, _PoolAxisKey | None, _PoolAxisKey | None]:
     """Return (mode, prefill_peer_key, decode_peer_key) for peer grouping."""
     return (
         point.mode,
@@ -675,7 +676,7 @@ def reference_layout_report(
             ]
         matching_ids = {id(candidate) for candidate in matching_same_concurrency}
         non_matching_by_layout: dict[
-            tuple[str, PoolStructKey | None, PoolStructKey | None],
+            tuple[str, _PoolAxisKey | None, _PoolAxisKey | None],
             list[ParetoPoint],
         ] = {}
         for candidate in plan.candidates:

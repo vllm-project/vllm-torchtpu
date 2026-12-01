@@ -17,8 +17,8 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
-from dataclasses import asdict
-from typing import TYPE_CHECKING, TypedDict, Unpack
+from dataclasses import fields, is_dataclass
+from typing import TYPE_CHECKING, TypedDict, Unpack, cast
 
 from .chips import (
     CHIPS,
@@ -28,6 +28,7 @@ from .chips import (
     topologies_for_chip,
 )
 from .constants import (
+    BITS_PER_BYTE,
     DEFAULT_CHIPS_PER_HOST,
     DEFAULT_CORES_PER_CHIP,
     DEFAULT_HBM_RESERVE_GB,
@@ -151,6 +152,7 @@ def _build_provenance_payload(
     plan: ServingPlan,
     *,
     dtypes: Dtypes | None = None,
+    chip: ChipSpec | None = None,
 ) -> ProvenancePayload:
     """Build provenance block recording active calibrations and supplied overrides."""
     active_calibrations: list[str] = []
@@ -199,6 +201,26 @@ def _build_provenance_payload(
         )
         if is_cal:
             active_calibrations.append("moe_activation")
+    if plan.scenario.kv_offload_gb > 0.0:
+        supplied_values.append(
+            _supplied_entry(
+                "kv_offload_gb",
+                "--kv-offload-gb",
+                "constraint",
+                plan.scenario.kv_offload_gb,
+                "GiB",
+            )
+        )
+    if chip is not None and chip.dcn_bw_overridden:
+        supplied_values.append(
+            _supplied_entry(
+                "dcn_gbit_per_s",
+                "--dcn-gbit-per-s",
+                "constraint",
+                (chip.dcn_bw * BITS_PER_BYTE) / UNIT_GIGA,
+                "Gbit/s",
+            )
+        )
     if dtypes is not None:
         for source, entry_name, flag_name, dtype_value in (
             (
@@ -251,6 +273,32 @@ def _build_provenance_payload(
     if _is_hbm_utilization_supplied(plan):
         provenance["hbm_utilization"] = plan.hbm_utilization
     return provenance
+
+
+_DATACLASS_FIELDS_CACHE: dict[type[object], tuple[str, ...]] = {}
+
+
+def _fast_asdict(value: object) -> object:
+    """Convert frozen dataclass graphs to nested dicts without deepcopy overhead."""
+    if is_dataclass(value) and not isinstance(value, type):
+        cls = type(value)
+        field_names = _DATACLASS_FIELDS_CACHE.get(cls)
+        if field_names is None:
+            field_names = tuple(dc_field.name for dc_field in fields(cls))
+            _DATACLASS_FIELDS_CACHE[cls] = field_names
+        return {name: _fast_asdict(getattr(value, name)) for name in field_names}
+    if isinstance(value, tuple):
+        return tuple(_fast_asdict(item) for item in value)
+    if isinstance(value, list):
+        return [_fast_asdict(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _fast_asdict(item) for key, item in value.items()}
+    return value
+
+
+def _dataclass_to_dict(instance: object) -> dict[str, object]:
+    """Serialize a dataclass instance into a plain JSON-ready dictionary."""
+    return cast("dict[str, object]", _fast_asdict(instance))
 
 
 def _is_2d_dominated(
@@ -580,9 +628,9 @@ def _compute_single_host_fit(
             "cores_per_host": cores_per_host,
             "hbm_used_gb": round(pool.hbm_used_gb, 2),
             "hbm_limit_gb": round(pool.hbm_limit_gb, 2),
-            "best_parallelism": format_parallelism(asdict(pool)),
+            "best_parallelism": format_parallelism(_dataclass_to_dict(pool)),
             "best_submodule_parallelism": format_submodule_parallelism(
-                asdict(pool), has_moe=plan.has_moe
+                _dataclass_to_dict(pool), has_moe=plan.has_moe
             ),
         }
     per_core_bytes = eff_chip.hbm_bytes if eff_chip else CHIPS["tpu7x"].hbm_bytes
@@ -686,14 +734,14 @@ def build_solve_payload(
         {
             "frontier_role": role,
             "margin_vs_rank1_pct": margin,
-            "point": asdict(point),
+            "point": _dataclass_to_dict(point),
         }
         for point, role, margin in top_layout_roles(
             top_pts, plan.frontier, sort_by=plan.sort_by
         )
     ]
     pins_map = plan.pins or {}
-    chip_dict: dict[str, object] = dict(asdict(chip).items())
+    chip_dict: dict[str, object] = dict(_dataclass_to_dict(chip).items())
     chip_dict["jax_version"] = JAX_VERSION
     chip_dict["catalog"] = chip_catalog(chip)
     target_chips = (
@@ -706,23 +754,27 @@ def build_solve_payload(
     payload: SolvePayload = {
         "model_layers": plan.model_layers,
         "chip": plan.chip,
-        "scenario": asdict(plan.scenario),
+        "scenario": _dataclass_to_dict(plan.scenario),
         "mode": plan.mode,
         "recommended": (
-            asdict(plan.recommended) if plan.recommended is not None else None
+            _dataclass_to_dict(plan.recommended)
+            if plan.recommended is not None
+            else None
         ),
-        "frontier": tuple(asdict(point) for point in plan.frontier),
+        "frontier": tuple(_dataclass_to_dict(point) for point in plan.frontier),
         "warnings": plan.warnings,
-        "candidates": tuple(asdict(point) for point in visible_candidates),
-        "prefill_pools": tuple(asdict(record) for record in visible_prefill),
-        "decode_pools": tuple(asdict(record) for record in visible_decode),
+        "candidates": tuple(_dataclass_to_dict(point) for point in visible_candidates),
+        "prefill_pools": tuple(
+            _dataclass_to_dict(record) for record in visible_prefill
+        ),
+        "decode_pools": tuple(_dataclass_to_dict(record) for record in visible_decode),
         "hbm_reserve_gb": plan.hbm_reserve_gb,
         "hbm_utilization": plan.hbm_utilization,
         "sort_by": plan.sort_by,
         "top_k_limit": top_k,
-        "search": asdict(plan.search) if plan.search is not None else None,
+        "search": _dataclass_to_dict(plan.search) if plan.search is not None else None,
         "schema": SOLVE_SCHEMA,
-        "provenance": _build_provenance_payload(plan, dtypes=dtypes),
+        "provenance": _build_provenance_payload(plan, dtypes=dtypes, chip=chip),
         "chip_spec": chip_dict,
         "model": model,
         "top_k": top_entries,
@@ -765,27 +817,29 @@ def build_solve_payload(
             for point in eligible_conc
             if not _is_2d_dominated(point, eligible_conc)
         ]
+        roles = top_layout_roles(eligible_conc, conc_frontier, sort_by=plan.sort_by)
+        if top_k is not None:
+            roles = roles[:top_k]
+            ruled_slice = ruled_conc[: max(0, top_k - len(roles))]
+        else:
+            ruled_slice = ruled_conc
         entries: list[TopKEntry] = [
             {
                 "frontier_role": role,
                 "margin_vs_rank1_pct": margin,
-                "point": asdict(point),
+                "point": _dataclass_to_dict(point),
             }
-            for point, role, margin in top_layout_roles(
-                eligible_conc, conc_frontier, sort_by=plan.sort_by
-            )
+            for point, role, margin in roles
         ]
         entries.extend(
             {
                 "frontier_role": effective_slo_verdict(point),
                 "margin_vs_rank1_pct": 0.0,
-                "point": asdict(point),
+                "point": _dataclass_to_dict(point),
             }
-            for point in ruled_conc
+            for point in ruled_slice
         )
-        concurrency_top_k[str(concurrency)] = (
-            entries[:top_k] if top_k is not None else entries
-        )
+        concurrency_top_k[str(concurrency)] = entries
     payload["concurrency_top_k"] = concurrency_top_k
     payload["bound_families_by_concurrency"] = build_bound_families_by_concurrency(plan)
     payload["solver_assumptions"] = _build_solver_assumptions(plan, chip)
@@ -793,7 +847,7 @@ def build_solve_payload(
     payload["spec_tokens"] = plan.spec_tokens
     payload["mtp_layers"] = plan.mtp_layers
     if dtypes is not None:
-        dtypes_dict: dict[str, object] = dict(asdict(dtypes).items())
+        dtypes_dict: dict[str, object] = dict(_dataclass_to_dict(dtypes).items())
         dtypes_dict["hf_config_diffs"] = diff_entries
         payload["dtypes"] = dtypes_dict
     return payload
@@ -839,12 +893,14 @@ def emit_ceiling_rows(
             "slo_met": point.slo_met,
             "is_pareto": point.is_pareto,
             "decode_topology": point.decode_pool.topology,
-            "decode_parallelism": format_parallelism(asdict(point.decode_pool)),
+            "decode_parallelism": format_parallelism(
+                _dataclass_to_dict(point.decode_pool)
+            ),
             "prefill_topology": (
                 point.prefill_pool.topology if point.prefill_pool is not None else None
             ),
             "prefill_parallelism": (
-                format_parallelism(asdict(point.prefill_pool))
+                format_parallelism(_dataclass_to_dict(point.prefill_pool))
                 if point.prefill_pool is not None
                 else None
             ),

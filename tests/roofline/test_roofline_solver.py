@@ -24,12 +24,9 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-if TYPE_CHECKING:
-    from collections.abc import Callable
-    from pathlib import Path
-
 import vllm_torchtpu.roofline as rf
 from tests.roofline.conftest import (
+    FIXTURES_DIR,
     LOCKED_FIXTURE_FILES,
     LockedBundle,
     load_locked_bundle,
@@ -54,12 +51,27 @@ from vllm_torchtpu.roofline import (
     kv_bytes_per_core_parts,
     step_floor,
 )
-from vllm_torchtpu.roofline.constants import UNIT_GIGA, UNIT_MILLIS_PER_SECOND
+from vllm_torchtpu.roofline.collectives import CollectiveConfig, make
+from vllm_torchtpu.roofline.constants import (
+    ACTIVATION_BYTES_BF16,
+    UNIT_GIBI,
+    UNIT_GIGA,
+    UNIT_MILLIS_PER_SECOND,
+)
 from vllm_torchtpu.roofline.geometry import _from_hf_config_dry_run
 from vllm_torchtpu.roofline.memory import (
     compute_w_attn,
     compute_w_ffn,
     kv_capacity_and_hit_rate,
+)
+from vllm_torchtpu.roofline.modules import pass_costs
+from vllm_torchtpu.roofline.partition import (
+    PpStageOptions,
+    pp_stage_breakdowns,
+    pp_stage_kv_parts,
+    pp_stage_per_stage_breakdowns,
+    scale_pp_stage_floor,
+    stage_slice_geometry,
 )
 from vllm_torchtpu.roofline.solver import (
     EXAMPLE_SCENARIOS,
@@ -69,8 +81,14 @@ from vllm_torchtpu.roofline.solver import (
     _eval_pp_step_serial,
     _find_prefill_options,
     _SolveContext,
+    _steady_state_batch_cap_phys,
     is_valid_gdn_degree,
 )
+from vllm_torchtpu.roofline.step import combine_modules
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+    from pathlib import Path
 
 
 def _check_mixed_prefill_dp2(chip: rf.ChipSpec) -> None:
@@ -1727,7 +1745,7 @@ _DISAGG_RATIO_OSL = 512
 _DISAGG_RATIO_CONC = 128
 _DISAGG_MAX_INSTANCES_SIX = 6
 _MIN_CLAMPED_DECODE_INSTANCES = 3
-_REACHABLE_AT_C1_UNMET_AT_C128_TPOT_MS = 20.0
+_REACHABLE_AT_C1_UNMET_AT_C128_TPOT_MS = 12.0
 
 
 def test_cli_pairs_max_instances_and_kv_offload_gb(
@@ -2346,19 +2364,27 @@ def test_mixed_pp_gt_one_uses_clamped_chunk_count_for_ttft() -> None:
 
     expected_pp_factor = 1.0 + float(target_pp_degree - 1) / float(clamped_chunks)
     parallel = pool_to_parallel(candidate.decode_pool)
-    prefill_floor = rf.step_floor(
+    pp_part = (
+        candidate.decode_pool.pp_layer_partition
+        if candidate.decode_pool.pp_layer_partition is not None
+        else (bundle.geometry.num_layers // target_pp_degree,) * target_pp_degree
+    )
+    prefill_floor = scale_pp_stage_floor(
         bundle.geometry,
         tpu_chip,
         parallel,
-        rf.StepShape(
-            batch=0,
-            rows_per_seq=0,
-            context=0,
-            state_writes=0,
-            prefill_tokens=scenario.isl,
-            prefix_hit_rate=effective_hit_rate,
+        (
+            rf.StepShape(
+                batch=0,
+                rows_per_seq=0,
+                context=0,
+                state_writes=0,
+                prefill_tokens=scenario.isl,
+                prefix_hit_rate=effective_hit_rate,
+            ),
+            rf.FloorOptions(dtypes=bundle.dtypes, topology=topology),
         ),
-        rf.FloorOptions(dtypes=bundle.dtypes, topology=topology),
+        pp_part,
     )
     eval_context = _SolveContext(
         geometry=bundle.geometry,
@@ -2449,7 +2475,7 @@ def test_no_feasible_layout_warning_when_prefill_fits_but_decode_empty(
         SolveOptions(
             mode=serving_mode,
             max_chips=8,
-            hbm_reserve_gb=6.1,
+            hbm_reserve_gb=6.6,
             topologies=(rf.TOPOLOGIES["2x2x1"],),
             include_pairs=include_pairs,
         ),
@@ -2474,22 +2500,62 @@ def _hand_prefill_effective_hit(
 ) -> float:
     """Compute prefill effective prefix hit rate using isl-only working set."""
     parallel = pool_to_parallel(pool)
-    breakdown = hbm_breakdown_per_core_bytes(
-        bundle.geometry, bundle.dtypes, parallel, SeqKvLayout(1, 0), chip=chip
-    )
-    w_base_b = hbm_footprint_per_core_bytes(
-        bundle.geometry, bundle.dtypes, parallel, SeqKvLayout(0, 0), chip=chip
-    )
-    kv_tok, fixed_seq = kv_bytes_per_core_parts(
-        bundle.geometry,
-        bundle.dtypes,
-        parallel,
-        scenario.isl,
-        physical=False,
-        chip=chip,
-    )
     hbm_limit_b = max(0.0, float(chip.hbm_bytes) - hbm_reserve_gb * UNIT_GIGA)
-    avail_b = max(0.0, hbm_limit_b - w_base_b - breakdown.state - fixed_seq)
+    if parallel.pp > 1:
+        pp_part = pool.pp_layer_partition
+        if pp_part is None:
+            even_cap = max(1, math.ceil(bundle.geometry.num_layers / parallel.pp))
+            pp_part, stage_bd, _, pp_ok = pp_stage_breakdowns(
+                bundle.geometry,
+                bundle.dtypes,
+                parallel,
+                (scenario.isl, 1),
+                options=PpStageOptions(max_stage_layers=even_cap),
+                chip=chip,
+            )
+            if not pp_ok or stage_bd.total > hbm_limit_b:
+                pp_part, _, _, _ = pp_stage_breakdowns(
+                    bundle.geometry,
+                    bundle.dtypes,
+                    parallel,
+                    (scenario.isl, 1),
+                    options=PpStageOptions(),
+                    chip=chip,
+                )
+        per_stage = pp_stage_per_stage_breakdowns(
+            bundle.geometry,
+            bundle.dtypes,
+            parallel,
+            (scenario.isl, 1),
+            pp_part,
+            chip=chip,
+        )
+        w_base_b = max(bd.weights for bd in per_stage)
+        state_b = max(bd.state for bd in per_stage)
+        kv_tok, fixed_seq = pp_stage_kv_parts(
+            bundle.geometry,
+            bundle.dtypes,
+            parallel,
+            (pp_part, scenario.isl),
+            chip=chip,
+        )
+    else:
+        breakdown = hbm_breakdown_per_core_bytes(
+            bundle.geometry, bundle.dtypes, parallel, SeqKvLayout(1, 0), chip=chip
+        )
+        w_base_b = hbm_footprint_per_core_bytes(
+            bundle.geometry, bundle.dtypes, parallel, SeqKvLayout(0, 0), chip=chip
+        )
+        state_b = breakdown.state
+        kv_tok, fixed_seq = kv_bytes_per_core_parts(
+            bundle.geometry,
+            bundle.dtypes,
+            parallel,
+            scenario.isl,
+            physical=False,
+            chip=chip,
+        )
+    avail_b = max(0.0, hbm_limit_b - w_base_b - state_b - fixed_seq)
     cap_tokens = avail_b / kv_tok if kv_tok > 0.0 else math.inf
     ws_batch = max(
         1,
@@ -2591,11 +2657,25 @@ def test_disagg_prefill_working_set_uses_isl_only() -> None:
         assert target_pt.effective_prefix_hit_rate == pytest.approx(
             target_hit, abs=1e-6
         )
+        unclamped_at_one = [
+            pt
+            for pt in plan.candidates
+            if pt.prefill_pool is not None
+            and pt.prefill_pool.tp == target_tp
+            and pt.prefill_pool.dp == target_dp
+            and pt.prefill_pool.ep == target_ep
+            and pt.prefill_pool.pp == target_pp
+            and pt.prefill_pool.kv_split == _EXPECTED_TWO_INSTANCES
+        ]
+        assert unclamped_at_one
+        unclamped_pt = unclamped_at_one[0]
+        assert unclamped_pt.effective_prefix_hit_rate is not None
         if turns == 1.0:
-            assert target_pt.effective_prefix_hit_rate == pytest.approx(0.9, abs=1e-6)
+            assert unclamped_pt.effective_prefix_hit_rate == pytest.approx(
+                scenario.prefix_hit_rate, abs=1e-6
+            )
         else:
-            assert target_pt.effective_prefix_hit_rate is not None
-            assert target_pt.effective_prefix_hit_rate < scenario.prefix_hit_rate
+            assert unclamped_pt.effective_prefix_hit_rate < scenario.prefix_hit_rate
 
 
 def test_prefill_pool_records_clamp_prefix_hit_per_concurrency() -> None:
@@ -3100,19 +3180,22 @@ def test_disagg_clamped_pp_prefill_floor_matches_bound_ttft() -> None:
         assert record.effective_prefix_hit_rate is not None
         assert record.ttft_floor_ms is not None
         pool_parallel = pool_to_parallel(record.pool, topology)
-        step_result = step_floor(
+        prefill_shape = StepShape(
+            batch=0,
+            rows_per_seq=0,
+            context=0,
+            state_writes=0,
+            prefill_tokens=scenario.isl,
+            prefix_hit_rate=record.effective_prefix_hit_rate,
+        )
+        floor_opts = FloorOptions(dtypes=bundle.dtypes, topology=topology)
+        uniform_part = (bundle.geometry.num_layers // record.pool.pp,) * record.pool.pp
+        step_result = scale_pp_stage_floor(
             bundle.geometry,
             chip,
             pool_parallel,
-            StepShape(
-                batch=0,
-                rows_per_seq=0,
-                context=0,
-                state_writes=0,
-                prefill_tokens=scenario.isl,
-                prefix_hit_rate=record.effective_prefix_hit_rate,
-            ),
-            FloorOptions(dtypes=bundle.dtypes, topology=topology),
+            (prefill_shape, floor_opts),
+            uniform_part,
         )
         eff_isl = max(
             1, math.ceil((1.0 - record.effective_prefix_hit_rate) * scenario.isl)
@@ -3849,3 +3932,1527 @@ def test_pool_physical_batch_cap_matches_standalone_bound_apis() -> None:
     rec_phys_cap = dec_rec.pool.physical_batch_cap
     assert rec_phys_cap is not None
     assert rec_phys_cap >= (dec_rec.pool.resident_batch_cap or 0)
+
+
+def _hybrid_layer_config(
+    fixture_name: str,
+    layer_types: list[str],
+) -> dict[str, object]:
+    """Derive a small hybrid layer-type variant from a locked HF checkpoint."""
+    base_cfg = load_locked_config(fixture_name)
+    raw_text = base_cfg["text_config"]
+    assert isinstance(raw_text, dict)
+    text_cfg = dict(raw_text)
+    text_cfg.pop("full_attention_interval", None)
+    text_cfg["num_hidden_layers"] = len(layer_types)
+    text_cfg["layer_types"] = layer_types
+    return {**base_cfg, "text_config": text_cfg}
+
+
+def _pair_shape_key(pt: rf.ParetoPoint) -> tuple[object, ...]:
+    """Return layout key matching prefill and decode pools across chip specs."""
+    p_pool = pt.prefill_pool
+    d_pool = pt.decode_pool
+    pre_key: tuple[object, ...] | None = (
+        (
+            p_pool.tp,
+            p_pool.ep,
+            p_pool.pp,
+            p_pool.pcp,
+            p_pool.kv_split,
+            p_pool.moe_dispatch,
+        )
+        if p_pool is not None
+        else None
+    )
+    return (
+        pre_key,
+        (
+            d_pool.tp,
+            d_pool.ep,
+            d_pool.pp,
+            d_pool.pcp,
+            d_pool.kv_split,
+            d_pool.moe_dispatch,
+        ),
+    )
+
+
+def test_uneven_pp_scales_hybrid_kv_by_exact_stage_attention_layers() -> None:
+    """Uneven PP hybrid KV uses exact stage full-attention layers, not layer ratio."""
+    asym_cfg = _hybrid_layer_config(
+        "qwen3_5_397b_fp8.json",
+        ["linear_attention"] * 6 + ["full_attention"] * 2,
+    )
+    geometry = rf.from_hf_config(asym_cfg)
+    dtypes = rf.dtypes_from_hf_config(asym_cfg)
+    par_pp2 = rf.Parallel(tp=1, pp=2, moe="tp_slice", ranks_per_chip=2)
+    lin_stage, fix_stage = rf.pp_stage_kv_parts(
+        geometry, dtypes, par_pp2, ((7, 1), 4096), chip=rf.CHIPS["tpu7x"]
+    )
+    lin_even, _ = rf.kv_bytes_per_core_parts(
+        geometry, dtypes, par_pp2, 4096, chip=rf.CHIPS["tpu7x"]
+    )
+    assert lin_stage == pytest.approx(lin_even, rel=1e-9)
+    assert fix_stage == 0.0
+    skewed_cfg = _hybrid_layer_config(
+        "qwen3_5_397b_fp8.json",
+        ["full_attention"] * 2 + ["linear_attention"] * 6,
+    )
+    skewed_geom = rf.from_hf_config(skewed_cfg)
+    lin_skewed, _ = rf.pp_stage_kv_parts(
+        skewed_geom, dtypes, par_pp2, ((3, 5), 4096), chip=rf.CHIPS["tpu7x"]
+    )
+    assert lin_skewed == pytest.approx(2.0 * lin_even, rel=1e-9)
+
+
+@pytest.mark.parametrize("fixture_name", list(LOCKED_FIXTURE_FILES))
+def test_disagg_dcn_and_pcie_offload_affect_ttft_on_locked_fixtures(
+    fixture_name: str,
+) -> None:
+    """Verify DCN bandwidth and host PCIe offload affect disagg and mixed TTFT."""
+    bundle = load_locked_bundle(fixture_name)
+    geometry = bundle.geometry
+    dtypes = bundle.dtypes
+    chip = rf.CHIPS["tpu7x"]
+    fast_pcie, custom_topos = rf.load_chip_spec(
+        {
+            "schema_version": rf.constants.CHIP_SPEC_SCHEMA,
+            "provenance": "public_spec",
+            "name": "fast_pcie_test",
+            "base": "tpu7x",
+            "pcie_bw": 64.0e9,
+            "topologies": [{"name": "2x2x1", "chip_axes": [2, 2, 1]}],
+        }
+    )
+    slow_pcie, _ = rf.load_chip_spec(
+        {
+            "schema_version": rf.constants.CHIP_SPEC_SCHEMA,
+            "provenance": "public_spec",
+            "name": "slow_pcie_test",
+            "base": "tpu7x",
+            "pcie_bw": 2.0e9,
+            "topologies": [{"name": "2x2x1", "chip_axes": [2, 2, 1]}],
+        }
+    )
+    topo = custom_topos["2x2x1"]
+    scen_off = rf.TrafficScenario(
+        name="offload-pcie-mixed-and-disagg",
+        isl=32768,
+        osl=256,
+        prefix_hit_rate=0.95,
+        accept_len=1.0,
+        think_time_s=0.0,
+        concurrencies=(128,),
+        kv_working_set_turns=40.0,
+        kv_offload_gb=128.0,
+    )
+    plan_fast = rf.solve_serving_plan(
+        geometry,
+        dtypes,
+        fast_pcie,
+        scen_off,
+        SolveOptions(mode="mixed", max_chips=4, topologies=(topo,)),
+    )
+    plan_slow_pcie = rf.solve_serving_plan(
+        geometry,
+        dtypes,
+        slow_pcie,
+        scen_off,
+        SolveOptions(mode="mixed", max_chips=4, topologies=(topo,)),
+    )
+    assert plan_fast.recommended is not None
+    slow_mixed_by_key = {_pair_shape_key(pt): pt for pt in plan_slow_pcie.candidates}
+    assert any(
+        _pair_shape_key(pt) in slow_mixed_by_key
+        and slow_mixed_by_key[_pair_shape_key(pt)].est_ttft_ms > pt.est_ttft_ms
+        for pt in plan_fast.candidates
+    )
+
+    disagg_off_opts = SolveOptions(
+        mode="disagg",
+        max_chips=8,
+        topologies=(topo,),
+        prefill_topology="2x2x1",
+        decode_topology="2x2x1",
+        pd_ratio=(1, 1),
+        include_pairs=True,
+    )
+    disagg_fast_pcie = rf.solve_serving_plan(
+        geometry, dtypes, fast_pcie, scen_off, disagg_off_opts
+    )
+    disagg_slow_pcie = rf.solve_serving_plan(
+        geometry, dtypes, slow_pcie, scen_off, disagg_off_opts
+    )
+    assert disagg_fast_pcie.recommended is not None
+    slow_disagg_by_key = {_pair_shape_key(pt): pt for pt in disagg_slow_pcie.candidates}
+    slow_disagg_match = slow_disagg_by_key[
+        _pair_shape_key(disagg_fast_pcie.recommended)
+    ]
+    assert slow_disagg_match.est_ttft_ms > disagg_fast_pcie.recommended.est_ttft_ms
+
+    # Single-request concurrency isolates DCN KV migration from MLA/MSA queueing.
+    scen_dcn = rf.TrafficScenario(
+        name="fixture-dcn",
+        isl=8192,
+        osl=256,
+        prefix_hit_rate=0.0,
+        accept_len=1.0,
+        think_time_s=0.0,
+        concurrencies=(1,),
+        kv_working_set_turns=1.0,
+    )
+    topo_tpu = rf.TOPOLOGIES["2x2x1"]
+    disagg_dcn_opts = SolveOptions(
+        mode="disagg",
+        max_chips=8,
+        topologies=(topo_tpu,),
+        prefill_topology="2x2x1",
+        decode_topology="2x2x1",
+        pd_ratio=(1, 1),
+        include_pairs=True,
+    )
+    disagg_fast = rf.solve_serving_plan(
+        geometry, dtypes, chip, scen_dcn, disagg_dcn_opts
+    )
+    disagg_slow_dcn = rf.solve_serving_plan(
+        geometry,
+        dtypes,
+        dc_replace(chip, dcn_bw=1.0e9),
+        scen_dcn,
+        disagg_dcn_opts,
+    )
+    assert disagg_fast.recommended is not None
+    slow_dcn_by_key = {_pair_shape_key(pt): pt for pt in disagg_slow_dcn.candidates}
+    slow_dcn_match = slow_dcn_by_key[_pair_shape_key(disagg_fast.recommended)]
+    assert slow_dcn_match.est_ttft_ms > disagg_fast.recommended.est_ttft_ms
+
+
+def test_stage_signature_distinguishes_swapped_hybrid_pairings_and_ple() -> None:
+    """Verify uneven PP pricing distinguishes swapped pairings and PLE placement."""
+    bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    chip = rf.CHIPS["tpu7x"]
+    topo = rf.TOPOLOGIES["2x2x1"]
+    geom_base = dc_replace(
+        bundle.geometry,
+        num_layers=4,
+        layer_types=(
+            "full_attention",
+            "linear_attention",
+            "linear_attention",
+            "full_attention",
+        ),
+        ffn_kinds=("moe", "dense", "moe", "dense"),
+        n_moe_layers=2,
+        n_dense_layers=2,
+        ple_dim=256,
+        ple_layer_ids=(0, 1),
+    )
+    geom_split_ple = dc_replace(geom_base, ple_layer_ids=(0, 3))
+    geom_no_ple = dc_replace(geom_base, ple_dim=0, ple_layer_ids=())
+    geom_swapped = dc_replace(
+        geom_no_ple,
+        layer_types=(
+            "full_attention",
+            "full_attention",
+            "linear_attention",
+            "linear_attention",
+        ),
+        ffn_kinds=("dense", "dense", "moe", "moe"),
+    )
+    geom_swapped_rev = dc_replace(
+        geom_swapped,
+        layer_types=(
+            "linear_attention",
+            "linear_attention",
+            "full_attention",
+            "full_attention",
+        ),
+    )
+    par_pp2 = rf.Parallel(
+        tp=4, pp=2, ep=4, moe="ep", ranks_per_chip=topo.cores_per_chip
+    )
+    shape = rf.StepShape(batch=0, rows_per_seq=0, prefill_tokens=2048)
+    opts = FloorOptions(dtypes=bundle.dtypes, topology=topo)
+    sf_base = rf.scale_pp_stage_floor(
+        geom_base, chip, par_pp2, (shape, opts), (2, 2), reduce="max"
+    )
+    sf_split_ple = rf.scale_pp_stage_floor(
+        geom_split_ple, chip, par_pp2, (shape, opts), (2, 2), reduce="max"
+    )
+    sf_no_ple = rf.scale_pp_stage_floor(
+        geom_no_ple, chip, par_pp2, (shape, opts), (2, 2), reduce="max"
+    )
+    assert sf_base.serial_estimate_s > sf_split_ple.serial_estimate_s
+    assert sf_split_ple.serial_estimate_s > sf_no_ple.serial_estimate_s
+
+    sf_head_only = rf.scale_pp_stage_floor(
+        geom_swapped, chip, par_pp2, (shape, opts), (2, 2), reduce="max"
+    )
+    sf_rev = rf.scale_pp_stage_floor(
+        geom_swapped_rev, chip, par_pp2, (shape, opts), (2, 2), reduce="max"
+    )
+    assert sf_head_only.serial_estimate_s != pytest.approx(
+        sf_rev.serial_estimate_s, rel=1e-9
+    )
+
+
+@pytest.mark.parametrize("fixture_name", list(LOCKED_FIXTURE_FILES))
+def test_uneven_pp_decode_sum_and_max_bounds_and_last_stage_handoff(
+    fixture_name: str,
+) -> None:
+    """Verify uneven PP decode uses sum/max stage floors and skips last-stage P2P."""
+    bundle = load_locked_bundle(fixture_name)
+    geometry = bundle.geometry
+    dtypes = bundle.dtypes
+    chip = rf.CHIPS["tpu7x"]
+    topo = rf.TOPOLOGIES["2x2x2"]
+    pp_part = (
+        geometry.num_layers // 2 + 2,
+        geometry.num_layers - (geometry.num_layers // 2 + 2),
+    )
+    par_pp2 = rf.Parallel(
+        tp=4, pp=2, ep=4, moe="ep", ranks_per_chip=topo.cores_per_chip
+    )
+    opts = FloorOptions(dtypes=dtypes, topology=topo)
+    shape_b1 = rf.StepShape(batch=1, context=2176)
+    shape_b4 = rf.StepShape(batch=4, context=2176)
+    sf_sum_b2 = rf.scale_pp_stage_floor(
+        geometry,
+        chip,
+        par_pp2,
+        (rf.StepShape(batch=2, context=2176), opts),
+        pp_part,
+        reduce="sum",
+    )
+    sf_max_b4 = rf.scale_pp_stage_floor(
+        geometry, chip, par_pp2, (shape_b4, opts), pp_part, reduce="max"
+    )
+    sf_sum_b1 = rf.scale_pp_stage_floor(
+        geometry, chip, par_pp2, (shape_b1, opts), pp_part, reduce="sum"
+    )
+    assert sf_sum_b1.hard_floor_s > sf_max_b4.hard_floor_s / 2.0
+    assert sf_sum_b2.serial_estimate_s > sf_max_b4.serial_estimate_s
+
+    # Last stage sends no activation tensor across PP handoff.
+    stage_shape = rf.StepShape(batch=0, rows_per_seq=0, prefill_tokens=4096)
+    last_heavy_part = (1, geometry.num_layers - 1)
+    sf_last_heavy = rf.scale_pp_stage_floor(
+        geometry, chip, par_pp2, (stage_shape, opts), last_heavy_part, reduce="max"
+    )
+    assert not any(mod.name == "pp_p2p" for mod in sf_last_heavy.modules)
+
+
+def _assert_gibi_capacity_delta(
+    geometry: rf.geometry.ModelGeometry,
+    dtypes: rf.Dtypes,
+    chip: rf.ChipSpec,
+    topo: rf.SliceTopology,
+) -> None:
+    """Assert 64 GiB offload increases token capacity using UNIT_GIBI, not UNIT_GIGA."""
+    scen_base = rf.TrafficScenario(
+        name="offload-gibi-base",
+        isl=4096,
+        osl=128,
+        prefix_hit_rate=0.5,
+        accept_len=1.0,
+        think_time_s=0.0,
+        concurrencies=(4,),
+        kv_working_set_turns=1.0,
+        kv_offload_gb=0.0,
+    )
+    offload_gb = 64.0
+    scen_off = dc_replace(scen_base, name="offload-gibi-64", kv_offload_gb=offload_gb)
+    mixed_opts = SolveOptions(mode="mixed", max_chips=4, topologies=(topo,))
+    plan_base = rf.solve_serving_plan(geometry, dtypes, chip, scen_base, mixed_opts)
+    plan_off = rf.solve_serving_plan(geometry, dtypes, chip, scen_off, mixed_opts)
+    base_pp1_by_key = {
+        _pair_shape_key(pt): pt
+        for pt in plan_base.candidates
+        if pt.decode_pool.pp == 1 and pt.kv_cache_capacity_tokens is not None
+    }
+    off_pp1_by_key = {
+        _pair_shape_key(pt): pt
+        for pt in plan_off.candidates
+        if pt.decode_pool.pp == 1 and pt.kv_cache_capacity_tokens is not None
+    }
+    matched_pp1 = sorted(set(base_pp1_by_key) & set(off_pp1_by_key), key=str)
+    assert matched_pp1
+    pt_base = base_pp1_by_key[matched_pp1[0]]
+    pt_off = off_pp1_by_key[matched_pp1[0]]
+    assert pt_base.kv_cache_capacity_tokens is not None
+    assert pt_off.kv_cache_capacity_tokens is not None
+    par_pp1 = pool_to_parallel(pt_base.decode_pool)
+    kv_per_tok, _ = rf.kv_bytes_per_core_parts(
+        geometry,
+        dtypes,
+        par_pp1,
+        scen_base.isl + scen_base.osl,
+        physical=False,
+        chip=chip,
+    )
+    expected_gibi_delta = (offload_gb * UNIT_GIBI / float(topo.num_cores)) / kv_per_tok
+    expected_giga_delta = (offload_gb * UNIT_GIGA / float(topo.num_cores)) / kv_per_tok
+    actual_delta = float(
+        pt_off.kv_cache_capacity_tokens - pt_base.kv_cache_capacity_tokens
+    )
+    token_round_tol = 2.0
+    assert abs(actual_delta - expected_gibi_delta) <= token_round_tol
+    assert abs(actual_delta - expected_giga_delta) > 0.05 * expected_gibi_delta
+
+
+def _assert_dp_pcie_offload_scaling(
+    geometry: rf.geometry.ModelGeometry,
+    dtypes: rf.Dtypes,
+    chip: rf.ChipSpec,
+    topo: rf.SliceTopology,
+) -> None:
+    """Assert dp=2 prefill PCIe offload preserves per-chip throughput vs dp=1."""
+    slow_pcie_chip = dc_replace(chip, pcie_bw=4.0e9, dcn_bw=1.0e15)
+    fast_pcie_chip = dc_replace(chip, pcie_bw=1.0e15, dcn_bw=1.0e15)
+    scen_dp1 = rf.TrafficScenario(
+        name="offload-dp1",
+        isl=16384,
+        osl=1,
+        prefix_hit_rate=0.95,
+        accept_len=1.0,
+        think_time_s=0.0,
+        concurrencies=(64,),
+        kv_working_set_turns=80.0,
+        kv_offload_gb=128.0,
+    )
+    scen_dp2 = dc_replace(
+        scen_dp1, name="offload-dp2", concurrencies=(128,), kv_offload_gb=256.0
+    )
+    opts_dp1 = SolveOptions(
+        mode="disagg",
+        max_chips=8,
+        topologies=(topo,),
+        prefill_topology="2x2x1",
+        decode_topology="2x2x1",
+        pd_ratio=(1, 1),
+        include_pairs=True,
+    )
+    plan_dp1 = rf.solve_serving_plan(
+        geometry, dtypes, slow_pcie_chip, scen_dp1, opts_dp1
+    )
+    plan_dp1_fast = rf.solve_serving_plan(
+        geometry, dtypes, fast_pcie_chip, scen_dp1, opts_dp1
+    )
+    topo_2 = rf.TOPOLOGIES["2x2x2"]
+    plan_dp2 = rf.solve_serving_plan(
+        geometry,
+        dtypes,
+        slow_pcie_chip,
+        scen_dp2,
+        SolveOptions(
+            mode="disagg",
+            max_chips=16,
+            topologies=(topo_2,),
+            prefill_topology="2x2x2",
+            decode_topology="2x2x2",
+            pd_ratio=(1, 1),
+            include_pairs=True,
+        ),
+    )
+    map_dp1 = {
+        _pair_shape_key(pt): pt
+        for pt in plan_dp1.candidates
+        if pt.prefill_pool is not None
+        and pt.prefill_pool.dp == 1
+        and pt.prefill_pool.pp == 1
+        and pt.decode_pool.dp == 1
+        and pt.decode_pool.pp == 1
+    }
+    map_dp1_fast = {
+        _pair_shape_key(pt): pt
+        for pt in plan_dp1_fast.candidates
+        if pt.prefill_pool is not None
+        and pt.prefill_pool.dp == 1
+        and pt.prefill_pool.pp == 1
+        and pt.decode_pool.dp == 1
+        and pt.decode_pool.pp == 1
+    }
+    dp_two = 2
+    map_dp2 = {
+        _pair_shape_key(pt): pt
+        for pt in plan_dp2.candidates
+        if pt.prefill_pool is not None
+        and pt.prefill_pool.dp == dp_two
+        and pt.prefill_pool.pp == 1
+        and pt.decode_pool.dp == dp_two
+        and pt.decode_pool.pp == 1
+    }
+    pcie_bound_keys = [
+        key
+        for key in sorted(set(map_dp1) & set(map_dp2) & set(map_dp1_fast), key=str)
+        if map_dp1[key].token_throughput_per_chip
+        < map_dp1_fast[key].token_throughput_per_chip * (1.0 - 1e-4)
+    ]
+    assert pcie_bound_keys, "No prefill-PCIe-bottlenecked candidate matched."
+    sample_key = pcie_bound_keys[0]
+    cand_dp1 = map_dp1[sample_key]
+    cand_dp2 = map_dp2[sample_key]
+    assert cand_dp2.token_throughput_per_chip == pytest.approx(
+        cand_dp1.token_throughput_per_chip, rel=1e-5
+    )
+
+
+@pytest.mark.parametrize("fixture_name", list(LOCKED_FIXTURE_FILES))
+def test_offload_gibi_unit_consistency_dp_pcie_scaling_and_negative_rejection(
+    fixture_name: str,
+) -> None:
+    """Verify UNIT_GIBI parity across pools, dp PCIe scaling, and invalid offload."""
+    bundle = load_locked_bundle(fixture_name)
+    geometry = bundle.geometry
+    dtypes = bundle.dtypes
+    chip = rf.CHIPS["tpu7x"]
+    topo = rf.TOPOLOGIES["2x2x1"]
+
+    for bad_gb in (-1.0, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="kv_offload_gb"):
+            rf.TrafficScenario(
+                name="bad-offload",
+                isl=4096,
+                osl=128,
+                prefix_hit_rate=0.5,
+                accept_len=1.0,
+                think_time_s=0.0,
+                concurrencies=(4,),
+                kv_working_set_turns=1.0,
+                kv_offload_gb=bad_gb,
+            )
+
+    _assert_gibi_capacity_delta(geometry, dtypes, chip, topo)
+
+    scenario = rf.TrafficScenario(
+        name="offload-gibi-check",
+        isl=16384,
+        osl=256,
+        prefix_hit_rate=0.95,
+        accept_len=1.0,
+        think_time_s=0.0,
+        concurrencies=(32,),
+        kv_working_set_turns=20.0,
+        kv_offload_gb=128.0,
+    )
+    disagg_plan = rf.solve_serving_plan(
+        geometry,
+        dtypes,
+        chip,
+        scenario,
+        SolveOptions(
+            mode="disagg",
+            max_chips=8,
+            topologies=(topo,),
+            prefill_topology="2x2x1",
+            decode_topology="2x2x1",
+            pd_ratio=(1, 1),
+            include_pairs=True,
+        ),
+    )
+    assert disagg_plan.decode_pools
+    assert all(
+        rec.pool.kv_offload_gb == pytest.approx(128.0)
+        for rec in disagg_plan.decode_pools
+    )
+    assert disagg_plan.candidates
+    assert all(
+        pt.decode_pool.kv_offload_gb == pytest.approx(128.0)
+        for pt in disagg_plan.candidates
+    )
+    _assert_dp_pcie_offload_scaling(geometry, dtypes, chip, topo)
+
+
+def test_swa_only_pcie_offload_charges_nonzero_read_latency() -> None:
+    """Verify SWA-only models with spilled KV pay nonzero PCIe read time."""
+    bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    swa_geom = dc_replace(
+        bundle.geometry,
+        num_layers=8,
+        layer_types=("sliding_attention",) * 8,
+        sliding_window=1024,
+        ffn_kinds=("dense",) * 8,
+        n_moe_layers=0,
+        n_dense_layers=8,
+    )
+    chip = rf.CHIPS["tpu7x"]
+    topo = rf.TOPOLOGIES["2x2x1"]
+    scenario = rf.TrafficScenario(
+        name="swa-offload",
+        isl=4096,
+        osl=128,
+        prefix_hit_rate=0.95,
+        accept_len=1.0,
+        think_time_s=0.0,
+        concurrencies=(256,),
+        kv_working_set_turns=50.0,
+        kv_offload_gb=128.0,
+    )
+    # Use a constrained HBM budget so SWA fixed-window KV spills to host offload.
+    small_hbm = dc_replace(chip, hbm_bytes=int(4.0 * float(UNIT_GIGA)))
+    plan_fast = rf.solve_serving_plan(
+        swa_geom,
+        bundle.dtypes,
+        dc_replace(small_hbm, pcie_bw=64.0e9),
+        scenario,
+        SolveOptions(mode="mixed", max_chips=4, topologies=(topo,), hbm_reserve_gb=0.0),
+    )
+    plan_slow = rf.solve_serving_plan(
+        swa_geom,
+        bundle.dtypes,
+        dc_replace(small_hbm, pcie_bw=1.0e9),
+        scenario,
+        SolveOptions(mode="mixed", max_chips=4, topologies=(topo,), hbm_reserve_gb=0.0),
+    )
+    assert plan_fast.recommended is not None
+    assert plan_slow.recommended is not None
+    assert plan_slow.recommended.est_ttft_ms > plan_fast.recommended.est_ttft_ms
+
+
+def test_pp_partition_replicates_tied_embeddings_on_last_stage() -> None:
+    """Verify tied embeddings are charged on both first and last stage when pp > 1."""
+    bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    tied_geom = dc_replace(
+        bundle.geometry,
+        num_layers=4,
+        layer_types=("full_attention",) * 4,
+        ffn_kinds=("dense",) * 4,
+        n_moe_layers=0,
+        n_dense_layers=4,
+        tie_word_embeddings=True,
+        mtp_layers=0,
+    )
+    untied_geom = dc_replace(tied_geom, tie_word_embeddings=False)
+    double_vocab_geom = dc_replace(tied_geom, vocab=tied_geom.vocab * 2)
+    par2 = rf.Parallel(tp=4, pp=2, ep=4, moe="ep", ranks_per_chip=2)
+    chip = rf.CHIPS["tpu7x"]
+    part_tied, peak_tied, last_tied, ok_tied = rf.pp_stage_breakdowns(
+        tied_geom, bundle.dtypes, par2, (1024, 1), chip=chip
+    )
+    part_untied, peak_untied, last_untied, ok_untied = rf.pp_stage_breakdowns(
+        untied_geom, bundle.dtypes, par2, (1024, 1), chip=chip
+    )
+    part_2v, peak_2v, last_2v, ok_2v = rf.pp_stage_breakdowns(
+        double_vocab_geom, bundle.dtypes, par2, (1024, 1), chip=chip
+    )
+    assert ok_tied
+    assert ok_untied
+    assert ok_2v
+    assert part_tied == (2, 2)
+    assert part_untied == (2, 2)
+    assert part_2v == (2, 2)
+    assert last_tied == pytest.approx(last_untied, rel=1e-9)
+    assert peak_tied.weights == pytest.approx(peak_untied.weights, rel=1e-9)
+    assert last_2v > last_tied
+    assert (last_2v - last_tied) == pytest.approx(
+        peak_2v.weights - peak_tied.weights, rel=1e-9
+    )
+
+
+def test_dcn_cli_override_updates_host_gbit_and_provenance(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify --dcn-gbit-per-s updates host rate, rejects 0, and sets provenance."""
+    bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    base_chip = rf.CHIPS["tpu7x"]
+    model_path = str(FIXTURES_DIR / "qwen3_5_397b_fp8.json")
+    rc_bad = cli.main(
+        [
+            "solve",
+            "--model",
+            model_path,
+            "--example-scenario",
+            "chat-8k1k",
+            "--max-chips",
+            "4",
+            "--dcn-gbit-per-s",
+            "0",
+        ]
+    )
+    assert rc_bad == _EXPECTED_TWO_INSTANCES
+    err_out = capsys.readouterr().err
+    assert "--dcn-gbit-per-s" in err_out
+
+    payload = run_cli_json(
+        capsys,
+        [
+            "solve",
+            "--model",
+            model_path,
+            "--example-scenario",
+            "chat-8k1k",
+            "--chip",
+            "tpu7x",
+            "--max-chips",
+            "4",
+            "--dcn-gbit-per-s",
+            "200",
+            "--kv-offload-gb",
+            "64",
+            "--json",
+        ],
+    )
+    assert payload["chip_spec"]["dcn_bw_overridden"] is True
+    assert payload["chip_spec"]["dcn_host_gbit_per_s"] == pytest.approx(
+        200.0 * float(base_chip.chips_per_host)
+    )
+    supplied = {
+        entry["flag"]: entry for entry in payload["provenance"]["supplied_values"]
+    }
+    assert "--kv-offload-gb" in supplied
+    assert supplied["--kv-offload-gb"]["value"] == pytest.approx(64.0)
+    assert "--dcn-gbit-per-s" in supplied
+    assert supplied["--dcn-gbit-per-s"]["value"] == pytest.approx(200.0)
+
+    # Custom chip spec with altered dcn_bw (no CLI flag) must not report CLI override.
+    custom_chip = dc_replace(base_chip, dcn_bw=base_chip.dcn_bw * 0.5)
+    assert custom_chip.dcn_bw_overridden is False
+    scen = rf.TrafficScenario(
+        name="prov-dcn-offload",
+        isl=4096,
+        osl=128,
+        prefix_hit_rate=0.5,
+        accept_len=1.0,
+        think_time_s=0.0,
+        concurrencies=(8,),
+        kv_working_set_turns=1.0,
+        kv_offload_gb=64.0,
+    )
+    plan_res = rf.solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        custom_chip,
+        scen,
+        SolveOptions(mode="mixed", max_chips=4, topologies=(rf.TOPOLOGIES["2x2x1"],)),
+    )
+    custom_payload = rf.build_solve_payload(
+        plan_res, chip=custom_chip, dtypes=bundle.dtypes
+    )
+    custom_flags = {
+        entry["flag"] for entry in custom_payload["provenance"]["supplied_values"]
+    }
+    assert "--dcn-gbit-per-s" not in custom_flags
+
+
+def test_decode_offload_rate_respects_per_replica_pcie_ceiling() -> None:
+    """Verify decode request rate scales offload latency across resident sequences."""
+    bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    slow_pcie_bw_bytes = 2.0e8
+    slow_chip, topos = rf.load_chip_spec(
+        {
+            "schema_version": rf.constants.CHIP_SPEC_SCHEMA,
+            "provenance": "public_spec",
+            "name": "slow_decode_pcie",
+            "base": "tpu7x",
+            "pcie_bw": slow_pcie_bw_bytes,
+            "topologies": [{"name": "2x2x1", "chip_axes": [2, 2, 1]}],
+        }
+    )
+    topo = topos["2x2x1"]
+    offload_gb = 256.0
+    scen = rf.TrafficScenario(
+        name="decode-pcie-batch-cap",
+        isl=16384,
+        osl=8,
+        prefix_hit_rate=0.95,
+        accept_len=1.0,
+        think_time_s=0.0,
+        concurrencies=(32,),
+        kv_working_set_turns=8.0,
+        kv_offload_gb=offload_gb,
+    )
+    pools_only = rf.solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        slow_chip,
+        scen,
+        SolveOptions(
+            mode="disagg",
+            max_chips=8,
+            topologies=(topo,),
+            decode_topology="2x2x1",
+            include_pairs=False,
+        ),
+    )
+    pcie_core_bw = slow_chip.pcie_bw / float(slow_chip.cores_per_chip)
+    offload_b_core = (offload_gb * UNIT_GIGA) / float(topo.num_cores)
+    checked_offload_pools = 0
+    for rec in pools_only.decode_pools:
+        par = pool_to_parallel(rec.pool)
+        res_batch = rec.pool.resident_batch_cap
+        assert res_batch is not None
+        assert rec.effective_prefix_hit_rate is not None
+        w_base_b = hbm_footprint_per_core_bytes(
+            bundle.geometry, bundle.dtypes, par, SeqKvLayout(0, 0), chip=slow_chip
+        )
+        kv_per_tok, fixed_seq = kv_bytes_per_core_parts(
+            bundle.geometry,
+            bundle.dtypes,
+            par,
+            scen.isl + scen.osl,
+            physical=False,
+            chip=slow_chip,
+        )
+        ws_batch = max(1, math.ceil(scen.concurrencies[0] / max(1, par.dp)))
+        _, h_hbm = kv_capacity_and_hit_rate(
+            bundle.geometry,
+            bundle.dtypes,
+            par,
+            res_batch,
+            KvFitInput(
+                working_set_batch=ws_batch,
+                ctx_full=scen.isl + scen.osl,
+                hbm_limit_b=float(slow_chip.hbm_bytes),
+                w_base_b=w_base_b,
+                b_kv_phys_core=kv_per_tok,
+                offload_b_per_core=0.0,
+                prefix_hit_rate=scen.prefix_hit_rate,
+                kv_working_set_turns=scen.kv_working_set_turns,
+                fixed_kv_per_seq_bytes=fixed_seq,
+            ),
+            chip=slow_chip,
+        )
+        spilled_frac = max(0.0, rec.effective_prefix_hit_rate - h_hbm)
+        if spilled_frac <= 0.0:
+            continue
+        checked_offload_pools += 1
+        pcie_d_s = spilled_frac * float(scen.isl) * kv_per_tok / pcie_core_bw
+        link_cap_req_s = float(max(1, par.dp)) / pcie_d_s
+        assert rec.request_rate_per_instance <= link_cap_req_s * (1.0 + 1e-6)
+    assert checked_offload_pools >= 1
+
+    for osl_len in (8, 1):
+        pair_scen = dc_replace(scen, osl=osl_len)
+        paired = rf.solve_serving_plan(
+            bundle.geometry,
+            bundle.dtypes,
+            slow_chip,
+            pair_scen,
+            SolveOptions(
+                mode="disagg",
+                max_chips=8,
+                topologies=(topo,),
+                prefill_topology="2x2x1",
+                decode_topology="2x2x1",
+                pd_ratio=(1, 1),
+                include_pairs=True,
+            ),
+        )
+        assert paired.candidates
+        for pt in paired.candidates[:16]:
+            assert pt.decode_effective_prefix_hit_rate is not None
+            dec_pool = pt.decode_pool
+            par_d = pool_to_parallel(dec_pool)
+            res_b = dec_pool.resident_batch_cap
+            assert res_b is not None
+            w_base_d = hbm_footprint_per_core_bytes(
+                bundle.geometry, bundle.dtypes, par_d, SeqKvLayout(0, 0), chip=slow_chip
+            )
+            kv_tok_d, fix_d = kv_bytes_per_core_parts(
+                bundle.geometry,
+                bundle.dtypes,
+                par_d,
+                pair_scen.isl + pair_scen.osl,
+                physical=False,
+                chip=slow_chip,
+            )
+            ws_d = max(
+                1,
+                math.ceil(
+                    pair_scen.concurrencies[0]
+                    / max(1, dec_pool.instances * max(1, par_d.dp))
+                ),
+            )
+            _, h_hbm_d = kv_capacity_and_hit_rate(
+                bundle.geometry,
+                bundle.dtypes,
+                par_d,
+                res_b,
+                KvFitInput(
+                    working_set_batch=ws_d,
+                    ctx_full=pair_scen.isl + pair_scen.osl,
+                    hbm_limit_b=float(slow_chip.hbm_bytes),
+                    w_base_b=w_base_d,
+                    b_kv_phys_core=kv_tok_d,
+                    offload_b_per_core=0.0,
+                    prefix_hit_rate=pair_scen.prefix_hit_rate,
+                    kv_working_set_turns=pair_scen.kv_working_set_turns,
+                    fixed_kv_per_seq_bytes=fix_d,
+                ),
+                chip=slow_chip,
+            )
+            _, h_off_d = kv_capacity_and_hit_rate(
+                bundle.geometry,
+                bundle.dtypes,
+                par_d,
+                res_b,
+                KvFitInput(
+                    working_set_batch=ws_d,
+                    ctx_full=pair_scen.isl + pair_scen.osl,
+                    hbm_limit_b=float(slow_chip.hbm_bytes),
+                    w_base_b=w_base_d,
+                    b_kv_phys_core=kv_tok_d,
+                    offload_b_per_core=offload_b_core,
+                    prefix_hit_rate=pair_scen.prefix_hit_rate,
+                    kv_working_set_turns=pair_scen.kv_working_set_turns,
+                    fixed_kv_per_seq_bytes=fix_d,
+                ),
+                chip=slow_chip,
+            )
+            spilled_d = max(0.0, h_off_d - h_hbm_d)
+            if spilled_d <= 0.0:
+                continue
+            pcie_d_s = spilled_d * float(pair_scen.isl) * kv_tok_d / pcie_core_bw
+            link_cap_pair = float(max(1, dec_pool.instances * par_d.dp)) / pcie_d_s
+            assert pt.request_rate_qps <= link_cap_pair * (1.0 + 1e-6)
+
+
+def test_disagg_dcn_transfer_uses_decode_prefix_hit_rate_and_mtp_kv() -> None:
+    """Verify DCN transfer prices decode uncached tokens including MTP KV."""
+    bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    fast_dcn_bw = 1.0e12
+    slow_dcn_bw = 1.0e9
+    fast_chip, topos = rf.load_chip_spec(
+        {
+            "schema_version": rf.constants.CHIP_SPEC_SCHEMA,
+            "provenance": "public_spec",
+            "name": "fast_dcn_test",
+            "base": "tpu7x",
+            "dcn_bw": fast_dcn_bw,
+            "topologies": [{"name": "2x2x1", "chip_axes": [2, 2, 1]}],
+        }
+    )
+    slow_chip = dc_replace(fast_chip, dcn_bw=slow_dcn_bw)
+    topo = topos["2x2x1"]
+    scen = rf.TrafficScenario(
+        name="dcn-decode-hit-and-mtp",
+        isl=4096,
+        osl=12288,
+        prefix_hit_rate=0.92,
+        accept_len=3.0,
+        think_time_s=None,
+        concurrencies=(64,),
+        kv_working_set_turns=12.0,
+        spec_tokens=3,
+    )
+    opts = SolveOptions(
+        mode="disagg",
+        max_chips=8,
+        topologies=(topo,),
+        prefill_topology="2x2x1",
+        decode_topology="2x2x1",
+        pd_ratio=(1, 1),
+        include_pairs=True,
+    )
+    fast_plan = rf.solve_serving_plan(
+        bundle.geometry, bundle.dtypes, fast_chip, scen, opts
+    )
+    slow_plan = rf.solve_serving_plan(
+        bundle.geometry, bundle.dtypes, slow_chip, scen, opts
+    )
+    slow_by_key = {_pair_shape_key(pt): pt for pt in slow_plan.candidates}
+    min_hit_gap = 0.15
+    min_no_mtp_delta_ms = 0.1
+    min_pref_delta_ms = 1.0
+    max_checked_pairs = 5
+    verified_pairs = 0
+    for fast_pt in fast_plan.candidates:
+        dec_hit = fast_pt.decode_effective_prefix_hit_rate
+        pref_hit = fast_pt.effective_prefix_hit_rate
+        if dec_hit is None or pref_hit is None or (pref_hit - dec_hit) <= min_hit_gap:
+            continue
+        slow_pt = slow_by_key[_pair_shape_key(fast_pt)]
+        uncached_dec = max(0, math.ceil((1.0 - dec_hit) * scen.isl))
+        uncached_pref = max(0, math.ceil((1.0 - pref_hit) * scen.isl))
+        wire_dec_mtp = hbm_breakdown_per_core_bytes(
+            bundle.geometry,
+            bundle.dtypes,
+            rf.Parallel(tp=1, pp=1, ranks_per_chip=fast_chip.cores_per_chip),
+            SeqKvLayout(1, uncached_dec, physical_kv_layout=False, include_mtp_kv=True),
+            chip=fast_chip,
+        )
+        wire_dec_no_mtp = hbm_breakdown_per_core_bytes(
+            bundle.geometry,
+            bundle.dtypes,
+            rf.Parallel(tp=1, pp=1, ranks_per_chip=fast_chip.cores_per_chip),
+            SeqKvLayout(
+                1, uncached_dec, physical_kv_layout=False, include_mtp_kv=False
+            ),
+            chip=fast_chip,
+        )
+        wire_pref_mtp = hbm_breakdown_per_core_bytes(
+            bundle.geometry,
+            bundle.dtypes,
+            rf.Parallel(tp=1, pp=1, ranks_per_chip=fast_chip.cores_per_chip),
+            SeqKvLayout(
+                1, uncached_pref, physical_kv_layout=False, include_mtp_kv=True
+            ),
+            chip=fast_chip,
+        )
+        dec_wire_b = wire_dec_mtp.kv + wire_dec_mtp.state
+        no_mtp_wire_b = wire_dec_no_mtp.kv + wire_dec_no_mtp.state
+        pref_wire_b = wire_pref_mtp.kv + wire_pref_mtp.state
+        pre_pool = fast_pt.prefill_pool
+        assert pre_pool is not None
+        dec_pool = fast_pt.decode_pool
+        rep_p = min(
+            topo.num_chips,
+            max(
+                1,
+                math.ceil(
+                    (pre_pool.tp * pre_pool.pcp * pre_pool.pp)
+                    / max(1, fast_chip.cores_per_chip)
+                ),
+            ),
+        )
+        rep_d = min(
+            topo.num_chips,
+            max(
+                1,
+                math.ceil(
+                    (dec_pool.tp * dec_pool.pcp * dec_pool.pp)
+                    / max(1, fast_chip.cores_per_chip)
+                ),
+            ),
+        )
+        min_chips = float(min(rep_p, rep_d))
+        exp_delta_ms = (
+            dec_wire_b / (min_chips * slow_dcn_bw)
+            - dec_wire_b / (min_chips * fast_dcn_bw)
+        ) * UNIT_MILLIS_PER_SECOND
+        wrong_no_mtp_ms = (
+            no_mtp_wire_b / (min_chips * slow_dcn_bw)
+            - no_mtp_wire_b / (min_chips * fast_dcn_bw)
+        ) * UNIT_MILLIS_PER_SECOND
+        wrong_pref_ms = (
+            pref_wire_b / (min_chips * slow_dcn_bw)
+            - pref_wire_b / (min_chips * fast_dcn_bw)
+        ) * UNIT_MILLIS_PER_SECOND
+        got_delta_ms = slow_pt.est_ttft_ms - fast_pt.est_ttft_ms
+        assert got_delta_ms == pytest.approx(exp_delta_ms, rel=1e-6)
+        assert abs(got_delta_ms - wrong_no_mtp_ms) > min_no_mtp_delta_ms
+        assert abs(got_delta_ms - wrong_pref_ms) > min_pref_delta_ms
+        verified_pairs += 1
+        if verified_pairs >= max_checked_pairs:
+            break
+    assert verified_pairs >= 1
+
+
+def test_scale_pp_stage_floor_builds_per_stage_p2p_from_stage_geometry() -> None:
+    """Verify scale_pp_stage_floor constructs P2P per non-last stage inside loop."""
+    bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    chip = rf.CHIPS["tpu7x"]
+    pp_degree = 4
+    small_geom = dc_replace(
+        bundle.geometry,
+        num_layers=pp_degree,
+        layer_types=("full_attention",) * pp_degree,
+        ffn_kinds=("moe",) * pp_degree,
+        n_moe_layers=pp_degree,
+        n_dense_layers=0,
+        mtp_layers=0,
+    )
+    par = rf.Parallel(tp=1, pp=pp_degree, ranks_per_chip=chip.cores_per_chip)
+    par1 = dc_replace(par, pp=1)
+    shape = StepShape(
+        batch=0,
+        rows_per_seq=0,
+        context=0,
+        state_writes=0,
+        prefill_tokens=1024,
+        prefix_hit_rate=0.5,
+    )
+    opts = FloorOptions(dtypes=bundle.dtypes, topology=rf.TOPOLOGIES["2x2x1"])
+    pp_part = (1,) * pp_degree
+    stage_sum_floor = scale_pp_stage_floor(
+        small_geom, chip, par, (shape, opts), pp_part, reduce="sum"
+    )
+    uncached_rows = 512
+    p2p_bytes = (
+        float(uncached_rows * small_geom.hidden * small_geom.hc_mult)
+        * ACTIVATION_BYTES_BF16
+    )
+    p2p_coll = make(
+        "pp_p2p",
+        "p2p",
+        p2p_bytes,
+        pp_degree,
+        CollectiveConfig(algo=par.ar_algo, ranks_per_chip=chip.cores_per_chip),
+    )
+    p2p_mod = rf.ModuleCost(
+        name="pp_p2p",
+        hbm_bytes=0.0,
+        fp8_flops=0.0,
+        bf16_flops=0.0,
+        collectives=(p2p_coll,),
+        unique_collectives=((p2p_coll, 1),),
+    )
+    exp_serial_sum = 0.0
+    exp_hard_sum = 0.0
+    for stage_idx in range(pp_degree):
+        stage_geom = stage_slice_geometry(small_geom, stage_idx, stage_idx + 1)
+        mods = [
+            m
+            for m in pass_costs(
+                stage_geom,
+                par1,
+                shape,
+                bundle.dtypes,
+                mxu_m_tile=chip.mxu_m_tile,
+                mxu_lhs_rows_bf16=chip.mxu_lhs_rows_bf16,
+                mxu_lhs_rows_fp8=chip.mxu_lhs_rows_fp8,
+                chip=chip,
+            )
+            if (m.name != "embed" or stage_idx == 0)
+            and (m.name != "lm_head" or stage_idx == pp_degree - 1)
+        ]
+        if stage_idx < pp_degree - 1:
+            mods.append(p2p_mod)
+        stage_floor = combine_modules(
+            tuple(mods),
+            chip,
+            opts.collective_latency_s,
+            topology=opts.topology,
+            parallel=par,
+        )
+        exp_serial_sum += stage_floor.serial_estimate_s
+        exp_hard_sum += stage_floor.hard_floor_s
+    assert stage_sum_floor.serial_estimate_s == pytest.approx(exp_serial_sum, rel=1e-9)
+    assert stage_sum_floor.hard_floor_s == pytest.approx(exp_hard_sum, rel=1e-9)
+
+
+def test_uneven_pp_stage_memory_for_mixed_and_decode_pools() -> None:
+    """Verify mixed and decode PP > 1 pools size against peak contiguous stage."""
+    asym_cfg = _hybrid_layer_config(
+        "qwen3_5_397b_fp8.json",
+        ["full_attention"] * 3 + ["linear_attention"] * 5,
+    )
+    geometry = rf.from_hf_config(asym_cfg)
+    dtypes = rf.dtypes_from_hf_config(asym_cfg)
+    chip = rf.CHIPS["tpu7x"]
+    topo = rf.TOPOLOGIES["2x2x1"]
+    par_pp2 = rf.Parallel(tp=2, dp=2, pp=2, moe="ep", ep=2, ranks_per_chip=2)
+    scen = rf.TrafficScenario(
+        name="uneven-pp-mixed-decode-memory",
+        isl=8192,
+        osl=1024,
+        prefix_hit_rate=0.9,
+        accept_len=1.0,
+        think_time_s=0.0,
+        concurrencies=(32,),
+        kv_working_set_turns=32.0,
+    )
+    even_cap = max(1, math.ceil(geometry.num_layers / par_pp2.pp))
+    ctx_full = scen.isl + scen.osl
+    pp_part, _, _, _ = pp_stage_breakdowns(
+        geometry,
+        dtypes,
+        par_pp2,
+        (ctx_full, 1),
+        options=PpStageOptions(max_stage_layers=even_cap),
+        chip=chip,
+    )
+    per_stage_c1 = pp_stage_per_stage_breakdowns(
+        geometry, dtypes, par_pp2, (ctx_full, 1), pp_part, chip=chip
+    )
+    stage_w_max = max(bd.weights for bd in per_stage_c1)
+    stage_st_per_seq = max(bd.state for bd in per_stage_c1)
+    stage_kv_tok, stage_fix_kv = pp_stage_kv_parts(
+        geometry, dtypes, par_pp2, (pp_part, ctx_full), chip=chip
+    )
+    uniform_kv_tok, _ = kv_bytes_per_core_parts(
+        geometry, dtypes, par_pp2, ctx_full, chip=chip
+    )
+    assert stage_kv_tok > 1.5 * uniform_kv_tok
+
+    mixed_plan = rf.solve_serving_plan(
+        geometry,
+        dtypes,
+        chip,
+        scen,
+        SolveOptions(mode="mixed", max_chips=8, topologies=(topo,)),
+    )
+    mixed_pt = next(
+        pt
+        for pt in mixed_plan.candidates
+        if pt.decode_pool.tp == par_pp2.tp
+        and pt.decode_pool.dp == par_pp2.dp
+        and pt.decode_pool.pp == par_pp2.pp
+        and pt.decode_pool.ep == par_pp2.ep
+    )
+    rb = mixed_pt.decode_pool.resident_batch_cap
+    assert rb is not None
+    ws_batch = max(1, math.ceil(scen.concurrencies[0] / par_pp2.dp))
+    exp_cap_tok, exp_hit = kv_capacity_and_hit_rate(
+        geometry,
+        dtypes,
+        par_pp2,
+        rb,
+        KvFitInput(
+            working_set_batch=ws_batch,
+            ctx_full=ctx_full,
+            hbm_limit_b=float(chip.hbm_bytes),
+            w_base_b=stage_w_max,
+            b_kv_phys_core=stage_kv_tok,
+            offload_b_per_core=0.0,
+            prefix_hit_rate=scen.prefix_hit_rate,
+            kv_working_set_turns=scen.kv_working_set_turns,
+            fixed_kv_per_seq_bytes=stage_fix_kv,
+            state_per_seq_bytes=stage_st_per_seq,
+        ),
+        chip=chip,
+    )
+    assert mixed_pt.kv_cache_capacity_tokens == int(exp_cap_tok)
+    assert mixed_pt.effective_prefix_hit_rate == pytest.approx(exp_hit, abs=1e-9)
+
+    disagg_pools_plan = rf.solve_serving_plan(
+        geometry,
+        dtypes,
+        chip,
+        scen,
+        SolveOptions(
+            mode="disagg", max_chips=8, topologies=(topo,), include_pairs=False
+        ),
+    )
+    dec_rec = next(
+        rec
+        for rec in disagg_pools_plan.decode_pools
+        if rec.pool.tp == par_pp2.tp
+        and rec.pool.dp == par_pp2.dp
+        and rec.pool.pp == par_pp2.pp
+        and rec.pool.ep == par_pp2.ep
+    )
+    assert dec_rec.kv_cache_capacity_tokens == int(exp_cap_tok)
+    assert dec_rec.effective_prefix_hit_rate == pytest.approx(exp_hit, abs=1e-9)
+
+
+def test_scale_pp_stage_floor_rejects_mismatched_partition_length() -> None:
+    """scale_pp_stage_floor fails closed when len(pp_part) disagrees with pp."""
+    bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    chip = rf.CHIPS["tpu7x"]
+    shape = StepShape(batch=1, rows_per_seq=1, context=1024)
+    opts = FloorOptions(dtypes=bundle.dtypes, topology=rf.TOPOLOGIES["2x2x1"])
+    total_layers = bundle.geometry.num_layers
+    half_layers = total_layers // 2
+    bad_cases = (
+        (rf.Parallel(tp=2, pp=2, moe="ep", ep=2), (total_layers,)),
+        (
+            rf.Parallel(tp=2, pp=1, moe="ep", ep=2),
+            (half_layers, total_layers - half_layers),
+        ),
+        (rf.Parallel(tp=2, pp=2, moe="ep", ep=2), ()),
+    )
+    for par, bad_part in bad_cases:
+        with pytest.raises(ValueError, match="Invalid pp_part"):
+            rf.scale_pp_stage_floor(bundle.geometry, chip, par, (shape, opts), bad_part)
+
+
+def test_mixed_and_disagg_think_loops_include_pcie_offload_and_dcn_transfer() -> None:
+    """Think-time loops account for host PCIe offload and DCN KV transfer."""
+    bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    chip = rf.CHIPS["tpu7x"]
+    topo = rf.TOPOLOGIES["2x2x1"]
+
+    scen_offload = rf.TrafficScenario(
+        name="think-loop-offload",
+        isl=16384,
+        osl=16,
+        prefix_hit_rate=0.95,
+        accept_len=1.0,
+        think_time_s=5.0,
+        concurrencies=(64,),
+        kv_working_set_turns=40.0,
+        kv_offload_gb=128.0,
+    )
+    fast_pcie = dc_replace(chip, pcie_bw=1.0e14, dcn_bw=1.0e14)
+    slow_pcie = dc_replace(chip, pcie_bw=2.0e8, dcn_bw=1.0e14)
+    mixed_opts = SolveOptions(mode="mixed", max_chips=4, topologies=(topo,))
+    mixed_fast = rf.solve_serving_plan(
+        bundle.geometry, bundle.dtypes, fast_pcie, scen_offload, mixed_opts
+    )
+    mixed_slow = rf.solve_serving_plan(
+        bundle.geometry, bundle.dtypes, slow_pcie, scen_offload, mixed_opts
+    )
+    assert mixed_fast.candidates
+    assert mixed_slow.candidates
+    slow_mixed_map = {_pair_shape_key(pt): pt for pt in mixed_slow.candidates}
+    mixed_jumps = 0
+    for fast_pt in mixed_fast.candidates:
+        slow_pt = slow_mixed_map.get(_pair_shape_key(fast_pt))
+        if slow_pt is None:
+            continue
+        fast_rb = fast_pt.decode_pool.resident_batch_cap or 0
+        slow_rb = slow_pt.decode_pool.resident_batch_cap or 0
+        if slow_pt.est_ttft_ms > fast_pt.est_ttft_ms * 1.5 and slow_rb > fast_rb:
+            mixed_jumps += 1
+    assert mixed_jumps >= 1
+
+    disagg_opts = SolveOptions(
+        mode="disagg",
+        max_chips=8,
+        topologies=(topo,),
+        prefill_topology="2x2x1",
+        decode_topology="2x2x1",
+        pd_ratio=(1, 1),
+        include_pairs=True,
+    )
+    disagg_fast_pcie = rf.solve_serving_plan(
+        bundle.geometry, bundle.dtypes, fast_pcie, scen_offload, disagg_opts
+    )
+    disagg_slow_pcie = rf.solve_serving_plan(
+        bundle.geometry, bundle.dtypes, slow_pcie, scen_offload, disagg_opts
+    )
+    slow_disagg_pcie_map = {
+        _pair_shape_key(pt): pt for pt in disagg_slow_pcie.candidates
+    }
+    disagg_pcie_jumps = 0
+    for fast_pt in disagg_fast_pcie.candidates:
+        slow_pt = slow_disagg_pcie_map.get(_pair_shape_key(fast_pt))
+        if slow_pt is None:
+            continue
+        fast_rb = fast_pt.decode_pool.resident_batch_cap or 0
+        slow_rb = slow_pt.decode_pool.resident_batch_cap or 0
+        if slow_pt.est_ttft_ms > fast_pt.est_ttft_ms * 1.5 and slow_rb > fast_rb:
+            disagg_pcie_jumps += 1
+    assert disagg_pcie_jumps >= 1
+
+    scen_dcn = rf.TrafficScenario(
+        name="think-loop-dcn",
+        isl=8192,
+        osl=16,
+        prefix_hit_rate=0.0,
+        accept_len=1.0,
+        think_time_s=5.0,
+        concurrencies=(64,),
+        kv_working_set_turns=1.0,
+    )
+    fast_dcn = dc_replace(chip, dcn_bw=1.0e14)
+    slow_dcn = dc_replace(chip, dcn_bw=1.0e8)
+    disagg_fast_dcn = rf.solve_serving_plan(
+        bundle.geometry, bundle.dtypes, fast_dcn, scen_dcn, disagg_opts
+    )
+    disagg_slow_dcn = rf.solve_serving_plan(
+        bundle.geometry, bundle.dtypes, slow_dcn, scen_dcn, disagg_opts
+    )
+    slow_disagg_dcn_map = {_pair_shape_key(pt): pt for pt in disagg_slow_dcn.candidates}
+    disagg_dcn_jumps = 0
+    for fast_pt in disagg_fast_dcn.candidates:
+        slow_pt = slow_disagg_dcn_map.get(_pair_shape_key(fast_pt))
+        if slow_pt is None:
+            continue
+        fast_rb = fast_pt.decode_pool.resident_batch_cap or 0
+        slow_rb = slow_pt.decode_pool.resident_batch_cap or 0
+        if slow_pt.est_ttft_ms > fast_pt.est_ttft_ms * 1.5 and slow_rb > fast_rb:
+            disagg_dcn_jumps += 1
+    assert disagg_dcn_jumps >= 1
+
+
+@pytest.mark.parametrize(
+    ("fixture_name", "expected_layers"),
+    [
+        ("qwen3_5_397b_fp8.json", 60),
+        ("glm_5_2_fp8.json", 78),
+    ],
+)
+def test_bound_ttft_ms_without_pp_part_matches_solve_hbm_dp_partition(
+    fixture_name: str,
+    expected_layers: int,
+) -> None:
+    """Unbound PP > 1 TTFT bounds match solve_serving_plan HBM-DP partition."""
+    bundle = load_locked_bundle(fixture_name)
+    assert bundle.geometry.num_layers == expected_layers
+    chip = rf.CHIPS["tpu7x"]
+    topo = rf.TOPOLOGIES["2x2x2"]
+    pref_par = rf.Parallel(
+        tp=1,
+        pp=8,
+        pcp=2,
+        ep=2,
+        moe="ep",
+        ranks_per_chip=topo.cores_per_chip,
+    )
+    scen = rf.TrafficScenario(
+        name="pp8-hbm-dp-bound",
+        isl=4096,
+        osl=128,
+        prefix_hit_rate=0.0,
+        accept_len=1.0,
+        think_time_s=0.0,
+        concurrencies=(1,),
+        kv_working_set_turns=1.0,
+    )
+    disagg_plan = rf.solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        chip,
+        scen,
+        SolveOptions(
+            mode="disagg",
+            max_chips=topo.num_chips * 2,
+            topologies=(topo,),
+            include_pairs=False,
+        ),
+    )
+    matching_rec = next(
+        rec
+        for rec in disagg_plan.prefill_pools
+        if rec.pool.tp == pref_par.tp
+        and rec.pool.dp == pref_par.dp
+        and rec.pool.pp == pref_par.pp
+        and rec.pool.pcp == pref_par.pcp
+        and rec.pool.ep == pref_par.ep
+    )
+    solved_part = matching_rec.pool.pp_layer_partition
+    assert solved_part is not None
+    assert len(set(solved_part)) > 1
+    assert matching_rec.ttft_floor_ms is not None
+
+    unbound_ttft = rf.bound_ttft_ms(
+        bundle.geometry,
+        bundle.dtypes,
+        chip,
+        scen,
+        prefill_par=pref_par,
+        prefill_topo=topo,
+    )
+    explicit_ttft = rf.bound_ttft_ms(
+        bundle.geometry,
+        bundle.dtypes,
+        chip,
+        scen,
+        prefill_par=pref_par,
+        prefill_topo=topo,
+        pp_part=solved_part,
+    )
+    unbound_env = rf.envelope_ttft_ms(
+        bundle.geometry,
+        bundle.dtypes,
+        chip,
+        scen,
+        prefill_par=pref_par,
+        prefill_topo=topo,
+    )
+    explicit_env = rf.envelope_ttft_ms(
+        bundle.geometry,
+        bundle.dtypes,
+        chip,
+        scen,
+        prefill_par=pref_par,
+        prefill_topo=topo,
+        pp_part=solved_part,
+    )
+    assert unbound_ttft == pytest.approx(explicit_ttft, rel=1e-9)
+    assert unbound_ttft == pytest.approx(matching_rec.ttft_floor_ms, rel=1e-9)
+    assert unbound_env == pytest.approx(explicit_env, rel=1e-9)
+
+
+def test_pp_steady_state_batch_cap_includes_last_stage_mtp_kv() -> None:
+    """_steady_state_batch_cap_phys includes last-stage MTP KV when spec_k > 0."""
+    bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    assert bundle.geometry.mtp_layers > 0
+    chip = rf.CHIPS["tpu7x"]
+    topo = rf.TOPOLOGIES["2x2x2"]
+    par = rf.Parallel(
+        tp=4,
+        pp=4,
+        ep=4,
+        moe="ep",
+        ranks_per_chip=topo.cores_per_chip,
+    )
+    max_conc = 4096
+    scen_spec = rf.TrafficScenario(
+        name="pp4-mtp-cap",
+        isl=16384,
+        osl=1024,
+        prefix_hit_rate=0.0,
+        accept_len=2.0,
+        think_time_s=0.0,
+        concurrencies=(max_conc,),
+        kv_working_set_turns=1.0,
+        spec_tokens=2,
+    )
+    hbm_limit_b = float(chip.hbm_bytes)
+    eval_ctx_spec = _SolveContext(
+        geometry=bundle.geometry,
+        dtypes=bundle.dtypes,
+        chip=chip,
+        scenario=scen_spec,
+        mode="disagg",
+        max_chips=topo.num_chips,
+        max_instances=None,
+        hbm_reserve_gb=0.0,
+        hbm_limit_b=hbm_limit_b,
+        hbm_limit_gb=hbm_limit_b / UNIT_GIGA,
+        effective_accept_len=2.0,
+        spec_k=2,
+        ctx_full=scen_spec.isl + scen_spec.osl,
+        ctx_mid=scen_spec.isl + scen_spec.osl // 2,
+        eff_isl=scen_spec.isl,
+        n_chunks=max(1, scen_spec.isl // scen_spec.prefill_chunk),
+        c_max=max_conc,
+    )
+    eval_ctx_no_spec = dc_replace(eval_ctx_spec, spec_k=0, effective_accept_len=1.0)
+    pp_part = (15, 15, 15, 15)
+    cap_spec = _steady_state_batch_cap_phys(eval_ctx_spec, par, pp_part)
+    cap_no_spec = _steady_state_batch_cap_phys(eval_ctx_no_spec, par, pp_part)
+
+    per_stage = pp_stage_per_stage_breakdowns(
+        bundle.geometry,
+        bundle.dtypes,
+        par,
+        (0, 1),
+        pp_part,
+        options=PpStageOptions(include_mtp_kv=True),
+        chip=chip,
+    )
+    par1 = dc_replace(par, pp=1)
+    expected_cap = eval_ctx_spec.c_max
+    avg_priv_toks = float(scen_spec.isl) + float(scen_spec.osl - 1) / 2.0
+    pos = 0
+    for stage_idx, layer_count in enumerate(pp_part):
+        end_idx = pos + layer_count
+        stage_geom = stage_slice_geometry(bundle.geometry, pos, end_idx)
+        if stage_idx == len(pp_part) - 1:
+            stage_geom = dc_replace(stage_geom, mtp_layers=bundle.geometry.mtp_layers)
+        stage_bd = per_stage[stage_idx]
+        kv_tok_b, _ = kv_bytes_per_core_parts(
+            stage_geom,
+            bundle.dtypes,
+            par1,
+            0,
+            physical=False,
+            include_mtp_kv=True,
+            chip=chip,
+        )
+        stage_cap = math.floor(
+            (eval_ctx_spec.hbm_limit_b - stage_bd.weights)
+            / (stage_bd.state + avg_priv_toks * kv_tok_b)
+        )
+        expected_cap = min(expected_cap, stage_cap)
+        pos = end_idx
+
+    assert expected_cap < cap_no_spec
+    assert cap_spec == expected_cap
+
+    disagg_plan = rf.solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        chip,
+        scen_spec,
+        SolveOptions(
+            mode="disagg",
+            max_chips=topo.num_chips * 2,
+            topologies=(topo,),
+            include_pairs=False,
+        ),
+    )
+    dec_rec = next(
+        rec
+        for rec in disagg_plan.decode_pools
+        if rec.pool.tp == par.tp
+        and rec.pool.pp == par.pp
+        and rec.pool.ep == par.ep
+        and rec.pool.kv_split == par.kv_split
+    )
+    assert dec_rec.pool.physical_batch_cap == expected_cap
