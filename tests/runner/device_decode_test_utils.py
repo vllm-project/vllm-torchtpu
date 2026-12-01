@@ -27,6 +27,7 @@ from unittest.mock import MagicMock
 
 import numpy as np
 import torch
+from runner_input_test_utils import _fake_tpu_events
 from vllm import SamplingParams
 from vllm.config.aux_output import AuxOutputConfig
 from vllm.v1.core.sched.output import NewRequestData, SchedulerOutput
@@ -63,13 +64,6 @@ def _no_context(*_args, **_kwargs):
     return contextlib.nullcontext()
 
 
-def fake_tpu_events(monkeypatch) -> None:
-    event = SimpleNamespace(record=lambda: None, synchronize=lambda: None)
-    monkeypatch.setattr(
-        torch, "tpu", SimpleNamespace(Event=lambda: event), raising=False
-    )
-
-
 class FakeModel:
     """Hidden states and logits that depend only on a row's input token and
     position."""
@@ -102,7 +96,7 @@ def make_runner(
     monkeypatch.setattr(
         gpu_model_runner, "get_pp_group", lambda: SimpleNamespace(is_last_rank=True)
     )
-    fake_tpu_events(monkeypatch)
+    _fake_tpu_events(monkeypatch)
     # The fake model reads neither context.
     for module in (tpu_runner, controller_mod):
         monkeypatch.setattr(module, "set_forward_context", _no_context)
