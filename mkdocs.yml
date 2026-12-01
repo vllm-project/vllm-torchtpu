@@ -76,6 +76,7 @@ nav:
     - 'Thinking Token Budget': user_guide/thinking_budget.md
     - 'Compilation & Warmup Cache': user_guide/compilation_cache.md
     - 'RL Weight Sync': user_guide/rl_weight_sync.md
+    - 'KV Cache Offloading: Store Policy': user_guide/kv_offload.md
     - 'Code Examples':
       - 'Offline Inference': api_and_code_examples/offline_inference.md
       - 'Multi Modal Inference': api_and_code_examples/multi_modal_inference.md
