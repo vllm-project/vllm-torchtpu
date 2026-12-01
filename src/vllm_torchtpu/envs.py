@@ -209,6 +209,9 @@ if TYPE_CHECKING:
     VLLM_TPU_EXPERIMENTAL_USE_RUST: bool = False
     VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY: str = ""
     VLLM_TPU_REASONING_COUNT_SKIP_TOOLS: bool = False
+    VLLM_TPU_SEGMENT_TOKENIZE: bool = False
+    VLLM_TPU_SEGMENT_TOKENIZE_CACHE_TOKENS: int = 33554432
+    VLLM_TPU_SEGMENT_TOKENIZE_VERIFY: bool = False
 
 
 def env_with_choices(
@@ -1335,6 +1338,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_REASONING_COUNT_SKIP_TOOLS": env_bool(
         "VLLM_TPU_REASONING_COUNT_SKIP_TOOLS"
     ),
+    # API server: tokenize a prompt by its chat-template segments with a cache
+    # of segment tokenizations (segment_tokenize.py); multi-turn prompts then
+    # re-tokenize only their new segments.
+    "VLLM_TPU_SEGMENT_TOKENIZE": env_bool("VLLM_TPU_SEGMENT_TOKENIZE"),
+    # Token budget of that cache (~12 B/token: id pointers plus piece text).
+    "VLLM_TPU_SEGMENT_TOKENIZE_CACHE_TOKENS": env_int(
+        "VLLM_TPU_SEGMENT_TOKENIZE_CACHE_TOKENS", 33554432
+    ),
+    # Shadow-check segment tokenization against the full path on every
+    # request (logs mismatches, serves the full result).
+    "VLLM_TPU_SEGMENT_TOKENIZE_VERIFY": env_bool("VLLM_TPU_SEGMENT_TOKENIZE_VERIFY"),
 }
 
 
