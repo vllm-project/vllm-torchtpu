@@ -283,15 +283,17 @@ def test_no_races(monkeypatch, kind, rows):
 @pytest.mark.parametrize(
     "rows,max_bytes,rh_min,want",
     [
-        (96, 589824, 64, "psum"),  # above the default byte cap: unchanged
+        (96, 589824, 0, "psum"),  # rh off: unchanged
         (96, 4194304, 0, "pallas"),  # cap raised, rh off
-        (96, 4194304, 64, "rh"),
-        (256, 4194304, 64, "rh"),
-        (32, 4194304, 64, "hier"),  # below the rh minimum
+        (96, 589824, 64, "rh"),  # rh range does not depend on the byte cap
+        (256, 589824, 64, "rh"),
+        (32, 589824, 64, "hier"),  # below the rh minimum
+        (64, 589824, 64, "rh"),
         (64, 4194304, 64, "rh"),  # rh before hier
-        (312, 4194304, 64, "rh"),
-        (320, 4194304, 64, "qar"),  # qar first
-        (100, 4194304, 64, "pallas"),  # rows not a multiple of 8
+        (312, 589824, 64, "rh"),
+        (320, 589824, 64, "qar"),  # qar first
+        (100, 589824, 64, "psum"),  # rows not a multiple of 8
+        (100, 4194304, 64, "pallas"),
     ],
 )
 def test_size_routing(monkeypatch, rows, max_bytes, rh_min, want):
@@ -310,6 +312,14 @@ def test_size_routing(monkeypatch, rows, max_bytes, rh_min, want):
                      rh_tab=rh.layout_table(devs), rh_min_rows=rh_min)
     body(np.zeros((rows, H), np.float32), None)
     assert calls == [want]
+
+
+def test_rh_kernel_cap():
+    par = pytest.importorskip("vllm_torchtpu.distributed.pallas_all_reduce")
+    assert par.rh_applies(336, H, N, 64)  # 4128768 B
+    assert not par.rh_applies(344, H, N, 64)  # above 4 MiB
+    assert not par.rh_applies(96, H + 128, N, 64)
+    assert not par.rh_applies(96, H, 4, 64)
 
 
 def test_flag_default_off(monkeypatch):
