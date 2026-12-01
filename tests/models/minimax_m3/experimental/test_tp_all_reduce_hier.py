@@ -133,11 +133,15 @@ def _random_parts(rows, hidden, seed=7):
     )
 
 
+@pytest.mark.parametrize("early_d2d", ["0", "1"])
 @pytest.mark.parametrize("order", ORDERS)
 @pytest.mark.parametrize("rows,direct_rows", [(32, 8), (24, 0)])
-def test_ag_mode_is_bitwise_flat(interpret, order, rows, direct_rows):
+def test_ag_mode_is_bitwise_flat(
+    interpret, monkeypatch, early_d2d, order, rows, direct_rows
+):
     """Mode "ag" keeps the flat reduce-scatter: the same bits as
     tp_all_reduce, with chunks owned by mesh index in any mesh order."""
+    monkeypatch.setenv("TPU_TP_PALLAS_ALL_REDUCE_HIER_EARLY_D2D", early_d2d)
     parts = _random_parts(rows, 2048, seed=rows)
     got = _run(parts, order, direct_rows, "ag")
     want = _run(parts, order, direct_rows, "flat")
@@ -159,11 +163,14 @@ def test_full_mode_agrees_and_rounds_like_a_tree(interpret):
     assert rel < 2.5 * rel1, (rel, rel1)
 
 
+@pytest.mark.parametrize("early_d2d", ["0", "1"])
 @pytest.mark.parametrize("order", ORDERS)
 @pytest.mark.parametrize("rows,direct_rows", [(48, 0), (32, 8)])
-def test_full_mode_bits(interpret, order, rows, direct_rows):
+def test_full_mode_bits(interpret, monkeypatch, early_d2d, order, rows, direct_rows):
     """Mode "full" bit for bit: each chip's pair sum rounded to bf16, then the
-    4 pair sums added in chip order in f32 and rounded once."""
+    4 pair sums added in chip order in f32 and rounded once. Both peer orders
+    (TPU_TP_PALLAS_ALL_REDUCE_HIER_EARLY_D2D) give these bits."""
+    monkeypatch.setenv("TPU_TP_PALLAS_ALL_REDUCE_HIER_EARLY_D2D", early_d2d)
     parts = _random_parts(rows, 2048, seed=rows + 1)
     got = _run(parts, order, direct_rows, "full")
     devs = _devices(order)
@@ -245,3 +252,22 @@ def test_flag_default_off(monkeypatch):
     monkeypatch.delenv("TPU_TP_PALLAS_ALL_REDUCE_HIER_ROWS", raising=False)
     assert par.envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_ROWS == 0
     assert par._hier_table(None, 8, 6144) is None
+
+
+def test_cost_estimate_states_the_call_duration():
+    # XLA reads the call's time from its flops: 96 rows should price at the
+    # fitted ~22 us, and the price should grow with the payload.
+    rows = (48, 96, 160)
+    flops = [hier._cost_estimate(r * 6144 * 2).flops for r in rows]
+    us = [f / hier._PEAK_FLOPS_PER_US for f in flops]
+    assert 14 < us[0] < us[1] < us[2]
+    assert abs(us[1] - 22.0) < 1.5
+
+
+def test_r5c2_variants_default_off(monkeypatch):
+    for name in (
+        "TPU_TP_PALLAS_ALL_REDUCE_HIER_EARLY_D2D",
+        "TPU_TP_PALLAS_ALL_REDUCE_HIER_COST_ESTIMATE",
+    ):
+        monkeypatch.delenv(name, raising=False)
+        assert getattr(hier.envs, name) is False

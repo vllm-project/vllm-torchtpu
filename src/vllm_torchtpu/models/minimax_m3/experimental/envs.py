@@ -602,6 +602,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_TP_PALLAS_ALL_REDUCE_DIRECT_ROWS": env_int(
         "TPU_TP_PALLAS_ALL_REDUCE_DIRECT_ROWS", 0
     ),
+    "TPU_TP_PALLAS_ALL_REDUCE_HIER_COST_ESTIMATE": env_bool(
+        "TPU_TP_PALLAS_ALL_REDUCE_HIER_COST_ESTIMATE", False
+    ),
+    "TPU_TP_PALLAS_ALL_REDUCE_HIER_EARLY_D2D": env_bool(
+        "TPU_TP_PALLAS_ALL_REDUCE_HIER_EARLY_D2D", False
+    ),
     "TPU_TP_PALLAS_ALL_REDUCE_HIER_MIN_ROWS": env_int(
         "TPU_TP_PALLAS_ALL_REDUCE_HIER_MIN_ROWS", 0
     ),
