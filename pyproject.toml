@@ -78,8 +78,8 @@ dependencies = [
     "libtpu==0.0.50",
     "ray[default]",
     "ray[data]",
-    # Pinned latest tokamax version.
-    "tokamax==0.0.19.dev20261122",
+    # Pinned tokamax commit matching the routing_moe benchmark runs.
+    "tokamax @ git+https://github.com/openxla/tokamax.git@8966f4385b272e2e262b9b8d467ed90220cafa25",
 ]
 
 [project.optional-dependencies]
