@@ -17,6 +17,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from model_features_test_utils import turn_on
 from vllm import SamplingParams
 from vllm.config import (
     CacheConfig,
@@ -695,3 +696,45 @@ def test_long_prefill_threshold_needs_chunked_prefill(chunked_prefill, expected)
         adaptive_long_prefill_threshold=True,
     )
     assert SrptPrefillScheduler._long_prefill_threshold(scheduler, 3) == expected
+
+
+def test_prefix_aware_skip_full_keeps_the_schedule(shared_model_config, monkeypatch):
+    """Real scheduler, every seat taken: with ``paw_skip_full`` (read in
+    ``__init__``) the warmth scoring makes no prefix-cache lookup; without it
+    every waiting request is scored. Both schedule the same."""
+
+    shared = list(range(48))
+    outputs, lookups = {}, {}
+    for on in (False, True):
+        turn_on(monkeypatch, paw_skip_full=on)
+        scheduler, hasher = _build_real_scheduler(
+            shared_model_config,
+            scheduler_cls=PrefixAwareScheduler,
+            max_num_seqs=2,
+            max_num_batched_tokens=64,
+        )
+        assert scheduler._paw_skip_full is on
+        scheduler.add_request(
+            _make_real_request("a", 48, hasher, seed=1, shared_prefix=shared)
+        )
+        scheduler.add_request(_make_real_request("b", 16, hasher, seed=2))
+        assert set(scheduler.schedule().num_scheduled_tokens) == {"a", "b"}
+        scheduler.add_request(_make_real_request("cold", 64, hasher, seed=3))
+        scheduler.add_request(
+            _make_real_request("warm", 64, hasher, seed=4, shared_prefix=shared)
+        )
+        coordinator = scheduler.kv_cache_manager.coordinator
+        find = coordinator.find_longest_cache_hit
+        calls = []
+
+        def counted(*args, find=find, calls=calls):
+            calls.append(args)
+            return find(*args)
+
+        monkeypatch.setattr(coordinator, "find_longest_cache_hit", counted)
+        outputs[on] = dict(scheduler.schedule().num_scheduled_tokens)
+        lookups[on] = len(calls)
+        assert [r.request_id for r in scheduler.waiting] == ["cold", "warm"]
+    assert outputs[True] == outputs[False]
+    assert not {"cold", "warm"} & set(outputs[True])
+    assert lookups == {False: 2, True: 0}
