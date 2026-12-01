@@ -644,7 +644,7 @@ def test_trace_first_keeps_independent_model_stage_buckets(monkeypatch):
     )
     compile_range = SimpleNamespace(start=128, is_single_size=lambda: True)
     decisions = []
-    with shape_variants.warmup(), shape_variants.trace_only():
+    with shape_variants.warmup(), shape_variants.trace_only() as traces:
         for stage in ("encoder_head", "encoder_middle", "encoder_head"):
             entry = SimpleNamespace(compiled=False, compile_range=compile_range)
             manager = SimpleNamespace(cache_dir=stage)
@@ -657,7 +657,7 @@ def test_trace_first_keeps_independent_model_stage_buckets(monkeypatch):
                     piecewise_compile_index=0,
                 )
             )
-            decisions.append(entry._tpu_deferred)
+            decisions.append(traces.backends[-1].entries[0][1])
     assert decisions == ["compile", "compile", "hand_over"]
 
 

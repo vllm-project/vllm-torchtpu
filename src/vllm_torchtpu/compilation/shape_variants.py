@@ -35,6 +35,7 @@ from __future__ import annotations
 import contextlib
 import os
 from collections.abc import Callable, Iterator, Sequence
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import sympy
@@ -374,9 +375,19 @@ def peer_compile_slot() -> tuple[int, int] | None:
     """
     import torch._inductor.config as inductor_config
     import vllm.envs as vllm_envs
+    from vllm.config import get_current_vllm_config_or_none
 
+    config = get_current_vllm_config_or_none()
     if (
-        not envs.TPU_PARALLEL_PRECOMPILE
+        config is None
+        or config.model_config is None
+        or "DeepseekV41ForCausalLM"
+        not in (getattr(config.model_config.hf_config, "architectures", None) or [])
+        or not config.parallel_config.enable_expert_parallel
+        or config.parallel_config.data_parallel_size <= 1
+        or config.parallel_config.pipeline_parallel_size != 1
+        or config.parallel_config.tensor_parallel_size != 1
+        or envs.TPU_PARALLEL_PRECOMPILE is False
         or vllm_envs.VLLM_DISABLE_COMPILE_CACHE
         or vllm_envs.VLLM_USE_MEGA_AOT_ARTIFACT
         or inductor_config.force_disable_caches
@@ -401,6 +412,13 @@ def peer_compile_slot() -> tuple[int, int] | None:
     return count, slot
 
 
+@dataclass
+class DeferredTrace:
+    backend: Any
+    index: int
+    entries: list[tuple[Any, str]]
+
+
 class DeferredTraces:
     """The piecewise backends traced while their compiles are deferred.
 
@@ -415,7 +433,7 @@ class DeferredTraces:
     """
 
     def __init__(self) -> None:
-        self.backends: list[Any] = []
+        self.backends: list[DeferredTrace] = []
         # Subgraph indices restart in each independently compiled model stage.
         self.accepted: set[tuple[str, int, int]] = set()
 
@@ -468,9 +486,8 @@ def defer(backend: Any) -> None:
     assert _deferred is not None and _session is not None
     shape_env = trace_shape_env(backend.graph)
     placeholder = _placeholder_runnable(backend.graph, backend.sym_shape_indices)
+    trace = DeferredTrace(backend, _session.traces, [])
     for entry in backend.range_entries.values():
-        if entry.compiled:
-            continue
         size = (
             entry.compile_range.start if entry.compile_range.is_single_size() else None
         )
@@ -483,20 +500,26 @@ def defer(backend: Any) -> None:
             if size is not None
             else None
         )
+        if entry.compiled:
+            if subgraph_bucket is None or subgraph_bucket not in _deferred.accepted:
+                trace.entries.append((entry, "cached"))
+                if subgraph_bucket is not None:
+                    _deferred.accepted.add(subgraph_bucket)
+            continue
         if subgraph_bucket is not None and subgraph_bucket in _deferred.accepted:
             # An earlier trace builds it; hand it over, as runnable_for does.
-            entry._tpu_deferred = "hand_over"
+            mode = "hand_over"
         elif size is None or unsupported_reason(shape_env, size) is None:
-            entry._tpu_deferred = "compile"
+            mode = "compile"
             if subgraph_bucket is not None:
                 _deferred.accepted.add(subgraph_bucket)
         else:
-            entry._tpu_deferred = "hand_over"
+            mode = "hand_over"
             _session.refused.add(size)
+        trace.entries.append((entry, mode))
         entry.runnable = placeholder(size)
         entry.compiled = True
-    backend._tpu_trace = _session.traces
-    _deferred.backends.append(backend)
+    _deferred.backends.append(trace)
 
 
 def refusing_runnable(key: str) -> Callable[..., Any]:

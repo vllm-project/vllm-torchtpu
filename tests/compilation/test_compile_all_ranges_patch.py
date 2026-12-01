@@ -22,6 +22,7 @@ when it starts: local rank 0 must start on it, not reach it after the smallest.
 from types import SimpleNamespace
 
 import pytest
+import vllm.config
 from vllm.compilation import piecewise_backend
 from vllm.config.utils import Range
 from vllm.distributed import parallel_state
@@ -34,6 +35,21 @@ SIZES = [16, 32, 64, 128, 256, 512, 1024, 2048, 4096]
 
 @pytest.fixture
 def compile_all_ranges(monkeypatch):
+    monkeypatch.setattr(
+        vllm.config,
+        "get_current_vllm_config_or_none",
+        lambda: SimpleNamespace(
+            model_config=SimpleNamespace(
+                hf_config=SimpleNamespace(architectures=["DeepseekV41ForCausalLM"])
+            ),
+            parallel_config=SimpleNamespace(
+                enable_expert_parallel=True,
+                data_parallel_size=8,
+                tensor_parallel_size=1,
+                pipeline_parallel_size=1,
+            ),
+        ),
+    )
     monkeypatch.delenv("TPU_PARALLEL_PRECOMPILE", raising=False)
     monkeypatch.setenv("VLLM_DISABLE_COMPILE_CACHE", "0")
     monkeypatch.setenv("VLLM_USE_MEGA_AOT_ARTIFACT", "0")
@@ -48,7 +64,11 @@ def compile_all_ranges(monkeypatch):
     monkeypatch.setattr(
         piecewise_backend.PiecewiseBackend,
         "compile_all_ranges",
-        piecewise_backend.PiecewiseBackend.compile_all_ranges,
+        getattr(
+            piecewise_backend.PiecewiseBackend.compile_all_ranges,
+            "__wrapped__",
+            piecewise_backend.PiecewiseBackend.compile_all_ranges,
+        ),
     )
     monkeypatch.setattr(
         shape_variants, "_deferred_compiler", shape_variants._deferred_compiler
@@ -80,6 +100,7 @@ def _compile(
     local_rank,
     ranks_per_host=8,
     disable_cache=False,
+    cached=(),
 ):
     """(range end, peer wait in seconds) per compile, in order."""
     _host(monkeypatch, ranks_per_host)
@@ -111,6 +132,8 @@ def _compile(
         total_piecewise_compiles=1,
         _log_compile_start=lambda compile_range: None,
     )
+    for size in cached:
+        backend.range_entries[Range(size, size)].compiled = True
     compile_all_ranges(backend)
     return calls
 
@@ -127,6 +150,41 @@ def test_each_range_has_one_owner_per_host(compile_all_ranges, monkeypatch):
     owned = [_owned(_compile(compile_all_ranges, monkeypatch, r)) for r in range(8)]
     # Dealt in a snake: the rank with the smallest first range gets the 9th.
     assert owned == [[4096], [2048], [1024], [512], [256], [128], [64], [32, 16]]
+
+
+def test_cached_bucket_does_not_shift_other_owners(compile_all_ranges, monkeypatch):
+    for rank in (0, 1):
+        full = _compile(compile_all_ranges, monkeypatch, rank, ranks_per_host=2)
+        partial = _compile(
+            compile_all_ranges, monkeypatch, rank, ranks_per_host=2, cached=[4096]
+        )
+        assert partial == [(size, wait) for size, wait in full if size != 4096]
+
+
+@pytest.mark.parametrize(
+    "model,tp,pp",
+    [
+        ("OtherModel", 1, 1),
+        ("DeepseekV41ForCausalLM", 2, 1),
+        ("DeepseekV41ForCausalLM", 1, 4),
+    ],
+)
+def test_unvalidated_model_or_topology_uses_upstream(
+    compile_all_ranges, monkeypatch, model, tp, pp
+):
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(architectures=[model])),
+        parallel_config=SimpleNamespace(
+            enable_expert_parallel=True,
+            data_parallel_size=8,
+            tensor_parallel_size=tp,
+            pipeline_parallel_size=pp,
+        ),
+    )
+    monkeypatch.setattr(vllm.config, "get_current_vllm_config_or_none", lambda: config)
+    assert _compile(compile_all_ranges, monkeypatch, 1) == [
+        (size, 0.0) for size in SIZES
+    ]
 
 
 def test_other_ranges_wait_for_their_owner(compile_all_ranges, monkeypatch):
@@ -270,13 +328,11 @@ def _compile_deferred(
             entries = {}
             for s in SIZES:
                 entry = piecewise_backend.RangeEntry(compile_range=Range(s, s))
-                entry._tpu_deferred = "compile" if s in group else "hand_over"
                 entries[Range(s, s)] = entry
             backends.append(
                 SimpleNamespace(
                     graph=object(),
                     range_entries=entries,
-                    _tpu_trace=trace_idx,
                     vllm_backend=SimpleNamespace(
                         compiler_manager=SimpleNamespace(
                             compile=compile, disable_cache=disable_cache
@@ -290,8 +346,24 @@ def _compile_deferred(
                     _log_compile_start=lambda compile_range: None,
                 )
             )
+    traces = [
+        shape_variants.DeferredTrace(
+            backend,
+            i // num_subgraphs,
+            [
+                (
+                    entry,
+                    "compile"
+                    if entry.compile_range.end in groups[i // num_subgraphs]
+                    else "hand_over",
+                )
+                for entry in backend.range_entries.values()
+            ],
+        )
+        for i, backend in enumerate(backends)
+    ]
     assert shape_variants._deferred_compiler is not None
-    shape_variants._deferred_compiler(backends)
+    shape_variants._deferred_compiler(traces)
     return [(end, wait) for end, wait, _ in calls], calls, backends
 
 
@@ -319,7 +391,7 @@ def test_deferred_splits_subgraphs_across_ranks_and_counts_distinct_traces(
     """With splitting_ops (multiple PiecewiseBackends per trace), every
     subgraph's accepted buckets are dealt across the host's ranks, and the
     summary log counts distinct traces rather than backends."""
-    import vllm_torchtpu
+    from vllm_torchtpu.compilation import parallel_precompile
 
     logged = []
 
@@ -330,7 +402,7 @@ def test_deferred_splits_subgraphs_across_ranks_and_counts_distinct_traces(
         def __getattr__(self, name):
             return lambda *args, **kwargs: None
 
-    monkeypatch.setattr(vllm_torchtpu, "logger", _Logger())
+    monkeypatch.setattr(parallel_precompile, "logger", _Logger())
     owned_pairs = []
     for r in range(8):
         logged.clear()

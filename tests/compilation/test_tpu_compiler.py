@@ -533,6 +533,34 @@ class TestTpuCompilerCache:
 
         return list(compilers()), compile, compiled, replayed
 
+    def test_replay_checks_later_peer_after_graph_mismatch(self, tmp_path, monkeypatch):
+        import torch
+
+        (a, b, c), compile, compiled, replayed = self._peer_compilers(
+            tmp_path, monkeypatch, 3
+        )
+        compile(a, graph=torch.fx.symbolic_trace(lambda x: x + 7))
+        compile(b)
+        compile(c)
+        assert compiled == [0, 1]
+        assert replayed == ["entry-from-rank-1"]
+
+    def test_shared_mount_does_not_allow_cross_host_replay(self, tmp_path, monkeypatch):
+        from vllm_torchtpu.compilation import tpu_compiler
+
+        (a, b), compile, compiled, replayed = self._peer_compilers(
+            tmp_path, monkeypatch
+        )
+        for compiler, host in [(a, "host-a"), (b, "host-b")]:
+            monkeypatch.setattr(
+                tpu_compiler.os,
+                "uname",
+                lambda host=host: SimpleNamespace(nodename=host),
+            )
+            compile(compiler)
+        assert compiled == [0, 1]
+        assert replayed == []
+
     def test_a_peer_artifact_is_replayed_instead_of_compiled(
         self, tmp_path, monkeypatch
     ):
@@ -635,10 +663,13 @@ class TestTpuCompilerCache:
         )
         compile(a)
         assert os.path.exists(os.path.join(a.cache_dir, "artifact_bucket.failed"))
-        start = time.monotonic()
+        monkeypatch.setattr(
+            time,
+            "sleep",
+            lambda _: pytest.fail("waited despite the owner failure marker"),
+        )
         with wait_for_peer_artifact(30.0):
             fn, _ = compile(b)
-        assert time.monotonic() - start < 10.0
         assert replayed == []
         # The lazy backend compiles on the first call: b built its own.
         fn()
@@ -665,23 +696,23 @@ class TestTpuCompilerCache:
         _, handle = compile(a)
         assert handle is None
         assert os.path.exists(os.path.join(a.cache_dir, "artifact_bucket.failed"))
-        start = time.monotonic()
+        monkeypatch.setattr(
+            time,
+            "sleep",
+            lambda _: pytest.fail("waited despite the owner failure marker"),
+        )
         with wait_for_peer_artifact(30.0):
             compile(b)
-        assert time.monotonic() - start < 10.0
         assert compiled == [0, 1]
         assert replayed == []
 
     def test_a_marker_for_another_graph_is_ignored(self, tmp_path, monkeypatch):
         """A marker from a rank that traced a different graph does not cut the
         wait short: the rank compiling this graph may still save it."""
-        import time
-
         import torch
 
         from vllm_torchtpu.compilation.tpu_compiler import (
             TpuCompilerAdaptor,
-            wait_for_peer_artifact,
         )
 
         (a, b), compile, compiled, replayed = self._peer_compilers(
@@ -692,32 +723,27 @@ class TestTpuCompilerCache:
         )
         compile(a, graph=torch.fx.symbolic_trace(lambda x: x * 3 - 1))
         assert os.path.exists(os.path.join(a.cache_dir, "artifact_bucket.failed"))
-        start = time.monotonic()
-        with wait_for_peer_artifact(0.3):
-            compile(b)
-        assert time.monotonic() - start >= 0.3
-        assert compiled == [0, 1]
+        assert b._peer_failed("artifact_bucket", "different fingerprint") is None
 
     def test_a_marker_from_an_earlier_run_is_ignored(self, tmp_path, monkeypatch):
         """A marker older than this process does not cut the wait short."""
-        import time
-
         from vllm_torchtpu.compilation import tpu_compiler
-        from vllm_torchtpu.compilation.tpu_compiler import wait_for_peer_artifact
 
         (a, b), compile, compiled, replayed = self._peer_compilers(
             tmp_path, monkeypatch
         )
-        os.makedirs(a.cache_dir)
+        monkeypatch.setattr(
+            tpu_compiler.TpuCompilerAdaptor, "_save_handle", lambda *args: False
+        )
+        compile(a)
         marker = os.path.join(a.cache_dir, "artifact_bucket.failed")
-        open(marker, "w").close()
+        with open(marker) as f:
+            fingerprint = f.read()
+        assert fingerprint
+        assert b._peer_failed("artifact_bucket", fingerprint) == marker
         old = tpu_compiler._PROCESS_START - 3600
         os.utime(marker, (old, old))
-        start = time.monotonic()
-        with wait_for_peer_artifact(0.3):
-            compile(b)
-        assert time.monotonic() - start >= 0.3
-        assert compiled == [1]
+        assert b._peer_failed("artifact_bucket", fingerprint) is None
 
     def test_a_saved_artifact_clears_an_old_marker(self, tmp_path, monkeypatch):
         (a, _), compile, compiled, replayed = self._peer_compilers(

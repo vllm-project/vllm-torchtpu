@@ -136,7 +136,7 @@ if TYPE_CHECKING:
     TPU_ROPE_CACHE_TRUNCATE: bool = False
     TPU_ROPE_CACHE_ROW_MAJOR: bool = False
     TPU_MOE_HASH_TABLE_ROW_MAJOR: bool = False
-    TPU_PARALLEL_PRECOMPILE: bool = True
+    TPU_PARALLEL_PRECOMPILE: bool | None = None
     TPU_RECLAIM_COMPILE_MEMORY: bool = False
     TPU_STREAMIDX_CHUNK_TOKENS: int | None = None
     TPU_SPARSE_MLA_DCP_FUSED_Q_GATHER: bool = True
@@ -1064,8 +1064,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Fraction above the time of a full prefix-free step that a step may
     # take before its chunks are shortened.
     "TPU_PP_CHUNK_SLACK": lambda: float(os.getenv("TPU_PP_CHUNK_SLACK", "0.1")),
-    # Distribute compatible cold-start compiles among local TPU workers.
-    "TPU_PARALLEL_PRECOMPILE": env_bool("TPU_PARALLEL_PRECOMPILE", default=True),
+    # Auto shares compatible DSv4.1 buckets; explicit True retains local
+    # rotation for other models. False leaves vLLM scheduling unchanged.
+    "TPU_PARALLEL_PRECOMPILE": env_optional_bool("TPU_PARALLEL_PRECOMPILE"),
     # Trade compile-boundary cleanup time for lower resident host memory.
     "TPU_RECLAIM_COMPILE_MEMORY": env_bool("TPU_RECLAIM_COMPILE_MEMORY", default=False),
     # Token-axis chunk size for the GLM-5.2 / DSv4 StreamIndex top-k kernel.

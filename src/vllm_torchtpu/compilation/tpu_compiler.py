@@ -802,8 +802,11 @@ class TpuCompilerAdaptor(CompilerInterface):
             paths = self._peer_paths(key)
         if not paths:
             return None
-        compiled_fn = self._replay(paths[0], graph, was_wrapped, fingerprint)
-        return None if compiled_fn is None else (compiled_fn, paths[0])
+        for path in paths:
+            compiled_fn = self._replay(path, graph, was_wrapped, fingerprint)
+            if compiled_fn is not None:
+                return compiled_fn, path
+        return None
 
     @staticmethod
     def _link_artifact(src: str, dst: str) -> bool:

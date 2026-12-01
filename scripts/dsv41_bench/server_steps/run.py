@@ -267,6 +267,7 @@ def main() -> None:
         "scenario": args.scenario,
         "compile_sizes": buckets,
         "cache_mode": "fresh per host",
+        "parallel_precompile_override": env.get("TPU_PARALLEL_PRECOMPILE"),
         "serialization": "enabled",
         "engram_transfer": "raw_dma",
         "tier2": "disabled (public and internal)",

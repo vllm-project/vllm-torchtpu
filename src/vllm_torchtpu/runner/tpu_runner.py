@@ -6474,7 +6474,10 @@ class TPUModelRunner(GPUModelRunner):
         if self.enforce_eager:
             return
         with self.maybe_setup_dummy_loras(self.lora_config):
-            with self._precompile_timed("model backbone"):
+            with (
+                self._precompile_timed("model backbone"),
+                set_current_vllm_config(self.vllm_config),
+            ):
                 self._precompile_backbone()
 
             self._precompile_sampling_subgraphs()

@@ -303,6 +303,9 @@ def test_ci_launch_and_optional_profile_share_one_server(
     assert not (tmp_path / "persistent-cache").exists()
     assert all(not root.exists() for root in compiler_roots)
     manifest = json.loads((tmp_path / "results/manifest.json").read_text())
+    assert manifest["parallel_precompile_override"] == os.environ.get(
+        "TPU_PARALLEL_PRECOMPILE"
+    )
     assert manifest["cache_mode"] == "fresh per host"
     if scenario == "decode_dp16":
         assert manifest["moe_kernel"] == "push"

@@ -115,7 +115,10 @@ The harness creates fresh host-local vLLM and TorchInductor cache directories
 for each launch and removes them after shutdown. This lets local workers
 compile independent stage/bucket pairs concurrently and reuse matching
 executables during cold startup. JAX and native Tier-2 caches are disabled,
-and inherited native Tier-3 cache paths are cleared.
+and inherited native Tier-3 cache paths are cleared. Peer scheduling defaults
+to DSv4.1 with TP1, PP1 and multiple local DP/EP ranks. The manifest records
+any explicit precompile override. The prefill and two-host decode CI lanes
+check each host's startup counters for deferred compilation and peer replay.
 
 Profiles are enabled only by `--profile` and written directly under `--out/profile`.
 No `ARTIFACT_LOCAL_DIR` or shared scratch directory is required. Do not enable compiler

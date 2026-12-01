@@ -95,6 +95,20 @@ python scripts/dsv41_bench/server_steps/run.py \
   --out "$results/benchmark" \
   --startup-timeout 7200 "${launch_args[@]}"
 
+# Verify the serving default on each host, including the headless decode worker.
+if [[ "$scenario" == encoder_extend || "$scenario" == decode_dp16 ]]; then
+  python - "$results/benchmark/startup-phases.json" <<'PY_REPLAY'
+import json
+import sys
+
+with open(sys.argv[1]) as f:
+    ranks = json.load(f)["ranks"].values()
+for event in ("deferred_precompiles", "peer_replays"):
+    if not any(rank.get(event, 0) for rank in ranks):
+        raise SystemExit(f"Cold startup recorded no {event} on this host")
+PY_REPLAY
+fi
+
 if [[ "${DSV41_HOST_RANK:-0}" == 1 ]]; then
   exit 0
 fi
