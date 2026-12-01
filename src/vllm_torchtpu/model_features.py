@@ -285,6 +285,28 @@ class SharedFeatures:
     # shows reused compile caches and no KV-capacity regression.
     kv_budget_pin_tolerance: float = 0.0
 
+    # Engine core: with blocks split over ranks inside the model (main-KV
+    # DCP), prefix-cache hits at the hash unit instead of the D*B scheduler
+    # block, with copy-on-write of a partially hit block
+    # (vllm_torchtpu._patch_vllm_qsa_dcp_fine_prefix_hits). Any KV connector
+    # turns it off.
+    # Off by default: only Qwen4Exp splits KV blocks over ranks inside the model,
+    # and the finer hits change which blocks the scheduler shares.
+    # TODO(DRZDONG): make it the default and remove this field once a second
+    # model with model-internal DCP shows matching outputs and higher prefix
+    # hits.
+    qsa_dcp_fine_prefix: bool = False
+
+    # With qsa_dcp_fine_prefix: at request free, also register partial entries
+    # at the hash boundaries inside the request's last block, not only at the
+    # prompt's last boundary.
+    # Off by default: only Qwen4Exp splits KV blocks over ranks inside the model,
+    # and the finer hits change which blocks the scheduler shares.
+    # TODO(DRZDONG): make it the default and remove this field once a second
+    # model with model-internal DCP shows matching outputs and higher prefix
+    # hits.
+    qsa_dcp_fine_prefix_seq_tail: bool = False
+
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):
             value = self.__dict__[field.name]
