@@ -477,12 +477,12 @@ def packed_field_packet(values, v, exponent, *, roll=pltpu.roll):
 def field_relay(batch: int, sequence_rows: int, group: int, heads: int) -> bool:
     """Whether a call relays the fields' all-gather through the chip's other rank: the
     verifies of four-row sequences and plain B32 (32 ranks, one index head a rank) at DCP32,
-    and attention DP2's plain B128 (64 group rows) and B16x4, B24x4, B32x4 and B64x4 verifies
+    and attention DP2's plain B128 (64 group rows) and B16x4, B24x4, B32x4, B48x4 and B64x4 verifies
     (32 to 128 group rows), 16 ranks, two index heads a rank."""
     return (mla_dcp.verify_shape(batch, sequence_rows) in ((2, 4), (4, 4), (8, 4), (16, 4))
             or (batch, sequence_rows, group, heads) == (32, 1, 32, 1) and _config().attention_dp == 1
             or (batch, sequence_rows, group, heads) in ((64, 1, 16, 2), (32, 4, 16, 2), (48, 4, 16, 2), (64, 4, 16, 2),
-                                                        (128, 4, 16, 2))
+                                                        (96, 4, 16, 2), (128, 4, 16, 2))
             and _config().attention_dp == 2)
 
 
@@ -1289,14 +1289,23 @@ class IndexScorer:
 
         return dsa_gather.list_group_rows(self._selections()[0])
 
-    def compact_lists(self, lo, hi):
+    def compact_lists(self, lo, hi, wait: bool = True):
         """With ``defer_lists``: the gather lists of row groups ``lo .. hi`` (traced, :meth:`list_group_rows` rows
-        each), whose counts score_and_select left (when the step scores)."""
+        each), whose counts score_and_select left (when the step scores). ``wait`` False: their SMEM copies are
+        left in flight for :meth:`wait_lists`."""
         from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_gather
 
         with self.scope("index_gather_lists"):
             pl.when(self.runs)(lambda: dsa_gather.compact_groups(
-                self._selections()[0], self.s.gather, 0, self.sequence_rows, *self._list_form(), lo, hi))
+                self._selections()[0], self.s.gather, 0, self.sequence_rows, *self._list_form(), lo, hi, wait))
+
+    def wait_lists(self, lo, hi):
+        """Waits for the SMEM copies of row groups ``lo .. hi``' lists that ``compact_lists(lo, hi, wait=False)``
+        started."""
+        from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_gather
+
+        with self.scope("index_gather_lists"):
+            pl.when(self.runs)(lambda: dsa_gather.wait_groups(self._selections()[0], self.s.gather, 0, lo, hi))
 
     def _list_block(self, row, page):
         """Row ``row``'s pool block of its local page ``page`` (resolved gather lists: rows by slot)."""

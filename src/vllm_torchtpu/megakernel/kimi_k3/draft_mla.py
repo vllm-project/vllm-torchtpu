@@ -271,6 +271,14 @@ class MlaDsparkDraft:
         """The verify commits its KDA states itself (``DsparkDraft.takes_states``)."""
         return False
 
+    def takes_rows(self, requests: int, rows_per: int) -> bool:
+        """Tokens in the draft's rows (``DsparkDraft.takes_rows``)."""
+        return False
+
+    def chained_operand(self, control_state, vectors, modes) -> None:
+        """No next verify operand (``DsparkDraft.chained_operand``)."""
+        return None
+
     def __init__(
         self,
         max_position: int,
@@ -819,6 +827,8 @@ class MlaDsparkDraft:
         rows_per,
         sampled=False,
         accepted=None,
+        modes=None,
+        row_index=None,
     ):
         if accepted is not None:
             raise ValueError("the MLA draft does not commit a verify's KDA states")
@@ -874,6 +884,7 @@ class MlaDsparkDraft:
         spec_shapes,
         state_bank=None,
         post_states=None,
+        runner_rows=0,
     ) -> list:
         from vllm_torchtpu.megakernel.compilation import CompileCall
 

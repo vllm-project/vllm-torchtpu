@@ -207,11 +207,13 @@ def test_compact_lists_each_rows_selected_sublane_rows(
     )
 
 
-@pytest.mark.parametrize("resolved", [False, True])
-def test_count_lists_and_compact_groups_match_compact(resolved):
+@pytest.mark.parametrize("trip_pages", [16, 32])  # PAGE_LISTS: B16x4-B64x4, B8x4
+@pytest.mark.parametrize("resolved,wait", [(False, True), (True, True), (True, False)])
+def test_count_lists_and_compact_groups_match_compact(resolved, wait, trip_pages):
     """The deferred lists (dsa_gather.deferred): count_lists' counts from the mask
     words and compact_groups' lists, group by group, are compact's by pages, with
-    stale bytes in the words past each block's plane bound."""
+    stale bytes in the words past each block's plane bound; with ``wait`` False,
+    once wait_groups has waited for the groups' SMEM copies."""
     import jax
     import jax.numpy as jnp
     from jax.experimental import pallas as pl
@@ -219,7 +221,7 @@ def test_count_lists_and_compact_groups_match_compact(resolved):
 
     from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_gather
 
-    sequence_rows, trip_pages = 4, 16
+    sequence_rows = 4
     bounds = np.array((96, 45, 68, 0), np.int32)
     vrows, planes, capacity = 8 * len(bounds), 96, dsa_gather.capacity(sequence_rows)
     rng = np.random.default_rng(1)
@@ -285,7 +287,10 @@ def test_count_lists_and_compact_groups_match_compact(resolved):
                 trip_pages,
                 jnp.int32(g),
                 jnp.int32(g + 1),
+                wait,
             )
+        if not wait:
+            dsa_gather.wait_groups(selection, lists, 0, jnp.int32(0), jnp.int32(groups))
         words_out[...] = lists.codes[...]
         counts_out[...] = lists.counts[...]
         for v in range(vrows):

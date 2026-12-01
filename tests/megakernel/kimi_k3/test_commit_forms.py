@@ -84,31 +84,35 @@ def test_tile_rows_commit_writes_the_row_loops_bytes(interpret, seed):
     )
 
 
+@pytest.mark.parametrize("rows", [128, 16])
 @pytest.mark.parametrize("block", [4, 8])
-def test_dp2_slab_commit_writes_the_kernels_slab_rows(interpret, block):
-    """dspark_dp2_slab_commit puts request j's two slabs where the draft kernel wrote
-    them into the ring: the 128-row slabs of its first and last new rows."""
+def test_dp2_slab_commit_writes_the_kernels_slab_rows(interpret, block, rows):
+    """dspark_dp2_slab_commit leaves the ring as the draft kernel's slab writes would:
+    the ``rows``-row slabs of request j's first and last new rows, holding the ring's
+    rows with the new rows written in, in place."""
     from jax.sharding import Mesh
     from jax.sharding import PartitionSpec as P
 
     from vllm_torchtpu.megakernel.kimi_k3.kernels import dspark_dp2
 
     rng = np.random.default_rng(block)
-    requests, layers, window = 4, 5, 2048
-    group = requests // 2  # rank 0's group: requests 0 and 1
+    requests, layers, window = 8, 5, 2048
+    group = requests // 2  # rank 0's group: requests 0 .. 3
     cache = rng.standard_normal((1, requests, layers, window, 128)).astype(np.float32)
     cache = jnp.asarray(cache, jnp.bfloat16)
-    slabs = rng.standard_normal((1, group, layers, 2, 128, 128)).astype(np.float32)
-    slabs = np.asarray(jnp.asarray(slabs, jnp.bfloat16))
-    position = np.array([126, 2045, 5, 300], np.int32)  # a slab edge, the window's
+    new_rows = rng.standard_normal((group, layers, block, 128)).astype(np.float32)
+    new_rows = np.asarray(jnp.asarray(new_rows, jnp.bfloat16))
+    # A slab edge, the window's edge, a tile edge at block 8, inside one tile.
+    position = np.array([126, 2045, 300, 33, 5, 7, 9, 11], np.int32)
     scalars = np.concatenate([position, np.zeros(2 * requests, np.int32)])
     expected = np.array(cache)
     for j in range(group):
-        starts = [(position[j] + k) % window // 128 * 128 for k in (0, block - 1)]
-        if starts[0] == starts[1]:  # the kernel's two slabs are then the same
-            slabs[0, j, :, 1] = slabs[0, j, :, 0]
-        for i, start in enumerate(starts):
-            expected[0, j, :, start : start + 128] = slabs[0, j, :, i]
+        expected[0, j][:, (position[j] + np.arange(block)) % window] = new_rows[j]
+    slabs = np.zeros((1, group, layers, 2, rows, 128), expected.dtype)
+    for j in range(group):
+        for i, k in enumerate((0, block - 1)):
+            start = (position[j] + k) % window // rows * rows
+            slabs[0, j, :, i] = expected[0, j, :, start : start + rows]
 
     def local(scalars, slabs, cache):
         return dspark_dp2._commit_slabs(scalars, slabs[0], cache[0], block)[None]
@@ -232,6 +236,36 @@ def test_pipelined_kda_commit_writes_the_row_loops_bytes(interpret, null_period)
         np.testing.assert_array_equal(np.asarray(actual), np.asarray(expected))
 
 
+def test_recurrent_commit_writes_the_row_loops_recurrent_bytes(interpret):
+    """paged.commit_selected_recurrent_rows writes the recurrent states the selected
+    row loop writes, skipping null-slot targets."""
+    rng = np.random.default_rng(3)
+    slots_n, layers, posts = 8, paged.KDA_COMMIT_PIECES, 16
+    conv_slots = jnp.zeros((slots_n, layers, 3, 8, 128), jnp.bfloat16)
+    recurrent_slots = jnp.asarray(
+        rng.standard_normal((slots_n, layers, 2, 8, 128)), jnp.float32
+    )
+    conv = jnp.zeros((posts, layers, 3, 8, 128), jnp.bfloat16)
+    recurrent = jnp.asarray(
+        rng.standard_normal((posts, layers, 2, 8, 128)), jnp.float32
+    )
+    targets = jnp.asarray([3, 0, 6, 4, 1, 5], jnp.int32)  # 0 and 4: null slots
+    sources = jnp.asarray([2, 7, 9, 3, 15, 12], jnp.int32)
+    _, expected = paged._commit_kda_states(
+        conv_slots,
+        recurrent_slots,
+        conv,
+        recurrent,
+        targets,
+        source_rows=sources,
+        null_period=4,
+    )
+    actual = paged.commit_selected_recurrent_rows(
+        recurrent_slots, recurrent, targets, sources, 4
+    )
+    np.testing.assert_array_equal(np.asarray(actual), np.asarray(expected))
+
+
 def test_conv_commit_writes_the_row_loops_conv_bytes(interpret):
     """paged.commit_selected_conv_rows writes the convolution states the selected
     row loop writes, skipping null-slot targets."""
@@ -333,3 +367,203 @@ def test_draft_state_commit_writes_the_row_loops_bytes(
     )(scalars, recurrent_slots, recurrent)
     assert int(reuses[0]) == 1  # the pool is handed back once, by release or by finish
     np.testing.assert_array_equal(np.asarray(actual), np.asarray(expected))
+
+
+@pytest.mark.parametrize("requests", [8, 16, 24, 32])
+def test_post_state_sources_continue_each_live_sequence_in_its_own_rows(requests):
+    """paged._post_state_sources: under attention DP2 a live sequence whose rows
+    hold the same request as the last verify's reads the post-state row that
+    DecodeOps._finish_verify committed from, one of its own rows; padding
+    sequences and requests that moved read their slots (-1)."""
+    from vllm_torchtpu.megakernel.kimi_k3.decode_ops import (
+        dp_group_rows,
+        dp_row_owners,
+    )
+
+    dp, rows_per, bank = 2, 4, 33
+    rows, share = requests * rows_per, requests // dp
+    group_rows = rows // dp
+    rng = np.random.default_rng(requests)
+    slots = np.zeros(requests, np.int64)
+    for g in range(dp):  # group g's slots g (n - 1) + 1 .., some padding
+        live = rng.permutation(np.arange(1, bank))[:share] + g * (bank - 1)
+        slots[g * share : (g + 1) * share] = np.where(rng.random(share) < 0.2, 0, live)
+    moved = slots.copy()
+    moved[[0, share]] = moved[[1, share + 1]]  # a swap in each group
+    accepted = rng.integers(0, rows_per, requests)
+    order = np.argsort(dp_group_rows(rows, dp))
+    owners = dp_row_owners(rows)
+    per_pair = group_rows // owners
+    for g in range(dp):
+        # The last verify's [targets | sources], as DecodeOps._finish_verify builds.
+        own = slots[g * share : (g + 1) * share]
+        local = np.where(own == 0, 0, own - g * (bank - 1))
+        first = np.arange(share) * rows_per
+        source = first + np.where(own == 0, rows_per - 1, accepted[g * share :][:share])
+        last = np.concatenate(
+            [local + k * bank for k in range(dp)]
+            + [source + k * group_rows for k in range(dp)]
+        )
+        for now in (slots, moved):
+            # This verify's state rows, as decode_paged indexes them.
+            q = np.arange(group_rows)
+            batch_rows = q // per_pair * (rows // owners) + g * per_pair + q % per_pair
+            held = np.repeat(now, rows_per)[order][batch_rows]
+            held = np.where(held == 0, 0, held - g * (bank - 1))
+            index = np.concatenate([held + k * bank for k in range(dp)])
+            got = np.asarray(
+                paged._post_state_sources(
+                    jnp.asarray(index, jnp.int32),
+                    jnp.asarray(last, jnp.int32),
+                    bank,
+                    rows_per,
+                )
+            )
+            for row in range(rows):
+                request = g * share + (row % group_rows) // rows_per
+                same = now[request] != 0 and now[request] == slots[request]
+                if row % rows_per or not same:
+                    assert got[row] == -1, (g, row)
+                else:
+                    assert got[row] == last[dp * share + row // rows_per]
+                    assert row <= got[row] < row + rows_per
+
+
+@pytest.mark.parametrize("post_history", [False, True])
+def test_post_sources_read_the_post_rows_of_both_kda_states(interpret, post_history):
+    """decode_megakernel.KdaStateStream with post_sources: a sequence whose first
+    row's entry r >= 0 reads its input recurrent state (with post_history, its
+    convolution history too) from post row r, which the stream then overwrites
+    with the rows' new post-states; the others read their slots."""
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import decode_megakernel as kernel
+
+    rng = np.random.default_rng(5)
+    banks, chunk, chunks, rows_per = 6, 4, 2, 4
+    rows = chunk * chunks
+    history = jnp.asarray(rng.standard_normal((banks, 3, 8, 128)), jnp.bfloat16)
+    state = jnp.asarray(rng.standard_normal((banks, 2, 8, 128)), jnp.float32)
+    history_posts = jnp.asarray(rng.standard_normal((rows, 3, 8, 128)), jnp.bfloat16)
+    state_posts = jnp.asarray(rng.standard_normal((rows, 2, 8, 128)), jnp.float32)
+    slots = jnp.asarray([3] * rows_per + [5] * rows_per, jnp.int32)
+    post_sources = jnp.asarray([2, -1, -1, -1, -1, -1, -1, -1], jnp.int32)
+
+    def body(
+        slots_ref,
+        sources_ref,
+        history_hbm,
+        state_hbm,
+        _,
+        __,
+        firsts_history,
+        firsts_state,
+        history_out,
+        state_out,
+        history_buffers,
+        state_buffers,
+        read_semaphores,
+        write_semaphores,
+    ):
+        stream = kernel.KdaStateStream(
+            history_hbm,
+            state_hbm,
+            history_out,
+            state_out,
+            history_buffers,
+            state_buffers,
+            read_semaphores,
+            write_semaphores,
+            chunk=chunk,
+            chunks=chunks,
+            slots=slots_ref,
+            sequence_rows=rows_per,
+            post_sources=sources_ref,
+            post_history=post_history,
+        )
+        stream.prime()
+        for index in range(chunks):
+            history_vmem, state_vmem = stream.acquire(index)
+            firsts_history[index] = history_vmem[0]
+            firsts_state[index] = state_vmem[0]
+            # The rows' new post-states: here the input's first row + 1.
+            history_vmem[...] = jnp.broadcast_to(
+                history_vmem[0:1] + 1, history_vmem.shape
+            )
+            state_vmem[...] = jnp.broadcast_to(state_vmem[0:1] + 1, state_vmem.shape)
+            stream.release(index)
+        stream.finish()
+
+    hbm = pl.BlockSpec(memory_space=pltpu.HBM)
+    firsts_history, firsts_state, history_out, state_out = pl.pallas_call(
+        body,
+        out_shape=(
+            jax.ShapeDtypeStruct((chunks, *history.shape[1:]), history.dtype),
+            jax.ShapeDtypeStruct((chunks, *state.shape[1:]), state.dtype),
+            jax.ShapeDtypeStruct(history_posts.shape, history_posts.dtype),
+            jax.ShapeDtypeStruct(state_posts.shape, state_posts.dtype),
+        ),
+        input_output_aliases={4: 2, 5: 3},
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=2,
+            in_specs=[hbm] * 4,
+            out_specs=[pl.BlockSpec(memory_space=pltpu.VMEM)] * 2 + [hbm] * 2,
+            scratch_shapes=(
+                pltpu.VMEM((3, chunk, *history.shape[1:]), history.dtype),
+                pltpu.VMEM((3, chunk, *state.shape[1:]), state.dtype),
+                pltpu.SemaphoreType.DMA((3, 2)),
+                pltpu.SemaphoreType.DMA((3, 2)),
+            ),
+        ),
+    )(slots, post_sources, history, state, history_posts, state_posts)
+    expected_history = (history_posts[2] if post_history else history[3], history[5])
+    np.testing.assert_array_equal(
+        np.asarray(firsts_history[0]), np.asarray(expected_history[0])
+    )
+    np.testing.assert_array_equal(
+        np.asarray(firsts_history[1]), np.asarray(expected_history[1])
+    )
+    np.testing.assert_array_equal(
+        np.asarray(firsts_state[0]), np.asarray(state_posts[2])
+    )
+    np.testing.assert_array_equal(np.asarray(firsts_state[1]), np.asarray(state[5]))
+    for index in range(chunks):
+        written = slice(index * chunk, (index + 1) * chunk)
+        np.testing.assert_array_equal(
+            np.asarray(history_out[written]),
+            np.broadcast_to(np.asarray(firsts_history[index] + 1), (chunk, 3, 8, 128)),
+        )
+        np.testing.assert_array_equal(
+            np.asarray(state_out[written]),
+            np.broadcast_to(np.asarray(firsts_state[index] + 1), (chunk, 2, 8, 128)),
+        )
+
+
+def test_settle_commits_the_conv_rows_the_verify_committed(interpret):
+    """DecodeOps.settle_states' commit of a chained verify's convolution rows
+    (paged._commit_selected_rows_pipelined with both banks) writes the bytes the
+    unchained verify's paged.commit_selected_conv_rows writes, null slots skipped,
+    and the recurrent rows paged.commit_selected_recurrent_rows writes."""
+    rng = np.random.default_rng(7)
+    slots_n, layers, posts = 8, paged.KDA_COMMIT_PIECES, 16
+    conv_slots = jnp.asarray(
+        rng.standard_normal((slots_n, layers, 3, 8, 128)), jnp.bfloat16
+    )
+    recurrent_slots = jnp.asarray(
+        rng.standard_normal((slots_n, layers, 2, 8, 128)), jnp.float32
+    )
+    conv = jnp.asarray(rng.standard_normal((posts, layers, 3, 8, 128)), jnp.bfloat16)
+    recurrent = jnp.asarray(
+        rng.standard_normal((posts, layers, 2, 8, 128)), jnp.float32
+    )
+    targets = jnp.asarray([3, 0, 6, 4, 1, 5], jnp.int32)  # 0 and 4: null slots
+    sources = jnp.asarray([2, 7, 9, 3, 15, 12], jnp.int32)
+    settled = paged._commit_selected_rows_pipelined(
+        conv_slots, recurrent_slots, conv, recurrent, targets, sources, 4
+    )
+    committed = (
+        paged.commit_selected_conv_rows(conv_slots, conv, targets, sources, 4),
+        paged.commit_selected_recurrent_rows(
+            recurrent_slots, recurrent, targets, sources, 4
+        ),
+    )
+    for expected, actual in zip(committed, settled, strict=True):
+        np.testing.assert_array_equal(np.asarray(actual), np.asarray(expected))

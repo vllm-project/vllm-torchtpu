@@ -29,7 +29,7 @@ pytestmark = pytest.mark.cpu_test
 CHUNK = dspark.CHUNK
 
 
-@pytest.mark.parametrize("rows", [8, 16, 48, 64])
+@pytest.mark.parametrize("rows", [8, 16, 48, 64, 96, 128])
 def test_row_pair_wires_sum_the_lane_wires_bits(rows):
     pack_pairs, unpack_pairs = dspark_dp2._pack_row_pairs, dspark_dp2._unpack_row_pairs
 
@@ -55,3 +55,57 @@ def test_row_pair_wires_sum_the_lane_wires_bits(rows):
     expected = partials[0].astype(jnp.bfloat16).astype(jnp.float32)
     np.testing.assert_array_equal(np.asarray(round_trip), np.asarray(expected))
     np.testing.assert_array_equal(np.asarray(pairs), np.asarray(lanes))
+
+
+@pytest.mark.parametrize("rows", [64, 96, 128])
+def test_row_pair_wire_halves_are_slices_of_the_whole_wire(rows):
+    """The split reductions (draft_split_reduction_shapes) pack and unpack each
+    row half on its own."""
+    words, half = rows // 4, rows // 2
+    pack_pairs, unpack_pairs = dspark_dp2._pack_row_pairs, dspark_dp2._unpack_row_pairs
+
+    def kernel(partial_ref, whole_ref, halves_ref, unpacked_ref):
+        whole_ref[...] = pack_pairs(partial_ref[...].astype(jnp.bfloat16))
+        for h in range(2):
+            part = partial_ref[pl.ds(h * half, half)].astype(jnp.bfloat16)
+            halves_ref[pl.ds(h * words, words)] = pack_pairs(part)
+            unpacked = unpack_pairs(whole_ref[pl.ds(h * words, words)])
+            unpacked_ref[pl.ds(h * half, half)] = unpacked
+
+    partial = jax.random.normal(jax.random.PRNGKey(rows), (rows, CHUNK)) * 100
+    wire = jax.ShapeDtypeStruct((half, CHUNK), jnp.float32)
+    whole, halves, unpacked = pl.pallas_call(
+        kernel,
+        out_shape=(wire, wire, jax.ShapeDtypeStruct((rows, CHUNK), jnp.float32)),
+        interpret=pltpu.InterpretParams(),
+    )(partial)
+    whole_bits = np.asarray(whole).view(np.uint32)
+    np.testing.assert_array_equal(np.asarray(halves).view(np.uint32), whole_bits)
+    expected = partial.astype(jnp.bfloat16).astype(jnp.float32)
+    np.testing.assert_array_equal(np.asarray(unpacked), np.asarray(expected))
+
+
+@pytest.mark.parametrize("rows", [64, 96, 128])
+def test_argmax_field_rows_round_trip_the_packet_lanes(rows):
+    fields = dspark_dp2.ARGMAX_FIELDS
+
+    def kernel(packets_ref, rows_ref, back_ref):
+        field_rows = dspark_dp2._lanes_to_rows(packets_ref[...], fields)
+        rows_ref[...] = field_rows
+        back_ref[...] = dspark_dp2._rows_to_lanes(field_rows, rows)
+
+    packets = jax.random.randint(
+        jax.random.PRNGKey(rows), (rows, 128), -(2**31), 2**31 - 1, jnp.int32
+    )
+    field_rows, back = pl.pallas_call(
+        kernel,
+        out_shape=(
+            jax.ShapeDtypeStruct((fields, 128), jnp.int32),
+            jax.ShapeDtypeStruct((rows, 128), jnp.int32),
+        ),
+        interpret=pltpu.InterpretParams(),
+    )(packets)
+    packets, field_rows = np.asarray(packets), np.asarray(field_rows)
+    back = np.asarray(back)
+    np.testing.assert_array_equal(field_rows[:, :rows], packets[:, :fields].T)
+    np.testing.assert_array_equal(back[:, :fields], packets[:, :fields])

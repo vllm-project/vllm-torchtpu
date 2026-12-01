@@ -19,6 +19,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from jax.experimental import pallas as pl
+from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.megakernel.common import pool_alias
 from vllm_torchtpu.megakernel.kimi_k3.kernels import decode_megakernel
@@ -83,4 +84,49 @@ def test_store_wire_pieces_writes_the_reshapes_bits(rows, first, count):
     reshaped, stored = call(values)
     np.testing.assert_array_equal(
         np.asarray(stored).view(np.uint16), np.asarray(reshaped).view(np.uint16)
+    )
+
+
+@pytest.mark.parametrize("rows", [8, 12, 16])
+def test_store_wire_rows_f32_writes_the_decodes_bits(rows):
+    """The word-strided store writes the reshape decode's bits (-0, denormals, inf)."""
+    latent = 3584
+    payload = rows * latent // 256
+    rng = np.random.default_rng(rows)
+    values = rng.standard_normal((2, rows, latent), dtype=np.float32) * 3
+    values[0, 0, :5] = [0.0, -0.0, 1e-40, -1e-39, np.inf]
+
+    def kernel(values_ref, decoded_ref, stored_ref, wires_ref):
+        for block in range(2):
+            # The routed tail's encode (moe's encode_expert) and decode
+            # (decode_gathered_experts).
+            bf16 = (
+                values_ref[block]
+                .reshape(rows * latent // 128, 128)
+                .astype(jnp.bfloat16)
+            )
+            wire = pltpu.bitcast(bf16, jnp.uint32)
+            wires_ref[block] = jax.lax.bitcast_convert_type(wire, jnp.float32)
+            words = jax.lax.bitcast_convert_type(wires_ref[pl.ds(block, 1)], jnp.uint32)
+            decoded = pltpu.bitcast(words, jnp.bfloat16).astype(jnp.float32)
+            decoded_ref[block * rows : (block + 1) * rows, :latent] = decoded.reshape(
+                rows, latent
+            )
+            decode_megakernel._store_wire_rows_f32(
+                wires_ref.bitcast(jnp.uint32).at[block, :payload],
+                stored_ref.bitcast(jnp.uint32),
+                block * rows,
+                rows,
+                latent,
+            )
+
+    out = jax.ShapeDtypeStruct((2 * rows, 4096), jnp.float32)
+    scratch = [pltpu.VMEM((2, payload, 128), jnp.float32)]
+    call = pl.pallas_call(
+        kernel, out_shape=(out, out), scratch_shapes=scratch, interpret=True
+    )
+    decoded, stored = call(jnp.asarray(values))
+    np.testing.assert_array_equal(
+        np.asarray(stored)[:, :latent].view(np.uint32),
+        np.asarray(decoded)[:, :latent].view(np.uint32),
     )

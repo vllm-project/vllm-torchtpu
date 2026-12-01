@@ -152,6 +152,8 @@ def _batched_fn(
     commit_states: bool = False,
     control_update: Any = None,
     pad_logits: bool = True,
+    chain_enter: bool = False,
+    row_take: bool = False,
 ) -> Any:
     """The batched draft op's global-view function: one ``fused`` call over
     the request dimension (the draft weights stream once for all requests),
@@ -172,9 +174,17 @@ def _batched_fn(
     returned last. ``control_update`` (one greedy call of all requests):
     ``(vectors, ids, state) -> (emitted, state)``, the updates below in one
     kernel (``dspark_dp2.make_control_update``). ``pad_logits`` False: ``fused``
-    takes the requests' verify logits as they come, not padded to the block."""
+    takes the requests' verify logits as they come, not padded to the block.
+    ``chain_enter`` (with ``control_update`` built so): a final ``modes``
+    operand, and the op also returns the next step's verify ids and packet
+    (``dspark_dp2.make_control_update``'s ``chain_enter``). ``row_take`` (with
+    ``control_update`` built for it, ``runner_rows``): a final ``index``
+    operand, and the emitted tokens come in the runner's rows
+    (``KimiDecoder._row_take``'s gather, in the control kernel)."""
     if control_update is not None and (first or verified is not None or sampled):
         raise ValueError("the control kernel takes one greedy call of all requests")
+    if (chain_enter or row_take) and control_update is None:
+        raise ValueError("the next operand and the runner rows need the control kernel")
     width, R, k = dspark.ROWS, requests, rows_per
     total = (requests if verified is None else verified) * k
     rows = slice(first * k, (first + R) * k)
@@ -183,6 +193,12 @@ def _batched_fn(
     def fn(*args):
         import jax.numpy as jnp
 
+        index = ()
+        if row_take:
+            args, index = args[:-1], args[-1:]
+        modes = ()
+        if chain_enter:
+            args, modes = args[:-1], args[-1:]
         commit = ()
         if commit_states:
             args, commit = args[:-3], args[-3:]
@@ -234,8 +250,18 @@ def _batched_fn(
             caches_out = caches_out[:, None]
             positions_out = positions_out[:, None]
         if control_update is not None:
-            emitted, state = control_update(vectors_out, ids, state)
-            return vectors_out[None], caches_out, positions_out, emitted, state, *commit
+            emitted, state, *enter = control_update(
+                vectors_out, ids, state, *modes, *index
+            )
+            return (
+                vectors_out[None],
+                caches_out,
+                positions_out,
+                emitted,
+                state,
+                *commit,
+                *enter,
+            )
         accepted_all = vectors_out[:, dspark.OUT_COUNT]  # [R]
         bonus_all = vectors_out[:, dspark.OUT_BONUS]  # [R]
         tokens_r = tokens.reshape(R, k)
@@ -402,6 +428,8 @@ class DsparkDraft:
         if self.attention_dp == 2:
             (self.dp2,) = kernel_modules("dspark_dp2")
             self.names = tuple(self.dp2.WEIGHT_NAMES)
+        # The last DP2 call's next verify operand (_step_dp2, chained_operand).
+        self._next_operand: tuple | None = None
 
     @property
     def aux_layers(self) -> tuple[int, ...]:
@@ -521,13 +549,51 @@ class DsparkDraft:
         """Whether this draft's greedy step after a ``requests`` x ``rows_per``
         verify commits the verify's accepted recurrent KDA states
         (``decode_ops.AcceptedStates``) itself: the DP2 kernel at
-        ``KernelConfig.draft_state_commit_shapes``."""
-        settings = kernel_config.active()
+        ``KernelConfig.draft_state_commit_shapes``, but not where the next verify
+        reads them in place (``kda_post_state_chain_shapes``)."""
+        settings, shape = kernel_config.active(), (requests, rows_per)
         return (
             self.dp2 is not None
             and settings.kda_skip_null_commits
-            and (requests, rows_per) in settings.draft_state_commit_shapes
+            and shape in settings.draft_state_commit_shapes
+            and shape not in settings.kda_post_state_chain_shapes
         )
+
+    def chains_enter(self, requests: int, rows_per: int) -> bool:
+        """Whether the DP2 draft op after a ``requests`` x ``rows_per`` verify
+        also returns the next step's verify operand
+        (``KernelConfig.draft_chained_enter_shapes``)."""
+        settings, shape = kernel_config.active(), (requests, rows_per)
+        return (
+            shape in settings.draft_chained_enter_shapes
+            and shape in settings.draft_control_kernel_shapes
+            and shape in settings.draft_stacked_ring_shapes
+            and self.dp2 is not None
+        )
+
+    def takes_rows(self, requests: int, rows_per: int) -> bool:
+        """Whether the DP2 draft op after a ``requests`` x ``rows_per`` verify
+        returns its tokens in the runner's rows, given their index
+        (``KernelConfig.draft_row_take_shapes``)."""
+        settings, shape = kernel_config.active(), (requests, rows_per)
+        return (
+            shape in settings.draft_row_take_shapes
+            and shape in settings.draft_control_kernel_shapes
+            and self.dp2 is not None
+        )
+
+    def chained_operand(self, control_state, vectors, modes) -> tuple | None:
+        """``(ids, packet)`` of the next verify the last DP2 draft call
+        returned, if it read this ``control_state``, stacked ``vectors``
+        (:meth:`batch_vectors`) and ``modes``: what the decoder's enter op
+        would build from them. Else None."""
+        chained, self._next_operand = self._next_operand, None
+        if chained is None:
+            return None
+        *read, ids, packet = chained
+        if all(a is b for a, b in zip(read, (control_state, vectors, modes))):
+            return ids, packet
+        return None
 
     def draft_bank(self, control: Any) -> torch.Tensor:
         """The sampled drafts' scores per control slot, for block verification."""
@@ -880,11 +946,13 @@ class DsparkDraft:
         spec_shapes: tuple[tuple[int, int], ...],
         state_bank: torch.Tensor | None = None,
         post_states: torch.Tensor | None = None,
+        runner_rows: int = 0,
     ) -> list:
         """Configured draft graphs with canonical state shapes. ``state_bank``
         and ``post_states``: the decoder's recurrent KDA bank and its verifies'
         post-state buffer, for the draft calls that commit a verify's accepted
-        states (:meth:`takes_states`).
+        states (:meth:`takes_states`). ``runner_rows``: the length of the row
+        index the DP2 calls take at :meth:`takes_rows` shapes.
 
         Fresh vectors and returned vectors have the same backing shape, so
         these graphs also cover new/continuing state mixtures. The ordinary
@@ -912,6 +980,7 @@ class DsparkDraft:
                 state,
                 state_bank,
                 post_states,
+                runner_rows,
             )
         drafted = {
             count for r, k in spec_shapes for _, count in self.parts(r, k) if count > 8
@@ -1006,6 +1075,7 @@ class DsparkDraft:
         state,
         state_bank,
         post_states,
+        runner_rows=0,
     ) -> list:
         """:meth:`compilation_calls` under attention DP2: each spec shape's stack,
         draft and unstack ops, and the ring conversion."""
@@ -1051,7 +1121,14 @@ class DsparkDraft:
                 )
             calls.append(
                 CompileCall(
-                    self._dp2_op("draft", R, control, spec_rows, null_period),
+                    self._dp2_op(
+                        "draft",
+                        R,
+                        control,
+                        spec_rows,
+                        null_period,
+                        runner_rows if self.takes_rows(R, spec_rows) else 0,
+                    ),
                     (
                         *weights,
                         stacked["cache"],
@@ -1067,6 +1144,16 @@ class DsparkDraft:
                         state,
                         torch.empty((verified, 2), dtype=torch.int32),
                         *commit,
+                        *(
+                            (torch.empty(verified, dtype=torch.int32),)
+                            if self.chains_enter(R, spec_rows)
+                            else ()
+                        ),
+                        *(
+                            (torch.empty(runner_rows, dtype=torch.int32),)
+                            if self.takes_rows(R, spec_rows)
+                            else ()
+                        ),
                     ),
                     {},
                     priority=2 * rows,
@@ -1086,6 +1173,8 @@ class DsparkDraft:
         rows_per: int,
         sampled: bool = False,
         accepted: Any = None,
+        modes: torch.Tensor | None = None,
+        row_index: torch.Tensor | None = None,
     ) -> tuple[list[DraftState], torch.Tensor, torch.Tensor]:
         """Draft after a batched verify whose packed operand was ``ids``.
         ``decisions`` [R, 2] contains its accepted counts and bonus tokens.
@@ -1098,7 +1187,11 @@ class DsparkDraft:
         the control state)``. ``sampled``: Gumbel-max drafts, their scores
         kept in the bank (``draft_bank``) for block verification.
         ``accepted``: the verify's ``decode_ops.AcceptedStates``, committed
-        by the draft call (:meth:`takes_states`)."""
+        by the draft call (:meth:`takes_states`). ``modes``: the verify's
+        modes, which the DP2 call takes for the next operand
+        (:meth:`chains_enter`, :meth:`chained_operand`). ``row_index``: each
+        runner row's request (``R``: none), by which the DP2 call returns the
+        tokens at :meth:`takes_rows` shapes, ``[len(row_index), 8]``."""
         if self.dp2 is not None:
             return self._step_dp2(
                 states,
@@ -1111,6 +1204,8 @@ class DsparkDraft:
                 rows_per,
                 sampled,
                 accepted,
+                modes,
+                row_index,
             )
         if accepted is not None:
             raise ValueError("only the DP2 draft commits a verify's KDA states")
@@ -1154,17 +1249,21 @@ class DsparkDraft:
         control: Any = None,
         rows_per: int = 0,
         null_period: int | None = None,
+        runner_rows: int = 0,
     ) -> Any:
         """The DP2 step's ops: ``stack_*`` / ``unstack_*`` (the per-request
         caches, positions and vectors to and from one operand: Torch ops take at
         most 64 arguments), ``ring`` (a TP32-layout ring to the DP2 layout) and
         ``draft`` (one DP2 kernel call for both groups' ``requests``, then the
         control updates: ``_batched_fn``; with ``null_period`` it also commits
-        a verify's accepted states, a bank of ``2 null_period`` slots)."""
+        a verify's accepted states, a bank of ``2 null_period`` slots; with
+        ``runner_rows`` it returns the tokens in the runner's rows,
+        :meth:`takes_rows`)."""
         key = ("dp2", kind, requests, rows_per) + (
             (control.key(),) if control is not None else ()
         )
         key += (null_period,) if null_period is not None else ()
+        key += (("rows", runner_rows),) if runner_rows else ()
         if key in self._ops:
             return self._ops[key]
         import jax.numpy as jnp
@@ -1214,6 +1313,10 @@ class DsparkDraft:
                 null_period=null_period,
             )
             settings, shape = kernel_config.active(), (R, rows_per)
+            chain = self.chains_enter(R, rows_per)
+            take = runner_rows > 0
+            if take != self.takes_rows(R, rows_per):
+                raise ValueError("the runner rows' index at takes_rows shapes only")
             batched_fn = _batched_fn(
                 self.dspark,
                 fused,
@@ -1223,23 +1326,38 @@ class DsparkDraft:
                 rows_per,
                 commit_states=commit,
                 control_update=(
-                    self.dp2.make_control_update(control, self.mesh, R, rows_per)
+                    self.dp2.make_control_update(
+                        control,
+                        self.mesh,
+                        R,
+                        rows_per,
+                        chain_enter=chain,
+                        runner_rows=runner_rows,
+                    )
                     if shape in settings.draft_control_kernel_shapes
                     else None
                 ),
                 pad_logits=shape not in settings.draft_row_logits_shapes,
+                chain_enter=chain,
+                row_take=take,
             )
             count = len(self.names)
             op = register_global_op(
                 f"pallas::k3_dspark_dp2_draft_r{R}x{rows_per}"
-                + ("_states" if commit else ""),
+                + ("_states" if commit else "")
+                + ("_enter" if chain else "")
+                + ("_rows" if take else ""),
                 self.mesh,
                 batched_fn,
                 (P(AXIS),) * count
                 + (P(AXIS), P(), P())
                 + (P(), P(AXIS), P(), P(), P())
-                + (P(AXIS),) * (3 * commit),
-                (P(), P(AXIS), P(), P(), P()) + (P(AXIS),) * commit,
+                + (P(AXIS),) * (3 * commit)
+                + (P(),) * chain
+                + (P(),) * take,
+                (P(), P(AXIS), P(), P(), P())
+                + (P(AXIS),) * commit
+                + (P(),) * (2 * chain),
                 donate_argnums=(count, count + 8) if commit else (count,),
                 export_key=repr(
                     (
@@ -1252,6 +1370,8 @@ class DsparkDraft:
                         dataclasses.astuple(c),
                     )
                     + ((("states", null_period),) if commit else ())
+                    + (("enter",) if chain else ())
+                    + ((("rows", runner_rows),) if take else ())
                 ),
             )
         self._ops[key] = op
@@ -1269,10 +1389,13 @@ class DsparkDraft:
         rows_per,
         sampled,
         accepted=None,
+        modes=None,
+        row_index=None,
     ):
         """:meth:`step_batched` under attention DP2: group ``g``'s requests are
         rows ``g R / 2 ..`` (the decoder's placement); one DP2 kernel call drafts
         both groups."""
+        self._next_operand = None
         if sampled:
             raise NotImplementedError(
                 "the attention DP2 DSpark draft is greedy only (block verification "
@@ -1312,8 +1435,19 @@ class DsparkDraft:
         if accepted is not None:
             commit = (accepted.bank, accepted.states, accepted.rows)
         null_period = accepted.bank.shape[1] // 2 if accepted is not None else None
+        chain = self.chains_enter(R, rows_per)
+        if chain and modes is None:
+            raise ValueError("the chained draft op takes the verify's modes")
+        take = self.takes_rows(R, rows_per)
+        if take and row_index is None:
+            raise ValueError("the draft op takes the runner rows' index")
         vectors, caches, positions, emitted, control_state, *bank = self._dp2_op(
-            "draft", R, control, rows_per, null_period
+            "draft",
+            R,
+            control,
+            rows_per,
+            null_period,
+            row_index.shape[0] if take else 0,
         )(
             *(self.weights[n] for n in self.names),
             caches,
@@ -1325,13 +1459,25 @@ class DsparkDraft:
             control_state,
             decisions,
             *commit,
+            *((modes,) if chain else ()),
+            *((row_index,) if take else ()),
         )
+        if chain:
+            *bank, next_ids, next_packet = bank
         if accepted is not None:
             accepted.adopt(*bank)
         if keep_stacked:
             rings = StackedRings(
                 caches, positions, vectors, self._dp2_op("unstack_vector", R)
             )
+            if chain:
+                self._next_operand = (
+                    control_state,
+                    vectors,
+                    modes,
+                    next_ids,
+                    next_packet,
+                )
             new = [
                 DraftState(None, None, None, layout=j // share, stacked=rings, index=j)
                 for j in range(R)

@@ -68,6 +68,7 @@ def _run(
     sixteen_row_passes=False,
     early_setup=False,
     final_groups=False,
+    triple_passes=False,
     **constants,
 ):
     """The stream's output bits; with ``final_groups`` also each 4-token group's
@@ -130,6 +131,7 @@ def _run(
             expert_input_size=layout.K, expert_width=layout.NSL * layout.WS,
             expert_output_size=layout.K, sixteen_row_passes=sixteen_row_passes,
             early_setup=early_setup,
+            triple_passes=triple_passes,
             final_groups=(4, hand_over) if final_groups else None,
         )  # fmt: skip
 
@@ -167,15 +169,25 @@ def test_gathered_rows_match_the_compact_rows(monkeypatch, m, experts):
     np.testing.assert_array_equal(gathered, compact)
 
 
+@pytest.mark.parametrize("experts,seed", [(8, 20), (4, 21)])
+@pytest.mark.parametrize("triple_passes", [False, True])
 @pytest.mark.parametrize("precopy_max", [128, 8])
-def test_sixteen_row_passes_match_eight_row_passes(monkeypatch, precopy_max):
+def test_sixteen_row_passes_match_eight_row_passes(
+    monkeypatch, precopy_max, triple_passes, experts, seed
+):
     """Paired passes (two 8-row halves under one dot per weight tile, an odd last
-    pass alone) give the 8-row passes' bits on both row paths, with experts of 8,
-    9 to 16, 17 to 24 and 26 rows."""
-    inputs = _inputs(64, 8, seed=20)
+    pass alone or, with triple_passes, joined to the pair before it) give the
+    8-row passes' bits on both row paths, with experts of 8, 9 to 16, 17 to 24 and
+    26 rows (8 experts) or of 32 to 40 rows (4 experts: a pair, then the
+    joined pass)."""
+    inputs = _inputs(64, experts, seed=seed)
     eight = _run(monkeypatch, inputs, PRECOPY_MAX=precopy_max)
     sixteen = _run(
-        monkeypatch, inputs, sixteen_row_passes=True, PRECOPY_MAX=precopy_max
+        monkeypatch,
+        inputs,
+        sixteen_row_passes=True,
+        triple_passes=triple_passes,
+        PRECOPY_MAX=precopy_max,
     )
     np.testing.assert_array_equal(sixteen, eight)
 
@@ -228,6 +240,85 @@ def test_group_order_sorts_groups_by_their_last_expert(m):
         order = sorted(range(m // 4), key=lambda g: (last[g], g))
         assert table.rows[1, : m // 4].tolist() == order
         assert table.rows[2, : m // 4].tolist() == last[order].tolist()
+
+
+@pytest.mark.parametrize("rows", [1, 2, 4])
+def test_few_row_passes_match_the_eight_row_pass(monkeypatch, rows):
+    """_block_dot_rows, its multipliers read from the ring, gives _block_dot's bits
+    (scales expanded, 8 rows) on its rows: gate/up and both down entries (entry 1's
+    blocks start at multiplier row 12, sublane 4)."""
+    import jax
+    import jax.numpy as jnp
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import routed_expert_layout as layout
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import routed_expert_stream as stream
+
+    class StrideZeroAsOneRow:  # as in _run
+        def __getattr__(self, name):
+            return getattr(pl, name)
+
+        def ds(self, start, size=None, stride=None):
+            if stride == 0:
+                return pl.ds(start, 1)
+            return pl.ds(start, size) if stride is None else pl.ds(start, size, stride)
+
+    monkeypatch.setattr(stream, "pl", StrideZeroAsOneRow())
+    *_, gate_up, down = _inputs(8, 1, seed=rows)
+    rng = np.random.default_rng(rows)
+    fp8, f32 = jnp.float8_e4m3fn, jnp.float32
+    nsl, ws, k = layout.NSL, layout.WS, layout.K
+    values = (rng.standard_normal((8, k)) * 40).clip(-448, 448)
+    act = jnp.asarray(values, f32).astype(fp8)
+    act_down = act[:, :ws]
+
+    def kernel(act, act_down, gate_up, down, eight, few, gu_scales, dn_scales, *stage):
+        stream._expand_scales(gate_up, down, gu_scales, dn_scales, 0)
+        for e in range(nsl):
+            packed = gate_up.at[0, e, pl.ds(0, k // 8), :]
+            eight[e, :, : 2 * ws] = stream._block_dot(
+                act[...], packed, gu_scales.at[e], k, 2 * ws, dot_tile=128, adt=fp8
+            )
+            few[e, :, : 2 * ws] = stream._block_dot_rows(
+                act[pl.ds(0, rows)], packed, stream._gate_up_scale_tile(gate_up, 0, e),
+                k, 2 * ws, adt=fp8, stage=stage,
+            )  # fmt: skip
+            packed = down.at[0, pl.ds(e * ws // 8, ws // 8), :]
+            first = e * layout.DN_BLOCKS
+            eight[nsl + e] = stream._block_dot(
+                act_down[...], packed, dn_scales, ws, k, dot_tile=256, adt=fp8,
+                first_block=first,
+            )  # fmt: skip
+            few[nsl + e] = stream._block_dot_rows(
+                act_down[pl.ds(0, rows)], packed, stream._down_scale_tile(down, 0), ws,
+                k, adt=fp8, stage=stage, first_block=first,
+            )  # fmt: skip
+
+    vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+    eight, few = pl.pallas_call(
+        kernel,
+        out_shape=[
+            jax.ShapeDtypeStruct((2 * nsl, 8, k), f32),
+            jax.ShapeDtypeStruct((2 * nsl, rows, k), f32),
+        ],
+        in_specs=[vmem] * 4,
+        out_specs=[vmem] * 2,
+        scratch_shapes=[
+            pltpu.VMEM((nsl, stream.GATE_UP_SCALE_ROWS, 2 * ws), f32),
+            pltpu.VMEM((stream.DOWN_SCALE_ROWS, k), f32),
+            *[pltpu.VMEM((64, 128), f32)] * stream.ROW_STAGE_SLOTS,
+        ],
+        interpret=pltpu.InterpretParams(),
+    )(act, act_down, gate_up[:1], down[:1])
+    eight, few = np.asarray(eight)[:, :rows], np.asarray(few)
+    width = [2 * ws] * nsl + [k] * nsl  # gate/up fills the first 2 WS columns
+    for part, n in enumerate(width):
+        got = few[part, :, :n]
+        assert np.isfinite(got).all() and np.abs(got).sum() > 0
+        np.testing.assert_array_equal(
+            got.view(np.uint32), eight[part, :, :n].view(np.uint32)
+        )
 
 
 @pytest.mark.parametrize("rows,width", [(8, 128), (16, 128), (8, 256), (16, 256)])

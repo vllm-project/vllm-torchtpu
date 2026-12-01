@@ -2575,6 +2575,7 @@ def test_k31_dp2_plain_decode_takes_its_forms_by_batch():
                     "output_gather",
                     "overlap_router_latent",
                     "parity_routed_gather",
+                    "shared_during_routing",
                 ),
                 32: (
                     *ORDERED,
@@ -2597,6 +2598,7 @@ def test_k31_dp2_plain_decode_takes_its_forms_by_batch():
                     "output_gather",
                     "overlap_router_latent",
                     "parity_routed_gather",
+                    "shared_during_routing",
                 ),
                 32: (*ORDERED, "output_gather", "overlap_router_latent"),
                 64: (*ORDERED, "output_gather"),
@@ -2682,9 +2684,9 @@ def test_k31_dp2_moe_output_goes_to_the_dp_group_by_shape(sequence_rows, forms):
 
 def test_index_fields_relay_at_dcp32_shapes_and_attention_dp2_b128(monkeypatch):
     """dsa_decode.field_relay: DCP32's four-row verifies and plain B32 (one index
-    head a rank), and attention DP2's plain B128 and B16x4/B24x4/B32x4/B64x4 verifies
-    (64, or 32 to 128 group rows over a DCP16 group, two index heads a rank); not DP2's
-    other plain calls or verifies."""
+    head a rank), and attention DP2's plain B128 and B16x4/B24x4/B32x4/B48x4/B64x4
+    verifies (64, or 32 to 128 group rows over a DCP16 group, two index heads a rank);
+    not DP2's other plain calls or verifies."""
     from vllm_torchtpu.megakernel.kimi_k3.kernels import dsa_decode, mla_dcp
 
     dp2 = dsa_decode._config().replace(attention_dp=2, dcp_group=16)
@@ -2693,7 +2695,7 @@ def test_index_fields_relay_at_dcp32_shapes_and_attention_dp2_b128(monkeypatch):
     assert dsa_decode.field_relay(64, 1, 16, 2)
     for rows in (16, 32, 48):
         assert not dsa_decode.field_relay(rows, 1, 16, 2)
-    for rows in (32, 48, 64, 128):
+    for rows in (32, 48, 64, 96, 128):
         assert dsa_decode.field_relay(rows, 4, 16, 2)
     for rows, sequence_rows in ((4, 4), (8, 4), (16, 4), (8, 8), (16, 8), (32, 8)):
         assert not dsa_decode.field_relay(rows, sequence_rows, 16, 2)

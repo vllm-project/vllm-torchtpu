@@ -98,14 +98,63 @@ def _flat_gather32(packet: jax.Array) -> jax.Array:
     return gathered.reshape(TP_SIZE, sublanes * 128)[:, :n]
 
 
-def greedy(local_logits: jax.Array, flat_gather: bool = False) -> jax.Array:
+def _argmax_carrying(values: jax.Array, axis: int, carried=()):
+    """``(maximum, argmax, *carried at argmax)`` along ``axis`` as one variadic
+    reduction with ``jnp.argmax``'s reducer and identity (a NaN wins, then the
+    lowest index of equal values), so the index is ``jnp.argmax``'s. The
+    maximum is the reducer's value: equal to the element at the index, up to
+    the sign of a zero and a NaN's payload."""
+
+    def reducer(op, acc):
+        (op_value, op_index, *op_rest), (acc_value, acc_index, *acc_rest) = op, acc
+        pick_value = (op_value > acc_value) | (op_value != op_value)
+        pick_index = pick_value | ((op_value == acc_value) & (op_index < acc_index))
+        return (
+            jnp.where(pick_value, op_value, acc_value),
+            jnp.where(pick_index, op_index, acc_index),
+            *(jnp.where(pick_index, a, b) for a, b in zip(op_rest, acc_rest)),
+        )
+
+    index = jax.lax.broadcasted_iota(jnp.int32, values.shape, axis)
+    inits = (
+        jnp.array(-jnp.inf, values.dtype),
+        jnp.array(0, jnp.int32),
+        *(jnp.array(0, c.dtype) for c in carried),
+    )
+    return jax.lax.reduce((values, index, *carried), inits, reducer, (axis,))
+
+
+def _take_entries(values: jax.Array, entries: jax.Array) -> jax.Array:
+    """``jnp.take_along_axis(values, entries[:, None], axis=1)[:, 0]`` of int32
+    ``values`` ``[n, m]`` as one masked sum: a negative entry wraps once, one
+    still outside ``0..m-1`` takes the int32 minimum (take_along_axis's fill)."""
+    width = values.shape[1]
+    entries = jnp.where(entries < 0, entries + width, entries)
+    hit = jnp.arange(width)[None, :] == entries[:, None]
+    taken = jnp.sum(jnp.where(hit, values, 0), axis=1)
+    return jnp.where(
+        (entries >= 0) & (entries < width), taken, jnp.iinfo(jnp.int32).min
+    )
+
+
+def greedy(
+    local_logits: jax.Array, flat_gather: bool = False, one_reduce: bool = False
+) -> jax.Array:
     """``[rows]`` int32 argmax over the full vocabulary. ``flat_gather``:
     gather the packets with :func:`_flat_gather32` (K3.1's single verify and
-    ``KernelConfig.verify_flat_gather_shapes``)."""
+    ``KernelConfig.verify_flat_gather_shapes``). ``one_reduce``
+    (``KernelConfig.verify_greedy_reduce_shapes``): each argmax and the value
+    or id it selects come from one reduction (:func:`_argmax_carrying`), not an
+    argmax and a ``take_along_axis`` (six small XLA ops each); the maxima only
+    meet in the ranks' argmax, where a zero's sign and a NaN's payload do not
+    count, so the ids are the same."""
     rows, width = local_logits.shape
     rank = jax.lax.axis_index(AXIS)
-    local_id = jnp.argmax(local_logits, axis=1).astype(jnp.int32)
-    local_max = jnp.take_along_axis(local_logits, local_id[:, None], axis=1)[:, 0]
+    if one_reduce:
+        local_max, local_id = _argmax_carrying(local_logits, 1)
+    else:
+        local_id = jnp.argmax(local_logits, axis=1).astype(jnp.int32)
+        local_max = jnp.take_along_axis(local_logits, local_id[:, None], axis=1)[:, 0]
     global_id = local_id + rank * width
     if (
         rows > 0
@@ -128,6 +177,8 @@ def greedy(local_logits: jax.Array, flat_gather: bool = False) -> jax.Array:
         maxima, ids = jax.lax.all_gather(
             (local_max, global_id), AXIS, axis=0
         )  # [ranks, rows]
+    if one_reduce:
+        return _argmax_carrying(maxima, 0, (ids,))[2]
     winner = jnp.argmax(maxima, axis=0)
     return jnp.take_along_axis(ids, winner[None], axis=0)[0]
 
@@ -711,12 +762,14 @@ def verify_acceptance(
     synthetic_rates=None,
     single=False,
     flat_gather=False,
+    one_reduce=False,
 ):
     """Replicated [requests, 2] accepted-count/bonus before KDA state commit.
 
     Runs inside the verifier's shard_map. Preserve the drafter's lowest-rank,
     lowest-token greedy ties, per-request random draws and forced cold counts.
     Synthetic acceptance takes precedence over temperature, as in the drafter.
+    ``one_reduce``: :func:`greedy`'s, and the bonus taken by one masked sum.
     """
     requests, rows = tokens.shape
     temperature, top_p, top_k, seed = parameters
@@ -731,11 +784,14 @@ def verify_acceptance(
         forced = jnp.where(modes == 0, 0, drawn).astype(jnp.int32)
 
     def greedy_decision(_):
-        targets = greedy(local_logits, flat_gather).reshape(requests, rows)
+        targets = greedy(local_logits, flat_gather, one_reduce).reshape(requests, rows)
         match = tokens[:, 1:] == targets[:, :-1]
         first = jnp.min(jnp.where(match, rows - 1, jnp.arange(rows - 1)), axis=1)
         count = jnp.where(forced >= 0, forced, first)
-        bonus = jnp.take_along_axis(targets, count[:, None], axis=1)[:, 0]
+        if one_reduce:
+            bonus = _take_entries(targets, count)
+        else:
+            bonus = jnp.take_along_axis(targets, count[:, None], axis=1)[:, 0]
         return jnp.stack((count, bonus), axis=1)
 
     if synthetic_rates is not None:

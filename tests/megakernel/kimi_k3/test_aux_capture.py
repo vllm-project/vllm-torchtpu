@@ -1,0 +1,157 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""The DSpark aux capture's direct copies (_aux_rows_copies) against the rows
+the gather capture writes, on 32 interpreted DP2 ranks. The gather capture
+copies _gather_dp_moe_rows' ``out`` whole, which holds DP group d's pair p's
+held rows at rows (2 p + d) * held (the gather's pool_alias wire views do not
+interpret)."""
+
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+pytestmark = pytest.mark.cpu_test
+
+HIDDEN = 1024
+# (held rows of a rank pair, first of core 1's own rows): the B2x8/B4x4, B8x4
+# and B32x4 verifies, whose two cores both keep every held row.
+ALL_ROWS_FORMS = ((2, None), (4, None), (16, None))
+# The B16x4 and B24x4 verifies, whose cores keep only their own rows.
+OWN_ROWS_FORMS = ((8, 4), (12, 8))
+
+
+def _aux_output(mesh, held_rows, own_split):
+    """Every rank's aux output after its direct copies of ``held_rows[rank]``."""
+    import functools
+
+    import jax
+    import jax.numpy as jnp
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+    from jax.sharding import PartitionSpec as P
+
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import decode_megakernel as dm
+
+    held = held_rows.shape[1]
+
+    def run(row, aux, semaphores, lane=None):
+        if own_split is None:
+            remote, own = dm._aux_rows_copies(
+                row, aux, held // 2, semaphores, cross_peer=dm.MOE_ROWS_CROSS_PEER
+            )
+            own, receives = (own,), remote
+        else:
+            copies = functools.partial(
+                dm._aux_own_rows_copies,
+                row,
+                aux,
+                own_split,
+                lane,
+                semaphores,
+                cross_peer=dm.MOE_ROWS_CROSS_PEER,
+            )
+            (remote, own), receives = copies(), copies(arrivals=True)
+        for copy in (*remote, *own):
+            copy.start()
+        for copy in remote:
+            copy.wait_send()
+        for copy in own:
+            copy.wait()
+        for copy in receives:
+            copy.wait_recv()
+
+    def kernel(row, aux, aux_semaphores):
+        semaphores = tuple(aux_semaphores.at[index] for index in range(3))
+        if own_split is None:
+            run(row, aux, semaphores)
+            return
+        for core in range(2):
+            pl.when(jax.lax.axis_index("tp") % 2 == core)(
+                functools.partial(run, row, aux, semaphores, core)
+            )
+
+    call = pl.pallas_call(
+        kernel,
+        out_shape=jax.ShapeDtypeStruct((8 * held, HIDDEN), jnp.bfloat16),
+        in_specs=[pl.BlockSpec(memory_space=pltpu.VMEM)],
+        out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
+        scratch_shapes=[pltpu.SemaphoreType.DMA((3,))],
+        interpret=pltpu.InterpretParams(uninitialized_memory="nan", detect_races=True),
+    )
+    return jax.shard_map(
+        lambda row: call(row[0])[None],
+        mesh=mesh,
+        in_specs=P("tp"),
+        out_specs=P("tp"),
+        check_vma=False,
+    )(jnp.asarray(held_rows))
+
+
+def _direct_copies_equal_the_gather(forms):
+    """(32 CPU devices) every rank's aux output is the batch in the gather's
+    row order."""
+    import jax
+    import jax.numpy as jnp
+    from jax.sharding import Mesh
+
+    mesh = Mesh(np.array(jax.devices()[:32]), ("tp",))
+    rank = np.arange(32)
+    for held, own_split in forms:
+        rng = np.random.default_rng(held)
+        rows = rng.standard_normal((8 * held, HIDDEN)).astype(jnp.bfloat16)
+        # Rank r holds the rows of (DP group r // 16, pair (r % 8) // 2).
+        first = ((rank % 8) // 2 * 2 + rank // 16) * held
+        held_rows = np.stack([rows[start : start + held] for start in first])
+        if own_split is not None:
+            # Only a core's own rows are current; the copies must not read
+            # the others.
+            own = np.arange(held)[None, :] < own_split
+            held_rows[np.where((rank % 2 == 0)[:, None] != own)] = np.nan
+        aux = _aux_output(mesh, held_rows, own_split)
+        for r in range(32):
+            np.testing.assert_array_equal(
+                np.asarray(aux[r]), rows, err_msg=f"held {held}, rank {r}"
+            )
+
+
+def _run_on_32_ranks(forms):
+    root = Path(__file__).resolve().parents[3]
+    env = {
+        **os.environ,
+        "JAX_PLATFORMS": "cpu",
+        "XLA_FLAGS": "--xla_force_host_platform_device_count=32",
+        "PYTHONPATH": os.pathsep.join(
+            [str(root / "src"), str(root), os.environ.get("PYTHONPATH", "")]
+        ),
+    }
+    code = (
+        "from tests.megakernel.kimi_k3 import test_aux_capture as t; "
+        f"t._direct_copies_equal_the_gather({forms!r})"
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", code], env=env, capture_output=True, text=True
+    )
+    assert done.returncode == 0, done.stdout[-2000:] + done.stderr[-3000:]
+
+
+def test_direct_copies_of_every_held_row_equal_the_gather():
+    _run_on_32_ranks(ALL_ROWS_FORMS)
+
+
+def test_direct_copies_of_each_cores_own_rows_equal_the_gather():
+    _run_on_32_ranks(OWN_ROWS_FORMS)

@@ -119,6 +119,7 @@ SPAN = 4  # pages per step
 SELECT_CALL_TOKENS = 1024  # dsa_select.TopkSelect.lanes' tokens a call (through IndexScorer.lanes)
 BUFFERS = 4  # steps in flight
 GATHER_ISSUE_UNROLL = 4  # listed sublane rows a trip of a gathered step's DMA issue loop
+FINISH_GROUP_ROWS = 32  # merged rows a trip of attend's ``finish`` (KernelConfig.dcp_finish_under_tail_shapes)
 
 
 def div_mod(x, d: int):
@@ -2609,8 +2610,13 @@ class DcpAttention:
         bounds = [self.batch * g // groups for g in range(groups + 1)]
         return [(bounds[g], bounds[g + 1]) for g in range(groups)]
 
+    def finishes_under_tail(self) -> bool:
+        """Whether ``attend`` takes a ``finish`` (``KernelConfig.dcp_finish_under_tail_shapes``)."""
+        return (self._dp2_shape() in _config().dcp_finish_under_tail_shapes
+                and chunked(self.batch, self.force_chunked) and self.host_combine is None)
+
     def attend(self, queries, new_latents, parity, between: Callable[[], None] | None = None,
-               *, keys=None, key_valid=None):
+               *, keys=None, key_valid=None, finish: Callable[[Any, Any], None] | None = None):
         """``queries`` [B, heads, 640] FP32 absorbed (scale folded in),
         ``new_latents`` [B, 640] FP32, ``parity`` alternating per invocation
         (MLA layer). ``between`` (work independent of the attention) runs while
@@ -2629,11 +2635,20 @@ class DcpAttention:
         first; then per group, in order, its gather is awaited, its pages
         attended and its partials sent -- so a group's local attention runs
         while the next group's queries and the previous group's partials are
-        in flight -- and the merge follows the last combine."""
+        in flight -- and the merge follows the last combine.
+
+        ``finish(rows, first)`` (only where ``finishes_under_tail``): the
+        caller's work on merged rows ``first ..`` (``rows`` [FINISH_GROUP_ROWS,
+        heads, 512] FP32, ``first`` traced), run for every group of rows the
+        chunk loop merged while the last chunks' partials cross, then for the
+        rest; ``attend`` then returns None."""
         if keys is not None and self.sequence_rows == 1:
             raise ValueError("explicit new keys need multi-row sequences")
+        if finish is not None and not self.finishes_under_tail():
+            raise ValueError("finish takes a chunked one-stage combine at dcp_finish_under_tail_shapes")
         if chunked(self.batch, self.force_chunked):
-            return self._attend_chunked(queries, new_latents, between, keys=keys, key_valid=key_valid)
+            return self._attend_chunked(queries, new_latents, between, keys=keys, key_valid=key_valid,
+                                        finish=finish)
         ws, group, member, base, batch = self.ws, self.group, self.member, self.base, self.batch
         heads = group * self.slots
         groups = self.row_groups()
@@ -2811,7 +2826,8 @@ class DcpAttention:
                 ws.receive[parity, member, rows_of(g)] = ws.send[member, rows_of(g)]
 
         early = (self.index is not None and not self.index.packet_fields and len(groups) == 1
-                 and one_sequence_of_eight(self.batch, self.sequence_rows))
+                 and (one_sequence_of_eight(self.batch, self.sequence_rows)
+                      or self._dp2_shape() in _config().dcp_select_overlap_shapes))
         if self.index is not None and not self.index.packet_fields:
             # Kimi-K3.1 with the fields on their own all-gather: the score and the select overlap the query all-gather.
             self.index.receive_fields()
@@ -2824,7 +2840,8 @@ class DcpAttention:
                     with self._scope("local"):
                         build(0)
 
-                # One sequence of eight: the queries land and build during the select's first exchange.
+                # One sequence of eight (and dcp_select_overlap_shapes): the queries land and build during the
+                # select's first exchange.
                 round_hook = receive_and_build
                 self.index.set_round_hooks(round_hook)
             self.index.score_and_select(relay_queries if relayed and not early else None)
@@ -3184,7 +3201,7 @@ def _unpack_fp8_query(packet):
     return jax.lax.bitcast_convert_type(payload, jnp.float8_e4m3fn), scale
 
 
-def _attend_chunked(self, queries, new_latents, between, *, keys=None, key_valid=None):
+def _attend_chunked(self, queries, new_latents, between, *, keys=None, key_valid=None, finish=None):
     """``attend`` for a batch of ``C`` chunks (``chunk_layout``), pipelined:
     queries run two chunks ahead with four ring slots, three with five, else
     one; earlier chunks' combines overlap the current chunk's page attention. Packets
@@ -3632,37 +3649,49 @@ def _attend_chunked(self, queries, new_latents, between, *, keys=None, key_valid
                 slot = query_slot(c)
                 forward_queries(slot, forwarded(slot))
 
+    # With queries ahead or query wires every chunk's packets already left before the score.
+    sends_ahead = not ahead and wires is None
+
     def receive_first():
         # Chunk 0's steps before its attention read no selection, and the packets they wait for left before the
-        # score. With queries ahead every chunk's packets already left, and forward_rest forwards chunk 1's.
-        if not ahead:
+        # score. forward_rest forwards chunk 1's.
+        if sends_ahead:
             pl.when(lookahead < live)(lambda: send_queries(lookahead))
         if relay_ahead and not forward_rest:
             forward_next(0)
         with self._scope("gather_wait"):
             wait_gather(0)
+            if wires is not None and "gather" not in self.skip:
+                finish_stage(0)
         with self._scope("local"):
             build_queries(0)
 
     def send_second():  # chunk 1's send ahead: its slot's last chunk merged in the layer before
-        if not ahead:
+        if sends_ahead:
             pl.when(lookahead + 1 < live)(lambda: send_queries(lookahead + 1))
 
     # receive_first and send_second run under the select's first two exchanges (dcp_select_overlap_shapes),
     # else before the loop.
     select_overlap = self.index is not None and self._dp2_shape() in _config().dcp_select_overlap_shapes
-    if select_overlap and not ahead and lookahead + 2 > ring_slots:
+    if select_overlap and sends_ahead and lookahead + 2 > ring_slots:
         raise ValueError("the select's overlap sends chunk 1's query ahead, which needs no merge first")
-    if select_overlap and wires is not None:
-        raise ValueError("query wires send every query before the select")
 
     def in_loop(c, early=1):
         """Whether chunk ``c`` takes a step before its attention in the loop: from chunk ``early``, 1 (receive_first
         takes chunk 0's steps) or 2 for the send ahead (send_second takes chunk 1's)."""
         return c >= early if select_overlap else True
 
+    def forward_later():
+        with self._scope("gather_wait"):
+            pl.loop(1, live)(lambda c: forward_queries(query_slot(c), forwarded(query_slot(c))))
+
+    # The forwards of chunks 1 .. C-1 under the select's first exchange and chunk 0's steps under its second
+    # (dcp_forwards_under_select_shapes), else after the select.
+    forwards_hooked = (select_overlap and forward_rest
+                       and self._dp2_shape() in _config().dcp_forwards_under_select_shapes)
     if select_overlap:
-        self.index.set_round_hooks(receive_first, send_second)
+        self.index.set_round_hooks(*((forward_later, receive_first) if forwards_hooked
+                                     else (receive_first, send_second)))
     # Deferred gather lists (dsa_gather.deferred; one select pass, steps found from the SMEM bounds): the select
     # leaves the lists' counts, the plan follows, and the chunk loop builds each group of lists before its first
     # step's DMAs start.
@@ -3673,9 +3702,10 @@ def _attend_chunked(self, queries, new_latents, between, *, keys=None, key_valid
     if self.index is not None:
         self.index.defer_lists = defer_lists
         self.index.score_and_select(after_score=forward_first if forward_after_score else None)
-        if forward_rest:
-            with self._scope("gather_wait"):
-                pl.loop(1, live)(lambda c: forward_queries(query_slot(c), forwarded(query_slot(c))))
+        if forwards_hooked:
+            pl.when(jnp.logical_not(self.index.round_hook_runs()))(forward_later)
+        elif forward_rest:
+            forward_later()
         self.plan_gather()
         steps = [(self.counts[b] + self.span - 1) // self.span for b in range(batch)]
     if select_overlap:
@@ -3692,6 +3722,10 @@ def _attend_chunked(self, queries, new_latents, between, *, keys=None, key_valid
         return needed
 
     first_lists_before_loop = defer_lists and self._dp2_shape() in _config().dcp_first_lists_before_loop_shapes
+    late_list_wait = defer_lists and self._dp2_shape() in _config().dsa_gather_late_copy_wait_shapes
+    if late_list_wait and not first_lists_before_loop:
+        raise ValueError("late list copy waits take chunk 0's lists before the loop "
+                         "(KernelConfig.dcp_first_lists_before_loop_shapes)")
     if first_lists_before_loop:
         # Chunk 0's lists and first steps, as the loop's first trip would start them: the loop body then holds no
         # copy of the first steps' DMA code, which takes it past one instruction overlay.
@@ -3707,7 +3741,8 @@ def _attend_chunked(self, queries, new_latents, between, *, keys=None, key_valid
                 built = lists_needed(first_step(chunk * jnp.maximum(c, 1)) + self.buffers)  # chunk 0's: none left
             else:
                 built = jnp.where(c == 0, 0, lists_needed(first_step(chunk * c) + self.buffers))
-            self.index.compact_lists(built, lists_needed(first_step(chunk * (c + 1)) + self.buffers))
+            needed = lists_needed(first_step(chunk * (c + 1)) + self.buffers)
+            self.index.compact_lists(built, needed, wait=not late_list_wait)
             if not first_lists_before_loop:
                 pl.when(c == 0)(self.start_first_steps)
         done = c + lookahead - ring_slots  # merge before issuing the query that reuses this slot
@@ -3748,6 +3783,8 @@ def _attend_chunked(self, queries, new_latents, between, *, keys=None, key_valid
                     pl.when(c == 0)(lambda: wait_gather(0))
                     finish_stage(c)
 
+        if late_list_wait:  # before the attention's prefetches read the lists built above
+            self.index.wait_lists(built, needed)
         local_scope = self._scope("local")
         local_scope.__enter__()
         pl.when(in_loop(c))(lambda: build_queries(c))
@@ -3869,17 +3906,37 @@ def _attend_chunked(self, queries, new_latents, between, *, keys=None, key_valid
     final_send_last = (batch == 32 or batch == 24 and self.heads == 6
                        or self.index is not None and verify_shape(batch, self.sequence_rows) == (16, 4)
                        or self._dp2_shape() in _config().dcp_send_wait_last_shapes)
-    if double_send:  # the loop waited for every chunk's sends but the last two
-        pl.when(live >= 2)(lambda: wait_sent(live - 2))
-    if not final_send_last:
-        wait_sent(live - 1)
-    last_merges(wait_received)
+
+    def tail():
+        if double_send:  # the loop waited for every chunk's sends but the last two
+            pl.when(live >= 2)(lambda: wait_sent(live - 2))
+        if not final_send_last:
+            wait_sent(live - 1)
+        last_merges(wait_received)
+
+    def merged_rows(first, size):
+        return jnp.stack([ws.merged[(first + b) // chunk, pl.ds(slots * (b % chunk), self.heads), :]
+                          for b in range(size)])
+
+    if finish is None:
+        tail()
+    else:
+        if deferred < 1 or batch % FINISH_GROUP_ROWS or FINISH_GROUP_ROWS % chunk:
+            raise ValueError(f"finish takes whole {chunk}-row chunks merged after the loop in "
+                             f"{FINISH_GROUP_ROWS}-row groups of the batch")
+        # The groups the loop merged (chunks below live - deferred) finish while the last chunks' partials cross.
+        loop_groups = jnp.maximum(live - deferred, 0) * chunk // FINISH_GROUP_ROWS
+
+        @pl.loop(0, batch // FINISH_GROUP_ROWS)
+        def finish_group(g):
+            pl.when(g == loop_groups)(tail)
+            first = pl.multiple_of(g * FINISH_GROUP_ROWS, FINISH_GROUP_ROWS)
+            finish(merged_rows(first, FINISH_GROUP_ROWS), first)
     if final_send_last:
         # Merges read receive/own/new buffers, leaving the final send free
         # to drain in parallel. Finish it before the next layer can pack.
         wait_sent(live - 1)
-    return jnp.stack([ws.merged[b // chunk, pl.ds(slots * (b % chunk), self.heads), :]
-                      for b in range(batch)])
+    return None if finish is not None else merged_rows(0, batch)
 
 
 DcpAttention._attend_chunked = _attend_chunked

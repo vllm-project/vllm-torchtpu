@@ -368,11 +368,12 @@ def _compact_by_pages(selection, scratch: GatherScratch, offset: int, blocks: Po
                             high = jnp.where(sub == r, blocks.table[bases[j][r] + entry], high)
                     word = (jnp.left_shift(high, 7) | source
                             | jnp.left_shift(_lanes_at(tokens[rows], source), field_bits))
+                    # Every tile's place l takes the page's word (l - run) mod 128: one lane gather for all.
+                    shifted = _lanes_at(word, (lane - run) & (LANES - 1))
                     new = []
                     for t in range(tiles):
-                        at = position[t] - run
-                        inside = at.astype(jnp.uint32) < count.astype(jnp.uint32)
-                        new.append(jnp.where(inside, _lanes_at(word, at & (LANES - 1)), lists[t]))
+                        inside = (position[t] - run).astype(jnp.uint32) < count.astype(jnp.uint32)
+                        new.append(jnp.where(inside, shifted, lists[t]))
                     run, lists = run + count, new
                 carried.append((run, lists))
             return carried
@@ -455,18 +456,31 @@ def count_lists(selection, scratch: GatherScratch, offset: int, sequence_rows: i
 
 
 def compact_groups(selection, scratch: GatherScratch, offset: int, sequence_rows: int, block_of, pages: int,
-                   lo, hi) -> None:
+                   lo, hi, wait: bool = True) -> None:
     """:func:`compact` by pages of the groups ``lo .. hi`` (traced; :func:`list_group_rows` rows each) after
-    :func:`count_lists` left every count: each group's lists and their SMEM copy, not the counts again."""
+    :func:`count_lists` left every count: each group's lists and their SMEM copy, not the counts again. With
+    ``wait`` False the copies are only started, and :func:`wait_groups` waits for them."""
     rows = list_group_rows(selection)
 
     def copy_group(g):
         copy = _codes_copy(scratch, offset + g * rows, rows)
         copy.start()
-        copy.wait()
+        if wait:
+            copy.wait()
 
     _compact_by_pages(selection, scratch, offset, block_of, pages, sequence_rows, groups=(lo, hi),
                       after_group=copy_group)
+
+
+def wait_groups(selection, scratch: GatherScratch, offset: int, lo, hi) -> None:
+    """Waits for the SMEM copies of groups ``lo .. hi`` that :func:`compact_groups` started without waiting: equal
+    copies on one semaphore, so only the total is waited for, not each group's own copy."""
+    rows = list_group_rows(selection)
+
+    def wait_group(g, _):
+        _codes_copy(scratch, offset + g * rows, rows, stage=False).wait()
+
+    jax.lax.fori_loop(lo, hi, wait_group, None)
 
 
 def compact(selection, scratch: GatherScratch, offset: int, sequence_rows: int = 1, block_of=None,
@@ -598,24 +612,24 @@ def _copy_to_smem(selection, scratch: GatherScratch, offset: int) -> None:
         copy.wait()
 
 
-def _codes_copy(scratch: GatherScratch, offset, rows: int):
+def _codes_copy(scratch: GatherScratch, offset, rows: int, stage: bool = True):
     """The copy of rows ``offset .. offset + rows - 1``'s list words (``offset`` may be traced) into their SMEM
-    list, staged first when it is flat (:func:`_stage_flat_rows`)."""
+    list, staged first when it is flat (:func:`_stage_flat_rows`; ``stage`` False: the copy alone, to wait for)."""
     if scratch.flat:
-        return _stage_flat_rows(scratch, offset, rows)
+        return _stage_flat_rows(scratch, offset, rows, stage)
     at = pl.ds(offset, rows)
     return pltpu.make_async_copy(scratch.codes.at[at], scratch.smem_codes.at[at], scratch.semaphores.at[0])
 
 
-def _stage_flat_rows(scratch: GatherScratch, offset, rows: int):
+def _stage_flat_rows(scratch: GatherScratch, offset, rows: int, stage: bool = True):
     """The copy of rows ``offset ..``'s pool rows (their words below ``ROW_BITS``) into the flat SMEM list: staged
-    as ``[slots * capacity / 128, 128]`` VMEM, whose tiles lay the words out slot after slot. ``offset`` (a multiple
-    of 8) may be traced."""
+    (unless ``stage`` is False) as ``[slots * capacity / 128, 128]`` VMEM, whose tiles lay the words out slot after
+    slot. ``offset`` (a multiple of 8) may be traced."""
     size = scratch.codes.shape[1]
     halves = size // LANES  # staging rows a slot
     if (isinstance(offset, int) and offset % SUBLANES) or rows % SUBLANES or size % LANES:
         raise ValueError("flat pool rows take whole 8-slot tiles of whole 128-word rows")
-    for k in range(rows // SUBLANES):
+    for k in range(rows // SUBLANES if stage else 0):
         first = offset + k * SUBLANES
         for half in range(halves):
             at = first if isinstance(first, int) else pl.multiple_of(first, SUBLANES)

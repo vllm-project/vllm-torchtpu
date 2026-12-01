@@ -112,7 +112,7 @@ def test_drafting_in_parts_matches_one_call(verified):
     np.testing.assert_array_equal(part_state, whole[4])
 
 
-@pytest.mark.parametrize("requests,rows_per", [(2, 8), (4, 4), (24, 4)])
+@pytest.mark.parametrize("requests,rows_per", [(2, 8), (4, 4), (24, 4), (64, 4)])
 def test_dp2_control_update_kernel_matches_the_xla_updates(requests, rows_per):
     """dspark_dp2.make_control_update (Pallas TPU interpret mode) against the
     op's XLA updates, with slots shared (last request wins), null, negative
@@ -164,6 +164,113 @@ def test_dp2_control_update_kernel_matches_the_xla_updates(requests, rows_per):
         )(*operands)
     for want, have in zip(expected, got, strict=True):
         np.testing.assert_array_equal(np.asarray(have), np.asarray(want))
+
+
+@pytest.mark.parametrize("requests,rows_per", [(2, 8), (4, 4), (32, 4)])
+def test_dp2_control_update_chains_the_enter_operand(requests, rows_per):
+    """make_control_update's chain_enter (Pallas TPU interpret mode): the same
+    emitted tokens and control, and the next ids and packet equal
+    make_enter_operand's on that control, the call's vectors and the modes,
+    with resets, shared, null and out-of-range slots."""
+    rng = np.random.default_rng(requests + rows_per)
+    R, pages = requests, 3
+    control = Control(slots=65, rows=64, pages=pages)
+    slots = rng.integers(-2, 68, R)
+    slots[: max(1, R // 4)] = slots[-1]
+    slots[1] = 0
+    entries = [
+        (
+            int(s),
+            i % 3 == 0,
+            int(rng.integers(5, 999)),
+            int(rng.integers(9, 9000)),
+            (0.0, 1.0, 0, 0),
+        )
+        for i, s in enumerate(slots)
+    ]
+    plan = control.plan(entries, [rng.integers(0, 99, pages)] * R)
+    state = np.concatenate([rng.integers(0, 50, 3 * control.slots), plan]).astype(
+        np.int32
+    )
+    total = R * rows_per
+    vectors = np.asarray(rng.integers(-5, 1 << 20, (R, 128)), np.int32)
+    vectors[:, dspark.OUT_COUNT] = rng.integers(-rows_per - 1, rows_per + 2, R)
+    ids = jnp.asarray(rng.integers(0, 1000, 4 * total + R * pages), jnp.int32)
+    modes = jnp.asarray(rng.integers(0, 2, R), jnp.int32)
+    mesh = Mesh(np.asarray(jax.devices()[:1]), ("tp",))
+    with pltpu.force_tpu_interpret_mode():
+        update = dspark_dp2.make_control_update(control, mesh, R, rows_per)
+        want = update(jnp.asarray(vectors), ids, jnp.asarray(state))
+        chained = dspark_dp2.make_control_update(
+            control, mesh, R, rows_per, chain_enter=True
+        )
+        got = chained(jnp.asarray(vectors), ids, jnp.asarray(state), modes)
+        enter = dspark_dp2.make_enter_operand(control, mesh, R, rows_per, True)
+        want = (*want, *enter(want[1], jnp.asarray(vectors), modes))
+    assert len(got) == len(want) == 4
+    for have, expected in zip(got, want, strict=True):
+        np.testing.assert_array_equal(np.asarray(have), np.asarray(expected))
+
+
+@pytest.mark.parametrize("requests,rows_per", [(2, 8), (32, 4)])
+def test_dp2_draft_op_takes_the_runner_rows(requests, rows_per):
+    """_batched_fn's row_take (the control kernel's runner_rows, Pallas TPU
+    interpret mode): the tokens in the runner's rows, as KimiDecoder._row_take
+    gathers the op's emitted rows (the blank row -1; negative and out-of-range
+    indices wrap once, then clamp)."""
+    rng = np.random.default_rng(requests)
+    R, pages = requests, 3
+    control = Control(slots=65, rows=64, pages=pages)
+    total = R * rows_per
+    state = np.concatenate(
+        [
+            rng.integers(0, 50, 3 * control.slots),
+            control.plan(
+                [(0, False, 0, 0, (0.0, 1.0, 0, 0))] * R, [np.zeros(pages)] * R
+            ),
+        ]
+    ).astype(np.int32)
+    operands = (
+        jnp.zeros((1, R, 2, 4, 8), jnp.bfloat16),
+        jnp.zeros((1, R, 4), jnp.int32),
+        jnp.zeros((1, R, 128), jnp.int32),
+        jnp.zeros((5, total, 16), jnp.bfloat16),
+        jnp.zeros((32, total, 32), jnp.float32),
+        jnp.asarray(rng.integers(0, 1000, 4 * total + R * pages), jnp.int32),
+        jnp.asarray(state),
+        jnp.asarray(
+            np.stack([rng.integers(0, rows_per, R), rng.integers(0, 999, R)], 1),
+            jnp.int32,
+        ),
+    )
+    index = rng.integers(0, R + 1, 64)
+    index[:6] = [R, -1, -R - 1, -R - 3, R + 4, 0]
+    index = jnp.asarray(index, jnp.int32)
+    mesh = Mesh(np.asarray(jax.devices()[:1]), ("tp",))
+    with pltpu.force_tpu_interpret_mode():
+        update = dspark_dp2.make_control_update(control, mesh, R, rows_per)
+        emitted, state_out = _batched_fn(
+            dspark, _stub_fused, control, (), R, rows_per, control_update=update
+        )(*operands)[3:5]
+        take = dspark_dp2.make_control_update(
+            control, mesh, R, rows_per, runner_rows=index.shape[0]
+        )
+        taken, taken_state = _batched_fn(
+            dspark,
+            _stub_fused,
+            control,
+            (),
+            R,
+            rows_per,
+            control_update=take,
+            row_take=True,
+        )(*operands, index)[3:5]
+    blank = jnp.full((1, dspark.ROWS), -1, jnp.int32)
+    np.testing.assert_array_equal(
+        np.asarray(taken), np.asarray(jnp.concatenate((emitted, blank))[index])
+    )
+    np.testing.assert_array_equal(np.asarray(taken_state), np.asarray(state_out))
+    assert (np.asarray(taken)[0] == -1).all()
 
 
 def _stub_mla_fused(
@@ -407,7 +514,7 @@ def test_attention_dp2_plain_steps_pad_to_the_fuller_group(dsa, compiled, picks)
         assert rows == order[:first] + order[batch // 2 : batch // 2 + second]
 
 
-@pytest.mark.parametrize("rows", [4, 8, 16, 32, 48, 64, 96, 128, 256])
+@pytest.mark.parametrize("rows", [4, 8, 16, 32, 48, 64, 96, 128, 192, 256])
 @pytest.mark.parametrize("axis", [0, 1])
 def test_from_dp_group_rows_matches_the_row_gather(rows, axis):
     value = np.arange(5 * rows * 3, dtype=np.float32).reshape(5, rows, 3)
@@ -462,7 +569,9 @@ def test_enter_one_pass_ids_match_the_request_loop(monkeypatch, requests, rows_p
     ids = []
     for shapes in (((requests, rows_per),), ()):
         settings = kernel_config.active().replace(
-            attention_dp=2, dspark_enter_one_pass_shapes=shapes
+            attention_dp=2,
+            dspark_enter_one_pass_shapes=shapes,
+            dspark_enter_kernel_shapes=(),
         )
         monkeypatch.setattr(kernel_config, "active", lambda s=settings: s)
         fn = KimiDecoder._enter_batched(owner, requests, rows_per)
@@ -475,19 +584,146 @@ def test_enter_one_pass_ids_match_the_request_loop(monkeypatch, requests, rows_p
         np.testing.assert_array_equal(other, ids[0])
 
 
-def _stub_dp2_draft(monkeypatch, shapes, calls):
-    """A DsparkDraft whose DP2 ops are torch stand-ins, recording each op's kind."""
+@pytest.mark.parametrize("requests, rows_per", [(2, 8), (4, 4), (32, 4)])
+def test_enter_packet_matches_the_verify_metadata_op(monkeypatch, requests, rows_per):
+    """KernelConfig.dspark_enter_packet_shapes: the enter op's packet is the one
+    DecodeOps._build_verify_metadata builds from its ids, and its ids are the
+    packet-less op's."""
+    from vllm_torchtpu.megakernel.kimi_k3 import config as kernel_config
+    from vllm_torchtpu.megakernel.kimi_k3 import decode, decode_ops
+
+    def unwrapped(name, mesh, fn, *a, **k):
+        return fn
+
+    monkeypatch.setattr(decode, "register_global_op", unwrapped)
+    monkeypatch.setattr(decode_ops, "register_op", unwrapped)
+    rng = np.random.default_rng(requests + rows_per)
+    slots, pages = 48, 6
+    layout = Control(slots, requests, pages)
+    layout.key = lambda: "test"
+    control = rng.integers(0, 1000, layout.size).astype(np.int32)
+    plan = control[layout.plan_start : layout.tables_start].reshape(requests, 8)
+    plan[:, Control.SLOT] = rng.integers(0, slots, requests)
+    control = jnp.asarray(control)
+    vectors = [
+        jnp.asarray(rng.integers(-5, 1 << 20, (1, 128)), jnp.int32)
+        for _ in range(requests)
+    ]
+    modes = jnp.asarray(rng.integers(0, 2, requests), jnp.int32)
+    owner = types.SimpleNamespace(
+        layout=layout,
+        ops=types.SimpleNamespace(mesh=None, cached_op=lambda key, build: build()),
+    )
+    outputs = []
+    for shapes in (((requests, rows_per),), ()):
+        settings = kernel_config.active().replace(
+            attention_dp=2,
+            dspark_enter_one_pass_shapes=((requests, rows_per),),
+            dspark_enter_packet_shapes=shapes,
+            dspark_enter_kernel_shapes=(),
+        )
+        monkeypatch.setattr(kernel_config, "active", lambda s=settings: s)
+        assert decode.enter_packet(requests, rows_per) == bool(shapes)
+        fn = KimiDecoder._enter_batched(owner, requests, rows_per)
+        outputs.append(fn(control, *vectors, modes))
+    (ids, packet), (reference,) = outputs
+    np.testing.assert_array_equal(np.asarray(ids), np.asarray(reference))
+    metadata = types.SimpleNamespace(_ops={}, mesh=None)
+    body = DecodeOps._build_verify_metadata(metadata, layout, requests)
+    (expected,) = body(reference, control, modes)
+    np.testing.assert_array_equal(np.asarray(packet), np.asarray(expected))
+
+
+@pytest.mark.parametrize("requests, rows_per", [(2, 8), (4, 4), (32, 4)])
+def test_enter_kernel_matches_the_one_pass_ops(monkeypatch, requests, rows_per):
+    """KernelConfig.dspark_enter_kernel_shapes: dspark_dp2.make_enter_operand
+    (Pallas TPU interpret mode) returns the one-pass XLA ops' ids and packet, with
+    resets, accepted entries above the bank, and slots that are negative or past
+    the control (jnp indexing's wrap and clamp)."""
+    from vllm_torchtpu.megakernel.kimi_k3 import config as kernel_config
+    from vllm_torchtpu.megakernel.kimi_k3 import decode
+
+    monkeypatch.setattr(
+        decode, "register_global_op", lambda name, mesh, fn, *a, **k: fn
+    )
+    rng = np.random.default_rng(requests * 10 + rows_per)
+    slots, pages = 48, 6
+    layout = Control(slots, requests + 3, pages)
+    layout.key = lambda: "test"
+    control = rng.integers(-1000, 1000, layout.size).astype(np.int32)
+    plan = control[layout.plan_start : layout.tables_start].reshape(-1, 8)
+    plan[:, Control.SLOT] = rng.integers(0, slots, len(plan))
+    plan[:, Control.RESET] = rng.integers(0, 2, len(plan))
+    plan[0, Control.SLOT], plan[0, Control.RESET] = -5, 0
+    plan[1, Control.SLOT], plan[1, Control.RESET] = layout.size + 9, 0
+    control[2 * slots : 3 * slots] = rng.integers(-2, Control.BANK + 3, slots)
+    control = jnp.asarray(control)
+    stacked = jnp.asarray(rng.integers(-5, 1 << 20, (1, requests, 128)), jnp.int32)
+    modes = jnp.asarray(rng.integers(0, 2, requests), jnp.int32)
+    owner = types.SimpleNamespace(
+        layout=layout,
+        ops=types.SimpleNamespace(
+            mesh=Mesh(np.asarray(jax.devices()[:1]), ("tp",)),
+            cached_op=lambda key, build: build(),
+        ),
+    )
+    outputs = []
+    for kernels in (((requests, rows_per),), ()):
+        settings = kernel_config.active().replace(
+            attention_dp=2,
+            dspark_enter_one_pass_shapes=((requests, rows_per),),
+            dspark_enter_kernel_shapes=kernels,
+        )
+        monkeypatch.setattr(kernel_config, "active", lambda s=settings: s)
+        with pltpu.force_tpu_interpret_mode():
+            fn = KimiDecoder._enter_batched(owner, requests, rows_per, stacked=True)
+            outputs.append(fn(control, stacked, modes))
+    for have, want in zip(*outputs, strict=True):
+        np.testing.assert_array_equal(np.asarray(have), np.asarray(want))
+
+
+def test_row_take_matches_the_row_map_gather(monkeypatch):
+    """KernelConfig.verify_row_take_shapes: _row_map's one op puts emitted row
+    ``rows[i]`` at row ``i`` and a -1 row at every index of the blank row, as the
+    concatenate and index_select do."""
+    from vllm_torchtpu.megakernel.kimi_k3 import decode
+
+    monkeypatch.setattr(
+        decode, "register_global_op", lambda name, mesh, fn, *a, **k: fn
+    )
+    owner = types.SimpleNamespace(
+        WIDTH=KimiDecoder.WIDTH,
+        ops=types.SimpleNamespace(mesh=None, cached_op=lambda key, build: build()),
+    )
+    rng = np.random.default_rng(7)
+    emitted = rng.integers(-1, 1000, (32, KimiDecoder.WIDTH)).astype(np.int32)
+    index = np.full(40, 32, np.int32)
+    index[:30] = rng.permutation(32)[:30]
+    index[3] = 32
+    (got,) = KimiDecoder._row_take(owner, 32)(jnp.asarray(emitted), jnp.asarray(index))
+    padded = np.concatenate((emitted, np.full((1, KimiDecoder.WIDTH), -1, np.int32)))
+    np.testing.assert_array_equal(np.asarray(got), padded[index])
+
+
+def _stub_dp2_draft(monkeypatch, shapes, calls, chained=()):
+    """A DsparkDraft whose DP2 ops are torch stand-ins, recording each op's kind;
+    at ``chained`` shapes the draft op takes the modes and returns the next
+    operand (``("ids", step)``, ``("packet", step)``)."""
     import torch
 
     from vllm_torchtpu.megakernel.kimi_k3 import config as kernel_config
 
-    settings = kernel_config.active().replace(draft_stacked_ring_shapes=shapes)
+    settings = kernel_config.active().replace(
+        draft_stacked_ring_shapes=shapes,
+        draft_chained_enter_shapes=chained,
+        draft_row_take_shapes=(),
+    )
     monkeypatch.setattr(kernel_config, "active", lambda: settings)
     monkeypatch.setattr(
         "torch_tpu._internal.sync.synchronize", lambda *a, **k: None, raising=False
     )
 
-    def op(kind, requests, control=None, rows_per=0, null_period=None):
+    def op(kind, requests, control=None, rows_per=0, null_period=None, runner_rows=0):
         def run(*args):
             calls.append(kind)
             if kind.startswith("stack_"):
@@ -496,14 +732,64 @@ def _stub_dp2_draft(monkeypatch, shapes, calls):
                 return tuple(args[0][:, j] for j in range(requests))
             caches, positions, vectors = args[:3]
             step = args[3]  # the stand-in's aux: this step's increment
-            return vectors + step, caches * 2 + step, positions + step, None, None
+            out = (vectors + step, caches * 2 + step, positions + step, None, args[6])
+            if (requests, rows_per) in chained:
+                out += (("ids", step), ("packet", step))
+            return out
 
         return run
 
     draft = object.__new__(DsparkDraft)
     draft.weights, draft.names, draft.dp2 = {}, (), object()
     draft._dp2_op = op
+    draft._next_operand = None
     return draft
+
+
+def test_dp2_draft_chained_operand_takes_the_same_inputs(monkeypatch):
+    """KernelConfig.draft_chained_enter_shapes: the next operand of a DP2 draft
+    call stands in only for an enter of its control, stacked vectors and modes,
+    once."""
+    import torch
+
+    from vllm_torchtpu.megakernel.kimi_k3.draft import DraftState
+
+    shapes = ((2, 4),)  # not a control-kernel shape: no next operand
+    draft = _stub_dp2_draft(monkeypatch, shapes, [], chained=shapes)
+    states = [
+        DraftState(torch.zeros(1, 2), torch.zeros(1, 2), torch.zeros(1, 128))
+        for _ in range(2)
+    ]
+    draft._step_dp2(states, 1, None, None, None, None, None, 4, False)
+    assert draft._next_operand is None
+    shapes = ((2, 8),)
+    draft = _stub_dp2_draft(monkeypatch, shapes, [], chained=shapes)
+    states = [
+        DraftState(torch.zeros(1, 2), torch.zeros(1, 2), torch.zeros(1, 128))
+        for _ in range(2)
+    ]
+    modes, other = torch.ones(2), torch.ones(2)
+    for step in (1, 2):
+        control = torch.full((3,), step)
+        states, _, out = draft._step_dp2(
+            states, step, None, None, control, None, None, 8, False, modes=modes
+        )
+        assert out is control
+        vectors = draft.batch_vectors(states, 8)
+        assert vectors is not None
+        assert draft._next_operand is not None
+        if step == 1:
+            assert draft.chained_operand(out, vectors, other) is None
+            assert draft.chained_operand(out, vectors, modes) is None  # taken
+            continue
+        assert draft.chained_operand(torch.full((3,), step), vectors, modes) is None
+    states, _, out = draft._step_dp2(
+        states, 3, None, None, control, None, None, 8, False, modes=modes
+    )
+    vectors = draft.batch_vectors(states, 8)
+    assert draft.chained_operand(out, vectors, modes) == (("ids", 3), ("packet", 3))
+    with pytest.raises(ValueError, match="modes"):
+        draft._step_dp2(states, 4, None, None, control, None, None, 8, False)
 
 
 @pytest.mark.parametrize("requests, rows_per", [(2, 8), (32, 4), (64, 4)])
@@ -633,3 +919,91 @@ def test_both_drafts_take_the_decoders_compilation_call(kind):
     keywords = {keyword.arg: None for keyword in call.keywords}
     assert {"state_bank", "post_states"} <= set(keywords)
     inspect.signature(kind.compilation_calls).bind(None, None, False, (), **keywords)
+
+
+def test_chained_verifies_read_the_last_post_states_or_commit_them(monkeypatch):
+    """KernelConfig.kda_post_state_chain_shapes: a DP2 verify whose shape and
+    plan-row slots are the last chained verify's takes its rows (no commit)
+    with both post-state buffers; any other verify, a read of the banks or
+    another op first commits them (DecodeOps.settle_states, the convolution
+    and recurrent states of the last verify), and banks cannot be replaced
+    over them."""
+    from vllm_torchtpu.megakernel.kimi_k3 import decode_ops
+
+    events = []
+    ops = decode_ops.DecodeOps.__new__(decode_ops.DecodeOps)
+    ops.attention_dp, ops._ops, ops._shared = 2, {}, {}
+    ops.names, ops.weights = (), {}
+    ops.unified_pools, ops.index_cache = [], None
+    ops.slots = ["conv", "bank"]
+    ops.post_states, ops._stacked = "post", ("norms",)
+    ops.conv_post_states = "conv_post"
+    ops._unchained_rows = lambda requests: "unchained"
+    ops._build_verify_batched = lambda *args: "op"
+
+    def settle(requests, rows_per):
+        def run(conv, bank, conv_posts, posts, rows):
+            events.append(("settle", conv_posts, posts, rows))
+            return conv, bank
+
+        return run
+
+    ops._build_settle = settle
+    steps = iter(range(1, 10))
+
+    def run(op, rows, *operands):
+        step = next(steps)
+        # (stacked norms, banks, post-state buffers, rows, packet)
+        events.append(("verify", operands[4], operands[-2]))
+        return (
+            "logits",
+            "aux",
+            "decisions",
+            "conv",
+            "bank",
+            f"post{step}",
+            f"conv{step}",
+            f"rows{step}",
+        )
+
+    ops._run = run
+
+    def verify(row_slots, requests=24):
+        _, _, _, accepted = ops.verify_batched(
+            None,
+            (),
+            requests,
+            4,
+            None,
+            None,
+            None,
+            defer_states=True,
+            packet="packet",
+            row_slots=row_slots,
+        )
+        assert accepted is None
+
+    held, moved = (1, 2, 0, 3), (1, 3, 0, 2)
+    verify(held)
+    verify(held)
+    verify(held)
+    verify(moved)
+    assert ops.slots == ["conv", "bank"]  # a read of the banks commits them
+    verify(moved)
+    verify(moved, requests=16)
+    ops._operands()
+    assert events == [
+        ("verify", "conv_post", "unchained"),
+        ("verify", "conv1", "rows1"),
+        ("verify", "conv2", "rows2"),
+        ("settle", "conv3", "post3", "rows3"),
+        ("verify", "conv3", "unchained"),
+        ("settle", "conv4", "post4", "rows4"),
+        ("verify", "conv4", "unchained"),
+        ("settle", "conv5", "post5", "rows5"),
+        ("verify", "conv5", "unchained"),
+        ("settle", "conv6", "post6", "rows6"),
+    ]
+    verify(moved)
+    with pytest.raises(RuntimeError, match="pending chain"):
+        ops.slots = ["conv", "other"]

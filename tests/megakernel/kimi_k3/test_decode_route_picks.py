@@ -45,7 +45,7 @@ def _argmax_tree_picks(scores, probabilities):
 
 def _scores(data, rows):
     """Corrected router scores: random, coarsely rounded (ties within and
-    across lanes), forced (+1e4 on 16 experts, as the bench replay), a lane
+    across lanes), forced (+1e4 on 16 experts), a lane
     holding a row's top-7 tied, signed zeros, and a lane whose parts 1-6 win
     while its part 0 is left last."""
     rng = np.random.default_rng(len(data))
@@ -96,6 +96,14 @@ def _picks(picker, scores, probabilities):
     )(scores, probabilities)
 
 
+def _routes_as_lanes(scores_vmem, probabilities, top_k, after_selection):
+    """_pick_routes_as_lanes's lane vectors as the other pickers' list of picks."""
+    experts, picked = decode_megakernel._pick_routes_as_lanes(
+        scores_vmem, probabilities, top_k, after_selection
+    )
+    return [(experts[:, j], picked[:, j]) for j in range(top_k)]
+
+
 @pytest.mark.parametrize("data", ["random", "ties", "forced", "lane_ties", "zeros"])
 @pytest.mark.parametrize(
     "picker",
@@ -103,6 +111,7 @@ def _picks(picker, scores, probabilities):
         decode_megakernel._pick_routes_by_sorted_lanes,
         decode_megakernel._pick_routes_by_lane,
         decode_megakernel._pick_routes_by_lane_order,
+        _routes_as_lanes,
     ],
 )
 def test_route_picks_match_the_argmax_tree(picker, data):
@@ -139,3 +148,64 @@ def test_lane_order_masks_mark_exactly_the_picked_experts(data):
     want = np.zeros((rows, 896), bool)
     np.put_along_axis(want, want_ids, True, axis=1)
     np.testing.assert_array_equal(np.asarray(masks) != 0, want)
+
+
+def _local_routes_loop(ids, probabilities, first_local, local_experts, live_rows):
+    """_route_hidden_states's per-pick loop: local picks fill the first slots in pick
+    order, the total adds every pick in order (FP32), null rows total 1."""
+    rows = len(ids)
+    selected = np.zeros((rows, TOP_K), np.int32)
+    picked = np.zeros((rows, TOP_K), np.float32)
+    counts = np.zeros(rows, np.int32)
+    totals = np.zeros(rows, np.float32)
+    for pick in range(TOP_K):
+        local = ids[:, pick] - first_local
+        owned = (local >= 0) & (local < local_experts) & live_rows
+        for row in np.flatnonzero(owned):
+            selected[row, counts[row]] = local[row]
+            picked[row, counts[row]] = probabilities[row, pick]
+        counts += owned
+        totals = (totals + probabilities[:, pick]).astype(np.float32)
+    return selected, picked, counts, np.where(live_rows, totals, np.float32(1.0))
+
+
+@pytest.mark.parametrize("rows", [24, 136])
+@pytest.mark.parametrize("first_local_expert", [0, 28, 868])
+def test_local_routes_from_lanes_match_the_pick_loop(rows, first_local_expert):
+    """Same slots, counts and probability bits, null rows included."""
+    rng = np.random.default_rng(rows + first_local_expert)
+    ids = np.stack([rng.choice(896, TOP_K, replace=False) for _ in range(rows)])
+    ids = ids.astype(np.int32)
+    ids[::5, : TOP_K // 2] = first_local_expert + np.arange(TOP_K // 2)  # many local
+    probabilities = rng.random((rows, TOP_K), np.float32)
+    live_rows = rng.random(rows) > 0.2
+
+    def kernel(ids_ref, probabilities_ref, live_ref, *out_refs):
+        selected_ref, picked_ref, counts_ref, totals_ref = out_refs
+        lanes = (rows, 128)
+        routes = decode_megakernel._local_routes_from_lanes(
+            jnp.zeros(lanes, jnp.int32).at[:, :TOP_K].set(ids_ref[...]),
+            jnp.zeros(lanes, jnp.float32).at[:, :TOP_K].set(probabilities_ref[...]),
+            TOP_K,
+            first_local_expert,
+            28,
+            live_ref[:, 0] != 0,
+        )
+        selected, picked, counts, totals = routes
+        selected_ref[...], picked_ref[...] = selected, picked
+        counts_ref[...], totals_ref[...] = counts[:, None], totals[:, None]
+
+    got = pl.pallas_call(
+        kernel,
+        out_shape=(
+            jax.ShapeDtypeStruct((rows, TOP_K), jnp.int32),
+            jax.ShapeDtypeStruct((rows, TOP_K), jnp.float32),
+            jax.ShapeDtypeStruct((rows, 1), jnp.int32),
+            jax.ShapeDtypeStruct((rows, 1), jnp.float32),
+        ),
+        interpret=True,
+    )(ids, probabilities, live_rows.astype(np.int32)[:, None])
+    want = _local_routes_loop(ids, probabilities, first_local_expert, 28, live_rows)
+    for got_value, want_value in zip(got, want, strict=True):
+        got_value = np.asarray(got_value).reshape(want_value.shape)
+        assert np.array_equal(got_value.view(np.uint32), want_value.view(np.uint32))

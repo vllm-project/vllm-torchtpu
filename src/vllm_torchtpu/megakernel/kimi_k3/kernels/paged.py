@@ -34,6 +34,7 @@ KDA state in per-request slots. Two pieces serve it:
 
 from __future__ import annotations
 
+
 import jax
 import jax.numpy as jnp
 from jax.experimental import pallas as pl
@@ -808,10 +809,12 @@ def _commit_selected_rows_pipelined(conv_slots, recurrent_slots, conv, recurrent
     """:func:`_commit_kda_states` of selected rows, the same bytes, as a pipeline over the rows: a row's
     recurrent state moves in ``KDA_COMMIT_PIECES`` layer pieces, each written back as soon as it is read, and
     the next row's read of a piece starts once this row's write of it is done, so one row's writes overlap the
-    next row's reads instead of each row reading, then writing. A piece's writes stay in row order."""
+    next row's reads instead of each row reading, then writing. A piece's writes stay in row order.
+    ``conv_slots`` and ``conv`` None: the recurrent states alone, returned as a one-tuple."""
     batch, layers = slots.shape[0], recurrent.shape[1]
     pieces = KDA_COMMIT_PIECES
     span = layers // pieces
+    with_conv = conv_slots is not None
 
     def body(indices, sources, old_conv, old_state, new_conv, new_state, out_conv, out_state, conv_buffer,
              state_buffer, semaphores, writing):
@@ -836,13 +839,15 @@ def _commit_selected_rows_pipelined(conv_slots, recurrent_slots, conv, recurrent
             def free(release):  # wait for the previous row's write of a buffer before reusing it
                 pl.when(previous >= 0)(lambda: release(jnp.maximum(previous, 0)).wait())
 
-            free(lambda r: conv_copy(r, False))
-            conv_copy(row, True).start()
+            if with_conv:
+                free(lambda r: conv_copy(r, False))
+                conv_copy(row, True).start()
             for p in range(pieces):
                 free(lambda r, p=p: state_copy(r, p, False))
                 state_copy(row, p, True).start()
-            conv_copy(row, True).wait()
-            conv_copy(row, False).start()
+            if with_conv:
+                conv_copy(row, True).wait()
+                conv_copy(row, False).start()
             for p in range(pieces):
                 state_copy(row, p, True).wait()
                 state_copy(row, p, False).start()
@@ -859,46 +864,66 @@ def _commit_selected_rows_pipelined(conv_slots, recurrent_slots, conv, recurrent
 
         @pl.when(last >= 0)
         def drain():
-            conv_copy(last, False).wait()
+            if with_conv:
+                conv_copy(last, False).wait()
             for p in range(pieces):
                 state_copy(last, p, False).wait()
 
+    def recurrent_body(indices, sources, old_state, new_state, out_state, state_buffer, semaphores, writing):
+        body(indices, sources, None, old_state, None, new_state, None, out_state, None, state_buffer, semaphores,
+             writing)
+
+    banks = ((conv_slots, conv),) if with_conv else ()
+    banks += ((recurrent_slots, recurrent),)
     return pl.pallas_call(
-        body,
+        body if with_conv else recurrent_body,
         name="kda_selected_state_commit",
-        out_shape=(jax.ShapeDtypeStruct(conv_slots.shape, conv_slots.dtype),
-                   jax.ShapeDtypeStruct(recurrent_slots.shape, recurrent_slots.dtype)),
-        input_output_aliases={2: 0, 3: 1},
+        out_shape=tuple(jax.ShapeDtypeStruct(bank.shape, bank.dtype) for bank, _ in banks),
+        input_output_aliases={2 + i: i for i in range(len(banks))},
         grid_spec=tpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=2,
-            in_specs=[pl.BlockSpec(memory_space=tpu.HBM)] * 4,
-            out_specs=[pl.BlockSpec(memory_space=tpu.HBM)] * 2,
+            in_specs=[pl.BlockSpec(memory_space=tpu.HBM)] * (2 * len(banks)),
+            out_specs=[pl.BlockSpec(memory_space=tpu.HBM)] * len(banks),
             scratch_shapes=(
-                tpu.VMEM((1, *conv.shape[1:]), conv.dtype),
-                tpu.VMEM((1, *recurrent.shape[1:]), recurrent.dtype),
+                *(tpu.VMEM((1, *rows.shape[1:]), rows.dtype) for _, rows in banks),
                 tpu.SemaphoreType.DMA((2 + 2 * pieces,)),
                 tpu.SMEM((1,), jnp.int32),
             ),
         ),
-    )(slots, source_rows, conv_slots, recurrent_slots, conv, recurrent)
+    )(slots, source_rows, *(bank for bank, _ in banks), *(rows for _, rows in banks))
+
+
+def commit_selected_recurrent_rows(recurrent_slots, recurrent, slots, source_rows, null_period):
+    """The recurrent half of :func:`_commit_kda_states` with ``source_rows`` and ``null_period`` (the same
+    bytes, :func:`_commit_selected_rows_pipelined`): ``recurrent_slots[slots[i]] = recurrent[source_rows[i]]``
+    for the rows whose slot is not a null slot."""
+    (recurrent_slots,) = _commit_selected_rows_pipelined(None, recurrent_slots, None, recurrent, slots,
+                                                         source_rows, null_period)
+    return recurrent_slots
 
 
 def commit_selected_conv_rows(conv_slots, conv, slots, source_rows, null_period):
     """The convolution half of :func:`_commit_kda_states` with ``source_rows`` and ``null_period`` (the same
     bytes): ``conv_slots[slots[i]] = conv[source_rows[i]]`` for the rows whose slot is not a null slot, one row's
     read under the previous row's write (the recurrent half: ``dspark_dp2``'s ``commit_states``)."""
+    return _commit_selected_bank_rows(conv_slots, conv, slots, source_rows, null_period, "kda_selected_conv_commit")
+
+
+def _commit_selected_bank_rows(bank, new, slots, source_rows, null_period, name, vmem_limit_bytes=None):
+    """``bank[slots[i]] = new[source_rows[i]]`` for the rows whose slot is not a null slot, one row's read
+    under the previous row's write."""
     batch = slots.shape[0]
 
-    def body(indices, sources, old_conv, new_conv, out_conv, buffers, semaphores):
+    def body(indices, sources, old_bank, new_rows, out_bank, buffers, semaphores):
         def live(row):
             return indices[row] % null_period != 0
 
         def read(row):
-            return tpu.make_async_copy(new_conv.at[pl.ds(sources[row], 1)], buffers.at[row % 2],
+            return tpu.make_async_copy(new_rows.at[pl.ds(sources[row], 1)], buffers.at[row % 2],
                                        semaphores.at[0, row % 2])
 
         def write(row):
-            return tpu.make_async_copy(buffers.at[row % 2], out_conv.at[pl.ds(indices[row], 1)],
+            return tpu.make_async_copy(buffers.at[row % 2], out_bank.at[pl.ds(indices[row], 1)],
                                        semaphores.at[1, row % 2])
 
         pl.when(live(0))(read(0).start)
@@ -920,21 +945,64 @@ def commit_selected_conv_rows(conv_slots, conv, slots, source_rows, null_period)
 
     return pl.pallas_call(
         body,
-        name="kda_selected_conv_commit",
-        out_shape=jax.ShapeDtypeStruct(conv_slots.shape, conv_slots.dtype),
+        name=name,
+        out_shape=jax.ShapeDtypeStruct(bank.shape, bank.dtype),
         input_output_aliases={2: 0},
         grid_spec=tpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=2,
             in_specs=[pl.BlockSpec(memory_space=tpu.HBM)] * 2,
             out_specs=pl.BlockSpec(memory_space=tpu.HBM),
-            scratch_shapes=(tpu.VMEM((2, 1, *conv.shape[1:]), conv.dtype), tpu.SemaphoreType.DMA((2, 2))),
+            scratch_shapes=(tpu.VMEM((2, 1, *new.shape[1:]), new.dtype), tpu.SemaphoreType.DMA((2, 2))),
         ),
-    )(slots, source_rows, conv_slots, tpu.with_memory_space_constraint(conv, tpu.HBM))
+        **({} if vmem_limit_bytes is None else
+           {"compiler_params": tpu.CompilerParams(vmem_limit_bytes=vmem_limit_bytes)}),
+    )(slots, source_rows, bank, tpu.with_memory_space_constraint(new, tpu.HBM))
+
+
+def _group_state_index(slots, bank_entries, dp, owners):
+    """Attention DP: this rank's group's rows of the batch and their KDA state indices.
+
+    This rank's DP group attends its rows of each local row owner's rows
+    (see decode_megakernel.stack); KDA state row k * G + p holds shard
+    k of group row p, at bank entry ``s + k * n`` for the row's slot s
+    of the group's n slots (G = batch / dp; pools.group_slots).
+    """
+    batch_size = slots.shape[0]
+    per_pair = batch_size // dp // owners
+    data_group = jax.lax.axis_index("tp") // (32 // dp)
+    row = jnp.arange(batch_size // dp)
+    group_rows = row // per_pair * (batch_size // owners) + data_group * per_pair + row % per_pair
+    group_slots = bank_entries // dp
+    local = slots[group_rows]
+    local = jnp.where(local == 0, 0, local - data_group * (group_slots - 1))
+    return group_rows, jnp.concatenate([local + k * group_slots for k in range(dp)])
+
+
+def carry_kda_states(recurrent_slots, post_states, rows, slots, *, attention_dp, sequence_rows,
+                     sequence_parallel_size=4):
+    """Resolve the previous attention DP verify's carried recurrent KDA commit before this verify's stack.
+
+    ``post_states`` and ``rows`` are the previous verify's (``DecodeOps._finish_verify`` with
+    ``defer_states``): its per-row recurrent post-states and int32 ``[targets | sources]``, post-state
+    row ``sources[e]`` accepted for slot entry ``targets[e]`` (one per held shard of each group request;
+    a null entry commits nothing). ``slots`` are this verify's rows' slots as ``decode_paged`` takes
+    them. An entry whose request continues on the same group row is left where it is and read there
+    (the stack's ``carried_sources``); every other one is committed to its slot first, so each slot
+    reads the bytes the commit would have written. Returns the recurrent bank and the sources
+    (``[batch]``, -1: read the slot)."""
+    entries = rows.shape[0] // 2
+    targets, sources = rows[:entries], rows[entries:]
+    null_period = recurrent_slots.shape[0] // attention_dp
+    _, state_index = _group_state_index(slots, recurrent_slots.shape[0], attention_dp, sequence_parallel_size)
+    resumed = (targets == state_index[::sequence_rows]) & (targets % null_period != 0)
+    recurrent_slots = commit_selected_recurrent_rows(recurrent_slots, post_states, jnp.where(resumed, 0, targets),
+                                                     sources, null_period)
+    return recurrent_slots, jnp.repeat(jnp.where(resumed, sources, -1), sequence_rows)
 
 
 def decode_paged(weights, conv_slots, recurrent_slots, pool, tokens, positions, block_tables,
                  slots, *, batch_size, dcp_pool_map, dcp_owner_table=None, state_row=None,
-                 defer_kda_commit=False, index_cache=None, **decode_options):
+                 defer_kda_commit=False, index_cache=None, post_state_rows=None, **decode_options):
     """One decode step on this rank (inside a ``tp`` shard_map).
 
     ``conv_slots [S, 69, 3, 3, 3, 128]`` / ``recurrent_slots [S, 69, 3, 128,
@@ -954,7 +1022,12 @@ def decode_paged(weights, conv_slots, recurrent_slots, pool, tokens, positions, 
     rows, shard-major); the caller commits accepted rows. With it,
     ``recurrent_post_states`` (a ``decode_options`` entry, see
     ``decode_megakernel.stack``) is the buffer the recurrent post-states are
-    written into and returned as.
+    written into and returned as, and ``carried_sources`` (another, from
+    :func:`carry_kda_states`) the rows that read their input recurrent states
+    from it. ``post_state_rows`` (with it, attention DP2): the last verify's
+    ``[targets | sources]`` (``DecodeOps._finish_verify``), whose post-states are
+    still in that buffer: a request whose bank entry is its target there, at the
+    same rows, continues from that source row instead of its slot.
 
     ``index_cache``: Kimi-K3.1's index-key cache ``[blocks, 24, tokens + 32,
     128]`` uint8 (``dsa_cache``); the rows' new index keys are committed into
@@ -978,19 +1051,8 @@ def decode_paged(weights, conv_slots, recurrent_slots, pool, tokens, positions, 
     group_rows = None
     state_index = slots
     if dp > 1:
-        # This rank's DP group attends its rows of each local row owner's rows
-        # (see decode_megakernel.stack); KDA state row k * G + p holds shard
-        # k of group row p, at bank entry ``s + k * n`` for the row's slot s
-        # of the group's n slots (G = batch / dp; pools.group_slots).
-        owners = decode_options.get("sequence_parallel_size", 4)
-        per_pair = batch_size // dp // owners
-        data_group = jax.lax.axis_index("tp") // (32 // dp)
-        row = jnp.arange(batch_size // dp)
-        group_rows = row // per_pair * (batch_size // owners) + data_group * per_pair + row % per_pair
-        group_slots = conv_slots.shape[0] // dp
-        local = slots[group_rows]
-        local = jnp.where(local == 0, 0, local - data_group * (group_slots - 1))
-        state_index = jnp.concatenate([local + k * group_slots for k in range(dp)])
+        group_rows, state_index = _group_state_index(slots, conv_slots.shape[0], dp,
+                                                     decode_options.get("sequence_parallel_size", 4))
     # The stack reads the input KDA states from their slots itself where it
     # can (DP1 above four rows or a selected verify row; DP2 at B2..B128,
     # DP4 at B32..B128). DP indices already include each held head shard's
@@ -998,6 +1060,9 @@ def decode_paged(weights, conv_slots, recurrent_slots, pool, tokens, positions, 
     in_place = ((state_row is not None or batch_size > 4) and dp == 1
                 or dp == 2 and batch_size in (2, 4, 8, 16, 32, 48, 64, 80, 96, 128, 192, 256)
                 or dp == 4 and batch_size in (32, 64, 96, 128))
+    if post_state_rows is not None:
+        decode_options["recurrent_post_sources"] = _post_state_sources(
+            state_index, post_state_rows, conv_slots.shape[0] // dp, decode_options.get("sequence_rows", 1))
     if in_place:
         conv, recurrent = conv_slots, recurrent_slots
     else:
@@ -1080,6 +1145,20 @@ def decode_paged(weights, conv_slots, recurrent_slots, pool, tokens, positions, 
     if aux is not None:
         return logits[0], aux, conv_slots, recurrent_slots, *tail
     return logits[0], conv_slots, recurrent_slots, *tail
+
+
+def _post_state_sources(state_index, post_state_rows, group_slots, sequence_rows):
+    """Each KDA state row's post-state row to read its input recurrent state from (-1: its slot): a
+    sequence's first row whose bank entry is the same live entry the last verify's sequence in these
+    rows committed from ``post_state_rows`` (``[targets | sources]``, one entry a sequence)."""
+    sequences = post_state_rows.shape[0] // 2
+    if state_index.shape[0] != sequences * sequence_rows:
+        raise ValueError("post_state_rows: the last verify's [targets | sources] of this verify's shape")
+    targets, sources = post_state_rows[:sequences], post_state_rows[sequences:]
+    first = state_index[::sequence_rows]
+    chained = (first % group_slots != 0) & (first == targets)
+    rows = jnp.full(state_index.shape, -1, jnp.int32)
+    return rows.at[::sequence_rows].set(jnp.where(chained, sources, -1).astype(jnp.int32))
 
 
 def commit_index_keys(index_cache, key_bytes, exponents, block_tables, positions, *, owner_table=None, live=None):

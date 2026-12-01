@@ -87,6 +87,7 @@ _PHASE_SCOPES = _config().phase_scopes
 
 TILE = 8  # token rows of one pass
 PAIR = 2 * TILE  # token rows of a paired pass (``sixteen_rows``)
+TRIPLE = 3 * TILE  # token rows of a hot expert's last pass when its count of ``TILE``-row passes is odd (``_stream``'s ``triple_passes``)
 KS = K // 128  # 128-lane tiles of the latent
 BLOCK = 32  # MXFP4 scale block
 PRECOPY_MAX = 64  # largest M of the precopy variant (above: gather, which fits the VMEM of M = 128)
@@ -100,6 +101,10 @@ MAX_ROWS = 2 * TOKEN_LANES  # largest M of the gathered path
 STAGE_NEXT_ROWS = True  # gathered path: the next visit's first pass operands are staged while this visit's last results drain (see ``_stream``)
 EARLY_START_ROWS = 1  # the M whose first expert loads the caller starts early (see :func:`_stream_single`)
 COMPACT_ORDER_ROW = 6  # the compact tables' rows 6 and 7 (spare) hold final_groups' order (see :func:`_group_order`)
+ROW_PACK_ROWS = (1, 2)  # live rows of a gathered single-pass visit run by :func:`_block_dot_rows` (4 rows: VALU bound, slower than TILE)
+ROW_PACK_MAX_M = 192  # largest M of ROW_PACK_ROWS; above it WIDE_ROW_PACK_ROWS
+WIDE_ROW_PACK_ROWS = (1,)  # at 256 rows every pass form is hot: with the TRIPLE pass, a 2-row body too makes the visit loop too large
+ROW_STAGE_SLOTS = 2  # alternating store regions of :func:`_block_dot_rows`'s packed partials, so a dot's stores do not wait on the last one's loads
 LEAD_LOADS = 1  # early setup: ring loads started from the count row, before the expert tables are built; the others after the visit order
 NARROW_ROWS = 2  # largest visit of the narrow pass (``KernelConfig.routed_expert_narrow_shapes``, :func:`_narrow_block_dot`)
 NARROW_TILE = 256  # contraction width of one narrow dot
@@ -260,6 +265,94 @@ def _narrow_block_dot(act, packed, scales, k, n, *, first_block=0, scale_words=N
     return acc[:, 0]
 
 
+def _block_dot_rows(act, packed, scale_tile, k, n, *, adt, stage, first_block=0):
+    """:func:`_block_dot` of ``r = act.shape[0]`` (``ROW_PACK_ROWS``) rows: the same block products, scaled by the same multipliers and
+    summed in the same block order, without the padding rows' work.
+
+    ``scale_tile(row, c)``: the f32 multipliers ``[8, 128]`` of rows ``row .. row + 7`` (``row % 8 == 0``) and column tile ``c``, row
+    ``first_block + b`` for block ``b`` as in :func:`_block_dot`. One dot takes the blocks whose multipliers share an aligned 8-row tile
+    against ``8 // r`` column tiles, its LHS rows each one row masked to one block, so the blocks' partials land in the sublanes of the
+    MXU result tiles. Scaled and stored with a sublane stride, block ``b``'s partials of every (column tile, row) slot land in one
+    whole stage tile (``8 // r`` column tiles x ``r`` rows), so one load and one add accumulate it.
+
+    * ``r = 1``: result tile ``c`` holds the eight blocks in sublanes (scaled by the plain multiplier tile), stored with stride 8.
+    * ``r`` in 2, 4 (pairs of rows ``2 p``, ``2 p + 1``): result tile ``(p, h, c)`` holds blocks ``4 h .. 4 h + 3`` of both rows of the
+      pair, sublane ``2 t + e`` block ``4 h + t`` of row ``2 p + e``, scaled by the multiplier tile with its rows gathered to match.
+      Stored with stride 4: a stride-8 store spans eight tiles and issues as two stores, a stride-4 one as one.
+
+    ``stage``: ``ROW_STAGE_SLOTS`` f32 refs ``[64, 128]``, the dots' store regions in turn.
+    """
+    r = act.shape[0]
+    assert r in (1, 2, 4), r
+    group, ntiles, nblocks = 8 // r, n // 128, k // BLOCK
+    pairs = r // 2
+
+    def slot_of(cl, j):  # the stage sublane of (column tile cl of the chunk, row j)
+        return cl * pairs + j // 2 + 4 * (j % 2) if pairs else cl
+
+    tiles, b = [], 0  # (first block, blocks, aligned multiplier row, sublane of the first block)
+    while b < nblocks:
+        slot = (first_block + b) % 8
+        nb = min(8 - slot, nblocks - b)
+        tiles.append((b, nb, first_block + b - slot, slot))
+        b += nb
+    chunks = [(c0, min(group, ntiles - c0)) for c0 in range(0, ntiles, group)]
+    a = act.astype(F32)
+    accs = [jnp.zeros((8, 128), F32) for _ in chunks]
+    lhs = {}
+
+    def lhs_of(ti):  # [8 r, w]: each row one row of ``act`` masked to one block (zero if outside the dot's blocks)
+        if ti not in lhs:
+            b0, nb, _, slot = tiles[ti]
+            w = nb * BLOCK
+            row = lax.broadcasted_iota(I32, (8 * r, 1), 0)
+            lane = lax.broadcasted_iota(I32, (8 * r, w), 1) // BLOCK
+
+            def rows_of(j):
+                return jnp.broadcast_to(a[j : j + 1, BLOCK * b0 : BLOCK * b0 + w], (8, w))
+
+            if pairs:  # row 16 p + 8 h + 2 t + e: row 2 p + e, block 4 h + t
+                both = [jnp.where(row[:8] % 2 == 0, rows_of(2 * p), rows_of(2 * p + 1)) for p in range(pairs)]
+                x = jnp.concatenate([pair for pair in both for _ in range(2)], axis=0)
+                block = row % 16 // 8 * 4 + row % 8 // 2
+            else:  # row s: block s
+                x, block = rows_of(0), row
+            lhs[ti] = jnp.where(lane == block - slot, x, 0.0).astype(adt)
+        return lhs[ti]
+
+    # the outer loop runs over the fewer of the two, so the live accumulators or masked operands stay few; each accumulator still
+    # takes its blocks in order
+    if len(chunks) > len(tiles):
+        steps = [(ti, ci) for ci in range(len(chunks)) for ti in range(len(tiles))]
+    else:
+        steps = [(ti, ci) for ti in range(len(tiles)) for ci in range(len(chunks))]
+    sub = lax.broadcasted_iota(I32, (8, 128), 0)
+    for step, (ti, ci) in enumerate(steps):
+        (b0, nb, row, slot), (c0, nc) = tiles[ti], chunks[ci]
+        values = pltpu.bitcast(packed[BLOCK * b0 // 8 : BLOCK * (b0 + nb) // 8, pl.ds(128 * c0, 128 * nc)], jnp.float4_e2m1fn)
+        part = lax.dot_general(lhs_of(ti), values.astype(FP8), (((1,), (0,)), ((), ())), preferred_element_type=F32)
+        region = stage[step % ROW_STAGE_SLOTS]
+        for cl in range(nc):
+            cols = slice(128 * cl, 128 * cl + 128)
+            tile_scales = scale_tile(row, c0 + cl)
+            if not pairs:  # sublane s of column tile cl to row 8 s + cl
+                region[pl.ds(cl, 8, stride=8), :] = part[:, cols] * tile_scales
+                continue
+            for h in range(2):
+                if 4 * h + 4 <= slot or 4 * h >= slot + nb:  # no block of the dot in this half
+                    continue
+                scales = jnp.take_along_axis(tile_scales, 4 * h + sub // 2, axis=0, mode="promise_in_bounds")
+                for p in range(pairs):  # sublane 2 t + e to row 32 h + 8 t + slot_of(cl, 2 p + e)
+                    region[pl.ds(32 * h + slot_of(cl, 2 * p), 8, stride=4), :] = part[16 * p + 8 * h : 16 * p + 8 * h + 8, cols] * scales
+        for bi in range(nb):  # stage sublanes past the chunk's slots add stale rows, which the result drops
+            accs[ci] = accs[ci] + region[pl.ds(8 * (slot + bi), 8), :]
+    if pairs:  # each chunk's rows in (column tile, row) order
+        q = lax.broadcasted_iota(I32, (8, 128), 0)
+        order = (q // r) * pairs + (q % r) // 2 + 4 * (q % 2)
+        accs = [jnp.take_along_axis(acc, order, axis=0, mode="promise_in_bounds") for acc in accs]
+    return jnp.concatenate([accs[ci][cl * r : cl * r + r] for ci, (_, nc) in enumerate(chunks) for cl in range(nc)], axis=1)
+
+
 _ADT = FP8
 
 
@@ -291,6 +384,29 @@ def _expand_scales(gate_up_ring, down_ring, gate_up_scales, down_scales, slot, g
         down_scales[pl.ds(plane * DN_SCALE_ROWS, DN_SCALE_ROWS), :] = lax.bitcast_convert_type(bits, F32)
 
 
+def _gate_up_scale_tile(gate_up_ring, slot, entry):
+    """:func:`_block_dot_rows`'s ``scale_tile`` of an entry's gate/up, straight from its scale rows in the ring (as
+    :func:`_expand_scales` expands them)."""
+
+    def tile(row, c):
+        word = gate_up_ring[slot, entry, pl.ds(K // 8 + row % GU_SCALE_ROWS, 8), pl.ds(128 * c, 128)]
+        return lax.bitcast_convert_type(_byte_to_f32_bits(word, row // GU_SCALE_ROWS), F32)
+
+    return tile
+
+
+def _down_scale_tile(down_ring, slot):
+    """:func:`_block_dot_rows`'s ``scale_tile`` of an expert's down (rows as ``DOWN_SCALE_ROWS``), straight from the ring."""
+
+    def tile(row, c):
+        word = down_ring[slot, pl.ds(NSL * WS // 8, DN_SCALE_ROWS), pl.ds(128 * c, 128)]
+        plane = row // DN_SCALE_ROWS
+        bits = word & jnp.uint32(255 << 23) if plane == 0 else word << 23 if plane == 1 else (word >> 9) << 23
+        return lax.bitcast_convert_type(bits, F32)
+
+    return tile
+
+
 class _SplitEntries:
     """Per-entry buffers in separate allocations, indexed like one ``[entry, ...]`` ref (``x[entry, ...] = v``, ``x.at[entry]``)."""
 
@@ -301,9 +417,10 @@ class _SplitEntries:
         self.at[index[0]][index[1:]] = value
 
 
-def _gate_up_activation(lhs, row_scale, gate_up_ring, gate_up_scales, slot, entry, narrow=False):
+def _gate_up_activation(lhs, row_scale, gate_up_ring, gate_up_scales, slot, entry, stage=None, narrow=False):
     """Gate/up dot of one entry and the gated activation: ``[rows, WS]`` f32 (bf16 rounded, as Kimi's loop does). ``narrow``: the dot
-    of :func:`_narrow_block_dot`, over the repacked layout with the multipliers read from the ring's scale rows (no expansion)."""
+    of :func:`_narrow_block_dot`, over the repacked layout with the multipliers read from the ring's scale rows (no expansion). With
+    ``stage``: :func:`_block_dot_rows`, its multipliers read from the ring (``gate_up_scales`` is not read)."""
     if REPACKED:
         packed = gate_up_ring.at[slot, entry, pl.ds(0, K // 8), :]
     else:  # the entry's gate and up columns of the native array as one operand (the same dot)
@@ -311,18 +428,26 @@ def _gate_up_activation(lhs, row_scale, gate_up_ring, gate_up_scales, slot, entr
     if narrow:
         words = gate_up_ring.at[slot, entry, pl.ds(K // 8, GU_SCALE_ROWS), :] if REPACKED else None
         r = _narrow_block_dot(lhs, packed, gate_up_scales.at[entry], K, 2 * WS, scale_words=words)
+    elif stage is not None:
+        assert REPACKED
+        r = _block_dot_rows(lhs, packed, _gate_up_scale_tile(gate_up_ring, slot, entry), K, 2 * WS, adt=_ADT, stage=stage)
     else:
         r = _block_dot(lhs, packed, gate_up_scales.at[entry], K, 2 * WS, dot_tile=GATE_UP_DOT_TILE, adt=_ADT)
     r = (r * row_scale).astype(BF16).astype(F32)
     return _gated_activation(r[:, :WS], r[:, WS:]).astype(BF16).astype(F32)
 
 
-def _down(act, down_ring, down_scales, slot, entry, narrow=False):
-    """Down dot of one entry: ``[rows, K]`` f32. ``narrow``: the dot of :func:`_narrow_block_dot`."""
+def _down(act, down_ring, down_scales, slot, entry, stage=None, narrow=False):
+    """Down dot of one entry: ``[rows, K]`` f32. ``narrow``: the dot of :func:`_narrow_block_dot`. With ``stage``: as
+    :func:`_gate_up_activation`."""
     q, s = _quantize(act)
     packed = (down_ring if REPACKED else down_ring[0]).at[slot, pl.ds(entry * (WS // 8), WS // 8), :]
     if narrow:
         return _narrow_block_dot(q, packed, down_scales, WS, K, first_block=entry * DN_BLOCKS) * s
+    if stage is not None:
+        assert REPACKED
+        scale_tile = _down_scale_tile(down_ring, slot)
+        return _block_dot_rows(q, packed, scale_tile, WS, K, adt=_ADT, stage=stage, first_block=entry * DN_BLOCKS) * s
     return _block_dot(q, packed, down_scales, WS, K, dot_tile=256, adt=_ADT, first_block=entry * DN_BLOCKS) * s
 
 
@@ -544,7 +669,7 @@ def _stream(
     latent_vmem, selected_experts, selected_probabilities, local_route_counts, probability_totals,
     gate_up_ring, down_ring, expert_output, copy_expert, *, expert_input_size, expert_width, expert_output_size, progress=None,
     before_latent=None, advance_latent=None, under_latent=None, after_latent=None, router_scores=None, sixteen_rows=False, early_setup=False,
-    final_groups=None, hot_routes=0, narrow_rows=0, before_visit=None, advance_latent_ready=None,
+    final_groups=None, hot_routes=0, narrow_rows=0, before_visit=None, advance_latent_ready=None, triple_passes=False, unrolled_quantize=False,
 ):
     """One layer of the routed-expert stream; see the module docstring. ``compact`` (a trace-time constant of ``m``) picks between the
     two row paths at the four places they differ: the compact row buffers, a pass's row fetch, the accumulator and
@@ -564,7 +689,10 @@ def _stream(
 
     ``sixteen_rows``: an expert of more than ``TILE`` rows runs its passes in pairs, ``PAIR`` rows a pass (one dot per weight tile
     for both halves, so the weights are converted and pushed once for both), and an odd last pass alone. A row's products, scales
-    and sums are those of its ``TILE``-row pass, so the outputs are the same.
+    and sums are those of its ``TILE``-row pass, so the outputs are the same. With ``triple_passes`` the odd last pass and the pair before
+    it run as one ``TRIPLE``-row pass instead (the weights converted and pushed once for 24 rows rather than twice). A gathered
+    single-pass visit of at most ``max(ROW_PACK_ROWS)`` rows (``WIDE_ROW_PACK_ROWS`` above ``ROW_PACK_MAX_M``) runs a pass of just those rows
+    (:func:`_block_dot_rows`), with the same products and sums, unless ``narrow_rows`` is set.
 
     ``before_visit(j, expert)`` (gathered path) runs at the top of visit ``j`` of ``expert``, after ``progress``: every expert below
     ``expert`` has been accumulated into ``expert_output``, so a row none of whose routes reaches ``expert`` holds its final sum.
@@ -583,6 +711,7 @@ def _stream(
     accumulator, which holds the values it writes to ``expert_output`` after the stream), so the caller can start their transfer while later
     experts stream; every group is sent by the time the stream returns (order: :func:`_group_order`).
 
+    ``unrolled_quantize``: the latent's quantization chunks are unrolled even where the B256 VMEM profile loops them.
     ``hot_routes`` (replica slots, 0: off): the hot routes come from ``router_scores``' lanes ``expert_replicas.ROUTES_LANE``.. and the
     tables cover ``EXPERTS + hot_routes`` local experts, so the replica slots are visited last (and count in a group's last expert).
     ``narrow_rows`` (``NARROW_ROWS`` or 0: off; with ``sixteen_rows``): a visit of at most that many rows runs one pass of exactly its
@@ -608,8 +737,13 @@ def _stream(
     borrow = router_scores is not None and router_scores.shape[0] >= 128 and router_scores.shape[1] >= 2 * WS
     direct = (not compact) and DIRECT_TOKENS  # rows are read as ``tokens_smem[k, expert]``: ``k`` counts from the expert's first row
     table_width = experts + 8 * SLOTS if direct else -(-m * selected_experts.shape[1] // 128) * 128 + 128
-    capacity = PAIR if sixteen_rows else TILE  # rows of the largest pass
+    triple = sixteen_rows and triple_passes
+    capacity = TRIPLE if triple else PAIR if sixteen_rows else TILE  # rows of the largest pass
     assert not narrow_rows or (sixteen_rows and not sequential and narrow_rows < TILE), "narrow passes ride the paired visit body"
+    row_pack = ROW_PACK_ROWS if m <= ROW_PACK_MAX_M else WIDE_ROW_PACK_ROWS
+    # a single-pass visit of at most max(row_pack) rows runs a few-row pass, unless narrow passes run the 1- and 2-row visits
+    few_rows = sixteen_rows and REPACKED and not compact and bool(row_pack) and not narrow_rows
+    looped = m >= 2 * TOKEN_LANES and chunk % 8 == 0 and _config().attention_dp == 2 and not unrolled_quantize
 
     # scoped scratch in allocation order: name -> spec
     specs = {
@@ -617,7 +751,7 @@ def _stream(
         "down_scales": pltpu.VMEM((DOWN_SCALE_ROWS, K), F32),
         "latent_q": pltpu.VMEM((m, KS, 128), FP8),  # the per-token quantized rows
         "scale_lanes": pltpu.VMEM((1, TOKEN_LANES * -(-m // TOKEN_LANES)), F32),  # lane t: the quantization scale of token t
-        "scale_cols": pltpu.VMEM((m if m >= 2 * TOKEN_LANES else 8, 128), F32),  # the looped quantization's per-token scales
+        "scale_cols": pltpu.VMEM((m if looped else 8, 128), F32),  # the looped quantization's per-token scales
     }
     if compact:
         specs |= {
@@ -634,6 +768,8 @@ def _stream(
             specs |= {
                 "lhs_ref": pltpu.VMEM((TILE, K), _ADT),  # the next visit's first pass: its rows (FP8, the layout the dots take)
             }
+    if few_rows:
+        specs |= {"row_stage": pltpu.VMEM((64 * ROW_STAGE_SLOTS, 128), F32)}  # a few-row pass's scaled block partials
     specs |= {
         "weights_ref": pltpu.VMEM((experts, TOKEN_LANES * -(-m // TOKEN_LANES)), F32),
     }
@@ -656,6 +792,7 @@ def _stream(
             _SplitEntries(router_scores.at[pl.ds(0, GATE_UP_SCALE_ROWS), pl.ds(0, 2 * WS)], b.gate_up_scales.at[0])
             if borrow else b.gate_up_scales
         )
+        row_stage = [b.row_stage.at[pl.ds(64 * i, 64)] for i in range(ROW_STAGE_SLOTS)] if few_rows else None
 
         def copies(visit):
             c = copy_expert(b.table_smem[3, visit], lax.rem(visit, SLOTS))
@@ -778,7 +915,6 @@ def _stream(
                 before_latent()
         if after_latent is not None:
             after_latent()
-        looped = m >= 2 * TOKEN_LANES and chunk % 8 == 0 and _config().attention_dp == 2
         with _phase("expert_stream_quantize"):
             if looped:
                 # The B256 VMEM profile: the chunks as a real loop (unrolled, the scheduler overlaps them and holds every row's f32 latent at
@@ -931,7 +1067,10 @@ def _stream(
             next_expert = b.table_smem[3, j + SLOTS]  # read here, in the compute block: only the DMA starts are left for the tail
             if expand_at_top and not narrow_rows:
                 with _phase("expert_stream_expand"):
-                    expand_slot(slot)
+                    if few_rows:  # a few-row pass reads its multipliers from the ring
+                        pl.when(count > row_pack[-1])(lambda: expand_slot(slot))
+                    else:
+                        expand_slot(slot)
 
             def stage_following():
                 """Stage the next visit's first pass (clamped at the last visit)."""
@@ -941,12 +1080,13 @@ def _stream(
                 else:
                     stage_rows(b.table_smem[4, following], 0)
 
-            def compute_pass(p, staged_rows=False, rows=TILE, narrow=False):
-                row0 = first + p * rows
+            def compute_pass(start, staged_rows=False, rows=TILE, narrow=False):
+                row0 = first + start
                 # the previous visit (or the prologue) staged the rows of a visit's first pass
                 lhs = b.lhs_ref[...] if staged_rows else pass_rows(row0, expert_id, rows)
                 if staged_rows and rows < TILE:
                     lhs = lhs[:rows]
+                stage = row_stage if few_rows and rows in row_pack else None
                 # after the rows: the compact path's overflow branch in pass_rows ends a block, and the scalar token lookups
                 # overlap the dots only in the block that runs them
                 token_of_row = jnp.zeros((rows, 1), I32)
@@ -956,13 +1096,13 @@ def _stream(
                 sc = lane_lookup(b.scale_lanes[...], token_of_row)
                 if sequential:
                     parts = [
-                        _down(_gate_up_activation(lhs, sc, gate_up_ring, gate_up_scales, slot, u), down_ring, b.down_scales,
-                              slot, u)
+                        _down(_gate_up_activation(lhs, sc, gate_up_ring, gate_up_scales, slot, u, stage), down_ring, b.down_scales,
+                              slot, u, stage)
                         for u in range(NSL)
                     ]
                 else:
-                    acts = [_gate_up_activation(lhs, sc, gate_up_ring, gate_up_scales, slot, u, narrow=narrow) for u in range(NSL)]
-                    parts = [_down(acts[u], down_ring, b.down_scales, slot, u, narrow=narrow) for u in range(NSL)]
+                    acts = [_gate_up_activation(lhs, sc, gate_up_ring, gate_up_scales, slot, u, stage, narrow=narrow) for u in range(NSL)]
+                    parts = [_down(acts[u], down_ring, b.down_scales, slot, u, stage, narrow=narrow) for u in range(NSL)]
                 if staged_rows:
                     # Unconditional, so it is in the same block as the dots and can fill the idle slots while the last matmul results
                     # are on their way back, which the pops below wait for.
@@ -971,9 +1111,9 @@ def _stream(
                 out = sum(parts[1:], parts[0]) * weight_col
                 b.pass_out[pl.ds(0, rows)] = out.reshape(rows, KS, 128)
 
-            def accumulate_pass(p, size=TILE):
-                base = first + p * size
-                rows = jnp.minimum(count - p * size, size)
+            def accumulate_pass(start, size=TILE):
+                base = first + start
+                rows = jnp.minimum(count - start, size)
 
                 def acc_row(r, c):
                     t = token_of(base + r, expert_id)
@@ -1008,32 +1148,37 @@ def _stream(
                         cp.start()
 
             def paired_passes():
-                """One ``TILE``-row pass, or paired passes (an odd last pass alone)."""
+                """One ``TILE``-row pass (or few-row pass), or paired passes (an odd last pass alone, or with ``triple`` with the pair before it)."""
+                # a single-pass visit runs a pass of the fewest rows of row_pack or TILE that holds its count
+                bounds = (0, *row_pack, TILE) if few_rows else (None, TILE)
+                for low, rows in zip(bounds, bounds[1:]):
 
-                @pl.when(count <= TILE)
-                def _():
-                    with _phase("expert_stream_compute"):
-                        compute_pass(0, staged_rows=staged)
-                        refill(True)
-                    with _phase("expert_stream_accumulate"):
-                        accumulate_pass(0)
+                    @pl.when(count <= rows if low is None else (count > low) & (count <= rows))
+                    def _(rows=rows):
+                        with _phase("expert_stream_compute"):
+                            compute_pass(0, staged_rows=staged, rows=rows)
+                            refill(True)
+                        with _phase("expert_stream_accumulate"):
+                            accumulate_pass(0)
 
                 @pl.when(count > TILE)
                 def _():
                     passes = (count + TILE - 1) // TILE
+                    last = TRIPLE if triple else TILE  # rows of the pass that takes an odd last TILE rows
+                    pairs = passes // 2 - passes % 2 if triple else passes // 2  # the pairs before it
 
                     def pair_body(q, c):
-                        compute_pass(q, rows=PAIR)
-                        accumulate_pass(q, PAIR)
+                        compute_pass(q * PAIR, rows=PAIR)
+                        accumulate_pass(q * PAIR, PAIR)
                         return c
 
                     with _phase("expert_stream_compute"):
-                        lax.fori_loop(0, passes // 2, pair_body, 0)
+                        lax.fori_loop(0, pairs, pair_body, 0)
 
                         @pl.when(passes % 2 == 1)
                         def _():
-                            compute_pass(passes - 1)
-                            accumulate_pass(passes - 1)
+                            compute_pass(passes * TILE - last, rows=last)
+                            accumulate_pass(passes * TILE - last, last)
 
                         if staged:
                             stage_following()
@@ -1073,8 +1218,8 @@ def _stream(
                 @pl.when(count > TILE)
                 def _():
                     def pass_body(p, c):
-                        compute_pass(p)
-                        accumulate_pass(p)
+                        compute_pass(p * TILE)
+                        accumulate_pass(p * TILE)
                         return c
 
                     lax.fori_loop(1, (count + TILE - 1) // TILE, pass_body, 0)
@@ -1339,13 +1484,14 @@ def run_routed_expert_stream(
     gate_up_accumulator, down_accumulator, processed_routes_vmem, first_compact_source_vmem, second_compact_source_vmem,
     copy_expert, *, expert_input_size, expert_width, expert_output_size, progress=None, before_latent=None, advance_latent=None,
     under_latent=None, after_latent=None, router_scores=None, sixteen_row_passes=False, early_setup=False, final_groups=None, hot_routes=0,
-    narrow_rows=0, before_visit=None, advance_latent_ready=None, **unused,
+    narrow_rows=0, before_visit=None, advance_latent_ready=None, triple_passes=False, unrolled_quantize=False, **unused,
 ):
     """``decode_megakernel._run_routed_expert_stream``'s signature; the scale rings, accumulators and compact sources are Kimi's loop's and
     unused here (the repacked arrays carry the scales; ``unused`` absorbs Kimi's scheduling options). ``before_latent``: the wait for the
     latent all-gather, which only the gathered and compact paths overlap with their routing-only work; the one-row and dense feeds wait
     first, as the caller used to (after ``under_latent``, see ``_stream``). ``sixteen_row_passes``: the gathered and compact paths' paired passes (``_stream``'s ``sixteen_rows``);
-    ``early_setup``, ``final_groups``, ``hot_routes``, ``narrow_rows``, ``before_visit``, ``advance_latent_ready``: ``_stream``'s."""
+    ``early_setup``, ``final_groups``, ``hot_routes``, ``narrow_rows``, ``before_visit``, ``advance_latent_ready``, ``triple_passes``,
+    ``unrolled_quantize``: ``_stream``'s."""
     m = selected_experts.shape[0]
     gate_up_ring, down_ring = _native_rings(gate_up_ring, gate_up_scale_ring, down_ring, down_scale_ring)
     args = (
@@ -1369,4 +1515,5 @@ def run_routed_expert_stream(
     else:
         _stream(*args, **sizes, before_latent=before_latent, advance_latent=advance_latent, under_latent=under_latent, after_latent=after_latent,
                 router_scores=router_scores, sixteen_rows=sixteen_row_passes, early_setup=early_setup, final_groups=final_groups,
-                hot_routes=hot_routes, narrow_rows=narrow_rows, before_visit=before_visit, advance_latent_ready=advance_latent_ready)
+                hot_routes=hot_routes, narrow_rows=narrow_rows, before_visit=before_visit, advance_latent_ready=advance_latent_ready,
+                triple_passes=triple_passes, unrolled_quantize=unrolled_quantize)
