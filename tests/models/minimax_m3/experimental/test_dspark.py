@@ -30,10 +30,14 @@ from vllm.config import (
     set_current_vllm_config,
 )
 from vllm.model_executor.models import qwen3_dflash
-from vllm.transformers_utils.configs.minimax_m3 import (
-    MiniMaxM3Config,
-    MiniMaxM3TextConfig,
-)
+try:
+    from vllm.transformers_utils.configs.minimax_m3 import (
+        MiniMaxM3Config,
+        MiniMaxM3TextConfig,
+    )
+except ImportError:  # vLLM >= 0.34 takes the configs from transformers.
+    from transformers import MiniMaxM3VLConfig as MiniMaxM3Config
+    from transformers import MiniMaxM3VLTextConfig as MiniMaxM3TextConfig
 from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
 
 from vllm_torchtpu.layers.adapter.quantization.unquantized import (

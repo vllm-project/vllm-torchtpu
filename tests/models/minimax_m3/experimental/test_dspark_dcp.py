@@ -40,7 +40,7 @@ from vllm_torchtpu.layers.adapter.attention import (
     PallasAttentionBackend,
     PallasAttentionBackendImpl,
 )
-from vllm_torchtpu.layers.core.draft_dcp_attention import DraftDcpAttentionProvider
+from vllm_torchtpu.layers.adapter.draft_dcp_attention import DraftDcpAttentionProvider
 from vllm_torchtpu.models.minimax_m3.experimental.attention import MiniMaxM3Cache
 from vllm_torchtpu.models.minimax_m3.experimental.dspark import (
     MiniMaxM3DSparkForCausalLM,
