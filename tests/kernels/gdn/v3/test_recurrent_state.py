@@ -178,7 +178,7 @@ def _wide_state(seed: int, n_v: int = 8) -> jax.Array:
 
 
 class RecurrentStateTest(parameterized.TestCase):
-    @parameterized.product(fmt=_SCALED_FORMATS, n_v=(4, 6, 8, 16))
+    @parameterized.product(fmt=_SCALED_FORMATS, n_v=(4, 6, 8, 10, 16))
     def test_host_pack_matches_block_pack_and_unpack_head(self, fmt, n_v):
         state = _wide_state(0, n_v=n_v)
         packed = rs.pack_state(state, fmt)
@@ -242,6 +242,8 @@ class RecurrentStateTest(parameterized.TestCase):
             dtype = jnp.bfloat16 if fmt == rs.RecurrentStateFormat.BF16 else jnp.float32
             zeros = jnp.zeros((3, n_v, d_k, d_v), dtype)
         unpacked = rs.unpack_state(zeros, fmt, n_v=n_v, d_k=d_k)
+        self.assertEqual(unpacked.shape, (3, n_v, d_k, d_v))
+        self.assertEqual(unpacked.dtype, jnp.float32)
         np.testing.assert_array_equal(np.asarray(unpacked), 0.0)
 
     @parameterized.parameters(_SCALED_FORMATS)
@@ -424,13 +426,22 @@ class RecurrentStateTest(parameterized.TestCase):
         with self.assertRaisesRegex(ValueError, "Head index v"):
             _make_stream().store_ckpt_head(0, n_v, 0, head)
 
-    def test_recurrent_state_stream_carry_and_flush_cond(self):
+    @parameterized.parameters(
+        (rs.RecurrentStateFormat.FP8, 1),
+        (rs.RecurrentStateFormat.FP8, 2),
+        (rs.RecurrentStateFormat.F32, 2),
+        (rs.RecurrentStateFormat.BF16, 2),
+    )
+    def test_recurrent_state_stream_carry_and_flush_cond(
+        self, fmt: rs.RecurrentStateFormat, window_size: int
+    ):
         n_v, d_k, d_v = 6, 128, 128
-        fmt = rs.RecurrentStateFormat.FP8
         state = _wide_state(7, n_v=n_v)[:1]
         in_slot = _to_u32_slot(state, fmt)
         carry_init = _wide_state(8, n_v=n_v)[:1]
-        out_shape = (1, 1, *rs.slot_window_shape(fmt, n_v, d_k, d_v))
+        out_shape = (1, window_size, *rs.slot_window_shape(fmt, n_v, d_k, d_v))
+        factors = [0.25 * (w + 1) for w in range(window_size)]
+        last_factor = factors[-1]
 
         @jax.jit
         def run(slot_in, carry_in, is_first, flush_flag):
@@ -444,7 +455,7 @@ class RecurrentStateTest(parameterized.TestCase):
                 n_v=n_v,
                 d_k=d_k,
                 d_v=d_v,
-                window_size=1,
+                window_size=window_size,
                 seq_has_init=[jnp.bool_(True)],
                 carry_ref=carry_ref,
                 seq_is_first_tile=[is_first],
@@ -454,36 +465,42 @@ class RecurrentStateTest(parameterized.TestCase):
             for v in range(n_v):
                 h = stream.load_head(0, v)
                 loaded.append(h)
-                stream.store_ckpt_head(0, v, 0, h * 0.5)
+                for w_idx, factor in enumerate(factors):
+                    stream.store_ckpt_head(0, v, w_idx, h * factor)
             return jnp.stack(loaded, axis=0), carry_ref[...], out_ref[...]
 
-        # First tile reads in_slot (not carry_ref); flush_cond=False skips out_slot.
+        # First tile reads in_slot (not carry_ref) and carries the last window.
         loaded_first, carry_first, out_first_skipped = run(
             in_slot, carry_init, jnp.bool_(True), jnp.bool_(False)
         )
-        want_from_slot = rs.unpack_state(in_slot[:, 0], fmt, n_v=n_v, d_k=d_k)[0]
+        want_from_slot = _from_u32_slot(in_slot[:, 0], fmt, n_v=n_v, d_k=d_k)[0]
         np.testing.assert_array_equal(
             np.asarray(loaded_first), np.asarray(want_from_slot)
         )
         np.testing.assert_array_equal(
-            np.asarray(carry_first[0]), np.asarray(want_from_slot * 0.5)
+            np.asarray(carry_first[0]), np.asarray(want_from_slot * last_factor)
         )
-        np.testing.assert_array_equal(np.asarray(out_first_skipped), 0)
+        if rs.is_scaled(fmt):
+            np.testing.assert_array_equal(np.asarray(out_first_skipped), 0)
 
-        # Non-first tile reads carry_ref; flush_cond=False skips out_slot write.
+        # Non-first tile reads carry_ref and carries the last window.
         loaded_c, carry_after, out_skipped = run(
             in_slot, carry_init, jnp.bool_(False), jnp.bool_(False)
         )
         np.testing.assert_array_equal(np.asarray(loaded_c), np.asarray(carry_init[0]))
         np.testing.assert_array_equal(
-            np.asarray(carry_after[0]), np.asarray(carry_init[0] * 0.5)
+            np.asarray(carry_after[0]), np.asarray(carry_init[0] * last_factor)
         )
-        np.testing.assert_array_equal(np.asarray(out_skipped), 0)
+        if rs.is_scaled(fmt):
+            np.testing.assert_array_equal(np.asarray(out_skipped), 0)
 
-        # flush_cond=True flushes packed FP8 output.
+        # flush_cond=True flushes every checkpoint window bit-exact.
         _, _, out_flushed = run(in_slot, carry_init, jnp.bool_(False), jnp.bool_(True))
-        want_out = _to_u32_slot(carry_init * 0.5, fmt)
-        np.testing.assert_array_equal(np.asarray(out_flushed), np.asarray(want_out))
+        for w_idx, factor in enumerate(factors):
+            want_w = _to_u32_slot(carry_init * factor, fmt)[:, 0]
+            np.testing.assert_array_equal(
+                np.asarray(out_flushed[:, w_idx]), np.asarray(want_w)
+            )
 
     def test_unpack_slot_to_carry_masks_nan_when_uninitialized(self):
         n_v, d_k, d_v = 6, 128, 128
