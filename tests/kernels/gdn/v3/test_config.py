@@ -795,6 +795,125 @@ class BlockDoublingWrapperValidationTest(parameterized.TestCase):
         self.assertIn("_b1_c4_w4", jaxpr_f32)
         self.assertIn("_b2_c4_w4_sfp8", jaxpr_fp8)
 
+    @parameterized.named_parameters(
+        dict(
+            testcase_name="fp8_1tok_batched_decode_uses_bf16",
+            use_fp8=True,
+            tok=2,
+            num_spec_tokens=0,
+            batched_only=True,
+            prefill_only=False,
+            mixed_tile_size=128,
+            want_load_dtype=jnp.bfloat16,
+        ),
+        dict(
+            testcase_name="fp8_spec_verify_keeps_f32",
+            use_fp8=True,
+            tok=8,
+            num_spec_tokens=3,
+            batched_only=True,
+            prefill_only=False,
+            mixed_tile_size=128,
+            want_load_dtype=jnp.float32,
+        ),
+        dict(
+            testcase_name="fp8_per_seq_carry_keeps_f32",
+            use_fp8=True,
+            tok=16,
+            num_spec_tokens=0,
+            batched_only=False,
+            prefill_only=True,
+            mixed_tile_size=8,
+            want_load_dtype=jnp.float32,
+        ),
+        dict(
+            testcase_name="f32_1tok_batched_decode_keeps_f32",
+            use_fp8=False,
+            tok=2,
+            num_spec_tokens=0,
+            batched_only=True,
+            prefill_only=False,
+            mixed_tile_size=128,
+            want_load_dtype=jnp.float32,
+        ),
+    )
+    def test_wrapper_fp8_bf16_load_dtype_gate(
+        self,
+        *,
+        use_fp8: bool,
+        tok: int,
+        num_spec_tokens: int,
+        batched_only: bool,
+        prefill_only: bool,
+        mixed_tile_size: int,
+        want_load_dtype: jnp.dtype,
+    ):
+        """Proves wrapper passes load_dtype=bfloat16 only for 1-token FP8 HBM decode."""
+        n_kq, n_v, d, kernel_size = 2, 8, 128, 4
+        window = num_spec_tokens + 1
+        num_seqs = 1 if prefill_only else tok // window
+        dim = (2 * n_kq + n_v) * d
+        num_blocks = num_seqs * window + 2
+        conv = jnp.zeros((num_blocks, kernel_size - 1, dim), jnp.float32)
+        if use_fp8:
+            rows = recurrent_state_lib.packed_rows(
+                config.RecurrentStateFormat.FP8, n_v, d
+            )
+            rec = jnp.zeros((num_blocks, rows, d), jnp.uint32)
+            fmt: str | None = "fp8"
+        else:
+            rec = jnp.zeros((num_blocks, n_v, d, d), jnp.float32)
+            fmt = None
+        if prefill_only:
+            qsl = jnp.array([0, tok], jnp.int32)
+            dist = jnp.array([0, 1, 1], jnp.int32)
+        else:
+            qsl = jnp.arange(0, tok + 1, window, dtype=jnp.int32)
+            dist = jnp.array([num_seqs, num_seqs, num_seqs], jnp.int32)
+        sidx = jnp.arange(1, 1 + num_seqs * window, window, dtype=jnp.int32)
+        inputs = dict(
+            qkv=jnp.zeros((tok, dim), jnp.bfloat16),
+            b=jnp.zeros((tok, n_v), jnp.bfloat16),
+            a=jnp.zeros((tok, n_v), jnp.bfloat16),
+            states=(conv, rec),
+            conv_weight=jnp.zeros((dim, 1, kernel_size), jnp.float32),
+            conv_bias=jnp.zeros((dim,), jnp.float32),
+            a_log=jnp.zeros((n_v,), jnp.float32),
+            dt_bias=jnp.zeros((n_v,), jnp.float32),
+            query_start_loc=qsl,
+            state_indices=sidx,
+            distribution=dist,
+            seq_lens=jnp.full((num_seqs,), 64, jnp.int32),
+            read_offsets=(
+                jnp.zeros((num_seqs,), jnp.int32) if num_spec_tokens > 0 else None
+            ),
+            n_kq=n_kq,
+            n_v=n_v,
+            d_k=d,
+            d_v=d,
+            kernel_size=kernel_size,
+            num_spec_tokens=num_spec_tokens,
+            mixed_tile_size=mixed_tile_size,
+            batched_only=batched_only,
+            prefill_only=prefill_only,
+            recurrent_state_format=fmt,
+        )
+        mesh = AbstractMesh(
+            (), (), (), abstract_device=AbstractDevice("TPU7x", 1, "tpu")
+        )
+        with (
+            use_abstract_mesh(mesh),
+            mock.patch.object(wrapper.envs, "TPU_ENABLE_GDN_DYNAMIC_TILING", False),
+            mock.patch.object(
+                recurrent_state_lib,
+                "RecurrentStateStream",
+                wraps=recurrent_state_lib.RecurrentStateStream,
+            ) as stream_spy,
+        ):
+            jax.make_jaxpr(lambda: wrapper.fused_conv1d_gdn.__wrapped__(**inputs))()
+        stream_spy.assert_called_once()
+        self.assertEqual(stream_spy.call_args.kwargs["load_dtype"], want_load_dtype)
+
 
 if __name__ == "__main__":
     absltest.main()
