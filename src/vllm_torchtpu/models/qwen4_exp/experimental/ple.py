@@ -12,8 +12,21 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # Provenance: copied from src/vllm_torchtpu/models/vllm/qwen4_exp/ple.py at
-# 5d02dc4b9bdec2946bffa6d2f6f7f46ea2698ddf.
+# 5e8bbc8ff07b16beb8b08920ebe5a5a29a294d65.
 #   Owned by models/qwen4_exp from this copy on.
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """N-gram PLE: the hashed n-gram embedding Qwen4Exp adds at one decoder layer.
 
 Ported from upstream vllm/models/qwen4_exp (nvidia/ngram_embedding.py,
@@ -29,7 +42,7 @@ state is passed in and returned, so the caller decides where it is stored.
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -48,6 +61,9 @@ from vllm.models.qwen4_exp.common.ngram_embedding import (
     Qwen4ExpPLEFp8EmbeddingMethod,
 )
 from vllm.models.qwen4_exp.common.ple import PLEVocabParallelEmbedding
+
+from vllm_torchtpu.models.qwen4_exp.experimental import envs
+from vllm_torchtpu.models.qwen4_exp.experimental.kernels.ple import SELECT_MAX_REQUESTS
 
 try:
     from transformers import Qwen4ExpTextConfig
@@ -113,6 +129,32 @@ def head_vocab_sizes(
     return sizes[ple_layer_index * ngram_heads :]
 
 
+def request_rows(
+    table: torch.Tensor, request: torch.Tensor, column: torch.Tensor | None = None
+) -> torch.Tensor:
+    """``table[request]`` (``table[request, column]``) for in-range per-token
+    indices: compare-selects over up to ``SELECT_MAX_REQUESTS`` rows, gathers
+    from larger tables. Exactly one entry is picked."""
+    num_reqs = table.shape[0]
+    if num_reqs > SELECT_MAX_REQUESTS:
+        return table[request] if column is None else table[request, column]
+    hit = request[:, None] == torch.arange(
+        num_reqs, dtype=request.dtype, device=request.device
+    )
+    rows = _pick(hit.view(hit.shape + (1,) * (table.dim() - 1)), table.unsqueeze(0))
+    if column is None:
+        return rows
+    columns = torch.arange(rows.shape[1], dtype=column.dtype, device=column.device)
+    return _pick(column[:, None] == columns, rows)
+
+
+def _pick(hit: torch.Tensor, values: torch.Tensor) -> torch.Tensor:
+    """The one entry of ``values`` per row that ``hit`` marks along dim 1."""
+    if values.dtype == torch.bool:
+        return (hit & values).any(dim=1)
+    return torch.where(hit, values, 0).sum(dim=1, dtype=values.dtype)
+
+
 def token_requests(
     query_start_loc: torch.Tensor, num_tokens: int
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -120,11 +162,20 @@ def token_requests(
 
     Marks the interior request starts and takes a cumsum, the form
     kda_attention_op._token_sequence_ids measured as cheaper on TPU than a
-    [num_tokens, num_reqs] comparison. Starts at or past ``num_tokens`` land
-    in a dropped overflow slot, and batch padding maps to the last request.
+    [num_tokens, num_reqs] comparison; up to SELECT_MAX_REQUESTS requests the
+    comparison, which counts the same starts. Starts at or past ``num_tokens`` count
+    for no token, and batch padding maps to the last request.
     """
     num_reqs = query_start_loc.numel() - 1
     query_start_loc = query_start_loc.to(torch.int32)
+    positions = torch.arange(
+        num_tokens, dtype=torch.int32, device=query_start_loc.device
+    )
+    if 0 < num_reqs <= SELECT_MAX_REQUESTS:
+        request = (positions[:, None] >= query_start_loc[None, 1:num_reqs]).sum(
+            1, dtype=torch.int32
+        )
+        return request, positions - request_rows(query_start_loc[:num_reqs], request)
     starts = query_start_loc[1:num_reqs].clamp(max=num_tokens)
     # Keep the overflow slot inside a tensor op: a symbolic `num_tokens + 1`
     # would otherwise escape as a scalar output across the host PLE boundary.
@@ -134,9 +185,6 @@ def token_requests(
     )
     marks.index_add_(0, starts, torch.ones_like(starts))
     request = marks[:num_tokens].cumsum(0, dtype=torch.int32).clamp(max=num_reqs - 1)
-    positions = torch.arange(
-        num_tokens, dtype=torch.int32, device=query_start_loc.device
-    )
     return request, positions - query_start_loc[request]
 
 
@@ -145,9 +193,9 @@ def ngram_ids(
     ngram_context: torch.Tensor,
     request: torch.Tensor,
     chunk_pos: torch.Tensor,
-    multipliers: torch.Tensor,
-    vocab_sizes: torch.Tensor,
-    offsets: torch.Tensor,
+    multipliers: torch.Tensor | Sequence[int],
+    vocab_sizes: torch.Tensor | Sequence[int],
+    offsets: torch.Tensor | Sequence[int],
     *,
     eos_token_id: int,
     heads_per_ngram: int,
@@ -172,9 +220,8 @@ def ngram_ids(
     blocks = []
     for shift in range(1, context_len + 1):
         from_step = F.pad(tokens, (shift, 0))[:num_tokens]
-        from_context = context[
-            request, (context_len - shift + chunk_pos).clamp(0, context_len - 1)
-        ]
+        column = (context_len - shift + chunk_pos).clamp(0, context_len - 1)
+        from_context = request_rows(context, request, column)
         token = torch.where(chunk_pos >= shift, from_step, from_context)
         token = torch.where(crossed, eos, token)
         crossed = crossed | (token == eos_token_id)
@@ -182,10 +229,59 @@ def ngram_ids(
         # non-negative and the remainder matches the reference.
         mixed = torch.bitwise_xor(mixed, token * multipliers[shift])
         heads = slice((shift - 1) * heads_per_ngram, shift * heads_per_ngram)
-        blocks.append(
-            torch.remainder(mixed.unsqueeze(-1), vocab_sizes[heads]) + offsets[heads]
-        )
+        if isinstance(vocab_sizes, torch.Tensor):
+            blocks.append(
+                torch.remainder(mixed.unsqueeze(-1), vocab_sizes[heads])
+                + offsets[heads]
+            )
+        else:  # trace-time constants: same int64 math
+            blocks.append(
+                torch.stack(
+                    [
+                        torch.remainder(mixed, size) + offset
+                        for size, offset in zip(
+                            vocab_sizes[heads], offsets[heads], strict=True
+                        )
+                    ],
+                    dim=-1,
+                )
+            )
     return torch.cat(blocks, dim=-1)
+
+
+def merged_embed_all_reduce(
+    embed: torch.Tensor,
+    raws: Sequence[torch.Tensor],
+    all_reduce,
+) -> tuple[torch.Tensor, list[torch.Tensor]]:
+    """One all-reduce for the token embedding and PLE raw n-gram rows.
+
+    ``embed`` is this rank's masked vocab-parallel lookup (zeros for tokens it does
+    not own) and each ``raws[i]`` its raw rows before ``PLEParallel.combine``
+    (zeros for rows it does not own). Every embedding element and every raw byte
+    has exactly one non-zero owner, so the reduced values are the owner's: the
+    embedding rows keep their own BF16 lanes (the same per-element sum as their
+    own all-reduce) and each raw byte travels as an integer-valued BF16 lane
+    (0..255, exact), appended as extra rows of the same width.
+    """
+    if embed.dtype != torch.bfloat16:
+        raise ValueError("merged_embed_all_reduce carries raw bytes in BF16 lanes")
+    width = embed.shape[-1]
+    lanes = [r.contiguous().view(torch.uint8).reshape(-1).to(embed.dtype) for r in raws]
+    sizes = [lane.numel() for lane in lanes]
+    flat = torch.cat(lanes)
+    pad = (-flat.numel()) % width
+    if pad:
+        flat = F.pad(flat, (0, pad))
+    rows = embed.numel() // width
+    out = all_reduce(torch.cat([embed.reshape(rows, width), flat.reshape(-1, width)]))
+    tail = out[rows:].reshape(-1)
+    combined, start = [], 0
+    for raw, size in zip(raws, sizes, strict=True):
+        part = tail[start : start + size].to(torch.uint8)
+        combined.append(part.view(raw.dtype).reshape(raw.shape))
+        start += size
+    return out[:rows].reshape(embed.shape), combined
 
 
 def dilated_short_conv(
@@ -391,6 +487,9 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         self.register_buffer("layer_multipliers", torch.tensor(multipliers))
         self.register_buffer("ngram_heads_vocab_sizes", torch.tensor(sizes))
         self.register_buffer("ngram_heads_offsets", torch.tensor(offsets))
+        # The hash buffers as Python ints, traced as constants: int64 operands cost an
+        # X64 split op each per step. load_weights refreshes them from the checkpoint.
+        self._hash_constants = (multipliers, sizes, offsets)
         divisor = config.make_ngram_vocab_size_divisible_by
         table_prefix = f"{prefix}.ngram_embedding"
         self.ngram_embedding = table_factory(
@@ -429,14 +528,15 @@ class Qwen4ExpNGramEmbedding(nn.Module):
                 f"request; ngram_size={self.ngram_size} needs "
                 f"{self.ngram_size - 1}."
             )
+        multipliers, sizes, offsets = self._hash_constants
         return ngram_ids(
             input_ids,
             ngram_context,
             request,
             chunk_pos,
-            self.layer_multipliers,
-            self.ngram_heads_vocab_sizes,
-            self.ngram_heads_offsets,
+            multipliers,
+            sizes,
+            offsets,
             eos_token_id=self.eos_token_id,
             heads_per_ngram=self.heads_per_ngram,
         )
@@ -495,6 +595,14 @@ class Qwen4ExpNGramEmbedding(nn.Module):
             else:
                 raise ValueError(f"Unexpected PLE embedding weight {name!r}.")
             loaded.add(name)
+        self._hash_constants = tuple(
+            [int(v) for v in self.get_buffer(n).cpu().tolist()]
+            for n in (
+                "layer_multipliers",
+                "ngram_heads_vocab_sizes",
+                "ngram_heads_offsets",
+            )
+        )
         max_multiplier = int(self.layer_multipliers.max())
         if max_multiplier * (self.vocab_size - 1) > _MAX_INT64:
             raise ValueError(
@@ -561,6 +669,16 @@ class Qwen4ExpPLELayer(nn.Module):
             )
             for _ in range(3)
         )
+        # VLLM_TPU_PLE_FUSED_GATE: the gate dot as one Pallas kernel (TPU only).
+        self.gate_dot = None
+        if envs.VLLM_TPU_PLE_FUSED_GATE:
+            from vllm_torchtpu.models.qwen4_exp.experimental.ops.ple_op import (
+                build_normalized_gate_dot_dispatch,
+            )
+
+            self.gate_dot = build_normalized_gate_dot_dispatch(
+                self.hc_count, config.hidden_size
+            )
         # Holds the checkpoint's [channels, 1, kernel] weight; forward runs the
         # conv with dilated_short_conv to carry state across steps.
         self.conv1d = nn.Conv1d(
@@ -624,12 +742,15 @@ class Qwen4ExpPLELayer(nn.Module):
         else:
             key, _ = self.key_proj(embeddings)
         value, _ = self.value_proj(embeddings)
-        streams = (self.hc_count, self.hidden_size)
-        key = self.norm_key(key).unflatten(-1, streams)
-        query = self.norm_query(hidden_states).unflatten(-1, streams)
-        # As in upstream's gate kernel, the products are rounded to the
-        # activation dtype and then summed in fp32.
-        dot = (key * query).float().sum(dim=-1, keepdim=True).to(key.dtype)
+        if self.gate_dot is not None:
+            dot = self.gate_dot(key, hidden_states, self.norm_key, self.norm_query)
+        else:
+            streams = (self.hc_count, self.hidden_size)
+            key = self.norm_key(key).unflatten(-1, streams)
+            query = self.norm_query(hidden_states).unflatten(-1, streams)
+            # As in upstream's gate kernel, the products are rounded to the
+            # activation dtype and then summed in fp32.
+            dot = (key * query).float().sum(dim=-1, keepdim=True).to(key.dtype)
         if sequence_parallel_tokens is not None:
             from . import sequence_parallel as sp
 

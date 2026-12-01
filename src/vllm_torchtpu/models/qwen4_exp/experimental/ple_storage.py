@@ -25,7 +25,7 @@ from vllm.distributed import GroupCoordinator
 from vllm.models.qwen4_exp.common.ngram_embedding import Qwen4ExpPLEEmbeddingMethod
 from vllm.models.qwen4_exp.common.ple import PLEShardOverlap
 
-from . import plan
+from . import envs, plan
 from .ops.ple_op import (
     build_decode_op,
     build_raw_lookup_op,
@@ -187,6 +187,7 @@ class ResidentPLETable(Qwen4ExpPLETable):
             self.shard_indices.num_org_elements,
             self.embedding_dim,
             _LOOKUP_CHUNK_TOKENS,
+            envs.VLLM_TPU_PLE_OWNED_GATHER_PCT,
         )
 
     def lookup_raw(self, ids: torch.Tensor) -> torch.Tensor:

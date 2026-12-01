@@ -12,8 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Provenance: copied from src/vllm_torchtpu/layers/adapter/custom_ops/ple_op.py
-#   at f261b79dfc1d99c52359e42de606d80dc64c01f9.
+# Provenance: copied from src/vllm_torchtpu/layers/adapter/custom_ops/ple_op.py at
+# 5e8bbc8ff07b16beb8b08920ebe5a5a29a294d65.
 #   Owned by models/qwen4_exp from this copy on.
 """Torch boundaries for encoded PLE embedding lookup."""
 
@@ -23,23 +23,29 @@ import jax
 import torch
 from torch_tpu._internal import pallas
 
-from ..kernels.ple import (
+from vllm_torchtpu.models.qwen4_exp.experimental import envs
+from vllm_torchtpu.models.qwen4_exp.experimental.kernels.ple import (
     decode_embeddings,
     resident_lookup_raw,
     short_conv,
 )
-from ..kernels.pool import (
+from vllm_torchtpu.models.qwen4_exp.experimental.kernels.pool import (
     pooled_short_conv,
     pooled_short_conv_speculative,
+    write_prefill_checkpoint,
 )
+
+from ..kernels.ple_gate import normalized_gate_dot
 
 
 @functools.cache
-def build_raw_lookup_op(local_rows: int, head_dim: int, chunk_tokens: int = 8):
+def build_raw_lookup_op(
+    local_rows: int, head_dim: int, chunk_tokens: int = 8, owned_pct: int = 0
+):
     """The shard's first row is the int32[1] operand ``vocab_start``, not part
     of the op: a rank-specific op name or constant would make every TP rank
     trace a different graph (TPU_PRECOMPILE_PEER_REPLAY could not share it).
-    ``chunk_tokens``: tokens per gather.
+    ``chunk_tokens``: tokens per gather (VLLM_TPU_PLE_LOOKUP_CHUNK_TOKENS).
     """
 
     def fn(table: jax.Array, ids: jax.Array, vocab_start: jax.Array) -> jax.Array:
@@ -50,9 +56,12 @@ def build_raw_lookup_op(local_rows: int, head_dim: int, chunk_tokens: int = 8):
             local_rows=local_rows,
             head_dim=head_dim,
             chunk_tokens=chunk_tokens,
+            owned_pct=owned_pct,
         )
 
     suffix = "" if chunk_tokens == 8 else f"_c{chunk_tokens}"
+    if owned_pct:
+        suffix += f"_own{owned_pct}"
     op = pallas.jax_op(f"qwen4_exp::ple_raw_lookup_{local_rows}_{head_dim}{suffix}", fn)
 
     @op.register_fake
@@ -110,9 +119,7 @@ def build_short_conv_op(dilation: int):
 def build_pooled_short_conv_op(dilation, state_len):
     fn = functools.partial(pooled_short_conv, dilation=dilation, state_len=state_len)
     op = pallas.jax_op(
-        f"qwen4_exp::pooled_short_conv_{dilation}_{state_len}",
-        fn,
-        donate_argnums=(2,),
+        f"qwen4_exp::pooled_short_conv_{dilation}_{state_len}", fn, donate_argnums=(2,)
     )
 
     @op.register_fake
@@ -151,3 +158,88 @@ def build_pooled_speculative_short_conv_op(dilation, state_len):
         return output
 
     return run
+
+
+@functools.cache
+def build_pooled_prefill_checkpoint_op(state_len):
+    """Pooled PLE history at internal prefill checkpoints (tail fold)."""
+    fn = functools.partial(write_prefill_checkpoint, state_len=state_len)
+    op = pallas.jax_op(
+        f"qwen4_exp::pooled_prefill_ckpt_{state_len}", fn, donate_argnums=(0,)
+    )
+
+    @op.register_fake
+    def fake(pool, x, starts, offsets, ids):
+        return torch.empty_like(pool)
+
+    def run(pool, x, starts, offsets, ids):
+        pool.copy_(op(pool, x, starts, offsets, ids))
+
+    return run
+
+
+@functools.cache
+def build_normalized_gate_dot_op(streams: int):
+    """Fused per-stream RMS-normalized key . query gate dot, BF16 [T, S]."""
+
+    def fn(
+        key: jax.Array,
+        query: jax.Array,
+        key_inv: jax.Array,
+        query_inv: jax.Array,
+        key_weight: jax.Array,
+        query_weight: jax.Array,
+    ) -> jax.Array:
+        return normalized_gate_dot(
+            key, query, key_inv, query_inv, key_weight, query_weight, streams=streams
+        )
+
+    op = pallas.jax_op(f"qwen4_exp::ple_gate_dot_s{streams}", fn)
+
+    @op.register_fake
+    def fake(key, query, key_inv, query_inv, key_weight, query_weight):
+        return key.new_empty((key.shape[0], streams), dtype=torch.bfloat16)
+
+    @op.register_kernel("cpu")
+    def cpu(key, query, key_inv, query_inv, key_weight, query_weight):
+        raise NotImplementedError("The fused PLE gate requires TPU tensors")
+
+    return op
+
+
+def build_normalized_gate_dot_dispatch(streams: int, hidden: int):
+    """PLE gate dot ``[T, S, 1]``, chosen when the layer is constructed.
+
+    Default: the Torch path (two grouped RMS norms, BF16 products, FP32 sum).
+    VLLM_TPU_PLE_FUSED_GATE: one Pallas kernel applies the norm weights,
+    multiplies and reduces per stream without materializing the normalized
+    key and query; only the per-stream inverse RMS is computed outside.
+    """
+    if not envs.VLLM_TPU_PLE_FUSED_GATE:
+
+        def dot(key, query, norm_key, norm_query):
+            key = norm_key(key).unflatten(-1, (streams, hidden))
+            query = norm_query(query).unflatten(-1, (streams, hidden))
+            # As in upstream's gate kernel, the products are rounded to the
+            # activation dtype and then summed in fp32.
+            return (key * query).float().sum(dim=-1, keepdim=True).to(key.dtype)
+
+        return dot
+
+    native = build_normalized_gate_dot_op(streams)
+
+    def inverse_rms(raw, norm):
+        grouped = raw.float().unflatten(-1, (streams, hidden))
+        return torch.rsqrt(grouped.square().mean(dim=-1) + norm.variance_epsilon)
+
+    def dispatch(key, query, norm_key, norm_query):
+        return native(
+            key,
+            query,
+            inverse_rms(key, norm_key),
+            inverse_rms(query, norm_query),
+            norm_key.weight,
+            norm_query.weight,
+        ).unsqueeze(-1)
+
+    return dispatch
