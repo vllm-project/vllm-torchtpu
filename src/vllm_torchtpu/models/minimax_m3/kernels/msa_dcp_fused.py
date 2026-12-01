@@ -489,8 +489,8 @@ def fused_attend_and_merge(
         ring = 4
     table = page_table_lib.prefetch(block_tables, kv_cache.shape[0])
     rows_short = table.shape[0] % msa_attention_lse._TABLE_ROW
-    rows = "rows" in opt and not (rows_short and page_table_lib.is_packed(table))
-    if rows and rows_short:
+    stream_rows = "rows" in opt and not (rows_short and page_table_lib.is_packed(table))
+    if stream_rows and rows_short:
         table = jnp.pad(table, (0, msa_attention_lse._TABLE_ROW - rows_short))
     rows_scratch = (
         [
@@ -500,7 +500,7 @@ def fused_attend_and_merge(
             pltpu.SemaphoreType.DMA((ring,)),
             pltpu.SMEM((2 * ring,), jnp.int32),
         ]
-        if rows
+        if stream_rows
         else []
     )
     fp4 = scale_cache is not None
@@ -515,10 +515,10 @@ def fused_attend_and_merge(
         else []
     )
     grid_spec = pltpu.PrefetchScalarGridSpec(
-        num_scalar_prefetch=3 if rows else 4,
+        num_scalar_prefetch=3 if stream_rows else 4,
         grid=(1,),
         in_specs=[vmem] * 5
-        + ([hbm] if rows else [])
+        + ([hbm] if stream_rows else [])
         + ([hbm, hbm, vmem] if fp4 else [hbm]),
         out_specs=(vmem, vmem) if selection == "return" else vmem,
         scratch_shapes=[
@@ -564,7 +564,7 @@ def fused_attend_and_merge(
             _kernel,
             fp4=fp4,
             selection=selection,
-            rows=rows,
+            rows=stream_rows,
             pair=pair,
             axis=axis,
             sm_scale=sm_scale,
@@ -583,7 +583,7 @@ def fused_attend_and_merge(
         name="minimax_m3_msa_dcp_fused_decode",
     )(
         rank,
-        *(() if rows else (table,)),
+        *(() if stream_rows else (table,)),
         jnp.zeros((2,), jnp.int32),
         jnp.zeros((1,), jnp.int32),
         q,
@@ -591,7 +591,7 @@ def fused_attend_and_merge(
         local_page[:, None],
         local_limit[:, None],
         base[:, None],
-        *((table,) if rows else ()),
+        *((table,) if stream_rows else ()),
         kv_cache,
         *((scale_cache, hadamard.astype(q.dtype)) if fp4 else ()),
     )
