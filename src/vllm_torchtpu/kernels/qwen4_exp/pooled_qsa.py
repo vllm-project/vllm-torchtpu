@@ -1711,7 +1711,7 @@ def qsa_cache_writes(
     # layer-specific page IDs so XLA can share RPA schedules across layers.
     active = starts[1:] > starts[:-1]
     slots = jnp.where(active, jnp.arange(len(ring_ids), dtype=jnp.int32), -1)
-    req, logical, valid = _token_metadata(len(k), starts, context, slots)
+    req, logical, valid = _token_metadata(len(k), starts, context)
     main_valid = valid
     span = pool.shape[1]
     if dcp is not None:
@@ -2112,6 +2112,9 @@ def _pooled_qsa(
         main_slot=main_slot,
         max_query_len=max_query_len,
         dcp=dcp,
+        # `lengths` above is where(valid, logical + 1, 0) and valid is exactly
+        # t < starts[-1] (_token_metadata without slots): the live rows are a prefix.
+        prefix_live=rows is None,
     )
 
 
@@ -2135,10 +2138,12 @@ def _attend(
     max_query_len,
     dcp=None,
     ascending=False,
+    prefix_live=False,
 ):
     """``dcp`` (see ``qsa_cache_writes``): returns ``(pool, out, lse, selected)``
     with this rank's partial, ungated attention for ``dcp_combine``.
-    ``ascending``: ``blocks`` rows are ascending (``qsa_rpa.virtual_page_metadata``)."""
+    ``ascending``: ``blocks`` rows are ascending (``qsa_rpa.virtual_page_metadata``).
+    ``prefix_live``: see ``qsa_rpa.qsa_attention``."""
     result = qsa_attention(
         q,
         gate,
@@ -2155,6 +2160,7 @@ def _attend(
         max_query_len=max_query_len,
         **({"dcp": dcp} if dcp is not None else {}),
         **({"ascending": True} if ascending and dcp is not None else {}),
+        **({"prefix_live": True} if prefix_live and dcp is None else {}),
     )
     selected = selected_tokens(blocks, lengths, token_topk, compress_ratio)
     if dcp is not None:

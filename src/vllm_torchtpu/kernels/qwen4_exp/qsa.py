@@ -118,11 +118,17 @@ def produce(
     return q, key, value, qgate[..., head_dim:], iq, index_qk[:, -index_dim:]
 
 
-def _token_metadata(count, starts, context, slots):
+def _token_metadata(count, starts, context, slots=None):
+    """`(req, logical, valid)` per token row. `slots=None`: every request with
+    tokens has a slot (`slots = where(active, arange, -1)`), so a row is valid
+    exactly when it lies below `starts[-1]`."""
     t = jnp.arange(count, dtype=jnp.int32)
-    req = jnp.minimum(jnp.sum(t[:, None] >= starts[None, 1:], axis=1), len(slots) - 1)
+    last = len(context if slots is None else slots) - 1
+    req = jnp.minimum(jnp.sum(t[:, None] >= starts[None, 1:], axis=1), last)
     logical = context[req] + t - starts[req]
-    valid = (t < starts[-1]) & (slots[req] >= 0)
+    valid = t < starts[-1]
+    if slots is not None:
+        valid &= slots[req] >= 0
     return req, logical, valid
 
 

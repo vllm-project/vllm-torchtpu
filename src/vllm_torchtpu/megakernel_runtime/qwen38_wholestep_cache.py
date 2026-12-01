@@ -208,7 +208,7 @@ def _batched_writes(pool, rows, norms, tables, layers, positions, trig, starts, 
     nreq, L = len(context), len(layers)
     active = starts[1:] > starts[:-1]
     slots = jnp.where(active, jnp.arange(nreq, dtype=jnp.int32), -1)
-    req, logical, valid = _token_metadata(len(positions), starts, context, slots)
+    req, logical, valid = _token_metadata(len(positions), starts, context)
     fp8 = pool.dtype == jnp.float8_e4m3fn
     main_valid, span = valid, pool.shape[1]
     if dcp is not None:  # `qsa_cache_writes`' owner rule
@@ -354,7 +354,7 @@ def _stacked_writes(pool, rows, norms, tables, layers, positions, trig, starts, 
     if uniform_rows:
         meta = uniform_token_meta(len(positions), uniform_rows, starts, context)
     else:
-        meta = token_meta(len(positions), starts, context, slots)
+        meta = token_meta(len(positions), starts, context, None)
     req, logical, valid = meta.req, meta.logical, meta.valid
     fp8 = pool.dtype == jnp.float8_e4m3fn
     main_valid, span = valid, pool.shape[1]

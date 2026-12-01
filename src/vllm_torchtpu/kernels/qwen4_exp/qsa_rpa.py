@@ -225,10 +225,13 @@ def _rpa_attention_batch(
     dcp=None,
     return_lse=False,
     ascending=False,
+    prefix_live=False,
 ):
     """With ``return_lse`` returns ``(out, lse, cache)``: ``out`` f32 normalized
     over the attended keys and not gated, ``lse`` [rows, heads] (natural log);
-    rows with no key get 0 and -inf. ``dcp``: see ``virtual_page_metadata``."""
+    rows with no key get 0 and -inf. ``dcp``: see ``virtual_page_metadata``.
+    ``prefix_live`` (no ``dcp``): the caller guarantees the rows with
+    ``lengths > 0`` are a prefix, so query row i is already packed row i."""
     from vllm_torchtpu.kernels.experimental.batched_rpa import configs, wrapper
 
     kv_slot = None
@@ -248,9 +251,12 @@ def _rpa_attention_batch(
     # every row this rank owns a key of.
     live = kv_lens > 0 if dcp is not None else lengths > 0
     # Queries are packed in request order; zero-length requests have no query.
-    order = jnp.argsort(~live if dcp is not None else lengths == 0, stable=True)
+    if prefix_live and dcp is None:
+        packed = q
+    else:
+        packed = q[jnp.argsort(~live if dcp is not None else lengths == 0, stable=True)]
     query = jnp.pad(
-        q[order].astype(jnp.float32),
+        packed.astype(jnp.float32),
         ((0, 0), (0, 0), (0, cache.shape[-1] - q.shape[-1])),
     )
     virtual_cache = cache.reshape(-1, ratio, *cache.shape[2:])
@@ -302,7 +308,13 @@ def _rpa_attention_batch(
         **({"return_lse": True} if return_lse else {}),
     )
     out, next_cache = result[0], result[1]
-    rows = jnp.minimum(cu_q_lens[:-1], len(q) - 1)
+    # Row i's query sits at packed row cu_q_lens[i] (rows without one are masked
+    # below); with prefix_live that is row i itself.
+    rows = (
+        slice(None)
+        if prefix_live and dcp is None
+        else jnp.minimum(cu_q_lens[:-1], len(q) - 1)
+    )
     out = out[rows, :, : q.shape[-1]]
     if kv_head_offset:
         out = out[:, skipped_heads:]
@@ -361,10 +373,12 @@ def rpa_attention(
     dcp=None,
     return_lse=False,
     ascending=False,
+    prefix_live=False,
 ):
     """With ``return_lse`` returns ``(out, lse, cache)`` (see
     ``_rpa_attention_batch``); ``dcp`` attends this DCP rank's owned keys.
-    ``ascending``: see ``virtual_page_metadata``."""
+    ``ascending``: see ``virtual_page_metadata``; ``prefix_live``: see
+    ``_rpa_attention_batch`` (it holds for every row chunk of a prefix)."""
     batch_size = rpa_query_batch_size(blocks.shape[1] + 1)
     if compact and envs.VLLM_TPU_QSA_DECODE_RPA_MAX_QUERIES:
         # The compact schedule holds one entry per lane-tile instead of one
@@ -407,6 +421,7 @@ def rpa_attention(
         **({"dcp": dcp} if dcp is not None else {}),
         **({"return_lse": True} if return_lse else {}),
         **({"ascending": True} if ascending else {}),
+        **({"prefix_live": True} if prefix_live else {}),
     )
     if len(q) <= batch_size:
         return attend(q, gate, blocks, lengths, table, cache)
@@ -516,11 +531,12 @@ def decode_attention(
     dcp=None,
     return_lse=False,
     ascending=False,
+    prefix_live=False,
 ):
     """Per-row decode attention: fused sparse decode when enabled, else RPA.
 
-    ``dcp`` / ``return_lse``: see ``rpa_attention`` (RPA only: the fused
-    sparse decode kernel has no LSE output). With ``return_lse`` returns
+    ``dcp`` / ``return_lse`` / ``prefix_live``: see ``rpa_attention`` (RPA only:
+    the fused sparse decode kernel has no LSE output). With ``return_lse`` returns
     ``(out, lse, cache)``.
 
     ``fused`` defaults to ``VLLM_TPU_QSA_FUSED_SPARSE_DECODE`` (read at trace
@@ -573,6 +589,7 @@ def decode_attention(
         **({"dcp": dcp} if dcp is not None else {}),
         **({"return_lse": True} if return_lse else {}),
         **({"ascending": True} if ascending else {}),
+        **({"prefix_live": True} if prefix_live else {}),
     )
     *outs, cache = result
     outs = [x[:, : q.shape[1]] if trailing else x for x in outs]
@@ -597,6 +614,7 @@ def _decode_attention(
     dcp=None,
     return_lse=False,
     ascending=False,
+    prefix_live=False,
 ):
     options = dict(kv_heads=kv_heads, ratio=ratio, k_scale=k_scale, v_scale=v_scale)
     if kv_head_offset:
@@ -623,6 +641,8 @@ def _decode_attention(
         options["return_lse"] = True
     if ascending and dcp is not None:
         options["ascending"] = True
+    if prefix_live and dcp is None:
+        options["prefix_live"] = True
 
     return rpa_attention(q, gate, blocks, lengths, table, cache, **options)
 
@@ -943,6 +963,7 @@ def qsa_attention(
     max_query_len=1,
     dcp=None,
     ascending=False,
+    prefix_live=False,
 ):
     """Route a decode prefix to per-row decode and the remaining rows to prefill.
 
@@ -963,6 +984,9 @@ def qsa_attention(
     normalized over the owned keys and NOT gated, ``lse`` [T, heads] f32
     (natural log, ``-inf`` when the row owns no key). ``dcp_combine`` merges
     the pair.
+
+    ``prefix_live`` (no ``dcp``): the rows with ``lengths > 0`` are a prefix (see
+    ``_rpa_attention_batch``); used on the all-decode route only.
     """
     options = dict(kv_heads=kv_heads, ratio=ratio, k_scale=k_scale, v_scale=v_scale)
     if kv_head_offset:
@@ -982,6 +1006,8 @@ def qsa_attention(
         decode_fn = functools.partial(decode_fn, ascending=True)
         prefill_fn = functools.partial(prefill_fn, ascending=True)
     if len(query) <= (len(starts) - 1) * max_query_len:
+        if prefix_live and dcp is None:
+            decode_fn = functools.partial(decode_fn, prefix_live=True)
         output, cache = decode_fn(query, gate, blocks, lengths, table, cache, **options)
         return split(output, lengths, cache) if dcp is not None else (output, cache)
 
