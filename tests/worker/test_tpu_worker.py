@@ -379,6 +379,7 @@ def test_load_model_patches_loads_then_releases_free_host_heap(monkeypatch):
     worker = SimpleNamespace(
         model_config=config,
         model_runner=SimpleNamespace(load_model=lambda: events.append("load")),
+        _log_device_memory=lambda stage: None,
     )
     TPUWorker.load_model(worker)
     assert events == [("model_load", {"model_config": config}), "load", "release"]
@@ -406,6 +407,7 @@ def test_warmup_restores_runtime_threads_without_overriding_user_choice(
         model_runner=SimpleNamespace(capture_model=capture_model),
         compilation_config=SimpleNamespace(compilation_time=0.0),
         speculative_config=object() if speculative else None,
+        _log_device_memory=lambda stage: None,
     )
     previous_threads = torch.get_num_threads()
     try:
