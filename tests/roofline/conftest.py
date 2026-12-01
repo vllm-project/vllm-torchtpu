@@ -98,6 +98,30 @@ def load_locked_config(
     return copy.deepcopy(_read_fixture_json(fixture_name))
 
 
+@lru_cache(maxsize=1)
+def _locked_draft_fixture_map() -> dict[str, str]:
+    """Derive checkpoint fixture -> draft_fixture mapping from manifest.json."""
+    manifest = _read_fixture_json("manifest.json")
+    checkpoints = manifest.get("checkpoints")
+    if not isinstance(checkpoints, list):
+        return {}
+    return {
+        str(entry["fixture"]): str(entry["draft_fixture"])
+        for entry in checkpoints
+        if isinstance(entry, dict)
+        and entry.get("fixture")
+        and entry.get("draft_fixture")
+    }
+
+
+def load_locked_draft_config(fixture_name: str) -> dict[str, object] | None:
+    """Return a fresh copy of a locked fixture's companion draft config if defined."""
+    draft_name = _locked_draft_fixture_map().get(fixture_name)
+    if draft_name is None:
+        return None
+    return copy.deepcopy(_read_fixture_json(draft_name))
+
+
 def load_locked_geometry(
     fixture_name: str = "qwen3_5_397b_fp8.json",
 ) -> ModelGeometry:
