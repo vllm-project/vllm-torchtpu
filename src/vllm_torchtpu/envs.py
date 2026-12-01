@@ -135,6 +135,7 @@ if TYPE_CHECKING:
     TPU_PRECOMPILE_PEER_WAIT_S: float = 600.0
     TPU_PRECOMPILE_TRACE_FIRST: bool = False
     TPU_HOST_TOKEN_PADDING_REUSE: bool = False
+    TPU_RELEASE_JAX_CACHES: bool = False
     VLLM_TPU_RELOAD_COMPILED_EXECUTABLE: bool = False
     TPU_STREAMIDX_CHUNK_TOKENS: int | None = None
     TPU_SPEC_STATIC_VERIFY: bool = True
@@ -997,6 +998,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_HOST_TOKEN_PADDING_REUSE": env_bool(
         "TPU_HOST_TOKEN_PADDING_REUSE", default=False
     ),
+    # Drop JAX's trace and lowering caches (jax.clear_caches) once warm-up has
+    # compiled every bucket. The Pallas kernels are already lowered into the
+    # compiled programs; the cached jaxprs only serve a re-trace. Frees about
+    # 0.9 GiB host per worker on MiniMax-M3.1 at concurrency 48. Host-only.
+    "TPU_RELEASE_JAX_CACHES": env_bool("TPU_RELEASE_JAX_CACHES", default=False),
     # Temporary opt-in workaround: reloads each newly compiled PJRT executable
     # from its serialized artifact to free compile-only host DRAM, until
     # torch_tpu / libtpu release that metadata natively. Mechanism:
