@@ -178,16 +178,20 @@ def build_draft_call(
             k_scale=layer.k_scale, v_scale=layer.v_scale,
             layer_major_tables=LONG_CONTEXT["hbm_tables"],
         )
-        return tuple(d[n] for n in names)
+        return tuple(d[n] for n in names) + (d["ring_raw"][1], d["rope_rows"])
 
+    # Kernel extras, then the ring tags and rope rows the cache writer reuses, as the
+    # target's whole-step call does (its ring rows are the kernel's `qsa_ring`).
+    assert "qsa_ring" in hbm, "the writer reuses the per-rank qsa_ring operand"
     inputs = jax.shard_map(
         per_rank_inputs, mesh=mesh, in_specs=(tp,) + (rep,) * 7,
-        out_specs=tuple(tp if n in hbm else rep for n in names), check_vma=False,
+        out_specs=tuple(tp if n in hbm else rep for n in names) + (tp, tp),
+        check_vma=False,
     )
     dcp_size = draft_kv_dcp()
 
     def per_rank_writes(pool, kv, kr, ir, ring, main, comp, positions, starts, context, trig,
-                        k_norm, ik_norm, *rank):
+                        k_norm, ik_norm, qsa_ring, tags, rope_rows, *rank):
         if not write:
             return pool
         Bq = len(positions)
@@ -198,11 +202,13 @@ def build_draft_call(
             starts, context, compress_ratio=4, norm_eps=norm_eps, rotary_dim=rotary_dim,
             max_query_len=T, num_requests=M // T, dcp=dcp,
             compressed_dcp=dcp if dcp is not None and compressed_dcp() else None,
+            ring_tags=(qsa_ring, tags), trig_rows=rope_rows,
         )
 
     writes = jax.shard_map(
         per_rank_writes, mesh=mesh,
-        in_specs=(tp, tp, tp, tp) + (rep,) * 9 + ((tp,) if dcp_size > 1 else ()),
+        in_specs=(tp, tp, tp, tp) + (rep,) * 9 + (tp,) * 3
+        + ((tp,) if dcp_size > 1 else ()),
         out_specs=tp, check_vma=False,
     )
 
@@ -220,11 +226,14 @@ def build_draft_call(
             i + 1 : i + 10
         ]
         rank = args[i + 10 :]
-        xs = dict(zip(names, inputs(pool, ring, main, comp, positions, starts, context, trig)))
+        *extras, tags, rope_rows = inputs(
+            pool, ring, main, comp, positions, starts, context, trig
+        )
+        xs = dict(zip(names, extras, strict=True))
         outs = fn(pos0, pad(hidden), *(xs[k] for k in fn.extra_names), *w)
         res, kv, kr, ir, top = outs[:5]
         pool = writes(pool, kv, kr, ir, ring, main, comp, positions, starts, context, trig,
-                      k_norm, ik_norm, *rank)
+                      k_norm, ik_norm, xs["qsa_ring"], tags, rope_rows, *rank)
         tokens = greedy(top)[:B]
         return unpad(res), tokens, pool
 
