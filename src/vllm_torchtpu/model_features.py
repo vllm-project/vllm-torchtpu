@@ -53,6 +53,24 @@ class SharedFeatures:
     is accepted for a ``float``; a ``bool`` only for a ``bool``).
     """
 
+    # Engine core: count a Mamba prefix hit's evictable blocks from its tail
+    # instead of scanning every entry (core/kv_coord_replay.py). Exact; host-
+    # only.
+    # Off by default: it re-implements a vLLM coordinator method (source-hash
+    # checked), and only Qwen3.8's many Mamba align groups need it.
+    # TODO(https://github.com/vllm-project/vllm/issues/71726): remove once the
+    # pinned vLLM counts evictable blocks from the tail.
+    kv_coord_tail_scan: bool = False
+
+    # Engine core: in the hybrid KV cache coordinator, run one Mamba align
+    # group of each same-spec set and skip the others for a request when that
+    # call changed nothing and their per-request state is verified identical.
+    # Exact; host-only.
+    # Off by default: same reason as kv_coord_tail_scan.
+    # TODO(https://github.com/vllm-project/vllm/issues/71726): remove once the
+    # pinned vLLM coordinates same-spec Mamba groups once.
+    kv_coord_group_replay: bool = False
+
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):
             value = self.__dict__[field.name]
