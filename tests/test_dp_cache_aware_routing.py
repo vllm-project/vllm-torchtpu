@@ -20,13 +20,14 @@ from unittest.mock import AsyncMock
 
 import numpy as np
 import pytest
+from vllm.utils.hashing import get_hash_fn_by_name
 from vllm.v1.engine import core_client
 
 from vllm_torchtpu import patch_registry
 from vllm_torchtpu.core.dp_cache_aware_routing import (
     _ROUTER_ATTR,
     CacheAwareDPRouter,
-    _compute_block_hashes,
+    _get_block_hashes,
     patch_dplb_cache_aware_routing,
 )
 
@@ -266,24 +267,32 @@ def test_reset_prefix_cache_clears_index():
 
 
 def test_cache_salt_and_lora_isolation():
+    hash_fn = get_hash_fn_by_name("sha256")
     tokens = list(range(64))
-    h_base = _compute_block_hashes(tokens, 16)
-    h_numpy = _compute_block_hashes(np.arange(64, dtype=np.int32), 16)
+    h_base = _get_block_hashes(_make_request("r0", tokens), 16, hash_fn)
+    h_numpy = _get_block_hashes(
+        _make_request("r1", np.arange(64, dtype=np.int32)), 16, hash_fn
+    )
     assert h_base == h_numpy
-    h_salt = _compute_block_hashes(tokens, 16, cache_salt="tenant-a")
-    h_lora = _compute_block_hashes(tokens, 16, lora_int_id=7)
+    h_salt = _get_block_hashes(
+        _make_request("r2", tokens, cache_salt="tenant-a"), 16, hash_fn
+    )
+    h_lora = _get_block_hashes(_make_request("r3", tokens, lora_int_id=7), 16, hash_fn)
     assert h_base != h_salt
     assert h_base != h_lora
     assert h_salt != h_lora
 
 
 def test_lru_eviction_bounds_memory():
-    router = CacheAwareDPRouter(num_engines=1, block_size=16, max_blocks_per_rank=3)
-    router.record_dispatch(0, "r1", [10, 20, 30, 40], 64)
-    assert list(router.rank_caches[0].keys()) == [20, 30, 40]
-    # Accessing 20 moves it to MRU; adding 50 evicts 30.
-    router.record_dispatch(0, "r2", [20, 50], 32)
-    assert list(router.rank_caches[0].keys()) == [40, 20, 50]
+    hash_fn = get_hash_fn_by_name("sha256")
+    router = CacheAwareDPRouter(
+        num_engines=1, block_size=16, hash_fn=hash_fn, max_blocks_per_rank=3
+    )
+    router.record_dispatch(0, "r1", [b"10", b"20", b"30", b"40"], 64)
+    assert list(router.rank_caches[0].keys()) == [b"20", b"30", b"40"]
+    # Accessing b"20" moves it to MRU; adding b"50" evicts b"30".
+    router.record_dispatch(0, "r2", [b"20", b"50"], 32)
+    assert list(router.rank_caches[0].keys()) == [b"40", b"20", b"50"]
 
 
 def test_disabled_via_env_or_prefix_caching_off(monkeypatch):

@@ -14,11 +14,13 @@
 """Cache-aware data-parallel routing for ``DPLBAsyncMPClient``."""
 
 from collections import OrderedDict
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from functools import wraps
 from typing import TYPE_CHECKING, Any
 
-import numpy as np
+from vllm.utils.hashing import get_hash_fn_by_name
+from vllm.v1.core import kv_cache_utils
+from vllm.v1.core.kv_cache_utils import BlockHash, hash_block_tokens, init_none_hash
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.logger import init_logger
@@ -34,29 +36,46 @@ _ROUTER_ATTR = "_tpu_dp_cache_aware_router"
 _MAX_BLOCKS_PER_RANK = 65536
 
 
-def _compute_block_hashes(
-    prompt_token_ids: Sequence[int] | np.ndarray | None,
+def _get_block_hashes(
+    request: "EngineCoreRequest",
     block_size: int,
-    cache_salt: str | None = None,
-    lora_int_id: int | None = None,
-) -> list[int]:
-    if prompt_token_ids is None or block_size <= 0:
+    hash_fn: Callable[[Any], bytes],
+) -> list[BlockHash]:
+    existing = getattr(request, "block_hashes", None)
+    if existing:
+        return list(existing)
+
+    tokens = getattr(request, "prompt_token_ids", None)
+    if tokens is None or block_size <= 0:
         return []
-    num_blocks = len(prompt_token_ids) // block_size
+    num_blocks = len(tokens) // block_size
     if num_blocks == 0:
         return []
 
-    prev = hash((cache_salt, lora_int_id))
-    raw = memoryview(
-        np.asarray(
-            prompt_token_ids[: num_blocks * block_size], dtype=np.int32
-        ).tobytes()
-    )
-    stride = block_size * 4
-    hashes: list[int] = []
+    if getattr(kv_cache_utils, "NONE_HASH", None) is None:
+        init_none_hash(hash_fn)
+
+    if hasattr(tokens, "tolist"):
+        tokens = tokens.tolist()
+
+    lora = getattr(request, "lora_request", None)
+    extra_keys: tuple[Any, ...] | None = None
+    cache_salt = getattr(request, "cache_salt", None)
+    lora_id = getattr(lora, "lora_int_id", None) if lora is not None else None
+    if cache_salt is not None or lora_id is not None:
+        extra_keys = (cache_salt, lora_id)
+
+    parent: BlockHash | None = None
+    hashes: list[BlockHash] = []
     for i in range(num_blocks):
-        prev = hash((prev, raw[i * stride : (i + 1) * stride]))
-        hashes.append(prev)
+        start = i * block_size
+        parent = hash_block_tokens(
+            hash_fn,
+            parent,
+            tokens[start : start + block_size],
+            extra_keys if i == 0 else None,
+        )
+        hashes.append(parent)
     return hashes
 
 
@@ -65,11 +84,13 @@ class CacheAwareDPRouter:
         self,
         num_engines: int,
         block_size: int,
+        hash_fn: Callable[[Any], bytes],
         max_blocks_per_rank: int = _MAX_BLOCKS_PER_RANK,
     ) -> None:
         self.block_size = max(1, int(block_size))
+        self.hash_fn = hash_fn
         self.max_blocks_per_rank = max(1, int(max_blocks_per_rank))
-        self.rank_caches: list[OrderedDict[int, None]] = [
+        self.rank_caches: list[OrderedDict[BlockHash, None]] = [
             OrderedDict() for _ in range(num_engines)
         ]
         self.pending_prefill_tokens: list[int] = [0] * num_engines
@@ -82,7 +103,7 @@ class CacheAwareDPRouter:
         del self.rank_caches[num_engines:]
         del self.pending_prefill_tokens[num_engines:]
 
-    def probe_cached_tokens(self, rank: int, block_hashes: list[int]) -> int:
+    def probe_cached_tokens(self, rank: int, block_hashes: Sequence[BlockHash]) -> int:
         if not block_hashes or rank >= len(self.rank_caches):
             return 0
         cache = self.rank_caches[rank]
@@ -97,7 +118,7 @@ class CacheAwareDPRouter:
         self,
         client: "DPLBAsyncMPClient",
         num_tokens: int,
-        block_hashes: list[int],
+        block_hashes: Sequence[BlockHash],
     ) -> tuple[int, int]:
         counts = client.lb_engines
         num_engines = len(counts)
@@ -125,7 +146,11 @@ class CacheAwareDPRouter:
         return eng_index, uncached
 
     def record_dispatch(
-        self, rank: int, request_id: str, block_hashes: list[int], uncached_tokens: int
+        self,
+        rank: int,
+        request_id: str,
+        block_hashes: Sequence[BlockHash],
+        uncached_tokens: int,
     ) -> None:
         if rank >= len(self.rank_caches):
             return
@@ -165,8 +190,11 @@ def _get_router(client: "DPLBAsyncMPClient") -> CacheAwareDPRouter | None:
         return None
     router: CacheAwareDPRouter | None = client.__dict__.get(_ROUTER_ATTR)
     if router is None:
+        hash_algo = getattr(cache_cfg, "prefix_caching_hash_algo", None) or "sha256"
         router = CacheAwareDPRouter(
-            len(client.core_engines), getattr(cache_cfg, "block_size", None) or 16
+            len(client.core_engines),
+            getattr(cache_cfg, "block_size", None) or 16,
+            get_hash_fn_by_name(hash_algo),
         )
         client.__dict__[_ROUTER_ATTR] = router
     else:
@@ -206,13 +234,7 @@ def patch_dplb_cache_aware_routing() -> None:
         ):
             return orig_get_engine(self, request)
 
-        lora = getattr(request, "lora_request", None)
-        hashes = _compute_block_hashes(
-            tokens,
-            router.block_size,
-            getattr(request, "cache_salt", None),
-            getattr(lora, "lora_int_id", None) if lora is not None else None,
-        )
+        hashes = _get_block_hashes(request, router.block_size, router.hash_fn)
         num_tokens = len(tokens)
 
         if request.data_parallel_rank is not None:
