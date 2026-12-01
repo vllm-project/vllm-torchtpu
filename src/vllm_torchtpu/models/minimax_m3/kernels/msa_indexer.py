@@ -706,6 +706,8 @@ def _kernel_v3(
     lane_maxima=False,
     unpaired=False,
     max_chunk=0,
+    initial_pages=None,
+    after_initial=None,
 ):
     """`_kernel_v2` with the pages fetched by a hand-written DMA ring of
     `_RING_SLOTS` groups: one scalar address per page and no copy for pages
@@ -722,6 +724,10 @@ def _kernel_v3(
 
     A folded 4-bit page (`msa_fp4.scales_in_page`) is ``S / 8`` word rows of
     int4 keys and one row of f32 slot scales (`_chunk_maxima_t`).
+
+    `initial_pages` (SMEM ``[(R - 1) * pages_per_step]``): the page ids of the
+    first ``R - 1`` work items, which step 0 copies from it instead of from
+    `block_tables_ref`; `after_initial()` runs once those copies are issued.
     """
     slots, pages_per_step, rows, head_dim = buf.shape
     ahead = slots - 1
@@ -753,13 +759,13 @@ def _kernel_v3(
             return page_table_lib.load_run(block_tables_ref, run, g)
         return page_table_lib.load(block_tables_ref, base + g)
 
-    def copy(base, g, slot, run=None):
-        if pages_per_seq % pages_per_step and not noclamp:
+    def copy(base, g, slot, run=None, index=None):
+        if index is None and pages_per_seq % pages_per_step and not noclamp:
             # Keep the last group's block-table reads in its request's row.
             first = base % pages_per_seq
             col = jnp.minimum(first + g, pages_per_seq - 1) - first
             index = page_table_lib.load(block_tables_ref, base + col)
-        else:
+        elif index is None:
             index = page(base, g, run)
         return pltpu.make_async_copy(
             words.at[index],
@@ -828,10 +834,24 @@ def _kernel_v3(
         k_base, k_live = group(jnp.minimum(k, num_steps - 1))
         return k_base, jnp.where(k < num_steps, k_live, 0)
 
+    def start_initial(k):
+        """Start work item `k`'s copies from `initial_pages`."""
+        k_base, k_live = ahead_group(k)
+        for g in range(pages_per_step):
+            index = initial_pages[k * pages_per_step + g]
+            pl.when(g < k_live)(
+                functools.partial(copy(k_base, g, k, index=index).start, priority=g % 2)
+            )
+
     @pl.when(step == 0)
     def _():
         for k in range(ahead):
-            start(*ahead_group(k), range(pages_per_step), k)
+            if initial_pages is None:
+                start(*ahead_group(k), range(pages_per_step), k)
+            else:
+                start_initial(k)
+        if after_initial is not None:
+            after_initial()
         if defer:
             entry0 = work_ref[0]
             defer_refs[0][...] = jnp.zeros(defer_refs[0].shape, jnp.float32)
@@ -1123,6 +1143,7 @@ def _kernel_v3_table_runs(
     work_ref,
     tile_seq_ref,
     seq_pages_ref,
+    first_pages_ref,  # [(R - 1) * pages_per_step] the first work items' pages
     # In
     q_ref,
     cache_ref,
@@ -1142,8 +1163,9 @@ def _kernel_v3_table_runs(
     scalar prefetch (512 KiB at 32 requests x 1M tokens, ~7 us per call
     before the first page copy). A work item's run is the aligned
     `_TABLE_RUN_WORDS` words holding its group's entries (`table_runs_fit`).
-    Step 0 starts every work item's run and waits for the ones its own copies
-    read; step 1 waits for the rest."""
+    Step 0 starts the first work items' page copies from `first_pages_ref`
+    (`first_group_pages`), then every work item's run, and waits for the
+    runs its own copies read; step 1 waits for the rest."""
     slots, pages_per_step = buf.shape[:2]
     step, num_steps = pl.program_id(0), pl.num_programs(0)
     pages_per_seq = page_table_lib.num_keys(table_ref) // seq_pages_ref.shape[0]
@@ -1167,8 +1189,7 @@ def _kernel_v3_table_runs(
 
         jax.lax.fori_loop(0, count, body, 0)
 
-    @pl.when(step == 0)
-    def _():
+    def load_runs():
         def start(w, carry):
             copy(w, table_sems.at[jnp.where(w < first, 0, 1)]).start()
             return carry
@@ -1191,8 +1212,36 @@ def _kernel_v3_table_runs(
         buf,
         sems,
         *defer_refs,
+        initial_pages=first_pages_ref,
+        after_initial=load_runs,
         **kwargs,
     )
+
+
+def first_group_pages(
+    block_tables: jax.Array,
+    work: jax.Array,
+    tile_info: jax.Array,
+    *,
+    pages_per_seq: int,
+    pages_per_step: int,
+    count: int,
+) -> jax.Array:
+    """The page ids of work items ``0 .. count - 1`` (``[count *
+    pages_per_step]``), for `_kernel_v3_table_runs` to start their copies
+    without waiting for its table runs (removing the run copies shortened the
+    empty kernel by 0.55 us, decode kernel bench j-d8801a88). Each item's
+    pages are one slice of its request's table row (`table_runs_fit`: groups
+    tile the rows); items past the work list read pages that are never
+    copied."""
+    flat = block_tables.reshape(-1)
+    parts = []
+    for k in range(count):
+        entry = work[min(k, work.shape[0] - 1)]
+        seq = lookup(tile_info, entry >> _TILE_SHIFT) & _SEQ_MASK
+        first = seq * pages_per_seq + (entry & _GROUP_MASK) * pages_per_step
+        parts.append(jax.lax.dynamic_slice(flat, (first,), (pages_per_step,)))
+    return jnp.concatenate(parts).astype(jnp.int32)
 
 
 _KERNELS = {"v1": _kernel_v1, "v2": _kernel_v2}
@@ -1464,12 +1513,28 @@ def _class_scores(
         # tables the runs do not fit scalar-prefetch the whole table.
         if token_major and table_runs_fit(table, pages_per_seq, pages_per_step):
             kernel_fn = functools.partial(_kernel_v3_table_runs, **v3_options)
-            num_prefetch, in_specs = 3, [pl.BlockSpec(memory_space=pl.ANY)] * 2
+            num_prefetch, in_specs = 4, [pl.BlockSpec(memory_space=pl.ANY)] * 2
             ring_scratch += [
                 pltpu.SMEM(table.shape, table.dtype),
                 pltpu.SemaphoreType.DMA((2,)),
             ]
-            operands = (work, tile_info, seq_pages, q_rows, index_cache, table)
+            first_pages = first_group_pages(
+                block_tables,
+                work,
+                tile_info,
+                pages_per_seq=pages_per_seq,
+                pages_per_step=pages_per_step,
+                count=dopt.slots - 1,
+            )
+            operands = (
+                work,
+                tile_info,
+                seq_pages,
+                first_pages,
+                q_rows,
+                index_cache,
+                table,
+            )
         else:
             kernel_fn = functools.partial(_kernel_v3, **v3_options)
             num_prefetch, in_specs = 4, [pl.BlockSpec(memory_space=pl.ANY)]
