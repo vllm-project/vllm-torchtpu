@@ -86,7 +86,7 @@ import threading
 import time
 from collections import Counter, defaultdict
 from collections.abc import Iterator, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from typing import TYPE_CHECKING, Any, cast
 
 from vllm.config import VllmConfig
@@ -150,6 +150,54 @@ _SAVE_RETRIES = envs.VLLM_TPU_OFFLOAD_SAVE_RETRIES
 # sockets cannot claim the port or trigger TCP loopback self-connects while
 # workers poll before KVCacheStore binds.
 _DEFAULT_CONTROLLER_PORT = 27800
+
+
+def _parse_tuning_int(value: Any, *, default: int, what: str) -> int:
+    """An integer setting from extra config: an int, or a string env_int
+    takes for an env var. None or "" reads as `default`; anything else
+    raises, as a misspelled env var does. `what` names the setting."""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return default
+    if not isinstance(value, bool):
+        try:
+            return int(str(value).strip())
+        except ValueError:
+            pass
+    raise ValueError(
+        f"TPURaidenOffloadingConnector: {what} must be an integer, got {value!r}"
+    )
+
+
+@dataclass(frozen=True)
+class HostStoreTuning:
+    """Host-store tuning of the Raiden offload connector: optional
+    `kv_connector_extra_config` keys of the same names, all off by default.
+
+    - host_order_dma: `prepare_load` reports each sub-hash's host block, the
+      scheduler hands a load's fresh device blocks to its keys in host-block
+      order, the local load runs in host-block order (`_dma_order`) and stores
+      run in device-block order, so runs consecutive on both sides move as
+      one copy per KV array.
+    - contiguous_alloc_scan_factor: the scheduler's block pool hands out fresh
+      blocks as the longest runs of consecutive ids among the oldest
+      min(factor x n, max(n, write-back window)) free blocks
+      (`contiguous_alloc`); <= 1 leaves the pool alone.
+    """
+
+    host_order_dma: bool = False
+    contiguous_alloc_scan_factor: int = 1
+
+    @classmethod
+    def from_extra_config(cls, extra_config: Mapping[str, Any]) -> HostStoreTuning:
+        values: dict[str, Any] = {}
+        for f in fields(cls):
+            what = f"kv_connector_extra_config.{f.name}"
+            raw = extra_config.get(f.name)
+            if isinstance(f.default, bool):
+                values[f.name] = _parse_storage_flag(raw, default=f.default, what=what)
+            else:
+                values[f.name] = _parse_tuning_int(raw, default=f.default, what=what)
+        return cls(**values)
 
 
 def _bracket_ipv6(host: str) -> str:
@@ -410,6 +458,10 @@ class RaidenLoadStoreSpec(LoadStoreSpec):
 
     `key_sources` has, for each key of a pinned load, the tier that the load
     reads each of its sub-blocks from.
+
+    `host_block_ids` (loads, with `HostStoreTuning.host_order_dma`): the host
+    block of each sub-hash of `keys` (expanded, in order), -1 for one not in
+    the local host pool; None if unknown.
     """
 
     def __init__(
@@ -417,10 +469,12 @@ class RaidenLoadStoreSpec(LoadStoreSpec):
         keys: list[OffloadKey],
         pinned: bool = True,
         key_sources: Mapping[OffloadKey, SubBlockSourceCounts] | None = None,
+        host_block_ids: list[int] | None = None,
     ):
         self.keys = keys
         self.pinned = pinned
         self.key_sources = key_sources or {}
+        self.host_block_ids = host_block_ids
 
     def __repr__(self) -> str:
         return (
@@ -489,6 +543,25 @@ class FinishedJob:
     failed_device_block_ids: list[int] = field(default_factory=list)
 
 
+def _dma_order(
+    sub_hashes: list[bytes], device_ids: list[int], host_ids: list[int]
+) -> tuple[list[bytes], list[int], list[int]]:
+    """Order a local load's (sub-hash, device block) pairs by host block.
+
+    Raiden moves a run of pairs consecutive on both host and device as one
+    copy per KV array, and every other pair as a copy of its own; each copy
+    holds the core's in-order DMA/launch queue, so a scattered 100k-token load
+    parks every kernel behind it ~30x longer than a contiguous one. The pairs
+    are independent, so their order in one call is free.
+    """
+    order = sorted(range(len(sub_hashes)), key=host_ids.__getitem__)
+    return (
+        [sub_hashes[i] for i in order],
+        [device_ids[i] for i in order],
+        [host_ids[i] for i in order],
+    )
+
+
 @dataclass
 class _ReadBatch:
     """The arguments of one read_remote call, index-aligned: the sub-hashes,
@@ -517,6 +590,10 @@ class RaidenOffloadingManager(OffloadingManager):
     (`poll_finished_jobs`).
     """
 
+    # `HostStoreTuning.host_order_dma`. Class-level so instances built without
+    # __init__ (tests) work.
+    _host_order_dma: bool = False
+
     def __init__(
         self,
         *,
@@ -534,6 +611,9 @@ class RaidenOffloadingManager(OffloadingManager):
         # `build_store_storage_backend_config`. Empty keeps the store DRAM-only.
         secondary_backend_configs: Sequence[object] = (),
         dp_rank: int = 0,
+        # `HostStoreTuning.host_order_dma`: report host blocks from
+        # `prepare_load`, load in host-block and store in device-block order.
+        host_order_dma: bool = False,
         # Test overrides: allow injecting mock store instance and type bindings.
         store: Any = None,
         store_types: Any = None,
@@ -659,6 +739,7 @@ class RaidenOffloadingManager(OffloadingManager):
         # holds nothing for the key. Every other store/skip/touch decision
         # probes the directory itself.
         self._inflight_store_keys: set[OffloadKey] = set()
+        self._host_order_dma = host_order_dma
 
         # Per request: keys whose load failed (could not pin, or the transfer
         # failed). That request's lookups answer MISS for them so it
@@ -951,6 +1032,7 @@ class RaidenOffloadingManager(OffloadingManager):
         # left the host pool after `lookup` — it is read from storage.
         remote_slices: dict[bytes, object] = {}
         local_hashes: list[bytes] = []
+        host_block_of: dict[bytes, int] = {}
         idx = 0
         while idx < len(sub_hashes):
             matched = self._store.lookup(sub_hashes[idx:])
@@ -963,6 +1045,11 @@ class RaidenOffloadingManager(OffloadingManager):
                 len(matched),
             )
             local_hashes.extend(sub_hash for sub_hash, _ in matched[:local_run])
+            if self._host_order_dma:
+                host_block_of.update(
+                    (sub_hash, block.host_block_id)
+                    for sub_hash, block in matched[:local_run]
+                )
             idx += local_run
             if idx == len(sub_hashes):
                 break
@@ -1004,7 +1091,13 @@ class RaidenOffloadingManager(OffloadingManager):
             idx = resolved_to
         self._pending_remote_slices.update(remote_slices)
         return RaidenLoadStoreSpec(
-            keys, key_sources=self._key_sources(keys, sub_hashes, remote_slices)
+            keys,
+            key_sources=self._key_sources(keys, sub_hashes, remote_slices),
+            host_block_ids=(
+                [host_block_of.get(sub_hash, -1) for sub_hash in sub_hashes]
+                if self._host_order_dma
+                else None
+            ),
         )
 
     def _key_sources(
@@ -1181,6 +1274,13 @@ class RaidenOffloadingManager(OffloadingManager):
         account for fails the job closed (rollback + recompute).
         """
         assert len(keys) == len(device_block_ids), (len(keys), len(device_block_ids))
+        if self._host_order_dma and keys:
+            # Device-block order: the store hands out host blocks in insert
+            # order, so a run of consecutive device blocks lands on
+            # consecutive host blocks and moves as one copy (`_dma_order`).
+            device_block_ids, keys = map(
+                list, zip(*sorted(zip(device_block_ids, keys), key=lambda p: p[0]))
+            )
         # A live load (a peer or storage-tier read) owns these sub-hashes in
         # `_hash_to_admission`; admitting them would steal its completions.
         held_keys = {
@@ -1292,8 +1392,12 @@ class RaidenOffloadingManager(OffloadingManager):
         device_block_ids: list[int],
         req_id: str,
         pinned: bool = True,
+        host_block_ids: Sequence[int] | None = None,
     ) -> None:
-        """Launch a load job; entries were pinned in prepare_load."""
+        """Launch a load job; entries were pinned in prepare_load.
+
+        `host_block_ids` (from the spec `prepare_load` returned, with
+        `host_order_dma`) orders the local transfer for `_dma_order`."""
         assert len(keys) == len(device_block_ids), (len(keys), len(device_block_ids))
         if not pinned:
             # prepare_load lost the pin race; nothing is held, so fail the
@@ -1323,11 +1427,13 @@ class RaidenOffloadingManager(OffloadingManager):
         storage_batch = _ReadBatch()
         local_hashes: list[bytes] = []
         dst_device_ids_for_local: list[int] = []
-        for sub_hash, dev_id in zip(sub_hashes, device_ids):
+        local_host_ids: list[int] = []
+        for i, (sub_hash, dev_id) in enumerate(zip(sub_hashes, device_ids)):
             block: Any = self._pending_remote_slices.pop(sub_hash, None)
             if block is None:
                 local_hashes.append(sub_hash)
                 dst_device_ids_for_local.append(dev_id)
+                local_host_ids.append(host_block_ids[i] if host_block_ids else -1)
             elif block.status == self._block_status.REMOTE:
                 peer_batches[block.raiden_id].add(sub_hash, block, dev_id)
             else:  # SHARED_STORAGE
@@ -1385,6 +1491,10 @@ class RaidenOffloadingManager(OffloadingManager):
             # matching a polled failure.
             self._finalize(admission)
 
+        if host_block_ids and local_hashes:
+            local_hashes, dst_device_ids_for_local, local_host_ids = _dma_order(
+                local_hashes, dst_device_ids_for_local, local_host_ids
+            )
         if local_hashes and not self._store.load(
             local_hashes, dst_device_ids_for_local
         ):
@@ -3032,6 +3142,8 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
         # Block-major HBM staging for multi-shape KV (`raiden_staging`): each
         # block moves as one DMA of a staging row instead of one per array.
         self.staging_blocks = parse_staging_blocks(self.extra_config)
+        # Optional host-store tuning keys (`HostStoreTuning`), all off by default.
+        self.host_store = HostStoreTuning.from_extra_config(self.extra_config)
         if self.staging_blocks:
             if not is_multi_shapes_geometry(per_block_shape):
                 raise ValueError(
@@ -3182,6 +3294,7 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
                 key_namespace=self.key_namespace,
                 secondary_backend_configs=secondary_backend_configs,
                 dp_rank=self.dp_rank,
+                host_order_dma=self.host_store.host_order_dma,
             )
         return self._manager
 
