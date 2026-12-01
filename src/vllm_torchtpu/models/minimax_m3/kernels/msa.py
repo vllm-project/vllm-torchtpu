@@ -362,7 +362,11 @@ def _block_scores(
 ):
     """`index_q` must already be rotated for a 4-bit cache; its rows fold
     `index_heads` heads per token (`block_score_options`)."""
+    from vllm_torchtpu import envs
+
     extra = {} if row_order is None else {"row_order": row_order}
+    if row_order is not None and envs.TPU_MINIMAX_M3_INDEXER_COL_LOOKUP:
+        extra["col_lookup"] = True
     return msa_indexer.block_scores(
         index_q,
         index_cache,

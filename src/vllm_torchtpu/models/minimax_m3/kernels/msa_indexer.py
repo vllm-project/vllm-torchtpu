@@ -1614,6 +1614,11 @@ class _ClassPlan(NamedTuple):
     token_major: bool
 
 
+# TPU_MINIMAX_M3_INDEXER_COL_LOOKUP: the one-hot is [rows, rows]; past this
+# many folded rows the gather stays.
+_COL_LOOKUP_MAX_ROWS = 1024
+
+
 def is_prefill_step(num_tokens: int, max_num_seqs: int) -> bool:
     """More rows than a batch of decode requests: `block_scores` scores both
     tile classes unconditionally."""
@@ -1796,6 +1801,7 @@ def class_plan(
         "transposed_tile_q",
         "interpret",
         "fp8_q",
+        "col_lookup",
     ),
 )
 def block_scores(
@@ -1818,6 +1824,7 @@ def block_scores(
     interpret: bool = False,
     fp8_q: bool | None = None,
     row_order: jax.Array | None = None,
+    col_lookup: bool = False,
 ) -> jax.Array:
     """Block-max index scores ``[T, 1, P]`` (``P`` padded to the page group).
 
@@ -1847,6 +1854,9 @@ def block_scores(
         scales. `index_q` must then be rotated (`msa_fp4.rotate_queries`).
       fp8_q: kernel v3 scores fp8 / 4-bit pages with fp8 queries
         (`INDEXER_V2_ENV`); None reads the env at trace time.
+      col_lookup: on decode steps, compose ``small_col[row_order]`` by a
+        one-hot `lookup` ahead of the large/small conditional instead of a
+        gather inside it (TPU_MINIMAX_M3_INDEXER_COL_LOOKUP); same indices.
     Pages past a token's own page hold scores of keys it must not see, and
     pages past its request's last page are not written; callers mask both.
     """
@@ -1876,8 +1886,24 @@ def block_scores(
     # The classes may pad pages to different group multiples; pad to the wider.
     pages = max(small.shape[1 if token_major else 0], plan.large_pages)
 
+    prefill = is_prefill_step(num_tokens, max_num_seqs)
+    small_col_rows = None
+    if (
+        col_lookup
+        and row_order is not None
+        and not prefill
+        and row_order.shape[0] <= _COL_LOOKUP_MAX_ROWS
+    ):
+        # Metadata only (the same for every layer of the step): a one-hot over
+        # the small table, outside the conditional, rather than a gather the
+        # conditional's branch offloads to the SparseCore and waits for.
+        small_col_rows = lookup(small_col, row_order.astype(small_col.dtype))
+
     def small_only():
-        col = small_col if row_order is None else small_col[row_order]
+        if small_col_rows is not None:
+            col = small_col_rows
+        else:
+            col = small_col if row_order is None else small_col[row_order]
         rows = small[col] if token_major else small[:, col].T
         return jnp.pad(rows, ((0, 0), (0, pages - rows.shape[1])))
 
@@ -1904,7 +1930,7 @@ def block_scores(
         )
         return jnp.concatenate([small_t, large], axis=1)[:, col].T
 
-    if is_prefill_step(num_tokens, max_num_seqs):
+    if prefill:
         # More rows than a batch of decode requests: a prefill step. A
         # conditional would wait for the gather (offloaded to the SparseCore)
         # and its neighbours' collectives at its end (c4 mixed twin +50 us

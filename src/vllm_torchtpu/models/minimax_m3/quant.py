@@ -86,6 +86,19 @@ _split_e4m3.register_fake(
         (*x.shape[:-1], w.shape[-1]), dtype=x.dtype, device=x.device
     )
 )
+# TPU_MINIMAX_M3_FP8_SPLIT_BF16: the same op with the split done in bf16.
+def _split_e4m3_bf16_matmul(x: jax.Array, w: jax.Array, w_scale: jax.Array) -> jax.Array:
+    return split_e4m3_matmul(x, w, w_scale, bf16=True)
+
+
+_split_e4m3_bf16 = pallas.jax_op(
+    "pallas::minimax_m3_split_e4m3_bf16_matmul", _split_e4m3_bf16_matmul
+)
+_split_e4m3_bf16.register_fake(
+    lambda x, w, s: torch.empty(
+        (*x.shape[:-1], w.shape[-1]), dtype=x.dtype, device=x.device
+    )
+)
 
 
 def _e4m3_rows_matmul(
@@ -378,6 +391,8 @@ class MiniMaxM3Mxfp8LinearMethod(LinearMethodBase):
             <= envs.TPU_MINIMAX_M3_FP8_SPLIT_MAX_ROWS
             and x.dtype == torch.bfloat16
         ):
+            if envs.TPU_MINIMAX_M3_FP8_SPLIT_BF16:
+                return _split_e4m3_bf16(x, w8, layer.weight_scale)
             return _split_e4m3(x, w8, layer.weight_scale)
         if x.dtype == torch.float8_e4m3fn:
             # Already cast by its producer (fused_add_rms_norm_e4m3).
