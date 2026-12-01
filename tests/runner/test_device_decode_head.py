@@ -40,6 +40,7 @@ from vllm_torchtpu.runner.device_decode.head import (
     precompile_head,
 )
 from vllm_torchtpu.runner.device_decode.rng import counter_uniform_impl
+from vllm_torchtpu.runner.device_decode.slots import stock_temperature
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 
 MAX_NUM_REQS = 16
@@ -133,9 +134,15 @@ def _runner(
     return runner
 
 
-def _slots(runner, num_reqs: int, gen: torch.Generator):
+def _slots(
+    runner,
+    num_reqs: int,
+    gen: torch.Generator,
+    logits_dtype: torch.dtype = torch.bfloat16,
+):
     """CPU slot tensors, every slot filled; batch row i sits at a scattered
-    slot holding the row's InputBatch sampling params, and the null slot
+    slot holding the row's sampling params as DecodeSlots writes them (the
+    temperature rounded to the logits dtype), and the null slot
     (runner.max_num_reqs) holds its neutral values. Returns (slots,
     idx_mapping)."""
     null_slot = runner.max_num_reqs
@@ -160,7 +167,12 @@ def _slots(runner, num_reqs: int, gen: torch.Generator):
     idx_mapping[:num_reqs] = order.int()
     batch = runner.input_batch
     top_k = batch.top_k_cpu_tensor[:num_reqs]
-    slots["temperature"][order] = batch.temperature_cpu_tensor[:num_reqs]
+    slots["temperature"][order] = torch.tensor(
+        [
+            stock_temperature(t, logits_dtype)
+            for t in batch.temperature_cpu_tensor[:num_reqs].tolist()
+        ]
+    )
     slots["top_k"][order] = torch.where(top_k >= VOCAB, 0, top_k)
     slots["top_p"][order] = batch.top_p_cpu_tensor[:num_reqs]
     return slots, idx_mapping
@@ -205,7 +217,7 @@ def _check_head_matches_stock(
     variant = SamplerVariant.for_batch(runner, num_reqs)
     logits = (torch.randn(num_rows, VOCAB, generator=gen) * 3).to(torch.bfloat16)
     logits = logits.to(device)
-    before, idx_mapping = _slots(runner, num_reqs, gen)
+    before, idx_mapping = _slots(runner, num_reqs, gen, logits.dtype)
     slots = {field: t.clone().to(device) for field, t in before.items()}
     rows = idx_mapping[:num_rows].long()
     # Each row's keyed noise, drawn on the host; the head draws its own.
