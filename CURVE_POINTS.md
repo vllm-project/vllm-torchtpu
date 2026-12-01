@@ -165,14 +165,26 @@ Every posted row of this sheet now has a D2 value. F16 r2 and F12 above read 0.5
 - Stack on top of that head: the freeze commit (this file's commit; it adds `b1h0` / `b3fa` / `q38fh1` / `hixf`, the same tree ids
   as M5's living forms, and their four gate names), then the lever commits FU1 (the `q38f` compile-cache key covers the FP4MK /
   PAIRKV custom-op modules and `QWEN4_EXP_PACK_MAIN_KV`) and STARTUP-1 (startup levers in the living `b1` / `b3` / `hix` / `q38f`,
-  env-keyed and default off, plus their tests). Their joint CPU proof (the M1124 kit on the stacked head with the F rows on the
-  frozen names, plus the FU1 and STARTUP-1 tests) is pending; a docs commit names it before this stack is pushed. Other lever
+  env-keyed and default off, plus their tests). Their joint CPU proofs of record, on this stack:
+  - PS-A v2 `q38-cpu-cb8-psa-stk-m1124` = `j-6295aec5-7868-49b6-8755`: the M1124 kit v6s + p1x v5 on the stacked head `d588b04a28` (F rows
+    33 / 33 incl. the frozen names, gate tests 52 counted on pytest ids, living-form pins, planted form-byte mutants caught, the
+    parse mutant CPM caught). Pass lines `CBP1X VERDICT PASS (F 33/33; ...)` and
+    `M1124_SUMMARY PASS head d588b04a28 src ae422209a8 base 54e26bac92 points 23`.
+    PS-A v1 `q38-cpu-cb7-psa-stk-m1124` = `j-e30b0d3e-4a6d-4fa4-b472` is a FAIL of record: every content check passed, but its control
+    MFXPC wanted the `q38fx` refusal text inside the `q38fx` init-row log, and those rows fail earlier (`q38fx` has no
+    `StagedConsumer._paired`), so the gate-test legs never ran. v2 changed only that control (p1x v4 -> v5).
+  - PS-B `q38-cpu-cb7-psb-s1fu1p` = `j-d7761b36-eb20-41f0-8ab9`: the merged `q38f` `tpu_compiler.py` (`00cb6e1632` = STARTUP-1's
+    `d294220016` + exactly FU1's hunk): FU1P rows 6 / 6 and mutants 5 / 5 on it, and the STARTUP-1 DEV-0 kit (P0 K1 K2 I T M)
+    on C2 `cb9e5fe4c9` vs FU1-on-freeze `2844b14537`. Pass line
+    `PSB SUMMARY PASS fu1p=PASS s1=PASS head cb9e5fe4c9 src 1b796340f0 base 2844b14537 src dbd12d62a7`.
+  - Other lever
   commit MKGLUE waits for its own proof; MB8 is parked.
 - On top of STARTUP-1: PRECKEY-LOG (log-only path lines for the decode precision keys, 2 files of the living `q38f`; proof of
   record: the PKLOG CPU job `j-ef857526-5a72-4f1b-8667` PASS, 6 / 6 legs, on its own commit `84fee9ba50`, whose parent is the
-  pushed PD head; the stack carries the same 2 blobs). Then the `q38fxp` commit (the form dir, its gate name and gate test; no living form changes). Its proof rides
-  the same joint proof: an M1124 form row and FORMHASH pin for `q38fxp`, a planted-byte mutant that must be caught, and a CPU
-  check that the paired path engages under the Exos patches. A car that runs it is a DEV car until that proof passes.
+  pushed PD head; the stack carries the same 2 blobs). Then the `q38fxp` commit (the form dir, its gate name and gate test; no living form changes). Its proof is
+  PS-A above: the M1124 form row and FORMHASH pin for `q38fxp`, the planted-byte mutant MFXP caught, and the FXP PAIRKV rows
+  12 / 12 under `q38fxp`, and the controls: the same init rows fail under `q38fx` (v2a), and a direct probe shows `q38fx`
+  refusing `QWEN4_EXP_PACK_MAIN_KV=1` while `q38fxp` does not (v2b).
 - P1b (M5): the M1124 kit v5p on `937074d386`: 24 F rows (the 12 form-keyed posted points incl. `j-2cac7223` on `q38fx`, and the
   in-flight legs above), gate tests (42), living-form pins and 5 planted form-byte mutants. CPU job `q38-cpu-cb3-m1124v5p-dev1`
   = `j-53ebc480-5216-4e21-a10e`; its pass line is `M1124_SUMMARY PASS head 937074d386 src dd0b78ba58 base 54e26bac92 points 23`.
@@ -193,7 +205,7 @@ Every posted row of this sheet now has a D2 value. F16 r2 and F12 above read 0.5
     per-test outcomes on both trees (96 PASSED on this tree; 2 pre-existing failures in `test_mk_gdn_vec_rec.py`), and MB was
     caught. `test_wholestep.py` was killed at 1800 s on both trees with 10 PASSED each, identical. The oxpd form tree
     `e065b7fd65` is byte-identical on both trees.
-  - **Gap (disclosed): `test_wholestep.py` is not yet compared in full.** P3c (that file alone, one pytest per test function
+  - `test_wholestep.py` in full = P3c + P3d (the earlier gap is closed). P3c (that file alone, one pytest per test function
     per tree, 3600 s each, + mutant MC) ran as `q38-cpu-cb4-p3c-m4` = `j-63ea027d-54bb-4156-bf6d` and `q38-cpu-cb4-p3c-base` =
     `j-2a6e591b-6421-419b-bc87`. Verdict of record: **NOT PROVEN** (`CBP3C_SUMMARY FAIL cmp=FAIL`). What it measured:
     - 35 of the 37 test functions finished on both trees. 34 of them gave identical outcomes.
@@ -203,9 +215,13 @@ Every posted row of this sheet now has a D2 value. F16 r2 and F12 above read 0.5
       own negative-control stub (`broken()` gets an unexpected `t1=` keyword), and this branch carries the one-line test fix
       `269ecb3d7b` (the stub takes `**kw`). The file differs from Jiaxin's by that line only.
     - Mutant MC (a planted import error in `qsa_full.py`) was killed on this branch.
-    Closing the gap needs the two long functions run with a longer per-function limit.
+  - P3d closed it: only those 3 functions' 19 test ids (the 10 + 8 parameter cases of the two long functions and
+    `test_union_attention_matches_per_row`), one pytest per test id, per-function limits 12600 / 5400 / 3600 s, + mutant MC:
+    `q38-cpu-cb7-p3d-m4` = `j-e8613e6d-69fd-4493-bcda` and `q38-cpu-cb7-p3d-base` = `j-5410d8bb-e909-4808-a70b`. Every id finished on both trees
+    with identical outcomes, except the declared delta (the stub `TypeError` above, our fix `269ecb3d7b`); MC was killed.
+    Verdict line: `CBP3D_SUMMARY PASS cmp=PASS mutC=1/1 delta=declared ids=19 head af05b50fa8 base 54e26bac92 src d6f8388f4b`.
   - Two earlier single-job runs are not proofs: `j-9c7424b0` (kit defect: the `tests_oxpd` group never collected) and
     `j-e1ce0c6f` (that group was killed by its 4200 s timeout on both trees, so its outcomes were never compared).
 - `b1h0` (`j-c275c999`) and `b3fa` (`j-b157161f`) are exact by tree id against `b7261403bd`'s `b1` / `b3`; `j-2cac7223` is exact on `q38fx`
   (P1b F row).
-- Read results (exit codes, last lines, log md5s): reports/runs.md under CURVEBR-2, CURVEBR-3, CURVEBR-4, CURVEBR-5 and CURVEBR-6.
+- Read results (exit codes, last lines, log md5s): reports/runs.md under CURVEBR-2, CURVEBR-3, CURVEBR-4, CURVEBR-5, CURVEBR-6, CURVEBR-7, CURVEBR-8 and CURVEBR-9.
