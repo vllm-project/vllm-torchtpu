@@ -212,3 +212,15 @@ def test_gdn_merged_in_proj_qkvz_both_layouts(monkeypatch):
         )
         assert wrapped and in_mode == "gdn"
         assert layer.linear_attn.in_proj_qkvz.forward != orig_qkvz
+
+
+def test_patch_skips_draft_models(monkeypatch):
+    class Qwen3_5MTP(torch.nn.Module):
+        pass
+
+    draft = Qwen3_5MTP()
+    draft.mlp = _fake_mlp()
+    orig = draft.mlp.forward
+    monkeypatch.setenv("TPU_FUSED_FP8_MLP", "all")
+    assert mod.patch_fused_fp8_mlp(draft) == 0
+    assert draft.mlp.forward is orig

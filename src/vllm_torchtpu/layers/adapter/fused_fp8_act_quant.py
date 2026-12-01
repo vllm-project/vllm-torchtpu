@@ -685,6 +685,12 @@ def patch_fused_fp8_mlp(model: torch.nn.Module) -> int:
     mode = get_fused_fp8_mlp_mode()
     if mode == "off":
         return 0
+    # Draft heads (MTP / Eagle) are not re-traced per bucket group by
+    # shape_variants (_precompile_backbone only), so branching on token count
+    # M >= min_rows inside a draft model triggers ShapeSpecializationError.
+    model_name = type(model).__name__.lower()
+    if "mtp" in model_name or "eagle" in model_name:
+        return 0
 
     min_rows = get_fused_fp8_mlp_min_rows()
     patched_layers = 0
