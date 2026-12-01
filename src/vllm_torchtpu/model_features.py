@@ -336,6 +336,16 @@ class SharedFeatures:
     # no regression.
     paw_skip_full: bool = False
 
+    # Every TorchTPU-compiled graph calls its split GraphModule and compiled
+    # pieces' forward directly when no nn.Module hook could run
+    # (compilation/split_direct_call.py). Host-side call path only.
+    # Off by default: the direct call skips nn.Module.__call__, so it relies on
+    # no hook being registered on the split pieces; timed only on Qwen4Exp.
+    # TODO(DRZDONG): make it the default and remove this field once the pinned
+    # torch_tpu calls its split pieces without nn.Module.__call__ when no hook
+    # can run.
+    split_direct_call: bool = False
+
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):
             value = self.__dict__[field.name]
