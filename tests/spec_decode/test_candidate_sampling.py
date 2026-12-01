@@ -816,13 +816,16 @@ def test_verify_seed_stash_keeps_only_this_steps_chunks():
 
 @pytest.mark.parametrize("stacked", [False, True])
 def test_ro_slot_group_shapes_cover_each_capacity(monkeypatch, stacked):
-    """The read-offset fold is warmed at one [capacity] slot group per mamba
-    KV group (deduplicated), for both request capacities, plus any recorded
-    set; the stacked walk hands stacks instead, so only recorded sets."""
-    from vllm_torchtpu import envs
+    """The read-offset fold is warmed, for both request capacities, at one
+    [capacity] slot group per mamba KV group (deduplicated), or, when the
+    staged walk hands stacks, at one [members, capacity] stack per walk
+    class, plus any recorded set."""
+    from vllm_torchtpu.runner import tpu_runner
     from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 
-    monkeypatch.setattr(envs, "VLLM_TPU_STAGED_WALK_STACKED", stacked, raising=False)
+    # {gid: (class, row)}: both mamba groups are rows of one stack.
+    layout = {1: (0, 0), 2: (0, 1)} if stacked else {}
+    monkeypatch.setattr(tpu_runner, "served_mamba_stack_layout", lambda r: layout)
 
     def group(gid, mamba):
         builder = types.SimpleNamespace(kv_cache_group_id=gid, is_mamba_group=mamba)
@@ -841,9 +844,12 @@ def test_ro_slot_group_shapes_cover_each_capacity(monkeypatch, stacked):
     )
     shapes = TPUModelRunner._ro_slot_group_shapes(runner)
     expected = {((16,), (16,), (16,))}
-    if not stacked:
+    if stacked:
+        expected |= {((2, 16),), ((2, 8),)}
+    else:
         expected |= {((16,), (16,)), ((8,), (8,))}
     assert shapes == expected
+    layout = {}
     runner.attn_groups = [[group(0, False)]]
     runner._ro_group_shapes = {}
     assert TPUModelRunner._ro_slot_group_shapes(runner) == set()

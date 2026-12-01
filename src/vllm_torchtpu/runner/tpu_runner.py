@@ -14,6 +14,7 @@ import dataclasses
 import math
 import os
 import time
+from collections import Counter
 from collections.abc import Callable, Collection, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -135,6 +136,7 @@ from vllm_torchtpu.layers.core.attention_metadata import (
     AttentionMetadataBuilderContext,
     MambaStackRef,
     attention_block_table_width,
+    served_mamba_stack_layout,
     stage_block_table_uploads,
     stacked_mamba_metadata,
     stage_h2d_upload,
@@ -11404,22 +11406,31 @@ class TPUModelRunner(GPUModelRunner):
         candidate verify program: on the unified pool, one [request
         capacity] tensor per mamba KV group (the staged walk's per-group
         state ids are as wide as the chunk's capacity, not its verify
-        bucket), plus every set the walks recorded (keyed by that capacity,
-        so each fits every verify bucket). Warmup's dummy walks take the
-        compact path and record none."""
+        bucket), or with VLLM_TPU_STAGED_WALK_STACKED one [members, request
+        capacity] stack per walk class, plus every set the walks recorded
+        (keyed by that capacity, so each fits every verify bucket). Warmup's
+        dummy walks take the compact path and record none."""
         recorded = self.__dict__.get("_ro_group_shapes", {})
         shapes = set().union(*recorded.values())
-        if self._unified_kv_layout and not envs.VLLM_TPU_STAGED_WALK_STACKED:
-            mamba_groups = {
+        if not self._unified_kv_layout:
+            return shapes
+        stack_layout = served_mamba_stack_layout(self)
+        members = Counter(c for c, _ in stack_layout.values())
+        n_mamba_groups = len(
+            {
                 group.metadata_builders[0].kv_cache_group_id
                 for group_list in self.attn_groups
                 for group in group_list
                 if group.metadata_builders[0].is_mamba_group
             }
-            capacities = (self.num_reqs_max_model_len, self.num_reqs_most_model_len)
-            for capacity in capacities:
-                if capacity and mamba_groups:
-                    shapes.add(((capacity,),) * len(mamba_groups))
+        )
+        for capacity in (self.num_reqs_max_model_len, self.num_reqs_most_model_len):
+            if not capacity:
+                continue
+            if stack_layout:
+                shapes.add(tuple((members[c], capacity) for c in sorted(members)))
+            elif n_mamba_groups:
+                shapes.add(((capacity,),) * n_mamba_groups)
         return shapes
 
     def _verify_ro_groups(self, groups) -> list[torch.Tensor]:
