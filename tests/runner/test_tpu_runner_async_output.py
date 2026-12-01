@@ -494,7 +494,6 @@ def test_packed_copy_fills_the_engine_output(tpu_events, num_logprobs):
     out = AsyncTPUModelRunnerOutput(
         model_runner_output=ModelRunnerOutput(
             req_ids=["a", "b", "c"],
-            req_id_to_index={"a": 0, "b": 1, "c": 2},
             sampled_token_ids=[],
             logprobs=None,
         ),
