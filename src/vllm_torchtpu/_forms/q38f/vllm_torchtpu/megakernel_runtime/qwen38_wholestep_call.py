@@ -904,7 +904,7 @@ def _selloop_options() -> dict:
     mode = int(envs.VLLM_TPU_MK_SELECT_OWNED or 0)
     if not mode:
         return {}
-    if bool(envs.VLLM_TPU_MK_L47_FOLD):  # q38 L1-V6 (STACK-D v6): not composed with the layer-47 fold's block class
+    if bool(envs.VLLM_TPU_MK_L47_FOLD) and not HXP1A_SELLOOP_L47F:  # q38 L1-V6 (STACK-D v6): not composed with the layer-47 fold's block class; q38 HXP1A composes it (end of module)
         raise ValueError(
             f"VLLM_TPU_MK_SELECT_OWNED={mode} is refused together with VLLM_TPU_MK_L47_FOLD=1: the fold rebuilds the block "
             "class with the sink export and would drop the owned-slot loop; unset one of them (q38 L1-V6)"
@@ -1122,3 +1122,8 @@ def _g1_specs(specs: tuple, write: bool, tp: Any, rep: Any) -> tuple:
 
     return out_specs(specs, write, tp, rep)
 # q38 L1-G1 end
+# q38 HXP1A begin
+# L1-SELLOOP composed with the layer-47 fold (wholestep/qsa_full_l47f.py `_hxp1a_build` engages `select_owned` on the fold's block
+# class), so `_selloop_options` no longer refuses the pair under VLLM_TPU_MK_L47_FOLD=1. False restores the L1-V6 refusal.
+HXP1A_SELLOOP_L47F = True
+# q38 HXP1A end
