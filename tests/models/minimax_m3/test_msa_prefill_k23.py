@@ -122,7 +122,7 @@ def run(args, sc, slots=128):
     return np.asarray(o.astype(jnp.float32)), np.asarray(l)
 
 
-@pytest.mark.parametrize("spec,k19", [("srt16", "pq"), ("srt8", "pq"), ("srt16", "pk+pq")])
+@pytest.mark.parametrize("spec,k19", [("srt16", "pq"), ("srt8", "pq")])
 def test_srt_close(served, monkeypatch, spec, k19):
     args, sc = make(128, 5)
     served(None)

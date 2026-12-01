@@ -2669,7 +2669,7 @@ def _k23_sort_window() -> int:
 
 def _sort_step_groups(packed, meta_at: int, count_at: int, num_groups: int,
                       tiles_per_step: int):
-    """Work rows (`_packed_work` or `_packed_plan`, meta words at `meta_at`,
+    """`_packed_work` rows (meta words at `meta_at`,
     counts at `count_at`) with each grid step's meta and count words in
     descending count order (ties keep their order). Only for calls whose
     tiles hold one group each, so a step's groups are its tiles'."""
@@ -3255,6 +3255,7 @@ def _chunked_call(
     )
     if not (
         sort_window
+        and not use_plan  # K19 "pk" rows: not supported (CPU test mismatch)
         and groups_per_tile == 1
         and "k19:pq" in k19_levers()
         and num_tiles % sort_window == 0
@@ -3270,10 +3271,6 @@ def _chunked_call(
             keys, block_q, pages_per_step, tiles_per_step, cache_size,
             page_table_lib.num_keys(page_table), interpret=interpret,
         )
-        if sort_window:
-            packed = _sort_step_groups(
-                packed, offsets[1], offsets[2], num_tiles, tiles_per_step
-            )
     elif (
         decode
         and num_tiles <= _DENSE_UNION_MAX_TILES
