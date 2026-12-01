@@ -1240,15 +1240,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # this many rows run the recursive-halving kernel on a tpu7x 2x2x1 TP8
     # group (kernels/collectives/tp_all_reduce_rh.py: d2d, chip-x and chip-y
     # halving, ~1/3 of the flat kernel's ICI bytes per link), for the decode
-    # buckets where the flat kernel is ICI-bound and slower than psum. Raise
-    # TPU_TP_PALLAS_ALL_REDUCE_MAX_BYTES to cover them. Takes precedence over
-    # the two-level kernel. 0 (default) = off.
+    # buckets where the flat kernel is ICI-bound and slower than psum. Its
+    # range is [this, the 4 MiB kernel cap] of [rows, 6144]-like shapes (rows
+    # a multiple of 8, hidden a multiple of 1024), independent of
+    # TPU_TP_PALLAS_ALL_REDUCE_MAX_BYTES (which needs > 0 to arm); qar
+    # (TPU_TP_QAR_MIN_TOKENS) still comes first. 0 (default) = off.
     "TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS": env_int(
         "TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS", 0
     ),
     # Partial sums of that kernel: "f32" (default; one rounding to bf16, the
-    # flat kernel's precision, a different f32 add order) or "bf16" (rounded
-    # after each level, a bf16 tree like XLA's all-reduce, fewer bytes).
+    # flat kernel's precision and on random data its bits) or "bf16" (rounded
+    # after each level, a bf16 tree with XLA all-reduce's precision, 2/3 of
+    # the reduce-scatter bytes: the fast one, tpu7x mb1 -0.6 ms/step vs psum
+    # at 96-160 rows).
     "TPU_TP_PALLAS_ALL_REDUCE_RH_MODE": env_with_choices(
         "TPU_TP_PALLAS_ALL_REDUCE_RH_MODE", "f32", ["f32", "bf16"]
     ),

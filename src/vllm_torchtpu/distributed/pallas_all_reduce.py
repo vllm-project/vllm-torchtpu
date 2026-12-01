@@ -115,10 +115,12 @@ def _body(n: int, max_bytes: int, axis: str, direct_rows: int = 0,
         qdq = 0 < qdq_min_rows <= rows
         if qdq:
             x = _qdq(x)
-        if 0 < kernel.view_bytes(rows, hidden, n) <= max_bytes:
-            if rh_applies(rows, hidden, n, rh_min_rows if rh_tab is not None else 0):
-                out = rh_ar.all_reduce(x, rank, rh_tab, rh_mode, rh_parts)
-            elif (hier_tab is not None and rows >= hier_min_rows
+        if rh_applies(rows, hidden, n, rh_min_rows if rh_tab is not None else 0):
+            # Its own range (up to the kernel's VMEM cap), independent of the
+            # flat kernel's byte cap.
+            out = rh_ar.all_reduce(x, rank, rh_tab, rh_mode, rh_parts)
+        elif 0 < kernel.view_bytes(rows, hidden, n) <= max_bytes:
+            if (hier_tab is not None and rows >= hier_min_rows
                     and hier_applies_ar(rows, hidden, n, hier_rows, direct_rows)):
                 out = hier_ar.all_reduce(x, rank, hier_tab, direct_rows, hier_mode)
             else:
@@ -133,8 +135,12 @@ def _body(n: int, max_bytes: int, axis: str, direct_rows: int = 0,
 def rh_applies(rows: int, hidden: int, n: int, rh_min_rows: int) -> bool:
     """Whether a Pallas all-reduce of [rows, hidden] runs the recursive-halving
     kernel (TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS): at least rh_min_rows > 0
-    rows, 8 ranks, and 8 lane-aligned column chunks of x's own layout."""
-    return 0 < rh_min_rows <= rows and n == 8 and rh_ar.supported(rows, hidden)
+    rows, 8 ranks, 8 lane-aligned column chunks of x's own layout, and at
+    most the kernel cap (MAX_VIEW_BYTES) of bf16. TPU_TP_PALLAS_ALL_REDUCE_
+    MAX_BYTES does not bound it: it keeps capping the flat/two-level kernels,
+    so other shapes keep their psum fallback."""
+    return (0 < rh_min_rows <= rows and n == 8 and rh_ar.supported(rows, hidden)
+            and rows * hidden * 2 <= kernel.MAX_VIEW_BYTES)
 
 
 def _rh_table(mesh, n: int) -> np.ndarray | None:
@@ -581,13 +587,12 @@ def arm(hidden: int, device: torch.device) -> bool:
         )
     if rh_tab is not None:
         rh_rows = max(-(-envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS // 8) * 8, 8)
-        if not (0 < kernel.view_bytes(rh_rows, hidden, n) <= max_bytes
-                and rh_applies(rh_rows, hidden, n, rh_rows)):
+        if not rh_applies(rh_rows, hidden, n, rh_rows):
             logger.warning(
                 "tp_all_reduce_rh: TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS=%d unused: [%d, %d]"
-                " is above TPU_TP_PALLAS_ALL_REDUCE_MAX_BYTES=%d or not 8 lane-aligned"
-                " chunks", envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS, rh_rows, hidden,
-                max_bytes)
+                " is above the kernel cap %d or not 8 lane-aligned chunks",
+                envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS, rh_rows, hidden,
+                kernel.MAX_VIEW_BYTES)
         else:
             ints = _selftest_inputs(n, rh_rows, hidden)
             got = op(torch.from_numpy(ints[mesh_index]).to(torch.bfloat16).to(device), rank)
@@ -600,10 +605,10 @@ def arm(hidden: int, device: torch.device) -> bool:
                 raise RuntimeError(f"tp_all_reduce_rh: self-test failed: {seen}")
             logger.info(
                 "tp_all_reduce: recursive-halving kernel (mode %s, %d parts) on Pallas"
-                " all-reduces of >= %d rows (TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS, byte cap"
-                " %d); self-test at %d rows passed: rel %s",
+                " all-reduces of >= %d rows (TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS, up to"
+                " %d B); self-test at %d rows passed: rel %s",
                 envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE, envs.TPU_TP_PALLAS_ALL_REDUCE_RH_PARTS,
-                envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS, max_bytes, rh_rows,
+                envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS, kernel.MAX_VIEW_BYTES, rh_rows,
                 [round(r["rel"], 5) for r in seen],
             )
     qar_min_rows = envs.TPU_TP_QAR_MIN_TOKENS
