@@ -153,6 +153,57 @@ streamed read.
 
 Every posted row of this sheet now has a D2 value. F16 r2 and F12 above read 0.509 / 0.353 and are not posted.
 
+## Gate disclosures for posted points
+
+### `j-2cac7223` (FP4 B6, Exos 1P1D c28, 56.71 @ 425.82): erratum X16F-P1, decode `QWEN4_EXP_PACK_MAIN_KV` of the gate's base arms
+
+Post-data disclosure, approved by the user 2026-12-01. The exact-form gate pair `q38_jxv3gx16f` of this point compared the FP4 stack (decode `QWEN4_EXP_PACK_MAIN_KV=0`) with reused R2128 base arms whose decode ran `QWEN4_EXP_PACK_MAIN_KV=1`; the prereg did not declare it. The gate verdict and the posted point are unchanged (main's ruling (A), 2026-12-01T17:15Z). The erratum of record is quoted verbatim below: `q38_jxv3gx16f_ERRATUM_PACK1_LOCKED.md`, sha256 `537e0b5c1ee94780ac72e1d6f96a98a4c806d76b13ff034d7599cffdf4d9eaf6` (lane copy scratch/b6hix/x16f/; VM lock /tmp/claude-q38/b6hix/x16f/locks/).
+
+```text
+# ERRATUM X16F-P1 to PREREG q38_jxv3gx16f (the FP4 decode exact-form cold 2-sigma gate pair; gates the posted FP4 B6 point j-2cac7223)
+
+LOCKED 2026-12-01 (B6HIX-CLIMB-9, on main's order ~18:0xZ; same form as ERRATUM H-E2 of q38_jxv3gx28hx). This erratum is POST-DATA and
+DISCLOSURE ONLY. It changes no threshold, bar, row literal, verdict order, verdict or post, and it edits no locked file (append-only; the
+prereg's own lane folder is not written to). It does not touch the dash: any change to the live post's note is the user's call.
+
+## What it amends
+- Prereg q38_jxv3gx16f (Mac scratch/jxexos2/prereg42/q38_jxv3gx16f_prereg_LOCKED.md, sha256
+  3a3a3f0f0501e4eb48dddaa0ab50eaec850a15d17ce717a30b9e4965c94fa532), section 2 arms table, the BASE REUSE CHECK and G-B: none of them
+  declares the decode QWEN4_EXP_PACK_MAIN_KV value of the reused base arms versus the stack arms.
+
+## Facts (M unless marked; M = read by B6HIX-CLIMB-9 2026-12-01 ~18:05-18:11Z)
+- Base arms used (prereg s2 table + BASE REUSE CHECK): gsm base_a j-c6fd1a16-3bf5-4bdb-9f25 / base_b j-a86cd68f-cf54-44d3-ab25;
+  lb base_a j-32625492-253c-4e49-82a1 / base_b j-278293f2-e124-4e00-99ba (gx16, 2026-11-26, default cluster, REUSED, none created);
+  gate base params gsm 853c6424 / lb bfa91f3b; R2128 car arm params 85834b4b / render 91f2f036 (G-B).
+- Base decode PACK = 1: gate base params 853c6424aff5cdd23ce5ba5ea717a5f0 and bfa91f3b01ed884158169f2fc4999e81 each carry
+  DECODE_EXTRA_SERVER_ENV item QWEN4_EXP_PACK_MAIN_KV=1; gate base renders b818a94089b3f84db0479151206b4d57 (gsm) and
+  da39a721561a0111ee27fffbe6add783 (lb) set container env QWEN4_EXP_PACK_MAIN_KV "1" on decode and "0" on prefill.
+- Stack decode PACK = 0: stack params gsm 7f013d140dddb018480b3d09714aeae8 / lb 7ff835dab10da6076d3291735f18cfaf carry 0 PACK_MAIN_KV
+  items (stack source kit5f x_c16 68fa320defed9a457c4c5b212c15e6bb: 0 items); stack renders d6368218f86a9ac4f1bbd45b132115f6 (gsm) and
+  199af5ba66ca47c803cbc23b4ee1c366 (lb) set QWEN4_EXP_PACK_MAIN_KV "0" on decode and on prefill.
+- TWOSIGMA reference = the G1 x16h X FP8 stack arms (gsm j-8fdb84d1-7841-41d7-bb14 / j-d7527f43-18a4-415f-a43b, lb
+  j-3e5765a6-37d0-47db-aa95 / j-82444932-bfae-4d4a-a336): their stack renders 1341736aacd8f1f2ad7f8259e2a0624f (gsm) and
+  fdd84a264a2998da0ea42ca865c44805 (lb) set QWEN4_EXP_PACK_MAIN_KV "0" on decode and on prefill. TWOSIGMA is therefore PACK-consistent.
+- Method: every render and params block above was decoded IN MEMORY (md5-verified against its Q38RENDER BEGIN line; nothing written) with
+  scratch/b5climb/z2c/gate/fix2/peek_pack_v1.py (sha256 42d8298bcbd57e3e..., Z2G-FIX-2) from the post-lock dry captures
+  scratch/jxexos2/dry42/dry_gsm_postlock_20261130T035737Z.part_* / dry_lb_postlock_20261130T035806Z.part_* (x16f) and
+  scratch/jxgate1/logs/dry_x16h_{gsm,lb}_postlock_20261129T1841{17,59}Z.part_* (G1). That the --run used these same renders follows
+  from the prereg's run-mode staged-copy equality rule (C), not from a runtime row; the q38f form logs no PACK-state line (I).
+- Finding first made by B5-CLIMB-11 (runs.md 2026-12-01T17:14:56Z) and tabulated by Z2G-FIX-2's PACK audit
+  (scratch/b5climb/z2c/gate/fix1/PACK_AUDIT.md, row 4); the facts above were re-read independently from the captures.
+
+## Verdict of record (unchanged)
+- Q38JXV3GX16F_LEG gate=gsm ... verdict=PASS and gate=lb ... verdict=PASS (runs.md 2026-11-30T07:27:28Z; gsm judge j-cff48dac
+  07:09:03Z: McNemar b10 c12 p0.8318, TWOSIGMA z +0.455; lb TWOSIGMA z +0.000). Posted on that basis: j-2cac7223 56.71 @ 425.82 on
+  q38-1p1d-curve-1125 (2026-11-30T17:59:28Z) and q38-pd-ixc-frontier-1118 (2026-11-30T18:16:51Z).
+
+## Ruling in force
+- Main's ruling (A), runs.md 2026-12-01T17:15:11Z: decode PACK=1 is accepted as the disclosed R2128 record base form.
+
+## Disclosure line (for the live point; main gives it to the user)
+PACK disclosure (post-data, 2026-12-01) for the posted FP4 B6 1P1D point j-2cac7223 (56.71 @ 425.82, on q38-1p1d-curve-1125 and q38-pd-ixc-frontier-1118): its exact-form gate pair q38_jxv3gx16f (PASS on both legs, 2026-11-30) compared the FP4 stack, whose decode ran QWEN4_EXP_PACK_MAIN_KV=0 (stack renders d6368218 / 199af5ba), against the reused R2128 record base arms gsm j-c6fd1a16 / j-a86cd68f and lb j-32625492 / j-278293f2 (gate renders b818a940 / da39a721), whose decode ran QWEN4_EXP_PACK_MAIN_KV=1 (paired main-KV page layout; found by B5-CLIMB-11, 2026-12-01). This base-vs-stack delta was not declared in prereg 3a3a3f0f. The key changes only the KV page layout and is believed lossless, which is not proven bitwise (U). It affects only the McNemar comparison against the base; the TWOSIGMA reference (X FP8 G1 stack arms, renders 1341736a / fdd84a26) ran PACK=0 like the stack (M). Under main's ruling (A) of 2026-12-01T17:15Z, decode PACK=1 is accepted as the disclosed R2128 base form; the gate verdict and the posted point are unchanged.
+```
+
 ## How to re-run a point
 
 1. **Tree.** Check out this branch and map its `vllm-torchtpu` tree into every leg (`--map-dir <tree>:prefill:...` and decode), as the
