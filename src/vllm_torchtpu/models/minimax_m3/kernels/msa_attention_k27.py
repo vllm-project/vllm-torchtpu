@@ -76,13 +76,13 @@ def levers(spec: str | None = None) -> dict | None:
         return None
     if spec == "1":
         spec = _DEFAULT
-    out = {"w": 128, "i": 4, "u": 4, "b": 2, "n": 1, "z": 0, "p": 0, "g": 0, "c": 1, "q": 1, "h": 0, "r": 0, "t": 0}
+    out = {"w": 128, "i": 4, "u": 4, "b": 2, "n": 1, "z": 0, "p": 0, "g": 0, "c": 1, "q": 1, "h": 0, "r": 0, "t": 0, "s": 0}
     for x in spec.split("+"):
-        m = re.fullmatch(r"([wiubnzpgcqhrt])(\d+)", x.strip())
+        m = re.fullmatch(r"([wiubnzpgcqhrts])(\d+)", x.strip())
         if not m:
             raise ValueError(f"{ENV}={spec!r}: unknown lever {x!r}")
         out[m.group(1)] = int(m.group(2))
-    if out["w"] % 8 or out["w"] > 512 or out["i"] < 1 or out["u"] < 1 or out["b"] not in (1, 2) or out["n"] not in (1, 2, 3, 4):
+    if out["w"] % 8 or out["w"] > 1024 or out["i"] < 1 or out["u"] < 1 or out["b"] not in (1, 2) or out["n"] not in (1, 2, 3, 4):
         raise ValueError(f"{ENV}={spec!r}: bad values {out}")
     return out
 
@@ -96,17 +96,24 @@ def supported(num_tokens_step: int, topk: int, q_per_head: int, cache_size: int,
     win_bits = max(1, (num_tokens_step // lv["w"] - 1).bit_length())
     return (
         num_tokens_step % lv["w"] == 0
-        and lv["w"] <= 256  # 9-bit tokens (256 = the trash row)
+        and lv["w"] <= 512  # 10-bit tokens (W = the trash row)
         and lv["i"] in (2, 4)
         and q_per_head == 16
         and (key_bound + 1) < (1 << (30 - pos_bits))
-        and win_bits + 1 + slot_bits + _TOK_BITS <= 30
-        and 4 + _TOK_BITS + slot_bits <= 31
+        and win_bits + 1 + slot_bits + _tok_bits(lv["w"])[0] <= 30
+        and sum(_tok_bits(lv["w"])) + slot_bits <= 31
         and win_bits + 2 + pos_bits <= 31
     )
 
 
 _TOK_BITS = 9
+
+
+def _tok_bits(W: int) -> tuple[int, int]:
+    """(Token field bits, field offset) of the item records: window tokens
+    0..W (W = trash) take 9 bits up to W = 256, stored at bit offset 4 (the
+    kernel's row offset t * 16 is a mask); 10 bits at offset 0 past it."""
+    return (9, 4) if W <= 256 else (10, 0)
 
 
 def _plan(sel, local_page, *, W, I, cache_size, key_bound, G=0):
@@ -125,7 +132,7 @@ def _plan(sel, local_page, *, W, I, cache_size, key_bound, G=0):
     nw = T // W
     pos_bits = max(1, (n - 1).bit_length())
     slot_bits = max(1, (cache_size - 1).bit_length())
-    tb = _TOK_BITS
+    tb, o4 = _tok_bits(W)
     key = sel.reshape(-1).astype(jnp.int32)
     valid = key >= 0
     local = valid & (sel == local_page[:, None]).reshape(-1)
@@ -179,8 +186,8 @@ def _plan(sel, local_page, *, W, I, cache_size, key_bound, G=0):
             toks.append(jnp.full((n,), W, jnp.int32))
     # Row offsets t * 16 sit at bit 4 of their fields: the kernel takes
     # them with an and (and a shift), with no multiply.
-    rec_a = (toks[0] << 4) | (toks[1] << (4 + tb)) | (toks[2] << (4 + 2 * tb))
-    rec_b = (toks[3] << 4) | ((run & ((1 << slot_bits) - 1)) << (4 + tb))
+    rec_a = (toks[0] << o4) | (toks[1] << (o4 + tb)) | (toks[2] << (o4 + 2 * tb))
+    rec_b = (toks[3] << o4) | ((run & ((1 << slot_bits) - 1)) << (o4 + tb))
     cls = e >> (slot_bits + tb)  # 2 * window + local
     ncls = 2 * nw
     if G:
@@ -220,7 +227,7 @@ def _plan2(sel, local_page, *, W, I, cache_size, key_bound, G=0):
     nw = T // W
     pos_bits = max(1, (n - 1).bit_length())
     slot_bits = max(1, (cache_size - 1).bit_length())
-    tb = _TOK_BITS
+    tb, o4 = _tok_bits(W)
     key = sel.reshape(-1).astype(jnp.int32)
     valid = key >= 0
     local = valid & (sel == local_page[:, None]).reshape(-1)
@@ -262,8 +269,8 @@ def _plan2(sel, local_page, *, W, I, cache_size, key_bound, G=0):
         else:
             toks.append(jnp.full((n,), W, jnp.int32))
     has_next = toks.pop()
-    rec_a = (toks[0] << 4) | (toks[1] << (4 + tb)) | (toks[2] << (4 + 2 * tb))
-    rec_b = (toks[3] << 4) | (slot << (4 + tb))
+    rec_a = (toks[0] << o4) | (toks[1] << (o4 + tb)) | (toks[2] << (o4 + 2 * tb))
+    rec_b = (toks[3] << o4) | (slot << (o4 + tb))
     cls = 2 * win + local_s
     ncls = 2 * nw
     if G:
@@ -381,7 +388,7 @@ def _plan_kernel(sel_ref, lp_ref, a_ref, b_ref, d_ref, m_ref, *s_refs, W, I, G, 
     pos_bits = max(1, (n - 1).bit_length())
     k_bits = K.bit_length() - 1
     w_bits = W.bit_length() - 1
-    tb = _TOK_BITS
+    tb, o4 = _tok_bits(W)
     key = sel_ref[0]
     valid = key >= 0
     local = jnp.where(valid & (key == lp_ref[0]), 1, 0)
@@ -418,8 +425,8 @@ def _plan_kernel(sel_ref, lp_ref, a_ref, b_ref, d_ref, m_ref, *s_refs, W, I, G, 
     toks = [jnp.where(ok, tw, W)] + toks
     while len(toks) < 4:
         toks.append(jnp.full(key.shape, W, jnp.int32))
-    rec_a = (toks[0] << 4) | (toks[1] << (4 + tb)) | (toks[2] << (4 + 2 * tb))
-    rec_b = (toks[3] << 4) | (slot << (4 + tb))
+    rec_a = (toks[0] << o4) | (toks[1] << (o4 + tb)) | (toks[2] << (o4 + 2 * tb))
+    rec_b = (toks[3] << o4) | (slot << (o4 + tb))
     cls = 2 * win + local_s
     ncls = 2 * (n // K // W)
     if G:
@@ -498,7 +505,7 @@ def _fp4_kv(kv_ref):
 
 def _kernel(
     item_a_ref, item_b_ref, starts_ref, pages_ref, misc_ref, limit_ref, *refs,
-    W, I, U, B, N, Z, P, G, Hg, sm_scale, k_row, v_row, aliased, HM=0, R=0, TBL=0,
+    W, I, U, B, N, Z, P, G, Hg, sm_scale, k_row, v_row, aliased, HM=0, R=0, TBL=0, SC=0,
 ):
     idx_ref = table_ref = None
     if R:  # r1: item k's records at index idx_ref[k]
@@ -535,6 +542,12 @@ def _kernel(
                 sem.at[0],
             ),
             pltpu.make_async_copy(
+                scale_hbm_ref.at[pl.ds(page, 1), pl.ds(k_row * page_size, 2 * page_size)],
+                scale_buf.at[pl.ds(i, 1)],
+                sem.at[1],
+            )
+            if SC
+            else pltpu.make_async_copy(
                 scale_hbm_ref.at[pl.ds(page, 1)], scale_buf.at[i], sem.at[1]
             ),
         )
@@ -567,21 +580,35 @@ def _kernel(
 
     q_ref[pl.ds(0, n_q)] = q_in[...]
     scale = sm_scale * _LOG2_E
-    tmask = (1 << _TOK_BITS) - 1
+    TB, O4 = _tok_bits(W)
+    tmask = (1 << TB) - 1
+
+    def offsets(a, bw):
+        """Row offsets (t * 16) of a record's tokens."""
+        m = tmask << O4
+        fields = [a & m, (a >> TB) & m]
+        if I > 2:
+            fields += [(a >> (2 * TB)) & m, bw & m]
+        return fields if O4 == 4 else [f << 4 for f in fields]
     lanes = jax.lax.broadcasted_iota(jnp.int32, (Hg, page_size), 1)
 
     def load(k, masked):
         """Item k's row offsets, page operands and (local items) mask."""
         a, bw = records(k)
-        rmask = tmask << 4
-        offs = [a & rmask, (a >> _TOK_BITS) & rmask]
-        if I > 2:
-            offs += [(a >> (2 * _TOK_BITS)) & rmask, bw & rmask]
-        slot = bw >> (4 + _TOK_BITS)
+        offs = offsets(a, bw)
+        slot = bw >> (O4 + TB)
         kk, v = _fp4_kv(kv_buf.at[slot])
-        page = scale_buf[slot, 0]  # [R, S]
-        sk = page[k_row : k_row + 1]
-        sv = page[v_row : v_row + 1]
+        if SC:  # s1: [cache, 2S] rows (K scales | V scales)
+            # An aligned 8-row load, the slot's row rotated to row 0 (a
+            # dynamic unaligned row load does not lower).
+            tile = scale_buf[pl.ds(pl.multiple_of(slot // 8 * 8, 8), 8), :]
+            row = pltpu.roll(tile, (8 - slot % 8) % 8, axis=0)[0:1]
+            sk = row[:, :page_size]
+            sv = row[:, page_size:]
+        else:
+            page = scale_buf[slot, 0]  # [R, S]
+            sk = page[k_row : k_row + 1]
+            sv = page[v_row : v_row + 1]
         sk = jnp.where(jnp.isfinite(sk), sk, 0.0) * scale
         sv = jnp.where(jnp.isfinite(sv), sv, 0.0)
         # q holds W + 1 tokens: the trash row W reads zeros.
@@ -601,10 +628,7 @@ def _kernel(
     def load_offsets(k, masked):
         """Item k's row offsets, q rows and mask (no page operands)."""
         a, bw = records(k)
-        rmask = tmask << 4
-        offs = [a & rmask, (a >> _TOK_BITS) & rmask]
-        if I > 2:
-            offs += [(a >> (2 * _TOK_BITS)) & rmask, bw & rmask]
+        offs = offsets(a, bw)
         q = jnp.concatenate(
             [q_ref[pl.ds(pl.multiple_of(r, Hg), Hg), :] for r in offs], axis=0
         ).astype(jnp.float8_e4m3fn)
@@ -713,11 +737,8 @@ def _kernel(
     def stage_b(k, par, u, buf):
         """Pipeline half 2 of item k: p @ v from stage slot (par, u) into acc."""
         a, bw = records(k)
-        rmask = tmask << 4
-        offs = [a & rmask, (a >> _TOK_BITS) & rmask]
-        if I > 2:
-            offs += [(a >> (2 * _TOK_BITS)) & rmask, bw & rmask]
-        slot = bw >> (4 + _TOK_BITS)
+        offs = offsets(a, bw)
+        slot = bw >> (O4 + TB)
         _, v = _fp4_kv(kv_buf.at[slot])
         pv = jax.lax.dot_general(
             stage_ref[par, u], v, (((1,), (0,)), ((), ())),
@@ -907,6 +928,10 @@ def call(q_tok, kv_cache, scale_cache, sel, local_page, local_limit, page_table,
         )(sel.reshape(num_chunks, step, K), local_page.reshape(num_chunks, step))
         item_a, item_b, starts, distinct, num_distinct, fits = plan
     TBL = lv["t"]
+    # s1: the two scale rows of a page copy into one [2S] row of a 2D cache
+    # (no (8, 128) tile padding of a [R, S] page: 1 KB a slot instead of 4).
+    SC = lv["s"] and k_row + 1 == v_row
+    scale_in = scale_cache.reshape(scale_cache.shape[0], -1) if SC else scale_cache
     if TBL:
         pages = distinct.astype(jnp.int32)  # keys: the kernel looks pages up
     else:
@@ -918,7 +943,7 @@ def call(q_tok, kv_cache, scale_cache, sel, local_page, local_limit, page_table,
     row_width = 2 * D
 
     def one(c, out):
-        misc = jnp.stack([num_distinct[c], jnp.asarray(head, jnp.int32), c * nw]).astype(jnp.int32)
+        misc = jnp.stack([jnp.minimum(num_distinct[c], cache_size), jnp.asarray(head, jnp.int32), c * nw]).astype(jnp.int32)
         aliased = out is not None
 
         def blk(w, *prefetch):
@@ -952,17 +977,20 @@ def call(q_tok, kv_cache, scale_cache, sel, local_page, local_limit, page_table,
                 *([pltpu.VMEM((2, U, I * Hg, 128), jnp.bfloat16)] if lv["p"] else []),
                 pltpu.VMEM(((W + 1) * Hg, D), q_tok.dtype),
                 pltpu.VMEM((cache_size, 1, rows_per_page, packing, row_width), kv_cache.dtype),
-                pltpu.VMEM((cache_size, 1) + scale_cache.shape[1:], jnp.float32),
+                pltpu.VMEM((cache_size, 2 * scale_cache.shape[2]), jnp.float32)
+                if SC
+                else pltpu.VMEM((cache_size, 1) + scale_cache.shape[1:], jnp.float32),
                 pltpu.SemaphoreType.DMA((2,)),
             ],
         )
-        page_bytes = rows_per_page * packing * row_width + scale_cache.shape[1] * scale_cache.shape[2] * 4
-        vmem = cache_size * page_bytes + 4 * W * Hg * D * 2 + 2 * B * (W + 1) * Hg * 128 * 4
+        page_bytes = rows_per_page * packing * row_width + (
+            2 if SC else scale_cache.shape[1]) * scale_cache.shape[2] * 4
+        vmem = cache_size * page_bytes + 5 * W * Hg * D * 2 + 2 * B * (W + 1) * Hg * 128 * 4
         vmem = min(63 * 1024 * 1024, vmem + 4 * 1024 * 1024)
         num_inputs = 6 + R + TBL + 3
         return tight_vmem.pallas_call(
             functools.partial(
-                _kernel, W=W, I=I, U=U, B=B, N=N, Z=lv["z"], P=lv["p"], G=G, HM=HM, R=R, TBL=TBL, Hg=Hg, sm_scale=sm_scale, k_row=k_row,
+                _kernel, W=W, I=I, U=U, B=B, N=N, Z=lv["z"], P=lv["p"], G=G, HM=HM, R=R, TBL=TBL, SC=SC, Hg=Hg, sm_scale=sm_scale, k_row=k_row,
                 v_row=v_row, aliased=aliased,
             ),
             grid_spec=grid_spec,
@@ -983,7 +1011,7 @@ def call(q_tok, kv_cache, scale_cache, sel, local_page, local_limit, page_table,
             item_a[c], item_b[c], starts[c], pages[c], misc, limits[c],
             *([item_idx[0][c]] if R else []),
             *([page_table] if TBL else []),
-            q_rows, kv_cache, scale_cache, *(out if aliased else ()),
+            q_rows, kv_cache, scale_in, *(out if aliased else ()),
         )
 
     def run():
@@ -1002,4 +1030,6 @@ def call(q_tok, kv_cache, scale_cache, sel, local_page, local_limit, page_table,
 
     if not lv["c"]:  # probe c0: no overflow fallback (wrong if a chunk overflows)
         return run()
+    if lv["c"] == 2:  # c2: the kernel always runs; the cond only replaces its result
+        return jax.lax.cond(jnp.all(fits), lambda r: r, lambda r: fallback(), run())
     return jax.lax.cond(jnp.all(fits), run, fallback)
