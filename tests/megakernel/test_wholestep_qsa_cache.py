@@ -343,32 +343,35 @@ def test_wholestep_qsa_writes_match_stock_over_two_steps(
         ctx = ctx + np.where(active, ACCEPTED + [0] * pad, 0).astype(np.int32)
 
 
-@pytest.mark.parametrize("live", [8, 5])
-def test_uniform_token_meta_is_the_stock_metadata(live):
+@pytest.mark.parametrize("n,live", [(8, 8), (8, 5), (3, 3), (3, 2)])
+def test_uniform_token_meta_is_the_stock_metadata(n, live):
     """A uniform verify step (live requests first, T tokens each, the rest idle): the
     gather-free `uniform_token_meta` gives `token_meta`'s values for every token, the
-    idle tail included, at any token count up to the rows' (kernel rows past the
-    step's tokens)."""
+    idle tail included, at token counts below, at and above the step's request rows
+    (a partly filled bucket: fewer request rows than the kernel's)."""
     from vllm_torchtpu.kernels.qwen4_exp.qsa import token_meta, uniform_token_meta
 
-    n = 8
-    context = jnp.asarray([37, 0, 509, 1022, 6, 3, 2, 11], jnp.int32)
+    context = jnp.asarray([37, 0, 509, 1022, 6, 3, 2, 11][:n], jnp.int32)
     starts = jnp.asarray(T * np.minimum(np.arange(n + 1), live), jnp.int32)
     slots = jnp.where(starts[1:] > starts[:-1], jnp.arange(n, dtype=jnp.int32), -1)
-    for count in (n * T, 4 * T):
+    for count in (n * T, 4 * T, 16 * T):
         want = token_meta(count, starts, context, slots)
         got = uniform_token_meta(count, T, starts, context)
         for a, b in zip(want, got, strict=True):
             np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
 
 
+@pytest.mark.parametrize("short", [False, True])
 @pytest.mark.parametrize("reuse_ring", [False, True])
 def test_uniform_rows_writes_match_stock_over_two_steps(
-    interpret, monkeypatch, reuse_ring
+    interpret, monkeypatch, reuse_ring, short
 ):
     """The stacked writer with `uniform_rows` (the whole-step call's) on uniform
     verify steps, two idle rows last and two padding rows past the kernel's: the
-    stock bytes."""
+    stock bytes. `short`: a partly filled bucket, the runner's request rows (5)
+    fewer than the step's token slots (8 requests of T)."""
+    if short and reuse_ring:
+        pytest.skip("the helper's ring read assumes the kernel's request rows")
     for flag, value in (("VLLM_TPU_QSA_FUSED_KV_WRITE", False),
                         ("VLLM_TPU_MK_STACKED_QSA_WRITES", True),
                         ("VLLM_TPU_MK_COMPRESSED_UNIQUE_WRITE", True)):
@@ -392,17 +395,21 @@ def test_uniform_rows_writes_match_stock_over_two_steps(
     ctx = np.array(contexts + [0, 0], np.int32)
     act = active + [False, False]
     p_stock = p_whole = pool0
+    rows = 5 if short else len(ctx)  # the runner's request rows
     for _ in range(2):
-        positions, starts, per_layer = step_inputs(rng, ctx, act)
-        positions = positions[: len(contexts) * T]
-        per_layer = [{k: v[: len(contexts) * T] if v.ndim == 2 else v
-                      for k, v in p.items()} for p in per_layer]
-        context = jnp.asarray(ctx)
+        positions, starts, per_layer = step_inputs(rng, ctx[:rows], act[:rows])
+        count = len(contexts) * T
+        positions = jnp.pad(positions, (0, max(0, count - len(positions))))[:count]
+        per_layer = [{k: jnp.pad(v, ((0, max(0, count - len(v))), (0, 0)))[:count]
+                      if v.ndim == 2 else v for k, v in p.items()} for p in per_layer]
+        context = jnp.asarray(ctx[:rows])
         p_stock = stock(
-            p_stock, per_layer, positions, trig, starts, context, main, comp, rings
+            p_stock, per_layer, positions, trig, starts, context, main[:rows],
+            comp[:rows], [r[:rows] for r in rings],
         )
         p_whole = whole(
-            p_whole, per_layer, positions, trig, starts, context, main, comp, rings,
+            p_whole, per_layer, positions, trig, starts, context, main[:rows],
+            comp[:rows], [r[:rows] for r in rings],
             num_requests=len(contexts), reuse_ring=reuse_ring, uniform=True,
         )
         assert not np.array_equal(raw(p_stock), raw(pool0)), "nothing written"

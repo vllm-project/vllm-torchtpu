@@ -149,14 +149,17 @@ def uniform_token_meta(count, T: int, starts, context) -> TokenMeta:
     with `T` tokens each (`starts[q] = T * min(q, n)`; every row has a slot), as the
     megakernel programs serve them. Token `t < starts[-1]` is then request `t // T`'s,
     a static row, so the per-token values are selects of static repeats of `context`
-    instead of gathers; the other tokens get the stock values of the last row."""
-    n = len(context)
-    assert count % T == 0 and count // T <= n and len(starts) == n + 1, (count, T, n)
+    instead of gathers; the other tokens get the stock values of the last row. The
+    step may have fewer request rows than `count // T` (a partly filled bucket)."""
+    n, rows = len(context), count // T
+    assert count % T == 0 and len(starts) == n + 1, (count, T, n, len(starts))
     t = jnp.arange(count, dtype=jnp.int32)
     q = np.arange(count, dtype=np.int32) // T
     live = t < starts[-1]
     req = jnp.where(live, q, n - 1)
-    ctx = jnp.where(live, jnp.repeat(context[: count // T], T), context[n - 1])
+    # Rows past the step's are never live (they would hold no tokens).
+    per_row = jnp.pad(context[:rows], (0, max(0, rows - n)))
+    ctx = jnp.where(live, jnp.repeat(per_row, T), context[n - 1])
     start = jnp.where(live, q * T, starts[n - 1])
     end = jnp.where(live, q * T + T, starts[n])
     return TokenMeta(req, ctx + t - start, live, ctx, start, end)
