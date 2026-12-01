@@ -22,6 +22,8 @@ import math
 import jax
 import jax.numpy as jnp
 
+from .. import envs
+
 
 def compact_rows(table, ids, *, head_dim: int):
     """Gather rows from 128-element storage segments without row padding.
@@ -235,6 +237,9 @@ def short_conv(
     valid = (t < starts[-1]) & (request_rows(slots, req) >= 0)
     safe_slots = jnp.clip(slots, 0, history.shape[0] - 1)
     state_len = history.shape[1]
+    # VLLM_TPU_PLE_CONV_HISTORY_FAST: request-owned history starts at packed
+    # position zero, so taps read history only for each request's first rows.
+    fast_history = request_owned_history and envs.VLLM_TPU_PLE_CONV_HISTORY_FAST
     accum = jnp.zeros((token_count, channels), jnp.float32)
     for tap in range(weight.shape[-1]):
         distance = state_len - tap * dilation
