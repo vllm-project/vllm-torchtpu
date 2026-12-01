@@ -184,11 +184,11 @@ def test_patch_is_idempotent(patched_compile_factors):
     assert VllmConfig.compile_factors is patched_compile_factors
 
 
-def test_ignored_keys_match_the_keys_the_runner_reads(patched_compute_hash):
+def test_ignored_keys_match_the_keys_the_runner_reads(patched_compile_factors):
     assert {KEY, PREFILL_KEY, RAIDEN_TELEMETRY_KEY, RUNAI_MEM_KEY, SAMPLING_KEY} == (
         HASH_IGNORED_ADDITIONAL_CONFIG_KEYS
     )
-    assert patched_compute_hash(_StubVllmConfig({})) == patched_compute_hash(
+    assert patched_compile_factors(_StubVllmConfig({})) == patched_compile_factors(
         _StubVllmConfig({RUNAI_MEM_KEY: 5 << 30})
     )
 
