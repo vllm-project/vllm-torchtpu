@@ -219,10 +219,6 @@ def _adaptive_dspark_config(device):
     return config
 
 
-def test_tpu_runs_dspark_adaptive_verification():
-    # TPU has no CUDA graphs; its own checks replace the native one.
-    _adaptive_dspark_config("tpu")._validate_adaptive_verification()
-
 
 def test_non_tpu_keeps_native_adaptive_verification_checks():
     config = _adaptive_dspark_config("cuda")

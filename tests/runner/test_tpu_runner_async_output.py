@@ -223,7 +223,6 @@ def test_get_output_attaches_spec_logprobs():
     out = AsyncTPUModelRunnerOutput(
         model_runner_output=ModelRunnerOutput(
             req_ids=["a", "b", "c"],
-            req_id_to_index={"a": 0, "b": 1, "c": 2},
             sampled_token_ids=[],
             logprobs=None,
         ),

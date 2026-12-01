@@ -175,6 +175,7 @@ def test_get_kv_cache_spec_sparse_mla_packed_rope(monkeypatch, packed_rope):
     runner.kv_cache_dtype = torch.float8_e4m3fn
     runner.vllm_config = MagicMock()
     runner.vllm_config.speculative_config = None
+    runner.vllm_config.attention_config.hisparse_config = None
     runner.cache_config = runner.vllm_config.cache_config = CacheConfig(
         block_size=16, gpu_memory_utilization=0.9, cache_dtype="auto"
     )

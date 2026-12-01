@@ -1493,6 +1493,16 @@ def _patch_vllm_dcp_fine_prefix_hits() -> None:
                         "than block_size*dcp); prefix hits stay block-aligned.",
                         vllm_config.cache_config.prefix_match_unit,
                     )
+                    # vLLM 0.34 rejects a single-group prefix_match_unit it
+                    # cannot honor; keep the pre-0.34 behavior here (warn,
+                    # block-aligned hits) instead of failing startup.
+                    cache_config = vllm_config.cache_config
+                    unit_set = cache_config.prefix_match_unit
+                    cache_config.prefix_match_unit = None
+                    try:
+                        return previous_resolve(kv_cache_config, vllm_config)
+                    finally:
+                        cache_config.prefix_match_unit = unit_set
                 return previous_resolve(kv_cache_config, vllm_config)
             dcp = vllm_config.parallel_config.decode_context_parallel_size
             scheduler_block_size = vllm_config.cache_config.block_size * dcp
