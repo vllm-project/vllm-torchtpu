@@ -7,7 +7,7 @@ from pathlib import Path
 
 from bench_cached_extend import assert_no_compilation
 from bench_decode import rank_results, summarize
-from sweep_cases import DECODE_BUCKETS, case_plan
+from sweep.cases import DECODE_BUCKETS, case_plan
 
 
 def audit(root: Path) -> dict:

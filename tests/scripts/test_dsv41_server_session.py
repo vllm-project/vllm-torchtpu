@@ -566,7 +566,7 @@ def test_shell_model_source_and_disabled_compile_cache(tmp_path, model_uri):
 
 
 def test_ci_long_tail_uses_the_anchor_pool_on_each_rank():
-    from sweep_cases import DECODE, K
+    from sweep.cases import DECODE, K
 
     assert DECODE["mix-47plus1-600k"] == [(source, 96 * K) for source in range(47)] + [
         (47, 600 * K)

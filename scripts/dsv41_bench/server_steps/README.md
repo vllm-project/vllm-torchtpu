@@ -1,39 +1,8 @@
 # DSV4.1 cached-extend, decode and startup benchmarks
 
-## Serving suites
-
-Buildkite starts one server per topology and runs these clients in order.
-Each K is 1024 tokens. Decode input counts are per rank across 16 ranks.
-
-| Lane | Frozen anchor | Additional CI cases |
-| --- | --- | --- |
-| DP8 prefill | 96K cached + 16K new, C8 | 300K cached + 6K new, C8; 128 uncached tokens, C128 |
-| DP16 decode | 48 × 96K | 16 × 96K; 30 × 96K; 47 × 96K + 1 × 600K |
-
-The prefill suite admits up to 16 requests per rank. Decode admits 48 and
-compiles target buckets 96, 192, 288 and 2048 on both hosts. The two smaller
-uniform batches use subsets of the original per-rank prefix pool. The mixed
-client keeps the pool and primes all its inputs, extending one frozen 96K
-source per rank to 600K by repeating its token IDs. It admits one slot on every
-rank before submitting the next slot. Each measured wave checks its expected
-cache hits, complete responses, zero preemptions and worker observations.
-Each decode case needs a common full-width steady window across all ranks.
-
-The default Buildkite suite is `ci`. Use `DSV41_BENCH_SUITE=full` with the
-same benchmark commands below (on both hosts for DP16) to run the extended
-matrix. It includes 96K/300K/800K inputs, the 1M boundary, bucket transitions,
-interleaved mixed layouts and a final frozen anchor. CI runs the anchor once.
-Use `DSV41_BENCH_SUITE=anchor` for the original single-case recipe.
-For direct Python launches pass `--suite ci` or `--suite full` to `run.py`;
-its default is `anchor`. All suites use the same checkpoint, tokenizer and
-LongBench input preparation described below.
-
-The original anchor remains under `benchmark/fixed/`. Each additional case
-has a numbered directory with its input manifest, client wall time, responses,
-metrics, worker records and formal summaries. Short-prompt prefill records
-actual packing. Prefill E2E counts new input from synchronized resume to the
-last one-token response. Decode reports p50/p95 step latency and actual output
-throughput. The DP16 audit replays every formal round against both host logs.
+Buildkite runs one server per topology for the DP8 prefill and DP16 decode
+suites. See the [sweep guide](sweep/README.md) for the CI and full case lists,
+launch commands and [measured serving results](sweep/results-2026-12-01.md).
 
 The greedy target head defaults to `TPU_GREEDY_HEAD_BACKEND=auto` for both
 benchmark and profile runs. On TPU v7, DSV4.1 TP1/PP1 DSpark decode with

@@ -19,7 +19,7 @@ import requests
 from bench_decode import expected_prefix_hit, wait_for_admission
 from prometheus_client.parser import text_string_to_metric_families
 from server_step_worker import SCENARIO, SCENARIOS, token_counts
-from sweep_cases import PREFILL, case_scenario, extend_prefill_rows
+from sweep.cases import PREFILL, case_scenario, extend_prefill_rows
 
 DATA_SHA256 = "15d61c22d92c96900b3c4948b6aeea218d3214b676a65df48e7b8555604c7fe2"
 INPUT_SHA256 = "9ca4086c68c610b9205e1e46e1a51d3d18bb10495ed88d341c63b725ccca4064"

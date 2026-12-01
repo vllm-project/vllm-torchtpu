@@ -16,7 +16,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from sweep_cases import case_scenario
+from sweep.cases import case_scenario
 
 
 @dataclass(frozen=True)

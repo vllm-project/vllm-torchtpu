@@ -24,7 +24,7 @@ from bench_cached_extend import (
     summarize_startup,
 )
 from server_step_worker import SCENARIOS
-from sweep_cases import DECODE_BUCKETS, DP16_INPUT_SHA256, case_plan
+from sweep.cases import DECODE_BUCKETS, DP16_INPUT_SHA256, case_plan
 
 # DeepSeek-V4.1 production serving limit (1M tokens).
 PRODUCTION_MAX_MODEL_LEN = 1048576

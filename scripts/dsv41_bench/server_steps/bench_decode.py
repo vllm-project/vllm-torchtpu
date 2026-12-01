@@ -20,7 +20,7 @@ from pathlib import Path
 import requests
 from prometheus_client.parser import text_string_to_metric_families
 from server_step_worker import SCENARIOS
-from sweep_cases import DECODE, DECODE_BUCKETS, case_scenario
+from sweep.cases import DECODE, DECODE_BUCKETS, case_scenario
 
 # Hold accepted tokens constant so the primary metric compares step cadence.
 _FIXED_ACCEPTED_TOKENS_PER_REQUEST_STEP = 3.47
