@@ -61,9 +61,11 @@ try:
 except ImportError:  # vLLM >= 0.34 takes the text config from transformers.
     from transformers import MiniMaxM3VLTextConfig as MiniMaxM3TextConfig
 
+from vllm_torchtpu.layers.adapter.draft_dcp_attention import DraftDcpAttentionProvider
 from vllm_torchtpu.layers.core.quant_methods import get_tpu_quant_method
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.minimax_m3.experimental import cp_draft_attention, envs
+from vllm_torchtpu.models.minimax_m3.experimental.attention import rope_parameters_of
 from vllm_torchtpu.models.minimax_m3.experimental.collectives import pallas_all_reduce
 from vllm_torchtpu.models.minimax_m3.experimental.moe import MiniMaxM3MLP
 from vllm_torchtpu.models.minimax_m3.experimental.quant import QUANT_METHOD
@@ -160,10 +162,7 @@ class MiniMaxM3DSparkAttention(DFlashQwen3Attention):
             hidden_size=config.hidden_size,
             num_heads=config.num_attention_heads,
             num_kv_heads=config.num_key_value_heads,
-            rope_parameters={
-                "rope_theta": config.rope_theta,
-                "partial_rotary_factor": config.partial_rotary_factor,
-            },
+            rope_parameters=rope_parameters_of(config),
             max_position=config.max_position_embeddings,
             head_dim=config.head_dim,
             rms_norm_eps=config.rms_norm_eps,
@@ -418,12 +417,48 @@ class MiniMaxM3DSparkModel(Qwen3DSparkModel):
         return context
 
 
-class MiniMaxM3DSparkForCausalLM(Qwen3DSparkForCausalLM):
+class MiniMaxM3DSparkForCausalLM(DraftDcpAttentionProvider, Qwen3DSparkForCausalLM):
     """Registry entry for ``architectures=DSparkMiniMaxDraftModel``."""
 
     # Under DCP the draft's sliding-window KV is sharded over the group like
-    # the target's (`layers/adapter/cp_draft_attention`), not whole per rank.
+    # the target's (`cp_draft_attention`), not whole per rank.
     shards_draft_kv_over_dcp = True
+
+    def make_draft_dcp_attention(
+        self,
+        layer: nn.Module,
+        attn_impl,
+        *,
+        dcp: int,
+        kv_head_replicas: int,
+        max_query_len: int,
+    ):
+        """`DraftDcpAttentionProvider`: sliding-window layers keep their KV
+        DCP-sharded (``additional_config.draft_kv_over_dcp``: auto / sharded
+        shard, replicated keeps it whole), as in the served reference."""
+        from vllm.config import get_current_vllm_config
+
+        from vllm_torchtpu.models.minimax_m3.experimental import draft_dcp
+
+        mode = draft_dcp.draft_kv_mode(get_current_vllm_config())
+        if attn_impl.sliding_window is None or dcp <= 1 or mode == "replicated":
+            return None
+        return draft_dcp.MiniMaxCpDraftAttention(
+            layer,
+            attn_impl,
+            dcp=dcp,
+            kv_head_replicas=kv_head_replicas,
+            max_query_len=max_query_len,
+            # `DFlashProposer._get_static_attn_tensors`: block_size rows each.
+            uniform_blocks=True,
+        )
+
+    def prepare_sharded_context_kv(self, group, dcp: int, kv_head_replicas: int):
+        """Once the layers are set up under DCP: the all-layer sharded context
+        K/V write (TPU_MINIMAX_M3_DSPARK_ONE_KV_WRITE)."""
+        prepare_kv_write = getattr(self.model, "prepare_draft_kv_write", None)
+        if callable(prepare_kv_write):
+            prepare_kv_write()
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         nn.Module.__init__(self)
