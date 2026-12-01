@@ -24,7 +24,51 @@ _E4M3_MAX = 448.0
 _SPLIT_LO = 16.0
 
 
-def split_e4m3_matmul(x: jax.Array, w: jax.Array, w_scale: jax.Array) -> jax.Array:
+def _pow2_scale(amax: jax.Array) -> jax.Array:
+    """The smallest power of two ``s`` with ``amax / 448 <= s``, exactly
+    (``exp2`` of an integer is not exact on every backend: on CPU it returns
+    2^k (1 + eps), and then ``x / s`` is not exact)."""
+    mant, expo = jnp.frexp(amax / _E4M3_MAX)  # q = mant * 2^expo, mant in [0.5, 1)
+    expo = jnp.where(mant == 0.5, expo - 1, expo)
+    return jnp.ldexp(jnp.ones_like(amax), expo)
+
+
+def split_e4m3_terms(
+    x: jax.Array, *, bf16: bool = False
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """The activation split of `split_e4m3_matmul`: ``x[..., K]`` -> rows
+    ``x2 [R, K]``'s ``hi``, ``lo`` (e4m3 ``[R, K]``) and power-of-two row
+    scales ``s`` (f32 ``[R, 1]``).
+
+    `bf16` (TPU_MINIMAX_M3_FP8_SPLIT_BF16) computes it on bf16 ``x`` itself
+    rather than an f32 copy, with an exact power-of-two ``s`` (`_pow2_scale`):
+    the abs-max is exact in any dtype; ``x / s`` is exact; ``hi`` rounds the
+    8-bit bf16 significand to e4m3's 4 bits, so ``x / s - hi`` is a multiple
+    of ``x / s``'s ulp of at most half an e4m3 ulp, i.e. at most 4 significant
+    bits, exact in bf16, and so is its x16. The terms are then bitwise those
+    of the f32 split with that exact ``s``; against the default (``exp2``
+    scale) they differ where ``exp2`` is inexact."""
+    k = x.shape[-1]
+    if bf16 and x.dtype == jnp.bfloat16:
+        x2 = x.reshape(-1, k)
+        amax = jnp.max(jnp.abs(x2), axis=-1, keepdims=True).astype(jnp.float32)
+        amax = jnp.where(amax > 0, amax, 1.0)
+        s = _pow2_scale(amax)
+    else:
+        x2 = x.reshape(-1, k).astype(jnp.float32)
+        amax = jnp.max(jnp.abs(x2), axis=-1, keepdims=True)
+        amax = jnp.where(amax > 0, amax, 1.0)
+        # Power-of-two scale: dividing by it is exact.
+        s = jnp.exp2(jnp.ceil(jnp.log2(amax / _E4M3_MAX)))
+    xs = x2 / s.astype(x2.dtype)
+    hi = xs.astype(jnp.float8_e4m3fn)
+    lo = ((xs - hi.astype(x2.dtype)) * _SPLIT_LO).astype(jnp.float8_e4m3fn)
+    return hi, lo, s
+
+
+def split_e4m3_matmul(
+    x: jax.Array, w: jax.Array, w_scale: jax.Array, *, bf16: bool = False
+) -> jax.Array:
     """``x @ w * w_scale`` for bf16 ``x[..., K]`` and e4m3 ``w[K, N]`` with the
     activations split into two e4m3 terms and one fp8 x fp8 matmul.
 
@@ -33,17 +77,12 @@ def split_e4m3_matmul(x: jax.Array, w: jax.Array, w_scale: jax.Array) -> jax.Arr
     share the weight push: the matmul runs over ``[hi; lo]`` (2 x rows),
     ``(y_hi + y_lo / 16) * s`` is accumulated in f32, rounded to x's dtype and
     scaled by ``w_scale``, which must be a power of two (as
-    ``requantize_mxfp8_per_channel`` builds it) for that scaling to be exact."""
-    lead, k = x.shape[:-1], x.shape[-1]
-    x2 = x.reshape(-1, k).astype(jnp.float32)
-    rows = x2.shape[0]
-    amax = jnp.max(jnp.abs(x2), axis=-1, keepdims=True)
-    amax = jnp.where(amax > 0, amax, 1.0)
-    # Power-of-two scale: dividing by it is exact.
-    s = jnp.exp2(jnp.ceil(jnp.log2(amax / _E4M3_MAX)))
-    xs = x2 / s
-    hi = xs.astype(jnp.float8_e4m3fn)
-    lo = ((xs - hi.astype(jnp.float32)) * _SPLIT_LO).astype(jnp.float8_e4m3fn)
+    ``requantize_mxfp8_per_channel`` builds it) for that scaling to be exact.
+    `bf16`: the split in bf16 with an exact power-of-two ``s``
+    (`split_e4m3_terms`)."""
+    lead = x.shape[:-1]
+    hi, lo, s = split_e4m3_terms(x, bf16=bf16)
+    rows = hi.shape[0]
     y = jnp.dot(
         jnp.concatenate([hi, lo], axis=0), w, preferred_element_type=jnp.float32
     )

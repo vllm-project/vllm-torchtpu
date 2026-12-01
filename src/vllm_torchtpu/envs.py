@@ -83,6 +83,8 @@ if TYPE_CHECKING:
     TPU_DRAFT_DCP_PAIR_MERGE_BLOCK: bool = False
     TPU_MINIMAX_M3_FP8_SPLIT_MAX_ROWS: int = 0
     TPU_MINIMAX_M3_FP8_SPLIT_MIN_ROWS: int = 0
+    TPU_MINIMAX_M3_FP8_SPLIT_BF16: bool = False
+    TPU_MINIMAX_M3_INDEXER_COL_LOOKUP: bool = False
     TPU_MINIMAX_M3_SP_MODE: str = "off"
     TPU_MINIMAX_M3_SP_MIN_TOKENS: int = 4096
     TPU_MINIMAX_M3_SP_FP8_GATHER: bool = False
@@ -933,6 +935,20 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Smallest token bucket TPU_MINIMAX_M3_FP8_SPLIT_MAX_ROWS applies to.
     "TPU_MINIMAX_M3_FP8_SPLIT_MIN_ROWS": env_nonnegative_int(
         "TPU_MINIMAX_M3_FP8_SPLIT_MIN_ROWS", 0
+    ),
+    # TPU_MINIMAX_M3_FP8_SPLIT_MAX_ROWS' activation split computed on the bf16
+    # activations instead of an f32 copy: x / s, the e4m3 high term, the
+    # residual and its x16 are all exact in bf16, so the e4m3 terms (and the
+    # matmul) are bitwise the same with half the vector work.
+    "TPU_MINIMAX_M3_FP8_SPLIT_BF16": env_bool(
+        "TPU_MINIMAX_M3_FP8_SPLIT_BF16", default=False
+    ),
+    # MSA indexer decode steps: compose the folded rows' score columns
+    # (small_col[row_order]) by a one-hot lookup before the large/small
+    # conditional, instead of a SparseCore-offloaded gather inside it
+    # (3-6 us per scoring layer at c48/c64). Same indices.
+    "TPU_MINIMAX_M3_INDEXER_COL_LOOKUP": env_bool(
+        "TPU_MINIMAX_M3_INDEXER_COL_LOOKUP", default=False
     ),
     # MiniMax-M3 sequence parallelism on steps of at least
     # TPU_MINIMAX_M3_SP_MIN_TOKENS tokens (and a multiple of TP; 0 = never)
