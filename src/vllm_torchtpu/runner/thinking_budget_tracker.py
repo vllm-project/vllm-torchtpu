@@ -80,7 +80,11 @@ def _compute_request_state(
     """
     if req_state is None:
         return compute_sequence_state((), budget, markers)
-    state = compute_sequence_state(req_state.prompt_token_ids or (), budget, markers)
+    state = compute_sequence_state(
+        () if req_state.prompt_token_ids is None else req_state.prompt_token_ids,
+        budget,
+        markers,
+    )
     out_ids = req_state.output_token_ids
     if out_ids:
         out_arr = np.asarray(out_ids, dtype=np.int64)
@@ -205,7 +209,9 @@ class ThinkingBudgetTracker:
         self._slots.mark_dirty(
             req_id,
             compute_sequence_state(
-                prompt_token_ids or (), clamped_budget, self._markers
+                () if prompt_token_ids is None else prompt_token_ids,
+                clamped_budget,
+                self._markers,
             ),
         )
 

@@ -118,6 +118,41 @@ def test_build_pooling_metadata_from_runner_requests():
     assert metadata.pooling_states[1] is req2.pooling_states
 
 
+def test_build_pooling_metadata_accepts_int32_array_prompts():
+    """A prompt sent as a read-only int32 array (compact new-request tokens)
+    gives the same tensor row and prompt length as the list."""
+
+    def request(req_id, prompt):
+        req = MagicMock()
+        req.req_id = req_id
+        req.prompt_token_ids = prompt
+        req.num_prompt_tokens = len(prompt)
+        req.prompt_token_ids_len = len(prompt)
+        req.pooling_params = PoolingParams(task="embed")
+        req.pooling_states = PoolingStates()
+        return req
+
+    array = np.asarray([10, 20, 30], dtype=np.int32)
+    array.flags.writeable = False
+    metas = []
+    for prompt in ([10, 20, 30], array):
+        batch = MagicMock()
+        batch.requests = None
+        batch.req_ids = ["req-1", "req-2"]
+        batch.num_reqs = 2
+        runner_requests = {
+            "req-1": request("req-1", prompt),
+            "req-2": request("req-2", [40, 50]),
+        }
+        metas.append(build_pooling_metadata(batch, runner_requests))
+    from_list, from_array = metas
+    assert torch.equal(from_array.prompt_lens, from_list.prompt_lens)
+    assert torch.equal(
+        torch.as_tensor(from_array.prompt_token_ids_cpu),
+        torch.as_tensor(from_list.prompt_token_ids_cpu),
+    )
+
+
 def test_build_pooling_metadata_preemption_and_persistence():
     """Verify pooling_states persist across successive chunks."""
     req = MagicMock()
