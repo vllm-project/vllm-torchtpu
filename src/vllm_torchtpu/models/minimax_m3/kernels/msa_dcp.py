@@ -155,15 +155,72 @@ def _candidates_kernel(
         s,
     )
     s = jnp.where(visible & (blocks < init_blocks), msa_select._FORCED_INIT_SCORE, s)
-    picked_scores, picked_blocks = [], []
+    # f32 column ids (exact below 2**24): an int32 lane min lowers to two
+    # f32 ones, on the 16-bit halves.
+    cols = cols.astype(jnp.float32)
+    picks = _chained_picks if rows <= _CHAINED_PICK_MAX_ROWS else _serial_picks
+    picked, picked_cols = picks(s, cols, topk)
+    score_out_ref[...] = picked
+    block_out_ref[...] = jnp.where(
+        picked > _NEG_INF, picked_cols.astype(jnp.int32) * dcp + rank, -1
+    )
+
+
+# Row blocks of up to this many rows pick with `_chained_picks`. Each lane
+# reduction is a serial XLU round trip (~140 cycles, AOT critical path): the
+# serial picks chain two per pick, the chained ones one, for ~60% more vector
+# ops. From 32 rows (AOT, 4,096 columns) those ops outlast the shorter chain.
+_CHAINED_PICK_MAX_ROWS = 24
+
+
+def _serial_picks(s, cols, topk):
+    """Top-k ``(scores, columns)`` of masked scores `s` (columns `cols`, f32),
+    one pick at a time: the highest score, ties to the lowest column."""
+    width = s.shape[1]
+    picked_scores, picked_cols = [], []
     for _ in range(topk):
         best_score = jnp.max(s, axis=1, keepdims=True)
         best = jnp.min(jnp.where(s == best_score, cols, width), axis=1, keepdims=True)
         picked_scores.append(best_score)
-        picked_blocks.append(jnp.where(best_score > _NEG_INF, best * dcp + rank, -1))
+        picked_cols.append(best)
         s = jnp.where(cols == best, _NEG_INF, s)
-    score_out_ref[...] = jnp.concatenate(picked_scores, axis=1)
-    block_out_ref[...] = jnp.concatenate(picked_blocks, axis=1)
+    return (
+        jnp.concatenate(picked_scores, axis=1),
+        jnp.concatenate(picked_cols, axis=1),
+    )
+
+
+def _chained_picks(s, cols, topk):
+    """`_serial_picks` with one lane reduction per pick on the chain: the
+    next pick is the lowest column above the last one that holds the same
+    score, else the lowest column holding the next lower score, one lane min
+    over both (next-level columns offset by the width). The distinct score
+    levels are a second chain of lane maxima that needs no columns."""
+    width = s.shape[1]
+    levels = [jnp.max(s, axis=1, keepdims=True)]
+    for _ in range(topk - 1):
+        below = jnp.where(s < levels[-1], s, _NEG_INF)
+        levels.append(jnp.max(below, axis=1, keepdims=True))
+    score = levels[0]
+    col = jnp.min(jnp.where(s == score, cols, width), axis=1, keepdims=True)
+    picked_scores, picked_cols = [score], [col]
+    for k in range(1, topk):
+        # Pick k is at most at level k.
+        lower = _NEG_INF
+        for level in levels[1 : k + 1]:
+            lower = jnp.maximum(lower, jnp.where(level < score, level, _NEG_INF))
+        same = (s == score) & (cols > col)
+        key = jnp.where(same, cols, jnp.where(s == lower, cols + width, 2 * width))
+        nxt = jnp.min(key, axis=1, keepdims=True)
+        stay = nxt < width
+        score = jnp.where(stay, score, lower)
+        col = jnp.where(stay, nxt, nxt - width)
+        picked_scores.append(score)
+        picked_cols.append(col)
+    return (
+        jnp.concatenate(picked_scores, axis=1),
+        jnp.concatenate(picked_cols, axis=1),
+    )
 
 
 def _candidates_kernel_t(

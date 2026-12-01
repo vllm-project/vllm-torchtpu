@@ -71,6 +71,7 @@ def _inputs(num_tokens, num_cols, *, dcp, seed):
         (1536, 200, False),  # token-major, one whole-width step
         (512, 256, False),  # decode-sized: full width
         (40, 256, False),  # row-major block
+        (8, 4096, False),  # row-major decode step at the served width
     ],
 )
 @pytest.mark.parametrize("rank", [0, 1])
