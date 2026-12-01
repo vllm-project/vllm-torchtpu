@@ -66,3 +66,149 @@ def test_v7x_default_block_sizes_valid(
     assert d_tup[1] % page_size == 0 and d_tup[1] % d_tup[3] == 0
     assert m_tup[1] % page_size == 0 and m_tup[1] % m_tup[3] == 0
     assert (m_tup[3] % page_size == 0) or (m_tup[3] % min(page_size, 128) == 0)
+
+
+def _fp32_rpa_ref(q, k, v, kv_cache, kv_lens, page_indices, cu_q_lens, dist, sm_scale):
+    """Unquantized FP32 softmax reference over real sequences."""
+    import numpy as np
+
+    merged_kv = rpa_v3.merge_kv(k, v)
+    _, page_size, nkv_x2_pack, kv_packing, head_dim = kv_cache.shape
+    num_kv_heads_x2 = nkv_x2_pack * kv_packing
+    actual_num_q_heads, actual_num_kv_heads = q.shape[1], k.shape[1]
+    rep = actual_num_q_heads // actual_num_kv_heads
+    pages_per_seq = page_indices.shape[0] // kv_lens.shape[0]
+    outs = []
+    for i in range(int(dist[-1])):
+        qs, qe = int(cu_q_lens[i]), int(cu_q_lens[i + 1])
+        ql, kvl = qe - qs, int(kv_lens[i])
+        num_p = (kvl + page_size - 1) // page_size
+        idx = page_indices[i * pages_per_seq : i * pages_per_seq + num_p]
+        gathered = kv_cache[idx].reshape(-1, *kv_cache.shape[-3:])
+        gathered = gathered.at[kvl - ql : kvl].set(merged_kv[qs:qe])
+        kv = gathered.reshape(-1, num_kv_heads_x2, head_dim)[
+            :, : actual_num_kv_heads * 2, :
+        ].reshape(-1, actual_num_kv_heads, head_dim * 2)
+        ki = jnp.repeat(kv[:kvl, :, :head_dim].astype(jnp.float32), rep, axis=1)
+        vi = jnp.repeat(kv[:kvl, :, head_dim:].astype(jnp.float32), rep, axis=1)
+        qi = q[qs:qe].astype(jnp.float32)
+        attn = jnp.einsum("qhd,khd->hqk", qi, ki) * sm_scale
+        mask = ((kvl - ql) + jnp.arange(ql)[:, None] >= jnp.arange(kvl)[None, :])[None]
+        probs = jnp.exp(
+            jnp.where(mask, attn, -1e30)
+            - jnp.max(jnp.where(mask, attn, -1e30), axis=-1, keepdims=True)
+        )
+        probs = probs / jnp.sum(probs, axis=-1, keepdims=True)
+        outs.append(jnp.einsum("hqk,khd->qhd", probs, vi))
+    return np.asarray(jnp.concatenate(outs, axis=0))
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("kv_dtype_name", ["bf16", "fp8"])
+def test_high_logit_variance_parity(kv_dtype_name: str):
+    """High logit std (>= 3) with q_scale=None must not break FP8/BF16 parity."""
+    import jax
+    import numpy as np
+
+    if jax.default_backend() != "tpu":
+        pytest.skip("Requires TPU backend.")
+    kv_dtype = jnp.bfloat16 if kv_dtype_name == "bf16" else jnp.float8_e4m3fn
+    page_size = 256 if kv_dtype == jnp.bfloat16 else 512
+    num_q_heads, num_kv_heads, head_dim = 12, 2, 256
+    sm_scale = head_dim**-0.5
+    rng = np.random.default_rng(7)
+    for is_decode in (True, False):
+        bs = 4 if is_decode else 1
+        q_len = 1 if is_decode else 64
+        kv_len = page_size + (7 if is_decode else 64)
+        total_tok = bs * q_len
+        num_pages = bs * ((kv_len + page_size - 1) // page_size) + 2
+        q = jnp.asarray(
+            rng.standard_normal((total_tok, num_q_heads, head_dim)) * 1.8, jnp.bfloat16
+        )
+        k = jnp.asarray(
+            rng.standard_normal((total_tok, num_kv_heads, head_dim)) * 1.8, kv_dtype
+        )
+        v = jnp.asarray(
+            rng.standard_normal((total_tok, num_kv_heads, head_dim)) * 0.5, kv_dtype
+        )
+        cache_shape = rpa_v3.get_kv_cache_shape(
+            num_pages, page_size, num_kv_heads, head_dim, kv_dtype
+        )
+        kv_cache = jnp.asarray(rng.standard_normal(cache_shape) * 0.5, kv_dtype)
+        kv_lens = jnp.full((bs,), kv_len, jnp.int32)
+        cu_q_lens = jnp.arange(0, (bs + 1) * q_len, q_len, dtype=jnp.int32)
+        pages_per_seq = (kv_len + page_size - 1) // page_size
+        page_indices = jnp.arange(bs * pages_per_seq, dtype=jnp.int32)
+        dist = jnp.array([bs, bs, bs] if is_decode else [0, 0, bs], dtype=jnp.int32)
+        ref_f32 = _fp32_rpa_ref(
+            q, k, v, kv_cache, kv_lens, page_indices, cu_q_lens, dist, sm_scale
+        )
+        out, _ = rpa_v3.ragged_paged_attention(
+            q, k, v, kv_cache, kv_lens, page_indices, cu_q_lens, dist, sm_scale=sm_scale
+        )
+        out_f32 = np.asarray(out.astype(jnp.float32))
+        assert not np.isnan(out_f32).any()
+        rel_l2 = np.linalg.norm(out_f32 - ref_f32) / (np.linalg.norm(ref_f32) + 1e-12)
+        assert rel_l2 < 0.025, (
+            f"kv={kv_dtype_name} decode={is_decode} rel_l2={rel_l2:.6f}"
+        )
+
+
+@pytest.mark.tpu_test
+def test_static_q_len_and_active_bq_chunks_subrange():
+    """Verify static_q_len < bq_sz (BS>1) & active_bq_chunks < num_bq_chunks."""
+    import jax
+    import numpy as np
+
+    if jax.default_backend() != "tpu":
+        pytest.skip("Requires TPU backend.")
+    num_q_heads, num_kv_heads, head_dim, page_size = 12, 2, 256, 256
+    sm_scale = head_dim**-0.5
+    rng = np.random.default_rng(13)
+    for use_static, q_len, extra in [
+        (True, 64, {"chunk_prefill_size": 64, "p_block_sizes": (256, 256, 128, 256)}),
+        (False, 128, {"m_block_sizes": (256, 256, 32, 256)}),
+    ]:
+        bs, kv_len = 2, page_size + q_len
+        total_tok = bs * q_len
+        pages_per_seq = (kv_len + page_size - 1) // page_size
+        num_pages = bs * pages_per_seq + 2
+        q = jnp.asarray(
+            rng.standard_normal((total_tok, num_q_heads, head_dim)) * 0.25, jnp.bfloat16
+        )
+        k = jnp.asarray(
+            rng.standard_normal((total_tok, num_kv_heads, head_dim)) * 0.25,
+            jnp.bfloat16,
+        )
+        v = jnp.asarray(
+            rng.standard_normal((total_tok, num_kv_heads, head_dim)) * 0.25,
+            jnp.bfloat16,
+        )
+        cache_shape = rpa_v3.get_kv_cache_shape(
+            num_pages, page_size, num_kv_heads, head_dim, jnp.bfloat16
+        )
+        kv_cache = jnp.asarray(rng.standard_normal(cache_shape) * 0.25, jnp.bfloat16)
+        kv_lens = jnp.full((bs,), kv_len, jnp.int32)
+        cu_q_lens = jnp.arange(0, (bs + 1) * q_len, q_len, dtype=jnp.int32)
+        page_indices = jnp.arange(bs * pages_per_seq, dtype=jnp.int32)
+        dist = jnp.array([0, bs, bs] if use_static else [0, 0, bs], dtype=jnp.int32)
+        ref_f32 = _fp32_rpa_ref(
+            q, k, v, kv_cache, kv_lens, page_indices, cu_q_lens, dist, sm_scale
+        )
+        out, _ = rpa_v3.ragged_paged_attention(
+            q,
+            k,
+            v,
+            kv_cache,
+            kv_lens,
+            page_indices,
+            cu_q_lens,
+            dist,
+            sm_scale=sm_scale,
+            **extra,
+        )
+        out_f32 = np.asarray(out.astype(jnp.float32))
+        assert not np.isnan(out_f32).any()
+        rel_l2 = np.linalg.norm(out_f32 - ref_f32) / (np.linalg.norm(ref_f32) + 1e-12)
+        assert rel_l2 < 0.01, f"use_static={use_static} rel_l2={rel_l2:.6f}"
