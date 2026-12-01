@@ -381,9 +381,9 @@ def test_qwen_4096_bucket_is_not_refused_by_smem():
 @pytest.mark.parametrize(
     "taller,gather_bytes",
     [
-        (None, 2048),  # the real gate with no chip record: _TILE_M's
-        (False, 2048),
-        (True, 3072),  # a layer whose prefill steps take 256-row tiles
+        (None, 3072),  # the real gate with no chip record: _TILE_M's
+        (False, 3072),
+        (True, 5120),  # a layer whose prefill steps take 256-row tiles
     ],
 )
 def test_fixed_smem_working_set_is_still_checked(taller, gather_bytes):
