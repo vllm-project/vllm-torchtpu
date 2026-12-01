@@ -25,8 +25,10 @@ import torch
 from vllm.v1.outputs import LogprobsTensors
 
 from tests.runner.precompile_sweep_checks import ops_outside_aten
+from vllm_torchtpu.layers.adapter.sample.sampler_math import apply_temperature
 from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
     CANDIDATE_BLOCK,
+    SAMPLING_EPS,
     topk_candidate_blocks,
 )
 from vllm_torchtpu.runner.device_decode import head
@@ -40,6 +42,7 @@ from vllm_torchtpu.runner.device_decode.head import (
     precompile_head,
 )
 from vllm_torchtpu.runner.device_decode.rng import counter_uniform_impl
+from vllm_torchtpu.runner.device_decode.slots import stock_temperature
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 
 MAX_NUM_REQS = 16
@@ -133,9 +136,15 @@ def _runner(
     return runner
 
 
-def _slots(runner, num_reqs: int, gen: torch.Generator):
+def _slots(
+    runner,
+    num_reqs: int,
+    gen: torch.Generator,
+    logits_dtype: torch.dtype = torch.bfloat16,
+):
     """CPU slot tensors, every slot filled; batch row i sits at a scattered
-    slot holding the row's InputBatch sampling params, and the null slot
+    slot holding the row's sampling params as DecodeSlots writes them (the
+    temperature rounded to the logits dtype), and the null slot
     (runner.max_num_reqs) holds its neutral values. Returns (slots,
     idx_mapping)."""
     null_slot = runner.max_num_reqs
@@ -160,7 +169,12 @@ def _slots(runner, num_reqs: int, gen: torch.Generator):
     idx_mapping[:num_reqs] = order.int()
     batch = runner.input_batch
     top_k = batch.top_k_cpu_tensor[:num_reqs]
-    slots["temperature"][order] = batch.temperature_cpu_tensor[:num_reqs]
+    slots["temperature"][order] = torch.tensor(
+        [
+            stock_temperature(t, logits_dtype)
+            for t in batch.temperature_cpu_tensor[:num_reqs].tolist()
+        ]
+    )
     slots["top_k"][order] = torch.where(top_k >= VOCAB, 0, top_k)
     slots["top_p"][order] = batch.top_p_cpu_tensor[:num_reqs]
     return slots, idx_mapping
@@ -197,15 +211,85 @@ def _assert_same_floats(got: np.ndarray, want: np.ndarray) -> None:
     )
 
 
+def _untied_token_rows(runner, logits, num_reqs, got, want) -> list[int]:
+    """Batch rows whose head token `got` differs from the stock token `want`
+    other than at a tie. A greedy row may differ only where both tokens'
+    logits equal the row max. A sampled row may differ only where both
+    tokens' tempered logits equal its top-k cut and more than top_k logits
+    reach the cut. `logits` are on CPU."""
+    temperatures, top_k, _ = runner._build_padded_sampling_params(0, num_reqs, logits)
+    tempered = apply_temperature(logits, temperatures)
+    untied = []
+    for row in torch.nonzero(got.view(-1) != want.view(-1)).view(-1).tolist():
+        if temperatures[row, 0] <= SAMPLING_EPS:
+            values = logits[row]
+            cut = values.max()
+        else:
+            values, k = tempered[row], int(top_k[row, 0])
+            cut = torch.topk(values, k).values[-1] if k > 0 else None
+            if cut is None or int((values >= cut).sum()) <= k:
+                untied.append(row)
+                continue
+        if not (values[int(got[row])] == cut and values[int(want[row])] == cut):
+            untied.append(row)
+    return untied
+
+
+def _untied_logprob_rows(got_ids, want_ids, logits, got, want) -> list[int]:
+    """Rows whose logprob token ids differ other than at a tie. Column 0 holds
+    each side's sampled token (`got`, `want`). In the top-logprob columns ids
+    of equal logits, so equal logprobs, may come in another order, and the
+    run of equal logits that reaches the last column may hold other ids of
+    that logit: a tie across torch.topk's cut. `logits` are on CPU."""
+    untied = []
+    for row in range(got_ids.shape[0]):
+        got_top, want_top = got_ids[row, 1:], want_ids[row, 1:]
+        if got_ids[row, 0] != int(got[row]) or want_ids[row, 0] != int(want[row]):
+            untied.append(row)
+            continue
+        values = logits[row].float().numpy()[want_top]
+        if not np.array_equal(logits[row].float().numpy()[got_top], values):
+            untied.append(row)
+            continue
+        start = 0
+        while start < len(values):
+            end = start + 1
+            while end < len(values) and values[end] == values[start]:
+                end += 1
+            ids = set(got_top[start:end].tolist())
+            moved = ids == set(want_top[start:end].tolist())
+            cut_tie = end == len(values) and len(ids) == end - start
+            if not (moved or cut_tie):
+                untied.append(row)
+                break
+            start = end
+    return untied
+
+
 def _check_head_matches_stock(
-    runner, num_reqs, num_rows, monkeypatch, *, seed, check_sampler_inputs
+    runner,
+    num_reqs,
+    num_rows,
+    monkeypatch,
+    *,
+    seed,
+    check_sampler_inputs,
+    allow_ties=False,
+    edit_slots=None,
 ):
+    """The head against the stock sampler on the same logits and uniforms.
+    With `allow_ties`, a token or logprob id may differ at a tie
+    (`_untied_token_rows`, `_untied_logprob_rows`); everything else must be
+    equal. `edit_slots(slots, live)` may change the head's slot values first
+    (`live[i]` is batch row i's slot)."""
     device, null_slot = runner.device, runner.max_num_reqs
     gen = torch.Generator().manual_seed(seed)
     variant = SamplerVariant.for_batch(runner, num_reqs)
     logits = (torch.randn(num_rows, VOCAB, generator=gen) * 3).to(torch.bfloat16)
     logits = logits.to(device)
-    before, idx_mapping = _slots(runner, num_reqs, gen)
+    before, idx_mapping = _slots(runner, num_reqs, gen, logits.dtype)
+    if edit_slots is not None:
+        edit_slots(before, idx_mapping[:num_reqs].long())
     slots = {field: t.clone().to(device) for field, t in before.items()}
     rows = idx_mapping[:num_rows].long()
     # Each row's keyed noise, drawn on the host; the head draws its own.
@@ -259,7 +343,18 @@ def _check_head_matches_stock(
     tokens, echo, logprobs = layout.unpack(packed, num_reqs)
     stock = _stock_tokens(runner, logits, u, num_reqs, monkeypatch)
     assert tokens.dtype == torch.int64 and tokens.shape == (num_reqs, 1)
-    assert torch.equal(tokens, stock[:num_reqs].cpu())
+    stock_tokens = stock[:num_reqs].cpu()
+    if allow_ties:
+        untied = _untied_token_rows(
+            runner, logits.cpu(), num_reqs, tokens, stock_tokens
+        )
+        assert not untied, (
+            f"rows {untied} differ without a tie: head "
+            f"{tokens[untied].view(-1).tolist()}, stock "
+            f"{stock_tokens[untied].view(-1).tolist()}"
+        )
+    else:
+        assert torch.equal(tokens, stock_tokens)
     live = idx_mapping[:num_reqs].long()
     assert echo.dtype == np.int32
     np.testing.assert_array_equal(echo, before["num_computed"][live].numpy())
@@ -278,9 +373,19 @@ def _check_head_matches_stock(
         assert logprobs.logprobs.dtype == np.float32
         assert logprobs.sampled_token_ranks.dtype == np.int32
         assert logprobs.cu_num_generated_tokens is None
-        np.testing.assert_array_equal(
-            logprobs.logprob_token_ids, want.logprob_token_ids[:, :cols]
-        )
+        if allow_ties:
+            untied = _untied_logprob_rows(
+                logprobs.logprob_token_ids,
+                want.logprob_token_ids[:, :cols],
+                logits.cpu(),
+                tokens,
+                stock_tokens,
+            )
+            assert not untied, f"rows {untied}: logprob ids differ without a tie"
+        else:
+            np.testing.assert_array_equal(
+                logprobs.logprob_token_ids, want.logprob_token_ids[:, :cols]
+            )
         _assert_same_floats(logprobs.logprobs, want.logprobs[:, :cols])
         np.testing.assert_array_equal(
             logprobs.sampled_token_ranks, want.sampled_token_ranks
@@ -319,11 +424,36 @@ def test_head_matches_the_stock_sampler(
     )
 
 
+# (num_reqs, num_rows) of the TPU test.
+TPU_CASES = [(5, 8), (200, 256)]
+
+
+def _check_tpu_case(device, num_reqs, num_rows, monkeypatch):
+    """Every scenario and logprob width of one TPU case, tie-aware."""
+    for scenario in SCENARIOS:
+        for max_num_logprobs in LOGPROBS:
+            runner = _runner(
+                scenario, num_reqs, max_num_logprobs, max_num_reqs=256, device=device
+            )
+            _check_head_matches_stock(
+                runner,
+                num_reqs,
+                num_rows,
+                monkeypatch,
+                seed=num_rows + len(scenario),
+                check_sampler_inputs=False,
+                allow_ties=True,
+            )
+
+
 @pytest.mark.tpu_test
-@pytest.mark.parametrize("num_reqs,num_rows", [(5, 8), (200, 256)])
+@pytest.mark.parametrize("num_reqs,num_rows", TPU_CASES)
 def test_head_matches_the_stock_sampler_on_tpu(device, num_reqs, num_rows, monkeypatch):
     """Every head variant against the stock compiled sampler and logprobs
-    programs on TPU: tokens, ranks and logprob bits equal."""
+    programs on TPU: tokens, ranks and logprob bits equal. The head and the
+    stock sampler are separate programs, which may break an exact tie
+    differently, so a token or a logprob id may differ at a tie and nowhere
+    else."""
     # Each (rows, variant) is its own dynamic=False head program: 12 per case,
     # past Dynamo's default limit of 8 per function, which fullgraph=True
     # turns into FailOnRecompileLimitHit. The runner raises the limits in
@@ -334,27 +464,96 @@ def test_head_matches_the_stock_sampler_on_tpu(device, num_reqs, num_rows, monke
         with torch._dynamo.config.patch(
             cache_size_limit=1024, accumulated_recompile_limit=1024
         ):
-            for scenario in SCENARIOS:
-                for max_num_logprobs in LOGPROBS:
-                    runner = _runner(
-                        scenario,
-                        num_reqs,
-                        max_num_logprobs,
-                        max_num_reqs=256,
-                        device=device,
-                    )
-                    _check_head_matches_stock(
-                        runner,
-                        num_reqs,
-                        num_rows,
-                        monkeypatch,
-                        seed=num_rows + len(scenario),
-                        check_sampler_inputs=False,
-                    )
+            _check_tpu_case(device, num_reqs, num_rows, monkeypatch)
     finally:
         # Drop the entries compiled past the default limit, so a later test
         # that compiles the head or the stock sampler starts afresh.
         torch._dynamo.reset()
+
+
+@pytest.mark.parametrize("num_reqs,num_rows", TPU_CASES)
+def test_tpu_cases_pass_the_tie_aware_check_on_cpu(num_reqs, num_rows, monkeypatch):
+    """The TPU test's cases and comparison, run on CPU."""
+    _check_tpu_case(CPU, num_reqs, num_rows, monkeypatch)
+
+
+def test_tie_aware_check_fails_a_planted_mismatch(monkeypatch):
+    """A mismatch that is not a tie still fails the TPU test's comparison:
+    here the head reads temperature 1.0 for the greedy rows of the TPU test's
+    [200-256] random case, so it samples rows the stock sampler takes the
+    argmax of."""
+    runner = _runner("random", 200, None, max_num_reqs=256)
+    greedy = runner.input_batch.temperature_cpu_tensor == 0.0
+
+    def sample_greedy_rows(slots, live):
+        slots["temperature"][live[greedy]] = 1.0
+
+    with pytest.raises(AssertionError, match="differ without a tie"):
+        _check_head_matches_stock(
+            runner,
+            200,
+            256,
+            monkeypatch,
+            seed=256 + len("random"),
+            check_sampler_inputs=False,
+            allow_ties=True,
+            edit_slots=sample_greedy_rows,
+        )
+
+
+@pytest.mark.parametrize("scenario", ["greedy", "candidates"])
+def test_tie_aware_check_takes_a_planted_tie(scenario, monkeypatch):
+    """A head that breaks exact ties at the last index, not the first, fails
+    the strict comparison on the TPU test's [200-256] case (greedy rows with
+    tied maxima) and passes the tie-aware one."""
+    sample = head.sample_from_logits_impl
+
+    def last_index_on_ties(logits, temperatures, u, *args, **kwargs):
+        # The same sampler on the vocabulary reversed.
+        flipped = sample(logits.flip(-1), temperatures, u.flip(-1), *args, **kwargs)
+        return logits.shape[-1] - 1 - flipped
+
+    monkeypatch.setattr(head, "sample_from_logits_impl", last_index_on_ties)
+    runner = _runner(scenario, 200, 3, max_num_reqs=256)
+    kwargs = {"seed": 256 + len(scenario), "check_sampler_inputs": False}
+    with pytest.raises(AssertionError):
+        _check_head_matches_stock(runner, 200, 256, monkeypatch, **kwargs)
+    _check_head_matches_stock(runner, 200, 256, monkeypatch, allow_ties=True, **kwargs)
+
+
+def test_tie_aware_token_check_takes_only_ties():
+    # Rows: temperature 0.7 with top_k 1; 1.0 with top_k 2; greedy; 1.3 with
+    # top_k 1. The stock sampler divides by 0.69921875 and 1.296875.
+    runner = _runner("candidates", 4, None)
+    logits = torch.zeros((8, VOCAB), dtype=torch.bfloat16)
+    logits[0, [10, 20]] = 5.0  # a tie at the top-1 cut
+    logits[1, [30, 31, 32]] = torch.tensor([4.0, 3.0, 3.0], dtype=torch.bfloat16)
+    logits[2, [40, 41, 42]] = torch.tensor([6.0, 6.0, 5.0], dtype=torch.bfloat16)
+    # Tempered: 6.03125 and 6.0, no tie.
+    logits[3, [50, 51]] = torch.tensor([7.8125, 7.78125], dtype=torch.bfloat16)
+    want = torch.tensor([[10], [31], [40], [50]])
+    ties = torch.tensor([[20], [32], [41], [50]])
+    assert _untied_token_rows(runner, logits, 4, ties, want) == []
+    others = torch.tensor([[11], [30], [42], [51]])
+    assert _untied_token_rows(runner, logits, 4, others, want) == [0, 1, 2, 3]
+
+
+def test_tie_aware_logprob_check_takes_only_ties():
+    logits = torch.zeros((1, VOCAB), dtype=torch.bfloat16)
+    logits[0, 1:8] = torch.tensor([9, 8, 8, 7, 6, 6, 6], dtype=torch.bfloat16)
+    tokens = torch.tensor([[1]])
+    # The sampled token, then the top 5.
+    want = np.array([[1, 1, 2, 3, 4, 5]], dtype=np.int32)
+
+    def untied(got_ids):
+        got_ids = np.array([got_ids], dtype=np.int32)
+        return _untied_logprob_rows(got_ids, want, logits, tokens, tokens)
+
+    assert untied([1, 1, 3, 2, 4, 5]) == []  # 2 and 3 tie at 8
+    assert untied([1, 1, 2, 3, 4, 7]) == []  # 5, 6 and 7 tie at 6, at the cut
+    assert untied([1, 2, 1, 3, 4, 5]) == [0]  # 9 and 8
+    assert untied([1, 1, 2, 3, 4, 0]) == [0]  # token 0's logit is 0
+    assert untied([2, 1, 2, 3, 4, 5]) == [0]  # not the sampled token
 
 
 def test_variant_follows_the_stock_decisions():
