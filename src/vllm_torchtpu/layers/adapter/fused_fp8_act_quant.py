@@ -397,6 +397,95 @@ def _sigmoid_gate_fp8_quant_jax(
     )(attn_out, gate)
 
 
+def _sigmoid_gate_fp8_quant_5d_jax(
+    attn_out: jax.Array,
+    qkv: jax.Array,
+    num_kv_heads: int,
+    q_per_kv: int,
+    head_dim: int,
+) -> tuple[jax.Array, jax.Array]:
+    """Fuse RPAv3 5-D [kv, M, g, 2, hd] output + raw qkv gate slice + FP8 quant.
+
+    Reshaping ``attn_out`` back to ``[num_kv_heads, M, q_per_kv // 2, 2, hd]``
+    lets XLA cancel the inverse against RPAv3's ``prepare_outputs`` reshape,
+    eliminating both the 5-D T(2,128)->2-D T(8,128) layout copy and the gate
+    slice transpose copy with zero changes to RPAv3.
+    """
+    num_rows, out_w = attn_out.shape
+    pack = 2
+    g_cnt = q_per_kv // pack
+    q_and_gate_w = 2 * out_w
+    # Double-buffered: rpa_5d(2B) + q_and_gate(4B) + xq(1B) = 7B * 2 = 14B.
+    if (
+        num_rows <= 512
+        and num_rows % _COL_ALIGN == 0
+        and 128 * out_w * 14 <= _VMEM_BUDGET_BYTES
+    ):
+        bm = 128
+    else:
+        bm = _pick_bm(num_rows, out_w, 14)
+    if bm == 0 or not _use_1d_scale(bm):
+        raise ValueError(
+            f"Unsupported shape {attn_out.shape} for fused_sigmoid_gate_fp8_quant_5d."
+        )
+    rpa_5d = attn_out.reshape(num_rows, num_kv_heads, g_cnt, pack, head_dim).swapaxes(
+        0, 1
+    )
+    stride = 2 * head_dim
+
+    def _kernel(*refs):
+        akvs = [r[...] for r in refs[:num_kv_heads]]
+        qg = refs[num_kv_heads][...]
+        xq_ref, sc_ref = refs[num_kv_heads + 1], refs[num_kv_heads + 2]
+        cols = []
+        amax = jnp.zeros((bm, 1), jnp.float32)
+        for kv_idx, akv in enumerate(akvs):
+            for g in range(g_cnt):
+                for p in range(pack):
+                    h = kv_idx * q_per_kv + g * pack + p
+                    af = akv[:, g, p, :].astype(jnp.float32)
+                    gf = qg[:, h * stride + head_dim : (h + 1) * stride].astype(
+                        jnp.float32
+                    )
+                    sig_bf = jax.nn.sigmoid(gf).astype(jnp.bfloat16).astype(jnp.float32)
+                    yh = (af * sig_bf).astype(jnp.bfloat16).astype(jnp.float32)
+                    amax = jnp.maximum(
+                        amax, jnp.max(jnp.abs(yh), axis=-1, keepdims=True)
+                    )
+                    cols.append(yh)
+        sc = amax * _INV_FP8_E4M3_MAX
+        sc = jnp.where(sc == 0.0, 1.0, sc)
+        xq_ref[...] = jnp.concatenate(
+            [
+                jnp.clip(yh / sc, -_FP8_E4M3_MAX, _FP8_E4M3_MAX).astype(
+                    jnp.float8_e4m3fn
+                )
+                for yh in cols
+            ],
+            axis=-1,
+        )
+        sc_ref[...] = sc[:, 0]
+
+    in_specs = [
+        pl.BlockSpec((None, bm, g_cnt, pack, head_dim), lambda i, k=k: (k, i, 0, 0, 0))
+        for k in range(num_kv_heads)
+    ] + [pl.BlockSpec((bm, q_and_gate_w), lambda i: (i, 0))]
+    return pl.pallas_call(
+        _kernel,
+        out_shape=(
+            jax.ShapeDtypeStruct((num_rows, out_w), jnp.float8_e4m3fn),
+            jax.ShapeDtypeStruct((num_rows,), jnp.float32),
+        ),
+        grid=(num_rows // bm,),
+        in_specs=in_specs,
+        out_specs=[
+            pl.BlockSpec((bm, out_w), lambda i: (i, 0)),
+            pl.BlockSpec((bm,), lambda i: (i,)),
+        ],
+        compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
+    )(*([rpa_5d] * num_kv_heads), qkv)
+
+
 def _fp8_dot_prequant_jax(
     x_q: jax.Array,
     x_scale: jax.Array,
@@ -421,6 +510,7 @@ _add_rmsnorm_op: Callable[..., Any] | None = None
 _add_rmsnorm_bf16_op: Callable[..., Any] | None = None
 _rmsnorm_gated_op: Callable[..., Any] | None = None
 _sigmoid_gate_op: Callable[..., Any] | None = None
+_sigmoid_gate_5d_op: Callable[..., Any] | None = None
 _fp8_dot_op: Callable[..., Any] | None = None
 
 
@@ -573,6 +663,36 @@ def _get_sigmoid_gate_op() -> Callable[..., Any]:
 
         op.register_fake(_fake)
         _sigmoid_gate_op = op
+        return op
+
+
+def _get_sigmoid_gate_5d_op() -> Callable[..., Any]:
+    global _sigmoid_gate_5d_op
+    if _sigmoid_gate_5d_op is not None:
+        return _sigmoid_gate_5d_op
+    with _op_lock:
+        if _sigmoid_gate_5d_op is not None:
+            return _sigmoid_gate_5d_op
+        op = pallas.jax_op(
+            "pallas::fused_sigmoid_gate_fp8_quant_5d", _sigmoid_gate_fp8_quant_5d_jax
+        )
+
+        def _fake(
+            attn_out: torch.Tensor,
+            qkv: torch.Tensor,
+            num_kv_heads: int,
+            q_per_kv: int,
+            head_dim: int,
+        ):
+            del qkv, num_kv_heads, q_per_kv, head_dim
+            m, k = attn_out.shape
+            return (
+                torch.empty((m, k), dtype=torch.float8_e4m3fn, device=attn_out.device),
+                torch.empty((m,), dtype=torch.float32, device=attn_out.device),
+            )
+
+        op.register_fake(_fake)
+        _sigmoid_gate_5d_op = op
         return op
 
 
@@ -1002,7 +1122,26 @@ def _wrap_gqa_output_proj(attn: torch.nn.Module, min_rows: int) -> bool:
     o_proj_m = cast(Any, o_proj)
     o_in_dim = int(cast(torch.Tensor, o_proj_m.weight).shape[0])
     reduce_results = bool(o_proj_m.reduce_results and o_proj_m.tp_size > 1)
+    num_heads = int(getattr(attn_m, "num_heads", 0) or 0)
+    num_kv_heads = int(getattr(attn_m, "num_kv_heads", 0) or 0)
+    head_dim = int(getattr(attn_m, "head_dim", 0) or 0)
+    q_size = int(getattr(attn_m, "q_size", 0) or 0)
+    q_per_kv = (num_heads // num_kv_heads) if num_kv_heads > 0 else 0
+    can_5d_gate = (
+        num_kv_heads >= 1
+        and num_heads >= 2
+        and head_dim >= _COL_ALIGN
+        and head_dim % _COL_ALIGN == 0
+        and num_heads % num_kv_heads == 0
+        and q_per_kv >= 2
+        and q_per_kv % 2 == 0
+        and num_heads * head_dim == o_in_dim
+        and q_size == o_in_dim
+        and 128 * o_in_dim * 14 <= _VMEM_BUDGET_BYTES
+        and not bool(getattr(attn_m, "use_fused_qk_norm_rope_gate", False))
+    )
     sigmoid_gate_op = _get_sigmoid_gate_op()
+    sigmoid_gate_5d_op = _get_sigmoid_gate_5d_op() if can_5d_gate else None
     fp8_dot_op = _get_fp8_dot_op()
 
     def _fused_attn_forward(
@@ -1019,7 +1158,21 @@ def _wrap_gqa_output_proj(attn: torch.nn.Module, min_rows: int) -> bool:
             and gate.shape == attn_output.shape
             and gate.dtype == torch.bfloat16
         ):
-            xq, xs = sigmoid_gate_op(attn_output, gate)
+            if (
+                sigmoid_gate_5d_op is not None
+                and attn_output.shape[0] >= _COL_ALIGN
+                and attn_output.shape[0] % _COL_ALIGN == 0
+                and qkv.ndim == 2
+                and qkv.shape[0] == attn_output.shape[0]
+                and qkv.shape[1] >= 2 * o_in_dim
+                and qkv.shape[1] % _COL_ALIGN == 0
+                and qkv.dtype == torch.bfloat16
+            ):
+                xq, xs = sigmoid_gate_5d_op(
+                    attn_output, qkv, num_kv_heads, q_per_kv, head_dim
+                )
+            else:
+                xq, xs = sigmoid_gate_op(attn_output, gate)
             out = fp8_dot_op(xq, xs, o_proj_m.weight, o_proj_m.weight_scale)
             if reduce_results:
                 out = tensor_model_parallel_all_reduce(out)

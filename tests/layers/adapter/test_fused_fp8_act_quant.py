@@ -352,3 +352,99 @@ def test_gdn_and_gqa_output_proj_guards_and_modes(monkeypatch):
     assert getattr(root2.mlp, "_tpu_fused_fp8_wrapped", False)
     assert getattr(root2.gdn, "_tpu_fused_fp8_out_wrapped", False)
     assert getattr(root2.gqa, "_tpu_fused_fp8_out_wrapped", False)
+
+
+def test_gqa_5d_gate_dispatch_and_guards(monkeypatch):
+    def _make_gqa(
+        *,
+        num_heads: int = 12,
+        num_kv_heads: int = 2,
+        head_dim: int = 256,
+        q_size: int | None = None,
+        fused_rope_gate: bool = False,
+    ):
+        class Qwen3NextAttention(torch.nn.Module):
+            pass
+
+        in_dim = num_heads * head_dim
+        kv_dim = num_kv_heads * head_dim
+        attn = Qwen3NextAttention()
+        attn.attn_output_gate = True
+        attn.num_heads = num_heads
+        attn.num_kv_heads = num_kv_heads
+        attn.head_dim = head_dim
+        attn.q_size = in_dim if q_size is None else q_size
+        attn.use_fused_qk_norm_rope_gate = fused_rope_gate
+        attn.qkv_proj = lambda x: (
+            torch.zeros((x.shape[0], 2 * in_dim + 2 * kv_dim), dtype=x.dtype),
+            None,
+        )
+        attn._project_qkv_gate = lambda qkv, pos: (
+            torch.zeros((qkv.shape[0], in_dim), dtype=qkv.dtype),
+            None,
+            None,
+            torch.zeros((qkv.shape[0], in_dim), dtype=qkv.dtype),
+        )
+        attn.attn = lambda q, k, v: q
+        attn.o_proj = _fake_linear(RowParallelLinear, in_dim, 256)
+        attn.forward = lambda positions, hidden_states: hidden_states
+        return attn
+
+    calls_2d, calls_5d = [], []
+    monkeypatch.setattr(
+        mod,
+        "_get_sigmoid_gate_op",
+        lambda: (
+            lambda a, g: (
+                calls_2d.append(a.shape[0]),
+                (
+                    torch.zeros_like(a, dtype=torch.float8_e4m3fn),
+                    torch.ones(a.shape[0]),
+                ),
+            )[1]
+        ),
+    )
+    monkeypatch.setattr(
+        mod,
+        "_get_sigmoid_gate_5d_op",
+        lambda: (
+            lambda a, qkv, nkv, qpk, hd: (
+                calls_5d.append((a.shape[0], qkv.shape[1], nkv, qpk, hd)),
+                (
+                    torch.zeros_like(a, dtype=torch.float8_e4m3fn),
+                    torch.ones(a.shape[0]),
+                ),
+            )[1]
+        ),
+    )
+    monkeypatch.setattr(
+        mod,
+        "_get_fp8_dot_op",
+        lambda: (
+            lambda xq, xs, w, ws: torch.zeros(
+                (xq.shape[0], w.shape[1]), dtype=torch.bfloat16
+            )
+        ),
+    )
+
+    # TP=2 (12Q/2KV, hd=256): M=256 takes 5-D path; M=192 falls back to 2-D
+    gqa = _make_gqa()
+    assert mod._wrap_gqa_output_proj(gqa, min_rows=128)
+    gqa(torch.zeros(256), torch.zeros((256, 256), dtype=torch.bfloat16))
+    gqa(torch.zeros(192), torch.zeros((192, 256), dtype=torch.bfloat16))
+    assert calls_5d == [(256, 7168, 2, 6, 256)]
+    assert calls_2d == [192]
+
+    # Guarded configs (odd q_per_kv, fused Triton rope+gate, mismatched q_size) use 2-D
+    for bad_kw in (
+        {"num_heads": 6, "num_kv_heads": 2},
+        {"fused_rope_gate": True},
+        {"q_size": 1024},
+    ):
+        calls_2d.clear()
+        calls_5d.clear()
+        g = _make_gqa(**bad_kw)
+        assert mod._wrap_gqa_output_proj(g, min_rows=128)
+        g(torch.zeros(128), torch.zeros((128, 256), dtype=torch.bfloat16))
+        assert calls_5d == []
+        assert calls_2d == [128]
