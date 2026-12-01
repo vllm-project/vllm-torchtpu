@@ -634,7 +634,6 @@ def fused_conv1d_gdn(
 
     qkv_raw, b_raw, a_raw = qkv, b, a
     raw_act_dtype = jnp.dtype(qkv_raw.dtype)
-    assert a_raw.dtype == b_raw.dtype == qkv_raw.dtype
 
     # Step 1: Validate inputs.
     is_kda = attention_mode == config.AttentionMode.KDA
@@ -971,6 +970,7 @@ def fused_conv1d_gdn(
     can_2d_per_seq = (
         not batched_only
         and not is_kda
+        and batch_padding_size == 0
         and padded_batch_size >= 1024
         and d_k % num_lanes == 0
         and d_v % num_lanes == 0
@@ -979,6 +979,7 @@ def fused_conv1d_gdn(
         and padded_batch_size % row_align_2d == 0
         and jnp.dtype(compute_precision) == jnp.float32
         and raw_act_dtype in (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float32))
+        and a_raw.dtype == b_raw.dtype == qkv_raw.dtype
     )
 
     if can_2d_per_seq:
@@ -992,7 +993,14 @@ def fused_conv1d_gdn(
         )
         if prefill_ckpt_offsets is not None:
             starts_ok = jnp.logical_and(
-                starts_ok, jnp.all((prefill_ckpt_offsets % row_align_2d) == 0)
+                starts_ok,
+                jnp.all(
+                    jnp.where(
+                        prefill_ckpt_offsets >= 0,
+                        (prefill_ckpt_offsets % row_align_2d) == 0,
+                        True,
+                    )
+                ),
             )
         use_2d_runtime = jnp.logical_and(
             jnp.logical_and(distribution[0] == 0, distribution[-1] > 0), starts_ok
