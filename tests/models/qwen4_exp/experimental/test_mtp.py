@@ -432,6 +432,7 @@ def test_ple_rollback_selects_last_accepted_window():
 def test_ngram_context_reads_device_verified_tokens():
     from vllm_torchtpu.models.qwen4_exp.experimental.inputs import (
         merge_recent_ngram_context,
+        pack_recent_record,
     )
 
     # Previous step: request at row 1 had context 10 (tokens 8, 9 before it)
@@ -440,6 +441,7 @@ def test_ngram_context_reads_device_verified_tokens():
     tokens[1] = torch.tensor([8, 9, 50, 51, 52, 53])
     recent_context = torch.tensor([0, 10, 0])
     lengths = torch.tensor([0, 4, 0])
+    recent = pack_recent_record(tokens, recent_context, lengths)
     # The host store still holds placeholders (-1) past position 10.
     for accepted, expected in [(0, [9, 50]), (1, [50, 51]), (2, [51, 52])]:
         context = torch.tensor([10 + accepted + 1, 4])
@@ -447,7 +449,7 @@ def test_ngram_context_reads_device_verified_tokens():
         if accepted == 0:
             host[0] = torch.tensor([9, -1])
         merged = merge_recent_ngram_context(
-            host, tokens, recent_context, lengths, torch.tensor([1, -1]), context
+            host, recent, torch.tensor([1, -1]), context
         )
         assert merged[0].tolist() == expected
         assert merged[1].tolist() == [2, 3]  # no previous record: host value
