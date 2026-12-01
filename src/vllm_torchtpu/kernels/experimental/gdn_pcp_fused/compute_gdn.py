@@ -30,7 +30,7 @@ def l2_norm(x: jax.Array, eps: float = 1e-6) -> jax.Array:
     return x / norm
 
 
-def get_mask_dtype(dtype: jnp.dtype) -> jnp.dtype:
+def get_mask_dtype(dtype: jnp.dtype) -> jax.typing.DTypeLike:
     match jnp.dtype(dtype).itemsize:
         case 4:
             return jnp.int32
