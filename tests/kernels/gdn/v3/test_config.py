@@ -269,6 +269,7 @@ class QkvPadScratchTest(parameterized.TestCase):
         mock_logger = mock.MagicMock()
         with (
             use_abstract_mesh(mesh),
+            mock.patch.object(wrapper.envs, "TPU_ENABLE_GDN_DYNAMIC_TILING", False),
             mock.patch.object(wrapper, "logger", new=mock_logger),
         ):
             jaxpr_str = str(
