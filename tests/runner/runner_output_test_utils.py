@@ -267,6 +267,7 @@ def step_runner(chunks, bucket, forward_model, **overrides):
         _dp_coordinated_step=lambda *_args, **_kwargs: (bucket, len(chunks)),
         _dp_local_prompt_logprob_rows=lambda _so: 0,
         _dp_step_prompt_logprob_rows=0,
+        _any_draft_prefill=lambda _so: False,
         _thinking_budget=None,
         _dp_num_tokens_across_dp=lambda _n: None,
         supports_mm_inputs=False,
