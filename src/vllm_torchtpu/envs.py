@@ -28,6 +28,7 @@ if TYPE_CHECKING:
     TPU_DEEPSEEK_V41_REUSE_WINDOW_STARTS: bool = True
     TPU_DEEPSEEK_V41_INDEXER_WIDTH_RUNGS: list[int] = []
     TPU_DEEPSEEK_V41_INDEXER_TILE_SPLIT: bool = False
+    TPU_DEEPSEEK_V41_PACKED_WRITE_WINDOWS: bool = False
     TPU_DEEPSEEK_V41_MHC_RESIDENT_GATES: bool = True
     TPU_DEEPSEEK_V41_MHC_EARLY_PREP: bool = True
     TPU_DEEPSEEK_V41_MHC_SHIFTED_T16: bool = True
@@ -618,6 +619,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # of once per 6-query tile. Bit-identical scores. Default off until measured.
     "TPU_DEEPSEEK_V41_INDEXER_TILE_SPLIT": env_bool(
         "TPU_DEEPSEEK_V41_INDEXER_TILE_SPLIT", default=False
+    ),
+    # FP8 indexer cache writes (write_packed_pages): when a page's new records
+    # have consecutive columns, as in a prefill chunk, write each 128-record
+    # window of values with one lane rotation and a masked select instead of
+    # one page-wide update per record. Same page contents (bit-exact).
+    # Default off until measured.
+    "TPU_DEEPSEEK_V41_PACKED_WRITE_WINDOWS": env_bool(
+        "TPU_DEEPSEEK_V41_PACKED_WRITE_WINDOWS", default=False
     ),
     "TPU_DEEPSEEK_V41_INDEXER_WIDTH_RUNGS": lambda: [
         int(v)

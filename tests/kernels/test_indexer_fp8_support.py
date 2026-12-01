@@ -57,10 +57,21 @@ def test_layout_contract_fallback(monkeypatch, change):
     assert not prepare.supports_sorted_fp8(banks, records, keys, page)
 
 
+@pytest.mark.parametrize("windows", [False, True])
 @pytest.mark.parametrize("page_size", [128, 256])
-@pytest.mark.parametrize(("tokens", "invalid"), [(128, False), (288, True)])
-def test_sorted_write_matches_native(monkeypatch, page_size, tokens, invalid):
-    """The fused writer (interpreted) is bitwise the native writer."""
+@pytest.mark.parametrize(
+    ("tokens", "invalid", "chunk"),
+    [(128, False, False), (288, True, False), (512, False, True), (288, True, True)],
+)
+def test_sorted_write_matches_native(
+    monkeypatch, page_size, tokens, invalid, chunk, windows
+):
+    """The fused writer (interpreted) is bitwise the native writer.
+
+    `chunk` writes consecutive records from an unaligned start, as a prefill
+    chunk does, which the window merge (TPU_DEEPSEEK_V41_PACKED_WRITE_WINDOWS)
+    writes by lane rotation; random records take its per-record merge.
+    """
     import functools
 
     import numpy as np
@@ -78,6 +89,7 @@ def test_sorted_write_matches_native(monkeypatch, page_size, tokens, invalid):
         lambda *a, **k: write(*a, **{**k, "interpret": True}),
     )
     monkeypatch.setattr(cache, "supports_sorted_fp8", lambda *a: True)
+    monkeypatch.setenv("TPU_DEEPSEEK_V41_PACKED_WRITE_WINDOWS", "1" if windows else "0")
     rng = np.random.default_rng(page_size + tokens)
     rows = (33 * page_size + 127) // 128
     pages, stride, offset = 8, rows + 1, 3
@@ -87,7 +99,10 @@ def test_sorted_write_matches_native(monkeypatch, page_size, tokens, invalid):
         for n in (split, offset + pages * stride + 5 - split)
     )
     layout = cache.PackedFP8Layout(pages, stride, offset, page_size)
-    records = rng.choice(pages * page_size, tokens, replace=False)
+    if chunk:
+        records = 37 + np.arange(tokens)
+    else:
+        records = rng.choice(pages * page_size, tokens, replace=False)
     if invalid:
         records[: tokens // 4] = -1
     records = jnp.asarray(records, jnp.int32)

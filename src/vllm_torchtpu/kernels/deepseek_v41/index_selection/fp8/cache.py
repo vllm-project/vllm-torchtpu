@@ -14,6 +14,8 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu import envs
+
 from .prepare import prepare_sorted_fp8, supports_sorted_fp8
 
 PAGE_RECORDS = 128
@@ -271,6 +273,13 @@ def _write_sorted_packed_pages(
     total_rows = sum(bank.shape[0] for bank in banks)
     batch = min(count, PACKED_FP8_WRITE_BATCH)
 
+    # Whole-window merge for pages that hold whole multiples of a page row
+    # (TPU_DEEPSEEK_V41_PACKED_WRITE_WINDOWS); other layouts and records
+    # whose columns are not consecutive take the per-record merge.
+    window_merge = (
+        envs.TPU_DEEPSEEK_V41_PACKED_WRITE_WINDOWS and page_size % page_tokens == 0
+    )
+
     def kernel(base_ref, column_ref, value_ref, *refs):
         outputs = refs[len(banks) : 2 * len(banks)]
         pages, sem = refs[2 * len(banks) :]
@@ -359,11 +368,77 @@ def _write_sorted_packed_pages(
                     )
                     return record + 1
 
-                jax.lax.while_loop(
-                    lambda record: base_ref[record] == base_ref[start], update, start
+                if not window_merge:
+                    jax.lax.while_loop(
+                        lambda record: base_ref[record] == base_ref[start],
+                        update,
+                        start,
+                    )
+                    return
+                end = jax.lax.while_loop(
+                    lambda record: base_ref[record] == base_ref[start],
+                    lambda record: record + 1,
+                    start,
+                )
+                # Prefill writes a page's records in ascending, consecutive
+                # columns. Then each 128-record window of values moves to the
+                # page by one lane rotation instead of one update per record.
+                consecutive = jax.lax.fori_loop(
+                    start + 1,
+                    end,
+                    lambda r, ok: ok & (column_ref[r] == column_ref[r - 1] + 1),
+                    jnp.bool_(True),
                 )
 
+                @pl.when(consecutive)
+                def _():
+                    merge_windows(slot, start, end)
+
+                @pl.when(jnp.logical_not(consecutive))
+                def _():
+                    jax.lax.fori_loop(start, end, lambda r, c: (update(r), c)[1], 0)
+
             return carry
+
+        def merge_windows(slot, start, end):
+            """Write records [start, end) with consecutive columns, window by window.
+
+            Record r goes to column c0 + (r - start) of the page, c0 being the
+            first record's column; field f of column c sits in page row
+            f * halves + c // page_tokens at lane c % page_tokens, with halves =
+            page_size // page_tokens. Example with page_size 256: records
+            300..515 starting at column 40 fill columns 40..255 of this page.
+            Value window [256, 384) holds records 256..383 and is rotated by
+            (40 - 300) mod 128 = 124 lanes, so record 300 (window lane 44)
+            lands on lane 40 of the first row half and record 388 (window lane
+            4) on lane 0 of the second row half (column 128).
+            """
+            halves = page_size // page_tokens
+            c0 = column_ref[start]
+            shift = jax.lax.rem(
+                jax.lax.rem(c0 - start, page_tokens) + page_tokens, page_tokens
+            )
+            lane = jax.lax.broadcasted_iota(
+                jnp.int32, (padded_fields, page_tokens), 1
+            )
+
+            def window(w, carry):
+                first_record = pl.multiple_of(w * page_tokens, page_tokens)
+                rotated = pltpu.roll(
+                    value_ref[:, pl.ds(first_record, page_tokens)], shift, axis=1
+                )
+                low = jnp.maximum(start, first_record)
+                high = jnp.minimum(end, first_record + page_tokens)
+                for h in range(halves):
+                    rows = (slot, pl.ds(h, padded_fields, stride=halves), slice(None))
+                    record = start + h * page_tokens + lane - c0
+                    keep = (record >= low) & (record < high)
+                    pages[rows] = jnp.where(keep, rotated, pages[rows])
+                return carry
+
+            jax.lax.fori_loop(
+                start // page_tokens, (end - 1) // page_tokens + 1, window, 0
+            )
 
         each_valid(merge)
         copies(write=True, wait=False)
