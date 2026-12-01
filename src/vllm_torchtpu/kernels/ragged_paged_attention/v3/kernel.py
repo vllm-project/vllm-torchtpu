@@ -21,6 +21,7 @@ during inference.
 
 import functools
 import itertools
+import math
 from enum import Enum
 from typing import Any, cast
 
@@ -424,36 +425,41 @@ def _ragged_paged_attention_kernel_loop(
 
     if bq_all_ref is not None:
         min_shared_pages = max(1, bkv_csz // page_size)
+        shared_sq = static_q_len if static_q_len is not None else 1
 
         @pl.when(seq_idx == start_seq_idx)
         def _detect_shared_prefix_pages():
-            last_seq = jnp.maximum(num_seqs - 1, 0)
+            last_seq = jnp.maximum(end_seq_idx - 1, start_seq_idx)
+            first_p_base = start_seq_idx * pages_per_seq
             can_share = (
                 (num_seqs >= 2)
-                & (num_seqs <= max_num_tokens)
-                & (kv_lens_ref[0] > min_shared_pages * page_size)
-                & (kv_lens_ref[last_seq] > min_shared_pages * page_size)
+                & (cu_q_lens_ref[end_seq_idx] <= max_num_tokens)
                 & (
-                    page_indices_ref[min_shared_pages - 1]
+                    kv_lens_ref[start_seq_idx]
+                    >= min_shared_pages * page_size + shared_sq
+                )
+                & (kv_lens_ref[last_seq] >= min_shared_pages * page_size + shared_sq)
+                & (
+                    page_indices_ref[first_p_base + min_shared_pages - 1]
                     == page_indices_ref[last_seq * pages_per_seq + min_shared_pages - 1]
                 )
             )
 
             @pl.when(can_share)
             def _scan_shared_pages():
-                sem_ids_ref[3] = (kv_lens_ref[0] - 1) // page_size
+                sem_ids_ref[3] = (kv_lens_ref[start_seq_idx] - shared_sq) // page_size
 
-                @pl.loop(1, num_seqs)
+                @pl.loop(start_seq_idx + 1, end_seq_idx)
                 def _min_kv_loop(s):
                     sem_ids_ref[3] = jnp.minimum(
-                        sem_ids_ref[3], (kv_lens_ref[s] - 1) // page_size
+                        sem_ids_ref[3], (kv_lens_ref[s] - shared_sq) // page_size
                     )
 
                 @pl.loop(0, sem_ids_ref[3])
                 def _check_p_loop(p):
-                    p0 = page_indices_ref[p]
+                    p0 = page_indices_ref[first_p_base + p]
 
-                    @pl.loop(1, num_seqs)
+                    @pl.loop(start_seq_idx + 1, end_seq_idx)
                     def _check_s_loop(s):
                         sem_ids_ref[3] = jnp.where(
                             page_indices_ref[s * pages_per_seq + p] == p0,
@@ -463,7 +469,7 @@ def _ragged_paged_attention_kernel_loop(
 
                 shared_p = (
                     sem_ids_ref[3]
-                    if page_size % 128 == 0
+                    if (page_size % 128 == 0 and bkv_csz >= page_size)
                     else (sem_ids_ref[3] // min_shared_pages) * min_shared_pages
                 )
                 sem_ids_ref[3] = jnp.where(shared_p >= min_shared_pages, shared_p, 0)
@@ -1356,10 +1362,10 @@ def _ragged_paged_attention_kernel_loop(
 
                 @pl.when(shared_pages > 0)
                 def _init_from_shared_decode():
-                    s_slice = pl.ds(
-                        seq_idx * num_q_heads_per_kv_head, num_q_heads_per_kv_head
-                    )
-                    d_slice = pl.ds(0, num_q_heads_per_kv_head)
+                    tok_start = q_start + bq_idx * actual_bq_sz
+                    n_rows = actual_bq_sz * num_q_heads_per_kv_head
+                    s_slice = pl.ds(tok_start * num_q_heads_per_kv_head, n_rows)
+                    d_slice = pl.ds(0, n_rows)
                     for kh in range(actual_num_kv_heads):
                         l_ref.at[kh, d_slice][...] = l_all_ref.at[kh, s_slice][
                             ...
@@ -1642,7 +1648,11 @@ def _ragged_paged_attention_kernel_loop(
                                 _async_copy(
                                     cache_hbm_ref.at[
                                         pl.ds(
-                                            page_indices_ref[sb_idx * bkv_p + i]
+                                            page_indices_ref[
+                                                start_seq_idx * pages_per_seq
+                                                + sb_idx * bkv_p
+                                                + i
+                                            ]
                                             * page_size,
                                             page_size,
                                         )
@@ -1704,6 +1714,10 @@ def _ragged_paged_attention_kernel_loop(
                     _fetch_shared_bkv(sb_idx, bkv_sem_idx, cur_num_p, wait=True)
 
                     cur_num_loops = (cur_num_p * page_size) // bkv_csz
+                    shared_bq_csz = math.gcd(
+                        max_num_tokens,
+                        max(1, mxu_col_size // num_q_heads_per_kv_head),
+                    )
 
                     @pl.when(cur_num_loops == bkv_sz // bkv_csz)
                     def _shared_full_bkv():
@@ -1716,7 +1730,7 @@ def _ragged_paged_attention_kernel_loop(
                             q_vmem_ref=bq_all_ref,
                             q_buf_sz=max_num_tokens,
                             cur_bq_sz=max_num_tokens,
-                            cur_bq_csz=max_num_tokens,
+                            cur_bq_csz=shared_bq_csz,
                             l_vmem_ref=l_all_ref,
                             m_vmem_ref=m_all_ref,
                             acc_vmem_ref=acc_all_ref,
@@ -1736,7 +1750,7 @@ def _ragged_paged_attention_kernel_loop(
                                 q_vmem_ref=bq_all_ref,
                                 q_buf_sz=max_num_tokens,
                                 cur_bq_sz=max_num_tokens,
-                                cur_bq_csz=max_num_tokens,
+                                cur_bq_csz=shared_bq_csz,
                                 l_vmem_ref=l_all_ref,
                                 m_vmem_ref=m_all_ref,
                                 acc_vmem_ref=acc_all_ref,
@@ -1744,7 +1758,7 @@ def _ragged_paged_attention_kernel_loop(
                                 skip_kv_mask=True,
                             )
                         )
-                        if page_size % 8 == 0:
+                        if page_size % 8 == 0 and bkv_csz >= page_size:
                             rem_p_start = cur_num_loops * (bkv_csz // page_size)
                             pl.loop(rem_p_start, cur_num_p, unroll=False)(
                                 lambda p_idx: _run_attention_loop(
@@ -1756,7 +1770,7 @@ def _ragged_paged_attention_kernel_loop(
                                     q_vmem_ref=bq_all_ref,
                                     q_buf_sz=max_num_tokens,
                                     cur_bq_sz=max_num_tokens,
-                                    cur_bq_csz=max_num_tokens,
+                                    cur_bq_csz=shared_bq_csz,
                                     l_vmem_ref=l_all_ref,
                                     m_vmem_ref=m_all_ref,
                                     acc_vmem_ref=acc_all_ref,
@@ -2521,9 +2535,7 @@ def ragged_paged_attention(
             bkv_stride += 1
 
         acc_dtype = (
-            jnp.float32
-            if (case == RpaCase.DECODE or bkv_csz < 800)
-            else out_dtype
+            jnp.float32 if (case == RpaCase.DECODE or bkv_csz < 800) else out_dtype
         )
 
         double_buf_vmem_bytes = get_vmem_estimate_bytes(
@@ -2571,12 +2583,39 @@ def ragged_paged_attention(
             * 32,
             8,
         )
+        shared_base_vmem_bytes = (
+            get_vmem_estimate_bytes(
+                actual_num_kv_heads,
+                aligned_q_per_kv,
+                actual_head_dim,
+                bq_sz,
+                bkv_sz,
+                q.dtype,
+                kv_cache.dtype,
+                acc_dtype,
+            )
+            if pad_q_for_shared
+            else double_buf_vmem_bytes
+        )
+        is_shared_static_verify = (
+            case == RpaCase.PREFILL
+            and static_q_len is not None
+            and 2 <= static_q_len <= 8
+            and 2 * static_q_len <= max_num_tokens <= 64
+            and bq_sz >= static_q_len
+        )
         enable_shared_decode = (
             share_decode_prefix
-            and case == RpaCase.DECODE
             and sliding_window is None
-            and max_num_tokens * aligned_q_per_kv <= mxu_col_size
-            and 4 * (double_buf_vmem_bytes + shared_decode_vmem_bytes)
+            and bkv_csz >= page_size
+            and (
+                (
+                    case == RpaCase.DECODE
+                    and max_num_tokens * aligned_q_per_kv <= mxu_col_size
+                )
+                or is_shared_static_verify
+            )
+            and 4 * (shared_base_vmem_bytes + shared_decode_vmem_bytes)
             <= 3 * vmem_limit_bytes
         )
         if enable_shared_decode and pad_q_for_shared:

@@ -293,3 +293,82 @@ def test_static_q_len_and_active_bq_chunks_subrange():
         assert not np.isnan(out_f32).any()
         rel_l2 = np.linalg.norm(out_f32 - ref_f32) / (np.linalg.norm(ref_f32) + 1e-12)
         assert rel_l2 < 0.01, f"use_static={use_static} rel_l2={rel_l2:.6f}"
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("break_seq", [None, 3])
+def test_shared_prefix_static_verify_parity_and_xtalk(break_seq):
+    """High-logit-variance q_scale=None parity for shared-prefix static verify,
+    including an odd leading 1-token decode segment and mid-batch prefix break."""
+    import jax
+    import numpy as np
+
+    if jax.default_backend() != "tpu":
+        pytest.skip("Requires TPU backend.")
+    nd, nv, kp1, page = 1, 7, 4, 256
+    ns, mnt = nd + nv, 32
+    kv_lens = [300] + [page * 4 + 13 + i * 7 for i in range(nv)]
+    qlens = [1] * nd + [kp1] * nv
+    total_tok = sum(qlens)
+    pps = max((kl + page - 1) // page for kl in kv_lens)
+    sm_scale = 256**-0.5
+    rng = np.random.default_rng(29)
+    q_np = rng.standard_normal((mnt, 12, 256)).astype(np.float32)
+    k_np = rng.standard_normal((mnt, 2, 256)).astype(np.float32)
+    v_np = (rng.standard_normal((mnt, 2, 256)) * 0.5).astype(np.float32)
+    q_np[:total_tok, :, :16] += np.linspace(-1.5, 1.5, total_tok)[:, None, None]
+    k_np[:total_tok, :, :16] += np.linspace(1.5, -1.5, total_tok)[:, None, None]
+    pidx = np.zeros(ns * pps, dtype=np.int32)
+    shared_pages = 3
+    nxt = shared_pages
+    for s in range(ns):
+        for p in range(pps):
+            if s >= nd and p < shared_pages and s != break_seq:
+                pidx[s * pps + p] = p
+            else:
+                pidx[s * pps + p] = nxt
+                nxt += 1
+    c_shape = rpa_v3.get_kv_cache_shape(nxt + 2, page, 2, 256, jnp.float8_e4m3fn)
+    c_np = (rng.standard_normal(c_shape) * 0.9).astype(np.float32)
+    c_np[: nxt + 2, 0, :, :, :16] *= 2.2
+    q = jnp.asarray(q_np, jnp.bfloat16)
+    k = jnp.asarray(k_np, jnp.float8_e4m3fn)
+    v = jnp.asarray(v_np, jnp.float8_e4m3fn)
+    cache = jnp.asarray(c_np, jnp.float8_e4m3fn)
+    kvl = jnp.asarray(kv_lens, jnp.int32)
+    cu = jnp.asarray([0, *np.cumsum(qlens).tolist()], jnp.int32)
+    dist = jnp.asarray([nd, ns, ns], jnp.int32)
+    cp = lambda x: jnp.array(x, copy=True)  # noqa: E731
+    o_off, c_off = rpa_v3.ragged_paged_attention(
+        cp(q),
+        cp(k),
+        cp(v),
+        cp(cache),
+        kvl,
+        jnp.asarray(pidx),
+        cu,
+        dist,
+        sm_scale=sm_scale,
+        chunk_prefill_size=kp1,
+        share_decode_prefix=False,
+    )
+    o_on, c_on = rpa_v3.ragged_paged_attention(
+        cp(q),
+        cp(k),
+        cp(v),
+        cp(cache),
+        kvl,
+        jnp.asarray(pidx),
+        cu,
+        dist,
+        sm_scale=sm_scale,
+        chunk_prefill_size=kp1,
+        share_decode_prefix=True,
+    )
+    np.testing.assert_array_equal(
+        np.asarray(o_on[:total_tok], np.float32),
+        np.asarray(o_off[:total_tok], np.float32),
+    )
+    np.testing.assert_array_equal(
+        np.asarray(c_on, np.float32), np.asarray(c_off, np.float32)
+    )
