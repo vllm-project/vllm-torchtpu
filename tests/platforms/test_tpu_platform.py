@@ -1479,7 +1479,7 @@ class TestForwardKnobsToRayDpActors:
         monkeypatch.setenv("TPU_EXPERT_PLACEMENT", "/tmp/placement.json")
         # In additional_env_vars, and only in the registry.
         monkeypatch.setenv("TPU_MOE_SKIP_PADDED_TOKENS", "1")
-        monkeypatch.setenv("TPU_KV_SHM_POOL_GB", "64")
+        monkeypatch.setenv("TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", "1")
         # Written by this package only as a default: the operator's size wins.
         monkeypatch.setenv("TPU_PREMAPPED_BUFFER_SIZE", str(8 << 30))
         # Computed again in every process.
@@ -1498,7 +1498,7 @@ class TestForwardKnobsToRayDpActors:
         assert names.count("TPU_EXPERT_PLACEMENT") == 1
         for forwarded in (
             "TPU_MOE_SKIP_PADDED_TOKENS",
-            "TPU_KV_SHM_POOL_GB",
+            "TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL",
             "TPU_PREMAPPED_BUFFER_SIZE",
         ):
             assert forwarded in names
@@ -1580,18 +1580,15 @@ class TestForwardKnobsToRayDpActors:
             "TPU_KV_TRANSFER_PORT",
             "TPU_RAIDEN_RESHARD_PORT_BASE",
             "TPU_RAIDEN_STORE_DISPATCH_PORT_BASE",
-            "TPU_SIDE_CHANNEL_PORT",
             # One address or id for the whole deployment.
             "TPU_RAIDEN_CONTROLLER_ADDRESS",
             "TPU_RAIDEN_ENGINE_ID",
             "TPU_RAIDEN_JOB_NAME",
             # Settings that only match the pattern: backend selectors, the
-            # transport choice, a mesh flag, a tracer level, per-host sizing
-            # configured once.
+            # transport choice, a mesh flag, a tracer level.
             "HOST_TRACER_LEVEL",
             "TPU_BACKEND_TYPE",
             "TPU_KV_RESHARD_TRANSPORT",
-            "TPU_KV_SHM_POOL_GB",
             "TPU_MULTIHOST_BACKEND",
             "TPU_PCP_TOPOLOGY_AWARE_MESH",
             "VLLM_TPU_DEVICE_ORDER",
@@ -1612,6 +1609,8 @@ class TestForwardKnobsToRayDpActors:
             f"test's same_on_every_host: {unreviewed}"
         )
         assert not same_on_every_host & TpuPlatform._NOT_FORWARDED_ENV_VARS
+        # A name dropped from the registry must leave this list too.
+        assert same_on_every_host <= TpuPlatform.known_env_var_names()
 
     def test_the_exclusion_set_has_no_stale_names(self):
         stale = TpuPlatform._NOT_FORWARDED_ENV_VARS - TpuPlatform.known_env_var_names()

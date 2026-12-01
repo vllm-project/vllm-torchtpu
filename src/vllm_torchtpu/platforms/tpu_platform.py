@@ -792,7 +792,6 @@ class TpuPlatform(Platform):
             "TPU_LIBRARY_PATH",
             "TPU_LOCAL_RANK_OFFSET",
             "TPU_NAME",
-            "TPU_NODE_ID",
             "TPU_RAIDEN_ADVERTISE_HOST",
             "TPU_WORKER_ID",
             # Computed by this package in each process: ranks, rendezvous,
