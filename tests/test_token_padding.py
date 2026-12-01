@@ -239,3 +239,19 @@ def test_valid_tokens_allocation_is_gated_by_track_valid_tokens():
     finally:
         token_padding.set_padding_state(None)
     assert token_padding.get_local_valid_tokens() is None
+
+
+def test_padding_of_rows_sees_the_selected_rows():
+    from vllm_torchtpu.layers.adapter import token_padding
+
+    state = token_padding.TokenPaddingState.create(8, "cpu")
+    token_padding.set_padding_state(state)
+    try:
+        state.update(5, 8)
+        rows = torch.tensor([7, 0, 6, 1])
+        with token_padding.padding_of_rows(lambda mask: mask[rows]):
+            inner = token_padding._padding_state.get_local_padding_mask(4)
+            assert inner.tolist() == [True, False, True, False]
+        assert token_padding._padding_state is state
+    finally:
+        token_padding.set_padding_state(None)
