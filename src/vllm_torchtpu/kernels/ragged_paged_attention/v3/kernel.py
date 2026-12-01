@@ -1127,12 +1127,145 @@ def _ragged_paged_attention_kernel_loop(
                 l_vmem_ref.at[*lm_slice][...] = l_val.astype(l_vmem_ref.dtype)
                 acc_vmem_ref.at[*lm_slice][...] = acc_val.astype(acc_vmem_ref.dtype)
 
+            def _run_vreg_bq_chunks_tiled(kv_head_idx, chunk_start, chunk_cnt):
+                bq_cs = [
+                    load_bq(
+                        bq_sem_idx,
+                        kv_head_idx,
+                        (chunk_start + offset) * cur_bq_csz,
+                        cur_bq_csz,
+                        q_vmem_ref=q_vmem_ref,
+                        q_buf_sz=q_buf_sz,
+                    )
+                    for offset in range(chunk_cnt)
+                ]
+                lm_slices = [
+                    (
+                        kv_head_idx,
+                        pl.ds(
+                            (chunk_start + offset)
+                            * cur_bq_csz
+                            * num_q_heads_per_kv_head,
+                            cur_bq_csz * num_q_heads_per_kv_head,
+                        ),
+                    )
+                    for offset in range(chunk_cnt)
+                ]
+                m_vals = [m_vmem_ref.at[*sl][...].astype(out_dtype) for sl in lm_slices]
+                l_vals = [l_vmem_ref.at[*sl][...].astype(out_dtype) for sl in lm_slices]
+                acc_vals = [
+                    acc_vmem_ref.at[*sl][...].astype(out_dtype) for sl in lm_slices
+                ]
+                prev_p = None
+                prev_v = None
+                prev_c = -1
+                prev_exp_m_diff = None
+                for idx in indices:
+                    bkv_start = idx * step_bkv_csz
+                    bk_c, bv_c = load_bkv(
+                        bkv_sem_idx,
+                        kv_head_idx,
+                        bkv_start,
+                        step_bkv_csz,
+                    )
+                    k_mask = None
+                    if mask_last_chunk and idx == indices[-1]:
+                        max_kv_len = pages_per_seq * page_size
+                        int_ty = (
+                            jnp.int16
+                            if (
+                                get_dtype_packing(q_dtype) != 1
+                                and get_tpu_version() >= 6
+                                and max_kv_len <= jnp.iinfo(jnp.int16).max
+                            )
+                            else jnp.int32
+                        )
+                        eff_kv_int = effective_kv_len.astype(int_ty)
+                        k_span = (processed_kv_len + bkv_start).astype(
+                            int_ty
+                        ) + lax.broadcasted_iota(
+                            int_ty, (bq_cs[0].shape[0], bk_c.shape[0]), 1
+                        )
+                        k_mask = k_span < eff_kv_int
+                        v_span = (processed_kv_len + bkv_start).astype(
+                            int_ty
+                        ) + lax.broadcasted_iota(int_ty, bv_c.shape, 0)
+                        bv_c = jnp.where(v_span < eff_kv_int, bv_c, 0.0)
+                    for c_idx in range(chunk_cnt):
+                        s = (
+                            jnp.matmul(
+                                bq_cs[c_idx],
+                                bk_c.T,
+                                preferred_element_type=jnp.float32,
+                            ).astype(out_dtype)
+                            * s_scale
+                        )
+                        if k_mask is not None:
+                            s = jnp.where(k_mask, s, cast(float, mask_value))
+                        s_rowmax = jnp.max(s, axis=1, keepdims=True)
+                        m_prev = m_vals[c_idx]
+                        m_vals[c_idx] = jnp.maximum(m_prev, s_rowmax)
+                        cur_p = jnp.exp(s - broadcast_minor(m_vals[c_idx], s.shape))
+                        cur_exp_m_diff = jnp.exp(m_prev - m_vals[c_idx])
+                        p_rowsum = jnp.sum(
+                            cur_p, axis=1, keepdims=True, dtype=out_dtype
+                        )
+                        l_vals[c_idx] = cur_exp_m_diff * l_vals[c_idx] + p_rowsum
+                        if prev_p is not None:
+                            pv = jnp.matmul(
+                                prev_p,
+                                prev_v,
+                                preferred_element_type=jnp.float32,
+                            ).astype(out_dtype)
+                            if v_scale is not None:
+                                pv *= v_scale
+                            acc_vals[prev_c] = (
+                                broadcast_minor(prev_exp_m_diff, acc_vals[prev_c].shape)
+                                * acc_vals[prev_c]
+                                + pv
+                            )
+                        prev_p, prev_v, prev_c, prev_exp_m_diff = (
+                            cur_p,
+                            bv_c,
+                            c_idx,
+                            cur_exp_m_diff,
+                        )
+                assert prev_p is not None
+                pv = jnp.matmul(
+                    prev_p,
+                    prev_v,
+                    preferred_element_type=jnp.float32,
+                ).astype(out_dtype)
+                if v_scale is not None:
+                    pv *= v_scale
+                acc_vals[prev_c] = (
+                    broadcast_minor(prev_exp_m_diff, acc_vals[prev_c].shape)
+                    * acc_vals[prev_c]
+                    + pv
+                )
+                for c_idx in range(chunk_cnt):
+                    m_vmem_ref.at[*lm_slices[c_idx]][...] = m_vals[c_idx].astype(
+                        m_vmem_ref.dtype
+                    )
+                    l_vmem_ref.at[*lm_slices[c_idx]][...] = l_vals[c_idx].astype(
+                        l_vmem_ref.dtype
+                    )
+                    acc_vmem_ref.at[*lm_slices[c_idx]][...] = acc_vals[c_idx].astype(
+                        acc_vmem_ref.dtype
+                    )
+
             for kv_head_idx in range(actual_num_kv_heads):
                 if num_bq_chunks == 1:
                     _run_vreg_bq_chunk(0, kv_head_idx)
+                elif num_bq_chunks <= 4 and active_bq_chunks is None:
+                    _run_vreg_bq_chunks_tiled(kv_head_idx, 0, num_bq_chunks)
                 elif num_bq_chunks <= num_sublanes and active_bq_chunks is None:
-                    for c_idx in range(num_bq_chunks):
-                        _run_vreg_bq_chunk(c_idx * cur_bq_csz, kv_head_idx)
+                    for c_start in range(0, num_bq_chunks, 4):
+                        cnt = min(4, num_bq_chunks - c_start)
+                        if cnt == 1:
+                            _run_vreg_bq_chunk(c_start * cur_bq_csz, kv_head_idx)
+                        else:
+                            _run_vreg_bq_chunks_tiled(kv_head_idx, c_start, cnt)
                 else:
                     n_c = (
                         active_bq_chunks
@@ -1721,12 +1854,8 @@ def _ragged_paged_attention_kernel_loop(
 
                     @pl.when(cur_num_loops == bkv_sz // bkv_csz)
                     def _shared_full_bkv():
-                        _run_attention_loop(
-                            range(bkv_sz // bkv_csz),
-                            bkv_sem_idx,
-                            0,
-                            sb_idx * bkv_sz,
-                            shared_kv_len,
+                        n_full = bkv_sz // bkv_csz
+                        shared_loop_kw = dict(
                             q_vmem_ref=bq_all_ref,
                             q_buf_sz=max_num_tokens,
                             cur_bq_sz=max_num_tokens,
@@ -1737,6 +1866,38 @@ def _ragged_paged_attention_kernel_loop(
                             use_causal_mask=False,
                             skip_kv_mask=True,
                         )
+                        if max_num_tokens > 64 and n_full >= 4:
+                            # Process 2 bkv_csz chunks per pl.loop step at
+                            # mnt > 64 to keep VREG spills below 64 MiB VMEM.
+                            n_groups = n_full // 2
+                            pl.loop(0, n_groups, unroll=False)(
+                                lambda g_idx: _run_attention_loop(
+                                    (g_idx * 2, g_idx * 2 + 1),
+                                    bkv_sem_idx,
+                                    0,
+                                    sb_idx * bkv_sz,
+                                    shared_kv_len,
+                                    **shared_loop_kw,
+                                )
+                            )
+                            if n_full % 2 == 1:
+                                _run_attention_loop(
+                                    (n_full - 1,),
+                                    bkv_sem_idx,
+                                    0,
+                                    sb_idx * bkv_sz,
+                                    shared_kv_len,
+                                    **shared_loop_kw,
+                                )
+                        else:
+                            _run_attention_loop(
+                                range(n_full),
+                                bkv_sem_idx,
+                                0,
+                                sb_idx * bkv_sz,
+                                shared_kv_len,
+                                **shared_loop_kw,
+                            )
 
                     @pl.when(cur_num_loops < bkv_sz // bkv_csz)
                     def _shared_partial_bkv():
@@ -2274,11 +2435,14 @@ def get_default_block_sizes(
                     else min(static_q_len, max(1, max_q))
                 )
                 bq_csz = bq_sz
-                decode_vmem_target_bytes = (
-                    13 * 1024 * 1024
-                    if (share_decode_prefix and kv_packing <= 2)
-                    else (14 * 1024 * 1024 if kv_packing >= 4 else 16 * 1024 * 1024)
-                )
+                if share_decode_prefix and 64 < max_num_tokens <= 128:
+                    decode_vmem_target_bytes = 8 * 1024 * 1024
+                elif share_decode_prefix and kv_packing <= 2:
+                    decode_vmem_target_bytes = 13 * 1024 * 1024
+                elif kv_packing >= 4:
+                    decode_vmem_target_bytes = 14 * 1024 * 1024
+                else:
+                    decode_vmem_target_bytes = 16 * 1024 * 1024
                 peak_bkv = (
                     decode_vmem_target_bytes
                     * kv_packing
@@ -2601,7 +2765,7 @@ def ragged_paged_attention(
             case == RpaCase.PREFILL
             and static_q_len is not None
             and 2 <= static_q_len <= 8
-            and 2 * static_q_len <= max_num_tokens <= 64
+            and 2 * static_q_len <= max_num_tokens <= 128
             and bq_sz >= static_q_len
         )
         enable_shared_decode = (
@@ -2811,32 +2975,49 @@ def ragged_paged_attention(
             "bkv_csz": block_sizes[3],
         }
 
+    # Skip empty case launches (e.g. empty RPAd / RPAm during static-verify decode)
+    # without altering numerical outputs.
     # Decode-only
-    q, kv_cache = run_rpa_kernel(
-        q,
-        kv_cache,
-        **_prepare_block_sizes(d_block_sizes, RpaCase.DECODE),
-        static_q_len=1,
-        case=RpaCase.DECODE,
+    q, kv_cache = jax.lax.cond(
+        distribution[0] > 0,
+        lambda args: run_rpa_kernel(
+            args[0],
+            args[1],
+            **_prepare_block_sizes(d_block_sizes, RpaCase.DECODE),
+            static_q_len=1,
+            case=RpaCase.DECODE,
+        ),
+        lambda args: args,
+        (q, kv_cache),
     )
     if chunk_prefill_size is not None:
         # Prefill-only
-        q, kv_cache = run_rpa_kernel(
-            q,
-            kv_cache,
-            **_prepare_block_sizes(
-                p_block_sizes, RpaCase.PREFILL, static_q_len=chunk_prefill_size
+        q, kv_cache = jax.lax.cond(
+            distribution[1] > distribution[0],
+            lambda args: run_rpa_kernel(
+                args[0],
+                args[1],
+                **_prepare_block_sizes(
+                    p_block_sizes, RpaCase.PREFILL, static_q_len=chunk_prefill_size
+                ),
+                static_q_len=chunk_prefill_size,
+                case=RpaCase.PREFILL,
             ),
-            static_q_len=chunk_prefill_size,
-            case=RpaCase.PREFILL,
+            lambda args: args,
+            (q, kv_cache),
         )
     # Mixed
-    q, kv_cache = run_rpa_kernel(
-        q,
-        kv_cache,
-        **_prepare_block_sizes(m_block_sizes, RpaCase.MIXED),
-        static_q_len=None,
-        case=RpaCase.MIXED,
+    q, kv_cache = jax.lax.cond(
+        distribution[2] > distribution[1],
+        lambda args: run_rpa_kernel(
+            args[0],
+            args[1],
+            **_prepare_block_sizes(m_block_sizes, RpaCase.MIXED),
+            static_q_len=None,
+            case=RpaCase.MIXED,
+        ),
+        lambda args: args,
+        (q, kv_cache),
     )
 
     return (

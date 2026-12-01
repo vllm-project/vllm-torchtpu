@@ -372,3 +372,115 @@ def test_shared_prefix_static_verify_parity_and_xtalk(break_seq):
     np.testing.assert_array_equal(
         np.asarray(c_on, np.float32), np.asarray(c_off, np.float32)
     )
+
+
+def test_shared_prefix_static_verify_mnt128_block_sizes():
+    with mock.patch.object(rpa_v3, "get_tpu_version", return_value=7):
+        for kv_dtype, page_size, exp_64, exp_128 in [
+            (jnp.float8_e4m3fn, 1600, 12800, 8000),
+            (jnp.float8_e4m3fn, 1664, 13312, 6656),
+            (jnp.float8_e4m3fn, 1792, 14336, 7168),
+            (jnp.bfloat16, 800, 6400, 4000),
+            (jnp.bfloat16, 1024, 6144, 4096),
+        ]:
+            pps = (262144 + page_size - 1) // page_size
+            common = dict(
+                q_dtype=jnp.bfloat16,
+                kv_dtype=kv_dtype,
+                actual_num_q_heads=12,
+                actual_num_kv_heads=2,
+                head_dim=256,
+                page_size=page_size,
+                max_num_seqs=64,
+                pages_per_seq=pps,
+                case=rpa_v3.RpaCase.PREFILL,
+                share_decode_prefix=True,
+                static_q_len=4,
+            )
+            bs64 = rpa_v3.get_default_block_sizes(max_num_tokens=64, **common)
+            bs128 = rpa_v3.get_default_block_sizes(max_num_tokens=128, **common)
+            bs256 = rpa_v3.get_default_block_sizes(max_num_tokens=256, **common)
+            assert bs64["bkv_sz"] == exp_64
+            assert bs128["bkv_sz"] == exp_128
+            assert bs256["bkv_sz"] == exp_64
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize(
+    ("kv_dtype", "page_size"),
+    [
+        (jnp.float8_e4m3fn, 1664),
+        (jnp.bfloat16, 1024),
+    ],
+)
+def test_shared_prefix_static_verify_mnt128_parity(kv_dtype, page_size):
+    """Bit-exact parity for shared-prefix static verify at mnt=128 (BS=32, K=3)."""
+    import jax
+    import numpy as np
+
+    if jax.default_backend() != "tpu":
+        pytest.skip("Requires TPU backend.")
+    bs, kp1, mnt = 32, 4, 128
+    kv_lens = [page_size * 6 + 11 + i for i in range(bs)]
+    qlens = [kp1] * bs
+    total_tok = sum(qlens)
+    pps = max((kl + page_size - 1) // page_size for kl in kv_lens)
+    sm_scale = 256**-0.5
+    rng = np.random.default_rng(43)
+    q = jnp.asarray(rng.standard_normal((mnt, 12, 256)) * 1.85, jnp.bfloat16)
+    k = jnp.asarray(rng.standard_normal((mnt, 2, 256)) * 1.85, kv_dtype)
+    v = jnp.asarray(rng.standard_normal((mnt, 2, 256)) * 0.5, kv_dtype)
+    shared_pages = 5
+    pidx = np.zeros(64 * pps, dtype=np.int32)
+    nxt = shared_pages
+    for s in range(bs):
+        for p in range(pps):
+            if p < shared_pages:
+                pidx[s * pps + p] = p
+            else:
+                pidx[s * pps + p] = nxt
+                nxt += 1
+    c_shape = rpa_v3.get_kv_cache_shape(nxt + 2, page_size, 2, 256, kv_dtype)
+    cache = jnp.asarray(rng.standard_normal(c_shape) * 1.85, kv_dtype)
+    kvl = jnp.zeros((64,), jnp.int32).at[:bs].set(jnp.asarray(kv_lens, jnp.int32))
+    cu = (
+        jnp.zeros((65,), jnp.int32)
+        .at[1 : bs + 1]
+        .set(jnp.asarray(np.cumsum(qlens), jnp.int32))
+    )
+    cu = cu.at[bs + 1 :].set(total_tok)
+    dist = jnp.asarray([0, bs, bs], jnp.int32)
+    cp = lambda x: jnp.array(x, copy=True)  # noqa: E731
+    o_off, c_off = rpa_v3.ragged_paged_attention(
+        cp(q),
+        cp(k),
+        cp(v),
+        cp(cache),
+        kvl,
+        jnp.asarray(pidx),
+        cu,
+        dist,
+        sm_scale=sm_scale,
+        chunk_prefill_size=kp1,
+        share_decode_prefix=False,
+    )
+    o_on, c_on = rpa_v3.ragged_paged_attention(
+        cp(q),
+        cp(k),
+        cp(v),
+        cp(cache),
+        kvl,
+        jnp.asarray(pidx),
+        cu,
+        dist,
+        sm_scale=sm_scale,
+        chunk_prefill_size=kp1,
+        share_decode_prefix=True,
+    )
+    np.testing.assert_array_equal(
+        np.asarray(o_on[:total_tok], np.float32),
+        np.asarray(o_off[:total_tok], np.float32),
+    )
+    np.testing.assert_array_equal(
+        np.asarray(c_on, np.float32), np.asarray(c_off, np.float32)
+    )
