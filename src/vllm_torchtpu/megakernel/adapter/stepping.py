@@ -17,6 +17,7 @@ step-mix log; plus the runner input shapes a bucket is warmed up with."""
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 import time
 from collections.abc import Sequence
@@ -76,6 +77,7 @@ def _inspect_step_detail(
                 has_slot_read_offsets=has_roff,
                 decode_and_total_reqs=comb_wt,
                 query_start_loc=qsl_host,
+                past_prompt=_prompt_left(runner) is False,
             )
 
     # Fallback for unit tests passing CPU metadata without a full runner instance.
@@ -116,6 +118,19 @@ def _inspect_step_detail(
         fallback_num_seqs=fb_nseq,
         fallback_query_start_loc=qsl_md,
     )
+
+
+def _prompt_left(runner: Any) -> bool | None:
+    """Whether a request of the current chunk still has prompt tokens to
+    compute (host arrays only; `None` when the runner can't tell)."""
+    bctx = getattr(runner, "_attn_metadata_builder_ctx", None)
+    batch = getattr(runner, "input_batch", None)
+    start = getattr(bctx, "start_index", None)
+    if batch is None or start is None:
+        return None
+    lo, hi = int(start), int(start) + int(bctx.num_reqs)
+    done = batch.num_computed_tokens_cpu[lo:hi]
+    return bool((done < batch.num_prompt_tokens[lo:hi]).any())
 
 
 def _default_out_rows(b: int, token_paddings: Sequence[int]) -> int:
@@ -167,6 +182,7 @@ class StepRouting:
     _display_name: str
     _backbone: Any
     _steps: dict[tuple[int, int], StepFn]
+    _token_steps: dict[tuple[int, int], StepFn]
     _bound: bool
     _pending: tuple[Any, ForwardView, StepContext] | None
     _inspect: Any
@@ -192,6 +208,7 @@ class StepRouting:
             self._steps,
             num_tokens,
             self._inspect,
+            _prompt_left(runner),
         )
 
     def can_run(
@@ -206,7 +223,7 @@ class StepRouting:
         ctx = StepContext(input_ids, positions, inputs_embeds, intermediate_tensors)
         return self._route(ctx, runner)
 
-    def _route(self, ctx: StepContext, runner: Any) -> bool:
+    def _route(self, ctx: StepContext, runner: Any, count_stock: bool = True) -> bool:
         self._pending = None
         self.ab_calibrator.last_decision = ("stock_early", "stock")
         if (
@@ -225,7 +242,7 @@ class StepRouting:
         if decision is None:
             return False
         if not decision.eligible:
-            return self._note_step(decision.reason, False)
+            return self._note_step(decision.reason, False) if count_stock else False
         run = self._note_step(decision.reason, True)
         # The A/B calibrator may send an eligible step to the stock arm.
         self._pending = (decision, fwd, ctx) if run else None
@@ -276,6 +293,35 @@ class StepRouting:
                 ctx = StepContext(input_ids, positions)
         return self.program.forward(decision, ctx, fwd)
 
+    def try_greedy_tokens(self, runner: Any, ctx: StepContext) -> torch.Tensor | None:
+        """The step's greedy token ids from the program's token step, or `None`.
+
+        The runner calls this instead of `forward_model` + logits + sampling on
+        a step whose tokens are all greedy with nothing else read from the
+        logits (no logprobs, grammar, penalties or LM head LoRA). `ctx` holds
+        the same `input_ids` / `positions` as for `try_forward`. On `None`
+        (not routed to the program, no token step, the A/B calibrator on, a
+        suppressed run) the runner takes its usual path, which may still route
+        the step through `try_forward`. The tokens are int32, one per row
+        (`[num_reqs * T]`: a verify step's `T` per request), the same on
+        every TP rank, `argmax` of the bf16 logits with ties to the lowest id;
+        the step wrote its KV like the hidden step.
+        """
+        if (
+            not self._token_steps
+            or is_suppressed(runner)
+            or ctx.model_kwargs
+            or self.ab_calibrator.enabled
+            # A declined step is counted by the `try_forward` that follows.
+            or not self._route(ctx, runner, count_stock=False)
+        ):
+            self._pending = None
+            return None
+        decision, fwd, _ = self._pending
+        self._pending = None
+        fwd = dataclasses.replace(fwd, steps=self._token_steps)
+        return self.program.forward_tokens(decision, ctx, fwd)
+
     def try_forward(self, runner: Any, ctx: StepContext) -> tuple[bool, Any]:
         """Try to execute the current forward step on the megakernel.
 
@@ -318,6 +364,9 @@ class StepRouting:
             and callable(getattr(runner, "model", None))
             and not _aux_hidden_layers(self._backbone)
         ):
+            if inputs_embeds is None and getattr(runner, "supports_mm_inputs", False):
+                # A multimodal runner defers embedding to the stock forward.
+                input_ids, inputs_embeds = runner._get_model_inputs(input_ids, None)
             out = runner.model(
                 input_ids=input_ids, positions=positions, inputs_embeds=inputs_embeds
             )

@@ -19,6 +19,7 @@ import logging
 from dataclasses import dataclass
 from typing import Any, ClassVar
 
+import jax.numpy as jnp
 from jax.experimental.pallas import tpu as pltpu
 
 from ...errors import MegakernelConfigError
@@ -26,6 +27,7 @@ from ...exec_spec import ExecSpec, NumericsClass, register_tunables
 from ...fused_io_hook import fused_io
 from ...ops import BF16, F32, FP8, I32, round_up
 from ...pool.config import cache_exec, resolved_max_pages_per_seq
+from .decls import gqa_nai
 
 logger = logging.getLogger(__name__)
 _WARNED_GQA_KEYS: set[tuple[Any, ...]] = set()
@@ -42,8 +44,8 @@ NT = (((1,), (1,)), ((), ()))
 
 # Geometry (layout) requirements, not per-bucket tuning:
 # - KVE views each KV ring stage as `(2, HD // 4, BLK)` u32 rows of the untyped
-#   expert pool; that view is validated for HD == 256 only. Other head dims
-#   keep the separate `kvbuf` ring.
+#   expert pool; that view is validated for fp8 pages with HD == 256 only.
+#   Other pages keep the separate `kvbuf` ring.
 # - GQ sends the partial-softmax `(m | l)` pair as two 128-lane halves of one
 #   HD-wide row of the exchange buffer, so it needs HD == 2 * 128.
 KVE_HD = 256
@@ -92,6 +94,27 @@ class GQAParams:
     rope_fp32: bool = False
     in_scaled: bool = True
     out_scaled: bool = True
+    # Sigmoid output gate: per head `att_in` carries `[q | gate]` columns.
+    GATE: bool = True
+    # Paged KV page dtype (`PoolLayout.page_dtype`).
+    KV_DT: Any = FP8
+    # RoPE cos / sin come per row from the `ROPE_TABLE_INPUT` extra input
+    # instead of `pos_ref`, which then only indexes the KV cache.
+    ROPE_TABLE: bool = False
+    # KV items per dense-ring bank when the KV blocks stream through the dense
+    # weight ring in need order (0: a separate KV ring).
+    KVS_IPT: int = 0
+    NBD: int = 0
+
+    @property
+    def KV_PK(self) -> int:
+        """Page values per 32-bit sublane word (`4 // itemsize`)."""
+        return 4 // jnp.dtype(self.KV_DT).itemsize
+
+    @property
+    def QW(self) -> int:
+        """`att_in` column stride of one Q head (`[q]` or `[q | gate]`)."""
+        return (2 if self.GATE else 1) * self.HD
 
     def qrow(self, b: int) -> tuple[int, int]:
         return b // self.PB, (b % self.PB) * self.nh
@@ -132,6 +155,11 @@ class GQATunables:
         "rope_fp32": "approx",  # float32 vs bfloat16-rounded RoPE intermediates
     }
 
+    def block(self, page_size: int) -> int:
+        """KV tokens per block over `page_size`-token pages: `kv_blk` rounded up
+        to whole pages, since a block streams whole pages."""
+        return round_up(self.kv_blk, page_size)
+
 
 register_tunables("gqa", GQATunables)
 
@@ -144,6 +172,9 @@ def derive_params(
     *,
     in_scaled: bool = True,
     out_scaled: bool = True,
+    output_gate: bool = True,
+    kv_dtype: Any = FP8,
+    rope_table: bool = False,
 ) -> GQAParams:
     """`GQAParams` for geometry `g` under `ex` and the module's tunables `tt`."""
     tiles = ex.resolve_tiles(g)
@@ -157,17 +188,14 @@ def derive_params(
             f"and NH={g.NH} % NKV == 0"
         )
     nh = g.NH // ex.R
-    nai = (2 * nh + 2) * g.HD
+    nai = gqa_nai(nh, g.HD, output_gate)
     G = ex.R // g.NKV
-    BLK = tt.kv_blk
+    paged, ps = cache_exec(ex).paged_kv, cache_exec(ex).page_size
+    if paged and (ps <= 0 or ps % 128 != 0):
+        raise MegakernelConfigError(f"paged_kv requires page_size ({ps}) % 128 == 0")
+    BLK = tt.block(ps) if paged else tt.kv_blk
     PAIR_KV = tt.pair_kv
     NKV = max(tt.nkv, 4) if PAIR_KV else tt.nkv
-    if PAIR_KV and tt.nkv < 4:
-        _warn_gqa_once(
-            ("pair_kv_nkv", tt.nkv),
-            "GQATunables.pair_kv=True raised nkv from %d to 4",
-            tt.nkv,
-        )
     if ex.ctx <= 0 or BLK <= 0 or ex.ctx % BLK != 0 or BLK % 128 != 0:
         raise MegakernelConfigError(
             f"GQA requires ctx ({ex.ctx}) % kv_blk ({BLK}) == 0 and kv_blk % 128 == 0"
@@ -176,14 +204,11 @@ def derive_params(
         raise MegakernelConfigError(
             f"GQATunables.amask must be in {{0, 1, 2, 3, 4}}, got {tt.amask!r}"
         )
-    if cache_exec(ex).paged_kv:
-        if g.HD % 4 != 0:
-            raise MegakernelConfigError(f"paged_kv requires HD % 4 == 0, got HD={g.HD}")
-        ps = cache_exec(ex).page_size
-        if ps <= 0 or ps % 128 != 0 or BLK % ps != 0:
+    kv_pk = 4 // jnp.dtype(kv_dtype).itemsize
+    if paged:
+        if g.HD % kv_pk != 0:
             raise MegakernelConfigError(
-                f"paged_kv requires page_size ({ps}) % 128 == 0 and "
-                f"kv_blk ({BLK}) % page_size == 0"
+                f"paged_kv requires HD % {kv_pk} == 0, got HD={g.HD}"
             )
         npages = cache_exec(ex).num_pages
         mpps = resolved_max_pages_per_seq(ex)
@@ -197,7 +222,7 @@ def derive_params(
             raise MegakernelConfigError(
                 f"paged_kv requires amask in {{0, 1, 2}}, got {tt.amask}"
             )
-    KV_ITEM = 2 * (g.HD // 4) * BLK * 4
+    KV_ITEM = 2 * g.HD * BLK * jnp.dtype(kv_dtype).itemsize
     EBROWS = tiles.ebank // 128
     # KVE stages KV blocks in the (idle) expert ring. On TPU this aliases the
     # untyped byte pool `epool` via `pool_alias.view`; in CPU interpret mode a
@@ -210,6 +235,7 @@ def derive_params(
         and tiles.nbe >= NKV
         and tiles.ebank >= KV_ITEM
         and g.HD == KVE_HD
+        and kv_pk == 4
     )
     if tt.kv_ering and not KVE:
         _warn_gqa_once(
@@ -321,6 +347,26 @@ def derive_params(
     QVR = ex.B * nh + 8 if GQ else NBP * 8
     nt_att = plan.nt["att_in"] + plan.nt["att_out"]
     LAZY_ATT = tiles.lazy and nt_att <= tiles.nbd
+    # A separate KV ring is read when attention starts, behind the in-flight
+    # weight tiles, and cannot borrow their VMEM at long contexts (64k: 32 MB
+    # of KV per layer vs a 48 MiB ring). Streaming the KV blocks as dense-ring
+    # tiles right after `att_in` keeps one need-ordered HBM stream instead.
+    KVS_IPT = (
+        tiles.bank // KV_ITEM
+        if cache_exec(ex).paged_kv
+        and not KVE
+        and not LAZY_ATT
+        and not tiles.rel_fetch
+        and len(plan.branch_counts) == 1
+        and (g.HD // kv_pk) % 8 == 0
+        else 0
+    )
+    if PAIR_KV and tt.nkv < 4 and not KVS_IPT:  # `KVS` has no KV ring depth
+        _warn_gqa_once(
+            ("pair_kv_nkv", tt.nkv),
+            "GQATunables.pair_kv=True raised nkv from %d to 4",
+            tt.nkv,
+        )
     return GQAParams(
         H=g.H,
         nh=nh,
@@ -360,6 +406,11 @@ def derive_params(
         rope_fp32=bool(tt.rope_fp32),
         in_scaled=bool(in_scaled),
         out_scaled=bool(out_scaled),
+        GATE=bool(output_gate),
+        KV_DT=kv_dtype,
+        ROPE_TABLE=bool(rope_table),
+        KVS_IPT=KVS_IPT,
+        NBD=tiles.nbd,
     )
 
 
@@ -371,8 +422,13 @@ def gqa_scratch(ex: ExecSpec, ap: GQAParams) -> dict[str, Any]:
         scr["vbuf"] = pltpu.VMEM((ap.NKV, ap.BLK, ap.HD), BF16)
     scr.update(
         {
+            # `KVS`: one per item of every dense-ring bank, each waited alone.
             "kv_sem": pltpu.SemaphoreType.DMA(
-                (ap.NKVR,) if cache_exec(ex).paged_kv else (2, ap.NKV)
+                (ap.NBD, ap.KVS_IPT)
+                if ap.KVS_IPT
+                else (ap.NKVR,)
+                if cache_exec(ex).paged_kv
+                else (2, ap.NKV)
             ),
             "wl_b": pltpu.SMEM((ap.NWL,), I32),
             "wl_t": pltpu.SMEM((ap.NWL,), I32),
@@ -383,19 +439,23 @@ def gqa_scratch(ex: ExecSpec, ap: GQAParams) -> dict[str, Any]:
             "aacc": pltpu.VMEM((ex.NS, ap.TQ, ap.HD), F32),
             "knew": pltpu.VMEM((ex.MR, ap.HD), F32),
             "vnew": pltpu.VMEM((ex.MR, ap.HD), F32),
-            "gate": pltpu.VMEM((ex.MR, ap.nh * ap.HD), F32),
             "rcs": pltpu.VMEM((2, ex.MR, ap.ROT // 2), F32),
         }
     )
+    if ap.GATE:
+        scr["gate"] = pltpu.VMEM((ex.MR, ap.nh * ap.HD), F32)
     if not cache_exec(ex).FUSED:
         scr["kv_out_sem"] = pltpu.SemaphoreType.DMA((2,))
     else:
-        scr.update(fused_io().gqa_fused_scratch(ex, ap.HD))
+        scr.update(fused_io().gqa_fused_scratch(ex, ap))
     if cache_exec(ex).paged_kv:
-        if not ap.KVE:
-            scr["kvbuf"] = pltpu.VMEM((ap.NKV, 2, ap.HD // 4, 4, ap.BLK), FP8)
-        scr["knew_o"] = pltpu.VMEM((ex.MR, ap.HD), FP8)
-        scr["vnew_o"] = pltpu.VMEM((ex.MR, ap.HD), FP8)
+        item = (2, ap.HD // ap.KV_PK, ap.KV_PK, ap.BLK)
+        if ap.KVS_IPT and ex.interpret:  # typed stand-in for the dense pool banks
+            scr["kvs_ring"] = pltpu.VMEM((ap.NBD, ap.KVS_IPT, *item), ap.KV_DT)
+        elif not ap.KVE and not ap.KVS_IPT:
+            scr["kvbuf"] = pltpu.VMEM((ap.NKV, *item), ap.KV_DT)
+        scr["knew_o"] = pltpu.VMEM((ex.MR, ap.HD), ap.KV_DT)
+        scr["vnew_o"] = pltpu.VMEM((ex.MR, ap.HD), ap.KV_DT)
         scr["wl_kp"] = pltpu.SMEM((ap.NWL * (ap.BLK // cache_exec(ex).page_size),), I32)
     if ap.SPLIT:
         q_rows = ap.NBP if ap.PACK else ex.B

@@ -161,6 +161,7 @@ def _make_runner(
     runner._fenced_h2d_sources = []
     runner._free_h2d_sources = {}
     runner._registered_h2d_sources = set()
+    runner._staged_block_tables_reuse = None
     runner._wait_input_staging_fence = types.MethodType(
         TPUModelRunner._wait_input_staging_fence, runner
     )
@@ -175,6 +176,10 @@ def _make_runner(
         TPUModelRunner._upload_unless_unchanged, runner
     )
     runner._dp_target_bucket = None
+    runner._decode_carry = None
+    runner._take_steady_decode_carry = types.MethodType(
+        TPUModelRunner._take_steady_decode_carry, runner
+    )
     runner._has_mamba_state = False
     # One pipeline stage: the runner embeds its own inputs.
     runner._pp_is_first = True

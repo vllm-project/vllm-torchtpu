@@ -23,7 +23,7 @@ import jax.numpy as jnp
 
 from ...errors import MegakernelConfigError
 from ...exec_spec import ExecSpec
-from ...ops import BF16, F32, FP8, rmsnorm, rope_partial, round_bf16
+from ...ops import BF16, F32, FP8, rmsnorm, rope_partial, round_bf16, to_kv_dtype
 from ...pool.config import cache_exec
 from .params import GQATunables
 
@@ -40,8 +40,15 @@ def gqa_reference(
     layer_idx: int | None = None,
     paged_kv: bool | None = None,
     module_name: str = "gqa",
+    output_gate: bool = True,
+    kv_dtype: Any = FP8,
+    rope_cs: Any = None,
 ) -> tuple[jax.Array, dict[str, Any]]:
-    """Pure-JAX multi-rank GQA forward for one attention layer (`att_idx`)."""
+    """Pure-JAX multi-rank GQA forward for one attention layer (`att_idx`).
+
+    `pos` is each row's KV index. RoPE uses each row's `(2, B, ROT // 2)` cos /
+    sin in `rope_cs` when given (`GQAModule(rope_table=True)`), else `pos`.
+    """
     R, B, T, NS, ctx = ex.R, ex.B, ex.T, ex.NS, ex.ctx
     a = int(att_idx)
     lyr = a if layer_idx is None else int(layer_idx)
@@ -98,13 +105,14 @@ def gqa_reference(
     kc_a = kc_in[:, a] if multi_layer_kv else kc_in
     vc_a = vc_in[:, a] if multi_layer_kv else vc_in
     if use_paged_kv:
-        kc_a = jnp.clip(kc_a.astype(F32), -448.0, 448.0).astype(FP8).astype(BF16)
-        vc_a = jnp.clip(vc_a.astype(F32), -448.0, 448.0).astype(FP8).astype(BF16)
+        kc_a = to_kv_dtype(kc_a.astype(F32), kv_dtype).astype(BF16)
+        vc_a = to_kv_dtype(vc_a.astype(F32), kv_dtype).astype(BF16)
 
     att_partials = []
     knew_ranks = []
     vnew_ranks = []
-    koff = nh * 2 * HD
+    qw = (2 if output_gate else 1) * HD
+    koff = nh * qw
 
     for r in range(R):
         w_in = w_att_in_l[r].astype(F32)
@@ -117,14 +125,17 @@ def gqa_reference(
         qn = qn_l[r]
         kn = kn_l[r]
 
-        qg = y[:, :koff].reshape(B, nh, 2 * HD)
-        gate = qg[:, :, HD:].reshape(B, nh * HD)
+        qg = y[:, :koff].reshape(B, nh, qw)
+        gate = qg[:, :, HD:].reshape(B, nh * HD) if output_gate else None
         q_all = []
         k_new_r = []
         v_new_r = []
         for b in range(B):
-            ang = pos[b].astype(F32) * inv
-            cos, sin = round_bf16(jnp.cos(ang)), round_bf16(jnp.sin(ang))
+            if rope_cs is None:
+                ang = pos[b].astype(F32) * inv
+                cos, sin = round_bf16(jnp.cos(ang)), round_bf16(jnp.sin(ang))
+            else:
+                cos, sin = rope_cs[0, b : b + 1], rope_cs[1, b : b + 1]
             qb = rmsnorm(qg[b, :, :HD], qn, eps, zero_centered=zc)
             kb = rmsnorm(y[b : b + 1, koff : koff + HD], kn, eps, zero_centered=zc)
             vb = y[b : b + 1, koff + HD : koff + 2 * HD]
@@ -134,8 +145,8 @@ def gqa_reference(
             )
             kb = rope_partial(kb, cos, sin, ROT, round_intermediates=rope_round)
             if use_paged_kv:
-                kb = jnp.clip(kb, -448.0, 448.0).astype(FP8).astype(F32)
-                vb = jnp.clip(vb, -448.0, 448.0).astype(FP8).astype(F32)
+                kb = to_kv_dtype(kb, kv_dtype).astype(F32)
+                vb = to_kv_dtype(vb, kv_dtype).astype(F32)
             q_all.append(qb)
             k_new_r.append(kb[0])
             v_new_r.append(vb[0])
@@ -171,8 +182,9 @@ def gqa_reference(
             probs = jax.nn.softmax(scores, axis=-1)
             out_b = probs @ vals
             oh = round_bf16(out_b).reshape(nh * HD)
-            gh = round_bf16(jax.nn.sigmoid(gate[b]))
-            mix_r.append(round_bf16(oh * gh))
+            if output_gate:
+                oh = round_bf16(oh * round_bf16(jax.nn.sigmoid(gate[b])))
+            mix_r.append(oh)
         mix_r_arr = jnp.stack(mix_r, axis=0).astype(BF16).astype(F32)
         w_out = w_att_out_l[r].astype(F32)
         yo = (

@@ -143,7 +143,7 @@ def test_spec_warmup_request_counts_blocks_in_block_table_units(
 
     (block_ids,) = captured[0].scheduled_new_reqs[0].block_ids
     # Five decode steps of 1 + K tokens follow the 8192-token prefill, so the
-    # request reaches position 8200; a row of the DCP8 block table covers
+    # request reaches position 8212; a row of the DCP8 block table covers
     # 40960 tokens in 40 entries of 1024, and the ids must fit that row.
     assert block_ids == list(range(1, 1 + expected_blocks))
     assert len(block_ids) <= spec.max_num_blocks_per_req(config, 40960)
@@ -728,13 +728,18 @@ def test_spec_batch_warmup_holds_at_most_max_num_seqs_requests(R):
 
 
 def test_spec_warmup_keeps_optimistic_output_placeholders():
+    """Each verify step starts 1 + K tokens on, as the scheduler advances a
+    verified request (the device subtracts the rejected drafts), and keeps
+    the optimistic output placeholders."""
     captured = []
+    computed = []
     requests = _warmup_requests()
     spec = SimpleNamespace(max_num_blocks_per_req=lambda _config, _max_pos: 1)
 
     def execute_model(so):
         if so.scheduled_cached_reqs.req_ids:
             captured.append(list(so.scheduled_cached_reqs.num_output_tokens))
+            computed.append(list(so.scheduled_cached_reqs.num_computed_tokens))
         rid = "__spec_warmup_0__"
         requests[rid].output_token_ids.extend([0] * 8)
 
@@ -755,6 +760,7 @@ def test_spec_warmup_keeps_optimistic_output_placeholders():
     assert TPUModelRunner._warmup_one_spec_request(runner, 1, idx=0)
 
     assert captured == [[8 * (t + 1)] for t in range(9)]
+    assert computed == [[1 + 8 * t] for t in range(9)]
 
 
 def test_mtp_prefill_warmup_retries_each_bucket_without_a_pipeline():
@@ -2845,6 +2851,7 @@ def _dummy_run_stand_in(monkeypatch, forward_model):
         _fenced_h2d_sources=[],
         _free_h2d_sources={},
         _registered_h2d_sources=set(),
+        _staged_block_tables_reuse=None,
         _token_padding_state=None,
         pcp_manager=None,
         sequence_layout_planner=SimpleNamespace(
@@ -3077,13 +3084,14 @@ class TestInputStagingFence:
 
         runner = _dummy_run_stand_in(monkeypatch, forward_model)
 
-        for dp_lockstep in (False, True, False):
+        for i, dp_lockstep in enumerate((False, True, False)):
             TPUModelRunner._dummy_run(
                 runner, num_tokens=16, num_reqs=4, num_blocks=4, dp_lockstep=dp_lockstep
             )
-            # Only this run's staged table is still held, by its own fence.
+            # The first run's staged table is held by its own fence; the same
+            # zero table reuses that upload, so later runs hold nothing.
             assert runner._unfenced_h2d_sources == []
-            assert len(runner._fenced_h2d_sources) == 1
+            assert len(runner._fenced_h2d_sources) == (1 if i == 0 else 0)
             assert runner._input_staging_fence is _FakeTpuEvent.instances[-1]
         assert len(_FakeTpuEvent.instances) == 3
         assert all(fence.synchronized == 1 for fence in _FakeTpuEvent.instances[:-1])
@@ -4170,6 +4178,152 @@ def test_decode_metadata_cache_hit_updates_request_distribution_cpu():
         runner._request_distribution_cpu,
         torch.tensor([4, 4, 4], dtype=torch.int32),
     )
+
+
+@pytest.mark.parametrize("uses_mrope", [False, True])
+@pytest.mark.parametrize(
+    ("num_reqs", "token_paddings"), [(1, [1, 8]), (3, [4, 8]), (3, [8])]
+)
+def test_steady_decode_inputs_match_the_host_inputs(
+    num_reqs, token_paddings, uses_mrope
+):
+    """A steady step's device-derived inputs equal the ones the host would
+    upload for it, padding included."""
+    from runner_input_test_utils import _make_runner, _scheduler_output
+
+    runner = _make_runner(
+        num_computed_tokens=[10, 12, 20][:num_reqs],
+        prompt_tokens=[10, 8, 20][:num_reqs],
+        scheduled_tokens=[1] * num_reqs,
+        token_paddings=token_paddings,
+        max_num_reqs=4,
+        pcp_size=1,
+        uses_mrope=uses_mrope,
+    )
+    batch = runner.input_batch
+    if uses_mrope:
+
+        def decode_mrope_positions(_scheduler_output):
+            # Decode rows share one position per request, offset per row.
+            pos = torch.from_numpy(batch.num_computed_tokens_cpu.copy())
+            for row, offset in enumerate((0, -3, 5)):
+                runner.mrope_positions.cpu[row, :num_reqs] = pos + offset
+
+        runner._calc_mrope_positions = decode_mrope_positions
+    sched = _scheduler_output([1] * num_reqs)
+
+    md = TPUModelRunner._prepare_inputs(runner, sched, 0, num_reqs)[0]["layer.0"]
+    # CPU "uploads" are views of the staging buffers the next call rewrites.
+    prev = (
+        runner.input_ids.clone(),
+        runner.position_ids.clone(),
+        md.seq_lens.clone(),
+    )
+    batch.num_computed_tokens_cpu += 1
+    md = TPUModelRunner._prepare_inputs(runner, sched, 0, num_reqs)[0]["layer.0"]
+    host = (runner.input_ids, runner.position_ids, md.seq_lens)
+
+    # The previous step sampled the host's next ids, in rows of the request
+    # bucket (fewer than the token bucket for 3 requests at [8]); the padding
+    # rows hold garbage.
+    rows = tpu_runner._get_padded_num_reqs_with_upper_limit(num_reqs, 4)
+    next_tokens = torch.full((rows, 1), -7, dtype=torch.int64)
+    next_tokens[:num_reqs, 0] = host[0][:num_reqs]
+    derived = tpu_runner._advance_decode_inputs(next_tokens, *prev, md.query_start_loc)
+    for got, want in zip(derived, host, strict=True):
+        assert torch.equal(got, want)
+
+
+def test_steady_verify_inputs_advance_by_the_kept_tokens():
+    """A steady verify step feeds each request its bonus token and drafts
+    from the substitution source, `T` positions on from the kept ones: all
+    `T` but the rejected drafts. Padding keeps its ids and positions."""
+    T = 4
+    qsl = torch.tensor([0, 4, 8, 8], dtype=torch.int32)
+    input_ids = torch.arange(10, dtype=torch.int32)
+    pos = torch.tensor([10, 11, 12, 13, 50, 51, 52, 53, 0, 0], dtype=torch.int32)
+    seq_lens = torch.tensor([14, 54, 0], dtype=torch.int32)
+    src = torch.arange(100, 100 + 4 * T, dtype=torch.int64)
+    # Request 0 kept its bonus only (3 rejected), request 1 all 4; the
+    # padded third row's count is never read.
+    rejected = torch.tensor([3, 0, 2, 2], dtype=torch.int32)
+    for positions in (pos, pos.expand(3, -1)):
+        ids, got_pos, got_lens = tpu_runner._advance_decode_inputs(
+            src, input_ids, positions, seq_lens, qsl, rejected, T
+        )
+        assert ids.tolist() == [*range(100, 108), 8, 9]
+        assert got_pos.reshape(-1, 10)[-1].tolist() == [
+            *(11, 12, 13, 14, 54, 55, 56, 57),
+            0,
+            0,
+        ]
+        assert got_lens.tolist() == [15, 58, 0]
+
+
+def _steady_scheduler_output(**overrides):
+    out = SimpleNamespace(
+        total_num_scheduled_tokens=2,
+        scheduled_new_reqs=[],
+        scheduled_spec_decode_tokens={},
+        scheduled_cached_reqs=SimpleNamespace(
+            resumed_req_ids=set(), new_block_ids=[None, None]
+        ),
+    )
+    for key, value in overrides.items():
+        target = out.scheduled_cached_reqs if key in ("resumed", "blocks") else out
+        name = {"resumed": "resumed_req_ids", "blocks": "new_block_ids"}.get(key, key)
+        setattr(target, name, value)
+    return out
+
+
+_VERIFY = {
+    "total_num_scheduled_tokens": 8,
+    "scheduled_spec_decode_tokens": {"a": [-1] * 3, "b": [-1] * 3},
+}
+
+
+@pytest.mark.parametrize(
+    ("overrides", "batch_req_ids", "k", "steady"),
+    [
+        ({}, ["a", "b"], 0, True),
+        ({"blocks": [None, ([7],)]}, ["a", "b"], 0, False),
+        ({"resumed": {"b"}}, ["a", "b"], 0, False),
+        ({"scheduled_new_reqs": [object()]}, ["a", "b"], 0, False),
+        ({"scheduled_spec_decode_tokens": {"a": [1]}}, ["a", "b"], 0, False),
+        ({"total_num_scheduled_tokens": 3}, ["a", "b"], 0, False),
+        ({}, ["b", "a"], 0, False),
+        ({}, ["a"], 0, False),
+        # A carried verify step of 1 + 3 tokens per request.
+        (_VERIFY, ["a", "b"], 3, True),
+        ({**_VERIFY, "blocks": [([7],), None]}, ["a", "b"], 3, False),
+        ({}, ["a", "b"], 3, False),
+        (
+            {**_VERIFY, "scheduled_spec_decode_tokens": {"a": [-1] * 3, "b": [-1]}},
+            ["a", "b"],
+            3,
+            False,
+        ),
+        (_VERIFY, ["a", "b"], 0, False),
+    ],
+)
+def test_steady_decode_needs_the_same_rows_and_block_table(
+    overrides, batch_req_ids, k, steady
+):
+    """Only a step of the carried requests in their rows, as many tokens each
+    as the carried step (one, or 1 + K drafts) with no new KV block, derives
+    its inputs from the carry; any step takes it."""
+    carry = SimpleNamespace(req_ids=("a", "b"), tokens_per_req=1 + k)
+    rejected = torch.zeros(2, dtype=torch.int32) if k else None
+    runner = SimpleNamespace(
+        _decode_carry=carry,
+        _pre_async_results=SimpleNamespace(spec_decode_num_rejected_tokens=rejected),
+        input_batch=SimpleNamespace(req_ids=batch_req_ids, num_reqs=len(batch_req_ids)),
+    )
+    got = TPUModelRunner._take_steady_decode_carry(
+        runner, _steady_scheduler_output(**overrides)
+    )
+    assert (got is carry) is steady
+    assert runner._decode_carry is None
 
 
 def _bare_rope(cls, rows: int) -> torch.nn.Module:

@@ -31,7 +31,7 @@ from ...decls import (
 )
 from ...errors import MegakernelConfigError
 from ...ops import BF16, F32, FP8
-from ...pool.layout import VALIDATED_KVH, VALIDATED_PAGE_SIZE
+from ...pool.layout import VALIDATED_KVH
 
 GQA_WEIGHT_NAMES: tuple[str, ...] = ("att_in", "att_out")
 
@@ -78,13 +78,30 @@ GQA_FIELD_ALIASES: dict[str, str] = {
 GQA_OPTIONS: dict[str, Any] = {
     "qk_norm": True,
     "output_gate": True,
+    "rope_table": False,
+    "kv_dtype": "fp8",
     "weight_dtypes": None,
 }
+# `GQAModule(kv_dtype=...)` KV page dtypes: the model's KV cache stores
+# `"fp8"` (`float8_e4m3fn`) or `"bf16"` pages.
+GQA_KV_DTYPES: dict[str, Any] = {"fp8": FP8, "bf16": BF16}
+
+# `GQAModule(rope_table=True)` extra input: per-rank `(2, MR, ROT // 2)` f32, the
+# cos (`[0]`) and sin (`[1]`) of every step row, used as given.
+ROPE_TABLE_INPUT = "rope_cs"
+
+
+def gqa_nai(nh: int, hd: int, output_gate: bool) -> int:
+    """Per-rank `att_in` width: `nh` Q (+ `nh` gate) heads, then one K and one V."""
+    return ((2 if output_gate else 1) * nh + 2) * hd
+
 
 GQA_GEOMETRY_METHODS: dict[str, Any] = {
     "nh": lambda g, R: int(g.NH) // R,
     "G": lambda g, R: R // int(g.NKV),
-    "NAI": lambda g, R: (2 * (int(g.NH) // R) + 2) * int(g.HD),
+    "NAI": lambda g, R: gqa_nai(
+        int(g.NH) // R, int(g.HD), bool(getattr(g, "output_gate", True))
+    ),
 }
 
 
@@ -93,10 +110,10 @@ def validate_gqa_options(options: Mapping[str, Any]) -> None:
         raise MegakernelConfigError(
             "GQAModule requires qk_norm=True (the kernel always applies q/k RMSNorm)"
         )
-    if not bool(options.get("output_gate", True)):
+    if options.get("kv_dtype", "fp8") not in GQA_KV_DTYPES:
         raise MegakernelConfigError(
-            "GQAModule requires output_gate=True (the kernel always applies the "
-            "sigmoid output gate)"
+            f"GQAModule kv_dtype must be one of {sorted(GQA_KV_DTYPES)}, "
+            f"got {options.get('kv_dtype')!r}"
         )
     normalize_weight_dtypes(
         options.get("weight_dtypes"),
@@ -392,8 +409,12 @@ def gqa_hf_params(
     return apply_decl_overrides(decls, geom)
 
 
-def gqa_cache_decl(geom: Any | None, *, pool_layout: Any = None) -> KVCacheDecl:
-    """Return the `KVCacheDecl` describing one attention layer's KV page geometry."""
+def gqa_cache_decl(
+    geom: Any | None, *, pool_layout: Any = None, kv_dtype: str = "fp8"
+) -> KVCacheDecl:
+    """Return the `KVCacheDecl` describing one attention layer's KV page geometry
+    (`pool_layout`'s pages when given, else `geom.HD` pages of `kv_dtype` at the
+    default page size, which the bound pool's replaces)."""
     if pool_layout is not None:
         return KVCacheDecl(
             hd=int(pool_layout.hd),
@@ -405,6 +426,5 @@ def gqa_cache_decl(geom: Any | None, *, pool_layout: Any = None) -> KVCacheDecl:
     return KVCacheDecl(
         hd=int(geom.HD),
         kvh=VALIDATED_KVH,
-        page_size=VALIDATED_PAGE_SIZE,
-        page_dtype=FP8,
+        page_dtype=GQA_KV_DTYPES[kv_dtype],
     )

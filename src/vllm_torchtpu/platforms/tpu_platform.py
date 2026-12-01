@@ -256,7 +256,9 @@ def _tpu_async_scheduling_incompatibility(vllm_config: VllmConfig) -> str | None
     pipeline parallelism under async scheduling with a PP-specific remedy.
     """
     spec = vllm_config.speculative_config
-    if spec is not None and not spec.use_eagle():
+    # ngram_gpu drafts on device, so async scheduling's deferred host tokens
+    # do not hold it up.
+    if spec is not None and not (spec.use_eagle() or spec.use_ngram_gpu()):
         return f"{spec.method}-based speculative decoding"
     if vllm_config.parallel_config.pipeline_parallel_size > 1:
         return "pipeline parallelism"
@@ -1334,6 +1336,16 @@ class TpuPlatform(Platform):
             raise NotImplementedError(
                 f"Async scheduling with {incompat} is not supported on TPU; "
                 "Run with async_scheduling=False."
+            )
+        if (
+            speculative_config is not None
+            and speculative_config.use_ngram_gpu()
+            and not scheduler_config.async_scheduling
+        ):
+            raise NotImplementedError(
+                "Speculative method 'ngram_gpu' drafts on device for async "
+                "scheduling only; enable async scheduling, or use method "
+                "'ngram' with async_scheduling=False."
             )
         # Real hybrid prefix hits need pooled Mamba state seed copies.
         # DecodeBench installs synthetic state for each request instead.

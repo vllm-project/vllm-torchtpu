@@ -567,6 +567,7 @@ def test_initialize_kv_cache_builds_capture_only_when_enabled(monkeypatch, enabl
     monkeypatch.setattr(routed_experts, "RoutedExpertsCapture", built)
     aux_output_config = AuxOutputConfig(enable_return_routed_experts=enabled)
     runner = SimpleNamespace(
+        _stage_timing=SimpleNamespace(enabled=False),
         vllm_config=SimpleNamespace(aux_output_config=aux_output_config),
         model=object(),
         kv_cache_manager=MagicMock(),

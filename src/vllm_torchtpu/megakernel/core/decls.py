@@ -89,10 +89,6 @@ class KVCacheDecl:
     page_size: int = 128
     page_dtype: Any = None
 
-    @property
-    def kv_page_shape(self) -> tuple[int, int, int, int]:
-        return (2 * self.kvh, self.hd // 4, 4, self.page_size)
-
 
 @dataclass(frozen=True)
 class RecurrentCacheDecl:

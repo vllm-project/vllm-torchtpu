@@ -103,6 +103,38 @@ class RejectionSampler:
             draft_probs=draft_probs,
         )
 
+    def greedy_from_tokens(
+        self,
+        tokens: torch.Tensor,
+        bonus_logits_indices: torch.Tensor,
+        target_logits_indices: torch.Tensor,
+        draft_token_ids: torch.Tensor,
+        num_draft_tokens: torch.Tensor,
+        segment_ids: torch.Tensor,
+        group_indices: torch.Tensor,
+        max_draft_tokens: int,
+        accept_u: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Greedy rejection on each verify row's greedy token (`tokens`
+        `[rows, 1]`, TPU_GREEDY_TOP_TOKENS) in place of logits: the bonus and
+        target gathers and the acceptance in one program. Returns as
+        `forward`."""
+        if self.synthetic_mode and accept_u is None:
+            raise ValueError("Synthetic rejection sampling requires accept_u.")
+        return _greedy_rejection_sample_from_tokens(
+            draft_token_ids,
+            tokens,
+            bonus_logits_indices,
+            target_logits_indices,
+            num_draft_tokens,
+            segment_ids,
+            group_indices,
+            max_draft_tokens,
+            accept_u,
+            self.synthetic_conditional_rates,
+            self.synthetic_mode,
+        )
+
     def forward(
         self,
         draft_token_ids: torch.Tensor,
@@ -693,3 +725,39 @@ def _random_rejection_sample_with_segment(
     selected_tokens[batch_range, accepted_count] = bonus_token_at_accepted_count
 
     return selected_tokens[:batch_size]
+
+
+def greedy_rejection_from_tokens(
+    draft_token_ids: torch.Tensor,
+    tokens: torch.Tensor,
+    bonus_logits_indices: torch.Tensor,
+    target_logits_indices: torch.Tensor,
+    num_draft_tokens: torch.Tensor,
+    segment_ids: torch.Tensor,
+    group_indices: torch.Tensor,
+    max_draft_tokens: int,
+    accept_u: torch.Tensor | None = None,
+    synthetic_conditional_rates: torch.Tensor | None = None,
+    synthetic_mode: bool = False,
+) -> torch.Tensor:
+    """Greedy validation from each verify row's greedy token, without logits
+    (uncompiled: a caller may fold it into a larger program)."""
+    bonus_token_ids = torch.index_select(tokens, 0, bonus_logits_indices).view(-1)
+    target_argmax = torch.index_select(tokens, 0, target_logits_indices).view(-1)
+    return _greedy_rejection_sample(
+        draft_token_ids,
+        target_argmax.to(torch.int32),
+        num_draft_tokens,
+        bonus_token_ids,
+        segment_ids,
+        group_indices,
+        max_draft_tokens,
+        accept_u,
+        synthetic_conditional_rates,
+        synthetic_mode,
+    )
+
+
+_greedy_rejection_sample_from_tokens = torch.compile(
+    greedy_rejection_from_tokens, backend="tpu", fullgraph=True, dynamic=False
+)

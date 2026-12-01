@@ -117,6 +117,7 @@ def _fake_runner(method, is_async, verify, propose, fence=False):
         _is_dspark_pd_producer=False,
         _adaptive_verification=None,
         _routed_experts=None,
+        _steady_verify_tail=lambda *_args: None,
         is_pooling_model=False,
         drafter=SimpleNamespace(),
         spec_decode_manager=SimpleNamespace(propose_draft_token_ids=propose),
