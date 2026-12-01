@@ -536,6 +536,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "TPU_MOE_V3_PAYLOAD_SORT": env_bool("TPU_MOE_V3_PAYLOAD_SORT"),
     "TPU_MOE_VALID_COUNT_FROM_SORT": env_bool("TPU_MOE_VALID_COUNT_FROM_SORT"),
+    # Raiden host-store tuning (the served reference's env flags): the config
+    # hook copies them into the Raiden connector's extra config
+    # (`hooks._raiden_host_store_defaults`); explicit keys win.
+    "TPU_RAIDEN_FLUSH_REAL_REUSE": env_bool(
+        "TPU_RAIDEN_FLUSH_REAL_REUSE", default=False
+    ),
+    "TPU_RAIDEN_LRU_REFRESH": env_int("TPU_RAIDEN_LRU_REFRESH", 0),
+    "TPU_RAIDEN_STAGED_RESCUE": env_bool("TPU_RAIDEN_STAGED_RESCUE", default=False),
+    "TPU_RAIDEN_STAGED_RESCUE_SPLIT": env_bool(
+        "TPU_RAIDEN_STAGED_RESCUE_SPLIT", default=False
+    ),
     "TPU_REUSE_UNCHANGED_BLOCK_TABLES": env_bool(
         "TPU_REUSE_UNCHANGED_BLOCK_TABLES", default=False
     ),
@@ -627,6 +638,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_EVICT_PROTECT_HITS": env_nonnegative_int(
         "VLLM_TPU_EVICT_PROTECT_HITS", 0
     ),
+    "VLLM_TPU_OFFLOAD_MAX_INFLIGHT_LOAD_MIB": env_int(
+        "VLLM_TPU_OFFLOAD_MAX_INFLIGHT_LOAD_MIB", 128
+    ),
+    "VLLM_TPU_OFFLOAD_MAX_INFLIGHT_LOAD_RUNS": env_int(
+        "VLLM_TPU_OFFLOAD_MAX_INFLIGHT_LOAD_RUNS", 0
+    ),
+    "VLLM_TPU_OFFLOAD_MAX_INFLIGHT_STORE_MIB": env_int(
+        "VLLM_TPU_OFFLOAD_MAX_INFLIGHT_STORE_MIB", 64
+    ),
+    "VLLM_TPU_OFFLOAD_TOUCH_ON_FINISH": env_bool("VLLM_TPU_OFFLOAD_TOUCH_ON_FINISH"),
     "VLLM_TPU_MOE_EXPERT_PERMUTATION": env_str("VLLM_TPU_MOE_EXPERT_PERMUTATION", ""),
     "VLLM_TPU_MOE_REDUNDANT_EXPERTS": env_nonnegative_int(
         "VLLM_TPU_MOE_REDUNDANT_EXPERTS", 0
