@@ -473,6 +473,7 @@ class _SegmentKind:
                 flat_smalls=bool(envs.VLLM_TPU_MK_OWN_OPERANDS),
                 stack_rows=self.stack_rows,
                 pre_rows=self.pre_rows,
+                row_io=True,
             )
             # JaxCallable needs explicit, jax.Array-annotated positional parameters.
             typed = make_typed_step_wrapper(

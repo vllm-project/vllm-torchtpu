@@ -26,6 +26,8 @@ from __future__ import annotations
 
 from typing import Any
 
+import dataclasses
+
 import jax
 import jax.numpy as jnp
 from jax.sharding import PartitionSpec as P
@@ -257,6 +259,7 @@ def build_segment_call(
     stack_rows: tuple[int, ...] | None = None,
     pre_rows: tuple[int, int] | None = None,
     ckpt_write: bool | None = None,
+    row_io: bool = False,
 ) -> tuple[Any, tuple, tuple, tuple]:
     """`(fn, in_specs, out_specs, donate_argnums)` of segment kind `L` at `B` rows.
 
@@ -273,10 +276,15 @@ def build_segment_call(
     `stack_rows`: `meta` as the staged walk's stacks (see `gdn_blocks`);
     `pre_rows` = `(row0, rows)`: `meta` is `gdn_prep`'s outputs, whose `rows` rows hold
     this call's GDN layers from `row0` on (`prep_rows`; with `pool_gdn`).
+    `row_io`: the kernel takes `hidden` and returns the residual at `B` rows
+    (`Tiles.row_io`), so no pad before or crop after it.
     `interpret` / `tiles` are for CPU tests.
     """
     R = mesh.size
     has_gdn = head or L > 1
+    tiles = segment_tiles(B) if tiles is None else tiles
+    if row_io:
+        tiles = dataclasses.replace(tiles, row_io=True)
     ex = ExecSpec(
         R=R,
         B=B,
@@ -284,7 +292,7 @@ def build_segment_call(
         # tail can see any row count).
         T=T_VERIFY if has_gdn or B % T_VERIFY == 0 else 1,
         ctx=128,
-        tiles=segment_tiles(B) if tiles is None else tiles,
+        tiles=tiles,
         interpret=interpret,
     )
     pool_gdn = pool_gdn and has_gdn
@@ -312,13 +320,17 @@ def build_segment_call(
         smalls_at = flat_names.index("smalls") if "smalls" in flat_names else None
     M, NS = ex.M, B // T_VERIFY
     tp, rep = P("tp"), P()
-    pad = jax.shard_map(
-        lambda h: jnp.pad(h, ((0, M - B), (0, 0))),
-        mesh=mesh,
-        in_specs=tp,
-        out_specs=tp,
-        check_vma=False,
-    )
+
+    def padder(rows: int) -> Any:
+        return jax.shard_map(
+            lambda h: jnp.pad(h, ((0, rows - B), (0, 0))),
+            mesh=mesh,
+            in_specs=tp,
+            out_specs=tp,
+            check_vma=False,
+        )
+
+    pad, pad_in = padder(M), padder(ex.IO_ROWS)
     unpad = jax.shard_map(
         lambda r: r[:B], mesh=mesh, in_specs=tp, out_specs=tp, check_vma=False
     )
@@ -362,7 +374,7 @@ def build_segment_call(
             w = list(w)
             w[smalls_at] = w[smalls_at].reshape(-1, 1, fn.smalls_width)
             w = tuple(w)
-        x = pad(hidden)
+        x = pad_in(hidden)
         named = {} if head else {"qsa_attn": pad(attn)}
         states: tuple = ()
         pool: Any = None

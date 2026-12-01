@@ -196,7 +196,7 @@ def test_segment_call_matches_reference_and_writes_checkpoints(
     # Through the fixed-arity wrapper the TPU bridge needs (no *args signature).
     from vllm_torchtpu.megakernel_runtime.exported_bridge import make_typed_step_wrapper
 
-    def run(meta, rows, pre_rows=None):
+    def run(meta, rows, pre_rows=None, row_io=False):
         fn, in_specs, out_specs, donate = build_segment_call(
             mesh,
             G,
@@ -210,6 +210,7 @@ def test_segment_call_matches_reference_and_writes_checkpoints(
             flat_smalls=flat_smalls,
             stack_rows=rows,
             pre_rows=pre_rows,
+            row_io=row_io,
         )
         assert len(in_specs) == len(lead) + len(flat) + 1 + len(meta)
         assert donate == (len(lead) + len(flat),)
@@ -219,6 +220,13 @@ def test_segment_call_matches_reference_and_writes_checkpoints(
         return jax.jit(typed)(*lead, *flat, pool, *meta)
 
     res, new_pool = run(meta, None)
+    # `row_io`: hidden in and residual out at B rows, no pad / crop around the kernel.
+    res_io, pool_io = run(meta, None, row_io=True)
+    np.testing.assert_array_equal(np.asarray(res_io), np.asarray(res))
+    np.testing.assert_array_equal(
+        np.asarray(jax.lax.bitcast_convert_type(pool_io, jnp.uint8)),
+        np.asarray(jax.lax.bitcast_convert_type(new_pool, jnp.uint8)),
+    )
     if stacked:
         # The stacks at static rows, and gdn_prep's block ids shared with another
         # call (this call's layers are rows 1 .. NL of them).

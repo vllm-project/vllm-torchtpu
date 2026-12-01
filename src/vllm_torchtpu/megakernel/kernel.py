@@ -289,16 +289,20 @@ def build(
                 )
             pl.semaphore_wait(barrier, ex.R - 1)
 
+        n_in = min(ex.IO_ROWS, ex.MB)  # hidden input rows read (rows past B are zero)
         if tiles.hbm_io:  # hidden input in HBM: stage it through `xb` (free until layer 0)
             hio = pltpu.make_async_copy(
-                hid_ref.at[pl.ds(0, ex.MB)], scr["xb"], scr["hio_sem"]
+                hid_ref.at[pl.ds(0, n_in)], scr["xb"].at[pl.ds(0, n_in)], scr["hio_sem"]
             )
             hio.start()
             hio.wait()
             hid_src = scr["xb"]
         else:
             hid_src = hid_ref
-        if tiles.io_chunk:
+        if n_in < ex.MB and not tiles.hbm_io:  # `Tiles.row_io`: the B live rows only
+            scr["res"][...] = jnp.zeros(scr["res"].shape, F32)
+            scr["res"][:n_in] = hid_src[...].astype(F32)
+        elif tiles.io_chunk:
             for r0, c in io_chunks:
                 rows = lax.broadcasted_iota(I32, (c, 1), 0) + r0
                 scr["res"][r0 : r0 + c] = jnp.where(

@@ -142,7 +142,9 @@ class HCSublayer(Block):
         out = list(self.inner.outputs(self.gi, ex))
         if self.emit_residual:
             out.append(
-                StateDecl(RESIDUAL_OUT, (ex.M, self.width), BF16, "w", per_layer=False)
+                StateDecl(
+                    RESIDUAL_OUT, (ex.IO_ROWS, self.width), BF16, "w", per_layer=False
+                )
             )
         return out
 
@@ -271,10 +273,10 @@ class HCSublayer(Block):
         self.inner.epilogue(self._inner_ctx(ctx))
         hc_drain(ctx)
         if self.emit_residual:
-            MB = ctx.ex.MB
+            n = min(ctx.ex.MB, ctx.ex.IO_ROWS)
             cp = pltpu.make_async_copy(
-                _res_bf16(ctx),
-                ctx.O[RESIDUAL_OUT].at[pl.ds(0, MB)],
+                _res_bf16(ctx).at[pl.ds(0, n)],
+                ctx.O[RESIDUAL_OUT].at[pl.ds(0, n)],
                 ctx.scr["hc_res_sem"],
             )
             cp.start()

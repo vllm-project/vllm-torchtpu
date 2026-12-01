@@ -400,6 +400,7 @@ def build_wholestep_call(
     stack_rows: tuple[int, ...] | None = None,
     pre_rows: tuple[int, int] | None = None,
     ckpt_write: bool | None = None,
+    row_io: bool = False,
 ) -> tuple[Any, tuple, tuple, tuple]:
     """`tail` (VLLM_TPU_MK_WHOLE_L47): the last QSA layer (model layer 47) runs as a
     second, one-layer kernel (`wholestep_spec(L=1)`) right after the `L`-layer one, in
@@ -411,7 +412,8 @@ def build_wholestep_call(
     (`build_segment_call`).
     `ckpt_write` (default VLLM_TPU_MK_GDN_CKPT_WRITE): the kernel writes the
     GDN checkpoints into the pool itself where it can (`Qwen38PoolGDN.writes_ckpts`),
-    and there is no scatter."""
+    and there is no scatter. `row_io`: `hidden` and the residual at `B` rows
+    (`build_segment_call`)."""
     R = mesh.size
     T = T_VERIFY
     if ckpt_write is None:
@@ -420,8 +422,11 @@ def build_wholestep_call(
     scopes = int(os.environ.get("VLLM_TPU_MK_SCOPES", "0") or 0)
     # VLLM_TPU_MK_DEBUG_SKIP=experts,comm,...: phase ablation (benchmarks only; wrong outputs).
     skip = frozenset(x for x in os.environ.get("VLLM_TPU_MK_DEBUG_SKIP", "").split(",") if x)
+    tiles = wholestep_tiles(B, max_groups) if tiles is None else tiles
+    if row_io:
+        tiles = dataclasses.replace(tiles, row_io=True)
     ex = ExecSpec(
-        R=R, B=B, T=T, ctx=128, tiles=wholestep_tiles(B, max_groups) if tiles is None else tiles,
+        R=R, B=B, T=T, ctx=128, tiles=tiles,
         interpret=interpret, debug=DebugOptions(scopes=scopes, skip=skip),
     )
     # QSA layers in the L-layer kernel (first="qsa": a partial last cycle is its QSA
@@ -500,7 +505,7 @@ def build_wholestep_call(
         n_w_t, targets_t = 0, []
 
     pad = jax.shard_map(
-        lambda h: jnp.pad(h, ((0, M - B), (0, 0))),
+        lambda h: jnp.pad(h, ((0, ex.IO_ROWS - B), (0, 0))),
         mesh=mesh,
         in_specs=tp,
         out_specs=tp,

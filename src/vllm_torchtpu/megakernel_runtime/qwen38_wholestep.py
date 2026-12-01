@@ -247,6 +247,7 @@ class _WholeKind:
                 L=self.L,
                 tiles=wholestep_tiles(B, self.kw["max_groups"]),
                 tail=self.tail,
+                row_io=True,
                 **self.kw,
             )
             typed = make_typed_step_wrapper(

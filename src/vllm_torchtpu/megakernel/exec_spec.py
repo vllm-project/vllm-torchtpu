@@ -88,6 +88,9 @@ class Tiles:
     acc_fit: bool = False
     # Skip scratch a build never touches (GDN `pg_raw*` staging under the chunk gather).
     lean_scratch: bool = False
+    # The hidden input and the HC residual output hold the `B` live rows only
+    # (`ExecSpec.IO_ROWS`), not `M`: the caller neither pads nor crops them.
+    row_io: bool = False
     # Per-block tunables (registered `Tunables` instances keyed by block name).
     blocks: Mapping[str, Any] = TunablesMap()
 
@@ -155,6 +158,7 @@ TILE_NUMERICS: dict[str, NumericsClass] = {
     "io_chunk": "exact",  # row chunking of row-independent ops
     "acc_fit": "exact",  # `acc` buffer width (same values)
     "lean_scratch": "exact",  # unused scratch not allocated
+    "row_io": "exact",  # rows past `B` are zero inside the kernel either way
 }
 
 
@@ -245,6 +249,11 @@ class ExecSpec:
     @property
     def M(self) -> int:
         return max(16, rup(self.B, 16))
+
+    @property
+    def IO_ROWS(self) -> int:
+        """Rows of the hidden input and the HC residual output (`Tiles.row_io`)."""
+        return self.B if self.resolved_tiles.row_io else self.M
 
     @property
     def MB(self) -> int:
