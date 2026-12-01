@@ -172,6 +172,10 @@ PATCHES = (
     # vLLM config validation, before any VllmConfig is built (the API server
     # validates the parallel config before platform activation).
     Patch("vllm_torchtpu.distributed.dcp:_patch_vllm_gqa_dcp_limit", ("plugin_load",)),
+    # API-server prompt tokenization (VLLM_TPU_SEGMENT_TOKENIZE).
+    Patch("vllm_torchtpu.segment_tokenize:patch_renderer_segment_tokenize", _ACTIVE),
+    # API-server first-token detokenization (VLLM_TPU_DETOK_PRIME_SUFFIX).
+    Patch("vllm_torchtpu.detok_prime_suffix:patch_detokenizer_prime_suffix", _ACTIVE),
     # Model-specific patches.
     # Append patches for new models here with
     # stages=("platform_activation", "model_load") and model_config=True.

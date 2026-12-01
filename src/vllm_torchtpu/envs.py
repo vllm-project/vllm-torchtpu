@@ -136,6 +136,10 @@ if TYPE_CHECKING:
     TPU_PRECOMPILE_TRACE_FIRST: bool = False
     TPU_HOST_TOKEN_PADDING_REUSE: bool = False
     TPU_RELEASE_JAX_CACHES: bool = False
+    VLLM_TPU_DETOK_PRIME_SUFFIX: bool = False
+    VLLM_TPU_SEGMENT_TOKENIZE_PREFIX_PROMPTS: int = 0
+    VLLM_TPU_SEGMENT_TOKENIZE_CACHE_TOKENS: int = 33554432
+    VLLM_TPU_SEGMENT_TOKENIZE: bool = False
     VLLM_TPU_RELOAD_COMPILED_EXECUTABLE: bool = False
     TPU_STREAMIDX_CHUNK_TOKENS: int | None = None
     TPU_SPEC_STATIC_VERIFY: bool = True
@@ -1003,6 +1007,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # compiled programs; the cached jaxprs only serve a re-trace. Frees about
     # 0.9 GiB host per worker on MiniMax-M3.1 at concurrency 48. Host-only.
     "TPU_RELEASE_JAX_CACHES": env_bool("TPU_RELEASE_JAX_CACHES", default=False),
+    # API server: prime the first-token incremental detokenizer with the
+    # prompt tail instead of the whole prompt.
+    "VLLM_TPU_DETOK_PRIME_SUFFIX": env_bool("VLLM_TPU_DETOK_PRIME_SUFFIX"),
+    "VLLM_TPU_SEGMENT_TOKENIZE_PREFIX_PROMPTS": env_nonnegative_int(
+        "VLLM_TPU_SEGMENT_TOKENIZE_PREFIX_PROMPTS", 0
+    ),
+    "VLLM_TPU_SEGMENT_TOKENIZE_CACHE_TOKENS": env_nonnegative_int(
+        "VLLM_TPU_SEGMENT_TOKENIZE_CACHE_TOKENS", 33554432
+    ),
+    # API server: tokenize only the text a prompt adds to a recent prompt it
+    # extends (segment tokenization), when the result is provably identical.
+    "VLLM_TPU_SEGMENT_TOKENIZE": env_bool("VLLM_TPU_SEGMENT_TOKENIZE"),
     # Temporary opt-in workaround: reloads each newly compiled PJRT executable
     # from its serialized artifact to free compile-only host DRAM, until
     # torch_tpu / libtpu release that metadata natively. Mechanism:
