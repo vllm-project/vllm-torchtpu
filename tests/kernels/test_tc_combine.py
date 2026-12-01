@@ -189,6 +189,49 @@ def test_shared_down_matches_unfused(hidden, inter):
     assert tc_combine.supported(8192, 6144, 4, 16, jnp.bfloat16, shared_inter=384)
 
 
+@pytest.mark.parametrize("hidden, inter", [(512, 128), (1024, 256)])
+def test_shared_down_e4m3(hidden, inter):
+    """The fused shared-expert down projection adds (e4m3(act) @ w2) * s2,
+    act quantized per row, to the routed sum."""
+    num_tokens = 512
+    x, pos, w, valid, group_sizes = _routes(num_tokens, hidden, 0.5, 9, seed=3)
+    rng = np.random.default_rng(4)
+    act = jnp.asarray(rng.standard_normal((num_tokens, inter)), jnp.bfloat16)
+    w2 = jnp.asarray(rng.standard_normal((inter, hidden)) * 0.1, jnp.float8_e4m3fn)
+    s2 = jnp.asarray(rng.random((1, hidden)) + 0.5, jnp.float32)
+    args = (
+        jnp.asarray(x, jnp.bfloat16),
+        jnp.asarray(pos),
+        jnp.asarray(w, jnp.bfloat16),
+        jnp.asarray(valid),
+        jnp.asarray(group_sizes),
+    )
+    routed = tc_combine.tc_combine(*args, topk=TOPK, interpret=pltpu.InterpretParams())
+    fused = tc_combine.tc_combine(
+        *args,
+        topk=TOPK,
+        shared_down=(act, w2, s2),
+        shared_e4m3=True,
+        interpret=pltpu.InterpretParams(detect_races=True),
+    )
+    # gmm_v2.quantize_rows_fp8's rounding: bf16 rows times bf16(1 / scale).
+    act_f = np.asarray(act.astype(jnp.float32))
+    act_scale = np.abs(act_f).max(axis=1, keepdims=True) / np.float32(448.0)
+    inv = jnp.asarray(1.0 / act_scale).astype(jnp.bfloat16)
+    act8 = np.asarray((act * inv).astype(jnp.float8_e4m3fn))
+    y = (act8.astype(np.float32) @ np.asarray(w2.astype(jnp.float32))) * act_scale
+    ref = y * np.asarray(s2) + np.asarray(routed.astype(jnp.float32))
+    got = np.asarray(fused.astype(jnp.float32))
+    assert not np.isnan(got).any()
+    np.testing.assert_allclose(got, ref, rtol=1e-2, atol=2e-2)
+    # Within e4m3 rounding of the bf16 activation's product.
+    exact = np.asarray(
+        (jnp.matmul(act, w2.astype(jnp.bfloat16)).astype(jnp.float32) * s2)
+        + routed.astype(jnp.float32)
+    )
+    assert np.abs(got - exact).mean() < 0.05 * np.abs(exact).mean()
+
+
 def test_token_pieces_equal_the_whole():
     """fused_moe_gmm's TPU_MOE_TC_COMBINE_PIECES: consecutive token pieces of
     the routes, combined one call each, give the whole call's rows."""

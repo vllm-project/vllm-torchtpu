@@ -33,6 +33,7 @@ from vllm_torchtpu.kernels.experimental.moe_dense_expert_fp4 import (
 )
 from vllm_torchtpu.kernels.megablox import pair_combine, tc_combine
 from vllm_torchtpu.kernels.megablox.gmm_v2 import (
+    FP8_DECODE_MAX_M,
     get_packing_factor,
     gmm_v2,
     gmm_v2_mlp,
@@ -675,14 +676,28 @@ def moe_gmm(
     topk_weights = topk_weights_flat.reshape((num_tokens, topk))
     valid_mask = valid_mask_flat.reshape((num_tokens, topk))
 
-    if (
+    fp4_mlp = (
         _is_fp4_weight(w1)
         and _is_fp4_weight(w2)
         and get_packing_factor(w1.dtype, rhs_quant_dtype) == 1
         and get_packing_factor(w2.dtype, rhs_quant_dtype) == 1
         and w1_bias is None
         and w2_bias is None
-    ):
+    )
+    # gmm_v2's prefill tiles of fp4 experts with lane-aligned K blocks run
+    # fp8 x fp8 (uses_fp8_w8a8, fp8_rhs_feed_dtype).
+    tpu_info = pltpu.get_tpu_info()
+    w8a8_gmms = (
+        envs.TPU_GMM_FP8_W8A8
+        and fp4_mlp
+        and num_tokens * topk > FP8_DECODE_MAX_M
+        and w1_scale is not None
+        and (w1.shape[1] // w1_scale.shape[1]) % tpu_info.num_lanes == 0
+        and tpu_info.is_matmul_supported(
+            jnp.float8_e4m3fn.dtype, jnp.float8_e4m3fn.dtype
+        )
+    )
+    if fp4_mlp:
         # One kernel for both gmms (gmm_v2_mlp): down's first weight block
         # loads under gate_up's last step instead of after it. Packing
         # factor 1 means rhs_quant_dtype carries nothing gmm_v2_mlp needs.
@@ -912,6 +927,9 @@ def moe_gmm(
                     # fallback is never taken; without its conditional XLA
                     # can schedule the combine plan ahead of the GMM.
                     fallback=False,
+                    # The W8A8 GMMs round the routed experts' rows to e4m3;
+                    # the shared expert's down projection follows them.
+                    shared_e4m3=w8a8_gmms,
                 ).astype(x.dtype)
                 # Per piece, so a piece's consumer need not wait for the rest.
                 out.append(_add_shared_down(routed, None if fuse else piece_shared))

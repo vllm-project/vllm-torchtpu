@@ -29,7 +29,9 @@ residual all-reduces.
 With ``shared_down`` the block also adds a shared expert's down projection
 (its [TB, i_s] activation against e4m3 weights held in VMEM), rounded as
 fused_moe_gmm.shared_expert_mlp rounds it, so the routed sum is not written to
-HBM and read back by a separate add.
+HBM and read back by a separate add. ``shared_e4m3`` instead quantizes the
+activation to e4m3 per row and contracts e4m3 x e4m3 at the MXU's fp8 rate,
+adding the product to the f32 routed sum before its one bf16 rounding.
 """
 
 import functools
@@ -39,6 +41,8 @@ import jax.numpy as jnp
 from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
+
+from vllm_torchtpu.kernels.megablox.gmm_v2 import quantize_rows_fp8
 
 # Rows per DMA unit: one sublane tile of packed bf16.
 TILE_ROWS = 16
@@ -145,6 +149,7 @@ def _kernel(
     maxt: int,
     topk: int,
     shared: bool,
+    shared_e4m3: bool,
 ):
     if shared:
         act_ref, w2s_ref, s2s_ref, *refs = refs  # [TB, i_s] bf16, [i_s, H], [1, H]
@@ -274,6 +279,14 @@ def _kernel(
         if not shared:
             out_ref[...] = total.astype(out_ref.dtype)
             return
+        if shared_e4m3:
+            act8, act_scale = quantize_rows_fp8(act_ref[...])
+            for c0 in range(0, hidden, _SHARED_COLS):
+                cols = slice(c0, c0 + _SHARED_COLS)
+                y = jnp.dot(act8, w2s_ref[:, cols], preferred_element_type=jnp.float32)
+                y = y * act_scale * s2s_ref[:, cols]
+                out_ref[:, cols] = (total[:, cols] + y).astype(out_ref.dtype)
+            return
         act = act_ref[...]
         for c0 in range(0, hidden, _SHARED_COLS):
             cols = slice(c0, c0 + _SHARED_COLS)
@@ -293,7 +306,9 @@ def _kernel(
         finish(acc[...])
 
 
-@functools.partial(jax.jit, static_argnames=("topk", "fallback", "interpret"))
+@functools.partial(
+    jax.jit, static_argnames=("topk", "fallback", "shared_e4m3", "interpret")
+)
 def tc_combine(
     x: jax.Array,
     pos: jax.Array,
@@ -304,6 +319,7 @@ def tc_combine(
     topk: int,
     shared_down: tuple[jax.Array, jax.Array, jax.Array] | None = None,
     fallback: bool = True,
+    shared_e4m3: bool = False,
     interpret=False,
 ) -> jax.Array:
     """out[t] = sum_j where(valid, weights * x[pos], 0) over j < topk, f32
@@ -311,7 +327,9 @@ def tc_combine(
     grouped by local expert (sizes `group_sizes`), tokens ascending within a
     group; `pos`, `weights`, `valid` are flat [T * topk] in token-major order.
     ``shared_down`` (activation [T, i_s] bf16, w2 [i_s, H] e4m3, s2 [1, H]
-    f32) adds bf16(bf16(act @ w2) * s2) to the bf16 sum, in bf16.
+    f32) adds bf16(bf16(act @ w2) * s2) to the bf16 sum, in bf16; with
+    ``shared_e4m3``, (e4m3(act) @ w2) * s2 to the f32 sum before its bf16
+    rounding.
     ``fallback=False`` drops the gather fallback for rows out of token order
     (a caller whose routes come from a stable sort by expert never takes it):
     the plain kernel call lets XLA overlap an async collective with it, which
@@ -358,7 +376,11 @@ def tc_combine(
     )
     combine = pl.pallas_call(
         functools.partial(
-            _kernel, maxt=maxt, topk=topk, shared=shared_down is not None
+            _kernel,
+            maxt=maxt,
+            topk=topk,
+            shared=shared_down is not None,
+            shared_e4m3=shared_e4m3,
         ),
         grid_spec=grid_spec,
         out_shape=jax.ShapeDtypeStruct((num_tokens, hidden), jnp.bfloat16),
