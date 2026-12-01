@@ -18,7 +18,7 @@ from __future__ import annotations
 import pytest
 import torch
 from torch import nn
-from vllm.config import VllmConfig, set_current_vllm_config
+from vllm.config import DeviceConfig, VllmConfig, set_current_vllm_config
 from vllm.model_executor.layers.fused_moe import RoutedExperts
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
@@ -131,7 +131,7 @@ def test_real_moe_pwal_parity_and_reentry_idempotency(
     layer.w2_weight = nn.Parameter(down.clone(), requires_grad=False)
     layer.moe_config = moe_config
 
-    with set_current_vllm_config(VllmConfig()):
+    with set_current_vllm_config(VllmConfig(device_config=DeviceConfig(device="cpu"))):
         method = unq_mod.VllmUnquantizedFusedMoEMethod(layer.moe_config)
         layer.quant_method = method
         method.process_weights_after_loading(layer)
