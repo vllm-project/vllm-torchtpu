@@ -175,12 +175,24 @@ def tail_spec(
     )
 
 
+def _first_max_token(t: jax.Array) -> jax.Array:
+    """`[R, M, >=2]` per-rank `(max, index)` pairs -> `[M]` int32: the index of the
+    first maximal rank, as `argmax` over ranks then a gather picks it (NaN counts as
+    the maximum; ties go to the lower rank). One elementwise pass over the static
+    ranks instead of a reduce and a gather."""
+    best_v, best_i = t[0, :, 0], t[0, :, 1]
+    for r in range(1, t.shape[0]):
+        v = t[r, :, 0]
+        take = (v > best_v) | (jnp.isnan(v) & ~jnp.isnan(best_v))
+        best_v = jnp.where(take, v, best_v)
+        best_i = jnp.where(take, t[r, :, 1], best_i)
+    return best_i.astype(I32)
+
+
 def greedy_tokens(top: jax.Array, R: int, M: int) -> jax.Array:
     """`[R*M, 128]` per-rank pairs -> `[M]` int32 tokens: argmax over ranks, ties to
     lower rank."""
-    t = top.reshape(R, M, 128)
-    best = jnp.argmax(t[:, :, 0], axis=0)  # first maximal rank
-    return jnp.take_along_axis(t[:, :, 1], best[None], axis=0)[0].astype(I32)
+    return _first_max_token(top.reshape(R, M, 128))
 
 
 def mesh_greedy_tokens(mesh: Any, oneshot: bool = False) -> Any:
@@ -203,8 +215,7 @@ def mesh_greedy_tokens(mesh: Any, oneshot: bool = False) -> Any:
             if oneshot
             else jax.lax.all_gather(pairs, "tp")
         )
-        best = jnp.argmax(t[:, :, 0], axis=0)
-        return jnp.take_along_axis(t[:, :, 1], best[None], axis=0)[0].astype(I32)
+        return _first_max_token(t)
 
     return jax.shard_map(
         per_rank, mesh=mesh, in_specs=P("tp"), out_specs=P(), check_vma=False
