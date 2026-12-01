@@ -943,7 +943,13 @@ def test_load_weights_loads_ple_or_drops_it_when_disabled(
     for name, tensor in expected.items():
         torch.testing.assert_close(state[name], tensor)
     last_shard_start = 2 * math.ceil(_TABLE_ROWS / _PLE["split_ngram_parts"])
-    torch.testing.assert_close(state[f"{table}.weight"][last_shard_start:], last_shard)
+    ple_table = model.get_submodule(table)
+    torch.testing.assert_close(
+        ple_table.local_rows(torch.arange(last_shard_start, _TABLE_ROWS)),
+        last_shard,
+        rtol=0,
+        atol=0,
+    )
 
 
 def test_ple_cache_shares_the_gdn_state_spec(fake_sublayers, monkeypatch) -> None:

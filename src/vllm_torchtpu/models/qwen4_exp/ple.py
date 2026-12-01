@@ -318,10 +318,12 @@ class Qwen4ExpPLETable(PLEVocabParallelEmbedding):
     def finalize_weights(self, max_elements: int = _MAX_GATHER_ELEMENTS) -> None:
         """Splits large tables (32-bit TPU gather offsets) and lane-packs rows."""
         weight = self._parameters.get("weight")
-        if weight is None or weight.numel() <= max_elements:
+        if weight is None:
             return
         num_lanes = pltpu.get_tpu_info_for_chip(get_chip_version(), 1).num_lanes
         rows_per_pack = num_lanes // math.gcd(self.embedding_dim, num_lanes)
+        if weight.numel() <= max_elements and rows_per_pack == 1:
+            return
         raw_chunk_rows = max(1, max_elements // self.embedding_dim)
         chunk_rows = (
             (raw_chunk_rows // rows_per_pack) * rows_per_pack
