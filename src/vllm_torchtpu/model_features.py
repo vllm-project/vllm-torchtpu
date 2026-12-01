@@ -326,6 +326,16 @@ class SharedFeatures:
     # a second hybrid model shows identical block allocations and no regression.
     kv_coord_group_replay: bool = False
 
+    # Engine core: PrefixAwareScheduler skips the warmth scoring (one prefix-
+    # cache lookup per waiting request, every step) when no seat is free and
+    # the whole queue fits the window; admission order is unchanged.
+    # Off by default: timed only with Qwen4Exp's served PrefixAwareScheduler
+    # queue.
+    # TODO(DRZDONG): make it the default and remove this field once a second
+    # model served with PrefixAwareScheduler shows the same admission order and
+    # no regression.
+    paw_skip_full: bool = False
+
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):
             value = self.__dict__[field.name]
