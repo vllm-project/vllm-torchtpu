@@ -175,6 +175,58 @@ def hbm_usage_gb(devices: Any) -> list[tuple[float, float]]:
     return usage
 
 
+def device_memory_summary(device: Any = None) -> str:
+    """This process's TPU memory in GiB as one log field, for diagnostics.
+
+    Reports the torch allocator's in-use and peak bytes
+    (``torch.accelerator.memory_allocated`` and ``max_memory_allocated``),
+    the device's free and total bytes (``torch.accelerator.get_memory_info``)
+    and the PJRT counters of the local JAX devices (``bytes_in_use``,
+    ``peak_bytes_in_use``, ``bytes_limit``). One process can drive several
+    TPU cores (for example tensor parallelism in one engine), so each PJRT
+    counter is the largest value over this process's local devices: the
+    worst core. A counter the runtime does not provide is left out, so the
+    result is ``"n/a"`` when none is available.
+
+    Args:
+        device: The torch device to query; ``None`` means the current one.
+
+    Returns:
+        A string such as ``"alloc=81.20 alloc_peak=88.02 free=13.11
+        total=94.74 pjrt_in_use=81.63 pjrt_peak=88.40 pjrt_limit=94.74
+        pjrt_devices=8"``.
+    """
+    gib = float(1 << 30)
+    fields = []
+    for name, read in (
+        ("alloc", lambda: torch.accelerator.memory_allocated(device)),
+        ("alloc_peak", lambda: torch.accelerator.max_memory_allocated(device)),
+    ):
+        try:
+            fields.append(f"{name}={read() / gib:.2f}")
+        except Exception:  # noqa: BLE001 - diagnostics only
+            pass
+    try:
+        free, total = torch.accelerator.get_memory_info(device)
+        fields.append(f"free={free / gib:.2f} total={total / gib:.2f}")
+    except Exception:  # noqa: BLE001 - diagnostics only
+        pass
+    try:
+        all_stats = [d.memory_stats() or {} for d in jax.local_devices()]
+        for name, key in (
+            ("pjrt_in_use", "bytes_in_use"),
+            ("pjrt_peak", "peak_bytes_in_use"),
+            ("pjrt_limit", "bytes_limit"),
+        ):
+            values = [s[key] for s in all_stats if key in s]
+            if values:
+                fields.append(f"{name}={max(values) / gib:.2f}")
+        fields.append(f"pjrt_devices={len(all_stats)}")
+    except Exception:  # noqa: BLE001 - diagnostics only
+        pass
+    return " ".join(fields) or "n/a"
+
+
 class HbmBudget(NamedTuple):
     """HBM accounting for the KV-cache budget, summed across devices.
 
