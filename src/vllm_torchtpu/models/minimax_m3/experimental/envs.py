@@ -392,6 +392,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MINIMAX_M3_KV4_SHARED_SCALES": env_bool(
         "TPU_MINIMAX_M3_KV4_SHARED_SCALES", default=False
     ),
+    "TPU_MINIMAX_M3_MSA_DECODE_G24": env_bool(
+        "TPU_MINIMAX_M3_MSA_DECODE_G24", default=False
+    ),
     "TPU_MINIMAX_M3_MSA_INDEX_REUSE_DECODE": env_str(
         "TPU_MINIMAX_M3_MSA_INDEX_REUSE_DECODE", ""
     ),
@@ -406,6 +409,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "TPU_MINIMAX_M3_MSA_MXU_MASK": env_bool(
         "TPU_MINIMAX_M3_MSA_MXU_MASK", default=False
+    ),
+    "TPU_MINIMAX_M3_MSA_MXU_PAGE_HITS": env_bool(
+        "TPU_MINIMAX_M3_MSA_MXU_PAGE_HITS", default=False
     ),
     "TPU_MINIMAX_M3_MSA_PAGE_CACHE_SORT": env_str(
         "TPU_MINIMAX_M3_MSA_PAGE_CACHE_SORT", ""
