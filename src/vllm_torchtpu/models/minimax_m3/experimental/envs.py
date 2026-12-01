@@ -574,6 +574,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_SPEC_SYNTHETIC_ROW_SPLIT": env_bool(
         "TPU_SPEC_SYNTHETIC_ROW_SPLIT", default=True
     ),
+    "TPU_TOKEN_BUCKET_DROP": lambda: [
+        int(v)
+        for v in os.getenv(  # experimental-env-read: served reference flags
+            "TPU_TOKEN_BUCKET_DROP", ""
+        )
+        .replace(":", ",")
+        .split(",")
+        if v.strip()
+    ],
     "TPU_TP_AR_QDQ_MIN_TOKENS": env_int("TPU_TP_AR_QDQ_MIN_TOKENS", 0),
     "TPU_TP_AR_QDQ_ROWS": env_int("TPU_TP_AR_QDQ_ROWS", 0),
     "TPU_TP_PALLAS_ALL_REDUCE_DIRECT_ROWS": env_int(
