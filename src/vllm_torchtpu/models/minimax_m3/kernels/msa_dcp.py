@@ -205,7 +205,13 @@ def _local_topk(s, pos, rank, *, block_size, topk, init_blocks, local_blocks, dc
     # f32 column ids (exact below 2**24): an int32 lane min lowers to two
     # f32 ones, on the 16-bit halves.
     cols = cols.astype(jnp.float32)
-    picks = _chained_picks if rows <= _CHAINED_PICK_MAX_ROWS else _serial_picks
+    sortable = width % 128 == 0 and topk <= 128 and topk & (topk - 1) == 0
+    if rows <= _SORTED_PICK_MAX_ROWS and sortable:
+        picks = _sorted_picks
+    elif rows <= _CHAINED_PICK_MAX_ROWS:
+        picks = _chained_picks
+    else:
+        picks = _serial_picks
     picked, picked_cols = picks(s, cols, topk)
     blocks = picked_cols.astype(jnp.int32) * dcp + rank
     return picked, jnp.where(picked > _NEG_INF, blocks, -1)
@@ -216,6 +222,12 @@ def _local_topk(s, pos, rank, *, block_size, topk, init_blocks, local_blocks, dc
 # serial picks chain two per pick, the chained ones one, for ~60% more vector
 # ops. From 32 rows (AOT, 4,096 columns) those ops outlast the shorter chain.
 _CHAINED_PICK_MAX_ROWS = 24
+# Row blocks of up to this many rows (one vreg of rows) pick with
+# `_sorted_picks`: 7 dependent lane rotations instead of 16 dependent lane
+# reductions (AOT, the 8 x 4,096 `local_candidates` kernel: 1,860 vs 3,202
+# critical-path cycles). At 16 and 24 rows its compare-exchange work outlasts
+# that (3,323 and 4,961 bundles vs 3,195 and 4,592 for the chained picks).
+_SORTED_PICK_MAX_ROWS = 8
 
 
 def _serial_picks(s, cols, topk):
@@ -233,6 +245,87 @@ def _serial_picks(s, cols, topk):
         jnp.concatenate(picked_scores, axis=1),
         jnp.concatenate(picked_cols, axis=1),
     )
+
+
+def _better(a, b):
+    """``(better, worse)`` of two ``(score, column)`` pairs in the picks'
+    order: the higher score, ties to the lower column."""
+    (sa, ca), (sb, cb) = a, b
+    first = (sa > sb) | ((sa == sb) & (ca < cb))
+    return (
+        (jnp.where(first, sa, sb), jnp.where(first, ca, cb)),
+        (jnp.where(first, sb, sa), jnp.where(first, cb, ca)),
+    )
+
+
+def _sort_pairs(pairs):
+    """Bitonic sort of a power-of-two list of pairs, best first."""
+    pairs = list(pairs)
+    n = len(pairs)
+    k = 2
+    while k <= n:
+        j = k // 2
+        while j >= 1:
+            for i in range(n):
+                if i ^ j > i:
+                    hi, lo = _better(pairs[i], pairs[i ^ j])
+                    pairs[i], pairs[i ^ j] = (hi, lo) if i & k == 0 else (lo, hi)
+            j //= 2
+        k *= 2
+    return pairs
+
+
+def _merge_best(a, b):
+    """The best ``len(a)`` of two best-first lists, best first."""
+    n = len(a)
+    merged = [_better(a[i], b[n - 1 - i])[0] for i in range(n)]
+    j = n // 2
+    while j >= 1:
+        for i in range(n):
+            if i ^ j > i:
+                merged[i], merged[i ^ j] = _better(merged[i], merged[i ^ j])
+        j //= 2
+    return merged
+
+
+def _sorted_picks(s, cols, topk):
+    """`_serial_picks` without a chain of lane reductions: each lane sorts
+    its columns (one per 128-column vreg; `s` is whole vregs wide) into its
+    best `topk` with compare-exchanges, then the lanes merge pairwise over 7
+    lane rotations (64, 32, ..., 1 lanes apart), leaving every row's picks,
+    best first, in lane 0 of the `topk` vregs. `topk` is a power of two."""
+    rows, width = s.shape
+    lanes = 128
+    pairs = [
+        (s[:, j : j + lanes], cols[:, j : j + lanes]) for j in range(0, width, lanes)
+    ]
+    # Padding entries rank after every column.
+    pad = (
+        jnp.full((rows, lanes), _NEG_INF, s.dtype),
+        jnp.full((rows, lanes), width, cols.dtype),
+    )
+    pairs += [pad] * (-len(pairs) % topk)
+    best = None
+    for i in range(0, len(pairs), topk):
+        part = _sort_pairs(pairs[i : i + topk])
+        best = part if best is None else _merge_best(best, part)
+    shift = lanes // 2
+    while shift >= 1:
+        rolled = [
+            (pltpu.roll(p, lanes - shift, 1), pltpu.roll(c, lanes - shift, 1))
+            for p, c in best
+        ]
+        best = _merge_best(best, rolled)
+        shift //= 2
+    lane = jax.lax.broadcasted_iota(jnp.int32, (rows, lanes), 1)
+    picked = jnp.zeros((rows, lanes), s.dtype)
+    picked_cols = jnp.zeros((rows, lanes), cols.dtype)
+    for k, (p, c) in enumerate(best):
+        if k:  # lane 0 to lane k
+            p, c = pltpu.roll(p, k, 1), pltpu.roll(c, k, 1)
+        picked = jnp.where(lane == k, p, picked)
+        picked_cols = jnp.where(lane == k, c, picked_cols)
+    return picked[:, :topk], picked_cols[:, :topk]
 
 
 def _chained_picks(s, cols, topk):

@@ -72,6 +72,8 @@ def _inputs(num_tokens, num_cols, *, dcp, seed):
         (512, 256, False),  # decode-sized: full width
         (40, 256, False),  # row-major block
         (8, 4096, False),  # row-major decode step at the served width
+        (8, 512, False),  # one vreg of rows, fewer columns per lane than topk
+        (5, 256, False),
     ],
 )
 @pytest.mark.parametrize("rank", [0, 1])
