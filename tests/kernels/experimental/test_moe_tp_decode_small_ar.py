@@ -106,7 +106,9 @@ def test_small_ar_is_keyword_only_and_off_by_default(monkeypatch):
 
 
 def test_nvfp4_name_and_admission(monkeypatch):
-    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    monkeypatch.syspath_prepend(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    )
     import test_moe_tp_decode_nvfp4 as t  # noqa: E402
 
     from vllm_torchtpu.kernels.experimental.moe_tp_decode import nvfp4
@@ -124,7 +126,7 @@ def test_nvfp4_name_and_admission(monkeypatch):
             *shps, topk=8, n_ranks=N, small_ar=True
         )
     # The flag-on 16-row plan grows by exactly the small path's scratch and
-    # temporaries (TPU K_os vs K0: 31,350,784 vs 29,384,704 B); 32 rows do not.
+    # temporaries (small_ar=True vs False: 31,350,784 vs 29,384,704 B); 32 rows do not.
     cfg, info = t.GLM52_EP2TP4, _tpu7x()
     g = nvfp4.group_size(cfg["i"], cfg["e"] // cfg["ep"])
 
@@ -143,7 +145,9 @@ def test_nvfp4_kernel_lowers_for_tpu7x_with_the_small_path(monkeypatch):
     from jax.sharding import Mesh
     from jax.sharding import PartitionSpec as P
 
-    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    monkeypatch.syspath_prepend(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    )
     import test_moe_tp_decode_nvfp4 as t  # noqa: E402
 
     from vllm_torchtpu.kernels.experimental.moe_tp_decode import nvfp4
@@ -190,6 +194,99 @@ def test_nvfp4_kernel_lowers_for_tpu7x_with_the_small_path(monkeypatch):
     assert "tpu_custom_call" in text and "-small_4" in text
 
 
+def test_admission_plans_the_small_scratch(monkeypatch):
+    """small_ar reaches the VMEM plan: with a VMEM capacity between the 16-row
+    plans without and with the small one-shot's scratch, admission takes the
+    16-row bucket with the switch off and refuses it with the switch on."""
+    import dataclasses
+
+    monkeypatch.syspath_prepend(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    )
+    import test_moe_tp_decode_nvfp4 as t  # noqa: E402
+
+    from vllm_torchtpu.kernels.experimental.moe_tp_decode import nvfp4
+
+    monkeypatch.setattr(pltpu, "get_tpu_info", _tpu7x)
+    cfg, info = t.GLM52_EP2TP4, _tpu7x()
+    g = nvfp4.group_size(cfg["i"], cfg["e"] // cfg["ep"])
+
+    def need(small_ar):
+        spec = all_reduce.make_spec(N, 16, cfg["h"], small_ar=small_ar)
+        b13, b2 = cfg["h"] // cfg["b13"], cfg["i"] // cfg["b2"]
+        plan = nvfp4._vmem_plan(
+            16, cfg["h"], cfg["i"], b13, b2, g, cfg["e"], cfg["fs"], info, spec
+        )
+        return plan[0]
+
+    lo, hi = need(False), need(True)
+    assert lo < hi
+    cap = int((lo + hi) / 2 * nvfp4.VMEM_HEADROOM / nvfp4.VMEM_FRACTION)
+    tight = dataclasses.replace(info, vmem_capacity_bytes=cap)
+    monkeypatch.setattr(pltpu, "get_tpu_info", lambda: tight)
+    shps = t._shapes(16, cfg)
+    assert nvfp4.can_use_moe_tp_decode_nvfp4(*shps, topk=8, n_ranks=N)
+    assert not nvfp4.can_use_moe_tp_decode_nvfp4(
+        *shps, topk=8, n_ranks=N, small_ar=True
+    )
+
+
+@pytest.mark.tpu_test
+@pytest.mark.multichip
+def test_one_shot_runs_on_tpu_for_three_and_four_valid_rows(monkeypatch):
+    """On hardware, with the one-shot's sum order reversed while it traces, the
+    constructed column (1, 2^-8, 2^-24, 2^-24, 0, ...) sums to 1.0078125 for
+    3 and 4 valid rows (so the one-shot ran) and stays 1.0 for 1 and 2 valid
+    rows (the fold owns them) and for 4 rows without the reversal."""
+    from jax.sharding import Mesh
+    from jax.sharding import PartitionSpec as P
+
+    if jax.default_backend() != "tpu" or len(jax.devices("tpu")) < N:
+        pytest.skip(f"needs a TPU host with >= {N} cores")
+    mesh = Mesh(np.asarray(jax.devices("tpu")[:N]), ("d",))
+    small = all_reduce.make_spec(N, M, H, small_ar=True)
+    assert small.small_rows == 4 and small.fold_rows == 2
+    ranks = jnp.arange(N, dtype=jnp.int32).reshape(N, 1)
+
+    def corner(nv):
+        call = all_reduce.standalone(small)
+
+        def one(x, rank, n_valid):
+            return call(jnp.stack([n_valid.reshape(()), rank.reshape(())]), x)
+
+        fn = jax.jit(
+            jax.shard_map(
+                one,
+                mesh=mesh,
+                in_specs=(P("d"), P("d"), P()),
+                out_specs=P("d"),
+                check_vma=False,
+            )
+        )
+        x = jnp.asarray(_constructed(), BF16).reshape(N * M, H)
+        out = np.asarray(fn(x, ranks, jnp.asarray([nv], jnp.int32)), np.float32)
+        return out.reshape(N, M, H)[:, 0, 0]
+
+    assert set(corner(4)) == {1.0}
+    real_sum, real_small = all_reduce._sum_slots, all_reduce._small_one_shot
+
+    def reversed_sum(load, count):
+        return real_sum(lambda q: load(count - 1 - q), count)
+
+    def small_reversed(*args):
+        all_reduce._sum_slots = reversed_sum
+        try:
+            return real_small(*args)
+        finally:
+            all_reduce._sum_slots = real_sum
+
+    monkeypatch.setattr(all_reduce, "_small_one_shot", small_reversed)
+    for nv in (3, 4):
+        assert set(corner(nv)) == {1.0078125}, nv
+    for nv in (1, 2):
+        assert set(corner(nv)) == {1.0}, nv
+
+
 # --- 8 CPU devices (interpret mode, race detector) ---------------------------
 
 
@@ -206,7 +303,7 @@ def _run_worker():
         env=env,
         capture_output=True,
         text=True,
-        timeout=1500,
+        timeout=540,
     )
     lines = [ln for ln in proc.stdout.splitlines() if ln.startswith("RESULT ")]
     assert proc.returncode == 0 and lines, proc.stdout[-3000:] + proc.stderr[-3000:]
@@ -247,8 +344,8 @@ def test_two_calls_in_one_program(on_8_devices):
 @pytest.mark.parametrize("fault", ["slot", "order", "flip"])
 def test_faults_are_caught(on_8_devices, fault):
     """A wrong destination slot, a sum out of rank order (on the constructed
-    column) and a sign flip of one element of one rank's partial each change
-    the output."""
+    column) and a sign flip of element (0, 0) of every rank's partial each
+    change the output."""
     assert on_8_devices["faults"][fault] is True
 
 

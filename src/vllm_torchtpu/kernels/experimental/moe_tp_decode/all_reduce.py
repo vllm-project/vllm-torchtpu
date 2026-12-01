@@ -52,13 +52,14 @@ same sum and lands in the same place, so the output bits are the same. The
 fold path (one lane group per chunk) stays serial.
 
 Small one-shot (spec.small_rows, TPU_MOE_TP_DECODE_SMALL_AR): in the bucket of
-tile_rows rows, fold_rows < n_valid <= small_rows (the c1 decode step's 3-4
-valid rows) skip the reduce-scatter and all-gather: every rank stores its
-valid rows in its own slot of a [n, small_rows, h] buffer, copies them to the
-same slot of every other rank's buffer, and sums the n slots in rank order in
-f32, rounded once to bf16 -- the sum every other path computes, so the same
-bits. It moves (n - 1) x small_rows rows per rank instead of the full path's
-two-shot over tile_rows rows.
+tile_rows rows, fold_rows < n_valid <= small_rows (3-4 valid rows at 8 ranks
+and hidden 6144: the concurrency-1 decode step) skip the reduce-scatter and
+all-gather: every rank stores its valid rows in its own slot of a
+[n, small_rows, h] buffer, copies them to the same slot of every other rank's
+buffer, and sums the n slots in rank order in f32, rounded once to bf16 -- the
+sum every other path computes, so the same bits. It moves (n - 1) x
+small_rows rows per rank instead of the full path's two-shot over tile_rows
+rows.
 
 n_valid must be the same on every rank (one replicated value). The barrier
 semaphore gets one signal from every rank at entry and is waited for n
@@ -83,8 +84,8 @@ VMEM_FRACTION = 0.75
 _MESH = pl.DeviceIdType.MESH
 # `standalone` asks for this multiple of its planned bytes.
 _STANDALONE_HEADROOM = 2.0
-# Valid rows of the c1 decode step (one request, 1 + 3 MTP tokens): the most the
-# small one-shot takes.
+# Valid rows of the concurrency-1 decode step (one request, 1 + 3 MTP tokens):
+# the most the small one-shot takes.
 SMALL_ROWS = 4
 
 
@@ -192,11 +193,11 @@ def make_spec(
             f"the piece exchange needs at most {n} lane groups per chunk, not "
             f"{lane_groups}"
         )
-    lo = tile_rows // lane_groups if lane_groups >= 2 else 0
-    small_rows = SMALL_ROWS if small_ar and m == tile_rows and lo < SMALL_ROWS else 0
-    return AllReduceSpec(
-        n, m, h, tile_rows, info.num_lanes, pair_rows, piece_rows, small_rows
-    )
+    spec = AllReduceSpec(n, m, h, tile_rows, info.num_lanes, pair_rows, piece_rows)
+    lo = spec.fold_rows if spec.fold else 0
+    if small_ar and m == tile_rows and lo < SMALL_ROWS:
+        spec = dataclasses.replace(spec, small_rows=SMALL_ROWS)
+    return spec
 
 
 def kernel_name(spec: AllReduceSpec) -> str:

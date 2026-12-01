@@ -4113,6 +4113,44 @@ def test_selftest_covers_only_untested_buckets(monkeypatch):
     assert len(tested) == 1
 
 
+@pytest.mark.parametrize("small_ar", [False, True])
+def test_arming_hands_small_ar_to_admission_statics_and_selftest(monkeypatch, small_ar):
+    """TPU_MOE_TP_DECODE_SMALL_AR reaches all three places it must: admission
+    plans the small scratch (can_use_fn gets small_ar), the op's statics carry
+    it to the kernel, and the start-up self-test runs the small path; with the
+    switch off, none of them do."""
+    h = _build_precedence_harness(monkeypatch)
+    for k, v in {
+        "USE_MOE_TP_DECODE_NVFP4_KERNEL": "1",
+        "TPU_MOE_SKIP_PADDED_TOKENS": "1",
+        "USE_MOE_TP_DECODE_KERNEL": "0",
+        "FUSED_MOE_DECODE_KERNEL": "0",
+        "TPU_MOE_TP_DECODE_HBM_OPERANDS": "0",
+        "TPU_MOE_TP_DECODE_SMALL_AR": "1" if small_ar else "0",
+    }.items():
+        monkeypatch.setenv(k, v)
+    admitted = []
+    real_can_use = h.pm.adapter.kernel.can_use_moe_tp_decode_nvfp4
+
+    def can_use(*args, **kwargs):
+        admitted.append(kwargs.get("small_ar"))
+        return real_can_use(*args, **kwargs)
+
+    monkeypatch.setattr(h.pm.adapter.kernel, "can_use_moe_tp_decode_nvfp4", can_use)
+    selftests = []
+    monkeypatch.setattr(
+        h.pm.fp8_decode,
+        "_selftest",
+        lambda _topo, buckets, _dev, *_settings, small_ar=False: (
+            selftests.append(small_ar) or []
+        ),
+    )
+    h.arm_in_runner_order(h.Model(h.make_runner("model.layers.0.mlp", "nvfp4")))
+    assert admitted and all(v is small_ar for v in admitted), admitted
+    assert h.nvfp4_statics and all(st.small_ar is small_ar for st in h.nvfp4_statics)
+    assert selftests == [small_ar]
+
+
 def test_c1_pre_load_admission_preserves_block16_and_bit_exact_fallback(monkeypatch):
     """C1 regression: refused layers keep checkpoint block-16 scales, log one
     WARNING, return arm()==0, and match flag-off apply_monolithic bit-for-bit."""
@@ -4702,7 +4740,12 @@ def test_op_body_hands_small_ar_to_the_kernel(monkeypatch, small_ar):
         return jnp.zeros(x.shape, jnp.bfloat16)
 
     monkeypatch.setattr(kernel, "moe_tp_decode_nvfp4", recorder)
-    monkeypatch.setattr(kernel, "can_use_moe_tp_decode_nvfp4", lambda *a, **k: True)
+    checked = []
+    monkeypatch.setattr(
+        kernel,
+        "can_use_moe_tp_decode_nvfp4",
+        lambda *a, **k: checked.append(k.get("small_ar")) or True,
+    )
     cfg = SMALL_TP8
     statics = adapter._OpStatics(
         topk=cfg["topk"],
@@ -4734,3 +4777,4 @@ def test_op_body_hands_small_ar_to_the_kernel(monkeypatch, small_ar):
     )
     jax.eval_shape(fn, *args)
     assert seen and all(v is small_ar for v in seen), seen
+    assert checked and all(v is small_ar for v in checked), checked

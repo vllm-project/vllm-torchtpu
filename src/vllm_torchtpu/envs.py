@@ -1469,8 +1469,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "TPU_MOE_TP_DECODE_EXCHANGE_PIECES", 0
     ),
     # moe_tp_decode (NVFP4 entry): in the 16-row bucket, the in-kernel
-    # all-reduce sends 3-4 valid rows (the c1 decode step: one request, 1 + 3
-    # MTP tokens) as a one-shot of those rows alone: every rank copies its rows
+    # all-reduce sends n_valid rows with fold_rows < n_valid <= 4 (3-4 at 8
+    # ranks and hidden 6144: the concurrency-1 decode step, one request with
+    # 1 + 3 MTP tokens) as a one-shot of those rows alone: every rank copies its rows
     # to every other rank and sums the n slots in rank order in f32, rounded
     # once, so the output bits are the same as the full path's. Larger buckets
     # and other row counts keep their paths. Takes effect only where the fold

@@ -128,7 +128,8 @@ _E0_BUFFERS: dict[tuple[str, int], torch.Tensor] = {}
 # index of each op mesh the rotated collectives run over (None: XLA's).
 _ROTATED_PLACES: dict[Any, list | None] = {}
 # (rows, hidden, chip-pair rows, piece rows) of every all-reduce the
-# self-test has passed, across the TP decode MoE adapters.
+# self-test has passed, across the TP decode MoE adapters, with a trailing True
+# when it ran with the small one-shot (TPU_MOE_TP_DECODE_SMALL_AR).
 _SELFTESTED_BUCKETS: set[tuple[int, ...]] = set()
 
 
@@ -1114,8 +1115,8 @@ def _selftest(
     if small_ar and not small_used:
         logger.info_once(
             "moe_tp_decode: TPU_MOE_TP_DECODE_SMALL_AR is set but has no effect at "
-            "%d ranks: the all-reduce's fold already takes 4 rows in every armed "
-            "bucket",
+            "%d ranks: no armed bucket can take the one-shot (it needs a 16-row "
+            "bucket whose all-reduce fold takes fewer than 4 rows)",
             n_ranks,
         )
     return failures
@@ -1235,10 +1236,13 @@ def _arm_layers(
     ag_pairs: int = 0,
     pieces: int = 0,
     rotated: bool = False,
+    small_ar: bool = False,
 ) -> int:
     """Shared arm loop across TP decode MoE adapters. `ag_pairs` / `pieces`:
     the kernel's all-reduce chip-pair and piece settings, which the self-test
-    runs with (TPU_MOE_TP_DECODE_AG_PAIRS / _EXCHANGE_PIECES); `rotated`:
+    runs with (TPU_MOE_TP_DECODE_AG_PAIRS / _EXCHANGE_PIECES); `small_ar`: the
+    all-reduce's small one-shot (TPU_MOE_TP_DECODE_SMALL_AR, NVFP4 op only),
+    which the self-test also runs; `rotated`:
     resolve the rotated collectives' places for the split op
     (TPU_MOE_PREFILL_ROTATED_COLLECTIVES)."""
     from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
@@ -1272,9 +1276,6 @@ def _arm_layers(
     ).hexdigest()[:16]
     mesh_index = -1 if isinstance(topo, str) else topo.mesh_index
     _check_ranks_agree(dict(sig=sig, mesh_index=mesh_index, armed=len(plan)))
-    # The NVFP4 op's small one-shot (TPU_MOE_TP_DECODE_SMALL_AR); the FP8 op has
-    # none.
-    small_ar = any(getattr(adm.statics, "small_ar", False) for _, adm in plan)
     if plan and ag_pairs > 0:
         assert not isinstance(topo, str)
         places = _chip_places(topo)
