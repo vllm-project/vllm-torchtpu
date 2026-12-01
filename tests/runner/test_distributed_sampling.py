@@ -993,6 +993,7 @@ def test_runner_execute_model_and_sample_tokens_with_distributed_owner(
         _is_async_drafter=False,
         _greedy_head_owner=None,
         _distributed_sampling_owner=owner,
+        _flash_nucleus_spec=None,
         vocab_size=128,
         _min_tokens=SimpleNamespace(any_in=lambda _idx: False),
         _min_tokens_batch_state=lambda: {},
@@ -1168,6 +1169,7 @@ def test_precompile_distributed_sampling_warms_all_subgraphs(monkeypatch):
 
     runner = SimpleNamespace(
         _distributed_sampling_owner=owner,
+        _flash_nucleus_spec=None,
         get_pcp_planner=lambda: SimpleNamespace(
             uses_selected_logits_hidden_states=False
         ),

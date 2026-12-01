@@ -187,8 +187,17 @@ vocabulary-parallel LM-head sampling (off by default, `"off"`):
     per shard plus cross-shard logsumexp sampling.
   - Mixed chunks combining `top_k` (`1 <= top_k <= 100`), pure-temperature, and
     greedy rows run both paths and select per row.
+- `"flash_nucleus"` fuses the LM-head projection with a single-pass
+  lane-parallel certified monoid (`kernels/flash_nucleus/kernel.py`,
+  `layers/adapter/sample/flash_nucleus.py`), avoiding `[batch, vocab]` HBM
+  logit materialization and full-vocabulary TP all-gather on `TP=1` (including
+  `DP+EP` with `TP=1`) and 1D `TP > 1` for greedy, `top_p`-only, `top_k` (up to
+  the merged candidate count), pure-temperature, and mixed chunks. Uncertified
+  rows run an exact on-device micro-batched `lax.cond` fallback. Requires an
+  unquantized, unbiased LM head; ineligible configs log one warning at load and
+  fall back to full logits.
 
-Chunks with `top_p` without `top_k` or `top_k > 100`, and steps with logprobs,
+Chunks with `top_p` without `top_k` or `top_k > 100` (under `"all"`), and steps with logprobs,
 structured outputs, `min_tokens`, `repetition_penalty`, or
 `thinking_token_budget` fall back to full logits. Ineligible model/parallelism
 configs (`TP == 1`, speculative decoding, LoRA LM heads,
