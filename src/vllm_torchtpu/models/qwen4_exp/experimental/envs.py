@@ -285,6 +285,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_MAMBA_TAIL_FOLD_UNIT_CP": env_bool(
         "VLLM_TPU_MAMBA_TAIL_FOLD_UNIT_CP", default=False
     ),
+    "VLLM_TPU_MTP_LOOP_MAIN_KV_ONLY": env_bool("VLLM_TPU_MTP_LOOP_MAIN_KV_ONLY"),
     "VLLM_TPU_PLE_FUSED_GATE": env_bool("VLLM_TPU_PLE_FUSED_GATE"),
     "VLLM_TPU_PLE_OWNED_GATHER_PCT": env_nonnegative_int(
         "VLLM_TPU_PLE_OWNED_GATHER_PCT", 0
@@ -355,6 +356,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_QSA_DECODE_SLOT_READ": env_bool(
         "VLLM_TPU_QSA_DECODE_SLOT_READ", default=False
     ),
+    "VLLM_TPU_QSA_DRAFT_SELECTION_SLICE": env_bool(
+        "VLLM_TPU_QSA_DRAFT_SELECTION_SLICE"
+    ),
     "VLLM_TPU_QSA_FUSED_DCP_BLOCKS": env_bool("VLLM_TPU_QSA_FUSED_DCP_BLOCKS"),
     "VLLM_TPU_QSA_FUSED_KV_WRITE": env_bool(
         "VLLM_TPU_QSA_FUSED_KV_WRITE", default=False
@@ -373,6 +377,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_TPU_QSA_INDEXER_SC_BOUNDED_COPY": env_bool(
         "VLLM_TPU_QSA_INDEXER_SC_BOUNDED_COPY", default=False
+    ),
+    "VLLM_TPU_QSA_INDEXER_SHARD": env_bool("VLLM_TPU_QSA_INDEXER_SHARD", default=False),
+    "VLLM_TPU_QSA_INDEXER_SHARD_A2A_MIN_TOKENS": env_nonnegative_int(
+        "VLLM_TPU_QSA_INDEXER_SHARD_A2A_MIN_TOKENS", 0
+    ),
+    "VLLM_TPU_QSA_INDEXER_SHARD_SKIP_SP": env_bool(
+        "VLLM_TPU_QSA_INDEXER_SHARD_SKIP_SP", default=False
     ),
     "VLLM_TPU_QSA_INDEXER_TAIL_SKIP": env_nonnegative_int(
         "VLLM_TPU_QSA_INDEXER_TAIL_SKIP", 0
@@ -401,6 +412,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_QSA_PREFILL_BITSET_RANGED": env_bool(
         "VLLM_TPU_QSA_PREFILL_BITSET_RANGED", default=False
     ),
+    "VLLM_TPU_QSA_PREFILL_BOUND_STAB": env_str("VLLM_TPU_QSA_PREFILL_BOUND_STAB", ""),
     "VLLM_TPU_QSA_PREFILL_INDEXER_BKV": env_nonnegative_int(
         "VLLM_TPU_QSA_PREFILL_INDEXER_BKV", 256
     ),
@@ -475,6 +487,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_TPU_QSA_PREFILL_UNION_MIN_CONTEXT": env_nonnegative_int(
         "VLLM_TPU_QSA_PREFILL_UNION_MIN_CONTEXT", 32768
+    ),
+    "VLLM_TPU_QSA_PREFILL_UNION_PROBE": env_nonnegative_int(
+        "VLLM_TPU_QSA_PREFILL_UNION_PROBE", 0
+    ),
+    "VLLM_TPU_QSA_PREFILL_UNION_PROBE_LAYERS": env_str(
+        "VLLM_TPU_QSA_PREFILL_UNION_PROBE_LAYERS", ""
     ),
     "VLLM_TPU_QSA_PREFILL_UNION_QK16": env_bool("VLLM_TPU_QSA_PREFILL_UNION_QK16"),
     "VLLM_TPU_QSA_PREFILL_UNION_RUN_TABLES": env_bool(

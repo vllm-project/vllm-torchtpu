@@ -47,13 +47,28 @@ from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackend
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
 from vllm_torchtpu.logger import init_logger
 
-from . import plan
+from . import envs, plan
 from .ops.qsa_op import build_qsa_op
 from .ops.rows_update_op import (
     update_rows_,
 )
 
 logger = init_logger(__name__)
+
+
+def shared_step0_rows(
+    source: torch.Tensor, rows: torch.Tensor, num_tokens: int
+) -> torch.Tensor:
+    """Draft step 0's shared selection (bind_shared_selection): the target's
+    sink row of each request's last verified token. Every row index is below
+    the step's token count (padding rows are -1, read as row 0), and the target
+    wrote its selection to the sink's first ``num_tokens`` rows. With
+    VLLM_TPU_QSA_DRAFT_SELECTION_SLICE the gather reads only those rows, so its
+    SparseCore offload formats a [num_tokens, width] operand rather than the
+    whole [max_num_batched_tokens, width] sink (~50 us per step 0 at 8192)."""
+    if envs.VLLM_TPU_QSA_DRAFT_SELECTION_SLICE:
+        source = source[:num_tokens]
+    return source[rows.clamp_min(0)]
 
 
 @dataclass(frozen=True)
@@ -425,7 +440,12 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
             and self.main_kv_dcp > 1
             and "mtp" not in prefix
         )
-        if self.token_shard or self.decode_token_shard:
+        # VLLM_TPU_QSA_PREFILL_REPLICATED_TOKEN_SHARD: the token-sharded
+        # indexer ops for the replicated backbone's prefill graph too.
+        self.replicated_token_shard = self._replicated_token_shard_mode(
+            tp_size, pooled, prefix
+        )
+        if self.token_shard or self.decode_token_shard or self.replicated_token_shard:
             # The rank as an operand of the token-sharded indexer, so every
             # rank traces the same program.
             self.register_buffer(
@@ -474,6 +494,53 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
         )
         return active
 
+    @staticmethod
+    def _replicated_token_shard_mode(tp_size, pooled, prefix):
+        """Whether to build the token-sharded indexer ops for the replicated
+        prefill graph (``Qwen4ExpBackboneRP``, which also serves the decode
+        buckets of VLLM_TPU_QSA_DECODE_INDEXER_REQ_SHARD); the MTP draft never
+        takes it."""
+        from vllm_torchtpu.models.qwen4_exp.experimental.sequence_parallel import (
+            decode_req_shard_enabled,
+            replicated_token_shard_enabled,
+        )
+
+        active = bool(
+            tp_size > 1
+            and pooled
+            and "mtp" not in prefix
+            and (replicated_token_shard_enabled() or decode_req_shard_enabled())
+        )
+        if envs.VLLM_TPU_QSA_PREFILL_REPLICATED_TOKEN_SHARD:
+            logger.info_once(
+                "QSA token-sharded indexer for replicated prefill buckets: %s "
+                "(VLLM_TPU_QSA_PREFILL_REPLICATED_TOKEN_SHARD, pooled=%s, "
+                "compressed DCP=%s)",
+                "on" if active else "OFF",
+                pooled,
+                bool(envs.VLLM_TPU_QSA_COMPRESSED_DCP),
+            )
+        return active
+
+    def _attach_union_probe(self, pool) -> None:
+        """VLLM_TPU_QSA_PREFILL_UNION_PROBE (debug, log-only): probe buffers."""
+        from vllm.config import get_current_vllm_config
+
+        from vllm_torchtpu.models.qwen4_exp.experimental import union_probe
+
+        config = get_current_vllm_config()
+        model_config = config.model_config
+        text = getattr(model_config, "hf_text_config", None) or model_config.hf_config
+        layer_types = getattr(text, "layer_types", None) or ()
+        if union_probe.maybe_attach(
+            self,
+            max_tokens=int(config.scheduler_config.max_num_batched_tokens),
+            width=self.max_selected_tokens,
+            device=self.rope_cache.device,
+            layer_types=layer_types,
+        ):
+            union_probe.set_page_size(int(pool.shape[1]))
+
     def get_attn_backend(self):
         return Qwen4ExpPooledQSABackend if self.pooled else Qwen4ExpQSABackend
 
@@ -517,6 +584,7 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
         self._op = partial(build_pooled_qsa_op(), **keywords)
         self._rows_op = partial(build_pooled_qsa_rows_op(), **keywords)
         self._shared_ops = None
+        self._shared_main_kv_op = None
         if plan.value("VLLM_TPU_QSA_DRAFT_SHARED_SELECTION"):
             from .ops.qsa_op import (
                 build_pooled_qsa_shared_op,
@@ -527,9 +595,19 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
                 partial(build_pooled_qsa_shared_op(False), **keywords),
                 partial(build_pooled_qsa_shared_op(True), **keywords),
             )
+            if envs.VLLM_TPU_MTP_LOOP_MAIN_KV_ONLY:
+                self._shared_main_kv_op = partial(
+                    build_pooled_qsa_shared_op(False, main_kv_only=True), **keywords
+                )
+        # The megakernel's select ops (`select_for_kernel`) are built by the
+        # megakernel wiring; default serving never registers them.
+        self._select_keywords = keywords
+        self._select_op = None
         self.main_slot = max(main_slot, 0)
         self._token_shard_op = None
-        if getattr(self, "token_shard", False):
+        if getattr(self, "token_shard", False) or getattr(
+            self, "replicated_token_shard", False
+        ):
             from vllm.distributed import get_tp_group
 
             from .ops.qsa_op import (
@@ -596,7 +674,10 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
                 self._rows_op = draft(False, True)
                 if self._shared_ops is not None:
                     self._shared_ops = (draft(True, False), draft(True, True))
-            if getattr(self, "token_shard", False):
+                    self._shared_main_kv_op = None  # _attach_mtp_tail refuses DCP
+            if getattr(self, "token_shard", False) or getattr(
+                self, "replicated_token_shard", False
+            ):
                 build = build_pooled_qsa_token_shard_dcp_op
                 if compressed:
                     from .ops.qsa_op import (
@@ -621,6 +702,8 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
                     kv_heads=self.num_kv_heads,
                     **keywords,
                 )
+            if envs.VLLM_TPU_QSA_PREFILL_UNION_PROBE:
+                self._attach_union_probe(pool)
 
     def get_kv_cache_spec(self, vllm_config):
         return get_qsa_cache_specs(self.config, self.tp_size, self.cache_dtype)[0]
@@ -747,6 +830,40 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
         missing = set(dict(self.named_parameters())) - self._loaded
         if missing:
             raise ValueError(f"Missing QSA checkpoint tensors: {sorted(missing)}")
+        self._note_key_norm_bound()
+
+    def _note_key_norm_bound(self):
+        """VLLM_TPU_QSA_PREFILL_BOUND_STAB (or, unset, additional-config
+        ``qwen4_exp.qsa_prefill_bound_stab``): hand the DCP
+        block-sparse prefill this layer's key norm bound sqrt(D) * max|1 + w_k|
+        (keys leave GemmaRMSNorm, then RoPE, a rotation)."""
+        from vllm.config import get_current_vllm_config
+
+        from .kernels import block_sparse_gqa_prefill as bsp
+
+        options = get_current_vllm_config().additional_config.get("qwen4_exp", {})
+        if not bsp.bound_stab_enabled(
+            envs.VLLM_TPU_QSA_PREFILL_BOUND_STAB,
+            options.get("qsa_prefill_bound_stab", False),
+        ):
+            return
+        k_norm = getattr(self, "k_norm", None)
+        # Target layers only. The MTP draft's keys can be far longer (its
+        # k_norm reaches |1 + w| ~ 7.3, about 3.4x the target layers'), so it
+        # never raises the shared bound; when its keys exceed it, the
+        # wrapper's high guard re-runs that call with the online softmax.
+        if k_norm is None or "mtp" in self.prefix:
+            return
+
+        weight = k_norm.weight.detach().to("cpu", torch.float32)
+        bound = math.sqrt(self.head_dim) * float((1 + weight).abs().max())
+        bsp.note_key_norm_bound(bound)
+        logger.info(
+            "QSA bound stabilizer: %s key norm bound %.4f (process max %.4f)",
+            getattr(self, "prefix", "?"),
+            bound,
+            bsp.key_norm_bound(),
+        )
 
     def forward_with_indices(
         self,
@@ -758,11 +875,15 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
         token_shard=False,
         shared=None,
         decode_token_shard=False,
+        write_sink=True,
+        output_projection=True,
     ):
         """Attention output and selected tokens.
 
         ``reduce=False`` returns this TP rank's partial output projection;
-        the caller sums it across TP.
+        the caller sums it across TP. ``output_projection=False`` (implies
+        no reduce) returns the gated attention output of this rank's heads
+        before ``o_proj``; the caller projects it.
 
         ``rows`` (int, -1 for none) limits both to those token rows; the
         caches are still written for every token. Pooled QSA attends only
@@ -771,6 +892,8 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
         ``token_shard`` (static per graph, the prefill sequence-parallel
         backbone): index this rank's token shard of the step and all-gather
         the selections, when built.
+        ``write_sink=False``: leave the MTP draft's shared selection to the
+        caller (``write_selection_sink``), which runs a step in token halves.
         """
         output, selected = self.attend_with_indices(
             hidden,
@@ -780,15 +903,21 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
             token_shard,
             shared,
             decode_token_shard,
+            write_sink,
         )
+        if not output_projection:
+            return output, selected
         output = self.o_proj(output)
         if reduce and self.tp_size > 1:
             output = tensor_model_parallel_all_reduce(output)
         return output, selected
 
-    def attend(self, hidden, positions, metadata: QSAMetadata):
-        """Gated attention output before ``o_proj`` (this rank's heads)."""
-        return self.attend_with_indices(hidden, positions, metadata)[0]
+    def attend(self, hidden, positions, metadata: QSAMetadata, main_kv_only=False):
+        """Gated attention output before ``o_proj`` (this rank's heads).
+        ``main_kv_only``: see ``attend_with_indices``."""
+        return self.attend_with_indices(
+            hidden, positions, metadata, main_kv_only=main_kv_only
+        )[0]
 
     def attend_with_indices(
         self,
@@ -799,12 +928,17 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
         token_shard=False,
         shared=None,
         decode_token_shard=False,
+        write_sink=True,
+        main_kv_only=False,
     ):
         """``forward_with_indices`` without the output projection and all-reduce.
 
         ``shared`` (pooled, VLLM_TPU_QSA_DRAFT_SHARED_SELECTION): another QSA
         layer's ``selected`` for the attended rows (one per ``rows`` entry);
         it replaces this layer's indexer selection.
+        ``main_kv_only`` (an MTP draft loop step on the carried selection,
+        VLLM_TPU_MTP_LOOP_MAIN_KV_ONLY): write main K/V only, not the indexer's
+        ring and compressed keys (``pooled_qsa_shared_main_kv_step``).
         """
         assert len(self.cache_owners) == (1 if self.pooled else 4), (
             "Task4 must bind real or profiling scratch QSA owners"
@@ -857,13 +991,19 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
             # order) reuse what step 0 took.
             carried = cast(torch.Tensor, self._selection_rows)
             if rows is not None:
-                shared = source[rows.clamp_min(0)]
+                shared = shared_step0_rows(source, rows, hidden.shape[0])
                 update_rows_(carried, shared)
             else:
                 shared = carried[: hidden.shape[0]]
         use_shared = shared is not None and shared_ops is not None and not pick_rows
         if use_shared:
             op = shared_ops[rows is not None]
+        if main_kv_only:
+            assert use_shared and rows is None, "main_kv_only: an all-token shared step"
+            assert self._shared_main_kv_op is not None, (
+                "main_kv_only: VLLM_TPU_MTP_LOOP_MAIN_KV_ONLY unset at pool binding"
+            )
+            op = self._shared_main_kv_op
         assert op is not None
         output, selected = op(
             self.q_proj(hidden),
@@ -890,18 +1030,28 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
                 else {}
             ),
         )
+        if rows is None and getattr(self, "_union_probe_selected", None) is not None:
+            # VLLM_TPU_QSA_PREFILL_UNION_PROBE (debug, log-only): copies only.
+            from vllm_torchtpu.models.qwen4_exp.experimental import union_probe
+
+            union_probe.stash(self, selected, positions)
         if pick_rows:
             keep = (rows >= 0)[:, None]
             picked = rows.clamp_min(0)
             output = torch.where(keep, output[picked], 0)
             selected = torch.where(keep, selected[picked], -1)
+        if write_sink and rows is None:
+            self.write_selection_sink(selected)
+        return output, selected
+
+    def write_selection_sink(self, selected):
+        """The target's selection of a whole step for the MTP draft
+        (bind_shared_selection); nothing without a draft bound."""
         sink = getattr(self, "_selection_sink", None)
-        if sink is not None and rows is None:
-            # The target's selection for the MTP draft (bind_shared_selection).
+        if sink is not None:
             # Both writes go through the donating row update: a slice copy_
             # into the buffer copied all of it every step (~42 us at 8192 rows).
             update_rows_(sink, selected)
-        return output, selected
 
     def forward(self, hidden, positions, metadata: QSAMetadata):
         return self.forward_with_indices(hidden, positions, metadata)[0]
