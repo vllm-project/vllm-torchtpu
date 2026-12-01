@@ -404,8 +404,9 @@ def k17_opt() -> tuple[str, ...]:
 # body for all ring slots (traced slot index) instead of one per slot; "oc":
 # one body per slot that scores all of a group's chunks (not one per count):
 # both shrink the kernel's code (per-slot x per-count bodies spanned several
-# instruction overlays, reloaded as grid steps rotate slots).
-_K20_ITEMS = ("fb", "fw", "sp", "sk", "cr", "pp", "ds", "oc", "probe_cg", "probe_lw")
+# instruction overlays, reloaded as grid steps rotate slots). "pq": "pp" with
+# ``[columns, 2 * topk]`` packed rows.
+_K20_ITEMS = ("fb", "fw", "sp", "sk", "cr", "pp", "pq", "ds", "oc", "probe_cg", "probe_lw")
 _K20_LOGGED = False
 
 

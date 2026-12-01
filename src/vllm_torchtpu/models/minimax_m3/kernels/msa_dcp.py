@@ -295,14 +295,16 @@ def _candidates_kernel_pp(
         topk=topk, pretransposed=True, **kw,
     )  # fmt: skip
     rows = s_buf.shape[1]
-    packed_ref[...] = jnp.concatenate(
+    packed = jnp.concatenate(
         [
             s_buf[...],
             b_buf[...].astype(jnp.float32),
-            jnp.zeros((packed_ref.shape[1] - 2 * topk, rows), jnp.float32),
+            jnp.zeros((128 - 2 * topk, rows), jnp.float32),
         ],
         axis=0,
-    ).T
+    ).T  # [rows, 128]
+    # K20 "pq": a [rows, 2 * topk] block (lane-masked store).
+    packed_ref[...] = packed[:, : packed_ref.shape[1]]
 
 
 # Scan widths step by this many pretransposed columns up to
@@ -373,7 +375,7 @@ def local_candidates(
     block_rows: int = msa_select.DEFAULT_BLOCK_ROWS,
     live_rows: jax.Array | None = None,
     interpret: bool = False,
-    packed: bool = False,
+    packed: bool | int = False,
     extra_rows: int = 0,
 ) -> tuple[jax.Array, jax.Array] | jax.Array:
     """This rank's top-k ``(scores [T, topk] f32, blocks [T, topk] i32)``.
@@ -441,7 +443,9 @@ def local_candidates(
         and num_tokens % block_rows == 0
     )
     scratch = []
-    packed = packed and pretransposed and transposed and not narrow and 2 * topk <= 128
+    # `packed`: True = 128-wide rows, an int = that many columns (2 * topk).
+    packed_width = 128 if packed is True else int(packed)
+    packed = bool(packed) and pretransposed and transposed and not narrow and 2 * topk <= 128
     if transposed:
         kernel = functools.partial(_candidates_kernel_t, pretransposed=pretransposed)
         if narrow:
@@ -470,9 +474,9 @@ def local_candidates(
             pltpu.VMEM((topk, block_rows), jnp.float32),
             pltpu.VMEM((topk, block_rows), jnp.int32),
         ]
-        out_specs = pl.BlockSpec((block_rows, 128), lambda i: (i, 0))
+        out_specs = pl.BlockSpec((block_rows, packed_width), lambda i: (i, 0))
         # `extra_rows` unset rows at the end, for the caller's other picks.
-        out_shape = jax.ShapeDtypeStruct((num_tokens + pad + extra_rows, 128), jnp.float32)
+        out_shape = jax.ShapeDtypeStruct((num_tokens + pad + extra_rows, packed_width), jnp.float32)
     picked = tight_vmem.pallas_call(
         functools.partial(
             kernel,
@@ -707,7 +711,9 @@ def _class_candidates(
     q_lens = cu_q_lens[1:] - cu_q_lens[:-1]
     max_num_seqs = q_lens.shape[0]
     seq_of_token = jnp.minimum(seq_id, max_num_seqs - 1)
-    pp = "pp" in msa_indexer.k20_opt()
+    k20 = msa_indexer.k20_opt()
+    pp = "pp" in k20 or "pq" in k20
+    large_packed = False
     picks, cols = [], []
     for scored, block_q, transposed in (
         (plan.small(), plan.small_block_q, not plan.token_major),
@@ -727,8 +733,9 @@ def _class_candidates(
             # [columns, 128] packed rows (or a pair if the kernel cannot).
             out = candidates(
                 scored.scores, col_pos, live_rows=scored.num_tiles * block_q,
-                packed=True,
+                packed=2 * candidates.keywords["topk"] if "pq" in k20 else True,
             )  # fmt: skip
+            large_packed = not isinstance(out, tuple)
         else:
             out = candidates(
                 scored.scores if transposed else scored.scores[:, None, :],
@@ -750,7 +757,7 @@ def _class_candidates(
         picks[0].shape[0] + cols[1],
         cols[0],
     )
-    if pp and picks[1].shape[1] == 128 and picks[0].shape[1] != 128:
+    if large_packed:
         # K20 "pp": each class's live rows gathered by its own column (whole
         # rows: a row gather the SparseCore offloads; a [:, :32] slice in the
         # gather made it a serial loop of dynamic slices), kept apart from the
