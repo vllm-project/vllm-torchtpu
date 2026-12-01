@@ -164,6 +164,7 @@ echo "Build Target: $TARGET"
 echo "Compile vllm-rs: $BUILD_VLLM_RS"
 echo "Include rvllm: $WITH_EXPERIMENTAL_RVLLM"
 DOCKER_ARGS=(
+  --pull \
   --progress=plain \
   -f "${SCRIPT_DIR}/Dockerfile" \
   -t "${IMAGE_TAG}" \
