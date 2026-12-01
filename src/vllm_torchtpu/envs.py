@@ -27,6 +27,7 @@ if TYPE_CHECKING:
     TPU_DEEPSEEK_V41_INDEXER_ISSUE_DEPTH: int | None = 8
     TPU_DEEPSEEK_V41_REUSE_WINDOW_STARTS: bool = True
     TPU_DEEPSEEK_V41_INDEXER_WIDTH_RUNGS: list[int] = []
+    TPU_DEEPSEEK_V41_INDEXER_SMALL_BATCH_RUNGS: bool = False
     TPU_DEEPSEEK_V41_INDEXER_TILE_SPLIT: bool = False
     TPU_DEEPSEEK_V41_PACKED_WRITE_WINDOWS: bool = False
     TPU_DEEPSEEK_V41_MHC_RESIDENT_GATES: bool = True
@@ -638,6 +639,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
         for v in os.getenv("TPU_DEEPSEEK_V41_INDEXER_WIDTH_RUNGS", "").split(",")
         if v.strip()
     ],
+    # FP8 indexer: also narrow the score width to the live context for
+    # batches that the chunked-prefill narrowing skips -- one query chunk or a
+    # candidate-publishing layer, such as the CED decoder replay of a prefill
+    # instance (indexer_fp8._select_small_batch_narrowed). Default off.
+    "TPU_DEEPSEEK_V41_INDEXER_SMALL_BATCH_RUNGS": env_bool(
+        "TPU_DEEPSEEK_V41_INDEXER_SMALL_BATCH_RUNGS", default=False
+    ),
     # CED decode: reuse the per-request SWA window-starts device tensor while
     # the replay starts are unchanged, instead of building and uploading it in
     # every step's host path ahead of the encoder. Same values (bit-exact).
