@@ -134,7 +134,7 @@ def patch_vllm_aot_traced_files() -> None:
     inlined code objects on the first compile and from the artifact's
     ``inlined_sources`` modules on an AOT load, so the two can hash to
     different piecewise dirs. Remove this patch once vLLM hashes the same set
-    on both paths.
+    on both paths: https://github.com/vllm-project/vllm/issues/71164
     """
     from vllm.compilation import decorators
     from vllm.compilation.backends import VllmBackend
