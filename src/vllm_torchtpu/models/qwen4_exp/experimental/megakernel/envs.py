@@ -171,6 +171,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # too (else only draft step 0). Off: at T=1 the call is slower than stock
     # (16 request slots per kernel tile; j-1767564a).
     "VLLM_TPU_MK_DRAFT_LOOP": env_bool("VLLM_TPU_MK_DRAFT_LOOP"),
+    # With VLLM_TPU_MK_DRAFT and VLLM_TPU_FUSED_DRAFT_LOOP (not MK_DRAFT_LOOP): MK
+    # draft step 0 and the stock loop steps 1..K-1 in one compiled program
+    # (mtp_fused_loop._MkDraftStep0Loop), one host launch per decode step for the
+    # draft instead of two; the loop runs at the request capacity. Same tokens.
+    # Needs MOE_FUSED_EP_SORTED_GATHER: one program's Pallas kernels must share a
+    # device order, and only that flag puts the draft MoE's EP mesh in the MK
+    # draft kernel's (rank) order; without it the program fails to compile.
+    "VLLM_TPU_MK_DRAFT_FUSED_LOOP": env_bool("VLLM_TPU_MK_DRAFT_FUSED_LOOP"),
     # With VLLM_TPU_QSA_DRAFT_SHARED_SELECTION and the MTP tail kernel
     # (VLLM_TPU_MEGAKERNEL=...,mtp=1): the draft's fused-loop steps write main K/V
     # only, not the indexer's ring rows, tags and compressed keys. Those steps attend
@@ -259,6 +267,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # PLE layer's rows from the host lookup instead of refusing to run (the kernels never
     # read the PLE table; only apply_ple before the PLE layer's head group does).
     "VLLM_TPU_MK_HOST_PLE": env_bool("VLLM_TPU_MK_HOST_PLE"),
+    # Qwen4Exp PLE decode trim, same bytes: on steps of <= 8 tokens the head
+    # groups' n-gram rows ride the token-embedding all-reduce as integer-valued
+    # BF16 lanes (one collective instead of two).
+    "VLLM_TPU_MK_PLE_TRIM": env_bool("VLLM_TPU_MK_PLE_TRIM"),
     # Qwen3.8 whole-step megakernel: build the QSA layers' page tables and read their rings
     # for all layers at once (one ring-read call) instead of per layer; same values.
     "VLLM_TPU_MK_WHOLE_BATCHED_INPUTS": env_bool("VLLM_TPU_MK_WHOLE_BATCHED_INPUTS"),
