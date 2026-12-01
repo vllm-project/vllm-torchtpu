@@ -166,8 +166,12 @@ def test_grid_rounds_up_over_the_tuned_block(rows, grid):
     assert -(-rows // block) == grid
 
 
-@pytest.mark.parametrize("rows,experts,topk", [(8, 128, 4), (32, 128, 4), (48, 256, 8), (1040, 512, 10)])
-def test_select_values_is_select_then_gather(rows, experts, topk):
+@pytest.mark.parametrize(
+    "rows,experts,topk",
+    [(8, 128, 4), (32, 128, 4), (48, 256, 8), (64, 512, 10), (128, 128, 10), (1040, 512, 10)],
+)
+@pytest.mark.parametrize("bad_rows", [False, True])
+def test_select_values_is_select_then_gather(rows, experts, topk, bad_rows):
     """`select_values` picks `select`'s ids on the biased scores and returns the
     unbiased scores there bit for bit (the gather the router did after it)."""
     from vllm_torchtpu.kernels.router_topk import select_values
@@ -178,6 +182,10 @@ def test_select_values_is_select_then_gather(rows, experts, topk):
     bias = (rng.standard_normal(experts) * 0.1).astype(np.float32)
     biased = scores + bias
     biased[0, :3] = biased[0, 5]  # ties go to the lowest id
+    if bad_rows:  # rows the NEG clamp exists for
+        biased[1] = np.nan
+        biased[2] = -np.inf
+        biased[3, : experts // 2] = -np.inf
     _, ids = select(jnp.asarray(biased), topk, interpret=True)
     want = np.take_along_axis(scores, np.asarray(ids), axis=-1)
     w, i = select_values(jnp.asarray(biased), jnp.asarray(scores), topk, interpret=True)
