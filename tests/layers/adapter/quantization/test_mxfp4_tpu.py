@@ -123,8 +123,6 @@ def _build_layer_and_method(
         kv_transfer_config=None,
     )
 
-    from vllm.config.vllm import set_current_vllm_config
-
     with set_current_vllm_config(dummy_vllm_config):
         layer = FusedMoEFactory(
             num_experts=num_experts,
@@ -219,7 +217,10 @@ def test_gpt_oss_mxfp4_loads_all_experts_in_one_call(device):
     layer.quant_config = VllmGptOssMxfp4Config()
     for name in ("w13_weight", "w13_bias"):
         param = getattr(layer, name)
-        checkpoint = torch.rand_like(param.data, dtype=torch.float32).to(param.dtype)
+        if param.dtype.is_floating_point:
+            checkpoint = torch.rand_like(param.data)
+        else:
+            checkpoint = torch.randint_like(param.data, 1, 256)
         layer.weight_loader(
             param, checkpoint, f"experts.{name}", shard_id=None, expert_id=None
         )

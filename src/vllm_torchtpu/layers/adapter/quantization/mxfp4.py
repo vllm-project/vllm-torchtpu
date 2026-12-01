@@ -21,9 +21,11 @@ scaling.
 == Execution Flow ==
 
 1. MODEL LOADING:
-   - vLLM detects quantization="mxfp4" in model config
-   - get_tpu_quantization_config() returns VllmMxfp4Config
-   - VllmMxfp4Config is registered with vLLM's quantization registry
+   - vLLM detects quantization="mxfp4" in model config (gpt-oss checkpoints
+     resolve to "gpt_oss_mxfp4")
+   - get_tpu_quantization_config() returns VllmMxfp4Config (or its subclass
+     VllmGptOssMxfp4Config for "gpt_oss_mxfp4")
+   - Both are registered with vLLM's quantization registry
 
 2. LAYER CREATION:
    - For each RoutedExperts layer, vLLM calls quant_config.get_quant_method(layer)
@@ -288,6 +290,8 @@ class VllmMxfp4MoEMethod(TpuMoEActivationMixin, Mxfp4MoEMethod):
         w2_weight = w2_weight.transpose(1, 2).contiguous()
 
         intermediate = w2_weight.shape[1]
+        # Pad the intermediate dim to a multiple of 128 lanes so the fused GMM
+        # kernel's sub-view of the up half lands on a tile boundary.
         pad_intermediate = -(-intermediate // 128) * 128 - intermediate
         if pad_intermediate:
             w13_weight = _pad_gate_up(w13_weight, intermediate, pad_intermediate)

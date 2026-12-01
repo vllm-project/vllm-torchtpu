@@ -980,9 +980,9 @@ def patch_moe_expert_write_staging() -> None:
     loading if the loader never completes it, in slices of
     ``_UPLOAD_CHUNK_BYTES`` joined on the device. Only a parameter written
     early, to keep at most ``_MAX_STAGED`` stand-ins alive, gets further
-    writes: its remaining experts go through the direct path. Experts the
-    loader never writes (padding experts) stay uninitialized, as they would
-    on the device.
+    writes: its remaining experts go through the direct path. Stand-ins start
+    zeroed, so experts and rows the loader never writes (padding experts,
+    rounded-up intermediate rows) stay zero.
     """
     from vllm.model_executor.layers.fused_moe import RoutedExperts
     from vllm.model_executor.model_loader import base_loader
