@@ -1124,11 +1124,17 @@ def fused_conv1d_gdn(
             and gdn_prefill_mode != config.GDNPrefillMode.SEQUENTIAL
             and not cfg.use_block_doubling
         ):
+            fallback = (
+                "streamed recurrent GDN"
+                if cfg.use_recurrent
+                else "sequential chunked GDN"
+            )
             logger.warning_once(
                 "Requested gdn_prefill_mode=%r is unsupported for chunk_size=%d;"
-                " falling back to sequential chunked GDN.",
+                " falling back to %s.",
                 gdn_prefill_mode.value,
                 cfg.chunk_size,
+                fallback,
             )
 
         # Step 6: Metadata preprocessing. Will be executed multiple times per-layer

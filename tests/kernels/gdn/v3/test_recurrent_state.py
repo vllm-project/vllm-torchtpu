@@ -576,7 +576,10 @@ class RecurrentStateTest(parameterized.TestCase):
 
     def test_tiling_vmem_footprint_with_fp8_state(self):
         n_kq, n_v, d_k, d_v = 8, 64, 128, 128
-        vmem_limit = 64 * 1024 * 1024
+        decode_vmem_limit = 64 * 1024 * 1024
+        # Binding 32 MiB VMEM mixed limit (0.80 fraction = 25.6 MiB) where
+        # calculate_mixed_tile_size picks a larger chunk for FP8 than float32.
+        mixed_vmem_limit = int(0.80 * 32 * 1024 * 1024)
         dec_f32, _ = tiling.get_tile_sizes(
             batch_size=16,
             num_seqs=16,
@@ -590,8 +593,8 @@ class RecurrentStateTest(parameterized.TestCase):
             act_out_dtype=jnp.dtype(jnp.bfloat16),
             recurrent_state_dtype=jnp.dtype(jnp.float32),
             num_lanes=128,
-            decode_vmem_limit_bytes=vmem_limit,
-            mixed_vmem_limit_bytes=vmem_limit,
+            decode_vmem_limit_bytes=decode_vmem_limit,
+            mixed_vmem_limit_bytes=decode_vmem_limit,
             window_size=4,
             recurrent_state_format=rs.RecurrentStateFormat.F32,
         )
@@ -608,12 +611,50 @@ class RecurrentStateTest(parameterized.TestCase):
             act_out_dtype=jnp.dtype(jnp.bfloat16),
             recurrent_state_dtype=jnp.dtype(jnp.uint32),
             num_lanes=128,
-            decode_vmem_limit_bytes=vmem_limit,
-            mixed_vmem_limit_bytes=vmem_limit,
+            decode_vmem_limit_bytes=decode_vmem_limit,
+            mixed_vmem_limit_bytes=decode_vmem_limit,
             window_size=4,
             recurrent_state_format=rs.RecurrentStateFormat.FP8,
         )
         self.assertGreater(dec_fp8, dec_f32)
+
+        _, mixed_f32 = tiling.get_tile_sizes(
+            batch_size=64,
+            num_seqs=1,
+            padded_batch_size=64,
+            n_kq=n_kq,
+            n_v=n_v,
+            d_k=d_k,
+            d_v=d_v,
+            kernel_size=4,
+            conv_state_dim_size=2 * n_kq * d_k + n_v * d_v,
+            act_out_dtype=jnp.dtype(jnp.bfloat16),
+            recurrent_state_dtype=jnp.dtype(jnp.float32),
+            num_lanes=128,
+            decode_vmem_limit_bytes=decode_vmem_limit,
+            mixed_vmem_limit_bytes=mixed_vmem_limit,
+            window_size=1,
+            recurrent_state_format=rs.RecurrentStateFormat.F32,
+        )
+        _, mixed_fp8 = tiling.get_tile_sizes(
+            batch_size=64,
+            num_seqs=1,
+            padded_batch_size=64,
+            n_kq=n_kq,
+            n_v=n_v,
+            d_k=d_k,
+            d_v=d_v,
+            kernel_size=4,
+            conv_state_dim_size=2 * n_kq * d_k + n_v * d_v,
+            act_out_dtype=jnp.dtype(jnp.bfloat16),
+            recurrent_state_dtype=jnp.dtype(jnp.uint32),
+            num_lanes=128,
+            decode_vmem_limit_bytes=decode_vmem_limit,
+            mixed_vmem_limit_bytes=mixed_vmem_limit,
+            window_size=1,
+            recurrent_state_format=rs.RecurrentStateFormat.FP8,
+        )
+        self.assertGreater(mixed_fp8, mixed_f32)
 
     @parameterized.parameters(1, 4, 6, 8)
     def test_max_abs_8_heads_butterfly_matches_per_head_max(self, blk):

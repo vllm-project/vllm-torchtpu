@@ -3446,10 +3446,9 @@ class GDNAttentionTest(parameterized.TestCase):
             )
 
         # Independent float32 reference for full batch and 64-token checkpoint.
-        (c_ref, r_ref), o_ref_flat = gdn_attention_ref(
+        (c_ref, r_ref), o_ref = gdn_attention_ref(
             **common, states=(conv_init, rec_ref_init)
         )
-        o_ref = o_ref_flat.reshape(tok, n_v, d_v)
         (c_ckpt_ref, r_ckpt_ref), _ = gdn_attention_ref(
             qkv=qkv[2 : 2 + 64],
             b=b[2 : 2 + 64],
@@ -3519,13 +3518,11 @@ class GDNAttentionTest(parameterized.TestCase):
         r_sm_unpacked = recurrent_state_lib.unpack_state(
             r_sm_fp8, "fp8", n_v=n_v, d_k=d_k
         )
-        self.assertLess(
-            self._rel_l2(o_sm_ref_flat.reshape(small_tok, n_v, d_v), o_sm_fp8), 1.5e-2
-        )
+        self.assertLess(self._rel_l2(o_sm_ref_flat, o_sm_fp8), 1.5e-2)
         self.assertLess(self._rel_l2(r_sm_ref[1], r_sm_unpacked[1]), 5e-2)
 
     def test_fp8_recurrent_state_edge_paths(self):
-        """Tests FP8 state with NaN uninit, n_v=6, bf16, spec verify, and FP8 MXU."""
+        """Tests FP8 state with NaN uninit, n_v=6, bf16 I/O, verify, and FP8 MXU."""
         rng = np.random.default_rng(97)
         n_kq, n_v, d_k, d_v, kernel_size = 2, 6, 128, 128, 4
         dim = 2 * n_kq * d_k + n_v * d_v
@@ -3568,10 +3565,9 @@ class GDNAttentionTest(parameterized.TestCase):
             d_v=d_v,
             kernel_size=kernel_size,
         )
-        (_, r_ref), o_ref_flat = gdn_attention_ref(
+        (_, r_ref), o_ref = gdn_attention_ref(
             **common, states=(conv_init, rec_ref_init)
         )
-        o_ref = o_ref_flat.reshape(tok, n_v, d_v)
         (_, r_fp8), o_fp8 = wrapper.fused_conv1d_gdn(
             **common,
             states=(conv_init.copy(), rec_poison.copy()),
@@ -3652,9 +3648,7 @@ class GDNAttentionTest(parameterized.TestCase):
         r_spec_unpacked = recurrent_state_lib.unpack_state(
             r_spec_fp8, "fp8", n_v=n_v, d_k=d_k
         )
-        self.assertLess(
-            self._rel_l2(o_spec_ref_flat.reshape(spec_len, n_v, d_v), o_spec_fp8), 2e-2
-        )
+        self.assertLess(self._rel_l2(o_spec_ref_flat, o_spec_fp8), 2e-2)
         self.assertLess(
             self._rel_l2(
                 r_spec_ref[1 : 1 + spec_len], r_spec_unpacked[1 : 1 + spec_len]

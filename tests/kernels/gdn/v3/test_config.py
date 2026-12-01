@@ -473,6 +473,7 @@ class GDNConfigUseBlockDoublingTest(parameterized.TestCase):
             (), (), (), abstract_device=AbstractDevice("TPU7x", 1, "tpu")
         )
         with use_abstract_mesh(mesh):
+            self.assertEqual(cfg.conv_hbm_offset, 528)
             self.assertEqual(
                 cfg.conv_hbm_offset,
                 recurrent_state_lib.slot_granules(
@@ -640,6 +641,12 @@ class BlockDoublingWrapperValidationTest(parameterized.TestCase):
         gdn_inputs = self._dummy_inputs()
         gdn_inputs["states"] = (gdn_inputs["states"][0], packed_rec)
 
+        bad_shape_inputs = self._dummy_inputs()
+        bad_shape_inputs["states"] = (
+            bad_shape_inputs["states"][0],
+            jnp.zeros((2, packed_rows - 1, 128), jnp.uint32),
+        )
+
         kda_inputs = self._dummy_inputs(is_kda=True)
         kda_inputs["states"] = (kda_inputs["states"][0], packed_rec)
 
@@ -703,6 +710,18 @@ class BlockDoublingWrapperValidationTest(parameterized.TestCase):
             ),
             (
                 ValueError,
+                "Expected uint32 recurrent_state",
+                bad_shape_inputs,
+                dict(recurrent_state_format="fp8"),
+            ),
+            (
+                ValueError,
+                "requires recurrent_dtype=bfloat16",
+                self._dummy_inputs(),
+                dict(recurrent_state_format="bf16"),
+            ),
+            (
+                ValueError,
                 "d_k and d_v",
                 d64_inputs,
                 dict(recurrent_state_format="fp8"),
@@ -712,6 +731,69 @@ class BlockDoublingWrapperValidationTest(parameterized.TestCase):
             for err, msg, inputs, kwargs in cases:
                 with self.assertRaisesRegex(err, msg):
                     wrapper.fused_conv1d_gdn(**inputs, **kwargs)
+
+    @parameterized.parameters(False, True)
+    def test_fp8_spec_decode_tile_sizing_in_wrapper(self, dynamic_tiling: bool):
+        """Verifies both dynamic and static wrapper tiling size FP8 state smaller."""
+        n_kq, n_v, d, kernel_size = 8, 64, 128, 4
+        num_seqs, num_spec_tokens = 16, 3
+        window = num_spec_tokens + 1
+        tok = num_seqs * window
+        dim = (2 * n_kq + n_v) * d
+        num_blocks = num_seqs * window + 1
+        rows = recurrent_state_lib.packed_rows(config.RecurrentStateFormat.FP8, n_v, d)
+        common = dict(
+            qkv=jnp.zeros((tok, dim), jnp.bfloat16),
+            b=jnp.zeros((tok, n_v), jnp.bfloat16),
+            a=jnp.zeros((tok, n_v), jnp.bfloat16),
+            conv_weight=jnp.zeros((dim, 1, kernel_size), jnp.float32),
+            conv_bias=jnp.zeros((dim,), jnp.float32),
+            a_log=jnp.zeros((n_v,), jnp.float32),
+            dt_bias=jnp.zeros((n_v,), jnp.float32),
+            query_start_loc=jnp.arange(0, tok + 1, window, dtype=jnp.int32),
+            state_indices=jnp.arange(0, num_seqs * window, window, dtype=jnp.int32),
+            distribution=jnp.array([num_seqs, num_seqs, num_seqs], dtype=jnp.int32),
+            seq_lens=jnp.full((num_seqs,), 64, dtype=jnp.int32),
+            read_offsets=jnp.zeros((num_seqs,), dtype=jnp.int32),
+            n_kq=n_kq,
+            n_v=n_v,
+            d_k=d,
+            d_v=d,
+            kernel_size=kernel_size,
+            num_spec_tokens=num_spec_tokens,
+            batched_only=True,
+        )
+        conv = jnp.zeros((num_blocks, kernel_size - 1, dim), jnp.float32)
+        rec_f32 = jnp.zeros((num_blocks, n_v, d, d), jnp.float32)
+        rec_fp8 = jnp.zeros((num_blocks, rows, d), jnp.uint32)
+        mesh = AbstractMesh(
+            (), (), (), abstract_device=AbstractDevice("TPU7x", 1, "tpu")
+        )
+        with (
+            use_abstract_mesh(mesh),
+            mock.patch.object(
+                wrapper.envs, "TPU_ENABLE_GDN_DYNAMIC_TILING", dynamic_tiling
+            ),
+            mock.patch.object(wrapper, "logger", new=mock.MagicMock()),
+        ):
+            jaxpr_f32 = str(
+                jax.make_jaxpr(
+                    lambda: wrapper.fused_conv1d_gdn.__wrapped__(
+                        **common, states=(conv, rec_f32)
+                    )
+                )()
+            )
+            jaxpr_fp8 = str(
+                jax.make_jaxpr(
+                    lambda: wrapper.fused_conv1d_gdn.__wrapped__(
+                        **common,
+                        states=(conv, rec_fp8),
+                        recurrent_state_format="fp8",
+                    )
+                )()
+            )
+        self.assertIn("_b1_c4_w4", jaxpr_f32)
+        self.assertIn("_b2_c4_w4_sfp8", jaxpr_fp8)
 
 
 if __name__ == "__main__":
