@@ -67,7 +67,9 @@ class DraftMarkovArgmax:
     from ``markov_argmax()``. Overrides must give the same ids as the
     defaults below, which are the proposer's own path. Draft models without
     the mixin, or whose ``enable_markov_argmax()`` returns False, keep that
-    path. Off by default.
+    path. Off by default. Opted-in drafts may also supply the block's input
+    embeddings (``markov_input_embeds()``) and, once ``enable_markov_chain()``
+    returns True, the whole greedy chain in one call (``markov_chain()``).
     """
 
     # Provided by the draft model this mixes into.
@@ -87,6 +89,29 @@ class DraftMarkovArgmax:
     ) -> torch.Tensor:
         """One slot's draft-vocab ids: argmax of logits plus Markov bias."""
         return (logits + self.markov_bias(markov_embed)).argmax(dim=-1)
+
+    def enable_markov_chain(self, k: int) -> bool:
+        """Called by load_model after enable_markov_argmax() returned True:
+        whether the draft step offers each block's whole k-step greedy chain
+        to markov_chain() first."""
+        return False
+
+    def markov_chain(
+        self, hidden_states: torch.Tensor, prev: torch.Tensor
+    ) -> torch.Tensor | None:
+        """``[rows, k]`` target-vocab drafts of the whole greedy chain from the
+        sampled slots' ``[rows, k, hidden]`` states and each row's anchor id,
+        equal to k steps of markov_argmax(); None keeps the step loop. Decided
+        at trace time (shapes, dtypes) only."""
+        return None
+
+    def markov_input_embeds(
+        self, input_ids: torch.Tensor, block_size: int, mask_token_id: int
+    ) -> torch.Tensor | None:
+        """The backbone's input embeddings of the draft block layout
+        (``[anchor, MASK x (block_size - 1)]`` per request), equal to
+        ``embed_input_ids(input_ids)``; None lets the backbone embed."""
+        return None
 
 
 class DSparkProposer(DFlashProposer):
@@ -121,6 +146,9 @@ class DSparkProposer(DFlashProposer):
         # (DraftMarkovArgmax); set by load_model. The compiled draft step
         # traces on it.
         self._draft_markov_argmax = False
+        # Whether the draft model also offers the whole greedy chain
+        # (DraftMarkovArgmax.markov_chain); set by load_model, traced on.
+        self._draft_markov_chain = False
         # The query block follows K, not the block length the checkpoint was
         # trained at; upstream vLLM likewise only enforces K == block for
         # Qwen3-Omni DSpark. The checkpoint's block is a query-block length in
@@ -195,6 +223,11 @@ class DSparkProposer(DFlashProposer):
                 "Greedy Markov argmax supplied by the draft model %s.",
                 type(draft).__name__,
             )
+        self._draft_markov_chain = self._draft_markov_argmax and bool(
+            draft.enable_markov_chain(
+                self.block_size - (0 if self.sample_from_anchor else 1)
+            )
+        )
 
     def _observe_draft_aux(
         self, aux: torch.Tensor, chunk_index: int, chunk: DraftChunkInputs
@@ -235,35 +268,65 @@ class DSparkProposer(DFlashProposer):
         token, never the token it drafts.
         """
         assert self.draft_model is not None
-        hidden = self.draft_model.model(
-            input_ids=input_ids,
-            positions=positions,
+        draft_argmax = self._draft_markov_argmax
+        input_embeds = (
+            self.draft_model.markov_input_embeds(
+                input_ids, block_size, self.mask_token_id
+            )
+            if draft_argmax
+            else None
         )
+        if input_embeds is None:
+            hidden = self.draft_model.model(
+                input_ids=input_ids,
+                positions=positions,
+            )
+        else:
+            hidden = self.draft_model.model(
+                input_ids=input_ids,
+                positions=positions,
+                input_embeds=input_embeds,
+            )
 
         padded_num_reqs = hidden.shape[0] // block_size
         valid_hidden = hidden[: padded_num_reqs * block_size]
-
-        # Draft-vocab logits for every slot; the Markov bias is added in
-        # draft space and ids are remapped to target vocab after argmax.
-        draft_argmax = self._draft_markov_argmax
-        if draft_argmax:
-            logits = self.draft_model.markov_logits(valid_hidden)
-        else:
-            logits = self.draft_model.compute_draft_logits(valid_hidden)
-        logits_3d = logits.view(padded_num_reqs, block_size, logits.shape[-1])
+        sample_start = 0 if self.sample_from_anchor else 1
 
         ids_3d = input_ids[: padded_num_reqs * block_size].view(
             padded_num_reqs, block_size
         )
         prev = ids_3d[:, 0]
+        if self._draft_markov_chain and not self.use_confidence_head:
+            chain = self.draft_model.markov_chain(
+                valid_hidden.view(padded_num_reqs, block_size, -1)[:, sample_start:],
+                prev,
+            )
+            if chain is not None:
+                return chain, hidden
+
+        # Draft-vocab logits for every slot; the Markov bias is added in
+        # draft space and ids are remapped to target vocab after argmax.
+        if draft_argmax:
+            # The draft's logits of the sampled slots, slot-major ([slot,
+            # request] rows) so each step reads one contiguous block.
+            slot_hidden = (
+                valid_hidden.view(padded_num_reqs, block_size, -1)[:, sample_start:]
+                .transpose(0, 1)
+                .reshape((block_size - sample_start) * padded_num_reqs, -1)
+            )
+            logits = self.draft_model.markov_logits(slot_hidden)
+            slot_logits = logits.view(block_size - sample_start, padded_num_reqs, -1)
+        else:
+            logits = self.draft_model.compute_draft_logits(valid_hidden)
+            logits_3d = logits.view(padded_num_reqs, block_size, logits.shape[-1])
+
         draft_tokens = []
         markov_embeds = []
-        sample_start = 0 if self.sample_from_anchor else 1
         for i in range(sample_start, block_size):
             markov_embed = self.draft_model.markov_embed(prev)
             if draft_argmax:
                 draft_ids = self.draft_model.markov_argmax(
-                    logits_3d[:, i], markov_embed
+                    slot_logits[i - sample_start], markov_embed
                 )
             else:
                 bias = self.draft_model.markov_bias(markov_embed)
