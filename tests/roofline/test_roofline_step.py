@@ -1716,16 +1716,25 @@ def test_glm52_mtp_weights_exclude_unshared_indexer() -> None:
             layer_types=("dsa",),
             indexer_types=("shared",),
         )
+        mtp_dtypes = (
+            replace(
+                bundle.dtypes,
+                w_dense=bundle.dtypes.w_mtp,
+                w_expert=bundle.dtypes.w_mtp,
+            )
+            if bundle.dtypes.w_mtp is not None
+            else bundle.dtypes
+        )
         expected_mtp_att = compute_w_attn(
             draft_attn_geom,
-            bundle.dtypes,
+            mtp_dtypes,
             replace(parallel, pp=1),
             rf.count_layer_types(draft_attn_geom),
         )
         expected_mtp_fc = (
             float(2 * geom.hidden * geom.hidden) * bundle.dtypes.w_aux / float(tp_deg)
         )
-        w_ffn, w_dense_ffn = compute_w_ffn(geom, bundle.dtypes, parallel)
+        w_ffn, w_dense_ffn = compute_w_ffn(geom, mtp_dtypes, parallel)
         n_moe_ffn, _ = geom.ffn_layer_counts()
         expected_mtp_ffn = (w_ffn - w_dense_ffn) / float(n_moe_ffn)
         expected_mtp_bytes = expected_mtp_fc + expected_mtp_att + expected_mtp_ffn

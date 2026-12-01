@@ -19,6 +19,7 @@ import contextlib
 import http.client
 import importlib
 import json
+import re
 import urllib.parse
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -510,10 +511,49 @@ def _extract_role_quant_params(
     )
 
 
+_MTP_WHOLE_RE = re.compile(r"(?:.*\.)?mtp(?:\.layers(?:\.\d+)?)?\.?\*?$")
+_LAYER_WHOLE_RE = re.compile(r"(?:.*\.)?layers\.(\d+)(?:\.\*|\*)?$")
+_MTP_MLP_WHOLE_RE = re.compile(r"(?:.*\.)?mtp(?:\.layers(?:\.\d+)?)?\.mlp\.?\*?$")
+_LAYER_MLP_WHOLE_RE = re.compile(r"(?:.*\.)?layers\.(\d+)\.mlp(?:\.\*|\*)?$")
+_LAYER_INDEX_RE = re.compile(r"(?:^|\.)layers\.(\d+)(?:\.|\*|$)")
+_ROUTER_GATE_RE = re.compile(r"(?:^|\.)(?:shared_expert_)?gate(?:\.|$|\*)")
+
+
+def _is_mtp_ignored_entry(entry: str, num_layers: int) -> bool:
+    """Return whether one ignore pattern skips whole MTP or MTP routed experts."""
+    norm = entry.strip().lower()
+    if (
+        norm in ("mtp", "mtp*", "mtp.*", "mtp.layers*")
+        or _MTP_WHOLE_RE.fullmatch(norm)
+        or _MTP_MLP_WHOLE_RE.fullmatch(norm)
+    ):
+        return True
+    if num_layers > 0:
+        whole_match = _LAYER_WHOLE_RE.fullmatch(norm)
+        if whole_match is not None and int(whole_match.group(1)) >= num_layers:
+            return True
+        mlp_match = _LAYER_MLP_WHOLE_RE.fullmatch(norm)
+        if mlp_match is not None and int(mlp_match.group(1)) >= num_layers:
+            return True
+    idx_match = _LAYER_INDEX_RE.search(norm) if num_layers > 0 else None
+    in_mtp_scope = "mtp" in norm or (
+        idx_match is not None and int(idx_match.group(1)) >= num_layers
+    )
+    return (
+        in_mtp_scope
+        and "experts" in norm
+        and "shared_expert" not in norm
+        and _ROUTER_GATE_RE.search(norm) is None
+        and "norm" not in norm
+    )
+
+
 def _extract_ignored_modules(
     qcfg: Mapping[str, object],
-) -> tuple[bool, bool, bool]:
-    """Detect whether attention, lm_head, and aux layers skip quantization."""
+    *,
+    num_layers: int = 0,
+) -> tuple[bool, bool, bool, bool]:
+    """Detect whether attention, lm_head, aux, and MTP layers skip quantization."""
     ign_raw = (
         qcfg.get("modules_to_not_convert")
         or qcfg.get("ignore")
@@ -567,7 +607,8 @@ def _extract_ignored_modules(
         if has_ign_list
         else not bool(qcfg.get("quantize_aux", False))
     )
-    return attn_ignored, lm_ignored, aux_ignored
+    mtp_ignored = any(_is_mtp_ignored_entry(x, num_layers) for x in ignored)
+    return attn_ignored, lm_ignored, aux_ignored, mtp_ignored
 
 
 def _derive_nvfp4_dense(
@@ -1039,12 +1080,16 @@ class _RawRoleDtypes:
     w_expert_src: Literal["quantization_config", "flag", "default"]
     w_dense_dt: str
     w_expert_dt: str
+    w_mtp: float | None = None
+    w_mtp_dtype: str | None = None
 
 
 def _extract_raw_role_dtypes(
     qcfg: Mapping[str, object],
     base_b: float,
     base_name: str,
+    *,
+    num_layers: int = 0,
 ) -> _RawRoleDtypes:
     """Extract raw HuggingFace per-role byte widths and dtype labels."""
     if not qcfg:
@@ -1064,9 +1109,13 @@ def _extract_raw_role_dtypes(
             w_expert_src="default",
             w_dense_dt=base_name,
             w_expert_dt=base_name,
+            w_mtp=None,
+            w_mtp_dtype=None,
         )
     dense_qp, expert_qp = _extract_role_quant_params(qcfg)
-    attn_ignored, lm_ignored, aux_ignored = _extract_ignored_modules(qcfg)
+    attn_ignored, lm_ignored, aux_ignored, mtp_ignored = _extract_ignored_modules(
+        qcfg, num_layers=num_layers
+    )
     fp8_b_dense = _fp8_block_bytes(qcfg, dense_qp)
     fp8_b_expert = _fp8_block_bytes(qcfg, expert_qp)
     w_dense, w_expert = _derive_quantized_weight_bytes(
@@ -1100,6 +1149,8 @@ def _extract_raw_role_dtypes(
         w_expert_dt=_derive_expert_dtype_name(
             expert_qp, qcfg, w_expert, fp8_b_expert, base_name
         ),
+        w_mtp=base_b if mtp_ignored else None,
+        w_mtp_dtype=base_name if mtp_ignored else None,
     )
 
 
@@ -1196,11 +1247,12 @@ def dtypes_from_hf_config(
     if raw_expert_dt and len(qcfg) > 0 and "expert_dtype" not in qcfg:
         qcfg = {**qcfg, "expert_dtype": raw_expert_dt}
 
+    num_layers = _to_int(_first_non_none(scopes, "num_hidden_layers", "num_layers"))
     base_b, _, base_name = _extract_base_and_ssm_dtypes(
         text_config, config, has_qcfg=len(qcfg) > 0
     )
     raw_state = _extract_ssm_state_dtype(scopes)
-    raw_roles = _extract_raw_role_dtypes(qcfg, base_b, base_name)
+    raw_roles = _extract_raw_role_dtypes(qcfg, base_b, base_name, num_layers=num_layers)
     if serving_bound:
         (kv_b, kv_dt, kv_src), (state_b, state_dt, state_src), diffs = (
             _apply_tpu_serving_bound_policy(
@@ -1236,4 +1288,6 @@ def dtypes_from_hf_config(
         state_source=state_src,
         state_dtype=state_dt,
         hf_config_diffs=diffs,
+        w_mtp=raw_roles.w_mtp,
+        w_mtp_dtype=raw_roles.w_mtp_dtype,
     )

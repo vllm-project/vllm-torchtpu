@@ -24,16 +24,21 @@ from typing import Literal
 import huggingface_hub.constants as hf_constants
 import pytest
 
-from tests.roofline.conftest import load_locked_config
+from tests.roofline.conftest import load_locked_bundle, load_locked_config
 from vllm_torchtpu.roofline import (
     CHIPS,
+    TOPOLOGIES,
     Dtypes,
     Parallel,
     ServingRequest,
+    SolveOptions,
+    TrafficScenario,
     cli,
     from_hf_config,
     plan,
+    solve_serving_plan,
 )
+from vllm_torchtpu.roofline.constants import BF16_BYTES, UNIT_GIGA
 
 
 def _iter_subcommand_options(
@@ -740,3 +745,302 @@ def test_cli_plan_and_explain_emit_hf_config_diffs_to_stderr(
     assert "--state-dtype" in help_text
     assert "FP8" in help_text
     assert "BF16" in help_text
+
+
+def test_cli_dtype_overrides_record_same_width_diffs_and_flag_names(
+    locked_config_path: Callable[[str], Path],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify CLI dtype overrides compare labels and record actual CLI flag names."""
+    nvfp4_config = load_locked_config("qwen3_5_397b_nvfp4.json")
+    fp8_config = load_locked_config("qwen3_5_397b_fp8.json")
+    tpu_chip = CHIPS["tpu7x"]
+
+    override_namespace = argparse.Namespace(
+        weight_dtype="fp8",
+        expert_weight_dtype="fp8",
+        aux_dtype=None,
+        kv_dtype="int8",
+        state_dtype="bf16",
+        act=None,
+    )
+    resolved_dtypes = cli.resolve_dtypes_from_args(
+        override_namespace, nvfp4_config, chip=tpu_chip
+    )
+    diffs_by_field = {diff.field: diff for diff in resolved_dtypes.hf_config_diffs}
+    assert set(diffs_by_field) == {
+        "w_dense_dtype",
+        "w_expert_dtype",
+        "kv_dtype",
+        "state_dtype",
+    }
+    assert diffs_by_field["kv_dtype"].hf_config == "fp8"
+    assert diffs_by_field["kv_dtype"].effective == "int8"
+    assert "--kv-dtype" in diffs_by_field["kv_dtype"].reason
+    assert "--weight-dtype" in diffs_by_field["w_dense_dtype"].reason
+    assert "--w-dense-dtype" not in diffs_by_field["w_dense_dtype"].reason
+    assert "--expert-weight-dtype" in diffs_by_field["w_expert_dtype"].reason
+    assert diffs_by_field["w_expert_dtype"].reason
+    assert "--w-expert-dtype" not in diffs_by_field["w_expert_dtype"].reason
+    assert "--state-dtype" in diffs_by_field["state_dtype"].reason
+    assert resolved_dtypes.w_mtp is None
+    assert resolved_dtypes.w_mtp_dtype is None
+
+    noop_expert_ns = argparse.Namespace(
+        weight_dtype=None,
+        expert_weight_dtype="nvfp4",
+        aux_dtype=None,
+        kv_dtype=None,
+        state_dtype=None,
+        act=None,
+    )
+    noop_expert_nvfp4 = cli.resolve_dtypes_from_args(
+        noop_expert_ns, nvfp4_config, chip=tpu_chip
+    )
+    assert noop_expert_nvfp4.w_mtp == pytest.approx(BF16_BYTES)
+    assert noop_expert_nvfp4.w_mtp_dtype == "bfloat16"
+    assert [
+        diff
+        for diff in noop_expert_nvfp4.hf_config_diffs
+        if diff.field == "w_expert_dtype"
+    ] == []
+
+    active_expert_ns = argparse.Namespace(
+        weight_dtype=None,
+        expert_weight_dtype="fp8",
+        aux_dtype=None,
+        kv_dtype=None,
+        state_dtype=None,
+        act=None,
+    )
+    active_expert_nvfp4 = cli.resolve_dtypes_from_args(
+        active_expert_ns, nvfp4_config, chip=tpu_chip
+    )
+    assert active_expert_nvfp4.w_mtp is None
+    assert active_expert_nvfp4.w_mtp_dtype is None
+    assert [
+        diff
+        for diff in active_expert_nvfp4.hf_config_diffs
+        if diff.field == "w_expert_dtype"
+    ]
+
+    restored_namespace = argparse.Namespace(
+        weight_dtype=None,
+        expert_weight_dtype=None,
+        aux_dtype=None,
+        kv_dtype="bf16",
+        state_dtype="fp32",
+        act=None,
+    )
+    restored_fp8 = cli.resolve_dtypes_from_args(
+        restored_namespace, fp8_config, chip=tpu_chip
+    )
+    assert restored_fp8.hf_config_diffs == ()
+
+    alias_namespace = argparse.Namespace(
+        weight_dtype="bf16",
+        expert_weight_dtype=None,
+        aux_dtype=None,
+        kv_dtype=None,
+        state_dtype=None,
+        act=None,
+    )
+    alias_nvfp4 = cli.resolve_dtypes_from_args(
+        alias_namespace, nvfp4_config, chip=tpu_chip
+    )
+    assert [
+        diff for diff in alias_nvfp4.hf_config_diffs if diff.field == "w_dense_dtype"
+    ] == []
+
+    config_path = locked_config_path("qwen3_5_397b_nvfp4.json")
+    return_code = cli.main(
+        [
+            "explain",
+            "--config",
+            str(config_path),
+            "--tp",
+            "8",
+            "--weight-dtype",
+            "fp8",
+            "--expert-weight-dtype",
+            "fp8",
+            "--kv-dtype",
+            "int8",
+        ]
+    )
+    assert return_code == 0
+    captured = capsys.readouterr()
+    assert "# HF config diffs:" in captured.err
+    assert "kv_dtype: HF=fp8 -> effective=int8 [flag]" in captured.err
+    assert "w_dense_dtype: HF=bfloat16 -> effective=fp8 [flag]" in captured.err
+    assert "w_expert_dtype: HF=nvfp4 -> effective=fp8 [flag]" in captured.err
+
+
+def test_solve_hbm_utilization_flag_and_mutual_exclusion(
+    locked_config_path: Callable[[str], Path],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify --hbm-utilization pricing, validation bounds, and reserve exclusion."""
+    bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    chip = CHIPS["tpu7x"]
+    topo = TOPOLOGIES["2x2x1"]
+    util = 0.85
+    expected_limit_gb = float(chip.hbm_bytes) * util / UNIT_GIGA
+    expected_reserve_gb = float(chip.hbm_bytes) * (1.0 - util) / UNIT_GIGA
+    scenario = TrafficScenario(
+        name="hbm-util-test",
+        isl=4096,
+        osl=256,
+        prefix_hit_rate=0.0,
+        accept_len=1.0,
+        think_time_s=0.0,
+        concurrencies=(16,),
+        kv_working_set_turns=1.0,
+    )
+    api_plan = solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        chip,
+        scenario,
+        SolveOptions(mode="mixed", topologies=(topo,), hbm_utilization=util),
+    )
+    assert api_plan.hbm_utilization == pytest.approx(util)
+    assert api_plan.hbm_reserve_gb == pytest.approx(expected_reserve_gb, rel=1e-6)
+    assert api_plan.candidates
+    for pt in api_plan.candidates:
+        assert pt.decode_pool.hbm_limit_gb == pytest.approx(expected_limit_gb, rel=1e-6)
+
+    cfg_path = locked_config_path("qwen3_5_397b_fp8.json")
+    rc = cli.main(
+        [
+            "solve",
+            "--config",
+            str(cfg_path),
+            "--example-scenario",
+            "chat-8k1k",
+            "--mode",
+            "mixed",
+            "--max-chips",
+            "4",
+            "--concurrency",
+            "16",
+            "--hbm-utilization",
+            "0.85",
+            "--json",
+        ]
+    )
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["hbm_utilization"] == pytest.approx(util)
+    assert payload["hbm_reserve_gb"] == pytest.approx(expected_reserve_gb, rel=1e-6)
+    assert payload["candidates"][0]["decode_pool"]["hbm_limit_gb"] == pytest.approx(
+        expected_limit_gb, rel=1e-6
+    )
+
+    reserve_gb = 25.0
+    expected_util_from_reserve = (
+        float(chip.hbm_bytes) - reserve_gb * UNIT_GIGA
+    ) / float(chip.hbm_bytes)
+    reserve_plan = solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        chip,
+        scenario,
+        SolveOptions(mode="mixed", topologies=(topo,), hbm_reserve_gb=reserve_gb),
+    )
+    assert reserve_plan.hbm_reserve_gb == pytest.approx(reserve_gb)
+    assert reserve_plan.hbm_utilization == pytest.approx(
+        expected_util_from_reserve, rel=1e-9
+    )
+    rc_reserve = cli.main(
+        [
+            "solve",
+            "--config",
+            str(cfg_path),
+            "--example-scenario",
+            "chat-8k1k",
+            "--mode",
+            "mixed",
+            "--max-chips",
+            "4",
+            "--concurrency",
+            "16",
+            "--hbm-reserve-gb",
+            "25.0",
+            "--json",
+        ]
+    )
+    assert rc_reserve == 0
+    reserve_payload = json.loads(capsys.readouterr().out)
+    assert reserve_payload["hbm_reserve_gb"] == pytest.approx(reserve_gb)
+    assert reserve_payload["hbm_utilization"] == pytest.approx(
+        expected_util_from_reserve, rel=1e-9
+    )
+
+    for bad_util in (0.0, -0.1, 1.05, float("nan")):
+        with pytest.raises(ValueError, match="hbm_utilization"):
+            solve_serving_plan(
+                bundle.geometry,
+                bundle.dtypes,
+                chip,
+                scenario,
+                SolveOptions(
+                    mode="mixed",
+                    topologies=(topo,),
+                    hbm_utilization=bad_util,
+                ),
+            )
+        rc_bad = cli.main(
+            [
+                "solve",
+                "--config",
+                str(cfg_path),
+                "--example-scenario",
+                "chat-8k1k",
+                "--mode",
+                "mixed",
+                "--max-chips",
+                "4",
+                "--concurrency",
+                "16",
+                "--hbm-utilization",
+                str(bad_util),
+            ]
+        )
+        assert rc_bad != 0
+        capsys.readouterr()
+
+    with pytest.raises(ValueError, match="hbm_utilization"):
+        solve_serving_plan(
+            bundle.geometry,
+            bundle.dtypes,
+            chip,
+            scenario,
+            SolveOptions(
+                mode="mixed",
+                topologies=(topo,),
+                hbm_reserve_gb=5.0,
+                hbm_utilization=0.9,
+            ),
+        )
+    rc_conflict = cli.main(
+        [
+            "solve",
+            "--config",
+            str(cfg_path),
+            "--example-scenario",
+            "chat-8k1k",
+            "--mode",
+            "mixed",
+            "--max-chips",
+            "4",
+            "--concurrency",
+            "16",
+            "--hbm-reserve-gb",
+            "5.0",
+            "--hbm-utilization",
+            "0.9",
+        ]
+    )
+    assert rc_conflict != 0
+    assert "hbm" in capsys.readouterr().err.lower()

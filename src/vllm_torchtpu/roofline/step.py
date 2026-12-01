@@ -55,6 +55,7 @@ from .modules import (
     _route_matmul_flops,
     activation_wire_bytes,
     pass_costs,
+    resolve_mtp_dtypes,
 )
 from .occupancy import ExpertActivationModel
 
@@ -979,11 +980,12 @@ def spec_cycle_floor(
         shared_prefix_tokens=spec.shared_prefix_tokens,
     )
     draft_parallel = replace(parallel, pp=1)
+    draft_dtypes = resolve_mtp_dtypes(opts.dtypes)
     one_draft = pass_costs(
         draft_geom,
         draft_parallel,
         draft_shape,
-        opts.dtypes,
+        draft_dtypes,
         mxu_m_tile=chip.mxu_m_tile,
         mxu_lhs_rows_bf16=chip.mxu_lhs_rows_bf16,
         mxu_lhs_rows_fp8=chip.mxu_lhs_rows_fp8,
@@ -996,7 +998,7 @@ def spec_cycle_floor(
         geometry.hidden * geometry.hidden // parallel.tp
     )
     fc_buckets = _route_matmul_flops(
-        spec.batch, fc_elems, opts.dtypes.w_aux, opts.dtypes.act, chip=chip
+        spec.batch, fc_elems, draft_dtypes.w_aux, draft_dtypes.act, chip=chip
     )
     eff_ranks = (
         parallel.ranks_per_chip
@@ -1004,7 +1006,7 @@ def spec_cycle_floor(
         else chip.cores_per_chip
     )
     coll_cfg = CollectiveConfig(parallel.ar_algo, eff_ranks)
-    draft_act_bytes = activation_wire_bytes(opts.dtypes.act)
+    draft_act_bytes = activation_wire_bytes(draft_dtypes.act)
     fc_unit = (
         make(
             "draft_fc_ag",
@@ -1018,7 +1020,7 @@ def spec_cycle_floor(
     )
     draft_fc = ModuleCost(
         name="draft_fc",
-        hbm_bytes=fc_elems * opts.dtypes.w_aux * spec.spec_k,
+        hbm_bytes=fc_elems * draft_dtypes.w_aux * spec.spec_k,
         fp8_flops=fc_buckets.fp8 * spec.spec_k,
         bf16_flops=fc_buckets.bf16 * spec.spec_k,
         fp4_flops=fc_buckets.fp4 * spec.spec_k,

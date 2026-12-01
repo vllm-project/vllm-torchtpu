@@ -15,6 +15,9 @@
 
 from __future__ import annotations
 
+import copy
+from dataclasses import replace as dc_replace
+
 import pytest
 
 from tests.roofline.conftest import (
@@ -23,19 +26,30 @@ from tests.roofline.conftest import (
     override_locked_config,
 )
 from vllm_torchtpu.roofline import (
+    CHIPS,
     Dtypes,
+    FloorOptions,
+    ModelGeometry,
     Parallel,
     SeqKvLayout,
+    SpecShape,
     count_layer_types,
+    dtypes_from_hf_config,
     from_hf_config,
     pass_costs,
     pp_stage_layer_scale,
+    spec_cycle_floor,
 )
 from vllm_torchtpu.roofline.constants import (
+    BF16_BYTES,
+    FP8_BYTES,
     GLU_MATMUL_COUNT,
     NON_GATED_MATMUL_COUNT,
+    NVFP4_BYTES,
+    UNIT_GIGA,
 )
 from vllm_torchtpu.roofline.geometry import _from_hf_config_dry_run
+from vllm_torchtpu.roofline.hf_loader import _is_mtp_ignored_entry
 from vllm_torchtpu.roofline.memory import (
     compute_w_attn,
     compute_w_ffn,
@@ -347,3 +361,252 @@ def test_memory_tied_embeddings_replicated_on_pipeline_stages() -> None:
         untied_geom, dtypes, Parallel(tp=_TP_EIGHT, pp=_PP_FOUR), empty_kv
     )
     assert pp4_tied.weights == pytest.approx(pp4_untied.weights, rel=1e-9)
+
+
+def _hand_bf16_mtp_weight_bytes(
+    geom: ModelGeometry,
+    router_bytes: float,
+    tp_deg: int,
+    ep_deg: int,
+) -> float:
+    """Compute per-core BF16 MTP layer weight bytes from geometry dimensions."""
+    mtp_fc = 2.0 * float(geom.hidden * geom.hidden) * BF16_BYTES / float(tp_deg)
+    if geom.kv_lora_rank > 0:
+        nope_d = geom.qk_nope_head_dim
+        rope_d = geom.qk_rope_head_dim
+        v_hd = geom.v_head_dim or nope_d
+        q_term = float(geom.hidden * geom.q_lora_rank) + float(
+            geom.q_lora_rank * geom.num_heads * (nope_d + rope_d)
+        ) / float(tp_deg)
+        kv_term = float(geom.hidden * (geom.kv_lora_rank + rope_d)) + float(
+            geom.kv_lora_rank * geom.num_heads * (nope_d + v_hd)
+            + geom.num_heads * v_hd * geom.hidden
+        ) / float(tp_deg)
+        mtp_att = (q_term + kv_term) * BF16_BYTES
+    else:
+        q_mult = 2 if geom.attn_output_gate else 1
+        gqa_hd = geom.global_head_dim if geom.global_head_dim > 0 else geom.head_dim
+        kv_h = max(1, geom.num_kv_heads // tp_deg)
+        q_o_elems = float(
+            geom.hidden * geom.num_heads * gqa_hd * q_mult
+            + geom.num_heads * gqa_hd * geom.hidden
+        ) / float(tp_deg)
+        kv_elems = float(2 * geom.hidden * kv_h * gqa_hd)
+        mtp_att = (q_o_elems + kv_elems) * BF16_BYTES
+    routed_ffn = (
+        float(geom.num_experts // ep_deg)
+        * float(geom.ffn_num_matrices * geom.hidden * geom.moe_inter)
+        * BF16_BYTES
+    )
+    shared_ffn = (
+        float(geom.ffn_num_matrices * geom.hidden * geom.shared_inter)
+        * BF16_BYTES
+        / float(tp_deg)
+    )
+    router_w = float(geom.hidden * geom.num_experts) * router_bytes
+    return float(geom.mtp_layers) * (
+        mtp_fc + mtp_att + routed_ffn + shared_ffn + router_w
+    )
+
+
+def _assert_fp4_isolation_and_layer_only_mtp(
+    fixture_name: str,
+    geom: ModelGeometry,
+    dtypes: Dtypes,
+    parallel: Parallel,
+    expected_fc_ici_bytes: float,
+) -> None:
+    """Verify FP4-capable routing and layer-index-only MTP ignore pricing."""
+    chip = CHIPS["tpu7x"]
+    fp4_chip = dc_replace(chip, fp4_flops=chip.fp8_flops * 2.0)
+    for mtp_width, mtp_label in (
+        (BF16_BYTES, "bfloat16"),
+        (FP8_BYTES, "fp8"),
+        (FP8_BYTES, None),
+    ):
+        fp4_spec = spec_cycle_floor(
+            geom,
+            fp4_chip,
+            parallel,
+            SpecShape(batch=1, context=0, spec_k=1),
+            FloorOptions(
+                dtypes=dc_replace(dtypes, w_mtp=mtp_width, w_mtp_dtype=mtp_label)
+            ),
+        )
+        fp4_draft_mods = {
+            m.name: m for m in fp4_spec.modules if m.name.startswith("draft_")
+        }
+        for draft_mod in fp4_draft_mods.values():
+            assert draft_mod.fp4_flops == 0.0
+        if mtp_width >= BF16_BYTES:
+            assert fp4_draft_mods["draft_fc"].bf16_flops > 0.0
+            assert fp4_draft_mods["draft_moe"].bf16_flops > 0.0
+        else:
+            assert fp4_draft_mods["draft_fc"].fp8_flops > 0.0
+            assert fp4_draft_mods["draft_moe"].fp8_flops > 0.0
+
+    mtp_only_cfg = copy.deepcopy(load_locked_config(fixture_name))
+    qcfg = mtp_only_cfg["quantization_config"]
+    assert isinstance(qcfg, dict)
+    qcfg["ignore"] = [f"model.layers.{geom.num_layers}*"]
+    mtp_only_dtypes = dtypes_from_hf_config(mtp_only_cfg, chip=chip)
+    assert mtp_only_dtypes.w_aux == pytest.approx(NVFP4_BYTES)
+    assert mtp_only_dtypes.w_mtp == pytest.approx(BF16_BYTES)
+    only_with_mtp = hbm_breakdown_per_core_bytes(
+        geom, mtp_only_dtypes, parallel, SeqKvLayout(0, 0), chip=chip
+    ).weights
+    only_without_mtp = hbm_breakdown_per_core_bytes(
+        dc_replace(geom, mtp_layers=0),
+        mtp_only_dtypes,
+        parallel,
+        SeqKvLayout(0, 0),
+        chip=chip,
+    ).weights
+    assert (only_with_mtp - only_without_mtp) == pytest.approx(
+        _hand_bf16_mtp_weight_bytes(geom, mtp_only_dtypes.router, _TP_EIGHT, _TP_EIGHT),
+        rel=1e-4,
+    )
+    only_spec = spec_cycle_floor(
+        geom,
+        fp4_chip,
+        parallel,
+        SpecShape(batch=1, context=0, spec_k=1),
+        FloorOptions(dtypes=mtp_only_dtypes),
+    )
+    only_draft_fc = next(m for m in only_spec.modules if m.name == "draft_fc")
+    expected_fc_bytes = 2.0 * float(geom.hidden * geom.hidden // _TP_EIGHT) * BF16_BYTES
+    assert only_draft_fc.hbm_bytes == pytest.approx(expected_fc_bytes, rel=1e-9)
+    assert only_draft_fc.ici_bytes == pytest.approx(expected_fc_ici_bytes, rel=1e-9)
+    assert only_draft_fc.fp4_flops == 0.0
+    assert only_draft_fc.bf16_flops > 0.0
+
+
+def test_nvfp4_mtp_weights_priced_at_bf16() -> None:
+    """Verify NVFP4 fixtures price ignored MTP layers at BF16 in HBM and spec."""
+    for fp8_fixture in ("qwen3_5_397b_fp8.json", "glm_5_2_fp8.json"):
+        assert load_locked_bundle(fp8_fixture).dtypes.w_mtp is None
+
+    parallel = Parallel(tp=_TP_EIGHT, ep=_TP_EIGHT, moe="ep")
+    chip = CHIPS["tpu7x"]
+    expected_gb = {
+        "qwen3_5_397b_nvfp4.json": 1.655701504,
+        "glm_5_2_nvfp4.json": 2.516844544,
+    }
+    expected_draft_fc_ici = {
+        "qwen3_5_397b_nvfp4.json": 6144.0,
+        "glm_5_2_nvfp4.json": 9216.0,
+    }
+    for fixture_name, expected_mtp_gb in expected_gb.items():
+        bundle = load_locked_bundle(fixture_name)
+        geom = bundle.geometry
+        dtypes = bundle.dtypes
+        assert dtypes.w_mtp == pytest.approx(BF16_BYTES)
+        assert dtypes.w_mtp_dtype == "bfloat16"
+        with_mtp = hbm_breakdown_per_core_bytes(
+            geom, dtypes, parallel, SeqKvLayout(0, 0), chip=chip
+        ).weights
+        without_mtp = hbm_breakdown_per_core_bytes(
+            dc_replace(geom, mtp_layers=0),
+            dtypes,
+            parallel,
+            SeqKvLayout(0, 0),
+            chip=chip,
+        ).weights
+        mtp_delta = with_mtp - without_mtp
+        hand_mtp = _hand_bf16_mtp_weight_bytes(
+            geom, dtypes.router, _TP_EIGHT, _TP_EIGHT
+        )
+        assert mtp_delta == pytest.approx(hand_mtp, rel=1e-4)
+        assert mtp_delta / UNIT_GIGA == pytest.approx(expected_mtp_gb, rel=1e-4)
+
+        spec_nvfp4 = spec_cycle_floor(
+            geom,
+            chip,
+            parallel,
+            SpecShape(batch=1, context=0, spec_k=1),
+            FloorOptions(dtypes=dtypes),
+        )
+        spec_bf16_ref = spec_cycle_floor(
+            geom,
+            chip,
+            parallel,
+            SpecShape(batch=1, context=0, spec_k=1),
+            FloorOptions(
+                dtypes=dc_replace(
+                    dtypes,
+                    w_dense=BF16_BYTES,
+                    w_expert=BF16_BYTES,
+                    w_aux=BF16_BYTES,
+                    w_dense_dtype="bfloat16",
+                    w_expert_dtype="bfloat16",
+                    act="a16",
+                    w_mtp=None,
+                    w_mtp_dtype=None,
+                )
+            ),
+        )
+        draft_mods = {
+            m.name: m for m in spec_nvfp4.modules if m.name.startswith("draft_")
+        }
+        ref_draft_mods = {
+            m.name: m for m in spec_bf16_ref.modules if m.name.startswith("draft_")
+        }
+        assert set(draft_mods) == set(ref_draft_mods)
+        for mod_name, draft_mod in draft_mods.items():
+            ref_mod = ref_draft_mods[mod_name]
+            assert draft_mod.hbm_bytes == pytest.approx(ref_mod.hbm_bytes, rel=1e-9)
+            assert draft_mod.bf16_flops == pytest.approx(ref_mod.bf16_flops, rel=1e-9)
+            assert draft_mod.fp8_flops == 0.0
+            assert draft_mod.fp4_flops == 0.0
+        assert draft_mods["draft_fc"].ici_bytes == pytest.approx(
+            expected_draft_fc_ici[fixture_name], rel=1e-9
+        )
+        assert draft_mods["draft_fc"].ici_bytes == pytest.approx(
+            ref_draft_mods["draft_fc"].ici_bytes, rel=1e-9
+        )
+        _assert_fp4_isolation_and_layer_only_mtp(
+            fixture_name, geom, dtypes, parallel, expected_draft_fc_ici[fixture_name]
+        )
+
+
+def test_is_mtp_ignored_entry_handles_whole_mlp_and_router_gates() -> None:
+    """Verify MTP ignore matching distinguishes routed gate_proj from routers."""
+    glm_layers = 78
+    assert _is_mtp_ignored_entry("mtp.layers.0.mlp.experts.0.gate_proj", glm_layers)
+    assert _is_mtp_ignored_entry("model.layers.78.mlp.experts.gate_up_proj", glm_layers)
+    assert _is_mtp_ignored_entry("mtp.layers.0.mlp*", glm_layers)
+    assert _is_mtp_ignored_entry("model.layers.78.mlp*", glm_layers)
+    assert not _is_mtp_ignored_entry("mtp.layers.0.mlp.gate", glm_layers)
+    assert not _is_mtp_ignored_entry(
+        "model.layers.78.mlp.gate.e_score_correction_bias", glm_layers
+    )
+    assert not _is_mtp_ignored_entry("model.layers.78.mlp.shared_experts*", glm_layers)
+    assert not _is_mtp_ignored_entry("model.layers.10.mlp*", glm_layers)
+
+    cfg_base = {
+        "torch_dtype": "bfloat16",
+        "num_hidden_layers": glm_layers,
+        "quantization_config": {"quant_method": "modelopt", "quant_algo": "NVFP4"},
+    }
+    for pat in (
+        "mtp.layers.0.mlp.experts.0.gate_proj",
+        "model.layers.78.mlp.experts.gate_up_proj",
+        "mtp.layers.0.mlp*",
+        "model.layers.78.mlp*",
+    ):
+        cfg = copy.deepcopy(cfg_base)
+        cfg["quantization_config"]["ignore"] = [pat]
+        dt = dtypes_from_hf_config(cfg)
+        assert dt.w_mtp == pytest.approx(BF16_BYTES)
+        assert dt.w_mtp_dtype == "bfloat16"
+
+    cfg_non_mtp = copy.deepcopy(cfg_base)
+    cfg_non_mtp["quantization_config"]["ignore"] = [
+        "mtp.layers.0.mlp.gate",
+        "model.layers.78.mlp.gate.e_score_correction_bias",
+        "model.layers.78.mlp.shared_experts*",
+        "model.layers.10.mlp*",
+    ]
+    dt_non_mtp = dtypes_from_hf_config(cfg_non_mtp)
+    assert dt_non_mtp.w_mtp is None
+    assert dt_non_mtp.w_mtp_dtype is None

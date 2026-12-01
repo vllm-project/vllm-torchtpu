@@ -30,6 +30,7 @@ from .modules import (
     Parallel,
     dsa_indexer_layer_weight_elems,
     kv_bytes_per_token_per_layer,
+    resolve_mtp_dtypes,
 )
 
 if TYPE_CHECKING:
@@ -56,6 +57,7 @@ class SeqKvLayout:
     seqs_per_dp: int
     context: int = 0
     physical_kv_layout: bool = False
+    include_mtp_kv: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -337,6 +339,54 @@ def compute_w_ffn(
     return w_dense_ffn + w_routed_ffn + w_shared_ffn + w_router, w_dense_ffn
 
 
+def _compute_mtp_ffn_bytes(
+    geometry: ModelGeometry,
+    dtypes: Dtypes,
+    mtp_dtypes: Dtypes,
+    parallel: Parallel,
+    w_ffn_terms: tuple[float, float],
+) -> float:
+    """Compute per-core single-layer FFN weight bytes for MTP layers."""
+    tp = max(1, parallel.tp)
+    unscale = 1.0 / pp_stage_layer_scale(geometry.num_layers, max(1, parallel.pp))
+    w_ffn, w_dense_ffn = w_ffn_terms
+    n_moe_ffn, n_dense_ffn = geometry.ffn_layer_counts()
+    if geometry.mtp_inter > 0:
+        return (
+            float(geometry.ffn_num_matrices * geometry.hidden * geometry.mtp_inter)
+            * mtp_dtypes.w_dense
+            / tp
+        )
+    dense_scale = (
+        mtp_dtypes.w_dense / dtypes.w_dense
+        if dtypes.w_mtp is not None and dtypes.w_dense > 0.0
+        else 1.0
+    )
+    mtp_ffn = 0.0
+    if geometry.num_experts > 0:
+        if n_moe_ffn > 0 and dtypes.w_mtp is None:
+            mtp_ffn = ((w_ffn - w_dense_ffn) / float(n_moe_ffn)) * unscale
+        elif geometry.moe_inter > 0 or n_moe_ffn > 0:
+            draft_moe_geom = replace(
+                geometry,
+                num_layers=1,
+                first_k_dense_replace=0,
+                ffn_kinds=("moe",),
+                n_moe_layers=None,
+                n_dense_layers=None,
+            )
+            mtp_ffn, _ = compute_w_ffn(
+                draft_moe_geom, mtp_dtypes, replace(parallel, pp=1)
+            )
+        elif n_dense_ffn > 0:
+            mtp_ffn = (w_dense_ffn / float(n_dense_ffn)) * unscale * dense_scale
+    elif n_dense_ffn > 0:
+        mtp_ffn = (w_dense_ffn / float(n_dense_ffn)) * unscale * dense_scale
+    else:
+        mtp_ffn = (w_ffn / float(max(1, geometry.num_layers))) * unscale * dense_scale
+    return mtp_ffn
+
+
 def _compute_w_mtp(
     geometry: ModelGeometry,
     dtypes: Dtypes,
@@ -347,10 +397,8 @@ def _compute_w_mtp(
     if geometry.mtp_layers <= 0:
         return 0.0
     tp = max(1, parallel.tp)
-    pp = max(1, parallel.pp)
-    unscale = 1.0 / pp_stage_layer_scale(geometry.num_layers, pp)
-    w_ffn, w_dense_ffn = w_ffn_terms
-    mtp_fc = float(2 * geometry.hidden * geometry.hidden) * dtypes.w_aux / tp
+    mtp_dtypes = resolve_mtp_dtypes(dtypes)
+    mtp_fc = float(2 * geometry.hidden * geometry.hidden) * mtp_dtypes.w_aux / tp
     draft_layer_type = (
         "dsa"
         if (geometry.kv_lora_rank > 0 and geometry.index_topk > 0)
@@ -368,36 +416,11 @@ def _compute_w_mtp(
     )
     draft_counts = count_layer_types(draft_attn_geom)
     mtp_att = compute_w_attn(
-        draft_attn_geom, dtypes, replace(parallel, pp=1), draft_counts
+        draft_attn_geom, mtp_dtypes, replace(parallel, pp=1), draft_counts
     )
-    n_moe_ffn, n_dense_ffn = geometry.ffn_layer_counts()
-    if geometry.mtp_inter > 0:
-        mtp_ffn = (
-            float(geometry.ffn_num_matrices * geometry.hidden * geometry.mtp_inter)
-            * dtypes.w_dense
-            / tp
-        )
-    elif geometry.num_experts > 0:
-        if n_moe_ffn > 0:
-            mtp_ffn = ((w_ffn - w_dense_ffn) / float(n_moe_ffn)) * unscale
-        elif geometry.moe_inter > 0:
-            draft_moe_geom = replace(
-                geometry,
-                num_layers=1,
-                first_k_dense_replace=0,
-                ffn_kinds=("moe",),
-                n_moe_layers=None,
-                n_dense_layers=None,
-            )
-            mtp_ffn, _ = compute_w_ffn(draft_moe_geom, dtypes, replace(parallel, pp=1))
-        elif n_dense_ffn > 0:
-            mtp_ffn = (w_dense_ffn / float(n_dense_ffn)) * unscale
-        else:
-            mtp_ffn = 0.0
-    elif n_dense_ffn > 0:
-        mtp_ffn = (w_dense_ffn / float(n_dense_ffn)) * unscale
-    else:
-        mtp_ffn = (w_ffn / float(max(1, geometry.num_layers))) * unscale
+    mtp_ffn = _compute_mtp_ffn_bytes(
+        geometry, dtypes, mtp_dtypes, parallel, w_ffn_terms
+    )
     return float(geometry.mtp_layers) * (mtp_fc + mtp_att + mtp_ffn)
 
 
@@ -430,7 +453,7 @@ def _compute_kv_and_state(
         geometry,
         dtypes,
         parallel,
-        (layout.context, layout.physical_kv_layout),
+        (layout.context, layout.physical_kv_layout, layout.include_mtp_kv),
         chip,
     )
     kv_bytes = (full_kv_per_tok * float(layout.context) + fixed_kv_per_seq) * float(
@@ -559,6 +582,7 @@ class _KvPartsOptions(TypedDict, total=False):
     """Optional keyword arguments for :func:`kv_bytes_per_core_parts`."""
 
     physical: bool
+    include_mtp_kv: bool
     chip: ChipSpec | None
 
 
@@ -567,11 +591,11 @@ def _kv_bytes_per_core_parts_cached(
     geometry: ModelGeometry,
     dtypes: Dtypes,
     parallel: Parallel,
-    ctx_spec: tuple[int, bool],
+    ctx_spec: tuple[int, bool, bool],
     chip: ChipSpec | None,
 ) -> tuple[float, float]:
     """Cached implementation of kv_bytes_per_core_parts over frozen value keys."""
-    ctx_tokens, physical = ctx_spec
+    ctx_tokens, physical, include_mtp_kv = ctx_spec
     counts = count_layer_types(geometry)
     if counts.mla > 0:
         if geometry.kv_lora_rank <= 0:
@@ -595,6 +619,19 @@ def _kv_bytes_per_core_parts_cached(
     dsa_kv_b = kv_bytes_per_token_per_layer(
         geometry, dtypes, parallel, "dsa", physical=physical, chip=chip
     )
+    mtp_kv_per_tok = 0.0
+    if include_mtp_kv and geometry.mtp_layers > 0:
+        if geometry.kv_lora_rank > 0 and geometry.index_topk > 0:
+            mtp_layer_kv_b = (
+                mla_kv_b if geometry.index_share_for_mtp_iteration else dsa_kv_b
+            )
+        elif geometry.kv_lora_rank > 0:
+            mtp_layer_kv_b = mla_kv_b
+        else:
+            mtp_layer_kv_b = gqa_kv_b
+        mtp_kv_per_tok = (float(geometry.mtp_layers) * mtp_layer_kv_b) / float(
+            max(1, parallel.kv_split) * max(1, parallel.pcp)
+        )
     mla_only_layers, full_dsa_layers = _effective_dsa_kv_layers(geometry, counts)
     linear_part = (
         counts.eff_gqa * gqa_kv_b
@@ -602,11 +639,13 @@ def _kv_bytes_per_core_parts_cached(
         + full_dsa_layers * dsa_kv_b
     )
     if geometry.sliding_window > 0:
-        full_kv_per_tok = linear_part / kv_div
+        full_kv_per_tok = linear_part / kv_div + mtp_kv_per_tok
         eff_swa_ctx = min(max(0, ctx_tokens), geometry.sliding_window)
         fixed_kv_per_seq = (float(eff_swa_ctx) * counts.eff_swa * swa_kv_b) / kv_div
         return full_kv_per_tok, fixed_kv_per_seq
-    full_kv_per_tok = (linear_part + counts.eff_swa * swa_kv_b) / kv_div
+    full_kv_per_tok = (
+        linear_part + counts.eff_swa * swa_kv_b
+    ) / kv_div + mtp_kv_per_tok
     return full_kv_per_tok, 0.0
 
 
@@ -619,9 +658,10 @@ def kv_bytes_per_core_parts(
 ) -> tuple[float, float]:
     """Return (full_context_kv_per_token_bytes, fixed_window_kv_per_seq_bytes)."""
     physical = options.get("physical", False)
+    include_mtp_kv = options.get("include_mtp_kv", False)
     chip = options.get("chip")
     return _kv_bytes_per_core_parts_cached(
-        geometry, dtypes, parallel, (ctx_tokens, physical), chip
+        geometry, dtypes, parallel, (ctx_tokens, physical, include_mtp_kv), chip
     )
 
 

@@ -98,6 +98,33 @@ class Dtypes:
     ] = "default"
     state_dtype: str = "float32"
     hf_config_diffs: tuple[HfConfigDiff, ...] = ()
+    w_mtp: float | None = None
+    w_mtp_dtype: str | None = None
+
+
+def resolve_mtp_dtypes(dtypes: Dtypes) -> Dtypes:
+    """Resolve effective role weights, labels, and activations for MTP draft passes."""
+    if dtypes.w_mtp is None:
+        return dtypes
+    mtp_label = dtypes.w_mtp_dtype or (
+        "bfloat16"
+        if dtypes.w_mtp >= BF16_BYTES
+        else ("fp8" if dtypes.w_mtp >= FP8_BYTES else dtypes.w_expert_dtype)
+    )
+    mtp_act: Literal["a4", "a8", "a16"] = (
+        "a16"
+        if dtypes.w_mtp >= BF16_BYTES
+        else ("a8" if dtypes.w_mtp >= FP8_BYTES else dtypes.act)
+    )
+    return replace(
+        dtypes,
+        w_dense=dtypes.w_mtp,
+        w_expert=dtypes.w_mtp,
+        w_aux=dtypes.w_mtp,
+        w_dense_dtype=mtp_label,
+        w_expert_dtype=mtp_label,
+        act=mtp_act,
+    )
 
 
 def activation_wire_bytes(act: str) -> float:

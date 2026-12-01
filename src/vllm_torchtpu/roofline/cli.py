@@ -333,7 +333,17 @@ def _add_scenario_args(parser: argparse.ArgumentParser) -> None:
         default=DEFAULT_HBM_RESERVE_GB,
         help=(
             "GB of HBM reserved off-chip/runtime (theoretical bound default: "
-            "0.0 GB, using full chip HBM capacity)."
+            "0.0 GB, using full per-core HBM capacity)."
+        ),
+    )
+    parser.add_argument(
+        "--hbm-utilization",
+        type=float,
+        default=1.0,
+        help=(
+            "Fraction of per-core HBM capacity available to the solver in "
+            "(0.0, 1.0] (default: 1.0, full per-core HBM; mutually exclusive "
+            "with --hbm-reserve-gb > 0)."
         ),
     )
     parser.add_argument(
@@ -373,7 +383,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Solve hardware-legal mixed and disagg layouts against SLOs.",
         description=(
             "TPU theoretical serving-bound solver. Evaluates all hardware-legal "
-            "parallel layouts using full chip HBM (--hbm-reserve-gb 0.0 default), "
+            "parallel layouts using full per-core HBM (--hbm-reserve-gb 0.0 default), "
             "unpadded KV cache capacity fit, 1 recurrent state slot per sequence, "
             "and TPU serving-bound cache precision defaults (FP8 KV on FP8-capable "
             "chips and BF16 GDN recurrent state, overridable via --kv-dtype and "
@@ -578,8 +588,8 @@ def _write_solve_text_output(
     if serving_plan.candidates:
         sys.stdout.write(
             f"{'mode':<7}  {'c':>5}  {'chips':>5}  {'pareto':>6}  {'pools':<32}  "
-            f"{'est_int_tok_s':>13}  {'tok_tput_chip':>13}  {'est_ttft_ms':>11}  "
-            f"{'est_tpot_ms':>11}\n"
+            f"{'est_int_tok_s':>13}  {'out_tok_chip':>12}  {'out_tok_slice':>13}  "
+            f"{'est_qps':>9}  {'est_ttft_ms':>11}  {'est_tpot_ms':>11}\n"
         )
         for point in serving_plan.candidates:
             if point.prefill_pool is not None:
@@ -598,7 +608,9 @@ def _write_solve_text_output(
             sys.stdout.write(
                 f"{point.mode:<7}  {point.concurrency:>5}  {point.total_chips:>5}  "
                 f"{mark:>6}  {pools:<32}  {point.est_interactivity_tok_s:>13.2f}  "
-                f"{point.token_throughput_per_chip:>13.1f}  "
+                f"{point.output_throughput_per_chip:>12.1f}  "
+                f"{point.output_throughput_per_slice:>13.1f}  "
+                f"{point.request_rate_qps:>9.3f}  "
                 f"{point.est_ttft_ms:>11.1f}  {point.est_tpot_ms:>11.2f}\n"
             )
     has_paired = any(
@@ -609,7 +621,8 @@ def _write_solve_text_output(
             sys.stdout.write("\n")
         sys.stdout.write(
             f"{'role':<8}  {'c':>5}  {'chips':>5}  {'pareto':>6}  {'pool':<28}  "
-            f"{'tok_tput_chip':>13}  {'ttft_ms':>10}  {'tpot_ms':>10}\n"
+            f"{'out_tok_chip':>12}  {'out_tok_slice':>13}  {'qps_inst':>9}  "
+            f"{'ttft_ms':>10}  {'tpot_ms':>10}\n"
         )
         for record in (*serving_plan.prefill_pools, *serving_plan.decode_pools):
             mark = "*" if record.is_pareto else ""
@@ -627,7 +640,9 @@ def _write_solve_text_output(
             sys.stdout.write(
                 f"{record.role:<8}  {record.concurrency:>5}  "
                 f"{record.pool.chips_per_instance:>5}  {mark:>6}  {pool_lbl:<28}  "
-                f"{record.token_throughput_per_chip:>13.1f}  "
+                f"{record.output_throughput_per_chip:>12.1f}  "
+                f"{record.output_throughput_per_slice:>13.1f}  "
+                f"{record.request_rate_per_instance:>9.3f}  "
                 f"{ttft_text}  {tpot_text}\n"
             )
     return 0
@@ -671,6 +686,7 @@ def _dispatch_solve(
             sort_by=args.sort_by,
             include_pairs=args.pairs,
             top_k=args.top_k,
+            hbm_utilization=args.hbm_utilization,
         ),
     )
     if args.json:
@@ -713,26 +729,46 @@ def _parse_hf_overrides(raw: str | None) -> dict[str, object] | None:
     return parsed
 
 
+_DTYPE_LABEL_ALIASES: dict[str, str] = {
+    "bfloat16": "bf16",
+    "float16": "fp16",
+    "float32": "fp32",
+}
+
+
+def _normalize_dtype_label(label: str) -> str:
+    """Normalize equivalent HF and CLI dtype labels for diff comparison."""
+    lowered = label.strip().lower()
+    return _DTYPE_LABEL_ALIASES.get(lowered, lowered)
+
+
 def _update_cli_diff_for_role(
     diffs: list[HfConfigDiff],
     field_name: str,
+    flag_name: str,
     raw_pair: tuple[float, str],
     eff_pair: tuple[float, str],
-) -> None:
-    """Replace any serving-bound diff for field_name with an explicit CLI flag diff."""
+) -> bool:
+    """Replace any serving-bound diff for field_name; return whether it changed."""
     raw_value_bytes, raw_label = raw_pair
     eff_value_bytes, eff_label = eff_pair
     diffs[:] = [diff for diff in diffs if diff.field != field_name]
-    if abs(eff_value_bytes - raw_value_bytes) > _DTYPE_BYTES_TOL:
+    bytes_differ = abs(eff_value_bytes - raw_value_bytes) > _DTYPE_BYTES_TOL
+    labels_differ = _normalize_dtype_label(eff_label) != _normalize_dtype_label(
+        raw_label
+    )
+    changed = bytes_differ or labels_differ
+    if changed:
         diffs.append(
             HfConfigDiff(
                 field=field_name,
                 hf_config=raw_label,
                 effective=eff_label,
                 source="flag",
-                reason=f"Explicitly overridden via --{field_name.replace('_', '-')}.",
+                reason=f"Explicitly overridden via {flag_name}.",
             )
         )
+    return changed
 
 
 def resolve_dtypes_from_args(
@@ -759,12 +795,14 @@ def resolve_dtypes_from_args(
             w_dense_source="flag",
             w_dense_dtype=args.weight_dtype,
         )
-        _update_cli_diff_for_role(
+        if _update_cli_diff_for_role(
             diffs,
             "w_dense_dtype",
+            "--weight-dtype",
             (raw_dtypes.w_dense, raw_dtypes.w_dense_dtype),
             (w_bytes, args.weight_dtype),
-        )
+        ):
+            dtypes = replace(dtypes, w_mtp=None, w_mtp_dtype=None)
     if args.expert_weight_dtype is not None:
         exp_bytes = EXPERT_DTYPE_BYTES[args.expert_weight_dtype]
         dtypes = replace(
@@ -773,12 +811,14 @@ def resolve_dtypes_from_args(
             w_expert_source="flag",
             w_expert_dtype=args.expert_weight_dtype,
         )
-        _update_cli_diff_for_role(
+        if _update_cli_diff_for_role(
             diffs,
             "w_expert_dtype",
+            "--expert-weight-dtype",
             (raw_dtypes.w_expert, raw_dtypes.w_expert_dtype),
             (exp_bytes, args.expert_weight_dtype),
-        )
+        ):
+            dtypes = replace(dtypes, w_mtp=None, w_mtp_dtype=None)
     if args.aux_dtype is not None:
         dtypes = replace(dtypes, w_aux=WEIGHT_DTYPE_BYTES[args.aux_dtype])
     if args.kv_dtype is not None:
@@ -792,6 +832,7 @@ def resolve_dtypes_from_args(
         _update_cli_diff_for_role(
             diffs,
             "kv_dtype",
+            "--kv-dtype",
             (raw_dtypes.kv, raw_dtypes.kv_dtype),
             (kv_bytes, args.kv_dtype),
         )
@@ -807,6 +848,7 @@ def resolve_dtypes_from_args(
         _update_cli_diff_for_role(
             diffs,
             "state_dtype",
+            "--state-dtype",
             (raw_dtypes.state, raw_dtypes.state_dtype),
             (st_bytes, st_label),
         )

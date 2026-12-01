@@ -41,12 +41,17 @@ from vllm_torchtpu.roofline import (
     ModelGeometry,
     Parallel,
     SeqKvLayout,
+    SolveOptions,
     StepShape,
+    TrafficScenario,
+    count_layer_types,
     dtypes_from_hf_config,
     format_layout_label,
     from_hf_config,
     hbm_breakdown_per_core_bytes,
+    kv_bytes_per_core_parts,
     pass_costs,
+    solve_serving_plan,
     step_floor,
 )
 from vllm_torchtpu.roofline.constants import (
@@ -1789,3 +1794,182 @@ def test_format_layout_label_accepts_layout_axes_and_parallel() -> None:
         == "TP4 x DP2 x EP8 x PP2 x PCP2 x DCP4"
     )
     assert format_layout_label(Parallel(tp=8, ep=8, kv_split=2)) == "TP8 x EP8 x DCP2"
+
+
+def _derive_expected_kv_per_tok(
+    geom: ModelGeometry,
+    dtypes: Dtypes,
+    parallel: Parallel,
+) -> tuple[float, float]:
+    """Derive unpadded (base_kv_per_tok, mtp_kv_per_tok) from geometry and dtypes."""
+    counts = count_layer_types(geom)
+    pp_stage_frac = (
+        float(math.ceil(geom.num_layers / max(1, parallel.pp))) / float(geom.num_layers)
+        if parallel.pp > 1
+        else 1.0
+    )
+    kv_div = float(max(1, parallel.kv_split) * max(1, parallel.pcp))
+    if geom.kv_lora_rank > 0:
+        latent_b = float(geom.kv_lora_rank + geom.qk_rope_head_dim) * dtypes.kv
+        idx_b = (
+            float(geom.index_head_dim) * dtypes.kv
+            if (geom.index_topk > 0 and geom.index_head_dim > 0)
+            else 0.0
+        )
+        n_full_idx = (
+            float(geom.indexer_types.count("full"))
+            if geom.indexer_types
+            else counts.eff_dsa
+        )
+        base_layer_sum = counts.eff_mla * latent_b + n_full_idx * idx_b
+        mtp_layer_b = latent_b + (0.0 if geom.index_share_for_mtp_iteration else idx_b)
+    else:
+        gqa_hd = geom.global_head_dim if geom.global_head_dim > 0 else geom.head_dim
+        kv_heads = max(1, geom.num_kv_heads // max(1, parallel.tp))
+        layer_kv_b = float(2 * kv_heads * gqa_hd) * dtypes.kv
+        base_layer_sum = counts.eff_gqa * layer_kv_b
+        mtp_layer_b = layer_kv_b
+    base_kv_tok = base_layer_sum * pp_stage_frac / kv_div
+    mtp_kv_tok = float(geom.mtp_layers) * mtp_layer_b / kv_div
+    return base_kv_tok, mtp_kv_tok
+
+
+def test_mtp_kv_allocated_when_spec_active() -> None:
+    """Verify MTP KV cache bytes are allocated iff speculative decoding is active."""
+    ctx_len = 1000
+    tp_eight = 8
+    tp_four = 4
+    pp_two = 2
+    kv_split_two = 2
+    pcp_two = 2
+    for fixture_name in ("qwen3_5_397b_fp8.json", "glm_5_2_fp8.json"):
+        bundle = load_locked_bundle(fixture_name)
+        geom = bundle.geometry
+        dtypes = bundle.dtypes
+        par_tp8 = Parallel(tp=tp_eight)
+        base_kv_tok, mtp_kv_tok = _derive_expected_kv_per_tok(geom, dtypes, par_tp8)
+        kv_without, _ = kv_bytes_per_core_parts(
+            geom, dtypes, par_tp8, ctx_len, physical=False, include_mtp_kv=False
+        )
+        kv_with, _ = kv_bytes_per_core_parts(
+            geom, dtypes, par_tp8, ctx_len, physical=False, include_mtp_kv=True
+        )
+        assert kv_without == pytest.approx(base_kv_tok, rel=1e-9)
+        assert kv_with == pytest.approx(base_kv_tok + mtp_kv_tok, rel=1e-9)
+
+        bd_without = hbm_breakdown_per_core_bytes(
+            geom, dtypes, par_tp8, SeqKvLayout(1, ctx_len, include_mtp_kv=False)
+        )
+        bd_with = hbm_breakdown_per_core_bytes(
+            geom, dtypes, par_tp8, SeqKvLayout(1, ctx_len, include_mtp_kv=True)
+        )
+        assert (bd_with.kv - bd_without.kv) == pytest.approx(
+            float(ctx_len) * mtp_kv_tok, rel=1e-9
+        )
+
+        # MTP resides on last PP stage (no PP division), sharded by kv_split * pcp.
+        for par_scaled in (
+            Parallel(tp=tp_four, pp=pp_two, kv_split=kv_split_two),
+            Parallel(tp=tp_four, pp=pp_two, kv_split=kv_split_two, pcp=pcp_two),
+        ):
+            exp_base_scaled, exp_mtp_scaled = _derive_expected_kv_per_tok(
+                geom, dtypes, par_scaled
+            )
+            kv_scaled_without, _ = kv_bytes_per_core_parts(
+                geom, dtypes, par_scaled, ctx_len, physical=False, include_mtp_kv=False
+            )
+            kv_scaled_with, _ = kv_bytes_per_core_parts(
+                geom, dtypes, par_scaled, ctx_len, physical=False, include_mtp_kv=True
+            )
+            assert kv_scaled_without == pytest.approx(exp_base_scaled, rel=1e-9)
+            assert (kv_scaled_with - kv_scaled_without) == pytest.approx(
+                exp_mtp_scaled, rel=1e-9
+            )
+
+    glm = load_locked_bundle("glm_5_2_fp8.json")
+    unshared_geom = dc_replace(glm.geometry, index_share_for_mtp_iteration=False)
+    par_unshared = Parallel(tp=tp_four, pp=pp_two, kv_split=kv_split_two, pcp=pcp_two)
+    exp_unshared_base, exp_unshared_mtp = _derive_expected_kv_per_tok(
+        unshared_geom, glm.dtypes, par_unshared
+    )
+    kv_unshared_off, _ = kv_bytes_per_core_parts(
+        unshared_geom,
+        glm.dtypes,
+        par_unshared,
+        ctx_len,
+        physical=False,
+        include_mtp_kv=False,
+    )
+    kv_unshared_on, _ = kv_bytes_per_core_parts(
+        unshared_geom,
+        glm.dtypes,
+        par_unshared,
+        ctx_len,
+        physical=False,
+        include_mtp_kv=True,
+    )
+    assert kv_unshared_off == pytest.approx(exp_unshared_base, rel=1e-9)
+    assert (kv_unshared_on - kv_unshared_off) == pytest.approx(
+        exp_unshared_mtp, rel=1e-9
+    )
+    assert (
+        exp_unshared_mtp
+        > (_derive_expected_kv_per_tok(glm.geometry, glm.dtypes, par_unshared)[1])
+    )
+
+    q35 = load_locked_bundle("qwen3_5_397b_fp8.json")
+    q35_base_tp8, q35_mtp_tp8 = _derive_expected_kv_per_tok(
+        q35.geometry, q35.dtypes, Parallel(tp=tp_eight)
+    )
+    chip = CHIPS["tpu7x"]
+    topo = TOPOLOGIES["2x2x1"]
+    base_scen = TrafficScenario(
+        name="mtp-kv-off",
+        isl=8192,
+        osl=1024,
+        prefix_hit_rate=0.9,
+        accept_len=1.0,
+        think_time_s=0.0,
+        concurrencies=(32,),
+        kv_working_set_turns=1.0,
+        spec_tokens=None,
+    )
+    spec_scen = dc_replace(base_scen, name="mtp-kv-on", accept_len=2.5, spec_tokens=3)
+    plan_off = solve_serving_plan(
+        q35.geometry,
+        q35.dtypes,
+        chip,
+        base_scen,
+        SolveOptions(mode="mixed", hbm_reserve_gb=25.0, topologies=(topo,)),
+    )
+    plan_on = solve_serving_plan(
+        q35.geometry,
+        q35.dtypes,
+        chip,
+        spec_scen,
+        SolveOptions(mode="mixed", hbm_reserve_gb=25.0, topologies=(topo,)),
+    )
+    pt_off = next(
+        p
+        for p in plan_off.candidates
+        if p.decode_pool.tp == tp_eight
+        and p.decode_pool.ep == 1
+        and p.decode_pool.kv_split == 1
+        and p.decode_pool.pp == 1
+    )
+    pt_on = next(
+        p
+        for p in plan_on.candidates
+        if p.decode_pool.tp == tp_eight
+        and p.decode_pool.ep == 1
+        and p.decode_pool.kv_split == 1
+        and p.decode_pool.pp == 1
+    )
+    assert pt_off.kv_cache_capacity_tokens is not None
+    assert pt_on.kv_cache_capacity_tokens is not None
+    assert pt_on.kv_cache_capacity_tokens < pt_off.kv_cache_capacity_tokens
+    ratio = float(pt_on.kv_cache_capacity_tokens) / float(
+        pt_off.kv_cache_capacity_tokens
+    )
+    expected_ratio = q35_base_tp8 / (q35_base_tp8 + q35_mtp_tp8)
+    assert ratio == pytest.approx(expected_ratio, rel=1e-2)
