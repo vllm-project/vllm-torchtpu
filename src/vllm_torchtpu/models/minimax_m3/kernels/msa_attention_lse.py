@@ -3384,6 +3384,9 @@ def _k27_route(q, kv_cache, selected, local_page, local_limit, page_table,
     t_pad = _round_up(num_tokens, W)
     if t_pad > step:
         t_pad = _round_up(t_pad, step)
+    elif lv["q"] == 3:
+        # The Pallas plan sorts a power-of-two number of pairs (bitonic).
+        t_pad = max(W, 1 << (t_pad - 1).bit_length())
     pad = t_pad - num_tokens
     sel = jnp.pad(selected[:, 0], ((0, pad), (0, 0)), constant_values=-1)
     lp = jnp.pad(local_page, (0, pad), constant_values=-1)
