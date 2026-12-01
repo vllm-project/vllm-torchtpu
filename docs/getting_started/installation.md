@@ -130,7 +130,7 @@ To install in editable mode with test and development dependencies:
 uv venv --python 3.12 --seed
 source .venv/bin/activate
 export UV_TORCH_BACKEND=cpu
-VLLM_TARGET_DEVICE=empty uv pip install -e . --group vllm --group test
+VLLM_TARGET_DEVICE=empty uv pip install -e '.[multimodal]' --group vllm --group test
 ```
 
 ### Using `pip`
@@ -207,9 +207,25 @@ pip install \
 | :--- | :--- |
 | `--group vllm` | Installs pinned upstream `vllm` (`v0.34.0`) from source. |
 | `--group test` | Installs `pytest`, `pytest-mock`, `pytest-cov`, `parameterized`, and `vllm_test_utils`. |
+| `--extra multimodal` | Installs PyAV, SciPy, SoundFile, soxr, `mistral_common[audio]`, and TorchAudio for audio decoding and resampling. |
 | `--extra benchmarking` | Installs `lm-eval`, `evalscope`, `datasets`, and `runai-model-streamer[gcs]`. |
 | `--extra omni` | Does not install with vLLM 0.34: the pinned `vllm-omni` 0.32.0rc1 needs an older vLLM. Omni support is moving to vllm-omni-torchtpu. |
 | `--group omni-git` | Source of `vllm-omni` 0.32.0rc1 for `--extra omni`; does not install with vLLM 0.34 either. |
+
+For audio inputs, add the multimodal extra. It belongs to `vllm-torchtpu-core`, so a PyPI install names that package:
+
+```bash
+# Source checkout (Option 2)
+VLLM_TARGET_DEVICE=empty uv pip install -e '.[multimodal]' --group vllm
+VLLM_TARGET_DEVICE=empty pip install -e '.[multimodal]' --group vllm \
+  --extra-index-url https://download.pytorch.org/whl/cpu
+
+# PyPI (Option 1)
+pip install --extra-index-url https://download.pytorch.org/whl/cpu \
+  vllm-torchtpu 'vllm-torchtpu-core[multimodal]'
+```
+
+Like `torch` and `torchvision`, TorchAudio must come from the PyTorch CPU index, since the default PyPI wheel requires CUDA libraries: `pyproject.toml` routes it there for `uv`, and `pip` needs `--extra-index-url https://download.pytorch.org/whl/cpu`. [TorchAudio 2.11 supports PyTorch 2.11 and newer through its stable ABI](https://github.com/pytorch/audio/blob/4e3e282b0e23a0b9133abc8f719e2fa39be2a6e3/docs/source/installation.rst#compatibility-matrix).
 
 ---
 
