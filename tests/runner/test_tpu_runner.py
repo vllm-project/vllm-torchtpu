@@ -3658,6 +3658,7 @@ def test_zero_token_step_settles_async_results(has_kv_transfer):
         _adaptive_verification=None,
         _update_states=lambda _so: None,
         _routed_experts=None,
+        _device_decode=None,
         scheduler_config=SimpleNamespace(async_scheduling=True),
         # The step left every request out of the batch.
         input_batch=SimpleNamespace(num_reqs=0, req_ids=[], req_id_to_index={}),
