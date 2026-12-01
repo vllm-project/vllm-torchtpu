@@ -547,11 +547,18 @@ class Qwen4ExpDecoderLayer(nn.Module):
         sequence_parallel=False,
         sp_pad=0,
         ple_combined_raw=None,
+        uniform_verify=False,
     ):
         """``hidden`` plus this layer's per-layer embedding (unchanged without PLE).
 
         ``ple_combined_raw``: this layer's raw n-gram rows already combined across
         ranks (``Qwen4ExpBackbone._merged_head_embed``).
+
+        ``uniform_verify``: the step is a megakernel program's uniform MTP verify
+        step, so it holds no prefill checkpoint and none is traced. A checkpoint
+        needs more scheduled tokens than the fold unit
+        (``mamba_tail_fold.prefill_checkpoints``), a multiple of the GDN prefill
+        tile (``fold_unit``), and a verify request schedules only its 1 + K tokens.
 
         ``sequence_parallel``: ``hidden`` is this TP rank's token shard, padded
         to a multiple of ``sp_pad`` rows when that is set (see ``pad_shard``).
@@ -570,7 +577,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
             assert ple_slots is not None
             speculative = ple_speculative_state(ple_metadata)
             ckpt = getattr(ple_metadata, "mamba_prefill_ckpt", None)
-            if ckpt is not None:
+            if ckpt is not None and not uniform_verify:
                 # VLLM_TPU_MAMBA_TAIL_FOLD: this PLE group's checkpoint blocks.
                 prefill_ckpt = prefill_checkpoint_targets(
                     ckpt, ple_metadata.block_tables, ple_slots.shape[0]
@@ -1118,6 +1125,7 @@ class Qwen4ExpBackbone(nn.Module):
                     hidden, ids64, query_start_loc, ngram_context, state_slots, context_lens,
                     ple_raw if group[0] == self.host_ple_index else None,
                     ple_combined_raw=combined.get(group[0]),
+                    uniform_verify=True,
                 )
                 hidden = segment_call.head(h, hidden)
         else:
@@ -1233,6 +1241,7 @@ class Qwen4ExpBackbone(nn.Module):
                 hidden, ids64, query_start_loc, ngram_context, state_slots, context_lens,
                 ple_raw if group[0] == self.host_ple_index else None,
                 ple_combined_raw=combined.get(group[0]),
+                uniform_verify=True,
             )
             hidden = segment_call.head(h, hidden, None if blocks is None else blocks[h])
         hidden = whole(
