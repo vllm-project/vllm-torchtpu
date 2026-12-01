@@ -197,17 +197,21 @@ def _resolve_sharding_coords(worker: "TPUWorker") -> "ShardingCoords":
     dp_rank = int(worker._dp_rank)
     ep_group = None
     if pc.enable_expert_parallel:
+        if getattr(worker.model_config, "is_moe", None) is False:
+            raise ValueError(
+                "--enable-expert-parallel is not supported for dense models."
+            )
         ep_group = get_ep_group()
         dp_group = get_dp_group()
-        # Prefer the initialized DP process group when available (e.g. if
-        # _dp_size/_dp_rank were not yet populated from init_device binding).
-        if int(dp_group.world_size) > 1:
-            dp_size = int(dp_group.world_size)
-            dp_rank = int(dp_group.rank_in_group)
-    elif dp_size <= 1 and int(utils.get_dp_size(pc)) > 1:
-        # Preserves dp_rank for dense DP > 1 callers (e.g. Raiden replica_rank
-        # in #3712) when init_device() left _dp_size at its default of 1.
-        dp_rank = int(pc.data_parallel_index)
+        if int(dp_group.world_size) > 1 and (dp_size, dp_rank) != (
+            int(dp_group.world_size),
+            int(dp_group.rank_in_group),
+        ):
+            raise ValueError(
+                f"Worker DP binding (dp_size={dp_size}, dp_rank={dp_rank}) "
+                f"does not match dp_group (world_size={int(dp_group.world_size)}, "
+                f"rank_in_group={int(dp_group.rank_in_group)})."
+            )
     return resolve_sharding_coords(
         parallel_config=pc,
         tp_rank=tp_rank,

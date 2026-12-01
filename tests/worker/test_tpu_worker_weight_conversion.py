@@ -395,14 +395,10 @@ def test_apply_converted_weights_tpu_sync_and_fresh_buffer() -> None:
         mock_sync.assert_called_once_with([fake_tpu_param_data], wait=True)
 
 
-def test_resolve_sharding_coords_non_ep_dp_fallback() -> None:
-    """Non-EP dense DP > 1 reads pc.data_parallel_index when _dp_size == 1."""
-    worker = _make_worker(nn.Module(), tp_size=2, dp_size=1, enable_ep=False)
-    worker.parallel_config.data_parallel_index = 1
-    with (
-        _mock_parallel_state(tp_size=2, tp_rank=1),
-        patch.object(_TW_MOD.utils, "get_dp_size", return_value=2),
-    ):
+def test_resolve_sharding_coords_uses_binding_and_validates_ep() -> None:
+    """Uses init_device DP binding directly and rejects dense-EP / dp_group drift."""
+    worker = _make_worker(nn.Module(), tp_size=2, dp_size=2, dp_rank=1, enable_ep=False)
+    with _mock_parallel_state(tp_size=2, tp_rank=1):
         coords = _TW_MOD._resolve_sharding_coords(worker)
     assert coords == ShardingCoords(
         tp_rank=1,
@@ -414,6 +410,30 @@ def test_resolve_sharding_coords_non_ep_dp_fallback() -> None:
         moe_tp_rank=1,
         moe_tp_size=2,
     )
+
+    dense_ep = _make_worker(
+        nn.Module(),
+        tp_size=2,
+        enable_ep=True,
+        ep_size=2,
+        model_config=SimpleNamespace(is_moe=False),
+    )
+    with (
+        _mock_parallel_state(tp_size=2, tp_rank=0),
+        pytest.raises(ValueError, match="not supported for dense models"),
+    ):
+        _TW_MOD._resolve_sharding_coords(dense_ep)
+
+    bad_dp = _make_worker(
+        nn.Module(), tp_size=2, dp_size=2, dp_rank=0, enable_ep=True, ep_size=4
+    )
+    with (
+        _mock_parallel_state(
+            tp_size=2, tp_rank=0, dp_size=2, dp_rank=1, ep_size=4, ep_rank=2
+        ),
+        pytest.raises(ValueError, match="does not match dp_group"),
+    ):
+        _TW_MOD._resolve_sharding_coords(bad_dp)
 
 
 @pytest.mark.parametrize(
@@ -427,17 +447,18 @@ def test_resolve_sharding_coords_bijective(
     moe_tp_size = world_size // ep_size
     seen = set()
     for g_rank in range(world_size):
+        tp_rank = g_rank % tp_size
+        dp_rank = g_rank // tp_size
+        ep_rank = g_rank // moe_tp_size
         worker = _make_worker(
             nn.Module(),
             rank=g_rank,
             tp_size=tp_size,
             dp_size=dp_size,
+            dp_rank=dp_rank,
             enable_ep=True,
             ep_size=ep_size,
         )
-        tp_rank = g_rank % tp_size
-        dp_rank = g_rank // tp_size
-        ep_rank = g_rank // moe_tp_size
         with _mock_parallel_state(
             tp_size=tp_size,
             tp_rank=tp_rank,
