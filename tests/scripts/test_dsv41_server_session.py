@@ -265,9 +265,10 @@ def test_ci_launch_and_optional_profile_share_one_server(
             # rejects the headless worker used by this single-API deployment.
             assert "--data-parallel-start-rank" not in command
         assert env["CHUNK"] == "2048"
-        assert env["VLLM_DISABLE_COMPILE_CACHE"] == "1"
+        assert env["VLLM_DISABLE_COMPILE_CACHE"] == "0"
         assert env["JAX_ENABLE_COMPILATION_CACHE"] == "false"
-        assert env["TORCHINDUCTOR_FORCE_DISABLE_CACHES"] == "1"
+        assert env["TORCHINDUCTOR_FORCE_DISABLE_CACHES"] == "0"
+        assert Path(env["TORCHINDUCTOR_CACHE_DIR"]).parent == compiler_roots[-1]
         assert all(key not in env for key in inherited_roots)
         return server
 
@@ -302,7 +303,10 @@ def test_ci_launch_and_optional_profile_share_one_server(
     assert not (tmp_path / "persistent-cache").exists()
     assert all(not root.exists() for root in compiler_roots)
     manifest = json.loads((tmp_path / "results/manifest.json").read_text())
-    assert manifest["cache_mode"] == "disabled"
+    assert manifest["parallel_precompile_override"] == os.environ.get(
+        "TPU_PARALLEL_PRECOMPILE"
+    )
+    assert manifest["cache_mode"] == "fresh per host"
     if scenario == "decode_dp16":
         assert manifest["moe_kernel"] == "push"
         assert manifest["moe_push_sc_prepush"] == 2

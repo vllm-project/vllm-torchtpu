@@ -17,12 +17,17 @@ def audit(root: Path) -> dict:
         raise ValueError("Both hosts must complete")
     if timings[0]["formal_status"] != "passed" or not timings[1]["shutdown_requested"]:
         raise ValueError("Expected a completed head and orderly worker shutdown")
+    # Historical runs used the original disabled-cache recipe. New CI runs
+    # share artifacts only inside each host's fresh temporary directory.
+    mode = manifests[0]["cache_mode"]
+    if mode not in ("disabled", "fresh per host"):
+        raise ValueError(f"Unexpected decode cache mode: {mode}")
     for index, manifest in enumerate(manifests):
         if manifest["host_rank"] != index or manifest["scenario"] != "decode_dp16":
             raise ValueError("Unexpected host rank or scenario")
         for key, expected in {
             "compile_sizes": [288, 2048],
-            "cache_mode": "disabled",
+            "cache_mode": mode,
             "engram_hbm": "first",
             "engram_dp_shared_memory": False,
             "moe_kernel": "push",

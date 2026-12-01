@@ -111,14 +111,14 @@ the prefix before measuring the extension. Five formal rounds plus a profile
 therefore need seven priming waves instead of eight. Formal warmup, workload
 lengths and round counts are unchanged. `startup.json` reports
 formal and profile status separately; a profile failure still fails the run.
-This performance harness disables persistent compilation caches through environment
-variables and retains the compiler's default serialization path. It clears inherited
-JAX and native Tier-3 cache paths, disables
-JAX, vLLM and TorchInductor disk caches, and keeps both native Tier-2 caches
-disabled. vLLM compiler metadata uses a temporary local directory removed after
-server shutdown. Compiled callables remain reusable within the server process.
-No cache directory or GCS cache mount is needed. The launcher no longer accepts
-`--cache-dir` or `--cache-mode`; use a separate cache experiment for reuse tests.
+The harness creates fresh host-local vLLM and TorchInductor cache directories
+for each launch and removes them after shutdown. This lets local workers
+compile independent stage/bucket pairs concurrently and reuse matching
+executables during cold startup. JAX and native Tier-2 caches are disabled,
+and inherited native Tier-3 cache paths are cleared. Peer scheduling defaults
+to DSv4.1 with TP1, PP1 and multiple local DP/EP ranks. The manifest records
+any explicit precompile override. The prefill and two-host decode CI lanes
+check each host's startup counters for deferred compilation and peer replay.
 
 Profiles are enabled only by `--profile` and written directly under `--out/profile`.
 No `ARTIFACT_LOCAL_DIR` or shared scratch directory is required. Do not enable compiler
@@ -132,6 +132,8 @@ prefill wave; the server must have been started with a profiler configuration.
 
 ### CI coverage
 
+The four-chip prefill and eight-chip DP16 decode CI recipes use trace-first
+peer replay with fresh scratch on each host.
 The cases in `.buildkite/pipeline_dsv41.yml` each start one serving session with
 persistent compilation caches disabled and no profile: prefill runs one warmup
 plus five formal rounds; decode runs one warmup plus one formal round.
@@ -381,7 +383,7 @@ through the real scheduler; synthetic startup warmup does not establish this.
 Historical measurements below retain their original configurations.
 
 For manual operation, start a dedicated server (terminal 1). This lower-level
-launcher retains its cache defaults; use `run.py` above for the cache-disabled
+launcher retains its cache defaults; use `run.py` above for the cold-start
 performance harness:
 
 ```bash

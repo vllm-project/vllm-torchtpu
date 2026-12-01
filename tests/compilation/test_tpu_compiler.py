@@ -473,6 +473,330 @@ class TestTpuCompilerCache:
             is None
         )
 
+    @staticmethod
+    def _peer_compilers(tmp_path, monkeypatch, n=2, eligible=True):
+        """Compilers for local ranks 0..n-1 of one host, with a fake backend
+        that records which ranks really compiled."""
+        import torch
+        from vllm.config.utils import Range
+
+        from vllm_torchtpu.compilation import tpu_compiler
+        from vllm_torchtpu.compilation.tpu_compiler import TpuCompilerAdaptor
+
+        monkeypatch.setattr(
+            tpu_compiler.shape_variants,
+            "peer_compile_slot",
+            lambda: (n, current["rank"]) if eligible else None,
+        )
+        compiled, replayed = [], []
+
+        class Compiled:
+            def __init__(self, rank):
+                self.rank = rank
+
+            def __call__(self, *args):
+                return (self.rank,)
+
+            def serialize(self):
+                return f"entry-from-rank-{self.rank}"
+
+        def compilers():
+            for rank in range(n):
+                compiler = TpuCompilerAdaptor()
+                compiler.initialize_cache(
+                    cache_dir=str(tmp_path / "hash" / f"rank_{rank}_0" / "backbone")
+                )
+                compiler.rank = rank
+                yield compiler
+
+        current = {}
+
+        def fake_backend(graph, example_inputs):
+            compiled.append(current["rank"])
+            return Compiled(current["rank"])
+
+        def fake_deserialize(entry):
+            replayed.append(entry)
+            return lambda *args: (entry,)
+
+        monkeypatch.setattr(tpu_compiler, "_tpu_backend", fake_backend)
+        monkeypatch.setattr(tpu_compiler, "_deserialize_entry", fake_deserialize)
+        monkeypatch.setattr(tpu_compiler, "_PEER_POLL_S", 0.01)
+
+        def compile(compiler, graph=None):
+            current["rank"] = compiler.rank
+            if graph is None:
+                graph = torch.fx.symbolic_trace(lambda x: x * 2 + 1)
+            return compiler.compile(
+                graph, [], {}, Range(start=1, end=4096), key="artifact_bucket"
+            )
+
+        return list(compilers()), compile, compiled, replayed
+
+    def test_replay_checks_later_peer_after_graph_mismatch(self, tmp_path, monkeypatch):
+        import torch
+
+        (a, b, c), compile, compiled, replayed = self._peer_compilers(
+            tmp_path, monkeypatch, 3
+        )
+        compile(a, graph=torch.fx.symbolic_trace(lambda x: x + 7))
+        compile(b)
+        compile(c)
+        assert compiled == [0, 1]
+        assert replayed == ["entry-from-rank-1"]
+
+    def test_shared_mount_does_not_allow_cross_host_replay(self, tmp_path, monkeypatch):
+        from vllm_torchtpu.compilation import tpu_compiler
+
+        (a, b), compile, compiled, replayed = self._peer_compilers(
+            tmp_path, monkeypatch
+        )
+        for compiler, host in [(a, "host-a"), (b, "host-b")]:
+            monkeypatch.setattr(
+                tpu_compiler.os,
+                "uname",
+                lambda host=host: SimpleNamespace(nodename=host),
+            )
+            compile(compiler)
+        assert compiled == [0, 1]
+        assert replayed == []
+
+    def test_a_peer_artifact_is_replayed_instead_of_compiled(
+        self, tmp_path, monkeypatch
+    ):
+        """The second rank of a host replays what the first one saved, and its
+        own cache entry is the same file, not a copy."""
+        (a, b), compile, compiled, replayed = self._peer_compilers(
+            tmp_path, monkeypatch
+        )
+        compile(a)
+        fn, handle = compile(b)
+
+        assert compiled == [0]
+        assert replayed == ["entry-from-rank-0"]
+        assert fn() == "entry-from-rank-0"
+        key, path, _ = handle
+        assert path == os.path.join(b.cache_dir, key)
+        assert os.path.samefile(path, os.path.join(a.cache_dir, key))
+        assert sorted(os.listdir(tmp_path / "hash")) == ["rank_0_0", "rank_1_0"]
+        assert os.listdir(b.cache_dir) == [key]
+
+    def test_a_peer_artifact_of_another_graph_is_not_replayed(
+        self, tmp_path, monkeypatch
+    ):
+        """vLLM's key names a bucket, not a graph: a rank that traced
+        something else, e.g. with its rank baked in, compiles its own."""
+        import torch
+
+        (a, b), compile, compiled, replayed = self._peer_compilers(
+            tmp_path, monkeypatch
+        )
+        compile(a, torch.fx.symbolic_trace(lambda x: x * 2 + 1))
+        compile(b, torch.fx.symbolic_trace(lambda x: x * 2 + 2))
+
+        assert compiled == [0, 1]
+        assert replayed == []
+        assert not os.path.samefile(
+            os.path.join(a.cache_dir, "artifact_bucket"),
+            os.path.join(b.cache_dir, "artifact_bucket"),
+        )
+
+    def test_a_rank_waits_for_the_peer_that_compiles_a_bucket(
+        self, tmp_path, monkeypatch
+    ):
+        import threading
+
+        from vllm_torchtpu.compilation.tpu_compiler import wait_for_peer_artifact
+
+        (a, b), compile, compiled, replayed = self._peer_compilers(
+            tmp_path, monkeypatch
+        )
+        result = {}
+
+        def waiter():
+            with wait_for_peer_artifact(30.0):
+                result["fn"], _ = compile(b)
+
+        thread = threading.Thread(target=waiter)
+        thread.start()
+        thread.join(0.2)
+        assert thread.is_alive()
+        compile(a)
+        thread.join(30.0)
+
+        assert not thread.is_alive()
+        assert compiled == [0]
+        assert result["fn"]() == "entry-from-rank-0"
+
+    def test_a_rank_compiles_itself_when_no_peer_saves_in_time(
+        self, tmp_path, monkeypatch
+    ):
+        from vllm_torchtpu.compilation.tpu_compiler import wait_for_peer_artifact
+
+        (_, b), compile, compiled, replayed = self._peer_compilers(
+            tmp_path, monkeypatch
+        )
+        with wait_for_peer_artifact(0.05):
+            compile(b)
+        assert compiled == [1]
+        assert replayed == []
+
+    def test_a_rank_stops_waiting_when_the_owner_cannot_save(
+        self, tmp_path, monkeypatch
+    ):
+        """An owner with nothing to save leaves a marker; its waiter compiles
+        the bucket at once instead of waiting out the full timeout."""
+        import time
+
+        from vllm_torchtpu.compilation import tpu_compiler
+        from vllm_torchtpu.compilation.tpu_compiler import wait_for_peer_artifact
+
+        (a, b), compile, compiled, replayed = self._peer_compilers(
+            tmp_path, monkeypatch
+        )
+        backend = tpu_compiler._tpu_backend
+        # No serialize(): nothing the owner can hand over.
+        monkeypatch.setattr(
+            tpu_compiler,
+            "_tpu_backend",
+            lambda graph, inputs: lambda *args: backend(graph, inputs)(*args),
+        )
+        compile(a)
+        assert os.path.exists(os.path.join(a.cache_dir, "artifact_bucket.failed"))
+        monkeypatch.setattr(
+            time,
+            "sleep",
+            lambda _: pytest.fail("waited despite the owner failure marker"),
+        )
+        with wait_for_peer_artifact(30.0):
+            fn, _ = compile(b)
+        assert replayed == []
+        # The lazy backend compiles on the first call: b built its own.
+        fn()
+        assert compiled == [1]
+
+    def test_a_rank_stops_waiting_when_the_owner_save_fails(
+        self, tmp_path, monkeypatch
+    ):
+        """An owner whose save fails (e.g. a full disk) leaves a marker; its
+        waiter compiles the bucket at once instead of waiting out the timeout."""
+        import time
+
+        from vllm_torchtpu.compilation.tpu_compiler import (
+            TpuCompilerAdaptor,
+            wait_for_peer_artifact,
+        )
+
+        (a, b), compile, compiled, replayed = self._peer_compilers(
+            tmp_path, monkeypatch
+        )
+        monkeypatch.setattr(
+            TpuCompilerAdaptor, "_save_handle", lambda self, *args: False
+        )
+        _, handle = compile(a)
+        assert handle is None
+        assert os.path.exists(os.path.join(a.cache_dir, "artifact_bucket.failed"))
+        monkeypatch.setattr(
+            time,
+            "sleep",
+            lambda _: pytest.fail("waited despite the owner failure marker"),
+        )
+        with wait_for_peer_artifact(30.0):
+            compile(b)
+        assert compiled == [0, 1]
+        assert replayed == []
+
+    def test_a_marker_for_another_graph_is_ignored(self, tmp_path, monkeypatch):
+        """A marker from a rank that traced a different graph does not cut the
+        wait short: the rank compiling this graph may still save it."""
+        import torch
+
+        from vllm_torchtpu.compilation.tpu_compiler import (
+            TpuCompilerAdaptor,
+        )
+
+        (a, b), compile, compiled, replayed = self._peer_compilers(
+            tmp_path, monkeypatch
+        )
+        monkeypatch.setattr(
+            TpuCompilerAdaptor, "_save_handle", lambda self, *args: False
+        )
+        compile(a, graph=torch.fx.symbolic_trace(lambda x: x * 3 - 1))
+        assert os.path.exists(os.path.join(a.cache_dir, "artifact_bucket.failed"))
+        assert b._peer_failed("artifact_bucket", "different fingerprint") is None
+
+    def test_a_marker_from_an_earlier_run_is_ignored(self, tmp_path, monkeypatch):
+        """A marker older than this process does not cut the wait short."""
+        from vllm_torchtpu.compilation import tpu_compiler
+
+        (a, b), compile, compiled, replayed = self._peer_compilers(
+            tmp_path, monkeypatch
+        )
+        monkeypatch.setattr(
+            tpu_compiler.TpuCompilerAdaptor, "_save_handle", lambda *args: False
+        )
+        compile(a)
+        marker = os.path.join(a.cache_dir, "artifact_bucket.failed")
+        with open(marker) as f:
+            fingerprint = f.read()
+        assert fingerprint
+        assert b._peer_failed("artifact_bucket", fingerprint) == marker
+        old = tpu_compiler._PROCESS_START - 3600
+        os.utime(marker, (old, old))
+        assert b._peer_failed("artifact_bucket", fingerprint) is None
+
+    def test_a_saved_artifact_clears_an_old_marker(self, tmp_path, monkeypatch):
+        (a, _), compile, compiled, replayed = self._peer_compilers(
+            tmp_path, monkeypatch
+        )
+        os.makedirs(a.cache_dir)
+        marker = os.path.join(a.cache_dir, "artifact_bucket.failed")
+        open(marker, "w").close()
+        compile(a)
+        assert not os.path.exists(marker)
+        assert os.path.exists(os.path.join(a.cache_dir, "artifact_bucket"))
+
+    def test_no_peer_replay_outside_a_rank_cache_dir(self, tmp_path, monkeypatch):
+        (a, b), compile, compiled, replayed = self._peer_compilers(
+            tmp_path, monkeypatch
+        )
+        a.initialize_cache(cache_dir=str(tmp_path / "x" / "backbone"))
+        b.initialize_cache(cache_dir=str(tmp_path / "y" / "backbone"))
+        compile(a)
+        compile(b)
+        assert compiled == [0, 1]
+
+    def test_ineligible_ranks_compile_locally(self, tmp_path, monkeypatch):
+        import pickle
+
+        from vllm_torchtpu.compilation import tpu_compiler
+        from vllm_torchtpu.compilation.tpu_compiler import (
+            TpuCompilerAdaptor,
+            wait_for_peer_artifact,
+        )
+
+        (a, b), compile, compiled, replayed = self._peer_compilers(
+            tmp_path, monkeypatch, eligible=False
+        )
+
+        def no_peer_lookup(*args, **kwargs):
+            raise AssertionError("looked for a peer artifact")
+
+        monkeypatch.setattr(TpuCompilerAdaptor, "_peer_paths", no_peer_lookup)
+        monkeypatch.setattr(TpuCompilerAdaptor, "_link_artifact", no_peer_lookup)
+        monkeypatch.setattr(tpu_compiler, "_graph_fingerprint", no_peer_lookup)
+
+        compile(a)
+        with wait_for_peer_artifact(30.0):
+            _, handle = compile(b)
+
+        assert compiled == [0, 1]
+        assert replayed == []
+        key, path, _ = handle
+        assert not os.path.samefile(path, os.path.join(a.cache_dir, key))
+        with open(path, "rb") as f:
+            assert pickle.load(f).fingerprint is None
+
     def test_compiler_initialize_cache(self):
         """Verify that TpuCompilerAdaptor sets cache_dir accurately."""
         from vllm_torchtpu.compilation.tpu_compiler import TpuCompilerAdaptor
@@ -528,3 +852,48 @@ def test_tpu_hash_covers_the_expert_layout_contents(tmp_path):
     expert_placement._read_once.cache_clear()
 
     assert len({first, second, none}) == 3
+
+
+def test_deserialize_entry_does_not_copy_the_entry():
+    """Replay rebuilds the runnable from the entry itself: a deepcopy would load
+    a second TPU executable."""
+    from vllm_torchtpu.compilation.tpu_compiler import _deserialize_entry
+
+    class Entry:
+        def __init__(self):
+            self.guards_expr = "guards"
+            self.sanitized_aot_config = object()
+
+        def wrap_post_compile(self, example_inputs, aot_config, options):
+            return lambda boxed_args: sum(boxed_args)
+
+        def __deepcopy__(self, memo):
+            raise AssertionError("replay must not deepcopy the entry")
+
+    assert _deserialize_entry(Entry())(2, 3, 7) == 12
+
+
+def test_peer_fingerprint_requires_matching_input_layout():
+    import torch
+
+    from vllm_torchtpu.compilation.tpu_compiler import _graph_fingerprint
+
+    graph = torch.fx.symbolic_trace(lambda x: x + 1)
+    x = torch.ones((4, 4))
+    key = _graph_fingerprint(graph, [x])
+    assert key is not None
+    assert key != _graph_fingerprint(graph, [x.T])
+
+
+def test_sequence_parallel_chunk_stays_rank_local():
+    import torch
+
+    from vllm_torchtpu.compilation.tpu_compiler import _graph_fingerprint
+
+    def sequence_parallel_chunk(x):
+        return x
+
+    graph = torch.fx.Graph()
+    x = graph.placeholder("x")
+    graph.output(graph.call_function(sequence_parallel_chunk, (x,)))
+    assert _graph_fingerprint(torch.fx.GraphModule({}, graph), []) is None
