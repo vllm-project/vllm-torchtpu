@@ -11,14 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Cache-aware data-parallel routing for ``DPLBAsyncMPClient``.
-
-Modeled after tpu-inference #3315: scores each DP rank by
-``pending_prefill_tokens[r] + (num_tokens - cached_tokens[r])`` using a
-client-side LRU prefix-block index, breaking ties on inflight load and
-rotating scan order. Controlled by ``TPU_DP_CACHE_AWARE_ROUTING`` (default
-``True``).
-"""
+"""Cache-aware data-parallel routing for ``DPLBAsyncMPClient``."""
 
 from collections import OrderedDict
 from collections.abc import Sequence
@@ -68,8 +61,6 @@ def _compute_block_hashes(
 
 
 class CacheAwareDPRouter:
-    """Approximate per-rank prefix block index and pending-prefill tracker."""
-
     def __init__(
         self,
         num_engines: int,
@@ -184,7 +175,6 @@ def _get_router(client: "DPLBAsyncMPClient") -> CacheAwareDPRouter | None:
 
 
 def patch_dplb_cache_aware_routing() -> None:
-    """Patch ``DPLBAsyncMPClient`` with cache- and load-aware DP routing."""
     from vllm.v1.engine import core_client
 
     cls = core_client.DPLBAsyncMPClient

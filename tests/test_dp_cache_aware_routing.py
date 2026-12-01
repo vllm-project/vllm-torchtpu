@@ -129,7 +129,6 @@ def test_multi_turn_prefix_affinity():
 
 
 def test_load_vs_affinity_tradeoff():
-    """Mirrors tpu-inference #3315: minimize pending_prefill + uncached."""
     client = _make_fake_client(dp_size=2, block_size=16)
 
     # Seed engine-0 with a 64-token prefix, then complete its prefill.
