@@ -264,6 +264,44 @@ def _select_values_kernel(x_ref, v_ref, w_ref, i_ref, *, topk: int, n: int):
         x = jnp.where(hit, masked, x)
 
 
+def _select_values_kernel_t(x_ref, v_ref, w_ref, i_ref, *, topk: int, n: int):
+    """`_select_values_kernel` on one small block transposed in VMEM (experts
+    on sublanes, as `_select_kernel_t`): each pass's three reductions run
+    across vregs on the VPU plus one sublane reduce, instead of three serial
+    cross-lane reductions on the XLU. Same picks, values and ties bit for
+    bit."""
+    x = x_ref[...].T  # [n, rows]
+    v = v_ref[...].T
+    x = jnp.where(x > NEG, x, NEG)
+    masked = jnp.finfo(x.dtype).min
+    iota = jax.lax.broadcasted_iota(jnp.int32, x.shape, 0)
+    ws, ids = [], []
+    for _ in range(topk):
+        m = jnp.max(x, axis=0, keepdims=True)
+        idx = jnp.min(jnp.where(x == m, iota, n - 1), axis=0, keepdims=True)
+        hit = iota == idx
+        ws.append(jnp.max(jnp.where(hit, v, -jnp.inf), axis=0, keepdims=True))
+        ids.append(idx)
+        x = jnp.where(hit, masked, x)
+    w_ref[...] = jnp.concatenate(ws, axis=0).T
+    i_ref[...] = jnp.concatenate(ids, axis=0).T
+
+
+# Calls of at most this many rows (one block, rows on lanes once transposed)
+# take `_select_values_kernel_t`.
+SMALL_T_MAX_ROWS = 128
+
+
+def _takes_small_t(scores: jax.Array, values: jax.Array) -> bool:
+    rows, n = scores.shape
+    return (
+        rows <= SMALL_T_MAX_ROWS
+        and rows % 8 == 0
+        and n % 128 == 0
+        and scores.dtype == values.dtype == jnp.float32
+    )
+
+
 def select_values(
     scores: jax.Array, values: jax.Array, topk: int, interpret: bool = False
 ) -> tuple[jax.Array, jax.Array]:
@@ -273,11 +311,23 @@ def select_values(
 
     Calls the transposed select qualifies for
     (TPU_ROUTER_TOPK_TRANSPOSED_MIN_ROWS) take it and gather ``values``
-    after, so both flags keep their large-call behaviour when combined."""
+    after, so both flags keep their large-call behaviour when combined.
+    Other calls of up to SMALL_T_MAX_ROWS rows take one block transposed in
+    VMEM (`_select_values_kernel_t`), the rest the row kernel."""
     if _takes_transposed(scores):
         _, ids = _select_t(scores, topk, interpret)
         return jnp.take_along_axis(values, ids, axis=1), ids
     rows, n = scores.shape
+    if _takes_small_t(scores, values):
+        return pl.pallas_call(
+            functools.partial(_select_values_kernel_t, topk=topk, n=n),
+            out_shape=[
+                jax.ShapeDtypeStruct((rows, topk), jnp.float32),
+                jax.ShapeDtypeStruct((rows, topk), jnp.int32),
+            ],
+            interpret=interpret,
+            name="router_topk_values",
+        )(scores, values)
     block = min(MAX_BLOCK_ROWS, rows)
     spec = pl.BlockSpec((block, n), lambda i: (i, 0))
     return pl.pallas_call(
