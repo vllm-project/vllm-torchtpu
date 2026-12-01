@@ -85,6 +85,8 @@ REFINE: int = int(envs.TPU_MOE_REPLICA_ASSIGN_REFINE) if ENABLED else 0
 FAST: bool = bool(envs.TPU_MOE_REPLICA_ASSIGN_FAST) if ENABLED else False
 # Moves from the native assignment, walked over the experts, not the routes.
 MOVES: bool = bool(envs.TPU_MOE_REPLICA_ASSIGN_MOVES) if ENABLED else False
+# The moves run inside the router top-k kernel (decode-sized steps).
+IN_ROUTER: bool = MOVES and bool(envs.TPU_MOE_REPLICA_ASSIGN_IN_ROUTER)
 # Expert ids handed to the loader for replica writes. Distinct from every
 # real id so the expert-write staging tracker counts each slot once.
 _REPLICA_ID_BASE = 1 << 20
@@ -438,6 +440,13 @@ def prepare(layer: Any) -> int:
             "[moe-redundant] TPU_MOE_REPLICA_ASSIGN_MOVES=1: copies chosen by "
             "moves from the native assignment (moe_replica_moves)."
         )
+    if IN_ROUTER:
+        logger.warning_once(
+            "[moe-redundant] TPU_MOE_REPLICA_ASSIGN_IN_ROUTER=1: moves run in "
+            "the router top-k kernel (router_topk_values_moves) for steps of "
+            "at most %d routes.",
+            MAX_ROUTES,
+        )
     if REFINE:
         logger.warning_once(
             "[moe-redundant] TPU_MOE_REPLICA_ASSIGN_REFINE=%d: up to %d rounds of "
@@ -719,6 +728,89 @@ def to_physical(
             ids.to(torch.int32), layer._rx_copies_flat, plan.num_logical, plan.ep
         )
     return remap_ids(ids, layer._rx_copies, ep=plan.ep, slots=plan.slots_total)
+
+
+def router_moves(layer: Any, num_tokens: int, topk: int) -> tuple | None:
+    """``(moves, statics)`` when this step's replica choice runs in the
+    router kernel (TPU_MOE_REPLICA_ASSIGN_IN_ROUTER), else None.
+
+    Off when anything between the router and ``to_physical`` would change
+    the routes the moves see: zeroed padded rows (skip-padded tokens), or a
+    route trace that records logical ids.
+    """
+    if not IN_ROUTER:
+        return None
+    plan: LayerPlacement | None = getattr(layer, "_rx_plan", None)
+    if plan is None or envs.TPU_MOE_SKIP_PADDED_TOKENS:
+        return None
+    from vllm_torchtpu.layers.adapter import moe_route_trace
+
+    if moe_route_trace.ENABLED:
+        return None
+    if not _assign_kernels.router_moves_applies(
+        num_tokens, topk, _assign_kernels.ROUTER_MOVES_MIN_ROUTES
+    ):
+        return None
+    return layer._rx_moves, (
+        plan.num_logical, plan.ep, plan.local_native, plan.slots_total
+    )
+
+
+_router_moves_op = None
+
+
+def _router_moves_jax(
+    scores: jax.Array,
+    values: jax.Array,
+    moves: jax.Array,
+    topk: int,
+    num_experts: int,
+    ep: int,
+    local: int,
+    slots: int,
+):
+    return _assign_kernels.router_topk_values_moves(
+        scores, values, moves, topk=topk, num_experts=num_experts, ep=ep,
+        local=local, slots=slots, remap="scalar", moves_in="any",
+    )
+
+
+def router_topk_values_moves(
+    scores: torch.Tensor, values: torch.Tensor, topk: int, assign: tuple
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """``(weights, physical ids, logical ids)``: ``rowmax_select_values`` of
+    ``scores``/``values`` and the ids ``to_physical`` would give (traced)."""
+    global _router_moves_op
+    moves, (num_experts, ep, local, slots) = assign
+    if scores.device.type != "tpu":
+        from vllm_torchtpu.layers.adapter.router_topk import rowmax_select_values
+
+        weights, ids = rowmax_select_values(scores, values, topk)
+        ids = ids.to(torch.int32)
+        phys = _assign_kernels.replica_moves(
+            jax.numpy.asarray(ids.cpu().numpy()),
+            jax.numpy.asarray(moves.cpu().numpy()),
+            num_experts=num_experts, ep=ep, local=local, slots=slots,
+        )
+        return weights, torch.from_numpy(jax.device_get(phys).copy()), ids
+    if _router_moves_op is None:
+        from torch_tpu._internal import pallas
+
+        op = pallas.jax_op("pallas::moe_router_topk_values_moves", _router_moves_jax)
+
+        def _fake(scores, values, moves, topk, num_experts, ep, local, slots):
+            shape = (scores.shape[0], topk)
+            return (
+                torch.empty(shape, dtype=torch.float32, device=scores.device),
+                torch.empty(shape, dtype=torch.int32, device=scores.device),
+                torch.empty(shape, dtype=torch.int32, device=scores.device),
+            )
+
+        op.register_fake(_fake)
+        _router_moves_op = op
+    return _router_moves_op(
+        scores.float(), values.float(), moves, topk, num_experts, ep, local, slots
+    )
 
 
 _assign_op = None

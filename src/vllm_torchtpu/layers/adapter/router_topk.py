@@ -58,20 +58,25 @@ _op_biased.register_fake(_fake_router_topk_biased)
 _FUSED_BIAS_MIN_ROWS = int(envs.TPU_ROUTER_TOPK_FUSED_BIAS_MIN_ROWS)
 
 
+def fused_bias_applies(scores: torch.Tensor) -> bool:
+    """Whether `rowmax_select_biased` takes this call."""
+    min_rows = _FUSED_BIAS_MIN_ROWS
+    return not (
+        min_rows <= 0
+        or scores.device.type != "tpu"
+        or scores.dim() != 2
+        or scores.shape[0] < min_rows
+        or scores.shape[0] % 128
+    )
+
+
 def rowmax_select_biased(
     scores: torch.Tensor, bias: torch.Tensor, topk: int
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
     """``(scores.gather(ids), ids)`` with ``ids`` the top-k of ``scores +
     bias``, in one kernel pass (TPU_ROUTER_TOPK_FUSED_BIAS_MIN_ROWS); None
     when the call does not qualify (the caller takes the unfused path)."""
-    min_rows = _FUSED_BIAS_MIN_ROWS
-    if (
-        min_rows <= 0
-        or scores.device.type != "tpu"
-        or scores.dim() != 2
-        or scores.shape[0] < min_rows
-        or scores.shape[0] % 128
-    ):
+    if not fused_bias_applies(scores):
         return None
     # No print here: this runs under Dynamo (the kernel side logs the proof).
     return _op_biased(scores.float(), bias.float().reshape(-1), topk)

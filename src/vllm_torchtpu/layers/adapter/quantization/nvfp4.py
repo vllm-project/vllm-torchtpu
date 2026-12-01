@@ -639,6 +639,25 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
         # the other three TPU MoE methods already passed it). moe_routing.route
         # passes `layer` uniformly, which fixes that -- flagging separately as
         # it's a behavior change, not just a refactor.
+        assign = (
+            moe_redundant.router_moves(
+                layer, x.shape[0], layer.moe_config.experts_per_token
+            )
+            if moe_redundant.ENABLED
+            else None
+        )
+        routed = (
+            moe_routing.route_with_moves(layer, x, router_logits, assign)
+            if assign is not None
+            else None
+        )
+        if routed is not None:
+            # TPU_MOE_REPLICA_ASSIGN_IN_ROUTER: the router kernel already chose
+            # the copies (the ids to_physical would give).
+            topk_weights, topk_ids, logical_ids = routed
+            if moe_permute.ENABLED:
+                topk_ids = moe_permute.to_physical(layer, topk_ids)
+            return topk_weights, topk_ids, logical_ids
         topk_weights, topk_ids = moe_routing.route(layer, x, router_logits)
         if moe_route_trace.ENABLED:
             moe_route_trace.record(layer, topk_ids)

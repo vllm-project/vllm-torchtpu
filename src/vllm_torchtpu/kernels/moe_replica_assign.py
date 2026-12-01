@@ -720,3 +720,271 @@ def replica_moves(
         name="moe_replica_moves",
     )(hit, load, moves, flat)
     return out.reshape(num_tokens, topk)
+
+
+def _router_moves_kernel(
+    mv_ref,
+    x_ref,
+    v_ref,
+    w_ref,
+    i_ref,
+    p_ref,
+    *,
+    topk,
+    n,
+    ep,
+    local,
+    slots,
+    k,
+    remap,
+):
+    # The router top-k (router_topk._select_values_kernel), then the moves of
+    # `replica_moves` on vectors, all in one pass over the block.
+    from vllm_torchtpu.kernels.router_topk import NEG
+
+    x = jnp.where(x_ref[...] > NEG, x_ref[...], NEG)
+    v = v_ref[...]
+    masked = jnp.finfo(x.dtype).min
+    iota = lax.broadcasted_iota(jnp.int32, x.shape, 1)
+    for j in range(topk):
+        m = jnp.max(x, axis=1, keepdims=True)
+        idx = jnp.min(jnp.where(x == m, iota, n - 1), axis=1)
+        hit = iota == idx[:, None]
+        w_ref[:, j] = jnp.max(jnp.where(hit, v, -jnp.inf), axis=1)
+        i_ref[:, j] = idx.astype(jnp.int32)
+        x = jnp.where(hit, masked, x)
+    # Every score starts above the mask, so the masked entries are exactly the
+    # picked (row, expert) pairs: the experts the step touches.
+    lane = lax.broadcasted_iota(jnp.int32, (1, n), 1)
+    touched = jnp.max(jnp.where(x == masked, 1, 0), axis=0, keepdims=True)
+    # Distinct experts per rank, rank r at lane r.
+    load = jnp.zeros((1, n), jnp.int32)
+    for r in range(ep):
+        cnt = jnp.sum(
+            jnp.where(lane // local == r, touched, 0), axis=1, keepdims=True
+        )
+        load = load + jnp.where(lane == r, cnt, 0)
+    table = (lane // local) * slots + lane % local
+    moved = []
+    for i in range(k):
+        e = mv_ref[2 * i]
+        p = mv_ref[2 * i + 1]
+        h = e // local
+        r = p // slots
+        hit_e = jnp.sum(jnp.where(lane == e, touched, 0), axis=1, keepdims=True)
+        gap = jnp.sum(
+            jnp.where(lane == h, load, 0) - jnp.where(lane == r, load, 0),
+            axis=1,
+            keepdims=True,
+        )
+        mv = jnp.logical_and(hit_e > 0, gap > 1)
+        d = jnp.where(mv, 1, 0)
+        load = load - jnp.where(lane == h, d, 0) + jnp.where(lane == r, d, 0)
+        table = jnp.where(jnp.logical_and(mv, lane == e), p, table)
+        moved.append((mv, e, p))
+    ids = i_ref[...]
+    if remap == "delta":
+        out = (ids // local) * slots + ids % local
+        for mv, e, p in moved:
+            out = jnp.where(jnp.logical_and(mv, ids == e), p, out)
+        p_ref[...] = out
+    else:
+        for j in range(topk):
+            col = ids[:, j : j + 1]
+            p_ref[:, j] = jnp.sum(
+                jnp.where(iota == col, table, 0), axis=1, dtype=jnp.int32
+            )
+
+
+def _router_moves_kernel_s(
+    x_ref,
+    v_ref,
+    mv_hbm,
+    w_ref,
+    i_ref,
+    p_ref,
+    mv_ref,
+    vec_ref,
+    sc_ref,
+    ld_ref,
+    mv_sem,
+    sem,
+    *,
+    topk,
+    n,
+    ep,
+    local,
+    slots,
+    k,
+    smem_in=False,
+):
+    # The router top-k (router_topk._select_values_kernel); then the touched
+    # experts and per-rank loads go to SMEM in one small DMA, the moves are
+    # walked on the scalar core, and only moved experts touch the routes.
+    from vllm_torchtpu.kernels.router_topk import NEG
+
+    # The move table's HBM->SMEM copy hides behind the top-k.
+    if smem_in:
+        mv_ref = mv_hbm
+        mv_copy = None
+    else:
+        mv_copy = pltpu.make_async_copy(mv_hbm, mv_ref, mv_sem)
+        mv_copy.start()
+    x = jnp.where(x_ref[...] > NEG, x_ref[...], NEG)
+    v = v_ref[...]
+    masked = jnp.finfo(x.dtype).min
+    iota = lax.broadcasted_iota(jnp.int32, x.shape, 1)
+    for j in range(topk):
+        m = jnp.max(x, axis=1, keepdims=True)
+        idx = jnp.min(jnp.where(x == m, iota, n - 1), axis=1)
+        hit = iota == idx[:, None]
+        w_ref[:, j] = jnp.max(jnp.where(hit, v, -jnp.inf), axis=1)
+        i_ref[:, j] = idx.astype(jnp.int32)
+        x = jnp.where(hit, masked, x)
+    # Every score starts above the mask, so the masked entries are exactly the
+    # picked (row, expert) pairs.
+    touched = jnp.max(jnp.where(x == masked, 1.0, 0.0), axis=0, keepdims=True)
+    rows8 = jnp.broadcast_to(touched, (8, n))
+    e_of = lax.broadcasted_iota(jnp.int32, (n, n), 0)
+    c_of = lax.broadcasted_iota(jnp.int32, (n, n), 1)
+    to_rank = jnp.where(e_of // local == c_of, 1.0, 0.0)
+    # Distinct experts per rank (rank r at lane r); small integers, exact.
+    load = jnp.dot(rows8, to_rank, preferred_element_type=jnp.float32)
+    sub = lax.broadcasted_iota(jnp.int32, (8, n), 0)
+    vec_ref[...] = jnp.where(sub == 0, rows8, load).astype(jnp.int32)
+    copy = pltpu.make_async_copy(vec_ref, sc_ref, sem)
+    copy.start()
+    ids = i_ref[...]
+    p_ref[...] = (ids // local) * slots + ids % local
+    copy.wait()
+    if mv_copy is not None:
+        mv_copy.wait()
+    for r in range(ep):
+        ld_ref[r] = sc_ref[1, r]
+    for i in range(k):
+        e = mv_ref[2 * i]
+        p = mv_ref[2 * i + 1]
+        h = e // local
+        r = p // slots
+        mv = jnp.logical_and(sc_ref[0, e] > 0, ld_ref[h] > ld_ref[r] + 1)
+
+        @pl.when(mv)
+        def _(e=e, p=p, h=h, r=r):
+            ld_ref[h] = ld_ref[h] - 1
+            ld_ref[r] = ld_ref[r] + 1
+            p_ref[...] = jnp.where(ids == e, p, p_ref[...])
+
+
+# Below this many routes the fused kernel is not faster than the router plus
+# `replica_moves` (TPU v7x, loop-timed: about even at 1024 routes, -1 us at
+# 2048): its fixed cost is two serial SMEM round trips (move table, loads).
+ROUTER_MOVES_MIN_ROUTES = 1536
+
+
+def router_moves_applies(rows: int, topk: int, min_routes: int = 0) -> bool:
+    """Whether `router_topk_values_moves` takes a ``[rows, E]`` call."""
+    from vllm_torchtpu.kernels.router_topk import MAX_BLOCK_ROWS
+
+    return min_routes <= rows * topk <= MAX_ROUTES and rows <= MAX_BLOCK_ROWS
+
+
+@functools.partial(
+    jax.jit,
+    static_argnames=(
+        "topk", "num_experts", "ep", "local", "slots", "remap", "interpret",
+        "moves_in",
+    ),
+)
+def router_topk_values_moves(
+    scores: jax.Array,
+    values: jax.Array,
+    moves: jax.Array,
+    *,
+    topk: int,
+    num_experts: int,
+    ep: int,
+    local: int,
+    slots: int,
+    remap: str = "onehot",
+    interpret: bool = False,
+    moves_in: str = "any",
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Router top-k plus replica choice in one kernel.
+
+    Returns ``(weights, physical ids, logical ids)``: the weights and logical
+    ids of ``router_topk.select_values(scores, values, topk)`` and the
+    physical ids ``replica_moves(logical ids, moves, ...)`` gives, bit for
+    bit. The touched experts come free from the top-k's own mask, the moves
+    are walked on one vector register, and the routes are mapped through the
+    resulting ``[E]`` table, so nothing runs outside the router kernel. Only
+    for ``rows * topk <= MAX_ROUTES`` (one block; `router_moves_applies`).
+    """
+    rows, n = scores.shape
+    assert n == num_experts and router_moves_applies(rows, topk), (rows, n)
+    moves = moves.astype(jnp.int32)
+    spec = pl.BlockSpec((rows, n), lambda i, mv: (0, 0))
+    out_spec = pl.BlockSpec((rows, topk), lambda i, mv: (0, 0))
+    if remap == "scalar":
+        weights, logical, phys = pl.pallas_call(
+            functools.partial(
+                _router_moves_kernel_s,
+                topk=topk,
+                n=n,
+                ep=ep,
+                local=local,
+                slots=slots,
+                k=moves.shape[0] // 2,
+                smem_in=moves_in != "any",
+            ),
+            grid=(1,),
+            in_specs=[
+                pl.BlockSpec((rows, n), lambda i: (0, 0)),
+                pl.BlockSpec((rows, n), lambda i: (0, 0)),
+                pl.BlockSpec(
+                    memory_space=pl.ANY if moves_in == "any" else pltpu.SMEM
+                ),
+            ],
+            out_specs=[pl.BlockSpec((rows, topk), lambda i: (0, 0))] * 3,
+            scratch_shapes=[
+                pltpu.SMEM(moves.shape, jnp.int32),
+                pltpu.VMEM((8, n), jnp.int32),
+                pltpu.SMEM((8, n), jnp.int32),
+                pltpu.SMEM((ep,), jnp.int32),
+                pltpu.SemaphoreType.DMA(()),
+                pltpu.SemaphoreType.DMA(()),
+            ],
+            out_shape=[
+                jax.ShapeDtypeStruct((rows, topk), jnp.float32),
+                jax.ShapeDtypeStruct((rows, topk), jnp.int32),
+                jax.ShapeDtypeStruct((rows, topk), jnp.int32),
+            ],
+            interpret=interpret,
+            name="router_topk_values_moves",
+        )(scores.astype(jnp.float32), values.astype(jnp.float32), moves)
+        return weights, phys, logical
+    weights, logical, phys = pl.pallas_call(
+        functools.partial(
+            _router_moves_kernel,
+            topk=topk,
+            n=n,
+            ep=ep,
+            local=local,
+            slots=slots,
+            k=moves.shape[0] // 2,
+            remap=remap,
+        ),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1,
+            grid=(1,),
+            in_specs=[spec, spec],
+            out_specs=[out_spec, out_spec, out_spec],
+        ),
+        out_shape=[
+            jax.ShapeDtypeStruct((rows, topk), jnp.float32),
+            jax.ShapeDtypeStruct((rows, topk), jnp.int32),
+            jax.ShapeDtypeStruct((rows, topk), jnp.int32),
+        ],
+        interpret=interpret,
+        name="router_topk_values_moves",
+    )(moves, scores.astype(jnp.float32), values.astype(jnp.float32))
+    return weights, phys, logical

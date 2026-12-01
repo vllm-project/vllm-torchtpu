@@ -150,6 +150,7 @@ if TYPE_CHECKING:
     TPU_MOE_TP_DENSE_FUSED_PROLOGUE: bool = False
     TPU_MOE_REPLICA_ASSIGN_FAST: bool = False
     TPU_MOE_REPLICA_ASSIGN_MOVES: bool = False
+    TPU_MOE_REPLICA_ASSIGN_IN_ROUTER: bool = False
     TPU_MOE_NVFP4_SKIP_PADDED: bool = False
     TPU_MINIMAX_M3_INDEXER_DECODE_OPT: str = ""
     TPU_MINIMAX_M3_INDEXER_PREFILL_OPT: str = ""
@@ -1454,6 +1455,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # has at least two experts fewer (kernels/moe_replica_assign.py
     # replica_moves). Per-step cost scales with the experts, not the routes.
     "TPU_MOE_REPLICA_ASSIGN_MOVES": env_bool("TPU_MOE_REPLICA_ASSIGN_MOVES"),
+    # With TPU_MOE_REPLICA_ASSIGN_MOVES: run the moves inside the router top-k
+    # kernel (kernels/moe_replica_assign.py router_topk_values_moves) for
+    # steps of 1536..2048 routes (T192..256 at top-8). Same physical ids, bit for bit; no
+    # separate per-layer assignment ops. Needs TPU_MOE_ROUTER_TOPK_VALUES.
+    "TPU_MOE_REPLICA_ASSIGN_IN_ROUTER": env_bool("TPU_MOE_REPLICA_ASSIGN_IN_ROUTER"),
     # Which experts get the redundant slots: a JSON file path, inline JSON
     # ('{"L3": [17, ...]}', hottest first), or "builtin:<name>". Empty = the
     # built-in round-robin fill. Placement reaches the compiled graph as

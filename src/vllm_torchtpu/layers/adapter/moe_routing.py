@@ -18,6 +18,7 @@ import vllm.envs as vllm_envs
 
 import vllm_torchtpu.envs as envs
 from vllm_torchtpu.layers.adapter.router_topk import (
+    fused_bias_applies,
     rowmax_select,
     rowmax_select_biased,
     rowmax_select_values,
@@ -207,6 +208,51 @@ def route(
         layer=layer,
         input_ids=input_ids,
     )
+
+
+def route_with_moves(
+    layer, hidden_states: torch.Tensor, router_logits: torch.Tensor, assign: tuple
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    """`route` with the replica choice of ``moe_redundant`` done in the
+    router kernel: ``(weights, physical ids, logical ids)``, or None when the
+    call does not take the biased values top-k (then `route` and
+    ``moe_redundant.to_physical`` run as usual).
+
+    ``assign`` is ``moe_redundant.router_moves``. Weights and logical ids are
+    `select_experts`' own, bit for bit: the same scoring, bias, top-k picks,
+    renormalization and scaling.
+    """
+    if (
+        _SIMULATION_STRATEGY is not None
+        or layer.custom_routing_function is not None
+        or not _ROUTER_TOPK_VALUES
+        or router_logits.dim() != 2
+        or getattr(layer, "e_score_correction_bias", None) is None
+        or (
+            layer.use_grouped_topk
+            and layer.num_expert_group > 1
+            and layer.topk_group < layer.num_expert_group
+        )
+    ):
+        return None
+    from vllm_torchtpu.layers.adapter import moe_redundant
+
+    topk = layer.moe_config.experts_per_token
+    scores = _apply_scoring_fn(layer.scoring_func, router_logits.float())
+    if fused_bias_applies(scores):
+        return None
+    bias = layer.e_score_correction_bias.float().view(1, -1)
+    topk_weights, phys, logical = moe_redundant.router_topk_values_moves(
+        scores + bias, scores, topk, assign
+    )
+    if layer.renormalize:
+        topk_weights = topk_weights / torch.clamp(
+            topk_weights.sum(dim=-1, keepdim=True), min=1e-20
+        )
+    if layer.routed_scaling_factor != 1.0:
+        topk_weights = topk_weights * layer.routed_scaling_factor
+    dtype = _get_topk_weights_dtype(hidden_states.dtype)
+    return topk_weights.to(dtype), phys.to(torch.int32), logical.to(torch.int32)
 
 
 def _apply_scoring_fn(scoring_fn: str, router_logits: torch.Tensor) -> torch.Tensor:

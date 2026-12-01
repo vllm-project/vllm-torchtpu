@@ -641,3 +641,54 @@ def test_kernels_map_large_batches_to_native_copies():
     table = jnp.asarray(rx.copies_table(plan).numpy())
     old = replica_assign(jnp.asarray(ids), table, ep=8, slots=plan.slots_total)
     assert np.asarray(old).reshape(-1).tolist() == want
+
+
+@pytest.mark.parametrize("tokens", [1, 8, 37, 128, 256])
+@pytest.mark.parametrize("remap", ["onehot", "delta", "scalar"])
+def test_router_moves_kernel_matches_router_then_moves(tokens, remap):
+    """TPU_MOE_REPLICA_ASSIGN_IN_ROUTER: the fused router kernel returns the
+    router's weights and ids and replica_moves' physical ids, bit for bit."""
+    jax = pytest.importorskip("jax")
+    jnp = jax.numpy
+    from vllm_torchtpu.kernels import moe_replica_assign as m
+    from vllm_torchtpu.kernels.router_topk import select_values
+
+    plan = rx.compute_placement(128, 8, 2, list(range(0, 64, 2)))
+    moves = jnp.asarray(rx.moves_tensor(plan).numpy())
+    kw = dict(num_experts=128, ep=8, local=plan.local_native, slots=plan.slots_total)
+    rng = np.random.default_rng(tokens)
+    # Skewed popularity so that moves fire; low ids are hot.
+    skew = np.linspace(2.0, -2.0, 128)[None, :]
+    scores = jnp.asarray(rng.normal(size=(tokens, 128)) + skew, jnp.float32)
+    values = jax.nn.sigmoid(scores)
+    try:
+        w0, i0 = select_values(scores, values, 8, interpret=True)
+        p0 = m.replica_moves(i0, moves, interpret=True, **kw)
+        w1, p1, i1 = m.router_topk_values_moves(
+            scores, values, moves, topk=8, remap=remap, interpret=True, **kw
+        )
+    except Exception as exc:  # pragma: no cover - no Pallas interpreter here
+        pytest.skip(f"pallas interpret unavailable: {exc}")
+    np.testing.assert_array_equal(np.asarray(i1), np.asarray(i0))
+    np.testing.assert_array_equal(
+        np.asarray(w1).view(np.int32), np.asarray(w0).view(np.int32)
+    )
+    np.testing.assert_array_equal(np.asarray(p1), np.asarray(p0))
+    np.testing.assert_array_equal(np.asarray(p1), _moves_rule(np.asarray(i0), plan))
+
+
+def test_router_moves_gate():
+    from vllm_torchtpu.kernels import moe_replica_assign as m
+
+    assert m.router_moves_applies(rx.MAX_ROUTES // 8, 8)
+    assert not m.router_moves_applies(rx.MAX_ROUTES // 8 + 1, 8)
+    if not rx.IN_ROUTER:
+        layer = SimpleNamespace(_rx_plan=rx.compute_placement(128, 8, 2, [0]))
+        assert rx.router_moves(layer, 8, 8) is None
+
+
+def test_router_moves_op_signature_resolves():
+    import typing
+
+    hints = typing.get_type_hints(rx._router_moves_jax)
+    assert all(hints[k] is int for k in ("topk", "num_experts", "ep", "local", "slots"))
