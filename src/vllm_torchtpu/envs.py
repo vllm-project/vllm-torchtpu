@@ -224,6 +224,8 @@ if TYPE_CHECKING:
     VLLM_TPU_QSA_DCP_FINE_PREFIX: bool = False
     VLLM_TPU_QSA_DCP_FINE_PREFIX_SEQ_TAIL: bool = False
     VLLM_TPU_QSA_DCP_FINE_PREFIX_CONNECTOR: bool = False
+    VLLM_TPU_KV_COORD_TAIL_SCAN: bool = False
+    VLLM_TPU_KV_COORD_GROUP_REPLAY: bool = False
 
 
 def env_with_choices(
@@ -1417,6 +1419,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # CPU offloading one. Off: any KV connector turns the fine hits off.
     "VLLM_TPU_QSA_DCP_FINE_PREFIX_CONNECTOR": env_bool(
         "VLLM_TPU_QSA_DCP_FINE_PREFIX_CONNECTOR"
+    ),
+    # Scheduler: count a Mamba prefix hit's evictable blocks from its tail
+    # (the hit is [null] * k + [state]) instead of scanning every entry
+    # (core/kv_coord_replay.py). Exact. Host-only.
+    "VLLM_TPU_KV_COORD_TAIL_SCAN": env_bool(
+        "VLLM_TPU_KV_COORD_TAIL_SCAN", default=False
+    ),
+    # Scheduler: in the hybrid KV cache coordinator, run one Mamba "align"
+    # group of each same-spec set first and skip the others for a request
+    # when that call changed nothing and their per-request state is verified
+    # identical (core/kv_coord_replay.py). Exact. Host-only.
+    "VLLM_TPU_KV_COORD_GROUP_REPLAY": env_bool(
+        "VLLM_TPU_KV_COORD_GROUP_REPLAY", default=False
     ),
 }
 
