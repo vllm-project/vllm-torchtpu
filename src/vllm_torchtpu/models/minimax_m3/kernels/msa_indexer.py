@@ -302,6 +302,23 @@ class DecodeOpt(NamedTuple):
 
 _DECODE_OPT_LOGGED = False
 
+# TPU_MINIMAX_M3_INDEXER_DECODE_PROBE (bench only, wrong scores): timing
+# probes of the transposed (decode) tiles of kernel v3. ``nodma``: no page
+# copies or waits; ``nocomp``: no dots or maxima (the copies still run).
+_DECODE_PROBE_ENV = "TPU_MINIMAX_M3_INDEXER_DECODE_PROBE"
+_DECODE_PROBE_ITEMS = ("nodma", "nocomp")
+
+
+def decode_probe() -> frozenset:
+    spec = os.environ.get(_DECODE_PROBE_ENV, "")
+    items = frozenset(filter(None, (x.strip() for x in spec.replace("+", ",").split(","))))
+    bad = items - set(_DECODE_PROBE_ITEMS)
+    if bad:
+        raise ValueError(f"{_DECODE_PROBE_ENV}: unknown items {sorted(bad)} in {spec!r}")
+    if items:
+        logger.warning("%s=%s: timing probe, WRONG indexer scores.", _DECODE_PROBE_ENV, spec)
+    return items
+
 
 class PrefillOpt(NamedTuple):
     """`TPU_MINIMAX_M3_INDEXER_PREFILL_OPT` for the token-major-reduced
@@ -582,6 +599,7 @@ def _chunk_maxima_t(
     reduce=True,
     lanes_acc=None,
     lane_base=0,
+    nocomp=False,
 ) -> jax.Array:
     """``[Bq, chunk]`` block maxima of the pages ``buf[first : first + chunk]``
     with the scores computed transposed, ``[2 Bq, tokens]``: the MXU result
@@ -592,6 +610,15 @@ def _chunk_maxima_t(
     rows = buf.shape[1]
     half = chunk // 2
     block_q = q_pair.shape[0] // 2
+    if nocomp:
+        # Timing probe (`decode_probe`): the descriptors only, no scores.
+        for j in range(half):
+            issue(j)
+        if lanes_acc is not None:
+            return lanes_acc
+        if not reduce:
+            return jnp.zeros((2 * block_q, half * _page_tokens(rows, dtype)), jnp.float32)
+        return jnp.zeros((block_q, chunk), jnp.float32)
     keys, scale_rows = [], [[], []]
     for j in range(half):
         issue(j)
@@ -761,6 +788,7 @@ def _kernel_v3(
     unpaired=False,
     max_chunk=0,
     dyn_slot=False,
+    probe=frozenset(),
 ):
     """`_kernel_v2` with the pages fetched by a hand-written DMA ring of
     `_RING_SLOTS` groups: one scalar address per page and no copy for pages
@@ -826,6 +854,8 @@ def _kernel_v3(
         """Wait for the slot's `live` page copies: the slot's semaphore counts
         their bytes, so one wait per set bit of `live` waits for them all
         (a wait per page cost two serial bundles each)."""
+        if "nodma" in probe:
+            return
         live = jnp.minimum(live, pages_per_step)
         if fast_issue:
             full = live >= pages_per_step
@@ -848,6 +878,8 @@ def _kernel_v3(
         """Start the copies of a group's `pages` that are below its `live`
         pages, alternate pages on the second DMA queue (priority 1). With
         `full` (static) every page is live: no predicates."""
+        if "nodma" in probe:
+            return
         # The group's table run, set up once for all its page reads.
         run = page_table_lib.run_start(block_tables_ref, base) if run_safe else None
         if full:
@@ -977,6 +1009,7 @@ def _kernel_v3(
                 reduce=not deferred,
                 lanes_acc=None if deferred else acc,
                 lane_base=first,
+                nocomp="nocomp" in probe,
             )  # [Bq, size]
             if acc is not None and not deferred:
                 return m  # the group's [Bq, pages_per_step] block so far
@@ -1529,6 +1562,10 @@ def _class_scores(
             max_chunk=popt.chunk,
             dyn_slot="ds" in k20,
         )
+        if folded and _scores_transposed(block_q, rows_per_page, index_cache.dtype):
+            probe = decode_probe()
+            if probe:
+                v3_options["probe"] = probe
         ring_scratch = [
             pltpu.VMEM(
                 (dopt.slots, pages_per_step, rows_per_page, head_dim), jnp.uint32
