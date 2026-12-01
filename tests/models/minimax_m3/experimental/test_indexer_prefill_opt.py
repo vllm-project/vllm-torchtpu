@@ -19,7 +19,7 @@ head per rank (DCP 2) and two (DCP 4, folded index heads); default off."""
 import numpy as np
 import pytest
 
-from tests.models.minimax_m3 import test_msa_index_reuse as t
+from tests.models.minimax_m3.experimental import test_msa_index_reuse as t
 from vllm_torchtpu.models.minimax_m3.experimental import envs
 from vllm_torchtpu.models.minimax_m3.experimental.kernels import msa_indexer
 

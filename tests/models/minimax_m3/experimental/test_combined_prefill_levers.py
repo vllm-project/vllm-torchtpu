@@ -22,7 +22,7 @@ import jax
 import numpy as np
 import pytest
 
-from tests.kernels import test_minimax_m3_msa_prefill_adaptive as ad
+from tests.models.minimax_m3.experimental import test_minimax_m3_msa_prefill_adaptive as ad
 from vllm_torchtpu.models.minimax_m3.experimental.kernels import (
     msa_attention_lse as lse_mod,
 )

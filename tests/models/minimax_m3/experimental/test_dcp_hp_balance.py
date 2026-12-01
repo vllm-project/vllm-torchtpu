@@ -20,7 +20,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from tests.models.minimax_m3 import test_msa_index_reuse as reuse_t
+from tests.models.minimax_m3.experimental import test_msa_index_reuse as reuse_t
 from vllm_torchtpu.models.minimax_m3.experimental.kernels import msa_dcp
 
 

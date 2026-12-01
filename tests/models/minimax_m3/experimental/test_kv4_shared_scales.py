@@ -23,7 +23,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from tests.models.minimax_m3 import test_msa_index_reuse as t
+from tests.models.minimax_m3.experimental import test_msa_index_reuse as t
 from vllm_torchtpu.models.minimax_m3.experimental.kernels import (
     msa_attention_lse,
     msa_dcp,
@@ -211,7 +211,7 @@ def test_shared_page_attention(dcp, g, path, monkeypatch):
 def test_heads_kernel_rows_from_offset():
     """`msa_sparse_attention_lse_heads` over a page whose rows [4, 8) hold
     the two heads' scales equals the call over a page with them at [0, 4)."""
-    from tests.kernels.test_minimax_m3_msa_decode_paths import _attention_inputs
+    from tests.models.minimax_m3.experimental.test_minimax_m3_msa_decode_paths import _attention_inputs
 
     q, kv, sel, local, limit, table, sc = _attention_inputs(
         np.random.default_rng(5), 2, 3, True

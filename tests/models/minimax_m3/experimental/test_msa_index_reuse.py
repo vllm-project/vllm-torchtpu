@@ -299,7 +299,7 @@ import os, sys
 import jax, jax.numpy as jnp, numpy as np
 from jax.sharding import Mesh, PartitionSpec as P
 sys.path[:0] = [os.getcwd(), os.path.join(os.getcwd(), "src")]
-from tests.models.minimax_m3 import test_msa_index_reuse as t
+from tests.models.minimax_m3.experimental import test_msa_index_reuse as t
 from vllm_torchtpu.models.minimax_m3.experimental.kernels import msa_dcp, msa_fp4
 
 small, fp4 = sys.argv[1] == "small", sys.argv[2] == "fp4"

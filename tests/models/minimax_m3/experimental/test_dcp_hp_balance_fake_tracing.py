@@ -21,7 +21,7 @@ runs."""
 import pytest
 import torch
 
-from tests.models.minimax_m3 import test_msa_index_reuse_fake_tracing as ft
+from tests.models.minimax_m3.experimental import test_msa_index_reuse_fake_tracing as ft
 
 pytest.importorskip("torch_tpu")
 

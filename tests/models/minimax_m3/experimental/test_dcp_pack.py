@@ -21,8 +21,8 @@ import pytest
 import torch
 
 _PATH = (
-    pathlib.Path(__file__).parents[3]
-    / "src/vllm_torchtpu/models/minimax_m3/dcp_pack.py"
+    pathlib.Path(__file__).parents[4]
+    / "src/vllm_torchtpu/models/minimax_m3/experimental/dcp_pack.py"
 )
 _spec = importlib.util.spec_from_file_location("dcp_pack", _PATH)
 dcp_pack = importlib.util.module_from_spec(_spec)

@@ -24,7 +24,7 @@ test_msa_prefill_k1 (K1=1 on), interpret mode.
 import jax
 import numpy as np
 import pytest
-from test_msa_prefill_k1 import make, oracle, run  # noqa: E402
+from tests.models.minimax_m3.experimental.test_msa_prefill_k1 import make, oracle, run  # noqa: E402
 
 from vllm_torchtpu.models.minimax_m3.experimental.kernels import msa_attention_lse
 
