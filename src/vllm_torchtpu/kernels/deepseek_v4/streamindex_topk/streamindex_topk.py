@@ -62,6 +62,9 @@ DCP_AXIS_NAME = "dcp"
 # short enough that a deeper lookahead still pays (−3…−4.5 % at 47k–67k keys
 # per rank, bkvp 32, v7x).
 _DECODE_PACK_OPTS = {"interior_skip": True, "buffer_count": 6}
+# Score blocks of the packed body's manual ring (TPU_STREAMIDX_DECODE_RING):
+# step i fills one while step i - 1's is copied out and step i - 2's lands.
+_DECODE_RING_SCORE_SLOTS = 3
 
 cp_local_to_global = metadata.cp_local_to_global
 cp_local_length = metadata.cp_local_length
@@ -222,6 +225,7 @@ def kernel(
     chunk_idx: int = 0,
     decode_pack: bool = False,
     decode_page_major: bool = False,
+    decode_ring: int = 0,
 ):
     """Executes the n-buffered Pallas scoring pipeline for StreamIndex Top-K."""
     scores_hbm_ref = score_refs[-1]
@@ -317,6 +321,9 @@ def kernel(
         and seq_batch_size == 1
         and page_size % 128 == 0
     )
+    # Packed page-major decode as a manual pipeline (TPU_STREAMIDX_DECODE_RING);
+    # see `run_decode_ring`.
+    decode_ring = decode_ring if decode_pack and page_major else 0
 
     q_spec = pl.BlockSpec(
         (pl.BoundedSlice(seq_batch_size * bq_sz), num_q_heads, head_dim),
@@ -657,6 +664,8 @@ def kernel(
         q2w_ref,
         q2_ref,
         w2_ref,
+        p_id=None,
+        before_store=None,
     ):
         """One (q block, kv block) step of the packed decode path.
 
@@ -675,8 +684,11 @@ def kernel(
           q2w_ref: [2, 2 * H, D] u32 staging for the block-diagonal query.
           q2_ref: [8 * H, 2 * D] block-diagonal query, rebuilt once per q block.
           w2_ref: [8, H] f32 weights in query row order, once per q block.
+          p_id: the step; `pl.program_id(0)` under `emit_pipeline`.
+          before_store: runs after the head sum, before the scores are stored.
         """
-        p_id = pl.program_id(0)
+        if p_id is None:
+            p_id = pl.program_id(0)
         batch_start_seq_idx = seq_tile(p_id)
         bq_idx = bq_block(p_id)
         bkv_idx = bkv_block(p_id)
@@ -762,6 +774,8 @@ def kernel(
             mask = jnp.logical_and(k_span < kv_len, k_span <= (q_pos >> shift_comp))
             return jnp.where(mask, acc, -jnp.inf)
 
+        if before_store is not None:
+            before_store()
         if _DECODE_PACK_OPTS["interior_skip"]:
             # Every key of a block before the last one a row can see is
             # visible to all rows: the mask would select `acc` everywhere.
@@ -953,7 +967,165 @@ def kernel(
                 s_summed.reshape(bq_sz, num_sublanes_bkv, 128), jnp.int32
             )
 
+    def run_decode_ring(q_hm_ref, q2w_ref, q2_ref, w2_ref):
+        """The packed decode pass as a manual `decode_ring`-slot pipeline.
+
+        q and weights of the pass's tokens are copied in once, and the weights
+        are laid out once per token offset as the [bq, H] block that a q block
+        starting there reads. Step i waits for its KV slot, and after its head
+        sum, with no branch between, starts step i + decode_ring - 1's page
+        copies and step i - 1's score copy; copies past either end are empty.
+        Their scalar work then shares the block of the MXU and head-sum work.
+        Same operands, same arithmetic, so the same scores as `emit_pipeline`.
+        """
+        # decode_ring is nonzero only with page_major, so SEQ_ALONG_LANE.
+        assert kv_sublane_groups is not None
+        slots, score_slots = decode_ring, _DECODE_RING_SCORE_SLOTS
+        chunk_tokens = scores_hbm_ref.shape[0]
+        chunk_start = start_end_seq_idx_ref[2]
+        chunk_end = chunk_start + chunk_tokens
+        tok_lo = jnp.clip(
+            cu_q_lens_ref[start_end_seq_idx_ref[0]], chunk_start, chunk_end
+        )
+        tok_hi = jnp.clip(
+            cu_q_lens_ref[start_end_seq_idx_ref[1]], chunk_start, chunk_end
+        )
+        num_tok = tok_hi - tok_lo
+        num_steps = metadata_ref.num_steps[chunk_idx]
+        kv_src = (cache_kv_hbm_ref, page_indices_ref, metadata_ref)
+        scores_dst = (
+            scores_hbm_ref,
+            cu_q_lens_ref,
+            metadata_ref,
+            start_end_seq_idx_ref,
+        )
+        w_rows = align_to(chunk_tokens, 8)
+
+        def run_steps(
+            q_res, w_res, w_blk, kv_ring, scores_ring, qw_sems, kv_sems, o_sems
+        ):
+            ring = bref_override.StreamIndexDecodeRing(
+                kv_ring=kv_ring,
+                kv_sems=kv_sems,
+                scores_ring=scores_ring,
+                scores_sems=o_sems,
+                bkv_p=bkv_p,
+                groups=kv_sublane_groups,
+                pages_per_seq=pages_per_seq,
+                bq_sz=bq_sz,
+                num_sublanes=num_sublanes_bkv,
+                chunk_idx=chunk_idx,
+            )
+            q_copy = pltpu.make_async_copy(
+                q_hbm_ref.at[pl.ds(tok_lo, num_tok)],
+                q_res.at[pl.ds(0, num_tok)],
+                qw_sems.at[0],
+            )
+            w_copy = pltpu.make_async_copy(
+                indexer_weights_hbm_ref.at[pl.ds(tok_lo, num_tok)],
+                w_res.at[pl.ds(0, num_tok)],
+                qw_sems.at[1],
+            )
+            q_copy.start()
+            w_copy.start()
+            for p_id in range(slots - 1):
+                ring.copy_kv_in(kv_src, p_id, p_id, p_id < num_steps)
+            w_copy.wait()
+
+            def spread_weights(tile, _):
+                base = pl.multiple_of(tile * 8, 8)
+                w = w_res[pl.ds(base, 16)]
+                for s in range(8):
+                    for t in range(bq_sz):
+                        w_blk[base + s, pl.ds(t, 1)] = w[s + t : s + t + 1]
+
+            lax.fori_loop(0, pl.cdiv(num_tok, 8), spread_weights, None)
+            q_copy.wait()
+
+            def step(p_id, carry):
+                slot, score_slot = carry
+                ring.wait_kv_in(slot)
+
+                def before_store():
+                    ahead = p_id + slots - 1
+                    ring.copy_kv_in(
+                        kv_src,
+                        ahead,
+                        jnp.where(slot == 0, slots - 1, slot - 1),
+                        ahead < num_steps,
+                    )
+                    ring.copy_scores_out(
+                        scores_dst,
+                        p_id - 1,
+                        jnp.where(score_slot == 0, score_slots - 1, score_slot - 1),
+                        p_id > 0,
+                    )
+
+                    @pl.when(p_id >= score_slots)
+                    def _():
+                        ring.wait_scores_out(scores_dst, p_id - score_slots, score_slot)
+
+                q_off = (
+                    jnp.maximum(cu_q_lens_ref[seq_tile(p_id)], chunk_start)
+                    + bq_block(p_id) * bq_sz
+                    - tok_lo
+                )
+                packed_decode_step(
+                    q_res.at[pl.ds(q_off, bq_sz)],
+                    w_blk.at[q_off],
+                    kv_ring.at[slot],
+                    scores_ring.at[score_slot],
+                    q_hm_ref,
+                    q2w_ref,
+                    q2_ref,
+                    w2_ref,
+                    p_id=p_id,
+                    before_store=before_store,
+                )
+                return (
+                    jnp.where(slot == slots - 1, 0, slot + 1),
+                    jnp.where(score_slot == score_slots - 1, 0, score_slot + 1),
+                )
+
+            lax.fori_loop(0, num_steps, step, (jnp.int32(0), jnp.int32(0)))
+            last = num_steps - 1
+            ring.copy_scores_out(scores_dst, last, last % score_slots, True)
+            for d in range(score_slots):
+                p_id = num_steps - score_slots + d
+
+                @pl.when(p_id >= 0)
+                def _(*, p_id=p_id):
+                    ring.wait_scores_out(scores_dst, p_id, p_id % score_slots)
+
+        pl.run_scoped(
+            lambda *scoped: pl.when(num_steps > 0)(
+                functools.partial(run_steps, *scoped)
+            ),
+            pltpu.VMEM((chunk_tokens + bq_sz, num_q_heads, head_dim), q_hbm_ref.dtype),
+            pltpu.VMEM((w_rows + 8, num_q_heads), indexer_weights_hbm_ref.dtype),
+            pltpu.VMEM((w_rows, bq_sz, num_q_heads), indexer_weights_hbm_ref.dtype),
+            pltpu.VMEM(
+                (
+                    slots,
+                    seq_batch_size,
+                    bkv_p * kv_sublane_groups,
+                    kv_packing,
+                    page_size,
+                ),
+                cache_kv_hbm_ref.dtype,
+            ),
+            pltpu.VMEM(
+                (score_slots, bq_sz, prefill_cfg.score_pitch, 128), scores_hbm_ref.dtype
+            ),
+            pltpu.SemaphoreType.DMA((2,)),
+            pltpu.SemaphoreType.DMA((slots,)),
+            pltpu.SemaphoreType.DMA((score_slots,)),
+        )
+
     def _run_all(q_hm_ref=None, wb_ref=None, q2_ref=None, w2_ref=None):
+        if decode_ring:
+            run_decode_ring(q_hm_ref, wb_ref, q2_ref, w2_ref)
+            return
         if prefill_cfg.enabled:
             body = functools.partial(
                 blocked_prefill_step, q_hm_ref=q_hm_ref, wb_ref=wb_ref
@@ -1286,6 +1458,7 @@ def _effective_row_lengths(
         "enable_early_exit",
         "kv_layout",
         "chunk_tokens",
+        "lane_gather_axis",
         "cp_size",
         "interleave_size",
         "return_scores",
@@ -1293,6 +1466,7 @@ def _effective_row_lengths(
         "skip_empty_decode_chunked",
         "decode_pack",
         "decode_page_major",
+        "decode_ring",
         "shared_meta",
         "dcp_axis_name",
     ),
@@ -1319,6 +1493,7 @@ def streamindex_topk(
     enable_early_exit: bool = False,
     kv_layout: KVLayout | str = KVLayout.HEAD_ALONG_SUBLANE,
     chunk_tokens: int | None = None,
+    lane_gather_axis: str | None = None,
     cp_size: int = 1,
     cp_rank: jax.Array | int = 0,
     interleave_size: int = 1,
@@ -1328,6 +1503,7 @@ def streamindex_topk(
     final_sc_tie: tuple = (),
     decode_pack: bool = False,
     decode_page_major: bool | None = None,
+    decode_ring: int = 0,
     shared_meta: bool = False,
     dcp_axis_name: str | None = None,
 ) -> jax.Array | tuple[Any, ...]:  # (out, [scores,] [tied])
@@ -1376,6 +1552,9 @@ def streamindex_topk(
         `max_num_tokens`, runs a single unpipelined pass. Defaults to None: the
         size that wins depends on the workload and the KV layout, so the caller
         picks it.
+      lane_gather_axis: all-gather each chunk's top-k over this mesh axis
+        instead of once at the end, and return every lane's rows, lane-major
+        (TPU_DCP_INDEXER_LANE_SPLIT_CHUNK_GATHER).
       cp_size: number of context-parallel ranks the compressed KV cache is sharded
         over. 1 (default) means no sharding and the whole CP path compiles away.
         When > 1, `cache_kv` / `page_indices` describe only this rank's shard, and
@@ -1416,6 +1595,12 @@ def streamindex_topk(
         bit; SEQ_ALONG_LANE and FP8 queries only, other passes ignore it.
       decode_page_major: gather those blocks page-major (one contiguous copy
         per page). None follows `decode_pack`. Same scores.
+      decode_ring: run the packed page-major blocks as a manual pipeline with
+        a KV ring this many slots deep instead of `emit_pipeline`: q and
+        weights resident for the call, page copies issued `decode_ring - 1`
+        steps ahead and score copies one step behind, both in the block of
+        the MXU and head-sum work (see `run_decode_ring` in `kernel`). 0
+        keeps `emit_pipeline`. Same indices and scores bit for bit.
       shared_meta: build the per-step inputs every indexer layer derives from
         the same step metadata so XLA keeps one copy per step instead of one
         per layer: the MIXED pass's schedule without its empty-pass cond
@@ -1461,6 +1646,8 @@ def streamindex_topk(
         raise NotImplementedError(
             "return_scores is not supported with enable_early_exit."
         )
+    if decode_ring < 0 or decode_ring == 1:
+        raise ValueError(f"decode_ring must be 0 or at least 2, got {decode_ring}.")
     interleave_c = interleave_size // compression_ratio if cp_size > 1 else 1
 
     if num_kv_pages_per_block is None or num_queries_per_block is None:
@@ -1655,12 +1842,15 @@ def streamindex_topk(
 
         layout_tag = "" if kv_layout == KVLayout.HEAD_ALONG_SUBLANE else "-sal"
         pack, pack_page_major = _pack_flags(case, seq_batch_size, bq_sz)
+        ring = decode_ring if pack and pack_page_major else 0
         if pack:
             buffer_count = max(buffer_count, _DECODE_PACK_OPTS["buffer_count"])
         if pack:
             layout_tag += "-pk"
         if pack_page_major:
             layout_tag += "-pm"
+        if ring:
+            layout_tag += f"-rg{ring}"
         scope_name = f"StreamIdxTC-{case.symbol}-bq_{bq_sz}-bkvp_{bkv_p}{layout_tag}"
         if chunked:
             # The chunk count is part of the kernel's identity, so a sweep over chunk
@@ -1683,6 +1873,7 @@ def streamindex_topk(
                     chunk_idx=chunk_idx,
                     decode_pack=pack,
                     decode_page_major=pack_page_major,
+                    decode_ring=ring,
                 ),
                 grid_spec=pltpu.PrefetchScalarGridSpec(
                     num_scalar_prefetch=num_scalar_prefetch,
@@ -1896,6 +2087,7 @@ def streamindex_topk(
         passes = tuple((spec, _meta(spec)) for spec in _pass_specs(decode_batch_end))
         topk_idxs = []
         topk_scores_list = []
+        lane_parts = []
         tied = ()
         for m in range(num_chunks):
             # Group g holds chunk g's SparseCore top-k and chunk g+1's TensorCore
@@ -1994,11 +2186,21 @@ def streamindex_topk(
                     return_scores=False,
                 )
             topk_idxs.append(chunk_topk_idxs)
+            if lane_gather_axis is not None:
+                lane_parts.append(
+                    lax.all_gather(
+                        chunk_topk_idxs[:, :k], lane_gather_axis, axis=0, tiled=False
+                    )
+                )
 
+        extra = (tied,) if final_sc_tie else ()
+        if lane_gather_axis is not None:
+            # [chunk, lane, row, k] -> every lane's rows, lane-major.
+            out = jnp.stack(lane_parts).transpose(1, 0, 2, 3).reshape(-1, k)
+            return (out, *extra) if extra else out
         out = topk_idxs[0] if len(topk_idxs) == 1 else jnp.concatenate(topk_idxs)
         out = out[:max_num_tokens, :k]
 
-        extra = (tied,) if final_sc_tie else ()
         if cp_size == 1 and not return_scores:
             return (out, *extra) if extra else out
 
@@ -2037,6 +2239,8 @@ def streamindex_topk(
 
     if not enable_early_exit:
         return _common_path(None)
+    if lane_gather_axis is not None:
+        raise ValueError("lane_gather_axis needs enable_early_exit=False")
     if final_sc_tie:
         raise ValueError("final_sc_tie needs enable_early_exit=False")
     return jax.lax.cond(
@@ -2080,7 +2284,11 @@ SMALL_AG_MAX_TOKENS = 8
         "overlap_pin_max_tokens",
         "flat_merge",
         "small_all_gather",
+        "lane_split",
+        "lane_local",
+        "chunk_gather",
         "decode_pack",
+        "decode_ring",
         "shared_meta",
     ),
 )
@@ -2120,7 +2328,11 @@ def streamindex_topk_dcp(
     flat_merge: bool | None = None,
     small_all_gather: bool | None = None,
     decode_pack: bool = False,
+    decode_ring: int = 0,
     shared_meta: bool = False,
+    lane_split: bool = False,
+    lane_local: bool = False,
+    chunk_gather: bool = False,
 ) -> jax.Array | tuple[jax.Array, Any]:
     """Exact global top-k over a DCP-sharded KV cache, delivered rank-local.
 
@@ -2202,7 +2414,18 @@ def streamindex_topk_dcp(
       skip_empty_decode: forwarded to `streamindex_topk`; see there.
       skip_empty_decode_chunked: forwarded to `streamindex_topk`; see there.
       decode_pack: forwarded to `streamindex_topk`; see there. Same result.
+      decode_ring: forwarded to `streamindex_topk`; see there. Same result.
       shared_meta: forwarded to `streamindex_topk`; see there. Same result.
+      lane_split: each lane (the mesh axis beside `dcp_axis_name`, whose ranks
+        hold replicas of the same shards) scores only its share of the tokens;
+        an all-gather over the lanes restores the token axis. Needs
+        `dcp_lane_ids` and the hist or all-to-all merge. Same result.
+      lane_local: with `lane_split`, skip the lane all-gather: each rank
+        returns only its lane's rows, `[padded_num_tokens / lanes, k]` local
+        (TPU_DCP_MLA_TOKEN_SPLIT).
+      chunk_gather: with `lane_split` and the hist merge, all-gather each
+        top-k chunk's rows over the lanes instead of once at the end
+        (TPU_DCP_INDEXER_LANE_SPLIT_CHUNK_GATHER).
       global_scheduling_group_id: XLA scheduling group of the cross-rank
         SparseCore merge (stage 2), which the layer's independent TensorCore
         work joins from outside this op (`TPU_IDX_TOPK_SCHED_GROUPS`). None =
@@ -2306,6 +2529,18 @@ def streamindex_topk_dcp(
             f"small_all_gather takes at most one axis beside {dcp_axis_name!r},"
             f" got mesh axes {mesh.axis_names}"
         )
+    num_lanes = math.prod(mesh.shape[a] for a in lane_axes)
+    lane_split = bool(lane_split) and num_lanes > 1
+    if lane_split:
+        if len(lane_axes) != 1 or dcp_lane_ids is None:
+            raise ValueError("lane_split needs one lane axis and dcp_lane_ids.")
+        if not (hist_merge or a2a_merge) or small_all_gather:
+            raise ValueError("lane_split needs the hist or all-to-all merge.")
+        if q.shape[0] % (num_lanes * dcp_size) != 0:
+            raise ValueError(
+                f"padded_num_tokens={q.shape[0]} must be divisible by"
+                f" lanes * dcp_size={num_lanes * dcp_size}."
+            )
     # Pin only where each stage is one SparseCore call: an unchunked local
     # top-k (as `streamindex_topk` decides it) and the all-gather merge.
     pin = (
@@ -2317,6 +2552,13 @@ def streamindex_topk_dcp(
             or q.shape[0] == chunk_tokens
         )
     )
+
+    if lane_split and pin:
+        raise ValueError("lane_split cannot pin the overlap work to the local top-k.")
+    if lane_local and not lane_split:
+        raise ValueError("lane_local needs lane_split over more than one lane.")
+    # The hist merge's chunks already hold this rank's share of the top-k.
+    chunk_gather = chunk_gather and lane_split and hist_merge and not lane_local
 
     def _local(
         q,
@@ -2354,6 +2596,16 @@ def streamindex_topk_dcp(
             # exported call (which then takes one operand fewer than the op
             # hands it). Adds zero.
             dcp_rank = dcp_rank + jnp.int32(0) * lane_ids[0][0]
+        if lane_split:
+            # This lane's share of the tokens; the KV shard is the same on every lane.
+            assert lane is not None
+            size = q.shape[0] // num_lanes
+            start = lane[0] * size
+            q = lax.dynamic_slice_in_dim(q, start, size, 0)
+            indexer_weights = lax.dynamic_slice_in_dim(indexer_weights, start, size, 0)
+            seq_lens, cu_q_lens = metadata.lane_slice_q_metadata(
+                seq_lens, cu_q_lens, start, size
+            )
         local_page_indices = jnp.mod(page_indices, jnp.int32(cache_kv.shape[0]))
 
         local = streamindex_topk(
@@ -2382,8 +2634,10 @@ def streamindex_topk_dcp(
             skip_empty_decode_chunked=skip_empty_decode_chunked,
             final_sc_tie=tuple(ov_args[:1]) if pin else (),
             decode_pack=decode_pack,
+            decode_ring=decode_ring,
             shared_meta=shared_meta,
             dcp_axis_name=dcp_axis_name if hist_merge else None,
+            lane_gather_axis=lane_axis if chunk_gather else None,
         )
         scores = None
         if pin:
@@ -2411,6 +2665,8 @@ def streamindex_topk_dcp(
                 scores, ov = lax.optimization_barrier((scores, ov))
 
         def _ret(topk, merge_pinned=False):
+            if lane_split and not chunk_gather and not lane_local:
+                topk = lax.all_gather(topk, lane_axis, axis=0, tiled=True)
             if overlap_fn is None:
                 return topk
             if merge_overlap_fn is None:
