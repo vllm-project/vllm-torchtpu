@@ -1,0 +1,6 @@
+extend = "../../../../pyproject.toml"
+
+# Nested ruff.toml resolves `src` relative to its own folder; declare the
+# first-party package explicitly.
+[lint.isort]
+known-first-party = ["vllm_torchtpu", "tests"]
