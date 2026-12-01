@@ -114,6 +114,22 @@ def test_explicit_placement_and_fitted_builtin():
         assert len(set(plan.rep_logical)) == 64, key
 
 
+@pytest.mark.parametrize(
+    "name,slots", [("minimax_m31_agentx_perm_rx2", 2), ("minimax_m31_agentx_perm_rx4", 4)]
+)
+def test_permuted_builtin_placements(name, slots):
+    table = rx._load_source(f"builtin:{name}")
+    assert sorted(table) == sorted(f"L{i}" for i in range(3, 60))
+    for i in range(3, 60):
+        hot = rx.hot_for_layer(table, f"model.layers.{i}.mlp.experts", i - 3)
+        plan = rx.explicit_placement(128, 8, slots, hot["rep"])
+        assert len(set(plan.rep_logical)) == 8 * slots
+        assert sorted(plan.physical_to_logical()) == sorted(
+            list(range(128)) + list(plan.rep_logical)
+        )
+        assert rx.moves_tensor(plan).numel() == 2 * 8 * slots
+
+
 # --------------------------------------------------------------------------
 # Router remap
 # --------------------------------------------------------------------------
