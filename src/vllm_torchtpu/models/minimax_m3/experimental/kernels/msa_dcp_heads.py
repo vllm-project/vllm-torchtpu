@@ -49,6 +49,7 @@ from vllm_torchtpu.models.minimax_m3.experimental.kernels import (
     msa_dcp,
     msa_dcp_fused4,
     msa_fp4,
+    msa_prefill_pairs,
 )
 
 # Steps of at least this many tokens attend their prefill requests
@@ -1163,6 +1164,35 @@ def hp_row_split() -> bool:
     return on
 
 
+def pairs_or_tiles(
+    attend, q, kv, keys, local, limit, page_table, *, sm_scale, scale_cache, interpret
+):
+    """``attend`` (`msa_attention_lse.msa_sparse_attention_lse`, head-major
+    results) of token-major ``q``, or the page-major kernel when the
+    selections' 16-token tiles hold more than TPU_MINIMAX_M3_MSA_PREFILL_PAIRS
+    times the pages their tokens select (as `msa_dcp._attend_selected`)."""
+    threshold = msa_prefill_pairs.threshold()
+    msa_attention_lse._proof(
+        "TPU_MINIMAX_M3_MSA_PREFILL_PAIRS",
+        "head-parallel MSA prefill attention page-major in calls whose 16-token "
+        f"tiles hold more than {threshold}x the pages their tokens select",
+    )
+
+    def pairs(ops):
+        return msa_prefill_pairs.msa_sparse_attention_lse_pairs(
+            *ops, sm_scale=sm_scale, scale_cache=scale_cache, interpret=interpret
+        )
+
+    return jax.lax.cond(
+        msa_attention_lse.union_inflation(
+            keys[:, None], msa_prefill_pairs.PAIR_BLOCK, threshold
+        ),
+        pairs,
+        lambda ops: attend(*ops),
+        (q, kv, keys, local, limit, page_table),
+    )
+
+
 def _attend_row_split(
     attend, q, kv, keys, local, limit, page_table, *, rank, replicas, block_q, axis, dcp
 ):
@@ -1334,6 +1364,14 @@ def _head_parallel_attend(
             interpret=interpret,
         )
         block_q = attend.keywords["block_q"]
+        if msa_prefill_pairs.threshold():
+            attend = functools.partial(
+                pairs_or_tiles,
+                attend,
+                sm_scale=sm_scale,
+                scale_cache=sc,
+                interpret=interpret,
+            )
         split = replicas > 1 and hp_row_split()
 
         def call(q, keys, local, limit):

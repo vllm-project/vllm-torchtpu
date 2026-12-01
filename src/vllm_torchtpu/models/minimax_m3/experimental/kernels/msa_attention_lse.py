@@ -335,6 +335,10 @@ MAX_FREE = False
 # one-hot of their token there. Needs max-free: against a running max a row
 # that sees nothing would exponentiate -_MASK_BIAS - _MASK_VALUE.
 MXU_MASK = False
+# Max-free softmax for kernels whose queries stay bf16 (`msa_prefill_pairs`):
+# the bound without the "qk8" queries' rounding, so a model whose fp8-query
+# tiles keep the running max can still run them max-free.
+MAX_FREE_BF16_QUERIES = False
 _MASK_BIAS = 1e30
 # Key norm of the cached keys over the exact ones', per KV cache dtype
 # (`key_rounding`): e4m3 rounds at most 1/16; int4 rows of a Hadamard-rotated
@@ -363,14 +367,19 @@ def score_bound(
 
 
 def configure_max_free(
-    bound: float, enabled: bool | None = None, mxu_mask: bool | None = None
+    bound: float,
+    enabled: bool | None = None,
+    mxu_mask: bool | None = None,
+    bf16_query_bound: float | None = None,
 ) -> bool:
     """Sets `MAX_FREE` (and `MXU_MASK`) for a loaded model whose largest score
     bound (natural log units, every layer, after its keys' cache rounding) is
     `bound`, and returns `MAX_FREE`. `enabled` / `mxu_mask` default to
     ``envs.TPU_MINIMAX_M3_MSA_MAX_FREE`` / ``..._MXU_MASK``; a bound past
-    `_MAX_FREE_SCORE_BOUND` refuses (keeps the running max)."""
-    global MAX_FREE, MXU_MASK
+    `_MAX_FREE_SCORE_BOUND` refuses (keeps the running max).
+    `MAX_FREE_BF16_QUERIES` takes `bf16_query_bound` (the bound without any
+    fp8 query rounding; default `bound`)."""
+    global MAX_FREE, MXU_MASK, MAX_FREE_BF16_QUERIES
     if enabled is None or mxu_mask is None:
         from vllm_torchtpu.models.minimax_m3.experimental import envs
 
@@ -380,6 +389,9 @@ def configure_max_free(
             mxu_mask = envs.TPU_MINIMAX_M3_MSA_MXU_MASK
     MAX_FREE = bool(enabled) and bound <= _MAX_FREE_SCORE_BOUND
     MXU_MASK = MAX_FREE and bool(mxu_mask)
+    if bf16_query_bound is None:
+        bf16_query_bound = bound
+    MAX_FREE_BF16_QUERIES = bool(enabled) and bf16_query_bound <= _MAX_FREE_SCORE_BOUND
     if enabled:
         if MAX_FREE:
             msg = (
@@ -390,6 +402,11 @@ def configure_max_free(
             msg = (
                 f"{MAX_FREE_ENV}=1 refused: MSA score bound {bound:.1f} > "
                 f"{_MAX_FREE_SCORE_BOUND:.1f}; keeping the running max."
+            )
+        if MAX_FREE_BF16_QUERIES != MAX_FREE:
+            msg += (
+                f" bf16-query kernels: bound {bf16_query_bound:.1f}, max-free "
+                f"{'on' if MAX_FREE_BF16_QUERIES else 'refused'}."
             )
         logger.warning(msg)
         print(msg, flush=True)  # workers may log nowhere
@@ -3207,6 +3224,29 @@ def wide_selection(
     distinct = jnp.sum((keys >= 0) & ~seen, dtype=jnp.int32)
     tiles = jnp.sum(jnp.any(keys >= 0, axis=-1), dtype=jnp.int32)
     return distinct > threshold * tiles
+
+
+def union_inflation(
+    selected: jax.Array, block_q: int, threshold: float, max_tiles: int = 64
+) -> jax.Array:
+    """Whether the `block_q`-token tiles of ``selected [T, G, K]`` (page
+    keys, ``-1`` padded) hold more than `threshold` times as many distinct
+    pages as their tokens select on average: ``distinct pages per tile >
+    threshold * selected pages per token``, a bool scalar. Tiles sampled as
+    `wide_selection`. A tile kernel pays per page of a tile's union, a
+    page-major one per selected (token, page) pair, so the ratio and not the
+    union alone says which costs less."""
+    num_tokens, num_heads, topk = selected.shape
+    pad = -num_tokens % block_q
+    keys = jnp.pad(selected, ((0, pad), (0, 0), (0, 0)), constant_values=-1)
+    keys = keys.transpose(1, 0, 2).reshape(num_heads, -1, block_q * topk)
+    keys = keys[:, :: max(1, keys.shape[1] // max_tiles)]
+    width = keys.shape[-1]
+    earlier = jnp.arange(width)[None, :] < jnp.arange(width)[:, None]
+    seen = jnp.any((keys[..., :, None] == keys[..., None, :]) & earlier, axis=-1)
+    distinct = jnp.sum((keys >= 0) & ~seen, dtype=jnp.float32)
+    entries = jnp.sum(keys >= 0, dtype=jnp.float32)
+    return distinct * block_q > threshold * entries
 
 
 # Decode work list by `_packed_work_kernel` instead of XLA (8-token tiles).
