@@ -200,3 +200,80 @@ def test_decode_pipeline_with_serial_padding(requests, width, publish):
             winners[-1] = blocks - 1
         np.testing.assert_array_equal(published_row[: winners.size], winners)
         assert np.all(published_row[winners.size :] == -1)
+
+
+@pytest.mark.parametrize(
+    "longest", [60000, 73728, 150000], ids=["one_tile", "rung", "wide"]
+)
+def test_prefill_live_width_selects_top_scores(longest):
+    """Prefill chunks score only the live-key width and keep the true top-k."""
+    if jax.default_backend() != "tpu" or pltpu.get_tpu_info().generation != 7:
+        pytest.skip("Prefill resident-tile selection requires TPU v7")
+    rng, width, requests, rows = np.random.default_rng(5), 1 << 19, 2, 256
+    tokens = requests * rows
+    layout = PackedFP8Layout(704, page_size=PAGE)
+    keys = jax.random.normal(jax.random.key(7), (layout.pages * PAGE, 128))
+    pool = _pack(keys.astype(jnp.bfloat16), layout)
+    # Distinct pages per request, so each row sees its own keys.
+    table = np.zeros((requests, width // PAGE), np.int32)
+    for r in range(requests):
+        table[r, : layout.pages // requests] = np.arange(layout.pages // requests)
+        table[r] += r * (layout.pages // requests)
+    table = jnp.asarray(np.minimum(table, layout.pages - 1))
+    lengths = rng.integers(TOPK + 1, longest + 1, tokens).astype(np.int32)
+    lengths[rows - 1] = longest
+    lengths = jnp.asarray(lengths)
+    q = jnp.asarray(rng.normal(size=(tokens, 32, 128)), jnp.float8_e4m3fn)
+    weights = jnp.asarray(rng.uniform(0.01, 0.1, (tokens, 32)), jnp.float32)
+    request_ids = jnp.repeat(jnp.arange(requests, dtype=jnp.int32), rows)
+    offsets = jnp.arange(requests + 1, dtype=jnp.int32) * rows
+    layout_args = (layout.pages, layout.page_stride, layout.page_offset, PAGE)
+    select = jax.jit(
+        partial(
+            select_indices_and_blocks,
+            layout_args=layout_args,
+            topk=TOPK,
+            block_size=8,
+            candidate_write=False,
+            sparse_logits=False,
+            unordered=True,
+            score_width=width,
+        )
+    )
+    args = (
+        q,
+        (pool,),
+        table,
+        weights,
+        lengths,
+        jnp.empty((tokens, 0), jnp.int32),
+        request_ids,
+        lengths.max().reshape(1),
+        offsets,
+    )
+    lowered = select.lower(*args)
+    assert 'kernel_name = "block_topk"' in lowered.as_text()
+    selected = np.asarray(lowered.compile()(*args)[0])
+    reference_width = -(-longest // 16384) * 16384
+    scores = np.asarray(
+        fp8_paged_mqa_logits(
+            q,
+            pool,
+            weights,
+            lengths,
+            table[:, : reference_width // PAGE],
+            query_start_loc=offsets,
+            max_model_len=reference_width,
+            q_scale=jnp.ones_like(weights),
+            query_size=6,
+            cache_layout=layout,
+        )
+    )
+    lengths = np.asarray(lengths)
+    for row in range(tokens):
+        ids = selected[row][selected[row] >= 0]
+        assert np.unique(ids).size == ids.size == TOPK
+        assert (ids < lengths[row]).all()
+        kth = np.sort(scores[row, : lengths[row]])[-TOPK]
+        tolerance = 2e-2 * np.abs(scores[row, : lengths[row]]).max()
+        assert scores[row, ids].min() >= kth - tolerance
