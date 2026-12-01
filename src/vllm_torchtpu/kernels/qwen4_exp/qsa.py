@@ -1,8 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """QSA producers, RoPE and request-owned BF16 indexer state updates."""
 
+from typing import Any, NamedTuple
+
 import jax
 import jax.numpy as jnp
+import numpy as np
 
 from vllm_torchtpu import envs
 
@@ -123,6 +126,42 @@ def _token_metadata(count, starts, context, slots):
     return req, logical, valid
 
 
+class TokenMeta(NamedTuple):
+    """Each token's request row, logical position and validity (`_token_metadata`), and
+    its request's context length and token range: `context[req]`, `starts[req]`,
+    `starts[req + 1]`."""
+
+    req: Any
+    logical: Any
+    valid: Any
+    context: Any
+    start: Any
+    end: Any
+
+
+def token_meta(count, starts, context, slots) -> TokenMeta:
+    req, logical, valid = _token_metadata(count, starts, context, slots)
+    return TokenMeta(req, logical, valid, context[req], starts[req], starts[req + 1])
+
+
+def uniform_token_meta(count, T: int, starts, context) -> TokenMeta:
+    """`token_meta` of a uniform verify step: the live requests are rows `0 .. n - 1`
+    with `T` tokens each (`starts[q] = T * min(q, n)`; every row has a slot), as the
+    megakernel programs serve them. Token `t < starts[-1]` is then request `t // T`'s,
+    a static row, so the per-token values are selects of static repeats of `context`
+    instead of gathers; the other tokens get the stock values of the last row."""
+    n = len(context)
+    assert count % T == 0 and count // T <= n and len(starts) == n + 1, (count, T, n)
+    t = jnp.arange(count, dtype=jnp.int32)
+    q = np.arange(count, dtype=np.int32) // T
+    live = t < starts[-1]
+    req = jnp.where(live, q, n - 1)
+    ctx = jnp.where(live, jnp.repeat(context[: count // T], T), context[n - 1])
+    start = jnp.where(live, q * T, starts[n - 1])
+    end = jnp.where(live, q * T + T, starts[n])
+    return TokenMeta(req, ctx + t - start, live, ctx, start, end)
+
+
 def quantize_kv(value, scale):
     """CUDA reshape_and_cache: scalar FP32 division and saturated E4M3 RNE."""
     encoded = value.astype(jnp.float32) / jnp.float32(scale)
@@ -185,14 +224,17 @@ def _indexer_updates(
     norm_eps,
     rotary_dim,
     rows_are_slots=False,
+    meta=None,
 ):
     """``rows_are_slots``: request row ``r`` owns ring row ``r`` (``ring`` and
     ``tags`` hold one row per request and ``slots`` is ``r`` or -1, as in the
     pooled layer), so the whole-row ring gathers and the final scatter
-    become selects.
+    become selects. ``meta``: the step's ``TokenMeta`` when the caller has it.
     """
     count = len(raw)
-    req, logical, valid = _token_metadata(count, starts, context, slots)
+    if meta is None:
+        meta = token_meta(count, starts, context, slots)
+    req, logical, valid = meta.req, meta.logical, meta.valid
     safe_slots = (
         jnp.arange(len(slots), dtype=jnp.int32)
         if rows_are_slots
@@ -209,8 +251,8 @@ def _indexer_updates(
     members = group_start[:, None] + jnp.arange(ratio)[None]
     # `safe_slots[req]`: with rows_are_slots that is `req` itself.
     req_slot = req if rows_are_slots else safe_slots[req]
-    chunk_indices = starts[req, None] + members - context[req, None]
-    first_index = starts[req] + group_start - context[req]
+    chunk_indices = meta.start[:, None] + members - meta.context[:, None]
+    first_index = meta.start + group_start - meta.context
     if envs.VLLM_TPU_QSA_INDEXER_UPDATE_SHIFT and count >= _UPDATE_SHIFT_MIN_ROWS:
         # Same values without per-token row gathers: a token's group members sit at
         # static
@@ -233,12 +275,12 @@ def _indexer_updates(
         previous = ring[req_slot[:, None], members % rows]
         old_position = tags[req_slot, group_start % rows, 0]
         first_current = positions[jnp.clip(first_index, 0, count - 1)]
-    previous = jnp.where((context[req] > 0)[:, None, None], previous, 0)
+    previous = jnp.where((meta.context > 0)[:, None, None], previous, 0)
     joined = jnp.where(
-        (chunk_indices >= starts[req, None])[..., None], current, previous
+        (chunk_indices >= meta.start[:, None])[..., None], current, previous
     )
     pooled = bf16(jnp.mean(joined.astype(jnp.float32), axis=1))
-    first_position = jnp.where(first_index >= starts[req], first_current, old_position)
+    first_position = jnp.where(first_index >= meta.start, first_current, old_position)
     completed = index_rope(
         gemma_norm(pooled, norm_k, norm_eps),
         jnp.maximum(first_position, 0),

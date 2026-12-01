@@ -621,7 +621,7 @@ def build_wholestep_call(
             compress_ratio=4, norm_eps=norm_eps, rotary_dim=rotary_dim, max_query_len=T,
             num_requests=M // T, dcp=dcp, compressed_dcp=dcp if compressed_dcp() else None,
             ring_tags=(ring, tags), ring_ids=all_ring_ids(tables_flat, context),
-            trig_rows=rope_rows,
+            trig_rows=rope_rows, uniform_rows=T,
         )
 
     writes = jax.shard_map(

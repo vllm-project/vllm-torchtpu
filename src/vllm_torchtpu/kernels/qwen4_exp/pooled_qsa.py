@@ -28,6 +28,7 @@ from vllm_torchtpu.kernels.qwen4_exp.fused_kv_write import (
 )
 from vllm_torchtpu.kernels.qwen4_exp.indexer_components import qsa_indexing
 from vllm_torchtpu.kernels.qwen4_exp.qsa import (
+    TokenMeta,
     _indexer_updates,
     _shift_clip,
     _token_metadata,
@@ -550,9 +551,13 @@ def _pair_values_by_shift(keys, local, mask, ratio):
 
 
 def compressed_pairs(
-    pool, keys, complete, req, logical, starts, context, table, ratio, slot=0, dcp=None
+    pool, keys, complete, req, logical, starts, context, table, ratio, slot=0, dcp=None,
+    meta=None,
 ):
     """Pair destinations, writers, half masks and values of ``write_compressed``.
+
+    ``meta``: the step's ``TokenMeta`` (``req`` / ``logical`` its fields), for its
+    per-token ``context[req]``, ``starts[req]`` and ``starts[req + 1]``.
 
     ``dcp=(rank int32[1], D)`` (``VLLM_TPU_QSA_COMPRESSED_DCP``): a table entry
     covers ``D`` pool blocks and this rank writes only the groups of its owned
@@ -566,8 +571,10 @@ def compressed_pairs(
     packing = 4 if pool.dtype == jnp.float8_e4m3fn else 2
     width = pool.shape[-1]
     pairs_per_page = math.prod(pool.shape[1:-1]) // packing
+    if meta is None:
+        meta = TokenMeta(req, logical, None, context[req], starts[req], starts[req + 1])
     group = logical // ratio
-    end = context[req] + starts[req + 1] - starts[req]
+    end = meta.context + meta.end - meta.start
     write = complete & ((group % 2 == 1) | (logical + ratio >= end))
     span = pool.shape[1]
     if dcp is not None:
@@ -586,12 +593,12 @@ def compressed_pairs(
         pair = pair + slot * layer_pairs
     first_end = (group // 2 * 2 + 1) * ratio - 1
     local = (
-        starts[req, None]
+        meta.start[:, None]
         + first_end[:, None]
         + jnp.arange(2)[None] * ratio
-        - context[req, None]
+        - meta.context[:, None]
     )
-    mask = (local >= starts[req, None]) & (local < starts[req + 1, None])
+    mask = (local >= meta.start[:, None]) & (local < meta.end[:, None])
     # The shift select replaces a prefill step's per-row gather; on a step under
     # _PAIR_SHIFT_MIN_ROWS its cond and constant operands cost more than the gather.
     if (

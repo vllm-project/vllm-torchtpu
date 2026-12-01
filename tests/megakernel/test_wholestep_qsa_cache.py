@@ -208,6 +208,7 @@ def whole(
     num_requests=None,
     batched=True,
     reuse_ring=False,
+    uniform=False,
 ):
     fn = jax.jit(
         lambda pool,
@@ -245,6 +246,7 @@ def whole(
             trig_rows=(
                 jnp.pad(trig[positions], ((0, 3), (0, 0))) if reuse_ring else None
             ),
+            uniform_rows=T if uniform else 0,
         )
     )
     rows = [(p["key"], p["value"], p["index_qk"][:, -INDEX_DIM:]) for p in per_layer]
@@ -339,6 +341,73 @@ def test_wholestep_qsa_writes_match_stock_over_two_steps(
         assert not np.array_equal(raw(p_stock), raw(pool0)), "nothing written"
         np.testing.assert_array_equal(raw(p_whole), raw(p_stock))
         ctx = ctx + np.where(active, ACCEPTED + [0] * pad, 0).astype(np.int32)
+
+
+@pytest.mark.parametrize("live", [8, 5])
+def test_uniform_token_meta_is_the_stock_metadata(live):
+    """A uniform verify step (live requests first, T tokens each, the rest idle): the
+    gather-free `uniform_token_meta` gives `token_meta`'s values for every token, the
+    idle tail included, at any token count up to the rows' (kernel rows past the
+    step's tokens)."""
+    from vllm_torchtpu.kernels.qwen4_exp.qsa import token_meta, uniform_token_meta
+
+    n = 8
+    context = jnp.asarray([37, 0, 509, 1022, 6, 3, 2, 11], jnp.int32)
+    starts = jnp.asarray(T * np.minimum(np.arange(n + 1), live), jnp.int32)
+    slots = jnp.where(starts[1:] > starts[:-1], jnp.arange(n, dtype=jnp.int32), -1)
+    for count in (n * T, 4 * T):
+        want = token_meta(count, starts, context, slots)
+        got = uniform_token_meta(count, T, starts, context)
+        for a, b in zip(want, got, strict=True):
+            np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
+
+
+@pytest.mark.parametrize("reuse_ring", [False, True])
+def test_uniform_rows_writes_match_stock_over_two_steps(
+    interpret, monkeypatch, reuse_ring
+):
+    """The stacked writer with `uniform_rows` (the whole-step call's) on uniform
+    verify steps, two idle rows last and two padding rows past the kernel's: the
+    stock bytes."""
+    for flag, value in (("VLLM_TPU_QSA_FUSED_KV_WRITE", False),
+                        ("VLLM_TPU_MK_STACKED_QSA_WRITES", True),
+                        ("VLLM_TPU_MK_COMPRESSED_UNIQUE_WRITE", True)):
+        monkeypatch.setattr(envs, flag, value)
+    monkeypatch.setattr(
+        sys.modules[__name__],
+        "LAYERS",
+        [dataclasses.replace(lay, main_group="main") for lay in LAYERS],
+    )
+    rng = np.random.default_rng(11)
+    contexts = [37, 509, 1022, 6, 3, 2, 0, 0]
+    active = [True] * 6 + [False] * 2
+    main, comp, rings = tables(rng, contexts + [0, 0], active + [False, False])
+    pool0 = jnp.asarray(
+        rng.normal(0, 1, (PAGES, PAGE_ROWS, 1, 4, WIDTH)), jnp.float8_e4m3fn
+    )
+    trig = jnp.pad(
+        jnp.asarray(rng.normal(0, 1, (4096, ROTARY)), jnp.bfloat16),
+        ((0, 0), (0, 128 - ROTARY)),
+    )
+    ctx = np.array(contexts + [0, 0], np.int32)
+    act = active + [False, False]
+    p_stock = p_whole = pool0
+    for _ in range(2):
+        positions, starts, per_layer = step_inputs(rng, ctx, act)
+        positions = positions[: len(contexts) * T]
+        per_layer = [{k: v[: len(contexts) * T] if v.ndim == 2 else v
+                      for k, v in p.items()} for p in per_layer]
+        context = jnp.asarray(ctx)
+        p_stock = stock(
+            p_stock, per_layer, positions, trig, starts, context, main, comp, rings
+        )
+        p_whole = whole(
+            p_whole, per_layer, positions, trig, starts, context, main, comp, rings,
+            num_requests=len(contexts), reuse_ring=reuse_ring, uniform=True,
+        )
+        assert not np.array_equal(raw(p_stock), raw(pool0)), "nothing written"
+        np.testing.assert_array_equal(raw(p_whole), raw(p_stock))
+        ctx = ctx + np.where(act, [1, 4, 2, 3, 1, 4, 0, 0, 0, 0], 0).astype(np.int32)
 
 
 def test_check_catches_a_swapped_main_slot(interpret, monkeypatch):

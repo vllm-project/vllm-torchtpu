@@ -47,6 +47,8 @@ from vllm_torchtpu.kernels.qwen4_exp.qsa import (
     _indexer_updates,
     _token_metadata,
     produce_kv,
+    token_meta,
+    uniform_token_meta,
 )
 from vllm_torchtpu.kernels.qwen4_exp.qsa_rpa import pack_rows
 from vllm_torchtpu.kernels.qwen4_exp.qsa_state import (
@@ -92,6 +94,7 @@ def wholestep_qsa_writes(
     ring_tags: tuple[Any, Any] | None = None,
     ring_ids: Any = None,
     trig_rows: Any = None,
+    uniform_rows: int = 0,
 ) -> Any:
     """Write every QSA layer's step tokens, in layer order; returns the pool.
 
@@ -121,6 +124,8 @@ def wholestep_qsa_writes(
       has it (shared with `qsa_step_inputs`).
     trig_rows: `trig[positions]` (or longer: its first rows are used) when the caller
       already gathered it (`qsa_step_inputs`' `rope_rows`). Stacked writer only.
+    uniform_rows: T > 0 for a uniform verify step (`uniform_token_meta`: the live
+      requests are the first rows, T tokens each). Stacked writer only.
     """
     n = len(context)
     nreq = n if num_requests is None else min(n, num_requests)
@@ -146,6 +151,7 @@ def wholestep_qsa_writes(
                 compress_ratio=compress_ratio, norm_eps=norm_eps, rotary_dim=rotary_dim,
                 dcp=dcp, compressed_dcp=compressed_dcp, ring_tags=ring_tags,
                 trig_rows=None if trig_rows is None else trig_rows[: len(positions)],
+                uniform_rows=uniform_rows,
             )
         return _batched_writes(
             pool, rows, norms, tables, layers, positions, trig, starts, context,
@@ -329,7 +335,7 @@ def _stacked_ok(pool, layers, count: int) -> bool:
 
 def _stacked_writes(pool, rows, norms, tables, layers, positions, trig, starts, context, *,
                     compress_ratio, norm_eps, rotary_dim, dcp=None, compressed_dcp=None,
-                    ring_tags=None, trig_rows=None):
+                    ring_tags=None, trig_rows=None, uniform_rows=0):
     """`_batched_writes` with every per-layer writer stacked over the layer axis.
 
     For decode-sized steps (not a multiple of 128 tokens) the stock main K/V writer is
@@ -344,7 +350,11 @@ def _stacked_writes(pool, rows, norms, tables, layers, positions, trig, starts, 
     nreq, L = len(context), len(layers)
     active = starts[1:] > starts[:-1]
     slots = jnp.where(active, jnp.arange(nreq, dtype=jnp.int32), -1)
-    req, logical, valid = _token_metadata(len(positions), starts, context, slots)
+    if uniform_rows:
+        meta = uniform_token_meta(len(positions), uniform_rows, starts, context)
+    else:
+        meta = token_meta(len(positions), starts, context, slots)
+    req, logical, valid = meta.req, meta.logical, meta.valid
     fp8 = pool.dtype == jnp.float8_e4m3fn
     main_valid, span = valid, pool.shape[1]
     if dcp is not None:  # `qsa_cache_writes`' owner rule
@@ -394,7 +404,7 @@ def _stacked_writes(pool, rows, norms, tables, layers, positions, trig, starts, 
     update = jax.vmap(
         lambda raw, ring, tags, nik: _indexer_updates(
             raw, positions, ring, tags, nik, trig, starts, context, slots,
-            compress_ratio, norm_eps, rotary_dim, rows_are_slots=True,
+            compress_ratio, norm_eps, rotary_dim, rows_are_slots=True, meta=meta,
         )
     )
     completed, complete, _, _, ring, tags = update(
@@ -403,7 +413,8 @@ def _stacked_writes(pool, rows, norms, tables, layers, positions, trig, starts, 
     dcp_kw = {"dcp": compressed_dcp} if compressed_dcp is not None else {}
     pair, write, mask, vals = jax.vmap(
         lambda keys, done, table: compressed_pairs(
-            pool, keys, done, req, logical, starts, context, table, compress_ratio, 0, **dcp_kw
+            pool, keys, done, req, logical, starts, context, table, compress_ratio, 0,
+            meta=meta, **dcp_kw,
         )
     )(completed, complete, jnp.stack([t[2] for t in tables]))
     layer_pairs = pool.shape[1] // (2 * compress_ratio)
