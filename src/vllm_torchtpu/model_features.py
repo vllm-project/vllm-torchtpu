@@ -307,6 +307,25 @@ class SharedFeatures:
     # hits.
     qsa_dcp_fine_prefix_seq_tail: bool = False
 
+    # Engine core: count a Mamba prefix hit's evictable blocks from its tail
+    # instead of scanning every entry (core/kv_coord_replay.py). Exact; host-
+    # only.
+    # Off by default: timed only on Qwen4Exp's many Mamba align groups; the
+    # coordinator path it replaces is vLLM's.
+    # TODO(DRZDONG): make it the default and remove this field once a TPU run of
+    # a second hybrid model shows identical block allocations and no regression.
+    kv_coord_tail_scan: bool = False
+
+    # Engine core: in the hybrid KV cache coordinator, run one Mamba align
+    # group of each same-spec set and skip the others for a request when that
+    # call changed nothing and their per-request state is verified identical.
+    # Exact; host-only.
+    # Off by default: timed only on Qwen4Exp's many Mamba align groups; the
+    # coordinator path it replaces is vLLM's.
+    # TODO(DRZDONG): make it the default and remove this field once a TPU run of
+    # a second hybrid model shows identical block allocations and no regression.
+    kv_coord_group_replay: bool = False
+
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):
             value = self.__dict__[field.name]
