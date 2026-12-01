@@ -564,10 +564,14 @@ class Eagle3Proposer:
             self._draft_tp_matches_target,
             materialize_if_mismatched=False,
         )
+        if envs.VLLM_TPU_MTP_EMBED_FC_TABLE and not envs.VLLM_TPU_MTP_REPLICATED_EMBED:
+            raise ValueError(
+                "VLLM_TPU_MTP_EMBED_FC_TABLE needs VLLM_TPU_MTP_REPLICATED_EMBED=1"
+            )
         if envs.VLLM_TPU_MTP_REPLICATED_EMBED:
             inner = getattr(self.draft_model, "model", None)
             replicate = getattr(inner, "replicate_embedding", None)
-            if replicate is None or not replicate():
+            if replicate is None or not replicate(envs.VLLM_TPU_MTP_EMBED_FC_TABLE):
                 raise ValueError(
                     "VLLM_TPU_MTP_REPLICATED_EMBED needs a Qwen4Exp MTP draft whose "
                     "vocab-parallel embedding holds the vocabulary in rank order"

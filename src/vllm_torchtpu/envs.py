@@ -469,6 +469,7 @@ if TYPE_CHECKING:
     VLLM_TPU_DRAFT_CARRY_SHARD_ARGMAX: bool = False
     VLLM_TPU_DRAFT_LM_HEAD_FP8: bool = False
     VLLM_TPU_MTP_REPLICATED_EMBED: bool = False
+    VLLM_TPU_MTP_EMBED_FC_TABLE: bool = False
     VLLM_TPU_MTP_DRAFT_ROWS: bool = False
     VLLM_TPU_MTP_DRAFT_DECODE_ROWS: bool = False
     VLLM_TPU_MTP_DRAFT_PADDING_MASK: bool = False
@@ -2981,6 +2982,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # vocab x hidden BF16 of HBM per rank) instead of the vocab-parallel lookup and
     # its TP all-reduce in every draft step. Same values.
     "VLLM_TPU_MTP_REPLICATED_EMBED": env_bool("VLLM_TPU_MTP_REPLICATED_EMBED"),
+    # With VLLM_TPU_MTP_REPLICATED_EMBED: the replicated table holds each token's
+    # `fc_embedding(pre_fc_norm_embedding(row))`, computed once after load, so a draft
+    # step's token input is one row gather (no norm, no fc matmul). Row-local math
+    # computed in another batch shape: may round differently (draft tokens only).
+    "VLLM_TPU_MTP_EMBED_FC_TABLE": env_bool("VLLM_TPU_MTP_EMBED_FC_TABLE"),
     # MTP draft step 0 on a draft declaring `supports_draft_rows` (Qwen4Exp):
     # write the draft layer's caches for every token of the target's step but
     # run attention, MoE and hyper-connections only at each request's last

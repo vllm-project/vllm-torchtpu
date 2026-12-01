@@ -180,13 +180,16 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
         # VLLM_TPU_MK_DRAFT: the whole draft step as one kernel call
         # (megakernel_runtime.qwen38_draft.MkDraft), attached by the MK driver.
         self.mk_draft: nn.Module | None = None
-        # VLLM_TPU_MTP_REPLICATED_EMBED: [vocab, H], set by `replicate_embedding`.
+        # VLLM_TPU_MTP_REPLICATED_EMBED: [vocab, H], set by `replicate_embedding`;
+        # `embed_full_fc`: the rows already through pre_fc_norm and fc_embedding.
         self.embed_full: torch.Tensor | None
         self.register_buffer("embed_full", None, persistent=False)
+        self.embed_full_fc = False
 
-    def replicate_embedding(self) -> bool:
+    def replicate_embedding(self, fc_table: bool = False) -> bool:
         """Hold the whole (shared, vocab-parallel) embedding table on this rank as
-        `embed_full`, gathered once from every TP rank's shard. Returns whether it
+        `embed_full`, gathered once from every TP rank's shard; `fc_table`: hold each
+        row's `fc_embedding(pre_fc_norm_embedding(row))` instead. Returns whether it
         could: the shards must be the vocabulary in rank order, with no padding or
         added rows, and hold the values themselves (no quantization scales)."""
         from vllm.distributed import tensor_model_parallel_all_gather
@@ -206,12 +209,21 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
             full = tensor_model_parallel_all_gather(weight.contiguous(), dim=0)
         if full.shape[0] != vocab:
             return False
+        if fc_table:
+            chunk = 8192
+            norm, fc = self.pre_fc_norm_embedding, self.fc_embedding
+            with torch.no_grad():
+                full = torch.cat(
+                    [fc(norm(full[i : i + chunk])) for i in range(0, vocab, chunk)]
+                )
         self.register_buffer("embed_full", full, persistent=False)
+        self.embed_full_fc = fc_table
         return True
 
     def _embed(self, input_ids):
-        """The vocab-parallel embedding's values: the token's row, zero for an id
-        outside the vocabulary."""
+        """The vocab-parallel embedding's values (through pre_fc_norm and fc_embedding
+        when `embed_full_fc`): the token's row, zero for an id outside the
+        vocabulary."""
         if self.embed_full is None:
             return self.embed_tokens(input_ids)
         vocab = self.embed_full.shape[0]
@@ -224,7 +236,8 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
         """[T, hc*H] decoder input from the token and the previous hidden."""
         tokens = hidden_states.shape[0]
         embeds = self._embed(input_ids) if inputs_embeds is None else inputs_embeds
-        embeds = self.fc_embedding(self.pre_fc_norm_embedding(embeds))
+        if inputs_embeds is not None or not self.embed_full_fc:
+            embeds = self.fc_embedding(self.pre_fc_norm_embedding(embeds))
         hidden = self.pre_fc_norm_hidden(hidden_states)
         hidden = self.fc_hidden(hidden.reshape(tokens * self.hc_count, -1))
         hidden = hidden.reshape(tokens, self.hc_count, self.hidden_size)
