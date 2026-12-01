@@ -40,6 +40,7 @@ class _Sampler:
     apply_topk_topp) of each non-greedy one."""
 
     synthetic_mode = False
+    synthetic_conditional_rates = None
 
     def __init__(self):
         self.calls: list[tuple[int, int]] = []
@@ -72,9 +73,11 @@ def _runner():
         spec_bonus_and_target_logits=_logits,
         spec_gather_bonus_and_target_logits=_logits,
         _precompile_timed=lambda name: contextlib.nullcontext(),
-        # The greedy top-token verify and top-k candidate warmups are off.
+        # The greedy top-token verify, top-k candidate and model verify
+        # warmups are off.
         _greedy_head_owner=None,
         _topk_candidate_blocks=lambda: 0,
+        _spec_verify_sampler=None,
     )
     runner._spec_verify_bucket_reachable = functools.partial(
         TPUModelRunner._spec_verify_bucket_reachable, runner
@@ -215,6 +218,7 @@ def test_rotated_sweep_holds_no_collective(monkeypatch, synthetic, optional_path
         _hidden_states_dtype=torch.float32,
         device="cpu",
         _precompile_timed=lambda name: contextlib.nullcontext(),
+        _spec_verify_sampler=None,
     )
     runner.spec_bonus_and_target_logits = functools.partial(
         _recording(TPUModelRunner.spec_bonus_and_target_logits, graphs), None
@@ -317,3 +321,38 @@ def test_check_flags_an_op_outside_aten():
         torch.ones(2)
     )
     assert _ops_outside_aten(graphs[0]) == ["rotation_sweep_test.exchange.default"]
+
+
+class _ModelSampler:
+    """A model `spec_verify_sampler` recording each `precompile` call's
+    (num_tokens, num_reqs) and sampler variants."""
+
+    def __init__(self):
+        self.precompiles: list[tuple[int, int]] = []
+        self.variants: list[list[tuple[int, bool]]] = []
+
+    def sample(self, inputs):
+        raise AssertionError("the precompile sweep never samples")
+
+    def precompile(self, inputs, sampler_variants):
+        self.precompiles.append(
+            (inputs.draft_token_ids.shape[0], inputs.bonus_logits_indices.shape[0])
+        )
+        self.variants.append(list(sampler_variants))
+
+
+@pytest.mark.parametrize("blocks", [0, 2])
+def test_sweep_precompiles_the_model_sampler_at_every_pair(monkeypatch, blocks):
+    """With a model `spec_verify_sampler` set, the sweep calls its
+    `precompile` once per (num_tokens, num_reqs) pair, in the sweep order,
+    with the runner's random sampler variants."""
+    monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda out: None)
+    monkeypatch.delenv(FLAG, raising=False)
+    runner, _ = _runner()
+    runner._topk_candidate_blocks = lambda: blocks
+    model_sampler = _ModelSampler()
+    runner._spec_verify_sampler = model_sampler
+    TPUModelRunner._precompile_rejection_sampler(runner)  # type: ignore[arg-type]
+    assert model_sampler.precompiles == PAIRS
+    want = list(random_sampler_variants(blocks))
+    assert model_sampler.variants == [want] * len(PAIRS)
