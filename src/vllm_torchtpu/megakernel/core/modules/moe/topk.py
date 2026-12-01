@@ -95,7 +95,10 @@ def route_topk(
     E, ER, TOPK = mp.E, mp.ER, mp.TOPK
     ids = jnp.zeros((MR, 128), I32)
     if mp.topk_packed:
-        kb = lax.bitcast_convert_type(jnp.maximum(choice, FLT_MIN), I32)
+        # Clamp +inf to FLT_MAX so OR-ing lane bits never turns 0x7F800000 into NaN.
+        kb = lax.bitcast_convert_type(
+            jnp.clip(choice, FLT_MIN, jnp.finfo(F32).max), I32
+        )
         key = lax.bitcast_convert_type((kb & ~EM) | (EM - lane_e8), F32)
         if mp.topk_lanes and E % 128 == 0 and MR <= 128 and TOPK <= 128:
             ids_l, sel = topk_rows_on_lanes(key, TOPK, EM, need_ids=not VEC)

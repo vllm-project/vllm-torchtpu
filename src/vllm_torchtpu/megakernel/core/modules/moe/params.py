@@ -93,7 +93,7 @@ class MoETunables:
     NUMERICS: ClassVar[dict[str, NumericsClass]] = {
         "pipe": "approx",  # single-tile expert pipelining
         "topk": "approx",  # packed-key top-k
-        "ecopy_opt": "approx",  # redundant-expert dispatch policy
+        "ecopy_opt": "exact",  # redundant-expert dedup (proved bit-identical to 0)
         "moe_group_rows": "exact",  # paired expert-ring releases (scheduling)
         "pipe_ep": "approx",  # EP expert software pipeline
         "r2_direct_store": "approx",  # `=` instead of zero-fill + `+=` (signed zero)
@@ -235,7 +235,7 @@ def derive_moe_params(
     te = t13 + t2
     nbe = tiles.nbe
     nss = 3 + (nbe - 1) // te
-    pipe = tt.pipe and t13 == 1 and t2 == 1
+    pipe = tt.pipe and t13 == 1 and t2 == 1 and nbe >= te
     pipe_ep = tt.pipe_ep and not pipe and t13 == 2 * t2 and nbe >= te and nbe % te == 0
     n_moe = plan.nt["router"] + plan.nt["sh13"] + plan.nt["sh2"]
     lazy_moe = tiles.lazy and n_moe <= tiles.nbd
