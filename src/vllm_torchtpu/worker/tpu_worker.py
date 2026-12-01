@@ -51,7 +51,7 @@ from vllm.v1 import utils as vllm_utils
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
 
-from vllm_torchtpu import envs, profiler_trace, utils
+from vllm_torchtpu import envs, model_features, profiler_trace, utils
 from vllm_torchtpu.compilation import helper_cache
 from vllm_torchtpu.distributed.pcp_rank_order import pcp_topology_order
 from vllm_torchtpu.layers.adapter.attention import TPU_STR_DTYPE_TO_TORCH_DTYPE
@@ -974,6 +974,13 @@ class TPUWorker(WorkerBase):
         freeze_gc_heap()
         maybe_attach_gc_debug_callback()
         _release_free_host_heap()
+        if model_features.current().envs_freeze:
+            # Last: the environment is final once warmup is over.
+            from vllm_torchtpu.envs_freeze import freeze_reads
+
+            freeze_reads()
+            if self.rank == 0:
+                logger.info("envs freeze: env reads are kept after warmup")
         return CompilationTimes(language_model=compilation_time, encoder=0.0)
 
     def reload_kernels(self, modules: list[str] | None = None) -> dict:
