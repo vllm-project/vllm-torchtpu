@@ -144,7 +144,7 @@ def _to_bytes(values: jax.Array) -> jax.Array:
 
 
 def _from_bytes(
-    data: jax.Array, dtype: jnp.dtype, item_shape: tuple[int, ...]
+    data: jax.Array, dtype: jax.typing.DTypeLike, item_shape: tuple[int, ...]
 ) -> jax.Array:
     shaped = data.reshape(data.shape[0], *item_shape, jnp.dtype(dtype).itemsize)
     return jax.lax.bitcast_convert_type(shaped, dtype)
