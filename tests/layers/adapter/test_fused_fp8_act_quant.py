@@ -105,6 +105,13 @@ def test_pick_bm_respects_alignment_and_vmem_budget():
     assert mod._pick_bm(12, 5120, 14) == 0
     # Huge width that cannot fit even bm=8 in 24 MiB returns 0
     assert mod._pick_bm(256, 262144, 18) == 0
+    # 1-D scale used whenever bm is a positive multiple of 128; 2-D fallback otherwise
+    assert mod._scale_shape(128, 128) == (128,)
+    assert mod._scale_shape(256, 256) == (256,)
+    assert mod._scale_shape(16384, 256) == (16384,)
+    assert mod._scale_shape(64, 64) == (64, 1)
+    assert mod._scale_shape(192, 64) == (192, 1)
+    assert mod._scale_shape(16, 0) == (16, 1)
 
 
 def test_min_rows_env_override(monkeypatch):

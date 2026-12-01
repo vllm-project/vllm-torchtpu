@@ -101,6 +101,20 @@ def _pick_bm(num_rows: int, width: int, bytes_per_elem: int) -> int:
     return 0
 
 
+def _use_1d_scale(bm: int) -> bool:
+    return bm > 0 and bm % _COL_ALIGN == 0
+
+
+def _scale_shape(num_rows: int, bm: int) -> tuple[int, ...]:
+    return (num_rows,) if _use_1d_scale(bm) else (num_rows, 1)
+
+
+def _scale_spec(bm: int) -> pl.BlockSpec:
+    if _use_1d_scale(bm):
+        return pl.BlockSpec((bm,), lambda i: (i,))
+    return pl.BlockSpec((bm, 1), lambda i: (i, 0))
+
+
 def _silu_mul_fp8_quant_jax(gate_up: jax.Array) -> tuple[jax.Array, jax.Array]:
     num_rows, twice_inter = gate_up.shape
     inter = twice_inter // 2
@@ -110,6 +124,7 @@ def _silu_mul_fp8_quant_jax(gate_up: jax.Array) -> tuple[jax.Array, jax.Array]:
         raise ValueError(
             f"Unsupported shape {gate_up.shape} for fused_silu_mul_fp8_quant."
         )
+    scale_1d = _use_1d_scale(bm)
 
     def _kernel(g_ref, u_ref, xq_ref, sc_ref):
         g = g_ref[...].astype(jnp.float32)
@@ -121,13 +136,13 @@ def _silu_mul_fp8_quant_jax(gate_up: jax.Array) -> tuple[jax.Array, jax.Array]:
         xq_ref[...] = jnp.clip(act * (1.0 / sc), -_FP8_E4M3_MAX, _FP8_E4M3_MAX).astype(
             jnp.float8_e4m3fn
         )
-        sc_ref[...] = sc
+        sc_ref[...] = sc[:, 0] if scale_1d else sc
 
     return pl.pallas_call(
         _kernel,
         out_shape=(
             jax.ShapeDtypeStruct((num_rows, inter), jnp.float8_e4m3fn),
-            jax.ShapeDtypeStruct((num_rows, 1), jnp.float32),
+            jax.ShapeDtypeStruct(_scale_shape(num_rows, bm), jnp.float32),
         ),
         grid=(num_rows // bm,),
         in_specs=[
@@ -136,7 +151,7 @@ def _silu_mul_fp8_quant_jax(gate_up: jax.Array) -> tuple[jax.Array, jax.Array]:
         ],
         out_specs=[
             pl.BlockSpec((bm, inter), lambda i: (i, 0)),
-            pl.BlockSpec((bm, 1), lambda i: (i, 0)),
+            _scale_spec(bm),
         ],
         compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
     )(gate_up, gate_up)
@@ -157,10 +172,7 @@ def _add_rmsnorm_fp8_quant_jax(
             f"Unsupported shape {x.shape} for fused_add_rmsnorm_fp8_quant."
         )
     inv_hidden = 1.0 / float(hidden)
-    w_eff = (
-        (weight.astype(jnp.float32) + 1.0) if is_gemma else weight.astype(jnp.float32)
-    )
-    w_2d = jnp.broadcast_to(w_eff[None, :], (8, hidden))
+    scale_1d = _use_1d_scale(bm)
 
     def _kernel(x_ref, r_ref, w_ref, ro_ref, xq_ref, sc_ref):
         res_new = (
@@ -170,35 +182,38 @@ def _add_rmsnorm_fp8_quant_jax(
         rf = res_new.astype(jnp.float32)
         mean_sq = jnp.sum(rf * rf, axis=-1, keepdims=True) * inv_hidden
         inv_rms = jax.lax.rsqrt(mean_sq + eps)
-        y = (rf * inv_rms * w_ref[0:1, :]).astype(jnp.bfloat16).astype(jnp.float32)
+        wf = w_ref[...].astype(jnp.float32)
+        if is_gemma:
+            wf = wf + 1.0
+        y = (rf * inv_rms * wf[None, :]).astype(jnp.bfloat16).astype(jnp.float32)
         amax = jnp.max(jnp.abs(y), axis=-1, keepdims=True)
         sc = amax * _INV_FP8_E4M3_MAX
         sc = jnp.where(sc == 0.0, 1.0, sc)
         xq_ref[...] = jnp.clip(y * (1.0 / sc), -_FP8_E4M3_MAX, _FP8_E4M3_MAX).astype(
             jnp.float8_e4m3fn
         )
-        sc_ref[...] = sc
+        sc_ref[...] = sc[:, 0] if scale_1d else sc
 
     return pl.pallas_call(
         _kernel,
         out_shape=(
             jax.ShapeDtypeStruct((num_rows, hidden), jnp.bfloat16),
             jax.ShapeDtypeStruct((num_rows, hidden), jnp.float8_e4m3fn),
-            jax.ShapeDtypeStruct((num_rows, 1), jnp.float32),
+            jax.ShapeDtypeStruct(_scale_shape(num_rows, bm), jnp.float32),
         ),
         grid=(num_rows // bm,),
         in_specs=[
             pl.BlockSpec((bm, hidden), lambda i: (i, 0)),
             pl.BlockSpec((bm, hidden), lambda i: (i, 0)),
-            pl.BlockSpec((8, hidden), lambda i: (0, 0)),
+            pl.BlockSpec((hidden,), lambda i: (0,)),
         ],
         out_specs=[
             pl.BlockSpec((bm, hidden), lambda i: (i, 0)),
             pl.BlockSpec((bm, hidden), lambda i: (i, 0)),
-            pl.BlockSpec((bm, 1), lambda i: (i, 0)),
+            _scale_spec(bm),
         ],
         compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
-    )(x, residual, w_2d)
+    )(x, residual, weight)
 
 
 def _add_rmsnorm_bf16_and_fp8_quant_jax(
@@ -216,10 +231,7 @@ def _add_rmsnorm_bf16_and_fp8_quant_jax(
             f"Unsupported shape {x.shape} for fused_add_rmsnorm_bf16_and_fp8_quant."
         )
     inv_hidden = 1.0 / float(hidden)
-    w_eff = (
-        (weight.astype(jnp.float32) + 1.0) if is_gemma else weight.astype(jnp.float32)
-    )
-    w_2d = jnp.broadcast_to(w_eff[None, :], (8, hidden))
+    scale_1d = _use_1d_scale(bm)
 
     def _kernel(x_ref, r_ref, w_ref, ro_ref, y_ref, xq_ref, sc_ref):
         res_new = (
@@ -229,7 +241,10 @@ def _add_rmsnorm_bf16_and_fp8_quant_jax(
         rf = res_new.astype(jnp.float32)
         mean_sq = jnp.sum(rf * rf, axis=-1, keepdims=True) * inv_hidden
         inv_rms = jax.lax.rsqrt(mean_sq + eps)
-        y_bf = (rf * inv_rms * w_ref[0:1, :]).astype(jnp.bfloat16)
+        wf = w_ref[...].astype(jnp.float32)
+        if is_gemma:
+            wf = wf + 1.0
+        y_bf = (rf * inv_rms * wf[None, :]).astype(jnp.bfloat16)
         y_ref[...] = y_bf
         y = y_bf.astype(jnp.float32)
         amax = jnp.max(jnp.abs(y), axis=-1, keepdims=True)
@@ -238,7 +253,7 @@ def _add_rmsnorm_bf16_and_fp8_quant_jax(
         xq_ref[...] = jnp.clip(y * (1.0 / sc), -_FP8_E4M3_MAX, _FP8_E4M3_MAX).astype(
             jnp.float8_e4m3fn
         )
-        sc_ref[...] = sc
+        sc_ref[...] = sc[:, 0] if scale_1d else sc
 
     return pl.pallas_call(
         _kernel,
@@ -246,22 +261,22 @@ def _add_rmsnorm_bf16_and_fp8_quant_jax(
             jax.ShapeDtypeStruct((num_rows, hidden), jnp.bfloat16),
             jax.ShapeDtypeStruct((num_rows, hidden), jnp.bfloat16),
             jax.ShapeDtypeStruct((num_rows, hidden), jnp.float8_e4m3fn),
-            jax.ShapeDtypeStruct((num_rows, 1), jnp.float32),
+            jax.ShapeDtypeStruct(_scale_shape(num_rows, bm), jnp.float32),
         ),
         grid=(num_rows // bm,),
         in_specs=[
             pl.BlockSpec((bm, hidden), lambda i: (i, 0)),
             pl.BlockSpec((bm, hidden), lambda i: (i, 0)),
-            pl.BlockSpec((8, hidden), lambda i: (0, 0)),
+            pl.BlockSpec((hidden,), lambda i: (0,)),
         ],
         out_specs=[
             pl.BlockSpec((bm, hidden), lambda i: (i, 0)),
             pl.BlockSpec((bm, hidden), lambda i: (i, 0)),
             pl.BlockSpec((bm, hidden), lambda i: (i, 0)),
-            pl.BlockSpec((bm, 1), lambda i: (i, 0)),
+            _scale_spec(bm),
         ],
         compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
-    )(x, residual, w_2d)
+    )(x, residual, weight)
 
 
 def _rmsnorm_gated_fp8_quant_jax(
@@ -285,50 +300,55 @@ def _rmsnorm_gated_fp8_quant_jax(
             f"Unsupported shape {x.shape} for fused_rmsnorm_gated_fp8_quant."
         )
     inv_d = 1.0 / float(head_dim)
-    w_tiled = jnp.tile(weight.astype(jnp.float32), num_heads)
-    w_2d = jnp.broadcast_to(w_tiled[None, :], (8, width))
+    scale_1d = _use_1d_scale(bm)
 
     def _kernel(x_ref, z_ref, w_ref, xq_ref, sc_ref):
         xf = x_ref[...].astype(jnp.float32)
         zf = z_ref[...].astype(jnp.float32)
-        wf = w_ref[0:1, :]
+        wh = w_ref[...].astype(jnp.float32)[None, :]
         sz = zf * jax.nn.sigmoid(zf)
         xsq = xf * xf
-        inv_rms_parts = []
+        parts = []
         for h in range(num_heads):
             s = h * head_dim
             msq = jnp.sum(xsq[:, s : s + head_dim], axis=-1, keepdims=True) * inv_d
-            inv_rms_parts.append(
-                jnp.broadcast_to(jax.lax.rsqrt(msq + eps), (bm, head_dim))
+            parts.append(
+                (
+                    xf[:, s : s + head_dim]
+                    * jax.lax.rsqrt(msq + eps)
+                    * wh
+                    * sz[:, s : s + head_dim]
+                )
+                .astype(jnp.bfloat16)
+                .astype(jnp.float32)
             )
-        inv_rms = jnp.concatenate(inv_rms_parts, axis=-1)
-        y = (xf * inv_rms * wf * sz).astype(jnp.bfloat16).astype(jnp.float32)
+        y = jnp.concatenate(parts, axis=-1)
         amax = jnp.max(jnp.abs(y), axis=-1, keepdims=True)
         sc = amax * _INV_FP8_E4M3_MAX
         sc = jnp.where(sc == 0.0, 1.0, sc)
         xq_ref[...] = jnp.clip(y / sc, -_FP8_E4M3_MAX, _FP8_E4M3_MAX).astype(
             jnp.float8_e4m3fn
         )
-        sc_ref[...] = sc
+        sc_ref[...] = sc[:, 0] if scale_1d else sc
 
     return pl.pallas_call(
         _kernel,
         out_shape=(
             jax.ShapeDtypeStruct((num_rows, width), jnp.float8_e4m3fn),
-            jax.ShapeDtypeStruct((num_rows, 1), jnp.float32),
+            jax.ShapeDtypeStruct(_scale_shape(num_rows, bm), jnp.float32),
         ),
         grid=(num_rows // bm,),
         in_specs=[
             pl.BlockSpec((bm, width), lambda i: (i, 0)),
             pl.BlockSpec((bm, width), lambda i: (i, 0)),
-            pl.BlockSpec((8, width), lambda i: (0, 0)),
+            pl.BlockSpec((head_dim,), lambda i: (0,)),
         ],
         out_specs=[
             pl.BlockSpec((bm, width), lambda i: (i, 0)),
-            pl.BlockSpec((bm, 1), lambda i: (i, 0)),
+            _scale_spec(bm),
         ],
         compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
-    )(x, z, w_2d)
+    )(x, z, weight)
 
 
 def _sigmoid_gate_fp8_quant_jax(
@@ -342,6 +362,7 @@ def _sigmoid_gate_fp8_quant_jax(
         raise ValueError(
             f"Unsupported shape {attn_out.shape} for fused_sigmoid_gate_fp8_quant."
         )
+    scale_1d = _use_1d_scale(bm)
 
     def _kernel(a_ref, g_ref, xq_ref, sc_ref):
         af = a_ref[...].astype(jnp.float32)
@@ -355,13 +376,13 @@ def _sigmoid_gate_fp8_quant_jax(
         xq_ref[...] = jnp.clip(y / sc, -_FP8_E4M3_MAX, _FP8_E4M3_MAX).astype(
             jnp.float8_e4m3fn
         )
-        sc_ref[...] = sc
+        sc_ref[...] = sc[:, 0] if scale_1d else sc
 
     return pl.pallas_call(
         _kernel,
         out_shape=(
             jax.ShapeDtypeStruct((num_rows, width), jnp.float8_e4m3fn),
-            jax.ShapeDtypeStruct((num_rows, 1), jnp.float32),
+            jax.ShapeDtypeStruct(_scale_shape(num_rows, bm), jnp.float32),
         ),
         grid=(num_rows // bm,),
         in_specs=[
@@ -370,7 +391,7 @@ def _sigmoid_gate_fp8_quant_jax(
         ],
         out_specs=[
             pl.BlockSpec((bm, width), lambda i: (i, 0)),
-            pl.BlockSpec((bm, 1), lambda i: (i, 0)),
+            _scale_spec(bm),
         ],
         compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
     )(attn_out, gate)
@@ -388,6 +409,8 @@ def _fp8_dot_prequant_jax(
         dimension_numbers=(((1,), (0,)), ((), ())),
         preferred_element_type=jnp.float32,
     )
+    if x_scale.ndim == 1:
+        x_scale = jnp.expand_dims(x_scale, 1)
     out = out * x_scale * jnp.expand_dims(w_scale, 0)
     return out.astype(jnp.bfloat16)
 
@@ -412,13 +435,17 @@ def _get_silu_mul_op() -> Callable[..., Any]:
 
         def _fake(gate_up: torch.Tensor):
             m, twice_i = gate_up.shape
+            inter = twice_i // 2
+            bm = _pick_bm(m, inter, 10)
             return (
                 torch.empty(
-                    (m, twice_i // 2),
+                    (m, inter),
                     dtype=torch.float8_e4m3fn,
                     device=gate_up.device,
                 ),
-                torch.empty((m, 1), dtype=torch.float32, device=gate_up.device),
+                torch.empty(
+                    _scale_shape(m, bm), dtype=torch.float32, device=gate_up.device
+                ),
             )
 
         op.register_fake(_fake)
@@ -446,10 +473,11 @@ def _get_add_rmsnorm_op() -> Callable[..., Any]:
         ):
             del residual, weight, eps, is_gemma
             m, h = x.shape
+            bm = _pick_bm(m, h, 14)
             return (
                 torch.empty((m, h), dtype=torch.bfloat16, device=x.device),
                 torch.empty((m, h), dtype=torch.float8_e4m3fn, device=x.device),
-                torch.empty((m, 1), dtype=torch.float32, device=x.device),
+                torch.empty(_scale_shape(m, bm), dtype=torch.float32, device=x.device),
             )
 
         op.register_fake(_fake)
@@ -478,11 +506,12 @@ def _get_add_rmsnorm_bf16_op() -> Callable[..., Any]:
         ):
             del residual, weight, eps, is_gemma
             m, h = x.shape
+            bm = _pick_bm(m, h, 18)
             return (
                 torch.empty((m, h), dtype=torch.bfloat16, device=x.device),
                 torch.empty((m, h), dtype=torch.bfloat16, device=x.device),
                 torch.empty((m, h), dtype=torch.float8_e4m3fn, device=x.device),
-                torch.empty((m, 1), dtype=torch.float32, device=x.device),
+                torch.empty(_scale_shape(m, bm), dtype=torch.float32, device=x.device),
             )
 
         op.register_fake(_fake)
@@ -509,9 +538,10 @@ def _get_rmsnorm_gated_op() -> Callable[..., Any]:
         ):
             del z, weight, eps
             m, k = x.shape
+            bm = _pick_bm(m, k, 10)
             return (
                 torch.empty((m, k), dtype=torch.float8_e4m3fn, device=x.device),
-                torch.empty((m, 1), dtype=torch.float32, device=x.device),
+                torch.empty(_scale_shape(m, bm), dtype=torch.float32, device=x.device),
             )
 
         op.register_fake(_fake)
@@ -533,9 +563,12 @@ def _get_sigmoid_gate_op() -> Callable[..., Any]:
         def _fake(attn_out: torch.Tensor, gate: torch.Tensor):
             del gate
             m, k = attn_out.shape
+            bm = _pick_bm(m, k, 10)
             return (
                 torch.empty((m, k), dtype=torch.float8_e4m3fn, device=attn_out.device),
-                torch.empty((m, 1), dtype=torch.float32, device=attn_out.device),
+                torch.empty(
+                    _scale_shape(m, bm), dtype=torch.float32, device=attn_out.device
+                ),
             )
 
         op.register_fake(_fake)
