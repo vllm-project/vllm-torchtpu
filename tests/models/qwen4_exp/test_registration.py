@@ -11,8 +11,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""models/qwen4_exp register(): the base registration, then the experimental
-tier's hand-off."""
+"""models/qwen4_exp register(): the experimental tier serves the Qwen4Exp
+architectures, registered by path without importing it."""
 
 from unittest import mock
 
@@ -20,29 +20,33 @@ from vllm.model_executor.models import ModelRegistry
 from vllm.model_executor.models.config import MODELS_CONFIG_MAP
 
 import vllm_torchtpu.models.qwen4_exp as pkg
-from vllm_torchtpu.models.qwen4_exp.config import TPUQwen4ExpConfig
-from vllm_torchtpu.models.qwen4_exp.experimental import hooks
+from vllm_torchtpu.runner import model_runner_registry
 
 _ARCHS = ("Qwen4ExpForCausalLM", "Qwen4ExpForConditionalGeneration")
+_EXP = "vllm_torchtpu.models.qwen4_exp.experimental"
 
 
-def test_register_base_then_experimental():
-    order = []
+def test_register_serves_the_experimental_tier():
     with (
-        mock.patch.object(
-            ModelRegistry,
-            "register_model",
-            side_effect=lambda arch, _: order.append(("base", arch)),
-        ),
+        mock.patch.object(ModelRegistry, "register_model") as register_model,
         mock.patch.dict(MODELS_CONFIG_MAP),
-        mock.patch.object(
-            hooks, "register", side_effect=lambda: order.append(("hooks", None))
-        ),
+        mock.patch.dict(model_runner_registry._RUNNERS),
     ):
         pkg.register()
-        for arch in _ARCHS:
-            assert MODELS_CONFIG_MAP[arch] is TPUQwen4ExpConfig
-    assert order == [("base", arch) for arch in _ARCHS] + [("hooks", None)]
+        hooks = {arch: MODELS_CONFIG_MAP[arch] for arch in _ARCHS}
+        runners = {arch: model_runner_registry._RUNNERS[arch] for arch in _ARCHS}
+    registered = {call.args[0]: call.args[1] for call in register_model.call_args_list}
+    assert registered == {
+        **{arch: f"{_EXP}.model:Qwen4ExpForCausalLM" for arch in _ARCHS},
+        "Qwen4ExpMTP": f"{_EXP}.mtp:Qwen4ExpMTP",
+    }
+    assert set(runners.values()) == {f"{_EXP}.runner.runner:Qwen38Runner"}
+    # The config hook runs the experimental config hook.
+    with mock.patch(
+        f"{_EXP}.config.TPUQwen4ExpConfig.verify_and_update_config"
+    ) as verify:
+        hooks[_ARCHS[0]].verify_and_update_config("cfg")
+    verify.assert_called_once_with("cfg")
 
 
 def test_register_models_leaves_qwen4_exp_to_its_directory():
