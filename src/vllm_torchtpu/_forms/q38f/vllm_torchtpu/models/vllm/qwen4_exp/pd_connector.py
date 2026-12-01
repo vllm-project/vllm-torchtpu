@@ -150,12 +150,22 @@ class Qwen4ExpRaidenConnector(TPURaidenConnector):
                 "Qwen PD pipeline stages produce only, at TP1, with "
                 "TPU_RAIDEN_POOL_TAGS_PER_LAYER=1 on both peers"
             )
-        from .pd_staging import draft_hold_enabled, draft_kv_enabled
+        from .pd_staging import draft_cache_enabled, draft_hold_enabled, draft_kv_enabled
 
         if draft_hold_enabled() and not draft_kv_enabled():
             raise ValueError(
                 "QWEN4_EXP_PD_DRAFT_HOLD=1 holds the F2 producer's MTP draft blocks; "
                 "it needs QWEN4_EXP_PD_DRAFT_KV=1 on both legs"
+            )
+        # q38 DKV-E: parse (and refuse an invalid value or conflict) at start.
+        # v1 caches draft KV on the b3 producer only (design s3.6).
+        if draft_cache_enabled() and (
+            vllm_config.kv_transfer_config is not None
+            and vllm_config.kv_transfer_config.is_kv_producer
+        ):
+            raise ValueError(
+                "QWEN4_EXP_PD_DRAFT_CACHE=1 on a q38f producer: v1 caches the F2 "
+                "draft KV only on the b3 producer form (Q38_FORM=b3)"
             )
         if envs.TPU_KV_RESHARD_TRANSPORT != "raiden":
             raise ValueError("Qwen PD requires the Raiden Stage-3 transport")
@@ -235,7 +245,7 @@ class Qwen4ExpRaidenConnector(TPURaidenConnector):
         load metadata to the staging repack, which zero-fills the draft rows
         the producer never computed (pd_staging.StagedConsumer.draft_zero_end).
         Absent, it is 0."""
-        from .pd_staging import draft_kv_enabled, published_hit_tokens
+        from .pd_staging import draft_kv_enabled, published_draft_tokens, published_hit_tokens
 
         scheduler = getattr(self, "connector_scheduler", None)
         if scheduler is None or not draft_kv_enabled():
@@ -244,6 +254,9 @@ class Qwen4ExpRaidenConnector(TPURaidenConnector):
         if meta is not None and hasattr(meta, "src_cached_tokens"):
             meta.src_cached_tokens = published_hit_tokens(request.kv_transfer_params)
             self._count_published_skip(request, meta.src_cached_tokens)
+            if hasattr(meta, "src_draft_tokens"):
+                # q38 DKV-E: min(Dp, Hp) with QWEN4_EXP_PD_DRAFT_CACHE on, else 0.
+                meta.src_draft_tokens = published_draft_tokens(request.kv_transfer_params)
 
     def _count_published_skip(self, request, zero_end: int) -> None:
         """Decode: count the F2-HOLD producer's published draft skip next to its
@@ -957,6 +970,7 @@ class Qwen4ExpRaidenWorker(TPURaidenConnectorWorker):
             tp_group,
             skip_tokens=int(getattr(req_meta, "skip_tokens", 0) or 0),
             draft_zero_until=int(getattr(req_meta, "src_cached_tokens", 0) or 0),
+            draft_cached_until=int(getattr(req_meta, "src_draft_tokens", 0) or 0),
         )
         if not ok:
             # The load parks and is re-attempted each step until room frees
@@ -1006,6 +1020,7 @@ class Qwen4ExpRaidenWorker(TPURaidenConnectorWorker):
             skip_tokens=int(getattr(req_meta, "skip_tokens", 0) or 0),
             reduced_free=reduced_free,
             draft_zero_until=int(getattr(req_meta, "src_cached_tokens", 0) or 0),
+            draft_cached_until=int(getattr(req_meta, "src_draft_tokens", 0) or 0),
         )
 
     def s3a_reserve(self, req_meta, reduced_free) -> bool:
@@ -1021,6 +1036,7 @@ class Qwen4ExpRaidenWorker(TPURaidenConnectorWorker):
             skip_tokens=int(getattr(req_meta, "skip_tokens", 0) or 0),
             reduced_free=reduced_free,
             draft_zero_until=int(getattr(req_meta, "src_cached_tokens", 0) or 0),
+            draft_cached_until=int(getattr(req_meta, "src_draft_tokens", 0) or 0),
         )
 
     def _stage3_destination_pages_needed(self, req_meta) -> int:
@@ -1043,6 +1059,7 @@ class Qwen4ExpRaidenWorker(TPURaidenConnectorWorker):
             dict(staging.skips),
             dict(getattr(staging, "tokens", {})),
             dict(staging.__dict__.get("draft_zero", {})),
+            dict(staging.__dict__.get("draft_cached", {})),
         )
 
     def _stage3_admission_restore(self, saved) -> None:
@@ -1062,6 +1079,10 @@ class Qwen4ExpRaidenWorker(TPURaidenConnectorWorker):
             draft_zero = staging.__dict__.setdefault("draft_zero", {})
             draft_zero.clear()
             draft_zero.update(saved[4])
+        if len(saved) > 5:  # q38 DKV-E
+            draft_cached = staging.__dict__.setdefault("draft_cached", {})
+            draft_cached.clear()
+            draft_cached.update(saved[5])
 
     def _stage3_finish_destination(self, destination_req_id, ok) -> None:
         staging = getattr(self, "_staging", None)
@@ -1229,7 +1250,7 @@ class Qwen4ExpRaidenWorker(TPURaidenConnectorWorker):
         return self._raiden_transfer_engine
 
     def _collect_pd_semantics(self, runner) -> dict[str, Any]:
-        from .pd_staging import draft_hold_enabled, draft_kv_enabled
+        from .pd_staging import draft_cache_enabled, draft_hold_enabled, draft_kv_enabled
 
         model = runner.model_adapter.cache.model
         if model.pd_gdn_qk_pair_layout != envs.TPU_GDN_CONV_QK_PAIR_LAYOUT:
@@ -1284,6 +1305,10 @@ class Qwen4ExpRaidenWorker(TPURaidenConnectorWorker):
                 # producer registers for its draft's pages below each hit, so
                 # it must match too. Present only when on.
                 **({"mtp_draft_hold": True} if draft_hold_enabled() else {}),
+                # QWEN4_EXP_PD_DRAFT_CACHE (q38 DKV-E): the producer caches its
+                # draft KV and publishes Dp, which only an E decode reads, so a
+                # one-sided flag fails the handshake. Present only when on.
+                **({"mtp_draft_cache": True} if draft_cache_enabled() else {}),
             ),
         )
         records: list[Any] = [None] * group.world_size
