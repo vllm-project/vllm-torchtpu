@@ -66,6 +66,7 @@ def _setup(monkeypatch, pages, topk, block_tokens):
         (96, 96, 3, 2048, True),  # pages of more than ITEM_TOKENS tokens; a query pair
         (96, 90, 12, 32, False),  # three grid steps (blocks)
         (80, 80, 12, 32, False),  # blocks padded to whole steps
+        (288, 280, 12, 2048, True),  # queries past whole 256-token query blocks
     ],
 )
 def test_page_major_matches_dense_reference(

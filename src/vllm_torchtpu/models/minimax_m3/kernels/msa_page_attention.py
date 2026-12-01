@@ -103,9 +103,9 @@ def plan(keys, local_key, local_limit, page_size, num_keys):
     the slots of the page the token sees (its `local_limit` on its local page,
     else the whole page). A repeated pair (a key twice in a token's row adds
     nothing) and the words past the valid pairs name the padding token
-    (`num_tokens`). ``item_end[i]`` is the end of an item starting at pair ``i``: of its key
-    run, at most `ITEM_TOKENS` on; the
-    valid pairs ``starts[0] .. starts[1] - 1`` (the rest sort last)."""
+    (`num_tokens`). ``item_end[i]`` is the end of an item that starts at pair
+    ``i``: its key run's, at most `ITEM_TOKENS` on. The valid pairs are
+    ``starts[0] .. starts[1] - 1`` (the rest sort last)."""
     num_tokens, topk = keys.shape
     if num_tokens > 1 << _TOKEN_BITS or _bits(num_keys) + _TOKEN_BITS > 31:
         raise ValueError(f"{num_tokens} tokens over {num_keys} page keys do not pack")
@@ -149,7 +149,7 @@ def _kernel(
     q_hbm_ref,  # [T, H, D] token-major, scaled
     kv_hbm_ref,  # [pages, S / p, p, G * 2D]
     *refs,  # [scale pages], [earlier blocks' out (aliased)], out (HBM), lse,
-    # q, acc, sums, page ring, semaphores, [scale ring, semaphores]
+    # q, acc ([values | sums]), page ring, semaphores, [scale ring, semaphores]
     head: int,
     key_bits: int,
     fp4_rows: tuple[int, int] | None,
@@ -323,7 +323,9 @@ def _kernel(
     block_rows = block_tokens * num_heads
     chunks = next(c for c in (_OUT_CHUNKS, 4, 2, 1) if block_rows % (c * _LANES) == 0)
     chunk_rows = block_rows // chunks
-    sum_rows = next(r for r in (_SUM_ROWS, 1024, 512, 256, _LANES) if chunk_rows % r == 0)
+    sum_rows = next(
+        r for r in (_SUM_ROWS, 1024, 512, 256, _LANES) if chunk_rows % r == 0
+    )
     out_at = pl.multiple_of(b * block_rows, block_rows)
 
     def out_copy(c):
