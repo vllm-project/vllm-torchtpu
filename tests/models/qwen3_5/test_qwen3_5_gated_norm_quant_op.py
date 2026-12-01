@@ -230,30 +230,6 @@ def test_install_if_supported_routes_a_supported_model(make_gdn_attention, host_
     assert attention.fused_output_projection is not None
 
 
-@pytest.mark.parametrize("measured", [True, False])
-def test_install_if_supported_routes_the_measured_value_heads_only(
-    make_gdn_attention, host_ops, measured
-):
-    """With ``value_heads`` (``route_measured_model`` passes
-    ``hooks.GDN_VALUE_HEADS``, the 397B legs' counts), a layer
-    whose value heads per device are not listed keeps RMSNormGated + linear,
-    whose output is main's, unchanged."""
-    attention = _loaded_gdn(make_gdn_attention, host_ops)
-    heads = attention.num_v_heads // attention.tp_size
-    core, z = _gdn_outputs(attention)
-    normed = rearrange(attention.norm(core, z), "... h d -> ... (h d)")
-    want, _ = attention.out_proj(normed)
-    routed = gated_norm_quant_op.install_if_supported(
-        torch.nn.ModuleList([attention]),
-        value_heads={heads} if measured else {heads + 1},
-    )
-    assert routed == int(measured)
-    assert (attention.fused_output_projection is not None) is measured
-    if not measured:
-        got = attention._apply_output_projection(core, z, core.shape[0])
-        assert torch.equal(got, want)
-
-
 def test_install_if_supported_skips_a_model_without_gdn(host_ops):
     assert gated_norm_quant_op.install_if_supported(torch.nn.Linear(2, 2)) == 0
 
@@ -401,46 +377,42 @@ def _model_config(architectures, shape):
     )
 
 
-RULE_CASES = [
-    (None, None, "7x", False),
-    (["Qwen3NextForCausalLM"], SHAPE_397B, "7x", False),
-    (["Qwen3_5ForConditionalGeneration"], SHAPE_397B, "7x", False),
-    (QWEN35, SHAPE_35B, "7x", False),
-    (QWEN35, {**SHAPE_397B, "num_experts": 256}, "7x", False),
-    (QWEN35, SHAPE_397B, "v6e", False),
-    (QWEN35, SHAPE_397B, None, False),
-    (QWEN35, SHAPE_397B, "7x", True),
-]
-
-
-@pytest.mark.parametrize("architectures, shape, chip, routed", RULE_CASES)
-def test_loaded_models_route_where_measured_only(
-    monkeypatch, architectures, shape, chip, routed
-):
-    monkeypatch.setattr(hooks, "_chip_family", lambda: chip)
+@pytest.mark.parametrize("on", [True, False])
+def test_a_loaded_model_routes_when_the_engines_rule_holds(monkeypatch, on):
+    """The loader's routing reads the rule from the engine config the model is
+    loaded under and routes only when it holds."""
+    engine = object()
+    monkeypatch.setattr(gated_norm_quant_op, "get_current_vllm_config", lambda: engine)
+    rule = Mock(return_value=on)
+    monkeypatch.setattr(hooks, "fused_gdn_norm_quant", rule)
     install = Mock(return_value=3)
     monkeypatch.setattr(gated_norm_quant_op, "install_if_supported", install)
     model = torch.nn.Linear(2, 2)
-    model_config = (
-        None if architectures is None else _model_config(architectures, shape)
-    )
-    got = gated_norm_quant_op.route_measured_model(model, model_config)
-    if routed:
-        install.assert_called_once_with(model, value_heads=hooks.GDN_VALUE_HEADS)
+    got = gated_norm_quant_op.route_loaded_model(model)
+    rule.assert_called_once_with(engine)
+    if on:
+        install.assert_called_once_with(model)
         assert got == 3
     else:
         install.assert_not_called()
         assert got == 0
 
 
-@pytest.mark.parametrize("architectures, shape, chip, installs", RULE_CASES)
-def test_the_rule_installs_the_routing_where_measured_only(
-    monkeypatch, architectures, shape, chip, installs
+@pytest.mark.parametrize(
+    "architectures, shape, installs",
+    [
+        (None, None, False),
+        (["Qwen3NextForCausalLM"], SHAPE_397B, False),
+        (QWEN35, SHAPE_35B, True),
+        (QWEN35, SHAPE_397B, True),
+    ],
+)
+def test_the_patch_installs_the_routing_for_qwen3_5_engines_only(
+    monkeypatch, architectures, shape, installs
 ):
-    """The registered patch: the measured engine installs the post-load GDN
-    routing and completes (None); any other config installs nothing and stays
+    """The registered patch installs the post-load routing in every Qwen3.5
+    engine and completes (None); any other config installs nothing and stays
     eligible for the next stage (False)."""
-    monkeypatch.setattr(hooks, "_chip_family", lambda: chip)
     after_loading = Mock()
     monkeypatch.setattr(gated_norm_quant_op, "install_after_loading", after_loading)
     model_config = (
@@ -449,6 +421,39 @@ def test_the_rule_installs_the_routing_where_measured_only(
     got = hooks.maybe_install_fused_gdn_norm_quant(model_config)
     assert got is (None if installs else False)
     assert after_loading.called is installs
+
+
+def _entry_decode_leg(lora):
+    """A validation entry's decode leg (397B on TPU7x, TP8 + DCP4), with or
+    without LoRA, as the rule reads it."""
+    return SimpleNamespace(
+        model_config=_model_config(QWEN35, SHAPE_397B),
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=8,
+            prefill_context_parallel_size=1,
+            decode_context_parallel_size=4,
+        ),
+        kv_transfer_config=SimpleNamespace(kv_role="kv_consumer"),
+        lora_config=SimpleNamespace(max_loras=1) if lora else None,
+        additional_config={},
+    )
+
+
+@pytest.mark.parametrize("lora", [False, True])
+def test_a_lora_engine_keeps_rmsnormgated_and_out_proj(
+    make_gdn_attention, host_ops, monkeypatch, lora
+):
+    """On an entry's decode leg the loaded GDN layer is routed; with LoRA it
+    keeps RMSNormGated + out_proj, because the fused projection would skip the
+    LoRA layer vLLM wraps around out_proj after loading."""
+    monkeypatch.setattr(hooks, "_chip_family", lambda: "7x")
+    attention = _loaded_gdn(make_gdn_attention, host_ops)
+    engine = _entry_decode_leg(lora)
+    monkeypatch.setattr(gated_norm_quant_op, "get_current_vllm_config", lambda: engine)
+    routed = gated_norm_quant_op.route_loaded_model(torch.nn.ModuleList([attention]))
+    assert routed == (0 if lora else 1)
+    expected = None if lora else gated_norm_quant_op.output_projection
+    assert attention.fused_output_projection is expected
 
 
 def test_the_loader_routes_every_model_after_its_weights_are_processed(monkeypatch):
@@ -462,8 +467,8 @@ def test_the_loader_routes_every_model_after_its_weights_are_processed(monkeypat
     monkeypatch.setattr(base_loader, "process_weights_after_loading", process)
     monkeypatch.setattr(
         gated_norm_quant_op,
-        "route_measured_model",
-        lambda model, model_config: calls.append(("route", model, model_config)),
+        "route_loaded_model",
+        lambda model: calls.append(("route", model)),
     )
     gated_norm_quant_op.install_after_loading()
     wrapped = base_loader.process_weights_after_loading
@@ -471,10 +476,7 @@ def test_the_loader_routes_every_model_after_its_weights_are_processed(monkeypat
     assert base_loader.process_weights_after_loading is wrapped
     model, model_config, device = object(), object(), torch.device("cpu")
     base_loader.process_weights_after_loading(model, model_config, device)
-    assert calls == [
-        ("process", model, model_config, device),
-        ("route", model, model_config),
-    ]
+    assert calls == [("process", model, model_config, device), ("route", model)]
 
 
 def test_vllms_loader_calls_the_post_processing_by_its_module_name():
@@ -483,44 +485,3 @@ def test_vllms_loader_calls_the_post_processing_by_its_module_name():
     tracing decorator)."""
     load_model = inspect.unwrap(base_loader.BaseModelLoader.load_model)
     assert "process_weights_after_loading" in load_model.__code__.co_names
-
-
-def _gdn_layer(num_v_heads, tp_size):
-    layer = Mock(spec=gated_norm_quant_op.QwenGatedDeltaNetAttention)
-    layer.num_v_heads, layer.tp_size, layer.prefix = num_v_heads, tp_size, "gdn"
-    return layer
-
-
-@pytest.mark.parametrize(
-    "num_v_heads, tp_size, routed",
-    [
-        (64, 1, True),
-        (64, 2, True),
-        (64, 8, True),
-        # The 397B at TP4: not routed.
-        (64, 4, False),
-        # Qwen3.5-35B-A3B (32 value heads) at TP1 and TP4: routed by the value
-        # heads alone; at TP2: not routed.
-        (32, 1, True),
-        (32, 4, True),
-        (32, 2, False),
-    ],
-)
-def test_install_if_supported_checks_only_the_value_heads(
-    monkeypatch, num_v_heads, tp_size, routed
-):
-    """The value-head check alone (the model rule above keeps the 35B out:
-    its TP1 and TP4 layers have the 397B's TP2 and TP8 head counts)."""
-    monkeypatch.setattr(gated_norm_quant_op, "unsupported_reason", lambda layer: None)
-    install = Mock(return_value=1)
-    monkeypatch.setattr(gated_norm_quant_op, "install", install)
-    layer = _gdn_layer(num_v_heads, tp_size)
-    model = SimpleNamespace(modules=lambda: iter([layer]))
-    got = gated_norm_quant_op.install_if_supported(
-        model, value_heads=hooks.GDN_VALUE_HEADS
-    )
-    assert got == int(routed)
-    assert install.called is routed
-    # Without value_heads (install's other callers) the heads do not matter.
-    install.reset_mock()
-    assert gated_norm_quant_op.install_if_supported(model) == 1

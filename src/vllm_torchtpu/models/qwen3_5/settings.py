@@ -55,6 +55,17 @@ class Qwen35Settings:
     """The Qwen3.5 settings of one engine. Fields are added by the change that
     implements them; keep them sorted by name."""
 
+    fused_gdn_norm_quant: bool | None = None
+    """Compute every GDN layer's gated RMS norm and its out_proj's per-token
+    FP8 quantization in one Pallas kernel and run the FP8 matmul on its rows
+    (``ops/gated_norm_quant_op.py``) instead of ``RMSNormGated`` followed by
+    the FP8 linear. Unset, it is on exactly on the validation entries' legs
+    and off elsewhere (``hooks.fused_gdn_norm_quant``); an engine with LoRA
+    keeps it off, since the fused projection never calls ``out_proj`` and so
+    would drop the adapter vLLM wraps around it. ``true`` turns it on for any
+    Qwen3.5 engine whose GDN layers all allow it (and is refused with LoRA);
+    ``false`` turns it off."""
+
     fused_qk_norm_rope: bool | None = None
     """Run the gated q split, the per-head q/k RMS norms and the partial NeoX
     rope of every attention layer (``Qwen3NextAttention``, the MTP draft's

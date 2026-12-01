@@ -13,10 +13,11 @@
 # limitations under the License.
 """GDN output projection with the gated norm and fp8 quantization fused.
 
-Where the kernel was measured (the Qwen3.5 rule,
-``hooks.maybe_install_fused_gdn_norm_quant``), :func:`install_after_loading`
-has vLLM's loader call :func:`route_measured_model` on every model it
-finishes, which calls :func:`install_if_supported`. :func:`install` checks
+In a Qwen3.5 engine (``hooks.maybe_install_fused_gdn_norm_quant``),
+:func:`install_after_loading` has vLLM's loader call
+:func:`route_loaded_model` on every model it finishes, which calls
+:func:`install_if_supported` where the Qwen3.5 rule turns the kernel on
+(``hooks.fused_gdn_norm_quant``). :func:`install` checks
 every gated-delta-net layer and sets its ``fused_output_projection`` to
 :func:`output_projection`: one kernel produces the out-proj's fp8 rows and
 scales from the GDN output and the gate, and the fp8 matmul runs on them,
@@ -24,12 +25,13 @@ instead of ``RMSNormGated`` followed by the fp8 linear.
 """
 
 import functools
-from collections.abc import Callable, Collection
+from collections.abc import Callable
 from typing import cast
 
 import jax
 import torch
 from torch_tpu._internal import pallas
+from vllm.config import get_current_vllm_config
 from vllm.distributed import tensor_model_parallel_all_reduce
 from vllm.model_executor.layers.layernorm import RMSNormGated
 from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
@@ -39,7 +41,7 @@ from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
 from vllm_torchtpu.layers.adapter import linear_common
 from vllm_torchtpu.layers.adapter.linear_common import WEIGHT_FLIPPED_ATTR
 from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.models.qwen3_5 import hooks, settings
+from vllm_torchtpu.models.qwen3_5 import hooks
 from vllm_torchtpu.models.qwen3_5.kernels import gated_norm_quant as gnq
 
 logger = init_logger(__name__)
@@ -157,17 +159,13 @@ def install(model: torch.nn.Module) -> int:
     return len(layers)
 
 
-def install_if_supported(
-    model: torch.nn.Module, value_heads: Collection[int] | None = None
-) -> int:
+def install_if_supported(model: torch.nn.Module) -> int:
     """:func:`install` when every gated-delta-net layer can take the fused
     path, else nothing; the number of layers routed.
 
-    The Qwen3.5 rule's entry point. A model without GDN layers (a pipeline
-    stage or a draft without them), with a layer the kernel cannot serve
-    (for example a BF16 or block-scaled out_proj), or, when ``value_heads``
-    is given, with a layer whose value heads per device are not in it keeps
-    the ``RMSNormGated`` + linear path.
+    A model without GDN layers (a pipeline stage or a draft without them) or
+    with a layer the kernel cannot serve (for example a BF16 or block-scaled
+    out_proj) keeps the ``RMSNormGated`` + linear path.
     """
     layers = [
         module
@@ -178,10 +176,6 @@ def install_if_supported(
         return 0
     for layer in layers:
         reason = unsupported_reason(layer)
-        if reason is None and value_heads is not None:
-            heads = layer.num_v_heads // layer.tp_size
-            if heads not in value_heads:
-                reason = f"{heads} value heads per device were not measured"
         if reason is not None:
             logger.info(
                 "[GDN] Fused gated norm + FP8 quantization not used: %s: %s.",
@@ -192,22 +186,18 @@ def install_if_supported(
     return install(model)
 
 
-def route_measured_model(model: torch.nn.Module, model_config) -> int:
-    """Qwen3.5 rule: route the GDN output projections of a loaded model
-    through the fused kernel where it was measured (Qwen3.5-397B-A17B on
-    TPU7x, at the GDN value heads per device of its legs,
-    ``hooks.GDN_VALUE_HEADS``) and every GDN layer allows it. Other models,
-    other Qwen3.5 checkpoints (the MTP draft among them) and other devices
-    are untouched. Returns the number of layers routed."""
-    if getattr(model_config, "architectures", None) is None:
+def route_loaded_model(model: torch.nn.Module) -> int:
+    """Route the GDN output projections of a model vLLM's loader finished
+    through the fused kernel when the engine config it is loaded under turns
+    the kernel on (``hooks.fused_gdn_norm_quant``) and every GDN layer
+    allows it. Returns the number of layers routed."""
+    if not hooks.fused_gdn_norm_quant(get_current_vllm_config()):
         return 0
-    if not settings.is_qwen3_5(model_config) or not hooks._is_calibrated(model_config):
-        return 0
-    return install_if_supported(model, value_heads=hooks.GDN_VALUE_HEADS)
+    return install_if_supported(model)
 
 
 def install_after_loading() -> None:
-    """Call :func:`route_measured_model` on every model vLLM's loader builds,
+    """Call :func:`route_loaded_model` on every model vLLM's loader builds,
     right after its weights are processed into their runtime layout (the
     out_proj's FP8 weight, scales and (k, n) layout the fused path checks).
 
@@ -224,7 +214,7 @@ def install_after_loading() -> None:
     @functools.wraps(original)
     def process_weights_after_loading(model, model_config, target_device):
         result = original(model, model_config, target_device)
-        route_measured_model(model, model_config)
+        route_loaded_model(model)
         return result
 
     setattr(process_weights_after_loading, _INSTALLED_ATTR, True)

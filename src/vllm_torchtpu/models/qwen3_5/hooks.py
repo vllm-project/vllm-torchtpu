@@ -36,8 +36,10 @@ entries (``validation/``). Every other engine keeps main's behaviour.
   setting is unset, on exactly the validation entries' legs
   (:func:`is_fused_kernel_leg`) and off on every other engine.
 
-- The fused GDN gated norm + FP8 output projection: on Qwen3.5-397B-A17B on
-  TPU7x at the GDN value heads per device of TP1, TP2 and TP8.
+- The fused GDN gated norm + FP8 output projection (setting
+  ``fused_gdn_norm_quant``): when the setting is unset, on exactly the
+  validation entries' legs and off on every other engine and on any engine
+  with LoRA.
 
 The patches the Qwen3.5 kernels need are registered in ``patch_registry``
 from here as well (:func:`maybe_install_fused_qk_norm_rope`,
@@ -221,23 +223,52 @@ def maybe_install_fused_qk_norm_rope(model_config) -> bool | None:
     return None
 
 
-# Value heads per device of the 397B GDN layers at TP1, TP2 and TP8 (64 in all).
-GDN_VALUE_HEADS = frozenset({64, 32, 8})
+def fused_gdn_norm_quant(vllm_config: VllmConfig) -> bool:
+    """Whether the engine runs the fused GDN gated norm + FP8 output
+    projection (setting ``fused_gdn_norm_quant``; unset:
+    :func:`is_fused_kernel_leg`). An engine with LoRA does not: the fused
+    projection reads ``out_proj``'s weight and never calls ``out_proj``, so
+    the LoRA layer vLLM wraps around ``out_proj`` after loading would be
+    skipped without an error. Unset, the setting is then off; set to true, it
+    is refused."""
+    chosen = settings.get(vllm_config).fused_gdn_norm_quant
+    if vllm_config.lora_config is not None:
+        if chosen:
+            raise ValueError(
+                f"additional_config[{settings.SECTION!r}]"
+                "['fused_gdn_norm_quant'] is true, but the engine serves LoRA "
+                "adapters: the fused GDN output projection never calls "
+                "out_proj, so an adapter on out_proj would be dropped. Unset "
+                "it or serve without LoRA."
+            )
+        if chosen is None and settings.is_qwen3_5(vllm_config.model_config):
+            logger.info_once(
+                "Qwen3.5 fused GDN gated norm + FP8 output projection off: the "
+                "engine serves LoRA adapters, which the fused projection would "
+                "skip."
+            )
+        return False
+    return _fused_kernel_on(
+        vllm_config,
+        chosen,
+        "fused_gdn_norm_quant",
+        "fused GDN gated norm + FP8 output projection",
+    )
 
 
 def maybe_install_fused_gdn_norm_quant(model_config) -> bool | None:
-    """On the engine the fused GDN gated norm + FP8 output projection was
-    measured on (Qwen3.5-397B-A17B on TPU7x), route the GDN layers of every
-    model vLLM's loader finishes through it
-    (``ops/gated_norm_quant_op.install_after_loading``).
+    """Wrap vLLM's post-load processing for the fused GDN gated norm + FP8
+    output projection (``ops/gated_norm_quant_op.install_after_loading``) in
+    a Qwen3.5 engine. The wrapper is inert unless :func:`fused_gdn_norm_quant`
+    holds for the engine config a model is loaded under.
 
     Registered as a model-specific patch (``patch_registry``). Returns False
-    until such a model config is available, so other models, Qwen3-Next
+    until a Qwen3.5 model config is available, so other models, Qwen3-Next
     (which shares the GDN layer class) among them, never install it.
     """
     if getattr(model_config, "architectures", None) is None:
         return False
-    if not settings.is_qwen3_5(model_config) or not _is_calibrated(model_config):
+    if not settings.is_qwen3_5(model_config):
         return False
     # Imported here: the bridge imports this module for the rule.
     from vllm_torchtpu.models.qwen3_5.ops import gated_norm_quant_op as bridge

@@ -52,6 +52,7 @@ that needs it:
 
 | Setting | Type | Default | What it does |
 | --- | --- | --- | --- |
+| `fused_gdn_norm_quant` | bool or null | null: on on the validation entries' legs, off elsewhere and with LoRA | `true` computes the GDN layers' gated norm and the out_proj's FP8 quantization in one kernel and runs the FP8 matmul on its rows, on any Qwen3.5 engine (refused with LoRA); `false` keeps `RMSNormGated` and the FP8 linear. |
 | `fused_qk_norm_rope` | bool or null | null: on on the validation entries' legs, off elsewhere | `true` runs the attention layers' gated q split, q/k norms and rope as one kernel on any Qwen3.5 engine; `false` keeps vLLM's eager path. See [Fused kernels](#fused-kernels). |
 
 Each change that adds a setting adds its row here.
