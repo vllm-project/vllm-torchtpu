@@ -27,7 +27,7 @@ from vllm.model_executor.models.config import (
 from vllm.v1.kv_cache_interface import KVCacheSpec
 
 from vllm_torchtpu.gdn_pool_layout import unified_kv_layout_enabled_for_architecture
-from vllm_torchtpu.worker import cpu_pinning
+from vllm_torchtpu.worker import cpu_pinning, kv_budget_pin
 
 from . import envs, plan
 from .ple_host import host_available_memory
@@ -336,6 +336,10 @@ class TPUQwen4ExpConfig(VerifyAndUpdateConfig):
         # Served on every agentx config: each worker pinned to its chip's node
         # after warmup. A default only: the user can still set it to false.
         vllm_config.additional_config.setdefault(cpu_pinning.KEY, True)
+        # The served reference default: reuse a recorded KV budget within 1%
+        # so restarts keep the compile hash. VLLM_TPU_KV_BUDGET_PIN_TOLERANCE
+        # still overrides it.
+        vllm_config.additional_config.setdefault(kv_budget_pin.KEY, 0.01)
         if plan.value("PLE_CPU_OFFLOAD"):
             # Host PLE lookup stays eager; its device producer and decoder
             # consumers use the existing piecewise compilation backend.
