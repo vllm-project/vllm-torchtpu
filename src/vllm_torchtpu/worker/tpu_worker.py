@@ -949,6 +949,10 @@ class TPUWorker(WorkerBase):
         )
 
         install_post_warmup_compile_log()
+        # Warmup is over: steps from here on serve real requests.
+        from vllm_torchtpu import stall_watchdog
+
+        stall_watchdog.arm()
         if cpu_pinning.enabled(self.vllm_config):
             if self.parallel_config.numa_bind:
                 # The user bound the worker with --numa-bind; keep that.

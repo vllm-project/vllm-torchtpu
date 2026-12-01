@@ -240,6 +240,10 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_GIL_SWITCH_INTERVAL_US",
     # Logging only.
     "VLLM_TPU_LOG_POST_WARMUP_COMPILES",
+    # Stall diagnostics only (stall_watchdog.py, freeze_spy.py).
+    "VLLM_TPU_STALL_WATCHDOG_S",
+    "VLLM_TPU_LOOP_LAG_WATCHDOG_S",
+    "VLLM_TPU_FREEZE_PYSPY_S",
     "TORCH_TPU_TIER2_COMPILATION_CACHE",
     "TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT",
     # Reloads newly compiled executables from their serialized artifact to drop

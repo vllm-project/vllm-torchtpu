@@ -217,6 +217,9 @@ if TYPE_CHECKING:
     VLLM_TPU_ENVS_FREEZE: bool = False
     VLLM_TPU_GIL_SWITCH_INTERVAL_US: int = 0
     VLLM_TPU_LOG_POST_WARMUP_COMPILES: bool = False
+    VLLM_TPU_STALL_WATCHDOG_S: float = 0.0
+    VLLM_TPU_LOOP_LAG_WATCHDOG_S: float = 30.0
+    VLLM_TPU_FREEZE_PYSPY_S: float = 120.0
 
 
 def env_with_choices(
@@ -1377,6 +1380,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_LOG_POST_WARMUP_COMPILES": env_bool(
         "VLLM_TPU_LOG_POST_WARMUP_COMPILES", default=False
     ),
+    # Dump all processes' stacks when no step starts for N s with live
+    # requests (stall_watchdog.py; read directly there, registered here).
+    "VLLM_TPU_STALL_WATCHDOG_S": env_float("VLLM_TPU_STALL_WATCHDOG_S", 0.0),
+    # With the stall watchdog on: dump the API server's stacks when its event
+    # loop blocks for N s (stall_watchdog.py; read directly there).
+    "VLLM_TPU_LOOP_LAG_WATCHDOG_S": env_float("VLLM_TPU_LOOP_LAG_WATCHDOG_S", 30.0),
+    # With the stall watchdog on: an out-of-process monitor runs py-spy dump
+    # --native on the API server and its children when a heartbeat or progress
+    # stops for N s (freeze_spy.py; read directly there; 0 disables).
+    "VLLM_TPU_FREEZE_PYSPY_S": env_float("VLLM_TPU_FREEZE_PYSPY_S", 120.0),
 }
 
 
