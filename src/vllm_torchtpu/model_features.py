@@ -53,6 +53,14 @@ class SharedFeatures:
     is accepted for a ``float``; a ``bool`` only for a ``bool``).
     """
 
+    # API server: count a streamed response's reasoning tokens without re-
+    # parsing its tool calls (core/reasoning_count_patch.py).
+    # Off by default: it replaces a vLLM method, and only the Qwen3.8 reasoning and
+    # tool parsers are checked against the re-parse. TODO(https://github.com/vllm-
+    # project/vllm/issues/71723): remove once the pinned vLLM counts reasoning
+    # tokens without re-parsing tool calls.
+    reasoning_count_skip_tools: bool = False
+
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):
             value = self.__dict__[field.name]
