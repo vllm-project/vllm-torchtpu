@@ -242,6 +242,22 @@ def select_topk_indices(
 
         tile_rows = chunk_rows if use_pipeline else rows
 
+        tile_order = None
+        num_tiles = padded // tile_rows
+        if (
+            use_pipeline
+            and prefill_chunk_rows is None
+            and tokens <= page_table.shape[0] * query_tile
+            and 1 < num_tiles <= 3
+        ):
+            # Start the wave with the longest row first, so its SparseCore
+            # selection can overlap subsequent scores. Ties keep the first wave.
+            indices = jnp.arange(num_tiles)
+            longest = tile_lengths.reshape(num_tiles, tile_rows).max(axis=1).argmax()
+            tile_order = jnp.where(
+                indices == 0, longest, jnp.where(indices == longest, 0, indices)
+            )
+
         def select_tile(tile, scores, group):
             start = tile * tile_rows
             row_lengths = jax.lax.dynamic_slice_in_dim(tile_lengths, start, tile_rows)
@@ -254,7 +270,7 @@ def select_topk_indices(
         if blocks is not None:
             output = (output, jnp.full((padded, blocks.count), -1, jnp.int32))
         selected = pipeline_score_topk(
-            padded // tile_rows,
+            num_tiles,
             tile_rows,
             lambda start, group: score(start, tile_rows, group),
             select_tile,
@@ -266,6 +282,7 @@ def select_topk_indices(
                 or serial_padding != 0
             ),
             serial=not use_pipeline,
+            tile_order=tile_order,
         )
         if not use_pipeline:
             return jax.tree.map(lambda x: x[:tokens], selected)

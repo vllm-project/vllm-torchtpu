@@ -152,9 +152,10 @@ def test_decode_pipeline_with_serial_padding(requests, width, publish):
     table = jnp.zeros((requests, width // PAGE), jnp.int32)
     q = jnp.ones((rows, 32, 128), jnp.float8_e4m3fn)
     weights = jnp.ones((rows, 32), jnp.float32)
-    lengths = jnp.tile(
-        jnp.array([0, 1, 511, 512, 98304, width - 1], jnp.int32), requests
-    )
+    # Put the longest request in the last wave. The row-specific checks below
+    # also exercise restoration of token IDs and published block IDs.
+    lengths = jnp.tile(jnp.array([0, 1, 511, 512, 98304, 98305], jnp.int32), requests)
+    lengths = lengths.at[-1].set(width - 1)
     request_ids = jnp.repeat(jnp.arange(requests, dtype=jnp.int32), queries)
     offsets = jnp.arange(requests + 1, dtype=jnp.int32) * queries
     candidate_ids = jnp.full((rows, count), -1, jnp.int32)
