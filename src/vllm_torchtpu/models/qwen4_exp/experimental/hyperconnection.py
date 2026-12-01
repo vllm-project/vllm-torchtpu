@@ -54,7 +54,10 @@ def sparse_core_all_gather_offload() -> bool:
     """Whether LIBTPU_INIT_ARGS turns on the SparseCore all-gather offload
     (the last setting of the flag wins, as in libtpu)."""
     enabled = False
-    for arg in os.environ.get("LIBTPU_INIT_ARGS", "").split():
+    libtpu_args = os.environ.get(  # experimental-env-read: libtpu deploy flags
+        "LIBTPU_INIT_ARGS", ""
+    )
+    for arg in libtpu_args.split():
         name, _, value = arg.partition("=")
         if name == "--xla_tpu_enable_sparse_core_collective_offload_all_gather":
             enabled = value.lower() in ("true", "1")

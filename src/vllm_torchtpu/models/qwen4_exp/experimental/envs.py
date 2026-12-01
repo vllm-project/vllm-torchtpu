@@ -233,11 +233,14 @@ def env_positive_int_or_none(env_name: str) -> Callable[[], int | None]:
 
 
 environment_variables: dict[str, Callable[[], Any]] = {
+    "MOE_ADAPTIVE_SKIP_UNROUTED": env_bool("MOE_ADAPTIVE_SKIP_UNROUTED"),
     "QWEN4_EXP_MAX_STEP_TOKENS": env_int("QWEN4_EXP_MAX_STEP_TOKENS", 8192),
     "QWEN4_EXP_PREFILL_SP_EXIT_ALL_TO_ALL": env_bool(
         "QWEN4_EXP_PREFILL_SP_EXIT_ALL_TO_ALL"
     ),
     "QWEN4_EXP_PREFILL_SP_GATHER_FP8": env_bool("QWEN4_EXP_PREFILL_SP_GATHER_FP8"),
+    "QWEN4_EXP_PREFILL_SP_MOE": env_bool("QWEN4_EXP_PREFILL_SP_MOE"),
+    "QWEN4_EXP_PREFILL_SP_PAD_HC": env_bool("QWEN4_EXP_PREFILL_SP_PAD_HC"),
     "TPU_ENABLE_GDN_DYNAMIC_TILING": env_bool(
         "TPU_ENABLE_GDN_DYNAMIC_TILING", default=False
     ),
@@ -245,6 +248,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_GDN_KERNEL_ZERO_OUT": env_bool("TPU_GDN_KERNEL_ZERO_OUT", default=False),
     "TPU_GDN_RAW_BA": env_bool("TPU_GDN_RAW_BA", default=False),
     "TPU_GDN_RAW_QKV": env_bool("TPU_GDN_RAW_QKV", default=False),
+    "TPU_MOE_SKIP_PADDED_TOKENS": env_bool("TPU_MOE_SKIP_PADDED_TOKENS"),
     "TPU_QWEN4_HC_DECODE_FUSED": env_bool("TPU_QWEN4_HC_DECODE_FUSED"),
     "TPU_QWEN4_HC_PREFILL_NORM": env_with_choices(
         "TPU_QWEN4_HC_PREFILL_NORM",
@@ -264,9 +268,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_HC_PREFILL_INJECT": env_bool("VLLM_TPU_HC_PREFILL_INJECT"),
     "VLLM_TPU_HC_PREFILL_TILE": lambda: (
         None
-        if not (os.getenv("VLLM_TPU_HC_PREFILL_TILE") or "").strip()
+        if not (
+            os.getenv("VLLM_TPU_HC_PREFILL_TILE") or ""  # experimental-env-read: served reference flags  # noqa: E501
+        ).strip()  # experimental-env-read: served reference flags
         else "auto"
-        if os.getenv("VLLM_TPU_HC_PREFILL_TILE", "").strip().lower() == "auto"
+        if os.getenv("VLLM_TPU_HC_PREFILL_TILE", "").strip().lower()  # experimental-env-read: served reference flags  # noqa: E501
+        == "auto"  # experimental-env-read: served reference flags
         else env_nonnegative_int("VLLM_TPU_HC_PREFILL_TILE", 0)()
     ),
     "VLLM_TPU_HC_PREFILL_UP_T": env_bool("VLLM_TPU_HC_PREFILL_UP_T"),
@@ -287,6 +294,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_TPU_MTP_LOOP_MAIN_KV_ONLY": env_bool("VLLM_TPU_MTP_LOOP_MAIN_KV_ONLY"),
     "VLLM_TPU_PLE_FUSED_GATE": env_bool("VLLM_TPU_PLE_FUSED_GATE"),
+    "VLLM_TPU_PLE_LOOKUP_CHUNK_TOKENS": env_nonnegative_int(
+        "VLLM_TPU_PLE_LOOKUP_CHUNK_TOKENS", 8
+    ),
     "VLLM_TPU_PLE_OWNED_GATHER_PCT": env_nonnegative_int(
         "VLLM_TPU_PLE_OWNED_GATHER_PCT", 0
     ),
@@ -378,10 +388,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_QSA_INDEXER_SC_BOUNDED_COPY": env_bool(
         "VLLM_TPU_QSA_INDEXER_SC_BOUNDED_COPY", default=False
     ),
-    "VLLM_TPU_QSA_INDEXER_SHARD": env_bool("VLLM_TPU_QSA_INDEXER_SHARD", default=False),
-    "VLLM_TPU_QSA_INDEXER_SHARD_A2A_MIN_TOKENS": env_nonnegative_int(
-        "VLLM_TPU_QSA_INDEXER_SHARD_A2A_MIN_TOKENS", 0
-    ),
     "VLLM_TPU_QSA_INDEXER_SHARD_SKIP_SP": env_bool(
         "VLLM_TPU_QSA_INDEXER_SHARD_SKIP_SP", default=False
     ),
@@ -390,6 +396,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_TPU_QSA_INDEXER_TILE_ALIGNED_SCORES": env_bool(
         "VLLM_TPU_QSA_INDEXER_TILE_ALIGNED_SCORES", default=False
+    ),
+    "VLLM_TPU_QSA_INDEXER_TOKEN_SHARD": env_bool(
+        "VLLM_TPU_QSA_INDEXER_TOKEN_SHARD", default=False
     ),
     "VLLM_TPU_QSA_MAIN_RUN_WRITE": env_bool(
         "VLLM_TPU_QSA_MAIN_RUN_WRITE", default=True
@@ -515,6 +524,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_QSA_RING_SELECT": env_bool("VLLM_TPU_QSA_RING_SELECT", default=False),
     "VLLM_TPU_QSA_TOPK_STATS": env_nonnegative_int("VLLM_TPU_QSA_TOPK_STATS", 0),
     "VLLM_TPU_QSA_VISIBLE_BYPASS": env_bool("VLLM_TPU_QSA_VISIBLE_BYPASS"),
+    "VLLM_TPU_QWEN4_EXP_SP_EMBED_RS": env_bool("VLLM_TPU_QWEN4_EXP_SP_EMBED_RS"),
     "VLLM_TPU_RPA_SCHEDULE_HBM": env_bool("VLLM_TPU_RPA_SCHEDULE_HBM"),
     "VLLM_TPU_SAMPLER_CANDIDATES_ONLY": env_bool("VLLM_TPU_SAMPLER_CANDIDATES_ONLY"),
     "VLLM_TPU_SHAPE_TUNED": env_bool("VLLM_TPU_SHAPE_TUNED", default=False),

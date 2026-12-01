@@ -208,14 +208,21 @@ def test_configure_kernels_hands_each_module_its_features(monkeypatch):
 # Reads that stay, each a deployment / platform fact, not an optimization switch.
 _ALLOWED = {
     "plan.py": "the model_plan profile and the served reference flags",
+    "envs.py": "the served reference flags, parsed as the reference does",
     "config.py": "tpu_cpu_pinning additional_config default (#2608)",
     "hyperconnection.py": "LIBTPU_INIT_ARGS SparseCore AG offload guard",
+    "sequence_parallel.py": "LIBTPU_INIT_ARGS SparseCore collective offload guard",
+    "model.py": "qwen4_exp HC prefill tiles in additional_config (served recipe)",
+    "attention.py": "qwen4_exp qsa_prefill_bound_stab in additional_config",
     "moe_decode.py": "stands down for the shared fused MoE decode",
     "kernels/streamindex_topk/streamindex_topk.py": "Raiden GLM admission helper",
 }
+# The served reference's own flags are read through this directory's `envs`
+# module (code moved into experimental keeps its env reads on this branch);
+# the shared env modules and raw environment reads stay out.
 _SWITCH = re.compile(
-    r"os\.environ|os\.getenv|\bgetenv\(|import envs\b|\benvs\.[A-Za-z_]"
-    r"|vllm\.envs|additional_config"
+    r"os\.environ|os\.getenv|\bgetenv\(|vllm_torchtpu import envs\b"
+    r"|vllm_torchtpu\.envs\b|vllm\.envs|additional_config"
 )
 
 

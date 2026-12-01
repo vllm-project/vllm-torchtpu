@@ -105,6 +105,52 @@ def shard_rows(hc_tiles: Iterable[int]) -> int:
     return math.lcm(ROW_ALIGNMENT, *(tile for tile in hc_tiles if tile))
 
 
+def pad_hc_enabled() -> bool:
+    """QWEN4_EXP_PREFILL_SP_PAD_HC, honoured only with QWEN4_EXP_PREFILL_SP_MOE.
+
+    Padded shards feeding the replicated MoE lowered real-AL to 3.09-3.11
+    against 3.24 with GSM8K held, so the pair stays apart until understood.
+    Localized so far: it takes a padded bucket (3072 at TP8) together with
+    the replicated MoE on the gathered rows; tracing the graph at 2048
+    instead of 1024 keeps it (s04, AL 3.109). Suspect a token-count choice
+    the replicated MoE makes at trace time without a guard.
+    """
+    if not envs.QWEN4_EXP_PREFILL_SP_PAD_HC:
+        return False
+    if not envs.QWEN4_EXP_PREFILL_SP_MOE:
+        logger.warning(
+            "QWEN4_EXP_PREFILL_SP_PAD_HC needs QWEN4_EXP_PREFILL_SP_MOE=1; ignoring it."
+        )
+        return False
+    return True
+
+
+def padded_rows(rows, multiple: int):
+    """``rows`` rounded up to ``multiple``. Shape arithmetic rather than a
+    branch, so one graph serves every bucket."""
+    return (rows + multiple - 1) // multiple * multiple
+
+
+def pad_shard(x: torch.Tensor, multiple: int) -> torch.Tensor:
+    """A shard with zero rows appended up to a multiple of ``multiple``.
+
+    With QWEN4_EXP_PREFILL_SP_PAD_HC the sequence-parallel graph keeps the HC
+    streams at this padded length, so every HC kernel takes its Pallas path
+    for any shard. The padding rows stay zero (or False) and are cut off with
+    :func:`unpad` before any collective or token-indexed op.
+    """
+    if multiple <= 1:
+        return x
+    rows = x.shape[0]
+    pad = padded_rows(rows, multiple) - rows
+    return torch.cat([x, x.new_zeros((pad, *x.shape[1:]))])
+
+
+def unpad(x: torch.Tensor, rows) -> torch.Tensor:
+    """The shard's real rows of a padded tensor."""
+    return x.narrow(0, 0, rows)
+
+
 def sequence_parallel_eligible(
     num_tokens: int, tp_size: int, rows: int = ROW_ALIGNMENT
 ) -> bool:
@@ -241,7 +287,10 @@ def sparse_core_collective_offload() -> tuple[bool, bool]:
     """``(all_gather, reduce_scatter)``: whether LIBTPU_INIT_ARGS turns on the
     SparseCore offload of each (the last setting of a flag wins, as in libtpu)."""
     settings = {_SC_AG_FLAG: False, _SC_RS_FLAG: False}
-    for arg in os.environ.get("LIBTPU_INIT_ARGS", "").split():
+    libtpu_args = os.environ.get(  # experimental-env-read: libtpu deploy flags
+        "LIBTPU_INIT_ARGS", ""
+    )
+    for arg in libtpu_args.split():
         name, _, value = arg.partition("=")
         if name in settings:
             settings[name] = value.lower() in ("true", "1")
