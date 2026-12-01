@@ -20,6 +20,7 @@ from typing import Any, Literal, overload
 import torch
 from torch_tpu._internal import pallas
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.kernels.lse_rescale import lse_rescale_head_major
 
 
@@ -47,8 +48,6 @@ def _right_size_args() -> tuple[bool, ...]:
     module reads no settings). Flag off: no argument, so the op's four-argument
     call. It reads no tensor: the backbone traces with the token dim symbolic,
     and the kernel checks its own static token count against its table."""
-    from vllm_torchtpu import envs
-
     return (True,) if envs.TPU_LSE_RESCALE_RIGHT_SIZE else ()
 
 

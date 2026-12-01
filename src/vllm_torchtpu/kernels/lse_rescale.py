@@ -59,11 +59,14 @@ def lse_rescale_head_major(
 
     Args:
       output: `[T, H, D]`, a rank's partial attention output.
-      lse: `[T, H]` f32, its log-sum-exp; merged_lse: the same over every rank.
+      lse: `[T, H]` f32, its log-sum-exp.
+      merged_lse: `[T, H]` f32, the log-sum-exp over every rank.
       out_dtype: dtype name of the result.
       right_size: size the scoped VMEM limit to the blocks instead of 3/4 of
         VMEM, if the token count is in LSE_RESCALE_RIGHT_SIZE_TOKENS.
-    Returns `[H, T, D]` in `out_dtype`.
+
+    Returns:
+      `[H, T, D]` in `out_dtype`.
     """
     tokens, heads, dim = output.shape
     dtype = jnp.dtype(out_dtype)
