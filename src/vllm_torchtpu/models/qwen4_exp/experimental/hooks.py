@@ -55,6 +55,10 @@ def register_runtime() -> None:
     from vllm_torchtpu.runner.model_adapters import register_model_adapter
 
     register_model_adapter(QWEN4_EXP_ARCHITECTURES, _make_adapter)
+    # The adapter's metadata walk re-packs block tables by BlockTable version.
+    from .runner.metadata import _install_block_table_version
+
+    _install_block_table_version()
 
     # The MTP draft runs on this directory's copy of the EAGLE/MTP proposer.
     from vllm_torchtpu.spec_decode.proposer_registry import register_draft_proposer
