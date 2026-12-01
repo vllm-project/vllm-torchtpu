@@ -1153,7 +1153,8 @@ class TpuPlatform(Platform):
         )
         if not added:
             return
-        # TODO: vLLM's CoreEngineActorManager (vllm/v1/engine/utils.py) calls
+        # TODO(https://github.com/vllm-project/vllm/issues/71165): vLLM's
+        # CoreEngineActorManager (vllm/v1/engine/utils.py) calls
         # get_env_vars_to_copy without `current_platform.additional_env_vars`,
         # which its `additional_vars` parameter exists for. Once the pinned
         # vLLM passes the platform's names there, pass them that way and drop
