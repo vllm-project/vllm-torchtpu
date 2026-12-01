@@ -142,3 +142,65 @@ def test_reference_catches_a_wrong_order():
     kw = dict(init_blocks=1, local_blocks=2, rank=0, dcp=4)
     got, base = _both(scores, pos, 4, **kw)
     assert not np.array_equal(got[:, TOPK - 1 :: -1], base[:, :TOPK])
+
+
+def test_slot_candidates_live_rows():
+    """With `live_rows` the live rows match; the others pick (-inf, -1)."""
+    scores, pos = _inputs(400, 256, dcp=4, seed=5)
+    kw = dict(init_blocks=1, local_blocks=2, rank=2, dcp=4)
+    live = 150
+    got = np.asarray(
+        msa_dcp.decode_candidates_packed(
+            jnp.asarray(scores[:, None, :]),
+            jnp.asarray(pos),
+            block_size=BLOCK_SIZE,
+            topk=TOPK,
+            depth=6,
+            live_rows=jnp.int32(live),
+            interpret=True,
+            **kw,
+        )
+    )
+    np.testing.assert_array_equal(got[:live], _reference(scores[:live], pos[:live], **kw))
+    assert np.all(got[live:, :TOPK] == -np.inf) and np.all(got[live:, TOPK:] == -1)
+
+
+# ---- TPU_MINIMAX_M3_DCP_CANDIDATES_TILES: picks in the block-scores tiles.
+
+
+def _write_and_candidates(monkeypatch, slots, tiles, dcp, ctx, ties, pad, rank, seed):
+    import test_msa_index_split as split
+
+    monkeypatch.setenv("TPU_MINIMAX_M3_DCP_CANDIDATES_SLOTS", str(slots))
+    monkeypatch.setenv("TPU_MINIMAX_M3_DCP_CANDIDATES_TILES", "1" if tiles else "0")
+    rng = np.random.default_rng(seed)
+    g = dcp // 2
+    T, num_pages, (sl, tb, cu, dist) = split._step(rng, dcp, ctx)
+    T += pad  # padding tokens after the last request
+    iq = jnp.asarray(rng.standard_normal((T, g, split.D)), jnp.bfloat16)
+    k = jnp.asarray(rng.standard_normal((T, g, split.D)), jnp.bfloat16)
+    ik = jnp.asarray(rng.standard_normal((T, split.D)), jnp.bfloat16)
+    kv, idx, sc = split._caches(rng, num_pages, g, ties)
+    out = msa_dcp.msa_write_and_candidates_dcp(
+        k, k, iq, ik, kv, idx, sl, tb, cu, dist, rank=rank, scale_cache=sc,
+        topk=TOPK, init_blocks=1, local_blocks=1, dcp=dcp, interpret=True,
+    )  # fmt: skip
+    return np.asarray(out[-1])
+
+
+@pytest.mark.parametrize(
+    "dcp,ctx,ties,pad,rank",
+    [
+        (2, [3000, 9000, 700, 5000], False, 0, 0),  # one KV head per rank
+        (2, [6000, 2500], True, 8, 1),  # equal pages (ties), padding tokens
+        (4, [9000, 4100, 12000], False, 8, 0),  # two KV heads, padding tokens
+        (4, [300, 20000], True, 0, 3),  # a context of fewer than topk blocks
+    ],
+)
+def test_tile_candidates_bitwise(monkeypatch, dcp, ctx, ties, pad, rank):
+    seed = dcp * 10 + len(ctx) + rank
+    args = (dcp, ctx, ties, pad, rank, seed)
+    base = _write_and_candidates(monkeypatch, 0, False, *args)
+    got = _write_and_candidates(monkeypatch, 6, True, *args)
+    np.testing.assert_array_equal(got.view(np.uint32), base.view(np.uint32))
+    assert np.isfinite(got[:, :TOPK]).any()

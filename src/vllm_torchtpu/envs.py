@@ -351,6 +351,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_NORM_WEIGHT_HOIST: bool = False
     TPU_MINIMAX_M3_DCP_MERGE_KERNEL_MIN_CANDIDATES: int = 64
     TPU_MINIMAX_M3_DCP_CANDIDATES_SLOTS: int = 0
+    TPU_MINIMAX_M3_DCP_CANDIDATES_TILES: bool = False
     TPU_MINIMAX_M3_DCP_HP_PREFILL_CONFIG: str = ""
     TPU_MINIMAX_M3_DCP_HP_ROUND_FACTOR: int = 1
     TPU_MINIMAX_M3_DCP_HP_ROW_SPLIT: bool = False
@@ -2383,6 +2384,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # fastest at c48/c64 decode shapes (j-c7551a68: -17..-34% per call).
     "TPU_MINIMAX_M3_DCP_CANDIDATES_SLOTS": env_nonnegative_int(
         "TPU_MINIMAX_M3_DCP_CANDIDATES_SLOTS", 0
+    ),
+    # With TPU_MINIMAX_M3_DCP_CANDIDATES_SLOTS > 0: the decode candidates
+    # pick in the block-scores kernel's token-major tile rows and gather the
+    # picks to token order (`msa_dcp._decode_tile_candidates`), instead of
+    # gathering the [G * T, P] f32 scores first. Same candidates bit for bit.
+    "TPU_MINIMAX_M3_DCP_CANDIDATES_TILES": env_bool(
+        "TPU_MINIMAX_M3_DCP_CANDIDATES_TILES", default=False
     ),
     # MiniMax M3 head-parallel DCP prefill attention (`msa_dcp_heads`, steps of
     # at least 2,048 tokens at DCP 8) kernel config, "<block_q>:<pages per
