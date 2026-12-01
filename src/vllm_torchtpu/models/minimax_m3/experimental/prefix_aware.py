@@ -62,6 +62,15 @@ class SiblingHoldScheduler(PrefixAwareScheduler):
             logger.info(
                 "PrefixAwareScheduler: sibling hold on (max %.1fs)", self._sib_max_s
             )
+        if envs.TPU_SKIP_UNREAD_CACHED_TOKEN_IDS:
+            # The reference (vLLM 0.32) dropped from CachedRequestData the
+            # all_token_ids of requests without output tokens that the previous
+            # step did not schedule (a paced prefill's later chunks). vLLM 0.34
+            # sends no all_token_ids at all, so the flag has nothing to drop.
+            logger.info(
+                "TPU_SKIP_UNREAD_CACHED_TOKEN_IDS=1: CachedRequestData carries "
+                "no all_token_ids on this vLLM; nothing to skip."
+            )
 
     def _handle_blocked_waiting_request(self, request: Request) -> bool:
         ready = super()._handle_blocked_waiting_request(request)

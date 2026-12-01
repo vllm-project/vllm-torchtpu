@@ -578,6 +578,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_SKIP_DEVICE_SAMPLING_METADATA": env_bool(
         "TPU_SKIP_DEVICE_SAMPLING_METADATA", default=False
     ),
+    "TPU_SKIP_UNREAD_CACHED_TOKEN_IDS": env_bool(
+        "TPU_SKIP_UNREAD_CACHED_TOKEN_IDS", default=False
+    ),
     "TPU_SPEC_GLUE_FUSION": env_bool("TPU_SPEC_GLUE_FUSION", default=False),
     "TPU_SPEC_PRECOMPILE_SAMPLER_VARIANTS": env_str(
         "TPU_SPEC_PRECOMPILE_SAMPLER_VARIANTS", ""
