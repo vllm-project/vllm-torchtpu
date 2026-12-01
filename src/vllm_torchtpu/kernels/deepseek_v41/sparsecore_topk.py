@@ -36,6 +36,7 @@ from vllm_torchtpu.kernels.deepseek_v4.sparsecore_topk import (
     _align_to,
     _cdiv,
     _cdiv_dyn,
+    SC_TILE_WORDS,
     _pick_partition,
     pipeline_buffer_count,
 )
@@ -652,8 +653,14 @@ def _sc_cand_gather_topk_body(
     p_pad: int = 0,
     blk_per_page: int = 32,
     page_size: int = 256,
+    ping_pong: bool = True,
 ):
-    """1D ping-pong software-pipelined candidate gather + 256-bucket radix select."""
+    """1D ping-pong software-pipelined candidate gather + 256-bucket radix select.
+
+    `ping_pong=False` runs the waves one at a time out of the `_0` buffers only,
+    for tile memories too small to hold both halves (v6e); the `_1` scratch
+    buffers are then unused placeholders.
+    """
     if has_rank_map:
         (
             rank_map_hbm,
@@ -771,7 +778,7 @@ def _sc_cand_gather_topk_body(
 
         plsc.parallel_loop(0, cb // LANES, unroll=4)(expand_idx)
 
-    if select_cands is None and num_waves >= 2:
+    if select_cands is None and num_waves >= 2 and ping_pong:
         num_pairs = _cdiv(num_waves, 2)
 
         def prefetch_gather(row, cands_s, idx_s, orig_s, scores_s, c_sem, g_sem):
@@ -1003,6 +1010,17 @@ def sc_cand_gather_topk(
         )
     rl_pad = jnp.pad(row_lengths.astype(jnp.int32), (0, padded_b - b + LANES))
 
+    # The ping-pong pipeline keeps two waves resident. Where both do not fit in
+    # a subcore's tile memory (v6e), run one wave at a time and shrink the second
+    # set of buffers to placeholders.
+    small_words = NUM_BUCKETS + 2 * k + 2 * padded_b + 5 * LANES
+    mapped = rank_map is not None and seq_ids is not None
+    double_words = (4 * cb + 6 * cand_len) if mapped else (2 * cb + 4 * cand_len)
+    ping_pong = double_words + small_words < SC_TILE_WORDS
+
+    def second(size):
+        return pltpu.VMEM((size if ping_pong else LANES,), jnp.int32)
+
     if rank_map is not None and seq_ids is not None:
         seq_pad = jnp.pad(seq_ids.astype(jnp.int32), (0, padded_b - b + LANES))
         out = _run_sc_kernel(
@@ -1017,22 +1035,23 @@ def sc_cand_gather_topk(
                 p_pad=p_pad,
                 blk_per_page=blk_per_page,
                 page_size=page_size,
+                ping_pong=ping_pong,
             ),
             jax.ShapeDtypeStruct((padded_b * k,), jnp.int32),
             (
                 pltpu.VMEM((cb,), jnp.int32),
+                second(cb),
                 pltpu.VMEM((cb,), jnp.int32),
                 pltpu.VMEM((cb,), jnp.int32),
-                pltpu.VMEM((cb,), jnp.int32),
                 pltpu.VMEM((cand_len,), jnp.int32),
+                second(cand_len),
                 pltpu.VMEM((cand_len,), jnp.int32),
+                second(cand_len),
                 pltpu.VMEM((cand_len,), jnp.int32),
-                pltpu.VMEM((cand_len,), jnp.int32),
-                pltpu.VMEM((cand_len,), jnp.int32),
-                pltpu.VMEM((cand_len,), jnp.int32),
+                second(cand_len),
                 pltpu.VMEM((NUM_BUCKETS + LANES,), jnp.int32),
                 pltpu.VMEM((k + LANES,), jnp.int32),
-                pltpu.VMEM((k + LANES,), jnp.int32),
+                second(k + LANES),
                 pltpu.VMEM((padded_b + LANES,), jnp.int32),
                 pltpu.VMEM((padded_b + LANES,), jnp.int32),
                 pltpu.SemaphoreType.DMA((6,)),
@@ -1049,19 +1068,25 @@ def sc_cand_gather_topk(
 
     out = _run_sc_kernel(
         functools.partial(
-            _sc_cand_gather_topk_body, b=b, n=n, cb=cb, k=k, num_waves=num_waves
+            _sc_cand_gather_topk_body,
+            b=b,
+            n=n,
+            cb=cb,
+            k=k,
+            num_waves=num_waves,
+            ping_pong=ping_pong,
         ),
         jax.ShapeDtypeStruct((padded_b * k,), jnp.int32),
         (
             pltpu.VMEM((cb,), jnp.int32),
-            pltpu.VMEM((cb,), jnp.int32),
+            second(cb),
             pltpu.VMEM((cand_len,), jnp.int32),
+            second(cand_len),
             pltpu.VMEM((cand_len,), jnp.int32),
-            pltpu.VMEM((cand_len,), jnp.int32),
-            pltpu.VMEM((cand_len,), jnp.int32),
+            second(cand_len),
             pltpu.VMEM((NUM_BUCKETS + LANES,), jnp.int32),
             pltpu.VMEM((k + LANES,), jnp.int32),
-            pltpu.VMEM((k + LANES,), jnp.int32),
+            second(k + LANES),
             pltpu.VMEM((padded_b + LANES,), jnp.int32),
             pltpu.SemaphoreType.DMA((6,)),
         ),

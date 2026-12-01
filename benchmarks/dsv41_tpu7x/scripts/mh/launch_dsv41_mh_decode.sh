@@ -66,6 +66,11 @@ export VLLM_DSV41_HOIST_CSA_GATHER=0 VLLM_DSV41_HOIST_CSA_MAX_TOKENS=0
 export VLLM_DSV41_FUSED_SEAM_QUANT=1 VLLM_DSV41_FUSED_Q_ROPE=1 TPU_DEEPSEEK_V41_ENGRAM_DEBUG_VERIFY=0
 export VLLM_DSV41_DSPARK_SHARDED_CTX_KV="${VLLM_DSV41_DSPARK_SHARDED_CTX_KV:-1}"
 export VLLM_SPLIT_TOKENIZE_MIN_CHARS=65536
+# v6e: SparseCore vector subcores are 8 lanes wide (16 on tpu7x) and have 256 KB
+# of tile memory each (512 KB on tpu7x). Set DSV41_TPU_GEN=v6e in /tmp/mh_env.sh.
+if [[ "${DSV41_TPU_GEN:-tpu7x}" == "v6e" ]]; then
+  export VLLM_TPU_SC_LANES=8 VLLM_TPU_SC_TILE_WORDS=65536
+fi
 export VLLM_SPEC_DECODE_TOKENS="${DSPARK_TOKENS}"
 export LIBTPU_INIT_ARGS="--xla_tpu_enable_diagnostic_coordinator=false --xla_tpu_no_crash_on_oom=false --xla_tpu_scheduler_percent_shared_memory_limit=100 --xla_tpu_enable_scheduler_memory_pressure_tracking=true --xla_tpu_scheduling_annotation_deannotate_unsupported_groups=true --xla_tpu_offload_gather_to_sparsecore=true --xla_tpu_enable_sparse_core_collective_offload_all_gather=true --xla_tpu_enable_sparse_core_collective_offload_2d_all_gather=true --xla_tpu_enable_sparse_core_collective_offload_all_reduce=false --xla_tpu_enable_async_collective_fusion=true --xla_tpu_enable_sparse_core_collective_offload_reduce_scatter=true --xla_tpu_sparse_core_reduce_scatter_offload_min_size_in_bytes=524288 --xla_tpu_enable_sparse_core_collective_offload_nd_reduce_scatter=true --xla_tpu_use_single_sparse_core_for_reduce_scatter_offload=true"
 
@@ -80,10 +85,10 @@ args=(
   --tensor-parallel-size 1
   --enable-expert-parallel
   --kv-cache-dtype fp8
-  --max-model-len 131072
+  --max-model-len "${MAX_MODEL_LEN:-131072}"
   --max-num-seqs "${MAX_NUM_SEQS}"
   --max-num-batched-tokens "${MNBT}"
-  --gpu-memory-utilization 0.85
+  --gpu-memory-utilization "${GPU_MEMORY_UTILIZATION:-0.85}"
   --no-disable-hybrid-kv-cache-manager
   --enable-prompt-tokens-details
   --enable-prefix-caching --prefix-cache-retention-interval 1024
