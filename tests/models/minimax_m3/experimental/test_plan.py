@@ -21,12 +21,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from vllm_torchtpu.models.minimax_m3.experimental import (
-    experimental,
-    plan,
-    profiles,
-    variants,
-)
+from vllm_torchtpu.models.minimax_m3 import experimental
+from vllm_torchtpu.models.minimax_m3.experimental import plan, profiles, variants
 
 _EXPERIMENTAL = Path(experimental.__file__).parent
 _SNAPSHOT = _EXPERIMENTAL / "validation" / "plan_snapshot.json"
