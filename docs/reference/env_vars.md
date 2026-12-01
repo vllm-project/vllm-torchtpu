@@ -20,6 +20,8 @@ At startup, `vllm-torchtpu` reports set environment variables that neither vLLM 
 | `TPU_PRECOMPILE_TRACE_FIRST` | `False` | With `TPU_PARALLEL_PRECOMPILE` and shape-specialized backbone traces, traces every token-bucket group before compiling any bucket, then compiles all buckets across all traces in one pass (incompatible with `VLLM_USE_MEGA_AOT_ARTIFACT=1`). |
 | `TPU_HOST_TOKEN_PADDING_REUSE` | `False` | Skips a token-padding mask update (a host build plus a synchronous H2D copy) when the mask already holds the same valid and padded rows. |
 | `TPU_RELEASE_JAX_CACHES` | `False` | Drops JAX trace and lowering caches (`jax.clear_caches`) after warm-up has compiled every bucket; frees host memory, a later trace re-traces once. |
+| `TPU_COMPACT_NEW_REQ_TOKENS_MIN` | `4096` | With `TPU_COMPACT_NEW_REQ_TOKENS`: smallest prompt (tokens) shipped compactly. |
+| `TPU_COMPACT_NEW_REQ_TOKENS` | `False` | Engine core to worker: ship a new request's prompt token ids as a compact int32 array. |
 | `VLLM_TPU_DETOK_PRIME_SUFFIX` | `False` | API server: prime the first-token incremental detokenizer with the prompt tail instead of the whole prompt. |
 | `VLLM_TPU_SEGMENT_TOKENIZE_PREFIX_PROMPTS` | `0` | Number of recent prompts segment tokenization keeps as prefix candidates (0 = off unless `VLLM_TPU_SEGMENT_TOKENIZE`). |
 | `VLLM_TPU_SEGMENT_TOKENIZE_CACHE_TOKENS` | `33554432` | With segment tokenization: token budget of the cache of recent prompts. |
