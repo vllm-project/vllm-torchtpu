@@ -375,7 +375,9 @@ class TwoRing:
             ord_l = b if sp.period == 1 else b * sp.period + lt_
             ords = (ord_b, ord_l)
             row = r - lo if dt is None else dt + (r - lo)
-            cond = jnp.logical_and(b < sp.L // sp.period, "dense" not in self.skip)
+            # Match `fetch`: gate on `g < sp.T_TOTAL` so a partial last cycle
+            # still issues its tiles rather than hanging `dtake`.
+            cond = jnp.logical_and(g < sp.T_TOTAL, "dense" not in self.skip)
             if len(groups) > 1:
                 hit = dt == vs[0]
                 for v in vs[1:]:

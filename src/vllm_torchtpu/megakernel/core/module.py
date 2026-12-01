@@ -171,6 +171,9 @@ class Module:
             if od.name in raw_outputs
         }
 
+    def prefetch(self, ctx: Any, l: Any, slot: Any) -> None:  # noqa: E741
+        """Optional hook run before a wrapper's pre-mix (e.g. HCSublayer)."""
+
     @classmethod
     def _validate_options(cls, options: Mapping[str, Any]) -> None:
         """Hook for subclasses to reject unsupported option values."""

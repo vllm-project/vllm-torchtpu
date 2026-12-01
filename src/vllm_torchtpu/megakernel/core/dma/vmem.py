@@ -50,6 +50,7 @@ _PACKED_FP8_PAGE_BUFFERS: frozenset[str] = frozenset(
         "gdn_in_page",
         "gdn_out_page",
         "kv_scat_page",
+        "qa_ring",
     }
 )
 
@@ -61,8 +62,9 @@ def _vmem_storage_bytes(
 
     When `packed=True` (set for `_PACKED_FP8_PAGE_BUFFERS`), sublane-packed
     32-bit word layouts `(..., rows_u32, packing, cols)` (such as paged KV
-    `(..., HD // 4, 4, BLK)` fp8) already pack `packing` elements per 32-bit
-    sublane word along `shape[-3]`, so their physical row extent is
+    `(..., HD // 4, 4, BLK)` fp8) and `(..., rows_u32, 1, packing, cols)` (such
+    as `qa_ring` `(slots, TILE, 1, 4, 256)` fp8) pack `packing` elements per
+    32-bit sublane word along `rows_u32`, so their physical row extent is
     `rows_u32 * packing`. Unmarked buffers are never guessed packed from their
     shape.
     """
@@ -73,15 +75,26 @@ def _vmem_storage_bytes(
     elif len(shape) == 1:
         sh2 = (1, shape[0])
     elif packed and len(shape) >= 3 and packing > 1 and shape[-2] == packing:
-        sh2 = (*shape[:-3], shape[-3] * shape[-2], shape[-1])
+        if len(shape) >= 4 and shape[-3] == 1:
+            sh2 = (*shape[:-4], shape[-4] * shape[-2], shape[-1])
+        else:
+            sh2 = (*shape[:-3], shape[-3] * shape[-2], shape[-1])
     else:
         sh2 = shape
     return pool_alias.storage_size(sh2, dt)
 
 
-def _vmem_buffer_bytes(name: str, shape: tuple[int, ...], dtype: Any) -> int:
+def _vmem_buffer_bytes(
+    name: str,
+    shape: tuple[int, ...],
+    dtype: Any,
+    *,
+    packed: bool = False,
+) -> int:
     """Return VMEM storage bytes for named scratch buffer `name`."""
-    return _vmem_storage_bytes(shape, dtype, packed=(name in _PACKED_FP8_PAGE_BUFFERS))
+    return _vmem_storage_bytes(
+        shape, dtype, packed=(packed or name in _PACKED_FP8_PAGE_BUFFERS)
+    )
 
 
 @dataclass(frozen=True)
@@ -286,7 +299,14 @@ def build_scratch(
     NMIX = p.shared_widths["mix"]
     typed = bool(ex.interpret)
 
-    cp = comm_params(ex, tiles, H)
+    all_mods = model_spec.all_modules()
+    need_part = any(not getattr(m, "owns_part", False) for m in all_mods)
+    need_ring = any(i is not None for i in p.slot_ar_index)
+    cp = comm_params(
+        ex,
+        tiles if need_ring else dataclasses.replace(tiles, rsag=False, hier=0),
+        H,
+    )
 
     vshape = {k: (tk[k], kinds[k][1]) for k in kinds}
     vdtype = {k: kinds[k][2] for k in kinds}
@@ -304,24 +324,31 @@ def build_scratch(
         "xb2": pltpu.VMEM((MB, KX2), BF16),
         "acc": pltpu.VMEM((MB, NACC), F32),
         "ybuf": pltpu.VMEM((MB, NY), F32),
-        "part": pltpu.VMEM((MB, H), F32),
         "mix": pltpu.VMEM((MB, NMIX), F32),
-        **ring_scratch(cp),
         "fn": pltpu.VMEM((1, H), F32),
         "fn_sem": pltpu.SemaphoreType.DMA(()),
     }
+    if need_part:
+        scratch["part"] = pltpu.VMEM((MB, H), F32)
+    if need_ring:
+        scratch.update(ring_scratch(cp))
+        scratch.update(stage_scratch(cp))
     if p.dynamic_kinds:
         scratch["esem"] = pltpu.SemaphoreType.DMA((NBE,))
-
-    scratch.update(stage_scratch(cp))
+    if tiles.hbm_io:
+        scratch["hio_sem"] = pltpu.SemaphoreType.DMA(())
 
     persistent_phases = frozenset({"persistent"})
     phase_map: dict[str, frozenset[str]] = {k: persistent_phases for k in scratch}
+    packed_buffers: set[str] = set()
 
     module_plans: dict[str, Any] = dict(p.module_params)
     for m in model_spec.all_modules():
         reqs = _normalize_scratch_reqs(m.scratch(g, ex, p))
         _merge_scratch(scratch, phase_map, reqs)
+        for r in reqs:
+            if r.packed:
+                packed_buffers.add(r.name)
 
     if typed:
         for k in p.static_kinds:
@@ -337,8 +364,9 @@ def build_scratch(
             scratch["epool"] = pltpu.VMEM((NBE, 2, g.HD // 4, 4, kve[0].BLK), FP8)
             phase_map["epool"] = persistent_phases
     else:
-        scratch["dpool"] = pltpu.VMEM((NBD * BROWS, 128), U8)
-        phase_map["dpool"] = persistent_phases
+        if p.static_kinds:
+            scratch["dpool"] = pltpu.VMEM((NBD * BROWS, 128), U8)
+            phase_map["dpool"] = persistent_phases
         if p.dynamic_kinds:
             scratch["epool"] = pltpu.VMEM((NBE * EBROWS, 128), U8)
             phase_map["epool"] = persistent_phases
@@ -361,12 +389,14 @@ def build_scratch(
         ms = getattr(v, "memory_space", None)
         if ms == pltpu.MemorySpace.VMEM:
             sh = tuple(v.shape)
-            vmem_bytes += _vmem_buffer_bytes(k, sh, v.dtype)
+            vmem_bytes += _vmem_buffer_bytes(
+                k, sh, v.dtype, packed=(k in packed_buffers)
+            )
             vmem_shapes[k] = (sh, v.dtype)
         elif ms == pltpu.MemorySpace.SMEM:
             sh = tuple(v.shape)
             smem_bytes += math.prod(sh) * jnp.dtype(v.dtype).itemsize
-            smem_shapes[k] = (sh, v.dtype)
+            smem_shapes[k] = (tuple(sh), v.dtype)
         elif ms == pltpu.MemorySpace.SEMAPHORE:
             continue
         else:
@@ -377,7 +407,7 @@ def build_scratch(
         breakdown = sorted(
             (
                 (
-                    _vmem_buffer_bytes(k, sh, dt),
+                    _vmem_buffer_bytes(k, sh, dt, packed=(k in packed_buffers)),
                     k,
                     sh,
                     dt,

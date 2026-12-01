@@ -60,6 +60,7 @@ from .params import (
 )
 from .reference import moe_reference
 from .routing import route
+from .rowbucket import experts_piped_ep_rb, rb_scratch
 
 _SEEN_ROWS = MAX_SEEN_EXPERTS // 128
 
@@ -97,6 +98,7 @@ class MoEModule(Module):
         moe_tp: bool | None = None,
         e_slots: int | None = None,
         weight_dtypes: Mapping[str, str] | None = None,
+        split_copies: bool = False,
     ) -> None:
         self._validate_options(
             {
@@ -109,6 +111,7 @@ class MoEModule(Module):
         self.geometry = geometry
         self.prefix = prefix
         self.shared_gate = bool(shared_gate)
+        self.split_copies = bool(split_copies)
         self._explicit_moe_tp = None if moe_tp is None else bool(moe_tp)
         self._explicit_e_slots = None if e_slots is None else int(e_slots)
         g_slots_val = _check_geom_e_slots(
@@ -209,12 +212,47 @@ class MoEModule(Module):
         return out
 
     def weights(self, g: Any, ex: ExecSpec) -> list[WeightDecl]:
-        _, _, isr, ir, ew = self._validated_dims(g, ex)
+        moe_tp, er, isr, ir, ew = self._validated_dims(g, ex)
         layout_e = "stacked" if ex.stack_e else "per_layer"
         sh13_dt = FP8 if self.weight_dtypes["sh13"] == "fp8" else BF16
         sh2_dt = FP8 if self.weight_dtypes["sh2"] == "fp8" else BF16
         e13_dt = FP8 if self.weight_dtypes["e13"] == "fp8" else BF16
         e2_dt = FP8 if self.weight_dtypes["e2"] == "fp8" else BF16
+        copies: list[WeightDecl] = []
+        if self.split_copies and not moe_tp and ew > er:
+            x = ew - er
+            copies = [
+                WeightDecl(
+                    "e13x",
+                    K=g.H,
+                    N=2 * ir,
+                    dtype=e13_dt,
+                    stream_ring="hbm",
+                    layout=layout_e,
+                    lead_dims=(x,),
+                ),
+                WeightDecl(
+                    "e2x",
+                    K=ir,
+                    N=g.H,
+                    dtype=e2_dt,
+                    stream_ring="hbm",
+                    layout=layout_e,
+                    lead_dims=(x,),
+                ),
+            ]
+            if self.weight_dtypes["e13"] == "fp8":
+                copies.append(
+                    WeightDecl(
+                        "esx",
+                        K=1,
+                        N=2 * ir + g.H,
+                        dtype=F32,
+                        stream_ring="hbm",
+                        lead_dims=(x,),
+                    )
+                )
+            ew = er
         w_list = [
             WeightDecl("router", K=g.H, N=g.E, dtype=BF16, stream_ring="static"),
             WeightDecl("sh13", K=g.H, N=2 * isr, dtype=sh13_dt, stream_ring="static"),
@@ -250,7 +288,7 @@ class MoEModule(Module):
                     fuse_from=("e13_s", "e2_s"),
                 )
             )
-        return w_list
+        return w_list + copies
 
     def smalls(self, g: Any, ex: ExecSpec) -> list[SmallField]:
         moe_tp, er, isr, _, ew = self._validated_dims(g, ex)
@@ -281,6 +319,7 @@ class MoEModule(Module):
             module_name=self.name,
             sh13_scaled=(self.weight_dtypes["sh13"] == "fp8"),
             sh2_scaled=(self.weight_dtypes["sh2"] == "fp8"),
+            split_copies=self.split_copies,
         )
 
     def scratch(self, g: Any, ex: ExecSpec, plan: Any) -> dict[str, Any]:
@@ -301,6 +340,8 @@ class MoEModule(Module):
             scr["es_sem"] = pltpu.SemaphoreType.DMA((mp.NSS,))
         if mp.PIPE_EP:
             scr["acc13"] = pltpu.VMEM((ex.MB, 2 * mp.IR), F32)
+        if mp.RB:
+            scr.update(rb_scratch(ex, mp))
         if mp.ECOPY:
             scr.update(
                 {
@@ -401,6 +442,8 @@ class MoEModule(Module):
             with sc("moe_experts"):
                 if PIPE:
                     experts_piped(m, l, n_hit)
+                elif PIPE_EP and mp.RB:
+                    experts_piped_ep_rb(m, l, n_hit)
                 elif PIPE_EP:
                     experts_piped_ep(m, l, n_hit)
                 else:

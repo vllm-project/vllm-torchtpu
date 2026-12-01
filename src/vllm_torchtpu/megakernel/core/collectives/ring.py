@@ -220,6 +220,15 @@ class AllReduceRing:
                 [ag_recv[slot, j] for j in range(R)], axis=-1
             ).astype(F32)
 
+    def unfold(self, tot):
+        """Unfold a folded all-reduce output `[PR, PC]` to `[B, H]` (no-op if `WAR`)."""
+        cp = self.cp
+        if cp.WAR:
+            return tot
+        return jnp.concatenate(
+            [tot[j * cp.B : (j + 1) * cp.B] for j in range(cp.HPC)], axis=-1
+        )
+
     def add_residual(self, tot):
         """Unfold `tot` if folded and add to `scr['res']` with BF16 rounding."""
         cp, scr, sc = self.cp, self.scr, self.sc

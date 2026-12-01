@@ -296,3 +296,74 @@ def test_fit_default_tiles_on_fake_model_spec(monkeypatch, caplog):
     vmem._fit_ring_depths_cached.cache_clear()
     with pytest.raises(TypeError, match="internal build_scratch bug"):
         vmem._fit_ring_depths(ms_large, ex_64, default_32, 1 << 20, shrink_nbe=False)
+
+
+def test_vmem_skips_unused_dpool_and_packs_qa_ring(fake_ex: ExecSpec):
+    """Dynamic-only models omit `dpool`; packed `qa_ring` accounts 1 B per FP8."""
+
+    class DynamicOnlyModule(Module):
+        name = "dyn_only"
+        reduction = "custom"
+        owns_part = True
+
+        def weights(self, g: FakeGeometry, ex: ExecSpec) -> list[WeightDecl]:
+            del ex
+            return [WeightDecl("dyn_w", K=g.H, N=256, dtype=FP8, stream_ring="dynamic")]
+
+    ms_dyn = ModelSpec(
+        "dyn_only_model",
+        config=FakeGeometry(L=1, att_every=1, H=256),
+        layer_type=LayerType("lt", slots=(DynamicOnlyModule(),)),
+    )
+    ex_tpu = dataclasses.replace(fake_ex, interpret=False)
+    p = planner.plan(ms_dyn, ex_tpu)
+    assert p.static_kinds == () and p.dynamic_kinds == ("dyn_w",)
+    _, scr = vmem.build_scratch(ms_dyn, ex_tpu, p)
+    assert "dpool" not in scr
+    assert "epool" in scr and "esem" in scr
+    for ring_buf in ("send", "recv", "ag_send", "ag_recv", "s2_send", "s2_recv"):
+        assert ring_buf not in scr
+
+    qa_sh = (8, 256, 1, 4, 256)
+    assert vmem._vmem_buffer_bytes("qa_ring", qa_sh, FP8) == 2 << 20
+    assert vmem._vmem_storage_bytes(qa_sh, FP8, packed=False) == 16 << 20
+
+
+def test_vmem_scratch_req_packed_flag(fake_ex: ExecSpec):
+    """Module-declared `ScratchReq(..., packed=True)` uses packed VMEM sizing."""
+    packed_sh = (8, 256, 1, 4, 256)
+
+    class PackedScratchModule(Module):
+        name = "packed_scratch"
+        reduction = "custom"
+        owns_part = True
+
+        def __init__(self, packed: bool):
+            self._packed = packed
+
+        def scratch(self, g: FakeGeometry, ex: ExecSpec, plan: Any) -> list[ScratchReq]:
+            del g, ex, plan
+            return [
+                ScratchReq(
+                    "custom_ring",
+                    pltpu.VMEM(packed_sh, FP8),
+                    packed=self._packed,
+                )
+            ]
+
+    def _build(packed: bool):
+        ms = ModelSpec(
+            f"packed_flag_{packed}",
+            config=FakeGeometry(L=1, att_every=1, H=256),
+            layer_type=LayerType("lt", slots=(PackedScratchModule(packed),)),
+        )
+        ex = dataclasses.replace(
+            fake_ex,
+            interpret=True,
+            tiles=dataclasses.replace(TINY_TILES, vmem_mib=32),
+        )
+        return vmem.build_scratch(ms, ex)[0]
+
+    cp_packed = _build(True)
+    cp_unpacked = _build(False)
+    assert cp_unpacked.vmem_bytes - cp_packed.vmem_bytes == (16 << 20) - (2 << 20)
