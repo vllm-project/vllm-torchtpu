@@ -5264,3 +5264,63 @@ def test_park_async_spec_source_has_one_length(chunk_reqs):
     assert parked.shape == (bound,) and parked._base is None
     assert torch.equal(parked, full)
     assert parked_rejected.shape == (rows,)
+
+
+@pytest.mark.parametrize("has_encoder_inputs", [True, False])
+def test_execute_model_flushes_without_waiting_around_mm_encoder(
+    monkeypatch, has_encoder_inputs
+):
+    """Non-lockstep encoding runs flush -> encode -> flush with wait=False."""
+
+    class _StopAfterEncoder(Exception):
+        pass
+
+    events: list[tuple] = []
+    monkeypatch.setattr(
+        tpu_runner,
+        "synchronize_tensors",
+        lambda *args, **kwargs: events.append(("sync", args, kwargs)),
+    )
+    runner = object.__new__(TPUModelRunner)
+    runner.execute_model_state = None
+    runner._adaptive_verification = None
+    runner._update_states = lambda _out: None
+    runner._routed_experts = None
+    runner.scheduler_config = SimpleNamespace(async_scheduling=False)
+    runner._mtp_prefill_only = False
+    runner._reorder_batch_for_rpa = lambda _out: (0, 0)
+    runner._count_input_chunks = lambda _out: (1, 1)
+    runner._any_decode = lambda _out: False
+    runner._dp_local_prompt_logprob_rows = lambda _out: 0
+    runner._dp_coordinated_step = lambda *args, **kwargs: (None, 1)
+    runner._readmit_trimmed_drafts = lambda *args, **kwargs: None
+    runner._pp_handoff = None
+    runner.supports_mm_inputs = True
+    runner._pp_is_first = True
+    runner._dp_lockstep_enabled = lambda: False
+    runner._execute_mm_encoder = lambda _out: events.append(("encode",))
+    runner.phase_based_profiler = None
+    runner.model_adapter = None
+
+    def _stop(_out):
+        raise _StopAfterEncoder
+
+    runner._gather_mm_embeddings = _stop
+    scheduler_output = SimpleNamespace(
+        total_num_scheduled_tokens=4,
+        scheduled_encoder_inputs={"req0": [0]} if has_encoder_inputs else {},
+    )
+
+    with pytest.raises(_StopAfterEncoder):
+        runner.execute_model(scheduler_output)
+
+    expected = (
+        [
+            ("sync", (), {"wait": False}),
+            ("encode",),
+            ("sync", (), {"wait": False}),
+        ]
+        if has_encoder_inputs
+        else [("encode",)]
+    )
+    assert events == expected
