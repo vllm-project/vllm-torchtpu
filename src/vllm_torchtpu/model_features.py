@@ -53,6 +53,24 @@ class SharedFeatures:
     is accepted for a ``float``; a ``bool`` only for a ``bool``).
     """
 
+    # Engine core: with blocks split over ranks inside the model (main-KV
+    # DCP), prefix-cache hits at the hash unit instead of the D*B scheduler
+    # block, with copy-on-write of a partially hit block
+    # (vllm_torchtpu._patch_vllm_qsa_dcp_fine_prefix_hits). Any KV connector
+    # turns it off.
+    # Off by default: only a model with main-KV DCP inside the model (Qwen3.8 at 32
+    # and 48 clients) has blocks that span ranks this way.
+    # TODO(https://github.com/vllm-project/vllm/issues/71725): remove once vLLM's
+    # DCP hybrid coordinator hits at the hash unit.
+    qsa_dcp_fine_prefix: bool = False
+
+    # With qsa_dcp_fine_prefix: at request free, also register partial entries
+    # at the hash boundaries inside the request's last block, not only at the
+    # prompt's last boundary.
+    # Off by default: same reason as qsa_dcp_fine_prefix. TODO(DRZDONG): removed
+    # with qsa_dcp_fine_prefix.
+    qsa_dcp_fine_prefix_seq_tail: bool = False
+
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):
             value = self.__dict__[field.name]
