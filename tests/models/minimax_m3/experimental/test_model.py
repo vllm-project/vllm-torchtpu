@@ -527,6 +527,125 @@ def test_vllm_gqa_dcp_cap_is_lifted_for_registered_models(monkeypatch) -> None:
     assert pc.decode_context_parallel_size == 8  # the caller's config is untouched
 
 
+def _served_vllm_config(dcp: int) -> SimpleNamespace:
+    """The served MiniMax M3 geometry: TP8, 4 KV heads, DCP `dcp`."""
+    from vllm.config import ParallelConfig
+
+    from vllm_torchtpu.models.minimax_m3 import ARCHITECTURES
+
+    return SimpleNamespace(
+        model_config=SimpleNamespace(
+            architectures=[ARCHITECTURES[-1]],  # the released checkpoint's arch
+            use_mla=False,
+            get_total_num_kv_heads=lambda: NUM_KV_HEADS,
+        ),
+        parallel_config=ParallelConfig(
+            tensor_parallel_size=8, decode_context_parallel_size=dcp
+        ),
+    )
+
+
+@pytest.fixture
+def kv_head_spanning_registered(monkeypatch):
+    from vllm_torchtpu.distributed import dcp as dcp_mod
+    from vllm_torchtpu.models.minimax_m3 import ARCHITECTURES
+
+    monkeypatch.setattr(dcp_mod, "_KV_HEAD_SPANNING_DCP_ARCHITECTURES", set())
+    dcp_mod.register_kv_head_spanning_dcp_architectures(*ARCHITECTURES)
+    return dcp_mod
+
+
+@pytest.mark.parametrize(("dcp", "spans"), [(2, False), (4, True)])
+def test_served_dcp_spans_kv_heads_only_at_dcp4(
+    kv_head_spanning_registered, dcp, spans
+) -> None:
+    config = _served_vllm_config(dcp)
+    assert kv_head_spanning_registered.dcp_group_spans_kv_heads(config) is spans
+
+
+def _initialize_stock_kernel(monkeypatch, dcp: int, kv_replicated: bool) -> dict:
+    """Run `PallasAttentionBackendImpl.initialize_kernel` under the served
+    geometry with the kernel builders stubbed; returns which one was built."""
+    from vllm_torchtpu.layers.adapter import attention
+    from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
+        set_vllm_model_wrapper_context,
+    )
+
+    built = {"dcp": 0, "plain": 0}
+
+    def build_dcp(**kwargs):
+        built["dcp"] += 1
+        return None, None
+
+    def build_plain(self, *args, **kwargs):
+        built["plain"] += 1
+
+    monkeypatch.setattr(
+        attention,
+        "_get_dcp_group",
+        lambda: SimpleNamespace(world_size=dcp, rank_in_group=0),
+    )
+    monkeypatch.setattr(attention, "_build_dcp_kernels", build_dcp)
+    monkeypatch.setattr(
+        attention.PallasAttentionBackendImpl, "_build_rpa_kernel", build_plain
+    )
+    impl = object.__new__(attention.PallasAttentionBackendImpl)
+    impl.kv_cache_quantized_dtype = None
+    impl.kv_sharing_target_layer_name = None
+    impl.kv_layout = None
+    impl.sliding_window = None
+    impl.scale = 1.0
+    impl.logits_soft_cap = None
+    impl.decode_query_size = 1
+    impl._bm_kernel = False
+    impl.kv_replicated_over_dcp = kv_replicated
+    with set_vllm_model_wrapper_context(
+        mesh=None, vllm_config=_served_vllm_config(dcp)
+    ):
+        impl.initialize_kernel(SimpleNamespace())
+    return built
+
+
+@pytest.mark.parametrize("dcp", [2, 4])
+def test_served_dspark_draft_layers_pass_the_kv_head_span_check(
+    kv_head_spanning_registered, monkeypatch, dcp
+) -> None:
+    """The DSpark drafter's stock attention layers run with
+    kv_replicated_over_dcp (set by the DFlash/DSpark proposer under DCP, both
+    for the whole-per-rank and the DCP-sharded draft KV), so the stock DCP
+    kernels, and the check that rejects a DCP group spanning KV heads, are
+    skipped at the served DCP 2 and DCP 4."""
+    built = _initialize_stock_kernel(monkeypatch, dcp, kv_replicated=True)
+    assert built == {"dcp": 0, "plain": 1}
+
+
+def test_served_stock_dcp_layer_still_checked(
+    kv_head_spanning_registered, monkeypatch
+) -> None:
+    # Without kv_replicated_over_dcp the stock DCP kernel builds at DCP 2 and
+    # is rejected at DCP 4 (the group holds 2 KV heads per rank).
+    assert _initialize_stock_kernel(monkeypatch, 2, kv_replicated=False) == {
+        "dcp": 1,
+        "plain": 0,
+    }
+    with pytest.raises(NotImplementedError, match="spans KV heads"):
+        _initialize_stock_kernel(monkeypatch, 4, kv_replicated=False)
+
+
+def test_served_target_has_no_stock_attention_layer(tiny_model) -> None:
+    """The target's layers own their KV caches (MSA kernels); none is a stock
+    attention layer, so the KV-head span check never runs on them."""
+    from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackendImpl
+
+    model, _ = tiny_model
+    stock = [
+        name
+        for name, module in model.named_modules()
+        if isinstance(getattr(module, "impl", None), PallasAttentionBackendImpl)
+    ]
+    assert stock == []
+
+
 @pytest.mark.parametrize("unit,expected", [(None, 128), (64, 64)])
 def test_config_dcp_defaults_prefix_match_unit_to_the_sparse_block(
     unit, expected
