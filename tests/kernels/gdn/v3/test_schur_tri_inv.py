@@ -13,6 +13,8 @@
 # limitations under the License.
 """Unit and adversarial stability tests for masked recursive Schur inversion."""
 
+import types
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -272,3 +274,180 @@ def test_fused_conv1d_gdn_schur_wrapper_and_ragged(monkeypatch):
         # Padded tail stays zero when zero_initialize_out=True.
         np.testing.assert_array_equal(so[342:], 0.0)
     wrapper.fused_conv1d_gdn.clear_cache()
+
+
+def test_schur_non_pow2_fallback_block_size(monkeypatch):
+    """Non-power-of-two fallback forwards fallback_block_size when divisible."""
+    seen: list[int] = []
+    orig_inv = compute_gdn.invert_triangular_matrix
+
+    def _spy_inv(t, block_size=16):
+        seen.append(block_size)
+        return orig_inv(t, block_size=block_size)
+
+    monkeypatch.setattr(compute_gdn, "invert_triangular_matrix", _spy_inv)
+    compute_gdn.invert_triangular_matrix_schur(
+        jnp.broadcast_to(jnp.eye(12, dtype=jnp.float32), (2, 12, 12)),
+        fallback_block_size=4,
+    )
+    compute_gdn.invert_triangular_matrix_schur(
+        jnp.broadcast_to(jnp.eye(6, dtype=jnp.float32), (2, 6, 6)),
+        fallback_block_size=4,
+    )
+    assert seen == [4, 6]
+
+    forwarded: list[int] = []
+    orig_schur = compute_gdn.invert_triangular_matrix_schur
+
+    def _spy_schur(t, fallback_block_size=16):
+        forwarded.append(fallback_block_size)
+        return orig_schur(t, fallback_block_size=fallback_block_size)
+
+    monkeypatch.setattr(compute_gdn, "invert_triangular_matrix_schur", _spy_schur)
+    cfg = config.GDNConfig(
+        mode=config.GDNMode.PER_SEQ,
+        dtypes=config.Dtypes(
+            jnp.bfloat16, jnp.bfloat16, jnp.float32, jnp.float32, jnp.bfloat16
+        ),
+        batch_size=8,
+        dim_size=5120,
+        kernel_size=4,
+        tile_size=8,
+        num_kq_heads=8,
+        num_v_heads=24,
+        kq_head_dim=16,
+        v_head_dim=16,
+        use_schur_tri_inv=True,
+    )
+    compute_gdn.chunked_gdn_per_seq(
+        jnp.zeros((8, 8, 16), jnp.float32),
+        jnp.zeros((8, 8, 16), jnp.float32),
+        jnp.zeros((24, 8, 16), jnp.float32),
+        jnp.zeros((1, 8, 24), jnp.float32),
+        jnp.zeros((1, 8, 24), jnp.float32),
+        jnp.zeros((24, 16, 16), jnp.float32),
+        cfg,
+    )
+    assert forwarded == [cfg.triangular_block_size]
+
+
+def test_chunked_gdn_per_seq_kda_excludes_schur(monkeypatch):
+    """KDA configs never dispatch to Schur doubling or tag _schur."""
+    cfg_kda = config.GDNConfig(
+        mode=config.GDNMode.PER_SEQ,
+        dtypes=config.Dtypes(
+            jnp.bfloat16, jnp.bfloat16, jnp.float32, jnp.float32, jnp.bfloat16
+        ),
+        batch_size=8,
+        dim_size=5120,
+        kernel_size=4,
+        tile_size=8,
+        num_kq_heads=8,
+        num_v_heads=24,
+        kq_head_dim=16,
+        v_head_dim=16,
+        attention_mode=config.AttentionMode.KDA,
+        use_schur_tri_inv=True,
+    )
+    assert not cfg_kda.get_kernel_name().endswith("_schur")
+
+    def _fail_schur(*_args, **_kwargs):
+        raise AssertionError("Schur inversion must not run for AttentionMode.KDA")
+
+    seen: list[int] = []
+    orig_inv = compute_gdn.invert_triangular_matrix
+
+    def _spy_inv(t, block_size=16):
+        seen.append(block_size)
+        return orig_inv(t, block_size=block_size)
+
+    monkeypatch.setattr(compute_gdn, "invert_triangular_matrix_schur", _fail_schur)
+    monkeypatch.setattr(compute_gdn, "invert_triangular_matrix", _spy_inv)
+    compute_gdn.chunked_gdn_per_seq(
+        jnp.zeros((8, 8, 16), jnp.float32),
+        jnp.zeros((8, 8, 16), jnp.float32),
+        jnp.zeros((24, 8, 16), jnp.float32),
+        jnp.zeros((1, 8, 24), jnp.float32),
+        jnp.zeros((1, 8, 24), jnp.float32),
+        jnp.zeros((24, 16, 16), jnp.float32),
+        cfg_kda,
+    )
+    assert seen == [cfg_kda.triangular_block_size]
+
+
+def test_wrapper_kda_ignores_schur_and_chunk_override(monkeypatch):
+    """Wrapper restricts Schur and TPU_GDN_PREFILL_CHUNK_SIZE to GDN only."""
+
+    class _CapturedCfg(Exception):
+        def __init__(self, cfg: config.GDNConfig):
+            self.cfg = cfg
+
+    monkeypatch.setenv("TPU_ENABLE_GDN_DYNAMIC_TILING", "0")
+    monkeypatch.setenv("TPU_GDN_SCHUR_TRI_INV", "1")
+    monkeypatch.setenv("TPU_GDN_PREFILL_CHUNK_SIZE", "32")
+    monkeypatch.setattr(
+        wrapper.pltpu,
+        "get_tpu_info",
+        lambda: types.SimpleNamespace(num_lanes=128, num_sublanes=8),
+    )
+    monkeypatch.setattr(
+        config.GDNConfig,
+        "get_vmem_limit_bytes",
+        staticmethod(lambda _window_size=1: 64 * 1024 * 1024),
+    )
+    warnings: list[str] = []
+    monkeypatch.setattr(
+        wrapper.logger,
+        "warning_once",
+        lambda msg, *args: warnings.append(msg % args if args else msg),
+    )
+
+    def _capture(*, cfg, **_kwargs):
+        raise _CapturedCfg(cfg)
+
+    monkeypatch.setattr(wrapper.metadata, "compute_per_seq_metadata", _capture)
+
+    def _probe(attention_mode: config.AttentionMode) -> config.GDNConfig:
+        n_kq, n_v, d_k, d_v, ksz, m = 2, 2, 16, 16, 4, 256
+        dim = 2 * n_kq * d_k + n_v * d_v
+        gate_dim = n_v * d_k if attention_mode == config.AttentionMode.KDA else n_v
+        wrapper.fused_conv1d_gdn.clear_cache()
+        with pytest.raises(_CapturedCfg) as exc_info:
+            wrapper.fused_conv1d_gdn(
+                jnp.zeros((m, dim), jnp.bfloat16),
+                jnp.zeros((m, n_v), jnp.bfloat16),
+                jnp.zeros((m, gate_dim), jnp.bfloat16),
+                (
+                    jnp.zeros((2, ksz - 1, dim), jnp.float32),
+                    jnp.zeros((2, n_v, d_k, d_v), jnp.float32),
+                ),
+                jnp.zeros((dim, 1, ksz), jnp.bfloat16),
+                None,
+                jnp.full((n_v,), -1.0, jnp.float32),
+                jnp.zeros((n_v,), jnp.float32),
+                jnp.array([0, 128], jnp.int32),
+                jnp.array([0], jnp.int32),
+                jnp.array([0, 1, 1], jnp.int32),
+                jnp.array([128], jnp.int32),
+                n_kq=n_kq,
+                n_v=n_v,
+                d_k=d_k,
+                d_v=d_v,
+                kernel_size=ksz,
+                attention_mode=attention_mode,
+                prefill_only=True,
+            )
+        return exc_info.value.cfg
+
+    try:
+        cfg_gdn = _probe(config.AttentionMode.GDN)
+        assert cfg_gdn.use_schur_tri_inv is True
+        assert cfg_gdn.chunk_size == 32
+        assert not warnings
+
+        cfg_kda = _probe(config.AttentionMode.KDA)
+        assert cfg_kda.use_schur_tri_inv is False
+        assert cfg_kda.chunk_size != 32
+        assert any("AttentionMode.KDA" in w for w in warnings)
+    finally:
+        wrapper.fused_conv1d_gdn.clear_cache()

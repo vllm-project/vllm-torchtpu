@@ -981,7 +981,10 @@ def fused_conv1d_gdn(
             mixed_tile_size,
         )
     else:
-        if envs.TPU_GDN_PREFILL_CHUNK_SIZE is not None:
+        if (
+            attention_mode == config.AttentionMode.GDN
+            and envs.TPU_GDN_PREFILL_CHUNK_SIZE is not None
+        ):
             mixed_tile_size = envs.TPU_GDN_PREFILL_CHUNK_SIZE
             logger.info_once(
                 "%s prefill chunk override: TPU_GDN_PREFILL_CHUNK_SIZE=%d",
@@ -1088,6 +1091,13 @@ def fused_conv1d_gdn(
     hbm_spec = pl.BlockSpec(memory_space=pltpu.HBM)
     weights_spec = jax.tree.map(lambda _: vmem_spec, weights)
 
+    # Exclude AttentionMode.KDA (beta in [0, 2) reaches 1.8e-1 BF16 error near
+    # L=1.97 vs stock 1.8e-2); Schur doubling is validated for GDN beta in (0, 1).
+    if attention_mode == config.AttentionMode.KDA and envs.TPU_GDN_SCHUR_TRI_INV:
+        logger.warning_once(
+            "Ignoring TPU_GDN_SCHUR_TRI_INV=1 for AttentionMode.KDA "
+            "(beta in [0, 2) requires re-validation); using block forward-sub."
+        )
     use_schur_tri_inv = (
         attention_mode == config.AttentionMode.GDN and envs.TPU_GDN_SCHUR_TRI_INV
     )

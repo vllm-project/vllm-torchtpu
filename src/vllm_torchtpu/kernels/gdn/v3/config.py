@@ -215,7 +215,7 @@ class GDNConfig:
             suffix += "_beta_scaled"
         if self.use_2d_act:
             suffix += "_2d"
-        if self.use_schur_tri_inv:
+        if self.use_schur_tri_inv and not self.is_kda:
             suffix += "_schur"
         return (
             f"fused_conv1d_{self.attention_mode.value}_{self.mode.value}"

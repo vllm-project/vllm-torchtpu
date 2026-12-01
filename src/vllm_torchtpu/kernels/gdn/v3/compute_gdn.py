@@ -97,7 +97,9 @@ def invert_triangular_matrix(t: jax.Array, block_size=16) -> jax.Array:
     return jnp.concatenate(x_blocks, axis=1)
 
 
-def invert_triangular_matrix_schur(t: jax.Array) -> jax.Array:
+def invert_triangular_matrix_schur(
+    t: jax.Array, fallback_block_size: int = 16
+) -> jax.Array:
     """Invert unit lower-triangular batch [H, C, C] via masked Schur doubling.
 
     Applies [[A, 0], [B, D]]^-1 = [[A^-1, 0], [-D^-1 B A^-1, D^-1]] bottom-up
@@ -105,11 +107,18 @@ def invert_triangular_matrix_schur(t: jax.Array) -> jax.Array:
     slicing/concatenation). Never forms powers L^k, avoiding the binomial
     cancellation C(i - j - 1, k - 1) of Euler-product inversion on aligned keys.
     Falls back to `invert_triangular_matrix` for non-power-of-two chunk sizes.
+    Intended for GDN (beta in (0, 1)); do not call on KDA (beta in [0, 2))
+    without re-validating conditioning near beta = 2.
     """
     out_dtype = t.dtype
     chunk = t.shape[-1]
     if chunk <= 1 or (chunk & (chunk - 1)) != 0:
-        return invert_triangular_matrix(t)
+        bs = (
+            fallback_block_size
+            if (chunk > 0 and chunk % fallback_block_size == 0)
+            else chunk
+        )
+        return invert_triangular_matrix(t, block_size=bs)
 
     iota_r = jax.lax.broadcasted_iota(jnp.int32, t.shape, 1)
     iota_c = jax.lax.broadcasted_iota(jnp.int32, t.shape, 2)
@@ -189,7 +198,8 @@ def chunked_gdn_per_seq(
     identity_mask = iota_r == iota_c
     strictly_lower_mask = iota_r > iota_c
     lower_mask = iota_r >= iota_c
-    if cfg.use_schur_tri_inv:
+    use_schur = cfg.use_schur_tri_inv and not cfg.is_kda
+    if use_schur:
         # Mask strictly upper-triangular positive gate differences before exp to
         # prevent +inf on sharp decay (e.g. g_log ~ -45 per token).
         gating_map = jnp.exp(jnp.where(lower_mask, g_cum_sum_diff_log, 0.0))
@@ -219,8 +229,10 @@ def chunked_gdn_per_seq(
     t = jnp.where(identity_mask, 1, gating_beta_k_k_t)
 
     # [num_v_heads, chunk, chunk]
-    if cfg.use_schur_tri_inv:
-        t_inv = invert_triangular_matrix_schur(t)
+    if use_schur:
+        t_inv = invert_triangular_matrix_schur(
+            t, fallback_block_size=cfg.triangular_block_size
+        )
     else:
         t_inv = invert_triangular_matrix(t, block_size=cfg.triangular_block_size)
 
