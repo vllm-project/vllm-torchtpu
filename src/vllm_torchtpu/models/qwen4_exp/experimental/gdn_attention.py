@@ -54,6 +54,7 @@ from .kernels.gdn_v3 import (
 from .kernels.gdn_v3.input_layout import (
     Conv1DInput,
 )
+from .mamba_tail_fold import fold_unit
 
 _GDN_TP_AXIS_NAME = "tp"
 
@@ -888,9 +889,16 @@ def run_jax_gdn_attention_pooled_local(
     conv_state_dtype: jnp.dtype = jnp.bfloat16,
     num_spec_tokens: int = 0,
     conv_weight_kmajor: bool = False,
-    prefill_ckpt: tuple[jnp.ndarray, jnp.ndarray] | None = None,
-) -> tuple[jnp.ndarray, jnp.ndarray]:
+    prefill_ckpt: tuple[jnp.ndarray, ...] | None = None,
+    packed_metadata: jnp.ndarray | None = None,
+    metadata_only: bool = False,
+    packed_size: int = 0,
+) -> tuple[jnp.ndarray, jnp.ndarray] | jnp.ndarray:
     """GDN attention over the unified block pool.
+
+    ``packed_metadata`` / ``metadata_only``: see ``fused_conv1d_gdn``
+    (VLLM_TPU_GDN_STEP_KERNEL_METADATA); with ``metadata_only`` the result is
+    the packed kernel metadata alone.
 
     ``recurrent_state`` is the attention-shaped pool holding the SSM region
     in ``recurrent_state_dtype`` at token offset 0 and the configured Conv
@@ -918,7 +926,12 @@ def run_jax_gdn_attention_pooled_local(
         recurrent_state_dtype=recurrent_state_dtype,
         conv_state_dtype=conv_state_dtype,
     )
-    recurrent_state, output = gdn_v3_wrapper.fused_conv1d_gdn(
+    if metadata_only:
+        # The metadata reads only the pool's geometry (already in `plan`).
+        # Hand the donating kernel wrapper a one-block copy so the caller's
+        # pool is never donated by a call that does not write it.
+        recurrent_state = jax.lax.slice_in_dim(recurrent_state, 0, 1)
+    result = gdn_v3_wrapper.fused_conv1d_gdn(
         mixed_qkv,
         b,
         a,
@@ -945,9 +958,18 @@ def run_jax_gdn_attention_pooled_local(
         conv_weight_kmajor=conv_weight_kmajor,
         per_seq_inputs=per_seq_inputs,
         prefill_ckpt=prefill_ckpt,
-        # Checkpoint offsets are whole manager blocks.
-        prefill_ckpt_alignment=(pool_block_tokens if prefill_ckpt is not None else 0),
+        # Checkpoint offsets are whole fold units, by default whole manager
+        # blocks (mamba_tail_fold.py).
+        prefill_ckpt_alignment=(
+            fold_unit(pool_block_tokens) if prefill_ckpt is not None else 0
+        ),
+        packed_metadata=packed_metadata,
+        metadata_only=metadata_only,
+        packed_size=packed_size,
     )
+    if metadata_only:
+        return result
+    recurrent_state, output = result
     return recurrent_state, output
 
 
@@ -1013,8 +1035,11 @@ def run_jax_gdn_attention_pooled(
     num_spec_tokens: int = 0,
     conv_weight_kmajor: bool = False,
     step_metadata: tuple[jnp.ndarray, ...] | None = None,
-    prefill_ckpt: tuple[jnp.ndarray, jnp.ndarray] | None = None,
-) -> tuple[jnp.ndarray, jnp.ndarray]:
+    prefill_ckpt: tuple[jnp.ndarray, ...] | None = None,
+    packed_metadata: jnp.ndarray | None = None,
+    metadata_only: bool = False,
+    packed_size: int = 0,
+) -> tuple[jnp.ndarray, jnp.ndarray] | jnp.ndarray:
     """Runs GDN attention over the unified block pool, sharded on the mesh.
 
     Args:
@@ -1053,7 +1078,8 @@ def run_jax_gdn_attention_pooled(
         prefill_ckpt: Optional `(offsets, blocks)`, int32 `(num_seqs,)` each:
           internal prefill checkpoints (VLLM_TPU_MAMBA_TAIL_FOLD). Sequence
           `s` also writes its state after `offsets[s]` query tokens to pool
-          block `blocks[s]`; 0 means none.
+          block `blocks[s]`; 0 means none. An optional third array holds
+          per-sequence state rows (`fused_conv1d_gdn`).
 
     Returns:
         A tuple containing:
@@ -1125,17 +1151,35 @@ def run_jax_gdn_attention_pooled(
         conv_state_dtype=conv_state_dtype,
         conv_weight_kmajor=conv_weight_kmajor,
     )
+    if packed_metadata is not None or metadata_only:
+        # VLLM_TPU_GDN_STEP_KERNEL_METADATA: one replicated packed vector,
+        # the same on every rank (it is built from replicated step inputs).
+        assert prefill_ckpt is None and step_metadata is None
+        p_run_jax_gdn_attention_pooled_local = functools.partial(
+            p_run_jax_gdn_attention_pooled_local,
+            metadata_only=metadata_only,
+            packed_size=packed_size,
+        )
+        if metadata_only:
+            out_specs = P(None)
     local_fn = p_run_jax_gdn_attention_pooled_local
-    if prefill_ckpt is not None:
-        # Two more replicated per-sequence inputs, appended after whichever
-        # optional inputs precede them.
-        in_specs = in_specs + (P(None), P(None))
+    if packed_metadata is not None:
+        in_specs = in_specs + (P(None),)
+        inner_fn = local_fn
 
         def local_fn(*args):
-            *rest, ckpt_offsets, ckpt_blocks = args
-            return p_run_jax_gdn_attention_pooled_local(
-                *rest, prefill_ckpt=(ckpt_offsets, ckpt_blocks)
-            )
+            *rest, packed = args
+            return inner_fn(*rest, packed_metadata=packed)
+
+    if prefill_ckpt is not None:
+        # Two (three with state rows) more replicated per-sequence inputs,
+        # appended after whichever optional inputs precede them.
+        num_ckpt = len(prefill_ckpt)
+        in_specs = in_specs + (P(None),) * num_ckpt
+
+        def local_fn(*args):
+            rest, ckpt = args[:-num_ckpt], args[-num_ckpt:]
+            return p_run_jax_gdn_attention_pooled_local(*rest, prefill_ckpt=tuple(ckpt))
 
     mapped_fn = jax.shard_map(
         local_fn,
@@ -1166,6 +1210,8 @@ def run_jax_gdn_attention_pooled(
         extra_args = extra_args + (ckpt_indices,)
     if prefill_ckpt is not None:
         extra_args = extra_args + tuple(prefill_ckpt)
+    if packed_metadata is not None:
+        extra_args = extra_args + (packed_metadata,)
     outputs = mapped_fn(
         j_mixed_qkv,
         j_b,
