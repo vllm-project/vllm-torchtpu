@@ -1081,14 +1081,13 @@ def tpu_compilation_cache_subdir(
     include_kv: bool = True,
 ) -> str:
     """Return `<base>/<kind>/<10-char digest>` for profile or helper cache."""
+    import inspect
+
     import vllm.envs as vllm_envs
     from vllm.compilation import caching
 
     base_dir = vllm_config.compilation_config.cache_dir or vllm_envs.VLLM_CACHE_ROOT
-    upstream_factors = (
-        getattr(caching, "_tpu_upstream_aot_compile_hash_factors", None)
-        or caching.aot_compile_hash_factors
-    )
+    upstream_factors = inspect.unwrap(caching.aot_compile_hash_factors)
     factors: list[Any] = [
         *upstream_factors(vllm_config),
         compute_tpu_compilation_hash(vllm_config, include_kv=include_kv),

@@ -18,7 +18,7 @@
 # ==============================================================================
 # Verifies compilation cache behavior, storage duplication reduction, warm-start
 # cache hit speedup, inference output fidelity, and binary consistency across
-# 5 distinct test phases in 2 runs (Cold and Warm):
+# 6 distinct test phases:
 #
 #   [Test 1] Cold Compilation Run:
 #            Verifies that running on a clean cache directory performs runtime
@@ -37,6 +37,9 @@
 #   [Test 5] Tier-3 Binary & MD5 Checksum Consistency Check (Cold vs Warm):
 #            Verifies that Tier-3 binary artifacts exist and maintain 100% identical
 #            MD5 checksums between Cold and Warm runs.
+#   [Test 6] Helper Compile Cache (Cold vs Warm):
+#            Verifies with pinned KV cache that capture_model populates tpu_helper_cache
+#            on cold start and warm start loads every saved artifact with matching output.
 #
 # Usage: ./scripts/vllm/integration/run_compilation_cache_e2e.sh [model_name]
 # Example: ./scripts/vllm/integration/run_compilation_cache_e2e.sh Qwen/Qwen3-0.6B
@@ -275,6 +278,7 @@ VLLM_CACHE_ROOT="${HELPER_CACHE_DIR}/vllm" \
 TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT="${HELPER_CACHE_DIR}/tier3" \
 python3 examples/offline_inference.py --model "${MODEL}" \
   --max-model-len 256 --max-num-batched-tokens 256 --max-tokens 8 \
+  --kv-cache-memory-bytes 10000000000 \
   --additional-config '{"helper_compile_cache": true}' \
   --prompt "${TEST_PROMPT}" 2>&1 | tee "${CACHE_DIR}/helper_cold.log"
 
@@ -290,11 +294,14 @@ VLLM_CACHE_ROOT="${HELPER_CACHE_DIR}/vllm" \
 TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT="${HELPER_CACHE_DIR}/tier3" \
 python3 examples/offline_inference.py --model "${MODEL}" \
   --max-model-len 256 --max-num-batched-tokens 256 --max-tokens 8 \
+  --kv-cache-memory-bytes 10000000000 \
   --additional-config '{"helper_compile_cache": true}' \
   --prompt "${TEST_PROMPT}" 2>&1 | tee "${CACHE_DIR}/helper_warm.log"
 
-if ! grep -qE "Loading compiled artifact from .*tpu_helper_cache" "${CACHE_DIR}/helper_warm.log"; then
-  echo "❌ [Test 6 FAILED] Warm helper run did not load from tpu_helper_cache!"
+helper_saved_count=$(grep -cE "Saved compiled artifact to .*tpu_helper_cache" "${CACHE_DIR}/helper_cold.log" || true)
+helper_loaded_count=$(grep -cE "Loading compiled artifact from .*tpu_helper_cache" "${CACHE_DIR}/helper_warm.log" || true)
+if [ "${helper_saved_count}" -eq 0 ] || [ "${helper_loaded_count}" -ne "${helper_saved_count}" ]; then
+  echo "❌ [Test 6 FAILED] Expected ${helper_saved_count} (>0) helper cache loads in warm log, got ${helper_loaded_count}!"
   exit 1
 fi
 if grep -qE "Saved compiled artifact to .*tpu_helper_cache" "${CACHE_DIR}/helper_warm.log"; then

@@ -70,10 +70,13 @@ def helper_compile_cache_enabled(vllm_config: Any) -> bool:
 def configure(vllm_config: Any) -> None:
     """Enable the helper cache for this process and fix its root directory now.
 
-    Called from `TPUWorker.compile_or_warm_up_model` after
+    Called from `TPUWorker.initialize_from_config` after
     `update_block_size_for_backend` has finalized `mamba_block_size` and after
-    `profile_run` (which stays on the plain backend), before `capture_model`
-    mutates `compilation_config.cache_dir`.
+    `profile_run`, before `capture_model` mutates `compilation_config.cache_dir`.
+    Because `profile_run` runs earlier when KV cache is unpinned, its helper
+    sweep stays on the plain backend; pinning `--kv-cache-memory-bytes` or
+    `--num-gpu-blocks-override` skips `profile_run` so `capture_model` runs and
+    caches all helper compiles.
     """
     global _cache_root
     from vllm_torchtpu.compilation.tpu_compiler import tpu_compilation_cache_subdir

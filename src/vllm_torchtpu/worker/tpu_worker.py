@@ -844,7 +844,6 @@ class TPUWorker(WorkerBase):
         _release_free_host_heap()
 
     def compile_or_warm_up_model(self) -> CompilationTimes:
-        helper_cache.configure_if_enabled(self.vllm_config)
         start = time.perf_counter()
         if getattr(self, "speculative_config", None) is not None:
             # Record the warm-up traces under the serving thread count. Other
@@ -923,6 +922,10 @@ class TPUWorker(WorkerBase):
         self.model_runner.prewarm_kv_offload_shape(p)
 
     def initialize_from_config(self, kv_cache_config: KVCacheConfig) -> None:
+        # Configure helper cache after profile_run so unpinned-KV startup
+        # keeps profile_run's helper sweep on the plain backend; pinned-KV runs
+        # skip profile_run and cache all helper compiles in capture_model.
+        helper_cache.configure_if_enabled(self.vllm_config)
         self.cache_config.num_gpu_blocks = kv_cache_config.num_blocks
         ensure_kv_transfer_initialized(self.vllm_config, kv_cache_config)
         self.model_runner.initialize_kv_cache(kv_cache_config)

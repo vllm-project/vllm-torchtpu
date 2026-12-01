@@ -268,10 +268,6 @@ def test_helper_compile_decorator_replays_bound_method_across_starts(
 def test_helper_compile_cache_switch_and_worker_gate(monkeypatch):
     """additional_config.helper_compile_cache defaults to False, rejects non-bools,
     and gates helper_cache.configure alongside VLLM_DISABLE_COMPILE_CACHE."""
-    import inspect
-
-    import vllm.envs as vllm_envs
-
     from vllm_torchtpu.worker.tpu_worker import TPUWorker
 
     assert (
@@ -299,11 +295,29 @@ def test_helper_compile_cache_switch_and_worker_gate(monkeypatch):
         (True, False, True),
     ):
         configured.clear()
-        monkeypatch.setattr(vllm_envs, "VLLM_DISABLE_COMPILE_CACHE", disable_cache)
+        monkeypatch.setenv("VLLM_DISABLE_COMPILE_CACHE", "1" if disable_cache else "0")
         cfg = SimpleNamespace(additional_config={"helper_compile_cache": enabled})
         assert helper_cache.configure_if_enabled(cfg) is expected
         assert len(configured) == (1 if expected else 0)
 
-    assert "configure_if_enabled" in inspect.getsource(
-        TPUWorker.compile_or_warm_up_model
+    events = []
+    monkeypatch.setenv("VLLM_DISABLE_COMPILE_CACHE", "0")
+    monkeypatch.setattr(
+        helper_cache,
+        "configure_if_enabled",
+        lambda cfg: events.append(("configure", cfg)) or True,
     )
+    monkeypatch.setattr(
+        "vllm_torchtpu.worker.tpu_worker.ensure_kv_transfer_initialized",
+        lambda *args: events.append(("kv_transfer",)),
+    )
+    cfg = SimpleNamespace(additional_config={"helper_compile_cache": True})
+    worker = SimpleNamespace(
+        vllm_config=cfg,
+        cache_config=SimpleNamespace(num_gpu_blocks=None),
+        model_runner=SimpleNamespace(
+            initialize_kv_cache=lambda kc: events.append(("init_kv", kc.num_blocks))
+        ),
+    )
+    TPUWorker.initialize_from_config(worker, SimpleNamespace(num_blocks=64))
+    assert events == [("configure", cfg), ("kv_transfer",), ("init_kv", 64)]
