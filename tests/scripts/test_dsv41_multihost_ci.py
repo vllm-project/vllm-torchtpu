@@ -95,14 +95,12 @@ def test_cold_replay_audit_checks_both_hosts(tmp_path):
     for directory in ("benchmark", "worker/benchmark"):
         path = tmp_path / directory / "manifest.json"
         manifest = json.loads(path.read_text())
-        manifest.update(
-            cache_mode="cold peer replay", trace_first="1", biggest_first="1"
-        )
+        manifest["cache_mode"] = "fresh per host"
         path.write_text(json.dumps(manifest))
     assert audit(tmp_path)["ranks"] == list(range(16))
-    manifest["trace_first"] = "0"
+    manifest["cache_mode"] = "disabled"
     path.write_text(json.dumps(manifest))
-    with pytest.raises(ValueError, match="precompile schedule"):
+    with pytest.raises(ValueError, match="cache_mode"):
         audit(tmp_path)
 
 

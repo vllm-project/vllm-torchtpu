@@ -73,7 +73,7 @@ class TpuCompilationHandle:
 _tpu_backend = TpuBackend()
 
 # How often a rank looks for the artifact of the rank of its host that compiles
-# a bucket. How long it waits is TPU_PRECOMPILE_PEER_WAIT_S (default 600 s):
+# a bucket. How long it waits is bounded (600 s):
 # an owner that compiles a bucket but cannot save it leaves a marker (below),
 # so the wait only runs out for an owner that died, does not exist, or could
 # not write the marker either; the rank then compiles the bucket itself, so a
@@ -81,7 +81,7 @@ _tpu_backend = TpuBackend()
 _PEER_POLL_S = 0.5
 # Suffix of the marker a rank leaves next to an artifact it compiled but could
 # not save (save failed, nothing serializable), so the ranks waiting for that
-# artifact stop waiting at once instead of after TPU_PRECOMPILE_PEER_WAIT_S.
+# artifact stop waiting at once instead of after the wait times out.
 # It holds the graph fingerprint, so only a waiter tracing the same graph
 # stops. Markers older than this process are left over from an earlier run and
 # are ignored; one written this run is minutes newer than the process start,
@@ -119,7 +119,8 @@ def _graph_fingerprint(graph: fx.GraphModule, example_inputs: list[Any]) -> str 
     the rank that saved it.
     """
     try:
-        h = hashlib.sha256()
+        # A shared cache mount may also expose rank directories from other hosts.
+        h = hashlib.sha256(os.fsencode(os.uname().nodename))
         for value in example_inputs:
             if isinstance(value, torch.Tensor):
                 if value.layout != torch.strided:
@@ -214,10 +215,6 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_XLA_CHECK_RECOMPILATION",
     "TPU_PARALLEL_PRECOMPILE",
     "TPU_RECLAIM_COMPILE_MEMORY",
-    "TPU_PRECOMPILE_BIGGEST_FIRST",
-    "TPU_PRECOMPILE_PEER_REPLAY",
-    "TPU_PRECOMPILE_PEER_WAIT_S",
-    "TPU_PRECOMPILE_TRACE_FIRST",
     # KV-transfer wiring: ports, socket paths, staging pool, pool sizes,
     # timeouts. Same reasoning as the Raiden group above. Every registry
     # entry not named here joins the cache key, so omitting these would
@@ -753,7 +750,7 @@ class TpuCompilerAdaptor(CompilerInterface):
         except OSError as e:
             logger.warning(
                 "[TpuCompilerAdaptor] Could not write %s; ranks waiting for this "
-                "range will wait out TPU_PRECOMPILE_PEER_WAIT_S: %s",
+                "range will wait for the timeout: %s",
                 marker,
                 e,
             )
@@ -885,9 +882,7 @@ class TpuCompilerAdaptor(CompilerInterface):
         peer = None
         fingerprint = (
             _graph_fingerprint(graph, example_inputs)
-            if caching
-            and envs.TPU_PARALLEL_PRECOMPILE
-            and envs.TPU_PRECOMPILE_PEER_REPLAY
+            if caching and shape_variants.peer_compile_slot() is not None
             else None
         )
         if fingerprint is not None:
@@ -1005,7 +1000,7 @@ class TpuCompilerAdaptor(CompilerInterface):
         if compiled_fn is None:
             fingerprint = (
                 _graph_fingerprint(graph, example_inputs)
-                if envs.TPU_PRECOMPILE_PEER_REPLAY
+                if shape_variants.peer_compile_slot() is not None
                 else None
             )
             compiled_fn, entry = self._run_backend(graph, example_inputs)

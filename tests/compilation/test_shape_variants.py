@@ -541,8 +541,6 @@ def test_missing_guard_field_cannot_accept_a_bucket(field):
 def _trace_first_compiles_after_every_trace(cache_root):
     os.environ.update(
         TPU_PARALLEL_PRECOMPILE="1",
-        TPU_PRECOMPILE_BIGGEST_FIRST="1",
-        TPU_PRECOMPILE_PEER_REPLAY="0",
         LOCAL_RANK="0",
     )
     buckets = [16, 2048, 4096, 8192]
@@ -576,7 +574,7 @@ def _trace_first_compiles_after_every_trace(cache_root):
 
 
 def test_trace_first_compiles_every_bucket_once_after_all_traces(tmp_path):
-    """TPU_PRECOMPILE_TRACE_FIRST: the same executables as the serial ladder,
+    """Deferred compilation yields the same executables as the serial ladder,
     built in one pass once every bucket group has been traced."""
     in_child(partial(_trace_first_compiles_after_every_trace, str(tmp_path)))
 
@@ -584,8 +582,6 @@ def test_trace_first_compiles_every_bucket_once_after_all_traces(tmp_path):
 def _trace_first_compiles_every_subgraph_across_traces(cache_root):
     os.environ.update(
         TPU_PARALLEL_PRECOMPILE="1",
-        TPU_PRECOMPILE_BIGGEST_FIRST="1",
-        TPU_PRECOMPILE_PEER_REPLAY="0",
         LOCAL_RANK="0",
     )
     config, backend = prepare(
@@ -665,23 +661,11 @@ def test_trace_first_keeps_independent_model_stage_buckets(monkeypatch):
     assert decisions == ["compile", "compile", "hand_over"]
 
 
-@pytest.mark.parametrize(
-    "trace_first, parallel, mega_aot, expected_error",
-    [
-        ("1", "0", "0", "TPU_PARALLEL_PRECOMPILE=1"),
-        ("1", "1", "1", "VLLM_USE_MEGA_AOT_ARTIFACT"),
-        ("0", "0", "1", None),
-        ("1", "1", "0", None),
-    ],
-)
-def test_precompile_backbone_trace_first_env_guards(
-    monkeypatch, trace_first, parallel, mega_aot, expected_error
-):
+@pytest.mark.parametrize("slot", [None, (8, 0)])
+def test_precompile_backbone_uses_eligible_peers(monkeypatch, slot):
     from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 
-    monkeypatch.setenv("TPU_PRECOMPILE_TRACE_FIRST", trace_first)
-    monkeypatch.setenv("TPU_PARALLEL_PRECOMPILE", parallel)
-    monkeypatch.setenv("VLLM_USE_MEGA_AOT_ARTIFACT", mega_aot)
+    monkeypatch.setattr(shape_variants, "peer_compile_slot", lambda: slot)
     compiled_batches = []
     monkeypatch.setattr(shape_variants, "_deferred_compiler", compiled_batches.append)
 
@@ -693,15 +677,10 @@ def test_precompile_backbone_trace_first_env_guards(
         _pp_wave=None,
         _backbone_dummy_runs=dummy_runs.append,
     )
-    if expected_error is not None:
-        with pytest.raises(ValueError, match=expected_error):
-            TPUModelRunner._precompile_backbone(runner)
-        assert dummy_runs == []
+    TPUModelRunner._precompile_backbone(runner)
+    if slot is not None:
+        assert dummy_runs == [16, 32, 16, 32]
+        assert compiled_batches == [[]]
     else:
-        TPUModelRunner._precompile_backbone(runner)
-        if trace_first == "1":
-            assert dummy_runs == [16, 32, 16, 32]
-            assert compiled_batches == [[]]
-        else:
-            assert dummy_runs == [16, 32]
-            assert compiled_batches == []
+        assert dummy_runs == [16, 32]
+        assert compiled_batches == []

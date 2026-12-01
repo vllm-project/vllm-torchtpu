@@ -33,6 +33,7 @@ ShapeEnv, vLLM drops that guard, and nothing here can see it.
 from __future__ import annotations
 
 import contextlib
+import os
 from collections.abc import Callable, Iterator, Sequence
 from typing import TYPE_CHECKING, Any
 
@@ -40,6 +41,7 @@ import sympy
 import torch
 import torch.fx as fx
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.logger import init_logger
 
 if TYPE_CHECKING:
@@ -353,8 +355,50 @@ def retrace(model: torch.nn.Module, vllm_config: VllmConfig) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Tracing every group before compiling any bucket (TPU_PRECOMPILE_TRACE_FIRST)
+# Tracing every group before compiling any bucket
 # ---------------------------------------------------------------------------
+
+
+def peer_compile_slot() -> tuple[int, int] | None:
+    """(ranks splitting the ranges on this host, this rank's slot among
+    them), or None to opt out: compile every range here, waiting on no one.
+
+    With DP > 1 (or several nodes) vLLM's world group spans every DP rank
+    (world_size_across_dp), so world_size // nodes counts all the ranks of
+    the host, whatever the TP size; dense DP replicas and elastic EP keep a
+    world group per engine and so split only within it. The slot is the
+    host-local rank, LOCAL_RANK less the TPU_LOCAL_RANK_OFFSET the worker
+    binding adds to it. Owners are dealt to slots 0..count-1 and a rank
+    waits for every owner, so a slot outside that range opts out rather
+    than leave a range owned by a slot no process holds.
+    """
+    import torch._inductor.config as inductor_config
+    import vllm.envs as vllm_envs
+
+    if (
+        not envs.TPU_PARALLEL_PRECOMPILE
+        or vllm_envs.VLLM_DISABLE_COMPILE_CACHE
+        or vllm_envs.VLLM_USE_MEGA_AOT_ARTIFACT
+        or inductor_config.force_disable_caches
+    ):
+        return None
+    try:
+        from vllm.distributed.parallel_state import (
+            get_node_count,
+            get_world_group,
+        )
+
+        world_size = get_world_group().world_size
+        nodes = get_node_count()
+        slot = int(os.environ["LOCAL_RANK"]) - envs.TPU_LOCAL_RANK_OFFSET
+    except Exception:
+        return None
+    if nodes <= 0 or world_size % nodes:
+        return None
+    count = world_size // nodes
+    if count <= 1 or not 0 <= slot < count:
+        return None
+    return count, slot
 
 
 class DeferredTraces:
@@ -379,8 +423,7 @@ class DeferredTraces:
         """Compile every deferred bucket (see ``_patch_vllm_compile_all_ranges``)."""
         if _deferred_compiler is None:
             raise RuntimeError(
-                "TPU_PRECOMPILE_TRACE_FIRST needs TPU_PARALLEL_PRECOMPILE=1, which "
-                "installs the compiler for deferred traces"
+                "Deferred traces require the TPU parallel precompile patch"
             )
         _deferred_compiler(self.backends)
 

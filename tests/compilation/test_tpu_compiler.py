@@ -474,21 +474,20 @@ class TestTpuCompilerCache:
         )
 
     @staticmethod
-    def _peer_compilers(tmp_path, monkeypatch, n=2, peer_replay="1"):
+    def _peer_compilers(tmp_path, monkeypatch, n=2, eligible=True):
         """Compilers for local ranks 0..n-1 of one host, with a fake backend
-        that records which ranks really compiled. peer_replay=None leaves
-        TPU_PRECOMPILE_PEER_REPLAY unset."""
+        that records which ranks really compiled."""
         import torch
         from vllm.config.utils import Range
 
         from vllm_torchtpu.compilation import tpu_compiler
         from vllm_torchtpu.compilation.tpu_compiler import TpuCompilerAdaptor
 
-        monkeypatch.setenv("TPU_PARALLEL_PRECOMPILE", "1")
-        if peer_replay is None:
-            monkeypatch.delenv("TPU_PRECOMPILE_PEER_REPLAY", raising=False)
-        else:
-            monkeypatch.setenv("TPU_PRECOMPILE_PEER_REPLAY", peer_replay)
+        monkeypatch.setattr(
+            tpu_compiler.shape_variants,
+            "peer_compile_slot",
+            lambda: (n, current["rank"]) if eligible else None,
+        )
         compiled, replayed = [], []
 
         class Compiled:
@@ -741,13 +740,7 @@ class TestTpuCompilerCache:
         compile(b)
         assert compiled == [0, 1]
 
-    @pytest.mark.parametrize("peer_replay", ["0", None])
-    def test_peer_replay_off_compiles_every_rank_itself(
-        self, tmp_path, monkeypatch, peer_replay
-    ):
-        """TPU_PRECOMPILE_PEER_REPLAY off, explicitly or by default (None): no
-        peer lookup, no wait, no link, and no fingerprint recorded; each rank
-        compiles and saves its own."""
+    def test_ineligible_ranks_compile_locally(self, tmp_path, monkeypatch):
         import pickle
 
         from vllm_torchtpu.compilation import tpu_compiler
@@ -757,7 +750,7 @@ class TestTpuCompilerCache:
         )
 
         (a, b), compile, compiled, replayed = self._peer_compilers(
-            tmp_path, monkeypatch, peer_replay=peer_replay
+            tmp_path, monkeypatch, eligible=False
         )
 
         def no_peer_lookup(*args, **kwargs):

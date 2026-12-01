@@ -34,9 +34,10 @@ SIZES = [16, 32, 64, 128, 256, 512, 1024, 2048, 4096]
 
 @pytest.fixture
 def compile_all_ranges(monkeypatch):
-    monkeypatch.setenv("TPU_PARALLEL_PRECOMPILE", "1")
-    monkeypatch.setenv("TPU_PRECOMPILE_BIGGEST_FIRST", "1")
-    monkeypatch.setenv("TPU_PRECOMPILE_PEER_REPLAY", "1")
+    monkeypatch.delenv("TPU_PARALLEL_PRECOMPILE", raising=False)
+    monkeypatch.setenv("VLLM_DISABLE_COMPILE_CACHE", "0")
+    monkeypatch.setenv("VLLM_USE_MEGA_AOT_ARTIFACT", "0")
+    monkeypatch.setattr("torch._inductor.config.force_disable_caches", False)
     # host_slot() takes TPU_LOCAL_RANK_OFFSET off LOCAL_RANK; keep a value from
     # the environment from changing which rank owns which range.
     monkeypatch.delenv("TPU_LOCAL_RANK_OFFSET", raising=False)
@@ -157,44 +158,24 @@ def test_no_wait_when_the_host_size_is_unknown(compile_all_ranges, monkeypatch):
     assert sorted(end for end, _ in calls) == SIZES
 
 
-def test_biggest_first_off_deals_in_vllm_order(compile_all_ranges, monkeypatch):
-    monkeypatch.setenv("TPU_PRECOMPILE_BIGGEST_FIRST", "0")
-    owned = [_owned(_compile(compile_all_ranges, monkeypatch, r)) for r in range(8)]
-    # vLLM's order, smallest first: local rank 0 starts on the smallest range.
-    assert owned == [[16], [32], [64], [128], [256], [512], [1024], [2048, 4096]]
-    for rank in range(8):
-        calls = _compile(compile_all_ranges, monkeypatch, rank)
-        assert sorted(end for end, _ in calls) == SIZES
-
-
 @pytest.mark.parametrize(
-    "biggest_first, firsts",
+    "flag,value",
     [
-        ("1", [4096, 2048, 1024, 512, 256, 128, 64, 32]),
-        ("0", SIZES[:8]),
-        (None, SIZES[:8]),
+        ("TPU_PARALLEL_PRECOMPILE", "0"),
+        ("VLLM_DISABLE_COMPILE_CACHE", "1"),
+        ("VLLM_USE_MEGA_AOT_ARTIFACT", "1"),
     ],
 )
-@pytest.mark.parametrize("peer_replay", ["0", None])
-def test_peer_replay_off_compiles_every_range_without_waiting(
-    compile_all_ranges, monkeypatch, peer_replay, biggest_first, firsts
+def test_incompatible_mode_compiles_locally(
+    compile_all_ranges, monkeypatch, flag, value
 ):
-    """TPU_PRECOMPILE_PEER_REPLAY off, explicitly or by default (None): no
-    owners and no waits; each local rank starts on a different range and
-    compiles every range itself."""
-    for name, value in [
-        ("TPU_PRECOMPILE_PEER_REPLAY", peer_replay),
-        ("TPU_PRECOMPILE_BIGGEST_FIRST", biggest_first),
-    ]:
-        if value is None:
-            monkeypatch.delenv(name)
-        else:
-            monkeypatch.setenv(name, value)
-    runs = [_compile(compile_all_ranges, monkeypatch, r) for r in range(8)]
-    assert [calls[0][0] for calls in runs] == firsts
-    for calls in runs:
-        assert all(wait == 0.0 for _, wait in calls)
-        assert sorted(end for end, _ in calls) == SIZES
+    monkeypatch.setenv(flag, value)
+    _assert_opted_out(compile_all_ranges, monkeypatch, range(8))
+
+
+def test_disabled_inductor_cache_compiles_locally(compile_all_ranges, monkeypatch):
+    monkeypatch.setattr("torch._inductor.config.force_disable_caches", True)
+    _assert_opted_out(compile_all_ranges, monkeypatch, range(8))
 
 
 def _host_owners(compile_all_ranges, monkeypatch, local_ranks, **kwargs):
@@ -251,21 +232,6 @@ def test_a_slot_outside_the_host_opts_out(compile_all_ranges, monkeypatch):
 def test_peer_replay_is_ignored_with_the_compile_cache_disabled(
     compile_all_ranges, monkeypatch
 ):
-    """Peers hand ranges over through vLLM's compile cache, so with the cache
-    disabled TPU_PRECOMPILE_PEER_REPLAY=1 is an invalid combination: it warns
-    and falls back to every rank compiling every range, without waiting."""
-    import vllm_torchtpu
-
-    warnings = []
-
-    class _Logger:
-        def warning_once(self, msg, *args, **kwargs):
-            warnings.append(msg)
-
-        def __getattr__(self, name):
-            return lambda *args, **kwargs: None
-
-    monkeypatch.setattr(vllm_torchtpu, "logger", _Logger())
     runs = [
         _compile(compile_all_ranges, monkeypatch, r, disable_cache=True)
         for r in range(8)
@@ -273,7 +239,6 @@ def test_peer_replay_is_ignored_with_the_compile_cache_disabled(
     for calls in runs:
         assert all(wait == 0.0 for _, wait in calls)
         assert sorted(end for end, _ in calls) == SIZES
-    assert warnings and "VLLM_DISABLE_COMPILE_CACHE" in warnings[0]
 
 
 def _compile_deferred(

@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the tpu-inference project
 
 import functools
-import math
 import os
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
@@ -137,12 +136,8 @@ if TYPE_CHECKING:
     TPU_ROPE_CACHE_TRUNCATE: bool = False
     TPU_ROPE_CACHE_ROW_MAJOR: bool = False
     TPU_MOE_HASH_TABLE_ROW_MAJOR: bool = False
-    TPU_PARALLEL_PRECOMPILE: bool = False
+    TPU_PARALLEL_PRECOMPILE: bool = True
     TPU_RECLAIM_COMPILE_MEMORY: bool = False
-    TPU_PRECOMPILE_BIGGEST_FIRST: bool = False
-    TPU_PRECOMPILE_PEER_REPLAY: bool = False
-    TPU_PRECOMPILE_PEER_WAIT_S: float = 600.0
-    TPU_PRECOMPILE_TRACE_FIRST: bool = False
     TPU_STREAMIDX_CHUNK_TOKENS: int | None = None
     TPU_SPARSE_MLA_DCP_FUSED_Q_GATHER: bool = True
     TPU_MOE_COLLECTION_CHUNK_SIZE: int = 0
@@ -310,19 +305,15 @@ def env_nonnegative_int(env_name: str, default: int) -> Callable[[], int]:
     similar, where silently substituting the default hides the typo and the
     process runs with a pool size nobody asked for.
     """
-    return _nonnegative(env_int(env_name, default), env_name)
+    parse_int = env_int(env_name, default)
 
-
-def _nonnegative(parse: Callable[[], Any], env_name: str) -> Callable[[], Any]:
-    """Wrap a number parser so a negative value raises instead of passing."""
-
-    def _get_nonnegative_env() -> Any:
-        value = parse()
+    def _get_nonnegative_int_env() -> int:
+        value = parse_int()
         if value < 0:
             raise ValueError(f"Invalid value '{value}' for {env_name}: must be >= 0.")
         return value
 
-    return _get_nonnegative_env
+    return _get_nonnegative_int_env
 
 
 def env_float(env_name: str, default: float) -> Callable[[], float]:
@@ -340,23 +331,6 @@ def env_float(env_name: str, default: float) -> Callable[[], float]:
             ) from exc
 
     return _get_float_env
-
-
-def env_nonnegative_float(env_name: str, default: float) -> Callable[[], float]:
-    """Float knob that must be finite and not negative.
-
-    `nan` and `inf` parse as floats but are rejected: as a timeout, `nan`
-    compares false against everything and `inf` never expires.
-    """
-    parse = _nonnegative(env_float(env_name, default), env_name)
-
-    def _get_nonnegative_float_env() -> float:
-        value = parse()
-        if not math.isfinite(value):
-            raise ValueError(f"Invalid value '{value}' for {env_name}: must be finite.")
-        return value
-
-    return _get_nonnegative_float_env
 
 
 def env_str(env_name: str, default: str) -> Callable[[], str]:
@@ -1090,36 +1064,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Fraction above the time of a full prefix-free step that a step may
     # take before its chunks are shortened.
     "TPU_PP_CHUNK_SLACK": lambda: float(os.getenv("TPU_PP_CHUNK_SLACK", "0.1")),
-    # Enable pre-compile rotation to speed up the startup time.
-    "TPU_PARALLEL_PRECOMPILE": env_bool("TPU_PARALLEL_PRECOMPILE", default=False),
+    # Distribute compatible cold-start compiles among local TPU workers.
+    "TPU_PARALLEL_PRECOMPILE": env_bool("TPU_PARALLEL_PRECOMPILE", default=True),
     # Trade compile-boundary cleanup time for lower resident host memory.
     "TPU_RECLAIM_COMPILE_MEMORY": env_bool("TPU_RECLAIM_COMPILE_MEMORY", default=False),
-    # Under TPU_PARALLEL_PRECOMPILE, take a subgraph's ranges biggest first,
-    # so local rank 0 starts on the biggest one. Off keeps vLLM's order.
-    "TPU_PRECOMPILE_BIGGEST_FIRST": env_bool(
-        "TPU_PRECOMPILE_BIGGEST_FIRST", default=False
-    ),
-    # Replay a bucket another rank of the host compiled instead of compiling
-    # it again: under TPU_PARALLEL_PRECOMPILE each bucket gets one owner rank
-    # per host and the others wait for its artifact. Off compiles every bucket
-    # on every rank, sharing only through the Tier-2 cache.
-    "TPU_PRECOMPILE_PEER_REPLAY": env_bool("TPU_PRECOMPILE_PEER_REPLAY", default=False),
-    # Under TPU_PRECOMPILE_PEER_REPLAY, how long a rank waits for a bucket's
-    # owner to save it before compiling the bucket itself. The default fits
-    # well over a single bucket compile with every rank of the host compiling
-    # at once (~165 s for the biggest Qwen3.5-397B bucket at DP8); raise it for
-    # a model whose biggest bucket takes longer, since a waiter that times out
-    # compiles concurrently with the owner. 0 checks once, then compiles.
-    "TPU_PRECOMPILE_PEER_WAIT_S": env_nonnegative_float(
-        "TPU_PRECOMPILE_PEER_WAIT_S", 600.0
-    ),
-    # With shape-specialized backbone traces (one per token-bucket group, see
-    # compilation/shape_variants.py), trace every group before compiling any
-    # bucket, then compile all buckets at once across the host's ranks
-    # (owners compile, peers replay). Without it each group's buckets compile
-    # before the next group is even traced, so the groups run one after
-    # another and most ranks wait. Needs TPU_PARALLEL_PRECOMPILE.
-    "TPU_PRECOMPILE_TRACE_FIRST": env_bool("TPU_PRECOMPILE_TRACE_FIRST", default=False),
     # Token-axis chunk size for the GLM-5.2 / DSv4 StreamIndex top-k kernel.
     # Cutting the flat token axis into `chunk_tokens`-sized pieces lets each
     # chunk's SparseCore top-k overlap the next chunk's TensorCore scoring.

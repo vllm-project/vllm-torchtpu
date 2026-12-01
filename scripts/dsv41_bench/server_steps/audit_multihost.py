@@ -20,15 +20,9 @@ def audit(root: Path) -> dict:
     # Historical runs used the original disabled-cache recipe. New CI runs
     # share artifacts only inside each host's fresh temporary directory.
     mode = manifests[0]["cache_mode"]
-    if mode not in ("disabled", "cold peer replay"):
+    if mode not in ("disabled", "fresh per host"):
         raise ValueError(f"Unexpected decode cache mode: {mode}")
-    schedule = "1" if mode == "cold peer replay" else "0"
     for index, manifest in enumerate(manifests):
-        if any(
-            manifest.get(flag, "0") != schedule
-            for flag in ("trace_first", "biggest_first")
-        ):
-            raise ValueError(f"Host {index} differs from CI precompile schedule")
         if manifest["host_rank"] != index or manifest["scenario"] != "decode_dp16":
             raise ValueError("Unexpected host rank or scenario")
         for key, expected in {
