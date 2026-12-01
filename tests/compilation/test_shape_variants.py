@@ -482,6 +482,65 @@ def test_warm_start_reuses_the_cache_without_compiling(tmp_path):
     in_child(partial(_warm_start_reuses_the_cache, str(tmp_path)))
 
 
+def _traced_files_patch_on_real_aot(cache_root):
+    """aot_traced_files' patch on vLLM's real AOT save and load.
+
+    The cold warm-up (two traces: the shape-variant retrace adds one) saves a
+    traced-file list beside each AOT artifact. The warm start replays each
+    list, compiles nothing and stays in the cold start's piecewise dir. This
+    small model's two traced sets may agree anyway; what the test pins is that
+    the patch's hooks fire on real vLLM: the cache-dir check matches, the list
+    is saved for every trace, and the load replays it.
+    """
+    import glob
+
+    from vllm_torchtpu.compilation import aot_traced_files
+
+    config, backend = prepare(cache_root)
+    aot_traced_files.patch_vllm_aot_traced_files()
+    starts = count_starts()
+    root = os.path.join(cache_root, "torch_compile_cache")
+
+    def piecewise_dirs():
+        return sorted(d for d in os.listdir(root) if d != "torch_aot_compile")
+
+    assert warm(build(WaveModel, config), config) == 1
+    pattern = os.path.join(root, "torch_aot_compile", "*", "rank_0_0", "model")
+    lists = glob.glob(pattern + ".traced_files.json")
+    assert starts.traced == 2 and len(lists) == 2, lists
+    for path in lists:
+        artifact = path.removesuffix(".traced_files.json")
+        assert aot_traced_files.read_traced_files(artifact)
+    cold_dirs = piecewise_dirs()
+    assert len(cold_dirs) == 1, cold_dirs
+
+    logged = []
+    info = aot_traced_files.logger.info
+
+    def record(msg, *args):
+        logged.append(msg % args)
+        info(msg, *args)
+
+    aot_traced_files.logger.info = record
+    try:
+        torch._dynamo.reset()
+        backend.compiled.clear()
+        starts.traced = starts.loaded = 0
+        assert warm(build(WaveModel, config), config) == 1
+    finally:
+        aot_traced_files.logger.info = info
+    assert (starts.traced, starts.loaded) == (0, 2)
+    assert backend.compiled == []
+    replay = "Hashing the cold compile's traced files"
+    replays = [m for m in logged if m.startswith(replay)]
+    assert len(replays) == 2, logged
+    assert piecewise_dirs() == cold_dirs
+
+
+def test_traced_files_patch_saves_and_replays_on_real_aot(tmp_path):
+    in_child(partial(_traced_files_patch_on_real_aot, str(tmp_path)))
+
+
 def _session_does_not_outlive_warmup(cache_root):
     config, _ = prepare(cache_root)
     warm(build(FlatModel, config), config)
