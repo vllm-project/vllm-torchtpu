@@ -86,6 +86,7 @@ from vllm_torchtpu.core import q38mm_tokhash as _q38mm_tokhash
 from vllm_torchtpu import envs, stall_watchdog, utils
 from vllm_torchtpu.block_major_pool import BlockMajorPoolLayout
 from vllm_torchtpu.compilation import shape_variants
+from vllm_torchtpu.compilation.helper_cache import helper_compile
 from vllm_torchtpu.distributed import utils as dist_utils
 from vllm_torchtpu.distributed.kv_transfer.tpu_connector_stats import (
     TpuKVConnectorStats,
@@ -961,7 +962,7 @@ def mtp_prefill_warmup_block_ids(
     return ids, most
 
 
-@torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+@helper_compile("substitute_placeholder_token")
 def _substitute_placeholder_token(
     input_ids: torch.Tensor,
     token_in_tpu_cur_input_indices: torch.Tensor,
@@ -12093,7 +12094,7 @@ class TPUModelRunner(GPUModelRunner):
         )
         return num_blocks
 
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    @helper_compile("compute_selected_logits")
     def compute_selected_logits(
         self, hidden_states: torch.Tensor, indices_do_sample: torch.Tensor
     ) -> torch.Tensor:
@@ -12102,7 +12103,7 @@ class TPUModelRunner(GPUModelRunner):
         selected = torch.index_select(hidden_states, 0, indices_do_sample)
         return self.model.compute_logits(selected)
 
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    @helper_compile("compute_logits_from_hidden_states")
     def compute_logits_from_hidden_states(
         self, hidden_states: torch.Tensor
     ) -> torch.Tensor:
@@ -12132,7 +12133,7 @@ class TPUModelRunner(GPUModelRunner):
             self.input_batch, self.requests
         )
 
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    @helper_compile("compute_selected_top_tokens")
     def compute_selected_top_tokens(
         self, hidden_states: torch.Tensor, indices_do_sample: torch.Tensor
     ) -> torch.Tensor:
@@ -12140,14 +12141,14 @@ class TPUModelRunner(GPUModelRunner):
         selected = torch.index_select(hidden_states, 0, indices_do_sample)
         return greedy_top_tokens.top_tokens(self._greedy_head_owner, selected)
 
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    @helper_compile("compute_top_tokens_from_hidden_states")
     def compute_top_tokens_from_hidden_states(
         self, hidden_states: torch.Tensor
     ) -> torch.Tensor:
         assert self._greedy_head_owner is not None
         return greedy_top_tokens.top_tokens(self._greedy_head_owner, hidden_states)
 
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    @helper_compile("spec_bonus_and_target_logits")
     def spec_bonus_and_target_logits(
         self,
         logits: torch.Tensor,
@@ -12167,7 +12168,7 @@ class TPUModelRunner(GPUModelRunner):
         target_logits = torch.index_select(logits, 0, target_logits_indices)
         return bonus_token_ids, target_logits
 
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    @helper_compile("spec_bonus_and_target_tokens")
     def spec_bonus_and_target_tokens(
         self,
         tokens: torch.Tensor,
@@ -12180,7 +12181,7 @@ class TPUModelRunner(GPUModelRunner):
         target_argmax = torch.index_select(tokens, 0, target_logits_indices)
         return bonus_token_ids.view(-1), target_argmax.view(-1)
 
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    @helper_compile("spec_gather_bonus_and_target_logits")
     def spec_gather_bonus_and_target_logits(
         self,
         logits: torch.Tensor,
@@ -12206,7 +12207,7 @@ class TPUModelRunner(GPUModelRunner):
 
     # TODO: Under SPMD mode, sample_from_logits has correctness issue.
     #       Re-enable the torch.compile once the issue is fixed in torchxla.
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    @helper_compile("sample_from_logits")
     def sample_from_logits(
         self,
         logits: torch.Tensor,
@@ -12227,7 +12228,7 @@ class TPUModelRunner(GPUModelRunner):
             logits, temperatures, u, top_k, top_p, topk_candidates
         )
 
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    @helper_compile("spec_logprob_row_tokens")
     def spec_logprob_row_tokens(
         self,
         next_tokens: torch.Tensor,
@@ -12239,7 +12240,7 @@ class TPUModelRunner(GPUModelRunner):
             next_tokens, bonus_logits_indices, draft_lengths, final_logits_indices
         )
 
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    @helper_compile("gather_logprobs")
     def gather_logprobs(
         self, logits: torch.Tensor, sampled_tokens: torch.Tensor
     ) -> LogprobsTensors:

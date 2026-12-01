@@ -12,6 +12,7 @@ from urllib.parse import urlparse
 import torch
 import torch.profiler
 import torch_tpu  # noqa: F401
+import vllm.envs as vllm_envs
 from torch_tpu._internal.profiler import TpuProfilerConfig
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.distributed.kv_transfer import (
@@ -23,7 +24,9 @@ from vllm.distributed.parallel_state import (
     ensure_model_parallel_initialized,
     get_pp_group,
     get_tensor_model_parallel_rank,
+    get_world_group,
     init_distributed_environment,
+    model_parallel_is_initialized,
 )
 from vllm.utils.gc_utils import freeze_gc_heap, maybe_attach_gc_debug_callback
 from vllm.utils.torch_utils import set_torch_threads_for_runtime
@@ -33,6 +36,7 @@ from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
 
 import vllm_torchtpu.distributed.utils as dist_utils
 from vllm_torchtpu import envs, profiler_trace, utils
+from vllm_torchtpu.compilation import helper_cache
 from vllm_torchtpu.distributed.pcp_rank_order import pcp_topology_order
 from vllm_torchtpu.layers.adapter.attention import TPU_STR_DTYPE_TO_TORCH_DTYPE
 from vllm_torchtpu.logger import init_logger
@@ -475,6 +479,10 @@ class TPUWorker(WorkerBase):
             profiler_rank=self.profile_rank,
             profiler_world_size=self.profile_world_size,
         )
+        # Persist the runner's helper graphs with the compile cache (see
+        # compilation/helper_cache.py).
+        if envs.TPU_HELPER_COMPILE_CACHE and not vllm_envs.VLLM_DISABLE_COMPILE_CACHE:
+            helper_cache.configure(self.vllm_config)
         logger.info(
             "Init worker | "
             "rank=%s | "
@@ -491,10 +499,38 @@ class TPUWorker(WorkerBase):
         # f"hbm={utils.hbm_usage_gb(self.devices)}GiB")
         vllm_utils.report_usage_stats(self.vllm_config)
 
+    def _kv_cache_size_pinned(self) -> bool:
+        """Whether every rank's KV block count is already fixed by
+        `num_gpu_blocks_override`, set by the user or by the runner's
+        compact-mamba sizing in get_kv_cache_spec, which vLLM calls before
+        determine_available_memory.
+
+        Agreed (MIN) across the world group, which is exactly the ranks that
+        share the profile run's collectives: this engine's TP x PCP x PP ranks,
+        plus the other DP engines only when EP couples them -- dense DP engines
+        each get their own tpu_dist world (see init_device).
+        """
+        pinned = int(self.cache_config.num_gpu_blocks_override is not None)
+        dist = torch.distributed
+        if (
+            dist.is_available()
+            and dist.is_initialized()
+            and model_parallel_is_initialized()
+        ):
+            world = get_world_group()
+            if world.world_size > 1:
+                pinned = utils.min_over_group(pinned, world.cpu_group)
+        return bool(pinned)
+
     def determine_available_memory(self) -> int:
         # To determine a reasonable kv_cache_memory_bytes for a specific vllm
         # setup, users can run vllm without this flag, and collect the
-        # total_hbm_avail_gb value logged later in this function.
+        # total_hbm_avail_gb value logged later in this function -- only from
+        # a run whose log says profile_run=ran. With profile_run=skipped (the
+        # KV size was pinned first, e.g. by compact-mamba sizing on hybrid
+        # models) that value was measured before any activation memory was
+        # allocated, so it over-sizes the KV cache: pin --num-gpu-blocks-override
+        # from the "TPU KV cache size" line instead.
         if kv_cache_memory_bytes := self.cache_config.kv_cache_memory_bytes:
             msg = (
                 "kv_cache_memory_bytes in cache_config is specified."
@@ -509,9 +545,28 @@ class TPUWorker(WorkerBase):
             logger.info(msg)
             return kv_cache_memory_bytes
 
-        # VLLM directive of the percentage of HBM memory the model executor can use
-        self.model_runner.profile_run(self.model_runner.max_num_tokens)
+        # q38 STARTUP-1 (#2685, VLLM_TPU_Q38_STARTUP_SKIP_PROFILE, default off): off profiles
+        # exactly as the parent form (no pinned check, no collective).
+        skip_gate = envs.VLLM_TPU_Q38_STARTUP_SKIP_PROFILE
+        profile_skipped = skip_gate and self._kv_cache_size_pinned()
+        if profile_skipped:
+            # The KV cache size is already fixed: vLLM replaces the block count
+            # derived from the budget below with num_gpu_blocks_override, so
+            # profiling it would only cost a throwaway compile of the largest
+            # token bucket. The kernel pre-warm it also does already ran in
+            # load_model (_initialize_pallas_kernels), and its sampling
+            # precompiles run again in capture_model. The budget below then
+            # sees the HBM in use after load_model, without the profile
+            # compile's activation slab and program reservation.
+            logger.info(
+                "Skipping the profile run: the KV cache size is pinned "
+                "(num_gpu_blocks_override=%d) before memory profiling.",
+                self.cache_config.num_gpu_blocks_override,
+            )
+        else:
+            self.model_runner.profile_run(self.model_runner.max_num_tokens)
 
+        # VLLM directive of the percentage of HBM memory the model executor can use
         gpu_memory_utilization = self.cache_config.gpu_memory_utilization
         budget = utils.compute_hbm_budget(self.devices, gpu_memory_utilization)
 
@@ -566,13 +621,14 @@ class TPUWorker(WorkerBase):
             "total_hbm_used_gb=%rGiB | "
             "kv_connector_hbm_reserve_gb=%rGiB | "
             "pp_handoff_hbm_reserve_gb=%rGiB | "
-            "total_hbm_avail_gb=%rGiB",
+            "total_hbm_avail_gb=%rGiB" + (" | profile_run=%s" if skip_gate else ""),
             total_hbm_limit_gb,
             total_hbm_limit_cap_gb,
             total_hbm_used_gb,
             kv_connector_hbm_reserve_gb,
             pp_handoff_hbm_reserve_gb,
             total_hbm_avail_gb,
+            *(("skipped" if profile_skipped else "ran",) if skip_gate else ()),
         )
 
         if available <= 0:
