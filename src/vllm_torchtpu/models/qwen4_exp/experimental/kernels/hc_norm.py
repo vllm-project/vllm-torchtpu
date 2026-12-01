@@ -12,8 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Provenance: copied from src/vllm_torchtpu/kernels/qwen4_exp/hc_norm.py
-#   at 9061fd34883df781b65bfc0eaad0686a36d88799.
+# Provenance: copied from src/vllm_torchtpu/kernels/qwen4_exp/hc_norm.py at
+# 5e8bbc8ff07b16beb8b08920ebe5a5a29a294d65.
 #   Owned by models/qwen4_exp from this copy on.
 """Optional prefill HC branch normalization with one BF16 output boundary."""
 

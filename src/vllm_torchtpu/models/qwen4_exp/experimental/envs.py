@@ -245,6 +245,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_GDN_KERNEL_ZERO_OUT": env_bool("TPU_GDN_KERNEL_ZERO_OUT", default=False),
     "TPU_GDN_RAW_BA": env_bool("TPU_GDN_RAW_BA", default=False),
     "TPU_GDN_RAW_QKV": env_bool("TPU_GDN_RAW_QKV", default=False),
+    "TPU_QWEN4_HC_DECODE_FUSED": env_bool("TPU_QWEN4_HC_DECODE_FUSED"),
+    "TPU_QWEN4_HC_PREFILL_NORM": env_with_choices(
+        "TPU_QWEN4_HC_PREFILL_NORM",
+        "vpu",
+        ["vpu", "rows64", "gram", "gram64", "bf16ep", "bf16ep64"],
+        case_sensitive=False,
+    ),
     "VLLM_TPU_FUSED_READ_OFFSET_UPDATE": env_bool(
         "VLLM_TPU_FUSED_READ_OFFSET_UPDATE", default=True
     ),
@@ -253,6 +260,23 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_GDN_STEP_KERNEL_METADATA": env_bool("VLLM_TPU_GDN_STEP_KERNEL_METADATA"),
     "VLLM_TPU_GDN_V3_SINGLE_LAUNCH": env_bool("VLLM_TPU_GDN_V3_SINGLE_LAUNCH"),
     "VLLM_TPU_GDN_V3_WINDOW_VERIFY": env_bool("VLLM_TPU_GDN_V3_WINDOW_VERIFY"),
+    "VLLM_TPU_HC_PREFILL_COMBINE_MIX": env_bool("VLLM_TPU_HC_PREFILL_COMBINE_MIX"),
+    "VLLM_TPU_HC_PREFILL_INJECT": env_bool("VLLM_TPU_HC_PREFILL_INJECT"),
+    "VLLM_TPU_HC_PREFILL_TILE": lambda: (
+        None
+        if not (os.getenv("VLLM_TPU_HC_PREFILL_TILE") or "").strip()
+        else "auto"
+        if os.getenv("VLLM_TPU_HC_PREFILL_TILE", "").strip().lower() == "auto"
+        else env_nonnegative_int("VLLM_TPU_HC_PREFILL_TILE", 0)()
+    ),
+    "VLLM_TPU_HC_PREFILL_UP_T": env_bool("VLLM_TPU_HC_PREFILL_UP_T"),
+    "VLLM_TPU_HC_PREFILL_WIDE_TILE": env_nonnegative_int(
+        "VLLM_TPU_HC_PREFILL_WIDE_TILE", 0
+    ),
+    "VLLM_TPU_HC_UP_PRETRANSPOSE": lambda: env_bool(
+        "VLLM_TPU_HC_UP_PRETRANSPOSE",
+        default=env_bool("TPU_QWEN4_HC_DECODE_FUSED")(),
+    )(),
     "VLLM_TPU_MAMBA_TAIL_FOLD": env_bool("VLLM_TPU_MAMBA_TAIL_FOLD", default=False),
     "VLLM_TPU_MAMBA_TAIL_FOLD_DCP": env_bool(
         "VLLM_TPU_MAMBA_TAIL_FOLD_DCP", default=False
