@@ -2817,6 +2817,58 @@ class TPUModelRunner(GPUModelRunner):
         else:
             return np.array([], dtype=np.int32), np.array([], dtype=np.int32)
 
+    def _chunk_input_ids(
+        self,
+        cur_input_indices: np.ndarray,
+        pre_next_tokens_indices: np.ndarray,
+        spec_decode_metadata: SpecDecodeMetadata | None,
+    ) -> torch.Tensor:
+        """A chunk's input ids after the async token substitution, with the
+        verify drafts of ``spec_decode_metadata`` sourced for the rejection
+        sampler. A model runner subclass may override it to build both in
+        fewer programs; it must return the same values."""
+        input_ids = self._apply_async_token_substitution(
+            self.input_ids, cur_input_indices, pre_next_tokens_indices
+        )
+        # Async spec: the drafts the target verifies live in the substituted
+        # input_ids (host input_ids_cpu holds placeholders), so re-source the
+        # rejection sampler's draft_token_ids from the device.
+        if (
+            self.scheduler_config.async_scheduling
+            and spec_decode_metadata is not None
+            and len(cur_input_indices) > 0
+        ):
+            spec_decode_metadata.draft_token_ids = compiled_extract_draft_token_ids(
+                input_ids,
+                spec_decode_metadata.final_logits_indices,
+                spec_decode_metadata.target_logits_indices,
+            )
+        elif (
+            spec_decode_metadata is not None
+            and spec_decode_metadata.draft_token_ids is None
+        ):
+            # Nothing substituted this chunk, so the host drafts are real.
+            spec_decode_metadata.draft_token_ids = (
+                spec_decode_metadata.upload_deferred_draft_token_ids(self.device)
+            )
+        return input_ids
+
+    def _spec_verify_chunk_logits(
+        self,
+        hidden_states: torch.Tensor,
+        md: SpecDecodeMetadata,
+        cur_start_idx: int,
+        cur_end_idx: int,
+    ) -> torch.Tensor | None:
+        """The logits of a spec-verify chunk computed by a model runner
+        subclass, or None (the default) for the runner's own LM head call.
+
+        Called on the last PP stage for a chunk with spec-decode metadata, no
+        greedy top-token head and no distributed sampling. A subclass that
+        returns logits must also sample them: its `_sample_spec_verify_chunk`
+        receives what this returns."""
+        return None
+
     def _apply_async_token_substitution(
         self,
         input_ids: torch.Tensor,
@@ -4711,30 +4763,9 @@ class TPUModelRunner(GPUModelRunner):
             # offset; clear it before this chunk's forward gathers it.
             self._reset_read_offsets_for_new_requests(start_index, num_reqs)
 
-            input_ids = self._apply_async_token_substitution(
-                self.input_ids, cur_input_indices, pre_next_tokens_indices
+            input_ids = self._chunk_input_ids(
+                cur_input_indices, pre_next_tokens_indices, spec_decode_metadata
             )
-            # Async spec: the drafts the target verifies live in the substituted
-            # input_ids (host input_ids_cpu holds placeholders), so re-source the
-            # rejection sampler's draft_token_ids from the device.
-            if (
-                self.scheduler_config.async_scheduling
-                and spec_decode_metadata is not None
-                and len(cur_input_indices) > 0
-            ):
-                spec_decode_metadata.draft_token_ids = compiled_extract_draft_token_ids(
-                    input_ids,
-                    spec_decode_metadata.final_logits_indices,
-                    spec_decode_metadata.target_logits_indices,
-                )
-            elif (
-                spec_decode_metadata is not None
-                and spec_decode_metadata.draft_token_ids is None
-            ):
-                # Nothing substituted this chunk, so the host drafts are real.
-                spec_decode_metadata.draft_token_ids = (
-                    spec_decode_metadata.upload_deferred_draft_token_ids(self.device)
-                )
             draft_input_ids_src = input_ids
 
             # Slice the per-chunk multimodal mask/embeddings (the chunk
@@ -4918,6 +4949,20 @@ class TPUModelRunner(GPUModelRunner):
                         logits = self.compute_selected_top_tokens(
                             hidden_states, logits_indices
                         )
+                    elif (
+                        spec_decode_metadata is not None
+                        and chunk_dist_mode is None
+                        and (
+                            verify_logits := self._spec_verify_chunk_logits(
+                                hidden_states,
+                                spec_decode_metadata,
+                                start_index,
+                                end_index,
+                            )
+                        )
+                        is not None
+                    ):
+                        logits = verify_logits
                     elif chunk_dist_mode is not None:
                         logits = self.select_sample_hidden_states(
                             hidden_states, logits_indices
