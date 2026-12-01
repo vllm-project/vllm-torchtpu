@@ -755,6 +755,7 @@ def _kernel(
     precision: frozenset = frozenset(),
     pair: bool = False,
     table_rows=None,
+    carry_full_width: bool = False,
 ):
     """`msa_attention._kernel_v2` that also writes ``lse = m + log(l)``
     (``-inf`` for a row that sees no slot; its output is 0). Scores, the
@@ -773,7 +774,9 @@ def _kernel(
 
     A tile of one group (its first and last) runs a plain softmax that
     keeps nothing in the m / l / acc scratch, and a tile with no page only
-    writes its zero output.
+    writes its zero output. With `carry_full_width`, the groups of a tile of
+    several run at the full width only: half the step bodies, so less code to
+    fetch into instruction memory on every call (decode).
 
     A 4-bit cache (`fp4_rows`: static K / V scale-page rows, or ``"head"``
     for rows ``2k, 2k + 1`` of the cache-row KV head ``k``, or ``("head",
@@ -797,6 +800,11 @@ def _kernel(
     copies: one window of `pages_per_step` 128-word rows from its first
     page's row when its last page's falls in it (the union is sorted by key;
     ``window_ref`` notes which, and where it starts), else one row a page."""
+    # Page matches of streamed 4-bit groups from one MXU pass, and one
+    # window branch in the table-row wait (TPU_MINIMAX_M3_MSA_MXU_PAGE_HITS).
+    from vllm_torchtpu.models.minimax_m3.experimental import envs
+
+    mxu_page_hits = bool(envs.TPU_MINIMAX_M3_MSA_MXU_PAGE_HITS)
     fp4 = fp4_rows is not None
     # `bf16_cache`: the last scratch is the cache's pages unpacked to bf16,
     # [cache_size, S, 2D]; filled after the cache, read when it is in use.
@@ -939,11 +947,21 @@ def _kernel(
         """Waits for `copy_rows` of `group`."""
         if windows:
             pl.when(fits)(row_copy(slot, 0, window).wait)
-        count = jnp.where(fits, 0, work_count_ref[group])
-        n = 1
-        while n <= pages_per_step:
-            pl.when((count & n) != 0)(row_copy(slot, 0, n * _TABLE_ROW).wait)
-            n *= 2
+        if not mxu_page_hits:
+            count = jnp.where(fits, 0, work_count_ref[group])
+            n = 1
+            while n <= pages_per_step:
+                pl.when((count & n) != 0)(row_copy(slot, 0, n * _TABLE_ROW).wait)
+                n *= 2
+            return
+
+        @pl.when(jnp.logical_not(fits))
+        def _rows():  # one wait per set bit of the row count
+            count = work_count_ref[group]
+            n = 1
+            while n <= pages_per_step:
+                pl.when((count & n) != 0)(row_copy(slot, 0, n * _TABLE_ROW).wait)
+                n *= 2
 
     def row_page(slot, g, key, fits, start):
         word = page_table_lib.word_index(page_table_ref, key)
@@ -1478,6 +1496,12 @@ def _kernel(
             local_limit = local_limit_ref[...]
             keys, values, masks, k_scales, v_scales = [], [], [], [], []
             limits = []
+            # Streamed 4-bit groups take every page's token matches from one
+            # MXU pass (below) instead of a cross-lane max per page, whose
+            # serial XLU chain set the decode step's critical path
+            # (TPU_MINIMAX_M3_MSA_MXU_PAGE_HITS; same masks).
+            mxu_hits = mxu_page_hits and fp4 and not cached
+            pages = []
             for g in range(width):
                 if from_bf16:
                     entry = work_page_ref[msa_attention._slot(meta, pages_per_step, g)]
@@ -1486,14 +1510,17 @@ def _kernel(
                     kv_ref, scale_ref = None, scale_buf_ref.at[slot]
                 else:
                     page, kv_ref, scale_ref = group_page(g)
-                # 0/1 and slot-count maxima in f32: an int32 cross-lane max
-                # lowers to two serial f32 passes (high and low 16 bits).
-                hit = jnp.max(
-                    (selected == page).astype(jnp.float32), axis=1, keepdims=True
-                )
-                limit = jnp.where(local_page == page, local_limit, page_size)
-                limit = jnp.where((page >= 0) & (hit > 0), limit, 0)  # [Bq, 1]
-                seen = jnp.max(limit.astype(jnp.float32)).astype(jnp.int32)
+                pages.append(page)
+                if not mxu_hits:
+                    # 0/1 and slot-count maxima in f32: an int32 cross-lane max
+                    # lowers to two serial f32 passes (high and low 16 bits).
+                    hit = jnp.max(
+                        (selected == page).astype(jnp.float32), axis=1, keepdims=True
+                    )
+                    limit = jnp.where(local_page == page, local_limit, page_size)
+                    limit = jnp.where((page >= 0) & (hit > 0), limit, 0)  # [Bq, 1]
+                    seen = jnp.max(limit.astype(jnp.float32)).astype(jnp.int32)
+                    masks.append(slots < limit)  # [Bq, S]
                 if fp4:
                     # Stale or unwritten slots hold finite int4 values and
                     # scales that `_fp4_page` reads as 0 when non-finite, so
@@ -1548,8 +1575,26 @@ def _kernel(
                     values.append(rows[:, head_dim:])
                 if not fp4:
                     keys.append(rows[:, :head_dim])
-                masks.append(slots < limit)  # [Bq, S]
-                limits.append(limit)
+                if not mxu_hits:
+                    limits.append(limit)
+            if mxu_hits:
+                # Matches of each token's selection, per page and already
+                # broadcast over its slots ([W * Bq, S]; 0/1 terms and counts
+                # are exact in bf16 / f32).
+                hits = jax.lax.dot_general(
+                    jnp.concatenate(
+                        [(selected == page).astype(jnp.bfloat16) for page in pages]
+                    ),
+                    jnp.ones((selected.shape[1], page_size), jnp.bfloat16),
+                    (((1,), (0,)), ((), ())),
+                    preferred_element_type=jnp.float32,
+                )
+                for g, page in enumerate(pages):
+                    hit = hits[g * block_q : (g + 1) * block_q]
+                    limit = jnp.where(local_page == page, local_limit, page_size)
+                    limit = jnp.where((page >= 0) & (hit > 0), limit, 0)
+                    masks.append(slots < limit)  # [Bq, S]
+                    limits.append(limit)
             k = jnp.concatenate(keys, axis=0)
             v = jnp.concatenate(values, axis=0)
             token_mask = jnp.concatenate(masks, axis=1)
@@ -1864,9 +1909,10 @@ def _kernel(
         # Slots past the group's pages hold stale bytes: their limits are 0, so
         # their scores are masked and their value rows zeroed.
         # Run at the narrowest width holding the group's pages (`_STEP_WIDTHS`;
-        # groups are 16, 32 or 64 pages by call). A step costs per score column,
-        # filled or not (~2.3 us at 16 pages, ~1.1 us at 4, twin standalone
-        # j-952e8a64), plus ~0.7 us whatever its width (j-aec3278d).
+        # with `carry_full_width`, carried groups at the full width). A step
+        # costs per score column, filled or not (~2.3 us at 16 pages, ~1.1 us
+        # at 4, twin standalone j-952e8a64), plus ~0.7 us whatever its width
+        # (j-aec3278d).
         def run_widths(count=count, first=first, last=last):
             single = first & last
             if k16_nop:  # timing probe: no attention work, zero outputs
@@ -1902,6 +1948,12 @@ def _kernel(
                         )
                     continue
                 pl.when(fits & single)(functools.partial(body, width, True))
+                if carry_full_width:
+                    if width == pages_per_step:
+                        pl.when(jnp.logical_not(single))(
+                            functools.partial(body, width, False)
+                        )
+                    continue
                 pl.when(fits & jnp.logical_not(single))(
                     functools.partial(body, width, False)
                 )
@@ -2211,6 +2263,7 @@ def _attention_call(
     tiles_per_head=0,
     precision=frozenset(),
     pair=False,
+    carry_full_width=False,
 ):
     """One kernel call over the tiles ``tile_offset + [0, tiles)`` of the
     head-major ``q [G * Hg, T, D]``, ``selected [G, T, K]``, ``local_page``
@@ -2412,6 +2465,7 @@ def _attention_call(
             | max_free_levers()
             | (k1_levers() | k16_levers() | k19_levers() if fp4 else frozenset()),
             pair=pair,
+            carry_full_width=carry_full_width,
             **({"fp4_rows": scale_rows} if fp4 else {}),
         ),
         grid_spec=grid_spec,
@@ -3079,12 +3133,12 @@ DECODE_OPT_ENV = "TPU_MINIMAX_M3_MSA_DECODE_OPT"
 
 def decode_opt() -> dict:
     """`TPU_MINIMAX_M3_MSA_DECODE_OPT` (read when the program is traced) for
-    decode batches of 8-token tiles with wide groups (`msa_dcp`, more than
-    128 tokens), items separated by "," or "+" (inside comma-separated env
-    lists): ``widths=<w/w/...>`` the step widths below
-    the full group; ``pps=<n>`` pages per group; ``pair``: every decode call
-    (`_chunked_call`, any batch) runs its one-group tiles two at a time
-    (`_pair_loop`). Empty = off (the defaults)."""
+    decode batches of 8-token tiles of more than 128 tokens (`msa_dcp`),
+    items separated by "," or "+" (inside comma-separated env lists):
+    ``widths=<w/w/...>`` the step widths below the full group (default
+    `msa_dcp.DECODE_STEP_WIDTHS`, also with ``pps``); ``pps=<n>`` pages per
+    group; ``pair``: every decode call (`_chunked_call`, any batch) runs its
+    one-group tiles two at a time (`_pair_loop`). Empty = off (the defaults)."""
     spec = os.environ.get(  # experimental-env-read: served reference flags
         DECODE_OPT_ENV, ""
     ).strip()  # experimental-env-read: served reference flags  # noqa: E501
@@ -3345,6 +3399,10 @@ def _chunked_call(
     align = _merged_store_rows(block_q, num_q_heads // num_heads, q.dtype)
     tiles_per_step = _tiles_per_step(num_tiles, block_q, align)
     decode = num_chunks == 1 and num_tokens <= _DECODE_MAX_TOKENS and not cache_size
+    from vllm_torchtpu.models.minimax_m3.experimental import envs
+
+    if decode and envs.TPU_MINIMAX_M3_MSA_DECODE_G24:
+        call = functools.partial(call, carry_full_width=True)
     if decode and decode_pair():
         _proof(DECODE_OPT_ENV, "MSA decode tiles run two at a time (pair)")
         call = functools.partial(call, pair=True)
