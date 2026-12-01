@@ -39,6 +39,7 @@ from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import (
     bref_override,
     config,
     dcp_sc_compact,
+    glm_dcp_block_topk,
     metadata,
     streaming_topk,
 )
@@ -1505,6 +1506,7 @@ def select_with_glm52_prefill_window[T](
         "shared_meta",
         "dcp_axis_name",
         "stream_long_glm_prefill",
+        "glm_dcp_block_selector",
     ),
 )
 def streamindex_topk(
@@ -1542,6 +1544,7 @@ def streamindex_topk(
     decode_ring: int = 0,
     shared_meta: bool = False,
     stream_long_glm_prefill: bool = False,
+    glm_dcp_block_selector: bool = False,
     dcp_axis_name: str | None = None,
 ) -> jax.Array | tuple[Any, ...]:  # (out, [scores,] [tied])
     """StreamIndex Top-K retrieval.
@@ -1650,6 +1653,8 @@ def streamindex_topk(
       stream_long_glm_prefill: score rows wider than 65,536 positions with
         `streaming_topk` (valid words only) instead of `sparsecore_topk`.
         Same indices.
+      glm_dcp_block_selector: select with `glm_dcp_block_topk` (exact) on the
+        return-scores path when it supports the score shape.
       dcp_axis_name: with `cp_size > 1`, inside a `shard_map` over this axis:
         each chunk's top-k is the exact top-k over every rank's shard
         (`sparsecore_topk_dcp`, which sums the radix histograms over the
@@ -2206,6 +2211,15 @@ def streamindex_topk(
                     scheduling_group_id=sc_group,
                     after=topk_idxs[-1] if topk_idxs else None,
                 )
+            elif (
+                return_scores
+                and glm_dcp_block_selector
+                and glm_dcp_block_topk.is_supported(scores.shape, k)
+            ):
+                chunk_topk_idxs, chunk_topk_scores = glm_dcp_block_topk.select(
+                    scores, eff_row_lengths[start : start + chunk_len], sc_group
+                )
+                topk_scores_list.append(chunk_topk_scores)
             elif return_scores:
                 chunk_topk_idxs, chunk_topk_scores = sparsecore_topk(
                     scores,
@@ -2329,6 +2343,8 @@ SMALL_AG_MAX_TOKENS = 8
         "kv_layout",
         "chunk_tokens",
         "dcp_axis_name",
+        "local_window",
+        "glm_dcp_block_selector",
         "a2a_merge",
         "hist_merge",
         "skip_empty_decode",
@@ -2369,6 +2385,8 @@ def streamindex_topk_dcp(
     kv_layout: KVLayout | str = KVLayout.HEAD_ALONG_SUBLANE,
     chunk_tokens: int | None = None,
     dcp_axis_name: str = DCP_AXIS_NAME,
+    local_window: int = 0,
+    glm_dcp_block_selector: bool = False,
     a2a_merge: bool = False,
     hist_merge: bool = False,
     skip_empty_decode: bool = False,
@@ -2461,6 +2479,13 @@ def streamindex_topk_dcp(
         query-token axis, which is orthogonal to the KV axis DCP shards, so the
         two compose.
       dcp_axis_name: name of the DCP mesh axis.
+      local_window: optional rank-local token capacity for a shorter scoring
+        path: a step whose sequences all fit scores only that prefix of each
+        page table; otherwise the full table. Used only when the local scoring
+        holds no collective (no hist_merge, lane split or overlap pin), so
+        every rank takes the same branch.
+      glm_dcp_block_selector: on the full-width branch, select with the exact
+        GLM DCP2 block selector for its measured shape.
       a2a_merge: merge over the token axis with an `all_to_all` instead of over
         the candidate axis with an `all_gather`; see above. Same result.
       hist_merge: find the global top-k in each chunk's SparseCore pass by
@@ -2663,37 +2688,86 @@ def streamindex_topk_dcp(
             )
         local_page_indices = jnp.mod(page_indices, jnp.int32(cache_kv.shape[0]))
 
-        local = streamindex_topk(
-            q,
-            indexer_weights,
-            cache_kv,
-            seq_lens,
-            local_page_indices,
-            cu_q_lens,
-            distribution,
-            k=k,
-            compression_ratio=compression_ratio,
-            num_kv_pages_per_block=num_kv_pages_per_block,
-            num_queries_per_block=num_queries_per_block,
-            buffer_count=buffer_count,
-            vmem_limit_bytes=vmem_limit_bytes,
-            decode_req_batch_size=decode_req_batch_size,
-            enable_early_exit=False,
-            kv_layout=kv_layout,
-            chunk_tokens=chunk_tokens,
-            cp_size=dcp_size,
-            cp_rank=dcp_rank,
-            interleave_size=interleave_size,
-            return_scores=not hist_merge,
-            skip_empty_decode=skip_empty_decode,
-            skip_empty_decode_chunked=skip_empty_decode_chunked,
-            final_sc_tie=tuple(ov_args[:1]) if pin else (),
-            decode_pack=decode_pack,
-            decode_ring=decode_ring,
-            shared_meta=shared_meta,
-            dcp_axis_name=dcp_axis_name if hist_merge else None,
-            lane_gather_axis=lane_axis if chunk_gather else None,
+        def score(table, *, use_blocks=False):
+            return streamindex_topk(
+                q,
+                indexer_weights,
+                cache_kv,
+                seq_lens,
+                table,
+                cu_q_lens,
+                distribution,
+                k=k,
+                compression_ratio=compression_ratio,
+                num_kv_pages_per_block=num_kv_pages_per_block,
+                num_queries_per_block=num_queries_per_block,
+                buffer_count=buffer_count,
+                vmem_limit_bytes=vmem_limit_bytes,
+                decode_req_batch_size=decode_req_batch_size,
+                enable_early_exit=False,
+                kv_layout=kv_layout,
+                chunk_tokens=chunk_tokens,
+                cp_size=dcp_size,
+                cp_rank=dcp_rank,
+                interleave_size=interleave_size,
+                return_scores=not hist_merge,
+                skip_empty_decode=skip_empty_decode,
+                skip_empty_decode_chunked=skip_empty_decode_chunked,
+                final_sc_tie=tuple(ov_args[:1]) if pin else (),
+                decode_pack=decode_pack,
+                decode_ring=decode_ring,
+                shared_meta=shared_meta,
+                dcp_axis_name=dcp_axis_name if hist_merge else None,
+                lane_gather_axis=lane_axis if chunk_gather else None,
+                glm_dcp_block_selector=use_blocks,
+            )
+
+        # TPU_DCP_INDEXER_LOCAL_WINDOW (develop/glm52-serving 77dd0ee12c):
+        # narrow every row's rank-local page table to the window when all
+        # sequences fit; otherwise score the full table, there optionally
+        # with the GLM DCP2 block selector (064048128e). Page tables keep one
+        # row per request; cache writes and the candidate exchange stay shared.
+        page_size = (
+            cache_kv.shape[-1]
+            if KVLayout.parse(kv_layout) == KVLayout.SEQ_ALONG_LANE
+            else cache_kv.shape[1] * cache_kv.shape[2]
         )
+        pages = local_window // page_size
+        pages_per_seq, remainder = divmod(local_page_indices.size, seq_lens.size)
+        if (
+            compression_ratio == 1
+            and k <= pages * page_size
+            and not remainder
+            and 0 < pages < pages_per_seq
+            and not hist_merge
+            and not lane_split
+            and not pin
+        ):
+            table = local_page_indices.reshape(seq_lens.size, pages_per_seq)
+            # Only complete interleave stripes are counted, so even the rank
+            # owning the partial final stripe fits this page-table prefix.
+            max_global_tokens = (
+                pages * page_size // interleave_size * interleave_size * dcp_size
+            )
+            use_blocks = (
+                glm_dcp_block_selector
+                and dcp_size == 2
+                and interleave_size == 4
+                and not a2a_merge
+                and local_window == 49152
+                and q.shape == (48, 32, 128)
+                and seq_lens.size == 8
+                and pages_per_seq == 512
+                and page_size == 1024
+                and KVLayout.parse(kv_layout) == KVLayout.SEQ_ALONG_LANE
+            )
+            local = lax.cond(
+                jnp.max(seq_lens) <= max_global_tokens,
+                lambda: score(table[:, :pages].reshape(-1)),
+                lambda: score(local_page_indices, use_blocks=use_blocks),
+            )
+        else:
+            local = score(local_page_indices)
         scores = None
         if pin:
             if hist_merge:

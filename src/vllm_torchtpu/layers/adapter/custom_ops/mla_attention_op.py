@@ -678,9 +678,9 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
         hf_config = getattr(
             getattr(vllm_config, "model_config", None), "hf_config", None
         )
+        is_glm = getattr(hf_config, "model_type", None) == "glm_moe_dsa"
         self.topk_op = self._build_streamidx_op(
-            glm52_prefill=getattr(hf_config, "model_type", None) == "glm_moe_dsa"
-            and envs.TPU_GLM52_PREFILL_WINDOW
+            glm52_prefill=is_glm and envs.TPU_GLM52_PREFILL_WINDOW
         )
 
         parallel_config = getattr(vllm_config, "parallel_config", None)
@@ -710,7 +710,10 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 _check_token_split_env()
                 self.ts_lanes = get_or_create_dcp_mesh().size // dcp_size
             self.topk_op_dcp = self._build_streamidx_dcp_op(
-                dcp_size, parallel_config.cp_kv_cache_interleave_size, with_ts=with_ts
+                dcp_size,
+                parallel_config.cp_kv_cache_interleave_size,
+                with_ts=with_ts,
+                glm_dcp_block_selector=is_glm and envs.TPU_GLM_DCP_BLOCK_TOPK,
             )
             # TPU_INDEXER_QB_OVERLAP: the same op, also running the MLA q_b
             # projection under the SparseCore top-k (see `forward_oot`).
@@ -884,6 +887,7 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
         interleave_size: int,
         qb_overlap: bool = False,
         with_ts: bool = False,
+        glm_dcp_block_selector: bool = False,
     ):
         """The DCP twin of `_build_streamidx_op`.
 
@@ -958,6 +962,9 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
         )
         num_lanes = mesh.size // dcp_size
         k_write_compact = envs.TPU_INDEXER_K_WRITE_COMPACT
+        # TPU_DCP_INDEXER_LOCAL_WINDOW: rank-local scoring window for buckets
+        # of up to 128 tokens (decode / verify); 0 disables.
+        local_window = envs.TPU_DCP_INDEXER_LOCAL_WINDOW
         qb_overlap_fn = _fp8_linear_pallas_jax
         if qb_overlap:
             # TPU_FP8_SKINNY_HBM_PIN_SITES: the overlapped q_b runs what the q_b
@@ -1059,6 +1066,8 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 skip_empty_decode=skip_empty_decode,
                 skip_empty_decode_chunked=skip_empty_decode_chunked,
                 chunk_tokens=chunk_tokens,
+                local_window=local_window if q.shape[0] <= 128 else 0,
+                glm_dcp_block_selector=glm_dcp_block_selector,
                 a2a_merge=large and a2a_merge and not hist_merge,
                 hist_merge=large and hist_merge,
                 global_scheduling_group_id=global_group,

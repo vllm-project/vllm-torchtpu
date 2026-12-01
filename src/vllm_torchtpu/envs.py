@@ -214,6 +214,8 @@ if TYPE_CHECKING:
     TPU_STREAMIDX_SHARED_META: bool = True
     TPU_GLM52_PREFILL_WINDOW: bool = True
     TPU_GLM52_SGL_MOE_DECODE: bool = False
+    TPU_DCP_INDEXER_LOCAL_WINDOW: int = 0
+    TPU_GLM_DCP_BLOCK_TOPK: bool = False
     TPU_SC_TOPK_DCP_MERGE_FLAT: bool = True
     TPU_SC_TOPK_COOP_V2: bool = True
     TPU_SC_TOPK_COOP_MERGE: bool = True
@@ -1890,6 +1892,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # GLM-5.2 packed-W13 MoE decode kernel (kernels/experimental/glm52_moe) for
     # 24-row-per-rank DCP2 verify steps; see fused_moe_ep for the exact gate.
     "TPU_GLM52_SGL_MOE_DECODE": env_bool("TPU_GLM52_SGL_MOE_DECODE"),
+    # DCP indexer: rank-local token window for decode/verify buckets (<= 128
+    # tokens). A step whose sequences all fit scores only that page-table
+    # prefix; 0 scores the full table. Same result.
+    "TPU_DCP_INDEXER_LOCAL_WINDOW": env_nonnegative_int(
+        "TPU_DCP_INDEXER_LOCAL_WINDOW", 0
+    ),
+    # GLM-5.2 DCP2 verify: exact SparseCore block selector on the full-width
+    # branch of the local window (glm_dcp_block_topk; measured shape only).
+    "TPU_GLM_DCP_BLOCK_TOPK": env_bool("TPU_GLM_DCP_BLOCK_TOPK", default=False),
     # KV pages per block of the StreamIndex top-k MIXED (multi-token) pass for
     # every bucket that does not take the small-bucket sizes (with
     # TPU_STREAMIDX_SMALL_BUCKET_BQ set, buckets above
