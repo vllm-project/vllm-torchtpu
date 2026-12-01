@@ -552,6 +552,20 @@ def main() -> None:
                         check=True,
                     )
                 timing["gsm8k_status"] = "passed"
+            # DSV41_POST_MEASURE_CMD runs one more check against this server
+            # (e.g. long-context logits) after the measurements; it gets the
+            # server URL in DSV41_SERVER_URL, and a nonzero exit fails the run.
+            if command := env.get("DSV41_POST_MEASURE_CMD"):
+                timing["post_measure_status"] = "failed"
+                with (args.out / "post-measure.log").open("w") as post_log:
+                    subprocess.run(
+                        ["bash", "-c", command],
+                        env={**env, "DSV41_SERVER_URL": "http://127.0.0.1:8000"},
+                        stdout=post_log,
+                        stderr=subprocess.STDOUT,
+                        check=True,
+                    )
+                timing["post_measure_status"] = "passed"
             if multihost:
                 # Keep the head alive until the host coordinator has stopped
                 # the worker. Killing the DP master first looks like a peer crash.

@@ -232,7 +232,8 @@ def test_ci_launch_and_optional_profile_share_one_server(
         monkeypatch.setenv("MOE_FUSED_EP_PUSH_TC_EXCHANGE", "0")
         monkeypatch.setenv("TPU_MOE_EPLB_DYNAMIC", "0")
     compiler_roots = []
-    starts, clients, stopped, audits = [], [], [], []
+    starts, clients, stopped, audits, posts = [], [], [], [], []
+    monkeypatch.setenv("DSV41_POST_MEASURE_CMD", "true")
     server = SimpleNamespace(poll=lambda: None)
 
     def start(command, *, env, **kwargs):
@@ -275,6 +276,9 @@ def test_ci_launch_and_optional_profile_share_one_server(
         return server
 
     def client(command, **kwargs):
+        if command[:2] == ["bash", "-c"]:
+            posts.append(kwargs["env"]["DSV41_SERVER_URL"])
+            return
         clients.append(command)
         if "--profile-only" in command:
             if profile == "failed":
@@ -332,6 +336,7 @@ def test_ci_launch_and_optional_profile_share_one_server(
         assert config["torch_profiler_dir"] == str(tmp_path / "results/profile")
         assert "--profile-only" in clients[1] and "--rounds" not in clients[1]
         assert ("--reuse-prefix" in clients[1]) == (scenario == "decode")
+    assert posts == ([] if profile == "failed" else ["http://127.0.0.1:8000"])
     status = json.loads((tmp_path / "results/startup.json").read_text())
     assert status["formal_status"] == "passed"
     assert status["profile_status"] == profile
