@@ -21,6 +21,7 @@ from collections.abc import Sequence
 import numpy as np
 import pytest
 import torch
+from torch.utils._python_dispatch import TorchDispatchMode
 from vllm.sampling_params import SamplingParams
 from vllm.utils.torch_utils import make_tensor_with_pad
 from vllm.v1.pool.metadata import PoolingMetadata
@@ -724,3 +725,85 @@ def test_pooling_model_releases_prompt_embeds():
     input_batch.condense()
 
     assert req_index not in input_batch.req_prompt_embeds
+
+
+class _DeviceOps(TorchDispatchMode):
+    """Records the aten ops that touch a tensor on `device`, except views,
+    which compute nothing."""
+
+    def __init__(self, device: torch.device):
+        super().__init__()
+        self.device = device
+        self.ops: list[str] = []
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        out = func(*args, **(kwargs or {}))
+        if not func.is_view and any(
+            isinstance(t, torch.Tensor) and t.device == self.device
+            for t in torch.utils._pytree.tree_leaves((args, kwargs, out))
+        ):
+            self.ops.append(str(func.overloadpacket))
+        return out
+
+
+def test_sampling_params_stay_on_the_host():
+    """The TPU runner samples with padded copies it builds from the host
+    tensors, and torch-tpu compiles a program per shape of a device op, so a
+    batch change runs no device op for temperature, top_p or top_k at any batch
+    size, and the metadata holds the host values. The meta device stands in for
+    the TPU."""
+    device = torch.device("meta")
+    input_batch = InputBatch(
+        max_num_reqs=4,
+        max_model_len=MAX_PROMPT_SIZE + NUM_OUTPUT_TOKENS,
+        max_num_batched_tokens=MAX_PROMPT_SIZE + NUM_OUTPUT_TOKENS,
+        device=device,
+        vocab_size=VOCAB_SIZE,
+        block_sizes=[16],
+        max_num_blocks_per_req=[64],
+    )
+    params = {
+        "greedy": SamplingParams(temperature=0.0),
+        "random": SamplingParams(temperature=1.0),
+        "top_k_top_p": SamplingParams(temperature=0.8, top_k=20, top_p=0.9),
+        "top_p": SamplingParams(temperature=1.0, top_p=0.5, logprobs=2),
+    }
+
+    def refresh_and_check():
+        with _DeviceOps(device) as device_ops:
+            input_batch.refresh_metadata()
+        assert device_ops.ops == []
+        metadata = input_batch.sampling_metadata
+        batch = [params[req_id] for req_id in input_batch.req_ids]
+        temperature = torch.tensor([p.temperature for p in batch])
+        top_p = torch.tensor([p.top_p for p in batch])
+        top_k = torch.tensor(
+            [p.top_k if p.top_k > 0 else VOCAB_SIZE for p in batch], dtype=torch.int32
+        )
+        assert (metadata.temperature is None) == input_batch.all_greedy
+        assert (metadata.top_p is None) == input_batch.no_top_p
+        assert (metadata.top_k is None) == input_batch.no_top_k
+        for got, expected in [
+            (metadata.temperature, temperature),
+            (metadata.top_p, top_p),
+            (metadata.top_k, top_k),
+        ]:
+            assert got is None or torch.equal(got, expected)
+
+    for req_id, sampling_params in params.items():
+        input_batch.add_request(
+            CachedRequestState(
+                req_id=req_id,
+                prompt_token_ids=[10, 11, 12],
+                mm_features=[],
+                sampling_params=sampling_params,
+                block_ids=([],),
+                generator=None,
+                num_computed_tokens=0,
+                output_token_ids=[],
+            )
+        )
+        refresh_and_check()
+    input_batch.remove_request("random")
+    input_batch.condense()
+    refresh_and_check()
