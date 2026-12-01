@@ -2689,11 +2689,13 @@ K23_ENV = "TPU_MINIMAX_M3_MSA_PREFILL_K23"
 #     rounding apart (a tile's width, so its K1 split chunks, may change).
 #   w4: head-parallel calls run widths 4, 8, ..., 60 (`K16_HP_WIDTHS`) when
 #     TPU_MINIMAX_M3_DCP_HP_PREFILL_CONFIG gives none (as K16 "w4"): bodies
-#     pad to the next multiple of 4 pages instead of 8 (above 16).
-#   rot: prefill-sized query rotations and the head-parallel output's
-#     unrotation as one Pallas pass in the consumer's layout
-#     (`msa_fp4._pallas_hadamard`), not XLA's transposed dot + copy.
-_K23_DEFAULT = "srt16+w4+rot"
+#     pad to the next multiple of 4 pages instead of 8 (above 16). Reference
+#     only: 16 bodies of four tiles overflow the instruction memory (bench
+#     mb2: x1.4..x8 slower).
+#   rot: prefill-sized query rotations as one Pallas pass in the consumer's
+#     layout (`msa_fp4._pallas_hadamard`), not XLA's transposed dot + copy
+#     (bitwise). rotu: also the head-parallel output's unrotation (slower).
+_K23_DEFAULT = "srt32+rot"
 
 
 def k23_levers(spec: str | None = None) -> frozenset:
@@ -2708,7 +2710,7 @@ def k23_levers(spec: str | None = None) -> frozenset:
         spec = _K23_DEFAULT
     levers = {x.strip() for x in spec.split("+") if x.strip()}
     for x in levers:
-        if x not in ("w4", "rot") and not re.fullmatch(r"srt\d*", x):
+        if x not in ("w4", "rot", "rotu") and not re.fullmatch(r"srt\d*", x):
             raise ValueError(f"{K23_ENV}={spec!r}: unknown lever {x!r}")
         if x.startswith("srt") and x != "srt" and (int(x[3:]) < 4 or int(x[3:]) % 4):
             raise ValueError(f"{K23_ENV}={spec!r}: {x!r} needs a multiple of 4")

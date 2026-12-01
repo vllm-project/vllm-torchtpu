@@ -77,8 +77,10 @@ def _hadamard_dot(x: jax.Array, h: np.ndarray) -> jax.Array:
 
 
 # TPU_MINIMAX_M3_MSA_PREFILL_K23 lever "rot" (`msa_attention_lse.k23_levers`;
-# read here at trace time, no import cycle): prefill-sized query rotations and
-# the head-parallel output's unrotation run as a Pallas kernel. XLA's dot
+# read here at trace time, no import cycle): prefill-sized query rotations run
+# as a Pallas kernel (bench mb5: 40 -> 26 us a [8192, 8, 128] rotation, bitwise);
+# "rotu" also the head-parallel output's unrotation (reference: its strided
+# stores make it slower, 38 -> 56 us). XLA's dot
 # writes ``x @ H`` of a ``[T, H, D]`` (or ``[H, T, D]``) operand transposed and
 # copies it back (bf16[8192, 8, 128]: a ~13 us fusion + ~40 us copy, twice a
 # layer at c48); the kernel writes the consumer's layout directly. The same
@@ -89,11 +91,11 @@ _ROT_BLOCK = 1024
 ROT_INTERPRET = False  # CPU tests set True
 
 
-def _k23_rot() -> bool:
+def _k23_rot(lever: str = "rot") -> bool:
     spec = os.environ.get("TPU_MINIMAX_M3_MSA_PREFILL_K23", "0").strip()
     if spec in ("", "0"):
         return False
-    return "rot" in ("srt16+w4+rot" if spec == "1" else spec).split("+")
+    return lever in ("srt32+rot" if spec == "1" else spec).split("+")
 
 
 def _hadamard_kernel(x_ref, h_ref, o_ref):
@@ -164,7 +166,7 @@ def unrotate_head_major(x: jax.Array) -> jax.Array:
     """`unrotate_output` of a head-major ``x [Hl, T, D]``, token-major out
     ``[T, Hl, D]`` (``H`` is symmetric): one Pallas pass with K23 "rot" on a
     prefill-sized bf16 step, else the XLA dot of the transpose."""
-    if _k23_rot() and _rot_rows_ok(x, x.shape[1]):
+    if _k23_rot("rotu") and _rot_rows_ok(x, x.shape[1]):
         return _pallas_hadamard(x, head_major=True)
     return unrotate_output(x.transpose(1, 0, 2))
 
