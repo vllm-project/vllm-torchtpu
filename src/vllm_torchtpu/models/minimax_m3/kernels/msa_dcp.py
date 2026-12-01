@@ -1054,14 +1054,16 @@ def decode_candidates(
     options = msa.block_score_options(heads, wide)
     pages_per_step = options["small_pages_per_step"]
     transposed = msa_indexer._scores_transposed(1, rows_per_page, index_cache.dtype)
-    # A step of several requests (wide groups) packs every tile's chunks into
-    # full steps (`msa_indexer._kernel_packed`); one request's groups are
-    # already full but for its last.
-    packed_steps = transposed and wide > 1
-    if packed_steps and msa_fp4.is_fp4(index_cache):
-        pages_per_step = max(pages_per_step, _PACKED_STEP_PAGES)
     tile_cap = options["transposed_tile_q"] if transposed else msa_indexer._SMALL_TILE_Q
     block_q = min(options["block_q"], tile_cap, -(-num_tokens // 8) * 8)
+    # A step of several requests (wide groups) packs every tile's chunks into
+    # full steps (`msa_indexer._kernel_packed`, transposed scores only); one
+    # request's groups are already full but for its last.
+    packed_steps = wide > 1 and msa_indexer._scores_transposed(
+        block_q, rows_per_page, index_cache.dtype
+    )
+    if packed_steps and msa_fp4.is_fp4(index_cache):
+        pages_per_step = max(pages_per_step, _PACKED_STEP_PAGES)
     seq_ids = jnp.arange(max_num_seqs, dtype=jnp.int32)
     block_size = msa.page_size(index_cache)
     work = msa_indexer.class_work(

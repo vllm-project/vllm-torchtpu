@@ -806,26 +806,27 @@ def _kernel_packed(
         return [jnp.minimum(s * per_step + k, max_items - 1) for k in range(per_step)]
 
     def copies(s):
-        """(request's block-table row, chunk's first page, live pages) of each
+        """(block-table entry of the chunk's first page, live pages) of each
         chunk of step `s`; no pages past the grid."""
         out = []
         for k, item in enumerate(step_items(s)):
             seq, _, c, live = meta(item)
             live = jnp.where((s < num_steps) & (s * per_step + k < num_items), live, 0)
-            out.append((seq * pages_per_seq, c * chunk, live))
+            out.append((seq * pages_per_seq + c * chunk, live))
         return out
 
     def start(chunks, p, slot):
         """Start page `p` of a step (chunk ``p // C``) if live, alternate
-        pages on the second DMA queue."""
-        row, first, live = chunks[p // chunk]
+        pages on the second DMA queue. One scalar add per page addresses its
+        block-table entry: the descriptors' scalar work binds the kernel."""
+        base, live = chunks[p // chunk]
         g = p % chunk
-        col = first + g
+        entry = base + g
         if pages_per_seq % chunk:
             # The block-table read happens either way: keep it in the row.
-            col = jnp.minimum(col, pages_per_seq - 1)
+            entry = jnp.minimum(entry, base - base % pages_per_seq + pages_per_seq - 1)
         copy = pltpu.make_async_copy(
-            words.at[block_tables_ref[row + col]], buf.at[slot, p], sems.at[slot]
+            words.at[block_tables_ref[entry]], buf.at[slot, p], sems.at[slot]
         )
         pl.when(g < live)(functools.partial(copy.start, priority=p % 2))
 
