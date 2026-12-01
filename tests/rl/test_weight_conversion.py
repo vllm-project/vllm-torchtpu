@@ -457,3 +457,79 @@ def test_rl_package_has_zero_jax_imports() -> None:
                 assert all(not a.name.startswith("jax") for a in node.names)
             elif isinstance(node, ast.ImportFrom) and node.module is not None:
                 assert not node.module.startswith("jax")
+
+
+def test_stage_and_from_hf_reject_mismatched_stripes() -> None:
+    """Foreign manifest stripes (e.g. TP=2 vs TP=4) fail fast despite equal shapes."""
+    from vllm_torchtpu.rl.weight_installer import (
+        ShardingCoords,
+        stage_converted_weights,
+    )
+
+    m = _m(
+        [
+            {
+                "source_keys": ["qkv"],
+                "target_keys": ["qkv"],
+                "ops": [],
+                "sharding": ["tp", None],
+            }
+        ],
+        stripes={"tp_size": 2, "ep_size": 2, "moe_tp_size": 1},
+    )
+    model = torch.nn.Module()
+    model.register_parameter("qkv", torch.nn.Parameter(torch.zeros(2, 4)))
+    global_t = torch.arange(32, dtype=torch.float32).reshape(8, 4)
+
+    with pytest.raises(ValueError, match="tp_size=2.*world_size=4"):
+        stage_converted_weights(
+            model,
+            {"qkv": global_t},
+            json.dumps(m),
+            ShardingCoords(tp_rank=1, tp_size=4, ep_size=2, moe_tp_size=1),
+        )
+    with pytest.raises(ValueError, match="ep_size=2.*world_size=4"):
+        stage_converted_weights(
+            model,
+            {"qkv": global_t},
+            json.dumps(m),
+            ShardingCoords(tp_rank=0, tp_size=2, ep_size=4, moe_tp_size=1),
+        )
+    with pytest.raises(ValueError, match="moe_tp_size=1.*world_size=2"):
+        stage_converted_weights(
+            model,
+            {"qkv": global_t},
+            json.dumps(m),
+            ShardingCoords(tp_rank=0, tp_size=2, ep_size=2, moe_tp_size=2),
+        )
+    with pytest.raises(ValueError, match="tp_size=2.*world_size=4"):
+        from_hf(json.dumps(m), {"qkv": global_t}, mesh={"tp": (1, 4)})
+
+    # Matching stripes succeed.
+    model_tp2 = torch.nn.Module()
+    model_tp2.register_parameter("qkv", torch.nn.Parameter(torch.zeros(4, 4)))
+    staged = stage_converted_weights(
+        model_tp2,
+        {"qkv": global_t},
+        json.dumps(m),
+        ShardingCoords(tp_rank=1, tp_size=2, ep_size=2, moe_tp_size=1),
+    )
+    assert len(staged) == 1 and torch.equal(staged[0][1], global_t[4:])
+
+
+def test_resolve_sharding_coords_requires_ep_group_under_ep(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    from types import SimpleNamespace
+
+    from vllm_torchtpu.rl.weight_installer import resolve_sharding_coords
+
+    fake_utils = SimpleNamespace(
+        get_dp_size=lambda pc: int(pc.data_parallel_size),
+        ep_rank=lambda *, dp_rank, tp_rank, tp_size: dp_rank * tp_size + tp_rank,
+    )
+    monkeypatch.setitem(sys.modules, "vllm_torchtpu.utils", fake_utils)
+    pc = SimpleNamespace(enable_expert_parallel=True, data_parallel_size=1)
+    with pytest.raises(ValueError, match="ep_group is required"):
+        resolve_sharding_coords(parallel_config=pc, tp_rank=0, tp_size=2, ep_group=None)

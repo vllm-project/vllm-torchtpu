@@ -11,12 +11,13 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Pure-PyTorch sharding and staging helpers for installing converted RL weights.
+"""Sharding and staging helpers for installing converted RL weights.
 
-This module is pure PyTorch (zero JAX imports) and owns manifest sharding
-extraction, contiguous rank slicing, exact parameter key/shape/dtype
-validation, and canonical tied-key consistency checks so ``TPUWorker`` stays
-thin.
+This module has zero top-level JAX imports (``resolve_sharding_coords`` lazily
+imports ``vllm_torchtpu.utils`` when called) and owns manifest sharding
+extraction, ``stripes`` vs. worker coordinate checks, contiguous rank slicing,
+exact parameter key/shape/dtype validation, and canonical tied-key consistency
+checks so ``TPUWorker`` stays thin.
 """
 
 from __future__ import annotations
@@ -35,6 +36,7 @@ __all__ = [
     "resolve_sharding_coords",
     "slice_tensor_for_shard",
     "stage_converted_weights",
+    "validate_stripes",
 ]
 
 
@@ -75,18 +77,10 @@ def resolve_sharding_coords(
     eff_dp_size = max(int(dp_size), int(get_dp_size(parallel_config)))
     eff_dp_rank = 0 if eff_dp_size <= 1 else int(dp_rank)
     if parallel_config.enable_expert_parallel:
-        ep_size = (
-            int(ep_group.world_size)
-            if ep_group is not None
-            else eff_dp_size * int(tp_size)
-        )
-        ep_rank = (
-            int(ep_group.rank_in_group)
-            if ep_group is not None
-            else compute_ep_rank(
-                dp_rank=eff_dp_rank, tp_rank=int(tp_rank), tp_size=int(tp_size)
-            )
-        )
+        if ep_group is None:
+            raise ValueError("ep_group is required when enable_expert_parallel is True")
+        ep_size = int(ep_group.world_size)
+        ep_rank = int(ep_group.rank_in_group)
         moe_tp_size = max(1, (eff_dp_size * int(tp_size)) // ep_size)
         global_rank = compute_ep_rank(
             dp_rank=eff_dp_rank, tp_rank=int(tp_rank), tp_size=int(tp_size)
@@ -193,6 +187,26 @@ def _validate_shard_matches_param(
         )
 
 
+def validate_stripes(
+    manifest: Mapping[str, Any],
+    coords: ShardingCoords | Mapping[str, tuple[int, int]],
+) -> None:
+    """Fail fast when declared manifest ``stripes`` disagree with ``coords``."""
+    stripes = manifest.get("stripes") or {}
+    axis_map = coords.as_axis_map() if isinstance(coords, ShardingCoords) else coords
+    for axis_name in ("tp", "ep", "moe_tp"):
+        stripe_key = f"{axis_name}_size"
+        if stripe_key not in stripes or axis_name not in axis_map:
+            continue
+        declared = int(stripes[stripe_key])
+        _, actual = axis_map[axis_name]
+        if declared != int(actual):
+            raise ValueError(
+                f"Manifest stripe {stripe_key}={declared} does not match "
+                f"worker {axis_name} world_size={actual}"
+            )
+
+
 def stage_converted_weights(
     model: torch.nn.Module,
     converted_weights: Mapping[str, torch.Tensor],
@@ -208,6 +222,7 @@ def stage_converted_weights(
     equal the primary parameter's shard (raising ``ValueError`` on mismatch).
     """
     manifest = validate_manifest(manifest_json)
+    validate_stripes(manifest, coords)
     sharding_by_key = extract_sharding_map(manifest)
 
     unique_params = dict(model.named_parameters(remove_duplicate=True))

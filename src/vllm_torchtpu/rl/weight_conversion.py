@@ -519,8 +519,10 @@ def execute_manifest(
         from vllm_torchtpu.rl.weight_installer import (
             extract_sharding_map,
             slice_tensor_for_shard,
+            validate_stripes,
         )
 
+        validate_stripes(spec, mesh)
         smap = extract_sharding_map(spec)
         out = {
             k: slice_tensor_for_shard(k, t, smap.get(k), mesh) for k, t in out.items()
