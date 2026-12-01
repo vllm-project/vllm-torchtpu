@@ -213,6 +213,7 @@ if TYPE_CHECKING:
     TPU_STREAMIDX_DECODE_RING: bool = False
     TPU_STREAMIDX_SHARED_META: bool = True
     TPU_GLM52_PREFILL_WINDOW: bool = True
+    TPU_GLM52_SGL_MOE_DECODE: bool = False
     TPU_SC_TOPK_DCP_MERGE_FLAT: bool = True
     TPU_SC_TOPK_COOP_V2: bool = True
     TPU_SC_TOPK_COOP_MERGE: bool = True
@@ -1886,6 +1887,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # GLM-5.2 prefill: score only the first 64 1024-token pages when every live
     # sequence fits in them (exact; see select_with_glm52_prefill_window).
     "TPU_GLM52_PREFILL_WINDOW": env_bool("TPU_GLM52_PREFILL_WINDOW", default=True),
+    # GLM-5.2 packed-W13 MoE decode kernel (kernels/experimental/glm52_moe) for
+    # 24-row-per-rank DCP2 verify steps; see fused_moe_ep for the exact gate.
+    "TPU_GLM52_SGL_MOE_DECODE": env_bool("TPU_GLM52_SGL_MOE_DECODE"),
     # KV pages per block of the StreamIndex top-k MIXED (multi-token) pass for
     # every bucket that does not take the small-bucket sizes (with
     # TPU_STREAMIDX_SMALL_BUCKET_BQ set, buckets above
