@@ -17,6 +17,7 @@ expert, routed experts, output), plus mutations the comparison must catch.
 
 Run with XLA_FLAGS=--xla_force_host_platform_device_count=8."""
 
+import dataclasses
 import functools
 
 import numpy as np
@@ -31,6 +32,7 @@ from jax.sharding import Mesh  # noqa: E402
 from jax.sharding import PartitionSpec as P  # noqa: E402
 
 from vllm_torchtpu.kernels.collectives import tp_all_reduce as flat  # noqa: E402
+from vllm_torchtpu.kernels.collectives import tp_all_reduce_rh as rh  # noqa: E402
 from vllm_torchtpu.kernels.experimental.mega_moe import kernel as mk  # noqa: E402
 from vllm_torchtpu.kernels.experimental.mega_moe import reference as ref  # noqa: E402
 from vllm_torchtpu.kernels.experimental.moe_tp_dense_fp4 import pack  # noqa: E402
@@ -46,9 +48,14 @@ def interpret(monkeypatch):
         pytest.skip("needs XLA_FLAGS=--xla_force_host_platform_device_count=8")
     monkeypatch.setattr(flat.pl, "pallas_call",
                         functools.partial(pl.pallas_call, interpret=pltpu.InterpretParams()))
+    # Several shared-expert blocks at the test's H=1024 / Is=128 (production: H=6144 -> 6 x 1024, 4 x 1536).
+    monkeypatch.setattr(mk, "SHARED_CK", 256)
+    monkeypatch.setattr(mk, "SHARED_CN", 512)
     flat._call.cache_clear()
+    rh._call.cache_clear()
     mk._build.cache_clear()
     yield
+    rh._call.cache_clear()
     flat._call.cache_clear()
     mk._build.cache_clear()
 
@@ -76,7 +83,20 @@ def _weights(seed=0, tie=False):
                 tw=jnp.stack(tw), ts=jnp.stack(ts))
 
 
-def _run(t, wts, *, bd2=False, mask=None, mutate=None, seed=1):
+@dataclasses.dataclass(frozen=True)
+class _Dev:
+    id: int
+    coords: tuple
+    core_on_chip: int
+
+
+def _rh_spec(min_rows=8, mode="bf16"):
+    """The S5 served RH all-reduce over a 4-chip x 2-core 2x2x1 mesh in rank order."""
+    devs = [_Dev(i, ((i // 2) % 2, (i // 2) // 2, 0), i % 2) for i in range(N)]
+    return (rh.layout_table(devs), mode, 2, min_rows)
+
+
+def _run(t, wts, *, bd2=False, mask=None, mutate=None, seed=1, rh_spec=None):
     mesh = Mesh(np.array(jax.devices()[:N]), ("x",))
     rng = np.random.default_rng(seed)
     xa = jnp.asarray(rng.standard_normal((N, t, H)) * 0.3, BF16)
@@ -99,7 +119,7 @@ def _run(t, wts, *, bd2=False, mask=None, mutate=None, seed=1):
         return [np.asarray(a.astype(F32)) for a in jax.jit(f)(xa, res, ranks, m, *[wts[nm] for nm in names])]
 
     got = per_rank(mk.mega_moe, mutate=mutate)
-    want = per_rank(ref.moe_block)
+    want = per_rank(ref.moe_block, rh=rh_spec)
     return got, want
 
 
@@ -166,7 +186,20 @@ def test_ties_go_to_lowest_id():
     assert np.all(got[3][..., [1, 3, 9, 12]] != 0) and np.all(got[3][..., 14] == 0)
 
 
-@pytest.mark.parametrize("mutate", ["tie_high", "no_scale", "no_mask", "shared_off"])
+def test_matches_s5_rh_all_reduce():
+    """Against the S5 served composition with the RH all-reduce (bf16 mode): Kernel A's flat RS+AG sums in
+    another order, so residual and output agree to about a bf16 ulp, not bitwise; routing stays identical."""
+    got, want = _run(8, _weights(seed=6), rh_spec=_rh_spec())
+    rec = _report(got, want)
+    assert rec["ids_equal"]
+    assert rec["residual"]["rel_l2"] < 5e-3
+    assert rec["out"]["rel_l2"] < 2e-2
+    # The flat reference stays bitwise on the residual: the RH path is what moved it.
+    got_f, want_f = _run(8, _weights(seed=6))
+    assert _report(got_f, want_f)["residual"]["ndiff"] == 0
+
+
+@pytest.mark.parametrize("mutate", ["tie_high", "no_scale", "no_mask", "shared_off", "gcol_stale"])
 def test_mutation_is_caught(mutate):
     tie = mutate == "tie_high"
     mask = None

@@ -19,6 +19,14 @@ Each stage is what the served torch path lowers to at decode (T <= 32): the Pall
 GateLinear matmul, select_experts with TPU_MOE_ROUTER_TOPK_VALUES (router_topk.select_values), the MXFP8 shared
 expert (MiniMaxM3Mxfp8LinearMethod.apply small-row path + SiluAndMulWithClamp.forward_native), the TP-dense
 routed experts (moe_tp_dense.tp_dense_routed), the runner's shared + routed and the final all-reduce.
+
+S5 stack (17f0947e8d): the served all-reduce takes the recursive-halving kernel (tp_all_reduce_rh) on buckets of
+at least TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS rows when that flag is set; pass ``rh=(layout table, mode, parts,
+min_rows)`` to reproduce it. Kernel A keeps the flat RS+AG protocol (rank-order f32 sum, one bf16 rounding):
+bitwise with the flat served path, within 1 bf16 ulp per element of the RH path (a different summation tree),
+so tests compare against an RH reference with a tolerance. TPU_MOE_TP_DENSE_FUSED_PROLOGUE (S5) builds the same
+hit list and routing weights inside the TP-dense kernel with the same output bits, so the unfused prologue here
+stands for both.
 """
 
 import jax
@@ -26,6 +34,7 @@ import jax.numpy as jnp
 from jax import lax
 
 from vllm_torchtpu.kernels.collectives import tp_all_reduce
+from vllm_torchtpu.kernels.collectives import tp_all_reduce_rh
 from vllm_torchtpu.kernels.experimental.moe_tp_dense_fp4 import tp_dense_moe_packed
 from vllm_torchtpu.kernels.router_topk import select_values
 
@@ -77,15 +86,26 @@ def shared_expert(xn, sh_w1, sh_s1, sh_w2, sh_s2):
     return jnp.dot(a, sh_w2.astype(BF16), preferred_element_type=F32).astype(BF16) * sh_s2.reshape(1, -1).astype(BF16)
 
 
-def all_reduce(x, rank, n, direct_rows=8):
+def all_reduce(x, rank, n, direct_rows=8, rh=None):
+    """The served TP all-reduce: tp_all_reduce_rh when ``rh = (tab, mode, parts, min_rows)`` covers the rows
+    (pallas_all_reduce.rh_applies without the byte-cap extension), else the flat kernel."""
+    rows, hidden = x.shape
+    if rh is not None:
+        tab, mode, parts, min_rows = rh
+        if n == 8 and 0 < min_rows <= rows and tp_all_reduce_rh.supported(rows, hidden):
+            return tp_all_reduce_rh.all_reduce(x, rank, tab, mode, parts)
     return tp_all_reduce.all_reduce(x, rank, n, direct_rows)
 
 
 def moe_block(x_attn, residual, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh_s2, tw, ts, rank, row_mask=None, *,
               n, topk=4, routed_scale=2.0, eps=1e-6, bd2=False, gate_ek=True, router_prec="bf16",
-              act="swigluoai", direct_rows=8, debug=False, interpret=False):
+              act="swigluoai", direct_rows=8, rh=None, debug=False, interpret=False):
     """Same contract as kernel.mega_moe."""
-    y = all_reduce(x_attn, rank, n, direct_rows)
+    t = x_attn.shape[0]
+    mp = -(-t // 8) * 8
+    # The served AR sees the bucket's rows (a multiple of 8); pad like the kernel does.
+    xa = jnp.pad(x_attn, ((0, mp - t), (0, 0))) if mp != t else x_attn
+    y = all_reduce(xa, rank, n, direct_rows, rh)[:t]
     rn = (y.astype(F32) + residual.astype(F32)).astype(BF16)
     rf = rn.astype(F32)
     var = jnp.mean(rf * rf, axis=-1, keepdims=True)
@@ -94,7 +114,9 @@ def moe_block(x_attn, residual, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh_s2
                        router_prec=router_prec, row_mask=row_mask, interpret=interpret)
     sh = shared_expert(xn, sh_w1, sh_s1, sh_w2, sh_s2)
     routed = tp_dense_routed(xn, w, ids, tw, ts, fs=tw.shape[2] // 2, act=act, bd2=bd2, interpret=interpret)
-    out = all_reduce(sh + routed, rank, n, direct_rows)
+    part = sh + routed
+    part = jnp.pad(part, ((0, mp - t), (0, 0))) if mp != t else part
+    out = all_reduce(part, rank, n, direct_rows, rh)[:t]
     if debug:
         e = gate_w.shape[0] if gate_ek else gate_w.shape[1]
         oh = ids[:, :, None] == jnp.arange(e)[None, None, :]

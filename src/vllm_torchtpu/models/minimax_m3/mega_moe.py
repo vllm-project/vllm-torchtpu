@@ -30,7 +30,12 @@ reads in the order it first reads them: the op takes the served path's EP
 expert weights and replica table too and ignores them. A warmup that still
 refuses the hand-over (ShapeSpecializationError) means that order changed.
 
-Numerics: both all-reduces and the residual are bitwise; the routed experts
+With TPU_MINIMAX_M3_FP8_SPLIT_MAX_ROWS (the served split-e4m3 shared expert)
+the kernel still computes the shared expert on bf16 activations: at least the
+split's precision, not its bits.
+
+Numerics: both all-reduces and the residual are bitwise with the flat Pallas
+all-reduce (within a bf16 ulp of the RH one, TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS); the routed experts
 are the TP-dense body; the RMSNorm, router and shared expert follow the served
 math (f32 norm, f32 logits, top-k ties to the lowest id, bf16 weights,
 per-op bf16 rounding in the shared activation) but are not bit-identical to
@@ -55,6 +60,7 @@ OP_ATTR = "_mega_moe_op"
 _OPS: dict = {}
 _N_IN = 18
 _START = 16  # operand index of the EP experts_start
+_TRACED: set[int] = set()
 
 
 def _layer_parts(layer: Any):
@@ -89,8 +95,8 @@ def _refusal(layer: Any, tp_size: int) -> str | None:
         w, s = lin.weight, getattr(lin, "weight_scale", None)
         if w.dtype != torch.float8_e4m3fn or s is None or s.dim() != 1 or getattr(lin, "bias", None) is not None:
             return "shared expert linears are not e4m3 per-channel"
-    if envs.TPU_MINIMAX_M3_FP8_W8A8_MAX_ROWS or envs.TPU_MINIMAX_M3_FP8_SPLIT_MAX_ROWS:
-        return "shared expert W8A8 / split-e4m3 at small rows"
+    if envs.TPU_MINIMAX_M3_FP8_W8A8_MAX_ROWS:
+        return "shared expert W8A8 at small rows"
     g = moe.gate.weight
     if g.dtype != torch.float32 or g.dim() != 2:
         return "router weight is not f32"
@@ -222,6 +228,10 @@ def forward(layer: Any, positions: torch.Tensor, hidden_states: torch.Tensor, re
     from vllm_torchtpu.distributed import pallas_all_reduce
     from vllm_torchtpu.models.minimax_m3 import norm_hoist
 
+    t = int(hidden_states.shape[0])
+    if t not in _TRACED:
+        _TRACED.add(t)
+        logger.info("[mega-moe] Kernel A in use: first trace of a %d-token step (cap %d)", t, MAX_TOKENS)
     with _o_proj_partial(layer):
         if index_reuse is None:
             partial = layer.self_attn(positions, hidden_states)
@@ -241,7 +251,7 @@ def forward(layer: Any, positions: torch.Tensor, hidden_states: torch.Tensor, re
         rx = getattr(routed, "_rx_copies", None)
     if rx is None:
         rx = torch.zeros((1,), dtype=torch.int32, device=partial.device)
-    start = routed._experts_start
+    start = getattr(routed, "_experts_start", None)
     if start is None:
         start = torch.zeros((), dtype=torch.int32, device=partial.device)
     return layer.__dict__[OP_ATTR](

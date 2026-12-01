@@ -56,7 +56,18 @@ _MESH = pl.DeviceIdType.MESH
 # kernels/router_topk.NEG / layers/core/rowmax_topk.NEG
 _NEG = -3.0e38
 _E4M3_MAX = 448.0
-MUTATIONS = ("tie_high", "no_scale", "no_mask", "shared_off")
+MUTATIONS = ("tie_high", "no_scale", "no_mask", "shared_off", "gcol_stale")
+# Shared-expert matmul blocks: gate_up contracts SHARED_CK rows of H per dot, down writes SHARED_CN columns.
+SHARED_CK = 1024
+SHARED_CN = 1536
+
+
+def _chunk(total: int, want: int) -> int:
+    """The largest divisor of total that is <= want and a multiple of 128 (total itself if none)."""
+    for c in range(min(want, total), 127, -128):
+        if total % c == 0 and c % 128 == 0:
+            return c
+    return total
 
 
 def padded_rows(t: int) -> int:
@@ -82,6 +93,7 @@ def vmem_bytes(mp, h, e, n, is2, rows, srows, f2, slots, bd2, gate_dtype=F32, w_
     b += 3 * _nbytes((mp, h), BF16)  # AR1 result, normed rows, shared + routed
     b += _nbytes((e, h), gate_dtype) + _nbytes((h, is2), sw_dtype) + _nbytes((is2 // 2, h), sw_dtype)
     b += _nbytes((mp, e), F32) + _nbytes((mp, h), F32)  # routing table, accumulator
+    b += slots * _nbytes((mp, 128), F32)  # routing-weight columns
     b += slots * (_nbytes((rows, f2), w_dtype) + _nbytes((srows, f2), F32))
     if bd2:
         b += _nbytes((h // QB // 2, 2 * mp, 2 * QB), BF16) + _nbytes((2 * mp, 2 * QB), BF16)
@@ -96,7 +108,7 @@ def _kernel(rank_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_ref, s2_re
     if debug:
         dbg_xn, dbg_g, dbg_sh, dbg_rt = rest[:4]
         rest = rest[4:]
-    (recv1, red1, y1, recv2, red2, part, xn_v, gate_v, w1s_v, w2s_v, g_v, acc, wv, sv,
+    (recv1, red1, y1, recv2, red2, part, xn_v, gate_v, w1s_v, w2s_v, g_v, gcol_v, acc, wv, sv,
      hit_s, nh_s, *rest) = rest
     if bd2:
         xbd, hbd, *rest = rest
@@ -208,6 +220,7 @@ def _kernel(rank_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_ref, s2_re
     nh_s[0] = jnp.sum(hitrow)
     nh = nh_s[0]
     klane = lax.broadcasted_iota(jnp.int32, (1, e), 1)
+    elane = lax.broadcasted_iota(jnp.int32, (mp, e), 1)
 
     def copies(t):
         slot = t % slots
@@ -216,9 +229,14 @@ def _kernel(rank_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_ref, s2_re
                 pltpu.make_async_copy(s_hbm.at[ex], sv.at[slot], esem.at[slot, 1]))
 
     def issue(t):
-        hit_s[t] = jnp.sum(jnp.where(klane == t, hitlist, 0))
+        ex = jnp.sum(jnp.where(klane == t, hitlist, 0))
+        hit_s[t] = ex
         for c in copies(t):
             c.start()
+        # The expert's routing-weight column, taken once here (slots - 1 experts ahead of its use, under its
+        # weight DMA) instead of a lane select inside the expert body. Stored lane-broadcast.
+        col = jnp.sum(jnp.where(elane == ex, g_v[...], 0.0), axis=1, keepdims=True)
+        gcol_v[t % slots] = jnp.broadcast_to(col, (mp, 128))
 
     for i in range(slots - 1):
         @pl.when(i < nh)
@@ -230,18 +248,30 @@ def _kernel(rank_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_ref, s2_re
     w2s_cp.wait()
     is2 = w1s_v.shape[1]
     isz = is2 // 2
-    gu = jnp.dot(xn, w1s_v[...], preferred_element_type=F32).astype(BF16).astype(F32) * s1_ref[...]
+    # Contract in SHARED_CK-row blocks of the e4m3 weight, as the expert body does per QB block, so each
+    # block's e4m3 -> MXU conversion stays small and overlaps the next block instead of one [H, 2 Is] pass.
+    ck = _chunk(h, SHARED_CK)
+    gu = jnp.zeros((mp, is2), F32)
+    for c0 in range(0, h, ck):
+        gu = gu + jnp.dot(xn[:, c0:c0 + ck], w1s_v[c0:c0 + ck, :], preferred_element_type=F32)
+    gu = gu.astype(BF16).astype(F32) * s1_ref[...]
     gu = gu.astype(BF16).astype(F32)
     r = lambda v: v.astype(BF16).astype(F32)  # noqa: E731  one bf16 rounding per torch op
     gate = jnp.minimum(gu[:, :isz], 7.0)
     up = jnp.clip(gu[:, isz:], -7.0, 7.0)
     sg = r(jax.nn.sigmoid(r(1.702 * gate)))
     a_ = r(r(gate * sg) * r(up + 1.0)).astype(BF16)
-    sh = jnp.dot(a_, w2s_v[...], preferred_element_type=F32).astype(BF16).astype(F32) * s2_ref[...]
-    sh = sh.astype(BF16)
-    if mutate == "shared_off":
-        sh = jnp.zeros_like(sh)
-    part[...] = sh
+    # Down projection in SHARED_CN-lane column blocks (the full contraction per block, so the same bits as
+    # one dot), each written to `part` as it lands.
+    cn = _chunk(h, SHARED_CN)
+    for c0 in range(0, h, cn):
+        shc = jnp.dot(a_, w2s_v[:, c0:c0 + cn], preferred_element_type=F32)
+        shc = (shc.astype(BF16).astype(F32) * s2_ref[:, c0:c0 + cn]).astype(BF16)
+        if mutate == "shared_off":
+            shc = jnp.zeros_like(shc)
+        part[:, c0:c0 + cn] = shc
+    if debug:
+        dbg_sh[...] = part[...]
 
     # 5. routed experts on the TP slices (tp_dense_moe_packed body).
     acc[...] = jnp.zeros_like(acc)
@@ -256,8 +286,6 @@ def _kernel(rank_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_ref, s2_re
     def wblock(w, r0, nb=1):
         return w[r0:r0 + nb * QB, :].astype(jnp.float8_e4m3fn)
 
-    elane = lax.broadcasted_iota(jnp.int32, (mp, e), 1)
-
     def body(t, carry):
         @pl.when(t + slots - 1 < nh)
         def _():
@@ -265,7 +293,6 @@ def _kernel(rank_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_ref, s2_re
         for c in copies(t):
             c.wait()
         slot = t % slots
-        ex = hit_s[t]
         x = xn_v[...]
         w = wv.at[slot]
         s = sv.at[slot]
@@ -280,7 +307,10 @@ def _kernel(rank_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_ref, s2_re
                 blk = jnp.matmul(x[:, kb * QB:(kb + 1) * QB], wblock(w, kb * QB), preferred_element_type=F32)
                 gg = gg + blk * s[kb:kb + 1, :]
         hh = _act(gg, fs, act)
-        gcol = jnp.sum(jnp.where(elane == ex, g_v[...], 0.0), axis=1, keepdims=True)
+        if mutate == "gcol_stale":
+            gcol = gcol_v[(t + 1) % slots][:, 0:1]
+        else:
+            gcol = gcol_v[slot][:, 0:1]
         hh = (hh * gcol).astype(BF16)
         nkb = fs // QB
         if bd2:
@@ -313,7 +343,6 @@ def _kernel(rank_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_ref, s2_re
     if debug:
         dbg_xn[...] = xn
         dbg_g[...] = g
-        dbg_sh[...] = sh
         dbg_rt[...] = routed
 
     # 6. all-reduce of shared + routed into the output.
@@ -348,6 +377,7 @@ def _build(n, mp, h, e, topk, is2, rows, srows, f2, slots, eps, routed_scale, ga
         pltpu.VMEM((h, is2), sw_dtype),
         pltpu.VMEM((is2 // 2, h), sw_dtype),
         pltpu.VMEM((mp, e), F32),  # routing table
+        pltpu.VMEM((slots, mp, 128), F32),  # routing-weight column per expert slot (lane-broadcast)
         pltpu.VMEM((mp, h), F32),  # routed accumulator
         pltpu.VMEM((slots, rows, f2), w_dtype),
         pltpu.VMEM((slots, srows, f2), F32),
