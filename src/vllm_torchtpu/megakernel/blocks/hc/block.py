@@ -23,7 +23,7 @@ The model's residual is `NHC` streams of width `h`; the core residual buffer
            static double-buffer `ar_slot` (one per layer slot, as in the core)
   combine  res_b = rnd(res_b + rnd(block) * 2 sigmoid(xn @ inj / NHC)_b)
 
-`fp8_weights` (target-model whole-step layers only, `VLLM_TPU_MK_HC_FP8`): the mix
+`fp8_weights` (`VLLM_TPU_MK_HC_FP8`, `VLLM_TPU_MK_DRAFT_HC_FP8`): the mix
 weights stream as FP8 E4M3 with per-output-column scales (`<name>_hdn_s`,
 `<name>_hup_s`), applied to the f32 matmul output.
 

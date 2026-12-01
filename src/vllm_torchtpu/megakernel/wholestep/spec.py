@@ -54,6 +54,7 @@ def wholestep_spec(
     tail: dict[str, Any] | None = None,
     hc_fp8: bool = False,
     dense_fp8: bool = False,
+    tail_hc_fp8: bool = False,
     gdn_prefetch: bool = False,
     gdn_ckpt_write: bool = False,
     expert_slots: int = 0,
@@ -63,7 +64,8 @@ def wholestep_spec(
     GDN).
 
     `hc_fp8`: FP8 mix weights for the layers' HC(mixer) and HC(MoE) sublayers
-    (`HCSublayer(fp8_weights=True)`); the tail's HC (`tail`) stays BF16.
+    (`HCSublayer(fp8_weights=True)`); `tail_hc_fp8`: the same for the tail's final
+    HC mixer (`tail`; else BF16).
     `dense_fp8`: FP8 dense projections with per-column scales for the layers' GDN
     `lin_in` / `lin_out`, QSA `qkvg` / `idx_w` / `o_proj` and shared expert; the router
     and the tail stay BF16.
@@ -146,7 +148,11 @@ def wholestep_spec(
         from .tail import GreedyHead
 
         assert L == 1, L
-        slots = slots + (HCSublayer(GreedyHead(**tail), allreduce=False, **hc),)
+        slots = slots + (
+            HCSublayer(
+                GreedyHead(**tail), allreduce=False, fp8_weights=tail_hc_fp8, **hc
+            ),
+        )
     return ModelSpec(
         name=WHOLESTEP,
         config=Qwen38ResidualGeometry(L=L, H=g.NHC * g.H, eps=g.eps),

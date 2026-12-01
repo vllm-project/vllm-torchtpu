@@ -154,6 +154,7 @@ class MtpTailKind:
             full, in_specs, outs, donate = build_tail_call(
                 self.mesh, self.g, B, self.layout, self.chunk, self.write,
                 tail=self.tail, flat_smalls=bool(envs.VLLM_TPU_MK_OWN_OPERANDS),
+                hc_fp8=envs.VLLM_TPU_MK_DRAFT_HC_FP8,
             )
             typed = make_typed_step_wrapper(
                 f"qwen38_mk_{self.tag}_b{B}", full, len(in_specs), len(outs)

@@ -257,6 +257,13 @@ def pack_segment_operands(
         if lm_s is not None:
             row(LM_SCALE, L - 1, lm_s)
 
+    if "moe_hdn_s" in p.smalls_layout:  # segment_spec(hc_fp8=True)
+        from .qwen38_wholestep_weights import _hc_fp8
+
+        _hc_fp8(w, row, "moe", g.NHC, list(range(L)))
+        if tail is not None:
+            _hc_fp8(w, row, "tail", g.NHC, [L - 1])
+
     S = p.smalls_width
     smalls = torch.zeros((L, 1, S), dtype=torch.float32, device=dev)
     for name, val in sm.items():

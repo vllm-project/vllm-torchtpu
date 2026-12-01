@@ -104,7 +104,8 @@ def _fp8_columns(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
 
 
 def _hc_fp8(w: dict, row: Any, prefix: str, nhc: int, layer_js: list[int]) -> None:
-    """Quantize `<prefix>_hdn` / `<prefix>_hup<b>` in `w` (FP8 HC weights, target layers)."""
+    """Quantize `<prefix>_hdn` / `<prefix>_hup<b>` in `w` (FP8 HC weights) and write
+    their per-column scales to the smalls rows of `layer_js`."""
     q, s = _fp8_columns(w[f"{prefix}_hdn"])
     w[f"{prefix}_hdn"] = q
     ups = []
@@ -342,6 +343,8 @@ def pack_wholestep_operands(
         if gdn_j:
             _hc_fp8(w, row, "gdn", g.NHC, gdn_j)
         _hc_fp8(w, row, "moe", g.NHC, list(range(L)))
+    if "tail_hdn_s" in p.smalls_layout:  # VLLM_TPU_MK_DRAFT_HC_FP8 (spec tail_hc_fp8)
+        _hc_fp8(w, row, "tail", g.NHC, [L - 1])
 
     smalls = torch.zeros((L, 1, p.smalls_width), dtype=torch.float32, device=dev)
     for name, val in sm.items():

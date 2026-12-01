@@ -182,6 +182,7 @@ if TYPE_CHECKING:
     VLLM_TPU_MK_WHOLE_RING_READ_CONCURRENT: bool = False
     VLLM_TPU_MK_HC_FP8: bool = False
     VLLM_TPU_MK_DENSE_FP8: bool = False
+    VLLM_TPU_MK_DRAFT_HC_FP8: bool = False
     VLLM_TPU_MK_ALLOW_FALLBACK: bool = False
     VLLM_TPU_MK_SCATTER_DEEP: bool = False
     VLLM_TPU_MK_STACKED_MAMBA_OPERANDS: bool = False
@@ -1331,6 +1332,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # E4M3 with per-output-column scales; the router, the draft and the stock
     # (prefill) path keep BF16.
     "VLLM_TPU_MK_DENSE_FP8": env_bool("VLLM_TPU_MK_DENSE_FP8"),
+    # The MTP draft's megakernels (MK draft step 0 and the draft tail of the fused
+    # loop): the draft layer's HC mix weights (attention and MoE) and the draft's final
+    # HC mixer stream as FP8 E4M3 with per-output-column scales, as VLLM_TPU_MK_HC_FP8
+    # does for the target layers. Draft tokens only (acceptance), never the output.
+    "VLLM_TPU_MK_DRAFT_HC_FP8": env_bool("VLLM_TPU_MK_DRAFT_HC_FP8"),
     # Megakernel failures (setup, self-check, a failed call, MTP tail / MK draft setup)
     # raise by default; =1 restores the old stock fallback (draft kernels detached).
     "VLLM_TPU_MK_ALLOW_FALLBACK": env_bool("VLLM_TPU_MK_ALLOW_FALLBACK"),

@@ -25,7 +25,8 @@ Returns the residual after the layer (the next step's hidden carry, as the stock
 `compute_logits(...).argmax(-1)`, picked on BF16-rounded logits as the stock lm_head
 returns them). The draft's weights keep their checkpoint precision: routed experts are
 the loaded FP8 tensors and scales (aliased, no copy), attention / HC / shared expert /
-router the loaded BF16 tensors; `hc_fp8=False` keeps VLLM_TPU_MK_HC_FP8 off the draft.
+router the loaded BF16 tensors; the HC mix weights follow VLLM_TPU_MK_DRAFT_HC_FP8, not
+the target's VLLM_TPU_MK_HC_FP8.
 The lm_head follows VLLM_TPU_DRAFT_LM_HEAD_FP8 as the stock greedy draft token and the
 MTP greedy tail do: FP8 blocks with per-column scales (BF16 activations) when set.
 """
@@ -78,10 +79,10 @@ def draft_kv_dcp() -> int:
 
 
 def draft_spec(g: Any, R: int, *, budget: int, max_groups: int, vocab_shard: int) -> Any:
-    """The one-layer draft-step kernel spec (BF16 HC: the draft keeps its precision;
-    the lm_head per VLLM_TPU_DRAFT_LM_HEAD_FP8). With the served request loop, idle
-    request slots are skipped (`skip_idle`: at one row per request a 16-row tile holds
-    16 request slots)."""
+    """The one-layer draft-step kernel spec (HC mix weights per
+    VLLM_TPU_MK_DRAFT_HC_FP8, the lm_head per VLLM_TPU_DRAFT_LM_HEAD_FP8). With the
+    served request loop, idle request slots are skipped (`skip_idle`: at one row per
+    request a 16-row tile holds 16 request slots)."""
     opts = indexed_options()
     dcp = draft_kv_dcp()
     opts.update(dcp=dcp, compressed_dcp=bool(opts.get("compressed_dcp")) and dcp > 1)
@@ -105,7 +106,8 @@ def draft_spec(g: Any, R: int, *, budget: int, max_groups: int, vocab_shard: int
             **opts,
         ),
         tail=dict(vocab_shard=vocab_shard, fp8=envs.VLLM_TPU_DRAFT_LM_HEAD_FP8),
-        hc_fp8=False,
+        hc_fp8=envs.VLLM_TPU_MK_DRAFT_HC_FP8,
+        tail_hc_fp8=envs.VLLM_TPU_MK_DRAFT_HC_FP8,
     )
 
 

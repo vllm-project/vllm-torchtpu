@@ -227,6 +227,7 @@ def segment_spec(
     tail: dict[str, Any] | None = None,
     gdn_ckpt_write: bool = False,
     gdn_ids_rows: tuple[int, int] | None = None,
+    hc_fp8: bool = False,
 ) -> ModelSpec:
     """`ModelSpec` of one segment kernel (`L` kernel layers, QSA o_proj first).
 
@@ -240,6 +241,8 @@ def segment_spec(
     in-kernel from the paged pool instead of arriving as `qsa_attn`.
     `tail`: `GreedyHead` options; the final HC mixer, `lm_head` and per-rank greedy
     top token follow the MoE (`L = 1` only: the MTP draft tail).
+    `hc_fp8` (the MTP draft tail): FP8 mix weights with per-column scales for the
+    MoE's HC and the tail's final HC mixer (`HCSublayer(fp8_weights=True)`).
     """
     if pool_gdn:
         from .qwen38_gdn_pool import Qwen38PoolGDN
@@ -263,7 +266,11 @@ def segment_spec(
         out_block = QSAOutBlock()
     qsa = HCSublayer(out_block, mix=False, ar_slot=0, **hc)
     moe = HCSublayer(
-        Qwen38MoE(geometry=gi, moe_tp=False), ar_slot=1, emit_residual=True, **hc
+        Qwen38MoE(geometry=gi, moe_tp=False),
+        ar_slot=1,
+        emit_residual=True,
+        fp8_weights=hc_fp8,
+        **hc,
     )
     if head:
         mixer: Any = HCSublayer(gdn_cls(geometry=gi), ar_slot=0, **hc)
@@ -277,7 +284,9 @@ def segment_spec(
         from ..wholestep.tail import GreedyHead
 
         assert L == 1 and not head, (L, head)
-        slots = slots + (HCSublayer(GreedyHead(**tail), allreduce=False, **hc),)
+        slots = slots + (
+            HCSublayer(GreedyHead(**tail), allreduce=False, fp8_weights=hc_fp8, **hc),
+        )
     return ModelSpec(
         name=QWEN38_SEGMENT,
         config=Qwen38ResidualGeometry(L=L, H=g.NHC * g.H, eps=g.eps),

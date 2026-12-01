@@ -260,6 +260,7 @@ def build_segment_call(
     pre_rows: tuple[int, int] | None = None,
     ckpt_write: bool | None = None,
     row_io: bool = False,
+    hc_fp8: bool = False,
 ) -> tuple[Any, tuple, tuple, tuple]:
     """`(fn, in_specs, out_specs, donate_argnums)` of segment kind `L` at `B` rows.
 
@@ -272,7 +273,7 @@ def build_segment_call(
     region adapter. `ckpt_write` (default VLLM_TPU_MK_GDN_CKPT_WRITE, with `pool_gdn`):
     the kernel writes them itself where it can (`Qwen38PoolGDN.writes_ckpts`).
     `tail` (`L = 1`, no GDN: the MTP draft tail): `segment_spec(tail=...)`; `fn`
-    returns `(residual, greedy tokens [B] int32)`.
+    returns `(residual, greedy tokens [B] int32)`; `hc_fp8`: `segment_spec(hc_fp8=...)`.
     `stack_rows`: `meta` as the staged walk's stacks (see `gdn_blocks`);
     `pre_rows` = `(row0, rows)`: `meta` is `gdn_prep`'s outputs, whose `rows` rows hold
     this call's GDN layers from `row0` on (`prep_rows`; with `pool_gdn`).
@@ -303,6 +304,7 @@ def build_segment_call(
         gdn_prefetch=envs.VLLM_TPU_MK_GDN_STATE_PREFETCH, tail=tail,
         gdn_ckpt_write=pool_gdn and ckpt_write,
         gdn_ids_rows=pre_rows,
+        hc_fp8=hc_fp8,
     )
     greedy = None
     if tail is not None:

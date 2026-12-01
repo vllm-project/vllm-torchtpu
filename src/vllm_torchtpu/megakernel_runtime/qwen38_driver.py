@@ -792,9 +792,10 @@ class MtpTail(nn.Module):
             R=R, B=buckets[0], T=T_VERIFY, ctx=128, tiles=segment_tiles(buckets[0])
         )
         boundary = bool(envs.VLLM_TPU_MK_OWN_OPERANDS)  # MtpTailKind passes flat_smalls
+        hc_fp8 = envs.VLLM_TPU_MK_DRAFT_HC_FP8  # as MtpTailKind builds the kernel
         ops = pack_segment_operands(
-            draft, g, -1, qwen38.segment_spec(g, R, L=1), ex, layer_ids=[0],
-            boundary=boundary,
+            draft, g, -1, qwen38.segment_spec(g, R, L=1, hc_fp8=hc_fp8), ex,
+            layer_ids=[0], boundary=boundary,
         )
         ops = Qwen38Segments._own(ops, "MTP tail")
         self.n_w = len(ops)
@@ -804,7 +805,9 @@ class MtpTail(nn.Module):
         if greedy_kind is not None:
             assert greedy_kind.tail is not None
             gops = pack_segment_operands(
-                draft, g, -1, qwen38.segment_spec(g, R, L=1, tail=greedy_kind.tail), ex,
+                draft, g, -1,
+                qwen38.segment_spec(g, R, L=1, tail=greedy_kind.tail, hc_fp8=hc_fp8),
+                ex,
                 layer_ids=[0],
                 boundary=boundary,
                 tail=(draft.model.hyper_connection_mixer, draft.lm_head,
