@@ -317,6 +317,7 @@ def test_gdn_prep_matches_each_calls_gdn_blocks(n_blocks):
         gdn_meta_count,
         gdn_prep,
         given_blocks,
+        prep_rows,
     )
 
     rng = np.random.default_rng(7)
@@ -331,10 +332,13 @@ def test_gdn_prep_matches_each_calls_gdn_blocks(n_blocks):
     groups = ((0,), (1, 2), (3, 4, 5, 6))
     assert gdn_meta_count(2, (1, 2), pre_blocks=True) == GDN_BLOCKS
     out = gdn_prep(stacked, NS, groups)
-    assert len(out) == GDN_BLOCKS * len(groups)
-    for i, rows in enumerate(groups):
+    assert len(out) == GDN_BLOCKS
+    assert prep_rows(groups) == [(0, 7), (1, 7), (3, 7)]
+    for (r0, total), rows in zip(prep_rows(groups), groups, strict=True):
         for write in (True, False):
-            got = given_blocks(out[3 * i : 3 * i + 3], write, n_blocks)
+            got = [x[r0 : r0 + len(rows)] for x in given_blocks(out, write, n_blocks)]
+            assert out[0].shape[0] == total
+            assert all(x.shape[0] == len(rows) for x in got)
             want = gdn_blocks(stacked, NS, write, n_blocks, stack_rows=rows)
             for a, b in zip(want, got, strict=True):
                 assert a.shape == b.shape

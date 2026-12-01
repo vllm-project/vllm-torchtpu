@@ -105,8 +105,9 @@ def test_pool_gdn_segment_matches_reference(fresh: bool):
     extras = (
         jax.device_put(kernel.fold(attn), tp),
         jax.device_put(pool, tp),
-        jax.device_put(jnp.asarray(rb), rep),
-        jax.device_put(jnp.full((NL, NS), 0 if fresh else 1, jnp.int32), rep),
+        # The kernel's flat block-id tables.
+        jax.device_put(jnp.asarray(rb).reshape(-1), rep),
+        jax.device_put(jnp.full((NL * NS,), 0 if fresh else 1, jnp.int32), rep),
     )
     step, _ = kernel.make_step(mesh, spec, ex)
     _, outs = step(pos, hid, w_mk, st, *extras)
@@ -154,8 +155,8 @@ def _wide_pool_step(
     extras = (
         jax.device_put(kernel.fold(attn), tp),
         jax.device_put(pool, tp),
-        jax.device_put(jnp.asarray(rb), rep),
-        jax.device_put(jnp.asarray(has_state, jnp.int32), rep),
+        jax.device_put(jnp.asarray(rb).reshape(-1), rep),
+        jax.device_put(jnp.asarray(has_state, jnp.int32).reshape(-1), rep),
     )
     step, _ = kernel.make_step(mesh, spec, ex)
     _, outs = step(pos, hid, w_mk, st, *extras)

@@ -54,7 +54,13 @@ from .driver import (
 from .exported_bridge import make_typed_step_wrapper, sharded_jax_callable
 from .operand_hold import hbm_summary
 from .qwen38_mtp_tail import MtpTailKind
-from .qwen38_segment_call import GDN_META, T_VERIFY, build_segment_call, segment_tiles
+from .qwen38_segment_call import (
+    GDN_META,
+    T_VERIFY,
+    build_segment_call,
+    prep_rows,
+    segment_tiles,
+)
 from .qwen38_weights import head_groups, pack_segment_operands, segment_layers
 from .qwen38_wholestep import GdnPrepKind, gdn_meta_operands, stacked_mamba_operands
 
@@ -358,17 +364,17 @@ class _SegmentKind:
         head: bool = False,
         suffix: str = "",
         stack_rows: tuple[int, ...] | None = None,
-        pre_blocks: bool = False,
+        pre_rows: tuple[int, int] | None = None,
     ) -> None:
         self.mesh, self.g, self.L, self.layout, self.write = mesh, g, L, layout, write
         self.head = head
         self.has_gdn = head or L > 1
         # The GDN layers' rows in the staged walk's stacks (see `gdn_blocks`), or
-        # `pre_blocks`: their block ids computed by `GdnPrepKind`.
-        self.stack_rows, self.pre_blocks = stack_rows, pre_blocks
+        # `pre_rows`: their rows of the block ids `GdnPrepKind` computes.
+        self.stack_rows, self.pre_rows = stack_rows, pre_rows
         self._calls: dict[int, Any] = {}
         rows = "" if stack_rows is None else f"_r{stack_rows[0]}"
-        rows += "_pre" if pre_blocks else ""
+        rows += "_pre" if pre_rows is not None else ""
         self.tag = (
             f"{'head' if head else 'seg'}_l{L}{rows}"
             + ("" if write else "_shadow")
@@ -416,7 +422,7 @@ class _SegmentKind:
             b = min(KERNEL_ROWS, B - r0)
             s0, ns = r0 // T_VERIFY, b // T_VERIFY
             io: list = []
-            if self.has_gdn and self.pre_blocks:  # [layers, requests, ...] each
+            if self.has_gdn and self.pre_rows is not None:  # [layers, requests, ...]
                 io = [pool, *(x[:, s0 : s0 + ns] for x in meta)]
             elif self.has_gdn and self.stack_rows is not None:
                 st, off, ck, qsl, seq = meta
@@ -466,7 +472,7 @@ class _SegmentKind:
                 head=self.head,
                 flat_smalls=bool(envs.VLLM_TPU_MK_OWN_OPERANDS),
                 stack_rows=self.stack_rows,
-                pre_blocks=self.pre_blocks,
+                pre_rows=self.pre_rows,
             )
             # JaxCallable needs explicit, jax.Array-annotated positional parameters.
             typed = make_typed_step_wrapper(
@@ -509,13 +515,16 @@ class Qwen38Segments(nn.Module):
         self.layers = list(model.model.layers)
         self.n_seg = g.L // g.att_every
         self.head_groups = head_groups(model, g) if head else []
-        # (layers, head, GDN stack rows, GdnPrepKind block ids) -> kind
+        # (layers, head, GDN stack rows, rows of GdnPrepKind's block ids) -> kind
         self.kinds: dict[
-            tuple[int, bool, tuple[int, ...] | None, bool], _SegmentKind
+            tuple[int, bool, tuple[int, ...] | None, tuple[int, int] | None],
+            _SegmentKind,
         ] = {}
         # VLLM_TPU_MK_STACKED_MAMBA_OPERANDS: GDN layer ids -> their staged-walk stack
         # rows (`bind_stack_rows`); None: five operands per GDN layer.
         self.gdn_rows: dict[tuple[int, ...], tuple[int, ...]] | None = None
+        # The whole step's GdnPrepKind row groups, head groups first (`bind_prep`).
+        self.prep_layout: tuple[tuple[int, ...], ...] | None = None
         if shared is not None:
             # A shadow view: same operands, GDN checkpoints not written.
             self.n_w, self.n_hw = shared.n_w, shared.n_hw
@@ -656,24 +665,33 @@ class Qwen38Segments(nn.Module):
             self._kind_key(segment_layers(self.g, s), False) for s in range(self.n_seg)
         }
         keys |= {self._kind_key(list(gr), True) for gr in self.head_groups}
-        if self.gdn_rows is not None:  # the whole step's head calls (`GdnPrepKind`)
-            keys |= {self._kind_key(list(gr), True, True) for gr in self.head_groups}
-        for key in sorted(keys, key=lambda k: (k[1], k[0], k[2] or (), k[3])):
-            L, head, rows, pre = key
+        for key in sorted(keys, key=lambda k: (k[1], k[0], k[2] or ())):
+            L, head, rows, _ = key
             self.kinds[key] = _SegmentKind(
-                self.mesh,
-                self.g,
-                L,
-                self.layout,
-                self.write_ckpts,
-                head=head,
-                stack_rows=None if pre else rows,
-                pre_blocks=pre,
+                self.mesh, self.g, L, self.layout, self.write_ckpts, head=head,
+                stack_rows=rows,
+            )
+        if self._shared is not None and self._shared.prep_layout is not None:
+            self.bind_prep(self._shared.prep_layout)
+
+    def bind_prep(self, groups: tuple[tuple[int, ...], ...]) -> None:
+        """Kinds for the whole step's head calls on `GdnPrepKind`'s block ids; `groups`:
+        its row groups, the head groups first (`prep_groups`), each call reading its
+        rows of the shared arrays (`prep_rows`)."""
+        assert self.layout is not None, "bind_pool first"
+        rows, _ = self.prep_groups()
+        assert tuple(groups[: len(rows)]) == rows, (groups, rows)
+        self.prep_layout = tuple(groups)
+        for h, ids in enumerate(self.head_groups):
+            pre = prep_rows(self.prep_layout)[h]
+            self.kinds[self._kind_key(list(ids), True, pre)] = _SegmentKind(
+                self.mesh, self.g, len(ids), self.layout, self.write_ckpts, head=True,
+                pre_rows=pre,
             )
 
     def _kind_key(
-        self, ids: list[int], head: bool, pre: bool = False
-    ) -> tuple[int, bool, tuple[int, ...] | None, bool]:
+        self, ids: list[int], head: bool, pre: tuple[int, int] | None = None
+    ) -> tuple[int, bool, tuple[int, ...] | None, tuple[int, int] | None]:
         gdn = ids if head else ids[1:]
         return len(ids), head, self._rows(gdn) if gdn else None, pre
 
@@ -714,7 +732,11 @@ class Qwen38Segments(nn.Module):
         """Head group `h` (layers before the first QSA layer) in one kernel call;
         `gdn_blocks`: its group of the whole step's `GdnPrepKind` outputs."""
         ids = self.head_groups[h]
-        kind = self.kinds[self._kind_key(ids, True, gdn_blocks is not None)]
+        pre = None
+        if gdn_blocks is not None:
+            assert self.prep_layout is not None, "bind_prep first"
+            pre = prep_rows(self.prep_layout)[h]
+        kind = self.kinds[self._kind_key(ids, True, pre)]
         w = [getattr(self, f"h{h}_{i}") for i in range(self.n_hw[h])]
         meta = self._gdn_meta(ids) if gdn_blocks is None else list(gdn_blocks)
         return self._run(kind, hidden, hidden, w, meta)
@@ -1868,6 +1890,7 @@ class Qwen38SegmentDriver:
                     [*names, whole.gdn_layer_names],
                     "gdn_prep",
                 )
+                self.segments.bind_prep(whole.prep.groups)
             assert self.segments.pool is not None
             whole.bind_pool(self.segments.pool, self.segments.layout)
             self.whole_module = whole

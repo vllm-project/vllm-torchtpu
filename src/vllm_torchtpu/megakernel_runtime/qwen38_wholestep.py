@@ -40,7 +40,7 @@ from vllm_torchtpu.layers.core.attention_metadata import mamba_ckpt_of, mamba_st
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.megakernel.wholestep.qsa_full_c import UNION_STATS_REQS
 
-from .qwen38_segment_call import GDN_META, T_VERIFY, gdn_prep
+from .qwen38_segment_call import GDN_BLOCKS, GDN_META, T_VERIFY, gdn_prep, prep_rows
 from .qwen38_wholestep_cache import QSALayerCache
 from .qwen38_wholestep_call import (
     expert_slots,
@@ -98,7 +98,8 @@ def gdn_meta_operands(
 class GdnPrepKind:
     """One torch op computing the GDN block ids of several calls (the head groups and
     the whole step) from the staged walk's stacks at once (`gdn_prep`): each stack
-    and the read-offset table are read once per step instead of once per call."""
+    and the read-offset table are read once per step instead of once per call, and
+    the calls share the three arrays (group `i`'s rows: `prep_rows(groups)[i]`)."""
 
     def __init__(
         self,
@@ -120,14 +121,12 @@ class GdnPrepKind:
         @op.register_fake
         def _(hidden, meta):
             NS = hidden.shape[0] // T_VERIFY
-            out = []
-            for g in groups:
-                out += [
-                    hidden.new_empty((len(g), NS), dtype=torch.int32),
-                    hidden.new_empty((len(g), NS, T_VERIFY), dtype=torch.int32),
-                    hidden.new_empty((len(g), NS), dtype=torch.int32),
-                ]
-            return out
+            rows = sum(len(g) for g in groups)
+            return [
+                hidden.new_empty((rows, NS), dtype=torch.int32),
+                hidden.new_empty((rows, NS, T_VERIFY), dtype=torch.int32),
+                hidden.new_empty((rows, NS), dtype=torch.int32),
+            ]
 
         self.op = op
         self.tag = tag
@@ -143,7 +142,7 @@ class GdnPrepKind:
             def full(*meta):
                 return tuple(gdn_prep(list(meta), NS, groups))
 
-            n_out = 3 * len(groups)
+            n_out = GDN_BLOCKS
             typed = make_typed_step_wrapper(
                 f"qwen38_mk_{self.tag}_b{B}", full, GDN_META, n_out
             )
@@ -155,14 +154,15 @@ class GdnPrepKind:
         return self._calls[B]
 
     def __call__(self, hidden: torch.Tensor) -> list[list[torch.Tensor]]:
-        """Per group `[read, write, has_state]` for this step (`hidden`: its rows)."""
+        """Per group `[read, write, has_state]` for this step (`hidden`: its rows): the
+        same arrays for every group, each call reading its rows."""
         from vllm.forward_context import get_forward_context
 
         md: Any = get_forward_context().attn_metadata
         mds = [md[name] for names in self.names for name in names]
         rows = tuple(r for g in self.groups for r in g)
-        outs = self.op(hidden, gdn_meta_operands(mds, rows))
-        return [outs[3 * i : 3 * i + 3] for i in range(len(self.groups))]
+        outs = list(self.op(hidden, gdn_meta_operands(mds, rows)))
+        return [outs for _ in self.groups]
 
 
 def qsa_layer_cache(attn: Any) -> QSALayerCache:
@@ -198,7 +198,7 @@ class _WholeKind:
         tail: bool = False,
         L: int = L_WHOLE,
         stack_rows: tuple[int, ...] | None = None,
-        pre_blocks: bool = False,
+        pre_rows: tuple[int, int] | None = None,
     ) -> None:
         self.mesh, self.g, self.layout, self.qsa = mesh, g, layout, qsa
         self.tail, self.L = tail, L
@@ -209,7 +209,7 @@ class _WholeKind:
             rotary_dim=rotary_dim,
             write=write,
             stack_rows=stack_rows,
-            pre_blocks=pre_blocks,
+            pre_rows=pre_rows,
         )
         self._calls: dict[int, Any] = {}
         self.tag = tag
@@ -444,7 +444,7 @@ class Qwen38WholeStep(nn.Module):
             tail=self.tail and not self.fused,
             L=self.L,
             stack_rows=self.stack_rows,
-            pre_blocks=self.prep is not None,
+            pre_rows=None if self.prep is None else prep_rows(self.prep.groups)[-1],
         )
         self.kind.pool_index = self.n_w
 

@@ -57,6 +57,7 @@ def wholestep_spec(
     gdn_prefetch: bool = False,
     gdn_ckpt_write: bool = False,
     expert_slots: int = 0,
+    gdn_ids_rows: tuple[int, int] | None = None,
 ) -> ModelSpec:
     """`L` (a multiple of `att_every`) layers starting at a group boundary (layer 0 =
     GDN).
@@ -67,7 +68,8 @@ def wholestep_spec(
     `lin_in` / `lin_out`, QSA `qkvg` / `idx_w` / `o_proj` and shared expert; the router
     and the tail stay BF16.
     `gdn_prefetch` (`pool_gdn`): `Qwen38PoolGDN(state_prefetch=True)`; `gdn_ckpt_write`
-    (`pool_gdn`): `Qwen38PoolGDN(ckpt_write=True)`.
+    (`pool_gdn`): `Qwen38PoolGDN(ckpt_write=True)`; `gdn_ids_rows` (`pool_gdn`):
+    `Qwen38PoolGDN(ids_rows=...)`.
     `expert_slots`: routed-expert slots per rank (`MoEBlock` `e_slots`); above the
     rank's own `E / R` experts the extra slots hold copies of other ranks' experts,
     in their own operands (`split_copies`), placed per step by the MoE block (0: none).
@@ -86,9 +88,13 @@ def wholestep_spec(
         from ..models.qwen38_gdn_pool import Qwen38PoolGDN
 
         gdn_cls: Any = functools.partial(
-            Qwen38PoolGDN, state_prefetch=gdn_prefetch, ckpt_write=gdn_ckpt_write
+            Qwen38PoolGDN,
+            state_prefetch=gdn_prefetch,
+            ckpt_write=gdn_ckpt_write,
+            ids_rows=gdn_ids_rows,
         )
     else:
+        assert gdn_ids_rows is None, "block-id tables are pool GDN operands"
         gdn_cls = Qwen38GDN
     qsa = dict(qsa or {}, fp8_weights=dense_fp8)
     gi = g.inner(R, L)  # L = 1: one QSA layer, no GDN

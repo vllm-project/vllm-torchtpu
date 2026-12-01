@@ -398,7 +398,7 @@ def build_wholestep_call(
     tiles: Tiles | None = None,
     tail: bool = False,
     stack_rows: tuple[int, ...] | None = None,
-    pre_blocks: bool = False,
+    pre_rows: tuple[int, int] | None = None,
     ckpt_write: bool | None = None,
 ) -> tuple[Any, tuple, tuple, tuple]:
     """`tail` (VLLM_TPU_MK_WHOLE_L47): the last QSA layer (model layer 47) runs as a
@@ -406,8 +406,10 @@ def build_wholestep_call(
     this function; `qsa_layers`, the tables and the norms then carry it last, and its
     step tokens go through the same cache writer as the other QSA layers. Weights:
     the `L`-layer kernel's, then the tail kernel's. `stack_rows`: the GDN metadata
-    as the staged walk's stacks (see `gdn_blocks`); `pre_blocks`: as `gdn_prep`'s
-    block ids. `ckpt_write` (default VLLM_TPU_MK_GDN_CKPT_WRITE): the kernel writes the
+    as the staged walk's stacks (see `gdn_blocks`); `pre_rows`: as `gdn_prep`'s
+    block ids, this call's GDN layers in rows `row0 ..` of its `rows`
+    (`build_segment_call`).
+    `ckpt_write` (default VLLM_TPU_MK_GDN_CKPT_WRITE): the kernel writes the
     GDN checkpoints into the pool itself where it can (`Qwen38PoolGDN.writes_ckpts`),
     and there is no scatter."""
     R = mesh.size
@@ -453,6 +455,7 @@ def build_wholestep_call(
             gdn_ckpt_write=ckpt_write,
             # the main kernel only (a one-layer tail kernel keeps E / R slots)
             expert_slots=expert_slots(g, R) if layers > 1 else 0,
+            gdn_ids_rows=pre_rows if layers > 1 else None,
         )
 
     spec = spec_for(L, n_att)
@@ -507,7 +510,8 @@ def build_wholestep_call(
         lambda r: r[:B], mesh=mesh, in_specs=tp, out_specs=tp, check_vma=False
     )
     pos0 = jnp.zeros((B,), jnp.int32)
-    n_meta = gdn_meta_count(n_gdn, stack_rows, pre_blocks)
+    n_meta = gdn_meta_count(n_gdn, stack_rows, pre_rows is not None)
+    assert pre_rows is None or pre_rows[0] + n_gdn <= pre_rows[1], (pre_rows, n_gdn)
     n_tab = QSA_TABLES * n_qsa
     slots = [(lay.main_slot, lay.compressed_slot) for lay in qsa_layers]
     scales = (qsa_layers[0].k_scale, qsa_layers[0].v_scale)
@@ -650,15 +654,19 @@ def build_wholestep_call(
         norms = args[i + 4 : i + 4 + 2 * n_qsa]  # per QSA layer: k_norm, index k_norm (cache writer)
         rank = args[i + 4 + 2 * n_qsa :]  # main-KV DCP: the pair rank, int32 [1] per rank
         x = pad(hidden)
-        if pre_blocks:
+        if pre_rows is not None:
+            assert meta[0].shape[0] == pre_rows[1], (meta[0].shape, pre_rows)
             rb, wb, hi = given_blocks(meta, write)
         else:
             rb, wb, hi = gdn_blocks(meta, NS, write, stack_rows=stack_rows)
         *xin, tags, rope_rows = inputs(pool, tables, positions, starts, context, trig)
         xs = dict(zip(names, xin, strict=True))
         ring = xs["qsa_ring"]
-        xs.update(gdn_pool=pool, gdn_rb=rb, gdn_hi=hi.astype(jnp.int32))
-        xs["gdn_wb"] = wb.reshape(wb.shape[0], -1)
+        # The kernel's flat block-id tables.
+        xs.update(gdn_pool=pool, gdn_rb=rb.reshape(-1), gdn_wb=wb.reshape(-1))
+        xs["gdn_hi"] = hi.astype(jnp.int32).reshape(-1)
+        if pre_rows is not None:  # the scatter writes this call's rows only
+            wb = wb[pre_rows[0] : pre_rows[0] + n_gdn]
         outs = fn(pos0, x, *(xs[k] for k in fn.extra_names), *w)
         n_ck = 2 if fn.ckpts else 0
         res, kv, kr, ir = outs[0], *outs[1 + n_ck : 4 + n_ck]

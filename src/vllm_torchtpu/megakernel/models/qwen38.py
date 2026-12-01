@@ -226,6 +226,7 @@ def segment_spec(
     gdn_prefetch: bool = False,
     tail: dict[str, Any] | None = None,
     gdn_ckpt_write: bool = False,
+    gdn_ids_rows: tuple[int, int] | None = None,
 ) -> ModelSpec:
     """`ModelSpec` of one segment kernel (`L` kernel layers, QSA o_proj first).
 
@@ -233,7 +234,8 @@ def segment_spec(
     layers before the first QSA layer). `pool_gdn=True`: the GDN layers read
     their states from the model's unified pool (`qwen38_gdn_pool`), with
     `gdn_prefetch` their copies started before the HC mix and with `gdn_ckpt_write`
-    their verify checkpoints written into the pool in-kernel.
+    their verify checkpoints written into the pool in-kernel; `gdn_ids_rows`: their
+    block-id tables' rows (`Qwen38PoolGDN.ids_rows`).
     `qsa_attn`: options of `QSASparseAttnBlock`; the QSA sparse attention runs
     in-kernel from the paged pool instead of arriving as `qsa_attn`.
     `tail`: `GreedyHead` options; the final HC mixer, `lm_head` and per-rank greedy
@@ -243,9 +245,13 @@ def segment_spec(
         from .qwen38_gdn_pool import Qwen38PoolGDN
 
         gdn_cls: Any = functools.partial(
-            Qwen38PoolGDN, state_prefetch=gdn_prefetch, ckpt_write=gdn_ckpt_write
+            Qwen38PoolGDN,
+            state_prefetch=gdn_prefetch,
+            ckpt_write=gdn_ckpt_write,
+            ids_rows=gdn_ids_rows,
         )
     else:
+        assert gdn_ids_rows is None, "block-id tables are pool GDN operands"
         gdn_cls = Qwen38GDN
     gi = g.inner(R, L, head)
     hc = dict(inner_geometry=gi, nhc=g.NHC, lowrank=g.LOWRANK)

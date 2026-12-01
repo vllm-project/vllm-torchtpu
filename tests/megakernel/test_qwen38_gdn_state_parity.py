@@ -217,7 +217,7 @@ def mk_gather(pool, rb, hi, direct=False):
         ],
         scratch_shapes=scratch,
         interpret=True,
-    )(rb.reshape(1, NS).astype(jnp.int32), hi.reshape(1, NS).astype(jnp.int32), pool)
+    )(rb.reshape(NS).astype(jnp.int32), hi.reshape(NS).astype(jnp.int32), pool)
 
 
 @pytest.fixture(scope="module")

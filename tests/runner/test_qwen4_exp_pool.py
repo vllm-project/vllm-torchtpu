@@ -570,6 +570,7 @@ def _check_megakernel_gdn_operands(runner, served, warmup, stacked):
     from vllm_torchtpu.megakernel_runtime.qwen38_segment_call import (
         gdn_blocks,
         gdn_prep,
+        prep_rows,
     )
     from vllm_torchtpu.megakernel_runtime.qwen38_wholestep import gdn_meta_operands
 
@@ -585,9 +586,9 @@ def _check_megakernel_gdn_operands(runner, served, warmup, stacked):
         ops = gdn_meta_operands([served[n] for names in calls for n in names], union)
         ops = [jnp.asarray(x.numpy()) for x in ops]
         pre = gdn_prep(ops, 4, groups)
-        for i, rows in enumerate(groups):
+        for (r0, _), rows in zip(prep_rows(groups), groups, strict=True):
             want = gdn_blocks(ops, 4, True, stack_rows=rows)
-            for a, b in zip(want, pre[3 * i : 3 * i + 3], strict=True):
+            for a, b in zip(want, (x[r0 : r0 + len(rows)] for x in pre), strict=True):
                 np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
     for names in calls:
         if not stacked:
