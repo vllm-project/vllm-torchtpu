@@ -24,6 +24,10 @@ point ran, which form key re-runs it here, and whether that form's code is byte-
   `q38fpk` (`5626375c76`'s `q38f`, tree `6057773e72`: the decode package of the PAIRKV cars, because this branch's living `q38f`
   carries the 9 FP4MK files on top of it); `q38fx` (the Exos tree's `q38f`, tree `8db034be2e` = `3b578d14ad` + the 7 files of the
   Exos `q38fpp1` pre-patch: the Exos FP4 points ran it). Added by the commit `937074d386` (M5).
+- **Frozen copies of the living forms (freeze commit):** `b1h0` / `b3fa` / `q38fh1` / `hixf` = M5's living `b1` / `b3` / `q38f` /
+  `hix` byte for byte (trees `37473cc677` / `fb68add9e6` / `29fe8963e3` / `513dfe3702`). They were frozen before any q38 lever edits
+  the living forms, so the points that ran those living dirs (h0, FP4-A, C1, C2, the H1 decode leg, and the T37w, C3 and s24
+  cars) keep re-running exactly.
 - Fact worth knowing: Jiaxin's `_forms/oxpd/vllm_torchtpu` (tree `e065b7fd65`) is byte-identical to our `q38f` package at `7af8e6ca0b`
   (shagarw's q38f-1124-opt). His PD-proposal decode form is the q38f code we serve, without our FP4MK / PAIRKV additions.
 
@@ -38,11 +42,11 @@ levers env-keyed and default off.
 
 | Job | Point (Mtok/$ @ x, TTFT p90 s) | Topology, c, seats | Ran (tree, selector) | Re-run here with | Code equality | Recipe / params of record |
 |---|---|---|---|---|---|---|
-| `j-c275c999-8aa3-4c62-8a58` | 323.72 @ 98.28 (TTFT 5.47) | 1P1D c212, d128 k2 / p14, FP4 decode | b7261403bd, Q38_FORM=b1 | `Q38_FORM=b1` | exact: _forms/b1 == b7261403bd's (tree 37473cc677) | stored render |
+| `j-c275c999-8aa3-4c62-8a58` | 323.72 @ 98.28 (TTFT 5.47) | 1P1D c212, d128 k2 / p14, FP4 decode | b7261403bd, Q38_FORM=b1 | `Q38_FORM=b1h0` | exact: _forms/b1h0 == b7261403bd's _forms/b1 (tree 37473cc677) | stored render |
 | `j-0e5adfa9-c8bc-4a08-82fe` | 284.01 @ 123.77 (TTFT 7.01) | 1P1D c184, d64 k3 / p14 (C2 form) | 99b8276fa8, Q38_FORM=b1 | `Q38_FORM=b1f` | exact: _forms/b1f == 99b8276fa8's _forms/b1 (tree 8a51b239c5) | stored render |
 | `j-23d6b74d-e32c-4529-b83d` | 278.46 @ 123.97 (TTFT 5.05) | 1P1D c176, d64 k3 / p14 (C2 form) | 99b8276fa8 (I: same tarball bytes as c184-f), Q38_FORM=b1 | `Q38_FORM=b1f` | exact (as c184-f) | stored render |
 | `j-fb22a973-bd48-48b4-932a` | 258.02 @ 126.38 (TTFT 4.30) | 1P1D c160, d64 k3 / p14 (C2 form) | 99b8276fa8, Q38_FORM=b1 | `Q38_FORM=b1f` | exact (as c184-f) | stored render |
-| `j-b157161f-b75d-4283-ac5e` | 180.10 @ 169.53 (TTFT 7.43) | 1P1D c108, d32 k3 / p14, FP4-A | b7261403bd, Q38_FORM=b3 | `Q38_FORM=b3` | exact: _forms/b3 == b7261403bd's (tree fb68add9e6) | stored render |
+| `j-b157161f-b75d-4283-ac5e` | 180.10 @ 169.53 (TTFT 7.43) | 1P1D c108, d32 k3 / p14, FP4-A | b7261403bd, Q38_FORM=b3 | `Q38_FORM=b3fa` | exact: _forms/b3fa == b7261403bd's _forms/b3 (tree fb68add9e6) | stored render |
 | `j-2cac7223-f494-44fe-9944` | 56.71 @ 425.82 (TTFT 8.97) | Exos 1P1D c28, d4 k3 / p8, FP4 decode | Exos tree `tree_475cf570b2_fp4mkasfix12`, Q38_FORM=q38f (that q38f = `3b578d14ad` + the 7 Exos `q38fpp1` pre-patched files) | `Q38_FORM=q38fx` | exact: _forms/q38fx (tree 8db034be2e) == that tree's _forms/q38f, file by file (blob ids measured on the VM) | stored render (Exos) |
 
 Correction (2026-11-30): an earlier draft of this file gave `j-2cac7223` the form `q38f` = `3b578d14ad` + PAIRKV. That missed the
@@ -59,7 +63,7 @@ tree inferred from identical tarball bytes and the same form key as a sibling wh
 | F16 r2 `q38-jxexos2-sheet-x-c56s16-h224-fp4-r2` (`j-d9ca650f-4165-4046-85e9`, Exos): **read, VALID, not posted**: 101.65 Mtok/$ @ x 214.63 (TTFT p90 6.17 s); D2 FAIL (draft-KV rows zeroed / landed = 0.509, bar < 0.10). Same form dirs as r1; only the salt and the name changed. | Exos tree `tree_475cf570b2_fp4mkasfix12`, `Q38_FORM=q38f` | `Q38_FORM=q38fx` | exact: `q38fx` == that tree's `q38f` file by file (measured on the VM) |
 | F12 `q38-jxexos2-sheet-x-c48s12-h224-fp4` (`j-b51183e2-7ab2-4597-bc91`, Exos): **read, VALID, not posted**: 86.33 Mtok/$ @ x 246.79 (TTFT p90 5.20 s); D2 FAIL (0.353, bar < 0.10) | Exos tree `tree_475cf570b2_fp4mkasfix12`, `Q38_FORM=q38f` | `Q38_FORM=q38fx` | exact: `q38fx` == that tree's `q38f` file by file (measured on the VM) |
 | F16 r1 `q38-jxexos2-sheet-x-c56s16-h224-fp4` (`j-751ce8a7-0c8a-4a9f-9079`, Exos): **VOID-INFRA**, no data (the A0 memory guard stopped the prefill leg: MemAvailable 540.1 GiB, other jobs' leftovers on the host) | Exos tree `tree_475cf570b2_fp4mkasfix12`, `Q38_FORM=q38f` | `Q38_FORM=q38fx` (its code; the run itself is void) | as F16 r2 |
-| s24 `q38-fp4a-b3fp4d-c80s24` (FP4-A form at 24 decode seats, c80, 8 chips; filed 2026-12-01 03:10Z, job id added when created) | `Q38_FORM=b3` at M5 `937074d386` (dir `fb68add9e6`), decode `VLLM_TPU_FP4_DECODE_EXPERTS=1`; proxy tree `cc23d50903`; car file of record sha256 `73b3dc17` | `Q38_FORM=b3`, proxy `Q38_PROXY_FORM=opener` | exact: `b3` == `fb68add9e6` |
+| s24 `q38-fp4a-b3fp4d-c80s24` (FP4-A form at 24 decode seats, c80, 8 chips; filed 2026-12-01 03:10Z, job id added when created) | `Q38_FORM=b3` at M5 `937074d386` (dir `fb68add9e6`), decode `VLLM_TPU_FP4_DECODE_EXPERTS=1`; proxy tree `cc23d50903`; car file of record sha256 `73b3dc17` | `Q38_FORM=b3fa`, proxy `Q38_PROXY_FORM=opener` | exact: `b3fa` == `fb68add9e6` |
 | Q8 `q38-jxexos2-sheet-x-c20s3-h224-fp4` (Exos 1P1D c20, 3 decode seats, FP4 decode; filed 2026-12-01 03:57Z, job id added when created) | Exos tree `tree_475cf570b2_fp4mkasfix12` (tree E), `Q38_FORM=q38f`: the FP4 B6 r2 car of record (`j-2cac7223`) with only decode seats 4 -> 3, client concurrency 28 -> 20, salt and name changed; car file of record sha256 `95faeb49` | `Q38_FORM=q38fx` | exact: `q38fx` == that tree's `q38f` file by file (measured on the VM) |
 | Q8 `q38-jxexos2-sheet-x-c12s2-h224-fp4` (Exos 1P1D c12, 2 decode seats, FP4 decode; filed 2026-12-01 03:57Z, job id added when created) | as c20s3, with decode seats 4 -> 2 and client concurrency 28 -> 12; car file of record sha256 `d7643c35` | `Q38_FORM=q38fx` | exact (as c20s3) |
 
@@ -83,7 +87,7 @@ the code each one runs is on record.
 - B1 STEP `q38-b1climb-step-h0` / `q38-b1climb-step-b` (B1-CLIMB; Exos bench4, 4 chips each; filed 2026-12-01 03:58Z; car
   files sha256 `6f1d5955` / `0b4a72f3`): device step picture of the h0 decode env (arm h0) against every lever off (arm b) at
   240-352 rows. Tree: the frozen bench tree `tree_dstksv6_b7261403bd` (main: content-equivalent for B1-CLIMB DEV cars), form
-  `b1` (h0's form; this branch's `_forms/b1` is tree `37473cc677`; that the bench tree's `b1` dir equals it is not measured here).
+  `b1` (h0's form, tree `37473cc677`, frozen here as `b1h0`; that the bench tree's `b1` dir equals it is not measured here).
 
 ## D2: draft-KV zeroed share (disclosure)
 
@@ -139,7 +143,7 @@ Every posted row of this sheet now has a D2 value. F16 r2 and F12 above read 0.5
 
 1. **Commit on top of this branch**, never a side branch: put the change in the living form the point uses (`b1`, `b3`, `d1121`,
    `hix` or `q38f`), behind a new env key that defaults off, and add the key to that form's compile-cache key when it changes a program.
-   Never edit a frozen form (`k_*`, `oxk`, `w3`, `b1f`, `b3f`, `q38fpk`, `q38fx`) or Jiaxin's main package / `_forms/oxpd` in a q38
+   Never edit a frozen form (`k_*`, `oxk`, `w3`, `b1f`, `b3f`, `q38fpk`, `q38fx`, `b1h0`, `b3fa`, `q38fh1`, `hixf`) or Jiaxin's main package / `_forms/oxpd` in a q38
    lever commit.
 2. **CPU proof before any car:** key unset == the parent commit (compile factors, the touched kernels' jaxpr at the served shapes,
    the form's tests), key set == the intended change, planted mutants caught; plus the M1124 kit with the living form's FORMHASH
@@ -151,6 +155,12 @@ Every posted row of this sheet now has a D2 value. F16 r2 and F12 above read 0.5
 - Head proved: `937074d386` (M5 = `af05b50fa8` M4 + frozen forms `q38fpk` / `q38fx`; SRC `dd0b78ba58`). The pushed merge
   commit `3551a72836` joined the previous head of this branch with M5 and added only `CURVE_POINTS.md`; this file's commit
   changes only `CURVE_POINTS.md` on top of it, so `src/` equals M5's.
+- Stack on top of that head: the freeze commit (this file's commit; it adds `b1h0` / `b3fa` / `q38fh1` / `hixf`, the same tree ids
+  as M5's living forms, and their four gate names), then the lever commits FU1 (the `q38f` compile-cache key covers the FP4MK /
+  PAIRKV custom-op modules and `QWEN4_EXP_PACK_MAIN_KV`) and STARTUP-1 (startup levers in the living `b1` / `b3` / `hix` / `q38f`,
+  env-keyed and default off, plus their tests). Their joint CPU proof (the M1124 kit on the stacked head with the F rows on the
+  frozen names, plus the FU1 and STARTUP-1 tests) is pending; a docs commit names it before this stack is pushed. Other lever
+  commits (MKGLUE, PRECKEY-LOG) wait for their own proofs; MB8 is parked.
 - P1b (M5): the M1124 kit v5p on `937074d386`: 24 F rows (the 12 form-keyed posted points incl. `j-2cac7223` on `q38fx`, and the
   in-flight legs above), gate tests (42), living-form pins and 5 planted form-byte mutants. CPU job `q38-cpu-cb3-m1124v5p-dev1`
   = `j-53ebc480-5216-4e21-a10e`; its pass line is `M1124_SUMMARY PASS head 937074d386 src dd0b78ba58 base 54e26bac92 points 23`.
@@ -184,6 +194,6 @@ Every posted row of this sheet now has a D2 value. F16 r2 and F12 above read 0.5
     Closing the gap needs the two long functions run with a longer per-function limit.
   - Two earlier single-job runs are not proofs: `j-9c7424b0` (kit defect: the `tests_oxpd` group never collected) and
     `j-e1ce0c6f` (that group was killed by its 4200 s timeout on both trees, so its outcomes were never compared).
-- `b1` (`j-c275c999`) and `b3` (`j-b157161f`) are exact by tree id against `b7261403bd`; `j-2cac7223` is exact on `q38fx`
+- `b1h0` (`j-c275c999`) and `b3fa` (`j-b157161f`) are exact by tree id against `b7261403bd`'s `b1` / `b3`; `j-2cac7223` is exact on `q38fx`
   (P1b F row).
 - Read results (exit codes, last lines, log md5s): reports/runs.md under CURVEBR-2, CURVEBR-3, CURVEBR-4, CURVEBR-5 and CURVEBR-6.
