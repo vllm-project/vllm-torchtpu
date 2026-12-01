@@ -92,7 +92,6 @@ if TYPE_CHECKING:
     TPU_GREEDY_TOP_TOKENS: bool = False
     TPU_DP_VOCAB_PARALLEL: bool = False
     TPU_DP_CACHE_AWARE_ROUTING: bool = True
-    TPU_DP_CACHE_MAX_BLOCKS_PER_RANK: int = 65536
     DP_SCHED_ENABLED: bool = False
     MLA_XPOSE_N_TILE_SIZE: int = 160
     MIXED_Q_SPLIT: int | None = None
@@ -813,16 +812,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # or multimodal models, or TPU_GREEDY_TOP_TOKENS. See
     # layers/adapter/dp_vocab_parallel.py.
     "TPU_DP_VOCAB_PARALLEL": env_bool("TPU_DP_VOCAB_PARALLEL"),
-    # Route data-parallel requests in DPLBAsyncMPClient by minimizing
-    # pending_prefill_tokens + uncached_prompt_tokens (tpu-inference #3315
-    # style) when prefix caching is enabled. Set to 0 to use upstream's
-    # load-only DP balancer.
+    # Route DP requests in DPLBAsyncMPClient by minimizing
+    # pending_prefill_tokens + uncached_prompt_tokens when prefix caching is on.
     "TPU_DP_CACHE_AWARE_ROUTING": env_bool("TPU_DP_CACHE_AWARE_ROUTING", default=True),
-    # Maximum prefix-block hashes tracked per DP rank by the client-side
-    # cache-aware DP router (LRU-bounded).
-    "TPU_DP_CACHE_MAX_BLOCKS_PER_RANK": env_int(
-        "TPU_DP_CACHE_MAX_BLOCKS_PER_RANK", default=65536
-    ),
     # Enable TpuDpScheduler.
     "DP_SCHED_ENABLED": lambda: bool(int(os.getenv("DP_SCHED_ENABLED") or "0")),
     # Tile size for MLA transpose pipeline.

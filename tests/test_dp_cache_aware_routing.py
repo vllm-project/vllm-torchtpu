@@ -85,7 +85,6 @@ def _make_request(
 @pytest.fixture(autouse=True)
 def _apply_patch(monkeypatch):
     monkeypatch.setenv("TPU_DP_CACHE_AWARE_ROUTING", "1")
-    monkeypatch.setenv("TPU_DP_CACHE_MAX_BLOCKS_PER_RANK", "65536")
     patch_dplb_cache_aware_routing()
 
 

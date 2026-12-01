@@ -11,30 +11,13 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Cache-aware data-parallel request routing for ``DPLBAsyncMPClient``.
+"""Cache-aware data-parallel routing for ``DPLBAsyncMPClient``.
 
-Upstream vLLM's ``DPLBAsyncMPClient.get_core_engine_for_request`` routes purely
-by request counts and KV pressure, rotating the tie-break index on every
-request. In multi-turn / agentic workloads with ``data_parallel_size > 1``,
-successive turns of the same conversation scatter across DP ranks and miss
-their prefix KV cache.
-
-This module patches ``DPLBAsyncMPClient`` with a lightweight, approximate
-prefix-cache + pending-prefill-load router modeled after tpu-inference's
-``DPScheduler`` (PR #3315):
-
-    load(r) = pending_prefill_tokens[r] + (num_tokens - cached_tokens[r])
-    rank    = argmin (load(r), effective_inflight[r], scan_offset)
-
-Each rank maintains an LRU-bounded set of chained block hashes observed from
-routed requests. Pending prefill tokens are added on dispatch and released as
-soon as the request produces its first output token, finishes, or is aborted.
-Explicit ``request.data_parallel_rank`` assignments (e.g. from
-``X-data-parallel-rank`` or an external router) are always honored and still
-update the rank's prefix index.
-
-Controlled by ``TPU_DP_CACHE_AWARE_ROUTING`` (default ``True`` when prefix
-caching is enabled) and ``TPU_DP_CACHE_MAX_BLOCKS_PER_RANK`` (default 65536).
+Modeled after tpu-inference #3315: scores each DP rank by
+``pending_prefill_tokens[r] + (num_tokens - cached_tokens[r])`` using a
+client-side LRU prefix-block index, breaking ties on inflight load and
+rotating scan order. Controlled by ``TPU_DP_CACHE_AWARE_ROUTING`` (default
+``True``).
 """
 
 from collections import OrderedDict
@@ -55,6 +38,7 @@ logger = init_logger(__name__)
 
 _PATCH_MARKER = "_tpu_dp_cache_aware_routing_patch"
 _ROUTER_ATTR = "_tpu_dp_cache_aware_router"
+_MAX_BLOCKS_PER_RANK = 65536
 
 
 def _compute_block_hashes(
@@ -63,36 +47,34 @@ def _compute_block_hashes(
     cache_salt: str | None = None,
     lora_int_id: int | None = None,
 ) -> list[int]:
-    """Compute chained block hashes over full ``block_size``-token prefix blocks."""
     if prompt_token_ids is None or block_size <= 0:
         return []
-    num_tokens = len(prompt_token_ids)
-    num_blocks = num_tokens // block_size
+    num_blocks = len(prompt_token_ids) // block_size
     if num_blocks == 0:
         return []
 
-    prev_hash = hash((cache_salt, lora_int_id))
-    hashes: list[int] = []
-
-    arr = np.asarray(prompt_token_ids[: num_blocks * block_size], dtype=np.int32)
-    raw = memoryview(arr.tobytes())
+    prev = hash((cache_salt, lora_int_id))
+    raw = memoryview(
+        np.asarray(
+            prompt_token_ids[: num_blocks * block_size], dtype=np.int32
+        ).tobytes()
+    )
     stride = block_size * 4
+    hashes: list[int] = []
     for i in range(num_blocks):
-        chunk = raw[i * stride : (i + 1) * stride]
-        prev_hash = hash((prev_hash, chunk))
-        hashes.append(prev_hash)
-
+        prev = hash((prev, raw[i * stride : (i + 1) * stride]))
+        hashes.append(prev)
     return hashes
 
 
 class CacheAwareDPRouter:
-    """Client-side approximate prefix index and pending-prefill tracker."""
+    """Approximate per-rank prefix block index and pending-prefill tracker."""
 
     def __init__(
         self,
         num_engines: int,
         block_size: int,
-        max_blocks_per_rank: int = 65536,
+        max_blocks_per_rank: int = _MAX_BLOCKS_PER_RANK,
     ) -> None:
         self.block_size = max(1, int(block_size))
         self.max_blocks_per_rank = max(1, int(max_blocks_per_rank))
@@ -100,114 +82,105 @@ class CacheAwareDPRouter:
             OrderedDict() for _ in range(num_engines)
         ]
         self.pending_prefill_tokens: list[int] = [0] * num_engines
-        # request_id -> (eng_index, uncached_tokens) while prefill is pending.
         self._pending_reqs: dict[str, tuple[int, int]] = {}
 
     def ensure_num_engines(self, num_engines: int) -> None:
-        """Keep per-rank state aligned with the engine list (e.g. Elastic EP)."""
-        cur = len(self.rank_caches)
-        if cur < num_engines:
-            for _ in range(num_engines - cur):
-                self.rank_caches.append(OrderedDict())
-                self.pending_prefill_tokens.append(0)
-        elif cur > num_engines:
-            del self.rank_caches[num_engines:]
-            del self.pending_prefill_tokens[num_engines:]
+        while len(self.rank_caches) < num_engines:
+            self.rank_caches.append(OrderedDict())
+            self.pending_prefill_tokens.append(0)
+        del self.rank_caches[num_engines:]
+        del self.pending_prefill_tokens[num_engines:]
 
-    def probe_cached_tokens(self, eng_index: int, block_hashes: list[int]) -> int:
-        """Return contiguous prefix tokens estimated to be cached on ``eng_index``."""
-        if not block_hashes or eng_index >= len(self.rank_caches):
+    def probe_cached_tokens(self, rank: int, block_hashes: list[int]) -> int:
+        if not block_hashes or rank >= len(self.rank_caches):
             return 0
-        cache = self.rank_caches[eng_index]
+        cache = self.rank_caches[rank]
         matched = 0
         for h in block_hashes:
-            if h in cache:
-                matched += 1
-            else:
+            if h not in cache:
                 break
+            matched += 1
         return matched * self.block_size
 
-    def record_dispatch(
+    def select_rank(
         self,
-        eng_index: int,
-        request_id: str,
+        client: "DPLBAsyncMPClient",
+        num_tokens: int,
         block_hashes: list[int],
-        uncached_tokens: int,
+    ) -> tuple[int, int]:
+        counts = client.lb_engines
+        num_engines = len(counts)
+        best: tuple[tuple[int, float, int], int, int] | None = None
+
+        for i in range(num_engines):
+            idx = (client.eng_start_index + i) % num_engines
+            waiting, running, kv_usage = counts[idx]
+            inflight = client.engine_inflight[client.core_engines[idx]]
+            eff_inflight = max(client.client_count * inflight, waiting + running)
+            uncached = max(0, num_tokens - self.probe_cached_tokens(idx, block_hashes))
+            load = self.pending_prefill_tokens[idx] + uncached
+            if waiting and kv_usage > 0.5:
+                load += int(
+                    waiting * 6.0 * (kv_usage - 0.5) * max(num_tokens, self.block_size)
+                )
+            key = (load, eff_inflight, i)
+            if best is None or key < best[0]:
+                best = (key, idx, uncached)
+
+        assert best is not None
+        _, eng_index, uncached = best
+        counts[eng_index][0] += client.client_count
+        client.eng_start_index = (client.eng_start_index + 1) % num_engines
+        return eng_index, uncached
+
+    def record_dispatch(
+        self, rank: int, request_id: str, block_hashes: list[int], uncached_tokens: int
     ) -> None:
-        """Record prefix blocks and pending prefill tokens for a routed request."""
-        if eng_index >= len(self.rank_caches):
+        if rank >= len(self.rank_caches):
             return
-        cache = self.rank_caches[eng_index]
-        max_blocks = self.max_blocks_per_rank
+        cache = self.rank_caches[rank]
         for h in block_hashes:
             if h in cache:
                 cache.move_to_end(h)
             else:
                 cache[h] = None
-                if len(cache) > max_blocks:
+                if len(cache) > self.max_blocks_per_rank:
                     cache.popitem(last=False)
-
         if uncached_tokens > 0:
-            prev = self._pending_reqs.pop(request_id, None)
-            if prev is not None:
-                prev_idx, prev_toks = prev
-                if prev_idx < len(self.pending_prefill_tokens):
-                    self.pending_prefill_tokens[prev_idx] = max(
-                        0, self.pending_prefill_tokens[prev_idx] - prev_toks
-                    )
-            self._pending_reqs[request_id] = (eng_index, uncached_tokens)
-            self.pending_prefill_tokens[eng_index] += uncached_tokens
+            self.release_prefill(request_id)
+            self._pending_reqs[request_id] = (rank, uncached_tokens)
+            self.pending_prefill_tokens[rank] += uncached_tokens
 
     def release_prefill(self, request_id: str) -> None:
-        """Release pending prefill tokens once prefill finishes or is aborted."""
         entry = self._pending_reqs.pop(request_id, None)
-        if entry is None:
-            return
-        eng_index, toks = entry
-        if eng_index < len(self.pending_prefill_tokens):
-            self.pending_prefill_tokens[eng_index] = max(
-                0, self.pending_prefill_tokens[eng_index] - toks
+        if entry is not None and entry[0] < len(self.pending_prefill_tokens):
+            self.pending_prefill_tokens[entry[0]] = max(
+                0, self.pending_prefill_tokens[entry[0]] - entry[1]
             )
 
     def reset_prefix_cache(self, reset_running_requests: bool = False) -> None:
-        """Clear tracked prefix blocks after an engine-wide prefix cache reset."""
         for cache in self.rank_caches:
             cache.clear()
         if reset_running_requests:
             self._pending_reqs.clear()
-            for i in range(len(self.pending_prefill_tokens)):
-                self.pending_prefill_tokens[i] = 0
+            self.pending_prefill_tokens[:] = [0] * len(self.pending_prefill_tokens)
 
 
-def _get_or_create_router(client: "DPLBAsyncMPClient") -> CacheAwareDPRouter | None:
-    """Return the per-client router when enabled and prefix caching is active."""
+def _get_router(client: "DPLBAsyncMPClient") -> CacheAwareDPRouter | None:
     if not envs.TPU_DP_CACHE_AWARE_ROUTING:
         return None
-    vllm_config = getattr(client, "vllm_config", None)
-    cache_config = getattr(vllm_config, "cache_config", None)
-    if cache_config is not None and not getattr(
-        cache_config, "enable_prefix_caching", True
-    ):
+    cache_cfg = getattr(getattr(client, "vllm_config", None), "cache_config", None)
+    if cache_cfg is not None and not getattr(cache_cfg, "enable_prefix_caching", True):
         return None
-
     router: CacheAwareDPRouter | None = client.__dict__.get(_ROUTER_ATTR)
-    num_engines = len(client.core_engines)
     if router is None:
-        block_size = getattr(cache_config, "block_size", None) or 16
         router = CacheAwareDPRouter(
-            num_engines=num_engines,
-            block_size=block_size,
-            max_blocks_per_rank=envs.TPU_DP_CACHE_MAX_BLOCKS_PER_RANK,
+            len(client.core_engines), getattr(cache_cfg, "block_size", None) or 16
         )
         client.__dict__[_ROUTER_ATTR] = router
     else:
-        router.ensure_num_engines(num_engines)
+        router.ensure_num_engines(len(client.core_engines))
     return router
-
-
-def _lora_id_for_request(request: "EngineCoreRequest") -> int | None:
-    lora_req = getattr(request, "lora_request", None)
-    return getattr(lora_req, "lora_int_id", None) if lora_req is not None else None
 
 
 def patch_dplb_cache_aware_routing() -> None:
@@ -218,138 +191,94 @@ def patch_dplb_cache_aware_routing() -> None:
     if cls.__dict__.get(_PATCH_MARKER, False):
         return
 
-    original_get_engine = cls.get_core_engine_for_request
-    original_process_outputs = cls.process_engine_outputs
-    original_abort = cls.abort_requests_async
-    original_reset_prefix_cache = cls.reset_prefix_cache_async
-    get_late_interaction = getattr(
-        core_client, "get_late_interaction_engine_index", None
-    )
+    orig_get_engine = cls.get_core_engine_for_request
+    orig_process_outputs = cls.process_engine_outputs
+    orig_abort = cls.abort_requests_async
+    orig_reset = cls.reset_prefix_cache_async
+    get_late = getattr(core_client, "get_late_interaction_engine_index", None)
 
-    @wraps(original_get_engine)
+    @wraps(orig_get_engine)
     def get_core_engine_for_request(
         self: "DPLBAsyncMPClient", request: "EngineCoreRequest"
     ) -> Any:
-        router = _get_or_create_router(self)
-        if router is None:
-            return original_get_engine(self, request)
-
-        if request.resumable:
-            self.streaming_reqs.add(request.request_id)
-        else:
-            self.streaming_reqs.discard(request.request_id)
-
-        if (engine := self.reqs_in_flight.get(request.request_id)) is not None:
-            return engine
-
-        prompt_token_ids = getattr(request, "prompt_token_ids", None)
-        num_tokens = len(prompt_token_ids) if prompt_token_ids is not None else 0
-        block_hashes = _compute_block_hashes(
-            prompt_token_ids,
-            router.block_size,
-            cache_salt=getattr(request, "cache_salt", None),
-            lora_int_id=_lora_id_for_request(request),
-        )
-
-        eng_index = request.data_parallel_rank
-        if eng_index is None and get_late_interaction is not None:
-            eng_index = get_late_interaction(
-                request.pooling_params, len(self.core_engines)
+        router = _get_router(self)
+        tokens = getattr(request, "prompt_token_ids", None)
+        if (
+            router is None
+            or tokens is None
+            or len(tokens) == 0
+            or request.request_id in self.reqs_in_flight
+            or (
+                request.data_parallel_rank is None
+                and get_late is not None
+                and get_late(request.pooling_params, len(self.core_engines)) is not None
             )
+        ):
+            return orig_get_engine(self, request)
 
-        if eng_index is None:
-            if num_tokens == 0:
-                return original_get_engine(self, request)
-
-            current_counts = self.lb_engines
-            num_engines = len(current_counts)
-            best_key: tuple[int, float, int] | None = None
-            eng_index = 0
-            best_uncached = num_tokens
-
-            for i in range(num_engines):
-                idx = (self.eng_start_index + i) % num_engines
-                waiting, running, kv_cache_usage = current_counts[idx]
-                inflight = self.engine_inflight[self.core_engines[idx]]
-                effective_inflight: float = max(
-                    self.client_count * inflight, waiting + running
-                )
-
-                cached = router.probe_cached_tokens(idx, block_hashes)
-                uncached = max(0, num_tokens - cached)
-                load = router.pending_prefill_tokens[idx] + uncached
-                if waiting and kv_cache_usage > 0.5:
-                    # Penalize KV-saturated queuing ranks so new requests spill
-                    # over instead of thrashing an evicting prefix cache.
-                    load += int(
-                        waiting
-                        * 6.0
-                        * (kv_cache_usage - 0.5)
-                        * max(num_tokens, router.block_size)
-                    )
-
-                key = (load, effective_inflight, i)
-                if best_key is None or key < best_key:
-                    best_key = key
-                    eng_index = idx
-                    best_uncached = uncached
-
-            current_counts[eng_index][0] += self.client_count
-            self.eng_start_index = (self.eng_start_index + 1) % num_engines
-            chosen_uncached = best_uncached
-        else:
-            cached = router.probe_cached_tokens(eng_index, block_hashes)
-            chosen_uncached = max(0, num_tokens - cached)
-
-        router.record_dispatch(
-            eng_index, request.request_id, block_hashes, chosen_uncached
+        lora = getattr(request, "lora_request", None)
+        hashes = _compute_block_hashes(
+            tokens,
+            router.block_size,
+            getattr(request, "cache_salt", None),
+            getattr(lora, "lora_int_id", None) if lora is not None else None,
         )
-        chosen_engine = self.core_engines[eng_index]
-        self.reqs_in_flight[request.request_id] = chosen_engine
-        self.engine_inflight[chosen_engine] += 1
-        return chosen_engine
+        num_tokens = len(tokens)
+
+        if request.data_parallel_rank is not None:
+            rank = request.data_parallel_rank
+            uncached = max(0, num_tokens - router.probe_cached_tokens(rank, hashes))
+            chosen = orig_get_engine(self, request)
+        else:
+            rank, uncached = router.select_rank(self, num_tokens, hashes)
+            request.data_parallel_rank = rank
+            try:
+                chosen = orig_get_engine(self, request)
+            finally:
+                request.data_parallel_rank = None
+
+        router.record_dispatch(rank, request.request_id, hashes, uncached)
+        return chosen
 
     @staticmethod
-    @wraps(original_process_outputs)
+    @wraps(orig_process_outputs)
     async def process_engine_outputs(
         self: "DPLBAsyncMPClient", outputs: "EngineCoreOutputs"
     ) -> None:
-        await original_process_outputs(self, outputs)
+        await orig_process_outputs(self, outputs)
         router: CacheAwareDPRouter | None = self.__dict__.get(_ROUTER_ATTR)
         if router is None:
             return
-        if outputs.outputs:
-            for out in outputs.outputs:
-                router.release_prefill(out.request_id)
-        if outputs.finished_requests:
-            for req_id in outputs.finished_requests:
-                router.release_prefill(req_id)
+        for out in outputs.outputs or ():
+            router.release_prefill(out.request_id)
+        for req_id in outputs.finished_requests or ():
+            router.release_prefill(req_id)
 
-    @wraps(original_abort)
+    @wraps(orig_abort)
     async def abort_requests_async(
         self: "DPLBAsyncMPClient", request_ids: list[str]
     ) -> None:
         router: CacheAwareDPRouter | None = self.__dict__.get(_ROUTER_ATTR)
-        if router is not None and request_ids:
-            for req_id in request_ids:
+        if router is not None:
+            for req_id in request_ids or ():
                 router.release_prefill(req_id)
-        await original_abort(self, request_ids)
+        await orig_abort(self, request_ids)
 
-    @wraps(original_reset_prefix_cache)
+    @wraps(orig_reset)
     async def reset_prefix_cache_async(
         self: "DPLBAsyncMPClient",
         reset_running_requests: bool = False,
         reset_connector: bool = False,
     ) -> bool:
-        result = await original_reset_prefix_cache(
+        ok = await orig_reset(
             self,
             reset_running_requests=reset_running_requests,
             reset_connector=reset_connector,
         )
         router: CacheAwareDPRouter | None = self.__dict__.get(_ROUTER_ATTR)
-        if router is not None and result:
+        if router is not None and ok:
             router.reset_prefix_cache(reset_running_requests=reset_running_requests)
-        return result
+        return ok
 
     cls.get_core_engine_for_request = get_core_engine_for_request
     cls.process_engine_outputs = process_engine_outputs
