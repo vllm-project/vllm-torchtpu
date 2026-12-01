@@ -17,6 +17,8 @@ from typing import TYPE_CHECKING
 
 from vllm.model_executor.models.config import VerifyAndUpdateConfig
 
+from vllm_torchtpu.models.minimax_m3.experimental import hf_config
+
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
@@ -71,7 +73,7 @@ class TPUMiniMaxM3Config(VerifyAndUpdateConfig):
         text_config = vllm_config.model_config.hf_text_config
         cache_config = vllm_config.cache_config
         parallel_config = vllm_config.parallel_config
-        sparse_cfg = text_config.sparse_attention_config
+        sparse_cfg = hf_config.sparse_attention_config(text_config)
         if not sparse_cfg or not all(sparse_cfg["sparse_attention_freq"]):
             raise NotImplementedError(
                 "MiniMax M3 on TPU implements sparse attention in every layer; "

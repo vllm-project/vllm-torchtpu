@@ -40,7 +40,12 @@ from vllm_torchtpu.layers.adapter.attention import PallasMLAttentionBackend
 from vllm_torchtpu.layers.adapter.owned_kv_cache import TpuOwnedKVCache
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
 from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.models.minimax_m3.experimental import envs, norm_hoist, sp_o_proj
+from vllm_torchtpu.models.minimax_m3.experimental import (
+    envs,
+    hf_config,
+    norm_hoist,
+    sp_o_proj,
+)
 from vllm_torchtpu.models.minimax_m3.experimental import index_reuse as msa_index_reuse
 from vllm_torchtpu.models.minimax_m3.experimental.kernels import (
     msa_attention_lse,
@@ -56,6 +61,19 @@ from vllm_torchtpu.models.minimax_m3.experimental.ops.qk_norm_rope import (
 )
 
 logger = init_logger(__name__)
+
+
+def rope_parameters_of(config) -> dict:
+    """RoPE theta and partial rotary factor of a MiniMax M3 text config: vLLM
+    0.33's config class has them as attributes; transformers'
+    MiniMaxM3VLTextConfig (vLLM >= 0.34) has rope_parameters and rotary_dim."""
+    theta = getattr(config, "rope_theta", None)
+    if theta is None:
+        theta = config.rope_parameters["rope_theta"]
+    factor = getattr(config, "partial_rotary_factor", None)
+    if factor is None:
+        factor = config.rotary_dim / config.head_dim
+    return {"rope_theta": theta, "partial_rotary_factor": factor}
 
 
 class MiniMaxM3Cache(nn.Module, TpuOwnedKVCache):
@@ -284,7 +302,7 @@ class MiniMaxM3SparseAttention(nn.Module):
     ) -> None:
         super().__init__()
         tp_size = get_tensor_model_parallel_world_size()
-        sparse_cfg = config.sparse_attention_config
+        sparse_cfg = hf_config.sparse_attention_config(config)
         self.total_num_heads = config.num_attention_heads
         self.num_heads = self.total_num_heads // tp_size
         self.num_kv_heads = max(1, config.num_key_value_heads // tp_size)
@@ -324,10 +342,7 @@ class MiniMaxM3SparseAttention(nn.Module):
         self.rotary_emb = get_rope(
             self.head_dim,
             max_position=config.max_position_embeddings,
-            rope_parameters={
-                "rope_theta": config.rope_theta,
-                "partial_rotary_factor": config.partial_rotary_factor,
-            },
+            rope_parameters=rope_parameters_of(config),
         )
         # With one index head per rank, each rank can keep a 1 / tp share of
         # the index keys (`kernels.msa` index-cache sharding).
