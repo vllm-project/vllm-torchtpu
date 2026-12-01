@@ -67,6 +67,8 @@ _NEG_INF = float("-inf")
 # the fewest tokens for which it picks a width per row block.
 _MIN_CANDIDATE_WIDTH = 128
 _MIN_CANDIDATE_TOKENS = 1024
+# K21 "ct" applies up to this many columns, "cw" past it.
+_K21_CT_MAX_COLS = 1024
 
 # Up to this many tokens (`msa_attention.SMALL_BATCH_TOKENS` is the non-DCP
 # limit; every decode bucket) an 8-token verify group fills an attention tile
@@ -345,14 +347,18 @@ def local_candidates(
     # `block_rows` rows mostly of padding: the kernel's topk passes scan every
     # row of the block.
     block_rows = min(block_rows, max(8, -(-num_tokens // 8) * 8))
+    k21 = msa_indexer.decode_k21()
     if (
         not pretransposed
         and num_tokens <= _MIN_CANDIDATE_TOKENS
-        and "ct" in msa_indexer.decode_k21()
+        and num_cols <= _K21_CT_MAX_COLS
+        and "ct" in k21
     ):
-        # K21 "ct": a decode batch in lane-aligned row blocks, so it takes
-        # the transposed picks (VPU reductions) instead of the row-major ones
-        # (lane reductions on the XLU); padding rows are dropped.
+        # K21 "ct": a decode batch over a narrow table (`decode_candidates`'
+        # tw<N>) in lane-aligned row blocks, so it takes the transposed picks
+        # (VPU reductions) instead of the row-major ones (lane reductions on
+        # the XLU); padding rows are dropped. On the full 2048-column table
+        # the padded rows cost more than they save (mb2).
         block_rows = min(
             max(block_rows, _TRANSPOSED_ROWS),
             -(-num_tokens // _TRANSPOSED_ROWS) * _TRANSPOSED_ROWS,
@@ -377,12 +383,18 @@ def local_candidates(
     # rank's blocks below n are among its first ceil(n / dcp) columns). A
     # decode batch scans the full width: its scan is a few us, and picking a
     # width would cost more.
-    # K21 "cw": decode batches pick their scan width too (one row block of
-    # a decode batch scans the narrowest width holding its rows' blocks,
-    # instead of all of a 1M-token table's columns).
+    # K21 "cw": decode batches over a wide table (> _K21_CT_MAX_COLS
+    # columns) in transposed row blocks pick their scan width too (the
+    # narrowest holding the block's rows' blocks, not all of a 1M-token
+    # table's columns); row-major blocks and narrow tables lose (mb1/mb2).
     widths = (
         _scan_widths(num_cols, pretransposed)
-        if num_tokens > _MIN_CANDIDATE_TOKENS or "cw" in msa_indexer.decode_k21()
+        if num_tokens > _MIN_CANDIDATE_TOKENS
+        or (
+            "cw" in k21
+            and num_cols > _K21_CT_MAX_COLS
+            and (block_rows % _TRANSPOSED_ROWS == 0 or pretransposed)
+        )
         else [num_cols]
     )
     num_blocks = (num_tokens + pad) // block_rows

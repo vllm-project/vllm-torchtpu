@@ -95,12 +95,13 @@ def test_decode_k21_parse(monkeypatch):
         msa_indexer.decode_k21()
 
 
-@pytest.mark.parametrize("k21,T", [("cw", 32), ("ct", 24), ("ct+cw", 48)])
-def test_decode_k21_candidates_same(monkeypatch, k21, T):
+@pytest.mark.parametrize(
+    "k21,T,P", [("cw", 128, 2048), ("ct", 24, 1024), ("ct", 96, 512), ("ct+cw", 64, 2048)]
+)
+def test_decode_k21_candidates_same(monkeypatch, k21, T, P):
     from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp
 
     rng = np.random.default_rng(0)
-    P = 1024
     # Coarse values: many ties (broken toward the lower block).
     scores = jnp.asarray(rng.integers(0, 6, (T, 1, P)).astype(np.float32))
     pos = jnp.asarray(rng.integers(0, 128 * 4 * 300, T).astype(np.int32))
