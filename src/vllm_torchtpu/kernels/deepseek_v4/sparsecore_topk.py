@@ -46,6 +46,9 @@ from jax.experimental.pallas import tpu_sc as plsc
 # from the environment rather than from the device because this module is also
 # imported by processes that must not open the TPU (the API servers).
 LANES = int(os.environ.get("VLLM_TPU_SC_LANES", "16"))
+if LANES not in (8, 16):
+    raise ValueError(f"VLLM_TPU_SC_LANES must be 8 or 16, got {LANES}")
+LANES_LOG2 = LANES.bit_length() - 1
 NUM_BUCKETS = 256
 # Per-subcore tile memory, in 32-bit words: 512 KB on tpu7x, 256 KB on v6e.
 SC_TILE_WORDS = int(os.environ.get("VLLM_TPU_SC_TILE_WORDS", str(128 * 1024)))
@@ -89,7 +92,7 @@ def _align_to(x, a):
 
 
 def _cdiv_dyn(x):
-    return jnp.right_shift(x + (LANES - 1), 4)
+    return jnp.right_shift(x + (LANES - 1), LANES_LOG2)
 
 
 def _topk_body(
@@ -530,7 +533,7 @@ def _topk_body(
                                 peer_key_vmem.at[pl.ds(0, aligned_m_t)],
                             )
 
-                        full_chunks = jnp.right_shift(m_t, 4)
+                        full_chunks = jnp.right_shift(m_t, LANES_LOG2)
 
                         def append_full(c):
                             plsc.store_compressed(
