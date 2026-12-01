@@ -298,21 +298,28 @@ def _need_devices(dcp_size):
         pytest.skip(f"needs {dcp_size} devices, have {n}")
 
 
-def _dcp_case(dcp_size, seed, q_len=Q_LEN):
-    """Records plus the positional args and kwargs of one sharded DCP call."""
+def _dcp_case(dcp_size, seed, q_len=Q_LEN, interleave_size=1, seq_len=None):
+    """Records plus the positional args and kwargs of one sharded DCP call.
+
+    `seq_len` defaults to filling the cache.
+    """
     rec = _global_records(KV_LEN)
     kq, kw = jax.random.split(jax.random.key(seed))
     q = (jax.random.normal(kq, (q_len, H_IDX, D_IDX), jnp.float32) * 0.5).astype(
         jnp.float8_e4m3fn
     )
     weights = jax.random.normal(kw, (q_len, H_IDX), jnp.float32).astype(jnp.bfloat16)
+    if seq_len is None:
+        seq_len = KV_LEN
 
-    # interleave_size=1: global position g lives on rank g % dcp_size at local
-    # index g // dcp_size, so the shards are a strided de-interleave.
+    # Global position g lives on rank (g // interleave_size) % dcp_size, in
+    # chunks of interleave_size, so each rank's shard is every dcp_size-th
+    # chunk (interleave_size=1: a strided de-interleave).
     vpages = KV_LEN // (PAGE_SIZE * dcp_size)
+    chunks = rec.reshape(-1, dcp_size, interleave_size, WIDTH)
     shards = jnp.concatenate(
         [
-            rec[r::dcp_size].reshape(vpages, PAGE_SIZE // 4, 4, WIDTH)
+            chunks[:, r].reshape(vpages, PAGE_SIZE // 4, 4, WIDTH)
             for r in range(dcp_size)
         ],
         0,
@@ -324,7 +331,7 @@ def _dcp_case(dcp_size, seed, q_len=Q_LEN):
         q,
         weights,
         shards,
-        jnp.array([KV_LEN], jnp.int32),
+        jnp.array([seq_len], jnp.int32),
         jnp.arange(vpages, dtype=jnp.int32),
         jnp.array([0, q_len], jnp.int32),
         jnp.array([0, 0, 1], jnp.int32),
@@ -334,7 +341,7 @@ def _dcp_case(dcp_size, seed, q_len=Q_LEN):
         k=K,
         compression_ratio=1,
         dcp_size=dcp_size,
-        interleave_size=1,
+        interleave_size=interleave_size,
         num_kv_pages_per_block=2,
         num_queries_per_block=128,
     )
