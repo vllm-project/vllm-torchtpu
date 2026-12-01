@@ -12,8 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """TPU_MINIMAX_M3_DECODE_GLUE_K25: every token gives the same bits as the
-flag off (merge weighting kernel, one-hot index fold, k-major MoE counting
-sort)."""
+flag off (merge weighting kernel, one-hot index fold)."""
 
 import subprocess
 import sys
@@ -25,7 +24,6 @@ import pytest
 jax = pytest.importorskip("jax")
 import jax.numpy as jnp  # noqa: E402
 
-from vllm_torchtpu.layers.core import fused_moe_gmm as fmg  # noqa: E402
 from vllm_torchtpu.models.minimax_m3.kernels import msa  # noqa: E402
 from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp_heads as mdh  # noqa: E402
 
@@ -40,8 +38,8 @@ def _xla_weighted(out, w_tm, out_dtype):
 
 @pytest.mark.parametrize("tokens", [32, 64, 96, 128])
 @pytest.mark.parametrize("out_dtype", [jnp.bfloat16, jnp.float32])
-@pytest.mark.parametrize("head_major,block", [(False, 0), (False, 64), (True, 0), (True, 16)])
-def test_weight_partials_bitwise(tokens, out_dtype, head_major, block):
+@pytest.mark.parametrize("block", [32, 8])
+def test_weight_partials_bitwise(tokens, out_dtype, block):
     rng = np.random.default_rng(tokens)
     heads, d = 32, 128
     out = rng.standard_normal((heads, tokens, d)).astype(np.float32)
@@ -55,8 +53,7 @@ def test_weight_partials_bitwise(tokens, out_dtype, head_major, block):
     want = np.asarray(jax.jit(_xla_weighted, static_argnums=2)(out, w, out_dtype))
     got = np.asarray(
         mdh.weight_partials(
-            out, w.T if head_major else w, out_dtype=out_dtype,
-            head_major=head_major, block=block, interpret=True,
+            out, w.T, out_dtype=out_dtype, block=block, interpret=True,
         )
     )  # fmt: skip
     assert got.dtype == want.dtype
@@ -97,7 +94,7 @@ _MERGE = textwrap.dedent(
     for rs in (True, False):
         a = run("", rs)
         assert np.isfinite(a).all()
-        for opt in ("merge", "mergeh", "merge+mergeb16"):
+        for opt in ("merge",):
             b = run(opt, rs)
             assert np.array_equal(a.view(np.uint32), b.view(np.uint32)), (rs, opt)
     print("OK")
@@ -146,32 +143,17 @@ def test_fold_onehot_same_rows(monkeypatch, case, base):
         assert np.array_equal(a.view(np.uint8), b.view(np.uint8))
 
 
-@pytest.mark.parametrize("tokens,topk,experts", [(128, 4, 16), (32, 4, 32), (64, 8, 32)])
-def test_counting_sort_kmajor_same_positions(tokens, topk, experts):
-    rng = np.random.default_rng(tokens * topk)
-    keys = rng.integers(0, experts, (tokens, topk)).astype(np.int32)
-    keys[rng.uniform(size=keys.shape) < 0.3] = experts  # non-local routes
-    keys = jnp.asarray(keys.reshape(-1))
-    f = jax.jit(fmg._counting_sort_positions, static_argnums=(1, 2))
-    base = [np.asarray(x) for x in f(keys, experts + 1, 0)]
-    got = [np.asarray(x) for x in f(keys, experts + 1, topk)]
-    for a, b in zip(base, got):
-        assert a.dtype == b.dtype and a.shape == b.shape
-        np.testing.assert_array_equal(a, b)
-    # the positions are a stable argsort's inverse
-    order = np.argsort(np.asarray(keys), kind="stable")
-    inv = np.empty_like(order)
-    inv[order] = np.arange(order.size)
-    np.testing.assert_array_equal(base[0], inv)
-    # the bounded kernels' [topk, T] view
-    t_view = jax.jit(lambda k: f(k, experts + 1, topk)[0].reshape(tokens, topk).T)(keys)
-    np.testing.assert_array_equal(np.asarray(t_view), inv.reshape(tokens, topk).T)
-
-
 def test_parse(monkeypatch):
-    monkeypatch.setenv(ENV, "merge+fold+kmaj")
-    assert msa.decode_glue_k25() == {"merge", "fold", "kmaj"}
-    assert fmg._k25_opts() == {"merge", "fold", "kmaj"}
+    monkeypatch.setenv(ENV, "merge+fold")
+    assert msa.decode_glue_k25() == {"merge", "fold"}
     monkeypatch.setenv(ENV, "")
     assert msa.decode_glue_k25() == frozenset()
-    assert fmg._k25_opts() == frozenset()
+
+
+def test_merge_gate():
+    def fits(t):
+        return mdh._weight_partials_fits(jnp.zeros((32, t, 128), jnp.bfloat16))
+
+    assert [fits(t) for t in (32, 48, 64, 96, 128, 1024, 2048)] == [
+        False, False, True, True, True, True, False,
+    ]
