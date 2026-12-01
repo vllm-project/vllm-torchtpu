@@ -453,8 +453,9 @@ def _sweep_runner(trim_rows, sampler, gathers, fused_rows):
 @pytest.mark.parametrize("trim_rows", [(), TRIM_ROWS])
 def test_runtime_trimmed_calls_are_precompiled(monkeypatch, trim_rows):
     """Every unfused rejection-sampler call and target gather of a synthetic
-    decode step at 9-16 requests has a warmed shape, and the fused chain is
-    warmed at every bucket. With the switch off nothing trimmed is warmed."""
+    decode step at 9-16 requests has a warmed shape. The fused chain is not
+    warmed in synthetic acceptance, where serving never takes it. With the
+    switch off nothing trimmed is warmed."""
     monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda out: None)
     monkeypatch.delenv("TPU_PARALLEL_PRECOMPILE", raising=False)
     warm_sampler, warm_gathers, warm_fused = _SignatureSampler(), set(), set()
@@ -462,7 +463,7 @@ def test_runtime_trimmed_calls_are_precompiled(monkeypatch, trim_rows):
     TPUModelRunner._precompile_rejection_sampler(warm)  # type: ignore[arg-type]
     trimmed = {rows for _, _, rows in warm_gathers if rows}
     assert trimmed == ({8, *trim_rows} if trim_rows else set())
-    assert {rows for _, rows in warm_fused if rows} == {8, *trim_rows}
+    assert not warm_fused
 
     run_sampler, run_gathers = _SignatureSampler(), set()
     run = _sweep_runner(trim_rows, run_sampler, run_gathers, set())
@@ -497,3 +498,18 @@ def test_runtime_trimmed_calls_are_precompiled(monkeypatch, trim_rows):
     assert run_sampler.signatures <= warm_sampler.signatures
     expect = {(64, 64, 0)} if not trim_rows else {(64, 64, r) for r in TRIM_ROWS}
     assert run_gathers == expect
+
+
+@pytest.mark.parametrize("trim_rows", [(), TRIM_ROWS])
+def test_fused_chain_is_warmed_at_every_bucket_outside_synthetic_mode(
+    monkeypatch, trim_rows
+):
+    """Outside synthetic acceptance, where serving takes the fused verify
+    chain, it is warmed at every bucket, trimmed or not."""
+    monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda out: None)
+    monkeypatch.delenv("TPU_PARALLEL_PRECOMPILE", raising=False)
+    sampler, warm_fused = _SignatureSampler(), set()
+    sampler.synthetic_mode = False
+    warm = _sweep_runner(trim_rows, sampler, set(), warm_fused)
+    TPUModelRunner._precompile_rejection_sampler(warm)  # type: ignore[arg-type]
+    assert {rows for _, rows in warm_fused if rows} == {8, *trim_rows}
