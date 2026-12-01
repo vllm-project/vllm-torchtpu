@@ -2630,6 +2630,8 @@ K23_ENV = "TPU_MINIMAX_M3_MSA_PREFILL_K23"
 #     column of its widest tile). Tiles find their rows from their meta word,
 #     so only the order of the step's meta and count words changes. f32
 #     rounding apart (a tile's width, so its K1 split chunks, may change).
+#     Bench mb5 (24 real v2dump instances, 4096-row HP call on K16=1 + K19 pq):
+#     srt32 0.95, srt64 0.935 of the call, often bitwise, else <= 1 bf16 ulp.
 #   w4: head-parallel calls run widths 4, 8, ..., 60 (`K16_HP_WIDTHS`) when
 #     TPU_MINIMAX_M3_DCP_HP_PREFILL_CONFIG gives none (as K16 "w4"): bodies
 #     pad to the next multiple of 4 pages instead of 8 (above 16). Reference
@@ -2638,7 +2640,7 @@ K23_ENV = "TPU_MINIMAX_M3_MSA_PREFILL_K23"
 #   rot: prefill-sized query rotations as one Pallas pass in the consumer's
 #     layout (`msa_fp4._pallas_hadamard`), not XLA's transposed dot + copy
 #     (bitwise). rotu: also the head-parallel output's unrotation (slower).
-_K23_DEFAULT = "srt32+rot"
+_K23_DEFAULT = "srt64+rot"
 
 
 def k23_levers(spec: str | None = None) -> frozenset:
