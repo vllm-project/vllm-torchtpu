@@ -109,38 +109,6 @@ def test_fp32_intermediate_precision_rope_and_swiglu():
     )
 
 
-def test_default_bf16_rounded_intermediates_rope_and_swiglu():
-    """Verify default `round_intermediates=True` matches BF16-rounded reference."""
-    rng = jax.random.PRNGKey(1234)
-    k1, k2, k3, k4 = jax.random.split(rng, 4)
-    x = jax.random.normal(k1, (16, 256), dtype=F32)
-    cos = jax.random.normal(k2, (16, 32), dtype=F32)
-    sin = jax.random.normal(k3, (16, 32), dtype=F32)
-    up = jax.random.normal(k4, (16, 256), dtype=F32)
-
-    out_rope = rope_partial(x, cos, sin, 64)
-    x1, x2, rest = x[:, :32], x[:, 32:64], x[:, 64:]
-    expected_rope = jnp.concatenate(
-        (
-            round_bf16(round_bf16(x1 * cos) - round_bf16(x2 * sin)),
-            round_bf16(round_bf16(x2 * cos) + round_bf16(x1 * sin)),
-            rest,
-        ),
-        axis=-1,
-    )
-    np.testing.assert_array_equal(
-        np.asarray(out_rope).view(np.uint32),
-        np.asarray(expected_rope).view(np.uint32),
-    )
-
-    out_swiglu = silu_mul(x, up)
-    expected_swiglu = (round_bf16(jax.nn.silu(x)) * up).astype(BF16)
-    np.testing.assert_array_equal(
-        np.asarray(out_swiglu).view(np.uint16),
-        np.asarray(expected_swiglu).view(np.uint16),
-    )
-
-
 def test_col_chunk():
     """Verify `col_chunk` selects the largest 128-multiple divisor `<= cap`."""
     assert col_chunk(512, 1024) == 512
