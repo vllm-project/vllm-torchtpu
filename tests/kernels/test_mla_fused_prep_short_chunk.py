@@ -14,6 +14,7 @@ import pytest
 from vllm_torchtpu import envs
 from vllm_torchtpu.compilation import tpu_compiler
 from vllm_torchtpu.kernels.mla.sparse import kernel as sparse_kernel
+from vllm_torchtpu.layers.core import attention_interface
 
 FLAG = "TPU_DCP_MLA_FUSED_PREP_SHORT_CHUNK"
 # The served decode geometry: top-k 2048, 16 tokens per grid step, 512-slot windows.
@@ -35,7 +36,8 @@ SHAPES = [
     (t, c)
     for t, c in itertools.product(
         (16, 32, 48, 64, 80, 96, 112, 128, 192, 256, 512, 1024, 2048),
-        (16, 32, 48, 64, 80, 96, 112, 128, 256, 512),
+        # 192: a one-chunk call of 128 tokens or more that is not whole rows.
+        (16, 32, 48, 64, 80, 96, 112, 128, 192, 256, 512),
     )
     if c <= t
 ]
@@ -52,6 +54,7 @@ def test_flag_registered_off_by_default():
 def test_flag_is_in_the_compile_key():
     # Arms that differ only in this flag must not share compiled artifacts.
     assert FLAG not in tpu_compiler._TPU_COMPILE_ENV_IGNORED
+    assert FLAG in tpu_compiler._tpu_compile_env_factors()
 
 
 @pytest.mark.parametrize("num_tokens,chunk_size", SHAPES)
@@ -91,8 +94,6 @@ BUCKETS = (4, 8, 16, 32, 48, 64, 80, 96, 128, 256)
 
 
 def _applies(flag):
-    from vllm_torchtpu.layers.core import attention_interface
-
     with mock.patch.dict(os.environ, {FLAG: flag}):
         return {
             n: attention_interface.fused_prep_short_chunk_applies(n) for n in BUCKETS
@@ -100,8 +101,6 @@ def _applies(flag):
 
 
 def test_call_site_takes_only_the_table_token_counts():
-    from vllm_torchtpu.layers.core import attention_interface
-
     assert attention_interface.FUSED_PREP_SHORT_CHUNK_TOKENS == (48, 64, 96)
     got = _applies("1")
     assert got == {n: n in (48, 64, 96) for n in BUCKETS}

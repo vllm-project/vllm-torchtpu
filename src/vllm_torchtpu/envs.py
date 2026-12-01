@@ -1190,7 +1190,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # leading lanes of one 128-lane row. Off: those calls keep the unfused prep
     # and its plain gather, as before. Same rows, kv_lens and table either way.
     # Off by default: its decode gain was measured on one model and topology
-    # only (GLM-5.2, DCP8), together with TPU_DCP_LSE_SMALL_AG.
+    # only (GLM-5.2, DCP8), together with another decode change. Fold it into
+    # TPU_DCP_MLA_MIXED_FUSED_PREP once it is measured on its own and on other
+    # topologies.
     "TPU_DCP_MLA_FUSED_PREP_SHORT_CHUNK": env_bool(
         "TPU_DCP_MLA_FUSED_PREP_SHORT_CHUNK", default=False
     ),
