@@ -33,10 +33,10 @@ from jax.experimental import xla_metadata
 from jax.experimental.pallas import tpu as pltpu
 from jax.experimental.pallas import tpu_sc as plsc
 
-from vllm_torchtpu.kernels.deepseek_v41.index_selection.publication import Radix
-from vllm_torchtpu.kernels.deepseek_v41.index_selection.streaming_topk import (
+from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk.streaming_topk import (
     RADIX_BUCKETS,
 )
+from vllm_torchtpu.kernels.deepseek_v41.index_selection.publication import Radix
 
 
 def default_blocks(k: int, lanes: int, forced: bool = True) -> int:

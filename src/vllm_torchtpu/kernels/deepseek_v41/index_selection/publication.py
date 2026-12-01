@@ -12,16 +12,14 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Radix selection for block_topk and scoring rules for candidate publication."""
+"""Radix selection over ordered FP32 key bits for SparseCore `block_topk`."""
 
-import functools
-
-import jax
 import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu_sc as plsc
 
-from vllm_torchtpu.kernels.deepseek_v41.index_selection.streaming_topk import (
+from vllm_torchtpu.kernels.deepseek_v4.sparsecore_topk import BITS_NEG_INF
+from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk.streaming_topk import (
     FP32_BITS,
     FP32_SIGN_BIT,
     ORDERED_NEG_INF,
@@ -30,9 +28,6 @@ from vllm_torchtpu.kernels.deepseek_v41.index_selection.streaming_topk import (
     RADIX_MASK,
     _ordered_bits,
 )
-
-# IEEE 754 bit pattern of -inf as signed int32 (0xFF800000).
-_BITS_NEG_INF = -0x800000
 
 
 class Radix:
@@ -147,7 +142,7 @@ class Radix:
         def initialize(i):
             destination[pl.ds(i, lanes)] = jnp.full(lanes, -1, jnp.int32)
             if score_dst is not None:
-                score_dst[pl.ds(i, lanes)] = jnp.full(lanes, _BITS_NEG_INF, jnp.int32)
+                score_dst[pl.ds(i, lanes)] = jnp.full(lanes, BITS_NEG_INF, jnp.int32)
 
         def store(i, count, selected):
             ranks = plsc.cumsum(selected.astype(jnp.int32))
@@ -183,34 +178,3 @@ class Radix:
             return store(i, count, selected), ties + plsc.all_reduce_population_count(
                 equal
             )
-
-
-@functools.partial(jax.jit, static_argnames=("block_size",))
-def candidate_block_scores(
-    scores: jax.Array, lengths: jax.Array, *, block_size: int
-) -> jax.Array:
-    """Reduce visible token scores by block and force the newest block to win."""
-    rows, width = scores.shape
-    # Only the newest visible block can be partial, and it always wins.
-    padded = jnp.pad(
-        scores, ((0, 0), (0, -width % block_size)), constant_values=-jnp.inf
-    )
-    maxima = padded.reshape(rows, pl.cdiv(width, block_size), block_size).max(-1)
-    return visible_block_scores(
-        maxima, jnp.clip(lengths, 0, width), block_size=block_size
-    )
-
-
-def visible_block_scores(
-    maxima: jax.Array, lengths: jax.Array, *, block_size: int
-) -> jax.Array:
-    """`candidate_block_scores` from the scores' block maxima.
-
-    Blocks at or past each row's length may hold anything; they become -inf,
-    and the newest visible block is forced to win.
-    """
-    lengths = jnp.clip(lengths, 0, maxima.shape[1] * block_size)
-    blocks = jnp.arange(maxima.shape[1])[None, :]
-    live = pl.cdiv(lengths, block_size)[:, None]
-    visible = jnp.where(blocks < live, maxima, -jnp.inf)
-    return jnp.where(blocks == live - 1, jnp.inf, visible)

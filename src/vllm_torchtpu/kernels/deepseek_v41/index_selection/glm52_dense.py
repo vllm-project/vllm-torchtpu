@@ -33,6 +33,7 @@ from jax.experimental import xla_metadata
 from jax.experimental.pallas import tpu as pltpu
 from jax.sharding import PartitionSpec as P
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.kernels.deepseek_v4.sparsecore_topk import (
     BITS_NEG_INF,
     sparsecore_topk,
@@ -41,6 +42,7 @@ from vllm_torchtpu.kernels.deepseek_v4.sparsecore_topk import (
 from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import (
     KVLayout,
     dcp_sc_compact,
+    streaming_topk,
 )
 from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import (
     metadata as streamidx_metadata,
@@ -51,9 +53,8 @@ from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk.streamindex_topk import 
 )
 from vllm_torchtpu.kernels.deepseek_v41.indexer import pipeline_score_topk
 
-from . import block_topk, streaming_topk
-from .fp8.cache import PAGE_RECORDS, PAGE_ROWS, PackedFP8Layout
-from .fp8.dense_logits import fp8_paged_mqa_logits as dense_logits_v1
+from . import block_topk
+from .fp8.cache import PAGE_ROWS, PackedFP8Layout
 from .fp8.dense_logits_v2 import fp8_paged_mqa_logits as dense_logits_v2
 from .fp8.tuned import topk_reconstruction_threshold
 
@@ -61,6 +62,8 @@ from .fp8.tuned import topk_reconstruction_threshold
 _MAX_SCORE_BUFFER_ELEMENTS = 1 << 28
 _DEFAULT_QUERY_SIZE = 6
 _DEFAULT_BLOCK_SIZE = 8
+# v7x dense_logits_v2 requires key_tile % (4 * mxu_column_size) == 0 -> 1024.
+_MIN_PAGE_SIZE = 1024
 
 
 def _resolve_chunk_rows(
@@ -108,6 +111,49 @@ def _choose_selector(
     return None
 
 
+def _supports_glm52_dense_indexer_shapes(
+    q: jax.Array,
+    cache_kv: jax.Array,
+    page_indices: jax.Array,
+    seq_lens: jax.Array,
+    *,
+    k: int,
+    kv_layout: KVLayout | str,
+    dcp_size: int = 1,
+) -> tuple[bool, int]:
+    """Backend-free shape/layout/dtype contract check. Returns `(ok, score_width)`."""
+    if (
+        q.ndim != 3
+        or q.shape[0] < 1
+        or q.shape[1:] != (32, 128)
+        or q.dtype != jnp.float8_e4m3fn
+    ):
+        return False, 0
+    if dcp_size > 1 and q.shape[0] % dcp_size != 0:
+        return False, 0
+    if KVLayout.parse(kv_layout) != KVLayout.SEQ_ALONG_LANE:
+        return False, 0
+    if (
+        cache_kv.ndim != 4
+        or cache_kv.dtype != jnp.uint8
+        or cache_kv.shape[1] != PAGE_ROWS
+        or cache_kv.shape[2] != 4
+    ):
+        return False, 0
+    page_size = int(cache_kv.shape[-1])
+    if page_size < _MIN_PAGE_SIZE or (page_size & (page_size - 1)) != 0:
+        return False, 0
+    if seq_lens.size < 1:
+        return False, 0
+    pages_per_seq, rem = divmod(int(page_indices.size), int(seq_lens.size))
+    if rem != 0 or pages_per_seq < 1:
+        return False, 0
+    score_width = pages_per_seq * page_size
+    if score_width <= k:
+        return False, 0
+    return True, score_width
+
+
 def supports_glm52_dense_indexer(
     q: jax.Array,
     cache_kv: jax.Array,
@@ -126,34 +172,16 @@ def supports_glm52_dense_indexer(
     info = pltpu.get_tpu_info()
     if info.generation != 7 or info.sparse_core is None:
         return False
-    if (
-        q.ndim != 3
-        or q.shape[0] < 1
-        or q.shape[1:] != (32, 128)
-        or q.dtype != jnp.float8_e4m3fn
-    ):
-        return False
-    if dcp_size > 1 and q.shape[0] % dcp_size != 0:
-        return False
-    if KVLayout.parse(kv_layout) != KVLayout.SEQ_ALONG_LANE:
-        return False
-    if (
-        cache_kv.ndim != 4
-        or cache_kv.dtype != jnp.uint8
-        or cache_kv.shape[1] != PAGE_ROWS
-        or cache_kv.shape[2] != 4
-    ):
-        return False
-    page_size = int(cache_kv.shape[-1])
-    if page_size < PAGE_RECORDS or (page_size & (page_size - 1)) != 0:
-        return False
-    if seq_lens.size < 1:
-        return False
-    pages_per_seq, rem = divmod(int(page_indices.size), int(seq_lens.size))
-    if rem != 0 or pages_per_seq < 1:
-        return False
-    score_width = pages_per_seq * page_size
-    if score_width <= k:
+    ok, score_width = _supports_glm52_dense_indexer_shapes(
+        q,
+        cache_kv,
+        page_indices,
+        seq_lens,
+        k=k,
+        kv_layout=kv_layout,
+        dcp_size=dcp_size,
+    )
+    if not ok:
         return False
     tile_rows = _resolve_chunk_rows(int(q.shape[0]), score_width, chunk_rows)
     return (
@@ -186,8 +214,6 @@ def glm52_dense_indexer_local(
     selector: str = "auto",
     block_size: int = _DEFAULT_BLOCK_SIZE,
     return_scores: bool = False,
-    use_v2: bool = True,
-    bounded: bool = True,
     scheduling_group_slot: int | None = None,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
     """Rank-local dense scoring and top-k over GLM-5.2's SAL FP8 index cache."""
@@ -243,7 +269,8 @@ def glm52_dense_indexer_local(
     use_block = resolved_selector == "block_topk"
     use_stream = resolved_selector == "streaming_topk"
     maxima_block = block_size if use_block else 0
-    raw_scorer = inspect.unwrap(dense_logits_v2 if use_v2 else dense_logits_v1)
+    issue_depth = envs.TPU_DEEPSEEK_V41_INDEXER_ISSUE_DEPTH
+    raw_scorer = inspect.unwrap(dense_logits_v2)
 
     def score(start, group=None):
         kwargs = dict(
@@ -256,10 +283,10 @@ def glm52_dense_indexer_local(
             query_count=tile_rows,
             reuse_keys=False,
             block_maxima=maxima_block,
+            visible_only=True,
             ue8m0_scale=True,
+            issue_depth=issue_depth,
         )
-        if use_v2:
-            kwargs["visible_only"] = True
         with jax.named_scope("glm52_dense_score"):
             out = raw_scorer(
                 q,
@@ -299,8 +326,9 @@ def glm52_dense_indexer_local(
             if use_stream:
                 if return_scores:
                     raise ValueError("streaming_topk does not support return_scores")
+                scores_i32 = jax.lax.bitcast_convert_type(scored, jnp.int32)
                 return streaming_topk.streaming_topk(
-                    scored,
+                    scores_i32,
                     valid_lengths=tile_lengths,
                     k=k,
                     exclude_neg_inf=True,
@@ -333,8 +361,6 @@ def glm52_dense_indexer_local(
         score,
         select_tile,
         output,
-        bounded=bounded,
-        serial=False,
         scheduling_group_slot=scheduling_group_slot,
     )
 
@@ -353,8 +379,6 @@ def glm52_dense_indexer(
     chunk_rows: int | None = None,
     selector: str = "auto",
     block_size: int = _DEFAULT_BLOCK_SIZE,
-    use_v2: bool = True,
-    bounded: bool = True,
     scheduling_group_slot: int | None = None,
 ) -> jax.Array:
     """Unsharded (DCP1) GLM-5.2 dense indexer matching `streamindex_topk`'s contract."""
@@ -376,8 +400,6 @@ def glm52_dense_indexer(
         selector=selector,
         block_size=block_size,
         return_scores=False,
-        use_v2=use_v2,
-        bounded=bounded,
         scheduling_group_slot=scheduling_group_slot,
     )
     assert isinstance(result, jax.Array)
@@ -401,8 +423,6 @@ def glm52_dense_indexer_dcp(
     chunk_rows: int | None = None,
     selector: str = "auto",
     block_size: int = _DEFAULT_BLOCK_SIZE,
-    use_v2: bool = True,
-    bounded: bool = True,
     dcp_axis_name: str = DCP_AXIS_NAME,
     a2a_merge: bool = False,
     scheduling_group_slot: int | None = None,
@@ -442,8 +462,6 @@ def glm52_dense_indexer_dcp(
             selector=selector,
             block_size=block_size,
             return_scores=True,
-            use_v2=use_v2,
-            bounded=bounded,
             scheduling_group_slot=scheduling_group_slot,
         )
 
