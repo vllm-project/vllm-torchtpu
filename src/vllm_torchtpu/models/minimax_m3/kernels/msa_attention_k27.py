@@ -76,9 +76,9 @@ def levers(spec: str | None = None) -> dict | None:
         return None
     if spec == "1":
         spec = _DEFAULT
-    out = {"w": 128, "i": 4, "u": 4, "b": 2, "n": 1, "z": 0, "p": 0, "g": 0, "c": 1}
+    out = {"w": 128, "i": 4, "u": 4, "b": 2, "n": 1, "z": 0, "p": 0, "g": 0, "c": 1, "q": 1}
     for x in spec.split("+"):
-        m = re.fullmatch(r"([wiubnzpgc])(\d+)", x.strip())
+        m = re.fullmatch(r"([wiubnzpgcq])(\d+)", x.strip())
         if not m:
             raise ValueError(f"{ENV}={spec!r}: unknown lever {x!r}")
         out[m.group(1)] = int(m.group(2))
@@ -199,6 +199,91 @@ def _plan(sel, local_page, *, W, I, cache_size, key_bound, G=0):
     at = jnp.minimum(items & ((1 << pos_bits_i) - 1), n - 1)
     item_a = jnp.take(rec_a, at)
     item_b = jnp.take(rec_b, at)
+    counts = jnp.sum(
+        (is_item[None, :] & (cls[None, :] == jnp.arange(ncls, dtype=jnp.int32)[:, None]))
+        .astype(jnp.int32),
+        axis=1,
+    )
+    starts = jnp.concatenate([jnp.zeros((1,), jnp.int32), jnp.cumsum(counts)])
+    fits = (num_distinct <= cache_size) & jnp.logical_not(jnp.any(dup))
+    return item_a, item_b, starts.astype(jnp.int32), distinct, num_distinct, fits
+
+
+def _plan2(sel, local_page, *, W, I, cache_size, key_bound, G=0):
+    """`_plan` with two sorts instead of three: the pairs sorted by (key,
+    local, token) already hold each (page, local, window) run contiguous
+    (windows rise with tokens), so items form in that order and one batched
+    two-row sort compacts the item starts (by window class) beside the
+    distinct keys. Same outputs (items in another order within a class)."""
+    T, K = sel.shape
+    n = T * K
+    nw = T // W
+    pos_bits = max(1, (n - 1).bit_length())
+    slot_bits = max(1, (cache_size - 1).bit_length())
+    tb = _TOK_BITS
+    key = sel.reshape(-1).astype(jnp.int32)
+    valid = key >= 0
+    local = valid & (sel == local_page[:, None]).reshape(-1)
+    position = jnp.arange(n, dtype=jnp.int32)
+    packed = (
+        (jnp.where(valid, key, key_bound) << (pos_bits + 1))
+        | (local.astype(jnp.int32) << pos_bits)
+        | position
+    )
+    packed = jax.lax.sort(packed, is_stable=False)
+    key_s = packed >> (pos_bits + 1)
+    local_s = (packed >> pos_bits) & 1
+    pos_s = packed & ((1 << pos_bits) - 1)
+    valid_s = key_s < key_bound
+    first = jnp.ones((1,), bool)
+    new_key = valid_s & jnp.concatenate([first, key_s[1:] != key_s[:-1]])
+    slot = jnp.cumsum(new_key.astype(jnp.int32)) - 1
+    num_distinct = jnp.sum(new_key.astype(jnp.int32))
+    tok = pos_s // K
+    win = tok // W
+    tw = tok % W
+    grp = packed >> pos_bits  # key | local
+    new_run = jnp.concatenate(
+        [first, (grp[1:] != grp[:-1]) | (win[1:] != win[:-1])]
+    )
+    dup = valid_s & jnp.concatenate([jnp.zeros((1,), bool), (grp[1:] == grp[:-1]) & (tok[1:] == tok[:-1])])
+    idx = jnp.arange(n, dtype=jnp.int32)
+    run_start = jax.lax.cummax(jnp.where(new_run, idx, 0))
+    ok = valid_s & (slot < cache_size)
+    is_item = ok & ((idx - run_start) % I == 0)
+    rs_p = jnp.pad(run_start, (0, 4), constant_values=-1)
+    tw_p = jnp.pad(tw, (0, 4))
+    ok_p = jnp.pad(ok, (0, 4))
+    toks = []
+    for j in range(5):
+        if j < I or j == 4:
+            same = (rs_p[j : j + n] == run_start) & ok_p[j : j + n]
+            toks.append(jnp.where(same, tw_p[j : j + n], W) if j < 4 else same)
+        else:
+            toks.append(jnp.full((n,), W, jnp.int32))
+    has_next = toks.pop()
+    rec_a = (toks[0] << 4) | (toks[1] << (4 + tb)) | (toks[2] << (4 + 2 * tb))
+    rec_b = (toks[3] << 4) | (slot << (4 + tb))
+    cls = 2 * win + local_s
+    ncls = 2 * nw
+    if G:
+        single = ((idx - run_start) % 8 == 0) & jnp.logical_not(has_next)
+        cls = 2 * cls + single.astype(jnp.int32)
+        ncls = 4 * nw
+    both = jax.lax.sort(
+        jnp.stack([
+            jnp.where(is_item, (cls << pos_bits) | idx, _INT_MAX),
+            jnp.where(new_key, key_s, key_bound),
+        ]),
+        dimension=1, is_stable=False,
+    )
+    at = jnp.minimum(both[0] & ((1 << pos_bits) - 1), n - 1)
+    item_a = jnp.take(rec_a, at)
+    item_b = jnp.take(rec_b, at)
+    distinct = both[1, :cache_size]
+    distinct = jnp.pad(distinct, (0, max(0, cache_size - distinct.shape[0])),
+                       constant_values=key_bound)
+    distinct = jnp.where(distinct >= key_bound, 0, distinct)
     counts = jnp.sum(
         (is_item[None, :] & (cls[None, :] == jnp.arange(ncls, dtype=jnp.int32)[:, None]))
         .astype(jnp.int32),
@@ -565,10 +650,18 @@ def call(q_tok, kv_cache, scale_cache, sel, local_page, local_limit, page_table,
         return None
     num_chunks = T // step
     nw = step // W
-    plan = jax.vmap(
-        functools.partial(_plan, W=W, I=I, cache_size=cache_size, key_bound=key_bound, G=G)
-    )(sel.reshape(num_chunks, step, K), local_page.reshape(num_chunks, step))
-    item_a, item_b, starts, distinct, num_distinct, fits = plan
+    plan_fn = _plan2 if lv["q"] == 2 else _plan
+    if lv["z"] == 4:  # probe z4: no plan (zeros)
+        item_a = item_b = jnp.zeros((num_chunks, step * K), jnp.int32)
+        starts = jnp.zeros((num_chunks, (4 if G else 2) * nw + 1), jnp.int32)
+        distinct = jnp.zeros((num_chunks, cache_size), jnp.int32)
+        num_distinct = jnp.zeros((num_chunks,), jnp.int32)
+        fits = jnp.ones((num_chunks,), bool)
+    else:
+        plan = jax.vmap(
+            functools.partial(plan_fn, W=W, I=I, cache_size=cache_size, key_bound=key_bound, G=G)
+        )(sel.reshape(num_chunks, step, K), local_page.reshape(num_chunks, step))
+        item_a, item_b, starts, distinct, num_distinct, fits = plan
     table = page_table_lib.unpack(page_table) if page_table_lib.is_packed(page_table) else page_table
     pages = table[distinct].astype(jnp.int32)
     limits = local_limit.reshape(num_chunks, step).astype(jnp.int32)
@@ -637,7 +730,7 @@ def call(q_tok, kv_cache, scale_cache, sel, local_page, local_limit, page_table,
         )
 
     def run():
-        if lv["z"] >= 3:  # probe z3: the plan only
+        if lv["z"] >= 3:  # probes z3 / z4: the plan only / nothing
             tot = sum(jnp.sum(x).astype(jnp.float32) for x in (item_a, item_b, starts, pages))
             o = jnp.zeros((T, Hg, D), q_tok.dtype) + (tot == -1.5).astype(q_tok.dtype)
             return o, jnp.zeros((T, Hg), jnp.float32)
