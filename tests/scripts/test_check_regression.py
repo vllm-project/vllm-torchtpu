@@ -745,6 +745,10 @@ _APPROVAL_2 = {"approver": "alice", "reference": "https://example.invalid/pull/2
 _NO_APPROVAL = (
     "frozen baseline changed without a new _policy.approval record from owner 'alice'"
 )
+_FROZEN_DELETED = (
+    "frozen baseline cannot be deleted; unfreeze it with a new _policy.approval "
+    "record from owner 'alice' first"
+)
 _WRONG_APPROVER = (
     "frozen baseline changed with approval from 'bob', but its owner is 'alice'"
 )
@@ -762,9 +766,9 @@ def test_parse_policy_frozen_with_approval():
         {
             "_policy": {
                 "state": " frozen ",
-                "owner": " alice ",
+                "owner": " @Alice ",
                 "approval": {
-                    "approver": " alice ",
+                    "approver": " @ALICE ",
                     "reference": " https://example.invalid/pull/1 ",
                 },
             }
@@ -791,9 +795,32 @@ def test_parse_policy_frozen_with_approval():
         ({"state": "golden"}, "_policy.state must be 'development' or 'frozen'"),
         ({"state": "frozen"}, "_policy.owner must be a non-empty string"),
         ({"state": "frozen", "owner": " "}, "_policy.owner must be a non-empty"),
+        ({"state": "frozen", "owner": "@"}, "_policy.owner must be a non-empty"),
+        ({"state": "frozen", "owner": " @@@ "}, "_policy.owner must be a non-empty"),
+        (
+            {"state": "frozen", "owner": "@ alice"},
+            "_policy.owner must be a non-empty string without whitespace",
+        ),
+        (
+            {"state": "frozen", "owner": "alice bob"},
+            "_policy.owner must be a non-empty string without whitespace",
+        ),
         # A development block need not name an owner, but may not name a bad one.
         ({"owner": ""}, "_policy.owner must be a non-empty string"),
         ({"approval": "alice"}, "_policy.approval must be an object"),
+        (
+            {"approval": {"approver": "@", "reference": "https://example.invalid/1"}},
+            "_policy.approval.approver must be a non-empty string",
+        ),
+        (
+            {
+                "approval": {
+                    "approver": "@ alice",
+                    "reference": "https://example.invalid/1",
+                }
+            },
+            "_policy.approval.approver must be a non-empty string without whitespace",
+        ),
         (
             {"approval": {"approver": "alice"}},
             "_policy.approval.reference must be a non-empty string",
@@ -824,6 +851,11 @@ def test_parse_policy_rejects_malformed_block(policy, message):
         (None, _RAISED, None),
         (_TASK, _RAISED, None),
         ({**_TASK, "_policy": {"state": "development"}}, _RAISED, None),
+        # Deleting an unfrozen baseline needs no approval; deleting a frozen
+        # baseline is rejected.
+        (_TASK, None, None),
+        ({**_TASK, "_policy": {"state": "development"}}, None, None),
+        ({**_TASK, "_policy": _FROZEN}, None, _FROZEN_DELETED),
         # Freezing a development baseline needs no approval.
         (_TASK, {**_RAISED, "_policy": _FROZEN}, None),
         # A frozen baseline may change metadata, but not gated values.
@@ -840,6 +872,36 @@ def test_parse_policy_rejects_malformed_block(policy, message):
         # Dropping the policy block or the task does not unfreeze it.
         ({**_TASK, "_policy": _FROZEN}, _TASK, _NO_APPROVAL),
         ({**_TASK, "_policy": _FROZEN}, {"_policy": _FROZEN}, _NO_APPROVAL),
+        # Adding a gated key (such as a stderr that widens the eval gate) is
+        # also a gated-value change.
+        (
+            {**_TASK, "_policy": _FROZEN},
+            {
+                "mmlu_pro": {"acc,none": 0.90, "acc_stderr,none": 0.05},
+                "_policy": _FROZEN,
+            },
+            _NO_APPROVAL,
+        ),
+        # GitHub handle normalization: @Alice and alice match case-insensitively.
+        (
+            {**_TASK, "_policy": _FROZEN},
+            {
+                **_RAISED,
+                "_policy": {
+                    **_FROZEN,
+                    "approval": {
+                        "approver": "@Alice",
+                        "reference": "https://example.invalid/pull/1",
+                    },
+                },
+            },
+            None,
+        ),
+        (
+            {**_TASK, "_policy": {"state": "frozen", "owner": "@Alice"}},
+            {**_RAISED, "_policy": {**_FROZEN, "approval": _APPROVAL_1}},
+            None,
+        ),
         # Unfreezing is a change, also when the owner stays.
         (
             {**_TASK, "_policy": _FROZEN},
@@ -853,7 +915,7 @@ def test_parse_policy_rejects_malformed_block(policy, message):
             _NO_APPROVAL,
         ),
         # An approval that was already in the old file does not count again,
-        # even with extra whitespace around its fields.
+        # even with extra whitespace, leading '@', or different casing.
         (
             {**_TASK, "_policy": {**_FROZEN, "approval": _APPROVAL_1}},
             {**_RAISED, "_policy": {**_FROZEN, "approval": _APPROVAL_1}},
@@ -866,7 +928,7 @@ def test_parse_policy_rejects_malformed_block(policy, message):
                 "_policy": {
                     **_FROZEN,
                     "approval": {
-                        "approver": "alice ",
+                        "approver": " @Alice ",
                         "reference": "https://example.invalid/pull/1 ",
                     },
                 },
@@ -971,6 +1033,11 @@ def test_check_baseline_update(old, new, expected):
     assert baseline_policy.check_baseline_update(old, new) == expected
 
 
+def test_check_baseline_update_requires_at_least_one_baseline():
+    with pytest.raises(ValueError, match="at least one of old or new baseline"):
+        baseline_policy.check_baseline_update(None, None)
+
+
 def test_format_update_result():
     path = pathlib.Path("baseline.json")
     assert (
@@ -1007,6 +1074,20 @@ def test_cli_update_mode(tmp_path, monkeypatch, capsys):
     # Without a previous file the same content is a new baseline.
     assert run(_FROZEN, new_only) == passed
     assert run({**_FROZEN, "approval": _APPROVAL_1}, with_previous) == passed
+    # Approver handle is normalized (leading '@' and case are ignored).
+    assert (
+        run(
+            {
+                **_FROZEN,
+                "approval": {
+                    "approver": "@Alice",
+                    "reference": "https://example.invalid/pull/1",
+                },
+            },
+            with_previous,
+        )
+        == passed
+    )
     # A malformed block exits 2 and attributes the error to --baseline or
     # --previous-baseline.
     assert run({"state": "frozen"}, with_previous) == new_no_owner
@@ -1019,6 +1100,69 @@ def test_cli_update_mode(tmp_path, monkeypatch, capsys):
         "",
         f"ERROR: --previous-baseline {bad_old}: _policy.owner must be a non-empty"
         " string\n",
+    )
+
+    # Deleting a baseline (--previous-baseline without --baseline): frozen fails,
+    # development and no-policy pass, malformed previous exits 2.
+    ret = _run_cli(
+        monkeypatch, "--mode", "update", "--previous-baseline", str(old_file)
+    )
+    captured = capsys.readouterr()
+    assert (ret, captured.out, captured.err) == (
+        1,
+        "",
+        f"FAILED: {old_file}: {_FROZEN_DELETED}\n",
+    )
+
+    dev_old = tmp_path / "dev_old.json"
+    for dev_payload in (_TASK, {**_TASK, "_policy": {"state": "development"}}):
+        dev_old.write_text(json.dumps(dev_payload))
+        ret = _run_cli(
+            monkeypatch, "--mode", "update", "--previous-baseline", str(dev_old)
+        )
+        captured = capsys.readouterr()
+        assert (ret, captured.out, captured.err) == passed
+
+    ret = _run_cli(monkeypatch, "--mode", "update", "--previous-baseline", str(bad_old))
+    captured = capsys.readouterr()
+    assert (ret, captured.out, captured.err) == (
+        2,
+        "",
+        f"ERROR: --previous-baseline {bad_old}: _policy.owner must be a non-empty"
+        " string\n",
+    )
+
+    # Recalibrating with --calibrate drops _policy; update mode rejects replacing
+    # a frozen baseline with that output.
+    eval_run = _write_eval_run(tmp_path / "eval_run", _RAISED)
+    assert (
+        _run_cli(
+            monkeypatch,
+            "--mode",
+            "eval",
+            "--calibrate",
+            "--task-filter",
+            "mmlu_pro",
+            "--results-dir",
+            str(eval_run),
+        )  # fmt: skip
+        == 0
+    )
+    calibrated = capsys.readouterr().out
+    assert "_policy" not in json.loads(calibrated)
+    cal_file = tmp_path / "calibrated.json"
+    cal_file.write_text(calibrated)
+    ret = _run_cli(
+        monkeypatch,
+        "--mode", "update",
+        "--previous-baseline", str(old_file),
+        "--baseline", str(cal_file),
+    )  # fmt: skip
+    captured = capsys.readouterr()
+    assert (ret, captured.out, captured.err) == (
+        1,
+        "",
+        f"FAILED: {cal_file}: {_NO_APPROVAL}\n",
     )
 
 
@@ -1048,7 +1192,10 @@ def _assert_usage_error(monkeypatch, capsys, argv, error):
 @pytest.mark.parametrize(
     ("argv", "error"),
     [
-        (["--mode", "update"], "--baseline is required in update mode"),
+        (
+            ["--mode", "update"],
+            "--baseline or --previous-baseline is required in update mode",
+        ),
         (
             ["--mode", "perf", "--baseline", "b.json"],
             "--results-dir is required in perf and eval modes",

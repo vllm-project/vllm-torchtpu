@@ -17,7 +17,7 @@
 Usage:
     check_regression.py --mode <perf|eval> --results-dir <dir> --baseline <baseline.json> [--tolerance 0.05]
     check_regression.py --mode <perf|eval> --calibrate --results-dir <dir> [<dir2> ...]
-    check_regression.py --mode update --baseline <new.json> [--previous-baseline <old.json>]
+    check_regression.py --mode update [--baseline <new.json>] [--previous-baseline <old.json>]
 """  # noqa: E501
 
 from __future__ import annotations
@@ -495,8 +495,8 @@ UPDATE_MODE_ARGS = frozenset({"mode", "baseline", "previous_baseline"})
 
 
 def _run_update(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
-    if args.baseline is None:
-        parser.error("--baseline is required in update mode")
+    if args.baseline is None and args.previous_baseline is None:
+        parser.error("--baseline or --previous-baseline is required in update mode")
     try:
         old = None
         old_label = ""
@@ -505,17 +505,23 @@ def _run_update(parser: argparse.ArgumentParser, args: argparse.Namespace) -> in
             old = baseline_policy.load_json_object(
                 args.previous_baseline, label="--previous-baseline"
             )
-        new = baseline_policy.load_json_object(args.baseline, label="--baseline")
+        new = None
+        new_label = ""
+        if args.baseline is not None:
+            new_label = f"--baseline {args.baseline}"
+            new = baseline_policy.load_json_object(args.baseline, label="--baseline")
         violation = baseline_policy.check_baseline_update(
             old,
             new,
             old_label=old_label,
-            new_label=f"--baseline {args.baseline}",
+            new_label=new_label,
         )
     except ValueError as e:
         print(f"ERROR: {e}", file=sys.stderr)
         return 2
-    message = baseline_policy.format_update_result(args.baseline, violation)
+    target_path = args.baseline if args.baseline is not None else args.previous_baseline
+    assert target_path is not None
+    message = baseline_policy.format_update_result(target_path, violation)
     if violation:
         print(message, file=sys.stderr)
         return 1
@@ -540,13 +546,17 @@ def main() -> int:
         help="Directory containing result files. Repeat for calibrate.",
     )
     parser.add_argument(
-        "--baseline", type=Path, help="Baseline JSON to compare against."
+        "--baseline",
+        type=Path,
+        help="Baseline JSON to compare against. In update mode, omit for a "
+        "deleted baseline file.",
     )
     parser.add_argument(
         "--previous-baseline",
         type=Path,
         help="Update mode: the baseline file before the change. Omit for a "
-        "new baseline file.",
+        "new baseline file; pass without --baseline for a deleted baseline "
+        "file.",
     )
     parser.add_argument(
         "--tolerance",
@@ -643,7 +653,7 @@ def main() -> int:
 
     with args.baseline.open() as fh:
         baseline = json.load(fh)
-    baseline = {k: v for k, v in baseline.items() if not k.startswith("_")}
+    baseline = baseline_policy.gated_entries(baseline)
 
     if args.mode == "perf":
         failed = check_perf(results, baseline, tolerance)

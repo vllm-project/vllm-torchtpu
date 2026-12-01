@@ -80,6 +80,16 @@ def _policy_str(block: dict[str, Any], field: str, where: str) -> str:
     return value.strip()
 
 
+def _policy_handle(block: dict[str, Any], field: str, where: str) -> str:
+    raw = _policy_str(block, field, where)
+    handle = raw.lstrip("@").lower()
+    if not handle or any(ch.isspace() for ch in handle):
+        raise ValueError(
+            f"{where}.{field} must be a non-empty string without whitespace"
+        )
+    return handle
+
+
 def _check_known_fields(
     block: dict[str, Any], allowed: frozenset[str], where: str
 ) -> None:
@@ -105,7 +115,7 @@ def _parse_policy_block(baseline: dict[str, Any]) -> BaselinePolicy:
         )
     owner = None
     if state == FROZEN or "owner" in raw:
-        owner = _policy_str(raw, "owner", POLICY_KEY)
+        owner = _policy_handle(raw, "owner", POLICY_KEY)
     approval = None
     if "approval" in raw:
         block = raw["approval"]
@@ -114,7 +124,7 @@ def _parse_policy_block(baseline: dict[str, Any]) -> BaselinePolicy:
             raise ValueError(f"{where} must be an object")
         _check_known_fields(block, _APPROVAL_FIELDS, where)
         approval = BaselineApproval(
-            _policy_str(block, "approver", where),
+            _policy_handle(block, "approver", where),
             _policy_str(block, "reference", where),
         )
     return BaselinePolicy(state, owner, approval)
@@ -149,18 +159,30 @@ def _json_equal(left: Any, right: Any) -> bool:
 
 def check_baseline_update(
     old: dict[str, Any] | None,
-    new: dict[str, Any],
+    new: dict[str, Any] | None,
     *,
     old_label: str = "",
     new_label: str = "",
 ) -> str | None:
     """Return why replacing baseline `old` with `new` is not allowed, or None.
 
-    A development baseline (or a new file, `old` None) changes freely. A frozen
-    baseline changes its gated values, state, owner, or approval record only
-    when `new` carries a new approval record whose approver is the owner named
-    in the old file.
+    A development baseline (or a new file, `old` None) changes freely. A deleted
+    file (`new` None) is allowed unless `old` is frozen. A frozen baseline
+    changes its gated values, state, owner, or approval record only when `new`
+    carries a new approval record whose approver is the owner named in the old
+    file.
     """
+    if old is None and new is None:
+        raise ValueError("at least one of old or new baseline is required")
+    if new is None:
+        assert old is not None
+        old_policy = parse_policy(old, label=old_label)
+        if old_policy.state != FROZEN:
+            return None
+        return (
+            "frozen baseline cannot be deleted; unfreeze it with a new "
+            f"{POLICY_KEY}.approval record from owner {old_policy.owner!r} first"
+        )
     new_policy = parse_policy(new, label=new_label)
     if old is None:
         return None

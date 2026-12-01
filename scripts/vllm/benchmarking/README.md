@@ -179,29 +179,33 @@ The rule in detail:
   as `_source`, change freely.
 - A `frozen` block must name an `owner`. `approval` is optional and needs both
   `approver` and `reference`. Each of the three is a non-empty string with
-  leading and trailing whitespace stripped before comparison. Explicit
-  `"_policy": null` and unknown keys inside `_policy` or `_policy.approval`
-  are rejected.
+  leading and trailing whitespace stripped before comparison; `owner` and
+  `approver` also strip leading `@` and ignore case, matching GitHub handles
+  (a bare `@` or whitespace inside the handle is rejected). Explicit `"_policy": null` and unknown keys inside
+  `_policy` or `_policy.approval` are rejected.
 - An `approval` record cannot be reused from the previous file. A record that
   the file already carried before the change does not approve the change, and
   removing or mutating it on a `frozen` baseline requires a new approval from
   the owner.
 - A new baseline file and a `development` baseline need no approval, also to
-  become `frozen`.
+  become `frozen`. Deleting a `development` baseline needs no approval, while
+  deleting a `frozen` baseline is rejected until it is unfrozen with owner
+  approval first.
 
 `--mode update` checks a change to a baseline file against this rule. Pass the
-file before the change as `--previous-baseline`, and omit that flag for a new
-baseline file. The check compares the two files and does not open `reference`,
-so a reviewer confirms the approval there. No CI step runs the check yet.
+file before the change as `--previous-baseline`, omit `--previous-baseline` for
+a new baseline file, or omit `--baseline` for a deleted baseline file. The
+check compares the files and does not open `reference`, so a reviewer confirms
+the approval there. No CI step runs the check yet.
 
 It exits `0` when the change follows the policy and `1` when a frozen baseline
-changed without a new approval from its owner. It exits `2` when a file cannot
+changed or was deleted without owner approval. It exits `2` when a file cannot
 be read, is not a standard JSON object (including `NaN` or `Infinity`), or has
 a malformed `_policy` block.
 
-`--mode update` accepts only `--baseline` and `--previous-baseline`, and
-`--previous-baseline` is only valid in update mode. Any other combination is a
-usage error (exit `2`).
+`--mode update` accepts only `--baseline` and `--previous-baseline` (requiring
+at least one of them), and `--previous-baseline` is only valid in update mode.
+Any other combination is a usage error (exit `2`).
 
 ```bash
 git show origin/main:<baseline path> > /tmp/previous.baseline.json
