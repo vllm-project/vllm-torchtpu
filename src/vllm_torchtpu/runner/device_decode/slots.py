@@ -272,23 +272,21 @@ class DecodeSlots:
     def sync_from_runner(self, runner: Any, scheduler_output: Any) -> None:
         """Follows the runner's request set after its `_update_states`.
 
-        Frees the slots of finished, preempted and resumed requests (and of
-        any request the runner no longer holds), allocates slots for new and
-        resumed requests in sorted order, and stages the rows that changed:
-        new slots' scalars and block rows, block rows whose block count grew,
-        and compact-mamba slots the stock prefill assigned. Host only.
+        Frees the slots of finished and preempted requests (and of any
+        request the runner no longer holds), allocates slots for new requests
+        in sorted order, and stages the rows that changed: new slots' scalars
+        and block rows, block rows whose block count grew, and compact-mamba
+        slots the stock prefill assigned. A request resumed after preemption
+        comes back as a new request, so it gets a new slot. Host only.
         """
-        resumed = scheduler_output.scheduled_cached_reqs.resumed_req_ids
-        invalidated = (
-            scheduler_output.finished_req_ids
-            | (scheduler_output.preempted_req_ids or set())
-            | resumed
+        invalidated = scheduler_output.finished_req_ids | (
+            scheduler_output.preempted_req_ids or set()
         )
         stale = self._slot_by_req.keys() - runner.requests.keys()
         for req_id in sorted(invalidated | stale):
             self._free_slot(req_id)
         new_req_ids = {req.req_id for req in scheduler_output.scheduled_new_reqs}
-        for req_id in sorted(new_req_ids | resumed):
+        for req_id in sorted(new_req_ids):
             # A streaming input update re-sends an existing request.
             self._free_slot(req_id)
             self._allocate(runner, req_id)
@@ -561,16 +559,17 @@ class DecodeSlots:
     def _stage_grown_block_rows(self, input_batch: Any) -> None:
         """Stages every batch row whose block count left its slot's mirror.
 
-        The count tracks the contents because, with vLLM 0.33, a request's
+        The count tracks the contents because, with vLLM 0.34, a request's
         blocks only grow while it keeps its slot. `_update_states` appends a
         running request's new blocks (`append_row`), and condensing or
         reordering the batch moves whole rows (`move_row`, `swap_row`). A
         request that rejoins the batch gets its old blocks back plus any new
-        ones (`add_row`). Only a resumed request's blocks are replaced, and
-        `sync_from_runner` frees and allocates its slot again, which stages
-        the whole row. Kernel block tables only append, and each KV cache
-        group has its own table and mirror count. A change that rewrote a
-        row in place without changing its count would get past this check.
+        ones (`add_row`). A request resumed after preemption comes back as a
+        new request with new blocks, and `sync_from_runner` gives it a new
+        slot, which stages the whole row. Kernel block tables only append,
+        and each KV cache group has its own table and mirror count. A change
+        that rewrote a row in place without changing its count would get
+        past this check.
         """
         num_reqs = input_batch.num_reqs
         if not num_reqs:

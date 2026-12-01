@@ -20,11 +20,7 @@ import numpy as np
 import pytest
 import torch
 from vllm import SamplingParams
-from vllm.v1.core.sched.output import (
-    CachedRequestData,
-    NewRequestData,
-    SchedulerOutput,
-)
+from vllm.v1.core.sched.output import NewRequestData, SchedulerOutput
 
 from vllm_torchtpu.runner import tpu_runner
 from vllm_torchtpu.runner.device_decode import slots as slots_mod
@@ -134,6 +130,7 @@ class Scheduler:
         self.runner = runner
         self.num_groups = num_groups
         self.computed: dict[str, int] = {}
+        self.params: dict[str, SamplingParams] = {}
         self.next_block = 1
 
     def blocks(self, count):
@@ -153,12 +150,16 @@ class Scheduler:
         num_computed=0,
     ):
         """`new`: req_id -> SamplingParams; `run`: decoding requests; `grow`:
-        req_id -> blocks appended this step; `resume`: re-prefilled from 0."""
+        req_id -> blocks appended this step; `resume`: preempted requests,
+        sent again in full as new ones and re-prefilled from 0, as vLLM
+        resumes them."""
         new = new or {}
         grow = grow or {}
+        self.params.update(new)
         output = SchedulerOutput.make_empty()
         output.finished_req_ids = set(finish)
         output.preempted_req_ids = None if preempt is None else set(preempt)
+        sent = {**new, **{req_id: self.params[req_id] for req_id in resume}}
         output.scheduled_new_reqs = [
             NewRequestData(
                 req_id=req_id,
@@ -167,28 +168,21 @@ class Scheduler:
                 sampling_params=params,
                 pooling_params=None,
                 block_ids=self.blocks(3),
-                num_computed_tokens=num_computed,
+                num_computed_tokens=num_computed if req_id in new else 0,
                 lora_request=None,
+                prefill_token_ids=list(range(PROMPT)),
             )
-            for req_id, params in new.items()
+            for req_id, params in sent.items()
         ]
-        cached = list(run) + list(resume)
         for req_id in resume:
             self.computed[req_id] = 0
-        output.scheduled_cached_reqs = CachedRequestData(
-            req_ids=cached,
-            resumed_req_ids=set(resume),
-            new_token_ids=[],
-            all_token_ids={},
-            new_block_ids=[
-                self.blocks(3)
-                if req_id in resume
-                else (self.blocks(grow[req_id]) if req_id in grow else None)
-                for req_id in cached
-            ],
-            num_computed_tokens=[self.computed[req_id] for req_id in cached],
-            num_output_tokens=[0] * len(cached),
-        )
+        cached = output.scheduled_cached_reqs
+        cached.req_ids = list(run)
+        cached.new_block_ids = [
+            self.blocks(grow[req_id]) if req_id in grow else None for req_id in run
+        ]
+        cached.num_computed_tokens = [self.computed[req_id] for req_id in run]
+        cached.num_output_tokens = [0] * len(run)
         scheduled = {req_id: PROMPT - num_computed for req_id in new}
         scheduled.update({req_id: 1 for req_id in run})
         scheduled.update({req_id: PROMPT for req_id in resume})
