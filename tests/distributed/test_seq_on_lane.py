@@ -32,6 +32,7 @@ from vllm_torchtpu.distributed.kv_transfer.raiden.byte_spans import (
     owned_token_ranges,
 )
 from vllm_torchtpu.distributed.kv_transfer.raiden.pool_manifest import RegionSpec
+from vllm_torchtpu.gdn_pool_layout import packed_fp8_ssm_rows
 
 from .raiden_test_utils import FakeTensor
 
@@ -758,3 +759,183 @@ def test_geometry_generalizes_to_256_lane_pages():
     assert sol.sol_fa_skip_bytes(512, geometry=producer, dst_shards=2) == 2 * 128 * 1024
     with pytest.raises(sol.SeqOnLaneError, match="whole number"):
         sol.sol_fa_skip_bytes(300, geometry=producer, dst_shards=2)
+
+
+def _apply_spans_to_shards(src: bytes, dst_by_shard: dict[int, bytearray], reg) -> None:
+    for span in reg.spans:
+        shard = 0 if span.dst_unit_ordinal is None else span.dst_unit_ordinal
+        dst = dst_by_shard[shard]
+        for rep in range(span.count):
+            s0 = span.src_offset_bytes + rep * span.src_stride_bytes
+            d0 = span.dst_offset_bytes + rep * span.dst_stride_bytes
+            dst[d0 : d0 + span.size_bytes] = src[s0 : s0 + span.size_bytes]
+
+
+def test_gdn_packed_fp8_ssm_fan_in_split_and_fan_out_roundtrip():
+    head_data = 16_384
+    head_scale = 512
+
+    def _head_bytes(heads: range) -> bytes:
+        data = b"".join(bytes([(h * 7 + 1) % 256]) * head_data for h in heads)
+        scales = b"".join(bytes([(h * 13 + 5) % 256]) * head_scale for h in heads)
+        return data + scales
+
+    def _fp8_regions(n_v: int) -> tuple[RegionSpec, RegionSpec]:
+        return (
+            RegionSpec("gdn_ssm_fp8_data", 0, head_data, head_data, n_v),
+            RegionSpec(
+                "gdn_ssm_fp8_scales", n_v * head_data, head_scale, head_scale, n_v
+            ),
+        )
+
+    # 1. Fan-in: TP8 (8 heads/rank) -> TP2 (32 heads/shard).
+    dst_fanin = {s: bytearray(32 * (head_data + head_scale)) for s in range(2)}
+    for rank in range(8):
+        reg = sol.lower_gdn_state_shard_spans_sol(
+            tag="gdn.ssm.g0",
+            block_id=3,
+            transfer_rank=rank,
+            parallelism=8,
+            regions=_fp8_regions(8),
+            dst_shards=2,
+        )
+        assert sol.registration_source_bytes(reg) == 8 * (head_data + head_scale)
+        _apply_spans_to_shards(
+            _head_bytes(range(rank * 8, (rank + 1) * 8)), dst_fanin, reg
+        )
+    assert dst_fanin[0] == _head_bytes(range(0, 32))
+    assert dst_fanin[1] == _head_bytes(range(32, 64))
+
+    # 2. Full-width split: TP1 (16 heads) -> TP4 (4 heads/shard, with pad on dst).
+    dst_split = {s: bytearray(4 * (head_data + head_scale)) for s in range(4)}
+    reg_split = sol.lower_gdn_state_shard_spans_sol(
+        tag="gdn.ssm.g0",
+        block_id=5,
+        transfer_rank=0,
+        parallelism=1,
+        regions=_fp8_regions(16),
+        dst_shards=4,
+    )
+    assert sol.registration_source_bytes(reg_split) == 16 * (head_data + head_scale)
+    _apply_spans_to_shards(_head_bytes(range(16)), dst_split, reg_split)
+    for shard in range(4):
+        assert dst_split[shard] == _head_bytes(range(shard * 4, (shard + 1) * 4))
+
+    # 3. Sharded fan-out: TP2 (32 heads/rank) -> TP16 (4 heads/shard, n_v=64).
+    dst_fanout = {s: bytearray(4 * (head_data + head_scale)) for s in range(16)}
+    for rank in range(2):
+        reg = sol.lower_gdn_state_shard_spans_sol(
+            tag="gdn.ssm.g0",
+            block_id=7,
+            transfer_rank=rank,
+            parallelism=2,
+            regions=_fp8_regions(32),
+            dst_shards=16,
+            num_key_heads=16,
+            num_value_heads=64,
+        )
+        assert sol.registration_source_bytes(reg) == 32 * (head_data + head_scale)
+        _apply_spans_to_shards(
+            _head_bytes(range(rank * 32, (rank + 1) * 32)), dst_fanout, reg
+        )
+    for shard in range(16):
+        assert dst_fanout[shard] == _head_bytes(range(shard * 4, (shard + 1) * 4))
+
+    # 4. Sub-granule scale slice (1 head = 512 B) fails closed at 1024 B granule
+    # in both split and fan-out, and succeeds at 512 B granule.
+    with pytest.raises(sol.SeqOnLaneError, match="physical granule"):
+        sol.lower_gdn_state_shard_spans_sol(
+            tag="gdn.ssm.g0",
+            block_id=0,
+            transfer_rank=0,
+            parallelism=1,
+            regions=_fp8_regions(2),
+            dst_shards=2,
+            physical_granule_bytes=1024,
+        )
+    with pytest.raises(sol.SeqOnLaneError, match="physical granule"):
+        sol.lower_gdn_state_shard_spans_sol(
+            tag="gdn.ssm.g0",
+            block_id=0,
+            transfer_rank=0,
+            parallelism=2,
+            regions=_fp8_regions(2),
+            dst_shards=4,
+            num_key_heads=4,
+            num_value_heads=4,
+            physical_granule_bytes=1024,
+        )
+    reg_fanout_512 = sol.lower_gdn_state_shard_spans_sol(
+        tag="gdn.ssm.g0",
+        block_id=0,
+        transfer_rank=0,
+        parallelism=2,
+        regions=_fp8_regions(2),
+        dst_shards=4,
+        num_key_heads=4,
+        num_value_heads=4,
+        physical_granule_bytes=512,
+    )
+    assert sol.registration_source_bytes(reg_fanout_512) == 2 * (head_data + head_scale)
+
+
+def test_sol_fingerprint_pins_packed_fp8_ssm_across_tp_sharding(monkeypatch):
+    def _fp8_sol_manifest(fa_shape, gdn_geometry, *, num_kv_heads):
+        fa_name = "model.layers.3.self_attn.attn"
+        gdn_name = "model.layers.0.linear_attn"
+        blocks = (fa_shape[0] * fa_shape[4]) // 8192
+        conv = FakeTensor((blocks, 3, gdn_geometry.conv_dim), 4, dtype="torch.float32")
+        ssm = FakeTensor(
+            (blocks, packed_fp8_ssm_rows(gdn_geometry.local_value_heads, 128), 128),
+            4,
+            dtype="torch.int32",
+        )
+        return sol.build_qwen35_pool_manifest_sol(
+            named_kv_caches={
+                fa_name: FakeTensor(fa_shape, 1, dtype="torch.float8_e4m3fn"),
+                gdn_name: (conv, ssm),
+            },
+            kv_cache_groups=(
+                _fa_group(
+                    [fa_name], block_size=8192, num_kv_heads=num_kv_heads, head_size=256
+                ),
+                _gdn_group([gdn_name]),
+            ),
+            raw_tensors=(),
+            gdn_geometry=gdn_geometry,
+        )
+
+    getter = lambda _t: SOL_LAYOUT  # noqa: E731
+    version = lambda name: f"{name}-test"  # noqa: E731
+
+    f32_fp, _ = sol.measured_sol_layout_fingerprint(
+        _manifest(
+            PRODUCER_SHAPE,
+            TP8_GDN,
+            num_kv_heads=2,
+            builder=sol.build_qwen35_pool_manifest_sol,
+        ),
+        layout_getter=getter,
+        package_version=version,
+    )
+    monkeypatch.setenv("TPU_GDN_RECURRENT_STATE_FORMAT", "fp8")
+    tp8_fp, tp8_payload = sol.measured_sol_layout_fingerprint(
+        _fp8_sol_manifest(PRODUCER_SHAPE, TP8_GDN, num_kv_heads=2),
+        layout_getter=getter,
+        package_version=version,
+    )
+    tp2_fp, tp2_payload = sol.measured_sol_layout_fingerprint(
+        _fp8_sol_manifest(TP2_SHAPE, TP2_GDN, num_kv_heads=1),
+        layout_getter=getter,
+        package_version=version,
+    )
+    assert tp8_fp == tp2_fp
+    assert tp8_payload == tp2_payload
+    assert tp8_fp != f32_fp
+    assert tp8_payload["gdn_state_unit_bytes"] == {
+        "gdn_conv_k": 512,
+        "gdn_conv_q": 512,
+        "gdn_conv_v": 512,
+        "gdn_ssm_fp8_data": 16_384,
+        "gdn_ssm_fp8_scales": 512,
+    }

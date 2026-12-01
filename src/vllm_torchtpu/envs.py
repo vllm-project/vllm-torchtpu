@@ -532,8 +532,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # into 1-byte float8_e4m3fn with per-column power-of-two scales (up to
     # ~3.88x smaller than float32 and ~1.94x smaller than bfloat16 at large
     # head counts). Opt-in only: 4-bit mantissa quantization is lossy and must
-    # be gated by model-level evals. Qwen GDN architectures only; not supported
-    # for sequential prefill, PCP, or Raiden KV transfer.
+    # be gated by model-level evals. Qwen GDN architectures only (including
+    # Raiden disaggregated KV transfer with pcp_size=1); rejected for
+    # sequential prefill and PCP.
     "TPU_GDN_RECURRENT_STATE_FORMAT": env_with_choices(
         "TPU_GDN_RECURRENT_STATE_FORMAT",
         None,

@@ -190,7 +190,9 @@ def lower_gdn_state_shard_spans(
     leaves the QK block rank-grouped, which the pooled kernel cannot read.
 
     SSM state is head-major and whole-token aligned: one contiguous span
-    at a rank-dependent destination offset.
+    at a rank-dependent destination offset (or two contiguous head-major spans
+    for packed FP8 state: ``gdn_ssm_fp8_data`` followed by
+    ``gdn_ssm_fp8_scales``).
 
     ``regions`` comes from the admitted source pool manifest.  Sub-token
     segments (for example bf16 conv at an 8-way split) fail closed in the
@@ -235,39 +237,96 @@ def lower_gdn_state_shard_spans(
         normalized[name] = values
 
     if is_ssm:
-        if set(normalized) != {"gdn_ssm"}:
-            raise ValueError(
-                f"GDN SSM layout requires exactly gdn_ssm, got {sorted(normalized)}"
-            )
-        offset, stride, unit, heads, units_per_stride = normalized["gdn_ssm"]
-        packed_head_bytes = unit * units_per_stride
-        if offset != 0 or stride != packed_head_bytes:
-            raise ValueError(
-                "GDN SSM compact layout must be dense and head-major: "
-                f"offset={offset}, stride={stride}, "
-                f"head_bytes={packed_head_bytes}"
-            )
-        local_live = heads * packed_head_bytes
-        if local_live % physical_granule_bytes:
-            raise ValueError(
-                "raw TPU GDN SSM shard must contain whole physical tokens: "
-                f"bytes={local_live}"
-            )
-        if (transfer_rank * local_live) % physical_granule_bytes:
-            raise ValueError("raw TPU GDN SSM destination must be token aligned")
-        return PoolSpanRegistration(
-            tag=tag,
-            block_ids=(int(block_id),),
-            spans=(
-                PoolByteSpan(
-                    src_block_ordinal=0,
-                    src_offset_bytes=0,
-                    dst_block_index=0,
-                    dst_offset_bytes=transfer_rank * local_live,
-                    size_bytes=local_live,
+        names = set(normalized)
+        if names == {"gdn_ssm"}:
+            offset, stride, unit, heads, units_per_stride = normalized["gdn_ssm"]
+            packed_head_bytes = unit * units_per_stride
+            if offset != 0 or stride != packed_head_bytes:
+                raise ValueError(
+                    "GDN SSM compact layout must be dense and head-major: "
+                    f"offset={offset}, stride={stride}, "
+                    f"head_bytes={packed_head_bytes}"
+                )
+            local_live = heads * packed_head_bytes
+            if local_live % physical_granule_bytes:
+                raise ValueError(
+                    "raw TPU GDN SSM shard must contain whole physical tokens: "
+                    f"bytes={local_live}"
+                )
+            if (transfer_rank * local_live) % physical_granule_bytes:
+                raise ValueError("raw TPU GDN SSM destination must be token aligned")
+            return PoolSpanRegistration(
+                tag=tag,
+                block_ids=(int(block_id),),
+                spans=(
+                    PoolByteSpan(
+                        src_block_ordinal=0,
+                        src_offset_bytes=0,
+                        dst_block_index=0,
+                        dst_offset_bytes=transfer_rank * local_live,
+                        size_bytes=local_live,
+                    ),
                 ),
-            ),
-            declared_bytes=local_live,
+                declared_bytes=local_live,
+            )
+        if names == {"gdn_ssm_fp8_data", "gdn_ssm_fp8_scales"}:
+            d_off, d_stride, d_unit, d_heads, d_per = normalized["gdn_ssm_fp8_data"]
+            s_off, s_stride, s_unit, s_heads, s_per = normalized["gdn_ssm_fp8_scales"]
+            head_data = d_unit * d_per
+            head_scale = s_unit * s_per
+            local_data = d_heads * head_data
+            local_scales = s_heads * head_scale
+            if (
+                d_off != 0
+                or d_stride != head_data
+                or s_off != local_data
+                or s_stride != head_scale
+                or d_heads != s_heads
+            ):
+                raise ValueError(
+                    "GDN packed FP8 SSM compact layout must be dense head-major "
+                    "[data | scales] with matching head counts: "
+                    f"data={normalized['gdn_ssm_fp8_data']}, "
+                    f"scales={normalized['gdn_ssm_fp8_scales']}"
+                )
+            dst_data_off = transfer_rank * local_data
+            dst_scales_off = parallelism * local_data + transfer_rank * local_scales
+            for name, extent in (
+                ("data", local_data),
+                ("scales", local_scales),
+                ("dst_data_offset", dst_data_off),
+                ("dst_scales_offset", dst_scales_off),
+            ):
+                if extent % physical_granule_bytes:
+                    raise ValueError(
+                        "raw TPU GDN packed FP8 SSM extents must contain whole "
+                        f"physical tokens: {name}={extent}"
+                    )
+            return PoolSpanRegistration(
+                tag=tag,
+                block_ids=(int(block_id),),
+                spans=(
+                    PoolByteSpan(
+                        src_block_ordinal=0,
+                        src_offset_bytes=0,
+                        dst_block_index=0,
+                        dst_offset_bytes=dst_data_off,
+                        size_bytes=local_data,
+                    ),
+                    PoolByteSpan(
+                        src_block_ordinal=0,
+                        src_offset_bytes=local_data,
+                        dst_block_index=0,
+                        dst_offset_bytes=dst_scales_off,
+                        size_bytes=local_scales,
+                    ),
+                ),
+                declared_bytes=local_data + local_scales,
+            )
+        raise ValueError(
+            "GDN SSM layout requires {gdn_ssm} or "
+            "{gdn_ssm_fp8_data, gdn_ssm_fp8_scales}, "
+            f"got {sorted(normalized)}"
         )
 
     names = set(normalized)

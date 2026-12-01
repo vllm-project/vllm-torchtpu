@@ -24,6 +24,12 @@ import types
 import pytest
 
 from vllm_torchtpu.distributed.kv_transfer.raiden import pool_manifest as rpm
+from vllm_torchtpu.gdn_pool_layout import (
+    derive_pooled_gdn_state_layout,
+    packed_fp8_ssm_rows,
+    pooled_gdn_conv_state_bytes,
+    pooled_gdn_ssm_state_bytes,
+)
 
 from .raiden_test_utils import (
     FakeTensor,
@@ -1001,11 +1007,43 @@ def test_pool_dicts_round_trip():
     assert fa_dicts[0]["dtype_tag"] == "float8_e4m3fn"
 
 
-def test_pool_dicts_coerce_into_raiden_pool_specs():
+def test_pool_dicts_coerce_into_raiden_pool_specs(monkeypatch):
     pool_layout = pytest.importorskip("tpu_sync.api.torch.pool_layout")
 
     _, manifest = _build_tp2dp4()
     for pool_dict, entry in zip(manifest.pool_dicts(), manifest.pools):
+        spec = pool_layout.coerce_pool_spec(pool_dict)
+        spec.validate()
+        assert spec.tag == entry.tag
+        assert spec.block_stride_bytes == entry.block_stride_bytes
+        assert spec.live_bytes_per_block == entry.live_bytes_per_block
+
+    # Also verify Raiden's pool-spec validator accepts packed FP8 SSM pools
+    # (int32 dtype_tag and two contiguous head-major regions, omitting pad).
+    monkeypatch.setenv("TPU_GDN_RECURRENT_STATE_FORMAT", "fp8")
+    tp16_geom = rpm.GdnHeadGeometry(
+        local_key_heads=1,
+        local_value_heads=4,
+        key_head_dim=128,
+        value_head_dim=128,
+    )
+    fa_page = 131_072
+    pool = FakeTensor((4 * fa_page,), 1, dtype="torch.float8_e4m3fn")
+    layer = "model.layers.0.linear_attn"
+    fp8_manifest = rpm.build_qwen35_pool_manifest(
+        named_kv_caches={layer: [pool]},
+        kv_cache_groups=(
+            _pooled_gdn_group(
+                [layer],
+                shapes=((3, 1, tp16_geom.conv_dim), (packed_fp8_ssm_rows(4, 128), 128)),
+                dtypes=("torch.float32", "torch.int32"),
+                page_size_bytes=fa_page,
+            ),
+        ),
+        raw_tensors=(pool,),
+        gdn_geometry=tp16_geom,
+    )
+    for pool_dict, entry in zip(fp8_manifest.pool_dicts(), fp8_manifest.pools):
         spec = pool_layout.coerce_pool_spec(pool_dict)
         spec.validate()
         assert spec.tag == entry.tag
@@ -1362,8 +1400,157 @@ def test_kimi_manifest_rejects_a_pool_it_cannot_describe(shape, itemsize, dtype,
         kimi_pool_manifest(3, pool=pool)
 
 
-def test_gdn_manifest_rejects_packed_fp8_recurrent_state(monkeypatch):
+def test_gdn_manifest_packed_fp8_separate_and_unified_pools(monkeypatch):
     monkeypatch.setenv("TPU_GDN_RECURRENT_STATE_FORMAT", "fp8")
+
+    # 1. Separate (conv, ssm) caches with int32 carrier (TP16: n_v=4 has 4
+    # trailing scale alignment pad rows that must be omitted from live regions).
+    tp16_geom = rpm.GdnHeadGeometry(
+        local_key_heads=1,
+        local_value_heads=4,
+        key_head_dim=128,
+        value_head_dim=128,
+    )
+    packed_rows_4 = packed_fp8_ssm_rows(4, 128)  # 4*32 + 8 = 136
+    assert packed_rows_4 == 136
+    conv = FakeTensor((8, 3, 1, tp16_geom.conv_dim), 4, dtype="torch.float32")
+    ssm = FakeTensor((8, packed_rows_4, 128), 4, dtype="torch.int32")
+    fa = FakeTensor((64, 128, 1, 4, 256), 1, dtype="torch.float8_e4m3fn")
+    named = {
+        "model.layers.0.linear_attn": (conv, ssm),
+        "model.layers.3.self_attn.attn": fa,
+    }
+    groups = (
+        _fa_group(
+            ["model.layers.3.self_attn.attn"],
+            block_size=1024,
+            num_kv_heads=2,
+            head_size=256,
+        ),
+        _gdn_group(["model.layers.0.linear_attn"]),
+    )
+    manifest = rpm.build_qwen35_pool_manifest(
+        named_kv_caches=named,
+        kv_cache_groups=groups,
+        raw_tensors=(),
+        gdn_geometry=tp16_geom,
+    )
+    _, ssm_entry, _ = manifest.pools
+    assert ssm_entry.tag == rpm.TAG_GDN_SSM
+    assert ssm_entry.dtype_tag == "int32"
+    assert ssm_entry.block_stride_bytes == 136 * 512 == 69_632
+    assert ssm_entry.live_bytes_per_block == 4 * (16_384 + 512) == 67_584
+    assert ssm_entry.regions == (
+        rpm.RegionSpec("gdn_ssm_fp8_data", 0, 16_384, 16_384, 4, 1),
+        rpm.RegionSpec("gdn_ssm_fp8_scales", 65_536, 512, 512, 4, 1),
+    )
+    assert rpm.gdn_state_unit_bytes(manifest) == {
+        "gdn_conv_k": 512,
+        "gdn_conv_q": 512,
+        "gdn_conv_v": 512,
+        "gdn_ssm_fp8_data": 16_384,
+        "gdn_ssm_fp8_scales": 512,
+    }
+
+    # 2. Layer-major unified pool (n_v=4): conv sits after the padded SSM
+    # slot (69,632 B) while SSM's live regions cover only the 4 live heads
+    # (67,584 B) so cross-TP fan-in/fan-out byte totals match exactly.
+    fa_page = 131_072
+    pool = FakeTensor((4 * fa_page,), 1, dtype="torch.float8_e4m3fn")
+    layer = "model.layers.0.linear_attn"
+    ssm_bytes = pooled_gdn_ssm_state_bytes(
+        num_v_heads=4, head_k_dim=128, head_v_dim=128, recurrent_state_format="fp8"
+    )
+    conv_bytes = pooled_gdn_conv_state_bytes(kernel_size=4, conv_dim=tp16_geom.conv_dim)
+    unified_groups = (
+        _pooled_gdn_group(
+            [layer],
+            shapes=((3, 1, tp16_geom.conv_dim), (packed_rows_4, 128)),
+            dtypes=("torch.float32", "torch.int32"),
+            page_size_bytes=fa_page,
+        ),
+    )
+    unified_manifest = rpm.build_qwen35_pool_manifest(
+        named_kv_caches={layer: [pool]},
+        kv_cache_groups=unified_groups,
+        raw_tensors=(pool,),
+        gdn_geometry=tp16_geom,
+    )
+    conv_pool, ssm_pool = unified_manifest.pools
+    assert ssm_pool.base_offset_bytes == 0
+    assert ssm_pool.live_bytes_per_block == 67_584
+    assert conv_pool.base_offset_bytes == ssm_bytes == 69_632
+    assert conv_pool.live_bytes_per_block == conv_bytes
+    kernel_plan = derive_pooled_gdn_state_layout(
+        ssm_bytes=ssm_bytes, conv_bytes=conv_bytes, token_bytes=1024
+    )
+    assert conv_pool.base_offset_bytes == kernel_plan.ssm_tokens * 1024
+    rpm.verify_storage_binding(unified_manifest, {layer: [pool]}, raw_tensors=(pool,))
+
+    # 3. Block-major unified pool (2 regions x 4 blocks, n_v=8 -> 135,168 B SSM).
+    bm_geom = rpm.GdnHeadGeometry(
+        local_key_heads=2, local_value_heads=8, key_head_dim=128, value_head_dim=128
+    )
+    bm_page = 262_144
+    bm_pool = FakeTensor((4, 2, 256, 1, 4, 256), 1, dtype="torch.float8_e4m3fn")
+    fa_layers = ["model.layers.1.self_attn.attn", "model.layers.5.self_attn.attn"]
+    gdn_layers = ["model.layers.0.linear_attn", "model.layers.4.linear_attn"]
+    bm_named = {
+        fa_layers[0]: bm_pool,
+        fa_layers[1]: bm_pool,
+        gdn_layers[0]: [bm_pool],
+        gdn_layers[1]: [bm_pool],
+    }
+    bm_groups = (
+        _fa_group(fa_layers, block_size=256, num_kv_heads=2, head_size=256),
+        _pooled_gdn_group(
+            gdn_layers,
+            shapes=((3, 1, bm_geom.conv_dim), (packed_fp8_ssm_rows(8, 128), 128)),
+            dtypes=("torch.float32", "torch.int32"),
+            page_size_bytes=bm_page,
+        ),
+    )
+    bm_layout = types.SimpleNamespace(
+        num_blocks=4,
+        num_pools=2,
+        split=1,
+        pool_index_by_layer={
+            fa_layers[0]: 0,
+            gdn_layers[0]: 0,
+            fa_layers[1]: 1,
+            gdn_layers[1]: 1,
+        },
+    )
+    bm_manifest = rpm.build_qwen35_pool_manifest(
+        named_kv_caches=bm_named,
+        kv_cache_groups=bm_groups,
+        raw_tensors=(bm_pool,),
+        gdn_geometry=bm_geom,
+        mamba_group_ordinal_by_layer={name: 0 for name in gdn_layers},
+        block_major=bm_layout,
+    )
+    by_layer = {(p.tag, p.layer_name): p for p in bm_manifest.pools}
+    bm_ssm_bytes = pooled_gdn_ssm_state_bytes(
+        num_v_heads=8, head_k_dim=128, head_v_dim=128, recurrent_state_format="fp8"
+    )
+    assert bm_ssm_bytes == 135_168
+    for region_idx, gdn_layer in enumerate(gdn_layers):
+        base = region_idx * bm_page
+        ssm_entry = by_layer[(f"{rpm.TAG_GDN_SSM}.g0", gdn_layer)]
+        conv_entry = by_layer[(f"{rpm.TAG_GDN_CONV}.g0", gdn_layer)]
+        assert ssm_entry.base_offset_bytes == base
+        assert ssm_entry.live_bytes_per_block == bm_ssm_bytes
+        assert conv_entry.base_offset_bytes == base + bm_ssm_bytes
+        assert [r.name for r in ssm_entry.regions] == [
+            "gdn_ssm_fp8_data",
+            "gdn_ssm_fp8_scales",
+        ]
+    rpm.verify_storage_binding(bm_manifest, bm_named, raw_tensors=(bm_pool,))
+
+
+def test_gdn_manifest_packed_fp8_rejects_invalid_dtype_or_shape(monkeypatch):
+    monkeypatch.setenv("TPU_GDN_RECURRENT_STATE_FORMAT", "fp8")
+    # 4-D dense SSM shape is rejected when packed FP8 format is active.
     named = _qwen35_materialization(
         fa_shape=(256, 256, 1, 4, 256),
         fa_esz=1,
@@ -1374,7 +1561,7 @@ def test_gdn_manifest_rejects_packed_fp8_recurrent_state(monkeypatch):
         ssm_esz=4,
     )
     groups = _qwen35_groups(named, block_size=4096, num_kv_heads=2, head_size=256)
-    with pytest.raises(rpm.ManifestError, match="TPU_GDN_RECURRENT_STATE_FORMAT='fp8'"):
+    with pytest.raises(rpm.ManifestError, match="packed FP8 SSM state must be"):
         rpm.build_qwen35_pool_manifest(
             named_kv_caches=named,
             kv_cache_groups=groups,
@@ -1382,8 +1569,9 @@ def test_gdn_manifest_rejects_packed_fp8_recurrent_state(monkeypatch):
             gdn_geometry=PCP8_GEOMETRY,
         )
 
+    # Non-int32/uint32 SSM spec dtype is rejected on unified pools.
     pool, bm_named, bm_groups, bm_geometry, bm_layout = _block_major_fixture()
-    with pytest.raises(rpm.ManifestError, match="TPU_GDN_RECURRENT_STATE_FORMAT='fp8'"):
+    with pytest.raises(rpm.ManifestError, match="requires int32 or uint32"):
         rpm.build_qwen35_pool_manifest(
             named_kv_caches=bm_named,
             kv_cache_groups=bm_groups,
@@ -1393,4 +1581,26 @@ def test_gdn_manifest_rejects_packed_fp8_recurrent_state(monkeypatch):
                 name: 0 for name in bm_named if "linear_attn" in name
             },
             block_major=bm_layout,
+        )
+
+    with pytest.raises(rpm.ManifestError, match="require gdn_geometry"):
+        rpm._gdn_ssm_regions(
+            ssm_shape=(4, 264, 128), itemsize=4, recurrent_state_format="fp8"
+        )
+    with pytest.raises(rpm.ManifestError, match="4-byte words"):
+        rpm._gdn_ssm_regions(
+            ssm_shape=(4, 264, 128),
+            itemsize=2,
+            geometry=PCP8_GEOMETRY,
+            recurrent_state_format="fp8",
+        )
+    bad_dv = rpm.GdnHeadGeometry(
+        local_key_heads=2, local_value_heads=8, key_head_dim=128, value_head_dim=64
+    )
+    with pytest.raises(rpm.ManifestError, match="multiple of 128"):
+        rpm._gdn_ssm_regions(
+            ssm_shape=(4, 264, 64),
+            itemsize=4,
+            geometry=bad_dv,
+            recurrent_state_format="fp8",
         )

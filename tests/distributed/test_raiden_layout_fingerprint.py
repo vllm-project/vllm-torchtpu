@@ -527,3 +527,65 @@ def test_glm_stage_without_indexer_fingerprints_like_every_layer():
     assert stage_fp == full_fp
     assert set(full_payload["layouts"]) == {"mla.nope", "mla.rope"}
     assert fingerprint(full)[0] != full_fp
+
+
+def test_fingerprint_distinguishes_packed_fp8_and_ignores_head_sharding(monkeypatch):
+    """Packed FP8 SSM pins both data and scale unit widths across sharding."""
+    monkeypatch.delenv("TPU_GDN_CONV_QK_PAIR_LAYOUT", raising=False)
+    monkeypatch.delenv("TPU_GDN_RECURRENT_STATE_FORMAT", raising=False)
+
+    def _fp8_manifest(*, key_heads: int, value_heads: int):
+        manifest = _manifest()
+        conv_dim = (2 * key_heads + value_heads) * 128
+        row = conv_dim * 4
+        conv = (
+            rpm.RegionSpec("gdn_conv_q", 0, row, 512, 3, key_heads),
+            rpm.RegionSpec("gdn_conv_k", key_heads * 512, row, 512, 3, key_heads),
+            rpm.RegionSpec("gdn_conv_v", 2 * key_heads * 512, row, 512, 3, value_heads),
+        )
+        ssm = (
+            rpm.RegionSpec("gdn_ssm_fp8_data", 0, 16_384, 16_384, value_heads),
+            rpm.RegionSpec(
+                "gdn_ssm_fp8_scales", value_heads * 16_384, 512, 512, value_heads
+            ),
+        )
+        for tag, regions in (("gdn.conv.g0", conv), ("gdn.ssm.g0", ssm)):
+            manifest.pools.append(
+                rpm.PoolEntry(
+                    tag=tag,
+                    layer_name="model.layers.0.linear_attn",
+                    storage_index=0,
+                    base_offset_bytes=0,
+                    block_stride_bytes=4096 * 1024,
+                    num_blocks=16,
+                    regions=regions,
+                    dtype_tag="int32" if tag.startswith("gdn.ssm") else "float32",
+                )
+            )
+        return manifest
+
+    getter = lambda _t: ([4, 3, 2, 1, 0], [[4, 128], [4, 1]], 0)  # noqa: E731
+    version = lambda _p: "unused"  # noqa: E731
+
+    fp_f32, _ = _measure_gdn(ssm_itemsize=4)
+    fp_bf16, _ = _measure_gdn(ssm_itemsize=2)
+    fp_fp8_tp8, payload_tp8 = rlf.measured_fa_layout_fingerprint(
+        _fp8_manifest(key_heads=2, value_heads=8),
+        layout_getter=getter,
+        package_version=version,
+    )
+    fp_fp8_tp2, payload_tp2 = rlf.measured_fa_layout_fingerprint(
+        _fp8_manifest(key_heads=8, value_heads=32),
+        layout_getter=getter,
+        package_version=version,
+    )
+    assert payload_tp8 == payload_tp2
+    assert fp_fp8_tp8 == fp_fp8_tp2
+    assert payload_tp8["gdn_state_unit_bytes"] == {
+        "gdn_conv_k": 512,
+        "gdn_conv_q": 512,
+        "gdn_conv_v": 512,
+        "gdn_ssm_fp8_data": 16_384,
+        "gdn_ssm_fp8_scales": 512,
+    }
+    assert len({fp_f32, fp_bf16, fp_fp8_tp8}) == 3

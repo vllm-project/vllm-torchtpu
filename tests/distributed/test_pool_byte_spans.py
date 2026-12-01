@@ -494,6 +494,100 @@ def test_gdn_subtoken_ssm_shard_rejected():
         raise AssertionError("sub-token SSM shard was accepted")
 
 
+def test_gdn_packed_fp8_ssm_shards_reassemble_data_and_scales():
+    head_data = 16_384
+    head_scale = 512
+    for parallelism, local_heads in ((4, 8), (4, 4)):
+        local_data = local_heads * head_data
+        local_scales = local_heads * head_scale
+        regions = (
+            RegionSpec("gdn_ssm_fp8_data", 0, head_data, head_data, local_heads),
+            RegionSpec(
+                "gdn_ssm_fp8_scales", local_data, head_scale, head_scale, local_heads
+            ),
+        )
+        destination = bytearray(parallelism * (local_data + local_scales))
+        expected_data = bytearray()
+        expected_scales = bytearray()
+        for rank in range(parallelism):
+            rank_data = bytes([(rank * 17 + 1) % 256]) * local_data
+            rank_scales = bytes([(rank * 29 + 3) % 256]) * local_scales
+            expected_data.extend(rank_data)
+            expected_scales.extend(rank_scales)
+            # Include trailing 8-row alignment pad bytes on source when
+            # local_heads % 8 != 0 to confirm they are never read.
+            pad_heads = ((local_heads + 7) // 8) * 8 - local_heads
+            source = rank_data + rank_scales + (b"\xff" * (pad_heads * head_scale))
+            registration = lower_gdn_state_shard_spans(
+                tag="gdn.ssm.g0",
+                block_id=11,
+                transfer_rank=rank,
+                parallelism=parallelism,
+                regions=regions,
+            )
+            assert registration.spans == (
+                PoolByteSpan(0, 0, 0, rank * local_data, local_data),
+                PoolByteSpan(
+                    0,
+                    local_data,
+                    0,
+                    parallelism * local_data + rank * local_scales,
+                    local_scales,
+                ),
+            )
+            assert registration.declared_bytes == local_data + local_scales
+            _copy_registration(destination, source, registration)
+        assert destination == expected_data + expected_scales
+
+
+def test_gdn_packed_fp8_ssm_alignment_and_layout_validation():
+    # Single head has 512 B scales: valid at 512 B granule, rejected at 1024 B.
+    one_head_regions = (
+        RegionSpec("gdn_ssm_fp8_data", 0, 16_384, 16_384, 1),
+        RegionSpec("gdn_ssm_fp8_scales", 16_384, 512, 512, 1),
+    )
+    reg_512 = lower_gdn_state_shard_spans(
+        tag="gdn.ssm.g0",
+        block_id=0,
+        transfer_rank=1,
+        parallelism=2,
+        regions=one_head_regions,
+        physical_granule_bytes=512,
+    )
+    assert reg_512.declared_bytes == 16_896
+    try:
+        lower_gdn_state_shard_spans(
+            tag="gdn.ssm.g0",
+            block_id=0,
+            transfer_rank=0,
+            parallelism=2,
+            regions=one_head_regions,
+            physical_granule_bytes=1024,
+        )
+    except ValueError as exc:
+        assert "whole physical tokens" in str(exc)
+    else:
+        raise AssertionError("sub-token packed FP8 scales were accepted")
+
+    # Mismatched head count or gap between data and scales is rejected.
+    bad_regions = (
+        RegionSpec("gdn_ssm_fp8_data", 0, 16_384, 16_384, 4),
+        RegionSpec("gdn_ssm_fp8_scales", 4 * 16_384 + 1024, 512, 512, 4),
+    )
+    try:
+        lower_gdn_state_shard_spans(
+            tag="gdn.ssm.g0",
+            block_id=0,
+            transfer_rank=0,
+            parallelism=2,
+            regions=bad_regions,
+        )
+    except ValueError as exc:
+        assert "dense head-major" in str(exc)
+    else:
+        raise AssertionError("non-dense packed FP8 SSM layout was accepted")
+
+
 def test_gdn_lowering_rejects_unknown_conv_vocabulary():
     try:
         lower_gdn_state_shard_spans(
