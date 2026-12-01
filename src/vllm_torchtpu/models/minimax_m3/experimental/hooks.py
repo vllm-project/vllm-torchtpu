@@ -13,11 +13,9 @@
 # limitations under the License.
 """MiniMax M3 config checks: what the TPU implementation supports."""
 
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING
 
 from vllm.model_executor.models.config import VerifyAndUpdateConfig
-
-from vllm_torchtpu.models.minimax_m3.experimental import plan
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -28,9 +26,10 @@ _INDEXER_DTYPE_BY_KV_CACHE_DTYPE = {
     "bfloat16": "bf16",
     "fp8": "fp8",
     "fp8_e4m3": "fp8",
+    # 4-bit MSA caches (`kernels.msa_fp4`): the index keys are 4-bit too;
+    # indexer_kv_dtype must stay "auto" (no --attention-config entry).
+    "int4_per_token_head": "int4_per_token_head",
 }
-# The indexer dtype naming of 4-bit MSA caches (model plan slot msa_cache).
-_INT4_INDEXER_DTYPE = "int4_per_token_head"
 
 
 class TPUMiniMaxM3Config(VerifyAndUpdateConfig):
@@ -74,15 +73,7 @@ class TPUMiniMaxM3Config(VerifyAndUpdateConfig):
                 f"{sorted(_INDEXER_DTYPE_BY_KV_CACHE_DTYPE)}, got "
                 f"{cache_config.cache_dtype!r}."
             )
-        int4 = plan.selected(vllm_config, "msa_cache")
-        if int4:
-            # 4-bit MSA caches (`kernels.msa_fp4`): the index keys are 4-bit
-            # too; indexer_kv_dtype must stay "auto" (no --attention-config
-            # entry).
-            kv_dtype = _INT4_INDEXER_DTYPE
-        indexer_dtype = vllm_config.attention_config.resolve_indexer_kv_dtype(
-            cast(Any, kv_dtype)
-        )
+        indexer_dtype = vllm_config.attention_config.resolve_indexer_kv_dtype(kv_dtype)
         if indexer_dtype not in (kv_dtype, "fp8_e4m3" if kv_dtype == "fp8" else None):
             # TODO(minimax-m3): an index-key dtype independent of the KV cache.
             raise NotImplementedError(
@@ -90,7 +81,7 @@ class TPUMiniMaxM3Config(VerifyAndUpdateConfig):
                 f"({kv_dtype}); "
                 + (
                     "leave indexer_kv_dtype unset"
-                    if int4
+                    if kv_dtype == "int4_per_token_head"
                     else f"set indexer_kv_dtype to {kv_dtype!r}"
                 )
                 + f" in --attention-config, got {indexer_dtype!r}."

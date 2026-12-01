@@ -21,17 +21,21 @@ runs over the selected blocks only (`msa_attention.msa_sparse_attention`).
 """
 
 import functools
-from typing import Any
+from collections.abc import Sequence
 
 import jax
 import jax.numpy as jnp
 
+from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.minimax_m3.experimental.kernels import (
     msa_attention,
     msa_fp4,
     msa_indexer,
     msa_select,
     msa_write,
+)
+from vllm_torchtpu.models.minimax_m3.experimental.kernels import (
+    page_table as page_table_lib,
 )
 
 _DROPPED_PAGE = 2**30
@@ -46,8 +50,9 @@ def token_positions(
         cu_q_lens[1:], tok, side="right", method="compare_all"
     ).astype(jnp.int32)
     seq_id = jnp.minimum(seq_id, seq_lens.shape[0] - 1)
-    q_len = cu_q_lens[seq_id + 1] - cu_q_lens[seq_id]
-    pos = seq_lens[seq_id] - q_len + (tok - cu_q_lens[seq_id])
+    start = msa_indexer.lookup(cu_q_lens, seq_id)
+    q_len = msa_indexer.lookup(cu_q_lens, seq_id + 1) - start
+    pos = msa_indexer.lookup(seq_lens, seq_id) - q_len + (tok - start)
     valid = tok < cu_q_lens[-1]
     return seq_id, jnp.where(valid, pos, 0), valid
 
@@ -93,6 +98,48 @@ def write_rows_xla(
     )
 
 
+def write_caches(
+    targets: Sequence[msa_write.Rows | msa_write.SlotValues],
+    pages: jax.Array,
+    pos: jax.Array,
+    *,
+    max_num_seqs: int | None = None,
+    interpret: bool = False,
+) -> list[jax.Array]:
+    """Write one row (or slot values) per token into each packed cache of
+    `targets` in one `msa_write.write_runs` call; only the pages that
+    receive rows are rewritten. A request's tokens must be consecutive with
+    consecutive positions. `max_num_seqs` bounds the requests in the batch
+    (default: one per token)."""
+    num_tokens = pages.shape[0]
+    block_size = page_size(targets[0].cache)
+    max_runs = msa_write.max_write_runs(
+        num_tokens,
+        num_tokens if max_num_seqs is None else max_num_seqs,
+        block_size,
+    )
+    targets = [
+        t
+        if isinstance(t, msa_write.SlotValues) or msa_fp4.is_fp4(t.cache)
+        else t._replace(rows=_cache_rows(t.cache, t.rows))
+        for t in targets
+    ]
+    return msa_write.write_runs(
+        targets,
+        pages,
+        pos % block_size,
+        max_runs=max_runs,
+        interpret=interpret,
+        runs_in_kernel=_runs_in_kernel(num_tokens),
+    )
+
+
+def _runs_in_kernel(num_tokens: int) -> bool:
+    from vllm_torchtpu.models.minimax_m3.experimental import envs
+
+    return 0 < num_tokens <= envs.TPU_MINIMAX_M3_MSA_WRITE_RUNS_IN_KERNEL_MAX_TOKENS
+
+
 def write_rows(
     cache: jax.Array,
     rows: jax.Array,
@@ -103,29 +150,16 @@ def write_rows(
     scales: jax.Array | None = None,
     interpret: bool = False,
 ) -> jax.Array:
-    """Write one row per token into a packed ``[pages, S / p, p, W]`` cache.
-
-    Only the pages that receive rows are rewritten (`msa_write`). A request's
-    tokens must be consecutive with consecutive positions. `max_num_seqs`
-    bounds the requests in the batch (default: one per token).
-    """
-    num_tokens = rows.shape[0]
-    max_runs = msa_write.max_write_runs(
-        num_tokens,
-        num_tokens if max_num_seqs is None else max_num_seqs,
-        page_size(cache),
-    )
-    fp4 = msa_fp4.is_fp4(cache)
-    return msa_write.write_rows(
-        cache,
-        rows if fp4 else _cache_rows(cache, rows),
+    """`write_caches` of one cache (`msa_write.Rows`: `scales` only for a
+    4-bit cache with folded scales)."""
+    bits = 4 if msa_fp4.is_fp4(cache) else None
+    return write_caches(
+        [msa_write.Rows(cache, rows, bits, scales)],
         pages,
-        pos % page_size(cache),
-        max_runs=max_runs,
-        bits=4 if fp4 else None,
+        pos,
+        max_num_seqs=max_num_seqs,
         interpret=interpret,
-        **({} if scales is None else {"scales": scales}),
-    )
+    )[0]
 
 
 def write_fp4(
@@ -142,76 +176,55 @@ def write_fp4(
     interpret: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Rotate, quantize and write one step's K/V (``[T, G, D]``) and index keys
-    (``[T, D]``) into 4-bit caches and their scale page (`msa_fp4`), all three
-    in one kernel (`msa_write.write_fp4_caches`) at the step's `pages` and
-    `pos` (as `write_rows`).
+    (``[T, D]``) into 4-bit caches and their scale page (`msa_fp4`), in one
+    `write_caches` call.
 
     Scale-page rows ``2h`` / ``2h + 1`` hold the K / V scales of head ``h``;
     the index-key scales are folded into the index pages' last word row
-    (`msa_fp4.scales_in_page`).
+    (`msa_fp4.scales_in_page`). A `msa_fp4.SharedScales` view writes rows
+    ``row0 + 2h`` / ``row0 + 2h + 1`` and comes back as a view.
     """
     num_tokens, num_heads, _ = k.shape
+    scale_pages, row0 = msa_fp4.split_scales(scale_cache)
+    block_size = page_size(kv_cache)
+    if _runs_in_kernel(num_tokens) and msa_write.fp4_fits(
+        kv_cache, scale_pages, row0, k, v, index_k
+    ):  # rotate and quantize in the write kernel
+        kv_cache, index_cache, scale_cache = msa_write.write_fp4_runs(
+            kv_cache,
+            index_cache,
+            scale_pages,
+            row0,
+            k,
+            v,
+            index_k,
+            pages,
+            pos % block_size,
+            max_runs=msa_write.max_write_runs(
+                num_tokens,
+                num_tokens if max_num_seqs is None else max_num_seqs,
+                block_size,
+            ),
+            interpret=interpret,
+        )
+        return kv_cache, index_cache, msa_fp4.with_row0(scale_cache, row0)
     k_nib, k_scale = msa_fp4.quantize(msa_fp4.rotate_keys(k))
     v_nib, v_scale = msa_fp4.quantize(msa_fp4.rotate_keys(v))
     i_nib, i_scale = msa_fp4.quantize(msa_fp4.rotate_keys(index_k))
+    kv_rows = jnp.concatenate([k_nib, v_nib], axis=-1).reshape(num_tokens, -1)
     scales = jnp.stack([k_scale, v_scale], axis=-1).reshape(num_tokens, -1)  # [T, 2G]
-    block_size = page_size(kv_cache)
-    return msa_write.write_fp4_caches(
-        kv_cache,
-        index_cache,
-        scale_cache,
-        jnp.concatenate([k_nib, v_nib], axis=-1).reshape(num_tokens, -1),
-        i_nib,
-        i_scale,
-        scales,
+    kv_cache, index_cache, scale_cache = write_caches(
+        [
+            msa_write.Rows(kv_cache, kv_rows, 4),
+            msa_write.Rows(index_cache, i_nib, 4, i_scale),
+            msa_write.SlotValues(scale_pages, scales, row0),
+        ],
         pages,
-        pos % block_size,
-        max_runs=_max_runs(num_tokens, max_num_seqs, block_size),
+        pos,
+        max_num_seqs=max_num_seqs,
         interpret=interpret,
     )
-
-
-def write_kv_and_index(
-    kv_cache: jax.Array,
-    index_cache: jax.Array,
-    kv_rows: jax.Array,
-    index_rows: jax.Array,
-    pages: jax.Array,
-    pos: jax.Array,
-    *,
-    max_num_seqs: int | None = None,
-    interpret: bool = False,
-) -> tuple[jax.Array, jax.Array]:
-    """`write_rows` of the K/V and the index rows in one kernel
-    (`msa_write.write_rows_many`)."""
-    block_size = page_size(kv_cache)
-    fp4 = msa_fp4.is_fp4(kv_cache)
-    if fp4 != msa_fp4.is_fp4(index_cache):  # one bit width per kernel
-        write = functools.partial(
-            write_rows,
-            pages=pages,
-            pos=pos,
-            max_num_seqs=max_num_seqs,
-            interpret=interpret,
-        )
-        return write(kv_cache, kv_rows), write(index_cache, index_rows)
-    return msa_write.write_rows_many(
-        (kv_cache, index_cache),
-        (kv_rows, index_rows)
-        if fp4
-        else (_cache_rows(kv_cache, kv_rows), _cache_rows(index_cache, index_rows)),
-        pages,
-        pos % block_size,
-        max_runs=_max_runs(kv_rows.shape[0], max_num_seqs, block_size),
-        bits=4 if fp4 else None,
-        interpret=interpret,
-    )
-
-
-def _max_runs(num_tokens: int, max_num_seqs: int | None, block_size: int) -> int:
-    return msa_write.max_write_runs(
-        num_tokens, num_tokens if max_num_seqs is None else max_num_seqs, block_size
-    )
+    return kv_cache, index_cache, msa_fp4.with_row0(scale_cache, row0)
 
 
 def sparse_attention(
@@ -261,7 +274,7 @@ def sparse_attention(
             else msa_attention.DEFAULT_BLOCK_Q
         ),
         pages_per_step=msa_attention.DEFAULT_PAGES_PER_STEP,
-        page_table=block_tables_2d.reshape(-1),
+        page_table=page_table_lib.prefetch(block_tables_2d, kv_cache.shape[0]),
         interpret=interpret,
         **_fp4_attention_kwargs(scale_cache),
     )
@@ -272,7 +285,8 @@ def _fp4_attention_kwargs(scale_cache: jax.Array | None) -> dict:
     head per call, its K / V scales in scale-page rows 0 / 1."""
     if scale_cache is None:
         return {}
-    return dict(scale_cache=scale_cache, k_scale_row=0, v_scale_row=1)
+    pages, row0 = msa_fp4.split_scales(scale_cache)  # row0: a shared page's
+    return dict(scale_cache=pages, k_scale_row=row0, v_scale_row=row0 + 1)
 
 
 def _select_and_attend(
@@ -320,10 +334,10 @@ def _select_and_attend(
 _DECODE_ROWS = 8
 
 
-def block_score_options(index_heads: int = 1) -> dict[str, Any]:
+def block_score_options(index_heads: int = 1) -> dict[str, int]:
     """The tile sizes the MSA forward scores blocks with, for query rows that
-    fold `index_heads` heads per token. A folded 4-bit decode tile holds one
-    request's rows: its transposed scoring costs per tile row, and 32-row
+    fold `index_heads` heads per token. A transposed (folded 4-bit or fp8)
+    decode tile holds one request's rows: its scoring costs per tile row, and 32-row
     tiles for one head's 8 rows ran the c48 / c64 DCP 2 decode indexer 7%
     slower, bit-identical results (bench j-74f8b992)."""
     return dict(
@@ -331,7 +345,7 @@ def block_score_options(index_heads: int = 1) -> dict[str, Any]:
         large_block_q=msa_indexer.DEFAULT_LARGE_BLOCK_Q,
         pages_per_step=msa_indexer.DEFAULT_PAGES_PER_STEP,
         small_pages_per_step=msa_indexer.DEFAULT_SMALL_PAGES_PER_STEP,
-        folded_tile_q=min(_DECODE_ROWS * index_heads, msa_indexer.DEFAULT_BLOCK_Q),
+        transposed_tile_q=min(_DECODE_ROWS * index_heads, msa_indexer.DEFAULT_BLOCK_Q),
     )
 
 
@@ -346,9 +360,11 @@ def _block_scores(
     scale_cache=None,
     scale_row=None,
     index_heads=1,
+    row_order=None,
 ):
     """`index_q` must already be rotated for a 4-bit cache; its rows fold
     `index_heads` heads per token (`block_score_options`)."""
+    extra = {} if row_order is None else {"row_order": row_order}
     return msa_indexer.block_scores(
         index_q,
         index_cache,
@@ -360,6 +376,7 @@ def _block_scores(
         scale_cache=scale_cache,
         scale_row=scale_row,
         interpret=interpret,
+        **extra,
     )
 
 
@@ -418,11 +435,11 @@ def msa_forward(
         q = msa_fp4.rotate_queries(q)
         index_q = msa_fp4.rotate_queries(index_q)
     else:
-        kv_cache, index_cache = write_kv_and_index(
-            kv_cache,
-            index_cache,
-            jnp.concatenate([k, v], axis=-1)[:, 0],
-            index_k,
+        kv_cache, index_cache = write_caches(
+            [
+                msa_write.Rows(kv_cache, jnp.concatenate([k, v], axis=-1)[:, 0]),
+                msa_write.Rows(index_cache, index_k),
+            ],
             pages,
             pos,
             max_num_seqs=max_num_seqs,
@@ -457,9 +474,55 @@ def msa_forward(
         scale_cache=scale_cache,
     )
     if fp4:
-        assert scale_cache is not None
         return kv_cache, index_cache, scale_cache, msa_fp4.unrotate_output(out)
     return kv_cache, index_cache, out
+
+
+# Index-cache sharding over the tensor-parallel group. Rank r of S keeps the
+# index keys of the tokens at positions p with p % S == r, so its index cache
+# holds block_size / S tokens per page. A block's score is a max over its
+# tokens, so the max over ranks of each rank's per-page max is the exact
+# block score. Every rank scores all S index heads on its keys; one
+# all-to-all (outside JAX) brings each rank the S partials of its own head.
+
+
+def write_index_shard(
+    index_cache: jax.Array,
+    index_k: jax.Array,
+    pages: jax.Array,
+    pos: jax.Array,
+    valid: jax.Array,
+    *,
+    rank: int,
+    shards: int,
+    max_num_seqs: int,
+    interpret: bool = False,
+) -> jax.Array:
+    """Write the index keys of this rank's tokens into its shard cache.
+
+    The token at position ``p`` (``p % shards == rank``) lands at slot
+    ``(p % block_size) // shards`` of its page. This rank's tokens are first
+    compacted, so a request's rows stay consecutive with consecutive slots,
+    as `msa_write.write_rows` needs.
+    """
+    num_tokens = index_k.shape[0]
+    shard_page = page_size(index_cache)
+    block_size = shard_page * shards
+    # A request of q tokens owns at most ceil(q / shards) of them.
+    size = min(num_tokens, num_tokens // shards + max_num_seqs)
+    (idx,) = jnp.nonzero(
+        valid & (pos % shards == rank), size=size, fill_value=num_tokens
+    )
+    take = jnp.minimum(idx, num_tokens - 1)
+    own_pages = jnp.where(idx < num_tokens, pages[take], _DROPPED_PAGE)
+    return msa_write.write_rows(
+        index_cache,
+        _cache_rows(index_cache, index_k[take]),
+        own_pages,
+        (pos[take] % block_size) // shards,
+        max_runs=msa_write.max_write_runs(size, max_num_seqs, shard_page),
+        interpret=interpret,
+    )
 
 
 def fold_index_heads(
@@ -471,23 +534,70 @@ def fold_index_heads(
     num_tokens, num_heads, head_dim = index_q.shape
     seq_id, _, valid = token_positions(num_tokens, seq_lens, cu_q_lens)
     tok = jnp.arange(num_tokens, dtype=jnp.int32)
-    q_len = cu_q_lens[seq_id + 1] - cu_q_lens[seq_id]
+    # ``lookup``: per-row reads of the small cu table by a one-hot sum. A
+    # plain ``cu[idx]`` lowers to a compare/select chain over one scalar
+    # operand per table entry: four such fusions cost ~17 us each in the c64
+    # decode indexer (T 256, 33 entries; profile j-e26f1497).
+    if "lookup" in index_fold_opt():
+        cu = functools.partial(msa_indexer.lookup, cu_q_lens)
+    else:
+        cu = cu_q_lens.__getitem__
+    cu_seq = cu(seq_id)
+    q_len = cu(seq_id + 1) - cu_seq
     head = jnp.arange(num_heads, dtype=jnp.int32)[:, None]
     num_real = cu_q_lens[-1]
     rows = jnp.where(
         valid[None],
-        num_heads * cu_q_lens[seq_id][None]
-        + head * q_len[None]
-        + (tok - cu_q_lens[seq_id])[None],
+        num_heads * cu_seq[None] + head * q_len[None] + (tok - cu_seq)[None],
         # Padding tokens after the last request, one unique row each.
         num_heads * num_real + head * (num_tokens - num_real) + (tok - num_real)[None],
     )
+    if "gather" in index_fold_opt():
+        # The same rows by a gather: row r's (head, token), inverted from the
+        # layout above (a scatter of the rows cost ~4 us per layer at c64).
+        r = jnp.arange(num_heads * num_tokens, dtype=jnp.int32)
+        req = jnp.minimum(
+            jnp.searchsorted(
+                num_heads * cu_q_lens[1:], r, side="right", method="compare_all"
+            ).astype(jnp.int32),
+            cu_q_lens.shape[0] - 2,
+        )
+        cu_req = cu(req)
+        off = r - num_heads * cu_req
+        r_len = jnp.maximum(cu(req + 1) - cu_req, 1)
+        pad = r >= num_heads * num_real
+        pad_off = r - num_heads * num_real
+        pad_len = jnp.maximum(num_tokens - num_real, 1)
+        src_head = jnp.where(pad, pad_off // pad_len, off // r_len)
+        src_tok = jnp.where(pad, num_real + pad_off % pad_len, cu_req + off % r_len)
+        folded = index_q.reshape(num_tokens * num_heads, head_dim)[
+            src_tok * num_heads + src_head
+        ]
+        return folded, rows
     folded = (
         jnp.zeros((num_heads * num_tokens, head_dim), index_q.dtype)
         .at[rows.reshape(-1)]
         .set(index_q.transpose(1, 0, 2).reshape(-1, head_dim))
     )
     return folded, rows
+
+
+_index_fold_logged = False
+
+
+def index_fold_opt() -> str:
+    """`TPU_MINIMAX_M3_INDEX_FOLD_OPT`: ``gather`` folds the index heads by a
+    gather instead of a scatter, ``compose`` takes the unfolded scores from
+    `block_scores`' own gather, ``lookup`` reads the cu table per row by a
+    one-hot sum; ``+``-joined. Same values either way."""
+    global _index_fold_logged
+    from vllm_torchtpu.models.minimax_m3.experimental import envs
+
+    opt = envs.TPU_MINIMAX_M3_INDEX_FOLD_OPT
+    if opt and not _index_fold_logged:
+        _index_fold_logged = True
+        init_logger(__name__).warning("TPU_MINIMAX_M3_INDEX_FOLD_OPT=%s", opt)
+    return opt
 
 
 def partial_block_scores(
@@ -498,24 +608,29 @@ def partial_block_scores(
     cu_q_lens: jax.Array,
     num_seqs: jax.Array,
     *,
+    shards: int,
     interpret: bool = False,
     scale_cache: jax.Array | None = None,
     scale_row: int | None = None,
 ) -> jax.Array:
-    """``[H, T, P]`` per-page maxima of all ``H`` index heads
-    (``index_q [T, H, D]``). A 4-bit cache takes its scale cache and rotated
-    `index_q`.
+    """``[H, T, P]`` per-page maxima of all ``H`` index heads over this
+    rank's keys (``index_q [T, H, D]``; the cache holds ``1 / shards`` of
+    each page's tokens). A 4-bit cache (unsharded) takes its scale cache and
+    rotated `index_q`.
 
     The heads are folded into each request's query rows (request ``s`` owns
     rows ``[H * cu[s], H * cu[s + 1])`` in (head, token) order), so one
-    `block_scores` call reads the cache's pages once per query tile.
+    `block_scores` call reads the shard's pages once per query tile.
     """
     num_heads = index_q.shape[1]
     folded, rows = fold_index_heads(index_q, seq_lens, cu_q_lens)
+    # block_scores counts a request's pages from its length and the cache's
+    # tokens per page; a shard page holds block_size / shards tokens, so give
+    # it ceil(len / shards) tokens: ceil(ceil(L / S) / (B / S)) = ceil(L / B).
     scores = _block_scores(
         folded[:, None],
         index_cache,
-        seq_lens,
+        -(-seq_lens // shards),
         block_tables,
         num_heads * cu_q_lens,
         num_seqs,
@@ -523,5 +638,106 @@ def partial_block_scores(
         scale_cache,
         scale_row,
         index_heads=num_heads,
+        row_order=rows.reshape(-1) if "compose" in index_fold_opt() else None,
     )
+    if "compose" in index_fold_opt():
+        return scores.reshape(num_heads, -1, scores.shape[-1])
     return scores[rows, 0]
+
+
+def msa_write_and_score_sharded(
+    k: jax.Array,
+    v: jax.Array,
+    index_q: jax.Array,
+    index_k: jax.Array,
+    kv_cache: jax.Array,
+    index_cache: jax.Array,
+    seq_lens: jax.Array,
+    block_tables: jax.Array,
+    cu_q_lens: jax.Array,
+    distribution: jax.Array,
+    *,
+    rank: int,
+    shards: int,
+    interpret: bool = False,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """First half of the sharded forward: write K/V and this rank's index
+    keys, score all heads on them. ``index_q [T, shards, D]`` holds every
+    head (all-gathered). Returns ``(kv_cache, index_cache, partial
+    [shards, T, P])``: rank ``r``'s block scores are the max over ranks of
+    their ``partial[r]``."""
+    num_tokens = k.shape[0]
+    block_size = page_size(kv_cache)
+    max_num_seqs = seq_lens.shape[0]
+    block_tables_2d = block_tables.reshape(max_num_seqs, -1)
+    seq_id, pos, valid = token_positions(num_tokens, seq_lens, cu_q_lens)
+    pages = _token_pages(block_tables_2d, seq_id, pos, valid, block_size)
+    kv_cache = write_rows(
+        kv_cache,
+        jnp.concatenate([k, v], axis=-1)[:, 0],
+        pages,
+        pos,
+        max_num_seqs=max_num_seqs,
+        interpret=interpret,
+    )
+    index_cache = write_index_shard(
+        index_cache,
+        index_k,
+        pages,
+        pos,
+        valid,
+        rank=rank,
+        shards=shards,
+        max_num_seqs=max_num_seqs,
+        interpret=interpret,
+    )
+    partial = partial_block_scores(
+        index_q,
+        index_cache,
+        seq_lens,
+        block_tables,
+        cu_q_lens,
+        distribution[2],
+        shards=shards,
+        interpret=interpret,
+    )
+    return kv_cache, index_cache, partial
+
+
+def msa_attend_sharded(
+    q: jax.Array,
+    kv_cache: jax.Array,
+    scores: jax.Array,
+    seq_lens: jax.Array,
+    block_tables: jax.Array,
+    cu_q_lens: jax.Array,
+    *,
+    sm_scale: float,
+    topk: int,
+    init_blocks: int,
+    local_blocks: int,
+    interpret: bool = False,
+) -> jax.Array:
+    """Second half of the sharded forward: select over the combined
+    ``scores [T, 1, P]`` of this rank's head and attend."""
+    num_tokens = q.shape[0]
+    block_size = page_size(kv_cache)
+    max_num_seqs = seq_lens.shape[0]
+    block_tables_2d = block_tables.reshape(max_num_seqs, -1)
+    seq_id, pos, valid = token_positions(num_tokens, seq_lens, cu_q_lens)
+    pages = _token_pages(block_tables_2d, seq_id, pos, valid, block_size)
+    return _select_and_attend(
+        q,
+        kv_cache,
+        scores,
+        block_tables_2d,
+        seq_id,
+        pos,
+        pages,
+        valid,
+        sm_scale=sm_scale,
+        topk=topk,
+        init_blocks=init_blocks,
+        local_blocks=local_blocks,
+        interpret=interpret,
+    )
