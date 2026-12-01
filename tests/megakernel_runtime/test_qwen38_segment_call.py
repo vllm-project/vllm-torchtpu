@@ -161,7 +161,8 @@ def test_segment_call_matches_reference_and_writes_checkpoints(
             for _ in range(len(w_mk[n]) if isinstance(w_mk[n], tuple) else 1)
         ]
         k = names.index("smalls")
-        flat[k] = flat[k].reshape(-1, 128)
+        if not head:  # a head group's smalls stay [L, 1, S] (`smalls_flat`)
+            flat[k] = flat[k].reshape(-1, 128)
         k = names.index("es")
         flat[k] = flat[k].reshape(-1, *flat[k].shape[-2:])
     flat = [jax.device_put(x, tp) for x in flat]

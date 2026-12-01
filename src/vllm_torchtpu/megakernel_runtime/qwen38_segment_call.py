@@ -87,6 +87,16 @@ def segment_tiles(
 GDN_META = 5
 
 
+def smalls_flat(boundary: bool, head: bool) -> bool:
+    """Whether the torch-boundary operand layout passes "smalls" flat, as
+    `[L * S / 128, 128]` (restored to `[L, 1, S]` in the call, a relayout op every
+    step): segment and MTP tail kernels. A head group's `[L, 1, S]` goes as it is
+    after the boundary's host round trip, like the other f32 operands with a size-1
+    second-minor dim (the expert scales `[L * EW, 1, X]`, the whole step's smalls),
+    which the served whole-step program takes without a copy."""
+    return boundary and not head
+
+
 def _fit(x: Any, n: int) -> Any:
     """First `n` rows of `x`, zero-padded when the runner's array is shorter."""
 
@@ -293,10 +303,9 @@ def build_segment_call(
     fn, _, _, n_w = make_flat_segment_step(
         mesh, spec, ex, extra_outs=(TOP,) if greedy is not None else ()
     )
-    # `flat_smalls`: the packer passed "smalls" as `[L * S / 128, 128]` (no
-    # size-1 tiling dim, so torch_tpu does not re-lay it out on every call).
+    # `flat_smalls`: the packer's boundary layout (`smalls_flat`).
     smalls_at = None
-    if flat_smalls:
+    if smalls_flat(flat_smalls, head):
         flat_names = [n for n, c in fn.weight_layout for _ in range(max(c, 1))]
         smalls_at = flat_names.index("smalls") if "smalls" in flat_names else None
     M, NS = ex.M, B // T_VERIFY

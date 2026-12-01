@@ -36,6 +36,7 @@ from vllm_torchtpu.megakernel.models.qwen38 import Qwen38Geometry
 from vllm_torchtpu.megakernel.ops import rup
 from vllm_torchtpu.megakernel.spec import ModelSpec
 
+from .qwen38_segment_call import smalls_flat
 from .weight_collector import pack_expert_views_layer
 
 
@@ -167,7 +168,8 @@ def pack_segment_operands(
 
     Flattened in `plan.w_names` order. `boundary`: operands torch_tpu would
     re-lay out on every call of the compiled program are passed in a layout it
-    keeps: "smalls" as `[L * S / 128, 128]` (the segment call restores
+    keeps: small operands host round-tripped (no write history), "smalls" of a
+    segment as `[L * S / 128, 128]` (`smalls_flat`; the segment call restores
     `[L, 1, S]` under jit, see `build_segment_call(flat_smalls=True)`), and
     views as fresh tensors (a view keeps its base's device layout).
     `tail` = `(final HC mixer, lm_head, vocab shard)` for a spec with the greedy tail
@@ -263,7 +265,8 @@ def pack_segment_operands(
     out: list[torch.Tensor] = []
     for name in p.w_names:
         if name == "smalls":
-            out.append(smalls.reshape(-1, 128).clone() if boundary else smalls)
+            flat = smalls_flat(boundary, head)
+            out.append(smalls.reshape(-1, 128).clone() if flat else smalls)
         elif name == "final_norm":
             out.append(torch.zeros((1, W), dtype=torch.float32, device=dev))
         elif name in ("e13", "e2"):
