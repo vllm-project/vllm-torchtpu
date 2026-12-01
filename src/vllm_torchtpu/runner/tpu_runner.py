@@ -7608,6 +7608,22 @@ class TPUModelRunner(GPUModelRunner):
                     dummy_top_k, out_topk, out_pure
                 )
                 synchronize_tensors(out_mix)
+                out_topp_only = self.sample_distributed_topp_only(
+                    dummy_hidden,
+                    dummy_temperatures,
+                    dummy_top_k,
+                    dummy_top_p,
+                    pure_temp_u,
+                )
+                synchronize_tensors(out_topp_only)
+                out_topp_gen = self.sample_distributed_topp_general(
+                    dummy_hidden,
+                    dummy_temperatures,
+                    dummy_top_k,
+                    dummy_top_p,
+                    pure_temp_u,
+                )
+                synchronize_tensors(out_topp_gen)
                 logger.info("  -- num_seqs: %d", num_reqs)
 
     def _precompile_structured_decoding(self) -> None:
@@ -9912,6 +9928,52 @@ class TPUModelRunner(GPUModelRunner):
         )
 
     @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    def sample_distributed_topp_only(
+        self,
+        hidden_states: torch.Tensor,
+        temperatures: torch.Tensor,
+        top_k: torch.Tensor,
+        top_p: torch.Tensor,
+        u: torch.Tensor,
+    ) -> torch.Tensor:
+        if self._distributed_sampling_owner is None:
+            raise RuntimeError(
+                "distributed sampling path requires a resolved head owner"
+            )
+        return distributed_sampling_ops.sample_topp_general(
+            self._distributed_sampling_owner,
+            hidden_states,
+            temperatures,
+            top_k,
+            top_p,
+            u,
+            apply_topk=False,
+        )
+
+    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    def sample_distributed_topp_general(
+        self,
+        hidden_states: torch.Tensor,
+        temperatures: torch.Tensor,
+        top_k: torch.Tensor,
+        top_p: torch.Tensor,
+        u: torch.Tensor,
+    ) -> torch.Tensor:
+        if self._distributed_sampling_owner is None:
+            raise RuntimeError(
+                "distributed sampling path requires a resolved head owner"
+            )
+        return distributed_sampling_ops.sample_topp_general(
+            self._distributed_sampling_owner,
+            hidden_states,
+            temperatures,
+            top_k,
+            top_p,
+            u,
+            apply_topk=True,
+        )
+
+    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
     def select_mixed_distributed_tokens(
         self,
         top_k: torch.Tensor,
@@ -9963,6 +10025,22 @@ class TPUModelRunner(GPUModelRunner):
         if mode is modes.PURE_TEMP:
             return self.sample_distributed_pure_temp(
                 sample_hidden_states, temperatures, _draw_u(modes.PURE_TEMP)
+            )
+        if mode is modes.TOPP_ONLY:
+            return self.sample_distributed_topp_only(
+                sample_hidden_states,
+                temperatures,
+                top_k,
+                top_p,
+                _draw_u(modes.TOPP_ONLY),
+            )
+        if mode is modes.TOPP_GENERAL:
+            return self.sample_distributed_topp_general(
+                sample_hidden_states,
+                temperatures,
+                top_k,
+                top_p,
+                _draw_u(modes.TOPP_GENERAL),
             )
         topk_tokens = self.sample_distributed_topk_topp(
             sample_hidden_states,
