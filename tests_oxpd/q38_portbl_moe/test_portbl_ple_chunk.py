@@ -5,7 +5,7 @@ already on v8, byte-identical to his; default 8 = 12 sequential gathers at 96 ro
 VLLM_TPU_PLE_LOOKUP_CHUNK_MIN_ROWS: with 80, lookups of fewer than 80 tokens (the D14 megakernel buckets, at most 64 rows,
 which call the same lookup from forward_wholestep's apply_ple) keep today's 8-token program.
 
-Harness (CPU): the REAL decode lookup. ``ResidentPLETable._finish_storage`` (models/qwen4_exp/ple_storage.py, run on a
+Harness (CPU): the REAL decode lookup. ``ResidentPLETable._finish_storage`` (models/vllm/qwen4_exp/ple_storage.py, run on a
 stand-in table object) reads the env and calls the lookup builder; the arguments it passes then build the op with the real
 ``layers/adapter/custom_ops/ple_op.build_raw_lookup_op`` (torch_tpu's jax_op replaced by a recorder that keeps the JAX
 function, which is what the TPU op runs), and that function runs under jax.jit on CPU. Served per-token structure: 16
@@ -84,7 +84,7 @@ def _set_env(monkeypatch, on: bool) -> None:
 
 def _finish_storage(monkeypatch):
     """Runs the real ResidentPLETable._finish_storage on a stand-in; returns the builder call it made and the op."""
-    from vllm_torchtpu.models.qwen4_exp import ple_storage
+    from vllm_torchtpu.models.vllm.qwen4_exp import ple_storage
 
     calls = []
 

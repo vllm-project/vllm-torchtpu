@@ -623,7 +623,7 @@ def test_l47f_forward_wholestep_skips_the_stock_layer47(fold):
     """`Qwen4ExpBackbone.forward_wholestep`: fold off -> layer 47's stock HC mix, `attend` and the last segment kernel run
     on the whole step's output; on (`whole.l47f`) -> none of them, the final HC mixer gets the whole step's output, and
     the MTP hidden (`emit_mtp_hidden`) is that output."""
-    from vllm_torchtpu.models.qwen4_exp import model as m
+    from vllm_torchtpu.models.vllm.qwen4_exp import model as m
 
     calls: list = []
     H = 4

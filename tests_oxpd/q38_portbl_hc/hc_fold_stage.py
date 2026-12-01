@@ -34,8 +34,8 @@ from torch import nn
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.kernels.qwen4_exp import hc_decode
-from vllm_torchtpu.models.qwen4_exp import hyperconnection as hcmod
-from vllm_torchtpu.models.qwen4_exp import model as M
+from vllm_torchtpu.models.vllm.qwen4_exp import hyperconnection as hcmod
+from vllm_torchtpu.models.vllm.qwen4_exp import model as M
 
 HC = 4
 DIMS = {"real": dict(hidden=2560, lowrank=320), "small": dict(hidden=128, lowrank=32)}

@@ -57,9 +57,9 @@ def producer_plan(cfg):
         get_kv_cache_groups,
     )
 
-    from vllm_torchtpu.models.qwen4_exp import pd_staging
-    from vllm_torchtpu.models.qwen4_exp.config import ensure_kv_group_size_rule
-    from vllm_torchtpu.models.qwen4_exp.pool_layout import pooled_cache_specs
+    from vllm_torchtpu.models.vllm.qwen4_exp import pd_staging
+    from vllm_torchtpu.models.vllm.qwen4_exp.config import ensure_kv_group_size_rule
+    from vllm_torchtpu.models.vllm.qwen4_exp.pool_layout import pooled_cache_specs
 
     ensure_kv_group_size_rule()
     layout_cfg, tp, dcp, pack, cacheable = pd_staging.producer_geometry(cfg)
@@ -281,7 +281,7 @@ def _producer_connector(cfg_kvc):
     from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 
     from tests.distributed.test_tpu_connector import _make_vllm_config
-    from vllm_torchtpu.models.qwen4_exp.pd_connector import Qwen4ExpRaidenConnector
+    from vllm_torchtpu.models.vllm.qwen4_exp.pd_connector import Qwen4ExpRaidenConnector
 
     vcfg = _make_vllm_config(tp_size=1, is_producer=True, pp_size=8)
     vcfg.cache_config.enable_prefix_caching = True
@@ -328,7 +328,7 @@ def test_preempted_producer_resumes_holding_its_new_hit_and_publishes_it(on, mon
     another request cached meanwhile. The hold skips the resumed hit; the
     producer publishes that hit (not the first) and the matching skip, keeps
     the null blocks in the send's tables, and the send is not refused."""
-    from vllm_torchtpu.models.qwen4_exp.pd_staging import (
+    from vllm_torchtpu.models.vllm.qwen4_exp.pd_staging import (
         PRODUCER_DRAFT_SKIP_PARAM,
         PRODUCER_HIT_PARAM,
         published_hit_tokens,
@@ -391,7 +391,7 @@ def test_a_skip_above_the_hit_is_counted_and_published():
     hit it publishes (it cannot be by construction), so the decode zero-fills
     up to it (pd_staging.published_hit_tokens; the landing test checks the
     bytes)."""
-    from vllm_torchtpu.models.qwen4_exp.pd_staging import (
+    from vllm_torchtpu.models.vllm.qwen4_exp.pd_staging import (
         PRODUCER_DRAFT_SKIP_PARAM,
         PRODUCER_HIT_PARAM,
         published_hit_tokens,
@@ -416,7 +416,7 @@ def test_a_skip_above_the_hit_is_counted_and_published():
 
 
 def test_published_hit_takes_the_larger_of_the_hit_and_the_skip():
-    from vllm_torchtpu.models.qwen4_exp.pd_staging import (
+    from vllm_torchtpu.models.vllm.qwen4_exp.pd_staging import (
         PRODUCER_DRAFT_SKIP_PARAM as S,
         PRODUCER_HIT_PARAM as H,
         published_hit_tokens,
@@ -431,7 +431,7 @@ def test_published_hit_takes_the_larger_of_the_hit_and_the_skip():
 
 
 def test_held_ordinals_keep_every_destination_and_read_only_live_pages():
-    from vllm_torchtpu.models.qwen4_exp import pd_route
+    from vllm_torchtpu.models.vllm.qwen4_exp import pd_route
 
     assert [pd_route.held_ordinal(p, 2) for p in range(5)] == [0, 0, 0, 1, 2]
     assert [pd_route.held_ordinal(p, 0) for p in range(3)] == [0, 1, 2]
@@ -505,7 +505,7 @@ def test_disabling_the_eagle_block_drop_raises_the_hit_and_the_hold_by_exactly_o
     publishes a hit and a skip one block higher. Nothing else changes: the
     target's tables above the hit and the draft's live blocks above it are
     allocated alike."""
-    from vllm_torchtpu.models.qwen4_exp.pd_staging import (
+    from vllm_torchtpu.models.vllm.qwen4_exp.pd_staging import (
         PRODUCER_DRAFT_SKIP_PARAM,
         PRODUCER_HIT_PARAM,
     )
@@ -561,7 +561,7 @@ def test_held_groups_survive_the_pipeline_stage_projection():
         generate_scheduler_kv_cache_config,
     )
 
-    from vllm_torchtpu.models.qwen4_exp.pd_staging import (
+    from vllm_torchtpu.models.vllm.qwen4_exp.pd_staging import (
         PRODUCER_DRAFT_SKIP_PARAM,
         PRODUCER_HIT_PARAM,
         draft_hold_group_indices,

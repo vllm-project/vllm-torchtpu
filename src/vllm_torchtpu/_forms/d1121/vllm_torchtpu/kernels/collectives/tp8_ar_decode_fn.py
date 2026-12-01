@@ -36,12 +36,15 @@ def mode() -> str:
 
 
 def max_rows() -> int:
+    """The H8 row cap: ``h8.MAX_ROWS`` (256) when VLLM_TPU_DECODE_TP_AR_MAX_ROWS is unset or empty; else a multiple of
+    16 in [16, ``h8.MAX_ROWS_LIMIT``] (q38 T2B COLLHC: values above 256, up to 384, admit the band rows 288 / 384;
+    unset keeps 256, so the compile factors of an unset key are unchanged). Anything else raises."""
     from vllm_torchtpu.kernels.collectives import tp8_hier_all_reduce as h8
 
     raw = os.environ.get(MAX_ROWS_ENV, "").strip()
     value = int(raw) if raw else h8.MAX_ROWS
-    if not (16 <= value <= h8.MAX_ROWS) or value % 16:
-        raise ValueError(f"{MAX_ROWS_ENV}={raw!r}: a multiple of 16 in [16, {h8.MAX_ROWS}]")
+    if not (16 <= value <= h8.MAX_ROWS_LIMIT) or value % 16:
+        raise ValueError(f"{MAX_ROWS_ENV}={raw!r}: a multiple of 16 in [16, {h8.MAX_ROWS_LIMIT}]")
     return value
 
 
@@ -90,11 +93,15 @@ def local_body(x, *, axis: str, pairs, wire: str, max_rows_: int, interpret=Fals
 
     rows, hidden = x.shape
     run = padded_rows(rows, hidden, x.dtype, max_rows_, pad16_)
+    # q38 T2B COLLHC: the cap reaches the kernel (it re-checks the shape against it; above 256 rows the kernel's own
+    # default would refuse a shape this op admitted).
     if run == rows:
-        return h8.tp8_hier_all_reduce_local(x, axis=axis, pairs=pairs, ag="fwd", wire=wire, interpret=interpret)
+        return h8.tp8_hier_all_reduce_local(x, axis=axis, pairs=pairs, ag="fwd", wire=wire, interpret=interpret,
+                                            max_rows=max_rows_)
     if run:
         xp = jnp.pad(x, ((0, run - rows), (0, 0)))
-        out = h8.tp8_hier_all_reduce_local(xp, axis=axis, pairs=pairs, ag="fwd", wire=wire, interpret=interpret)
+        out = h8.tp8_hier_all_reduce_local(xp, axis=axis, pairs=pairs, ag="fwd", wire=wire, interpret=interpret,
+                                           max_rows=max_rows_)
         return out[:rows]
     return lax.psum(x, axis)
 

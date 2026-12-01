@@ -14,7 +14,7 @@ import pathlib
 import draftcap_flagoff_ast as fo
 from vllm_torchtpu import envs
 from vllm_torchtpu.compilation import tpu_compiler
-from vllm_torchtpu.models.qwen4_exp import mtp
+from vllm_torchtpu.models.vllm.qwen4_exp import mtp
 from vllm_torchtpu.runner import tpu_runner
 from vllm_torchtpu.spec_decode import draft_asm, draft_one, eagle3, mtp_fused_loop
 

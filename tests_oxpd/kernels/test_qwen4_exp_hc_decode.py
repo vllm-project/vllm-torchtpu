@@ -11,7 +11,7 @@ from jax.experimental.pallas import tpu as pltpu
 
 from tests.compilation.dynamo_input_order import parameters_by_first_use
 from vllm_torchtpu.kernels.qwen4_exp.hc_decode import decode_token_tile, hc_decode_mix
-from vllm_torchtpu.models.qwen4_exp.hyperconnection import (
+from vllm_torchtpu.models.vllm.qwen4_exp.hyperconnection import (
     GatedResidual,
     HyperConnectionConfig,
 )

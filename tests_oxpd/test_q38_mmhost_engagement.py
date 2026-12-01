@@ -11,7 +11,7 @@ import numpy as np
 import pytest
 import torch
 
-from tests.models.qwen4_exp_test_utils import q4exp_text_config
+from tests.models.vllm.qwen4_exp_test_utils import q4exp_text_config
 
 
 class _Rec:
@@ -55,8 +55,8 @@ def test_token_padding_reuse_engagement_line(monkeypatch, reuse):
 @pytest.mark.parametrize("functional", [False, True])
 def test_fused_prep_functional_engagement_line(monkeypatch, functional):
     from vllm_torchtpu import envs
-    from vllm_torchtpu.models.qwen4_exp import inputs as inputs_mod
-    from vllm_torchtpu.models.qwen4_exp.inputs import Qwen4ExpAdapter
+    from vllm_torchtpu.models.vllm.qwen4_exp import inputs as inputs_mod
+    from vllm_torchtpu.models.vllm.qwen4_exp.inputs import Qwen4ExpAdapter
     from vllm_torchtpu.runner.model_adapters import ModelInputSnapshot
 
     rec = _Rec()

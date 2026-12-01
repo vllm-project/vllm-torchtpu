@@ -51,7 +51,7 @@ def select_model_adapter(runner) -> ModelAdapter | None:
         "Qwen4ExpForCausalLM",
         "Qwen4ExpForConditionalGeneration",
     ):
-        from vllm_torchtpu.models.qwen4_exp.inputs import Qwen4ExpAdapter
+        from vllm_torchtpu.models.vllm.qwen4_exp.inputs import Qwen4ExpAdapter
 
         return Qwen4ExpAdapter(runner)
     return None

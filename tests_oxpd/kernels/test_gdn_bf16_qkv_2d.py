@@ -404,7 +404,7 @@ def test_2d_rows_match_f32_rows_bitwise(
 
 
 def test_prepare_gdn_input_keeps_bf16_rows_under_flag(monkeypatch):
-    from vllm_torchtpu.models.qwen4_exp.gdn import prepare_gdn_input
+    from vllm_torchtpu.models.vllm.qwen4_exp.gdn import prepare_gdn_input
 
     mesh = jax.sharding.Mesh(np.array(jax.devices()[:1]), ("model",))
     qkv = jnp.zeros((256, 10240), jnp.bfloat16)
@@ -513,7 +513,7 @@ def test_q38_pooled_prefill_2d_rows_bitwise(
     monkeypatch, tokens, lengths, num_decode, recurrent_dtype
 ):
     from vllm_torchtpu.layers.adapter.custom_ops import gdn_attention_op
-    from vllm_torchtpu.models.qwen4_exp.gdn import prepare_gdn_input
+    from vllm_torchtpu.models.vllm.qwen4_exp.gdn import prepare_gdn_input
 
     monkeypatch.setattr(envs, "TPU_GDN_CONV_QK_PAIR_LAYOUT", False)
     mesh = jax.sharding.Mesh(np.array(jax.devices()[:1]), ("model",))
@@ -724,7 +724,7 @@ def test_qkv_columns_match_sliced_qkv_bitwise(monkeypatch, dense, q_loc, num_dec
 
 
 def test_prepare_gdn_input_qkv_columns(monkeypatch):
-    from vllm_torchtpu.models.qwen4_exp.gdn import prepare_gdn_input
+    from vllm_torchtpu.models.vllm.qwen4_exp.gdn import prepare_gdn_input
 
     mesh = jax.sharding.Mesh(np.array(jax.devices()[:1]), ("model",))
     qkvz = jnp.zeros((256, 16384), jnp.bfloat16)

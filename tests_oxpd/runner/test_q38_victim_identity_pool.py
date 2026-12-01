@@ -13,7 +13,7 @@ import os
 
 from tests.distributed.test_qwen4_exp_pd_draft_kv import real_cache_config
 from tests.runner.test_qwen4_exp_host_tier import pooled, served_prefill  # noqa: F401  (pooled: autouse env fixture)
-from vllm_torchtpu.models.qwen4_exp import config as qconfig
+from vllm_torchtpu.models.vllm.qwen4_exp import config as qconfig
 
 CAP = 845_414_400  # the launcher's PREFILL_QWEN4_EXP_MAX_POOL_BYTES (129 blocks x 2 pages)
 

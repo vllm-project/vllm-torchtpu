@@ -353,7 +353,7 @@ def _register_tpu_kv_connectors() -> None:
         ("TPURaidenConnector", "vllm_torchtpu.distributed.kv_transfer.tpu_connector"),
         (
             "Qwen4ExpRaidenConnector",
-            "vllm_torchtpu.models.qwen4_exp.pd_connector",
+            "vllm_torchtpu.models.vllm.qwen4_exp.pd_connector",
         ),
         (
             "TPUMultiConnector",

@@ -33,7 +33,7 @@ from vllm.v1.attention.backends.utils import resolve_kv_cache_layout  # noqa: E4
 
 from vllm_torchtpu import envs  # noqa: E402
 from vllm_torchtpu.layers.adapter.custom_ops import gdn_attention_op as op  # noqa: E402
-from vllm_torchtpu.models.qwen4_exp.gdn import Qwen4ExpGatedDeltaNetAttention  # noqa: E402
+from vllm_torchtpu.models.vllm.qwen4_exp.gdn import Qwen4ExpGatedDeltaNetAttention  # noqa: E402
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import set_vllm_model_wrapper_context  # noqa: E402
 
 MISSING = "Missing argument type annotation for JAX function"

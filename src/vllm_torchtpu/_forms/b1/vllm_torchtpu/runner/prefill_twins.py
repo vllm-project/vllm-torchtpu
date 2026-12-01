@@ -93,7 +93,7 @@ def backbone_qsa_layers(runner: Any) -> list:
     model = getattr(runner, "model", None)
     if model is None:
         return []
-    from vllm_torchtpu.models.qwen4_exp.qsa import Qwen4ExpQSA
+    from vllm_torchtpu.models.vllm.qwen4_exp.qsa import Qwen4ExpQSA
 
     return [m for _, m in model.named_modules() if isinstance(m, Qwen4ExpQSA)]
 

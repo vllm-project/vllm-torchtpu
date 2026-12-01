@@ -25,7 +25,7 @@ PT="python3 -m pytest -q -rA -p no:cacheprovider -o addopts= -p q38_cpu_device -
 CPU="env JAX_PLATFORMS=cpu VLLM_TARGET_DEVICE=cpu XLA_FLAGS=--xla_force_host_platform_device_count=8"
 cnt() { grep -aE '[0-9]+ (passed|failed|error)' "$1" | tail -1; }
 leg() { echo "Q38_L3HCX_LEG $1 $([ "$2" = 0 ] && echo PASS || echo FAIL) $3"; }
-TOUCHED="src/vllm_torchtpu/kernels/qwen4_exp/hc_decode.py src/vllm_torchtpu/models/qwen4_exp/hyperconnection.py src/vllm_torchtpu/compilation/tpu_compiler.py src/vllm_torchtpu/envs.py tests/q38_l3_hcx/test_hcx_rows.py tests/q38_l3_hcx/test_hcx_ladder.py tests/q38_l3_hcx/hcx_load.py tests/q38_l3_hcx/q38_l3_hcx_mutrun.py tests/q38_l3_hcx/data/hyperconnection_5d368f166.py.txt"
+TOUCHED="src/vllm_torchtpu/kernels/qwen4_exp/hc_decode.py src/vllm_torchtpu/models/vllm/qwen4_exp/hyperconnection.py src/vllm_torchtpu/compilation/tpu_compiler.py src/vllm_torchtpu/envs.py tests/q38_l3_hcx/test_hcx_rows.py tests/q38_l3_hcx/test_hcx_ladder.py tests/q38_l3_hcx/hcx_load.py tests/q38_l3_hcx/q38_l3_hcx_mutrun.py tests/q38_l3_hcx/data/hyperconnection_5d368f166.py.txt"
 echo "Q38_L3HCX start $(date -u +%FT%TZ) commit $(cat COMMIT 2>/dev/null) nproc $(nproc 2>/dev/null)"
 
 # P0

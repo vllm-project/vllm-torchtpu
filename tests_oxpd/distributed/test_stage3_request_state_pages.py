@@ -9,7 +9,7 @@ from vllm.v1.request import RequestStatus
 
 from tests.runner.test_qwen4_exp_pd import cache_groups
 from vllm_torchtpu.distributed.kv_transfer.tpu_connector import _Stage3TransferGroup
-from vllm_torchtpu.models.qwen4_exp.pd import (
+from vllm_torchtpu.models.vllm.qwen4_exp.pd import (
     TransferExtent,
     build_transfer_groups,
 )

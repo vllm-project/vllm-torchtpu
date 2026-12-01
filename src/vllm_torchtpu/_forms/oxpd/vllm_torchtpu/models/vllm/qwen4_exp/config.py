@@ -30,7 +30,7 @@ from .ple_host import host_available_memory
 
 # Model-owned prefill/decode disaggregation (see pd_connector.py).
 PD_CONNECTOR = "Qwen4ExpRaidenConnector"
-PD_CONNECTOR_MODULE = "vllm_torchtpu.models.qwen4_exp.pd_connector"
+PD_CONNECTOR_MODULE = "vllm_torchtpu.models.vllm.qwen4_exp.pd_connector"
 # Host-DRAM prefix-cache offload through the shared Raiden store.
 OFFLOAD_CONNECTOR = "TPURaidenOffloadingConnector"
 OFFLOAD_CONNECTOR_MODULE = "vllm_torchtpu.offload.raiden_connector"

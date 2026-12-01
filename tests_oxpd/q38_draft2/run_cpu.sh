@@ -32,7 +32,7 @@ echo "$DIFF" | sed 's/^/P0 diff /'
 WANT=$(LC_ALL=C sort <<'L'
 Files base/src/vllm_torchtpu/__init__.py and head/src/vllm_torchtpu/__init__.py differ
 Files base/src/vllm_torchtpu/envs.py and head/src/vllm_torchtpu/envs.py differ
-Files base/src/vllm_torchtpu/models/qwen4_exp/mtp.py and head/src/vllm_torchtpu/models/qwen4_exp/mtp.py differ
+Files base/src/vllm_torchtpu/models/vllm/qwen4_exp/mtp.py and head/src/vllm_torchtpu/models/vllm/qwen4_exp/mtp.py differ
 L
 )
 [ "$DIFF" = "$WANT" ] && echo "P0 diff set OK (3 entries)" || { echo "P0 diff set MISMATCH"; FAIL="$FAIL P0-diff"; }

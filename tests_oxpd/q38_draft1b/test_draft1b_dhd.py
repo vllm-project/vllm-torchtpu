@@ -413,8 +413,8 @@ def test_mtp_glue_int32_metadata_has_the_int64_values(monkeypatch):
 
     from torch import nn
 
-    from tests.models.qwen4_exp_test_utils import q4exp_text_config
-    from vllm_torchtpu.models.qwen4_exp import mtp
+    from tests.models.vllm.qwen4_exp_test_utils import q4exp_text_config
+    from vllm_torchtpu.models.vllm.qwen4_exp import mtp
 
     text = q4exp_text_config(hidden_size=8, hc_count=4, hc_lowrank=4, vocab_size=16, num_hidden_layers=2)
     seen = {}

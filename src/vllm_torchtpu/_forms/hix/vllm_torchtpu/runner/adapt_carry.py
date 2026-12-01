@@ -79,7 +79,7 @@ def _inputs():
     """The Qwen3.8 adapter's module, imported on first use (the runner imports
     this module at start-up; the model package stays import-free until the
     adapter loads)."""
-    from vllm_torchtpu.models.qwen4_exp import inputs
+    from vllm_torchtpu.models.vllm.qwen4_exp import inputs
 
     return inputs
 

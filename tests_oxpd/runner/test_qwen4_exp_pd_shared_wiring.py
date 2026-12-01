@@ -177,7 +177,7 @@ def test_flag_off_keeps_the_routed_path():
 
 # --- the producer: spans, sub-pages, fingerprint -------------------------------
 
-pc = pytest.importorskip("vllm_torchtpu.models.qwen4_exp.pd_connector")
+pc = pytest.importorskip("vllm_torchtpu.models.vllm.qwen4_exp.pd_connector")
 
 
 def producer(route, shared=True):
@@ -474,7 +474,7 @@ def test_shared_scatter_passes_jax_op_registration():
     function: (pool, gathered, src, dst)'. Needs the real torch_tpu (CPU is
     fine); skipped where only the stub is installed."""
     pytest.importorskip("torch_tpu._internal.pallas")
-    from vllm_torchtpu.models.qwen4_exp import pd_staging
+    from vllm_torchtpu.models.vllm.qwen4_exp import pd_staging
 
     landing = object.__new__(pd_staging.SharedLanding)
     landing._scatter = None
@@ -493,7 +493,7 @@ def test_selftest_never_touches_the_staging_carrier():
     import torch
     from torch.overrides import TorchFunctionMode
 
-    from vllm_torchtpu.models.qwen4_exp import pd_staging
+    from vllm_torchtpu.models.vllm.qwen4_exp import pd_staging
 
     G, PAGES = 2, 5
     staging = torch.arange(PAGES * 8 * 4 * 16, dtype=torch.int64).remainder(251).to(torch.uint8)
@@ -539,7 +539,7 @@ def test_selftest_never_touches_the_staging_carrier():
 def _cpu_landing(G=2, pages=5):
     import torch
 
-    from vllm_torchtpu.models.qwen4_exp import pd_staging
+    from vllm_torchtpu.models.vllm.qwen4_exp import pd_staging
 
     staging = torch.arange(pages * 8 * 4 * 16, dtype=torch.int64).remainder(251).to(torch.uint8)
     staging = staging.view(torch.float8_e4m3fn).reshape(pages, 8, 1, 4, 16)
@@ -554,7 +554,7 @@ def test_warm_compiles_every_bucket_for_the_carrier_and_only_reads_it():
     and page 0, and writes nothing into it."""
     import torch
 
-    from vllm_torchtpu.models.qwen4_exp import pd_shared_compressed as psc
+    from vllm_torchtpu.models.vllm.qwen4_exp import pd_shared_compressed as psc
 
     landing, staging = _cpu_landing()
     calls = []

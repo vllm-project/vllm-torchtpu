@@ -4761,12 +4761,12 @@ class TPUModelRunner(GPUModelRunner):
             host_phases.mark("forward_dispatch")
             if envs.VLLM_TPU_PDENSE_COUNT:
                 # P-DENSE engagement (debug, log-only): the step's padded rows, on the host.
-                from vllm_torchtpu.models.qwen4_exp.pdense_engagement import count_step
+                from vllm_torchtpu.models.vllm.qwen4_exp.pdense_engagement import count_step
 
                 count_step(int(num_tokens_padded), envs.VLLM_TPU_PDENSE_COUNT)
             if envs.VLLM_TPU_HC_DECODE_COUNT:
                 # DEC-HC engagement (debug, log-only): the target forward's padded rows, on the host.
-                from vllm_torchtpu.models.qwen4_exp import hc_engagement
+                from vllm_torchtpu.models.vllm.qwen4_exp import hc_engagement
 
                 hc_engagement.count_step(int(num_tokens_padded), envs.VLLM_TPU_HC_DECODE_COUNT)
             if envs.VLLM_TPU_QSA_PREFILL_UNION_COUNT and envs.VLLM_TPU_QSA_PREFILL_UNION_WALK:

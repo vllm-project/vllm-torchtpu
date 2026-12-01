@@ -125,7 +125,7 @@ def wrap_call(call: Any, in_specs: tuple, out_specs: tuple, donate: tuple, *, me
 def build_wholestep_call_l47f(mesh: Any, g: Any, B: int, layout: Any, qsa_layers: list, *, L: int = 44,
                               budget: int, **kw: Any) -> tuple:
     """`qwen38_wholestep_call.build_wholestep_call` itself when the fold is off; on, its call wrapped by `wrap_call`."""
-    from vllm_torchtpu.models.qwen4_exp.pool_layout import main_kv_dcp
+    from vllm_torchtpu.models.vllm.qwen4_exp.pool_layout import main_kv_dcp
 
     from . import qwen38_wholestep_call as wsc
 
@@ -148,5 +148,7 @@ def write_sink(attn: Any, selected: Any) -> bool:
         return False
     from vllm_torchtpu.layers.adapter.custom_ops.rows_update_op import update_rows_
 
-    update_rows_(sink, selected)
+    from vllm_torchtpu.hixglue import pad_cols  # q38 HIX-GLUE SL: no-op pad when widths match
+
+    update_rows_(sink, pad_cols(selected, sink.shape[-1]))
     return True

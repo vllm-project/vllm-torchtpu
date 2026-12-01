@@ -13,7 +13,7 @@ import pytest
 jax = pytest.importorskip("jax")
 import jax.numpy as jnp  # noqa: E402
 
-from vllm_torchtpu.models.qwen4_exp import pd_staging as st  # noqa: E402
+from vllm_torchtpu.models.vllm.qwen4_exp import pd_staging as st  # noqa: E402
 
 F8 = jnp.float8_e4m3fn
 

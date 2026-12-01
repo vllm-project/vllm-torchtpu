@@ -27,12 +27,12 @@ import types
 HERE = os.path.dirname(os.path.abspath(__file__))
 TREE = os.path.abspath(os.path.join(HERE, "..", ".."))
 BASE_HC = os.path.join(HERE, "data", "hyperconnection_5d368f166.py.txt")
-# git rev-parse 5d368f166:src/vllm_torchtpu/models/qwen4_exp/hyperconnection.py = 63ded874c
+# git rev-parse 5d368f166:src/vllm_torchtpu/models/vllm/qwen4_exp/hyperconnection.py = 63ded874c
 BASE_HC_SHA256 = "74b76118d2e14a72f832c576d1b6708fdca0d746b74c25b2912ffa7dd8f0c50c"
 DEFAULT_VLLM_HC = (
     "/Users/shriharim/repos/q38/scratch/decpc/src_vllm/vllm-v0.31.0/vllm/models/qwen4_exp/common/hyperconnection.py"
 )
-HC_MOD = "vllm_torchtpu.models.qwen4_exp.hyperconnection"
+HC_MOD = "vllm_torchtpu.models.vllm.qwen4_exp.hyperconnection"
 
 _CACHE: dict = {}
 
@@ -79,7 +79,7 @@ def _load_mac(root: str):
         ("vllm_torchtpu.kernels.qwen4_exp", "kernels/qwen4_exp"),
         ("vllm_torchtpu.models", "models"),
         ("vllm_torchtpu.models.vllm", "models/vllm"),
-        ("vllm_torchtpu.models.qwen4_exp", "models/qwen4_exp"),
+        ("vllm_torchtpu.models.vllm.qwen4_exp", "models/vllm/qwen4_exp"),
     ):
         _package(name, os.path.join(pkg, rel))
     vdir = os.path.dirname(vllm_hc)

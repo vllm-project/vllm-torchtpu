@@ -16,11 +16,11 @@ from tests.models.vllm import test_qwen4_exp_ple_d14_fold_wiring as fw
 from tests.models.vllm import test_qwen4_exp_ple_decode_bounded_wiring as w
 
 FLAG = "VLLM_TPU_PLE_WRDEFER"
-LOGGER = "vllm.vllm_torchtpu.models.qwen4_exp.pooled_ple"
+LOGGER = "vllm.vllm_torchtpu.models.vllm.qwen4_exp.pooled_ple"
 
 
 def _bind(monkeypatch, env, binds=1):
-    from vllm_torchtpu.models.qwen4_exp import pooled_ple
+    from vllm_torchtpu.models.vllm.qwen4_exp import pooled_ple
 
     monkeypatch.delenv(FLAG, raising=False)
     monkeypatch.setattr(pooled_ple, "_WRDEFER_NOTED", [])

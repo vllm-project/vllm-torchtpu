@@ -48,14 +48,14 @@ echo "$DIFF" | sed 's/^/P0 diff /'
 WANT=$(LC_ALL=C sort <<'L'
 Files base/src/vllm_torchtpu/__init__.py and head/src/vllm_torchtpu/__init__.py differ
 Files base/src/vllm_torchtpu/envs.py and head/src/vllm_torchtpu/envs.py differ
-Files base/src/vllm_torchtpu/models/qwen4_exp/mtp.py and head/src/vllm_torchtpu/models/qwen4_exp/mtp.py differ
+Files base/src/vllm_torchtpu/models/vllm/qwen4_exp/mtp.py and head/src/vllm_torchtpu/models/vllm/qwen4_exp/mtp.py differ
 L
 )
 [ "$DIFF" = "$WANT" ] && echo "P0 diff set OK (3 entries)" || { echo "P0 diff set MISMATCH"; FAIL="$FAIL P0-diff"; }
 
 if [ "$MODE" != regress ]; then
   echo "== P0b import origin (cd <tree>; PYTHONPATH=src) with its empty-PYTHONPATH and cross-tree mutants"
-  MODS="vllm_torchtpu vllm_torchtpu.envs vllm_torchtpu.models.qwen4_exp.mtp vllm_torchtpu.spec_decode.utils vllm_torchtpu.spec_decode.draft_asm"
+  MODS="vllm_torchtpu vllm_torchtpu.envs vllm_torchtpu.models.vllm.qwen4_exp.mtp vllm_torchtpu.spec_decode.utils vllm_torchtpu.spec_decode.draft_asm"
   where() { (cd "$1" && env JAX_PLATFORMS=cpu PYTHONPATH="$2" python3 -c "import importlib, os; m = importlib.import_module('$3'); print(os.path.realpath(m.__file__))" 2>/dev/null | tail -1); }
   E=$(mktemp -d /tmp/dembempty.XXXXXX); ins=0; mk=0; xk=0
   for t in head base; do

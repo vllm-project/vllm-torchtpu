@@ -35,8 +35,8 @@ from tests.runner.test_qwen4_exp_offload import (
     _tokens,
 )
 from tests.runner.test_qwen4_exp_pool import pool_config
-from vllm_torchtpu.models.qwen4_exp import config as qconfig
-from vllm_torchtpu.models.qwen4_exp.offload import (
+from vllm_torchtpu.models.vllm.qwen4_exp import config as qconfig
+from vllm_torchtpu.models.vllm.qwen4_exp.offload import (
     offload_pool_geometry,
     pool_regions,
 )
@@ -211,8 +211,8 @@ def pp8_pool(monkeypatch, num_blocks=NUM_BLOCKS):
         get_kv_cache_groups,
     )
 
-    from vllm_torchtpu.models.qwen4_exp.pool_layout import pooled_cache_specs
-    from vllm_torchtpu.models.qwen4_exp.pp import owns_cache
+    from vllm_torchtpu.models.vllm.qwen4_exp.pool_layout import pooled_cache_specs
+    from vllm_torchtpu.models.vllm.qwen4_exp.pp import owns_cache
 
     _gcd_rule(monkeypatch)
     cfg = pool_config(tp=1, kv="fp8_e4m3", ssm="float32")

@@ -13,7 +13,7 @@ from vllm.v1.request import RequestStatus
 
 from tests.runner.test_qwen4_exp_pd import cache_groups
 from vllm_torchtpu.distributed.kv_transfer.tpu_connector import TPUConnectorMetadata
-from vllm_torchtpu.models.qwen4_exp.pd_connector import Qwen4ExpRaidenConnector
+from vllm_torchtpu.models.vllm.qwen4_exp.pd_connector import Qwen4ExpRaidenConnector
 
 from .test_tpu_connector import (
     _MOD,
@@ -284,8 +284,8 @@ def qwen_worker(monkeypatch, *, tp=1, rank=0, producer=True):
         PoolManifest,
         RegionSpec,
     )
-    from vllm_torchtpu.models.qwen4_exp.pd import build_transfer_groups
-    from vllm_torchtpu.models.qwen4_exp.pd_connector import (
+    from vllm_torchtpu.models.vllm.qwen4_exp.pd import build_transfer_groups
+    from vllm_torchtpu.models.vllm.qwen4_exp.pd_connector import (
         Qwen4ExpRaidenWorker,
         QwenPagePlan,
     )
@@ -455,7 +455,7 @@ def test_qwen_terminal_cleanup_retains_all_group_identity(monkeypatch):
 def test_qwen_handoff_stops_before_decode_token(tokens, monkeypatch):
     import torch
 
-    from vllm_torchtpu.models.qwen4_exp.inputs import ngram_context_from_store
+    from vllm_torchtpu.models.vllm.qwen4_exp.inputs import ngram_context_from_store
 
     monkeypatch.setenv("TPU_RAIDEN_STAGE3_REGISTER_AHEAD", "1")
     obj = connector(_make_vllm_config())
@@ -571,10 +571,10 @@ def test_qwen_register_runner_admits_actual_materialized_owners(
     import torch
 
     from tests.runner.test_qwen4_exp_pd_manifest import live_pool
-    from vllm_torchtpu.models.qwen4_exp import pd_connector as module
-    from vllm_torchtpu.models.qwen4_exp.inputs import Qwen4ExpAdapter
-    from vllm_torchtpu.models.qwen4_exp.pd_manifest import measure_transfer_layout
-    from vllm_torchtpu.models.qwen4_exp.pooled_cache import Qwen4ExpPooledCache
+    from vllm_torchtpu.models.vllm.qwen4_exp import pd_connector as module
+    from vllm_torchtpu.models.vllm.qwen4_exp.inputs import Qwen4ExpAdapter
+    from vllm_torchtpu.models.vllm.qwen4_exp.pd_manifest import measure_transfer_layout
+    from vllm_torchtpu.models.vllm.qwen4_exp.pooled_cache import Qwen4ExpPooledCache
 
     monkeypatch.setenv("TPU_GDN_CONV_QK_PAIR_LAYOUT", "1")
     worker = qwen_worker(monkeypatch)
@@ -685,7 +685,7 @@ def test_qwen_consumer_suffix_load_lists_suffix_pages_and_clips_each_tag(
     monkeypatch, enabled
 ):
     from vllm_torchtpu.distributed.kv_transfer.tpu_connector import _Stage3PendingSubmit
-    from vllm_torchtpu.models.qwen4_exp.pd_connector import Qwen4ExpRaidenWorker
+    from vllm_torchtpu.models.vllm.qwen4_exp.pd_connector import Qwen4ExpRaidenWorker
 
     monkeypatch.setattr(
         Qwen4ExpRaidenWorker, "_prefix_loads_supported", staticmethod(lambda: enabled)

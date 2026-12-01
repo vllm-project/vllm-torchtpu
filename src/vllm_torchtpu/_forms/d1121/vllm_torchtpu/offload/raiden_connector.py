@@ -346,7 +346,7 @@ def _build_fp4_transcoder(
     ``kind`` (``main``; ``gdn`` with VLLM_TPU_OFFLOAD_FP4_GDN) as the model's typed
     region tensors, with one staging buffer each; registered for
     raiden_store._tier_worker."""
-    from vllm_torchtpu.models.qwen4_exp.offload import tier_group_kind
+    from vllm_torchtpu.models.vllm.qwen4_exp.offload import tier_group_kind
     from vllm_torchtpu.offload import fp4
 
     regions: set[int] = set()
@@ -358,7 +358,7 @@ def _build_fp4_transcoder(
             regions.update(group_regions[gid])
             if kind == "gdn":
                 # The GDN transform reads every row as FP32 words (fp4.quantize_gdn_pages).
-                from vllm_torchtpu.models.qwen4_exp.pool_layout import (
+                from vllm_torchtpu.models.vllm.qwen4_exp.pool_layout import (
                     POOLED_GDN_CONV_STATE_DTYPE,
                 )
 
@@ -1275,7 +1275,7 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
                 storage = tensor.untyped_storage()
                 pool_storages.setdefault(storage.data_ptr(), (storage, tensor.device))
 
-        from vllm_torchtpu.models.qwen4_exp.offload import is_qwen4_exp, pool_regions
+        from vllm_torchtpu.models.vllm.qwen4_exp.offload import is_qwen4_exp, pool_regions
 
         group_regions = None
         if tpu_envs.VLLM_TPU_OFFLOAD_TIER_CLASSES:

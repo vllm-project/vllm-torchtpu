@@ -15,7 +15,7 @@
 
 With VLLM_TPU_MK_L47_FOLD the whole step runs model layers 3..47 (L 45; the last kernel layer is model layer 47, a QSA
 layer) and the stock layer-47 path is skipped. That path's `attend` was the only writer of the draft's
-`_selection_sink` (models/qwen4_exp/qsa.py `attend_with_indices`, bound by `Qwen4ExpMTP.bind_shared_selection`).
+`_selection_sink` (models/vllm/qwen4_exp/qsa.py `attend_with_indices`, bound by `Qwen4ExpMTP.bind_shared_selection`).
 Under D08 S1 B2 (`union_lean`) the kernel builds no per-row selected ids (only per-request unions with row bit codes,
 split by DCP owner), so the indexed block gains option `l47_sink`: at its LAST QSA layer (the block's last layer
 ordinal, read from the plan) every owner compacts each of its rows' whole selection (`sel` over every visible group,

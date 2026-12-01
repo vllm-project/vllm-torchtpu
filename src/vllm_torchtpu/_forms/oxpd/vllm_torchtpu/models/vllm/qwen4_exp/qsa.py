@@ -34,7 +34,7 @@ from vllm_torchtpu.layers.adapter.custom_ops.qsa_op import build_qsa_op, request
 from vllm_torchtpu.layers.adapter.custom_ops.rows_update_op import update_rows_
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
 from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.models.qwen4_exp.qsa_rank_operands import rank_operand
+from vllm_torchtpu.models.vllm.qwen4_exp.qsa_rank_operands import rank_operand
 
 logger = init_logger(__name__)
 # q38 DS-TP (log only): one main-KV DCP engagement line per process, from its first target QSA layer.
@@ -531,7 +531,7 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
         rows than request slots)."""
         if not (envs.VLLM_TPU_QSA_INDEXER_TOKEN_SHARD and tp_size > 1):
             return False
-        from vllm_torchtpu.models.qwen4_exp import sequence_parallel as sp
+        from vllm_torchtpu.models.vllm.qwen4_exp import sequence_parallel as sp
 
         shard = sp.min_tokens(tp_size) // tp_size
         active = pooled and sp.enabled(tp_size) and shard > max_num_seqs

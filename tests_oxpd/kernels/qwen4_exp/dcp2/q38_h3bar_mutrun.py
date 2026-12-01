@@ -21,7 +21,7 @@ import tempfile
 
 TARGET = "tests/kernels/qwen4_exp/dcp2/test_v6c_h3bar.py::test_cp_bar[2-1-8]"
 DA = "src/vllm_torchtpu/megakernel_runtime/qwen38_draft_attn.py"
-MTP = "src/vllm_torchtpu/models/qwen4_exp/mtp.py"
+MTP = "src/vllm_torchtpu/models/vllm/qwen4_exp/mtp.py"
 MUTS = [
     # addendum A1: the gated form of leg B is binding (the harness default); M-elt-hi perturbs by 2 x the gated bound
     ("M-elt", None, "elt", r"LEG B FAIL \(form tight\)"),

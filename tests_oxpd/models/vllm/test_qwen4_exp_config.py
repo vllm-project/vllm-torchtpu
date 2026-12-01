@@ -4,7 +4,7 @@
 import pytest
 
 from tests.models.vllm.test_qwen4_exp_parallel import config
-from vllm_torchtpu.models.qwen4_exp.config import (
+from vllm_torchtpu.models.vllm.qwen4_exp.config import (
     use_unified_pool,
     validate_config,
 )
@@ -37,7 +37,7 @@ def test_admission_rejects_unrepresentable_gdn_head_tiles(field, value):
 def test_admission_accepts_upstream_optional_ple_shard_default():
     from vllm.models.qwen4_exp.config import Qwen4ExpTextConfig
 
-    from tests.models.qwen4_exp_test_utils import q4exp_text_config
+    from tests.models.vllm.qwen4_exp_test_utils import q4exp_text_config
 
     fields = vars(q4exp_text_config())
     del fields["split_ngram_parts"]
@@ -63,7 +63,7 @@ def test_ssm_dtype_uses_checkpoint_default_and_preserves_explicit_override(
     import torch
     from vllm.config import CacheConfig
 
-    from vllm_torchtpu.models.qwen4_exp import config as model_config
+    from vllm_torchtpu.models.vllm.qwen4_exp import config as model_config
 
     cfg = config()
     cfg.model_config.hf_text_config.mamba_ssm_dtype = "float32"
@@ -154,11 +154,11 @@ def test_prefix_reuse_requires_scheduler_owned_aligned_state(
 def test_pool_page_override_respects_upstream_prefix_validation(monkeypatch, prefix):
     from vllm.config import CacheConfig, VllmConfig
 
-    from vllm_torchtpu.models.qwen4_exp.config import (
+    from vllm_torchtpu.models.vllm.qwen4_exp.config import (
         Qwen4ExpForCausalLMConfig,
         TPUQwen4ExpConfig,
     )
-    from vllm_torchtpu.models.qwen4_exp.pool_layout import pooled_cache_specs
+    from vllm_torchtpu.models.vllm.qwen4_exp.pool_layout import pooled_cache_specs
 
     monkeypatch.setenv("TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", "1")
     # The fixture already contains normalized text-only HF fields. Exercise

@@ -108,6 +108,11 @@ PATCHES = (
         "vllm_torchtpu.core.divergent_hybrid_hits:patch_divergent_hybrid_hits",
         _ENGINE,
     ),
+    # q38 DKV-E producer draft-KV caching and (stage 2) its host-tier lookup
+    # and load window in the connector scheduler (both inert unless
+    # QWEN4_EXP_PD_DRAFT_CACHE=1).
+    Patch("vllm_torchtpu.core.producer_draft_cache:patch_producer_draft_cache", _ENGINE),
+    Patch("vllm_torchtpu.core.producer_draft_cache:patch_draft_tier", ("engine_core",)),
     # Admission-path host timeline (inert unless VLLM_TPU_HOSTADMIT_PROBE).
     Patch("vllm_torchtpu.runner.host_admit_probe:patch_engine_core", ("engine_core",)),
     # Victim host-tier policy hooks (inert unless the policy is on), after the

@@ -15,9 +15,9 @@ import torch
 from vllm.v1.core.kv_cache_utils import get_kv_cache_config_from_groups
 
 from tests.runner.test_qwen4_exp_pool import pool_config
-from vllm_torchtpu.models.qwen4_exp import config as qconfig
-from vllm_torchtpu.models.qwen4_exp import pooled_cache
-from vllm_torchtpu.models.qwen4_exp.pool_layout import pooled_cache_specs
+from vllm_torchtpu.models.vllm.qwen4_exp import config as qconfig
+from vllm_torchtpu.models.vllm.qwen4_exp import pooled_cache
+from vllm_torchtpu.models.vllm.qwen4_exp.pool_layout import pooled_cache_specs
 from vllm_torchtpu.utils import HbmBudget
 
 GiB = 1024**3

@@ -26,7 +26,7 @@ FOLD = "VLLM_TPU_PLE_D14_FOLD"
 
 
 def _adapter(monkeypatch, env):
-    from vllm_torchtpu.models.qwen4_exp import pooled_ple
+    from vllm_torchtpu.models.vllm.qwen4_exp import pooled_ple
 
     monkeypatch.delenv(FOLD, raising=False)
     monkeypatch.setattr(pooled_ple, "_FOLD_NOTED", [])
@@ -85,7 +85,7 @@ def test_fold_flag_without_the_bounded_op_is_inert(monkeypatch):
         def emit(self, record):
             records.append(record.getMessage())
 
-    log = logging.getLogger("vllm.vllm_torchtpu.models.qwen4_exp.pooled_ple")
+    log = logging.getLogger("vllm.vllm_torchtpu.models.vllm.qwen4_exp.pooled_ple")
     h = _Keep(level=logging.INFO)
     log.addHandler(h)
     try:
@@ -104,7 +104,7 @@ def test_fold_flag_logs_its_bind_line_once(monkeypatch):
         def emit(self, record):
             records.append(record.getMessage())
 
-    log = logging.getLogger("vllm.vllm_torchtpu.models.qwen4_exp.pooled_ple")
+    log = logging.getLogger("vllm.vllm_torchtpu.models.vllm.qwen4_exp.pooled_ple")
     h = _Keep(level=logging.INFO)
     log.addHandler(h)
     old = log.level

@@ -90,7 +90,7 @@ def _setup_line(rank: int) -> str:
     import os
 
     from vllm_torchtpu.kernels.qwen4_exp.hc_decode import decode_fused_max_rows
-    from vllm_torchtpu.models.qwen4_exp import hc_engagement
+    from vllm_torchtpu.models.vllm.qwen4_exp import hc_engagement
 
     layer, hc = _STATE["layer"], hc_engagement.snapshot()
     o1s = "none" if layer is None else "%s (mode %s, tp %s, max_query_len %s, min_rows %s, op %s)" % (
@@ -123,7 +123,7 @@ def count_step(model, model_kwargs, rows: int, every: int, mk: bool = False) -> 
     if not every or _compiling():
         return None
     from vllm_torchtpu import envs
-    from vllm_torchtpu.models.qwen4_exp import hc_engagement
+    from vllm_torchtpu.models.vllm.qwen4_exp import hc_engagement
 
     if not _STATE["searched"]:
         _STATE["searched"] = True

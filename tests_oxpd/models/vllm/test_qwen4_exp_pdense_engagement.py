@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """VLLM_TPU_PDENSE_COUNT: trace-time records of the P-DENSE paths and the host-side per-step count
-(models/qwen4_exp/pdense_engagement.py), for the accuracy bundle's engagement rule."""
+(models/vllm/qwen4_exp/pdense_engagement.py), for the accuracy bundle's engagement rule."""
 
 import logging
 
@@ -8,7 +8,7 @@ import pytest
 import torch
 
 from vllm_torchtpu import envs
-from vllm_torchtpu.models.qwen4_exp import pdense_engagement as E
+from vllm_torchtpu.models.vllm.qwen4_exp import pdense_engagement as E
 
 
 @pytest.fixture(autouse=True)
@@ -58,7 +58,7 @@ def _stage(monkeypatch, whole, ple_at=None):
     from types import SimpleNamespace
 
     from tests.models.vllm.test_qwen4_exp_hc_defer import _TiledLayer
-    from vllm_torchtpu.models.qwen4_exp.model import Qwen4ExpBackbone
+    from vllm_torchtpu.models.vllm.qwen4_exp.model import Qwen4ExpBackbone
 
     monkeypatch.setattr(envs, "TPU_QWEN4_HC_PREFILL_DEFER_COMBINE", False)
     monkeypatch.setattr(envs, "TPU_QWEN4_HC_PREFILL_DEFER_WHOLE", whole)

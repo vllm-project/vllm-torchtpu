@@ -54,7 +54,7 @@ def test_static_off_decides_before_any_shape(monkeypatch):
     pytest.importorskip("torch_tpu")
     import torch
 
-    from vllm_torchtpu.models.qwen4_exp import qsa as qsa_mod
+    from vllm_torchtpu.models.vllm.qwen4_exp import qsa as qsa_mod
 
     asked = []
 
@@ -85,7 +85,7 @@ def test_default_routing_unchanged_8_to_256(min_rows):
     import torch
 
     from vllm_torchtpu.layers.adapter.custom_ops.qsa_op import request_shard_applies
-    from vllm_torchtpu.models.qwen4_exp.qsa import Qwen4ExpQSA
+    from vllm_torchtpu.models.vllm.qwen4_exp.qsa import Qwen4ExpQSA
 
     seen = set()
     for t in (8, 12, 16, 24, 32, 40, 48, 56, 64, 72, 96, 128, 160, 192, 224, 256):
@@ -130,7 +130,7 @@ def _d14(qsa):
     import torch
     from torch import nn
 
-    from vllm_torchtpu.models.qwen4_exp.model import Qwen4ExpBackbone, Qwen4ExpWholeStepModel
+    from vllm_torchtpu.models.vllm.qwen4_exp.model import Qwen4ExpBackbone, Qwen4ExpWholeStepModel
 
     class Mix(nn.Module):
         def mix(self, hidden):

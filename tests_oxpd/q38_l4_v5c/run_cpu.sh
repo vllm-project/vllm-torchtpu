@@ -97,7 +97,7 @@ origin() {  # origin <tree> <module> <pythonpath> -> "<INSIDE|FALLBACK> <path>"
 nin=0; nkill=0; nmod=0
 for t in head base; do
   for mod in vllm_torchtpu vllm_torchtpu.envs vllm_torchtpu.compilation.tpu_compiler vllm_torchtpu.core.l6_ab \
-             vllm_torchtpu.runner.tpu_runner vllm_torchtpu.spec_decode.eagle3 vllm_torchtpu.models.qwen4_exp.mtp \
+             vllm_torchtpu.runner.tpu_runner vllm_torchtpu.spec_decode.eagle3 vllm_torchtpu.models.vllm.qwen4_exp.mtp \
              vllm_torchtpu.runner.l4_vpshost vllm_torchtpu.runner.vfy_one vllm_torchtpu.spec_decode.draft_asm \
              vllm_torchtpu.spec_decode.draft_one vllm_torchtpu.runner.l4_agree vllm_torchtpu.spec_decode.draft_cap \
              vllm_torchtpu.runner.l4_samp2 vllm_torchtpu.layers.adapter.sample.vp_sampler vllm_torchtpu.runner.utils \
@@ -140,7 +140,7 @@ if [ "$MODE" = mut ]; then
 fi
 
 # ---------------------------------------------------------------- v6: H3 legs in ATTNWIRE's environment
-H3MODS=vllm_torchtpu.megakernel_runtime.qwen38_draft_attn,vllm_torchtpu.megakernel.wholestep.qsa_draft,vllm_torchtpu.models.qwen4_exp.mtp
+H3MODS=vllm_torchtpu.megakernel_runtime.qwen38_draft_attn,vllm_torchtpu.megakernel.wholestep.qsa_draft,vllm_torchtpu.models.vllm.qwen4_exp.mtp
 H3PT="python3 -B -m pytest -q -p no:cacheprovider -W ignore -rfEs -s -p q38_cpu_device -p q38_tpu_device_gate_v2 -p q38_staged_guard"
 h3plugins() {
   local ok=1 x

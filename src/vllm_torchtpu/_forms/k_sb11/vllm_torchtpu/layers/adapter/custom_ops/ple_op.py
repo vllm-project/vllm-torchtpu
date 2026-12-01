@@ -137,7 +137,7 @@ def build_pooled_speculative_short_conv_op(dilation, state_len):
 
 # q38 PLE-CS (VLLM_TPU_PLE_CHANNEL_SHARD): the pooled convs on one HC stream's channel slice per
 # TP rank (kernels/qwen4_exp/pool.py). Each op returns this rank's piece of the conv output and
-# the caller all-gathers the pieces over TP (models/qwen4_exp/pooled_ple.py). ``rank`` is
+# the caller all-gathers the pieces over TP (models/vllm/qwen4_exp/pooled_ple.py). ``rank`` is
 # an int32[1] operand, not a constant, so every TP rank traces one graph (as ``vocab_start``).
 @functools.cache
 def build_pooled_short_conv_cs_op(dilation, state_len, streams, split):

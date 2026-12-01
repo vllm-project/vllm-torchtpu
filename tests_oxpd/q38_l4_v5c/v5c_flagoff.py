@@ -406,7 +406,7 @@ CHAINS = {
     "runner/utils.py": ("lmh",),
     "layers/adapter/sample/vp_sampler.py": ("vp",),
     "spec_decode/eagle3.py": ("k1", "d1", "da", "vfy"),
-    "models/qwen4_exp/mtp.py": ("h3", "emb", "d1"),
+    "models/vllm/qwen4_exp/mtp.py": ("h3", "emb", "d1"),
     "__init__.py": ("emb_init",),
     "core/l6_ab.py": ("tables",),
     "envs.py": ("tables",),

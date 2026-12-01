@@ -489,11 +489,11 @@ SRC = pathlib.Path(__file__).resolve().parents[2] / "src" / "vllm_torchtpu"
 # (relative file, function) -> (number of non-blocking host-to-device calls, reason): calls that need
 # no mark. The count is exact, so a new upload in one of these functions still fails the scan.
 EXEMPT = {
-    ("models/qwen4_exp/inputs.py", "_speculative_ngram_context"):
+    ("models/vllm/qwen4_exp/inputs.py", "_speculative_ngram_context"):
         (1, "adapter context row ids from a fresh tensor per call; never rewritten"),
-    ("models/qwen4_exp/inputs.py", "_prepare_inputs_eager"):
+    ("models/vllm/qwen4_exp/inputs.py", "_prepare_inputs_eager"):
         (1, "adapter n-gram window from a fresh array per call; never rewritten"),
-    ("models/qwen4_exp/inputs.py", "_host_upload"):
+    ("models/vllm/qwen4_exp/inputs.py", "_host_upload"):
         (1, "adapter temporaries kept alive for 8 calls by _host_keep; never rewritten"),
     ("runner/tpu_pooling.py", "forward"): (1, "pooling models only; never on an async-spec carried chunk"),
     ("runner/tpu_pooling.py", "_to_device"): (1, "pooling models only; never on an async-spec carried chunk"),

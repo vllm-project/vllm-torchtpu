@@ -17,7 +17,7 @@ import tempfile
 AC = "src/vllm_torchtpu/runner/adapt_carry.py"
 DC = "src/vllm_torchtpu/runner/decode_carry.py"
 TR = "src/vllm_torchtpu/runner/tpu_runner.py"
-IN = "src/vllm_torchtpu/models/qwen4_exp/inputs.py"
+IN = "src/vllm_torchtpu/models/vllm/qwen4_exp/inputs.py"
 LA = "src/vllm_torchtpu/core/l6_ab.py"
 EV = "src/vllm_torchtpu/envs.py"
 TC = "src/vllm_torchtpu/compilation/tpu_compiler.py"

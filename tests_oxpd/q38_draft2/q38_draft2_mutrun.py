@@ -19,7 +19,7 @@ import sys
 import tempfile
 
 ROOT = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else ".")
-MTP = "src/vllm_torchtpu/models/qwen4_exp/mtp.py"
+MTP = "src/vllm_torchtpu/models/vllm/qwen4_exp/mtp.py"
 INIT = "src/vllm_torchtpu/__init__.py"
 T = "tests/q38_draft2/test_draft_embed_h8.py"
 PART = T + "::test_partial_sums_to_the_full_lookup_and_matches_patched_forward"

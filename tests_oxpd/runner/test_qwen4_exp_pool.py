@@ -16,9 +16,9 @@ from vllm.v1.core.kv_cache_utils import (
     resolve_kv_cache_block_sizes,
 )
 
-from tests.models.qwen4_exp_test_utils import q4exp_text_config
+from tests.models.vllm.qwen4_exp_test_utils import q4exp_text_config
 from vllm_torchtpu.kv_cache_materializer import layer_to_pool_index
-from vllm_torchtpu.models.qwen4_exp.pool_layout import pooled_cache_specs
+from vllm_torchtpu.models.vllm.qwen4_exp.pool_layout import pooled_cache_specs
 
 
 def pool_config(tp=1, kv="fp8_e4m3", ssm="bfloat16"):
@@ -53,7 +53,7 @@ def test_pool_initialize_builds_mamba_plan_from_materialized_layers(monkeypatch,
     from vllm.v1.kv_cache_interface import MambaSpec
 
     from vllm_torchtpu.kv_cache_materializer import MaterializedKVCache
-    from vllm_torchtpu.models.qwen4_exp import pooled_cache
+    from vllm_torchtpu.models.vllm.qwen4_exp import pooled_cache
     from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 
     raw = torch.zeros((4, 8, 8), dtype=torch.bfloat16)
@@ -185,7 +185,7 @@ def test_pool_warmup_tables_match_native_ring_padding():
     from vllm.v1.worker.block_table import MultiGroupBlockTable, SlotMappingMode
 
     from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
-    from vllm_torchtpu.models.qwen4_exp.pooled_cache import Qwen4ExpPooledCache
+    from vllm_torchtpu.models.vllm.qwen4_exp.pooled_cache import Qwen4ExpPooledCache
 
     cfg = pool_config()
     layout, specs = pooled_cache_specs(cfg)
@@ -313,7 +313,7 @@ def packed_config(monkeypatch, pack, *, spec_tokens=3, tp=8):
 def test_packed_compressed_keys_share_owner_pages_including_mtp(monkeypatch):
     from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
-    from vllm_torchtpu.models.qwen4_exp.pool_layout import (
+    from vllm_torchtpu.models.vllm.qwen4_exp.pool_layout import (
         check_packed_compressed_groups,
     )
 
@@ -370,7 +370,7 @@ def test_unpacked_specs_are_unchanged_by_default(monkeypatch):
 
 
 def test_packed_pool_binds_every_qsa_layer_to_its_owner_slot(monkeypatch):
-    from vllm_torchtpu.models.qwen4_exp.pooled_cache import Qwen4ExpPooledCache
+    from vllm_torchtpu.models.vllm.qwen4_exp.pooled_cache import Qwen4ExpPooledCache
 
     cfg = packed_config(monkeypatch, True)
     layout, specs = pooled_cache_specs(cfg)
@@ -403,7 +403,7 @@ def test_packed_pool_binds_every_qsa_layer_to_its_owner_slot(monkeypatch):
 def test_qsa_bind_pool_threads_owner_table_and_static_slot():
     from functools import partial
 
-    from vllm_torchtpu.models.qwen4_exp.qsa import Qwen4ExpQSA
+    from vllm_torchtpu.models.vllm.qwen4_exp.qsa import Qwen4ExpQSA
 
     attention = object.__new__(Qwen4ExpQSA)
     torch.nn.Module.__init__(attention)
@@ -440,7 +440,7 @@ def test_paired_main_kv_pairs_target_layers_and_keeps_mtp_pages(
 ):
     from vllm.v1.kv_cache_interface import FullAttentionSpec
 
-    from vllm_torchtpu.models.qwen4_exp.pool_layout import (
+    from vllm_torchtpu.models.vllm.qwen4_exp.pool_layout import (
         check_packed_compressed_groups,
     )
 
@@ -506,7 +506,7 @@ def test_unpaired_specs_are_unchanged_by_default(monkeypatch):
 
 
 def test_paired_pool_binds_main_owner_only_for_paired_layers(monkeypatch):
-    from vllm_torchtpu.models.qwen4_exp.pooled_cache import Qwen4ExpPooledCache
+    from vllm_torchtpu.models.vllm.qwen4_exp.pooled_cache import Qwen4ExpPooledCache
 
     monkeypatch.setenv("QWEN4_EXP_PACK_MAIN_KV", "0")
     _, unpaired = pooled_cache_specs(packed_config(monkeypatch, True))
@@ -543,7 +543,7 @@ def test_paired_pool_binds_main_owner_only_for_paired_layers(monkeypatch):
 def test_qsa_bind_pool_threads_main_owner_table_and_slot():
     from functools import partial
 
-    from vllm_torchtpu.models.qwen4_exp.qsa import Qwen4ExpQSA
+    from vllm_torchtpu.models.vllm.qwen4_exp.qsa import Qwen4ExpQSA
 
     attention = object.__new__(Qwen4ExpQSA)
     torch.nn.Module.__init__(attention)
@@ -586,7 +586,7 @@ def dcp_config(monkeypatch, *, pair=False, compressed=False, dcp="2", tp=8):
     "raw,want", [(None, 1), ("0", 1), ("1", 1), ("2", 2), ("3", None)]
 )
 def test_main_kv_dcp_reads_the_flag(monkeypatch, raw, want):
-    from vllm_torchtpu.models.qwen4_exp.pool_layout import main_kv_dcp
+    from vllm_torchtpu.models.vllm.qwen4_exp.pool_layout import main_kv_dcp
 
     if raw is None:
         monkeypatch.delenv("VLLM_TPU_QSA_MAIN_KV_DCP", raising=False)

@@ -377,7 +377,7 @@ def resolve_model_owned_pool_geometry(
     one page, so the model describes the pool's carrier rows and every
     group's page moves as opaque bytes.
     """
-    from vllm_torchtpu.models.qwen4_exp.offload import (
+    from vllm_torchtpu.models.vllm.qwen4_exp.offload import (
         is_qwen4_exp,
         offload_pool_geometry,
     )
@@ -3332,7 +3332,7 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
         """The classes from every worker's own plan, refused outside the local
         DRAM tier and outside the served geometry. A shared-memory host pool
         is refused before this, with the flag or without."""
-        from vllm_torchtpu.models.qwen4_exp.offload import (
+        from vllm_torchtpu.models.vllm.qwen4_exp.offload import (
             is_qwen4_exp,
             tier_group_kind,
         )
@@ -3453,10 +3453,10 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
 
     @staticmethod
     def _compressed_key_live_bytes(vllm_config: VllmConfig) -> int:
-        from vllm_torchtpu.models.qwen4_exp.pd_manifest import (
+        from vllm_torchtpu.models.vllm.qwen4_exp.pd_manifest import (
             compressed_live_bytes,
         )
-        from vllm_torchtpu.models.qwen4_exp.pool_layout import (
+        from vllm_torchtpu.models.vllm.qwen4_exp.pool_layout import (
             pooled_cache_specs,
         )
 

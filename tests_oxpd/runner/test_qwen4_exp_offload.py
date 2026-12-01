@@ -26,9 +26,9 @@ from vllm.v1.kv_cache_interface import (
 
 from tests.models.vllm.test_qwen4_exp_mtp import mtp_config, spec_config
 from tests.runner.test_qwen4_exp_pool import pool_config
-from vllm_torchtpu.models.qwen4_exp import config as qconfig
-from vllm_torchtpu.models.qwen4_exp.offload import offload_pool_geometry
-from vllm_torchtpu.models.qwen4_exp.pool_layout import pooled_cache_specs
+from vllm_torchtpu.models.vllm.qwen4_exp import config as qconfig
+from vllm_torchtpu.models.vllm.qwen4_exp.offload import offload_pool_geometry
+from vllm_torchtpu.models.vllm.qwen4_exp.pool_layout import pooled_cache_specs
 
 GiB = 1024**3
 ARCH = "Qwen4ExpForConditionalGeneration"

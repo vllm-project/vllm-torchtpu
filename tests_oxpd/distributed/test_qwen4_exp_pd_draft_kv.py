@@ -71,7 +71,7 @@ def producer_config(k=1, tp=1, pp=8, prefix_caching=False, role="kv_producer"):
     by default the served prefill shape, PP8 x TP1 (TP x DP x PP = 8)."""
     from tests.models.vllm.test_qwen4_exp_mtp import spec_config
     from tests.runner.test_qwen4_exp_offload import offload_config
-    from vllm_torchtpu.models.qwen4_exp import config as qconfig
+    from vllm_torchtpu.models.vllm.qwen4_exp import config as qconfig
 
     cfg = offload_config()  # TP8/EP8, FP8 KV, MTP K=3
     cfg.parallel_config.tensor_parallel_size = tp
@@ -137,7 +137,7 @@ def connector_config(k=1, tp=1, pp=8, producer=True, method="mtp"):
 def test_one_predicate_admits_only_the_flagged_pp_tp1_k1_mtp_producer(
     monkeypatch, kwargs, env, want
 ):
-    from vllm_torchtpu.models.qwen4_exp.config import pd_prefill_mtp_producer
+    from vllm_torchtpu.models.vllm.qwen4_exp.config import pd_prefill_mtp_producer
 
     monkeypatch.setenv("QWEN4_EXP_PD_DRAFT_KV", "1")
     for name, value in env.items():
@@ -156,7 +156,7 @@ def test_one_predicate_admits_only_the_flagged_pp_tp1_k1_mtp_producer(
     "prefix_caching", [pytest.param(False, id="none"), pytest.param(True, id="align")]
 )
 def test_config_admits_the_flagged_pp_tp1_k1_producer(prefix_caching):
-    from vllm_torchtpu.models.qwen4_exp.config import validate_config
+    from vllm_torchtpu.models.vllm.qwen4_exp.config import validate_config
 
     validate_config(producer_config(prefix_caching=prefix_caching))
 
@@ -170,7 +170,7 @@ def test_config_admits_the_flagged_pp_tp1_k1_producer(prefix_caching):
     ],
 )
 def test_config_refuses_every_other_pipeline_mtp(monkeypatch, kwargs, flag_on):
-    from vllm_torchtpu.models.qwen4_exp.config import validate_config
+    from vllm_torchtpu.models.vllm.qwen4_exp.config import validate_config
 
     set_flag(monkeypatch, flag_on)
     with pytest.raises(ValueError, match="pipeline parallelism requires TP1 stages"):
@@ -181,7 +181,7 @@ def test_config_refuses_every_other_pipeline_mtp(monkeypatch, kwargs, flag_on):
 def test_config_flag_does_not_admit_mtp_on_a_non_pipeline_producer():
     """A TP8 producer stays refused with the flag too (without it:
     test_still_rejects_mtp_on_a_producer_and_caching_without_align)."""
-    from vllm_torchtpu.models.qwen4_exp.config import validate_config
+    from vllm_torchtpu.models.vllm.qwen4_exp.config import validate_config
 
     with pytest.raises(ValueError, match="staged TP>1 decode"):
         validate_config(producer_config(k=1, tp=8, pp=1))
@@ -196,7 +196,7 @@ def build_connector(cfg):
     from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 
     from vllm_torchtpu.distributed.kv_transfer.tpu_connector import TPURaidenConnector
-    from vllm_torchtpu.models.qwen4_exp.pd_connector import Qwen4ExpRaidenConnector
+    from vllm_torchtpu.models.vllm.qwen4_exp.pd_connector import Qwen4ExpRaidenConnector
 
     with patch.object(TPURaidenConnector, "__init__", lambda self, *a, **k: None):
         return Qwen4ExpRaidenConnector(cfg, KVConnectorRole.SCHEDULER, None)
@@ -231,7 +231,7 @@ def test_connector_keeps_the_decode_only_mtp_rule():
 
 
 def raiden_worker(cfg, *, producer=True, tp_size=1):
-    from vllm_torchtpu.models.qwen4_exp.pd_connector import Qwen4ExpRaidenWorker
+    from vllm_torchtpu.models.vllm.qwen4_exp.pd_connector import Qwen4ExpRaidenWorker
 
     worker = object.__new__(Qwen4ExpRaidenWorker)
     worker.vllm_config, worker.is_producer, worker.tp_size = cfg, producer, tp_size
@@ -262,7 +262,7 @@ def semantics(monkeypatch, flag_on, *, tp_size):
     import torch
 
     from vllm_torchtpu import envs
-    from vllm_torchtpu.models.qwen4_exp import pd_connector as pc
+    from vllm_torchtpu.models.vllm.qwen4_exp import pd_connector as pc
 
     set_flag(monkeypatch, flag_on)
     worker = object.__new__(pc.Qwen4ExpRaidenWorker)
@@ -294,7 +294,7 @@ def peer_fingerprint(sem):
     from vllm_torchtpu.distributed.kv_transfer.raiden.layout_fingerprint import (
         canonical_layout_fingerprint,
     )
-    from vllm_torchtpu.models.qwen4_exp.pd_connector import (
+    from vllm_torchtpu.models.vllm.qwen4_exp.pd_connector import (
         _owner_invariant_semantics,
     )
 
@@ -304,7 +304,7 @@ def peer_fingerprint(sem):
 
 
 def test_draft_kv_flag_is_part_of_the_loaded_state_identity(monkeypatch):
-    from vllm_torchtpu.models.qwen4_exp.pd_connector import (
+    from vllm_torchtpu.models.vllm.qwen4_exp.pd_connector import (
         _owner_invariant_semantics,
     )
 
@@ -382,7 +382,7 @@ def _finish(conn, req_id, num_cached_tokens=-1, num_tokens=12799):
 
 @pytest.mark.usefixtures("flag")
 def test_producer_publishes_the_prefix_hit_it_was_last_scheduled_with():
-    from vllm_torchtpu.models.qwen4_exp.pd_staging import PRODUCER_HIT_PARAM
+    from vllm_torchtpu.models.vllm.qwen4_exp.pd_staging import PRODUCER_HIT_PARAM
 
     conn = build_connector(connector_config())
     _schedule(conn, new=[("r1", 6400), ("r2", 0), ("r5", 3200)])
@@ -397,7 +397,7 @@ def test_producer_publishes_the_prefix_hit_it_was_last_scheduled_with():
 
 
 def test_only_the_f2_producer_publishes_a_hit(monkeypatch):
-    from vllm_torchtpu.models.qwen4_exp.pd_staging import PRODUCER_HIT_PARAM
+    from vllm_torchtpu.models.vllm.qwen4_exp.pd_staging import PRODUCER_HIT_PARAM
 
     cfg = connector_config()
     cfg.speculative_config = None  # a producer without the draft
@@ -410,7 +410,7 @@ def test_only_the_f2_producer_publishes_a_hit(monkeypatch):
 
 
 def test_worker_hands_the_carried_hit_to_the_staging_and_keeps_it_in_the_snapshot():
-    from vllm_torchtpu.models.qwen4_exp.pd_connector import Qwen4ExpRaidenWorker
+    from vllm_torchtpu.models.vllm.qwen4_exp.pd_connector import Qwen4ExpRaidenWorker
 
     calls = []
 
@@ -449,12 +449,12 @@ def test_producer_draft_specs_are_non_prefix_cacheable_on_both_legs(monkeypatch)
     the served image's verdict on config.non_prefix_cacheable."""
     from vllm.v1.core.kv_cache_utils import get_kv_cache_groups
 
-    from vllm_torchtpu.models.qwen4_exp import pd_staging
-    from vllm_torchtpu.models.qwen4_exp.config import (
+    from vllm_torchtpu.models.vllm.qwen4_exp import pd_staging
+    from vllm_torchtpu.models.vllm.qwen4_exp.config import (
         ensure_kv_group_size_rule,
         pd_prefill_mtp_producer,
     )
-    from vllm_torchtpu.models.qwen4_exp.pool_layout import pooled_cache_specs
+    from vllm_torchtpu.models.vllm.qwen4_exp.pool_layout import pooled_cache_specs
 
     monkeypatch.setenv("QWEN4_EXP_PD_DRAFT_KV", "1")
     ensure_kv_group_size_rule()
@@ -490,7 +490,7 @@ def test_the_mtp_draft_satisfies_supports_pp():
     was False); the draft declares it by attribute and never makes intermediate tensors."""
     from vllm.model_executor.models.interfaces import supports_pp
 
-    from vllm_torchtpu.models.qwen4_exp.mtp import Qwen4ExpMTP
+    from vllm_torchtpu.models.vllm.qwen4_exp.mtp import Qwen4ExpMTP
 
     assert supports_pp(Qwen4ExpMTP)
     with pytest.raises(NotImplementedError, match="runs whole on the last pipeline stage"):
@@ -509,8 +509,8 @@ def test_producer_draft_keeps_the_target_grouping_and_pool_size(monkeypatch):
     static pool grows only by the draft's own groups."""
     from vllm.v1.core.kv_cache_utils import get_kv_cache_groups
 
-    from vllm_torchtpu.models.qwen4_exp import config as qconfig
-    from vllm_torchtpu.models.qwen4_exp.pool_layout import pooled_cache_specs
+    from vllm_torchtpu.models.vllm.qwen4_exp import config as qconfig
+    from vllm_torchtpu.models.vllm.qwen4_exp.pool_layout import pooled_cache_specs
 
     monkeypatch.setenv("QWEN4_EXP_PD_DRAFT_KV", "1")
     monkeypatch.delenv("QWEN4_EXP_STATIC_POOL_FILL", raising=False)
@@ -558,8 +558,8 @@ def test_mtp_prefill_warmup_block_ids_fit_every_producer_group(monkeypatch):
     from vllm.v1.core.kv_cache_utils import get_kv_cache_groups
     from vllm.v1.kv_cache_interface import MambaSpec
 
-    from vllm_torchtpu.models.qwen4_exp import config as qconfig
-    from vllm_torchtpu.models.qwen4_exp.pool_layout import pooled_cache_specs
+    from vllm_torchtpu.models.vllm.qwen4_exp import config as qconfig
+    from vllm_torchtpu.models.vllm.qwen4_exp.pool_layout import pooled_cache_specs
     from vllm_torchtpu.runner.tpu_runner import mtp_prefill_warmup_block_ids
 
     try:
@@ -615,8 +615,8 @@ def test_producer_refuses_a_draft_that_changes_the_grouping(monkeypatch):
     numbers, not left to fail later as an over-sized pool."""
     from vllm.v1.core.kv_cache_utils import get_kv_cache_groups
 
-    from vllm_torchtpu.models.qwen4_exp import config as qconfig
-    from vllm_torchtpu.models.qwen4_exp.pool_layout import pooled_cache_specs
+    from vllm_torchtpu.models.vllm.qwen4_exp import config as qconfig
+    from vllm_torchtpu.models.vllm.qwen4_exp.pool_layout import pooled_cache_specs
 
     monkeypatch.setenv("QWEN4_EXP_PD_DRAFT_KV", "1")
     qconfig.ensure_kv_group_size_rule()

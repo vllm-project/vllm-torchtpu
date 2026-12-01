@@ -8,8 +8,8 @@ import pytest
 import torch
 
 from vllm_torchtpu import envs
-from vllm_torchtpu.models.qwen4_exp import hc_engagement as E
-from vllm_torchtpu.models.qwen4_exp.hyperconnection import GatedResidual, HyperConnectionConfig
+from vllm_torchtpu.models.vllm.qwen4_exp import hc_engagement as E
+from vllm_torchtpu.models.vllm.qwen4_exp.hyperconnection import GatedResidual, HyperConnectionConfig
 
 
 @pytest.fixture(autouse=True)

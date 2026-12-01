@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Fused prefill PLE layer after the table lookup (P-DENSE D1).
 
-The served layer (``models/qwen4_exp/ple.py`` gated_values, three
+The served layer (``models/vllm/qwen4_exp/ple.py`` gated_values, three
 ``GroupedGemmaRMSNorm`` and ``kernels/qwen4_exp/ple.py`` short_conv) runs as
 many XLA passes over [T, hc * hidden] tensors, several of them in f32, and the
 conv's history taps as four [T, C] gathers from a [R, state_len, C] table.

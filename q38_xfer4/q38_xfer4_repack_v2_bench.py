@@ -337,7 +337,7 @@ def main():
     if os.environ.get("CDK_OUTPUT_DIR"):
         q38_script_result.clear()
     sys.path.insert(0, os.path.join(os.getcwd(), "src"))
-    from vllm_torchtpu.models.qwen4_exp import pd_staging as st
+    from vllm_torchtpu.models.vllm.qwen4_exp import pd_staging as st
 
     g = geometry(a.cpu_smoke)
     if a.gdn_v2:

@@ -30,7 +30,7 @@ HEAD = os.path.join(HERE, "..", "..", "src", "vllm_torchtpu")
 BASE = os.path.join(os.environ.get("Q38_V5C_BASE_SRC", "/nonexistent"), "vllm_torchtpu")
 ALLOW = {
     "runner/tpu_runner.py": {"doc_p1": 1, "p1_log_fn": 1, "p1_inlined": 2, "p1_return_rows": 1},
-    "models/qwen4_exp/mtp.py": {"A1_load_agreement": 1, "A2_logger": 1, "A2_logger_import": 1, "doc_emb": 2},
+    "models/vllm/qwen4_exp/mtp.py": {"A1_load_agreement": 1, "A2_logger": 1, "A2_logger_import": 1, "doc_emb": 2},
     "layers/adapter/sample/vp_sampler.py": {"doc_vrng": 2},
     "platforms/tpu_platform.py": {"sfplat_gate": 1, "sfplat_elif": 1},
 }
@@ -82,7 +82,7 @@ def _bites(rel, old, new, want, chain=None):
 
 
 def test_o3_the_check_bites_on_each_piece():
-    r, e, m, i = "runner/tpu_runner.py", "spec_decode/eagle3.py", "models/qwen4_exp/mtp.py", "__init__.py"
+    r, e, m, i = "runner/tpu_runner.py", "spec_decode/eagle3.py", "models/vllm/qwen4_exp/mtp.py", "__init__.py"
     # P1 sampsnap and statsasync branches unguarded
     _bites(r, '        if _l6_ab.on("sampsnap"):\n            # q38 L4 T-2 stage 1 SAMP-SNAP: one upload per num_active value.\n',
            '        if self._vps_fb_chunks >= 0:\n            # q38 L4 T-2 stage 1 SAMP-SNAP: one upload per num_active value.\n',

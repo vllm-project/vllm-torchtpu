@@ -110,7 +110,7 @@ def test_kernel_at_rows_b_with_operands_packed_at_max(rpa_stand_in, monkeypatch,
     l1c._interpret_keep_params(monkeypatch)
     l1c._route_any_dcp(monkeypatch)
     if D > 1:
-        from vllm_torchtpu.models.qwen4_exp import pool_layout
+        from vllm_torchtpu.models.vllm.qwen4_exp import pool_layout
 
         monkeypatch.setenv(pool_layout.MAIN_KV_DCP_ENV, str(D))
     live_n = _live(B)

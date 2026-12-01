@@ -652,7 +652,71 @@ def _patch_multiproc_worker_global_rank_env() -> None:
         return
     _orig = WorkerProc.make_worker_process
 
+    def _q38_parallel_spawn(vllm_config, local_rank, rank, *args, **kwargs):
+        # q38 STARTUP-1: Silky Arora's #2833 body (silkyarora/disagg-1116startup-all
+        # 9874567650), reached only with VLLM_TPU_Q38_STARTUP_PARALLEL_SPAWN=1.
+        import contextlib
+
+        from vllm.utils.system_utils import set_env_var
+
+        from vllm_torchtpu.executors.worker_spawn import exclusive_spawn
+
+        pc = vllm_config.parallel_config
+        # The binding goes through the parent's os.environ, so a spawn's env
+        # writes and process start must not overlap another's, whichever
+        # thread MultiprocExecutor starts it from. Large pipes let the start
+        # return before the child has imported.
+        with exclusive_spawn(pc.local_world_size):
+            binding = get_tpu_worker_binding(
+                pc,
+                rank,
+                local_rank,
+                env=_os.environ,
+                dp_collectives=requires_dp_collectives(vllm_config),
+            )
+            env = binding.as_env()
+            # VLLM_TPU_DEVICE_ORDER lists a physical device per local rank,
+            # so consecutive ranks (a two-device pipeline stage) can sit on
+            # different chips; TorchTPU reads TPU_VISIBLE_DEVICES at import,
+            # hence set here.
+            order = envs.VLLM_TPU_DEVICE_ORDER
+            if order:
+                device = [int(x) for x in order.split(",")][binding.local_rank]
+                env["TPU_VISIBLE_CHIPS"] = str(device)
+                env["TPU_VISIBLE_DEVICES"] = str(device)
+                logger.info(
+                    "Applied TPU patch: worker spawn env local rank %d -> device %d "
+                    "(VLLM_TPU_DEVICE_ORDER=%s)",
+                    binding.local_rank,
+                    device,
+                    order,
+                )
+            logger.info(
+                "Applied TPU patch: worker spawn env RANK=%d LOCAL_RANK=%d "
+                "WORLD_SIZE=%d LOCAL_WORLD_SIZE=%d "
+                "(rank=%d local_rank=%d dp_rank=%d dp_size=%d offset=%d "
+                "init_local_rank=%d; q38 parallel spawn)",
+                binding.rank,
+                binding.local_rank,
+                binding.world_size,
+                binding.local_world_size,
+                rank,
+                local_rank,
+                binding.dp_rank,
+                binding.dp_size,
+                binding.local_rank_offset,
+                binding.init_local_rank,
+            )
+            # The child copies os.environ when it starts; restore the parent's
+            # afterwards so this binding does not leak into the next spawn.
+            with contextlib.ExitStack() as stack:
+                for name, value in env.items():
+                    stack.enter_context(set_env_var(name, value))
+                return _orig(vllm_config, local_rank, rank, *args, **kwargs)
+
     def _wrapped(vllm_config, local_rank, rank, *args, **kwargs):
+        if envs.VLLM_TPU_Q38_STARTUP_PARALLEL_SPAWN:
+            return _q38_parallel_spawn(vllm_config, local_rank, rank, *args, **kwargs)
         pc = vllm_config.parallel_config
         binding = get_tpu_worker_binding(
             pc,
@@ -2116,7 +2180,7 @@ def _patch_vllm_vocab_parallel_embedding() -> None:
             # q38 L4 EMB-REP-TGT (VLLM_TPU_TARGET_EMBED_REPL): bound only on the Qwen3.8 target's
             # embedding by Qwen4ExpMTP.bind_replicated_embedding; the TP-summed rows from DRAFT-2
             # (c)'s replicated table, bit for bit, with no all-reduce.
-            from vllm_torchtpu.models.qwen4_exp.mtp import replicated_lookup
+            from vllm_torchtpu.models.vllm.qwen4_exp.mtp import replicated_lookup
 
             return replicated_lookup(table, input_)
         input_mask = None

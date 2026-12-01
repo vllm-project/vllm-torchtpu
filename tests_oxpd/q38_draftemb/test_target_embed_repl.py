@@ -50,7 +50,7 @@ def _holder(shard, repl, tgt):
 
 
 def _bind(holder):
-    from vllm_torchtpu.models.qwen4_exp import mtp
+    from vllm_torchtpu.models.vllm.qwen4_exp import mtp
 
     return mtp.Qwen4ExpMTP.bind_replicated_embedding(NS(model=holder))
 

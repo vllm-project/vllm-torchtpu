@@ -61,7 +61,7 @@ def main():
     import jax.numpy as jnp
     from torch_tpu._internal import pallas, sync
 
-    from vllm_torchtpu.models.qwen4_exp import pd_staging as st
+    from vllm_torchtpu.models.vllm.qwen4_exp import pd_staging as st
 
     dev = "tpu"
     R = 128

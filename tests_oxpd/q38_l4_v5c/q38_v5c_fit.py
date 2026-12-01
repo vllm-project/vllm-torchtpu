@@ -24,7 +24,7 @@ os.environ["QWEN4_EXP_MAX_POOL_BYTES"] = str(51539607552)  # FINAL's decode rend
 os.environ.pop("QWEN4_EXP_POOL_HEADROOM_BYTES", None)
 os.environ.pop("QWEN4_EXP_POOL_GRAPH_COPIES", None)
 
-from vllm_torchtpu.models.qwen4_exp import config as qcfg  # noqa: E402
+from vllm_torchtpu.models.vllm.qwen4_exp import config as qcfg  # noqa: E402
 
 LIMIT = 94.74 * GiB
 SCRATCH = 1.12 * GiB

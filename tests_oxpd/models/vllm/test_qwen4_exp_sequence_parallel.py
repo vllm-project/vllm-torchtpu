@@ -12,8 +12,8 @@ import pytest
 import torch
 from torch import nn
 
-from vllm_torchtpu.models.qwen4_exp import sequence_parallel as sp
-from vllm_torchtpu.models.qwen4_exp.hyperconnection import (
+from vllm_torchtpu.models.vllm.qwen4_exp import sequence_parallel as sp
+from vllm_torchtpu.models.vllm.qwen4_exp.hyperconnection import (
     GatedResidual,
     HyperConnectionConfig,
 )
@@ -181,7 +181,7 @@ class SplitMoE(nn.Module):
 
 
 def make_layer(tp, layer_type, attn_hc, mlp_hc, attn_weight, moe_weight):
-    from vllm_torchtpu.models.qwen4_exp.model import Qwen4ExpDecoderLayer
+    from vllm_torchtpu.models.vllm.qwen4_exp.model import Qwen4ExpDecoderLayer
 
     layer = Qwen4ExpDecoderLayer.__new__(Qwen4ExpDecoderLayer)
     nn.Module.__init__(layer)
@@ -279,7 +279,7 @@ def test_decoder_layer_sequence_parallel_matches_tp(
 
 
 def test_ple_gate_sequence_parallel_matches_tp(tp2):
-    from vllm_torchtpu.models.qwen4_exp.ple import Qwen4ExpPLELayer
+    from vllm_torchtpu.models.vllm.qwen4_exp.ple import Qwen4ExpPLELayer
 
     torch.random.default_generator.manual_seed(1)
     embed = 24

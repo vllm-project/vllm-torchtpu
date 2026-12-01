@@ -184,7 +184,7 @@ def check(out, ref, attended, ulps: int = 2) -> dict:
 @pytest.mark.parametrize("dcp", [1, 2, 4])
 def test_loop_pass_matches_stock(monkeypatch, dcp):
     """T = 1 (fused-loop pass): 4 requests, R = dcp ranks of one DCP group (R = 2 at DCP 1)."""
-    from vllm_torchtpu.models.qwen4_exp import pool_layout
+    from vllm_torchtpu.models.vllm.qwen4_exp import pool_layout
 
     if dcp > 1:
         monkeypatch.setenv(pool_layout.MAIN_KV_DCP_ENV, str(dcp))
@@ -196,7 +196,7 @@ def test_loop_pass_matches_stock(monkeypatch, dcp):
 def test_step0_matches_stock(monkeypatch, dcp):
     """T = 4 (draft step 0): every verify row projected (K / V out for the writer), one draft row per request
     attended at slots 3 / 0 / 2 / 1."""
-    from vllm_torchtpu.models.qwen4_exp import pool_layout
+    from vllm_torchtpu.models.vllm.qwen4_exp import pool_layout
 
     if dcp > 1:
         monkeypatch.setenv(pool_layout.MAIN_KV_DCP_ENV, str(dcp))
@@ -210,7 +210,7 @@ def test_step0_matches_stock(monkeypatch, dcp):
 def test_core_width_pad_matches(monkeypatch):
     """H = 1280 (not a multiple of min(1024, H), as Qwen3.8's 2560): the core runs at 2048 columns, the input is
     zero-padded and the projection reads the true 1280 (DCP 4, T = 1)."""
-    from vllm_torchtpu.models.qwen4_exp import pool_layout
+    from vllm_torchtpu.models.vllm.qwen4_exp import pool_layout
 
     assert qd.core_width(1280) == 2048 and qd.core_width(2560) == 3072 and qd.core_width(256) == 256
     assert qd.core_width(10240) == 10240
@@ -221,7 +221,7 @@ def test_core_width_pad_matches(monkeypatch):
 
 def test_union_phys_matches(monkeypatch):
     """`union_phys` (D14's served `wholephys`): physical micro-page ids per request, same addresses."""
-    from vllm_torchtpu.models.qwen4_exp import pool_layout
+    from vllm_torchtpu.models.vllm.qwen4_exp import pool_layout
 
     monkeypatch.setenv(pool_layout.MAIN_KV_DCP_ENV, "4")
     out, ref, att, *_ = run_draft(T=1, R=4, dcp=4, phys=True)
@@ -231,7 +231,7 @@ def test_union_phys_matches(monkeypatch):
 def test_dcp4_unsplit_pool_is_caught(monkeypatch):
     """Negative control: the DCP-4 kind on the unsplit pool (each rank reads rows it does not own as its own)
     must fail the rule, so the rule sees the ownership."""
-    from vllm_torchtpu.models.qwen4_exp import pool_layout
+    from vllm_torchtpu.models.vllm.qwen4_exp import pool_layout
 
     monkeypatch.setenv(pool_layout.MAIN_KV_DCP_ENV, "4")
     out, ref, att, *_ = run_draft(T=1, R=4, dcp=4, split=False)

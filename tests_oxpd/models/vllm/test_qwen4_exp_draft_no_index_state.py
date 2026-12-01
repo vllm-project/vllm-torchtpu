@@ -25,8 +25,8 @@ from qwen4_exp_test_utils import q4exp_text_config as attention_config
 
 from vllm_torchtpu.kernels.qwen4_exp import pooled_qsa
 from vllm_torchtpu.layers.adapter.custom_ops import qsa_op
-from vllm_torchtpu.models.qwen4_exp import qsa as qsa_module
-from vllm_torchtpu.models.qwen4_exp.qsa import QSAMetadata, Qwen4ExpQSA
+from vllm_torchtpu.models.vllm.qwen4_exp import qsa as qsa_module
+from vllm_torchtpu.models.vllm.qwen4_exp.qsa import QSAMetadata, Qwen4ExpQSA
 
 DRAFT = "mtp.layers.2.self_attn"
 TARGET = "model.layers.1.self_attn"
@@ -454,7 +454,7 @@ def test_engagement_marker_once_per_process_only_when_engaged(monkeypatch, no_in
 def test_producer_refuses_the_flag_at_load(monkeypatch, role, shared, no_index, refused):
     from test_qwen4_exp_shared_selection_bind import TOKENS, _models
 
-    from vllm_torchtpu.models.qwen4_exp import mtp as mtp_module
+    from vllm_torchtpu.models.vllm.qwen4_exp import mtp as mtp_module
 
     _env(monkeypatch, shared=shared, no_index=no_index)
     target, draft = _models()

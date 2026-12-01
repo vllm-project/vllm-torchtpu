@@ -13,10 +13,10 @@ from vllm.v1.core.kv_cache_utils import (
 )
 from vllm.v1.kv_cache_interface import CircularBufferSpec, MLAAttentionSpec
 
-from tests.models.qwen4_exp_test_utils import q4exp_text_config
-from vllm_torchtpu.models.qwen4_exp.cache import Qwen4ExpCache
-from vllm_torchtpu.models.qwen4_exp.config import native_cache_capacity
-from vllm_torchtpu.models.qwen4_exp.qsa import Qwen4ExpQSA
+from tests.models.vllm.qwen4_exp_test_utils import q4exp_text_config
+from vllm_torchtpu.models.vllm.qwen4_exp.cache import Qwen4ExpCache
+from vllm_torchtpu.models.vllm.qwen4_exp.config import native_cache_capacity
+from vllm_torchtpu.models.vllm.qwen4_exp.qsa import Qwen4ExpQSA
 
 
 @pytest.mark.parametrize("tp", [1, 2, 4, 8])
@@ -202,7 +202,7 @@ def test_native_groups_last_blocks_and_real_capacity(
     from vllm_torchtpu.layers.core.attention_metadata import (
         AttentionMetadataBuilderContext,
     )
-    from vllm_torchtpu.models.qwen4_exp import cache as cache_module
+    from vllm_torchtpu.models.vllm.qwen4_exp import cache as cache_module
 
     # Exercise the actual allocation/binding path without allocating GiBs of
     # CPU memory. Each stand-in records the requested shape/dtype and owns a
@@ -308,7 +308,7 @@ def test_gdn_planner_matches_existing_adapter(monkeypatch, tp, ssm_dtype):
     from vllm_torchtpu.layers.adapter.custom_ops.gdn_attention_op import (
         VllmGatedDeltaNetAttention,
     )
-    from vllm_torchtpu.models.qwen4_exp.config import gdn_cache_spec
+    from vllm_torchtpu.models.vllm.qwen4_exp.config import gdn_cache_spec
 
     # This planner describes private state; pooled state has its own contract.
     monkeypatch.setenv("TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", "0")

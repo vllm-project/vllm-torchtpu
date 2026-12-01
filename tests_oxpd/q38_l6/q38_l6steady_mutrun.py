@@ -18,7 +18,7 @@ import tempfile
 ROOT = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else ".")
 S = "src/vllm_torchtpu/runner/l6_steady.py"
 R = "src/vllm_torchtpu/runner/tpu_runner.py"
-I = "src/vllm_torchtpu/models/qwen4_exp/inputs.py"
+I = "src/vllm_torchtpu/models/vllm/qwen4_exp/inputs.py"
 C = "src/vllm_torchtpu/compilation/tpu_compiler.py"
 T = "tests/q38_l6/test_l6_steady.py"
 RAND = T + "::test_fast_equals_full_over_random_steady_sequences"

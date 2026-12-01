@@ -420,7 +420,7 @@ def test_request_shard_applies():
     import torch
 
     from vllm_torchtpu.layers.adapter.custom_ops.qsa_op import request_shard_applies
-    from vllm_torchtpu.models.qwen4_exp.qsa import Qwen4ExpQSA
+    from vllm_torchtpu.models.vllm.qwen4_exp.qsa import Qwen4ExpQSA
 
     assert request_shard_applies(256, 64, 8, 4)  # B64 verify step
     assert request_shard_applies(16, 64, 8, 4)  # B4 in the 16-token bucket
@@ -502,7 +502,7 @@ def test_o1s_bind_line_logged_on_every_rank(monkeypatch):
     logger.info once per process, whatever the rank (vLLM's info_once defaults to
     scope "local" and would print on the local first rank only)."""
     pytest.importorskip("torch_tpu")
-    from vllm_torchtpu.models.qwen4_exp import qsa as qsa_mod
+    from vllm_torchtpu.models.vllm.qwen4_exp import qsa as qsa_mod
 
     seen = []
 
@@ -546,7 +546,7 @@ def _bound_qsa(monkeypatch, flag, tp_rank=5, dcp=4, tp=8):
     from torch import nn
 
     from vllm_torchtpu.layers.adapter.custom_ops.qsa_op import build_pooled_qsa_op
-    from vllm_torchtpu.models.qwen4_exp import qsa as qsa_mod
+    from vllm_torchtpu.models.vllm.qwen4_exp import qsa as qsa_mod
 
     class Group:
         def __init__(self, size, rank):
@@ -605,7 +605,7 @@ def _traced_subgraphs(module, buckets):
     from torch import nn
     from vllm.compilation.backends import split_graph
 
-    from vllm_torchtpu.models.qwen4_exp.qsa import QSAMetadata
+    from vllm_torchtpu.models.vllm.qwen4_exp.qsa import QSAMetadata
 
     class Step(nn.Module):
         def __init__(self, qsa):
@@ -777,7 +777,7 @@ def test_o1s_target_layers_only(monkeypatch):
     pytest.importorskip("torch_tpu")
     import inspect
 
-    from vllm_torchtpu.models.qwen4_exp import qsa as qsa_mod
+    from vllm_torchtpu.models.vllm.qwen4_exp import qsa as qsa_mod
 
     mode = qsa_mod.Qwen4ExpQSA._decode_request_shard_mode
     monkeypatch.setattr(envs, "VLLM_TPU_QSA_DECODE_REQUEST_SHARD", True, raising=False)
@@ -814,7 +814,7 @@ def test_request_shard_min_rows_gate():
     import torch
 
     from vllm_torchtpu.layers.adapter.custom_ops.qsa_op import request_shard_applies
-    from vllm_torchtpu.models.qwen4_exp.qsa import Qwen4ExpQSA
+    from vllm_torchtpu.models.vllm.qwen4_exp.qsa import Qwen4ExpQSA
 
     for t, s, w, q in itertools.product((8, 12, 16, 32, 48, 52, 64, 96, 128, 224, 256, 512, 2048),
                                         (4, 16, 64), (1, 2, 8), (1, 4)):
@@ -887,7 +887,7 @@ def test_o1s_min_rows_gate_line(monkeypatch):
     """One engagement line per process when the gate is set (every TP rank, plain logger.info);
     nothing when it is 0, so the ungated O1s logs are unchanged."""
     pytest.importorskip("torch_tpu")
-    from vllm_torchtpu.models.qwen4_exp import qsa as qsa_mod
+    from vllm_torchtpu.models.vllm.qwen4_exp import qsa as qsa_mod
 
     seen = []
 

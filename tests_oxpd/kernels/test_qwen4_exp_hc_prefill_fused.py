@@ -19,7 +19,7 @@ from vllm_torchtpu.kernels.qwen4_exp.hc_prefill_fused import (
     hc_prefill_mix,
     prefill_token_tile_ok,
 )
-from vllm_torchtpu.models.qwen4_exp.hyperconnection import (
+from vllm_torchtpu.models.vllm.qwen4_exp.hyperconnection import (
     GatedResidual,
     HyperConnectionConfig,
 )

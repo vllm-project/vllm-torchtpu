@@ -18,6 +18,16 @@ QX_ENV = "VLLM_TPU_MK_DCP_QX_EARLY"
 K = 64
 
 
+def _mkglue_p1a() -> bool:  # q38 MKGLUE-1: True on a form whose layer-47 fold composes SELLOOP / QX / rel_fetch (P1a)
+    from vllm_torchtpu.megakernel.wholestep import qsa_full_l47f
+
+    return hasattr(qsa_full_l47f, "HXP1A_TRACES")
+
+
+_P1A_SKIP = pytest.mark.skipif(_mkglue_p1a(), reason="q38 MKGLUE-1: this form composes the pair (P1a); the composed "
+                               "expectation is tests_oxpd/megakernel/test_mkglue_p1a.py")
+
+
 def _indexed(monkeypatch, *, fold: bool, qx: bool, dcp: int = 4) -> dict:
     from vllm_torchtpu.megakernel_runtime import qwen38_wholestep_call as wsc
 
@@ -40,6 +50,7 @@ def _indexed(monkeypatch, *, fold: bool, qx: bool, dcp: int = 4) -> dict:
     return indexed
 
 
+@_P1A_SKIP
 @pytest.mark.parametrize("dcp", [2, 4])
 def test_l47f_and_qx_together_refuse_at_build(monkeypatch, dcp):
     from vllm_torchtpu.megakernel.wholestep.qsa_full_l47f import lean_step_block
@@ -65,6 +76,7 @@ def test_each_flag_alone_builds_its_block(monkeypatch, dcp):
     print(f"V5 L47FxQX dcp={dcp}: alone L47F -> {type(a).__name__}, alone QX -> {type(b).__name__}", flush=True)
 
 
+@_P1A_SKIP
 def test_l47f_and_gdn_rel_fetch_together_refuse_at_plan(monkeypatch):
     """STACK-D v5 (q38 L1-V5): L47-FOLD-S1's partial last cycle (L 45) and GDN-REL-FETCH (VLLM_TPU_MK_GDN_INK bit 2:
     the whole step's tiles with rel_fetch=True) are not composed either: L47's planner refuses a partial cycle with rel_fetch

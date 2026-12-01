@@ -1395,6 +1395,7 @@ def _effective_row_lengths(
         "score_sublane_align",
         "early_exit_select",
         "scheduling_group_base",
+        "return_step_metadata",
     ),
 )
 def streamindex_topk(
@@ -1433,8 +1434,18 @@ def streamindex_topk(
     score_sublane_align: int = 1,
     early_exit_select: bool = False,
     scheduling_group_base: int | None = None,
+    step_metadata: Any = None,
+    return_step_metadata: bool = False,
 ) -> Any:
     """StreamIndex Top-K retrieval.
+
+    ``step_metadata`` / ``return_step_metadata`` (q38 QSAGLUE-2,
+    VLLM_TPU_QSA_STEP_PLAN; single-chunk calls only): ``return_step_metadata``
+    returns ``(decode_batch_end, row_lengths, pass_metas)``, the step-level
+    metadata and each pass's schedule, before any kernel; ``step_metadata``
+    takes that tuple back as operands in place of computing it. Both read only
+    ``seq_lens`` / ``cu_q_lens`` / ``distribution`` and static shapes, so a step's
+    QSA layers can share one copy (``qsa_step_plan``).
 
     ``early_exit_select`` (q38 PSTEP-IDX, VLLM_TPU_QSA_PREFILL_INDEXER_NO_COND;
     needs ``enable_early_exit=False``): the result ``enable_early_exit=True``
@@ -2012,6 +2023,30 @@ def streamindex_topk(
     hoisted = (
         _passes(step_meta[0]) if step_meta is not None and num_chunks == 1 else None
     )
+    if step_metadata is not None or return_step_metadata:
+        # q38 QSAGLUE-2 (VLLM_TPU_QSA_STEP_PLAN, default off): the step plan's
+        # copy of the metadata above (see the docstring).
+        if num_chunks != 1 or pinned or (step_metadata is not None and return_step_metadata):
+            raise ValueError(
+                "step_metadata / return_step_metadata cover single-chunk calls "
+                "without scheduling groups, one at a time"
+            )
+        if step_metadata is not None:
+            plan_end, plan_lengths, plan_metas = step_metadata
+            plan_specs = _pass_specs(plan_end)
+            if len(plan_metas) != len(plan_specs):
+                raise ValueError(
+                    f"step_metadata holds {len(plan_metas)} pass schedules, the call "
+                    f"runs {len(plan_specs)}"
+                )
+            step_meta = (plan_end, plan_lengths)
+            hoisted = tuple(zip(plan_specs, plan_metas))
+        else:
+            plan_end, plan_lengths = (
+                step_meta if step_meta is not None else _step_metadata()
+            )
+            plan_passes = hoisted if hoisted is not None else _passes(plan_end)
+            return plan_end, plan_lengths, tuple(meta for _, meta in plan_passes)
 
     def _padded_score_rows(rows):
         """q38 GLUEPKG IXSEL-ALIAS: ``(rows, padded)`` when the key is on, the

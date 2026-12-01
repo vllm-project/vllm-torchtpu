@@ -16,16 +16,16 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
 )
 
-from tests.models.qwen4_exp_test_utils import q4exp_text_config
-from vllm_torchtpu.models.qwen4_exp.pd import (
+from tests.models.vllm.qwen4_exp_test_utils import q4exp_text_config
+from vllm_torchtpu.models.vllm.qwen4_exp.pd import (
     TransferExtent,
     build_transfer_groups,
     handoff_block_ids,
     skipped_source_pages,
     suffix_pages,
 )
-from vllm_torchtpu.models.qwen4_exp.pool_layout import pooled_cache_specs
-from vllm_torchtpu.models.qwen4_exp.pooled_cache import Qwen4ExpPooledCache
+from vllm_torchtpu.models.vllm.qwen4_exp.pool_layout import pooled_cache_specs
+from vllm_torchtpu.models.vllm.qwen4_exp.pooled_cache import Qwen4ExpPooledCache
 
 
 def cache_groups():

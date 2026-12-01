@@ -16,7 +16,7 @@ import sys
 import torch
 import torch.distributed as dist
 
-from vllm_torchtpu.models.qwen4_exp.pd_connector import Qwen4ExpRaidenWorker
+from vllm_torchtpu.models.vllm.qwen4_exp.pd_connector import Qwen4ExpRaidenWorker
 
 
 class Staging:

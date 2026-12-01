@@ -48,7 +48,7 @@ from vllm_torchtpu.megakernel.wholestep.qsa_full import KV_NEW
 from vllm_torchtpu.megakernel.wholestep.qsa_full_c import IR_NEW, KR_NEW
 from vllm_torchtpu.megakernel.wholestep.spec import wholestep_spec
 from vllm_torchtpu.megakernel.wholestep.tail import TOP
-from vllm_torchtpu.models.qwen4_exp.pool_layout import main_kv_dcp
+from vllm_torchtpu.models.vllm.qwen4_exp.pool_layout import main_kv_dcp
 
 from .qwen38_wholestep_cache import QSALayerCache, wholestep_qsa_writes
 from .qwen38_wholestep_call import (

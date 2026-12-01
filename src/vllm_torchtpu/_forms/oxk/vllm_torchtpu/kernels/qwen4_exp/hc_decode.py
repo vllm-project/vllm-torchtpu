@@ -9,7 +9,7 @@ HC weights into VMEM once per call (one DMA per branch slice, overlapped
 with the normalization) and keeps every intermediate on chip.
 
 It reproduces the TorchTPU eager path's rounding boundaries (see
-``GatedResidual.mix``/``combine`` in models/qwen4_exp/hyperconnection.py):
+``GatedResidual.mix``/``combine`` in models/vllm/qwen4_exp/hyperconnection.py):
 
 * norm = bf16(f32(x) * rsqrt(mean(x^2) + eps) * (1 + f32(w))) per branch
 * gate = bf16(silu(f32(bf16(norm @ down^T) / hc)))

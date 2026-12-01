@@ -6,7 +6,7 @@ import copy
 import pytest
 import torch
 
-from vllm_torchtpu.models.qwen4_exp.pd_identity import (
+from vllm_torchtpu.models.vllm.qwen4_exp.pd_identity import (
     LoadedWeightIdentity,
     canonical_rank_identity,
 )

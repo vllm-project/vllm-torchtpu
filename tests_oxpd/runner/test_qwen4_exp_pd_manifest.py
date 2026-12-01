@@ -14,9 +14,9 @@ from vllm.v1.worker.utils import AttentionGroup
 from tests.runner.test_qwen4_exp_pool import pool_config
 from vllm_torchtpu.distributed.kv_transfer.raiden.pool_manifest import ManifestError
 from vllm_torchtpu.kv_cache_materializer import materialize_kv_cache_tensors
-from vllm_torchtpu.models.qwen4_exp.pd_manifest import build_transfer_manifest
-from vllm_torchtpu.models.qwen4_exp.pool_layout import pooled_cache_specs
-from vllm_torchtpu.models.qwen4_exp.qsa import Qwen4ExpPooledQSABackend
+from vllm_torchtpu.models.vllm.qwen4_exp.pd_manifest import build_transfer_manifest
+from vllm_torchtpu.models.vllm.qwen4_exp.pool_layout import pooled_cache_specs
+from vllm_torchtpu.models.vllm.qwen4_exp.qsa import Qwen4ExpPooledQSABackend
 
 
 def live_pool(tp=1, device="cpu", num_blocks=64, ssm="bfloat16"):

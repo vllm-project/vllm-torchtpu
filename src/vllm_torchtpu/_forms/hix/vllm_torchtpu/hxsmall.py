@@ -102,7 +102,7 @@ def zero_rows_routing(x, topk_weights):
     """q38 HXSMALL LEAN_DRAFT (the draft's armed MoE layers): top-k weights of all-zero input rows set to 0, so experts
     reached only by such rows drop out of the fused kernel's active set (no weight DMA, no matmul).
 
-    Which rows: the drafter zeroes its pad rows before the MoE (models/qwen4_exp/model.py loop step
+    Which rows: the drafter zeroes its pad rows before the MoE (models/vllm/qwen4_exp/model.py loop step
     `torch.where(valid_tokens[:, None], block, 0)`; step 0's zero-padded rows past the live width); a live row with a
     nonzero hidden state keeps its weights bit for bit. Live rows: their coefficients are unchanged and the kernel visits
     the remaining active experts in the same ascending order into the same accumulator, so a live row's output is the
@@ -272,7 +272,7 @@ def _quiet(fn):
 # visible), one line with the ARMED state (the resolved strict env, not engagement) of the three smalls that run outside the whole step:
 #   'q38 HXSMALL armed (whole step <tag>): VLLM_TPU_HXS_LEAN_DRAFT=<0|1> VLLM_TPU_HXS_VERIFY_FUSE=<0|1> VLLM_TPU_HXS_RUNNER_HOIST=<0|1>
 #    runner_hoist_env_gate=<ok|refused(<needs>, ...)>'
-# runner_hoist_env_gate is what the ENV-ONLY legs of RUNNER_HOIST's own gate decide (models/qwen4_exp/inputs.py
+# runner_hoist_env_gate is what the ENV-ONLY legs of RUNNER_HOIST's own gate decide (models/vllm/qwen4_exp/inputs.py
 # Qwen4ExpAdapter._hxs_i32, whose conditions stay as they are; the adapter legs "speculative records" and "no host PLE ids" are not env
 # and are not in it), printed whether or not the key is set; <needs> are _hxs_i32's own names, in its order. Their engagement evidence
 # stays their own load / import / first-host-call lines. A key that does not parse prints error(<type>) instead of raising (never stop

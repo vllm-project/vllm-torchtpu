@@ -72,7 +72,7 @@ def install_eager_programs():
 
 
 def make_adapter(r, *, pooled: bool, ngram: int, eos: int = 7):
-    from vllm_torchtpu.models.qwen4_exp.inputs import Qwen4ExpAdapter, fused_step_inputs
+    from vllm_torchtpu.models.vllm.qwen4_exp.inputs import Qwen4ExpAdapter, fused_step_inputs
 
     a = object.__new__(Qwen4ExpAdapter)
     a.runner = r

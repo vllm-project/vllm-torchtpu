@@ -1045,7 +1045,7 @@ class Qwen38SegmentDriver:
         return _StackedContexts(fast[1])
 
     def bind_and_warmup(self, runner: Any) -> None:
-        from vllm_torchtpu.models.qwen4_exp.model import Qwen4ExpSegmentModel
+        from vllm_torchtpu.models.vllm.qwen4_exp.model import Qwen4ExpSegmentModel
 
         if getattr(runner.model.model, "host_ple_index", None) is not None and not envs.VLLM_TPU_MK_HOST_PLE:
             # forward_segments needs the PLE table on HBM; with PLE CPU offload
@@ -1099,7 +1099,7 @@ class Qwen38SegmentDriver:
                 head=bool(self.segments.head_groups),
             )
             shadow_seg.bind_pool()
-            from vllm_torchtpu.models.qwen4_exp.model import Qwen4ExpSegmentShadowModel
+            from vllm_torchtpu.models.vllm.qwen4_exp.model import Qwen4ExpSegmentShadowModel
 
             # Own compiled class: a second Qwen4ExpSegmentModel instance would share the served
             # segment program's compiled graph (see `_attach_whole_shadow`).
@@ -1183,7 +1183,7 @@ class Qwen38SegmentDriver:
             )
             ok("mk_nogdn", mk_nogdn)
             # Stock layer 0, staged like Qwen4ExpDecoderLayer.forward.
-            from vllm_torchtpu.models.qwen4_exp import sequence_parallel as sp
+            from vllm_torchtpu.models.vllm.qwen4_exp import sequence_parallel as sp
 
             block, residual = layer.attn_hyper_connection.mix(h_in)
             la = layer.linear_attn
@@ -1501,8 +1501,8 @@ class Qwen38SegmentDriver:
     ) -> Any:
         """Serve the step with eager stock layers; on the named segments also run
         the kernel on the same input (private GDN state) and log the diff."""
-        from vllm_torchtpu.models.qwen4_exp import sequence_parallel as sp
-        from vllm_torchtpu.models.qwen4_exp.qsa import QSAMetadata
+        from vllm_torchtpu.models.vllm.qwen4_exp import sequence_parallel as sp
+        from vllm_torchtpu.models.vllm.qwen4_exp.qsa import QSAMetadata
 
         segs, bb = self.segments, runner.model.model
         layers, hc = bb.layers, bb.hc_count
@@ -1662,7 +1662,7 @@ class Qwen38SegmentDriver:
 
     def _attach_whole(self, runner: Any) -> None:
         """The whole-step program (its own compiled class); on failure it stays off."""
-        from vllm_torchtpu.models.qwen4_exp.model import Qwen4ExpWholeStepModel
+        from vllm_torchtpu.models.vllm.qwen4_exp.model import Qwen4ExpWholeStepModel
 
         from .qwen38_wholestep import Qwen38WholeStep
 
@@ -1741,7 +1741,7 @@ class Qwen38SegmentDriver:
         the served module's (a shallow copy shares its buffers)."""
         import copy
 
-        from vllm_torchtpu.models.qwen4_exp.model import (
+        from vllm_torchtpu.models.vllm.qwen4_exp.model import (
             Qwen4ExpSegmentCutModel,
             Qwen4ExpWholeStepShadowModel,
         )
@@ -2030,7 +2030,7 @@ class Qwen38SegmentDriver:
         as one whole-step kernel call each (`qwen38_draft.MkDraft`): draft layer, final
         mixer, lm_head and greedy pick. Needs the whole-step program (its pool and
         geometry) and the fused draft loop; on failure the draft stays stock."""
-        from vllm_torchtpu.models.qwen4_exp.mtp import Qwen4ExpMTP
+        from vllm_torchtpu.models.vllm.qwen4_exp.mtp import Qwen4ExpMTP
 
         from .qwen38_draft import MkDraft
 
@@ -2074,7 +2074,7 @@ class Qwen38SegmentDriver:
         Must run before the draft's first trace; the draft keeps its stock
         layer for rows counts outside the buckets and whenever this fails.
         """
-        from vllm_torchtpu.models.qwen4_exp.mtp import Qwen4ExpMTP
+        from vllm_torchtpu.models.vllm.qwen4_exp.mtp import Qwen4ExpMTP
 
         if not (envs.VLLM_TPU_MTP_DRAFT_ROWS and envs.VLLM_TPU_FUSED_DRAFT_LOOP):
             # Without draft rows, step 0's all-token draft call could carry a

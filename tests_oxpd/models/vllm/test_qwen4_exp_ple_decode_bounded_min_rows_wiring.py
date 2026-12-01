@@ -23,7 +23,7 @@ BND, MINR = "VLLM_TPU_PLE_DECODE_BOUNDED", "VLLM_TPU_PLE_DECODE_BOUNDED_MIN_ROWS
     ({BND: "2", MINR: "48"}, [(3, 9), (3, 9, 2, 48)]),
 ])
 def test_bind_pool_passes_the_min_rows_to_the_bounded_op(monkeypatch, env, want):
-    from vllm_torchtpu.models.qwen4_exp import pooled_ple
+    from vllm_torchtpu.models.vllm.qwen4_exp import pooled_ple
 
     for k in (BND, MINR, "VLLM_TPU_PLE_FUSED", "VLLM_TPU_PLE_CONV_ONEHOT", "Q38_PROBE_PLE_ONEHOT_MUTANT"):
         monkeypatch.delenv(k, raising=False)

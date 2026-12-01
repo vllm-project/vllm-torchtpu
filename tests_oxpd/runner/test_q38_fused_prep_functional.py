@@ -13,8 +13,8 @@ import numpy as np
 import pytest
 import torch
 
-from tests.models.qwen4_exp_test_utils import q4exp_text_config
-from vllm_torchtpu.models.qwen4_exp.inputs import Qwen4ExpAdapter
+from tests.models.vllm.qwen4_exp_test_utils import q4exp_text_config
+from vllm_torchtpu.models.vllm.qwen4_exp.inputs import Qwen4ExpAdapter
 from vllm_torchtpu.runner.model_adapters import ModelInputSnapshot
 
 
@@ -22,7 +22,7 @@ from vllm_torchtpu.runner.model_adapters import ModelInputSnapshot
 @pytest.mark.parametrize("pooled", [False, True])
 def test_functional_fused_prep_leaves_given_record_untouched(monkeypatch, pooled, functional):
     from vllm_torchtpu import envs
-    from vllm_torchtpu.models.qwen4_exp import inputs as inputs_mod
+    from vllm_torchtpu.models.vllm.qwen4_exp import inputs as inputs_mod
 
     spec = 3
     rows, max_reqs, max_len, num_tokens = 4, 6, 64, 16

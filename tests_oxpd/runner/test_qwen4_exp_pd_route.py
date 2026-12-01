@@ -25,7 +25,7 @@ import pytest
 jax = pytest.importorskip("jax")
 jnp = jax.numpy
 
-_DIR = pathlib.Path(__file__).parents[2] / "src/vllm_torchtpu/models/qwen4_exp"
+_DIR = pathlib.Path(__file__).parents[2] / "src/vllm_torchtpu/models/vllm/qwen4_exp"
 
 
 def _load(name):
@@ -297,7 +297,7 @@ def test_served_geometry_every_compact_row_holds_its_token():
 
 def test_routed_spans_and_layout_on_the_connector():
     """The producer's registrations and the routed fingerprint (pd_connector)."""
-    pc = pytest.importorskip("vllm_torchtpu.models.qwen4_exp.pd_connector")
+    pc = pytest.importorskip("vllm_torchtpu.models.vllm.qwen4_exp.pd_connector")
     w = object.__new__(pc.Qwen4ExpRaidenWorker)
     w._qwen_route = GEO
     names = owners()
@@ -340,8 +340,8 @@ def test_a_consumer_built_without_init_takes_the_broadcast_path():
 
     import torch
 
-    from vllm_torchtpu.models.qwen4_exp import pd_staging
-    from vllm_torchtpu.models.qwen4_exp.pd import TransferExtent, TransferGroup
+    from vllm_torchtpu.models.vllm.qwen4_exp import pd_staging
+    from vllm_torchtpu.models.vllm.qwen4_exp.pd import TransferExtent, TransferGroup
 
     s = object.__new__(pd_staging.StagedConsumer)
     assert s.route is None and s.shared is None and s.landing is None

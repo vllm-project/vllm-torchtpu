@@ -7,7 +7,7 @@ import pytest
 
 from tests.runner.test_qwen4_exp_pd_manifest import live_pool
 from vllm_torchtpu.distributed.kv_transfer.raiden.pool_manifest import ManifestError
-from vllm_torchtpu.models.qwen4_exp.pd_manifest import (
+from vllm_torchtpu.models.vllm.qwen4_exp.pd_manifest import (
     build_transfer_manifest,
     measure_transfer_layout,
 )

@@ -45,7 +45,7 @@ import l6_carry_harness as H  # noqa: E402
 import torch  # noqa: E402
 
 from vllm_torchtpu.core import l6_ab  # noqa: E402
-from vllm_torchtpu.models.qwen4_exp import inputs as qinputs  # noqa: E402
+from vllm_torchtpu.models.vllm.qwen4_exp import inputs as qinputs  # noqa: E402
 from vllm_torchtpu.runner import adapt_carry, decode_carry, tpu_runner  # noqa: E402
 
 PERF = time.perf_counter_ns

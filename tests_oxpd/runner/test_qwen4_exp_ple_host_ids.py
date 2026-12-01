@@ -20,19 +20,19 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 
-from vllm_torchtpu.models.qwen4_exp import ple_offload
-from vllm_torchtpu.models.qwen4_exp.inputs import (
+from vllm_torchtpu.models.vllm.qwen4_exp import ple_offload
+from vllm_torchtpu.models.vllm.qwen4_exp.inputs import (
     Qwen4ExpAdapter,
     ngram_context_from_store,
 )
-from vllm_torchtpu.models.qwen4_exp.ple import (
+from vllm_torchtpu.models.vllm.qwen4_exp.ple import (
     PLEInputs,
     Qwen4ExpNGramEmbedding,
     head_vocab_sizes,
     layer_multipliers,
 )
-from vllm_torchtpu.models.qwen4_exp.ple_storage import HostPLETable
-from vllm_torchtpu.models.qwen4_exp.pooled_ple import Qwen4ExpPooledPLE
+from vllm_torchtpu.models.vllm.qwen4_exp.ple_storage import HostPLETable
+from vllm_torchtpu.models.vllm.qwen4_exp.pooled_ple import Qwen4ExpPooledPLE
 
 EOS = 7
 NGRAM = 3
@@ -237,6 +237,6 @@ def test_bind_model_finds_the_host_ple_layer_only_when_on(monkeypatch):
         a = object.__new__(Qwen4ExpAdapter)
         a.runner = SimpleNamespace()
         a.pooled = False
-        with patch("vllm_torchtpu.models.qwen4_exp.inputs.Qwen4ExpCache", MagicMock()):
+        with patch("vllm_torchtpu.models.vllm.qwen4_exp.inputs.Qwen4ExpCache", MagicMock()):
             a.bind_model(model)
         assert a._host_ple is want

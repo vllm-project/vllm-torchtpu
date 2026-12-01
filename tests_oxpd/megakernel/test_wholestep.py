@@ -447,7 +447,7 @@ def _ck_split(d: dict, R: int = 2) -> None:
 
 def _cdcp_runs(monkeypatch, **kw):
     """(replicated-key DCP-2 run, compressed-key DCP-2 run) of `_run_c(long, union, shard)`."""
-    from vllm_torchtpu.models.qwen4_exp import pool_layout
+    from vllm_torchtpu.models.vllm.qwen4_exp import pool_layout
 
     monkeypatch.setenv(pool_layout.MAIN_KV_DCP_ENV, "2")
     base_kw = dict(long=True, rank_ids=True, union=True, shard=True, shared_kv=True, dcp=2)
@@ -497,7 +497,7 @@ def test_dcp2_union_attention_matches_replicated(monkeypatch):
     KV (`_dcp_split`, the other half NaN-poisoned), attends both ranks' heads over the groups it
     owns and the pair combines by LSE. Matches the replicated union kernel to f32 combine
     rounding; the DCP kernel on the unsplit pool (wrong rows for every odd-B span) is caught."""
-    from vllm_torchtpu.models.qwen4_exp import pool_layout
+    from vllm_torchtpu.models.vllm.qwen4_exp import pool_layout
 
     base = _run_c(long=True, rank_ids=True, union=True, shard=True, shared_kv=True)
     scale = float(np.abs(base[1]).mean())
@@ -548,7 +548,7 @@ def test_dcp4_union_attention_matches_replicated(monkeypatch):
     in DCP-rank order. Its error to the replicated union kernel is within 1.25x MM's DCP-2 kernel's on the same
     inputs (DCP 2 at R = 4: two pairs), max and mean (`_d4_close`); the DCP-4 kernel on the unsplit pool (wrong
     rows for 3 of every 4 B-spans) is caught."""
-    from vllm_torchtpu.models.qwen4_exp import pool_layout
+    from vllm_torchtpu.models.vllm.qwen4_exp import pool_layout
 
     base = _run_c(**D4_KW)
     monkeypatch.setenv(pool_layout.MAIN_KV_DCP_ENV, "2")
@@ -637,7 +637,7 @@ def test_union_stacked_rows_bit_identical(monkeypatch, dcp):
     `[T * nh, 256]` matmul / softmax per tile give bit-identical outputs to the per-row loop,
     with and without main-KV DCP."""
     from vllm_torchtpu.megakernel.wholestep import union_attn as ua
-    from vllm_torchtpu.models.qwen4_exp import pool_layout
+    from vllm_torchtpu.models.vllm.qwen4_exp import pool_layout
 
     kw = dict(long=True, rank_ids=True, union=True, shard=True, shared_kv=True)
     if dcp > 1:
@@ -683,7 +683,7 @@ def test_union_attention_matches_per_row(monkeypatch):
     close(_run_c(long=True, rank_ids=True, union=True, shard=True))
     orig = ua.compact_union
 
-    def broken(code, KU, consts):  # noqa: ANN001
+    def broken(code, KU, consts, **kw):  # noqa: ANN001
         ids, codes, n = orig(code, KU, consts)
         return ids, codes | 1, n
 
@@ -1443,7 +1443,7 @@ def test_l1d08s1_block_selection_and_scratch(monkeypatch):
     from vllm_torchtpu.megakernel.wholestep import qsa_full_lean as ql
     from vllm_torchtpu.megakernel.wholestep.qsa_full_c import QSAFullStepBlock, QSAFullStepGroupBlock
     from vllm_torchtpu.megakernel_runtime import qwen38_wholestep_call as wsc
-    from vllm_torchtpu.models.qwen4_exp import pool_layout
+    from vllm_torchtpu.models.vllm.qwen4_exp import pool_layout
 
     assert pool_layout.MAIN_KV_DCP_ENV == _s1_pool_layout.MAIN_KV_DCP_ENV
     base = dict(max_groups=65536, pages_per_seq=2048, carrier="fp8", n_layers=11, hbm_tables=True,

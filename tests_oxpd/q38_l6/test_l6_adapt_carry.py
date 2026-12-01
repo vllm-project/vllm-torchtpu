@@ -24,7 +24,7 @@ import torch
 
 import l6_adc_harness as A
 from vllm_torchtpu.core import l6_ab
-from vllm_torchtpu.models.qwen4_exp import inputs as qinputs
+from vllm_torchtpu.models.vllm.qwen4_exp import inputs as qinputs
 from vllm_torchtpu.runner import adapt_carry, decode_carry
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 

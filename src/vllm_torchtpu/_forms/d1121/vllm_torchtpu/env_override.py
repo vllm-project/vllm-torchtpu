@@ -270,6 +270,29 @@ def _patch_jax_pallas_fori_lowering() -> None:
     _lowering._torchtpu_fori_patch_applied = True
 
 
+def _patch_fast_compiled_call() -> None:
+    """q38 L4 D98 / X-H14-D98R: hook torch.compile for the fast compiled call /
+    GLOBAL_STATE guard filter (compilation/fast_compiled_call.py). With both flags
+    off this imports nothing and leaves torch.compile untouched. Called here, when
+    the package is first imported and before any module-level torch.compile runs.
+    install() also hooks torch_tpu's captured torch.compile, so torch_tpu's
+    device-init re-install keeps routing through the hook; it is idempotent.
+    q38 IDLEHG-1 (DSTEP lane): ported byte for byte from the hix form into this living
+    form, default off (the B1 served idle-HG pre-forward host chain)."""
+    if not (envs.VLLM_TPU_FAST_COMPILED_CALL or envs.VLLM_TPU_FAST_CALL_DROP_GLOBAL_STATE):
+        return
+    from vllm_torchtpu.compilation import fast_compiled_call
+
+    fast_compiled_call.install(
+        fast=envs.VLLM_TPU_FAST_COMPILED_CALL,
+        drop_global_state=envs.VLLM_TPU_FAST_CALL_DROP_GLOBAL_STATE,
+        memo=envs.VLLM_TPU_FAST_CALL_GUARD_MEMO,
+        log_every=envs.VLLM_TPU_FAST_CALL_LOG_EVERY,
+    )
+
+
+_patch_fast_compiled_call()
+
 from vllm_torchtpu import patch_registry  # noqa: E402
 
 patch_registry.apply("import")

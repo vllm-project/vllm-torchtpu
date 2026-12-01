@@ -50,7 +50,7 @@ since the last full step reuses that step's work instead of redoing it:
   when provably a no-op).
 * **Adapter block tables** (``adapter_prepare_inputs``): the Qwen3.8 adapter's
   two ``reshape(rows, -1)`` views are reused while their source tensors are
-  the same objects (models/qwen4_exp/inputs.py).
+  the same objects (models/vllm/qwen4_exp/inputs.py).
 
 ``VLLM_TPU_L6_STEADY_STEP_CHECK=N``: every N fast steps (per part) the full
 path runs as well and the results are compared on the host (block-table

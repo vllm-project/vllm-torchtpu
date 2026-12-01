@@ -20,7 +20,7 @@ import torch
 
 from vllm_torchtpu.kernels.collectives import tp8_ar_decode_fn as fnmod
 from vllm_torchtpu.layers.adapter import tp_ar_decode as ar
-from vllm_torchtpu.models.qwen4_exp import sequence_parallel as sp
+from vllm_torchtpu.models.vllm.qwen4_exp import sequence_parallel as sp
 
 ENV, CAP = fnmod.ENV, fnmod.MAX_ROWS_ENV
 
@@ -117,7 +117,7 @@ def test_armed_other_tensors_keep_the_stock_call(monkeypatch, shape, dtype):
 
 
 def _qsa_call(monkeypatch, reduce=True, tp_size=8):
-    from vllm_torchtpu.models.qwen4_exp import qsa
+    from vllm_torchtpu.models.vllm.qwen4_exp import qsa
 
     stock = _stock(monkeypatch, qsa)
     part = torch.ones(16, 2560, dtype=torch.bfloat16)

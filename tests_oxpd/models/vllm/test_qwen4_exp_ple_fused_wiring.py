@@ -16,7 +16,7 @@ from tests.models.vllm.test_qwen4_exp import (
     _set_tp,
     _text_config,
 )
-from vllm_torchtpu.models.qwen4_exp.ple import PLEInputs
+from vllm_torchtpu.models.vllm.qwen4_exp.ple import PLEInputs
 
 
 class _Group:
@@ -30,8 +30,8 @@ class _Group:
 def _adapter(monkeypatch, env, flipped=None):
     from vllm.utils.torch_utils import set_default_torch_dtype
 
-    from vllm_torchtpu.models.qwen4_exp import ple_storage, pooled_ple
-    from vllm_torchtpu.models.qwen4_exp.parallel import PLEParallel
+    from vllm_torchtpu.models.vllm.qwen4_exp import ple_storage, pooled_ple
+    from vllm_torchtpu.models.vllm.qwen4_exp.parallel import PLEParallel
 
     for name in (
         "VLLM_TPU_PLE_FUSED",
@@ -323,7 +323,7 @@ def _first_use_order(adapted, tokens):
 def _op_doubles(monkeypatch):
     """Fused and conv doubles as real torch custom ops, so each call is one dispatched op taking every argument in
     order, as the served pallas.jax_op custom ops are."""
-    from vllm_torchtpu.models.qwen4_exp import pooled_ple
+    from vllm_torchtpu.models.vllm.qwen4_exp import pooled_ple
 
     @torch.library.custom_op("q38test_ple::fused", mutates_args=())
     def fused_op(h: torch.Tensor, e: torch.Tensor, key_w: torch.Tensor, value_w: torch.Tensor, wk: torch.Tensor,

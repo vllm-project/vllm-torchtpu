@@ -153,7 +153,7 @@ def test_composed_op_builds_with_its_own_name(monkeypatch):
     ({MINR: "32", FOLD: "1"}, [(3, 9)]),
 ])
 def test_bind_pool_passes_min_rows_and_fold(monkeypatch, env, want):
-    from vllm_torchtpu.models.qwen4_exp import pooled_ple
+    from vllm_torchtpu.models.vllm.qwen4_exp import pooled_ple
 
     for k in (BND, MINR, FOLD, "VLLM_TPU_PLE_FUSED", "VLLM_TPU_PLE_CONV_ONEHOT", "Q38_PROBE_PLE_ONEHOT_MUTANT"):
         monkeypatch.delenv(k, raising=False)

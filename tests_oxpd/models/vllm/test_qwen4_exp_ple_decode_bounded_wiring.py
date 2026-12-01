@@ -30,7 +30,7 @@ from tests.models.vllm.test_qwen4_exp import (
     _text_config,
 )
 from vllm_torchtpu.kernels.qwen4_exp import pool as pool_mod
-from vllm_torchtpu.models.qwen4_exp.ple import PLEInputs
+from vllm_torchtpu.models.vllm.qwen4_exp.ple import PLEInputs
 
 FLAG = "VLLM_TPU_PLE_DECODE_BOUNDED"
 STATE_LEN, WINDOW = 9, 4
@@ -70,8 +70,8 @@ def _write_region_ref(pool, values, ids, *, tok0=0):
 def _adapter(monkeypatch, env):
     from vllm.utils.torch_utils import set_default_torch_dtype
 
-    from vllm_torchtpu.models.qwen4_exp import ple_storage, pooled_ple
-    from vllm_torchtpu.models.qwen4_exp.parallel import PLEParallel
+    from vllm_torchtpu.models.vllm.qwen4_exp import ple_storage, pooled_ple
+    from vllm_torchtpu.models.vllm.qwen4_exp.parallel import PLEParallel
 
     for name in (FLAG, "VLLM_TPU_PLE_CONV_ONEHOT", "Q38_PROBE_PLE_ONEHOT_MUTANT", "VLLM_TPU_PLE_FUSED"):
         monkeypatch.delenv(name, raising=False)

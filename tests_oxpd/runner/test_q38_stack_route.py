@@ -25,8 +25,8 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from vllm_torchtpu.models.qwen4_exp import hc_engagement, stack_route
-from vllm_torchtpu.models.qwen4_exp.qsa import Qwen4ExpQSA
+from vllm_torchtpu.models.vllm.qwen4_exp import hc_engagement, stack_route
+from vllm_torchtpu.models.vllm.qwen4_exp.qsa import Qwen4ExpQSA
 
 ROWS = (8, 16, 32, 48, 64, 96, 128, 160, 192, 224, 256, 1024)
 SLOTS = 64  # request slots of the forward (context_lens.shape[0])

@@ -549,7 +549,7 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
         rows than request slots)."""
         if not (envs.VLLM_TPU_QSA_INDEXER_TOKEN_SHARD and tp_size > 1):
             return False
-        from vllm_torchtpu.models.qwen4_exp import sequence_parallel as sp
+        from vllm_torchtpu.models.vllm.qwen4_exp import sequence_parallel as sp
 
         shard = sp.min_tokens(tp_size) // tp_size
         active = pooled and sp.enabled(tp_size) and shard > max_num_seqs

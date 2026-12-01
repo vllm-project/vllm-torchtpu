@@ -68,7 +68,7 @@ def gdn_slot_geometry(
 ) -> tuple[int, int, int, int]:
     """`(ssm_blocks, conv_rows, log_row0, manager_rows)` for per-rank `(vh, KD, VD, QKV)`.
 
-    Matches `gdn_pool_layout.derive_pooled_gdn_state_layout` + `models/qwen4_exp/pool_layout.py`
+    Matches `gdn_pool_layout.derive_pooled_gdn_state_layout` + `models/vllm/qwen4_exp/pool_layout.py`
     across both TP=8 (`(3, 16, 400, 512)`) and TP=4 (`(6, 32, 800, 896)`).
     """
     ssm_tokens = -(-(vh * KD * VD * 4) // 1024)

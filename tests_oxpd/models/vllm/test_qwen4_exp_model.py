@@ -7,7 +7,7 @@ import pytest
 import torch
 from torch import nn
 
-from tests.models.qwen4_exp_test_utils import q4exp_text_config
+from tests.models.vllm.qwen4_exp_test_utils import q4exp_text_config
 
 
 @pytest.fixture
@@ -30,8 +30,8 @@ def model_cpu_config_context():
     ],
 )
 def test_rope_sharing_is_model_local_and_excludes_kv_state(monkeypatch, layer_types):
-    from vllm_torchtpu.models.qwen4_exp import model
-    from vllm_torchtpu.models.qwen4_exp.qsa import Qwen4ExpQSA
+    from vllm_torchtpu.models.vllm.qwen4_exp import model
+    from vllm_torchtpu.models.vllm.qwen4_exp.qsa import Qwen4ExpQSA
 
     text = q4exp_text_config(
         hidden_size=16,
@@ -108,7 +108,7 @@ def test_rope_sharing_is_model_local_and_excludes_kv_state(monkeypatch, layer_ty
 def test_qwen_decoder_opts_into_compact_gdn_inputs(monkeypatch):
     from unittest.mock import Mock
 
-    from vllm_torchtpu.models.qwen4_exp import model
+    from vllm_torchtpu.models.vllm.qwen4_exp import model
 
     text = q4exp_text_config(ple_layer_ids=[], layer_types=["linear_attention"])
     cfg = NS(model_config=NS(hf_text_config=text), additional_config={})

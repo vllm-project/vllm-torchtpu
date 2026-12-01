@@ -290,6 +290,11 @@ if TYPE_CHECKING:
     TPU_PARALLEL_PRECOMPILE: bool = False
     TPU_PRECOMPILE_BIGGEST_FIRST: bool = False
     TPU_PRECOMPILE_PEER_REPLAY: bool = False
+    TPU_ARTIFACT_STORE: bool = False
+    TPU_HELPER_COMPILE_CACHE: bool = False
+    VLLM_TPU_Q38_STARTUP_SKIP_PROFILE: bool = False
+    VLLM_TPU_Q38_STARTUP_PARALLEL_SPAWN: bool = False
+    VLLM_TPU_Q38_STARTUP_RELOAD_SAVED: bool = False
     TPU_STREAMIDX_CHUNK_TOKENS: int | None = None
     TPU_DCP_INDEXER_A2A_MERGE: bool = False
     TPU_DCP_INDEXER_A2A_MIN_TOKENS: int = 64
@@ -637,10 +642,15 @@ if TYPE_CHECKING:
     VLLM_TPU_HXS_VERIFY_FUSE: str = "0"
     VLLM_TPU_HXS_AR0ST: str = "0"
     VLLM_TPU_HXS_RUNNER_HOIST: str = "0"
+    # q38 HIX-GLUE (HIX-LEAD-8 lane; each default "0", strict "0" / "1", registered so it is hashed)
+    VLLM_TPU_HXG_SINK_LAYOUT: str = "0"
+    VLLM_TPU_HXG_GDN_META: str = "0"
+    VLLM_TPU_HXG_PLE_ONE: str = "0"
     VLLM_TPU_MK_TABLE_SLIM: str = "0"
     VLLM_TPU_MK_RING_S1: str = ""
     VLLM_TPU_MK_LIVE_ROWS: bool = False
     VLLM_TPU_MK_LIVE_GDN_COMPUTE: bool = False
+    VLLM_TPU_MK_KERN_REC_SKIP: bool = False  # q38 HIX-KERN K8 (default off; hashed)
     VLLM_TPU_MK_GDN_CKPT_INK: bool = False
     VLLM_TPU_MK_GDN_SIDECAR: bool = False
     VLLM_TPU_MK_GDN_COMMIT1: bool = False
@@ -651,6 +661,7 @@ if TYPE_CHECKING:
     VLLM_TPU_MK_SELECT_OWNED: str = "0"; VLLM_TPU_MK_IDX_TWIN: str = "0"  # q38 HXIDX (same line)
     VLLM_TPU_MK_QSA_WRITE_ALL: bool = False
     VLLM_TPU_MK_QSA_WRITE_KVAL: bool = False
+    VLLM_TPU_MK_KERN_SIDE_PREFETCH: bool = False; VLLM_TPU_MK_KERN_ROUTE_VEC: bool = False; VLLM_TPU_MK_KERN_STOCK_KV: bool = False  # q38 HIX-KERN (same line)
     # q38 PORT-BL GDN (begin)
     VLLM_TPU_GDN_LEAN_GLUE3: bool = False
     VLLM_TPU_GDN_LEAN_GLUE3_COUNT: int = 0
@@ -1051,11 +1062,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # device context can address ([host_ctx - K - ngram + 1, host_ctx), K = spec tokens) instead of
     # the whole [max_num_seqs, max_model_len] table every step (16 MiB at c1, ~2 ms of transfer);
     # "check" = both paths and log mismatches for the first 200 steps, then as "1"
-    # (models/qwen4_exp/inputs.py).
+    # (models/vllm/qwen4_exp/inputs.py).
     "VLLM_TPU_QWEN4_NGRAM_WINDOW": lambda: os.getenv("VLLM_TPU_QWEN4_NGRAM_WINDOW", ""),
     # Qwen4Exp: run the adapter's per-step input preparation (n-gram context,
     # speculative record, slots) as one compiled program instead of ~20 eager
-    # launches; models/qwen4_exp/inputs.py fused_step_inputs.
+    # launches; models/vllm/qwen4_exp/inputs.py fused_step_inputs.
     "VLLM_TPU_QWEN4_FUSED_PREP": env_bool("VLLM_TPU_QWEN4_FUSED_PREP"),
     # "check": compare the fused input preparation with the eager path on every
     # live step (counts logged every 500 checks); "fault": its positive control.
@@ -1286,7 +1297,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Debug: log the D2 union walk's eligible prefill steps every N steps on each stage process
     # (host-side count, log-only, no graph change; 0 = off). See qsa_union_dense.count_union_walk_step.
-    # P-DENSE engagement counters (models/qwen4_exp/pdense_engagement.py): log every N
+    # P-DENSE engagement counters (models/vllm/qwen4_exp/pdense_engagement.py): log every N
     # prefill steps which P-DENSE paths ran (host-side, log-only, no graph change; 0 = off).
     "VLLM_TPU_PDENSE_COUNT": env_nonnegative_int("VLLM_TPU_PDENSE_COUNT", 0),
     # P-DENSE trace-time records (pdense_engagement): off by default, because recording while vLLM traces with a
@@ -1447,7 +1458,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # q38 L2 O1s-HOIST (port of MM DSTOCK-B HOIST H-A, q38mm-dstockb 581cfffd3 /
     # int-5 97b9b6e17): every QSA layer on a rank registers the SAME int32 [1]
     # rank tensors (dcp_rank, request_shard_index, token_shard_index;
-    # models/qwen4_exp/qsa_rank_operands.py), so the compiled step takes
+    # models/vllm/qwen4_exp/qsa_rank_operands.py), so the compiled step takes
     # one rank input instead of one per layer and XLA can merge the
     # layer-invariant O1s selection metadata (request_shard_step and the
     # shared-stream _request_window) across the 12 QSA layers. Values are
@@ -1689,12 +1700,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # q38 PORT-BL HC end
     # DEC-HC engagement (debug, log-only; in _TPU_COMPILE_ENV_IGNORED): every N
     # target forwards, log how many HC modules run the fused decode mix and how
-    # many forwards had a fused-decode row count (models/qwen4_exp/
+    # many forwards had a fused-decode row count (models/vllm/qwen4_exp/
     # hc_engagement.py). 0 (default) = off.
     "VLLM_TPU_HC_DECODE_COUNT": env_nonnegative_int("VLLM_TPU_HC_DECODE_COUNT", 0),
     # q38 L2 STACK-MARK (debug, log-only): every N target forwards each rank logs per-bucket route counts
     # (O1s request shard, fused decode HC, GDN window-tile flag) from the code's own predicates
-    # (models/qwen4_exp/stack_route.py). Host only; compile-ignored. 0 (default) = off.
+    # (models/vllm/qwen4_exp/stack_route.py). Host only; compile-ignored. 0 (default) = off.
     "VLLM_TPU_Q38_STACK_ROUTE_COUNT": env_nonnegative_int("VLLM_TPU_Q38_STACK_ROUTE_COUNT", 0),
     # qwen4_exp prefill: let the fused HC mix (hc_full) and the gated_residual
     # combine take any whole number (>= 2) of hc_prefill_full_tile tiles, not
@@ -1748,7 +1759,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "QWEN4_EXP_PREFILL_SP": env_bool("QWEN4_EXP_PREFILL_SP"),
     # A TP>1 Qwen4Exp decode behind TP1 pipeline stages lands each load in a
     # staging carrier of the producer's page geometry, then repacks it
-    # (models/qwen4_exp/pd_staging.py). Bytes of that carrier per rank;
+    # (models/vllm/qwen4_exp/pd_staging.py). Bytes of that carrier per rank;
     # a load that does not fit recomputes on the decode.
     "QWEN4_EXP_PD_STAGING_BYTES": env_int("QWEN4_EXP_PD_STAGING_BYTES", 8 << 30),
     # Engine steps a staged decode holds a load's staging pages after its
@@ -1801,7 +1812,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # producer -> staged TP>1 Qwen4Exp decode: the producer routes each decode
     # rank only its slice (main-KV DCP runs, its GDN heads; compressed keys,
     # ring and PLE to all) into a dense compact staging space per rank, and
-    # the decode stages in 256-row pages (models/qwen4_exp/pd_route.py).
+    # the decode stages in 256-row pages (models/vllm/qwen4_exp/pd_route.py).
     # Empty (the default) broadcasts every page to every rank. Changes the
     # decode's staging carrier and repack program, so it joins the compile key.
     "QWEN4_EXP_PD_ROUTED_DST": env_str("QWEN4_EXP_PD_ROUTED_DST", ""),
@@ -1842,7 +1853,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Both legs (q38 XFER S4): a staged decode's compressed-key pairs cross
     # once per decode host instead of once per rank. Page b of a tag's pair
     # space goes to rank b % TP; the ranks all-gather them in the L1-named
-    # step (models/qwen4_exp/pd_shared_compressed.py; needs
+    # step (models/vllm/qwen4_exp/pd_shared_compressed.py; needs
     # QWEN4_EXP_PD_SYNC_REPACK=1). Ported from the Qwen3.5 head-unique
     # transfer (3eeddf339).
     "QWEN4_EXP_PD_SHARED_COMPRESSED": env_bool("QWEN4_EXP_PD_SHARED_COMPRESSED"),
@@ -1868,7 +1879,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # many block IDs per physical pool page. Every stage shares the block-ID
     # space but writes only its own groups' pages (2-4 of a block's 24), so
     # each stage maps a block ID to a page of its pool only while one of its
-    # own groups holds it (models/qwen4_exp/stage_pages.py). 1 is off.
+    # own groups holds it (models/vllm/qwen4_exp/stage_pages.py). 1 is off.
     "QWEN4_EXP_PP_LOGICAL_BLOCKS_FACTOR": env_int(
         "QWEN4_EXP_PP_LOGICAL_BLOCKS_FACTOR", 1
     ),
@@ -1896,7 +1907,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # not divide it (1024 and 3072 at TP8) take sequence parallelism too.
     "QWEN4_EXP_PREFILL_SP_PAD_HC": env_bool("QWEN4_EXP_PREFILL_SP_PAD_HC"),
     # q38 HASH-PATH R2: pairs two QSA layers' main KV in one pool page. The reader stays
-    # models/qwen4_exp/pool_layout.py pack_main_kv_enabled(); the whole-step megakernel body
+    # models/vllm/qwen4_exp/pool_layout.py pack_main_kv_enabled(); the whole-step megakernel body
     # that consumes the paired layout (megakernel/wholestep/union_unpack.py,
     # megakernel_runtime/qwen38_wholestep_call.py) is outside the hashed sources, so the value
     # keys the AOT and piecewise caches here. Same parse and default as the reader, and it never
@@ -1906,7 +1917,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         in ("1", "true", "yes", "on")
     ),
     # q38 HASH-PATH R2 (lead follow-on): packs several QSA layers' compressed keys in one pool
-    # page. The only env reader is models/qwen4_exp/pool_layout.py pack_compressed_k_enabled()
+    # page. The only env reader is models/vllm/qwen4_exp/pool_layout.py pack_compressed_k_enabled()
     # (called by pooled_cache_specs and by the PP check in qwen4_exp/config.py). pool_layout.py is
     # a hashed source but the value it reads is not, so the value keys the AOT and piecewise
     # caches here. Same parse and default as the reader, and it never raises (as above).
@@ -2391,6 +2402,31 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # per host and the others wait for its artifact. Off compiles every bucket
     # on every rank, sharing only through the Tier-2 cache.
     "TPU_PRECOMPILE_PEER_REPLAY": env_bool("TPU_PRECOMPILE_PEER_REPLAY", default=False),
+    # Also keep each compiled bucket in a store keyed by what decides the
+    # program (TPU compilation hash, vLLM's config hash, graph fingerprint,
+    # concrete inputs), not by vLLM's cache directory hash, and replay from it
+    # when that directory misses (see TpuCompilerAdaptor._store_path). Off by
+    # default: the key leaves out vLLM's env vars and traced-file contents, so
+    # its safety rests on custom ops baking in only config values, and the
+    # store has no eviction yet.
+    "TPU_ARTIFACT_STORE": env_bool("TPU_ARTIFACT_STORE", default=False),
+    # Keep the runner's helper graphs (logits, sampling, logprobs, placeholder
+    # substitution) in <VLLM_CACHE_ROOT>/tpu_helper_cache, so a later start, and
+    # under TPU_PRECOMPILE_PEER_REPLAY another rank of the host, replays them
+    # instead of lowering and compiling each shape again; see
+    # compilation/helper_cache.py. Off by default and with VLLM_DISABLE_COMPILE_CACHE.
+    "TPU_HELPER_COMPILE_CACHE": env_bool("TPU_HELPER_COMPILE_CACHE", default=False),
+    # q38 STARTUP-1 (port of silkyarora/disagg-1116startup-all; each default
+    # off, so an unset key runs the parent form's code). All three are in
+    # tpu_compiler's compile-key ignore set: none changes a compiled program.
+    # #2685: skip the profile run when every rank's KV block count is already
+    # pinned (num_gpu_blocks_override, e.g. by compact-mamba sizing).
+    "VLLM_TPU_Q38_STARTUP_SKIP_PROFILE": env_bool("VLLM_TPU_Q38_STARTUP_SKIP_PROFILE", default=False),
+    # #2833: spawn multiproc workers under a lock with enlarged spawn pipes and
+    # per-spawn (restored) binding env, so they import in parallel.
+    "VLLM_TPU_Q38_STARTUP_PARALLEL_SPAWN": env_bool("VLLM_TPU_Q38_STARTUP_PARALLEL_SPAWN", default=False),
+    # #3371: run a freshly compiled bucket from the artifact it just saved.
+    "VLLM_TPU_Q38_STARTUP_RELOAD_SAVED": env_bool("VLLM_TPU_Q38_STARTUP_RELOAD_SAVED", default=False),
     # Token-axis chunk size for the GLM-5.2 / DSv4 StreamIndex top-k kernel.
     # Cutting the flat token axis into `chunk_tokens`-sized pieces lets each
     # chunk's SparseCore top-k overlap the next chunk's TensorCore scoring.
@@ -3670,6 +3706,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # state copies (ExecSpec.live_rows = 2). Without it the GDN half skips only pad requests' pool-gather DMAs (bitwise vs
     # the flag off by construction). Changes the traced program, so it is hashed. Default off.
     "VLLM_TPU_MK_LIVE_GDN_COMPUTE": env_bool("VLLM_TPU_MK_LIVE_GDN_COMPUTE", False),
+    "VLLM_TPU_MK_KERN_REC_SKIP": env_bool("VLLM_TPU_MK_KERN_REC_SKIP", False),  # q38 HIX-KERN K8
     # q38 X-GLUE-1-D14: the pool GDN block writes its verify checkpoints (f32 state + conv window) into the pool
     # in-kernel (megakernel/models/qwen38_gdn_ckpt_ink.py); the whole-step / segment calls drop the rec_ckpt / conv_ckpt
     # outputs, the conv-window prep and the scatter. Changes the traced program, so it is hashed. Default off.
@@ -3717,6 +3754,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # whole-step kernel's own QSA cache values (KV_NEW keys, CK_NEW, RING_NEW) instead of recomputing them in XLA.
     # Read when the whole-step call is built (extra kernel outputs, writer operands), so hashed.
     "VLLM_TPU_MK_QSA_WRITE_KVAL": env_bool("VLLM_TPU_MK_QSA_WRITE_KVAL", False),
+    # q38 HIX-KERN (megakernel_runtime/qwen38_kern.py): K1 SIDE_PREFETCH = the GDN-SIDECAR block starts ordinal o+1's sidecar copies at the end
+    # of ordinal o (same copies, same bytes); K3 ROUTE_VEC = the MoE hit list from an order-preserving vector pass (same elist / n_hit).
+    # Both change the traced kernel, so both are hashed (compile key). Default off.
+    # K6 STOCK_KV = the union walk feeds FP8 K / V to the dots, KV scales after them (wholestep/union_attn.py).
+    "VLLM_TPU_MK_KERN_SIDE_PREFETCH": env_bool("VLLM_TPU_MK_KERN_SIDE_PREFETCH", False), "VLLM_TPU_MK_KERN_ROUTE_VEC": env_bool("VLLM_TPU_MK_KERN_ROUTE_VEC", False),
+    "VLLM_TPU_MK_KERN_STOCK_KV": env_bool("VLLM_TPU_MK_KERN_STOCK_KV", False),
     # q38 PORT-BL GDN (begin): Benliang Wang's GDN lean glue (aa8e6b237, VLLM_TPU_GDN_LEAN_GLUE) less its
     # window-log piece ("no_ckpt", which needs VLLM_TPU_GDN_WINDOW_LOG and so refuses D14). On the per-region unified
     # pool, every pooled GDN call with read offsets (speculative decoding) reads the step's stacked slot rows (one
@@ -3746,6 +3789,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # every QSA decode RPA call; this one leaves the MTP draft, D14 and prefill programs alone (PORT-BL rule 3).
     # Changes the traced program, so hashed. Default off.
     "VLLM_TPU_RPA_SCHEDULE_HBM_O1S": env_bool("VLLM_TPU_RPA_SCHEDULE_HBM_O1S"),
+    # q38 HIX-GLUE (HIX-LEAD-8 lane, 2026-11-24; vllm_torchtpu/hixglue.py): the HIX 16-row outside-K glue levers, each
+    # default "0" and strict ("0" / "1"). Each changes the traced programs, so each is hashed (not in
+    # _TPU_COMPILE_ENV_IGNORED). Each prints a per-rank bind line when it binds.
+    # SINK_LAYOUT (SL): the MTP draft shared-selection buffers padded to a 128-lane width (row-major on device; no
+    # full-buffer layout copies in the draft program); readers slice the logical width. Bitwise.
+    "VLLM_TPU_HXG_SINK_LAYOUT": env_with_choices("VLLM_TPU_HXG_SINK_LAYOUT", "0", ["0", "1"]),
+    # GDN_META (GM): the whole step's shared-GDN-metadata program (D07-b1) at every bucket, b16 included (overrides
+    # VLLM_TPU_MK_GDN_META_DEDUP_MIN_ROWS; needs VLLM_TPU_MK_GDN_META_DEDUP=1), plus the GDN-SIDECAR accepted index in
+    # one vectorised gather. Bitwise (integer ops).
+    "VLLM_TPU_HXG_GDN_META": env_with_choices("VLLM_TPU_HXG_GDN_META", "0", ["0", "1"]),
+    # PLE_ONE (PF0): the resident PLE lookup of a megakernel bucket in one gather (VLLM_TPU_PLE_LOOKUP_CHUNK_MIN_ROWS
+    # treated as 0; needs VLLM_TPU_PLE_LOOKUP_CHUNK_TOKENS >= 64). Bitwise (per-token gather).
+    "VLLM_TPU_HXG_PLE_ONE": env_with_choices("VLLM_TPU_HXG_PLE_ONE", "0", ["0", "1"]),
 }
 
 

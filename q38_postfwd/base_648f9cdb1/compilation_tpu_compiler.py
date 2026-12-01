@@ -298,7 +298,7 @@ _TPU_COMPILE_ENV_IGNORED = {
     "QWEN4_EXP_PD_BATCHED_ADMISSION_CHECK",
     # Per-step host phase logging (runner/host_phases.py).
     "VLLM_TPU_HOST_PHASES",
-    # P-DENSE engagement counters (host-side, log-only; models/qwen4_exp/pdense_engagement.py).
+    # P-DENSE engagement counters (host-side, log-only; models/vllm/qwen4_exp/pdense_engagement.py).
     "VLLM_TPU_PDENSE_COUNT",
     # Engine-core phase logging (core/engine_phases.py).
     "VLLM_TPU_ENGINE_PHASES",
@@ -458,13 +458,13 @@ _RUNTIME_CACHE_KEY_PATHS = (
     "vllm_torchtpu/models/vllm/kimi_k3/collective_ops.py",
     "vllm_torchtpu/models/vllm/kimi_k3/layers.py",
     # Model-owned pooled cache geometry changes graph argument extents.
-    "vllm_torchtpu/models/qwen4_exp/pool_layout.py",
+    "vllm_torchtpu/models/vllm/qwen4_exp/pool_layout.py",
     # The staged-decode repack and landing-scatter ops (qwen4_pd_staged_repack,
     # qwen4_pd_staged_repack_v2, qwen4_pd_shared_scatter) are built here with
     # the Pallas jax-op wrapper, behind a custom-op boundary Dynamo cannot see
     # through. (Keep that wrapper's dotted name out of this file: the coverage
     # test treats any module that mentions it as a custom-op boundary.)
-    "vllm_torchtpu/models/qwen4_exp/pd_staging.py",
+    "vllm_torchtpu/models/vllm/qwen4_exp/pd_staging.py",
 )
 
 # vLLM-Omni diffusion code, dropped from the hashed set above. Diffusion
