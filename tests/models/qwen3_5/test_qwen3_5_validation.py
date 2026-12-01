@@ -19,15 +19,14 @@ import pathlib
 import re
 
 import pytest
-import yaml
 
+from tests.models.qwen3_5 import validation_entries as entries
 from vllm_torchtpu import additional_config_sections, envs
-from vllm_torchtpu.models import qwen3_5
 from vllm_torchtpu.models.qwen3_5 import settings
 
-VALIDATION = pathlib.Path(qwen3_5.__file__).parent / "validation"
-POINTS = sorted(VALIDATION.glob("p[0-9][0-9]-*.yaml"))
-GATES = sorted(VALIDATION.glob("gate-*.yaml"))
+VALIDATION = entries.VALIDATION
+POINTS = entries.POINTS
+GATES = entries.GATES
 # The merge validation cap: no single deployment above 32 chips.
 MAX_CHIPS = 32
 # Identifiers outside readers cannot resolve: job ids, full commit ids and
@@ -36,8 +35,9 @@ INTERNAL_REFERENCE = re.compile(r"\bj-[0-9a-f]{8}|\b[0-9a-f]{40}\b|\.jsonnet\b")
 
 
 def _load(path: pathlib.Path) -> dict:
-    with path.open() as f:
-        return yaml.safe_load(f)
+    """A gate as written; a point with whole legs (a derived point rendered
+    from its base point)."""
+    return entries.point(path) if path in POINTS else entries.load(path)
 
 
 def test_all_entries_are_present():
@@ -69,6 +69,38 @@ def test_point_entry_is_well_formed(path):
     for leg_trims in trims.values():
         assert leg_trims
         assert all(isinstance(t, str) and "needs" in t for t in leg_trims.values())
+
+
+def test_the_tp8_points_derive_from_one_entry():
+    """p08 holds the TP8 + DCP4 legs; p05, p10 and p12 set only their replica
+    counts and serve argument overrides, so a change to those legs edits one
+    file."""
+    derived = {}
+    for path in POINTS:
+        raw = entries.load(path)
+        if "base_point" in raw:
+            derived[path.name.split("-")[0]] = raw["base_point"]
+            assert "not_yet_supported" not in raw
+            for leg in raw["legs"].values():
+                assert set(leg) <= entries.DERIVED_LEG_KEYS
+    assert derived == {"p05": 8, "p10": 8, "p12": 8}
+
+
+@pytest.mark.parametrize("path", POINTS, ids=lambda p: p.stem)
+def test_point_name_matches_its_legs(path):
+    """The name's replica counts (4p3d) and decode cap (capN) are the legs'
+    replicas and decode --max-num-seqs, so an override cannot drift from it."""
+    entry = _load(path)
+    match = re.search(r"-(\d+)p(\d+)d(?:-cap(\d+))?-", path.stem)
+    assert match, path.stem
+    prefill, decode = entry["legs"]["prefill"], entry["legs"]["decode"]
+    assert (prefill["replicas"], decode["replicas"]) == (
+        int(match[1]),
+        int(match[2]),
+    )
+    if match[3] is not None:
+        args = decode["serve_args"]
+        assert args[args.index("--max-num-seqs") + 1] == match[3]
 
 
 @pytest.mark.parametrize("path", POINTS, ids=lambda p: p.stem)

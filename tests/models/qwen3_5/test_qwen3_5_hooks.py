@@ -16,17 +16,16 @@
 from __future__ import annotations
 
 import json
-import pathlib
 from types import SimpleNamespace
 
 import pytest
-import yaml
 from jax.experimental.pallas import tpu as pltpu
 from vllm.model_executor.models.config import (
     MODELS_CONFIG_MAP,
     Qwen3_5ForConditionalGenerationConfig,
 )
 
+from tests.models.qwen3_5 import validation_entries as entries
 from vllm_torchtpu import additional_config_sections, tpu_info
 from vllm_torchtpu.models.qwen3_5 import hooks, settings
 from vllm_torchtpu.models.qwen3_5.hooks import TPUQwen35MoeConfig
@@ -489,8 +488,7 @@ def test_pcp4_prefill_leg_hashes_in_whole_scheduler_blocks(shape):
     assert resolve_kv_cache_block_sizes(kv_cache_config, cfg) == (3072, 3072)
 
 
-VALIDATION = pathlib.Path(hooks.__file__).parent / "validation"
-POINTS = sorted(VALIDATION.glob("p[0-9][0-9]-*.yaml"))
+POINTS = entries.POINTS
 
 
 def _flag(args: list[str], name: str, default: str | None) -> str | None:
@@ -529,8 +527,7 @@ def test_measured_prefill_legs_run_without_the_gdn_prefill_checkpoint(
     unit unset, as main leaves it, keeps them."""
     from vllm_torchtpu.gdn_pool_layout import prefill_checkpoint_enabled
 
-    with path.open() as f:
-        leg = yaml.safe_load(f)["legs"]["prefill"]
+    leg = entries.point(path)["legs"]["prefill"]
     for name, value in leg["env"].items():
         monkeypatch.setenv(name, value)
     monkeypatch.delenv("TPU_GDN_PREFILL_CHECKPOINT", raising=False)
@@ -550,8 +547,7 @@ def test_validation_points_keep_their_defaults(path):
     every decode leg its --kv-cache-memory-bytes (39.5e9 B at p01, the
     recorded 42,509,364,992 B on the TP8 legs), every prefill leg none (its
     --gpu-memory-utilization)."""
-    with path.open() as f:
-        legs = yaml.safe_load(f)["legs"]
+    legs = entries.point(path)["legs"]
     prefill = _run_hook(_leg_config(legs["prefill"]))
     decode = _run_hook(_leg_config(legs["decode"]))
     assert prefill.kv_transfer_config.kv_role == "kv_producer"

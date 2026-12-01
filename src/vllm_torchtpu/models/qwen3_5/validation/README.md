@@ -30,6 +30,14 @@ the decode megakernel off here. p12's `record.host_trims` lists the record
 run's batch-1 host trims, which the record tree turned on with environment
 variables this tree does not declare; each says what runs it.
 
+p05, p10 and p12 run the same TP8 + DCP4 legs as p08 apart from their
+replica counts and the decode leg's `--max-num-seqs`, so they are derived
+entries: they name `base_point: 8`, and each leg lists only its `replicas`
+and a `serve_args_override` (a flag and the value that replaces the base
+leg's). Everything else, `not_yet_supported` included, is p08's, so a change
+to those legs edits p08 only. A leg value that differs per point would be an
+override too. The descriptions below are of p08's and p01's whole legs.
+
 Each leg (`prefill`, `decode`) lists:
 
 - `replicas` and `chips_per_replica` (one tpu7x host, 8 devices, per
@@ -93,7 +101,9 @@ A point entry is one P/D deployment, launched as in
 `docs/user_guide/disaggregated_serving.md` (Raiden controller, prefill and
 decode engines, proxy):
 
-1. For each leg, start `replicas` engines, one per TPU7x host.
+1. For each leg, start `replicas` engines, one per TPU7x host. For a derived
+   entry, take its base point's leg and apply the entry's `replicas` and
+   `serve_args_override`.
 2. In each engine's environment, export the leg's `env` without the values
    `not_yet_supported` lists for that leg, plus the per-pod Raiden wiring
    (controller address, engine id) the deployment assigns.
