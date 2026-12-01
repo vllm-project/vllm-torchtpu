@@ -63,7 +63,7 @@ def test_levers_parse(monkeypatch):
     monkeypatch.delenv(ENV, raising=False)
     assert L.k23_levers() == frozenset()
     assert L.k23_levers("0") == frozenset()
-    assert L.k23_levers("1") == {"k23", "k23:srt32", "k23:rot"}
+    assert L.k23_levers("1") == {"k23", "k23:srt64", "k23:rot"}
     assert L.k23_levers("srt8") == {"k23", "k23:srt8"}
     for bad in ("srt6", "bogus", "srt2"):
         with pytest.raises(ValueError):
