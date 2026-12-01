@@ -3252,7 +3252,7 @@ def _chunked_call(
     align = _merged_store_rows(block_q, num_q_heads // num_heads, q.dtype)
     tiles_per_step = _tiles_per_step(num_tiles, block_q, align)
     decode = num_chunks == 1 and num_tokens <= _DECODE_MAX_TOKENS and not cache_size
-    if decode:
+    if decode and envs.TPU_MINIMAX_M3_MSA_DECODE_G24:
         call = functools.partial(call, carry_full_width=True)
     if decode and decode_pair():
         _proof(DECODE_OPT_ENV, "MSA decode tiles run two at a time (pair)")
