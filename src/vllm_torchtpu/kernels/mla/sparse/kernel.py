@@ -776,14 +776,23 @@ def _window_stream_rows(
 
 
 def mixed_fused_prep_supported(
-    num_tokens: int, topk: int, chunk_size: int, kernel_batch_size: int, topk_cap: int
+    num_tokens: int,
+    topk: int,
+    chunk_size: int,
+    kernel_batch_size: int,
+    topk_cap: int,
+    short_chunk: bool = False,
 ) -> bool:
-    """Whether `prepare_capped_window_live_fused` serves a mixed bucket: the
-    live-group layout holds, and kv_lens fits whole 128-lane rows per chunk."""
+    """Whether `prepare_capped_window_live_fused` serves a live-group bucket:
+    the live-group layout holds, and kv_lens fits whole 128-lane rows per
+    chunk, or, with `short_chunk` (TPU_DCP_MLA_FUSED_PREP_SHORT_CHUNK), the
+    call is any single chunk of fewer than 128 tokens, whose kv_lens is the
+    leading lanes of one 128-lane row (the attention adapter's table picks
+    which token counts pass `short_chunk`)."""
     return (
         live_group_supported(chunk_size, kernel_batch_size, topk_cap)
         and num_tokens % chunk_size == 0
-        and chunk_size % 128 == 0
+        and (chunk_size % 128 == 0 or (short_chunk and num_tokens == chunk_size < 128))
         and topk % topk_cap == 0
         and topk % 128 == 0
     )
@@ -812,7 +821,9 @@ def _capped_window_live_fused_kernel(
     ``[128 j, 128 j + 128)`` of token t: the SparseCore top-k's flat output
     as a bitcast, so no [T, topk] relayout feeds this call. Per chunk:
 
-    1. kv_lens (live slots per token) over all `topk` slots, exact in f32;
+    1. kv_lens (live slots per token) over all `topk` slots, exact in f32, as
+       128-lane rows (one partial row when the call is a single chunk of
+       fewer than 128 tokens);
     2. the group table (A(g), off(g)) and the chunk's gather bound exactly as
        `live_group_table` computes them, into SMEM outputs;
     3. window 0 in live-group order, exactly as `_capped_window_live_kernel`
@@ -893,6 +904,17 @@ def _capped_window_live_fused_kernel(
                 lax.broadcasted_iota(jnp.int32, kv_row.shape, 1) == 5
             ).astype(jnp.int32)
         kv_ref[pl.ds(c * (chunk_size // 128) + h, 1), :] = kv_row
+    if chunk_size < 128:
+        # The call's one chunk is shorter than a lane row: token t's count goes
+        # to lane t of row 0 (a masked sublane sum, one nonzero per lane, so
+        # exact); lanes past the chunk stay 0 and are sliced off by the caller.
+        tok = lax.broadcasted_iota(jnp.int32, (chunk_size, 128), 0)
+        lane = lax.broadcasted_iota(jnp.int32, (chunk_size, 128), 1)
+        hit = jnp.where(tok == lane, jnp.broadcast_to(kv_col, (chunk_size, 128)), 0.0)
+        kv_row = jnp.sum(hit, axis=0, keepdims=True).astype(jnp.int32)
+        if fault == "kv":  # test-only positive control
+            kv_row = kv_row + (lane[0:1, :] == 5).astype(jnp.int32)
+        kv_ref[pl.ds(0, 1), :] = kv_row
     kv_i = kv_col.astype(jnp.int32)
 
     # 2. Group table and the chunk's gather bound (`live_group_table`).
@@ -1069,7 +1091,9 @@ def prepare_capped_window_live_fused(
     """
     num_tokens, topk = topk_indices.shape
     bz = kernel_batch_size
-    if not mixed_fused_prep_supported(num_tokens, topk, chunk_size, bz, topk_cap):
+    if not mixed_fused_prep_supported(
+        num_tokens, topk, chunk_size, bz, topk_cap, short_chunk=True
+    ):
         raise ValueError(
             f"mixed fused prep unsupported: tokens {num_tokens}, topk {topk}, "
             f"chunk {chunk_size}, batch {bz}, cap {topk_cap}"
@@ -1090,6 +1114,7 @@ def prepare_capped_window_live_fused(
     windows = page_table[seq_ids_segment]  # i32[num_tokens, padded_pps]
     region_rows = chunk_size * topk_cap // 128
     row_stride = topk // 128
+    kv_rows = cdiv(num_tokens, 128)  # one partial row for a short chunk
     kernel = functools.partial(
         _capped_window_live_fused_kernel,
         bz=bz,
@@ -1118,7 +1143,7 @@ def prepare_capped_window_live_fused(
             ],
             out_specs=[
                 *([hbm] * num_chunks),
-                pl.BlockSpec((num_tokens // 128, 128), lambda c, te: (0, 0)),
+                pl.BlockSpec((kv_rows, 128), lambda c, te: (0, 0)),
                 smem,
                 smem,
             ],
@@ -1135,7 +1160,7 @@ def prepare_capped_window_live_fused(
         ),
         out_shape=[
             *([jax.ShapeDtypeStruct((chunk_rows, 128), jnp.int32)] * num_chunks),
-            jax.ShapeDtypeStruct((num_tokens // 128, 128), jnp.int32),
+            jax.ShapeDtypeStruct((kv_rows, 128), jnp.int32),
             jax.ShapeDtypeStruct((2 * num_tokens // bz,), jnp.int32),
             jax.ShapeDtypeStruct((num_chunks,), jnp.int32),
         ],
@@ -1152,7 +1177,10 @@ def prepare_capped_window_live_fused(
     )
     rows = tuple(outs[:num_chunks])
     kv_lens, tab, num_live = outs[num_chunks:]
-    return rows, kv_lens.reshape(num_tokens), tab, num_live
+    kv_lens = kv_lens.reshape(kv_rows * 128)
+    if kv_rows * 128 != num_tokens:  # a short chunk: drop the row's unused lanes
+        kv_lens = kv_lens[:num_tokens]
+    return rows, kv_lens, tab, num_live
 
 
 # Decode buckets the fused window prep serves (one chunk, whole top-k block in
@@ -3872,6 +3900,7 @@ def prepare_outputs(
         "prologue_fault",
         "kv_write_fault",
         "mixed_fused_prep",
+        "fused_prep_short_chunk",
         "decode_row_widths",
         "decode_body_levers",
         "send_world",
@@ -3932,6 +3961,7 @@ def sparse_ragged_paged_attention(
     kv_write: jax.Array | tuple[jax.Array, jax.Array, jax.Array] | None = None,
     kv_write_fault: str | None = None,
     mixed_fused_prep: bool = False,
+    fused_prep_short_chunk: bool = False,
     decode_row_widths: tuple[int, ...] = (),
     send_world: int = 0,
     out_pieces: int = 0,
@@ -4081,6 +4111,9 @@ def sparse_ragged_paged_attention(
         live-group window rows in one call that reads the top-k as 128-lane
         rows and writes one window array per chunk
         (`prepare_capped_window_live_fused`). Same rows, kv_lens and table.
+      fused_prep_short_chunk: TPU_DCP_MLA_FUSED_PREP_SHORT_CHUNK. With
+        `mixed_fused_prep`: the fused prep also serves a one-chunk call of
+        fewer than 128 tokens; off, such a call keeps the unfused prep.
       send_world: TPU_DCP_MLA_SEND_LAYOUT. With `lse_in_kernel` taking effect
         (lane-dense lse, one chunk) and split q, on `send_layout_supported`
         geometry: the kernel writes the DCP merge's packed real-rows send
@@ -4427,11 +4460,19 @@ def sparse_ragged_paged_attention(
         )
         token_end = cu_q_lens[distribution[2]]
         if mixed_fused_prep and mixed_fused_prep_supported(
-            q.shape[0], topk, uniform_chunk, prep_batch, topk_cap
+            q.shape[0],
+            topk,
+            uniform_chunk,
+            prep_batch,
+            topk_cap,
+            short_chunk=fused_prep_short_chunk,
         ):
+            # A call under 128 tokens skips the window cache and uses the
+            # plain gather.
             window_cache = (
                 gather_window_cache
                 and kv_write is None
+                and uniform_chunk >= 128
                 and gather_window_cache_supported(page_size, sparsecore_atoms_per_batch)
                 and not _chunk_kernel_batch_size(
                     uniform_chunk,
