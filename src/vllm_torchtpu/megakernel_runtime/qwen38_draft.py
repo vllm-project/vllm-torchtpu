@@ -158,7 +158,7 @@ def build_draft_call(
     pps = max_groups * 4 // 128
     names = (
         "qsa_pool", "qsa_ck", "qsa_cktab", "qsa_nvis", "qsa_tail", "qsa_mtab", "qsa_off",
-        "qsa_scales", "qsa_rope", "qsa_ctx", "qsa_ring", "qsa_rope_ck",
+        "qsa_scales", "qsa_rope", "qsa_ctx", "qsa_ring",
     )
     pad = jax.shard_map(
         lambda h: jnp.pad(h, ((0, M - B), (0, 0))), mesh=mesh, in_specs=tp,

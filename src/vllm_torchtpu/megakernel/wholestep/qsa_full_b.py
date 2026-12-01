@@ -436,8 +436,12 @@ class QSAFullIndexedBlock(QSAFullBlock):
             ),
             ExtraInput(OFFSET, "smem", (max(1, self.n_layers),), I32),
             ExtraInput(SCALES, "smem", (2,), F32),
-            ExtraInput(ROPE, "hbm", (ex.M, 128), F32),
+            ExtraInput(ROPE, "hbm", (self.rope_rows(ex), 128), F32),
         ]
+
+    def rope_rows(self, ex: ExecSpec) -> int:
+        """Rows of the `ROPE` input: one per kernel row."""
+        return ex.M
 
     def scratch(self, g: Any, ex: ExecSpec, plan: Any) -> list[ScratchReq]:
         G, S, K, MB = self.max_groups, self.max_groups // 128, self.budget, ex.MB

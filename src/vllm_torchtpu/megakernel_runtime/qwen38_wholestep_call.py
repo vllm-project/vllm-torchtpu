@@ -536,7 +536,6 @@ def build_wholestep_call(
         "qsa_rope",
         "qsa_ctx",
         "qsa_ring",
-        "qsa_rope_ck",
     )
     out_specs_in = tuple(tp if n in hbm else rep for n in names)
 

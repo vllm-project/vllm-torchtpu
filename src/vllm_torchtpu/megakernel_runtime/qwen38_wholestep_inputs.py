@@ -246,10 +246,9 @@ def qsa_step_inputs(
         "qsa_mtab": mtab,
         "qsa_off": jnp.asarray([max(m, 0) for m, _ in slots], jnp.int32),
         "qsa_scales": jnp.asarray([k_scale, v_scale], jnp.float32),
-        "qsa_rope": rope[:M],
+        "qsa_rope": rope,  # the M rows' then the requests' groups' (`rope_rows`)
         "qsa_ctx": ctx,
         "qsa_ring": ring,
-        "qsa_rope_ck": rope[M:, None, :],
         "ring_raw": ring_raw,
         "rope_rows": rope_rows[:M],
     }

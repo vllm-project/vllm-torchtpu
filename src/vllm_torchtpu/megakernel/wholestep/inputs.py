@@ -591,7 +591,7 @@ def extras_b(d: dict[str, Any], mesh: Mesh, R: int) -> tuple:
 
 # ------------------------------------------------------------ stage C (the step's own
 # tokens)
-EXTRA_NAMES_C = EXTRA_NAMES_B + ["qsa_ctx", "qsa_ring", "qsa_rope_ck"]
+EXTRA_NAMES_C = EXTRA_NAMES_B + ["qsa_ctx", "qsa_ring"]
 
 
 def add_step_inputs(
@@ -757,13 +757,15 @@ def step_attention(
 
 def extras_c(d: dict[str, Any], mesh: Mesh, R: int) -> tuple:
     tp, rep = NamedSharding(mesh, P("tp")), NamedSharding(mesh, P())
-    return extras_b(d, mesh, R) + (
+    # Stage C's RoPE input: the rows' then each request's group row (`rope_rows`).
+    rope = jnp.concatenate([d["rope"], d["rope_ck"][:, 0]])
+    return extras_b(d, mesh, R)[:-1] + (
+        jax.device_put(kernel.fold(_rep(rope, R)), tp),
         jax.device_put(d["ctxq"], rep),
         jax.device_put(
             kernel.fold(_rep(_flat(d["ring"]) if d.get("per_layer") else d["ring"], R)),
             tp,
         ),
-        jax.device_put(kernel.fold(_rep(d["rope_ck"], R)), tp),
     )
 
 

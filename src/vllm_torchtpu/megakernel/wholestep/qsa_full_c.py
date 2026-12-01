@@ -60,9 +60,6 @@ from .qsa_full_b import CK, GPK, IDX_N, IDX_W, MTAB, NVIS, TAIL, QSAFullIndexedB
 
 CTXQ = "qsa_ctx"  # [requests] tokens before this step
 RING = "qsa_ring"  # [requests, 8, 128] raw index-key ring (lane = position % 8)
-ROPE_CK = (
-    "qsa_rope_ck"  # [requests, 128] RoPE row at the completed group's first position
-)
 CK_NEW = "qsa_ck_new"
 RING_NEW = "qsa_ring_new"
 # Projections the post-kernel scatter feeds to the stock cache writers
@@ -171,8 +168,17 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
             ExtraInput(
                 RING, "hbm", (self.meta_rows(ex), 8, ix.IDX_DIM), BF16
             ),  # per layer
-            ExtraInput(ROPE_CK, "hbm", (nreq, 1, 128), F32),
         ]
+
+    def rope_rows(self, ex: ExecSpec) -> int:
+        """The kernel rows' RoPE rows, then per request the row at its completed
+        group's first position (`rope_ck`): one input."""
+        return ex.M + ex.M // ex.T
+
+    def rope_ck(self, ctx: Any, q: Any) -> Any:
+        """Request `q`'s RoPE row at its completed group's first position,
+        `[1, 128]`."""
+        return ctx.extra[ROPE].at[pl.ds(ctx.ex.M + q, 1)]
 
     def scratch(self, g: Any, ex: ExecSpec, plan: Any) -> list[ScratchReq]:
         nreq, f8 = ex.MB // ex.T, jnp.float8_e4m3fn
@@ -687,7 +693,7 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
             pltpu.make_async_copy(src, dst, scr["qc_sem"].at[i])
             for src, dst, i in (
                 (ctx.extra[RING].at[self.row_base(ctx, l) + q], scr["qc_ring"], 0),
-                (ctx.extra[ROPE_CK].at[q], scr["qc_rope"], 1),
+                (self.rope_ck(ctx, q), scr["qc_rope"], 1),
             )
         ]
         for cp in loads:
@@ -808,7 +814,7 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
             pltpu.make_async_copy(src, dst.at[bank], scr["qx_sem"].at[3 * bank + i])
             for i, (src, dst) in enumerate((
                 (ctx.extra[RING].at[self.row_base(ctx, l) + q], scr["qx_ring"]),
-                (ctx.extra[ROPE_CK].at[q], scr["qx_rope"]),
+                (self.rope_ck(ctx, q), scr["qx_rope"]),
                 (ctx.extra[POOL].at[
                     micro >> shift, pl.ds((micro & (per_page - 1)) * MICRO, MICRO)
                 ], scr["qx_old"]),
