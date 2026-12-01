@@ -2471,7 +2471,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # column slots per row, further passes only where a slot ran out; each
     # row block scans and copies only the columns its rows see, and the
     # kernel writes the packed candidates). Same candidates bit for bit.
-    # 0 (default): `local_candidates` (16 passes over the full width).
+    # 0 (default): `local_candidates` (16 passes over the full width). 6 was
+    # fastest at c48/c64 decode shapes (j-c7551a68: -17..-34% per call).
     "TPU_MINIMAX_M3_DCP_CANDIDATES_SLOTS": env_nonnegative_int(
         "TPU_MINIMAX_M3_DCP_CANDIDATES_SLOTS", 0
     ),
