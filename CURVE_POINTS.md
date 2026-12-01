@@ -35,6 +35,27 @@ point ran, which form key re-runs it here, and whether that form's code is byte-
   (`QWEN4_EXP_PACK_MAIN_KV=1`; `q38fx`'s `pd_staging.py` refuses that key, the union's does not). Serve it with
   `Q38_FORM=q38fxp`: the Exos bootstrap patches only the main package's 7 files. `QWEN4_EXP_PACK_MAIN_KV` is not in the
   compile-cache key, so arms that differ in it need separate cold caches. No new code.
+- **Fix E (push 2; PD `143c491595`, 1P1D `7b0ed3a7be`):** the producer draft-KV cache and the b3 decode-side `draft_cached`
+  port, key `QWEN4_EXP_PD_DRAFT_CACHE` (default off). It edits only the living `b3` (12 files) and the living `q38f` (4 files:
+  the decode-side consumer of the producer's published draft end), plus 3 test files. Posted points run frozen forms, so no
+  posted point's code changes.
+- **Landing chain on top of fix E (push 3).** Each lever is env-keyed and default off; each frozen form is new, and no existing
+  frozen form changes. In order:
+  - MKGLUE-1 P1a in the living `q38f` (the layer-47 fold composes with GDN-REL-FETCH, L1-SELLOOP and L1-QX; the gate stays
+    `VLLM_TPU_MK_L47_FOLD`), then its tests.
+  - Fix E on the living `b1` (P-E3), same key.
+  - FDAS in the living `b3` (`VLLM_TPU_FUSED_DRAFT_ALL_STEPS`, a port of Shubham Agarwal's za16 key).
+  - TIER-X2 under fix E in the living `b3` (`Q38X2_NODES_BY_DECODE`: one store node per shard over a multi-decode job).
+  - Fix E's producer half on the living `q38f` (P-E2), same key.
+  - Frozen union form `q38fxe` (git tree `c8e4a6128a`) = `q38fxp` + the 8 `q38f` files of fix E and P-E2. It runs fix E on
+    the Exos X path (the Exos bootstrap patches only the main package).
+  - Frozen union form `b3fe` (git tree `e882ccaf73`, P-E4's proved form byte for byte) = `b3f` + P-E1's 11 fix E producer
+    files. **It is a prefill / producer-leg form only** (the b3f-prefill + h0-decode car), not a b3 decode-leg form. It
+    differs from the living `b3`'s fix E at 4 paths: at `producer_draft_cache.py`, `pd_connector.py` and `pd_staging.py` it
+    carries P-E1, not the later P-E1b versions, and its `tpu_connector.py` is `b3f`'s (P-E1b's decode-side edit is not in it).
+  - Frozen form `hixs` (form tree `aab7812c37`, package tree `db25de637b`) = `hixf` with the 7 files of the Exos pre-patch
+    applied in the form copy: the package the hix c28s4 point served on Exos under `Q38_FORM=hix` from the pre-patched tree.
+    That point re-runs with `Q38_FORM=hixs` on both legs.
 - Fact worth knowing: Jiaxin's `_forms/oxpd/vllm_torchtpu` (tree `e065b7fd65`) is byte-identical to our `q38f` package at `7af8e6ca0b`
   (shagarw's q38f-1124-opt). His PD-proposal decode form is the q38f code we serve, without our FP4MK / PAIRKV additions.
 
@@ -73,6 +94,7 @@ tree inferred from identical tarball bytes and the same form key as a sibling wh
 | s24 `q38-fp4a-b3fp4d-c80s24` (FP4-A form at 24 decode seats, c80, 8 chips; filed 2026-12-01 03:10Z, job id added when created) | `Q38_FORM=b3` at M5 `937074d386` (dir `fb68add9e6`), decode `VLLM_TPU_FP4_DECODE_EXPERTS=1`; proxy tree `cc23d50903`; car file of record sha256 `73b3dc17` | `Q38_FORM=b3fa`, proxy `Q38_PROXY_FORM=opener` | exact: `b3fa` == `fb68add9e6` |
 | Q8 `q38-jxexos2-sheet-x-c20s3-h224-fp4` (Exos 1P1D c20, 3 decode seats, FP4 decode; filed 2026-12-01 03:57Z, job id added when created) | Exos tree `tree_475cf570b2_fp4mkasfix12` (tree E), `Q38_FORM=q38f`: the FP4 B6 r2 car of record (`j-2cac7223`) with only decode seats 4 -> 3, client concurrency 28 -> 20, salt and name changed; car file of record sha256 `95faeb49` | `Q38_FORM=q38fx` | exact: `q38fx` == that tree's `q38f` file by file (measured on the VM) |
 | Q8 `q38-jxexos2-sheet-x-c12s2-h224-fp4` (Exos 1P1D c12, 2 decode seats, FP4 decode; filed 2026-12-01 03:57Z, job id added when created) | as c20s3, with decode seats 4 -> 2 and client concurrency 28 -> 12; car file of record sha256 `d7643c35` | `Q38_FORM=q38fx` | exact (as c20s3) |
+| hix c28s4 `q38-jxexos2-sheet-hix-c28s4-h224` (`j-4f7cc33d-d6c7-4658-b620`, Exos 1P1D c28, 4 decode seats): **read, VALID, not yet posted**: 57.69 Mtok/$ @ x 450.80 (TTFT p90 8.068 s); D2 0.0736 (< 0.10). It posts only after its exact-form gate pair `q38_jxv3gx28hx` passes and `curve_postcheck.py` passes on the pushed head. | Exos pre-patched tree `tree_494381f2c_pp` (`494381f2cf` + the Exos pre-patch of HIX-BUNDLE-5 `j-19bbebf6`; served SRC `6516b80aad`), `Q38_FORM=hix`; default proxy, both legs | `Q38_FORM=hixs` on both legs | exact: `hixs` (form tree `aab7812c37`) == the served `_forms/hix`, file by file (measured on the VM by J6's stage; J6 `j-2c187f4c-a276-4617-841d`) |
 
 The s24 car's exact-form gate pair GFA-24 (`q38-fp4a24gate-gsm` / `q38-fp4a24gate-lb`, prereg `2033bf8b`) is filed. Gates are not
 points. The s24 car posts only after GFA-24 passes and `curve_postcheck.py` passes on the pushed head.
@@ -131,6 +153,8 @@ Every posted row of this sheet now has a D2 value. F16 r2 and F12 above read 0.5
    xargs -0 sha1sum | sha1sum | cut -c1-10`), and see the Exos caveat in REPRODUCE.md step 3 (the Exos bootstrap patches the main
    package, not `_forms/<form>`).
    - `q38fx` already carries the Exos pre-patch in its bytes, so the Exos FP4 points re-run on it with `Q38_FORM=q38fx`.
+   - `hixs` carries the same pre-patch for the hix form, so the hix c28s4 point re-runs on it with `Q38_FORM=hixs` on both
+     legs. `q38fxe` is the Exos-patched form for fix E on the X path.
    - **Gap: the w3 Exos rows** (`j-8f66f71f`, `j-c325b23f`, `j-ebb63496`, `j-15ca9825`, `j-a8bff01e`). These ran the `2bc75911f5`
      main package with the Exos bootstrap patching that main package at run time. Under `Q38_FORM=w3` the bootstrap still patches the
      main package, not `_forms/w3`, so an Exos re-run of these rows needs an Exos-patched frozen form (as `q38fx` is for `q38f`).
@@ -150,7 +174,7 @@ Every posted row of this sheet now has a D2 value. F16 r2 and F12 above read 0.5
 
 1. **Commit on top of this branch**, never a side branch: put the change in the living form the point uses (`b1`, `b3`, `d1121`,
    `hix` or `q38f`), behind a new env key that defaults off, and add the key to that form's compile-cache key when it changes a program.
-   Never edit a frozen form (`k_*`, `oxk`, `w3`, `b1f`, `b3f`, `q38fpk`, `q38fx`, `b1h0`, `b3fa`, `q38fh1`, `hixf`, `q38fxp`) or Jiaxin's main package / `_forms/oxpd` in a q38
+   Never edit a frozen form (`k_*`, `oxk`, `w3`, `b1f`, `b3f`, `q38fpk`, `q38fx`, `b1h0`, `b3fa`, `q38fh1`, `hixf`, `q38fxp`, `q38fxe`, `b3fe`, `hixs`) or Jiaxin's main package / `_forms/oxpd` in a q38
    lever commit.
 2. **CPU proof before any car:** key unset == the parent commit (compile factors, the touched kernels' jaxpr at the served shapes,
    the form's tests), key set == the intended change, planted mutants caught; plus the M1124 kit with the living form's FORMHASH
@@ -177,14 +201,48 @@ Every posted row of this sheet now has a D2 value. F16 r2 and F12 above read 0.5
     `d294220016` + exactly FU1's hunk): FU1P rows 6 / 6 and mutants 5 / 5 on it, and the STARTUP-1 DEV-0 kit (P0 K1 K2 I T M)
     on C2 `cb9e5fe4c9` vs FU1-on-freeze `2844b14537`. Pass line
     `PSB SUMMARY PASS fu1p=PASS s1=PASS head cb9e5fe4c9 src 1b796340f0 base 2844b14537 src dbd12d62a7`.
-  - Other lever
-  commit MKGLUE waits for its own proof; MB8 is parked.
+  - MB8 is parked and is not on this branch.
 - On top of STARTUP-1: PRECKEY-LOG (log-only path lines for the decode precision keys, 2 files of the living `q38f`; proof of
   record: the PKLOG CPU job `j-ef857526-5a72-4f1b-8667` PASS, 6 / 6 legs, on its own commit `84fee9ba50`, whose parent is the
   pushed PD head; the stack carries the same 2 blobs). Then the `q38fxp` commit (the form dir, its gate name and gate test; no living form changes). Its proof is
   PS-A above: the M1124 form row and FORMHASH pin for `q38fxp`, the planted-byte mutant MFXP caught, and the FXP PAIRKV rows
   12 / 12 under `q38fxp`, and the controls: the same init rows fail under `q38fx` (v2a), and a direct probe shows `q38fx`
   refusing `QWEN4_EXP_PACK_MAIN_KV=1` while `q38fxp` does not (v2b).
+- Fix E (push 2) on this stack: PESTK `q38-cpu-cb8-pestk-e` = `j-74f47fbd-1fe6-4a6b-98bc` PASS of record (flag-off identity
+  and regression on the E commit). Pass line `PESTK SUMMARY PASS rows=17/17 t5=59(compressed 3, gdn 36, main 7, ple 1, ring 12)
+  base=ok flagoff=12/12 mut=15/15 regfail=0`. The proofs on the series before it are named in the E commit message (P-E0
+  `j-fa9db7b2`, P-E1 `j-d61cde54`, P-E1d v2 `j-f4e5108c`, P-E1b `j-64230989`).
+- Served evidence for fix E (a DEV decision, never a post): DKVE-7's DEV-E-F0 GSC pair (train T38h; E on vs E off; b3
+  producer, q38f decode, 1P4D c176), verdict E PASS (partial: one E-on row is U), accepted by main on 2026-12-01 at 10:45Z
+  as the DEV-E-F0 decision of record. D2 per decode: E on 0.00013 / 0.00015 / 0.00000 / 0.00281; E off 0.19651 / 0.34341 /
+  0.19650 / 0.18652. The pair ran tree `f3541203bb` (P-E1). Its decode form `q38f` carries push 2's 4 fix E consumer files
+  byte for byte (P-E2 in push 3 then changes 2 of them, `pd_connector.py` and `pd_staging.py`, in the living `q38f`).
+  Its producer form `b3` (git tree `a181021676`) is `b3fa` + P-E1's 11 fix E files: the same 11 blobs
+  that `b3fe` carries on the `b3f` base. The living `b3` here differs from it at 4 fix E paths (P-E1b). So the pair is served
+  evidence for the consumer half and for P-E1's producer files; it is not evidence for the living `b3`'s P-E1b producer.
+  Source: reports/runs.md, DKVE-7 2026-12-01T10:43:36Z and LEAD 10:44:54Z / 10:45:05Z.
+- Landing chain (push 3): one CPU proof row per level, each run on that level's tree (PD / 1P1D commits; the two differ only
+  in this file).
+  - J1 MKGLUE, code + tests (`fb5140b727` / `4e621cddb5`): `q38-cpu-cb10-j1-mkglue` = `j-b62b7820-8441-40b5-af64`, the MKGLUE
+    record kit (record `j-ca62824a`) re-pinned onto the chain, head vs the fix E tree. Pass line
+    `MKGLUE P1A PR1 SUMMARY PASS mode record head fb5140b727 src 12a683efd2 legs 9 pass 9`.
+  - J2 fix E on `b1` (`42d5fd04c0` / `8590f44493`): `q38-cpu-cb10-j2-b1e` = `j-1dacb0e5-6c7e-4098-aff6`, the P-E3 v2 kit (record
+    `j-b62cb82b`) re-pinned, plus an identity leg against the pre-E `b1`. Pass line
+    `CB10J2 SUMMARY PASS rows=12/12 base=ok flagoff=8/8 mut=6/6 ident0=3/3 regfail=0`.
+  - J3 FDAS (`5f2929c695` / `cfd821fce3`) and TIER-X2 (`f8f56433be` / `c6b47e6ade`): `q38-cpu-cb10-j3-fdasx2` =
+    `j-800e0cd1-aa3c-4be9-af5b`, the FDAS kit (record `j-80d29f5a`) and the X2P1 v2 kit (record `j-9ede1127`) on the TIER-X2
+    level. Pass line `CB10J3 SUMMARY PASS fdas=ok x2=ok`.
+  - J4 P-E2 (`3a66c07c05` / `f05fe4b44f`) and `q38fxe` (`cb3f72048e` / `8688d29fe3`): `q38-cpu-cb9-j4-pe2fxe` =
+    `j-07c0f923-f36e-4bf9-bf61`. Pass line `CB9J4 SUMMARY PASS rowsF=10/10 baseF=ok flagoffF=6/6 mutF=5/5 rowsX=10/10 baseX=ok
+    flagoffX=6/6 mutX=5/5 ident=5/5 gate=ok regfail=0`. Flag-off identity covers the suites it ran; the Exos patches ran on
+    CPU only.
+  - J5 `b3fe` (`c11d19f772` / `0caa64a69a`): `q38-cpu-cb10-j5-b3fe` = `j-c0aacb7c-7f94-4f04-a52b`, P-E4's kit (record `j-35f2a67f`)
+    re-pinned to `_forms/b3fe`. Pass line
+    `CB10J5 SUMMARY PASS rows=8/8 basef=ok basep=ok flagoff=4/4 mut=5/5 ident=9/9 gate=ok regfail=0`.
+  - J6 `hixs` (`48c4c0344d` / `44a06264b7`): `q38-cpu-cb10-j6-hixs` = `j-2c187f4c-a276-4617-841d`. Its stage copied the served
+    `_forms/hix` of the pre-patched tree into the proof tree as `_forms/hixs` after checking it against git `aab7812c37` by
+    blob id; the job then checked the form identity, 7 / 7 imports and the gate test. Pass line
+    `CB10J6 SUMMARY PASS r0=ok formid=ok import=7/7 gate=ok`.
 - P1b (M5): the M1124 kit v5p on `937074d386`: 24 F rows (the 12 form-keyed posted points incl. `j-2cac7223` on `q38fx`, and the
   in-flight legs above), gate tests (42), living-form pins and 5 planted form-byte mutants. CPU job `q38-cpu-cb3-m1124v5p-dev1`
   = `j-53ebc480-5216-4e21-a10e`; its pass line is `M1124_SUMMARY PASS head 937074d386 src dd0b78ba58 base 54e26bac92 points 23`.
@@ -224,4 +282,4 @@ Every posted row of this sheet now has a D2 value. F16 r2 and F12 above read 0.5
     `j-e1ce0c6f` (that group was killed by its 4200 s timeout on both trees, so its outcomes were never compared).
 - `b1h0` (`j-c275c999`) and `b3fa` (`j-b157161f`) are exact by tree id against `b7261403bd`'s `b1` / `b3`; `j-2cac7223` is exact on `q38fx`
   (P1b F row).
-- Read results (exit codes, last lines, log md5s): reports/runs.md under CURVEBR-2, CURVEBR-3, CURVEBR-4, CURVEBR-5, CURVEBR-6, CURVEBR-7, CURVEBR-8 and CURVEBR-9.
+- Read results (exit codes, last lines, log md5s): reports/runs.md under CURVEBR-2, CURVEBR-3, CURVEBR-4, CURVEBR-5, CURVEBR-6, CURVEBR-7, CURVEBR-8, CURVEBR-9, CURVEBR-10 and CURVEBR-11.
