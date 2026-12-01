@@ -76,9 +76,9 @@ def levers(spec: str | None = None) -> dict | None:
         return None
     if spec == "1":
         spec = _DEFAULT
-    out = {"w": 128, "i": 4, "u": 4, "b": 2, "n": 1, "z": 0, "p": 0, "g": 0, "c": 1, "q": 1, "h": 0}
+    out = {"w": 128, "i": 4, "u": 4, "b": 2, "n": 1, "z": 0, "p": 0, "g": 0, "c": 1, "q": 1, "h": 0, "r": 0, "t": 0}
     for x in spec.split("+"):
-        m = re.fullmatch(r"([wiubnzpgcqh])(\d+)", x.strip())
+        m = re.fullmatch(r"([wiubnzpgcqhrt])(\d+)", x.strip())
         if not m:
             raise ValueError(f"{ENV}={spec!r}: unknown lever {x!r}")
         out[m.group(1)] = int(m.group(2))
@@ -372,7 +372,7 @@ def _flat_scan(x, op):
     return op(x, prev)
 
 
-def _plan_kernel(sel_ref, lp_ref, a_ref, b_ref, d_ref, m_ref, *, W, I, G, cache_size, key_bound, K):
+def _plan_kernel(sel_ref, lp_ref, a_ref, b_ref, d_ref, m_ref, *s_refs, W, I, G, cache_size, key_bound, K, R=0):
     """`_plan2` of one chunk in VMEM (``[R, 128]`` flat pair arrays): bitonic
     sorts and row-major scans instead of XLA sorts. ``m_ref [1, 128]``:
     lanes 0..ncls = class starts, lane 126 = distinct count, 127 = fits."""
@@ -426,9 +426,15 @@ def _plan_kernel(sel_ref, lp_ref, a_ref, b_ref, d_ref, m_ref, *, W, I, G, cache_
         single = ((rank & 7) == 0) & jnp.logical_not(has_next)
         cls = 2 * cls + jnp.where(single, 1, 0)
         ncls *= 2
-    skey, ra, rb = _bitonic(jnp.where(is_item, (cls << pos_bits) | idx, _INT_MAX), (rec_a, rec_b))
-    a_ref[0] = ra
-    b_ref[0] = rb
+    if R:  # r1: records stay in pair order; the sorted keys index them
+        skey = _bitonic(jnp.where(is_item, (cls << pos_bits) | idx, _INT_MAX))
+        a_ref[0] = rec_a
+        b_ref[0] = rec_b
+        s_refs[0][0] = skey & ((1 << pos_bits) - 1)
+    else:
+        skey, ra, rb = _bitonic(jnp.where(is_item, (cls << pos_bits) | idx, _INT_MAX), (rec_a, rec_b))
+        a_ref[0] = ra
+        b_ref[0] = rb
     d_ref[0] = _bitonic(jnp.where(new_key, key_s, key_bound))
     lane1 = jax.lax.broadcasted_iota(jnp.int32, (1, lanes), 1)
     meta = jnp.zeros((1, lanes), jnp.int32)
@@ -441,7 +447,7 @@ def _plan_kernel(sel_ref, lp_ref, a_ref, b_ref, d_ref, m_ref, *, W, I, G, cache_
     m_ref[0] = meta
 
 
-def _plan_pallas(sel, local_page, *, W, I, cache_size, key_bound, G=0, interpret=False):
+def _plan_pallas(sel, local_page, *, W, I, cache_size, key_bound, G=0, R=0, interpret=False):
     """`_plan2` of every chunk (``sel [C, T, K]``, ``local_page [C, T]``) by
     one Pallas kernel (grid over chunks)."""
     C, T, K = sel.shape
@@ -452,23 +458,28 @@ def _plan_pallas(sel, local_page, *, W, I, cache_size, key_bound, G=0, interpret
     sel2 = sel.reshape(C, rows, 128).astype(jnp.int32)
     lp2 = jnp.broadcast_to(local_page[:, :, None], (C, T, K)).reshape(C, rows, 128).astype(jnp.int32)
     spec = pl.BlockSpec((1, rows, 128), lambda c: (c, 0, 0))
-    a, b, d, m = pl.pallas_call(
+    outs = pl.pallas_call(
         functools.partial(_plan_kernel, W=W, I=I, G=G, cache_size=cache_size,
-                          key_bound=key_bound, K=K),
+                          key_bound=key_bound, K=K, R=R),
         grid=(C,),
         in_specs=[spec, spec],
-        out_specs=[spec, spec, spec, pl.BlockSpec((1, 1, 128), lambda c: (c, 0, 0))],
+        out_specs=[spec, spec, spec, pl.BlockSpec((1, 1, 128), lambda c: (c, 0, 0))]
+        + ([spec] if R else []),
         out_shape=[jax.ShapeDtypeStruct((C, rows, 128), jnp.int32)] * 3
-        + [jax.ShapeDtypeStruct((C, 1, 128), jnp.int32)],
+        + [jax.ShapeDtypeStruct((C, 1, 128), jnp.int32)]
+        + ([jax.ShapeDtypeStruct((C, rows, 128), jnp.int32)] if R else []),
         compiler_params=pltpu.CompilerParams(dimension_semantics=("arbitrary",)),
         interpret=interpret,
         name="minimax_m3_msa_k27_plan",
     )(sel2, lp2)
+    a, b, d, m = outs[:4]
+    idx = outs[4].reshape(C, n) if R else None
     m = m.reshape(C, 128)
     distinct = d.reshape(C, n)[:, :cache_size]
     distinct = jnp.where(distinct >= key_bound, 0, distinct)
-    return (a.reshape(C, n), b.reshape(C, n), m[:, : ncls + 1], distinct,
-            m[:, 126], m[:, 127] != 0)
+    res = (a.reshape(C, n), b.reshape(C, n), m[:, : ncls + 1], distinct,
+           m[:, 126], m[:, 127] != 0)
+    return res + (idx,) if R else res
 
 
 def _fp4_kv(kv_ref):
@@ -486,10 +497,23 @@ def _fp4_kv(kv_ref):
 
 
 def _kernel(
-    item_a_ref, item_b_ref, starts_ref, pages_ref, misc_ref, limit_ref,
-    q_ref, kv_hbm_ref, scale_hbm_ref, *refs,
-    W, I, U, B, N, Z, P, G, Hg, sm_scale, k_row, v_row, aliased, HM=0,
+    item_a_ref, item_b_ref, starts_ref, pages_ref, misc_ref, limit_ref, *refs,
+    W, I, U, B, N, Z, P, G, Hg, sm_scale, k_row, v_row, aliased, HM=0, R=0, TBL=0,
 ):
+    idx_ref = table_ref = None
+    if R:  # r1: item k's records at index idx_ref[k]
+        idx_ref, refs = refs[0], refs[1:]
+    if TBL:  # t1: pages_ref holds keys; the page table is in SMEM
+        table_ref, refs = refs[0], refs[1:]
+    q_ref, kv_hbm_ref, scale_hbm_ref = refs[:3]
+    refs = refs[3:]
+
+    def records(k):
+        if idx_ref is None:
+            return item_a_ref[k], item_b_ref[k]
+        i = idx_ref[k]
+        return item_a_ref[i], item_b_ref[i]
+
     if aliased:
         refs = refs[2:]
     o_ref, lse_ref, *bufs, kv_buf, scale_buf, sem = refs
@@ -518,7 +542,8 @@ def _kernel(
     @pl.when(w == 0)
     def _fill():
         def start(i, carry):
-            for c in copies(i, pages_ref[i]):
+            page = pages_ref[i] if table_ref is None else page_table_lib.load(table_ref, pages_ref[i])
+            for c in copies(i, page):
                 c.start()
             return carry
 
@@ -547,8 +572,7 @@ def _kernel(
 
     def load(k, masked):
         """Item k's row offsets, page operands and (local items) mask."""
-        a = item_a_ref[k]
-        bw = item_b_ref[k]
+        a, bw = records(k)
         rmask = tmask << 4
         offs = [a & rmask, (a >> _TOK_BITS) & rmask]
         if I > 2:
@@ -576,8 +600,7 @@ def _kernel(
 
     def load_offsets(k, masked):
         """Item k's row offsets, q rows and mask (no page operands)."""
-        a = item_a_ref[k]
-        bw = item_b_ref[k]
+        a, bw = records(k)
         rmask = tmask << 4
         offs = [a & rmask, (a >> _TOK_BITS) & rmask]
         if I > 2:
@@ -689,8 +712,7 @@ def _kernel(
 
     def stage_b(k, par, u, buf):
         """Pipeline half 2 of item k: p @ v from stage slot (par, u) into acc."""
-        a = item_a_ref[k]
-        bw = item_b_ref[k]
+        a, bw = records(k)
         rmask = tmask << 4
         offs = [a & rmask, (a >> _TOK_BITS) & rmask]
         if I > 2:
@@ -858,6 +880,8 @@ def call(q_tok, kv_cache, scale_cache, sel, local_page, local_limit, page_table,
         U += 1
     G = lv["g"] if I == 4 else 0
     HM = lv["h"]
+    R = lv["r"] if lv["q"] == 3 else 0
+    item_idx = []
     limit = msa_attention.MAX_TOKENS_PER_CALL
     step = min(T, limit - limit % W)
     key_bound = page_table_lib.num_keys(page_table)
@@ -873,17 +897,21 @@ def call(q_tok, kv_cache, scale_cache, sel, local_page, local_limit, page_table,
         num_distinct = jnp.zeros((num_chunks,), jnp.int32)
         fits = jnp.ones((num_chunks,), bool)
     elif lv["q"] == 3:  # Pallas plan kernel
-        item_a, item_b, starts, distinct, num_distinct, fits = _plan_pallas(
+        item_a, item_b, starts, distinct, num_distinct, fits, *item_idx = _plan_pallas(
             sel.reshape(num_chunks, step, K), local_page.reshape(num_chunks, step),
-            W=W, I=I, cache_size=cache_size, key_bound=key_bound, G=G, interpret=interpret,
+            W=W, I=I, cache_size=cache_size, key_bound=key_bound, G=G, R=R, interpret=interpret,
         )
     else:
         plan = jax.vmap(
             functools.partial(plan_fn, W=W, I=I, cache_size=cache_size, key_bound=key_bound, G=G)
         )(sel.reshape(num_chunks, step, K), local_page.reshape(num_chunks, step))
         item_a, item_b, starts, distinct, num_distinct, fits = plan
-    table = page_table_lib.unpack(page_table) if page_table_lib.is_packed(page_table) else page_table
-    pages = table[distinct].astype(jnp.int32)
+    TBL = lv["t"]
+    if TBL:
+        pages = distinct.astype(jnp.int32)  # keys: the kernel looks pages up
+    else:
+        table = page_table_lib.unpack(page_table) if page_table_lib.is_packed(page_table) else page_table
+        pages = table[distinct].astype(jnp.int32)
     limits = local_limit.reshape(num_chunks, step).astype(jnp.int32)
     q_rows = q_tok.reshape(T * Hg, D)
     rows_per_page, packing, _ = kv_cache.shape[1:]
@@ -906,7 +934,7 @@ def call(q_tok, kv_cache, scale_cache, sel, local_page, local_limit, page_table,
             return ((prefetch[4][2] + w) * (W * Hg), 0)
 
         grid_spec = pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=6,
+            num_scalar_prefetch=6 + R + TBL,
             grid=(nw,),
             in_specs=[
                 pl.BlockSpec((W * Hg, D), blk),
@@ -931,10 +959,10 @@ def call(q_tok, kv_cache, scale_cache, sel, local_page, local_limit, page_table,
         page_bytes = rows_per_page * packing * row_width + scale_cache.shape[1] * scale_cache.shape[2] * 4
         vmem = cache_size * page_bytes + 4 * W * Hg * D * 2 + 2 * B * (W + 1) * Hg * 128 * 4
         vmem = min(63 * 1024 * 1024, vmem + 4 * 1024 * 1024)
-        num_inputs = 6 + 3
+        num_inputs = 6 + R + TBL + 3
         return tight_vmem.pallas_call(
             functools.partial(
-                _kernel, W=W, I=I, U=U, B=B, N=N, Z=lv["z"], P=lv["p"], G=G, HM=HM, Hg=Hg, sm_scale=sm_scale, k_row=k_row,
+                _kernel, W=W, I=I, U=U, B=B, N=N, Z=lv["z"], P=lv["p"], G=G, HM=HM, R=R, TBL=TBL, Hg=Hg, sm_scale=sm_scale, k_row=k_row,
                 v_row=v_row, aliased=aliased,
             ),
             grid_spec=grid_spec,
@@ -953,6 +981,8 @@ def call(q_tok, kv_cache, scale_cache, sel, local_page, local_limit, page_table,
             name="minimax_m3_msa_k27_page_major",
         )(
             item_a[c], item_b[c], starts[c], pages[c], misc, limits[c],
+            *([item_idx[0][c]] if R else []),
+            *([page_table] if TBL else []),
             q_rows, kv_cache, scale_cache, *(out if aliased else ()),
         )
 
