@@ -14,7 +14,7 @@
 
 import contextlib
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import torch
 
@@ -30,6 +30,10 @@ class TokenPaddingState:
     # This rank's valid-token count as a 1-element int32 device tensor, read by
     # every MoE layer; allocated and updated only with track_valid_tokens=True.
     local_valid_tokens: torch.Tensor | None = None
+    # TPU_HOST_TOKEN_PADDING_REUSE: skip an update that would rewrite the
+    # mask with the rows it already holds. Only `update` writes the mask.
+    reuse: bool = False
+    _written: tuple[int, int] | None = field(default=None, repr=False)
 
     @classmethod
     def create(
@@ -52,12 +56,19 @@ class TokenPaddingState:
             if track_valid_tokens
             else None
         )
+        from vllm_torchtpu import envs
+
         return cls(
-            local_padding_mask=local_padding_mask, local_valid_tokens=local_valid_tokens
+            local_padding_mask=local_padding_mask,
+            local_valid_tokens=local_valid_tokens,
+            reuse=bool(envs.TPU_HOST_TOKEN_PADDING_REUSE),
         )
 
     def update(self, local_valid_tokens: int, local_padded_tokens: int) -> None:
         """Write this rank's token padding mask (and valid count if enabled)."""
+        key = (local_valid_tokens, local_padded_tokens)
+        if self.reuse and key == self._written:
+            return
         host = torch.zeros(self.local_padding_mask.shape[0], dtype=torch.bool)
         host[local_valid_tokens:local_padded_tokens] = True
         # Synchronous copy since the host tensor is temporary.
@@ -66,6 +77,7 @@ class TokenPaddingState:
             self.local_valid_tokens.copy_(
                 torch.tensor([local_valid_tokens], dtype=torch.int32)
             )
+        self._written = key
 
     def get_local_padding_mask(self, num_tokens: int) -> torch.Tensor:
         return self.local_padding_mask[:num_tokens]
