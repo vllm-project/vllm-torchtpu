@@ -26,10 +26,17 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 from transformers import Qwen4ExpTextConfig
-from vllm.config import CompilationMode, ModelConfig
+from vllm.config import (
+    CompilationMode,
+    DeviceConfig,
+    ModelConfig,
+    VllmConfig,
+    set_current_vllm_config,
+)
 from vllm.model_executor import parameter as vllm_parameter
 from vllm.model_executor.layers import linear as vllm_linear
 from vllm.model_executor.layers import vocab_parallel_embedding as vpe
+from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     is_layer_skipped,
 )
@@ -45,6 +52,7 @@ from vllm_torchtpu.gdn_pool_layout import QWEN_GDN_ARCHITECTURES
 from vllm_torchtpu.layers import register_layers
 from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8Config
 from vllm_torchtpu.models.qwen4_exp import model as qwen4_model
+from vllm_torchtpu.models.qwen4_exp import mtp as qwen4_mtp
 from vllm_torchtpu.models.qwen4_exp.config import TPUQwen4ExpConfig
 from vllm_torchtpu.models.qwen4_exp.distributed import (
     sequence_parallel as qwen4_sp,
@@ -64,7 +72,7 @@ from vllm_torchtpu.models.qwen4_exp.ops.ple import (
 )
 
 if TYPE_CHECKING:
-    from vllm.config import VllmConfig
+    from collections.abc import Iterator
 
 HIDDEN = 16
 HC = 4
@@ -132,12 +140,20 @@ def test_qwen4_exp_is_registered(arch: str) -> None:
             MODELS_CONFIG_MAP[arch] = previous_config
 
 
+_CHECKPOINT = "qwen/qwen4-exp"
+
+
 def _vllm_config_for_checks(
     text_config: Qwen4ExpTextConfig,
     *,
+    model: str = _CHECKPOINT,
+    model_weights: str = "",
+    quantization: str | None = None,
     max_model_len: int = 2048,
     speculative_config: object | None = None,
+    kv_transfer_config: object | None = None,
     tensor_parallel_size: int = 1,
+    enable_expert_parallel: bool = False,
     pipeline_parallel_size: int = 1,
     data_parallel_size: int = 1,
     enable_hc_sp: bool = False,
@@ -148,6 +164,9 @@ def _vllm_config_for_checks(
     return SimpleNamespace(
         model_config=SimpleNamespace(
             architecture="Qwen4ExpForCausalLM",
+            model=model,
+            model_weights=model_weights,
+            quantization=quantization,
             hf_config=text_config,
             hf_text_config=text_config,
             multimodal_config=None,
@@ -159,6 +178,7 @@ def _vllm_config_for_checks(
             enable_dbo=False,
             ubatch_size=1,
             tensor_parallel_size=tensor_parallel_size,
+            enable_expert_parallel=enable_expert_parallel,
             pipeline_parallel_size=pipeline_parallel_size,
             data_parallel_size=data_parallel_size,
             enable_hc_sp=enable_hc_sp,
@@ -167,6 +187,7 @@ def _vllm_config_for_checks(
             decode_context_parallel_size=decode_context_parallel_size,
         ),
         speculative_config=speculative_config,
+        kv_transfer_config=kv_transfer_config,
     )
 
 
@@ -214,8 +235,8 @@ def test_config_rejects_unknown_layer_type() -> None:
     [
         (
             {},
-            {"speculative_config": SimpleNamespace(method="mtp")},
-            "speculative decoding",
+            {"speculative_config": SimpleNamespace(method="ngram")},
+            "only with method='mtp'",
         ),
         ({}, {"pipeline_parallel_size": 2}, "pipeline_parallel_size=1"),
         ({}, {"data_parallel_size": 2}, "data parallelism"),
@@ -223,7 +244,7 @@ def test_config_rejects_unknown_layer_type() -> None:
         ({}, {"prefill_context_parallel_size": 2}, "context parallelism"),
         ({}, {"decode_context_parallel_size": 2}, "context parallelism"),
     ],
-    ids=["mtp", "pp", "dp", "sp_moe", "pcp", "dcp"],
+    ids=["ngram", "pp", "dp", "sp_moe", "pcp", "dcp"],
 )
 def test_config_rejects_unsupported_features(
     text_overrides: dict[str, object],
@@ -304,6 +325,155 @@ def test_config_allows_hc_sp_through_upstream_model_config_verify() -> None:
         model_config.verify_with_parallel_config(bad_parallel)
 
 
+# The MTP fields of the released Qwen3.8-Flash-Next config.json.
+_MTP_HEAD: dict[str, object] = dict(
+    mtp_num_hidden_layers=1,
+    mtp_use_dedicated_embeddings=False,
+    mtp={
+        "hybrid": True,
+        "layer_types": ["full_attention"],
+        "mtp_use_hidden_state_from_layer": None,
+        "num_hidden_layers": 1,
+        "rope_theta": 10000000,
+    },
+    rope_parameters={
+        "rope_type": "default",
+        "rope_theta": 10000000,
+        "partial_rotary_factor": 0.25,
+    },
+)
+
+
+def _mtp_spec_config(
+    *,
+    draft_tp: int = 1,
+    draft_quantization: str | None = None,
+    index_share: bool = False,
+    draft_model: str = _CHECKPOINT,
+    draft_model_weights: str = "",
+) -> SimpleNamespace:
+    """Fields of SpeculativeConfig read by the Qwen4Exp MTP checks and model."""
+    return SimpleNamespace(
+        method="mtp",
+        num_speculative_tokens=3,
+        draft_tensor_parallel_size=draft_tp,
+        draft_model_config=SimpleNamespace(
+            model=draft_model,
+            model_weights=draft_model_weights,
+            quantization=draft_quantization,
+            hf_config=_text_config(index_share_for_mtp_iteration=index_share),
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    "text_overrides",
+    [_MTP_HEAD, {"mtp_num_hidden_layers": 1}],
+    ids=["released_fields", "layer_count_only"],
+)
+def test_config_accepts_the_checkpoint_mtp_head(
+    text_overrides: dict[str, object],
+) -> None:
+    vllm_config = _vllm_config_for_checks(
+        _text_config(**text_overrides), speculative_config=_mtp_spec_config()
+    )
+    TPUQwen4ExpConfig.verify_and_update_config(vllm_config)
+
+
+def test_config_accepts_the_mtp_head_of_a_streamed_checkpoint() -> None:
+    """Streamed checkpoints match on model_weights when local model paths differ."""
+    vllm_config = _vllm_config_for_checks(
+        _text_config(**_MTP_HEAD),
+        model="/cache/target",
+        model_weights="gs://bucket/qwen4-exp",
+        speculative_config=_mtp_spec_config(
+            draft_model="/cache/draft", draft_model_weights="gs://bucket/qwen4-exp"
+        ),
+    )
+    TPUQwen4ExpConfig.verify_and_update_config(vllm_config)
+
+
+@pytest.mark.parametrize(
+    ("text_overrides", "spec_overrides", "config_overrides", "match"),
+    [
+        ({"mtp_num_hidden_layers": 2}, {}, {}, "one MTP layer"),
+        ({"mtp_num_hidden_layers": None}, {}, {}, "one MTP layer"),
+        (
+            {"mtp_use_dedicated_embeddings": True},
+            {},
+            {},
+            "mtp_use_dedicated_embeddings",
+        ),
+        ({"mtp": {"layer_types": ["linear_attention"]}}, {}, {}, "one QSA MTP layer"),
+        ({"mtp": {"layer_types": []}}, {}, {}, "one QSA MTP layer"),
+        (
+            {"mtp": {"layer_types": ["full_attention"] * 2}},
+            {},
+            {},
+            "one QSA MTP layer",
+        ),
+        (
+            {"mtp": {"mtp_use_hidden_state_from_layer": 1}},
+            {},
+            {},
+            "last layer's state",
+        ),
+        ({"mtp": {"rope_theta": 10000}}, {}, {}, "rope_theta"),
+        (
+            {},
+            {"draft_tp": 1},
+            {"tensor_parallel_size": 2},
+            "draft_tensor_parallel_size",
+        ),
+        # Checked before the fields only a Qwen4Exp draft config has.
+        (
+            {},
+            {"draft_model": "qwen/another", "index_share": True},
+            {},
+            "target's checkpoint",
+        ),
+        ({}, {"draft_quantization": "fp8"}, {}, "quantization"),
+        ({}, {"index_share": True}, {}, "index_share_for_mtp_iteration"),
+        (
+            {},
+            {},
+            {"data_parallel_size": 2, "enable_expert_parallel": True},
+            "expert parallelism",
+        ),
+        ({}, {}, {"kv_transfer_config": object()}, "KV transfer"),
+    ],
+    ids=[
+        "two_layers",
+        "no_layer_count",
+        "dedicated_embeddings",
+        "gdn_layer",
+        "no_layer_type",
+        "two_layer_types",
+        "hidden_state_from_layer",
+        "rope_theta",
+        "draft_tp",
+        "another_checkpoint",
+        "draft_quantization",
+        "index_share",
+        "dp_ep_lockstep",
+        "kv_transfer",
+    ],
+)
+def test_config_rejects_unsupported_mtp(
+    text_overrides: dict[str, object],
+    spec_overrides: dict[str, object],
+    config_overrides: dict[str, object],
+    match: str,
+) -> None:
+    vllm_config = _vllm_config_for_checks(
+        _text_config(**{**_MTP_HEAD, **text_overrides}),
+        speculative_config=_mtp_spec_config(**spec_overrides),
+        **config_overrides,
+    )
+    with pytest.raises(NotImplementedError, match=match):
+        TPUQwen4ExpConfig.verify_and_update_config(vllm_config)
+
+
 def test_config_accepts_ple_on_a_gdn_layer() -> None:
     text_config = _text_config(ple_layer_ids=[1], eos_token_id=3)
     TPUQwen4ExpConfig.verify_and_update_config(_vllm_config_for_checks(text_config))
@@ -321,20 +491,32 @@ def test_config_rejects_ple_without_the_unified_pool(
 
 
 @pytest.mark.parametrize(
-    ("text_overrides", "max_model_len"),
-    [({"ple_layer_ids": [1], "eos_token_id": 3}, 2048), (_QSA, 4096)],
-    ids=["ple", "sparse_qsa"],
+    ("text_overrides", "max_model_len", "speculative_config"),
+    [
+        ({"ple_layer_ids": [1], "eos_token_id": 3}, 2048, None),
+        (_QSA, 4096, None),
+        # The target has no QSA layer; the MTP head is one.
+        (
+            {**_QSA, **_MTP_HEAD, "layer_types": ["linear_attention"] * 2},
+            4096,
+            _mtp_spec_config(),
+        ),
+    ],
+    ids=["ple", "sparse_qsa", "sparse_qsa_mtp_head"],
 )
 def test_config_rejects_block_major_pool(
     monkeypatch: pytest.MonkeyPatch,
     text_overrides: dict[str, object],
     max_model_len: int,
+    speculative_config: object | None,
 ) -> None:
     monkeypatch.setattr(
         "vllm_torchtpu.envs.VLLM_TPU_BLOCK_MAJOR_KV", True, raising=False
     )
     vllm_config = _vllm_config_for_checks(
-        _text_config(**text_overrides), max_model_len=max_model_len
+        _text_config(**text_overrides),
+        max_model_len=max_model_len,
+        speculative_config=speculative_config,
     )
     with pytest.raises(NotImplementedError, match="block-major"):
         TPUQwen4ExpConfig.verify_and_update_config(vllm_config)
@@ -393,13 +575,17 @@ def fake_sublayers(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def _model_vllm_config(
-    text_config: Qwen4ExpTextConfig, *, enable_hc_sp: bool = False
+    text_config: Qwen4ExpTextConfig,
+    speculative_config: object | None = None,
+    *,
+    enable_hc_sp: bool = False,
 ) -> SimpleNamespace:
     return SimpleNamespace(
         model_config=SimpleNamespace(hf_text_config=text_config),
         cache_config=SimpleNamespace(block_size=16),
         parallel_config=SimpleNamespace(enable_hc_sp=enable_hc_sp),
         quant_config=None,
+        speculative_config=speculative_config,
         compilation_config=SimpleNamespace(
             mode=CompilationMode.NONE, static_forward_context={}
         ),
@@ -1435,3 +1621,299 @@ def test_mamba_state_shape_has_a_conv_row_per_speculative_token(num_spec: int) -
         (3 + num_spec, 40),
         (3, 8, 8),
     )
+
+
+# ---------------------------------------------------------------------------
+# MTP draft model
+# ---------------------------------------------------------------------------
+@pytest.fixture
+def fake_mtp_sublayers(
+    fake_sublayers: None, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[None]:
+    del fake_sublayers
+    _set_tp(monkeypatch, 0, 1)
+    monkeypatch.setattr(qwen4_mtp, "VocabParallelEmbedding", _FakeEmbedding)
+    monkeypatch.setattr(qwen4_mtp, "ParallelLMHead", _FakeLMHead)
+    monkeypatch.setattr(qwen4_mtp, "LogitsProcessor", lambda _vocab_size: None)
+    # The draft's real linear layers read the current config. A CPU device
+    # config keeps these tests off torch's TPU device type, which a host
+    # without chips does not register.
+    config = VllmConfig(device_config=DeviceConfig(device="cpu"))
+    with set_current_vllm_config(config):
+        yield
+
+
+def _randomize_norms(model: nn.Module) -> None:
+    for name, param in model.named_parameters():
+        if "norm" in name:
+            with torch.no_grad():
+                param.normal_(0.0, 0.1)
+
+
+def _ref_gemma_norm(norm: nn.Module, x: torch.Tensor) -> torch.Tensor:
+    x = x * torch.rsqrt(x.square().mean(-1, keepdim=True) + norm.variance_epsilon)
+    return x * (1.0 + norm.weight)
+
+
+def test_mtp_is_registered() -> None:
+    arch = "Qwen4ExpMTP"
+    previous_model = ModelRegistry.models.get(arch)
+    try:
+        register_layers()
+        assert ModelRegistry.models[arch].load_model_cls() is qwen4_mtp.Qwen4ExpMTP
+    finally:
+        if previous_model is None:
+            ModelRegistry.models.pop(arch, None)
+        else:
+            ModelRegistry.models[arch] = previous_model
+
+
+@pytest.mark.usefixtures("fake_sublayers")
+def test_target_returns_its_streams_as_the_aux_state_only_under_mtp() -> None:
+    torch.manual_seed(0)
+    text_config = _text_config()
+    plain = qwen4_model.Qwen4ExpModel(
+        vllm_config=_model_vllm_config(text_config), prefix="model"
+    )
+    serving_mtp = qwen4_model.Qwen4ExpModel(
+        vllm_config=_model_vllm_config(text_config, _mtp_spec_config()),
+        prefix="model",
+    )
+    _randomize_norms(plain)
+    serving_mtp.load_state_dict(plain.state_dict())
+    input_ids = torch.tensor([1, 5, 7, 30, 2])
+    positions = torch.arange(input_ids.numel())
+
+    with torch.no_grad():
+        expected = plain(input_ids, positions)
+        mixed, (streams,) = serving_mtp(input_ids, positions)
+        remixed, _ = _ref_mix(serving_mtp.hyper_connection_mixer, streams)
+
+    assert isinstance(expected, torch.Tensor)
+    torch.testing.assert_close(mixed, expected, rtol=0, atol=0)
+    # The aux state is the residual the final mix reduces to `mixed`.
+    assert streams.shape == (input_ids.numel(), HC * HIDDEN)
+    torch.testing.assert_close(remixed, mixed, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.usefixtures("fake_mtp_sublayers")
+def test_mtp_draft_matches_reference_math() -> None:
+    torch.manual_seed(0)
+    # ple_layer_ids names the target's first layer. The draft's one layer has
+    # index 0 too, and must stay a QSA layer without PLE.
+    text_config = _text_config(ple_layer_ids=[1], eos_token_id=3)
+    draft = qwen4_mtp.Qwen4ExpMTP(
+        vllm_config=_model_vllm_config(text_config, _mtp_spec_config())
+    )
+    _randomize_norms(draft)
+    head = draft.model
+    layer = head.layers[0]
+    input_ids = torch.tensor([1, 5, 7])
+    positions = torch.arange(input_ids.numel())
+    target_streams = torch.randn(input_ids.numel(), HC * HIDDEN)
+
+    with torch.no_grad():
+        mixed, streams = draft(input_ids, positions, target_streams, spec_step_idx=2)
+        from_embeddings = draft(
+            None,
+            positions,
+            target_streams,
+            inputs_embeds=draft.embed_input_ids(input_ids),
+        )
+
+        embedding = (
+            _ref_gemma_norm(head.pre_fc_norm_embedding, head.embed_tokens(input_ids))
+            @ head.fc_embedding.weight.T
+        )
+        hyper = (
+            _ref_gemma_norm(head.pre_fc_norm_hidden, target_streams).unflatten(
+                -1, (HC, HIDDEN)
+            )
+            @ head.fc_hidden.weight.T
+        )
+        hyper = (hyper + embedding.unsqueeze(-2)).flatten(-2)
+        for hc, block in (
+            (layer.attn_hyper_connection, layer.self_attn),
+            (layer.mlp_hyper_connection, layer.mlp),
+        ):
+            block_input, normed = _ref_mix(hc, hyper)
+            hyper = _ref_combine(hc, hyper, normed, torch.tanh(block.proj(block_input)))
+        expected_mixed, _ = _ref_mix(head.hyper_connection_mixer, hyper)
+
+    torch.testing.assert_close(streams, hyper, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(mixed, expected_mixed, rtol=1e-5, atol=1e-5)
+    for actual, expected in zip(from_embeddings, (mixed, streams), strict=True):
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    assert layer.self_attn.calls[0]["positions"] is positions
+    # The compile-cache folder the plugin's compile_prefix patch gives it.
+    assert draft.prefix == "mtp"
+
+
+class _PackedAttention(_FakeSublayer):
+    """With the packed projection of Qwen4ExpAttention."""
+
+    def __init__(self, *args: object, **kwargs: object) -> None:
+        super().__init__(*args, **kwargs)
+        self.qkv_proj = vllm_linear.QKVParallelLinear(HIDDEN, 8, 2, 1, bias=False)
+
+
+class _PackedMoe(_FakeSublayer):
+    """With the packed shared-expert projection of the MoE block."""
+
+    def __init__(self, *args: object, **kwargs: object) -> None:
+        super().__init__(*args, **kwargs)
+        self.shared_expert = nn.Module()
+        self.shared_expert.gate_up_proj = vllm_linear.MergedColumnParallelLinear(
+            HIDDEN, [8, 8], bias=False
+        )
+
+
+@pytest.mark.usefixtures("fake_mtp_sublayers")
+def test_mtp_draft_loads_only_the_mtp_subtree(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    torch.manual_seed(0)
+    monkeypatch.setattr(qwen4_model, "Qwen4ExpAttention", _PackedAttention)
+    monkeypatch.setattr(qwen4_model, "Qwen4ExpSparseMoeBlock", _PackedMoe)
+    vllm_config = _model_vllm_config(_text_config(), _mtp_spec_config())
+    draft = qwen4_mtp.Qwen4ExpMTP(vllm_config=vllm_config)
+    assert draft.quant_config is vllm_config.quant_config
+    # Register a storage-aliased weight_scale / weight_scale_inv pair (matching
+    # VllmFp8LinearMethodTPU) so load_weights proves storage deduplication.
+    scale_inv = nn.Parameter(torch.ones(2, 2))
+    scale_alias = nn.Parameter(scale_inv.data)
+    draft.model.fc_hidden.register_parameter("weight_scale_inv", scale_inv)
+    draft.model.fc_hidden.register_parameter("weight_scale", scale_alias)
+    attention = "layers.0.self_attn"
+    shared_expert = "layers.0.mlp.shared_expert"
+    q, k, v, gate, up = (torch.randn(rows, HIDDEN) for rows in (16, 8, 8, 8, 8))
+    packed = {
+        f"{attention}.qkv_proj.weight": torch.cat([q, k, v]),
+        f"{shared_expert}.gate_up_proj.weight": torch.cat([gate, up]),
+    }
+    head_weights = {
+        name: torch.randn_like(param)
+        for name, param in draft.model.named_parameters()
+        if not name.startswith("embed_tokens.")
+        and name not in packed
+        and name != "fc_hidden.weight_scale"
+    }
+    mtp_weights = {
+        **{
+            (
+                f"model.language_model.mtp.{name}"
+                if name == "fc_hidden.weight_scale_inv"
+                else f"mtp.{name}"
+            ): weight
+            for name, weight in head_weights.items()
+        },
+        f"mtp.{attention}.q_proj.weight": q,
+        f"mtp.{attention}.k_proj.weight": k,
+        f"mtp.{attention}.v_proj.weight": v,
+        f"mtp.{shared_expert}.gate_proj.weight": gate,
+        f"mtp.{shared_expert}.up_proj.weight": up,
+        # Dense attention does not use the QSA indexer, and use_combine=False
+        # omits block_inject_weight on the final mixer.
+        "mtp.layers.0.self_attn.indexer.index_qk_proj.weight": torch.randn(4, 4),
+        "mtp.hyper_connection_mixer.block_inject_weight": torch.randn(4, 4),
+    }
+    head_weights |= packed
+    # The target's tensors: the proposer shares its embeddings and LM head
+    # with the draft, and the loader skips the rest without reading it.
+    target_names = (
+        "lm_head.weight",
+        f"{_LM}.embed_tokens.weight",
+        f"{_LM}.layers.1.self_attn.q_proj.weight",
+        f"{_LM}.hyper_connection_mixer.hc_norm.weight",
+    )
+    assert all(draft.is_unused_checkpoint_weight(name) for name in target_names)
+    assert not any(draft.is_unused_checkpoint_weight(name) for name in mtp_weights)
+
+    loaded = draft.load_weights(iter(mtp_weights.items()))
+
+    assert loaded == {f"model.{name}" for name in head_weights}
+    params = dict(draft.model.named_parameters())
+    for name, weight in head_weights.items():
+        torch.testing.assert_close(params[name], weight)
+
+    with pytest.raises(ValueError, match="no mtp"):
+        draft.load_weights(
+            iter({name: torch.randn(4, 4) for name in target_names}.items())
+        )
+
+    partial_weights = {
+        name: weight
+        for name, weight in mtp_weights.items()
+        if name != "mtp.fc_hidden.weight"
+    }
+    with pytest.raises(ValueError, match=r"model\.fc_hidden\.weight"):
+        draft.load_weights(iter(partial_weights.items()))
+
+
+# The mtp. entries of the released Qwen3.8-Flash-Next quantization ignore list.
+_MTP_NOT_CONVERTED = [
+    "mtp.fc_embedding",
+    "mtp.fc_hidden",
+    "mtp.hyper_connection_mixer.input_mix_weight_down",
+    "mtp.hyper_connection_mixer.input_mix_weight_up",
+    "mtp.layers.0.attn_hyper_connection.block_inject_weight",
+    "mtp.layers.0.attn_hyper_connection.input_mix_weight_down",
+    "mtp.layers.0.attn_hyper_connection.input_mix_weight_up",
+    "mtp.layers.0.mlp.gate",
+    "mtp.layers.0.mlp.shared_expert.down_proj",
+    "mtp.layers.0.mlp.shared_expert.gate_proj",
+    "mtp.layers.0.mlp.shared_expert.up_proj",
+    "mtp.layers.0.mlp.shared_expert_gate",
+    "mtp.layers.0.mlp_hyper_connection.block_inject_weight",
+    "mtp.layers.0.mlp_hyper_connection.input_mix_weight_down",
+    "mtp.layers.0.mlp_hyper_connection.input_mix_weight_up",
+    "mtp.layers.0.self_attn.indexer.index_qk_proj",
+    "mtp.layers.0.self_attn.k_proj",
+    "mtp.layers.0.self_attn.o_proj",
+    "mtp.layers.0.self_attn.q_proj",
+    "mtp.layers.0.self_attn.v_proj",
+]
+
+
+@pytest.mark.usefixtures("fake_mtp_sublayers")
+def test_mtp_draft_keeps_the_checkpoint_quantization_ignore_list() -> None:
+    """Released mtp. ignore-list layers stay unquantized while experts quantize."""
+    quant_config = VllmFp8Config.from_config(
+        {
+            "quant_method": "fp8",
+            "activation_scheme": "dynamic",
+            "weight_block_size": [128, 128],
+            "modules_to_not_convert": _MTP_NOT_CONVERTED,
+        }
+    )
+    configure_quant_config(quant_config, Qwen4ExpForCausalLM)
+    configure_quant_config(quant_config, qwen4_mtp.Qwen4ExpMTP)
+    vllm_config = _model_vllm_config(_text_config(), _mtp_spec_config())
+    vllm_config.quant_config = quant_config
+    draft = qwen4_mtp.Qwen4ExpMTP(vllm_config=vllm_config)
+
+    def skipped(prefix: str) -> bool:
+        return is_layer_skipped(
+            prefix,
+            quant_config.ignored_layers,
+            fused_mapping=quant_config.packed_modules_mapping,
+        )
+
+    head = draft.model
+    for linear in (head.fc_embedding, head.fc_hidden):
+        assert isinstance(linear.quant_method, UnquantizedLinearMethod)
+    # The sublayers build their linears under the prefix the draft gives them.
+    layer = head.layers[0]
+    attention = layer.self_attn.kwargs["prefix"]
+    mlp = layer.mlp.kwargs["prefix"]
+    for prefix in (
+        f"{attention}.qkv_proj",
+        f"{attention}.o_proj",
+        f"{attention}.indexer.index_qk_proj",
+        f"{mlp}.gate",
+        f"{mlp}.shared_expert.gate_up_proj",
+        f"{mlp}.shared_expert.down_proj",
+        f"{mlp}.shared_expert_gate",
+    ):
+        assert skipped(prefix), prefix
+    assert not skipped(f"{mlp}.experts")

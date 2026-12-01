@@ -77,7 +77,8 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
 
-def _hc_config(vllm_config: VllmConfig) -> HyperConnectionConfig:
+def hc_config(vllm_config: VllmConfig) -> HyperConnectionConfig:
+    """HyperConnectionConfig shared by target layers and the MTP head."""
     config = cast("Qwen4ExpTextConfig", vllm_config.model_config.hf_text_config)
     # Qwen4Exp checkpoints store one hc_norm weight per element of the
     # hc_count * hidden_size stream, normalized per stream.
@@ -103,14 +104,19 @@ class Qwen4ExpDecoderLayer(nn.Module):
         vllm_config: VllmConfig,
         prefix: str,
         *,
+        layer_type: str | None = None,
+        enable_ple: bool = True,
         input_is_sharded: bool | None = None,
     ) -> None:
         super().__init__()
         config = cast("Qwen4ExpTextConfig", vllm_config.model_config.hf_text_config)
-        layer_types = config.layer_types
-        assert layer_types is not None
-        layer_index = extract_layer_index(prefix)
-        self.layer_type = layer_types[layer_index]
+        layer_index: int | None = None
+        if layer_type is None:
+            layer_index = extract_layer_index(prefix)
+            layer_types = config.layer_types
+            assert layer_types is not None
+            layer_type = layer_types[layer_index]
+        self.layer_type = layer_type
         self.sequence_parallel = vllm_config.parallel_config.enable_hc_sp
         self.input_is_sharded = (
             self.sequence_parallel if input_is_sharded is None else input_is_sharded
@@ -144,7 +150,9 @@ class Qwen4ExpDecoderLayer(nn.Module):
         # its rank among them. Its state shares this layer's GDN state spec
         # (config.py admits PLE only on GDN layers).
         ple_layer_ids = config.ple_layer_ids or []
-        if layer_index + 1 in ple_layer_ids:
+        if enable_ple and ple_layer_ids and layer_index is None:
+            layer_index = extract_layer_index(prefix)
+        if enable_ple and layer_index is not None and layer_index + 1 in ple_layer_ids:
             self.ple: Qwen4ExpPLELayer | None = Qwen4ExpPLELayer(
                 config,
                 sorted(set(ple_layer_ids)).index(layer_index + 1),
@@ -186,9 +194,9 @@ class Qwen4ExpDecoderLayer(nn.Module):
             prefix=f"{prefix}.mlp",
             sequence_parallel=self.sequence_parallel,
         )
-        hc_config = _hc_config(vllm_config)
-        self.attn_hyper_connection = GatedResidual(hc_config)
-        self.mlp_hyper_connection = GatedResidual(hc_config)
+        hc = hc_config(vllm_config)
+        self.attn_hyper_connection = GatedResidual(hc)
+        self.mlp_hyper_connection = GatedResidual(hc)
 
     def forward(
         self,
@@ -273,6 +281,8 @@ class Qwen4ExpModel(nn.Module):
             tp_rank_buffer() if self.shard_input_embeds else None,
             persistent=False,
         )
+        spec_config = vllm_config.speculative_config
+        self._serves_mtp = spec_config is not None and spec_config.method == "mtp"
         self.embed_tokens = VocabParallelEmbedding(
             config.vocab_size,
             config.hidden_size,
@@ -290,7 +300,7 @@ class Qwen4ExpModel(nn.Module):
         # Reduces the hc_count streams to the single stream fed to lm_head.
         # It only mixes, so it has no block_inject_weight.
         self.hyper_connection_mixer = GatedResidual(
-            _hc_config(vllm_config), use_combine=False
+            hc_config(vllm_config), use_combine=False
         )
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
@@ -301,7 +311,7 @@ class Qwen4ExpModel(nn.Module):
         input_ids: torch.Tensor | None,
         positions: torch.Tensor,
         inputs_embeds: torch.Tensor | None = None,
-    ) -> torch.Tensor:
+    ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         if inputs_embeds is None:
             assert input_ids is not None
             inputs_embeds = self.embed_input_ids(input_ids)
@@ -318,10 +328,15 @@ class Qwen4ExpModel(nn.Module):
         hidden_states = inputs_embeds.repeat(1, self.hc_count)
         for layer in self.layers:
             hidden_states = layer(positions, hidden_states, input_ids)
-        hidden_states, _ = self.hyper_connection_mixer.mix(hidden_states)
+        mixed, _ = self.hyper_connection_mixer.mix(hidden_states)
         if self.sequence_parallel:
-            hidden_states = sp_all_gather(hidden_states, num_tokens=positions.shape[-1])
-        return hidden_states
+            mixed = sp_all_gather(mixed, num_tokens=positions.shape[-1])
+        if self._serves_mtp:
+            # The MTP draft starts from the streams before the mix (mtp.py).
+            # They go out as the one aux hidden state, which Eagle3Proposer
+            # hands to an MTP draft in place of the mixed state.
+            return mixed, [hidden_states]
+        return mixed
 
 
 class Qwen4ExpForCausalLM(nn.Module, HasInnerState, IsHybrid):
@@ -370,7 +385,7 @@ class Qwen4ExpForCausalLM(nn.Module, HasInnerState, IsHybrid):
         positions: torch.Tensor,
         intermediate_tensors: object | None = None,
         inputs_embeds: torch.Tensor | None = None,
-    ) -> torch.Tensor:
+    ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         if intermediate_tensors is not None:
             raise NotImplementedError("Qwen4Exp on TPU does not support PP")
         return self.model(input_ids, positions, inputs_embeds)

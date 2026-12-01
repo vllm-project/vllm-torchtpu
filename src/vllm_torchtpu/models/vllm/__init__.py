@@ -28,6 +28,7 @@ _DSV4_DSPARK_MODEL = (
 _QWEN35_MTP_MODEL = "vllm_torchtpu.models.vllm.qwen3_5_mtp:Qwen3_5MTP"
 _QWEN35_MOE_MTP_MODEL = "vllm_torchtpu.models.vllm.qwen3_5_mtp:Qwen3_5MoeMTP"
 _QWEN4_EXP_MODEL = "vllm_torchtpu.models.qwen4_exp.model:Qwen4ExpForCausalLM"
+_QWEN4_EXP_MTP_MODEL = "vllm_torchtpu.models.qwen4_exp.mtp:Qwen4ExpMTP"
 _OLMO35_MODEL = "vllm_torchtpu.models.olmo35.model:Olmo35ForCausalLM"
 
 
@@ -99,6 +100,7 @@ def register_models() -> None:
     # The released checkpoint declares the vision-language arch; serve it with
     # the text-only model.
     ModelRegistry.register_model("Qwen4ExpForConditionalGeneration", _QWEN4_EXP_MODEL)
+    ModelRegistry.register_model("Qwen4ExpMTP", _QWEN4_EXP_MTP_MODEL)
     # transformers has no OLMo 3.5 config class; register ours for
     # `model_type: olmo35` and Ai2's release format (`model_type: olmo3moe`,
     # `Olmo3MoeForCausalLM`).
