@@ -2633,7 +2633,10 @@ K23_ENV = "TPU_MINIMAX_M3_MSA_PREFILL_K23"
 #   w4: head-parallel calls run widths 4, 8, ..., 60 (`K16_HP_WIDTHS`) when
 #     TPU_MINIMAX_M3_DCP_HP_PREFILL_CONFIG gives none (as K16 "w4"): bodies
 #     pad to the next multiple of 4 pages instead of 8 (above 16).
-_K23_DEFAULT = "srt16+w4"
+#   rot: prefill-sized query rotations and the head-parallel output's
+#     unrotation as one Pallas pass in the consumer's layout
+#     (`msa_fp4._pallas_hadamard`), not XLA's transposed dot + copy.
+_K23_DEFAULT = "srt16+w4+rot"
 
 
 def k23_levers(spec: str | None = None) -> frozenset:
@@ -2648,7 +2651,7 @@ def k23_levers(spec: str | None = None) -> frozenset:
         spec = _K23_DEFAULT
     levers = {x.strip() for x in spec.split("+") if x.strip()}
     for x in levers:
-        if x != "w4" and not re.fullmatch(r"srt\d*", x):
+        if x not in ("w4", "rot") and not re.fullmatch(r"srt\d*", x):
             raise ValueError(f"{K23_ENV}={spec!r}: unknown lever {x!r}")
         if x.startswith("srt") and x != "srt" and (int(x[3:]) < 4 or int(x[3:]) % 4):
             raise ValueError(f"{K23_ENV}={spec!r}: {x!r} needs a multiple of 4")
@@ -2664,21 +2667,21 @@ def _k23_sort_window() -> int:
     return 0
 
 
-def _sort_step_groups(packed, union_len: int, num_groups: int, tiles_per_step: int):
-    """`_packed_work` rows with each grid step's meta and count words in
+def _sort_step_groups(packed, meta_at: int, count_at: int, num_groups: int,
+                      tiles_per_step: int):
+    """Work rows (`_packed_work` or `_packed_plan`, meta words at `meta_at`,
+    counts at `count_at`) with each grid step's meta and count words in
     descending count order (ties keep their order). Only for calls whose
     tiles hold one group each, so a step's groups are its tiles'."""
     calls = packed.shape[0]
-    meta = packed[:, union_len : union_len + num_groups]
-    count = packed[:, union_len + num_groups : union_len + 2 * num_groups]
+    meta = packed[:, meta_at : meta_at + num_groups]
+    count = packed[:, count_at : count_at + num_groups]
     shape = (calls, num_groups // tiles_per_step, tiles_per_step)
     order = jnp.argsort(-count.reshape(shape), axis=-1, stable=True)
     meta = jnp.take_along_axis(meta.reshape(shape), order, -1).reshape(calls, -1)
     count = jnp.take_along_axis(count.reshape(shape), order, -1).reshape(calls, -1)
-    return jnp.concatenate(
-        [packed[:, :union_len], meta, count, packed[:, union_len + 2 * num_groups :]],
-        axis=1,
-    )
+    packed = jax.lax.dynamic_update_slice_in_dim(packed, meta, meta_at, 1)
+    return jax.lax.dynamic_update_slice_in_dim(packed, count, count_at, 1)
 
 
 def _bitonic_sort_flat(x, payload=None):
@@ -3252,7 +3255,6 @@ def _chunked_call(
     )
     if not (
         sort_window
-        and not use_plan
         and groups_per_tile == 1
         and "k19:pq" in k19_levers()
         and num_tiles % sort_window == 0
@@ -3268,6 +3270,10 @@ def _chunked_call(
             keys, block_q, pages_per_step, tiles_per_step, cache_size,
             page_table_lib.num_keys(page_table), interpret=interpret,
         )
+        if sort_window:
+            packed = _sort_step_groups(
+                packed, offsets[1], offsets[2], num_tiles, tiles_per_step
+            )
     elif (
         decode
         and num_tiles <= _DENSE_UNION_MAX_TILES
@@ -3287,8 +3293,9 @@ def _chunked_call(
             keys, block_q, pages_per_step, tiles_per_step=tiles_per_step
         )
         if sort_window:
+            union_end = num_tiles * pages_per_step
             packed = _sort_step_groups(
-                packed, num_tiles * pages_per_step, num_tiles, tiles_per_step
+                packed, union_end, union_end + num_tiles, num_tiles, tiles_per_step
             )
     if use_plan:
         pass
