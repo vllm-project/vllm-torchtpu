@@ -415,6 +415,54 @@ def test_size_routing(monkeypatch, rows, max_bytes, rh_min, want):
     assert calls == [want]
 
 
+@pytest.mark.parametrize(
+    "rows,mode,rh_max,want",
+    [
+        (320, "i8", 0, "qar"),  # off: unchanged
+        (320, "bf16", 512, "qar"),  # only the int8 modes extend
+        (320, "i8", 512, "rh"),  # ahead of qar
+        (384, "i8", 512, "rh"),
+        (448, "i8rs", 512, "rh"),
+        (512, "i8", 512, "rh"),
+        (576, "i8", 512, "qar"),  # above RH_MAX_ROWS
+        (336, "i8", 512, "qar"),  # not a multiple of 64 above the byte cap
+        (312, "i8", 512, "rh"),  # under the byte cap: as before
+        (256, "i8", 512, "rh"),
+    ],
+)
+def test_rh_max_rows_routing(monkeypatch, rows, mode, rh_max, want):
+    par = pytest.importorskip("vllm_torchtpu.distributed.pallas_all_reduce")
+    calls = []
+    monkeypatch.setattr(par.rh_ar, "all_reduce",
+                        lambda x, r, t, m="f32", p=1: calls.append("rh") or x)
+    monkeypatch.setattr(par.qar, "all_reduce_v2", lambda x, r, t: calls.append("qar") or x)
+    monkeypatch.setattr(par.lax, "psum", lambda x, a: calls.append("psum") or x)
+    devs = _devices(range(N))
+    body = par._body(N, 589824, "x", direct_rows=16, qar_min_rows=320, qar_tab=object(),
+                     rh_tab=rh.layout_table(devs), rh_min_rows=64, rh_mode=mode,
+                     rh_max_rows=rh_max)
+    body(np.zeros((rows, H), np.float32), None)
+    assert calls == [want]
+
+
+def test_rh_extended_vmem_fallback():
+    par = pytest.importorskip("vllm_torchtpu.distributed.pallas_all_reduce")
+    assert par.rh_extended(512, H, N, 64, 512, "i8")
+    # VMEM above the scoped budget: falls back (qar / psum route).
+    assert not par.rh_extended(1024, H, N, 64, 1024, "i8")
+    assert not par.rh_extended(512, H, N, 64, 512, "bf16")
+
+
+@pytest.mark.parametrize("rows", [320, 512])
+def test_rh_int8_large_rows_bits(interpret, rows):
+    """The extended range runs the same kernel: host-model bits at 320/512."""
+    parts = _random_parts(rows, H, seed=rows)
+    got = _run_rh(parts, ORDERS[1], "i8", 2)
+    want = _q_tree_ref(parts, ORDERS[1], "i8")
+    for i in range(N):
+        np.testing.assert_array_equal(got[i], want)
+
+
 def test_rh_kernel_cap():
     par = pytest.importorskip("vllm_torchtpu.distributed.pallas_all_reduce")
     assert par.rh_applies(336, H, N, 64)  # 4128768 B
@@ -428,3 +476,5 @@ def test_flag_default_off(monkeypatch):
     monkeypatch.delenv("TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS", raising=False)
     assert par.envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS == 0
     assert par._rh_table(None, 8) is None
+    monkeypatch.delenv("TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS", raising=False)
+    assert par.envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS == 0
