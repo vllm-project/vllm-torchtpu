@@ -1463,7 +1463,7 @@ def attend_and_merge(
         hp_out = _head_parallel_attend(
             *hp_args, kv_head_replicas=kv_head_replicas, **common
         )
-    hp_out = msa_fp4.unrotate_output(hp_out.transpose(1, 0, 2))
+    hp_out = msa_fp4.unrotate_head_major(hp_out)
     num_decode = cu_d[-1]
 
     def decode_prefix(out):

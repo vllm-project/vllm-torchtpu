@@ -17,7 +17,9 @@ test_msa_prefill_k1 (K1=1, K16=1, K19 "pq" at block_q 4), interpret mode.
 - "srt<N>": grid steps of N tiles, groups in descending page-count order:
   the step's meta / count words are a permutation, unions untouched; the
   outputs keep the -inf pattern and stay close to K19 alone;
-- "w4": the head-parallel widths of K16 "w4"."""
+- "w4": the head-parallel widths of K16 "w4";
+- "rot": the Pallas query rotation / head-major output unrotation match
+  XLA's dots (layouts: token-major in and out, head-major in token-major out)."""
 
 import jax
 import jax.numpy as jnp
@@ -28,6 +30,7 @@ from vllm_torchtpu.models.minimax_m3.kernels import (
     msa_attention,
     msa_attention_lse as L,
     msa_dcp_heads,
+    msa_fp4,
 )
 
 from test_msa_prefill_k1 import D, INTERPRET, make  # noqa: E402
@@ -60,7 +63,7 @@ def test_levers_parse(monkeypatch):
     monkeypatch.delenv(ENV, raising=False)
     assert L.k23_levers() == frozenset()
     assert L.k23_levers("0") == frozenset()
-    assert L.k23_levers("1") == {"k23", "k23:srt16", "k23:w4"}
+    assert L.k23_levers("1") == {"k23", "k23:srt16", "k23:w4", "k23:rot"}
     assert L.k23_levers("srt8") == {"k23", "k23:srt8"}
     for bad in ("srt6", "bogus", "srt2"):
         with pytest.raises(ValueError):
@@ -91,7 +94,7 @@ def test_sort_step_groups():
     tiles = T // bq
     packed, _ = L._packed_work(jnp.asarray(sel), bq, pps, tiles_per_step=n)
     ul = tiles * pps
-    got = np.asarray(L._sort_step_groups(packed, ul, tiles, n))
+    got = np.asarray(L._sort_step_groups(packed, ul, ul + tiles, tiles, n))
     want = np.asarray(packed)
     np.testing.assert_array_equal(got[:, :ul], want[:, :ul])
     np.testing.assert_array_equal(got[:, ul + 2 * tiles :], want[:, ul + 2 * tiles :])
@@ -119,11 +122,12 @@ def run(args, sc, slots=128):
     return np.asarray(o.astype(jnp.float32)), np.asarray(l)
 
 
-@pytest.mark.parametrize("spec", ["srt16", "srt8"])
-def test_srt_close(served, spec):
+@pytest.mark.parametrize("spec,k19", [("srt16", "pq"), ("srt8", "pq"), ("srt16", "pk+pq")])
+def test_srt_close(served, monkeypatch, spec, k19):
     args, sc = make(128, 5)
     served(None)
     base = run(args, sc)
+    monkeypatch.setenv(L.K19_ENV, k19)
     served(spec)
     new = run(args, sc)
     fin = np.isfinite(base[1])
@@ -131,3 +135,26 @@ def test_srt_close(served, spec):
     ok = np.isfinite(base[0])
     np.testing.assert_allclose(new[0][ok], base[0][ok], rtol=2e-2, atol=2e-2)
     np.testing.assert_allclose(new[1][fin], base[1][fin], rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.parametrize("heads", [2, 8])
+def test_rot_matches_xla(monkeypatch, heads):
+    rng = np.random.default_rng(heads)
+    q = jnp.asarray(rng.standard_normal((4096, heads, 128)) * 2, jnp.bfloat16)
+    monkeypatch.setattr(msa_fp4, "ROT_INTERPRET", True)
+    monkeypatch.delenv(ENV, raising=False)
+    want_q = np.asarray(msa_fp4.rotate_queries(q).astype(jnp.float32))
+    want_o = np.asarray(msa_fp4.unrotate_head_major(q.transpose(1, 0, 2)).astype(jnp.float32))
+    monkeypatch.setenv(ENV, "rot")
+    assert msa_fp4._k23_rot()
+    got_q = np.asarray(msa_fp4.rotate_queries(q).astype(jnp.float32))
+    got_o = np.asarray(msa_fp4.unrotate_head_major(q.transpose(1, 0, 2)).astype(jnp.float32))
+    assert got_q.shape == want_q.shape and got_o.shape == want_o.shape == (4096, heads, 128)
+    np.testing.assert_allclose(got_q, want_q, rtol=1e-2, atol=1e-2)
+    np.testing.assert_allclose(got_o, want_o, rtol=1e-2, atol=1e-2)
+    assert np.mean(got_q == want_q) > 0.999 and np.mean(got_o == want_o) > 0.999
+    # small (decode) steps keep the XLA dot
+    small = q[:64]
+    np.testing.assert_array_equal(
+        np.asarray(msa_fp4.rotate_queries(small)), np.asarray(want_q[:64].astype(np.float32)).astype(jnp.bfloat16)
+    )
