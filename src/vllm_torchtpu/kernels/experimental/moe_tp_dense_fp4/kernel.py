@@ -14,7 +14,7 @@
 """TP-sharded small-T decode MoE, dense over tokens, sparse over hit experts (own design).
 
 Every core holds a 1/TP slice of every expert: w1 [E, K, 2Fs] (gate slice | up slice), w2 [E, Fs, N], fp4 with
-128-row block scales. All T tokens are on every core (x [Mp, K]). For each HIT expert (scalar-prefetched list) the
+128-row block scales. All T tokens are on every core (x [Mp, K]). For each HIT expert the
 kernel DMAs that expert's whole slice (w1 + w2 + scales, ~3.5 MB) through a ring of VMEM slots, computes
 h = act(x @ w1) for all Mp rows, scales row m by the routing weight gw[e, m] (0 if token m is not routed to e),
 and accumulates h @ w2 into one f32 [Mp, N] VMEM accumulator. One output write per call; no permute, no entries.
@@ -27,6 +27,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 QB = 128
+SMEM_ROUTES_BYTES = 256 << 10  # a quarter of tpu7x's 1 MiB SMEM
 
 
 def _act(g, fs, act):
@@ -145,24 +146,58 @@ def pack(w1, s1, w2, s2):
 # Fewer, deeper matmuls per expert (w1 48 -> 24, w2 24 -> 16 at K=6144, Fs=384).
 
 
-def _kernel_packed(hit_ref, nhit_ref, x_ref, gw_hbm, w_hbm, s_hbm, out_ref, wv, sv, gwv, acc, *rest,
+def _hit_list(ids_ref, twb_ref, seen, hit_ref, ne, start_first):
+    """Writes the experts routed with a nonzero weight to hit_ref[0:n] in ascending id order (the order the
+    accumulator sums them in) and returns n. ids_ref / twb_ref [T, k] in SMEM (weights as int32 bits). Calls
+    start_first(e) with the lowest hit expert before the compaction pass, so its weight DMA overlaps it."""
+    rows, topk = ids_ref.shape
+    for i in range(ne + 1):
+        seen[i] = 0
+
+    def mark(r, lo):
+        for j in range(topk):
+            e = ids_ref[r, j]
+            ok = ((twb_ref[r, j] & 0x7FFFFFFF) != 0) & (e >= 0) & (e < ne)
+            e = jnp.where(ok, e, ne)  # seen[ne] is a dump slot for the unrouted entries
+            seen[e] = 1
+            lo = jnp.minimum(lo, e)
+        return lo
+
+    lo = lax.fori_loop(0, rows, mark, jnp.int32(ne), unroll=min(rows, 8))
+
+    @pl.when(lo < ne)
+    def _():
+        start_first(lo)
+
+    def compact(e, n):
+        hit_ref[n] = e
+        return n + seen[e]
+
+    return lax.fori_loop(0, ne, compact, jnp.int32(0), unroll=8)
+
+
+def _kernel_packed(ids_ref, twb_ref, x_ref, ids_v, tw_v, w_hbm, s_hbm, out_ref, wv, sv, acc, seen, hit_ref, *rest,
             slots, fs, k, nch, compute, act, bd2=False):
     if bd2:
         xbd, hbd, sem = rest
     else:
         (sem,) = rest
     f2 = 2 * fs
-    nh = nhit_ref[0]
     acc[...] = jnp.zeros_like(acc)
 
-    def copies(t):
-        slot = t % slots
-        e = hit_ref[t]
+    def copies_of(e, slot):
         return (pltpu.make_async_copy(w_hbm.at[e], wv.at[slot], sem.at[slot, 0]),
-                pltpu.make_async_copy(s_hbm.at[e], sv.at[slot], sem.at[slot, 1]),
-                pltpu.make_async_copy(gw_hbm.at[e], gwv.at[slot], sem.at[slot, 2]))
+                pltpu.make_async_copy(s_hbm.at[e], sv.at[slot], sem.at[slot, 1]))
 
-    for i in range(slots - 1):
+    def copies(t):
+        return copies_of(hit_ref[t], t % slots)
+
+    def start_first(e):
+        for c in copies_of(e, 0):
+            c.start()
+
+    nh = _hit_list(ids_ref, twb_ref, seen, hit_ref, w_hbm.shape[0], start_first)
+    for i in range(1, slots - 1):
         @pl.when(i < nh)
         def _():
             for c in copies(i):
@@ -186,6 +221,8 @@ def _kernel_packed(hit_ref, nhit_ref, x_ref, gw_hbm, w_hbm, s_hbm, out_ref, wv, 
         def _():
             for c in copies(t + slots - 1):
                 c.start()
+        # Row m's routing weight for this expert ([Mp, 1]; at most one of the k entries matches).
+        gw = jnp.sum(jnp.where(ids_v[...] == hit_ref[t], tw_v[...], 0.0), axis=1, keepdims=True)
         for c in copies(t):
             c.wait()
         if not compute:
@@ -204,7 +241,7 @@ def _kernel_packed(hit_ref, nhit_ref, x_ref, gw_hbm, w_hbm, s_hbm, out_ref, wv, 
                 blk = jnp.matmul(x[:, kb * QB:(kb + 1) * QB], wblock(w, kb * QB), preferred_element_type=jnp.float32)
                 g = g + blk * s[kb:kb + 1, :]
         h = _act(g, fs, act)
-        h = (h * gwv[slot][:, 0:1]).astype(x.dtype)
+        h = (h * gw).astype(x.dtype)
         nkb = fs // QB
         if bd2:
             hbd[0:mp, 0:QB] = h[:, 0:QB]
@@ -236,11 +273,17 @@ def _kernel_packed(hit_ref, nhit_ref, x_ref, gw_hbm, w_hbm, s_hbm, out_ref, wv, 
     out_ref[...] = acc[...].astype(out_ref.dtype)
 
 
-def tp_dense_moe_packed(x, gw, W, S, hit, nhit, *, fs, slots=3, compute=True, act="silu", bd2=False,
+def tp_dense_moe_packed(x, ids, tw, W, S, *, fs, slots=3, compute=True, act="silu", bd2=False,
                         interpret=False):
-    """bd2: two quant blocks per MXU pass (block-diagonal LHS); same output bits."""
+    """x [Mp,K]; ids int32 [Mp,k] logical expert ids, tw f32 [Mp,k] routing weights (0 = not routed,
+    padded rows included); W, S from pack(). The hit list and the per-expert weights are built in the
+    kernel. bd2: two quant blocks per MXU pass (block-diagonal LHS); same output bits."""
     mp, k = x.shape
     e, rows, f2 = W.shape
+    assert slots >= 2 and ids.shape == tw.shape and ids.shape[0] == mp, (slots, ids.shape, tw.shape, mp)
+    # ids and tw's bits are scalar-prefetched; SMEM pads each [Mp, k] int32 array to (8, 128) tiles.
+    smem_routes = 2 * mp * 128 * 4
+    assert smem_routes <= SMEM_ROUTES_BYTES, f"{mp} rows need {smem_routes} B of SMEM for the routes"
     nch = (rows - k) // fs
     bd2 = bool(bd2) and mp % 8 == 0 and (k // QB) % 2 == 0 and fs // QB >= 2
     bd_scratch = [pltpu.VMEM((k // QB // 2, 2 * mp, 2 * QB), x.dtype),
@@ -256,19 +299,20 @@ def tp_dense_moe_packed(x, gw, W, S, hit, nhit, *, fs, slots=3, compute=True, ac
         out_shape=jax.ShapeDtypeStruct((mp, n), x.dtype),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=2,
-            in_specs=[vm, hbm, hbm, hbm],
+            in_specs=[vm, vm, vm, hbm, hbm],
             out_specs=vm,
             scratch_shapes=[
                 pltpu.VMEM((slots, rows, f2), W.dtype),
                 pltpu.VMEM((slots, S.shape[1], f2), jnp.float32),
-                pltpu.VMEM((slots, mp, 128), jnp.float32),
                 pltpu.VMEM((mp, n), jnp.float32),
+                pltpu.SMEM((e + 1,), jnp.int32),
+                pltpu.SMEM((e,), jnp.int32),
                 *bd_scratch,
-                pltpu.SemaphoreType.DMA((slots, 3)),
+                pltpu.SemaphoreType.DMA((slots, 2)),
             ]),
         compiler_params=pltpu.CompilerParams(vmem_limit_bytes=48 << 20),
         name=f"tp_dense_moe_packed{'_bd2' if bd2 else ''}-e{e}-m{mp}-fs{fs}",
-    )(hit, nhit, x, gw, W, S)
+    )(ids, lax.bitcast_convert_type(tw, jnp.int32), x, ids, tw, W, S)
 
 
 def reference(x, gw, w1, s1, w2, s2, hit, nhit, act="silu"):

@@ -52,6 +52,7 @@ ENABLED: bool = MAX_TOKENS > 0
 BD2: bool = bool(envs.TPU_MOE_TP_DENSE_FP4_BD2)
 QB = 128
 ROW_ALIGN = 8
+MAX_ROWS = 256  # kernels/experimental/moe_tp_dense_fp4 SMEM_ROUTES_BYTES
 
 _RAW = ("w13_weight", "w13_weight_scale", "w13_weight_scale_2",
         "w2_weight", "w2_weight_scale", "w2_weight_scale_2")
@@ -68,6 +69,8 @@ def prepare(layer: Any, hidden_size: int, intermediate_size: int) -> None:
     reason = None
     if not use_ep or ep < 2:
         reason = "expert parallelism is off"
+    elif MAX_TOKENS > MAX_ROWS:
+        reason = f"the kernel takes at most {MAX_ROWS} rows (its routes live in SMEM)"
     elif intermediate_size % (ep * QB):
         reason = f"intermediate {intermediate_size} does not split into {ep} x {QB}-row blocks"
     elif hidden_size % QB:
@@ -292,19 +295,13 @@ def tp_dense_routed(x, topk_weights, topk_ids, w, s, *, fs, act="silu"):
     from vllm_torchtpu.kernels.experimental.moe_tp_dense_fp4 import tp_dense_moe_packed
 
     t, _ = x.shape
-    e = w.shape[0]
     mp = -(-t // ROW_ALIGN) * ROW_ALIGN
-    ids = topk_ids.astype(jnp.int32)
+    rows = ((0, mp - t), (0, 0))
+    ids = jnp.pad(topk_ids.astype(jnp.int32), rows)
     tw = jnp.where(jnp.isfinite(topk_weights), topk_weights, 0).astype(jnp.float32)
-    oh = (ids[:, :, None] == jnp.arange(e, dtype=jnp.int32)[None, None, :]) & (tw != 0)[:, :, None]
-    gw = jnp.sum(jnp.where(oh, tw[:, :, None], 0.0), axis=1)  # [T, E]
-    hitmask = jnp.any(oh, axis=(0, 1))  # [E]
-    hit = jnp.argsort(jnp.logical_not(hitmask), stable=True).astype(jnp.int32)
-    nhit = jnp.sum(hitmask.astype(jnp.int32)).reshape(1)
-    gw = jnp.pad(gw, ((0, mp - t), (0, 0))).T  # [E, Mp]
-    gw = jnp.broadcast_to(gw[:, :, None], (e, mp, 128))
-    xp = jnp.pad(x, ((0, mp - t), (0, 0)))
-    out = tp_dense_moe_packed(xp, gw, w, s, hit, nhit, fs=fs, act=act, bd2=BD2)
+    tw = jnp.pad(tw, rows)
+    xp = jnp.pad(x, rows)
+    out = tp_dense_moe_packed(xp, ids, tw, w, s, fs=fs, act=act, bd2=BD2)
     return out[:t]
 
 
