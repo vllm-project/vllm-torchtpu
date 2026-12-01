@@ -172,7 +172,10 @@ class Harness:
         self.store = _byte_store_cls()(self.pool)
         self.manager = make_manager(self.store, device_block_size_factor=1, num_blocks=64, world_size=1)
         spec = NS(config=NS(groups=[NS(group_id=g, tokens_per_block=BS) for g in self.gids]), blocks_per_chunk=1,
-                  tokens_per_hash=BS, offload_prompt_only=False, kv_events_config=None,
+                  tokens_per_hash=BS, offload_prompt_only=False,
+                  # vLLM v0.31.0 OffloadingConnectorScheduler builds OffloadingEventsTracker(spec.kv_events_config),
+                  # which reads both flags at init; a real OffloadingSpec sets them (events off when the engine's are).
+                  kv_events_config=NS(enable_kv_cache_events=False, self_describing_kv_events=False),
                   get_manager=lambda: self.manager, tokens_per_block=[BS] * len(self.gids),
                   bytes_per_block_all_ranks=1000)
         vcfg = NS(cache_config=NS(prefix_cache_retention_interval=None, enable_prefix_caching=True),
