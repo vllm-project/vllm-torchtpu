@@ -596,6 +596,480 @@ def test_gdn_pallas_core_gpr_gather_matches_reference(conv_dtype: Any):
     )
 
 
+def test_gdn_rec_chunk_in_hook_and_rec_in_recb():
+    """Verify `ST['rec_chunk_in']` (GCH=True) and `ST['rec_in_recb']` (GCH=False)."""
+    from vllm_torchtpu.megakernel.core.modules.gdn.module import GDNModule
+
+    g = FakeGeometry(
+        L=1,
+        att_every=1,
+        H=512,
+        KH=2,
+        VH=4,
+        KD=128,
+        VD=128,
+        NH=2,
+        NKV=1,
+        HD=256,
+    )
+
+    class _GDNSmallMixer(FakeMixerModule):
+        input_norm = None
+
+        def smalls(self, g: Any, ex: ExecSpec) -> list[SmallField]:
+            del ex
+            qkv = 2 * g.KH * g.KD + g.VH * g.VD
+            return [
+                SmallField("conv", 4 * qkv),
+                SmallField("alog", 128),
+                SmallField("dtb", 128),
+                SmallField("gnorm", g.VD),
+            ]
+
+    # 1. Chunked `rec_chunk_in` hook: ST omits `rec`, hook copies from a custom ref.
+    tiles_ch = dataclasses.replace(TINY_TILES, bank=512 << 10, wide_rows=4)
+    ex_ch = ExecSpec(
+        B=8, T=4, R=1, ctx=256, stack_e=True, tiles=tiles_ch, interpret=True
+    )
+    ms_ch = ModelSpec(
+        "gdn_hook_ch",
+        config=g,
+        layer_type=LayerType("lt", slots=(_GDNSmallMixer(), FakeFFNModule())),
+    )
+    p_ch = plan(ms_ch, ex_ch)
+    gp_ch = derive_params(
+        g,
+        ex_ch,
+        p_ch,
+        GDNTunables(gdn_rows=8, gdn_bufs=2),
+        "fake_gqa",
+        gate="silu",
+        in_scaled=False,
+        out_scaled=False,
+    )
+    assert gp_ch.GCH is True
+    cp_ch = SimpleNamespace(
+        plan=p_ch, stream=SimpleNamespace(lay=p_ch.smalls_layout), comm=None
+    )
+    scr_ch = _gdn_core_scratch(gp_ch, ex_ch, p_ch.smalls_width)
+    sn_ch = list(scr_ch.keys())
+    hook_calls: list[int] = []
+
+    def body_hook_clean(
+        x_ref,
+        w_in_ref,
+        sm_ref,
+        conv_in_ref,
+        custom_rec_ref,
+        mix_out,
+        conv_out,
+        rec_out,
+        *srefs,
+    ):
+        scr = dict(zip(sn_ch, srefs))
+        scr["xb"][...] = x_ref[...]
+        scr["sm"][...] = sm_ref[...]
+        scr["mix"][...] = jnp.zeros_like(scr["mix"][...])
+
+        def _chunk_hook(ctx_arg, gp_arg, o_idx, j_idx, s_idx, n_arg):
+            hook_calls.append(1)
+            ni = n_arg // ctx_arg.ex.T
+            ri = (
+                j_idx * (gp_arg.CBV // ctx_arg.ex.T)
+                if isinstance(j_idx, int)
+                else pl.multiple_of(
+                    j_idx * (gp_arg.CBV // ctx_arg.ex.T), gp_arg.CBV // ctx_arg.ex.T
+                )
+            )
+            return pltpu.make_async_copy(
+                custom_rec_ref.at[o_idx, pl.ds(ri, ni)],
+                ctx_arg.scr["recb"].at[s_idx, pl.ds(n_arg - ni, ni)],
+                ctx_arg.scr["rec_sem"].at[0, s_idx],
+            )
+
+        out_refs = {"conv_ckpt": conv_out, "rec_ckpt": rec_out}
+        ctx = MiniCtx(
+            g=g,
+            ex=ex_ch,
+            core_plan=cp_ch,
+            pos_ref=None,
+            W={},
+            ST={"conv": conv_in_ref, "rec_chunk_in": _chunk_hook},
+            O=out_refs,
+            scr=scr,
+            me=jnp.int32(0),
+            stream=_FakeGDNStream(w_in_ref, p_ch.smalls_layout),
+            comm=None,
+        )
+        o_i32, sl_i32 = jnp.int32(0), jnp.int32(0)
+        ybuf = gdn_in(ctx, gp_ch, o_i32, sl_i32)
+        conv_step(ctx, gp_ch, o_i32, sl_i32, ybuf)
+        gdn_rec_chunked(ctx, gp_ch, o_i32, sl_i32)
+        pltpu.make_async_copy(
+            conv_out_src(ctx, gp_ch), conv_out.at[o_i32], scr["st_sem"].at[2]
+        ).wait()
+        rec_drain(ctx, gp_ch, o_i32)
+        mix_out[...] = scr["mix"][...]
+
+    keys = jax.random.split(jax.random.PRNGKey(501), 6)
+    x_in = jax.random.normal(keys[0], (ex_ch.MB, g.H), dtype=BF16) * 0.6
+    w_in = jax.random.normal(keys[1], (1, g.H, gp_ch.NLI), dtype=BF16) * 0.25
+    sm = jnp.zeros((1, 1, p_ch.smalls_width), dtype=F32)
+    for fname, base in (("conv", 0.35), ("alog", -1.0), ("dtb", 0.2), ("gnorm", 1.2)):
+        o_sm, w_sm = p_ch.smalls_layout[fname]
+        sm = sm.at[:, :, o_sm : o_sm + w_sm].set(base)
+    st_log = gdn_init_logical_states(keys[2], g, ex_ch, n_layers=1, conv_taps=3)
+    st_log = {
+        "conv": st_log["conv"] * 8.0,
+        "rec": (st_log["rec"].astype(F32) * 8.0).astype(BF16),
+    }
+    st_packed = gdn_pack_logical_states(st_log, g, ex_ch, conv_taps=3)
+
+    call_ch = pl.pallas_call(
+        body_hook_clean,
+        out_shape=[
+            jax.ShapeDtypeStruct((ex_ch.MB, gp_ch.Z), F32),
+            jax.ShapeDtypeStruct((1, ex_ch.NS, gp_ch.HR, gp_ch.QKV), F32),
+            jax.ShapeDtypeStruct((1, ex_ch.B * gp_ch.vh, gp_ch.KD, gp_ch.VD), BF16),
+        ],
+        in_specs=[
+            pl.BlockSpec(memory_space=pltpu.VMEM),
+            pl.BlockSpec(memory_space=pltpu.VMEM),
+            pl.BlockSpec(memory_space=pltpu.VMEM),
+            pl.BlockSpec(memory_space=pltpu.HBM),
+            pl.BlockSpec(memory_space=pltpu.HBM),
+        ],
+        out_specs=[
+            pl.BlockSpec(memory_space=pltpu.VMEM),
+            pl.BlockSpec(memory_space=pltpu.HBM),
+            pl.BlockSpec(memory_space=pltpu.HBM),
+        ],
+        scratch_shapes=[scr_ch[k] for k in sn_ch],
+        interpret=pltpu.InterpretParams(),
+    )
+    mix_ch, _, rec_ch = jax.jit(call_ch)(
+        x_in, w_in, sm, st_packed["conv"], st_packed["rec"]
+    )
+    assert len(hook_calls) > 0
+    ref_params = {
+        "lin_in": w_in,
+        "lin_out": jnp.broadcast_to(
+            jnp.eye(gp_ch.Z, g.H, dtype=BF16), (1, gp_ch.Z, g.H)
+        ),
+    }
+    for fname in ("conv", "alog", "dtb", "gnorm"):
+        o_sm, w_sm = p_ch.smalls_layout[fname]
+        ref_params[fname] = sm[:, 0, o_sm : o_sm + w_sm]
+    ref_out, ref_st = gdn_reference(ref_params, x_in[: ex_ch.B], st_log, g=g, ex=ex_ch)
+    np.testing.assert_allclose(mix_ch[: ex_ch.B], ref_out, rtol=2e-2, atol=2e-2)
+    np.testing.assert_allclose(
+        rec_ch[0].astype(F32), ref_st["rec_ckpt"][0].astype(F32), rtol=2e-2, atol=2e-2
+    )
+
+    # 2. Non-chunked `ST["rec_in_recb"] = True` through `GDNModule.emit`:
+    # `ST` has NO `"rec"` entry; `scr["recb"]` is pre-populated before `emit`.
+    tiles_nc = dataclasses.replace(TINY_TILES, bank=512 << 10, wide_rows=64)
+    ex_nc = ExecSpec(
+        B=4, T=1, R=1, ctx=256, stack_e=True, tiles=tiles_nc, interpret=True
+    )
+    gdn_mod = GDNModule(weight_dtypes={"lin_in": "bf16", "lin_out": "bf16"})
+    ms_nc = ModelSpec(
+        "gdn_recb", config=g, layer_type=LayerType("lt", slots=(gdn_mod,))
+    )
+    p_nc = plan(ms_nc, ex_nc)
+    gp_nc = p_nc.module_params["gdn"]
+    assert gp_nc.GCH is False
+    cp_nc = SimpleNamespace(
+        plan=p_nc,
+        stream=SimpleNamespace(lay=p_nc.smalls_layout, module_ord=lambda lyr, n: lyr),
+        comm=None,
+        module=p_nc.module_params.__getitem__,
+    )
+    scr_nc = {
+        "xb": pltpu.VMEM((ex_nc.MB, g.H), BF16),
+        "xb2": pltpu.VMEM((ex_nc.MB, gp_nc.Z), BF16),
+        "ybuf": pltpu.VMEM((ex_nc.MB, gp_nc.NLI), F32),
+        "mix": pltpu.VMEM((ex_nc.MB, gp_nc.Z), F32),
+        "sm": pltpu.VMEM((1, 1, p_nc.smalls_width), F32),
+        **gdn_mod.scratch(g, ex_nc, p_nc),
+    }
+    sn_nc = list(scr_nc.keys())
+
+    class _GDNModStream:
+        def __init__(self, w_in_r, w_out_r, sp):
+            self._w_in = w_in_r
+            self._w_out = w_out_r
+            self.sp = sp
+
+        def segment(self, *, lazy: bool = False):
+            del lazy
+            import contextlib
+
+            return contextlib.nullcontext()
+
+        def dmatmul(self, kind: str, x_vmem: Any, n_cols: int) -> Any:
+            w = self._w_in if kind == "lin_in" else self._w_out
+            return x_vmem[...].astype(F32) @ w[0, :, :n_cols].astype(F32)
+
+    def body_recb(
+        x_ref,
+        w_in_ref,
+        w_out_ref,
+        sm_ref,
+        conv_in_ref,
+        rec_init_ref,
+        part_out,
+        conv_out,
+        rec_out,
+        *srefs,
+    ):
+        scr = dict(zip(sn_nc, srefs))
+        scr["xb"][...] = x_ref[...]
+        scr["sm"][...] = sm_ref[...]
+        scr["mix"][...] = jnp.zeros_like(scr["mix"][...])
+        pltpu.sync_copy(rec_init_ref.at[0], scr["recb"])
+        ctx = MiniCtx(
+            g=g,
+            ex=ex_nc,
+            core_plan=cp_nc,
+            pos_ref=None,
+            W={},
+            ST={"conv": conv_in_ref, "rec_in_recb": True},
+            O={"conv": conv_out, "rec": rec_out},
+            scr=scr,
+            me=jnp.int32(0),
+            stream=_GDNModStream(w_in_ref, w_out_ref, cp_nc.stream),
+            comm=None,
+        )
+        part_out[...] = gdn_mod.emit(ctx, jnp.int32(0), jnp.int32(0))
+        pltpu.make_async_copy(
+            conv_out_src(ctx, gp_nc), conv_out.at[0], scr["st_sem"].at[2]
+        ).wait()
+        pltpu.make_async_copy(scr["recb"], rec_out.at[0], scr["st_sem"].at[3]).wait()
+
+    x_nc = jax.random.normal(keys[3], (ex_nc.MB, g.H), dtype=BF16) * 0.6
+    w_in_nc = jax.random.normal(keys[4], (1, g.H, gp_nc.NLI), dtype=BF16) * 0.25
+    w_out_nc = jnp.broadcast_to(jnp.eye(gp_nc.Z, g.H, dtype=BF16), (1, gp_nc.Z, g.H))
+    sm_nc = jnp.zeros((1, 1, p_nc.smalls_width), dtype=F32)
+    for fname, base in (("conv", 0.35), ("alog", -1.0), ("dtb", 0.2), ("gnorm", 1.2)):
+        o_sm, w_sm = p_nc.smalls_layout[fname]
+        sm_nc = sm_nc.at[:, :, o_sm : o_sm + w_sm].set(base)
+    st_nc = gdn_init_logical_states(keys[5], g, ex_nc, n_layers=1, conv_taps=3)
+    st_nc = {
+        "conv": st_nc["conv"] * 8.0,
+        "rec": (st_nc["rec"].astype(F32) * 8.0).astype(BF16),
+    }
+    st_nc_p = gdn_pack_logical_states(st_nc, g, ex_nc, conv_taps=3)
+
+    call_nc = pl.pallas_call(
+        body_recb,
+        out_shape=[
+            jax.ShapeDtypeStruct((ex_nc.MB, g.H), F32),
+            jax.ShapeDtypeStruct((1, gp_nc.CR, gp_nc.QKV), F32),
+            jax.ShapeDtypeStruct((1, ex_nc.B * gp_nc.vh, gp_nc.KD, gp_nc.VD), BF16),
+        ],
+        in_specs=[
+            pl.BlockSpec(memory_space=pltpu.VMEM),
+            pl.BlockSpec(memory_space=pltpu.VMEM),
+            pl.BlockSpec(memory_space=pltpu.VMEM),
+            pl.BlockSpec(memory_space=pltpu.VMEM),
+            pl.BlockSpec(memory_space=pltpu.HBM),
+            pl.BlockSpec(memory_space=pltpu.HBM),
+        ],
+        out_specs=[
+            pl.BlockSpec(memory_space=pltpu.VMEM),
+            pl.BlockSpec(memory_space=pltpu.HBM),
+            pl.BlockSpec(memory_space=pltpu.HBM),
+        ],
+        scratch_shapes=[scr_nc[k] for k in sn_nc],
+        interpret=pltpu.InterpretParams(),
+    )
+    part_nc, _, rec_nc = jax.jit(call_nc)(
+        x_nc, w_in_nc, w_out_nc, sm_nc, st_nc_p["conv"], st_nc_p["rec"]
+    )
+    ref_params_nc = {"lin_in": w_in_nc, "lin_out": w_out_nc}
+    for fname in ("conv", "alog", "dtb", "gnorm"):
+        o_sm, w_sm = p_nc.smalls_layout[fname]
+        ref_params_nc[fname] = sm_nc[:, 0, o_sm : o_sm + w_sm]
+    ref_out_nc, ref_st_nc = gdn_reference(
+        ref_params_nc, x_nc[: ex_nc.B], st_nc, g=g, ex=ex_nc
+    )
+    np.testing.assert_allclose(part_nc[: ex_nc.B], ref_out_nc, rtol=2e-2, atol=2e-2)
+    np.testing.assert_allclose(
+        rec_nc[0].astype(F32), ref_st_nc["rec"][0].astype(F32), rtol=2e-2, atol=2e-2
+    )
+
+
+def test_gdn_rec_in_recb_multilayer_no_deadlock():
+    """Verify 2-layer `rec_in_recb=True, GCH=False` avoids `st_sem[3]` deadlock."""
+    from vllm_torchtpu.megakernel.core.modules.gdn.module import GDNModule
+
+    g = FakeGeometry(
+        L=2,
+        att_every=1,
+        H=512,
+        KH=2,
+        VH=4,
+        KD=128,
+        VD=128,
+        NH=2,
+        NKV=1,
+        HD=256,
+    )
+    tiles = dataclasses.replace(TINY_TILES, bank=512 << 10, wide_rows=64)
+    ex = ExecSpec(B=4, T=1, R=1, ctx=256, stack_e=True, tiles=tiles, interpret=True)
+    gdn_mod = GDNModule(weight_dtypes={"lin_in": "bf16", "lin_out": "bf16"})
+    ms = ModelSpec(
+        "gdn_recb_l2", config=g, layer_type=LayerType("lt", slots=(gdn_mod,))
+    )
+    p = plan(ms, ex)
+    gp = p.module_params["gdn"]
+    assert gp.GCH is False
+    assert gp.NGDN == 2
+
+    cp = SimpleNamespace(
+        plan=p,
+        stream=SimpleNamespace(lay=p.smalls_layout, module_ord=lambda lyr, n: lyr),
+        comm=None,
+        module=p.module_params.__getitem__,
+    )
+    scr_spec = {
+        "xb": pltpu.VMEM((ex.MB, g.H), BF16),
+        "xb2": pltpu.VMEM((ex.MB, gp.Z), BF16),
+        "ybuf": pltpu.VMEM((ex.MB, gp.NLI), F32),
+        "mix": pltpu.VMEM((ex.MB, gp.Z), F32),
+        "sm": pltpu.VMEM((2, 1, p.smalls_width), F32),
+        **gdn_mod.scratch(g, ex, p),
+    }
+    s_names = list(scr_spec.keys())
+
+    class _GDNLayerStream:
+        def __init__(self, w_in_r: Any, w_out_r: Any, sp: Any) -> None:
+            self._w_in = w_in_r
+            self._w_out = w_out_r
+            self.sp = sp
+            self.cur_layer: Any = jnp.int32(0)
+
+        def segment(self, *, lazy: bool = False):
+            del lazy
+            import contextlib
+
+            return contextlib.nullcontext()
+
+        def dmatmul(self, kind: str, x_vmem: Any, n_cols: int) -> Any:
+            w = self._w_in if kind == "lin_in" else self._w_out
+            return x_vmem[...].astype(F32) @ w[self.cur_layer, :, :n_cols].astype(F32)
+
+    def body_l2(
+        x_ref,
+        w_in_ref,
+        w_out_ref,
+        sm_ref,
+        conv_in_ref,
+        rec_init_ref,
+        part_out,
+        conv_out,
+        rec_out,
+        *srefs,
+    ):
+        scr = dict(zip(s_names, srefs))
+        scr["sm"][...] = sm_ref[...]
+        scr["mix"][...] = jnp.zeros_like(scr["mix"][...])
+        stream = _GDNLayerStream(w_in_ref, w_out_ref, cp.stream)
+        ctx = MiniCtx(
+            g=g,
+            ex=ex,
+            core_plan=cp,
+            pos_ref=None,
+            W={},
+            ST={"conv": conv_in_ref, "rec_in_recb": True},
+            O={"conv": conv_out, "rec": rec_out},
+            scr=scr,
+            me=jnp.int32(0),
+            stream=stream,
+            comm=None,
+        )
+        for lyr in range(2):
+            o = jnp.int32(lyr)
+            stream.cur_layer = o
+            scr["xb"][...] = x_ref[lyr]
+            if lyr > 0:
+                # Pool reader drains layer `lyr - 1`'s `recb -> O["rec"]` write before
+                # overwriting `recb`; `gdn_in` must NOT wait `st_sem[3]` a second time.
+                pltpu.make_async_copy(
+                    scr["recb"], rec_out.at[0], scr["st_sem"].at[3]
+                ).wait()
+            pltpu.sync_copy(rec_init_ref.at[lyr], scr["recb"])
+            part_out[lyr] = gdn_mod.emit(ctx, o, o)
+        gdn_mod.epilogue(ctx)
+
+    keys = jax.random.split(jax.random.PRNGKey(612), 6)
+    x_in = jax.random.normal(keys[0], (2, ex.MB, g.H), dtype=BF16) * 0.6
+    w_in = jax.random.normal(keys[1], (2, g.H, gp.NLI), dtype=BF16) * 0.25
+    w_out = jnp.broadcast_to(jnp.eye(gp.Z, g.H, dtype=BF16), (2, gp.Z, g.H))
+    sm = jnp.zeros((2, 1, p.smalls_width), dtype=F32)
+    for fname, base in (("conv", 0.35), ("alog", -1.0), ("dtb", 0.2), ("gnorm", 1.2)):
+        o_sm, w_sm = p.smalls_layout[fname]
+        sm = sm.at[:, :, o_sm : o_sm + w_sm].set(base)
+    sm = sm + jax.random.normal(keys[2], sm.shape, dtype=F32) * 0.05
+    st_log = gdn_init_logical_states(keys[3], g, ex, n_layers=2, conv_taps=3)
+    st_log = {
+        "conv": st_log["conv"] * 8.0,
+        "rec": (st_log["rec"].astype(F32) * 8.0).astype(BF16),
+    }
+    st_p = gdn_pack_logical_states(st_log, g, ex, conv_taps=3)
+
+    call = pl.pallas_call(
+        body_l2,
+        out_shape=[
+            jax.ShapeDtypeStruct((2, ex.MB, g.H), F32),
+            jax.ShapeDtypeStruct((2, gp.CR, gp.QKV), F32),
+            jax.ShapeDtypeStruct((2, ex.B * gp.vh, gp.KD, gp.VD), BF16),
+        ],
+        in_specs=[
+            pl.BlockSpec(memory_space=pltpu.VMEM),
+            pl.BlockSpec(memory_space=pltpu.VMEM),
+            pl.BlockSpec(memory_space=pltpu.VMEM),
+            pl.BlockSpec(memory_space=pltpu.VMEM),
+            pl.BlockSpec(memory_space=pltpu.HBM),
+            pl.BlockSpec(memory_space=pltpu.HBM),
+        ],
+        out_specs=[
+            pl.BlockSpec(memory_space=pltpu.VMEM),
+            pl.BlockSpec(memory_space=pltpu.HBM),
+            pl.BlockSpec(memory_space=pltpu.HBM),
+        ],
+        scratch_shapes=[scr_spec[k] for k in s_names],
+        interpret=pltpu.InterpretParams(),
+    )
+    part_out, conv_out, rec_out = jax.jit(call)(
+        x_in, w_in, w_out, sm, st_p["conv"], st_p["rec"]
+    )
+    for lyr in range(2):
+        ref_params = {"lin_in": w_in[lyr : lyr + 1], "lin_out": w_out[lyr : lyr + 1]}
+        for fname in ("conv", "alog", "dtb", "gnorm"):
+            o_sm, w_sm = p.smalls_layout[fname]
+            ref_params[fname] = sm[lyr : lyr + 1, 0, o_sm : o_sm + w_sm]
+        st_l = {
+            "conv": st_log["conv"][:, lyr : lyr + 1],
+            "rec": st_log["rec"][:, lyr : lyr + 1],
+        }
+        ref_out, ref_st = gdn_reference(ref_params, x_in[lyr, : ex.B], st_l, g=g, ex=ex)
+        np.testing.assert_allclose(part_out[lyr, : ex.B], ref_out, rtol=2e-2, atol=2e-2)
+        np.testing.assert_allclose(
+            conv_out[lyr].astype(F32),
+            ref_st["conv"][0].astype(F32),
+            rtol=1e-5,
+            atol=1e-5,
+        )
+        np.testing.assert_allclose(
+            rec_out[lyr].astype(F32),
+            ref_st["rec"][0].astype(F32),
+            rtol=2e-2,
+            atol=2e-2,
+        )
+
+
 @pytest.mark.tpu_test
 @pytest.mark.parametrize(
     ("T", "B", "chunked", "head_major", "gdn_bufs", "gpr", "conv_dtype"),

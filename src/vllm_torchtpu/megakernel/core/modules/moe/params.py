@@ -25,6 +25,9 @@ from ...ops import col_chunk, round_up
 
 logger = logging.getLogger(__name__)
 
+# Row-bucketed experts (`row_bucket`): rows of the small block (one bf16 sublane tile).
+RB_SMALL = 16
+
 
 @dataclass(frozen=True)
 class MoEParams:
@@ -66,6 +69,11 @@ class MoEParams:
     zero_centered_norm: bool
     sh13_scaled: bool = True
     sh2_scaled: bool = True
+    SPLIT: bool = False
+    copy_rounds: bool = False
+    RB: bool = False
+    rb_small: int = RB_SMALL
+    rb_chunk: int = 16
 
 
 @dataclass(frozen=True)
@@ -85,8 +93,10 @@ class MoETunables:
     # supersedes `ecopy_opt` whenever its static gate in `derive_moe_params`
     # holds; resolved into `MoEParams.route_vec`)
     route_vec: bool = False
+    copy_rounds: bool = False  # Vector copy placement rounds
     topk_lanes: bool = False  # Batcher odd-even top-k on lanes for E >= 128
     moe_unroll: bool = False  # Unrolled expert tile loops + grouped expert refills
+    row_bucket: bool = False  # Routed-row bucketing on the PIPE_EP path
 
     # `exact`: moving the field keeps hidden states and caches bit-identical
     # (scheduling only); `approx`: changes or may change the arithmetic.
@@ -98,8 +108,10 @@ class MoETunables:
         "pipe_ep": "approx",  # EP expert software pipeline
         "r2_direct_store": "approx",  # `=` instead of zero-fill + `+=` (signed zero)
         "route_vec": "approx",  # vectorized routing policy
+        "copy_rounds": "approx",  # vector copy placement (another policy)
         "topk_lanes": "approx",  # Batcher odd-even lane top-k
         "moe_unroll": "approx",  # unrolled expert tiles (not exact on TPU, bisect)
+        "row_bucket": "approx",  # routed-row blocks (bitwise up to signed zeros)
     }
 
 
@@ -184,6 +196,7 @@ def derive_moe_params(
     module_name: str = "moe",
     sh13_scaled: bool = True,
     sh2_scaled: bool = True,
+    split_copies: bool = False,
 ) -> MoEParams:
     """Resolve `MoEParams` from model geometry, `ExecSpec`, and `StreamPlan`."""
     tiles = ex.resolve_tiles(g)
@@ -266,6 +279,24 @@ def derive_moe_params(
                 ", ".join(failed_rvec),
                 *log_key,
             )
+    copy_rounds = bool(
+        tt.copy_rounds
+        and ecopy
+        and ex.R > 1
+        and 8 % ex.R == 0
+        and ew <= 128
+        and g.E <= 512
+    )
+    route_vec = route_vec and not copy_rounds
+    rb_lanes = 128
+    rb = bool(
+        tt.row_bucket
+        and pipe_ep
+        and RB_SMALL < ex.MB
+        and ex.MB % RB_SMALL == 0
+        and rb_lanes >= ex.MR
+        and g.E % rb_lanes == 0
+    )
     return MoEParams(
         H=g.H,
         E=g.E,
@@ -299,4 +330,9 @@ def derive_moe_params(
         zero_centered_norm=bool(getattr(g, "zero_centered_norm", True)),
         sh13_scaled=bool(sh13_scaled),
         sh2_scaled=bool(sh2_scaled),
+        SPLIT=ecopy and split_copies,
+        copy_rounds=copy_rounds,
+        RB=rb,
+        rb_small=RB_SMALL,
+        rb_chunk=32 if ex.MB % 32 == 0 else 16,
     )

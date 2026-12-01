@@ -24,6 +24,7 @@ from jax.experimental import pallas as pl
 
 from ...ops import I32
 from .context import MoEEmit
+from .topk import FIRST_BIT, SLOT_BIT
 
 
 def dedup_vec(m: MoEEmit, NCP: int, MROW: int, nb_picks: int) -> tuple[Any, Any, Any]:
@@ -254,11 +255,28 @@ def po2c(m: MoEEmit, slot_ec: Any, n_tot: Any, n_hit: Any, n_cp: Any) -> Any:
     return n_hit
 
 
-def dedup_local(m: MoEEmit, stamp: Any) -> Any:
-    """Hit list without redundant copies (TP: all experts; EP: this rank's)."""
+def dedup_local(
+    m: MoEEmit, stamp: Any, marked: bool = False, slots: bool = False
+) -> Any:
+    """Hit list without redundant copies, or from vector-marked picks (`copy_rounds`).
+
+    When `marked=True`, picks carry `FIRST_BIT` so no `seen` stamps are needed;
+    when `slots=True` as well, picks also carry their weight slot at `SLOT_BIT`
+    and the walk populates `wlist` alongside `elist`.
+    """
     ctx, ex, mp, scr, sc, me = m.ctx, m.ex, m.mp, m.scr, m.sc, m.me
     B, WIDE = ex.B, ex.WIDE
     ER, TOPK = mp.ER, mp.TOPK
+
+    def pick_marked(b, k, n):
+        v = scr["hits"][b, k]
+        if slots:
+            scr["elist"][n] = lax.bitwise_and(v, (1 << SLOT_BIT) - 1)
+            w = lax.shift_right_logical(v, SLOT_BIT)
+            scr["wlist"][n] = lax.bitwise_and(w, (1 << (FIRST_BIT - SLOT_BIT)) - 1)
+        else:
+            scr["elist"][n] = lax.bitwise_and(v, (1 << FIRST_BIT) - 1)
+        return n + lax.shift_right_logical(v, FIRST_BIT)
 
     def pick(b, k, n):
         e = scr["hits"][b, k]
@@ -276,19 +294,20 @@ def dedup_local(m: MoEEmit, stamp: Any) -> Any:
         scr["elist"][n] = e
         return n + jnp.where(new, 1, 0).astype(I32)
 
+    walk = pick_marked if marked else pick
     n_hit = jnp.int32(0)
     with sc("route_dedup", 3):
         if WIDE:
 
             def row(b, n):
                 return lax.fori_loop(
-                    0, TOPK, functools.partial(pick, b), n, unroll=True
+                    0, TOPK, functools.partial(walk, b), n, unroll=True
                 )
 
             n_hit = lax.fori_loop(0, B, row, n_hit, unroll=2)
         else:
             for b in range(B):
                 n_hit = lax.fori_loop(
-                    0, TOPK, functools.partial(pick, b), n_hit, unroll=True
+                    0, TOPK, functools.partial(walk, b), n_hit, unroll=True
                 )
     return n_hit

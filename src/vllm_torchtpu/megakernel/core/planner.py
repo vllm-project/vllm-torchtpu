@@ -96,8 +96,10 @@ def _discover_schedule(
 ]:
     """Derive repeating cycle `(period, branch_counts)`, layer counts, and AR slots.
 
-    Note: `SwitchSlot` currently models repeating periodic schedules
-    (`L % period == 0`) with at most 2 active branches per slot. Non-repeating
+    Note: `SwitchSlot` currently models repeating periodic schedules with at most 2
+    active branches per slot. `L % period != 0` is a partial last cycle: the first
+    `L % period` layers of the cycle (whole branches in branch order, so every
+    cycle-relative mapping still holds; e.g. 45 layers with period 4). Non-repeating
     prefix layouts (e.g. GLM's 3 dense + 75 MoE layers) will be represented by a
     per-layer schedule table when GLM lands.
     """
@@ -125,12 +127,9 @@ def _discover_schedule(
                         f"on {s.name!r}"
                     )
 
-    if L <= 0 or L % period != 0:
-        raise MegakernelConfigError(
-            f"Layer count L={L} must be a positive multiple of SwitchSlot "
-            f"period={period}"
-        )
-    n_cycles = L // period
+    if L <= 0:
+        raise MegakernelConfigError(f"Layer count L={L} must be positive")
+    n_cycles, rem = divmod(L, period)
 
     module_layer_counts: dict[str, int] = {}
     module_branch_idx: dict[str, int | None] = {}
@@ -158,8 +157,11 @@ def _discover_schedule(
                 module_layer_counts[m.name] = L
                 module_branch_idx[m.name] = None
             else:
+                start = 0
                 for b_idx, (m, c_b) in enumerate(zip(active, counts)):
-                    module_layer_counts[m.name] = n_cycles * c_b
+                    tail = min(c_b, max(0, rem - start))  # partial last cycle
+                    module_layer_counts[m.name] = n_cycles * c_b + tail
+                    start += c_b
                     module_branch_idx[m.name] = b_idx
         else:
             red = s.reduction
@@ -229,7 +231,7 @@ def plan(
     small_widths: dict[str, int] = {}
     small_slot_owners: dict[str, int] = {}
     shared_widths: dict[str, int] = {
-        "acc": g.H,
+        "acc": 128 if tiles.acc_fit else g.H,
         "ybuf": 128,
         "xb2": 128,
         "mix": 128,
@@ -344,6 +346,10 @@ def plan(
 
     t_cycle = sum(c_b * t_b for c_b, t_b in zip(branch_counts, branch_tiles_list))
     T_TOTAL = (g.L // period) * t_cycle
+    rem, lo = g.L % period, 0
+    for c_b, t_b in zip(branch_counts, branch_tiles_list):  # partial last cycle
+        T_TOTAL += min(c_b, max(0, rem - lo)) * t_b
+        lo += c_b
 
     lay: dict[str, tuple[int, int]] = {}
     offset = 0
