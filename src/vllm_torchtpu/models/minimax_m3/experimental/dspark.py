@@ -74,6 +74,7 @@ from vllm_torchtpu.models.minimax_m3.experimental.spec_decode.vocab_parallel_arg
     reduce_shard_argmax_pairs,
     shard_argmax_pair,
 )
+from vllm_torchtpu.spec_decode.dspark import DraftMarkovArgmax
 
 if TYPE_CHECKING:
     from vllm.config import SpeculativeConfig
@@ -417,7 +418,9 @@ class MiniMaxM3DSparkModel(Qwen3DSparkModel):
         return context
 
 
-class MiniMaxM3DSparkForCausalLM(DraftDcpAttentionProvider, Qwen3DSparkForCausalLM):
+class MiniMaxM3DSparkForCausalLM(
+    DraftDcpAttentionProvider, DraftMarkovArgmax, Qwen3DSparkForCausalLM
+):
     """Registry entry for ``architectures=DSparkMiniMaxDraftModel``."""
 
     # Under DCP the draft's sliding-window KV is sharded over the group like
@@ -639,6 +642,58 @@ class MiniMaxM3DSparkForCausalLM(DraftDcpAttentionProvider, Qwen3DSparkForCausal
         pair = self.markov_shard_pair(logits_shard, markov_embed)
         gathered = tensor_model_parallel_all_gather(pair, dim=-1)
         return reduce_shard_argmax_pairs(gathered, self.lm_head.tp_size)
+
+    # DraftMarkovArgmax (DSparkProposer hooks): the vocab-parallel greedy
+    # Markov argmax, the fused chain (TPU_DSPARK_MARKOV_KERNEL) and the
+    # anchor-only block embedding of the served reference.
+    def enable_markov_argmax(self) -> bool:
+        return self.enable_vocab_parallel_markov_argmax()
+
+    def markov_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        return self.compute_draft_logits_shard(hidden_states)
+
+    def markov_argmax(
+        self, logits: torch.Tensor, markov_embed: torch.Tensor
+    ) -> torch.Tensor:
+        return self.markov_argmax_shard(logits, markov_embed)
+
+    def enable_markov_chain(self, k: int) -> bool:
+        return bool(envs.TPU_DSPARK_MARKOV_KERNEL) and self.enable_fused_markov(k)
+
+    def markov_chain(
+        self, hidden_states: torch.Tensor, prev: torch.Tensor
+    ) -> torch.Tensor | None:
+        """The fused kernel reads request-major ``[rows, k, vs]`` logits; only
+        for draft buckets up to fused_markov_max_rows and bf16 logits."""
+        rows, k = hidden_states.shape[:2]
+        if self._fused_markov is None or rows > self.fused_markov_max_rows:
+            return None
+        logits = self.compute_draft_logits_shard(
+            hidden_states.reshape(rows * k, -1)
+        ).view(rows, k, -1)
+        if logits.dtype != torch.bfloat16:
+            return None
+        return self.markov_draft_fused(logits, prev)
+
+    def markov_input_embeds(
+        self, input_ids: torch.Tensor, block_size: int, mask_token_id: int
+    ) -> torch.Tensor:
+        """``embed_input_ids(input_ids)`` of ``[anchor, MASK x (block_size -
+        1)]`` per request, MASK past the last whole block. Looks up the
+        anchors and one MASK only: a vocab-parallel embedding gathers and
+        all-reduces every row it looks up, here 1 in block_size."""
+        num_tokens = input_ids.shape[0]
+        num_reqs = num_tokens // block_size
+        anchors = input_ids[: num_reqs * block_size].view(num_reqs, block_size)[:, 0]
+        mask = torch.full_like(anchors[:1], mask_token_id)
+        looked_up = self.model.embed_input_ids(torch.cat([anchors, mask]))
+        mask_embed = looked_up[num_reqs:]
+        slot = torch.arange(block_size, device=input_ids.device).view(1, block_size, 1)
+        blocks = torch.where(
+            slot == 0, looked_up[:num_reqs].unsqueeze(1), mask_embed.unsqueeze(0)
+        ).flatten(0, 1)
+        tail = mask_embed.expand(num_tokens - num_reqs * block_size, -1)
+        return torch.cat([blocks, tail])
 
     def tpu_precompute_and_store_context_kv(
         self,

@@ -273,6 +273,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_DRAFT_DCP_PAIR_MERGE_BLOCK": env_bool(
         "TPU_DRAFT_DCP_PAIR_MERGE_BLOCK", default=False
     ),
+    # The DSpark greedy Markov chain as one Pallas call over the vocab-parallel
+    # head (DSpark draft markov_chain); self-tested when armed. Same ids.
+    "TPU_DSPARK_MARKOV_KERNEL": env_bool("TPU_DSPARK_MARKOV_KERNEL", default=False),
     "TPU_FP8_LM_HEAD": env_bool("TPU_FP8_LM_HEAD", default=False),
     "TPU_GMM_FP8_W8A8": env_bool("TPU_GMM_FP8_W8A8", default=False),
     "TPU_GMM_V2_DECODE_STREAM": env_str("TPU_GMM_V2_DECODE_STREAM", ""),
