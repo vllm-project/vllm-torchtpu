@@ -65,6 +65,9 @@ from vllm_torchtpu.models.minimax_m3.kernels import page_table as page_table_lib
 _NEG_INF = float("-inf")
 # The fewest tokens for which `local_candidates` picks a width per row block.
 _MIN_CANDIDATE_TOKENS = 1024
+# K21 "cw" (TPU_MINIMAX_M3_INDEXER_DECODE_K21): smaller batches pick their
+# scan width too past this many columns.
+_K21_CW_MIN_COLS = 1024
 
 # Up to this many tokens (`msa_attention.SMALL_BATCH_TOKENS` is the non-DCP
 # limit; every decode bucket) an 8-token verify group fills an attention tile
@@ -378,9 +381,15 @@ def local_candidates(
         # Each row block scans the fewest whole chunks holding every block
         # its rows see (a rank's blocks below n are among its first
         # ceil(n / dcp) columns). A decode batch scans the full width: its
-        # scan is a few us, and picking a width would cost more.
+        # scan is a few us, and picking a width would cost more. K21 "cw":
+        # over a wide table (a 1M-token table at DCP 4 has 2,048 columns,
+        # mostly past every request) it picks one as well: the same body, a
+        # dynamic chunk count, so no code is added (~-10 us per layer at 128
+        # and 256 decode rows, K21 mb1); row-major blocks are unchanged.
         chunk = _pick_chunk(num_cols, pretransposed)
-        if num_tokens > _MIN_CANDIDATE_TOKENS:
+        if num_tokens > _MIN_CANDIDATE_TOKENS or (
+            num_cols > _K21_CW_MIN_COLS and "cw" in msa_indexer.decode_k21()
+        ):
             last_pos = jnp.max(p.reshape(num_blocks, block_rows), axis=1)
             needed = -(-(last_pos // block_size + 1) // dcp)
             row_widths = jnp.minimum(-(-needed // chunk) * chunk, num_cols)

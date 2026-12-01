@@ -148,6 +148,7 @@ if TYPE_CHECKING:
     TPU_MOE_NVFP4_SKIP_PADDED: bool = False
     TPU_MINIMAX_M3_INDEXER_DECODE_OPT: str = ""
     TPU_MINIMAX_M3_INDEXER_PREFILL_OPT: str = ""
+    TPU_MINIMAX_M3_INDEXER_DECODE_K21: str = ""
     TPU_MINIMAX_M3_INDEXER_K20: str = ""
     TPU_MOE_SKIP_PADDED_MIN_ROUTES: int = 0
     VLLM_TPU_MOE_REDUNDANT_PLACEMENT: str = ""
@@ -1345,6 +1346,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # of the default (fewer query weight loads per page). Empty = off.
     "TPU_MINIMAX_M3_INDEXER_PREFILL_OPT": env_str(
         "TPU_MINIMAX_M3_INDEXER_PREFILL_OPT", ""
+    ),
+    # MSA decode indexer K21 levers, "+"-separated. "cw": decode batches in
+    # transposed row blocks over a wide table pick their candidates' scan
+    # width (`msa_dcp.local_candidates`). Empty = off.
+    "TPU_MINIMAX_M3_INDEXER_DECODE_K21": env_str(
+        "TPU_MINIMAX_M3_INDEXER_DECODE_K21", ""
     ),
     # MSA indexer prefill page-copy options for the unpaired prefill tiles
     # (needs TPU_MINIMAX_M3_INDEXER_PREFILL_OPT "unpair"), "+"-separated, all

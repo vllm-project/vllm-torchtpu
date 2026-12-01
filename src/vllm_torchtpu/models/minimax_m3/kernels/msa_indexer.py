@@ -372,6 +372,34 @@ def k20_opt() -> tuple[str, ...]:
     return items
 
 
+# TPU_MINIMAX_M3_INDEXER_DECODE_K21 items. "cw": decode batches over a wide
+# table in transposed row blocks pick their candidates' scan width
+# (`msa_dcp.local_candidates`); same picks bit for bit.
+_K21_ITEMS = ("cw",)
+_K21_LOGGED = False
+
+
+def decode_k21() -> frozenset:
+    """Parse `TPU_MINIMAX_M3_INDEXER_DECODE_K21` (read through envs, at trace
+    time): ``+``- or comma-separated items of `_K21_ITEMS`."""
+    global _K21_LOGGED
+    from vllm_torchtpu import envs
+
+    spec = envs.TPU_MINIMAX_M3_INDEXER_DECODE_K21
+    items = frozenset(
+        filter(None, (x.strip() for x in spec.replace("+", ",").split(",")))
+    )
+    for item in items:
+        if item not in _K21_ITEMS:
+            raise ValueError(
+                f"TPU_MINIMAX_M3_INDEXER_DECODE_K21: unknown item {item!r} in {spec!r}"
+            )
+    if spec and not _K21_LOGGED:
+        _K21_LOGGED = True
+        logger.info("TPU_MINIMAX_M3_INDEXER_DECODE_K21=%s on: %s", spec, sorted(items))
+    return items
+
+
 def decode_opt() -> DecodeOpt:
     """Parse `TPU_MINIMAX_M3_INDEXER_DECODE_OPT` (read through envs, at trace
     time): comma-separated ``issue``, ``slots<N>``, ``quad``."""
