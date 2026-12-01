@@ -15,12 +15,23 @@
 (TPU_MOE_TP_DENSE_FUSED_PROLOGUE) gives the same bits as the XLA prologue
 followed by the packed kernel. Runs in Pallas interpret mode on CPU."""
 
-import jax
-import jax.numpy as jnp
-import numpy as np
-import pytest
+import os
 
-from vllm_torchtpu.kernels.experimental.moe_tp_dense_fp4 import kernel
+# Interpret mode compiles each kernel as one CPU XLA program; with excess
+# precision allowed, CPU XLA may skip a bf16 rounding (h before the w2 matmul)
+# depending on the surrounding ops, so the two prologues' programs could differ
+# by a bf16 ulp on CPU only. TPU checks run without this flag.
+if "--xla_allow_excess_precision" not in os.environ.get("XLA_FLAGS", ""):
+    os.environ["XLA_FLAGS"] = (
+        os.environ.get("XLA_FLAGS", "") + " --xla_allow_excess_precision=false"
+    ).strip()
+
+import jax  # noqa: E402
+import jax.numpy as jnp  # noqa: E402
+import numpy as np  # noqa: E402
+import pytest  # noqa: E402
+
+from vllm_torchtpu.kernels.experimental.moe_tp_dense_fp4 import kernel  # noqa: E402
 
 E, K, FS, TOPK = 128, 512, 256, 4
 N = K
