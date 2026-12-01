@@ -95,10 +95,6 @@ def register_models() -> None:
     # The Qwen3.5 MTP drafts, so a pipeline-parallel producer can load them.
     ModelRegistry.register_model("Qwen3_5MTP", _QWEN35_MTP_MODEL)
     ModelRegistry.register_model("Qwen3_5MoeMTP", _QWEN35_MOE_MTP_MODEL)
-    ModelRegistry.register_model("Qwen4ExpForCausalLM", _QWEN4_EXP_MODEL)
-    # The released checkpoint declares the vision-language arch; serve it with
-    # the text-only model.
-    ModelRegistry.register_model("Qwen4ExpForConditionalGeneration", _QWEN4_EXP_MODEL)
     # transformers has no OLMo 3.5 config class; register ours for
     # `model_type: olmo35` and Ai2's release format (`model_type: olmo3moe`,
     # `Olmo3MoeForCausalLM`).
@@ -106,8 +102,6 @@ def register_models() -> None:
     ModelRegistry.register_model("Olmo35ForCausalLM", _OLMO35_MODEL)
     ModelRegistry.register_model("Olmo3MoeForCausalLM", _OLMO35_MODEL)
     MODELS_CONFIG_MAP["KimiK3ForConditionalGeneration"] = _TPUKimiK3Config
-    MODELS_CONFIG_MAP["Qwen4ExpForCausalLM"] = TPUQwen4ExpConfig
-    MODELS_CONFIG_MAP["Qwen4ExpForConditionalGeneration"] = TPUQwen4ExpConfig
     # Qwen4-MoE checkpoints have the Qwen4Exp architecture under new names.
     register_qwen4_moe_hf_config()
     for architecture in QWEN4_MOE_ARCHITECTURES:
