@@ -222,3 +222,56 @@ def test_scheduler_installs_contiguous_alloc_only_when_asked(factor):
     pool = BlockPool(num_gpu_blocks=16, enable_caching=True, hash_block_size=16)
     s.bind_gpu_block_pool(pool)
     assert getattr(pool, "_tpu_contiguous_alloc", False) == (factor == 3)
+
+
+# The served c32 command's additions (~/modfold/mmx/a2_cmd_changes.md shape).
+_SERVED = {
+    "host_order_dma": True,
+    "contiguous_alloc_scan_factor": 3,
+    "max_inflight_load_mib": 128,
+    "max_inflight_store_mib": 16,
+    "max_inflight_load_runs": 12,
+    "lru_refresh": 2,
+    "touch_on_finish": True,
+    "flush_real_reuse": True,
+    "staged_rescue": True,
+    "staged_rescue_split": True,
+}
+
+
+def test_spec_parses_the_keys_and_hands_them_to_the_manager():
+    from unittest.mock import MagicMock, patch
+
+    from vllm_torchtpu.offload import raiden_store as rs
+
+    vllm_config = MagicMock()
+    vllm_config.model_config.is_hybrid = False
+    kv_cache_config = MagicMock()
+    kv_cache_config.kv_cache_groups = []
+    config = MagicMock()
+    config.cache.blocks_per_chunk = 1
+    config.parallel.dcp_size = 1
+    config.parallel.pcp_size = 1
+    config.parallel.world_size = 1
+    config.parallel.pp_size = 1
+    config.extra_config = {"cpu_bytes_to_use": 1 << 30, **_SERVED}
+    config.worker_kv_bytes_per_block = 1 << 20
+    config.groups = []
+    with (
+        patch.object(
+            rs, "resolve_kernel_geometry", return_value=(16, (1, 1), None, 16)
+        ),
+        patch.object(rs, "resolve_block_major_contract", return_value=None),
+        patch.object(rs, "derive_offload_namespace", return_value=b"ns"),
+    ):
+        spec = rs.TPURaidenStoreOffloadingSpec(config, vllm_config, kv_cache_config)
+    assert spec.host_store == HostStoreTuning(**_SERVED)
+    with patch.object(rs, "RaidenOffloadingManager") as manager_cls:
+        spec.get_manager()
+    kwargs = manager_cls.call_args.kwargs
+    sub_block = spec._sub_block_bytes
+    assert kwargs["host_order_dma"] is True
+    assert kwargs["lru_refresh_on_store"] is True
+    assert kwargs["max_inflight_load_sub_blocks"] == (128 << 20) // sub_block
+    assert kwargs["max_inflight_store_sub_blocks"] == (16 << 20) // sub_block
+    assert kwargs["max_inflight_load_runs"] == 12
