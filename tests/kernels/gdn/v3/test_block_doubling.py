@@ -132,11 +132,12 @@ class BlockDoublingComputeTest(parameterized.TestCase):
                     mode=config.GDNPrefillMode.SEQUENTIAL,
                 ),
             )
+            outs_by_mode: dict[config.GDNPrefillMode, jax.Array] = {}
             for mode, max_rel in (
                 (config.GDNPrefillMode.BLOCK_DOUBLING_BF16, 1.5e-2),
                 (config.GDNPrefillMode.BLOCK_DOUBLING_FP8, 10.0 ** (-30.0 / 20.0)),
             ):
-                out, state = compute_gdn.chunked_gdn_per_seq(
+                out, state = block_doubling.run_chunk_per_seq(
                     q,
                     k,
                     v,
@@ -145,6 +146,8 @@ class BlockDoublingComputeTest(parameterized.TestCase):
                     state_prev,
                     _make_cfg(n_kq=n_kq, n_v=n_v, chunk=chunk, mode=mode),
                 )
+                assert out is not None and state is not None
+                outs_by_mode[mode] = out
                 self.assertTrue(bool(jnp.all(jnp.isfinite(out))))
                 self.assertTrue(bool(jnp.all(jnp.isfinite(state))))
                 out_err = _rel_l2(ref_out, out)
@@ -153,6 +156,14 @@ class BlockDoublingComputeTest(parameterized.TestCase):
                 self.assertGreater(out_err, 0.0)
                 self.assertLessEqual(out_err, max_rel)
                 self.assertLessEqual(state_err, max_rel)
+            # Confirm FP8 mode ran a distinct quantized path rather than BF16.
+            self.assertGreater(
+                _rel_l2(
+                    outs_by_mode[config.GDNPrefillMode.BLOCK_DOUBLING_BF16],
+                    outs_by_mode[config.GDNPrefillMode.BLOCK_DOUBLING_FP8],
+                ),
+                0.0,
+            )
 
     @parameterized.named_parameters(
         dict(testcase_name="streamed_16_heads_bf16_out", n_kq=2, n_v=16, out_bytes=2),

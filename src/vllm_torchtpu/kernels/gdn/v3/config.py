@@ -38,7 +38,7 @@ class AttentionMode(enum.StrEnum):
 class GDNPrefillMode(enum.StrEnum):
     """Solver of the chunked GDN prefill recurrence."""
 
-    # Default chunked kernel (sequential triangular solve).
+    # GDNConfig fallback chunked kernel (sequential triangular solve).
     SEQUENTIAL = enum.auto()
     # Schur block doubling with 16-bit matrix-unit (MXU) operands.
     BLOCK_DOUBLING_BF16 = enum.auto()
