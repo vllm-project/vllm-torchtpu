@@ -89,8 +89,10 @@ python3 scripts/vllm/benchmarking/check_regression.py \
 
 `baselines/perf/<chip>/roofline_targets.json` (for example
 `baselines/perf/v7x/roofline_targets.json`) holds modeled output throughput per
-physical chip. Its `targets` map has one entry per modeled config: the
-`num_chips` it was modeled on, and for each cell an
+physical chip, generated from `vllm_torchtpu.roofline` by
+`scripts/vllm/benchmarking/generate_roofline_targets.py` (run with `--check` to
+verify the checked-in file is up to date). Its `targets` map has one entry per
+modeled config: the `num_chips` it was modeled on, and for each cell an
 `output_token_throughput_per_chip` and a `status` (`ok`, `unverified` or `oom`;
 `ok` when absent). Its `not_modeled` map names the configs that the model does
 not cover, each with a `reason` and an optional `detail`. A config cannot
@@ -102,25 +104,24 @@ optional, so one run can check the baseline, print the report, or do both. The
 report is advisory: a ratio never changes the exit code.
 
 - The measured value is the cell's `output_throughput` divided by the physical
-  chip count. That count is `--chips <N>`, or `--prefill-chips <P>` plus
-  `--decode-chips <D>` for disaggregated serving, or else the config's
-  `num_chips`. When an explicit chip count differs from the modeled
-  `num_chips`, a `NOTE:` line is printed to stderr.
+  chip count (`--chips <N>`, or else the config's `num_chips`). When an explicit
+  chip count differs from the modeled `num_chips`, a `NOTE:` line is printed to
+  stderr.
 - A cell whose target has `status` `unverified` is marked
   `ADVISORY (unverified)`.
 - A measured cell is listed as `SKIP` when the config has no target for it,
   when its target has `status` `oom`, or when its result has a missing,
   negative, or non-finite `output_throughput`. A target cell that was not
   measured is not listed.
-- A config under `not_modeled` prints its reason instead of a table. Such a
+- A config under `not_modeled`, or not listed in either map, prints a
+  not-modeled note instead of a table and keeps the baseline exit code. Such a
   run needs no result files unless `--baseline` is also given.
 
-The run exits `2` when the targets file is malformed, when the config is in
-neither map, when a chip flag is invalid, when no chip count is known, or when
-a modeled config's results directory has no `isl*_osl*_c*.json` files.
-`--roofline-targets` needs `--config-name`, and `--config-name` and the chip
-flags need `--roofline-targets`. All five flags are usage errors outside perf
-check mode.
+The run exits `2` when the targets file is malformed, when `--chips` is invalid,
+when no chip count is known, or when a modeled config's results directory has no
+`isl*_osl*_c*.json` files. `--roofline-targets` needs `--config-name`, and
+`--config-name` and `--chips` need `--roofline-targets`. All three flags are
+usage errors outside perf check mode.
 
 ```bash
 python3 scripts/vllm/benchmarking/check_regression.py \

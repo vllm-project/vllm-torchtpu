@@ -538,8 +538,6 @@ def _run_perf_check(
         for flag, value in (
             ("--config-name", args.config_name),
             ("--chips", args.chips),
-            ("--prefill-chips", args.prefill_chips),
-            ("--decode-chips", args.decode_chips),
         ):
             if value is not None:
                 parser.error(f"{flag} requires --roofline-targets")
@@ -550,9 +548,7 @@ def _run_perf_check(
     resolved_roofline: roofline_gate.ResolvedRoofline | None = None
     try:
         if args.roofline_targets is not None:
-            chips = roofline_gate.resolve_physical_chips(
-                args.chips, args.prefill_chips, args.decode_chips
-            )
+            chips = roofline_gate.resolve_physical_chips(args.chips)
             roofline = roofline_gate.load_roofline_targets(args.roofline_targets)
             not_modeled, resolved_roofline = roofline_gate.resolve_roofline_config(
                 roofline, args.config_name, chips

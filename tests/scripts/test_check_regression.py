@@ -13,6 +13,7 @@
 # limitations under the License.
 """Unit tests for scripts/vllm/benchmarking/check_regression.py."""
 
+import builtins
 import importlib.util
 import json
 import math
@@ -40,6 +41,7 @@ if str(_SCRIPT.parent) not in sys.path:
     sys.path.insert(0, str(_SCRIPT.parent))
 
 import baseline_policy  # noqa: E402
+import generate_roofline_targets  # noqa: E402
 import roofline_gate  # noqa: E402
 
 _BASELINE_DIR = (
@@ -1183,8 +1185,6 @@ _ROOFLINE_FLAGS = [
     ["--roofline-targets", "targets.json"],
     ["--config-name", "some-config"],
     ["--chips", "4"],
-    ["--prefill-chips", "2"],
-    ["--decode-chips", "2"],
 ]
 
 
@@ -1454,6 +1454,7 @@ def roofline_run(tmp_path, monkeypatch, capsys):
 def test_shipped_roofline_targets_are_well_formed():
     # Loading validates every cell's status and throughput.
     targets = roofline_gate.load_roofline_targets(_ROOFLINE_TARGETS_PATH)
+    raw = baseline_policy.load_json_object(_ROOFLINE_TARGETS_PATH)
     assert targets.targets
     bad_keys = [
         (name, key)
@@ -1467,6 +1468,146 @@ def test_shipped_roofline_targets_are_well_formed():
     configs = _BASELINE_DIR.parents[1] / "configs"
     names = [*targets.targets, *targets.not_modeled]
     assert [n for n in names if not (configs / f"{n}.sh").is_file()] == []
+
+    # Every v7x target must match its shell config's TP/DP device count,
+    # half-as-many physical chips, and exact ISL:OSL x concurrency grid.
+    for name, entry in raw["targets"].items():
+        cfg = generate_roofline_targets.parse_benchmark_config(configs / f"{name}.sh")
+        expected_devices = cfg.tp * cfg.dp
+        assert entry["num_devices"] == expected_devices
+        assert expected_devices % 2 == 0
+        assert entry["num_chips"] == expected_devices // 2
+        assert entry["sharding"]["tp"] == cfg.tp
+        assert entry["sharding"]["dp"] == cfg.dp
+        assert set(entry["cells"].keys()) == set(cfg.expected_cell_keys)
+        for cell in entry["cells"].values():
+            if cell["status"] != "oom":
+                assert cell["schedule"] in ("mixed_pass", "serialized")
+                assert isinstance(cell["binding"], str) and cell["binding"]
+                for legacy_key in (
+                    "tpot_ms",
+                    "ttft_ms",
+                    "decode_bound",
+                    "prefill_bound",
+                ):
+                    assert legacy_key not in cell
+        if cfg.random_range_ratio > 0.0:
+            params = {a["parameter"] for a in entry["assumptions"]}
+            assert "request_length_distribution" in params
+
+    # PallasAttentionBackend pads 1 FP8 KV head per rank from 2 to 4 vectors,
+    # so both c512 cells on tp8-dp1 need 67.5 GiB KV beside weights and OOM.
+    tp8_cells = raw["targets"]["qwen3.5-397b-fp8-tp8-dp1-ep"]["cells"]
+    for key in ("isl1024_osl8192_c512", "isl8192_osl1024_c512"):
+        assert tp8_cells[key]["kv_cache_gib"] == pytest.approx(67.5)
+        assert tp8_cells[key]["status"] == "oom"
+
+
+def test_shipped_roofline_targets_match_generator(tmp_path, capsys):
+    ret = generate_roofline_targets.main(
+        ["--check", "--output", str(_ROOFLINE_TARGETS_PATH)]
+    )
+    captured = capsys.readouterr()
+    assert ret == 0, captured.err
+    assert "OK:" in captured.out
+
+    # --check must fail when the file drifts from generated targets.
+    stale = tmp_path / "stale.json"
+    stale.write_text("{}\n", encoding="utf-8")
+    assert generate_roofline_targets.main(["--check", "--output", str(stale)]) == 1
+    assert "out of date" in capsys.readouterr().err
+
+    # Pallas KV page sizing pads 1 FP8 KV head (2 vectors) up to 4 vectors,
+    # matching the 2-head FP8 page size (262144 bytes per 256-token page).
+    assert (
+        generate_roofline_targets._pallas_kv_page_size_bytes(
+            "gqa",
+            block_size=256,
+            num_kv_heads=1,
+            head_size=256,
+            cache_dtype_str="fp8",
+        )
+        == 262144
+    )
+    assert (
+        generate_roofline_targets._pallas_kv_page_size_bytes(
+            "mla",
+            block_size=1024,
+            num_kv_heads=1,
+            head_size=576,
+            cache_dtype_str="fp8",
+        )
+        == 655360
+    )
+    assert (
+        generate_roofline_targets._pallas_kv_page_size_bytes(
+            "indexer",
+            block_size=1024,
+            num_kv_heads=1,
+            head_size=128,
+            cache_dtype_str="auto",
+        )
+        == 135168
+    )
+
+
+def test_pallas_kv_page_size_bytes_falls_back_when_torch_missing(monkeypatch):
+    real_import = builtins.__import__
+
+    def _missing_pkg(pkg_name: str):
+        def _fake_import(name, globals=None, locals=None, fromlist=(), level=0):
+            if name == "vllm_torchtpu.layers.adapter.attention":
+                raise ModuleNotFoundError(
+                    f"No module named {pkg_name!r}", name=pkg_name
+                )
+            return real_import(name, globals, locals, fromlist, level)
+
+        return _fake_import
+
+    monkeypatch.delitem(
+        sys.modules, "vllm_torchtpu.layers.adapter.attention", raising=False
+    )
+    monkeypatch.setattr(builtins, "__import__", _missing_pkg("torch"))
+    assert (
+        generate_roofline_targets._pallas_kv_page_size_bytes(
+            "gqa",
+            block_size=256,
+            num_kv_heads=1,
+            head_size=256,
+            cache_dtype_str="fp8",
+        )
+        == 262144
+    )
+    assert (
+        generate_roofline_targets._pallas_kv_page_size_bytes(
+            "mla",
+            block_size=1024,
+            num_kv_heads=1,
+            head_size=576,
+            cache_dtype_str="fp8",
+        )
+        == 655360
+    )
+    assert (
+        generate_roofline_targets._pallas_kv_page_size_bytes(
+            "indexer",
+            block_size=1024,
+            num_kv_heads=1,
+            head_size=128,
+            cache_dtype_str="auto",
+        )
+        == 135168
+    )
+
+    monkeypatch.setattr(builtins, "__import__", _missing_pkg("unexpected_dep"))
+    with pytest.raises(ModuleNotFoundError, match="unexpected_dep"):
+        generate_roofline_targets._pallas_kv_page_size_bytes(
+            "gqa",
+            block_size=256,
+            num_kv_heads=1,
+            head_size=256,
+            cache_dtype_str="fp8",
+        )
 
 
 def test_cli_perf_roofline_reports_each_measured_cell(roofline_run, tmp_path):
@@ -1533,14 +1674,6 @@ def test_cli_perf_roofline_skips_negative_and_non_finite_throughput(
             "40.00%",
             "NOTE: using 8 chips (modeled on 4 chips)\n",
         ),
-        (
-            "cfg",
-            ["--prefill-chips", "2", "--decode-chips", "8"],
-            10,
-            "320.00",
-            "32.00%",
-            "NOTE: using 10 chips (modeled on 4 chips)\n",
-        ),
         ("cfg-no-chips", ["--chips", "2"], 2, "1600.00", "160.00%", ""),
     ],
 )
@@ -1557,28 +1690,69 @@ def test_cli_perf_roofline_chip_count(
     )
 
 
-def test_cli_perf_roofline_not_modeled_needs_no_results(
-    roofline_run, tmp_path, monkeypatch
+@pytest.mark.parametrize(
+    ("config", "expected_note"),
+    [
+        (
+            "cfg-1p1d",
+            "\n## Roofline speed check (`cfg-1p1d`: not modeled)\n\n"
+            "NOTE: `cfg-1p1d` is not modeled in roofline targets"
+            " (disaggregated: No model.)\n\n",
+        ),
+        (
+            "nope",
+            "\n## Roofline speed check (`nope`: not modeled)\n\n"
+            "NOTE: `nope` is not modeled in roofline targets"
+            " (not_listed: Config is not listed in roofline targets.)\n\n",
+        ),
+    ],
+)
+def test_cli_perf_roofline_not_modeled_and_unlisted(
+    roofline_run, tmp_path, monkeypatch, config, expected_note
 ):
-    note = (
-        "\n## Roofline speed check (`cfg-1p1d`: not modeled)\n\n"
-        "NOTE: `cfg-1p1d` is not modeled in roofline targets"
-        " (disaggregated: No model.)\n\n"
-    )
     empty_dir = tmp_path / "empty"
-    empty_dir.mkdir()
-    # Not-modeled-only skips load_perf_results completely.
+    empty_dir.mkdir(exist_ok=True)
+    # Without --baseline, a not-modeled or unlisted config skips load_perf_results.
     with monkeypatch.context() as mp:
         mp.setattr(
             check_regression,
             "load_perf_results",
             lambda _d: pytest.fail("load_perf_results should not run"),
         )
-        assert roofline_run("cfg-1p1d", results=empty_dir) == (
+        assert roofline_run(config, results=empty_dir) == (
             0,
-            note + _ROOFLINE_PASS,
+            expected_note + _ROOFLINE_PASS,
             "",
         )
+
+    # With --baseline, an empty results directory must still exit 2.
+    baseline_file = tmp_path / "perf.baseline.json"
+    baseline_file.write_text(
+        json.dumps({"isl1024_osl1024_c1": {"output_token_throughput": 3200.0}})
+    )
+    assert roofline_run(
+        config, "--baseline", str(baseline_file), results=empty_dir
+    ) == (
+        2,
+        "",
+        f"ERROR: no isl*_osl*_c*.json files found in {empty_dir}\n",
+    )
+
+    # With --baseline and valid results, check_perf runs and prints the
+    # regression table alongside the not-modeled note, preserving the exit code.
+    ret, out, err = roofline_run(config, "--baseline", str(baseline_file))
+    assert (ret, err) == (0, "")
+    assert out.startswith("\n## Perf regression check (tolerance: 5.00%)\n")
+    assert out.endswith(expected_note + "PASS: all gated metrics within tolerance.\n")
+
+    baseline_file.write_text(
+        json.dumps({"isl1024_osl1024_c1": {"output_token_throughput": 4000.0}})
+    )
+    ret, out, err = roofline_run(config, "--baseline", str(baseline_file))
+    assert (ret, err) == (1, "FAILED: 1 metric(s) regressed beyond 5.00%\n")
+    assert out.startswith("\n## Perf regression check (tolerance: 5.00%)\n")
+    assert out.endswith(expected_note)
+
     # A modeled config has a table to fill, so it needs result files.
     assert roofline_run("cfg", results=empty_dir) == (
         2,
@@ -1590,38 +1764,13 @@ def test_cli_perf_roofline_not_modeled_needs_no_results(
 @pytest.mark.parametrize(
     ("config", "flags", "error"),
     [
-        ("nope", [], "config 'nope' not found in roofline targets"),
         (
             "cfg-no-chips",
             [],
             "chip count required for roofline check of 'cfg-no-chips'",
         ),
         ("cfg", ["--chips", "0"], "--chips must be a positive integer, got 0"),
-        (
-            "cfg",
-            ["--prefill-chips", "-1", "--decode-chips", "2"],
-            "--prefill-chips must be a positive integer, got -1",
-        ),
-        (
-            "cfg",
-            ["--prefill-chips", "2", "--decode-chips", "0"],
-            "--decode-chips must be a positive integer, got 0",
-        ),
-        (
-            "cfg",
-            ["--prefill-chips", "2"],
-            "--prefill-chips and --decode-chips must be provided together",
-        ),
-        (
-            "cfg",
-            ["--decode-chips", "2"],
-            "--prefill-chips and --decode-chips must be provided together",
-        ),
-        (
-            "cfg",
-            ["--chips", "4", "--prefill-chips", "2", "--decode-chips", "2"],
-            "--chips cannot be combined with --prefill-chips/--decode-chips",
-        ),
+        ("cfg", ["--chips", "-2"], "--chips must be a positive integer, got -2"),
     ],
 )
 def test_cli_perf_roofline_setup_errors_exit_2_before_any_table(

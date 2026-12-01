@@ -29,9 +29,7 @@ if _SCRIPT_DIR not in sys.path:
 import baseline_policy  # noqa: E402
 
 ROOFLINE_CELL_STATUSES = ("ok", "unverified", "oom")
-ROOFLINE_ARG_NAMES = frozenset(
-    {"roofline_targets", "config_name", "chips", "prefill_chips", "decode_chips"}
-)
+ROOFLINE_ARG_NAMES = frozenset({"roofline_targets", "config_name", "chips"})
 
 
 def add_roofline_args(parser: argparse.ArgumentParser) -> None:
@@ -52,19 +50,6 @@ def add_roofline_args(parser: argparse.ArgumentParser) -> None:
         default=None,
         help="Physical chips serving the run, for --roofline-targets. "
         "Default: the config's num_chips in that file.",
-    )
-    parser.add_argument(
-        "--prefill-chips",
-        type=int,
-        default=None,
-        help="Physical prefill chips of a disaggregated run; give it with "
-        "--decode-chips instead of --chips.",
-    )
-    parser.add_argument(
-        "--decode-chips",
-        type=int,
-        default=None,
-        help="Physical decode chips of a disaggregated run.",
     )
 
 
@@ -113,24 +98,10 @@ def positive_int(value: Any, name: str) -> int:
     return value
 
 
-def resolve_physical_chips(
-    chips: int | None, prefill_chips: int | None, decode_chips: int | None
-) -> int | None:
-    """Total physical chips from --chips or --prefill-chips plus --decode-chips."""
+def resolve_physical_chips(chips: int | None) -> int | None:
+    """Validate and return the physical chip count from --chips."""
     if chips is not None:
         positive_int(chips, "--chips")
-    if prefill_chips is not None:
-        positive_int(prefill_chips, "--prefill-chips")
-    if decode_chips is not None:
-        positive_int(decode_chips, "--decode-chips")
-    if (prefill_chips is None) != (decode_chips is None):
-        raise ValueError("--prefill-chips and --decode-chips must be provided together")
-    if chips is not None and prefill_chips is not None:
-        raise ValueError(
-            "--chips cannot be combined with --prefill-chips/--decode-chips"
-        )
-    if prefill_chips is not None and decode_chips is not None:
-        return prefill_chips + decode_chips
     return chips
 
 
@@ -213,7 +184,13 @@ def resolve_roofline_config(
     if not_modeled is not None:
         return not_modeled, None
     if config_name not in roofline.targets:
-        raise ValueError(f"config {config_name!r} not found in roofline targets")
+        return (
+            NotModeledEntry(
+                reason="not_listed",
+                detail="Config is not listed in roofline targets.",
+            ),
+            None,
+        )
     target = roofline.targets[config_name]
     num_chips = chips if chips is not None else target.num_chips
     if num_chips is None:
