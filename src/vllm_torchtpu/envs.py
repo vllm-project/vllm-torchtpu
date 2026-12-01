@@ -216,6 +216,7 @@ if TYPE_CHECKING:
     VLLM_TPU_SEGMENT_TOKENIZE_VERIFY: bool = False
     VLLM_TPU_ENVS_FREEZE: bool = False
     VLLM_TPU_GIL_SWITCH_INTERVAL_US: int = 0
+    VLLM_TPU_LOG_POST_WARMUP_COMPILES: bool = False
 
 
 def env_with_choices(
@@ -1371,6 +1372,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (the step thread behind a host-side helper) take it sooner.
     "VLLM_TPU_GIL_SWITCH_INTERVAL_US": env_nonnegative_int(
         "VLLM_TPU_GIL_SWITCH_INTERVAL_US", 0
+    ),
+    # Log one WARNING per torch.compile compile after warmup (runner/compile_watch.py).
+    "VLLM_TPU_LOG_POST_WARMUP_COMPILES": env_bool(
+        "VLLM_TPU_LOG_POST_WARMUP_COMPILES", default=False
     ),
 }
 

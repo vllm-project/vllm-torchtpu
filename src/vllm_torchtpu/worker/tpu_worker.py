@@ -944,6 +944,11 @@ class TPUWorker(WorkerBase):
         freeze_gc_heap()
         maybe_attach_gc_debug_callback()
         _release_free_host_heap()
+        from vllm_torchtpu.runner.compile_watch import (
+            install_post_warmup_compile_log,
+        )
+
+        install_post_warmup_compile_log()
         if cpu_pinning.enabled(self.vllm_config):
             if self.parallel_config.numa_bind:
                 # The user bound the worker with --numa-bind; keep that.
