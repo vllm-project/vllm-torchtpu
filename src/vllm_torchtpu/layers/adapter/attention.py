@@ -178,6 +178,18 @@ def sparse_mla_sc_gather_ring(vllm_config: VllmConfig | None) -> bool:
     return value
 
 
+def merge_model_kv_cache_dtypes() -> None:
+    """Add the --kv-cache-dtype values model directories registered
+    (`vllm_torchtpu.kv_cache_dtypes`) with their storage dtypes."""
+    from vllm_torchtpu import kv_cache_dtypes
+
+    for name, dtype in kv_cache_dtypes.storage_dtypes().items():
+        TPU_STR_DTYPE_TO_TORCH_DTYPE.setdefault(name, getattr(torch, dtype))
+
+
+merge_model_kv_cache_dtypes()
+
+
 def _is_fp8_kv_cache_dtype(cache_dtype_str: str) -> bool:
     return cache_dtype_str.lower().strip() in frozenset(("fp8", "fp8_e4m3", "fp8_e5m2"))
 
