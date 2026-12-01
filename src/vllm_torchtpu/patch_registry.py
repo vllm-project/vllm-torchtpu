@@ -99,6 +99,12 @@ PATCHES = (
     Patch("vllm_torchtpu:_patch_sequence_parallel_moe_admission", _ACTIVE),
     Patch("vllm_torchtpu:_patch_expert_map_host_lookup", _ACTIVE),
     Patch("vllm_torchtpu:_patch_moe_explicit_pcp_collectives", _ACTIVE),
+    # API server: reasoning token count without the tool re-parse
+    # (VLLM_TPU_REASONING_COUNT_SKIP_TOOLS, off by default).
+    Patch(
+        "vllm_torchtpu.core.reasoning_count_patch:patch_reasoning_count_skip_tools",
+        _ACTIVE,
+    ),
     # KV cache, scheduling, and offloading.
     Patch("vllm_torchtpu:_patch_vllm_compact_mamba_streaming_input", _ACTIVE),
     Patch(

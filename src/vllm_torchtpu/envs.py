@@ -208,6 +208,7 @@ if TYPE_CHECKING:
     VLLM_TPU_MEGAKERNEL: str = ""
     VLLM_TPU_EXPERIMENTAL_USE_RUST: bool = False
     VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY: str = ""
+    VLLM_TPU_REASONING_COUNT_SKIP_TOOLS: bool = False
 
 
 def env_with_choices(
@@ -1327,6 +1328,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # When unset, rvllm is looked up on PATH.
     "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY": env_str(
         "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY", default=""
+    ),
+    # API server: count a streamed response's reasoning tokens without
+    # re-parsing its tool calls (core/reasoning_count_patch.py). The full
+    # re-parse is quadratic in tool-argument length and freezes the server.
+    "VLLM_TPU_REASONING_COUNT_SKIP_TOOLS": env_bool(
+        "VLLM_TPU_REASONING_COUNT_SKIP_TOOLS"
     ),
 }
 
