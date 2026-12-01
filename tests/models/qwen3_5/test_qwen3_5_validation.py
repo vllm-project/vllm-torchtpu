@@ -100,6 +100,60 @@ def test_point_env_values_are_accepted_by_this_tree(path, monkeypatch):
                     pytest.fail(f"{leg_name}: {name}={value!r} is rejected: {e}")
 
 
+# A GDN head geometry before the TP split (Qwen3.5-397B-A17B's linear
+# attention); the manifest's checks below do not depend on its values.
+GDN_HEADS = {"key_heads": 16, "value_heads": 64, "key_dim": 128, "value_dim": 128}
+
+
+def _flag(args: list[str], name: str, default: str) -> str:
+    return args[args.index(name) + 1] if name in args else default
+
+
+@pytest.mark.parametrize("path", POINTS, ids=lambda p: p.stem)
+def test_raiden_legs_pass_this_trees_pool_manifest(path, monkeypatch):
+    """Every point leg runs Raiden pool admission, which builds the pool
+    manifest at startup, and this tree's manifest refuses some values that
+    envs.py accepts (TPU_GDN_CONV_QK_PAIR_LAYOUT). With the leg's env minus
+    its not_yet_supported values, the real GDN conv-region builder must take
+    the leg's geometry, so a refused value is listed, not run."""
+    from vllm_torchtpu.distributed.kv_transfer.raiden import pool_manifest
+
+    entry = _load(path)
+    pending = entry.get("not_yet_supported", {})
+    admitted = []
+    for leg_name, leg in entry["legs"].items():
+        skipped = pending.get(leg_name, {})
+        with monkeypatch.context() as m:
+            m.delenv("TPU_GDN_CONV_QK_PAIR_LAYOUT", raising=False)
+            for name, value in leg["env"].items():
+                if name in skipped:
+                    m.delenv(name, raising=False)
+                else:
+                    m.setenv(name, value)
+            if not (
+                envs.TPU_USE_RAIDEN_KV_CACHE_MANAGER
+                and envs.TPU_RAIDEN_QWEN35_ADMISSION
+            ):
+                continue
+            admitted.append(leg_name)
+            tp = int(_flag(leg["serve_args"], "--tensor-parallel-size", "1"))
+            geometry = pool_manifest.GdnHeadGeometry(
+                local_key_heads=GDN_HEADS["key_heads"] // tp,
+                local_value_heads=GDN_HEADS["value_heads"] // tp,
+                key_head_dim=GDN_HEADS["key_dim"],
+                value_head_dim=GDN_HEADS["value_dim"],
+            )
+            try:
+                pool_manifest._gdn_conv_regions(
+                    conv_shape=(1, geometry.conv_kernel_size - 1, geometry.conv_dim),
+                    itemsize=4,
+                    geometry=geometry,
+                )
+            except pool_manifest.ManifestError as e:
+                pytest.fail(f"{leg_name}: the pool manifest refuses the leg: {e}")
+    assert admitted == ["prefill", "decode"]
+
+
 @pytest.mark.parametrize("path", POINTS + GATES, ids=lambda p: p.stem)
 def test_entries_carry_no_internal_references(path):
     text = path.read_text()

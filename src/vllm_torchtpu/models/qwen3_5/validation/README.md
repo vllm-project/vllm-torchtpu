@@ -55,7 +55,9 @@ A value that this tree cannot run yet is kept as the record run used it and
 listed under `not_yet_supported`, per leg, with what it needs: a capability
 this tree lacks, or a file it does not ship (p01's permutation table); the
 change that adds the capability removes it from that list. The entry tests
-check that this tree's `envs.py` accepts every other environment value. A leg
+check that this tree's `envs.py` accepts every other environment value, and
+that the Raiden pool manifest each leg builds at startup accepts them: it
+refuses `TPU_GDN_CONV_QK_PAIR_LAYOUT`, so both legs list that variable. A leg
 run here without the listed values uses fused EP MoE v2 and main's
 permutation placement, so the `record` numbers are not expected to
 reproduce on this tree. The record run's TP8 + DCP4 decode legs also took
