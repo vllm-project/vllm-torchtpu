@@ -1,0 +1,359 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""The served reference config's environment variables that experimental
+code reads (lead decision 7: moved code keeps its env reads on this branch).
+
+Generated from the reference ``vllm_torchtpu/envs.py``: same names, parsers and
+defaults, read lazily on attribute access like the shared ``envs`` module.
+"""
+
+import os
+from collections.abc import Callable
+from typing import Any
+
+from vllm_torchtpu.logger import init_logger
+
+logger = init_logger(__name__)
+
+def env_with_choices(
+    env_name: str,
+    default: str | None,
+    choices: list[str] | Callable[[], list[str]],
+    case_sensitive: bool = True,
+) -> Callable[[], str | None]:
+    """
+    Create a lambda that validates environment variable against allowed choices
+
+    Args:
+        env_name: Name of the environment variable
+        default: Default value if not set (can be None)
+        choices: List of valid string options or callable that returns list
+        case_sensitive: Whether validation should be case sensitive
+
+    Returns:
+        Lambda function for environment_variables dict
+    """
+
+    def _get_validated_env() -> str | None:
+        value = os.getenv(env_name)  # experimental-env-read: served reference flags
+        if value is None:
+            return default
+
+        # Resolve choices if it's a callable (for lazy loading)
+        actual_choices = choices() if callable(choices) else choices
+
+        if not case_sensitive:
+            check_value = value.lower()
+            check_choices = [choice.lower() for choice in actual_choices]
+        else:
+            check_value = value
+            check_choices = actual_choices
+
+        if check_value not in check_choices:
+            raise ValueError(
+                f"Invalid value '{value}' for {env_name}. "
+                f"Valid options: {actual_choices}."
+            )
+
+        return value
+
+    return _get_validated_env
+
+
+_TRUE_STRINGS = ("true", "1", "yes", "on")
+_FALSE_STRINGS = ("false", "0", "no", "off")
+DEFAULT_INDEXER_KV_CACHE_MODE = "sal"
+
+
+def env_bool(env_name: str, default: bool = False) -> Callable[[], bool]:
+    """
+    Accepts numeric strings ("0", "1"), boolean strings ("true", "false"),
+    and the yes/no and on/off spellings, in any case. Anything else raises:
+    a misspelled flag is a launch-script bug, and silently falling back to
+    the default hides it until someone wonders why the knob did nothing.
+    """
+
+    def _get_bool_env() -> bool:
+        value = os.getenv(env_name)  # experimental-env-read: served reference flags
+        if value is None or value.strip() == "":
+            return default
+
+        value_lower = value.strip().lower()
+        if value_lower in _TRUE_STRINGS:
+            return True
+        if value_lower in _FALSE_STRINGS:
+            return False
+        raise ValueError(
+            f"Invalid boolean value '{value}' for {env_name}. "
+            f"Valid options: {_TRUE_STRINGS + _FALSE_STRINGS} "
+            f"(any case)."
+        )
+
+    return _get_bool_env
+
+
+def env_int(env_name: str, default: int) -> Callable[[], int]:
+    """Integer knob with a default. An unparseable value raises rather than
+    falling back, for the same reason as ``env_bool``."""
+
+    def _get_int_env() -> int:
+        value = os.getenv(env_name)  # experimental-env-read: served reference flags
+        if value is None or value.strip() == "":
+            return default
+        try:
+            return int(value)
+        except ValueError as exc:
+            raise ValueError(
+                f"Invalid value '{value}' for {env_name}: must be an integer."
+            ) from exc
+
+    return _get_int_env
+
+
+def env_nonnegative_int(env_name: str, default: int) -> Callable[[], int]:
+    """Integer knob that must not be negative.
+
+    Pool sizes and slot counts use this. A negative value is rejected rather
+    than clamped: it reaches ``ThreadPoolExecutor(max_workers=...)`` and
+    similar, where silently substituting the default hides the typo and the
+    process runs with a pool size nobody asked for.
+    """
+    parse_int = env_int(env_name, default)
+
+    def _get_nonnegative_int_env() -> int:
+        value = parse_int()
+        if value < 0:
+            raise ValueError(f"Invalid value '{value}' for {env_name}: must be >= 0.")
+        return value
+
+    return _get_nonnegative_int_env
+
+
+def env_float(env_name: str, default: float) -> Callable[[], float]:
+    """Float knob with a default. An unparseable value raises."""
+
+    def _get_float_env() -> float:
+        value = os.getenv(env_name)  # experimental-env-read: served reference flags
+        if value is None or value.strip() == "":
+            return default
+        try:
+            return float(value)
+        except ValueError as exc:
+            raise ValueError(
+                f"Invalid value '{value}' for {env_name}: must be a number."
+            ) from exc
+
+    return _get_float_env
+
+
+def env_str(env_name: str, default: str) -> Callable[[], str]:
+    """String knob with a default, surrounding whitespace stripped."""
+
+    def _get_str_env() -> str:
+        value = os.getenv(env_name)  # experimental-env-read: served reference flags
+        if value is None:
+            return default
+        return value.strip()
+
+    return _get_str_env
+
+
+def env_optional_bool(env_name: str) -> Callable[[], bool | None]:
+    """
+    Same parsing as ``env_bool``, but an unset variable reads as ``None`` so
+    callers can tell "explicitly disabled" from "not configured".
+    """
+    parse_bool = env_bool(env_name)
+
+    def _get_optional_bool_env() -> bool | None:
+        if not os.getenv(env_name):  # experimental-env-read: served reference flags
+            return None
+        return parse_bool()
+
+    return _get_optional_bool_env
+
+
+def env_nonnegative_int_or_auto(env_name: str) -> Callable[[], int | None]:
+    """Size knob where unset, empty or ``auto`` (any case) reads as ``None``,
+    meaning the caller picks the value itself. Anything else must parse as
+    an integer that is not negative."""
+    parse_int = env_nonnegative_int(env_name, 0)
+
+    def _get_nonnegative_int_or_auto_env() -> int | None:
+        value = os.getenv(env_name)  # experimental-env-read: served reference flags
+        if value is None or value.strip().lower() in ("", "auto"):
+            return None
+        return parse_int()
+
+    return _get_nonnegative_int_or_auto_env
+
+
+def env_optional_int(env_name: str) -> Callable[[], int | None]:
+    """
+    Integer parsing where, like ``env_optional_bool``, an unset or empty
+    variable reads as ``None`` so callers can tell "explicitly set" from
+    "not configured".
+    """
+
+    def _get_optional_int_env() -> int | None:
+        value = os.getenv(env_name)  # experimental-env-read: served reference flags
+        if value is None or value == "":
+            return None
+        return int(value)
+
+    return _get_optional_int_env
+
+
+def env_positive_int_or_none(env_name: str) -> Callable[[], int | None]:
+    """Optional size knob that must be greater than zero when it is set.
+
+    Unset or empty reads as ``None``, meaning the feature is off.
+    """
+    parse_int = env_optional_int(env_name)
+
+    def _get_positive_int_or_none_env() -> int | None:
+        value = parse_int()
+        if value is not None and value <= 0:
+            raise ValueError(f"Invalid value '{value}' for {env_name}: must be > 0.")
+        return value
+
+    return _get_positive_int_or_none_env
+
+
+environment_variables: dict[str, Callable[[], Any]] = {
+    "VLLM_TPU_QSA_DCP_META_PARTITION": env_bool("VLLM_TPU_QSA_DCP_META_PARTITION"),
+    "VLLM_TPU_QSA_DCP_PREFILL_QUERY_BLOCK": env_nonnegative_int(
+        "VLLM_TPU_QSA_DCP_PREFILL_QUERY_BLOCK", 1024
+    ),
+    "VLLM_TPU_QSA_DCP_PREFILL_QUERY_TILE": env_nonnegative_int(
+        "VLLM_TPU_QSA_DCP_PREFILL_QUERY_TILE", 256
+    ),
+    "VLLM_TPU_QSA_DCP_SPLIT_LSE": env_bool("VLLM_TPU_QSA_DCP_SPLIT_LSE"),
+    "VLLM_TPU_QSA_DECODE_COMPACT_SCHEDULE": env_bool(
+        "VLLM_TPU_QSA_DECODE_COMPACT_SCHEDULE", default=False
+    ),
+    "VLLM_TPU_QSA_DECODE_FAST_FETCH": env_bool(
+        "VLLM_TPU_QSA_DECODE_FAST_FETCH", default=False
+    ),
+    "VLLM_TPU_QSA_DECODE_LEAN_FETCH": env_bool(
+        "VLLM_TPU_QSA_DECODE_LEAN_FETCH", default=False
+    ),
+    "VLLM_TPU_QSA_DECODE_RPA_BKV": env_nonnegative_int(
+        "VLLM_TPU_QSA_DECODE_RPA_BKV", 256
+    ),
+    "VLLM_TPU_QSA_DECODE_RPA_LANES": env_nonnegative_int(
+        "VLLM_TPU_QSA_DECODE_RPA_LANES", 8
+    ),
+    "VLLM_TPU_QSA_DECODE_RPA_MAX_QUERIES": env_nonnegative_int(
+        "VLLM_TPU_QSA_DECODE_RPA_MAX_QUERIES", 0
+    ),
+    "VLLM_TPU_QSA_DECODE_RPA_SKIP_EMPTY": env_nonnegative_int(
+        "VLLM_TPU_QSA_DECODE_RPA_SKIP_EMPTY", 0
+    ),
+    "VLLM_TPU_QSA_DECODE_SHARED_SCHEDULE": env_bool(
+        "VLLM_TPU_QSA_DECODE_SHARED_SCHEDULE", default=False
+    ),
+    "VLLM_TPU_QSA_DECODE_SLOT_READ": env_bool(
+        "VLLM_TPU_QSA_DECODE_SLOT_READ", default=False
+    ),
+    "VLLM_TPU_QSA_FUSED_SPARSE_DECODE": env_bool(
+        "VLLM_TPU_QSA_FUSED_SPARSE_DECODE", default=False
+    ),
+    "VLLM_TPU_QSA_PREFILL_ALIGN_DMA": env_bool("VLLM_TPU_QSA_PREFILL_ALIGN_DMA"),
+    "VLLM_TPU_QSA_PREFILL_ALIGN_GATHER": env_bool("VLLM_TPU_QSA_PREFILL_ALIGN_GATHER"),
+    "VLLM_TPU_QSA_PREFILL_BF16_MXU": env_bool(
+        "VLLM_TPU_QSA_PREFILL_BF16_MXU", default=False
+    ),
+    "VLLM_TPU_QSA_PREFILL_BITSET_KERNEL": env_bool(
+        "VLLM_TPU_QSA_PREFILL_BITSET_KERNEL", default=True
+    ),
+    "VLLM_TPU_QSA_PREFILL_BITSET_OWNED": env_bool("VLLM_TPU_QSA_PREFILL_BITSET_OWNED"),
+    "VLLM_TPU_QSA_PREFILL_BITSET_RANGED": env_bool(
+        "VLLM_TPU_QSA_PREFILL_BITSET_RANGED", default=False
+    ),
+    "VLLM_TPU_QSA_PREFILL_LANE_SUM": env_str("VLLM_TPU_QSA_PREFILL_LANE_SUM", ""),
+    "VLLM_TPU_QSA_PREFILL_LAZY_SOFTMAX": env_str(
+        "VLLM_TPU_QSA_PREFILL_LAZY_SOFTMAX", ""
+    ),
+    "VLLM_TPU_QSA_PREFILL_LEAN": env_bool("VLLM_TPU_QSA_PREFILL_LEAN"),
+    "VLLM_TPU_QSA_PREFILL_LEAN_WRAPPER": env_bool("VLLM_TPU_QSA_PREFILL_LEAN_WRAPPER"),
+    "VLLM_TPU_QSA_PREFILL_LIVE_MASK_PADDED": env_bool("VLLM_TPU_QSA_PREFILL_LIVE_MASK_PADDED"),
+    "VLLM_TPU_QSA_PREFILL_PAGE_COPIES": env_bool("VLLM_TPU_QSA_PREFILL_PAGE_COPIES"),
+    "VLLM_TPU_QSA_PREFILL_PREFIX_PAGES": env_bool("VLLM_TPU_QSA_PREFILL_PREFIX_PAGES"),
+    "VLLM_TPU_QSA_PREFILL_UNION_ALPHA": env_float("VLLM_TPU_QSA_PREFILL_UNION_ALPHA", 0.0),
+    "VLLM_TPU_QSA_PREFILL_UNION_CAP": env_nonnegative_int(
+        "VLLM_TPU_QSA_PREFILL_UNION_CAP", 12288
+    ),
+    "VLLM_TPU_QSA_PREFILL_UNION_COMPACT_COPY": env_str(
+        "VLLM_TPU_QSA_PREFILL_UNION_COMPACT_COPY", "vmem"
+    ),
+    "VLLM_TPU_QSA_PREFILL_UNION_COMPACT_REQS": env_nonnegative_int(
+        "VLLM_TPU_QSA_PREFILL_UNION_COMPACT_REQS", 0
+    ),
+    "VLLM_TPU_QSA_PREFILL_UNION_DCP": env_bool("VLLM_TPU_QSA_PREFILL_UNION_DCP"),
+    "VLLM_TPU_QSA_PREFILL_UNION_DCP_ALPHA": env_float("VLLM_TPU_QSA_PREFILL_UNION_DCP_ALPHA", 0.6),
+    "VLLM_TPU_QSA_PREFILL_UNION_DCP_COST": env_str(
+        "VLLM_TPU_QSA_PREFILL_UNION_DCP_COST", "0.15,2.31e-5,0.17,7.2e-3"
+    ),
+    "VLLM_TPU_QSA_PREFILL_UNION_DCP_PRECHECK": env_nonnegative_int(
+        "VLLM_TPU_QSA_PREFILL_UNION_DCP_PRECHECK", 8
+    ),
+    "VLLM_TPU_QSA_PREFILL_UNION_GATHERED": env_str(
+        "VLLM_TPU_QSA_PREFILL_UNION_GATHERED", ""
+    ),
+    "VLLM_TPU_QSA_PREFILL_UNION_GATHER_CHUNKS": env_int(
+        "VLLM_TPU_QSA_PREFILL_UNION_GATHER_CHUNKS", 4
+    ),
+    "VLLM_TPU_QSA_PREFILL_UNION_GATHER_GROWTH": env_float(
+        "VLLM_TPU_QSA_PREFILL_UNION_GATHER_GROWTH", 1.0
+    ),
+    "VLLM_TPU_QSA_PREFILL_UNION_KV_TILE": env_nonnegative_int(
+        "VLLM_TPU_QSA_PREFILL_UNION_KV_TILE", 1024
+    ),
+    "VLLM_TPU_QSA_PREFILL_UNION_LAZY_SHARE": env_bool(
+        "VLLM_TPU_QSA_PREFILL_UNION_LAZY_SHARE"
+    ),
+    "VLLM_TPU_QSA_PREFILL_UNION_LISTED": env_str("VLLM_TPU_QSA_PREFILL_UNION_LISTED", ""),
+    "VLLM_TPU_QSA_PREFILL_UNION_MIN_CONTEXT": env_nonnegative_int(
+        "VLLM_TPU_QSA_PREFILL_UNION_MIN_CONTEXT", 32768
+    ),
+    "VLLM_TPU_QSA_PREFILL_UNION_QK16": env_bool("VLLM_TPU_QSA_PREFILL_UNION_QK16"),
+    "VLLM_TPU_QSA_PREFILL_UNION_RUN_TABLES": env_bool(
+        "VLLM_TPU_QSA_PREFILL_UNION_RUN_TABLES"
+    ),
+    "VLLM_TPU_QSA_PREFILL_UNION_SC_BITSET": env_bool(
+        "VLLM_TPU_QSA_PREFILL_UNION_SC_BITSET"
+    ),
+    "VLLM_TPU_QSA_PREFILL_UNION_SHARE_BITS": env_bool(
+        "VLLM_TPU_QSA_PREFILL_UNION_SHARE_BITS"
+    ),
+    "VLLM_TPU_QSA_PREFILL_UNION_WALK": env_nonnegative_int(
+        "VLLM_TPU_QSA_PREFILL_UNION_WALK", 0
+    ),
+    "VLLM_TPU_QSA_PREFILL_VPU": env_str("VLLM_TPU_QSA_PREFILL_VPU", ""),
+    "VLLM_TPU_QSA_PREFIX_SLICE": env_bool("VLLM_TPU_QSA_PREFIX_SLICE", default=False),
+    "VLLM_TPU_RPA_SCHEDULE_HBM": env_bool("VLLM_TPU_RPA_SCHEDULE_HBM"),
+    "VLLM_TPU_SHAPE_TUNED": env_bool("VLLM_TPU_SHAPE_TUNED", default=False),
+    "VLLM_TPU_SORTED_SEARCH_MASK": env_bool("VLLM_TPU_SORTED_SEARCH_MASK"),
+}
+
+
+def __getattr__(name: str) -> Any:
+    if name in environment_variables:
+        return environment_variables[name]()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return list(environment_variables)
