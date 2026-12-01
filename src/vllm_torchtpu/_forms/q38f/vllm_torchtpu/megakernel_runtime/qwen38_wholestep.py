@@ -51,6 +51,16 @@ from .qwen38_l47fold import l47f_on, sink_width, write_sink  # q38 L1-L47F
 
 logger = init_logger(__name__)
 
+
+def preckey_hc_flags(spec: Any) -> str:
+    """q38 PRECKEY-LOG: '<sublayer>:fp8=<0|1>,fused=<0|1>' for every HC sublayer of a ModelSpec (SwitchSlot branches included)."""
+    out = []
+    for sl in spec.layer_type.slots:
+        for b in getattr(sl, "branches", (sl,)):
+            if hasattr(b, "fp8") and hasattr(b, "fused_up"):
+                out.append("%s:fp8=%d,fused=%d" % (b.name, int(b.fp8), int(b.fused_up)))
+    return " ".join(out) or "none"
+
 FIRST_LAYER, LAST_LAYER = 3, 47  # kernel covers model layers [FIRST_LAYER, LAST_LAYER)
 L_WHOLE = LAST_LAYER - FIRST_LAYER
 
@@ -252,6 +262,14 @@ class Qwen38WholeStep(nn.Module):
             ctx=128,
             tiles=wholestep_tiles(buckets[0], max_groups),
         )
+        # q38 PRECKEY-LOG (log only; the traced program and the operands are unchanged): path proof of the decode precision keys
+        # (InferenceX Check 2(c)) on the TARGET whole step, with the HC flags read back from the spec the kernel is built from.
+        logger.info(
+            "q38 PRECKEY whole step (target model layers %d..%d): VLLM_TPU_MK_HC_FP8=%d VLLM_TPU_MK_HC_MOE_FUSED=%d "
+            "VLLM_TPU_MK_GDN_VEC_REC=%d; HC sublayers %s; tiles gdn vec_rec=%s moe rb_hoist=%s row_bucket=%s",
+            ids[0], ids[-1], int(envs.VLLM_TPU_MK_HC_FP8), int(envs.VLLM_TPU_MK_HC_MOE_FUSED), int(envs.VLLM_TPU_MK_GDN_VEC_REC),
+            preckey_hc_flags(spec), ex.resolved_tiles.block("gdn").vec_rec, ex.resolved_tiles.block("moe").rb_hoist,
+            ex.resolved_tiles.block("moe").row_bucket)
         ops = pack_wholestep_operands(model, g, spec, ex, ids)
         # Host round-trip of the small packed operands (operand_hold): w08r c1's
         # whole-step
