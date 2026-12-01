@@ -587,6 +587,8 @@ def _slot_candidates_kernel(
             active = active & (ran_out == 0) & (~finished)
             return vals, cols, pops, out_s, out_b, cnt, active, done, ts, tc
 
+        # Unrolled: Mosaic does not carry the [1, rows] lane state through
+        # a loop (layouts differ in and out).
         carry = (
             vals,
             cols,
@@ -599,9 +601,9 @@ def _slot_candidates_kernel(
             ts,
             tc,
         )
-        _, _, _, out_s, out_b, cnt, _, done, ts, tc = jax.lax.fori_loop(
-            0, topk, step, carry
-        )
+        for k in range(topk):
+            carry = step(k, carry)
+        _, _, _, out_s, out_b, cnt, _, done, ts, tc = carry
         state_ref[0] = out_s
         pos_state_ref[0] = out_b
         state_ref[1, 0:1] = ts
