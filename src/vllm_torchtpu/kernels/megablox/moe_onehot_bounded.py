@@ -84,26 +84,15 @@ def can_use_bounded_onehot(num_tokens: int, num_slots: int, hidden_size: int) ->
     )
 
 
-def _valid_count(valid_ref, sum_counts: bool):
-    """The valid route count: ``valid_ref[0]``, or with `sum_counts` the sum
-    of the group sizes ``valid_ref [E]`` (integers: the same count, without
-    the separate count op in front of the kernel)."""
-    if not sum_counts:
-        return valid_ref[0]
-    total = valid_ref[0]
-    for e in range(1, valid_ref.shape[0]):
-        total += valid_ref[e]
-    return total
-
-
-def _run_capped(valid, num_slots: int, branch) -> None:
+def _run_capped(valid_ref, num_slots: int, branch) -> None:
     """branch(cap) for the smallest cap covering the valid prefix."""
     caps = _slot_caps(num_slots)
+    valid = valid_ref[0]
     idx = sum((valid > c).astype(jnp.int32) for c in caps[:-1])
     lax.switch(idx, [functools.partial(branch, c) for c in caps])
 
 
-def _permute_kernel(valid_ref, revert_t_ref, hidden_ref, out_hbm_ref, *, sum_counts):
+def _permute_kernel(valid_ref, revert_t_ref, hidden_ref, out_hbm_ref):
     topk, num_tokens = revert_t_ref.shape
     num_slots, hidden_size = out_hbm_ref.shape
     # 0 * NaN == NaN: a non-finite token would reach every slot. x * 0 is 0
@@ -125,7 +114,7 @@ def _permute_kernel(valid_ref, revert_t_ref, hidden_ref, out_hbm_ref, *, sum_cou
 
     # One 128-slot block at a time up to the valid prefix: power-of-two caps
     # (as the combine takes) ran up to 2x the blocks here.
-    valid = jnp.clip(_valid_count(valid_ref, sum_counts), 0, num_slots)
+    valid = jnp.clip(valid_ref[0], 0, num_slots)
     pltpu.emit_pipeline(
         body,
         grid=(jnp.maximum(1, pl.cdiv(valid, _SLOT_BLOCK)),),
@@ -134,26 +123,24 @@ def _permute_kernel(valid_ref, revert_t_ref, hidden_ref, out_hbm_ref, *, sum_cou
     )(out_hbm_ref)
 
 
-@functools.partial(jax.jit, static_argnames=("sum_counts",))
+@jax.jit
 def bounded_onehot_permute(
     hidden: jax.Array,  # [tokens, hidden]
     argsort_revert_indices: jax.Array,  # int32[tokens * topk]
-    valid_count: jax.Array,  # int32[1] (int32[E] group sizes with sum_counts)
-    sum_counts: bool = False,
+    valid_count: jax.Array,  # int32[1]
 ) -> jax.Array:
     """Routed buffer [tokens * topk, hidden]: slot s holds its token's row,
     with non-finite values zeroed.
 
     Only the 128-slot blocks covering ``valid_count`` are written; the GMM
-    never reads past the valid prefix. `sum_counts`: ``valid_count`` holds
-    the group sizes, whose sum is the count.
+    never reads past the valid prefix.
     """
     num_tokens, hidden_size = hidden.shape
     num_slots = argsort_revert_indices.size
     revert_t = argsort_revert_indices.reshape(num_tokens, -1).T
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
     return pl.pallas_call(
-        functools.partial(_permute_kernel, sum_counts=sum_counts),
+        _permute_kernel,
         out_shape=jax.ShapeDtypeStruct((num_slots, hidden_size), hidden.dtype),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=1,
@@ -173,19 +160,12 @@ def bounded_onehot_permute(
 
 
 def _combine_kernel(
-    valid_ref,
-    revert_t_ref,
-    weights_t_ref,
-    routed_hbm_ref,
-    out_hbm_ref,
-    combine_ref,
-    *,
-    sum_counts,
+    valid_ref, revert_t_ref, weights_t_ref, routed_hbm_ref, out_hbm_ref, combine_ref
 ):
     topk, num_tokens = revert_t_ref.shape
     num_slots, hidden_size = routed_hbm_ref.shape
     chunk = _col_chunk(num_tokens, num_slots, hidden_size)
-    valid = _valid_count(valid_ref, sum_counts)
+    valid = valid_ref[0]
 
     def branch(cap):
         for s0 in range(0, cap, _SLOT_BLOCK):
@@ -220,16 +200,15 @@ def _combine_kernel(
             out_specs=(pl.BlockSpec((num_tokens, chunk), lambda c: (0, c)),),
         )(routed_hbm_ref, out_hbm_ref)
 
-    _run_capped(valid, num_slots, branch)
+    _run_capped(valid_ref, num_slots, branch)
 
 
-@functools.partial(jax.jit, static_argnames=("sum_counts",))
+@jax.jit
 def bounded_onehot_combine(
     routed_out: jax.Array,  # [tokens * topk, hidden], expert-sorted
     argsort_revert_indices: jax.Array,  # int32[tokens * topk]
     weights: jax.Array,  # [tokens, topk], zero for non-local routes
-    valid_count: jax.Array,  # int32[1] (int32[E] group sizes with sum_counts)
-    sum_counts: bool = False,
+    valid_count: jax.Array,  # int32[1]
 ) -> jax.Array:
     """out[t] = sum_k weights[t, k] * routed_out[revert[t, k]], over the valid prefix.
 
@@ -241,7 +220,7 @@ def bounded_onehot_combine(
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
     return pl.pallas_call(
-        functools.partial(_combine_kernel, sum_counts=sum_counts),
+        _combine_kernel,
         out_shape=jax.ShapeDtypeStruct((num_tokens, hidden_size), routed_out.dtype),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=1,

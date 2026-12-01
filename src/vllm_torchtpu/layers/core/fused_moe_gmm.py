@@ -619,12 +619,9 @@ def prepare_routed_gmm_inputs(
                 x = None if defer_bounded_permute else bounded_onehot_permute(
                     hidden_states_local,
                     argsort_revert_indices,
-                    group_sizes_local
-                    if "cnt" in k25
-                    else sorted_valid_count
+                    sorted_valid_count
                     if _VALID_COUNT_FROM_SORT and sorted_valid_count is not None
                     else group_sizes_local.sum(dtype=jnp.int32)[None],
-                    sum_counts="cnt" in k25,
                 )
             elif bucket_counts is not None:
                 onehot = (
@@ -884,13 +881,11 @@ def moe_gmm(
             if topk_weights.dtype == gmm2_res.dtype and _use_bounded_onehot(
                 num_tokens, argsort_revert_indices.size, gmm2_res
             ):
-                cnt = "cnt" in _k25_opts()
                 return bounded_onehot_combine(
                     gmm2_res,
                     argsort_revert_indices,
                     jnp.where(valid_mask, topk_weights, 0),
-                    group_sizes if cnt else valid_count,
-                    sum_counts=cnt,
+                    valid_count,
                 ).astype(x.dtype)
             # Rows past the computed prefix (non-local experts under EP,
             # skipped padded tokens) are never written by the GMM; zero them

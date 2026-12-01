@@ -54,7 +54,7 @@ ROWS, HEADS, D, HIDDEN, EXPERTS, LOCAL, TOPK = 8, 32, 128, 6144, 128, 16, 4
 def _parse():
     p = argparse.ArgumentParser()
     p.add_argument("--tokens", default="32,64,96,128")
-    p.add_argument("--arms", default="base=,k25=merge+fold+kmaj+cnt")
+    p.add_argument("--arms", default="base=,k25=merge+fold+kmaj")
     p.add_argument("--parts", default="merge,fold,moe")
     p.add_argument("--layers", type=int, default=16)
     p.add_argument("--iters", type=int, default=8)
@@ -176,15 +176,19 @@ def make_parts(T, A, rng):
                 use_sparse_core=True, onehot_moe_permute_threshold=1 << 20,
                 with_valid_count=True,
             )  # fmt: skip
-            cnt = "cnt" in fmg._k25_opts()
             comb = bounded_onehot_combine(
-                x, revert, jnp.where(vmask.reshape(T, TOPK), wf.reshape(T, TOPK), 0),
-                gs if cnt else vc, sum_counts=cnt,
-            )  # fmt: skip
-            return comb, x, gs, revert
+                x, revert, jnp.where(vmask.reshape(T, TOPK), wf.reshape(T, TOPK), 0), vc
+            )
+            # The permute writes only the valid prefix of x: mask the rest.
+            rows = jnp.arange(x.shape[0])[:, None] < vc[0]
+            return comb, jnp.where(rows, x, 0), gs, revert
 
+        # The chain takes the combine only (as the served layer: the other
+        # outputs are not materialized for their own sake).
         parts["moe"] = (
-            lambda n: jax.jit(functools.partial(chain, moe, n))(hid, ids, w),
+            lambda n: jax.jit(functools.partial(chain, lambda *a: moe(*a)[0], n))(
+                hid, ids, w
+            ),
             lambda: list(jax.jit(moe)(hid, ids, w)),
         )
     return parts
@@ -217,6 +221,21 @@ def main():
                         a.shape == b.shape and a.tobytes() == b.tobytes()
                         for a, b in zip(ref[part], got)
                     )
+                    if not same:
+                        for i, (a, b) in enumerate(zip(ref[part], got)):
+                            if a.shape != b.shape:
+                                print(f"DIFF {key} {name} out{i} shape {a.shape} {b.shape}")
+                                continue
+                            af = a.astype(np.float64).reshape(-1)
+                            bf = b.astype(np.float64).reshape(-1)
+                            bad = a.reshape(-1).view(np.uint8).reshape(af.size, -1)
+                            bad = (bad != b.reshape(-1).view(np.uint8).reshape(af.size, -1)).any(1)
+                            if bad.any():
+                                d = np.abs(af - bf)[bad]
+                                print(f"DIFF {key} {name} out{i} {int(bad.sum())}/{af.size} "
+                                      f"max|d| {np.nanmax(d):.3g} max|ref| {np.nanmax(np.abs(af)):.3g} "
+                                      f"nan_ref {int(np.isnan(af).sum())} nan_got {int(np.isnan(bf).sum())}",
+                                      flush=True)  # fmt: skip
                     t0 = time.perf_counter()
                     jax.block_until_ready(run(A.layers))
                     comp = time.perf_counter() - t0

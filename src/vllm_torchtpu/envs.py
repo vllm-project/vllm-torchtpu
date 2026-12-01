@@ -2611,8 +2611,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Pallas pass (`msa_dcp_heads.weight_partials`); "fold" folds decode index
     # heads by a one-hot matmul instead of a gather (`msa.fold_index_heads`);
     # "kmaj" makes the MoE counting sort emit the bounded one-hot kernels'
-    # [topk, T] revert indices directly; "cnt" lets those kernels sum the
-    # group sizes for the valid route count (no f32 slice op).
+    # [topk, T] revert indices directly; "mergeh" = "merge" with head-major
+    # weights, "mergeb<n>" its rows/heads per grid step.
     "TPU_MINIMAX_M3_DECODE_GLUE_K25": lambda: os.getenv(
         "TPU_MINIMAX_M3_DECODE_GLUE_K25", ""
     ),
