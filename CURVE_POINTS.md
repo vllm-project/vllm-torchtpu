@@ -60,6 +60,8 @@ tree inferred from identical tarball bytes and the same form key as a sibling wh
 | F12 `q38-jxexos2-sheet-x-c48s12-h224-fp4` (`j-b51183e2-7ab2-4597-bc91`, Exos): **read, VALID, not posted**: 86.33 Mtok/$ @ x 246.79 (TTFT p90 5.20 s); D2 FAIL (0.353, bar < 0.10) | Exos tree `tree_475cf570b2_fp4mkasfix12`, `Q38_FORM=q38f` | `Q38_FORM=q38fx` | exact: `q38fx` == that tree's `q38f` file by file (measured on the VM) |
 | F16 r1 `q38-jxexos2-sheet-x-c56s16-h224-fp4` (`j-751ce8a7-0c8a-4a9f-9079`, Exos): **VOID-INFRA**, no data (the A0 memory guard stopped the prefill leg: MemAvailable 540.1 GiB, other jobs' leftovers on the host) | Exos tree `tree_475cf570b2_fp4mkasfix12`, `Q38_FORM=q38f` | `Q38_FORM=q38fx` (its code; the run itself is void) | as F16 r2 |
 | s24 `q38-fp4a-b3fp4d-c80s24` (FP4-A form at 24 decode seats, c80, 8 chips; filed 2026-12-01 03:10Z, job id added when created) | `Q38_FORM=b3` at M5 `937074d386` (dir `fb68add9e6`), decode `VLLM_TPU_FP4_DECODE_EXPERTS=1`; proxy tree `cc23d50903`; car file of record sha256 `73b3dc17` | `Q38_FORM=b3`, proxy `Q38_PROXY_FORM=opener` | exact: `b3` == `fb68add9e6` |
+| Q8 `q38-jxexos2-sheet-x-c20s3-h224-fp4` (Exos 1P1D c20, 3 decode seats, FP4 decode; filed 2026-12-01 03:57Z, job id added when created) | Exos tree `tree_475cf570b2_fp4mkasfix12` (tree E), `Q38_FORM=q38f`: the FP4 B6 r2 car of record (`j-2cac7223`) with only decode seats 4 -> 3, client concurrency 28 -> 20, salt and name changed; car file of record sha256 `95faeb49` | `Q38_FORM=q38fx` | exact: `q38fx` == that tree's `q38f` file by file (measured on the VM) |
+| Q8 `q38-jxexos2-sheet-x-c12s2-h224-fp4` (Exos 1P1D c12, 2 decode seats, FP4 decode; filed 2026-12-01 03:57Z, job id added when created) | as c20s3, with decode seats 4 -> 2 and client concurrency 28 -> 12; car file of record sha256 `d7643c35` | `Q38_FORM=q38fx` | exact (as c20s3) |
 
 The s24 car's exact-form gate pair GFA-24 (`q38-fp4a24gate-gsm` / `q38-fp4a24gate-lb`, prereg `2033bf8b`) is filed. Gates are not
 points. The s24 car posts only after GFA-24 passes and `curve_postcheck.py` passes on the pushed head.
@@ -67,6 +69,43 @@ points. The s24 car posts only after GFA-24 passes and `curve_postcheck.py` pass
 The s24 car's proxy is tree `cc23d50903`. Its `toy_proxy_server.py` (blob `0532c97577`) is byte-identical to this branch's
 `examples/disagg/_q38_proxy_forms/toy_proxy_server_opener.py`, so re-run with `Q38_PROXY_FORM=opener`. The Exos rows ran
 the default proxy (`304fc5bd16`, the same blob as this branch's default), so they need no proxy key.
+
+The two Q8 cars extend the line above x 425.82. Main accepted tree E for them with disclosure (2026-12-01 ~03:4xZ). A seat
+count is a new exact form, so each Q8 car needs its own exact-form gate pair, built only after the car reads VALID with
+D2 < 0.10 and adds to the Pareto line. D2 at 2-3 decode seats is not yet measured. `j-2cac7223` is posted on both sheets;
+a Q8 point that posts on the PD sheet too gets a row in that branch's file in the same push.
+
+## Non-dash cars on this branch's code (notes only; never posted)
+
+These cars measure step time or a seat form for a lever decision. They are not curve points and never post. They are listed so
+the code each one runs is on record.
+
+- B1 STEP `q38-b1climb-step-h0` / `q38-b1climb-step-b` (B1-CLIMB; Exos bench4, 4 chips each; filed 2026-12-01 03:58Z; car
+  files sha256 `6f1d5955` / `0b4a72f3`): device step picture of the h0 decode env (arm h0) against every lever off (arm b) at
+  240-352 rows. Tree: the frozen bench tree `tree_dstksv6_b7261403bd` (main: content-equivalent for B1-CLIMB DEV cars), form
+  `b1` (h0's form; this branch's `_forms/b1` is tree `37473cc677`; that the bench tree's `b1` dir equals it is not measured here).
+
+## D2: draft-KV zeroed share (disclosure)
+
+D2 is the share of draft-KV rows a decode zeroed out of the rows that landed (`rows_zeroed / rows_landed` on the 'Qwen PD F2
+draft KV' log line; a conversation that leaves its owner decode loses its draft KV). **Rule from 2026-12-01 (user ruling
+03:3xZ): every new post on either curve needs D2 < 0.10.** Points already posted above 0.10 stay posted with this disclosure
+and are replaced as re-runs with the zeroing fix land.
+
+| Posted job | D2 | Source |
+|---|---|---|
+| `j-c275c999` (h0) | **0.5948** (over the bar, disclosed) | FILLRD-3 audit 2026-12-01 (M; in-pod reader `j-4e2d1860`) |
+| `j-b157161f` (FP4-A) | **0.1447** (over the bar, disclosed) | FILLRD-3 audit 2026-12-01 (M; in-pod reader `j-4e2d1860`) |
+| `j-2cac7223` (FP4 B6, Exos) | 0.0748 | FILLRD-3 audit 2026-12-01 |
+| `j-0e5adfa9` (C2-f c184) | **0.3028** (over the bar, disclosed) | B1-CLIMB 2026-12-01 (M; in-pod reader `j-4e2d1860`) |
+| `j-23d6b74d` (C2-f c176) | **0.2872** (over the bar, disclosed) | B1-CLIMB 2026-12-01 (M; in-pod reader `j-4e2d1860`) |
+| `j-fb22a973` (C2-f c160) | **0.2616** (over the bar, disclosed) | B1-CLIMB 2026-12-01 (M; in-pod reader `j-4e2d1860`) |
+
+The values marked 'in-pod reader `j-4e2d1860`' were re-read inside a CDK CPU pod by `q38-cpu-d2rd-r1` =
+`j-4e2d1860-8d43-4f47-9571` (FILLRD-4, 2026-12-01 04:32Z) from each job's own decode logs; each one equals the earlier
+streamed read.
+
+Every posted row of this sheet now has a D2 value. F16 r2 and F12 above read 0.509 / 0.353 and are not posted.
 
 ## How to re-run a point
 
@@ -133,9 +172,18 @@ the default proxy (`304fc5bd16`, the same blob as this branch's default), so the
     caught. `test_wholestep.py` was killed at 1800 s on both trees with 10 PASSED each, identical. The oxpd form tree
     `e065b7fd65` is byte-identical on both trees.
   - **Gap (disclosed): `test_wholestep.py` is not yet compared in full.** P3c (that file alone, one pytest per test function
-    per tree, 3600 s each, + mutant MC) is pending; its job ids and result will be added in a later docs commit.
+    per tree, 3600 s each, + mutant MC) ran as `q38-cpu-cb4-p3c-m4` = `j-63ea027d-54bb-4156-bf6d` and `q38-cpu-cb4-p3c-base` =
+    `j-2a6e591b-6421-419b-bc87`. Verdict of record: **NOT PROVEN** (`CBP3C_SUMMARY FAIL cmp=FAIL`). What it measured:
+    - 35 of the 37 test functions finished on both trees. 34 of them gave identical outcomes.
+    - 2 functions (`test_l1d08s1_identity`, `test_l2uapipe_identity`) did not finish within 3600 s on either tree; their
+      parameter cases that did finish passed on both.
+    - `test_union_attention_matches_per_row` passes here and fails on `54e26bac92`. The failure is a `TypeError` in the test's
+      own negative-control stub (`broken()` gets an unexpected `t1=` keyword), and this branch carries the one-line test fix
+      `269ecb3d7b` (the stub takes `**kw`). The file differs from Jiaxin's by that line only.
+    - Mutant MC (a planted import error in `qsa_full.py`) was killed on this branch.
+    Closing the gap needs the two long functions run with a longer per-function limit.
   - Two earlier single-job runs are not proofs: `j-9c7424b0` (kit defect: the `tests_oxpd` group never collected) and
     `j-e1ce0c6f` (that group was killed by its 4200 s timeout on both trees, so its outcomes were never compared).
 - `b1` (`j-c275c999`) and `b3` (`j-b157161f`) are exact by tree id against `b7261403bd`; `j-2cac7223` is exact on `q38fx`
   (P1b F row).
-- Read results (exit codes, last lines, log md5s): reports/runs.md under CURVEBR-2, CURVEBR-3 and CURVEBR-4.
+- Read results (exit codes, last lines, log md5s): reports/runs.md under CURVEBR-2, CURVEBR-3, CURVEBR-4, CURVEBR-5 and CURVEBR-6.
