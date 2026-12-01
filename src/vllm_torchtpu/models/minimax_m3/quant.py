@@ -42,7 +42,6 @@ from vllm.model_executor.parameter import ModelWeightParameter
 from vllm.model_executor.utils import replace_parameter
 
 import vllm_torchtpu.envs as envs
-from vllm_torchtpu.models.minimax_m3.fp8_split import split_e4m3_matmul
 from vllm_torchtpu.layers.adapter.linear_common import (
     KEEP_VLLM_LAYOUT_ATTR,
     WEIGHT_FLIPPED_ATTR,
@@ -59,7 +58,8 @@ from vllm_torchtpu.layers.adapter.quantization.unquantized import (
 )
 from vllm_torchtpu.layers.core.quant_methods import get_tpu_quant_method
 from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.models.minimax_m3 import sp_o_proj
+from vllm_torchtpu.models.minimax_m3 import fp8_split, sp_o_proj
+from vllm_torchtpu.models.minimax_m3.kernels import e4m3_dot
 from vllm_torchtpu.utils import synchronize_tensors
 
 logger = init_logger(__name__)
@@ -79,13 +79,35 @@ _materialized_bf16 = pallas.jax_op("pallas::minimax_m3_upcast_e4m3", _upcast_e4m
 _materialized_bf16.register_fake(lambda w: torch.empty_like(w, dtype=torch.bfloat16))
 
 
-# Built at import: torch_tpu cannot create a jax_op inside a traced forward.
-_split_e4m3 = pallas.jax_op("pallas::minimax_m3_split_e4m3_matmul", split_e4m3_matmul)
-_split_e4m3.register_fake(
-    lambda x, w, s: torch.empty(
-        (*x.shape[:-1], w.shape[-1]), dtype=x.dtype, device=x.device
+def _split_e4m3_op(name: str, dot=fp8_split.xla_dot):
+    def fn(x: jax.Array, w: jax.Array, w_scale: jax.Array) -> jax.Array:
+        return fp8_split.split_e4m3_matmul(x, w, w_scale, dot)
+
+    op = pallas.jax_op(f"pallas::{name}", fn)
+    op.register_fake(
+        lambda x, w, s: torch.empty(
+            (*x.shape[:-1], w.shape[-1]), dtype=x.dtype, device=x.device
+        )
     )
-)
+    return op
+
+
+# Built at import: torch_tpu cannot create a jax_op inside a traced forward.
+_split_e4m3 = _split_e4m3_op("minimax_m3_split_e4m3_matmul")
+# TPU_MINIMAX_M3_FP8_SPLIT_QKV_VMEM: the qkv projection's dot reads its
+# weight from VMEM (`kernels.e4m3_dot`), which XLA stages ahead of the call.
+_split_e4m3_vmem = _split_e4m3_op("minimax_m3_split_e4m3_vmem", e4m3_dot.vmem_dot)
+
+
+def _vmem_dot_applies(layer: torch.nn.Module, w8: torch.Tensor, rows: int) -> bool:
+    # Only calls within the cheap VMEM limits: the 9 MiB TP8 qkv weight fits
+    # at every decode bucket, TP2's 36 MiB never does.
+    k, n = w8.shape
+    return (
+        envs.TPU_MINIMAX_M3_FP8_SPLIT_QKV_VMEM
+        and getattr(layer, "prefix", "").endswith("qkv_proj")
+        and e4m3_dot.vmem_limit_bytes(2 * rows, k, n) <= e4m3_dot.MAX_VMEM_LIMIT
+    )
 
 
 def _e4m3_rows_matmul(
@@ -378,6 +400,8 @@ class MiniMaxM3Mxfp8LinearMethod(LinearMethodBase):
             <= envs.TPU_MINIMAX_M3_FP8_SPLIT_MAX_ROWS
             and x.dtype == torch.bfloat16
         ):
+            if _vmem_dot_applies(layer, w8, rows):
+                return _split_e4m3_vmem(x, w8, layer.weight_scale)
             return _split_e4m3(x, w8, layer.weight_scale)
         if x.dtype == torch.float8_e4m3fn:
             # Already cast by its producer (fused_add_rms_norm_e4m3).

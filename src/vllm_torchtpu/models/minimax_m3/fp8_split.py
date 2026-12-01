@@ -14,6 +14,8 @@
 """Split-e4m3 activations x e4m3 weights for MiniMax-M3 decode linears
 (TPU_MINIMAX_M3_FP8_SPLIT_MAX_ROWS)."""
 
+from collections.abc import Callable
+
 import jax
 import jax.numpy as jnp
 
@@ -24,7 +26,16 @@ _E4M3_MAX = 448.0
 _SPLIT_LO = 16.0
 
 
-def split_e4m3_matmul(x: jax.Array, w: jax.Array, w_scale: jax.Array) -> jax.Array:
+def xla_dot(lhs: jax.Array, w: jax.Array) -> jax.Array:
+    return jnp.dot(lhs, w, preferred_element_type=jnp.float32)
+
+
+def split_e4m3_matmul(
+    x: jax.Array,
+    w: jax.Array,
+    w_scale: jax.Array,
+    dot: Callable[[jax.Array, jax.Array], jax.Array] = xla_dot,
+) -> jax.Array:
     """``x @ w * w_scale`` for bf16 ``x[..., K]`` and e4m3 ``w[K, N]`` with the
     activations split into two e4m3 terms and one fp8 x fp8 matmul.
 
@@ -33,7 +44,8 @@ def split_e4m3_matmul(x: jax.Array, w: jax.Array, w_scale: jax.Array) -> jax.Arr
     share the weight push: the matmul runs over ``[hi; lo]`` (2 x rows),
     ``(y_hi + y_lo / 16) * s`` is accumulated in f32, rounded to x's dtype and
     scaled by ``w_scale``, which must be a power of two (as
-    ``requantize_mxfp8_per_channel`` builds it) for that scaling to be exact."""
+    ``requantize_mxfp8_per_channel`` builds it) for that scaling to be exact.
+    ``dot`` is the f32 e4m3 x e4m3 contraction (`kernels.e4m3_dot`)."""
     lead, k = x.shape[:-1], x.shape[-1]
     x2 = x.reshape(-1, k).astype(jnp.float32)
     rows = x2.shape[0]
@@ -44,9 +56,7 @@ def split_e4m3_matmul(x: jax.Array, w: jax.Array, w_scale: jax.Array) -> jax.Arr
     xs = x2 / s
     hi = xs.astype(jnp.float8_e4m3fn)
     lo = ((xs - hi.astype(jnp.float32)) * _SPLIT_LO).astype(jnp.float8_e4m3fn)
-    y = jnp.dot(
-        jnp.concatenate([hi, lo], axis=0), w, preferred_element_type=jnp.float32
-    )
+    y = dot(jnp.concatenate([hi, lo], axis=0), w)
     out = (y[:rows] + y[rows:] * (1.0 / _SPLIT_LO)) * s
     # w_scale is a power of two, so scaling after the rounding is exact; in
     # x's dtype it needs no per-step f32 convert of the scale.

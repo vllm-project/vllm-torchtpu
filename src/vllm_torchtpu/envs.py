@@ -83,6 +83,7 @@ if TYPE_CHECKING:
     TPU_DRAFT_DCP_PAIR_MERGE_BLOCK: bool = False
     TPU_MINIMAX_M3_FP8_SPLIT_MAX_ROWS: int = 0
     TPU_MINIMAX_M3_FP8_SPLIT_MIN_ROWS: int = 0
+    TPU_MINIMAX_M3_FP8_SPLIT_QKV_VMEM: bool = False
     TPU_MINIMAX_M3_SP_MODE: str = "off"
     TPU_MINIMAX_M3_SP_MIN_TOKENS: int = 4096
     TPU_MINIMAX_M3_SP_FP8_GATHER: bool = False
@@ -933,6 +934,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Smallest token bucket TPU_MINIMAX_M3_FP8_SPLIT_MAX_ROWS applies to.
     "TPU_MINIMAX_M3_FP8_SPLIT_MIN_ROWS": env_nonnegative_int(
         "TPU_MINIMAX_M3_FP8_SPLIT_MIN_ROWS", 0
+    ),
+    # The split-e4m3 qkv projection's dot as a Pallas kernel that reads the
+    # weight from VMEM (models/minimax_m3/kernels/e4m3_dot.py) when operands
+    # and weight fit a 32 MiB VMEM limit (the TP8 weight is 9 MiB). XLA then
+    # stages the weight with an async copy issued under earlier ops, instead
+    # of a dot fusion that copies the whole weight into VMEM before its
+    # matmul. Default off.
+    "TPU_MINIMAX_M3_FP8_SPLIT_QKV_VMEM": env_bool(
+        "TPU_MINIMAX_M3_FP8_SPLIT_QKV_VMEM", default=False
     ),
     # MiniMax-M3 sequence parallelism on steps of at least
     # TPU_MINIMAX_M3_SP_MIN_TOKENS tokens (and a multiple of TP; 0 = never)
