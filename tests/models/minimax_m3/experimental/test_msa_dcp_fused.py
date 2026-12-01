@@ -29,9 +29,8 @@ import pytest
 
 from vllm_torchtpu.models.minimax_m3.experimental.kernels import msa_dcp_fused
 
-ROOT = os.path.dirname(
-    os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-)
+# The repository root (tests/models/minimax_m3/experimental/ is 4 levels down).
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), *[os.pardir] * 4))
 
 _WORKER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dcp_fused_spmd.py")
 
