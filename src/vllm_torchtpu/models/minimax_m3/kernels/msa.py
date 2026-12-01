@@ -572,9 +572,20 @@ def fold_index_heads(
         pad_len = jnp.maximum(num_tokens - num_real, 1)
         src_head = jnp.where(pad, pad_off // pad_len, off // r_len)
         src_tok = jnp.where(pad, num_real + pad_off % pad_len, cu_req + off % r_len)
-        folded = index_q.reshape(num_tokens * num_heads, head_dim)[
-            src_tok * num_heads + src_head
-        ]
+        src = src_tok * num_heads + src_head
+        flat = index_q.reshape(num_tokens * num_heads, head_dim)
+        if "fold" in decode_glue_k25() and num_heads * num_tokens <= _K25_FOLD_MAX_ROWS:
+            # A one-hot matmul instead of the row gather (1.6 us per scoring
+            # layer at c64 T=128, j-4e1e4a31): every output row is one
+            # product with 1 accumulated in f32, so the same bits.
+            onehot = (
+                src[:, None] == jnp.arange(src.shape[0], dtype=jnp.int32)[None, :]
+            ).astype(flat.dtype)
+            folded = jnp.dot(
+                onehot, flat, preferred_element_type=jnp.float32
+            ).astype(flat.dtype)
+        else:
+            folded = flat[src]
         return folded, rows
     folded = (
         jnp.zeros((num_heads * num_tokens, head_dim), index_q.dtype)
@@ -585,6 +596,22 @@ def fold_index_heads(
 
 
 _index_fold_logged = False
+# K25 "fold": decode-sized folds only (the one-hot is rows x rows).
+_K25_FOLD_MAX_ROWS = 512
+_k25_logged = ""
+
+
+def decode_glue_k25() -> frozenset:
+    """`TPU_MINIMAX_M3_DECODE_GLUE_K25` tokens (read at trace time):
+    ``merge``, ``fold``, ``kmaj``, ``cnt``; see `envs`."""
+    global _k25_logged
+    from vllm_torchtpu import envs
+
+    opt = envs.TPU_MINIMAX_M3_DECODE_GLUE_K25
+    if opt and opt != _k25_logged:
+        _k25_logged = opt
+        init_logger(__name__).warning("TPU_MINIMAX_M3_DECODE_GLUE_K25=%s", opt)
+    return frozenset(filter(None, opt.split("+")))
 
 
 def index_fold_opt() -> str:

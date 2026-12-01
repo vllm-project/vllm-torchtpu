@@ -307,8 +307,13 @@ def gmm_wrapper(
     )
 
 
+def _k25_opts() -> frozenset:
+    """`TPU_MINIMAX_M3_DECODE_GLUE_K25` tokens, read at trace time."""
+    return frozenset(filter(None, envs.TPU_MINIMAX_M3_DECODE_GLUE_K25.split("+")))
+
+
 def _counting_sort_positions(
-    sort_keys: jax.Array, num_buckets: int
+    sort_keys: jax.Array, num_buckets: int, kmajor_topk: int = 0
 ) -> tuple[jax.Array | None, jax.Array | None, jax.Array | None]:
     """Stable counting sort: row -> its position in the sorted order.
 
@@ -320,6 +325,14 @@ def _counting_sort_positions(
     fall out of the same histogram, which is exactly `group_sizes`. The
     third value is the base of the last bucket (the sentinel) as an int32
     ``[1]``: the number of rows in the real buckets.
+
+    `kmajor_topk` (K25 ``kmaj``, one block only): the rows are routes
+    ``t * topk + k``; rank them in ``(k, t)`` order with the same counts
+    (the triangular operand compares the routes' flat indices), so the
+    positions come out as the ``[topk, T]`` matrix the bounded one-hot
+    kernels read. The flat positions returned are its transpose, which XLA
+    folds into those kernels' own ``reshape(T, topk).T``: the same integers
+    without the s32 ``[T, topk]`` relayout copy.
     """
     m = sort_keys.shape[0]
     block = min(_COUNTING_SORT_BLOCK, m)
@@ -328,6 +341,39 @@ def _counting_sort_positions(
         # 0.0.44.1: under jit the positions come back not a permutation. Only
         # num_buckets > block is affected, so that is the excluded region.
         return None, None, None
+    if kmajor_topk > 1 and m == block and m % kmajor_topk == 0:
+        num_tokens = m // kmajor_topk
+        keys_k = sort_keys.reshape(num_tokens, kmajor_topk).T.reshape(1, m)
+        onehot = jax.nn.one_hot(keys_k, num_buckets, dtype=jnp.bfloat16)
+        a = jnp.arange(m, dtype=jnp.int32)
+        flat_of = (a % num_tokens) * kmajor_topk + a // num_tokens
+        lower = jnp.concatenate(
+            [
+                jnp.ones((1, m), jnp.bfloat16),
+                (flat_of[None, :] < flat_of[:, None]).astype(jnp.bfloat16),
+            ],
+            axis=0,
+        )
+        both = jnp.einsum(
+            "ij,bje->bie", lower, onehot, preferred_element_type=jnp.float32
+        )
+        counts = both[0, 0, :]
+        rank = both[:, 1:, :]
+        upper_buckets = jnp.triu(jnp.ones((num_buckets, num_buckets), jnp.bfloat16), 1)
+        base = jnp.einsum(
+            "e,ef->f",
+            counts,
+            upper_buckets,
+            precision=jax.lax.Precision.HIGHEST,
+            preferred_element_type=jnp.float32,
+        )[None, :]
+        last_base = base[0, num_buckets - 1 :]
+        pos_k = ((base[:, None, :] + rank) * onehot).sum(axis=2).astype(jnp.int32)
+        return (
+            pos_k.reshape(kmajor_topk, num_tokens).T.reshape(-1),
+            counts.astype(jnp.int32),
+            last_base.astype(jnp.int32),
+        )
     pad = -m % block
     if pad:
         # The sentinel bucket sorts after every real one, so padding into it
@@ -482,8 +528,20 @@ def prepare_routed_gmm_inputs(
     counting_sort = ragged_permute or (
         _COUNTING_SORT and token_indices_flat.shape[0] <= _SINGLE_SORT_MAX_ROWS
     )
+    k25 = _k25_opts()
+    kmajor = (
+        "kmaj" in k25
+        and use_ep
+        and use_sparse_core
+        and not ragged_permute
+        and _use_bounded_onehot(
+            num_tokens_local, token_indices_flat.shape[0], hidden_states_local
+        )
+    )
     argsort_revert_indices, bucket_counts, sorted_valid_count = (
-        _counting_sort_positions(sort_keys, local_num_experts + 1)
+        _counting_sort_positions(
+            sort_keys, local_num_experts + 1, topk if kmajor else 0
+        )
         if counting_sort
         else (None, None, None)
     )
@@ -561,9 +619,12 @@ def prepare_routed_gmm_inputs(
                 x = None if defer_bounded_permute else bounded_onehot_permute(
                     hidden_states_local,
                     argsort_revert_indices,
-                    sorted_valid_count
+                    group_sizes_local
+                    if "cnt" in k25
+                    else sorted_valid_count
                     if _VALID_COUNT_FROM_SORT and sorted_valid_count is not None
                     else group_sizes_local.sum(dtype=jnp.int32)[None],
+                    sum_counts="cnt" in k25,
                 )
             elif bucket_counts is not None:
                 onehot = (
@@ -823,11 +884,13 @@ def moe_gmm(
             if topk_weights.dtype == gmm2_res.dtype and _use_bounded_onehot(
                 num_tokens, argsort_revert_indices.size, gmm2_res
             ):
+                cnt = "cnt" in _k25_opts()
                 return bounded_onehot_combine(
                     gmm2_res,
                     argsort_revert_indices,
                     jnp.where(valid_mask, topk_weights, 0),
-                    valid_count,
+                    group_sizes if cnt else valid_count,
+                    sum_counts=cnt,
                 ).astype(x.dtype)
             # Rows past the computed prefix (non-local experts under EP,
             # skipped padded tokens) are never written by the GMM; zero them
