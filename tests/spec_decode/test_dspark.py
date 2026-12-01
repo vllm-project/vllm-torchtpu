@@ -461,3 +461,58 @@ def test_default_markov_argmax_matches_the_proposer_path(monkeypatch):
 def test_drafts_without_the_mixin_keep_the_proposer_path(monkeypatch):
     p = _draft_with(monkeypatch, _FakeDraft())
     assert p._draft_markov_argmax is False
+
+
+class _ChainDraft(_ShardedFakeDraft):
+    """Offers the whole greedy chain (or declines it with None) and the
+    block's input embeddings; records what the proposer handed over."""
+
+    def __init__(self, chain=True, arm=True):
+        super().__init__(enable=True)
+        self.chain, self.arm = chain, arm
+        self.armed_k = None
+        self.embed_args = None
+
+    def enable_markov_chain(self, k):
+        self.armed_k = k
+        return self.arm
+
+    def markov_chain(self, hidden_states, prev):
+        if not self.chain:
+            return None
+        # The step loop's arithmetic, run here as one call.
+        drafts = []
+        for i in range(hidden_states.shape[1]):
+            embed = self.markov_embed(prev)
+            prev = self.markov_argmax(self._logits(hidden_states[:, i]), embed)
+            drafts.append(prev)
+        return torch.stack(drafts, dim=1) + 1000
+
+    def markov_input_embeds(self, input_ids, block_size, mask_token_id):
+        self.embed_args = (block_size, mask_token_id)
+        return None
+
+
+@pytest.mark.parametrize("chain,arm", [(True, True), (False, True), (True, False)])
+def test_draft_markov_chain_is_opt_in(monkeypatch, chain, arm):
+    forward = DSparkProposer._dflash_forward_and_sample.__wrapped__
+    expected, _ = forward(
+        _draft_with(monkeypatch, _ShardedFakeDraft()), _IDS, _POSITIONS, 4
+    )
+    draft = _ChainDraft(chain=chain, arm=arm)
+    p = _draft_with(monkeypatch, draft)
+    assert draft.armed_k == 4
+    assert p._draft_markov_chain is arm
+    drafts, _ = forward(p, _IDS, _POSITIONS, 4)
+    assert draft.embed_args == (4, p.mask_token_id)
+    # The +1000 marks drafts that came from markov_chain().
+    offset = 1000 if chain and arm else 0
+    assert (drafts - offset).tolist() == expected.tolist()
+
+
+def test_draft_markov_chain_needs_markov_argmax(monkeypatch):
+    draft = _ChainDraft()
+    draft.enable = False
+    p = _draft_with(monkeypatch, draft)
+    assert p._draft_markov_chain is False
+    assert draft.armed_k is None
