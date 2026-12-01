@@ -430,7 +430,10 @@ def fp8_paged_mqa_logits(
         config,
         query_tile=tile,
         key_tile=key_tile,
-        issue_depth=depth or 8,
+        # Scheduling only: the head-sum split is keyed to the tuned depth, so
+        # any depth is bit-exact. 12 scores a resident 256-row prefill tile in
+        # 218 us against 223 at 8 on v7x; other tiles keep 8.
+        issue_depth=depth or (12 if resident else 8),
         # A resident tile loads once; two buffers fit 98,304 keys in VMEM.
         key_buffers=2 if resident else config.key_buffers,
     )
