@@ -221,6 +221,7 @@ def test_manifest_preserves_lifecycle_dependencies():
         "install_engine_core",
         "install_byte_block_hasher",
         "install_if_enabled",
+        "install_if_enabled",
     ]
     assert stages["platform_activation"] == (
         stages["worker_init"] + stages["model_load"]
