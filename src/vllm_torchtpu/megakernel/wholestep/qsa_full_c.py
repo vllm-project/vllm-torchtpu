@@ -147,8 +147,8 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
             + [
                 StateDecl(CK_NEW, (nreq, 1, ix.IDX_DIM), BF16, "w"),
                 StateDecl(RING_NEW, (nreq, 8, ix.IDX_DIM), BF16, "w"),
-                StateDecl(KR_NEW, (ex.M, g.HD), BF16, "w"),
-                StateDecl(IR_NEW, (ex.M, ix.IDX_DIM), BF16, "w"),
+                StateDecl(KR_NEW, (ex.IO_ROWS, g.HD), BF16, "w"),
+                StateDecl(IR_NEW, (ex.IO_ROWS, ix.IDX_DIM), BF16, "w"),
             ]
             + (
                 [StateDecl(UNION_STATS, (UNION_STATS_REQS, 1, 128), I32, "w")]
@@ -878,9 +878,12 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
         raw = yi[:, 4 * ix.IDX_DIM : 5 * ix.IDX_DIM]
         scr["qc_ir"][...] = raw.astype(BF16)
         o = ctx.stream.sp.block_ord(l, self.name)
+        n = min(MB, ex.IO_ROWS)
         outs = [
             pltpu.make_async_copy(
-                scr[src], ctx.O[dst].at[o, pl.ds(0, MB)], scr["qc_osem"].at[i]
+                scr[src].at[pl.ds(0, n)],
+                ctx.O[dst].at[o, pl.ds(0, n)],
+                scr["qc_osem"].at[i],
             )
             for i, (src, dst) in enumerate((("qf_kr", KR_NEW), ("qc_ir", IR_NEW)))
         ]

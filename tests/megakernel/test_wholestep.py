@@ -312,7 +312,7 @@ def _run_c(key: int = 17, T: int = 4, long: bool = False, shard: bool = False, r
            async_dma: bool = False, B: int | None = None, xreq: int = 0,
            skip_idle: bool = False, xmerge: bool = False, key_mp: int = 0, key_slots: int = 2,
            union_split: int = 0, R: int = 2, geom=None, early_loads: bool = False,
-           pair_score: bool = False):
+           pair_score: bool = False, row_io: bool = False):
     from vllm_torchtpu.megakernel.wholestep.qsa_full_b import DBG_IDS, DBG_IQ
     from vllm_torchtpu.megakernel.wholestep.qsa_full_c import (
         CK_NEW,
@@ -324,7 +324,8 @@ def _run_c(key: int = 17, T: int = 4, long: bool = False, shard: bool = False, r
     g_ = G if geom is None else geom  # geometry (`geom`: e.g. more heads for R = 4)
     CTX = CTX_C if ctx is None else ctx
     MG = MAX_GROUPS if max_groups is None else max_groups
-    ex = ExecSpec(R=R, B=2 * T if B is None else B, T=T, ctx=128, interpret=True, tiles=_TILES)
+    tiles = dataclasses.replace(_TILES, row_io=True) if row_io else _TILES
+    ex = ExecSpec(R=R, B=2 * T if B is None else B, T=T, ctx=128, interpret=True, tiles=tiles)
     d = wi.random_wholestep_inputs(
         key, g_, ex, L, budget=BUDGET, n_pages=PAGES, identical_experts=True
     )
@@ -375,6 +376,11 @@ def _run_c(key: int = 17, T: int = 4, long: bool = False, shard: bool = False, r
     pos_mk, hid_mk, w_mk, st_mk = shard_step_inputs(
         mesh, ex, d["inp"].pos, d["inp"].x, w_mk, states
     )
+    io = ex.IO_ROWS  # `Tiles.row_io`: the hidden input and the row outputs at B rows
+    if io < ex.M:
+        hid_mk = jax.device_put(
+            hid_mk.reshape(R, ex.M, -1)[:, :io].reshape(R * io, -1), hid_mk.sharding
+        )
     names = list(wi.EXTRA_NAMES_C)
     if long:
         names.insert(names.index("qsa_ck") + 1, "qsa_cktab")
@@ -382,17 +388,20 @@ def _run_c(key: int = 17, T: int = 4, long: bool = False, shard: bool = False, r
     step, _ = kernel.make_step(mesh, spec, ex)
     _, outs = step(pos_mk, hid_mk, w_mk, st_mk, *wi.extras_c(d, mesh, R))
     B, n_att, nreq = ex.B, L // g_.att_every, ex.M // T
-    res = np.asarray(outs[RESIDUAL_OUT].reshape(R, ex.M, -1)[:, :B], np.float32)
+    res = np.asarray(outs[RESIDUAL_OUT].reshape(R, io, -1)[:, :B], np.float32)
     ck = np.asarray(outs[CK_NEW], np.float32).reshape(R, n_att, nreq, -1)[0]
     ring = np.asarray(outs[RING_NEW], np.float32).reshape(R, n_att, nreq, 8, -1)[0]
     iq = np.asarray(outs[DBG_IQ], np.float32).reshape(R, n_att, ex.M, -1)[0, :, :B]
     ids = np.asarray(outs[DBG_IDS]).reshape(R, n_att, ex.M, -1)[:, :, :B]
     ids = ids if rank_ids else ids[0]
     x0 = np.asarray(d["inp"].x[:B], np.float32)
-    d["_kr_new"] = np.asarray(outs[KR_NEW], np.float32).reshape(R, n_att, ex.M, -1)[
+    d["_kr_new"] = np.asarray(outs[KR_NEW], np.float32).reshape(R, n_att, io, -1)[
         :, :, :B
     ]
-    d["_ir_new"] = np.asarray(outs[IR_NEW], np.float32).reshape(R, n_att, ex.M, -1)[
+    d["_ir_new"] = np.asarray(outs[IR_NEW], np.float32).reshape(R, n_att, io, -1)[
+        :, :, :B
+    ]
+    d["_kv_new"] = np.asarray(outs[KV_NEW], np.float32).reshape(R, n_att, io, -1)[
         :, :, :B
     ]
     if stats:
@@ -405,6 +414,17 @@ def _run_c(key: int = 17, T: int = 4, long: bool = False, shard: bool = False, r
             R, n_att, UNION_STATS_REQS, -1
         )[:, :, :nreq]
     return res, np.asarray(ref, np.float32), x0, ck, ring, steps, iq, ids, d
+
+
+def test_row_io_bit_identical():
+    """`Tiles.row_io` (the whole-step call's): hidden input and the residual / K-V /
+    raw-key outputs at the B live rows instead of M give the same values bitwise."""
+    base = _run_c()
+    io = _run_c(row_io=True)
+    for i in (0, 3, 4, 6, 7):  # residual, compressed keys, rings, queries, ids
+        np.testing.assert_array_equal(np.asarray(base[i]), np.asarray(io[i]))
+    for k in ("_kr_new", "_ir_new", "_kv_new"):
+        np.testing.assert_array_equal(base[8][k], io[8][k])
 
 
 def _dcp_split(d: dict) -> None:

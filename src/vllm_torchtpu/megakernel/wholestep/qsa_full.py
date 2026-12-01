@@ -123,7 +123,7 @@ class QSAFullBlock(Block):
         ] + self.scale_fields(self.weights(g, ex))
 
     def outputs(self, g: Any, ex: ExecSpec) -> list[StateDecl]:
-        return [StateDecl(KV_NEW, (ex.M, 2 * g.HD), BF16, "w")]
+        return [StateDecl(KV_NEW, (ex.IO_ROWS, 2 * g.HD), BF16, "w")]
 
     def host_update_states(
         self,
@@ -206,8 +206,11 @@ class QSAFullBlock(Block):
         if "qf_kr" in scr:  # the un-normed key projection, for the stock cache writer
             scr["qf_kr"][...] = y[:, k0 : k0 + hd].astype(BF16)
         o = ctx.stream.sp.block_ord(l, self.name)
+        n = min(ex.MB, ex.IO_ROWS)
         kv = pltpu.make_async_copy(
-            scr["qf_kv"], ctx.O[KV_NEW].at[o, pl.ds(0, ex.MB)], scr["qf_sem"].at[1]
+            scr["qf_kv"].at[pl.ds(0, n)],
+            ctx.O[KV_NEW].at[o, pl.ds(0, n)],
+            scr["qf_sem"].at[1],
         )
         kv.start()
         return kv
