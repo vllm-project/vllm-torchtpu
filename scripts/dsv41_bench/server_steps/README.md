@@ -120,6 +120,20 @@ server shutdown. Compiled callables remain reusable within the server process.
 No cache directory or GCS cache mount is needed. The launcher no longer accepts
 `--cache-dir` or `--cache-mode`; use a separate cache experiment for reuse tests.
 
+For cold precompile sharing on a single host, add `--peer-replay`.
+Each stage and token bucket has a local owner. Other ranks can load the
+owner's compiled artifact when their graph and input layouts match. The
+vLLM and TorchInductor cache directories are created fresh for this launch
+and removed on shutdown. To overlap compilation of different CED stages on
+the four-chip prefill recipe, run:
+
+```bash
+TPU_PRECOMPILE_TRACE_FIRST=1 TPU_PRECOMPILE_BIGGEST_FIRST=1 \
+  python scripts/dsv41_bench/server_steps/run.py --scenario encoder_extend \
+  --peer-replay --input /path/to/dsv41-code-96k-c128.json \
+  --out /path/to/results/concurrent-cold
+```
+
 Profiles are enabled only by `--profile` and written directly under `--out/profile`.
 No `ARTIFACT_LOCAL_DIR` or shared scratch directory is required. Do not enable compiler
 dumps during timed startup, and never pool profiled and unprofiled rounds.

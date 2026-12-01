@@ -279,6 +279,8 @@ def main() -> None:
         "scenario": args.scenario,
         "compile_sizes": buckets,
         "cache_mode": "cold peer replay" if args.peer_replay else "disabled",
+        "trace_first": env.get("TPU_PRECOMPILE_TRACE_FIRST", "0"),
+        "biggest_first": env.get("TPU_PRECOMPILE_BIGGEST_FIRST", "0"),
         "serialization": "enabled",
         "engram_transfer": "raw_dma",
         "tier2": "disabled (public and internal)",
