@@ -209,7 +209,7 @@ def test_configure_kernels_hands_each_module_its_features(monkeypatch):
 _ALLOWED = {
     "plan.py": "the model_plan profile and the served reference flags",
     "envs.py": "the served reference flags, parsed as the reference does",
-    "config.py": "tpu_cpu_pinning additional_config default (#2608)",
+    "config.py": "tpu_cpu_pinning / KV budget pin additional_config defaults",
     "hyperconnection.py": "LIBTPU_INIT_ARGS SparseCore AG offload guard",
     "sequence_parallel.py": "LIBTPU_INIT_ARGS SparseCore collective offload guard",
     "model.py": "qwen4_exp HC prefill tiles in additional_config (served recipe)",
@@ -217,6 +217,7 @@ _ALLOWED = {
     "attention.py": "qwen4_exp qsa_prefill_bound_stab in additional_config",
     "moe_decode.py": "arms under the shared FUSED_MOE_DECODE_KERNEL switch",
     "hooks.py": "registers envs.freeze_reads as a shared envs freeze hook",
+    "runner/runner.py": "OMP_NUM_THREADS as vLLM leaves it (WARM_SERVING_THREADS)",
     "kernels/streamindex_topk/streamindex_topk.py": "Raiden GLM admission helper",
 }
 # The served reference's own flags are read through this directory's `envs`
