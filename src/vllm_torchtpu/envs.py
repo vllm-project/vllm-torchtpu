@@ -51,6 +51,7 @@ if TYPE_CHECKING:
     VLLM_TPU_QSA_SC_MIN_CONTEXT: int | None = None
     MOE_REQUANTIZE_WEIGHT_DTYPE: str = "float8_e4m3fn"
     MOE_REQUANTIZE_BLOCK_SIZE: int | None = None
+    TPU_ROUTING_MOE_ACC_DTYPE: str = ""
     TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL: bool | None = None
     TPU_USE_RAIDEN_KV_CACHE_MANAGER: bool = False
     TPU_RAIDEN_QWEN35_ADMISSION: bool = False
@@ -556,6 +557,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "MOE_REQUANTIZE_BLOCK_SIZE": lambda: int(block_size)
     if (block_size := os.getenv("MOE_REQUANTIZE_BLOCK_SIZE")) is not None
     else None,
+    # Optional accumulator override ("fp32" or "bf16") for Tokamax routing_moe.
+    "TPU_ROUTING_MOE_ACC_DTYPE": lambda: os.getenv("TPU_ROUTING_MOE_ACC_DTYPE", ""),
     # TPU unified block-pool cache layout. Tri-state: an explicit 0/1 always
     # wins; unset defers to
     # platforms.tpu_block_size_utils.unified_kv_layout_enabled, which selects
