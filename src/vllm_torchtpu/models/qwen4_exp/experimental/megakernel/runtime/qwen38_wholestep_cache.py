@@ -168,7 +168,9 @@ def wholestep_qsa_writes(
             v_scale=lay.v_scale,
             compressed_slot=lay.compressed_slot,
             main_slot=lay.main_slot,
-            max_query_len=max_query_len,
+            # max_query_len only bounds the reference kernel's fused KV write
+            # (VLLM_TPU_QSA_FUSED_KV_WRITE, default off), which the
+            # experimental qsa_cache_writes does not have.
             dcp=dcp,
             compressed_dcp=compressed_dcp,
         )
