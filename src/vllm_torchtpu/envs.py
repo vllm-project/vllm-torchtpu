@@ -1650,10 +1650,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     #   static   cache per-step-constant drafter host values (draft bucket
     #            list, draft layer names, DP lockstep flag)
     #   gluefold (not in 1/all) the async spec substitution glue runs inside
-    #            the draft forward's compiled program
-    #   kvfold   (not in 1/all) the draft input build runs inside the context
-    #            KV update's compiled program
-    #   Folds serve only shapes compiled during warmup; others run unfolded.
+    #            the draft forward's compiled program, which replaces the
+    #            plain forward at every draft bucket it covers
+    #   kvfold   accepted and ignored (dropped)
     # Token ids and RNG streams are unchanged by every lever.
     "TPU_SAMPLE_HOST_FAST": env_str("TPU_SAMPLE_HOST_FAST", ""),
     # --- end sample_tokens host path ---

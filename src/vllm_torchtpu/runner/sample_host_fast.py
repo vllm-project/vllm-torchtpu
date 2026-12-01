@@ -21,7 +21,8 @@ import os
 
 # "1" / "all" turn these on.
 BASE_LEVERS = ("padmask", "draftbt", "params", "prev", "static")
-# Program folds: named explicitly only ("1,gluefold,kvfold").
+# Program folds: named explicitly only ("1+gluefold"). "kvfold" is accepted
+# and ignored (dropped: its fold could not replace the programs it merged).
 FOLD_LEVERS = ("gluefold", "kvfold")
 LEVERS = BASE_LEVERS + FOLD_LEVERS
 

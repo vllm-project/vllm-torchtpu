@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import contextlib
 import copy
-import dataclasses
 import os
 from typing import TYPE_CHECKING, cast
 
@@ -100,38 +99,6 @@ def _without_layerwise_kv_connector():
 # --additional-config key: keep an opted-in drafter's KV DCP-sharded or whole
 # per rank (`_shards_draft_kv_over_dcp`). Part of the compile-cache key.
 DRAFT_KV_OVER_DCP_KEY = "draft_kv_over_dcp"
-
-
-def _fold_shape_key(args) -> tuple:
-    """What a dynamic=False program is specialized on, for the fold gate:
-    every tensor's shape, dtype and strides, every other leaf's value
-    (dataclass fields and sequences walked; repeated objects counted once)."""
-    out: list = []
-    seen: dict[int, int] = {}
-
-    def walk(a) -> None:
-        if isinstance(a, torch.Tensor):
-            out.append((tuple(a.shape), a.dtype, tuple(a.stride())))
-        elif isinstance(a, (list, tuple)):
-            out.append(len(a))
-            for x in a:
-                walk(x)
-        elif dataclasses.is_dataclass(a) and not isinstance(a, type):
-            ref = seen.get(id(a))
-            if ref is not None:
-                out.append(("same", ref))
-                return
-            seen[id(a)] = len(seen)
-            out.append(type(a).__name__)
-            for f in dataclasses.fields(a):
-                walk(getattr(a, f.name))
-        elif a is None or isinstance(a, (bool, int, float, str, torch.dtype)):
-            out.append(a)
-        else:
-            out.append(type(a).__name__)
-
-    walk(args)
-    return tuple(out)
 
 
 def _draft_has_moe_layers(draft_model: torch.nn.Module) -> bool:
@@ -645,12 +612,8 @@ class DFlashProposer:
         chunk: DraftChunkInputs,
         next_tokens_device: torch.Tensor | None = None,
         device_seed: torch.Tensor | None = None,
-        build_args_only: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Prepares input_ids and positions tensors for DFlash draft execution.
-
-        ``build_args_only`` (next-tokens path) returns the compiled builder's
-        arguments instead of calling it (TPU_SAMPLE_HOST_FAST=kvfold).
 
         Each request block is formatted as:
           input_ids: [base_token, MASK_TOKEN, ..., MASK_TOKEN]  (len = block_size)
@@ -691,7 +654,7 @@ class DFlashProposer:
             draft_lengths = chunk.draft_lengths
             if draft_lengths is None:
                 draft_lengths = self._zero_draft_lengths(num_reqs)
-            builder_args = (
+            input_ids, positions, seq_lens = self._tpu_build_dflash_inputs_next_tokens(
                 next_tokens_device,
                 query_start_loc_device,
                 position_ids_device,
@@ -701,11 +664,6 @@ class DFlashProposer:
                 padded_len,
                 self.mask_token_id,
                 INVALID_TOKEN_ID,
-            )
-            if build_args_only:
-                return builder_args  # type: ignore[return-value]
-            input_ids, positions, seq_lens = self._tpu_build_dflash_inputs_next_tokens(
-                *builder_args
             )
         elif device_seed is not None:
             input_ids, positions, seq_lens = self._tpu_build_dflash_inputs_seed(
@@ -799,14 +757,6 @@ class DFlashProposer:
         It applies RoPE to the target's hidden states and scatters the tokens directly
         into the draft KV cache.
         """
-        with set_vllm_model_wrapper_context(
-            mesh=self.runner.mesh, vllm_config=self.vllm_config
-        ):
-            self._tpu_precompute_and_update_kv_cache(*self._kv_update_args(chunk))
-
-    def _kv_update_args(self, chunk: DraftChunkInputs) -> tuple:
-        """`(target_hidden, positions, draft_md_tuple)` of a chunk's context KV
-        update."""
         self._require_aux_hidden_states(chunk)
 
         target_hidden = chunk.aux_hidden_states
@@ -818,7 +768,13 @@ class DFlashProposer:
             positions = positions[0]
         positions = positions[:num_tokens]
         draft_md_tuple = self._build_draft_layer_metadata(chunk.attn_metadata)
-        return target_hidden, positions, draft_md_tuple
+
+        with set_vllm_model_wrapper_context(
+            mesh=self.runner.mesh, vllm_config=self.vllm_config
+        ):
+            self._tpu_precompute_and_update_kv_cache(
+                target_hidden, positions, draft_md_tuple
+            )
 
     def _update_context_kv(self, chunks: list[DraftChunkInputs]) -> int:
         """Update all context chunks before any draft forward (DP lockstep)."""
@@ -893,25 +849,14 @@ class DFlashProposer:
         # ALL KV updates before ALL draft forwards, so the padding must
         # follow the same phase structure (never interleave per chunk).
         # 1. Hoist all KV cache updates across chunks to the top of propose
-        # TPU_SAMPLE_HOST_FAST gluefold: the runner's request to compute the
-        # async spec substitution glue inside the draft forward's program.
+        # TPU_SAMPLE_HOST_FAST gluefold: the runner's request to run its async
+        # spec substitution glue inside the draft forward's program.
         glue_request, self.glue_fold_request = (
             getattr(self, "glue_fold_request", None),
             None,
         )
         self.folded_glue = None
-        # TPU_SAMPLE_HOST_FAST kvfold: one program for the context KV update
-        # and the draft input build (single chunk, no DP lockstep).
-        kv_folded = None
-        if (
-            sample_host_fast.enabled("kvfold")
-            and len(chunks) == 1
-            and next_tokens_per_chunk
-        ):
-            kv_folded = self._fold_kv_update_and_inputs(
-                chunks[0], next_tokens_per_chunk[0]
-            )
-        extra_chunks = 0 if kv_folded is not None else self._update_context_kv(chunks)
+        extra_chunks = self._update_context_kv(chunks)
 
         # 2. Process each chunk
         draft_logits_per_chunk = []
@@ -920,12 +865,9 @@ class DFlashProposer:
                 next_tokens_per_chunk[i] if next_tokens_per_chunk else None
             )
             chunk_seed = device_seed[i] if device_seed is not None else None
-            if kv_folded is not None:
-                input_ids, positions, seq_lens = kv_folded
-            else:
-                input_ids, positions, seq_lens = self._prepare_dflash_inputs(
-                    chunk, next_tokens_device=next_tokens_device, device_seed=chunk_seed
-                )
+            input_ids, positions, seq_lens = self._prepare_dflash_inputs(
+                chunk, next_tokens_device=next_tokens_device, device_seed=chunk_seed
+            )
             padded_len = input_ids.shape[0]
             draft_attn_metadata = self._build_draft_attn_metadata(
                 chunk, padded_len, seq_lens
@@ -961,24 +903,23 @@ class DFlashProposer:
                 ),
                 _without_layerwise_kv_connector(),
             ):
-                folded = (
-                    self._fold_forward_and_glue(
-                        glue_request, chunk, next_tokens_device, input_ids, positions
-                    )
+                glue = (
+                    (glue_request, next_tokens_device)
                     if glue_request is not None
                     and len(chunks) == 1
                     and return_device
                     and next_tokens_device is not None
-                    and extra_chunks == 0
                     else None
                 )
-                if folded is not None:
-                    draft_tokens_chunk, draft_aux, src, rejected = folded
-                    self.folded_glue = (draft_tokens_chunk, src, rejected)
-                else:
-                    draft_tokens_chunk, draft_aux = self._dflash_forward_and_sample(
-                        input_ids, positions, block_size
-                    )
+                draft_tokens_chunk, draft_aux, glue_out = self._draft_forward(
+                    input_ids,
+                    positions,
+                    block_size,
+                    getattr(chunk.attn_ctx, "use_max_model_len", True),
+                    glue,
+                )
+                if glue_out is not None:
+                    self.folded_glue = (draft_tokens_chunk,) + glue_out
 
             draft_logits_per_chunk.append(draft_tokens_chunk)
             self._observe_draft_aux(draft_aux, i, chunk)
@@ -1010,10 +951,10 @@ class DFlashProposer:
             return
 
         logger.info("Precompiling DFlash draft model buckets...")
-        if sample_host_fast.enabled("gluefold") or sample_host_fast.enabled("kvfold"):
-            # Fold programs compiled from here until the runner's spec-decode
-            # warmup ends are the only ones serving may take.
-            self.begin_fold_warmup()
+        if sample_host_fast.enabled("gluefold"):
+            # Before the bucket loop: the plan decides which buckets warm the
+            # gluefold program in place of the plain forward.
+            self._glue_fold_plan()
 
         runner = self.runner
         block_size = self.block_size
@@ -1056,9 +997,6 @@ class DFlashProposer:
                     self._dummy_draft_forward(
                         num_tokens=num_tokens, use_max_model_len=False, sync=True
                     )
-        if sample_host_fast.enabled("gluefold"):
-            with runner._precompile_timed("drafter gluefold"):
-                self._precompile_glue_fold()
 
     def _dummy_kv_update_inputs(
         self,
@@ -1145,12 +1083,9 @@ class DFlashProposer:
         num_tokens: int,
         use_max_model_len: bool,
         sync: bool,
-        glue: tuple | None = None,
     ) -> None:
         """One draft forward on constant dummies; `sync` as in
-        `_dummy_precompute_and_update_kv_cache`. ``glue`` = ``(next_tokens,
-        num_draft, rows, src_len, rejected_len)`` warms the gluefold program
-        (forward + spec substitution glue) instead, recording its key."""
+        `_dummy_precompute_and_update_kv_cache`."""
         runner = self.runner
         block_size = self.block_size
 
@@ -1210,36 +1145,9 @@ class DFlashProposer:
             ),
             _without_layerwise_kv_connector(),
         ):
-            if glue is not None:
-                next_tokens, num_draft, rows, src_len, rejected_len = glue
-                self._fold_gate(
-                    "gluefold",
-                    self._glue_fold_key(
-                        use_max_model_len,
-                        input_ids,
-                        positions,
-                        next_tokens,
-                        num_draft,
-                        rows,
-                        src_len,
-                        rejected_len,
-                    ),
-                    record=True,
-                )
-                draft_tokens_chunk, _, _, _ = self._dflash_forward_sample_glue(
-                    input_ids,
-                    positions,
-                    block_size,
-                    next_tokens,
-                    num_draft,
-                    rows,
-                    src_len,
-                    rejected_len,
-                )
-            else:
-                draft_tokens_chunk, _ = self._dflash_forward_and_sample(
-                    input_ids, positions, block_size
-                )
+            draft_tokens_chunk, _, _ = self._draft_forward(
+                input_ids, positions, block_size, use_max_model_len, None
+            )
             synchronize_tensors(draft_tokens_chunk, wait=sync)
 
     def _dp_draft_bucket(self, local_num_reqs: int = 0) -> int:
@@ -1342,138 +1250,149 @@ class DFlashProposer:
         for _ in range(num_chunks):
             self._dp_dummy_forward()
 
-    # --- TPU_SAMPLE_HOST_FAST gluefold / kvfold ---------------------------
-    # Each fold runs two of the step's compiled programs as one, saving a
-    # compiled-call's host overhead per step. Every op is the unfolded
-    # programs' own, so the outputs are the same. A fold program serves only
-    # shapes compiled during warmup (`_fold_gate`); any other shape takes the
-    # unfolded programs, so a fold never compiles while serving.
+    # --- TPU_SAMPLE_HOST_FAST gluefold ---------------------------------
+    # The runner's async spec substitution glue (`spec_substitution_glue`)
+    # runs inside the draft forward's compiled program. The fold REPLACES the
+    # plain forward: at a covered draft bucket every forward (verify steps,
+    # prefill/bootstrap steps, warmup and DP replays) runs the gluefold
+    # program, with zero glue inputs when it has no glue to do, so the plain
+    # forward is never compiled or loaded there. A bucket is covered when
+    # every request count that drafts at it verifies at the same padded row
+    # count (then one program per bucket, as before). The choice depends
+    # only on static geometry and shapes: identical on every rank.
 
-    def begin_fold_warmup(self) -> None:
-        self._fold_recording = True
+    def _glue_fold_plan(self) -> dict[int, int]:
+        """{draft bucket: verify rows} of the covered buckets; {} when the
+        fold is off. Static, cached on first use."""
+        plan = getattr(self, "_glue_fold_plan_cache", None)
+        if plan is not None:
+            return plan
+        plan = {}
+        if (
+            sample_host_fast.enabled("gluefold")
+            and "_dflash_forward_and_sample" not in self.__dict__
+        ):
+            plan = self.glue_fold_buckets()
+        self._glue_fold_plan_cache = plan
+        return plan
 
-    def finish_fold_warmup(self) -> None:
-        """Called by the runner once its spec-decode warmup is done."""
-        if not getattr(self, "_fold_recording", False):
-            return
-        self._fold_recording = False
-        keys = getattr(self, "_fold_warm_keys", {})
-        logger.info(
-            "TPU_SAMPLE_HOST_FAST folds warmed: %s",
-            {name: len(k) for name, k in keys.items()},
-        )
-
-    def _fold_gate(self, name: str, key: tuple, record: bool = False) -> bool:
-        """Whether fold ``name`` may run at ``key``: always while warming
-        (and the key is recorded), afterwards only at a recorded key."""
-        warm = getattr(self, "_fold_warm_keys", None)
-        if warm is None:
-            warm = self._fold_warm_keys = {}
-        keys = warm.setdefault(name, set())
-        if record or getattr(self, "_fold_recording", False):
-            keys.add(key)
-            return True
-        if key in keys:
-            return True
-        missed = getattr(self, "_fold_missed", None)
-        if missed is None:
-            missed = self._fold_missed = set()
-        if (name, key) not in missed:
-            missed.add((name, key))
-            logger.warning(
-                "TPU_SAMPLE_HOST_FAST %s: shape not warmed, unfolded: %s", name, key
-            )
-        return False
-
-    def _glue_fold_key(
-        self,
-        use_max_model_len,
-        input_ids,
-        positions,
-        next_tokens,
-        num_draft,
-        rows,
-        src_len,
-        rejected_len,
-    ) -> tuple:
-        return (
-            bool(use_max_model_len),
-            self.block_size,
-            rows,
-            src_len,
-            rejected_len,
-        ) + _fold_shape_key((input_ids, positions, next_tokens, num_draft))
-
-    def _fold_forward_and_glue(
-        self, request, chunk, next_tokens, input_ids, positions
-    ) -> tuple | None:
-        """gluefold: the draft forward and the runner's spec substitution
-        glue (`spec_substitution_glue`) as one program; None to run unfolded.
-        ``request`` = ``(num_draft, rows, src_len, rejected_len)``."""
-        if "_dflash_forward_and_sample" in self.__dict__:
-            return None  # an instance override (the Markov check) runs as is
-        num_draft, rows, src_len, rejected_len = request
-        key = self._glue_fold_key(
-            chunk.attn_ctx.use_max_model_len,
-            input_ids,
-            positions,
-            next_tokens,
-            num_draft,
-            rows,
-            src_len,
-            rejected_len,
-        )
-        if not self._fold_gate("gluefold", key):
-            return None
-        return self._dflash_forward_sample_glue(
-            input_ids,
-            positions,
-            self.block_size,
-            next_tokens,
-            num_draft,
-            rows,
-            src_len,
-            rejected_len,
-        )
-
-    def glue_fold_warm_shapes(self) -> list[tuple[int, int]]:
-        """(draft bucket, verify rows) pairs a single-chunk spec step can
-        reach: a chunk of n requests drafts at `_get_padded_len(n *
-        block_size)` and verifies at the runner's padded request count of n."""
+    def glue_fold_buckets(self) -> dict[int, int]:
         from vllm_torchtpu.runner.tpu_runner import (
             _get_padded_num_reqs_with_upper_limit,
         )
 
         runner = self.runner
         rejected_len = runner._spec_glue_rejected_len()
-        max_seqs = int(runner.scheduler_config.max_num_seqs)
-        limit = min(max_seqs, self._max_chunk_reqs())
-        pairs = set()
+        limit = min(int(runner.scheduler_config.max_num_seqs), self._max_chunk_reqs())
+        rows_of: dict[int, set[int]] = {}
         for n in range(1, limit + 1):
+            bucket = self._get_padded_len(n * self.block_size)
             rows = _get_padded_num_reqs_with_upper_limit(n, runner.max_num_reqs)
-            if rows > rejected_len:
-                continue
-            pairs.add((self._get_padded_len(n * self.block_size), rows))
-        return sorted(pairs)
+            rows_of.setdefault(bucket, set()).add(rows)
+        return {
+            bucket: next(iter(rows))
+            for bucket, rows in rows_of.items()
+            if len(rows) == 1 and next(iter(rows)) <= rejected_len
+        }
 
-    def _precompile_glue_fold(self) -> None:
-        runner = self.runner
-        k = self.speculative_config.num_speculative_tokens
-        src_len = runner.max_num_reqs * (1 + k)
-        rejected_len = runner._spec_glue_rejected_len()
-        variants = [True] + ([False] if runner.most_model_len is not None else [])
-        for num_tokens, rows in self.glue_fold_warm_shapes():
-            next_tokens = torch.zeros((rows, 1 + k), dtype=torch.int32).to(
-                runner.device
+    def _glue_fold_static(self, rows: int) -> tuple:
+        """(zero next_tokens, zero num_draft, src_len, rejected_len) of a
+        covered bucket's program. The zero inputs are made once per row
+        count ([rows, 1 + K] + [rows] int32: <= 9 KB at 256 rows)."""
+        cache = getattr(self, "_glue_fold_static_cache", None)
+        if cache is None:
+            cache = self._glue_fold_static_cache = {}
+        entry = cache.get(rows)
+        if entry is None:
+            runner = self.runner
+            k = self.speculative_config.num_speculative_tokens
+            entry = (
+                torch.zeros((rows, 1 + k), dtype=torch.int32).to(runner.device),
+                torch.zeros(rows, dtype=torch.int32).to(runner.device),
+                runner.max_num_reqs * (1 + k),
+                runner._spec_glue_rejected_len(),
             )
-            num_draft = torch.zeros(rows, dtype=torch.int32).to(runner.device)
-            for use_max in variants:
-                self._dummy_draft_forward(
-                    num_tokens=num_tokens,
-                    use_max_model_len=use_max,
-                    sync=True,
-                    glue=(next_tokens, num_draft, rows, src_len, rejected_len),
-                )
+            cache[rows] = entry
+        return entry
+
+    def _draft_forward(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        block_size: int,
+        use_max_model_len: bool,
+        glue: tuple | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, tuple | None]:
+        """The draft forward, through the gluefold program at a covered
+        bucket. ``glue`` = ``((num_draft, rows, src_len, rejected_len),
+        next_tokens)``; returns ``(drafts, aux, (src, rejected) | None)``,
+        the glue outputs only when ``glue`` matched the bucket's program."""
+        rows = self._glue_fold_plan().get(input_ids.shape[0])
+        if rows is None:
+            drafts, aux = self._dflash_forward_and_sample(
+                input_ids, positions, block_size
+            )
+            return drafts, aux, None
+        zero_tokens, zero_draft, src_len, rejected_len = self._glue_fold_static(rows)
+        next_tokens, num_draft, real = zero_tokens, zero_draft, False
+        if glue is not None:
+            (g_num_draft, g_rows, g_src_len, g_rejected_len), g_tokens = glue
+            if (
+                g_rows == rows
+                and g_src_len == src_len
+                and g_rejected_len == rejected_len
+                and g_tokens.shape == zero_tokens.shape
+                and g_tokens.dtype == zero_tokens.dtype
+                and g_num_draft.shape == zero_draft.shape
+                and g_num_draft.dtype == zero_draft.dtype
+            ):
+                next_tokens, num_draft, real = g_tokens, g_num_draft, True
+        drafts, aux, src, rejected = self._dflash_forward_sample_glue(
+            input_ids,
+            positions,
+            block_size,
+            next_tokens,
+            num_draft,
+            rows,
+            src_len,
+            rejected_len,
+        )
+        return drafts, aux, ((src, rejected) if real else None)
+
+    def finish_fold_warmup(self) -> None:
+        """Called by the runner after its spec-decode warmup: logs the
+        draft-forward executables the precompile loads."""
+        counts = self.draft_forward_executables()
+        logger.info(
+            "TPU_SAMPLE_HOST_FAST executables: unfolded %d->%d, folded %d "
+            "(draft buckets x use_max variants)",
+            counts["unfolded_off"],
+            counts["unfolded"],
+            counts["folded"],
+        )
+
+    def _precompile_forward_buckets(self) -> list[int]:
+        """The draft buckets `precompile` warms a forward at."""
+        block_size = self.block_size
+        max_draft_tokens = self._get_padded_len(self._max_chunk_reqs() * block_size)
+        return [
+            n
+            for n in self._draft_token_paddings()
+            if block_size <= n <= max_draft_tokens
+        ]
+
+    def draft_forward_executables(self) -> dict[str, int]:
+        """Draft-forward programs the precompile compiles: plain ones with
+        the fold off, then plain and gluefold ones as configured."""
+        variants = 1 + (self.runner.most_model_len is not None)
+        buckets = self._precompile_forward_buckets()
+        plan = self._glue_fold_plan()
+        folded = sum(1 for n in buckets if n in plan)
+        return {
+            "unfolded_off": len(buckets) * variants,
+            "unfolded": (len(buckets) - folded) * variants,
+            "folded": folded * variants,
+        }
 
     @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
     def _dflash_forward_sample_glue(
@@ -1498,70 +1417,7 @@ class DFlashProposer:
         )
         return drafts, aux, src, rejected
 
-    def _fold_kv_update_and_inputs(
-        self, chunk: DraftChunkInputs, next_tokens: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
-        """kvfold: the chunk's context KV update and its draft input build as
-        one program; returns the builder's (input_ids, positions, seq_lens),
-        or None to run unfolded (nothing has run then)."""
-        if self._dp_lockstep_sharded() or any(
-            name in self.__dict__
-            for name in (
-                "_tpu_precompute_and_update_kv_cache",
-                "_tpu_build_dflash_inputs_next_tokens",
-            )
-        ):
-            return None
-        kv_args = self._kv_update_args(chunk)
-        builder_args = self._prepare_dflash_inputs(
-            chunk, next_tokens_device=next_tokens, build_args_only=True
-        )
-        key = _fold_shape_key(kv_args + tuple(builder_args))
-        if not self._fold_gate("kvfold", key):
-            return None
-        with set_vllm_model_wrapper_context(
-            mesh=self.runner.mesh, vllm_config=self.vllm_config
-        ):
-            _, built = self._tpu_kv_update_and_build_inputs(*kv_args, *builder_args)
-        return built
-
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
-    def _tpu_kv_update_and_build_inputs(
-        self,
-        hidden_states,
-        kv_positions: torch.Tensor,
-        draft_md_tuple: tuple,
-        next_tokens_device: torch.Tensor,
-        query_start_loc: torch.Tensor,
-        position_ids: torch.Tensor,
-        draft_lengths: torch.Tensor,
-        num_reqs: torch.Tensor,
-        block_size: int,
-        padded_len: int,
-        mask_token_id: int,
-        invalid_token_id: int,
-    ):
-        """kvfold program: `_tpu_precompute_and_update_kv_cache` then
-        `_tpu_build_dflash_inputs_next_tokens`, traced into one graph (they
-        share no data; the KV writes stay ahead of the draft forward)."""
-        kv_out = type(self)._tpu_precompute_and_update_kv_cache(
-            self, hidden_states, kv_positions, draft_md_tuple
-        )
-        built = type(self)._tpu_build_dflash_inputs_next_tokens(
-            self,
-            next_tokens_device,
-            query_start_loc,
-            position_ids,
-            draft_lengths,
-            num_reqs,
-            block_size,
-            padded_len,
-            mask_token_id,
-            invalid_token_id,
-        )
-        return kv_out, built
-
-    # --- end gluefold / kvfold ---------------------------------------------
+    # --- end gluefold ------------------------------------------------------
 
     @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
     def _tpu_precompute_and_update_kv_cache(
