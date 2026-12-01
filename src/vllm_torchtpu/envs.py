@@ -14,6 +14,7 @@ if TYPE_CHECKING:
     TPU_DEEPSEEK_V41_ENGRAM_INT32_SLOT_WRITE: bool = True
     TPU_DEEPSEEK_V41_ENGRAM_TILE_SCATTER: bool = True
     TPU_DEEPSEEK_V41_ENGRAM_FUSED_PREP: bool = True
+    TPU_DEEPSEEK_V41_INDEXER_SCHEDULE: str = "identity"
     TPU_DEEPSEEK_V41_IMPL: str = "v2"
     TPU_DEEPSEEK_V41_ENGRAM_CPU_OFFLOAD: bool = False
     TPU_DEEPSEEK_V41_ENGRAM_HBM: str = "auto"
@@ -457,6 +458,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Deprecated aliases, resolved by the DSV41 serving-policy verifier.
     # v1 was removed; the verifier rejects it with a clear message.
+    "TPU_DEEPSEEK_V41_INDEXER_SCHEDULE": env_with_choices(
+        "TPU_DEEPSEEK_V41_INDEXER_SCHEDULE", "identity", ["identity", "long_first"]
+    ),
     "TPU_DEEPSEEK_V41_IMPL": env_with_choices(
         "TPU_DEEPSEEK_V41_IMPL", "v2", ["v1", "v2"]
     ),

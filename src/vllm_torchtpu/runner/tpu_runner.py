@@ -128,6 +128,7 @@ from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
 )
 from vllm_torchtpu.platforms.pcp_validation import PcpStaticSupportValidator
 from vllm_torchtpu.platforms.tpu_block_size_utils import unified_kv_layout_enabled
+from vllm_torchtpu.runner import dsv41_indexer_schedule
 from vllm_torchtpu.runner import min_tokens as min_tokens_mask
 from vllm_torchtpu.runner import utils as runner_utils
 from vllm_torchtpu.runner.kv_cache_manager import KVCacheManager
@@ -937,6 +938,13 @@ class TPUModelRunner(GPUModelRunner):
             min_req_size=MIN_NUM_SEQS, max_req_size=self.max_num_reqs
         )
         self._init_num_reqs_caps()
+        self._indexer_schedule = (
+            dsv41_indexer_schedule.long_first_swaps
+            if self._is_deepseek_v41
+            and envs.TPU_DEEPSEEK_V41_IMPL == "v2"
+            and envs.TPU_DEEPSEEK_V41_INDEXER_SCHEDULE == "long_first"
+            else None
+        )
 
         self.sample_from_logits_func = self.sample_from_logits
 
@@ -1562,6 +1570,20 @@ class TPUModelRunner(GPUModelRunner):
         num_windowed = num_decode
         if spec_decode_tokens and num_decode < num_reqs:
             num_windowed = partition(num_decode, num_reqs - 1, 1)
+        if num_decode == 0 and num_windowed == num_reqs and self._indexer_schedule:
+            from vllm_torchtpu.kernels.deepseek_v41.index_selection.fp8.tuned import (
+                PACKED_FP8_MQA_CONFIG,
+            )
+
+            scheduled = scheduler_output.num_scheduled_tokens
+            width = PACKED_FP8_MQA_CONFIG.query_tile
+            if all(scheduled[r] == width for r in self.input_batch.req_ids[:num_reqs]):
+                lengths = [
+                    int(n) + width
+                    for n in self.input_batch.num_computed_tokens_cpu[:num_reqs]
+                ]
+                for dst, src in self._indexer_schedule(lengths):
+                    self.input_batch.swap_states(dst, src)
         mla_dispatch.maybe_order_prefills_by_kv_len(
             self, num_decode, num_reqs, scheduler_output, spec_decode_tokens
         )
