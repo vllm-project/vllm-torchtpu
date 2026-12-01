@@ -55,6 +55,26 @@ proper prefix of an added token for some ``p <= s``, which is checked, and
 such an end is not reused. The ids before ``e`` are then those of the same
 pieces, and the rest is split from ``e`` as the full scan would.
 
+Long pieces (``VLLM_TPU_SEGMENT_TOKENIZE_SPLIT_CHARS=N``, default 16384): a
+message body can be one piece of several hundred thousand tokens (a large tool
+result, a system prompt with tool schemas), and ``encode_batch`` encodes one
+piece on one core, so a cold 200,000-token piece costs about 0.6 s. A piece
+longer than N characters is cut into parts of about N characters, and the parts
+are encoded in the same ``encode_batch`` call, on all cores. A cut is placed only
+after a newline that is followed by a printable ASCII character other than a
+space. With the pre-tokenizers this is enabled for (``_SPLITS_AFTER_NEWLINE``:
+the DeepSeek-V3/V4 and the GPT-4-style Split regexes, then a ByteLevel step
+that adds no prefix space) and no normalizer, every pre-tokenizer match that
+contains that newline ends at it: each alternative that can match a newline
+ends with a newline or whitespace run, and no alternative can start with a
+newline and then take a non-space character. So the pre-tokenizer cuts the
+whole piece at the same position, BPE encodes each pre-token on its own, and
+the ids of the parts concatenate to the ids of the piece. For example,
+``"x = 1\nreturn x"`` is cut before ``return``: the regex split of the whole
+text is ``["x", " =", " ", "1", "\n", "return", " x"]``, and the two parts
+split to the first five and the last two of these words. Other tokenizers
+keep whole pieces.
+
 Trusted ids: before a request leaves the API server, vLLM checks that every
 prompt id is in the vocabulary with a ``max()`` and ``min()`` over the whole
 id list, on the event loop. Every id this module returns comes from the
@@ -83,6 +103,27 @@ logger = init_logger(__name__)
 # Pieces shorter than this are re-encoded every time (cheap) rather than
 # cached, so the cache holds message bodies, not template glue.
 _MIN_CACHED_CHARS = 64
+
+# Cut points for long pieces: after a newline, before a printable ASCII
+# character other than a space (see "Long pieces" above).
+_CUT_AFTER_NEWLINE = re.compile(r"\n(?=[\x21-\x7e])")
+
+# Split regexes (with behavior "isolated") for which the cut above is exact:
+# no match runs from a newline into a following non-space character. They are
+# the DeepSeek-V3/V4 pre-tokenizer's three steps and the GPT-4-style pattern
+# (Qwen, GLM and others). A pre-tokenizer with any other Split step keeps
+# whole pieces.
+_SPLITS_AFTER_NEWLINE = frozenset(
+    [
+        r"\p{N}{1,3}",
+        "[\u4e00-\u9fa5\u3040-\u309f\u30a0-\u30ff]+",
+        "[!\"#$%&'()*+,\\-./:;<=>?@\\[\\\\\\]^_`{|}~][A-Za-z]+|"
+        "[^\r\n\\p{L}\\p{P}\\p{S}]?[\\p{L}\\p{M}]+| ?[\\p{P}\\p{S}]+[\r\n]*|"
+        "\\s*[\r\n]+|\\s+(?!\\S)|\\s+",
+        r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}|"
+        r" ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+    ]
+)
 
 _FIRST_COMPARED_CHARS = 4096
 # Texts that differ in the last chars before a position cannot share a prefix
@@ -171,6 +212,55 @@ def _prepends_on_first_split_only(backend: Any) -> bool:
         )
 
     return first_only(json.loads(backend.to_str()).get("pre_tokenizer"))
+
+
+def _cuts_after_newline_are_exact(backend: Any) -> bool:
+    """Whether cutting a piece after a newline that a printable non-space ASCII
+    character follows leaves its ids unchanged (see "Long pieces" above)."""
+    spec = json.loads(backend.to_str())
+    normalizer = spec.get("normalizer")
+    if normalizer is not None and not (
+        normalizer.get("type") == "Sequence" and not normalizer.get("normalizers")
+    ):
+        return False
+    pre = spec.get("pre_tokenizer")
+    if pre is None:
+        return False
+    steps = pre["pretokenizers"] if pre.get("type") == "Sequence" else [pre]
+    if not steps or steps[-1].get("type") != "ByteLevel":
+        return False
+    last = steps[-1]
+    if last.get("add_prefix_space") or last.get("use_regex"):
+        return False
+    for step in steps[:-1]:
+        if (
+            step.get("type") != "Split"
+            or step.get("behavior") != "Isolated"
+            or step.get("invert")
+            or step.get("pattern", {}).get("Regex") not in _SPLITS_AFTER_NEWLINE
+        ):
+            return False
+    return True
+
+
+def split_after_newlines(piece: str, chars: int) -> list[str]:
+    """``piece`` cut into parts of at least ``chars`` characters, each cut after a
+    newline that a printable non-space ASCII character follows.
+
+    For example, with ``chars=4``, ``"ab\ncd\n  e\nfg"`` gives
+    ``["ab\ncd\n  e\n", "fg"]``: the cut after the second newline is skipped
+    because a space follows it.
+    """
+    parts: list[str] = []
+    start = 0
+    while len(piece) - start > chars:
+        m = _CUT_AFTER_NEWLINE.search(piece, start + chars)
+        if m is None:
+            break
+        parts.append(piece[start : m.end()])
+        start = m.end()
+    parts.append(piece[start:])
+    return parts
 
 
 def _overlapping_pair(first: list[str], second: list[str]) -> tuple[str, str] | None:
@@ -297,7 +387,13 @@ class RecentPrompts:
 class SegmentTokenizer:
     """Encodes text exactly as ``backend.encode(text, add_special_tokens=False)``."""
 
-    def __init__(self, backend: Any, max_cached_tokens: int, max_prompts: int = 0):
+    def __init__(
+        self,
+        backend: Any,
+        max_cached_tokens: int,
+        max_prompts: int = 0,
+        split_chars: int = 0,
+    ):
         # Private copy: transformers mutates truncation/padding on the shared
         # backend per call, which must not leak into these encodes.
         self._backend = copy.deepcopy(backend)
@@ -323,6 +419,12 @@ class SegmentTokenizer:
         self._max_cached_tokens = max_cached_tokens
         self._lock = threading.Lock()
         self._recent = RecentPrompts(alts, max_prompts) if max_prompts > 0 else None
+        # 0 when long pieces are encoded whole.
+        self._split_chars = (
+            split_chars
+            if split_chars > 0 and _cuts_after_newline_are_exact(self._backend)
+            else 0
+        )
         self.hits = 0
         self.misses = 0
 
@@ -403,9 +505,22 @@ class SegmentTokenizer:
                     todo.append(piece)
             self.misses += len(todo)
         if todo:
-            encs = self._backend.encode_batch(todo, add_special_tokens=False)
-            for piece, enc in zip(todo, encs):
-                found[piece] = list(map(self._ints.__getitem__, enc.ids))
+            parts: list[str] = []
+            spans: list[tuple[int, int]] = []
+            for piece in todo:
+                start = len(parts)
+                if self._split_chars and len(piece) > self._split_chars:
+                    parts.extend(split_after_newlines(piece, self._split_chars))
+                else:
+                    parts.append(piece)
+                spans.append((start, len(parts)))
+            encs = self._backend.encode_batch(parts, add_special_tokens=False)
+            to_int = self._ints.__getitem__
+            for piece, (start, end) in zip(todo, spans):
+                piece_ids: list[int] = []
+                for enc in encs[start:end]:
+                    piece_ids.extend(map(to_int, enc.ids))
+                found[piece] = piece_ids
             with self._lock:
                 for piece in todo:
                     if len(piece) >= _MIN_CACHED_CHARS:
@@ -491,7 +606,9 @@ _INSTANCES: dict[int, tuple[Any, SegmentTokenizer | None]] = {}
 _INSTANCES_LOCK = threading.Lock()
 
 
-def get_segment_tokenizer(tokenizer: Any, max_cached_tokens: int, max_prompts: int = 0):
+def get_segment_tokenizer(
+    tokenizer: Any, max_cached_tokens: int, max_prompts: int = 0, split_chars: int = 0
+):
     """One ``SegmentTokenizer`` per vLLM tokenizer object, or None if ineligible."""
     with _INSTANCES_LOCK:
         if id(tokenizer) in _INSTANCES:
@@ -505,14 +622,15 @@ def get_segment_tokenizer(tokenizer: Any, max_cached_tokens: int, max_prompts: i
         else:
             reason = SegmentTokenizer.eligible(backend)
         if reason is None:
-            seg = SegmentTokenizer(backend, max_cached_tokens, max_prompts)
+            seg = SegmentTokenizer(backend, max_cached_tokens, max_prompts, split_chars)
             logger.info(
                 "VLLM_TPU_SEGMENT_TOKENIZE: piecewise prompt tokenization on "
                 "(%d added tokens, cache %d tokens, ~12 B/token, prefix reuse "
-                "over %d recent prompts).",
+                "over %d recent prompts, pieces over %d chars split, 0 = never).",
                 len(seg._added_id),
                 max_cached_tokens,
                 max_prompts,
+                seg._split_chars,
             )
         else:
             logger.warning(
@@ -541,12 +659,15 @@ def patch_renderer_segment_tokenize() -> None:
     orig = cls._tokenize_prompt
     max_cached = envs.VLLM_TPU_SEGMENT_TOKENIZE_CACHE_TOKENS
     max_prompts = envs.VLLM_TPU_SEGMENT_TOKENIZE_PREFIX_PROMPTS
+    split_chars = envs.VLLM_TPU_SEGMENT_TOKENIZE_SPLIT_CHARS
 
     def _tokenize_prompt(self, prompt, params):
         kwargs = params.get_encode_kwargs()
         if kwargs.get("add_special_tokens") or self._wants_offsets(prompt, params):
             return orig(self, prompt, params)
-        seg = get_segment_tokenizer(self.get_tokenizer(), max_cached, max_prompts)
+        seg = get_segment_tokenizer(
+            self.get_tokenizer(), max_cached, max_prompts, split_chars
+        )
         if seg is None:
             return orig(self, prompt, params)
         ids = seg.encode(prompt["prompt"])

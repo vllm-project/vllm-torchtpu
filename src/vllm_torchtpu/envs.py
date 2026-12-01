@@ -1450,6 +1450,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_SEGMENT_TOKENIZE_PREFIX_PROMPTS": env_nonnegative_int(
         "VLLM_TPU_SEGMENT_TOKENIZE_PREFIX_PROMPTS", 0
     ),
+    # Pieces (text between added tokens) longer than this many characters are
+    # cut after newlines and encoded on all cores (segment_tokenize.py, "Long
+    # pieces"); only for pre-tokenizers where the cut is exact. 0 keeps whole
+    # pieces.
+    "VLLM_TPU_SEGMENT_TOKENIZE_SPLIT_CHARS": env_nonnegative_int(
+        "VLLM_TPU_SEGMENT_TOKENIZE_SPLIT_CHARS", 16384
+    ),
     # API server: prime each request's decode stream with the shortest prompt
     # suffix of 4 to 23 tokens that decodes to whole characters, instead of
     # the whole prompt (detok_prime_suffix.py). Same text out. A rollout

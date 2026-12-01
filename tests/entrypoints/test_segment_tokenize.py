@@ -29,7 +29,11 @@ from tokenizers import AddedToken, Tokenizer, decoders, models, pre_tokenizers, 
 from vllm.exceptions import VLLMValidationError
 from vllm.renderers import base as renderer_base
 
-from vllm_torchtpu.segment_tokenize import SegmentTokenizer, TokenizerMadeIds
+from vllm_torchtpu.segment_tokenize import (
+    SegmentTokenizer,
+    TokenizerMadeIds,
+    split_after_newlines,
+)
 
 SPECIALS = [
     "<|user|>",
@@ -156,6 +160,89 @@ def test_cold_pieces_encode_in_parallel():
         t.join()
     for text in texts:
         assert results[text] == tok.encode(text, add_special_tokens=False).ids
+
+
+def test_split_after_newlines_cuts_only_before_printable_characters():
+    # A cut needs a newline followed by a printable ASCII character other than
+    # a space, and each part but the last has at least `chars` characters.
+    assert split_after_newlines("ab\ncd\n  e\nfg", 4) == ["ab\ncd\n  e\n", "fg"]
+    assert split_after_newlines("ab\n\ncd", 1) == ["ab\n\n", "cd"]
+    assert split_after_newlines("abc", 1) == ["abc"]
+    assert split_after_newlines("a\n b\n\tc", 1) == ["a\n b\n\tc"]
+    text = "x = 1\nreturn x\n" * 50
+    parts = split_after_newlines(text, 16)
+    assert "".join(parts) == text and len(parts) > 10
+
+
+class _CountingBackend:
+    """Forwards to a tokenizer and records the size of each encode_batch call."""
+
+    def __init__(self, tok):
+        self._tok = tok
+        self.batch_sizes = []
+
+    def encode_batch(self, pieces, add_special_tokens):
+        self.batch_sizes.append(len(pieces))
+        return self._tok.encode_batch(pieces, add_special_tokens=add_special_tokens)
+
+
+def test_long_pieces_split_match_full_encode():
+    tok = _toy_tokenizer()
+    # split_chars=1 cuts at every eligible newline: the strictest check.
+    seg = SegmentTokenizer(tok, max_cached_tokens=10_000, split_chars=1)
+    assert seg._split_chars == 1
+    backend = _CountingBackend(tok)
+    seg._backend = backend
+    rng = random.Random(4)
+    for _ in range(3000):
+        text = _random_text(rng, rng.randrange(1, 40))
+        want = tok.encode(text, add_special_tokens=False).ids
+        assert seg.encode(text) == want, repr(text)
+        assert seg.encode(text) == want, repr(text)
+    # Cut pieces reach the backend as more parts than there are pieces.
+    split = SegmentTokenizer(tok, max_cached_tokens=10_000, split_chars=8)
+    split._backend = backend
+    backend.batch_sizes.clear()
+    text = "<|user|>" + "def f(x):\n\treturn x\nprint(f(1))\n" * 20
+    assert split.encode(text) == tok.encode(text, add_special_tokens=False).ids
+    assert backend.batch_sizes and backend.batch_sizes[0] > 1
+
+
+def test_long_pieces_stay_whole_for_an_unlisted_pre_tokenizer():
+    tok = _toy_tokenizer()
+    tok.pre_tokenizer = pre_tokenizers.Sequence(
+        [
+            pre_tokenizers.Split(tokenizers.Regex(r"\S+\s*"), behavior="isolated"),
+            pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False),
+        ]
+    )
+    assert SegmentTokenizer(tok, 10_000, split_chars=1)._split_chars == 0
+    tok.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    assert SegmentTokenizer(tok, 10_000, split_chars=1)._split_chars == 0
+
+
+DSV4 = os.environ.get("SEGMENT_TOKENIZE_TEST_DSV4_TOKENIZER")
+
+
+def test_deepseek_v4_long_pieces_split_match_full_encode():
+    """The DeepSeek-V3/V4 pre-tokenizer is on the list of exact cuts. Point
+    SEGMENT_TOKENIZE_TEST_DSV4_TOKENIZER at a tokenizer.json to run it."""
+    if not DSV4:
+        pytest.skip("SEGMENT_TOKENIZE_TEST_DSV4_TOKENIZER is not set")
+    tok = Tokenizer.from_file(DSV4)
+    seg = SegmentTokenizer(tok, max_cached_tokens=1 << 20, split_chars=1)
+    assert seg._split_chars == 1
+    rng = random.Random(5)
+    atoms = list("ab Z_9\n\r\t.,;:'\"(){}[]<>=+-*/#!?@$%^&|~`\\") + [
+        "東京", "é", "😀", "́", "　", "12345", "x\n", "\n ", " \n", "'s", "<｜User｜>",
+    ]
+    for _ in range(5000):
+        text = "".join(rng.choice(atoms) for _ in range(rng.randrange(1, 120)))
+        seg._cache.clear()
+        seg._cached_tokens = 0
+        assert seg.encode(text) == tok.encode(text, add_special_tokens=False).ids, repr(
+            text
+        )
 
 
 def test_cached_instance_keeps_its_tokenizer(monkeypatch):
