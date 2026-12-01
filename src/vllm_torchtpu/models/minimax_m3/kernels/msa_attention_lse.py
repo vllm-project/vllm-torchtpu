@@ -347,7 +347,12 @@ def configure_max_free(
             enabled = envs.TPU_MINIMAX_M3_MSA_MAX_FREE
         if mxu_mask is None:
             mxu_mask = envs.TPU_MINIMAX_M3_MSA_MXU_MASK
-    MAX_FREE = bool(enabled) and bound <= _MAX_FREE_SCORE_BOUND
+    # TPU_MINIMAX_M3_MSA_MAX_FREE_BOUND (default 75): the largest accepted
+    # score bound. exp(75) leaves e^13 of f32 range; a 2048-key row sum (e^7.6)
+    # times |v| <= ~50 (e^3.9) needs e^11.5, so bounds up to ~76.5 + margin are
+    # still safe (MiniMax-M3.1 loads at 76.7).
+    limit = float(os.environ.get("TPU_MINIMAX_M3_MSA_MAX_FREE_BOUND", _MAX_FREE_SCORE_BOUND))
+    MAX_FREE = bool(enabled) and bound <= limit
     MXU_MASK = MAX_FREE and bool(mxu_mask)
     if bf16_query_bound is None:
         bf16_query_bound = bound
@@ -356,12 +361,12 @@ def configure_max_free(
         if MAX_FREE:
             msg = (
                 f"{MAX_FREE_ENV}=1: MSA score bound {bound:.1f} <= "
-                f"{_MAX_FREE_SCORE_BOUND:.1f}, max-free softmax on (MXU mask {MXU_MASK})."
+                f"{limit:.1f}, max-free softmax on (MXU mask {MXU_MASK})."
             )
         else:
             msg = (
                 f"{MAX_FREE_ENV}=1 refused: MSA score bound {bound:.1f} > "
-                f"{_MAX_FREE_SCORE_BOUND:.1f}; keeping the running max."
+                f"{limit:.1f}; keeping the running max."
             )
         if MAX_FREE_BF16_QUERIES != MAX_FREE:
             msg += (
@@ -3508,18 +3513,30 @@ def _k27_route(q, kv_cache, selected, local_page, local_limit, page_table,
     cache_size = kw["page_cache_slots"] if kw["scale_cache"] is not None else 0
     scale_rows = kw["scale_rows"]
     num_tokens = selected.shape[0]
-    if (
-        lv is None
-        or not cache_size
-        or kw["page_cache_bf16"]
-        or selected.shape[1] != 1
-        or not isinstance(first_head, int)
-        or not (isinstance(scale_rows, tuple) and all(isinstance(r, int) for r in scale_rows))
-        or "maxfree" not in max_free_levers()
-        or "qk8" not in prefill_precision_levers(kw["prefill_precision"])
-        or "pv8" in prefill_precision_levers(kw["prefill_precision"])
-        or num_tokens <= _DECODE_MAX_TOKENS
-    ):
+    if lv is None:
+        return None
+    precision = prefill_precision_levers(kw["prefill_precision"])
+    reasons = [
+        name
+        for name, bad in (
+            ("no page cache", not cache_size),
+            ("bf16 page cache", kw["page_cache_bf16"]),
+            ("several KV heads", selected.shape[1] != 1),
+            ("traced head", not isinstance(first_head, int)),
+            ("scale rows", not (isinstance(scale_rows, tuple)
+                                and all(isinstance(r, int) for r in scale_rows))),
+            ("no max-free", "maxfree" not in max_free_levers()),
+            ("no qk8", "qk8" not in precision),
+            ("pv8", "pv8" in precision),
+            ("<= decode tokens", num_tokens <= _DECODE_MAX_TOKENS),
+        )
+        if bad
+    ]
+    shape = (f"q {tuple(q.shape)} selected {tuple(selected.shape)} kv {tuple(kv_cache.shape)} "
+             f"table {tuple(page_table.shape)} slots {cache_size}")
+    if reasons:
+        # Once per (reason, shape) and process, at trace time.
+        _proof(f"{k27.ENV}:skip {reasons} {shape}", "tile kernel kept")
         return None
     q_tok = q.transpose(1, 0, 2) if kw["q_head_major"] else q
     W = lv["w"]
@@ -3564,8 +3581,9 @@ def _k27_route(q, kv_cache, selected, local_page, local_limit, page_table,
         interpret=kw["interpret"],
     )
     if res is None:
+        _proof(f"{k27.ENV}:skip unsupported {shape}", "tile kernel kept (k27.supported)")
         return None
-    _proof(k27.ENV, f"MSA prefill page-major attention {lv}")
+    _proof(f"{k27.ENV} {shape}", f"MSA prefill page-major attention {lv}")
     if k27_hm:
         out, lse = res[0][:, :num_tokens], res[1][:, :num_tokens]
         if head_major:
