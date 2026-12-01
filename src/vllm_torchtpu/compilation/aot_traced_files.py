@@ -26,16 +26,22 @@ artifact (one file per rank, written atomically, rewritten by every cold
 compile that follows a missed load). A warm load whose source check passed
 hashes that list only if it is non-empty, every file in it is readable, and it
 contains every file the source check covered. The hash then still covers the
-current contents of all the artifact's source files, so two different programs
-cannot share a dir. Any other list (absent, stale, from another layout) is
-ignored and today's set is hashed, which can cost a recompile but never reuses
-the wrong one.
+current contents of all the artifact's source files that vLLM tracks, so a
+change to any of them still moves the dir. Any other list (absent, stale, from
+another layout) is ignored and today's set is hashed, which can cost a
+recompile but does not reuse a dir hashed over other contents of those files.
+
+The list is saved as strings and compared as strings. vLLM 0.29 fills
+``traced_files`` with strings, later versions with ``Path`` objects; a replayed
+list is put back in the set's own element type.
 """
 
 import contextvars
 import json
 import os
 import tempfile
+from collections.abc import Iterable
+from pathlib import Path, PurePath
 from typing import Any
 
 from vllm_torchtpu.logger import init_logger
@@ -60,7 +66,9 @@ def traced_files_path(aot_compilation_path: str) -> str:
     return aot_compilation_path + _SUFFIX
 
 
-def write_traced_files(aot_compilation_path: str, files: set[str]) -> None:
+def write_traced_files(
+    aot_compilation_path: str, files: Iterable[str | os.PathLike[str]]
+) -> None:
     path = traced_files_path(aot_compilation_path)
     directory = os.path.dirname(path)
     os.makedirs(directory, exist_ok=True)
@@ -69,7 +77,7 @@ def write_traced_files(aot_compilation_path: str, files: set[str]) -> None:
     )
     try:
         with os.fdopen(fd, "w") as f:
-            json.dump(sorted(files), f)
+            json.dump(sorted(str(name) for name in files), f)
         # mkstemp makes the file 0600; a restored cache may be read by another
         # uid.
         os.chmod(tmp, 0o644)
@@ -107,6 +115,13 @@ def replayable(files: list[str], covered: set[str]) -> str | None:
         if name != "<string>" and not os.access(name, os.R_OK):
             return f"{name} is not readable"
     return None
+
+
+def _in_set_type(traced_files: set[Any], names: list[str]) -> set[Any]:
+    """``names`` as elements of the same type as ``traced_files``'."""
+    if any(isinstance(name, PurePath) for name in traced_files):
+        return {Path(name) for name in names}
+    return set(names)
 
 
 def patch_vllm_aot_traced_files() -> None:
@@ -148,7 +163,7 @@ def patch_vllm_aot_traced_files() -> None:
         if files is None:
             return
         traced_files = vllm_config.compilation_config.traced_files
-        reason = replayable(files, set(traced_files))
+        reason = replayable(files, {str(name) for name in traced_files})
         if reason is not None:
             logger.info(
                 "Not hashing %s (%s); hashing the artifact's sources.",
@@ -157,8 +172,9 @@ def patch_vllm_aot_traced_files() -> None:
             )
             return
         logger.info("Hashing the cold compile's traced files from %s.", path)
+        replay = _in_set_type(traced_files, files)
         traced_files.clear()
-        traced_files.update(files)
+        traced_files.update(replay)
 
     def backend_call(self: Any, graph: Any, example_inputs: Any) -> Any:
         path = _COLD_PATH.get()
@@ -170,8 +186,10 @@ def patch_vllm_aot_traced_files() -> None:
             aot_dir = os.path.dirname(os.path.dirname(path))
             if traced_files and self.compilation_config.local_cache_dir == aot_dir:
                 try:
-                    write_traced_files(path, set(traced_files))
-                except OSError as e:
+                    write_traced_files(path, traced_files)
+                except Exception as e:
+                    # Never fail the compile over the list: without it the next
+                    # warm load hashes today's set.
                     logger.warning("Could not save %s: %s", traced_files_path(path), e)
         return orig_backend_call(self, graph, example_inputs)
 

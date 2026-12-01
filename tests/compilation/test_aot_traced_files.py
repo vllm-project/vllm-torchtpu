@@ -16,6 +16,7 @@ only a list that covers every source file of the artifact."""
 
 import json
 import os
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -31,15 +32,19 @@ from vllm_torchtpu.compilation.aot_traced_files import (
 
 
 @pytest.fixture
-def sources(tmp_path):
-    """Readable source files: the cold set and the artifact's inlined subset."""
+def sources(request, tmp_path):
+    """Readable source files: the cold set and the artifact's inlined subset.
+
+    The entries are strings, as vLLM 0.29 records them, unless the test asks
+    for ``Path`` (later vLLM versions) through indirect parametrization."""
+    kind = getattr(request, "param", str)
     src = tmp_path / "src"
     src.mkdir()
     paths = {}
     for name in ("model", "layers", "attention", "helpers"):
         f = src / f"{name}.py"
         f.write_text(f"# {name}\n")
-        paths[name] = str(f)
+        paths[name] = kind(str(f))
     cold = set(paths.values())
     inlined = {paths["model"], paths["layers"]}
     return cold, inlined
@@ -182,3 +187,30 @@ def test_patch_is_idempotent(run):
     patch_vllm_aot_traced_files()
     assert decorators._try_load_aot_compiled_fn is patched
     assert aot_traced_files._LOADING_PATH.get() is None
+
+
+@pytest.mark.parametrize("sources", [Path], indirect=True)
+def test_path_entries_are_saved_as_strings_and_replayed_as_paths(run):
+    """Later vLLM versions record ``Path`` objects: the list is saved as
+    strings, the coverage check still matches, and the replayed set holds
+    ``Path`` objects again."""
+    run.cold_compile()
+    assert read_traced_files(run.path) == sorted(str(p) for p in run.cold)
+    assert run.warm_load() == "loaded"
+    assert run.hashed == [run.cold, run.cold]
+    assert all(isinstance(p, Path) for p in run.hashed[-1])
+
+
+def test_a_failed_save_does_not_fail_the_compile(run, monkeypatch):
+    """Any error while saving the list (not just OSError) is logged and the
+    compile goes on; the next warm load then hashes today's set."""
+
+    def boom(path, files):
+        raise TypeError("not serializable")
+
+    monkeypatch.setattr(aot_traced_files, "write_traced_files", boom)
+    run.cold_compile()
+    assert read_traced_files(run.path) is None
+    assert run.hashed == [run.cold]
+    assert run.warm_load() == "loaded"
+    assert run.hashed[-1] == run.inlined
