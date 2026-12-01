@@ -29,6 +29,7 @@ DENSE_STATIC_ARGS = ("cache_layout", "max_model_len", "query_size", "query_count
     "reuse_keys",
     "block_maxima",
     "ue8m0_scale",
+    "issue_depth",
 )
 
 

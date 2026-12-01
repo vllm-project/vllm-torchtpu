@@ -15,7 +15,6 @@
 
 from dataclasses import replace
 from functools import partial, reduce
-from inspect import unwrap
 from itertools import accumulate
 from typing import cast
 
@@ -25,12 +24,9 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-from vllm_torchtpu import envs
-
 from . import common, tuned
 from .cache import PAGE_RECORDS, PAGE_ROWS, PackedFP8Layout
 from .common import _dma_rows, _paired_scores, _reduce_heads
-from .dense_logits import fp8_paged_mqa_logits as score_generic_tiles
 from .tuned import PACKED_FP8_MQA_CONFIG
 
 
@@ -485,6 +481,7 @@ def fp8_paged_mqa_logits(
     block_maxima: int = 0,
     visible_only: bool = False,
     ue8m0_scale: bool = False,
+    issue_depth: int = 0,
 ) -> jax.Array | tuple[jax.Array, ...]:
     """Score request-ordered FP8 E4M3 queries [T,32,128] against paged FP8 keys.
 
@@ -508,25 +505,11 @@ def fp8_paged_mqa_logits(
     key_tile = tuned.paged_mqa_key_tile(
         max_model_len, layout.page_size, config.key_tile
     )
-    # A balanced K tile can end partway through a packed fragment group.
-    # The generic pipeline handles this layout without unrolling v2's tail.
-    if key_tile % (_GROUP * info.mxu_column_size):
-        return unwrap(score_generic_tiles)(
-            q,
-            kv_cache,
-            weights,
-            context_lens,
-            block_table,
-            query_start_loc=query_start_loc,
-            max_model_len=max_model_len,
-            q_scale=q_scale,
-            query_size=query_size,
-            cache_layout=layout,
-            query_start=query_start,
-            query_count=query_count,
-            reuse_keys=reuse_keys,
-            block_maxima=block_maxima,
-            ue8m0_scale=ue8m0_scale,
+    group_width = _GROUP * info.mxu_column_size
+    if key_tile % group_width:
+        raise ValueError(
+            f"dense_logits_v2 requires key_tile ({key_tile}) divisible by "
+            f"{group_width} (page_size={layout.page_size})"
         )
     # Allow the largest banks to use 29-bit row addresses.
     bank_rows = common._bank_rows(banks, layout)
@@ -552,7 +535,7 @@ def fp8_paged_mqa_logits(
         if inner:
             plan.append((_INNER, inner, slice(0, inner)))
     deep = packed_shape and tile == config.query_tile and not (plan or block)
-    depth = envs.TPU_DEEPSEEK_V41_INDEXER_ISSUE_DEPTH or (12 if deep else 8)
+    depth = issue_depth or (12 if deep else 8)
     tiling = replace(config, key_tile=key_tile, query_tile=tile, issue_depth=depth)
     resident = reuse_keys and table.shape[1] == 1
     static = (

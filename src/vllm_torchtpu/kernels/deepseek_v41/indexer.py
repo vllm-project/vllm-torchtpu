@@ -30,48 +30,31 @@ def pipeline_score_topk(
     select: Callable[[jax.Array, Any, int | None], Any],
     output: Any,
     *,
-    bounded: bool,
-    serial: bool = False,
-    tile_order: jax.Array | None = None,
     scheduling_group_slot: int | None = None,
 ) -> Any:
-    """Score and select each fixed tile, optionally limiting score lifetimes.
+    """Overlap TensorCore scoring of tile t+1 with SparseCore top-k of tile t.
 
-    Small decode batches can expose independent tiles to XLA. Bounded batches
-    pair next-tile scoring with current selection and use a loop for long runs.
-    An optional permutation changes execution order while preserving output rows.
+    Each tile materializes a `[tile_rows, score_width]` FP32 score buffer in
+    HBM (up to 1 GiB at 256 rows x 1M width). Bounding live score buffers to
+    two ping-pong tiles prevents XLA from hoisting all `score` calls ahead of
+    `select` and exhausting HBM.
     """
     if num_tiles < 1:
         raise ValueError("The score/top-k pipeline requires at least one tile")
 
-    def physical(tile):
-        return tile if tile_order is None else tile_order[tile]
-
     def prepare(tile):
-        return physical(tile) * tile_rows
+        return tile * tile_rows
 
-    def select_tile(tile, scores, group):
-        return select(physical(tile), scores, group)
-
-    def write(tile, selected, output):
+    def write(tile, selected, acc):
         start = prepare(tile)
         return jax.tree.map(
             lambda dst, src: lax.dynamic_update_slice_in_dim(dst, src, start, axis=0),
-            output,
+            acc,
             selected,
         )
 
-    if not bounded:
-        for tile in range(num_tiles):
-            index = jnp.int32(tile)
-            if serial:
-                # Bound score lifetime and keep SparseCore calls unrolled.
-                index, output = lax.optimization_barrier((index, output))
-            scores = score(prepare(index), None)
-            output = write(index, select_tile(index, scores, None), output)
-        return output
     if num_tiles > 16:
-        return _pipeline_loop(num_tiles, prepare, score, select_tile, write, output)
+        return _pipeline_loop(num_tiles, prepare, score, select, write, output)
 
     if num_tiles > 1:
         group_base = (
@@ -81,32 +64,37 @@ def pipeline_score_topk(
         )
     else:
         group_base = 0
-    # Gate current scores and next preparation on the previous selection
-    # so unrolling does not extend every score buffer's lifetime.
-    # Each pair shares a program-unique scheduling group for TPU overlap.
+    # Unrolled ping-pong schedule for <= 16 tiles. Each (score[t+1], select[t])
+    # pair shares a program-unique XLA scheduling group so TensorCore and
+    # SparseCore overlap without extending prior score buffer lifetimes.
     with jax.named_scope("DSV41ScoreTopKBoundedPipeline"):
         current = score(prepare(jnp.int32(0)), None)
         previous = None
         for tile in range(num_tiles - 1):
             prepared = prepare(jnp.int32(tile + 1))
             if previous is not None:
+                # Wait for tile-1 SparseCore selection to finish before issuing
+                # tile+1 TensorCore scoring so XLA frees tile-1's HBM score
+                # buffer (keeping at most 2 score tiles live instead of num_tiles).
                 previous, current, prepared = lax.optimization_barrier(
                     (previous, current, prepared)
                 )
                 output = write(jnp.int32(tile - 1), previous, output)
             group = group_base + tile
             following = score(prepared, group)
-            previous = select_tile(jnp.int32(tile), current, group)
+            previous = select(jnp.int32(tile), current, group)
             current = following
         if previous is not None:
+            # Flush the penultimate selection before the final tile's top-k so
+            # XLA does not keep the penultimate score buffer live into tail write.
             previous, current = lax.optimization_barrier((previous, current))
             output = write(jnp.int32(num_tiles - 2), previous, output)
         last = jnp.int32(num_tiles - 1)
-        return write(last, select_tile(last, current, None), output)
+        return write(last, select(last, current, None), output)
 
 
 def _pipeline_loop(num_tiles, prepare, score, select, write, output):
-    """Alternate score buffers in a two-tile loop body."""
+    """Alternate two score buffers in a rolled loop for long (>16 tile) runs."""
     first = score(prepare(jnp.int32(0)), None)
 
     def pair_tiles(tile, prepared, current):
@@ -116,6 +104,9 @@ def _pipeline_loop(num_tiles, prepare, score, select, write, output):
         tile = 2 * pair
         current, result = state
         following, selected = pair_tiles(tile, prepare(tile + 1), current)
+        # Prevent XLA from hoisting tile+2 scoring ahead of tile's SparseCore
+        # selection; otherwise 3+ FP32 score tiles stay live simultaneously
+        # in HBM inside the rolled loop body.
         prepared, selected = lax.optimization_barrier((prepare(tile + 2), selected))
         replacement = score(prepared, None)
         following_selected = select(tile + 1, following, None)

@@ -42,6 +42,7 @@ from vllm_torchtpu.kernels.deepseek_v41.index_selection.fp8 import dense_logits_
 from vllm_torchtpu.kernels.deepseek_v41.index_selection.fp8.cache import (
     PackedFP8Layout,
 )
+from vllm_torchtpu.kernels.deepseek_v41.indexer import pipeline_score_topk
 
 HEADS = 32
 HEAD_DIM = 128
@@ -112,14 +113,37 @@ def test_resolve_chunk_rows_glm52_buckets():
     assert glm52_dense._resolve_chunk_rows(48, 524288, 32) == 48
 
 
-def test_supports_guard_rejects_invalid_inputs():
+def test_supports_shape_contract_positive_and_negative():
     q = jnp.zeros((48, 32, 128), dtype=jnp.float8_e4m3fn)
     cache_sal = jnp.zeros((64, 33, 4, 1024), dtype=jnp.uint8)
     page_indices = jnp.zeros((8 * 512,), dtype=jnp.int32)
     seq_lens = jnp.zeros((8,), dtype=jnp.int32)
 
-    # Wrong layout is rejected everywhere.
-    assert not glm52_dense.supports_glm52_dense_indexer(
+    # Valid GLM-5.2 DCP2 (512K) and DCP1 (1M) shapes are accepted.
+    ok, width = glm52_dense._supports_glm52_dense_indexer_shapes(
+        q,
+        cache_sal,
+        page_indices,
+        seq_lens,
+        k=2048,
+        kv_layout=KVLayout.SEQ_ALONG_LANE,
+        dcp_size=2,
+    )
+    assert ok and width == 512 * 1024
+
+    ok1, width1 = glm52_dense._supports_glm52_dense_indexer_shapes(
+        jnp.zeros((1024, 32, 128), dtype=jnp.float8_e4m3fn),
+        cache_sal,
+        jnp.zeros((8 * 1024,), dtype=jnp.int32),
+        seq_lens,
+        k=2048,
+        kv_layout=KVLayout.SEQ_ALONG_LANE,
+        dcp_size=1,
+    )
+    assert ok1 and width1 == 1024 * 1024
+
+    # Wrong layout is rejected.
+    assert not glm52_dense._supports_glm52_dense_indexer_shapes(
         q,
         cache_sal,
         page_indices,
@@ -127,9 +151,9 @@ def test_supports_guard_rejects_invalid_inputs():
         k=2048,
         kv_layout=KVLayout.HEAD_ALONG_SUBLANE,
         dcp_size=2,
-    )
+    )[0]
     # Score width <= k is rejected.
-    assert not glm52_dense.supports_glm52_dense_indexer(
+    assert not glm52_dense._supports_glm52_dense_indexer_shapes(
         q,
         cache_sal,
         jnp.zeros((8 * 2,), dtype=jnp.int32),
@@ -137,9 +161,9 @@ def test_supports_guard_rejects_invalid_inputs():
         k=2048,
         kv_layout=KVLayout.SEQ_ALONG_LANE,
         dcp_size=2,
-    )
+    )[0]
     # Wrong head count is rejected.
-    assert not glm52_dense.supports_glm52_dense_indexer(
+    assert not glm52_dense._supports_glm52_dense_indexer_shapes(
         jnp.zeros((48, 64, 128), dtype=jnp.float8_e4m3fn),
         cache_sal,
         page_indices,
@@ -147,7 +171,187 @@ def test_supports_guard_rejects_invalid_inputs():
         k=2048,
         kv_layout=KVLayout.SEQ_ALONG_LANE,
         dcp_size=2,
+    )[0]
+    # Page size < 1024 (not divisible by v7x 4*mxu_column_size) is rejected.
+    assert not glm52_dense._supports_glm52_dense_indexer_shapes(
+        q,
+        jnp.zeros((64, 33, 4, 512), dtype=jnp.uint8),
+        page_indices,
+        seq_lens,
+        k=2048,
+        kv_layout=KVLayout.SEQ_ALONG_LANE,
+        dcp_size=2,
+    )[0]
+    # Odd token count with dcp_size=2 is rejected.
+    assert not glm52_dense._supports_glm52_dense_indexer_shapes(
+        jnp.zeros((47, 32, 128), dtype=jnp.float8_e4m3fn),
+        cache_sal,
+        page_indices,
+        seq_lens,
+        k=2048,
+        kv_layout=KVLayout.SEQ_ALONG_LANE,
+        dcp_size=2,
+    )[0]
+
+
+@pytest.mark.parametrize("num_tiles", [1, 4, 17, 18])
+def test_pipeline_score_topk_unrolled_and_loop_tails(num_tiles):
+    """Exercise both unrolled (<=16) and rolled _pipeline_loop (odd/even >16)."""
+    tile_rows = 4
+    width = 8
+    total = num_tiles * tile_rows
+    base = jnp.arange(total * width, dtype=jnp.int32).reshape(total, width)
+
+    def score(start, group=None):
+        del group
+        return jax.lax.dynamic_slice_in_dim(base, start, tile_rows, axis=0) * 3 + 1
+
+    def select(tile, scores, group=None):
+        del group
+        return scores + tile * 1000
+
+    init = jnp.full((total, width), -1, dtype=jnp.int32)
+    actual = jax.jit(
+        lambda: pipeline_score_topk(
+            num_tiles,
+            tile_rows,
+            score,
+            select,
+            init,
+            scheduling_group_slot=2,
+        )
+    )()
+    tile_ids = jnp.repeat(jnp.arange(num_tiles, dtype=jnp.int32), tile_rows)[:, None]
+    expected = base * 3 + 1 + tile_ids * 1000
+    np.testing.assert_array_equal(np.asarray(actual), np.asarray(expected))
+
+
+def test_mla_attention_op_glm_dense_v2_dispatch_and_fallback(monkeypatch):
+    """Verify VllmTPUSparseAttnIndexer dispatches to dense_v2 or falls back."""
+    from types import SimpleNamespace
+
+    from vllm_torchtpu.layers.adapter.custom_ops import mla_attention_op
+
+    captured: dict[str, object] = {}
+
+    class _FakeJaxOp:
+        def __init__(self, name, fn, **_kw):
+            captured[name] = fn
+
+        def register_fake(self, _fn):
+            pass
+
+    monkeypatch.setattr(mla_attention_op.pallas, "jax_op", _FakeJaxOp)
+    monkeypatch.setattr(
+        mla_attention_op,
+        "_resolve_indexer_kv_cache_mode",
+        lambda *_a, **_kw: ("sal", KVLayout.SEQ_ALONG_LANE),
     )
+    monkeypatch.setattr(
+        mla_attention_op, "indexer_k_append", lambda cache_kv, *_a, **_kw: cache_kv
+    )
+    monkeypatch.setattr(
+        mla_attention_op, "_cp_scatter_indexer_k", lambda cache_kv, *_a, **_kw: cache_kv
+    )
+    monkeypatch.setattr(
+        mla_attention_op, "get_or_create_dcp_mesh", lambda **_kw: object()
+    )
+
+    calls: list[str] = []
+    monkeypatch.setattr(
+        mla_attention_op,
+        "glm52_dense_indexer",
+        lambda *_a, **_kw: (
+            calls.append("dense_v2_dcp1"),
+            jnp.zeros((4, 8), jnp.int32),
+        )[1],
+    )
+    monkeypatch.setattr(
+        mla_attention_op,
+        "glm52_dense_indexer_dcp",
+        lambda *_a, **_kw: (
+            calls.append("dense_v2_dcp2"),
+            jnp.zeros((4, 8), jnp.int32),
+        )[1],
+    )
+    monkeypatch.setattr(
+        mla_attention_op,
+        "streamindex_topk",
+        lambda *_a, **_kw: (
+            calls.append("fallback_dcp1"),
+            jnp.zeros((4, 8), jnp.int32),
+        )[1],
+    )
+    monkeypatch.setattr(
+        mla_attention_op,
+        "streamindex_topk_dcp",
+        lambda *_a, **_kw: (
+            calls.append("fallback_dcp2"),
+            jnp.zeros((4, 8), jnp.int32),
+        )[1],
+    )
+
+    dummy = SimpleNamespace(
+        topk_tokens=8,
+        kv_cache_mode="sal",
+        k_cache=SimpleNamespace(prefix="model.layers.0.self_attn.indexer.k_cache"),
+    )
+    args = (
+        jnp.zeros((4, 32, 128), dtype=jnp.uint8),
+        jnp.zeros((4, 32), dtype=jnp.float32),
+        jnp.zeros((4, 33, 4, 1024), dtype=jnp.uint8),
+        jnp.zeros((4, 129), dtype=jnp.uint8),
+        jnp.zeros((1,), dtype=jnp.int32),
+        jnp.zeros((4,), dtype=jnp.int32),
+        jnp.zeros((2,), dtype=jnp.int32),
+        jnp.zeros((3,), dtype=jnp.int32),
+    )
+
+    # 1. glm_dense_v2=True + supported -> hits dense_v2 for both DCP1 and DCP2.
+    monkeypatch.setattr(
+        mla_attention_op, "supports_glm52_dense_indexer", lambda *_a, **_kw: True
+    )
+    mla_attention_op.VllmTPUSparseAttnIndexer._build_streamidx_op(
+        dummy, glm52_prefill=True, glm_dense_v2=True
+    )
+    mla_attention_op.VllmTPUSparseAttnIndexer._build_streamidx_dcp_op(
+        dummy, dcp_size=2, interleave_size=4, glm_dense_v2=True
+    )
+    fn_dcp1 = captured[
+        "pallas::streamidx_topk_model_layers_0_self_attn_indexer_k_cache"
+    ]
+    fn_dcp2 = captured[
+        "pallas::streamidx_topk_dcp_model_layers_0_self_attn_indexer_k_cache"
+    ]
+    fn_dcp1(*args)
+    fn_dcp2(*args)
+    assert calls == ["dense_v2_dcp1", "dense_v2_dcp2"]
+
+    # 2. Unsupported shape -> falls back cleanly to streamindex_topk*.
+    calls.clear()
+    monkeypatch.setattr(
+        mla_attention_op, "supports_glm52_dense_indexer", lambda *_a, **_kw: False
+    )
+    fn_dcp1(*args)
+    fn_dcp2(*args)
+    assert calls == ["fallback_dcp1", "fallback_dcp2"]
+
+    # 3. glm_dense_v2=False (non-GLM or env=0) -> bypasses dense_v2 even if supported.
+    calls.clear()
+    monkeypatch.setattr(
+        mla_attention_op, "supports_glm52_dense_indexer", lambda *_a, **_kw: True
+    )
+    mla_attention_op.VllmTPUSparseAttnIndexer._build_streamidx_op(
+        dummy, glm52_prefill=False, glm_dense_v2=False
+    )
+    mla_attention_op.VllmTPUSparseAttnIndexer._build_streamidx_dcp_op(
+        dummy, dcp_size=2, interleave_size=4, glm_dense_v2=False
+    )
+    captured["pallas::streamidx_topk_model_layers_0_self_attn_indexer_k_cache"](*args)
+    captured["pallas::streamidx_topk_dcp_model_layers_0_self_attn_indexer_k_cache"](
+        *args
+    )
+    assert calls == ["fallback_dcp1", "fallback_dcp2"]
 
 
 # ---------------------------------------------------------------------------
@@ -304,7 +508,16 @@ def test_glm52_dcp2_decode_draft_mixed_idle_and_prefill_in_decode():
             jax.device_put(jnp.asarray(dist), repl),
         )
 
-    def compare(args, T, active_rows, *, slot=0, min_ov=0.99):
+    def compare(
+        args,
+        T,
+        active_rows,
+        *,
+        slot=0,
+        min_ov=0.99,
+        a2a_merge=False,
+        chunk_rows=None,
+    ):
         assert glm52_dense.supports_glm52_dense_indexer(
             args[0],
             args[2],
@@ -313,6 +526,7 @@ def test_glm52_dcp2_decode_draft_mixed_idle_and_prefill_in_decode():
             k=TOPK,
             kv_layout=KVLayout.SEQ_ALONG_LANE,
             dcp_size=dcp_size,
+            chunk_rows=chunk_rows,
         )
         ref_fn = jax.jit(
             lambda *a: streamindex_topk_dcp(
@@ -327,6 +541,7 @@ def test_glm52_dcp2_decode_draft_mixed_idle_and_prefill_in_decode():
                 kv_layout=KVLayout.SEQ_ALONG_LANE,
                 local_window=49152,
                 glm_dcp_block_selector=True,
+                a2a_merge=a2a_merge,
             )
         )
         cand_fn = jax.jit(
@@ -336,6 +551,8 @@ def test_glm52_dcp2_decode_draft_mixed_idle_and_prefill_in_decode():
                 k=TOPK,
                 dcp_size=dcp_size,
                 interleave_size=interleave,
+                chunk_rows=chunk_rows,
+                a2a_merge=a2a_merge,
                 scheduling_group_slot=slot,
             )
         )
@@ -368,8 +585,10 @@ def test_glm52_dcp2_decode_draft_mixed_idle_and_prefill_in_decode():
     compare(make_case([], [], 48), 48, 0)
     # 6. All-zero dummy warmup (T=48)
     compare(make_case([4096] * 8, [6] * 8, 48, zeros=True), 48, 48, min_ov=0.0)
-    # 7. Prefill-in-Decode chunk (T=1024, chunked to 256 x 4)
-    compare(make_case([61440], [1024], 1024), 1024, 1024, slot=3)
+    # 7. Prefill-in-Decode chunk (T=1024, explicit chunk_rows=128)
+    compare(make_case([61440], [1024], 1024), 1024, 1024, slot=3, chunk_rows=128)
+    # 8. All-to-all merge path (a2a_merge=True, T=64)
+    compare(make_case([90000] * 8, [8] * 8, 64), 64, 64, slot=4, a2a_merge=True)
 
 
 @pytest.mark.tpu_test
