@@ -67,12 +67,18 @@ def _chip_family() -> str | None:
 def _is_calibrated(model_config) -> bool:
     """Whether the defaults were measured for this checkpoint and device:
     the calibrated checkpoint shape on a TPU7x device. Any other shape, a
-    smaller device or an unknown device keeps main's behaviour."""
-    text = getattr(model_config, "hf_text_config", None)
-    for key, value in _CALIBRATED_SHAPE.items():
-        if getattr(text, key, None) != value:
-            return False
-    return _chip_family() == _CALIBRATED_CHIP
+    smaller device or an unknown device keeps main's behaviour.
+
+    The text config's fields are read directly: every Qwen3.5 MoE text
+    config has them, so a renamed field fails at engine start instead of
+    silently dropping the defaults."""
+    text = model_config.hf_text_config
+    shape = {
+        "num_experts": text.num_experts,
+        "hidden_size": text.hidden_size,
+        "num_hidden_layers": text.num_hidden_layers,
+    }
+    return shape == _CALIBRATED_SHAPE and _chip_family() == _CALIBRATED_CHIP
 
 
 def _apply_prefix_match_unit(vllm_config: VllmConfig, calibrated: bool) -> None:
