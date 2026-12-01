@@ -2450,21 +2450,26 @@ def _mlp_fusable(cfgs1: GmmConfigs, cfgs2: GmmConfigs, vmem_limit_bytes: int) ->
 _stream_logged: set[int] = set()
 
 
-def _decode_stream_spec() -> tuple[int, int, int] | None:
+def _decode_stream_spec(size_m: int) -> tuple[int, int, int, bool] | None:
     from vllm_torchtpu import envs
     from vllm_torchtpu.kernels.megablox import gmm_decode_stream
 
-    return gmm_decode_stream.parse_spec(envs.TPU_GMM_V2_DECODE_STREAM)
+    return gmm_decode_stream.pick_spec(
+        gmm_decode_stream.parse_specs(envs.TPU_GMM_V2_DECODE_STREAM), size_m
+    )
 
 
-def _log_stream_once(size_m: int, chunk: int, slots: int, max_m: int) -> None:
+def _log_stream_once(
+    size_m: int, chunk: int, slots: int, max_m: int, pair_kb: bool = False
+) -> None:
     if size_m in _stream_logged:
         return
     _stream_logged.add(size_m)
     args = (
         "TPU_GMM_V2_DECODE_STREAM=%s on: gmm_v2_mlp size_m=%d runs the streamed "
-        "decode MLP kernel (chunk rows %d, slots %d, max size_m %d)",
+        "decode MLP kernel (chunk rows %d, slots %d, max size_m %d, pair_kb %s)",
         os.environ.get("TPU_GMM_V2_DECODE_STREAM"), size_m, chunk, slots, max_m,
+        pair_kb,
     )
     try:
         from vllm_torchtpu.logger import init_logger
@@ -2535,18 +2540,18 @@ def gmm_v2_mlp(
         group_offset = jnp.array([0], dtype=jnp.int32)
     elif jnp.isscalar(group_offset):
         group_offset = group_offset[None]
-    stream = _decode_stream_spec()
+    stream = _decode_stream_spec(lhs.shape[0])
     if stream is not None:
         from vllm_torchtpu.kernels.megablox import gmm_decode_stream
 
-        chunk, slots, max_m = stream
+        chunk, slots, max_m, pair_kb = stream
         if (
             gmm_decode_stream.eligible(
                 lhs, rhs1, rhs2, rhs1_scale, rhs2_scale, fuse_act, chunk, max_m
             )
             is None
         ):
-            _log_stream_once(padded_size_m, chunk, slots, max_m)
+            _log_stream_once(padded_size_m, chunk, slots, max_m, pair_kb)
             return gmm_decode_stream.gmm_decode_stream_mlp(
                 lhs,
                 rhs1,
@@ -2560,6 +2565,7 @@ def gmm_v2_mlp(
                 chunk_rows=chunk,
                 slots=slots,
                 max_group_size=max_group_size,
+                pair_kb=pair_kb,
             )[:size_m]
     vmem_limit_bytes = int(pltpu.get_tpu_info().vmem_capacity_bytes * 0.9)
 

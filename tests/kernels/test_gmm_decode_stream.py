@@ -36,6 +36,18 @@ def test_parse_spec():
         S.parse_spec("768:1")
 
 
+def test_parse_specs_and_pick():
+    specs = S.parse_specs("1536:4:kp@2048, 1536:3@512")
+    assert specs == [(1536, 3, 512, False), (1536, 4, 2048, True)]
+    assert S.pick_spec(specs, 512) == (1536, 3, 512, False)
+    assert S.pick_spec(specs, 1024) == (1536, 4, 2048, True)
+    assert S.pick_spec(specs, 4096) is None
+    assert S.parse_specs("") == []
+    assert S.parse_spec("1536:4:kp@2048") == (1536, 4, 2048)
+    with pytest.raises(ValueError):
+        S.parse_specs("1536:3@512,700:4")
+
+
 def test_plan():
     assert S.plan(32, 8) == ((16, 32), None)
     assert S.plan(192, 48) == ((16, 32, 64), None)

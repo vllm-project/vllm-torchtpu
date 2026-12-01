@@ -70,18 +70,11 @@ def plan(size_m: int, max_group_size: int | None) -> tuple[tuple[int, ...], int 
     return tuple(_gmm.FP8_DECODE_BUCKETS), _gmm.FP8_DECODE_TILE_M
 
 
-def parse_spec(raw: str) -> tuple[int, int, int] | None:
-    """'<chunk_rows>:<slots>[@<max size_m>]' -> (chunk_rows, slots, max_m).
-
-    'on' / '1' mean 768:4@512. Empty / '0' = off.
-    """
-    raw = (raw or "").strip()
-    if raw in ("", "0", "off", "false", "False"):
-        return None
-    if raw in ("1", "on", "true", "True"):
-        raw = "768:4@512"
+def _parse_one(raw: str) -> tuple[int, int, int, bool]:
     spec, _, max_m = raw.partition("@")
-    parts = [int(x) for x in spec.split(":") if x.strip()]
+    fields = [x.strip() for x in spec.split(":") if x.strip()]
+    pair = "kp" in fields
+    parts = [int(x) for x in fields if x != "kp"]
     chunk = parts[0] if parts else 768
     slots = parts[1] if len(parts) > 1 else 4
     if chunk % _QB or slots < 2:
@@ -89,7 +82,40 @@ def parse_spec(raw: str) -> tuple[int, int, int] | None:
     max_m = int(max_m) if max_m else 512
     if max_m > _gmm.FP8_DECODE_MAX_M:
         raise ValueError(f"TPU_GMM_V2_DECODE_STREAM={raw!r}: max size_m <= 2048")
-    return chunk, slots, max_m
+    return chunk, slots, max_m, pair
+
+
+def parse_specs(raw: str) -> list[tuple[int, int, int, bool]]:
+    """'<spec>[,<spec>...]' -> [(chunk_rows, slots, max_m, pair_kb)] by max_m.
+
+    Each spec is '<chunk_rows>:<slots>[:kp][@<max size_m>]'; a call takes
+    the first spec whose max size_m covers it, so e.g.
+    '1536:3@512,1536:4@2048' gives m <= 512 three slots and larger calls
+    four. 'kp' feeds two quant blocks per MXU pass (pair_kb). 'on' / '1'
+    mean 768:4@512. Empty / '0' = off.
+    """
+    raw = (raw or "").strip()
+    if raw in ("", "0", "off", "false", "False"):
+        return []
+    if raw in ("1", "on", "true", "True"):
+        raw = "768:4@512"
+    return sorted((_parse_one(x) for x in raw.split(",") if x.strip()), key=lambda t: t[2])
+
+
+def parse_spec(raw: str) -> tuple[int, int, int] | None:
+    """The first spec of parse_specs as (chunk_rows, slots, max_m)."""
+    specs = parse_specs(raw)
+    return specs[0][:3] if specs else None
+
+
+def pick_spec(
+    specs: list[tuple[int, int, int, bool]], size_m: int
+) -> tuple[int, int, int, bool] | None:
+    """The spec serving a call of size_m rows, or None."""
+    for spec in specs:
+        if size_m <= spec[2]:
+            return spec
+    return None
 
 
 def eligible(

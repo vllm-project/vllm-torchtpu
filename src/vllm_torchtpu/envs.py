@@ -1294,8 +1294,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # one streamed kernel (kernels/megablox/gmm_decode_stream.py) that feeds
     # every hit expert's gate_up then down weights as <chunk_rows>-row k-slices
     # through <slots> VMEM slots, so one chunk (not one whole expert block per
-    # gmm) is exposed per call. "<chunk_rows>:<slots>[@<max size_m>]", "on" =
-    # 768:4@512. Same numerics as the fp8 rhs feed. Empty = off.
+    # gmm) is exposed per call. "<chunk_rows>:<slots>[:kp][@<max size_m>]",
+    # comma-separated per size (a call takes the first spec whose max size_m
+    # covers it, e.g. "1536:3@512,1536:4:kp@2048"); "kp" feeds two 128-row
+    # quant blocks per MXU pass through a block-diagonal lhs (same products,
+    # same order). "on" = 768:4@512. Same numerics as the fp8 rhs feed.
+    # Empty = off.
     "TPU_GMM_V2_DECODE_STREAM": env_str("TPU_GMM_V2_DECODE_STREAM", ""),
     # MSA indexer decode (transposed block_q class, folded 4-bit pages)
     # options, comma-separated: "issue" = a full page group starts its page
