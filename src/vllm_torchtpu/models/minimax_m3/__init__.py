@@ -45,6 +45,7 @@ def register() -> None:
         VerifyAndUpdateConfig,
     )
 
+    from vllm_torchtpu.kv_cache_dtypes import register_model_kv_cache_dtype
     from vllm_torchtpu.runner.model_runner_registry import register_model_runner
 
     class TPUMiniMaxM3ConfigHook(VerifyAndUpdateConfig):
@@ -71,3 +72,11 @@ def register() -> None:
         MODELS_CONFIG_MAP[arch] = TPUMiniMaxM3ConfigHook
     ModelRegistry.register_model(_DSPARK_ARCHITECTURE, _DSPARK_MODEL)
     register_model_runner(_RUNNER, *ARCHITECTURES)
+    # 4-bit MSA caches (experimental kernels/msa_fp4); the DSpark draft's plain
+    # attention caches store fp8.
+    register_model_kv_cache_dtype(
+        "int4_per_token_head",
+        "float8_e4m3fn",
+        *ARCHITECTURES,
+        _DSPARK_ARCHITECTURE,
+    )
