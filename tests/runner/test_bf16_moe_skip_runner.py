@@ -78,6 +78,8 @@ def test_every_step_updates_padding_state_including_full_buckets():
         assert state.local_valid_tokens.tolist() == [valid]
         expected_mask = [False] * 256
         expected_mask[valid:padded] = [True] * (padded - valid)
+        # Plus the spare rows past the largest bucket, never padding.
+        expected_mask += [False] * token_padding._SPARE_ROWS
         assert state.local_padding_mask.tolist() == expected_mask
 
 

@@ -300,6 +300,9 @@ _RUNTIME_CACHE_KEY_PATHS = (
     "vllm_torchtpu/layers/adapter/fused_moe_ep.py",
     # Same for the TP decode MoE op, whose body this module builds.
     "vllm_torchtpu/layers/adapter/moe_tp_decode.py",
+    # And the padding mask that op takes whole: an armed layer reads it from
+    # module state, so the traced-source check does not see its length.
+    "vllm_torchtpu/layers/adapter/token_padding.py",
     # And the fused MoE decode op (`pallas::fused_moe_decode`), whose kernel
     # body this module builds with `jax_op`.
     "vllm_torchtpu/layers/adapter/fused_moe_decode.py",
