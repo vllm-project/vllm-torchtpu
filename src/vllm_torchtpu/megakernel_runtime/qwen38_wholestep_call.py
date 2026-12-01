@@ -674,6 +674,9 @@ def build_wholestep_call(
             res, extra = outs_t[0], tuple(outs_t[1:4]) + (ring_t, tags_t)
         pool = writes(pool, ckpts, kv, kr, ir, tables, positions, starts, context,
                       trig, norms, ring, tags, rope_rows, *extra, *rank)
+        # The final HC mixer after the call reads `res`; released only with the
+        # written pool, it runs after the cache writes, which hide its weight prefetch.
+        res, pool = jax.lax.optimization_barrier((res, pool))
         return (unpad(res), pool, outs[4 + n_ck]) if stats else (unpad(res), pool)
 
     in_specs = (
