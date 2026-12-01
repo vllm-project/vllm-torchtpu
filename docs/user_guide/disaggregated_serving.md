@@ -130,7 +130,7 @@ python examples/disagg/toy_proxy_server.py \
   --decoder-ports 9400
 ```
 
-### Qwen3.5 Engines: Serving Default and `additional_config` Sections
+### Qwen3.5 Engines: Serving Default
 
 `vllm-torchtpu` registers a config hook for `Qwen3_5MoeForConditionalGeneration`
 (`src/vllm_torchtpu/models/qwen3_5/hooks.py`). It runs at engine start, on
@@ -146,10 +146,6 @@ Qwen3.5 engines only, and sets one serving default:
   (decode instances, other checkpoints such as Qwen3.5-35B-A3B, PCP or DCP
   prefill, other or unknown devices) keeps the unit unset. An explicit
   `--prefix-match-unit` is always kept.
-
-The platform also checks every engine's `--additional-config` sections
-(`docs/reference/env_vars.md`): a `qwen3_5` or `tpu_*` key that no reader in
-the installed build claims fails at engine start.
 
 ---
 

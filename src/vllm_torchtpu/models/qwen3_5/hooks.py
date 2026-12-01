@@ -18,9 +18,7 @@ architectures in ``settings.ARCHITECTURES``, so vLLM calls it from
 ``VllmConfig.__post_init__`` (before the platform's
 ``check_and_update_config``) for those models only. It keeps vLLM's own
 Qwen3.5 checks, validates ``additional_config["qwen3_5"]`` and applies the
-TPU defaults below. Engines of other architectures get none of this. (The
-platform refuses, for every model, a ``tpu_*`` or ``qwen3_5`` section that no
-reader in this build claims: ``additional_config_sections``.)
+TPU defaults below. Engines of other architectures get none of this.
 
 Each default fills a value only when the user left it unset, so an explicit
 command-line value always wins, and only on the engines it was measured on:
