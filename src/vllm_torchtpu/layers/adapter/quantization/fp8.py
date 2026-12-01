@@ -42,11 +42,13 @@ the blockwise Pallas kernel path instead.
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import nullcontext
 from math import gcd
 from typing import TYPE_CHECKING, Literal, cast
 
 import torch
 from jax.experimental.pallas import tpu as pltpu
+from vllm.config import get_current_vllm_config_or_none
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.fused_moe import FusedMoEMethodBase, RoutedExperts
 from vllm.model_executor.layers.linear import (
@@ -71,6 +73,9 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import is_layer_s
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
+)
+from vllm.model_executor.model_loader.reload.layerwise import (
+    initialize_online_processing,
 )
 from vllm.model_executor.parameter import (
     BlockQuantScaleParameter,
@@ -125,6 +130,17 @@ if TYPE_CHECKING:
     )
 
 logger = init_logger(__name__)
+
+_PROCESSED_ATTR = "_already_called_process_weights_after_loading"
+
+
+def _first_processing_call(layer: torch.nn.Module) -> bool:
+    """vLLM's layerwise loader processes a layer, then calls again after loading."""
+    if getattr(layer, _PROCESSED_ATTR, False):
+        return False
+    setattr(layer, _PROCESSED_ATTR, True)
+    return True
+
 
 _MOE_REQUANT_WEIGHT_DTYPES = {
     "float8_e4m3fn": torch.float8_e4m3fn,
@@ -818,6 +834,10 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
         # vLLM types this as a GPU MoE backend; TPU uses none.
         # pyrefly: ignore[bad-assignment]
         self.fp8_backend = None
+        vllm_config = get_current_vllm_config_or_none()
+        self._dummy_load = (
+            vllm_config is not None and vllm_config.load_config.load_format == "dummy"
+        )
 
     @property
     def supports_internal_mk(self) -> bool:
@@ -984,15 +1004,26 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
                 VllmUnquantizedFusedMoEMethod,
             )
 
-            VllmUnquantizedFusedMoEMethod.create_weights(
-                self,
-                layer,
-                num_experts,
-                hidden_size,
-                intermediate_size_per_partition,
-                params_dtype,
-                **extra_weight_attrs,
-            )
+            with torch.device("meta") if self.uses_meta_device else nullcontext():
+                VllmUnquantizedFusedMoEMethod.create_weights(
+                    self,
+                    layer,
+                    num_experts,
+                    hidden_size,
+                    intermediate_size_per_partition,
+                    params_dtype,
+                    **extra_weight_attrs,
+                )
+            if self.uses_meta_device:
+                initialize_online_processing(layer)
+
+    @property
+    def uses_meta_device(self) -> bool:  # pyrefly: ignore[bad-override]
+        return (
+            not self.quant_config.is_checkpoint_fp8_serialized
+            and getattr(self, "_dummy_load", False)
+            and not envs.TPU_EXPERT_PLACEMENT
+        )
 
     @property
     def is_monolithic(self) -> bool:
@@ -1011,6 +1042,9 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
         assert isinstance(layer, RoutedExperts)
         layer = cast("TpuRoutedExperts", layer)
         assert not self.moe.has_bias, "TPU FP8 MoE path does not support bias."
+
+        if self.uses_meta_device and not _first_processing_call(layer):
+            return
 
         self._use_adaptive_fused_moe = envs.MOE_FUSED_EP_KERNEL_IMPL == "adaptive"
         activation_str = self._set_tpu_activation(layer)
