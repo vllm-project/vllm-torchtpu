@@ -969,6 +969,89 @@ def test_async_draft_seed_signature_depends_only_on_the_bucket():
     assert all(len(sigs) == 1 for sigs in seen.values()), seen
 
 
+def _recording_backend(record):
+    """A dynamo backend that records each graph input: a tensor's shape tuple,
+    or the SymInt itself, then runs the graph eagerly."""
+
+    def backend(gm, example_inputs):
+        for node in gm.graph.nodes:
+            if node.op == "placeholder":
+                v = node.meta.get("example_value")
+                record.append(tuple(v.shape) if isinstance(v, torch.Tensor) else v)
+        return gm.forward
+
+    return backend
+
+
+def _has_symint(record):
+    return any(
+        isinstance(v, torch.SymInt)
+        or (isinstance(v, tuple) and any(isinstance(d, torch.SymInt) for d in v))
+        for v in record
+    )
+
+
+@pytest.mark.parametrize("width", [8, 16, 24])
+def test_async_draft_seed_region_compiles_fullgraph_static_with_dynamic_marked_inputs(
+    width,
+):
+    """With VLLM_TPU_ASYNC_DRAFT_SEED_REGION=1, the region compiles fullgraph
+    with static shapes even when its inputs carry dynamic-dim marks.
+
+    As served, the region is `_static_shape_args(torch.compile(backend="tpu",
+    fullgraph=True, dynamic=False)(orig))`. This test compiles the same
+    original callable with the same fullgraph / dynamic options, behind the
+    same `_static_shape_args` wrapper, on a CPU backend that records every
+    graph input. It feeds the served bucket shapes with input_ids and
+    next_tokens marked dynamic on dim 0. vLLM's support_torch_compile stamps
+    the model's input_ids that way, and the stamp outlives the forward.
+
+    Checks:
+    - every graph traces fullgraph with only concrete int shapes (no SymInt
+      input), which is the precondition the TPU backend enforces
+      (_raise_on_symint);
+    - the outputs equal the eager body.
+
+    Negative control: the same compile without the wrapper either lifts a
+    SymInt or refuses the marked dim, so the check can fail.
+
+    Not covered here: the torch-tpu backend lowering (no TPU on CPU).
+    """
+    orig = Eagle3Proposer._async_draft_seed.__wrapped__._torchdynamo_orig_callable
+    gen = torch.Generator().manual_seed(width)
+    torch._dynamo.reset()
+    seen = []
+    served = _static_shape_args(
+        torch.compile(
+            orig, backend=_recording_backend(seen), fullgraph=True, dynamic=False
+        )
+    )
+    for num_reqs in sorted({1, width // 2, width}):
+        ids, nt, dl, qsl, ov = _async_seed_case(gen, width, num_reqs, 3, False, True)
+        torch._dynamo.mark_dynamic(ids, 0)
+        torch._dynamo.mark_dynamic(nt, 0)
+        n = torch.tensor([num_reqs])
+        out = served(None, ids, nt, dl, qsl, ov, n)
+        ref = _async_draft_seed_body(ids, nt, dl, qsl, ov, n)
+        for a, b in zip(out, ref):
+            assert a.dtype == b.dtype and torch.equal(a, b), (width, num_reqs)
+    assert seen and not _has_symint(seen), seen
+
+    torch._dynamo.reset()
+    leaked = []
+    bare = torch.compile(
+        orig, backend=_recording_backend(leaked), fullgraph=True, dynamic=False
+    )
+    ids, nt, dl, qsl, ov = _async_seed_case(gen, width, width, 3, False, False)
+    torch._dynamo.mark_dynamic(ids, 0)
+    try:
+        bare(None, ids, nt, dl, qsl, ov, torch.tensor([width]))
+    except torch._dynamo.exc.UserError:
+        leaked.append("refused the marked dim")
+    assert _has_symint(leaked) or "refused the marked dim" in leaked, leaked
+    torch._dynamo.reset()
+
+
 def test_chunk_loop_inputs_slices_async_rejected_to_kernel_width():
     """The async rejected count arrives at the sampler's request-padding
     width, which can exceed the chunk's kernel width; the loop inputs cut it
