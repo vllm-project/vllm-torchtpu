@@ -219,7 +219,11 @@ _ALLOWED = {
     "hooks.py": "registers envs.freeze_reads as a shared envs freeze hook",
     "runner/runner.py": "OMP_NUM_THREADS as vLLM leaves it (WARM_SERVING_THREADS)",
     "kernels/streamindex_topk/streamindex_topk.py": "Raiden GLM admission helper",
+    "spec_decode/eagle3.py": "MK draft fused loop needs MOE_FUSED_EP_SORTED_GATHER",
 }
+# The megakernel library and runtime keep the served reference's MK knob reads
+# (each marked `experimental-env-read`) and additional_config megakernel keys.
+_ALLOWED_DIRS = {"megakernel/": "the served reference's megakernel knobs"}
 # The served reference's own flags are read through this directory's `envs`
 # module (code moved into experimental keeps its env reads on this branch);
 # the shared env modules and raw environment reads stay out.
@@ -233,7 +237,7 @@ def test_experimental_reads_no_global_switches():
     offenders = []
     for path in sorted(E.rglob("*.py")):
         rel = path.relative_to(E).as_posix()
-        if rel in _ALLOWED:
+        if rel in _ALLOWED or rel.startswith(tuple(_ALLOWED_DIRS)):
             continue
         for i, line in enumerate(path.read_text().splitlines(), 1):
             code = line.split("#", 1)[0]

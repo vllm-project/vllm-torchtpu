@@ -116,7 +116,7 @@ def test_overridden_methods_are_called_by_the_runner():
     # The model adapter and the KV cache manager call back into the runner.
     adapter = inspect.getsource(inputs) + inspect.getsource(kv_cache_manager)
     for name in _own_methods():
-        if name in ("load_model", "sample_tokens", "execute_model"):
+        if name in ("load_model", "capture_model", "sample_tokens", "execute_model"):
             continue  # entry points the worker calls
         assert f"self.{name}(" in sources or f"runner.{name}" in adapter, name
 
