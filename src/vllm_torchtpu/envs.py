@@ -191,6 +191,7 @@ if TYPE_CHECKING:
     TPU_SHARDED_LOAD_SYNC_EVERY: int = 512
     VLLM_TPU_MXFP4_DEVICE_DEQUANT: bool = True
     VLLM_TPU_DEBUG_PCP_LAYOUT: bool = False
+    VLLM_TPU_PCP_RPA_IMPL: str = "ring"
     TPU_LOCAL_RANK_OFFSET: int = 0
     VLLM_TPU_DEVICE_ORDER: str = ""
     DEBUG_TPU_LOCAL_RANK_OFFSET: int = 0
@@ -1236,6 +1237,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_MXFP4_DEVICE_DEQUANT": env_bool("VLLM_TPU_MXFP4_DEVICE_DEQUANT", True),
     # Log the PCP sequence layout window on every step.
     "VLLM_TPU_DEBUG_PCP_LAYOUT": env_bool("VLLM_TPU_DEBUG_PCP_LAYOUT"),
+    # PCP streaming RPA backend ("ring" default 3-slot ring, or "splash" opt-in
+    # unified Tokamax Splash over sorted active KV virtual-page groups).
+    # Prefixed with VLLM_ so Ray worker env propagation copies it automatically.
+    "VLLM_TPU_PCP_RPA_IMPL": lambda: (
+        env_with_choices(
+            "VLLM_TPU_PCP_RPA_IMPL",
+            "ring",
+            ["ring", "splash"],
+            case_sensitive=False,
+        )()
+        or "ring"
+    ).lower(),
     # Added to every worker's local rank when it binds to a physical chip.
     # worker/tpu_rank_binding.py reads it from the env mapping it is given.
     "TPU_LOCAL_RANK_OFFSET": env_int("TPU_LOCAL_RANK_OFFSET", 0),

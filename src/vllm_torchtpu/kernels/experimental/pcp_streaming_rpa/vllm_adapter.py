@@ -32,6 +32,7 @@ from vllm_torchtpu.kernels.experimental.pcp_streaming_rpa.kernel import (
 from vllm_torchtpu.kernels.experimental.pcp_streaming_rpa.wrapper import (
     PCP_AXIS_NAME,
     TP_AXIS_NAME,
+    _normalize_pcp_rpa_impl,
     sharded_pcp_ragged_paged_attention,
 )
 
@@ -202,6 +203,7 @@ def make_pcp_streaming_rpa_kernel(
         batched_rpa_configs.KVLayout.HEAD_ALONG_SUBLANE
     ),
     block_major: bool = False,
+    impl: str | None = None,
 ) -> Callable[..., tuple[jax.Array, jax.Array]]:
     """Build a PCP streaming RPA entry with only tensor args in its signature.
 
@@ -213,6 +215,9 @@ def make_pcp_streaming_rpa_kernel(
         raise NotImplementedError("PCP streaming RPA does not support logits soft cap.")
     if skip_kv_update:
         raise NotImplementedError("PCP streaming RPA does not support skip_kv_update.")
+    resolved_impl = _normalize_pcp_rpa_impl(
+        envs.VLLM_TPU_PCP_RPA_IMPL if impl is None else impl
+    )
 
     def _pcp_streaming_rpa_kernel(
         kv_cache: jax.Array,
@@ -248,6 +253,7 @@ def make_pcp_streaming_rpa_kernel(
             q_block_size=q_block_size,
             q_compute_size=q_compute_size,
             kv_layout=kv_layout,
+            impl=resolved_impl,
         )
         if block_major:
             new_pool = new_pool.reshape(kv_cache.shape)

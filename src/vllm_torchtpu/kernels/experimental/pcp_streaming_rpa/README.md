@@ -119,3 +119,19 @@ The production path is intentionally narrow:
 - `head_dim == 64` and attention sinks are not supported.
 - The current pass captures fresh KV while attention consumes the ring; the
   cache writeback completes before the history pass begins.
+
+## Opt-In Unified Splash Backend (`VLLM_TPU_PCP_RPA_IMPL=splash`)
+
+By default (`VLLM_TPU_PCP_RPA_IMPL=ring`), `pcp_streaming_rpa` runs the 3-slot
+ring kernel in `kernel.py`. Setting `VLLM_TPU_PCP_RPA_IMPL=splash` opts into
+the standalone unified Splash path (`stage_plan.py` and `splash_kernel.py`)
+dispatched through `wrapper.py`:
+
+- Active virtual pages from `block_tables` are sorted ahead of inactive `-2`
+  slots (`PCPStagePlan`).
+- Requests with `<= 512` active virtual pages dispatch one `save_residuals=False`
+  Splash call at the smallest `block_kv`-aligned rung in
+  `(32, 64, 96, 128, 256, 512)`; larger contexts stream `128`-vpage groups with
+  `float32` natural-log `logsumexp` merging.
+- Admission constraints: `local_tokens > 0` divisible by `SPLASH_BLOCK_Q = 128`,
+  and `(vpage_group_size * page_size * pcp_size) % block_kv == 0`.
