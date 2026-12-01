@@ -9477,7 +9477,9 @@ class TPUModelRunner(GPUModelRunner):
                 d = self.take_draft_token_ids()
                 if d and d.draft_token_ids:
                     cur = d.draft_token_ids[0]
-        except Exception:
+        except Exception as exc:
+            if self._spec_warmup_failure_is_fatal(exc):
+                raise
             if quiet:
                 # First attempt: a SymInt from the draft forward's cold compile
                 # can leak into the dynamic=False gather wrapper. The caller
@@ -9502,6 +9504,12 @@ class TPUModelRunner(GPUModelRunner):
         finally:
             self._warmup_spec_decode_cleanup(rid)
         return True
+
+    def _spec_warmup_failure_is_fatal(self, exc: Exception) -> bool:
+        """Hook: whether a synthetic spec-decode request's failure stops the
+        warmup instead of being logged and skipped. None by default; a model
+        runner subclass raises the failures it must not serve past."""
+        return False
 
     def _warmup_spec_decode_cleanup(self, rids) -> bool:
         """Tear down the synthetic warmup request(s) so serving starts clean."""
