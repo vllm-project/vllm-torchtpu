@@ -226,6 +226,7 @@ if TYPE_CHECKING:
     VLLM_TPU_QSA_DCP_FINE_PREFIX_CONNECTOR: bool = False
     VLLM_TPU_KV_COORD_TAIL_SCAN: bool = False
     VLLM_TPU_KV_COORD_GROUP_REPLAY: bool = False
+    VLLM_TPU_PAW_SKIP_FULL: bool = False
 
 
 def env_with_choices(
@@ -1433,6 +1434,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_KV_COORD_GROUP_REPLAY": env_bool(
         "VLLM_TPU_KV_COORD_GROUP_REPLAY", default=False
     ),
+    # PrefixAwareScheduler: skip the warmth scoring (one prefix-cache lookup
+    # per waiting request, every step) when no seat is free and the whole
+    # queue fits the window; the admission order is unchanged.
+    "VLLM_TPU_PAW_SKIP_FULL": env_bool("VLLM_TPU_PAW_SKIP_FULL"),
 }
 
 
