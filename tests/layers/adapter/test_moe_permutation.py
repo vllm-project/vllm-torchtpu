@@ -103,3 +103,11 @@ def test_builtin_minimax_table_is_a_permutation_per_moe_layer():
     for perm in table.values():
         assert len(perm) == 128
         assert np.bincount(np.asarray(perm) // 16, minlength=8).tolist() == [16] * 8
+
+
+def test_builtin_alias_reads_the_r5_table():
+    """builtin:minimax_m31_agentx_perm names the GMM EP path's file (its
+    "moe<i>" keys); under TPU_MOE_EXPERT_PERMUTATION it reads the _r5 table."""
+    assert mp._read("builtin:minimax_m31_agentx_perm") == mp._read(
+        "builtin:minimax_m31_agentx_perm_r5"
+    )
