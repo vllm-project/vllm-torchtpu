@@ -109,6 +109,7 @@ if TYPE_CHECKING:
     TPU_GDN_QKVZ_KERNEL_LAYOUT: bool = False
     TPU_ENABLE_GDN_DYNAMIC_TILING: bool = False
     TPU_GDN_PREFILL_CHECKPOINT: bool = True
+    TPU_GDN_SPEC_DEFERRED_REPLAY: str = "off"
     VLLM_TPU_ENABLE_SHARED_PREFIX_DECODE: bool = False
     TPU_MOE_SKIP_PADDED_TOKENS: bool = False
     TPU_MOE_HIERARCHICAL_EP: bool = False
@@ -522,6 +523,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # block boundary. Set it to the same value on every rank and PP stage: the
     # scheduler requires identical MambaSpecs.
     "TPU_GDN_PREFILL_CHECKPOINT": env_bool("TPU_GDN_PREFILL_CHECKPOINT", default=True),
+    # Opt-in 1-phase deferred-replay GDN speculative verification (N14a, K=3,
+    # FP32 SSM/conv states). Reuses ckpt_indices[s, 0:4] with 2-slot ping-pong
+    # (B0/B3) and in-pool K=3 replay tuple in B1 to reduce 5x state DMA to
+    # (2+r)x. Values: "off" (default), "wy" (single-pass WY chunked update),
+    # or "rec" (bit-exact recurrent update).
+    "TPU_GDN_SPEC_DEFERRED_REPLAY": env_with_choices(
+        "TPU_GDN_SPEC_DEFERRED_REPLAY", "off", ["off", "wy", "rec"]
+    ),
     # Batch decode queries against shared KV prefix pages via MXU in RPAv3.
     "VLLM_TPU_ENABLE_SHARED_PREFIX_DECODE": env_bool(
         "VLLM_TPU_ENABLE_SHARED_PREFIX_DECODE", default=False

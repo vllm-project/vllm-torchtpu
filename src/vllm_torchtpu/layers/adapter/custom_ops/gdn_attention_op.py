@@ -195,6 +195,8 @@ def gdn_attention_pooled_core_tpu(
     ckpt_indices: jax.Array | None = None,
     prefill_ckpt_offsets: jax.Array | None = None,
     prefill_ckpt_indices: jax.Array | None = None,
+    slot_replay_meta: jax.Array | None = None,
+    must_materialize: jax.Array | None = None,
     *,
     mesh: jax.sharding.Mesh,
     n_kq: int,
@@ -223,6 +225,8 @@ def gdn_attention_pooled_core_tpu(
         ckpt_indices,
         prefill_ckpt_offsets=prefill_ckpt_offsets,
         prefill_ckpt_indices=prefill_ckpt_indices,
+        slot_replay_meta=slot_replay_meta,
+        must_materialize=must_materialize,
         n_kq=n_kq,
         n_v=n_v,
         d_k=d_k,
@@ -752,6 +756,8 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
             ckpt_indices: jax.Array | None = None,
             prefill_ckpt_offsets: jax.Array | None = None,
             prefill_ckpt_indices: jax.Array | None = None,
+            slot_replay_meta: jax.Array | None = None,
+            must_materialize: jax.Array | None = None,
         ) -> tuple[jax.Array, jax.Array]:
             # Fold the `(num_blocks, rows_per_block, *page)` block-major pool so
             # pool adapters index flat kernel blocks along dim 0; both reshapes
@@ -774,6 +780,8 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
                 ckpt_indices,
                 prefill_ckpt_offsets,
                 prefill_ckpt_indices,
+                None if block_major else slot_replay_meta,
+                None if block_major else must_materialize,
                 mesh=mesh,
                 n_kq=n_kq,
                 n_v=local_num_v_heads,
@@ -812,6 +820,7 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
                 kernel_size,
                 recurrent_state_dtype,
                 num_spec_tokens,
+                envs.TPU_GDN_SPEC_DEFERRED_REPLAY,
             ),
             wrapped_fn,
             (local_num_v_heads, d_v),
@@ -1207,6 +1216,17 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
                 prefill_ckpt_offsets, prefill_ckpt_indices = (
                     self._prefill_ckpt_operands(attn_metadata)
                 )
+                slot_replay_meta = getattr(
+                    attn_metadata, "mamba_slot_replay_meta", None
+                )
+                must_materialize = getattr(
+                    attn_metadata, "mamba_must_materialize", None
+                )
+                extra_replay_args = (
+                    (slot_replay_meta, must_materialize)
+                    if slot_replay_meta is not None
+                    else ()
+                )
                 core_attn_out = self.gdn_pooled_op(
                     mixed_qkv,
                     b,
@@ -1224,6 +1244,7 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
                     ckpt_indices,
                     prefill_ckpt_offsets,
                     prefill_ckpt_indices,
+                    *extra_replay_args,
                 )
                 if core_attn_out.shape[0] != num_tokens:
                     raise RuntimeError("GDN op returned an incompatible output shape.")

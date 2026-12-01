@@ -71,6 +71,8 @@ def attention_block_table_width(
         "mamba_request_distribution",
         "mamba_prefill_ckpt_offsets",
         "mamba_prefill_ckpt_indices",
+        "mamba_slot_replay_meta",
+        "mamba_must_materialize",
         "pcp_metadata",
     ],
     meta_fields=[
@@ -130,6 +132,13 @@ class AttentionMetadata:
     # checkpoint (-1 if none). Present iff the group declares prefill
     # checkpoint blocks and mamba_prefill_ckpt_offsets is set.
     mamba_prefill_ckpt_indices: jax.Array | torch.Tensor | None = None
+    # (mamba_num_blocks,) int32 — read-only per-block 3-state ping-pong meta
+    # for opt-in TPU_GDN_SPEC_DEFERRED_REPLAY (0=materialized, 1=base0/end3,
+    # 2=base3/end0; None when disabled).
+    mamba_slot_replay_meta: jax.Array | torch.Tensor | None = None
+    # (max_num_seqs,) int32 — 1 forces standard 4-checkpoint materialization
+    # (e.g. near block boundaries) for opt-in TPU_GDN_SPEC_DEFERRED_REPLAY.
+    mamba_must_materialize: jax.Array | torch.Tensor | None = None
     # PCP manager only (see `runner/pcp/manager.py`); None elsewhere.
     pcp_metadata: PcpMetadata | None = None
     sequence_layout_kind: str = SequenceLayoutKind.ALL.value
@@ -174,12 +183,19 @@ class AttentionMetadataBuilderContext:
     # Device int32 (target_num_reqs,); populated on main-model steps and dummy
     # runs when GDN layers declare prefill checkpoint blocks.
     mamba_prefill_ckpt_offsets: torch.Tensor | None = None
+    # Opt-in N14a GDN speculative deferred replay (None when disabled).
+    mamba_slot_replay_meta: torch.Tensor | None = None
+    mamba_must_materialize: torch.Tensor | None = None
     # Unified pool + spec decode only: the runner seeds this with an empty
     # list and each mamba group's builder appends the per-request state
     # block ids it derived from its block table, so the post-sampling
     # read-offset scatter can address every group's state block (groups
     # allocate distinct blocks, unlike the compact pool's shared slots).
     unified_mamba_state_indices: list[torch.Tensor] | None = None
+    # Unified pool + deferred replay only: parallel list of per-group
+    # (target_num_reqs, 4) checkpoint block id tensors for post-forward
+    # mamba_slot_replay_meta updates (None when disabled).
+    unified_mamba_ckpt_indices: list[torch.Tensor] | None = None
     sequence_layout_descriptor: SequenceLayoutDescriptor = (
         DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR
     )
@@ -638,15 +654,24 @@ class AttentionMetadataBuilder(BaseAttentionMetadataBuilder):
                 # Spec decode: expose this group's state blocks for the
                 # post-sampling read-offset scatter.
                 ctx.unified_mamba_state_indices.append(mamba_state_indices)
+            if (
+                ctx.unified_mamba_ckpt_indices is not None
+                and mamba_ckpt_indices is not None
+            ):
+                ctx.unified_mamba_ckpt_indices.append(mamba_ckpt_indices)
         else:
             mamba_state_indices = None
 
         if self.is_mamba_group:
             mamba_slot_read_offsets = ctx.mamba_slot_read_offsets
             mamba_request_distribution = ctx.mamba_request_distribution
+            mamba_slot_replay_meta = ctx.mamba_slot_replay_meta
+            mamba_must_materialize = ctx.mamba_must_materialize
         else:
             mamba_slot_read_offsets = None
             mamba_request_distribution = None
+            mamba_slot_replay_meta = None
+            mamba_must_materialize = None
         mamba_prefill_ckpt_offsets = (
             ctx.mamba_prefill_ckpt_offsets if self.has_prefill_ckpt_blocks else None
         )
@@ -679,6 +704,8 @@ class AttentionMetadataBuilder(BaseAttentionMetadataBuilder):
             pcp_metadata=pcp_metadata,
             mamba_prefill_ckpt_offsets=mamba_prefill_ckpt_offsets,
             mamba_prefill_ckpt_indices=mamba_prefill_ckpt_indices,
+            mamba_slot_replay_meta=mamba_slot_replay_meta,
+            mamba_must_materialize=mamba_must_materialize,
             sequence_layout_kind=ctx.sequence_layout_descriptor.kind.value,
             sequence_layout_protocol=(ctx.sequence_layout_descriptor.protocol),
             sequence_layout_version=ctx.sequence_layout_descriptor.version,

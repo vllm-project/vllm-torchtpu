@@ -1525,6 +1525,24 @@ class KVCacheManager:
             self.runner.mamba_slot_read_offsets = torch.zeros(
                 kv_cache_config.num_blocks, dtype=torch.int32
             ).to(self.runner.device)
+            if envs.TPU_GDN_SPEC_DEFERRED_REPLAY != "off":
+                num_spec = self.runner.speculative_config.num_speculative_tokens
+                ssm_dtype = getattr(
+                    self.runner.cache_config, "mamba_ssm_cache_dtype", "auto"
+                )
+                if num_spec == 3 and ssm_dtype != "bfloat16":
+                    self.runner.mamba_slot_replay_meta = torch.zeros(
+                        kv_cache_config.num_blocks, dtype=torch.int32
+                    ).to(self.runner.device)
+                else:
+                    logger.info_once(
+                        "TPU_GDN_SPEC_DEFERRED_REPLAY=%s disabled at init "
+                        "(requires num_speculative_tokens=3 and fp32 SSM; "
+                        "got num_spec=%d, mamba_ssm_cache_dtype=%s).",
+                        envs.TPU_GDN_SPEC_DEFERRED_REPLAY,
+                        num_spec,
+                        ssm_dtype,
+                    )
 
         if not self.runner.enforce_eager:
             self.runner._precompile_substitute_placeholder_token()

@@ -839,6 +839,8 @@ def run_jax_gdn_attention_pooled_local(
     ckpt_indices: jnp.ndarray | None = None,
     prefill_ckpt_offsets: jnp.ndarray | None = None,
     prefill_ckpt_indices: jnp.ndarray | None = None,
+    replay_meta: jnp.ndarray | None = None,
+    must_materialize: jnp.ndarray | None = None,
     *,
     n_kq: int,
     n_v: int,
@@ -886,6 +888,8 @@ def run_jax_gdn_attention_pooled_local(
         num_spec_tokens=num_spec_tokens,
         prefill_ckpt_offsets=prefill_ckpt_offsets,
         prefill_ckpt_indices=prefill_ckpt_indices,
+        replay_meta=replay_meta,
+        must_materialize=must_materialize,
     )
     return pool.reshape(pool_shape), output
 
@@ -917,6 +921,8 @@ def run_jax_gdn_attention_pooled(
     num_spec_tokens: int = 0,
     prefill_ckpt_offsets: jnp.ndarray | None = None,
     prefill_ckpt_indices: jnp.ndarray | None = None,
+    slot_replay_meta: jnp.ndarray | None = None,
+    must_materialize: jnp.ndarray | None = None,
 ) -> tuple[jnp.ndarray, jnp.ndarray]:
     """Runs GDN attention over the unified block pool, sharded on the mesh.
 
@@ -1007,6 +1013,20 @@ def run_jax_gdn_attention_pooled(
             extra_args = extra_args + (None,)
             in_specs = in_specs + (None,)
         extra_args = extra_args + (prefill_ckpt_offsets, prefill_ckpt_indices)
+        in_specs = in_specs + (P(None), P(None))
+    if slot_replay_meta is not None:
+        assert must_materialize is not None, (
+            "slot_replay_meta requires must_materialize"
+        )
+        while len(extra_args) < 4:
+            extra_args = extra_args + (None,)
+            in_specs = in_specs + (None,)
+        # Gather per-sequence 3-state replay meta outside shard_map, mirroring
+        # slot_read_offsets[state_indices] above.
+        extra_args = extra_args + (
+            slot_replay_meta[state_indices],
+            must_materialize,
+        )
         in_specs = in_specs + (P(None), P(None))
 
     out_specs = (

@@ -153,6 +153,7 @@ from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
     should_apply_top_k_top_p,
     topk_candidate_blocks,
 )
+from vllm_torchtpu.layers.core import gdn_deferred_replay
 from vllm_torchtpu.layers.core.attention_metadata import (
     AttentionMetadata,
     AttentionMetadataBuilder,
@@ -945,6 +946,11 @@ class TPUModelRunner(GPUModelRunner):
         # `initialize_kv_cache` once the mamba pool size is known. See
         # `AttentionMetadata.mamba_slot_read_offsets`.
         self.mamba_slot_read_offsets: torch.Tensor | None = None
+        # Opt-in N14a GDN speculative deferred replay per-block 3-state meta
+        # (0=materialized, 1=base0/end3, 2=base3/end0); None when disabled.
+        self.mamba_slot_replay_meta: torch.Tensor | None = None
+        self._mamba_must_materialize_cpu: torch.Tensor | None = None
+        self._mamba_must_materialize_zeros: dict[int, torch.Tensor] = {}
         # req_ids whose current state storage has an initialized read offset;
         # see `_reset_read_offsets_for_new_requests`.
         self._mamba_offset_seeded: set[str] = set()
@@ -2136,6 +2142,45 @@ class TPUModelRunner(GPUModelRunner):
             self._prefill_ckpt_zero_offsets[num_reqs] = offsets
         return offsets
 
+    def _dummy_must_materialize(self, num_reqs: int) -> torch.Tensor:
+        """Returns cached all-zero must_materialize flags for a dummy batch."""
+        flags = self._mamba_must_materialize_zeros.get(num_reqs)
+        if flags is None:
+            flags = torch.zeros((num_reqs,), dtype=torch.int32).to(self.device)
+            self._mamba_must_materialize_zeros[num_reqs] = flags
+        return flags
+
+    @torch.no_grad()
+    def _update_mamba_slot_replay_meta(
+        self, ctx: AttentionMetadataBuilderContext
+    ) -> None:
+        """Advance per-block N14a deferred-replay meta strictly after a chunk's
+        forward pass and strictly before sample_tokens updates read_offsets."""
+        if (
+            self.mamba_slot_replay_meta is None
+            or self.mamba_slot_read_offsets is None
+            or ctx.mamba_must_materialize is None
+            or ctx.mamba_request_distribution is None
+            or not ctx.unified_mamba_state_indices
+            or not ctx.unified_mamba_ckpt_indices
+        ):
+            return
+        for state_ids, ckpt_ids in zip(
+            ctx.unified_mamba_state_indices,
+            ctx.unified_mamba_ckpt_indices,
+            strict=True,
+        ):
+            gdn_deferred_replay.update_slot_replay_meta(
+                self.mamba_slot_replay_meta,
+                self.mamba_slot_read_offsets,
+                state_ids,
+                ckpt_ids,
+                ctx.mamba_must_materialize,
+                ctx.query_start_loc,
+                ctx.seq_lens,
+                ctx.mamba_request_distribution,
+            )
+
     def get_kv_prewarm_shapes(self) -> list[int]:
         return self.kv_cache_manager.get_kv_prewarm_shapes()
 
@@ -2444,6 +2489,8 @@ class TPUModelRunner(GPUModelRunner):
             )
             assert self.mamba_slot_read_offsets is not None
             _rollback_offsets_seed(self.mamba_slot_read_offsets, dst_t)
+            if self.mamba_slot_replay_meta is not None:
+                _rollback_offsets_seed(self.mamba_slot_replay_meta, dst_t)
         elif self.mamba_slot_read_offsets is not None and offset_pairs:
             # Migrate the read offsets with the state: gather at the old
             # blocks, scatter at the new ones (both device-side, before the
@@ -2457,6 +2504,8 @@ class TPUModelRunner(GPUModelRunner):
                 self, torch.tensor([d for _, d in offset_pairs], dtype=torch.long)
             )
             _rollback_offsets_migrate(self.mamba_slot_read_offsets, src_t, dst_t)
+            if self.mamba_slot_replay_meta is not None:
+                _rollback_offsets_migrate(self.mamba_slot_replay_meta, src_t, dst_t)
 
         for raws, srcs_dev, dsts_dev in per_raw_dev.values():
             src_t = self._pad_dev_to_bucket(torch.cat(srcs_dev))
@@ -2628,6 +2677,9 @@ class TPUModelRunner(GPUModelRunner):
                 self.device, non_blocking=True
             )
             _rollback_offsets_migrate(read_offsets, mgr_src_t, mgr_dst_t)
+            replay_meta = getattr(self, "mamba_slot_replay_meta", None)
+            if replay_meta is not None:
+                _rollback_offsets_migrate(replay_meta, mgr_src_t, mgr_dst_t)
 
         split = self._pool_block_split
         pairs = [
@@ -4012,6 +4064,42 @@ class TPUModelRunner(GPUModelRunner):
                 self._prefill_ckpt_offsets_cpu[:target_num_reqs],
             )
 
+        mamba_must_materialize = None
+        if self.mamba_slot_replay_meta is not None:
+            if (
+                self._mamba_must_materialize_cpu is None
+                or self._mamba_must_materialize_cpu.shape[0] < target_num_reqs
+            ):
+                self._mamba_must_materialize_cpu = torch.zeros(
+                    (max(target_num_reqs, self.max_num_reqs),), dtype=torch.int32
+                )
+            mat_cpu = self._mamba_must_materialize_cpu[:target_num_reqs]
+            col_stride = (
+                self._mamba_column_stride()
+                if self._mamba_state_block_size is not None
+                else 0
+            )
+            slack = (
+                self.speculative_config.num_speculative_tokens
+                if self.scheduler_config.async_scheduling
+                and self.speculative_config is not None
+                else 0
+            )
+            gdn_deferred_replay.fill_must_materialize_cpu(
+                mat_cpu,
+                self.input_batch.req_ids,
+                self.input_batch.num_computed_tokens_cpu,
+                scheduler_output.num_scheduled_tokens,
+                start_index=start_index,
+                num_reqs=meta_num_reqs,
+                col_stride=col_stride,
+                slack=slack,
+                window_size=self._mamba_ckpt_window,
+            )
+            mamba_must_materialize = self._upload_unless_unchanged(
+                "mamba_must_materialize", mat_cpu
+            )
+
         self._attn_metadata_builder_ctx = AttentionMetadataBuilderContext(
             num_reqs=meta_num_reqs,
             start_index=start_index,
@@ -4024,12 +4112,19 @@ class TPUModelRunner(GPUModelRunner):
             mamba_ckpt_window=self._mamba_ckpt_window,
             mamba_request_distribution=mamba_request_distribution,
             mamba_prefill_ckpt_offsets=prefill_ckpt_offsets,
+            mamba_slot_replay_meta=self.mamba_slot_replay_meta,
+            mamba_must_materialize=mamba_must_materialize,
             # Unified pool + spec decode: the mamba group builders append
             # their per-request state block ids here for the post-sampling
             # read-offset scatter.
             unified_mamba_state_indices=(
                 []
                 if self._unified_kv_layout and self.mamba_slot_read_offsets is not None
+                else None
+            ),
+            unified_mamba_ckpt_indices=(
+                []
+                if self._unified_kv_layout and self.mamba_slot_replay_meta is not None
                 else None
             ),
             sequence_layout_descriptor=layout_descriptor,
@@ -4918,6 +5013,7 @@ class TPUModelRunner(GPUModelRunner):
                     self, scheduler_output, start_index, num_reqs, ctx.seq_lens
                 )
             )
+            self._update_mamba_slot_replay_meta(ctx)
             if is_draft_model:
                 assert isinstance(hidden_states, torch.Tensor)
                 # Capture this chunk's draft inputs while they are valid.
@@ -5383,6 +5479,8 @@ class TPUModelRunner(GPUModelRunner):
         # Stack groups and reset offsets across all groups in one compiled program.
         stacked = torch.stack(groups) if len(groups) > 1 else groups[0].unsqueeze(0)
         _reset_read_offsets(self.mamba_slot_read_offsets, keep_dev, stacked, null)
+        if self.mamba_slot_replay_meta is not None:
+            _reset_read_offsets(self.mamba_slot_replay_meta, keep_dev, stacked, null)
 
     def _read_offset_reset_scratch(
         self, width: int, device: torch.device
@@ -6962,6 +7060,11 @@ class TPUModelRunner(GPUModelRunner):
                 if self._prefill_ckpt_units is not None
                 else None
             )
+            dummy_must_materialize = (
+                self._dummy_must_materialize(num_reqs)
+                if self.mamba_slot_replay_meta is not None
+                else None
+            )
             self._attn_metadata_builder_ctx = AttentionMetadataBuilderContext(
                 num_reqs=num_reqs,
                 start_index=0,
@@ -6975,6 +7078,8 @@ class TPUModelRunner(GPUModelRunner):
                 mamba_ckpt_window=self._mamba_ckpt_window,
                 mamba_request_distribution=dummy_mamba_request_distribution,
                 mamba_prefill_ckpt_offsets=dummy_prefill_ckpt_offsets,
+                mamba_slot_replay_meta=self.mamba_slot_replay_meta,
+                mamba_must_materialize=dummy_must_materialize,
                 sequence_layout_descriptor=dummy_layout_descriptor,
             )
             slot_mappings = self.empty_slot_mappings

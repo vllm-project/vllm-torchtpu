@@ -708,6 +708,8 @@ def fused_conv1d_gdn(
     ckpt_indices: jax.Array | None = None,  # [num_seqs, num_spec_tokens + 1]
     prefill_ckpt_offsets: jax.Array | None = None,  # [num_seqs]
     prefill_ckpt_indices: jax.Array | None = None,  # [num_seqs]
+    replay_meta: jax.Array | None = None,  # [num_seqs] int32 in {0, 1, 2}
+    must_materialize: jax.Array | None = None,  # [num_seqs] int32 in {0, 1}
     *,
     n_kq: int,
     n_v: int,
@@ -911,6 +913,16 @@ def fused_conv1d_gdn(
         prefill_ckpt_offsets = prefill_ckpt_offsets.astype(jnp.int32)
         prefill_ckpt_indices = prefill_ckpt_indices.astype(jnp.int32)
 
+    assert (replay_meta is None) == (must_materialize is None), (
+        "replay_meta and must_materialize go together"
+    )
+    if replay_meta is not None:
+        assert must_materialize is not None
+        assert replay_meta.shape == (num_seqs,), replay_meta.shape
+        assert must_materialize.shape == (num_seqs,), must_materialize.shape
+        replay_meta = replay_meta.astype(jnp.int32)
+        must_materialize = must_materialize.astype(jnp.int32)
+
     act_in_dtype = jnp.dtype(kernel_act_dtype)
 
     tpu_info = pltpu.get_tpu_info()
@@ -1039,6 +1051,7 @@ def fused_conv1d_gdn(
         )
 
     # TODO(kyuyeunk): Ensure no reshape is needed and convert to assertion.
+    states_raw = states
     conv_state_shape = None
     recurrent_state_shape = None
     if not is_shared:
@@ -1049,6 +1062,7 @@ def fused_conv1d_gdn(
             rec_state = rec_state.reshape(-1, n_v * (d_k // 2), 2, d_v)
         states = (states[0].reshape(-1, kernel_size - 1, 1, dim), rec_state)
 
+    conv_weight_raw, conv_bias_raw = conv_weight, conv_bias
     # Step 3: Weights pre-processing.
     # TODO(kyuyeunk): To eliminate runtime cost, move this logic into model
     # loading stage.
@@ -1247,6 +1261,182 @@ def fused_conv1d_gdn(
         if gate_padding_size > 0:
             a_ = jnp.pad(a_, ((0, 0), (0, gate_padding_size)))
         return b_, a_
+
+    # Opt-in N14a 1-phase deferred-replay GDN speculative verification (default
+    # "off"). Lazy-imports kernels/gdn/v3/spec_deferred_replay.py so this hook
+    # stays minimal and independent of the kernel module.
+    deferred_mode = envs.TPU_GDN_SPEC_DEFERRED_REPLAY
+    use_deferred_replay = False
+    if (
+        deferred_mode in ("wy", "rec")
+        and replay_meta is not None
+        and must_materialize is not None
+        and not prefill_only
+    ):
+        rec_state_bytes = n_v * d_k * d_v * jnp.dtype(recurrent_dtype).itemsize
+        min_replay_bytes = (
+            8 * dim * raw_act_dtype.itemsize + 16 * aligned_num_v_heads * 4
+        )
+        dr_supported = (
+            num_spec_tokens == 3
+            and kernel_size == 4
+            and not is_kda
+            and batch_padding_size == 0
+            and jnp.dtype(recurrent_dtype) == jnp.float32
+            and jnp.dtype(conv_dtype) == jnp.float32
+            and min_replay_bytes <= rec_state_bytes
+        )
+        if dr_supported:
+            use_deferred_replay = True
+        else:
+            logger.info_once(
+                "TPU_GDN_SPEC_DEFERRED_REPLAY=%s falling back to stock GDN "
+                "(num_spec=%d, kernel_size=%d, is_kda=%s, rec=%s, conv=%s, "
+                "replay_bytes=%d, state_bytes=%d).",
+                deferred_mode,
+                num_spec_tokens,
+                kernel_size,
+                is_kda,
+                recurrent_dtype,
+                conv_dtype,
+                min_replay_bytes,
+                rec_state_bytes,
+            )
+
+    if use_deferred_replay:
+        from vllm_torchtpu.kernels.gdn.v3 import spec_deferred_replay
+
+        assert replay_meta is not None and must_materialize is not None
+
+        def _run_deferred_batched(st_in, q_, b_, a_):
+            st_out, out_ = spec_deferred_replay.run_spec_deferred_replay_batched(
+                q_,
+                b_,
+                a_,
+                st_in,
+                conv_weight_raw,
+                conv_bias_raw,
+                a_log,
+                dt_bias,
+                query_start_loc,
+                state_indices,
+                ckpt_indices,
+                read_offsets,
+                replay_meta,
+                must_materialize,
+                seq_lens,
+                distribution[0],
+                mode=deferred_mode,
+                n_kq=n_kq,
+                n_v=n_v,
+                d_k=d_k,
+                d_v=d_v,
+                kernel_size=kernel_size,
+                num_spec_tokens=num_spec_tokens,
+                compute_precision=compute_precision,
+                is_shared=is_shared,
+                zero_initialize_out=zero_initialize_out,
+            )
+            return out_, st_out
+
+        def _run_deferred_with_per_seq(st_in, q_, b_, a_):
+            oa, os_raw = _run_deferred_batched(st_in, q_, b_, a_)
+            if batched_only:
+                return oa, os_raw
+
+            def _exec_per_seq(a_in_, s_in_):
+                q3, b3, a3 = _prepare_3d_act(q_, b_, a_)
+                s_k = (
+                    s_in_
+                    if is_shared
+                    else (s_in_[0].reshape(-1, kernel_size - 1, 1, dim), s_in_[1])
+                )
+                oa2, os2 = call_kernel(s_k, a_in_, config.GDNMode.PER_SEQ, q3, b3, a3)
+                if not is_shared and conv_state_shape is not None:
+                    os2 = (os2[0].reshape(conv_state_shape), os2[1])
+                return oa2, os2
+
+            return jax.lax.cond(
+                distribution[0] == distribution[-1],
+                lambda a_in_, s_in_: (a_in_, s_in_),
+                _exec_per_seq,
+                oa,
+                os_raw,
+            )
+
+        if can_2d_per_seq and not batched_only:
+            # Hoist metadata outside jax.lax.cond so XLA CSEs it once across
+            # all layers (preserving N11b [F23-opt2]).
+            dr_per_seq_metadata = metadata.compute_per_seq_metadata(
+                cfg=_make_cfg(config.GDNMode.PER_SEQ),
+                seq_lens=seq_lens,
+                query_start_loc=query_start_loc,
+                state_indices=state_indices,
+                read_offsets=read_offsets,
+                start_seq=distribution[0],
+                end_seq=distribution[-1],
+                ckpt_indices=ckpt_indices,
+                prefill_ckpt_offsets=prefill_ckpt_offsets,
+                prefill_ckpt_indices=prefill_ckpt_indices,
+            )
+            seq_ids = jnp.arange(num_seqs + 1)
+            starts_ok = jnp.all(
+                (
+                    jnp.where(seq_ids < distribution[-1], query_start_loc, 0)
+                    % row_align_2d
+                )
+                == 0
+            )
+            if prefill_ckpt_offsets is not None:
+                starts_ok = jnp.logical_and(
+                    starts_ok,
+                    jnp.all(
+                        jnp.where(
+                            prefill_ckpt_offsets >= 0,
+                            (prefill_ckpt_offsets % row_align_2d) == 0,
+                            True,
+                        )
+                    ),
+                )
+            use_2d_per_seq_rt = jnp.logical_and(
+                jnp.logical_and(distribution[0] == 0, distribution[-1] > 0), starts_ok
+            )
+
+            def _run_pure_2d_per_seq(st_in, q_, b_, a_):
+                b_, a_ = _pad_ba_2d(b_, a_)
+                s_k = (
+                    st_in
+                    if is_shared
+                    else (st_in[0].reshape(-1, kernel_size - 1, 1, dim), st_in[1])
+                )
+                oa2, os2 = call_kernel(
+                    s_k,
+                    None,
+                    config.GDNMode.PER_SEQ,
+                    q_,
+                    b_,
+                    a_,
+                    use_2d_act=True,
+                    precomputed_metadata=dr_per_seq_metadata,
+                )
+                if not is_shared and conv_state_shape is not None:
+                    os2 = (os2[0].reshape(conv_state_shape), os2[1])
+                return oa2, os2
+
+            out_act, out_states = jax.lax.cond(
+                use_2d_per_seq_rt,
+                _run_pure_2d_per_seq,
+                _run_deferred_with_per_seq,
+                states_raw,
+                qkv_raw,
+                b_raw,
+                a_raw,
+            )
+        else:
+            out_act, out_states = _run_deferred_with_per_seq(
+                states_raw, qkv_raw, b_raw, a_raw
+            )
+        return out_states, out_act.reshape(padded_batch_size, -1)[:batch_size]
 
     if can_2d_per_seq or can_2d_batched:
         # Compute metadata outside jax.lax.cond/switch so XLA CSEs the
