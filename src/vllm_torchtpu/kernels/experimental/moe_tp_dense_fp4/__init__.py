@@ -15,8 +15,10 @@
 from vllm_torchtpu.kernels.experimental.moe_tp_dense_fp4.kernel import (
     pack,
     reference,
+    routed_experts,
     tp_dense_moe,
     tp_dense_moe_packed,
+    tp_dense_moe_routed,
 )
 
-__all__ = ["pack", "reference", "tp_dense_moe", "tp_dense_moe_packed"]
+__all__ = ["pack", "reference", "routed_experts", "tp_dense_moe", "tp_dense_moe_packed", "tp_dense_moe_routed"]

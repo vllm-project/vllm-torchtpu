@@ -50,6 +50,7 @@ logger = init_logger(__name__)
 MAX_TOKENS: int = int(envs.TPU_MOE_TP_DENSE_FP4_MAX_TOKENS)
 ENABLED: bool = MAX_TOKENS > 0
 BD2: bool = bool(envs.TPU_MOE_TP_DENSE_FP4_BD2)
+FUSED_PROLOGUE: bool = bool(envs.TPU_MOE_TP_DENSE_FUSED_PROLOGUE)
 QB = 128
 ROW_ALIGN = 8
 
@@ -254,9 +255,9 @@ def finalize(layer: Any, ep_w13_scale: torch.Tensor, activation: str) -> None:
         logger.info(
             "[moe-tp-dense] TPU_MOE_TP_DENSE_FP4_MAX_TOKENS=%d on: E=%d ep=%d rank=%d "
             "slice I/ep=%d w13/s13/w2/s2=%s packed w=%s s=%s bytes/layer=%d row_align=%d first_layer=%s "
-            "TPU_MOE_TP_DENSE_FP4_BD2=%s",
+            "TPU_MOE_TP_DENSE_FP4_BD2=%s TPU_MOE_TP_DENSE_FUSED_PROLOGUE=%s",
             MAX_TOKENS, E, ep, st["rank"], i_s, shapes, list(w.shape), list(s.shape), nbytes,
-            ROW_ALIGN, getattr(layer, "layer_name", "?"), BD2)
+            ROW_ALIGN, getattr(layer, "layer_name", "?"), BD2, FUSED_PROLOGUE)
 
 
 _PACK_OP = None
@@ -289,23 +290,10 @@ def tp_dense_routed(x, topk_weights, topk_ids, w, s, *, fs, act="silu"):
     """Routed experts of one rank's TP slice for all T tokens (jax). x [T, H];
     topk_* [T, k] with LOGICAL ids; w, s the packed per-expert records
     (moe_tp_dense_fp4.pack). Returns this rank's partial [T, H]."""
-    from vllm_torchtpu.kernels.experimental.moe_tp_dense_fp4 import tp_dense_moe_packed
+    from vllm_torchtpu.kernels.experimental.moe_tp_dense_fp4 import routed_experts
 
-    t, _ = x.shape
-    e = w.shape[0]
-    mp = -(-t // ROW_ALIGN) * ROW_ALIGN
-    ids = topk_ids.astype(jnp.int32)
-    tw = jnp.where(jnp.isfinite(topk_weights), topk_weights, 0).astype(jnp.float32)
-    oh = (ids[:, :, None] == jnp.arange(e, dtype=jnp.int32)[None, None, :]) & (tw != 0)[:, :, None]
-    gw = jnp.sum(jnp.where(oh, tw[:, :, None], 0.0), axis=1)  # [T, E]
-    hitmask = jnp.any(oh, axis=(0, 1))  # [E]
-    hit = jnp.argsort(jnp.logical_not(hitmask), stable=True).astype(jnp.int32)
-    nhit = jnp.sum(hitmask.astype(jnp.int32)).reshape(1)
-    gw = jnp.pad(gw, ((0, mp - t), (0, 0))).T  # [E, Mp]
-    gw = jnp.broadcast_to(gw[:, :, None], (e, mp, 128))
-    xp = jnp.pad(x, ((0, mp - t), (0, 0)))
-    out = tp_dense_moe_packed(xp, gw, w, s, hit, nhit, fs=fs, act=act, bd2=BD2)
-    return out[:t]
+    return routed_experts(x, topk_weights, topk_ids, w, s, fs=fs, act=act, bd2=BD2,
+                          fused_prologue=FUSED_PROLOGUE, row_align=ROW_ALIGN)
 
 
 def _op_body(hidden_states: jax.Array, w1: jax.Array, w2: jax.Array, w1_scale: jax.Array,
