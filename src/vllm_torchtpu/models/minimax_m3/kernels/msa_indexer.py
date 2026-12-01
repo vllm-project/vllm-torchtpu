@@ -346,6 +346,32 @@ def prefill_opt() -> PrefillOpt:
     return opt
 
 
+# TPU_MINIMAX_M3_INDEXER_K20 items (unpaired prefill tiles of kernel v3, all
+# bitwise): "ds" = one kernel body for all ring slots (traced slot index)
+# instead of one per slot; "fb" = bodies specialised on a full ahead group,
+# which start its page copies without a per-page predicate. "fb" alone
+# doubles the per-slot bodies and fell off an instruction-overlay cliff
+# (~5x slower); with "ds" the body count stays below it.
+_K20_ITEMS = ("ds", "fb")
+_K20_LOGGED = False
+
+
+def k20_opt() -> tuple[str, ...]:
+    """Parse `TPU_MINIMAX_M3_INDEXER_K20` (through envs, at trace time)."""
+    global _K20_LOGGED
+    from vllm_torchtpu import envs
+
+    spec = envs.TPU_MINIMAX_M3_INDEXER_K20
+    items = tuple(filter(None, (x.strip() for x in spec.replace("+", ",").split(","))))
+    for item in items:
+        if item not in _K20_ITEMS:
+            raise ValueError(f"TPU_MINIMAX_M3_INDEXER_K20: unknown item {item!r} in {spec!r}")
+    if items and not _K20_LOGGED:
+        _K20_LOGGED = True
+        logger.info("TPU_MINIMAX_M3_INDEXER_K20=%s on: MSA indexer prefill tiles.", spec)
+    return items
+
+
 def decode_opt() -> DecodeOpt:
     """Parse `TPU_MINIMAX_M3_INDEXER_DECODE_OPT` (read through envs, at trace
     time): comma-separated ``issue``, ``slots<N>``, ``quad``."""
@@ -706,6 +732,7 @@ def _kernel_v3(
     lane_maxima=False,
     unpaired=False,
     max_chunk=0,
+    dyn_slot=False,
 ):
     """`_kernel_v2` with the pages fetched by a hand-written DMA ring of
     `_RING_SLOTS` groups: one scalar address per page and no copy for pages
@@ -1085,6 +1112,22 @@ def _kernel_v3(
         counts = list(range(1, num_chunks + 1))
     live_chunks = jnp.minimum(-(-live // chunk), num_chunks)
     next_is_full = next_live >= pages_per_step
+    if dyn_slot and not defer and not lane_maxima:
+        # One body for all ring slots (the slot a traced index): per-slot
+        # bodies x counts (x full) grow the kernel's code past the
+        # instruction overlays the grid steps can keep resident.
+        slot = step % slots
+        for i, n in enumerate(counts):
+            lo = counts[i - 1] if i else 0
+            cond = (live_chunks > lo) & (live_chunks <= n)
+            if not full_bodies:
+                pl.when(cond)(functools.partial(body, slot, n))
+                continue
+            pl.when(cond & next_is_full)(functools.partial(body, slot, n, True))
+            pl.when(cond & jnp.logical_not(next_is_full))(
+                functools.partial(body, slot, n)
+            )
+        return
     for slot in range(slots):
         for i, n in enumerate(counts):
             lo = counts[i - 1] if i else 0
@@ -1419,6 +1462,10 @@ def _class_scores(
                 or out_shape.shape[0] * out_shape.shape[1] * 4 > _DEFER_MAX_OUT_BYTES
             ):
                 dopt = dopt._replace(defer=False)
+        # K20 levers on the unpaired prefill tiles (default DecodeOpt there).
+        k20 = k20_opt() if popt.unpair else ()
+        if "fb" in k20:
+            dopt = dopt._replace(full=True)
         defer_scratch = []
         if dopt.defer:
             out_specs = pl.BlockSpec(out_shape.shape, lambda w, *_: (0, 0))
@@ -1452,6 +1499,7 @@ def _class_scores(
             and not (dopt.tail or dopt.quad or dopt.token_scores or fp8_q),
             unpaired=popt.unpair,
             max_chunk=popt.chunk,
+            dyn_slot="ds" in k20,
         )
         ring_scratch = [
             pltpu.VMEM(

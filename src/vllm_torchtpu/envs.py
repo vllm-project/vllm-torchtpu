@@ -145,6 +145,7 @@ if TYPE_CHECKING:
     TPU_MOE_NVFP4_SKIP_PADDED: bool = False
     TPU_MINIMAX_M3_INDEXER_DECODE_OPT: str = ""
     TPU_MINIMAX_M3_INDEXER_PREFILL_OPT: str = ""
+    TPU_MINIMAX_M3_INDEXER_K20: str = ""
     TPU_MOE_SKIP_PADDED_MIN_ROUTES: int = 0
     VLLM_TPU_MOE_REDUNDANT_PLACEMENT: str = ""
     TPU_MOE_EXPERT_PERMUTATION: str = ""
@@ -1315,6 +1316,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MINIMAX_M3_INDEXER_PREFILL_OPT": env_str(
         "TPU_MINIMAX_M3_INDEXER_PREFILL_OPT", ""
     ),
+    # MSA indexer prefill page-copy options for the unpaired prefill tiles
+    # (needs TPU_MINIMAX_M3_INDEXER_PREFILL_OPT "unpair"), "+"-separated, all
+    # bitwise: "ds" = one kernel body for all DMA ring slots (traced slot
+    # index) instead of one per slot; "fb" = bodies specialised on a full
+    # ahead group start its page copies unpredicated. Use "ds+fb" ("fb"
+    # alone multiplies the bodies and measured ~5x slower). Empty = off.
+    "TPU_MINIMAX_M3_INDEXER_K20": env_str("TPU_MINIMAX_M3_INDEXER_K20", ""),
     # TPU_MOE_SKIP_PADDED_TOKENS drops padded rows from the grouped matmul only
     # in batches of at least this many routes (T * top_k); smaller batches run
     # them as with the skip off (bitwise for real rows). 0 = every size.

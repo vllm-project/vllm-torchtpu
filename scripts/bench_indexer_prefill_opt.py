@@ -43,6 +43,8 @@ from vllm_torchtpu.models.minimax_m3.kernels import msa, msa_dcp, msa_fp4, msa_i
 PAGE, D = 128, 128
 OPT = "TPU_MINIMAX_M3_INDEXER_PREFILL_OPT"
 BQ = "TPU_MINIMAX_M3_KV4_INDEXER_LARGE_BLOCK_Q"
+K17 = "TPU_MINIMAX_M3_INDEXER_K17"
+K20 = "TPU_MINIMAX_M3_INDEXER_K20"
 
 
 def _parse():
@@ -64,6 +66,8 @@ def _parse():
 
 
 def build_step(case, dcp, max_seqs, max_len, rng):
+    contiguous = case.endswith("c")  # each request's pages one ascending run
+    case = case.rstrip("c")
     n, rest = case.split("x")
     q, ctxs = rest.split("@")
     n, q = int(n), int(q)
@@ -75,7 +79,7 @@ def build_step(case, dcp, max_seqs, max_len, rng):
     pps = max_len // (dcp * PAGE)
     num_pages = int(logical.sum()) + 1
     tables = np.zeros((max_seqs, pps), np.int32)
-    perm = rng.permutation(np.arange(1, num_pages))
+    perm = np.arange(1, num_pages) if contiguous else rng.permutation(np.arange(1, num_pages))
     at = 0
     for j in range(n):
         tables[j, : logical[j]] = perm[at : at + logical[j]]
@@ -151,6 +155,46 @@ def timed(fn, make_args, iters):
     return statistics.median(samples) * 1e3
 
 
+def _stat_value(st):
+    for f in ("double_value", "uint64_value", "int64_value", "str_value"):
+        if st.HasField(f):
+            return getattr(st, f)
+    return None
+
+
+def op_stats(trace_dir, names=("block_scores", "dcp_candidates", "copy")):
+    """Per-op xprof stats (bytes accessed etc.) of the first event of each op
+    whose name contains one of `names`: {op: {stat: value}}."""
+    from vllm_torchtpu.tools import xplane_pb2
+
+    out = {}
+    for path in glob.glob(os.path.join(trace_dir, "**", "*.xplane.pb"), recursive=True):
+        space = xplane_pb2.XSpace()
+        with open(path, "rb") as f:
+            space.ParseFromString(f.read())
+        for plane in space.planes:
+            if not plane.name.startswith("/device:TPU:0"):
+                continue
+            sm = {k: v.name for k, v in plane.stat_metadata.items()}
+            for line in plane.lines:
+                if line.name != "XLA Ops":
+                    continue
+                for ev in line.events:
+                    md = plane.event_metadata[ev.metadata_id]
+                    name = md.name.split(" = ")[0].lstrip("%")
+                    if name in out or not any(n in name for n in names):
+                        continue
+                    d = {"_dur_us": ev.duration_ps / 1e6}
+                    for st in list(md.stats) + list(ev.stats):
+                        v = _stat_value(st)
+                        if v is not None and not isinstance(v, str):
+                            d[sm.get(st.metadata_id, st.metadata_id)] = v
+                        elif isinstance(v, str) and len(v) < 120:
+                            d[sm.get(st.metadata_id, st.metadata_id)] = v
+                    out[name] = d
+    return out
+
+
 def op_sums(trace_dir, layers):
     from vllm_torchtpu.tools import xplane_pb2
 
@@ -179,7 +223,7 @@ def parse_arms(spec):
         kv = {}
         for s in filter(None, sets.split(";")):
             k, v = s.split(":", 1)
-            kv[{"OPT": OPT, "BQ": BQ}.get(k, k)] = v
+            kv[{"OPT": OPT, "BQ": BQ, "K17": K17, "K20": K20}.get(k, k)] = v
         arms.append((name, kv))
     return arms
 
@@ -188,7 +232,10 @@ _SET = set()
 
 
 def apply_arm(kv, base_env, base_pps):
-    for k in _SET | {OPT, BQ}:
+    # Inner jitted kernels (block_scores, msa_write_and_candidates_dcp) read the
+    # env at trace time: drop their cached traces between arms.
+    jax.clear_caches()
+    for k in _SET | {OPT, BQ, K17, K20}:
         os.environ.pop(k, None)
         if k in base_env:
             os.environ[k] = base_env[k]
@@ -241,6 +288,18 @@ def main():
         num_seqs = dist[2]
         ref = None
         for name, kv in arms:
+            try:
+                ref = run_arm(args, interpret, case, name, kv, base_env, base_pps,
+                              make_args, iq, local, tables, cu, num_seqs, ref, T)
+            except Exception as e:  # noqa: BLE001
+                print(f"ARMERR {case} {name}: {repr(e)[:1500]}", flush=True)
+        del caches
+
+
+def run_arm(args, interpret, case, name, kv, base_env, base_pps, make_args, iq,
+            local, tables, cu, num_seqs, ref, T):
+    if True:
+        if True:
             apply_arm(kv, base_env, base_pps)
             res = {}
             for L in (1, args.layers):
@@ -260,8 +319,11 @@ def main():
                         bs = sum(t for n_, t in top if "block_scores" in n_)
                         print(f"OPS {case} {name}: device {total:.1f} block_scores {bs:.1f} "
                               f"us/layer", flush=True)  # fmt: skip
-                        for n_, t in top[:6]:
+                        for n_, t in top[:9]:
                             print(f"OPS   {t:8.1f}  {n_[:100]}", flush=True)
+                        if os.environ.get("K17_OPSTATS"):
+                            for n_, st_ in op_stats(d).items():
+                                print(f"STATS {case} {name} {n_[:60]}: {st_}", flush=True)
             scores, nt, bq = large_scores(interpret)(
                 iq, final[1], local, tables, cu, num_seqs
             )
@@ -280,7 +342,7 @@ def main():
             print(f"RES {case:24s} T{T} {name:14s} {per:8.1f} us/layer "
                   f"({(per / ref[0] - 1) * 100:+.1f}%) cands_bitwise {same_c} "
                   f"scores_bitwise {same_s} live {sc.shape}", flush=True)  # fmt: skip
-        del caches
+            return ref
 
 
 if __name__ == "__main__":
