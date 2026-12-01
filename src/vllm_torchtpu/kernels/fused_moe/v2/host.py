@@ -93,10 +93,11 @@ ROWBLK = 2
 HIDDEN_LANE_BLOCK = 128
 # The token-gather table stays in HBM and is streamed through two scalar-memory
 # windows. One window covers this many activation tiles. Grouping amortizes the
-# metadata DMA, but the DMA is latency and not bandwidth: a window per tile is
-# a smaller round trip at an expert's head, and every window after the first is
-# started a tile ahead by the group-boundary path rather than waited for.
-TOKEN_GATHER_TILES_PER_WINDOW = 1
+# metadata DMA, but the DMA is latency and not bandwidth, and every window after
+# the first is started a tile ahead by the group-boundary path rather than
+# waited for. Two, so that a pair step (one and a half tiles of one expert in
+# one FFN pass) reads all of its rows out of one window.
+TOKEN_GATHER_TILES_PER_WINDOW = 2
 # HBM int32 rows are tiled in 128-element units. Expert slabs are only
 # ROWBLK-aligned, so a window may start up to 120 rows before its logical base
 # and needs one extra HBM tile of overfetch.
@@ -1583,6 +1584,7 @@ def vmem_scratch_arrays(
     has_w1_bias=False,
     has_w2_bias=False,
     scale_slots=None,
+    stage_rows=None,
 ):
     """The kernel's VMEM scratch buffers, as (name, shape, dtype).
 
@@ -1602,11 +1604,17 @@ def vmem_scratch_arrays(
     leaves the row axis untiled, which is what makes an 8-row transport
     offset legal. It does that for every element type, which is why a
     sixteen-bit wire takes the same geometry at twice the bytes.
+
+    `stage_rows` (default `capacity`) is the tallest compute step: a build
+    with pair steps stages up to one and a half tiles at once, and its scale
+    mirror staging then holds one sublane per tile the step spans.
     """
     form = weight_form(weight_format)
     lane_blocks = row_lane_blocks(hidden)
     # The tile height IS the capacity, and the out pair is in tile units.
     tile_m = capacity
+    stage = capacity if stage_rows is None else stage_rows
+    stage_tiles = -(-stage // tile_m)
     # A scale table rides the weight slots, not the expert list: it is read
     # only alongside the slab it scales, so it is staged with that slab and
     # is nbuf deep.
@@ -1649,7 +1657,7 @@ def vmem_scratch_arrays(
         [
             (
                 "ls_vm",
-                (OUT_PARITIES, act_scale_window_rows(capacity), HIDDEN_LANE_BLOCK),
+                (OUT_PARITIES, act_scale_window_rows(stage), HIDDEN_LANE_BLOCK),
                 jnp.float32,
             )
         ]
@@ -1661,7 +1669,7 @@ def vmem_scratch_arrays(
         # Parity-deep for the same reason ls_vm is.
         (
             "lhs_vm",
-            (OUT_PARITIES, capacity, lane_blocks, HIDDEN_LANE_BLOCK),
+            (OUT_PARITIES, stage, lane_blocks, HIDDEN_LANE_BLOCK),
             form.act_dtype,
         ),
         *weights,
@@ -1669,10 +1677,10 @@ def vmem_scratch_arrays(
         *act_scale,
         (
             "out_vm",
-            (OUT_PARITIES, tile_m, lane_blocks, HIDDEN_LANE_BLOCK),
+            (OUT_PARITIES, stage, lane_blocks, HIDDEN_LANE_BLOCK),
             form.wire_dtype,
         ),
-        ("oscl_vm", (OUT_PARITIES, 1, capacity), jnp.float32),
+        ("oscl_vm", (OUT_PARITIES, stage_tiles, capacity), jnp.float32),
     ]
 
 
@@ -1754,6 +1762,7 @@ def vmem_estimate_bytes(
     has_w2_bias=False,
     info=None,
     scale_slots=None,
+    stage_rows=None,
 ):
     """VMEM one built kernel occupies, from the arrays it declares.
 
@@ -1780,9 +1789,14 @@ def vmem_estimate_bytes(
         has_w1_bias=has_w1_bias,
         has_w2_bias=has_w2_bias,
         scale_slots=scale_slots,
+        stage_rows=stage_rows,
     )
     arrays += vmem_tile_body_arrays(
-        capacity, hidden, inter, weight_format=weight_format, rhs_qb=rhs_qb
+        capacity if stage_rows is None else stage_rows,
+        hidden,
+        inter,
+        weight_format=weight_format,
+        rhs_qb=rhs_qb,
     )
     return sum(array_vmem_bytes(shape, dtype, info) for _, shape, dtype in arrays)
 
@@ -1819,6 +1833,7 @@ def fit_weight_slots(
     has_w2_bias=False,
     info=None,
     limit=None,
+    stage_rows=None,
 ):
     """The deepest prefetch schedule this shape's VMEM leaves room for.
 
@@ -1861,6 +1876,7 @@ def fit_weight_slots(
                 has_w1_bias=has_w1_bias,
                 has_w2_bias=has_w2_bias,
                 info=info,
+                stage_rows=stage_rows,
             ),
             limit,
         )

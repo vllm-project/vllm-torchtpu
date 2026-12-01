@@ -117,6 +117,7 @@ if TYPE_CHECKING:
     MOE_FUSED_EP_V2_ROUTE_KERNEL: bool = True
     MOE_FUSED_EP_SORTED_GATHER: bool = False
     MOE_FUSED_EP_V2_HEIGHT_RUNGS_OVERRIDE: int = 0
+    MOE_FUSED_EP_V2_PAIR_STEPS: bool = True
     TPU_EXPERT_PLACEMENT: str = ""
     TPU_LATENT_PROJ_INTRA_CHIP_TP: bool = False
     TPU_DSV4_ATTN_INTRA_CHIP_TP: bool = False
@@ -933,6 +934,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "MOE_FUSED_EP_V2_HEIGHT_RUNGS_OVERRIDE": lambda: int(
         os.getenv("MOE_FUSED_EP_V2_HEIGHT_RUNGS_OVERRIDE", "0") or 0
     ),
+    # Let fused EP MoE v2 run an expert whose rows overflow one tile by at
+    # most half a tile as ONE FFN pass of one and a half tiles (a pair step)
+    # instead of a full tile plus a short one that re-widens every weight.
+    # Only builds that expect experts near a tile emit it. 0 turns it off.
+    "MOE_FUSED_EP_V2_PAIR_STEPS": env_bool("MOE_FUSED_EP_V2_PAIR_STEPS", default=True),
     # Shard Kimi K3's latent-MoE down/up projections across the cores of a
     # chip instead of replicating them. They are unquantized [7168, 3584] and
     # [3584, 7168] matmuls run at full HBM bandwidth, ~22% of decode device

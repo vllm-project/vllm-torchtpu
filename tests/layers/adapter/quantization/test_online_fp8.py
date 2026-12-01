@@ -27,6 +27,7 @@ from vllm.model_executor.layers.linear import (
 from vllm.model_executor.model_loader.utils import process_weights_after_loading
 from vllm.model_executor.models.utils import WeightsMapper
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.layers.adapter.linear_common import KEEP_VLLM_LAYOUT_ATTR
 from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8Config
 from vllm_torchtpu.layers.adapter.quantization.nvfp4 import VllmNvfp4Config
@@ -56,7 +57,7 @@ def tensor_parallel_group(monkeypatch):
 
 
 def make_config(kind="fp8", targets=None, exclude=None, **options):
-    ignored = ["proj", "untouched", "merged", "gate", "row"]
+    ignored = ["proj", "untouched", "merged", "gate", "row", "mlp.shared_expert.proj"]
     if kind == "fp8":
         config = VllmFp8Config.from_config(
             {
@@ -438,6 +439,45 @@ def test_granular_checkpoint_loading(tmp_path, kind, keep_layout, block):
 def test_block_must_divide_local_shard():
     layer = linear(make_config(weight_scheme="per_block", weight_block_size=[128, 128]))
     with pytest.raises(ValueError, match="after tensor-parallel sharding"):
+        layer.quant_method.process_weights_after_loading(layer)
+
+
+@pytest.mark.parametrize(
+    "prefix,k_in,scale_shape,block",
+    [
+        ("mlp.shared_expert.proj", 512, (1, 2, 1, 16), (1, 256)),
+        # A local K below the block keeps the configured per-channel scheme.
+        ("mlp.shared_expert.proj", 128, (16,), (1, 128)),
+        ("proj", 512, (16,), (1, 512)),
+    ],
+)
+def test_moe_block_size_sets_shared_expert_block(
+    monkeypatch, prefix, k_in, scale_shape, block
+):
+    monkeypatch.setattr(envs, "MOE_REQUANTIZE_BLOCK_SIZE", 256)
+    config = make_config(targets=[prefix])
+    layer = ReplicatedLinear(
+        k_in,
+        16,
+        bias=False,
+        params_dtype=torch.bfloat16,
+        quant_config=config,
+        prefix=prefix,
+        disable_tp=True,
+    )
+    model = torch.nn.Module()
+    model.add_module("layer", layer)
+    layer.weight.data.normal_()
+    layer.quant_method.process_weights_after_loading(layer)
+    validate_online_fp8(model, config)
+    assert layer.weight_scale.shape == scale_shape
+    assert layer.weight_block_size == block
+
+
+def test_shared_expert_block_must_suit_projection_kernels(monkeypatch):
+    monkeypatch.setattr(envs, "MOE_REQUANTIZE_BLOCK_SIZE", 64)
+    layer = linear(make_config(targets=["mlp.*"]), "mlp.shared_expert.proj")
+    with pytest.raises(ValueError, match="multiple of 128"):
         layer.quant_method.process_weights_after_loading(layer)
 
 

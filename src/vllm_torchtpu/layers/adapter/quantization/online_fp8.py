@@ -24,6 +24,7 @@ import torch
 from vllm.config import VllmConfig
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.layers.adapter.linear_common import KEEP_VLLM_LAYOUT_ATTR
 from vllm_torchtpu.layers.adapter.quantization.configs import VllmQuantConfig
 from vllm_torchtpu.layers.core.quantization import _safe_inverse_scale, quantize_tensor
@@ -36,6 +37,8 @@ if TYPE_CHECKING:
 
 
 logger = init_logger(__name__)
+
+_SHARED_EXPERT_MODULES = frozenset(("shared_expert", "shared_experts"))
 
 
 @dataclass
@@ -107,6 +110,27 @@ class OnlineFp8Policy:
         return cls(
             list(dict.fromkeys(targets)), list(dict.fromkeys(exclude)), scheme, block
         )
+
+    def granularity(self, prefix: str, k_in: int) -> tuple[str, tuple[int, int] | None]:
+        """The (weight_scheme, weight_block_size) module `prefix` is quantized with.
+
+        MOE_REQUANTIZE_BLOCK_SIZE, the routed experts' K block, also sets a
+        shared expert's: one scale per output channel per K block. A local K
+        below the block keeps the configured scheme, as the dense requant path
+        does for a sub-block TP shard.
+        """
+        block_k = envs.MOE_REQUANTIZE_BLOCK_SIZE
+        if block_k is None or _SHARED_EXPERT_MODULES.isdisjoint(prefix.split(".")):
+            return self.weight_scheme, self.weight_block_size
+        if block_k % 128:
+            raise ValueError(
+                f"MOE_REQUANTIZE_BLOCK_SIZE={block_k} also sets the online FP8 "
+                f"K block of shared expert {prefix}, which must be a multiple "
+                "of 128 for TPU projection kernels; use a multiple of 128."
+            )
+        if k_in < block_k:
+            return self.weight_scheme, self.weight_block_size
+        return "per_block", (1, block_k)
 
     def apply_mapper(self, mapper: WeightsMapper) -> None:
         self.targets = mapper.apply_list(self.targets)
@@ -190,12 +214,13 @@ def validate_online_fp8(
         keep_layout = getattr(layer, KEEP_VLLM_LAYOUT_ATTR, False)
         n_out = weight.shape[0] if keep_layout else weight.shape[1]
         k_in = weight.shape[1] if keep_layout else weight.shape[0]
-        if policy.weight_scheme == "per_tensor":
+        scheme, block = policy.granularity(prefix, k_in)
+        if scheme == "per_tensor":
             expected_shape = (1,)
             expected_block = (n_out, k_in)
-        elif policy.weight_scheme == "per_block":
-            assert policy.weight_block_size is not None
-            block_n, block_k = policy.weight_block_size
+        elif scheme == "per_block":
+            assert block is not None
+            block_n, block_k = block
             if n_out % block_n or k_in % block_k:
                 raise ValueError(f"Invalid online FP8 block size for {prefix}")
             expected_shape = (1, k_in // block_k, 1, n_out)
@@ -221,7 +246,7 @@ def validate_online_fp8(
                     "runtime_dtype": "float8_e4m3fn",
                     "weight_shape": list(weight.shape),
                     "scale_shape": list(scale.shape),
-                    "weight_scheme": policy.weight_scheme,
+                    "weight_scheme": scheme,
                     "weight_block_size": list(expected_block),
                     "converted": True,
                 }
@@ -240,11 +265,11 @@ def validate_online_fp8(
 
 
 def quantize_online_fp8(
-    weight: torch.Tensor, policy: OnlineFp8Policy
+    weight: torch.Tensor, policy: OnlineFp8Policy, prefix: str
 ) -> tuple[torch.Tensor, torch.Tensor, tuple[int, int]]:
-    """Quantize a loaded local [N, K] shard; expand only scales along N."""
+    """Quantize module `prefix`'s local [N, K] shard; expand only scales along N."""
     n_out, k_in = weight.shape
-    scheme = policy.weight_scheme
+    scheme, block = policy.granularity(prefix, k_in)
     weight = weight.to(torch.float32)
     if scheme == "per_tensor":
         # Keep the matrix layout: flattening tens of millions of elements
@@ -258,11 +283,11 @@ def quantize_online_fp8(
     if scheme == "per_channel":
         quantized, scale = quantize_tensor(weight, torch.float8_e4m3fn)
         return quantized, scale.reshape(n_out), (1, k_in)
-    assert policy.weight_block_size is not None
-    block_n, block_k = policy.weight_block_size
+    assert block is not None
+    block_n, block_k = block
     if n_out % block_n or k_in % block_k:
         raise ValueError(
-            f"Online FP8 block {policy.weight_block_size} must divide local "
+            f"Online FP8 block {block} must divide local "
             f"weight shape {(n_out, k_in)} after tensor-parallel sharding"
         )
     grid = weight.reshape(n_out // block_n, block_n, k_in // block_k, block_k).permute(

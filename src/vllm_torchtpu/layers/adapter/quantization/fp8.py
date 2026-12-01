@@ -1573,7 +1573,7 @@ class VllmFp8LinearMethodTPU(Fp8LinearMethod):
         elif self.online_fp8:
             assert self.online_fp8_policy is not None
             weight, weight_scale, requant_block_size = quantize_online_fp8(
-                layer.weight.data, self.online_fp8_policy
+                layer.weight.data, self.online_fp8_policy, self.prefix
             )
             requant_dtype_name = "fp8"
         else:
