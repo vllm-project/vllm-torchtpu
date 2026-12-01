@@ -53,6 +53,7 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.kernels.collectives import tp_all_reduce as flat
 
 BF16, F32 = jnp.bfloat16, jnp.float32
@@ -67,10 +68,13 @@ _PARTS = 2
 # The 3 other chips as XOR masks of the chip position (chips in sorted (x, y)
 # order): the diagonal chip first, then the two neighbours. Starting the
 # diagonal transfers first measured 0.3 us faster per call than pos + 1, 2, 3.
+# Used with the early d2d start (TPU_TP_PALLAS_ALL_REDUCE_HIER_EARLY_D2D);
+# without it the peers are pos + 1, 2, 3.
 _PEERS = (3, 1, 2)
 # The call's duration as XLA should see it, fitted on served tpu7x decode
 # captures of bf16[m, 6144] in mode full (fastest core: 15.2 us at 48 rows,
-# 22.8 us at 96); a scheduling hint for other shapes and mode ag.
+# 22.8 us at 96); a scheduling hint for other shapes and mode ag. Attached
+# only under TPU_TP_PALLAS_ALL_REDUCE_HIER_COST_ESTIMATE.
 _EST_FIXED_US = 8.0
 _EST_US_PER_MIB = 12.5
 # tpu7x bf16 MXU rate per TensorCore, the rate XLA converts flops to time at.
@@ -143,7 +147,8 @@ def _cost_estimate(view_bytes: int) -> pl.CostEstimate:
 
 
 @functools.cache
-def _call(m: int, h: int, full: bool):
+def _call(m: int, h: int, full: bool, early_d2d: bool = False,
+          cost_estimate: bool = False):
     w = h // _N  # one owned chunk
     # Mode full sends whole chunks: its all-gather was no faster in parts.
     parts = 1 if full else _parts(w)
@@ -157,8 +162,23 @@ def _call(m: int, h: int, full: bool):
         pos = tab_ref[POS, me]
         core = tab_ref[CORE, me]
 
-        def peer(mask):  # same core index, chip position pos ^ mask
-            return tab_ref[AT + jnp.bitwise_xor(pos, mask), me]
+        # Peer keys 1..3 name the chip this core sends to (to) and the chip
+        # whose data arrives under the same key (frm): pos ^ key with
+        # early_d2d (symmetric), else pos + key and pos - key.
+        peers = _PEERS if early_d2d else tuple(range(1, _CHIPS))
+
+        def to(k):
+            if early_d2d:
+                return jnp.bitwise_xor(pos, k)
+            return lax.rem(pos + k, _CHIPS)
+
+        def frm(k):
+            if early_d2d:
+                return jnp.bitwise_xor(pos, k)
+            return lax.rem(pos + _CHIPS - k, _CHIPS)
+
+        def peer(k):  # same core index, chip position to(k)
+            return tab_ref[AT + to(k), me]
 
         def col(ref, k, p=None):  # chunk k, or its column part p
             if p is None:
@@ -171,12 +191,13 @@ def _call(m: int, h: int, full: bool):
         barrier = pltpu.get_barrier_semaphore()
         if full:
             # Barrier with the 4 cores this one writes to (the relation is
-            # symmetric). The sibling signals _CHIPS and each peer 1, so a
-            # count of _CHIPS means the sibling is here: step 1 starts before
-            # the peers have arrived, and the peers are waited for after it.
-            pl.semaphore_signal(barrier, inc=_CHIPS, device_id=(sib,),
-                                device_id_type=_MESH)
-            for mask in _PEERS:
+            # symmetric, so 4 signals arrive). With early_d2d the sibling
+            # signals _CHIPS and each peer 1, so a count of _CHIPS means the
+            # sibling is here: step 1 starts before the peers have arrived,
+            # and the peers are waited for after it.
+            pl.semaphore_signal(barrier, inc=_CHIPS if early_d2d else 1,
+                                device_id=(sib,), device_id_type=_MESH)
+            for mask in peers:
                 pl.semaphore_signal(barrier, inc=1, device_id=(peer(mask),),
                                     device_id_type=_MESH)
             pl.semaphore_wait(barrier, _CHIPS)
@@ -191,7 +212,7 @@ def _call(m: int, h: int, full: bool):
         def all_gather(p):
             # 3. ICI all-gather of part p of the owned chunk to the same-index
             # cores, plus its copy to the sibling.
-            for mask in _PEERS:
+            for mask in peers:
                 c = pltpu.make_async_remote_copy(
                     part(red, p), part(mine, p), ag_send.at[p, mask],
                     ag_recv.at[p, pos], device_id=(peer(mask),), device_id_type=_MESH,
@@ -210,23 +231,24 @@ def _call(m: int, h: int, full: bool):
             # 1. d2d reduce-scatter of the column halves, quarter by quarter in
             # the order step 2 sends them (the sibling has the same chip
             # position, so the same order).
-            order = (*_PEERS, 0)
+            order = (*peers, 0)
             for i, mask in enumerate(order):
-                t = jnp.bitwise_xor(pos, mask)
+                t = to(mask)
                 c = pltpu.make_async_remote_copy(
                     col(x_ref, other * _CHIPS + t), sib_in.at[t], d2d_send.at[i],
                     d2d_recv.at[t], device_id=(sib,), device_id_type=_MESH,
                 )
                 c.start()
                 sends.append(c)
-            pl.semaphore_wait(barrier, _CHIPS - 1)
+            if early_d2d:
+                pl.semaphore_wait(barrier, _CHIPS - 1)
             # 2. ICI reduce-scatter among the same-index cores: each quarter's
             # pair sum (f32, rounded to bf16) goes to its owner as soon as the
             # sibling's quarter lands. It is staged in out_ref: a peer's
             # step-3 chunk lands on the quarter this core sent to that peer,
             # which the peer has received before it sends.
             for mask in order:
-                t = jnp.bitwise_xor(pos, mask)
+                t = to(mask)
                 got = sib_in.at[t]
                 pltpu.make_async_copy(got, got, d2d_recv.at[t]).wait_recv()
                 k = core * _CHIPS + t
@@ -244,8 +266,8 @@ def _call(m: int, h: int, full: bool):
                 )
                 c.start()
                 sends.append(c)
-            for mask in _PEERS:
-                s = jnp.bitwise_xor(pos, mask)
+            for mask in peers:
+                s = frm(mask)
                 got = rs_in.at[s]
                 pltpu.make_async_copy(got, got, rs_recv.at[0, s]).wait_recv()
             # Sum of the 4 pair sums in chip order (f32, one rounding).
@@ -284,8 +306,8 @@ def _call(m: int, h: int, full: bool):
                 all_gather(p)
 
         # 4. Forward each chunk part received in step 3 to the sibling.
-        for mask in _PEERS:
-            s = jnp.bitwise_xor(pos, mask)
+        for mask in peers:
+            s = frm(mask)
             for p in range(parts):
                 got = col(out_ref, _owner_chunk(tab_ref, tab_ref[AT + s, me], full), p)
                 pltpu.make_async_copy(got, got, ag_recv.at[p, s]).wait_recv()
@@ -328,7 +350,7 @@ def _call(m: int, h: int, full: bool):
         compiler_params=pltpu.CompilerParams(
             collective_id=COLLECTIVE_ID, vmem_limit_bytes=4 * view + (1 << 20)
         ),
-        cost_estimate=_cost_estimate(view),
+        cost_estimate=_cost_estimate(view) if cost_estimate else None,
         name=f"tp_all_reduce_hier_{'full' if full else 'ag'}-m_{m}-h_{h}",
     )
 
@@ -346,12 +368,15 @@ def all_reduce(
     if mode not in MODES:
         raise ValueError(f"tp_all_reduce_hier mode {mode!r} not in {MODES}")
     full = mode == "full"
+    # r5c2-line kernel variants, off by default (same output bits).
+    early_d2d = bool(envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_EARLY_D2D)
+    cost_est = bool(envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_COST_ESTIMATE)
     rows, hidden = x.shape
     r = rank.reshape(1).astype(jnp.int32)
     t = jnp.asarray(tab)
     if flat.direct_ok(rows, hidden, _N, direct_rows):
-        return _call(rows, hidden, full)(r, t, x)
+        return _call(rows, hidden, full, early_d2d, cost_est)(r, t, x)
     padded, m, w = flat.view_shape(rows, hidden, _N)
     xp = jnp.pad(x, ((0, padded - rows), (0, 0))) if padded != rows else x
-    out = _call(m, w, full)(r, t, xp.reshape(m, w))
+    out = _call(m, w, full, early_d2d, cost_est)(r, t, xp.reshape(m, w))
     return lax.optimization_barrier(out.reshape(padded, hidden)[:rows])

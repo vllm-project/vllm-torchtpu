@@ -127,6 +127,8 @@ if TYPE_CHECKING:
     TPU_TP_PALLAS_ALL_REDUCE_ONESHOT_ROWS: int = 0
     TPU_TP_PALLAS_ALL_REDUCE_HIER_ROWS: int = 0
     TPU_TP_PALLAS_ALL_REDUCE_HIER_MODE: str = "ag"
+    TPU_TP_PALLAS_ALL_REDUCE_HIER_EARLY_D2D: bool = False
+    TPU_TP_PALLAS_ALL_REDUCE_HIER_COST_ESTIMATE: bool = False
     TPU_TP_PALLAS_ALL_REDUCE_HIER_MIN_ROWS: int = 0
     TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS: int = 0
     TPU_TP_PALLAS_ALL_REDUCE_RH_MODE: str = "f32"
@@ -1238,6 +1240,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (two roundings per element instead of one), so not bitwise.
     "TPU_TP_PALLAS_ALL_REDUCE_HIER_MODE": env_with_choices(
         "TPU_TP_PALLAS_ALL_REDUCE_HIER_MODE", "ag", ["ag", "full"]
+    ),
+    # Two-level kernel, mode full: the sibling signals the barrier with 4, so
+    # the d2d leg starts before the 3 ICI peers arrive; peers are visited
+    # diagonal chip first (pos ^ 3, 1, 2) in both modes. Same output bits.
+    # 0 (default) = the pos + 1, 2, 3 kernel that waits for all 4 first.
+    "TPU_TP_PALLAS_ALL_REDUCE_HIER_EARLY_D2D": env_bool(
+        "TPU_TP_PALLAS_ALL_REDUCE_HIER_EARLY_D2D", False
+    ),
+    # Give the two-level kernel's custom call a cost estimate (8 us +
+    # 12.5 us/MiB as flops) so XLA can hide weight prefetches behind it.
+    # 0 (default) = no estimate (XLA prices the call as free).
+    "TPU_TP_PALLAS_ALL_REDUCE_HIER_COST_ESTIMATE": env_bool(
+        "TPU_TP_PALLAS_ALL_REDUCE_HIER_COST_ESTIMATE", False
     ),
     # Pallas TP all-reduces (TPU_TP_PALLAS_ALL_REDUCE_MAX_BYTES) of at least
     # this many rows run the recursive-halving kernel on a tpu7x 2x2x1 TP8
