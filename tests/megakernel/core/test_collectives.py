@@ -83,6 +83,8 @@ def _spawn_with_cpu_devices(R: int, tag: str) -> None:
 
 def _stage_round_count(cp: collectives.CommParams) -> int:
     """Count intermediate BF16 roundings inside one `AllReduceRing.allreduce`."""
+    if cp.HIER == 4:
+        return 2 if cp.R == 8 else 3
     if cp.HIER == 3:
         return cp.N_HIER3 - 1
     if cp.HIER == 2:
@@ -122,6 +124,7 @@ def _execute_2layer_2slot_ring(
     seed: int = 42,
     heavy_tail: bool = False,
     traced_slot: bool = False,
+    detect_races: bool = False,
     skip: frozenset[str] = frozenset(),
     ring_cls: type[AllReduceRing] = AllReduceRing,
 ):
@@ -190,7 +193,7 @@ def _execute_2layer_2slot_ring(
         out_specs=pl.BlockSpec(memory_space=pltpu.VMEM),
         scratch_shapes=[scratch[k] for k in s_names],
         compiler_params=pltpu.CompilerParams(collective_id=0),
-        interpret=pltpu.InterpretParams(),
+        interpret=pltpu.InterpretParams(detect_races=detect_races),
     )
 
     mesh = Mesh(devs[:R], ("tp",))
@@ -233,6 +236,8 @@ def _check_r8_modes_in_process() -> None:
         (1, False, 1, 1024),
         (2, False, 1, 1024),
         (3, False, 1, 1024),
+        (4, False, 1, 1024),
+        (4, False, 0, 2048),
     ]
     for hier, rsag, war, H in modes:
         for seed in (0, 17, 42):
@@ -252,6 +257,7 @@ def _check_r8_modes_in_process() -> None:
             (0, True, 1, 1024),
             (0, True, 0, 2048),
             (3, False, 1, 1024),
+            (4, False, 1, 1024),
         ):
             x0_f64, x1_f64, out_f64, _, cp, _ = _execute_2layer_2slot_ring(
                 8, hier=hier, rsag=rsag, war=war, H=H, B=b_odd, seed=17, heavy_tail=True
@@ -260,6 +266,24 @@ def _check_r8_modes_in_process() -> None:
             bound = _bf16_2layer_2slot_bound(x0_f64, x1_f64, _stage_round_count(cp))
             for r in range(8):
                 assert float(np.max(np.abs(out_f64[r] - host_sum_f64))) <= bound
+    # Traced-slot parity and DMA race detection for hier=4 on R=8 (4-round torus).
+    _, _, out_py, _, _, _ = _execute_2layer_2slot_ring(
+        8, hier=4, rsag=False, war=1, H=1024, B=4, seed=7, traced_slot=False
+    )
+    _, _, out_tr, _, _, _ = _execute_2layer_2slot_ring(
+        8,
+        hier=4,
+        rsag=False,
+        war=1,
+        H=1024,
+        B=4,
+        seed=7,
+        traced_slot=True,
+        detect_races=True,
+    )
+    np.testing.assert_array_equal(out_tr, out_py)
+    assert ipc.races is not None and not ipc.races.races_found
+
     for hier, rsag, war, H in (
         (0, False, 1, 1024),
         (0, True, 1, 1024),
@@ -272,6 +296,30 @@ def _check_r8_modes_in_process() -> None:
         bound = _bf16_2layer_2slot_bound(x0_f64, x1_f64, _stage_round_count(cp))
         for r in range(4):
             assert float(np.max(np.abs(out_f64[r] - host_sum_f64))) <= bound
+
+
+def _check_r16_r32_hier4_in_process() -> None:
+    """Verify multi-host 3-level torus RS+AG (`hier=4`) at R=16 and R=32."""
+    for R, H in ((16, 1024), (32, 4096)):
+        x0_f64, x1_f64, out_f64, _, cp, _ = _execute_2layer_2slot_ring(
+            R,
+            hier=4,
+            rsag=False,
+            war=1,
+            H=H,
+            B=3,
+            seed=31,
+            heavy_tail=True,
+            detect_races=True,
+        )
+        assert ipc.races is not None and not ipc.races.races_found
+        host_sum_f64 = 2.0 * (np.sum(x0_f64, axis=0) + np.sum(x1_f64, axis=0))
+        bound = _bf16_2layer_2slot_bound(x0_f64, x1_f64, _stage_round_count(cp))
+        for r in range(R):
+            max_abs = float(np.max(np.abs(out_f64[r] - host_sum_f64)))
+            assert max_abs <= bound, (
+                f"R={R} hier=4 rank={r}: max_abs={max_abs:.4e} > bound={bound:.4e}"
+            )
 
 
 def _check_negative_control_in_process() -> None:
@@ -417,11 +465,19 @@ def test_allreduce_ring_r1_and_skip_comm():
 
 
 def test_allreduce_ring_modes_vs_float64_host_sum():
-    """Verify flat, RS+AG, and hier 1/2/3 at R=4 and R=8 against `numpy.float64`."""
+    """Verify flat, RS+AG, and hier 1/2/3/4 at R=4 and R=8 against `numpy.float64`."""
     if len(jax.devices("cpu")) < 8:
         _spawn_with_cpu_devices(8, "r8_modes")
         return
     _check_r8_modes_in_process()
+
+
+def test_allreduce_ring_hier4_multihost_vs_float64():
+    """Verify 3-level torus RS+AG (`hier=4`) at R=16 (5 rounds) and R=32 (6 rounds)."""
+    if len(jax.devices("cpu")) < 32:
+        _spawn_with_cpu_devices(32, "r32_hier4")
+        return
+    _check_r16_r32_hier4_in_process()
 
 
 def test_allreduce_ring_wrong_peer_offset_negative_control():
@@ -470,6 +526,11 @@ def test_comm_module_import_preserves_host_xla_flags():
     [
         (8, 0, True, 1, 512, 4, 512, "multiple of 128"),
         (8, 0, True, 0, 512, None, None, "multiple of 128"),
+        (8, 4, False, 1, 512, 4, 512, "multiple of 128"),
+        (8, 4, False, 0, 512, None, None, "multiple of 128"),
+        (32, 4, False, 1, 2048, None, None, "multiple of 128"),
+        (4, 4, False, 1, 1024, None, None, "unsupported all-reduce"),
+        (6, 4, False, 1, 768, None, None, "unsupported all-reduce"),
         (3, 0, False, 1, 768, None, None, "unsupported all-reduce"),
         (3, 0, True, 1, 768, None, None, "unsupported all-reduce"),
         (6, 0, False, 1, 768, None, None, "unsupported all-reduce"),
@@ -507,3 +568,5 @@ if __name__ == "__main__":
             _check_negative_control_in_process()
         elif sys.argv[1] == "r2_checks":
             _check_r2_traced_slot_and_group_copies_in_process()
+        elif sys.argv[1] == "r32_hier4":
+            _check_r16_r32_hier4_in_process()
