@@ -32,9 +32,6 @@ from .ops.ple_op import (
 )
 from .ple import Qwen4ExpPLETable
 
-# Tokens per chunk of the device PLE raw lookup.
-_LOOKUP_CHUNK_TOKENS = 8
-
 
 def compute_ple_shard_overlap(
     *, checkpoint_start: int, checkpoint_rows: int, tp_start: int, tp_end: int
@@ -186,7 +183,7 @@ class ResidentPLETable(Qwen4ExpPLETable):
         self._raw_lookup = build_raw_lookup_op(
             self.shard_indices.num_org_elements,
             self.embedding_dim,
-            _LOOKUP_CHUNK_TOKENS,
+            envs.VLLM_TPU_PLE_LOOKUP_CHUNK_TOKENS,
             envs.VLLM_TPU_PLE_OWNED_GATHER_PCT,
         )
 
