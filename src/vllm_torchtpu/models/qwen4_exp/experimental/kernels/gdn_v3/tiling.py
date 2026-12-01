@@ -12,11 +12,23 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-# Provenance: model-owned copy of src/vllm_torchtpu/kernels/gdn/v3/tiling.py
-#   (reference at 33ee547ba947, Qwen3.8 changes through
-#   d6bbdbc697972ef380f550025aa4455f6c9ba8e3).
+# Provenance: copied from src/vllm_torchtpu/kernels/gdn/v3/tiling.py at
+# 5e8bbc8ff07b16beb8b08920ebe5a5a29a294d65.
 #   Owned by models/qwen4_exp from this copy on.
-#   Ported from main: #2438's clip_mixed_tile_size helper.
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ==============================================================================
 
 """Dynamic tiling heuristics and VMEM memory estimation for Fused Conv1D-GDN."""
 
@@ -268,17 +280,6 @@ def calculate_mixed_tile_size(
             return candidate
 
     return mixed_tile_size
-
-
-def clip_mixed_tile_size(mixed_tile_size: int, batch_size: int) -> int:
-    """Clips `mixed_tile_size` to `batch_size` and rounds down to a power of two.
-
-    Guarantees a strictly positive (>= 1) power-of-two chunk size so
-    `GDNConfig.triangular_block_size` divides the chunk even for small
-    non-power-of-two token buckets or explicit tile overrides.
-    """
-    clipped = max(1, min(mixed_tile_size, batch_size))
-    return 1 << (clipped.bit_length() - 1)
 
 
 def get_tile_sizes(

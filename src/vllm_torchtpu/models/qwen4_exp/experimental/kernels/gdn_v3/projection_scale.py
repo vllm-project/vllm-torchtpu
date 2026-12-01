@@ -12,9 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Provenance: model-owned copy of src/vllm_torchtpu/kernels/gdn/v3/projection_scale.py
-#   (reference at 33ee547ba947, Qwen3.8 changes through
-#   7dcafec0fcbe31c51c2f0f0b43d0a790dd9a22df).
+# Provenance: copied from src/vllm_torchtpu/kernels/gdn/v3/projection_scale.py at
+# 5e8bbc8ff07b16beb8b08920ebe5a5a29a294d65.
 #   Owned by models/qwen4_exp from this copy on.
 """FP8 QKVZ scale layouts shared by the Torch bridge and PCP kernel."""
 

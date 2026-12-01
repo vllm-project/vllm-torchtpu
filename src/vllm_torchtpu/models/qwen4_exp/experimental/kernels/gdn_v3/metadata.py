@@ -11,16 +11,28 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-# Provenance: model-owned copy of src/vllm_torchtpu/kernels/gdn/v3/metadata.py
-#   (reference at 33ee547ba947, Qwen3.8 changes through
-#   2a00ca5d501fb1db8a2af069542f83746d85cc7b).
+# Provenance: copied from src/vllm_torchtpu/kernels/gdn/v3/metadata.py at
+# 5e8bbc8ff07b16beb8b08920ebe5a5a29a294d65.
 #   Owned by models/qwen4_exp from this copy on.
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 
 import jax
 import jax.numpy as jnp
 from jax.experimental import pallas as pl
 
-from ...kernels.gdn_v3 import (
+from vllm_torchtpu.models.qwen4_exp.experimental.kernels.gdn_v3 import (
     config,
     memory_ref,
 )
@@ -95,6 +107,19 @@ def roll_per_seq_inputs(
     return query_start_loc, seq_lens, state_indices, read_offsets, ckpt_indices
 
 
+def per_seq_tile_slots(cfg: config.GDNConfig, max_seqs: int, tile_sized: bool) -> int:
+    """Length of the PER_SEQ per-tile metadata arrays.
+
+    A sequence of `q` tokens takes `cdiv(q, chunk)` tiles, so a call takes at
+    most `cdiv(batch, chunk) + max_seqs` of them. Two spare slots keep the
+    pipeline's one-tile lookahead past the last tile on entries that the
+    token-sized arrays hold there too (the `jnp.repeat` fill).
+    """
+    if not tile_sized:
+        return cfg.batch_size
+    return min(cfg.batch_size, pl.cdiv(cfg.batch_size, cfg.chunk_size) + max_seqs + 2)
+
+
 def compute_per_seq_metadata(
     cfg: config.GDNConfig,
     seq_lens: jax.Array,
@@ -106,6 +131,8 @@ def compute_per_seq_metadata(
     ckpt_indices: jax.Array | None = None,
     prerolled: bool = False,
     prefill_ckpt: tuple[jax.Array, jax.Array] | None = None,
+    tile_sized: bool = False,
+    state_rows: jax.Array | None = None,
 ) -> memory_ref.MetadataRef:
     """Metadata for computing single sequence per tile.
 
@@ -126,9 +153,19 @@ def compute_per_seq_metadata(
     a multiple of `cfg.chunk_size`: the tile ending there is marked as a last
     tile with that block as its destination, and the next tile still resumes
     from the carry. Offset or block 0 means none.
+
+    `state_rows` is `[max_seqs]`, indexed like `seq_lens` (never prerolled):
+    sequence `s` writes its final state (checkpoint 0) after its first
+    `state_rows[s]` query tokens instead of after its last one, when that is
+    fewer than its query tokens. It must then be a multiple of
+    `cfg.chunk_size`: the tile ending there is the sequence's last tile and
+    the tiles after it compute outputs but write no state (0: no tile writes
+    it). Micro-batched sequence-parallel halves use it so that a request
+    crossing into the next half leaves the state at a tile boundary of its
+    own tile grid (VLLM_TPU_SP_MICROBATCH_FOLD_ALIGN).
     """
     max_seqs = seq_lens.size
-    max_tokens = cfg.batch_size
+    max_tokens = per_seq_tile_slots(cfg, max_seqs, tile_sized)
     all_seqs = jnp.arange(max_seqs)
     all_tokens = jnp.arange(max_tokens)
 
@@ -187,6 +224,13 @@ def compute_per_seq_metadata(
     has_initial_state = (seq_lens - query_lens) > 0
     p_id_is_first_tile = p_id_to_t_id == 0
     p_id_is_last_tile = p_id_to_t_id == (s_idx_to_num_tiles[p_id_to_s_idx] - 1)
+    if state_rows is not None:
+        rows = jnp.roll(state_rows.astype(jnp.int32), shift=-start_seq)
+        tile_rows = rows[p_id_to_s_idx]
+        cut = tile_rows < query_lens[p_id_to_s_idx]
+        p_id_is_last_tile = jnp.where(
+            cut, (p_id_to_t_id + 1) * cfg.chunk_size == tile_rows, p_id_is_last_tile
+        )
     p_id_to_state_override = None
     if prefill_ckpt is not None:
         ckpt_offsets, ckpt_blocks = (

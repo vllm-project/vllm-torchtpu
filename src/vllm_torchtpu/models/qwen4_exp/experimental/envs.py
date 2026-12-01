@@ -234,10 +234,25 @@ def env_positive_int_or_none(env_name: str) -> Callable[[], int | None]:
 
 environment_variables: dict[str, Callable[[], Any]] = {
     "QWEN4_EXP_MAX_STEP_TOKENS": env_int("QWEN4_EXP_MAX_STEP_TOKENS", 8192),
+    "QWEN4_EXP_PREFILL_SP_EXIT_ALL_TO_ALL": env_bool(
+        "QWEN4_EXP_PREFILL_SP_EXIT_ALL_TO_ALL"
+    ),
+    "QWEN4_EXP_PREFILL_SP_GATHER_FP8": env_bool("QWEN4_EXP_PREFILL_SP_GATHER_FP8"),
+    "TPU_ENABLE_GDN_DYNAMIC_TILING": env_bool(
+        "TPU_ENABLE_GDN_DYNAMIC_TILING", default=False
+    ),
     "TPU_GDN_CHUNK_PAIR": env_bool("TPU_GDN_CHUNK_PAIR", default=False),
+    "TPU_GDN_KERNEL_ZERO_OUT": env_bool("TPU_GDN_KERNEL_ZERO_OUT", default=False),
+    "TPU_GDN_RAW_BA": env_bool("TPU_GDN_RAW_BA", default=False),
+    "TPU_GDN_RAW_QKV": env_bool("TPU_GDN_RAW_QKV", default=False),
     "VLLM_TPU_FUSED_READ_OFFSET_UPDATE": env_bool(
         "VLLM_TPU_FUSED_READ_OFFSET_UPDATE", default=True
     ),
+    "VLLM_TPU_GDN_MIXED_TILE_POW2": env_bool("VLLM_TPU_GDN_MIXED_TILE_POW2"),
+    "VLLM_TPU_GDN_PREFILL_RAW_QKV": env_bool("VLLM_TPU_GDN_PREFILL_RAW_QKV"),
+    "VLLM_TPU_GDN_STEP_KERNEL_METADATA": env_bool("VLLM_TPU_GDN_STEP_KERNEL_METADATA"),
+    "VLLM_TPU_GDN_V3_SINGLE_LAUNCH": env_bool("VLLM_TPU_GDN_V3_SINGLE_LAUNCH"),
+    "VLLM_TPU_GDN_V3_WINDOW_VERIFY": env_bool("VLLM_TPU_GDN_V3_WINDOW_VERIFY"),
     "VLLM_TPU_MAMBA_TAIL_FOLD": env_bool("VLLM_TPU_MAMBA_TAIL_FOLD", default=False),
     "VLLM_TPU_MAMBA_TAIL_FOLD_DCP": env_bool(
         "VLLM_TPU_MAMBA_TAIL_FOLD_DCP", default=False
@@ -246,6 +261,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_MAMBA_TAIL_FOLD_UNIT_CP": env_bool(
         "VLLM_TPU_MAMBA_TAIL_FOLD_UNIT_CP", default=False
     ),
+    "VLLM_TPU_PLE_FUSED_GATE": env_bool("VLLM_TPU_PLE_FUSED_GATE"),
+    "VLLM_TPU_PLE_OWNED_GATHER_PCT": env_nonnegative_int(
+        "VLLM_TPU_PLE_OWNED_GATHER_PCT", 0
+    ),
+    "VLLM_TPU_QSA_COMPRESSED_DCP": env_bool("VLLM_TPU_QSA_COMPRESSED_DCP"),
     "VLLM_TPU_QSA_COMPRESSED_PAIR_SHIFT": env_bool(
         "VLLM_TPU_QSA_COMPRESSED_PAIR_SHIFT"
     ),
@@ -268,6 +288,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_TPU_QSA_DECODE_FAST_FETCH": env_bool(
         "VLLM_TPU_QSA_DECODE_FAST_FETCH", default=False
+    ),
+    "VLLM_TPU_QSA_DECODE_INDEXER_REQ_SHARD": env_bool(
+        "VLLM_TPU_QSA_DECODE_INDEXER_REQ_SHARD", default=False
+    ),
+    "VLLM_TPU_QSA_DECODE_INDEXER_REQ_SHARD_MIN_ROWS": env_nonnegative_int(
+        "VLLM_TPU_QSA_DECODE_INDEXER_REQ_SHARD_MIN_ROWS", 64
     ),
     "VLLM_TPU_QSA_DECODE_KV_BLOCK": env_nonnegative_int(
         "VLLM_TPU_QSA_DECODE_KV_BLOCK", 1024
@@ -374,6 +400,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_TPU_QSA_PREFILL_PAGE_COPIES": env_bool("VLLM_TPU_QSA_PREFILL_PAGE_COPIES"),
     "VLLM_TPU_QSA_PREFILL_PREFIX_PAGES": env_bool("VLLM_TPU_QSA_PREFILL_PREFIX_PAGES"),
+    "VLLM_TPU_QSA_PREFILL_REPLICATED_TOKEN_SHARD": env_bool(
+        "VLLM_TPU_QSA_PREFILL_REPLICATED_TOKEN_SHARD", default=False
+    ),
+    "VLLM_TPU_QSA_PREFILL_REPLICATED_TOKEN_SHARD_MIN_TOKENS": env_nonnegative_int(
+        "VLLM_TPU_QSA_PREFILL_REPLICATED_TOKEN_SHARD_MIN_TOKENS", 256
+    ),
     "VLLM_TPU_QSA_PREFILL_SC_BOUNDED_COPY": env_bool(
         "VLLM_TPU_QSA_PREFILL_SC_BOUNDED_COPY", default=False
     ),
@@ -445,6 +477,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_SAMPLER_CANDIDATES_ONLY": env_bool("VLLM_TPU_SAMPLER_CANDIDATES_ONLY"),
     "VLLM_TPU_SHAPE_TUNED": env_bool("VLLM_TPU_SHAPE_TUNED", default=False),
     "VLLM_TPU_SORTED_SEARCH_MASK": env_bool("VLLM_TPU_SORTED_SEARCH_MASK"),
+    "VLLM_TPU_SP_MICROBATCH_FOLD_ALIGN": env_bool("VLLM_TPU_SP_MICROBATCH_FOLD_ALIGN"),
+    "VLLM_TPU_SP_MICROBATCH_OVERLAP": env_bool("VLLM_TPU_SP_MICROBATCH_OVERLAP"),
+    "VLLM_TPU_SP_MICROBATCH_OVERLAP_FORCE_OFF": env_bool(
+        "VLLM_TPU_SP_MICROBATCH_OVERLAP_FORCE_OFF"
+    ),
     "VLLM_TPU_VERIFY_FUSED": env_bool("VLLM_TPU_VERIFY_FUSED"),
     "VLLM_TPU_VERIFY_FUSED_READ_OFFSETS": env_bool(
         "VLLM_TPU_VERIFY_FUSED_READ_OFFSETS"

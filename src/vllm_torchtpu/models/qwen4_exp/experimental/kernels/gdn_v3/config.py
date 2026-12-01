@@ -11,11 +11,22 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-# Provenance: model-owned copy of src/vllm_torchtpu/kernels/gdn/v3/config.py
-#   (reference at 33ee547ba947, Qwen3.8 changes through
-#   1239ab34a8e97dce3d6b8d15f19b5ad90952e4d2).
+# Provenance: copied from src/vllm_torchtpu/kernels/gdn/v3/config.py at
+# 5e8bbc8ff07b16beb8b08920ebe5a5a29a294d65.
 #   Owned by models/qwen4_exp from this copy on.
-#   Ported from main: #2438's power-of-two triangular_block_size.
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 
 import dataclasses
 import enum
@@ -131,6 +142,50 @@ class GDNConfig:
     # sequence (tile_size = 2 * sub_chunk_size), whose state-independent
     # work is batched over heads (TPU_GDN_CHUNK_PAIR).
     chunk_pair: bool = False
+    # Raw activation inputs (TPU_GDN_RAW_QKV / TPU_GDN_RAW_BA): qkv (and b/a)
+    # arrive as the projection's 2D [tokens, width] array, unpadded and in its
+    # own dtype. Each tile DMAs `raw_*_rows` rows starting at a multiple of
+    # `raw_*_align` (the HBM row tile) that cover the tile's tokens, then
+    # casts and places them in the compact layout in VMEM. 0 = off.
+    raw_qkv_rows: int = 0
+    raw_qkv_align: int = 0
+    raw_ba_rows: int = 0
+    raw_ba_align: int = 0
+    # TPU_GDN_KERNEL_ZERO_OUT: the kernel zero-fills the output rows
+    # [query_start_loc[distribution[zero_out_from]], batch_size), which no
+    # kernel of the call writes, instead of an XLA zero-initialized buffer.
+    # -1 = off.
+    zero_out_from: int = -1
+    # VLLM_TPU_GDN_V3_WINDOW_VERIFY: verify-window tiles (BATCHED, window_size
+    # > 1, GDN) run window_tile, one window position and one value head at a
+    # time, instead of inner_kernel. The wrapper sets it only where
+    # window_tile.supported holds for the pool.
+    window_verify: bool = False
+
+    # Output rows zeroed per DMA by the in-kernel zero-fill.
+    ZERO_OUT_ROWS: ClassVar[int] = 32
+
+    @property
+    def raw_qkv(self) -> bool:
+        return self.raw_qkv_rows > 0
+
+    @property
+    def raw_ba(self) -> bool:
+        return self.raw_ba_rows > 0
+
+    @property
+    def kernel_zero_out(self) -> bool:
+        return self.zero_out_from >= 0
+
+    @property
+    def per_head_windows(self) -> bool:
+        """Whether this tile runs window_tile (see `window_verify`)."""
+        return (
+            self.window_verify
+            and self.mode == GDNMode.BATCHED
+            and self.window_size > 1
+            and not self.is_kda
+        )
 
     @property
     def sub_chunk_size(self) -> int:
@@ -173,13 +228,13 @@ class GDNConfig:
 
     @property
     def triangular_block_size(self) -> int:
-        """Sub-block size of the chunked GDN and KDA intra-chunk solves.
+        """Sub-block size of the chunked KDA intra-chunk solve.
 
-        The diagonal sub-blocks are evaluated on the VPU/XLU (forward
-        substitution, plus KDA's exact pairwise gate differences) and the
-        off-diagonal ones as MXU GEMMs, so this trades the two units off
-        against each other: raising it moves work from MXU to XLU. More value
-        heads already means more XLU work, hence the smaller blocks there.
+        The diagonal sub-blocks are evaluated on the VPU/XLU with exact
+        pairwise gate differences and the off-diagonal ones as MXU GEMMs,
+        so this trades the two units off against each other: raising it
+        moves work from MXU to XLU. More value heads already means more
+        XLU work, hence the smaller blocks there.
         """
         # Within-block forward substitution issues head_groups * B / 2 broadcasts
         # per token. At 1 head group (<= 8 heads), B = 16 is optimal.
@@ -187,13 +242,6 @@ class GDNConfig:
         #   B inversely with head_groups (head_groups * B <= 16).
         # - KDA also tiles Aqk and L into O(1 / B^2) sub-block matmuls per token,
         #   so scale B^2 inversely with head_groups (head_groups * B**2 <= 16**2).
-        #
-        # B must divide the chunk: the intra-chunk solve walks the chunk in
-        # whole sub-blocks and `invert_triangular_matrix` rejects a non-dividing
-        # B (e.g. 24 local value heads, Qwen3.5/3.6-27B at TP=2, would get
-        # B = 16 // 3 = 5, which does not divide a 128-row chunk).
-        # Chunk sizes are powers of two, so pick the largest power of two
-        # that satisfies the budget instead of the exact quotient.
         head_groups = pl.cdiv(self.num_v_heads, 8)
         if self.is_kda:
             for b in (16, 8, 4):
@@ -201,10 +249,7 @@ class GDNConfig:
                     return b
             return 2
         # GDN: between-block updates scale as 1 / B.
-        for b in (16, 8, 4):
-            if head_groups * b <= 16:
-                return b
-        return 2
+        return max(2, min(16, 16 // head_groups))
 
     @property
     def use_recurrent(self) -> bool:
@@ -241,6 +286,14 @@ class GDNConfig:
             suffix += "_bounded"
         if self.chunk_pair:
             suffix += "_pair"
+        if self.raw_qkv:
+            suffix += "_rawqkv"
+        if self.raw_ba:
+            suffix += "_rawba"
+        if self.kernel_zero_out:
+            suffix += "_zf"
+        if self.per_head_windows:
+            suffix += "_wt"
         return (
             f"fused_conv1d_{self.attention_mode.value}_{self.mode.value}"
             f"_b{self.seq_tile_size}_c{self.chunk_size}{suffix}"
@@ -248,6 +301,9 @@ class GDNConfig:
 
     def get_metadata(self) -> dict[str, str | int | float]:
         cfgs_dict = dataclasses.asdict(self)
+        if not self.window_verify:
+            # Off: the kernel metadata stays what it was before the switch.
+            del cfgs_dict["window_verify"]
         ret = {}
         for path, val in jax.tree_util.tree_leaves_with_path(cfgs_dict):
             key = jax.tree_util.keystr(path, simple=True, separator=".")
@@ -293,7 +349,62 @@ class GDNConfig:
             carry_conv_scratch = pltpu.VMEM(conv_shape, jnp.float32)
             carry_recurrent_scratch = pltpu.VMEM(recurrent_shape, jnp.float32)
 
-        return dict(
+        raw_scratch = None
+        if self.raw_qkv or self.raw_ba:
+            act = (self.seq_tile_size, self.chunk_size, 1)
+            raw_scratch = {}
+            if self.raw_qkv:
+                # Rows [0, raw_qkv_rows) hold the cast row block; the extra
+                # chunk_size rows keep every per-sequence window read in
+                # bounds (rows past a sequence's tokens are masked).
+                raw_scratch["qkv_stage"] = pltpu.VMEM(
+                    (self.raw_qkv_rows + self.chunk_size, 1, self.dim_size),
+                    jnp.float32,
+                )
+                raw_scratch["qkv_act"] = pltpu.VMEM(act + (self.dim_size,), jnp.float32)
+            if self.raw_ba:
+                for name, width in (
+                    ("b", self.aligned_num_v_heads),
+                    ("a", self.aligned_gate_dim),
+                ):
+                    raw_scratch[f"{name}_stage"] = pltpu.VMEM(
+                        (self.raw_ba_rows + self.chunk_size, 1, width), jnp.float32
+                    )
+                    raw_scratch[f"{name}_act"] = pltpu.VMEM(act + (width,), jnp.float32)
+
+        zero_out_scratch = None
+        if self.kernel_zero_out:
+            zero_out_scratch = (
+                pltpu.VMEM(
+                    (self.ZERO_OUT_ROWS, self.num_v_heads, self.v_head_dim),
+                    self.dtypes.act_out,
+                ),
+                pltpu.SemaphoreType.DMA,
+            )
+
+        scratches = dict(
             carry_conv_scratch_ref=carry_conv_scratch,
             carry_recurrent_scratch_ref=carry_recurrent_scratch,
+            raw_scratch_ref=raw_scratch,
+            zero_out_scratch_ref=zero_out_scratch,
         )
+        if self.per_head_windows:
+            # window_tile: FP32 head states, dense conv inputs (the previous
+            # taps, then the window's tokens) and dense conv weights (taps,
+            # then the bias).
+            num_lanes = pltpu.get_tpu_info().num_lanes
+            rows = pl.cdiv(self.dim_size, num_lanes)
+            scratches["window_scratch_refs"] = (
+                pltpu.VMEM(recurrent_shape, jnp.float32),
+                pltpu.VMEM(
+                    (
+                        self.seq_tile_size,
+                        self.chunk_size + self.prev_kernel_size,
+                        rows,
+                        num_lanes,
+                    ),
+                    jnp.float32,
+                ),
+                pltpu.VMEM((self.kernel_size + 1, rows, num_lanes), jnp.float32),
+            )
+        return scratches

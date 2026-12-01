@@ -11,16 +11,28 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-# Provenance: model-owned copy of src/vllm_torchtpu/kernels/gdn/v3/compute_gdn.py
-#   (reference at 33ee547ba947, Qwen3.8 changes through
-#   acc624492a26eb9b83768fe2c75de1f09ac5454a).
+# Provenance: copied from src/vllm_torchtpu/kernels/gdn/v3/compute_gdn.py at
+# 5e8bbc8ff07b16beb8b08920ebe5a5a29a294d65.
 #   Owned by models/qwen4_exp from this copy on.
-#   Ported from main: #2438's chunk divisibility check in invert_triangular_matrix.
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 
 import jax
 import jax.numpy as jnp
 
-from ...kernels.gdn_v3 import config
+from vllm_torchtpu.models.qwen4_exp.experimental import envs
+from vllm_torchtpu.models.qwen4_exp.experimental.kernels.gdn_v3 import config
 
 
 def l2_norm(x: jax.Array, eps: float = 1e-6) -> jax.Array:
@@ -46,13 +58,12 @@ def invert_triangular_matrix(t: jax.Array, block_size=16) -> jax.Array:
     out_dtype = t.dtype
     chunk = t.shape[-1]
     block_size = min(block_size, chunk)
-    # The blocked solve covers exactly num_blocks * block_size rows. A
-    # remainder would be dropped and the output would no longer be
-    # (..., chunk, chunk), which downstream surfaces as an unrelated shape
-    # error (e.g. "array split does not result in an equal division").
-    assert chunk % block_size == 0, (
-        f"chunk ({chunk}) must be divisible by block_size ({block_size})"
-    )
+    if envs.VLLM_TPU_GDN_MIXED_TILE_POW2:
+        # The blocked solve covers exactly num_blocks * block_size rows; a
+        # remainder would be dropped and surface later as a shape error.
+        assert chunk % block_size == 0, (
+            f"chunk ({chunk}) must be divisible by block_size ({block_size})"
+        )
     num_blocks = chunk // block_size
 
     def local_forward_sub(t_mat, b_mat):
@@ -322,7 +333,6 @@ def chunked_gdn_per_seq(
 
     gates = _chunk_gates(gating_log, beta, cfg)
     parts = _chunk_intra(q_large, k_large, v_large, *gates, cfg)
-    # pyrefly: ignore[bad-argument-count, bad-argument-type]
     return _chunk_inter(*parts, state_prev, cfg)
 
 
@@ -360,9 +370,7 @@ def chunked_gdn_per_seq_pair(
         *gates,
         cfg,
     )
-    # pyrefly: ignore[bad-argument-count, bad-argument-type]
     out0, state0 = _chunk_inter(*(x[:n_v] for x in parts), state_prev, cfg)
-    # pyrefly: ignore[bad-argument-count, bad-argument-type]
     out1, state1 = _chunk_inter(*(x[n_v:] for x in parts), state0, cfg)
     return jnp.concat([out0, out1], axis=1), state1
 

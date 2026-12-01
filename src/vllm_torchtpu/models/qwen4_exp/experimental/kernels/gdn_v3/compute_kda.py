@@ -11,11 +11,22 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-# Provenance: model-owned copy of src/vllm_torchtpu/kernels/gdn/v3/compute_kda.py
-#   (reference at 33ee547ba947, Qwen3.8 changes through
-#   e62c66963d19105ccabc0014a982545545e073ac).
+# Provenance: copied from src/vllm_torchtpu/kernels/gdn/v3/compute_kda.py at
+# 5e8bbc8ff07b16beb8b08920ebe5a5a29a294d65.
 #   Owned by models/qwen4_exp from this copy on.
-#   Ported from main: #2438's chunk divisibility check in chunked_kda_per_seq.
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """Compute kernels for KDA (Kimi Delta Attention) linear attention.
 
 The KDA counterpart of `compute_gdn`, sharing its tiling, state layout and
@@ -28,7 +39,7 @@ which is what drives the split intra-chunk solve in
 import jax
 import jax.numpy as jnp
 
-from ...kernels.gdn_v3 import (
+from vllm_torchtpu.models.qwen4_exp.experimental.kernels.gdn_v3 import (
     compute_gdn,
     config,
 )
@@ -137,10 +148,6 @@ def chunked_kda_per_seq(
     # overflows even bounded -- so it needs a guard on
     # `triangular_block_size` as well as on the bound.
     block_size = min(cfg.triangular_block_size, cfg.chunk_size)
-    assert cfg.chunk_size % block_size == 0, (
-        f"chunk_size ({cfg.chunk_size}) must be divisible by "
-        f"triangular block_size ({block_size})"
-    )
     num_blocks = cfg.chunk_size // block_size
 
     identity_chunk = jnp.eye(cfg.chunk_size, dtype=jnp.float32)

@@ -11,10 +11,22 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-# Provenance: model-owned copy of src/vllm_torchtpu/kernels/gdn/v3/pcp_wrapper.py
-#   (reference at 33ee547ba947, Qwen3.8 changes through
-#   d6bbdbc697972ef380f550025aa4455f6c9ba8e3).
+# Provenance: copied from src/vllm_torchtpu/kernels/gdn/v3/pcp_wrapper.py at
+# 5e8bbc8ff07b16beb8b08920ebe5a5a29a294d65.
 #   Owned by models/qwen4_exp from this copy on.
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """PCP projection/communication fused with the GDN v3 compute pipeline.
 
 The Qwen3.5 BF16/FP8 entry projects QKVZ in-kernel and interleaves all but the first
@@ -43,13 +55,13 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.gdn.head_geometry import derive_gdn_head_geometry
-
-from ...kernels.gdn_v3 import (
+from vllm_torchtpu.models.qwen4_exp.experimental.kernels.gdn_v3 import (
     config,
     memory_ref,
     pcp_metadata,
     wrapper,
 )
+
 from ...kernels.gdn_v3.projection_scale import (
     normalize_projection_scale,
 )
@@ -1659,13 +1671,10 @@ def fused_qkvz_projection_pcp_gdn(
         ),
         pltpu.VMEM(
             (
-                # pyrefly: ignore[missing-attribute]
                 (qkvz_weight_scale.shape[0], projection_cfg.out_block_size)
-                # pyrefly: ignore[missing-attribute]
                 if qkvz_weight_scale.ndim == 2
                 else (projection_cfg.out_block_size,)
             ),
-            # pyrefly: ignore[missing-attribute]
             qkvz_weight_scale.dtype,
         )
         if is_fp8_projection
@@ -1803,7 +1812,6 @@ def fused_qkvz_projection_pcp_gdn(
             vmem_limit_bytes=vmem_limit_bytes,
         ),
         name=kernel_name,
-        # pyrefly: ignore[bad-argument-type]
         metadata=cfg.get_metadata(),
     )(
         metadata_obj,

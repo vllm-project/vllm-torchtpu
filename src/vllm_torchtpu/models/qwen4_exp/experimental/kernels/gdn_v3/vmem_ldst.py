@@ -11,10 +11,22 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-# Provenance: model-owned copy of src/vllm_torchtpu/kernels/gdn/v3/vmem_ldst.py
-#   (reference at 33ee547ba947, Qwen3.8 changes through
-#   d6bbdbc697972ef380f550025aa4455f6c9ba8e3).
+# Provenance: copied from src/vllm_torchtpu/kernels/gdn/v3/vmem_ldst.py at
+# 5e8bbc8ff07b16beb8b08920ebe5a5a29a294d65.
 #   Owned by models/qwen4_exp from this copy on.
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 
 import math
 
@@ -24,8 +36,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels import typed_ldst
-
-from ...kernels.gdn_v3 import (
+from vllm_torchtpu.models.qwen4_exp.experimental.kernels.gdn_v3 import (
     config,
     memory_ref,
 )
@@ -50,7 +61,6 @@ def load_strided_heads(
     lanes_per_col = vmem_ref.shape[-1] // num_lanes
     lanes_per_head = head_dim // num_lanes
 
-    # pyrefly: ignore[missing-attribute]
     flat_ref = vmem_ref.reshape(-1, num_lanes)
     head_list = []
     for head in range(num_heads):
@@ -96,7 +106,6 @@ def load_compact_to_large(vmem_ref: jax.Ref) -> jax.Array:
     num_lanes = tpu_info.num_lanes
 
     vreg_list = []
-    # pyrefly: ignore[missing-attribute]
     vmem_ref = vmem_ref.reshape(-1, col_size)
     for col_start in range(0, col_size, num_lanes):
         col_end = min(col_start + num_lanes, col_size)
@@ -180,6 +189,117 @@ def store_state_region(
             slot_ref.at[j],
             arr[j * rows_pb : (j + 1) * rows_pb],
             lane_split=region.lane_split,
+        )
+
+
+def _head_rows(
+    block_shape: tuple[int, ...],
+    block_dtype,
+    region: config.StateRegion,
+    cfg: config.GDNConfig,
+) -> tuple[int, int, int] | None:
+    """(typed rows per head, typed rows per block, typed lanes) of a region
+    whose source blocks have `block_shape` / `block_dtype` and whose typed
+    rows each hold one state row, or None when a head's rows do not map
+    onto whole typed rows of a single block."""
+    if region.rows_perm is not None:
+        return None
+    out_lanes = block_shape[-1] // region.lane_split
+    block_bytes = math.prod(block_shape) * jnp.dtype(block_dtype).itemsize
+    rows_pb = block_bytes // (jnp.dtype(region.view_dtype).itemsize * out_lanes)
+    pack = 2 if region.view_dtype == jnp.uint32 else 1
+    head_elems = cfg.kq_head_dim * cfg.v_head_dim
+    if out_lanes != cfg.v_head_dim or head_elems % (out_lanes * pack):
+        return None
+    rows_ph = head_elems // (out_lanes * pack)
+    if rows_pb % rows_ph or rows_ph % 8:
+        return None
+    return rows_ph, rows_pb, out_lanes
+
+
+def supports_head_states(
+    block_shape: tuple[int, ...], block_dtype, cfg: config.GDNConfig
+) -> bool:
+    """Whether `load_state_head` / `store_state_head` can address one value
+    head's pooled recurrent state on its own, for source tiles whose blocks
+    have `block_shape` / `block_dtype`."""
+    assert cfg.state_plan is not None
+    region = cfg.state_plan.recurrent
+    if region.view_dtype not in (jnp.uint32, jnp.float32):
+        return False
+    return _head_rows(block_shape, block_dtype, region, cfg) is not None
+
+
+def _head_view(tile_ref: jax.Ref, region: config.StateRegion, cfg, head: int):
+    """Typed rows of one value head inside one checkpoint's raw region tile."""
+    geometry = _head_rows(tile_ref.shape[1:], tile_ref.dtype, region, cfg)
+    assert geometry is not None
+    rows_ph, rows_pb, _ = geometry
+    block, row0 = divmod(head * rows_ph, rows_pb)
+    block_ref = tile_ref.at[block]
+    # Typed rows per leading source row: slice the raw block along its
+    # leading dim before the typed view when the head covers whole leading
+    # rows (CPU interpret mode cannot slice a bitcast ref).
+    per_lead = rows_pb // block_ref.shape[0]
+    if (
+        per_lead
+        and rows_pb % block_ref.shape[0] == 0
+        and not (row0 % per_lead or rows_ph % per_lead)
+    ):
+        block_ref = block_ref.at[pl.ds(row0 // per_lead, rows_ph // per_lead)]
+        return typed_ldst._typed_view(block_ref, region.view_dtype, region.lane_split)
+    view = typed_ldst._typed_view(block_ref, region.view_dtype, region.lane_split)
+    return view.at[pl.ds(row0, rows_ph)]
+
+
+def load_state_head(
+    slot_ref: jax.Ref, cfg: config.GDNConfig, idx: int, head: int
+) -> jax.Array:
+    """One value head of a slot's pooled recurrent state (window position
+    0) in FP32, [kq_head_dim, v_head_dim]: the same values
+    `_load_recurrent_state` returns for that head."""
+    assert cfg.state_plan is not None
+    region = cfg.state_plan.recurrent
+    arr = _head_view(slot_ref.at[idx, 0], region, cfg, head)[...]
+    if region.view_dtype == jnp.uint32:
+        arr = pltpu.bitcast(arr, jnp.bfloat16)
+    return arr.reshape(cfg.kq_head_dim, cfg.v_head_dim).astype(jnp.float32)
+
+
+def store_state_head(
+    slot_ref: jax.Ref, cfg: config.GDNConfig, idx: int, pos: int, head: int, values
+) -> None:
+    """Stores one value head of pooled checkpoint `pos` of a slot: the bytes
+    `store_state_region` writes for that head."""
+    assert cfg.state_plan is not None
+    region = cfg.state_plan.recurrent
+    if region.view_dtype == jnp.uint32:
+        arr = pltpu.bitcast(values.astype(jnp.bfloat16), jnp.uint32)
+    else:
+        arr = values.astype(region.view_dtype)
+    view = _head_view(slot_ref.at[idx, pos], region, cfg, head)
+    view[...] = arr.reshape(view.shape)
+
+
+def zero_state_padding(slot_ref: jax.Ref, cfg: config.GDNConfig, idx: int, pos: int):
+    """Zeroes the typed rows past the heads in checkpoint `pos` of a slot, as
+    `store_state_region` does, so the copied-out region is deterministic."""
+    assert cfg.state_plan is not None
+    region = cfg.state_plan.recurrent
+    tile = slot_ref.at[idx, pos]
+    geometry = _head_rows(tile.shape[1:], tile.dtype, region, cfg)
+    assert geometry is not None
+    _, rows_pb, out_lanes = geometry
+    used = region.rows_used
+    for block in range(used // rows_pb, region.nblocks):
+        start = max(used - block * rows_pb, 0)
+        if start >= rows_pb:
+            continue
+        view = typed_ldst._typed_view(
+            tile.at[block], region.view_dtype, region.lane_split
+        )
+        view[pl.ds(start, rows_pb - start)] = jnp.zeros(
+            (rows_pb - start, out_lanes), region.view_dtype
         )
 
 

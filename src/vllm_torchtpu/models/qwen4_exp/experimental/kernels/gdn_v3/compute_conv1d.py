@@ -11,15 +11,27 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-# Provenance: model-owned copy of src/vllm_torchtpu/kernels/gdn/v3/compute_conv1d.py
-#   (reference at 33ee547ba947, Qwen3.8 changes through
-#   7dcafec0fcbe31c51c2f0f0b43d0a790dd9a22df).
+# Provenance: copied from src/vllm_torchtpu/kernels/gdn/v3/compute_conv1d.py at
+# 5e8bbc8ff07b16beb8b08920ebe5a5a29a294d65.
 #   Owned by models/qwen4_exp from this copy on.
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 
 import jax
 import jax.numpy as jnp
 
-from ...kernels.gdn_v3 import config
+from vllm_torchtpu.models.qwen4_exp.experimental.kernels.gdn_v3 import config
 
 
 def causal_conv1d(

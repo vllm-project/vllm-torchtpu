@@ -11,10 +11,22 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-# Provenance: model-owned copy of src/vllm_torchtpu/kernels/gdn/v3/pcp_metadata.py
-#   (reference at 33ee547ba947, Qwen3.8 changes through
-#   7dcafec0fcbe31c51c2f0f0b43d0a790dd9a22df).
+# Provenance: copied from src/vllm_torchtpu/kernels/gdn/v3/pcp_metadata.py at
+# 5e8bbc8ff07b16beb8b08920ebe5a5a29a294d65.
 #   Owned by models/qwen4_exp from this copy on.
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """Runtime metadata for ragged PCP GDN communication stages.
 
 The arrays returned here have compile-time capacities, but their active
@@ -30,7 +42,7 @@ import jax
 import jax.numpy as jnp
 from jax.experimental import pallas as pl
 
-from ...kernels.gdn_v3 import (
+from vllm_torchtpu.models.qwen4_exp.experimental.kernels.gdn_v3 import (
     config,
     memory_ref,
 )
