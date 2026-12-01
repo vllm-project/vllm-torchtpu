@@ -196,6 +196,10 @@ _TPU_COMPILE_ENV_IGNORED = {
     "TPU_RAIDEN_STAGE3_REGISTRATION_WAIT_S",
     "TPU_RAIDEN_STAGE3_STATUS_PROBE_S",
     "TPU_RAIDEN_TEST_REGISTRATION_DELAY_S",
+    # Run:AI streamer host buffer cap; changes CPU streaming buffers during
+    # weight load. Any downstream shift in post-load HBM fragmentation and
+    # KV block count is already hashed through cache_config.num_gpu_blocks below.
+    "RUNAI_STREAMER_MEMORY_LIMIT",
     # Pipeline chunk sizing: scheduling and the extra token buckets, which
     # are keyed by shape inside the same cache.
     "TPU_PP_LONE_PROMPT_CHUNKS",
@@ -312,8 +316,6 @@ _RUNTIME_CACHE_KEY_PATHS = (
     # K3 custom-op registration, sharding, and Attention Residual bridges.
     "vllm_torchtpu/models/vllm/kimi_k3/collective_ops.py",
     "vllm_torchtpu/models/vllm/kimi_k3/layers.py",
-    # Qwen4Exp PLE state and QSA custom ops.
-    "vllm_torchtpu/models/qwen4_exp/ops",
 )
 
 # vLLM-Omni diffusion code, dropped from the hashed set above. Diffusion
@@ -328,19 +330,19 @@ _RUNTIME_CACHE_KEY_EXCLUDED_PATHS = (
 )
 
 # Model directories may hold copy-on-write specializations of the reference
-# kernels (`kernels/`) and the custom-op bridges that call them (`ops/`), e.g.
-# `models/<model>/kernels/` or `models/vllm/<model>/ops/`. Both sit behind the
-# same custom-op boundaries as `vllm_torchtpu/kernels`, so they are hashed the
-# same way. They are discovered rather than listed, so a model that adds one is
-# covered without editing this file. Only directories with one of these names
-# are discovered: a custom-op wrapper anywhere else in a model directory is
-# hashed only if it is listed in _RUNTIME_CACHE_KEY_PATHS.
+# kernels (`kernels/`) and the custom-op bridges that call them (`ops/` or
+# `adapter/`), e.g. `models/<model>/kernels/` or `models/<model>/adapter/`.
+# All sit behind the same custom-op boundaries as `vllm_torchtpu/kernels`, so
+# they are hashed the same way. They are discovered rather than listed, so a
+# model that adds one is covered without editing this file. Only directories
+# with one of these names are discovered: a custom-op wrapper anywhere else in
+# a model directory is hashed only if it is listed in _RUNTIME_CACHE_KEY_PATHS.
 _MODEL_KERNELS_ROOT = "vllm_torchtpu/models"
-_MODEL_CACHE_KEY_DIRNAMES = ("kernels", "ops")
+_MODEL_CACHE_KEY_DIRNAMES = ("kernels", "ops", "adapter")
 
 
 def _model_cache_key_relpaths(repo_root: Path) -> list[str]:
-    """Repo-relative paths of every `kernels/` and `ops/` dir under models."""
+    """Repo-relative `kernels/`, `ops/`, and `adapter/` dirs under models."""
     # TODO: (1) Hash only the served model's directories once a vllm_config ->
     # model-directory mapping exists; today every model's dirs share one key.
     # (2) Keep megakernel folders (e.g. `models/kimi_k3/megakernel/kernels/`,

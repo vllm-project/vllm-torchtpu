@@ -22,10 +22,16 @@ from typing import Literal
 
 import torch
 
+_TPU_LANE_SIZE = 128
+_FP8_SUBLANE_PACK = 4
+_KV_PAIR_LEN = 2
+
 # ── 1. Pure data types ─────────────────────────────────────────────────────
 
 
 class Axis(enum.StrEnum):
+    """Named tensor axes used in Qwen4Exp attention layout contracts."""
+
     T = "T"
     H_KV = "H_kv"
     G = "G"
@@ -61,17 +67,23 @@ class QKVLayout:
 
 
 def unfused_o(dtype: torch.dtype = torch.bfloat16) -> TensorLayout:
+    """Returns the unfused attention output layout ``[T, (H_kv, G), D]``."""
     return TensorLayout((Axis.T, H_Q, Axis.D), dtype)
 
 
 def unfused_qkv(dtype: torch.dtype = torch.bfloat16) -> QKVLayout:
+    """Returns the unfused separate ``(q, (k, v))`` layout contract."""
     k = TensorLayout((Axis.T, Axis.H_KV, Axis.D), dtype)
     return QKVLayout(q=unfused_o(dtype), kv=(k, k))
 
 
 def packed_q(dtype: torch.dtype = torch.bfloat16) -> TensorLayout:
+    """Returns the TPU sublane-packed query layout ``[H_kv, T, G, D]``."""
     return TensorLayout(
-        (Axis.H_KV, Axis.T, Axis.G, Axis.D), dtype, pack_sublane=True, lane_align=128
+        (Axis.H_KV, Axis.T, Axis.G, Axis.D),
+        dtype,
+        pack_sublane=True,
+        lane_align=_TPU_LANE_SIZE,
     )
 
 
@@ -81,11 +93,12 @@ def kv_nhd(
     fold_lanes: bool = True,
     quantized: bool = True,
 ) -> TensorLayout:
+    """Returns the TPU sublane-packed NHD KV layout ``[T, (H_kv, KV), D]``."""
     return TensorLayout(
         (Axis.T, (Axis.H_KV, Axis.KV), Axis.D),
         dtype,
         pack_sublane=True,
-        lane_align=128,
+        lane_align=_TPU_LANE_SIZE,
         fold_lanes=fold_lanes,
         quantized=quantized,
     )
@@ -94,6 +107,7 @@ def kv_nhd(
 def kv_hnd(
     dtype: torch.dtype = torch.float8_e4m3fn, *, quantized: bool = True
 ) -> TensorLayout:
+    """Returns the TPU sublane-packed HND KV layout ``[(H_kv, KV), D, T]``."""
     return TensorLayout(
         ((Axis.H_KV, Axis.KV), Axis.D, Axis.T),
         dtype,
@@ -107,22 +121,31 @@ def kv_hnd(
 
 
 def expected_shape(
-    layout: TensorLayout, *, T: int, H_kv: int, G: int, D: int, page_size: int = 128
+    layout: TensorLayout,
+    *,
+    t: int,
+    h_kv: int,
+    g: int,
+    d: int,
+    page_size: int = _TPU_LANE_SIZE,
 ) -> tuple[int, ...]:
-    vals = {Axis.T: T, Axis.H_KV: H_kv, Axis.G: G, Axis.D: D, Axis.KV: 2}
+    """Computes the physical shape for a layout and logical axis sizes."""
+    vals = {Axis.T: t, Axis.H_KV: h_kv, Axis.G: g, Axis.D: d, Axis.KV: _KV_PAIR_LEN}
     sizes = [
-        math.prod(vals[a] for a in (g if isinstance(g, tuple) else (g,)))
-        for g in layout.axes
+        math.prod(vals[a] for a in (group if isinstance(group, tuple) else (group,)))
+        for group in layout.axes
     ]
-    p = 4 // layout.dtype.itemsize
-    if layout.fold_lanes and p >= 4 and sizes[-1] > 128:
-        fold = math.ceil(sizes[-1] / 128)
-        while fold > 1 and sizes[-1] % (fold * 128) != 0:
+    p = _FP8_SUBLANE_PACK // layout.dtype.itemsize
+    if layout.fold_lanes and p >= _FP8_SUBLANE_PACK and sizes[-1] > _TPU_LANE_SIZE:
+        fold = math.ceil(sizes[-1] / _TPU_LANE_SIZE)
+        while fold > 1 and sizes[-1] % (fold * _TPU_LANE_SIZE) != 0:
             fold //= 2
         sizes[-2] *= fold
         sizes[-1] //= fold
     align = (
-        max(128, page_size) if layout.lane_align == "page_size" else layout.lane_align
+        max(_TPU_LANE_SIZE, page_size)
+        if layout.lane_align == "page_size"
+        else layout.lane_align
     )
     sizes[-1] = math.ceil(sizes[-1] / align) * align
     if not layout.pack_sublane:
@@ -134,13 +157,14 @@ def verify_tensor(
     layout: TensorLayout,
     tensor: torch.Tensor,
     *,
-    T: int,
-    H_kv: int,
-    G: int,
-    D: int,
-    page_size: int = 128,
+    t: int,
+    h_kv: int,
+    g: int,
+    d: int,
+    page_size: int = _TPU_LANE_SIZE,
 ) -> None:
-    shape = expected_shape(layout, T=T, H_kv=H_kv, G=G, D=D, page_size=page_size)
+    """Validates that a tensor matches a layout's physical shape and dtype."""
+    shape = expected_shape(layout, t=t, h_kv=h_kv, g=g, d=d, page_size=page_size)
     if tuple(tensor.shape) != shape or tensor.dtype != layout.dtype:
         raise ValueError(
             f"Expected {shape} {layout.dtype}, "
@@ -153,23 +177,24 @@ def verify_qkv(
     q: torch.Tensor,
     kv: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
     *,
-    T: int,
-    H_kv: int,
-    G: int,
-    D: int,
-    page_size: int = 128,
+    t: int,
+    h_kv: int,
+    g: int,
+    d: int,
+    page_size: int = _TPU_LANE_SIZE,
 ) -> None:
-    verify_tensor(layout.q, q, T=T, H_kv=H_kv, G=G, D=D, page_size=page_size)
+    """Validates query and key/value tensors against a ``QKVLayout``."""
+    verify_tensor(layout.q, q, t=t, h_kv=h_kv, g=g, d=d, page_size=page_size)
     if isinstance(layout.kv, tuple):
-        if not isinstance(kv, tuple) or len(kv) != 2:
+        if not isinstance(kv, tuple) or len(kv) != _KV_PAIR_LEN:
             raise ValueError("Expected separate (k, v) tensors.")
         verify_tensor(
-            layout.kv[0], kv[0], T=T, H_kv=H_kv, G=G, D=D, page_size=page_size
+            layout.kv[0], kv[0], t=t, h_kv=h_kv, g=g, d=d, page_size=page_size
         )
         verify_tensor(
-            layout.kv[1], kv[1], T=T, H_kv=H_kv, G=G, D=D, page_size=page_size
+            layout.kv[1], kv[1], t=t, h_kv=h_kv, g=g, d=d, page_size=page_size
         )
     else:
         if not isinstance(kv, torch.Tensor):
-            raise ValueError("Expected packed kv tensor.")
-        verify_tensor(layout.kv, kv, T=T, H_kv=H_kv, G=G, D=D, page_size=page_size)
+            raise TypeError("Expected packed kv tensor.")
+        verify_tensor(layout.kv, kv, t=t, h_kv=h_kv, g=g, d=d, page_size=page_size)
