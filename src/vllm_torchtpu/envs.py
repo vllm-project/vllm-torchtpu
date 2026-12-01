@@ -220,6 +220,7 @@ if TYPE_CHECKING:
     VLLM_TPU_STALL_WATCHDOG_S: float = 0.0
     VLLM_TPU_LOOP_LAG_WATCHDOG_S: float = 30.0
     VLLM_TPU_FREEZE_PYSPY_S: float = 120.0
+    VLLM_TPU_KV_BUDGET_PIN_TOLERANCE: float = 0.01
 
 
 def env_with_choices(
@@ -1390,6 +1391,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # --native on the API server and its children when a heartbeat or progress
     # stops for N s (freeze_spy.py; read directly there; 0 disables).
     "VLLM_TPU_FREEZE_PYSPY_S": env_float("VLLM_TPU_FREEZE_PYSPY_S", 120.0),
+    # Reuse the KV byte budget an earlier start with the same compile hash
+    # recorded (under VLLM_CACHE_ROOT) when it fits and is within this
+    # fraction of the measured budget, so the KV block count, and with it the
+    # backbone compile hash, is stable across restarts and a restored compile
+    # cache is actually read. 0 disables (see worker/kv_budget_pin.py).
+    "VLLM_TPU_KV_BUDGET_PIN_TOLERANCE": env_float(
+        "VLLM_TPU_KV_BUDGET_PIN_TOLERANCE", 0.01
+    ),
 }
 
 

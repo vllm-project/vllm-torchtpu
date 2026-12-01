@@ -505,7 +505,10 @@ def _ep_dp_worker(monkeypatch, dp_size, expert_parallel, local, peer):
         t.clamp_(max=peer)
 
     monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
+    # No KV budget pin: the measured budget is the one under test.
+    monkeypatch.setenv("VLLM_TPU_KV_BUDGET_PIN_TOLERANCE", "0")
     worker = TPUWorker.__new__(TPUWorker)
+    worker.local_rank = 0
     worker.cache_config = SimpleNamespace(
         kv_cache_memory_bytes=None,
         resolved_gpu_memory_utilization=0.9,
