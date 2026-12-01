@@ -16,6 +16,10 @@
 layers arm it. The torch<->JAX op bridge runs the kernel in the Pallas
 interpreter on the host."""
 
+import ast
+import functools
+import inspect
+import textwrap
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -403,6 +407,74 @@ def test_install_wraps_the_attention_once(restore_attention):
     fused.install()
     assert Qwen3NextAttention._project_qkv_gate is project
     assert Qwen3NextAttention.__init__ is init
+
+
+def _decoder_layer_attention_call():
+    """How vLLM's ``Qwen3NextDecoderLayer`` builds its attention: the number
+    of positional arguments and the keyword names of its
+    ``Qwen3NextAttention(...)`` call, read from vLLM's source."""
+    from vllm.model_executor.models import qwen3_next
+
+    source = textwrap.dedent(
+        inspect.getsource(qwen3_next.Qwen3NextDecoderLayer.__init__)
+    )
+    calls = [
+        node
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "Qwen3NextAttention"
+    ]
+    (call,) = calls
+    return len(call.args), [keyword.arg for keyword in call.keywords]
+
+
+def test_the_wrapped_init_gets_model_config_as_the_decoder_layer_passes_it(
+    restore_attention, monkeypatch
+):
+    """The wrapped ``__init__`` forwards every argument to vLLM's and hands
+    vLLM's ``model_config`` to the arming check, called as
+    ``Qwen3NextDecoderLayer`` calls it; the parameter order it relies on is
+    pinned here, so a vLLM that changes it fails this test, not a model
+    load."""
+    vllm_init = Qwen3NextAttention.__init__
+    parameters = list(inspect.signature(vllm_init).parameters)
+    assert parameters[:3] == ["self", "config", "model_config"]
+    n_positional, keywords = _decoder_layer_attention_call()
+    assert "model_config" in parameters[:n_positional] + keywords
+
+    received = {}
+
+    @functools.wraps(vllm_init)
+    def recording_init(self, *args, **kwargs):
+        torch.nn.Module.__init__(self)
+        received.update(
+            inspect.signature(vllm_init).bind(self, *args, **kwargs).arguments
+        )
+
+    monkeypatch.setattr(Qwen3NextAttention, "__init__", recording_init)
+    armed_with = []
+    monkeypatch.setattr(
+        fused,
+        "_prebuild",
+        lambda layer, model_config: armed_with.append(model_config) or False,
+    )
+    fused.install()
+    values = {name: object() for name in parameters[1:]}
+    positional = [values[name] for name in parameters[1 : 1 + n_positional]]
+    layer = Qwen3NextAttention.__new__(Qwen3NextAttention)
+    Qwen3NextAttention.__init__(
+        layer, *positional, **{name: values[name] for name in keywords}
+    )
+
+    assert armed_with == [values["model_config"]]
+    for name in parameters[1 : 1 + n_positional] + keywords:
+        assert received[name] is values[name], name
+    assert layer.fused_qk_norm_rope is False
+    # Passed positionally in vLLM's order, model_config is found as well.
+    armed_with.clear()
+    Qwen3NextAttention.__init__(layer, values["config"], values["model_config"])
+    assert armed_with == [values["model_config"]]
 
 
 def _vllm_config(max_num_seqs, num_speculative_tokens, setting=True, shape=None):

@@ -25,6 +25,7 @@ other layer, and every layer of another model that uses
 """
 
 import functools
+import inspect
 from collections.abc import Callable
 from typing import TYPE_CHECKING, cast
 
@@ -190,11 +191,15 @@ def install() -> None:
         return
     original_init = Qwen3NextAttention.__init__
     original_project = Qwen3NextAttention._project_qkv_gate
+    # vLLM's own parameters, so model_config is found however a caller
+    # passes it (Qwen3NextDecoderLayer passes it by keyword).
+    init_signature = inspect.signature(original_init)
 
     @functools.wraps(original_init)
-    def __init__(self, config, model_config=None, *args, **kwargs):
-        original_init(self, config, model_config, *args, **kwargs)
-        self.fused_qk_norm_rope = _prebuild(self, model_config)
+    def __init__(self, *args, **kwargs):
+        original_init(self, *args, **kwargs)
+        bound = init_signature.bind(self, *args, **kwargs).arguments
+        self.fused_qk_norm_rope = _prebuild(self, bound.get("model_config"))
 
     @functools.wraps(original_project)
     def _project_qkv_gate(self, qkv, positions):
