@@ -595,3 +595,20 @@ def test_decoder_cadence_off_by_default_and_ignored_by_compile_cache(
     assert scheduler.ced_decoder_cadence == 0
     assert scheduler.ced_window == 0  # No CED execution in this config.
     assert "VLLM_TPU_SRPT_CED_DECODER_CADENCE" in tpu_compiler._TPU_COMPILE_ENV_IGNORED
+
+
+def test_decoder_cadence_file_switches_k(shared_model_config, monkeypatch, tmp_path):
+    path = tmp_path / "cadence"
+    path.write_text("4\n")
+    monkeypatch.setenv("VLLM_TPU_SRPT_CED_DECODER_CADENCE_FILE", str(path))
+    scheduler, hasher, step = _cadence_scheduler(
+        shared_model_config, monkeypatch, cadence=0, num_blocks=64
+    )
+    scheduler.add_request(_make_real_request("big", 300, hasher, seed=1))
+    step["counter"] = 1
+    scheduler.schedule()  # current_step 0: reads the file.
+    assert scheduler.ced_decoder_cadence == 4
+    path.write_text("0")
+    scheduler.current_step = 64
+    scheduler._read_cadence_file()
+    assert scheduler.ced_decoder_cadence == 0

@@ -203,6 +203,7 @@ class SrptPrefillScheduler(AsyncScheduler):
         only the work check below is local. A rank that would leave budget
         unused by capping does not cap, and the decoder then runs this step.
         """
+        self._read_cadence_file()
         k = self.ced_decoder_cadence
         if k <= 1 or self.ced_window <= 0:
             return False
@@ -232,6 +233,33 @@ class SrptPrefillScheduler(AsyncScheduler):
             if running + waiting >= budget:
                 return True
         return False
+
+    def _read_cadence_file(self) -> None:
+        """Take K from VLLM_TPU_SRPT_CED_DECODER_CADENCE_FILE, if set.
+
+        Lets one running server alternate the cadence between measurement
+        windows (an A/B on one warm server): every 64 steps the scheduler
+        reads one integer from the file; a missing or unreadable file keeps
+        the current K. Example: ``echo 4 > /tmp/cadence`` switches to K=4
+        within 64 steps, ``echo 0 > /tmp/cadence`` switches it off.
+        """
+        path = envs.VLLM_TPU_SRPT_CED_DECODER_CADENCE_FILE
+        if not path or self.ced_window <= 0 or self.current_step % 64:
+            return
+        try:
+            with open(path) as f:
+                k = int(f.read().strip() or 0)
+        except (OSError, ValueError):
+            return
+        if k != self.ced_decoder_cadence:
+            if k > 1:
+                _install_dp_step_probe()
+            logger.info(
+                "SrptPrefillScheduler CED decoder cadence %d -> %d",
+                self.ced_decoder_cadence,
+                k,
+            )
+            self.ced_decoder_cadence = k
 
     def _reserve_prefill_lookahead(
         self, request: Request, num_computed_tokens: int, num_new_tokens: int

@@ -226,6 +226,7 @@ if TYPE_CHECKING:
     TPU_GC_TRACE: bool = False
     VLLM_TPU_SRPT_MAX_CONSECUTIVE_HOLDS: int = 8
     VLLM_TPU_SRPT_CED_DECODER_CADENCE: int = 0
+    VLLM_TPU_SRPT_CED_DECODER_CADENCE_FILE: str = ""
     VLLM_TPU_DP_PROMPT_BACKLOG: bool = False
     VLLM_TPU_DP_PROMPT_BACKLOG_MARGIN: float = 1.0
     VLLM_TPU_DP_PREFIX_AFFINITY: bool = False
@@ -1495,6 +1496,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # cadence"). 0 or 1 disables it.
     "VLLM_TPU_SRPT_CED_DECODER_CADENCE": env_nonnegative_int(
         "VLLM_TPU_SRPT_CED_DECODER_CADENCE", 0
+    ),
+    # A file holding the cadence above, read every 64 scheduler steps, so a
+    # running server can switch it between measurement windows.
+    "VLLM_TPU_SRPT_CED_DECODER_CADENCE_FILE": lambda: os.getenv(
+        "VLLM_TPU_SRPT_CED_DECODER_CADENCE_FILE", ""
     ),
     # Data-parallel engine choice (core/dp_prompt_backlog.py): engines
     # publish their pending prompt tokens, and the front end moves a request
