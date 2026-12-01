@@ -81,6 +81,19 @@ def _pairs_from_diffs(
     return responses
 
 
+def _gate_argv(attempts: int, run_id: str) -> list[str]:
+    return [
+        "--attempts",
+        str(attempts),
+        "--logprob-atol",
+        "3e-2",
+        "--logprob-median-atol",
+        "1e-2",
+        "--run-id",
+        run_id,
+    ]
+
+
 def _extract_summary(stdout: str) -> dict | None:
     prefix = "PREFIX_E2E_DIVERGENCE_SUMMARY "
     for line in stdout.splitlines():
@@ -133,16 +146,7 @@ class TestSmokePrefixCacheE2EDivergence(unittest.TestCase):
     def test_isolated_tail_outlier_passes_when_median_within_limit(self) -> None:
         diffs = [0.01365, 0.0019, 0.0021, 0.0014, 0.0031, 0.0025, 0.0009, 0.0017]
         rc, out, calls = self._run_main(
-            [
-                "--attempts",
-                "8",
-                "--logprob-atol",
-                "3e-2",
-                "--logprob-median-atol",
-                "1e-2",
-                "--run-id",
-                "tail-outlier",
-            ],
+            _gate_argv(8, "tail-outlier"),
             _pairs_from_diffs(diffs),
         )
         self.assertEqual(rc, 0)
@@ -151,7 +155,7 @@ class TestSmokePrefixCacheE2EDivergence(unittest.TestCase):
         self.assertIsNotNone(summary)
         assert summary is not None
         self.assertEqual(summary["hit_attempts"], 8)
-        self.assertAlmostEqual(summary["median_logprob_absdiff"], 0.0020, places=6)
+        self.assertAlmostEqual(summary["median_logprob_absdiff"], 0.0021, places=6)
         self.assertAlmostEqual(summary["max_logprob_absdiff"], 0.01365, places=6)
         self.assertTrue(summary["logprob_median_equal"])
         self.assertIn("PREFIX_E2E_DIVERGENCE_OK 1", out)
@@ -159,16 +163,7 @@ class TestSmokePrefixCacheE2EDivergence(unittest.TestCase):
     def test_systematic_drift_fails_median_gate_below_per_attempt_cap(self) -> None:
         diffs = [0.015] * 8
         rc, out, calls = self._run_main(
-            [
-                "--attempts",
-                "8",
-                "--logprob-atol",
-                "3e-2",
-                "--logprob-median-atol",
-                "1e-2",
-                "--run-id",
-                "systematic-drift",
-            ],
+            _gate_argv(8, "systematic-drift"),
             _pairs_from_diffs(diffs),
         )
         self.assertEqual(rc, 1)
@@ -182,40 +177,24 @@ class TestSmokePrefixCacheE2EDivergence(unittest.TestCase):
         self.assertNotIn("PREFIX_E2E_DIVERGENCE_OK 1", out)
 
     def test_half_attempts_drifting_fails_even_attempt_median(self) -> None:
-        diffs = [0.002, 0.020, 0.002, 0.020, 0.002, 0.020, 0.002, 0.020]
+        # Four attempts at 0.002 and four at 0.017 average to 0.0095 <= 0.01,
+        # but median_high returns 0.017 so half-attempt drift still fails.
+        diffs = [0.002, 0.017, 0.002, 0.017, 0.002, 0.017, 0.002, 0.017]
         rc, out, _ = self._run_main(
-            [
-                "--attempts",
-                "8",
-                "--logprob-atol",
-                "3e-2",
-                "--logprob-median-atol",
-                "1e-2",
-                "--run-id",
-                "half-drift",
-            ],
+            _gate_argv(8, "half-drift"),
             _pairs_from_diffs(diffs),
         )
         self.assertEqual(rc, 1)
         summary = _extract_summary(out)
         self.assertIsNotNone(summary)
         assert summary is not None
-        self.assertAlmostEqual(summary["median_logprob_absdiff"], 0.011, places=6)
+        self.assertAlmostEqual(summary["median_logprob_absdiff"], 0.017, places=6)
         self.assertFalse(summary["logprob_median_equal"])
 
     def test_single_attempt_above_per_attempt_cap_fails_immediately(self) -> None:
         diffs = [0.001, 0.035, 0.001, 0.001]
         rc, out, calls = self._run_main(
-            [
-                "--attempts",
-                "4",
-                "--logprob-atol",
-                "3e-2",
-                "--logprob-median-atol",
-                "1e-2",
-                "--run-id",
-                "cap-breach",
-            ],
+            _gate_argv(4, "cap-breach"),
             _pairs_from_diffs(diffs),
         )
         self.assertEqual(rc, 1)
@@ -229,16 +208,7 @@ class TestSmokePrefixCacheE2EDivergence(unittest.TestCase):
             _chat_result(text="3548", token_ids=[18, 20, 19, 23], cached_tokens=3200),
         ]
         rc, out, calls = self._run_main(
-            [
-                "--attempts",
-                "4",
-                "--logprob-atol",
-                "3e-2",
-                "--logprob-median-atol",
-                "1e-2",
-                "--run-id",
-                "token-mismatch",
-            ],
+            _gate_argv(4, "token-mismatch"),
             responses,
         )
         self.assertEqual(rc, 1)
@@ -250,16 +220,7 @@ class TestSmokePrefixCacheE2EDivergence(unittest.TestCase):
             [0.5, 0.002, 0.004], cached_tokens=[0, 3200, 3200]
         )
         rc, out, _ = self._run_main(
-            [
-                "--attempts",
-                "3",
-                "--logprob-atol",
-                "3e-2",
-                "--logprob-median-atol",
-                "1e-2",
-                "--run-id",
-                "miss-excluded",
-            ],
+            _gate_argv(3, "miss-excluded"),
             responses,
         )
         self.assertEqual(rc, 0)
@@ -267,21 +228,12 @@ class TestSmokePrefixCacheE2EDivergence(unittest.TestCase):
         self.assertIsNotNone(summary)
         assert summary is not None
         self.assertEqual(summary["hit_attempts"], 2)
-        self.assertAlmostEqual(summary["median_logprob_absdiff"], 0.003, places=6)
+        self.assertAlmostEqual(summary["median_logprob_absdiff"], 0.004, places=6)
 
     def test_no_local_hit_attempts_fails_with_median_atol(self) -> None:
         responses = _pairs_from_diffs([0.001, 0.001], cached_tokens=[0, 0])
         rc, out, _ = self._run_main(
-            [
-                "--attempts",
-                "2",
-                "--logprob-atol",
-                "3e-2",
-                "--logprob-median-atol",
-                "1e-2",
-                "--run-id",
-                "no-hits",
-            ],
+            _gate_argv(2, "no-hits"),
             responses,
         )
         self.assertEqual(rc, 1)
@@ -309,28 +261,12 @@ class TestSmokePrefixCacheE2EDivergence(unittest.TestCase):
         self.assertIsNone(_extract_summary(out))
         self.assertIn("PREFIX_E2E_DIVERGENCE_OK 1", out)
 
-    def test_env_var_configures_median_atol(self) -> None:
-        with mock.patch.dict(
-            os.environ,
-            {"PREFIX_E2E_DIVERGENCE_LOGPROB_MEDIAN_ATOL": "0.01"},
-            clear=True,
-        ):
-            args = smoke.parse_args([])
-            self.assertEqual(args.logprob_median_atol, 0.01)
-
-        with mock.patch.dict(os.environ, {}, clear=True):
-            args = smoke.parse_args([])
-            self.assertIsNone(args.logprob_median_atol)
-
-        with (
-            mock.patch.dict(
-                os.environ,
-                {"PREFIX_E2E_DIVERGENCE_LOGPROB_MEDIAN_ATOL": "not-a-float"},
-                clear=True,
-            ),
-            self.assertRaises(SystemExit),
-        ):
-            smoke.parse_args([])
+    def test_logprob_median_atol_defaults_to_none_and_parses_cli(self) -> None:
+        self.assertIsNone(smoke.parse_args([]).logprob_median_atol)
+        self.assertEqual(
+            smoke.parse_args(["--logprob-median-atol", "0.01"]).logprob_median_atol,
+            0.01,
+        )
 
     def test_invalid_tolerance_arguments_rejected(self) -> None:
         invalid_cases = [

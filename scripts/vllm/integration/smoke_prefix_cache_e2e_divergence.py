@@ -39,16 +39,6 @@ def env_float(name: str, default: float) -> float:
         raise SystemExit(f"{name} must be a float: {raw}") from exc
 
 
-def env_optional_float(name: str) -> float | None:
-    raw = os.environ.get(name)
-    if raw is None:
-        return None
-    try:
-        return float(raw)
-    except ValueError as exc:
-        raise SystemExit(f"{name} must be a float: {raw}") from exc
-
-
 # Sent with every request. main() adds vLLM's X-data-parallel-rank from
 # --data-parallel-rank.
 EXTRA_HEADERS: dict = {}
@@ -292,12 +282,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--logprob-median-atol",
         type=float,
-        default=env_optional_float("PREFIX_E2E_DIVERGENCE_LOGPROB_MEDIAN_ATOL"),
         help=(
-            "Optional cap on the median of per-attempt max_logprob_absdiff "
-            "across cache-hit attempts. When set, --logprob-atol acts as the "
-            "per-attempt ceiling while this flag enforces the tighter "
-            "aggregate bound."
+            "Optional cap on the high median of per-attempt "
+            "max_logprob_absdiff across cache-hit attempts. When set, "
+            "--logprob-atol acts as the per-attempt ceiling while this flag "
+            "enforces the tighter aggregate bound."
         ),
     )
     parser.add_argument(
@@ -423,7 +412,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     if not args.no_logprobs:
-        median_logprob_absdiff = statistics.median(hit_logprob_diffs)
+        median_logprob_absdiff = statistics.median_high(hit_logprob_diffs)
         max_logprob_absdiff = max(hit_logprob_diffs)
         median_equal = (
             args.logprob_median_atol is None
