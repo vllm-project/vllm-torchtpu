@@ -18,9 +18,11 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from vllm_torchtpu.kernels.megablox.gmm_v2 import gate_up_act
 from vllm_torchtpu.models.minimax_m3.experimental.kernels.megablox import (
     gmm_decode_stream as S,
+)
+from vllm_torchtpu.models.minimax_m3.experimental.kernels.megablox.gmm_v2 import (
+    gate_up_act,
 )
 
 

@@ -22,8 +22,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from vllm_torchtpu.layers.core import fused_moe_gmm
-from vllm_torchtpu.models.minimax_m3.experimental import envs
+from vllm_torchtpu.models.minimax_m3.experimental import envs, fused_moe_gmm
 from vllm_torchtpu.models.minimax_m3.experimental.kernels.megablox import (
     tc_combine as K,
 )

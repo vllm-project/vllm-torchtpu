@@ -854,7 +854,7 @@ def _refine_reference(tab, choice, load, lists, slots, rounds) -> None:
 def placement_from_trace_lines(lines: Iterable[str], top: int = 64) -> dict[str, Any]:
     """Placement JSON from ``[moe-route-trace]`` lines: per layer, the
     ``top`` experts by the share of decode steps that touch them."""
-    from vllm_torchtpu.layers.adapter.moe_route_trace import parse_line
+    from vllm_torchtpu.models.minimax_m3.experimental.moe_route_trace import parse_line
 
     hits: list[dict[int, int]] = []
     steps = 0

@@ -35,11 +35,11 @@ except ImportError:  # vLLM >= 0.34 takes the text config from transformers.
 from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
 
 import vllm_torchtpu.models.minimax_m3.experimental.attention as attention_mod
-from vllm_torchtpu.layers.adapter.quantization.nvfp4 import VllmNvfp4MoEMethod
 from vllm_torchtpu.models.minimax_m3.experimental.hooks import TPUMiniMaxM3Config
 from vllm_torchtpu.models.minimax_m3.experimental.model import (
     MiniMaxM3SparseForCausalLM,
 )
+from vllm_torchtpu.models.minimax_m3.experimental.nvfp4 import VllmNvfp4MoEMethod
 from vllm_torchtpu.models.minimax_m3.experimental.quant import (
     MiniMaxM3Mxfp8LinearMethod,
     MiniMaxM3Nvfp4MoEMethod,
