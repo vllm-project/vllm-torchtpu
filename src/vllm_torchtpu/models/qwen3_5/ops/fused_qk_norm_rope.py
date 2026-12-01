@@ -17,12 +17,11 @@ vLLM fuses these on CUDA only. In an engine where the Qwen3.5 rule turns the
 kernel on (``hooks.fused_qk_norm_rope``: the setting ``fused_qk_norm_rope``,
 or by default the validation entries' legs), each attention layer the kernel
 can compute (:func:`_unsupported_reason`) runs the ``qk_norm_rope_gate``
-kernel instead of the eager split, per-head norms and rope. Token buckets in
-``[MIN_ROWS, MAX_ROWS]`` run the kernel, which tiles large row counts in
-VMEM; buckets outside that range run the JAX reference inside the same custom
-op so the FX trace carries no Python row fork and works for both ``backbone``
-and ``eagle_head`` graphs. Every other layer, and every layer of another
-model that uses ``Qwen3NextAttention`` (Qwen3-Next), keeps vLLM's eager path.
+kernel instead of the eager split, per-head norms and rope, at every token
+bucket (the kernel tiles large row counts in VMEM). The op has no row fork,
+so the FX trace works for both ``backbone`` and ``eagle_head`` graphs. Every
+other layer, and every layer of another model that uses
+``Qwen3NextAttention`` (Qwen3-Next), keeps vLLM's eager path.
 """
 
 import functools
@@ -32,25 +31,18 @@ from typing import TYPE_CHECKING, cast
 import jax
 import torch
 from torch_tpu._internal import pallas
-from vllm.config import VllmConfig, get_current_vllm_config
+from vllm.config import get_current_vllm_config
 
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.qwen3_5 import hooks
 from vllm_torchtpu.models.qwen3_5.kernels.qk_norm_rope_gate import (
     qk_norm_rope_gate,
 )
-from vllm_torchtpu.models.qwen3_5.kernels.qk_norm_rope_gate import (
-    reference as qk_norm_rope_gate_reference,
-)
 
 if TYPE_CHECKING:
     from vllm.model_executor.models.qwen3_next import Qwen3NextAttention
 
 logger = init_logger(__name__)
-
-# The token buckets that take the kernel; the others run the JAX reference.
-MIN_ROWS = 0
-MAX_ROWS = 16384
 
 # Marks the wrapper install puts on Qwen3NextAttention.
 _INSTALLED_ATTR = "_tpu_fused_qk_norm_rope"
@@ -81,12 +73,7 @@ def _build_op(key: tuple[int, int, int, int, float]) -> None:
         k_w: jax.Array,
         cos_sin: jax.Array,
     ) -> tuple[jax.Array, jax.Array, jax.Array]:
-        impl = (
-            qk_norm_rope_gate
-            if MIN_ROWS <= q_gate.shape[0] <= MAX_ROWS
-            else qk_norm_rope_gate_reference
-        )
-        return impl(
+        return qk_norm_rope_gate(
             q_gate,
             k,
             q_w,
@@ -141,23 +128,6 @@ def _unsupported_reason(layer: torch.nn.Module, model_config) -> str | None:
     return None
 
 
-def _log_armed_rows(vllm_config: VllmConfig) -> None:
-    spec = vllm_config.speculative_config
-    rows_per_request = 1 + (spec.num_speculative_tokens if spec is not None else 0)
-    max_decode_rows = vllm_config.scheduler_config.max_num_seqs * rows_per_request
-    logger.info_once(
-        "[Attention] Fused q/k norm + rope: buckets of <= %d rows run the fused "
-        "q/k norm + rope kernel and larger ones its JAX reference in the same "
-        "op, i.e. decode steps of <= %d requests at %d rows each take the "
-        "kernel; the largest decode step has %d rows and runs the %s.",
-        MAX_ROWS,
-        MAX_ROWS // rows_per_request,
-        rows_per_request,
-        max_decode_rows,
-        "kernel" if max_decode_rows <= MAX_ROWS else "JAX reference",
-    )
-
-
 def _prebuild(layer: torch.nn.Module, model_config) -> bool:
     """Whether ``layer`` runs the fused kernel: the engine's rule
     (``hooks.fused_qk_norm_rope``, read from the config the layer is built
@@ -175,7 +145,12 @@ def _prebuild(layer: torch.nn.Module, model_config) -> bool:
         )
         return False
     _build_op(_op_key(layer))
-    _log_armed_rows(vllm_config)
+    logger.info_once(
+        "[Attention] Fused q/k norm + rope: %d query and %d kv heads per "
+        "device run the fused q/k norm + rope + gate kernel.",
+        layer.num_heads,
+        layer.num_kv_heads,
+    )
     return True
 
 

@@ -12,8 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """The Qwen3.5 fused q/k norm + rope: the fused projection against vLLM's eager
-``Qwen3NextAttention._project_qkv_gate`` on real norm and rope modules, and the
-op's row fork. The torch<->JAX op bridge runs the kernel in the Pallas
+``Qwen3NextAttention._project_qkv_gate`` on real norm and rope modules, and how
+layers arm it. The torch<->JAX op bridge runs the kernel in the Pallas
 interpreter on the host."""
 
 from types import SimpleNamespace
@@ -54,7 +54,6 @@ class _HostOp:
 
     calls: list = []
     kernel_calls: list = []
-    reference_calls: list = []
 
     def __init__(self, name, fn):
         self.fn = fn
@@ -81,21 +80,14 @@ def host_ops(monkeypatch):
     monkeypatch.setattr(fused, "pallas", SimpleNamespace(jax_op=_HostOp))
     monkeypatch.setattr(fused, "_ops", {})
     orig_kernel = fused.qk_norm_rope_gate
-    orig_ref = fused.qk_norm_rope_gate_reference
 
     def _tracked_kernel(*args, **kwargs):
         _HostOp.kernel_calls.append(args[0].shape[0])
         return orig_kernel(*args, **kwargs, interpret=True)
 
-    def _tracked_ref(*args, **kwargs):
-        _HostOp.reference_calls.append(args[0].shape[0])
-        return orig_ref(*args, **kwargs)
-
     monkeypatch.setattr(fused, "qk_norm_rope_gate", _tracked_kernel)
-    monkeypatch.setattr(fused, "qk_norm_rope_gate_reference", _tracked_ref)
     _HostOp.calls = []
     _HostOp.kernel_calls = []
-    _HostOp.reference_calls = []
     with jax.default_device(jax.devices("cpu")[0]):
         yield
 
@@ -239,32 +231,22 @@ def patched(monkeypatch):
     fused.install()
 
 
-@pytest.mark.parametrize(
-    "rows, min_rows, max_rows, enabled, uses_op, uses_kernel",
-    [
-        (64, 0, 64, True, True, True),
-        (128, 0, 64, True, True, False),
-        (4, 16, 64, True, True, False),
-        (8, 0, 64, False, False, False),
-    ],
-)
-def test_patch_forks_on_the_token_bucket(
-    patched, monkeypatch, rows, min_rows, max_rows, enabled, uses_op, uses_kernel
-):
-    monkeypatch.setattr(fused, "MIN_ROWS", min_rows)
-    monkeypatch.setattr(fused, "MAX_ROWS", max_rows)
+@pytest.mark.parametrize("rows", [4, 64, 128])
+@pytest.mark.parametrize("enabled", [True, False])
+def test_the_patch_runs_the_kernel_for_an_armed_layer(patched, rows, enabled):
+    """An armed layer runs the kernel at every bucket; an unarmed one keeps
+    vLLM's eager projection and never reaches the op."""
     layer = _layer(fused_qk_norm_rope=enabled)
     q, k, v, gate = Qwen3NextAttention._project_qkv_gate(layer, *_inputs(rows))
     assert q.shape == (rows, HEADS * HEAD_DIM) and gate.shape == q.shape
-    assert len(_HostOp.calls) == int(uses_op)
-    assert len(_HostOp.kernel_calls) == int(uses_kernel)
-    assert len(_HostOp.reference_calls) == int(uses_op and not uses_kernel)
+    assert len(_HostOp.calls) == int(enabled)
+    assert _HostOp.kernel_calls == ([rows] if enabled else [])
 
 
-@pytest.mark.parametrize("rows, uses_kernel", [(16384, True), (16385, False)])
-def test_buckets_up_to_16384_rows_take_the_kernel(rows, uses_kernel):
-    """A 16384-row bucket (MAX_ROWS) runs the kernel and a 16385-row bucket
-    the JAX reference. The op is traced for its shapes only."""
+@pytest.mark.parametrize("rows", [8192, 16384, 16385, 32768])
+def test_every_bucket_runs_the_kernel(rows):
+    """Buckets above the validation entries' largest (8192) run the kernel
+    too; the op has no row bound. The op is traced for its shapes only."""
     layer = _layer()
     fn = fused._ops[fused._op_key(layer)].fn
     jax.eval_shape(
@@ -275,8 +257,7 @@ def test_buckets_up_to_16384_rows_take_the_kernel(rows, uses_kernel):
         jax.ShapeDtypeStruct((HEAD_DIM,), jnp.float32),
         jax.ShapeDtypeStruct((rows, ROT), jnp.float32),
     )
-    assert _HostOp.kernel_calls == ([rows] if uses_kernel else [])
-    assert _HostOp.reference_calls == ([] if uses_kernel else [rows])
+    assert _HostOp.kernel_calls == [rows]
 
 
 @pytest.fixture
@@ -440,22 +421,19 @@ def _vllm_config(max_num_seqs, num_speculative_tokens, setting=True, shape=None)
     return config
 
 
-@pytest.mark.parametrize(
-    "max_num_seqs, k, armed",
-    [(16, 3, "kernel"), (fused.MAX_ROWS // 2, 3, "JAX reference"), (64, 0, "kernel")],
-)
-def test_prebuild_logs_which_path_decode_takes(monkeypatch, max_num_seqs, k, armed):
+def test_prebuild_logs_the_kernels_head_counts(monkeypatch):
     messages = []
     monkeypatch.setattr(
         fused.logger, "info_once", lambda msg, *args: messages.append(msg % args)
     )
     layer = _layer(fused_qk_norm_rope=False)
-    with set_current_vllm_config(_vllm_config(max_num_seqs, k)):
+    with set_current_vllm_config(_vllm_config(16, 3)):
         assert fused._prebuild(layer, model_config=None)
     assert len(fused._ops) == 1
-    (message,) = messages
-    assert message.endswith(f"runs the {armed}.")
-    assert f"<= {fused.MAX_ROWS // (1 + k)} requests" in message
+    assert messages == [
+        f"[Attention] Fused q/k norm + rope: {HEADS} query and {KV_HEADS} kv "
+        "heads per device run the fused q/k norm + rope + gate kernel."
+    ]
 
 
 @pytest.mark.parametrize(
