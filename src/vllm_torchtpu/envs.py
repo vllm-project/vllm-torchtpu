@@ -518,9 +518,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # scheduler requires identical MambaSpecs.
     "TPU_GDN_PREFILL_CHECKPOINT": env_bool("TPU_GDN_PREFILL_CHECKPOINT", default=True),
     # Override GDN v3 chunked prefill recurrence mode. Unset (None) defaults to
-    # "block_doubling_bf16" for eligible GDN (covering Qwen 3.8 and Qwen 3.5);
-    # set "block_doubling_fp8" to opt into 3-pass FP8 on hardware with >3x
-    # FP8-to-BF16 MXU throughput, or "sequential" to opt out.
+    # "block_doubling_bf16" for GDN with lane-aligned d_k/d_v and a supported
+    # chunk size; set "block_doubling_fp8" to opt into 3-pass FP8 on hardware
+    # with >3x FP8-to-BF16 MXU throughput, or "sequential" to opt out.
     "TPU_GDN_PREFILL_MODE": env_with_choices(
         "TPU_GDN_PREFILL_MODE",
         None,

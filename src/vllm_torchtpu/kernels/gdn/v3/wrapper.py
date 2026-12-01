@@ -729,8 +729,8 @@ def fused_conv1d_gdn(
         gdn_prefill_mode: Chunked GDN prefill recurrence mode, a
             `GDNPrefillMode`, its string value, or `None`. `None` (the default)
             selects `"block_doubling_bf16"` for GDN when `d_k` and `d_v` are
-            multiples of the TPU lane count (covering both Qwen 3.8 and
-            Qwen 3.5) and `"sequential"` for KDA or non-lane-aligned head dims.
+            multiples of the TPU lane count and `"sequential"` for KDA or
+            non-lane-aligned head dims.
             `"sequential"` opts out to the sequential chunked kernel;
             `"block_doubling_bf16"` and `"block_doubling_fp8"` select Schur
             block doubling with 16-bit or 8-bit (`float8_e4m3fn`) MXU operands
@@ -851,6 +851,7 @@ def fused_conv1d_gdn(
     act_in_dtype = qkv.dtype
     assert a.dtype == b.dtype == qkv.dtype == act_in_dtype
 
+    explicit_prefill_mode = gdn_prefill_mode
     gdn_prefill_mode = _resolve_gdn_prefill_mode(
         gdn_prefill_mode,
         attention_mode=attention_mode,
@@ -1027,6 +1028,18 @@ def fused_conv1d_gdn(
             num_lanes=num_lanes,
             mxu_column_size=mxu_column_size,
         )
+        if (
+            mode == config.GDNMode.PER_SEQ
+            and explicit_prefill_mode is not None
+            and gdn_prefill_mode != config.GDNPrefillMode.SEQUENTIAL
+            and not cfg.use_block_doubling
+        ):
+            logger.warning_once(
+                "Requested gdn_prefill_mode=%r is unsupported for chunk_size=%d;"
+                " falling back to sequential chunked GDN.",
+                gdn_prefill_mode.value,
+                cfg.chunk_size,
+            )
 
         # Step 6: Metadata preprocessing. Will be executed multiple times per-layer
         # but will be CSEed by compiler.
