@@ -248,12 +248,21 @@ class In2DBufferedRef(BaseBufferedRef):
     def copy_in(self, src_ref: jax.Ref, grid_indices: tuple[int | jax.Array]):
         assert self.sem_recvs is not None
         assert self.window_ref is not None
-        assert self.cfg.seq_tile_size == 1
         slot = self.current_copy_in_slot
         sem = self.sem_recvs.at[slot]
         vmem_ref = cast(jax.Ref, self.window_ref.at[slot])
         p_id = grid_indices[0]
 
+        if self.cfg.mode == config.GDNMode.BATCHED:
+            tile_rows = self.cfg.seq_tile_size * self.cfg.chunk_size
+            pltpu.make_async_copy(
+                src_ref.at[pl.ds(p_id * tile_rows, tile_rows)],
+                vmem_ref.at[pl.ds(0, tile_rows)],
+                sem,
+            ).start()
+            return
+
+        assert self.cfg.seq_tile_size == 1
         r_base = self.metadata_ref.p_id_to_r_base[p_id, 0]
         dma_size = self.metadata_ref.p_id_to_r_size[p_id, 0]
         ar = self.row_align
@@ -268,12 +277,21 @@ class In2DBufferedRef(BaseBufferedRef):
     def wait_in(self, src_ref: jax.Ref, grid_indices: tuple[int | jax.Array]):
         assert self.sem_recvs is not None
         assert self.window_ref is not None
-        assert self.cfg.seq_tile_size == 1
         slot = self.current_wait_in_slot
         sem = self.sem_recvs.at[slot]
         vmem_ref = cast(jax.Ref, self.window_ref.at[slot])
         p_id = grid_indices[0]
 
+        if self.cfg.mode == config.GDNMode.BATCHED:
+            tile_rows = self.cfg.seq_tile_size * self.cfg.chunk_size
+            pltpu.make_async_copy(
+                vmem_ref.at[pl.ds(0, tile_rows)],
+                vmem_ref.at[pl.ds(0, tile_rows)],
+                sem,
+            ).wait()
+            return
+
+        assert self.cfg.seq_tile_size == 1
         dma_size = self.metadata_ref.p_id_to_r_size[p_id, 0]
         ar = self.row_align
         d_aligned = ((dma_size + ar - 1) // ar) * ar
@@ -572,9 +590,10 @@ def create_allocs(
     del conv_state_ref, recurrent_state_ref
 
     if cfg.use_2d_act:
-        qkv_shape = (cfg.chunk_size, cfg.dim_size)
-        b_shape = (cfg.chunk_size, cfg.aligned_num_v_heads)
-        a_shape = (cfg.chunk_size, cfg.aligned_gate_dim)
+        tile_rows = cfg.seq_tile_size * cfg.chunk_size
+        qkv_shape = (tile_rows, cfg.dim_size)
+        b_shape = (tile_rows, cfg.aligned_num_v_heads)
+        a_shape = (tile_rows, cfg.aligned_gate_dim)
     else:
         qkv_shape = (cfg.seq_tile_size, cfg.chunk_size, 1, cfg.dim_size)
         b_shape = (cfg.seq_tile_size, cfg.chunk_size, 1, cfg.aligned_num_v_heads)

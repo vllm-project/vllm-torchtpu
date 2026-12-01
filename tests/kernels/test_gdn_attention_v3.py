@@ -2608,3 +2608,121 @@ class GDNAttentionTest(parameterized.TestCase):
                 np.testing.assert_allclose(out, out_ref, rtol=1e-2, atol=1e-2)
                 np.testing.assert_allclose(conv_out, conv_ref, rtol=1e-2, atol=1e-2)
                 np.testing.assert_allclose(rec_out, rec_ref, rtol=1e-2, atol=1e-2)
+
+    def test_batched_2d_act_matches_ref_and_switch(self):
+        """2D BATCHED activation path matches reference across edge cases."""
+        n_kq, n_v, d_k, d_v, kernel_size, window = 2, 4, 128, 128, 4, 4
+        dim = 2 * n_kq * d_k + n_v * d_v
+        rng = jax.random.PRNGKey(2026)
+        k1, k2, k3, k4, k5, k6, k7, k8, k9 = jax.random.split(rng, 9)
+        cases = [
+            ("full_tile_bf16", 128, [4] * 32, jnp.bfloat16, False),
+            ("partial_tile_bf16", 128, [4] * 29, jnp.bfloat16, False),
+            ("last_short_bf16", 128, [4] * 31 + [2], jnp.bfloat16, False),
+            ("mid_short_fallback", 128, [4, 2, 4, 4, 4], jnp.bfloat16, False),
+            ("small_32_fallback", 32, [4] * 8, jnp.bfloat16, False),
+            ("full_tile_f32", 128, [4] * 32, jnp.float32, False),
+            ("switch_1024_batched", 1024, [4] * 12, jnp.bfloat16, False),
+            ("switch_1024_prefill", 1024, [1024], jnp.bfloat16, True),
+        ]
+        for label, batch_size, q_lens, dtype, is_prefill in cases:
+            with self.subTest(case=label):
+                num_seqs = max(len(q_lens), 16)
+                num_blocks = num_seqs * window + 8
+                qkv = (
+                    jax.random.normal(k1, (batch_size, dim), dtype=jnp.float32) * 0.2
+                ).astype(dtype)
+                b = (
+                    jax.random.normal(k2, (batch_size, n_v), dtype=jnp.float32) * 0.2
+                ).astype(dtype)
+                a = (
+                    jax.random.normal(k3, (batch_size, n_v), dtype=jnp.float32) * 0.2
+                ).astype(dtype)
+                cw = (
+                    jax.random.normal(k4, (dim, 1, kernel_size), dtype=jnp.float32)
+                    * 0.2
+                )
+                cb = jax.random.normal(k5, (dim,), dtype=jnp.float32) * 0.1
+                a_log = jax.random.normal(k6, (n_v,), dtype=jnp.float32) * 0.5 - 1.0
+                dt_bias = jax.random.normal(k7, (n_v,), dtype=jnp.float32) * 0.2
+                init_conv = (
+                    jax.random.normal(
+                        k8, (num_blocks, kernel_size - 1, dim), dtype=jnp.float32
+                    )
+                    * 0.1
+                )
+                init_rec = (
+                    jax.random.normal(
+                        k9, (num_blocks, n_v, d_k, d_v), dtype=jnp.float32
+                    )
+                    * 0.1
+                )
+                qsl_np = np.zeros(num_seqs + 1, dtype=np.int32)
+                sl_np = np.zeros(num_seqs, dtype=np.int32)
+                pos = 0
+                for idx, ql in enumerate(q_lens):
+                    qsl_np[idx] = pos
+                    pos += ql
+                    sl_np[idx] = ql if is_prefill else (16 + ql)
+                qsl_np[len(q_lens) :] = pos
+                qsl = jnp.array(qsl_np, dtype=jnp.int32)
+                sl = jnp.array(sl_np, dtype=jnp.int32)
+                si = jnp.arange(num_seqs, dtype=jnp.int32) * window
+                ci = si[:, None] + jnp.arange(window, dtype=jnp.int32)[None, :]
+                ro = jnp.zeros((num_seqs,), dtype=jnp.int32)
+                d0 = 0 if is_prefill else len(q_lens)
+                dist = jnp.array([d0, d0, len(q_lens)], dtype=jnp.int32)
+                (conv_out, rec_out), out = wrapper.fused_conv1d_gdn(
+                    qkv=qkv,
+                    b=b,
+                    a=a,
+                    states=(init_conv.copy(), init_rec.copy()),
+                    conv_weight=cw,
+                    conv_bias=cb,
+                    a_log=a_log,
+                    dt_bias=dt_bias,
+                    query_start_loc=qsl,
+                    state_indices=si,
+                    distribution=dist,
+                    seq_lens=sl,
+                    read_offsets=ro,
+                    ckpt_indices=ci,
+                    n_kq=n_kq,
+                    n_v=n_v,
+                    d_k=d_k,
+                    d_v=d_v,
+                    kernel_size=kernel_size,
+                    num_spec_tokens=window - 1,
+                    decode_tile_size=4,
+                    mixed_tile_size=128 if batch_size >= 128 else batch_size,
+                )
+                if not is_prefill:
+                    (conv_ref, rec_ref), out_ref = gdn_attention_spec_ref(
+                        qkv=qkv,
+                        b=b,
+                        a=a,
+                        states=(init_conv, init_rec),
+                        conv_weight=cw,
+                        conv_bias=cb,
+                        a_log=a_log,
+                        dt_bias=dt_bias,
+                        query_start_loc=qsl,
+                        state_indices=si,
+                        read_offsets=ro,
+                        num_spec_seqs=len(q_lens),
+                        seq_lens=sl,
+                        n_kq=n_kq,
+                        n_v=n_v,
+                        d_k=d_k,
+                        d_v=d_v,
+                        kernel_size=kernel_size,
+                    )
+                    np.testing.assert_allclose(
+                        out[:pos], out_ref[:pos], rtol=1e-2, atol=1e-2
+                    )
+                    np.testing.assert_allclose(conv_out, conv_ref, rtol=1e-2, atol=1e-2)
+                    np.testing.assert_allclose(rec_out, rec_ref, rtol=1e-2, atol=1e-2)
+                else:
+                    self.assertTrue(bool(jnp.all(jnp.isfinite(out))))
+                    self.assertTrue(bool(jnp.all(jnp.isfinite(conv_out))))
+                    self.assertTrue(bool(jnp.all(jnp.isfinite(rec_out))))

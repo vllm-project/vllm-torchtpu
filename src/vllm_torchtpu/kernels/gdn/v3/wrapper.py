@@ -144,6 +144,38 @@ def _run_2d_conv1d_and_load_large(
     return q_large, k_large, v_large, b_large, a_large
 
 
+def _unpack_2d_to_compact(
+    arr_2d: jax.Array, seq_tile_size: int, chunk_size: int
+) -> jax.Array:
+    """Unpack [seq_tile_size * chunk_size, dim] 2D VREG to [seq, chunk, 1, dim]."""
+    return jnp.stack(
+        [
+            jnp.stack(
+                [
+                    arr_2d[s * chunk_size + t : s * chunk_size + t + 1]
+                    for t in range(chunk_size)
+                ],
+                axis=0,
+            )
+            for s in range(seq_tile_size)
+        ],
+        axis=0,
+    )
+
+
+def _slice_compact_heads(
+    arr: jax.Array, num_heads: int, head_dim: int, dim_offset: int = 0
+) -> jax.Array:
+    """Slice [seq, chunk, 1, cols] VREG into [seq, num_heads, chunk, 1, head_dim]."""
+    return jnp.stack(
+        [
+            arr[..., dim_offset + h * head_dim : dim_offset + (h + 1) * head_dim]
+            for h in range(num_heads)
+        ],
+        axis=1,
+    )
+
+
 def inner_kernel(
     # Inputs.
     qkv_slot_ref: jax.Ref,  # [seq, chunk, 1, dim_size]
@@ -226,7 +258,7 @@ def inner_kernel(
         a_log = jnp.pad(weights_ref.gdn.a_log[...], ((0, padding_size)))
         dt_bias = jnp.pad(weights_ref.gdn.dt_bias[...], ((0, padding_size)))
 
-    if cfg.use_2d_act:
+    if cfg.use_2d_act and cfg.mode == config.GDNMode.PER_SEQ:
         q_large, k_large, v_large, b_large, a_large = _run_2d_conv1d_and_load_large(
             qkv_slot_ref=qkv_slot_ref,
             b_slot_ref=b_slot_ref,
@@ -261,6 +293,10 @@ def inner_kernel(
         # Therefore, it is extremely important to leverage compact layout that
         # ensures 1 register only stores data from 1 row.
         qkv_in_compact = qkv_slot_ref[...].astype(jnp.float32)
+        if cfg.use_2d_act:
+            qkv_in_compact = _unpack_2d_to_compact(
+                qkv_in_compact, cfg.seq_tile_size, cfg.chunk_size
+            )
         qkv_in_compact = jnp.concat([prev_conv, qkv_in_compact], axis=1)
 
         qkv_out_compact, new_conv_state = compute_conv1d.causal_conv1d(
@@ -290,15 +326,44 @@ def inner_kernel(
             recurrent_fn = (
                 compute_kda.recurrent_kda if cfg.is_kda else compute_gdn.recurrent_gdn
             )
-            q_compact, k_compact, v_compact, b_compact, a_compact = (
-                vmem_ldst.load_activation_as_compact(
-                    qkv_vreg=qkv_out_compact,
-                    qkv_vmem_ref=qkv_slot_ref,
-                    b_vmem_ref=b_slot_ref,
-                    a_vmem_ref=a_slot_ref,
-                    cfgs=cfg,
+            if cfg.use_2d_act:
+                k_offset = cfg.num_kq_heads * cfg.kq_head_dim
+                v_offset = 2 * k_offset
+                q_compact = _slice_compact_heads(
+                    qkv_out_compact, cfg.num_kq_heads, cfg.kq_head_dim
                 )
-            )
+                k_compact = _slice_compact_heads(
+                    qkv_out_compact, cfg.num_kq_heads, cfg.kq_head_dim, k_offset
+                )
+                v_compact = _slice_compact_heads(
+                    qkv_out_compact, cfg.num_v_heads, cfg.v_head_dim, v_offset
+                )
+                b_compact = jnp.expand_dims(
+                    _unpack_2d_to_compact(
+                        b_slot_ref[...].astype(jnp.float32),
+                        cfg.seq_tile_size,
+                        cfg.chunk_size,
+                    ),
+                    axis=1,
+                )
+                a_compact = jnp.expand_dims(
+                    _unpack_2d_to_compact(
+                        a_slot_ref[...].astype(jnp.float32),
+                        cfg.seq_tile_size,
+                        cfg.chunk_size,
+                    ),
+                    axis=1,
+                )
+            else:
+                q_compact, k_compact, v_compact, b_compact, a_compact = (
+                    vmem_ldst.load_activation_as_compact(
+                        qkv_vreg=qkv_out_compact,
+                        qkv_vmem_ref=qkv_slot_ref,
+                        b_vmem_ref=b_slot_ref,
+                        a_vmem_ref=a_slot_ref,
+                        cfgs=cfg,
+                    )
+                )
 
             step_cb = (
                 functools.partial(on_step_state_fn, p_id, metadata_ref)
@@ -1102,91 +1167,192 @@ def fused_conv1d_gdn(
         raise ValueError("batched_only and prefill_only are mutually exclusive")
 
     row_align_2d = 16 if raw_act_dtype == jnp.bfloat16 else 8
-    can_2d_per_seq = (
-        not batched_only
-        and not is_kda
+    base_2d_ok = (
+        not is_kda
         and batch_padding_size == 0
-        and padded_batch_size >= 1024
         and d_k % num_lanes == 0
         and d_v % num_lanes == 0
-        and mixed_tile_size >= row_align_2d
-        and mixed_tile_size % row_align_2d == 0
-        and padded_batch_size % row_align_2d == 0
         and jnp.dtype(compute_precision) == jnp.float32
         and raw_act_dtype in (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float32))
         and a_raw.dtype == b_raw.dtype == qkv_raw.dtype
     )
+    can_2d_per_seq = (
+        base_2d_ok
+        and not batched_only
+        and padded_batch_size >= 1024
+        and mixed_tile_size >= row_align_2d
+        and mixed_tile_size % row_align_2d == 0
+        and padded_batch_size % row_align_2d == 0
+    )
+    batched_tile_rows = decode_tile_size * window_size
+    can_2d_batched = (
+        base_2d_ok
+        and not prefill_only
+        and padded_batch_size >= 128
+        and batched_tile_rows >= row_align_2d
+        and batched_tile_rows % row_align_2d == 0
+        and padded_batch_size % batched_tile_rows == 0
+    )
 
-    if can_2d_per_seq:
-        # Compute PER_SEQ metadata outside jax.lax.cond so XLA CSEs the
-        # s32[batch] gathers once across all layers instead of 48x per chunk.
-        per_seq_metadata = metadata.compute_per_seq_metadata(
-            cfg=_make_cfg(config.GDNMode.PER_SEQ),
-            seq_lens=seq_lens,
-            query_start_loc=query_start_loc,
-            state_indices=state_indices,
-            read_offsets=read_offsets,
-            start_seq=distribution[0],
-            end_seq=distribution[-1],
-            ckpt_indices=ckpt_indices,
-            prefill_ckpt_offsets=prefill_ckpt_offsets,
-            prefill_ckpt_indices=prefill_ckpt_indices,
-        )
-        seq_ids = jnp.arange(num_seqs + 1)
-        starts_ok = jnp.all(
-            (jnp.where(seq_ids < distribution[-1], query_start_loc, 0) % row_align_2d)
-            == 0
-        )
-        if prefill_ckpt_offsets is not None:
-            starts_ok = jnp.logical_and(
-                starts_ok,
-                jnp.all(
-                    jnp.where(
-                        prefill_ckpt_offsets >= 0,
-                        (prefill_ckpt_offsets % row_align_2d) == 0,
-                        True,
-                    )
-                ),
-            )
-        use_2d_runtime = jnp.logical_and(
-            jnp.logical_and(distribution[0] == 0, distribution[-1] > 0), starts_ok
-        )
+    def _pad_ba_2d(b_: jax.Array, a_: jax.Array) -> tuple[jax.Array, jax.Array]:
+        if num_v_padding_size > 0:
+            b_ = jnp.pad(b_, ((0, 0), (0, num_v_padding_size)))
+        if gate_padding_size > 0:
+            a_ = jnp.pad(a_, ((0, 0), (0, gate_padding_size)))
+        return b_, a_
 
-        def _run_2d(st_in, q_, b_, a_):
-            if num_v_padding_size > 0:
-                b_ = jnp.pad(b_, ((0, 0), (0, num_v_padding_size)))
-            if gate_padding_size > 0:
-                a_ = jnp.pad(a_, ((0, 0), (0, gate_padding_size)))
-            return call_kernel(
-                st_in,
-                None,
-                config.GDNMode.PER_SEQ,
-                q_,
-                b_,
-                a_,
-                use_2d_act=True,
-                precomputed_metadata=per_seq_metadata,
+    if can_2d_per_seq or can_2d_batched:
+        # Compute metadata outside jax.lax.cond/switch so XLA CSEs the
+        # s32[batch] gathers once across all layers instead of 48x per step.
+        per_seq_metadata = None
+        if can_2d_per_seq:
+            per_seq_metadata = metadata.compute_per_seq_metadata(
+                cfg=_make_cfg(config.GDNMode.PER_SEQ),
+                seq_lens=seq_lens,
+                query_start_loc=query_start_loc,
+                state_indices=state_indices,
+                read_offsets=read_offsets,
+                start_seq=distribution[0],
+                end_seq=distribution[-1],
+                ckpt_indices=ckpt_indices,
+                prefill_ckpt_offsets=prefill_ckpt_offsets,
+                prefill_ckpt_indices=prefill_ckpt_indices,
             )
+            seq_ids = jnp.arange(num_seqs + 1)
+            starts_ok = jnp.all(
+                (
+                    jnp.where(seq_ids < distribution[-1], query_start_loc, 0)
+                    % row_align_2d
+                )
+                == 0
+            )
+            if prefill_ckpt_offsets is not None:
+                starts_ok = jnp.logical_and(
+                    starts_ok,
+                    jnp.all(
+                        jnp.where(
+                            prefill_ckpt_offsets >= 0,
+                            (prefill_ckpt_offsets % row_align_2d) == 0,
+                            True,
+                        )
+                    ),
+                )
+            use_2d_per_seq_rt = jnp.logical_and(
+                jnp.logical_and(distribution[0] == 0, distribution[-1] > 0), starts_ok
+            )
+
+            def _run_2d_per_seq(st_in, q_, b_, a_):
+                b_, a_ = _pad_ba_2d(b_, a_)
+                return call_kernel(
+                    st_in,
+                    None,
+                    config.GDNMode.PER_SEQ,
+                    q_,
+                    b_,
+                    a_,
+                    use_2d_act=True,
+                    precomputed_metadata=per_seq_metadata,
+                )
+
+        batched_metadata = None
+        if can_2d_batched:
+            batched_metadata = metadata.compute_batched_seq_metadata(
+                cfg=_make_cfg(config.GDNMode.BATCHED),
+                seq_lens=seq_lens,
+                query_start_loc=query_start_loc,
+                state_indices=state_indices,
+                read_offsets=read_offsets,
+                end_seq=distribution[0],
+                ckpt_indices=ckpt_indices,
+            )
+            seq_ids_b = jnp.arange(num_seqs)
+            d0 = distribution[0]
+            batched_starts_ok = jnp.all(
+                jnp.where(
+                    seq_ids_b < d0,
+                    query_start_loc[:-1] == seq_ids_b * window_size,
+                    True,
+                )
+            )
+            use_2d_batched_rt = jnp.logical_and(
+                jnp.logical_and(d0 > 0, d0 <= padded_batch_size // window_size),
+                batched_starts_ok,
+            )
+            if not batched_only:
+                use_2d_batched_rt = jnp.logical_and(
+                    use_2d_batched_rt, d0 == distribution[-1]
+                )
+
+            def _run_2d_batched(st_in, q_, b_, a_):
+                b_, a_ = _pad_ba_2d(b_, a_)
+                return call_kernel(
+                    st_in,
+                    None,
+                    config.GDNMode.BATCHED,
+                    q_,
+                    b_,
+                    a_,
+                    use_2d_act=True,
+                    precomputed_metadata=batched_metadata,
+                )
 
         def _run_3d(st_in, q_, b_, a_):
             q3, b3, a3 = _prepare_3d_act(q_, b_, a_)
             oa, os = None, st_in
             if not prefill_only:
-                oa, os = call_kernel(os, None, config.GDNMode.BATCHED, q3, b3, a3)
-            oa, os = call_kernel(
-                os,
-                oa,
-                config.GDNMode.PER_SEQ,
-                q3,
-                b3,
-                a3,
-                precomputed_metadata=per_seq_metadata,
-            )
+                oa, os = call_kernel(
+                    os,
+                    None,
+                    config.GDNMode.BATCHED,
+                    q3,
+                    b3,
+                    a3,
+                    precomputed_metadata=batched_metadata,
+                )
+            if not batched_only:
+                oa, os = call_kernel(
+                    os,
+                    oa,
+                    config.GDNMode.PER_SEQ,
+                    q3,
+                    b3,
+                    a3,
+                    precomputed_metadata=per_seq_metadata,
+                )
             return oa, os
 
-        out_act, out_states = jax.lax.cond(
-            use_2d_runtime, _run_2d, _run_3d, states, qkv_raw, b_raw, a_raw
-        )
+        if can_2d_per_seq and can_2d_batched:
+            branch_idx = jnp.where(
+                use_2d_per_seq_rt, 1, jnp.where(use_2d_batched_rt, 2, 0)
+            )
+            out_act, out_states = jax.lax.switch(
+                branch_idx,
+                (_run_3d, _run_2d_per_seq, _run_2d_batched),
+                states,
+                qkv_raw,
+                b_raw,
+                a_raw,
+            )
+        elif can_2d_per_seq:
+            out_act, out_states = jax.lax.cond(
+                use_2d_per_seq_rt,
+                _run_2d_per_seq,
+                _run_3d,
+                states,
+                qkv_raw,
+                b_raw,
+                a_raw,
+            )
+        else:
+            out_act, out_states = jax.lax.cond(
+                use_2d_batched_rt,
+                _run_2d_batched,
+                _run_3d,
+                states,
+                qkv_raw,
+                b_raw,
+                a_raw,
+            )
     else:
         q3, b3, a3 = _prepare_3d_act(qkv_raw, b_raw, a_raw)
         out_act, out_states = None, states
