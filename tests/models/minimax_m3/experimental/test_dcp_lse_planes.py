@@ -22,9 +22,8 @@ import sys
 
 import pytest
 
-ROOT = os.path.dirname(
-    os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-)
+# The repository root (tests/models/minimax_m3/experimental/ is 4 levels down).
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), *[os.pardir] * 4))
 
 
 def _worker(num_tokens: int, num_heads: int) -> None:
