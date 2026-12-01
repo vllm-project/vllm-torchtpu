@@ -17,10 +17,10 @@ Upstream source: ``vllm/models/muse_spark/common/layers.py``.
 
 TPU changes:
 
-- ``MuseRMSNorm`` is ``MuseSpark1xRMSNorm`` with an FP32 weight, and always
+- ``MuseRMSNorm`` is ``MuseSparkRMSNorm`` with an FP32 weight, and always
   runs its ``forward_native`` instead of dispatching to the Triton kernel.
 - ``MuseRMSNormWithInputScale`` is the weight-first variant
-  (``MuseSpark1xRMSNormWithInputScale``); it normalizes with the same explicit
+  (``MuseSparkRMSNormWithInputScale``); it normalizes with the same explicit
   FP32 mean square as ``forward_native`` instead of ``F.rms_norm``.
 - ``selected_expert_outputs`` and ``attention_layout`` have no upstream
   counterpart.
@@ -29,10 +29,10 @@ TPU changes:
 import torch
 from torch import nn
 from torch.nn import functional as F
-from vllm.models.muse_spark.common.layers import MuseSpark1xRMSNorm
+from vllm.models.muse_spark.common.layers import MuseSparkRMSNorm
 
 
-class MuseRMSNorm(MuseSpark1xRMSNorm):
+class MuseRMSNorm(MuseSparkRMSNorm):
     def __init__(
         self,
         hidden_size: int,

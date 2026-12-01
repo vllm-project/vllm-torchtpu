@@ -44,7 +44,7 @@ from torch.fx.experimental.symbolic_shapes import ShapeEnv
 from torch_tpu._internal.compile._backend import TpuBackend
 from vllm.compilation.compiler_interface import CompilerInterface
 from vllm.config import VllmConfig
-from vllm.config.utils import Range
+from vllm.config.utils import CompileFactors, Range
 
 from vllm_torchtpu import envs, utils
 from vllm_torchtpu.compilation import executable_reload, shape_variants
@@ -230,7 +230,7 @@ _TPU_COMPILE_ENV_IGNORED = {
     # Affects only scheduler prefix-cache hit length and runtime GDN checkpoint
     # offsets.
     "VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP",
-    # Scheduler block accounting for GDN groups only: block-table shapes and
+    # Scheduler block accounting for GDN/KDA groups only: block-table shapes and
     # num_gpu_blocks are the same either way, only the block ids differ.
     "TPU_SKIP_MAMBA_SCHEDULER_BLOCKS",
     "TORCH_TPU_TIER2_COMPILATION_CACHE",
@@ -292,6 +292,7 @@ _RUNTIME_CACHE_KEY_PATHS = (
     "vllm_torchtpu/distributed/hier_reduce_scatter.py",
     # Inlined only in Trace 2 of Qwen3.5 overlap warmup while Trace 1 pins cache_dir.
     "vllm_torchtpu/distributed/collectives.py",
+    "vllm_torchtpu/layers/adapter/dense_sequence_parallel.py",
     "vllm_torchtpu/models/vllm/qwen3_next_patch.py",
     # `prefill_checkpoint_enabled` decides whether the GDN op traces with
     # prefill checkpoint operands or with constant None inputs.
@@ -467,7 +468,7 @@ def compute_tpu_compilation_hash(vllm_config: VllmConfig) -> str:
         # aligns the value actually used to min()); hashing it would split
         # ranks into separate cache dirs and force asymmetric recompiles.
         "kv_cache": {
-            "gpu_memory_utilization": cache_config.gpu_memory_utilization,
+            "gpu_memory_utilization": cache_config.resolved_gpu_memory_utilization,
             "num_gpu_blocks": cache_config.num_gpu_blocks,
         },
         # The GDN op traces with prefill checkpoint operands or with constant
@@ -567,9 +568,9 @@ class TpuCompilerAdaptor(CompilerInterface):
         self.cache_dir = cache_dir
         self._disable_cache = disable_cache
 
-    def compute_hash(self, vllm_config: VllmConfig) -> str:
+    def compile_factors(self, vllm_config: VllmConfig) -> CompileFactors:
         """Hash TPU runtime sources that sit behind custom-op boundaries."""
-        return compute_tpu_compilation_hash(vllm_config)
+        return {"tpu": compute_tpu_compilation_hash(vllm_config)}
 
     @staticmethod
     def _unwrap_compiled_fn(compiled_fn):
