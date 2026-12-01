@@ -253,6 +253,15 @@ class SharedFeatures:
     # pinned vLLM caches prompt segments itself.
     segment_tokenize: bool = False
 
+    # Worker: keep env reads after warmup (envs_freeze.freeze_reads, called
+    # last in TPUWorker.compile_or_warm_up_model).
+    # Off by default: a frozen read returns the warmup-time value, so a later env
+    # change in the worker process is not seen; timed only on Qwen4Exp.
+    # TODO(DRZDONG): make it the default and remove this field once no shared
+    # code changes an env var after warmup and a TPU run of a second model shows
+    # no regression.
+    envs_freeze: bool = False
+
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):
             value = self.__dict__[field.name]

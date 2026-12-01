@@ -1143,6 +1143,29 @@ def test_warmup_freezes_heap_and_reports_compilation_time():
     assert result.encoder == 0.0
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+def test_warmup_freezes_env_reads_only_when_a_model_turns_it_on(monkeypatch, enabled):
+    from vllm_torchtpu import envs_freeze, model_features
+
+    monkeypatch.setattr(
+        model_features, "_current", model_features.SharedFeatures(envs_freeze=enabled)
+    )
+    worker = SimpleNamespace(
+        model_runner=SimpleNamespace(capture_model=lambda: None),
+        compilation_config=SimpleNamespace(compilation_time=0.0),
+        rank=0,
+        vllm_config=SimpleNamespace(additional_config={}),
+    )
+    with (
+        patch("vllm_torchtpu.worker.tpu_worker.freeze_gc_heap"),
+        patch("vllm_torchtpu.worker.tpu_worker._drop_traced_module_refs"),
+        patch("vllm_torchtpu.worker.tpu_worker.maybe_attach_gc_debug_callback"),
+        patch.object(envs_freeze, "freeze_reads") as freeze_reads,
+    ):
+        TPUWorker.compile_or_warm_up_model(worker)
+    assert freeze_reads.call_count == (1 if enabled else 0)
+
+
 def test_precompile_timed_and_execute_dummy_batch_share_dynamo_trace():
     """A graph traced inside _precompile_timed is reused by an idle DP step.
 
