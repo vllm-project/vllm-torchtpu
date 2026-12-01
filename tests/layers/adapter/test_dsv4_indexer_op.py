@@ -115,7 +115,14 @@ def test_no_speculative_config_means_no_static_length():
 def test_other_models_keep_the_mixed_pass():
     """Their kernels read the middle segment as the prefill-only bucket and
     skip it, so they must never be handed a static verify length."""
-    assert static_verify_q_len(_config("qwen3_5", 5)) is None
+    assert static_verify_q_len(_config("qwen3_5_moe", 5)) is None
+
+
+@pytest.mark.parametrize("k, expected", [(1, 2), (3, 4)])
+def test_dense_qwen3_5_gets_a_full_window_length(k, expected):
+    """Dense Qwen3.5/3.6 full-attention layers pass the length to ragged paged
+    attention v3 as `chunk_prefill_size`."""
+    assert static_verify_q_len(_config("qwen3_5", k)) == expected
 
 
 def test_draft_layers_follow_the_target_model():
@@ -137,7 +144,9 @@ def test_knob_turns_the_static_pass_off_but_never_on(monkeypatch):
     assert static_verify_q_len(_config("deepseek_v4", 5)) is None
     monkeypatch.setattr(envs, "TPU_SPEC_STATIC_VERIFY", True)
     assert static_verify_q_len(_config("deepseek_v4", 5)) == 6
-    assert static_verify_q_len(_config("qwen3_5", 5)) is None
+    assert static_verify_q_len(_config("qwen3_5_moe", 5)) is None
+    monkeypatch.setattr(envs, "TPU_SPEC_STATIC_VERIFY", False)
+    assert static_verify_q_len(_config("qwen3_5", 3)) is None
 
 
 class _FakeJaxOp:

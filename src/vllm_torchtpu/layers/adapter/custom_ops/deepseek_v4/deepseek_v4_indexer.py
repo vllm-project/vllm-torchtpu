@@ -57,7 +57,10 @@ _indexer_op_cache = {}
 
 # Models whose attention and indexer ops score the request distribution's
 # middle segment as speculative verify windows in a static query-length pass.
-STATIC_VERIFY_MODEL_TYPES = frozenset({"deepseek_v4"})
+# Dense Qwen3.5/3.6 (MTP): the full-attention layers take the pass through
+# `chunk_prefill_size` in ragged paged attention v3; the GDN layers read their
+# own windowed `mamba_request_distribution` and are unaffected.
+STATIC_VERIFY_MODEL_TYPES = frozenset({"deepseek_v4", "qwen3_5"})
 
 
 def static_verify_q_len(vllm_config: VllmConfig | Any | None) -> int | None:

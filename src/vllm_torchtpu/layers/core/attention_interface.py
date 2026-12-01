@@ -400,8 +400,13 @@ def sharded_ragged_paged_attention(
     kv_block_cap: int | None = None,
     use_causal_mask: bool = True,
     kv_layout: batched_rpa_configs.KVLayout | None = None,
+    chunk_prefill_size: int | None = None,
 ):
-    """Shards along KV heads."""
+    """Shards along KV heads.
+
+    `chunk_prefill_size`: static query length of the request distribution's
+    middle segment (speculative verify windows); v3 kernel only.
+    """
 
     qkv_spec = P(None, "model", None)
     use_hd64 = q.shape[-1] == 64
@@ -434,6 +439,15 @@ def sharded_ragged_paged_attention(
         )
     else:
         func = rpa_func
+
+    rpa_kwargs: dict[str, Any] = {}
+    if chunk_prefill_size is not None:
+        if use_hd64 or func is not ragged_paged_attention:
+            raise NotImplementedError(
+                "A static verify segment (chunk_prefill_size) is only supported "
+                "by the ragged paged attention v3 kernel."
+            )
+        rpa_kwargs["chunk_prefill_size"] = chunk_prefill_size
 
     if attention_sink is not None:
         if not use_hd64:
@@ -488,6 +502,7 @@ def sharded_ragged_paged_attention(
             use_causal_mask=use_causal_mask,
             **layout_kwargs,
             **block_kwargs,
+            **rpa_kwargs,
         )
 
     if not shard:
@@ -652,6 +667,7 @@ def attention(
     kv_block_cap: int | None = None,
     use_causal_mask: bool = True,
     kv_layout: batched_rpa_configs.KVLayout | None = None,
+    chunk_prefill_size: int | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     # T: seq_len
     # N: num_heads
@@ -697,6 +713,7 @@ def attention(
         shard=shard,
         kv_block_cap=kv_block_cap,
         use_causal_mask=use_causal_mask,
+        chunk_prefill_size=chunk_prefill_size,
     )
 
     return kv_cache, output

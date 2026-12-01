@@ -4128,6 +4128,59 @@ def test_decode_metadata_cache_hit_updates_request_distribution_cpu():
     )
 
 
+def test_hybrid_combined_distribution_includes_static_verify_end():
+    from runner_input_test_utils import (
+        _make_runner,
+        _scheduler_output,
+    )
+
+    runner = _make_runner(
+        num_computed_tokens=[10, 10, 10, 10],
+        prompt_tokens=[10, 10, 10, 10],
+        scheduled_tokens=[1, 4, 4, 2],
+        token_paddings=[16, 32],
+        max_num_reqs=4,
+        pcp_size=1,
+    )
+    runner.mamba_slot_read_offsets = torch.zeros(4, dtype=torch.int32)
+    runner._combined_request_distribution_cpu = torch.zeros(6, dtype=torch.int32)
+    runner._fast_token_substitution = True
+    runner._num_static_verify_reqs = 2
+    scheduler_output = _scheduler_output([1, 4, 4, 2])
+
+    TPUModelRunner._prepare_inputs(
+        runner,
+        scheduler_output,
+        start_index=0,
+        num_decode_reqs=1,
+        num_windowed_reqs=4,
+    )
+    assert torch.equal(
+        runner._combined_request_distribution_cpu,
+        torch.tensor([1, 3, 4, 4, 4, 4], dtype=torch.int32),
+    )
+    assert runner._cached_comb_key == (1, 3, 4, 4)
+
+    # Same decode/windowed/total counts, fewer static-q verify windows:
+    # the fast-token-substitution cache key must miss and re-upload index 1.
+    runner._num_static_verify_reqs = 1
+    stale_dev = torch.zeros(6, dtype=torch.int32)
+    runner._cached_comb_dev = stale_dev
+    TPUModelRunner._prepare_inputs(
+        runner,
+        scheduler_output,
+        start_index=0,
+        num_decode_reqs=1,
+        num_windowed_reqs=4,
+    )
+    assert torch.equal(
+        runner._combined_request_distribution_cpu,
+        torch.tensor([1, 2, 4, 4, 4, 4], dtype=torch.int32),
+    )
+    assert runner._cached_comb_key == (1, 2, 4, 4)
+    assert runner._cached_comb_dev is not stale_dev
+
+
 def _bare_rope(cls, rows: int) -> torch.nn.Module:
     """A `cls` instance holding only a `[rows, 8]` cos_sin_cache buffer;
     `_truncate_rope_caches` dispatches on the type and reads only the buffer."""

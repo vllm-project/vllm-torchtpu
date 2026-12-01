@@ -3975,13 +3975,20 @@ class TPUModelRunner(GPUModelRunner):
             # same base tensor, matching the traced graph structure.
             combined = self._combined_request_distribution_cpu
             combined[0] = chunk_num_decode
-            combined[1] = chunk_num_decode
+            # Static-q verify windows lead the verify segment, as in the
+            # RPA-only distribution above.
+            combined[1] = chunk_static_verify_end
             combined[2] = num_reqs
             combined[3] = chunk_num_windowed
             combined[4] = chunk_num_windowed
             combined[5] = num_reqs
             if getattr(self, "_fast_token_substitution", False):
-                chunk_comb_key = (chunk_num_decode, chunk_num_windowed, num_reqs)
+                chunk_comb_key = (
+                    chunk_num_decode,
+                    chunk_static_verify_end,
+                    chunk_num_windowed,
+                    num_reqs,
+                )
                 if (
                     not hasattr(self, "_cached_comb_dev")
                     or getattr(self, "_cached_comb_key", None) != chunk_comb_key

@@ -285,6 +285,7 @@ def _pallas_rpa_kernel_impl(
     kv_layout: batched_rpa_configs.KVLayout | None = None,
     block_major: bool = False,
     subpage_split: int = 1,
+    static_verify_q_len: int | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     pool_shape = kv_cache.shape
     # Fold the block-major pool's `(num_blocks, rows_per_block, *page)` layout so
@@ -359,6 +360,7 @@ def _pallas_rpa_kernel_impl(
         kv_block_cap=kv_block_cap,
         use_causal_mask=use_causal_mask,
         kv_layout=kv_layout,
+        chunk_prefill_size=static_verify_q_len,
     )
     if len(pool_shape) == 4:
         # A 4-D pool is never block-major, so the ndim == 4 branch set this.
@@ -392,6 +394,7 @@ def _pallas_rpa_kernel_default(
     skip_kv_update: bool,
     use_causal_mask: bool = True,
     block_major: bool = False,
+    static_verify_q_len: int | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     """Default Pallas RPA kernel entry — used by `PallasAttentionBackendImpl`.
 
@@ -419,6 +422,7 @@ def _pallas_rpa_kernel_default(
         soft_cap=soft_cap,
         use_causal_mask=use_causal_mask,
         block_major=block_major,
+        static_verify_q_len=static_verify_q_len,
     )
 
 
@@ -991,6 +995,15 @@ class PallasAttentionBackendImpl(AttentionImpl):
         # Whether kernels consume the merged block-major unified pool via
         # `kernel_view` and block tables remapped by `flat_kernel_ids`.
         self._bm_kernel = unified_block_major_enabled(vllm_config)
+        # Query length (1 + K) of the speculative verify windows the runner
+        # puts in the request distribution's middle segment, or None. The RPA
+        # kernels skip that segment unless given this length, so a kernel entry
+        # that cannot take it must refuse to build (see _build_rpa_kernel).
+        from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v4.deepseek_v4_indexer import (  # noqa: E501
+            static_verify_q_len,
+        )
+
+        self._static_verify_q_len = static_verify_q_len(vllm_config)
         self._pool_is_seq_along_lane = (
             isinstance(self, PallasBatchedRPAAttentionBackendImpl)
             and self.kv_layout is batched_rpa_configs.KVLayout.SEQ_ALONG_LANE
@@ -1076,6 +1089,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
             self.decode_query_size,
             block_major,
             self._subpage_split,
+            self._static_verify_q_len,
         )
         existing = self._kernel_config_cache.get(config_key)
         if existing is not None:
@@ -1119,6 +1133,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
             self.decode_query_size,
             block_major,
             self._subpage_split,
+            self._static_verify_q_len,
         )
         existing = self._kernel_registry.get(registry_key)
         if existing is not None:
@@ -1129,6 +1144,11 @@ class PallasAttentionBackendImpl(AttentionImpl):
         op_name = f"{self._kernel_op_prefix}_{kernel_instance_id}"
 
         pcp_make_kwargs: dict[str, Any] = {}
+        if use_pcp_streaming and self._static_verify_q_len is not None:
+            raise NotImplementedError(
+                "Static speculative verify windows are not supported by the PCP "
+                "streaming RPA kernel; set TPU_SPEC_STATIC_VERIFY=0."
+            )
         if use_pcp_streaming:
             pcp_make_kwargs = dict(
                 mesh=mesh,
@@ -1175,6 +1195,14 @@ class PallasAttentionBackendImpl(AttentionImpl):
                         "does not support sub-page packing"
                     )
                 entry_kwargs["subpage_split"] = self._subpage_split
+            if self._static_verify_q_len is not None:
+                if "static_verify_q_len" not in entry_params:
+                    raise NotImplementedError(
+                        f"{type(self).__name__} kernel {self._kernel_entry.__name__} "
+                        "does not support static speculative verify windows; set "
+                        "TPU_SPEC_STATIC_VERIFY=0."
+                    )
+                entry_kwargs["static_verify_q_len"] = self._static_verify_q_len
             wrapped_fn = functools.partial(
                 self._kernel_entry,
                 mesh=mesh,
@@ -1358,6 +1386,12 @@ class PallasAttentionBackendImpl(AttentionImpl):
                 f"{type(self).__name__} overrides the layer-major RPA "
                 "kernel but has no bundled variant; refusing to fall "
                 "back to the default bundled kernel."
+            )
+        if self._static_verify_q_len is not None:
+            raise NotImplementedError(
+                "VLLM_TPU_BLOCK_MAJOR_KV=1: the bundled RPA kernel does not "
+                "support static speculative verify windows; set "
+                "TPU_SPEC_STATIC_VERIFY=0."
             )
         ctx = get_vllm_model_wrapper_context()
         mesh = ctx.mesh
