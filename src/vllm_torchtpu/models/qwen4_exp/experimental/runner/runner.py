@@ -60,6 +60,9 @@ from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v4.deepseek_v4_indexer imp
 from vllm_torchtpu.layers.adapter.sample.rejection_sampler import RejectionSampler
 from vllm_torchtpu.layers.adapter.token_padding import TokenPaddingState
 from vllm_torchtpu.layers.core.attention_metadata import stage_h2d_upload
+from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.models.qwen4_exp.experimental import envs
+from vllm_torchtpu.models.qwen4_exp.experimental.runner import verify
 from vllm_torchtpu.runner import (
     greedy_top_tokens,
     prompt_logprobs,
@@ -73,6 +76,7 @@ from vllm_torchtpu.runner.tpu_pooling import (
 from vllm_torchtpu.runner.tpu_runner import (
     TPUModelRunner,
     _get_padded_num_reqs_with_upper_limit,
+    _get_padded_token_len,
     _rollback_offsets_migrate,
     _rollback_offsets_migrate_compiled,
     _rollback_offsets_seed,
@@ -98,7 +102,17 @@ from vllm_torchtpu.spec_decode.utils import (
 from vllm_torchtpu.utils import synchronize_tensors
 
 if TYPE_CHECKING:
-    from vllm.v1.core.sched.output import GrammarOutput
+    from collections.abc import Sequence
+
+    from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
+
+    from vllm_torchtpu.runner import chunk_processors
+    from vllm_torchtpu.runner import min_tokens as min_tokens_mask
+    from vllm_torchtpu.runner.speculative_decoding_manager import (
+        SpecDecodeMetadata,
+    )
+
+logger = init_logger(__name__)
 
 
 def _update_read_offsets_impl(
@@ -320,6 +334,12 @@ class Qwen38Runner(TPUModelRunner):
         self._static_verify_q_len: int | None = static_verify_q_len(self.vllm_config)
         self._num_static_verify_reqs = 0
         self._num_reqs_device: dict[int, torch.Tensor] = {}
+        # VLLM_TPU_VERIFY_FUSED_READ_OFFSETS: the chunk's mamba slot groups and
+        # request count for the fused verify, whether it already scattered the
+        # read offsets, and the offsets it scattered.
+        self._fused_read_offsets: tuple = (None, 0)
+        self._fused_read_offsets_applied = False
+        self._fused_row_offsets: torch.Tensor | None = None
         # Drafting and verification happen where sampling happens, on the
         # last pipeline stage; the other stages keep the config for the KV
         # cache spec and the scheduler, and nothing else.
@@ -887,6 +907,309 @@ class Qwen38Runner(TPUModelRunner):
                     )
                 )
 
+    def _sample_spec_verify_chunk(
+        self,
+        logits: torch.Tensor,
+        md: "SpecDecodeMetadata",
+        grammar_output: "GrammarOutput | None",
+        scheduler_output: "SchedulerOutput",
+        cur_start_idx: int,
+        cur_end_idx: int,
+        all_greedy: bool,
+        sampling_generator: torch.Generator | None,
+        top_tokens: bool = False,
+        min_toks: "min_tokens_mask.MinTokensState | None" = None,
+        processors: "Sequence[chunk_processors.SpecChunkProcessor]" = (),
+    ) -> torch.Tensor:
+        """VLLM_TPU_VERIFY_FUSED: a non-greedy chunk without a grammar verifies
+        in one program (`_sample_spec_verify_fused`), as in the served
+        reference. Chunks with min_tokens rows or chunk processors (absent
+        from the reference) and every other chunk take the shared path."""
+        if (
+            envs.VLLM_TPU_VERIFY_FUSED
+            and not top_tokens
+            and not all_greedy
+            and grammar_output is None
+            and logits.device.type == "tpu"
+            and not processors
+            and not (
+                min_toks and any(cur_start_idx <= i < cur_end_idx for i in min_toks)
+            )
+        ):
+            assert md.draft_token_ids is not None
+            return self._sample_spec_verify_fused(
+                logits, md, cur_start_idx, cur_end_idx, sampling_generator
+            )
+        return super()._sample_spec_verify_chunk(
+            logits,
+            md,
+            grammar_output,
+            scheduler_output,
+            cur_start_idx,
+            cur_end_idx,
+            all_greedy,
+            sampling_generator,
+            top_tokens,
+            min_toks,
+            processors,
+        )
+
+    def _sample_spec_verify_fused(
+        self,
+        logits: torch.Tensor,
+        md: "SpecDecodeMetadata",
+        cur_start_idx: int,
+        cur_end_idx: int,
+        sampling_generator: torch.Generator | None,
+    ) -> torch.Tensor:
+        """`_sample_spec_verify_chunk`'s non-greedy branch as one program
+        (`verify._verify_fused_impl`). The three uniform draws stay eager, with
+        the shapes, dtype and order of the separate path, so the random stream
+        and the selected tokens are the same (one flat draw split in the
+        program with VLLM_TPU_VERIFY_ONE_DRAW). With
+        VLLM_TPU_VERIFY_FUSED_READ_OFFSETS the program also returns the
+        per-row read offsets, scattered here instead of by
+        `_update_mamba_slot_read_offsets`."""
+        assert md.draft_token_ids is not None
+        assert self.rejection_sampler is not None
+        assert self.speculative_config is not None
+        padded_num_reqs = md.bonus_logits_indices.shape[0]
+        vocab = logits.shape[-1]
+        temps, top_k, top_p = self._padded_sampling_params(
+            cur_start_idx, cur_end_idx, padded_num_reqs, logits.dtype, logits.device
+        )
+        topk_candidates = self._sampler_topk_candidates(
+            cur_start_idx, cur_end_idx, None
+        )
+        flat_u = None
+        if envs.VLLM_TPU_VERIFY_ONE_DRAW:
+            # One flat draw in the separate draws' order, split inside the
+            # program (`_verify_fused_one_draw_impl`).
+            accept_shape = tuple(md.draft_token_ids.shape)
+            recover_rows = md.target_logits_indices.shape[0]
+            flat_u = torch.rand(
+                (
+                    verify._verify_uniforms_count(
+                        padded_num_reqs, vocab, accept_shape, recover_rows
+                    ),
+                ),
+                dtype=torch.float32,
+                device=logits.device,
+                generator=sampling_generator,
+            )
+            if not getattr(self, "_verify_one_draw_logged", False):
+                self._verify_one_draw_logged = True
+                logger.info(
+                    "VERIFY_ONE_DRAW: one uniform draw of %d values per fused "
+                    "verify (rows %d, vocab %d, accept %s, recover rows %d)",
+                    flat_u.shape[0],
+                    padded_num_reqs,
+                    vocab,
+                    accept_shape,
+                    recover_rows,
+                )
+            uniforms: tuple[torch.Tensor, ...] = (flat_u,)
+        else:
+            bonus_u = torch.rand(
+                (padded_num_reqs, vocab),
+                dtype=torch.float32,
+                device=logits.device,
+                generator=sampling_generator,
+            )
+            accept_u = torch.rand(
+                md.draft_token_ids.shape,
+                dtype=torch.float32,
+                device=logits.device,
+                generator=sampling_generator,
+            )
+            recover_u = torch.rand(
+                (md.target_logits_indices.shape[0], vocab),
+                dtype=torch.float32,
+                device=logits.device,
+                generator=sampling_generator,
+            )
+            uniforms = (bonus_u, accept_u, recover_u)
+        args = (
+            logits,
+            md.bonus_logits_indices,
+            md.target_logits_indices,
+            temps,
+            top_k,
+            top_p,
+            *uniforms,
+            md.draft_token_ids,
+            md.draft_lengths,
+            md.segment_ids,
+            md.group_indices,
+            self.rejection_sampler.synthetic_conditional_rates,
+            self.speculative_config.num_speculative_tokens,
+            self.rejection_sampler.synthetic_mode,
+            topk_candidates,
+            verify.sampler_candidates_only(topk_candidates),
+        )
+        fn = (
+            verify._verify_fused_one_draw_compiled
+            if flat_u is not None
+            else verify._verify_fused_compiled
+        )
+        ro_groups, ro_num_reqs = self._fused_read_offsets
+        fold_ro = (
+            envs.VLLM_TPU_VERIFY_FUSED_READ_OFFSETS
+            and self.mamba_slot_read_offsets is not None
+            and bool(ro_groups)
+            and envs.VLLM_TPU_FUSED_READ_OFFSET_UPDATE
+            and self.mamba_slot_read_offsets.device.type == "tpu"
+        )
+        if not fold_ro:
+            return fn(*args)
+        out, row_offsets = fn(*args, self._num_reqs_tensor(ro_num_reqs))
+        # Pad/truncate to the slot groups' width and scatter eagerly, instead
+        # of a compiled program that mutates the slot buffer (and its aot
+        # mutation epilogue). Padded rows' slots are the null block.
+        groups = verify._flat_mamba_groups(list(ro_groups))
+        width = groups[0].shape[0]
+        rows = row_offsets.shape[0]
+        vals = (
+            row_offsets[:width]
+            if rows >= width
+            else torch.nn.functional.pad(row_offsets, (0, width - rows))
+        ).to(self.mamba_slot_read_offsets.dtype)
+        self._fused_row_offsets = vals
+        if len(groups) > 1:
+            idx = torch.cat(groups, dim=0).long()
+            vals = vals.repeat(len(groups))
+        else:
+            idx = groups[0].long()
+        self.mamba_slot_read_offsets.index_put_((idx,), vals)
+        self._fused_read_offsets_applied = True
+        return out
+
+    def _precompile_rejection_sampler(self) -> None:
+        """The shared verify warmup, then the fused verify program
+        (VLLM_TPU_VERIFY_FUSED) at every (padded_logits_length,
+        padded_num_reqs) bucket the shared sweep warms."""
+        super()._precompile_rejection_sampler()
+        if not (self._is_async_drafter and envs.VLLM_TPU_VERIFY_FUSED):
+            return
+        assert self.speculative_config is not None
+        k = self.speculative_config.num_speculative_tokens
+        max_logits_len = _get_padded_token_len(
+            self.num_tokens_paddings,
+            min(self.max_num_reqs * (k + 1), self.num_tokens_paddings[-1]),
+        )
+        with self._precompile_timed("verify_fused"):
+            for num_tokens in self.num_tokens_paddings:
+                if num_tokens > max_logits_len:
+                    break
+                # dtypes mirror get_spec_decode_metadata.
+                dummy_logits = torch.zeros(
+                    (num_tokens, self.vocab_size), dtype=self._hidden_states_dtype
+                ).to(self.device)
+                draft_token_ids = torch.zeros(num_tokens, dtype=torch.int32).to(
+                    self.device
+                )
+                target_logits_indices = torch.zeros(num_tokens, dtype=torch.int32).to(
+                    self.device
+                )
+                segment_ids = torch.zeros(num_tokens, dtype=torch.int64).to(self.device)
+                group_indices = torch.zeros(num_tokens, dtype=torch.int32).to(
+                    self.device
+                )
+                warm_accept_u = torch.zeros(num_tokens, dtype=torch.float32).to(
+                    self.device
+                )
+                warm_recover_u = torch.zeros(
+                    (num_tokens, self.vocab_size), dtype=torch.float32
+                ).to(self.device)
+                for num_reqs in self.num_reqs_paddings:
+                    if not self._spec_verify_bucket_reachable(num_tokens, num_reqs):
+                        continue
+                    self._precompile_verify_fused(
+                        dummy_logits,
+                        torch.zeros(num_reqs, dtype=torch.int32).to(self.device),
+                        target_logits_indices,
+                        draft_token_ids,
+                        torch.zeros(num_reqs, dtype=torch.int32).to(self.device),
+                        segment_ids,
+                        group_indices,
+                        warm_accept_u,
+                        warm_recover_u,
+                    )
+                    if num_reqs >= min(num_tokens, self.max_num_reqs):
+                        break
+
+    def _precompile_verify_fused(
+        self,
+        dummy_logits: torch.Tensor,
+        bonus_logits_indices: torch.Tensor,
+        target_logits_indices: torch.Tensor,
+        draft_token_ids: torch.Tensor,
+        draft_lengths: torch.Tensor,
+        segment_ids: torch.Tensor,
+        group_indices: torch.Tensor,
+        warm_accept_u: torch.Tensor,
+        warm_recover_u: torch.Tensor,
+    ) -> None:
+        """The fused verify program at one (padded_logits_length,
+        padded_num_reqs) bucket, with and without top-k candidates, at the
+        dtypes `_sample_spec_verify_fused` passes."""
+        assert self.rejection_sampler is not None
+        assert self.speculative_config is not None
+        num_reqs = bonus_logits_indices.shape[0]
+        temps = torch.ones((num_reqs, 1), dtype=dummy_logits.dtype).to(self.device)
+        top_k = torch.zeros((num_reqs, 1), dtype=torch.int32).to(self.device)
+        top_p = torch.ones((num_reqs, 1), dtype=torch.float32).to(self.device)
+        candidates = [0]
+        if blocks := self._topk_candidate_blocks():
+            candidates.append(blocks)
+        # With the read-offset fold on, only the num_reqs variant runs.
+        fold_ro = bool(
+            envs.VLLM_TPU_VERIFY_FUSED_READ_OFFSETS
+            and self.mamba_slot_read_offsets is not None
+        )
+        if envs.VLLM_TPU_VERIFY_ONE_DRAW:
+            fn = verify._verify_fused_one_draw_compiled
+            uniforms: tuple[torch.Tensor, ...] = (
+                torch.zeros(
+                    verify._verify_uniforms_count(
+                        num_reqs,
+                        dummy_logits.shape[-1],
+                        tuple(draft_token_ids.shape),
+                        target_logits_indices.shape[0],
+                    ),
+                    dtype=torch.float32,
+                ).to(self.device),
+            )
+        else:
+            fn = verify._verify_fused_compiled
+            bonus_u = torch.zeros((num_reqs, self.vocab_size), dtype=torch.float32).to(
+                self.device
+            )
+            uniforms = (bonus_u, warm_accept_u, warm_recover_u)
+        for topk_candidates in candidates:
+            args = (
+                dummy_logits,
+                bonus_logits_indices,
+                target_logits_indices,
+                temps,
+                top_k,
+                top_p,
+                *uniforms,
+                draft_token_ids,
+                draft_lengths,
+                segment_ids,
+                group_indices,
+                self.rejection_sampler.synthetic_conditional_rates,
+                self.speculative_config.num_speculative_tokens,
+                self.rejection_sampler.synthetic_mode,
+                topk_candidates,
+                verify.sampler_candidates_only(topk_candidates),
+            )
+            if fold_ro:
+                synchronize_tensors(fn(*args, self._num_reqs_tensor(1)))
+            else:
+                synchronize_tensors(fn(*args))
+
     def sample_tokens(
         self, grammar_output: "GrammarOutput | None"
     ) -> ModelRunnerOutput | AsyncTPUModelRunnerOutput:
@@ -968,6 +1291,8 @@ class Qwen38Runner(TPUModelRunner):
             ):
                 cur_end_idx = cur_start_idx + num_reqs
                 if md is not None:
+                    self._fused_read_offsets = (mamba_indices, num_reqs)
+                    self._fused_read_offsets_applied = False
                     with self._stage_timing.stage("sample"):
                         next_tokens = self._sample_spec_verify_chunk(
                             logits,
@@ -984,9 +1309,12 @@ class Qwen38Runner(TPUModelRunner):
                     combined_selected_tokens.append(next_tokens)
                     combined_selected_tokens_real_lens.append(num_reqs)
                     next_tokens_per_chunk.append(next_tokens)
-                    read_offsets = self._update_mamba_slot_read_offsets(
-                        mamba_indices, next_tokens, num_reqs
-                    )
+                    if self._fused_read_offsets_applied:
+                        read_offsets = self._fused_row_offsets
+                    else:
+                        read_offsets = self._update_mamba_slot_read_offsets(
+                            mamba_indices, next_tokens, num_reqs
+                        )
                     spec_boundary_state.copy_states(self, boundary_plan, read_offsets)
                     if needs_logprobs:
                         # Raw verify logits, one row per draft slot and bonus

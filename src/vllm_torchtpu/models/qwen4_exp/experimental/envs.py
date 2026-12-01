@@ -26,6 +26,7 @@ from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
 
+
 def env_with_choices(
     env_name: str,
     default: str | None,
@@ -232,7 +233,12 @@ def env_positive_int_or_none(env_name: str) -> Callable[[], int | None]:
 
 
 environment_variables: dict[str, Callable[[], Any]] = {
-    "VLLM_TPU_QSA_COMPRESSED_PAIR_SHIFT": env_bool("VLLM_TPU_QSA_COMPRESSED_PAIR_SHIFT"),
+    "VLLM_TPU_FUSED_READ_OFFSET_UPDATE": env_bool(
+        "VLLM_TPU_FUSED_READ_OFFSET_UPDATE", default=True
+    ),
+    "VLLM_TPU_QSA_COMPRESSED_PAIR_SHIFT": env_bool(
+        "VLLM_TPU_QSA_COMPRESSED_PAIR_SHIFT"
+    ),
     "VLLM_TPU_QSA_COMPRESSED_RUN_WRITE": env_bool(
         "VLLM_TPU_QSA_COMPRESSED_RUN_WRITE", default=True
     ),
@@ -314,7 +320,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_QSA_INDEXER_TILE_ALIGNED_SCORES": env_bool(
         "VLLM_TPU_QSA_INDEXER_TILE_ALIGNED_SCORES", default=False
     ),
-    "VLLM_TPU_QSA_MAIN_RUN_WRITE": env_bool("VLLM_TPU_QSA_MAIN_RUN_WRITE", default=True),
+    "VLLM_TPU_QSA_MAIN_RUN_WRITE": env_bool(
+        "VLLM_TPU_QSA_MAIN_RUN_WRITE", default=True
+    ),
     "VLLM_TPU_QSA_MAIN_RUN_WRITE_MIN_TOKENS": env_nonnegative_int(
         "VLLM_TPU_QSA_MAIN_RUN_WRITE_MIN_TOKENS", 512
     ),
@@ -351,13 +359,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_TPU_QSA_PREFILL_LEAN": env_bool("VLLM_TPU_QSA_PREFILL_LEAN"),
     "VLLM_TPU_QSA_PREFILL_LEAN_WRAPPER": env_bool("VLLM_TPU_QSA_PREFILL_LEAN_WRAPPER"),
-    "VLLM_TPU_QSA_PREFILL_LIVE_MASK_PADDED": env_bool("VLLM_TPU_QSA_PREFILL_LIVE_MASK_PADDED"),
+    "VLLM_TPU_QSA_PREFILL_LIVE_MASK_PADDED": env_bool(
+        "VLLM_TPU_QSA_PREFILL_LIVE_MASK_PADDED"
+    ),
     "VLLM_TPU_QSA_PREFILL_PAGE_COPIES": env_bool("VLLM_TPU_QSA_PREFILL_PAGE_COPIES"),
     "VLLM_TPU_QSA_PREFILL_PREFIX_PAGES": env_bool("VLLM_TPU_QSA_PREFILL_PREFIX_PAGES"),
     "VLLM_TPU_QSA_PREFILL_SC_BOUNDED_COPY": env_bool(
         "VLLM_TPU_QSA_PREFILL_SC_BOUNDED_COPY", default=False
     ),
-    "VLLM_TPU_QSA_PREFILL_UNION_ALPHA": env_float("VLLM_TPU_QSA_PREFILL_UNION_ALPHA", 0.0),
+    "VLLM_TPU_QSA_PREFILL_UNION_ALPHA": env_float(
+        "VLLM_TPU_QSA_PREFILL_UNION_ALPHA", 0.0
+    ),
     "VLLM_TPU_QSA_PREFILL_UNION_CAP": env_nonnegative_int(
         "VLLM_TPU_QSA_PREFILL_UNION_CAP", 12288
     ),
@@ -368,7 +380,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "VLLM_TPU_QSA_PREFILL_UNION_COMPACT_REQS", 0
     ),
     "VLLM_TPU_QSA_PREFILL_UNION_DCP": env_bool("VLLM_TPU_QSA_PREFILL_UNION_DCP"),
-    "VLLM_TPU_QSA_PREFILL_UNION_DCP_ALPHA": env_float("VLLM_TPU_QSA_PREFILL_UNION_DCP_ALPHA", 0.6),
+    "VLLM_TPU_QSA_PREFILL_UNION_DCP_ALPHA": env_float(
+        "VLLM_TPU_QSA_PREFILL_UNION_DCP_ALPHA", 0.6
+    ),
     "VLLM_TPU_QSA_PREFILL_UNION_DCP_COST": env_str(
         "VLLM_TPU_QSA_PREFILL_UNION_DCP_COST", "0.15,2.31e-5,0.17,7.2e-3"
     ),
@@ -390,7 +404,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_QSA_PREFILL_UNION_LAZY_SHARE": env_bool(
         "VLLM_TPU_QSA_PREFILL_UNION_LAZY_SHARE"
     ),
-    "VLLM_TPU_QSA_PREFILL_UNION_LISTED": env_str("VLLM_TPU_QSA_PREFILL_UNION_LISTED", ""),
+    "VLLM_TPU_QSA_PREFILL_UNION_LISTED": env_str(
+        "VLLM_TPU_QSA_PREFILL_UNION_LISTED", ""
+    ),
     "VLLM_TPU_QSA_PREFILL_UNION_MIN_CONTEXT": env_nonnegative_int(
         "VLLM_TPU_QSA_PREFILL_UNION_MIN_CONTEXT", 32768
     ),
@@ -416,8 +432,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_QSA_TOPK_STATS": env_nonnegative_int("VLLM_TPU_QSA_TOPK_STATS", 0),
     "VLLM_TPU_QSA_VISIBLE_BYPASS": env_bool("VLLM_TPU_QSA_VISIBLE_BYPASS"),
     "VLLM_TPU_RPA_SCHEDULE_HBM": env_bool("VLLM_TPU_RPA_SCHEDULE_HBM"),
+    "VLLM_TPU_SAMPLER_CANDIDATES_ONLY": env_bool("VLLM_TPU_SAMPLER_CANDIDATES_ONLY"),
     "VLLM_TPU_SHAPE_TUNED": env_bool("VLLM_TPU_SHAPE_TUNED", default=False),
     "VLLM_TPU_SORTED_SEARCH_MASK": env_bool("VLLM_TPU_SORTED_SEARCH_MASK"),
+    "VLLM_TPU_VERIFY_FUSED": env_bool("VLLM_TPU_VERIFY_FUSED"),
+    "VLLM_TPU_VERIFY_FUSED_READ_OFFSETS": env_bool(
+        "VLLM_TPU_VERIFY_FUSED_READ_OFFSETS"
+    ),
+    "VLLM_TPU_VERIFY_ONE_DRAW": env_bool("VLLM_TPU_VERIFY_ONE_DRAW"),
 }
 
 

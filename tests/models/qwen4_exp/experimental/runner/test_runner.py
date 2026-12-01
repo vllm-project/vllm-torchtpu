@@ -45,6 +45,8 @@ NEW_METHODS = {
     "_padded_sampling_params",
     "_spec_seed_copies",
     "_precompile_spec_tail",
+    "_sample_spec_verify_fused",
+    "_precompile_verify_fused",
 }
 
 
