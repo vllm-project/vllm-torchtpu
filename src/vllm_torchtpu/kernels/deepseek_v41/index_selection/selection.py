@@ -307,7 +307,7 @@ def select_topk_indices(
     )
     if (
         width >= score_width
-        or chunk >= q.shape[0]
+        or chunk > q.shape[0]
         or q.shape[0] % chunk
         or topk > width
         or jax.default_backend() != "tpu"
