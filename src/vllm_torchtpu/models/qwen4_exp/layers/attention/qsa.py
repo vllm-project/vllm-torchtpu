@@ -185,6 +185,13 @@ class Qwen4ExpQSA(nn.Module):
         index_q = self.q_layernorm(
             index_q.reshape(-1, self.index_num_heads, self.index_head_dim)
         )
+        # The op takes per-token rows, not the table: with `tpu_rope_in_graph`
+        # the cache is an `InGraphCosSinCache`, which cannot cross `jax_op`.
+        index_cos_sin = cos_sin_cache[positions]
+        # A pooled key is rotated at the first position of its block.
+        pooled_cos_sin = cos_sin_cache[
+            (positions - (self.compress_ratio - 1)).clamp(min=0)
+        ]
         return qsa_attention(
             q=q.reshape(-1, self.num_heads, self.head_dim),
             index_q=index_q,
@@ -196,7 +203,8 @@ class Qwen4ExpQSA(nn.Module):
             block_tables=metadata.block_tables,
             main_pool=main_pool,
             index_pool=self.index_cache.kv_cache,
-            cos_sin_cache=cos_sin_cache,
+            index_cos_sin=index_cos_sin,
+            pooled_cos_sin=pooled_cos_sin,
             k_norm_weight=self.k_layernorm.weight,
             kv_scales=kv_scales,
             num_kv_heads=self.num_kv_heads,
