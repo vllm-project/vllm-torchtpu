@@ -89,10 +89,8 @@ from vllm_torchtpu.runner.tpu_runner_async_output import (
 from vllm_torchtpu.runner.vllm_v1.spec_decode.ngram_proposer import NgramProposer
 from vllm_torchtpu.spec_decode.dflash import DFlashProposer
 from vllm_torchtpu.spec_decode.dspark import DSparkProposer
-from vllm_torchtpu.spec_decode.eagle3 import (
-    Eagle3Proposer,
-    _static_shape_args,
-)
+from vllm_torchtpu.spec_decode.eagle3 import _static_shape_args
+from vllm_torchtpu.spec_decode.proposer_registry import build_draft_proposer
 from vllm_torchtpu.spec_decode.utils import (
     fit_rows,
     handoff_seed_tokens,
@@ -336,7 +334,9 @@ class Qwen38Runner(TPUModelRunner):
             elif self.speculative_config.method == "dspark":
                 self.drafter = DSparkProposer(self, self.vllm_config)
             elif self.speculative_config.use_eagle():
-                self.drafter = Eagle3Proposer(self, self.vllm_config)
+                # The MTP draft architecture builds this directory's proposer
+                # copy (registered by hooks.register_runtime).
+                self.drafter = build_draft_proposer(self, self.vllm_config)
             else:
                 raise NotImplementedError(
                     "Unsupported speculative decoding method: "
