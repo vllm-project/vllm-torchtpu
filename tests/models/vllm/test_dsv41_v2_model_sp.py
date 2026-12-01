@@ -435,7 +435,7 @@ def test_ced_dispatches_encoder_before_host_bucket_coordination(monkeypatch):
         assert all(a is b for a, b in zip(tensors, (hidden, mix, auxiliary)))
         order.append("dispatch")
 
-    def coordinate(plan, count):
+    def coordinate(plan, count, local_bucket_max):
         assert plan is None and count == 4
         order.append("coordinate")
         return plan
