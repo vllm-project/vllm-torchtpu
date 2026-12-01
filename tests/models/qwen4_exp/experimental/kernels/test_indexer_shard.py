@@ -140,7 +140,9 @@ def test_sharded_decode_matches_replicated(
     monkeypatch.setattr(pooled_qsa, "decode_query_chunk_size", lambda pages: 4)
     monkeypatch.setattr(pooled_qsa, "DECODE_QUERY_BLOCK", query_block)
     monkeypatch.setattr(pooled_qsa, "DECODE_KV_BLOCK", kv_block)
-    monkeypatch.setattr(pooled_qsa, "DECODE_SINGLE_KV_BLOCK", single_kv_block)
+    monkeypatch.setitem(
+        pooled_qsa._OPTIONS, "VLLM_TPU_QSA_DECODE_SINGLE_KV_BLOCK", single_kv_block
+    )
     max_query_len = max(q_lens)
     expected = select(args, max_query_len=max_query_len)
     candidates, actual = sharded(args, size, max_query_len=max_query_len)

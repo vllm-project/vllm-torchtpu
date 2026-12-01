@@ -57,6 +57,12 @@ _OPTIONS = {
     "VLLM_TPU_QSA_DCP_SPLIT_LSE": False,
     # Mixed steps move the decode prefix with dynamic slices, not row gathers.
     "VLLM_TPU_QSA_PREFIX_SLICE": False,
+    # Decode fetch set (served reference flags, on at c16+): one schedule
+    # for every head slot, lean / fast KV fetches, per-layer slot reads.
+    "VLLM_TPU_QSA_DECODE_SHARED_SCHEDULE": False,
+    "VLLM_TPU_QSA_DECODE_LEAN_FETCH": False,
+    "VLLM_TPU_QSA_DECODE_SLOT_READ": False,
+    "VLLM_TPU_QSA_DECODE_FAST_FETCH": False,
 }
 
 
@@ -422,12 +428,18 @@ def decode_attention(
     on the step's lengths and that configuration, so XLA computes it once per
     step instead of once per slot; RPA also skips its empty mixed-sequence
     pass. Where RPA reads each layer's own head slot (slot reads) every layer
-    already launches one KV head and nothing is padded.
+    already launches one KV head and nothing is padded. Both, and the lean /
+    fast KV fetches, are the served reference flags of the same names (`_OPTIONS`).
     """
+    shared = _OPTIONS["VLLM_TPU_QSA_DECODE_SHARED_SCHEDULE"]
+    slot_read = _OPTIONS["VLLM_TPU_QSA_DECODE_SLOT_READ"]
     trailing = 0
-    if cache.ndim == 5 and not slot_readable(cache, kv_heads, kv_head_offset):
+    if shared and cache.ndim == 5:
         trailing = cache.shape[2] * cache.shape[3] // 2 - kv_head_offset - kv_heads
-    if trailing <= 0 or q.shape[1] % kv_heads:
+    if slot_read and slot_readable(cache, kv_heads, kv_head_offset):
+        # Every layer already launches one KV head (slot reads); no padding.
+        trailing = 0
+    if not shared or trailing <= 0 or q.shape[1] % kv_heads:
         trailing = 0
     pad = ((0, 0), (0, trailing * (q.shape[1] // kv_heads)), (0, 0))
     options = dict(
@@ -435,11 +447,15 @@ def decode_attention(
         ratio=ratio,
         k_scale=k_scale,
         v_scale=v_scale,
-        decode_only=True,
-        lean_fetch=True,
-        slot_read=True,
-        fast_fetch=True,
     )
+    if shared:
+        options["decode_only"] = True
+    if _OPTIONS["VLLM_TPU_QSA_DECODE_LEAN_FETCH"]:
+        options["lean_fetch"] = True
+    if slot_read:
+        options["slot_read"] = True
+    if _OPTIONS["VLLM_TPU_QSA_DECODE_FAST_FETCH"]:
+        options["fast_fetch"] = True
     if kv_head_offset:
         options["kv_head_offset"] = kv_head_offset
     if _OPTIONS["VLLM_TPU_QSA_DECODE_COMPACT_SCHEDULE"]:

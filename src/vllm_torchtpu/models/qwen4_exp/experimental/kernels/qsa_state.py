@@ -42,7 +42,9 @@ def read_ring_and_tags(
     tokens = ring_tokens + tag_tokens
     payload = tuple(pool.shape[2:])
     lanes = pool.shape[-1]
-    batch = get_ring_tag_dma_batch(count)
+    batch = get_ring_tag_dma_batch(
+        pool, count, ring_elements=ring_elements, tag_elements=tag_elements
+    )
 
     def kernel(indices, source, ring_out, tags_out, staged, semaphores):
         first = pl.program_id(0) * batch
@@ -104,7 +106,9 @@ def write_ring_and_tags(
     assert tokens <= pool.shape[1]
     payload = tuple(pool.shape[2:])
     lanes = pool.shape[-1]
-    batch = get_ring_tag_dma_batch(count)
+    batch = get_ring_tag_dma_batch(
+        pool, count, ring_elements=ring_elements, tag_elements=tag_elements
+    )
     ring = jnp.pad(ring, ((0, 0), (0, ring_rows * lanes - ring_elements))).reshape(
         count, ring_rows, lanes
     )

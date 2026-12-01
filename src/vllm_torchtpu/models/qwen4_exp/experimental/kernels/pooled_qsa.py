@@ -82,17 +82,20 @@ _OPTIONS = {
     "VLLM_TPU_QSA_DECODE_POOL_PAGE_TABLE": False,
     "VLLM_TPU_QSA_INDEXER_SC_BOUNDED_COPY": False,
     "VLLM_TPU_QSA_PREFILL_SC_BOUNDED_COPY": False,
+    # Served reference flags (on at c16+): the one-token decode KV block and
+    # request-row-owned ring rows.
+    "VLLM_TPU_QSA_DECODE_SINGLE_KV_BLOCK": 256,
+    "VLLM_TPU_QSA_RING_SELECT": False,
 }
 
 
 # Smallest step the run-based compressed-key writer serves.
 COMPRESSED_RUN_WRITE_MIN_TOKENS = 512
-# Shared-stream decode/verify indexer tiles: query rows per block, compressed
-# keys per KV block, and the KV block of the one-token decode pass on steps
-# whose requests carry one token (3328 = 8 x 13 x 32 keys: whole pool pages).
+# Shared-stream decode/verify indexer tiles: query rows per block and
+# compressed keys per KV block (3328 = 8 x 13 x 32 keys: whole pool pages);
+# the one-token decode pass takes VLLM_TPU_QSA_DECODE_SINGLE_KV_BLOCK.
 DECODE_QUERY_BLOCK = 4
 DECODE_KV_BLOCK = 3328
-DECODE_SINGLE_KV_BLOCK = 1024
 
 
 def configure(**options) -> None:
@@ -1466,10 +1469,14 @@ def _select_blocks(
     # carry one token (MTP draft rows, plain decode). On verify steps the
     # one-token decode passes are empty and a larger block makes them
     # slower, so they keep the 256-key block.
-    decode_kv_block = DECODE_SINGLE_KV_BLOCK if len(query) <= len(context) else 256
+    decode_kv_block = (
+        _OPTIONS["VLLM_TPU_QSA_DECODE_SINGLE_KV_BLOCK"]
+        if len(query) <= len(context)
+        else 256
+    )
     for name, block in (
         ("DECODE_KV_BLOCK", kv_block),
-        ("DECODE_SINGLE_KV_BLOCK", decode_kv_block),
+        ("VLLM_TPU_QSA_DECODE_SINGLE_KV_BLOCK", decode_kv_block),
     ):
         if block < rows or block % 128 or block % rows:
             raise ValueError(
@@ -1634,7 +1641,7 @@ def qsa_cache_writes(
         norm_eps,
         rotary_dim,
         # Request row r reads and writes ring row r (slots is r or -1).
-        rows_are_slots=True,
+        rows_are_slots=_OPTIONS["VLLM_TPU_QSA_RING_SELECT"],
     )
     ids = jnp.where(active, ring_ids, 0)
     pool = write_compressed(

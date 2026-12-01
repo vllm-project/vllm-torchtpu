@@ -116,12 +116,48 @@ def test_bind_sets_value_and_kernel_options(monkeypatch):
         assert plan.value("VLLM_TPU_QSA_MAIN_KV_DCP") == 0
         served = plan.bind(_config())
         assert configured == [small, served]
+        # Served reference semantics: unset -> its default, set -> the value.
+        assert plan.value("VLLM_TPU_QSA_MAIN_KV_DCP") == 0
+        monkeypatch.setenv("VLLM_TPU_QSA_MAIN_KV_DCP", "2")
         assert plan.value("VLLM_TPU_QSA_MAIN_KV_DCP") == 2
         assert plan.value("QWEN4_EXP_PACK_MAIN_KV") is True
         assert plan.compile_key_factors() == {
             "model_plan": served,
             "model_plan_features": plan.features(served),
         }
+    finally:
+        plan.unbind()
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [(None, 256), ("", 256), ("1024", 1024)],
+)
+def test_reference_env_features_follow_its_parse(monkeypatch, raw, expected):
+    name = "VLLM_TPU_QSA_DECODE_SINGLE_KV_BLOCK"
+    if raw is None:
+        monkeypatch.delenv(name, raising=False)
+    else:
+        monkeypatch.setenv(name, raw)
+    assert plan.features()[name] == expected
+    assert plan.features(plan.resolve_plan(_config()))[name] == expected
+
+
+def test_reference_env_bool_rejects_typos(monkeypatch):
+    monkeypatch.setenv("VLLM_TPU_QSA_DECODE_FAST_FETCH", "maybe")
+    with pytest.raises(ValueError, match="VLLM_TPU_QSA_DECODE_FAST_FETCH"):
+        plan.features()
+
+
+def test_ple_cpu_offload_follows_the_engram_config(monkeypatch):
+    monkeypatch.setattr(plan, "configure_kernels", lambda p=None: None)
+    cfg = _config()
+    try:
+        plan.bind(cfg)
+        assert plan.value("PLE_CPU_OFFLOAD") is False
+        cfg.additional_config["qwen4_exp"] = {"engram_config": {"cpu_offload": True}}
+        plan.bind(cfg)
+        assert plan.value("PLE_CPU_OFFLOAD") is True
     finally:
         plan.unbind()
 
@@ -158,6 +194,7 @@ def test_configure_kernels_hands_each_module_its_features(monkeypatch):
             }
         },
     )
+    monkeypatch.setenv("VLLM_TPU_QSA_MAIN_KV_DCP", "2")
     served = plan.resolve_plan(_config())
     plan.configure_kernels(served)
     feats = plan.features(served)
@@ -170,8 +207,8 @@ def test_configure_kernels_hands_each_module_its_features(monkeypatch):
 
 # Reads that stay, each a deployment / platform fact, not an optimization switch.
 _ALLOWED = {
-    "plan.py": "the model_plan profile is the one switch",
-    "hooks.py": "migration selector (owner dongruizi, until qwen4_exp retires)",
+    "plan.py": "the model_plan profile and the served reference flags",
+    "config.py": "tpu_cpu_pinning additional_config default (#2608)",
     "hyperconnection.py": "LIBTPU_INIT_ARGS SparseCore AG offload guard",
     "moe_decode.py": "stands down for the shared fused MoE decode",
     "kernels/streamindex_topk/streamindex_topk.py": "Raiden GLM admission helper",

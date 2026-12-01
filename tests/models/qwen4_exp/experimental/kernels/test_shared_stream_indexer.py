@@ -292,11 +292,13 @@ def test_shared_stream_lowers_to_one_query_block_per_request(
 
 @pytest.mark.parametrize("tokens,expect", [(32, 32), (64, 8)])
 def test_single_token_block_only_on_single_token_steps(monkeypatch, tokens, expect):
-    """DECODE_SINGLE_KV_BLOCK sizes the one-token decode pass on steps of at
-    most one token per request; verify steps keep 256 keys."""
+    """VLLM_TPU_QSA_DECODE_SINGLE_KV_BLOCK (served 1024) sizes the one-token
+    decode pass on steps of at most one token per request; verify steps keep
+    256 keys."""
     info = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
     monkeypatch.setattr(pltpu, "get_tpu_info", lambda: info)
     monkeypatch.setattr(pooled_qsa, "DECODE_KV_BLOCK", 1024)
+    monkeypatch.setitem(pooled_qsa._OPTIONS, "VLLM_TPU_QSA_DECODE_SINGLE_KV_BLOCK", 1024)
     shape = jax.ShapeDtypeStruct
     args = (
         shape((tokens, 4, 128), jnp.bfloat16),

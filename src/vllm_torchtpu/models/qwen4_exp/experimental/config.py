@@ -202,8 +202,9 @@ def native_cache_capacity(cfg, specs=None):
     # One null block is reserved by the scheduler's pool.
     pages = 1 + cfg.scheduler_config.max_num_seqs * blocks_per_request
     bytes_per_block = get_qsa_kv_cache_bytes_per_block(groups, cfg)
-    # The plan's pool budget; 0 leaves the pool uncapped.
-    max_pool_bytes = int(plan.value("QWEN4_EXP_MAX_POOL_BYTES"))
+    # QWEN4_EXP_MAX_POOL_BYTES (unset -> 48 GiB); 0 leaves it uncapped.
+    max_pool_bytes = plan.value("QWEN4_EXP_MAX_POOL_BYTES")
+    max_pool_bytes = 48 * 1024**3 if max_pool_bytes is None else int(max_pool_bytes)
     if bytes_per_block > 0 and max_pool_bytes > 0:
         max_pages = max_pool_bytes // bytes_per_block
         if max_pages > 1:
@@ -249,7 +250,7 @@ def pooled_pool_blocks(
     """
     headroom = POOL_HEADROOM_BYTES
     budget = min(cap_available, physical_available) - headroom
-    cap = int(plan.value("QWEN4_EXP_MAX_POOL_BYTES"))
+    cap = int(plan.value("QWEN4_EXP_MAX_POOL_BYTES") or 0)
     if cap > 0:
         budget = min(budget, cap)
     blocks = max(0, budget) // bytes_per_block
