@@ -220,7 +220,7 @@ if TYPE_CHECKING:
     VLLM_TPU_STALL_WATCHDOG_S: float = 0.0
     VLLM_TPU_LOOP_LAG_WATCHDOG_S: float = 30.0
     VLLM_TPU_FREEZE_PYSPY_S: float = 120.0
-    VLLM_TPU_KV_BUDGET_PIN_TOLERANCE: float = 0.01
+    VLLM_TPU_KV_BUDGET_PIN_TOLERANCE: float = 0.0
     VLLM_TPU_QSA_DCP_FINE_PREFIX: bool = False
     VLLM_TPU_QSA_DCP_FINE_PREFIX_SEQ_TAIL: bool = False
     VLLM_TPU_QSA_DCP_FINE_PREFIX_CONNECTOR: bool = False
@@ -1402,9 +1402,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # recorded (under VLLM_CACHE_ROOT) when it fits and is within this
     # fraction of the measured budget, so the KV block count, and with it the
     # backbone compile hash, is stable across restarts and a restored compile
-    # cache is actually read. 0 disables (see worker/kv_budget_pin.py).
+    # cache is actually read. 0 disables. Unset: the additional_config
+    # tpu_kv_budget_pin_tolerance value, default 0 (worker/kv_budget_pin.py).
     "VLLM_TPU_KV_BUDGET_PIN_TOLERANCE": env_float(
-        "VLLM_TPU_KV_BUDGET_PIN_TOLERANCE", 0.01
+        "VLLM_TPU_KV_BUDGET_PIN_TOLERANCE", 0.0
     ),
     # With blocks split over ranks inside the model (Qwen3.8's main-KV DCP):
     # prefix-cache hits at the hash unit (B) instead of the D*B scheduler block,

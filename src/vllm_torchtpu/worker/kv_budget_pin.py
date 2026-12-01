@@ -42,6 +42,21 @@ logger = init_logger(__name__)
 
 _SUBDIR = "kv_budget_pin"
 
+# `--additional-config` key: the default tolerance when
+# VLLM_TPU_KV_BUDGET_PIN_TOLERANCE is not set (a model config hook may set
+# it). Off (0.0) when neither is set. It only picks between two nearly equal
+# budgets, so it is left out of the compile cache key.
+KEY = "tpu_kv_budget_pin_tolerance"
+_ENV = "VLLM_TPU_KV_BUDGET_PIN_TOLERANCE"
+
+
+def tolerance(vllm_config: VllmConfig) -> float:
+    """The env value when set, else ``additional_config[KEY]``, else 0."""
+    if _ENV in os.environ:
+        return float(envs.VLLM_TPU_KV_BUDGET_PIN_TOLERANCE)
+    additional_config = getattr(vllm_config, "additional_config", None) or {}
+    return float(additional_config.get(KEY, 0.0))
+
 
 def _pin_dir() -> Path:
     import vllm.envs as vllm_envs
@@ -76,10 +91,10 @@ def pin_kv_budget(vllm_config: VllmConfig, measured: int, write: bool) -> int:
     `measured` is this rank's budget before the cross-rank minimum; pinning
     it there keeps ranks consistent, since the minimum is taken afterwards.
     `write` records the chosen budget (one rank per host is enough).
-    Disabled with VLLM_TPU_KV_BUDGET_PIN_TOLERANCE=0.
+    Off unless `tolerance(vllm_config)` is positive.
     """
-    tolerance = envs.VLLM_TPU_KV_BUDGET_PIN_TOLERANCE
-    if tolerance <= 0 or measured <= 0:
+    tol = tolerance(vllm_config)
+    if tol <= 0 or measured <= 0:
         return measured
     try:
         key = pin_key(vllm_config)
@@ -91,7 +106,7 @@ def pin_kv_budget(vllm_config: VllmConfig, measured: int, write: bool) -> int:
         logger.warning("KV budget pin unavailable: %s", e)
         return measured
 
-    chosen = choose_budget(measured, recorded, tolerance)
+    chosen = choose_budget(measured, recorded, tol)
     logger.info(
         "KV budget pin %s: measured=%d recorded=%s -> using %d (%s)",
         key,

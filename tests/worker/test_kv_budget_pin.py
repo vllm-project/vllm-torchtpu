@@ -37,12 +37,10 @@ def test_choose_budget(measured, recorded, tol, expected):
 
 
 def test_pin_roundtrip_stabilizes_budget(tmp_path, monkeypatch):
+    monkeypatch.delenv("VLLM_TPU_KV_BUDGET_PIN_TOLERANCE", raising=False)
     monkeypatch.setattr(pin, "_pin_dir", lambda: tmp_path)
     monkeypatch.setattr(pin, "pin_key", lambda cfg: "k1")
-    monkeypatch.setattr(
-        pin.envs, "VLLM_TPU_KV_BUDGET_PIN_TOLERANCE", 0.01, raising=False
-    )
-    cfg = SimpleNamespace()
+    cfg = SimpleNamespace(additional_config={pin.KEY: 0.01})
     first = pin.pin_kv_budget(cfg, 100 * GIB, write=True)
     assert first == 100 * GIB
     # Next start measures a bit more: the recorded budget is reused.
@@ -58,8 +56,19 @@ def test_pin_roundtrip_stabilizes_budget(tmp_path, monkeypatch):
 def test_pin_disabled(tmp_path, monkeypatch):
     monkeypatch.setattr(pin, "_pin_dir", lambda: tmp_path)
     monkeypatch.setattr(pin, "pin_key", lambda cfg: "k1")
+    monkeypatch.delenv("VLLM_TPU_KV_BUDGET_PIN_TOLERANCE", raising=False)
+    cfg = SimpleNamespace(additional_config={})
+    assert pin.pin_kv_budget(cfg, 5 * GIB, write=True) == 5 * GIB
+    assert not list(tmp_path.iterdir())
+
+
+def test_tolerance_env_overrides_config(monkeypatch):
+    cfg = SimpleNamespace(additional_config={pin.KEY: 0.01})
+    monkeypatch.delenv("VLLM_TPU_KV_BUDGET_PIN_TOLERANCE", raising=False)
+    assert pin.tolerance(cfg) == 0.01
+    assert pin.tolerance(SimpleNamespace(additional_config={})) == 0.0
+    monkeypatch.setenv("VLLM_TPU_KV_BUDGET_PIN_TOLERANCE", "0")
     monkeypatch.setattr(
         pin.envs, "VLLM_TPU_KV_BUDGET_PIN_TOLERANCE", 0.0, raising=False
     )
-    assert pin.pin_kv_budget(SimpleNamespace(), 5 * GIB, write=True) == 5 * GIB
-    assert not list(tmp_path.iterdir())
+    assert pin.tolerance(cfg) == 0.0
