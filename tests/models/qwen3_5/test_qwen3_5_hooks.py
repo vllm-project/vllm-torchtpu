@@ -162,6 +162,32 @@ def test_kv_producer_gets_a_128_token_prefix_match_unit():
     assert cfg.cache_config.prefix_match_unit == 128
 
 
+class _InfoLines:
+    """Stands in for the hook's logger and keeps each INFO line, formatted."""
+
+    def __init__(self):
+        self.lines: list[str] = []
+
+    def info(self, msg, *args):
+        self.lines.append(msg % args)
+
+
+def test_the_applied_unit_is_logged(monkeypatch):
+    log = _InfoLines()
+    monkeypatch.setattr(hooks, "logger", log)
+    _run_hook(_measured_prefill_leg())
+    applied = [line for line in log.lines if "set to 128" in line]
+    assert len(applied) == 1
+    assert "GDN internal prefill checkpoints are off" in applied[0]
+
+
+def test_an_explicit_unit_logs_nothing(monkeypatch):
+    log = _InfoLines()
+    monkeypatch.setattr(hooks, "logger", log)
+    _run_hook(_measured_prefill_leg(prefix_match_unit=256))
+    assert not log.lines
+
+
 @pytest.mark.parametrize("kv_role", ["kv_consumer", None, "kv_both"])
 def test_other_roles_keep_the_default_prefix_match_unit(kv_role):
     cfg = _run_hook(_vllm_config(kv_role=kv_role))
@@ -463,7 +489,7 @@ def _leg_config(leg: dict) -> SimpleNamespace:
     args = leg["serve_args"]
     transfer = _flag(args, "--kv-transfer-config", None)
     explicit = _flag(args, "--kv-cache-memory-bytes", None)
-    return _vllm_config(
+    cfg = _vllm_config(
         kv_role=None if transfer is None else json.loads(transfer)["kv_role"],
         kv_cache_memory_bytes=None if explicit is None else int(explicit),
         tp=int(_flag(args, "--tensor-parallel-size", "1")),
@@ -474,6 +500,34 @@ def _leg_config(leg: dict) -> SimpleNamespace:
         ep="--enable-expert-parallel" in args,
         max_num_seqs=int(_flag(args, "--max-num-seqs", None)),
     )
+    cfg.cache_config.mamba_cache_mode = _flag(args, "--mamba-cache-mode", "none")
+    cfg.cache_config.mamba_block_size = int(_flag(args, "--block-size", None))
+    return cfg
+
+
+@pytest.mark.parametrize("path", POINTS, ids=lambda p: p.stem)
+def test_measured_prefill_legs_run_without_the_gdn_prefill_checkpoint(
+    path, monkeypatch
+):
+    """The 128-token unit is finer than a measured prefill leg's logical Mamba
+    block (the pool can only raise the leg's --block-size, to the GDN state
+    fit), so on these legs it turns off main's GDN internal prefill
+    checkpoints, which the compile-cache key hashes. The same leg with the
+    unit unset, as main leaves it, keeps them."""
+    from vllm_torchtpu.gdn_pool_layout import prefill_checkpoint_enabled
+
+    with path.open() as f:
+        leg = yaml.safe_load(f)["legs"]["prefill"]
+    for name, value in leg["env"].items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.delenv("TPU_GDN_PREFILL_CHECKPOINT", raising=False)
+    cfg = _leg_config(leg)
+    assert cfg.cache_config.mamba_cache_mode == "align"
+    assert cfg.cache_config.prefix_match_unit is None
+    assert prefill_checkpoint_enabled(cfg)
+    _run_hook(cfg)
+    assert cfg.cache_config.prefix_match_unit == 128
+    assert not prefill_checkpoint_enabled(cfg)
 
 
 @pytest.mark.parametrize("path", POINTS, ids=lambda p: p.stem)

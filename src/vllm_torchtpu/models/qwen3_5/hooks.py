@@ -30,7 +30,13 @@ entries (``validation/``). Every other engine keeps main's behaviour.
 - ``prefix_match_unit``: 128 tokens on a prefill (``kv_producer``) leg
   without prefill or decode context parallelism (the entries' PP8 prefill
   legs). Every other engine keeps the unit unset, so a PCP prefill leg
-  resolves its hash block size from its KV cache groups.
+  resolves its hash block size from its KV cache groups. The unit is finer
+  than these legs' logical Mamba block, so it turns off main's GDN internal
+  prefill checkpoints on them (``gdn_pool_layout.prefill_checkpoint_enabled``,
+  ``TPU_GDN_PREFILL_CHECKPOINT``), and with them the checkpoint operands of
+  the compiled GDN programs, so their compile-cache key differs from an
+  engine with the unit unset. The unit was measured on a tree that had no
+  such checkpoints. Pass ``--prefix-match-unit`` to choose another unit.
 """
 
 from __future__ import annotations
@@ -110,6 +116,12 @@ def _apply_prefix_match_unit(vllm_config: VllmConfig, calibrated: bool) -> None:
         )
         return
     cache_config.prefix_match_unit = 128
+    logger.info(
+        "Qwen3.5 prefix_match_unit set to 128 on this prefill leg (calibrated "
+        "checkpoint and device, pcp=1, dcp=1). It is finer than the leg's "
+        "logical Mamba block, so GDN internal prefill checkpoints are off on "
+        "this leg; pass --prefix-match-unit to choose another unit."
+    )
 
 
 def apply_serving_defaults(vllm_config: VllmConfig) -> None:
