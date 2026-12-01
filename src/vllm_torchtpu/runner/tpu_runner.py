@@ -9603,6 +9603,10 @@ class TPUModelRunner(GPUModelRunner):
         finally:
             cc.cache_dir = saved_cache_dir
 
+    def _on_dynamo_reset(self) -> None:
+        """Hook: profile_run just called `torch._dynamo.reset()`. A subclass
+        drops whatever holds on to the graphs that reset dropped."""
+
     def profile_run(
         self,
         num_tokens: int,
@@ -9651,6 +9655,7 @@ class TPUModelRunner(GPUModelRunner):
             cc.cache_dir, cc.local_cache_dir = saved_cache
             cc.compile_sizes = saved_sizes
             torch._dynamo.reset()
+            self._on_dynamo_reset()
             synchronize_device()
 
             # Sampling subgraphs (Phase A) — uses the restored cache_dir.
