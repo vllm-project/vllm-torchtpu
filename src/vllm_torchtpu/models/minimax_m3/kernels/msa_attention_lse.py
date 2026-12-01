@@ -2677,6 +2677,67 @@ def k19_levers(spec: str | None = None) -> frozenset:
     return frozenset({"k19"} | {"k19:" + x for x in levers})
 
 
+K23_ENV = "TPU_MINIMAX_M3_MSA_PREFILL_K23"
+# K23 levers ("+"-separated), default off, of the 4-bit head-parallel prefill
+# calls with a page cache that run K19 "pq" (block_q 4: one group a tile, four
+# tiles a body at the widest one's width):
+#   srt<N>: grid steps of N tiles (a multiple of 4, default 16) whose groups
+#     run in descending page-count order, so each body of four tiles holds
+#     tiles of similar unions and pads fewer score columns (a body costs per
+#     column of its widest tile). Tiles find their rows from their meta word,
+#     so only the order of the step's meta and count words changes. f32
+#     rounding apart (a tile's width, so its K1 split chunks, may change).
+#   w4: head-parallel calls run widths 4, 8, ..., 60 (`K16_HP_WIDTHS`) when
+#     TPU_MINIMAX_M3_DCP_HP_PREFILL_CONFIG gives none (as K16 "w4"): bodies
+#     pad to the next multiple of 4 pages instead of 8 (above 16).
+_K23_DEFAULT = "srt16+w4"
+
+
+def k23_levers(spec: str | None = None) -> frozenset:
+    """TPU_MINIMAX_M3_MSA_PREFILL_K23 (or `spec`; read when a program is
+    traced): empty when unset or "0", else ``{"k23", "k23:<lever>"...}``."""
+    if spec is None:
+        spec = os.environ.get(K23_ENV, "0")
+    spec = spec.strip()
+    if spec in ("", "0"):
+        return frozenset()
+    if spec == "1":
+        spec = _K23_DEFAULT
+    levers = {x.strip() for x in spec.split("+") if x.strip()}
+    for x in levers:
+        if x != "w4" and not re.fullmatch(r"srt\d*", x):
+            raise ValueError(f"{K23_ENV}={spec!r}: unknown lever {x!r}")
+        if x.startswith("srt") and x != "srt" and (int(x[3:]) < 4 or int(x[3:]) % 4):
+            raise ValueError(f"{K23_ENV}={spec!r}: {x!r} needs a multiple of 4")
+    _proof(K23_ENV, f"MSA prefill attention K23 levers {sorted(levers)}")
+    return frozenset({"k23"} | {"k23:" + x for x in levers})
+
+
+def _k23_sort_window() -> int:
+    """K23 "srt<N>": the tiles of a sorted grid step (0 when off)."""
+    for x in k23_levers():
+        if x.startswith("k23:srt"):
+            return int(x[7:] or 16)
+    return 0
+
+
+def _sort_step_groups(packed, union_len: int, num_groups: int, tiles_per_step: int):
+    """`_packed_work` rows with each grid step's meta and count words in
+    descending count order (ties keep their order). Only for calls whose
+    tiles hold one group each, so a step's groups are its tiles'."""
+    calls = packed.shape[0]
+    meta = packed[:, union_len : union_len + num_groups]
+    count = packed[:, union_len + num_groups : union_len + 2 * num_groups]
+    shape = (calls, num_groups // tiles_per_step, tiles_per_step)
+    order = jnp.argsort(-count.reshape(shape), axis=-1, stable=True)
+    meta = jnp.take_along_axis(meta.reshape(shape), order, -1).reshape(calls, -1)
+    count = jnp.take_along_axis(count.reshape(shape), order, -1).reshape(calls, -1)
+    return jnp.concatenate(
+        [packed[:, :union_len], meta, count, packed[:, union_len + 2 * num_groups :]],
+        axis=1,
+    )
+
+
 def _bitonic_sort_flat(x, payload=None):
     """``x [R, 128]`` sorted ascending in row-major order (``R * 128`` a power
     of two) by a bitonic network: lane rolls for partners under 128 apart,
@@ -3265,6 +3326,24 @@ def _chunked_call(
             page_cache_tile_pages,
         )
     )
+    # K23 "srt<N>": cached K19 "pq" calls (one group a tile) take N tiles a
+    # grid step, their groups in descending page-count order.
+    sort_window = _k23_sort_window() if cache_size and not decode else 0
+    groups_per_tile = msa_attention._groups_per_tile(
+        block_q, selected.shape[2], pages_per_step
+    )
+    if not (
+        sort_window
+        and not use_plan
+        and groups_per_tile == 1
+        and "k19:pq" in k19_levers()
+        and num_tiles % sort_window == 0
+        and (sort_window * block_q) % align == 0
+    ):
+        sort_window = 0
+    if sort_window:
+        _proof(K23_ENV + ":srt", f"MSA prefill grid steps of {sort_window} tiles, count-sorted")
+        tiles_per_step = sort_window
     if use_plan:
         # K19 "pk": work list and page cache table from one Pallas kernel.
         packed, offsets = _packed_plan(
@@ -3289,6 +3368,10 @@ def _chunked_call(
         packed, _ = _packed_work(
             keys, block_q, pages_per_step, tiles_per_step=tiles_per_step
         )
+        if sort_window:
+            packed = _sort_step_groups(
+                packed, num_tiles * pages_per_step, num_tiles, tiles_per_step
+            )
     if use_plan:
         pass
     elif cache_size:
