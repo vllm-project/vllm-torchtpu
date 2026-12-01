@@ -56,7 +56,9 @@ DEFAULT_LARGE_BLOCK_Q = 512
 # maximum is one dot, whatever the grid).
 LARGE_PAGES_PER_STEP_ENV = "TPU_MINIMAX_M3_INDEXER_LARGE_PAGES_PER_STEP"
 DEFAULT_PAGES_PER_STEP = int(
-    os.environ.get(LARGE_PAGES_PER_STEP_ENV, "32")  # experimental-env-read: served reference flags  # noqa: E501
+    os.environ.get(  # experimental-env-read: served reference flags
+        LARGE_PAGES_PER_STEP_ENV, "32"
+    )  # experimental-env-read: served reference flags  # noqa: E501
 )  # experimental-env-read: served reference flags  # noqa: E501
 if DEFAULT_PAGES_PER_STEP <= 0 or DEFAULT_PAGES_PER_STEP % 32:
     raise ValueError(
@@ -103,7 +105,8 @@ _FP8_Q_MAX = 256.0
 
 def fp8_queries_enabled() -> bool:
     return (
-        os.environ.get(INDEXER_V2_ENV, "0") == "1"  # experimental-env-read: served reference flags  # noqa: E501
+        os.environ.get(INDEXER_V2_ENV, "0")  # experimental-env-read: served reference flags  # noqa: E501
+        == "1"  # experimental-env-read: served reference flags  # noqa: E501
     )  # experimental-env-read: served reference flags  # noqa: E501
 
 

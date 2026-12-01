@@ -41,7 +41,10 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-from vllm_torchtpu.kernels.megablox.gmm_v2 import apply_act_fn, interleave_lane
+from vllm_torchtpu.models.minimax_m3.experimental.kernels.megablox.gmm_v2 import (
+    apply_act_fn,
+    interleave_lane,
+)
 
 _QUANT_BLOCK = 128
 _NUM_BUFFERS = 3

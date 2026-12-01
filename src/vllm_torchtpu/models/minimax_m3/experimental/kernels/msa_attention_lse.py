@@ -54,7 +54,9 @@ _STEP_WIDTHS = (4, 8, 16, 24, 32, 48)
 # instead of the full 16: a quarter fewer score columns for those groups.
 PREFILL_STEP_WIDTHS = (
     (4, 8, 12)
-    if os.environ.get("TPU_MINIMAX_M3_MSA_PREFILL_WIDTH12", "0")  # experimental-env-read: served reference flags  # noqa: E501
+    if os.environ.get(  # experimental-env-read: served reference flags
+        "TPU_MINIMAX_M3_MSA_PREFILL_WIDTH12", "0"
+    )  # experimental-env-read: served reference flags  # noqa: E501
     == "1"  # experimental-env-read: served reference flags  # noqa: E501
     else _STEP_WIDTHS
 )
@@ -80,7 +82,9 @@ if os.environ.get(  # experimental-env-read: served reference flags
 # (`_page_cache`). A call with more distinct pages, or a tile union over
 # `PAGE_CACHE_TILE_PAGES`, streams per group as before, in the same kernel.
 PREFILL_PAGE_CACHE_SLOTS = int(
-    os.environ.get("TPU_MINIMAX_M3_MSA_PREFILL_PAGE_CACHE", "0")  # experimental-env-read: served reference flags  # noqa: E501
+    os.environ.get(  # experimental-env-read: served reference flags
+        "TPU_MINIMAX_M3_MSA_PREFILL_PAGE_CACHE", "0"
+    )  # experimental-env-read: served reference flags  # noqa: E501
     or 0  # experimental-env-read: served reference flags  # noqa: E501
 )
 # Tile unions past this many pages make a call stream (only this many entries of
@@ -88,7 +92,9 @@ PREFILL_PAGE_CACHE_SLOTS = int(
 # of tiles pass 32, so nearly every 2,048-token call has one:
 # TPU_MINIMAX_M3_MSA_PREFILL_PAGE_CACHE_TILE_PAGES=64 keeps those calls cached.
 PAGE_CACHE_TILE_PAGES = int(
-    os.environ.get("TPU_MINIMAX_M3_MSA_PREFILL_PAGE_CACHE_TILE_PAGES", "32")  # experimental-env-read: served reference flags  # noqa: E501
+    os.environ.get(  # experimental-env-read: served reference flags
+        "TPU_MINIMAX_M3_MSA_PREFILL_PAGE_CACHE_TILE_PAGES", "32"
+    )  # experimental-env-read: served reference flags  # noqa: E501
     or 32  # experimental-env-read: served reference flags  # noqa: E501
 )
 # With TPU_MINIMAX_M3_MSA_PREFILL_PAGE_CACHE_BF16=1 (and a page cache), the
@@ -96,7 +102,9 @@ PAGE_CACHE_TILE_PAGES = int(
 # second VMEM cache (64 KB a slot), so a group reads bf16 rows instead of
 # unpacking each page again for every tile that holds it (~17 tiles a page).
 PREFILL_PAGE_CACHE_BF16 = (
-    os.environ.get("TPU_MINIMAX_M3_MSA_PREFILL_PAGE_CACHE_BF16", "0")  # experimental-env-read: served reference flags  # noqa: E501
+    os.environ.get(  # experimental-env-read: served reference flags
+        "TPU_MINIMAX_M3_MSA_PREFILL_PAGE_CACHE_BF16", "0"
+    )  # experimental-env-read: served reference flags  # noqa: E501
     == "1"  # experimental-env-read: served reference flags  # noqa: E501
 )
 # With TPU_MINIMAX_M3_MSA_PREFILL_ROW_SPLIT=<n> (1 = off), prefill-sized calls
@@ -108,17 +116,21 @@ PREFILL_PAGE_CACHE_BF16 = (
 # union. Not bitwise: a row's scores then sit in other columns of the step, so
 # sums over them may round in another order.
 PREFILL_BLOCK_Q = int(
-    os.environ.get("TPU_MINIMAX_M3_MSA_PREFILL_BLOCK_Q", "0") or 0  # experimental-env-read: served reference flags  # noqa: E501
+    os.environ.get("TPU_MINIMAX_M3_MSA_PREFILL_BLOCK_Q", "0")  # experimental-env-read: served reference flags  # noqa: E501
+    or 0  # experimental-env-read: served reference flags  # noqa: E501
 )  # experimental-env-read: served reference flags  # noqa: E501
 # TPU_MINIMAX_M3_MSA_PREFILL_PAGES_PER_STEP=<n> (default 16): pages a prefill
 # group holds (a tile's union runs in ceil(union / n) groups). Not bitwise
 # when it changes how a tile's pages split into groups.
 PREFILL_PAGES_PER_STEP = int(
-    os.environ.get("TPU_MINIMAX_M3_MSA_PREFILL_PAGES_PER_STEP", "0")  # experimental-env-read: served reference flags  # noqa: E501
+    os.environ.get(  # experimental-env-read: served reference flags
+        "TPU_MINIMAX_M3_MSA_PREFILL_PAGES_PER_STEP", "0"
+    )  # experimental-env-read: served reference flags  # noqa: E501
     or 0  # experimental-env-read: served reference flags  # noqa: E501
 )
 PREFILL_ROW_SPLIT = int(
-    os.environ.get("TPU_MINIMAX_M3_MSA_PREFILL_ROW_SPLIT", "1") or 1  # experimental-env-read: served reference flags  # noqa: E501
+    os.environ.get("TPU_MINIMAX_M3_MSA_PREFILL_ROW_SPLIT", "1")  # experimental-env-read: served reference flags  # noqa: E501
+    or 1  # experimental-env-read: served reference flags  # noqa: E501
 )  # experimental-env-read: served reference flags  # noqa: E501
 if PREFILL_PAGE_CACHE_SLOTS:
     logger.info(
@@ -3017,11 +3029,14 @@ def _packed_plan(
 
 def _env_flag(name: str) -> bool:
     """A default-off switch, read when the calling program is traced."""
-    return os.environ.get(name, "0").strip().lower() in (  # experimental-env-read: served reference flags  # noqa: E501
-        "1",
-        "true",
-        "yes",
-        "on",
+    return (
+        os.environ.get(name, "0").strip().lower()  # experimental-env-read: served reference flags  # noqa: E501
+        in (  # experimental-env-read: served reference flags  # noqa: E501
+            "1",
+            "true",
+            "yes",
+            "on",
+        )
     )  # experimental-env-read: served reference flags  # noqa: E501
 
 

@@ -55,6 +55,7 @@ from vllm.model_executor.models.qwen3_dspark import (
     Qwen3DSparkModel,
 )
 from vllm.model_executor.models.utils import maybe_prefix
+
 try:
     from vllm.transformers_utils.configs.minimax_m3 import MiniMaxM3TextConfig
 except ImportError:  # vLLM >= 0.34 takes the text config from transformers.

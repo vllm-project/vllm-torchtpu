@@ -43,8 +43,8 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-from vllm_torchtpu.kernels.megablox import gmm_v2 as _gmm
 from vllm_torchtpu.models.minimax_m3.experimental.kernels import tight_vmem
+from vllm_torchtpu.models.minimax_m3.experimental.kernels.megablox import gmm_v2 as _gmm
 
 _QB = 128  # quant block rows (NVFP4 requantized to block 128)
 _NCOL = 256  # output columns per matmul (MXU width)

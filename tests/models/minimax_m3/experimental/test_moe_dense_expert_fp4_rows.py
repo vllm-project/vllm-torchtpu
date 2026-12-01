@@ -22,9 +22,11 @@ import numpy as np
 import pytest
 from jax.experimental.pallas import tpu as pltpu
 
-from vllm_torchtpu.kernels.megablox.gmm_v2 import gate_up_act
 from vllm_torchtpu.models.minimax_m3.experimental.kernels import (
     moe_dense_expert_fp4 as k,
+)
+from vllm_torchtpu.models.minimax_m3.experimental.kernels.megablox.gmm_v2 import (
+    gate_up_act,
 )
 
 _INFO = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)

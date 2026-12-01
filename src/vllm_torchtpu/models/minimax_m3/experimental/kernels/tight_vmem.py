@@ -40,7 +40,9 @@ logger = init_logger(__name__)
 _MIB = 1 << 20
 _CANDIDATES = tuple(
     int(v) * _MIB
-    for v in os.environ.get("TPU_TIGHT_VMEM_CANDIDATES_MIB", "32,40,48,52").split(  # experimental-env-read: served reference flags  # noqa: E501
+    for v in os.environ.get(  # experimental-env-read: served reference flags
+        "TPU_TIGHT_VMEM_CANDIDATES_MIB", "32,40,48,52"
+    ).split(  # experimental-env-read: served reference flags  # noqa: E501
         ","
     )  # experimental-env-read: served reference flags  # noqa: E501
     if v
@@ -49,7 +51,9 @@ _picked: dict[Any, int] = {}
 
 
 def _enabled() -> bool:
-    return os.environ.get("TPU_TIGHT_VMEM", "0") not in (  # experimental-env-read: served reference flags  # noqa: E501
+    return os.environ.get(  # experimental-env-read: served reference flags
+        "TPU_TIGHT_VMEM", "0"
+    ) not in (  # experimental-env-read: served reference flags  # noqa: E501
         "",
         "0",
         "false",

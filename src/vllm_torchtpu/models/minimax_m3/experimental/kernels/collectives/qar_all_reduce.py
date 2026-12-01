@@ -673,12 +673,16 @@ def _put_body(q_cw, s_cw, q_cc, s_cc, f_cw, f_cc):
 # interleaved through every leg, so with more parts less of the first d2d
 # reduce-scatter and of the last d2d all-gather stays exposed.
 _PARTS = int(
-    os.environ.get("TPU_TP_QAR_PARTS", "2")  # experimental-env-read: served reference flags  # noqa: E501
+    os.environ.get(  # experimental-env-read: served reference flags
+        "TPU_TP_QAR_PARTS", "2"
+    )  # experimental-env-read: served reference flags  # noqa: E501
 )  # experimental-env-read: served reference flags  # noqa: E501
 # Buckets below TPU_TP_QAR_PARTS_MIN_ROWS rows keep the 2-part kernel
 # (default 0 = every bucket uses TPU_TP_QAR_PARTS).
 _PARTS_MIN_ROWS = int(
-    os.environ.get("TPU_TP_QAR_PARTS_MIN_ROWS", "0")  # experimental-env-read: served reference flags  # noqa: E501
+    os.environ.get(  # experimental-env-read: served reference flags
+        "TPU_TP_QAR_PARTS_MIN_ROWS", "0"
+    )  # experimental-env-read: served reference flags  # noqa: E501
 )  # experimental-env-read: served reference flags  # noqa: E501
 _INTERPRET = None  # tests: pltpu.InterpretParams() runs the fused call on CPU
 

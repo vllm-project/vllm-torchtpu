@@ -237,7 +237,9 @@ def finalize(layer: Any, ep_w13_scale: torch.Tensor, activation: str) -> None:
     st = getattr(layer, "_tpd", None)
     if st is None:
         return
-    from vllm_torchtpu.layers.adapter.fused_moe import requant_load_kmajor_fp4
+    from vllm_torchtpu.models.minimax_m3.experimental.fused_moe import (
+        requant_load_kmajor_fp4,
+    )
 
     ep, E, H, I = st["ep"], st["E"], st["H"], st["I"]
     i_s = I // ep
@@ -416,7 +418,7 @@ def _op_body(
     activation: str,
     fs: int,
 ) -> jax.Array:
-    from vllm_torchtpu.layers.core.fused_moe_gmm import (
+    from vllm_torchtpu.models.minimax_m3.experimental.fused_moe_gmm import (
         fused_moe_func,
         resolve_onehot_permute_threshold,
     )

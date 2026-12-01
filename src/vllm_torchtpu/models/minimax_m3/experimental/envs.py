@@ -256,8 +256,19 @@ def env_positive_int_or_none(env_name: str) -> Callable[[], int | None]:
 
 
 environment_variables: dict[str, Callable[[], Any]] = {
+    "MOE_FUSED_EP_ENABLE_W4A8": env_bool("MOE_FUSED_EP_ENABLE_W4A8"),
     "MOE_FUSED_EP_KERNEL_IMPL": env_with_choices(
         "MOE_FUSED_EP_KERNEL_IMPL", None, ["v2", "adaptive"]
+    ),
+    "MOE_REQUANTIZE_BLOCK_SIZE": lambda: int(block_size)
+    if (
+        block_size := os.getenv("MOE_REQUANTIZE_BLOCK_SIZE")
+    )  # experimental-env-read: served reference flags  # noqa: E501
+    is not None  # experimental-env-read: served reference flags
+    else None,
+    "ONEHOT_MOE_PERMUTE_THRESHOLD": env_optional_int("ONEHOT_MOE_PERMUTE_THRESHOLD"),
+    "RAGGED_GATHER_REDUCE_VERSION": env_with_choices(
+        "RAGGED_GATHER_REDUCE_VERSION", "v2", ["v1", "v2", "v3"]
     ),
     "TPU_DCP_RS_OUT_PRECISION": env_bool("TPU_DCP_RS_OUT_PRECISION", default=True),
     "TPU_DRAFT_DCP_PAIR_MERGE": env_bool("TPU_DRAFT_DCP_PAIR_MERGE", default=False),
@@ -265,6 +276,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "TPU_DRAFT_DCP_PAIR_MERGE_BLOCK", default=False
     ),
     "TPU_FP8_LM_HEAD": env_bool("TPU_FP8_LM_HEAD", default=False),
+    "TPU_GMM_FP8_W8A8": env_bool("TPU_GMM_FP8_W8A8", default=False),
+    "TPU_GMM_V2_DECODE_STREAM": env_str("TPU_GMM_V2_DECODE_STREAM", ""),
     "TPU_MINIMAX_M3_DCP4_FUSED_DECODE_MAX_TOKENS": env_nonnegative_int(
         "TPU_MINIMAX_M3_DCP4_FUSED_DECODE_MAX_TOKENS", 0
     ),
@@ -464,19 +477,66 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MINIMAX_M3_SP_QRS_MIN_TOKENS": env_nonnegative_int(
         "TPU_MINIMAX_M3_SP_QRS_MIN_TOKENS", 2048
     ),
+    "TPU_MOE_BOUNDED_ONEHOT": env_bool("TPU_MOE_BOUNDED_ONEHOT", True),
+    "TPU_MOE_COUNTING_SORT": env_bool("TPU_MOE_COUNTING_SORT", True),
+    "TPU_MOE_DENSE_EXPERT_THRESHOLD": env_nonnegative_int(
+        "TPU_MOE_DENSE_EXPERT_THRESHOLD", 0
+    ),
+    "TPU_MOE_DENSE_FP4_MAX_TOKENS": env_nonnegative_int(
+        "TPU_MOE_DENSE_FP4_MAX_TOKENS", 16
+    ),
+    "TPU_MOE_DENSE_FP4_SPARSE_MAX_TOKENS": env_nonnegative_int(
+        "TPU_MOE_DENSE_FP4_SPARSE_MAX_TOKENS", 0
+    ),
     "TPU_MOE_EXPERT_PERMUTATION": env_str("TPU_MOE_EXPERT_PERMUTATION", ""),
+    "TPU_MOE_FLAT_ROUTING_MIN_TOKENS": env_nonnegative_int(
+        "TPU_MOE_FLAT_ROUTING_MIN_TOKENS", 0
+    ),
+    "TPU_MOE_NVFP4_SKIP_PADDED": env_bool("TPU_MOE_NVFP4_SKIP_PADDED"),
     "TPU_MOE_ONEHOT_BOUNDED_SUBLANE_TOKENS": env_bool(
         "TPU_MOE_ONEHOT_BOUNDED_SUBLANE_TOKENS", default=False
+    ),
+    "TPU_MOE_ONEHOT_COMBINE_FLAT": env_bool("TPU_MOE_ONEHOT_COMBINE_FLAT"),
+    "TPU_MOE_ONEHOT_COMBINE_FLAT_MAX_ROUTES": env_int(
+        "TPU_MOE_ONEHOT_COMBINE_FLAT_MAX_ROUTES", 0
+    ),
+    "TPU_MOE_OWNER_OUTPUT_MODE": env_with_choices(
+        "TPU_MOE_OWNER_OUTPUT_MODE", "off", ["off", "on"], case_sensitive=False
     ),
     "TPU_MOE_REPLICA_ASSIGN_FAST": env_bool("TPU_MOE_REPLICA_ASSIGN_FAST"),
     "TPU_MOE_REPLICA_ASSIGN_REFINE": env_nonnegative_int(
         "TPU_MOE_REPLICA_ASSIGN_REFINE", 0
     ),
+    "TPU_MOE_ROUTER_TOPK": env_with_choices(
+        "TPU_MOE_ROUTER_TOPK", "rowmax", ["sort", "rowmax"]
+    ),
+    "TPU_MOE_ROUTER_TOPK_VALUES": env_bool("TPU_MOE_ROUTER_TOPK_VALUES"),
+    "TPU_MOE_ROUTE_TRACE": env_nonnegative_int("TPU_MOE_ROUTE_TRACE", 0),
+    "TPU_MOE_ROUTE_TRACE_EVERY": env_nonnegative_int("TPU_MOE_ROUTE_TRACE_EVERY", 8192),
+    "TPU_MOE_ROUTE_TRACE_MIN_TOKENS": env_nonnegative_int(
+        "TPU_MOE_ROUTE_TRACE_MIN_TOKENS", 0
+    ),
+    "TPU_MOE_SINGLE_SORT": env_bool("TPU_MOE_SINGLE_SORT", True),
+    "TPU_MOE_SKIP_PADDED_MIN_ROUTES": env_nonnegative_int(
+        "TPU_MOE_SKIP_PADDED_MIN_ROUTES", 0
+    ),
     "TPU_MOE_SKIP_PADDED_TOKENS": env_bool("TPU_MOE_SKIP_PADDED_TOKENS"),
     "TPU_MOE_TC_COMBINE": env_bool("TPU_MOE_TC_COMBINE"),
+    "TPU_MOE_TC_COMBINE_MIN_TOKENS": env_nonnegative_int(
+        "TPU_MOE_TC_COMBINE_MIN_TOKENS", 0
+    ),
+    "TPU_MOE_TC_COMBINE_PIECES": env_nonnegative_int("TPU_MOE_TC_COMBINE_PIECES", 1),
     "TPU_MOE_TP_DENSE_FP4_BD2": env_bool("TPU_MOE_TP_DENSE_FP4_BD2"),
     "TPU_MOE_TP_DENSE_FP4_MAX_TOKENS": env_nonnegative_int(
         "TPU_MOE_TP_DENSE_FP4_MAX_TOKENS", 0
+    ),
+    "TPU_MOE_V3_PAYLOAD_SORT": env_bool("TPU_MOE_V3_PAYLOAD_SORT"),
+    "TPU_MOE_VALID_COUNT_FROM_SORT": env_bool("TPU_MOE_VALID_COUNT_FROM_SORT"),
+    "TPU_ROUTER_TOPK_FUSED_BIAS_MIN_ROWS": env_int(
+        "TPU_ROUTER_TOPK_FUSED_BIAS_MIN_ROWS", 0
+    ),
+    "TPU_ROUTER_TOPK_TRANSPOSED_MIN_ROWS": env_int(
+        "TPU_ROUTER_TOPK_TRANSPOSED_MIN_ROWS", 0
     ),
     "TPU_TP_AR_QDQ_MIN_TOKENS": env_int("TPU_TP_AR_QDQ_MIN_TOKENS", 0),
     "TPU_TP_AR_QDQ_ROWS": env_int("TPU_TP_AR_QDQ_ROWS", 0),
@@ -508,8 +568,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "TPU_TP_PALLAS_SMALL_ALL_GATHER", default=False
     ),
     "TPU_TP_QAR_MIN_TOKENS": env_int("TPU_TP_QAR_MIN_TOKENS", 0),
+    "USE_MOE_FUSED_EP_KERNEL": lambda: (
+        environment_variables["MOE_FUSED_EP_KERNEL_IMPL"]() is not None
+        or env_bool("USE_MOE_FUSED_EP_KERNEL")()
+    ),
     "USE_MOE_SPARSE_CORE": lambda: bool(
-        int(os.getenv("USE_MOE_SPARSE_CORE") or "1")  # experimental-env-read: served reference flags  # noqa: E501
+        int(
+            os.getenv("USE_MOE_SPARSE_CORE") or "1"
+        )  # experimental-env-read: served reference flags  # noqa: E501
     ),  # experimental-env-read: served reference flags
     "VLLM_TPU_MOE_EXPERT_PERMUTATION": env_str("VLLM_TPU_MOE_EXPERT_PERMUTATION", ""),
     "VLLM_TPU_MOE_REDUNDANT_EXPERTS": env_nonnegative_int(

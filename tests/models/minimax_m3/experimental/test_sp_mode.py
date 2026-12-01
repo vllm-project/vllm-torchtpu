@@ -39,14 +39,19 @@ dataclasses_replace = dataclasses.replace
 
 pytest.importorskip("torch_tpu")
 
-from vllm_torchtpu.models.minimax_m3.experimental import envs  # noqa: E402
-from vllm_torchtpu.models.minimax_m3.experimental.collectives import pallas_all_reduce  # noqa: E402, E501
 from vllm_torchtpu.layers.adapter.linear_common import WEIGHT_FLIPPED_ATTR  # noqa: E402
 from vllm_torchtpu.models.minimax_m3.experimental import (
     attention as attn_mod,  # noqa: E402
 )
+from vllm_torchtpu.models.minimax_m3.experimental import (  # noqa: E402
+    envs,  # noqa: E402
+    quant,
+    sp_o_proj,
+)
 from vllm_torchtpu.models.minimax_m3.experimental import model as mm  # noqa: E402
-from vllm_torchtpu.models.minimax_m3.experimental import quant, sp_o_proj  # noqa: E402
+from vllm_torchtpu.models.minimax_m3.experimental.collectives import (
+    pallas_all_reduce,  # noqa: E402, E501
+)
 from vllm_torchtpu.models.minimax_m3.experimental.kernels import sp_norm  # noqa: E402
 from vllm_torchtpu.models.minimax_m3.experimental.moe import (  # noqa: E402
     MiniMaxM3MLP,
@@ -1029,7 +1034,9 @@ def test_e4m3_shared_expert_dynamo(monkeypatch):
 
 
 # ------------------------------------------------ shared expert in combine
-from vllm_torchtpu.models.minimax_m3.experimental.kernels.megablox import tc_combine  # noqa: E402, E501
+from vllm_torchtpu.models.minimax_m3.experimental.kernels.megablox import (
+    tc_combine,  # noqa: E402, E501
+)
 
 
 class _RoutedQM:

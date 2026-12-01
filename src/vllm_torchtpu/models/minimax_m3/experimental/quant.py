@@ -47,10 +47,6 @@ from vllm_torchtpu.layers.adapter.linear_common import (
     _get_quantized_matmul_op,
     quantized_matmul,
 )
-from vllm_torchtpu.layers.adapter.quantization.nvfp4 import (
-    VllmNvfp4Config,
-    VllmNvfp4MoEMethod,
-)
 from vllm_torchtpu.layers.adapter.quantization.unquantized import (
     VllmUnquantizedFusedMoEMethod,
     VllmUnquantizedLinearMethod,
@@ -59,6 +55,10 @@ from vllm_torchtpu.layers.core.quant_methods import get_tpu_quant_method
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.minimax_m3.experimental import envs, sp_o_proj
 from vllm_torchtpu.models.minimax_m3.experimental.fp8_split import split_e4m3_matmul
+from vllm_torchtpu.models.minimax_m3.experimental.nvfp4 import (
+    VllmNvfp4Config,
+    VllmNvfp4MoEMethod,
+)
 from vllm_torchtpu.utils import synchronize_tensors
 
 logger = init_logger(__name__)

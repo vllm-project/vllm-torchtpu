@@ -835,7 +835,9 @@ def arm(hidden: int, device: torch.device) -> bool:
         envs.TPU_TP_PALLAS_ALL_REDUCE_MAX_BYTES,
         kernel.MAX_VIEW_BYTES,
         collective_flags(
-            os.environ.get("LIBTPU_INIT_ARGS", "")  # experimental-env-read: served reference flags  # noqa: E501
+            os.environ.get(  # experimental-env-read: served reference flags
+                "LIBTPU_INIT_ARGS", ""
+            )  # experimental-env-read: served reference flags  # noqa: E501
         ),  # experimental-env-read: served reference flags  # noqa: E501
     )
     if direct_rows:

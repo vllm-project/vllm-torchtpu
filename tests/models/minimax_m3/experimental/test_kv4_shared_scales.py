@@ -211,7 +211,9 @@ def test_shared_page_attention(dcp, g, path, monkeypatch):
 def test_heads_kernel_rows_from_offset():
     """`msa_sparse_attention_lse_heads` over a page whose rows [4, 8) hold
     the two heads' scales equals the call over a page with them at [0, 4)."""
-    from tests.models.minimax_m3.experimental.test_minimax_m3_msa_decode_paths import _attention_inputs
+    from tests.models.minimax_m3.experimental.test_minimax_m3_msa_decode_paths import (
+        _attention_inputs,
+    )
 
     q, kv, sel, local, limit, table, sc = _attention_inputs(
         np.random.default_rng(5), 2, 3, True
