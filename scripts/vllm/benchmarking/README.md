@@ -175,8 +175,8 @@ that the other runs reported.
   be 1.0 (`baselines/eval/json_schema.pass_rule.baseline.json`, tolerance 0),
   with `EVAL_SOFT_FAIL=1` still turning a regression failure into a warning via
   `eval_regression_failed`.
-  The default task config, `task_configs/json_schema_default.yaml`, has 28
-  prompts in 4 cases; a config names another file with
+  The default task config, `task_configs/json_schema_default.yaml`, has 24
+  prompts in 3 cases; a config names another file with
   `JSON_SCHEMA_TASK_CONFIG`. `eval_json_schema.py` checks a fixed set of JSON
   Schema keywords and refuses a task config whose schema uses any other, so
   it never passes a constraint it did not check.

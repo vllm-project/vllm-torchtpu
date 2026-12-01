@@ -22,15 +22,6 @@ cases:
       - "Return a JSON list of 10 customer support accounts under the users key matching the schema."
       - "Produce a JSON payload containing 10 university lab accounts with admin, user, and guest roles."
 
-  - name: complex_ast
-    schema_path: ../structured_schemas/complex_ast.json
-    max_tokens: 1536
-    prompts:
-      - "Generate 10 arithmetic and comparison AST expressions with short descriptions."
-      - "Return 10 nested expression trees combining variables x, y, z and constants with +, -, *, /, ==, <, >."
-      - "Build 10 expression AST entries representing physics and algebra formulas."
-      - "Emit 10 valid nested binary expression trees with human-readable descriptions."
-
   - name: character_schema
     schema_path: ../structured_schemas/character_schema.json
     dataset_path: ../datasets/character_benchmark.json

@@ -23,11 +23,11 @@ schema. The share of valid responses is written as ``acc,none`` in the
 
 Usage:
     eval_json_schema.py --base-url <api-root> --model <served-name> \\
-        --task-config <yaml> --output-json <path>
+        --task-config <yaml> --output-json <path> [--concurrency <n>]
 
-``--base-url`` is the API root without ``/v1`` and ``--model`` the name the
-endpoint serves, both as ``run_eval_flow.sh`` resolved them. ``OPENAI_API_KEY``,
-when set, is sent as a bearer token.
+``--base-url`` is normalized with ``endpoint_url.normalize_base_url`` (a
+trailing ``/`` or ``/v1`` is stripped) and ``--model`` is the name the
+endpoint serves. ``OPENAI_API_KEY``, when set, is sent as a bearer token.
 
 A task config is a YAML mapping with one key, ``cases``, a list. Each case has:
 
@@ -59,15 +59,17 @@ import sys
 import threading
 import urllib.error
 import urllib.request
+import warnings
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 import yaml
+from endpoint_url import normalize_base_url
 
 TASK = "json_schema"
 
-# Requests in flight at once.
+# Default requests in flight at once.
 _CONCURRENCY = 16
 _REQUEST_TIMEOUT_S = 120.0
 
@@ -100,72 +102,98 @@ def _reject_json_constant(token: str) -> Any:
     raise ValueError(f"Non-standard JSON constant {token!r}")
 
 
-# ECMA-262 class escapes as Python character-class members.
+# ECMA-262 WhiteSpace plus LineTerminator as Python character-class members.
 _ECMA_WHITESPACE = (
     "\\t\\n\\v\\f\\r \\u00a0\\u1680\\u2000-\\u200a"
     "\\u2028\\u2029\\u202f\\u205f\\u3000\\ufeff"
 )
-_ECMA_CLASS_ESCAPES = {"d": "0-9", "w": "A-Za-z0-9_", "s": _ECMA_WHITESPACE}
-_ECMA_NEGATED_CLASS_ESCAPES = {
-    "D": _ECMA_CLASS_ESCAPES["d"],
-    "W": _ECMA_CLASS_ESCAPES["w"],
-    "S": _ECMA_CLASS_ESCAPES["s"],
-}
+
+
+_HEX = frozenset("0123456789abcdefABCDEF")
+_TRANSLATED_ESCAPES = frozenset("sS")
+# Escapes Python re and ECMA-262 read the same way under re.ASCII.
+_PASS_THROUGH_ESCAPES = frozenset("dDwWbBtnrfv0" + "\\^$.|?*+()[]{}/-")
+_GROUP_PREFIXES = ("(?:", "(?=", "(?!", "(?<=", "(?<!")
+_BRACE_QUANTIFIER = re.compile(r"\{[0-9]+(?:,[0-9]*)?\}")
 
 
 def _translate_ecma_pattern(pattern: str) -> str:
-    """Translate ECMA-262 regex constructs that differ from Python ``re``.
+    """Translate a supported ECMA-262 regex subset for ``re.compile(..., re.ASCII)``.
 
-    Applies three ECMA-262 rules without ``re.ASCII`` (so ``\\s`` keeps its
-    ECMA-262 Unicode whitespace meaning):
+    Under ``re.ASCII``, ``\\d``, ``\\D``, ``\\w``, ``\\W``, ``\\b``, and ``\\B``
+    have their ECMA-262 ASCII meanings, and Python ``re`` rejects character
+    ranges with a class-escape endpoint such as ``[\\d-a]``. This translator
+    rewrites the differing supported constructs and rejects constructs outside
+    the supported subset with ``ValueError``:
 
     - Unescaped ``$`` outside character classes becomes ``\\Z`` so a trailing
       newline never satisfies end-of-string.
     - Unescaped ``.`` outside character classes excludes every ECMA-262 line
       terminator (``\\n``, ``\\r``, U+2028, U+2029), not only ``\\n``.
-    - Unescaped ``\\d``/``\\w``/``\\s`` (inside and outside character classes)
-      and ``\\D``/``\\W``/``\\S`` (outside character classes) become their
-      ECMA-262 sets: ASCII digits and word characters, and ECMA-262
-      WhiteSpace plus LineTerminator (Python's ``\\s`` also accepts
-      U+001C-U+001F and U+0085, and misses U+FEFF). ``\\D``, ``\\W`` or
-      ``\\S`` inside a character class raises ``ValueError`` so an
-      unsupported constraint is never silently weakened.
-    - Inside a character class, a ``-`` next to a class escape is a literal
-      in ECMA-262 (``[+-\\d]`` is ``+``, ``-`` or a digit), so it is escaped
-      instead of letting the expanded set form a range.
+    - Unescaped ``\\s`` (inside and outside character classes) and ``\\S``
+      (outside character classes) become ECMA-262 WhiteSpace plus
+      LineTerminator (Python's ``\\s`` under ``re.ASCII`` is ASCII-only, and
+      even without ``re.ASCII`` accepts U+001C-U+001F and U+0085 while missing
+      U+FEFF). ``\\S`` inside ``[...]`` and a non-edge ``-`` next to ``\\s``
+      inside ``[...]`` raise ``ValueError``.
+    - Escapes follow a strict allowlist (``_PASS_THROUGH_ESCAPES``, ``\\s``,
+      ``\\S``, ``\\xHH``, and non-surrogate ``\\uHHHH``), rejecting unsupported
+      escapes including ``\\A``, ``\\Z``, ``\\a``, backreferences, octal
+      escapes, malformed hex/Unicode escapes, and surrogates.
+    - ``(?`` group prefixes are restricted to ``(?:``, ``(?=``, ``(?!``,
+      ``(?<=``, and ``(?<!``, rejecting forms such as ``(?i)``, ``(?P<...>)``,
+      ``(?>...)``, and ``(?#...)``.
+    - Unescaped ``{`` outside character classes must match ``{n}``, ``{n,}``,
+      or ``{n,m}`` (rejecting forms such as ``{,3}``), possessive quantifiers
+      such as ``++`` are rejected, and a leading ``]`` in ``[...]`` or
+      ``[^...]`` raises ``ValueError``.
     """
     out: list[str] = []
     in_char_class = False
     char_class_start = -1
+    after_quantifier = False
     i = 0
     n = len(pattern)
     while i < n:
         ch = pattern[i]
+        was_quantifier, after_quantifier = after_quantifier, False
         if ch == "\\" and i + 1 < n:
             nxt = pattern[i + 1]
-            if nxt in _ECMA_CLASS_ESCAPES:
-                members = _ECMA_CLASS_ESCAPES[nxt]
+            if nxt in "xu":
+                width = 2 if nxt == "x" else 4
+                digits = pattern[i + 2 : i + 2 + width]
+                if len(digits) != width or not _HEX.issuperset(digits):
+                    raise ValueError(f"Unsupported escape \\{nxt}")
+                if nxt == "u" and 0xD800 <= int(digits, 16) <= 0xDFFF:
+                    raise ValueError("Unsupported surrogate escape")
+                out.append(pattern[i : i + 2 + width])
+                i += 2 + width
+                continue
+            if nxt == "0" and pattern[i + 2 : i + 3].isdigit():
+                raise ValueError("Unsupported octal escape")
+            if nxt not in _TRANSLATED_ESCAPES and nxt not in _PASS_THROUGH_ESCAPES:
+                raise ValueError(f"Unsupported escape \\{nxt}")
+            if nxt == "s":
                 if not in_char_class:
-                    out.append(f"[{members}]")
+                    out.append(f"[{_ECMA_WHITESPACE}]")
                 else:
-                    # A "-" right before the escape would start a range.
-                    if out and out[-1] == "-" and i - 1 > char_class_start:
-                        out[-1] = r"\-"
-                    out.append(members)
-                    # So would a "-" right after it, unless it closes the class.
-                    if i + 3 < n and pattern[i + 2] == "-" and pattern[i + 3] != "]":
-                        out.append(r"\-")
-                        i += 1
-            elif nxt in _ECMA_NEGATED_CLASS_ESCAPES:
+                    if (out and out[-1] == "-" and i - 1 > char_class_start) or (
+                        i + 3 < n and pattern[i + 2] == "-" and pattern[i + 3] != "]"
+                    ):
+                        raise ValueError("Unsupported '-' next to \\s inside [...]")
+                    out.append(_ECMA_WHITESPACE)
+            elif nxt == "S":
                 if in_char_class:
-                    raise ValueError(f"Unsupported escape \\{nxt} inside [...]")
-                out.append(f"[^{_ECMA_NEGATED_CLASS_ESCAPES[nxt]}]")
+                    raise ValueError("Unsupported escape \\S inside [...]")
+                out.append(f"[^{_ECMA_WHITESPACE}]")
             else:
                 out.append(pattern[i : i + 2])
             i += 2
             continue
         if in_char_class:
-            if ch == "]" and i > char_class_start:
+            if ch == "]":
+                if i == char_class_start:
+                    raise ValueError("Leading ']' in character class is not supported")
                 in_char_class = False
             out.append(ch)
         elif ch == "[":
@@ -173,6 +201,29 @@ def _translate_ecma_pattern(pattern: str) -> str:
             char_class_start = i + 1
             if i + 1 < n and pattern[i + 1] == "^":
                 char_class_start = i + 2
+            out.append(ch)
+        elif ch == "(" and pattern[i + 1 : i + 2] == "?":
+            prefix = next(
+                (p for p in _GROUP_PREFIXES if pattern.startswith(p, i)), None
+            )
+            if prefix is None:
+                raise ValueError("Unsupported group syntax (?...")
+            out.append(prefix)
+            i += len(prefix)
+            continue
+        elif ch == "{":
+            quantifier = _BRACE_QUANTIFIER.match(pattern, i)
+            if quantifier is None:
+                raise ValueError("Unsupported '{' that is not a {n}, {n,} or {n,m}")
+            out.append(quantifier.group())
+            i = quantifier.end()
+            after_quantifier = True
+            continue
+        elif ch in "*+?":
+            if ch == "+" and was_quantifier:
+                raise ValueError("Unsupported possessive quantifier")
+            # A "?" after a quantifier makes it lazy and ends the quantifier.
+            after_quantifier = not (ch == "?" and was_quantifier)
             out.append(ch)
         elif ch == "$":
             out.append(r"\Z")
@@ -200,6 +251,7 @@ class SchemaValidator:
             "anyOf",
             "enum",
             "items",
+            "maxItems",
             "maximum",
             "minItems",
             "minimum",
@@ -268,8 +320,10 @@ class SchemaValidator:
                     f"Unsupported pattern {pattern!r} at {where}: {err}"
                 ) from err
             try:
-                self._patterns[pattern] = re.compile(translated)
-            except re.error as err:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("error", FutureWarning)
+                    self._patterns[pattern] = re.compile(translated, re.ASCII)
+            except (re.error, FutureWarning, OverflowError, RecursionError) as err:
                 raise ValueError(
                     f"Invalid pattern {pattern!r} at {where}: {err}"
                 ) from err
@@ -284,17 +338,23 @@ class SchemaValidator:
                     raise ValueError(
                         f"{bound_key} at {where} must be a finite number, got {bound!r}"
                     )
-        if "minItems" in schema:
-            min_items = schema["minItems"]
-            if (
-                isinstance(min_items, bool)
-                or not isinstance(min_items, int)
-                or min_items < 0
-            ):
-                raise ValueError(
-                    f"minItems at {where} must be a non-negative integer, "
-                    f"got {min_items!r}"
-                )
+        for count_key in ("minItems", "maxItems"):
+            if count_key in schema:
+                count = schema[count_key]
+                if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+                    raise ValueError(
+                        f"{count_key} at {where} must be a non-negative integer, "
+                        f"got {count!r}"
+                    )
+        if (
+            "minItems" in schema
+            and "maxItems" in schema
+            and schema["minItems"] > schema["maxItems"]
+        ):
+            raise ValueError(
+                f"minItems ({schema['minItems']}) > maxItems ({schema['maxItems']}) "
+                f"at {where}"
+            )
         if not isinstance(schema.get("additionalProperties", True), bool):
             raise ValueError(f"additionalProperties at {where} is not true or false")
         for keyword in ("properties", "$defs"):
@@ -356,6 +416,8 @@ class SchemaValidator:
         if isinstance(value, list):
             if len(value) < schema.get("minItems", 0):
                 return f"Array length {len(value)} < minItems {schema['minItems']}"
+            if "maxItems" in schema and len(value) > schema["maxItems"]:
+                return f"Array length {len(value)} > maxItems {schema['maxItems']}"
             if "items" in schema:
                 for index, item in enumerate(value):
                     error = self._mismatch(item, schema["items"])
@@ -628,21 +690,30 @@ def evaluate(
     cases: Sequence[SchemaCase],
     *,
     api_key: str | None,
+    concurrency: int = _CONCURRENCY,
 ) -> list[Trial]:
     """Send every prompt of ``cases`` and return one verdict per response.
 
+    ``base_url`` is a normalized API root (without a trailing ``/`` or ``/v1``).
     ``api_key``, when set, is sent as a bearer token.
 
     Raises:
+        ValueError: ``concurrency`` is not a positive integer.
         RuntimeError: The endpoint is unreachable, answers with an HTTP error
             other than 400 or 422, or does not answer with a chat completion.
     """
-    chat_url = f"{base_url.rstrip('/')}/v1/chat/completions"
+    if (
+        isinstance(concurrency, bool)
+        or not isinstance(concurrency, int)
+        or concurrency <= 0
+    ):
+        raise ValueError(f"concurrency must be a positive integer, got {concurrency!r}")
+    chat_url = f"{base_url}/v1/chat/completions"
     headers = {"Content-Type": "application/json"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
     abort = threading.Event()
-    pool = concurrent.futures.ThreadPoolExecutor(max_workers=_CONCURRENCY)
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=concurrency)
     failed = False
     try:
         futures = [
@@ -693,7 +764,9 @@ def main() -> int:
         description="Check that schema-constrained chat completions are valid."
     )
     parser.add_argument(
-        "--base-url", required=True, help="API root of the endpoint, without /v1."
+        "--base-url",
+        required=True,
+        help="API root of the endpoint (trailing / or /v1 is stripped).",
     )
     parser.add_argument(
         "--model", required=True, help="Model name the endpoint serves."
@@ -707,11 +780,28 @@ def main() -> int:
         type=Path,
         help="Where to write the results_json_schema.json.",
     )
+    parser.add_argument(
+        "--concurrency",
+        type=int,
+        default=_CONCURRENCY,
+        help=f"Maximum requests in flight at once (default: {_CONCURRENCY}).",
+    )
     args = parser.parse_args()
     try:
+        base_url = normalize_base_url(args.base_url)
+        if args.concurrency <= 0:
+            raise ValueError(
+                f"--concurrency must be a positive integer, got {args.concurrency}"
+            )
         cases = load_cases(args.task_config)
         api_key = os.environ.get("OPENAI_API_KEY") or None
-        trials = evaluate(args.base_url, args.model, cases, api_key=api_key)
+        trials = evaluate(
+            base_url,
+            args.model,
+            cases,
+            api_key=api_key,
+            concurrency=args.concurrency,
+        )
     except (RuntimeError, ValueError) as err:
         # No results file is written: the caller fails the suite on the exit
         # status.

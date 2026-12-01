@@ -22,7 +22,6 @@ gateway. Nothing writes to the repository tree or kills host processes.
 
 from __future__ import annotations
 
-import http.server
 import importlib.util
 import json
 import pathlib
@@ -30,12 +29,13 @@ import shutil
 import socket
 import stat
 import subprocess
-import threading
-from collections.abc import Callable
 from typing import Any
 
 import pytest
+import yaml
 from jax.experimental.pallas import tpu as pltpu
+
+from tests.scripts.conftest import _Gateway, chat_completion
 
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 _BENCHMARKING_SRC = _REPO_ROOT / "scripts" / "vllm" / "benchmarking"
@@ -140,177 +140,6 @@ mkdir -p "$work_dir/reports/stub"
 echo '{"score": 0.5, "num": 4}' > "$work_dir/reports/stub/mmmu_pro.json"
 """
 )
-
-
-# One valid answer for each case of task_configs/json_schema_default.yaml.
-_VALID_JSON_SCHEMA_ANSWERS: dict[str, Any] = {
-    "flat_json": {
-        "users": [
-            {
-                "name": "Ada",
-                "age": 36,
-                "email": "ada@example.com",
-                "is_active": True,
-                "role": "admin",
-            }
-        ]
-        * 10
-    },
-    "complex_ast": {
-        "expressions": [
-            {
-                "ast": {
-                    "op": "+",
-                    "left": 1,
-                    "right": {"op": "*", "left": "x", "right": 2},
-                },
-                "description": "one plus twice x",
-            }
-        ]
-        * 10
-    },
-    "character_schema": {
-        "name": "Harry Potter",
-        "house": "Gryffindor",
-        "blood status": "Half-blood",
-        "occupation": "auror",
-        "wand": {"wood": "Holly", "core": "Phoenix feather", "length": 11},
-        "alive": "Alive",
-        "patronus": "Stag",
-        "bogart": "Dementor",
-    },
-    "tool_call_arguments": {
-        "tool_name": "query_logs",
-        "arguments": {"service": "gateway-router", "limit": 50, "severity": "ERROR"},
-    },
-}
-
-_ChatReply = tuple[int, dict[str, Any]]
-
-
-def _chat_completion(content: str, finish_reason: str = "stop") -> _ChatReply:
-    """A 200 chat completion with ``content`` as its text."""
-    message = {"content": content}
-    return 200, {"choices": [{"message": message, "finish_reason": finish_reason}]}
-
-
-def _valid_json_schema_reply(payload: dict[str, Any]) -> _ChatReply:
-    case = payload["response_format"]["json_schema"]["name"]
-    return _chat_completion(json.dumps(_VALID_JSON_SCHEMA_ANSWERS[case]))
-
-
-class _Gateway:
-    """Lists ``model_ids`` at ``<prefix>/v1/models`` with optional bearer auth.
-
-    ``models_reply`` replaces the model list with a raw ``(status, body)``.
-    Chat completions are answered by ``chat_reply``, which by default gives
-    each case of the shipped ``json_schema`` task configs a valid answer.
-    """
-
-    def __init__(
-        self,
-        prefix: str,
-        model_ids: list[str],
-        required_api_key: str | None = None,
-        models_reply: tuple[int, bytes] | None = None,
-        chat_reply: Callable[[dict[str, Any]], _ChatReply] = _valid_json_schema_reply,
-    ):
-        self.prefix = prefix
-        self.model_ids = model_ids
-        self.required_api_key = required_api_key
-        self.models_reply = models_reply
-        self.seen_auth_headers: list[str | None] = []
-        self.chat_reply = chat_reply
-        self.chat_requests: list[dict[str, Any]] = []
-        gateway = self
-
-        class Handler(http.server.BaseHTTPRequestHandler):
-            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
-                return
-
-            def _reply(self, status: int, obj: Any) -> None:
-                self._reply_raw(status, json.dumps(obj).encode("utf-8"))
-
-            def _reply_raw(self, status: int, body: bytes) -> None:
-                self.send_response(status)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-
-            def _authorized(self) -> bool:
-                key = gateway.required_api_key
-                if key is None or self.headers.get("Authorization") == f"Bearer {key}":
-                    return True
-                self._reply(401, {"error": "unauthorized"})
-                return False
-
-            def do_GET(self) -> None:
-                gateway.seen_auth_headers.append(self.headers.get("Authorization"))
-                if not self._authorized():
-                    return
-                if self.path != f"{gateway.prefix}/v1/models":
-                    self._reply(404, {})
-                elif gateway.models_reply is not None:
-                    self._reply_raw(*gateway.models_reply)
-                else:
-                    ids = [{"id": model_id} for model_id in gateway.model_ids]
-                    self._reply(200, {"data": ids})
-
-            def do_POST(self) -> None:
-                body = self.rfile.read(int(self.headers["Content-Length"]))
-                if not self._authorized():
-                    return
-                if self.path != f"{gateway.prefix}/v1/chat/completions":
-                    self._reply(404, {})
-                    return
-                payload = json.loads(body)
-                gateway.chat_requests.append(payload)
-                self._reply(*gateway.chat_reply(payload))
-
-        class Server(http.server.ThreadingHTTPServer):
-            # eval_json_schema.py connects 16 times at once. The default
-            # backlog of 5 drops some of those, and each retry takes a second.
-            request_queue_size = 32
-
-        self._server = Server(("127.0.0.1", 0), Handler)
-        self.port = self._server.server_address[1]
-        self.url = f"http://127.0.0.1:{self.port}{prefix}"
-        # A short poll, so closing a gateway after each test does not wait 0.5 s.
-        threading.Thread(
-            target=self._server.serve_forever, args=(0.05,), daemon=True
-        ).start()
-
-    def close(self) -> None:
-        self._server.shutdown()
-        self._server.server_close()
-
-
-@pytest.fixture
-def make_gateway():
-    gateways = []
-
-    def _make(
-        prefix: str,
-        model_ids: list[str],
-        required_api_key: str | None = None,
-        models_reply: tuple[int, bytes] | None = None,
-        chat_reply: Callable[[dict[str, Any]], _ChatReply] = _valid_json_schema_reply,
-    ) -> _Gateway:
-        gateways.append(
-            _Gateway(
-                prefix,
-                model_ids,
-                required_api_key=required_api_key,
-                models_reply=models_reply,
-                chat_reply=chat_reply,
-            )
-        )
-        return gateways[-1]
-
-    yield _make
-    for gateway in gateways:
-        gateway.close()
 
 
 class _Flow:
@@ -1883,8 +1712,8 @@ def test_json_schema_suite_passes_when_every_response_is_valid(flow, make_gatewa
         "results": {"json_schema": {"acc,none": 1.0, "acc_stderr,none": 0.0}},
         "meta": {
             "model": "router-served-name",
-            "total_trials": 28,
-            "successful_trials": 28,
+            "total_trials": 24,
+            "successful_trials": 24,
             "failed_trials": [],
         },
     }
@@ -1901,10 +1730,10 @@ def test_json_schema_suite_fails_and_reports_each_invalid_response(
     flow, make_gateway, tmp_path
 ):
     replies = {
-        "valid": _chat_completion('{"answer": 42}'),
-        "wrong type": _chat_completion('{"answer": "forty-two"}'),
-        "truncated": _chat_completion('{"answer": 42}', finish_reason="length"),
-        "not json": _chat_completion("The answer is 42."),
+        "valid": chat_completion('{"answer": 42}'),
+        "wrong type": chat_completion('{"answer": "forty-two"}'),
+        "truncated": chat_completion('{"answer": 42}', finish_reason="length"),
+        "not json": chat_completion("The answer is 42."),
         "refused": (400, {"error": "schema not supported"}),
     }
     task_config = _write_answer_task_config(tmp_path, list(replies))
@@ -2020,7 +1849,7 @@ def test_openai_api_key_reaches_the_json_schema_client(flow, make_gateway):
 
     assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     meta = _json_schema_results(flow)["meta"]
-    assert (meta["total_trials"], meta["successful_trials"]) == (28, 28)
+    assert (meta["total_trials"], meta["successful_trials"]) == (24, 24)
 
 
 def test_config_names_the_json_schema_task_config(flow, make_gateway, tmp_path):
@@ -2032,7 +1861,7 @@ def test_config_names_the_json_schema_task_config(flow, make_gateway, tmp_path):
     gateway = make_gateway(
         "",
         [_CONFIG_MODEL],
-        chat_reply=lambda payload: _chat_completion('{"answer": 42}'),
+        chat_reply=lambda payload: chat_completion('{"answer": 42}'),
     )
 
     proc = _run_json_schema(flow, gateway, config=config)
@@ -2066,7 +1895,7 @@ def test_json_schema_task_config_in_the_environment_is_ignored(
     proc = _run_json_schema(flow, gateway, env={"JSON_SCHEMA_TASK_CONFIG": task_config})
 
     assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
-    assert _json_schema_results(flow)["meta"]["total_trials"] == 28
+    assert _json_schema_results(flow)["meta"]["total_trials"] == 24
 
 
 def test_missing_json_schema_task_config_fails_before_cleanup(flow):
@@ -2094,14 +1923,14 @@ def test_missing_json_schema_task_config_fails_before_cleanup(flow):
 def test_eval_suites_all_runs_json_schema_after_the_other_suites(flow):
     proc = flow.run(*flow.host_args, "--eval-suites", "all", "--perf-suites", "none")
 
-    assert _json_schema_results(flow)["meta"]["total_trials"] == 28
-    assert len(flow.server.chat_requests) == 28
+    assert _json_schema_results(flow)["meta"]["total_trials"] == 24
+    assert len(flow.server.chat_requests) == 24
     assert proc.stdout.index("Running lm_eval for task: mbpp_plus_tpu") < (
         proc.stdout.index("Running eval_json_schema.py for task: json_schema")
     )
 
 
-def test_shipped_flat_json_config_gates_its_own_task_config(flow, make_gateway):
+def test_shipped_flat_json_config_gates_the_default_task_config(flow, make_gateway):
     name = "qwen3-0.6b-structured-flat-json"
     config = flow.write_config(
         name, (_BENCHMARKING_SRC / "configs" / f"{name}.sh").read_text()
@@ -2117,3 +1946,54 @@ def test_shipped_flat_json_config_gates_its_own_task_config(flow, make_gateway):
         request["response_format"]["json_schema"]["name"]
         for request in gateway.chat_requests
     } == {"flat_json", "character_schema", "tool_call_arguments"}
+
+
+@pytest.mark.parametrize(
+    ("max_num_seqs_line", "expected_concurrency"),
+    [
+        pytest.param("MAX_NUM_SEQS=8\n", "8", id="below_cap"),
+        pytest.param("MAX_NUM_SEQS=16\n", "16", id="at_cap"),
+        pytest.param("MAX_NUM_SEQS=128\n", "16", id="above_cap"),
+        pytest.param("", "16", id="default_512"),
+    ],
+)
+def test_json_schema_concurrency_is_capped_by_config_max_num_seqs(
+    flow, make_gateway, max_num_seqs_line, expected_concurrency
+):
+    flow.stub_python_script("eval_json_schema")
+    flow.stub_python_script("check_regression")
+    config = flow.write_config("low-max-seqs", _FIXTURE_CONFIG_BODY + max_num_seqs_line)
+    gateway = make_gateway("", [_CONFIG_MODEL])
+
+    proc = _run_json_schema(flow, gateway, config=config)
+
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert flow.values("eval_json_schema", "--concurrency") == [expected_concurrency]
+
+
+def test_pipeline_perf_schedules_nightly_single_chip_structured_flat_json():
+    pipeline = yaml.safe_load(
+        (_REPO_ROOT / ".buildkite" / "pipeline_perf.yml").read_text(encoding="utf-8")
+    )
+    steps = [
+        step
+        for group in pipeline["steps"]
+        for step in group.get("steps", [group])
+        if isinstance(step, dict)
+    ]
+    matching = [
+        step
+        for step in steps
+        if any(
+            "--config qwen3-0.6b-structured-flat-json" in cmd
+            for cmd in step.get("commands", [])
+        )
+    ]
+    assert len(matching) == 1
+    step = matching[0]
+    assert step["if"] == 'build.env("NIGHTLY") == "1"'
+    assert step["env"]["SHAPE"] == "${KUBE_SHAPE_SINGLE:-tpu7x-standard-1t/1x1x1}"
+    assert step["env"]["TPU_ACCELERATOR_TYPE"] == "${TPU_ACCELERATOR_TYPE:-tpu7x}"
+    command = " ".join(step["commands"])
+    assert "run_eval_flow.sh --config qwen3-0.6b-structured-flat-json" in command
+    assert "--run-lm-eval" not in command

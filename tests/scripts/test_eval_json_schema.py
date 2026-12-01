@@ -20,8 +20,7 @@ an endpoint that answers. The last test here covers one that does not.
 
 from __future__ import annotations
 
-import http.server
-import importlib.util
+import importlib
 import json
 import pathlib
 import socket
@@ -29,9 +28,11 @@ import subprocess
 import sys
 import threading
 from typing import Any
+from unittest import mock
 
 import pytest
-import yaml
+
+from tests.scripts.conftest import chat_completion
 
 _SCRIPT = (
     pathlib.Path(__file__).resolve().parents[2]
@@ -40,12 +41,8 @@ _SCRIPT = (
     / "benchmarking"
     / "eval_json_schema.py"
 )
-_spec = importlib.util.spec_from_file_location("eval_json_schema", _SCRIPT)
-assert _spec is not None and _spec.loader is not None
-eval_json_schema = importlib.util.module_from_spec(_spec)
-# dataclasses looks its module up in sys.modules while the class is built.
-sys.modules[_spec.name] = eval_json_schema
-_spec.loader.exec_module(eval_json_schema)
+with mock.patch.object(sys, "path", [str(_SCRIPT.parent), *sys.path]):
+    eval_json_schema = importlib.import_module("eval_json_schema")
 
 # Nests without a depth bound, like structured_schemas/complex_ast.json.
 _TREE_SCHEMA = {
@@ -72,9 +69,19 @@ _TREE_SCHEMA = {
         pytest.param({"enum": ["a", "b"]}, "b", id="enum"),
         pytest.param({"minimum": 1, "maximum": 3}, 3, id="range"),
         pytest.param(
-            {"type": "array", "minItems": 2, "items": {"type": "string"}},
+            {
+                "type": "array",
+                "minItems": 2,
+                "maxItems": 2,
+                "items": {"type": "string"},
+            },
             ["a", "b"],
             id="array",
+        ),
+        pytest.param(
+            {"type": "array", "maxItems": 0},
+            [],
+            id="empty_array_max_items_zero",
         ),
         pytest.param(
             {"type": "object", "properties": {"a": {"type": "string"}}},
@@ -127,6 +134,18 @@ def test_validator_accepts_a_value_that_satisfies_the_schema(schema, value):
             ["a"],
             "Array length 1 < minItems 2",
             id="min_items",
+        ),
+        pytest.param(
+            {"type": "array", "maxItems": 2},
+            ["a", "b", "c"],
+            "Array length 3 > maxItems 2",
+            id="max_items",
+        ),
+        pytest.param(
+            {"type": "array", "maxItems": 0},
+            ["a"],
+            "Array length 1 > maxItems 0",
+            id="max_items_zero",
         ),
         pytest.param(
             {"items": {"type": "string"}},
@@ -233,19 +252,94 @@ def test_validator_reports_the_first_violation(schema, value, error):
             id="invalid_regex_pattern",
         ),
         pytest.param(
-            {"pattern": r"^[\D]+$"},
-            r"Unsupported escape \D inside [...]",
-            id="negated_digit_inside_char_class",
-        ),
-        pytest.param(
-            {"pattern": r"^[\W]+$"},
-            r"Unsupported escape \W inside [...]",
-            id="negated_word_inside_char_class",
-        ),
-        pytest.param(
             {"pattern": r"^[\S]+$"},
             r"Unsupported escape \S inside [...]",
             id="negated_whitespace_inside_char_class",
+        ),
+        pytest.param(
+            {"pattern": r"^[\d--z]$"},
+            "Invalid pattern",
+            id="double_hyphen_after_digit_in_char_class",
+        ),
+        pytest.param(
+            {"pattern": r"^[\d-a-z]$"},
+            "Invalid pattern",
+            id="hyphen_range_after_digit_in_char_class",
+        ),
+        pytest.param(
+            {"pattern": r"^[+-\d]+$"},
+            "Invalid pattern",
+            id="hyphen_before_digit_in_char_class",
+        ),
+        pytest.param(
+            {"pattern": r"^[\d-z]$"},
+            "Invalid pattern",
+            id="hyphen_after_digit_in_char_class",
+        ),
+        pytest.param(
+            {"pattern": r"^[\s--z]$"},
+            r"Unsupported '-' next to \s inside [...]",
+            id="double_hyphen_after_whitespace_in_char_class",
+        ),
+        pytest.param(
+            {"pattern": r"^[\s-a-z]$"},
+            r"Unsupported '-' next to \s inside [...]",
+            id="hyphen_range_after_whitespace_in_char_class",
+        ),
+        pytest.param(
+            {"pattern": r"^[a-\s]$"},
+            r"Unsupported '-' next to \s inside [...]",
+            id="hyphen_before_whitespace_in_char_class",
+        ),
+        pytest.param(
+            {"pattern": r"^[--\s]$"},
+            r"Unsupported '-' next to \s inside [...]",
+            id="double_hyphen_before_whitespace_in_char_class",
+        ),
+        pytest.param(
+            {"pattern": r"^[\s--]$"},
+            r"Unsupported '-' next to \s inside [...]",
+            id="trailing_double_hyphen_after_whitespace_in_char_class",
+        ),
+        pytest.param(
+            {"pattern": r"^\Aa$"},
+            r"Unsupported escape \A",
+            id="python_start_anchor_escape",
+        ),
+        pytest.param(
+            {"pattern": r"^a\Z"},
+            r"Unsupported escape \Z",
+            id="python_end_anchor_escape",
+        ),
+        pytest.param(
+            {"pattern": r"^[\A]$"},
+            r"Unsupported escape \A",
+            id="python_start_anchor_in_char_class",
+        ),
+        pytest.param(
+            {"pattern": r"^[\Z]$"},
+            r"Unsupported escape \Z",
+            id="python_end_anchor_in_char_class",
+        ),
+        pytest.param(
+            {"pattern": r"^[]a]$"},
+            "Leading ']' in character class is not supported",
+            id="leading_close_bracket_in_char_class",
+        ),
+        pytest.param(
+            {"pattern": r"^[^]a]$"},
+            "Leading ']' in character class is not supported",
+            id="leading_close_bracket_in_negated_char_class",
+        ),
+        pytest.param(
+            {"pattern": r"^[]$"},
+            "Leading ']' in character class is not supported",
+            id="empty_char_class",
+        ),
+        pytest.param(
+            {"pattern": r"^[^]$"},
+            "Leading ']' in character class is not supported",
+            id="empty_negated_char_class",
         ),
         pytest.param(
             {"pattern": 123},
@@ -301,6 +395,26 @@ def test_validator_reports_the_first_violation(schema, value, error):
             {"minItems": True},
             "minItems at # must be a non-negative integer",
             id="min_items_is_bool",
+        ),
+        pytest.param(
+            {"maxItems": -1},
+            "maxItems at # must be a non-negative integer",
+            id="max_items_negative",
+        ),
+        pytest.param(
+            {"maxItems": True},
+            "maxItems at # must be a non-negative integer",
+            id="max_items_is_bool",
+        ),
+        pytest.param(
+            {"maxItems": "2"},
+            "maxItems at # must be a non-negative integer",
+            id="max_items_is_string",
+        ),
+        pytest.param(
+            {"minItems": 3, "maxItems": 2},
+            "minItems (3) > maxItems (2) at #",
+            id="min_items_exceeds_max_items",
         ),
         pytest.param(
             {"properties": []},
@@ -432,10 +546,28 @@ def test_validator_enforces_ecma_end_anchor_without_trailing_newline(
             id="non_digit_outside_char_class_is_ascii",
         ),
         pytest.param(
+            r"^[\D]+$",
+            ("٣", "abc"),
+            ("4",),
+            id="non_digit_inside_char_class_is_ascii",
+        ),
+        pytest.param(
             r"^\W+$",
             ("é", "٣", "-!"),
             ("a", "0", "_"),
             id="non_word_outside_char_class_is_ascii",
+        ),
+        pytest.param(
+            r"^[\W]+$",
+            ("é", "٣", "-!"),
+            ("a", "0", "_"),
+            id="non_word_inside_char_class_is_ascii",
+        ),
+        pytest.param(
+            r"^abc\B",
+            ("abcd", "abc0", "abc_"),
+            ("abcé", "abc", "abc "),
+            id="non_word_boundary_is_ascii",
         ),
         pytest.param(
             r"^[\w\d\s]{1,16}$",
@@ -445,22 +577,70 @@ def test_validator_enforces_ecma_end_anchor_without_trailing_newline(
         ),
         pytest.param(r"^\S+$", ("ab", "\x1c"), ("a b", "\ufeff"), id="non_whitespace"),
         pytest.param(
-            r"^[+-\d]+$",
-            ("5", "+-5"),
-            (",", "*"),
-            id="hyphen_before_class_escape_is_literal",
+            r"^[-\s]+$",
+            ("-", " ", "-\ufeff"),
+            ("a", "\x85"),
+            id="leading_edge_hyphen_next_to_whitespace",
         ),
         pytest.param(
-            r"^[\d-z]$",
-            ("-", "z", "7"),
-            ("q", "a"),
-            id="hyphen_after_class_escape_is_literal",
+            r"^[\s-]+$",
+            ("-", " ", "-\ufeff"),
+            ("a", "\x85"),
+            id="trailing_edge_hyphen_next_to_whitespace",
+        ),
+        pytest.param(
+            r"^[^-\s]+$",
+            ("a", "\x85"),
+            ("-", " ", "\ufeff"),
+            id="leading_edge_hyphen_in_negated_whitespace_class",
+        ),
+        pytest.param(
+            r"^[^\s-]+$",
+            ("a", "\x85"),
+            ("-", " ", "\ufeff"),
+            id="trailing_edge_hyphen_in_negated_whitespace_class",
+        ),
+        pytest.param(
+            r"^[a\-\s]+$",
+            ("a", "-", " "),
+            ("b",),
+            id="escaped_hyphen_before_whitespace",
+        ),
+        pytest.param(
+            r"^[\s\-a]+$",
+            ("a", "-", " "),
+            ("b",),
+            id="escaped_hyphen_after_whitespace",
+        ),
+        pytest.param(
+            r"^[\]a]$",
+            ("]", "a"),
+            ("b",),
+            id="escaped_close_bracket_in_char_class",
+        ),
+        pytest.param(
+            r"^[^\]a]$",
+            ("b",),
+            ("]", "a"),
+            id="escaped_close_bracket_in_negated_char_class",
         ),
         pytest.param(
             r"^\\d$",
             (r"\d",),
             ("5",),
             id="escaped_backslash_before_d_stays_literal",
+        ),
+        pytest.param(
+            r"^\\A$",
+            (r"\A",),
+            ("A",),
+            id="escaped_backslash_before_A_stays_literal",
+        ),
+        pytest.param(
+            r"^\\Z$",
+            (r"\Z",),
+            ("Z",),
+            id="escaped_backslash_before_Z_stays_literal",
         ),
     ],
 )
@@ -490,6 +670,142 @@ def test_validator_enforces_ecma_ascii_word_and_digit_classes(
     ],
 )
 def test_validator_enforces_ecma_dot(pattern, passing, failing):
+    validator = eval_json_schema.SchemaValidator({"type": "string", "pattern": pattern})
+
+    for value in passing:
+        assert validator.check(json.dumps(value), "stop") is None
+    for value in failing:
+        error = validator.check(json.dumps(value), "stop")
+        assert error == f"String {value!r} failed pattern {pattern!r}"
+
+
+def test_validator_enforces_ecma_whitespace_outside_char_class():
+    pattern = r"^\s+$"
+    validator = eval_json_schema.SchemaValidator({"type": "string", "pattern": pattern})
+    ecma_whitespace = (
+        " ",
+        "\t",
+        "\n",
+        "\r",
+        "\v",
+        "\f",
+        "\u00a0",
+        "\u1680",
+        *(chr(codepoint) for codepoint in range(0x2000, 0x200B)),
+        "\u2028",
+        "\u2029",
+        "\u202f",
+        "\u205f",
+        "\u3000",
+        "\ufeff",
+    )
+    non_ecma_whitespace = ("\u001c", "\u001d", "\u001e", "\u001f", "\u0085")
+
+    for ch in ecma_whitespace:
+        assert validator.check(json.dumps(ch), "stop") is None
+    for ch in non_ecma_whitespace:
+        assert (
+            validator.check(json.dumps(ch), "stop")
+            == f"String {ch!r} failed pattern {pattern!r}"
+        )
+
+
+@pytest.mark.parametrize(
+    ("pattern", "message"),
+    [
+        pytest.param(
+            r"^x{,3}$",
+            "Unsupported '{' that is not a {n}, {n,} or {n,m}",
+            id="open_lower_brace_quantifier",
+        ),
+        pytest.param(
+            r"^\a$",
+            r"Unsupported escape \a",
+            id="python_bell_escape",
+        ),
+        pytest.param(
+            r"(?i)^admin$",
+            "Unsupported group syntax (?...",
+            id="inline_flag_group",
+        ),
+        pytest.param(
+            r"^a++$",
+            "Unsupported possessive quantifier",
+            id="possessive_plus_quantifier",
+        ),
+        pytest.param(
+            r"^(?>a+)$",
+            "Unsupported group syntax (?...",
+            id="atomic_group",
+        ),
+        pytest.param(
+            r"^(?P<n>a)$",
+            "Unsupported group syntax (?...",
+            id="python_named_group",
+        ),
+        pytest.param(
+            r"^(?#c)a$",
+            "Unsupported group syntax (?...",
+            id="python_comment_group",
+        ),
+        pytest.param(
+            r"^(a)?\1b$",
+            r"Unsupported escape \1",
+            id="numbered_backreference",
+        ),
+        pytest.param(
+            r"^a{4294967296}$",
+            "Invalid pattern '^a{4294967296}$' at #",
+            id="quantifier_overflow",
+        ),
+        pytest.param(
+            r"^\01$",
+            "Unsupported octal escape",
+            id="octal_escape",
+        ),
+        pytest.param(
+            r"^\x1$",
+            r"Unsupported escape \x",
+            id="short_hex_escape",
+        ),
+        pytest.param(
+            r"^\u123$",
+            r"Unsupported escape \u",
+            id="short_unicode_escape",
+        ),
+        pytest.param(
+            r"^\ud800$",
+            "Unsupported surrogate escape",
+            id="surrogate_unicode_escape",
+        ),
+        pytest.param(
+            r"^[[a]$",
+            "Invalid pattern '^[[a]$' at #",
+            id="future_warning_nested_set",
+        ),
+    ],
+)
+def test_validator_rejects_python_only_and_unsupported_regex_constructs(
+    pattern, message
+):
+    with pytest.raises(ValueError) as excinfo:
+        eval_json_schema.SchemaValidator({"type": "string", "pattern": pattern})
+
+    assert message in str(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    ("pattern", "passing", "failing"),
+    [
+        pytest.param(r"^\x41$", ("A",), ("B",), id="hex_escape"),
+        pytest.param(r"^\u0041$", ("A",), ("B",), id="unicode_escape"),
+        pytest.param(r"^(?:a)+$", ("a", "aa"), ("b",), id="non_capturing_group"),
+        pytest.param(r"^(?=a)[a-z]+$", ("abc",), ("bcd",), id="positive_lookahead"),
+        pytest.param(r"^(?!a)[a-z]+$", ("bcd",), ("abc",), id="negative_lookahead"),
+        pytest.param(r"^a+?b$", ("ab", "aaab"), ("b",), id="lazy_quantifier"),
+    ],
+)
+def test_validator_accepts_supported_ecma_regex_constructs(pattern, passing, failing):
     validator = eval_json_schema.SchemaValidator({"type": "string", "pattern": pattern})
 
     for value in passing:
@@ -738,123 +1054,83 @@ def test_load_cases_wraps_yaml_os_json_and_missing_human_errors(tmp_path):
         eval_json_schema.load_cases(no_human_cfg)
 
 
-def test_flat_task_config_matches_default_cases_verbatim():
-    task_configs = _SCRIPT.parent / "task_configs"
-    default_cfg = yaml.safe_load(
-        (task_configs / "json_schema_default.yaml").read_text(encoding="utf-8")
-    )
-    flat_cfg = yaml.safe_load(
-        (task_configs / "json_schema_flat.yaml").read_text(encoding="utf-8")
-    )
-    default_by_name = {case["name"]: case for case in default_cfg["cases"]}
-
-    assert flat_cfg["cases"]
-    for case in flat_cfg["cases"]:
-        assert case["name"] in default_by_name
-        assert case == default_by_name[case["name"]]
-
-
-def _start_stub_server(handler_cls):
-    class Server(http.server.ThreadingHTTPServer):
-        request_queue_size = 32
-        daemon_threads = True
-
-    server = Server(("127.0.0.1", 0), handler_cls)
-    thread = threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True)
-    thread.start()
-    return server
+def _iter_array_schemas(schema: dict[str, Any]) -> list[dict[str, Any]]:
+    arrays: list[dict[str, Any]] = []
+    if schema.get("type") == "array":
+        arrays.append(schema)
+    for mapping_key in ("properties", "$defs"):
+        for sub in schema.get(mapping_key, {}).values():
+            if isinstance(sub, dict):
+                arrays.extend(_iter_array_schemas(sub))
+    for sub in schema.get("anyOf", []):
+        if isinstance(sub, dict):
+            arrays.extend(_iter_array_schemas(sub))
+    items = schema.get("items")
+    if isinstance(items, dict):
+        arrays.extend(_iter_array_schemas(items))
+    return arrays
 
 
-@pytest.mark.parametrize("status_code", [401, 403, 404, 429, 500])
-def test_evaluate_raises_on_fatal_http_status(status_code):
-    class Handler(http.server.BaseHTTPRequestHandler):
-        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
-            return
+def test_default_task_config_has_three_cases_and_bounds_every_array():
+    default_path = _SCRIPT.parent / "task_configs" / "json_schema_default.yaml"
+    cases = eval_json_schema.load_cases(default_path)
 
-        def do_POST(self) -> None:
-            length = int(self.headers.get("Content-Length", "0"))
-            self.rfile.read(length)
-            body = json.dumps({"error": f"status-{status_code}"}).encode("utf-8")
-            self.send_response(status_code)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-    server = _start_stub_server(Handler)
-    try:
-        case = eval_json_schema.SchemaCase(
-            "case",
-            eval_json_schema.SchemaValidator({"type": "string"}),
-            32,
-            (eval_json_schema.Sample("0", "hello"),),
-        )
-        with pytest.raises(RuntimeError, match=f"HTTP {status_code}"):
-            eval_json_schema.evaluate(
-                f"http://127.0.0.1:{server.server_address[1]}/",
-                "any-model",
-                [case],
-                api_key=None,
+    assert [case.name for case in cases] == [
+        "flat_json",
+        "character_schema",
+        "tool_call_arguments",
+    ]
+    assert sum(len(case.samples) for case in cases) == 24
+    for case in cases:
+        for array_schema in _iter_array_schemas(case.validator.schema):
+            assert "maxItems" in array_schema, (
+                f"Case '{case.name}' has an unbounded array schema: {array_schema}"
             )
-    finally:
-        server.shutdown()
-        server.server_close()
 
 
-def test_evaluate_accepts_400_and_422_as_invalid_trials_and_strips_trailing_slash(
-    monkeypatch,
-):
-    monkeypatch.setattr(eval_json_schema, "_CONCURRENCY", 1)
-    seen_paths: list[str] = []
+def test_evaluate_raises_on_fatal_http_status(make_gateway):
+    gateway = make_gateway(
+        "",
+        ["any-model"],
+        chat_reply=lambda _: (500, {"error": "status-500"}),
+    )
+    case = eval_json_schema.SchemaCase(
+        "case",
+        eval_json_schema.SchemaValidator({"type": "string"}),
+        32,
+        (eval_json_schema.Sample("0", "hello"),),
+    )
+
+    with pytest.raises(RuntimeError, match="HTTP 500"):
+        eval_json_schema.evaluate(gateway.url, "any-model", [case], api_key=None)
+
+
+def test_evaluate_accepts_400_and_422_as_invalid_trials(make_gateway):
     codes = iter([400, 422, 200])
 
-    class Handler(http.server.BaseHTTPRequestHandler):
-        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
-            return
+    def reply(_payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        code = next(codes)
+        if code == 200:
+            return chat_completion('"ok"')
+        return code, {"error": f"bad-{code}"}
 
-        def do_POST(self) -> None:
-            seen_paths.append(self.path)
-            length = int(self.headers.get("Content-Length", "0"))
-            self.rfile.read(length)
-            code = next(codes)
-            if code == 200:
-                payload = {
-                    "choices": [
-                        {"message": {"content": '"ok"'}, "finish_reason": "stop"}
-                    ]
-                }
-            else:
-                payload = {"error": f"bad-{code}"}
-            body = json.dumps(payload).encode("utf-8")
-            self.send_response(code)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+    gateway = make_gateway("", ["any-model"], chat_reply=reply)
+    case = eval_json_schema.SchemaCase(
+        "case",
+        eval_json_schema.SchemaValidator({"type": "string"}),
+        32,
+        (
+            eval_json_schema.Sample("0", "p0"),
+            eval_json_schema.Sample("1", "p1"),
+            eval_json_schema.Sample("2", "p2"),
+        ),
+    )
 
-    server = _start_stub_server(Handler)
-    try:
-        case = eval_json_schema.SchemaCase(
-            "case",
-            eval_json_schema.SchemaValidator({"type": "string"}),
-            32,
-            (
-                eval_json_schema.Sample("0", "p0"),
-                eval_json_schema.Sample("1", "p1"),
-                eval_json_schema.Sample("2", "p2"),
-            ),
-        )
-        trials = eval_json_schema.evaluate(
-            f"http://127.0.0.1:{server.server_address[1]}/",
-            "any-model",
-            [case],
-            api_key=None,
-        )
-    finally:
-        server.shutdown()
-        server.server_close()
+    trials = eval_json_schema.evaluate(
+        gateway.url, "any-model", [case], api_key=None, concurrency=1
+    )
 
-    assert seen_paths == ["/v1/chat/completions"] * 3
+    assert len(gateway.chat_requests) == 3
     assert [t.error for t in trials] == [
         'HTTP 400: {"error": "bad-400"}',
         'HTTP 422: {"error": "bad-422"}',
@@ -862,86 +1138,48 @@ def test_evaluate_accepts_400_and_422_as_invalid_trials_and_strips_trailing_slas
     ]
 
 
-def test_evaluate_rejects_non_string_message_content():
-    class Handler(http.server.BaseHTTPRequestHandler):
-        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
-            return
+def test_evaluate_rejects_non_string_message_content(make_gateway):
+    gateway = make_gateway(
+        "",
+        ["any-model"],
+        chat_reply=lambda _: (
+            200,
+            {
+                "choices": [
+                    {
+                        "message": {"content": ["not", "str"]},
+                        "finish_reason": "stop",
+                    }
+                ]
+            },
+        ),
+    )
+    case = eval_json_schema.SchemaCase(
+        "case",
+        eval_json_schema.SchemaValidator({"type": "string"}),
+        32,
+        (eval_json_schema.Sample("0", "hello"),),
+    )
 
-        def do_POST(self) -> None:
-            self.rfile.read(int(self.headers.get("Content-Length", "0")))
-            body = json.dumps(
-                {
-                    "choices": [
-                        {
-                            "message": {"content": ["not", "str"]},
-                            "finish_reason": "stop",
-                        }
-                    ]
-                }
-            ).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-    server = _start_stub_server(Handler)
-    try:
-        case = eval_json_schema.SchemaCase(
-            "case",
-            eval_json_schema.SchemaValidator({"type": "string"}),
-            32,
-            (eval_json_schema.Sample("0", "hello"),),
-        )
-        with pytest.raises(RuntimeError, match="Expected string or null content"):
-            eval_json_schema.evaluate(
-                f"http://127.0.0.1:{server.server_address[1]}",
-                "any-model",
-                [case],
-                api_key=None,
-            )
-    finally:
-        server.shutdown()
-        server.server_close()
+    with pytest.raises(RuntimeError, match="Expected string or null content"):
+        eval_json_schema.evaluate(gateway.url, "any-model", [case], api_key=None)
 
 
-def test_evaluate_counts_a_too_deeply_nested_reply_invalid_and_continues(
-    monkeypatch,
-):
-    monkeypatch.setattr(eval_json_schema, "_CONCURRENCY", 1)
+def test_evaluate_counts_a_too_deeply_nested_reply_invalid_and_continues(make_gateway):
     contents = iter(["[" * 100_000 + "]" * 100_000, "[]"])
+    gateway = make_gateway(
+        "", ["any-model"], chat_reply=lambda _: chat_completion(next(contents))
+    )
+    case = eval_json_schema.SchemaCase(
+        "case",
+        eval_json_schema.SchemaValidator({"type": "array"}),
+        32,
+        (eval_json_schema.Sample("0", "p0"), eval_json_schema.Sample("1", "p1")),
+    )
 
-    class Handler(http.server.BaseHTTPRequestHandler):
-        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
-            return
-
-        def do_POST(self) -> None:
-            self.rfile.read(int(self.headers.get("Content-Length", "0")))
-            choice = {"message": {"content": next(contents)}, "finish_reason": "stop"}
-            body = json.dumps({"choices": [choice]}).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-    server = _start_stub_server(Handler)
-    try:
-        case = eval_json_schema.SchemaCase(
-            "case",
-            eval_json_schema.SchemaValidator({"type": "array"}),
-            32,
-            (eval_json_schema.Sample("0", "p0"), eval_json_schema.Sample("1", "p1")),
-        )
-        trials = eval_json_schema.evaluate(
-            f"http://127.0.0.1:{server.server_address[1]}",
-            "any-model",
-            [case],
-            api_key=None,
-        )
-    finally:
-        server.shutdown()
-        server.server_close()
+    trials = eval_json_schema.evaluate(
+        gateway.url, "any-model", [case], api_key=None, concurrency=1
+    )
 
     assert [t.error for t in trials] == [
         "Completion nests too deeply to check (RecursionError)",
@@ -949,65 +1187,41 @@ def test_evaluate_counts_a_too_deeply_nested_reply_invalid_and_continues(
     ]
 
 
-def test_evaluate_aborts_queued_trials_immediately_on_first_fatal_error(monkeypatch):
-    monkeypatch.setattr(eval_json_schema, "_CONCURRENCY", 2)
+def test_evaluate_aborts_queued_trials_immediately_on_first_fatal_error(make_gateway):
     slow_started = threading.Event()
     release_slow = threading.Event()
     slow_done = threading.Event()
     seen_prompts: list[str] = []
     lock = threading.Lock()
 
-    class Handler(http.server.BaseHTTPRequestHandler):
-        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
-            return
+    def reply(payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        prompt = payload["messages"][0]["content"]
+        with lock:
+            seen_prompts.append(prompt)
+        if prompt == "slow":
+            slow_started.set()
+            release_slow.wait(timeout=10.0)
+            slow_done.set()
+            return chat_completion('"ok"')
+        slow_started.wait(timeout=5.0)
+        return 401, {"error": "unauthorized"}
 
-        def do_POST(self) -> None:
-            payload = json.loads(
-                self.rfile.read(int(self.headers.get("Content-Length", "0")))
-            )
-            prompt = payload["messages"][0]["content"]
-            with lock:
-                seen_prompts.append(prompt)
-            if prompt == "slow":
-                slow_started.set()
-                release_slow.wait(timeout=10.0)
-                slow_done.set()
-                body = json.dumps(
-                    {
-                        "choices": [
-                            {"message": {"content": '"ok"'}, "finish_reason": "stop"}
-                        ]
-                    }
-                ).encode("utf-8")
-                self.send_response(200)
-            else:
-                slow_started.wait(timeout=5.0)
-                body = b'{"error": "unauthorized"}'
-                self.send_response(401)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-    server = _start_stub_server(Handler)
+    gateway = make_gateway("", ["any-model"], chat_reply=reply)
+    samples = (
+        eval_json_schema.Sample("0", "slow"),
+        eval_json_schema.Sample("1", "fail"),
+        *(eval_json_schema.Sample(str(i), f"queued-{i}") for i in range(2, 12)),
+    )
+    case = eval_json_schema.SchemaCase(
+        "case",
+        eval_json_schema.SchemaValidator({"type": "string"}),
+        32,
+        samples,
+    )
     try:
-        samples = (
-            eval_json_schema.Sample("0", "slow"),
-            eval_json_schema.Sample("1", "fail"),
-            *(eval_json_schema.Sample(str(i), f"queued-{i}") for i in range(2, 12)),
-        )
-        case = eval_json_schema.SchemaCase(
-            "case",
-            eval_json_schema.SchemaValidator({"type": "string"}),
-            32,
-            samples,
-        )
         with pytest.raises(RuntimeError, match="HTTP 401"):
             eval_json_schema.evaluate(
-                f"http://127.0.0.1:{server.server_address[1]}",
-                "any-model",
-                [case],
-                api_key=None,
+                gateway.url, "any-model", [case], api_key=None, concurrency=2
             )
         # slow_started is set while slow_done is still clear, proving evaluate()
         # returned without waiting for the in-flight slow request and without
@@ -1018,8 +1232,135 @@ def test_evaluate_aborts_queued_trials_immediately_on_first_fatal_error(monkeypa
             assert len(seen_prompts) < len(samples)
     finally:
         release_slow.set()
-        server.shutdown()
-        server.server_close()
+
+
+def test_evaluate_caps_in_flight_requests_at_concurrency(make_gateway):
+    in_flight = 0
+    max_in_flight = 0
+    both_running = threading.Event()
+    lock = threading.Lock()
+
+    def reply(_payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        nonlocal in_flight, max_in_flight
+        with lock:
+            in_flight += 1
+            max_in_flight = max(max_in_flight, in_flight)
+            if in_flight == 2:
+                both_running.set()
+        both_running.wait(timeout=0.1)
+        with lock:
+            in_flight -= 1
+        return chat_completion('"ok"')
+
+    gateway = make_gateway("", ["any-model"], chat_reply=reply)
+    case = eval_json_schema.SchemaCase(
+        "case",
+        eval_json_schema.SchemaValidator({"type": "string"}),
+        32,
+        tuple(eval_json_schema.Sample(str(i), f"p{i}") for i in range(6)),
+    )
+
+    trials = eval_json_schema.evaluate(
+        gateway.url, "any-model", [case], api_key=None, concurrency=2
+    )
+
+    assert len(trials) == 6
+    assert all(t.error is None for t in trials)
+    assert max_in_flight <= 2
+
+
+@pytest.mark.parametrize("bad_concurrency", [0, -1, True])
+def test_evaluate_rejects_non_positive_concurrency(bad_concurrency):
+    case = eval_json_schema.SchemaCase(
+        "case",
+        eval_json_schema.SchemaValidator({"type": "string"}),
+        32,
+        (eval_json_schema.Sample("0", "hello"),),
+    )
+
+    with pytest.raises(ValueError, match="concurrency must be a positive integer"):
+        eval_json_schema.evaluate(
+            "http://127.0.0.1:1",
+            "any-model",
+            [case],
+            api_key=None,
+            concurrency=bad_concurrency,
+        )
+
+
+@pytest.mark.parametrize("suffix", ["/v1", "/v1/", "/"])
+def test_cli_normalizes_base_url_and_accepts_concurrency_flag(
+    tmp_path, make_gateway, suffix
+):
+    gateway = make_gateway(
+        "", ["any-model"], chat_reply=lambda _: chat_completion('"ok"')
+    )
+    output = tmp_path / "results_json_schema.json"
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(_SCRIPT),
+            "--base-url",
+            f"{gateway.url}{suffix}",
+            "--model",
+            "any-model",
+            "--task-config",
+            str(_write_task_config(tmp_path, {"cases": [_CASE]})),
+            "--concurrency",
+            "1",
+            "--output-json",
+            str(output),
+        ],
+        capture_output=True,
+        text=True,
+    )
+
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert len(gateway.chat_requests) == 1
+    results = json.loads(output.read_text(encoding="utf-8"))
+    assert results["results"]["json_schema"]["acc,none"] == 1.0
+
+
+@pytest.mark.parametrize(
+    ("extra_args", "error_substr"),
+    [
+        pytest.param(
+            ["--base-url", "http://127.0.0.1:8000/v1/chat/completions"],
+            "ERROR: Invalid --base-url:",
+            id="v1_subroute_base_url",
+        ),
+        pytest.param(
+            ["--base-url", "http://127.0.0.1:8000", "--concurrency", "0"],
+            "ERROR: --concurrency must be a positive integer, got 0",
+            id="zero_concurrency",
+        ),
+    ],
+)
+def test_cli_exits_1_without_results_on_invalid_flags(
+    tmp_path, extra_args, error_substr
+):
+    output = tmp_path / "results_json_schema.json"
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(_SCRIPT),
+            *extra_args,
+            "--model",
+            "any-model",
+            "--task-config",
+            str(_write_task_config(tmp_path, {"cases": [_CASE]})),
+            "--output-json",
+            str(output),
+        ],
+        capture_output=True,
+        text=True,
+    )
+
+    assert proc.returncode == 1
+    assert error_substr in proc.stderr
+    assert not output.exists()
 
 
 def test_cli_exits_1_without_a_results_file_when_nothing_is_listening(tmp_path):

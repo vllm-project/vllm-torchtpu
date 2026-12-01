@@ -426,11 +426,12 @@ run_json_schema_eval() {
     local eval_log="${RESULTS_DIR}/eval_check_${task}.md"
 
     rm -f "$RESULTS_DIR/results_${task}.json"
-    echo "Running eval_json_schema.py for task: $task (task config: $JSON_SCHEMA_TASK_CONFIG)..."
+    echo "Running eval_json_schema.py for task: $task (task config: $JSON_SCHEMA_TASK_CONFIG, concurrency: $JSON_SCHEMA_CONCURRENCY)..."
     if ! python3 "$SCRIPT_DIR/eval_json_schema.py" \
         --base-url "$BASE_URL" \
         --model "$MODEL" \
         --task-config "$JSON_SCHEMA_TASK_CONFIG" \
+        --concurrency "$JSON_SCHEMA_CONCURRENCY" \
         --output-json "$RESULTS_DIR/results_${task}.json"; then
         echo "::error::eval_json_schema.py could not evaluate $task. See logs above for details."
         fail=1
@@ -746,6 +747,14 @@ EXTRA_LM_EVAL_MODEL_ARGS=$(python3 -c 'import json, sys; print(json.load(open(sy
 LM_EVAL_GEN_KWARGS=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get("lm_eval_gen_kwargs", ""))' "$RESULTS_DIR/config.json")
 EVAL_TOLERANCE=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["eval_tolerance"])' "$RESULTS_DIR/config.json")
 PERF_TOLERANCE=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get("perf_tolerance", 0.05))' "$RESULTS_DIR/config.json")
+JSON_SCHEMA_CONCURRENCY=$(python3 -c '
+import json, sys
+max_seqs = json.load(open(sys.argv[1])).get("max_num_seqs")
+if isinstance(max_seqs, int) and not isinstance(max_seqs, bool) and max_seqs > 0:
+    print(min(16, max_seqs))
+else:
+    print(16)
+' "$RESULTS_DIR/config.json")
 
 fail=0
 
