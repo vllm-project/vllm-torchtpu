@@ -69,6 +69,17 @@ as p01's decode leg passes its own, so an entry run keeps the measured KV
 cache size whatever default the tree has; this is the one value in
 `serve_args` that the record run did not pass.
 
+Two serve arguments need a capability that a tree may lack, and
+`not_yet_supported` lists environment values only:
+
+- p01's decode leg passes `--data-parallel-multi-port-external-lb`. On a tree
+  without single-host multi-port DP (the `tpu_multiport_dp` section), the
+  external-LB children pass core-indexed `--device-ids` and enter the
+  cross-host DP rendezvous, so the leg fails at startup: omit the flag there.
+- A leg that names `--scheduler-cls` keeps the pipeline chunk scheduler off
+  on a PP > 1 leg, and with it `TPU_PP_CHUNK_SLACK`, on a tree where the two
+  schedulers do not compose; the prefill legs therefore name no class.
+
 ## Reading a gate entry
 
 `legs` derive from the point named in `base_point`, with one replica each and

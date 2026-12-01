@@ -204,6 +204,8 @@ legs:
       - "4"
       - "--data-parallel-size-local"
       - "4"
+      # Single-host multi-port DP: a tree without it fails at startup with
+      # this flag; omit the flag there (README.md).
       - "--data-parallel-multi-port-external-lb"
       - "--kv-transfer-config"
       - "{\"kv_connector\":\"TPURaidenConnector\",\"kv_connector_module_path\":\"vllm_torchtpu.distributed.kv_transfer.tpu_connector\",\"kv_role\":\"kv_consumer\",\"kv_port\":14579}"
