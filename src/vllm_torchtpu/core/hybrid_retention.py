@@ -68,15 +68,17 @@ multi-turn think-time within a strictly bounded HBM pin budget:
    (chained block-hash match), and fork anchors are keyed by block hash.
    Total pinned Mamba blocks across ``_conv_lru`` and ``_fork_lru`` are
    strictly capped by ``max_pinned_blocks``: ``_MAX_PINNED_BLOCKS`` (360)
-   by default; the pipeline chunk scheduler passes
+   by default; the pipeline chunk scheduler and PrefixAwareScheduler pass
    ``pinned_block_cap(pool size)``, at most 5% of the pool, and
    guards on ``block_pool.get_new_blocks`` / ``allocate_slots`` evict retained
    entries when the pool itself is short of blocks. An ``allocate_slots``
    refusal is classified first (see ``ALLOC_NONE_REASONS``); only a real
    shortage evicts, and only as many entries as cover it.
 
-Models without a Mamba group, or with prefix caching off, are untouched. A
-scheduler builds this only where :func:`retention_wanted` says so.
+Models without a Mamba group, or with prefix caching off, are untouched. The
+pipeline chunk scheduler builds this where :func:`retention_wanted` says so,
+and PrefixAwareScheduler with the ``tpu_scheduler.hybrid_state_retention``
+option.
 """
 
 from __future__ import annotations
