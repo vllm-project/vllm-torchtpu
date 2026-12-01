@@ -1,0 +1,186 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""CPU (Pallas interpret) tests: the folded decode MoE kernel (permute +
+streamed expert MLP + combine in one call) against the three steps run apart."""
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+
+from vllm_torchtpu.kernels.megablox import gmm_decode_stream as S
+
+K, F, G, CHUNK = 1024, 512, 6, 256
+
+
+def _weights():
+    keys = jax.random.split(jax.random.key(1), 4)
+    w1 = (jax.random.normal(keys[0], (G, K, 2 * F)) * 2).astype(jnp.float4_e2m1fn)
+    w2 = (jax.random.normal(keys[1], (G, F, K)) * 2).astype(jnp.float4_e2m1fn)
+    s1 = jax.random.uniform(keys[2], (G, K // 128, 1, 2 * F), jnp.float32, 0.01, 0.03)
+    s2 = jax.random.uniform(keys[3], (G, F // 128, 1, K), jnp.float32, 0.01, 0.03)
+    return w1, w2, s1, s2
+
+
+def _routing(num_tokens, topk, seed, local_share, hot=None):
+    """EP routing of one rank: local expert ids in [0, G) or -1, the
+    expert-sorted routed row of each (token, k), group sizes, valid rows."""
+    rng = np.random.default_rng(seed)
+    ids = np.full((num_tokens, topk), -1, np.int32)
+    for t in range(num_tokens):
+        for k in range(topk):
+            if rng.random() < local_share:
+                ids[t, k] = hot if hot is not None else rng.integers(0, G)
+        loc = [e for e in ids[t] if e >= 0]
+        if len(set(loc)) != len(loc):  # an expert at most once per token
+            seen = set()
+            for k in range(topk):
+                if ids[t, k] >= 0:
+                    if ids[t, k] in seen:
+                        ids[t, k] = -1
+                    seen.add(ids[t, k])
+    keys = np.where(ids >= 0, ids, G).reshape(-1)
+    order = np.argsort(keys, kind="stable")
+    revert = np.empty_like(order)
+    revert[order] = np.arange(order.size)
+    gs = np.bincount(keys, minlength=G + 1)[:G].astype(np.int32)
+    w = rng.uniform(0.05, 0.5, (num_tokens, topk)).astype(np.float32)
+    w = np.where(ids >= 0, w, 0).astype(jnp.bfloat16)
+    return revert.astype(np.int32), gs, int(gs.sum()), w, order
+
+
+def _unfolded(hidden, revert, w, gs, valid, order, wts, slots):
+    """bounded permute -> gmm_decode_stream_mlp -> bounded combine, apart."""
+    num_tokens, topk = w.shape
+    w1, w2, s1, s2 = wts
+    tok = order // topk  # token of each expert-sorted routed row
+    h = np.asarray(hidden.astype(jnp.float32))
+    h = np.where(np.isfinite(h), h, 0)
+    x = jnp.asarray(h[tok]).astype(jnp.bfloat16)
+    rows = S.gmm_decode_stream_mlp(
+        x, w1, w2, jnp.asarray(gs), s1, s2, jnp.zeros((1,), jnp.int32),
+        fuse_act="swigluoai", out_dtype=jnp.bfloat16, chunk_rows=CHUNK,
+        slots=slots, max_group_size=num_tokens, interpret=True,
+    )
+    rows = jnp.where(jnp.arange(rows.shape[0])[:, None] < valid, rows, 0)
+    comb = np.zeros((num_tokens, rows.shape[0]), np.float32)
+    for t in range(num_tokens):
+        for k in range(topk):
+            comb[t, revert[t * topk + k]] += float(w[t, k])
+    out = jnp.dot(
+        jnp.asarray(comb).astype(jnp.bfloat16), rows,
+        preferred_element_type=jnp.float32,
+    )
+    return np.asarray(out.astype(jnp.bfloat16).astype(jnp.float32))
+
+
+@pytest.mark.parametrize(
+    "num_tokens,topk,share,slots,rcap,hot,nan_row",
+    [
+        (128, 4, 0.2, 3, 512, None, None),  # small-m buckets, all rows in VMEM
+        (128, 4, 0.2, 3, 128, None, 5),  # one 128-row cap; a NaN token
+        (256, 4, 0.15, 2, 512, None, None),  # > 512 routed rows: 2 token blocks
+        (256, 4, 0.15, 3, 512, 2, None),  # one hot expert: bf16 128-row tiles
+        (128, 4, 0.0, 3, 256, None, None),  # no local route: zeros
+    ],
+)
+def test_fold_matches_unfolded(num_tokens, topk, share, slots, rcap, hot, nan_row):
+    wts = _weights()
+    revert, gs, valid, w, order = _routing(num_tokens, topk, 7, share, hot)
+    assert valid <= rcap
+    hidden = jax.random.uniform(
+        jax.random.key(3), (num_tokens, K), jnp.float32, -1, 1
+    ).astype(jnp.bfloat16)
+    if nan_row is not None:
+        hidden = hidden.at[nan_row, 3].set(jnp.nan)
+    ref = _unfolded(hidden, revert, w, gs, valid, order, wts, slots)
+    w1, w2, s1, s2 = wts
+    out = S.gmm_decode_stream_fold(
+        hidden, jnp.asarray(revert), jnp.asarray(w), jnp.asarray([valid], jnp.int32),
+        w1, w2, jnp.asarray(gs), s1, s2, jnp.zeros((1,), jnp.int32),
+        fuse_act="swigluoai", chunk_rows=CHUNK, slots=slots, rcap=rcap,
+        interpret=True,
+    )
+    out = np.asarray(out.astype(jnp.float32))
+    if nan_row is not None:
+        # The NaN element is zeroed before the permute, as the bounded permute does.
+        assert np.isfinite(out).all()
+    np.testing.assert_array_equal(out, ref)
+    if share == 0:
+        assert not out.any()
+
+
+def test_fold_rcap():
+    # All routed rows when they fit, else a power-of-two cap of 128 rows.
+    assert S.fold_rcap(128, 4, K, F, K, CHUNK, 3) == 512
+    assert S.fold_rcap(128, 4, K, F, K, CHUNK, 3, max_rcap=256) == 256
+    assert S.fold_rcap(96, 4, K, F, K, CHUNK, 3) is None  # T % 128 tiles
+    # Served shape (MiniMax M3 EP8 decode, T=256): fits with 3 and 4 slots.
+    r3 = S.fold_rcap(256, 4, 6144, 3072, 6144, 1536, 3)
+    r4 = S.fold_rcap(256, 4, 6144, 3072, 6144, 1536, 4)
+    assert r3 is not None and r4 is not None and r4 <= r3
+
+
+def test_fused_moe_func_fold_wiring(monkeypatch):
+    """fused_moe_func with TPU_MOE_DECODE_STREAM_FOLD_COMBINE on an EP one-hot
+    step routes through the folded kernel (CPU: interpret, TPU-only gates
+    patched) and returns each token's weighted local expert outputs."""
+    import functools
+
+    from vllm_torchtpu.layers.core import fused_moe_gmm as M
+
+    monkeypatch.setenv("TPU_MOE_DECODE_STREAM_FOLD_COMBINE", "1")
+    monkeypatch.setenv("TPU_GMM_V2_DECODE_STREAM", f"{CHUNK}:3@2048")
+    monkeypatch.setattr(M, "_use_bounded_onehot", lambda *a: True)
+    monkeypatch.setattr(S, "eligible", lambda *a: None)
+    calls = []
+    fold = functools.partial(S.gmm_decode_stream_fold, interpret=True)
+    monkeypatch.setattr(
+        S, "gmm_decode_stream_fold", lambda *a, **k: calls.append(1) or fold(*a, **k)
+    )
+    num_tokens, topk, ep = 128, 4, 4
+    w1, w2, s1, s2 = _weights()
+    rng = np.random.default_rng(5)
+    ids = np.stack([rng.choice(G * ep, topk, replace=False) for _ in range(num_tokens)])
+    w = rng.uniform(0.05, 0.5, (num_tokens, topk)).astype(np.float32)
+    hidden = jax.random.uniform(
+        jax.random.key(4), (num_tokens, K), jnp.float32, -1, 1
+    ).astype(jnp.bfloat16)
+    start = G  # this rank owns global experts [G, 2G)
+    out = M.fused_moe_func(
+        hidden, w1, w2, s1, s2, None, None,
+        jnp.asarray(w).astype(jnp.bfloat16), jnp.asarray(ids, jnp.int32),
+        experts_start=jnp.asarray(start, jnp.int32), topk=topk,
+        activation="swigluoai", use_ep=True, use_sparse_core=True,
+        onehot_moe_permute_threshold=2048,
+    )
+    assert calls, "the folded kernel did not run"
+    # Dequantized reference per (token, local route).
+    from vllm_torchtpu.kernels.megablox.gmm_v2 import gate_up_act
+
+    h = np.asarray(hidden.astype(jnp.float32))
+    w1f = np.asarray(w1.astype(jnp.float32)) * np.repeat(np.asarray(s1)[:, :, 0], 128, 1)
+    w2f = np.asarray(w2.astype(jnp.float32)) * np.repeat(np.asarray(s2)[:, :, 0], 128, 1)
+    wb = np.asarray(jnp.asarray(w).astype(jnp.bfloat16).astype(jnp.float32))
+    ref = np.zeros((num_tokens, K), np.float32)
+    for t in range(num_tokens):
+        for k in range(topk):
+            e = ids[t, k] - start
+            if 0 <= e < G:
+                a = h[t : t + 1] @ w1f[e]
+                y = gate_up_act(jnp.asarray(a[:, :F]), jnp.asarray(a[:, F:]), "swigluoai")
+                y = np.asarray(y.astype(jnp.bfloat16).astype(jnp.float32)) @ w2f[e]
+                ref[t] += wb[t, k] * y[0]
+    out = np.asarray(out.astype(jnp.float32))
+    assert np.abs(out - ref).max() <= 2e-2 * np.abs(ref).max()

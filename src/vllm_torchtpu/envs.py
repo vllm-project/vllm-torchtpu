@@ -1328,6 +1328,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # gmm) is exposed per call. "<chunk_rows>:<slots>[@<max size_m>]", "on" =
     # 768:4@512. Same numerics as the fp8 rhs feed. Empty = off.
     "TPU_GMM_V2_DECODE_STREAM": env_str("TPU_GMM_V2_DECODE_STREAM", ""),
+    # EP one-hot decode MoE with TPU_GMM_V2_DECODE_STREAM: fold the bounded
+    # one-hot permute and combine into the streamed expert kernel
+    # (gmm_decode_stream_fold): routed rows are gathered into VMEM, computed
+    # in place, and combined into token rows there, so neither the permuted
+    # rows nor the expert outputs round-trip HBM and two kernels per MoE layer
+    # go. "1"/"on" = keep as many routed rows in VMEM as fit (a step with more
+    # valid rows runs unfolded); N = at most N rows. Same values as unfolded.
+    # Empty = off.
+    "TPU_MOE_DECODE_STREAM_FOLD_COMBINE": env_str(
+        "TPU_MOE_DECODE_STREAM_FOLD_COMBINE", ""
+    ),
     # MSA indexer decode (transposed block_q class, folded 4-bit pages)
     # options, comma-separated: "issue" = a full page group starts its page
     # copies without a per-page live check or block-table clamp; "slots<N>" =
