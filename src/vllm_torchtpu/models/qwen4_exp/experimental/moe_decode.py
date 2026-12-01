@@ -771,7 +771,7 @@ def _padding_mask_declined() -> str | None:
     if envs.FUSED_MOE_DECODE_KERNEL_FOLD == "off":
         return "needs FUSED_MOE_DECODE_KERNEL_FOLD"
     if (
-        not shared_envs.TPU_MOE_SKIP_PADDED_TOKENS
+        not shared_envs.TPU_MOE_SKIP_PADDED_TOKENS  # experimental-env-read: shared
         or token_padding._padding_state is None
     ):
         return "needs TPU_MOE_SKIP_PADDED_TOKENS=1 (the real-row count is its mask's)"
@@ -795,7 +795,7 @@ def arm_model(
 
     Call once per loaded model, after its weights have their final layout.
     Collective over the EP group when EP is on: every rank must call it."""
-    if not shared_envs.FUSED_MOE_DECODE_KERNEL:
+    if not shared_envs.FUSED_MOE_DECODE_KERNEL:  # experimental-env-read: shared switch
         # The served reference's switch: unset, no layer is armed.
         return 0
     from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
