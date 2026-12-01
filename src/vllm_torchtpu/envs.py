@@ -362,6 +362,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_DCP_LSE_PLANES: bool = False
     TPU_MINIMAX_M3_NORM_WEIGHT_HOIST: bool = False
     TPU_MINIMAX_M3_DCP_MERGE_KERNEL_MIN_CANDIDATES: int = 64
+    TPU_MINIMAX_M3_DCP_CANDIDATES_SLOTS: int = 0
     TPU_MINIMAX_M3_DCP_HP_PREFILL_CONFIG: str = ""
     TPU_MINIMAX_M3_DCP_HP_ROUND_FACTOR: int = 1
     TPU_MINIMAX_M3_DCP_HP_ROW_SPLIT: bool = False
@@ -2495,6 +2496,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # onto the kernel too. Same selection either way.
     "TPU_MINIMAX_M3_DCP_MERGE_KERNEL_MIN_CANDIDATES": env_nonnegative_int(
         "TPU_MINIMAX_M3_DCP_MERGE_KERNEL_MIN_CANDIDATES", 64
+    ),
+    # MiniMax M3 DCP decode candidates (`msa_dcp.msa_write_and_candidates_dcp`
+    # on a decode step): N > 0 picks each rank's top-k with
+    # `msa_dcp.decode_candidates_packed` (one pass keeps the N best of 32
+    # column slots per row, further passes only where a slot ran out; each
+    # row block scans and copies only the columns its rows see, and the
+    # kernel writes the packed candidates). Same candidates bit for bit.
+    # 0 (default): `local_candidates` (16 passes over the full width).
+    "TPU_MINIMAX_M3_DCP_CANDIDATES_SLOTS": env_nonnegative_int(
+        "TPU_MINIMAX_M3_DCP_CANDIDATES_SLOTS", 0
     ),
     # MiniMax M3 head-parallel DCP prefill attention (`msa_dcp_heads`, steps of
     # at least 2,048 tokens at DCP 8) kernel config, "<block_q>:<pages per
