@@ -16,11 +16,18 @@ VLLM_TPU_Q38_STARTUP_RELOAD_SAVED and the content-addressed artifact store
 behind TPU_ARTIFACT_STORE, both default off. Adapted from Silky Arora's tests in
 tests/compilation/test_tpu_compiler.py (3eb4fb554c, ce07c15852); each
 behaviour test sets its key, and the key-off tests pin the parent form's
-behaviour (no reload, no config hash, the pid-named temp file)."""
+behaviour (no reload, no config hash, the pid-named temp file).
+
+q38 STARTUP-4 (delta port of #3207 cc5b7d1563): the adaptor decides the store in
+compute_hash (additional_config tpu_artifact_store, env alias TPU_ARTIFACT_STORE)
+and keeps it under <VLLM_CACHE_ROOT>/torch_compile_cache only, so
+TestArtifactStore sets VLLM_CACHE_ROOT and the adaptor's switch from the alias;
+every test starts with the process-wide store flag off."""
 
 import importlib.util
 import os
 import weakref
+from types import SimpleNamespace
 
 import pytest
 
@@ -28,6 +35,16 @@ if importlib.util.find_spec("vllm_torchtpu.executors.worker_spawn") is None:
     pytest.skip("q38 STARTUP-1 port absent from this form", allow_module_level=True)
 
 RELOAD = "VLLM_TPU_Q38_STARTUP_RELOAD_SAVED"
+
+
+@pytest.fixture(autouse=True)
+def _store_flag_off(monkeypatch):
+    """q38 STARTUP-4: compute_hash with the store on sets a process-wide flag
+    (read by the static _link_artifact); reset it around every test."""
+    from vllm_torchtpu.compilation import tpu_compiler
+
+    if hasattr(tpu_compiler, "_ARTIFACT_STORE_ON"):
+        monkeypatch.setattr(tpu_compiler, "_ARTIFACT_STORE_ON", False)
 
 
 def _peer_compilers(tmp_path, monkeypatch, n=2, peer_replay="1", reload="1"):
@@ -299,6 +316,7 @@ class TestArtifactStore:
         monkeypatch.setattr(tpu_compiler, "_tpu_backend", fake_backend)
         monkeypatch.setattr(tpu_compiler, "_deserialize_entry", fake_deserialize)
         root = tmp_path / "vllm"
+        monkeypatch.setenv("VLLM_CACHE_ROOT", str(root))
 
         def compile(
             vllm_hash="hashA",
@@ -321,6 +339,11 @@ class TestArtifactStore:
             )
             compiler._tpu_hash = tpu_hash
             compiler._config_hash = config_hash
+            # q38 STARTUP-4: the switch compute_hash would set, from the env
+            # alias as it is now (a test may flip it between compiles).
+            compiler._store_enabled = tpu_compiler.artifact_store_enabled(
+                SimpleNamespace(additional_config=None)
+            )
             if graph is None:
                 graph = torch.fx.symbolic_trace(lambda x: x * 2 + 1)
             if inputs is None:
