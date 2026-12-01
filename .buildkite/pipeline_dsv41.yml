@@ -171,29 +171,27 @@ steps:
         plugins:
           - *kube_plugin
         commands:
-          - >-
-            .buildkite/kubernetes/run.sh python -m pytest --confcutdir=tests/scripts
-            tests/scripts/test_dsv41_server_session.py
-            tests/scripts/test_dsv41_check_summary.py
-            tests/scripts/test_dsv41_decode_worker_capture.py
-            tests/scripts/test_dsv41_decode_accounting.py
-            tests/scripts/test_dsv41_serve_recipe.py
-            tests/scripts/test_dsv41_multihost_ci.py
-            -q --junitxml=perf_eval_results/dsv41-benchmark-cpu.xml
-          - >-
-            .buildkite/kubernetes/run.sh python -m pytest
-            tests/spec_decode/test_dflash.py
-            -k "draft_padding_has_empty_attention_windows or dummy_draft_forward_marks_all_rows_padding or dummy_context_update_has_no_writable_cache_rows"
-            -q --junitxml=perf_eval_results/dsv41-draft-padding.xml
-          - >-
-            .buildkite/kubernetes/run.sh python -m pytest
-            tests/runner/test_min_tokens.py -m "not tpu_test"
-            -q --junitxml=perf_eval_results/dsv41-min-tokens.xml
-          - >-
-            .buildkite/kubernetes/run.sh python -m pytest
-            tests/runner/test_tpu_runner.py
-            -k "spec_warmup or one_pcp_mtp"
-            -q --junitxml=perf_eval_results/dsv41-warmup-ownership.xml
+          - |
+            .buildkite/kubernetes/run.sh bash -ec '
+              python -m pytest --confcutdir=tests/scripts \
+                tests/scripts/test_dsv41_server_session.py \
+                tests/scripts/test_dsv41_check_summary.py \
+                tests/scripts/test_dsv41_decode_worker_capture.py \
+                tests/scripts/test_dsv41_decode_accounting.py \
+                tests/scripts/test_dsv41_serve_recipe.py \
+                tests/scripts/test_dsv41_multihost_ci.py \
+                -q --junitxml=perf_eval_results/dsv41-benchmark-cpu.xml
+              python -m pytest \
+                tests/spec_decode/test_dflash.py \
+                -k "draft_padding_has_empty_attention_windows or dummy_draft_forward_marks_all_rows_padding or dummy_context_update_has_no_writable_cache_rows" \
+                -q --junitxml=perf_eval_results/dsv41-draft-padding.xml
+              python -m pytest \
+                tests/runner/test_min_tokens.py -m "not tpu_test" \
+                -q --junitxml=perf_eval_results/dsv41-min-tokens.xml
+              python -m pytest \
+                tests/runner/test_tpu_runner.py \
+                -k "spec_warmup or one_pcp_mtp" \
+                -q --junitxml=perf_eval_results/dsv41-warmup-ownership.xml'
 
       - label: "DeepSeek-V4.1 index configuration: CPU contracts"
         key: "dsv41_kernel_config_cpu"
