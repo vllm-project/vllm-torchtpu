@@ -360,3 +360,23 @@ def test_dp_metadata_mesh_shape_listener_port_zero_and_parallel_h2h(
         ws_inst.h2d.assert_called_once_with()
         mock_sync.assert_called_once()
     monkeypatch.delenv("WEIGHT_SYNC_PARALLEL_H2H", raising=False)
+
+
+def test_h2d_rejects_rebound_or_realiased_parameter_storage() -> None:
+    model = Qwen2ForCausalLM(tp_size=1)
+    with _patched_ws() as (_, ws_inst):
+        sync = raiden_worker_sync.RaidenWorkerSync("replica_rollout-0")
+        sync.bind(model)
+
+        # Replacing param.data changes the live parameter's data_ptr().
+        norm_param = model.model.norm.weight
+        norm_param.data = norm_param.data.clone()
+        with pytest.raises(RuntimeError, match="storage pointer changed since bind"):
+            sync.h2d(uuid=1)
+        ws_inst.wait_for_transfer_completion.assert_not_called()
+
+        # Re-binding refreshes _bound_ptrs and allows h2d() to proceed.
+        sync.bind(model)
+        with patch.object(torch.accelerator, "synchronize"):
+            sync.h2d(uuid=2)
+        ws_inst.wait_for_transfer_completion.assert_called_once_with(2)

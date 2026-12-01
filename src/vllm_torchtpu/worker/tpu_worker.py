@@ -310,6 +310,7 @@ class TPUWorker(WorkerBase):
         self._dp_size: int = 1
         self._raiden_rl_weight_sync: Any = None
         self._weight_update_active: bool = False
+        self._weight_update_failed: bool = False
 
     def set_kv_cache_layout(
         self, kv_cache_layout: str, cp_kv_cache_interleave_size: int
@@ -1194,7 +1195,7 @@ class TPUWorker(WorkerBase):
 
     def has_incomplete_weight_update(self) -> bool:
         """Forward-compat hook polled by newer upstream EngineCore."""
-        return self._weight_update_active
+        return self._weight_update_active or self._weight_update_failed
 
     def start_weight_update(self, free_kv_cache: bool = True) -> None:
         """Open an in-place RL weight update session (idempotent for retry safety).
@@ -1224,7 +1225,18 @@ class TPUWorker(WorkerBase):
         del update_info
 
     def finish_weight_update(self) -> None:
-        """Close the active RL weight update session (idempotent for abort/retry)."""
+        """Close the active RL weight update session (idempotent for abort/retry).
+
+        Allows clean pre-transfer aborts (e.g. ``abort_weight_sync`` before
+        ``raiden_h2d`` runs), but refuses to close a session after a failed
+        ``raiden_h2d`` so serving cannot silently resume on mixed weights.
+        """
+        if self._weight_update_failed:
+            raise RuntimeError(
+                "Cannot finish weight update after a failed raiden_h2d(); live "
+                "parameters may be partially updated. Retry raiden_h2d() or "
+                "restart/reload the worker."
+            )
         if not self._weight_update_active:
             logger.warning(
                 "[raiden_sync] finish_weight_update called without an active "
@@ -1235,8 +1247,11 @@ class TPUWorker(WorkerBase):
 
     def shutdown(self) -> None:
         self._weight_update_active = False
-        self._shutdown_raiden_sync()
-        super().shutdown()
+        self._weight_update_failed = False
+        try:
+            self._shutdown_raiden_sync()
+        finally:
+            super().shutdown()
 
     def _require_raiden_sync(self, op: str) -> Any:
         sync = self._raiden_rl_weight_sync
@@ -1318,7 +1333,12 @@ class TPUWorker(WorkerBase):
         if not self._weight_update_active:
             raise RuntimeError("start_weight_update must be called before raiden_h2d.")
         sync = self._require_raiden_sync("raiden_h2d")
-        sync.h2d(uuid=uuid)
+        try:
+            sync.h2d(uuid=uuid)
+        except Exception:
+            self._weight_update_failed = True
+            raise
+        self._weight_update_failed = False
         return sync.checksums() if envs.VERIFY_WEIGHTS else {}
 
     def raiden_metrics(self) -> dict[str, Any]:

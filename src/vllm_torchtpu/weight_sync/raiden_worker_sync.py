@@ -330,6 +330,7 @@ class RaidenWorkerSync:
 
         self._auto_h2d = self.resolve_auto_h2d(auto_h2d)
         self.variables: list[BoundVariable] = []
+        self._bound_model: torch.nn.Module | None = None
         self._bound_ptrs: list[int] = []
         self._bound_specs: list[tuple[tuple[int, ...], torch.dtype]] = []
         self._sync: Any = None
@@ -488,6 +489,7 @@ class RaidenWorkerSync:
             )
             self._sync.bind_weights([[t] for t in tensors])
         self.variables = variables
+        self._bound_model = model
         self._bound_ptrs = ptrs
         self._bound_specs = specs
 
@@ -495,6 +497,7 @@ class RaidenWorkerSync:
         sync = self._sync
         self._sync = None
         self.variables = []
+        self._bound_model = None
         self._bound_ptrs = []
         self._bound_specs = []
         if sync is not None:
@@ -504,6 +507,32 @@ class RaidenWorkerSync:
         if self._sync is None:
             raise RuntimeError(f"{self.job_name}: bind() must run before {op}.")
         return self._sync
+
+    def _check_bound_ptrs_unchanged(self) -> None:
+        params_by_name = (
+            dict(self._bound_model.named_parameters(remove_duplicate=False))
+            if self._bound_model is not None
+            else {}
+        )
+        for v, expected_ptr in zip(self.variables, self._bound_ptrs, strict=True):
+            tensor_ptr = v.tensor.data_ptr()
+            live_obj = params_by_name.get(v.name)
+            live_ptr = (
+                (
+                    live_obj.data
+                    if isinstance(live_obj, torch.nn.Parameter)
+                    else live_obj
+                ).data_ptr()
+                if live_obj is not None
+                else tensor_ptr
+            )
+            if tensor_ptr != expected_ptr or live_ptr != expected_ptr:
+                cur = live_ptr if live_ptr != expected_ptr else tensor_ptr
+                raise RuntimeError(
+                    f"{self.job_name}: parameter {v.name!r} storage pointer changed "
+                    f"since bind() (bound={expected_ptr:#x}, current={cur:#x}); "
+                    "call bind() again before h2d()."
+                )
 
     def h2d(self, uuid: int) -> None:
         sync = self._require("h2d()")
@@ -516,6 +545,7 @@ class RaidenWorkerSync:
                 f"{self.job_name}: h2d() requires integer uuid in (0, 2**64), "
                 f"got {uuid!r}."
             )
+        self._check_bound_ptrs_unchanged()
         t0 = time.monotonic()
         sync.wait_for_transfer_completion(uuid)
         if not self._auto_h2d:

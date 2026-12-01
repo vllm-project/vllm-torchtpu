@@ -1659,6 +1659,44 @@ class TestRaidenRLWeightSync:
         ):
             worker.bind_raiden_sync()
 
+    def test_failed_h2d_keeps_update_incomplete_until_retry_succeeds(self):
+        _, worker = self._make_raiden_worker(tp_size=1)
+        fake_sync = MagicMock()
+        fake_sync.h2d.side_effect = [RuntimeError("dma timeout"), None]
+        worker._raiden_rl_weight_sync = fake_sync
+
+        worker.start_weight_update(free_kv_cache=False)
+        with pytest.raises(RuntimeError, match="dma timeout"):
+            worker.raiden_h2d(uuid=1)
+        assert worker.has_incomplete_weight_update()
+
+        with pytest.raises(RuntimeError, match="failed raiden_h2d"):
+            worker.finish_weight_update()
+        assert worker.has_incomplete_weight_update()
+
+        # Subsequent successful raiden_h2d clears the failure flag.
+        assert worker.raiden_h2d(uuid=2) == {}
+        worker.finish_weight_update()
+        assert not worker.has_incomplete_weight_update()
+
+    def test_shutdown_calls_super_even_when_raiden_shutdown_raises(self):
+        from vllm.v1.worker.worker_base import WorkerBase
+
+        _, worker = self._make_raiden_worker(tp_size=1)
+        fake_sync = MagicMock()
+        fake_sync.shutdown.side_effect = RuntimeError("native close failed")
+        worker._raiden_rl_weight_sync = fake_sync
+        worker.start_weight_update(free_kv_cache=False)
+
+        with (
+            patch.object(WorkerBase, "shutdown") as super_shutdown,
+            pytest.raises(RuntimeError, match="native close failed"),
+        ):
+            worker.shutdown()
+        super_shutdown.assert_called_once_with()
+        assert worker._raiden_rl_weight_sync is None
+        assert not worker.has_incomplete_weight_update()
+
 
 def _run_spawn_probes():
     patch_registry.apply("platform_activation")
