@@ -27,11 +27,10 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels import pool_adapters, typed_ldst
-
 from ..kernels.cache_regions import (
     region_rows,
 )
-from ..kernels.ple import short_conv
+from ..kernels.ple import request_rows, short_conv
 
 
 def read_region(pool, ids, *, elements, dtype, tok0=0):
@@ -46,8 +45,18 @@ def read_region(pool, ids, *, elements, dtype, tok0=0):
     return values.reshape(len(ids), rows * pool.shape[-1])[:, :elements]
 
 
+# Rows one write_region grid step stages: at most this many, in at most this
+# many bytes of values (staged twice: the values block and the encoded rows).
+WRITE_GROUP_ROWS = 32
+WRITE_GROUP_BYTES = 4 << 20
+
+
 def write_region(pool, values, ids, *, tok0=0):
-    """Write unique positive manager IDs; idle/null IDs leave all bytes intact."""
+    """Write unique positive manager IDs; idle/null IDs leave all bytes intact.
+
+    Each grid step stages a group of rows, starts all of their DMAs and then
+    waits for them, so the row copies overlap.
+    """
     count, elements = values.shape
     ntok, rows = region_rows(pool, elements, values.dtype)
     assert tok0 + ntok <= pool.shape[1], "state region exceeds its manager page"
@@ -56,29 +65,43 @@ def write_region(pool, values, ids, *, tok0=0):
         count, rows, lanes
     )
     payload = tuple(pool.shape[2:])
+    row_bytes = rows * lanes * values.dtype.itemsize
+    group = max(1, min(count, WRITE_GROUP_ROWS, WRITE_GROUP_BYTES // row_bytes))
 
     def kernel(indices, source, old, target):
-        @pl.when(indices[pl.program_id(0)] > 0)
-        def store():
-            def copy(encoded, semaphore):
-                typed_ldst.store_typed(encoded, source[0])
-                pltpu.async_copy(
-                    encoded,
-                    target.at[indices[pl.program_id(0)], pl.ds(tok0, ntok)],
-                    semaphore,
-                ).wait()
+        def copy(*scratch):
+            *encoded, semaphores = scratch
+            copies = []
+            for j in range(group):
+                row = pl.program_id(0) * group + j
+                block = indices[jnp.minimum(row, count - 1)]
+                dma = pltpu.make_async_copy(
+                    encoded[j], target.at[block, pl.ds(tok0, ntok)], semaphores.at[j]
+                )
+                copies.append(((row < count) & (block > 0), dma))
+            for j, (write, dma) in enumerate(copies):
 
-            pl.run_scoped(
-                copy, pltpu.VMEM((ntok,) + payload, pool.dtype), pltpu.SemaphoreType.DMA
-            )
+                @pl.when(write)
+                def start(*, j=j, dma=dma):
+                    typed_ldst.store_typed(encoded[j], source[j])
+                    dma.start()
+
+            for write, dma in copies:
+                pl.when(write)(dma.wait)
+
+        pl.run_scoped(
+            copy,
+            *[pltpu.VMEM((ntok,) + payload, pool.dtype)] * group,
+            pltpu.SemaphoreType.DMA((group,)),
+        )
 
     return pl.pallas_call(
         kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=1,
-            grid=(count,),
+            grid=(pl.cdiv(count, group),),
             in_specs=[
-                pl.BlockSpec((1, rows, lanes), lambda i, indices: (i, 0, 0)),
+                pl.BlockSpec((group, rows, lanes), lambda i, indices: (i, 0, 0)),
                 pl.BlockSpec(memory_space=pltpu.HBM),
             ],
             out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
@@ -281,20 +304,26 @@ def token_checkpoints(x, history, starts, initial, active, ckpt_ids, windowed):
     lengths = starts[1:] - starts[:-1]
     t = jnp.arange(token_count, dtype=jnp.int32)
     req = jnp.minimum(jnp.sum(t[:, None] >= starts[None, 1:], axis=1), count - 1)
-    rel = t - starts[req]
+    first = request_rows(starts[:-1], req)
+    rel = t - first
     positions = (
         rel[:, None] + 1 - state_len + jnp.arange(state_len, dtype=jnp.int32)[None]
     )
-    past = history[req[:, None], jnp.clip(positions + state_len, 0, state_len - 1)]
-    past = jnp.where(initial[req][:, None, None], past, 0)
-    current = x[jnp.clip(starts[req][:, None] + positions, 0, max(token_count - 1, 0))]
+    # A row gather from the flat [count * state_len, channels] history: indexing
+    # the 3-D history by (request, position) made XLA relayout it and gather
+    # slowly (whole call at 16 tokens on v7x: 54 -> 27 us).
+    past = history.reshape(count * state_len, -1)[
+        req[:, None] * state_len + jnp.clip(positions + state_len, 0, state_len - 1)
+    ]
+    past = jnp.where(request_rows(initial, req)[:, None, None], past, 0)
+    current = x[jnp.clip(first[:, None] + positions, 0, max(token_count - 1, 0))]
     values = jnp.where((positions >= 0)[..., None], current, past.astype(x.dtype))
-    win = windowed[req]
+    win = request_rows(windowed, req)
     write = (
         (t < starts[-1])
-        & active[req]
-        & jnp.where(win, rel < window, rel == lengths[req] - 1)
+        & request_rows(active, req)
+        & jnp.where(win, rel < window, rel == request_rows(lengths, req) - 1)
     )
     column = jnp.where(win, jnp.clip(rel, 0, window - 1), 0)
-    targets = jnp.where(write, ckpt_ids[req, column], 0)
+    targets = jnp.where(write, request_rows(ckpt_ids, req, column), 0)
     return values.reshape(token_count, -1), targets
