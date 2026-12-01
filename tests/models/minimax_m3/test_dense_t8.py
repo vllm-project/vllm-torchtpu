@@ -80,14 +80,15 @@ def test_split_bitwise_vs_xla_exact_split(rows, k, n):
 
 @pytest.mark.parametrize("rows", [8, 32])
 @pytest.mark.parametrize("k,n", SHAPES)
+@pytest.mark.parametrize("vmem", [False, True])
 @pytest.mark.parametrize("mode", fp8_rows.MODES)
-def test_vs_oracle(mode, rows, k, n):
+def test_vs_oracle(mode, vmem, rows, k, n):
     """Within bf16 output rounding of the f64 oracle, and no further than the
     served XLA split (default flags)."""
     x = _act(rows, k, 7 * rows + n)
     w, ws = _w(k, n, n)
     oracle = _oracle(x, w, ws)
-    got = np.asarray(_kernel(mode, x, w, ws), np.float64)
+    got = np.asarray(fp8_rows.e4m3_rows_matmul(x, w, ws, mode=mode, vmem=vmem, interpret=True), np.float64)
     served = np.asarray(jax.jit(fp8_split.split_e4m3_matmul)(x, w, ws), np.float64)
     assert _rel(got, oracle) < 4e-3
     assert _rel(got, oracle) <= _rel(served, oracle) * 1.05 + 1e-6, (_rel(got, oracle), _rel(served, oracle))
@@ -129,3 +130,21 @@ def test_routing_flag_off_and_on(monkeypatch):
     assert quant._t8_mode(layer, 48) == ""
     monkeypatch.setattr(envs, "TPU_MINIMAX_M3_DENSE_T8_LINEARS", "o_proj")
     assert quant._t8_mode(layer, 8) == ""
+
+
+@pytest.mark.parametrize("rows", [8, 24])
+def test_split_vmem_and_blocked_bitwise(rows):
+    """Whole-VMEM, one-block and multi-block column tilings give the same bits."""
+    k, n = 1024, 6144
+    x = _act(rows, k, 11 + rows)
+    w, ws = _w(k, n, 11)
+    f = functools.partial(fp8_rows.e4m3_rows_matmul, mode="split", interpret=True)
+    a = f(x, w, ws)
+    np.testing.assert_array_equal(_u16(a), _u16(f(x, w, ws, vmem=True)))
+    np.testing.assert_array_equal(_u16(a), _u16(f(x, w, ws, block_n=1536)))
+
+
+def test_default_block_n():
+    assert fp8_rows.default_block_n(6144, 1536) == 1536
+    assert fp8_rows.default_block_n(6144, 3072) == 512  # 18.9 MB -> 3 MB blocks
+    assert 6144 % fp8_rows.default_block_n(1536, 6144) == 0

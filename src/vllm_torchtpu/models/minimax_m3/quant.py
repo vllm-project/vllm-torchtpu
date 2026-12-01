@@ -103,12 +103,11 @@ _split_e4m3_bf16.register_fake(
 
 
 # TPU_MINIMAX_M3_DENSE_T8_MODE: one Pallas kernel per few-row linear.
-def _t8_split_matmul(x: jax.Array, w: jax.Array, w_scale: jax.Array) -> jax.Array:
-    return e4m3_rows_matmul(x, w, w_scale, mode="split")
+def _t8_fn(mode: str, vmem: bool):
+    def fn(x: jax.Array, w: jax.Array, w_scale: jax.Array) -> jax.Array:
+        return e4m3_rows_matmul(x, w, w_scale, mode=mode, vmem=vmem)
 
-
-def _t8_bf16_matmul(x: jax.Array, w: jax.Array, w_scale: jax.Array) -> jax.Array:
-    return e4m3_rows_matmul(x, w, w_scale, mode="bf16")
+    return fn
 
 
 def _t8_fake(x, w, s):
@@ -117,8 +116,9 @@ def _t8_fake(x, w, s):
 
 # Built at import: torch_tpu cannot create a jax_op inside a traced forward.
 _t8_ops = {
-    "split": pallas.jax_op("pallas::minimax_m3_t8_split_matmul", _t8_split_matmul),
-    "bf16": pallas.jax_op("pallas::minimax_m3_t8_bf16_matmul", _t8_bf16_matmul),
+    f"{m}{sfx}": pallas.jax_op(f"pallas::minimax_m3_t8_{m}{sfx}_matmul", _t8_fn(m, bool(sfx)))
+    for m in ("split", "bf16")
+    for sfx in ("", "_vmem")
 }
 for _op in _t8_ops.values():
     _op.register_fake(_t8_fake)

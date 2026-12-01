@@ -72,17 +72,18 @@ def _kernel(x_ref, w_ref, ws_ref, o_ref, *, mode: str, rows: int, pad_rows: int)
 
 
 def default_block_n(k: int, n: int, itemsize: int = 1) -> int:
-    """Column block: ~1.5 MB of weight per step, at least 3 steps when the
-    weight allows, a multiple of 128 dividing ``n``."""
-    target = max(128, (1536 * 1024) // max(1, k * itemsize) // 128 * 128)
-    target = min(target, max(128, n // 3 // 128 * 128))
-    bn = min(target, n)
+    """Column block: the whole weight up to 12 MB (one step: at 8-32 rows the
+    per-step cost outweighs the exposed first DMA, tpu7x), else ~4 MB blocks,
+    a multiple of 128 dividing ``n``."""
+    if k * n * itemsize <= (12 << 20) or n % 128:
+        return n
+    bn = max(128, (4 << 20) // (k * itemsize) // 128 * 128)
     while n % bn:
         bn -= 128
-    return max(bn, 128) if n % 128 == 0 else n
+    return bn
 
 
-@functools.partial(jax.jit, static_argnames=("mode", "block_n", "interpret"))
+@functools.partial(jax.jit, static_argnames=("mode", "block_n", "vmem", "interpret"))
 def e4m3_rows_matmul(
     x: jax.Array,
     w: jax.Array,
@@ -90,10 +91,15 @@ def e4m3_rows_matmul(
     *,
     mode: str = "split",
     block_n: int | None = None,
+    vmem: bool = False,
     interpret: bool = False,
 ) -> jax.Array:
     """``bf16(x @ w) * w_scale`` for bf16 ``x[..., K]`` (few rows), e4m3
-    ``w[K, N]`` and its power-of-two per-channel ``w_scale[N]``."""
+    ``w[K, N]`` and its power-of-two per-channel ``w_scale[N]``.
+
+    `vmem`: no grid; every operand is a whole VMEM array, so XLA copies the
+    weight in (and can prefetch it under earlier ops) instead of the kernel
+    streaming it from HBM."""
     if mode not in MODES:
         raise ValueError(f"mode {mode!r} not in {MODES}")
     lead = x.shape[:-1]
@@ -102,8 +108,21 @@ def e4m3_rows_matmul(
     rows = x2.shape[0]
     bn = block_n or default_block_n(k, n)
     pad_rows = -(-2 * rows // 32) * 32
+    kernel = functools.partial(_kernel, mode=mode, rows=rows, pad_rows=pad_rows)
+    out_shape = jax.ShapeDtypeStruct((rows, n), x.dtype)
+    if vmem:
+        spec = pl.BlockSpec(memory_space=pltpu.VMEM)
+        out = pl.pallas_call(
+            kernel,
+            in_specs=[spec, spec, spec],
+            out_specs=spec,
+            out_shape=out_shape,
+            compiler_params=pltpu.CompilerParams(vmem_limit_bytes=48 << 20),
+            interpret=interpret,
+        )(x2, w, w_scale.reshape(1, n))
+        return out.reshape(*lead, n)
     out = pl.pallas_call(
-        functools.partial(_kernel, mode=mode, rows=rows, pad_rows=pad_rows),
+        kernel,
         grid=(n // bn,),
         in_specs=[
             pl.BlockSpec((rows, k), lambda j: (0, 0)),
@@ -111,9 +130,9 @@ def e4m3_rows_matmul(
             pl.BlockSpec((1, bn), lambda j: (0, j)),
         ],
         out_specs=pl.BlockSpec((rows, bn), lambda j: (0, j)),
-        out_shape=jax.ShapeDtypeStruct((rows, n), x.dtype),
+        out_shape=out_shape,
         compiler_params=pltpu.CompilerParams(
-            dimension_semantics=("parallel",), vmem_limit_bytes=32 << 20
+            dimension_semantics=("parallel",), vmem_limit_bytes=48 << 20
         ),
         interpret=interpret,
     )(x2, w, w_scale.reshape(1, n))

@@ -951,7 +951,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (kernels/fp8_rows.py) instead of the XLA abs-max / split / dot /
     # epilogue programs. "split": the split-e4m3 terms in VMEM (exact
     # power-of-two row scale) and one fp8 x fp8 MXU pass; "bf16": x @ bf16(w)
-    # with the weight block upcast in VMEM. "" (default) keeps the XLA paths.
+    # with the weight block upcast in VMEM. A "_vmem" suffix ("split_vmem",
+    # "bf16_vmem") takes the weight as a whole VMEM operand, so XLA copies it
+    # in (and can prefetch it) instead of the kernel streaming it from HBM.
+    # "" (default) keeps the XLA paths.
     "TPU_MINIMAX_M3_DENSE_T8_MODE": env_str("TPU_MINIMAX_M3_DENSE_T8_MODE", ""),
     "TPU_MINIMAX_M3_DENSE_T8_MAX_ROWS": env_nonnegative_int(
         "TPU_MINIMAX_M3_DENSE_T8_MAX_ROWS", 32
