@@ -27,7 +27,8 @@ Each leg (`prefill`, `decode`) lists:
 
 - `replicas` and `chips_per_replica` (one tpu7x host, 8 devices, per
   replica); `chips` is their total over both legs.
-- `serve_args`: the `vllm serve` arguments the record run's leg used.
+- `serve_args`: the `vllm serve` arguments the record run's leg used (the
+  TP8 decode legs also pass the KV cache size they ran with, see below).
   `$MODEL` and `$SERVED_MODEL` are the model path and served name. The
   prefill legs name no `--scheduler-cls`: the record runs named
   PrefixAwareScheduler there, but their platform replaced it with the
@@ -60,11 +61,13 @@ that the Raiden pool manifest each leg builds at startup accepts them: it
 refuses `TPU_GDN_CONV_QK_PAIR_LAYOUT`, so both legs list that variable. A leg
 run here without the listed values uses fused EP MoE v2 and main's
 permutation placement, so the `record` numbers are not expected to
-reproduce on this tree. The record run's TP8 + DCP4 decode legs also took
-their KV cache size from a budget the record tree's config hook calibrated
-with fused EP MoE v3 (their `serve_args` pass no `--kv-cache-memory-bytes`);
-the change that adds v3 adds that budget, and until then those legs size
-their KV cache by `--gpu-memory-utilization`.
+reproduce on this tree. The record run's TP8 + DCP4 decode legs passed no
+`--kv-cache-memory-bytes`: they took their KV cache size from a budget the
+record tree's config hook calibrated with fused EP MoE v3, 42,509,364,992 B
+on every TP8 decode leg, as their engine logs show. Their `serve_args` pass that size,
+as p01's decode leg passes its own, so an entry run keeps the measured KV
+cache size whatever default the tree has; this is the one value in
+`serve_args` that the record run did not pass.
 
 ## Reading a gate entry
 

@@ -533,8 +533,9 @@ def test_measured_prefill_legs_run_without_the_gdn_prefill_checkpoint(
 @pytest.mark.parametrize("path", POINTS, ids=lambda p: p.stem)
 def test_validation_points_keep_their_defaults(path):
     """Every point's prefill leg gets the 128-token unit; every decode leg
-    keeps the default unit. The KV cache size stays what each leg passes: p01's
-    decode leg its --kv-cache-memory-bytes, every other leg none (its
+    keeps the default unit. The KV cache size stays what each leg passes:
+    every decode leg its --kv-cache-memory-bytes (39.5e9 B at p01, the
+    recorded 42,509,364,992 B on the TP8 legs), every prefill leg none (its
     --gpu-memory-utilization)."""
     with path.open() as f:
         legs = yaml.safe_load(f)["legs"]
@@ -546,6 +547,5 @@ def test_validation_points_keep_their_defaults(path):
     assert decode.kv_transfer_config.kv_role == "kv_consumer"
     assert decode.cache_config.prefix_match_unit is None
     explicit = _flag(legs["decode"]["serve_args"], "--kv-cache-memory-bytes", None)
-    assert decode.cache_config.kv_cache_memory_bytes == (
-        None if explicit is None else int(explicit)
-    )
+    assert explicit is not None
+    assert decode.cache_config.kv_cache_memory_bytes == int(explicit)

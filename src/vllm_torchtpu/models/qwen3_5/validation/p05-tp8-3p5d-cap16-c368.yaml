@@ -181,6 +181,10 @@ legs:
       - "vllm_torchtpu.core.prefix_aware_scheduler.PrefixAwareScheduler"
       - "--block-size"
       - "640"
+      # The KV cache size the record tree's config hook set on this leg; the
+      # record run passed no flag (README.md).
+      - "--kv-cache-memory-bytes"
+      - "42509364992"
       - "--disable-sliding-window"
       - "--tensor-parallel-size"
       - "8"
