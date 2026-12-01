@@ -69,10 +69,10 @@ def test_levers_parse(monkeypatch):
             k27.levers(bad)
 
 
-@pytest.mark.parametrize("W,I", [(64, 4), (32, 2)])
+@pytest.mark.parametrize("W,I", [(64, 4), (32, 2), (512, 4)])
 def test_plan(W, I):
     rng = np.random.default_rng(W + I)
-    T, K, cache, kb = 256, 16, 512, 400
+    T, K, cache, kb = max(256, W), 16, 512, 400
     sel = np.full((T, K), -1, np.int32)
     for t in range(T):
         m = int(rng.integers(0, K + 1))
@@ -85,14 +85,14 @@ def test_plan(W, I):
     keys = np.unique(sel[sel >= 0])
     assert int(nd) == len(keys) and bool(fits)
     np.testing.assert_array_equal(distinct[: len(keys)], keys)
-    tb = k27._TOK_BITS
+    tb, o4 = k27._tok_bits(W)
     m = (1 << tb) - 1
     got = []
     for c in range(2 * T // W):
         for k in range(starts[c], starts[c + 1]):
             a, b = int(ia[k]), int(ib[k])
-            slot = b >> (4 + tb)
-            toks = [(a >> 4) & m, (a >> (4 + tb)) & m, (a >> (4 + 2 * tb)) & m, (b >> 4) & m][:I]
+            slot = b >> (o4 + tb)
+            toks = [(a >> o4) & m, (a >> (o4 + tb)) & m, (a >> (o4 + 2 * tb)) & m, (b >> o4) & m][:I]
             real = [t for t in toks if t != W]
             assert real and real == sorted(real) and len(set(real)) == len(real)
             key = int(keys[slot])
@@ -117,7 +117,7 @@ def run(args, sc, slots=128):
     return np.asarray(o.astype(jnp.float32)), np.asarray(l)
 
 
-@pytest.mark.parametrize("spec", ["w64+i4+u4+b2+n2", "w32+i2+u3+b1+n1", "w64+i4+u2+b2+p1", "w64+i4+u4+b2+g1+q2", "w64+i4+u2+b1+g1+q3+h1", "w64+i4+u4+b1+g1+q3+h1+r1+t1"])
+@pytest.mark.parametrize("spec", ["w64+i4+u4+b2+n2", "w32+i2+u3+b1+n1", "w64+i4+u2+b2+p1", "w64+i4+u4+b2+g1+q2", "w64+i4+u2+b1+g1+q3+h1", "w64+i4+u4+b1+g1+q3+h1+r1+t1", "w64+i4+u4+b1+g1+q3+h1+r1+t1+s1+c2"])
 def test_k27_close(served, spec):
     args, sc = make(128, 7)
     served(None)
