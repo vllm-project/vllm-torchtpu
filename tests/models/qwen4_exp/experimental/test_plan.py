@@ -213,6 +213,7 @@ _ALLOWED = {
     "hyperconnection.py": "LIBTPU_INIT_ARGS SparseCore AG offload guard",
     "sequence_parallel.py": "LIBTPU_INIT_ARGS SparseCore collective offload guard",
     "model.py": "qwen4_exp HC prefill tiles in additional_config (served recipe)",
+    "mtp.py": "qwen4_exp HC prefill tiles in additional_config (served recipe)",
     "attention.py": "qwen4_exp qsa_prefill_bound_stab in additional_config",
     "moe_decode.py": "stands down for the shared fused MoE decode",
     "kernels/streamindex_topk/streamindex_topk.py": "Raiden GLM admission helper",
