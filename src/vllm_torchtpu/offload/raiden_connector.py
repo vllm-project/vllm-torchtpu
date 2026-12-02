@@ -852,19 +852,13 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         if req_status is None or req_status.transfer_jobs:
             return 0
         req_status.update_offload_keys()
-        orig_local = req_status.num_locally_computed_tokens
-        orig_partial = req_status.partial_tail_boundary
-        try:
-            # Callers outside schedule()'s step region hold the manager for the
-            # probe; inside it the region already holds it.
-            if self._step_region is None:
-                with self._manager_locked():
-                    ext = self._quiet_lookup(req_status, aligned_local)
-            else:
+        # Callers outside schedule()'s step region hold the manager for the
+        # probe; inside it the region already holds it.
+        if self._step_region is None:
+            with self._manager_locked():
                 ext = self._quiet_lookup(req_status, aligned_local)
-        finally:
-            req_status.num_locally_computed_tokens = orig_local
-            req_status.partial_tail_boundary = orig_partial
+        else:
+            ext = self._quiet_lookup(req_status, aligned_local)
         ext_tokens = ext if ext is not None and ext > 0 else 0
         if len(estimates) > 2 * len(self._req_status) + 64:
             # Drop the answers of requests the connector no longer tracks.
