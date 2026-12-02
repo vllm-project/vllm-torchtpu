@@ -53,6 +53,14 @@ class SharedFeatures:
     is accepted for a ``float``; a ``bool`` only for a ``bool``).
     """
 
+    # API server: prime each request's first-token detokenizer with a short
+    # prompt suffix instead of the whole prompt (detok_prime_suffix.py).
+    # Off by default: it changes vLLM's detokenizer priming, checked for the MiniMax
+    # M3 tokenizer only. TODO(https://github.com/vllm-project/vllm/issues/71728):
+    # remove once the pinned vLLM FastIncrementalDetokenizer primes with a prompt
+    # suffix.
+    detok_prime_suffix: bool = False
+
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):
             value = self.__dict__[field.name]
