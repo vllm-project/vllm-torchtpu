@@ -271,11 +271,13 @@ def build(
             return carry
 
         # ------------------------------ step prologue ------------------------------
-        for i in range(sp.NBD):
-            stream.fetch(jnp.int32(i))
+        # Layer 0's smalls first: the layer waits on them before its first weight tile,
+        # and behind the weight banks' copies they arrive last.
         pltpu.make_async_copy(
             W["smalls"].at[0], scr["sm"].at[0], scr["sm_sem"].at[0]
         ).start()
+        for i in range(sp.NBD):
+            stream.fetch(jnp.int32(i))
 
         for b in blocks:
             b.prologue(ctx)
