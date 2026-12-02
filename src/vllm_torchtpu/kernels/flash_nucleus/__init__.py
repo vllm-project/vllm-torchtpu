@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""FlashNucleus: fused LM-head projection and certified lane-parallel sampling."""
+"""FlashNucleus: certified lane-parallel monoid and exact fallback sampler."""
 
 from vllm_torchtpu.kernels.flash_nucleus.kernel import (
     CERT_PROB_MARGIN,
@@ -22,13 +22,9 @@ from vllm_torchtpu.kernels.flash_nucleus.kernel import (
     NEG_INF,
     SAMPLING_EPS,
     flash_nucleus_sample_from_monoid,
-    flash_nucleus_shard_pallas,
     flash_nucleus_shard_xla,
     flash_nucleus_single_shard_exact,
     flash_nucleus_tp_shard_exact,
-    is_pallas_supported,
-    select_block_sizes,
-    tpu_vmem_capacity_bytes,
 )
 
 __all__ = [
@@ -40,11 +36,7 @@ __all__ = [
     "NEG_INF",
     "SAMPLING_EPS",
     "flash_nucleus_sample_from_monoid",
-    "flash_nucleus_shard_pallas",
     "flash_nucleus_shard_xla",
     "flash_nucleus_single_shard_exact",
     "flash_nucleus_tp_shard_exact",
-    "is_pallas_supported",
-    "select_block_sizes",
-    "tpu_vmem_capacity_bytes",
 ]

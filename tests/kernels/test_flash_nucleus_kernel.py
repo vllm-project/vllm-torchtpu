@@ -11,27 +11,25 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Unit tests for the FlashNucleus JAX/Pallas sampling kernel."""
+"""Unit tests for the pure-JAX FlashNucleus monoid, sampler, and exact fallback."""
 
 from __future__ import annotations
 
-import jax
+import os
+import subprocess
+import sys
+
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from jax.sharding import Mesh
-from jax.sharding import PartitionSpec as P
 
 from vllm_torchtpu.kernels.flash_nucleus import (
+    CERT_PROB_MARGIN,
     DEFAULT_K_LANE,
     LANE_WIDTH,
     flash_nucleus_sample_from_monoid,
-    flash_nucleus_shard_pallas,
     flash_nucleus_shard_xla,
     flash_nucleus_single_shard_exact,
-    flash_nucleus_tp_shard_exact,
-    is_pallas_supported,
-    select_block_sizes,
 )
 from vllm_torchtpu.kernels.flash_nucleus.kernel import _apply_logit_postprocess
 
@@ -69,25 +67,6 @@ def _exact_support_mask(
             keep = keep & (probs >= p_cut - 1e-6)
         mask[b] = keep
     return mask
-
-
-def test_pallas_envelope_and_vmem_block_sizes():
-    assert is_pallas_supported(256, 512, jnp.bfloat16)
-    assert is_pallas_supported(128, 128, jnp.float32)
-    assert not is_pallas_supported(256, 512, jnp.bfloat16, has_bias=True)
-    assert not is_pallas_supported(256, 512, jnp.int8)
-    assert not is_pallas_supported(192, 512, jnp.bfloat16)
-    assert not is_pallas_supported(256, 300, jnp.bfloat16)
-
-    for vmem_mib in (32, 64):
-        vmem_bytes = vmem_mib * 1024 * 1024
-        for batch in (1, 16, 256, 640):
-            b_m, b_v, b_k = select_block_sizes(
-                batch, 4096, 32768, weight_itemsize=2, vmem_capacity_bytes=vmem_bytes
-            )
-            assert b_m >= 8 and b_m % 8 == 0
-            assert 32768 % b_v == 0 and b_v % LANE_WIDTH == 0
-            assert 4096 % b_k == 0 and b_k % LANE_WIDTH == 0
 
 
 def test_apply_logit_postprocess_matches_vllm_bf16_order():
@@ -138,19 +117,31 @@ def test_certification_theorem_peaked_uniform_and_lane_overflow():
     assert int(toks[0]) in {5, 130, 517, 1029}
 
 
-def test_topp_near_one_never_falsely_certifies_or_collapses():
+def test_cert_prob_margin_enforces_strict_boundary():
+    """Tests that CERT_PROB_MARGIN blocks certification right at m_cert while
+    allowing top_p strictly below m_cert - CERT_PROB_MARGIN."""
     vocab = 1024
-    logits = np.zeros((1, vocab), dtype=np.float32)
-    logits[0, :64] = 4.0
+    logits = np.zeros((2, vocab), dtype=np.float32)
+    logits[:, :64] = 4.0
+    # 64 tokens at 4.0 sit strictly above theta_cert = 0.0 (960 excluded tokens).
+    exp4 = np.exp(4.0)
+    m_cert = float((64.0 * exp4) / (64.0 * exp4 + 960.0))
+
     monoid = flash_nucleus_shard_xla(
         jnp.asarray(logits),
-        jnp.ones((1,), dtype=jnp.float32),
+        jnp.ones((2,), dtype=jnp.float32),
         jnp.int32(0),
         jnp.int32(0),
     )
     m_s, l_s, th_s, gid_s, cv_s, ci_s, _, gi_s = monoid
-    u = jnp.full((1, DEFAULT_K_LANE * LANE_WIDTH), 0.5, dtype=jnp.float32)
-    _, cert = flash_nucleus_sample_from_monoid(
+    u = jnp.full((2, DEFAULT_K_LANE * LANE_WIDTH), 0.5, dtype=jnp.float32)
+    # Row 0 sits inside the margin band: only CERT_PROB_MARGIN blocks it.
+    # Row 1 sits strictly below m_cert - CERT_PROB_MARGIN: must certify.
+    top_p = jnp.array(
+        [m_cert - 0.5 * CERT_PROB_MARGIN, m_cert - 2.0 * CERT_PROB_MARGIN],
+        dtype=jnp.float32,
+    )
+    toks, cert = flash_nucleus_sample_from_monoid(
         m_s,
         l_s,
         th_s,
@@ -158,12 +149,13 @@ def test_topp_near_one_never_falsely_certifies_or_collapses():
         cv_s,
         ci_s,
         gi_s,
-        jnp.array([1.0], dtype=jnp.float32),
-        jnp.array([0], dtype=jnp.int32),
-        jnp.array([0.9999], dtype=jnp.float32),
+        jnp.ones((2,), dtype=jnp.float32),
+        jnp.zeros((2,), dtype=jnp.int32),
+        top_p,
         u,
     )
-    assert not bool(cert[0])
+    assert list(np.asarray(cert)) == [False, True]
+    assert 0 <= int(toks[1]) < 64
 
 
 @pytest.mark.parametrize("weight_transposed", [False, True])
@@ -172,24 +164,50 @@ def test_single_shard_exact_modes_ties_padding_and_fallback(
     weight_transposed, with_gumbel
 ):
     rng = np.random.default_rng(19)
-    batch, hidden, valid_v, shard_v = 10, 32, 700, 768
+    batch, hidden, valid_v, shard_v = 12, 32, 700, 768
     num_pad = shard_v - valid_v
     x_np = rng.normal(0.0, 0.5, size=(batch, hidden)).astype(np.float32)
     w_np = rng.normal(0.0, 0.5, size=(shard_v, hidden)).astype(np.float32)
-    # Force an exact argmax tie on row 0 between IDs 11 and 300 -> lowest ID 11 wins.
+    # Dedicate hidden columns 0, 1, 2 to exact deterministic test rows so
+    # random rows stay independent.
+    x_np[:, :3] = 0.0
+    w_np[:, :3] = -2.0
+    # Row 0: exact argmax tie between IDs 11 and 300 -> lowest ID 11 wins.
     x_np[0] = 0.0
     x_np[0, 0] = 1.0
-    w_np[:, 0] = -2.0
     w_np[11, 0] = 6.0
     w_np[300, 0] = 6.0
+    # Row 10: 6 strong tokens on lane 3 (> k_lane=4) -> lane overflow forces
+    # _exact_fallback_chunk on a narrow 6-token top_k=6 support.
+    lane3_ids = [3 + i * LANE_WIDTH for i in range(5)] + [3 + 5 * LANE_WIDTH]
+    assert lane3_ids[-1] < valid_v
+    x_np[10] = 0.0
+    x_np[10, 1] = 1.0
+    for i, tid in enumerate(lane3_ids):
+        w_np[tid, 1] = 10.0 - 0.1 * i
+    # Row 11: 6 equal strong tokens on lane 5 (> k_lane=4) + moderate tail ->
+    # only 4 fit in candidates (~65% mass), forcing _exact_fallback_chunk on a
+    # narrow top_p=0.85 support (only the 6 lane-5 tokens).
+    lane5_ids = [5 + i * LANE_WIDTH for i in range(6)]
+    assert lane5_ids[-1] < valid_v
+    x_np[11] = 0.0
+    x_np[11, 2] = 1.0
+    w_np[:, 2] = -6.0
+    for tid in lane5_ids:
+        w_np[tid, 2] = 10.0
     # Make trailing padded columns huge to confirm masking on fast & fallback paths.
     w_np[valid_v:, :] = 50.0
-    # Force row 9 uniform to trigger exact micro-batched fallback on chunk 1.
+    # Row 9: uniform logits trigger exact micro-batched fallback on chunk 1.
     x_np[9] = 0.0
 
-    temps = np.array([0.0, 1.0, 0.8, 1.2, 0.9, 1.0, 0.7, 1.1, 1.0, 1.0], np.float32)
-    top_k = np.array([0, 0, 16, 0, 64, 0, 8, 0, 0, 0], np.int32)
-    top_p = np.array([1.0, 0.9, 0.95, 1.0, 0.85, 0.95, 1.0, 1.0, 0.5, 0.95], np.float32)
+    temps = np.array(
+        [0.0, 1.0, 0.8, 1.2, 0.9, 1.0, 0.7, 1.1, 1.0, 1.0, 1.0, 1.0], np.float32
+    )
+    # Row 8 passes top_k == valid_v (vLLM InputBatch convention for disabled top_k).
+    top_k = np.array([0, 0, 16, 0, 64, 0, 8, 0, valid_v, 0, 6, 0], np.int32)
+    top_p = np.array(
+        [1.0, 0.9, 0.95, 1.0, 0.85, 0.95, 1.0, 1.0, 0.5, 0.95, 1.0, 0.85], np.float32
+    )
 
     w_arg = w_np.T if weight_transposed else w_np
     u = rng.uniform(0.0, 1.0, size=(batch, DEFAULT_K_LANE * LANE_WIDTH)).astype(
@@ -209,7 +227,6 @@ def test_single_shard_exact_modes_ties_padding_and_fallback(
         jnp.asarray(s1),
         jnp.int32(num_pad),
         weight_transposed=weight_transposed,
-        use_pallas=False,
         scale=0.9,
         soft_cap=30.0,
         with_gumbel=with_gumbel,
@@ -220,180 +237,156 @@ def test_single_shard_exact_modes_ties_padding_and_fallback(
     assert bool(cert_np[0])
     assert bool(cert_np[3]) is with_gumbel  # pure_temp certifies iff with_gumbel
     assert not bool(cert_np[9])  # uniform row triggers exact fallback
+    assert not bool(cert_np[10])  # lane-overflow top_k=6 triggers exact fallback
+    assert not bool(cert_np[11])  # lane-overflow top_p=0.85 triggers exact fallback
     assert np.all((toks_np >= 0) & (toks_np < valid_v))
 
     ref_logits = (30.0 * np.tanh((x_np @ w_np[:valid_v].T) / 30.0)) * 0.9
     support = _exact_support_mask(ref_logits, temps, top_k, top_p)
+    # Confirm fallback rows 10 and 11 have strict narrow supports (6 tokens each).
+    assert int(support[10].sum()) == 6
+    assert int(support[11].sum()) == 6
     for b in range(batch):
         assert support[b, int(toks_np[b])], (
             f"row {b} token {toks_np[b]} outside support"
         )
 
 
-def test_tp_shard_exact_sentencepiece_skew_and_all_padded_shard():
-    tp_size = 2 if jax.device_count() >= 2 else 1
-    devices = np.array(jax.devices()[:tp_size])
-    mesh = Mesh(devices, ("tp",))
+def test_tp_shard_exact_two_device_merge_skew_padding_and_fallback():
+    """Runs flash_nucleus_tp_shard_exact on 2 host XLA devices in a child process
+    to verify real TP=2 shard_map monoid merging, an all-padded trailing shard,
+    remote-shard winning tokens, and exact TP fallback all-gather."""
+    script = """
+import jax
+import jax.numpy as jnp
+import numpy as np
+from jax.sharding import Mesh, PartitionSpec as P
 
-    rng = np.random.default_rng(31)
-    batch, hidden, shard_v = 4, 32, 256
-    # All valid tokens live on shard 0 when tp_size == 2 (shard 1 is all-padded).
-    x_np = rng.normal(0.0, 0.5, size=(batch, hidden)).astype(np.float32)
-    w_full = rng.normal(0.0, 0.5, size=(tp_size * shard_v, hidden)).astype(np.float32)
-    w_full[0:64, :] += 2.0  # SentencePiece shard-0 concentration
+from vllm_torchtpu.kernels.flash_nucleus import (
+    LANE_WIDTH,
+    flash_nucleus_tp_shard_exact,
+)
+
+assert jax.device_count() == 2, f"expected 2 host devices, got {jax.device_count()}"
+tp_size = 2
+mesh = Mesh(np.array(jax.devices()[:tp_size]), ("tp",))
+
+def _support_mask(logits, temps, top_k, top_p):
+    rows, vocab = logits.shape
+    mask = np.zeros((rows, vocab), dtype=bool)
+    for b in range(rows):
+        if temps[b] <= 1e-5:
+            mask[b, int(np.argmax(logits[b]))] = True
+            continue
+        z = logits[b].astype(np.float64) / float(temps[b])
+        keep = np.isfinite(z)
+        k = int(top_k[b])
+        if 0 < k < vocab:
+            kth = np.partition(z[keep], -k)[-k]
+            keep = keep & (z >= kth)
+        p = float(top_p[b])
+        if p < 1.0:
+            z_k = np.where(keep, z, -np.inf)
+            z_k -= np.max(z_k)
+            probs = np.exp(z_k)
+            probs /= np.sum(probs)
+            order = np.argsort(-probs, kind="stable")
+            cs = np.cumsum(probs[order])
+            cut_idx = min(int(np.searchsorted(cs, p, side="left")), len(order) - 1)
+            keep = keep & (probs >= probs[order[cut_idx]] - 1e-6)
+        mask[b] = keep
+    return mask
+
+rng = np.random.default_rng(31)
+batch, hidden, shard_v, k_send = 5, 32, 256, 128
+
+def _run_case(x_np, w_full, num_pads, temps, top_k, top_p):
     vstarts = np.arange(tp_size, dtype=np.int32) * shard_v
-    num_pads = np.array([0] + [shard_v] * (tp_size - 1), dtype=np.int32)
-
-    k_send = 128
-    temps = np.array([0.0, 1.0, 0.8, 1.0], dtype=np.float32)
-    top_k = np.array([0, 64, 0, 0], dtype=np.int32)
-    top_p = np.array([1.0, 0.95, 0.9, 1.0], dtype=np.float32)
     u = rng.uniform(0.0, 1.0, size=(batch, tp_size * k_send)).astype(np.float32)
     s0 = rng.integers(1, 1 << 30, size=(batch,), dtype=np.uint32)
     s1 = rng.integers(1, 1 << 30, size=(batch,), dtype=np.uint32)
 
     def _per_shard(x, w, t, tk, tp, uc, seed0, seed1, vs, npad):
         return flash_nucleus_tp_shard_exact(
-            x,
-            w,
-            t,
-            tk,
-            tp,
-            uc,
-            seed0,
-            seed1,
-            vs[0],
-            npad[0],
-            tp_axis_name="tp",
-            tp_size=tp_size,
-            k_send=k_send,
-            weight_transposed=False,
-            use_pallas=False,
-            vmem_spill_threshold_bytes=0,
-            with_gumbel=True,
+            x, w, t, tk, tp, uc, seed0, seed1, vs[0], npad[0],
+            tp_axis_name="tp", tp_size=tp_size, k_send=k_send,
+            weight_transposed=False, with_gumbel=True,
         )
 
     mapped = jax.shard_map(
-        _per_shard,
-        mesh=mesh,
-        in_specs=(
-            P(),
-            P("tp", None),
-            P(),
-            P(),
-            P(),
-            P(),
-            P(),
-            P(),
-            P("tp"),
-            P("tp"),
-        ),
-        out_specs=(P(), P()),
-        check_vma=False,
+        _per_shard, mesh=mesh,
+        in_specs=(P(), P("tp", None), P(), P(), P(), P(), P(), P(), P("tp"), P("tp")),
+        out_specs=(P(), P()), check_vma=False,
     )
     toks, cert = mapped(
-        jnp.asarray(x_np),
-        jnp.asarray(w_full),
-        jnp.asarray(temps),
-        jnp.asarray(top_k),
-        jnp.asarray(top_p),
-        jnp.asarray(u),
-        jnp.asarray(s0),
-        jnp.asarray(s1),
-        jnp.asarray(vstarts),
-        jnp.asarray(num_pads),
+        jnp.asarray(x_np), jnp.asarray(w_full), jnp.asarray(temps),
+        jnp.asarray(top_k), jnp.asarray(top_p), jnp.asarray(u),
+        jnp.asarray(s0), jnp.asarray(s1), jnp.asarray(vstarts), jnp.asarray(num_pads),
     )
-    toks_np = np.asarray(toks)
-    assert np.all((toks_np >= 0) & (toks_np < shard_v))
-    assert bool(np.asarray(cert)[0]) and bool(np.asarray(cert)[1])
+    return np.asarray(toks), np.asarray(cert)
 
+# Case A: shard 1 is all-padded, shard 0 has SentencePiece concentration.
+x_a = rng.normal(0.0, 0.5, size=(batch, hidden)).astype(np.float32)
+w_a = rng.normal(0.0, 0.5, size=(tp_size * shard_v, hidden)).astype(np.float32)
+w_a[0:64, :] += 2.0
+w_a[shard_v:, :] = 50.0  # all-padded shard 1 must be ignored
+temps_a = np.array([0.0, 1.0, 0.8, 1.0, 1.0], dtype=np.float32)
+topk_a = np.array([0, 64, 0, 0, 256], dtype=np.int32)  # row 4: top_k == valid_vocab
+topp_a = np.array([1.0, 0.95, 0.9, 1.0, 1.0], dtype=np.float32)
+toks_a, cert_a = _run_case(
+    x_a, w_a, np.array([0, shard_v], np.int32), temps_a, topk_a, topp_a
+)
+assert np.all((toks_a >= 0) & (toks_a < shard_v))
+assert bool(cert_a[0]) and bool(cert_a[1]) and bool(cert_a[3]) and bool(cert_a[4])
+sup_a = _support_mask(x_a @ w_a[:shard_v].T, temps_a, topk_a, topp_a)
+for b in range(batch):
+    assert sup_a[b, int(toks_a[b])], f"case A row {b} tok {toks_a[b]} outside support"
 
-@pytest.mark.tpu_test
-@pytest.mark.parametrize("weight_transposed", [False, True])
-@pytest.mark.parametrize("with_gumbel", [False, True])
-def test_pallas_matches_xla_monoid_and_exact_sampling_on_tpu(
-    weight_transposed, with_gumbel
-):
-    rng = np.random.default_rng(42)
-    batch, hidden, shard_v, num_pad = 16, 256, 1024, 37
-    x = jnp.asarray(rng.normal(0.0, 0.5, size=(batch, hidden)), dtype=jnp.bfloat16)
-    w_vh = jnp.asarray(rng.normal(0.0, 0.5, size=(shard_v, hidden)), dtype=jnp.bfloat16)
-    w = w_vh.T if weight_transposed else w_vh
-    inv_t = jnp.full((batch,), 1.0 / 0.8, dtype=jnp.float32)
-    vstart = jnp.int32(2048)
-    npad = jnp.int32(num_pad)
-    s0 = jnp.asarray(rng.integers(1, 1 << 30, size=(batch,), dtype=np.uint32))
-    s1 = jnp.asarray(rng.integers(1, 1 << 30, size=(batch,), dtype=np.uint32))
-
-    # Exercise both 2D (b_k == hidden) and 3D (b_k < hidden) Pallas grids.
-    for b_k in (hidden, 128):
-        p_out = flash_nucleus_shard_pallas(
-            x,
-            w,
-            inv_t,
-            vstart,
-            npad,
-            weight_transposed=weight_transposed,
-            scale=0.9,
-            soft_cap=30.0,
-            with_gumbel=with_gumbel,
-            seed0=s0 if with_gumbel else None,
-            seed1=s1 if with_gumbel else None,
-            b_k=b_k,
-        )
-        z = jax.lax.dot_general(
-            x,
-            w,
-            (((1,), (0,)), ((), ())) if weight_transposed else (((1,), (1,)), ((), ())),
-            preferred_element_type=jnp.float32,
-        )
-        z = _apply_logit_postprocess(
-            z, out_dtype=jnp.bfloat16, scale=0.9, soft_cap=30.0
-        )
-        x_out = flash_nucleus_shard_xla(
-            z,
-            inv_t,
-            vstart,
-            npad,
-            with_gumbel=with_gumbel,
-            seed0=s0 if with_gumbel else None,
-            seed1=s1 if with_gumbel else None,
-        )
-        np.testing.assert_allclose(
-            np.asarray(p_out[0]), np.asarray(x_out[0]), atol=1e-4
-        )
-        np.testing.assert_allclose(
-            np.asarray(p_out[1]), np.asarray(x_out[1]), rtol=1e-3
-        )
-        np.testing.assert_allclose(
-            np.asarray(p_out[2]), np.asarray(x_out[2]), atol=1e-4
-        )
-        np.testing.assert_array_equal(np.asarray(p_out[3]), np.asarray(x_out[3]))
-        if with_gumbel:
-            np.testing.assert_array_equal(np.asarray(p_out[7]), np.asarray(x_out[7]))
-
-    # End-to-end single-shard Pallas exact sampler + lax.cond fallback on TPU.
-    temps = jnp.full((batch,), 0.8, dtype=jnp.float32).at[0].set(0.0)
-    top_k = jnp.zeros((batch,), dtype=jnp.int32)
-    top_p = jnp.full((batch,), 0.95, dtype=jnp.float32)
-    u = jnp.full((batch, DEFAULT_K_LANE * LANE_WIDTH), 0.5, dtype=jnp.float32)
-    toks, cert = flash_nucleus_single_shard_exact(
-        x,
-        w,
-        temps,
-        top_k,
-        top_p,
-        u,
-        s0,
-        s1,
-        npad,
-        weight_transposed=weight_transposed,
-        use_pallas=True,
-        vmem_spill_threshold_bytes=0,
-        scale=0.9,
-        soft_cap=30.0,
-        with_gumbel=with_gumbel,
+# Case B: active shard 1 holds the winning tokens + uncertified fallback row.
+valid_v = tp_size * shard_v - 37
+x_b = rng.normal(0.0, 0.4, size=(batch, hidden)).astype(np.float32)
+w_b = rng.normal(0.0, 0.4, size=(tp_size * shard_v, hidden)).astype(np.float32)
+x_b[:, :2] = 0.0
+w_b[:, :2] = -2.0
+# Rows 0, 1, 2: winning tokens live exclusively on shard 1 (ids 260, 261, 262).
+x_b[:3] = 0.0
+x_b[:3, 0] = 1.0
+w_b[shard_v + 4, 0] = 10.0
+w_b[shard_v + 5, 0] = 9.0
+w_b[shard_v + 6, 0] = 8.0
+# Row 4: 140 strong tokens on shard 1 (> k_send=128) -> forces TP fallback
+# all-gather with a strict 140-token top_k support on shard 1.
+x_b[4] = 0.0
+x_b[4, 1] = 1.0
+w_b[:, 1] = -8.0
+w_b[shard_v : shard_v + 140, 1] = 8.0
+w_b[valid_v:, :] = 50.0  # trailing padding on shard 1
+temps_b = np.array([0.0, 0.8, 1.0, 1.0, 1.0], dtype=np.float32)
+topk_b = np.array([0, 3, 0, 0, 140], dtype=np.int32)
+topp_b = np.array([1.0, 1.0, 0.8, 1.0, 1.0], dtype=np.float32)
+toks_b, cert_b = _run_case(
+    x_b, w_b, np.array([0, 37], np.int32), temps_b, topk_b, topp_b
+)
+assert int(toks_b[0]) == shard_v + 4  # proves shard 1 argmax merged cleanly
+assert int(toks_b[1]) in {shard_v + 4, shard_v + 5, shard_v + 6}
+assert int(toks_b[2]) in {shard_v + 4, shard_v + 5, shard_v + 6}
+assert not bool(cert_b[4])  # proves TP fallback ran when shard 1 > k_send
+assert shard_v <= int(toks_b[4]) < shard_v + 140
+sup_b = _support_mask(x_b @ w_b[:valid_v].T, temps_b, topk_b, topp_b)
+for b in range(batch):
+    assert sup_b[b, int(toks_b[b])], f"case B row {b} tok {toks_b[b]} outside support"
+print("TP2_HOST_SHARD_MAP_OK")
+"""
+    env = dict(os.environ)
+    prev_flags = env.get("XLA_FLAGS", "")
+    env["XLA_FLAGS"] = f"{prev_flags} --xla_force_host_platform_device_count=2".strip()
+    env["JAX_PLATFORMS"] = "cpu"
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
     )
-    toks_np = np.asarray(toks)
-    assert np.all((toks_np >= 0) & (toks_np < shard_v - num_pad))
-    assert bool(np.asarray(cert)[0])
+    assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    assert "TP2_HOST_SHARD_MAP_OK" in proc.stdout

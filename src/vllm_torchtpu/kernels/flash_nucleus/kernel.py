@@ -11,12 +11,11 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""FlashNucleus: fused LM-head + lane-parallel certified sampling kernel.
+"""FlashNucleus: lane-parallel certified sampling monoid and exact fallback.
 
-Replaces full-vocabulary ``[B, V]`` HBM logit materialization, full-vocab TP
-all-gather, and multi-pass threshold search with a single-pass associative
-monoid accumulated independently across TPU's 128 native vector lanes
-(``j % 128 == lane``):
+Replaces full-vocab TP all-gather and multi-pass threshold search with a
+single-pass associative monoid accumulated independently across TPU's 128
+native vector lanes (``j % 128 == lane``):
 
     M_c = (m_c, l_c, (v_c^1, id_c^1), ..., (v_c^{K_lane}, id_c^{K_lane}),
            r_rem_c, [g_c, gid_c])
@@ -29,16 +28,16 @@ Exact Certification Theorem:
     able to tie any element of ``C_>``. Using the exact global online-softmax
     normalizer ``(m*, l*)``:
       - Greedy (``T <= eps``): always exact via ``(m*, lowest-ID argmax)``.
-      - Pure temperature (``top_k <= 0``, ``top_p >= 1``): always exact via
-        in-VMEM counter-based Threefry-2x32 online Gumbel-max.
+      - Pure temperature (``top_k`` disabled, ``top_p >= 1``): always exact via
+        counter-based Threefry-2x32-20 online Gumbel-max.
       - Top-k (``1 <= top_k < V``): exact (including ties at the k-th value)
         whenever ``|C_>| >= top_k``.
       - Top-p (``top_p < 1``): exact (including ties at the p-cutoff) whenever
         all valid tokens lie in ``C_>`` or
         ``sum_{c in C_>} exp(v_c - m*) / l* >= top_p + margin``.
     Uncertified rows execute an exact on-device micro-batched ``lax.scan`` +
-    ``lax.cond`` fallback (<= 8 rows/chunk, 0 us when certified) for both
-    ``TP=1`` and ``TP>1``.
+    ``lax.cond`` fallback (<= 8 rows/chunk; the certified path skips the
+    fallback) for both ``TP=1`` and ``TP>1``.
 """
 
 from __future__ import annotations
@@ -46,8 +45,6 @@ from __future__ import annotations
 import jax
 import jax.numpy as jnp
 from jax import lax
-from jax.experimental import pallas as pl
-from jax.experimental.pallas import tpu as pltpu
 from jax.typing import DTypeLike
 
 LOG2E = 1.4426950408889634
@@ -55,21 +52,15 @@ NEG_INF = -1e30
 INT32_MAX = int(jnp.iinfo(jnp.int32).max)
 LANE_WIDTH = 128
 SUBLANE_WIDTH = 8
-# 4 candidates per 128-lane bucket (512 local candidates/shard) eliminates lane
+# 4 candidates per 128-lane bucket (512 local candidates/shard) reduces lane
 # collisions on frequency-ordered SentencePiece vocabularies where common tokens
 # cluster into early IDs on shard 0.
 DEFAULT_K_LANE = 4
 CERT_PROB_MARGIN = 1e-5
 SAMPLING_EPS = 1e-5
-# Default double-buffered weight DMA tile fraction of per-core VMEM (P-11, P-15):
-# 1/16 of VMEM keeps Mosaic weight double-buffering active alongside the monoid
-# scratch buffers across TPU generations (e.g. 2 MiB on 32 MiB, 4 MiB on 64 MiB).
-_WEIGHT_TILE_VMEM_DIVISOR = 16
-_VMEM_BUDGET_FRACTION = 0.70
-_VMEM_LIMIT_FRACTION = 0.875
-_DEFAULT_CPU_VMEM_BYTES = 64 * 1024 * 1024
 _TF_ROTS = (13, 15, 26, 6, 17, 29, 16, 24)
 _TF_KS_PARITY = 0x1BD11BDA
+_TF_DEFAULT_ROUNDS = 20
 
 ShardMonoid = tuple[
     jax.Array,
@@ -83,11 +74,6 @@ ShardMonoid = tuple[
 ]
 
 
-def tpu_vmem_capacity_bytes() -> int:
-    """Queries per-core TPU VMEM capacity at runtime (R-4.4)."""
-    return int(pltpu.get_tpu_info().vmem_capacity_bytes)
-
-
 def _rotl32(x: jax.Array, r: int) -> jax.Array:
     return (x << jnp.uint32(r)) | (x >> jnp.uint32(32 - r))
 
@@ -97,9 +83,9 @@ def _threefry2x32_uniform(
     key1: jax.Array,
     c0: jax.Array,
     c1: jax.Array,
-    rounds: int = 12,
+    rounds: int = _TF_DEFAULT_ROUNDS,
 ) -> jax.Array:
-    """Stateless counter-based Threefry-2x32 uniform in ``[1e-7, 1 - 1e-7]``."""
+    """Stateless counter-based Threefry-2x32-20 uniform in ``[1e-7, 1 - 1e-7]``."""
     k0 = key0.astype(jnp.uint32)
     k1 = key1.astype(jnp.uint32)
     ks = (k0, k1, k0 ^ k1 ^ jnp.uint32(_TF_KS_PARITY))
@@ -122,104 +108,6 @@ def _gumbel_from_uniform(u: jax.Array) -> jax.Array:
     return -jnp.log(-jnp.log(u_safe))
 
 
-def is_pallas_supported(
-    hidden_size: int,
-    shard_vocab: int,
-    weight_dtype: DTypeLike,
-    *,
-    has_bias: bool = False,
-) -> bool:
-    """Hard support envelope for the fused Pallas LM-head + monoid kernel."""
-    if has_bias:
-        return False
-    dtype = jnp.dtype(weight_dtype)
-    if dtype not in (
-        jnp.dtype(jnp.bfloat16),
-        jnp.dtype(jnp.float16),
-        jnp.dtype(jnp.float32),
-    ):
-        return False
-    return (
-        hidden_size >= LANE_WIDTH
-        and hidden_size % LANE_WIDTH == 0
-        and shard_vocab >= LANE_WIDTH
-        and shard_vocab % LANE_WIDTH == 0
-    )
-
-
-def select_block_sizes(
-    batch_size: int,
-    hidden_size: int,
-    shard_vocab: int,
-    weight_itemsize: int = 2,
-    k_lane: int = DEFAULT_K_LANE,
-    vmem_capacity_bytes: int | None = None,
-) -> tuple[int, int, int]:
-    """Derives ``(b_m, b_v, b_k)`` from shapes and per-core VMEM capacity.
-
-    Keeps weight DMAs double-buffered (``<= vmem // 16``) and caps ``b_m`` so
-    double-buffered tiles, accumulator, and monoid scratch fit inside 70% of
-    per-core VMEM across all TPU generations (P-11, P-15, R-4.4).
-    """
-    vmem_bytes = (
-        _DEFAULT_CPU_VMEM_BYTES if vmem_capacity_bytes is None else vmem_capacity_bytes
-    )
-    max_weight_tile_bytes = max(
-        LANE_WIDTH * LANE_WIDTH * weight_itemsize,
-        vmem_bytes // _WEIGHT_TILE_VMEM_DIVISOR,
-    )
-    b_v = LANE_WIDTH
-    for cand_bv in (1024, 512, 256, 128):
-        if shard_vocab % cand_bv == 0:
-            b_v = cand_bv
-            break
-
-    max_bk = max(LANE_WIDTH, max_weight_tile_bytes // (b_v * weight_itemsize))
-    b_k = LANE_WIDTH
-    k_units = hidden_size // LANE_WIDTH
-    for u in range(min(k_units, max_bk // LANE_WIDTH), 0, -1):
-        if k_units % u == 0:
-            b_k = u * LANE_WIDTH
-            break
-
-    # Prefer b_v=512 if b_v=1024 forced a tiny b_k (< 512) while 512 gives >= 2x b_k.
-    if b_v == 1024 and b_k < 512 and shard_vocab % 512 == 0:
-        alt_max_bk = max(LANE_WIDTH, max_weight_tile_bytes // (512 * weight_itemsize))
-        for u in range(min(k_units, alt_max_bk // LANE_WIDTH), 0, -1):
-            if k_units % u == 0:
-                if u * LANE_WIDTH >= 2 * b_k:
-                    b_v = 512
-                    b_k = u * LANE_WIDTH
-                break
-
-    vmem_budget = int(vmem_bytes * _VMEM_BUDGET_FRACTION)
-
-    def _est_vmem_bytes(bm: int) -> int:
-        weight_2x = 2 * b_v * b_k * weight_itemsize
-        x_2x = 2 * bm * b_k * weight_itemsize
-        acc_and_z = (2 if b_k < hidden_size else 1) * bm * b_v * 4
-        monoid_scratch = bm * LANE_WIDTH * 4 * (5 + 2 * k_lane)
-        out_2x = 2 * bm * LANE_WIDTH * 4 * (6 + 2 * k_lane)
-        return weight_2x + x_2x + acc_and_z + monoid_scratch + out_2x
-
-    max_needed = max(SUBLANE_WIDTH, ((batch_size + 7) // 8) * 8)
-    max_fit_bm = SUBLANE_WIDTH
-    for cand_bm in (512, 256, 128, 64, 32, 16, 8):
-        if _est_vmem_bytes(cand_bm) <= vmem_budget:
-            max_fit_bm = cand_bm
-            break
-
-    if max_needed <= max_fit_bm:
-        b_m = max_needed
-    else:
-        n_blocks = (max_needed + max_fit_bm - 1) // max_fit_bm
-        b_m = min(
-            max_fit_bm,
-            (((max_needed + n_blocks - 1) // n_blocks + 7) // 8) * 8,
-        )
-    return b_m, b_v, b_k
-
-
 def _apply_logit_postprocess(
     z: jax.Array,
     *,
@@ -240,414 +128,6 @@ def _apply_logit_postprocess(
     return z_out
 
 
-def flash_nucleus_shard_pallas(
-    x: jax.Array,
-    weight: jax.Array,
-    inv_temp: jax.Array,
-    vocab_start: jax.Array,
-    num_padding: jax.Array,
-    *,
-    weight_transposed: bool,
-    k_lane: int = DEFAULT_K_LANE,
-    scale: float = 1.0,
-    soft_cap: float | None = None,
-    with_gumbel: bool = False,
-    seed0: jax.Array | None = None,
-    seed1: jax.Array | None = None,
-    b_m: int | None = None,
-    b_v: int | None = None,
-    b_k: int | None = None,
-) -> ShardMonoid:
-    """Fused Pallas LM-head projection + lane-parallel certified monoid.
-
-    Returns ``(m_shard, l_shard, theta_shard, greedy_id, cand_vals, cand_ids,
-    gumbel_val, gumbel_id)`` with leading dimension ``B``.
-    """
-    assert k_lane >= 1, f"k_lane must be >= 1, got {k_lane}"
-    assert scale > 0.0, f"scale must be > 0, got {scale}"
-    assert soft_cap is None or soft_cap > 0.0, f"soft_cap must be > 0, got {soft_cap}"
-
-    batch_size, hidden_size = x.shape
-    shard_vocab = weight.shape[1] if weight_transposed else weight.shape[0]
-    vmem_capacity = tpu_vmem_capacity_bytes()
-    vmem_limit = int(vmem_capacity * _VMEM_LIMIT_FRACTION)
-    auto_bm, auto_bv, auto_bk = select_block_sizes(
-        batch_size,
-        hidden_size,
-        shard_vocab,
-        weight.dtype.itemsize,
-        k_lane=k_lane,
-        vmem_capacity_bytes=vmem_capacity,
-    )
-    eff_bm = auto_bm if b_m is None else min(b_m, auto_bm)
-    eff_bv = auto_bv if b_v is None else b_v
-    eff_bk = auto_bk if b_k is None else b_k
-    assert eff_bm >= SUBLANE_WIDTH and eff_bm % SUBLANE_WIDTH == 0
-    assert shard_vocab % eff_bv == 0 and hidden_size % eff_bk == 0
-    assert eff_bv % LANE_WIDTH == 0 and eff_bk % LANE_WIDTH == 0
-
-    b_pad = ((batch_size + eff_bm - 1) // eff_bm) * eff_bm
-    pad_m = b_pad - batch_size
-    x_in = jnp.pad(x, ((0, pad_m), (0, 0))) if pad_m else x
-    inv_pad = (
-        jnp.pad(inv_temp, ((0, pad_m),), constant_values=1.0) if pad_m else inv_temp
-    )
-    inv_2d = jnp.repeat(inv_pad[:, None], LANE_WIDTH, axis=1)
-    valid_v = jnp.int32(shard_vocab) - num_padding.astype(jnp.int32).reshape(())
-    vstart_s = vocab_start.astype(jnp.int32).reshape(())
-    meta_smem = jnp.stack([valid_v, vstart_s])
-
-    s0_2d: jax.Array | None = None
-    s1_2d: jax.Array | None = None
-    if with_gumbel:
-        assert seed0 is not None and seed1 is not None
-        s0_p = jnp.pad(seed0, ((0, pad_m),), constant_values=0) if pad_m else seed0
-        s1_p = jnp.pad(seed1, ((0, pad_m),), constant_values=0) if pad_m else seed1
-        s0_2d = jnp.repeat(s0_p[:, None], LANE_WIDTH, axis=1).astype(jnp.uint32)
-        s1_2d = jnp.repeat(s1_p[:, None], LANE_WIDTH, axis=1).astype(jnp.uint32)
-
-    num_m = b_pad // eff_bm
-    num_v = shard_vocab // eff_bv
-    num_k = hidden_size // eff_bk
-    n_stripes = eff_bv // LANE_WIDTH
-    k_tot = k_lane * LANE_WIDTH
-    dot_dims = (
-        (((1,), (0,)), ((), ())) if weight_transposed else (((1,), (1,)), ((), ()))
-    )
-    out_dtype = x.dtype
-    is_2d = num_k == 1
-
-    def _monoid_body(
-        z, m_i, v_i, inv_ref, meta_ref, outs_refs, scratch_refs, seed_refs
-    ):
-        m_out, l_out, th_out, cv_out, ci_out = outs_refs[:5]
-        m_l_ref, l_l_ref, r_ref, vs_ref, is_ref = scratch_refs[:5]
-        gv_out, gi_out = outs_refs[5:7] if with_gumbel else (None, None)
-        gv_ref, gi_ref = scratch_refs[5:7] if with_gumbel else (None, None)
-        s0_ref, s1_ref = seed_refs if with_gumbel else (None, None)
-
-        z = _apply_logit_postprocess(
-            z, out_dtype=out_dtype, scale=scale, soft_cap=soft_cap
-        )
-        inv_t = inv_ref[...]
-        valid_limit = meta_ref[0]
-        v_offset = meta_ref[1]
-        lane_iota = lax.broadcasted_iota(jnp.int32, (eff_bm, LANE_WIDTH), 1)
-        base_v = v_i * eff_bv
-        neg_inf = jnp.full((eff_bm, LANE_WIDTH), NEG_INF, dtype=jnp.float32)
-
-        @pl.when(v_i == 0)
-        def _init():
-            m_l_ref[...] = neg_inf
-            l_l_ref[...] = jnp.zeros((eff_bm, LANE_WIDTH), dtype=jnp.float32)
-            r_ref[...] = neg_inf
-            for s in range(k_lane):
-                vs_ref[s, :, :] = neg_inf
-                is_ref[s, :, :] = jnp.full((eff_bm, LANE_WIDTH), -1, dtype=jnp.int32)
-            if with_gumbel:
-                assert gv_ref is not None and gi_ref is not None
-                gv_ref[...] = neg_inf
-                gi_ref[...] = jnp.zeros((eff_bm, LANE_WIDTH), dtype=jnp.int32)
-
-        def _update_tile(*, padded: bool) -> None:
-            m_lane = m_l_ref[...]
-            l_lane = l_l_ref[...]
-            r_rem = r_ref[...]
-            vs = [vs_ref[s, :, :] for s in range(k_lane)]
-            ids = [is_ref[s, :, :] for s in range(k_lane)]
-            g_val = g_id = s0 = s1 = row_iota = None
-            if with_gumbel:
-                assert (
-                    gv_ref is not None
-                    and gi_ref is not None
-                    and s0_ref is not None
-                    and s1_ref is not None
-                )
-                g_val = gv_ref[...]
-                g_id = gi_ref[...]
-                s0 = s0_ref[...]
-                s1 = s1_ref[...]
-                row_iota = (
-                    m_i * eff_bm
-                    + lax.broadcasted_iota(jnp.int32, (eff_bm, LANE_WIDTH), 0)
-                ).astype(jnp.uint32)
-
-            stripes, s_ids, s_valid = [], [], []
-            tile_m = neg_inf
-            for st in range(n_stripes):
-                local_id = base_v + st * LANE_WIDTH + lane_iota
-                sc = z[:, st * LANE_WIDTH : (st + 1) * LANE_WIDTH] * inv_t
-                if padded:
-                    is_val = local_id < valid_limit
-                    sc = jnp.where(is_val, sc, neg_inf)
-                    s_valid.append(is_val)
-                stripes.append(sc)
-                s_ids.append(local_id + v_offset if with_gumbel else local_id)
-                tile_m = jnp.maximum(tile_m, sc)
-
-            m_new = jnp.maximum(m_lane, tile_m)
-            l_acc = l_lane * jnp.exp2((m_lane - m_new) * LOG2E)
-            for st in range(n_stripes):
-                term = jnp.exp2((stripes[st] - m_new) * LOG2E)
-                if padded:
-                    term = jnp.where(s_valid[st], term, jnp.float32(0.0))
-                l_acc = l_acc + term
-
-            for st in range(n_stripes):
-                cv, ci = stripes[st], s_ids[st]
-                if with_gumbel:
-                    assert (
-                        s0 is not None
-                        and s1 is not None
-                        and g_val is not None
-                        and g_id is not None
-                        and row_iota is not None
-                    )
-                    u = _threefry2x32_uniform(s0, s1, ci.astype(jnp.uint32), row_iota)
-                    gv = cv + _gumbel_from_uniform(u)
-                    if padded:
-                        gv = jnp.where(s_valid[st], gv, neg_inf)
-                    g_gt = gv > g_val
-                    g_val = jnp.where(g_gt, gv, g_val)
-                    g_id = jnp.where(g_gt, ci, g_id)
-                for slot in range(k_lane):
-                    gt = cv > vs[slot]
-                    nv = jnp.where(gt, vs[slot], cv)
-                    ni = jnp.where(gt, ids[slot], ci)
-                    vs[slot] = jnp.where(gt, cv, vs[slot])
-                    ids[slot] = jnp.where(gt, ci, ids[slot])
-                    cv, ci = nv, ni
-                r_rem = jnp.maximum(r_rem, cv)
-
-            m_l_ref[...] = m_new
-            l_l_ref[...] = l_acc
-            r_ref[...] = r_rem
-            for slot in range(k_lane):
-                vs_ref[slot, :, :] = vs[slot]
-                is_ref[slot, :, :] = ids[slot]
-            if with_gumbel:
-                assert (
-                    gv_ref is not None
-                    and gi_ref is not None
-                    and g_val is not None
-                    and g_id is not None
-                )
-                gv_ref[...] = g_val
-                gi_ref[...] = g_id
-
-        tile_unpadded = (base_v + eff_bv) <= valid_limit
-
-        @pl.when(tile_unpadded)
-        def _fast_unpadded():
-            _update_tile(padded=False)
-
-        @pl.when(~tile_unpadded)
-        def _tail_padded():
-            _update_tile(padded=True)
-
-        @pl.when(v_i == num_v - 1)
-        def _fin():
-            m_new = m_l_ref[...]
-            l_acc = l_l_ref[...]
-            m_row = jnp.max(m_new, axis=-1, keepdims=True)
-            l_row = jnp.sum(
-                jnp.where(
-                    l_acc > 0.0,
-                    l_acc * jnp.exp2((m_new - m_row) * LOG2E),
-                    jnp.float32(0.0),
-                ),
-                axis=-1,
-                keepdims=True,
-            )
-            th_row = jnp.max(r_ref[...], axis=-1, keepdims=True)
-            m_out[...] = jnp.broadcast_to(m_row, (eff_bm, LANE_WIDTH))
-            l_out[...] = jnp.broadcast_to(l_row, (eff_bm, LANE_WIDTH))
-            th_out[...] = jnp.broadcast_to(th_row, (eff_bm, LANE_WIDTH))
-            for slot in range(k_lane):
-                cv_out[:, slot * LANE_WIDTH : (slot + 1) * LANE_WIDTH] = vs_ref[
-                    slot, :, :
-                ]
-                ci_out[:, slot * LANE_WIDTH : (slot + 1) * LANE_WIDTH] = is_ref[
-                    slot, :, :
-                ]
-            if with_gumbel:
-                assert (
-                    gv_out is not None
-                    and gi_out is not None
-                    and gv_ref is not None
-                    and gi_ref is not None
-                )
-                g_val = gv_ref[...]
-                gm = jnp.max(g_val, axis=-1, keepdims=True)
-                gw = jnp.min(
-                    jnp.where(g_val == gm, gi_ref[...], jnp.int32(INT32_MAX)),
-                    axis=-1,
-                    keepdims=True,
-                )
-                gv_out[...] = jnp.broadcast_to(gm, (eff_bm, LANE_WIDTH))
-                gi_out[...] = jnp.broadcast_to(gw, (eff_bm, LANE_WIDTH))
-
-    n_in = 6 if with_gumbel else 4
-    n_out = 7 if with_gumbel else 5
-
-    def _kernel(*refs):
-        x_r, w_r, inv_r, meta_r = refs[:4]
-        seed_refs = refs[4:6] if with_gumbel else ()
-        outs_refs = refs[n_in : n_in + n_out]
-        rem = refs[n_in + n_out :]
-        part = lax.dot_general(
-            x_r[...], w_r[...], dot_dims, preferred_element_type=jnp.float32
-        )
-        m_i, v_i = pl.program_id(0), pl.program_id(1)
-        if is_2d:
-            _monoid_body(part, m_i, v_i, inv_r, meta_r, outs_refs, rem, seed_refs)
-            return
-        acc_r, scratch_refs = rem[0], rem[1:]
-        k_i = pl.program_id(2)
-
-        @pl.when(k_i == 0)
-        def _z0():
-            acc_r[...] = part
-
-        @pl.when((k_i > 0) & (k_i < num_k - 1))
-        def _za():
-            acc_r[...] = acc_r[...] + part
-
-        @pl.when(k_i == num_k - 1)
-        def _zl():
-            _monoid_body(
-                acc_r[...] + part,
-                m_i,
-                v_i,
-                inv_r,
-                meta_r,
-                outs_refs,
-                scratch_refs,
-                seed_refs,
-            )
-
-    row_idx = (lambda m, v: (m, 0)) if is_2d else (lambda m, v, k: (m, 0))
-    if is_2d:
-        x_spec = pl.BlockSpec((eff_bm, hidden_size), lambda m, v: (m, 0))
-        w_spec = (
-            pl.BlockSpec((hidden_size, eff_bv), lambda m, v: (0, v))
-            if weight_transposed
-            else pl.BlockSpec((eff_bv, hidden_size), lambda m, v: (v, 0))
-        )
-    else:
-        x_spec = pl.BlockSpec((eff_bm, eff_bk), lambda m, v, k: (m, k))
-        w_spec = (
-            pl.BlockSpec((eff_bk, eff_bv), lambda m, v, k: (k, v))
-            if weight_transposed
-            else pl.BlockSpec((eff_bv, eff_bk), lambda m, v, k: (v, k))
-        )
-
-    in_specs = [
-        x_spec,
-        w_spec,
-        pl.BlockSpec((eff_bm, LANE_WIDTH), row_idx),
-        pl.BlockSpec(memory_space=pltpu.SMEM),
-    ]
-    args: list[jax.Array] = [x_in, weight, inv_2d, meta_smem]
-    out_shapes = [
-        jax.ShapeDtypeStruct((b_pad, LANE_WIDTH), jnp.float32),
-        jax.ShapeDtypeStruct((b_pad, LANE_WIDTH), jnp.float32),
-        jax.ShapeDtypeStruct((b_pad, LANE_WIDTH), jnp.float32),
-        jax.ShapeDtypeStruct((b_pad, k_tot), jnp.float32),
-        jax.ShapeDtypeStruct((b_pad, k_tot), jnp.int32),
-    ]
-    out_specs = [
-        pl.BlockSpec((eff_bm, LANE_WIDTH), row_idx),
-        pl.BlockSpec((eff_bm, LANE_WIDTH), row_idx),
-        pl.BlockSpec((eff_bm, LANE_WIDTH), row_idx),
-        pl.BlockSpec((eff_bm, k_tot), row_idx),
-        pl.BlockSpec((eff_bm, k_tot), row_idx),
-    ]
-    scratch_shapes = ([] if is_2d else [pltpu.VMEM((eff_bm, eff_bv), jnp.float32)]) + [
-        pltpu.VMEM((eff_bm, LANE_WIDTH), jnp.float32),
-        pltpu.VMEM((eff_bm, LANE_WIDTH), jnp.float32),
-        pltpu.VMEM((eff_bm, LANE_WIDTH), jnp.float32),
-        pltpu.VMEM((k_lane, eff_bm, LANE_WIDTH), jnp.float32),
-        pltpu.VMEM((k_lane, eff_bm, LANE_WIDTH), jnp.int32),
-    ]
-    if with_gumbel:
-        assert s0_2d is not None and s1_2d is not None
-        in_specs.extend(
-            [
-                pl.BlockSpec((eff_bm, LANE_WIDTH), row_idx),
-                pl.BlockSpec((eff_bm, LANE_WIDTH), row_idx),
-            ]
-        )
-        args.extend([s0_2d, s1_2d])
-        out_shapes.extend(
-            [
-                jax.ShapeDtypeStruct((b_pad, LANE_WIDTH), jnp.float32),
-                jax.ShapeDtypeStruct((b_pad, LANE_WIDTH), jnp.int32),
-            ]
-        )
-        out_specs.extend(
-            [
-                pl.BlockSpec((eff_bm, LANE_WIDTH), row_idx),
-                pl.BlockSpec((eff_bm, LANE_WIDTH), row_idx),
-            ]
-        )
-        scratch_shapes.extend(
-            [
-                pltpu.VMEM((eff_bm, LANE_WIDTH), jnp.float32),
-                pltpu.VMEM((eff_bm, LANE_WIDTH), jnp.int32),
-            ]
-        )
-
-    grid = (num_m, num_v) if is_2d else (num_m, num_v, num_k)
-    dim_sem = (
-        ("parallel", "arbitrary") if is_2d else ("parallel", "arbitrary", "arbitrary")
-    )
-    outs = pl.pallas_call(
-        _kernel,
-        out_shape=out_shapes,
-        grid=grid,
-        in_specs=in_specs,
-        out_specs=out_specs,
-        scratch_shapes=scratch_shapes,
-        compiler_params=pltpu.CompilerParams(
-            dimension_semantics=dim_sem,
-            vmem_limit_bytes=vmem_limit,
-        ),
-        name=(
-            f"flash_nucleus_{'2d' if is_2d else '3d'}"
-            f"_{'wt' if weight_transposed else 'vh'}"
-            f"_bm{eff_bm}_bv{eff_bv}_bk{eff_bk}_kl{k_lane}_g{int(with_gumbel)}"
-        ),
-    )(*args)
-
-    m_s = outs[0][:batch_size, 0]
-    l_s = outs[1][:batch_size, 0]
-    th_s = outs[2][:batch_size, 0]
-    cv_s = outs[3][:batch_size]
-    ci_raw = outs[4][:batch_size]
-    ci_s = (
-        ci_raw
-        if with_gumbel
-        else jnp.where(ci_raw >= 0, ci_raw + vstart_s, jnp.int32(-1))
-    )
-    # Exact lowest global token ID achieving m_s from slot-0 lane maxima.
-    gid_s = jnp.min(
-        jnp.where(
-            (cv_s[:, :LANE_WIDTH] == m_s[:, None]) & (ci_s[:, :LANE_WIDTH] >= 0),
-            ci_s[:, :LANE_WIDTH],
-            jnp.int32(INT32_MAX),
-        ),
-        axis=-1,
-    )
-    if with_gumbel:
-        gv_s = outs[5][:batch_size, 0]
-        gi_s = outs[6][:batch_size, 0]
-    else:
-        gv_s = jnp.full((batch_size,), NEG_INF, dtype=jnp.float32)
-        gi_s = jnp.zeros((batch_size,), dtype=jnp.int32)
-    return m_s, l_s, th_s, gid_s, cv_s, ci_s, gv_s, gi_s
-
-
 def flash_nucleus_shard_xla(
     logits: jax.Array,
     inv_temp: jax.Array,
@@ -659,11 +139,7 @@ def flash_nucleus_shard_xla(
     seed0: jax.Array | None = None,
     seed1: jax.Array | None = None,
 ) -> ShardMonoid:
-    """Pure-JAX lane-parallel certified monoid over pre-projected shard logits.
-
-    Used when ``[B, V_shard]`` fits below the VMEM spill threshold or when
-    running on CPU/unsupported Pallas shapes.
-    """
+    """Pure-JAX lane-parallel certified monoid over pre-projected shard logits."""
     assert k_lane >= 1, f"k_lane must be >= 1, got {k_lane}"
     batch_size, shard_vocab = logits.shape
     vstart = vocab_start.astype(jnp.int32).reshape(())
@@ -744,6 +220,7 @@ def flash_nucleus_sample_from_monoid(
     u_cand: jax.Array,
     *,
     has_gumbel: bool = False,
+    total_vocab: jax.Array | int | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     """Samples exact tokens and per-row certification mask from merged monoid."""
     batch_size, k_width = cand_vals.shape
@@ -762,7 +239,9 @@ def flash_nucleus_sample_from_monoid(
     n_cert = jnp.sum(valid.astype(jnp.int32), axis=-1)
 
     is_greedy = temperatures <= SAMPLING_EPS
-    has_topk = top_k > 0
+    has_topk = (
+        (top_k > 0) & (top_k < total_vocab) if total_vocab is not None else top_k > 0
+    )
     has_topp = top_p < 1.0
     is_pure_temp = (~is_greedy) & (~has_topk) & (~has_topp)
 
@@ -838,8 +317,9 @@ def _exact_fallback_chunk(
     """Exact full-vocab 4-way bit-sliced fallback on one micro-batch chunk."""
     dims = (((1,), (0,)), ((), ())) if weight_transposed else (((1,), (1,)), ((), ()))
     z_local = lax.dot_general(x_c, weight, dims, preferred_element_type=jnp.float32)
+    out_dtype = jnp.result_type(x_c.dtype, weight.dtype)
     z_local = _apply_logit_postprocess(
-        z_local, out_dtype=x_c.dtype, scale=scale, soft_cap=soft_cap
+        z_local, out_dtype=out_dtype, scale=scale, soft_cap=soft_cap
     )
     chunk_rows, shard_vocab = z_local.shape
     vstart = vocab_start.astype(jnp.int32).reshape(())
@@ -862,6 +342,8 @@ def _exact_fallback_chunk(
 
     # Exact 16-round 4-way top-k search over monotonic int32 keys.
     valid = scaled > -jnp.inf
+    valid_vocab = jnp.sum(valid[0].astype(jnp.int32))
+    has_topk = (topk_c > 0) & (topk_c < valid_vocab)
     canon = jnp.where(scaled == 0.0, jnp.float32(0.0), scaled)
     bits = lax.bitcast_convert_type(canon, jnp.int32)
     keys = jnp.where(
@@ -897,7 +379,7 @@ def _exact_fallback_chunk(
 
     theta_k = lax.fori_loop(1, 16, _k_step, prefix_k)
     after_k = jnp.where(
-        (topk_c > 0)[:, None],
+        has_topk[:, None],
         jnp.where(valid & (keys >= theta_k[:, None]), scaled, -jnp.inf),
         scaled,
     )
@@ -972,9 +454,6 @@ def _exact_microbatched_fallback(
     Caps static fallback HBM scratch to ``[8, V]`` (~8 MiB at V=262K) and skips
     all certified 8-row chunks via ``lax.cond``.
     """
-    # Prevent XLA from hoisting weight layout copies out of the uncertified
-    # lax.cond branch onto the certified fast path (P-2).
-    weight = lax.optimization_barrier(weight)
     batch_size, hidden_size = x.shape
     m_fb = min(batch_size, SUBLANE_WIDTH)
     b_fb = ((batch_size + m_fb - 1) // m_fb) * m_fb
@@ -1048,8 +527,6 @@ def _compute_local_monoid(
     num_padding: jax.Array,
     *,
     weight_transposed: bool,
-    use_pallas: bool,
-    vmem_spill_threshold_bytes: int,
     k_lane: int,
     scale: float,
     soft_cap: float | None,
@@ -1057,32 +534,12 @@ def _compute_local_monoid(
     seed0: jax.Array,
     seed1: jax.Array,
 ) -> ShardMonoid:
-    """Dispatches local shard projection + monoid to Pallas or fused XLA."""
-    rows = x.shape[0]
-    shard_vocab = weight.shape[1] if weight_transposed else weight.shape[0]
-    logit_bytes = rows * shard_vocab * 4
-    use_pallas_now = use_pallas and (
-        vmem_spill_threshold_bytes <= 0 or logit_bytes >= vmem_spill_threshold_bytes
-    )
-    if use_pallas_now:
-        return flash_nucleus_shard_pallas(
-            x,
-            weight,
-            inv_temp,
-            vocab_start,
-            num_padding,
-            weight_transposed=weight_transposed,
-            k_lane=k_lane,
-            scale=scale,
-            soft_cap=soft_cap,
-            with_gumbel=with_gumbel,
-            seed0=seed0 if with_gumbel else None,
-            seed1=seed1 if with_gumbel else None,
-        )
+    """Projects shard logits and accumulates the lane-parallel certified monoid."""
     dims = (((1,), (0,)), ((), ())) if weight_transposed else (((1,), (1,)), ((), ()))
     z_local = lax.dot_general(x, weight, dims, preferred_element_type=jnp.float32)
+    out_dtype = jnp.result_type(x.dtype, weight.dtype)
     z_local = _apply_logit_postprocess(
-        z_local, out_dtype=x.dtype, scale=scale, soft_cap=soft_cap
+        z_local, out_dtype=out_dtype, scale=scale, soft_cap=soft_cap
     )
     return flash_nucleus_shard_xla(
         z_local,
@@ -1175,8 +632,6 @@ def _flash_nucleus_exact_body(
     num_padding: jax.Array,
     *,
     weight_transposed: bool,
-    use_pallas: bool,
-    vmem_spill_threshold_bytes: int,
     k_lane: int,
     scale: float,
     soft_cap: float | None,
@@ -1188,6 +643,13 @@ def _flash_nucleus_exact_body(
     """Unified single-shard (``tp_axis_name=None``) and SPMD TP exact sampler."""
     is_greedy = temperatures <= SAMPLING_EPS
     inv_temp = jnp.where(is_greedy, jnp.float32(1.0), jnp.float32(1.0) / temperatures)
+    shard_vocab = weight.shape[1] if weight_transposed else weight.shape[0]
+    valid_local = jnp.int32(shard_vocab) - num_padding.astype(jnp.int32).reshape(())
+    total_vocab = (
+        lax.psum(valid_local, axis_name=tp_axis_name)
+        if tp_axis_name is not None
+        else valid_local
+    )
     monoid = _compute_local_monoid(
         x,
         weight,
@@ -1195,8 +657,6 @@ def _flash_nucleus_exact_body(
         vocab_start,
         num_padding,
         weight_transposed=weight_transposed,
-        use_pallas=use_pallas,
-        vmem_spill_threshold_bytes=vmem_spill_threshold_bytes,
         k_lane=k_lane,
         scale=scale,
         soft_cap=soft_cap,
@@ -1226,6 +686,7 @@ def _flash_nucleus_exact_body(
         top_p,
         u_cand,
         has_gumbel=with_gumbel,
+        total_vocab=total_vocab,
     )
     tokens = lax.cond(
         jnp.all(cert),
@@ -1264,8 +725,6 @@ def flash_nucleus_single_shard_exact(
     num_padding: jax.Array,
     *,
     weight_transposed: bool,
-    use_pallas: bool = True,
-    vmem_spill_threshold_bytes: int = 0,
     k_lane: int = DEFAULT_K_LANE,
     scale: float = 1.0,
     soft_cap: float | None = None,
@@ -1284,8 +743,6 @@ def flash_nucleus_single_shard_exact(
         jnp.int32(0),
         num_padding,
         weight_transposed=weight_transposed,
-        use_pallas=use_pallas,
-        vmem_spill_threshold_bytes=vmem_spill_threshold_bytes,
         k_lane=k_lane,
         scale=scale,
         soft_cap=soft_cap,
@@ -1312,8 +769,6 @@ def flash_nucleus_tp_shard_exact(
     tp_size: int,
     k_send: int,
     weight_transposed: bool,
-    use_pallas: bool,
-    vmem_spill_threshold_bytes: int,
     k_lane: int = DEFAULT_K_LANE,
     scale: float = 1.0,
     soft_cap: float | None = None,
@@ -1335,8 +790,6 @@ def flash_nucleus_tp_shard_exact(
         vocab_start,
         num_padding,
         weight_transposed=weight_transposed,
-        use_pallas=use_pallas,
-        vmem_spill_threshold_bytes=vmem_spill_threshold_bytes,
         k_lane=k_lane,
         scale=scale,
         soft_cap=soft_cap,
