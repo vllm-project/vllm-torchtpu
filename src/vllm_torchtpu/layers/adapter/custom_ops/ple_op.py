@@ -11,6 +11,7 @@ from torch_tpu._internal import pallas
 from vllm_torchtpu import envs
 from vllm_torchtpu.kernels.qwen4_exp.ple import (
     decode_embeddings,
+    head_embed_rows,
     head_window,
     ngram_ids_kernel,
     resident_lookup_raw,
@@ -109,6 +110,70 @@ def build_raw_lookup_op(
         def fake(table, input_ids, starts, context, vocab_start):
             dtype = torch.int16 if table.dtype == torch.int16 else torch.int8
             return table.new_empty((input_ids.shape[0], heads * head_dim), dtype=dtype)
+
+    return op
+
+
+@functools.cache
+def build_head_embed_rows_op(
+    local_rows: int,
+    head_dim: int,
+    head_rows: tuple[tuple[int, int], ...],
+    ngram: tuple,
+):
+    """``head_embed_rows`` as one op: ``(table, embedding, input_ids,
+    query_start_loc, ngram_context, vocab_start, *bounds)`` -> the masked
+    token-embedding rows and the hashed lookup op's raw rows (``build_raw_lookup_op``
+    with ``ngram``). ``vocab_start`` (int32 [1]) and the five int32 scalars
+    ``bounds`` (``get_masked_input_and_mask``'s arguments after the ids, the
+    embedding's buffers) are operands for the reason ``build_raw_lookup_op``
+    gives."""
+    window = head_window(head_rows, local_rows)
+    assert window is not None, head_rows
+    heads = len(head_rows)
+
+    # jax_op reads the operand types from the annotations.
+    def rows(
+        table: jax.Array,
+        embedding: jax.Array,
+        input_ids: jax.Array,
+        starts: jax.Array,
+        context: jax.Array,
+        vocab_start: jax.Array,
+        org_start: jax.Array,
+        org_end: jax.Array,
+        org_padding: jax.Array,
+        added_start: jax.Array,
+        added_end: jax.Array,
+    ) -> tuple[jax.Array, jax.Array]:
+        bounds = (vocab_start, org_start, org_end, org_padding, added_start, added_end)
+        return head_embed_rows(
+            table,
+            embedding,
+            input_ids,
+            starts,
+            context.T,
+            jax.numpy.concatenate([b.reshape(1) for b in bounds]),
+            **dict(ngram),
+            local_rows=local_rows,
+            head_dim=head_dim,
+            window=window,
+        )
+
+    op = pallas.jax_op(
+        f"qwen4_exp::ple_head_embed_rows_{local_rows}_{head_dim}"
+        f"_heads{zlib.crc32(repr(head_rows).encode()):08x}"
+        f"_ngram{zlib.crc32(repr(ngram).encode()):08x}",
+        rows,
+    )
+
+    @op.register_fake
+    def fake(table, embedding, input_ids, starts, context, vocab_start, *bounds):
+        tokens = input_ids.shape[0]
+        return (
+            embedding.new_empty((tokens, embedding.shape[1])),
+            table.new_empty((tokens, heads * head_dim), dtype=torch.int8),
+        )
 
     return op
 

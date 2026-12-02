@@ -66,6 +66,7 @@ if TYPE_CHECKING:
     VLLM_TPU_MK_WHOLE_BATCHED_INPUTS: bool = False
     VLLM_TPU_MK_PLE_TRIM: bool = False
     VLLM_TPU_MK_PLE_KERNELS: bool = True
+    VLLM_TPU_MK_HEAD_EMBED_ROWS: bool = True
     QWEN4_EXP_PREFILL_SP_SHARED_LOCAL: bool = False
     QWEN4_EXP_PREFILL_SP_EXIT_ALL_TO_ALL: bool = False
     QWEN4_EXP_PREFILL_SP_GATHER_FP8: bool = False
@@ -1857,6 +1858,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # window's first column) hashed inside the resident lookup op (ngram_ids_kernel).
     # 0 restores both stock paths.
     "VLLM_TPU_MK_PLE_KERNELS": env_bool("VLLM_TPU_MK_PLE_KERNELS", True),
+    # With VLLM_TPU_MK_PLE_KERNELS, same bytes: the megakernel programs' merged head
+    # embedding (VLLM_TPU_MK_PLE_TRIM) fetches the token-embedding rows and the PLE
+    # layer's hashed n-gram rows of an FP8 table in one Pallas call (head_embed_rows).
+    "VLLM_TPU_MK_HEAD_EMBED_ROWS": env_bool("VLLM_TPU_MK_HEAD_EMBED_ROWS", True),
     # With QWEN4_EXP_PREFILL_SP_MOE=1: the shared expert of sequence-parallel steps runs on
     # this rank's own rows with a replicated copy of its weights (loaded next to the TP slices,
     # which decode keeps), so it needs no all-gather or reduce-scatter. Costs one full shared

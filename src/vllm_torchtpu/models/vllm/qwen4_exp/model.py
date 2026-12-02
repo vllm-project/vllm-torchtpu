@@ -35,6 +35,7 @@ from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.mamba.mamba_utils import MambaStateCopyFuncsByType
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
+    UnquantizedEmbeddingMethod,
     VocabParallelEmbedding,
     get_masked_input_and_mask,
 )
@@ -209,6 +210,17 @@ def verify_moe_checkpoint(mlp, prefix, source, moe_mapper, label):
         ]
         if missing_shards:
             raise ValueError(f"Incomplete {label} shared checkpoint: {missing_shards}")
+
+
+# get_masked_input_and_mask's arguments after the ids, as the TPU patch of
+# VocabParallelEmbedding registers them (int32 buffers).
+_EMBED_BOUNDS = (
+    "org_vocab_start_index",
+    "org_vocab_end_index",
+    "num_org_vocab_padding",
+    "added_vocab_start_index",
+    "added_vocab_end_index",
+)
 
 
 def ple_speculative_state(metadata):
@@ -1037,25 +1049,41 @@ class Qwen4ExpBackbone(nn.Module):
             )
         ):
             return None
-        masked, mask = get_masked_input_and_mask(
-            input_ids,
-            emb.shard_indices.org_vocab_start_index,
-            emb.shard_indices.org_vocab_end_index,
-            emb.shard_indices.num_org_vocab_padding,
-            emb.shard_indices.added_vocab_start_index,
-            emb.shard_indices.added_vocab_end_index,
-        )
-        part = emb.quant_method.embedding(emb, masked.long())
-        part = part.masked_fill(mask.unsqueeze(-1), 0)
-        inputs = PLEInputs(ids64, query_start_loc, ngram_context)
-        # The megakernel programs (this method's callers) hash the ids in the lookup
-        # op where VLLM_TPU_MK_PLE_KERNELS registered it, from the int32 ids.
-        hashed = PLEInputs(input_ids, query_start_loc, ngram_context)
-        raws = [p.lookup_partial_hashed(hashed) for _, p in ples]
-        raws = [
-            p.lookup_partial(inputs, query_start_loc[-1:]) if raw is None else raw
-            for (_, p), raw in zip(ples, raws, strict=True)
-        ]
+        bounds = tuple(getattr(emb, name, None) for name in _EMBED_BOUNDS)
+        storage = ples[0][1].storage
+        if (
+            len(ples) == 1
+            and storage.has_head_embed_rows
+            and type(emb.quant_method) is UnquantizedEmbeddingMethod
+            and all(isinstance(b, torch.Tensor) for b in bounds)
+        ):
+            # VLLM_TPU_MK_HEAD_EMBED_ROWS: the embedding rows and the PLE layer's
+            # raw rows below in one op, from the embedding's bound buffers.
+            part, raw = storage.head_embed_rows(
+                emb.weight, bounds, input_ids, query_start_loc, ngram_context
+            )
+            raws = [raw]
+        else:
+            masked, mask = get_masked_input_and_mask(
+                input_ids,
+                emb.shard_indices.org_vocab_start_index,
+                emb.shard_indices.org_vocab_end_index,
+                emb.shard_indices.num_org_vocab_padding,
+                emb.shard_indices.added_vocab_start_index,
+                emb.shard_indices.added_vocab_end_index,
+            )
+            part = emb.quant_method.embedding(emb, masked.long())
+            part = part.masked_fill(mask.unsqueeze(-1), 0)
+            inputs = PLEInputs(ids64, query_start_loc, ngram_context)
+            # The megakernel programs (this method's callers) hash the ids in the
+            # lookup op where VLLM_TPU_MK_PLE_KERNELS registered it, from the int32
+            # ids.
+            hashed = PLEInputs(input_ids, query_start_loc, ngram_context)
+            raws = [p.lookup_partial_hashed(hashed) for _, p in ples]
+            raws = [
+                p.lookup_partial(inputs, query_start_loc[-1:]) if raw is None else raw
+                for (_, p), raw in zip(ples, raws, strict=True)
+            ]
         if reduce is not None:
             embedding, raw = reduce(part, raws[0])
             combined = [raw]

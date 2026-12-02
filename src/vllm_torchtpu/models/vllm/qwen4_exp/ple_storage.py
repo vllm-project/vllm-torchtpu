@@ -13,8 +13,10 @@ from vllm.models.qwen4_exp.common.ngram_embedding import Qwen4ExpPLEEmbeddingMet
 from vllm.models.qwen4_exp.common.ple import compute_ple_shard_overlap
 
 from vllm_torchtpu import envs
+from vllm_torchtpu.kernels.qwen4_exp.ple import head_window
 from vllm_torchtpu.layers.adapter.custom_ops.ple_op import (
     build_decode_op,
+    build_head_embed_rows_op,
     build_raw_lookup_op,
 )
 
@@ -186,10 +188,51 @@ class ResidentPLETable(Qwen4ExpPLETable):
             self._head_rows,
             ngram,
         )
+        # VLLM_TPU_MK_HEAD_EMBED_ROWS: the head-window lookup of an FP8 table
+        # together with the token embedding's rows.
+        self._head_embed_rows = (
+            build_head_embed_rows_op(
+                self.shard_indices.num_org_elements,
+                self.embedding_dim,
+                self._head_rows,
+                ngram,
+            )
+            if envs.VLLM_TPU_MK_HEAD_EMBED_ROWS
+            and self.storage_dtype == torch.float8_e4m3fn
+            and head_window(self._head_rows, self.shard_indices.num_org_elements)
+            is not None
+            else None
+        )
 
     @property
     def has_hashed_lookup(self) -> bool:
         return getattr(self, "_hashed_lookup", None) is not None
+
+    @property
+    def has_head_embed_rows(self) -> bool:
+        return getattr(self, "_head_embed_rows", None) is not None
+
+    def head_embed_rows(
+        self,
+        embedding: torch.Tensor,
+        bounds: tuple[torch.Tensor, ...],
+        input_ids: torch.Tensor,
+        starts: torch.Tensor,
+        context: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """(the token embedding's masked rows of the BF16 shard ``embedding``,
+        ``lookup_raw_hashed``) in one op; ``bounds`` are the int32 scalars
+        ``get_masked_input_and_mask`` takes after the ids."""
+        assert self.has_head_embed_rows
+        return self._head_embed_rows(
+            self.table,
+            embedding,
+            input_ids.to(torch.int32),
+            starts.to(torch.int32),
+            context.to(torch.int32),
+            self.vocab_start,
+            *bounds,
+        )
 
     def lookup_raw_hashed(
         self, input_ids: torch.Tensor, starts: torch.Tensor, context: torch.Tensor
