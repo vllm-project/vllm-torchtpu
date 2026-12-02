@@ -243,6 +243,7 @@ steps:
         commands:
           - >-
             .buildkite/kubernetes/run.sh python -m pytest
+            tests/test_srpt_prefill_scheduler.py
             tests/core/test_block_hash_bytes.py
             tests/platforms/test_patch_registry.py
             -q --junitxml=perf_eval_results/dsv41-serving-cpu.xml
