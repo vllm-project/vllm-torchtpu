@@ -6401,9 +6401,13 @@ class TPUModelRunner(GPUModelRunner):
         (``chunk_processors.SpecChunkProcessor``). A model's
         `ModelHooks.sample_verify_chunk` may sample the chunk itself.
         """
+        context = self.__dict__.get("_verify_chunk_context") or (None, 0, None)
         owned = model_hooks(self).sample_verify_chunk(
             self,
             VerifyChunk(
+                mamba_indices=context[0],
+                num_reqs=context[1],
+                draft_chunk=context[2],
                 logits=logits,
                 md=md,
                 grammar_output=grammar_output,
@@ -6706,15 +6710,23 @@ class TPUModelRunner(GPUModelRunner):
             )
             cur_start_idx = 0
             all_greedy = self.input_batch.all_greedy
-            for logits, num_reqs, md, mamba_indices, boundary_plan in zip(
+            draft_chunks = (
+                state.draft_chunks
+                if len(state.draft_chunks) == len(state.logits_list)
+                else [None] * len(state.logits_list)
+            )
+            for logits, num_reqs, md, mamba_indices, boundary_plan, draft_chunk in zip(
                 state.logits_list,
                 state.num_reqs_list,
                 state.spec_decode_metadata_list,
                 mamba_idx_list,
                 boundary_plans,
+                draft_chunks,
             ):
                 cur_end_idx = cur_start_idx + num_reqs
                 if md is not None:
+                    # For a model's `sample_verify_chunk` (VerifyChunk).
+                    self._verify_chunk_context = (mamba_indices, num_reqs, draft_chunk)
                     spec_processors: list[chunk_processors.SpecChunkProcessor] = []
                     if tb_step is not None:
                         tb_chunk = tb_step.spec_chunk(
@@ -6736,12 +6748,20 @@ class TPUModelRunner(GPUModelRunner):
                             min_toks,
                             spec_processors,
                         )
+                    self._verify_chunk_context = None
+                    owned_offsets = None
+                    if isinstance(next_tokens, tuple):
+                        # The model's verify also scattered the read offsets.
+                        next_tokens, owned_offsets = next_tokens
                     combined_selected_tokens.append(next_tokens)
                     combined_selected_tokens_real_lens.append(num_reqs)
                     next_tokens_per_chunk.append(next_tokens)
-                    read_offsets = self._update_mamba_slot_read_offsets(
-                        mamba_indices, next_tokens, num_reqs
-                    )
+                    if owned_offsets is not None:
+                        read_offsets = owned_offsets
+                    else:
+                        read_offsets = self._update_mamba_slot_read_offsets(
+                            mamba_indices, next_tokens, num_reqs
+                        )
                     spec_boundary_state.copy_states(self, boundary_plan, read_offsets)
                     if needs_logprobs:
                         # Raw verify logits, one row per draft slot and bonus

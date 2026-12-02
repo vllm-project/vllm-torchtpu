@@ -103,6 +103,12 @@ class VerifyChunk:
     top_tokens: bool = False
     min_toks: Any = None
     processors: Sequence[Any] = ()
+    # From sample_tokens' verify loop: the chunk's mamba slot groups and
+    # request count (the post-verify read-offset update) and the drafter
+    # chunk it verifies (None when the step has no per-chunk drafter inputs).
+    mamba_indices: Any = None
+    num_reqs: int = 0
+    draft_chunk: Any = None
 
 
 class ModelHooks:
@@ -132,7 +138,10 @@ class ModelHooks:
     def sample_verify_chunk(self, runner: Any, chunk: VerifyChunk) -> Any | None:
         """Top of `_sample_spec_verify_chunk`: the chunk's
         [num_reqs, 1 + K] selected tokens when the model samples it, else
-        None (the stock rejection sampler)."""
+        None (the stock rejection sampler). Inside `sample_tokens` the model
+        may return (tokens, read_offsets) when its verify also wrote the
+        chunk's post-verify mamba read offsets; the runner then skips its own
+        update and uses these offsets."""
         return None
 
     def verify_logits(
