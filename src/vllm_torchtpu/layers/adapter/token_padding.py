@@ -19,6 +19,10 @@ from dataclasses import dataclass, field
 
 import torch
 
+from vllm_torchtpu.logger import init_logger
+
+logger = init_logger(__name__)
+
 _padding_state: "TokenPaddingState | _RowSubsetPadding | None" = None
 _SPARE_ROWS = 128
 
@@ -53,10 +57,12 @@ class TokenPaddingState:
         local_padding_mask = torch.zeros(
             max_local_tokens + _SPARE_ROWS, dtype=torch.bool, device=device
         )
-        return cls(
-            local_padding_mask=local_padding_mask,
-            reuse=bool(envs.TPU_HOST_TOKEN_PADDING_REUSE),
-        )
+        reuse = bool(envs.TPU_HOST_TOKEN_PADDING_REUSE)
+        if reuse:
+            logger.info_once(
+                "TPU_HOST_TOKEN_PADDING_REUSE=1: keeping the device token-padding "
+                "masks of the last %d (valid, padded) splits", cls.REUSED_MASKS)
+        return cls(local_padding_mask=local_padding_mask, reuse=reuse)
 
     def update(self, local_valid_tokens: int, local_padded_tokens: int) -> None:
         """Write this rank's token padding mask."""
