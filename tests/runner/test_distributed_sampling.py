@@ -1563,9 +1563,8 @@ def test_verify_spec_vocab_parallel_exact_acceptance_and_collapse(
     )
     draft_ids[0] = full_argmax[0]  # Req 0 slot 0: accepted
     draft_ids[1] = full_argmax[1]  # Req 0 slot 1: forced rejected via accept_u=0.9999
-    draft_ids[2] = full_argmax[
-        2
-    ]  # Req 0 slot 2: would accept, must be masked by slot 1
+    # Req 0 slot 2: would accept, must be masked by slot 1 rejection.
+    draft_ids[2] = full_argmax[2]
     draft_ids[3] = PLACEHOLDER_TOKEN_ID
     draft_ids[5] = full_argmax[5]
     draft_ids[6] = (full_argmax[6] + 1) % vocab
@@ -1736,6 +1735,55 @@ def test_verify_spec_vocab_parallel_exact_acceptance_and_collapse(
     else:
         assert int(outs_syn[0][4, 0].item()) != 777
     assert int(outs_syn[0][4, 1].item()) == PLACEHOLDER_TOKEN_ID
+
+    # Non-zero per-slot synthetic rates [1.0, 0.0, 1.0]: valid slot-0 drafts
+    # accept, slot-1 rejects (masking slot 2), Req 1's placeholder draft=-1 at
+    # slot 0 still rejects, and Req 5 (1 draft) advances to its bonus slot.
+    mixed_rates = torch.tensor([1.0, 0.0, 1.0], dtype=torch.float32)
+    outs_syn_mix = _run_across_ranks(
+        lambda r: distributed_sampling_ops.verify_spec_vocab_parallel(
+            owners[r],
+            h_verify,
+            draft_ids,
+            num_drafts,
+            target_idx,
+            bonus_idx,
+            seg_ids,
+            grp_idx,
+            max_k,
+            temps,
+            top_k,
+            top_p,
+            accept_u,
+            sample_u,
+            mode=verify_mode,
+            synthetic_conditional_rates=mixed_rates,
+            synthetic_mode=True,
+        ),
+        tp_size,
+        monkeypatch,
+    )
+    for r in range(1, tp_size):
+        assert torch.equal(outs_syn_mix[0], outs_syn_mix[r])
+    syn_mix = outs_syn_mix[0]
+    # Req 0 (3 drafts): slot 0 accepts, slot 1 rejects, slot 2 stays placeholder.
+    assert int(syn_mix[0, 0].item()) == int(draft_ids[0].item())
+    assert 0 <= int(syn_mix[0, 1].item()) < vocab
+    assert int(syn_mix[0, 1].item()) != int(draft_ids[1].item())
+    assert int(syn_mix[0, 2].item()) == PLACEHOLDER_TOKEN_ID
+    # Req 1: placeholder draft=-1 at slot 0 must still reject despite rate 1.0.
+    assert 0 <= int(syn_mix[1, 0].item()) < vocab
+    assert int(syn_mix[1, 1].item()) == PLACEHOLDER_TOKEN_ID
+    # Req 2 (0 drafts): bonus only at slot 0.
+    assert 0 <= int(syn_mix[2, 0].item()) < vocab
+    assert int(syn_mix[2, 1].item()) == PLACEHOLDER_TOKEN_ID
+    # Req 4 (2 drafts, peak 777): slot 0 accepts 777, slot 1 rejects -> fallback/tail.
+    assert int(syn_mix[4, 0].item()) == 777
+    assert int(syn_mix[4, 2].item()) == PLACEHOLDER_TOKEN_ID
+    # Req 5 (1 draft, draft=0): slot 0 accepts 0, slot 1 gets bonus token.
+    assert int(syn_mix[5, 0].item()) == 0
+    assert 0 <= int(syn_mix[5, 1].item()) < vocab
+    assert int(syn_mix[5, 2].item()) == PLACEHOLDER_TOKEN_ID
 
 
 @pytest.mark.parametrize(
@@ -2010,6 +2058,42 @@ def test_verify_spec_vocab_parallel_boundaries_and_validation(monkeypatch):
             tp,
             empty_f32,
             samp_u[:, :1],
+            mode=Mode.TOPP_ONLY,
+        )
+    with pytest.raises(ValueError, match="accept_u shape"):
+        distributed_sampling_ops.verify_spec_vocab_parallel(
+            owners[0],
+            h,
+            empty_i32,
+            draft_lens,
+            empty_i32,
+            bonus_idx,
+            empty_i64,
+            empty_i32,
+            max_k,
+            temps,
+            tk,
+            tp,
+            torch.zeros((2,), dtype=torch.float32),
+            samp_u,
+            mode=Mode.TOPP_ONLY,
+        )
+    with pytest.raises(ValueError, match="sample_u must have shape"):
+        distributed_sampling_ops.verify_spec_vocab_parallel(
+            owners[0],
+            h,
+            empty_i32,
+            draft_lens,
+            empty_i32,
+            bonus_idx,
+            empty_i64,
+            empty_i32,
+            max_k,
+            temps,
+            tk,
+            tp,
+            empty_f32,
+            torch.zeros((batch_size + 1, u_width), dtype=torch.float32),
             mode=Mode.TOPP_ONLY,
         )
 

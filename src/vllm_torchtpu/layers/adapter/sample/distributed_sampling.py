@@ -54,7 +54,11 @@ from vllm.distributed import (
 )
 from vllm.utils.math_utils import cdiv
 
-from vllm_torchtpu.layers.adapter.sample.rejection_sampler import PLACEHOLDER_TOKEN_ID
+from vllm_torchtpu.layers.adapter.sample.rejection_sampler import (
+    PLACEHOLDER_TOKEN_ID,
+    collapse_and_scatter_accepted_drafts,
+    finalize_spec_tokens,
+)
 from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
     CANDIDATE_BLOCK,
     MASKED_LOGIT_VALUE,
@@ -78,6 +82,7 @@ CANDIDATES_PER_SHARD = CANDIDATE_BLOCK
 # Minimizes total two-stage top-k width (V_shard / b + M * b): optimum is
 # sqrt(V_shard / M) in [16, 32] for V_shard in [32k, 131k] and M = 128.
 _STAGE1_BLOCK = 32
+# Floor for top_p so top_p == 0.0 retains only the top logit (and its ties).
 _MIN_TOP_P_EPS = 1e-7
 
 
@@ -543,86 +548,6 @@ def _synthetic_accept_mask(
     return (accept_u < synthetic_conditional_rates[safe_grp]) & valid_draft
 
 
-def _collapse_and_scatter_spec_tokens(
-    draft_token_ids: torch.Tensor,
-    num_draft_tokens: torch.Tensor,
-    segment_ids: torch.Tensor,
-    group_indices: torch.Tensor,
-    accepted: torch.Tensor,
-    max_draft_tokens: int,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Scatters accepted drafts and identifies each request's single active slot.
-
-    Returns ``(selected_tokens, should_get_bonus, first_rej_row, accepted_count)``
-    where ``selected_tokens`` has shape ``[B + 1, max_draft_tokens + 1]`` with
-    strictly-accepted draft tokens written and row ``B`` used as a padding sink.
-    """
-    total_tokens = draft_token_ids.shape[0]
-    batch_size = num_draft_tokens.shape[0]
-    device = num_draft_tokens.device
-    large_value = max(total_tokens, max_draft_tokens) + 1
-
-    batch_indices = torch.arange(batch_size, device=device).unsqueeze(1)
-    match_mask = segment_ids.unsqueeze(0) == batch_indices
-    grp_i32 = group_indices.to(torch.int32)
-    draft_limits = num_draft_tokens.to(torch.int32).unsqueeze(1)
-    valid_slot_mask = torch.any(
-        match_mask
-        & (grp_i32.unsqueeze(0) >= 0)
-        & (grp_i32.unsqueeze(0) < draft_limits),
-        dim=0,
-    )
-
-    if total_tokens > 0:
-        large_t = torch.tensor(large_value, dtype=torch.int32, device=device)
-        mismatch_indices = torch.where(valid_slot_mask & ~accepted, grp_i32, large_t)
-        masked_mismatch = torch.where(
-            match_mask, mismatch_indices.unsqueeze(0), large_t
-        )
-        first_mismatch = torch.min(masked_mismatch, dim=1).values
-
-        pos_range = torch.arange(total_tokens, dtype=torch.int32, device=device)
-        is_first_rej = (
-            match_mask
-            & valid_slot_mask.unsqueeze(0)
-            & (grp_i32.unsqueeze(0) == first_mismatch.unsqueeze(1))
-        )
-        zero_i32 = torch.zeros((), dtype=torch.int32, device=device)
-        first_rej_row = torch.where(
-            is_first_rej, pos_range.unsqueeze(0), zero_i32
-        ).amax(dim=1)
-    else:
-        first_mismatch = torch.full(
-            (batch_size,), large_value, dtype=torch.int32, device=device
-        )
-        first_rej_row = torch.zeros(batch_size, dtype=torch.int32, device=device)
-
-    all_accepted = first_mismatch == large_value
-    should_get_bonus = all_accepted | (num_draft_tokens == 0)
-    accepted_count = torch.where(
-        all_accepted, num_draft_tokens.to(torch.int32), first_mismatch
-    ).to(torch.int64)
-
-    selected_tokens = torch.full(
-        (batch_size + 1, max_draft_tokens + 1),
-        PLACEHOLDER_TOKEN_ID,
-        dtype=torch.int32,
-        device=device,
-    )
-    if total_tokens > 0:
-        safe_seg = segment_ids.clamp(min=0, max=max(batch_size - 1, 0))
-        before_mismatch = valid_slot_mask & (grp_i32 < first_mismatch[safe_seg])
-        seg64 = segment_ids.to(torch.int64)
-        grp64 = grp_i32.to(torch.int64)
-        scatter_seg = torch.where(
-            before_mismatch, seg64, torch.full_like(seg64, batch_size)
-        )
-        scatter_grp = torch.where(before_mismatch, grp64, torch.zeros_like(grp64))
-        selected_tokens[scatter_seg, scatter_grp] = draft_token_ids
-
-    return selected_tokens, should_get_bonus, first_rej_row, accepted_count
-
-
 def _draft_accept_mask(
     draft_ids: torch.Tensor,
     valid_draft: torch.Tensor,
@@ -653,19 +578,6 @@ def _exclude_rejected_draft(
     )
 
 
-def _finalize_spec_tokens(
-    selected_tokens: torch.Tensor,
-    accepted_count: torch.Tensor,
-    collapsed_tok: torch.Tensor,
-    batch_size: int,
-) -> torch.Tensor:
-    batch_range = torch.arange(
-        batch_size, dtype=torch.int64, device=collapsed_tok.device
-    )
-    selected_tokens[batch_range, accepted_count] = collapsed_tok.to(torch.int32)
-    return selected_tokens[:batch_size]
-
-
 def verify_spec_vocab_parallel(
     owner: torch.nn.Module,
     sample_hidden_states: torch.Tensor,
@@ -694,6 +606,17 @@ def verify_spec_vocab_parallel(
     bonus rows to its single active recovery or bonus row before Gumbel-max
     sampling, and returns ``[B, max_draft_tokens + 1]`` ``int32`` matching
     ``RejectionSampler``.
+
+    Expected shapes: ``draft_token_ids``, ``target_logits_indices``,
+    ``segment_ids``, ``group_indices``, and ``accept_u`` have shape ``[T]``;
+    ``num_draft_tokens`` and ``bonus_logits_indices`` have shape ``[B]``;
+    ``temperatures``, ``top_k``, and ``top_p`` have shape ``[B, 1]``; and
+    ``sample_u`` has shape ``[B, rng_width(mode, tp_size, shard_vocab)]``.
+
+    Rows with ``temperatures <= SAMPLING_EPS`` use greedy argmax matching the
+    rest of ``distributed_sampling`` (including ``select_chunk_mode``). Callers
+    selecting ``mode=TOPK_TOPP`` must ensure every non-greedy active row has
+    ``1 <= top_k <= MAX_DISTRIBUTED_TOPK`` (enforced by ``select_chunk_mode``).
     """
     if mode not in SPEC_VERIFY_MODES:
         raise ValueError(
@@ -709,6 +632,16 @@ def verify_spec_vocab_parallel(
 
     batch_size = num_draft_tokens.shape[0]
     total_tokens = draft_token_ids.shape[0]
+    if accept_u.shape != (total_tokens,):
+        raise ValueError(
+            f"accept_u shape {tuple(accept_u.shape)} must match "
+            f"draft_token_ids shape {(total_tokens,)}"
+        )
+    if sample_u.ndim != 2 or sample_u.shape[0] != batch_size:
+        raise ValueError(
+            f"sample_u must have shape ({batch_size}, width), got "
+            f"{tuple(sample_u.shape)}"
+        )
     device = sample_hidden_states.device
     zero_f32 = torch.zeros((), dtype=torch.float32, device=device)
 
@@ -779,7 +712,7 @@ def verify_spec_vocab_parallel(
             )
 
         selected_tokens, should_get_bonus, first_rej_row, accepted_count = (
-            _collapse_and_scatter_spec_tokens(
+            collapse_and_scatter_accepted_drafts(
                 draft_ids_i32,
                 num_draft_tokens,
                 segment_ids,
@@ -810,7 +743,7 @@ def verify_spec_vocab_parallel(
         collapsed_tok = torch.where(
             (temperatures <= SAMPLING_EPS) | ~has_mass, sel_greedy, sampled
         ).squeeze(-1)
-        return _finalize_spec_tokens(
+        return finalize_spec_tokens(
             selected_tokens, accepted_count, collapsed_tok, batch_size
         )
 
@@ -900,7 +833,7 @@ def verify_spec_vocab_parallel(
         )
 
     selected_tokens, should_get_bonus, first_rej_row, accepted_count = (
-        _collapse_and_scatter_spec_tokens(
+        collapse_and_scatter_accepted_drafts(
             draft_ids_i32,
             num_draft_tokens,
             segment_ids,
@@ -951,6 +884,6 @@ def verify_spec_vocab_parallel(
         sample_u,
         pre_gathered_greedy=sel_greedy,
     ).squeeze(-1)
-    return _finalize_spec_tokens(
+    return finalize_spec_tokens(
         selected_tokens, accepted_count, collapsed_tok, batch_size
     )
