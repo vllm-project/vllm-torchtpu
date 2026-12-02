@@ -317,13 +317,13 @@ def test_unaligned_shard_vocab_tail_padding_and_mixed_dtype():
     final stripe, huge padding values beyond ``valid_v``, and mixed bf16/fp32
     inputs confirming ``jnp.result_type(x.dtype, weight.dtype)`` promotion."""
     rng = np.random.default_rng(29)
-    batch, hidden, valid_v, shard_v = 4, 32, 680, 700
+    batch, hidden, valid_v, shard_v = 5, 32, 680, 700
     assert shard_v % LANE_WIDTH != 0
     num_pad = shard_v - valid_v
     x_np = rng.normal(0.0, 0.3, size=(batch, hidden)).astype(np.float32)
     w_np = rng.normal(0.0, 0.3, size=(shard_v, hidden)).astype(np.float32)
-    x_np[:, :2] = 0.0
-    w_np[:, :2] = -4.0
+    x_np[:, :3] = 0.0
+    w_np[:, :3] = -4.0
     # Put winning tokens inside the partial final stripe [640, 680).
     x_np[:3] = 0.0
     x_np[:3, 0] = 1.0
@@ -334,12 +334,19 @@ def test_unaligned_shard_vocab_tail_padding_and_mixed_dtype():
     x_np[3, 1] = 1.0
     w_np[660, 1] = 8.0
     w_np[661, 1] = 8.005
+    # Row 4: all valid logits strictly negative (best are -2.0 and -3.0), so
+    # zero-padding the unaligned tail instead of NEG_INF would outrank them.
+    x_np[4] = 0.0
+    x_np[4, 2] = 1.0
+    w_np[:, 2] = -10.0
+    w_np[655, 2] = -2.0
+    w_np[678, 2] = -3.0
     # Trailing padded columns beyond valid_v must stay masked out.
     w_np[valid_v:, :] = 50.0
 
-    temps = np.array([0.0, 0.8, 1.0, 0.0], dtype=np.float32)
-    top_k = np.array([0, 2, 0, 0], dtype=np.int32)
-    top_p = np.array([1.0, 1.0, 1.0, 1.0], dtype=np.float32)
+    temps = np.array([0.0, 0.8, 1.0, 0.0, 0.8], dtype=np.float32)
+    top_k = np.array([0, 2, 0, 0, 2], dtype=np.int32)
+    top_p = np.array([1.0, 1.0, 1.0, 1.0, 1.0], dtype=np.float32)
     u = rng.uniform(0.0, 1.0, size=(batch, DEFAULT_K_LANE * LANE_WIDTH)).astype(
         np.float32
     )
@@ -367,6 +374,8 @@ def test_unaligned_shard_vocab_tail_padding_and_mixed_dtype():
     assert int(toks_np[2]) in {655, 678}
     # Mixed bf16 x + fp32 weight promotes to fp32 logits, keeping 8.005 > 8.0.
     assert int(toks_np[3]) == 661
+    # All-negative row must pick from valid {655, 678}, not tail-padded columns.
+    assert int(toks_np[4]) in {655, 678}
 
 
 def test_tp_shard_exact_two_device_merge_skew_padding_and_fallback():
