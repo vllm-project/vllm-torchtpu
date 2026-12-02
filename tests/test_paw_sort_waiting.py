@@ -29,6 +29,8 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+from vllm.utils.hashing import sha256
+from vllm.v1.core.kv_cache_utils import init_none_hash
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.request_queue import FCFSRequestQueue, SchedulingPolicy
 from vllm.v1.request import RequestStatus
@@ -422,12 +424,9 @@ def test_a_failing_estimate_is_logged_and_counts_as_zero():
 def test_the_host_time_benchmark_runs_its_entries_configuration():
     """scripts/benchmark_pp_chunk_scheduler_host_time.py builds the scheduler
     over its own stand-in for vLLM's Scheduler.__init__. One step of its
-    entries configuration (prefix_aware, quadratic_cost, aging) runs the
-    waiting sort, the promotion and the pending estimate on that stand-in,
-    so the stand-in cannot fall behind the scheduler unnoticed."""
-    from vllm.utils.hashing import sha256
-    from vllm.v1.core.kv_cache_utils import init_none_hash
-
+    entries configuration (prefix_aware, quadratic_cost, aging) must run the
+    waiting sort and the promotion on a KV producer with prefix_aware on, so
+    the stand-in cannot fall behind the scheduler unnoticed."""
     path = (
         pathlib.Path(__file__).resolve().parents[1]
         / "scripts"
@@ -440,4 +439,7 @@ def test_the_host_time_benchmark_runs_its_entries_configuration():
     init_none_hash(sha256)
     result = benchmark.run("entries", waiting=150, steps=1)
     assert result["config"] == "entries" and result["steps"] == 1
-    assert len(result["sort"]) > 0 and len(result["promotion"]) > 0
+    assert result["kv_producer"] and result["prefix_aware"]
+    # The sort and the promotion ran on the step.
+    assert result["sort_steps"] == 1
+    assert result["promotions"] == 1

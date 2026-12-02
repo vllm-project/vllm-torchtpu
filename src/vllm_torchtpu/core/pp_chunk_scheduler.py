@@ -231,9 +231,13 @@ class TpuPipelineChunkScheduler(PrefixAwareAdmission):
         )
         # The connector's host-tier estimate, read by _external_warmth: in the
         # prefix-aware sort and promotion, and under quadratic_cost in the
-        # pending-work estimate (_waiting_warmth).
+        # pending-work estimate (_waiting_warmth). A decode leg (kv_consumer)
+        # never asks for it.
         self._hit_estimator: ExternalHitEstimator | None = (
-            self.connector if isinstance(self.connector, ExternalHitEstimator) else None
+            self.connector
+            if not self._is_kv_consumer
+            and isinstance(self.connector, ExternalHitEstimator)
+            else None
         )
         # The connector's async-load poll and divergent-hit decision, which
         # the prefix-aware admission uses.
@@ -250,11 +254,13 @@ class TpuPipelineChunkScheduler(PrefixAwareAdmission):
             else None
         )
         if self._prefix_aware and self.connector is not None:
+            # Only the hooks this engine's role calls: a decode leg asks for
+            # neither the estimate nor the divergent-hit decision.
             hooks: list[tuple[str, object]] = [
-                ("estimate_external_hit_tokens", self._hit_estimator),
                 ("poll_and_complete_transfers", self._transfer_poller),
             ]
             if not self._is_kv_consumer:
+                hooks.insert(0, ("estimate_external_hit_tokens", self._hit_estimator))
                 hooks.append(("resolve_divergent_local_hit_tokens", self._hit_resolver))
             missing = [name for name, hook in hooks if hook is None]
             if missing:

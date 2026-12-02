@@ -973,19 +973,36 @@ def test_a_decode_leg_keeps_a_divergent_hit_for_its_transfer_connector(
         assert got == ("blocks", 8192, 0, True)
 
 
-def test_a_decode_leg_is_not_warned_about_the_resolver(caplog):
-    """A decode leg never asks the resolver, so a connector without one is
-    not named for it; the hooks it would use still are."""
+def test_a_decode_leg_is_not_warned_about_hooks_it_never_calls(caplog):
+    """A decode leg asks for neither the host-tier estimate nor the
+    divergent-hit decision, so a connector without them is not named for
+    them, and the leg takes no estimator; the poll it does use is named. A
+    prefill leg is told about all three."""
     with caplog.at_level("WARNING"):
         _built(
             {"tpu_pp_scheduler": {"prefix_aware": True}},
             kv_role="kv_consumer",
             connector=object(),
         )
+    assert "has no poll_and_complete_transfers;" in caplog.text
+    assert "estimate_external_hit_tokens" not in caplog.text
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        _built(
+            {"tpu_pp_scheduler": {"prefix_aware": True}},
+            kv_role="kv_producer",
+            connector=object(),
+        )
     assert (
-        "has no estimate_external_hit_tokens or poll_and_complete_transfers;"
-        in caplog.text
+        "has no estimate_external_hit_tokens or poll_and_complete_transfers or "
+        "resolve_divergent_local_hit_tokens;" in caplog.text
     )
+    consumer, _ = _built(
+        {"tpu_pp_scheduler": {"prefix_aware": True}},
+        kv_role="kv_consumer",
+        connector=_HookedConnector(),
+    )
+    assert consumer._hit_estimator is None
 
 
 def test_the_ext_room_reads_the_reservation_and_changes_nothing():

@@ -308,6 +308,10 @@ def run(name: str, waiting: int, steps: int) -> dict:
         window_hit_rate_end=hit_rate_end,
         memo_hits=getattr(scheduler, "_memo_hits", 0),
         memo_computes=getattr(scheduler, "_memo_computes", 0),
+        kv_producer=scheduler._is_kv_producer,
+        prefix_aware=scheduler._prefix_aware,
+        sort_steps=scheduler._paw_sort_steps,
+        promotions=scheduler._paw_n,
     )
     return result
 

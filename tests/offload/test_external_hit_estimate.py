@@ -26,7 +26,7 @@ from __future__ import annotations
 import os
 import sys
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, PropertyMock, patch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import test_raiden_store_offload as tro  # noqa: E402
@@ -103,6 +103,37 @@ class TestExternalHitEstimate(unittest.TestCase):
         self.assertEqual(req_status.partial_tail_boundary, 5)
         self.assertEqual(self.scheduler._jobs, {})
         self.assertIsNone(self.scheduler._step_region)
+
+    def test_the_estimate_holds_the_manager_outside_the_step_region(self):
+        """The pipeline chunk scheduler asks for the estimate before vLLM's
+        schedule() opens the step region: the probe then takes the manager
+        lock itself, once. Inside the region, which already holds the
+        manager, the probe does not take the lock again."""
+        self._host_warm()
+        lock = tro._RecordingLock()
+        held: list[bool] = []
+        quiet_lookup = self.scheduler._quiet_lookup
+
+        def probe(*args, **kwargs):
+            held.append(lock.held)
+            return quiet_lookup(*args, **kwargs)
+
+        self.scheduler._quiet_lookup = probe
+        self.assertIsNone(self.scheduler._step_region)
+        # The manager's lock is a read-only property: swap it on the class.
+        with patch.object(
+            type(self.scheduler.manager), "lock", PropertyMock(return_value=lock)
+        ):
+            self.assertEqual(self._estimate(), 3 * self.BLOCK)
+            self.assertEqual((lock.entries, lock.held, held), (1, False, [True]))
+            # A fresh answer inside the region (no reuse of the cached one).
+            self.scheduler._external_hit_estimates.clear()
+            self.scheduler._step_region = object()
+            try:
+                self.assertEqual(self._estimate(), 3 * self.BLOCK)
+            finally:
+                self.scheduler._step_region = None
+        self.assertEqual((lock.entries, held), (1, [True, False]))
 
     def test_estimate_is_reused_for_its_ttl(self):
         from vllm_torchtpu.offload.raiden_connector import (
