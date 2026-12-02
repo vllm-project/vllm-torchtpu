@@ -13,6 +13,8 @@
 # limitations under the License.
 """GQA DCP up to the TP size for registered architectures."""
 
+import subprocess
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -158,3 +160,32 @@ def test_stock_dcp_kernel_builds_within_kv_head_replicas(
     monkeypatch, arch, dcp_size
 ) -> None:
     assert len(_initialize_stock_dcp_kernel(monkeypatch, arch, dcp_size)) == 1
+
+
+def _run(code: str) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, timeout=300
+    )
+
+
+def test_framework_free_registry_reaches_dcp() -> None:
+    # A model directory's import-free register() fills dcp_architectures at
+    # plugin load; the EngineCore's DCP check (dcp) reads the same set.
+    res = _run(
+        "from vllm_torchtpu.distributed import dcp_architectures\n"
+        "dcp_architectures.register('ArchB')\n"
+        "from vllm_torchtpu.distributed import dcp\n"
+        "assert 'ArchB' in dcp._KV_HEAD_SPANNING_DCP_ARCHITECTURES\n"
+    )
+    assert res.returncode == 0, res.stderr
+
+
+def test_framework_free_registry_imports_no_framework() -> None:
+    res = _run(
+        "import sys\n"
+        "for n in ('torch', 'torch_tpu', 'jax', 'jaxlib', 'vllm', 'numpy'):\n"
+        "    sys.modules[n] = None\n"
+        "from vllm_torchtpu.distributed import dcp_architectures\n"
+        "dcp_architectures.register('ArchB')\n"
+    )
+    assert res.returncode == 0, res.stderr
