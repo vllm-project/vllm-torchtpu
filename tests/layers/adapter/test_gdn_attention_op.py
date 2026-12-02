@@ -2253,3 +2253,116 @@ def test_output_projection_runs_the_norm_and_out_proj_without_the_hook():
     torch.testing.assert_close(
         projected, attn.norm.return_value.reshape(3, 64), rtol=0, atol=0
     )
+
+
+def _reference_output_projection(layer, core_attn_out, z):
+    """A reference implementation of fused_output_projection: RMSNormGated
+    followed by out_proj, taking z as the layer hands it over (2D rows from
+    the input projection, 3D heads from the pooled PCP op)."""
+    if z.ndim == 2:
+        z = z.reshape(core_attn_out.shape)
+    normed = layer.norm(core_attn_out, z)
+    output, _ = layer.out_proj(normed.reshape(normed.shape[0], -1))
+    return output
+
+
+def _filled_gdn_attention(make_gdn_attention):
+    """A real GDN layer (32 value heads of 128, BF16) with seeded weights."""
+    attention, _ = make_gdn_attention(1, 0)
+    generator = torch.Generator().manual_seed(11)
+    with torch.no_grad():
+        for parameter in attention.parameters():
+            if parameter.dtype.is_floating_point:
+                values = 0.05 * torch.randn(parameter.shape, generator=generator)
+                parameter.copy_(values.to(parameter.dtype))
+        weight = attention.norm.weight
+        values = 1 + 0.1 * torch.randn(weight.shape, generator=generator)
+        weight.copy_(values.to(weight.dtype))
+    return attention
+
+
+def _recording(hook, z_seen):
+    def fused_output_projection(layer, core_attn_out, z):
+        z_seen.append(z.ndim)
+        return hook(layer, core_attn_out, z)
+
+    return fused_output_projection
+
+
+def _bf16(shape, seed):
+    generator = torch.Generator().manual_seed(seed)
+    return torch.randn(shape, generator=generator).to(torch.bfloat16)
+
+
+def test_a_reference_hook_matches_the_unhooked_layer_with_2d_z(
+    make_gdn_attention, monkeypatch
+):
+    """Through the layer's forward (input projection, the core attention op
+    stubbed with a fixed output, output projection): a reference hook that
+    computes RMSNormGated + out_proj gets z as 2D rows and gives the
+    unhooked layer's output exactly."""
+    attention = _filled_gdn_attention(make_gdn_attention)
+    rows = 5
+    core = _bf16((rows, 32, 128), seed=1)
+    attention.kv_cache = (torch.zeros(1), torch.zeros(1))
+    attention.gdn_op = lambda *args: core
+    metadata = SimpleNamespace(mamba_prefill_ckpt_offsets=None)
+    monkeypatch.setattr(
+        gdn_attention_op,
+        "get_forward_context",
+        lambda: SimpleNamespace(attn_metadata={attention.prefix: metadata}),
+    )
+    monkeypatch.setattr(
+        gdn_attention_op,
+        "extract_mamba_step_metadata",
+        lambda prefix, meta: (None, None, None, None),
+    )
+    monkeypatch.setattr(
+        gdn_attention_op, "is_pcp_streaming_attention_metadata", lambda meta: False
+    )
+    hidden_states = _bf16((rows, 128), seed=2)
+
+    unhooked = attention.forward(hidden_states)
+    z_seen = []
+    attention.fused_output_projection = _recording(_reference_output_projection, z_seen)
+    hooked = attention.forward(hidden_states)
+
+    assert z_seen == [2]
+    assert unhooked.shape == (rows, 128)
+    torch.testing.assert_close(hooked, unhooked, rtol=0, atol=0)
+
+
+def test_a_reference_hook_matches_the_unhooked_layer_with_pooled_pcp_3d_z(
+    make_gdn_attention, monkeypatch
+):
+    """Through the pooled PCP forward (the pooled op stubbed with fixed core
+    attention output and 3D z): a reference hook that computes RMSNormGated +
+    out_proj gets z as 3D heads and gives the unhooked layer's output
+    exactly."""
+    attention = _filled_gdn_attention(make_gdn_attention)
+    rows = 5
+    core, z = _bf16((rows, 32, 128), seed=3), _bf16((rows, 32, 128), seed=4)
+    attention.gdn_pooled_pcp_op = lambda hidden_states, *args: (core, z)
+    attention._require_pcp_projection_parameters = lambda: (torch.zeros(1, 1), None)
+    monkeypatch.setattr(
+        gdn_attention_op, "is_pcp_streaming_attention_metadata", lambda meta: True
+    )
+    metadata = SimpleNamespace(
+        mamba_state_indices=torch.tensor([0], dtype=torch.int32),
+        query_start_loc=torch.tensor([0, rows], dtype=torch.int32),
+        request_distribution=torch.tensor([0, 0, 1], dtype=torch.int32),
+        seq_lens=torch.tensor([rows], dtype=torch.int32),
+        mamba_prefill_ckpt_offsets=None,
+        mamba_prefill_ckpt_indices=None,
+    )
+    hidden_states = _bf16((rows, 128), seed=5)
+    pool = torch.zeros(4, 12, 2)
+
+    unhooked = attention._forward_fused_pooled_pcp(hidden_states, pool, metadata)
+    z_seen = []
+    attention.fused_output_projection = _recording(_reference_output_projection, z_seen)
+    hooked = attention._forward_fused_pooled_pcp(hidden_states, pool, metadata)
+
+    assert z_seen == [3]
+    assert unhooked.shape == (rows, 128)
+    torch.testing.assert_close(hooked, unhooked, rtol=0, atol=0)
