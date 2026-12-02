@@ -24,6 +24,7 @@ from vllm.model_executor.models.config import (
     MODELS_CONFIG_MAP,
     Qwen3_5ForConditionalGenerationConfig,
 )
+from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 from tests.models.qwen3_5 import validation_entries as entries
 from vllm_torchtpu import tpu_info
@@ -80,10 +81,13 @@ def _vllm_config(
     pp: int = 1,
     ep: bool = False,
     max_num_seqs: int = 8,
+    attention_backend: str | None = None,
+    block_size: int | None = None,
     additional: dict | None = None,
 ) -> SimpleNamespace:
     """A Qwen3.5-397B-A17B engine config as the hook sees it; by default one
-    engine without KV transfer or any parallelism."""
+    engine without KV transfer or any parallelism, on the default attention
+    backend and without --block-size."""
     text = SimpleNamespace(
         hidden_size=HIDDEN,
         num_experts=EXPERTS,
@@ -106,6 +110,16 @@ def _vllm_config(
             prefix_match_unit=prefix_match_unit,
             prefix_cache_retention_interval=0,
             mamba_ssm_cache_dtype="auto",
+            # vLLM's CacheConfig: the default block size unless --block-size.
+            block_size=16 if block_size is None else block_size,
+            user_specified_block_size=block_size is not None,
+        ),
+        attention_config=SimpleNamespace(
+            backend=(
+                None
+                if attention_backend is None
+                else AttentionBackendEnum[attention_backend]
+            )
         ),
         scheduler_config=SimpleNamespace(max_num_seqs=max_num_seqs, scheduler_cls=None),
         parallel_config=SimpleNamespace(
@@ -309,7 +323,16 @@ def test_the_chip_lookup_is_read_once(accelerator_type, monkeypatch):
 
 
 def _measured_prefill_leg(**overrides) -> SimpleNamespace:
-    leg = dict(kv_role="kv_producer", tp=1, dcp=1, pcp=1, pp=8, max_num_seqs=32)
+    leg = dict(
+        kv_role="kv_producer",
+        tp=1,
+        dcp=1,
+        pcp=1,
+        pp=8,
+        max_num_seqs=32,
+        attention_backend="CUSTOM",
+        block_size=2176,
+    )
     leg.update(overrides)
     return _vllm_config(**leg)
 
@@ -356,6 +379,164 @@ def test_other_device_prefill_leg_keeps_mains_prefix_match_unit(monkeypatch, chi
 def test_explicit_unit_on_a_pcp_prefill_leg_is_kept():
     cfg = _run_hook(_measured_prefill_leg(pcp=4, pp=1, prefix_match_unit=256))
     assert cfg.cache_config.prefix_match_unit == 256
+
+
+# vLLM refuses a prefix_match_unit that does not divide the leg's KV cache
+# block size, at engine start. The platform derives the block after the hook:
+# the GDN state fit, or a larger --block-size, rounded up to the attention
+# backend's kernel block sizes (128 and 256 tokens on CUSTOM, none on the
+# default backend).
+
+
+@pytest.mark.parametrize("tp", [1, 2, 4, 8])
+@pytest.mark.parametrize("block_size", [None, 2176, 5000])
+def test_custom_backend_prefill_leg_gets_the_unit_at_any_tp(tp, block_size):
+    cfg = _measured_prefill_leg(tp=tp, pp=8 // tp, block_size=block_size)
+    assert _run_hook(cfg).cache_config.prefix_match_unit == 128
+
+
+@pytest.mark.parametrize("backend", [None, "FLASH_ATTN"])
+@pytest.mark.parametrize(
+    "tp, block_size, unit",
+    [
+        (1, None, 128),
+        (2, None, 128),
+        (1, 2176, 128),
+        (2, 2304, 128),
+        (4, None, None),
+        (8, None, None),
+        (4, 2176, None),
+        (1, 5000, None),
+    ],
+)
+def test_default_backend_prefill_leg_gets_the_unit_only_where_its_block_fits(
+    monkeypatch, backend, tp, block_size, unit
+):
+    log = _InfoLines()
+    monkeypatch.setattr(hooks, "logger", log)
+    cfg = _measured_prefill_leg(
+        tp=tp, pp=8 // tp, attention_backend=backend, block_size=block_size
+    )
+    assert _run_hook(cfg).cache_config.prefix_match_unit == unit
+    if unit is None:
+        (line,) = log.lines
+        assert "left unset" in line
+        assert f"tp={tp}" in line
+        assert f"--block-size {block_size or 'unset'}" in line
+
+
+def test_another_backend_prefill_leg_keeps_mains_prefix_match_unit():
+    other = next(
+        b.name for b in AttentionBackendEnum if b.name not in ("CUSTOM", "FLASH_ATTN")
+    )
+    cfg = _measured_prefill_leg(attention_backend=other)
+    assert _run_hook(cfg).cache_config.prefix_match_unit is None
+
+
+# Qwen3.5-397B-A17B's attention and GDN geometry (its config.json).
+GEOMETRY = dict(
+    num_key_value_heads=2,
+    head_dim=256,
+    linear_num_key_heads=16,
+    linear_num_value_heads=64,
+    linear_key_head_dim=128,
+    linear_value_head_dim=128,
+    linear_conv_kernel_dim=4,
+)
+
+
+def _platform_block_size(tp, attention_backend, block_size, ssm_dtype) -> int:
+    """The KV cache block size the TPU platform derives for a Qwen3.5-397B-A17B
+    prefill leg (tpu_block_size_utils), with the real attention backends and
+    vLLM's Qwen3.5 state shapes: fp8 KV cache, one MTP token, no PCP or DCP."""
+    from unittest.mock import MagicMock, patch
+
+    import torch
+    from vllm.config import CacheConfig, ModelConfig, VllmConfig
+    from vllm.model_executor.models import ModelRegistry
+    from vllm.v1.kv_cache_layout import KVCacheLayout
+
+    from vllm_torchtpu.layers.adapter import attention
+    from vllm_torchtpu.platforms.tpu_block_size_utils import (
+        _derive_tpu_block_slot_config,
+    )
+
+    cfg = MagicMock(spec=VllmConfig)
+    model = cfg.model_config = MagicMock(spec=ModelConfig)
+    model.dtype = torch.bfloat16
+    model.is_hybrid = True
+    model.architecture = QWEN35
+    model.max_model_len = 262144
+    model.hf_text_config = SimpleNamespace(**GEOMETRY)
+    model.get_num_kv_heads.side_effect = lambda parallel: max(
+        1, GEOMETRY["num_key_value_heads"] // parallel.tensor_parallel_size
+    )
+    model.get_head_size.return_value = GEOMETRY["head_dim"]
+    cache = cfg.cache_config = MagicMock(spec=CacheConfig)
+    cache.block_size = 16 if block_size is None else block_size
+    cache.user_specified_block_size = block_size is not None
+    cache.cache_dtype = "fp8"
+    cache.mamba_cache_dtype = "auto"
+    cache.mamba_ssm_cache_dtype = ssm_dtype
+    cache.mamba_cache_mode = "align"
+    cache.get_resolved_kv_cache_layout.return_value = KVCacheLayout.LBNHC
+    parallel = cfg.parallel_config = MagicMock()
+    parallel.tensor_parallel_size = tp
+    parallel.prefill_context_parallel_size = 1
+    parallel.decode_context_parallel_size = 1
+    parallel.pipeline_parallel_size = max(1, 8 // tp)
+    cfg.scheduler_config = SimpleNamespace(max_num_seqs=32)
+    cfg.speculative_config = SimpleNamespace(num_speculative_tokens=1)
+    backend = (
+        attention.PallasBatchedRPAAttentionBackend
+        if attention_backend == "CUSTOM"
+        else attention.PallasAttentionBackend
+    )
+    model_cls, _ = ModelRegistry.resolve_model_cls([QWEN35], model_config=model)
+    with (
+        patch(
+            "vllm.model_executor.models.ModelRegistry.resolve_model_cls",
+            return_value=(model_cls, QWEN35),
+        ),
+        patch.object(attention, "get_current_vllm_config", return_value=cfg),
+    ):
+        derivation = _derive_tpu_block_slot_config(
+            cfg, backend, input_block_size=cache.block_size
+        )
+    return int(derivation["final_block_size"])
+
+
+# The default backend's unrounded TP4 and TP8 blocks, as the hook's docstring
+# gives them (float32 SSM state is the checkpoint's own, via vLLM's Qwen3.5
+# hook).
+UNROUNDED = {"float32": {4: 1088, 8: 544}, "bfloat16": {4: 576, 8: 288}}
+
+
+@pytest.mark.parametrize("ssm_dtype", sorted(UNROUNDED))
+def test_the_unit_is_set_only_where_the_platform_block_is_a_multiple_of_128(
+    ssm_dtype,
+):
+    """Wherever the hook sets the unit, the block the platform then derives is
+    a multiple of 128, so vLLM accepts the unit; the default backend's TP4 and
+    TP8 blocks are not, and there the hook leaves it unset."""
+    set_on, unset_misfits = set(), {}
+    for backend in ("CUSTOM", None):
+        for tp in (1, 2, 4, 8):
+            for block_size in (None, 2176, 5000):
+                leg = _measured_prefill_leg(
+                    tp=tp, pp=8 // tp, attention_backend=backend, block_size=block_size
+                )
+                block = _platform_block_size(tp, backend, block_size, ssm_dtype)
+                if _run_hook(leg).cache_config.prefix_match_unit == 128:
+                    assert block % 128 == 0, (backend, tp, block_size, block)
+                    set_on.add((backend, tp))
+                elif block % 128:
+                    unset_misfits[(backend, tp, block_size)] = block
+    # Not vacuous: every CUSTOM leg and the default backend's TP1 and TP2 legs
+    # get the unit, and the misfits the hook avoids are the unrounded fits.
+    assert {("CUSTOM", tp) for tp in (1, 2, 4, 8)} | {(None, 1), (None, 2)} <= set_on
+    for tp, block in UNROUNDED[ssm_dtype].items():
+        assert unset_misfits[(None, tp, None)] == block
 
 
 @pytest.fixture
@@ -474,6 +655,8 @@ def _leg_config(leg: dict) -> SimpleNamespace:
         pp=int(_flag(args, "--pipeline-parallel-size", "1")),
         ep="--enable-expert-parallel" in args,
         max_num_seqs=int(_flag(args, "--max-num-seqs", None)),
+        attention_backend=_flag(args, "--attention-backend", None),
+        block_size=int(_flag(args, "--block-size", None)),
     )
     cfg.cache_config.mamba_cache_mode = _flag(args, "--mamba-cache-mode", "none")
     cfg.cache_config.mamba_block_size = int(_flag(args, "--block-size", None))

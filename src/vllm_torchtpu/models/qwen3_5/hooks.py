@@ -26,9 +26,12 @@ Qwen3.5-397B-A17B on TPU7x, in the roles and layouts of the validation
 entries (``validation/``). Every other engine keeps main's behaviour.
 
 - ``prefix_match_unit``: 128 tokens on a prefill (``kv_producer``) leg
-  without prefill or decode context parallelism (the entries' PP8 prefill
-  legs). Every other engine keeps the unit unset, so a PCP prefill leg
-  resolves its hash block size from its KV cache groups. The unit is finer
+  without prefill or decode context parallelism whose KV cache block size is
+  a multiple of 128 tokens: ``--attention-backend CUSTOM`` at any TP (the
+  entries' PP8 prefill legs), or the default backend at TP 1 and 2 with no
+  ``--block-size`` or a multiple of 128. Every other engine keeps the unit
+  unset, so a PCP prefill leg resolves its hash block size from its KV cache
+  groups. The unit is finer
   than these legs' logical Mamba block, so it turns off main's GDN internal
   prefill checkpoints on them (``gdn_pool_layout.prefill_checkpoint_enabled``,
   ``TPU_GDN_PREFILL_CHECKPOINT``), and with them the checkpoint operands of
@@ -85,6 +88,60 @@ def _is_calibrated(model_config) -> bool:
     return shape == _CALIBRATED_SHAPE and _chip_family() == _CALIBRATED_CHIP
 
 
+def _block_size_may_not_fit_the_unit(vllm_config: VllmConfig) -> str | None:
+    """Why this leg's KV cache block size may not be a multiple of 128
+    tokens, or None when it is one.
+
+    vLLM refuses a prefix_match_unit that does not divide the block size, at
+    engine start. The TPU platform resolves the block after this hook, once
+    the KV cache layout is known (``tpu_block_size_utils``): the leg's GDN
+    state fit, or a larger ``--block-size``, rounded up to the attention
+    backend's kernel block sizes. Whether that is a multiple of 128 is known
+    here from the backend and TP:
+
+    - CUSTOM runs 128- and 256-token kernel blocks, so the block is a multiple
+      of 128 at any TP, dtype and ``--block-size``.
+    - The default backend runs blocks of any size, so the block is the GDN
+      state fit or the larger ``--block-size``, unrounded. For this
+      checkpoint the fit is a multiple of 128 tokens at TP 1 and 2 (4352 and
+      2176 with its float32 SSM state, 2304 and 1152 with a bfloat16 one) but
+      not at TP 4 and 8 (1088 and 544, or 576 and 288).
+    """
+    from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+    backend = vllm_config.attention_config.backend
+    if backend == AttentionBackendEnum.CUSTOM:
+        return None
+    if backend not in (None, AttentionBackendEnum.FLASH_ATTN):
+        return f"the {backend.name} backend's kernel block sizes are not known here"
+    tp = vllm_config.parallel_config.tensor_parallel_size
+    if tp > 2:
+        return (
+            "with the default attention backend the block is the GDN state "
+            f"fit, which is not a multiple of 128 tokens at TP {tp}"
+        )
+    cache_config = vllm_config.cache_config
+    if cache_config.user_specified_block_size and cache_config.block_size % 128:
+        return (
+            f"--block-size {cache_config.block_size} is not a multiple of 128, "
+            "and the default attention backend uses it as it is when it "
+            "exceeds the GDN state fit"
+        )
+    return None
+
+
+def _describe_leg(vllm_config: VllmConfig) -> tuple[str, int, str]:
+    """The attention backend, TP and --block-size the unit depends on, as logged."""
+    backend = vllm_config.attention_config.backend
+    cache_config = vllm_config.cache_config
+    block_size = cache_config.block_size
+    return (
+        "default" if backend is None else backend.name,
+        vllm_config.parallel_config.tensor_parallel_size,
+        str(block_size) if cache_config.user_specified_block_size else "unset",
+    )
+
+
 def _apply_prefix_match_unit(vllm_config: VllmConfig, calibrated: bool) -> None:
     # Only a prefill (kv_producer) leg: its prefix hits can then land on any
     # 128-token boundary inside its large blocks (2176 tokens on the
@@ -113,12 +170,24 @@ def _apply_prefix_match_unit(vllm_config: VllmConfig, calibrated: bool) -> None:
             dcp,
         )
         return
+    reason = _block_size_may_not_fit_the_unit(vllm_config)
+    if reason is not None:
+        logger.info(
+            "Qwen3.5 prefix_match_unit left unset on this prefill leg: its KV "
+            "cache block size may not be a multiple of 128 tokens (attention "
+            "backend %s, tp=%d, --block-size %s): %s.",
+            *_describe_leg(vllm_config),
+            reason,
+        )
+        return
     cache_config.prefix_match_unit = 128
     logger.info(
         "Qwen3.5 prefix_match_unit set to 128 on this prefill leg (calibrated "
-        "checkpoint and device, pcp=1, dcp=1). It is finer than the leg's "
-        "logical Mamba block, so GDN internal prefill checkpoints are off on "
-        "this leg; pass --prefix-match-unit to choose another unit."
+        "checkpoint and device, pcp=1, dcp=1, attention backend %s, tp=%d, "
+        "--block-size %s). It is finer than the leg's logical Mamba block, so "
+        "GDN internal prefill checkpoints are off on this leg; pass "
+        "--prefix-match-unit to choose another unit.",
+        *_describe_leg(vllm_config),
     )
 
 

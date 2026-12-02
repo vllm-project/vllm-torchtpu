@@ -140,11 +140,15 @@ Qwen3.5 engines only, and sets one serving default:
   Qwen3.5-397B-A17B (512 experts, hidden size 4096, 60 layers) on a TPU7x
   host, with `--prefill-context-parallel-size 1` and
   `--decode-context-parallel-size 1`, it sets `--prefix-match-unit` to 128
-  tokens when the flag is not given, and logs it. That unit is finer than the
-  instance's Mamba block, so GDN internal prefill checkpoints
-  (`TPU_GDN_PREFILL_CHECKPOINT`) are off on that instance. Every other engine
-  (decode instances, other checkpoints such as Qwen3.5-35B-A3B, PCP or DCP
-  prefill, other or unknown devices) keeps the unit unset. An explicit
+  tokens when the flag is not given and the instance's KV cache block size is
+  a multiple of 128 tokens, and logs it. That holds with
+  `--attention-backend CUSTOM` at any TP size, and with the default backend at
+  `--tensor-parallel-size` 1 or 2 when `--block-size` is unset or a multiple
+  of 128. That unit is finer than the instance's Mamba block, so GDN internal
+  prefill checkpoints (`TPU_GDN_PREFILL_CHECKPOINT`) are off on that instance.
+  Every other engine (decode instances, other checkpoints such as
+  Qwen3.5-35B-A3B, PCP or DCP prefill, default-backend prefill at TP 4 or
+  more, other or unknown devices) keeps the unit unset. An explicit
   `--prefix-match-unit` is always kept.
 
 ---
