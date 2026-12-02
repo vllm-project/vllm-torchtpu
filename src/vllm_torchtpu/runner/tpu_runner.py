@@ -8181,9 +8181,13 @@ class TPUModelRunner(GPUModelRunner):
             )
             # nn.Module.__getattr__ makes the overlap check fire; the protocol
             # only tests that the model has precompile_audio_encoder.
-            # pyrefly: ignore[unsafe-overlap]
-            audio_warmup = isinstance(self.model, SupportsAudioEncoderWarmup)
-            if self.encoder_cudagraph_manager is not None or audio_warmup:
+            audio_model = (
+                self.model
+                # pyrefly: ignore[unsafe-overlap]
+                if isinstance(self.model, SupportsAudioEncoderWarmup)
+                else None
+            )
+            if self.encoder_cudagraph_manager is not None or audio_model is not None:
                 max_step_tokens = (
                     self.mm_budget.get_encoder_budget()
                     if self.mm_budget is not None
@@ -8194,9 +8198,9 @@ class TPUModelRunner(GPUModelRunner):
                         self.encoder_cudagraph_manager.precompile_vision_encoder(
                             max_step_tokens=max_step_tokens
                         )
-                if audio_warmup:
+                if audio_model is not None:
                     with self._precompile_timed("multimodal audio encoder"):
-                        self.model.precompile_audio_encoder(
+                        audio_model.precompile_audio_encoder(
                             max_step_tokens=max_step_tokens
                         )
 
