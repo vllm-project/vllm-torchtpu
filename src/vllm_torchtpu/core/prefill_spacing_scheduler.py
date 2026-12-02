@@ -114,6 +114,89 @@ _LOG_EVERY = 10000
 _TOKENS_PER_STEP_EMA = 0.05
 
 _LONG, _PREFILL, _DECODE = "long", "prefill", "decode"
+# VLLM_TPU_STEP_MIX_LOG: requests listed per line, the request map's bound,
+# and the summary period in logged steps.
+_MIX_LIST = 16
+_MAX_MIX_SEEN = 4096
+_MIX_SUMMARY_EVERY = 200
+
+
+class StepMix:
+    """One step's prefill mix (`step_mix`)."""
+
+    def __init__(self, num_decode: int) -> None:
+        self.num_decode = num_decode
+        self.reqs = self.tokens = self.ctx = self.repeat = self.cached = 0
+        self.tails = self.tail_ctx = 0
+        self.items: list[str] = []
+
+    def __str__(self) -> str:
+        more = len(self.items) - _MIX_LIST
+        items = ",".join(self.items[:_MIX_LIST]) + (f",+{more}" if more > 0 else "")
+        return (
+            f"pf_reqs={self.reqs} pf_tok={self.tokens} ctx={self.ctx} "
+            f"repeat={self.repeat} cached_first={self.cached} tails={self.tails} "
+            f"tail_ctx={self.tail_ctx} dec={self.num_decode} "
+            f"reqs=[{items}] (ctx:new:repeat)"
+        )
+
+
+class StepMixTotals:
+    """Running sums of the logged `StepMix` lines."""
+
+    def __init__(self) -> None:
+        self.steps = self.reqs = self.ctx = self.repeat = 0
+        self.cached = self.tails = self.tail_ctx = 0
+
+    def add(self, mix: StepMix) -> int:
+        self.steps += 1
+        self.reqs += mix.reqs
+        self.ctx += mix.ctx
+        self.repeat += mix.repeat
+        self.cached += mix.cached
+        self.tails += mix.tails
+        self.tail_ctx += mix.tail_ctx
+        return self.steps
+
+    def __str__(self) -> str:
+        n, c = max(self.steps, 1), max(self.ctx, 1)
+        return (
+            f"steps={self.steps} reqs/step={self.reqs / n:.2f} "
+            f"ctx/step={self.ctx / n:.0f} repeat_share={self.repeat / c:.3f} "
+            f"cached_first_share={self.cached / c:.3f} tails/step={self.tails / n:.2f} "
+            f"tail_ctx_share={self.tail_ctx / c:.3f}"
+        )
+
+
+def step_mix(
+    chunks: list[tuple[str, int, int]],
+    seen: dict[str, int],
+    *,
+    num_decode: int,
+    tail_tokens: int,
+) -> StepMix:
+    """The prefill mix of a step's ``(request, computed, new)`` chunks
+    (``computed`` = context before the step). A request's context after the
+    step is ``computed + new``; the part an earlier step of the request
+    already reached (``seen``, updated here) is its repeat; a first chunk's
+    ``computed`` is its prefix-cache hit."""
+    mix = StepMix(num_decode)
+    for req_id, computed, new in chunks:
+        ctx = computed + new
+        prev = seen.get(req_id)
+        repeat = 0 if prev is None else min(prev, ctx)
+        if prev is None:
+            mix.cached += computed
+        seen[req_id] = ctx
+        mix.reqs += 1
+        mix.tokens += new
+        mix.ctx += ctx
+        mix.repeat += repeat
+        if new < tail_tokens:
+            mix.tails += 1
+            mix.tail_ctx += ctx
+        mix.items.append(f"{ctx}:{new}:{repeat}")
+    return mix
 # Prefill tokens per step a deferred step may still carry (priced TPOT hold),
 # each timed by its own moving average.
 _FIT_BINS = (512, 1024, 2048, 4096)
@@ -138,6 +221,11 @@ class PrefillSpacingScheduler(PrefixAwareScheduler):
         self.cadence_max_wait_s = envs.VLLM_TPU_PREFILL_CADENCE_MAX_WAIT_S
         self.coalesce_tokens = envs.VLLM_TPU_PREFILL_COALESCE_TOKENS
         self.coalesce_max_wait_s = envs.VLLM_TPU_PREFILL_COALESCE_MAX_WAIT_S
+        self.step_mix_min_tokens = envs.VLLM_TPU_STEP_MIX_LOG
+        self.step_mix_tail_tokens = envs.VLLM_TPU_STEP_MIX_TAIL_TOKENS
+        # Request -> its context after its last logged prefill step.
+        self._mix_seen: dict[str, int] = {}
+        self._mix_totals = StepMixTotals()
         # Decode-only steps owed before the next prefill step (cadence), and
         # steps deferred by the cadence / coalescing / let through by the
         # TTFT bound.
@@ -523,6 +611,8 @@ class PrefillSpacingScheduler(PrefixAwareScheduler):
 
     def _account(self, output: SchedulerOutput, decoding: bool, spacing: bool) -> None:
         """Charge the step to the decode-only debt and remember its kind."""
+        if self.step_mix_min_tokens:
+            self._log_step_mix(output)
         kind = None
         prefill_tokens = 0
         for req_id, n in output.num_scheduled_tokens.items():
@@ -611,6 +701,34 @@ class PrefillSpacingScheduler(PrefixAwareScheduler):
             averages[key] = dt
         elif dt < _MAX_STEP_RATIO * avg:
             averages[key] = avg + _STEP_TIME_EMA * (dt - avg)
+
+    def _log_step_mix(self, output: SchedulerOutput) -> None:
+        """VLLM_TPU_STEP_MIX_LOG: one STEP_MIX line per step with a prefill
+        chunk and at least that many scheduled tokens (host only)."""
+        if output.total_num_scheduled_tokens < self.step_mix_min_tokens:
+            return
+        chunks = []
+        for req_id, n in output.num_scheduled_tokens.items():
+            r = self.requests[req_id]
+            computed = r.num_computed_tokens - n
+            if computed < r.num_prompt_tokens:
+                chunks.append((req_id, computed, n))
+        if not chunks:
+            return
+        mix = step_mix(
+            chunks,
+            self._mix_seen,
+            num_decode=len(output.num_scheduled_tokens) - len(chunks),
+            tail_tokens=self.step_mix_tail_tokens,
+        )
+        for req_id, computed, n in chunks:
+            if computed + n >= self.requests[req_id].num_prompt_tokens:
+                self._mix_seen.pop(req_id, None)  # its prefill is done
+        if len(self._mix_seen) > _MAX_MIX_SEEN:  # aborted mid-prefill
+            self._mix_seen.clear()
+        logger.info("STEP_MIX tok=%d %s", output.total_num_scheduled_tokens, mix)
+        if self._mix_totals.add(mix) % _MIX_SUMMARY_EVERY == 0:
+            logger.info("STEP_MIX_SUMMARY %s", self._mix_totals)
 
     @staticmethod
     def _remaining(request: Request) -> int:
