@@ -30,7 +30,7 @@ import torch
 from torch_tpu._internal import pallas
 
 from .fused_moe_gmm import fused_moe_func, resolve_onehot_permute_threshold
-from .ragged_gather_reduce_v3 import _dense_mode
+from .ragged_gather_reduce_v3 import _bench_mode, _dense_mode
 
 _VALID_PERMUTE = frozenset({"sorts", "two_sorts", "counting"})
 _VALID_GATHER = frozenset({"xla", "xla_colchunk", "xla_chunked", "sc", "sc_padded"})
@@ -76,7 +76,7 @@ class NonepMoEConfig:
         gather = self.gather.lower()
         owner_output_mode = self.owner_output_mode.lower()
         sc_combine_dense = _dense_mode(self.sc_combine_dense)
-        sc_combine_bench = self.sc_combine_bench.strip()
+        sc_combine_bench = _bench_mode(self.sc_combine_bench)
         object.__setattr__(self, "permute", permute)
         object.__setattr__(self, "gather", gather)
         object.__setattr__(self, "owner_output_mode", owner_output_mode)

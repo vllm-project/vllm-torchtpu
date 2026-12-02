@@ -69,10 +69,8 @@ def _select_ragged_gather_reduce(version: str):
     }[version]
 
 
-# The server sets its environment before importing model code, so the selected
-# EP combine remains fixed for the process lifetime. The default is v2; set
-# RAGGED_GATHER_REDUCE_VERSION=v3 to select the destination-major kernel for EP.
-# The non-EP combine in moe_gmm selects that kernel directly.
+# The EP combine uses v2 in this model-owned copy; the non-EP combine in
+# moe_gmm selects ragged_gather_reduce_v3 directly.
 ragged_gather_reduce = _select_ragged_gather_reduce("v2")
 
 _ONEHOT_AUTO_CAP = 512
@@ -99,9 +97,9 @@ _COUNTING_SORT_SCATTER_MAX_ROWS = _COUNTING_SORT_BLOCK
 # The non-EP path has 513 buckets (512 experts plus the sentinel), so its
 # counting sort takes the next block size up.
 _NONEP_COUNTING_SORT_BLOCK = 1024
-# Largest gather source table measured in VMEM on v7x: a bf16[3200, 2560]
-# source carries S(1) in the aa1 prefill xprof and gathers at ~4.2 ns per row;
-# bf16[6400, 2560] stays in HBM and gathers at ~36 ns per row.
+# Largest gather source table measured in VMEM on TPU v7x: bf16[3200, 2560]
+# fits in VMEM and gathers at ~4.2 ns per row; bf16[6400, 2560] stays in HBM
+# and gathers at ~36 ns per row.
 _NONEP_GATHER_SOURCE_BYTES = 3200 * 2560 * 2
 
 
@@ -225,6 +223,8 @@ def tiling_with_tile_m(tile_m: int):
 
     def tiling(dims, lhs_cfgs, rhs_cfgs, vmem_limit_bytes, fuse_act=None):
         t = calculate_tiling(dims, lhs_cfgs, rhs_cfgs, vmem_limit_bytes, fuse_act)
+        if t.tile_k < dims.size_k:
+            return t
         tm = min(tile_m, align_to_multiple(dims.size_m, t.bucket_base))
         if tm == t.tile_m or tm % t.bucket_base:
             return t
@@ -247,7 +247,12 @@ def tiling_with_bucket(tile_m: int, bucket: int):
 
     def tiling(dims, lhs_cfgs, rhs_cfgs, vmem_limit_bytes, fuse_act=None):
         t = base_tiling(dims, lhs_cfgs, rhs_cfgs, vmem_limit_bytes, fuse_act)
-        if not bucket or bucket >= t.bucket_base or t.tile_m % bucket:
+        if (
+            not bucket
+            or t.tile_k < dims.size_k
+            or bucket >= t.bucket_base
+            or t.tile_m % bucket
+        ):
             return t
         return dataclasses.replace(t, bucket_base=bucket)
 
@@ -599,6 +604,7 @@ def prepare_routed_gmm_inputs(
                 _single_sort_permutation(sort_keys, topk, flat_bits)
             )
         else:
+            assert sorted_indices is not None
             argsort_revert_indices = jnp.argsort(sorted_indices)
         if sorted_key_counts is not None:
             group_sizes_local = sorted_key_counts
@@ -657,11 +663,11 @@ def prepare_routed_gmm_inputs(
                 jnp.array([0], dtype=jnp.int32),
                 valid_count[None],
             )
-    elif not use_ep and nonep_gather in ("sc", "sc_padded"):
+    elif not use_ep and use_sparse_core and nonep_gather in ("sc", "sc_padded"):
         # "sc_padded" keeps the kernel's whole row blocks (64,000 routed rows
         # come back as 65,536): the GMMs visit only rows inside expert groups
         # and the combine reads rows by index, so the extra rows are never read,
-        # and the trimming copy (1.2 ms per 6,400-token stage step in screen1)
+        # and the trimming copy (~1.2 ms per 6,400-token prefill step on v7x)
         # goes away. The rows that are read are the same.
         x = ragged_gather_v2(
             hidden_states_local,
@@ -784,7 +790,7 @@ def _local_ragged_combine_eligible(
     # half the batch.
     alignment = token_block_alignment(width, tpu_info, packed)
     if packed and packed_gather_words(width, tpu_info) % tpu_info.num_lanes:
-        # partition offsets must be lane-tile aligned (mb7: 320 words failed to compile)
+        # Partition offsets must be lane-tile aligned (e.g., 320 words is not).
         return False
     padded_tokens = -(-num_tokens // alignment) * alignment
     return num_tokens >= alignment and padded_tokens * 2 <= num_tokens * 3
@@ -872,6 +878,7 @@ def moe_gmm(
         and get_packing_factor(w1.dtype, rhs_quant_dtype) == 1
         and get_packing_factor(w2.dtype, rhs_quant_dtype) == 1
         and jax.dtypes.itemsize_bits(w1.dtype) == 8
+        and w1.shape[2] == 2 * w2.shape[1]
     )
     if fused_mlp:
         # shapes only; gmm2 below runs both GMMs from x

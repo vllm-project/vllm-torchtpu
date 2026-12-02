@@ -11,13 +11,16 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Bitwise identity of the non-EP MoE token-movement choices
-(envs.TPU_MOE_NONEP_GATHER / _PERMUTE) against the served path.
+"""Bitwise identity of the model-owned non-EP MoE choices
+(``NonepMoEConfig`` / ``fused_moe_func`` static arguments) against the served
+path.
 
 The CPU tests cover the pure-JAX choices (column- and row-chunked XLA gathers,
-the two_sorts and counting permutations); the TPU tests run fused_moe_func end
-to end at the PP8xTP1 prefill shape (512 experts, top-10, hidden 2560,
-intermediate 640, per-channel fp8 weights) and add the SparseCore gather.
+the two_sorts and counting permutations), tiling/validation guards, and the
+Torch/JAX ``pallas.jax_op`` bridge; the TPU tests run ``fused_moe_func``,
+``gmm_v2``, ``gmm_mlp_v2``, and ``ragged_gather_reduce_v3`` end to end at the
+PP8xTP1 prefill shape (512 experts, top-10, hidden 2560, intermediate 640,
+per-channel fp8 weights).
 """
 
 import itertools
@@ -245,8 +248,8 @@ def _ref_combine(rows, revert, weights, valid, reduce_group_size):
 
 @pytest.mark.parametrize("split", [2, 4])
 def test_combine_split_matches_one_gmm_and_one_combine(monkeypatch, split):
-    """TPU_MOE_NONEP_COMBINE_SPLIT: per-column-block GMM2 + combine gives the
-    unsplit output bitwise, and each block's GMM2 reads its own columns."""
+    """nonep_combine_split: per-column-block GMM2 + combine gives the unsplit
+    output bitwise, and each block's GMM2 reads its own columns."""
     experts, hidden, inter, topk, tokens = (
         16,
         512,
@@ -470,7 +473,7 @@ def test_experts_per_visit_reaches_every_gmm_on_the_non_ep_path_only(
     )
     # gmm1, then gmm2 once per column block when the combine is split
     assert len(epvs) == 1 + split
-    assert epvs == [1] * (1 + split) if use_ep else epvs == [4] * (1 + split)
+    assert epvs == ([1] * (1 + split) if use_ep else [4] * (1 + split))
 
 
 @pytest.mark.parametrize("use_ep", [False, True])
@@ -479,7 +482,7 @@ def test_experts_per_visit_reaches_every_gmm_on_the_non_ep_path_only(
 def test_gmm2_experts_per_visit_overrides_gmm2_only(
     monkeypatch, use_ep, split, e1, e2, want2
 ):
-    """TPU_MOE_NONEP_GMM2_EXPERTS_PER_VISIT sets gmm2's E (every column block of a
+    """nonep_gmm2_experts_per_visit sets gmm2's E (every column block of a
     split combine); 0 keeps gmm1's; gmm1 keeps its own; EP stays at 1."""
     experts, hidden, inter, topk, tokens = 16, 512, 128, 4, 640
     k1, k2, k3 = jax.random.split(jax.random.key(5), 3)
@@ -547,10 +550,12 @@ def _fused_mlp_case(
     e2=0,
     fused=True,
     raise_value_error=False,
+    pad_w1=False,
 ):
     experts, hidden, inter, topk, tokens = 16, 512, 128, 4, 640
     k1, k2, k3 = jax.random.split(jax.random.key(5), 3)
-    w1, s1 = _fp8_per_channel(k1, (experts, hidden, 2 * inter))
+    w1_inter = inter + 64 if pad_w1 else inter
+    w1, s1 = _fp8_per_channel(k1, (experts, hidden, 2 * w1_inter))
     w2, s2 = _fp8_per_channel(k2, (experts, inter, hidden))
     x = (jax.random.normal(k3, (tokens, hidden), jnp.float32) / 4).astype(jnp.bfloat16)
     rng = np.random.default_rng(7)
@@ -663,7 +668,9 @@ def test_fused_mlp_replaces_both_gmms_when_eligible(monkeypatch):
     assert jnp.array_equal(out_f, out_t)
 
 
-@pytest.mark.parametrize("kw", [dict(use_ep=True), dict(split=2), dict(e1=2, e2=4)])
+@pytest.mark.parametrize(
+    "kw", [dict(use_ep=True), dict(split=2), dict(e1=2, e2=4), dict(pad_w1=True)]
+)
 def test_fused_mlp_stays_off_where_it_does_not_apply(monkeypatch, kw):
     _, mlp_calls, epvs = _fused_mlp_case(monkeypatch, fused=True, **kw)
     assert mlp_calls == [] and len(epvs) >= 2
@@ -701,6 +708,7 @@ def test_nonep_moe_config_validates_gmm2_experts_per_visit():
 
 def test_tiling_with_bucket_only_refines_the_row_buckets(monkeypatch):
     from vllm_torchtpu.models.qwen4_exp.experimental.kernels.nonep_moe.gmm_v2 import (
+        Dimensions,
         TileSizes,
     )
 
@@ -708,26 +716,6 @@ def test_tiling_with_bucket_only_refines_the_row_buckets(monkeypatch):
     fused_moe_gmm.tiling_with_tile_m.cache_clear()
     t0 = TileSizes(tile_m=512, tile_k=2560, tile_n=640, bucket_base=128)
     monkeypatch.setattr(fused_moe_gmm, "calculate_tiling", lambda *a, **k: t0)
-    for bucket, base in (
-        (0, 128),
-        (32, 32),
-        (64, 64),
-        (128, 128),
-        (256, 128),
-        (48, 128),
-    ):
-        t = fused_moe_gmm.tiling_with_bucket(0, bucket)(None, None, None, 0)
-        assert (t.tile_m, t.tile_k, t.tile_n, t.bucket_base) == (
-            512,
-            2560,
-            640,
-            base,
-        ), (bucket, t)
-    # composes with the m-tile override
-    from vllm_torchtpu.models.qwen4_exp.experimental.kernels.nonep_moe.gmm_v2 import (
-        Dimensions,
-    )
-
     dims = Dimensions(
         size_m=1 << 20,
         size_k=2560,
@@ -736,8 +724,31 @@ def test_tiling_with_bucket_only_refines_the_row_buckets(monkeypatch):
         size_lhs_group=512,
         size_lhs_sublane=16,
     )
+    for bucket, base in (
+        (0, 128),
+        (32, 32),
+        (64, 64),
+        (128, 128),
+        (256, 128),
+        (48, 128),
+    ):
+        t = fused_moe_gmm.tiling_with_bucket(0, bucket)(dims, None, None, 0)
+        assert (t.tile_m, t.tile_k, t.tile_n, t.bucket_base) == (
+            512,
+            2560,
+            640,
+            base,
+        ), (bucket, t)
+    # composes with the m-tile override
     t = fused_moe_gmm.tiling_with_bucket(1024, 64)(dims, None, None, 0)
     assert (t.tile_m, t.bucket_base) == (1024, 64)
+    # split-K must keep single-bucket tiling untouched (partial-M needs 1 K step)
+    split_k = TileSizes(tile_m=128, tile_k=1280, tile_n=640, bucket_base=128)
+    monkeypatch.setattr(fused_moe_gmm, "calculate_tiling", lambda *a, **k: split_k)
+    fused_moe_gmm.tiling_with_bucket.cache_clear()
+    fused_moe_gmm.tiling_with_tile_m.cache_clear()
+    assert fused_moe_gmm.tiling_with_tile_m(1024)(dims, None, None, 0) == split_k
+    assert fused_moe_gmm.tiling_with_bucket(0, 32)(dims, None, None, 0) == split_k
     assert fused_moe_gmm.tiling_with_bucket(0, 32) is fused_moe_gmm.tiling_with_bucket(
         0, 32
     )
@@ -977,9 +988,8 @@ def test_pack_halves_round_trips_every_non_nan_bf16_value():
 
 
 def test_packed_combine_uses_half_the_column_partitions():
-    """The packed combine with the unpacked partitioning (320 words per
-    partition, not lane-tile aligned) fails to compile; with half the column
-    partitions (640 words) it is lane-tile aligned."""
+    """Packed combine halves the column partition count so each partition's
+    word width (640 words at hidden=2560) is lane-tile aligned (unlike 320)."""
     from jax._src import tpu_info as ti
 
     from vllm_torchtpu.models.qwen4_exp.experimental.kernels.nonep_moe import (
@@ -1099,26 +1109,12 @@ def test_packed_combine_reaches_gmm2_and_the_combine_on_the_unsplit_non_ep_path(
             )
         )
         engaged = packed and not use_ep and split == 1
-        assert (
-            packs == [False, engaged] if split == 1 else packs == [False] * (1 + split)
-        )
+        assert packs == ([False, engaged] if split == 1 else [False] * (1 + split))
         if not use_ep:
             assert seen == [engaged] * split
     np.testing.assert_array_equal(
         np.asarray(outs[0]).view(np.uint16), np.asarray(outs[1]).view(np.uint16)
     )
-
-
-# --------------------------------------------------------------------------- TPU
-
-
-def _require_tpu() -> None:
-    try:
-        backend = jax.default_backend()
-    except Exception as exc:
-        pytest.fail(f"JAX TPU backend failed to initialize: {exc}")
-    if backend != "tpu":
-        pytest.fail(f"Expected JAX TPU backend, got {backend}.")
 
 
 def _fp8_per_channel(key, shape):
@@ -1129,140 +1125,6 @@ def _fp8_per_channel(key, shape):
     scale = amax / float(jnp.finfo(jnp.float8_e4m3fn).max)
     q = (w / scale).astype(jnp.float8_e4m3fn)
     return q, scale[:, :, None, :].astype(jnp.float32)
-
-
-@pytest.mark.tpu_test
-@pytest.mark.parametrize("tokens", [3200, 6400])
-def test_fused_moe_func_nonep_choices_bitwise_on_tpu(tokens):
-    _require_tpu()
-    k1, k2, k3 = jax.random.split(jax.random.key(7), 3)
-    w1, s1 = _fp8_per_channel(k1, (EXPERTS, HIDDEN, 2 * INTER))
-    w2, s2 = _fp8_per_channel(k2, (EXPERTS, INTER, HIDDEN))
-    x = (jax.random.normal(k3, (tokens, HIDDEN), jnp.float32) / 4).astype(jnp.bfloat16)
-    ids, w = _routing(tokens)
-    threshold = fused_moe_gmm.resolve_onehot_permute_threshold()
-
-    def run(route_ids=ids, **kw):
-        return fused_moe_gmm.fused_moe_func(
-            x,
-            w1,
-            w2,
-            s1,
-            s2,
-            None,
-            None,
-            w,
-            route_ids,
-            topk=TOPK,
-            activation="silu",
-            use_ep=False,
-            use_sparse_core=True,
-            onehot_moe_permute_threshold=threshold,
-            **kw,
-        )
-
-    out = run()
-    ref = _bits(out)
-    assert np.isfinite(np.asarray(out, np.float32)).all()
-    for kw in (
-        dict(nonep_gather="xla_colchunk"),
-        dict(nonep_gather="xla_colchunk", nonep_gather_cols=640),
-        dict(nonep_gather="sc"),
-        dict(nonep_gather="xla_chunked"),
-        dict(nonep_permute="two_sorts"),
-        dict(nonep_permute="counting"),
-        dict(nonep_permute="two_sorts", nonep_gather="xla_colchunk"),
-        dict(nonep_combine_split=2),
-        dict(nonep_combine_split=4),
-        dict(nonep_combine_split=2, nonep_gather="xla_colchunk"),
-        dict(nonep_gmm_tile_m=256),
-        dict(nonep_gmm_tile_m=1024),
-        dict(nonep_gmm_tile_m=2048),
-        dict(nonep_gmm_hoist_quant=True),
-        dict(
-            nonep_gather="xla_colchunk",
-            nonep_combine_split=2,
-            nonep_permute="two_sorts",
-            nonep_gmm_tile_m=1024,
-        ),
-    ):
-        np.testing.assert_array_equal(_bits(run(**kw)), ref, err_msg=str(kw))
-    # The comparison must be able to fail: moving token 0's first route to an
-    # expert it does not use changes its output row.
-    unused = int(np.setdiff1d(np.arange(EXPERTS), np.asarray(ids[0]))[0])
-    assert (_bits(run(route_ids=ids.at[0, 0].set(unused))) != ref).any()
-
-
-@pytest.mark.tpu_test
-@pytest.mark.parametrize("tokens", [3200, 6400])
-def test_gmm_v2_n_window_is_a_bitwise_column_slice_on_tpu(tokens):
-    """gmm_v2(n_window=(start, width)) returns exactly columns [start, start +
-    width) of the full output, and a different window does not."""
-    _require_tpu()
-    from vllm_torchtpu.models.qwen4_exp.experimental.kernels.nonep_moe.gmm_v2 import (
-        gmm_v2,
-    )
-
-    k1, k2 = jax.random.split(jax.random.key(11))
-    w2, s2 = _fp8_per_channel(k1, (EXPERTS, INTER, HIDDEN))
-    lhs = (jax.random.normal(k2, (tokens * TOPK, INTER), jnp.float32) / 4).astype(
-        jnp.bfloat16
-    )
-    ids, _ = _routing(tokens)
-    gs = jnp.bincount(ids.reshape(-1), length=EXPERTS).astype(jnp.int32)
-    kw = dict(
-        rhs_scale=s2,
-        group_offset=jnp.array([0], jnp.int32),
-        zero_initialize=False,
-        preferred_element_type=jnp.bfloat16,
-    )
-    full = _bits(gmm_v2(lhs, w2, gs, **kw))
-    halves = [_bits(gmm_v2(lhs, w2, gs, n_window=(st, 1280), **kw)) for st in (0, 1280)]
-    np.testing.assert_array_equal(np.concatenate(halves, axis=1), full)
-    quarter = _bits(gmm_v2(lhs, w2, gs, n_window=(640, 640), **kw))
-    np.testing.assert_array_equal(quarter, full[:, 640:1280])
-    assert (halves[1] != full[:, :1280]).any()
-
-
-@pytest.mark.tpu_test
-@pytest.mark.parametrize("tokens", [3200, 6400])
-@pytest.mark.parametrize("epv", [2, 4])
-def test_gmm_v2_experts_per_visit_is_bitwise_on_tpu(tokens, epv):
-    """Both served GMM shapes (gmm1 fused SiLU k 2560, gmm2 k 640), Qwen3.8
-    routing sizes: E consecutive experts per visit give bitwise the one-expert
-    output, including signed zeros."""
-    _require_tpu()
-    from vllm_torchtpu.models.qwen4_exp.experimental.kernels.nonep_moe.gmm_v2 import (
-        gmm_v2,
-    )
-
-    experts, hidden, inter, topk = 512, 2560, 640, 10
-    rng = np.random.default_rng(tokens + epv)
-    rows = tokens * topk
-    sizes = rng.multinomial(rows, rng.dirichlet(np.ones(experts)))
-    sizes[rng.integers(0, experts, 8)] = 0
-    sizes[0] += rows - sizes.sum()
-    gs = jnp.asarray(sizes, jnp.int32)
-    k1, k2, k3 = jax.random.split(jax.random.key(tokens), 3)
-    w1, s1 = _fp8_per_channel(k1, (experts, hidden, 2 * inter))
-    w2, s2 = _fp8_per_channel(k2, (experts, inter, hidden))
-    x = (jax.random.normal(k3, (rows, hidden), jnp.float32) / 4).astype(jnp.bfloat16)
-    for lhs, w, s, act in ((x, w1, s1, "silu"), (x[:, :inter], w2, s2, None)):
-        outs = [
-            gmm_v2(
-                lhs,
-                w,
-                gs,
-                rhs_scale=s,
-                zero_initialize=False,
-                fuse_act=act,
-                preferred_element_type=jnp.bfloat16,
-                experts_per_visit=e,
-            )
-            for e in (1, epv)
-        ]
-        a, b = (np.asarray(o).view(np.uint16) for o in outs)
-        assert np.array_equal(a, b), (act, int((a != b).sum()))
 
 
 @pytest.mark.parametrize(
@@ -1296,12 +1158,39 @@ def test_gmm_v2_trace_scopes_gate(scopes, level, on):
 
 @pytest.mark.parametrize(
     "value,expected",
-    [("", ""), ("skip_math", "skip_math"), (" half_cols ", "half_cols")],
+    [
+        ("", ""),
+        ("skip_math", "skip_math"),
+        (" half_cols ", "half_cols"),
+        ("dense_pairadd", "dense_pairadd"),
+        ("dense_forcegate", "dense_forcegate"),
+    ],
 )
-def test_sc_combine_bench_mode_is_normalized(value, expected):
-    """TPU_SC_COMBINE_BENCH (bench-only attribution) is empty by default."""
+def test_sc_combine_bench_mode_is_normalized_and_checked(value, expected):
+    """sc_combine_bench (bench-only attribution) is empty by default and
+    rejects unknown values."""
     assert ragged_gather_reduce_v3._bench_mode(value) == expected
     assert ragged_gather_reduce_v3._bench_mode() == ""
+    with pytest.raises(ValueError):
+        ragged_gather_reduce_v3._bench_mode("unknown_mode")
+    with pytest.raises(ValueError):
+        vllm_adapter.NonepMoEConfig(sc_combine_bench="unknown_mode")
+
+
+def test_ragged_gather_reduce_validates_modes_before_fallback():
+    """Invalid dense_mode/bench_mode raise even on the CPU/fallback path."""
+    x = jnp.zeros((8, 128), jnp.bfloat16)
+    idx = jnp.arange(8, dtype=jnp.int32)
+    w = jnp.ones((8,), jnp.float32)
+    valid = jnp.ones((8,), jnp.bool_)
+    with pytest.raises(ValueError):
+        ragged_gather_reduce_v3.ragged_gather_reduce(
+            x, idx, w, valid, reduce_group_size=2, dense_mode="bogus"
+        )
+    with pytest.raises(ValueError):
+        ragged_gather_reduce_v3.ragged_gather_reduce(
+            x, idx, w, valid, reduce_group_size=2, bench_mode="bogus"
+        )
 
 
 def test_split_part_maps_columns_to_one_part():
@@ -1349,6 +1238,87 @@ def test_split_weights_ref_blocks_equal_the_whole_tile(nsplit):
             )
 
 
+def test_gmm_v2_n_window_accepts_full_rhs_global_scale(monkeypatch):
+    """n_window validates rhs_global_scale against full rhs.shape[-1]."""
+    from jax._src import tpu_info as ti
+    from jax._src.pallas.mosaic import tpu_info as pti
+    from jax.experimental.pallas import tpu as pltpu
+
+    info = ti.get_tpu_info_for_chip(ti.ChipVersion.TPU_7X, 1)
+    for mod in (pltpu, ti, pti):
+        monkeypatch.setattr(mod, "get_tpu_info", lambda: info, raising=False)
+
+    x = jax.ShapeDtypeStruct((640, 256), jnp.bfloat16)
+    w = jax.ShapeDtypeStruct((4, 256, 512), jnp.float8_e4m3fn)
+    s = jax.ShapeDtypeStruct((4, 1, 1, 512), jnp.float32)
+    g = jax.ShapeDtypeStruct((4, 1, 512), jnp.float32)
+    gs = jax.ShapeDtypeStruct((4,), jnp.int32)
+    out = jax.eval_shape(
+        lambda a, b, c, d, e: gmm_v2.gmm_v2(
+            a,
+            b,
+            c,
+            rhs_scale=d,
+            rhs_global_scale=e,
+            n_window=(0, 256),
+            zero_initialize=False,
+        ),
+        x,
+        w,
+        gs,
+        s,
+        g,
+    )
+    assert out.shape == (640, 256)
+
+
+def test_gmm_mlp_v2_rejects_epv4_and_compact_scales(monkeypatch):
+    """gmm_mlp_v2 raises ValueError (triggering fallback) for E=4 and compact
+    uint8 scales."""
+    from jax._src import tpu_info as ti
+    from jax._src.pallas.mosaic import tpu_info as pti
+    from jax.experimental.pallas import tpu as pltpu
+
+    info = ti.get_tpu_info_for_chip(ti.ChipVersion.TPU_7X, 1)
+    for mod in (pltpu, ti, pti):
+        monkeypatch.setattr(mod, "get_tpu_info", lambda: info, raising=False)
+
+    x = jax.ShapeDtypeStruct((640, 256), jnp.bfloat16)
+    w1 = jax.ShapeDtypeStruct((8, 256, 512), jnp.float8_e4m3fn)
+    w2 = jax.ShapeDtypeStruct((8, 256, 256), jnp.float8_e4m3fn)
+    s1 = jax.ShapeDtypeStruct((8, 1, 1, 512), jnp.float32)
+    s2 = jax.ShapeDtypeStruct((8, 1, 1, 256), jnp.float32)
+    gs = jax.ShapeDtypeStruct((8,), jnp.int32)
+
+    with pytest.raises(ValueError, match="experts_per_visit"):
+        jax.eval_shape(
+            lambda a, b, c, d, e, f: gmm_v2.gmm_mlp_v2(
+                a, b, c, d, e, f, fuse_act="silu", experts_per_visit=4
+            ),
+            x,
+            w1,
+            w2,
+            gs,
+            s1,
+            s2,
+        )
+
+    cs1 = jax.ShapeDtypeStruct((8, 8, 512), jnp.uint8)
+    cs2 = jax.ShapeDtypeStruct((8, 8, 256), jnp.uint8)
+    with pytest.raises(ValueError, match="compact"):
+        jax.eval_shape(
+            lambda a, b, c, d, e, f: gmm_v2.gmm_mlp_v2(
+                a, b, c, d, e, f, fuse_act="silu"
+            ),
+            x,
+            w1,
+            w2,
+            gs,
+            cs1,
+            cs2,
+        )
+
+
 @pytest.mark.parametrize("trim_rows", [True, False])
 def test_ragged_gather_v2_traces_with_either_trim_choice(monkeypatch, trim_rows):
     """The real SparseCore gather traces (shape only, TPU 7x info pinned) with
@@ -1382,9 +1352,9 @@ def test_ragged_gather_v2_traces_with_either_trim_choice(monkeypatch, trim_rows)
 
 
 def test_sc_padded_gather_matches_sc_and_keeps_padded_rows(monkeypatch):
-    """TPU_MOE_NONEP_GATHER=sc_padded: the gathered rows keep the kernel's
-    padded row blocks (no trimming copy), and the MoE output is bitwise the
-    trimmed path's, because no GMM visit or combine index reaches the extra rows."""
+    """nonep_gather="sc_padded": the gathered rows keep the kernel's padded row
+    blocks (no trimming copy), and the MoE output is bitwise the trimmed path's,
+    because no GMM visit or combine index reaches the extra rows."""
     experts, hidden, inter, topk, tokens = 16, 512, 128, 4, 640
     k1, k2, k3 = jax.random.split(jax.random.key(9), 3)
     w1, s1 = _fp8_per_channel(k1, (experts, hidden, 2 * inter))
@@ -1416,6 +1386,18 @@ def test_sc_padded_gather_matches_sc_and_keeps_padded_rows(monkeypatch):
         nonep_gather="sc_padded",
     )[0]
     assert padded.shape[0] == 4096 and tokens * topk == 2560
+    # Respects use_sparse_core=False by staying on the XLA gather path.
+    unpadded = prepare_routed_gmm_inputs(
+        x,
+        ids,
+        w,
+        local_num_experts=experts,
+        topk=topk,
+        use_ep=False,
+        use_sparse_core=False,
+        nonep_gather="sc_padded",
+    )[0]
+    assert unpadded.shape[0] == tokens * topk
 
     def run(gather):
         return fused_moe_gmm.fused_moe_func.__wrapped__(
@@ -1529,3 +1511,348 @@ def test_vllm_adapter_caches_distinct_ops_per_config(monkeypatch):
     assert built[0][1]["sc_combine_dense"] == "reg"
     assert built[1][1]["nonep_gather"] == "xla_colchunk"
     assert built[1][1]["nonep_gmm_bucket"] == 32
+
+
+@pytest.mark.parametrize("return_rows", [False, True])
+@pytest.mark.parametrize("with_row_info", [False, True])
+def test_vllm_adapter_fused_moe_gmm_real_jax_op_meta(return_rows, with_row_info):
+    """vllm_adapter.fused_moe_gmm registers through the real pallas.jax_op
+    bridge and runs _fake_fused_moe with positional row_info=None or Tensor."""
+    import torch
+
+    tokens, hidden, inter, experts, topk = 8, 128, 128, 4, 2
+    hidden_states = torch.empty((tokens, hidden), dtype=torch.bfloat16, device="meta")
+    w1 = torch.empty(
+        (experts, hidden, 2 * inter), dtype=torch.float8_e4m3fn, device="meta"
+    )
+    w2 = torch.empty((experts, inter, hidden), dtype=torch.float8_e4m3fn, device="meta")
+    s1 = torch.empty((experts, 1, 1, 2 * inter), dtype=torch.float32, device="meta")
+    s2 = torch.empty((experts, 1, 1, hidden), dtype=torch.float32, device="meta")
+    tw = torch.empty((tokens, topk), dtype=torch.bfloat16, device="meta")
+    ti = torch.empty((tokens, topk), dtype=torch.int32, device="meta")
+    row_info = (
+        torch.empty((1,), dtype=torch.int32, device="meta") if with_row_info else None
+    )
+    cfg = vllm_adapter.NonepMoEConfig(gather="sc_padded", sc_combine_dense="reg")
+
+    out = vllm_adapter.fused_moe_gmm(
+        hidden_states,
+        w1,
+        w2,
+        s1,
+        s2,
+        None,
+        None,
+        tw,
+        ti,
+        None,
+        topk=topk,
+        activation="silu",
+        row_info=row_info,
+        return_rows=return_rows,
+        config=cfg,
+    )
+    expected = (tokens, topk, hidden) if return_rows else (tokens, hidden)
+    assert out.shape == expected and out.dtype == torch.bfloat16
+
+
+# --------------------------------------------------------------------------- TPU
+
+
+def _require_tpu() -> None:
+    try:
+        backend = jax.default_backend()
+    except Exception as exc:
+        pytest.fail(f"JAX TPU backend failed to initialize: {exc}")
+    if backend != "tpu":
+        pytest.fail(f"Expected JAX TPU backend, got {backend}.")
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("tokens", [3200, 6400])
+def test_fused_moe_func_nonep_choices_bitwise_on_tpu(tokens, monkeypatch):
+    _require_tpu()
+    k1, k2, k3 = jax.random.split(jax.random.key(7), 3)
+    w1, s1 = _fp8_per_channel(k1, (EXPERTS, HIDDEN, 2 * INTER))
+    w2, s2 = _fp8_per_channel(k2, (EXPERTS, INTER, HIDDEN))
+    x = (jax.random.normal(k3, (tokens, HIDDEN), jnp.float32) / 4).astype(jnp.bfloat16)
+    ids, w = _routing(tokens)
+    threshold = fused_moe_gmm.resolve_onehot_permute_threshold()
+
+    orig_mlp = fused_moe_gmm.mlp_wrapper
+    mlp_succeeded = 0
+
+    def spy_mlp(*args, **kwargs):
+        nonlocal mlp_succeeded
+        res = orig_mlp(*args, **kwargs)
+        mlp_succeeded += 1
+        return res
+
+    monkeypatch.setattr(fused_moe_gmm, "mlp_wrapper", spy_mlp)
+
+    def run(route_ids=ids, **kw):
+        return fused_moe_gmm.fused_moe_func(
+            x,
+            w1,
+            w2,
+            s1,
+            s2,
+            None,
+            None,
+            w,
+            route_ids,
+            topk=TOPK,
+            activation="silu",
+            use_ep=False,
+            use_sparse_core=True,
+            onehot_moe_permute_threshold=threshold,
+            **kw,
+        )
+
+    out = run()
+    ref = _bits(out)
+    assert np.isfinite(np.asarray(out, np.float32)).all()
+    for kw in (
+        dict(nonep_gather="xla_colchunk"),
+        dict(nonep_gather="xla_colchunk", nonep_gather_cols=640),
+        dict(nonep_gather="sc"),
+        dict(nonep_gather="sc_padded"),
+        dict(nonep_gather="xla_chunked"),
+        dict(nonep_permute="two_sorts"),
+        dict(nonep_permute="counting"),
+        dict(nonep_permute="two_sorts", nonep_gather="xla_colchunk"),
+        dict(nonep_combine_split=2),
+        dict(nonep_combine_split=4),
+        dict(nonep_combine_split=2, nonep_gather="xla_colchunk"),
+        dict(nonep_combine_packed=True),
+        dict(nonep_gmm_tile_m=256),
+        dict(nonep_gmm_tile_m=1024),
+        dict(nonep_gmm_tile_m=2048),
+        dict(nonep_gmm_bucket=32),
+        dict(nonep_gmm_hoist_quant=True),
+        dict(nonep_gmm2_rhs_split=2),
+        dict(nonep_gmm2_rhs_split=5),
+        dict(sc_combine_dense="reg"),
+        dict(sc_combine_dense="addupdate"),
+        dict(nonep_fused_mlp=True),
+        dict(
+            nonep_fused_mlp=True,
+            nonep_combine_packed=True,
+            nonep_gmm_experts_per_visit=2,
+        ),
+        dict(
+            nonep_gather="xla_colchunk",
+            nonep_combine_split=2,
+            nonep_permute="two_sorts",
+            nonep_gmm_tile_m=1024,
+        ),
+    ):
+        before = mlp_succeeded
+        np.testing.assert_array_equal(_bits(run(**kw)), ref, err_msg=str(kw))
+        if kw.get("nonep_fused_mlp"):
+            assert mlp_succeeded > before, f"fused_mlp fell back for {kw}"
+    # The comparison must be able to fail: moving token 0's first route to an
+    # expert it does not use changes its output row.
+    unused = int(np.setdiff1d(np.arange(EXPERTS), np.asarray(ids[0]))[0])
+    assert (_bits(run(route_ids=ids.at[0, 0].set(unused))) != ref).any()
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("tokens", [3200, 6400])
+def test_gmm_v2_n_window_is_a_bitwise_column_slice_on_tpu(tokens):
+    """gmm_v2(n_window=(start, width)) returns exactly columns [start, start +
+    width) of the full output, and a different window does not."""
+    _require_tpu()
+    from vllm_torchtpu.models.qwen4_exp.experimental.kernels.nonep_moe.gmm_v2 import (
+        gmm_v2,
+    )
+
+    k1, k2 = jax.random.split(jax.random.key(11))
+    w2, s2 = _fp8_per_channel(k1, (EXPERTS, INTER, HIDDEN))
+    lhs = (jax.random.normal(k2, (tokens * TOPK, INTER), jnp.float32) / 4).astype(
+        jnp.bfloat16
+    )
+    ids, _ = _routing(tokens)
+    gs = jnp.bincount(ids.reshape(-1), length=EXPERTS).astype(jnp.int32)
+    kw = dict(
+        rhs_scale=s2,
+        group_offset=jnp.array([0], jnp.int32),
+        zero_initialize=False,
+        preferred_element_type=jnp.bfloat16,
+    )
+    full = _bits(gmm_v2(lhs, w2, gs, **kw))
+    halves = [_bits(gmm_v2(lhs, w2, gs, n_window=(st, 1280), **kw)) for st in (0, 1280)]
+    np.testing.assert_array_equal(np.concatenate(halves, axis=1), full)
+    quarter = _bits(gmm_v2(lhs, w2, gs, n_window=(640, 640), **kw))
+    np.testing.assert_array_equal(quarter, full[:, 640:1280])
+    assert (halves[1] != full[:, :1280]).any()
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("tokens", [3200, 6400])
+@pytest.mark.parametrize("epv", [2, 4])
+def test_gmm_v2_experts_per_visit_is_bitwise_on_tpu(tokens, epv):
+    """Both served GMM shapes (gmm1 fused SiLU k 2560, gmm2 k 640), Qwen3.8
+    routing sizes: E consecutive experts per visit give bitwise the one-expert
+    output, including signed zeros and rhs_global_scale."""
+    _require_tpu()
+    from vllm_torchtpu.models.qwen4_exp.experimental.kernels.nonep_moe.gmm_v2 import (
+        gmm_v2,
+    )
+
+    experts, hidden, inter, topk = 512, 2560, 640, 10
+    rng = np.random.default_rng(tokens + epv)
+    rows = tokens * topk
+    sizes = rng.multinomial(rows, rng.dirichlet(np.ones(experts)))
+    sizes[rng.integers(0, experts, 8)] = 0
+    sizes[0] += rows - sizes.sum()
+    gs = jnp.asarray(sizes, jnp.int32)
+    k1, k2, k3, k4 = jax.random.split(jax.random.key(tokens), 4)
+    w1, s1 = _fp8_per_channel(k1, (experts, hidden, 2 * inter))
+    w2, s2 = _fp8_per_channel(k2, (experts, inter, hidden))
+    x = (jax.random.normal(k3, (rows, hidden), jnp.float32) / 4).astype(jnp.bfloat16)
+    gscale2 = jax.random.uniform(k4, (experts, 1, hidden), jnp.float32) + 0.5
+    for lhs, w, s, act, gscale in (
+        (x, w1, s1, "silu", None),
+        (x[:, :inter], w2, s2, None, gscale2),
+    ):
+        outs = [
+            gmm_v2(
+                lhs,
+                w,
+                gs,
+                rhs_scale=s,
+                rhs_global_scale=gscale,
+                zero_initialize=False,
+                fuse_act=act,
+                preferred_element_type=jnp.bfloat16,
+                experts_per_visit=e,
+            )
+            for e in (1, epv)
+        ]
+        a, b = (np.asarray(o).view(np.uint16) for o in outs)
+        assert np.array_equal(a, b), (act, int((a != b).sum()))
+
+
+@pytest.mark.tpu_test
+def test_gmm_v2_rhs_split_pack_out_and_gmm_mlp_v2_bitwise_on_tpu():
+    """gmm_v2(rhs_split=2/5), gmm_v2(pack_out=True), and gmm_mlp_v2 (E in 1, 2
+    and pack_out) match the plain two-call path bitwise at the served shape."""
+    _require_tpu()
+    tokens = 3200
+    rows = tokens * TOPK
+    k1, k2, k3 = jax.random.split(jax.random.key(21), 3)
+    w1, s1 = _fp8_per_channel(k1, (EXPERTS, HIDDEN, 2 * INTER))
+    w2, s2 = _fp8_per_channel(k2, (EXPERTS, INTER, HIDDEN))
+    x = (jax.random.normal(k3, (rows, HIDDEN), jnp.float32) / 4).astype(jnp.bfloat16)
+    ids, _ = _routing(tokens)
+    gs = jnp.bincount(ids.reshape(-1), length=EXPERTS).astype(jnp.int32)
+
+    h = gmm_v2.gmm_v2(
+        x,
+        w1,
+        gs,
+        rhs_scale=s1,
+        zero_initialize=False,
+        fuse_act="silu",
+        preferred_element_type=jnp.bfloat16,
+    )
+    ref = _bits(
+        gmm_v2.gmm_v2(
+            h,
+            w2,
+            gs,
+            rhs_scale=s2,
+            zero_initialize=False,
+            preferred_element_type=jnp.bfloat16,
+        )
+    )
+    for split in (2, 5):
+        got = _bits(
+            gmm_v2.gmm_v2(
+                h,
+                w2,
+                gs,
+                rhs_scale=s2,
+                zero_initialize=False,
+                preferred_element_type=jnp.bfloat16,
+                rhs_split=split,
+            )
+        )
+        np.testing.assert_array_equal(got, ref, err_msg=f"rhs_split={split}")
+    packed_out = gmm_v2.gmm_v2(
+        h,
+        w2,
+        gs,
+        rhs_scale=s2,
+        zero_initialize=False,
+        preferred_element_type=jnp.bfloat16,
+        pack_out=True,
+    )
+    np.testing.assert_array_equal(_bits(gmm_v2.unpack_halves(packed_out)), ref)
+    for epv in (1, 2):
+        for pack in (False, True):
+            got = gmm_v2.gmm_mlp_v2(
+                x,
+                w1,
+                w2,
+                gs,
+                s1,
+                s2,
+                fuse_act="silu",
+                experts_per_visit=epv,
+                pack_out=pack,
+            )
+            if pack:
+                got = gmm_v2.unpack_halves(got)
+            np.testing.assert_array_equal(
+                _bits(got), ref, err_msg=f"gmm_mlp_v2 epv={epv} pack={pack}"
+            )
+
+
+@pytest.mark.tpu_test
+def test_ragged_gather_reduce_v3_dense_and_packed_bitwise_on_tpu():
+    """SparseCore combine dense_mode (reg/addupdate) and x_packed match the
+    default kernel bitwise on both all-valid and partial destination blocks."""
+    _require_tpu()
+    from vllm_torchtpu.kernels.sparse_core.support import get_sparse_core_info
+
+    sc_info = get_sparse_core_info()
+    if sc_info is None or sc_info.num_lanes != 16:
+        pytest.skip("ragged_gather_reduce_v3 requires a 16-lane SparseCore")
+
+    tokens = 6400
+    rows_n = tokens * TOPK
+    rng = np.random.default_rng(23)
+    x = jnp.asarray(
+        jax.random.normal(jax.random.key(24), (rows_n, HIDDEN), jnp.float32) / 4,
+        jnp.bfloat16,
+    )
+    idx = jnp.asarray(rng.permutation(rows_n), jnp.int32)
+    w = jnp.asarray(rng.random(rows_n), jnp.float32)
+    valid = jnp.ones((rows_n,), jnp.bool_).at[-17:].set(False)
+    x_packed = gmm_v2.pack_halves(x)
+
+    ref = _bits(
+        ragged_gather_reduce_v3.ragged_gather_reduce(
+            x, idx, w, valid, reduce_group_size=TOPK
+        )
+    )
+    for dense in ("", "reg", "addupdate"):
+        for packed in (False, True):
+            if not dense and not packed:
+                continue
+            got = _bits(
+                ragged_gather_reduce_v3.ragged_gather_reduce(
+                    x_packed if packed else x,
+                    idx,
+                    w,
+                    valid,
+                    reduce_group_size=TOPK,
+                    x_packed=packed,
+                    dense_mode=dense,
+                )
+            )
+            np.testing.assert_array_equal(
+                got, ref, err_msg=f"dense={dense!r} packed={packed}"
+            )
