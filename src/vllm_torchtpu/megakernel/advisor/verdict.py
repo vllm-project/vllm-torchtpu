@@ -29,6 +29,7 @@ from .constants import (
     COMPILED_XLA_GAP_P90_US,
     CORE_LIMITS,
     DCP_COLLECTIVES_PER_ATTN_LAYER,
+    DCP_ELIGIBLE_PHASES,
     DECODER_COVERAGE_STATEMENT,
     DEFAULT_CHIP,
     DEFAULT_LAUNCH_GAP_UPPER_US,
@@ -1808,7 +1809,7 @@ def _scope_sync_boundaries(
             scope_context.local_attn_layers > 0
             and dcp_ranks > 1
             and (dcp_ranks & (dcp_ranks - 1)) == 0
-            and workload.phase in FUSED_ELIGIBLE_PHASES
+            and workload.phase in DCP_ELIGIBLE_PHASES
         )
     )
     if not has_any_collectives:
@@ -1858,7 +1859,7 @@ def _collective_hop_counts(
         scope_context.local_attn_layers > 0
         and dcp_ranks > 1
         and (dcp_ranks & (dcp_ranks - 1)) == 0
-        and workload.phase in FUSED_ELIGIBLE_PHASES
+        and workload.phase in DCP_ELIGIBLE_PHASES
     ):
         dcp_total_hops = (
             scope_context.local_attn_layers

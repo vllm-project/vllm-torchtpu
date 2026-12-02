@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 
+from tests.megakernel.advisor_test_helpers import build_preset_workload
 from vllm_torchtpu.megakernel import advisor
 from vllm_torchtpu.megakernel.advisor import (
     calibrate,
@@ -1342,7 +1343,11 @@ def test_calibrated_trace_round_trip_conservation_across_models_and_phases(
                 _build_perfetto_trace(xla_module=spec),
             )
         out_json = tmp_path / f"{model_slug}_{phase}_{trace_format}_{idle_scale}.json"
-        batch_size = 1 if phase == "prefill" else 16
+        batch_size = (
+            max(1, decode_layout.dp)
+            if phase == "prefill"
+            else specs.align_batch_to_dp(16, decode_layout.dp)
+        )
         payload = advisor.calibrate_trace(
             trace_file,
             out_json,
@@ -1378,19 +1383,16 @@ def test_calibrated_trace_round_trip_conservation_across_models_and_phases(
 
     out_1x_json = tmp_path / f"{model_slug}_{phase}_{trace_format}_1.0.json"
     calibrated = advisor.load_measurements(out_1x_json)
-    workload = advisor.WorkloadSpec(
-        phase=phase,
+    workload = build_preset_workload(
+        model_slug,
+        phase,
+        use_decode_layout=True,
         batch=1 if phase == "prefill" else 16,
         isl=4096,
         chunk_size=1024 if phase in ("prefill", "mixed") else 0,
         spec_tokens=(
             (decode_layout.spec_tokens or 3) if phase in ("verify", "mixed") else 0
         ),
-        tp=decode_layout.tp,
-        ep=decode_layout.ep,
-        dp=decode_layout.dp,
-        pp=decode_layout.pp,
-        dcp=decode_layout.dcp,
         pcp=2 if phase in ("prefill", "mixed") else 1,
         layer_groups=(num_layers,),
     )
@@ -2586,7 +2588,9 @@ def test_calibrated_round_trip_and_strict_step_time_across_presets(
     gap_us = 2.0
     expected_idle_us = (boundaries - 1) * gap_us
 
-    phase_batch = 1 if phase == "prefill" else batch_size
+    phase_batch = specs.align_batch_to_dp(
+        1 if phase == "prefill" else batch_size, decode_layout.dp
+    )
     phase_spec = (
         decode_layout.spec_tokens or constants.DEFAULT_SPEC_TOKENS
         if phase in ("verify", "mixed")
@@ -2633,17 +2637,15 @@ def test_calibrated_round_trip_and_strict_step_time_across_presets(
         expected_idle_us, abs=QUANTILE_TOL_US
     )
     loaded = advisor.load_measurements(out_json)
-    workload = advisor.WorkloadSpec(
-        phase=phase,
+    workload = build_preset_workload(
+        model_slug,
+        phase,
+        use_decode_layout=True,
         batch=phase_batch,
         isl=constants.DEFAULT_PREFILL_ISL,
         chunk_size=phase_chunk,
         spec_tokens=phase_spec,
-        tp=decode_layout.tp,
-        ep=decode_layout.ep,
-        dp=decode_layout.dp,
         pp=pp_degree,
-        dcp=decode_layout.dcp,
         pcp=1,
     )
     chip_spec = advisor.resolve_chip_spec("tpu7x")

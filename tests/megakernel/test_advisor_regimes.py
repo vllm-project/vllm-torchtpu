@@ -30,6 +30,10 @@ if TYPE_CHECKING:
 
 import pytest
 
+from tests.megakernel.advisor_test_helpers import (
+    load_hf_snapshot,
+    load_hf_snapshot_config,
+)
 from tests.megakernel.test_advisor_bounds import iter_case_grid
 from tests.megakernel.test_advisor_serving_sanity import (
     MAX_SHOWN_VIOLATIONS,
@@ -38,10 +42,6 @@ from tests.megakernel.test_advisor_serving_sanity import (
     _apply_moe_setting,
     _check_scope_envelope_invariants,
     _check_verdict_and_core_invariants,
-)
-from tests.megakernel.test_advisor_specs import (
-    HF_CONFIG_DIR,
-    load_qwen35_snapshot_config,
 )
 from vllm_torchtpu import megakernel as mk
 from vllm_torchtpu.megakernel import advisor
@@ -56,8 +56,8 @@ from vllm_torchtpu.megakernel.advisor import (
 )
 from vllm_torchtpu.megakernel.advisor.chips import resolve_chip_spec
 from vllm_torchtpu.megakernel.advisor.regimes import (
+    _build_disagg_handoff,
     _build_reference_workloads,
-    _compute_disagg_handoff,
     _with_preset_prefill,
 )
 from vllm_torchtpu.megakernel.core.errors import MegakernelConfigError
@@ -308,7 +308,9 @@ def test_cli_parameterized_validation_errors(
 ) -> None:
     """Verify parameterized CLI validation boundaries raise `MegakernelConfigError`."""
     config_file = tmp_path / "config.json"
-    config_file.write_text(json.dumps(load_qwen35_snapshot_config()), encoding="utf-8")
+    config_file.write_text(
+        json.dumps(load_hf_snapshot_config("qwen3.5-397b")), encoding="utf-8"
+    )
     with pytest.raises(MegakernelConfigError, match=expected_match):
         advisor.main(["--config", str(config_file), *extra_args])
 
@@ -510,7 +512,9 @@ def test_cli_json_and_plain_text_outputs(
 ) -> None:
     """Verify CLI plain-text, JSON output, `--state-dtype`, and missing paths."""
     config_file = tmp_path / "config.json"
-    config_file.write_text(json.dumps(load_qwen35_snapshot_config()), encoding="utf-8")
+    config_file.write_text(
+        json.dumps(load_hf_snapshot_config("qwen3.5-397b")), encoding="utf-8"
+    )
     base_args = [
         "--config",
         str(config_file),
@@ -1049,10 +1053,9 @@ def test_glm52_regime_sweep_and_disagg_indexer_wire_bytes() -> None:
     assert sweep.disagg_handoff.kv_wire_mb == pytest.approx(
         expected_kv_wire_mb, abs=0.01
     )
-    doubled = _compute_disagg_handoff(
+    doubled = _build_disagg_handoff(
         glm_profile,
         resolve_chip_spec("tpu7x"),
-        advisor.DEPLOYMENT_PRESETS["glm-5.2"],
         None,
         isl=2 * sweep.disagg_handoff.isl,
     )
@@ -1066,6 +1069,89 @@ def test_glm52_regime_sweep_and_disagg_indexer_wire_bytes() -> None:
         in table_text
     )
     assert KERNEL_NAME_DENYLIST.search(table_text) is None
+
+
+@pytest.mark.parametrize("preset_slug", sorted(models.MODEL_PRESETS))
+def test_disagg_handoff_wire_payload_aligns_with_kv_and_dsa_terms(
+    preset_slug: str,
+) -> None:
+    """Verify P/D handoff wire payload matches geometry-derived KV, DSA, and state."""
+    profile = advisor.resolve_model_profile(preset_slug)
+    isl = constants.DEFAULT_PREFILL_ISL
+    kv_dtype = constants.canonical_kv_dtype(profile.kv_dtype)
+    kv_elem_bytes = constants.DTYPE_BYTES[kv_dtype]
+    if profile.kv_lora_rank > 0:
+        kv_bytes_per_token = (
+            (profile.kv_lora_rank + profile.qk_rope_head_dim)
+            * kv_elem_bytes
+            * profile.kv_compress_factor
+        )
+    else:
+        kv_bytes_per_token = (
+            2.0
+            * profile.num_kv_heads
+            * profile.head_dim
+            * kv_elem_bytes
+            * profile.kv_compress_factor
+        )
+    expected_kv_wire = profile.num_attention_layers * isl * kv_bytes_per_token
+    if profile.num_indexer_layers > 0 and profile.index_topk > 0:
+        raw_indexer_bytes = profile.index_head_dim + math.ceil(
+            profile.index_head_dim / constants.INDEXER_SCALE_BLOCK_SIZE
+        )
+        aligned_indexer_bytes = (
+            (raw_indexer_bytes + constants.WORD_ALIGN_BYTES - 1)
+            // constants.WORD_ALIGN_BYTES
+        ) * constants.WORD_ALIGN_BYTES
+        expected_kv_wire += profile.num_indexer_layers * isl * aligned_indexer_bytes
+
+    state_elem_bytes = constants.DTYPE_BYTES[profile.state_dtype.lower()]
+    z_dim = profile.linear_value_heads * profile.linear_value_dim
+    qkv_linear = 2 * profile.linear_key_heads * profile.linear_key_dim + z_dim
+    expected_state_wire = (
+        profile.num_linear_layers
+        * (z_dim * profile.linear_key_dim + qkv_linear * profile.linear_conv_kernel)
+        * state_elem_bytes
+    )
+
+    sweep = advisor.advise_regimes(profile, "tpu7x")
+    handoff = sweep.disagg_handoff
+    assert handoff is not None
+    assert handoff.isl == isl
+    # DisaggHandoffSpec wire fields round to 2 decimal places in MB (1e6 bytes).
+    handoff_mb_decimals = 2
+    handoff_mb_half_unit = 0.5 * 10.0 ** (-handoff_mb_decimals)
+    bytes_per_mb = 1_000_000.0
+    assert handoff.kv_wire_mb == pytest.approx(
+        expected_kv_wire / bytes_per_mb, abs=handoff_mb_half_unit
+    )
+    assert handoff.state_wire_mb == pytest.approx(
+        expected_state_wire / bytes_per_mb, abs=handoff_mb_half_unit
+    )
+    assert handoff.total_wire_mb == pytest.approx(
+        (expected_kv_wire + expected_state_wire) / bytes_per_mb,
+        abs=handoff_mb_half_unit,
+    )
+    table_text = advisor.format_regime_table(sweep)
+    assert (
+        f"KV={handoff.kv_wire_mb:.2f} MB + state={handoff.state_wire_mb:.2f} MB"
+        in table_text
+    )
+
+    scaled_handoff = _build_disagg_handoff(
+        profile, resolve_chip_spec("tpu7x"), None, isl=2 * isl
+    )
+    assert scaled_handoff.isl == 2 * isl
+    assert scaled_handoff.kv_wire_mb == pytest.approx(
+        (2.0 * expected_kv_wire) / bytes_per_mb, abs=handoff_mb_half_unit
+    )
+    assert scaled_handoff.state_wire_mb == pytest.approx(
+        expected_state_wire / bytes_per_mb, abs=handoff_mb_half_unit
+    )
+    assert scaled_handoff.total_wire_mb == pytest.approx(
+        (2.0 * expected_kv_wire + expected_state_wire) / bytes_per_mb,
+        abs=handoff_mb_half_unit,
+    )
 
 
 def _assert_capped_crossover(
@@ -1263,9 +1349,7 @@ def test_cli_prints_evidence_blockers_and_inputs(
     tmp_path: Path,
 ) -> None:
     """Verify summary prints physics winner, Core Readiness, Evidence, and blockers."""
-    glm_snapshot = json.loads(
-        (HF_CONFIG_DIR / "glm-5.2.json").read_text(encoding="utf-8")
-    )
+    glm_snapshot = load_hf_snapshot("glm-5.2")
     config_path = tmp_path / "glm_5_2_config.json"
     config_path.write_text(json.dumps(glm_snapshot["config"]), encoding="utf-8")
     exit_code = advisor.main(["--model", str(config_path), "--tp", "16", "--explain"])
@@ -1714,7 +1798,7 @@ def test_cli_accepts_model_dir_and_hbm_utilization_cap(
     model_dir = tmp_path / "qwen_local_dir"
     model_dir.mkdir(parents=True, exist_ok=True)
     (model_dir / "config.json").write_text(
-        json.dumps(load_qwen35_snapshot_config()), encoding="utf-8"
+        json.dumps(load_hf_snapshot_config("qwen3.5-397b")), encoding="utf-8"
     )
     cap_fraction = 0.85
     exit_code = advisor.main(
@@ -1988,9 +2072,7 @@ def test_cli_rejects_empty_and_directory_values(
 ) -> None:
     """Reject empty, whitespace, and directory values on CLI path and name flags."""
     monkeypatch.chdir(tmp_path)
-    qwen_snapshot = json.loads(
-        (HF_CONFIG_DIR / "qwen3.5-397b.json").read_text(encoding="utf-8")
-    )
+    qwen_snapshot = load_hf_snapshot("qwen3.5-397b")
     (tmp_path / "config.json").write_text(
         json.dumps(qwen_snapshot["config"]), encoding="utf-8"
     )
@@ -2413,8 +2495,13 @@ def test_sweep_regime_grid_cross_field_invariants(
         tag = f"{preset_slug} | {entry.label}"
         if moe_setting == "unpinned":
             _check_regime_entry_against_per_op(entry, tag, violations)
-        rebuilt = _rebuild_sweep_workload(entry.workload)
+        rebuilt = specs.workload_spec_from_mapping(entry.workload)
+        if moe_setting == "unpinned":
+            # Reset serialized pinning so unpinned sweep re-evaluates MoE mode search.
+            rebuilt = dataclasses.replace(rebuilt, moe_mode_explicit=False)
         workload = _apply_moe_setting(rebuilt, moe_setting)
+        if moe_setting == "unpinned":
+            assert not workload.moe_mode_explicit
         report = advisor.advise(profile, workload, "tpu7x")
         _check_scope_envelope_invariants(report, tag, violations)
         _check_verdict_and_core_invariants(report, tag, violations)
@@ -4851,3 +4938,106 @@ def test_advise_regimes_isolates_host_head_by_phase_and_workload_by_batch() -> N
         assert "calibrated_host_head_us" not in other_phase.metrics
         assert other_phase.metrics["host_head_us"]["tag"] == "ASSUMED"
         assert other_phase.metrics["launch_gap_us"]["tag"] == "MEASURED"
+
+
+def test_dp8_sweep_deduplicates_duplicate_small_decode_regimes() -> None:
+    """Deduplicate identical post-snap regimes on dp=8 while keeping dp<8 at 12 rows."""
+    dp4_workloads = _build_reference_workloads(
+        specs.WorkloadSpec(dp=4, tp=4, ep=16), constants.DEFAULT_SPEC_TOKENS
+    )
+    assert len(dp4_workloads) == EXPECTED_DEFAULT_REGIMES
+
+    dp8_workloads = _build_reference_workloads(
+        specs.WorkloadSpec(dp=8, tp=2, ep=16), constants.DEFAULT_SPEC_TOKENS
+    )
+    expected_dp8_rows = EXPECTED_DEFAULT_REGIMES - 1
+    assert len(dp8_workloads) == expected_dp8_rows
+    dp8_decode_batches = [
+        (label, wl.batch)
+        for label, wl in dp8_workloads
+        if label.startswith(("Decode Small", "Decode Low"))
+    ]
+    assert dp8_decode_batches == [("Decode Small (B=8, T=1, 4K)", 8)]
+
+    sweep = advisor.advise_regimes(
+        "qwen3.5-397b",
+        "tpu7x",
+        options=advisor.RegimeSweepOptions(
+            layout=models.ParallelLayout(tp=4, dp=8, ep=32)
+        ),
+    )
+    small_low_labels = [
+        entry.label
+        for entry in sweep.regimes
+        if entry.label.startswith(("Decode Small", "Decode Low"))
+    ]
+    assert small_low_labels == ["Decode Small (B=8, T=1, 4K)"]
+
+
+def test_cli_kv_dtype_and_kv_page_size_flags_and_calibrate_rejection(
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    """Verify `--kv-dtype` and `--kv-page-size` CLI options and calibrate rejection."""
+    base_args = [
+        "--model",
+        "qwen3.5-397b",
+        "--chip",
+        "tpu7x",
+        "--tp",
+        "8",
+        "--ep",
+        "8",
+        "--batch",
+        "64",
+        "--context",
+        "131072",
+        "--kv-dtype",
+        "turboquant_4bit_nc",
+    ]
+    assert cli.main([*base_args, "--kv-page-size", "16", "--json", "-"]) == 0
+    page16_payload = json.loads(capsys.readouterr().out)
+    assert "kv_or_state_dtype_not_in_core" in page16_payload["core_blockers"]
+
+    assert cli.main([*base_args, "--kv-page-size", "64", "--json", "-"]) == 0
+    page64_payload = json.loads(capsys.readouterr().out)
+    assert page16_payload["hbm_used_gb"] > page64_payload["hbm_used_gb"]
+
+    assert (
+        cli.main(
+            [
+                "--model",
+                "qwen3.5-397b",
+                "--chip",
+                "tpu7x",
+                "--tp",
+                "8",
+                "--ep",
+                "8",
+                "--kv-dtype",
+                "turboquant_4bit_nc",
+                "--kv-page-size",
+                "16",
+                "--regime-sweep",
+            ]
+        )
+        == 0
+    )
+    assert "kv=turboquant_4bit_nc" in capsys.readouterr().out
+
+    dummy_trace = tmp_path / "trace.json"
+    dummy_trace.write_text("{}", encoding="utf-8")
+    out_json = tmp_path / "meas.json"
+    with pytest.raises(SystemExit):
+        cli.main(
+            [
+                "calibrate",
+                "--trace",
+                str(dummy_trace),
+                "--out",
+                str(out_json),
+                "--kv-page-size",
+                "16",
+            ]
+        )
+    assert "--kv-page-size" in capsys.readouterr().err

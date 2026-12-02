@@ -28,6 +28,15 @@ from typing import TYPE_CHECKING
 
 import pytest
 
+from tests.megakernel.advisor_test_helpers import (
+    ADVISOR_DATA_DIR,
+    ROUND_HALF_UNIT_US,
+    ROUND_HALF_UNIT_WEIGHT_GB,
+    UNBOUNDED_RATE,
+    load_hf_snapshot,
+    minimal_valid_core_layout,
+    scope_by_name,
+)
 from tests.megakernel.core.megakernel_fakes import TINY_TILES
 from vllm_torchtpu.megakernel import advisor
 from vllm_torchtpu.megakernel.advisor import (
@@ -50,28 +59,10 @@ from vllm_torchtpu.megakernel.core.runtime import policy as core_runtime
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping
 
-_ADVISOR_DATA_DIR = Path(__file__).resolve().parent / "data" / "advisor"
 _REPORT_ROUND_TOL_US = 0.02
-_UNBOUNDED_RATE = 1e30
 _FUSED_SCOPES = frozenset({"whole_step", "layer_group"})
 _MIXED_PREFILL_PHASES = frozenset({"prefill", "mixed"})
 CASE_PHASES: tuple[specs.Phase, ...] = ("decode", "prefill", "verify", "mixed")
-# 2-decimal rounding of reported microsecond fields (round(..., 2) in roofline.py).
-ROUND_HALF_UNIT_US: float = 0.005
-# 4-decimal rounding of step_weight_gb in roofline.py.
-ROUND_HALF_UNIT_GB: float = 0.00005
-
-
-def _scope_by_name(
-    scopes: tuple[advisor.ScopeEstimate, ...],
-    name: advisor.FusionScope,
-) -> advisor.ScopeEstimate:
-    """Return ScopeEstimate matching `name`.
-
-    Returns:
-        Matching `ScopeEstimate` entry.
-    """
-    return next(est for est in scopes if est.scope == name)
 
 
 def _validate_workload(
@@ -153,16 +144,12 @@ def _out_of_scope_params(
 def test_hub_safetensors_param_closure_oracle() -> None:
     """Verify decoder params plus out-of-scope heads close Hub totals within 0.1%."""
     hub_data = json.loads(
-        (_ADVISOR_DATA_DIR / "hub_param_totals.json").read_text(encoding="utf-8")
+        (ADVISOR_DATA_DIR / "hub_param_totals.json").read_text(encoding="utf-8")
     )
     max_rel_err = 0.001
     for slug in sorted(advisor.MODEL_PRESETS):
         profile = advisor.resolve_model_profile(slug)
-        raw_config = json.loads(
-            (_ADVISOR_DATA_DIR / "hf_configs" / f"{slug}.json").read_text(
-                encoding="utf-8"
-            )
-        )
+        raw_config = load_hf_snapshot(slug)
         decoder_params = roofline.compute_decoder_param_count(profile)
         predicted_total = decoder_params + _out_of_scope_params(
             slug, profile, raw_config
@@ -435,7 +422,7 @@ def test_single_layer_physics_oracle_per_family(family: str) -> None:
     chip = advisor.resolve_chip_spec("tpu7x")
     base_profile, base_workload = _single_layer_profile(family)
     workload = dataclasses.replace(base_workload, batch=64)
-    per_op = _scope_by_name(
+    per_op = scope_by_name(
         advisor.evaluate_scopes(base_profile, workload, chip), "per_op"
     )
 
@@ -453,7 +440,7 @@ def test_single_layer_physics_oracle_per_family(family: str) -> None:
         num_moe_layers=2 * base_profile.num_moe_layers,
         num_indexer_layers=2 * base_profile.num_indexer_layers,
     )
-    two_layer = _scope_by_name(
+    two_layer = scope_by_name(
         advisor.evaluate_scopes(two_layer_profile, workload, chip), "per_op"
     )
     assert two_layer.step_weight_gb == pytest.approx(
@@ -466,7 +453,7 @@ def test_single_layer_physics_oracle_per_family(family: str) -> None:
         2.0 * per_op.compute_us, abs=2.0 * _REPORT_ROUND_TOL_US
     )
 
-    double_batch = _scope_by_name(
+    double_batch = scope_by_name(
         advisor.evaluate_scopes(
             base_profile, dataclasses.replace(workload, batch=2 * workload.batch), chip
         ),
@@ -477,10 +464,10 @@ def test_single_layer_physics_oracle_per_family(family: str) -> None:
         dense_moe_profile = dataclasses.replace(
             base_profile, top_k=base_profile.num_experts
         )
-        dense_moe_b1 = _scope_by_name(
+        dense_moe_b1 = scope_by_name(
             advisor.evaluate_scopes(dense_moe_profile, workload, chip), "per_op"
         )
-        dense_moe_b2 = _scope_by_name(
+        dense_moe_b2 = scope_by_name(
             advisor.evaluate_scopes(
                 dense_moe_profile,
                 dataclasses.replace(workload, batch=2 * workload.batch),
@@ -496,7 +483,7 @@ def test_single_layer_physics_oracle_per_family(family: str) -> None:
             2.0 * per_op.compute_us, abs=2.0 * _REPORT_ROUND_TOL_US
         )
 
-    double_context = _scope_by_name(
+    double_context = scope_by_name(
         advisor.evaluate_scopes(
             base_profile,
             dataclasses.replace(workload, context=2 * workload.context),
@@ -532,14 +519,7 @@ def test_shipped_presets_all_scopes_and_phases_satisfy_physics_invariants(
         isl=4096,
         chunk_size=chunk_size,
         spec_tokens=spec_tokens,
-        tp=layout.tp,
-        ep=layout.ep,
-        dp=layout.dp,
-        pp=layout.pp,
-        dcp=layout.dcp,
-        pcp=layout.pcp,
-        layer_groups=layout.layer_groups,
-    )
+    ).with_layout(layout)
     scopes = advisor.evaluate_scopes(profile, workload, "tpu7x")
     expected_scopes = ("per_op", "single_layer", "layer_group", "whole_step")
     assert tuple(est.scope for est in scopes) == expected_scopes
@@ -592,16 +572,16 @@ def test_kimi_k3_latent_proj_and_mla_gate_bytes() -> None:
     wl_tp1 = dataclasses.replace(wl, latent_proj_tp=1)
     wl_tp4 = dataclasses.replace(wl, latent_proj_tp=alt_latent_tp)
 
-    w_full = _scope_by_name(
+    w_full = scope_by_name(
         advisor.evaluate_scopes(k3, wl, chip), "whole_step"
     ).step_weight_gb
-    w_no_gate = _scope_by_name(
+    w_no_gate = scope_by_name(
         advisor.evaluate_scopes(k3_no_gate, wl, chip), "whole_step"
     ).step_weight_gb
-    w_tp1 = _scope_by_name(
+    w_tp1 = scope_by_name(
         advisor.evaluate_scopes(k3, wl_tp1, chip), "whole_step"
     ).step_weight_gb
-    w_tp4 = _scope_by_name(
+    w_tp4 = scope_by_name(
         advisor.evaluate_scopes(k3, wl_tp4, chip), "whole_step"
     ).step_weight_gb
 
@@ -628,79 +608,173 @@ def test_kimi_k3_latent_proj_and_mla_gate_bytes() -> None:
     )
 
 
+def _eval_verify_per_op(
+    profile: advisor.ModelProfile,
+    base_workload: advisor.WorkloadSpec,
+    target_chip: advisor.ChipSpec,
+    dcp_degree: int,
+    context_len: int,
+) -> advisor.ScopeEstimate:
+    """Evaluate per_op scope for a verify workload at dcp_degree and context_len."""
+    return scope_by_name(
+        advisor.evaluate_scopes(
+            profile,
+            dataclasses.replace(base_workload, dcp=dcp_degree, context=context_len),
+            target_chip,
+        ),
+        "per_op",
+    )
+
+
+def _measure_dcp_context_delta(
+    profile: advisor.ModelProfile,
+    workload: advisor.WorkloadSpec,
+    target_chip: advisor.ChipSpec,
+    metric_fn: Callable[[advisor.ScopeEstimate], float],
+    *,
+    cap_options: tuple[int, bool] = (0, False),
+) -> float:
+    """Isolate attention context-scaling delta across short and long context lengths."""
+    indexer_cap_tokens, subtract_post_cap_score_act = cap_options
+    high_context = 32768
+    low_metric = metric_fn(
+        _eval_verify_per_op(profile, workload, target_chip, workload.dcp, 1)
+    )
+    if indexer_cap_tokens > 0:
+        mid_metric = metric_fn(
+            _eval_verify_per_op(
+                profile, workload, target_chip, workload.dcp, indexer_cap_tokens
+            )
+        )
+        post_cap_context = (
+            indexer_cap_tokens + 1
+            if subtract_post_cap_score_act
+            else indexer_cap_tokens
+        )
+        post_estimate = _eval_verify_per_op(
+            profile, workload, target_chip, workload.dcp, post_cap_context
+        )
+        high_estimate = _eval_verify_per_op(
+            profile, workload, target_chip, workload.dcp, high_context
+        )
+        post_metric = metric_fn(post_estimate)
+        high_metric = metric_fn(high_estimate)
+        score_act_us = (
+            (high_estimate.act_hbm_mb - post_estimate.act_hbm_mb)
+            * 1e6
+            / target_chip.hbm_bw_bytes_per_s
+            * 1e6
+            if subtract_post_cap_score_act
+            else 0.0
+        )
+        indexer_slope = (high_metric - post_metric - score_act_us) / (
+            high_context - post_cap_context
+        )
+        return (mid_metric - low_metric) - (indexer_cap_tokens - 1) * indexer_slope
+    high_metric = metric_fn(
+        _eval_verify_per_op(profile, workload, target_chip, workload.dcp, high_context)
+    )
+    return high_metric - low_metric
+
+
+def _expected_dcp_kv_ratio(
+    profile: advisor.ModelProfile,
+    tp_degree: int,
+    dcp_degree: int,
+) -> float:
+    """Compute expected per-rank KV HBM delta ratio under dcp_degree vs DCP1."""
+    if profile.kv_lora_rank > 0:
+        return 1.0 / dcp_degree
+    base_kv_heads = max(1, math.ceil(profile.num_kv_heads / tp_degree))
+    if profile.dcp_span == "tp_group":
+        # Wide-DCP shards KV-head replicas across TP when tp > num_kv_heads.
+        dcp_kv_heads = min(
+            profile.num_kv_heads,
+            max(1, math.ceil(profile.num_kv_heads * dcp_degree / tp_degree)),
+        )
+    else:
+        dcp_kv_heads = max(
+            1, math.ceil(profile.num_kv_heads / max(1, tp_degree // dcp_degree))
+        )
+    return (dcp_kv_heads / base_kv_heads) / dcp_degree
+
+
+def _assert_dcp_conservation_for_profile(
+    profile: advisor.ModelProfile,
+    tp_degree: int,
+    ep_degree: int,
+) -> None:
+    """Assert verify FLOPs stay constant under DCP while KV HBM scales by KV heads."""
+    chip = advisor.resolve_chip_spec("tpu7x")
+    fast_io = dataclasses.replace(
+        chip,
+        hbm_bw_bytes_per_s=UNBOUNDED_RATE,
+        vector_f32_ops_per_s=UNBOUNDED_RATE,
+    )
+    base_workload = advisor.WorkloadSpec(
+        phase="verify",
+        batch=4,
+        spec_tokens=3,
+        tp=tp_degree,
+        ep=ep_degree,
+        op_overhead_us=0.0,
+        dispatch_regime="zero_floor",
+        efficiency=advisor.EfficiencySpec(1.0, 1.0, 1.0, 1.0),
+    )
+
+    cap_tokens = profile.index_topk
+    has_indexer = models.has_dsa_profile(profile)
+    compute_cap_tokens = cap_tokens if has_indexer else 0
+    dcp1_workload = dataclasses.replace(base_workload, dcp=1)
+    # Four rounded per-op readings enter the post-cap context slope isolation.
+    round_tol = 4.0 * _REPORT_ROUND_TOL_US
+    base_compute_us = _measure_dcp_context_delta(
+        profile,
+        dcp1_workload,
+        fast_io,
+        lambda estimate: estimate.compute_us,
+        cap_options=(compute_cap_tokens, False),
+    )
+    base_hbm_delta_us = _measure_dcp_context_delta(
+        profile,
+        dcp1_workload,
+        chip,
+        lambda estimate: estimate.hbm_us,
+    )
+    for dcp_degree in (4, 8):
+        dcp_workload = dataclasses.replace(base_workload, dcp=dcp_degree)
+        dcp_compute_us = _measure_dcp_context_delta(
+            profile,
+            dcp_workload,
+            fast_io,
+            lambda estimate: estimate.compute_us,
+            cap_options=(compute_cap_tokens, False),
+        )
+        assert dcp_compute_us == pytest.approx(base_compute_us, abs=round_tol)
+        dcp_hbm_delta_us = _measure_dcp_context_delta(
+            profile,
+            dcp_workload,
+            chip,
+            lambda estimate: estimate.hbm_us,
+        )
+        expected_kv_ratio = _expected_dcp_kv_ratio(profile, tp_degree, dcp_degree)
+        assert dcp_hbm_delta_us == pytest.approx(
+            base_hbm_delta_us * expected_kv_ratio, abs=round_tol
+        )
+
+
 @pytest.mark.parametrize("model_slug", sorted(advisor.MODEL_PRESETS))
 def test_attention_flops_conserved_under_dcp_while_kv_bytes_shrink(
     model_slug: str,
 ) -> None:
     """Verify DCP conserves global attention FLOPs while shrinking KV HBM reads."""
     profile = advisor.resolve_model_profile(model_slug)
-    chip = advisor.resolve_chip_spec("tpu7x")
     layout = advisor.DEPLOYMENT_PRESETS[model_slug].decode
-    tp = max(layout.tp, 8)
-    ep = max(1, layout.ep)
-    fast_io = dataclasses.replace(
-        chip,
-        hbm_bw_bytes_per_s=_UNBOUNDED_RATE,
-        vector_f32_ops_per_s=_UNBOUNDED_RATE,
+    _assert_dcp_conservation_for_profile(
+        profile,
+        tp_degree=max(layout.tp, 8),
+        ep_degree=max(1, layout.ep),
     )
-    base_wl = advisor.WorkloadSpec(
-        phase="verify",
-        batch=4,
-        spec_tokens=3,
-        tp=tp,
-        ep=ep,
-        op_overhead_us=0.0,
-        dispatch_regime="zero_floor",
-        efficiency=advisor.EfficiencySpec(1.0, 1.0, 1.0, 1.0),
-    )
-
-    def _eval_per_op(
-        target_chip: advisor.ChipSpec, dcp: int, context: int
-    ) -> advisor.ScopeEstimate:
-        """Evaluate per_op scope for given DCP degree and context length."""
-        return _scope_by_name(
-            advisor.evaluate_scopes(
-                profile,
-                dataclasses.replace(base_wl, dcp=dcp, context=context),
-                target_chip,
-            ),
-            "per_op",
-        )
-
-    def _attn_compute_us(dcp: int) -> float:
-        """Isolate attention matmul compute microseconds across context delta."""
-        hi_ctx = 32768
-        if models.has_dsa_profile(profile):
-            topk = profile.index_topk
-            c_lo = _eval_per_op(fast_io, dcp, 1).compute_us
-            c_mid = _eval_per_op(fast_io, dcp, topk).compute_us
-            c_hi = _eval_per_op(fast_io, dcp, hi_ctx).compute_us
-            idx_slope = (c_hi - c_mid) / (hi_ctx - topk)
-            return (c_mid - c_lo) - (topk - 1) * idx_slope
-        return (
-            _eval_per_op(fast_io, dcp, hi_ctx).compute_us
-            - _eval_per_op(fast_io, dcp, 1).compute_us
-        )
-
-    round_tol = 4.0 * _REPORT_ROUND_TOL_US
-    base_compute_us = _attn_compute_us(1)
-    base_hbm_delta_us = (
-        _eval_per_op(chip, 1, 32768).hbm_us - _eval_per_op(chip, 1, 1).hbm_us
-    )
-    for dcp in (4, 8):
-        assert _attn_compute_us(dcp) == pytest.approx(base_compute_us, abs=round_tol)
-        dcp_hbm_delta_us = (
-            _eval_per_op(chip, dcp, 32768).hbm_us - _eval_per_op(chip, dcp, 1).hbm_us
-        )
-        if profile.kv_lora_rank > 0:
-            expected_kv_ratio = 1.0 / dcp
-        else:
-            kvh_base = max(1, math.ceil(profile.num_kv_heads / tp))
-            kvh_dcp = max(1, math.ceil(profile.num_kv_heads / max(1, tp // dcp)))
-            expected_kv_ratio = (kvh_dcp / kvh_base) / dcp
-        assert dcp_hbm_delta_us == pytest.approx(
-            base_hbm_delta_us * expected_kv_ratio, abs=round_tol
-        )
 
 
 def test_tp_scales_weights_and_prefill_compute() -> None:
@@ -723,17 +797,17 @@ def test_tp_scales_weights_and_prefill_compute() -> None:
         )
     )
     dec_wl = advisor.WorkloadSpec(phase="decode", batch=1, context=1, tp=4)
-    w_tp4 = _scope_by_name(
+    w_tp4 = scope_by_name(
         advisor.evaluate_scopes(sharded_dense, dec_wl, chip), "per_op"
     ).step_weight_gb
-    w_tp8 = _scope_by_name(
+    w_tp8 = scope_by_name(
         advisor.evaluate_scopes(sharded_dense, dataclasses.replace(dec_wl, tp=8), chip),
         "per_op",
     ).step_weight_gb
     assert w_tp8 == pytest.approx(0.5 * w_tp4, abs=1e-4)
 
     compute_chip = dataclasses.replace(
-        chip, hbm_bw_bytes_per_s=_UNBOUNDED_RATE, vector_f32_ops_per_s=_UNBOUNDED_RATE
+        chip, hbm_bw_bytes_per_s=UNBOUNDED_RATE, vector_f32_ops_per_s=UNBOUNDED_RATE
     )
     wl_pre4 = advisor.WorkloadSpec(
         phase="prefill",
@@ -745,10 +819,10 @@ def test_tp_scales_weights_and_prefill_compute() -> None:
         dispatch_regime="zero_floor",
         efficiency=advisor.EfficiencySpec(1.0, 1.0, 1.0, 1.0),
     )
-    pre4 = _scope_by_name(
+    pre4 = scope_by_name(
         advisor.evaluate_scopes(sharded_dense, wl_pre4, compute_chip), "per_op"
     )
-    pre8 = _scope_by_name(
+    pre8 = scope_by_name(
         advisor.evaluate_scopes(
             sharded_dense, dataclasses.replace(wl_pre4, tp=8), compute_chip
         ),
@@ -780,9 +854,9 @@ def test_dtype_hbm_scaling_across_all_supported_dtypes() -> None:
     )
     fast_compute = dataclasses.replace(
         chip,
-        bf16_flops_per_s=_UNBOUNDED_RATE,
-        fp8_flops_per_s=_UNBOUNDED_RATE,
-        vector_f32_ops_per_s=_UNBOUNDED_RATE,
+        bf16_flops_per_s=UNBOUNDED_RATE,
+        fp8_flops_per_s=UNBOUNDED_RATE,
+        vector_f32_ops_per_s=UNBOUNDED_RATE,
     )
     wl = advisor.WorkloadSpec(
         phase="decode",
@@ -797,16 +871,23 @@ def test_dtype_hbm_scaling_across_all_supported_dtypes() -> None:
         / chip.hbm_bw_bytes_per_s
         * 1e6
     )
-    ref_est = _scope_by_name(
+    ref_est = scope_by_name(
         advisor.evaluate_scopes(base_dense, wl, fast_compute), "whole_step"
     )
     ref_hbm_weights_us = ref_est.hbm_us - act_us
     ref_bytes_per_elem = constants.DTYPE_BYTES["fp8"]
-    for dtype_name, bytes_per_elem in constants.DTYPE_BYTES.items():
+    for dtype_name, bytes_per_elem in sorted(constants.DTYPE_BYTES.items()):
         prof_dt = dataclasses.replace(
             base_dense, weight_dtype=dtype_name, expert_dtype=dtype_name
         )
-        est = _scope_by_name(
+        if dtype_name in constants.KV_ONLY_DTYPES:
+            with pytest.raises(
+                MegakernelConfigError,
+                match=r"^Invalid parallelism, layers, or dtype$",
+            ):
+                advisor.evaluate_scopes(prof_dt, wl, fast_compute)
+            continue
+        est = scope_by_name(
             advisor.evaluate_scopes(prof_dt, wl, fast_compute), "whole_step"
         )
         ratio = bytes_per_elem / ref_bytes_per_elem
@@ -834,22 +915,22 @@ def test_subchannel_vec_moe_bounded_by_predequant_or_unpadded() -> None:
         op_overhead_us=0.0,
         dispatch_regime="zero_floor",
     )
-    whole = _scope_by_name(advisor.evaluate_scopes(k3, wl, chip), "whole_step")
+    whole = scope_by_name(advisor.evaluate_scopes(k3, wl, chip), "whole_step")
     assert whole.compute_us < whole.hbm_us
     assert whole.binding_unit != "vector"
 
     fast_mxu_hbm_chip = dataclasses.replace(
         chip,
-        hbm_bw_bytes_per_s=_UNBOUNDED_RATE,
-        bf16_flops_per_s=_UNBOUNDED_RATE,
-        ici_link_bw_bytes_per_s=_UNBOUNDED_RATE,
-        ici_egress_bw_bytes_per_s=_UNBOUNDED_RATE,
+        hbm_bw_bytes_per_s=UNBOUNDED_RATE,
+        bf16_flops_per_s=UNBOUNDED_RATE,
+        ici_link_bw_bytes_per_s=UNBOUNDED_RATE,
+        ici_egress_bw_bytes_per_s=UNBOUNDED_RATE,
         collective_latency_s=0.0,
     )
-    with_subchannel = _scope_by_name(
+    with_subchannel = scope_by_name(
         advisor.evaluate_scopes(k3, wl, fast_mxu_hbm_chip), "whole_step"
     )
-    without_subchannel = _scope_by_name(
+    without_subchannel = scope_by_name(
         advisor.evaluate_scopes(
             dataclasses.replace(k3, expert_weight_block_k=0), wl, fast_mxu_hbm_chip
         ),
@@ -881,10 +962,10 @@ def test_achievable_fused_overlaps_collectives() -> None:
     high_lat_chip = dataclasses.replace(chip, collective_latency_s=2e-7)
     sc_low = advisor.evaluate_scopes(q35, wl_base, low_lat_chip)
     sc_high = advisor.evaluate_scopes(q35, wl_base, high_lat_chip)
-    whole_low = _scope_by_name(sc_low, "whole_step")
-    whole_high = _scope_by_name(sc_high, "whole_step")
-    per_op_low = _scope_by_name(sc_low, "per_op")
-    per_op_high = _scope_by_name(sc_high, "per_op")
+    whole_low = scope_by_name(sc_low, "whole_step")
+    whole_high = scope_by_name(sc_high, "whole_step")
+    per_op_low = scope_by_name(sc_low, "per_op")
+    per_op_high = scope_by_name(sc_high, "per_op")
 
     ar_hops = round(math.log2(tp_ranks))
     num_ar = q35.ar_slots_per_layer * q35.num_layers
@@ -1095,10 +1176,10 @@ def test_fit_budget_matches_core_planner() -> None:
         phase="decode", batch=4, tp=8, ep=8, vmem_fit_headroom=False
     )
     wl_headroom = dataclasses.replace(wl_base, vmem_fit_headroom=True)
-    whole_base = _scope_by_name(
+    whole_base = scope_by_name(
         advisor.evaluate_scopes("qwen3.5-397b", wl_base, chip_7x), "whole_step"
     )
-    whole_headroom = _scope_by_name(
+    whole_headroom = scope_by_name(
         advisor.evaluate_scopes("qwen3.5-397b", wl_headroom, chip_7x), "whole_step"
     )
     assert whole_headroom.max_vmem_tokens < whole_base.max_vmem_tokens
@@ -1141,8 +1222,8 @@ def test_per_token_vmem_live_interval_and_sharding() -> None:
     )
 
     scopes = advisor.evaluate_scopes(pk3, wl_grp, "tpu7x")
-    whole = _scope_by_name(scopes, "whole_step")
-    single = _scope_by_name(scopes, "single_layer")
+    whole = scope_by_name(scopes, "whole_step")
+    single = scope_by_name(scopes, "single_layer")
     min_ring_bytes = (
         2 * constants.CORE_LIMITS.dense_slot_bytes
         + 2 * constants.CORE_LIMITS.expert_slot_bytes
@@ -1163,7 +1244,7 @@ def test_per_token_vmem_live_interval_and_sharding() -> None:
     capped_wl = dataclasses.replace(
         wl_grp, max_rows_per_call=constants.CORE_LIMITS.max_batch_rows
     )
-    capped_whole = _scope_by_name(
+    capped_whole = scope_by_name(
         advisor.evaluate_scopes(pk3, capped_wl, "tpu7x"), "whole_step"
     )
     assert capped_whole.max_vmem_tokens == min(
@@ -1174,8 +1255,8 @@ def test_per_token_vmem_live_interval_and_sharding() -> None:
         pk3, dataclasses.replace(wl_grp, vmem_fit_headroom=True), "tpu7x"
     )
     assert (
-        _scope_by_name(headroom_scopes, "single_layer").max_vmem_tokens
-        > _scope_by_name(headroom_scopes, "whole_step").max_vmem_tokens
+        scope_by_name(headroom_scopes, "single_layer").max_vmem_tokens
+        > scope_by_name(headroom_scopes, "whole_step").max_vmem_tokens
     )
 
 
@@ -1184,12 +1265,12 @@ def test_vmem_budget_override_and_dma_buffers_triple_buffering() -> None:
     p397 = advisor.resolve_model_profile("qwen3.5-397b")
     chip = advisor.resolve_chip_spec("tpu7x")
     wl_2 = advisor.WorkloadSpec(tp=8, ep=8, batch=16, dma_buffers=2)
-    cx_2 = _scope_by_name(advisor.evaluate_scopes(p397, wl_2, chip), "whole_step")
-    cx_3 = _scope_by_name(
+    cx_2 = scope_by_name(advisor.evaluate_scopes(p397, wl_2, chip), "whole_step")
+    cx_3 = scope_by_name(
         advisor.evaluate_scopes(p397, dataclasses.replace(wl_2, dma_buffers=3), chip),
         "whole_step",
     )
-    cx_vmem = _scope_by_name(
+    cx_vmem = scope_by_name(
         advisor.evaluate_scopes(
             p397, dataclasses.replace(wl_2, vmem_budget_mib=58.0), chip
         ),
@@ -1226,8 +1307,8 @@ def test_expert_parallel_spans_context_parallel_ranks(
         phase="prefill", batch=1, isl=4096, tp=tp, ep=ep, pcp=pcp
     )
     if accepted:
-        per_op = _scope_by_name(advisor.evaluate_scopes(p397, workload, chip), "per_op")
-        base_ep4 = _scope_by_name(
+        per_op = scope_by_name(advisor.evaluate_scopes(p397, workload, chip), "per_op")
+        base_ep4 = scope_by_name(
             advisor.evaluate_scopes(
                 p397, dataclasses.replace(workload, pcp=1, ep=4), chip
             ),
@@ -1266,12 +1347,12 @@ def test_whole_step_tiles_overflow_and_reads_weights_once() -> None:
         dispatch_regime="zero_floor",
     )
     untiled_scopes = advisor.evaluate_scopes(q35, base_wl, chip)
-    untiled = _scope_by_name(untiled_scopes, "whole_step")
+    untiled = scope_by_name(untiled_scopes, "whole_step")
     tiled_scopes = advisor.evaluate_scopes(
         q35, dataclasses.replace(base_wl, vmem_budget_mib=18.0), chip
     )
-    tiled = _scope_by_name(tiled_scopes, "whole_step")
-    single_tiled = _scope_by_name(tiled_scopes, "single_layer")
+    tiled = scope_by_name(tiled_scopes, "whole_step")
+    single_tiled = scope_by_name(tiled_scopes, "single_layer")
     assert untiled.num_vmem_splits == 1
     assert tiled.num_vmem_splits > 1
     assert tiled.feasible
@@ -1302,12 +1383,12 @@ def test_unchunked_pp_prefill_preserves_window() -> None:
     wl_full_chunk = dataclasses.replace(wl_single, chunk_size=isl_tokens)
     wl_mb = dataclasses.replace(wl_single, batch=8, microbatches=8)
     scopes_single = advisor.evaluate_scopes(model_profile, wl_single, chip)
-    per_single = _scope_by_name(scopes_single, "per_op")
-    single_l = _scope_by_name(scopes_single, "single_layer")
-    per_chunk = _scope_by_name(
+    per_single = scope_by_name(scopes_single, "per_op")
+    single_l = scope_by_name(scopes_single, "single_layer")
+    per_chunk = scope_by_name(
         advisor.evaluate_scopes(model_profile, wl_full_chunk, chip), "per_op"
     )
-    per_mb = _scope_by_name(
+    per_mb = scope_by_name(
         advisor.evaluate_scopes(model_profile, wl_mb, chip), "per_op"
     )
     assert single_l.step_upper_us < per_single.step_upper_us
@@ -1324,8 +1405,8 @@ def test_unchunked_pp_prefill_preserves_window() -> None:
     scopes_half = advisor.evaluate_scopes(
         model_profile, dataclasses.replace(wl_single, isl=isl_tokens // 2), chip
     )
-    per_half = _scope_by_name(scopes_half, "per_op")
-    assert _scope_by_name(scopes_half, "layer_group").step_upper_us < (
+    per_half = scope_by_name(scopes_half, "per_op")
+    assert scope_by_name(scopes_half, "layer_group").step_upper_us < (
         per_half.step_upper_us
     )
     assert (
@@ -1338,16 +1419,16 @@ def test_unchunked_pp_prefill_preserves_window() -> None:
     attn_only, attn_base_wl = _single_layer_profile("gqa")
     attn_chip = dataclasses.replace(
         chip,
-        hbm_bw_bytes_per_s=_UNBOUNDED_RATE,
-        vector_f32_ops_per_s=_UNBOUNDED_RATE,
+        hbm_bw_bytes_per_s=UNBOUNDED_RATE,
+        vector_f32_ops_per_s=UNBOUNDED_RATE,
     )
     attn_full_wl = dataclasses.replace(
         attn_base_wl, phase="prefill", isl=isl_tokens, batch=1, tp=1
     )
-    attn_full = _scope_by_name(
+    attn_full = scope_by_name(
         advisor.evaluate_scopes(attn_only, attn_full_wl, attn_chip), "per_op"
     )
-    attn_half = _scope_by_name(
+    attn_half = scope_by_name(
         advisor.evaluate_scopes(
             attn_only, dataclasses.replace(attn_full_wl, isl=isl_tokens // 2), attn_chip
         ),
@@ -1364,10 +1445,10 @@ def test_ffn_scratch_includes_fp32_bytes() -> None:
         phase="decode", batch=16, tp=8, ep=8, vmem_alias=True
     )
     wl_noalias = dataclasses.replace(wl_alias, vmem_alias=False)
-    s_alias = _scope_by_name(
+    s_alias = scope_by_name(
         advisor.evaluate_scopes(q35, wl_alias, chip), "single_layer"
     )
-    s_noalias = _scope_by_name(
+    s_noalias = scope_by_name(
         advisor.evaluate_scopes(q35, wl_noalias, chip), "single_layer"
     )
     gqa_bytes = (
@@ -1438,7 +1519,7 @@ def test_per_op_vmem_overflow_marks_infeasible() -> None:
         ),
         "tpu7x",
     )
-    per_op = _scope_by_name(scopes, "per_op")
+    per_op = scope_by_name(scopes, "per_op")
     assert (per_op.feasible, per_op.max_vmem_tokens, per_op.reason) == (
         False,
         0,
@@ -1478,18 +1559,15 @@ def test_core_legality_gates(model_slug: str) -> None:
     """Verify core legality gates pp, pcp, phase, dtypes, family, rows, and ranks."""
     profile = advisor.resolve_model_profile(model_slug)
     preset_decode = advisor.DEPLOYMENT_PRESETS[model_slug].decode
-    native_wl = advisor.WorkloadSpec(
-        phase="decode",
-        batch=4,
-        tp=preset_decode.tp,
-        ep=preset_decode.ep,
-        dp=preset_decode.dp,
+    native_wl = dataclasses.replace(
+        advisor.WorkloadSpec(
+            phase="decode",
+            batch=4 * preset_decode.dp,
+        ).with_layout(preset_decode),
         pp=1,
-        dcp=preset_decode.dcp,
         pcp=1,
-        layer_groups=preset_decode.layer_groups,
     )
-    native_whole = _scope_by_name(
+    native_whole = scope_by_name(
         advisor.evaluate_scopes(profile, native_wl, "tpu7x"), "whole_step"
     )
     families = set(profile.layer_families) - set(constants.STRUCTURAL_LAYER_TAGS)
@@ -1557,7 +1635,7 @@ def test_core_legality_gates(model_slug: str) -> None:
         state_dtype="bf16",
     )
     ok_wl = advisor.WorkloadSpec(phase="decode", batch=4, tp=core_tp, ep=core_ep)
-    ok_whole = _scope_by_name(
+    ok_whole = scope_by_name(
         advisor.evaluate_scopes(ok_profile, ok_wl, "tpu7x"), "whole_step"
     )
     planner_gap = (
@@ -1576,7 +1654,7 @@ def test_core_legality_gates(model_slug: str) -> None:
         bad_kv_prof = advisor.resolve_model_profile(
             model_slug, kv_dtype=bad_kv, state_dtype="bf16"
         )
-        bad_kv_whole = _scope_by_name(
+        bad_kv_whole = scope_by_name(
             advisor.evaluate_scopes(bad_kv_prof, ok_wl, "tpu7x"), "whole_step"
         )
         assert bad_kv_whole.support == "outside_core_limits"
@@ -1587,7 +1665,7 @@ def test_core_legality_gates(model_slug: str) -> None:
             bad_st_prof = advisor.resolve_model_profile(
                 model_slug, kv_dtype="fp8_e4m3fn", state_dtype=bad_state
             )
-            bad_st_whole = _scope_by_name(
+            bad_st_whole = scope_by_name(
                 advisor.evaluate_scopes(bad_st_prof, ok_wl, "tpu7x"), "whole_step"
             )
             assert "kv_or_state_dtype_not_in_core" in bad_st_whole.blockers
@@ -1618,7 +1696,7 @@ def test_core_legality_gates(model_slug: str) -> None:
         ),
     )
     for bad_wl, expected_blocker in gate_probes:
-        gated = _scope_by_name(
+        gated = scope_by_name(
             advisor.evaluate_scopes(ok_profile, bad_wl, "tpu7x"), "whole_step"
         )
         assert gated.support == "outside_core_limits"
@@ -1630,7 +1708,7 @@ def test_core_legality_gates(model_slug: str) -> None:
     ):
         bad_rank_wl = advisor.WorkloadSpec(phase="decode", batch=1, tp=32, ep=1)
         if not _validate_workload(ok_profile, "tpu7x", bad_rank_wl):
-            bad_rank_whole = _scope_by_name(
+            bad_rank_whole = scope_by_name(
                 advisor.evaluate_scopes(ok_profile, bad_rank_wl, "tpu7x"),
                 "whole_step",
             )
@@ -1653,7 +1731,7 @@ def _eval_verify_whole_step(
         if state_dtype is not None
         else advisor.resolve_model_profile("qwen3.5-397b")
     )
-    return _scope_by_name(
+    return scope_by_name(
         advisor.evaluate_scopes(
             profile,
             advisor.WorkloadSpec(
@@ -1748,7 +1826,7 @@ def test_rows_above_default_buckets_flagged() -> None:
     q35 = advisor.resolve_model_profile("qwen3.5-397b", state_dtype="bf16")
     dec_top = constants.CORE_LIMITS.default_decode_bucket_top
     ver_top = constants.CORE_LIMITS.default_verify_bucket_top
-    dec_ok = _scope_by_name(
+    dec_ok = scope_by_name(
         advisor.evaluate_scopes(
             q35,
             advisor.WorkloadSpec(phase="decode", batch=dec_top, tp=8, ep=8),
@@ -1756,7 +1834,7 @@ def test_rows_above_default_buckets_flagged() -> None:
         ),
         "whole_step",
     )
-    dec_over = _scope_by_name(
+    dec_over = scope_by_name(
         advisor.evaluate_scopes(
             q35,
             advisor.WorkloadSpec(phase="decode", batch=dec_top + 1, tp=8, ep=8),
@@ -1764,7 +1842,7 @@ def test_rows_above_default_buckets_flagged() -> None:
         ),
         "whole_step",
     )
-    dec_capped = _scope_by_name(
+    dec_capped = scope_by_name(
         advisor.evaluate_scopes(
             q35,
             advisor.WorkloadSpec(
@@ -1782,7 +1860,7 @@ def test_rows_above_default_buckets_flagged() -> None:
     assert "row_limit_not_stated" in dec_over.blockers
     assert "row_limit_not_stated" not in dec_capped.blockers
 
-    ver_ok = _scope_by_name(
+    ver_ok = scope_by_name(
         advisor.evaluate_scopes(
             q35,
             advisor.WorkloadSpec(
@@ -1792,7 +1870,7 @@ def test_rows_above_default_buckets_flagged() -> None:
         ),
         "whole_step",
     )
-    ver_over = _scope_by_name(
+    ver_over = scope_by_name(
         advisor.evaluate_scopes(
             q35,
             advisor.WorkloadSpec(
@@ -1812,7 +1890,7 @@ def test_moe_padding_floor_and_mode_symmetry() -> None:
     q35 = advisor.resolve_model_profile("qwen3.5-397b")
     chip = advisor.resolve_chip_spec("tpu7x")
     row_tile = float(chip.matmul_row_tile(k3.expert_dtype))
-    m1 = _scope_by_name(
+    masked_batch1 = scope_by_name(
         advisor.evaluate_scopes(
             k3,
             advisor.WorkloadSpec(
@@ -1822,7 +1900,7 @@ def test_moe_padding_floor_and_mode_symmetry() -> None:
         ),
         "per_op",
     )
-    g1 = _scope_by_name(
+    grouped_batch1 = scope_by_name(
         advisor.evaluate_scopes(
             k3,
             advisor.WorkloadSpec(
@@ -1832,9 +1910,13 @@ def test_moe_padding_floor_and_mode_symmetry() -> None:
         ),
         "per_op",
     )
-    assert m1.moe_flop_factor == g1.moe_flop_factor == pytest.approx(row_tile)
+    assert (
+        masked_batch1.moe_flop_factor
+        == grouped_batch1.moe_flop_factor
+        == pytest.approx(row_tile)
+    )
 
-    per16 = _scope_by_name(
+    per16 = scope_by_name(
         advisor.evaluate_scopes(
             k3,
             advisor.WorkloadSpec(phase="decode", batch=16, tp=32, ep=32),
@@ -1844,7 +1926,7 @@ def test_moe_padding_floor_and_mode_symmetry() -> None:
     )
     assert per16.moe_flop_factor < row_tile
 
-    m64 = _scope_by_name(
+    m64 = scope_by_name(
         advisor.evaluate_scopes(
             q35,
             advisor.WorkloadSpec(
@@ -1854,7 +1936,7 @@ def test_moe_padding_floor_and_mode_symmetry() -> None:
         ),
         "whole_step",
     )
-    g64 = _scope_by_name(
+    g64 = scope_by_name(
         advisor.evaluate_scopes(
             q35,
             advisor.WorkloadSpec(
@@ -1871,9 +1953,9 @@ def test_intra_host_dp_and_block_scaled_moe_consistency() -> None:
     """Verify intra-host DP groups MoE while DCN/masked paths stay ungrouped."""
     prof = advisor.resolve_model_profile("qwen3.5-397b")
     compute_chip = dataclasses.replace(
-        advisor.resolve_chip_spec("tpu7x"), hbm_bw_bytes_per_s=_UNBOUNDED_RATE
+        advisor.resolve_chip_spec("tpu7x"), hbm_bw_bytes_per_s=UNBOUNDED_RATE
     )
-    ws_grp = _scope_by_name(
+    ws_grp = scope_by_name(
         advisor.evaluate_scopes(
             prof,
             advisor.WorkloadSpec(
@@ -1889,7 +1971,7 @@ def test_intra_host_dp_and_block_scaled_moe_consistency() -> None:
         ),
         "whole_step",
     )
-    ws_msk = _scope_by_name(
+    ws_msk = scope_by_name(
         advisor.evaluate_scopes(
             prof,
             advisor.WorkloadSpec(
@@ -1908,7 +1990,7 @@ def test_intra_host_dp_and_block_scaled_moe_consistency() -> None:
     small_ici_chip = dataclasses.replace(
         compute_chip, topologies={1: "1x1", 8: "2x2x1"}
     )
-    dcn_msk = _scope_by_name(
+    dcn_msk = scope_by_name(
         advisor.evaluate_scopes(
             prof,
             advisor.WorkloadSpec(
@@ -1924,7 +2006,7 @@ def test_intra_host_dp_and_block_scaled_moe_consistency() -> None:
         ),
         "whole_step",
     )
-    ici_multi_host = _scope_by_name(
+    ici_multi_host = scope_by_name(
         advisor.evaluate_scopes(
             prof,
             advisor.WorkloadSpec(
@@ -1953,8 +2035,8 @@ def test_intra_host_dp_and_block_scaled_moe_consistency() -> None:
         ),
         small_ici_chip,
     )
-    ws_dcn = _scope_by_name(dcn_scopes, "whole_step")
-    sl_dcn = _scope_by_name(dcn_scopes, "single_layer")
+    ws_dcn = scope_by_name(dcn_scopes, "whole_step")
+    sl_dcn = scope_by_name(dcn_scopes, "single_layer")
     assert ws_grp.moe_flop_factor == pytest.approx(2.731, abs=1e-3)
     assert ici_multi_host.moe_flop_factor == pytest.approx(2.731, abs=1e-3)
     assert ws_msk.moe_flop_factor == pytest.approx(51.882, abs=1e-3)
@@ -1993,7 +2075,7 @@ def test_in_slice_all_reduce_uses_ici_for_every_rank_count(ranks: int) -> None:
         op_overhead_us=0.0,
         dispatch_regime="zero_floor",
     )
-    whole = _scope_by_name(advisor.evaluate_scopes(attn_only, wl, chip), "whole_step")
+    whole = scope_by_name(advisor.evaluate_scopes(attn_only, wl, chip), "whole_step")
     msg_bytes = batch * attn_only.hidden_size * constants.BF16_BYTES
     vol = 2.0 * (ranks - 1) / ranks * msg_bytes
     hops = round(math.log2(ranks))
@@ -2027,9 +2109,9 @@ def test_all_to_all_fanout_capped_by_destination_groups() -> None:
     )
     chip = dataclasses.replace(
         advisor.resolve_chip_spec("tpu7x"),
-        hbm_bw_bytes_per_s=_UNBOUNDED_RATE,
-        fp8_flops_per_s=_UNBOUNDED_RATE,
-        vector_f32_ops_per_s=_UNBOUNDED_RATE,
+        hbm_bw_bytes_per_s=UNBOUNDED_RATE,
+        fp8_flops_per_s=UNBOUNDED_RATE,
+        vector_f32_ops_per_s=UNBOUNDED_RATE,
         collective_latency_s=0.0,
     )
     wl = advisor.WorkloadSpec(
@@ -2042,12 +2124,12 @@ def test_all_to_all_fanout_capped_by_destination_groups() -> None:
         moe_mode="grouped_on_chip",
         dispatch_regime="zero_floor",
     )
-    w_k10 = _scope_by_name(advisor.evaluate_scopes(base_moe, wl, chip), "whole_step")
-    w_k4 = _scope_by_name(
+    w_k10 = scope_by_name(advisor.evaluate_scopes(base_moe, wl, chip), "whole_step")
+    w_k4 = scope_by_name(
         advisor.evaluate_scopes(dataclasses.replace(base_moe, top_k=4), wl, chip),
         "whole_step",
     )
-    w_k2 = _scope_by_name(
+    w_k2 = scope_by_name(
         advisor.evaluate_scopes(dataclasses.replace(base_moe, top_k=2), wl, chip),
         "whole_step",
     )
@@ -2075,8 +2157,8 @@ def test_strict_floor_not_above_uniform_estimate() -> None:
     q35_fp32 = dataclasses.replace(q35, state_dtype="fp32")
     chip = advisor.resolve_chip_spec("tpu7x")
     wl = advisor.WorkloadSpec(phase="decode", batch=16, tp=8, ep=8)
-    whole = _scope_by_name(advisor.evaluate_scopes(q35, wl, chip), "whole_step")
-    whole_fp32 = _scope_by_name(
+    whole = scope_by_name(advisor.evaluate_scopes(q35, wl, chip), "whole_step")
+    whole_fp32 = scope_by_name(
         advisor.evaluate_scopes(q35_fp32, wl, chip), "whole_step"
     )
     assert whole.step_weight_strict_gb == pytest.approx(2.17055, abs=1e-4)
@@ -2101,8 +2183,8 @@ def test_whole_step_bound_pays_collectives_after_router() -> None:
         collective_latency_s=slow_coll_us * 1e-6,
         collective_latency_us_bracket=(slow_coll_us, slow_coll_us),
     )
-    fast = _scope_by_name(advisor.evaluate_scopes(q35, wl, chip), "whole_step")
-    slow = _scope_by_name(advisor.evaluate_scopes(q35, wl, slow_chip), "whole_step")
+    fast = scope_by_name(advisor.evaluate_scopes(q35, wl, chip), "whole_step")
+    slow = scope_by_name(advisor.evaluate_scopes(q35, wl, slow_chip), "whole_step")
     assert fast.num_vmem_splits == 1
     assert slow.num_vmem_splits == 1
     fast_core_us = fast.roof_floor_us - fast.fill_drain_us
@@ -2151,23 +2233,17 @@ def test_scope_subterms_reconstruct_roof_floor(
     """Verify chain_us with hbm_us and comm_us rebuilds every scope's roof_floor_us."""
     preset = advisor.DEPLOYMENT_PRESETS[model_slug]
     layout = preset.prefill if phase in _MIXED_PREFILL_PHASES else preset.decode
+    base_batch = 1 if phase == "prefill" else (4 if phase == "verify" else 16)
     workload = advisor.WorkloadSpec(
         phase=phase,
-        batch=1 if phase == "prefill" else (4 if phase == "verify" else 16),
+        batch=base_batch * layout.dp,
         isl=512 if phase in _MIXED_PREFILL_PHASES else 4096,
         context=4096,
         chunk_size=512 if phase in _MIXED_PREFILL_PHASES else 0,
         spec_tokens=preset.decode.spec_tokens or 3
         if phase in ("verify", "mixed")
         else 0,
-        tp=layout.tp,
-        ep=layout.ep,
-        dp=layout.dp,
-        pp=layout.pp,
-        dcp=layout.dcp,
-        pcp=layout.pcp,
-        layer_groups=layout.layer_groups,
-    )
+    ).with_layout(layout)
     for sc in advisor.evaluate_scopes(model_slug, workload, "tpu7x"):
         core_us = (
             max(sc.hbm_us, sc.chain_us + sc.comm_us)
@@ -2196,18 +2272,18 @@ def test_vector_unit_fp4_dequant_floor() -> None:
     )
     chip = dataclasses.replace(
         advisor.resolve_chip_spec("tpu7x"),
-        fp8_flops_per_s=_UNBOUNDED_RATE,
-        bf16_flops_per_s=_UNBOUNDED_RATE,
-        hbm_bw_bytes_per_s=_UNBOUNDED_RATE,
-        ici_link_bw_bytes_per_s=_UNBOUNDED_RATE,
-        ici_egress_bw_bytes_per_s=_UNBOUNDED_RATE,
+        fp8_flops_per_s=UNBOUNDED_RATE,
+        bf16_flops_per_s=UNBOUNDED_RATE,
+        hbm_bw_bytes_per_s=UNBOUNDED_RATE,
+        ici_link_bw_bytes_per_s=UNBOUNDED_RATE,
+        ici_egress_bw_bytes_per_s=UNBOUNDED_RATE,
         collective_latency_s=0.0,
         vector_f32_ops_per_s=1e12,
     )
-    whole = _scope_by_name(
+    whole = scope_by_name(
         advisor.evaluate_scopes(model_profile, workload, chip), "whole_step"
     )
-    half_rate = _scope_by_name(
+    half_rate = scope_by_name(
         advisor.evaluate_scopes(
             model_profile,
             workload,
@@ -2215,7 +2291,7 @@ def test_vector_unit_fp4_dequant_floor() -> None:
         ),
         "whole_step",
     )
-    derated = _scope_by_name(
+    derated = scope_by_name(
         advisor.evaluate_scopes(
             model_profile,
             dataclasses.replace(
@@ -2245,8 +2321,8 @@ def test_mixed_precision_attention_qk_pv_executes_at_bf16_peak() -> None:
     """Verify attention QK^T/PV runs at bf16_peak whenever act or kv dtype is BF16."""
     chip = dataclasses.replace(
         advisor.resolve_chip_spec("tpu7x"),
-        hbm_bw_bytes_per_s=_UNBOUNDED_RATE,
-        vector_f32_ops_per_s=_UNBOUNDED_RATE,
+        hbm_bw_bytes_per_s=UNBOUNDED_RATE,
+        vector_f32_ops_per_s=UNBOUNDED_RATE,
     )
     wl_prefill = advisor.WorkloadSpec(
         phase="prefill",
@@ -2267,16 +2343,16 @@ def test_mixed_precision_attention_qk_pv_executes_at_bf16_peak() -> None:
     )
     fp8_act_bf16_kv = dataclasses.replace(all_fp8, kv_dtype="bf16")
 
-    c_mixed = _scope_by_name(
+    c_mixed = scope_by_name(
         advisor.evaluate_scopes(base, wl_prefill, chip), "per_op"
     ).compute_us
-    c_bf16_kv = _scope_by_name(
+    c_bf16_kv = scope_by_name(
         advisor.evaluate_scopes(bf16_kv, wl_prefill, chip), "per_op"
     ).compute_us
-    c_all_fp8 = _scope_by_name(
+    c_all_fp8 = scope_by_name(
         advisor.evaluate_scopes(all_fp8, wl_prefill, chip), "per_op"
     ).compute_us
-    c_fp8_mixed_kv = _scope_by_name(
+    c_fp8_mixed_kv = scope_by_name(
         advisor.evaluate_scopes(fp8_act_bf16_kv, wl_prefill, chip), "per_op"
     ).compute_us
     assert c_mixed == pytest.approx(c_bf16_kv, abs=_REPORT_ROUND_TOL_US)
@@ -2287,9 +2363,9 @@ def test_subchannel_quantization_vector_bottleneck() -> None:
     """Verify subchannel block_k < 512 matches Strategy B at small T."""
     chip = dataclasses.replace(
         advisor.resolve_chip_spec("tpu7x"),
-        hbm_bw_bytes_per_s=_UNBOUNDED_RATE,
-        fp8_flops_per_s=_UNBOUNDED_RATE,
-        bf16_flops_per_s=_UNBOUNDED_RATE,
+        hbm_bw_bytes_per_s=UNBOUNDED_RATE,
+        fp8_flops_per_s=UNBOUNDED_RATE,
+        bf16_flops_per_s=UNBOUNDED_RATE,
         vector_f32_ops_per_s=1e11,
     )
     wl = advisor.WorkloadSpec(
@@ -2318,16 +2394,16 @@ def test_subchannel_quantization_vector_bottleneck() -> None:
             weight_block_k=128,
         )
     )
-    c_128 = _scope_by_name(
+    c_128 = scope_by_name(
         advisor.evaluate_scopes(dense_small, wl, chip), "per_op"
     ).compute_us
-    c_0 = _scope_by_name(
+    c_0 = scope_by_name(
         advisor.evaluate_scopes(
             dataclasses.replace(dense_small, weight_block_k=0), wl, chip
         ),
         "per_op",
     ).compute_us
-    c_512 = _scope_by_name(
+    c_512 = scope_by_name(
         advisor.evaluate_scopes(
             dataclasses.replace(dense_small, weight_block_k=512), wl, chip
         ),
@@ -2351,10 +2427,10 @@ def test_subchannel_quantization_vector_bottleneck() -> None:
         dense_small, weight_dtype="bf16", kv_dtype="bf16"
     )
     bf16_unblocked = dataclasses.replace(bf16_blocked, weight_block_k=0)
-    assert _scope_by_name(
+    assert scope_by_name(
         advisor.evaluate_scopes(bf16_blocked, wl, chip), "per_op"
     ).compute_us == pytest.approx(
-        _scope_by_name(
+        scope_by_name(
             advisor.evaluate_scopes(bf16_unblocked, wl, chip), "per_op"
         ).compute_us,
         abs=_REPORT_ROUND_TOL_US,
@@ -2365,9 +2441,9 @@ def test_dense_subchannel_dequant_caps_by_strategy_a() -> None:
     """Verify dense subchannel dequant uses min(Strategy A, Strategy B) per op."""
     chip = dataclasses.replace(
         advisor.resolve_chip_spec("tpu7x"),
-        hbm_bw_bytes_per_s=_UNBOUNDED_RATE,
-        fp8_flops_per_s=_UNBOUNDED_RATE,
-        bf16_flops_per_s=_UNBOUNDED_RATE,
+        hbm_bw_bytes_per_s=UNBOUNDED_RATE,
+        fp8_flops_per_s=UNBOUNDED_RATE,
+        bf16_flops_per_s=UNBOUNDED_RATE,
         vector_f32_ops_per_s=1e11,
     )
     wl = advisor.WorkloadSpec(
@@ -2396,10 +2472,10 @@ def test_dense_subchannel_dequant_caps_by_strategy_a() -> None:
             weight_block_k=128,
         )
     )
-    c_128 = _scope_by_name(
+    c_128 = scope_by_name(
         advisor.evaluate_scopes(dense_small, wl, chip), "per_op"
     ).compute_us
-    c_0 = _scope_by_name(
+    c_0 = scope_by_name(
         advisor.evaluate_scopes(
             dataclasses.replace(dense_small, weight_block_k=0), wl, chip
         ),
@@ -2468,11 +2544,11 @@ def test_subchannel_dequant_time_helper_parity_across_dense_and_moe() -> None:
     k3 = advisor.resolve_model_profile("kimi-k3")
     chip = dataclasses.replace(
         advisor.resolve_chip_spec("tpu7x"),
-        hbm_bw_bytes_per_s=_UNBOUNDED_RATE,
-        bf16_flops_per_s=_UNBOUNDED_RATE,
-        fp8_flops_per_s=_UNBOUNDED_RATE,
-        ici_link_bw_bytes_per_s=_UNBOUNDED_RATE,
-        ici_egress_bw_bytes_per_s=_UNBOUNDED_RATE,
+        hbm_bw_bytes_per_s=UNBOUNDED_RATE,
+        bf16_flops_per_s=UNBOUNDED_RATE,
+        fp8_flops_per_s=UNBOUNDED_RATE,
+        ici_link_bw_bytes_per_s=UNBOUNDED_RATE,
+        ici_egress_bw_bytes_per_s=UNBOUNDED_RATE,
         collective_latency_s=0.0,
     )
     wl_moe = advisor.WorkloadSpec(
@@ -2483,8 +2559,8 @@ def test_subchannel_dequant_time_helper_parity_across_dense_and_moe() -> None:
         op_overhead_us=0.0,
         dispatch_regime="zero_floor",
     )
-    with_exp = _scope_by_name(advisor.evaluate_scopes(k3, wl_moe, chip), "per_op")
-    no_exp = _scope_by_name(
+    with_exp = scope_by_name(advisor.evaluate_scopes(k3, wl_moe, chip), "per_op")
+    no_exp = scope_by_name(
         advisor.evaluate_scopes(
             dataclasses.replace(k3, expert_weight_block_k=0), wl_moe, chip
         ),
@@ -2558,13 +2634,13 @@ def test_glm52_dsa_stage_prices_dense_subchannel_dequant() -> None:
         dsa_chip = dataclasses.replace(
             tpu_chip,
             hbm_bw_bytes_per_s=dsa_hbm_bw,
-            bf16_flops_per_s=_UNBOUNDED_RATE,
-            fp8_flops_per_s=_UNBOUNDED_RATE,
-            ici_link_bw_bytes_per_s=_UNBOUNDED_RATE,
-            ici_egress_bw_bytes_per_s=_UNBOUNDED_RATE,
+            bf16_flops_per_s=UNBOUNDED_RATE,
+            fp8_flops_per_s=UNBOUNDED_RATE,
+            ici_link_bw_bytes_per_s=UNBOUNDED_RATE,
+            ici_egress_bw_bytes_per_s=UNBOUNDED_RATE,
             collective_latency_s=0.0,
         )
-        vec_chip = dataclasses.replace(dsa_chip, hbm_bw_bytes_per_s=_UNBOUNDED_RATE)
+        vec_chip = dataclasses.replace(dsa_chip, hbm_bw_bytes_per_s=UNBOUNDED_RATE)
         strat_a_s = ctx_128.base_dense_params / (
             constants.VECTOR_MAX_ELEMENTS_PER_WORD * tpu_chip.vector_f32_ops_per_s
         )
@@ -2587,18 +2663,18 @@ def test_glm52_dsa_stage_prices_dense_subchannel_dequant() -> None:
             strict=False,
         )
         assert expected_floor_s == pytest.approx(expected_helper_s, rel=1e-12)
-        dsa_128 = _scope_by_name(
+        dsa_128 = scope_by_name(
             advisor.evaluate_scopes(glm_128, wl, dsa_chip), "per_op"
         )
-        dsa_0 = _scope_by_name(advisor.evaluate_scopes(glm_0, wl, dsa_chip), "per_op")
+        dsa_0 = scope_by_name(advisor.evaluate_scopes(glm_0, wl, dsa_chip), "per_op")
         assert dsa_128.chain_us > dsa_128.compute_us
         assert dsa_128.chain_us - dsa_0.chain_us == pytest.approx(
             expected_floor_s * 1e6, abs=_REPORT_ROUND_TOL_US
         )
-        vec_128 = _scope_by_name(
+        vec_128 = scope_by_name(
             advisor.evaluate_scopes(glm_128, wl, vec_chip), "per_op"
         )
-        vec_0 = _scope_by_name(advisor.evaluate_scopes(glm_0, wl, vec_chip), "per_op")
+        vec_0 = scope_by_name(advisor.evaluate_scopes(glm_0, wl, vec_chip), "per_op")
         assert vec_128.binding_unit == "vector"
         assert vec_128.step_achievable_us - vec_0.step_achievable_us == pytest.approx(
             expected_ach_s * 1e6, abs=_REPORT_ROUND_TOL_US
@@ -2644,17 +2720,17 @@ def test_glm52_dsa_stage_prices_dense_subchannel_dequant() -> None:
     mxu_rate = ctx_flip.flops_dense / (base_vec_s + 0.5 * sub_s)
     flip_chip = dataclasses.replace(
         tpu_chip,
-        hbm_bw_bytes_per_s=_UNBOUNDED_RATE,
+        hbm_bw_bytes_per_s=UNBOUNDED_RATE,
         fp8_flops_per_s=mxu_rate,
         bf16_flops_per_s=mxu_rate,
-        ici_link_bw_bytes_per_s=_UNBOUNDED_RATE,
-        ici_egress_bw_bytes_per_s=_UNBOUNDED_RATE,
+        ici_link_bw_bytes_per_s=UNBOUNDED_RATE,
+        ici_egress_bw_bytes_per_s=UNBOUNDED_RATE,
         collective_latency_s=0.0,
     )
-    flip_0 = _scope_by_name(
+    flip_0 = scope_by_name(
         advisor.evaluate_scopes(glm_0_nomoe, flip_wl, flip_chip), "per_op"
     )
-    flip_128 = _scope_by_name(
+    flip_128 = scope_by_name(
         advisor.evaluate_scopes(glm_128_nomoe, flip_wl, flip_chip), "per_op"
     )
     assert flip_0.binding_unit == "matmul"
@@ -2681,12 +2757,12 @@ def test_strict_vector_floor_uses_packed_element_rate() -> None:
     )
     vec_chip = dataclasses.replace(
         advisor.resolve_chip_spec("tpu7x"),
-        hbm_bw_bytes_per_s=_UNBOUNDED_RATE,
-        fp8_flops_per_s=_UNBOUNDED_RATE,
-        bf16_flops_per_s=_UNBOUNDED_RATE,
+        hbm_bw_bytes_per_s=UNBOUNDED_RATE,
+        fp8_flops_per_s=UNBOUNDED_RATE,
+        bf16_flops_per_s=UNBOUNDED_RATE,
         vector_f32_ops_per_s=1e11,
     )
-    whole = _scope_by_name(
+    whole = scope_by_name(
         advisor.evaluate_scopes(
             dense_prof,
             advisor.WorkloadSpec(
@@ -2785,7 +2861,7 @@ def test_per_op_achievable_prices_operator_kernel_boundaries() -> None:
     """Verify per_op ops_per_step equals 2 * num_layers and prices launch gaps."""
     q35 = advisor.resolve_model_profile("qwen3.5-397b")
     gap_us = 2.0
-    per_op = _scope_by_name(
+    per_op = scope_by_name(
         advisor.evaluate_scopes(
             q35,
             advisor.WorkloadSpec(
@@ -2825,8 +2901,8 @@ def test_host_head_defaults_zero_and_computes_break_even_delta() -> None:
         dispatch_regime="zero_floor",
     )
     def_scopes = advisor.evaluate_scopes("qwen3.5-397b", split_wl, "tpu7x")
-    per_op_def = _scope_by_name(def_scopes, "per_op")
-    whole_def = _scope_by_name(def_scopes, "whole_step")
+    per_op_def = scope_by_name(def_scopes, "per_op")
+    whole_def = scope_by_name(def_scopes, "whole_step")
     assert per_op_def.host_head_us == 0.0
     assert whole_def.host_head_us == 0.0
     assert whole_def.step_bound_us > per_op_def.step_bound_us
@@ -2841,8 +2917,8 @@ def test_host_head_defaults_zero_and_computes_break_even_delta() -> None:
         host_head_explicit=True,
     )
     eq_scopes = advisor.evaluate_scopes("qwen3.5-397b", eq_wl, "tpu7x")
-    whole_eq = _scope_by_name(eq_scopes, "whole_step")
-    per_op_eq = _scope_by_name(eq_scopes, "per_op")
+    whole_eq = scope_by_name(eq_scopes, "whole_step")
+    per_op_eq = scope_by_name(eq_scopes, "per_op")
     assert whole_eq.host_head_us == pytest.approx(fused_head_us, abs=1e-6)
     assert whole_eq.step_bound_us == pytest.approx(
         per_op_eq.step_bound_us, abs=_REPORT_ROUND_TOL_US
@@ -2881,12 +2957,8 @@ def test_floors_use_low_band_factors_and_exclude_first_slot_hbm() -> None:
         ring_plan=lo_slot,
     )
     wl_hi = dataclasses.replace(wl_lo, ring_plan=hi_slot)
-    w_lo = _scope_by_name(
-        advisor.evaluate_scopes(small_prof, wl_lo, chip), "whole_step"
-    )
-    w_hi = _scope_by_name(
-        advisor.evaluate_scopes(small_prof, wl_hi, chip), "whole_step"
-    )
+    w_lo = scope_by_name(advisor.evaluate_scopes(small_prof, wl_lo, chip), "whole_step")
+    w_hi = scope_by_name(advisor.evaluate_scopes(small_prof, wl_hi, chip), "whole_step")
     assert w_lo.fill_drain_us == 0.0
     assert w_lo.step_bound_us == w_hi.step_bound_us
     boundary_count = w_lo.ops_per_step - 1
@@ -2902,10 +2974,10 @@ def test_prefill_attention_flops_scale_linearly_with_batch() -> None:
     q35 = advisor.resolve_model_profile("qwen3.5-397b")
     compute_chip = dataclasses.replace(
         advisor.resolve_chip_spec("tpu7x"),
-        hbm_bw_bytes_per_s=_UNBOUNDED_RATE,
-        vector_f32_ops_per_s=_UNBOUNDED_RATE,
-        ici_link_bw_bytes_per_s=_UNBOUNDED_RATE,
-        ici_egress_bw_bytes_per_s=_UNBOUNDED_RATE,
+        hbm_bw_bytes_per_s=UNBOUNDED_RATE,
+        vector_f32_ops_per_s=UNBOUNDED_RATE,
+        ici_link_bw_bytes_per_s=UNBOUNDED_RATE,
+        ici_egress_bw_bytes_per_s=UNBOUNDED_RATE,
         collective_latency_s=0.0,
     )
     wl_b1 = advisor.WorkloadSpec(
@@ -2918,31 +2990,33 @@ def test_prefill_attention_flops_scale_linearly_with_batch() -> None:
         dispatch_regime="zero_floor",
         efficiency=advisor.EfficiencySpec(1.0, 1.0, 1.0, 1.0),
     )
-    p4 = _scope_by_name(
+    qwen_batch4 = scope_by_name(
         advisor.evaluate_scopes(q35, dataclasses.replace(wl_b1, batch=4), compute_chip),
         "per_op",
     )
-    p16 = _scope_by_name(
+    p16 = scope_by_name(
         advisor.evaluate_scopes(
             q35, dataclasses.replace(wl_b1, batch=16), compute_chip
         ),
         "per_op",
     )
-    assert p4.moe_flop_factor == p16.moe_flop_factor == 1.0
-    assert p16.compute_us == pytest.approx(4.0 * p4.compute_us, abs=0.1)
+    assert qwen_batch4.moe_flop_factor == p16.moe_flop_factor == 1.0
+    assert p16.compute_us == pytest.approx(4.0 * qwen_batch4.compute_us, abs=0.1)
 
     dense_prof, dense_wl = _single_layer_profile("gqa")
     dense_prefill = dataclasses.replace(dense_wl, phase="prefill", isl=2048, tp=1)
-    d1 = _scope_by_name(
+    dense_batch1 = scope_by_name(
         advisor.evaluate_scopes(dense_prof, dense_prefill, compute_chip), "per_op"
     )
-    d4 = _scope_by_name(
+    dense_batch4 = scope_by_name(
         advisor.evaluate_scopes(
             dense_prof, dataclasses.replace(dense_prefill, batch=4), compute_chip
         ),
         "per_op",
     )
-    assert d4.compute_us == pytest.approx(4.0 * d1.compute_us, abs=_REPORT_ROUND_TOL_US)
+    assert dense_batch4.compute_us == pytest.approx(
+        4.0 * dense_batch1.compute_us, abs=_REPORT_ROUND_TOL_US
+    )
 
 
 def test_kimi_k3_non_dsa_mla_dcp_gather_uses_absorbed_widths() -> None:
@@ -2960,10 +3034,8 @@ def test_kimi_k3_non_dsa_mla_dcp_gather_uses_absorbed_widths() -> None:
         dispatch_regime="zero_floor",
     )
     wl_dcp1 = dataclasses.replace(wl_dcp32, dcp=1)
-    whole_d32 = _scope_by_name(
-        advisor.evaluate_scopes(k3, wl_dcp32, chip), "whole_step"
-    )
-    whole_d1 = _scope_by_name(advisor.evaluate_scopes(k3, wl_dcp1, chip), "whole_step")
+    whole_d32 = scope_by_name(advisor.evaluate_scopes(k3, wl_dcp32, chip), "whole_step")
+    whole_d1 = scope_by_name(advisor.evaluate_scopes(k3, wl_dcp1, chip), "whole_step")
     absorbed_bytes_per_head_tok = constants.BF16_BYTES * (
         k3.kv_lora_rank + k3.qk_rope_head_dim
     ) + constants.FP32_BYTES * (k3.kv_lora_rank + constants.LSE_SCALARS_PER_HEAD)
@@ -3011,37 +3083,35 @@ def test_pcp_sharding_kv_scaling_and_attention_conservation() -> None:
     )
     wl_pcp32 = dataclasses.replace(wl_pcp1, pcp=32)
     assert "hbm_pool_overflow" not in _validate_workload(k3, chip, wl_pcp32)
-    k3_c1 = _scope_by_name(advisor.evaluate_scopes(k3, wl_pcp1, chip), "per_op")
-    k3_c32 = _scope_by_name(advisor.evaluate_scopes(k3, wl_pcp32, chip), "per_op")
+    k3_c1 = scope_by_name(advisor.evaluate_scopes(k3, wl_pcp1, chip), "per_op")
+    k3_c32 = scope_by_name(advisor.evaluate_scopes(k3, wl_pcp32, chip), "per_op")
     assert _non_weight_hbm_us(k3_c32, chip) * 32.0 == pytest.approx(
         _non_weight_hbm_us(k3_c1, chip), rel=0.05
     )
     k3_nomoe = dataclasses.replace(k3, num_moe_layers=0)
-    k3_nm1 = _scope_by_name(advisor.evaluate_scopes(k3_nomoe, wl_pcp1, chip), "per_op")
-    k3_nm32 = _scope_by_name(
-        advisor.evaluate_scopes(k3_nomoe, wl_pcp32, chip), "per_op"
-    )
+    k3_nm1 = scope_by_name(advisor.evaluate_scopes(k3_nomoe, wl_pcp1, chip), "per_op")
+    k3_nm32 = scope_by_name(advisor.evaluate_scopes(k3_nomoe, wl_pcp32, chip), "per_op")
     assert k3_nm32.compute_us * 32.0 == pytest.approx(k3_nm1.compute_us, rel=1e-3)
 
     glm_base = advisor.WorkloadSpec(phase="prefill", batch=1, isl=4096, tp=16, ep=16)
-    g1 = _scope_by_name(advisor.evaluate_scopes(glm, glm_base, chip), "per_op")
+    g1 = scope_by_name(advisor.evaluate_scopes(glm, glm_base, chip), "per_op")
     glm_nomoe = dataclasses.replace(glm, num_moe_layers=0, weight_block_k=0)
-    gnm1 = _scope_by_name(advisor.evaluate_scopes(glm_nomoe, glm_base, chip), "per_op")
+    gnm1 = scope_by_name(advisor.evaluate_scopes(glm_nomoe, glm_base, chip), "per_op")
     for pcp_factor in (4, 16):
-        gp = _scope_by_name(
+        glm_pcp_scaled = scope_by_name(
             advisor.evaluate_scopes(
                 glm, dataclasses.replace(glm_base, pcp=pcp_factor), chip
             ),
             "per_op",
         )
-        gnmp = _scope_by_name(
+        gnmp = scope_by_name(
             advisor.evaluate_scopes(
                 glm_nomoe, dataclasses.replace(glm_base, pcp=pcp_factor), chip
             ),
             "per_op",
         )
         assert gnmp.compute_us == pytest.approx(gnm1.compute_us / pcp_factor, rel=0.01)
-        assert _non_weight_hbm_us(gp, chip) == pytest.approx(
+        assert _non_weight_hbm_us(glm_pcp_scaled, chip) == pytest.approx(
             _non_weight_hbm_us(g1, chip) / pcp_factor, rel=0.01
         )
 
@@ -3058,7 +3128,7 @@ def test_evaluate_scopes_applies_calibrated_launch_gap_priors() -> None:
         },
         chip_name="tpu7x",
     )
-    per_op = _scope_by_name(
+    per_op = scope_by_name(
         advisor.evaluate_scopes(q35, wl, "tpu7x", measurements=meas), "per_op"
     )
     assert per_op.launch_us == pytest.approx(per_op.ops_per_step * 3.5)
@@ -3086,7 +3156,7 @@ def test_evaluate_scopes_applies_measurements_ring_plan() -> None:
         q35, dataclasses.replace(wl, ring_plan=custom_ring), chip
     )
     assert from_meas == from_explicit
-    whole_meas = _scope_by_name(from_meas, "whole_step")
+    whole_meas = scope_by_name(from_meas, "whole_step")
     assert whole_meas.selected_dense_slots == custom_ring.dense_slots
     assert whole_meas.selected_expert_slots == custom_ring.expert_slots
 
@@ -3098,22 +3168,18 @@ def test_tiled_fused_scope_attributes_collectives_and_binding_unit(
     """Verify tiled fused scopes expose comm_us and classify collective binding."""
     preset = advisor.DEPLOYMENT_PRESETS[model_slug]
     layout = preset.decode
-    wl = advisor.WorkloadSpec(
-        phase="mixed",
-        batch=16,
-        isl=4096,
-        chunk_size=1024,
-        tp=layout.tp,
-        ep=layout.ep,
-        dp=layout.dp,
-        pp=layout.pp,
-        dcp=layout.dcp,
-        pcp=layout.pcp,
-        layer_groups=layout.layer_groups,
+    workload = dataclasses.replace(
+        advisor.WorkloadSpec(
+            phase="mixed",
+            batch=16,
+            isl=4096,
+            chunk_size=1024,
+        ).with_layout(layout),
+        spec_tokens=0,
     )
-    scopes = advisor.evaluate_scopes(model_slug, wl, "tpu7x")
-    single = _scope_by_name(scopes, "single_layer")
-    whole = _scope_by_name(scopes, "whole_step")
+    scopes = advisor.evaluate_scopes(model_slug, workload, "tpu7x")
+    single = scope_by_name(scopes, "single_layer")
+    whole = scope_by_name(scopes, "whole_step")
     assert whole.num_vmem_splits > 1
     assert single.comm_us > 0.0
     assert whole.comm_us == pytest.approx(single.comm_us, abs=_REPORT_ROUND_TOL_US)
@@ -3140,7 +3206,7 @@ def test_glm52_dsa_prefill_continuous_across_topk_and_blocked() -> None:
         isl: int, pcp: int = 1, target_chip: advisor.ChipSpec = chip
     ) -> advisor.ScopeEstimate:
         """Evaluate GLM-5.2 per_op prefill estimate at `isl` and `pcp`."""
-        return _scope_by_name(
+        return scope_by_name(
             advisor.evaluate_scopes(
                 glm, dataclasses.replace(base_wl, isl=isl, pcp=pcp), target_chip
             ),
@@ -3160,7 +3226,7 @@ def test_glm52_dsa_prefill_continuous_across_topk_and_blocked() -> None:
     assert p_8192.hbm_us < p_4096.hbm_us * 4.0
 
     base_non_weight_hbm = _non_weight_hbm_us(p_4096, chip)
-    p4_pcp = _scope_by_name(
+    p4_pcp = scope_by_name(
         advisor.evaluate_scopes(
             glm, dataclasses.replace(base_wl, isl=4096, pcp=4), chip
         ),
@@ -3177,7 +3243,7 @@ def test_glm52_dsa_prefill_continuous_across_topk_and_blocked() -> None:
             base_non_weight_hbm / pcp_deg, rel=0.01
         )
     glm_nomoe = dataclasses.replace(glm, num_moe_layers=0, weight_block_k=0)
-    nomoe_4096 = _scope_by_name(
+    nomoe_4096 = scope_by_name(
         advisor.evaluate_scopes(
             glm_nomoe, dataclasses.replace(base_wl, isl=4096, pcp=1), chip
         ),
@@ -3185,26 +3251,26 @@ def test_glm52_dsa_prefill_continuous_across_topk_and_blocked() -> None:
     )
     glm_nomoe_blocked = dataclasses.replace(glm, num_moe_layers=0)
     vec_chip = dataclasses.replace(
-        chip, bf16_flops_per_s=_UNBOUNDED_RATE, fp8_flops_per_s=_UNBOUNDED_RATE
+        chip, bf16_flops_per_s=UNBOUNDED_RATE, fp8_flops_per_s=UNBOUNDED_RATE
     )
     for pcp_deg in (4, 16):
         scaled_wl = dataclasses.replace(base_wl, isl=4096, pcp=pcp_deg)
-        nomoe_scaled = _scope_by_name(
+        nomoe_scaled = scope_by_name(
             advisor.evaluate_scopes(glm_nomoe, scaled_wl, chip),
             "per_op",
         )
         assert nomoe_scaled.compute_us == pytest.approx(
             nomoe_4096.compute_us / pcp_deg, rel=0.01
         )
-        blocked_scaled = _scope_by_name(
+        blocked_scaled = scope_by_name(
             advisor.evaluate_scopes(glm_nomoe_blocked, scaled_wl, chip),
             "per_op",
         )
-        nomoe_vec = _scope_by_name(
+        nomoe_vec = scope_by_name(
             advisor.evaluate_scopes(glm_nomoe, scaled_wl, vec_chip),
             "per_op",
         )
-        blocked_vec = _scope_by_name(
+        blocked_vec = scope_by_name(
             advisor.evaluate_scopes(glm_nomoe_blocked, scaled_wl, vec_chip),
             "per_op",
         )
@@ -3262,8 +3328,8 @@ def test_calibrated_measured_ar_preserves_band_order_and_split_scaling() -> None
             chip_name="tpu7x",
         )
         scopes = advisor.evaluate_scopes(k3, wl, "tpu7x", measurements=meas)
-        per_op = _scope_by_name(scopes, "per_op")
-        whole = _scope_by_name(scopes, "whole_step")
+        per_op = scope_by_name(scopes, "per_op")
+        whole = scope_by_name(scopes, "whole_step")
         assert whole.num_vmem_splits > 1
         for est in scopes:
             assert est.step_floor_strict_us <= est.step_bound_us + _REPORT_ROUND_TOL_US
@@ -3365,7 +3431,7 @@ def test_microbatched_host_head_reclassifies_binding_unit() -> None:
         max_rows_per_call=32,
         host_head_fused_us=whole.roof_floor_us * 2.0,
     )
-    host_whole = _scope_by_name(
+    host_whole = scope_by_name(
         advisor.evaluate_scopes("qwen3.5-397b", wl, "tpu7x"), "whole_step"
     )
     assert host_whole.binding_unit == "host"
@@ -3400,9 +3466,9 @@ def test_tiled_moe_padding_consistent_across_tiled_scopes() -> None:
         phase="prefill", batch=16, isl=4096, tp=1, ep=1, dp=1, pp=8
     )
     scopes = advisor.evaluate_scopes("qwen3.5-397b", wl, "tpu7x")
-    single = _scope_by_name(scopes, "single_layer")
-    group = _scope_by_name(scopes, "layer_group")
-    whole = _scope_by_name(scopes, "whole_step")
+    single = scope_by_name(scopes, "single_layer")
+    group = scope_by_name(scopes, "layer_group")
+    whole = scope_by_name(scopes, "whole_step")
     assert single.num_vmem_splits == whole.num_vmem_splits > 1
     assert whole.moe_flop_factor == pytest.approx(single.moe_flop_factor, rel=1e-6)
     assert group.moe_flop_factor == pytest.approx(single.moe_flop_factor, rel=1e-6)
@@ -3424,11 +3490,11 @@ def test_pcp_dcp_coupling_and_chunked_prefill_kv_reads() -> None:
         base = advisor.WorkloadSpec(
             phase="prefill", batch=batch, isl=4096, chunk_size=1024, tp=8, ep=8
         )
-        lo = _scope_by_name(
+        lo = scope_by_name(
             advisor.evaluate_scopes(q35, dataclasses.replace(base, context=1024), chip),
             "per_op",
         )
-        hi = _scope_by_name(
+        hi = scope_by_name(
             advisor.evaluate_scopes(
                 q35, dataclasses.replace(base, context=32768), chip
             ),
@@ -3448,8 +3514,8 @@ def test_single_core_boundary_fill_drain_has_zero_collective_hops() -> None:
     wl = advisor.WorkloadSpec(phase="decode", batch=4, tp=1, ep=1, dp=1, pp=1)
     lo_chip = dataclasses.replace(base_chip, collective_latency_s=1e-6)
     hi_chip = dataclasses.replace(base_chip, collective_latency_s=1e-4)
-    w_lo = _scope_by_name(advisor.evaluate_scopes(q35, wl, lo_chip), "whole_step")
-    w_hi = _scope_by_name(advisor.evaluate_scopes(q35, wl, hi_chip), "whole_step")
+    w_lo = scope_by_name(advisor.evaluate_scopes(q35, wl, lo_chip), "whole_step")
+    w_hi = scope_by_name(advisor.evaluate_scopes(q35, wl, hi_chip), "whole_step")
     assert w_lo.step_upper_us == pytest.approx(
         w_hi.step_upper_us, abs=_REPORT_ROUND_TOL_US
     )
@@ -3466,6 +3532,9 @@ def case_layouts(slug: str, phase: str) -> tuple[tuple[str, dict[str, int]], ...
     """
     preset = advisor.DEPLOYMENT_PRESETS[slug]
     layout = preset.prefill if phase in _MIXED_PREFILL_PHASES else preset.decode
+    tp_ep_layout = minimal_valid_core_layout(
+        preset.decode, max_rank=max(preset.decode.tp, preset.decode.ep)
+    )
     return (
         (
             "preset",
@@ -3482,9 +3551,9 @@ def case_layouts(slug: str, phase: str) -> tuple[tuple[str, dict[str, int]], ...
         (
             "tp_ep_only",
             {
-                "tp": preset.decode.tp,
-                "ep": preset.decode.ep,
-                "dp": 1,
+                "tp": tp_ep_layout.tp,
+                "ep": tp_ep_layout.ep,
+                "dp": tp_ep_layout.dp,
                 "pp": 1,
                 "dcp": 1,
                 "pcp": 1,
@@ -3812,7 +3881,7 @@ def _check_scaled_per_op(
     checks = (
         ("compute_us", (scale + 1) * ROUND_HALF_UNIT_US),
         ("hbm_us", (scale + 1) * ROUND_HALF_UNIT_US),
-        ("step_weight_gb", (scale + 1) * ROUND_HALF_UNIT_GB),
+        ("step_weight_gb", (scale + 1) * ROUND_HALF_UNIT_WEIGHT_GB),
     )
     issues: list[str] = []
     for field_name, tol_bound in checks:
@@ -3826,6 +3895,21 @@ def _check_scaled_per_op(
     return issues
 
 
+def _strip_non_homogeneous_primitives(
+    profile: advisor.ModelProfile,
+) -> advisor.ModelProfile:
+    """Clear fixed per-stack metadata so homogeneous layer scaling holds linearly."""
+    hyper_connection = (
+        dataclasses.replace(profile.hyper_connection, has_final_mixer=False)
+        if profile.hyper_connection is not None
+        else None
+    )
+    return dataclasses.replace(
+        profile,
+        hyper_connection=hyper_connection,
+    )
+
+
 def _check_gcd_scaling_for_preset(
     slug: str,
     profile: advisor.ModelProfile,
@@ -3836,21 +3920,23 @@ def _check_gcd_scaling_for_preset(
     Returns:
         List of gcd-unit scaling violations.
     """
+    homogeneous_profile = _strip_non_homogeneous_primitives(profile)
     counts: dict[str, int] = {
-        "num_layers": profile.num_layers,
-        "num_linear_layers": profile.num_linear_layers,
-        "num_attention_layers": profile.num_attention_layers,
-        "num_indexer_layers": profile.num_indexer_layers,
+        "num_layers": homogeneous_profile.num_layers,
+        "num_linear_layers": homogeneous_profile.num_linear_layers,
+        "num_attention_layers": homogeneous_profile.num_attention_layers,
+        "num_indexer_layers": homogeneous_profile.num_indexer_layers,
     }
-    if profile.num_moe_layers > 0:
-        counts["num_moe_layers"] = profile.num_moe_layers
+    if homogeneous_profile.num_moe_layers > 0:
+        counts["num_moe_layers"] = homogeneous_profile.num_moe_layers
     layer_gcd = 0
     for count in counts.values():
         layer_gcd = math.gcd(layer_gcd, count)
     if layer_gcd <= 1:
         return []
     unit_profile = dataclasses.replace(
-        profile, **{name: val // layer_gcd for name, val in counts.items()}
+        homogeneous_profile,
+        **{name: val // layer_gcd for name, val in counts.items()},
     )
     issues: list[str] = []
     for phase in CASE_PHASES:
@@ -3858,11 +3944,11 @@ def _check_gcd_scaling_for_preset(
             if axes["pp"] != 1:
                 continue
             wl = case_workload(phase, axes)
-            unit_est = _scope_by_name(
+            unit_est = scope_by_name(
                 advisor.evaluate_scopes(unit_profile, wl, default_chip), "per_op"
             )
-            full_est = _scope_by_name(
-                advisor.evaluate_scopes(profile, wl, default_chip), "per_op"
+            full_est = scope_by_name(
+                advisor.evaluate_scopes(homogeneous_profile, wl, default_chip), "per_op"
             )
             issues.extend(
                 _check_scaled_per_op(
@@ -3882,8 +3968,9 @@ def _check_one_layer_anchor_for_preset(
     Returns:
         List of 1-layer anchor scaling violations.
     """
+    homogeneous_profile = _strip_non_homogeneous_primitives(profile)
     kinds: list[tuple[str, dict[str, int]]] = []
-    if profile.num_linear_layers > 0:
+    if homogeneous_profile.num_linear_layers > 0:
         kinds.append(
             (
                 "linear",
@@ -3894,36 +3981,40 @@ def _check_one_layer_anchor_for_preset(
                 },
             )
         )
-    if profile.num_attention_layers > 0:
+    if homogeneous_profile.num_attention_layers > 0:
         kinds.append(
             (
                 "attention",
                 {
                     "num_linear_layers": 0,
                     "num_attention_layers": 1,
-                    "num_indexer_layers": 1 if profile.num_indexer_layers > 0 else 0,
+                    "num_indexer_layers": 1
+                    if homogeneous_profile.num_indexer_layers > 0
+                    else 0,
                 },
             )
         )
-    layer_count = profile.num_layers
+    layer_count = homogeneous_profile.num_layers
     issues: list[str] = []
     for phase in ("decode", "prefill"):
         tp_ep_axes = dict(case_layouts(slug, phase))["tp_ep_only"]
         wl = case_workload(phase, tp_ep_axes)
         for kind_name, base_fields in kinds:
             one_fields = dict(base_fields)
-            if profile.num_moe_layers != 0:
+            if homogeneous_profile.num_moe_layers != 0:
                 one_fields["num_moe_layers"] = 1
-            one_prof = dataclasses.replace(profile, num_layers=1, **one_fields)
+            one_prof = dataclasses.replace(
+                homogeneous_profile, num_layers=1, **one_fields
+            )
             stack_prof = dataclasses.replace(
-                profile,
+                homogeneous_profile,
                 num_layers=layer_count,
                 **{name: val * layer_count for name, val in one_fields.items()},
             )
-            one_est = _scope_by_name(
+            one_est = scope_by_name(
                 advisor.evaluate_scopes(one_prof, wl, default_chip), "per_op"
             )
-            stack_est = _scope_by_name(
+            stack_est = scope_by_name(
                 advisor.evaluate_scopes(stack_prof, wl, default_chip), "per_op"
             )
             issues.extend(
@@ -3949,6 +4040,77 @@ def test_homogeneous_stack_scales_with_layer_count() -> None:
     )
 
 
+@pytest.mark.parametrize("phase", ["decode", "prefill"])
+def test_strip_non_homogeneous_primitives_restores_linear_layer_scaling(
+    phase: specs.Phase,
+) -> None:
+    """Verify stripping hyper-connection mixer restores linear layer scaling."""
+    default_chip = advisor.resolve_chip_spec("tpu7x")
+    num_layers = 12
+    raw_profile = models.finalize_model_profile(
+        advisor.ModelProfile(
+            name="synthetic-hc-scaling",
+            num_layers=num_layers,
+            hidden_size=4096,
+            num_attention_heads=32,
+            num_kv_heads=8,
+            head_dim=128,
+            intermediate_size=8192,
+            num_moe_layers=0,
+            num_attention_layers=num_layers,
+            weight_dtype="fp8",
+            kv_dtype="fp8",
+            hyper_connection=specs.HyperConnectionSpec(
+                kind="lowrank",
+                num_streams=4,
+                lowrank_dim=320,
+                has_final_mixer=True,
+            ),
+        )
+    )
+    stripped = _strip_non_homogeneous_primitives(raw_profile)
+    assert stripped.hyper_connection is not None
+    assert stripped.hyper_connection.has_final_mixer is False
+    one_layer_profile = models.finalize_model_profile(
+        dataclasses.replace(
+            stripped,
+            num_layers=1,
+            num_linear_layers=0,
+            num_attention_layers=1,
+            num_indexer_layers=0,
+            num_moe_layers=0,
+        )
+    )
+    full_stack_profile = models.finalize_model_profile(
+        dataclasses.replace(
+            stripped,
+            num_layers=num_layers,
+            num_linear_layers=0,
+            num_attention_layers=num_layers,
+            num_indexer_layers=0,
+            num_moe_layers=0,
+        )
+    )
+    workload = advisor.WorkloadSpec(
+        phase=phase,
+        batch=8 if phase == "decode" else 1,
+        isl=1024,
+        tp=1,
+    )
+    unit_est = scope_by_name(
+        advisor.evaluate_scopes(one_layer_profile, workload, default_chip),
+        "per_op",
+    )
+    full_est = scope_by_name(
+        advisor.evaluate_scopes(full_stack_profile, workload, default_chip),
+        "per_op",
+    )
+    violations = _check_scaled_per_op(
+        f"{raw_profile.name}/{phase}", unit_est, full_est, num_layers
+    )
+    assert not violations, f"Synthetic primitive scaling violations: {violations}"
+
+
 def test_microbatched_step_equals_sum_of_calls() -> None:
     """Verify batch=128 at cap=32 equals 4x batch=32 for pp=1 and pp=2."""
     default_chip = advisor.resolve_chip_spec("tpu7x")
@@ -3961,25 +4123,31 @@ def test_microbatched_step_equals_sum_of_calls() -> None:
     violations: list[str] = []
     for slug in sorted(advisor.MODEL_PRESETS):
         profile = advisor.resolve_model_profile(slug)
-        dec = advisor.DEPLOYMENT_PRESETS[slug].decode
+        core_layout = minimal_valid_core_layout(
+            advisor.DEPLOYMENT_PRESETS[slug].decode, max_rank=max_core_rank
+        )
+        dp_degree = core_layout.dp
         base_axes = {
-            "tp": min(dec.tp, max_core_rank),
-            "ep": min(dec.ep, max_core_rank),
-            "dp": 1,
+            "tp": core_layout.tp,
+            "ep": core_layout.ep,
+            "dp": dp_degree,
             "pp": 1,
             "dcp": 1,
             "pcp": 1,
         }
         for pp_size in (1, 2):
             axes = {**base_axes, "pp": pp_size}
-            wl_one = case_workload("decode", axes, batch=single_batch)
+            wl_one = case_workload("decode", axes, batch=single_batch * dp_degree)
             wl_four = case_workload(
-                "decode", axes, batch=quad_batch, max_rows_per_call=single_batch
+                "decode",
+                axes,
+                batch=quad_batch * dp_degree,
+                max_rows_per_call=single_batch,
             )
-            w_one = _scope_by_name(
+            w_one = scope_by_name(
                 advisor.evaluate_scopes(profile, wl_one, default_chip), "whole_step"
             )
-            w_four = _scope_by_name(
+            w_four = scope_by_name(
                 advisor.evaluate_scopes(profile, wl_four, default_chip), "whole_step"
             )
             for field_name in fields:
@@ -4066,19 +4234,25 @@ def test_core_legality_follows_rows_per_call() -> None:
         profile = dataclasses.replace(
             advisor.resolve_model_profile(slug), state_dtype="bf16"
         )
-        dec = advisor.DEPLOYMENT_PRESETS[slug].decode
+        core_layout = minimal_valid_core_layout(
+            advisor.DEPLOYMENT_PRESETS[slug].decode, max_rank=max_core_rank
+        )
+        dp_degree = core_layout.dp
         core_axes = {
-            "tp": min(dec.tp, max_core_rank),
-            "ep": min(dec.ep, max_core_rank),
-            "dp": 1,
+            "tp": core_layout.tp,
+            "ep": core_layout.ep,
+            "dp": dp_degree,
             "pp": 1,
             "dcp": 1,
             "pcp": 1,
         }
         wl_over = case_workload(
-            "decode", core_axes, batch=over_batch, max_rows_per_call=over_cap
+            "decode",
+            core_axes,
+            batch=over_batch * dp_degree,
+            max_rows_per_call=over_cap,
         )
-        whole_over = _scope_by_name(
+        whole_over = scope_by_name(
             advisor.evaluate_scopes(profile, wl_over, default_chip), "whole_step"
         )
         if row_blocker not in whole_over.blockers:
@@ -4088,11 +4262,11 @@ def test_core_legality_follows_rows_per_call() -> None:
         wl_split = case_workload(
             "verify",
             core_axes,
-            batch=split_batch,
+            batch=split_batch * dp_degree,
             spec_tokens=split_spec,
             max_rows_per_call=split_cap,
         )
-        whole_split = _scope_by_name(
+        whole_split = scope_by_name(
             advisor.evaluate_scopes(profile, wl_split, default_chip), "whole_step"
         )
         if row_blocker in whole_split.blockers:
@@ -4134,11 +4308,11 @@ def test_phase_unused_axis_is_rejected_or_inert() -> None:
                     )
                     continue
                 if not res_p1[1]:
-                    est_p1 = _scope_by_name(
+                    est_p1 = scope_by_name(
                         advisor.evaluate_scopes(profile, wl_p1, default_chip),
                         "whole_step",
                     )
-                    est_p2 = _scope_by_name(
+                    est_p2 = scope_by_name(
                         advisor.evaluate_scopes(profile, wl_p2, default_chip),
                         "whole_step",
                     )
@@ -4189,8 +4363,8 @@ def test_ici_slice_dp_groups_while_cross_slice_dcn_stays_ungrouped() -> None:
         moe_mode_explicit=True,
     )
     dp8_scopes = advisor.evaluate_scopes(qwen_profile, dp8_wl, "tpu7x")
-    dp8_ws = _scope_by_name(dp8_scopes, "whole_step")
-    dp8_sl = _scope_by_name(dp8_scopes, "single_layer")
+    dp8_ws = scope_by_name(dp8_scopes, "whole_step")
+    dp8_sl = scope_by_name(dp8_scopes, "single_layer")
     assert dp8_ws.moe_flop_factor == pytest.approx(dp8_sl.moe_flop_factor, abs=1e-3)
 
     kimi_profile = advisor.resolve_model_profile("kimi-k3")
@@ -4207,9 +4381,9 @@ def test_ici_slice_dp_groups_while_cross_slice_dcn_stays_ungrouped() -> None:
         moe_mode_explicit=True,
     )
     ici_scopes = advisor.evaluate_scopes(kimi_profile, ici_wl, "tpu7x")
-    ici_ws = _scope_by_name(ici_scopes, "whole_step")
-    ici_lg = _scope_by_name(ici_scopes, "layer_group")
-    ici_sl = _scope_by_name(ici_scopes, "single_layer")
+    ici_ws = scope_by_name(ici_scopes, "whole_step")
+    ici_lg = scope_by_name(ici_scopes, "layer_group")
+    ici_sl = scope_by_name(ici_scopes, "single_layer")
     assert ici_ws.moe_flop_factor == pytest.approx(ici_sl.moe_flop_factor, abs=1e-3)
     assert ici_lg.moe_flop_factor == pytest.approx(ici_sl.moe_flop_factor, abs=1e-3)
 
@@ -4223,9 +4397,9 @@ def test_ici_slice_dp_groups_while_cross_slice_dcn_stays_ungrouped() -> None:
         moe_mode_explicit=True,
     )
     dcn_scopes = advisor.evaluate_scopes(qwen_profile, dcn_wl, "tpu7x")
-    dcn_ws = _scope_by_name(dcn_scopes, "whole_step")
-    dcn_lg = _scope_by_name(dcn_scopes, "layer_group")
-    dcn_sl = _scope_by_name(dcn_scopes, "single_layer")
+    dcn_ws = scope_by_name(dcn_scopes, "whole_step")
+    dcn_lg = scope_by_name(dcn_scopes, "layer_group")
+    dcn_sl = scope_by_name(dcn_scopes, "single_layer")
     assert dcn_ws.moe_flop_factor > dcn_sl.moe_flop_factor
     assert dcn_lg.moe_flop_factor > dcn_sl.moe_flop_factor
 
@@ -4244,10 +4418,10 @@ def test_explicit_masked_on_chip_never_uses_grouped_moe_padding() -> None:
         moe_mode="masked_on_chip",
         moe_mode_explicit=True,
     )
-    masked_ws = _scope_by_name(
+    masked_ws = scope_by_name(
         advisor.evaluate_scopes(profile, base, chip), "whole_step"
     )
-    grouped_ws = _scope_by_name(
+    grouped_ws = scope_by_name(
         advisor.evaluate_scopes(
             profile,
             dataclasses.replace(base, moe_mode="grouped_on_chip"),
@@ -4278,8 +4452,8 @@ def test_uneven_vmem_splits_keep_masked_moe_flops_monotonic() -> None:
         moe_mode="masked_on_chip",
         moe_mode_explicit=True,
     )
-    even_ws = _scope_by_name(advisor.evaluate_scopes(profile, base, chip), "whole_step")
-    odd_ws = _scope_by_name(
+    even_ws = scope_by_name(advisor.evaluate_scopes(profile, base, chip), "whole_step")
+    odd_ws = scope_by_name(
         advisor.evaluate_scopes(profile, dataclasses.replace(base, batch=17), chip),
         "whole_step",
     )
@@ -4309,9 +4483,62 @@ def test_explicit_grouped_in_hbm_marks_fused_scopes_infeasible() -> None:
         moe_mode_explicit=True,
     )
     scopes = advisor.evaluate_scopes(profile, workload, chip)
-    whole_step = _scope_by_name(scopes, "whole_step")
-    layer_group = _scope_by_name(scopes, "layer_group")
+    whole_step = scope_by_name(scopes, "whole_step")
+    layer_group = scope_by_name(scopes, "layer_group")
     assert whole_step.feasible is False
     assert whole_step.reason == "moe_call_boundary"
     assert layer_group.feasible is False
     assert layer_group.reason == "moe_call_boundary"
+
+
+def test_pipeline_stage_totals_assign_final_hc_mixer_only_to_last_stage() -> None:
+    """Assign low-rank HC final mixer weight bytes once on the final PP stage."""
+    base_no_final = models.ModelProfile(
+        name="hc-pp-compare-no-final",
+        num_layers=8,
+        hidden_size=2048,
+        num_attention_heads=16,
+        num_kv_heads=4,
+        head_dim=128,
+        intermediate_size=8192,
+        num_moe_layers=0,
+        weight_dtype="bf16",
+        act_dtype="bf16",
+        kv_dtype="bf16",
+        hyper_connection=specs.HyperConnectionSpec(
+            kind="lowrank", num_streams=4, lowrank_dim=64, has_final_mixer=False
+        ),
+    )
+    with_final = dataclasses.replace(
+        base_no_final,
+        name="hc-pp-compare-with-final",
+        hyper_connection=specs.HyperConnectionSpec(
+            kind="lowrank", num_streams=4, lowrank_dim=64, has_final_mixer=True
+        ),
+    )
+    chip = advisor.resolve_chip_spec("tpu7x")
+    pp1_wl = advisor.WorkloadSpec(
+        phase="decode", batch=4, tp=2, ep=1, dp=1, pp=1, dispatch_regime="zero_floor"
+    )
+    pp2_wl = dataclasses.replace(pp1_wl, pp=2)
+    pp1_delta_us = (
+        scope_by_name(
+            advisor.evaluate_scopes(with_final, pp1_wl, chip), "per_op"
+        ).step_bound_us
+        - scope_by_name(
+            advisor.evaluate_scopes(base_no_final, pp1_wl, chip), "per_op"
+        ).step_bound_us
+    )
+    pp2_totals_final = roofline.evaluate_pipeline_stage_totals(
+        with_final, pp2_wl, chip, advisor.evaluate_scopes(with_final, pp2_wl, chip)
+    )["per_op"]
+    pp2_totals_plain = roofline.evaluate_pipeline_stage_totals(
+        base_no_final,
+        pp2_wl,
+        chip,
+        advisor.evaluate_scopes(base_no_final, pp2_wl, chip),
+    )["per_op"]
+    assert (
+        pp2_totals_final.e2e_bound_us - pp2_totals_plain.e2e_bound_us
+        == pytest.approx(pp1_delta_us, abs=4.0 * ROUND_HALF_UNIT_US)
+    )

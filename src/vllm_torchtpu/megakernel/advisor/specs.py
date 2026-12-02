@@ -44,16 +44,19 @@ from .constants import (
     PUBLIC_MEASUREMENT_ALIASES,
     STRUCTURAL_LAYER_TAGS,
     SUPPORTED_ONCHIP_FAMILIES,
+    TURBOQUANT_DEFAULT_PAGE_SIZE,
     VALID_COLLECTIVE_PATHS,
     VALID_DMA_BUFFERS,
+    DcpSpan,
+    FusionScope,
     GainBasis,
+    HyperConnectionKind,
 )
 
 if TYPE_CHECKING:
     from .chips import ChipSpec
     from .models import ModelProfile, ParallelLayout
 
-FusionScope = Literal["per_op", "single_layer", "layer_group", "whole_step"]
 Phase = Literal["decode", "verify", "prefill", "mixed"]
 MoEMode = Literal["masked_on_chip", "grouped_on_chip", "grouped_in_hbm", "dense_mlp"]
 ProvenanceTag = Literal["DERIVED", "ASSUMED", "MEASURED"]
@@ -149,11 +152,14 @@ __all__ = [
     "BucketScheduleEntry",
     "BucketScheduleReport",
     "CollectiveCall",
+    "DcpSpan",
     "DisaggHandoffSpec",
     "DispatchRegime",
     "EfficiencySpec",
     "FusionScope",
     "GainBasis",
+    "HyperConnectionKind",
+    "HyperConnectionSpec",
     "LayerGroupCandidate",
     "LayerGroupSearchReport",
     "MeasurementsData",
@@ -171,6 +177,7 @@ __all__ = [
     "StepFloorKind",
     "SupportStatus",
     "WorkloadSpec",
+    "align_batch_to_dp",
     "as_mapping",
     "as_scalar_number",
     "as_sequence",
@@ -187,12 +194,14 @@ __all__ = [
     "opt_float_field",
     "opt_int_field",
     "opt_nullable_float_field",
+    "optional_mapping",
     "public_calibration_path",
     "reject_unknown_keys",
     "scalar_bool",
     "scalar_float",
     "scalar_int",
     "scope_ui_status",
+    "scalar_str",
     "workload_spec_from_mapping",
 ]
 
@@ -1179,6 +1188,53 @@ class EfficiencySpec:
 
 
 @dataclass(frozen=True)
+class HyperConnectionSpec:
+    """Multi-stream residual hyper-connection specification.
+
+    Covers low-rank projections (`lowrank`) and Sinkhorn
+    Manifold-Constrained Hyper-Connections (`mhc`).
+    """
+
+    kind: HyperConnectionKind
+    num_streams: int = 4
+    lowrank_dim: int = 0
+    sinkhorn_iters: int = 0
+    has_final_mixer: bool = False
+
+    def __post_init__(self) -> None:
+        """Validate hyper-connection kind, stream count, and Sinkhorn parameters."""
+        allowed_kinds = get_args(HyperConnectionKind)
+        if type(self.kind) is not str or self.kind not in allowed_kinds:
+            msg = (
+                "HyperConnectionSpec.kind must be one of "
+                f"{list(allowed_kinds)}, got {self.kind!r}"
+            )
+            raise errors.MegakernelConfigError(msg)
+        _checked_int(self.num_streams, "HyperConnectionSpec.num_streams", lo=1)
+        _checked_int(self.lowrank_dim, "HyperConnectionSpec.lowrank_dim", lo=0)
+        _checked_int(self.sinkhorn_iters, "HyperConnectionSpec.sinkhorn_iters", lo=0)
+        if self.kind == "lowrank" and self.lowrank_dim <= 0:
+            msg = (
+                "HyperConnectionSpec.lowrank_dim must be >= 1 for kind='lowrank', "
+                f"got {self.lowrank_dim}"
+            )
+            raise errors.MegakernelConfigError(msg)
+        if self.kind == "mhc" and self.sinkhorn_iters <= 0:
+            msg = (
+                "HyperConnectionSpec.sinkhorn_iters must be >= 1 for kind='mhc', "
+                f"got {self.sinkhorn_iters}"
+            )
+            raise errors.MegakernelConfigError(msg)
+        scalar_bool(self.has_final_mixer, "HyperConnectionSpec.has_final_mixer")
+
+
+def align_batch_to_dp(batch: int, dp: int) -> int:
+    """Round `batch` up to the smallest positive multiple of `dp`."""
+    dp_ranks = max(1, dp)
+    return dp_ranks * max(1, (batch + dp_ranks - 1) // dp_ranks)
+
+
+@dataclass(frozen=True)
 class WorkloadSpec:
     """Serving request geometry, VMEM budget, and multi-buffering configuration."""
 
@@ -1225,6 +1281,7 @@ class WorkloadSpec:
     # True when the caller explicitly fixed moe_mode rather than leaving it unpinned.
     moe_mode_explicit: bool = False
     latent_proj_tp: int = 0
+    kv_page_size: int = TURBOQUANT_DEFAULT_PAGE_SIZE
 
     def _validate_literals_and_bools(self) -> None:
         """Enforce exact string literals and strict boolean flags."""
@@ -1251,7 +1308,17 @@ class WorkloadSpec:
     def __post_init__(self) -> None:
         """Enforce single-field literal, bool, integer, and finite float invariants."""
         self._validate_literals_and_bools()
-        pos_ints = ("batch", "tp", "pp", "dp", "ep", "kv_split", "dcp", "pcp")
+        pos_ints = (
+            "batch",
+            "tp",
+            "pp",
+            "dp",
+            "ep",
+            "kv_split",
+            "dcp",
+            "pcp",
+            "kv_page_size",
+        )
         nonneg_ints = (
             "isl",
             "osl",
@@ -1304,6 +1371,7 @@ class WorkloadSpec:
         self,
         layout: ParallelLayout | ParallelismRecommendation,
         *,
+        align_batch: bool = False,
         override_layer_groups: bool = False,
     ) -> WorkloadSpec:
         """Return a copy carrying `layout` axes, groups, and reconciled `kv_split`."""
@@ -1323,6 +1391,11 @@ class WorkloadSpec:
                 kv_split = 1
         else:
             kv_split = self.kv_split
+        preserved_spec_tokens = (
+            self.spec_tokens or layout.spec_tokens
+            if self.phase in ("verify", "mixed")
+            else self.spec_tokens
+        )
         layer_groups = (
             layout.layer_groups
             if override_layer_groups
@@ -1330,6 +1403,10 @@ class WorkloadSpec:
         )
         return replace(
             self,
+            batch=(
+                align_batch_to_dp(self.batch, layout.dp) if align_batch else self.batch
+            ),
+            spec_tokens=preserved_spec_tokens,
             tp=layout.tp,
             ep=layout.ep,
             dp=layout.dp,
@@ -1554,6 +1631,7 @@ class ParallelismRecommendation:
     pcp: int = 1
     source: str = ""
     layer_groups: tuple[int, ...] = ()
+    spec_tokens: int = 0
 
     def label(self) -> str:
         """Return the layout as `TP8 x EP8 x DCP4`, omitting degree-1 axes."""
@@ -1911,4 +1989,5 @@ def workload_spec_from_mapping(payload: Mapping[str, object]) -> WorkloadSpec:
         latent_proj_tp=opt_int_field(
             payload, "latent_proj_tp", defaults.latent_proj_tp
         ),
+        kv_page_size=opt_int_field(payload, "kv_page_size", defaults.kv_page_size),
     )

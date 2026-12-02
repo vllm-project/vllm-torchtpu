@@ -24,7 +24,6 @@ from vllm_torchtpu.megakernel.core import errors
 from .chips import ChipSpec, resolve_chip_spec
 from .constants import (
     CORE_LIMITS,
-    DECODE_MED_REF_INDEX,
     DEFAULT_CHIP,
     DEFAULT_PHASE,
     DEFAULT_PREFILL_ISL,
@@ -38,6 +37,8 @@ from .constants import (
     SATURATION_BASE_BATCH,
     SATURATION_BATCH_CAP,
     TP_CANDIDATE_DEGREES,
+    TURBOQUANT_DEFAULT_PAGE_SIZE,
+    canonical_kv_dtype,
 )
 from .models import (
     DEPLOYMENT_PRESETS,
@@ -49,6 +50,7 @@ from .models import (
     indexer_record_bytes,
     resolve_model_profile,
 )
+from .roofline import kv_bytes_per_token
 from .specs import (
     AdvisorReport,
     AdvisorSweepReport,
@@ -60,6 +62,7 @@ from .specs import (
     Phase,
     RegimeEntry,
     WorkloadSpec,
+    align_batch_to_dp,
     format_measurements_source,
     load_measurements,
     measurements_for_workload,
@@ -103,6 +106,18 @@ class ParallelismSearchOptions:
     phase: Phase = DEFAULT_PHASE
     tp: int | None = None
     base_workload: WorkloadSpec | None = None
+    kv_page_size: int | None = None
+
+    def _validate_override_fields(self) -> None:
+        """Validate KV page size."""
+        if self.kv_page_size is not None and (
+            type(self.kv_page_size) is not int or self.kv_page_size < 1
+        ):
+            msg = (
+                "ParallelismSearchOptions.kv_page_size must be an integer >= 1, "
+                f"got {self.kv_page_size!r}"
+            )
+            raise errors.MegakernelConfigError(msg)
 
     def __post_init__(self) -> None:
         """Validate phase and axis lower bounds."""
@@ -121,6 +136,7 @@ class ParallelismSearchOptions:
         if self.tp is not None and self.tp < 1:
             msg = f"tp must be >= 1, got {self.tp}"
             raise errors.MegakernelConfigError(msg)
+        self._validate_override_fields()
 
 
 @dataclass(frozen=True)
@@ -260,11 +276,6 @@ def _reference_regime_specs() -> tuple[_RegimeSpec, ...]:
     )
 
 
-def _round_dp_batch(raw_batch: int, dp_degree: int) -> int:
-    """Round `raw_batch` up to the smallest positive multiple of `dp_degree`."""
-    return dp_degree * max(1, (raw_batch + dp_degree - 1) // dp_degree)
-
-
 def _saturation_batch(raw_batch: int, dp_degree: int) -> int:
     """Return largest `dp_degree` multiple within `min(raw_batch, cap)`.
 
@@ -320,6 +331,7 @@ def _build_parallelism_recommendation(
         auto_selected=auto_selected,
         source=source,
         layer_groups=layout.layer_groups,
+        spec_tokens=layout.spec_tokens,
     )
 
 
@@ -339,16 +351,11 @@ def _evaluate_parallelism_candidate(
         auto_selected=True,
         source="",
     )
-    high_batch = (
-        1
-        if workload.phase == "prefill"
-        else _round_dp_batch(RECOMMEND_HIGH_BATCH, workload.dp)
-    )
     high_report = advise(
         profile,
         replace(
             workload,
-            batch=high_batch,
+            batch=align_batch_to_dp(RECOMMEND_HIGH_BATCH, workload.dp),
             isl=RECOMMEND_HIGH_CTX,
             context=RECOMMEND_HIGH_CTX,
         ),
@@ -393,7 +400,7 @@ def recommend_parallelism(
     default_batch = (
         1
         if search.phase == "prefill"
-        else _round_dp_batch(RECOMMEND_DEFAULT_BATCH, search.dp)
+        else align_batch_to_dp(RECOMMEND_DEFAULT_BATCH, search.dp)
     )
     base = search.base_workload or WorkloadSpec(phase=search.phase, batch=default_batch)
     spec_tokens = _search_spec_tokens(search, base)
@@ -405,7 +412,7 @@ def recommend_parallelism(
         base.batch
         if base.batch_explicit
         else (
-            1 if search.phase == "prefill" else _round_dp_batch(base.batch, search.dp)
+            1 if search.phase == "prefill" else align_batch_to_dp(base.batch, search.dp)
         )
     )
     tp_degrees = (search.tp,) if search.tp is not None else TP_CANDIDATE_DEGREES
@@ -458,6 +465,11 @@ def recommend_parallelism(
                 dcp=dcp_degree,
                 pcp=search.pcp,
                 kv_split=kv_split,
+                kv_page_size=(
+                    base.kv_page_size
+                    if search.kv_page_size is None
+                    else search.kv_page_size
+                ),
             )
             evaluated = _evaluate_parallelism_candidate(profile, chip_spec, workload)
             if evaluated is None:
@@ -489,7 +501,7 @@ def _layout_recommendation(
     eval_workload = replace(
         base.with_layout(layout),
         phase=role_phase,
-        batch=_round_dp_batch(
+        batch=align_batch_to_dp(
             1 if role_phase == "prefill" else RECOMMEND_DEFAULT_BATCH, layout.dp
         ),
     )
@@ -507,8 +519,10 @@ def _select_layouts(
     profile: ModelProfile,
     chip_spec: ChipSpec,
     base: WorkloadSpec,
-    sweep_options: RegimeSweepOptions,
+    requested: ParallelismSearchOptions,
     layout_preset: DeploymentPreset | None,
+    *,
+    explicit_layout: ParallelLayout | None = None,
 ) -> _SelectedLayouts:
     """Return decode, prefill, and saturation layouts: preset, user, or auto-pick."""
     if layout_preset is not None:
@@ -533,8 +547,6 @@ def _select_layouts(
             ),
             saturation=sat_rec,
         )
-    requested = _resolve_requested_layout(sweep_options, base.phase)
-    explicit_layout = sweep_options.layout
     if requested.tp is not None:
         requested_wl = WorkloadSpec(
             phase=requested.phase,
@@ -548,19 +560,25 @@ def _select_layouts(
             raise errors.MegakernelConfigError(msg)
         eff_tp = effective_tp(requested_wl)
         ep_deg = _resolve_ep(profile, eff_tp, requested.dp, eff_pcp, requested.ep)
-        layout = ParallelLayout(
-            tp=eff_tp,
-            ep=ep_deg,
-            dp=requested.dp,
-            pp=requested.pp,
-            dcp=requested.dcp or 1,
-            pcp=requested.pcp,
-            spec_tokens=(
-                explicit_layout.spec_tokens if explicit_layout is not None else 0
-            ),
-            layer_groups=(
-                explicit_layout.layer_groups if explicit_layout is not None else ()
-            ),
+        layout = (
+            replace(
+                explicit_layout,
+                tp=eff_tp,
+                ep=ep_deg,
+                dp=requested.dp,
+                pp=requested.pp,
+                dcp=requested.dcp or 1,
+                pcp=requested.pcp,
+            )
+            if explicit_layout is not None
+            else ParallelLayout(
+                tp=eff_tp,
+                ep=ep_deg,
+                dp=requested.dp,
+                pp=requested.pp,
+                dcp=requested.dcp or 1,
+                pcp=requested.pcp,
+            )
         )
         return _SelectedLayouts(
             decode=_layout_recommendation(
@@ -577,24 +595,29 @@ def _select_layouts(
             profile,
             chip_spec,
             options=replace(
-                requested, base_workload=replace(base, batch_explicit=False)
+                requested,
+                base_workload=replace(base, batch_explicit=False),
+                kv_page_size=base.kv_page_size,
             ),
         )
     )
 
 
-def _disagg_wire_payload_bytes(profile: ModelProfile, isl: int) -> tuple[float, float]:
+def _disagg_wire_payload_bytes(
+    profile: ModelProfile,
+    isl: int,
+    *,
+    kv_page_size: int = TURBOQUANT_DEFAULT_PAGE_SIZE,
+) -> tuple[float, float]:
     """Return `(kv_wire_bytes, state_wire_bytes)` per request for P/D handoff."""
-    kv_bytes = DTYPE_BYTES[profile.kv_dtype.lower()]
+    kv_dtype = canonical_kv_dtype(profile.kv_dtype)
+    kv_bytes = DTYPE_BYTES[kv_dtype]
     state_bytes = DTYPE_BYTES[profile.state_dtype.lower()]
-    kv_per_tok = (
-        (profile.kv_lora_rank + profile.qk_rope_head_dim) * kv_bytes
-        if profile.kv_lora_rank
-        else 2.0 * profile.num_kv_heads * profile.head_dim * kv_bytes
+    workload = WorkloadSpec(kv_page_size=kv_page_size)
+    _, kv_bytes_per_tok = kv_bytes_per_token(
+        profile, workload, profile.num_kv_heads, kv_bytes, 1
     )
-    kv_wire = (
-        profile.num_attention_layers * isl * kv_per_tok * profile.kv_compress_factor
-    )
+    kv_wire = profile.num_attention_layers * isl * kv_bytes_per_tok
     if has_dsa_profile(profile):
         kv_wire += (
             profile.num_indexer_layers
@@ -616,17 +639,18 @@ def _gbps_to_ms(total_bytes: float, bw_gbps: float) -> float:
     return round((total_bytes / max(1.0, (bw_gbps / 8.0) * 1e9)) * 1e3, 2)
 
 
-def _compute_disagg_handoff(
+def _build_disagg_handoff(
     profile: ModelProfile,
     chip_spec: ChipSpec,
-    layout_preset: DeploymentPreset | None,
     measurements_data: MeasurementsData | None,
     isl: int = DEFAULT_PREFILL_ISL,
-) -> DisaggHandoffSpec | None:
-    """Compute per-request KV + recurrent state wire bytes and DCN transfer floor."""
-    if layout_preset is None:
-        return None
-    kv_wire, state_wire = _disagg_wire_payload_bytes(profile, isl)
+    *,
+    kv_page_size: int = TURBOQUANT_DEFAULT_PAGE_SIZE,
+) -> DisaggHandoffSpec:
+    """Build per-request KV + recurrent state wire bytes and DCN transfer floor."""
+    kv_wire, state_wire = _disagg_wire_payload_bytes(
+        profile, isl, kv_page_size=kv_page_size
+    )
     total_wire = kv_wire + state_wire
     if measurements_data is not None and measurements_data.dcn_bw_gbps is not None:
         dcn_gbps = measurements_data.dcn_bw_gbps
@@ -651,6 +675,74 @@ def _compute_disagg_handoff(
     )
 
 
+def _apply_preset_layout(
+    workload: WorkloadSpec,
+    layout: ParallelLayout,
+    *,
+    align_batch: bool = False,
+    batch: int | None = None,
+) -> WorkloadSpec:
+    """Apply `layout` (including `layer_groups`) with an optional batch override."""
+    moved = replace(
+        workload.with_layout(layout, align_batch=align_batch),
+        layer_groups=layout.layer_groups,
+    )
+    return moved if batch is None else replace(moved, batch=batch)
+
+
+def _remap_preset_regime(
+    label: str,
+    workload: WorkloadSpec,
+    layout_preset: DeploymentPreset,
+    saturation_params: tuple[int, int] | None,
+) -> tuple[tuple[str, WorkloadSpec], ...]:
+    """Map one reference workload onto prefill or saturation preset layouts."""
+    prefill_layout = layout_preset.prefill
+    saturation_layout = layout_preset.saturation
+    if workload.phase == "prefill":
+        return (
+            (
+                label,
+                _apply_preset_layout(workload, prefill_layout, align_batch=True),
+            ),
+        )
+    if saturation_layout is not None and saturation_params is not None:
+        saturation_batch, saturation_spec_tokens = saturation_params
+        if label.startswith("Decode Saturated"):
+            entry_label = (
+                f"Decode Saturated (B={saturation_batch} over "
+                f"DP{saturation_layout.dp}, T=1, 32K)"
+            )
+            return (
+                (
+                    entry_label,
+                    _apply_preset_layout(
+                        workload, saturation_layout, batch=saturation_batch
+                    ),
+                ),
+            )
+        if label.startswith("Spec Verify High"):
+            entry_label = (
+                f"Spec Verify Saturated (B={saturation_batch} over "
+                f"DP{saturation_layout.dp}, K={saturation_spec_tokens})"
+            )
+            saturated_verify = replace(
+                _apply_preset_layout(
+                    workload, saturation_layout, batch=saturation_batch
+                ),
+                phase="verify",
+                spec_tokens=saturation_spec_tokens,
+                moe_mode=(
+                    workload.moe_mode
+                    if workload.moe_mode_explicit
+                    else "grouped_on_chip"
+                ),
+                moe_mode_explicit=True,
+            )
+            return ((label, workload), (entry_label, saturated_verify))
+    return ((label, workload),)
+
+
 def _with_preset_prefill(
     workloads: tuple[tuple[str, WorkloadSpec], ...],
     layout_preset: DeploymentPreset | None,
@@ -659,7 +751,7 @@ def _with_preset_prefill(
     if layout_preset is None:
         return workloads
     prefill_layout, saturation_layout = layout_preset.prefill, layout_preset.saturation
-    decode_base = workloads[0][1].with_layout(prefill_layout)
+    decode_base = _apply_preset_layout(workloads[0][1], prefill_layout)
     windows = tuple(
         (
             f"Preset Prefill Window (W={window_tokens})",
@@ -679,81 +771,25 @@ def _with_preset_prefill(
         )
         for window_tokens in layout_preset.prefill_windows
     )
-    saturation_targets: tuple[int, int] | None = None
+    saturation_params: tuple[int, int] | None = None
     if saturation_layout is not None:
-        saturation_targets = (
-            _saturation_batch(
-                SATURATION_BASE_BATCH * saturation_layout.dp, saturation_layout.dp
-            ),
+        saturation_batch = _saturation_batch(
+            SATURATION_BASE_BATCH * saturation_layout.dp, saturation_layout.dp
+        )
+        saturation_spec_tokens = (
             saturation_layout.spec_tokens
             or layout_preset.decode.spec_tokens
-            or DEFAULT_SPEC_TOKENS,
+            or DEFAULT_SPEC_TOKENS
         )
-    moved: list[tuple[str, WorkloadSpec]] = []
-    for label, workload in workloads:
-        if workload.phase == "prefill":
-            moved.append(
-                (
-                    label,
-                    replace(
-                        workload.with_layout(prefill_layout),
-                        batch=_round_dp_batch(workload.batch, prefill_layout.dp),
-                        layer_groups=prefill_layout.layer_groups,
-                    ),
-                )
-            )
-        elif (
-            saturation_layout is not None
-            and saturation_targets is not None
-            and label.startswith("Decode Saturated")
-        ):
-            saturation_batch = saturation_targets[0]
-            entry_label = (
-                f"Decode Saturated (B={saturation_batch} over "
-                f"DP{saturation_layout.dp}, T=1, 32K)"
-            )
-            moved.append(
-                (
-                    entry_label,
-                    replace(
-                        workload.with_layout(saturation_layout),
-                        batch=saturation_batch,
-                        layer_groups=saturation_layout.layer_groups,
-                    ),
-                )
-            )
-        elif (
-            saturation_layout is not None
-            and saturation_targets is not None
-            and label.startswith("Spec Verify High")
-        ):
-            moved.append((label, workload))
-            saturation_batch, saturation_spec_tokens = saturation_targets
-            entry_label = (
-                f"Spec Verify Saturated (B={saturation_batch} over "
-                f"DP{saturation_layout.dp}, K={saturation_spec_tokens})"
-            )
-            moved.append(
-                (
-                    entry_label,
-                    replace(
-                        workload.with_layout(saturation_layout),
-                        phase="verify",
-                        batch=saturation_batch,
-                        spec_tokens=saturation_spec_tokens,
-                        layer_groups=saturation_layout.layer_groups,
-                        moe_mode=(
-                            workload.moe_mode
-                            if workload.moe_mode_explicit
-                            else "grouped_on_chip"
-                        ),
-                        moe_mode_explicit=True,
-                    ),
-                )
-            )
-        else:
-            moved.append((label, workload))
-    return tuple(moved) + windows
+        saturation_params = (saturation_batch, saturation_spec_tokens)
+    moved = tuple(
+        entry
+        for label, workload in workloads
+        for entry in _remap_preset_regime(
+            label, workload, layout_preset, saturation_params
+        )
+    )
+    return moved + windows
 
 
 def _build_reference_workloads(
@@ -761,8 +797,9 @@ def _build_reference_workloads(
 ) -> tuple[tuple[str, WorkloadSpec], ...]:
     """Build the standard 12 reference request regimes with DP-divisible batches."""
     built: list[tuple[str, WorkloadSpec]] = []
+    seen_keys: set[tuple[object, ...]] = set()
     for spec in _reference_regime_specs():
-        batch_size = _round_dp_batch(spec.raw_batch, base.dp)
+        batch_size = align_batch_to_dp(spec.raw_batch, base.dp)
         label = spec.template.format(batch=batch_size, spec=spec_tokens)
         workload = replace(
             base,
@@ -790,6 +827,18 @@ def _build_reference_workloads(
                 else base.moe_mode_explicit
             ),
         )
+        dedup_key = (
+            workload.phase,
+            workload.batch,
+            workload.context,
+            workload.isl,
+            workload.chunk_size,
+            workload.spec_tokens,
+            workload.moe_mode,
+        )
+        if dedup_key in seen_keys:
+            continue
+        seen_keys.add(dedup_key)
         built.append((label, workload))
     return tuple(built)
 
@@ -1116,8 +1165,9 @@ def advise_regimes(
         model_profile,
         chip_spec,
         base_workload,
-        sweep_options,
+        requested_layout,
         preset,
+        explicit_layout=sweep_options.layout,
     )
     measurements_data = (
         load_measurements(
@@ -1131,19 +1181,19 @@ def advise_regimes(
     base_workload = replace(
         base_workload.with_layout(selected_layouts.decode), batch_explicit=True
     )
-    explicit_spec_tokens = (
-        sweep_options.layout.spec_tokens if sweep_options.layout is not None else 0
-    )
-    preset_spec_tokens = preset.decode.spec_tokens if preset is not None else 0
-    spec_tokens = explicit_spec_tokens or preset_spec_tokens or DEFAULT_SPEC_TOKENS
+    spec_tokens = selected_layouts.decode.spec_tokens or DEFAULT_SPEC_TOKENS
     workloads = _with_preset_prefill(
         _build_reference_workloads(base_workload, spec_tokens), preset
     )
     entries, reports = _evaluate_sweep_workloads(
         model_profile, chip_spec, workloads, measurements_data
     )
-    decode_report = reports[DECODE_MED_REF_INDEX]
-    ref_workload = workloads[DECODE_MED_REF_INDEX][1]
+    ref_idx = next(
+        (i for i, (label, _) in enumerate(workloads) if label.startswith("Decode Med")),
+        0,
+    )
+    decode_report = reports[ref_idx]
+    ref_workload = workloads[ref_idx][1]
     reference_scope = _reference_vmem_scope(decode_report)
     eff_tp_ref = effective_tp(ref_workload)
     ep_dp_ref = max(1, ref_workload.ep // gcd(ref_workload.ep, eff_tp_ref))
@@ -1188,8 +1238,16 @@ def advise_regimes(
         vmem_reference_scope=reference_scope.scope,
         prefill_parallelism=selected_layouts.prefill,
         saturation_parallelism=selected_layouts.saturation,
-        disagg_handoff=_compute_disagg_handoff(
-            model_profile, chip_spec, preset, measurements_data, isl=base_workload.isl
+        disagg_handoff=(
+            None
+            if preset is None
+            else _build_disagg_handoff(
+                model_profile,
+                chip_spec,
+                measurements_data,
+                isl=base_workload.isl,
+                kv_page_size=base_workload.kv_page_size,
+            )
         ),
         chip_sources=chip_spec.sources if chip_spec.sources is not None else {},
         model_sources=_build_model_sources(model_profile),
@@ -1221,11 +1279,20 @@ def _build_model_sources(profile: ModelProfile) -> dict[str, str]:
     )
     dtype_source = profile.dtype_source or "preset"
     act_clause = f", act={profile.act_dtype}" if profile.act_dtype else ""
+    expert_act_clause = (
+        f", expert_act={profile.expert_act_dtype}" if profile.expert_act_dtype else ""
+    )
     state_clause = (
         f", state={profile.state_dtype}" if profile.num_linear_layers > 0 else ""
     )
     block_clause = (
         f", block_k={profile.weight_block_k}" if profile.weight_block_k > 0 else ""
+    )
+    expert_block_clause = (
+        f", expert_block_k={profile.expert_weight_block_k}"
+        if profile.expert_weight_block_k is not None
+        and profile.expert_weight_block_k > 0
+        else ""
     )
     source_tag = (
         f"[source: {dtype_source} - WARNING: no quantization_config block; "
@@ -1235,8 +1302,8 @@ def _build_model_sources(profile: ModelProfile) -> dict[str, str]:
     )
     dtype_summary = (
         f"weight={profile.weight_dtype}, expert={profile.expert_dtype}"
-        f"{act_clause}, kv={profile.kv_dtype}{state_clause}{block_clause} "
-        f"{source_tag}"
+        f"{act_clause}{expert_act_clause}, kv={profile.kv_dtype}{state_clause}"
+        f"{block_clause}{expert_block_clause} {source_tag}"
     )
     sources = {
         "config": base_source,
@@ -1275,7 +1342,7 @@ def _sweep_layer_group_search(
         search_workload = replace(
             base_workload.with_layout(prefill_layout),
             phase="prefill",
-            batch=_round_dp_batch(1, prefill_layout.dp),
+            batch=align_batch_to_dp(1, prefill_layout.dp),
             isl=window_tokens,
             osl=DEFAULT_PREFILL_OSL,
             context=window_tokens,
@@ -1285,7 +1352,7 @@ def _sweep_layer_group_search(
         search_workload = replace(
             base_workload.with_layout(decode_layout),
             phase="decode",
-            batch=_round_dp_batch(max(1, base_workload.batch), decode_layout.dp),
+            batch=align_batch_to_dp(max(1, base_workload.batch), decode_layout.dp),
         )
     return search_layer_groups(
         model_profile,
