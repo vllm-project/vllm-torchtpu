@@ -15,10 +15,12 @@
 
     --additional-config '{"tpu_scheduler": {"kv_prefetch": true}}'
 
-Every option defaults to main's behaviour without it. The options only change
-which request a scheduler admits next and never change a compiled program,
-so the section stays out of the compile-cache key
-(``HASH_IGNORED_ADDITIONAL_CONFIG_KEYS``). Parse once at init with :func:`get`.
+Every option defaults to main's behaviour without it. The options change
+which requests a scheduler admits and runs, in which order, how many tokens
+a prefill chunk takes and how many KV blocks the scheduler keeps pinned, and
+never change a compiled program, so the section stays out of the
+compile-cache key (``HASH_IGNORED_ADDITIONAL_CONFIG_KEYS``). Parse once at
+init with :func:`get`.
 """
 
 from dataclasses import dataclass
@@ -65,6 +67,20 @@ class SchedulerOptions:
     permanent opt-in, off by default: measured on an aggregated
     Qwen3.5-397B-A17B engine only; an aggregated engine's serving config
     turns it on."""
+
+    hybrid_state_retention: bool = False
+    """Keep the GDN state snapshots a later turn of a conversation hits on
+    (``core/hybrid_retention.py``) in ``PrefixAwareScheduler``. An engine that
+    cannot keep them refuses it at start: a KV consumer, no Mamba or no
+    full-attention KV cache group, prefix caching off, or a pool under 20
+    blocks. Its prefill checkpoint stops need
+    ``--mamba-cache-mode align``, under which vLLM splits prefill chunks at
+    Mamba blocks. It pins up to 360 Mamba blocks of HBM, at most 5% of the
+    pool, which an allocation that runs short evicts. A permanent opt-in,
+    off by default: measured on an aggregated Qwen3.5-397B-A17B engine only;
+    an aggregated engine's serving config turns it on. The pipeline chunk
+    scheduler (PP > 1) reads ``tpu_pp_scheduler.hybrid_state_retention``
+    instead."""
 
 
 def parse(raw: Any) -> SchedulerOptions:

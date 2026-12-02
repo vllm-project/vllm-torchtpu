@@ -41,6 +41,10 @@ how many remote loads it admits (``decode_inflight_throttle``, through the
 async-load block reservation). This scheduler does not sort the waiting
 queue.
 
+For an aggregated engine, ``hybrid_state_retention`` keeps the GDN state
+snapshots a later turn hits on (core/hybrid_retention.py, through
+core/retention_scheduler.py).
+
 Enable with:
     --scheduler-cls vllm_torchtpu.core.prefix_aware_scheduler.PrefixAwareScheduler
 
@@ -67,7 +71,12 @@ from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.request import Request, RequestStatus
 
 from vllm_torchtpu.core import prefix_change_log, scheduler_options
+from vllm_torchtpu.core.hybrid_retention import (
+    HybridStateRetention,
+    pinned_block_cap,
+)
 from vllm_torchtpu.core.packed_ids import pack_new_request_prompt_ids
+from vllm_torchtpu.core.retention_scheduler import HybridRetentionScheduler
 from vllm_torchtpu.core.scheduler_utils import (
     format_counts,
     is_waiting_status,
@@ -456,9 +465,12 @@ class PrefixAwareAdmission(Scheduler):
             self._pack_ids = False
 
 
-class PrefixAwareScheduler(PrefixAwareAdmission, AsyncScheduler):
+class PrefixAwareScheduler(
+    PrefixAwareAdmission, HybridRetentionScheduler, AsyncScheduler
+):
     """Admit ready requests prioritizing fewest uncached prompt tokens."""
 
+    _retention_log_name = "PrefixAwareScheduler"
     # Set by __init__ from tpu_scheduler.prefix_aware_levers, on an engine
     # that is not a KV consumer only.
     _levers_switch = False
@@ -492,8 +504,16 @@ class PrefixAwareScheduler(PrefixAwareAdmission, AsyncScheduler):
                 "decode_inflight_throttle needs a KV consumer with "
                 "decode_context_parallel_size > 1"
             )
+        if options.hybrid_state_retention and self._is_kv_consumer:
+            raise ValueError(
+                f"additional_config.{scheduler_options.SECTION}."
+                "hybrid_state_retention keeps the snapshots a later turn's "
+                "prefill hits; a KV consumer (a decode leg) runs none"
+            )
         self._kv_prefetch_switch = options.kv_prefetch
         self._decode_throttle_switch = options.decode_inflight_throttle
+        if options.hybrid_state_retention:
+            self._init_retention()
         self._memo_xstep = False
         if self._levers_on():
             self._enable_memo_xstep()
@@ -525,6 +545,41 @@ class PrefixAwareScheduler(PrefixAwareAdmission, AsyncScheduler):
             )
             return
         self._levers_switch = True
+
+    def _init_retention(self) -> None:
+        """Builds hybrid-state retention (``tpu_scheduler.hybrid_state_retention``)
+        with the pipeline chunk scheduler's pin cap. An engine that cannot keep
+        snapshots refuses the option."""
+        option = f"additional_config.{scheduler_options.SECTION}.hybrid_state_retention"
+        num_blocks = self.kv_cache_manager.block_pool.num_gpu_blocks
+        pin_cap = pinned_block_cap(num_blocks)
+        if pin_cap <= 0:
+            raise ValueError(
+                f"{option}: a pool of {num_blocks} blocks has no room for "
+                "retention's pins (at most 5% of the pool, which is 0 blocks)"
+            )
+        retention = HybridStateRetention(
+            self.kv_cache_manager, max_pinned_blocks=pin_cap
+        )
+        if not retention.enabled:
+            why = retention.off_reason or "a vLLM without the methods it hooks"
+            raise ValueError(
+                f"{option} keeps hybrid-state snapshots, but this engine has {why}"
+            )
+        self._retention = retention
+        logger.info(
+            "PrefixAwareScheduler: hybrid state retention ACTIVE "
+            "(max_pinned_blocks=%d)",
+            retention.max_pinned_blocks,
+        )
+        if self.use_eagle_block_drop:
+            logger.warning(
+                "PrefixAwareScheduler: hybrid state retention runs with MTP's "
+                "EAGLE block drop on. Its boundaries assume the drop is off "
+                "(VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP=1): with it on, a cold "
+                "prompt can take extra prefill chunks whose state vLLM does "
+                "not cache."
+            )
 
     # ------------------------------------------------------------------
     # Decode KV prefetch past a full running set (option
@@ -763,6 +818,7 @@ class PrefixAwareScheduler(PrefixAwareAdmission, AsyncScheduler):
         return cached
 
     def schedule(self, *args, **kwargs):
+        self._retention_begin_step()
         if not self._levers_on():
             # Without the levers: the warmest-first admission alone, unless
             # tpu_scheduler.promote_warmest=false asks for FCFS admission.
@@ -904,13 +960,21 @@ class PrefixAwareScheduler(PrefixAwareAdmission, AsyncScheduler):
         counters, and resets the counters."""
         tm = getattr(self, "_tm", None) or {}
         pool_free = self._get_num_free_blocks()
+        retained = ""
+        if self._retention is not None:
+            # _get_num_free_blocks counts the retention's pinned blocks as
+            # free; report the pool's own count beside them.
+            pinned = self._retention.num_pinned_blocks()
+            if pool_free is not None:
+                pool_free -= pinned
+            retained = f"retention_pinned={pinned} "
         stops = dict(sorted((tm.get("stops") or {}).items(), key=lambda kv: -kv[1]))
         # The decode throttle's reservation (vLLM's own without it); not the
         # prefetch-aware hook, which counts refusals while prefetch is armed.
         reserved = self._decode_inflight_reserved_blocks()
         text = (
             f"stop={stop} "
-            f"inflight_reserved={reserved} pool_free={pool_free} "
+            f"inflight_reserved={reserved} pool_free={pool_free} {retained}"
             f"min_steps={tm.get('steps', 0)} "
             f"min_small_steps_waiting={tm.get('small_steps_waiting', 0)} "
             f"min_stops={format_counts(stops)}"
@@ -927,12 +991,26 @@ class PrefixAwareScheduler(PrefixAwareAdmission, AsyncScheduler):
         num_new_local_computed_tokens: int = 0,
         num_external_computed_tokens: int = 0,
     ) -> int:
-        aligned = super()._mamba_block_aligned_split(
-            request,
-            num_new_tokens,
-            num_new_local_computed_tokens,
-            num_external_computed_tokens,
-        )
+        if self._retention is None:
+            aligned = super()._mamba_block_aligned_split(
+                request,
+                num_new_tokens,
+                num_new_local_computed_tokens,
+                num_external_computed_tokens,
+            )
+        else:
+            start = (
+                request.num_computed_tokens
+                + num_new_local_computed_tokens
+                + num_external_computed_tokens
+            )
+            aligned = self._retention_split(
+                request,
+                start,
+                num_new_tokens,
+                num_new_local_computed_tokens,
+                num_external_computed_tokens,
+            )
         if aligned <= 0:
             self._note_waiting_stop(request, "align0")
         return aligned
@@ -960,7 +1038,9 @@ class PrefixAwareScheduler(PrefixAwareAdmission, AsyncScheduler):
         return reserved
 
     def _get_num_free_blocks(self) -> int | None:
-        """Return free HBM blocks from BlockPool if available as an int."""
+        """Return free HBM blocks from BlockPool if available as an int,
+        plus the blocks the hybrid-state retention pins, which it evicts when
+        an allocation needs them."""
         block_pool = getattr(
             getattr(self, "kv_cache_manager", None), "block_pool", None
         )
@@ -974,6 +1054,8 @@ class PrefixAwareScheduler(PrefixAwareAdmission, AsyncScheduler):
         except Exception:
             return None
         if isinstance(free_blocks, int) and not isinstance(free_blocks, bool):
+            if self._retention is not None:
+                free_blocks += self._retention.num_pinned_blocks()
             return free_blocks
         return None
 
