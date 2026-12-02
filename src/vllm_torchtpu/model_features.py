@@ -128,6 +128,61 @@ class SharedFeatures:
     # second hybrid model with MTP (besides Qwen4Exp) shows no regression.
     fused_read_offset_update: bool = False
 
+    # Runner (async spec decode): build a one-chunk step's substitution
+    # source and rejected count in one compiled program (_spec_tail), warmed
+    # for every live request count.
+    # Off by default: it warms one program per live request count, timed only
+    # on the models that ask for it. TODO(DRZDONG): make it the default and
+    # remove this field once a same-rig TPU run of a second async spec-decode
+    # model shows no startup or step-time regression.
+    spec_tail_compiled: bool = False
+
+    # Runner (async spec decode, fast token substitution): a 1:1 steady-decode
+    # substitution is one compiled slice of the parked source
+    # (_substitute_fresh_ids) instead of an eager view; with
+    # subst_extract_fused the verified drafts are gathered in the same
+    # program.
+    # Off by default: each adds compiled programs, timed only on the models
+    # that ask for them. TODO(DRZDONG): make both the default and remove these
+    # fields once a same-rig TPU run of a second async spec-decode model with
+    # fast token substitution shows no regression.
+    subst_fresh_ids: bool = False
+    subst_extract_fused: bool = False
+
+    # Runner (hybrid models): stage the chunk's mamba seed copies, read-offset
+    # resets and input-staging fence right before the forward
+    # (_stage_seed_copies_late), after the substitution and draft gather.
+    # Off by default: it moves the input-staging fence, timed only on the
+    # models that ask for it. TODO(DRZDONG): make it the default and remove
+    # this field once a same-rig TPU step-time run of a second hybrid model
+    # with async spec decode shows no regression.
+    seed_copies_late: bool = False
+
+    # Runner (async spec decode): enqueue the verified-draft gather after the
+    # target forward is launched; only the rejection sampler reads it.
+    # Off by default: timed only on the models that ask for it.
+    # TODO(DRZDONG): make it the default and remove this field once a
+    # same-rig TPU step-time run of a second async spec-decode model shows no
+    # regression.
+    extract_after_forward: bool = False
+
+    # Runner: per-request sampled-token lists built in plain Python
+    # (valid_token_lists) instead of four torch CPU ops.
+    # Off by default: faster only for the few rows of a decode step; not
+    # timed on large batches. TODO(DRZDONG): make it the default and remove
+    # this field once a host-time run at the largest served batch shows no
+    # regression.
+    host_token_lists: bool = False
+
+    # Runner: copy sampled tokens into a ring of preallocated pinned host
+    # buffers instead of a fresh pageable tensor each step.
+    # Off by default: TpuPlatform reports no pinned memory, so this relies on
+    # the torch_tpu host allocator; no TPU CI test runs it yet.
+    # TODO(DRZDONG): make it the default and remove this field once a TPU CI
+    # test runs from_device_chunks with it on and a same-rig TPU run shows no
+    # regression.
+    pinned_token_copy: bool = False
+
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):
             value = self.__dict__[field.name]
