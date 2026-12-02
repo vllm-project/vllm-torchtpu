@@ -19,9 +19,10 @@ from absl.testing import absltest, parameterized
 
 from vllm_torchtpu.kernels.deepseek_v4.o_projection import (
     LANE,
-    gather_cos_sin,
+    expand_cos_sin,
     wo_a_projection,
 )
+from vllm_torchtpu.kernels.deepseek_v4.rope import _cos_sin_lanes
 
 from .rope_test import make_cos_sin_cache, rope_ref_impl
 
@@ -75,6 +76,17 @@ def make_inputs(
 
 # TODO: improve test coverage.
 class OProjectionTest(parameterized.TestCase):
+    @parameterized.product(rotary_dim=(ROTARY_DIM, LANE), inverse=(False, True))
+    def test_expand_cos_sin_matches_the_rope_kernel_lanes(self, *, rotary_dim, inverse):
+        cos_sin = jnp.asarray(
+            make_cos_sin_cache(MAX_POSITION, rotary_dim), dtype=jnp.float32
+        )
+        cos, sin = _cos_sin_lanes(cos_sin, rotary_dim=rotary_dim, inverse=inverse)
+        np.testing.assert_array_equal(
+            expand_cos_sin(cos_sin, inverse=inverse),
+            jnp.concatenate([cos, sin], axis=-1),
+        )
+
     @parameterized.named_parameters(
         dict(  # DeepSeek-V4-Flash, unsharded.
             testcase_name="dsv4_flash",
@@ -113,7 +125,7 @@ class OProjectionTest(parameterized.TestCase):
         cos_sin_cache = jnp.asarray(
             make_cos_sin_cache(MAX_POSITION, ROTARY_DIM), dtype=jnp.float32
         )
-        cos_sin = gather_cos_sin(positions, cos_sin_cache, inverse=True)
+        cos_sin = expand_cos_sin(cos_sin_cache[positions], inverse=True)
         self.assertEqual(cos_sin.shape, (num_tokens, 2 * LANE))
         out = wo_a_projection(
             activations,
