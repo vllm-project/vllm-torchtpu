@@ -13,12 +13,14 @@ from vllm_torchtpu import envs
 from vllm_torchtpu.kernels.deepseek_v4.o_projection import wo_a_projection
 from vllm_torchtpu.kernels.deepseek_v41 import output_projection
 from vllm_torchtpu.kernels.deepseek_v41.csa2.cache import (
+    gather_csa2_kv_sc,
     prepare_main_records,
     prepare_swa_metadata,
     publish_csa2_kv,
 )
 from vllm_torchtpu.kernels.deepseek_v41.csa2.csa2 import csa2
 from vllm_torchtpu.kernels.deepseek_v41.csa2.pipeline import (
+    csa2_attend_rows,
     csa2_gather_chunk_size,
     csa2_pipeline_chunks,
 )
@@ -224,12 +226,205 @@ def _gather_attend(
     )
 
 
+def _select_gather_attend(
+    index_q: jax.Array,
+    index_banks: tuple[jax.Array, ...],
+    index_table: jax.Array,
+    weights: jax.Array,
+    index_lengths: jax.Array,
+    candidates: jax.Array,
+    requests: jax.Array,
+    batch_max: jax.Array,
+    index_starts: jax.Array,
+    lengths: jax.Array,
+    swa_valid: jax.Array,
+    q: jax.Array,
+    raw: jax.Array,
+    high: jax.Array | None,
+    scales: jax.Array,
+    high_scales: jax.Array | None,
+    pages: jax.Array,
+    main_starts: jax.Array,
+    swa: jax.Array,
+    swa_high: jax.Array | None,
+    starts: jax.Array,
+    positions: jax.Array,
+    sink: jax.Array,
+    rope_rows: jax.Array,
+    metadata: jax.Array,
+    bounds: jax.Array,
+    layout_args: tuple[int, ...],
+    topk: int,
+    block_size: int,
+    score_width: int,
+    main_page_size: int,
+    swa_page_size: int,
+    ratio: int,
+    scale: float,
+    non_causal: bool,
+    bq: int,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Index selection, KV gather and attention of a source layer in one program.
+
+    Each prefill indexer tile's selection is gathered and attended while
+    later tiles are still scored (TensorCore) and selected (SparseCore), so
+    the gather overlaps scoring instead of following the whole selection;
+    other batches gather and attend the whole selection at once, as
+    `_gather_attend` does. Returns the attention output, the selected logical
+    IDs [T,512] for stage reuse, and the gathered words, scales and valid
+    counts.
+    """
+    from .index_candidates import select_indices_and_blocks
+
+    tokens = q.shape[0]
+    swa_pages = swa_word_pages(
+        swa if swa_high is None else (swa, swa_high), swa_page_size
+    )
+    word_banks = raw if high is None else (raw, high)
+    scale_banks = scales if high_scales is None else (scales, high_scales)
+    rope = _inverse_rope(rope_rows)
+    sink = sink.astype(jnp.float32)
+    kwargs = dict(
+        swa_metadata=metadata,
+        swa_bounds=bounds if non_causal else None,
+        scale=scale,
+        compress_ratio=ratio,
+        bq=bq,
+    )
+
+    def mask(start, selected):
+        end = start + selected.shape[0]
+        valid = (
+            (selected >= 0)
+            & (selected < lengths[start:end])
+            & swa_valid[start:end, None]
+        )
+        return jnp.where(valid, selected, -1)
+
+    def attend(out, owners, offset, tile_counts):
+        return csa2_attend_rows(
+            q,
+            (owners[0].reshape(tokens, 512, 128), owners[1].reshape(tokens, 512)),
+            tile_counts,
+            out,
+            swa_pages,
+            starts,
+            positions,
+            sink,
+            rope,
+            offset=offset,
+            kv_owner=True,
+            **kwargs,
+        )
+
+    def consume(start, selected, state, following):
+        selected = mask(start, selected)
+        if state is None and selected.shape[0] == tokens:
+            # The whole selection at once (no tile pipeline).
+            return (
+                _gather_attend(
+                    q,
+                    raw,
+                    high,
+                    scales,
+                    high_scales,
+                    selected,
+                    pages,
+                    main_starts,
+                    swa,
+                    swa_high,
+                    starts,
+                    positions,
+                    sink,
+                    rope_rows,
+                    metadata,
+                    bounds,
+                    main_page_size,
+                    swa_page_size,
+                    ratio,
+                    scale,
+                    non_causal,
+                    bq,
+                ),
+                following,
+            )
+        rows = selected.shape[0]
+        records, counts = prepare_main_records(
+            selected,
+            pages,
+            jnp.clip(main_starts - start, 0, rows),
+            page_size=main_page_size,
+            onehot_requests=envs.TPU_ONEHOT_TABLE_LOOKUP,
+        )
+        if following is not None:
+            # Records before the pipeline's next step, so the gather is
+            # issued ahead of it and runs beside it instead of after it.
+            records, following = jax.lax.optimization_barrier((records, following))
+        if state is None:
+            out, owners = None, None
+            all_counts = jnp.zeros((tokens,), jnp.int32)
+        else:
+            out, *owners, all_counts, pending = state
+            # Attention runs one tile behind the gather, on rows complete in
+            # the owners, and reads them before this tile's gather updates
+            # them in place.
+            out = attend(out, owners, start - pending.shape[0], pending)
+            owners, out = jax.lax.optimization_barrier((tuple(owners), out))
+        # Tiles gather into whole-T owners, which attention and later layers
+        # read in place: no per-tile copy into a reuse buffer.
+        owners = gather_csa2_kv_sc(
+            word_banks,
+            scale_banks,
+            records,
+            owners,
+            deep=True,
+            rows=None if owners else tokens * 512,
+            row_offset=start * 512,
+        )
+        all_counts = jax.lax.dynamic_update_slice_in_dim(all_counts, counts, start, 0)
+        if start + rows < tokens:
+            return (out, *owners, all_counts, counts), following
+        out = attend(out, owners, start, counts)
+        kv = (owners[0].reshape(tokens, 512, 128), owners[1].reshape(tokens, 512))
+        return (out, *kv, all_counts), following
+
+    selected, (output, words, gathered_scales, counts) = select_indices_and_blocks(
+        index_q,
+        index_banks,
+        index_table,
+        weights,
+        index_lengths,
+        candidates,
+        requests,
+        batch_max,
+        index_starts,
+        layout_args,
+        topk,
+        block_size,
+        False,
+        False,
+        True,
+        score_width,
+        consume=consume,
+    )
+    return output, mask(0, selected), words, gathered_scales, counts
+
+
 def _fake_gather_attend(q, raw, high, scales, high_scales, *_):
     return (
         torch.empty_like(q),
         raw.new_empty((q.shape[0], 512, 128)),
         scales.new_empty((q.shape[0], 512)),
         raw.new_empty((q.shape[0],)),
+    )
+
+
+def _fake_select_gather_attend(index_q, index_banks, index_table, weights, *rest):
+    q, raw, high, scales = rest[7:11]
+    return (
+        torch.empty_like(q),
+        raw.new_empty((q.shape[0], 512), dtype=torch.int32),
+        *_fake_gather_attend(q, raw, high, scales, None)[1:],
     )
 
 
@@ -465,6 +660,12 @@ def initialize_csa2_ops() -> None:
             _fake_gather_attend,
         ),
         (
+            "select_gather_attend",
+            _select_gather_attend,
+            (P(),) * 26 + (None,) * 10,
+            _fake_select_gather_attend,
+        ),
+        (
             "project",
             _project,
             (P(),) * 3,
@@ -488,6 +689,7 @@ def initialize_csa2_ops() -> None:
         "publish_main_banked": 4,
         "publish_swa_banked": 2,
         "gather_attend": 4,
+        "select_gather_attend": 5,
     }
     donated = {
         "prepare_publish_swa": (0,),
@@ -672,6 +874,92 @@ def attention(
         non_causal,
         bq,
     )
+
+
+def select_attention(
+    index_q: torch.Tensor,
+    index_cache: Any,
+    index_table: torch.Tensor,
+    weights: torch.Tensor,
+    index_lengths: torch.Tensor,
+    requests: torch.Tensor,
+    batch_max: torch.Tensor,
+    index_starts: torch.Tensor,
+    lengths: torch.Tensor,
+    swa_valid: torch.Tensor,
+    q: torch.Tensor,
+    swa: "PagedCacheRows",
+    main: "PagedCacheRows",
+    pages: torch.Tensor,
+    main_starts: torch.Tensor,
+    starts: torch.Tensor,
+    positions: torch.Tensor,
+    sink: torch.Tensor,
+    rope_rows: torch.Tensor,
+    metadata: torch.Tensor,
+    bounds: torch.Tensor,
+    *,
+    topk: int,
+    block_size: int,
+    score_width: int,
+    ratio: int,
+    scale: float,
+    non_causal: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """A source layer's index selection and attention (`_select_gather_attend`).
+
+    The index arguments are those of the packed FP8 indexer's dense selection.
+    Returns the attention output and the selected logical IDs, whose gathered
+    KV is published to the stage's gathered-KV cache for the layers that
+    reuse it.
+    """
+    from . import attention_kernels
+
+    assert main.scale is not None
+    output, records, words, scales, counts = _ops["select_gather_attend"](
+        index_q,
+        index_cache.banks,
+        index_table.int(),
+        weights,
+        index_lengths.flatten().int(),
+        index_lengths.new_empty((index_q.shape[0], 0), dtype=torch.int32),
+        requests.int(),
+        batch_max.reshape(1).int(),
+        index_starts.int(),
+        lengths.int(),
+        swa_valid,
+        q,
+        main.raw,
+        main.raw_hi,
+        main.scale,
+        main.scale_hi,
+        pages.int(),
+        main_starts.int(),
+        swa.raw,
+        swa.raw_hi,
+        starts.int(),
+        positions.int(),
+        sink,
+        rope_rows,
+        metadata.int(),
+        bounds.int(),
+        index_cache._layout_args(),
+        topk,
+        block_size,
+        score_width,
+        main.shape[1],
+        swa.shape[1],
+        ratio,
+        scale,
+        non_causal,
+        6 if q.shape[0] <= 384 else 16,
+    )
+    cache = attention_kernels._active_gathered_kv
+    if cache is not None:
+        cache.put(
+            main, records, ("csa2", main.shape[1]), (words, scales), valid_counts=counts
+        )
+    return output, records
 
 
 def project(
