@@ -6702,22 +6702,22 @@ class TPUModelRunner(GPUModelRunner):
                     # token) are fine in a K+1 tile.
                     # A REPLICATED (tp=1) draft moves to the LOCAL
                     # (non-shard_map) kernel, which is 1-wide; its width is
-                    # folded into the threshold below. Under a tp=1 target the
-                    # draft keeps the target's kernel instead, which reads the
-                    # pool as the stage allocated it: on a block-major or
-                    # seq-along-lane (HND) pool, which the local kernel
-                    # refuses at build (it takes no block_major or kv_layout),
-                    # and on a pipeline stage, as the PP8 x TP1 prefill legs
-                    # of the Qwen3.5 validation entries ran it.
+                    # folded into the threshold below. The local kernel takes
+                    # no kv_layout or block_major, so it refuses a
+                    # seq-along-lane (HND) or block-major pool when it is
+                    # built. Under a tp=1 target the draft is not replicated
+                    # relative to the target, and on such a pool it keeps the
+                    # target's kernel, which reads the pool as allocated.
                     replicated_draft = False
                     if is_draft:
                         assert self.speculative_config is not None
                         keeps_target_kernel = (
                             self.parallel_config.tensor_parallel_size == 1
                             and (
-                                self.parallel_config.pipeline_parallel_size > 1
+                                impl._pool_is_seq_along_lane
+                                # Unreachable while the block-major pool refuses
+                                # speculative decoding; right once it admits it.
                                 or impl._bm_kernel
-                                or impl._pool_is_seq_along_lane
                             )
                         )
                         replicated_draft = (

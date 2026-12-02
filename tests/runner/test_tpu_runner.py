@@ -2181,8 +2181,8 @@ class TestInitializeAttentionKernelsThreshold:
     replicated (`draft_tensor_parallel_size == 1`) drafts relocated to the
     local RPA kernel are pinned to 1, which pulls the shared threshold down
     to 1. A tp=1 draft under a tp=1 target keeps the target's kernel and its
-    K+1-wide tile on a pipeline stage and on a block-major or seq-along-lane
-    pool, which the local kernel cannot read."""
+    K+1-wide tile on a seq-along-lane or block-major pool, which the local
+    kernel refuses when it is built."""
 
     def _make_runner(
         self,
@@ -2254,47 +2254,41 @@ class TestInitializeAttentionKernelsThreshold:
         # must not reach its DECODE stage.
         assert runner.reorder_batch_threshold == 1
 
-    def test_draft_on_a_tp1_pipeline_stage_keeps_the_target_kernel(self):
-        """On a pipeline stage with a tp=1 target the draft is not replicated
-        relative to the target: it keeps the target's kernel, which reads the
-        pool's KV layout, and its verify width."""
+    @pytest.mark.parametrize("pp", [1, 8])
+    def test_draft_under_a_tp1_target_on_a_flat_pool_keeps_the_local_kernel(self, pp):
+        """On a pool the local kernel reads, a tp=1 draft under a tp=1 target
+        keeps the local kernel and its 1-wide tile, as on main, on one stage
+        and on a pipeline stage alike."""
         runner, layers = self._make_runner(
             {"target": 4, "draft": 4},
             draft_names=("draft",),
             draft_tp=1,
             target_tp=1,
-            pp=8,
-        )
-        self._run(runner, layers)
-        assert layers["draft"].impl.decode_query_size == 4
-        assert "_kernel_entry" not in vars(layers["draft"].impl)
-        assert runner.reorder_batch_threshold == 4
-
-    def test_draft_on_a_single_stage_tp1_target_keeps_the_local_kernel(self):
-        """Without a pipeline, on a pool the local kernel reads, a tp=1 draft
-        under a tp=1 target keeps the local kernel and its 1-wide tile."""
-        runner, layers = self._make_runner(
-            {"target": 4, "draft": 4}, draft_names=("draft",), draft_tp=1, target_tp=1
+            pp=pp,
         )
         self._run(runner, layers)
         assert layers["draft"].impl.decode_query_size == 1
         assert "_kernel_entry" in vars(layers["draft"].impl)
+        assert runner.reorder_batch_threshold == 1
 
+    @pytest.mark.parametrize("pp", [1, 8])
     @pytest.mark.parametrize(
         "pool", [dict(block_major=True), dict(seq_along_lane=True)]
     )
     def test_draft_on_a_pool_the_local_kernel_refuses_keeps_the_target_kernel(
-        self, pool
+        self, pool, pp
     ):
-        """A single-stage tp=1 target with a block-major or seq-along-lane
-        (HND) pool: the local kernel takes no block_major or kv_layout and
-        refuses that pool when it is built, so the draft keeps the target's
-        kernel, which reads it."""
+        """A tp=1 target with a block-major or seq-along-lane (HND) pool: the
+        local kernel takes no block_major or kv_layout and refuses that pool
+        when it is built, so the draft keeps the target's kernel, which reads
+        it. A PP8 x TP1 prefill leg with `--attention-backend CUSTOM` and
+        `VLLM_KV_CACHE_LAYOUT=HND` is the seq-along-lane case at pp=8."""
         runner, layers = self._make_runner(
             {"target": 4, "draft": 4},
             draft_names=("draft",),
             draft_tp=1,
             target_tp=1,
+            pp=pp,
             **pool,
         )
         self._run(runner, layers)
@@ -2302,9 +2296,29 @@ class TestInitializeAttentionKernelsThreshold:
         assert "_kernel_entry" not in vars(layers["draft"].impl)
         assert runner.reorder_batch_threshold == 4
 
-    def test_draft_under_a_sharded_target_is_replicated_on_any_pool(self):
-        """Under a sharded target the rule is unchanged: a tp=1 draft moves to
-        the local kernel whatever the pool."""
+    @pytest.mark.parametrize("pp", [1, 8])
+    def test_draft_under_a_sharded_target_takes_the_local_kernel(self, pp):
+        """Under a sharded target a tp=1 draft is replicated and moves to the
+        local kernel, as on main, on one stage and on a pipeline stage."""
+        runner, layers = self._make_runner(
+            {"target": 4, "draft": 4},
+            draft_names=("draft",),
+            draft_tp=1,
+            target_tp=2,
+            pp=pp,
+        )
+        self._run(runner, layers)
+        assert layers["draft"].impl.decode_query_size == 1
+        assert "_kernel_entry" in vars(layers["draft"].impl)
+        assert runner.reorder_batch_threshold == 1
+
+    def test_draft_under_a_sharded_target_on_hnd_still_takes_the_local_kernel(
+        self,
+    ):
+        """Only a tp=1 target keeps the draft on its kernel. Under a sharded
+        target a tp=1 draft on a seq-along-lane (HND) pool moves to the local
+        kernel, which then refuses that pool when it is built: such an engine
+        fails at start, as on main."""
         runner, layers = self._make_runner(
             {"target": 4, "draft": 4},
             draft_names=("draft",),
