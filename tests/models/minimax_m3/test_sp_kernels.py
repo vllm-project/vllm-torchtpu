@@ -111,13 +111,16 @@ def test_quantize_rows_pallas_matches_exact(rows):
     if rows >= 4:
         x[1] = 0.0  # all-zero row: 1e-30 floor
     x = jnp.asarray(x, jnp.bfloat16)
-    q, s = sp_quant_rows.quantize_rows_pow2(x, interpret=True)
     q_ref, s_ref = _pow2_rows_exact(x)
-    assert q.dtype == jnp.float8_e4m3fn and s.shape == (rows, 1)
-    np.testing.assert_array_equal(np.asarray(s), s_ref)
-    np.testing.assert_array_equal(
-        np.asarray(q).view(np.uint8), np.asarray(q_ref).view(np.uint8)
-    )
+    # Rows [T, 256] and token-major heads [T, 2, 128] (same rows).
+    for xin in (x, x.reshape(rows, 2, 128)):
+        q, s = sp_quant_rows.quantize_rows_pow2(xin, interpret=True)
+        assert q.dtype == jnp.float8_e4m3fn and q.shape == (rows, 256)
+        assert s.shape == (rows, 1)
+        np.testing.assert_array_equal(np.asarray(s), s_ref)
+        np.testing.assert_array_equal(
+            np.asarray(q).view(np.uint8), np.asarray(q_ref).view(np.uint8)
+        )
 
 
 def test_quantize_rows_pallas_all_bf16_maxima():
