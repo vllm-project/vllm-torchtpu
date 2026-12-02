@@ -15,18 +15,16 @@
 (VLLM_TPU_VERIFY_FUSED, VLLM_TPU_VERIFY_ONE_DRAW, VLLM_TPU_VERIFY_FUSED_READ_OFFSETS):
 the bonus/target logit gathers, the bonus-token sample, the per-position
 sampling-parameter gathers and the rejection sampler as one program. Same
-code as the reference runner; `Qwen38Runner._sample_spec_verify_fused` calls it."""
+code as the reference runner; `RunnerSteps._sample_spec_verify_fused` calls it."""
 
 import math
 
 import torch
 
+from vllm_torchtpu.compilation.direct_dispatch import tpu_compile as _tpu_compile
 from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
     SAMPLING_EPS,
     apply_top_k_top_p,
-)
-from vllm_torchtpu.models.qwen4_exp.experimental.compilation.direct_dispatch import (
-    tpu_compile as _tpu_compile,
 )
 from vllm_torchtpu.models.qwen4_exp.experimental.sample.rejection_sampler import (
     _random_rejection_sample_impl,

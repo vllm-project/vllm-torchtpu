@@ -14,7 +14,7 @@
 """VLLM_TPU_CANDIDATE_SAMPLING: the candidate verify programs of the runner.
 
 Copied from the served reference's runner/tpu_runner.py (the
-`_candidate_verify_*` helpers); `Qwen38Runner` dispatches to them. The fused
+`_candidate_verify_*` helpers); `RunnerSteps` dispatches to them. The fused
 program's read-offset scatter is this directory's `_update_read_offsets_impl`,
 which returns the per-row offsets (the boundary state copies read them).
 """
@@ -23,9 +23,7 @@ import functools
 
 import torch
 
-from vllm_torchtpu.models.qwen4_exp.experimental.compilation.direct_dispatch import (
-    tpu_compile as _tpu_compile,
-)
+from vllm_torchtpu.compilation.direct_dispatch import tpu_compile as _tpu_compile
 from vllm_torchtpu.models.qwen4_exp.experimental.sample.candidate_sampling import (
     candidate_verify_op,
 )
@@ -205,12 +203,10 @@ def _candidate_verify_fused_program(vocab_size: int, synthetic: bool):
     output, returned after it. The last two read the verify output only.
     Returns the verify output, then the per-row read offsets (with
     `read_offsets`), then the seed's outputs (with `seed_input_ids`)."""
-    from vllm_torchtpu.models.qwen4_exp.experimental.runner.runner import (
-        _update_read_offsets_impl,
-    )
     from vllm_torchtpu.models.qwen4_exp.experimental.spec_decode.eagle3 import (
         _async_seed_inputs_impl,
     )
+    from vllm_torchtpu.runner.tpu_runner import _update_read_offsets_impl
 
     verify = _candidate_verify_fn(vocab_size, synthetic)
 

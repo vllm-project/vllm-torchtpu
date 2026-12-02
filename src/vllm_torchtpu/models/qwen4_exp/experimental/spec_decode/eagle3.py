@@ -35,6 +35,7 @@ from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.model_loader import get_model_loader
 from vllm.v1.kv_cache_interface import FullAttentionSpec
 
+from vllm_torchtpu.compilation.direct_dispatch import tpu_compile
 from vllm_torchtpu.layers.adapter import token_padding
 from vllm_torchtpu.layers.adapter.pipelined_fused_moe import (
     fixed_moe_collection_chunks,
@@ -63,7 +64,6 @@ from vllm_torchtpu.spec_decode.utils import (
 from vllm_torchtpu.utils import synchronize_tensors
 
 from .. import plan
-from ..compilation.direct_dispatch import tpu_compile
 from ..megakernel.errors import MegakernelConfigError, MegakernelSetupError
 from .shard_argmax import attach_fp8_head, greedy_draft_token
 

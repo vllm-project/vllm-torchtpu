@@ -210,9 +210,7 @@ class TestStagedMetadataCopy:
         products; a block crossing runs the walk again. Values always equal
         the plain per-group build."""
         from vllm_torchtpu.models.qwen4_exp.experimental.runner import metadata as am
-        from vllm_torchtpu.models.qwen4_exp.experimental.runner import (
-            steady_decode_metadata as steady_md,
-        )
+        from vllm_torchtpu.runner import steady_decode_metadata as steady_md
 
         set_features(monkeypatch, VLLM_TPU_STEADY_METADATA_REUSE=True)
         runner = self._make_runner_mock(num_groups=3, max_num_blocks_per_req=6)
@@ -435,9 +433,7 @@ class TestStagedMetadataCopy:
         VLLM_TPU_STAGED_WALK_CLASS_GATHER off) produce bit-identical results
         across multiple distinct (num_blocks, block_size) geometries compared
         to eager execution."""
-        set_features(
-            monkeypatch, VLLM_TPU_STAGED_WALK_CLASS_GATHER=class_gather == "1"
-        )
+        set_features(monkeypatch, VLLM_TPU_STAGED_WALK_CLASS_GATHER=class_gather == "1")
         window = 3
         runner = self._make_runner_mock(num_groups=4, max_num_blocks_per_req=6)
         # Group 3 uses a distinct (num_blocks, block_size) class from groups 1 & 2.

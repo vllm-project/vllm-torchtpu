@@ -325,6 +325,35 @@ SHARED_FEATURES: dict[str, str] = {
     "kv_budget_pin_tolerance": "VLLM_TPU_KV_BUDGET_PIN_TOLERANCE",
     "envs_freeze": "VLLM_TPU_ENVS_FREEZE",
     "gil_switch_interval_us": "VLLM_TPU_GIL_SWITCH_INTERVAL_US",
+    # Runner (TPUModelRunner behind SharedFeatures fields).
+    "sampling_params_reuse": "VLLM_TPU_SAMPLING_PARAMS_REUSE",
+    "sampling_params_memo": "VLLM_TPU_SAMPLING_PARAMS_MEMO",
+    "sampling_copies_whole": "VLLM_TPU_SAMPLING_COPIES_WHOLE",
+    "spec_tail_compiled": "VLLM_TPU_SPEC_TAIL_COMPILED",
+    "subst_fresh_ids": "VLLM_TPU_SUBST_FRESH_IDS",
+    "subst_extract_fused": "VLLM_TPU_SUBST_EXTRACT_FUSED",
+    "seed_copies_late": "VLLM_TPU_SEED_COPIES_LATE",
+    "extract_after_forward": "VLLM_TPU_EXTRACT_AFTER_FORWARD",
+    "host_token_lists": "VLLM_TPU_HOST_TOKEN_LISTS",
+    "pinned_token_copy": "VLLM_TPU_PINNED_TOKEN_COPY",
+    "steady_decode_metadata": "VLLM_TPU_STEADY_DECODE_METADATA",
+    "zero_padded_seq_lens": "VLLM_TPU_ZERO_PADDED_SEQ_LENS",
+    "warm_serving_threads": "VLLM_TPU_WARM_SERVING_THREADS",
+    "warm_spec_logits_lengths": "VLLM_TPU_WARM_SPEC_LOGITS_LENGTHS",
+    "direct_dispatch": "VLLM_TPU_DIRECT_DISPATCH",
+}
+
+# Shared runner features every Qwen4Exp profile serves (the reference runner
+# had them unconditionally).
+ALWAYS_SHARED_FEATURES: dict[str, Any] = {
+    # The post-verify read offsets in one program.
+    "fused_read_offset_update": True,
+    # Speculative seed-copy sources in one program.
+    "spec_seed_rows_compiled": True,
+    # The draft launches before waiting on the previous token copy.
+    "draft_before_prev_copy_wait": True,
+    # Stage timings only with a KV connector to report them.
+    "stage_timing_needs_sink": True,
 }
 
 
@@ -332,7 +361,9 @@ def shared_features(vllm_config: Any) -> dict[str, Any]:
     """The shared features this config's profile serves
     (`vllm_torchtpu.model_features`); needs no bind, so any process can ask."""
     feats = features(resolve_plan(vllm_config), vllm_config)
-    return {shared: feats[name] for shared, name in SHARED_FEATURES.items()}
+    out = {shared: feats[name] for shared, name in SHARED_FEATURES.items()}
+    out.update(ALWAYS_SHARED_FEATURES)
+    return out
 
 
 def compile_key_factors(vllm_config: Any = None) -> dict[str, Any]:

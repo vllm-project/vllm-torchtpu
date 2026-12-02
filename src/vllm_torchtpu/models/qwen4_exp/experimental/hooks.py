@@ -13,10 +13,11 @@
 # limitations under the License.
 """Shared-core interface implementations for experimental Qwen3.8-Flash.
 
-`models/qwen4_exp.register()` registers the architectures, the MTP draft and
-the runner subclass by path without importing this package (the model
-directory contract). The runner subclass calls `register_runtime()` before the
-shared runner builds anything, in every process that serves the model.
+`models/qwen4_exp.register()` registers the architectures and the MTP draft
+by path, and the runner hooks (`make_adapter`, `setup_runner`) through
+functions that import this package on first use (the model directory
+contract). `setup_runner` calls `register_runtime()` before the stock runner
+builds anything, in every process that serves the model.
 """
 
 from . import plan
@@ -27,11 +28,22 @@ QWEN4_EXP_ARCHITECTURES = (
 )
 
 
-def _make_adapter(runner):
+def make_adapter(runner):
+    """The model adapter: inputs, cache and runner steps (`ModelHooks`)."""
     # Deferred: inputs imports the model cache, which only a runner needs.
     from .inputs import Qwen4ExpAdapter
 
     return Qwen4ExpAdapter(runner)
+
+
+def setup_runner(vllm_config) -> None:
+    """The runner hooks' setup, at the start of `TPUModelRunner.__init__`:
+    bind the worker's plan (every feature the runner steps, the drafter and
+    the model read; the config hook bound it in the engine process only) and
+    register the runtime extensions."""
+    if vllm_config is not None:
+        plan.bind(vllm_config)
+    register_runtime()
 
 
 def _make_draft_proposer(runner, vllm_config):
@@ -45,16 +57,14 @@ def _make_draft_proposer(runner, vllm_config):
 def register_runtime() -> None:
     """Register the runner-side extensions of the experimental model.
 
-    Called by `Qwen38Runner.__init__` before `TPUModelRunner.__init__`, which
-    selects the adapter and draft proposer and later computes the compile
-    hash. Idempotent.
+    Called from `setup_runner` at the start of `TPUModelRunner.__init__`,
+    which selects the draft proposer and later the adapter, and computes the
+    compile hash. Idempotent.
     """
     from vllm_torchtpu.compilation.tpu_compiler import register_compile_cache_key
 
-    # The runner hands this model its inputs and cache through the adapter.
-    from vllm_torchtpu.runner.model_adapters import register_model_adapter
-
-    register_model_adapter(QWEN4_EXP_ARCHITECTURES, _make_adapter)
+    # The adapter (`make_adapter`) and this setup are registered by the model
+    # directory's `register()`.
     # The adapter's metadata walk re-packs block tables by BlockTable version.
     from .runner.metadata import _install_block_table_version
 

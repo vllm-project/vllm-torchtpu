@@ -53,9 +53,7 @@ def _eager(fn):
 
 
 def _reference_bonus(logits, temps, u, top_k, top_p):
-    from vllm_torchtpu.models.qwen4_exp.experimental.runner.runner import (
-        Qwen38Runner as TPUModelRunner,
-    )
+    from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 
     runner = types.SimpleNamespace(
         _apply_temperature=functools.partial(TPUModelRunner._apply_temperature, None)
@@ -379,8 +377,8 @@ def test_candidate_sampling_is_off_unless_the_profile_serves_it(profile, enabled
     ],
 )
 def test_candidates_only_when_every_request_keeps_few_tokens(change, expected):
-    from vllm_torchtpu.models.qwen4_exp.experimental.runner.runner import (
-        Qwen38Runner as TPUModelRunner,
+    from vllm_torchtpu.models.qwen4_exp.experimental.runner.steps import (
+        RunnerSteps as TPUModelRunner,
     )
     from vllm_torchtpu.models.qwen4_exp.experimental.sample.candidate_sampling import (
         MAX_TOP_K,
@@ -409,7 +407,10 @@ def test_candidates_only_when_every_request_keeps_few_tokens(change, expected):
     scheduler_output = types.SimpleNamespace(
         has_structured_output_requests=change == "structured"
     )
-    assert TPUModelRunner._samples_candidates(runner, scheduler_output) is expected
+    assert (
+        _steps_call(TPUModelRunner._samples_candidates, runner, scheduler_output)
+        is expected
+    )
 
 
 @pytest.mark.parametrize("synthetic", [False, True])
@@ -501,7 +502,7 @@ def test_candidate_verify_fused_program_folds_neighbours(monkeypatch):
     `hidden[indices]` (VLLM_TPU_CANDIDATE_VERIFY_LOGITS) and leaves the read
     offsets as `_update_read_offsets_impl` does (VLLM_TPU_CANDIDATE_VERIFY_RO)."""
     from vllm_torchtpu.models.qwen4_exp.experimental.runner import candidate as tr
-    from vllm_torchtpu.models.qwen4_exp.experimental.runner import runner as qr
+    from vllm_torchtpu.runner import tpu_runner as qr
 
     next_tokens = torch.tensor(
         [[5, 6, -1, -1], [7, -1, -1, -1], [1, 2, 3, 4]], dtype=torch.int32
@@ -579,10 +580,52 @@ def test_candidate_verify_fused_program_folds_neighbours(monkeypatch):
 
 
 def _bind_candidate_chunk(runner, runner_cls):
-    """The model runner dispatches a candidate chunk through
-    `_sample_spec_verify_candidate_chunk`."""
+    """The runner steps dispatch a candidate chunk through
+    `_sample_spec_verify_candidate_chunk`. The stub stands for both the
+    steps object and its runner."""
+    runner.runner = runner
     runner._sample_spec_verify_candidate_chunk = functools.partial(
         runner_cls._sample_spec_verify_candidate_chunk, runner
+    )
+
+
+def _steps_call(fn, runner, *args):
+    """`fn` (a RunnerSteps method) on a stub that stands for both the steps
+    object and its runner."""
+    runner.runner = runner
+    return fn(runner, *args)
+
+
+def _verify_chunk(
+    runner,
+    logits,
+    md,
+    grammar_output,
+    scheduler_output,
+    start,
+    end,
+    all_greedy,
+    generator,
+):
+    """`RunnerSteps.sample_verify_chunk`'s dispatch for one chunk."""
+    from vllm_torchtpu.models.qwen4_exp.experimental.runner.steps import (
+        RunnerSteps,
+    )
+    from vllm_torchtpu.runner.model_adapters import VerifyChunk
+
+    runner.runner = runner
+    return RunnerSteps._sample_owned_verify_chunk(
+        runner,
+        VerifyChunk(
+            logits=logits,
+            md=md,
+            grammar_output=grammar_output,
+            scheduler_output=scheduler_output,
+            cur_start_idx=start,
+            cur_end_idx=end,
+            all_greedy=all_greedy,
+            sampling_generator=generator,
+        ),
     )
 
 
@@ -591,8 +634,8 @@ def test_candidate_chunk_folds_read_offsets_only_when_switched_on(monkeypatch):
     marks them applied) only with VLLM_TPU_CANDIDATE_VERIFY_RO, a device
     offset buffer and slot groups; otherwise the separate scatter runs."""
     from tests.models.qwen4_exp.experimental.qwen38_test_utils import set_features
-    from vllm_torchtpu.models.qwen4_exp.experimental.runner.runner import (
-        Qwen38Runner as TPUModelRunner,
+    from vllm_torchtpu.models.qwen4_exp.experimental.runner.steps import (
+        RunnerSteps as TPUModelRunner,
     )
     from vllm_torchtpu.models.qwen4_exp.experimental.sample.candidate_sampling import (
         VocabShardLogits,
@@ -609,7 +652,13 @@ def test_candidate_chunk_folds_read_offsets_only_when_switched_on(monkeypatch):
         (True, tpu_buffer, None, None),
         (True, tpu_buffer, groups_, (tpu_buffer, groups_, 2)),
     ]
-    set_features(monkeypatch, VLLM_TPU_FUSED_READ_OFFSET_UPDATE=True)
+    from vllm_torchtpu import model_features
+
+    monkeypatch.setattr(
+        model_features,
+        "_current",
+        model_features.SharedFeatures(fused_read_offset_update=True),
+    )
     for flag, buffer, groups, expected in cases:
         set_features(monkeypatch, VLLM_TPU_CANDIDATE_VERIFY_RO=flag)
         runner = types.SimpleNamespace(
@@ -625,7 +674,7 @@ def test_candidate_chunk_folds_read_offsets_only_when_switched_on(monkeypatch):
             passed.append(a[5]) or ("tokens" if a[5] is None else ("tokens", "offsets"))
         )
         _bind_candidate_chunk(runner, TPUModelRunner)
-        out = TPUModelRunner._sample_spec_verify_chunk(
+        out = _verify_chunk(
             runner, VocabShardLogits(local="L"), md, None, None, 0, 2, False, None
         )
         assert out == "tokens"
@@ -636,8 +685,8 @@ def test_candidate_chunk_folds_read_offsets_only_when_switched_on(monkeypatch):
 def test_candidate_chunk_hands_hidden_rows_when_logits_deferred():
     """A VocabShardLogits without `local` reaches the verify as
     (hidden, indices) for the in-program projection."""
-    from vllm_torchtpu.models.qwen4_exp.experimental.runner.runner import (
-        Qwen38Runner as TPUModelRunner,
+    from vllm_torchtpu.models.qwen4_exp.experimental.runner.steps import (
+        RunnerSteps as TPUModelRunner,
     )
     from vllm_torchtpu.models.qwen4_exp.experimental.sample.candidate_sampling import (
         VocabShardLogits,
@@ -652,13 +701,9 @@ def test_candidate_chunk_hands_hidden_rows_when_logits_deferred():
     md = types.SimpleNamespace(draft_token_ids=object())
     hidden, indices = object(), object()
     deferred = VocabShardLogits(None, hidden, indices)
-    TPUModelRunner._sample_spec_verify_chunk(
-        runner, deferred, md, None, None, 0, 2, False, None
-    )
+    _verify_chunk(runner, deferred, md, None, None, 0, 2, False, None)
     assert passed[-1][0] is None and passed[-1][6] == (hidden, indices)
-    TPUModelRunner._sample_spec_verify_chunk(
-        runner, VocabShardLogits("L"), md, None, None, 0, 2, False, None
-    )
+    _verify_chunk(runner, VocabShardLogits("L"), md, None, None, 0, 2, False, None)
     assert passed[-1][0] == "L" and passed[-1][6] is None
 
 
@@ -675,8 +720,8 @@ def test_verify_projects_logits_only_on_verify_shaped_chunks(
     monkeypatch, flag, rows, device, expected
 ):
     from tests.models.qwen4_exp.experimental.qwen38_test_utils import set_features
-    from vllm_torchtpu.models.qwen4_exp.experimental.runner.runner import (
-        Qwen38Runner as TPUModelRunner,
+    from vllm_torchtpu.models.qwen4_exp.experimental.runner.steps import (
+        RunnerSteps as TPUModelRunner,
     )
 
     set_features(monkeypatch, VLLM_TPU_CANDIDATE_VERIFY_LOGITS=flag)
@@ -751,8 +796,8 @@ def test_candidate_chunk_stashes_the_folded_seed_for_the_drafter(monkeypatch):
     """With seed arguments the verify returns (tokens, *seed outputs); the
     chunk returns the tokens and hands the seed to the drafter for the chunk
     whose draft inputs sample_tokens named."""
-    from vllm_torchtpu.models.qwen4_exp.experimental.runner.runner import (
-        Qwen38Runner as TPUModelRunner,
+    from vllm_torchtpu.models.qwen4_exp.experimental.runner.steps import (
+        RunnerSteps as TPUModelRunner,
     )
     from vllm_torchtpu.models.qwen4_exp.experimental.sample.candidate_sampling import (
         VocabShardLogits,
@@ -771,7 +816,7 @@ def test_candidate_chunk_stashes_the_folded_seed_for_the_drafter(monkeypatch):
     runner._sample_spec_verify_candidates = lambda *a: ("tokens", "ids", "gather")
     _bind_candidate_chunk(runner, TPUModelRunner)
     md = types.SimpleNamespace(draft_token_ids=object())
-    out = TPUModelRunner._sample_spec_verify_chunk(
+    out = _verify_chunk(
         runner,
         VocabShardLogits(None, "H", "I"),
         md,
@@ -849,8 +894,8 @@ def test_ro_slot_group_shapes_cover_each_capacity(monkeypatch, stacked):
     """The read-offset fold is warmed at one [capacity] slot group per mamba
     KV group (deduplicated), for both request capacities, plus any recorded
     set; the stacked walk hands stacks instead, so only recorded sets."""
-    from vllm_torchtpu.models.qwen4_exp.experimental.runner.runner import (
-        Qwen38Runner as TPUModelRunner,
+    from vllm_torchtpu.models.qwen4_exp.experimental.runner.steps import (
+        RunnerSteps as TPUModelRunner,
     )
 
     # VLLM_TPU_STAGED_WALK_STACKED is not served (not ported): the runner
@@ -871,14 +916,14 @@ def test_ro_slot_group_shapes_cover_each_capacity(monkeypatch, stacked):
         num_reqs_most_model_len=8,
         _ro_group_shapes={16: {((16,), (16,), (16,))}},
     )
-    shapes = TPUModelRunner._ro_slot_group_shapes(runner)
+    shapes = _steps_call(TPUModelRunner._ro_slot_group_shapes, runner)
     expected = {((16,), (16,), (16,))}
     if not stacked:
         expected |= {((16,), (16,)), ((8,), (8,))}
     assert shapes == expected
     runner.attn_groups = [[group(0, False)]]
     runner._ro_group_shapes = {}
-    assert TPUModelRunner._ro_slot_group_shapes(runner) == set()
+    assert _steps_call(TPUModelRunner._ro_slot_group_shapes, runner) == set()
 
 
 @pytest.mark.cpu_test

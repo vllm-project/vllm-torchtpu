@@ -33,9 +33,7 @@ from tests.models.qwen4_exp.experimental.runner.steady_decode_fakes import (
 )
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
 from vllm_torchtpu.models.qwen4_exp.experimental import plan
-from vllm_torchtpu.models.qwen4_exp.experimental.runner import (
-    steady_decode_metadata as steady_md,
-)
+from vllm_torchtpu.runner import steady_decode_metadata as steady_md
 
 
 def _assert_same(a, b, where):

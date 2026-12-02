@@ -11,7 +11,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""A CPU-only Qwen38Runner shell for `_prepare_inputs`' metadata path.
+"""A CPU-only TPUModelRunner shell (Qwen4Exp metadata walk) for the metadata
+path of `_prepare_inputs`.
 
 Builds a runner with `object.__new__` and only the state `_prepare_inputs`
 reads up to (and including) the attention-metadata walk, over real
@@ -37,13 +38,11 @@ from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadataBuilder
 from vllm_torchtpu.layers.core.sequence_layout import AllSequenceLayoutPlanner
 from vllm_torchtpu.models.qwen4_exp.experimental.runner import metadata as am
-from vllm_torchtpu.models.qwen4_exp.experimental.runner import (
-    steady_decode_metadata as steady_md,
-)
-from vllm_torchtpu.models.qwen4_exp.experimental.runner.runner import Qwen38Runner
+from vllm_torchtpu.runner import steady_decode_metadata as steady_md
 from vllm_torchtpu.runner.speculative_decoding_manager import (
     SpeculativeDecodingManager,
 )
+from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 
 # The served host-path flags the metadata walk runs with (q38f c1/c4 arms).
 SERVED_ENV = {
@@ -121,8 +120,8 @@ def make_runner(
     mamba_block: int = 16,
     num_mamba_groups: int = 2,
     max_num_blocks: int | None = None,
-) -> Qwen38Runner:
-    r = object.__new__(Qwen38Runner)
+) -> TPUModelRunner:
+    r = object.__new__(TPUModelRunner)
     if max_num_blocks is None:
         max_num_blocks = -(-max_model_len // min(attn_block, mamba_block)) + k
     r.device = torch.device("cpu")
@@ -213,12 +212,26 @@ def env(steady: bool, extra: dict | None = None):
     values.update(extra or {})
     feats = {k: v == "1" for k, v in values.items() if k in plan.features()}
     shared = {k: v for k, v in values.items() if k not in feats}
-    with patch.dict(os.environ, shared), plan.override(**feats):
+    from vllm_torchtpu import model_features
+
+    # The runner reads the plan's shared runner switches as SharedFeatures.
+    fields = {
+        field: feats[name]
+        for field, name in plan.SHARED_FEATURES.items()
+        if name in feats
+    }
+    with (
+        patch.dict(os.environ, shared),
+        plan.override(**feats),
+        patch.object(
+            model_features, "_current", model_features.SharedFeatures(**fields)
+        ),
+    ):
         yield
 
 
 def run_prepare(
-    runner: Qwen38Runner, scheduler_output, num_decode: int, num_windowed: int
+    runner: TPUModelRunner, scheduler_output, num_decode: int, num_windowed: int
 ):
     """`_prepare_inputs` up to the metadata walk; returns its products."""
     captured = {}
@@ -322,7 +335,7 @@ class Workload:
     def num_scheduled(self, req) -> int:
         return 9 if req["id"] == self.prefill_id else self.k + 1
 
-    def apply(self, runner: Qwen38Runner) -> None:
+    def apply(self, runner: TPUModelRunner) -> None:
         batch = runner.input_batch
         batch.req_ids = [req["id"] for req in self.reqs]
         for i, req in enumerate(self.reqs):

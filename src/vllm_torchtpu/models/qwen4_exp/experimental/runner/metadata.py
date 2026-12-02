@@ -47,7 +47,7 @@ from vllm_torchtpu.layers.core.attention_metadata import (
     zeros_h2d_source,
 )
 from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.models.qwen4_exp.experimental.runner.steady_decode_metadata import (
+from vllm_torchtpu.runner.steady_decode_metadata import (
     SteadyWalkProducts,
     mamba_offsets_stable,
 )
@@ -780,7 +780,8 @@ def _issue_walk_products(
         and reused_key is not None
         and steady_prev.stage_key == reused_key
         and steady_prev.geometry == steady_geom
-        and mamba_offsets_stable(steady_prev.bounds, steady_bounds, mamba_geom)
+        and steady_bounds is not None
+        and mamba_offsets_stable(steady_prev.bounds, steady_bounds, tuple(mamba_geom))
     ):
         ctx.staged_block_tables = steady_prev.staged_block_tables
         products = steady_prev.products
@@ -820,7 +821,7 @@ def _issue_walk_products(
         key = reused_key if reused_key is not None else stage_key
         runner._steady_walk_products = (
             None
-            if key is None
+            if key is None or steady_bounds is None
             else SteadyWalkProducts(
                 stage_key=key,
                 geometry=steady_geom,
