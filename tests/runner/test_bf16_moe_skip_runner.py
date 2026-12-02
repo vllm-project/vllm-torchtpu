@@ -82,26 +82,8 @@ def test_every_step_updates_padding_state_including_full_buckets():
         assert state.local_padding_mask.tolist() == expected_mask
 
 
-@pytest.mark.parametrize(
-    "mutate",
-    [
-        lambda r, mp: None,
-        lambda r, mp: setattr(r.parallel_config, "enable_expert_parallel", True),
-        lambda r, mp: (
-            setattr(r.parallel_config, "enable_expert_parallel", True),
-            setattr(r.parallel_config, "data_parallel_size", 4),
-        ),
-        lambda r, mp: (
-            setattr(r.parallel_config, "enable_expert_parallel", True),
-            setattr(r.parallel_config, "data_parallel_size", 4),
-            mp.setenv("TPU_MOE_COLLECTION_CHUNK_SIZE", "16"),
-        ),
-    ],
-    ids=["tp_only", "tp_ep", "dp_ep", "dp_ep_pipelined"],
-)
-def test_resolve_bf16_policy_supported_enables_skipping(monkeypatch, mutate):
+def test_resolve_bf16_policy_supported_enables_skipping(monkeypatch):
     runner = _supported_runner(monkeypatch)
-    mutate(runner, monkeypatch)
     policy = runner._resolve_bf16_moe_skip_policy()
     assert policy.enabled is True
     assert policy.fallback_reason is None

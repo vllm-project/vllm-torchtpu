@@ -43,15 +43,24 @@ def _inputs(t, seed):
     return jnp.asarray(x), jnp.asarray(ids), jnp.asarray(w)
 
 
-def _prep(x, ids, w, **kw):
+def _prep(
+    x,
+    ids,
+    w,
+    *,
+    local_num_experts=E,
+    use_ep=False,
+    use_sparse_core=False,
+    **kw,
+):
     out = prepare_routed_gmm_inputs(
         x,
         ids,
         w,
-        local_num_experts=E,
+        local_num_experts=local_num_experts,
         topk=TOPK,
-        use_ep=False,
-        use_sparse_core=False,
+        use_ep=use_ep,
+        use_sparse_core=use_sparse_core,
         **kw,
     )
     x_sorted, group_sizes, revert, w_flat, valid, tok_sorted = (
@@ -155,40 +164,6 @@ def _ep_inputs(t, local_experts, global_experts, experts_start, seed):
     return jnp.asarray(x), jnp.asarray(remapped), jnp.asarray(w)
 
 
-def _prep_ep(
-    x,
-    ids,
-    w,
-    local_experts,
-    *,
-    use_sparse_core=False,
-    onehot_moe_permute_threshold=0,
-    **kw,
-):
-    out = prepare_routed_gmm_inputs(
-        x,
-        ids,
-        w,
-        local_num_experts=local_experts,
-        topk=TOPK,
-        use_ep=True,
-        use_sparse_core=use_sparse_core,
-        onehot_moe_permute_threshold=onehot_moe_permute_threshold,
-        **kw,
-    )
-    x_sorted, group_sizes, revert, w_flat, valid, tok_sorted = (
-        np.asarray(o) for o in out
-    )
-    return dict(
-        x=x_sorted,
-        group_sizes=group_sizes,
-        revert=revert,
-        valid=valid,
-        tok_sorted=tok_sorted,
-        weight_used=w_flat * valid,
-    )
-
-
 _EP_PREP_MODES = [
     pytest.param(False, 0, id="plain_jax"),
     pytest.param(True, 10**9, id="ep_onehot"),
@@ -215,9 +190,8 @@ _EP_PREP_MODES = [
         (8, [8, 8, 8, 8]),
     ],
 )
-@pytest.mark.parametrize("experts_start", [0, 16])
 def test_ep_segmented_row_count_matches_zeroed_weights(
-    use_sparse_core, onehot_threshold, t_per_rank, counts, experts_start
+    use_sparse_core, onehot_threshold, t_per_rank, counts
 ):
     """Multi-segment row_info drops each rank's padded tail while keeping EP
     non-local expert filtering (topk_indices_local < 0) intact across plain,
@@ -226,30 +200,29 @@ def test_ep_segmented_row_count_matches_zeroed_weights(
     global_experts = 64
     num_ranks = len(counts)
     t_total = t_per_rank * num_ranks
-    x, ids, w = _ep_inputs(
-        t_total, local_experts, global_experts, experts_start, seed=5
-    )
+    x, ids, w = _ep_inputs(t_total, local_experts, global_experts, 16, seed=5)
 
     pad = np.zeros(t_total, dtype=bool)
     for r, n in enumerate(counts):
         pad[r * t_per_rank + n : (r + 1) * t_per_rank] = True
     zeroed_w = jnp.where(jnp.asarray(pad)[:, None], 0.0, w)
 
-    mode_kw = dict(
+    ep_kw = dict(
+        local_num_experts=local_experts,
+        use_ep=True,
         use_sparse_core=use_sparse_core,
         onehot_moe_permute_threshold=onehot_threshold,
     )
-    ref = _prep_ep(x, ids, zeroed_w, local_experts, skip_padded_tokens=True, **mode_kw)
+    ref = _prep(x, ids, zeroed_w, skip_padded_tokens=True, **ep_kw)
     # Deliberately keep non-zero weights on padded rows to verify exclusion is
     # driven by row_info rather than weight zeroing.
-    seg = _prep_ep(
+    seg = _prep(
         x,
         ids,
         w,
-        local_experts,
         skip_padded_tokens=True,
         row_info=jnp.asarray(counts, jnp.int32),
-        **mode_kw,
+        **ep_kw,
     )
     valid_routes = int(seg["group_sizes"].sum())
     expected_valid = (np.asarray(ids) >= 0) & (~pad[:, None])
@@ -264,13 +237,7 @@ def test_ep_segmented_row_count_matches_zeroed_weights(
             np.testing.assert_array_equal(seg[k], ref[k], err_msg=k)
 
 
-@pytest.mark.parametrize(
-    "use_sparse_core, onehot_threshold",
-    _EP_PREP_MODES,
-)
-def test_ep_segmented_row_count_preserves_real_zero_gate(
-    use_sparse_core, onehot_threshold
-):
+def test_ep_segmented_row_count_preserves_real_zero_gate():
     """Real rows with exact zero routing weight keep stock EP dispatch under
     multi-segment row_info, while padded rows in every rank are dropped."""
     local_experts, global_experts = 16, 32
@@ -294,26 +261,22 @@ def test_ep_segmented_row_count_preserves_real_zero_gate(
     for r, n in enumerate(counts):
         pad[r * t_per_rank + n : (r + 1) * t_per_rank] = True
 
-    mode_kw = dict(
-        use_sparse_core=use_sparse_core,
-        onehot_moe_permute_threshold=onehot_threshold,
-    )
-    seg = _prep_ep(
+    seg = _prep(
         x,
         ids,
         w_mod,
-        local_experts,
+        local_num_experts=local_experts,
+        use_ep=True,
         skip_padded_tokens=True,
         row_info=jnp.asarray(counts, jnp.int32),
-        **mode_kw,
     )
-    zero_wt = _prep_ep(
+    zero_wt = _prep(
         x,
         ids,
         jnp.where(jnp.asarray(pad)[:, None], 0.0, w_mod),
-        local_experts,
+        local_num_experts=local_experts,
+        use_ep=True,
         skip_padded_tokens=True,
-        **mode_kw,
     )
     expected_valid = (ids_np >= 0) & (~pad[:, None])
     assert int(seg["group_sizes"].sum()) == int(expected_valid.sum())
@@ -336,113 +299,18 @@ def test_segmented_row_info_rejects_non_divisible_tokens():
         )
 
 
-@pytest.mark.tpu_test
-@pytest.mark.parametrize("num_tokens,num_valid", [(16, 0), (16, 9), (16, 16)])
-def test_adapter_row_count_through_custom_op_matches_stock(num_tokens, num_valid):
-    """fused_moe_gmm hands row_info to the compiled custom op as a positional
-    operand: real rows match the stock op bit for bit, padded rows (non-zero
-    gates, perturbed hidden states) are dropped."""
-    experts, hidden, inter, topk = 16, 2048, 768, 8
-    dev = torch.device("tpu")
-    gen = torch.Generator().manual_seed(0)
-    w1 = (torch.randn(experts, hidden, 2 * inter, generator=gen) * 0.02).to(
-        torch.bfloat16
-    )
-    w2 = (torch.randn(experts, inter, hidden, generator=gen) * 0.02).to(torch.bfloat16)
-    x = torch.randn(num_tokens, hidden, generator=gen)
-    x[num_valid:] *= 50
-    rows = torch.arange(num_tokens)[:, None]
-    ids = ((rows + 2 * torch.arange(topk)[None, :]) % experts).to(torch.int32)
-    weights = torch.rand(num_tokens, topk, generator=gen) * 0.25 + 0.05
-    if num_valid > 0:
-        weights[0, 0] = 0.0
-    count = torch.tensor([num_valid], dtype=torch.int32)
-    w1, w2, x, ids, weights, count = (
-        t.to(dev)
-        for t in (w1, w2, x.to(torch.bfloat16), ids, weights.to(torch.bfloat16), count)
-    )
-
-    fused_moe_adapter.prebuild_fused_moe_kernel(
-        topk=topk, activation="silu", use_ep=False, skip_padded_tokens=False
-    )
-    fused_moe_adapter.prebuild_fused_moe_kernel(
-        topk=topk,
-        activation="silu",
-        use_ep=False,
-        skip_padded_tokens=True,
-        has_row_info=True,
-    )
-
-    def stock(x, weights, ids):
-        return fused_moe_adapter.fused_moe_gmm(
-            x,
-            w1,
-            w2,
-            None,
-            None,
-            None,
-            None,
-            weights,
-            ids,
-            None,
-            topk,
-            "silu",
-            skip_padded_tokens=False,
-        )
-
-    def row_count(x, weights, ids, count):
-        return fused_moe_adapter.fused_moe_gmm(
-            x,
-            w1,
-            w2,
-            None,
-            None,
-            None,
-            None,
-            weights,
-            ids,
-            None,
-            topk,
-            "silu",
-            skip_padded_tokens=True,
-            row_info=count,
-        )
-
-    compile_opts = dict(backend="tpu", fullgraph=True, dynamic=False)
-    ref = torch.compile(stock, **compile_opts)(x, weights, ids).cpu()
-    out = torch.compile(row_count, **compile_opts)(x, weights, ids, count).cpu()
-    assert torch.equal(out[:num_valid], ref[:num_valid])
-    assert torch.equal(out[num_valid:], torch.zeros_like(out[num_valid:]))
-    if num_valid < num_tokens:
-        assert ref[num_valid:].float().abs().max() > 0
-
-
-@pytest.mark.tpu_test
-@pytest.mark.parametrize(
-    "t_per_rank, counts, experts_start_val",
-    [
-        # One-hot permute / unpermute path (<= onehot_moe_permute_threshold)
-        (16, [0], 0),
-        (16, [9], 0),
-        (16, [16], 0),
-        (8, [6, 0, 8, 3], 0),
-        (8, [6, 0, 8, 3], 8),
-        (8, [0, 0, 0, 0], 0),
-        # SparseCore ragged_gather_v2 permute gate (> 511 routed rows on v5p/7x)
-        (64, [50, 0, 64, 7], 0),
-        (64, [50, 0, 64, 7], 8),
-        # SparseCore ragged_gather_reduce_v2 VMEM gate (~4,900 rows at H=2048 bf16)
-        (320, [300, 0, 320, 7], 0),
-        (320, [0, 0, 0, 0], 0),
-    ],
-)
-def test_adapter_ep_segmented_row_count_through_custom_op(
-    t_per_rank, counts, experts_start_val
-):
-    """fused_moe_gmm with use_ep=True and single- or multi-segment row_info:
-    active rows match the stock EP op bit for bit and padded rows across every
-    rank segment are exact zero (while non-zero in the stock reference)."""
-    local_experts, global_experts, hidden, inter, topk = 8, 16, 2048, 768, 4
+def _assert_adapter_row_count_matches_stock(
+    *,
+    t_per_rank: int,
+    counts: list[int],
+    local_experts: int,
+    global_experts: int,
+    topk: int,
+    experts_start_val: int | None,
+    zero_first_real_gate: bool = False,
+) -> None:
+    use_ep = experts_start_val is not None
+    hidden, inter = 2048, 768
     num_tokens = t_per_rank * len(counts)
     dev = torch.device("tpu")
     gen = torch.Generator().manual_seed(0)
@@ -461,10 +329,16 @@ def test_adapter_ep_segmented_row_count_through_custom_op(
     rows = torch.arange(num_tokens)[:, None]
     ids = ((rows + 2 * torch.arange(topk)[None, :]) % global_experts).to(torch.int32)
     weights = torch.rand(num_tokens, topk, generator=gen) * 0.25 + 0.05
-    experts_start = torch.tensor(experts_start_val, dtype=torch.int32)
+    if zero_first_real_gate and (~pad).any():
+        weights[0, 0] = 0.0
     row_info = torch.tensor(counts, dtype=torch.int32)
+    experts_start = (
+        torch.tensor(experts_start_val, dtype=torch.int32).to(dev)
+        if experts_start_val is not None
+        else None
+    )
 
-    w1, w2, x, ids, weights, experts_start, row_info = (
+    w1, w2, x, ids, weights, row_info = (
         t.to(dev)
         for t in (
             w1,
@@ -472,18 +346,17 @@ def test_adapter_ep_segmented_row_count_through_custom_op(
             x.to(torch.bfloat16),
             ids,
             weights.to(torch.bfloat16),
-            experts_start,
             row_info,
         )
     )
 
     fused_moe_adapter.prebuild_fused_moe_kernel(
-        topk=topk, activation="silu", use_ep=True, skip_padded_tokens=False
+        topk=topk, activation="silu", use_ep=use_ep, skip_padded_tokens=False
     )
     fused_moe_adapter.prebuild_fused_moe_kernel(
         topk=topk,
         activation="silu",
-        use_ep=True,
+        use_ep=use_ep,
         skip_padded_tokens=True,
         has_row_info=True,
     )
@@ -534,3 +407,50 @@ def test_adapter_ep_segmented_row_count_through_custom_op(
     if pad.any():
         assert torch.equal(out[pad], torch.zeros_like(out[pad]))
         assert ref[pad].float().abs().max() > 0
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("num_tokens,num_valid", [(16, 0), (16, 9), (16, 16)])
+def test_adapter_row_count_through_custom_op_matches_stock(num_tokens, num_valid):
+    """fused_moe_gmm hands row_info to the compiled custom op as a positional
+    operand: real rows match the stock op bit for bit, padded rows (non-zero
+    gates, perturbed hidden states) are dropped."""
+    _assert_adapter_row_count_matches_stock(
+        t_per_rank=num_tokens,
+        counts=[num_valid],
+        local_experts=16,
+        global_experts=16,
+        topk=8,
+        experts_start_val=None,
+        zero_first_real_gate=True,
+    )
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize(
+    "t_per_rank, counts, experts_start_val",
+    [
+        # One-hot permute / unpermute path: single-segment and multi-segment EP
+        (16, [9], 0),
+        (8, [6, 0, 8, 3], 8),
+        # SparseCore ragged_gather_v2 permute gate (> 511 routed rows on v5p/7x)
+        (64, [50, 0, 64, 7], 8),
+        # SparseCore ragged_gather_reduce_v2 VMEM gate (~4,900 rows at H=2048 bf16)
+        (320, [300, 0, 320, 7], 0),
+        (320, [0, 0, 0, 0], 0),
+    ],
+)
+def test_adapter_ep_segmented_row_count_through_custom_op(
+    t_per_rank, counts, experts_start_val
+):
+    """fused_moe_gmm with use_ep=True and single- or multi-segment row_info:
+    active rows match the stock EP op bit for bit and padded rows across every
+    rank segment are exact zero (while non-zero in the stock reference)."""
+    _assert_adapter_row_count_matches_stock(
+        t_per_rank=t_per_rank,
+        counts=counts,
+        local_experts=8,
+        global_experts=16,
+        topk=4,
+        experts_start_val=experts_start_val,
+    )

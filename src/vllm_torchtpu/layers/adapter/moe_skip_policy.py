@@ -24,8 +24,10 @@ including routes whose routing weight is exactly 0.
 and the drafter, and publishes it with ``bf16_policy_scope`` so the MoE layers,
 the GMM kernel prebuild and ``TokenPaddingState`` use the same mode. A layer
 built outside that scope runs the stock path. Unsupported configurations
-(PP / PCP / DCP > 1, the fused MoE decode kernels, speculative decoding, LoRA,
-quantized models) also run the stock path and allocate no valid-token count;
+(PP / PCP / DCP > 1, ``TPU_MOE_SEQUENCE_PARALLEL=1`` combined with
+``TPU_MOE_COLLECTION_CHUNK_SIZE``, the fused MoE decode kernels, speculative
+decoding, LoRA, quantized models) also run the stock path and allocate no
+valid-token count;
 the BF16 MoE layers log the reason. Uncoupled DP without EP is collapsed to
 ``data_parallel_size=1`` per engine by ``TPUWorker.init_device`` and runs like
 TP per engine.

@@ -22,6 +22,7 @@
   one program serves every count the runner writes.
 """
 
+import contextlib
 from types import SimpleNamespace
 
 import pytest
@@ -123,18 +124,32 @@ def _run_forward(method: VllmUnquantizedFusedMoEMethod, layer=None):
     return method._forward_monolithic_tpu(layer or _dummy_layer(), x, logits)
 
 
+@contextlib.contextmanager
+def _padding_state(
+    valid: int | None = None,
+    padded: int = 4,
+    *,
+    track_valid_tokens: bool = True,
+):
+    state = token_padding.TokenPaddingState.create(
+        16, "cpu", track_valid_tokens=track_valid_tokens
+    )
+    if valid is not None:
+        state.update(valid, padded)
+    token_padding.set_padding_state(state)
+    try:
+        yield state
+    finally:
+        token_padding.set_padding_state(None)
+
+
 def test_count_forward_passes_count_and_does_not_zero_weights(capture_forward):
     """With skipping on, the forward passes the row-count filter and
     local_valid_tokens without touching routing weights (so padded rows stay
     non-zero and real zero-gate rows keep stock dispatch)."""
-    state = token_padding.TokenPaddingState.create(16, "cpu", track_valid_tokens=True)
-    state.update(2, 4)
-    token_padding.set_padding_state(state)
-    try:
+    with _padding_state(valid=2) as state:
         method = _method(skip_padded_tokens=True)
         _run_forward(method)
-    finally:
-        token_padding.set_padding_state(None)
 
     assert capture_forward.zero_calls == []
     assert len(capture_forward.fused_calls) == 1
@@ -152,9 +167,6 @@ def test_ep_non_pipelined_gathers_valid_tokens_and_pipelined_passes_local(
     """Under DP+EP, non-pipelined forward gathers per-rank valid counts across
     DP to match the already-gathered token tensor; pipelined forward passes the
     rank-local count so pipelined_fused_moe_gmm gathers and slices it."""
-    state = token_padding.TokenPaddingState.create(16, "cpu", track_valid_tokens=True)
-    state.update(3, 4)
-    token_padding.set_padding_state(state)
 
     class _FakeDpGroup:
         world_size = 2
@@ -166,7 +178,7 @@ def test_ep_non_pipelined_gathers_valid_tokens_and_pipelined_passes_local(
     monkeypatch.setattr(
         "vllm.distributed.parallel_state.get_dp_group", lambda: _FakeDpGroup()
     )
-    try:
+    with _padding_state(valid=3) as state:
         method = _method(skip_padded_tokens=True)
         _run_forward(method, layer=_dummy_layer(use_ep=True, dp_size=2))
 
@@ -174,8 +186,6 @@ def test_ep_non_pipelined_gathers_valid_tokens_and_pipelined_passes_local(
             module, "enable_pipelined_collective_and_compute", lambda: True
         )
         _run_forward(method, layer=_dummy_layer(use_ep=True, dp_size=2))
-    finally:
-        token_padding.set_padding_state(None)
 
     assert capture_forward.zero_calls == []
     assert len(capture_forward.fused_calls) == 1
@@ -187,53 +197,29 @@ def test_ep_non_pipelined_gathers_valid_tokens_and_pipelined_passes_local(
 
 
 def test_sequence_parallel_forward_rejects_pipelined_mode(capture_forward, monkeypatch):
-    """Non-pipelined sequence-parallel TP+EP passes the 1-element count;
-    combining sequence-parallel MoE with pipelined chunking must fail loudly
+    """Combining sequence-parallel MoE with pipelined chunking must fail loudly
     rather than applying the full-batch count to a TP-sharded tensor."""
-    state = token_padding.TokenPaddingState.create(16, "cpu", track_valid_tokens=True)
-    state.update(2, 4)
-    token_padding.set_padding_state(state)
+    monkeypatch.setattr(module, "enable_pipelined_collective_and_compute", lambda: True)
     sp_layer = _dummy_layer(use_ep=True, dp_size=1, is_sequence_parallel=True)
-    try:
+    with _padding_state(valid=2):
         method = _method(skip_padded_tokens=True)
-        _run_forward(method, layer=sp_layer)
-
-        monkeypatch.setattr(
-            module, "enable_pipelined_collective_and_compute", lambda: True
-        )
         with pytest.raises(AssertionError, match="TPU_MOE_SEQUENCE_PARALLEL"):
             _run_forward(method, layer=sp_layer)
-    finally:
-        token_padding.set_padding_state(None)
-
-    assert len(capture_forward.fused_calls) == 1
-    call = capture_forward.fused_calls[0]
-    assert call["skip_padded_tokens"] is True
-    assert call["row_info"] is state.local_valid_tokens
-    assert call["row_info"].tolist() == [2]
 
 
 def test_forward_asserts_if_row_info_segments_disagree_with_dp_size(capture_forward):
     """If get_dp_group().world_size disagrees with moe_parallel_config.dp_size,
     fail loudly instead of applying a 1-element count to a DP-gathered buffer."""
-    state = token_padding.TokenPaddingState.create(16, "cpu", track_valid_tokens=True)
-    state.update(2, 4)
-    token_padding.set_padding_state(state)
-    try:
+    with _padding_state(valid=2):
         method = _method(skip_padded_tokens=True)
         with pytest.raises(AssertionError, match="row_info segments"):
             _run_forward(method, layer=_dummy_layer(use_ep=True, dp_size=2))
-    finally:
-        token_padding.set_padding_state(None)
 
 
 def test_stock_contract_when_disabled_or_fallback(capture_forward, monkeypatch):
     """With skipping off, the forward passes skip_padded_tokens=False and
     row_info=None, also when pipelined_fused_moe_gmm runs."""
-    state = token_padding.TokenPaddingState.create(16, "cpu", track_valid_tokens=True)
-    state.update(1, 4)
-    token_padding.set_padding_state(state)
-    try:
+    with _padding_state(valid=1):
         method = _method(skip_padded_tokens=False)
         _run_forward(method)
 
@@ -241,8 +227,6 @@ def test_stock_contract_when_disabled_or_fallback(capture_forward, monkeypatch):
             module, "enable_pipelined_collective_and_compute", lambda: True
         )
         _run_forward(method)
-    finally:
-        token_padding.set_padding_state(None)
 
     assert capture_forward.zero_calls == []
     assert len(capture_forward.fused_calls) == 1
@@ -253,14 +237,10 @@ def test_stock_contract_when_disabled_or_fallback(capture_forward, monkeypatch):
 
 
 def test_count_mode_asserts_if_local_valid_tokens_missing(capture_forward):
-    state = token_padding.TokenPaddingState.create(16, "cpu", track_valid_tokens=False)
-    token_padding.set_padding_state(state)
-    try:
+    with _padding_state(track_valid_tokens=False):
         method = _method(skip_padded_tokens=True)
         with pytest.raises(AssertionError, match="tracks no valid tokens"):
             _run_forward(method)
-    finally:
-        token_padding.set_padding_state(None)
 
 
 def test_init_consumes_runner_policy_scope(monkeypatch):

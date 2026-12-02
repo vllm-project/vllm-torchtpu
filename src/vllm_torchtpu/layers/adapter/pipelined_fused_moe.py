@@ -264,6 +264,14 @@ def pipelined_fused_moe_gmm(
     # would only round the activations for nothing.
     quantize_ag = parallel_size > 1 and envs.TPU_MOE_FP8_ALL_GATHER
 
+    # Gather per-rank valid-token counts once; single-chunk forwards pass it
+    # directly and multi-chunk forwards shift and clamp it to [0, chunk_size_local].
+    ag_row_info = (
+        collective_group.all_gather(row_info.reshape(1), dim=0)
+        if row_info is not None and collective_group is not None and parallel_size > 1
+        else row_info
+    )
+
     if num_chunks == 1 or parallel_size == 1:
         if parallel_size > 1:
             # parallel_size > 1 only when collective_group is set.
@@ -284,16 +292,10 @@ def pipelined_fused_moe_gmm(
                 if topk_ids is not None
                 else None
             )
-            ag_row_info = (
-                collective_group.all_gather(row_info.reshape(1), dim=0)
-                if row_info is not None
-                else None
-            )
         else:
             ag_hidden_states = hidden_states
             ag_topk_weights = topk_weights
             ag_topk_ids = topk_ids
-            ag_row_info = row_info
 
         out = fused_moe_gmm(
             hidden_states=ag_hidden_states,
@@ -322,14 +324,6 @@ def pipelined_fused_moe_gmm(
 
     _log_active_chunk_pipeline()
     assert collective_group is not None
-
-    # Gather per-rank valid-token counts once; each chunk derives its own
-    # per-rank valid counts by shifting and clamping to [0, chunk_size_local].
-    ag_row_info = (
-        collective_group.all_gather(row_info.reshape(1), dim=0)
-        if row_info is not None
-        else None
-    )
 
     # Slice local inputs into num_chunks chunks along dim 0
     hs_slices = [
