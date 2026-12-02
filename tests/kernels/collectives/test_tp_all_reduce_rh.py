@@ -498,14 +498,18 @@ def test_flag_default_off(monkeypatch):
     assert par.envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS == 0
 
 
-def _f4_add(keep, sent):
+_CODECS = {"e2m1": (rh.quantize_f4, rh.dequantize_f4), "i4": (rh.quantize_i4, rh.dequantize_i4)}
+
+
+def _f4_add(keep, sent, codec="e2m1"):
     """keep + the receiver's decoded copy of `sent` (mode e2m1). Eager, not
     one XLA program: XLA's excess precision would keep the bf16 scale in f32
     across the fused encode / decode, which the kernel's bf16 buffer rounds."""
-    return keep + rh.dequantize_f4(*rh.quantize_f4(sent))
+    enc, dec = _CODECS[codec]
+    return keep + dec(*enc(sent))
 
 
-def _f4_tree_ref(parts, order):
+def _f4_tree_ref(parts, order, codec="e2m1"):
     """Mode e2m1 on the host: `_q_tree_ref`'s tree with the e2m1 codec."""
     tab = rh.layout_table(_devices(order))
     w = parts.shape[2] // N
@@ -518,11 +522,12 @@ def _f4_tree_ref(parts, order):
             return parts[j][:, sl] + parts[int(tab[rh.SIB, j])][:, sl]
 
         def s2(j):
-            return np.asarray(_f4_add(s1(j), s1(int(tab[rh.P2, j]))))
+            return np.asarray(_f4_add(s1(j), s1(int(tab[rh.P2, j])), codec))
 
-        total = np.asarray(_f4_add(s2(i), s2(int(tab[rh.P3, i]))))
-        q, sc = rh.quantize_f4(jnp.asarray(total, jnp.float32))
-        out[:, sl] = _bf16(np.asarray(rh.dequantize_f4(q, sc)))
+        total = np.asarray(_f4_add(s2(i), s2(int(tab[rh.P3, i])), codec))
+        enc, dec = _CODECS[codec]
+        q, sc = enc(jnp.asarray(total, jnp.float32))
+        out[:, sl] = _bf16(np.asarray(dec(q, sc)))
     return out
 
 
@@ -546,16 +551,21 @@ def test_f4_codec_round_trip():
     assert 0.05 < rel < 0.15, rel
 
 
+@pytest.mark.parametrize("codec", rh.F4_MODES)
 @pytest.mark.parametrize("order", ORDERS)
 @pytest.mark.parametrize("rows,nparts", [(128, 1), (256, 2)])
-def test_rh_e2m1_bits_follow_the_tree(interpret, order, rows, nparts):
+def test_rh_e2m1_bits_follow_the_tree(interpret, codec, order, rows, nparts):
     """Every core returns the host model's bits (so all 8 agree)."""
     parts = np.array(_random_parts(rows, H, seed=rows + 9))
     parts[:, : rows // 2, :128] *= 32.0
-    got = _run_rh(parts, order, "e2m1", nparts)
-    want = _f4_tree_ref(parts, order)
+    got = _run_rh(parts, order, codec, nparts)
+    want = _f4_tree_ref(parts, order, codec)
     for i in range(N):
-        np.testing.assert_array_equal(got[i], want)
+        np.testing.assert_array_equal(got[i], got[0])
+    if codec == "e2m1":  # threshold compares: the host's bits exactly
+        np.testing.assert_array_equal(got[0], want)
+    else:  # floor(v / s + 1/2): a rare rounding tie lands on the other side
+        assert np.mean(got[0] != want) < 1e-3
 
 
 def test_rh_e2m1_precision_and_fallback(interpret):
@@ -581,3 +591,20 @@ def test_rh_e2m1_ici_bytes():
     f4 = m * w // 2 + (m // rh.F4_GROUP_ROWS) * w * 2
     i8 = m * w + rh.QSCALE_ROWS * w * 4
     assert f4 / (m * w) == 0.75 and f4 / i8 <= 0.72
+
+
+def test_i4_codec_and_precision(interpret):
+    """int4 codes: its grid within the scale's round-up, signs kept; the tree's error is in
+    e2m1's class (both ~10% rel L2 a call on gaussian partials)."""
+    v = np.zeros((128, 128), np.float32)
+    v[:15, 0] = np.arange(-7, 8)
+    back = np.asarray(rh.dequantize_i4(*rh.quantize_i4(jnp.asarray(v))))
+    # the scale is rounded up (x (1 + 2^-7)), so the grid comes back within 1%
+    np.testing.assert_allclose(back[:15, 0], np.arange(-7, 8), rtol=1e-2)
+    parts = _random_parts(256, H, seed=35)
+    exact = parts.astype(np.float64).sum(0)
+    rel = {}
+    for codec in rh.F4_MODES:
+        got = _run_rh(parts, ORDERS[0], codec, 2)
+        rel[codec] = np.linalg.norm(got[0] - exact) / np.linalg.norm(exact)
+    assert all(0.03 < r < 0.2 for r in rel.values()), rel
