@@ -9,6 +9,7 @@ import importlib.metadata
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import socket
@@ -225,8 +226,11 @@ def main() -> None:
     # Target and context-KV buckets; draft queries derive their own ladder
     # from request buckets and the draft block size.
     prefill = os.environ.get("DSV41_PREFILL_COMPILE_SIZES", "128,2048")
+    # AgentX sweeps tune the prefill chunk per concurrency (smaller chunks
+    # interleave with decode at a lower TPOT cost).
+    chunk = int(os.environ.get("DSV41_CHUNK_TOKENS", scenario.chunk_tokens))
     buckets = (
-        [verify_rows, scenario.chunk_tokens]
+        [verify_rows, chunk]
         if decode
         else [int(size) for size in prefill.split(",")]
     )
@@ -235,7 +239,7 @@ def main() -> None:
     env.update(
         TP="1",
         DP=str(scenario.dp_size),
-        CHUNK=str(scenario.chunk_tokens),
+        CHUNK=str(chunk),
         MAX_SEQS=str(
             16 if not decode and args.suite != "anchor" else scenario.max_seqs
         ),
@@ -302,6 +306,8 @@ def main() -> None:
         # headless remote engines. Only the headless worker needs the offset.
         if worker:
             server_command += ["--data-parallel-start-rank", "8"]
+    # Serving flags under test (scheduler, speculative config); later flags win.
+    server_command += shlex.split(os.environ.get("DSV41_SERVE_EXTRA_ARGS", ""))
     if args.profile:
         server_command += [
             "--profiler-config",
