@@ -19,6 +19,7 @@ from vllm.models.deepseek_v41.nvidia import vl_model as upstream_vl
 from vllm.v1.worker.encoder_cudagraph_defs import EncoderCudaGraphConfig
 
 from vllm_torchtpu import envs
+from vllm_torchtpu.compilation import module_direct_call
 from vllm_torchtpu.kernels.experimental import decode_preparation
 from vllm_torchtpu.kernels.logits_head import (
     is_supported_shape as is_supported_logits_head_shape,
@@ -1862,6 +1863,10 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
                 vllm_config=vllm_config,
                 prefix=f"{prefix}.full_stage",
             )
+        if envs.VLLM_TPU_MODULE_DIRECT_CALL:
+            for stage in self.children():
+                if isinstance(stage, _StageBase):
+                    module_direct_call.install(type(stage))
 
 
 class DeepseekV41ForCausalLM(upstream.DeepseekV41LLMForCausalLM):

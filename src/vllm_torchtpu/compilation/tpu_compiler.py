@@ -157,6 +157,7 @@ _TPU_COMPILE_ENV_IGNORED = {
     "SC_ALLREDUCE_ALLGATHER_OFFLOAD_MIN_BYTES",
     # Host-side call path into the same compiled graphs.
     "VLLM_TPU_SPLIT_DIRECT_CALL",
+    "VLLM_TPU_MODULE_DIRECT_CALL",
     # Host-side Dynamic EPLB controller/mover tuning knobs; only
     # TPU_MOE_EPLB_DYNAMIC alters the compiled program.
     # Mode=off is reflected by the effective DYNAMIC flag above.
