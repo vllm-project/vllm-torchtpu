@@ -613,6 +613,8 @@ def test_draft_seed_ops_ignore_request_count_and_partial_prefill(
     so on the device-seeded paths the seed ops are the same for any request
     count within a bucket and whether or not a request is in partial
     prefill; the compiled scatter itself is precompiled per bucket."""
+    if seed_source == "device_seed" and seed_region:
+        pytest.skip("the region only changes the async path; device_seed runs once")
     device = torch.device("cpu")
     req_ids = [f"r{i}" for i in range(9)]
     proposer = _make_proposer(draft_tp=1, method="mtp")
@@ -795,9 +797,12 @@ def _async_seed_proposer(req_ids, device, seed_region=True):
     return proposer
 
 
-def _async_seed_inputs(req_ids, width, num_reqs, discard, draft_lengths, device):
+def _async_seed_inputs(
+    req_ids, width, num_reqs, discard, draft_lengths, device, next_tokens=None
+):
     """A chunk at the sampler's padded width plus _prepare_draft_inputs'
-    keyword arguments for its async path."""
+    keyword arguments for its async path. By default every draft is accepted
+    (all sampler tokens valid)."""
     qsl = np.arange(0, 4 * num_reqs + 1, 4, dtype=np.int32)
     chunk = _make_chunk(
         input_ids=torch.arange(128, dtype=torch.int32),
@@ -819,12 +824,43 @@ def _async_seed_inputs(req_ids, width, num_reqs, discard, draft_lengths, device)
             num_scheduled_tokens=dict.fromkeys(req_ids, 4),
             scheduled_spec_decode_tokens=dict.fromkeys(req_ids, [1, 2, 3]),
         ),
-        next_tokens_device=torch.full((width, 4), 7, dtype=torch.int32),
+        next_tokens_device=(
+            torch.full((width, 4), 7, dtype=torch.int32)
+            if next_tokens is None
+            else next_tokens
+        ),
     )
     return chunk, kwargs
 
 
-def test_async_draft_seed_region_flag_off_and_on_give_the_same_inputs():
+def _sampler_tokens_with_rejections(width, num_reqs):
+    """[width, 4] sampler output where request i accepted i % 4 of its 3
+    drafts (then INVALID_TOKEN_ID); padding rows hold garbage."""
+    nt = torch.randint(
+        0, 1000, (width, 4), generator=torch.Generator().manual_seed(width)
+    )
+    nt = nt.to(torch.int32)
+    for i in range(num_reqs):
+        nt[i, i % 4 + 1 :] = INVALID_TOKEN_ID
+    return nt
+
+
+def _with_upload_cache(runner):
+    """The runner's real TPU_H2D_REUSE_STEADY upload cache on a stand-in."""
+    import types
+
+    from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+
+    runner._h2d_reuse = {}
+    runner._upload_unless_unchanged = types.MethodType(
+        TPUModelRunner._upload_unless_unchanged, runner
+    )
+
+
+@pytest.mark.parametrize("chunk_mode", ["none", "same", "alternate"])
+def test_async_draft_seed_region_flag_off_and_on_give_the_same_inputs(
+    monkeypatch, chunk_mode
+):
     """VLLM_TPU_ASYNC_DRAFT_SEED_REGION off and on build the same draft inputs,
     gather index and rejected counts for every request count at the served
     widths, with and without spec metadata or a partial-prefill request.
@@ -835,12 +871,22 @@ def test_async_draft_seed_region_flag_off_and_on_give_the_same_inputs():
     the num_draft form). So this proves the on path's inputs, call order and
     math equal today's; it does not run the compiled region itself
     (torch.compile with the tpu backend), whose bits on TPU rest on a TPU
-    run."""
+    run.
+
+    The sampler tokens carry rejected drafts (request i accepts i % 4 of 3),
+    so the on path's draft-count wiring and seed positions are compared with
+    nonzero rejections. With chunk_index set, the on path takes the runner's
+    TPU_H2D_REUSE_STEADY uploads (the branch serving takes), through the
+    runner's real upload cache; "alternate" switches between chunk slots 0
+    and 1 on one runner so the two slots' uploads cannot mix."""
+    monkeypatch.delenv("VLLM_TPU_ASYNC_DRAFT_SEED_REGION", raising=False)
+    monkeypatch.setenv("TPU_H2D_REUSE_STEADY", "1")
     device = torch.device("cpu")
     req_ids = [f"r{i}" for i in range(24)]
     proposers = {}
     for flag in (False, True):
         proposers[flag] = _async_seed_proposer(req_ids, device, seed_region=flag)
+        _with_upload_cache(proposers[flag].runner)
         proposers[flag]._async_draft_seed = lambda *args: _async_draft_seed_body(*args)
         # The seed scatter's eager body (the compiled tpu-backend region does
         # not run on CPU tensors here), as test_mtp_kv_only runs it.
@@ -850,20 +896,36 @@ def test_async_draft_seed_region_flag_off_and_on_give_the_same_inputs():
             scatter, proposers[flag]
         )
     assert not _make_proposer(draft_tp=1, method="mtp")._async_draft_seed_region
+    case = 0
+    rejected_seen = 0
     for width, counts in ((8, range(1, 9)), (16, range(9, 17)), (24, range(17, 25))):
         for num_reqs in counts:
             for discard in ([], [num_reqs - 1]):
                 for meta in (True, False):
+                    chunk_index = {"none": None, "same": 0, "alternate": case % 2}[
+                        chunk_mode
+                    ]
+                    case += 1
                     outs = []
                     for flag in (False, True):
                         dl = (
                             torch.full((width,), 3, dtype=torch.int32) if meta else None
                         )
                         chunk, kwargs = _async_seed_inputs(
-                            req_ids, width, num_reqs, discard, dl, device
+                            req_ids,
+                            width,
+                            num_reqs,
+                            discard,
+                            dl,
+                            device,
+                            next_tokens=_sampler_tokens_with_rejections(
+                                width, num_reqs
+                            ),
                         )
                         outs.append(
-                            proposers[flag]._prepare_draft_inputs(chunk, **kwargs)
+                            proposers[flag]._prepare_draft_inputs(
+                                chunk, chunk_index=chunk_index, **kwargs
+                            )
                         )
                     for off, on in zip(*outs):
                         assert torch.equal(torch.as_tensor(off), torch.as_tensor(on)), (
@@ -872,6 +934,18 @@ def test_async_draft_seed_region_flag_off_and_on_give_the_same_inputs():
                             discard,
                             meta,
                         )
+                    rejected_seen += int(torch.as_tensor(outs[1][3]).count_nonzero())
+    # The comparison covered real rejections, not only fully accepted drafts.
+    assert rejected_seen > 0
+    if chunk_mode != "none":
+        # The on path went through the upload cache's per-chunk slots.
+        slots = set(proposers[True].runner._h2d_reuse)
+        want = {0, 1} if chunk_mode == "alternate" else {0}
+        assert slots == {
+            f"draft_seed_{name}_{ci}"
+            for name in ("overrides", "num_reqs")
+            for ci in want
+        }, slots
 
 
 class _RecordOpsOutsideRegion(TorchDispatchMode):
@@ -941,9 +1015,9 @@ def test_async_draft_seed_signature_depends_only_on_the_bucket():
     """Every request count in a width bucket, with or without spec metadata
     and with or without a partial-prefill request, reaches the compiled
     region with ONE input signature per (input length, width,
-    query_start_loc length): the same bucket keys as the seed scatter's own
-    signature before the fold, which the real-dispatch warmup compiles. So
-    the fold adds no post-warmup compile."""
+    query_start_loc length). So the region needs one compile per bucket key;
+    _precompile_async_draft_seed compiles every such key at startup, which
+    test_async_draft_seed_precompile_covers_every_served_key checks."""
     device = torch.device("cpu")
     req_ids = [f"r{i}" for i in range(24)]
     proposer = _async_seed_proposer(req_ids, device)
@@ -1112,9 +1186,10 @@ def _served_seed_inputs(
     return chunk, kwargs
 
 
-def _served_seed_proposer(max_num_seqs, knr):
+def _served_seed_proposer(max_num_seqs, knr, most=None):
     """A region-on proposer with the served token buckets, the request buckets
-    of `max_num_seqs` and one kernel request cap `knr`."""
+    of `max_num_seqs`, the max-model-len kernel request cap `knr` and, when
+    given, the most-model-len cap `most`."""
     from vllm_torchtpu.runner.tpu_runner import MIN_NUM_SEQS, _get_req_paddings
 
     req_ids = [f"r{i}" for i in range(max_num_seqs)]
@@ -1123,11 +1198,36 @@ def _served_seed_proposer(max_num_seqs, knr):
     runner.num_tokens_paddings = _SERVED_TOKEN_PADDINGS
     runner.num_reqs_paddings = _get_req_paddings(MIN_NUM_SEQS, max_num_seqs)
     runner.num_reqs_max_model_len = knr
-    runner.num_reqs_most_model_len = None
+    runner.num_reqs_most_model_len = most
     runner.max_num_reqs = max_num_seqs
     runner._precompile_timed = lambda name: contextlib.nullcontext()
     proposer.speculative_config.num_speculative_tokens = 3
     return proposer, req_ids
+
+
+@pytest.mark.parametrize(
+    "knr, most, qsl_lens, dtypes",
+    [
+        # One cap equal to max-num-seqs: one query_start_loc length, a step
+        # never splits, int32 only.
+        (24, None, {25}, {torch.int32}),
+        # A most-model-len cap below it: both lengths, and a step can split
+        # (the smaller cap is below max-num-seqs), so int64 too.
+        (24, 16, {25, 17}, {torch.int32, torch.int64}),
+    ],
+)
+def test_async_draft_seed_keys_cover_each_kernel_cap(knr, most, qsl_lens, dtypes):
+    """The region's precompile keys take a query_start_loc length per kernel
+    request cap (max-model-len and, when set, most-model-len), and add the
+    int64 sampler tokens when the smaller cap is below max-num-seqs."""
+    proposer, _ = _served_seed_proposer(24, knr, most)
+    keys = proposer._async_draft_seed_keys()
+    assert {k[2] for k in keys} == qsl_lens
+    assert {k[3] for k in keys} == dtypes
+    widths = proposer.runner.num_reqs_paddings
+    assert len(keys) == (
+        len(_SERVED_TOKEN_PADDINGS) * len(widths) * len(qsl_lens) * len(dtypes)
+    )
 
 
 def _served_seed_ladder(req_pads, knr, chunked):
