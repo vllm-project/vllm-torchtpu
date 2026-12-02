@@ -498,20 +498,13 @@ def test_pallas_exact_sampler_dispatch_threshold_and_fallback_on_tpu(
             soft_cap=30.0,
         )
     )
-    ref_logits_fp32 = (30.0 * np.tanh(ref_raw / 30.0)) * 0.9
-    # Mosaic/eager fast rows execute bf16 rounding literally; uncertified rows
-    # run inside compiled lax.cond where XLA BFloat16ConversionFolding keeps fp32.
-    expected_lps = np.where(
-        cert_np,
-        exact_ref_log_probs(ref_logits_bf16, temps, toks_np),
-        exact_ref_log_probs(ref_logits_fp32, temps, toks_np),
-    )
+    expected_lps = exact_ref_log_probs(ref_logits_bf16, temps, toks_np)
     np.testing.assert_allclose(np.asarray(lps), expected_lps, atol=1e-4)
     support_bf16 = exact_support_mask(ref_logits_bf16, temps, top_k, top_p)
-    support_fp32 = exact_support_mask(ref_logits_fp32, temps, top_k, top_p)
     for b in range(batch):
-        sup = support_bf16 if cert_np[b] else support_fp32
-        assert sup[b, int(toks_np[b])], f"row {b} tok {toks_np[b]} outside support"
+        assert support_bf16[b, int(toks_np[b])], (
+            f"row {b} tok {toks_np[b]} outside support"
+        )
 
     # Threshold above logit_bytes -> stays on XLA without calling Pallas again.
     toks_xla, cert_xla, lps_xla = flash_nucleus_single_shard_exact(
@@ -536,11 +529,7 @@ def test_pallas_exact_sampler_dispatch_threshold_and_fallback_on_tpu(
     cert_xla_np = np.asarray(cert_xla)
     toks_xla_np = np.asarray(toks_xla)
     assert bool(cert_xla_np[0])
-    expected_xla_lps = np.where(
-        cert_xla_np,
-        exact_ref_log_probs(ref_logits_bf16, temps, toks_xla_np),
-        exact_ref_log_probs(ref_logits_fp32, temps, toks_xla_np),
-    )
+    expected_xla_lps = exact_ref_log_probs(ref_logits_bf16, temps, toks_xla_np)
     np.testing.assert_allclose(np.asarray(lps_xla), expected_xla_lps, atol=1e-4)
 
     # Unaligned shard_vocab=300 with use_pallas=True falls back to XLA on TPU

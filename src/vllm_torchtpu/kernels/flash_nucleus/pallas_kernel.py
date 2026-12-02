@@ -295,7 +295,11 @@ def flash_nucleus_shard_pallas(
         s0_ref, s1_ref = seed_refs if with_gumbel else (None, None)
 
         z = _apply_logit_postprocess(
-            z, out_dtype=out_dtype, scale=scale, soft_cap=soft_cap
+            z,
+            out_dtype=out_dtype,
+            scale=scale,
+            soft_cap=soft_cap,
+            enforce_xla_round=False,
         )
         inv_t = inv_ref[...]
         valid_limit = meta_ref[0]

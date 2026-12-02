@@ -145,26 +145,43 @@ def _dot_lm_head(
     )
 
 
+def _round_through_dtype(
+    z: jax.Array, out_dtype: DTypeLike, *, enforce_xla_round: bool
+) -> jax.Array:
+    """Rounds ``z`` through ``out_dtype`` without XLA folding the round-trip."""
+    rounded = z.astype(out_dtype)
+    if enforce_xla_round:
+        rounded = lax.optimization_barrier(rounded)
+    return rounded.astype(jnp.float32)
+
+
 def _apply_logit_postprocess(
     z: jax.Array,
     *,
     out_dtype: DTypeLike,
     scale: float,
     soft_cap: float | None,
+    enforce_xla_round: bool = True,
 ) -> jax.Array:
-    """Applies ``soft_cap`` then ``scale`` in fp32, rounding to ``out_dtype``."""
+    """Applies ``soft_cap`` then ``scale`` in fp32, rounding through ``out_dtype``."""
     keep_fp32 = jnp.dtype(out_dtype) == jnp.float32
     z_out = (
-        z.astype(jnp.float32) if keep_fp32 else z.astype(out_dtype).astype(jnp.float32)
+        z.astype(jnp.float32)
+        if keep_fp32
+        else _round_through_dtype(z, out_dtype, enforce_xla_round=enforce_xla_round)
     )
     if soft_cap is not None:
         z_out = jnp.float32(soft_cap) * jnp.tanh(z_out * jnp.float32(1.0 / soft_cap))
         if not keep_fp32:
-            z_out = z_out.astype(out_dtype).astype(jnp.float32)
+            z_out = _round_through_dtype(
+                z_out, out_dtype, enforce_xla_round=enforce_xla_round
+            )
     if scale != 1.0:
         z_out = z_out * jnp.float32(scale)
         if not keep_fp32:
-            z_out = z_out.astype(out_dtype).astype(jnp.float32)
+            z_out = _round_through_dtype(
+                z_out, out_dtype, enforce_xla_round=enforce_xla_round
+            )
     return z_out
 
 
