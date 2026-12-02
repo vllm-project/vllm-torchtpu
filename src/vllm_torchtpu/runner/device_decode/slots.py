@@ -526,6 +526,16 @@ class DecodeSlots:
                 f"Device decode has no free slot for request {req_id!r}: all "
                 f"{self.config.max_num_reqs} slots are held by live requests."
             )
+        # The dtype of the logits the samplers see, which the runner records
+        # from a compute_selected_logits output at warmup. It can differ from
+        # `_hidden_states_dtype`: float32 logits from bfloat16 hidden states.
+        logits_dtype = runner._logits_dtype
+        if logits_dtype is None:
+            raise RuntimeError(
+                f"Device decode cannot give request {req_id!r} a slot: the "
+                "runner has not recorded the logits dtype that a slot's "
+                "temperature is rounded to, which its warmup does."
+            )
         input_batch = runner.input_batch
         row = input_batch.req_id_to_index[req_id]
         slot = self._free.pop()
@@ -545,11 +555,7 @@ class DecodeSlots:
         scalars[_COL_SEED_LO] = seed_lo
         scalars[_COL_SEED_HI] = seed_hi
         scalars[_COL_MAMBA_SLOT] = 0
-        # The logits dtype: the runner warms the sampler programs with logits
-        # of `_hidden_states_dtype` (`_dummy_logits`).
-        temperature = stock_temperature(
-            input_batch.temperature_cpu[row], runner._hidden_states_dtype
-        )
+        temperature = stock_temperature(input_batch.temperature_cpu[row], logits_dtype)
         scalars[_COL_TEMPERATURE] = _float32_bits(temperature)
         scalars[_COL_TOP_P] = _float32_bits(input_batch.top_p_cpu[row])
         self._dirty_scalars.add(slot)
