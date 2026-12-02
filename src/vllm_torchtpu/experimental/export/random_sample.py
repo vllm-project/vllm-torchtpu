@@ -20,7 +20,7 @@ vLLM does. This module is a copy of it, kept inside the experimental exporter;
 
 A row with temperature <= `SAMPLING_EPS` takes the argmax. Other rows are
 sampled with the Gumbel-max trick: divide the logits by the temperature,
-optionally mask them to the top-k / top-p set by bisection
+optionally mask them to the top-k / top-p set by a threshold search
 (`apply_top_k_top_p`), add Gumbel noise from `u`, and take the argmax. No step
 sorts the vocabulary.
 
@@ -106,7 +106,7 @@ def sample_from_logits(
       topk_candidates: candidate blocks for `apply_top_k_top_p_candidates`;
         0 masks over the full vocabulary.
       apply_topk_topp: False when no row sets top-k or top-p, which skips
-        the two vocabulary bisections.
+        the two vocabulary searches.
     """
     if all_greedy:
         return torch.argmax(logits, dim=-1, keepdim=True)
