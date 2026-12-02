@@ -182,6 +182,7 @@ from vllm_torchtpu.runner import (
     chunk_processors,
     distributed_sampling,
     greedy_top_tokens,
+    pp_last_async_output,
     prompt_logprobs,
     routed_experts,
     spec_boundary_state,
@@ -719,8 +720,9 @@ class TPUModelRunner(GPUModelRunner):
     # pyrefly: ignore[bad-override-mutable-attribute]
     input_ids: torch.Tensor
     empty_slot_mappings: dict[int, torch.Tensor]
-    # Default for a runner built without __init__.
+    # Defaults for a runner built without __init__.
     _pp_handoff: PPBuffered | None = None
+    _pp_last_async_output: bool = False
     _dp_step_other_decode: bool = False
     _adaptive_verification: AdaptiveVerificationManager | None = None
     _thinking_budget: thinking_budget_tracker.ThinkingBudgetTracker | None = None
@@ -838,6 +840,11 @@ class TPUModelRunner(GPUModelRunner):
         self.is_pooling_model = (
             self.model_config is not None and self.model_config.runner_type == "pooling"
         )
+        self._pp_last_async_output, reason = pp_last_async_output.decide(
+            vllm_config, self._pp_is_last, self.is_pooling_model
+        )
+        if envs.VLLM_TPU_PP_LAST_ASYNC_OUTPUT and self._pp_is_last:
+            logger.info("PP last stage async output: %s", reason)
         # Resolved in load_model; None keeps the eager pooler path.
         self._static_pooler_spec: StaticPoolerSpec | None = None
         self._static_pooler_reason = "not resolved"
@@ -3022,6 +3029,13 @@ class TPUModelRunner(GPUModelRunner):
         input_batch._tpu_spec_room_guard = True
 
     def _update_states(self, scheduler_output: "SchedulerOutput") -> Any:
+        if self._pp_last_async_output:
+            # sample_tokens returned without the tokens; they come back here.
+            # Before the base update, which rebuilds resumed requests from
+            # their output_token_ids.
+            pp_last_async_output.apply_scheduled_token_ids(
+                self.requests, self.input_batch, scheduler_output.scheduled_cached_reqs
+            )
         # A resumed request was reported in preempted_req_ids in an earlier
         # step (vLLM schedules no waiting request in a step that preempts), so
         # it is already dropped.
@@ -6398,6 +6412,12 @@ class TPUModelRunner(GPUModelRunner):
                 routed_experts=routed_experts_output,
             )
 
+        if self._pp_last_async_output:
+            # The worker's output thread waits on the copy before it replies;
+            # the tokens reach this stage through the next step's
+            # _update_states.
+            return async_output
+
         if not self.scheduler_config.async_scheduling:
             final_output = async_output.get_output()
             if not self.is_pooling_model:
@@ -8283,6 +8303,8 @@ class TPUModelRunner(GPUModelRunner):
         ):
             for P in prompt_lens:
                 if pipeline:
+                    if getattr(envs, "TPU_PP_MTP_WARMUP_BARRIER", False):
+                        self._pp_warmup_barrier(f"MTP prefill warmup P={P}")
                     if not self._warmup_one_mtp_prefill(P):
                         raise RuntimeError(
                             f"MTP prefill warmup failed at P={P}; refusing to "
@@ -8525,6 +8547,8 @@ class TPUModelRunner(GPUModelRunner):
         own.
         """
         assert self._pp_handoff is not None
+        if getattr(envs, "TPU_PP_WARMUP_BARRIER", False):
+            self._pp_warmup_barrier()
         started = time.perf_counter()
         for num_tokens in self.num_tokens_paddings:
             self._dummy_run(
@@ -8548,6 +8572,30 @@ class TPUModelRunner(GPUModelRunner):
         logger.info(
             "Pipeline hand-off warmup: %d buckets in %.1f s",
             len(self.num_tokens_paddings),
+            time.perf_counter() - started,
+        )
+
+    def _pp_warmup_barrier(self, what: str = "hand-off warmup") -> None:
+        """Meet every pipeline stage before the hand-off warmup
+        (TPU_PP_WARMUP_BARRIER), or before one prompt length of the MTP
+        prefill warmup (TPU_PP_MTP_WARMUP_BARRIER); ``what`` names it in
+        the log line.
+
+        Each stage compiles its standalone forwards on its own, so stages
+        reach the hand-off warmup as far apart as their compile times. A
+        barrier on the world group's CPU (gloo) group, after this stage's
+        device work has drained, absorbs that skew under the process group's
+        own timeout so the warmup starts with every stage compiled.
+        """
+        import torch.distributed as dist
+        from vllm.distributed.parallel_state import get_world_group
+
+        started = time.perf_counter()
+        synchronize_device()
+        dist.barrier(group=get_world_group().cpu_group)
+        logger.info(
+            "Pipeline %s barrier: waited %.1f s for the other stages",
+            what,
             time.perf_counter() - started,
         )
 

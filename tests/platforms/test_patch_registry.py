@@ -260,6 +260,7 @@ def test_manifest_preserves_lifecycle_dependencies():
     assert stages["import"] == ["_patch_jax_pallas_fori_lowering"]
     assert stages["pre_register"] == ["_patch_vllm_tpu_runner_validation"]
     assert stages["engine_core"] == [
+        "_register_tpu_kv_connectors",
         "_patch_vllm_hybrid_pcp_block_sizes",
         "_patch_vllm_dcp_fine_prefix_hits",
         "_patch_vllm_mamba_split_scheduler_block_size",
@@ -269,7 +270,15 @@ def test_manifest_preserves_lifecycle_dependencies():
         "_patch_vllm_hybrid_kv_load_failure_recovery",
         "_patch_vllm_abort_on_preemption",
         "_patch_vllm_raiden_pd_completion",
+        "_patch_vllm_kv_cache_group_size",
         "_patch_vllm_same_step_prefix_hits",
+        "patch_mamba_checkpoint_retention",
+        "patch_divergent_hybrid_hits",
+        "patch_pin_waiting_prefix",
+        "patch_arrival_touch",
+        "patch_kv_decode_fast_path",
+        "patch_kv_load_pacing",
+        "patch_prompt_token_array",
         "_patch_vllm_merge_multimodal_embeddings",
     ]
     assert stages["platform_activation"] == (
@@ -291,6 +300,32 @@ def test_manifest_preserves_lifecycle_dependencies():
     assert gemma4_patch_entry.vllm_config is True
     assert "patch_moe_expert_write_staging" in stages["worker_init"]
     assert "patch_runai_file_streamer_memory_limit" in stages["worker_init"]
+
+
+@pytest.mark.parametrize("stage", ["engine_core", "worker_init"])
+def test_fresh_process_registers_connectors_without_config_construction(stage):
+    import os
+    import subprocess
+
+    env = dict(os.environ, TORCH_DEVICE_BACKEND_AUTOLOAD="0", JAX_PLATFORMS="cpu")
+    code = f"""
+from vllm_torchtpu import patch_registry
+from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
+assert 'TPURaidenConnector' not in KVConnectorFactory._registry
+patch_registry.apply({stage!r})
+patch_registry.apply({stage!r})
+for name in ('TPURaidenConnector', 'TPUMultiConnector',
+             'TPURaidenOffloadingConnector'):
+    assert KVConnectorFactory.get_connector_class_by_name(name).__name__ == name
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=90,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 def test_plugin_import_sets_environment_before_jax():
