@@ -201,6 +201,7 @@ from vllm_torchtpu.runner.tpu_runner_async_output import (
     AsyncTPUCopyState,
     AsyncTPUModelRunnerOutput,
     SpecLogprobsChunk,
+    TokenCopyHandoff,
 )
 from vllm_torchtpu.spec_decode.dflash import DFlashProposer
 from vllm_torchtpu.spec_decode.dspark import DSparkProposer
@@ -1363,6 +1364,9 @@ class TPUModelRunner(GPUModelRunner):
             profiler_rank, device_events=not envs.TPU_HOST_STAGE_TIMING_HOST_ONLY
         )
         self._bucket_stats = BucketStats(enabled=profiler_rank == 0)
+        self._token_copy_handoff = (
+            TokenCopyHandoff() if envs.VLLM_TPU_TOKEN_COPY_HANDOFF else None
+        )
 
     def _init_phased_profiling(self) -> None:
         """Resolves whether USE_PHASED_PROFILER is set and where its traces go.
@@ -4286,6 +4290,8 @@ class TPUModelRunner(GPUModelRunner):
                 "State error: sample_tokens() must be called "
                 "after execute_model() returns None."
             )
+        if self._token_copy_handoff is not None:
+            self._token_copy_handoff.begin_step()
         if self._guard_eval_skipper.pending:
             self._guard_eval_skipper.step()
         if self._lm_head_dump is not None:
@@ -4296,6 +4302,8 @@ class TPUModelRunner(GPUModelRunner):
         if self.scheduler_config.async_scheduling:
             self._flush_disjoint_async_results()
         if scheduler_output.total_num_scheduled_tokens == 0:
+            if self._token_copy_handoff is not None:
+                self._token_copy_handoff.finish_step()
             if not has_kv_transfer_group():
                 return EMPTY_MODEL_RUNNER_OUTPUT
             # Even for a zero-token step and if DP lockstep is enabled, we must
@@ -5622,6 +5630,15 @@ class TPUModelRunner(GPUModelRunner):
     def sample_tokens(
         self, grammar_output: "GrammarOutput | None"
     ) -> ModelRunnerOutput | AsyncTPUModelRunnerOutput:
+        try:
+            return self._sample_tokens(grammar_output)
+        finally:
+            if self._token_copy_handoff is not None:
+                self._token_copy_handoff.finish_step()
+
+    def _sample_tokens(
+        self, grammar_output: "GrammarOutput | None"
+    ) -> ModelRunnerOutput | AsyncTPUModelRunnerOutput:
         if self.execute_model_state is None:
             if not self._pp_is_last:
                 return self._sample_tokens_pp_intermediate_stage()
@@ -5963,6 +5980,12 @@ class TPUModelRunner(GPUModelRunner):
                     combined_selected_tokens,
                     combined_selected_tokens_real_lens,
                     spec_logprobs=spec_logprobs_chunks,
+                    handoff=(
+                        self._token_copy_handoff
+                        if self.scheduler_config.async_scheduling
+                        and self._token_copy_handoff is not None
+                        else None
+                    ),
                 )
 
         if self.scheduler_config.async_scheduling:

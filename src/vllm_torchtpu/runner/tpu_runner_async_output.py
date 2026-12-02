@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import threading
 from dataclasses import dataclass
 from typing import Any
 
@@ -75,6 +76,59 @@ def spec_logprobs_lists(
     )
 
 
+class TokenCopyHandoff:
+    """Leaves the wait on a step's sampled-token copy to the runner thread.
+
+    Under async scheduling vLLM's output thread calls `get_output` while the
+    runner thread prepares and dispatches the next step, and the runner
+    thread waits on the same copy during that next step
+    (`_modify_prev_results`). So the output thread waits for that rather than
+    on the TPU event, and waits on the event itself only once the runner
+    thread has finished a later step without completing the copy, or has
+    stayed idle for `idle_grace_s` (no next step is coming).
+    """
+
+    def __init__(self, idle_grace_s: float = 0.002):
+        self._cond = threading.Condition()
+        self._idle_grace_s = idle_grace_s
+        self._begun = 0
+        self._finished = 0
+        self._runner_ident: int | None = None
+
+    @property
+    def step(self) -> int:
+        return self._begun
+
+    def begin_step(self) -> None:
+        with self._cond:
+            self._begun += 1
+            self._runner_ident = threading.get_ident()
+            self._cond.notify_all()
+
+    def finish_step(self) -> None:
+        with self._cond:
+            self._finished = self._begun
+            self._cond.notify_all()
+
+    def copy_done(self) -> None:
+        with self._cond:
+            self._cond.notify_all()
+
+    def wait(self, copy_state: "AsyncTPUCopyState", step: int) -> None:
+        if threading.get_ident() != self._runner_ident:
+            with self._cond:
+                while not copy_state.completed and self._finished <= step:
+                    if self._finished < self._begun:
+                        # A later step is running; it completes the copy.
+                        self._cond.wait()
+                    elif (
+                        not self._cond.wait(self._idle_grace_s)
+                        and self._finished == self._begun
+                    ):
+                        break
+        copy_state.wait()
+
+
 @dataclass
 class AsyncTPUCopyState:
     """Async D2H copy state for sampled tokens.
@@ -96,6 +150,10 @@ class AsyncTPUCopyState:
     spec_logprobs: list[SpecLogprobsChunk] | None = None
     # Device sources of `spec_logprobs`, kept alive until the copy lands.
     _spec_logprobs_tpu: list[LogprobsTensors] | None = None
+    # Async scheduling: the runner step that issued the copy, and the handoff
+    # that lets get_output() leave the wait to the runner thread.
+    handoff: TokenCopyHandoff | None = None
+    step: int = 0
 
     @classmethod
     def from_device_chunks(
@@ -103,6 +161,7 @@ class AsyncTPUCopyState:
         chunks_tpu: list[torch.Tensor],
         chunk_real_lens: list[int],
         spec_logprobs: list[SpecLogprobsChunk] | None = None,
+        handoff: TokenCopyHandoff | None = None,
     ) -> "AsyncTPUCopyState":
         assert len(chunks_tpu) == len(chunk_real_lens) and len(chunks_tpu) > 0
         chunks_cpu = [t.to("cpu", non_blocking=True) for t in chunks_tpu]
@@ -122,6 +181,8 @@ class AsyncTPUCopyState:
             chunks_tpu=chunks_tpu,
             spec_logprobs=spec_logprobs or None,
             _spec_logprobs_tpu=spec_logprobs_tpu,
+            handoff=handoff,
+            step=handoff.step if handoff is not None else 0,
         )
 
     def fence_pending_device_work(self) -> None:
@@ -140,6 +201,8 @@ class AsyncTPUCopyState:
         self.chunks_tpu = None
         self._spec_logprobs_tpu = None
         self.completed = True
+        if self.handoff is not None:
+            self.handoff.copy_done()
 
     @property
     def sampled_token_ids_cpu(self) -> torch.Tensor:
@@ -200,7 +263,10 @@ class AsyncTPUModelRunnerOutput(AsyncModelRunnerOutput):
             self._model_runner_output.sampled_token_ids = []
             return self._model_runner_output
 
-        self.copy_state.wait()
+        if self.copy_state.handoff is not None:
+            self.copy_state.handoff.wait(self.copy_state, self.copy_state.step)
+        else:
+            self.copy_state.wait()
         selected_token_ids = self.copy_state.sampled_token_ids_cpu
         if selected_token_ids.numel() == 0:
             self._model_runner_output.sampled_token_ids = []

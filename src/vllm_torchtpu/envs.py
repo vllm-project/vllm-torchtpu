@@ -229,6 +229,7 @@ if TYPE_CHECKING:
     TPU_HOST_SKIP_GUARD_EVAL_AFTER_STEPS: int = 0
     TPU_HOST_KEEP_INPUT_MUTATIONS: int = 0
     VLLM_TPU_CPU_PIN: str = "off"
+    VLLM_TPU_TOKEN_COPY_HANDOFF: bool = False
     TPU_DSPARK_MARKOV_KERNEL: bool = False
     TPU_DCP_INDEXER_A2A_MERGE: bool = False
     TPU_DCP_INDEXER_A2A_MIN_TOKENS: int = 64
@@ -1859,6 +1860,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_CPU_PIN": env_with_choices(
         "VLLM_TPU_CPU_PIN", "off", ["off", "numa", "core"]
     ),
+    # Async scheduling: get_output() leaves the wait on a step's sampled-token
+    # copy to the runner thread, which waits on the same copy in the next step
+    # (runner/tpu_runner_async_output.TokenCopyHandoff). Same outputs.
+    "VLLM_TPU_TOKEN_COPY_HANDOFF": env_bool("VLLM_TPU_TOKEN_COPY_HANDOFF"),
     # Run the DSpark greedy Markov chain over the vocab-parallel draft logits
     # as one Pallas call (kernels/collectives/markov_argmax.py) instead of K
     # steps of XLA matvec + argmax + all-gather. Same ids.
