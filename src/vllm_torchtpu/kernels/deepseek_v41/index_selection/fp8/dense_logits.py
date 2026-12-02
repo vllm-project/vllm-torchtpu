@@ -70,6 +70,9 @@ class _DenseKernel(common.DenseKernel):
             half = pl.cdiv(pl.cdiv(count, 2), 4) * 4
             self.emits += [(count, half, half)] if half < count else []
             self.emits.append((count, count, half))
+        # Columns past the live width lie past every row's length, which every
+        # reader masks, so they are neither filled nor written.
+        self.live_widths = live_widths
         self.live_width = smem[3][()] if live_widths else None
         self.selector = self.head_selector(self.head_rows[:, 0][None, :])
 
@@ -80,15 +83,30 @@ class _DenseKernel(common.DenseKernel):
         sem = self.q_sem.at[slot]
         _dma_rows(self.q, dst, sem, query.count, wait, src_start=query.start)
 
+    def published(self, copy):
+        """Run `copy(columns)` at the call's live width, or the full tile."""
+        if not self.live_widths:
+            copy(None)
+            return
+        index = sum(
+            (self.live_width > w).astype(jnp.int32) for w in self.live_widths[:-1]
+        )
+        lax.switch(index, [partial(copy, w) for w in self.live_widths])
+
     def release_outputs(self, pair):
         # counts: rows pending per score slot [0, 4), [4, 6) unused and
         # -inf padding row copies [6, 8) per query slot.
         for slot in (2 * pair, 2 * pair + 1)[: self.tiles]:
-            src = self.scores.at[slot]
-            _dma_rows(src, src, self.write_sem.at[slot], self.counts[slot], wait=True)
-            if self.block:
-                src, sem = self.maxima.at[slot], self.maxima_sem.at[slot]
-                _dma_rows(src, src, sem, self.counts[slot], wait=True)
+
+            def wait(columns, slot=slot):
+                src, count = self.scores.at[slot], self.counts[slot]
+                _dma_rows(src, src, self.write_sem.at[slot], count, True, size=columns)
+                if self.block:
+                    src, sem = self.maxima.at[slot], self.maxima_sem.at[slot]
+                    size = columns and columns // self.block
+                    _dma_rows(src, src, sem, count, True, size=size)
+
+            self.published(wait)
         if not self.block:
             src = self.padding.at[pl.ds(0, 1)]
             dst = self.out.at[pl.ds(0, 1), pl.ds(0, self.key_tile)]
@@ -187,14 +205,20 @@ class _QueryBlock(common.DenseQueryBlock):
 
     def publish(self, tile, wait=False):
         k, slot = self.k, self.output_slot(tile)
-        src, sem = k.scores.at[slot], k.write_sem.at[slot]
-        dst = k.out.at[:, pl.ds(tile * k.key_tile, k.key_tile)]
-        _dma_rows(src, dst, sem, self.query.count, wait, dst_start=self.first_row)
-        if k.block:
-            src, sem = k.maxima.at[slot], k.maxima_sem.at[slot]
-            columns = src.shape[-1]
-            dst = k.maxima_out.at[:, pl.ds(tile * columns, columns)]
-            _dma_rows(src, dst, sem, self.query.count, wait, dst_start=self.first_row)
+
+        def copy(size):
+            src, sem = k.scores.at[slot], k.write_sem.at[slot]
+            dst = k.out.at[:, pl.ds(tile * k.key_tile, k.key_tile)]
+            count, first = self.query.count, self.first_row
+            _dma_rows(src, dst, sem, count, wait, dst_start=first, size=size)
+            if k.block:
+                src, sem = k.maxima.at[slot], k.maxima_sem.at[slot]
+                columns = src.shape[-1]
+                dst = k.maxima_out.at[:, pl.ds(tile * columns, columns)]
+                size = size and size // k.block
+                _dma_rows(src, dst, sem, count, wait, dst_start=first, size=size)
+
+        k.published(copy)
 
     def owner(self, future):
         """Request row and local tile of a future tile."""
@@ -254,8 +278,8 @@ class _QueryBlock(common.DenseQueryBlock):
                 maxima = _block_maxima(scaled, k.block)
                 k.maxima[self.output_slot(tile), :, window] = maxima
 
-    def emit_tile(self, tile, prefetch, count):
-        """Score the first `count` fragments of `tile`; the rest are -inf."""
+    def emit_tile(self, tile, prefetch, count, end=None):
+        """Score the first `count` fragments of `tile`; the rest to `end` are -inf."""
         k = self.k
         metadata, following = self.page_slot(tile + 2), self.key_slot(tile + 2)
         if prefetch:
@@ -290,8 +314,9 @@ class _QueryBlock(common.DenseQueryBlock):
                 self.store(tile, fragment, values, remaining)
             if prefetch:
                 k.load_pages(middle, last, metadata, following)
-        if split:
-            start, width = count * k.mxu_size, k.key_tile - count * k.mxu_size
+        start = count * k.mxu_size
+        width = (k.key_tile if end is None else end) - start
+        if split and width:
             fill = jnp.full((k.q_tile, width), -jnp.inf, jnp.float32)
             k.scores[self.output_slot(tile), :, pl.ds(start, width)] = fill
             if k.block:
@@ -318,7 +343,10 @@ class _QueryBlock(common.DenseQueryBlock):
                 index = jnp.where(picked, i, index)
             lax.switch(
                 index,
-                [partial(self.emit_tile, tile, prefetch, c) for _, c, _ in k.emits],
+                [
+                    partial(self.emit_tile, tile, prefetch, c, n * k.mxu_size)
+                    for n, c, _ in k.emits
+                ],
             )
         elif k.half >= k.fragments:
             self.emit_tile(tile, prefetch, k.fragments)
