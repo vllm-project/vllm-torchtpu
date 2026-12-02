@@ -1,0 +1,8 @@
+device: TPU v6 lite variant=i16 hidden=5120 inter=2048 experts=96 (12/rank) topk=6 chunk=256
+OK   cap=128 tokens/rank=384 ragged_stride=None:    1.928 ms/call (median    2.012; first  15.9s)
+OK   cap=128 tokens/rank=384 ragged_stride=37120:    1.930 ms/call (median    1.981; first  14.7s)
+OK   cap=128 tokens/rank=384 ragged_stride=74240:    1.950 ms/call (median    1.971; first  14.5s)
+OK   cap=128 tokens/rank=192 ragged_stride=None:    1.895 ms/call (median    1.974; first  47.3s)
+OK   cap=128 tokens/rank=192 ragged_stride=74240:    1.288 ms/call (median    1.316; first  12.7s)
+OK   cap= 64 tokens/rank= 48 ragged_stride=None:    1.680 ms/call (median    1.702; first  40.6s)
+OK   cap= 64 tokens/rank= 48 ragged_stride=74240:    1.056 ms/call (median    1.100; first  10.4s)

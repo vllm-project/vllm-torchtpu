@@ -1,0 +1,1 @@
+FAIL cap=256 tokens/rank=384 stride=None: JaxRuntimeError: INTERNAL: E0200: RuntimeUnexpectedCoreHalt: Core halted unexpectedly: (launch_id=639586508)Assertion args: 0x00000000 0x00000000 0x00000000 INTERNAL: Fatal error occurred during TPU execution. This indicates an infrastructure failure (hardware/network/power), 

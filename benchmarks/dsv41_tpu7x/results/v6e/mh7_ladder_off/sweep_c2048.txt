@@ -1,0 +1,1 @@
+[X1] conc=2048 seqs/rank= 64 tok/step/rank= 384 | step=None ms tau=3.5031 | interior=None tok/s (0/chip, 0.0/user) | @3.5=None | tpot=82.819 ms ttft_p50=45.6377 s

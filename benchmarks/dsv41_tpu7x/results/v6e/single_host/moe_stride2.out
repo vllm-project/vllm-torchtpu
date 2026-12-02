@@ -1,0 +1,15 @@
+device: TPU v6 lite variant=i16 hidden=5120 inter=2048 experts=96 (12/rank) topk=6 chunk=256
+OK   cap= 64 tokens/rank= 48 ragged_stride=None:    1.694 ms/call (median    1.769; first  41.0s)
+OK   cap= 64 tokens/rank= 48 ragged_stride=74240:    1.057 ms/call (median    1.105; first  10.5s)
+OK   cap=128 tokens/rank=192 ragged_stride=None:    1.951 ms/call (median    1.973; first  46.4s)
+OK   cap=128 tokens/rank=192 ragged_stride=74240:    1.289 ms/call (median    1.318; first  12.7s)
+device: TPU v6 lite fp8 weights hidden=5120 inter=2560 experts=48 (6/rank) topk=6
+OK   fp8 g_local=6 cap= 64 tokens/rank=  8:    0.796 ms/call (median    0.830; first  13.1s)  x43 =   34.2 ms/step
+OK   fp8 g_local=6 cap= 64 tokens/rank= 48:    0.728 ms/call (median    0.788; first  12.8s)  x43 =   31.3 ms/step
+OK   fp8 g_local=6 cap=128 tokens/rank=192:    0.882 ms/call (median    0.940; first   6.0s)  x43 =   37.9 ms/step
+OK   fp8 g_local=6 cap=128 tokens/rank=384:    1.168 ms/call (median    1.218; first   7.5s)  x43 =   50.2 ms/step
+device: TPU v6 lite fp8 weights hidden=5120 inter=2560 experts=96 (12/rank) topk=6
+OK   fp8 g_local=12 cap= 64 tokens/rank=  8:    0.861 ms/call (median    0.923; first  13.2s)  x43 =   37.0 ms/step
+OK   fp8 g_local=12 cap= 64 tokens/rank= 48:    0.908 ms/call (median    0.947; first  13.1s)  x43 =   39.1 ms/step
+OK   fp8 g_local=12 cap=128 tokens/rank=192:    1.263 ms/call (median    1.291; first  18.5s)  x43 =   54.3 ms/step
+OK   fp8 g_local=12 cap=128 tokens/rank=384:    1.164 ms/call (median    1.223; first   7.6s)  x43 =   50.1 ms/step

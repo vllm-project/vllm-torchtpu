@@ -1,0 +1,8 @@
+OK rungs=1  cap= 64 tokens/rank= 48 ragged_stride=None coalesce= vmem_push=auto:    1.095 ms/call (median    1.137; first  10.9s)
+OK rungs=1  cap=128 tokens/rank=192 ragged_stride=None coalesce= vmem_push=auto:    1.300 ms/call (median    1.361; first  12.7s)
+OK rungs=1  cap=128 tokens/rank=384 ragged_stride=None coalesce= vmem_push=auto:    1.913 ms/call (median    1.963; first  14.3s)
+OK rungs=1  cap=128 tokens/rank=384 ragged_stride=74240 coalesce= vmem_push=auto:    1.919 ms/call (median    1.955; first  13.0s)
+OK rungs=2  cap= 64 tokens/rank= 48 ragged_stride=None coalesce= vmem_push=auto:    1.308 ms/call (median    1.379; first  20.6s)
+OK rungs=2  cap=128 tokens/rank=192 ragged_stride=None coalesce= vmem_push=auto:    1.586 ms/call (median    1.623; first  24.3s)
+OK rungs=2  cap=128 tokens/rank=384 ragged_stride=None coalesce= vmem_push=auto:    1.974 ms/call (median    2.015; first  14.4s)
+OK rungs=2  cap=128 tokens/rank=384 ragged_stride=74240 coalesce= vmem_push=auto:    1.953 ms/call (median    1.993; first  13.0s)
