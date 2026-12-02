@@ -55,6 +55,7 @@ if TYPE_CHECKING:
     TPU_FUSED_FP8_MLP_MIN_ROWS: int = 128
     TPU_PREFILL_SPLIT_M_AR_OVERLAP: bool = False
     TPU_PREFILL_SPLIT_M_MIN_ROWS: int = 14336
+    TPU_PREFILL_SPLIT_M_FIRST_PCT: int = 50
     MOE_REQUANTIZE_WEIGHT_DTYPE: str = "float8_e4m3fn"
     MOE_REQUANTIZE_BLOCK_SIZE: int | None = None
     TPU_MOE_REQUANT_CHUNK_BYTES: int = 1 << 30
@@ -665,6 +666,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Minimum 2-D batch size M (must be divisible by 1024) for split-M AR overlap.
     "TPU_PREFILL_SPLIT_M_MIN_ROWS": env_nonnegative_int(
         "TPU_PREFILL_SPLIT_M_MIN_ROWS", 14336
+    ),
+    # Percentage (1..99, default 50 = symmetric M/2) of rows assigned to wave 0
+    # in split-M AR overlap. When != 50, wave 0 is rounded down to a multiple of
+    # 1024 when M % 1024 == 0 (avoiding odd-512 FP8 MXU tiling overhead while
+    # preserving bm <= 512 Pallas tile alignment), else 512 (e.g. 44 gives
+    # 7168/9216 = 70.0 MiB for 64 MiB SparseCore AR offload; 38 gives
+    # 6144/10240 = 60.0 MiB for 48 MiB offload).
+    "TPU_PREFILL_SPLIT_M_FIRST_PCT": env_nonnegative_int(
+        "TPU_PREFILL_SPLIT_M_FIRST_PCT", 50
     ),
     # Specify dtype for quantized MoE weights
     "MOE_REQUANTIZE_WEIGHT_DTYPE": lambda: os.getenv(

@@ -100,6 +100,23 @@ def get_fused_fp8_mlp_min_rows() -> int:
     return max(1, int(envs.TPU_FUSED_FP8_MLP_MIN_ROWS))
 
 
+def _split_m_first_rows(num_tokens: int) -> int:
+    """Return wave-0 row count for split-M async AllReduce overlap."""
+    pct = int(envs.TPU_PREFILL_SPLIT_M_FIRST_PCT)
+    if pct <= 0 or pct >= 100:
+        raise ValueError(f"TPU_PREFILL_SPLIT_M_FIRST_PCT must be in 1..99, got {pct}.")
+    if pct == 50:
+        return num_tokens // 2
+    # Align wave 0 to 1024 when num_tokens % 1024 == 0 (avoiding the odd-512
+    # FP8 MXU tiling penalty on gate_up_proj / in_proj_qkvz while preserving
+    # bm <= 512 Pallas row_offset alignment for both waves), else 512.
+    align = 1024 if num_tokens % 1024 == 0 else 512
+    if num_tokens < 2 * align:
+        return num_tokens // 2
+    h0 = ((num_tokens * pct) // 100 // align) * align
+    return max(align, min(num_tokens - align, h0))
+
+
 def _pick_bm(num_rows: int, width: int, bytes_per_elem: int) -> int:
     for bm in (512, 256, 128, 64, 32, 16, 8):
         if num_rows % bm == 0 and bm * width * bytes_per_elem <= _VMEM_BUDGET_BYTES:
@@ -1690,7 +1707,7 @@ def _wrap_gdn_output_proj(attn: torch.nn.Module, min_rows: int) -> bool:
                 and reduce_results
                 and num_tokens % 1024 == 0
             ):
-                half = num_tokens // 2
+                half = _split_m_first_rows(num_tokens)
                 o0 = fp8_dot_op(
                     xq[:half], xs[:half], out_proj_m.weight, out_proj_m.weight_scale
                 )
@@ -1733,7 +1750,7 @@ def _wrap_gdn_output_proj(attn: torch.nn.Module, min_rows: int) -> bool:
                         and reduce_results
                         and num_tokens % 1024 == 0
                     ):
-                        half = num_tokens // 2
+                        half = _split_m_first_rows(num_tokens)
                         core_2d = core_attn_out.reshape(num_tokens, out_in_dim)
                         xq0, xs0 = rmsnorm_gated_3d_slice_op(
                             core_2d, z, norm_m.weight, eps, qkv_size, 0, half
@@ -1743,7 +1760,13 @@ def _wrap_gdn_output_proj(attn: torch.nn.Module, min_rows: int) -> bool:
                         )
                         a0 = tensor_model_parallel_all_reduce(o0)
                         xq1, xs1 = rmsnorm_gated_3d_slice_op(
-                            core_2d, z, norm_m.weight, eps, qkv_size, half, half
+                            core_2d,
+                            z,
+                            norm_m.weight,
+                            eps,
+                            qkv_size,
+                            half,
+                            num_tokens - half,
                         )
                         o1 = fp8_dot_op(
                             xq1, xs1, out_proj_m.weight, out_proj_m.weight_scale
@@ -1924,14 +1947,21 @@ def _wrap_gqa_output_proj(attn: torch.nn.Module, min_rows: int) -> bool:
                     and reduce_results
                     and attn_output.shape[0] % 1024 == 0
                 ):
-                    half = attn_output.shape[0] // 2
+                    num_rows = attn_output.shape[0]
+                    half = _split_m_first_rows(num_rows)
                     xq0, xs0 = sigmoid_gate_5d_slice_op(
                         attn_output, qkv, num_kv_heads, q_per_kv, head_dim, 0, half
                     )
                     o0 = fp8_dot_op(xq0, xs0, o_proj_m.weight, o_proj_m.weight_scale)
                     a0 = tensor_model_parallel_all_reduce(o0)
                     xq1, xs1 = sigmoid_gate_5d_slice_op(
-                        attn_output, qkv, num_kv_heads, q_per_kv, head_dim, half, half
+                        attn_output,
+                        qkv,
+                        num_kv_heads,
+                        q_per_kv,
+                        head_dim,
+                        half,
+                        num_rows - half,
                     )
                     o1 = fp8_dot_op(xq1, xs1, o_proj_m.weight, o_proj_m.weight_scale)
                     split_out_slot[0] = (a0, o1)
@@ -2239,7 +2269,7 @@ def _patch_split_m_ar_overlap(model: torch.nn.Module, min_rows: int) -> tuple[in
                     if residual is None and _can_enter_split(hidden_states):
                         res_full = hidden_states
                         h_norm = _in_norm_m(hidden_states)
-                        half = res_full.size(0) // 2
+                        half = _split_m_first_rows(res_full.size(0))
                         _out_slot[0] = True
                         try:
                             if _layer_type == "linear_attention":
@@ -2315,7 +2345,7 @@ def _patch_split_m_ar_overlap(model: torch.nn.Module, min_rows: int) -> tuple[in
                             )
                             p_full = fp8_dot_op(iq, is_, w_in, ws_in)
                             _in_slot[0] = (res_full, p_full)
-                        half = res_full.size(0) // 2
+                        half = _split_m_first_rows(res_full.size(0))
                         _out_slot[0] = True
                         try:
                             if _layer_type == "linear_attention":
@@ -2503,7 +2533,7 @@ def patch_fused_fp8_mlp(model: torch.nn.Module) -> int:
             "(gqa_in=%d, gdn_in=%d, gdn_ba=%d), %d standalone MLP(s), and "
             "output proj (gdn_out=%d, gdn_qkvz_3d=%d, gqa_out=%d) "
             "(active for 2-D bf16 batches M >= %d, M %% %d == 0; "
-            "split_m_ar_overlap=%d, split_min_rows=%d).",
+            "split_m_ar_overlap=%d, split_min_rows=%d, split_first_pct=%d).",
             mode,
             patched_layers,
             gqa_in_patched,
@@ -2517,5 +2547,6 @@ def patch_fused_fp8_mlp(model: torch.nn.Module) -> int:
             _ROW_ALIGN,
             split_m_patched,
             split_m_min_rows,
+            int(envs.TPU_PREFILL_SPLIT_M_FIRST_PCT),
         )
     return total
