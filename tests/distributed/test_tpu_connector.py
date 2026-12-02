@@ -71,6 +71,7 @@ from vllm_torchtpu.distributed.kv_transfer.tpu_connector import (  # isort: skip
     TPURaidenConnectorWorker,
     _KV_PARAMS_ADMITTED,
     _KV_PARAMS_REJECTED,
+    _STAGE3_REGISTRY_STATUS_CANCELLED,
     _CoordRecvEntry,
     _CoordSendEntry,
     _Stage3LoadMeta,
@@ -9385,6 +9386,69 @@ class TestStage3AsyncOptionsThroughGetFinished:
         assert [c["req_id"] for c in side.register_request_blocks_calls] == ["r1"]
         assert "r1" in worker._stage3_terminal_sends
         assert "r1" not in worker._stage3_registered_sends
+
+    @pytest.mark.parametrize("rpc", ["probe", "cancel", "complete"])
+    def test_a_registration_changed_during_an_rpc_keeps_it(self, rpc):
+        """The poll applies a controller RPC's result only to the registration
+        it was issued for. Here the side thread replaces r1's registration
+        (a new uuid) while the poll waits in the RPC: the stale result (a
+        cancelled status, a confirmed cancel, the old registration's
+        retirement) leaves the new registration alone."""
+        worker, engine, facade, _ = _stage3_option_producer({"async_register": True})
+        now = time.time()
+        worker._stage3_registered_sends["r1"] = _Stage3RegisteredSend(
+            uuid=77,
+            local_block_ids=(1,),
+            num_tokens=4,
+            expiration_time=now - 1 if rpc == "cancel" else now + 60,
+        )
+        newer = _Stage3RegisteredSend(
+            uuid=78, local_block_ids=(2,), num_tokens=4, expiration_time=now + 60
+        )
+
+        def side_thread_registers_again():
+            with worker._stage3_poll_lock:
+                worker._stage3_registered_sends["r1"] = newer
+
+        if rpc == "probe":
+            worker._stage3_status_probe_next["r1"] = now - 1
+
+            def get_request_block_status(keys):
+                side_thread_registers_again()
+                return [_STAGE3_REGISTRY_STATUS_CANCELLED for _ in keys]
+
+            facade.get_request_block_status = get_request_block_status
+        elif rpc == "cancel":
+
+            def cancel_request_blocks_if_unclaimed(**kwargs):
+                side_thread_registers_again()
+                return True
+
+            facade.cancel_request_blocks_if_unclaimed = (
+                cancel_request_blocks_if_unclaimed
+            )
+        else:
+            engine.poll_results = [(["r1"], [], [])]
+
+            def complete_request_blocks(**kwargs):
+                side_thread_registers_again()
+
+            facade.complete_request_blocks = complete_request_blocks
+        with (
+            _stage3_option_env(),
+            patch(
+                f"{_MOD}.dist_utils.get_stage3_status_probe_s",
+                return_value=1.0 if rpc == "probe" else 0.0,
+            ),
+        ):
+            done_sending, _ = worker.get_finished()
+        assert worker._stage3_registered_sends["r1"] is newer
+        if rpc == "complete":
+            # The old registration's own terminal is still reported.
+            assert done_sending == {"r1"}
+        else:
+            assert done_sending == set()
+            assert "r1" not in worker._stage3_send_outcomes
 
     def test_a_kept_terminal_of_a_released_request_is_dropped(self):
         """A terminal kept while a release-only step was pending matches no
