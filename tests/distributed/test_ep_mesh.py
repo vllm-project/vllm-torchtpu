@@ -372,3 +372,31 @@ def test_token_groups_reject_inconsistent_membership(monkeypatch, group, reports
     monkeypatch.setattr(ep.torch.distributed, "all_gather_object", gather)
     with pytest.raises(RuntimeError, match="replica"):
         ep.ep_token_replica_groups()
+
+
+def test_whole_step_pcp_registry_and_ep_replicas(monkeypatch):
+    from vllm_torchtpu.distributed import pcp
+
+    monkeypatch.setattr(pcp, "_WHOLE_STEP_PCP_ARCHS", set())
+    monkeypatch.setattr(pcp, "_WHOLE_STEP_PCP_AUTO_REGISTERED", True)
+    monkeypatch.setattr(pcp, "get_pcp_world_size", lambda: 4)
+
+    cfg = SimpleNamespace(
+        model_config=SimpleNamespace(architecture="WholeStepTestArch"),
+        parallel_config=SimpleNamespace(
+            prefill_context_parallel_size=4, data_parallel_size=1
+        ),
+    )
+    assert pcp.pcp_splits_tokens(cfg) is True
+    assert pcp.token_pcp_world_size(cfg) == 4
+
+    pcp.register_whole_step_pcp_architectures("WholeStepTestArch")
+    assert pcp.pcp_splits_tokens(cfg) is False
+    assert pcp.token_pcp_world_size(cfg) == 1
+
+    import vllm.config as vllm_config_mod
+
+    monkeypatch.setattr(vllm_config_mod, "get_current_vllm_config", lambda: cfg)
+    assert ep._pcp_replicates_tokens() is True
+    cfg.parallel_config.data_parallel_size = 2
+    assert ep._pcp_replicates_tokens() is False

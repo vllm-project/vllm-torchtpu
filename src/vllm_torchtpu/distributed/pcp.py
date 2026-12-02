@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import importlib
 from typing import Any
 
 import torch
@@ -34,6 +35,55 @@ PcpGroupLayout = CpGroupLayout
 # factorization of the world, so each keeps its own dict rather than sharing
 # one that would hand a caller whichever axis ran first.
 _MESH_CACHE: dict[tuple, Any] = {}
+_WHOLE_STEP_PCP_ARCHS: set[str] = set()
+_WHOLE_STEP_PCP_AUTO_REGISTERED = False
+
+
+def register_whole_step_pcp_architectures(*architectures: str) -> None:
+    """Register architectures that keep whole steps under PCP."""
+    _WHOLE_STEP_PCP_ARCHS.update(architectures)
+
+
+def _ensure_whole_step_pcp_registered() -> None:
+    global _WHOLE_STEP_PCP_AUTO_REGISTERED
+    if _WHOLE_STEP_PCP_AUTO_REGISTERED:
+        return
+    _WHOLE_STEP_PCP_AUTO_REGISTERED = True
+    from vllm_torchtpu.models import MODEL_DIRECTORIES
+
+    for name in MODEL_DIRECTORIES:
+        pkg = importlib.import_module(f"vllm_torchtpu.models.{name}")
+        fn = getattr(pkg, "register_pcp_hooks", None)
+        if callable(fn):
+            fn()
+
+
+def is_whole_step_pcp_architecture(vllm_config: Any) -> bool:
+    """True when ``vllm_config`` names an architecture keeping whole steps under PCP."""
+    if not _WHOLE_STEP_PCP_ARCHS:
+        _ensure_whole_step_pcp_registered()
+    model_config = getattr(vllm_config, "model_config", None)
+    arch = getattr(model_config, "architecture", None)
+    return arch in _WHOLE_STEP_PCP_ARCHS if isinstance(arch, str) else False
+
+
+def pcp_splits_tokens(vllm_config: Any) -> bool:
+    """Whether prefill context parallelism shards this model's step tokens.
+
+    Models registered via :func:`register_whole_step_pcp_architectures` run
+    every step's tokens on every rank of a PCP group and split only selected
+    KV caches inside the model; for them the runner keeps the whole-step
+    layout and block strides, as without PCP.
+    """
+    return not is_whole_step_pcp_architecture(vllm_config)
+
+
+def token_pcp_world_size(vllm_config: Any) -> int:
+    """PCP size the runner shards tokens and state cadences by: the PCP world
+    size, or 1 for a model that keeps whole steps (``pcp_splits_tokens``)."""
+    if vllm_config is not None and not pcp_splits_tokens(vllm_config):
+        return 1
+    return get_pcp_world_size()
 
 
 def get_pcp_group() -> Any | None:
