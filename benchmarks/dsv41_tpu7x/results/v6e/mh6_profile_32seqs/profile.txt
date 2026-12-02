@@ -1,0 +1,12 @@
+[PROF] /start_profile took 5.2s
+[PROF] /stop_profile took 34.3s
+{"steady_state_step_ms": 424.24, "natural_mean_accept_len": 2.9755, "steady_state_interior_window_tok_s": 7182.1, "tpot_mean_ms": 140.684, "ttft_p50_s": 97.5632}
+[PROF] /dev/shm/profiles/plugins/profile/2026_12_02_11_09_17/rank0_TPU_NODE.xplane.pb 251949103
+[PROF] /dev/shm/profiles/plugins/profile/2026_12_02_11_09_17/rank1_TPU_NODE.xplane.pb 251314750
+[PROF] /dev/shm/profiles/plugins/profile/2026_12_02_11_09_17/rank2_TPU_NODE.xplane.pb 251712579
+[PROF] /dev/shm/profiles/plugins/profile/2026_12_02_11_09_17/rank3_TPU_NODE.xplane.pb 251353862
+[PROF] /dev/shm/profiles/rank_0/TPU_NODE_1030.1796209778454391466.pt.trace.json.gz 38696715
+[PROF] /dev/shm/profiles/rank_1/TPU_NODE_1032.1796209778603572324.pt.trace.json.gz 38583085
+[PROF] /dev/shm/profiles/rank_2/TPU_NODE_1033.1796209778358058487.pt.trace.json.gz 38613962
+[PROF] /dev/shm/profiles/rank_3/TPU_NODE_1031.1796209778497818425.pt.trace.json.gz 38618650
+[PROF] saved /dev/shm/profiles_c1024

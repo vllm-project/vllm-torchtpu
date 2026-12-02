@@ -1,0 +1,478 @@
+WARNING: All log messages before absl::InitializeLog() is called are written to STDERR
+I0000 00:00:1796195148.330269   23124 xplane_to_tools_data_with_profile_processor.cc:198] serving tool: trace_viewer with options: {use_saved_result:1:0;} using ProfileProcessor session_id: /dev/shm/profiles_c256/plugins/profile/2026_12_02_07_04_27
+E0000 00:00:1796195148.330304   23124 unified_profile_processor_factory.cc:65] No UnifiedProfileProcessor registered for tool: trace_viewer
+W0000 00:00:1796195148.330307   23124 xplane_to_tools_data_with_profile_processor.cc:213] Unified processor not found for tool: trace_viewer, falling back to legacy.
+I0000 00:00:1796195148.330310   23124 xplane_to_tools_data_with_profile_processor.cc:238] Using local processing for tool: trace_viewer
+I0000 00:00:1796195148.330312   23124 trace_viewer_processor.cc:47] TraceViewerProcessor::ProcessSession started session_id: /dev/shm/profiles_c256/plugins/profile/2026_12_02_07_04_27
+I0000 00:00:1796195148.561597   23124 xplane_hlo_fixer.cc:117] XProf HLO fixer triggered for metadata plane.
+I0000 00:00:1796195148.561684   23124 xplane_hlo_fixer.cc:117] XProf HLO fixer triggered for metadata plane.
+E0000 00:00:1796195148.799100   23124 group_events.cc:501] No grouping line found. Skipping grouping for device plane: /device:TPU:0 SparseCore 1
+I0000 00:00:1796195149.001059   23124 derived_timeline.cc:757] GenerateDerivedTimeLines: creating derived_timeline_trace_events XprofThreadPoolExecutor
+I0000 00:00:1796195149.001101   23124 xprof_thread_pool_executor.cc:22] Creating derived_timeline_trace_events XprofThreadPoolExecutor with 180 threads.
+I0000 00:00:1796195149.010599   23124 derived_timeline.cc:769] GenerateDerivedTimeLines: waiting for derived_timeline_trace_events threads to join
+I0000 00:00:1796195149.020103   23124 derived_timeline.cc:773] GenerateDerivedTimeLines: derived_timeline_trace_events threads joined successfully
+I0000 00:00:1796195150.319949   23124 derived_timeline.cc:822] GenerateDerivedTimeLines: creating ProcessTensorCorePlanes XprofThreadPoolExecutor
+I0000 00:00:1796195150.319979   23124 xprof_thread_pool_executor.cc:22] Creating ProcessTensorCorePlanes XprofThreadPoolExecutor with 180 threads.
+I0000 00:00:1796195150.326340   23124 derived_timeline.cc:833] GenerateDerivedTimeLines: waiting for ProcessTensorCorePlanes threads to join
+I0000 00:00:1796195150.593529   23124 derived_timeline.cc:836] GenerateDerivedTimeLines: ProcessTensorCorePlanes threads joined successfully
+I0000 00:00:1796195150.811052   23124 trace_viewer_processor.cc:60] PreprocessSingleHostXSpace done. Duration: 2.480835983s session_id: /dev/shm/profiles_c256/plugins/profile/2026_12_02_07_04_27
+I0000 00:00:1796195152.055952   23124 trace_viewer_processor.cc:85] ConvertXSpaceToTraceEventsString done. Duration: 1.244872712s session_id: /dev/shm/profiles_c256/plugins/profile/2026_12_02_07_04_27
+I0000 00:00:1796195152.133401   23124 trace_viewer_processor.cc:92] TraceViewerProcessor::ProcessSession done. Total Duration: 3.803097644s session_id: /dev/shm/profiles_c256/plugins/profile/2026_12_02_07_04_27
+I0000 00:00:1796195152.151158   23124 xplane_to_tools_data_with_profile_processor.cc:243] Total time for tool trace_viewer: 3.820897883s session_id: /dev/shm/profiles_c256/plugins/profile/2026_12_02_07_04_27
+events=1059950 processes=4
+
+=== /host:CPU | VLLM::Worker_DP | n=780325 span=26781.19ms busy=304802.36ms
+   50801.526 ms  x16     all_reduce
+   26469.916 ms  x18     $multiproc_executor.py:1163 _execute_worker_rpc
+   26059.858 ms  x32     $_contextlib.py:120 decorate_context
+   26038.657 ms  x8      $worker_base.py:383 execute_model
+   26038.634 ms  x8      $tpu_worker.py:715 execute_model
+   26038.433 ms  x8      $tpu_runner.py:4803 execute_model
+   25403.932 ms  x8      $tpu_runner.py:4607 _dp_coordinated_step
+   25402.029 ms  x8      $c10d_logger.py:80 wrapper
+   25401.820 ms  x8      $distributed_c10d.py:3155 all_reduce
+   25400.864 ms  x8      $torch._C._distributed_c10d wait
+    1230.112 ms  x188    $module.py:1774 _wrapped_call_impl
+    1229.629 ms  x188    $module.py:1782 _call_impl
+    1174.985 ms  x246    aten::to
+    1174.568 ms  x148    aten::_to_copy
+    1144.280 ms  x16     tpu::engram_cpu_lookup_all
+     604.577 ms  x352    $eval_frame.py:1423 _fn
+     599.601 ms  x8      $tpu_runner.py:10002 forward_model
+     599.460 ms  x8      $model.py:718 forward
+     599.244 ms  x8      $model.py:1626 forward
+     587.656 ms  x58     $<unknown> to
+     584.301 ms  x2      ModelForward: 1 reqs, 16 toks, kv_len min=2367 avg=2367 max=2367
+     580.540 ms  x2      ModelForward: 1 reqs, 64 toks, kv_len min=2359 avg=2359 max=2359
+     575.546 ms  x196    $_compile.py:42 inner
+     574.802 ms  x16     $autograd.py:108 autograd_impl
+     574.628 ms  x16     $autograd.py:34 forward_no_grad
+
+=== /host:CPU | VLLM::Worker_DP | n=1623 span=26781.46ms busy=90681.32ms
+   23024.747 ms  x17     $queue.py:154 get
+   23024.462 ms  x16     $threading.py:323 wait
+   23024.270 ms  x81     $<unknown> acquire
+    3756.624 ms  x18     $multiproc_executor.py:1096 enqueue_output
+    3753.463 ms  x9      $tpu_runner_async_output.py:213 get_output
+    3752.615 ms  x9      $tpu_runner_async_output.py:137 wait
+    3547.858 ms  x9      $annotations.py:243 wrapper
+    3547.812 ms  x9      $streams.py:325 synchronize
+    3238.874 ms  x8      $<unknown> synchronize
+       2.888 ms  x17     $shm_broadcast.py:912 enqueue
+       1.041 ms  x17     $shm_broadcast.py:233 notify
+       0.988 ms  x17     $socket.py:638 send
+       0.817 ms  x102    $builtins next
+       0.616 ms  x51     $contextlib.py:132 __enter__
+       0.612 ms  x34     $shm_broadcast.py:728 acquire_write
+       0.606 ms  x16     aten::slice
+       0.606 ms  x8      $tpu_runner_async_output.py:145 sampled_token_ids_cpu
+       0.505 ms  x17     $<unknown> dump
+       0.270 ms  x51     $contextlib.py:141 __exit__
+       0.186 ms  x51     $contextlib.py:299 helper
+       0.146 ms  x16     aten::as_strided
+       0.129 ms  x51     $builtins isinstance
+       0.110 ms  x51     $contextlib.py:104 __init__
+       0.102 ms  x17     $shm_broadcast.py:736 check
+       0.084 ms  x34     $shm_broadcast.py:407 get_metadata
+
+=== /host:CPU | 3967543429 | n=139 span=26781.49ms busy=63563.39ms
+   26781.305 ms  x3      $threading.py:637 wait
+   26781.284 ms  x3      $threading.py:323 wait
+   10000.128 ms  x11     $<unknown> acquire
+       0.120 ms  x4      $_monitor.py:56 get_instances
+       0.093 ms  x4      $_weakrefset.py:95 copy
+       0.087 ms  x4      $_weakrefset.py:37 __init__
+       0.081 ms  x8      $_weakrefset.py:63 __iter__
+       0.073 ms  x4      $_weakrefset.py:120 update
+       0.047 ms  x8      $_weakrefset.py:27 __exit__
+       0.037 ms  x8      $_weakrefset.py:53 _commit_removals
+       0.023 ms  x2      $threading.py:311 _acquire_restore
+       0.019 ms  x2      $std.py:108 __enter__
+       0.017 ms  x2      $std.py:100 acquire
+       0.012 ms  x2      $std.py:111 __exit__
+       0.011 ms  x2      $std.py:104 release
+       0.008 ms  x8      $_weakrefset.py:21 __enter__
+       0.006 ms  x2      $std.py:766 get_lock
+       0.005 ms  x8      $<unknown> pop
+       0.005 ms  x8      $_weakrefset.py:17 __init__
+       0.004 ms  x2      $threading.py:302 __exit__
+       0.004 ms  x10     $<unknown> remove
+       0.003 ms  x2      $time time
+       0.003 ms  x2      $threading.py:314 _is_owned
+       0.003 ms  x8      $<unknown> add
+       0.003 ms  x2      $builtins hasattr
+
+=== /host:CPU | 1471148065 | n=139 span=26671.34ms busy=63342.99ms
+   26671.138 ms  x3      $threading.py:637 wait
+   26671.118 ms  x3      $threading.py:323 wait
+   10000.140 ms  x11     $<unknown> acquire
+       0.100 ms  x4      $_monitor.py:56 get_instances
+       0.074 ms  x4      $_weakrefset.py:95 copy
+       0.067 ms  x4      $_weakrefset.py:37 __init__
+       0.061 ms  x8      $_weakrefset.py:63 __iter__
+       0.053 ms  x4      $_weakrefset.py:120 update
+       0.051 ms  x2      $std.py:108 __enter__
+       0.048 ms  x2      $std.py:100 acquire
+       0.027 ms  x8      $_weakrefset.py:27 __exit__
+       0.020 ms  x2      $threading.py:311 _acquire_restore
+       0.016 ms  x8      $_weakrefset.py:53 _commit_removals
+       0.011 ms  x2      $std.py:111 __exit__
+       0.009 ms  x2      $std.py:104 release
+       0.007 ms  x8      $_weakrefset.py:21 __enter__
+       0.006 ms  x8      $<unknown> pop
+       0.006 ms  x2      $std.py:766 get_lock
+       0.004 ms  x8      $_weakrefset.py:17 __init__
+       0.004 ms  x2      $threading.py:302 __exit__
+       0.004 ms  x10     $<unknown> remove
+       0.004 ms  x2      $time time
+       0.003 ms  x2      $builtins hasattr
+       0.003 ms  x8      $<unknown> add
+       0.003 ms  x2      $threading.py:314 _is_owned
+
+=== /host:CPU | GrpcSystemStatsEvents | n=1 span=26655.05ms busy=26655.05ms
+   26655.046 ms  x1      GrpcSystemConfigTrace
+
+=== /device:TPU:0 SparseCore 0 | SC Overlay | n=1038 span=26569.39ms busy=26235.68ms
+   26235.677 ms  x1038   0
+
+=== /host:CPU | 4101 | n=2917 span=21348.35ms busy=6668.64ms
+    1332.880 ms  x114    PJRT_LoadedExecutable_Execute
+    1332.081 ms  x114    CommonPjRtLoadedExecutable::ExecuteHelperOnSingleDevice
+    1317.741 ms  x115    CommonPjRtLoadedExecutable::ExecutePrepare
+    1309.856 ms  x115    LoadProgram
+    1113.044 ms  x16     CommonPjRtLoadedExecutable::Execute (tt_jit_pallas_L1350C0___call___call_custom_kernel_custom_kernel)
+     199.971 ms  x8      CommonPjRtLoadedExecutable::Execute (tt_jit_dspark_L843C0_sample_draft_tokens_stack)
+       9.371 ms  x114    TpuLoadedExecutable::ExecuteLaunch
+       7.360 ms  x114    tpu::System::Execute
+       4.950 ms  x115    Handle inputs
+       3.965 ms  x82     tpu::System::AllocateAndFillTupleIndexTable
+       3.414 ms  x82     tpu::System::AllocateAndFillTupleIndexTable=>Transfer
+       3.011 ms  x83     MapDmaBuffer
+       2.819 ms  x8      CommonPjRtLoadedExecutable::Execute (tt_jit_execute_torchtpu_internal_zero_size)
+       2.534 ms  x8      CommonPjRtLoadedExecutable::Execute (tt_jit_tpu_runner_L10747C0_spec_bonus_and_target_logits_index_select)
+       2.529 ms  x8      CommonPjRtLoadedExecutable::Execute (tt_jit_tpu_runner_L10560C0__unpack_and_prepare_step_meta_index)
+       2.141 ms  x1      TpuClient::DefragmentMemory
+       2.098 ms  x10     CommonPjRtLoadedExecutable::Execute (tt_jit_export_L589C0_fx_to_mlir_traverse_and_compile_compile_mlir_as_strided)
+       1.914 ms  x8      CommonPjRtLoadedExecutable::Execute (tt_jit_dflash_L1646C0__layout_draft_block_clamp)
+       1.737 ms  x114    Handle input event recording
+       1.549 ms  x115    AllocateOutputBuffersWithInputReuse
+       1.521 ms  x8      CommonPjRtLoadedExecutable::Execute (tt_jit_constant_pad_nd)
+       1.345 ms  x8      CommonPjRtLoadedExecutable::Execute (tt_jit_call_custom_kernel_custom_kernel)
+       1.278 ms  x8      CommonPjRtLoadedExecutable::Execute (tt_jit_execute_as_strided)
+       1.252 ms  x8      CommonPjRtLoadedExecutable::Execute (tt_jit_utils_L90C0_default_unquantized_gemm_mm)
+       1.226 ms  x304    AllocateRawBufferForExecute
+
+=== /device:TPU:0 | Framework Name Scope | n=23496 span=26563.25ms busy=5900.67ms
+    1867.745 ms  x2129   shard_map
+    1867.497 ms  x1359   jit(moe_with_score_bias)
+    1246.031 ms  x198    fused_ep_moe_v2_fp4w_silu_and_mul_with_clamp_g12_c128_nb3
+     511.542 ms  x160    fused_ep_moe_v2_fp4w_silu_and_mul_with_clamp_g12_c64_nb3
+     145.684 ms  x1156   jit(_impl)
+      37.927 ms  x24     fused_ep_moe_v2_fp4w_silu_and_mul_with_clamp_g4_c64_nb3
+      37.103 ms  x241    jit(_quantized_matmul_jax)
+      32.655 ms  x313    jit(_prequant_matmul_jax)
+      23.572 ms  x385    fused_wo_a_wo_b_h128_h64_vmem
+      22.706 ms  x1584   cond
+      17.836 ms  x492    mm
+      17.301 ms  x1172   branch_0_fun
+      10.056 ms  x1203   jit(mhc_fused_post_pre_quant_v41)
+       9.469 ms  x380    SparseMLA-p_512-bz_16-gcz_64
+       8.973 ms  x313    wq_b_q_rope_prequant_projection
+       8.406 ms  x9      jit(_zero_cat_qmm_jax)
+       7.999 ms  x3      fused_ep_moe_v2_fp4w_silu_and_mul_with_clamp_g4_c128_nb3
+       5.459 ms  x1182   branch_1_fun
+       5.263 ms  x716    SWA-m-bq_128-bkvp_2
+       3.665 ms  x304    SparseMLA-p_512-bz_8-gcz_16
+       2.069 ms  x72     wq_b_q_rope_projection
+       0.970 ms  x90     StreamIdxTC-m-bq_8-bkvp_16-sal
+       0.801 ms  x9      jit(_aligned_qmm_jax)
+       0.686 ms  x170    jit(fused_compress_r2_insert_produce_k_jax)
+       0.611 ms  x1952   jit(cumsum)
+
+=== /host:CPU | tfrt-dynamic-queue/23048 | n=73 span=1539.17ms busy=5082.36ms
+    1207.932 ms  x14     LoadProgramMaybeFromCache
+    1207.916 ms  x14     LoadProgramCacheMiss
+    1207.913 ms  x14     ActualLoad
+    1207.885 ms  x14     CopyProgramsToSharedMemory
+     250.652 ms  x15     MapDmaBuffer
+       0.042 ms  x1      EnqueueContinuationProgram
+       0.019 ms  x1      DoEnqueueProgram
+
+=== /host:CPU | VLLM::Worker_DP | n=570 span=21348.53ms busy=4013.48ms
+    1341.090 ms  x114    ExecutionTask::Run
+    1333.912 ms  x114    Execute
+    1333.671 ms  x114    PjRtCApiLoadedExecutable::Execute
+       4.746 ms  x114    SetOutputNodesAsMaterialized
+       0.061 ms  x114    PJRT_LoadedExecutable_Execute linkage
+
+=== /device:TPU:0 | XLA Modules | n=125 span=26563.25ms busy=2481.90ms
+    1460.803 ms  x5      tt_jit_pallas_L1350C0___call___call_custom_kernel_custom_kernel(13247122205779444926)
+     926.384 ms  x4      tt_jit_pallas_L1350C0___call___call_custom_kernel_custom_kernel(17145382658752772443)
+      64.614 ms  x8      tt_jit_dspark_L843C0_sample_draft_tokens_stack(9463877464065981956)
+      11.789 ms  x1      tt_jit_dspark_L843C0_sample_draft_tokens_stack(16437944146791143190)
+       6.205 ms  x5      tt_jit_pallas_L1350C0___call___call_custom_kernel_custom_kernel(9554490405162208615)
+       4.269 ms  x5      tt_jit_utils_L90C0_default_unquantized_gemm_mm(17170681404037917919)
+       3.415 ms  x4      tt_jit_utils_L90C0_default_unquantized_gemm_mm(14019021246542569056)
+       3.397 ms  x4      tt_jit_pallas_L1350C0___call___call_custom_kernel_custom_kernel(3967352857567657181)
+       0.232 ms  x9      tt_jit_min_tokens_L249C0__mask_stop_tokens_scatter(17166163429011089130)
+       0.176 ms  x9      tt_jit_tpu_runner_L10747C0_spec_bonus_and_target_logits_index_select(8702737807648360454)
+       0.152 ms  x9      tt_jit_export_L589C0_fx_to_mlir_traverse_and_compile_compile_mlir_as_strided(6079746970747575204)
+       0.071 ms  x4      tt_jit_call_custom_kernel_custom_kernel(9105302724780720864)
+       0.069 ms  x4      tt_jit_call_custom_kernel_custom_kernel(13178039573292004912)
+       0.049 ms  x9      tt_jit_tpu_runner_L10489C0__fused_assemble_async_spec_step_cat(12739553375421306798)
+       0.039 ms  x8      tt_jit_constant_pad_nd(15847424864701789859)
+       0.036 ms  x4      tt_jit_execute_torchtpu_internal_zero_size(8765328998042702009)
+       0.031 ms  x4      tt_jit_dflash_L1646C0__layout_draft_block_clamp(5150292592370619603)
+       0.031 ms  x4      tt_jit_tpu_runner_L10560C0__unpack_and_prepare_step_meta_index(9051993125282258213)
+       0.031 ms  x4      tt_jit_dflash_L1646C0__layout_draft_block_clamp(10537191839761264289)
+       0.030 ms  x4      tt_jit_tpu_runner_L10560C0__unpack_and_prepare_step_meta_index(12403916264390361646)
+       0.028 ms  x8      tt_jit_execute_as_strided(12940835365551418892)
+       0.027 ms  x4      tt_jit_execute_torchtpu_internal_zero_size(5805861379109276078)
+       0.011 ms  x2      tt_jit_export_L589C0_fx_to_mlir_traverse_and_compile_compile_mlir_as_strided(17359763888964112929)
+       0.008 ms  x1      tt_jit_dflash_L1646C0__layout_draft_block_clamp(4226239820540310566)
+       0.004 ms  x1      tt_jit_execute_as_strided(4893825127213158537)
+
+=== /device:TPU:0 | XLA Ops | n=110019 span=26563.25ms busy=2223.50ms
+      42.628 ms  x5      fused_ep_moe_v2_fp4w_silu_and_mul_with_clamp_g12_c128_nb3.57
+      42.086 ms  x5      fused_ep_moe_v2_fp4w_silu_and_mul_with_clamp_g12_c128_nb3.64
+      41.390 ms  x5      fused_ep_moe_v2_fp4w_silu_and_mul_with_clamp_g12_c128_nb3.42
+      41.301 ms  x5      fused_ep_moe_v2_fp4w_silu_and_mul_with_clamp_g12_c128_nb3.67
+      41.108 ms  x5      fused_ep_moe_v2_fp4w_silu_and_mul_with_clamp_g12_c128_nb3.56
+      40.118 ms  x5      fused_ep_moe_v2_fp4w_silu_and_mul_with_clamp_g12_c128_nb3.70
+      39.726 ms  x5      fused_ep_moe_v2_fp4w_silu_and_mul_with_clamp_g12_c128_nb3.78
+      39.478 ms  x5      fused_ep_moe_v2_fp4w_silu_and_mul_with_clamp_g12_c128_nb3.75
+      38.748 ms  x5      fused_ep_moe_v2_fp4w_silu_and_mul_with_clamp_g12_c128_nb3.69
+      38.383 ms  x5      fused_ep_moe_v2_fp4w_silu_and_mul_with_clamp_g12_c128_nb3.71
+      37.833 ms  x5      fused_ep_moe_v2_fp4w_silu_and_mul_with_clamp_g12_c128_nb3.62
+      36.211 ms  x5      fused_ep_moe_v2_fp4w_silu_and_mul_with_clamp_g12_c128_nb3.50
+      35.238 ms  x5      fused_ep_moe_v2_fp4w_silu_and_mul_with_clamp_g12_c128_nb3.65
+      33.587 ms  x4      fused_ep_moe_v2_fp4w_silu_and_mul_with_clamp_g12_c128_nb3.41
+      30.770 ms  x5      fused_ep_moe_v2_fp4w_silu_and_mul_with_clamp_g12_c128_nb3.59
+      29.062 ms  x5      fused_ep_moe_v2_fp4w_silu_and_mul_with_clamp_g12_c128_nb3.77
+      28.592 ms  x5      fused_ep_moe_v2_fp4w_silu_and_mul_with_clamp_g12_c128_nb3.79
+      28.503 ms  x5      fused_ep_moe_v2_fp4w_silu_and_mul_with_clamp_g12_c128_nb3.43
+      28.077 ms  x5      fused_ep_moe_v2_fp4w_silu_and_mul_with_clamp_g12_c128_nb3.53
+      27.940 ms  x5      fused_ep_moe_v2_fp4w_silu_and_mul_with_clamp_g12_c128_nb3.76
+      27.701 ms  x5      fused_ep_moe_v2_fp4w_silu_and_mul_with_clamp_g12_c128_nb3.52
+      27.481 ms  x5      fused_ep_moe_v2_fp4w_silu_and_mul_with_clamp_g12_c128_nb3.61
+      27.451 ms  x5      fused_ep_moe_v2_fp4w_silu_and_mul_with_clamp_g12_c128_nb3.63
+      27.383 ms  x5      fused_ep_moe_v2_fp4w_silu_and_mul_with_clamp_g12_c128_nb3.45
+      27.140 ms  x5      fused_ep_moe_v2_fp4w_silu_and_mul_with_clamp_g12_c128_nb3.44
+
+=== /device:TPU:0 | Source code | n=52330 span=26563.25ms busy=2207.22ms
+    1803.500 ms  x385    /workspace/vllm-torchtpu/src/vllm_torchtpu/kernels/fused_moe/v2/kernel.py:2642
+     176.598 ms  x1084   /workspace/vllm-torchtpu/src/vllm_torchtpu/layers/adapter/linear_common.py:209
+      45.846 ms  x179    /workspace/vllm-torchtpu/src/vllm_torchtpu/kernels/quantized_matmul/util.py:109
+      23.572 ms  x385    /workspace/vllm-torchtpu/src/vllm_torchtpu/kernels/deepseek_v4/o_projection.py:1467
+      23.256 ms  x385    /workspace/vllm-torchtpu/src/vllm_torchtpu/kernels/fused_moe/v2/layer.py:978
+      18.186 ms  x385    /workspace/vllm-torchtpu/src/vllm_torchtpu/kernels/fused_moe/v2/layer.py:982
+      17.462 ms  x385    /workspace/vllm-torchtpu/src/vllm_torchtpu/kernels/deepseek_v4/core_attention/mla_swa.py:2611
+      16.491 ms  x54     /workspace/vllm/vllm/model_executor/layers/utils.py:90
+      12.675 ms  x385    /workspace/vllm-torchtpu/src/vllm_torchtpu/kernels/deepseek_v4/core_attention/mla_swa.py:2534
+       8.973 ms  x313    /workspace/vllm-torchtpu/src/vllm_torchtpu/kernels/deepseek_v4/o_projection.py:989
+       7.560 ms  x1138   /workspace/vllm-torchtpu/src/vllm_torchtpu/kernels/deepseek_v41/mhc.py:619
+       6.567 ms  x342    /workspace/vllm-torchtpu/src/vllm_torchtpu/kernels/deepseek_v41/sparse_mla.py:1634
+       3.379 ms  x771    /workspace/vllm-torchtpu/src/vllm_torchtpu/kernels/fused_moe/v2/layer.py:159
+       3.344 ms  x451    /workspace/vllm-torchtpu/src/vllm_torchtpu/kernels/deepseek_v41/mhc.py:580
+       3.209 ms  x385    /workspace/vllm-torchtpu/src/vllm_torchtpu/kernels/deepseek_v4/core_attention/mla_swa.py:2487
+       2.848 ms  x385    /workspace/vllm-torchtpu/src/vllm_torchtpu/kernels/deepseek_v4/core_attention/mla_swa.py:2467
+       2.496 ms  x386    /workspace/vllm-torchtpu/src/vllm_torchtpu/kernels/fused_moe/v2/layer.py:169
+       2.190 ms  x770    /workspace/vllm-torchtpu/src/vllm_torchtpu/kernels/fused_moe/v2/layer.py:874
+       2.069 ms  x72     /workspace/vllm-torchtpu/src/vllm_torchtpu/kernels/deepseek_v4/o_projection.py:912
+       1.897 ms  x385    /workspace/vllm-torchtpu/src/vllm_torchtpu/kernels/deepseek_v4/core_attention/mla_swa.py:2460
+       1.884 ms  x36     /workspace/vllm-torchtpu/src/vllm_torchtpu/kernels/deepseek_v41/compressor.py:2650
+       1.672 ms  x269    /workspace/vllm-torchtpu/src/vllm_torchtpu/kernels/deepseek_v41/sparsecore_topk.py:473
+       1.304 ms  x421    /workspace/vllm/vllm/model_executor/parameter.py:125
+       1.283 ms  x877    /workspace/vllm-torchtpu/src/vllm_torchtpu/kernels/fused_moe/v2/host.py:1053
+       1.176 ms  x770    /workspace/vllm-torchtpu/src/vllm_torchtpu/kernels/fused_moe/v2/host.py:687
+
+=== /device:TPU:0 | Framework Ops | n=55495 span=26563.25ms busy=2184.00ms
+    1857.624 ms  x4104   pallas_call
+     222.450 ms  x1299   dot_general
+      41.442 ms  x770    all_gather
+      17.835 ms  x492    mm
+       7.448 ms  x316    cond
+       4.836 ms  x1681   gather
+       3.719 ms  x2060   convert_element_type
+       3.174 ms  x1262   scatter-add
+       2.206 ms  x1432   broadcast_in_dim
+       2.160 ms  x5117   reduce_sum
+       1.818 ms  x3915   reshape
+       1.753 ms  x467    mpmd_map
+       1.524 ms  x1118   reduce_max
+       1.336 ms  x2532   slice
+       1.005 ms  x2404   and
+       0.708 ms  x2310   reduce_window_sum
+       0.573 ms  x2124   select_n
+       0.514 ms  x994    bitcast_convert_type
+       0.414 ms  x135    mean
+       0.364 ms  x808    dynamic_slice
+       0.356 ms  x236    as_strided
+       0.271 ms  x907    min
+       0.250 ms  x770    broadcast_in_dim;reshape
+       0.238 ms  x2387   add
+       0.229 ms  x1819   concatenate
+
+=== /device:TPU:0 SparseCore 0 | SparseCore Offload Type | n=1003 span=26560.00ms busy=1835.96ms
+    1605.004 ms  x770    OFFLOAD_SCATTER
+     230.956 ms  x233    OFFLOAD_KERNEL
+
+=== /device:TPU:0 SparseCore 0 | Sparse Core Modules | n=1003 span=26560.00ms busy=1835.96ms
+    1788.699 ms  x949    tt_jit_pallas_L1350C0___call___call_custom_kernel_custom_kernel
+      47.261 ms  x54     tt_jit_dspark_L843C0_sample_draft_tokens_stack
+
+=== /host:CPU | tfrt-dynamic-queue/23044 | n=41 span=1261.74ms busy=420.27ms
+     100.478 ms  x8      LoadProgramMaybeFromCache
+     100.463 ms  x8      LoadProgramCacheMiss
+     100.462 ms  x8      ActualLoad
+     100.441 ms  x8      CopyProgramsToSharedMemory
+      17.391 ms  x8      MapDmaBuffer
+       1.035 ms  x1      TpuCompactionIsaEmitterCodegen::Generate
+
+=== /device:TPU:0 | XLA TraceMe | n=17 span=26272.51ms busy=290.31ms
+     290.307 ms  x17     barrier-cores
+
+=== /host:CPU | pjrt-tpu-tasks/1941 | n=338 span=26273.17ms busy=31.15ms
+       7.233 ms  x24     H2D Dispatch
+       6.320 ms  x41     MapDmaBuffer
+       5.059 ms  x24     tpu::System::TransferToDevice
+       4.977 ms  x24     tpu::System::TransferToDevice=>IssueEvent
+       2.294 ms  x17     D2H Dispatch
+       1.799 ms  x17     tpu::System::TransferFromDevice
+       1.712 ms  x17     tpu::System::TransferFromDevice=>IssueEvent
+       0.483 ms  x24     XlaLinearize
+       0.364 ms  x24     Linearize
+       0.231 ms  x17     TpuLinearizer::DelinearizeInto
+       0.189 ms  x17     XlaDelinearize
+       0.169 ms  x17     Delinearize
+       0.161 ms  x17     DelinearizeUsingTranspose
+       0.083 ms  x25     Transpose::Execute
+       0.075 ms  x25     Transpose::ExecuteChunk
+       0.005 ms  x8      TransposePlan::ExecuteTyped
+
+=== /host:CPU | futex-default-SDomainT/2309 | n=681 span=26282.59ms busy=17.02ms
+       6.374 ms  x73     ReadSyncFlag
+       5.905 ms  x67     CompleteCallbacks
+       4.593 ms  x125    tpu::System::Execute=>Done
+       0.063 ms  x1      tpu::System::TransferToDevice=>IssueEvent
+       0.056 ms  x1      MapDmaBuffer
+       0.018 ms  x161    Wait for donation holds
+       0.005 ms  x130    Wait for usage holds
+       0.004 ms  x123    Release semaphore
+
+=== /device:TPU:0 SparseCore 0 | TEC 0 | n=19694 span=26560.02ms busy=13.21ms
+       4.235 ms  x1823   ep_run_kernel
+       1.038 ms  x1468   ep_wait_out
+       1.005 ms  x6496   ep_wait_in
+       0.302 ms  x9      sc_csa_gather.26
+       0.301 ms  x9      sc_csa_gather.27
+       0.300 ms  x9      sc_csa_gather.24
+       0.299 ms  x9      sc_csa_gather.25
+       0.290 ms  x9      sc_csa_gather.23
+       0.285 ms  x9      sc_csa_gather.21
+       0.271 ms  x9      sc_csa_gather.22
+       0.269 ms  x9      sc_csa_gather.18
+       0.256 ms  x9      sc_csa_gather.19
+       0.218 ms  x9      sc_csa_gather.20
+       0.073 ms  x5      sc_topk_direct_b256_n32768_k512_dyn1.9
+       0.073 ms  x5      sc_topk_direct_b256_n32768_k512_dyn1.6
+       0.073 ms  x5      sc_topk_direct_b256_n32768_k512_dyn1.5
+       0.073 ms  x5      sc_topk_direct_b256_n32768_k512_dyn1.7
+       0.070 ms  x5      sc_topk_direct_b256_n32768_k512_dyn1.8
+       0.068 ms  x5      sc_topk_direct_b128_n32768_k512_dyn1.5
+       0.067 ms  x5      sc_topk_direct_b128_n32768_k512_dyn1.4
+       0.065 ms  x5836   ep_copy_in
+       0.054 ms  x4      sc_topk_direct_b128_n32768_k512_dyn1.3
+       0.041 ms  x4      sc_topk_direct_b64_n32768_k512_dyn1.6
+       0.041 ms  x1772   ep_copy_out
+       0.040 ms  x4      sc_topk_direct_b64_n32768_k512_dyn1.8
+
+=== /host:CPU | main/1030 | n=2005 span=21524.24ms busy=9.80ms
+       2.627 ms  x42     CommonPjRtClient::LinearizeIntoImpl
+       2.125 ms  x18     tpu::System::TransferToDevice
+       2.053 ms  x17     tpu::System::TransferToDevice=>IssueEvent
+       1.893 ms  x17     MapDmaBuffer
+       0.472 ms  x42     AllocateRawBuffer
+       0.333 ms  x42     DeferredTpuAllocator::Allocate
+       0.137 ms  x15     CommonPjRtBuffer::ToLiteral
+       0.134 ms  x513    MutexLock
+       0.011 ms  x137    Wait for donation holds
+       0.005 ms  x513    MutexLock::Acquire
+       0.005 ms  x513    MutexLock::Release
+       0.004 ms  x136    Wait for usage holds
+
+=== /host:CPU | tfrt-non-blocking-queue/2024 | n=331 span=21348.06ms busy=9.63ms
+       4.258 ms  x82     tpu::System::AllocateAndFillTupleIndexTable=>Done
+       2.838 ms  x83     tpu::System::Execute=>IssueSequencedEvent
+       1.412 ms  x83     EnqueueContinuationProgram
+       1.120 ms  x83     DoEnqueueProgram
+
+=== /device:TPU:0 SparseCore 0 | Sparse Core Ops | n=3512 span=26560.02ms busy=8.57ms
+       0.329 ms  x9      sc_csa_gather.call-done.16
+       0.329 ms  x9      sc_csa_gather.call-done.19
+       0.328 ms  x9      sc_csa_gather.call-done.18
+       0.326 ms  x9      sc_csa_gather.call-done.17
+       0.320 ms  x9      sc_csa_gather.call-done.15
+       0.312 ms  x9      sc_csa_gather.call-done.13
+       0.296 ms  x9      sc_csa_gather.call-done.14
+       0.293 ms  x9      sc_csa_gather.call-done.10
+       0.283 ms  x9      sc_csa_gather.call-done.11
+       0.246 ms  x9      sc_csa_gather.call-done.12
+       0.097 ms  x5      sc_topk_direct_b256_n32768_k512_dyn1.call-done.6
+       0.094 ms  x5      sc_topk_direct_b256_n32768_k512_dyn1.call-done.8
+       0.093 ms  x5      sc_topk_direct_b256_n32768_k512_dyn1.call-done.9
+       0.093 ms  x5      sc_topk_direct_b256_n32768_k512_dyn1.call-done.5
+       0.093 ms  x5      sc_topk_direct_b256_n32768_k512_dyn1.call-done.7
+       0.092 ms  x5      sc_topk_direct_b128_n32768_k512_dyn1.call-done.5
+       0.091 ms  x5      sc_topk_direct_b128_n32768_k512_dyn1.call-done.4
+       0.074 ms  x4      sc_topk_direct_b128_n32768_k512_dyn1.call-done.3
+       0.060 ms  x4      sc_topk_direct_b64_n32768_k512_dyn1.call-done.6
+       0.059 ms  x4      sc_topk_direct_b64_n32768_k512_dyn1.call-done.8
+       0.056 ms  x4      sc_topk_direct_b32_n32768_k512_dyn1.call-done.5
+       0.056 ms  x4      sc_topk_direct_b64_n32768_k512_dyn1.call-done.7
+       0.056 ms  x4      sc_topk_direct_b32_n32768_k512_dyn1.call-done.4
+       0.056 ms  x4      sc_topk_direct_b32_n32768_k512_dyn1.call-done.3
+       0.056 ms  x4      sc_topk_direct_b64_n32768_k512_dyn1.call-done.9
+
+=== /device:TPU:0 SparseCore 1 | TEC 0 | n=2602 span=26536.91ms busy=2.16ms
+       0.079 ms  x9      region.79
+       0.070 ms  x9      region.143
+       0.061 ms  x9      region.80
+       0.055 ms  x9      region.175
+       0.055 ms  x9      region.430
+       0.055 ms  x14     region.83
+       0.054 ms  x5      region.553
+       0.054 ms  x9      region.207
+       0.053 ms  x5      region.263
+       0.053 ms  x9      region.111
+       0.050 ms  x9      region.554
+       0.044 ms  x5      region.431
+       0.044 ms  x9      region.176
+       0.044 ms  x9      region.264
+       0.044 ms  x9      region.112
+       0.044 ms  x5      region.208
+       0.043 ms  x9      region.144
+       0.040 ms  x14     region.115
+       0.040 ms  x14     region.557
+       0.040 ms  x14     region.434
+       0.039 ms  x10     region.267
+       0.039 ms  x14     region.147
+       0.039 ms  x10     region.179
+       0.039 ms  x14     region.211
+       0.030 ms  x9      region.445
+
+=== /host:CPU | VLLM::Worker_DP | n=356 span=21523.24ms busy=1.30ms
+       0.487 ms  x32     CompileTraversal
+       0.473 ms  x32     Traversal::Compile
+       0.175 ms  x32     Traversal::BuildGraphKey
+       0.098 ms  x32     Traversal::CreateFromExecutionOrder
+       0.065 ms  x228    SplitTraversal
+
+=== /host:CPU | EventFDAsyncWorker/2136 | n=59 span=26272.81ms busy=0.03ms
+       0.017 ms  x42     tpu::System::TransferToDevice=>IssueEvent=>Done
+       0.011 ms  x17     tpu::System::TransferFromDevice=>IssueEvent=>Done
+
+=== /host:CPU | 7774 | n=18 span=26268.40ms busy=0.00ms
+       0.001 ms  x9      Wait for donation holds
+       0.000 ms  x9      Wait for usage holds
+wrote /dev/shm/xplane_rank0.json

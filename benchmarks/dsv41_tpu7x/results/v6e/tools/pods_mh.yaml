@@ -1,0 +1,280 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: dsv41-v6e-d0
+  labels: {app: dsv41, role: v6e-decode}
+  annotations: {cluster-autoscaler.kubernetes.io/safe-to-evict: "false"}
+spec:
+  restartPolicy: Never
+  hostNetwork: true
+  dnsPolicy: ClusterFirstWithHostNet
+  nodeSelector:
+    cloud.google.com/gke-tpu-accelerator: tpu-v6e-slice
+    cloud.google.com/gke-tpu-topology: 16x16
+    kubernetes.io/hostname: TPU_NODE
+  tolerations: [{operator: Exists}]
+  volumes:
+    - {name: dshm, hostPath: {path: /dev/shm}}
+  containers:
+    - name: tpu-worker
+      image: vllm/vllm-tpu:nightly
+      securityContext: {privileged: true}
+      command: ["bash", "-lc", "sleep infinity"]
+      env:
+        - {name: POD_IP, valueFrom: {fieldRef: {fieldPath: status.podIP}}}
+        - {name: TPU_WORKER_ID, value: "0"}
+        - {name: TPU_LOG_DIR, value: /tmp/tpu_logs/tpu-worker}
+        - {name: TPU_PROCESS_PORT, value: "8471"}
+        - {name: TPU_PROCESS_ADDRESSES, value: "localhost:8471"}
+        - {name: TPU_WORKER_HOSTNAMES, value: localhost}
+      resources:
+        limits: {google.com/tpu: "4"}
+        requests: {google.com/tpu: "4", memory: 200Gi}
+      volumeMounts:
+        - {name: dshm, mountPath: /dev/shm}
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: dsv41-v6e-d1
+  labels: {app: dsv41, role: v6e-decode}
+  annotations: {cluster-autoscaler.kubernetes.io/safe-to-evict: "false"}
+spec:
+  restartPolicy: Never
+  hostNetwork: true
+  dnsPolicy: ClusterFirstWithHostNet
+  nodeSelector:
+    cloud.google.com/gke-tpu-accelerator: tpu-v6e-slice
+    cloud.google.com/gke-tpu-topology: 16x16
+    kubernetes.io/hostname: TPU_NODE
+  tolerations: [{operator: Exists}]
+  volumes:
+    - {name: dshm, hostPath: {path: /dev/shm}}
+  containers:
+    - name: tpu-worker
+      image: vllm/vllm-tpu:nightly
+      securityContext: {privileged: true}
+      command: ["bash", "-lc", "sleep infinity"]
+      env:
+        - {name: POD_IP, valueFrom: {fieldRef: {fieldPath: status.podIP}}}
+        - {name: TPU_WORKER_ID, value: "0"}
+        - {name: TPU_LOG_DIR, value: /tmp/tpu_logs/tpu-worker}
+        - {name: TPU_PROCESS_PORT, value: "8471"}
+        - {name: TPU_PROCESS_ADDRESSES, value: "localhost:8471"}
+        - {name: TPU_WORKER_HOSTNAMES, value: localhost}
+      resources:
+        limits: {google.com/tpu: "4"}
+        requests: {google.com/tpu: "4", memory: 200Gi}
+      volumeMounts:
+        - {name: dshm, mountPath: /dev/shm}
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: dsv41-v6e-d2
+  labels: {app: dsv41, role: v6e-decode}
+  annotations: {cluster-autoscaler.kubernetes.io/safe-to-evict: "false"}
+spec:
+  restartPolicy: Never
+  hostNetwork: true
+  dnsPolicy: ClusterFirstWithHostNet
+  nodeSelector:
+    cloud.google.com/gke-tpu-accelerator: tpu-v6e-slice
+    cloud.google.com/gke-tpu-topology: 16x16
+    kubernetes.io/hostname: TPU_NODE
+  tolerations: [{operator: Exists}]
+  volumes:
+    - {name: dshm, hostPath: {path: /dev/shm}}
+  containers:
+    - name: tpu-worker
+      image: vllm/vllm-tpu:nightly
+      securityContext: {privileged: true}
+      command: ["bash", "-lc", "sleep infinity"]
+      env:
+        - {name: POD_IP, valueFrom: {fieldRef: {fieldPath: status.podIP}}}
+        - {name: TPU_WORKER_ID, value: "0"}
+        - {name: TPU_LOG_DIR, value: /tmp/tpu_logs/tpu-worker}
+        - {name: TPU_PROCESS_PORT, value: "8471"}
+        - {name: TPU_PROCESS_ADDRESSES, value: "localhost:8471"}
+        - {name: TPU_WORKER_HOSTNAMES, value: localhost}
+      resources:
+        limits: {google.com/tpu: "4"}
+        requests: {google.com/tpu: "4", memory: 200Gi}
+      volumeMounts:
+        - {name: dshm, mountPath: /dev/shm}
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: dsv41-v6e-d3
+  labels: {app: dsv41, role: v6e-decode}
+  annotations: {cluster-autoscaler.kubernetes.io/safe-to-evict: "false"}
+spec:
+  restartPolicy: Never
+  hostNetwork: true
+  dnsPolicy: ClusterFirstWithHostNet
+  nodeSelector:
+    cloud.google.com/gke-tpu-accelerator: tpu-v6e-slice
+    cloud.google.com/gke-tpu-topology: 16x16
+    kubernetes.io/hostname: TPU_NODE
+  tolerations: [{operator: Exists}]
+  volumes:
+    - {name: dshm, hostPath: {path: /dev/shm}}
+  containers:
+    - name: tpu-worker
+      image: vllm/vllm-tpu:nightly
+      securityContext: {privileged: true}
+      command: ["bash", "-lc", "sleep infinity"]
+      env:
+        - {name: POD_IP, valueFrom: {fieldRef: {fieldPath: status.podIP}}}
+        - {name: TPU_WORKER_ID, value: "0"}
+        - {name: TPU_LOG_DIR, value: /tmp/tpu_logs/tpu-worker}
+        - {name: TPU_PROCESS_PORT, value: "8471"}
+        - {name: TPU_PROCESS_ADDRESSES, value: "localhost:8471"}
+        - {name: TPU_WORKER_HOSTNAMES, value: localhost}
+      resources:
+        limits: {google.com/tpu: "4"}
+        requests: {google.com/tpu: "4", memory: 200Gi}
+      volumeMounts:
+        - {name: dshm, mountPath: /dev/shm}
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: dsv41-v6e-d4
+  labels: {app: dsv41, role: v6e-decode}
+  annotations: {cluster-autoscaler.kubernetes.io/safe-to-evict: "false"}
+spec:
+  restartPolicy: Never
+  hostNetwork: true
+  dnsPolicy: ClusterFirstWithHostNet
+  nodeSelector:
+    cloud.google.com/gke-tpu-accelerator: tpu-v6e-slice
+    cloud.google.com/gke-tpu-topology: 16x16
+    kubernetes.io/hostname: TPU_NODE
+  tolerations: [{operator: Exists}]
+  volumes:
+    - {name: dshm, hostPath: {path: /dev/shm}}
+  containers:
+    - name: tpu-worker
+      image: vllm/vllm-tpu:nightly
+      securityContext: {privileged: true}
+      command: ["bash", "-lc", "sleep infinity"]
+      env:
+        - {name: POD_IP, valueFrom: {fieldRef: {fieldPath: status.podIP}}}
+        - {name: TPU_WORKER_ID, value: "0"}
+        - {name: TPU_LOG_DIR, value: /tmp/tpu_logs/tpu-worker}
+        - {name: TPU_PROCESS_PORT, value: "8471"}
+        - {name: TPU_PROCESS_ADDRESSES, value: "localhost:8471"}
+        - {name: TPU_WORKER_HOSTNAMES, value: localhost}
+      resources:
+        limits: {google.com/tpu: "4"}
+        requests: {google.com/tpu: "4", memory: 200Gi}
+      volumeMounts:
+        - {name: dshm, mountPath: /dev/shm}
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: dsv41-v6e-d5
+  labels: {app: dsv41, role: v6e-decode}
+  annotations: {cluster-autoscaler.kubernetes.io/safe-to-evict: "false"}
+spec:
+  restartPolicy: Never
+  hostNetwork: true
+  dnsPolicy: ClusterFirstWithHostNet
+  nodeSelector:
+    cloud.google.com/gke-tpu-accelerator: tpu-v6e-slice
+    cloud.google.com/gke-tpu-topology: 16x16
+    kubernetes.io/hostname: TPU_NODE
+  tolerations: [{operator: Exists}]
+  volumes:
+    - {name: dshm, hostPath: {path: /dev/shm}}
+  containers:
+    - name: tpu-worker
+      image: vllm/vllm-tpu:nightly
+      securityContext: {privileged: true}
+      command: ["bash", "-lc", "sleep infinity"]
+      env:
+        - {name: POD_IP, valueFrom: {fieldRef: {fieldPath: status.podIP}}}
+        - {name: TPU_WORKER_ID, value: "0"}
+        - {name: TPU_LOG_DIR, value: /tmp/tpu_logs/tpu-worker}
+        - {name: TPU_PROCESS_PORT, value: "8471"}
+        - {name: TPU_PROCESS_ADDRESSES, value: "localhost:8471"}
+        - {name: TPU_WORKER_HOSTNAMES, value: localhost}
+      resources:
+        limits: {google.com/tpu: "4"}
+        requests: {google.com/tpu: "4", memory: 200Gi}
+      volumeMounts:
+        - {name: dshm, mountPath: /dev/shm}
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: dsv41-v6e-d6
+  labels: {app: dsv41, role: v6e-decode}
+  annotations: {cluster-autoscaler.kubernetes.io/safe-to-evict: "false"}
+spec:
+  restartPolicy: Never
+  hostNetwork: true
+  dnsPolicy: ClusterFirstWithHostNet
+  nodeSelector:
+    cloud.google.com/gke-tpu-accelerator: tpu-v6e-slice
+    cloud.google.com/gke-tpu-topology: 16x16
+    kubernetes.io/hostname: TPU_NODE
+  tolerations: [{operator: Exists}]
+  volumes:
+    - {name: dshm, hostPath: {path: /dev/shm}}
+  containers:
+    - name: tpu-worker
+      image: vllm/vllm-tpu:nightly
+      securityContext: {privileged: true}
+      command: ["bash", "-lc", "sleep infinity"]
+      env:
+        - {name: POD_IP, valueFrom: {fieldRef: {fieldPath: status.podIP}}}
+        - {name: TPU_WORKER_ID, value: "0"}
+        - {name: TPU_LOG_DIR, value: /tmp/tpu_logs/tpu-worker}
+        - {name: TPU_PROCESS_PORT, value: "8471"}
+        - {name: TPU_PROCESS_ADDRESSES, value: "localhost:8471"}
+        - {name: TPU_WORKER_HOSTNAMES, value: localhost}
+      resources:
+        limits: {google.com/tpu: "4"}
+        requests: {google.com/tpu: "4", memory: 200Gi}
+      volumeMounts:
+        - {name: dshm, mountPath: /dev/shm}
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: dsv41-v6e-d7
+  labels: {app: dsv41, role: v6e-decode}
+  annotations: {cluster-autoscaler.kubernetes.io/safe-to-evict: "false"}
+spec:
+  restartPolicy: Never
+  hostNetwork: true
+  dnsPolicy: ClusterFirstWithHostNet
+  nodeSelector:
+    cloud.google.com/gke-tpu-accelerator: tpu-v6e-slice
+    cloud.google.com/gke-tpu-topology: 16x16
+    kubernetes.io/hostname: TPU_NODE
+  tolerations: [{operator: Exists}]
+  volumes:
+    - {name: dshm, hostPath: {path: /dev/shm}}
+  containers:
+    - name: tpu-worker
+      image: vllm/vllm-tpu:nightly
+      securityContext: {privileged: true}
+      command: ["bash", "-lc", "sleep infinity"]
+      env:
+        - {name: POD_IP, valueFrom: {fieldRef: {fieldPath: status.podIP}}}
+        - {name: TPU_WORKER_ID, value: "0"}
+        - {name: TPU_LOG_DIR, value: /tmp/tpu_logs/tpu-worker}
+        - {name: TPU_PROCESS_PORT, value: "8471"}
+        - {name: TPU_PROCESS_ADDRESSES, value: "localhost:8471"}
+        - {name: TPU_WORKER_HOSTNAMES, value: localhost}
+      resources:
+        limits: {google.com/tpu: "4"}
+        requests: {google.com/tpu: "4", memory: 200Gi}
+      volumeMounts:
+        - {name: dshm, mountPath: /dev/shm}
+---

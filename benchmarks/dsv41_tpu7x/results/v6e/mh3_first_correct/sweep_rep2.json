@@ -1,0 +1,50 @@
+[
+ {
+  "conc": 256,
+  "seqs_per_rank": 8,
+  "tokens_per_rank_step": 48,
+  "ctx": 2000,
+  "out_len": 256,
+  "step_ms": 269.27,
+  "tau": 2.508,
+  "interior_tok_s": 2384.4,
+  "interior_tok_s_at_3p5": 3327.52,
+  "wall_tok_s": 1221.87,
+  "tpot_ms": 120.54,
+  "ttft_p50_s": 13.3651,
+  "per_pos": [
+   0.704,
+   0.4219,
+   0.2216,
+   0.1053,
+   0.0553
+  ],
+  "duration_s": 53.636,
+  "per_chip_interior": 149.025,
+  "per_user_tok_s": 9.3140625
+ },
+ {
+  "conc": 1024,
+  "seqs_per_rank": 32,
+  "tokens_per_rank_step": 192,
+  "ctx": 2000,
+  "out_len": 256,
+  "step_ms": null,
+  "tau": 2.5599,
+  "interior_tok_s": null,
+  "interior_tok_s_at_3p5": null,
+  "wall_tok_s": 1359.88,
+  "tpot_ms": 168.749,
+  "ttft_p50_s": 75.2244,
+  "per_pos": [
+   0.7091,
+   0.4278,
+   0.2349,
+   0.1194,
+   0.0687
+  ],
+  "duration_s": 192.77,
+  "per_chip_interior": 0.0,
+  "per_user_tok_s": 0.0
+ }
+]

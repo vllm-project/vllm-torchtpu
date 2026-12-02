@@ -1,0 +1,4 @@
+[X1] conc= 256 seqs/rank=  8 tok/step/rank=  48 | step=617.06 ms tau=2.5184 | interior=1044.82 tok/s (65/chip, 4.1/user) | @3.5=1452.05 | tpot=184.768 ms ttft_p50=19.0736 s
+[X1] conc=1024 seqs/rank= 32 tok/step/rank= 192 | step=None ms tau=2.5624 | interior=None tok/s (0/chip, 0.0/user) | @3.5=None | tpot=210.301 ms ttft_p50=110.1424 s
+[X1] conc= 256 seqs/rank=  8 tok/step/rank=  48 | step=617.06 ms tau=2.5184 | interior=1044.82 tok/s (65/chip, 4.1/user) | @3.5=1452.05 | tpot=184.768 ms ttft_p50=19.0736 s
+[X1] conc=1024 seqs/rank= 32 tok/step/rank= 192 | step=None ms tau=2.5624 | interior=None tok/s (0/chip, 0.0/user) | @3.5=None | tpot=210.301 ms ttft_p50=110.1424 s

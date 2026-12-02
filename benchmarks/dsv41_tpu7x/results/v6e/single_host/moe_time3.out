@@ -1,0 +1,12 @@
+device: TPU v6 lite variant=i16 hidden=5120 inter=2048 experts=96 (12/rank) topk=6 chunk=512
+OK   cap= 64 tokens/rank=  8 (pairs/expert~  4.0):    1.716 ms/call (median    1.751; first  39.6s)  x43 layers =   73.8 ms/step
+OK   cap= 64 tokens/rank= 48 (pairs/expert~ 24.0):    1.737 ms/call (median    1.769; first  39.2s)  x43 layers =   74.7 ms/step
+OK   cap= 64 tokens/rank=192 (pairs/expert~ 96.0):    1.559 ms/call (median    1.633; first  13.5s)  x43 layers =   67.0 ms/step
+OK   cap=128 tokens/rank=192 (pairs/expert~ 96.0):    1.962 ms/call (median    2.007; first  45.8s)  x43 layers =   84.4 ms/step
+OK   cap=128 tokens/rank=384 (pairs/expert~192.0):    1.962 ms/call (median    1.979; first  13.5s)  x43 layers =   84.4 ms/step
+device: TPU v6 lite variant=i16 hidden=5120 inter=2048 experts=96 (12/rank) topk=6 chunk=1024
+OK   cap= 64 tokens/rank=  8 (pairs/expert~  4.0):    1.708 ms/call (median    1.741; first  39.0s)  x43 layers =   73.4 ms/step
+OK   cap= 64 tokens/rank= 48 (pairs/expert~ 24.0):    1.704 ms/call (median    1.737; first  37.9s)  x43 layers =   73.3 ms/step
+OK   cap= 64 tokens/rank=192 (pairs/expert~ 96.0):    1.553 ms/call (median    1.603; first  10.4s)  x43 layers =   66.8 ms/step
+OK   cap=128 tokens/rank=192 (pairs/expert~ 96.0):    1.959 ms/call (median    2.001; first  43.3s)  x43 layers =   84.2 ms/step
+OK   cap=128 tokens/rank=384 (pairs/expert~192.0):    1.796 ms/call (median    1.835; first  13.8s)  x43 layers =   77.2 ms/step

@@ -1,0 +1,6 @@
+-- idle 10 s
+host0 {'eth0': (0.0, 0.1), 'lxccec48484c346': (0.1, 0.0)} MB/s (rx,tx)
+host4 {'eth0': (0.0, 0.1)} MB/s (rx,tx)
+-- under load (1024 conc, 32 seqs/rank), 20 s
+host0 {'eth0': (0.1, 0.1)} MB/s (rx,tx)
+host4 {'eth0': (0.0, 0.1)} MB/s (rx,tx)

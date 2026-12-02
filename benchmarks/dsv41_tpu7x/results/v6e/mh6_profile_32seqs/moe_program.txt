@@ -1,0 +1,1 @@
+built program 1 for act_block_size=None, act_fn=silu_and_mul_with_clamp, capacity=128, coalesce_peer_push=False, ep=32, g_local=12, has_w1_bias=False, has_w2_bias=False, hidden=5120, inter=2560, ragged_rows_alloc=74240, requantize_mid=True, rhs_qb=512, weight_format=fp4, wire_block_size=None, wire_dtype=<class 'jax.numpy.float8_e4m3fn'>
