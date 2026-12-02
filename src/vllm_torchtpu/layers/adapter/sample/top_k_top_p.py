@@ -35,8 +35,9 @@ def monotonic_int_keys(x: torch.Tensor) -> tuple[torch.Tensor, int]:
     Canonicalizes ``-0.0`` to ``+0.0`` so equal zero values share one key, then
     applies the IEEE-754 sign-magnitude XOR transform so signed integer order
     matches floating-point order. ``bfloat16`` inputs use exact 16-bit
-    ``int16`` keys (8 quaternary rounds); all other dtypes use exact 32-bit
-    ``int32`` keys (16 quaternary rounds).
+    ``int16`` keys (8 quaternary rounds); ``float32`` and ``float16`` inputs
+    use exact 32-bit ``int32`` keys (16 quaternary rounds; wider dtypes such
+    as ``float64`` are rounded via ``.to(torch.float32)``).
 
     Returns:
       ``(keys, total_bits)`` where ``keys`` has shape ``x.shape`` and
@@ -152,9 +153,10 @@ def topk_mask(
     """Sets everything to replace_val, except the top k values per batch element.
 
     Sharding considerations: this function does 8 (bfloat16) or 16 (float32)
-    reductions over the vocab_size axis of the input array. To avoid excessive
-    latency from these reductions, ensure that the vocab_size axis is unsharded
-    on input to this function. Prefer to shard the batch axes instead.
+    quaternary rounds (3 reductions per round) over the vocab_size axis of
+    the input array. To avoid excessive latency from these reductions, ensure
+    that the vocab_size axis is unsharded on input to this function. Prefer to
+    shard the batch axes instead.
 
     Args:
       logits: Values before masking. [batch..., vocab_size]
@@ -189,9 +191,10 @@ def topp_mask(
     probability mass is >= p. Values in this set are left as they are. All other
     values are set with `replace_val`.
 
-    Sharding considerations: this function does 8 (bfloat16) or 16 (float32)
-    reductions (softmax plus 7 or 15 search rounds) over the vocab_size axis.
-    Ensure that the vocab_size axis is unsharded on input to this function.
+    Sharding considerations: this function does softmax plus 7 (bfloat16) or
+    15 (float32) quaternary rounds (3 reductions per round) over the
+    vocab_size axis. Ensure that the vocab_size axis is unsharded on input to
+    this function.
 
     Args:
       logits: Logits before masking. [batch..., vocab_size]
