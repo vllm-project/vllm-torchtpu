@@ -3,6 +3,7 @@
 
 import functools
 from collections.abc import Callable
+from typing import Any
 
 import jax
 import jax.numpy as jnp
@@ -76,6 +77,52 @@ def csa2_pipeline(
         deep_gather=deep_gather,
     )
     return output, gathered_words, gathered_scales
+
+
+def csa2_attend_rows(
+    q: jax.Array,
+    gathered: tuple[jax.Array, jax.Array],
+    counts: jax.Array,
+    owners: tuple[jax.Array, jax.Array] | None,
+    swa: jax.Array | tuple[jax.Array, jax.Array],
+    starts: jax.Array,
+    positions: jax.Array,
+    sink: jax.Array,
+    rope: jax.Array,
+    *,
+    offset: int,
+    kv_owner: bool = False,
+    **kwargs: Any,
+) -> jax.Array | tuple[jax.Array, jax.Array]:
+    """Attention of query rows from ``offset``, written into whole-T owners.
+
+    ``gathered`` holds the rows' KV words and scales. Without ``owners`` the
+    call allocates them; only these rows are written. Returns the owners
+    (attention output, gathered KV words) for the next row range. With
+    ``kv_owner``, ``gathered`` is already the whole-T KV owner pair holding
+    these rows, and ``owners`` and the result are the attention output alone.
+    """
+    end = offset + counts.shape[0]
+    if owners is None:
+        destinations = dict(new_owners=True)
+    elif kv_owner:
+        destinations = dict(out=owners)
+    else:
+        destinations = dict(out=owners[0], kv_out=owners[1])
+    return csa2(
+        q,
+        *gathered,
+        swa,
+        jnp.clip(starts - offset, 0, end - offset),
+        positions[offset:end],
+        sink,
+        rope[offset:end],
+        main_lengths=counts,
+        query_offset=offset,
+        kv_owner=kv_owner,
+        **destinations,
+        **kwargs,
+    )
 
 
 def csa2_pipeline_chunks(
