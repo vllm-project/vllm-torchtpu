@@ -8845,7 +8845,7 @@ class TestStage3LatePoll:
         assert "dst-a" in worker._stage3_terminal_loads
         assert worker._stage3_late_native == [(["sent"], ["src-b", "src-x"], ["src-f"])]
 
-    def test_next_poll_replays_kept_records_first(self):
+    def test_next_poll_replays_kept_records(self):
         worker, engine = self._consumer()
         engine.poll_stats.return_value = ([], ["src-a", "src-b"], [])
         with patch.object(worker, "_raiden_stage3_enabled", return_value=True):

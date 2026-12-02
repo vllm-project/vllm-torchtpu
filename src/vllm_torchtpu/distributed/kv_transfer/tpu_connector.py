@@ -6360,8 +6360,10 @@ class TPURaidenConnectorWorker:
     def _apply_stage3_submit_outcome(self, outcome: _Stage3SubmitOutcome) -> None:
         """Applies one RPC outcome to the scheduler-visible tables.
 
-        Model-runner thread only: every table it touches pairs with the
-        get_finished/get_block_ids_with_load_errors drain of the same pass.
+        Called on the model-runner thread: every table it touches pairs with
+        the get_finished/get_block_ids_with_load_errors drain of the same
+        pass. It takes the receive lock because the late poll reads these
+        tables on the async output thread.
         """
         with self._stage3_poll_lock:
             self._apply_stage3_submit_outcome_locked(outcome)

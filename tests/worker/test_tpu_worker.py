@@ -781,8 +781,6 @@ class TestLatePollModelRunnerOutput:
     """The late-poll wrapper adds landed loads to the step's output."""
 
     def _output(self, kv_connector_output=None):
-        from vllm.v1.outputs import AsyncModelRunnerOutput
-
         inner_output = SimpleNamespace(kv_connector_output=kv_connector_output)
 
         class _Inner(AsyncModelRunnerOutput):
@@ -795,16 +793,12 @@ class TestLatePollModelRunnerOutput:
         return _Inner()
 
     def test_creates_connector_output_when_the_step_had_none(self):
-        from vllm_torchtpu.worker.tpu_worker import _LatePollModelRunnerOutput
-
         wrapped = _LatePollModelRunnerOutput(self._output(), [lambda: {"r1"}])
         out = wrapped.get_output()
         assert out.kv_connector_output.finished_recving == {"r1"}
 
     def test_merges_into_the_step_output(self):
         from vllm.v1.outputs import KVConnectorOutput
-
-        from vllm_torchtpu.worker.tpu_worker import _LatePollModelRunnerOutput
 
         kv = KVConnectorOutput(finished_recving={"r0"}, finished_sending={"s0"})
         wrapped = _LatePollModelRunnerOutput(
@@ -815,8 +809,6 @@ class TestLatePollModelRunnerOutput:
         assert out.kv_connector_output.finished_sending == {"s0"}
 
     def test_nothing_landed_leaves_the_output_alone(self):
-        from vllm_torchtpu.worker.tpu_worker import _LatePollModelRunnerOutput
-
         wrapped = _LatePollModelRunnerOutput(self._output(), [lambda: set()])
         assert wrapped.get_output().kv_connector_output is None
 
@@ -832,10 +824,6 @@ class TestDeferredNoForwardOutput:
         return worker
 
     def test_polls_after_the_dummy_batch(self):
-        import threading
-
-        from vllm_torchtpu.worker.tpu_worker import _DeferredNoForwardOutput
-
         worker = self._worker()
         seen_count: list[int] = []
 
@@ -860,8 +848,6 @@ class TestDeferredNoForwardOutput:
         something; the late-polled loads join it and its other fields stay."""
         from vllm.v1.outputs import KVConnectorOutput
 
-        from vllm_torchtpu.worker.tpu_worker import _DeferredNoForwardOutput
-
         worker = self._worker()
         worker._dummy_batch_count = 1  # The dummy batch has already run.
         kv = KVConnectorOutput(finished_recving={"r0"}, finished_sending={"s0"})
@@ -877,8 +863,6 @@ class TestDeferredNoForwardOutput:
         assert kv.finished_sending == {"s0"}
 
     def test_timeout_bounds_the_wait(self):
-        from vllm_torchtpu.worker.tpu_worker import _DeferredNoForwardOutput
-
         worker = self._worker()
         waits: list[float] = []
 
@@ -911,8 +895,6 @@ class TestStage3LatePollers:
 
     @staticmethod
     def _worker():
-        from vllm_torchtpu.worker.tpu_worker import TPUWorker
-
         worker = object.__new__(TPUWorker)
         worker._stage3_late_poller_list = None
         return worker
@@ -976,8 +958,6 @@ class TestStage3LatePollers:
         ]
 
     def test_sample_tokens_left_alone_without_the_option(self, monkeypatch):
-        from vllm.v1.outputs import AsyncModelRunnerOutput
-
         import vllm_torchtpu.worker.tpu_worker as tpu_worker_mod
 
         off = self._raiden(False)
