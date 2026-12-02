@@ -229,3 +229,20 @@ def test_worker_configures_before_its_patches(monkeypatch):
     with pytest.raises(_Stop):
         TPUWorker(cfg, local_rank=0, rank=0, distributed_init_method="")
     assert calls == [("configure", cfg), ("apply", "worker_init")]
+
+
+@pytest.mark.parametrize("interval_us", [None, 0, 200])
+def test_gil_switch_interval(monkeypatch, interval_us):
+    monkeypatch.undo()  # the real SharedFeatures
+    model_features.reset()
+    calls = []
+    monkeypatch.setattr(sys, "setswitchinterval", calls.append)
+    asked = {} if interval_us is None else {"gil_switch_interval_us": interval_us}
+    _directories(monkeypatch, fake_dir=lambda cfg: asked)
+    model_features.configure(_config())
+    assert calls == ([200e-6] if interval_us == 200 else [])
+
+
+def test_gil_switch_interval_rejects_negative():
+    with pytest.raises(ValueError):
+        model_features.SharedFeatures(gil_switch_interval_us=-1)
