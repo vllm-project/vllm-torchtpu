@@ -47,7 +47,9 @@ def _pick(future, ends, values):
 class _DenseKernel(common.DenseKernel):
     """Refs and static tiling of one call."""
 
-    def __init__(self, smem, inputs, refs, config, info, layout, reuse_keys, block):
+    def __init__(
+        self, smem, inputs, refs, config, info, layout, reuse_keys, block, live_widths
+    ):
         super().__init__(smem, inputs, refs, config, info, layout, block)
         self.reuse_keys = reuse_keys
         self.tile_pages = self.key_tile // layout.page_size
@@ -60,6 +62,15 @@ class _DenseKernel(common.DenseKernel):
         self.half_pages = half_pages if self.half < self.fragments else self.tile_pages
         self.rest_pages = self.tile_pages - self.half_pages
         self.rest_chunk = next(c for c in (8, 6, 4, 2, 1) if self.rest_pages % c == 0)
+        # A resident tile scored at a runtime live width: each (width, count)
+        # pair emits what a tile of that width did, so outputs are unchanged.
+        self.emits = []
+        for width in live_widths:
+            count = width // self.mxu_size
+            half = pl.cdiv(pl.cdiv(count, 2), 4) * 4
+            self.emits += [(count, half, half)] if half < count else []
+            self.emits.append((count, count, half))
+        self.live_width = smem[3][()] if live_widths else None
         self.selector = self.head_selector(self.head_rows[:, 0][None, :])
 
     def copy_queries(self, query, slot, wait=False, zero=False):
@@ -294,7 +305,22 @@ class _QueryBlock(common.DenseQueryBlock):
         # Every tile takes the masked path: the extra selects are free next
         # to the MXU/VPOP bound, and one emit family halves code.
         k = self.k
-        if k.half >= k.fragments:
+        if k.emits:
+            # The live width picks a tile width; a query group ending in its
+            # first half scores that half, as that width's own tile did.
+            live = self.maximum_length - tile * k.key_tile
+            index = jnp.int32(0)
+            for i, (count, emitted, half) in enumerate(k.emits):
+                picked = k.live_width == count * k.mxu_size
+                if half < count:
+                    short = live <= half * k.mxu_size
+                    picked &= short if emitted == half else ~short
+                index = jnp.where(picked, i, index)
+            lax.switch(
+                index,
+                [partial(self.emit_tile, tile, prefetch, c) for _, c, _ in k.emits],
+            )
+        elif k.half >= k.fragments:
             self.emit_tile(tile, prefetch, k.fragments)
         else:
             short = self.maximum_length - tile * k.key_tile <= k.half * k.mxu_size
@@ -379,7 +405,7 @@ class _QueryBlock(common.DenseQueryBlock):
         return self.following, self.lookahead, self.farthest, tiles, step, base, ready
 
 
-@jax.jit(static_argnames=common.DENSE_STATIC_ARGS)
+@jax.jit(static_argnames=common.DENSE_STATIC_ARGS + ("live_widths",))
 def fp8_paged_mqa_logits(
     q: jax.Array,
     kv_cache: jax.Array | tuple[jax.Array, jax.Array],
@@ -396,6 +422,8 @@ def fp8_paged_mqa_logits(
     query_count: int | None = None,
     reuse_keys: bool = False,
     block_maxima: int = 0,
+    live_widths: tuple[int, ...] = (),
+    live_width: jax.Array | int = 0,
 ) -> jax.Array | tuple[jax.Array, ...]:
     """Return FP32 scores for the query window; invalid scored positions are -inf.
 
@@ -418,6 +446,10 @@ def fp8_paged_mqa_logits(
             maxima of each row's `b`-key blocks of the scores, for a
             power-of-two `b` dividing 128. With maxima enabled, unscored
             tiles are unwritten and readers must mask at each row's length.
+        live_widths: Ascending widths a resident tile may score, ending at
+            `max_model_len`; `live_width` (one of them, at run time) picks one.
+            Columns past it are -inf. One program serves every width.
+        live_width: Int32 scalar; used only with `live_widths`.
     """
     tokens, heads, dim = q.shape
     tokens = tokens if query_count is None else query_count
@@ -425,6 +457,8 @@ def fp8_paged_mqa_logits(
     tile, config = paged_mqa_query_tile(query_size, heads), PACKED_FP8_MQA_CONFIG
     key_tile = dense_key_tile(max_model_len, layout.page_size, reuse_keys)
     resident = reuse_keys and key_tile >= max_model_len
+    if live_widths and not (resident and live_widths[-1] == max_model_len):
+        raise ValueError("live_widths need one resident tile of the last width")
     depth = envs.TPU_DEEPSEEK_V41_INDEXER_ISSUE_DEPTH
     config = replace(
         config,
@@ -446,9 +480,13 @@ def fp8_paged_mqa_logits(
         block_table, layout, banks[0].shape[0], max_model_len, key_tile, info.num_lanes
     )
     reuse_keys = reuse_keys and table.shape[1] == 1
+    if live_widths and not reuse_keys:
+        raise ValueError("live_widths need one resident tile of the last width")
     start = jnp.asarray(query_start, jnp.int32)
     smem = (query_start_loc, context_lens, start)
-    static = config, info, layout, reuse_keys, block
+    if live_widths:
+        smem += (jnp.asarray(live_width, jnp.int32),)
+    static = config, info, layout, reuse_keys, block, live_widths
     inputs = q, weights * q_scale, banks, table
     return common._call_dense(
         _DenseKernel,
