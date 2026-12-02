@@ -2053,9 +2053,11 @@ class Eagle3Proposer:
                 seed token is gathered from it on-device instead of from the
                 host ``sampled_token_ids`` list (which the async path lacks).
             device_seed: prefill / non-spec bootstrap, with sync or async
-                scheduling — ``[total_reqs]`` device tensor of the
-                just-sampled tokens; the chunk's rows are gathered from it at
-                the loop bucket p, padded rows repeating the last request.
+                scheduling — device tensor of the just-sampled tokens, at
+                least ``[total_reqs]`` (with one chunk the runner passes the
+                sampler's padded output whole); the chunk's rows are gathered
+                from it at the loop bucket p, padded rows repeating the last
+                request.
 
         Returns:
             input_ids: [padded_chunk_tokens] shifted + bonus-patched
@@ -2064,7 +2066,9 @@ class Eagle3Proposer:
                 first num_reqs entries hold the end of each request's accepted
                 prefix, the padded tail holds filler indices (sliced off in
                 propose()).
-            num_rejected_np: [num_reqs] clamped per-request rejection count
+            num_rejected: [num_reqs] clamped per-request rejection count (host
+                array); on the async path a device tensor at the sampler's
+                padded width, zero past num_reqs
         """
         runner = self.runner
         num_reqs = chunk.num_reqs
@@ -2186,8 +2190,9 @@ class Eagle3Proposer:
         elif device_seed is not None:
             # On-device prefill bootstrap: seed from the device sampled tokens
             # (no D2H). num_rejected stays 0 (num_rejected_tokens_np is None ->
-            # num_rejected_np is zeros) and last_token_indices = qsl_end-1 (set
-            # above) is the last prompt position -- the correct prefill seed.
+            # num_rejected_np is zeros), so each request's seed position,
+            # qsl_end-1, is its last prompt position -- the correct prefill
+            # seed. It is taken from last_token_indices_np below, at p rows.
             num_rejected_out = num_rejected_np
             # Gathered from the whole device_seed, not the chunk's slice of
             # it, so no op has the chunk's request count as a shape.
