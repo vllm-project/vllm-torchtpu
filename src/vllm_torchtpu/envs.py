@@ -1810,9 +1810,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # groups' n-gram rows ride the token-embedding all-reduce as integer-valued
     # BF16 lanes (one collective instead of two).
     "VLLM_TPU_MK_PLE_TRIM": env_bool("VLLM_TPU_MK_PLE_TRIM"),
-    # Qwen3.8 megakernel programs (uniform verify steps): the PLE layer's short conv
-    # history read, taps and checkpoint writes in one Pallas call
-    # (pooled_short_conv_uniform), same outputs and pool bytes.
+    # Qwen3.8 megakernel programs (uniform verify steps), same outputs and pool bytes:
+    # the PLE layer's short conv history read, taps and checkpoint writes in one
+    # Pallas call (pooled_short_conv_uniform), and the n-gram ids (with the head
+    # window's first column) hashed inside the resident lookup op (ngram_ids_kernel).
+    # 0 restores both stock paths.
     "VLLM_TPU_MK_PLE_KERNELS": env_bool("VLLM_TPU_MK_PLE_KERNELS", True),
     # With QWEN4_EXP_PREFILL_SP_MOE=1: the shared expert of sequence-parallel steps runs on
     # this rank's own rows with a replicated copy of its weights (loaded next to the TP slices,

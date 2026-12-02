@@ -130,9 +130,9 @@ class Qwen4ExpPooledPLE(Qwen4ExpPLELayer):
     def lookup_partial_hashed(self, inputs: PLEInputs) -> torch.Tensor | None:
         """``lookup_partial(inputs, inputs.query_start_loc[-1:])`` with the ids
         hashed inside the lookup op (``ngram_ids_kernel``; the megakernel programs
-        under VLLM_TPU_MK_PLE_KERNELS); None without that op."""
-        assert not self.cpu_offload and not self.parallel.across_dp
-        if not self.storage.has_hashed_lookup:
+        under VLLM_TPU_MK_PLE_KERNELS); None without that op or across DP ranks."""
+        assert not self.cpu_offload
+        if self.parallel.across_dp or not self.storage.has_hashed_lookup:
             return None
         return self.storage.lookup_raw_hashed(
             inputs.input_ids, inputs.query_start_loc, inputs.ngram_context
