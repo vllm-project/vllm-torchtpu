@@ -9125,6 +9125,226 @@ class TestStage3AsyncOptionsThroughGetFinished:
         assert worker._stage3_early_send_terminals == {}
         assert worker._stage3_registered_sends == {}
 
+    @staticmethod
+    def _lock_is_free_for_another_thread(worker):
+        got: list[bool] = []
+
+        def try_lock():
+            locked = worker._stage3_poll_lock.acquire(timeout=1.0)
+            if locked:
+                worker._stage3_poll_lock.release()
+            got.append(locked)
+
+        thread = threading.Thread(target=try_lock)
+        thread.start()
+        thread.join()
+        return got == [True]
+
+    def test_a_registration_recorded_during_the_poll_keeps_its_terminal(self):
+        """The poll records native terminals under the poll lock, so the side
+        thread cannot record a registration between the poll's two checks of
+        a terminal (is the request registered? is its step still pending?).
+        Without the lock, the record found no kept terminal, the poll then
+        kept it, and the step's settle dropped it: the send outcome was lost
+        and the blocks stayed held until the status probe or the TTL."""
+        worker, engine, _, side = _stage3_option_producer({"async_register": True})
+        rpc_entered, rpc_release = threading.Event(), threading.Event()
+        settle_release = threading.Event()
+
+        def held_register(**kwargs):
+            rpc_entered.set()
+            rpc_release.wait(5.0)
+
+        side.register_request_blocks = held_register
+        settle = worker._settle_stage3_early_send_terminals
+
+        def settle_after_the_poll(req_ids):
+            settle_release.wait(5.0)
+            settle(req_ids)
+
+        pending = worker._stage3_registration_pending
+
+        def pending_while_the_side_thread_records(req_id):
+            # Between the poll's two checks, let the side thread's RPC return
+            # and give it the time to record the registration.
+            rpc_release.set()
+            deadline = time.monotonic() + 0.5
+            while (
+                req_id not in worker._stage3_registered_sends
+                and time.monotonic() < deadline
+            ):
+                time.sleep(0.005)
+            return pending(req_id)
+
+        with (
+            _stage3_option_env(),
+            patch.object(
+                worker, "_settle_stage3_early_send_terminals", settle_after_the_poll
+            ),
+            patch.object(
+                worker,
+                "_stage3_registration_pending",
+                pending_while_the_side_thread_records,
+            ),
+        ):
+            worker.process_send_load(_stage3_send_meta("r1", 77))
+            worker._stage3_register_gate.set()
+            assert rpc_entered.wait(5.0)
+            engine.poll_results = [(["r1"], [], [])]
+            assert worker.get_finished() == (set(), set())
+            settle_release.set()
+            worker._reap_stage3_registrations({"r1"})
+            assert worker._stage3_send_outcomes == {"r1": "done"}
+            done_sending, _ = worker.get_finished()
+        assert done_sending == {"r1"}
+        assert worker._stage3_early_send_terminals == {}
+
+    @pytest.mark.parametrize("probe", [False, True], ids=["expiry-scan", "probe-scan"])
+    def test_a_registration_recorded_during_a_poll_scan_waits_for_it(self, probe):
+        """The poll scans the registrations (the status probe's due list, the
+        expiry sweep) under the poll lock, where the side thread records
+        them, so a record cannot change the dict while the poll iterates it
+        ("dictionary changed size during iteration")."""
+        worker, _, facade, _ = _stage3_option_producer({"async_register": True})
+        now = time.time()
+        recorders: list[threading.Thread] = []
+
+        def side_thread_record():
+            with worker._stage3_poll_lock:
+                worker._stage3_registered_sends["r2"] = _Stage3RegisteredSend(
+                    uuid=78,
+                    local_block_ids=(2,),
+                    num_tokens=4,
+                    expiration_time=now + 60,
+                )
+
+        class RecordedDuringTheScan(dict):
+            fired = False
+
+            def _record_now(self):
+                if not RecordedDuringTheScan.fired:
+                    RecordedDuringTheScan.fired = True
+                    thread = threading.Thread(target=side_thread_record)
+                    recorders.append(thread)
+                    thread.start()
+                    thread.join(0.3)
+
+            def __iter__(self):
+                for key in super().__iter__():
+                    self._record_now()
+                    yield key
+
+            def items(self):
+                for item in super().items():
+                    self._record_now()
+                    yield item
+
+        worker._stage3_registered_sends = RecordedDuringTheScan(
+            r1=_Stage3RegisteredSend(
+                uuid=77, local_block_ids=(1,), num_tokens=4, expiration_time=now + 60
+            )
+        )
+        if probe:
+            worker._stage3_status_probe_next["r1"] = now - 1
+        with (
+            _stage3_option_env(),
+            patch(
+                f"{_MOD}.dist_utils.get_stage3_status_probe_s",
+                return_value=1.0 if probe else 0.0,
+            ),
+        ):
+            worker.get_finished()
+        recorders[0].join(5.0)
+        assert set(worker._stage3_registered_sends) == {"r1", "r2"}
+        assert facade.get_request_block_status_calls == (
+            [[("r1", 77)]] if probe else []
+        )
+
+    def test_a_tombstone_send_added_during_the_swap_is_reported(self):
+        """get_finished reads and resets _done_sending under the poll lock,
+        where the side thread adds a cancelled registration's tombstone send,
+        so the send is reported by this pass or the next and never lost in
+        between."""
+        worker, _, _, _ = _stage3_option_producer({"async_register": True})
+        adders: list[threading.Thread] = []
+
+        def side_thread_tombstone():
+            with worker._stage3_poll_lock:
+                worker._done_sending.add("r-tomb")
+
+        class ReportedDuringTheSwap(set):
+            fired = False
+
+            def update(self, *others):
+                super().update(*others)
+                if not ReportedDuringTheSwap.fired:
+                    ReportedDuringTheSwap.fired = True
+                    thread = threading.Thread(target=side_thread_tombstone)
+                    adders.append(thread)
+                    thread.start()
+                    thread.join(0.3)
+
+        worker._stage3_reported_sends = ReportedDuringTheSwap()
+        with _stage3_option_env():
+            first, _ = worker.get_finished()
+            adders[0].join(5.0)
+            second, _ = worker.get_finished()
+        assert "r-tomb" in first | second
+
+    @pytest.mark.parametrize("rpc", ["probe", "cancel", "complete"])
+    def test_the_poll_runs_its_controller_rpcs_outside_the_poll_lock(self, rpc):
+        """While the poll waits on a controller RPC (the status probe, the
+        unclaimed cancel, a synchronous complete_request_blocks), the side
+        thread can take the poll lock, so a slow RPC does not hold up the
+        registrations async_register moves off the step."""
+        worker, engine, facade, _ = _stage3_option_producer({"async_register": True})
+        now = time.time()
+        free: list[bool] = []
+        registration = _Stage3RegisteredSend(
+            uuid=77,
+            local_block_ids=(1,),
+            num_tokens=4,
+            expiration_time=now - 1 if rpc == "cancel" else now + 60,
+        )
+        worker._stage3_registered_sends["r1"] = registration
+        if rpc == "probe":
+            worker._stage3_status_probe_next["r1"] = now - 1
+
+            def get_request_block_status(keys):
+                free.append(self._lock_is_free_for_another_thread(worker))
+                return [2 for _ in keys]
+
+            facade.get_request_block_status = get_request_block_status
+        elif rpc == "cancel":
+
+            def cancel_request_blocks_if_unclaimed(**kwargs):
+                free.append(self._lock_is_free_for_another_thread(worker))
+                return True
+
+            facade.cancel_request_blocks_if_unclaimed = (
+                cancel_request_blocks_if_unclaimed
+            )
+        else:
+            engine.poll_results = [(["r1"], [], [])]
+
+            def complete_request_blocks(**kwargs):
+                free.append(self._lock_is_free_for_another_thread(worker))
+
+            facade.complete_request_blocks = complete_request_blocks
+        with (
+            _stage3_option_env(),
+            patch(
+                f"{_MOD}.dist_utils.get_stage3_status_probe_s",
+                return_value=1.0 if rpc == "probe" else 0.0,
+            ),
+        ):
+            done_sending, _ = worker.get_finished()
+        assert free == [True]
+        if rpc != "probe":
+            assert done_sending == {"r1"}
+            assert "r1" in worker._stage3_terminal_sends
+            assert "r1" not in worker._stage3_registered_sends
+
     def test_a_kept_terminal_of_a_released_request_is_dropped(self):
         """A terminal kept while a release-only step was pending matches no
         registration once the step ends: it is dropped (as an unmatched
