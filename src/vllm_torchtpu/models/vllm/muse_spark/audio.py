@@ -116,8 +116,9 @@ class AutoEncoder(UpstreamAutoEncoder):
                 out = post(out)
             if out.device.type == "tpu":
                 # Ends the deferred program at the bucket shape; the slices
-                # below would otherwise fuse raw lengths into it.
-                synchronize_tensors(out)
+                # below would otherwise fuse raw lengths into it. The host does
+                # not read it, so it only enqueues.
+                synchronize_tensors(out, wait=False)
             for row, index in enumerate(indices):
                 embeds[index] = out[row, : num_tokens[index]]
         return [embeds[index] for index in range(len(wavs))]
