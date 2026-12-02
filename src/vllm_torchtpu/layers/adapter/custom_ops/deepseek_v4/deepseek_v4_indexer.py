@@ -27,6 +27,7 @@ from vllm.models.deepseek_v4 import attention as dsv4_attention
 from vllm.models.deepseek_v4.attention import DeepseekV4Indexer, DeepseekV4IndexerCache
 from vllm.v1.kv_cache_interface import KVCacheSpec, MLAAttentionSpec
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.kernels.deepseek_v4.rope import rope_quant
 from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import streamindex_topk
 from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v4.deepseek_v4_compressor import (
@@ -64,6 +65,7 @@ def _indexer_jax(
     compression_ratio: int,
     softmax_scale: float,
     n_head: int,
+    per_block_one_subcore: bool = False,
 ) -> jax.Array:
     if cache_kv.shape[0] == 0:
         # Profiling-shape trace: the kernel is skipped. Unused inputs stay in
@@ -105,6 +107,7 @@ def _indexer_jax(
             # The following parameters are tuned based on microbenchmark results.
             num_kv_pages_per_block=(3, 2, 2),
             num_queries_per_block=(1, 128, 128),
+            per_block_one_subcore=per_block_one_subcore,
         )
 
     return _indexer_local(
@@ -153,6 +156,7 @@ class VllmDeepseekV4Indexer(DeepseekV4Indexer):
 
     def _build_indexer_op(self):
         mesh = get_pallas_op_mesh()
+        per_block_one_subcore = envs.TPU_SC_TOPK_PER_BLOCK_ONE_SUBCORE
 
         wrapped_fn = functools.partial(
             _indexer_jax,
@@ -160,6 +164,7 @@ class VllmDeepseekV4Indexer(DeepseekV4Indexer):
             compression_ratio=self.compress_ratio,
             softmax_scale=self.softmax_scale,
             n_head=self.n_head,
+            per_block_one_subcore=per_block_one_subcore,
         )
 
         _scale = (
@@ -167,9 +172,10 @@ class VllmDeepseekV4Indexer(DeepseekV4Indexer):
             .replace("-", "m")
             .replace("+", "")
         )
+        pblk_tag = "_pblk" if per_block_one_subcore else ""
         op_name = (
             f"pallas::deepseek_v4_indexer_k{self.topk_tokens}"
-            f"_c{self.compress_ratio}_h{self.n_head}_s{_scale}"
+            f"_c{self.compress_ratio}_h{self.n_head}_s{_scale}{pblk_tag}"
         )
         global _indexer_op_cache
         if op_name in _indexer_op_cache:

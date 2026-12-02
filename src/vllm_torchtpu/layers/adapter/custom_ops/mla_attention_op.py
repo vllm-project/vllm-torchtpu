@@ -735,6 +735,7 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
         decode_pack = envs.TPU_STREAMIDX_DECODE_PACK
         decode_ring = _streamidx_decode_ring()
         shared_meta = self._shared_meta
+        per_block_one_subcore = envs.TPU_SC_TOPK_PER_BLOCK_ONE_SUBCORE
 
         def _streamidx_topk_jax(
             q_bytes: jax.Array,  # uint8 view of fp8 q [num_tokens, H, D]
@@ -812,6 +813,7 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 decode_pack=decode_pack,
                 decode_ring=decode_ring,
                 shared_meta=shared_meta,
+                per_block_one_subcore=per_block_one_subcore,
             )
             return cache_kv, topk_indices
 
@@ -841,6 +843,7 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 decode_pack,
                 decode_ring,
                 shared_meta,
+                per_block_one_subcore,
                 kv_cache_mode,
             ),
             build_op,
@@ -909,6 +912,7 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
         decode_pack = envs.TPU_STREAMIDX_DECODE_PACK
         decode_ring = _streamidx_decode_ring()
         shared_meta = self._shared_meta
+        per_block_one_subcore = envs.TPU_SC_TOPK_PER_BLOCK_ONE_SUBCORE
         global_group = None
         if envs.TPU_IDX_TOPK_SCHED_GROUPS:
             global_group = register_indexer_layer(self.k_cache.prefix)
@@ -1047,6 +1051,7 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 lane_split=lane_split,
                 lane_local=lane_local,
                 chunk_gather=chunk_gather,
+                per_block_one_subcore=per_block_one_subcore,
                 **overlap,
             )
             if qb_overlap:

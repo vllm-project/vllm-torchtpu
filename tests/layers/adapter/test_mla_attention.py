@@ -854,6 +854,7 @@ def test_streamidx_op_is_shared_by_layers_with_one_kernel_config(monkeypatch):
         "decode_pack",
         "decode_ring",
         "shared_meta",
+        "per_block_one_subcore",
         "topk",
     }
 
