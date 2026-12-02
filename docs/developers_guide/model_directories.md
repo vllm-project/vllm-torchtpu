@@ -7,7 +7,7 @@ model with vLLM itself through a `register()` function in its `__init__.py`.
 `register()` runs, in order. The legacy package
 `models/vllm/` is not a model directory: `register_models()` there registers its
 models centrally, and new code does not go under it. Its entries move into the
-directories' `register()` one model at a time (Qwen4Exp first); once it is empty
+directories' `register()` one model at a time (Muse Spark first); once it is empty
 it is removed, leaving one registration API.
 
 ## When `register()` runs
