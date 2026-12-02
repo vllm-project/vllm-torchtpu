@@ -362,7 +362,7 @@ def reset() -> None:
         region._entries.clear()
 
 
-def tpu_compile(fn: Callable | None = None):
+def tpu_compile(fn: Callable | None = None) -> Any:
     """`torch.compile(fn, backend="tpu", fullgraph=True, dynamic=False)`, with
     direct graph calls when `SharedFeatures.direct_dispatch` is on at the time
     `fn` is compiled (module import after `model_features.configure`); also
