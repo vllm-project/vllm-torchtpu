@@ -1142,9 +1142,7 @@ def fused_conv1d_gdn(
             ),
             is_shared=is_shared,
             use_2d_act=use_2d_act,
-            use_schur_tri_inv=(
-                use_schur_tri_inv and mode == config.GDNMode.PER_SEQ
-            ),
+            use_schur_tri_inv=(use_schur_tri_inv and mode == config.GDNMode.PER_SEQ),
         )
 
     def call_kernel(
@@ -1368,7 +1366,7 @@ def fused_conv1d_gdn(
                 prefill_ckpt_indices=prefill_ckpt_indices,
             )
 
-        def _run_deferred_batched(st_in, q_, b_, a_, *, precomputed_3d_act=None):
+        def _run_deferred_batched(st_in, q_, b_, a_):
             # Keep zero_initialize_out intact (parity with _run_3d): 3-D
             # PER_SEQ runs with in_act=oa (zero_tail_rows=False), and enabling
             # outer_kernel tail-zeroing on num_tiles==0 would wipe decode rows.
@@ -1399,23 +1397,20 @@ def fused_conv1d_gdn(
                 compute_precision=compute_precision,
                 is_shared=is_shared,
                 zero_initialize_out=zero_initialize_out,
-                precomputed_3d_act=precomputed_3d_act,
             )
             return out_, st_out
 
         def _run_deferred_with_per_seq(st_in, q_, b_, a_):
+            oa, os_raw = _run_deferred_batched(st_in, q_, b_, a_)
             if batched_only:
-                return _run_deferred_batched(st_in, q_, b_, a_)
-            # Cast/pad (q_, b_, a_) to 3-D float32 once and share across both
-            # deferred batched replay and PER_SEQ (avoids duplicating the full
-            # bf16->f32 cast while leaving _run_pure_2d_per_seq untouched).
-            q3_in = q_[:, :dim] if q_.shape[1] > dim else q_
-            q3, b3, a3 = _prepare_3d_act(q3_in, b_, a_)
-            oa, os_raw = _run_deferred_batched(
-                st_in, q_, b_, a_, precomputed_3d_act=(q3, b3, a3)
-            )
+                return oa, os_raw
 
             def _exec_per_seq(a_in_, s_in_):
+                # Cast/pad to 3-D float32 only inside PER_SEQ when non-2D
+                # prefill/mixed tokens execute; deferred batched replay reads
+                # 2-D activations zero-copy directly.
+                q3_in = q_[:, :dim] if q_.shape[1] > dim else q_
+                q3, b3, a3 = _prepare_3d_act(q3_in, b_, a_)
                 s_k = (
                     s_in_
                     if is_shared

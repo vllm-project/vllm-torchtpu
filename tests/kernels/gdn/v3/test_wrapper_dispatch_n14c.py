@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""CPU unit tests for N14c GDN v3 wrapper dispatch and decode_cap guards."""
+"""CPU unit tests for N14c/N15a GDN v3 wrapper dispatch and 2-D activation guards."""
 
 import types
 
@@ -142,8 +142,10 @@ def test_n14c_deferred_large_m_hoists_meta_shares_3d_and_skips_nested_cond(
     def _stub_dr(q_, b_, a_, st_in, *args, **kwargs):
         dr_calls.append(
             {
+                "q": q_,
+                "b": b_,
+                "a": a_,
                 "zero_initialize_out": kwargs["zero_initialize_out"],
-                "precomputed_3d_act": kwargs["precomputed_3d_act"],
             }
         )
         out = jnp.zeros((q_.shape[0], kwargs["n_v"], kwargs["d_v"]), q_.dtype)
@@ -172,12 +174,13 @@ def test_n14c_deferred_large_m_hoists_meta_shares_3d_and_skips_nested_cond(
     assert cond_calls == 1
     assert len(dr_calls) == 1
     assert dr_calls[0]["zero_initialize_out"] is True
-    pre = dr_calls[0]["precomputed_3d_act"]
-    assert pre is not None
-    q3, b3, a3 = pre
-    assert q3.shape == (batch_size, 1, dim) and q3.dtype == jnp.float32
-    assert b3.shape == (batch_size, 1, 128) and b3.dtype == jnp.float32
-    assert a3.shape == (batch_size, 1, 128) and a3.dtype == jnp.float32
+    # N15a: deferred replay receives raw 2-D bfloat16 activations directly.
+    assert dr_calls[0]["q"].ndim == 2 and dr_calls[0]["q"].dtype == jnp.bfloat16
+    assert dr_calls[0]["q"].shape[0] == batch_size
+    assert dr_calls[0]["b"].shape == (batch_size, 4)
+    assert dr_calls[0]["b"].dtype == jnp.bfloat16
+    assert dr_calls[0]["a"].shape == (batch_size, 4)
+    assert dr_calls[0]["a"].dtype == jnp.bfloat16
 
     assert len(pallas_calls) == 2
     p2d = [c for c in pallas_calls if "_2d" in c["name"]]
@@ -185,10 +188,13 @@ def test_n14c_deferred_large_m_hoists_meta_shares_3d_and_skips_nested_cond(
     assert len(p2d) == 1 and len(p3d) == 1
     # 2-D pure prefill branch receives raw 2-D bfloat16 activations.
     assert p2d[0]["args"][1].ndim == 2 and p2d[0]["args"][1].dtype == jnp.bfloat16
-    # 3-D PER_SEQ branch reuses the exact same float32 (q3, b3, a3) tracers.
-    assert p3d[0]["args"][1] is q3
-    assert p3d[0]["args"][2] is b3
-    assert p3d[0]["args"][3] is a3
+    # 3-D PER_SEQ fallback inside _exec_per_seq casts to 3-D float32 only there.
+    assert p3d[0]["args"][1].shape == (batch_size, 1, dim)
+    assert p3d[0]["args"][1].dtype == jnp.float32
+    assert p3d[0]["args"][2].shape == (batch_size, 1, 128)
+    assert p3d[0]["args"][2].dtype == jnp.float32
+    assert p3d[0]["args"][3].shape == (batch_size, 1, 128)
+    assert p3d[0]["args"][3].dtype == jnp.float32
 
 
 def test_n14c_deferred_small_m_hoists_meta_and_keeps_nested_cond(monkeypatch):
@@ -215,7 +221,7 @@ def test_n14c_deferred_small_m_hoists_meta_and_keeps_nested_cond(monkeypatch):
     dr_calls: list[dict] = []
 
     def _stub_dr(q_, b_, a_, st_in, *args, **kwargs):
-        dr_calls.append(kwargs)
+        dr_calls.append({"q": q_, "b": b_, "a": a_, **kwargs})
         out = jnp.zeros((q_.shape[0], kwargs["n_v"], kwargs["d_v"]), q_.dtype)
         return st_in, out
 
@@ -236,7 +242,7 @@ def test_n14c_deferred_small_m_hoists_meta_and_keeps_nested_cond(monkeypatch):
 
     assert meta_calls == 1
     assert cond_calls == 1
-    assert dr_calls[0]["precomputed_3d_act"] is not None
+    assert dr_calls[0]["q"].ndim == 2 and dr_calls[0]["q"].dtype == jnp.bfloat16
     assert dr_calls[0]["zero_initialize_out"] is True
     assert len(pallas_calls) == 1
 
@@ -256,7 +262,7 @@ def test_n14c_deferred_batched_only_skips_per_seq_metadata(monkeypatch):
     dr_calls: list[dict] = []
 
     def _stub_dr(q_, b_, a_, st_in, *args, **kwargs):
-        dr_calls.append(kwargs)
+        dr_calls.append({"q": q_, "b": b_, "a": a_, **kwargs})
         out = jnp.zeros((q_.shape[0], kwargs["n_v"], kwargs["d_v"]), q_.dtype)
         return st_in, out
 
@@ -275,7 +281,7 @@ def test_n14c_deferred_batched_only_skips_per_seq_metadata(monkeypatch):
 
     assert meta_calls == 0
     assert len(dr_calls) == 1
-    assert dr_calls[0]["precomputed_3d_act"] is None
+    assert dr_calls[0]["q"].ndim == 2 and dr_calls[0]["q"].dtype == jnp.bfloat16
 
 
 @pytest.mark.parametrize(
@@ -335,7 +341,7 @@ def test_n14c_non_deferred_bounds_can_2d_batched_and_nested_cond(
 
 
 def test_n14c_spec_deferred_replay_decode_cap_m16384_bit_exact(monkeypatch):
-    """At M=16384, decode_cap=512 matches full-batch f32 cast bit-exact (0 diff)."""
+    """At M=16384, qkv stays zero-copy 2-D bf16 and b/a slice to decode_cap=512."""
     _patch_fake_tpu(monkeypatch)
     batch_size, num_seqs, n_kq, n_v, d_k, d_v, ksz = 16384, 128, 2, 4, 128, 128, 4
     window_size = 4
@@ -347,7 +353,8 @@ def test_n14c_spec_deferred_replay_decode_cap_m16384_bit_exact(monkeypatch):
     qkv_np = rng.standard_normal((batch_size, qkv_cols)).astype(np.float32)
     b_np = rng.standard_normal((batch_size, n_v)).astype(np.float32)
     a_np = rng.standard_normal((batch_size, n_v)).astype(np.float32)
-    # Poison rows >= decode_cap with NaN to prove decode_cap slicing never casts them.
+    # Poison rows >= decode_cap with NaN to prove b/a decode_cap slicing never
+    # reads them and qkv is passed zero-copy without an HBM cast/copy.
     qkv_np[decode_cap:] = np.nan
     b_np[decode_cap:] = np.nan
     a_np[decode_cap:] = np.nan
@@ -374,13 +381,12 @@ def test_n14c_spec_deferred_replay_decode_cap_m16384_bit_exact(monkeypatch):
     captured: list[dict] = []
 
     def _stub_pallas(_kernel, *, out_shape, **_kwargs):
-        def _invoke(tables, q3, b3, a3, st, in_act, weights):
+        def _invoke(tables, qkv_in, ba_in, st, in_act, weights):
             del tables, weights
             captured.append(
                 {
-                    "q3": q3,
-                    "b3": b3,
-                    "a3": a3,
+                    "qkv_in": qkv_in,
+                    "ba_in": ba_in,
                     "in_act": in_act,
                     "out_shape": out_shape,
                 }
@@ -419,62 +425,25 @@ def test_n14c_spec_deferred_replay_decode_cap_m16384_bit_exact(monkeypatch):
         zero_initialize_out=True,
     )
     rec = captured[0]
-    assert rec["q3"].shape == (decode_cap, 1, dim)
-    assert rec["b3"].shape == (decode_cap, 1, 128)
-    assert rec["a3"].shape == (decode_cap, 1, 128)
+    assert rec["qkv_in"] is qkv
+    assert rec["qkv_in"].shape == (batch_size, qkv_cols)
+    assert rec["qkv_in"].dtype == jnp.bfloat16
+    assert (
+        rec["ba_in"].shape == (decode_cap, 256) and rec["ba_in"].dtype == jnp.bfloat16
+    )
     assert rec["out_shape"][0].shape == (batch_size, n_v, d_v)
     assert rec["in_act"].shape == (batch_size, n_v, d_v)
     assert np.all(np.asarray(rec["in_act"]) == 0.0)
 
-    # Full-batch reference cast/pad over rows [:decode_cap]: exact uint32 equality.
-    q3_full = qkv[:, :dim].astype(jnp.float32).reshape(batch_size, 1, dim)
-    b3_full = jnp.pad(b.astype(jnp.float32), ((0, 0), (0, 128 - n_v))).reshape(
-        batch_size, 1, 128
-    )
-    a3_full = jnp.pad(a.astype(jnp.float32), ((0, 0), (0, 128 - n_v))).reshape(
-        batch_size, 1, 128
-    )
+    b2_full = jnp.pad(b, ((0, 0), (0, 128 - n_v)))
+    a2_full = jnp.pad(a, ((0, 0), (0, 128 - n_v)))
     for got, ref in (
-        (rec["q3"], q3_full[:decode_cap]),
-        (rec["b3"], b3_full[:decode_cap]),
-        (rec["a3"], a3_full[:decode_cap]),
+        (rec["ba_in"][:, :128], b2_full[:decode_cap]),
+        (rec["ba_in"][:, 128:], a2_full[:decode_cap]),
     ):
         g_np, r_np = np.asarray(got), np.asarray(ref)
         assert np.all(np.isfinite(g_np))
         np.testing.assert_array_equal(
-            g_np.view(np.uint32),
-            r_np.view(np.uint32),
+            g_np.view(np.uint16),
+            r_np.view(np.uint16),
         )
-
-    # Passing precomputed_3d_act reuses the exact caller arrays unchanged.
-    spec_deferred_replay.run_spec_deferred_replay_batched(
-        qkv,
-        b,
-        a,
-        states,
-        conv_w,
-        None,
-        a_log,
-        dt_bias,
-        qsl,
-        sidx,
-        ckpt,
-        read_off,
-        rmeta,
-        mmat,
-        slens,
-        end_seq,
-        mode="rec",
-        n_kq=n_kq,
-        n_v=n_v,
-        d_k=d_k,
-        d_v=d_v,
-        kernel_size=ksz,
-        num_spec_tokens=3,
-        is_shared=False,
-        zero_initialize_out=True,
-        precomputed_3d_act=(q3_full, b3_full, a3_full),
-    )
-    assert captured[1]["q3"] is q3_full
-    assert captured[1]["b3"] is b3_full
-    assert captured[1]["a3"] is a3_full
