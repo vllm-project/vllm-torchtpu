@@ -117,15 +117,23 @@ class AllReduceRing:
             for off in range(1, R)
         ]
 
-    def ar_round(self, slot, rnd_i: int):
+    def ar_round(self, slot, rnd_i: int, overlap=None):
         descs = self.ar_copies(slot, rnd_i)
         for d in descs:
             d.start()
+        # The chip round (1) holds the longest wait; under hier=2 work there delays
+        # only this rank's pair all-gather send, needed after the pair's chip round.
+        if overlap is not None and rnd_i == min(1, self.cp.AR_ROUNDS[-1]):
+            overlap()
         for d in descs:
             d.wait_recv()
 
-    def allreduce(self, slot, x, first):
-        """Reduce-sum `x [MB, H]` f32 partial across all `R` ranks on `slot`."""
+    def allreduce(self, slot, x, first, overlap=None):
+        """Reduce-sum `x [MB, H]` f32 partial across all `R` ranks on `slot`.
+
+        `overlap()`: work traced after round 1's sends start (round 0's for one round)
+        and before its receives are awaited; it must not touch `x` or the reduction
+        buffers."""
         self._used_slots.add(int(slot))
         cp, scr, me, sc = self.cp, self.scr, self.me, self.sc
         WAR, MR, B, HPC, PR, PC = cp.WAR, cp.MR, cp.B, cp.HPC, cp.PR, cp.PC
@@ -166,9 +174,11 @@ class AllReduceRing:
                 send[slot] = val.astype(BF16)
                 recv[slot, me] = send[slot]
         if not self.comm:
+            if overlap is not None:
+                overlap()
             return rnd(val)
         with sc("ar_comm"):
-            self.ar_round(slot, 0)
+            self.ar_round(slot, 0, overlap)
         if HIER == 3:
             for rnd_i in range(1, cp.N_HIER3):
                 with sc("ar_sum"):
@@ -179,7 +189,7 @@ class AllReduceRing:
                     ).astype(BF16)
                     recv[rnd_i, slot, bi] = send[rnd_i, slot]
                 with sc("ar_comm"):
-                    self.ar_round(slot, rnd_i)
+                    self.ar_round(slot, rnd_i, overlap)
             with sc("ar_sum"):
                 last = cp.N_HIER3 - 1
                 return recv[last, slot, 0].astype(F32) + recv[last, slot, 1].astype(F32)
@@ -191,7 +201,7 @@ class AllReduceRing:
                 ).astype(BF16)
                 ag_recv[slot, me // 2] = ag_send[slot]
             with sc("ar_comm"):
-                self.ar_round(slot, 1)
+                self.ar_round(slot, 1, overlap)
             if HIER == 1:
                 with sc("ar_sum"):
                     return jnp.sum(ag_recv[slot].astype(F32), axis=0)
@@ -200,7 +210,7 @@ class AllReduceRing:
                 s2_send[slot] = jnp.sum(ag_recv[slot].astype(F32), axis=0).astype(BF16)
                 s2_recv[slot, c_idx] = s2_send[slot]
             with sc("ar_comm"):
-                self.ar_round(slot, 2)
+                self.ar_round(slot, 2, overlap)
             with sc("ar_sum"):
                 return jnp.concatenate(
                     [s2_recv[slot, 0], s2_recv[slot, 1]], axis=-1
@@ -213,7 +223,7 @@ class AllReduceRing:
             ag_send[slot] = jnp.sum(recv[slot].astype(F32), axis=0).astype(BF16)
             ag_recv[slot, me] = ag_send[slot]
         with sc("ar_comm"):
-            self.ar_round(slot, 1)
+            self.ar_round(slot, 1, overlap)
         with sc("ar_sum"):
             return jnp.concatenate(
                 [ag_recv[slot, j] for j in range(R)], axis=-1

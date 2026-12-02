@@ -276,6 +276,10 @@ class Qwen38PoolGDN(Qwen38GDN):
         ce = cache_exec(ex)
         return not (ex.WIDE or ce.GPR or ce.FUSED)
 
+    def overlaps_ckpts(self, ex: ExecSpec) -> bool:
+        """The checkpoint writes run in the all-reduce's wait (`during_reduce`)."""
+        return self.writes_ckpts(ex) and self.tunables(ex).ckpt_overlap
+
     def states(self, g: Any, ex: ExecSpec) -> list[StateDecl]:
         return []
 
@@ -526,11 +530,36 @@ class Qwen38PoolGDN(Qwen38GDN):
             st["rec_in_recb"] = True
         else:
             st["rec"] = _LayerView(ctx.scr["pg_rec"])
-        if self.writes_ckpts(ctx.ex):
+        if self.overlaps_ckpts(ctx.ex):
+            # written by `during_reduce`; the key must stay set: it also stops the conv
+            # history output DMAs (`conv.py`) and the GDN block's `rec` output copy
+            st["ckpt_out"] = lambda *_: None
+            self._ckpts_owed += 1
+        elif self.writes_ckpts(ctx.ex):
             st["ckpt_out"] = self._write_ckpts
         return super().emit(dataclasses.replace(ctx, ST=st), l, slot)
 
+    def during_reduce(self, ctx: Any, l: Any, slot: Any) -> None:  # noqa: E741
+        """`ckpt_overlap`: the layer's checkpoint writes, off the path to the all-reduce
+        (`recb` / `convb` hold the layer's states until the next GDN layer)."""
+        if not self.overlaps_ckpts(ctx.ex):
+            return
+        self._ckpts_owed -= 1
+        gp = ctx.block_params(self.name)
+        if gp.GCH or "gdn_state" in ctx.skip:
+            return
+        with ctx.sc("gdn_ckpt"):
+            self._write_ckpts(ctx, gp, ctx.stream.sp.block_ord(l, self.name))
+
+    # Trace time: `emit`s under `ckpt_overlap` whose `during_reduce` is not traced yet.
+    _ckpts_owed = 0
+
+    def prologue(self, ctx: Any) -> None:
+        self._ckpts_owed = 0  # per kernel trace (a failed earlier trace may have left some)
+        super().prologue(ctx)
+
     def epilogue(self, ctx: Any) -> None:
+        assert self._ckpts_owed == 0, "ckpt_overlap needs the wrapper's during_reduce"
         if not self.writes_ckpts(ctx.ex):
             super().epilogue(ctx)
             return

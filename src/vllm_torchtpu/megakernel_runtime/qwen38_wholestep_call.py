@@ -245,14 +245,17 @@ def _apply_tile_overrides(t: Tiles, over: dict[str, Any]) -> Tiles:
 
 def head_segment_tiles(B: int) -> Tiles:
     """The head segment calls' tiles (layers before the first QSA layer): `segment_tiles` with
-    the two small-bucket knobs `wholestep_tiles` applies to the whole-step call, both exact
-    (VLLM_TPU_MK_AR_HIER_SMALL, BUCKET_TUNE's rel_fetch and moe.topk_lanes;
-    tests/megakernel/test_qwen38_segment.py checks the head segment bitwise)."""
+    the exact knobs `wholestep_tiles` applies to the whole-step call
+    (VLLM_TPU_MK_AR_HIER_SMALL, BUCKET_TUNE's rel_fetch and moe.topk_lanes,
+    VLLM_TPU_MK_GDN_CKPT_OVERLAP; tests/megakernel/test_qwen38_segment.py checks the
+    head segment bitwise)."""
     t = segment_tiles(B)
     if envs.VLLM_TPU_MK_AR_HIER_SMALL and B <= 8 and t.hier == 2:
         t = dataclasses.replace(t, hier=1)
     if envs.VLLM_TPU_MK_BUCKET_TUNE:
         t = _apply_tile_overrides(t, BUCKET_TUNE.get(B, {}))
+    if envs.VLLM_TPU_MK_GDN_CKPT_OVERLAP:
+        t = t.with_blocks({"gdn": {"ckpt_overlap": True}})
     return t
 
 
@@ -273,6 +276,9 @@ def wholestep_tiles(B: int, max_groups: int = 0) -> Tiles:
     # VLLM_TPU_MK_GDN_HM=0 restores the whole-state update.
     if os.environ.get("VLLM_TPU_MK_GDN_HM", "1") not in ("", "0"):
         t = t.with_blocks({"gdn": {"gdn_head_major": True}})
+    # VLLM_TPU_MK_GDN_CKPT_OVERLAP: GDN checkpoint writes in the AR's wait (exact).
+    if envs.VLLM_TPU_MK_GDN_CKPT_OVERLAP:
+        t = t.with_blocks({"gdn": {"ckpt_overlap": True}})
     # VLLM_TPU_MK_AR_HIER_SMALL: hier=1 up to 8 rows (exact; envs.py).
     if envs.VLLM_TPU_MK_AR_HIER_SMALL and B <= 8 and t.hier == 2:
         t = dataclasses.replace(t, hier=1)

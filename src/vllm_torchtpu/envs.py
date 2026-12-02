@@ -205,6 +205,7 @@ if TYPE_CHECKING:
     VLLM_TPU_MK_QSA_PAIR_SCORE: bool = True
     VLLM_TPU_MK_GDN_STATE_PREFETCH: bool = True
     VLLM_TPU_MK_GDN_CKPT_WRITE: bool = False
+    VLLM_TPU_MK_GDN_CKPT_OVERLAP: bool = False
     VLLM_TPU_MK_WHOLE_L47: bool = False
     VLLM_TPU_MK_WHOLE_L45: bool = False
     VLLM_TPU_HC_PREFILL_UP_T: bool = False
@@ -1447,6 +1448,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # instead of returning them for the checkpoint scatter after the call.
     # Exact: the same pool bytes. Needs the pool donated.
     "VLLM_TPU_MK_GDN_CKPT_WRITE": env_bool("VLLM_TPU_MK_GDN_CKPT_WRITE"),
+    # With VLLM_TPU_MK_GDN_CKPT_WRITE: each GDN layer issues its checkpoint writes while
+    # the layer's all-reduce is in flight instead of before its output projection
+    # (`GDNTunables.ckpt_overlap`). Exact: the same pool bytes, written later.
+    "VLLM_TPU_MK_GDN_CKPT_OVERLAP": env_bool("VLLM_TPU_MK_GDN_CKPT_OVERLAP"),
     # Whole-step megakernel: also run the last QSA layer (model layer 47) in the whole-step
     # call, as a one-layer kernel after layers 3..46, its step tokens written with theirs;
     # the stock L47 attention core and last segment kernel are skipped.

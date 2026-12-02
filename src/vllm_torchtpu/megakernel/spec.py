@@ -227,6 +227,10 @@ class Block:
     def emit(self, ctx: Any, l: Any, slot: Any) -> Any:  # noqa: E741
         raise NotImplementedError
 
+    def during_reduce(self, ctx: Any, l: Any, slot: Any) -> None:  # noqa: E741
+        """Work the wrapping sublayer (`HCSublayer`) runs while the all-reduce of
+        `emit`'s output is in flight (`AllReduceRing.allreduce`'s `overlap`)."""
+
     def epilogue(self, ctx: Any) -> None:
         """Executed once after the main layer loop."""
 

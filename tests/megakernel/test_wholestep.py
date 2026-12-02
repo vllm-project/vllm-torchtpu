@@ -1675,7 +1675,8 @@ def test_pool_gdn_in_kernel_ckpt_writes_match_the_scatter(kb):
     the pool after the kernel's own checkpoint writes == after the kernel's checkpoint
     outputs and `scatter_gdn_ckpts_fast`, byte for byte (written and untouched rows),
     with one request without a prior state and checkpoints to the null block; the
-    residual is unchanged."""
+    residual is unchanged. The same with the writes in the all-reduce's wait
+    (`GDNTunables.ckpt_overlap`)."""
     from jax.sharding import NamedSharding
     from jax.sharding import PartitionSpec as P
 
@@ -1707,11 +1708,13 @@ def test_pool_gdn_in_kernel_ckpt_writes_match_the_scatter(kb):
     )
     as_u8 = functools.partial(jax.lax.bitcast_convert_type, new_dtype=jnp.uint8)
 
-    def run(ckpt_write: bool):
+    def run(ckpt_write: bool, overlap: bool = False):
         spec = wholestep_spec(
             G, R, L=L, qsa=dict(budget=BUDGET), first="qsa", pool_gdn=True,
             gdn_prefetch=True, gdn_ckpt_write=ckpt_write,
         )
+        tiles = _TILES.with_blocks({"gdn": {"ckpt_overlap": overlap}})
+        ex = ExecSpec(R=R, B=2 * T, T=T, ctx=128, interpret=True, tiles=tiles)
         w_mk, states = wi.pack_wholestep(spec, G, ex, d, L)
         pos_mk, hid_mk, w_mk, st_mk = shard_step_inputs(
             mesh, ex, d["inp"].pos, d["inp"].x, w_mk, {}
@@ -1747,6 +1750,9 @@ def test_pool_gdn_in_kernel_ckpt_writes_match_the_scatter(kb):
 
     res0, pool0 = run(False)
     res1, pool1 = run(True)
+    res2, pool2 = run(True, overlap=True)
     assert (pool0 != np.asarray(as_u8(pool))).any()
     np.testing.assert_array_equal(res1, res0)
     np.testing.assert_array_equal(pool1, pool0)
+    np.testing.assert_array_equal(res2, res0)
+    np.testing.assert_array_equal(pool2, pool0)

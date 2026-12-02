@@ -102,6 +102,9 @@ class GDNTunables:
     conv_stage: bool = False  # Stage fused-path conv taps through VMEM `sb`
     # Head-major recurrence (per-head state update; reassociates the sums)
     gdn_head_major: bool = False
+    # In-kernel verify checkpoint writes (`Qwen38PoolGDN.ckpt_write`) traced in the
+    # sublayer all-reduce's wait (`Block.during_reduce`) instead of before `lin_out`
+    ckpt_overlap: bool = False
 
     # `exact`: moving the field keeps hidden states and caches bit-identical
     # (scheduling only); `approx`: changes or may change the arithmetic.
@@ -110,6 +113,7 @@ class GDNTunables:
         "gdn_bufs": "exact",  # state ring depth (scheduling)
         "conv_stage": "approx",  # fused-path conv staging
         "gdn_head_major": "approx",  # head-major state update (reassociates)
+        "ckpt_overlap": "exact",  # same checkpoint bytes, written later (scheduling)
     }
 
 

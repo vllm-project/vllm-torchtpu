@@ -42,6 +42,7 @@ inner block's plan params, layer ordinals and tunables resolve unchanged.
 from __future__ import annotations
 
 import dataclasses
+import functools
 from typing import Any
 
 import jax
@@ -258,13 +259,18 @@ class HCSublayer(Block):
                     y = s.dmatmul(f"{self.name}_hinj", ctx.scr["xb"], 128)
                     self._set_injection(ctx, y)
                 mixed = None
-        part = self.inner.emit(self._inner_ctx(ctx, mixed), l, slot)
+        ictx = self._inner_ctx(ctx, mixed)
+        part = self.inner.emit(ictx, l, slot)
         if part is None:
             return None
+        overlap = functools.partial(self.inner.during_reduce, ictx, l, slot)
         if self.allreduce:
             ring = hc_ring(ctx, self.h)
-            block = ring.unfold(ring.allreduce(self.ar_slot, part, l == 0))
+            block = ring.unfold(
+                ring.allreduce(self.ar_slot, part, l == 0, overlap=overlap)
+            )
         else:
+            overlap()
             block = part
         self._combine(ctx, block)
         return None
