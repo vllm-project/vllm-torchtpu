@@ -2108,8 +2108,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # input builders are keyed on (request pad, token bucket, draft bucket),
     # so request counts whose draft bucket is a fine bucket (e.g. 192 / 224
     # rows at c48) were never warmed and compiled mid-serving at the first
-    # mixed step that reached them. Adds a few request counts to the grid;
-    # warmup only, same programs and tokens.
+    # mixed step that reached them. Adds a few request counts to the grid,
+    # plus one prefill-only step at the full token budget per (request pad,
+    # draft bucket) pair for the seeded builder (several prompt chunks packed
+    # into one budget-sized step). Warmup only, same programs and tokens.
     "TPU_SPEC_WARMUP_FULL_GRID": env_bool("TPU_SPEC_WARMUP_FULL_GRID", default=False),
     # Which sampler variants of the synthetic one-row verify
     # (synthetic_sample_and_assemble[_rng], synthetic_verify_head) warm-up
