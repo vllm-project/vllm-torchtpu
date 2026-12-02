@@ -336,6 +336,24 @@ Startup refuses two-slot checkpoints without the unified KV pool, with the
 megakernel, with mamba blocks shorter than one verify window, and with a GDN
 kernel that has no `two_slot_ckpts_fit` or does not fit the layer's heads.
 
+### Runner input and metadata features
+
+These `SharedFeatures` fields change how `TPUModelRunner` builds a step's
+inputs and attention metadata on the host. Each field leaves every device
+tensor the same as with the field off.
+
+| Field | What it does | Limits |
+|---|---|---|
+| `steady_decode_metadata` | Reuses a steady-decode step's batch-shape host arrays and the `query_start_loc` and rejected-token subtract-index uploads while the step's key repeats (`runner/steady_decode_metadata.py`). | Only single-chunk, prefill-free steps with no request admitted, resumed, preempted or finished. Never with PCP, mrope or LoRA. The first step after any change rebuilds everything. |
+
+CPU unit tests run the on and off paths of each field
+(`tests/runner/test_metadata_shared_features.py`), turned on through
+`model_features.configure` by a test directory listed in `MODEL_DIRECTORIES`
+(`tests/model_features_test_utils.py`). No TPU CI job turns a field
+on until a directory in `MODEL_DIRECTORIES` asks for it. The pull request that
+adds that directory's `shared_features` also runs the directory's TPU tests
+with its fields on.
+
 ## Order and overrides
 
 Model directories run after `register_models()`, in `MODEL_DIRECTORIES` order. A
