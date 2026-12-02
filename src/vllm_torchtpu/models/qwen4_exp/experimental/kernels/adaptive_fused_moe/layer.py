@@ -73,6 +73,8 @@ from vllm_torchtpu.kernels.fused_moe.v2.kernel import (
 # Per-setup options: the model plan's values (plan.KERNEL_OPTIONS),
 # pushed through `configure`; the reference defaults until then.
 _OPTIONS = {
+    "MOE_ADAPTIVE_COMBINE_LANDED": False,
+    "MOE_ADAPTIVE_PREFILL_RUNGS": False,
     "MOE_ADAPTIVE_SKIP_UNROUTED": False,
 }
 
@@ -129,6 +131,7 @@ def _combine_arrivals(
             lane_blocks=lane_blocks,
             wire_dtype=arrivals.dtype,
             out_dtype=out_dtype,
+            landed=_OPTIONS["MOE_ADAPTIVE_COMBINE_LANDED"],
         )
         return combine(arrivals, coef, rows)
     rows_fp8 = arrivals[pos.T.reshape(-1)]  # f8 [K*t, lane blocks, 128]
@@ -451,6 +454,7 @@ def adaptive_fused_moe(
         act_fn=act_fn,
         has_w1_bias=has_w1_bias,
         has_w2_bias=has_w2_bias,
+        prefill_rungs=_OPTIONS["MOE_ADAPTIVE_PREFILL_RUNGS"],
     )
 
     def local_fn(x_l, rank_l, w1_l, w2_l, *scales_gating_biases):

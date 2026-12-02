@@ -114,6 +114,8 @@ def _same(*names: str) -> dict[str, str]:
 
 KERNEL_OPTIONS: dict[str, dict[str, str]] = {
     ".kernels.adaptive_fused_moe.layer": _same(
+        "MOE_ADAPTIVE_COMBINE_LANDED",
+        "MOE_ADAPTIVE_PREFILL_RUNGS",
         "MOE_ADAPTIVE_SKIP_UNROUTED",
     ),
     ".kernels.adaptive_fused_moe.vllm_adapter": _same(
@@ -307,6 +309,30 @@ def value(name: str) -> Any:
         return _features[name]
     except KeyError:
         raise KeyError(f"no Qwen3.8-Flash plan feature {name!r}") from None
+
+
+# Shared default-off features (`vllm_torchtpu.model_features`) this model
+# turns on: shared name -> plan feature.
+SHARED_FEATURES: dict[str, str] = {
+    "segment_tokenize": "VLLM_TPU_SEGMENT_TOKENIZE",
+    "reasoning_count_skip_tools": "VLLM_TPU_REASONING_COUNT_SKIP_TOOLS",
+    "kv_coord_tail_scan": "VLLM_TPU_KV_COORD_TAIL_SCAN",
+    "kv_coord_group_replay": "VLLM_TPU_KV_COORD_GROUP_REPLAY",
+    "paw_skip_full": "VLLM_TPU_PAW_SKIP_FULL",
+    "qsa_dcp_fine_prefix": "VLLM_TPU_QSA_DCP_FINE_PREFIX",
+    "qsa_dcp_fine_prefix_seq_tail": "VLLM_TPU_QSA_DCP_FINE_PREFIX_SEQ_TAIL",
+    "split_direct_call": "VLLM_TPU_SPLIT_DIRECT_CALL",
+    "kv_budget_pin_tolerance": "VLLM_TPU_KV_BUDGET_PIN_TOLERANCE",
+    "envs_freeze": "VLLM_TPU_ENVS_FREEZE",
+    "gil_switch_interval_us": "VLLM_TPU_GIL_SWITCH_INTERVAL_US",
+}
+
+
+def shared_features(vllm_config: Any) -> dict[str, Any]:
+    """The shared features this config's profile serves
+    (`vllm_torchtpu.model_features`); needs no bind, so any process can ask."""
+    feats = features(resolve_plan(vllm_config), vllm_config)
+    return {shared: feats[name] for shared, name in SHARED_FEATURES.items()}
 
 
 def compile_key_factors(vllm_config: Any = None) -> dict[str, Any]:
