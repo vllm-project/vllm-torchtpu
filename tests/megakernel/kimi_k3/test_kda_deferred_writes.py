@@ -24,7 +24,8 @@ pytestmark = pytest.mark.cpu_test
 
 
 @pytest.mark.parametrize(
-    "period,count,buffers", [(2, 2, 4), (3, 2, 4), (2, 1, 3), (4, 1, 3), (4, 0, 3)]
+    "period,count,buffers",
+    [(2, 2, 4), (3, 2, 4), (2, 1, 3), (4, 1, 3), (4, 0, 3), (6, 1, 3), (8, 1, 3)],
 )
 def test_deferred_writes_keep_each_slot_ordered(monkeypatch, period, count, buffers):
     """The rolled two-shard schedule with recorded copies: every write starts once,

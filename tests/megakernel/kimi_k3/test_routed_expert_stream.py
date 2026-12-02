@@ -212,6 +212,79 @@ def test_early_setup_keeps_the_bits(monkeypatch, precopy_max):
         np.testing.assert_array_equal(early, base)
 
 
+@pytest.mark.parametrize("m", [72, 192, 256])
+def test_token_table_lists_each_experts_tokens(m):
+    """The gathered path's token table: row k of expert e its k-th smallest token,
+    row m its count, with experts of none to tens of tokens and both halves of the
+    batch above 128 tokens."""
+    import jax
+    import jax.numpy as jnp
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import routed_expert_stream as stream
+
+    experts, rows = stream.EXPERTS, stream._token_rows(m)
+
+    def kernel(selections, probabilities, counts, totals, tokens, weights):
+        remaining, counts_row = stream._expert_counts(
+            m,
+            selections[...],
+            probabilities[...],
+            counts[...][:, 0],
+            totals[...][:, 0],
+            weights,
+        )
+        stream._expert_tables(m, remaining, counts_row, tokens)
+
+    rng = np.random.default_rng(m)
+    hot = rng.choice(experts, 4, replace=False)
+    selections = rng.integers(0, experts, (m, SELECTIONS)).astype(np.int32)
+    for t in range(m):
+        selections[t, :4] = rng.choice(np.concatenate([hot, rng.choice(experts, 4)]), 4)
+    counts = rng.integers(0, 9, (m, 1)).astype(np.int32)
+    probabilities = rng.random((m, SELECTIONS)).astype(np.float32)
+    totals = probabilities.sum(1, keepdims=True)
+    tokens, _ = pl.pallas_call(
+        kernel,
+        out_shape=[
+            jax.ShapeDtypeStruct((rows, 128), jnp.int32),
+            jax.ShapeDtypeStruct((experts, 128 * -(-m // 128)), jnp.float32),
+        ],
+        interpret=pltpu.InterpretParams(),
+    )(selections, probabilities, counts, totals)
+    tokens = np.asarray(tokens)
+    for e in range(experts):
+        picked = [t for t in range(m) if e in selections[t, : counts[t, 0]]]
+        assert tokens[m, e] == len(picked)
+        assert tokens[: len(picked), e].tolist() == picked
+
+
+@pytest.mark.parametrize("touched", [0, 1, 37, 112])
+def test_visit_list_holds_the_touched_experts(touched):
+    """The gathered path's vector visit list: the experts with tokens in ascending id,
+    then zeros (a valid id after the last visit), and their number."""
+    import jax
+    import jax.numpy as jnp
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+
+    from vllm_torchtpu.megakernel.kimi_k3.kernels import routed_expert_stream as stream
+
+    rng = np.random.default_rng(touched)
+    ids = np.sort(rng.choice(stream.EXPERTS, touched, replace=False))
+    counts = np.zeros((1, 128), np.int32)
+    counts[0, ids] = rng.integers(1, 9, touched)
+    table = pl.pallas_call(
+        lambda counts_row, table: stream._visit_list_vector(counts_row[...], table),
+        out_shape=jax.ShapeDtypeStruct((8, 128), jnp.int32),
+        interpret=pltpu.InterpretParams(),
+    )(counts)
+    table = np.asarray(table)
+    assert table[3].tolist() == [*ids.tolist(), *[0] * (128 - touched)]
+    assert (table[5] == touched).all()
+
+
 @pytest.mark.parametrize("m", [64, 96, 128])
 def test_group_order_sorts_groups_by_their_last_expert(m):
     """final_groups' order: every 4-token group once, by the last local expert

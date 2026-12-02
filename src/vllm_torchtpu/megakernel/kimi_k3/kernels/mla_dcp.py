@@ -397,8 +397,9 @@ def query_wire_shape(batch, group=GROUP, heads=HEADS_PER_RANK):
     return (batch // chunk, group, packet_layout(batch, heads)[0] * chunk, LANES)
 
 
-# Partial-output ring slots of a chunked call with queries ahead (:func:`queries_ahead`): a chunk merges half of them
-# later in the chunk loop, so each rank runs that many chunks ahead of the slowest peer before it waits.
+# Partial-output ring slots of a chunked call with queries ahead (:func:`queries_ahead`) or with query wires at
+# KernelConfig.dcp_query_wire_deep_ring_shapes: a chunk merges half of them later in the chunk loop, so each rank runs
+# that many chunks ahead of the slowest peer before it waits.
 QUERIES_AHEAD_COMBINE_SLOTS = 6
 
 
@@ -453,6 +454,8 @@ def persistent_scratch(batch, group=GROUP, heads=HEADS_PER_RANK, *,
         # (Twice the chunks already defer every merge past the loop.)
         query_ring, combine_ring = ((batch // chunk, min(QUERIES_AHEAD_COMBINE_SLOTS, 2 * (batch // chunk))) if ahead
                                     else (ring, ring))
+        if query_wires and (batch * 2 // sequence_rows, sequence_rows) in _config().dcp_query_wire_deep_ring_shapes:
+            combine_ring = QUERIES_AHEAD_COMBINE_SLOTS
         queries = (tpu.VMEM((query_ring, group, query_wire_rows(heads, chunk), 128), jnp.bfloat16)
                    if query_wire_tiles and query_dtype == jnp.bfloat16
                    else tpu.VMEM((query_ring, group, rows, LANES), query_dtype))
@@ -486,6 +489,8 @@ def persistent_scratch(batch, group=GROUP, heads=HEADS_PER_RANK, *,
     )
 
 
+# persistent_scratch's VMEM buffers, ahead of its semaphores.
+PERSISTENT_BUFFERS = 3
 PERSISTENT_NAMES = ("dcp gathered queries", "dcp send packets", "dcp received packets",
                     "dcp gather semaphores", "dcp combine semaphores")
 
@@ -2970,26 +2975,19 @@ def _merge_partials(partials, lse, new_score, new_rows, new_selected=None):
             + new_weight * new_rows[:, :LATENT]) / (jnp.sum(weights, axis=0) + new_weight)
 
 
-def _peer_merge_factors(vectors, top, group):
-    """Every peer's factors of the online log-sum-exp merge at once: ``vectors`` [group, 128] the peers'
-    log-sum-exps (peer p's row r at [p, r]), ``top`` [rows, 1] the merge's starting maximum. Returns ``keeps`` and
-    ``weights`` [rows, 128], lane p holding exp(m_{p-1} - m_p) and exp(lse_p - m_p) for the running maximum
-    m_p = max(top, lse_0 .. lse_p): the factors a peer-by-peer fold computes, bit for bit (a maximum is exact in any
-    order), but off its serial chain."""
-    rows = top.shape[0]
-    peer = jax.lax.broadcasted_iota(jnp.int32, vectors.shape, 0)
-    inclusive = exclusive = jnp.full(vectors.shape, -jnp.inf, jnp.float32)
-    for q in range(group):
-        lse = jnp.broadcast_to(vectors[q:q + 1], vectors.shape)
-        inclusive = jnp.maximum(inclusive, jnp.where(peer >= q, lse, -jnp.inf))
-        exclusive = jnp.maximum(exclusive, jnp.where(peer > q, lse, -jnp.inf))
-
-    def by_lanes(per_peer):  # [group, 128] -> [rows, 128]: peer p at lane p
-        padded = jnp.concatenate([per_peer, jnp.zeros((128 - group, 128), jnp.float32)], axis=0)
-        return jnp.transpose(padded)[:rows]
-
-    maxima = jnp.maximum(by_lanes(inclusive), top)
-    return jnp.exp(jnp.maximum(by_lanes(exclusive), top) - maxima), jnp.exp(by_lanes(vectors) - maxima)
+def _peer_merge_factor(lse_row, maximum):
+    """One peer's factors of the online log-sum-exp merge: ``lse_row`` [1, 128] its log-sum-exps (row r's high part
+    at lane r, low part at lane 64 + r), ``maximum`` [rows, 1] the running maximum over the merge's start and the
+    earlier peers. Returns exp(m_{p-1} - m_p), exp(lse_p - m_p) and m_p, as a peer-by-peer fold computes them. Row
+    r's lse is one lane reduction of its two parts (the other terms are zeros, so the sum is exact), which leaves
+    each row's lane-broadcast factor ready for the multiply-adds without a transpose or lane broadcasts."""
+    rows = maximum.shape[0]
+    row = jax.lax.broadcasted_iota(jnp.int32, (rows, 128), 0)
+    lane = jax.lax.broadcasted_iota(jnp.int32, (rows, 128), 1)
+    parts = (lane == row) | (lane == row + 64)
+    lse = jnp.sum(jnp.where(parts, lse_row.astype(jnp.float32), 0.0), axis=1, keepdims=True)
+    new_maximum = jnp.maximum(maximum, lse)
+    return jnp.exp(maximum - new_maximum), jnp.exp(lse - new_maximum), new_maximum
 
 
 def _merge_received(received, own_rows, new_rows, group, *, unroll=1, new_selected=None, columns=False,
@@ -2999,11 +2997,11 @@ def _merge_received(received, own_rows, new_rows, group, *, unroll=1, new_select
     with the new token (``own_rows`` the rows' queries, ``new_rows`` its
     latent per head slot): [rows, 512]. Row and lse-row packets fold online
     over the peers in a loop (``unroll`` peers a step), so few peers' [rows, 640]
-    are live at a time (bounds register pressure). Column packets take every
-    peer's merge factors first (:func:`_peer_merge_factors`), so their unrolled
-    fold over the peers is a chain of multiply-adds. ``new_selected`` ([rows, 1] bool, Kimi-K3.1):
-    the new token only where set. ``first_rows``: column packets hold the
-    columns of their first ``first_rows`` rows, then those of the rest."""
+    are live at a time (bounds register pressure). Column packets fold every
+    peer unrolled, its factors from its lse row (:func:`_peer_merge_factor`).
+    ``new_selected`` ([rows, 1] bool, Kimi-K3.1): the new token only where set.
+    ``first_rows``: column packets hold the columns of their first
+    ``first_rows`` rows, then those of the rest."""
     top = jnp.sum(own_rows * new_rows, axis=1, keepdims=True)  # [rows, 1]: the new token's score
     accumulator = new_rows[:, :LATENT]
     denominator = jnp.ones_like(top)
@@ -3021,12 +3019,11 @@ def _merge_received(received, own_rows, new_rows, group, *, unroll=1, new_select
              for first, end in ((0, first_rows), (first_rows, rows))], axis=0)
 
     if columns:
-        vectors = received[:, pl.ds(LATENT // 128 * rows, 1), :].reshape(group, 128).astype(jnp.float32)
-        keeps, weights = _peer_merge_factors(vectors + tpu.roll(vectors, 64, 1), top, group)
+        maximum = top
         for peer in range(group):
+            keep, weight, maximum = _peer_merge_factor(received[peer, pl.ds(LATENT // 128 * rows, 1), :], maximum)
             partial = jnp.concatenate(
                 [column_rows(peer, column).astype(jnp.float32) for column in range(LATENT // 128)], axis=1)
-            keep, weight = keeps[:, peer:peer + 1], weights[:, peer:peer + 1]
             accumulator = accumulator * keep + weight * partial
             denominator = denominator * keep + weight
         return accumulator / denominator
@@ -3209,7 +3206,7 @@ def _attend_chunked(self, queries, new_latents, between, *, keys=None, key_valid
     ``(L C + c) % R``). A query for chunk q leaves only after chunk q - R has
     merged: every peer has then sent that chunk's partials, so it has read the
     slot's queries. With query wires (``DcpWorkspace.query_wires``) every
-    query leaves before the score, and the merge of chunk c - 2 in iteration c
+    query leaves before the score, and the merge of chunk c - R / 2 in iteration c
     is what keeps a peer's partials out of a ring slot not yet merged; with
     ``queries_ahead`` the same, from a VMEM query slot a chunk. The
     chunk loop is rolled, so code and spills stay O(1) in the batch."""
@@ -3237,16 +3234,17 @@ def _attend_chunked(self, queries, new_latents, between, *, keys=None, key_valid
         raise ValueError("the combine packet by columns is the one-stage combine's")
     # The two-stage combine sends a chunk's merged partials a chunk later:
     # queries one chunk ahead leave its final merge three chunks behind.
-    lookahead = ring_slots - ring_slots // 2 if ahead else ring_slots - 2 if ring_slots >= 4 and not hier else 1
+    lookahead = (ring_slots - ring_slots // 2 if ahead or wires is not None
+                 else ring_slots - 2 if ring_slots >= 4 and not hier else 1)
     # Chunks merged after the loop: the last ring_slots (whose slots no later query of the call reuses) or only
     # the ones the loop's merges have not reached.
     tail_merges = not hier and not ahead and self._dp2_shape() in _config().dcp_tail_merge_shapes
     if wires is not None and (tail_merges or hier or not self.query_relay or ws.gathered.dtype != jnp.uint8
-                              or ring_slots != 4):
-        # With no query sent in the loop, its merge of chunk c - 2 in iteration c is what holds a peer's partials of
-        # chunk c out of a ring slot not yet merged, which takes four slots.
+                              or ring_slots < 4 or ring_slots % 2):
+        # With no query sent in the loop, its merge of chunk c - R / 2 in iteration c is what holds a peer's partials
+        # of chunk c out of a ring slot not yet merged, as with queries ahead.
         raise ValueError("query wires take relayed FP8 query packets and the one-stage loop's merges (no tail merges) "
-                         "of four ring slots")
+                         "of an even count of four or more ring slots")
     deferred = ring_slots if tail_merges else ring_slots - lookahead
     self._lane_major = hier
     if hier:
@@ -3722,6 +3720,9 @@ def _attend_chunked(self, queries, new_latents, between, *, keys=None, key_valid
         return needed
 
     first_lists_before_loop = defer_lists and self._dp2_shape() in _config().dcp_first_lists_before_loop_shapes
+    # Query wires: a chunk's staging starts once the chunk before it built its queries, not after its attention
+    # (KernelConfig.dcp_query_wire_early_stage_shapes).
+    early_stage = wires is not None and self._dp2_shape() in _config().dcp_query_wire_early_stage_shapes
     late_list_wait = defer_lists and self._dp2_shape() in _config().dsa_gather_late_copy_wait_shapes
     if late_list_wait and not first_lists_before_loop:
         raise ValueError("late list copy waits take chunk 0's lists before the loop "
@@ -3779,15 +3780,25 @@ def _attend_chunked(self, queries, new_latents, between, *, keys=None, key_valid
             with self._scope("gather_wait"):
                 if wires is None or "gather" in self.skip:
                     wait_gather(c)
-                else:  # chunk c's staging started at the end of iteration c - 1
+                else:  # chunk c's staging started in iteration c - 1 (stage_next)
                     pl.when(c == 0)(lambda: wait_gather(0))
                     finish_stage(c)
 
         if late_list_wait:  # before the attention's prefetches read the lists built above
             self.index.wait_lists(built, needed)
+
+        def stage_next():  # chunk c + 1's packets are in by now: start their staging (finish_stage(c + 1))
+            with self._scope("gather_wait"):
+                wait_gather(c + 1)
+
         local_scope = self._scope("local")
         local_scope.__enter__()
         pl.when(in_loop(c))(lambda: build_queries(c))
+        if early_stage:  # chunk c's queries left the staging slot: chunk c + 1's staging crosses under its attention
+            local_scope.__exit__(None, None, None)
+            pl.when(c + 1 < live)(stage_next)
+            local_scope = self._scope("local")
+            local_scope.__enter__()
         ws.maximum[...] = jnp.full(ws.maximum.shape, self._initial_maximum(), jnp.float32)
         ws.denominator[...] = jnp.zeros(ws.denominator.shape, jnp.float32)
         ws.accumulator[...] = jnp.zeros(ws.accumulator.shape, jnp.float32)
@@ -3839,12 +3850,8 @@ def _attend_chunked(self, queries, new_latents, between, *, keys=None, key_valid
                 self._pack_partials(0, 0 if "pack" in self.skip else chunk, send=send_buffer(c))
                 send_partials(c)
 
-        if wires is not None:
-            # The next chunk's packets are in by now; their staging crosses under its merge of chunk c - 1.
-            @pl.when(c + 1 < live)
-            def stage_next():
-                with self._scope("gather_wait"):
-                    wait_gather(c + 1)
+        if wires is not None and not early_stage:  # the staging crosses under the next iteration's merge
+            pl.when(c + 1 < live)(stage_next)
 
         if hier:
             @pl.when(c >= 1)

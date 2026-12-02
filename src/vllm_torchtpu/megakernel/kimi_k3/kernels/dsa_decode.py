@@ -121,6 +121,9 @@ VERIFY_FETCH_ROWS = 2
 # Rows a trip of the chunked calls' field read (IndexScorer.receive_fields): each row's gathers and stores are a
 # dependent chain, so rows of one trip overlap.
 FIELD_READ_UNROLL = 4
+# Verify sequences whose fields a carried scoring step decodes for the steps after it
+# (KernelConfig.dsa_fields_in_score_shapes; IndexScorer._score_items): a step's 16 items are about one sequence's pages.
+FIELD_STEP_SEQUENCES = 1
 FIELD_SLOTS = 8  # the fields buffer's rows a batch row: one FP32 tile (packet head slots are at most 4)
 BF16_FIELD_LANE = 64  # of the packet's fifth lane tile: BF16 packet lanes 576:640
 FP8_FIELD_LANE = 72  # uint8 packet lanes 584:640; 576:584 keep the latent query's scale bytes
@@ -660,6 +663,34 @@ def _butterfly(partials):
     return out
 
 
+def _pair_rows(partials):
+    """A four-row sequence's :func:`_head_partials` ``p0 .. p3`` two to a
+    vreg: :func:`_butterfly`'s first stage (sublanes ``s`` and ``s ^ 4``
+    summed) of ``p0`` / ``p2`` on sublanes 0-3 and of ``p1`` / ``p3`` on 4-7,
+    so the later stages (:func:`_paired_sums`) reduce two rows at once."""
+    low = jax.lax.broadcasted_iota(jnp.int32, (8, 128), 0) < 4
+    return tuple(jnp.where(low, a, b) + pltpu.roll(jnp.where(low, b, a), 4, 0)
+                 for a, b in ((partials[0], partials[1]), (partials[2], partials[3])))
+
+
+def _paired_sums(pairs):
+    """``[8, 128]``: on sublane ``s`` the total of row ``s % 4`` from
+    :func:`_pair_rows`' ``pairs``, the bits :func:`_butterfly` gives
+    ``partials[s % 4]``: each total is ``(t[a] + t[a ^ 2]) + (t[a ^ 1] + t[a ^
+    3])`` of the first stage's ``t``, the rolls-of-2-and-1 sums, in the same
+    order. The second stage leaves each row's two halves on sublanes 2-3 (or
+    6-7) of its pair, the halves are merged into one vreg and the third stage
+    leaves rows 3, 0, 2, 1 on sublanes 1, 3, 5, 7; one sublane gather spreads
+    them."""
+    sublane = jax.lax.broadcasted_iota(jnp.int32, (8, 128), 0)
+    first, second = (x + pltpu.roll(x, 2, 0) for x in pairs)
+    merged = jnp.where(sublane % 4 >= 2, first, pltpu.roll(second, 2, 0))
+    totals = merged + pltpu.roll(merged, 1, 0)
+    quarter = sublane % 4
+    source = jnp.where(quarter == 0, 3, jnp.where(quarter == 1, 7, jnp.where(quarter == 2, 5, 1)))
+    return jnp.take_along_axis(totals, source, axis=0, mode="promise_in_bounds", wrap_negative_indices=False)
+
+
 def _on_sublanes(values, sublanes):
     """``[8, 128]`` with ``values[j]`` (a tile or a scalar) on sublane
     ``sublanes[j]`` (traced, distinct); the other sublanes are ``values[-1]``'s."""
@@ -817,6 +848,12 @@ class IndexScorer:
             if scratch.cursor.shape[0] < self.entry_at + 2 + batch:
                 raise ValueError(f"the carried fetch needs {self.entry_at + 2 + batch} cursor entries, not "
                                  f"{scratch.cursor.shape[0]} (scoped_scratch with the ring's slots)")
+        # KernelConfig.dsa_fields_in_score_shapes: receive_fields only waits; _score_items decodes the fields.
+        self.fields_in_score = (self.carry and self.select_rows == batch and not self.packet_fields
+                                and not field_packed(batch, sequence_rows, group, heads)
+                                and "index_off" not in self.skip
+                                and (compile_size(batch, sequence_rows), sequence_rows)
+                                in _config().dsa_fields_in_score_shapes)
 
     def _debug_copy(self, outputs, name, source):
         return pltpu.make_async_copy(source, outputs[name].at[self.layer],
@@ -907,8 +944,9 @@ class IndexScorer:
         """Chunked batches: wait for every peer's field packet and for this
         rank's to have left, then read every member's fields of each row (a
         loop of ``FIELD_READ_UNROLL`` rows a trip) into the scorer's queries and weights (when
-        active). A peer sends a layer's packet only after this rank's previous
-        layer combined with it, so slots and semaphore counts never mix."""
+        active; with :attr:`fields_in_score` :meth:`_score_items` reads them). A peer sends a
+        layer's packet only after this rank's previous layer combined with it, so slots and
+        semaphore counts never mix."""
         inbox, semaphores = self.s.field_inbox, self.s.field_semaphores
         members = self.group
 
@@ -959,18 +997,30 @@ class IndexScorer:
                     read_rows(True)
                     return
 
-                @pl.loop(0, self.batch, unroll=FIELD_READ_UNROLL)
-                def row(r):
-                    # head k of member m is query k members + m (TP32 rank order)
-                    heads = [read_field_packet(inbox[:, pl.ds(k * self.batch + r if k else r, 1), :].reshape(members, 128))
-                             for k in range(self.heads)]
-                    if self.heads == 1:
-                        values, weight = heads[0]
-                    else:
-                        values = jnp.concatenate([head[0] for head in heads], axis=0)
-                        weight = jnp.concatenate([head[1] for head in heads], axis=0)
-                    self.s.queries[r] = values.astype(jnp.bfloat16)
-                    self.s.weights[r] = weight
+                if not self.fields_in_score:
+                    @pl.loop(0, self.batch, unroll=FIELD_READ_UNROLL)
+                    def row(r):
+                        self._store_fields(r, self._read_fields(r))
+
+    def _read_fields(self, row):
+        """Row ``row``'s every member's fields from the field inbox (:meth:`receive_fields`), ``(values, weight)``
+        ``[heads members, 128]``: each head's member packets by one strided load."""
+        inbox = self.s.field_inbox
+        members, stride = inbox.shape[0], inbox.shape[1]
+        flat = inbox.reshape(members * stride, 128)
+        # head k of member m is query k members + m (TP32 rank order)
+        heads = [read_field_packet(flat[pl.ds(k * self.batch + row, members, stride=stride), :])
+                 for k in range(self.heads)]
+        if self.heads == 1:
+            return heads[0]
+        return (jnp.concatenate([head[0] for head in heads], axis=0),
+                jnp.concatenate([head[1] for head in heads], axis=0))
+
+    def _store_fields(self, row, fields):
+        """Store :meth:`_read_fields`' ``fields`` as row ``row``'s queries and weights."""
+        values, weight = fields
+        self.s.queries[row] = values.astype(jnp.bfloat16)
+        self.s.weights[row] = weight
 
     def send_packet(self, dest, own, first, rows):
         """Store this rank's query packet ``own`` (``[slots rows, 640]`` FP32,
@@ -1479,11 +1529,14 @@ class IndexScorer:
         as :meth:`_score_row`'s page loop does (the same arithmetic, so the same
         bits) and stores them last (masked to the item's rows). Items past the
         call's last score stale bytes and store nothing; the new tokens follow
-        (:meth:`_score_new_tokens`)."""
+        (:meth:`_score_new_tokens`). With :attr:`fields_in_score` a step first decodes
+        the fields of its sequences that no step before it did, and the next
+        ``FIELD_STEP_SEQUENCES`` sequences' under its dots; the rest follow the loop."""
         s, tokens, W, U, parts = self.s, self.page_tokens, self.sequence_rows, self.units, self.parts
         chunks = tokens // 128
         # A row's total on the sublanes of its parts (the one sequence's rows at 2 r and 2 r + 1 when two a row).
         sublane_rows = [r // parts if parts > 1 else r % W for r in range(8)]
+        paired = sublane_rows == [0, 1, 2, 3] * 2  # four-row sequences: two rows a vreg (_pair_rows)
         dots, store = "index_dots" not in self.skip, "index_store" not in self.skip
         sublane = jax.lax.broadcasted_iota(jnp.int32, (8, 128), 0)
         lane = jax.lax.broadcasted_iota(jnp.int32, (8, 128), 1)
@@ -1504,10 +1557,22 @@ class IndexScorer:
         # The carried fetch: the step's first ring slot in the loop carry (one remainder a call, then increments).
         slot0 = (jax.lax.rem(item_lo.astype(jnp.uint32), jnp.uint32(self.ring_count)).astype(jnp.int32)
                  if self.carry else jnp.int32(0))
+        if self.fields_in_score:  # the scoring position of the next sequence whose fields are decoded, in the carry
+            def decode(at):  # the fields of every row of the sequence at scoring position at
+                for j in range(W):
+                    self._store_fields(self._row_at(at) + j, self._read_fields(self._row_at(at) + j))
+                return at + W
 
-        @functools.partial(jax.lax.fori_loop, 0, (item_hi - item_lo + U - 1) // U, init_val=slot0)
-        def step(b, slot0):
+            def decode_through(at, item):  # from position at, every sequence whose first item is at most item
+                return jax.lax.while_loop(lambda at: (at < last) & (s.starts[self._row_at(at)] <= item), decode, at)
+
+        @functools.partial(jax.lax.fori_loop, 0, (item_hi - item_lo + U - 1) // U,
+                           init_val=(slot0, first) if self.fields_in_score else slot0)
+        def step(b, carry):
+            slot0, decoded = carry if self.fields_in_score else (carry, None)
             base = item_lo + U * b
+            if self.fields_in_score:  # the step's sequences: decoded by the steps before it but at the first
+                decoded = decode_through(decoded, jnp.minimum(base + U, item_hi) - 1)
             if self.carry:  # rows and pages: read with each slot after the waits, not held across them in spills
                 items = [(base + k < item_hi, None, None, slot)
                          for k, slot in enumerate(self._step_slots(slot0, rows == self.batch))]
@@ -1550,6 +1615,10 @@ class IndexScorer:
                 # k < n <= min(base + units, item_hi) - base, so item k is in the call and waited on above.
                 if self.carry:  # the item's slot is read: the page it takes next may start
                     fetch(k)
+            ahead = []  # the next sequences' fields (the last one's again once every one is decoded)
+            for i in range(FIELD_STEP_SEQUENCES if self.fields_in_score else 0):
+                head = self._row_at(jnp.minimum(decoded + W * i, last - W))
+                ahead += [(head + j, self._read_fields(head + j)) for j in range(W)]
             out = []  # (target planes, chunk, value, store mask)
             for (valid, *_), (row, page, exponents, keys, stacked, weights, lengths) in zip(items, reads, strict=True):
                 if parts == 1:
@@ -1577,18 +1646,26 @@ class IndexScorer:
                         assert page_logits is not None and weights is not None and exponents is not None
                         logits = page_logits[:, 128 * c:128 * (c + 1)]
                         partials = _head_partials(logits, [weights[j] for j in range(W)])
-                        sums = _butterfly([partials[r] for r in sublane_rows])
+                        sums = (_paired_sums(_pair_rows(partials)) if paired
+                                else _butterfly([partials[r] for r in sublane_rows]))
                         value = jnp.where(chunk_lanes[c] < limits, sums * _scale(exponents[c:c + 1]), -jnp.inf)
                     else:
                         value = jnp.full((8, 128), -jnp.inf, jnp.float32)
                     out.append((planes, c, value, keep))
+            for row, fields in ahead:
+                self._store_fields(row, fields)
             if store:
                 for planes, c, value, keep in out:
                     pltpu.store(planes.at[c], value, mask=keep)
             if self.carry:
                 rest()
-                return jnp.where(slot0 + U >= self.ring_count, slot0 + U - self.ring_count, slot0 + U)
+                slot0 = jnp.where(slot0 + U >= self.ring_count, slot0 + U - self.ring_count, slot0 + U)
+            if self.fields_in_score:
+                return slot0, jnp.minimum(decoded + W * FIELD_STEP_SEQUENCES, last)
             return slot0
+
+        if self.fields_in_score:  # the sequences no item reached (and every one when no step ran)
+            jax.lax.while_loop(lambda at: at < last, decode, step[1])
 
     def _groups_new_tokens(self, rows: int) -> bool:
         """Whether a call of ``rows`` rows scores its new tokens per group of

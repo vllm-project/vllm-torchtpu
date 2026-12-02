@@ -89,6 +89,7 @@ TILE = 8  # token rows of one pass
 PAIR = 2 * TILE  # token rows of a paired pass (``sixteen_rows``)
 TRIPLE = 3 * TILE  # token rows of a hot expert's last pass when its count of ``TILE``-row passes is odd (``_stream``'s ``triple_passes``)
 KS = K // 128  # 128-lane tiles of the latent
+LATENT_Q_ROWS = -(-KS // 32) * 32  # rows of a token's quantized latent in the stream: KS padded to whole (32, 128) FP8 tiles
 BLOCK = 32  # MXFP4 scale block
 PRECOPY_MAX = 64  # largest M of the precopy variant (above: gather, which fits the VMEM of M = 128)
 DOT_BLOCK = 2048  # contraction chunk of one dot sequence
@@ -102,10 +103,11 @@ STAGE_NEXT_ROWS = True  # gathered path: the next visit's first pass operands ar
 EARLY_START_ROWS = 1  # the M whose first expert loads the caller starts early (see :func:`_stream_single`)
 COMPACT_ORDER_ROW = 6  # the compact tables' rows 6 and 7 (spare) hold final_groups' order (see :func:`_group_order`)
 ROW_PACK_ROWS = (1, 2)  # live rows of a gathered single-pass visit run by :func:`_block_dot_rows` (4 rows: VALU bound, slower than TILE)
-ROW_PACK_MAX_M = 192  # largest M of ROW_PACK_ROWS; above it WIDE_ROW_PACK_ROWS
-WIDE_ROW_PACK_ROWS = (1,)  # at 256 rows every pass form is hot: with the TRIPLE pass, a 2-row body too makes the visit loop too large
+ROW_PACK_MAX_M = 128  # largest M of ROW_PACK_ROWS; above it WIDE_ROW_PACK_ROWS
+WIDE_ROW_PACK_ROWS = (1,)  # at 192 and 256 rows every pass form is hot: with the TRIPLE pass, a 2-row body too makes the visit loop too large
 ROW_STAGE_SLOTS = 2  # alternating store regions of :func:`_block_dot_rows`'s packed partials, so a dot's stores do not wait on the last one's loads
 LEAD_LOADS = 1  # early setup: ring loads started from the count row, before the expert tables are built; the others after the visit order
+# (the direct path: after the latent's stage-3 forward, their experts from the count row too)
 NARROW_ROWS = 2  # largest visit of the narrow pass (``KernelConfig.routed_expert_narrow_shapes``, :func:`_narrow_block_dot`)
 NARROW_TILE = 256  # contraction width of one narrow dot
 NARROW_GROUPS = NARROW_TILE // 32  # blocks of a narrow dot: one per sublane of a row's partial
@@ -140,6 +142,14 @@ def _quantize(x):
     scale = amax / 448.0
     scale = jnp.where(scale == 0, 1.0, scale)
     return (x / scale).clip(-448.0, 448.0).astype(FP8), scale
+
+
+def _token_tiles(q):
+    """``[n, K]`` FP8 rows as ``[n, LATENT_Q_ROWS, 128]``, zero padded: a reshape of whole FP8 tiles moves no sublanes."""
+    n = q.shape[0]
+    if LATENT_Q_ROWS > KS:
+        q = jnp.concatenate([q, jnp.zeros((n, (LATENT_Q_ROWS - KS) * 128), FP8)], axis=1)
+    return q.reshape(n, LATENT_Q_ROWS, 128)
 
 
 def _gated_activation(gate, value):
@@ -265,7 +275,7 @@ def _narrow_block_dot(act, packed, scales, k, n, *, first_block=0, scale_words=N
     return acc[:, 0]
 
 
-def _block_dot_rows(act, packed, scale_tile, k, n, *, adt, stage, first_block=0):
+def _block_dot_rows(act, packed, scale_tile, k, n, *, adt, stage, first_block=0, row_tiles=False):
     """:func:`_block_dot` of ``r = act.shape[0]`` (``ROW_PACK_ROWS``) rows: the same block products, scaled by the same multipliers and
     summed in the same block order, without the padding rows' work.
 
@@ -281,6 +291,9 @@ def _block_dot_rows(act, packed, scale_tile, k, n, *, adt, stage, first_block=0)
       Stored with stride 4: a stride-8 store spans eight tiles and issues as two stores, a stride-4 one as one.
 
     ``stage``: ``ROW_STAGE_SLOTS`` f32 refs ``[64, 128]``, the dots' store regions in turn.
+
+    ``row_tiles``: the result as ``[r, n / 128, 128]``, row ``j``'s column tile ``c`` in sublane ``c`` (``_stream``'s ``pass_out`` layout),
+    taken straight from the accumulators, whose sublanes already hold column tiles; otherwise ``[r, n]``.
     """
     r = act.shape[0]
     assert r in (1, 2, 4), r
@@ -346,6 +359,11 @@ def _block_dot_rows(act, packed, scale_tile, k, n, *, adt, stage, first_block=0)
                     region[pl.ds(32 * h + slot_of(cl, 2 * p), 8, stride=4), :] = part[16 * p + 8 * h : 16 * p + 8 * h + 8, cols] * scales
         for bi in range(nb):  # stage sublanes past the chunk's slots add stale rows, which the result drops
             accs[ci] = accs[ci] + region[pl.ds(8 * (slot + bi), 8), :]
+    if row_tiles:  # row j's column tiles of a chunk are its sublanes slot_of(0, j) .. slot_of(group - 1, j)
+        assert r in (1, 2), r  # (at r = 4 they interleave)
+        return jnp.stack(
+            [jnp.concatenate([acc[slot_of(0, j) : slot_of(0, j) + group] for acc in accs], axis=0)[:ntiles] for j in range(r)]
+        )
     if pairs:  # each chunk's rows in (column tile, row) order
         q = lax.broadcasted_iota(I32, (8, 128), 0)
         order = (q // r) * pairs + (q % r) // 2 + 4 * (q % 2)
@@ -439,7 +457,7 @@ def _gate_up_activation(lhs, row_scale, gate_up_ring, gate_up_scales, slot, entr
 
 def _down(act, down_ring, down_scales, slot, entry, stage=None, narrow=False):
     """Down dot of one entry: ``[rows, K]`` f32. ``narrow``: the dot of :func:`_narrow_block_dot`. With ``stage``: as
-    :func:`_gate_up_activation`."""
+    :func:`_gate_up_activation`, in row tiles ``[rows, KS, 128]``."""
     q, s = _quantize(act)
     packed = (down_ring if REPACKED else down_ring[0]).at[slot, pl.ds(entry * (WS // 8), WS // 8), :]
     if narrow:
@@ -447,7 +465,8 @@ def _down(act, down_ring, down_scales, slot, entry, stage=None, narrow=False):
     if stage is not None:
         assert REPACKED
         scale_tile = _down_scale_tile(down_ring, slot)
-        return _block_dot_rows(q, packed, scale_tile, WS, K, adt=_ADT, stage=stage, first_block=entry * DN_BLOCKS) * s
+        res = _block_dot_rows(q, packed, scale_tile, WS, K, adt=_ADT, stage=stage, first_block=entry * DN_BLOCKS, row_tiles=True)
+        return res * s.reshape(-1, 1, 1)
     return _block_dot(q, packed, down_scales, WS, K, dot_tile=256, adt=_ADT, first_block=entry * DN_BLOCKS) * s
 
 
@@ -458,8 +477,9 @@ def _lane_major(x, m, fill=0):
 
 def _token_rows(m: int) -> int:
     """Rows of the per-expert token table: one per token an expert can receive (all ``m``), the count row, padded to a multiple of 8. The
-    gathered path (``DIRECT_TOKENS``) reads a whole pass of ``TILE`` rows from it, so it has at least that many."""
-    return -(-(max(m, TILE) + 1 if DIRECT_TOKENS and m > PRECOPY_MAX else m + 1) // 8) * 8
+    gathered path (``DIRECT_TOKENS``) reads a whole pass of ``TILE`` rows from it, so it has at least that many; the last step of
+    :func:`_expert_tables`' loop may write ``TABLE_ROWS - 2`` rows past the count row."""
+    return -(-((max(m, TILE) if DIRECT_TOKENS and m > PRECOPY_MAX else m) + max(1, TABLE_ROWS - 1)) // 8) * 8
 
 
 def _route_masks(m, selections, probabilities, counts, totals, weights_ref, hot=None):
@@ -510,22 +530,49 @@ def _expert_counts(m, selections, probabilities, counts, totals, weights_ref, ho
     return remaining, sum(jnp.sum(r, axis=0, keepdims=True) for r in remaining)
 
 
+TABLE_KEY = MAX_ROWS  # :func:`_expert_tables`' key of a pick: rank * TABLE_KEY + token
+_NO_TOKEN = float(1 << 20)  # an expert's row past its count
+TABLE_ROWS = 4  # rows of the token table one step of :func:`_expert_tables`' loop selects, their reductions side by side
+
+
 def _expert_tables(m, remaining, counts_row, tokens_ref):
     """Expert-major tables from :func:`_expert_counts`: ``tokens_ref [_token_rows(m), 128]`` (row ``k`` lane ``e``: the ``k``-th smallest
-    token of expert ``e``; row ``m``: their count). Rows past the hottest expert's count are not written (nothing reads them). The experts'
-    token lists and counts span both halves of the batch.
+    token of expert ``e``; row ``m``: their count). Rows past the hottest expert's count are not read. The experts' token lists and
+    counts span both halves of the batch.
+
+    A pick's rank among its expert's tokens is an exclusive prefix count over the tokens (a log-step scan), so the rows do not wait on each
+    other: row ``k`` takes, per expert, the smallest key ``rank * TABLE_KEY + token`` of rank
+    ``k`` or more, which is its rank-``k`` token's (an expert's keys rise with its tokens). The keys are integers exact in f32, whose
+    minimum is one op (the int32 one a compare and a select).
     """
-    token = lax.broadcasted_iota(I32, (128, 128), 0)
+    keys, before = [], jnp.zeros((1, 128), I32)  # before: lane e, the tokens of expert e in the halves before this one
+    for h, r in enumerate(remaining):
+        rows = -(-min(TOKEN_LANES, m - h * TOKEN_LANES) // 8) * 8  # the half's tokens: the rows past them pick nothing
+        token = lax.broadcasted_iota(I32, (rows, 128), 0)
+        picked = r[:rows]
+        upto = picked  # a log-step scan over the tokens: lane e, the tokens up to this one that picked e
+        # (pltpu.roll moves rows to higher indices, as jnp.roll does)
+        shift = 1
+        while shift < rows:
+            upto = upto + jnp.where(token >= shift, pltpu.roll(upto, shift, 0), 0)
+            shift *= 2
+        rank = upto - picked + before
+        keys.append(jnp.where(picked > 0, (rank * TABLE_KEY + token + h * TOKEN_LANES).astype(F32), _NO_TOKEN))
+        before = before + jnp.sum(r, axis=0, keepdims=True)
 
-    def extract(k, remaining):  # one round per token of the hottest expert: each expert's k-th smallest token
-        firsts = [jnp.min(jnp.where(r > 0, token + h * TOKEN_LANES, 1 << 20), axis=0, keepdims=True) for h, r in enumerate(remaining)]
-        first = firsts[0]
-        for f in firsts[1:]:
-            first = jnp.minimum(first, f)
-        tokens_ref[pl.ds(k, 1), :] = first
-        return tuple(jnp.where(token + h * TOKEN_LANES == first, 0, r) for h, r in enumerate(remaining))
+    def extract(step, carry):  # TABLE_ROWS rows of the hottest expert's tokens: each expert's k-th smallest token
+        for u in range(TABLE_ROWS):
+            k = step * TABLE_ROWS + u
+            floor = k.astype(F32) * TABLE_KEY
+            firsts = [jnp.min(jnp.where(key >= floor, key, _NO_TOKEN), axis=0, keepdims=True) for key in keys]
+            first = firsts[0]
+            for f in firsts[1:]:
+                first = jnp.minimum(first, f)
+            tokens_ref[pl.ds(k, 1), :] = jnp.where(first < _NO_TOKEN, first - floor, _NO_TOKEN).astype(I32)
+        return carry
 
-    lax.fori_loop(0, jnp.max(counts_row), extract, tuple(remaining))
+    # a step's rows past the hottest count hold _NO_TOKEN, or are the count row and final_groups' order rows, written after it
+    lax.fori_loop(0, (jnp.max(counts_row) + TABLE_ROWS - 1) // TABLE_ROWS, extract, 0)
     tokens_ref[m : m + 1, :] = counts_row
 
 
@@ -534,7 +581,7 @@ def _visit_order(tokens_smem, table_smem, token_count, fill_rows, *, split=False
     (``[4]``) and, through ``fill_rows(expert, first_row, count)``, its token rows
     (``[1]``). Returns (visits, total rows).
 
-    ``split``: the same tables in two loops, a scan over the experts for the list and the row starts that unrolls as ``_visit_list``'s does
+    ``split``: the same tables in two loops, a scan over the experts for the list and the row starts that unrolls
     (nothing in it but the two counters), then the token rows visit by visit, so the empty experts cost no row loop."""
 
     def per_expert(e, carry):
@@ -622,6 +669,31 @@ def _visit_list(tokens_smem, table_smem, token_count, experts=EXPERTS):
     table_smem[3, visits] = jnp.int32(0)
 
 
+def _visit_list_vector(counts_row, table_ref):
+    """``_visit_list`` with vector ops (no scalar scan over the experts), without hot routes: ``table_ref[3]`` lanes 0-127, the expert
+    ids with tokens, ascending, then zeros (the entry after the last visit, which the last visit stages as the next one's unused rows, is a
+    valid id); ``[5]``, their number.
+
+    Visit ``v``'s expert is the number of experts whose inclusive count of touched experts is at most ``v``: a log-step scan of the counts
+    along the lanes, then a binary search of each lane's ``v`` in them, all in one vreg (lane gathers, no transposes)."""
+    lane = lax.broadcasted_iota(I32, (8, 128), 1)
+    touched = jnp.broadcast_to((counts_row > 0).astype(I32), (8, 128))
+    up_to = touched  # lane e: the touched experts up to e (pltpu.roll moves lanes to higher indices, as jnp.roll does)
+    shift = 1
+    while shift < 128:
+        up_to = up_to + jnp.where(lane >= shift, pltpu.roll(up_to, shift, 1), 0)
+        shift *= 2
+    expert = jnp.zeros((8, 128), I32)  # lane v: the experts whose count is at most v, found a power of two at a time
+    step = 64
+    while step:
+        wider = expert + step
+        expert = jnp.where(jnp.take_along_axis(up_to, wider - 1, axis=1, mode="promise_in_bounds") <= lane, wider, expert)
+        step //= 2
+    visits = jnp.sum(touched[0:1, :])
+    table_ref[3:4, 0:128] = jnp.where(lane < visits, expert, 0)[0:1, :]
+    table_ref[5:6, 0:128] = jnp.broadcast_to(visits, (1, 128))
+
+
 def _group_order(m, group, selections, counts, ref, row, hot=None):
     """``final_groups``' order: the groups of ``group`` consecutive tokens sorted by the last local expert any of their tokens picked (ties by
     group). Writes lanes 0-127 of ``ref[row]`` (lane ``r``: the ``r``-th group) and ``ref[row + 1]`` (lane ``r``: its last expert, -1 if its
@@ -702,7 +774,8 @@ def _stream(
     it with vector minima; the others still start after the visit order, so the lead loads do not share HBM with them while the setup runs
     (until the first visit, the layer waits for its weights); only the token table's rows up to the hottest expert's count (8-row blocks)
     and its count row's block go to SMEM (nothing reads the others); the compact path copies its rows four a loop step, the rows past the
-    buffer's end cut from the loop's bound.
+    buffer's end cut from the loop's bound. The direct path takes the other ring loads' experts from the count row too and waits for the
+    token table's SMEM copy only after ``under_latent`` and the zeroing, right before the latent, so the copy's latency runs under them.
 
     The compact path builds its tables with vector ops (:func:`_compact_tables`), so it has no token table and no scalar visit order.
 
@@ -736,7 +809,11 @@ def _stream(
     staged = (not compact) and STAGE_NEXT_ROWS
     borrow = router_scores is not None and router_scores.shape[0] >= 128 and router_scores.shape[1] >= 2 * WS
     direct = (not compact) and DIRECT_TOKENS  # rows are read as ``tokens_smem[k, expert]``: ``k`` counts from the expert's first row
-    table_width = experts + 8 * SLOTS if direct else -(-m * selected_experts.shape[1] // 128) * 128 + 128
+    vector_visits = direct and not hot_routes  # the visit list from the count row in one vreg (_visit_list_vector)
+    # vector_visits: the visit list, read up to SLOTS entries past a visit
+    table_width = (128 if vector_visits else experts + 8 * SLOTS if direct
+                   else -(-m * selected_experts.shape[1] // 128) * 128 + 128)
+    assert not vector_visits or table_width >= EXPERTS + SLOTS, EXPERTS
     triple = sixteen_rows and triple_passes
     capacity = TRIPLE if triple else PAIR if sixteen_rows else TILE  # rows of the largest pass
     assert not narrow_rows or (sixteen_rows and not sequential and narrow_rows < TILE), "narrow passes ride the paired visit body"
@@ -749,7 +826,7 @@ def _stream(
     specs = {
         "gate_up_scales": pltpu.VMEM((NSL - borrow, GATE_UP_SCALE_ROWS, 2 * WS), F32),  # expanded scales of the visit being computed
         "down_scales": pltpu.VMEM((DOWN_SCALE_ROWS, K), F32),
-        "latent_q": pltpu.VMEM((m, KS, 128), FP8),  # the per-token quantized rows
+        "latent_q": pltpu.VMEM((m, LATENT_Q_ROWS, 128), FP8),  # the per-token quantized rows: KS of each token's, then zeros
         "scale_lanes": pltpu.VMEM((1, TOKEN_LANES * -(-m // TOKEN_LANES)), F32),  # lane t: the quantization scale of token t
         "scale_cols": pltpu.VMEM((m if looped else 8, 128), F32),  # the looped quantization's per-token scales
     }
@@ -761,7 +838,7 @@ def _stream(
         }
     else:
         specs |= {
-            "row_q": pltpu.VMEM((capacity, KS, 128), BF16),  # the rows of the pass being computed
+            "row_q": pltpu.VMEM((capacity, LATENT_Q_ROWS, 128), FP8),  # the rows of the pass being computed, as latent_q holds them
             "pass_out": pltpu.VMEM((capacity, KS, 128), F32),  # row-tile layout, as the strided expert_output row is read
         }
         if staged:
@@ -773,9 +850,9 @@ def _stream(
     specs |= {
         "weights_ref": pltpu.VMEM((experts, TOKEN_LANES * -(-m // TOKEN_LANES)), F32),
     }
-    if compact:
-        specs |= {"table_vmem": pltpu.VMEM((8, table_width), I32)}  # table_smem's rows, built by ``_compact_tables``
-    else:
+    if compact or vector_visits:
+        specs |= {"table_vmem": pltpu.VMEM((8, table_width), I32)}  # table_smem's rows, built by ``_compact_tables`` or ``_visit_list_vector``
+    if not compact:
         specs |= {"tokens_vmem": pltpu.VMEM((_token_rows(m), 128), I32)}
     specs |= {"table_smem": pltpu.SMEM((8, table_width), I32)}
     if not compact:
@@ -799,18 +876,20 @@ def _stream(
             return _ring_copies(c)
 
         def token_copies():
-            """(condition, copy) of the token table's blocks (the compact path: of its tables) to SMEM; ``None``: always."""
+            """(condition, copy) of the tables (the compact path's, the direct path's visit list) and the token table's blocks to SMEM;
+            ``None``: always."""
+            tables = [(None, pltpu.make_async_copy(b.table_vmem, b.table_smem, b.sem.at[0]))] if compact or vector_visits else []
             if compact:
-                return [(None, pltpu.make_async_copy(b.table_vmem, b.table_smem, b.sem.at[0]))]
+                return tables
             if not early_setup:
-                return [(None, pltpu.make_async_copy(b.tokens_vmem, b.tokens_smem, b.sem.at[0]))]
+                return tables + [(None, pltpu.make_async_copy(b.tokens_vmem, b.tokens_smem, b.sem.at[0]))]
 
             def block(row):
                 return pltpu.make_async_copy(b.tokens_vmem.at[pl.ds(row, 8)], b.tokens_smem.at[pl.ds(row, 8)], b.sem.at[0])
 
             hottest = jnp.max(b.tokens_vmem[pl.ds(m, 1), :])
             count_block = m // 8 * 8
-            return [(None, block(count_block))] + [
+            return tables + [(None, block(count_block))] + [
                 (8 * c < hottest, block(8 * c)) for c in range(-(-m // 8)) if 8 * c != count_block
             ]
 
@@ -821,21 +900,23 @@ def _stream(
                 else:
                     pl.when(condition)(lambda cp=cp: getattr(cp, method)())
 
-        def start_lead_loads(counts_row, n):
-            """The first ``n`` visits' loads, their experts taken straight from the count row (``table_smem`` may still be in flight)."""
+        def ring_experts(counts_row, n, after=-1):
+            """The experts of the ``n`` visits after the visit of expert ``after`` (the touched ones in ascending id, which the visit list
+            repeats), straight from the count row (``table_smem`` may still be in flight)."""
             lane = lax.broadcasted_iota(I32, (1, 128), 1)
-            remaining = jnp.where(counts_row > 0, lane, 1 << 20)
             experts = []
-            for u in range(n):
-                e = jnp.min(remaining)
-                experts.append(e)
-                remaining = jnp.where(remaining == e, 1 << 20, remaining)
-            touched = jnp.sum((counts_row > 0).astype(I32))
-            for u in range(n):
+            for _ in range(n):
+                after = jnp.min(jnp.where((counts_row > 0) & (lane > after), lane, 1 << 20))
+                experts.append(after)
+            return experts
+
+        def start_ring_loads(experts, touched, first):
+            """The loads of visits ``first`` .. ``first + len(experts) - 1``, into the slots of their visit index."""
+            for u, expert in enumerate(experts, first):
 
                 @pl.when(touched > u)
-                def _(*, u=u):
-                    for cp in _ring_copies(copy_expert(experts[u], u)):
+                def _(*, u=u, expert=expert):
+                    for cp in _ring_copies(copy_expert(expert, u)):
                         cp.start()
 
         def try_advance():
@@ -856,23 +937,30 @@ def _stream(
             masks, counts_row = (_compact_counts if compact else _expert_counts)(
                 m, selected_experts, selected_probabilities, local_route_counts, probability_totals, b.weights_ref, hot)
         lead = min(LEAD_LOADS, SLOTS) if early_setup else 0
+        # the token table's wait right before the latent's: the other ring loads take their experts from the count row
+        late_tables = early_setup and vector_visits
+        touched = jnp.sum((counts_row > 0).astype(I32))
         if lead:
             with _phase("expert_stream_prime"):
-                start_lead_loads(counts_row, lead)
+                lead_experts = ring_experts(counts_row, lead)
+                start_ring_loads(lead_experts, touched, 0)
         try_advance()
         with _phase("expert_stream_tables"):
             if compact:
                 _compact_tables(masks, counts_row, b.table_vmem)
             else:
                 _expert_tables(m, masks, counts_row, b.tokens_vmem)
+                if vector_visits:
+                    _visit_list_vector(counts_row, b.table_vmem)
             if final_groups is not None:  # gathered: in the count row's block, which always goes to SMEM
                 _group_order(m, final_groups[0], selected_experts, local_route_counts, b.table_vmem if compact else b.tokens_vmem,
                              order_row, hot)
             tokens_copies = token_copies()
             run_copies(tokens_copies, "start")
         try_advance()
-        with _phase("expert_stream_tablewait"):
-            run_copies(tokens_copies, "wait")
+        if not late_tables:
+            with _phase("expert_stream_tablewait"):
+                run_copies(tokens_copies, "wait")
 
         def fill_rows(e, first, count):
             def per_row(k, c):
@@ -882,11 +970,12 @@ def _stream(
             lax.fori_loop(0, count, per_row, 0)
 
         with _phase("expert_stream_visit_order"):
-            if direct:
+            if direct and not vector_visits:
                 _visit_list(b.tokens_smem, b.table_smem, m, experts)
-            elif not compact:
+            elif not (compact or direct):
                 _visit_order(b.tokens_smem, b.table_smem, m, fill_rows, split=early_setup, experts=experts)
-            visits = b.table_smem[5, 0]
+            if not late_tables:
+                visits = b.table_smem[5, 0]
             if compact:
                 b.mix[...] = jnp.zeros(b.mix.shape, F32)
 
@@ -897,7 +986,10 @@ def _stream(
                 else:
                     advance_latent()
 
-        if lead < SLOTS:
+        if late_tables:
+            with _phase("expert_stream_prime"):
+                start_ring_loads(ring_experts(counts_row, SLOTS - lead, lead_experts[-1] if lead else -1), touched, lead)
+        elif lead < SLOTS:
             with _phase("expert_stream_prime"):
                 for u in range(lead, SLOTS):
 
@@ -910,6 +1002,10 @@ def _stream(
             under_latent()
         if not compact:  # accumulated in place into expert_output (zero in the padding columns too)
             expert_output[...] = jnp.zeros(expert_output.shape, F32)
+        if late_tables:
+            with _phase("expert_stream_tablewait"):
+                run_copies(tokens_copies, "wait")
+            visits = b.table_smem[5, 0]
         if before_latent is not None:
             with _phase("expert_stream_latent_wait"):
                 before_latent()
@@ -922,7 +1018,9 @@ def _stream(
                 def quantize_loop(index, carry):
                     lo = pl.multiple_of(index * chunk, chunk)
                     q, s = _quantize(latent_vmem[pl.ds(lo, chunk), 0:K].astype(F32))
-                    b.latent_q[pl.ds(lo, chunk)] = q.reshape(chunk, KS, 128)
+                    tiles = _token_tiles(q)
+                    for r in range(chunk):  # row by row: a [chunk, 32, 128] store at a dynamic row does not lower (tile index not provably aligned)
+                        b.latent_q[lo + r] = tiles[r]
                     b.scale_cols[pl.ds(lo, chunk), :] = jnp.broadcast_to(s, (chunk, 128))
                     return carry
 
@@ -931,7 +1029,7 @@ def _stream(
                 if tail:
                     lo = m - tail
                     q, s = _quantize(latent_vmem[lo:m, 0:K].astype(F32))
-                    b.latent_q[lo:m] = q.reshape(tail, KS, 128)
+                    b.latent_q[lo:m] = _token_tiles(q)
                     b.scale_cols[lo:m, :] = jnp.broadcast_to(s, (tail, 128))
                 for h in range(-(-m // TOKEN_LANES)):
                     n = min(TOKEN_LANES, m - h * TOKEN_LANES)
@@ -944,7 +1042,7 @@ def _stream(
                     rows = slice(lo, lo + n)
                     x = latent_vmem[rows, 0:K].astype(F32)
                     q, s = _quantize(x)
-                    b.latent_q[rows] = q.reshape(n, KS, 128)
+                    b.latent_q[rows] = _token_tiles(q)
                     scales.append(s)
                 every = jnp.concatenate(scales, axis=0)
                 for h in range(-(-m // TOKEN_LANES)):  # one 128-lane tile per half of the batch (lane t: token h * 128 + t)
@@ -958,18 +1056,18 @@ def _stream(
 
                 @pl.when(r < pad)
                 def _():
-                    b.row_q[r] = b.latent_q[t].astype(BF16)
+                    b.row_q[r] = b.latent_q[t, 0:KS].astype(BF16)
 
                 return c
 
             def copy_four(g, c):
                 for u in range(4):
                     r = 4 * g + u
-                    b.row_q[r] = b.latent_q[b.table_smem[1, r]].astype(BF16)
+                    b.row_q[r] = b.latent_q[b.table_smem[1, r], 0:KS].astype(BF16)
                 return c
 
             def copy_tail(r, c):
-                b.row_q[r] = b.latent_q[b.table_smem[1, r]].astype(BF16)
+                b.row_q[r] = b.latent_q[b.table_smem[1, r], 0:KS].astype(BF16)
                 return c
 
             with _phase("expert_stream_row_copy"):
@@ -995,15 +1093,15 @@ def _stream(
                 def _():  # a pass that reaches past the buffer: gather its rows into the spare rows after it
                     for r in range(rows):
                         t = jnp.clip(b.table_smem[1, row0 + r], 0, m - 1)
-                        b.row_q[pad + r] = b.latent_q[t].astype(BF16)
+                        b.row_q[pad + r] = b.latent_q[t, 0:KS].astype(BF16)
 
                 return b.row_q[pl.ds(jnp.where(packed, row0, pad), rows)].reshape(rows, K).astype(_ADT)
             # straight from the per-token rows; rows past the expert's count read some valid token (index clipped) and are never
             # accumulated
             for r in range(rows):
                 t = jnp.clip(token_of(row0 + r, expert), 0, m - 1)
-                b.row_q[r] = b.latent_q[t].astype(BF16)
-            return b.row_q[pl.ds(0, rows)].reshape(rows, K).astype(_ADT)
+                b.row_q[r] = b.latent_q[t]
+            return b.row_q[pl.ds(0, rows)].reshape(rows, LATENT_Q_ROWS * 128)[:, 0:K].astype(_ADT)
 
         def stage_rows(row0, expert):
             """Gather and repack the rows of the pass starting at ``row0`` (of ``expert``) into ``lhs_ref``."""
@@ -1074,13 +1172,14 @@ def _stream(
 
             def stage_following():
                 """Stage the next visit's first pass (clamped at the last visit)."""
-                following = jnp.minimum(j + 1, visits)  # (the entry at ``visits`` is a stale expert id: a valid dummy)
+                following = jnp.minimum(j + 1, visits)  # (the entry at ``visits``: expert 0, or the routed rows' count: a valid dummy)
                 if direct:
                     stage_rows(0, b.table_smem[3, following])
                 else:
                     stage_rows(b.table_smem[4, following], 0)
 
-            def compute_pass(start, staged_rows=False, rows=TILE, narrow=False):
+            def compute_pass(start, staged_rows=False, rows=TILE, narrow=False, held=False):
+                """``held``: a few-row pass whose ``rows`` are all the expert's; it accumulates them into ``expert_output`` itself."""
                 row0 = first + start
                 # the previous visit (or the prologue) staged the rows of a visit's first pass
                 lhs = b.lhs_ref[...] if staged_rows else pass_rows(row0, expert_id, rows)
@@ -1108,7 +1207,14 @@ def _stream(
                     # are on their way back, which the pops below wait for.
                     stage_following()
                 weight_col = lane_lookup(b.weights_ref[pl.ds(expert_id, 1), :], token_of_row)
-                out = sum(parts[1:], parts[0]) * weight_col
+                out = sum(parts[1:], parts[0]) * weight_col.reshape(rows, *(1,) * (parts[0].ndim - 1))  # (a few-row pass: row tiles)
+                if held:  # in the dots' block, without pass_out's store and reload; an expert's rows hold distinct tokens
+                    assert stage is not None, rows
+                    tokens = [token_of(row0 + r, expert_id) for r in range(rows)]
+                    sums = [expert_output[pl.ds(t, 1), pl.ds(0, K)].reshape(KS, 128) + out[r] for r, t in enumerate(tokens)]
+                    for t, total in zip(tokens, sums):
+                        expert_output[pl.ds(t, 1), pl.ds(0, K)] = total.reshape(1, K)
+                    return
                 b.pass_out[pl.ds(0, rows)] = out.reshape(rows, KS, 128)
 
             def accumulate_pass(start, size=TILE):
@@ -1153,13 +1259,16 @@ def _stream(
                 bounds = (0, *row_pack, TILE) if few_rows else (None, TILE)
                 for low, rows in zip(bounds, bounds[1:]):
 
+                    held = few_rows and rows in row_pack and rows == low + 1  # the pass's rows are exactly the count
+
                     @pl.when(count <= rows if low is None else (count > low) & (count <= rows))
-                    def _(rows=rows):
+                    def _(rows=rows, held=held):
                         with _phase("expert_stream_compute"):
-                            compute_pass(0, staged_rows=staged, rows=rows)
+                            compute_pass(0, staged_rows=staged, rows=rows, held=held)
                             refill(True)
-                        with _phase("expert_stream_accumulate"):
-                            accumulate_pass(0)
+                        if not held:
+                            with _phase("expert_stream_accumulate"):
+                                accumulate_pass(0)
 
                 @pl.when(count > TILE)
                 def _():

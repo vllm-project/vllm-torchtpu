@@ -192,9 +192,10 @@ def test_sublane_broadcasts_are_bit_exact():
     )
 
 
-def rolled_verify_kda_call(projected, history, state, chunk, by_head):
+def rolled_verify_kda_call(projected, history, state, chunk, by_head, lane_keys=False):
     """The DP2 verify's rolled, streamed KDA recurrence (4-row sequences) on one
-    held shard."""
+    held shard; ``lane_keys`` gives every chunk one (empty) fused item and
+    lane-broadcast keys."""
     from jax.experimental.pallas import tpu as pltpu
 
     from vllm_torchtpu.megakernel.kimi_k3.kernels import decode_megakernel as kernel
@@ -269,6 +270,19 @@ def rolled_verify_kda_call(projected, history, state, chunk, by_head):
             rolled_chunk_rows=(batch,),
             state_stream=stream,
             chunk_by_head=by_head,
+            **(
+                dict(
+                    fused_chunk_work=SimpleNamespace(
+                        counts=(1,),
+                        count=lambda index: jnp.int32(1),
+                        wait=lambda index, item: None,
+                        work=lambda index, item: None,
+                    ),
+                    lane_key_dots=1,
+                )
+                if lane_keys
+                else {}
+            ),
         )
         stream.finish_rolled()
 
@@ -302,10 +316,10 @@ def rolled_verify_kda_call(projected, history, state, chunk, by_head):
     )
 
 
-@pytest.mark.parametrize("chunk", [8, 16])
-def test_verify_recurrence_by_head_matches_by_sequence(chunk):
-    """The DP2 verify's KDA chunks by head (chunk_by_head) equal the whole-sequence
-    form bit for bit."""
+@pytest.mark.parametrize("chunk,lane_keys", [(8, False), (16, False), (16, True)])
+def test_verify_recurrence_by_head_matches_by_sequence(chunk, lane_keys):
+    """The DP2 verify's KDA chunks by head (chunk_by_head), with MXU or lane-broadcast
+    keys, equal the whole-sequence form bit for bit."""
     rng = np.random.default_rng(7)
     batch = 32
     projected = jnp.asarray(rng.normal(size=(batch, 1664)), jnp.bfloat16)
@@ -314,7 +328,9 @@ def test_verify_recurrence_by_head_matches_by_sequence(chunk):
     by_sequence = rolled_verify_kda_call(
         projected, history, state, chunk, by_head=False
     )
-    by_head = rolled_verify_kda_call(projected, history, state, chunk, by_head=True)
+    by_head = rolled_verify_kda_call(
+        projected, history, state, chunk, by_head=True, lane_keys=lane_keys
+    )
     # Only the three real conv heads are written (the fourth is padding).
     np.testing.assert_array_equal(by_head[0][:, :, :, :3], by_sequence[0][:, :, :, :3])
     np.testing.assert_array_equal(by_head[1], by_sequence[1])

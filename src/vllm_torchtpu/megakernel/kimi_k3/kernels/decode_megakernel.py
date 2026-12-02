@@ -69,8 +69,8 @@ LATENT_STAGED_MIN_ROWS = 64  # rows from which the staged latent all-gather beat
 STREAM_EXPERT_LOOP_SHAPES = ((32, 1), (64, 1), (96, 1), (128, 1), (16, 4), (24, 4), (32, 4), (48, 4), (64, 4), (4, 8))
 STREAM_EARLY_SETUP_SHAPES = (*STREAM_EXPERT_LOOP_SHAPES, (2, 8), (4, 4), (8, 4))
 # Of those, the shapes whose stream runs a hot expert's odd last pass with the pair before it (the stream's triple_passes): its 24-row
-# scratch does not fit plain B128's (the same M as B32x4) or the B48x4 verify's VMEM.
-STREAM_TRIPLE_PASS_SHAPES = ((32, 4), (64, 4))
+# scratch does not fit plain B128's VMEM (the same M as B32x4).
+STREAM_TRIPLE_PASS_SHAPES = ((24, 4), (32, 4), (48, 4), (64, 4))
 # Of those, the 256-row shapes whose stream quantizes the latent in unrolled chunks (the stream's unrolled_quantize), not the loop
 # plain B256 needs for its VMEM.
 STREAM_UNROLLED_QUANTIZE_SHAPES = ((64, 4),)
@@ -94,7 +94,14 @@ KDA_HEAD_RECURRENCE_SHAPES = ((32, 1), (64, 1), (96, 1), (128, 1), (8, 4), (16, 
 KDA_SIDE_BY_SIDE_SEQUENCES = 4
 # Attention DP2 verifies (with KernelConfig.kda_projection_ahead_shapes) whose rolled recurrence trips run the next held
 # shard's input-projection dots in the trip's own region (kda's fused_chunk_work), not in a loop after it.
-KDA_FUSED_AHEAD_SHAPES = ((48, 4), (64, 4), (4, 8), (16, 4), (24, 4))
+KDA_FUSED_AHEAD_SHAPES = ((48, 4), (64, 4), (4, 8), (16, 4), (24, 4), (32, 4))
+# KDA_FUSED_AHEAD_SHAPES verifies (with KDA_HEAD_RECURRENCE_SHAPES) whose recurrence trips running at least this many fused
+# input-projection dots broadcast each row's keys by XLU lane broadcasts, not on the MXU, so the dots' weight pushes do not
+# queue behind the recurrence's broadcast matmuls. Static LLO, sixteen-row trip: B16x4 with 0 / 2 / 6 / 7 dots 2824 /
+# 3524 / 5152 / 5600 bundles, 3839 / 3907 / 3915 / 4244 with lane-broadcast keys; B24x4 with 4 / 5 dots 4302 / 4711,
+# 3978 / 3957; B32x4 with 3 dots 3938 / 3955. At B32x4 lane keys from 3 dots also keep the trips' spills in VMEM (128x4
+# compile: from 4 dots 64.47M, MXU keys only 64.94M of 63.94M).
+KDA_LANE_KEY_FUSED_DOTS = {(16, 4): 4, (24, 4): 4, (32, 4): 3}
 # Attention DP2 shapes whose KDA output projection runs after the state stream drains, outside the state chunk buffers'
 # scope: the projection's reduction scratch and those buffers then never share VMEM.
 KDA_PROJECT_AFTER_STATE_SHAPES = ((48, 4), (64, 4))
@@ -111,12 +118,17 @@ KDA_REGION_B_AFTER_TILES_SHAPES = ((48, 4),)
 KDA_GATE_LAST_SHAPES = ((8, 4), (16, 4), (24, 4), (32, 4), (48, 4), (64, 4))
 # KDA_GATE_LAST_SHAPES verifies not in KDA_FUSED_AHEAD_SHAPES whose last held shard's trips still run its output gate's
 # dots in their own region (kda's fused_chunk_work): its chunks loaded during the shard before, so no trip waits.
-KDA_FUSED_GATE_SHAPES = ((8, 4), (32, 4))
+KDA_FUSED_GATE_SHAPES = ((8, 4),)
+# KDA_GATE_LAST_SHAPES verifies whose KDA output projection's two peer halves (its ring positions 2 and 3) load into
+# region-A slots of the input ring that only the last held shard's leading positions used, once the shards before it
+# have projected them (_kda_output_peer_slot): under the last shard's recurrence, not after the projection's own
+# halves release their two ring slots, so the projection's last two dots never wait on their weights. No VMEM.
+KDA_OUTPUT_PEER_EARLY_SHAPES = ((8, 4), (16, 4), (24, 4), (32, 4))
 # KDA_GATE_LAST_SHAPES verifies whose first held shard projects its leading input-projection chunks (and the gate
 # features) before its recurrence in groups of up to the shape's size here: the group's ring waits first, then its dots
 # back to back, then its refills. A DMA wait ends the scheduler's region, so a wait before every dot keeps each dot alone
 # (static LLO at B16x4, gate features and ten 128-column chunks: 7643 bundles a wait per dot, 5416 in groups of five).
-KDA_LEADING_DOT_GROUPS = {(8, 4): 5, (16, 4): 3, (24, 4): 3, (32, 4): 5}
+KDA_LEADING_DOT_GROUPS = {(8, 4): 5, (16, 4): 3, (24, 4): 3, (32, 4): 5, (48, 4): 5, (64, 4): 5}
 # Rows per KDA state chunk of attention DP2's verifies with three DCP ring slots (mla_dcp.gathered_ring: the B32x4
 # verify), whole four-row sequences: 16 interleaves four independent sequences (KDA scope 11.97 MiB, peak
 # 57.87 + 5 of 64 MiB at 128x4p18; 8 is _kda_row_chunk's value).
@@ -136,7 +148,7 @@ KDA_VERIFY_ROW_CHUNK = 16
 # when the next held shard begins, after the projection weights streamed under the first shard's recurrence, instead
 # of as each chunk releases. A deferred chunk's buffer is reused buffers - 2 chunks later, so a count needs that many
 # buffers more than two (KdaStateStream).
-KDA_DEFERRED_STATE_WRITES = {(8, 4): 2, (16, 4): 1, (24, 4): 2, (32, 4): 1}
+KDA_DEFERRED_STATE_WRITES = {(8, 4): 2, (16, 4): 1, (24, 4): 2, (32, 4): 1, (48, 4): 1, (64, 4): 1}
 # The staged latent gather's host-mate stage sends to the other-parity core of each other chip (rank ^ 3, 5, 7, not rank ^ 2, 4, 6), and
 # the sibling stage then sends the four columns a core holds: every chip-to-chip hop of the stage joins two cores of different parity.
 LATENT_STAGE_TWO_CROSSED = True
@@ -243,6 +255,18 @@ ROUTED_SEND_GROUP_TOKENS = 4
 # cross-host exchange, final sum and gather sends start once its own partials have landed, not once the lane's whole shard has.
 ROUTED_TAIL_BY_GROUPS_SHAPES = ((16, 4), (24, 4), (32, 4))
 ROUTED_TAIL_MAX_GROUPS = 4  # groups a lane holds at most (B32x4: 16 tokens a lane); one semaphore each per stage
+# Grouped-tail shapes (as above) whose gather lands each token group on its own semaphores, so the MoE->attention boundary starts
+# by group (moe's routed_boundary_by_groups): once all groups but one have landed, the latent up projection runs on the held rows
+# and the landed groups' rows leave in the output transport, under the last group's final sums and gather; once it lands, the
+# projection runs again and its rows leave. The same ops on every row; one more latent up projection a layer (~1800 bundles), which
+# B16x4/B24x4 (2/3 groups) cannot hide: their last group lands too soon after the others (+18/+60 us a step measured).
+ROUTED_BOUNDARY_BY_GROUPS_SHAPES = ((32, 4),)
+assert set(ROUTED_BOUNDARY_BY_GROUPS_SHAPES) <= set(ROUTED_TAIL_BY_GROUPS_SHAPES), "the boundary runs on the grouped tail's groups"
+# Early-send shapes (as above) whose early sends take each token group's partial straight to the lane's cores on both hosts of the
+# group's DP group (moe's routed_host_partials), which make every host's in-host sum themselves (the same eight partials in lane
+# order, rounded to BF16), then the four hosts' sum: the cross-host exchange of host sums leaves the routed tail's chain, and its
+# partials cross hosts under the expert stream instead. Each core's routed receive slots take four hosts' partials.
+ROUTED_HOST_PARTIALS_SHAPES = ((8, 4),)
 # Grouped-tail shapes (as above) whose gathered rows are stored by word strides (_store_wire_rows_f32) instead of the reshape decode:
 # the same bits, no row-to-lane relayout between the last group's landing and the latent-up.
 ROUTED_TAIL_WORD_STORE_SHAPES = ((16, 4), (24, 4))
@@ -3137,11 +3161,27 @@ def projection_staging_scratch(
     return (tpu.VMEM((2, slots, 128), jnp.bfloat16),)
 
 
-def routed_send_scratch(batch_size: int) -> tuple[Any, ...]:
-    """Above B32: the routed reduce-scatter's send side (eight lanes' tokens)."""
-    if batch_size <= 32:
+def routed_send_scratch(batch_size: int, host_partials: bool = False) -> tuple[Any, ...]:
+    """Above B32 (or with ROUTED_HOST_PARTIALS_SHAPES): the routed reduce-scatter's send side (eight lanes' tokens)."""
+    if batch_size <= 32 and not host_partials:
         return ()
     return (tpu.VMEM((8 * 14 * -(-batch_size // 8), 128), jnp.float32),)
+
+
+def _expert_host_rows(batch_size: int) -> int:
+    """communication_scratch's routed host buffer rows: a lane's tokens (above B32 also the shared-expert shard sends)."""
+    padded_tokens = 8 * -(-batch_size // 8) if batch_size in (6, *SCATTER_BATCHES) else batch_size
+    rows = max(32, 14 * padded_tokens)
+    if batch_size > 32:
+        rows = max(14 * -(-batch_size // 8), 8 * batch_size // _shared_reduction_chunks(batch_size))
+    return -(-rows // 8) * 8
+
+
+def routed_host_partials_scratch(batch_size: int) -> tuple[Any, ...]:
+    """ROUTED_HOST_PARTIALS_SHAPES: the routed host buffer and send side, in the MoE scope rather than persistent VMEM. Only this
+    core reads or writes them (its host sums, the shared shards' and routed partials' send sources), and moe waits for every DMA
+    on them before it returns."""
+    return (tpu.VMEM((4, _expert_host_rows(batch_size), 128), jnp.float32), *routed_send_scratch(batch_size, host_partials=True))
 
 
 
@@ -3179,10 +3219,12 @@ def _pair_lane_rows(batch_size: int) -> int:
 def communication_scratch(
     batch_size: int = 1, attention_dp: int = 1, single_owner: bool = False, in_stream_tail: bool = False,
     tail_by_units: bool = False,
+    host_partials: bool = False,
 ) -> tuple[Any, ...]:
     """Shared for the entire fused stack, including the reduction sequence. ``in_stream_tail``: IN_STREAM_ROUTED_TAIL_SHAPES, whose
     tail units take 4 more receive semaphores a block of a lane; ``tail_by_units`` (IN_STREAM_TAIL_BY_UNITS_SHAPES) 2 more a block
-    and 7 more for the gather."""
+    and 7 more for the gather. ``host_partials``: ROUTED_HOST_PARTIALS_SHAPES, whose routed receive slots hold four hosts' partials
+    of a lane's tokens and whose routed host buffer is in the MoE scope (routed_host_partials_scratch)."""
     # FP32 transport rows per token: 28 for shared outputs and attention
     # projections, 14 for routed outputs, in separate buffers. Above B8 only
     # layer 0's dense all-reduce carries the whole batch; it runs in 8-row
@@ -3223,14 +3265,15 @@ def communication_scratch(
         wide_reduction_rows = max(64, 4 * batch_size // _shared_reduction_chunks(batch_size), 224)
     padded_tokens = 8 * -(-batch_size // 8) if batch_size in (6, *SCATTER_BATCHES) else batch_size
     expert_reduction_rows = max(32, 14 * padded_tokens)
-    expert_host_rows = expert_reduction_rows
     if batch_size > 32:
-        # One lane's tokens per source lane (send side: routed_send_scratch);
-        # the host buffer also carries the shared-expert shard sends.
+        # One lane's tokens per source lane (send side: routed_send_scratch).
         expert_reduction_rows = 14 * -(-batch_size // 8)
-        expert_host_rows = max(expert_reduction_rows, 8 * batch_size // _shared_reduction_chunks(batch_size))
+    # host_partials: a placeholder (run_mixture passes moe the scoped buffer instead).
+    expert_host_rows = 8 if host_partials else _expert_host_rows(batch_size)
     tokens_per_lane = -(-batch_size // 8)
     tail_parts = tokens_per_lane // _in_stream_tail_unit_tokens(tokens_per_lane)
+    if host_partials:
+        expert_reduction_rows = max(expert_reduction_rows, 4 * 14 * -(-batch_size // 8))
     # Whole 8-row FP32 tiles: padded strides make the reductions' ref reshapes
     # fail to compile ("reshape on a non-contiguous memref").
     wide_reduction_rows, expert_reduction_rows, host_reduction_rows, expert_host_rows = (
@@ -3286,7 +3329,9 @@ class AttentionCommunicationWorkspace:
     pair_semaphores: Any = None  # the rank pair's half-wire swap: DP MoE-input gather, pair-split routed gather
     pair_ready: Any = None  # rows mixed by core or own attention rows: the other core's own wire takes this core's part
     # moe's routed_tail_by_groups: [2, ROUTED_TAIL_MAX_GROUPS] DMA, a group's in-host partials / host sums landed; [ROUTED_TAIL_MAX_GROUPS
-    # + 1] REGULAR, host-mates done reading a group's receive rows, then (last) cross-host peers' host slots free
+    # + 1] REGULAR, host-mates done reading a group's receive rows, then (last) cross-host peers' host slots free. routed_host_partials:
+    # [4, ROUTED_TAIL_MAX_GROUPS] DMA, a group's partials from host rank // 8 ^ o landed (row o); the same REGULAR.
+    # routed_boundary_by_groups: [4, ROUTED_TAIL_MAX_GROUPS] DMA, rows 2 and 3 a group's gathered pieces from the other chips / sibling
     routed_group_receives: Any = None
     routed_group_consumed: Any = None
     output_pair_semaphores: Any = None  # ATTENTION_OUTPUT_BY_CORE_SHAPES: (send, receive) of the own residual rows' copy
@@ -3580,6 +3625,8 @@ def moe(
     pipelined_sibling_tail: bool = False,
     early_routed_sends: bool = False,
     routed_tail_by_groups: bool = False,
+    routed_boundary_by_groups: bool = False,
+    routed_host_partials: bool = False,
     routed_tail_word_store: bool = False,
     poll_latent_stage_three: bool = False,
     hot_expert_replicas: bool = False,
@@ -3666,8 +3713,18 @@ def moe(
     receive semaphores, so a group's in-host sum, cross-host exchange, final
     sum and gather sends run as soon as its partials have landed, under the
     later groups' waits; the same rows are summed in the same order.
-    ``routed_tail_word_store`` (with ``routed_tail_by_groups``): the gathered
-    rows are stored by :func:`_store_wire_rows_f32`, the same bits.
+    ``routed_boundary_by_groups`` (with ``routed_tail_by_groups`` and the
+    group transport): the latent up projection and the output transport's
+    sends start by token group as the gather lands them (see
+    ROUTED_BOUNDARY_BY_GROUPS_SHAPES).
+    ``routed_host_partials`` (with ``early_routed_sends`` and the grouped
+    gather; instead of ``routed_tail_by_groups``): each group's partial goes
+    to the lane's cores on both hosts of its DP group, which sum every host's
+    partials and then the hosts' sums group by group, by the same ops in the
+    same order (see ROUTED_HOST_PARTIALS_SHAPES).
+    ``routed_tail_word_store`` (with ``routed_tail_by_groups`` or
+    ``routed_host_partials``): the gathered rows are stored by
+    :func:`_store_wire_rows_f32`, the same bits.
     ``poll_latent_stage_three`` (the staged latent gather): the expert stream
     starts stage 3 as soon as all its sources' receives have landed.
 
@@ -4419,12 +4476,24 @@ def moe(
         and not _vmem_profile()  # whose receive slots alias the latent gather, which peers' early sends could overwrite
     )
     routed_tail_groups = tokens_per_lane // ROUTED_SEND_GROUP_TOKENS
+    if routed_host_partials:
+        assert (
+            early_routed_sends and group_routed_output and not routed_tail_by_groups and routed_send_vmem is not None
+            and routed_tail_groups <= ROUTED_TAIL_MAX_GROUPS and shared_chunks == 1
+            and routed_group_receives is not None and routed_group_receives.shape[0] == 4
+            and expert_local_reduction_vmem.shape[1] >= 4 * lane_payload
+        ), "routed_host_partials: the early sends' grouped tail with four hosts' receive slots and semaphores"
     # The grouped tail needs the early sends, the pair-split grouped gather and its semaphores; without them the whole tail runs.
     routed_tail_by_groups = routed_tail_by_groups and (
         early_routed_sends and group_routed_output and pair_split_routed_gather and routed_send_vmem is not None
         and 2 <= routed_tail_groups <= ROUTED_TAIL_MAX_GROUPS and shared_chunks == 1
         and communication_workspace.routed_group_receives is not None
     )
+    assert not routed_boundary_by_groups or (
+        routed_tail_by_groups and token_scatter_output and group_transport and token_scatter_owners == 4
+        and not single_owner_transport and not pair_split_transport and not _vmem_profile()
+        and routed_group_receives.shape[0] == 4
+    ), "routed_boundary_by_groups: the grouped tail, the unsplit group transport and the gather's group semaphores"
     shared_shard_width = 1024
     shared_shard_rows = shared_shard_width // 128
     shared_shard_payload = shared_shard_rows // 2
@@ -4665,6 +4734,12 @@ def moe(
         encode_expert(rows, routed_send_storage().at[pl.ds(start, payload)])
         target_lane = group // (tokens_per_lane // ROUTED_SEND_GROUP_TOKENS)
         offset = target_lane ^ lane
+        if routed_host_partials:
+            _send_partial_to_owners(
+                routed_send_storage().at[pl.ds(start, payload)], expert_local_reduction_vmem, target_lane,
+                start - target_lane * lane_payload, group % routed_tail_groups, lane_payload, send_semaphores, routed_group_receives,
+            )
+            return
 
         @pl.when(offset != 0)
         def send_group():
@@ -5109,9 +5184,10 @@ def moe(
             for offset in range(7, 0, -1):
                 expert_copy(expert_transport_payload, offset).start()
 
-    def store_group_tokens(reduced_expert_outputs, group, by_words=False):
+    def store_group_tokens(reduced_expert_outputs, group, by_words=False, token_group=None):
         """group_routed_output: the gathered shards of DP group ``group`` (this host's) into their rows (``by_words``: by
-        :func:`_store_wire_rows_f32`, the same bits)."""
+        :func:`_store_wire_rows_f32`, the same bits); ``token_group`` (static): only that group of ROUTED_SEND_GROUP_TOKENS
+        tokens of each shard."""
         for source_group in range(2):
             @pl.when(group == source_group)
             def store_source_group(source_group=source_group):
@@ -5119,6 +5195,22 @@ def moe(
                 # group's rows keep this rank's partials, unused).
                 for pair in range(4):
                     block = 2 * pair + source_group
+                    if token_group is not None:
+                        tokens = ROUTED_SEND_GROUP_TOKENS
+                        first = block * tokens_per_lane + token_group * tokens
+                        wire = pl.ds(token_group * tokens * expert_payload, tokens * expert_payload)
+                        if by_words:
+                            _store_wire_rows_f32(
+                                expert_local_reduction_vmem.bitcast(jnp.uint32).at[block, wire],
+                                reduced_expert_outputs.bitcast(jnp.uint32),
+                                first, tokens, expert_output_size,
+                            )
+                        else:
+                            words = jax.lax.bitcast_convert_type(expert_local_reduction_vmem[block, wire, :], jnp.uint32)
+                            reduced_expert_outputs[first : first + tokens, :expert_output_size] = tpu.bitcast(
+                                words, jnp.bfloat16
+                            ).astype(jnp.float32).reshape(tokens, expert_output_size)
+                        continue
                     if by_words:
                         _store_wire_rows_f32(
                             expert_local_reduction_vmem.bitcast(jnp.uint32).at[block, :lane_payload],
@@ -5131,6 +5223,190 @@ def moe(
                     ] = decode_gathered_experts(
                         expert_local_reduction_vmem[pl.ds(block, 1), :lane_payload, :]
                     )
+
+    def send_transport_group(local_sum, token_group):
+        """routed_boundary_by_groups: token group ``token_group`` (static) of every target pair's rows from the FP32 sums into its
+        send slot, rounded as the whole slot is, and its copies to the seven host-mates' landing slots (the output transport's
+        semaphores, whose receivers wait for the whole slot)."""
+        tokens = ROUTED_SEND_GROUP_TOKENS
+        tokens_per_pair = batch_size // token_scatter_owners // 2
+        wire_rows = tokens * 1024 // 128
+        at = pl.ds(token_group * wire_rows, wire_rows)
+        first = token_group * tokens
+        for target in range(token_scatter_owners):
+            # The target pair's rows of this host's group (block 2 * pair + group), sliced from the FP32 sum, then rounded.
+            if group_rows_only:
+                start = target * tokens_per_pair + first
+                rows = local_sum[start : start + tokens]
+            else:
+                start = 2 * target * tokens_per_pair + first
+                rows = jnp.where(
+                    rank // 16 == 0,
+                    local_sum[start : start + tokens],
+                    local_sum[start + tokens_per_pair : start + tokens_per_pair + tokens],
+                )
+            output_vmem.at[target, at][...] = rows.astype(jnp.bfloat16).reshape(wire_rows, 128)
+        lane = rank % 8
+        for offset in range(7, 0, -1):
+            tpu.make_async_remote_copy(
+                output_vmem.at[(lane ^ offset) // (8 // token_scatter_owners), at],
+                output_vmem.at[token_scatter_owners + lane, at],
+                output_send_semaphores.at[offset - 1],
+                output_receive_semaphores.at[offset - 1],
+                device_id=(rank ^ offset,),
+                device_id_type=pl.DeviceIdType.MESH,
+            ).start()
+
+    def finish_boundary_by_groups(state, shared_transport_payload, reduced_expert_outputs, reduced_shared_outputs, own_tokens, rows,
+                                  wait_landed, landed):
+        """routed_boundary_by_groups: the grouped tail's final sums and pair-split gather, then the latent up projection and the
+        output transport's sends, by token group as each lands. The gather lands each group on its own semaphores
+        (routed_group_receives rows 2: from the other chips, 3: from the sibling), so this core knows which groups it holds.
+        Once all but one have landed (and a group core has made all its final sums), the latent up projection runs on every held
+        row, as the whole one does, and the landed groups' rows leave for their owners; once the last lands, it runs again and
+        the rest leave. Every row is summed, normalized and projected by the same ops as the whole tail's. ``state`` (SMEM):
+        the forwarded, held, final and sent group masks, then the projection passes run (bit 0: any, bit 1: the last). The t6
+        and t7 phases run inside t5 here, t7 twice a layer."""
+        lane, host = rank % 8, rank // 8
+        groups = routed_tail_groups
+        forwarded, held, final, sent, passes = range(5)
+
+        def bit(index, g):
+            return ((state[index] >> g) & 1) == 1
+
+        def set_bit(index, g):
+            state[index] = state[index] | (1 << g)
+
+        def piece(source_lane, g):
+            return expert_local_reduction_vmem.at[source_lane, rows(g), :]
+
+        def gather_sends(g):
+            # Whole to the sibling, and to the other chips' cores of parity g % 2, as _pair_split_gather_by_groups sends.
+            view = piece(lane, g)
+            return [
+                tpu.make_async_remote_copy(
+                    view, view, send_semaphores.at[offset - 1], routed_group_receives.at[3 if offset == 1 else 2, g],
+                    device_id=(rank ^ offset,), device_id_type=pl.DeviceIdType.MESH,
+                )
+                for offset in (1, *(2 * k + g % 2 for k in (3, 2, 1)))
+            ]
+
+        def held_count():
+            return sum(((state[held] >> g) & 1) for g in range(groups))
+
+        for index in range(5):
+            state[index] = 0
+
+        for parity in range(2):  # 0: the group's cores
+            @pl.when(own_tokens == (parity == 0))
+            def run_parity(parity=parity):
+                # The groups whose other-chip pieces land here directly (and are swapped to the sibling); the rest come swapped.
+                direct = [g for g in range(groups) if g % 2 == parity]
+                sources = [lane ^ (2 * k + parity) for k in (1, 2, 3)]
+                # Pieces from the sibling: three swapped ones of a group it holds directly, and its own shard's (group cores').
+                from_sibling = {g: (0 if g in direct else 3) + parity for g in range(groups)}
+                pair_send = communication_workspace.pair_semaphores[0]
+
+                def swaps(g):
+                    return [
+                        tpu.make_async_remote_copy(
+                            piece(source, g), piece(source, g), pair_send, routed_group_receives.at[3, g],
+                            device_id=(rank ^ 1,), device_id_type=pl.DeviceIdType.MESH,
+                        )
+                        for source in sources
+                    ]
+
+                def forward(g):
+                    wait_landed(piece(lane, g), routed_group_receives.at[2, g], 3)
+                    for copy in swaps(g):
+                        copy.start()
+                    set_bit(forwarded, g)
+
+                def forward_ready(g):
+                    return jnp.logical_not(bit(forwarded, g)) & landed(routed_group_receives.at[2, g], 3)
+
+                def sum_hosts(g):
+                    wait_landed(expert_host_reduction_vmem.at[host, rows(g), :], routed_group_receives.at[1, g], 3)
+                    encode_expert(
+                        decode_expert(expert_host_reduction_vmem[:, rows(g), :]),
+                        expert_local_reduction_vmem.at[lane, rows(g), :],
+                    )
+                    pl.semaphore_wait(routed_group_consumed.at[g], 7)
+                    for copy in gather_sends(g):
+                        copy.start()
+                    set_bit(final, g)
+
+                def store(g):
+                    if from_sibling[g]:
+                        wait_landed(piece(lane, g), routed_group_receives.at[3, g], from_sibling[g])
+                    if parity == 1:
+                        pl.semaphore_wait(routed_group_consumed.at[g], 7)
+                    store_group_tokens(reduced_expert_outputs, rank // 16, by_words=routed_tail_word_store, token_group=g)
+                    set_bit(held, g)
+
+                def store_ready(g):
+                    ready = jnp.logical_not(bit(held, g))
+                    if g in direct:
+                        ready &= bit(forwarded, g)
+                    if parity == 0:
+                        ready &= bit(final, g)
+                    if from_sibling[g]:
+                        ready &= landed(routed_group_receives.at[3, g], from_sibling[g])
+                    return ready
+
+                def project_and_send():
+                    last = held_count() == groups
+
+                    @pl.when(state[passes] == 0)
+                    def first_pass():
+                        with _phase("t6_shared_during_routed_gather"):
+                            finish_shared_host_reduction(shared_transport_payload, reduced_shared_outputs)
+                        latent_output_copy.wait()
+
+                    with _phase("t7_latent_up"):
+                        local_sum = latent_up(wait_weights=False)
+                        if after_latent_up is not None:
+                            pl.when(last)(after_latent_up)
+                    for g in direct:  # pieces that landed under the projection go on to the sibling before the sends
+                        pl.when(forward_ready(g))(functools.partial(forward, g))
+                    for g in range(groups):
+                        @pl.when(bit(held, g) & jnp.logical_not(bit(sent, g)))
+                        def send(g=g):
+                            send_transport_group(local_sum, g)
+                            set_bit(sent, g)
+                    state[passes] = state[passes] | jnp.where(last, 3, 1)
+
+                def project_ready():
+                    count = held_count()
+                    early = (count == groups - 1) & (state[passes] == 0)
+                    if parity == 0:
+                        early &= state[final] == (1 << groups) - 1
+                    return early | ((count == groups) & (state[passes] < 2))
+
+                items = [
+                    *((lambda g=g: jnp.logical_not(bit(final, g)) & landed(routed_group_receives.at[1, g], 3),
+                       functools.partial(sum_hosts, g)) for g in range(groups) if parity == 0),
+                    *((functools.partial(forward_ready, g), functools.partial(forward, g)) for g in direct),
+                    *((functools.partial(store_ready, g), functools.partial(store, g)) for g in range(groups)),
+                    (project_ready, project_and_send),
+                ]
+
+                def step(_):
+                    pick = jnp.int32(len(items))
+                    for i in range(len(items) - 1, -1, -1):
+                        pick = jnp.where(items[i][0](), i, pick)
+                    for i, (_, run) in enumerate(items):
+                        pl.when(pick == i)(run)
+                    return state[passes] >> 1
+
+                jax.lax.while_loop(lambda done: done == 0, step, jnp.int32(0))
+                if parity == 0:
+                    for g in range(groups):
+                        for copy in gather_sends(g):
+                            copy.wait_send()
+                for g in direct:
+                    for copy in swaps(g):
+                        copy.wait_send()
 
     def finish_routed_tail_by_groups(shared_transport_payload, reduced_expert_outputs, reduced_shared_outputs):
         """routed_tail_by_groups: the grouped, pair-split routed tail, run group by group. Each group's rows are summed by the same ops in
@@ -5198,6 +5474,19 @@ def moe(
             expert_shard_copy(offset).wait_send()
         _phase_end(t3)
         t5 = _phase_start("t5_routed_gather")
+        if routed_boundary_by_groups:
+            pl.run_scoped(
+                lambda state: finish_boundary_by_groups(state, shared_transport_payload, reduced_expert_outputs,
+                                                        reduced_shared_outputs, own_tokens, rows, wait_landed, landed),
+                tpu.SMEM((5,), jnp.int32),
+            )
+            for own in (True, False):
+                @pl.when(own_tokens == own)
+                def wait_host_sum_sends(own=own):
+                    for offset in host_sum_offsets(own):
+                        expert_copy(lane_payload, offset, True).wait_send()
+            _phase_end(t5)
+            return
         send_group, finish_gather = _pair_split_gather_by_groups(
             own_tokens,
             lambda source_lane: expert_local_reduction_vmem.at[source_lane, :lane_payload, :],
@@ -5380,6 +5669,62 @@ def moe(
         for semaphore in (10,) * (4 * tail_parts) + (11,) * (3 * tail_parts):
             tail_unit_copy(0, 0, 0, rank ^ 1, semaphore, receive_semaphores.at[11]).wait_send()
         _phase_end(t5)
+
+    def finish_routed_tail_from_host_partials(shared_transport_payload, reduced_expert_outputs, reduced_shared_outputs):
+        """routed_host_partials: the routed tail from every host's partials (:func:`_sum_host_partials` on the cores of this host's DP
+        group's lanes), then the group shards' gather."""
+        lane = rank % 8
+        own_tokens = lane % 2 == rank // 16
+        payload = ROUTED_SEND_GROUP_TOKENS * expert_payload
+        groups = routed_tail_groups
+
+        def direct_copy(view, offset):
+            return tpu.make_async_remote_copy(
+                view, view, send_semaphores.at[offset - 1], receive_semaphores.at[offset - 1],
+                device_id=(rank ^ offset,), device_id_type=pl.DeviceIdType.MESH,
+            )
+
+        def direct_receive(view, offset):
+            return tpu.make_async_copy(view, view, receive_semaphores.at[offset - 1])
+
+        def slot(source_lane):
+            return expert_local_reduction_vmem.at[source_lane, :lane_payload, :]
+
+        gather = _pair_split_gather_by_groups if pair_split_routed_gather else _direct_gather_by_groups
+        send_group, finish_gather = gather(
+            own_tokens, slot, groups, payload, direct_copy, direct_receive,
+            *((communication_workspace.pair_semaphores,) if pair_split_routed_gather else ()),
+        )
+
+        t3 = _phase_start("t3_routed_local")
+        # The in-host partials' sources, before the gather reuses their semaphores.
+        for offset in range(7, 0, -1):
+            @pl.when((lane ^ offset) % 2 == rank // 16)
+            def wait_in_host_sends(offset=offset):
+                expert_shard_copy(offset).wait_send()
+
+        pl.when(own_tokens)(lambda: _sum_host_partials(
+            expert_local_reduction_vmem, expert_host_reduction_vmem, routed_send_storage().at[pl.ds(lane * lane_payload, lane_payload)],
+            groups, payload, routed_group_receives, routed_group_consumed,
+            lambda value, destination: encode_expert(decode_expert(value), destination), send_group,
+        ))
+        _phase_end(t3)
+
+        t5 = _phase_start("t5_routed_gather")
+        if shared_polled:
+            with _phase("t6_shared_during_routed_gather"):
+                finish_shared_host_reduction(shared_transport_payload, reduced_shared_outputs)
+        finish_gather()
+        store_group_tokens(reduced_expert_outputs, rank // 16, by_words=routed_tail_word_store)
+        # The cross-host partials' sources: four lanes' shards to each other host.
+        for o in (1, 2, 3):
+            for _ in range(4):
+                expert_copy(lane_payload, o, True).wait_send()
+        _phase_end(t5)
+        if not shared_polled:
+            t6 = _phase_start("t6_shared_host")
+            finish_shared_host_reduction(shared_transport_payload, reduced_shared_outputs)
+            _phase_end(t6)
 
     def finish_reductions(
         local_expert_outputs,
@@ -5810,6 +6155,10 @@ def moe(
             _phase_end(t5)
             reduction_phase[0] += 2
             return
+        if reduce_scatter_routed_output and routed_host_partials:
+            finish_routed_tail_from_host_partials(shared_transport_payload, reduced_expert_outputs, reduced_shared_outputs)
+            reduction_phase[0] += 2
+            return
         if reduce_scatter_routed_output and routed_tail_by_groups:
             finish_routed_tail_by_groups(shared_transport_payload, reduced_expert_outputs, reduced_shared_outputs)
             reduction_phase[0] += 2
@@ -6208,6 +6557,47 @@ def moe(
                 run_expert_stream(None)
         start_routed_reduction(routed_outputs_vmem[...])
 
+    # group_transport sends on only this host's DP group's rows (block 2 q + group of each pair q), so only they are normalized
+    # and projected, as one block of whole tiles (every row's sums are its own).
+    group_block_tokens = batch_size // token_scatter_owners // 2
+    group_rows_only = token_scatter_output and group_transport and group_block_tokens % 8 == 0
+
+    def held_rows(ref):
+        if not group_rows_only:
+            return ref[...]
+        start = (rank // 16) * group_block_tokens
+        return jnp.concatenate([
+            ref[pl.ds(pl.multiple_of(start + 2 * q * group_block_tokens, 8), group_block_tokens)]
+            for q in range(token_scatter_owners)
+        ], axis=0)
+
+    def latent_up(wait_weights=True):
+        """The routed rows' latent normalization and up projection plus the shared rows: the FP32 sums of the held rows."""
+        routed = held_rows(routed_outputs_vmem).astype(jnp.bfloat16).astype(jnp.float32)
+        normalized = (
+            routed
+            * jax.lax.rsqrt(
+                jnp.sum(routed * routed, axis=1, keepdims=True)
+                / latent_feature_count
+                + epsilon
+            )
+            * weights.latent_normalization[...]
+        ).astype(jnp.bfloat16)
+        if wait_weights:
+            latent_output_copy.wait()
+        # The contraction is independent across batch rows. Let Mosaic lower
+        # it as one native row tile so the resident weight is consumed once.
+        up = _dot(
+            normalized[:, :expert_output_size],
+            weights.latent_output_projection_vmem[...],
+        )
+
+        return up + held_rows(
+            shared_outputs_vmem
+            if shared_sharded
+            else shared_outputs_vmem.at[:, pl.ds((rank % 8) * 1024, 1024)]
+        )
+
     def experts_and_reductions():
         if routed_send_in_expert_region:
             # A loop of one trip whose count is read at run time: the instruction overlays keep it as one region, so the routed sends
@@ -6231,48 +6621,13 @@ def moe(
         pl.run_scoped(with_tail_units, tpu.SMEM((3, 128), jnp.int32))
     else:
         experts_and_reductions()
-    t7 = _phase_start("t7_latent_up")
-    # group_transport sends on only this host's DP group's rows (block 2 q + group of each pair q), so only they are normalized
-    # and projected, as one block of whole tiles (every row's sums are its own).
-    group_block_tokens = batch_size // token_scatter_owners // 2
-    group_rows_only = token_scatter_output and group_transport and group_block_tokens % 8 == 0
-
-    def held_rows(ref):
-        if not group_rows_only:
-            return ref[...]
-        start = (rank // 16) * group_block_tokens
-        return jnp.concatenate([
-            ref[pl.ds(pl.multiple_of(start + 2 * q * group_block_tokens, 8), group_block_tokens)]
-            for q in range(token_scatter_owners)
-        ], axis=0)
-
-    routed = held_rows(routed_outputs_vmem).astype(jnp.bfloat16).astype(jnp.float32)
-    normalized = (
-        routed
-        * jax.lax.rsqrt(
-            jnp.sum(routed * routed, axis=1, keepdims=True)
-            / latent_feature_count
-            + epsilon
-        )
-        * weights.latent_normalization[...]
-    ).astype(jnp.bfloat16)
-    latent_output_copy.wait()
-    # The contraction is independent across batch rows. Let Mosaic lower
-    # it as one native row tile so the resident weight is consumed once.
-    up = _dot(
-        normalized[:, :expert_output_size],
-        weights.latent_output_projection_vmem[...],
-    )
-
-    local_sum = up + held_rows(
-        shared_outputs_vmem
-        if shared_sharded
-        else shared_outputs_vmem.at[:, pl.ds((rank % 8) * 1024, 1024)]
-    )
-    local_output = local_sum.astype(jnp.bfloat16)
-    if after_latent_up is not None:
-        after_latent_up()
-    _phase_end(t7)
+    if not routed_boundary_by_groups:  # otherwise the routed tail has projected and sent every token group
+        t7 = _phase_start("t7_latent_up")
+        local_sum = latent_up()
+        local_output = local_sum.astype(jnp.bfloat16)
+        if after_latent_up is not None:
+            after_latent_up()
+        _phase_end(t7)
     t8 = _phase_start("t8_output_transport")
     if token_scatter_output:
         # Each lane owns 1024 hidden columns for all tokens. Send each peer
@@ -6301,24 +6656,26 @@ def moe(
             def receive_slot(index):
                 return output_vmem.at[owners + index, pl.ds(0, owner_payload)]
 
-            group = rank // 16
-            for target in range(owners * split):
-                target_pair, target_half = divmod(target, split)
-                # The target pair's rows of this host's group: block 2 * pair + group. The other group's rows of local_sum are left
-                # unreduced by the routed and shared reductions and may hold any bits.
-                # Sliced from the FP32 sum, then rounded: a BF16 slice starting
-                # half-way into a packed row tile gave wrong rows.
-                if group_rows_only:
-                    row_start = target_pair * tokens_per_pair + target_half * owner_tokens
-                    rows = local_sum[row_start : row_start + owner_tokens]
-                else:
-                    row_start = 2 * target_pair * tokens_per_pair + target_half * owner_tokens
-                    rows = jnp.where(
-                        group == 0,
-                        local_sum[row_start : row_start + owner_tokens],
-                        local_sum[row_start + tokens_per_pair : row_start + tokens_per_pair + owner_tokens],
-                    )
-                send_slot(target)[...] = rows.astype(jnp.bfloat16).reshape(owner_payload, 128)
+            # routed_boundary_by_groups: the routed tail has written every token group's rows and started their sends.
+            if not routed_boundary_by_groups:
+                group = rank // 16
+                for target in range(owners * split):
+                    target_pair, target_half = divmod(target, split)
+                    # The target pair's rows of this host's group: block 2 * pair + group. The other group's rows of local_sum are left
+                    # unreduced by the routed and shared reductions and may hold any bits.
+                    # Sliced from the FP32 sum, then rounded: a BF16 slice starting
+                    # half-way into a packed row tile gave wrong rows.
+                    if group_rows_only:
+                        row_start = target_pair * tokens_per_pair + target_half * owner_tokens
+                        rows = local_sum[row_start : row_start + owner_tokens]
+                    else:
+                        row_start = 2 * target_pair * tokens_per_pair + target_half * owner_tokens
+                        rows = jnp.where(
+                            group == 0,
+                            local_sum[row_start : row_start + owner_tokens],
+                            local_sum[row_start + tokens_per_pair : row_start + tokens_per_pair + owner_tokens],
+                        )
+                    send_slot(target)[...] = rows.astype(jnp.bfloat16).reshape(owner_payload, 128)
             for own_pair in range(owners):
                 @pl.when(pair == own_pair)
                 def keep_own_rows(own_pair=own_pair):
@@ -6352,7 +6709,8 @@ def moe(
                     device_id=(rank ^ offset,),
                     device_id_type=pl.DeviceIdType.MESH,
                 )
-                copy.start()
+                if not routed_boundary_by_groups:
+                    copy.start()
                 copies.append(copy)
             for offset in range(7, 0, -1):
                 # The data lands in the sender's slot.
@@ -6638,7 +6996,7 @@ class ChunkedWeightStream:
             raise ValueError("Chunk sizes must cover the streamed axis")
         if not 1 <= self.depth <= self.chunks or base + self.depth > semaphores.shape[0]:
             raise ValueError("Stream depth must fit the chunks and the semaphores")
-        if self.overflow and not depth < self.depth < self.chunks:
+        if self.overflow and not depth < self.depth <= self.chunks:
             raise ValueError("Overflow slots must deepen a ring")
         if order is not None and len(set(self.sizes)) != 1:
             raise ValueError("A reordered stream needs equal chunk sizes")
@@ -7135,6 +7493,22 @@ def _gate_last_order(per_shard, chunk_columns):
     return order
 
 
+def _kda_output_peer_slot(chunks, depth, region_a, per_shard, leading, count):
+    """The first of ``count`` adjacent region-A slots (the first ``region_a`` of ``depth``) of a KDA input ring of
+    ``chunks`` positions whose last position is one of the last held shard's first ``leading``: once the held shards
+    before it have projected those (kda_projection_ahead_shapes), nothing loads into these slots again."""
+    last = chunks - per_shard
+
+    def free(slot):
+        final = slot + (chunks - 1 - slot) // depth * depth
+        return last <= final < last + leading
+
+    for first in range(region_a - count + 1):
+        if all(free(slot) for slot in range(first, first + count)):
+            return first
+    raise ValueError("KDA_OUTPUT_PEER_EARLY_SHAPES: no adjacent free input-ring slots for the output projection")
+
+
 def _traced_slot(stream, position):
     """Position ``position``'s (traced) ring slot of a column stream of 128-column BF16 chunks and its semaphore:
     the slot is a row range of one view of the stream's pool at a computed offset, so the caller needs no branch
@@ -7295,6 +7669,7 @@ def kda(
     chunk_by_head: bool = False,
     after_recurrence_chunk=None,
     fused_chunk_work=None,
+    lane_key_dots: int | None = None,
 ) -> None:
     """Execute one Kimi Delta Attention layer inside a Pallas program.
 
@@ -7319,7 +7694,8 @@ def kda(
     ``after_recurrence_chunk(index)`` runs in a rolled recurrence's chunk loop
     after chunk ``index`` releases its state. ``fused_chunk_work`` (a rolled verify recurrence) adds work to
     chunk ``index``'s own region: ``count(index)`` items, one of the static ``counts``; each item's ``wait(index,
-    item)`` runs before the recurrence and ``work(index, item)`` beside it.
+    item)`` runs before the recurrence and ``work(index, item)`` beside it. A chunk_by_head chunk with at least
+    ``lane_key_dots`` such items broadcasts its keys by lane broadcasts instead of on the MXU.
     """
     streams = streams or {}
     first_shard = shard_index in (None, 0) if first_call is None else first_call
@@ -7372,6 +7748,8 @@ def kda(
         raise ValueError("after_recurrence_chunk needs a rolled recurrence")
     if fused_chunk_work is not None and not (rolled and sequence_rows > 1):
         raise ValueError("fused_chunk_work needs a rolled verify recurrence")
+    if lane_key_dots is not None and not (fused_chunk_work is not None and chunk_by_head):
+        raise ValueError("lane_key_dots needs fused_chunk_work and chunk_by_head")
     if output_gate_rows is not None and not (rolled and projected_rows is not None):
         raise ValueError("output_gate_rows needs a rolled recurrence of projected rows")
     row_chunk = state_stream.chunk if state_stream is not None else _kda_row_chunk(batch_size)
@@ -7772,21 +8150,30 @@ def kda(
                     state = saved_state.astype(jnp.float32)
                 return rows
 
-            def run_sequences_by_head_broadcasts(history_chunk, state_chunk, firsts, rows_values):
+            def run_sequences_by_head_broadcasts(history_chunk, state_chunk, firsts, rows_values, lane_keys=False):
                 """``run_sequence`` for the sequences at rows ``firsts`` of a rolled chunk's buffers, one head at
                 a time and side by side: each step advances every sequence's recurrence by one row, so their
                 independent chains interleave. Each row's key and query broadcast runs its matmul
-                (``_sublane_broadcast_groups``) where the head's recurrence reaches the row. The same operations
+                (``_sublane_broadcast_groups``) where the head's recurrence reaches the row; with ``lane_keys`` the
+                keys are lane broadcasts, as the decays are, and leave the MXU to other work. The same operations
                 in the same order on every element; the post-states go to the buffers in place."""
                 row_values, row_rates, row_decays = rows_values
+
+                def lane_broadcast(vector):
+                    return vector[:, None]
+
                 sequences = []
                 for first in firsts:
                     window = jnp.concatenate(
                         (history_chunk[first, :, :, :head_count], row_values[first : first + sequence_rows]), axis=0)
                     prepared = prepare_sequence(window)
-                    broadcasts = [broadcast for group in _sublane_broadcast_groups([
-                        vector[head] for row_vectors in prepared for vector in row_vectors[:2] for head in range(head_count)
-                    ]) for broadcast in group]
+                    vectors = [
+                        vector[head] for row_vectors in prepared for vector in row_vectors[:2] for head in range(head_count)]
+                    on_lanes = [lane_keys and index // head_count % 2 == 0 for index in range(len(vectors))]
+                    matmuls = iter([broadcast for group in _sublane_broadcast_groups(
+                        [vector for vector, lane in zip(vectors, on_lanes) if not lane]) for broadcast in group])
+                    broadcasts = [functools.partial(lane_broadcast, vector) if lane else next(matmuls)
+                                  for vector, lane in zip(vectors, on_lanes)]
                     decays, rates = [], []
                     for offset in range(sequence_rows):
                         history_chunk[first + offset, :, :, :head_count] = window[offset + 1 : offset + 4]
@@ -7857,6 +8244,7 @@ def kda(
                         live = state_stream.chunk_live(index)
 
                         def run_chunk(fused_items=0, recur=True):
+                            lane_keys = lane_key_dots is not None and fused_items >= lane_key_dots
                             # Every DMA wait first: a wait is a scheduling boundary.
                             for item in range(fused_items):
                                 fused_chunk_work.wait(index, item)
@@ -7873,7 +8261,8 @@ def kda(
                                 for group in range(0, chunk, step):
                                     rows += run_sequences_by_head_broadcasts(
                                         history_chunk, state_chunk,
-                                        range(group, min(group + step, chunk), sequence_rows), chunk_values)
+                                        range(group, min(group + step, chunk), sequence_rows), chunk_values,
+                                        lane_keys)
                             else:
                                 for local in range(0, chunk, sequence_rows):
                                     def store(offset, history, state, local=local):
@@ -10831,15 +11220,16 @@ def _dp_moe_row_pieces_in_out(rows, out, owned_out, sends, pieces, pair_semaphor
     return send_piece, finish, own_rows
 
 
-def _in_arrival_order(count, ready, body):
+def _in_arrival_order(count, ready, body, *, ready_sees_done=False):
     """Run ``body(i)`` once for each ``i`` in ``range(count)`` (static): repeatedly the lowest-index unprocessed ``i`` whose ``ready(i)``
-    (a scalar predicate) holds, polling while none does."""
+    (a scalar predicate) holds, polling while none does. ``ready_sees_done``: ``ready(i, done)``, with bit ``j`` of ``done`` set for
+    every ``j`` run so far."""
     assert count <= 31, count  # the done bits fit an int32
 
     def step(done):
         pick = jnp.int32(count)
         for i in range(count - 1, -1, -1):
-            pick = jnp.where((((done >> i) & 1) == 0) & ready(i), i, pick)
+            pick = jnp.where((((done >> i) & 1) == 0) & (ready(i, done) if ready_sees_done else ready(i)), i, pick)
 
         @pl.when(pick < count)
         def run():
@@ -10848,6 +11238,112 @@ def _in_arrival_order(count, ready, body):
         return jnp.where(pick < count, done | (jnp.int32(1) << pick), done)
 
     jax.lax.while_loop(lambda done: done != (1 << count) - 1, step, jnp.int32(0))
+
+
+def _send_partial_to_owners(source, slots, target_lane, shard_row, group, lane_payload, send_semaphores, receives):
+    """ROUTED_HOST_PARTIALS_SHAPES: start the copies of ``source``, this core's partial of row group ``group`` of ``target_lane``'s
+    shard (from row ``shard_row``), to the core of that lane on each host of the shard's DP group (host ^ o: o 0 and 1 for this
+    host's group, else 2 and 3), into its ``slots`` [8, rows, 128] at slot ``rank % 8``, rows of host offset o (``o * lane_payload``
+    on), on ``receives[o, group]``; the lane's own core keeps its partial. Send semaphore ``target_lane ^ lane`` - 1 in-host, 6 + o
+    across hosts."""
+    rank = jax.lax.axis_index("tp")
+    lane = rank % 8
+    offset = target_lane ^ lane
+    owner_hosts = (rank // 16) ^ (target_lane % 2)
+    for o in range(4):
+        @pl.when((o // 2 == owner_hosts) & ((offset != 0) if o == 0 else True))
+        def send_to_owner(o=o):
+            tpu.make_async_remote_copy(
+                source,
+                slots.at[lane, pl.ds(pl.multiple_of(o * lane_payload + shard_row, 8), source.shape[0]), :],
+                send_semaphores.at[offset - 1] if o == 0 else send_semaphores.at[6 + o],
+                receives.at[o, group],
+                device_id=(rank ^ (8 * o) ^ offset,),
+                device_id_type=pl.DeviceIdType.MESH,
+            ).start()
+
+
+def _sum_host_partials(slots, host_sums, own_partials, groups, group_rows, receives, consumed, reduce, send_group):
+    """ROUTED_HOST_PARTIALS_SHAPES, on a core of its host's DP group's lanes: :func:`_send_partial_to_owners`' partials of this
+    lane's shard, ``groups`` row groups of ``group_rows`` rows, into every host's sum and those into the shard's. Each host's eight
+    partials (``slots`` rows of its host offset, by source lane; this core's from ``own_partials``) are summed once they have
+    landed, by ``reduce(partials [8, rows, 128], destination)`` into that host's rows of ``host_sums`` [4, rows, 128], as the host's
+    own lane would. A group's four host sums are summed by ``reduce`` into its rows of this core's slot (region 0), then
+    ``send_group(g)``, once the host's other group cores have read their in-host partials of the group (``consumed[g]``, which this
+    core signals them in turn). All in arrival order, with no wait for anything that has not happened: the cores' orders differ."""
+    rank = jax.lax.axis_index("tp")
+    lane, host = rank % 8, rank // 8
+    lane_payload = groups * group_rows
+    # Items: i < groups, group i's sum of host sums and gather; then host offset o's sum of group g at groups + o * groups + g.
+    every_host = sum(1 << (groups + o * groups) for o in range(4))  # group 0's host sums' bits in the done bits
+
+    def rows(g, o=0):
+        return pl.ds(pl.multiple_of(o * lane_payload + g * group_rows, 8), group_rows)
+
+    slots.at[lane, :lane_payload, :][...] = own_partials[...]
+
+    def ready(i, done):
+        g, o = i % groups, jnp.maximum(i - groups, 0) // groups
+        # DMA counters count 32-byte units; seven host-mates' partials, or another host's eight.
+        landed = pl.semaphore_read(receives.at[o, g]) >= jnp.where(o == 0, 7, 8) * (group_rows * 128 * 4 // 32)
+        summed = ((done >> g) & every_host) == every_host
+        return jnp.where(i < groups, summed & (pl.semaphore_read(consumed.at[g]) >= 3), landed)
+
+    def run(i):
+        g = i % groups
+
+        @pl.when(i < groups)
+        def sum_hosts():
+            reduce(host_sums[:, rows(g), :], slots.at[lane, rows(g), :])
+            pl.semaphore_wait(consumed.at[g], 3)
+            send_group(g)
+
+        @pl.when(i >= groups)
+        def sum_host():
+            o = (i - groups) // groups
+            view = slots.at[lane, rows(g, o), :]
+            for _ in range(7):
+                tpu.make_async_copy(view, view, receives.at[o, g]).wait()
+            pl.when(o > 0)(lambda: tpu.make_async_copy(view, view, receives.at[o, g]).wait())
+            reduce(slots[:, rows(g, o), :], host_sums.at[host ^ o, rows(g), :])
+
+            @pl.when(o == 0)
+            def release_in_host_rows():
+                # The group's in-host receive rows are read: the host's other group cores' gathers may write them.
+                for offset in (2, 4, 6):
+                    pl.semaphore_signal(consumed.at[g], 1, device_id=(rank ^ offset,), device_id_type=pl.DeviceIdType.MESH)
+
+    _in_arrival_order(5 * groups, ready, run, ready_sees_done=True)
+
+
+def _direct_gather_by_groups(own_tokens, slot, groups, group_rows, direct_copy, direct_receive):
+    """The grouped routed-output gather without the pair split, group by group: ``(send, finish)``. ``send(g)`` (a group core, once row
+    group ``g`` of its shard, ``group_rows`` rows, is final) sends it to the host's seven other cores; ``finish()`` returns once every
+    core holds every group shard. Arguments as :func:`_pair_split_gather_by_groups`'."""
+    rank = jax.lax.axis_index("tp")
+    lane = rank % 8
+
+    def sends(g):
+        view = slot(lane).at[pl.ds(pl.multiple_of(g * group_rows, 8), group_rows)]
+        return [direct_copy(view, offset) for offset in range(7, 0, -1)]
+
+    def send(g):
+        for copy in sends(g):
+            copy.start()
+
+    def finish():
+        for parity in range(2):  # 0: the group's cores, whose fellow group cores are at even offsets
+            @pl.when(own_tokens == (parity == 0))
+            def receive_groups(parity=parity):
+                for offset in range(7, 0, -1):
+                    if offset % 2 == parity:
+                        direct_receive(slot(lane ^ offset), offset).wait()  # every group of that core's shard
+                if parity == 0:
+                    for g in range(groups):
+                        for copy in sends(g):
+                            copy.wait_send()
+
+    return send, finish
 
 
 def _pair_split_gather_by_groups(
@@ -12952,7 +13448,10 @@ def _mla_scoped_scratch(
                                                  batch_size, dcp_heads, sequence_rows, dcp_dtype))),
                                 compact_new_rows=(_four_ring_slots(index_scores, batch_size, sequence_rows)
                                                   or mla_dcp.gathered_ring(batch_size, dcp_heads, sequence_rows,
-                                                                           index_gather)),
+                                                                           index_gather)
+                                                  or bool(index_scores) and _dp2_chunked_shape(
+                                                      batch_size, sequence_rows)
+                                                  in _config().dcp_compact_new_rows_shapes),
                                 gathered=index_gather,
                                 **mla_dcp.target_page_plan(batch_size, dcp_heads, sequence_rows, dcp_dtype,
                                                            index_keys=index_scores, gathered=index_gather)),
@@ -13563,7 +14062,24 @@ def stack(
     host_combine_count = len(mla_dcp.host_combine_scratch(
         batch_size // attention_dp, 3 * attention_dp, index_keys=index_keys, cache_dtype=states[2].dtype,
         sequence_rows=sequence_rows))
-    mla_scoped_scratch = _mla_scoped_scratch(
+    # DCP: buffers group peers' remote copies land in.
+    dcp_buffers = mla_dcp.persistent_scratch(group_rows, heads=3 * attention_dp,
+                                             cache_dtype=states[2].dtype, sequence_rows=sequence_rows,
+                                             query_relay=_query_relay(index_keys, group_rows, sequence_rows),
+                                             combine_columns=_combine_columns(index_keys, group_rows, sequence_rows,
+                                                                              states[2].dtype),
+                                             four_slots=(_four_ring_slots(index_keys, group_rows, sequence_rows)
+                                                         and (group_rows // sequence_rows, sequence_rows)
+                                                         not in _config().dcp_host_combine_shapes),
+                                             gathered=index_gather, query_wires=dcp_query_wires,
+                                             double_send=bool(index_keys) and _dp2_chunked_shape(
+                                                 group_rows, sequence_rows) in _config().dcp_double_send_shapes)
+    # With query wires no peer writes the DCP VMEM buffers outside the MLA layer's scope: the query packets land in
+    # HBM, and a peer sends its partials only after a select this rank takes part in, while this rank leaves the scope
+    # only after every peer's partials have merged and its own have left. So they are scoped, not persistent (the
+    # persistent slots hold stubs), and share VMEM with the KDA layers' scope.
+    dcp_buffers_scoped = dcp_query_wires
+    mla_scoped_scratch = (*_mla_scoped_scratch(
         local_weights,
         # Attention DP runs MLA on the group's rows, one shard at a time.
         batch_size=batch_size // attention_dp,
@@ -13574,7 +14090,7 @@ def stack(
         index_scores=index_keys,
         index_debug=index_debug,
         index_gather=index_gather,
-    )
+    ), *(dcp_buffers[:mla_dcp.PERSISTENT_BUFFERS] if dcp_buffers_scoped else ()))
     routed_stream = _routed_stream(batch_size)
     moe_scoped_scratch = _moe_scoped_scratch(
         local_weights,
@@ -13663,7 +14179,14 @@ def stack(
     pair_split_transport = group_transport and not single_owner and dp2_shape in OUTPUT_TRANSPORT_PAIR_SPLIT_SHAPES
     # The rank pair's swap semaphores (communication_workspace.pair_semaphores).
     pair_semaphores_held = pair_split_gather or pair_split_pieces or pair_split_routed_gather
-    routed_tail_by_groups = moe_routed_reduce_scatter and dp2_shape in ROUTED_TAIL_BY_GROUPS_SHAPES
+    # moe's early sends need the stream and no B256 VMEM profile; the host partials' slots, one shared reduction chunk.
+    routed_host_partials = (moe_routed_reduce_scatter and dp2_shape in ROUTED_HOST_PARTIALS_SHAPES and routed_stream
+                            and not _vmem_profile() and _shared_reduction_chunks(batch_size) == 1)
+    routed_tail_by_groups = moe_routed_reduce_scatter and dp2_shape in ROUTED_TAIL_BY_GROUPS_SHAPES and not routed_host_partials
+    routed_boundary_by_groups = (routed_tail_by_groups and dp2_shape in ROUTED_BOUNDARY_BY_GROUPS_SHAPES and group_transport
+                                 and moe_token_scatter_output and sp_owners == 4 and not single_owner and not pair_split_transport)
+    if routed_host_partials:
+        moe_scoped_scratch = (*moe_scoped_scratch, *routed_host_partials_scratch(batch_size))
     # KernelConfig.kda_output_over_input_ring_shapes: the KDA input ring gains the output ring's slot count.
     kda_input_ring, kda_output_ring = (stream_config.get(name, (1, 1)) for name in ("k_projection", "k_o"))
     kda_output_overlay = (
@@ -13733,6 +14256,22 @@ def stack(
     # KDA_GATE_LAST_SHAPES (rolled held shards only; checked where they run).
     kda_gate_last = (dp2_shape in KDA_GATE_LAST_SHAPES and dp2_shape in _config().kda_projection_ahead_shapes
                      and stream_kda_state and sequence_rows > 1 and not kda_shard_swap)
+    # KDA_OUTPUT_PEER_EARLY_SHAPES: the output projection's peer-half slots' byte offset in the input ring.
+    kda_output_peer_offset = None
+    if (dp2_shape in KDA_OUTPUT_PEER_EARLY_SHAPES and kda_gate_last and kda_region_b_slots and not kda_output_overlay
+            and not project_after_state and "project" not in DEBUG_SKIP):
+        output_chunks, output_depth = stream_config["k_o"]
+        output_slot_bytes = pool_alias.storage_size(pooled_shape("k_o"), local_weights["k_o"].dtype) // output_depth
+        if (output_chunks, output_depth) != (4, 2):
+            raise ValueError("KDA_OUTPUT_PEER_EARLY_SHAPES: the output projection streams as four halves through two slots")
+        input_chunks, input_depth = stream_config["k_projection"]
+        per_shard = input_chunks // attention_dp
+        first_slot = _kda_output_peer_slot(
+            input_chunks, input_depth + kda_region_b_slots, input_depth, per_shard,
+            per_shard - len(_kda_gate_chunks(_chunk_sizes(
+                local_weights["k_projection"].shape[1] // attention_dp, per_shard, 128)[0])),
+            -(-2 * output_slot_bytes // kda_input_slot_bytes))
+        kda_output_peer_offset = first_slot * kda_input_slot_bytes
     if (group_routed_output or group_transport) and not (
         sp_owners == 4 and moe_token_scatter_output and moe_routed_reduce_scatter
         and batch_size >= 32 and batch_size % 8 == 0
@@ -13925,7 +14464,7 @@ def stack(
             if _vmem_profile() or pair_split_pieces:
                 swap_receives = pair_receive
         routed_group_receives = routed_group_consumed = None
-        if routed_tail_by_groups:
+        if routed_tail_by_groups or routed_host_partials:
             *common, routed_group_receives, routed_group_consumed = common
         routed_consumed = shared_consumed = None
         if moe_routed_reduce_scatter:
@@ -15403,14 +15942,13 @@ def stack(
             value = pool_weights[name]
             return pool_alias.storage_size(value.shape, value.dtype)
 
-        def weight_stream(name, source, full, *, offset=None):
+        def weight_stream(name, source, full, *, offset=None, overflow=None):
             """The stream that owns ``name``'s copy, or None when the weight is
             one chunk (plain whole-weight copy)."""
             axis = STREAMED_WEIGHTS[name][0]
             chunks, depth = stream_config.get(name, (1, 1))
             if chunks == 1:
                 return None
-            overflow = None
             if name == "k_projection" and kda_region_b_slots:
                 # From region B's start (_pool_layout): a KDA layer holds nothing there before its MoE prepare.
                 overflow = (pool_layout["latent_up"], kda_region_b_slots)
@@ -15526,6 +16064,8 @@ def stack(
                 "output": weight_stream(
                     "k_o", layer_weights["k_o"].at[state_index], kda_views[3],
                     offset=base + storage("k_gate") + output_offset,
+                    overflow=(None if kda_output_peer_offset is None
+                              else (base + storage("k_gate") + kda_output_peer_offset, 2)),
                 ),
             }
             if kda_output_overlay:
@@ -16451,6 +16991,8 @@ def stack(
                             chunk_columns = input_stream.sizes[0]
                         if kda_gate_last and not (rolled_shards and projection_ahead) and "kda" not in DEBUG_SKIP:
                             raise ValueError("KDA_GATE_LAST_SHAPES needs rolled held shards that project ahead")
+                        if kda_output_peer_offset is not None and not (rolled_shards and projection_ahead):
+                            raise ValueError("KDA_OUTPUT_PEER_EARLY_SHAPES needs rolled held shards that project ahead")
                         # A held shard's input-projection positions before its recurrence (the rest are its output
                         # gate's, with KDA_GATE_LAST_SHAPES).
                         leading = per_shard - len(_kda_gate_chunks(chunk_columns)) if kda_gate_last and rolled_shards else per_shard
@@ -16618,6 +17160,9 @@ def stack(
 
                             @pl.loop(0, attention_dp)
                             def shard_loop(shard):
+                                if kda_output_peer_offset is not None:
+                                    # The shards before projected the last shard's leading positions out of these slots.
+                                    pl.when(shard == attention_dp - 1)(streams["output"].start_overflow)
                                 if shared_state_stream.deferred_writes is not None:
                                     @pl.when(shard > 0)
                                     def start_deferred_writes():
@@ -16659,6 +17204,7 @@ def stack(
                                     ) if kda_gate_last else None,
                                     first_call=False,
                                     chunk_by_head=dp2_shape in KDA_HEAD_RECURRENCE_SHAPES,
+                                    lane_key_dots=KDA_LANE_KEY_FUSED_DOTS.get(dp2_shape) if fused_ahead else None,
                                     **rolled_ahead(projection, shard),
                                 )
 
@@ -16859,6 +17405,11 @@ def stack(
                     ))
 
                 def compute(new_key_vmem, new_value_vmem, *workspace):
+                    dcp_buffers_ref = dcp_persistent
+                    if dcp_buffers_scoped:
+                        count = mla_dcp.PERSISTENT_BUFFERS
+                        workspace, scoped_buffers = workspace[:-count], workspace[-count:]
+                        dcp_buffers_ref = (*scoped_buffers, *dcp_persistent[count:])
                     host_combine = None
                     if host_combine_count:
                         workspace, host_combine = workspace[:-host_combine_count], workspace[-host_combine_count:]
@@ -16988,7 +17539,7 @@ def stack(
                                                      owner=(None if dcp_owner_table is None
                                                             else mla_dcp.owner_index(dcp_owner_table) % mla_dcp.GROUP),
                                                      table_row=group_table_row),
-                                    mla_dcp.DcpWorkspace(*dcp_persistent, *dcp_scoped, query_wires=query_wires_ref),
+                                    mla_dcp.DcpWorkspace(*dcp_buffers_ref, *dcp_scoped, query_wires=query_wires_ref),
                                 ),
                                 epsilon=eps,
                                 sequence_rows=sequence_rows,
@@ -17018,7 +17569,7 @@ def stack(
                                 mla_dcp.DcpCache(pool_ref, table_ref, paged_pages, state_index,
                                                  owner=(None if dcp_owner_table is None
                                                         else mla_dcp.owner_index(dcp_owner_table))),
-                                mla_dcp.DcpWorkspace(*dcp_persistent, *dcp_scoped, query_wires=query_wires_ref),
+                                mla_dcp.DcpWorkspace(*dcp_buffers_ref, *dcp_scoped, query_wires=query_wires_ref),
                             ),
                             host_combine=host_combine,
                             live_ref=live_ref,
@@ -17485,6 +18036,11 @@ def stack(
                     prefetch_router(layer_index + 1)
 
             def run_mixture(*resources):
+                layer_communication = communication_workspace
+                if routed_host_partials:
+                    *resources, host_reduction_vmem, send_vmem = resources
+                    layer_communication = dataclasses.replace(
+                        communication_workspace, expert_host_reduction_vmem=host_reduction_vmem, routed_send_vmem=send_vmem)
                 buffer_slot = layer_index % 2
                 bias_vmem = routing_biases_vmem.at[buffer_slot]
                 latent_norm_vmem = latent_norms_vmem.at[buffer_slot]
@@ -17556,6 +18112,8 @@ def stack(
                     pipelined_sibling_tail=dp2_request_shape in ROUTED_TAIL_SHARD_PIPELINE_SHAPES,
                     early_routed_sends=dp2_shape in EARLY_ROUTED_SEND_SHAPES,
                     routed_tail_by_groups=routed_tail_by_groups,
+                    routed_boundary_by_groups=routed_boundary_by_groups,
+                    routed_host_partials=routed_host_partials,
                     routed_tail_word_store=dp2_shape in ROUTED_TAIL_WORD_STORE_SHAPES,
                     in_stream_routed_tail=dp2_shape in IN_STREAM_ROUTED_TAIL_SHAPES,
                     in_stream_tail_by_units=dp2_shape in IN_STREAM_TAIL_BY_UNITS_SHAPES,
@@ -17585,7 +18143,7 @@ def stack(
                         expert_semaphores,
                     ),
                     workspace=MixtureOfExpertsWorkspace(*workspace_resources),
-                    communication_workspace=communication_workspace,
+                    communication_workspace=layer_communication,
                     epsilon=eps,
                     synchronize_devices=False,
                     routing_projection_is_prefetched=True,
@@ -18301,33 +18859,25 @@ def stack(
             if attention_dp > 1
             else ()
         ),
-        # DCP: buffers group peers' remote copies land in.
-        *mla_dcp.persistent_scratch(group_rows, heads=3 * attention_dp,
-                                    cache_dtype=states[2].dtype, sequence_rows=sequence_rows,
-                                    query_relay=_query_relay(index_keys, group_rows, sequence_rows),
-                                    combine_columns=_combine_columns(index_keys, group_rows, sequence_rows,
-                                                                     states[2].dtype),
-                                    four_slots=(_four_ring_slots(index_keys, group_rows, sequence_rows)
-                                                and (group_rows // sequence_rows, sequence_rows)
-                                                not in _config().dcp_host_combine_shapes),
-                                    gathered=index_gather, query_wires=dcp_query_wires,
-                                    double_send=bool(index_keys) and _dp2_chunked_shape(group_rows, sequence_rows)
-                                    in _config().dcp_double_send_shapes),
+        # DCP: buffers group peers' remote copies land in (dcp_buffers).
+        *((*(tpu.VMEM((32, 128), buffer.dtype) for buffer in dcp_buffers[:mla_dcp.PERSISTENT_BUFFERS]),
+           *dcp_buffers[mla_dcp.PERSISTENT_BUFFERS:]) if dcp_buffers_scoped else dcp_buffers),
         # Kimi-K3.1: the select's inboxes and at chunked batches the index fields', which peers write.
         *dsa_persistent,
         *communication_scratch(
             batch_size, attention_dp, single_owner, dp2_shape in IN_STREAM_ROUTED_TAIL_SHAPES,
-            dp2_shape in IN_STREAM_TAIL_BY_UNITS_SHAPES,
+            dp2_shape in IN_STREAM_TAIL_BY_UNITS_SHAPES, host_partials=routed_host_partials,
         )[:-1],
         tpu.VMEM((batch_size, 4096), jnp.bfloat16),
         *projection_staging_scratch(
             batch_size, attention_dp, single_owner,
             own_rows=0 if own_attention_split is None else max(own_attention_split, dp_held_rows - own_attention_split),
             row_parts=output_row_parts),
-        *(() if routed_send_on_staging else routed_send_scratch(batch_size)),
+        *(() if routed_send_on_staging or routed_host_partials else routed_send_scratch(batch_size)),
         *((tpu.SemaphoreType.REGULAR((3,)),) if moe_routed_reduce_scatter else ()),
-        *((tpu.SemaphoreType.DMA((2, ROUTED_TAIL_MAX_GROUPS)), tpu.SemaphoreType.REGULAR((ROUTED_TAIL_MAX_GROUPS + 1,)))
-          if routed_tail_by_groups else ()),
+        *((tpu.SemaphoreType.DMA((4 if routed_host_partials or routed_boundary_by_groups else 2, ROUTED_TAIL_MAX_GROUPS)),
+           tpu.SemaphoreType.REGULAR((ROUTED_TAIL_MAX_GROUPS + 1,)))
+          if routed_tail_by_groups or routed_host_partials else ()),
         # The HBM-wire MoE-input gather swaps wire slot s on pair receive s (s = 0, the own rows' slot, is the shared receive);
         # its forwards from peer rank ^ 2k land on pair receive 4 * DP + k - 1, then come the other groups' column chunks.
         # The pair-split rows-as-ready gather (_dp_moe_row_pieces_in_out) lands its sends and forwards on the same slots.
@@ -18384,9 +18934,10 @@ def stack(
         "expert_local_reduction", "shared_host_reduction", "expert_host_reduction",
         "attention_features", "attention_output", "send_semaphores",
         "receive_semaphores", "reduction_phase", "latent_gather",
-        *(("projection_staging", *(() if routed_send_on_staging else ("routed_send",))) if batch_size > 32 else ()),
+        *(("projection_staging", *(() if routed_send_on_staging or routed_host_partials else ("routed_send",)))
+          if batch_size > 32 else ()),
         *(("routed_consumed",) if moe_routed_reduce_scatter else ()),
-        *(("routed_group_receives", "routed_group_consumed") if routed_tail_by_groups else ()),
+        *(("routed_group_receives", "routed_group_consumed") if routed_tail_by_groups or routed_host_partials else ()),
         *(("pair_send_semaphore", "pair_receive_semaphore") if pair_semaphores_held else ()),
         *(("pair_ready",) if pair_ready_held else ()),
         *(("output_pair_semaphores",) if output_by_core or output_row_chunks > 1 else ()),
@@ -18424,6 +18975,7 @@ def stack(
                         *(dsa_decode.SCOPED_NAMES + dsa_select.SCOPED_NAMES if index_keys else ()),
                         *(dsa_gather.SCOPED_NAMES if index_gather else ()),
                         *(mla_dcp.HOST_COMBINE_NAMES if host_combine_count else ()),
+                        *(mla_dcp.PERSISTENT_NAMES[:mla_dcp.PERSISTENT_BUFFERS] if dcp_buffers_scoped else ()),
                     ),
                     mla_scoped_scratch,
                     strict=True,
@@ -18482,6 +19034,7 @@ def stack(
                         "output receive semaphores", "latent send semaphores",
                         "latent receive semaphores",
                         *(("routing selection source", "routing selections") if shard_routing else ()),
+                        *(("routed host reduction", "routed send") if routed_host_partials else ()),
                     ),
                     moe_scoped_scratch,
                     strict=True,

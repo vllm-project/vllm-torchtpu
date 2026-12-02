@@ -62,3 +62,35 @@ def test_in_arrival_order_runs_the_lowest_ready_index_first(released_by, expecte
         interpret=True,
     )(jnp.asarray(released_by, jnp.int32))
     np.testing.assert_array_equal(np.asarray(order), expected)
+
+
+def test_in_arrival_order_readiness_sees_the_done_bits():
+    count = 3
+    # Index 0 is ready once index 2 has run, 2 once 1 has, 1 at once.
+    after = {0: 2, 1: None, 2: 1}
+
+    def kernel(order_ref, runs_ref):
+        runs_ref[0] = 0
+
+        def ready(i, done):
+            ready_now = jnp.bool_(False)
+            for index, before in after.items():
+                ok = True if before is None else ((done >> before) & 1) == 1
+                ready_now = jnp.where(i == index, ok, ready_now)
+            return ready_now
+
+        def body(i):
+            order_ref[runs_ref[0]] = i
+            runs_ref[0] += 1
+
+        decode_megakernel._in_arrival_order(count, ready, body, ready_sees_done=True)
+
+    smem = pl.BlockSpec(memory_space=pltpu.SMEM)
+    order = pl.pallas_call(
+        kernel,
+        out_shape=jax.ShapeDtypeStruct((count,), jnp.int32),
+        out_specs=smem,
+        scratch_shapes=[pltpu.SMEM((1,), jnp.int32)],
+        interpret=True,
+    )()
+    np.testing.assert_array_equal(np.asarray(order), (1, 2, 0))

@@ -901,13 +901,32 @@ class KernelConfig:
     # query packets relay: a chunked call sends every chunk's query packets before the
     # indexer scores, into per-chunk slots of an HBM wire, so the query all-gather
     # crosses the group under the score and select instead of sharing the chunk loop's
-    # links with the combine. Its loop merges every chunk but the last two (not
-    # dcp_tail_merge_shapes). The same values.
+    # links with the combine. Its loop merges every chunk but the last half of its ring
+    # slots (not dcp_tail_merge_shapes). The same values.
     dcp_query_wire_shapes: tuple[tuple[int, int], ...] = (
         (32, 4),
         (48, 4),
         (64, 4),
     )
+    # Of dcp_query_wire_shapes, these: the partials take
+    # mla_dcp.QUERIES_AHEAD_COMBINE_SLOTS ring slots, not four, each chunk merged half
+    # that many chunks later in the loop, as at dcp_queries_ahead_shapes. The same
+    # values.
+    dcp_query_wire_deep_ring_shapes: tuple[tuple[int, int], ...] = (
+        (32, 4),
+        (48, 4),
+        (64, 4),
+    )
+    # Attention DP2 verifies at these shapes (requests, rows per sequence): a chunked
+    # call holds each row's new-token latent once ([chunks, 8, 640] f32, as the B16x4
+    # and B32x4 verifies do), not once a head slot, and broadcasts it to the head slots
+    # when a chunk merges. Frees 1.25 MiB of the MLA scope at 256x4. The same values.
+    dcp_compact_new_rows_shapes: tuple[tuple[int, int], ...] = ((64, 4),)
+    # Of dcp_query_wire_shapes, these: the chunk loop starts staging chunk c + 1's
+    # packets from the wire into the query slot as soon as chunk c's queries are built
+    # from it, so the copy crosses under chunk c's attention, not only under the next
+    # merge. The same values.
+    dcp_query_wire_early_stage_shapes: tuple[tuple[int, int], ...] = ((32, 4), (48, 4))
     # Plain attention DP2 at these shapes (requests, 1): the chunked combine's last
     # chunk sends its partials in two blocks, the first (the whole BF16 tiles of packet
     # rows that leave some rows behind) as soon as the rows that fill it have attended,
@@ -929,7 +948,7 @@ class KernelConfig:
     # chunk before it still leaves the other one, waiting only for the sends of two
     # chunks back. The same packets. Not plain B128 (VMEM at serving table pages).
     dcp_double_send_shapes: tuple[tuple[int, int], ...] = (
-        (32, 4), (64, 4), (4, 8), (16, 4), (24, 4), (96, 1),
+        (32, 4), (48, 4), (64, 4), (4, 8), (16, 4), (24, 4), (96, 1),
     )
     # Attention DP2 at these shapes (requests, rows per sequence): a chunked call runs the
     # caller's independent work (DcpAttention.attend's ``between``: the output gates) once
@@ -1067,6 +1086,16 @@ class KernelConfig:
         (96, 1),
         (128, 1),
         (4, 8),
+    )
+    # At these attention DP2 verify shapes (requests, rows per sequence), the carried
+    # one-pass scorer decodes the index fields from the field inbox in its loop instead
+    # of every row before it: its first sequence's rows as its first step needs them,
+    # then the next sequence's under each step's dots. The same values into the queries
+    # and weights before any read: the same bits.
+    dsa_fields_in_score_shapes: tuple[tuple[int, int], ...] = (
+        (32, 4),
+        (48, 4),
+        (64, 4),
     )
     # Kimi-K3.1's prefill attention: "off" expands the arena per head and
     # masks the flash kernel by the selection; "rows" attends a rank's own rows
