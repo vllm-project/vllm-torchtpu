@@ -149,10 +149,8 @@ from vllm_torchtpu.layers.adapter.sample import (
 from vllm_torchtpu.layers.adapter.sample.rejection_sampler import RejectionSampler
 from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
     CANDIDATE_BLOCK,
-    SAMPLING_EPS,
+    SAMPLING_EPS as SAMPLING_EPS,
     apply_temperature_fp32,
-    apply_top_k_top_p,
-    gumbel_noise_from_uniform,
     random_sampler_variants,
     reconstruct_processed_logits,
     sample_masked,
@@ -8008,16 +8006,8 @@ class TPUModelRunner(GPUModelRunner):
             for num_reqs in _rotate_precompile_sweep(
                 self.num_reqs_paddings, "sample_from_logits"
             ):
-                dummy_logits = self._dummy_logits(num_reqs)
-                dummy_temperatures = torch.ones(
-                    (num_reqs, 1), dtype=self._hidden_states_dtype
-                ).to(self.device)
-                dummy_u = torch.rand_like(dummy_logits, dtype=torch.float32)
-                dummy_top_k = torch.zeros((num_reqs, 1), dtype=torch.int32).to(
-                    self.device
-                )
-                dummy_top_p = torch.ones((num_reqs, 1), dtype=torch.float32).to(
-                    self.device
+                dummy_logits, dummy_temperatures, dummy_u, dummy_top_k, dummy_top_p = (
+                    _dummy_sampler_inputs(self._dummy_logits(num_reqs), self.device)
                 )
                 # (all_greedy, topk_candidates, apply_topk_topp): each graph the
                 # random path picks from (random_sampler_variants; per step,
@@ -8234,11 +8224,9 @@ class TPUModelRunner(GPUModelRunner):
     def _precompile_processed_logits(self, num_reqs: int) -> None:
         """Warm `sample_with_processed_logits` (and fp32 `gather_logprobs`)
         for the variants `sample_tokens` runs."""
-        logits = self._dummy_logits(num_reqs)
-        temperatures = torch.ones((num_reqs, 1), dtype=torch.float32).to(self.device)
-        u = torch.rand_like(logits, dtype=torch.float32)
-        top_k = torch.zeros((num_reqs, 1), dtype=torch.int32).to(self.device)
-        top_p = torch.ones((num_reqs, 1), dtype=torch.float32).to(self.device)
+        logits, temperatures, u, top_k, top_p = _dummy_sampler_inputs(
+            self._dummy_logits(num_reqs), self.device
+        )
         processed = None
         for topk_candidates, apply_topk_topp in random_sampler_variants(
             self._topk_candidate_blocks()
@@ -8469,7 +8457,7 @@ class TPUModelRunner(GPUModelRunner):
                 )
                 warm_temps = torch.zeros(
                     (num_tokens, 1),
-                    dtype=self._hidden_states_dtype,
+                    dtype=torch.float32,
                 ).to(self.device)
                 warm_top_k = torch.zeros((num_tokens, 1), dtype=torch.int32).to(
                     self.device
@@ -10311,22 +10299,15 @@ class TPUModelRunner(GPUModelRunner):
         cur_start_idx: int,
         cur_end_idx: int,
         logits: torch.Tensor,
-        *,
-        temp_dtype: torch.dtype | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         # Stage [padded_num_reqs] on CPU with neutral padding, then use one
         # fixed-shape H2D copy per tensor to keep decode shape-stable.
+        # Match upstream GPU vLLM's float32 temperature buffers on all
+        # logprobs modes so non-dyadic values like 0.7 are not truncated to
+        # bfloat16 before scaling.
         padded_num_reqs = logits.shape[0]
         num_active_reqs = cur_end_idx - cur_start_idx
-        if temp_dtype is None:
-            model_config = getattr(self, "model_config", None)
-            temp_dtype = (
-                torch.float32
-                if model_config is not None
-                and model_config.logprobs_mode in PROCESSED_LOGPROBS_MODES
-                else logits.dtype
-            )
-        temps_cpu = torch.ones(padded_num_reqs, dtype=temp_dtype)
+        temps_cpu = torch.ones(padded_num_reqs, dtype=torch.float32)
         top_k_cpu = torch.zeros(padded_num_reqs, dtype=torch.int32)
         top_p_cpu = torch.ones(padded_num_reqs, dtype=torch.float32)
 
@@ -10511,7 +10492,6 @@ class TPUModelRunner(GPUModelRunner):
             cur_start_idx,
             cur_end_idx,
             sample_hidden_states,
-            temp_dtype=torch.float32,
         )
         tp_size, shard_vocab = distributed_sampling.head_tp_and_shard_vocab(
             self._distributed_sampling_owner
@@ -10638,8 +10618,7 @@ class TPUModelRunner(GPUModelRunner):
     def _apply_temperature(
         self, logits: torch.Tensor, temperatures: torch.Tensor
     ) -> torch.Tensor:
-        safe = torch.where(temperatures == 0.0, 1.0, temperatures)
-        return logits / safe
+        return apply_temperature_fp32(logits, temperatures)
 
     @helper_compile("sample_from_logits")
     def sample_from_logits(
@@ -10683,10 +10662,9 @@ class TPUModelRunner(GPUModelRunner):
         apply_topk_topp: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Sample a batch and return processed logits for processed_* logprobs modes."""
-        scaled_logits = apply_temperature_fp32(logits, temperatures)
         tokens, masked_logits = sample_masked(
             logits,
-            scaled_logits,
+            self._apply_temperature(logits, temperatures),
             temperatures,
             u,
             top_k,
@@ -10694,10 +10672,7 @@ class TPUModelRunner(GPUModelRunner):
             topk_candidates,
             apply_topk_topp,
         )
-        processed = reconstruct_processed_logits(
-            scaled_logits, masked_logits, apply_topk_topp
-        )
-        return tokens, processed
+        return tokens, reconstruct_processed_logits(masked_logits, apply_topk_topp)
 
     @helper_compile("spec_logprob_row_tokens")
     def spec_logprob_row_tokens(
@@ -10777,6 +10752,20 @@ class TPUModelRunner(GPUModelRunner):
             use_custom=use_custom,
             normalize=self._normalize_logprobs,
         )
+
+
+def _dummy_sampler_inputs(
+    logits: torch.Tensor, device: torch.device | str
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Build float32 warmup sampler tensors matching `_build_padded_sampling_params`."""
+    num_reqs = logits.shape[0]
+    return (
+        logits,
+        torch.ones((num_reqs, 1), dtype=torch.float32).to(device),
+        torch.rand_like(logits, dtype=torch.float32),
+        torch.zeros((num_reqs, 1), dtype=torch.int32).to(device),
+        torch.ones((num_reqs, 1), dtype=torch.float32).to(device),
+    )
 
 
 def _get_req_paddings(min_req_size: int, max_req_size: int) -> list[int]:
