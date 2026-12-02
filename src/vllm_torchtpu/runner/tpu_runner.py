@@ -88,7 +88,7 @@ from vllm.v1.outputs import (
 
 from vllm_torchtpu import envs, model_features, rope_in_graph_flag, rope_patch, utils
 from vllm_torchtpu.block_major_pool import BlockMajorPoolLayout
-from vllm_torchtpu.compilation import shape_variants
+from vllm_torchtpu.compilation import direct_dispatch, shape_variants
 from vllm_torchtpu.compilation.decorators import tpu_compile
 from vllm_torchtpu.compilation.helper_cache import helper_compile
 from vllm_torchtpu.distributed import utils as dist_utils
@@ -381,10 +381,16 @@ def _update_read_offsets_impl(
 
 
 _reset_read_offsets_compiled = tpu_compile(_reset_read_offsets_impl)
-_update_read_offsets_compiled = tpu_compile(_update_read_offsets_impl)
+# SharedFeatures.direct_dispatch: the small static-shape glue regions below
+# built with direct_dispatch.tpu_compile call their compiled graphs directly
+# once their inputs repeat (compilation/direct_dispatch.py); off, they are
+# `tpu_compile` regions. Each picks its path at its first call.
+_update_read_offsets_compiled = direct_dispatch.tpu_compile(_update_read_offsets_impl)
 _rollback_offsets_seed_compiled = tpu_compile(_rollback_offsets_seed_impl)
 _rollback_offsets_migrate_compiled = tpu_compile(_rollback_offsets_migrate_impl)
-_spec_seed_rows_compiled = tpu_compile(spec_seed_rows.spec_seed_rows_impl)
+_spec_seed_rows_compiled = direct_dispatch.tpu_compile(
+    spec_seed_rows.spec_seed_rows_impl
+)
 
 
 def _reset_read_offsets(
@@ -8032,6 +8038,35 @@ class TPUModelRunner(GPUModelRunner):
                     )
                     if num_reqs >= min(num_tokens, self.max_num_reqs):
                         break
+            if (
+                self.speculative_config is not None
+                and not self._mtp_prefill_only
+                and model_features.current().warm_spec_logits_lengths
+            ):
+                self._precompile_spec_logits_lengths(hsize)
+
+    def _precompile_spec_logits_lengths(self, hsize: int) -> None:
+        """`SharedFeatures.warm_spec_logits_lengths`: a spec-decode verify
+        step samples final_logits_indices, whose length is padded with
+        num_tokens_paddings up to max_num_reqs * (K + 1), not with
+        num_reqs_paddings; with max_num_reqs below that bound those lengths
+        were never warmed and compiled on first use while serving (~1 s
+        each). The lengths are `_verify_logits_paddings()`."""
+        warmed = set(self.num_reqs_paddings)
+        for length in self._verify_logits_paddings():
+            if length in warmed:
+                continue
+            indices = torch.zeros(length, dtype=torch.int32).to(self.device)
+            for num_tokens in self.num_tokens_paddings:
+                if num_tokens < length:
+                    continue
+                dummy_hidden = torch.zeros(
+                    (num_tokens, hsize),
+                    dtype=self._hidden_states_dtype,
+                ).to(self.device)
+                out = self.compute_selected_logits(dummy_hidden, indices)
+                synchronize_tensors(out)
+                logger.info("  -- num_tokens: %d, logits rows: %d", num_tokens, length)
 
     def _precompile_compute_logits_from_hidden_states(self) -> None:
         hsize = self.model_config.get_hidden_size()
@@ -10229,6 +10264,9 @@ class TPUModelRunner(GPUModelRunner):
             cc.cache_dir, cc.local_cache_dir = saved_cache
             cc.compile_sizes = saved_sizes
             torch._dynamo.reset()
+            if model_features.current().direct_dispatch:
+                # The direct calls of the graphs the reset dropped.
+                direct_dispatch.reset()
             synchronize_device()
 
             # Sampling subgraphs (Phase A) — uses the restored cache_dir.
