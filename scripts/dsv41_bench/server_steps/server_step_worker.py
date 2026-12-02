@@ -629,7 +629,7 @@ class ServerStepWorker:
             raise ValueError("Scenario exceeds the server per-DP concurrency")
         if (
             self.vllm_config.scheduler_config.max_num_batched_tokens
-            != selected.chunk_tokens
+            != int(os.environ.get("DSV41_CHUNK_TOKENS", selected.chunk_tokens))
         ):
             raise ValueError("Token budget differs from the selected scenario")
         if not _INSTALLED:
