@@ -208,6 +208,16 @@ _TPU_COMPILE_ENV_IGNORED = {
     # compiled forwards, which take the same inputs at any depth.
     "TPU_PP_HANDOFF_DEPTH",
     "TPU_RAIDEN_HANDOFF_ALIGN_TOKENS",
+    # The chunk scheduler's spread and waiting order (engine side): they
+    # change which requests/buckets a step carries, not the compiled programs.
+    "TPU_PP_SPREAD_MAX_PREFIX",
+    "TPU_PP_WARM_FIRST",
+    "TPU_PP_WARM_FIRST_AGING",
+    "TPU_PP_WARM_FIRST_TIER",
+    "TPU_PP_WARM_FIRST_WINDOW",
+    # Last pipeline stage replies from the output thread (host only;
+    # runner/pp_last_async_output.py).
+    "VLLM_TPU_PP_LAST_ASYNC_OUTPUT",
     # Startup worker spawn pipe sizing (executors/tpu_multiproc_executor.py).
     "VLLM_TPU_PARALLEL_WORKER_SPAWN",
     # Draft safetensors index shard filter: weight-load time only.
