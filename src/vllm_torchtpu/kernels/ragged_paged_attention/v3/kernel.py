@@ -435,6 +435,11 @@ def _ragged_paged_attention_kernel_loop(
                 (num_seqs >= 2)
                 & (cu_q_lens_ref[end_seq_idx] <= max_num_tokens)
                 & (
+                    (cu_q_lens_ref[start_seq_idx] * num_q_heads_per_kv_head)
+                    % pltpu.get_tpu_info().num_sublanes
+                    == 0
+                )
+                & (
                     kv_lens_ref[start_seq_idx]
                     >= min_shared_pages * page_size + shared_sq
                 )
@@ -1497,7 +1502,12 @@ def _ragged_paged_attention_kernel_loop(
                 def _init_from_shared_decode():
                     tok_start = q_start + bq_idx * actual_bq_sz
                     n_rows = actual_bq_sz * num_q_heads_per_kv_head
-                    s_slice = pl.ds(tok_start * num_q_heads_per_kv_head, n_rows)
+                    s_slice = pl.ds(
+                        pl.multiple_of(
+                            tok_start * num_q_heads_per_kv_head, num_sublanes
+                        ),
+                        n_rows,
+                    )
                     d_slice = pl.ds(0, n_rows)
                     for kh in range(actual_num_kv_heads):
                         l_ref.at[kh, d_slice][...] = l_all_ref.at[kh, s_slice][
@@ -1879,9 +1889,17 @@ def _ragged_paged_attention_kernel_loop(
                     _fetch_shared_bkv(sb_idx, bkv_sem_idx, cur_num_p, wait=True)
 
                     cur_num_loops = (cur_num_p * page_size) // bkv_csz
-                    shared_bq_csz = math.gcd(
-                        max_num_tokens,
-                        max(1, mxu_col_size // num_q_heads_per_kv_head),
+                    max_shared_bq_csz = max(1, mxu_col_size // num_q_heads_per_kv_head)
+                    valid_shared_bq_csz = [
+                        c
+                        for c in range(max_shared_bq_csz, 0, -1)
+                        if max_num_tokens % c == 0
+                        and (c * num_q_heads_per_kv_head) % num_sublanes == 0
+                    ]
+                    shared_bq_csz = (
+                        valid_shared_bq_csz[0]
+                        if valid_shared_bq_csz
+                        else math.gcd(max_num_tokens, max_shared_bq_csz)
                     )
 
                     @pl.when(cur_num_loops == bkv_sz // bkv_csz)
@@ -2763,7 +2781,30 @@ def ragged_paged_attention(
         tpu_info = pltpu.get_tpu_info()
         mxu_col_size = tpu_info.mxu_column_size
         num_sublanes = tpu_info.num_sublanes
-        aligned_q_per_kv = align_to(num_q_heads_per_kv_head, num_sublanes)
+        is_shared_static_verify = (
+            case == RpaCase.PREFILL
+            and static_q_len is not None
+            and 2 <= static_q_len <= 8
+            and 2 * static_q_len <= max_num_tokens <= 128
+            and bq_sz >= static_q_len
+        )
+        can_unpad_shared = (
+            is_shared_static_verify
+            and (static_q_len * num_q_heads_per_kv_head) % num_sublanes == 0
+            and (bq_sz * num_q_heads_per_kv_head) % num_sublanes == 0
+            and (bq_csz * num_q_heads_per_kv_head) % num_sublanes == 0
+            and (max_num_tokens * num_q_heads_per_kv_head) % num_sublanes == 0
+            and any(
+                max_num_tokens % c == 0
+                and (c * num_q_heads_per_kv_head) % num_sublanes == 0
+                for c in range(max(1, mxu_col_size // num_q_heads_per_kv_head), 0, -1)
+            )
+        )
+        aligned_q_per_kv = (
+            num_q_heads_per_kv_head
+            if can_unpad_shared
+            else align_to(num_q_heads_per_kv_head, num_sublanes)
+        )
         pad_q_for_shared = aligned_q_per_kv != num_q_heads_per_kv_head
         orig_q_packing_dim = num_q_heads_per_kv_head_per_q_packing
         aligned_q_packing_dim = aligned_q_per_kv // q_packing
@@ -2792,13 +2833,6 @@ def ragged_paged_attention(
             )
             if pad_q_for_shared
             else double_buf_vmem_bytes
-        )
-        is_shared_static_verify = (
-            case == RpaCase.PREFILL
-            and static_q_len is not None
-            and 2 <= static_q_len <= 8
-            and 2 * static_q_len <= max_num_tokens <= 128
-            and bq_sz >= static_q_len
         )
         enable_shared_decode = (
             share_decode_prefix

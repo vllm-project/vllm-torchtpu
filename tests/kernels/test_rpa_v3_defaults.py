@@ -513,3 +513,100 @@ def test_empty_case_cond_gated_below_4096_on_tpu():
             .as_text()
         )
         assert ("conditional(" in hlo) is expect_cond
+
+
+@pytest.mark.tpu_test
+def test_shared_prefix_static_verify_unpadded_odd_start_parity():
+    """Verify unpadded 6-head shared static verify and odd start_seq fallback."""
+    import jax
+    import numpy as np
+
+    if jax.default_backend() != "tpu":
+        pytest.skip("Requires TPU backend.")
+    page_size, mnt, n_dec, n_ver, kp1 = 1664, 64, 3, 12, 4
+    qlens = [1] * n_dec + [kp1] * n_ver
+    total_tok = sum(qlens)
+    bs = n_dec + n_ver
+    kv_lens = [page_size * 4 + 17 + i for i in range(bs)]
+    pps = max((kl + page_size - 1) // page_size for kl in kv_lens)
+    rng = np.random.default_rng(77)
+    q = jnp.asarray(rng.standard_normal((mnt, 12, 256)) * 1.2, jnp.bfloat16)
+    k = jnp.asarray(rng.standard_normal((mnt, 2, 256)) * 1.2, jnp.float8_e4m3fn)
+    v = jnp.asarray(rng.standard_normal((mnt, 2, 256)) * 0.5, jnp.float8_e4m3fn)
+    shared_pages = 3
+    pidx = np.zeros(64 * pps, dtype=np.int32)
+    nxt = shared_pages
+    for s in range(bs):
+        for p in range(pps):
+            if p < shared_pages:
+                pidx[s * pps + p] = p
+            else:
+                pidx[s * pps + p] = nxt
+                nxt += 1
+    c_shape = rpa_v3.get_kv_cache_shape(nxt + 2, page_size, 2, 256, jnp.float8_e4m3fn)
+    cache = jnp.asarray(rng.standard_normal(c_shape) * 1.2, jnp.float8_e4m3fn)
+    kvl = jnp.zeros((64,), jnp.int32).at[:bs].set(jnp.asarray(kv_lens, jnp.int32))
+    cu = (
+        jnp.zeros((65,), jnp.int32)
+        .at[1 : bs + 1]
+        .set(jnp.asarray(np.cumsum(qlens), jnp.int32))
+    )
+    cu = cu.at[bs + 1 :].set(total_tok)
+    dist = jnp.asarray([n_dec, bs, bs], jnp.int32)
+    cp = lambda x: jnp.array(x, copy=True)  # noqa: E731
+    o_off, c_off = rpa_v3.ragged_paged_attention(
+        cp(q),
+        cp(k),
+        cp(v),
+        cp(cache),
+        kvl,
+        jnp.asarray(pidx),
+        cu,
+        dist,
+        sm_scale=256**-0.5,
+        chunk_prefill_size=kp1,
+        share_decode_prefix=False,
+    )
+    o_on, c_on = rpa_v3.ragged_paged_attention(
+        cp(q),
+        cp(k),
+        cp(v),
+        cp(cache),
+        kvl,
+        jnp.asarray(pidx),
+        cu,
+        dist,
+        sm_scale=256**-0.5,
+        chunk_prefill_size=kp1,
+        share_decode_prefix=True,
+    )
+    np.testing.assert_array_equal(
+        np.asarray(o_on[:total_tok], np.float32),
+        np.asarray(o_off[:total_tok], np.float32),
+    )
+    np.testing.assert_array_equal(
+        np.asarray(c_on, np.float32), np.asarray(c_off, np.float32)
+    )
+    # Verify q_exec is NOT padded from 3 to 4 on the q_packing dim for verify.
+    hlo = (
+        jax.jit(
+            lambda q_, k_, v_, c_, kvl_, bt_, cu_, d_: rpa_v3.ragged_paged_attention(
+                q_,
+                k_,
+                v_,
+                c_,
+                kvl_,
+                bt_,
+                cu_,
+                d_,
+                sm_scale=256**-0.5,
+                chunk_prefill_size=kp1,
+                share_decode_prefix=True,
+            )
+        )
+        .lower(q, k, v, cache, kvl, jnp.asarray(pidx), cu, dist)
+        .compile()
+        .as_text()
+    )
+    assert "bf16[2,64,3,2,256]" in hlo
+    assert "bf16[2,64,4,2,256]" not in hlo
