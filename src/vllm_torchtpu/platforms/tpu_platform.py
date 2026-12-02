@@ -105,7 +105,7 @@ logger = init_logger(__name__)
 #
 #   - 2D Torus (v5e, v6e): one core per chip, T=1, so key == X*Y.
 #   - 3D Torus (v4, v5p): two cores per chip, but megacore presents the pair
-#     as a single device, so key == X*Y*Z and the trailing T=2 is not counted.
+#     as a single device, so libtpu expects a 3-tuple X,Y,Z with key == X*Y*Z.
 #   - 3D Torus (v7x / Ironwood): two cores per chip exposed as two separate
 #     devices, so key == X*Y*Z*T, twice the chip count.
 #   - Hierarchical BoardFly (TPU v8i): 4 chips per board,
@@ -123,18 +123,20 @@ TPU_2D_TORUS_MULTIHOST_TOPOLOGY_MAP = {
 }
 
 # Multi-host TPU slice mesh topologies for TPU v4 / v5p (4 devices per host).
+# In MegaCore mode each chip is one logical device and libtpu multiplies all
+# topology dims to count slicebuilder addresses, so omit the trailing ",2".
 TPU_3D_TORUS_MULTIHOST_TOPOLOGY_MAP = {
-    8: "2,2,2,2",
-    16: "2,2,4,2",
-    32: "2,4,4,2",
-    64: "4,4,4,2",
-    128: "4,4,8,2",
-    256: "4,8,8,2",
+    8: "2,2,2",
+    16: "2,2,4",
+    32: "2,4,4",
+    64: "4,4,4",
+    128: "4,4,8",
+    256: "4,8,8",
 }
 
 # TPU slice mesh topologies for TPU v7x / Ironwood, which exposes both cores
 # of a chip as separate devices (two devices per chip): one 2x2x1 host
-# (8 devices) plus the multi-host meshes above at twice their device counts.
+# (8 devices) plus the 3-tuple meshes above with a trailing ",2" core dimension.
 TPU_3D_TORUS_DUAL_DEVICE_TOPOLOGY_MAP = {
     8: "2,2,1,2",
     16: "2,2,2,2",
@@ -166,8 +168,8 @@ TPU_8I_MULTIHOST_TOPOLOGY_MAP = {
 }
 
 # TPU generations with a 2D Torus interconnect (3-tuple mesh geometry: X,Y,T).
-# TPU v4, v5p, and v7 (Ironwood) use 3D Torus interconnects
-# (4-tuple mesh geometry: X,Y,Z,T).
+# TPU v4 and v5p use MegaCore 3D Torus interconnects (3-tuple mesh geometry:
+# X,Y,Z), while TPU v7 (Ironwood) exposes 2 devices per chip (4-tuple: X,Y,Z,T).
 _TPU_2D_TORUS_GENERATIONS = ("v5e", "v6e")
 
 # 3D Torus generations that expose two devices per chip. The device name
