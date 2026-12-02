@@ -353,6 +353,10 @@ if TYPE_CHECKING:
     VLLM_TPU_PREFILL_COALESCE_MAX_WAIT_S: float = 0.5
     VLLM_TPU_SIBLING_HOLD: bool = False
     VLLM_TPU_SIBLING_HOLD_MAX_S: float = 4.0
+    VLLM_TPU_EC_STALL_LOG_MS: float = 0.0
+    VLLM_TPU_EC_GC_FREEZE: bool = False
+    VLLM_TPU_EC_GC_REFREEZE_S: float = 30.0
+    VLLM_TPU_EC_GC_THRESHOLD: str = ""
     TPU_MINIMAX_M3_DCP_MERGE_A2A_MAX_TOKENS: int = 0
     TPU_MINIMAX_M3_DCP_QCAND_GATHER_MAX_TOKENS: int = 0
     TPU_MINIMAX_M3_DCP_FUSED_DECODE_MAX_TOKENS: int = 0
@@ -2436,6 +2440,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_SIBLING_HOLD_MAX_S": env_nonnegative_float(
         "VLLM_TPU_SIBLING_HOLD_MAX_S", 4.0
     ),
+    # Engine-core stall probe (`core.ec_stall`, host only): log engine-core
+    # busy-loop pieces (schedule, dispatch, update, kv_offload, input,
+    # step_wait, loop_gap, gc<N>) slower than this many ms, plus a 60 s
+    # summary per cause. 0 (default): off.
+    "VLLM_TPU_EC_STALL_LOG_MS": env_nonnegative_float("VLLM_TPU_EC_STALL_LOG_MS", 0.0),
+    # Re-freeze the engine core's GC heap every VLLM_TPU_EC_GC_REFREEZE_S
+    # seconds of serving, so full collections skip the objects serving keeps
+    # alive (`core.ec_stall`). Off (default).
+    "VLLM_TPU_EC_GC_FREEZE": env_bool("VLLM_TPU_EC_GC_FREEZE"),
+    "VLLM_TPU_EC_GC_REFREEZE_S": env_nonnegative_float("VLLM_TPU_EC_GC_REFREEZE_S", 30.0),
+    # Engine-core gc.set_threshold("g0,g1,g2"); empty (default): Python's.
+    "VLLM_TPU_EC_GC_THRESHOLD": env_str("VLLM_TPU_EC_GC_THRESHOLD", ""),
     # MiniMax M3 DCP steps of at most this many tokens merge the attention
     # partials with one packed all-to-all instead of an LSE all-gather plus an
     # output reduce-scatter (`models.minimax_m3.dcp_pack`). 0 keeps the
