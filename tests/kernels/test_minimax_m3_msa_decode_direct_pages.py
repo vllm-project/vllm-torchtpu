@@ -217,3 +217,18 @@ def test_rows_ahead_same_bits(served, ahead, heads, hg, reqs, pages_per_seq, poo
     got = _run(args, pps, served, "pair+rows", False)
     served.delenv(msa_attention_lse.DECODE_ROWS_AHEAD_ENV, raising=False)
     pr._same(ref, got)
+
+
+@pytest.mark.parametrize("heads,hg,reqs,pages_per_seq,pool,pps", GEOMS)
+def test_wait_loop_same_bits(served, heads, hg, reqs, pages_per_seq, pool, pps):
+    """TPU_MINIMAX_M3_MSA_DECODE_WAIT_LOOP: per-page waits give the same bits."""
+    args = pr._inputs(
+        np.random.default_rng(reqs * 100 + pool + 3), heads, hg, reqs, pages_per_seq,
+        pool,
+    )  # fmt: skip
+    served.delenv(msa_attention_lse.DECODE_WAIT_LOOP_ENV, raising=False)
+    ref = _run(args, pps, served, "pair+rows", False)
+    served.setenv(msa_attention_lse.DECODE_WAIT_LOOP_ENV, "1")
+    got = _run(args, pps, served, "pair+rows", False)
+    served.delenv(msa_attention_lse.DECODE_WAIT_LOOP_ENV, raising=False)
+    pr._same(ref, got)
