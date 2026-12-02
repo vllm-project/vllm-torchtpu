@@ -235,9 +235,9 @@ class TestTPUMultiConnectorDivergentHitWarning:
         assert not log.warning.called
 
 
-class TestTPUMultiConnectorHybridHitForwarding:
-    """The prefix-hit hooks on the connector, which the pipeline chunk
-    scheduler's prefix-aware admission calls."""
+class TestTPUMultiConnectorSchedulerHooks:
+    """The scheduler-side hooks the connector forwards to its children, which
+    the pipeline chunk scheduler's prefix-aware admission calls."""
 
     @staticmethod
     def _multi(*children):

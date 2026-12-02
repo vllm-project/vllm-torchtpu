@@ -23,6 +23,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
 )
 from vllm.v1.outputs import KVConnectorOutput
 
+from vllm_torchtpu.distributed.kv_transfer.connector_hooks import (
+    TransferPoller,
+)
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
@@ -113,8 +116,11 @@ class TPUMultiConnector(MultiConnector):
         metadata: list[KVConnectorWorkerMetadata | None] = []
         polled = False
         for c in self._connectors:
-            fn = getattr(c, "poll_and_complete_transfers", None)
-            output = fn(idle) if fn is not None else None
+            output = (
+                c.poll_and_complete_transfers(idle)
+                if isinstance(c, TransferPoller)
+                else None
+            )
             if output is None:
                 metadata.append(None)
                 continue

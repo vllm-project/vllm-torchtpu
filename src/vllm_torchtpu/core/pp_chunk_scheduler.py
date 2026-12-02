@@ -50,10 +50,9 @@ sets none of them is scheduled as before.
 import math
 import time
 from itertools import islice
-from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
+from typing import TYPE_CHECKING, Any, cast
 
 from vllm.v1.core.sched.request_queue import SchedulingPolicy
-from vllm.v1.outputs import KVConnectorOutput
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.core import pp_scheduler_options, scheduler_options
@@ -72,6 +71,9 @@ from vllm_torchtpu.core.prefix_aware_scheduler import (
     trim_resend_token_ids,
 )
 from vllm_torchtpu.core.scheduler_utils import kv_roles, run_decoders_first
+from vllm_torchtpu.distributed.kv_transfer.connector_hooks import (
+    TransferPoller,
+)
 from vllm_torchtpu.logger import init_logger
 
 if TYPE_CHECKING:
@@ -95,16 +97,6 @@ def _wait_seconds(request: Any, now: float) -> float:
     time in ``running``, and does not reset on preemption.
     """
     return max(now - request.arrival_time, 0.0)
-
-
-@runtime_checkable
-class TransferPoller(Protocol):
-    """A KV connector whose finished async transfers the scheduler can poll at
-    the start of a step (the TPU multi-connector and the Raiden offloading
-    connector). The poll returns them as a step's output reports them, or
-    None; ``idle`` says that no request is running."""
-
-    def poll_and_complete_transfers(self, idle: bool) -> KVConnectorOutput | None: ...
 
 
 def uses_dynamic_chunks(vllm_config: Any) -> bool:
@@ -240,7 +232,6 @@ class TpuPipelineChunkScheduler(PrefixAwareAdmission):
         self._transfer_poller: TransferPoller | None = (
             self.connector if isinstance(self.connector, TransferPoller) else None
         )
-        self._poll_failures = 0
         self._retention: HybridStateRetention | None = None
         # The platform's check refuses the option off a KV producer.
         if options.hybrid_state_retention and self._is_kv_producer:
@@ -637,26 +628,13 @@ class TpuPipelineChunkScheduler(PrefixAwareAdmission):
         poller = self._transfer_poller
         if prefix_aware and poller is not None:
             # Completed async loads promote their requests this step. The
-            # poll's output is applied as a step's output is.
-            try:
-                finished = poller.poll_and_complete_transfers(not self.running)
-            except Exception:
-                # Scheduling goes on without the poll's transfers this step;
-                # the traceback is logged once.
-                if self._poll_failures == 0:
-                    logger.exception(
-                        "Pipeline chunk scheduler: poll_and_complete_transfers "
-                        "failed; later failures are counted at debug level."
-                    )
-                self._poll_failures += 1
-                logger.debug(
-                    "Pipeline chunk scheduler: poll_and_complete_transfers "
-                    "failures: %d",
-                    self._poll_failures,
-                )
-            else:
-                if finished is not None:
-                    self._update_from_kv_xfer_finished(finished)
+            # poll's output is applied as a step's output is. A connector
+            # handles the poll failures it can recover from itself (the
+            # Raiden offloading connector falls back to the worker echo), so
+            # anything the poll raises is not caught here.
+            finished = poller.poll_and_complete_transfers(not self.running)
+            if finished is not None:
+                self._update_from_kv_xfer_finished(finished)
         if self._retention is not None:
             try:
                 self._retention.pin_running(self.running)

@@ -109,7 +109,6 @@ def _sched(cost=None, running=(), waiting=(), **attrs) -> TpuPipelineChunkSchedu
     s._paw_aging_tok_per_s = 0.0
     s._step_wall_time = None
     s._transfer_poller = None
-    s._poll_failures = 0
     s.kv_cache_manager = SimpleNamespace(enable_caching=False)
     s.connector = None
     s._is_kv_consumer = False
@@ -436,18 +435,20 @@ def test_kv_both_is_not_a_kv_consumer(kv_role, consumer):
 
 
 class _HookedConnector:
-    """A connector with the three hooks the prefix-aware admission calls, as
-    the multi-connector and the Raiden offloading connector define them."""
+    """A connector with the hooks the prefix-aware admission calls, as the
+    multi-connector and the Raiden offloading connector define them."""
 
     def poll_and_complete_transfers(self, idle):
         return None
 
 
-def test_the_connector_hooks_are_read_through_named_interfaces(caplog):
+def test_the_connector_hooks_are_read_through_named_interfaces():
     connector = _HookedConnector()
-    with caplog.at_level("WARNING"):
-        s, _ = _built({"tpu_pp_scheduler": {"prefix_aware": True}}, connector=connector)
-    assert "has no" not in caplog.text
+    s, _ = _built({"tpu_pp_scheduler": {"prefix_aware": True}}, connector=connector)
+    assert s._transfer_poller is connector
+    # A connector without the hooks gets none of them.
+    s, _ = _built({"tpu_pp_scheduler": {"prefix_aware": True}}, connector=object())
+    assert s._transfer_poller is None
 
 
 _RETAIN = {"tpu_pp_scheduler": {"hybrid_state_retention": True}}
@@ -972,27 +973,23 @@ def _waiting(request_id: str, arrival_time: float) -> SimpleNamespace:
     )
 
 
-def test_a_failing_poll_is_logged_once(caplog):
+def test_a_failing_poll_is_not_swallowed():
+    """A connector handles the poll failures it can recover from itself (the
+    Raiden offloading connector falls back to the worker echo); schedule()
+    does not catch what a poll raises, so the step does not go on as if
+    nothing had failed."""
+
     def poll(idle):
         raise RuntimeError("store down")
 
-    connector = SimpleNamespace(
-        poll_and_complete_transfers=poll, supports_divergent_local_hybrid_hits=False
-    )
-    s = _sched(
-        cost=_model(),
-        connector=connector,
-        _transfer_poller=connector,
-        _prefix_aware=True,
-        _paw_aging_tok_per_s=0.0,
-    )
-    s._maybe_pack_prompt_ids = lambda out: None
-    with caplog.at_level("ERROR"):
-        for _ in range(3):
-            with patch.object(Scheduler, "schedule", return_value=_EMPTY_STEP):
-                s.schedule()
-    assert [r.levelname for r in caplog.records].count("ERROR") == 1
-    assert s._poll_failures == 3
+    connector = SimpleNamespace(poll_and_complete_transfers=poll)
+    s = _sched(connector=connector, _transfer_poller=connector, _prefix_aware=True)
+    with (
+        patch.object(Scheduler, "schedule", return_value=_EMPTY_STEP) as base,
+        pytest.raises(RuntimeError, match="store down"),
+    ):
+        s.schedule()
+    base.assert_not_called()
 
 
 def test_promotion_ranks_with_the_free_block_fit():

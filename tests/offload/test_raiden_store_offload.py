@@ -1346,6 +1346,101 @@ class TestSchedulerFenceFlow(unittest.TestCase):
         self.assertEqual(meta.failed_load_req_ids, {"r1"})
         self.assertEqual(sched._pending_failed_jobs, [])
 
+    def test_a_failing_poll_hands_its_transfers_to_the_worker_echo(self):
+        """A poll that fails after it took finished jobs (one from the last
+        build_connector_meta, one from the manager) returns None and logs an
+        error. The connector goes back to the worker echo: the next
+        build_connector_meta reports both loads to the workers, the failed
+        one as a failed request, and the next poll takes polling up again
+        without reporting either twice."""
+        from vllm.v1.request import RequestStatus
+
+        from vllm_torchtpu.offload import raiden_connector
+
+        store = FakeKVCacheStore()
+        manager = make_manager(store)
+        seed_host_entries(store, _key(0))
+        seed_host_entries(store, _key(1))
+        manager.prepare_load([_key(0)], _ctx("r1"))
+        manager.prepare_load([_key(1)], _ctx("r2"))
+        sched = self._make_scheduler(manager)
+        sched._jobs = {
+            3: SimpleNamespace(is_store=False, req_id="r1"),
+            4: SimpleNamespace(is_store=False, req_id="r2"),
+        }
+        sched._req_status = {
+            req_id: SimpleNamespace(
+                transfer_jobs={job_id},
+                req=SimpleNamespace(status=RequestStatus.WAITING_FOR_REMOTE_KVS),
+            )
+            for job_id, req_id in ((3, "r1"), (4, "r2"))
+        }
+        sched._poll_failures = 0
+        sched._poll_failure_logged_at = None
+        self._build_meta(
+            sched,
+            self._stock_meta(
+                load_jobs={
+                    3: self._load_job([_key(0)], [10], "r1"),
+                    4: self._load_job([_key(1)], [11], "r2"),
+                }
+            ),
+        )
+        with patch.object(raiden_connector, "_LOAD_WAIT_MS", 0.1):
+            self.assertIsNone(sched.poll_and_complete_transfers(idle=False))
+        store.complete_load(sub_hashes(_key(0)))
+        # Polling: r1's load waits for the next poll.
+        self.assertEqual(
+            self._build_meta(sched, self._stock_meta()).finished_load_jobs, {}
+        )
+        store.complete_load(sub_hashes(_key(1)), success=False)
+        with (
+            patch.object(
+                raiden_connector, "KVConnectorOutput", side_effect=RuntimeError("bug")
+            ),
+            self.assertLogs(raiden_connector.logger.name, "ERROR") as logs,
+        ):
+            self.assertIsNone(sched.poll_and_complete_transfers(idle=False))
+        self.assertIn("poll_and_complete_transfers failed", logs.output[0])
+        self.assertFalse(sched._scheduler_polls)
+        self.assertEqual(sched._pending_failed_jobs, [])
+
+        meta = self._build_meta(sched, self._stock_meta())
+        self.assertEqual(meta.finished_load_jobs, {3: "r1", 4: "r2"})
+        self.assertEqual(meta.failed_load_req_ids, {"r2"})
+        self.assertEqual(sched._unreported_jobs, [])
+
+        with patch.object(raiden_connector, "_LOAD_WAIT_MS", 0.1):
+            self.assertIsNone(sched.poll_and_complete_transfers(idle=False))
+        self.assertTrue(sched._scheduler_polls)
+        meta = self._build_meta(sched, self._stock_meta())
+        self.assertEqual(meta.finished_load_jobs, {})
+        self.assertEqual(meta.failed_load_req_ids, set())
+
+    def test_a_repeated_poll_failure_is_logged_once_per_interval(self):
+        """Every failing poll falls back to the worker echo; within
+        _POLL_FAILURE_LOG_INTERVAL_S only the first is logged, and the next
+        report counts the failures since."""
+        from vllm_torchtpu.offload import raiden_connector
+
+        manager = MagicMock()
+        manager.poll_finished_jobs.side_effect = RuntimeError("store down")
+        sched = self._make_scheduler(manager)
+        sched._jobs = {}
+        sched._poll_failures = 0
+        sched._poll_failure_logged_at = None
+        name = raiden_connector.logger.name
+        with self.assertLogs(name, "ERROR"):
+            self.assertIsNone(sched.poll_and_complete_transfers(idle=False))
+        with self.assertNoLogs(name, "ERROR"):
+            self.assertIsNone(sched.poll_and_complete_transfers(idle=False))
+            self.assertIsNone(sched.poll_and_complete_transfers(idle=False))
+        sched._poll_failure_logged_at -= raiden_connector._POLL_FAILURE_LOG_INTERVAL_S
+        with self.assertLogs(name, "ERROR") as logs:
+            self.assertIsNone(sched.poll_and_complete_transfers(idle=False))
+        self.assertIn("(3 failures since the last report)", logs.output[0])
+        self.assertFalse(sched._scheduler_polls)
+
     def test_the_scheduler_applies_a_poll_as_it_applies_the_echo(self):
         """vLLM's Scheduler._update_from_kv_xfer_finished, which applies a
         step's output, applies the poll's output: one update_connector_output
@@ -1861,13 +1956,11 @@ class TestSchedulerUpstreamContract(unittest.TestCase):
         for r1's load then raises. The store's completion is still returned
         (the manager would not hand it out again)."""
         from vllm_torchtpu.offload import raiden_connector
-        from vllm_torchtpu.offload.raiden_store import AdmissionOp
+        from vllm_torchtpu.offload.raiden_store import AdmissionOp, FinishedJob
 
         sched, manager = self._poll_sched(waiting=True)
         sched._jobs[7] = SimpleNamespace(is_store=True, req_id="r2")
-        stored = SimpleNamespace(
-            job_id=7, op=AdmissionOp.STORE, req_id="r2", failed_device_block_ids=[]
-        )
+        stored = FinishedJob(job_id=7, op=AdmissionOp.STORE, success=True, req_id="r2")
         manager.poll_finished_jobs.side_effect = [[stored], RuntimeError("store down")]
         with (
             patch.object(raiden_connector, "_LOAD_WAIT_MS", 1000.0),
@@ -1880,12 +1973,10 @@ class TestSchedulerUpstreamContract(unittest.TestCase):
 
     def test_poll_returns_a_load_that_lands_while_it_waits(self):
         from vllm_torchtpu.offload import raiden_connector
-        from vllm_torchtpu.offload.raiden_store import AdmissionOp
+        from vllm_torchtpu.offload.raiden_store import AdmissionOp, FinishedJob
 
         sched, manager = self._poll_sched(waiting=True)
-        landed = SimpleNamespace(
-            job_id=5, op=AdmissionOp.LOAD, req_id="r1", failed_device_block_ids=[]
-        )
+        landed = FinishedJob(job_id=5, op=AdmissionOp.LOAD, success=True, req_id="r1")
         manager.poll_finished_jobs.side_effect = [[], [], [landed]]
         with patch.object(raiden_connector, "_LOAD_WAIT_MS", 1000.0):
             output = sched.poll_and_complete_transfers(idle=True)
