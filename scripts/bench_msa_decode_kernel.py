@@ -68,6 +68,12 @@ VARIANTS = {
     "nopd": {"K16": K16 + "+nopd", "OPT": ""},
     "pair": {"K16": K16, "OPT": "pair"},
     "pairrows": {"K16": K16, "OPT": "pair+rows"},
+    # TPU_MINIMAX_M3_MSA_DECODE_ROW_SPAN=1: table-row windows copy only the
+    # rows their group spans.
+    "span": {"K16": K16, "OPT": "", "SPAN": 1},
+    "pairrowsspan": {"K16": K16, "OPT": "pair+rows", "SPAN": 1},
+    "pairrowsnop": {"K16": K16 + "+nop", "OPT": "pair+rows"},
+    "pairrowsspannop": {"K16": K16 + "+nop", "OPT": "pair+rows", "SPAN": 1},
 }
 
 
@@ -170,6 +176,7 @@ def time_it(fn, ops, iters):
 def run_variant(name, ops, args):
     v = VARIANTS[name]
     os.environ[msa_attention_lse.K16_ENV] = v["K16"]
+    os.environ[msa_attention_lse.DECODE_ROW_SPAN_ENV] = "1" if v.get("SPAN") else "0"
     if v["OPT"]:
         os.environ[msa_attention_lse.DECODE_OPT_ENV] = v["OPT"]
     else:
@@ -200,7 +207,7 @@ def main():
             rng = np.random.default_rng(args.seed + T + pool)
             ops, union = build(args, T, pool, rng)
             line = {"T": T, "pool": pool, "union_pages_per_tile": round(union, 2)}
-            ref = None
+            ref, results = None, {}
             for name in args.variants.split(","):
                 try:
                     per, t1, cs, res = run_variant(name, ops, args)
@@ -213,14 +220,22 @@ def main():
                 line[name + "_compile_s"] = round(cs, 1)
                 if name == "base":
                     ref = res
-                elif ref is not None and name in ("pair", "pairrows"):
-                    a = jax.tree.leaves(ref)
-                    b = jax.tree.leaves(res)
-                    line[name + "_bitwise"] = all(
-                        bool(jnp.array_equal(x, y)) for x, y in zip(a, b)
-                    )
+                if "nop" in name:
+                    continue
+                results[name] = res
+                # vs base; a "span" variant also vs its variant without it
+                for tag, other in (
+                    ("_bitwise", ref if name != "base" else None),
+                    ("_bitwise_vs_nospan", results.get(name.replace("span", "") or "base")
+                     if "span" in name else None),
+                ):
+                    if other is not None:
+                        line[name + tag] = all(
+                            bool(jnp.array_equal(x, y))
+                            for x, y in zip(jax.tree.leaves(other), jax.tree.leaves(res))
+                        )
             if isinstance(line.get("base"), float):
-                for name in ("pair", "pairrows"):
+                for name in ("pair", "pairrows", "span", "pairrowsspan"):
                     if isinstance(line.get(name), float):
                         line[name + "_save_ms_x60"] = round(
                             (line["base"] - line[name]) * 60 / 1000, 3
