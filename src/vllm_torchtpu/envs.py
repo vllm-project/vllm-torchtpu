@@ -2064,9 +2064,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_HOST_STAGE_TIMING_HOST_ONLY": env_bool(
         "TPU_HOST_STAGE_TIMING_HOST_ONLY", default=False
     ),
-    # Skip the token-padding mask upload (a host alloc plus a synchronous
-    # H2D copy, twice per spec-decode cycle: target forward and drafter)
-    # when the mask already holds the same (valid, padded) rows.
+    # Keep the device token-padding masks of the last few (valid, padded)
+    # splits and switch between them, instead of a host alloc plus a
+    # synchronous H2D write whenever the split changes (twice per spec-decode
+    # cycle: target forward and drafter).
     "TPU_HOST_TOKEN_PADDING_REUSE": env_bool(
         "TPU_HOST_TOKEN_PADDING_REUSE", default=False
     ),
