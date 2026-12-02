@@ -89,7 +89,7 @@ def test_retain_buffers_reads_each_buffer_in_warmup_only(monkeypatch):
 
 
 # Every row count the fused W_UV + o_proj kernel takes (fp8_oproj_all_reduce.LIMIT_M).
-_FUSED_ROWS = [1, 4, 8, 16, 32, 64]
+_FUSED_ROWS = [1, 4, 8, 16, 32, 64, 80, 96]
 _W_UV_LAYER = SimpleNamespace(W_UV_dcp_qrep=object())
 
 

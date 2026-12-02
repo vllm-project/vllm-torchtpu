@@ -1112,8 +1112,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # the gather. Up to 32 tokens that is the fused-prep decode gather; a
     # larger bucket takes it when one live-group gather serves the whole call
     # (TPU_DCP_MLA_MIXED_LIVE, one TPU_DCP_MLA_TOPK_CAP_CHUNK chunk). At most
-    # 64 (four SparseCore write rounds); 64 takes the 64-token bucket off the
-    # two SparseCore cache scatters it runs before its gather.
+    # 96 (six SparseCore write rounds); 64 takes the 64-token bucket off the
+    # two SparseCore cache scatters it runs before its gather, and 96 does the
+    # same for the 80- and 96-token buckets (TPU_TOKEN_BUCKET_EXTRA).
     "TPU_MLA_KV_WRITE_IN_GATHER_MAX_TOKENS": env_int(
         "TPU_MLA_KV_WRITE_IN_GATHER_MAX_TOKENS", 32
     ),
@@ -1405,8 +1406,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Serve eligible tensor-parallel MoE layers (sigmoid + correction-bias
     # top-k with renormalization, one shared expert, FP8 per-channel weights)
     # with one op that also covers the shared expert and the TP all-reduce:
-    # at 16, 32 and 64 tokens a single Pallas kernel per rank, at other token
-    # counts the usual path plus a psum (layers/adapter/moe_tp_decode.py).
+    # at 16, 32, 64, 80 and 96 tokens a single Pallas kernel per rank, at other
+    # token counts the usual path plus a psum (layers/adapter/moe_tp_decode.py).
+    # The default token buckets go from 64 straight to 128, so steps reach 80
+    # or 96 tokens only when TPU_TOKEN_BUCKET_EXTRA adds those buckets.
     # Armed once after load; needs TPU_MOE_SKIP_PADDED_TOKENS=1 (the op reads
     # the real token count from its padding mask), otherwise every layer keeps
     # the usual path; fused_moe_decode then arms only the layers it refused.
@@ -1467,7 +1470,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "TPU_MOE_TP_DECODE_EXCHANGE_PIECES", 0
     ),
     # moe_tp_decode: a call whose token count lies between two of the kernel's
-    # row counts (16, 32, 64), e.g. a 48-token decode bucket from
+    # row counts (16, 32, 64, 80, 96), e.g. a 48-token decode bucket from
     # TPU_TOKEN_BUCKET_EXTRA, runs the kernel on the next row count with
     # trailing padding rows and keeps its own rows, as calls below 16 rows
     # always do, instead of the grouped-matmul path and a psum. Rows are
@@ -2305,7 +2308,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # With TPU_FUSED_OPROJ_AR: the largest decode block, in rows, the fused kernel
     # takes. Above 16 rows the two-call path is XLA's matmul and its quantize, then
     # the small all-reduce; the fused kernel streams the weight under the barrier
-    # round there too. A power of 2 (a bucket edge), at most 64.
+    # round there too. A bucket edge, at most 96 (fp8_oproj_all_reduce.LIMIT_M).
     "TPU_FUSED_OPROJ_AR_MAX_ROWS": env_nonnegative_int(
         "TPU_FUSED_OPROJ_AR_MAX_ROWS", 16
     ),
@@ -2416,14 +2419,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "TPU_FP8_SKINNY_HBM_PIN_SITES", "self_attn.o_proj,q_b_proj"
     ),
     # The LM head (vocab-parallel `F.linear(x, W)`, W bf16 [vocab/tp, hidden] N-major)
-    # at <= 64 logits rows runs as a Pallas kernel that streams W from HBM through a
-    # 3-slot VMEM ring (kernels/lm_head_hbm.py; GLM-5.2 TP16 [9680, 6144] on tpu7x:
-    # ~36.6-37.3 us vs XLA's 44-47 us per call). Other row counts keep XLA's dot.
-    # "drafter": only an MTP/eagle draft's passes (the draft gets its own head object
-    # sharing the target's weight) -- drafts only, lossless for the target
-    # distribution. "all": also the target sampler's logits. NOT bit-identical: ~1-2
-    # in 10^4 logits differ from XLA's dot by 1-4 bf16 ulp (MXU accumulation order),
-    # so "all" needs an accuracy check. "" = off. Default "drafter" (trial 6).
+    # at decode row counts runs as a Pallas kernel that streams W from HBM through a
+    # 3-slot VMEM ring (kernels/lm_head_hbm.py; GLM-5.2 TP16 [9680, 6144] on tpu7x,
+    # timed up to 64 rows: ~36.6-37.3 us vs XLA's 44-47 us per call). Other row
+    # counts keep XLA's dot.
+    # "drafter": only an MTP/eagle draft's passes, capped at 64 rows (the draft gets
+    # its own head object sharing the target's weight) -- drafts only, lossless for
+    # the target distribution. "all": also the target sampler's logits, up to 96
+    # rows (lm_head_hbm.MAX_M). NOT bit-identical: ~1-2 in 10^4 logits differ from
+    # XLA's dot by 1-4 bf16 ulp (MXU accumulation order), so "all" needs an accuracy
+    # check. "" = off. Default "drafter" (trial 6).
     "TPU_LM_HEAD_HBM": env_str("TPU_LM_HEAD_HBM", "drafter"),
     # DeepSeek-V3.2-style models (GLM-5.2) with the fused MoE prefill kernel
     # (USE_MOE_TP_DECODE_KERNEL, FUSED_MOE_PREFILL_KERNEL_V2): in buckets of at
@@ -2547,7 +2552,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "TPU_FP8_LINEAR_PALLAS_SITES",
         "q_b_proj,self_attn.o_proj,mlp.gate_up_proj",
     ),
-    # With TPU_FUSED_ADD_RMSNORM: at decode buckets (at most 64 rows) each MLA
+    # With TPU_FUSED_ADD_RMSNORM: at decode buckets (at most 96 rows) each MLA
     # layer's input add + RMSNorm, its fused_qkv_a_proj (fp8 weight streamed from
     # HBM) and the q_a / kv_a latent norms run as one Pallas call
     # (kernels/fused_norm_qkva.py). Above 16 rows it also emits q_c's per-row fp8

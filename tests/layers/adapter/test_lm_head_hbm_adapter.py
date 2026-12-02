@@ -18,6 +18,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (  # noqa: E402
     UnquantizedEmbeddingMethod,
 )
 
+from vllm_torchtpu.kernels import lm_head_hbm as lh  # noqa: E402
 from vllm_torchtpu.layers.adapter import lm_head_hbm as adapter  # noqa: E402
 
 H, V = 256, 512
@@ -159,6 +160,36 @@ def test_drafter_mode_without_shared_slots_is_a_noop():
     assert type(other.quant_method) is UnquantizedEmbeddingMethod
 
 
+def test_mode_row_caps_keep_drafter_at_64_and_all_at_96(monkeypatch):
+    import jax
+    import jax.numpy as jnp
+
+    requested_caps: list[int | None] = []
+
+    def fake_get_op(max_m: int | None = None):
+        requested_caps.append(max_m)
+        return _fake_op
+
+    monkeypatch.setattr(adapter, "get_lm_head_op", fake_get_op)
+    head_d = _Head()
+    assert adapter.install_lm_head_hbm(_Target(head_d), _Draft(head_d), "drafter") == 1
+    head_a = _Head()
+    assert adapter.install_lm_head_hbm(_Target(head_a), _Draft(head_a), "all") == 2
+    assert requested_caps == [64, 96]
+
+    w = jax.ShapeDtypeStruct((KV, KH), jnp.bfloat16)
+
+    def _x(m: int):
+        return jax.ShapeDtypeStruct((m, KH), jnp.bfloat16)
+
+    assert lh.supports(64, _x(64), w, max_m=64)
+    assert not lh.supports(65, _x(65), w, max_m=64)
+    assert not lh.supports(96, _x(96), w, max_m=64)
+    assert lh.supports(80, _x(80), w, max_m=96)
+    assert lh.supports(96, _x(96), w, max_m=96)
+    assert not lh.supports(97, _x(97), w, max_m=96)
+
+
 # ---------------------------------------------------------------- TPU: the real op
 
 
@@ -195,27 +226,31 @@ def _ulps(a, b):
 def test_method_vs_flinear_on_tpu(compiled):
     torch.manual_seed(0)
     head = _TpuHead()
-    rows = (1, 4, 8, 12, 16, 64, 65, 128)
-    xs = {t: torch.randn(t, KH).to(torch.bfloat16).to("tpu") for t in rows}
-    torch._dynamo.reset()
-    run = torch.compile(head, fullgraph=True, dynamic=False) if compiled else head
-    ref = {t: run(x).cpu() for t, x in xs.items()}
-    assert adapter.install_lm_head_hbm(_Target(head), None, "all") == 1
-    torch._dynamo.reset()
-    run = torch.compile(head, fullgraph=True, dynamic=False) if compiled else head
-    for t, x in xs.items():
-        got = run(x).cpu()
-        d = _ulps(got, ref[t])
-        n = int((d > 0).sum())
-        r = ref[t].float()
-        ulp = torch.exp2(torch.floor(torch.log2(r.abs().clamp_min(2.0**-6))) - 7)
-        d_rel = float(((got.float() - r).abs() / ulp).max())
-        print(
-            f"LMHEADPIN t={t} compiled={compiled} off={n}/{d.numel()} "
-            f"max_ulp_floored={d_rel:.1f}"
-        )
-        if t > 64:
-            assert n == 0  # XLA's dot inside the op: same bits as F.linear
-        else:
-            assert d_rel <= 8 and n <= max(1, t * KV // 1000)
-            assert (got.float().argmax(1) == ref[t].float().argmax(1)).all()
+    rows = (1, 4, 8, 12, 16, 64, 80, 96, 97, 128)
+    # One static-shape graph per row count: more than Dynamo's default limit.
+    # config.patch, not monkeypatch: monkeypatch's undo hides the key from later
+    # tests on torch 2.13.
+    with torch._dynamo.config.patch(recompile_limit=len(rows)):
+        xs = {t: torch.randn(t, KH).to(torch.bfloat16).to("tpu") for t in rows}
+        torch._dynamo.reset()
+        run = torch.compile(head, fullgraph=True, dynamic=False) if compiled else head
+        ref = {t: run(x).cpu() for t, x in xs.items()}
+        assert adapter.install_lm_head_hbm(_Target(head), None, "all") == 1
+        torch._dynamo.reset()
+        run = torch.compile(head, fullgraph=True, dynamic=False) if compiled else head
+        for t, x in xs.items():
+            got = run(x).cpu()
+            d = _ulps(got, ref[t])
+            n = int((d > 0).sum())
+            r = ref[t].float()
+            ulp = torch.exp2(torch.floor(torch.log2(r.abs().clamp_min(2.0**-6))) - 7)
+            d_rel = float(((got.float() - r).abs() / ulp).max())
+            print(
+                f"LMHEADPIN t={t} compiled={compiled} off={n}/{d.numel()} "
+                f"max_ulp_floored={d_rel:.1f}"
+            )
+            if t > 96:
+                assert n == 0  # XLA's dot inside the op: same bits as F.linear
+            else:
+                assert d_rel <= 8 and n <= max(1, t * KV // 1000)
+                assert (got.float().argmax(1) == ref[t].float().argmax(1)).all()

@@ -89,7 +89,7 @@ def _judge(y, x, w, tag=""):
     return ok, info
 
 
-@pytest.mark.parametrize("m", [1, 3, 4, 8, 12, 16, 32, 64])
+@pytest.mark.parametrize("m", [1, 3, 4, 8, 12, 16, 32, 64, 80, 96])
 def test_matches_xla_and_f64(m):
     x, w = _x(m, seed=m), _w(N)
     y = lh.lm_head_hbm(x, w)
@@ -136,20 +136,32 @@ def test_tilings_agree_bitwise(config):
 
 def test_dispatch():
     w = _w(N)
-    for m in (lh.MAX_M + 1, 128):  # above MAX_M: XLA's dot, bit for bit
+    for m in (97, 128):  # above 96: XLA's dot, bit for bit
         x = _x(m, seed=m)
         np.testing.assert_array_equal(
             np.asarray(jax.jit(lh.lm_head_logits)(x, w), np.float32),
             np.asarray(_xla(x, w), np.float32),
         )
-    for m in (4, lh.MAX_M):  # decode row counts: the kernel
+    for m in (4, 96):  # decode row counts up to 96: the kernel
         x = _x(m, seed=m)
         np.testing.assert_array_equal(
             np.asarray(jax.jit(lh.lm_head_logits)(x, w), np.float32),
             np.asarray(lh.lm_head_hbm(x, w), np.float32),
         )
+    # Default drafter cap stays at 64 rows: 65..96 take XLA's dot, bit for bit.
+    for m in (65, 80, 96):
+        x = _x(m, seed=m)
+        np.testing.assert_array_equal(
+            np.asarray(jax.jit(lh.lm_head_logits_default)(x, w), np.float32),
+            np.asarray(_xla(x, w), np.float32),
+        )
     assert lh.supports(64, _x(64), w)
-    assert not lh.supports(65, _x(65), w)
+    assert lh.supports(80, _x(80), w)
+    assert lh.supports(96, _x(96), w)
+    assert not lh.supports(97, _x(97), w)
+    assert lh.supports(64, _x(64), w, max_m=64)
+    assert not lh.supports(65, _x(65), w, max_m=64)
+    assert not lh.supports(96, _x(96), w, max_m=64)
     assert not lh.supports(4, _x(4).astype(jnp.float32), w)
     assert not lh.supports(4, _x(4), w[:100])  # 100 rows: not a bf16 tile multiple
     assert not lh.supports(4, _x(4), w.astype(jnp.float32))

@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """The fused row-parallel FP8 matmul + all-reduce: its static geometry, and the kernel
-on 16 CPU devices in the Pallas TPU interpreter with the race detector at 16, 32 and 64
-rows, bit for bit against a numpy oracle of fp8_skinny's partial summed in float32 in
-rank order, and with W_UV first (uv mode) against the bf16 per-head bmm followed by the
-plain kernel. The interpreter does not model VMEM, so whether 64 rows fit the scoped
-limit is left to a chip."""
+on 16 CPU devices in the Pallas TPU interpreter with the race detector at 16, 32, 64
+and 96 rows, bit for bit against a numpy oracle of fp8_skinny's partial summed in
+float32 in rank order, and with W_UV first (uv mode) against the bf16 per-head bmm
+followed by the plain kernel. The interpreter does not model VMEM, so whether 96 rows
+fit the scoped limit is left to a chip."""
 
 import json
 import os
@@ -26,7 +26,7 @@ N = 16
 AXIS = "d"
 K, N_OUT = 1024, 6144
 HEADS, LATENT = 4, 512
-ROWS = (16, 32, 64)
+ROWS = (16, 32, 64, 80, 96)
 F8 = jnp.float8_e4m3fn
 
 
@@ -59,6 +59,9 @@ def test_supports(m, kk, n, cores, ok):
         (48, 64, True),
         (64, 64, True),
         (65, 64, False),
+        (80, 96, True),
+        (96, 96, True),
+        (97, 96, False),
         (128, 128, False),  # above the kernel's VMEM limit
     ],
 )

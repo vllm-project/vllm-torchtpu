@@ -1157,7 +1157,7 @@ def kv_write_in_gather_supported(
     token one 32-word SparseCore row (16 words under packed rope), and the
     step at most TPU_MLA_KV_WRITE_IN_GATHER_MAX_TOKENS tokens (32 by default:
     the fused-prep decode buckets, two subcore rounds) and never more than
-    `native_sc_gather.MAX_WRITE_TOKENS` (four rounds). Whether one gather
+    `native_sc_gather.MAX_WRITE_TOKENS` (six rounds). Whether one gather
     serves the call is `one_capped_gather`.
     """
     topk_cap = envs.TPU_DCP_MLA_TOPK_CAP
