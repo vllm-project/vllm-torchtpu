@@ -88,7 +88,7 @@ from vllm.v1.outputs import (
 
 from vllm_torchtpu import envs, model_features, rope_in_graph_flag, rope_patch, utils
 from vllm_torchtpu.block_major_pool import BlockMajorPoolLayout
-from vllm_torchtpu.compilation import shape_variants
+from vllm_torchtpu.compilation import direct_dispatch, shape_variants
 from vllm_torchtpu.distributed import utils as dist_utils
 from vllm_torchtpu.distributed.kv_transfer.connector_names import (
     RAIDEN_PD_CONNECTOR_NAMES,
@@ -489,6 +489,31 @@ _subst_prefix_compiled = _static_shape_args(_tpu_compile(_subst_prefix_impl))
 _subst_prefix_extract_compiled = _static_shape_args(
     _tpu_compile(_subst_prefix_extract_impl)
 )
+
+
+def _install_direct_dispatch() -> None:
+    """`SharedFeatures.direct_dispatch`: the runner's small static-shape glue
+    regions call their compiled graphs directly once their inputs repeat
+    (compilation/direct_dispatch.py). Rebinds them once per process."""
+    g = globals()
+    if isinstance(g["_update_read_offsets_compiled"], direct_dispatch.DirectDispatch):
+        return
+    g["_update_read_offsets_compiled"] = direct_dispatch.DirectDispatch(
+        _update_read_offsets_impl
+    )
+    g["_spec_seed_rows_compiled"] = direct_dispatch.DirectDispatch(_spec_seed_rows_impl)
+    g["_subst_prefix_compiled"] = _static_shape_args(
+        direct_dispatch.DirectDispatch(_subst_prefix_impl)
+    )
+    g["_subst_prefix_extract_compiled"] = _static_shape_args(
+        direct_dispatch.DirectDispatch(_subst_prefix_extract_impl)
+    )
+    g["_spec_tail_compiled"] = _static_shape_args(
+        direct_dispatch.DirectDispatch(_spec_tail)
+    )
+    g["_spec_tail_columns_compiled"] = _static_shape_args(
+        direct_dispatch.DirectDispatch(_spec_tail_columns)
+    )
 
 
 def _reset_read_offsets(
@@ -1392,6 +1417,8 @@ class TPUModelRunner(GPUModelRunner):
         # Set at load when additional_config["tpu_vocab_parallel_sampling"] == "all".
         self._distributed_sampling_owner: torch.nn.Module | None = None
 
+        if model_features.current().direct_dispatch:
+            _install_direct_dispatch()
         # subst_extract_fused: the verified drafts the substitution program
         # gathered this chunk (execute_model, _substitute_fresh_ids).
         self._subst_extract_out: torch.Tensor | None = None
@@ -8189,6 +8216,41 @@ class TPUModelRunner(GPUModelRunner):
                     )
                     if num_reqs >= min(num_tokens, self.max_num_reqs):
                         break
+            if (
+                self.speculative_config is not None
+                and not self._mtp_prefill_only
+                and model_features.current().warm_spec_logits_lengths
+            ):
+                self._precompile_spec_logits_lengths(hsize)
+
+    def _precompile_spec_logits_lengths(self, hsize: int) -> None:
+        """`SharedFeatures.warm_spec_logits_lengths`: a spec-decode verify
+        step samples final_logits_indices, whose length is padded with
+        num_tokens_paddings up to max_num_reqs * (K + 1), not with
+        num_reqs_paddings; with max_num_reqs below that bound those lengths
+        were never warmed and compiled on first use while serving (~1 s
+        each)."""
+        assert self.speculative_config is not None
+        k = self.speculative_config.num_speculative_tokens
+        max_logits_len = _get_padded_token_len(
+            self.num_tokens_paddings,
+            min(self.max_num_reqs * (k + 1), self.num_tokens_paddings[-1]),
+        )
+        warmed = set(self.num_reqs_paddings)
+        for length in self.num_tokens_paddings:
+            if length > max_logits_len or length in warmed:
+                continue
+            indices = torch.zeros(length, dtype=torch.int32).to(self.device)
+            for num_tokens in self.num_tokens_paddings:
+                if num_tokens < length:
+                    continue
+                dummy_hidden = torch.zeros(
+                    (num_tokens, hsize),
+                    dtype=self._hidden_states_dtype,
+                ).to(self.device)
+                out = self.compute_selected_logits(dummy_hidden, indices)
+                synchronize_tensors(out)
+                logger.info("  -- num_tokens: %d, logits rows: %d", num_tokens, length)
 
     def _precompile_compute_logits_from_hidden_states(self) -> None:
         hsize = self.model_config.get_hidden_size()
@@ -10292,6 +10354,9 @@ class TPUModelRunner(GPUModelRunner):
             cc.cache_dir, cc.local_cache_dir = saved_cache
             cc.compile_sizes = saved_sizes
             torch._dynamo.reset()
+            if model_features.current().direct_dispatch:
+                # The direct calls of the graphs the reset dropped.
+                direct_dispatch.reset()
             synchronize_device()
 
             # Sampling subgraphs (Phase A) — uses the restored cache_dir.
