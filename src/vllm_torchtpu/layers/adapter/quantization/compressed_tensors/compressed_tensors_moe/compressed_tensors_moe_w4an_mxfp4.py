@@ -57,67 +57,19 @@ def _prebuild_w4a8(
     device: torch.device,
 ) -> tuple[Any | None, int | None]:
     """Admit the proposed fused EP layout before requantizing weights."""
-    from vllm_torchtpu.layers.adapter.fused_moe_ep import prebuild_fused_moe_ep
+    from vllm_torchtpu.layers.adapter.fused_moe_ep import prebuild_w4a8_fused_moe_ep
 
-    if not (
-        envs.USE_MOE_FUSED_EP_KERNEL
-        and envs.MOE_FUSED_EP_ENABLE_W4A8
-        and layer.moe_config.moe_parallel_config.use_ep
-    ):
-        return None, configured_block
-    from vllm_torchtpu.kernels.fused_moe.v2.host import PACK4, U32_SUBLANE_TILE
-
-    block = (
-        U32_SUBLANE_TILE * PACK4 if configured_block is None else int(configured_block)
-    )
-    experts = layer.w13_weight_packed.shape[0]
-    hidden = layer.w13_weight_packed.shape[-1] * 2
-    inter = layer.w2_weight_packed.shape[-1] * 2
-    if block <= 0 or hidden % block != 0 or inter % block != 0:
-        logger.info_once(
-            "Compressed-tensors MXFP4 fused EP not engaged: weight block-%d "
-            "does not divide hidden=%d and inter=%d; retaining the GMM weight "
-            "recipe.",
-            block,
-            hidden,
-            inter,
-        )
-        return None, configured_block
-    # Admission reads only shapes/dtypes; meta tensors avoid allocating weight
-    # storage and match Torch's packed K-major FP4 representation.
-    weights = (
-        torch.empty(
-            (experts, hidden, inter),
-            dtype=torch.float4_e2m1fn_x2,
-            device="meta",
-        ),
-        torch.empty(
-            (experts, inter, hidden // 2),
-            dtype=torch.float4_e2m1fn_x2,
-            device="meta",
-        ),
-        torch.empty(
-            (experts, hidden // block, 1, 2 * inter),
-            dtype=torch.float32,
-            device="meta",
-        ),
-        torch.empty(
-            (experts, inter // block, 1, hidden),
-            dtype=torch.float32,
-            device="meta",
-        ),
-    )
-    op = prebuild_fused_moe_ep(
+    return prebuild_w4a8_fused_moe_ep(
         layer,
-        topk=layer.moe_config.experts_per_token,
-        renormalize=layer.renormalize,
-        activation=activation,
-        weight_format="fp4",
-        rhs_qb=block,
-        weights=weights,
+        activation,
+        configured_block,
+        experts=layer.w13_weight_packed.shape[0],
+        hidden=layer.w13_weight_packed.shape[-1] * 2,
+        inter=layer.w2_weight_packed.shape[-1] * 2,
+        pad_inter=False,
+        format_label="Compressed-tensors MXFP4",
         device=device,
     )
-    return op, block if op is not None else configured_block
 
 
 class VllmCompressedTensorsW4ANMxfp4MoEMethod(
@@ -281,7 +233,12 @@ class VllmCompressedTensorsW4ANMxfp4MoEMethod(
             configured_block,
             device=w13_weight_packed.device,
         )
-        if requant_block:
+        if requant_block is not None:
+            if requant_block <= 0:
+                raise ValueError(
+                    "MOE_REQUANTIZE_BLOCK_SIZE must be a positive integer, "
+                    f"got {requant_block}."
+                )
             # The last dim of packed weights is K/2. So K is shape[-1] * 2.
             hidden = w13_weight_packed.shape[-1] * 2
             inter = w2_weight_packed.shape[-1] * 2
@@ -463,13 +420,26 @@ class VllmCompressedTensorsW4ANMxfp4MoEMethod(
             is_sequence_parallel=layer.moe_config.is_sequence_parallel,
         )
 
+        # When fused EP is armed, w13_weight_scale / w2_weight_scale are 4-D
+        # views of the 3-D base buffers staged by register_fused_scale_buffers.
+        # Lift the base buffers and unsqueeze inside the traced graph so
+        # torch_tpu does not materialize view graph inputs on SP prefill steps.
+        from vllm_torchtpu.layers.adapter.fused_moe_ep import fused_moe_ep_supported
+
+        if fused_moe_ep_supported(self):
+            w1_scale = layer._tpu_fused_w13_scale.unsqueeze(2)
+            w2_scale = layer._tpu_fused_w2_scale.unsqueeze(2)
+        else:
+            w1_scale = layer.w13_weight_scale
+            w2_scale = layer.w2_weight_scale
+
         kwargs = {
             "topk_weights_float32": self._tpu_topk_weights_float32,
             "hidden_states": x,
             "w1": layer.w13_weight,
             "w2": layer.w2_weight,
-            "w1_scale": layer.w13_weight_scale,
-            "w2_scale": layer.w2_weight_scale,
+            "w1_scale": w1_scale,
+            "w2_scale": w2_scale,
             "w1_bias": None,
             "w2_bias": None,
             "topk_weights": topk_weights,

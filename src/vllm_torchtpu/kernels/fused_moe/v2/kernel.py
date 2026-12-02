@@ -18,6 +18,7 @@ combine reduce-scatter."""
 
 import functools
 import math
+import re
 import threading
 from typing import cast
 
@@ -46,6 +47,7 @@ from vllm_torchtpu.kernels.fused_moe.v2.host import (
 # The clamped GPT-OSS activation is the grouped-matmul kernel's own tested
 # implementation, called here rather than copied.
 from vllm_torchtpu.kernels.megablox.gmm_v2 import (
+    parse_situ_act_fn,
     silu_and_mul_with_clamp,
     situ_and_mul,
     swigluoai,
@@ -151,30 +153,24 @@ N_SCALE_TABLES = 2  # a weight scale table per matmul, where the format has
 ACT_FNS = ("silu", "swigluoai", "silu_and_mul_with_clamp")
 
 
-def parse_situ_act_fn(act_fn: str) -> tuple[float, float | None] | None:
-    """Parse ``situ:<beta>:<linear_beta|none>`` into ``(beta, linear_beta)``."""
-    if not isinstance(act_fn, str) or not act_fn.startswith("situ:"):
-        return None
-    parts = act_fn.split(":")
-    if len(parts) != 3:
-        return None
-    try:
-        beta = float(parts[1])
-        linear_beta = None if parts[2] == "none" else float(parts[2])
-    except ValueError:
-        return None
-    if not math.isfinite(beta) or beta <= 0.0:
-        return None
-    if linear_beta is not None and (
-        not math.isfinite(linear_beta) or linear_beta <= 0.0
-    ):
-        return None
-    return beta, linear_beta
-
-
 def is_supported_act_fn(act_fn: str) -> bool:
     """Whether the fused EP MoE kernel fuses ``act_fn``."""
     return act_fn in ACT_FNS or parse_situ_act_fn(act_fn) is not None
+
+
+def _unsupported_act_fn_message(act_fn: str) -> str:
+    return (
+        f"the fused EP MoE kernel fuses {ACT_FNS} and "
+        f"situ:<beta>:<linear_beta|none>; got {act_fn!r}"
+    )
+
+
+def _act_tag(act_fn: str) -> str:
+    """Safe suffix for a pallas_call name when ``act_fn`` is not silu."""
+    if act_fn == "silu":
+        return ""
+    sanitized = re.sub(r"[^A-Za-z0-9]+", "_", act_fn.replace(".", "p")).strip("_")
+    return f"_{sanitized}"
 
 
 def _apply_act(gate, up, act_fn):
@@ -193,10 +189,7 @@ def _apply_act(gate, up, act_fn):
     situ_params = parse_situ_act_fn(act_fn)
     if situ_params is not None:
         return situ_and_mul(gate, up, *situ_params)
-    raise NotImplementedError(
-        f"the fused EP MoE kernel fuses {ACT_FNS} and "
-        f"situ:<beta>:<linear_beta|none>; got {act_fn!r}"
-    )
+    raise NotImplementedError(_unsupported_act_fn_message(act_fn))
 
 
 def tile_height_rungs(tile_m, rows_alloc, g_local, ep):
@@ -582,10 +575,7 @@ def _build_fused_ep_moe_kernel(
     [G, blocks, N]; an expert's table is then a strided slice.
     """
     if not is_supported_act_fn(act_fn):
-        raise NotImplementedError(
-            f"the fused EP MoE kernel fuses {ACT_FNS} and "
-            f"situ:<beta>:<linear_beta|none>; got {act_fn!r}"
-        )
+        raise NotImplementedError(_unsupported_act_fn_message(act_fn))
     # The kernel fetches lhs rows by index from the ungathered token buffer
     # [tokens, lane blocks, 128], using the token-gather table, and ships
     # results over an all-to-all carrying unweighted rows; it returns
@@ -2268,9 +2258,7 @@ def _build_fused_ep_moe_kernel(
         scale_tag = ("_w13s201" if w1s_expert_second_minor else "") + (
             "_w2s201" if w2s_expert_second_minor else ""
         )
-        act_tag = (
-            "" if act_fn == "silu" else "_" + act_fn.replace(":", "_").replace(".", "p")
-        )
+        act_tag = _act_tag(act_fn)
         name = (
             f"fused_ep_moe_v2"
             f"{format_tag}"

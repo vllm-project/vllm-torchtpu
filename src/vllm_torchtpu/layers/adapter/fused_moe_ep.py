@@ -67,7 +67,7 @@ from vllm_torchtpu.kernels.fused_moe.v2.host import (
 )
 from vllm_torchtpu.layers.adapter import token_padding
 from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.utils import fresh_buffer, synchronize_tensors
+from vllm_torchtpu.utils import align_to, fresh_buffer, synchronize_tensors
 
 logger = init_logger(__name__)
 
@@ -859,10 +859,16 @@ def prebuild_fused_moe_ep(
     in (`_scales_expert_second_minor`), so no caller has to predict it.
 
     `weights` optionally supplies (w1, w2, w1_scale, w2_scale) before they are
-    installed on the layer. NVFP4 uses meta tensors describing the proposed
-    requantized layout so admission precedes any lossy weight conversion.
-    The caller must validate the actual prepared tensors before installing
-    them; the built op closes over configuration, never these tensors.
+    installed on the layer. W4A8 FP4 callers pass meta tensors describing the
+    proposed requantized layout so admission precedes any lossy weight
+    conversion. The caller must validate the actual prepared tensors before
+    installing them; the built op closes over configuration, never these
+    tensors.
+
+    `device` optionally specifies where to place `_RANK_BUFFER`. When omitted
+    it falls back to `layer.w13_weight.device`; callers whose checkpoint
+    weights are still stored under packed attributes before conversion pass
+    their target device explicitly.
     """
     if not envs.USE_MOE_FUSED_EP_KERNEL:
         return None
@@ -1060,6 +1066,93 @@ def prebuild_fused_moe_ep(
             envs.TPU_MOE_COLLECTION_CHUNK_SIZE,
         )
     return op
+
+
+def prebuild_w4a8_fused_moe_ep(
+    layer,
+    activation: str,
+    configured_block: int | None,
+    *,
+    experts: int,
+    hidden: int,
+    inter: int,
+    pad_inter: bool = False,
+    format_label: str = "FP4",
+    device: torch.device | None = None,
+) -> tuple[Any | None, int | None]:
+    """Admit a proposed W4A8 FP4 fused EP layout before requantizing weights.
+
+    Shared by FP4 quant methods (NVFP4 and compressed-tensors MXFP4) so their
+    env/EP gating, default block sizing, meta-tensor admission, and block
+    selection stay in sync. When `pad_inter` is True, `inter` is aligned up to
+    the candidate block; otherwise `inter` must already be divisible by it.
+    """
+    if not (
+        envs.USE_MOE_FUSED_EP_KERNEL
+        and envs.MOE_FUSED_EP_ENABLE_W4A8
+        and layer.moe_config.moe_parallel_config.use_ep
+    ):
+        return None, configured_block
+
+    block = (
+        U32_SUBLANE_TILE * PACK4 if configured_block is None else int(configured_block)
+    )
+    if block <= 0 or hidden % block != 0 or (not pad_inter and inter % block != 0):
+        if pad_inter:
+            logger.info_once(
+                "%s fused EP not engaged: weight block-%d cannot "
+                "serve hidden=%d; retaining the GMM weight recipe.",
+                format_label,
+                block,
+                hidden,
+            )
+        else:
+            logger.info_once(
+                "%s fused EP not engaged: weight block-%d does not divide "
+                "hidden=%d and inter=%d; retaining the GMM weight recipe.",
+                format_label,
+                block,
+                hidden,
+                inter,
+            )
+        return None, configured_block
+    if pad_inter:
+        inter = align_to(inter, block)
+    # Admission reads only shapes/dtypes. Meta tensors allocate no weight
+    # storage and describe Torch's packed, K-major FP4 representation.
+    weights = (
+        torch.empty(
+            (experts, hidden, inter),
+            dtype=torch.float4_e2m1fn_x2,
+            device="meta",
+        ),
+        torch.empty(
+            (experts, inter, hidden // 2),
+            dtype=torch.float4_e2m1fn_x2,
+            device="meta",
+        ),
+        torch.empty(
+            (experts, hidden // block, 1, 2 * inter),
+            dtype=torch.float32,
+            device="meta",
+        ),
+        torch.empty(
+            (experts, inter // block, 1, hidden),
+            dtype=torch.float32,
+            device="meta",
+        ),
+    )
+    op = prebuild_fused_moe_ep(
+        layer,
+        topk=layer.moe_config.experts_per_token,
+        renormalize=layer.renormalize,
+        activation=activation,
+        weight_format="fp4",
+        rhs_qb=block,
+        weights=weights,
+        device=device,
+    )
+    return op, block if op is not None else configured_block
 
 
 def fused_moe_ep_unsupported_reason(
