@@ -181,6 +181,7 @@ from vllm_torchtpu.platforms.tpu_block_size_utils import unified_kv_layout_enabl
 from vllm_torchtpu.runner import (
     chunk_processors,
     distributed_sampling,
+    distributed_spec_verify,
     greedy_top_tokens,
     prompt_logprobs,
     routed_experts,
@@ -5604,7 +5605,6 @@ class TPUModelRunner(GPUModelRunner):
             assert (
                 not top_tokens
                 and grammar_output is None
-                and not is_spec_step
                 and not min_toks
                 and not rep_pen
                 and not processors
@@ -5687,12 +5687,17 @@ class TPUModelRunner(GPUModelRunner):
         top_tokens: bool = False,
         min_toks: min_tokens_mask.MinTokensState | None = None,
         processors: Sequence[chunk_processors.SpecChunkProcessor] = (),
+        distributed_mode: (
+            distributed_sampling_ops.DistributedSamplingMode | None
+        ) = None,
     ) -> torch.Tensor:
         """Bonus-token sampling + draft rejection for one spec-verify chunk.
 
         Returns the rejection sampler's [num_reqs, 1 + num_spec_tokens]
         selected tokens for the chunk. With ``top_tokens``, ``logits`` holds
-        each row's greedy token instead (no request is below min_tokens then).
+        each row's greedy token instead (no request is below min_tokens then);
+        with ``distributed_mode``, ``logits`` holds the selected verify hidden
+        states ``[rows, hidden_size]``.
         ``processors`` prepare the target and bonus rows and the drafts before
         the rejection sampler runs, then ``finish`` on its output
         (``chunk_processors.SpecChunkProcessor``).
@@ -5700,6 +5705,22 @@ class TPUModelRunner(GPUModelRunner):
         assert md.draft_token_ids is not None, "deferred draft_token_ids never filled"
         assert self.rejection_sampler is not None
         assert self.speculative_config is not None
+        if distributed_mode is not None:
+            assert (
+                not top_tokens
+                and grammar_output is None
+                and not min_toks
+                and not processors
+            )
+            return distributed_spec_verify.sample_spec_verify(
+                self,
+                logits,
+                md,
+                distributed_mode,
+                cur_start_idx,
+                cur_end_idx,
+                sampling_generator,
+            )
         max_draft_tokens = self.speculative_config.num_speculative_tokens
         draft_token_ids = md.draft_token_ids
         target_logits: torch.Tensor | None = None
@@ -5953,17 +5974,15 @@ class TPUModelRunner(GPUModelRunner):
         if self.is_pooling_model:
             self._update_num_xla_graphs("pooling_step")
         elif is_spec_step:
-            assert not has_distributed_sampling, (
-                "distributed_sampling chosen on a speculative verify step"
-            )
             cur_start_idx = 0
             all_greedy = self.input_batch.all_greedy
-            for logits, num_reqs, md, mamba_indices, boundary_plan in zip(
+            for logits, num_reqs, md, mamba_indices, boundary_plan, dist_mode in zip(
                 state.logits_list,
                 state.num_reqs_list,
                 state.spec_decode_metadata_list,
                 mamba_idx_list,
                 boundary_plans,
+                dist_modes,
             ):
                 cur_end_idx = cur_start_idx + num_reqs
                 if md is not None:
@@ -5987,6 +6006,7 @@ class TPUModelRunner(GPUModelRunner):
                             state.top_tokens,
                             min_toks,
                             spec_processors,
+                            dist_mode,
                         )
                     combined_selected_tokens.append(next_tokens)
                     combined_selected_tokens_real_lens.append(num_reqs)
@@ -6025,6 +6045,7 @@ class TPUModelRunner(GPUModelRunner):
                         cur_start_idx=cur_start_idx,
                         cur_end_idx=cur_end_idx,
                         top_tokens=state.top_tokens,
+                        distributed_mode=dist_mode,
                         all_greedy=all_greedy,
                         sampling_generator=sampling_generator,
                         grammar_output=grammar_output,
@@ -6530,7 +6551,6 @@ class TPUModelRunner(GPUModelRunner):
                     distributed_sampling.resolve_head_owner(
                         self.model,
                         self._dp_lockstep_enabled(),
-                        speculative=self.speculative_config is not None,
                     )
                 )
 
@@ -7541,14 +7561,19 @@ class TPUModelRunner(GPUModelRunner):
                         dtype=self._hidden_states_dtype,
                         device=self.device,
                     )
+                    seen_lens: set[int] = set()
                     for num_reqs in self.num_reqs_paddings:
                         indices = torch.zeros(
                             num_reqs, dtype=torch.int32, device=self.device
                         )
                         out = self.select_sample_hidden_states(dummy_hidden, indices)
                         synchronize_tensors(out)
+                        seen_lens.add(num_reqs)
                         if num_reqs >= min(num_tokens, self.max_num_reqs):
                             break
+                    distributed_spec_verify.precompile_select_verify_hidden_states(
+                        self, dummy_hidden, num_tokens, seen_lens
+                    )
         tp_size, shard_vocab = distributed_sampling.head_tp_and_shard_vocab(
             self._distributed_sampling_owner
         )
@@ -8239,6 +8264,7 @@ class TPUModelRunner(GPUModelRunner):
             elif self._is_async_drafter:
                 self._async_drafter.precompile()
                 self._precompile_rejection_sampler()
+                distributed_spec_verify.precompile(self)
                 self._precompile_spec_logprobs()
                 # The isolated precompiles above emit standalone fused
                 # programs; the real per-step propose+verify+sampling
@@ -8248,6 +8274,8 @@ class TPUModelRunner(GPUModelRunner):
                 self._warmup_spec_decode()
                 if self._adaptive_verification is not None:
                     self._init_adaptive_verification()
+            elif self.speculative_config is not None:
+                distributed_spec_verify.precompile(self)
 
     def _check_draft_buckets(self) -> None:
         """Refuses to start a producer whose draft lacks a target bucket.
@@ -9985,6 +10013,52 @@ class TPUModelRunner(GPUModelRunner):
             top_p,
             u,
             apply_topk=True,
+        )
+
+    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    def verify_distributed_spec(
+        self,
+        sample_hidden_states: torch.Tensor,
+        draft_token_ids: torch.Tensor,
+        num_draft_tokens: torch.Tensor,
+        target_logits_indices: torch.Tensor,
+        bonus_logits_indices: torch.Tensor,
+        segment_ids: torch.Tensor,
+        group_indices: torch.Tensor,
+        max_draft_tokens: int,
+        temperatures: torch.Tensor,
+        top_k: torch.Tensor,
+        top_p: torch.Tensor,
+        accept_u: torch.Tensor,
+        sample_u: torch.Tensor,
+        mode: distributed_sampling_ops.DistributedSamplingMode = (
+            distributed_sampling_ops.DistributedSamplingMode.TOPP_GENERAL
+        ),
+        synthetic_conditional_rates: torch.Tensor | None = None,
+        synthetic_mode: bool = False,
+    ) -> torch.Tensor:
+        if self._distributed_sampling_owner is None:
+            raise RuntimeError(
+                "distributed spec verify path requires a resolved head owner"
+            )
+        return distributed_sampling_ops.verify_spec_vocab_parallel(
+            self._distributed_sampling_owner,
+            sample_hidden_states,
+            draft_token_ids,
+            num_draft_tokens,
+            target_logits_indices,
+            bonus_logits_indices,
+            segment_ids,
+            group_indices,
+            max_draft_tokens,
+            temperatures,
+            top_k,
+            top_p,
+            accept_u,
+            sample_u,
+            mode=mode,
+            synthetic_conditional_rates=synthetic_conditional_rates,
+            synthetic_mode=synthetic_mode,
         )
 
     @torch.compile(backend="tpu", fullgraph=True, dynamic=False)

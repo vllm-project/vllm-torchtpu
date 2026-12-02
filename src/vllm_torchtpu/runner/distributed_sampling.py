@@ -159,11 +159,7 @@ def _find_passthrough_head_owner(
 def _ineligible_reason(
     model: torch.nn.Module,
     dp_lockstep: bool,
-    *,
-    speculative: bool,
 ) -> tuple[torch.nn.Module | None, str | None]:
-    if speculative:
-        return None, "speculative decoding uses the full-logits rejection sampler"
     owner, reason = _find_passthrough_head_owner(model)
     if owner is None:
         return None, reason
@@ -201,12 +197,10 @@ def _ineligible_reason(
 def resolve_head_owner(
     model: torch.nn.Module,
     dp_lockstep: bool,
-    *,
-    speculative: bool = False,
 ) -> torch.nn.Module | None:
     """Returns the module holding ``lm_head`` and ``logits_processor``, or
     ``None`` (with one ``warning_once``) when the config is ineligible."""
-    owner, reason = _ineligible_reason(model, dp_lockstep, speculative=speculative)
+    owner, reason = _ineligible_reason(model, dp_lockstep)
     if reason is not None:
         logger.warning_once(
             "Ignoring %s=%s for non-greedy sampling: %s. Falling back to "

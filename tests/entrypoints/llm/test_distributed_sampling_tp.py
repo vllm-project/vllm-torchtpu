@@ -167,3 +167,118 @@ def test_distributed_sampling_tp_runs_topk_pure_temp_mixed_and_greedy(monkeypatc
     assert rank0_counts.get(DistributedSamplingMode.TOPP_ONLY.value, 0) > 0
     assert rank0_counts.get(DistributedSamplingMode.TOPP_GENERAL.value, 0) > 0
     assert greedy_steps[0] > 0
+
+
+def _install_spec_verify_counters(worker):
+    runner = worker.model_runner
+    orig = runner._sample_spec_verify_chunk
+    runner.spec_verify_mode_counts = {}
+
+    def counted(*args, **kwargs):
+        mode = kwargs.get("distributed_mode")
+        if mode is None and len(args) >= 12:
+            mode = args[11]
+        if mode is not None:
+            runner.spec_verify_mode_counts[mode.value] = (
+                runner.spec_verify_mode_counts.get(mode.value, 0) + 1
+            )
+        return orig(*args, **kwargs)
+
+    runner._sample_spec_verify_chunk = counted
+
+
+def test_distributed_sampling_tp_spec_verify_ngram(monkeypatch):
+    num_chips = _get_local_tpu_chip_count()
+    if num_chips < 2:
+        pytest.skip(
+            f"Distributed spec-verify TP test needs >= 2 chips, found {num_chips}"
+        )
+    tp_size = 4 if num_chips >= 4 else 2
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+
+    saved_env = {k: os.environ.get(k) for k in _TPU_LAUNCH_ENV_KEYS}
+    llm = None
+    prompt = " ".join(["alpha beta gamma delta"] * 12) + " alpha beta"
+    try:
+        for k in ("TORCH_TPU_TOPOLOGY", "TORCH_TPU_SLICEBUILDER_ADDRESSES"):
+            os.environ.pop(k, None)
+        llm = LLM(
+            model=MODEL_NAME,
+            max_num_batched_tokens=128,
+            max_num_seqs=8,
+            max_model_len=128,
+            tensor_parallel_size=tp_size,
+            async_scheduling=False,
+            gpu_memory_utilization=0.6,
+            enforce_eager=False,
+            speculative_config={
+                "method": "ngram",
+                "prompt_lookup_max": 5,
+                "prompt_lookup_min": 3,
+                "num_speculative_tokens": 3,
+            },
+            additional_config={VOCAB_PARALLEL_SAMPLING_KEY: "all"},
+        )
+        llm.collective_rpc(_install_spec_verify_counters)
+        runs = [
+            llm.generate(
+                [prompt],
+                sampling_params=SamplingParams(
+                    temperature=0.8, top_k=64, top_p=0.95, max_tokens=12
+                ),
+            ),
+            llm.generate(
+                [prompt],
+                sampling_params=SamplingParams(temperature=1.0, max_tokens=12),
+            ),
+            llm.generate(
+                [prompt],
+                sampling_params=SamplingParams(
+                    temperature=0.8, top_p=0.95, max_tokens=12
+                ),
+            ),
+            llm.generate(
+                [prompt],
+                sampling_params=SamplingParams(
+                    temperature=0.8, top_k=200, top_p=0.95, max_tokens=12
+                ),
+            ),
+            llm.generate(
+                [prompt, prompt],
+                sampling_params=[
+                    SamplingParams(
+                        temperature=0.8, top_k=32, top_p=0.95, max_tokens=12
+                    ),
+                    SamplingParams(temperature=1.0, max_tokens=12),
+                ],
+            ),
+            llm.generate(
+                [prompt],
+                sampling_params=SamplingParams(temperature=0.0, max_tokens=8),
+            ),
+        ]
+        spec_counts = llm.collective_rpc(
+            lambda worker: worker.model_runner.spec_verify_mode_counts
+        )
+    finally:
+        if llm is not None:
+            del llm
+        cleanup_dist_env_and_memory()
+        for k, val in saved_env.items():
+            if val is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = val
+
+    for outs in runs:
+        assert all(len(o.outputs[0].token_ids) > 0 for o in outs)
+
+    rank0 = spec_counts[0]
+    for mode in (
+        DistributedSamplingMode.TOPK_TOPP,
+        DistributedSamplingMode.PURE_TEMP,
+        DistributedSamplingMode.TOPP_ONLY,
+        DistributedSamplingMode.TOPP_GENERAL,
+        DistributedSamplingMode.MIXED,
+    ):
+        assert rank0.get(mode.value, 0) > 0, f"missing spec verify mode {mode}: {rank0}"
