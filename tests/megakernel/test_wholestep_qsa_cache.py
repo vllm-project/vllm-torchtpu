@@ -346,19 +346,23 @@ def test_wholestep_qsa_writes_match_stock_over_two_steps(
 @pytest.mark.parametrize("n,live", [(8, 8), (8, 5), (3, 3), (3, 2)])
 def test_uniform_token_meta_is_the_stock_metadata(n, live):
     """A uniform verify step (live requests first, T tokens each, the rest idle): the
-    gather-free `uniform_token_meta` gives `token_meta`'s values for every token, the
-    idle tail included, at token counts below, at and above the step's request rows
-    (a partly filled bucket: fewer request rows than the kernel's)."""
+    gather-free `uniform_token_meta` gives `token_meta`'s validity for every token and
+    its values for every valid one (the writers read nothing else), at token counts
+    below, at and above the step's request rows (a partly filled bucket: fewer request
+    rows than the kernel's)."""
     from vllm_torchtpu.kernels.qwen4_exp.qsa import token_meta, uniform_token_meta
 
     context = jnp.asarray([37, 0, 509, 1022, 6, 3, 2, 11][:n], jnp.int32)
     starts = jnp.asarray(T * np.minimum(np.arange(n + 1), live), jnp.int32)
     slots = jnp.where(starts[1:] > starts[:-1], jnp.arange(n, dtype=jnp.int32), -1)
-    for count in (n * T, 4 * T, 16 * T):
+    for count in (n * T, 4 * T, 16 * T, T):
         want = token_meta(count, starts, context, slots)
         got = uniform_token_meta(count, T, starts, context)
+        valid = np.asarray(want.valid)
+        np.testing.assert_array_equal(np.asarray(got.valid), valid)
+        assert valid.sum() == min(count, live * T)
         for a, b in zip(want, got, strict=True):
-            np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
+            np.testing.assert_array_equal(np.asarray(a)[valid], np.asarray(b)[valid])
 
 
 @pytest.mark.parametrize("short", [False, True])

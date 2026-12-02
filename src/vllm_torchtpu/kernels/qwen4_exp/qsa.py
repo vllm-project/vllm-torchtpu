@@ -147,22 +147,28 @@ def token_meta(count, starts, context, slots) -> TokenMeta:
 def uniform_token_meta(count, T: int, starts, context) -> TokenMeta:
     """`token_meta` of a uniform verify step: the live requests are rows `0 .. n - 1`
     with `T` tokens each (`starts[q] = T * min(q, n)`; every row has a slot), as the
-    megakernel programs serve them. Token `t < starts[-1]` is then request `t // T`'s,
-    a static row, so the per-token values are selects of static repeats of `context`
-    instead of gathers; the other tokens get the stock values of the last row. The
-    step may have fewer request rows than `count // T` (a partly filled bucket)."""
+    megakernel programs serve them. Token `t` then belongs to row `q = t // T`, live
+    iff `t < starts[q + 1]`, so every field is a static constant or a static repeat
+    of a slice of `context` / `starts`: no gathers and no scalar operands (a fusion
+    reading a scalar sliced from an array pays a fixed cost per scalar). The step may
+    have fewer request rows than `count // T` (a partly filled bucket).
+
+    The live tokens get `token_meta`'s values. The others (`valid` false) get their
+    own row's (`req = min(q, n - 1)`), not the last row's: every consumer
+    (`_indexer_updates`, `compressed_pairs`, the stacked writer) writes only valid
+    tokens and clips or masks what it reads for the others."""
     n, rows = len(context), count // T
     assert count % T == 0 and len(starts) == n + 1, (count, T, n, len(starts))
-    t = jnp.arange(count, dtype=jnp.int32)
-    q = np.arange(count, dtype=np.int32) // T
-    live = t < starts[-1]
-    req = jnp.where(live, q, n - 1)
-    # Rows past the step's are never live (they would hold no tokens).
-    per_row = jnp.pad(context[:rows], (0, max(0, rows - n)))
-    ctx = jnp.where(live, jnp.repeat(per_row, T), context[n - 1])
-    start = jnp.where(live, q * T, starts[n - 1])
-    end = jnp.where(live, q * T + T, starts[n])
-    return TokenMeta(req, ctx + t - start, live, ctx, start, end)
+    t = np.arange(count, dtype=np.int32)
+    q = t // T
+    # Row q's value for each token, as a one-hot sum over the whole `[n]` vector: a
+    # static slice + repeat degenerates to a scalar broadcast at one row (rows past
+    # the step's get 0: never live, they would hold no tokens).
+    pick = (q[:, None] == np.arange(n)[None]).astype(np.int32)
+    ctx = jnp.sum(pick * context[None], axis=1)
+    live = t < jnp.sum(pick * starts[None, 1:], axis=1)
+    req = np.minimum(q, n - 1)
+    return TokenMeta(req, ctx + t % T, live, ctx, q * T, q * T + T)
 
 
 def quantize_kv(value, scale):
