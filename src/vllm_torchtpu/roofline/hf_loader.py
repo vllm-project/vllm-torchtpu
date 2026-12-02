@@ -97,6 +97,8 @@ _KNOWN_QUANT_CFG_KEYS: frozenset[str] = frozenset(
         "activation_scheme",
         "dense_dtype",
         "expert_dtype",
+        "moe_quant_algo",
+        "moe_quant_format",
         "bits",
         "group_size",
         "scale_bytes",
@@ -156,6 +158,7 @@ _AUDIT_SUPPORTED_QUANT_METHODS: frozenset[str] = (
         {
             "fp8",
             "fp8_block",
+            "mxfp8",
             "mxfp4",
             "nvfp4",
             "fp4",

@@ -31,6 +31,7 @@ from .constants import (
     GLU_MATMUL_COUNT,
     HF_REPO_TO_CANONICAL_ID,
     HYBRID_PATTERN_MAP,
+    KV_DTYPE_BYTES,
     LAYER_TYPE_MAP,
     LINEAR_ATTENTION_LAYER_TOKENS,
     MULTIMODAL_KEYS,
@@ -1086,16 +1087,44 @@ def _validate_modeled_attention_variants(
         raise UnsupportedArchitectureError(msg)
 
 
+def _validate_no_reward_heads(
+    text_config: Mapping[str, object],
+    config: Mapping[str, object],
+) -> None:
+    """Fail closed when positive num_reward_heads is declared in config."""
+    scopes = (text_config, config) if text_config is not config else (text_config,)
+    for scope in scopes:
+        raw_heads = scope.get("num_reward_heads")
+        if raw_heads is not None and _as_int(raw_heads) > 0:
+            msg = (
+                f"Positive num_reward_heads={raw_heads!r} adds unmodeled reward "
+                "head weights and compute"
+            )
+            raise UnsupportedArchitectureError(msg)
+
+
 def _resolve_attn_output_gate(
     text_config: Mapping[str, object],
     config: Mapping[str, object],
 ) -> bool:
     """Resolve whether attention output gating is enabled in text or root config."""
     scopes = (text_config, config) if text_config is not config else (text_config,)
-    raw_flag = _first_non_none(scopes, "attn_output_gate")
-    raw_gate_type = _first_non_none(scopes, "output_gate_type")
-    if raw_flag is not None and bool(raw_flag):
+    seen_flags: dict[str, bool] = {}
+    for scope in scopes:
+        for key in ("attn_output_gate", "attention_output_gate"):
+            val = scope.get(key)
+            if val is not None:
+                bool_val = bool(val)
+                if seen_flags and bool_val not in seen_flags.values():
+                    msg = (
+                        "Conflicting attention output gate flags across "
+                        f"aliases: {seen_flags} vs {key}={bool_val}"
+                    )
+                    raise ValueError(msg)
+                seen_flags[key] = bool_val
+    if any(seen_flags.values()):
         return True
+    raw_gate_type = _first_non_none(scopes, "output_gate_type")
     if isinstance(raw_gate_type, str):
         return raw_gate_type.strip().lower() not in ("", "none", "false")
     return False
@@ -1182,6 +1211,33 @@ def _resolve_ple_layer_ids(
             raise ValueError(msg)
         zero_based.append(one_based - 1)
     return tuple(zero_based)
+
+
+def _resolve_draft_kv_flags(
+    all_scopes: tuple[Mapping[str, object], ...],
+    draft_archs: tuple[str, ...],
+) -> tuple[str, bool, bool]:
+    """Resolve (draft_kv_dtype, skip_draft_kv_on_offload, single_row_lm_head_verify)."""
+    is_minimax_draft = "DSparkMiniMaxDraftModel" in draft_archs
+    raw_draft_kv = _first_non_none(all_scopes, "draft_kv_dtype")
+    draft_kv_dtype = (
+        str(raw_draft_kv).strip().lower()
+        if raw_draft_kv is not None
+        else ("fp8" if is_minimax_draft else "")
+    )
+    if draft_kv_dtype and draft_kv_dtype not in KV_DTYPE_BYTES:
+        supported = sorted(KV_DTYPE_BYTES)
+        msg = f"Unknown draft_kv_dtype {raw_draft_kv!r}; supported: {supported}"
+        raise ValueError(msg)
+    raw_skip_offload = _first_non_none(all_scopes, "skip_draft_kv_on_offload")
+    skip_offload = (
+        bool(raw_skip_offload) if raw_skip_offload is not None else is_minimax_draft
+    )
+    raw_single_row = _first_non_none(all_scopes, "single_row_lm_head_verify")
+    single_row = (
+        bool(raw_single_row) if raw_single_row is not None else is_minimax_draft
+    )
+    return draft_kv_dtype, skip_offload, single_row
 
 
 def _resolve_draft_kind(
@@ -1277,6 +1333,9 @@ def _resolve_draft_spec(draft_config: Mapping[str, object] | None) -> DraftSpec 
         layer_kind = "full_attention"
     ffn_keys = ("dspark_ffn_hidden_size", "ffn_hidden_size", "dense_intermediate_size")
     draft_archs = _resolve_architectures(draft_config, draft_text)
+    draft_kv_dtype, skip_offload, single_row = _resolve_draft_kv_flags(
+        all_scopes, draft_archs
+    )
     draft_kind = _resolve_draft_kind(draft_archs, all_scopes, dflash_cfg, dspark_cfg)
     return DraftSpec(
         kind=draft_kind,
@@ -1289,7 +1348,109 @@ def _resolve_draft_spec(draft_config: Mapping[str, object] | None) -> DraftSpec 
         block_size=max(1, _get_int(top_scopes, "dspark_block_size", "block_size")),
         fc_in_mult=len(targets) if targets else 1,
         markov_rank=_get_int(all_scopes, "dspark_markov_rank", "markov_rank"),
+        draft_kv_dtype=draft_kv_dtype,
+        skip_draft_kv_on_offload=skip_offload,
+        single_row_lm_head_verify=single_row,
     )
+
+
+def _parse_binary_layer_mask(
+    raw_freq: object,
+    num_layers: int,
+    key_name: str,
+) -> tuple[bool, ...]:
+    """Validate and convert a per-layer bool or 0/1 sequence to booleans."""
+    seq = _as_sequence(raw_freq)
+    if seq is None:
+        msg = f"Expected sequence for {key_name}, got {raw_freq!r}"
+        raise ValueError(msg)
+    if len(seq) != num_layers:
+        msg = f"{key_name} length {len(seq)} != num_hidden_layers {num_layers}"
+        raise ValueError(msg)
+    mask: list[bool] = []
+    for item in seq:
+        if isinstance(item, bool):
+            mask.append(item)
+            continue
+        if isinstance(item, int) and item in (0, 1):
+            mask.append(item == 1)
+            continue
+        if isinstance(item, str) and item.strip() in ("0", "1"):
+            mask.append(item.strip() == "1")
+            continue
+        msg = f"{key_name} entries must be 0 or 1, got {item!r}"
+        raise ValueError(msg)
+    return tuple(mask)
+
+
+def _parse_sparse_attention_freq(
+    raw_freq: object,
+    num_layers: int,
+) -> tuple[bool, ...]:
+    """Validate and parse per-layer sparse_attention_freq flags to booleans."""
+    return _parse_binary_layer_mask(raw_freq, num_layers, "sparse_attention_freq")
+
+
+def _resolve_msa_sparse_attn(
+    text_config: Mapping[str, object],
+    num_layers: int,
+) -> tuple[SparseAttnSpec | None, int, int]:
+    """Parse sparse_attention_config into (SparseAttnSpec, index_heads, index_dim)."""
+    sparse_cfg = _as_mapping(text_config.get("sparse_attention_config"))
+    if not sparse_cfg or not bool(sparse_cfg.get("use_sparse_attention", False)):
+        return None, 0, 0
+    raw_freq = sparse_cfg.get("sparse_attention_freq")
+    if raw_freq is not None:
+        sparse_mask = _parse_sparse_attention_freq(raw_freq, num_layers)
+        sparse_ids = tuple(idx for idx, enabled in enumerate(sparse_mask) if enabled)
+    else:
+        sparse_ids = tuple(range(num_layers))
+    index_heads = _as_int(sparse_cfg.get("sparse_num_index_heads"))
+    index_dim = _as_int(sparse_cfg.get("sparse_index_dim"))
+    block_size = _as_int(sparse_cfg.get("sparse_block_size"))
+    topk_blocks = _as_int(sparse_cfg.get("sparse_topk_blocks"))
+    for key, val in (
+        ("sparse_block_size", block_size),
+        ("sparse_topk_blocks", topk_blocks),
+        ("sparse_num_index_heads", index_heads),
+        ("sparse_index_dim", index_dim),
+    ):
+        if val <= 0:
+            msg = f"MSA sparse_attention_config requires positive '{key}'"
+            raise UnsupportedArchitectureError(msg)
+    raw_disable_iv = sparse_cfg.get("sparse_disable_index_value")
+    if raw_disable_iv is not None:
+        if isinstance(raw_disable_iv, (bool, int)):
+            disable_flags = (bool(raw_disable_iv),)
+        else:
+            disable_flags = _parse_binary_layer_mask(
+                raw_disable_iv, num_layers, "sparse_disable_index_value"
+            )
+        if not all(disable_flags):
+            msg = (
+                "MSA sparse_disable_index_value=0 (stored index values) is not modeled"
+            )
+            raise UnsupportedArchitectureError(msg)
+    raw_score_type = sparse_cfg.get("sparse_score_type")
+    if raw_score_type is not None:
+        score_norm = str(raw_score_type).strip().lower()
+        if score_norm not in ("max", "mean", "sum", "dot"):
+            msg = f"Unsupported MSA sparse_score_type {raw_score_type!r}"
+            raise UnsupportedArchitectureError(msg)
+    local_block = _as_int(sparse_cfg.get("sparse_local_block")) + _as_int(
+        sparse_cfg.get("sparse_init_block")
+    )
+    spec = SparseAttnSpec(
+        kind="msa",
+        kv_source_layer_ids=sparse_ids,
+        index_source_layer_ids=sparse_ids,
+        sparse_block_size=block_size,
+        sparse_topk_blocks=topk_blocks,
+        sparse_local_block=local_block,
+        dcp_span="tp",
+        index_cache_sharded=False,
+    )
+    return spec, index_heads, index_dim
 
 
 def _validate_listed_model_spec(
@@ -1386,6 +1547,7 @@ def _validate_structural_support(
         eff_allow_csa2 = _allows_csa2(_MODEL_TYPE_TO_SPEC.get(model_type))
     else:
         eff_allow_csa2 = allow_csa2
+    _validate_no_reward_heads(text_cfg, config)
     _validate_modeled_attention_variants(text_cfg, allow_csa2=eff_allow_csa2)
     _validate_layer_types(text_cfg, has_gdn=has_gdn)
 
@@ -1565,7 +1727,19 @@ def _infer_pattern_layer_types(
         default_mla = "dsa" if index_topk > 0 else "mla"
         default_layers = (default_mla,) * num_layers
     else:
-        default_layers = ("full_attention",) * num_layers
+        sparse_cfg = _as_mapping(text_config.get("sparse_attention_config"))
+        if bool(sparse_cfg.get("use_sparse_attention", False)):
+            raw_freq = sparse_cfg.get("sparse_attention_freq")
+            if raw_freq is not None:
+                sparse_mask = _parse_sparse_attention_freq(raw_freq, num_layers)
+                default_layers = tuple(
+                    "sparse_gqa" if enabled else "full_attention"
+                    for enabled in sparse_mask
+                )
+            else:
+                default_layers = ("sparse_gqa",) * num_layers
+        else:
+            default_layers = ("full_attention",) * num_layers
     return default_layers
 
 
@@ -1650,28 +1824,43 @@ _ROUTED_EXPERTS_PER_TOKEN_KEYS: tuple[str, ...] = (
 )
 
 
+def _resolve_dense_and_moe_inter(
+    text_config: Mapping[str, object],
+    num_experts: int,
+) -> tuple[int, int]:
+    """Resolve (dense_inter, moe_inter), supporting separate dense and routed keys."""
+    raw_dense = _as_int(text_config.get("dense_intermediate_size"))
+    raw_inter = _as_int(text_config.get("intermediate_size"))
+    dense_inter = raw_dense if raw_dense > 0 else raw_inter
+    moe_inter = _as_int(
+        _first_present(text_config, "moe_intermediate_size", "latent_moe_dim")
+    )
+    if num_experts > 0 and moe_inter == 0:
+        moe_inter = raw_inter if raw_inter > 0 else raw_dense
+    return dense_inter, moe_inter
+
+
 def _resolve_moe_dimensions(
     text_config: Mapping[str, object],
 ) -> tuple[int, int, int, int, int]:
-    """Resolve (num_experts, top_k, moe_inter, num_shared_experts, shared_inter)."""
+    """Resolve (num_experts, top_k, dense_inter, moe_inter, shared_inter)."""
     num_experts = _as_int(
         _first_present(
             text_config, "num_experts", "n_routed_experts", "num_local_experts"
         )
     )
-    dense_inter = _as_int(
-        _first_present(text_config, "intermediate_size", "dense_intermediate_size")
-    )
-    moe_inter = _as_int(
-        _first_present(text_config, "moe_intermediate_size", "latent_moe_dim")
-    )
-    if num_experts > 0 and moe_inter == 0 and dense_inter > 0:
-        moe_inter = dense_inter
+    dense_inter, moe_inter = _resolve_dense_and_moe_inter(text_config, num_experts)
 
     num_shared = _as_int(
         _first_present(text_config, "n_shared_experts", "num_shared_experts")
     )
-    shared_inter = _as_int(text_config.get("shared_expert_intermediate_size"))
+    shared_inter = _as_int(
+        _first_present(
+            text_config,
+            "shared_expert_intermediate_size",
+            "shared_intermediate_size",
+        )
+    )
     if shared_inter == 0 and num_shared > 0 and moe_inter > 0:
         shared_inter = num_shared * moe_inter
 
@@ -1680,7 +1869,18 @@ def _resolve_moe_dimensions(
         accepted_keys = ", ".join(_ROUTED_EXPERTS_PER_TOKEN_KEYS)
         msg = f"MoE config names no routed experts per token ({accepted_keys})"
         raise ValueError(msg)
-    return num_experts, top_k, moe_inter, num_shared, shared_inter
+    return num_experts, top_k, dense_inter, moe_inter, shared_inter
+
+
+def _parse_moe_layer_freq_mask(
+    raw_freq: Sequence[object],
+    num_layers: int,
+) -> tuple[str, ...]:
+    """Validate and convert a per-layer 0/1 moe_layer_freq list to FFN kinds."""
+    return tuple(
+        "moe" if enabled else "dense"
+        for enabled in _parse_binary_layer_mask(raw_freq, num_layers, "moe_layer_freq")
+    )
 
 
 def _parse_mlp_layer_types(
@@ -1716,45 +1916,45 @@ def _resolve_ffn_kinds(
     # Read structural FFN metadata upfront so KeyTracker records explicit handling.
     raw_mlp_layer_types = _as_sequence(_first_non_none(scopes, "mlp_layer_types"))
     raw_mlp_only_layers = _as_sequence(_first_non_none(scopes, "mlp_only_layers"))
-    moe_layer_freq = _as_int(_first_non_none(scopes, "moe_layer_freq") or 0)
+    raw_moe_layer_freq = _first_non_none(scopes, "moe_layer_freq")
+    moe_freq_seq = _as_sequence(raw_moe_layer_freq)
+    moe_layer_freq = 0 if moe_freq_seq is not None else _as_int(raw_moe_layer_freq or 0)
     first_k_dense = _as_int(_first_non_none(scopes, "first_k_dense_replace") or 0)
     hybrid_override = str(text_config.get("hybrid_override_pattern") or "").strip()
     raw_moe_layers = _as_sequence(text_config.get("moe_layers"))
     interleave_step = _as_int(text_config.get("interleave_moe_layer_step"), 0)
 
     if raw_mlp_layer_types is not None:
-        result = _parse_mlp_layer_types(raw_mlp_layer_types, num_layers)
-    elif hybrid_override and len(hybrid_override) == num_layers:
-        result = tuple(
+        return _parse_mlp_layer_types(raw_mlp_layer_types, num_layers)
+    if moe_freq_seq is not None:
+        return _parse_moe_layer_freq_mask(moe_freq_seq, num_layers)
+    if hybrid_override and len(hybrid_override) == num_layers:
+        return tuple(
             "moe" if ch == "E" else ("dense" if ch == "-" else "none")
             for ch in hybrid_override
         )
-    elif raw_moe_layers is not None:
+    if raw_moe_layers is not None:
         moe_set = {_as_int(x) for x in raw_moe_layers}
-        result = tuple("moe" if i in moe_set else "dense" for i in range(num_layers))
-    elif num_experts <= 0:
-        result = ("dense",) * num_layers
-    elif raw_mlp_only_layers:
+        return tuple("moe" if i in moe_set else "dense" for i in range(num_layers))
+    if num_experts <= 0:
+        return ("dense",) * num_layers
+    if raw_mlp_only_layers:
         dense_set = {_as_int(x) for x in raw_mlp_only_layers}
-        result = tuple(
+        return tuple(
             "dense" if (i in dense_set or i < first_k_dense) else "moe"
             for i in range(num_layers)
         )
-    elif interleave_step > 1:
-        result = tuple(
+    if interleave_step > 1:
+        return tuple(
             "moe" if (i + 1) % interleave_step == 0 else "dense"
             for i in range(num_layers)
         )
-    elif moe_layer_freq > 1:
-        result = tuple(
+    if moe_layer_freq > 1:
+        return tuple(
             "moe" if (i >= first_k_dense and i % moe_layer_freq == 0) else "dense"
             for i in range(num_layers)
         )
-    else:
-        result = tuple(
-            "dense" if i < first_k_dense else "moe" for i in range(num_layers)
-        )
-    return result
+    return tuple("dense" if i < first_k_dense else "moe" for i in range(num_layers))
 
 
 def _resolve_linear_attention_dimensions(
@@ -2092,10 +2292,14 @@ def _extract_geometry_for_identity(
         (kv_lora_rank, index_topk, sliding_window),
         allow_csa2=allow_csa2,
     )
-    dense_inter = _as_int(
-        _first_present(text_config, "intermediate_size", "dense_intermediate_size")
+    msa_sparse, sparse_idx_heads, sparse_idx_dim = _resolve_msa_sparse_attn(
+        text_config, num_layers
     )
-    num_experts, top_k, moe_inter, _num_shared, shared_inter = _resolve_moe_dimensions(
+    if index_n_heads <= 0:
+        index_n_heads = sparse_idx_heads
+    if index_head_dim <= 0:
+        index_head_dim = sparse_idx_dim
+    num_experts, top_k, dense_inter, moe_inter, shared_inter = _resolve_moe_dimensions(
         text_config
     )
     ffn_kinds = _resolve_ffn_kinds(text_config, config, num_layers, num_experts)
@@ -2108,8 +2312,9 @@ def _extract_geometry_for_identity(
     extended = _extract_extended_fields(
         text_config, config, num_layers, allow_csa2=allow_csa2
     )
-    sparse_attn = _resolve_csa2_sparse_spec(
-        text_config, num_layers, head_dim, sliding_window
+    sparse_attn = (
+        _resolve_csa2_sparse_spec(text_config, num_layers, head_dim, sliding_window)
+        or msa_sparse
     )
     host_tables = _resolve_engram_host_tables(
         text_config, num_layers, hidden, extended.hc_mult
