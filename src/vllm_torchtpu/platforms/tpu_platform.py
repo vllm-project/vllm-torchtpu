@@ -1238,7 +1238,9 @@ class TpuPlatform(Platform):
             if model_config.logprobs_mode in PROCESSED_LOGPROBS_MODES:
                 raise NotImplementedError(
                     f"logprobs_mode={model_config.logprobs_mode!r} is not "
-                    "supported with speculative decoding on TPU."
+                    "supported with speculative decoding on TPU; use "
+                    "logprobs_mode='raw_logprobs'/'raw_logits' or disable "
+                    "speculative decoding."
                 )
         is_attention_free = (
             model_config.is_attention_free if model_config is not None else False

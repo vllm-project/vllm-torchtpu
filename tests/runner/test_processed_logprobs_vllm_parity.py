@@ -13,8 +13,10 @@
 # limitations under the License.
 """Parity of TPUModelRunner logprobs modes against vLLM's v1 Sampler on CPU."""
 
+import contextlib
+import functools
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
@@ -24,6 +26,7 @@ from vllm.v1.sample.logits_processor import LogitsProcessors
 from vllm.v1.sample.metadata import SamplingMetadata
 from vllm.v1.sample.sampler import Sampler
 
+from vllm_torchtpu.layers.adapter.sample import top_k_top_p
 from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
     CANDIDATE_BLOCK,
     MASKED_LOGIT_VALUE,
@@ -470,7 +473,7 @@ def _assert_bf16_matches_vllm_allowing_topp_ties(
 
 @pytest.mark.parametrize("mode", MODES)
 def test_bfloat16_large_offset_t07_active_topk_topp_matches_vllm(mode: str) -> None:
-    """bfloat16 logits at Qwen3.5 scale (20-35) with T=0.7 and active
+    """bfloat16 large-offset logits (20-35) with T=0.7 and active
     top_k=50, top_p=0.9 (and top_k=50, top_p=1.0): zero -inf on surviving
     tokens and < 1e-5 parity with vLLM's v1 Sampler."""
     gen = torch.Generator().manual_seed(11)
@@ -525,16 +528,21 @@ def test_div_vs_rcp_ulp_stress_no_false_neginf(monkeypatch, params: dict) -> Non
     clean_kept = ~torch.isneginf(clean_processed)
     clean_logprobs = _as_mode(clean_processed, "processed_logprobs")
 
+    drift_calls = 0
+
     def ulp_drifted_top_k_top_p(scaled, top_k, top_p, topk_candidates=0):
+        nonlocal drift_calls
+        drift_calls += 1
         masked = apply_top_k_top_p(scaled, top_k, top_p, topk_candidates)
         kept = masked > MASKED_LOGIT_VALUE
         drifted = torch.nextafter(masked, torch.full_like(masked, float("inf")))
         return torch.where(kept, drifted, masked)
 
-    monkeypatch.setattr(tpu_runner, "apply_top_k_top_p", ulp_drifted_top_k_top_p)
+    monkeypatch.setattr(top_k_top_p, "apply_top_k_top_p", ulp_drifted_top_k_top_p)
     tokens, processed, _, gathered = _tpu_sample(
         logits, reqs, "processed_logprobs", seed=19, apply_topk_topp=True
     )
+    assert drift_calls == 1
     assert torch.equal(~torch.isneginf(processed), clean_kept)
     assert int(torch.isneginf(processed[clean_kept]).sum()) == 0
     assert bool(torch.isfinite(processed.gather(-1, tokens)).all())
@@ -552,7 +560,7 @@ def test_div_vs_rcp_ulp_stress_no_false_neginf(monkeypatch, params: dict) -> Non
         def _must_not_call(*_args, **_kwargs):
             raise AssertionError("apply_top_k_top_p called on no-op fast path")
 
-        monkeypatch.setattr(tpu_runner, "apply_top_k_top_p", _must_not_call)
+        monkeypatch.setattr(top_k_top_p, "apply_top_k_top_p", _must_not_call)
         tokens_fast, processed_fast, _, gathered_fast = _tpu_sample(
             logits, reqs, "processed_logprobs", seed=19
         )
@@ -566,7 +574,7 @@ def test_div_vs_rcp_ulp_stress_no_false_neginf(monkeypatch, params: dict) -> Non
 
 @pytest.mark.parametrize("seed", range(8))
 def test_bfloat16_mixed_batch_sampling_and_logprobs_parity(seed: int) -> None:
-    """bfloat16 Qwen-scale mixed batches keep 100% sampling parity with
+    """bfloat16 large-offset mixed batches keep 100% sampling parity with
     `sample_from_logits` and finite processed_logprobs matching vLLM."""
     gen = torch.Generator().manual_seed(100 + seed)
     rows = 8
@@ -735,7 +743,8 @@ def test_four_modes_plain_chunk_with_grammar_min_tokens_and_rep_pen_match_vllm(
         repetition_penalties=torch.tensor([2.0]),
         logitsprocs=procs,
     )
-    vllm_out = Sampler(logprobs_mode=mode).forward(post_grammar.clone(), vllm_meta)
+    with torch.compiler.set_stance("force_eager"):
+        vllm_out = Sampler(logprobs_mode=mode).forward(post_grammar.clone(), vllm_meta)
     assert vllm_out.logprobs_tensors is not None
 
     # Compare top-4 logprobs/indices and sampled token score against vLLM.
@@ -760,9 +769,10 @@ def test_four_modes_plain_chunk_with_grammar_min_tokens_and_rep_pen_match_vllm(
         repetition_penalties=torch.tensor([2.0]),
         logitsprocs=procs,
     )
-    vllm_full = Sampler(logprobs_mode=mode).forward(
-        post_grammar.clone(), vllm_full_meta
-    )
+    with torch.compiler.set_stance("force_eager"):
+        vllm_full = Sampler(logprobs_mode=mode).forward(
+            post_grammar.clone(), vllm_full_meta
+        )
     assert vllm_full.logprobs_tensors is not None
     torch.testing.assert_close(
         tpu_lp.logprobs[0, 0],
@@ -772,13 +782,180 @@ def test_four_modes_plain_chunk_with_grammar_min_tokens_and_rep_pen_match_vllm(
     )
 
 
-def test_raw_logprobs_keeps_logits_dtype_temperature_staging() -> None:
-    """Default raw_logprobs keeps BF16 temperature staging so default path is unchanged."""
+@pytest.mark.parametrize("mode", ALL_MODES)
+def test_all_logprobs_modes_stage_float32_temperatures(mode: str) -> None:
+    """Every logprobs_mode stages float32 temperatures (matching GPU vLLM),
+    preserving non-dyadic values like 0.7 without bfloat16 truncation."""
     logits = torch.zeros(PADDED_ROWS, VOCAB, dtype=torch.bfloat16)
     reqs = _requests([{"temperature": 0.7}] * 4, VOCAB)
-    raw_runner = _tpu_runner(reqs, "raw_logprobs", VOCAB)
-    raw_temps, _, _ = raw_runner._build_padded_sampling_params(0, 4, logits)
-    assert raw_temps.dtype == torch.bfloat16
-    proc_runner = _tpu_runner(reqs, "processed_logprobs", VOCAB)
-    proc_temps, _, _ = proc_runner._build_padded_sampling_params(0, 4, logits)
-    assert proc_temps.dtype == torch.float32
+    runner = _tpu_runner(reqs, mode, VOCAB)
+    temps, _, _ = runner._build_padded_sampling_params(0, 4, logits)
+    assert temps.dtype == torch.float32
+    torch.testing.assert_close(
+        temps[:4, 0], torch.full((4,), 0.7, dtype=torch.float32), rtol=0, atol=0
+    )
+
+
+def test_sample_from_logits_uses_fp32_temperature_matching_processed_path() -> None:
+    """Default `sample_from_logits` scales bfloat16 logits in float32, matching
+    `sample_with_processed_logits` and upstream GPU vLLM `Sampler`."""
+    vocab = 32
+    logits = torch.tensor([[10.0, 9.75] + [-5.0] * (vocab - 2)], dtype=torch.bfloat16)
+    padded = torch.zeros(PADDED_ROWS, vocab, dtype=torch.bfloat16)
+    padded[:1] = logits
+    reqs = _requests([{"temperature": 0.7, "top_p": 0.95}], vocab)
+    runner = _tpu_runner(reqs, "raw_logprobs", vocab)
+    temps, top_k, top_p = runner._build_padded_sampling_params(0, 1, padded)
+    scaled = runner._apply_temperature(padded, temps)
+    assert scaled.dtype == torch.float32
+    torch.testing.assert_close(
+        scaled[:1], logits.float() / torch.tensor([[0.7]], dtype=torch.float32)
+    )
+    # Negative control: bfloat16 division would truncate 10.0 / 0.69921875 to
+    # bfloat16 (~14.3125) instead of float32 (~14.285714).
+    bf16_scaled = logits / torch.tensor([[0.7]], dtype=torch.bfloat16)
+    assert not torch.allclose(scaled[:1, :2], bf16_scaled.float()[:, :2], atol=1e-2)
+
+    u = torch.rand(
+        padded.shape, dtype=torch.float32, generator=torch.Generator().manual_seed(7)
+    )
+    with torch.compiler.set_stance("force_eager"):
+        raw_tok = TPUModelRunner.sample_from_logits(
+            runner, padded, temps, u, top_k, top_p, apply_topk_topp=True
+        )
+        proc_tok, _ = TPUModelRunner.sample_with_processed_logits(
+            runner, padded, temps, u, top_k, top_p, apply_topk_topp=True
+        )
+    assert torch.equal(raw_tok, proc_tok)
+
+
+def test_precompile_samplers_warm_float32_temperatures(monkeypatch) -> None:
+    """Both `_precompile_sample_from_logits` and `_precompile_rejection_sampler`
+    warm with float32 temperatures on bfloat16 models so runtime staging does
+    not trigger recompilation."""
+    monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda *a, **k: None)
+    seen_sample_dtypes: list[torch.dtype] = []
+
+    def fake_sample(
+        logits,
+        temperatures,
+        u,
+        top_k,
+        top_p,
+        all_greedy=False,
+        topk_candidates=0,
+        apply_topk_topp=True,
+    ):
+        seen_sample_dtypes.append(temperatures.dtype)
+        return torch.zeros((logits.shape[0], 1), dtype=torch.int64)
+
+    sample_runner = SimpleNamespace(
+        num_reqs_paddings=[2, 4],
+        _hidden_states_dtype=torch.bfloat16,
+        device=torch.device("cpu"),
+        _dummy_logits=lambda n: torch.zeros((n, 16), dtype=torch.bfloat16),
+        _topk_candidate_blocks=lambda: 0,
+        _precompile_timed=lambda _name: contextlib.nullcontext(),
+        sample_from_logits_func=fake_sample,
+        speculative_config=None,
+    )
+    TPUModelRunner._precompile_sample_from_logits(sample_runner)
+    assert seen_sample_dtypes and all(d == torch.float32 for d in seen_sample_dtypes)
+
+    seen_rej_dtypes: list[torch.dtype] = []
+
+    def fake_rejection(**kwargs):
+        if kwargs.get("do_sampling"):
+            seen_rej_dtypes.append(kwargs["temperatures"].dtype)
+        return kwargs["draft_token_ids"]
+
+    fake_rejection.synthetic_mode = False
+    rej_runner = SimpleNamespace(
+        _is_async_drafter=True,
+        speculative_config=SimpleNamespace(num_speculative_tokens=2),
+        rejection_sampler=fake_rejection,
+        num_tokens_paddings=[8],
+        num_reqs_paddings=[2],
+        max_num_reqs=2,
+        vocab_size=16,
+        _hidden_states_dtype=torch.bfloat16,
+        device=torch.device("cpu"),
+        spec_bonus_and_target_logits=lambda logits, b, t: (b, logits),
+        spec_gather_bonus_and_target_logits=lambda logits, b, t: (b, logits),
+        _precompile_timed=lambda _name: contextlib.nullcontext(),
+        _greedy_head_owner=None,
+        _topk_candidate_blocks=lambda: 0,
+    )
+    rej_runner._spec_verify_bucket_reachable = functools.partial(
+        TPUModelRunner._spec_verify_bucket_reachable, rej_runner
+    )
+    TPUModelRunner._precompile_rejection_sampler(rej_runner)
+    assert seen_rej_dtypes and all(d == torch.float32 for d in seen_rej_dtypes)
+
+
+@pytest.mark.parametrize("mode", ALL_MODES)
+def test_fullgraph_eager_compile_samplers_and_gather_logprobs(
+    monkeypatch, mode: str
+) -> None:
+    """Compiled fullgraph=True tracing succeeds for sample_from_logits,
+    sample_with_processed_logits, gather_logprobs across all 4 modes, and
+    `_greedy_sample` triggers zero extra compiles after precompile."""
+    monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda *a, **k: None)
+    vocab = 32
+    reqs = _requests([{"temperature": 0.7, "top_k": 4, "top_p": 0.95}], vocab)
+    runner = _tpu_runner(reqs, mode, vocab)
+    padded = torch.randn(4, vocab, dtype=torch.bfloat16)
+    temps, top_k, top_p = runner._build_padded_sampling_params(0, 1, padded)
+    u = torch.rand(padded.shape, dtype=torch.float32)
+
+    torch._dynamo.reset()
+    compile_count = 0
+
+    def counting_eager(gm, example_inputs):
+        nonlocal compile_count
+        compile_count += 1
+        return gm.forward
+
+    compiled_sample = torch.compile(
+        TPUModelRunner.sample_from_logits._torchdynamo_orig_callable.__get__(runner),
+        backend=counting_eager,
+        fullgraph=True,
+        dynamic=False,
+    )
+    compiled_proc = torch.compile(
+        TPUModelRunner.sample_with_processed_logits._torchdynamo_orig_callable.__get__(
+            runner
+        ),
+        backend="eager",
+        fullgraph=True,
+        dynamic=False,
+    )
+    compiled_gather = torch.compile(
+        TPUModelRunner.gather_logprobs._torchdynamo_orig_callable.__get__(runner),
+        backend="eager",
+        fullgraph=True,
+        dynamic=False,
+    )
+
+    raw_tok = compiled_sample(padded, temps, u, top_k, top_p, apply_topk_topp=True)
+    proc_tok, processed = compiled_proc(
+        padded, temps, u, top_k, top_p, apply_topk_topp=True
+    )
+    assert torch.equal(raw_tok, proc_tok)
+    lp_in = processed if mode in MODES else padded
+    gathered = compiled_gather(lp_in, proc_tok)
+    assert gathered.logprobs.dtype == torch.float32
+    assert gathered.logprobs.shape == (4, 5)
+
+    # Verify _greedy_sample adds 0 compiles after _precompile_sample_from_logits.
+    runner.num_reqs_paddings = [4]
+    runner._hidden_states_dtype = torch.bfloat16
+    runner.device = torch.device("cpu")
+    runner._dummy_logits = lambda n: torch.zeros((n, vocab), dtype=torch.bfloat16)
+    runner._topk_candidate_blocks = lambda: 0
+    runner._precompile_timed = lambda _name: contextlib.nullcontext()
+    runner.sample_from_logits_func = compiled_sample
+    TPUModelRunner._precompile_sample_from_logits(runner)
+    after_precompile = compile_count
+    TPUModelRunner._greedy_sample(runner, padded)
+    assert compile_count == after_precompile

@@ -406,13 +406,12 @@ def sample_masked(
 
 
 def reconstruct_processed_logits(
-    scaled_logits: torch.Tensor,
     masked_logits: torch.Tensor,
     apply_topk_topp: bool,
 ) -> torch.Tensor:
     """Replace MASKED_LOGIT_VALUE sentinels with -inf for processed_* logprobs."""
     if not apply_topk_topp:
-        return scaled_logits
+        return masked_logits
     return torch.where(
         masked_logits > MASKED_LOGIT_VALUE,
         masked_logits,
