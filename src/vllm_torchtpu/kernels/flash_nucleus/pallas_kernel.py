@@ -37,7 +37,9 @@ from vllm_torchtpu.kernels.flash_nucleus.kernel import (
     SUBLANE_WIDTH,
     ShardMonoid,
     _apply_logit_postprocess,
+    _dot_lm_head,
     _gumbel_from_uniform,
+    _resolve_logit_dtype,
     _threefry2x32_uniform,
 )
 
@@ -52,6 +54,7 @@ _VMEM_BUDGET_FRACTION = 0.70
 # analytic budget, below physical capacity).
 _VMEM_LIMIT_FRACTION = 0.875
 _DEFAULT_VMEM_BYTES = 64 * 1024 * 1024
+_SUPPORTED_PALLAS_DTYPES = (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float32))
 
 
 def tpu_vmem_capacity_bytes() -> int:
@@ -68,13 +71,13 @@ def is_pallas_supported(
 ) -> bool:
     """Hard support envelope for the fused Pallas LM-head + monoid kernel.
 
-    Admits bf16 weights (and bf16 activations when ``x_dtype`` is provided)
-    with lane-aligned hidden and shard-vocab dimensions.
+    Admits bf16 and fp32 weights (and bf16 or fp32 activations when ``x_dtype``
+    is provided, including mixed bf16/fp32 pairs) with lane-aligned hidden and
+    shard-vocab dimensions.
     """
-    bf16 = jnp.dtype(jnp.bfloat16)
-    if jnp.dtype(weight_dtype) != bf16:
+    if jnp.dtype(weight_dtype) not in _SUPPORTED_PALLAS_DTYPES:
         return False
-    if x_dtype is not None and jnp.dtype(x_dtype) != bf16:
+    if x_dtype is not None and jnp.dtype(x_dtype) not in _SUPPORTED_PALLAS_DTYPES:
         return False
     return (
         hidden_size >= LANE_WIDTH
@@ -91,16 +94,36 @@ def _est_vmem_bytes(
     hidden_size: int,
     weight_itemsize: int = 2,
     k_lane: int = DEFAULT_K_LANE,
+    *,
+    x_itemsize: int | None = None,
 ) -> int:
     """Analytic VMEM estimate for double-buffered tiles and monoid scratch."""
+    eff_x_itemsize = weight_itemsize if x_itemsize is None else x_itemsize
     weight_2x = 2 * b_v * b_k * weight_itemsize
-    x_2x = 2 * b_m * b_k * weight_itemsize
+    x_2x = 2 * b_m * b_k * eff_x_itemsize
+    # Mixed bf16/fp32 casts the narrower operand tile to fp32 in VMEM before
+    # Precision.HIGHEST dot_general.
+    mixed_cast_tmp = 0
+    if eff_x_itemsize < weight_itemsize:
+        mixed_cast_tmp = b_m * b_k * 4
+    elif weight_itemsize < eff_x_itemsize:
+        mixed_cast_tmp = b_v * b_k * 4
     acc_and_z = (2 if b_k < hidden_size else 1) * b_m * b_v * 4
     # Double-buffered inv_2d and optional seed0/seed1 plus stripe temporaries.
     inv_seed_and_tmp = b_m * LANE_WIDTH * 4 * (6 + 4)
-    monoid_scratch = b_m * LANE_WIDTH * 4 * (5 + 2 * k_lane)
-    out_2x = 2 * b_m * LANE_WIDTH * 4 * (5 + 2 * k_lane)
-    return weight_2x + x_2x + acc_and_z + inv_seed_and_tmp + monoid_scratch + out_2x
+    # m, l, r, optional (gv, gi, gz), plus k_lane (val, id) planes.
+    monoid_planes = 6 + 2 * k_lane
+    monoid_scratch = b_m * LANE_WIDTH * 4 * monoid_planes
+    out_2x = 2 * b_m * LANE_WIDTH * 4 * monoid_planes
+    return (
+        weight_2x
+        + x_2x
+        + mixed_cast_tmp
+        + acc_and_z
+        + inv_seed_and_tmp
+        + monoid_scratch
+        + out_2x
+    )
 
 
 def select_block_sizes(
@@ -110,6 +133,8 @@ def select_block_sizes(
     weight_itemsize: int = 2,
     k_lane: int = DEFAULT_K_LANE,
     vmem_capacity_bytes: int | None = None,
+    *,
+    x_itemsize: int | None = None,
 ) -> tuple[int, int, int]:
     """Derives ``(b_m, b_v, b_k)`` from shapes and per-core VMEM capacity.
 
@@ -154,7 +179,15 @@ def select_block_sizes(
     max_fit_bm = SUBLANE_WIDTH
     for cand_bm in (512, 256, 128, 64, 32, 16, 8):
         if (
-            _est_vmem_bytes(cand_bm, b_v, b_k, hidden_size, weight_itemsize, k_lane)
+            _est_vmem_bytes(
+                cand_bm,
+                b_v,
+                b_k,
+                hidden_size,
+                weight_itemsize,
+                k_lane,
+                x_itemsize=x_itemsize,
+            )
             <= vmem_budget
         ):
             max_fit_bm = cand_bm
@@ -179,6 +212,7 @@ def flash_nucleus_shard_pallas(
     num_padding: jax.Array,
     *,
     weight_transposed: bool,
+    keep_fp32_logits: bool = False,
     k_lane: int = DEFAULT_K_LANE,
     scale: float = 1.0,
     soft_cap: float | None = None,
@@ -192,7 +226,7 @@ def flash_nucleus_shard_pallas(
     """Fused Pallas LM-head projection + lane-parallel certified monoid.
 
     Returns ``(m_shard, l_shard, theta_shard, greedy_id, cand_vals, cand_ids,
-    gumbel_val, gumbel_id)`` with leading dimension ``B``.
+    gumbel_val, gumbel_id, gumbel_z)`` with leading dimension ``B``.
     """
     assert k_lane >= 1, f"k_lane must be >= 1, got {k_lane}"
     assert scale > 0.0, f"scale must be > 0, got {scale}"
@@ -209,6 +243,7 @@ def flash_nucleus_shard_pallas(
         weight.dtype.itemsize,
         k_lane=k_lane,
         vmem_capacity_bytes=vmem_capacity,
+        x_itemsize=x.dtype.itemsize,
     )
     eff_bm = auto_bm if b_m is None else min(b_m, auto_bm)
     eff_bv = auto_bv if b_v is None else b_v
@@ -245,7 +280,7 @@ def flash_nucleus_shard_pallas(
     dot_dims = (
         (((1,), (0,)), ((), ())) if weight_transposed else (((1,), (1,)), ((), ()))
     )
-    out_dtype = jnp.result_type(x.dtype, weight.dtype)
+    out_dtype = _resolve_logit_dtype(x.dtype, weight.dtype, keep_fp32_logits)
     is_2d = num_k == 1
 
     def _monoid_body(
@@ -253,8 +288,10 @@ def flash_nucleus_shard_pallas(
     ):
         m_out, l_out, th_out, cv_out, ci_out = outs_refs[:5]
         m_l_ref, l_l_ref, r_ref, vs_ref, is_ref = scratch_refs[:5]
-        gv_out, gi_out = outs_refs[5:7] if with_gumbel else (None, None)
-        gv_ref, gi_ref = scratch_refs[5:7] if with_gumbel else (None, None)
+        gv_out, gi_out, gz_out = outs_refs[5:8] if with_gumbel else (None, None, None)
+        gv_ref, gi_ref, gz_ref = (
+            scratch_refs[5:8] if with_gumbel else (None, None, None)
+        )
         s0_ref, s1_ref = seed_refs if with_gumbel else (None, None)
 
         z = _apply_logit_postprocess(
@@ -276,9 +313,10 @@ def flash_nucleus_shard_pallas(
                 vs_ref[s, :, :] = neg_inf
                 is_ref[s, :, :] = jnp.full((eff_bm, LANE_WIDTH), -1, dtype=jnp.int32)
             if with_gumbel:
-                assert gv_ref is not None and gi_ref is not None
+                assert gv_ref is not None and gi_ref is not None and gz_ref is not None
                 gv_ref[...] = neg_inf
-                gi_ref[...] = jnp.zeros((eff_bm, LANE_WIDTH), dtype=jnp.int32)
+                gi_ref[...] = jnp.full((eff_bm, LANE_WIDTH), INT32_MAX, dtype=jnp.int32)
+                gz_ref[...] = neg_inf
 
         def _update_tile(*, padded: bool) -> None:
             m_lane = m_l_ref[...]
@@ -286,16 +324,18 @@ def flash_nucleus_shard_pallas(
             r_rem = r_ref[...]
             vs = [vs_ref[s, :, :] for s in range(k_lane)]
             ids = [is_ref[s, :, :] for s in range(k_lane)]
-            g_val = g_id = s0 = s1 = row_iota = None
+            g_val = g_id = g_z = s0 = s1 = row_iota = None
             if with_gumbel:
                 assert (
                     gv_ref is not None
                     and gi_ref is not None
+                    and gz_ref is not None
                     and s0_ref is not None
                     and s1_ref is not None
                 )
                 g_val = gv_ref[...]
                 g_id = gi_ref[...]
+                g_z = gz_ref[...]
                 s0 = s0_ref[...]
                 s1 = s1_ref[...]
                 row_iota = (
@@ -332,6 +372,7 @@ def flash_nucleus_shard_pallas(
                         and s1 is not None
                         and g_val is not None
                         and g_id is not None
+                        and g_z is not None
                         and row_iota is not None
                     )
                     u = _threefry2x32_uniform(s0, s1, ci.astype(jnp.uint32), row_iota)
@@ -341,6 +382,7 @@ def flash_nucleus_shard_pallas(
                     g_gt = gv > g_val
                     g_val = jnp.where(g_gt, gv, g_val)
                     g_id = jnp.where(g_gt, ci, g_id)
+                    g_z = jnp.where(g_gt, cv, g_z)
                 for slot in range(k_lane):
                     gt = cv > vs[slot]
                     nv = jnp.where(gt, vs[slot], cv)
@@ -360,11 +402,14 @@ def flash_nucleus_shard_pallas(
                 assert (
                     gv_ref is not None
                     and gi_ref is not None
+                    and gz_ref is not None
                     and g_val is not None
                     and g_id is not None
+                    and g_z is not None
                 )
                 gv_ref[...] = g_val
                 gi_ref[...] = g_id
+                gz_ref[...] = g_z
 
         tile_unpadded = (base_v + eff_bv) <= valid_limit
 
@@ -405,30 +450,37 @@ def flash_nucleus_shard_pallas(
                 assert (
                     gv_out is not None
                     and gi_out is not None
+                    and gz_out is not None
                     and gv_ref is not None
                     and gi_ref is not None
+                    and gz_ref is not None
                 )
                 g_val = gv_ref[...]
+                g_id = gi_ref[...]
                 gm = jnp.max(g_val, axis=-1, keepdims=True)
                 gw = jnp.min(
-                    jnp.where(g_val == gm, gi_ref[...], jnp.int32(INT32_MAX)),
+                    jnp.where(g_val == gm, g_id, jnp.int32(INT32_MAX)),
+                    axis=-1,
+                    keepdims=True,
+                )
+                gz = jnp.max(
+                    jnp.where((g_val == gm) & (g_id == gw), gz_ref[...], neg_inf),
                     axis=-1,
                     keepdims=True,
                 )
                 gv_out[...] = jnp.broadcast_to(gm, (eff_bm, LANE_WIDTH))
                 gi_out[...] = jnp.broadcast_to(gw, (eff_bm, LANE_WIDTH))
+                gz_out[...] = jnp.broadcast_to(gz, (eff_bm, LANE_WIDTH))
 
     n_in = 6 if with_gumbel else 4
-    n_out = 7 if with_gumbel else 5
+    n_out = 8 if with_gumbel else 5
 
     def _kernel(*refs):
         x_r, w_r, inv_r, meta_r = refs[:4]
         seed_refs = refs[4:6] if with_gumbel else ()
         outs_refs = refs[n_in : n_in + n_out]
         rem = refs[n_in + n_out :]
-        part = lax.dot_general(
-            x_r[...], w_r[...], dot_dims, preferred_element_type=jnp.float32
-        )
+        part = _dot_lm_head(x_r[...], w_r[...], dot_dims)
         m_i, v_i = pl.program_id(0), pl.program_id(1)
         if is_2d:
             _monoid_body(part, m_i, v_i, inv_r, meta_r, outs_refs, rem, seed_refs)
@@ -514,10 +566,12 @@ def flash_nucleus_shard_pallas(
             [
                 jax.ShapeDtypeStruct((b_pad, LANE_WIDTH), jnp.float32),
                 jax.ShapeDtypeStruct((b_pad, LANE_WIDTH), jnp.int32),
+                jax.ShapeDtypeStruct((b_pad, LANE_WIDTH), jnp.float32),
             ]
         )
         out_specs.extend(
             [
+                pl.BlockSpec((eff_bm, LANE_WIDTH), row_idx),
                 pl.BlockSpec((eff_bm, LANE_WIDTH), row_idx),
                 pl.BlockSpec((eff_bm, LANE_WIDTH), row_idx),
             ]
@@ -526,6 +580,7 @@ def flash_nucleus_shard_pallas(
             [
                 pltpu.VMEM((eff_bm, LANE_WIDTH), jnp.float32),
                 pltpu.VMEM((eff_bm, LANE_WIDTH), jnp.int32),
+                pltpu.VMEM((eff_bm, LANE_WIDTH), jnp.float32),
             ]
         )
 
@@ -533,6 +588,7 @@ def flash_nucleus_shard_pallas(
     dim_sem = (
         ("parallel", "arbitrary") if is_2d else ("parallel", "arbitrary", "arbitrary")
     )
+    dtype_tag = "_fp32" if jnp.dtype(out_dtype) == jnp.float32 else ""
     outs = pl.pallas_call(
         _kernel,
         out_shape=out_shapes,
@@ -548,6 +604,7 @@ def flash_nucleus_shard_pallas(
             f"flash_nucleus_{'2d' if is_2d else '3d'}"
             f"_{'wt' if weight_transposed else 'vh'}"
             f"_bm{eff_bm}_bv{eff_bv}_bk{eff_bk}_kl{k_lane}_g{int(with_gumbel)}"
+            f"{dtype_tag}"
         ),
     )(*args)
 
@@ -573,7 +630,9 @@ def flash_nucleus_shard_pallas(
     if with_gumbel:
         gv_s = outs[5][:batch_size, 0]
         gi_s = outs[6][:batch_size, 0]
+        gz_s = outs[7][:batch_size, 0]
     else:
         gv_s = jnp.full((batch_size,), NEG_INF, dtype=jnp.float32)
         gi_s = jnp.zeros((batch_size,), dtype=jnp.int32)
-    return m_s, l_s, th_s, gid_s, cv_s, ci_s, gv_s, gi_s
+        gz_s = jnp.full((batch_size,), NEG_INF, dtype=jnp.float32)
+    return m_s, l_s, th_s, gid_s, cv_s, ci_s, gv_s, gi_s, gz_s

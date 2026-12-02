@@ -166,7 +166,7 @@ def _check(rank: int) -> dict:
                 @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
                 def _compiled(h_in, t_in, k_in, p_in, u_in, _wg=with_gumbel):
                     u_cand, s0, s1 = flash_nucleus_runner.unpack_rng(u_in)
-                    return flash_nucleus_ops.sample_flash_nucleus(
+                    return flash_nucleus_ops.sample_flash_nucleus_with_logprobs(
                         owner,
                         spec,
                         h_in,
@@ -179,20 +179,98 @@ def _check(rank: int) -> dict:
                         with_gumbel=_wg,
                     )
 
-                toks = (
-                    _compiled(h_tpu, t_tpu, k_tpu, p_tpu, u_tpu)
-                    .cpu()
-                    .squeeze(-1)
-                    .tolist()
+                toks_t, lps_t = _compiled(h_tpu, t_tpu, k_tpu, p_tpu, u_tpu)
+                toks = toks_t.cpu().squeeze(-1).tolist()
+                lps = lps_t.cpu().squeeze(-1).tolist()
+                inv_t = torch.where(temps <= 1e-5, torch.ones_like(temps), 1.0 / temps)
+                ref_log_sm = torch.nn.functional.log_softmax(
+                    torch.from_numpy(ref_logits) * inv_t, dim=-1
                 )
+                ref_lps = [float(ref_log_sm[b, tok]) for b, tok in enumerate(toks)]
+                max_lp_err = max(abs(a - b) for a, b in zip(lps, ref_lps))
                 in_support = [
                     0 <= tok < VOCAB and bool(support[b, tok])
                     for b, tok in enumerate(toks)
                 ]
-                out[key] = {"tokens": toks, "all_in_support": all(in_support)}
+                out[key] = {
+                    "tokens": toks,
+                    "log_probs": lps,
+                    "max_lp_err": max_lp_err,
+                    "all_in_support": all(in_support),
+                }
             except Exception as exc:  # noqa: BLE001 - reported to parent
                 traceback.print_exc()
                 out[f"{key}_error"] = repr(exc)
+
+        # Also verify mixed bf16 hidden states + fp32 ParallelLMHead weights on TP=4.
+        try:
+            table_f32 = (
+                torch.randn(VOCAB, HIDDEN, generator=gen, dtype=torch.float32) * 0.4
+                + (torch.rand(VOCAB, HIDDEN, generator=gen) - 0.5) * 2e-3
+            )
+            table_f32[:, 0] = -2.0
+            table_f32[1030, 0] = 8.0
+            table_f32[1031, 0] = 7.0
+            table_f32[1032, 0] = 6.0
+            head_f32 = ParallelLMHead(VOCAB, HIDDEN, params_dtype=torch.float32)
+            head_f32.weight_loader(head_f32.weight, table_f32)
+
+            class _Fp32Owner(torch.nn.Module):
+                def __init__(self) -> None:
+                    super().__init__()
+                    self.lm_head = head_f32
+                    self.logits_processor = processor
+
+            owner_f32 = _Fp32Owner().to("tpu")
+            spec_f32 = flash_nucleus_ops.prebuild_for_owner(
+                owner_f32, hidden_dtype=torch.bfloat16
+            )
+            assert spec_f32.ops_prebuilt and spec_f32.keep_fp32_logits
+
+            @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+            def _compiled_f32(h_in, t_in, k_in, p_in, u_in):
+                u_cand, s0, s1 = flash_nucleus_runner.unpack_rng(u_in)
+                return flash_nucleus_ops.sample_flash_nucleus_with_logprobs(
+                    owner_f32,
+                    spec_f32,
+                    h_in,
+                    t_in,
+                    k_in,
+                    p_in,
+                    u_cand,
+                    s0,
+                    s1,
+                    with_gumbel=True,
+                )
+
+            toks_f32_t, lps_f32_t = _compiled_f32(h_tpu, t_tpu, k_tpu, p_tpu, u_tpu)
+            toks_f32 = toks_f32_t.cpu().squeeze(-1).tolist()
+            lps_f32 = lps_f32_t.cpu().squeeze(-1).tolist()
+            ref_raw_f32 = hidden.float() @ table_f32.T
+            ref_logits_f32 = 30.0 * torch.tanh(ref_raw_f32 / 30.0)
+            inv_t = torch.where(temps <= 1e-5, torch.ones_like(temps), 1.0 / temps)
+            ref_lsm_f32 = torch.nn.functional.log_softmax(
+                ref_logits_f32 * inv_t, dim=-1
+            )
+            ref_lps_f32 = [float(ref_lsm_f32[b, tok]) for b, tok in enumerate(toks_f32)]
+            sup_f32 = _exact_support_mask(
+                ref_logits_f32.numpy(),
+                temps.squeeze(-1).numpy(),
+                top_k.squeeze(-1).numpy(),
+                top_p.squeeze(-1).numpy(),
+            )
+            out["fp32_head"] = {
+                "tokens": toks_f32,
+                "log_probs": lps_f32,
+                "max_lp_err": max(abs(a - b) for a, b in zip(lps_f32, ref_lps_f32)),
+                "all_in_support": all(
+                    0 <= tok < VOCAB and bool(sup_f32[b, tok])
+                    for b, tok in enumerate(toks_f32)
+                ),
+            }
+        except Exception as exc:  # noqa: BLE001 - reported to parent
+            traceback.print_exc()
+            out["fp32_head_error"] = repr(exc)
         return out
 
 
@@ -218,13 +296,17 @@ def test_flash_nucleus_tp_multichip_compiled(tmp_path):
     rank0 = results[0]["check"]
     assert rank0["tp_size"] == WORLD_SIZE
     assert rank0["ops_prebuilt"], rank0
-    for key in ("gumbel_0", "gumbel_1"):
+    for key in ("gumbel_0", "gumbel_1", "fp32_head"):
         for r in results:
             chk = r["check"]
             assert f"{key}_error" not in chk, (r["rank"], chk)
             assert chk[key]["all_in_support"], (r["rank"], key, chk[key])
+            assert chk[key]["max_lp_err"] < 1e-4, (r["rank"], key, chk[key])
             assert chk[key]["tokens"][0] == rank0["ref_greedy_row0"]
             assert chk[key]["tokens"] == rank0[key]["tokens"]
+            np.testing.assert_allclose(
+                chk[key]["log_probs"], rank0[key]["log_probs"], atol=1e-5
+            )
 
 
 if __name__ == "__main__":

@@ -18,7 +18,7 @@ single-pass associative monoid accumulated independently across TPU's 128
 native vector lanes (``j % 128 == lane``):
 
     M_c = (m_c, l_c, (v_c^1, id_c^1), ..., (v_c^{K_lane}, id_c^{K_lane}),
-           r_rem_c, [g_c, gid_c])
+           r_rem_c, [g_c, gid_c, gz_c])
 
 Exact Certification Theorem:
     Let ``theta_cert = max_{shard s, lane c} r_rem^{(s)}[c]`` (tightened with
@@ -75,6 +75,7 @@ ShardMonoid = tuple[
     jax.Array,
     jax.Array,
     jax.Array,
+    jax.Array,
 ]
 
 
@@ -112,6 +113,38 @@ def _gumbel_from_uniform(u: jax.Array) -> jax.Array:
     return -jnp.log(-jnp.log(u_safe))
 
 
+def _resolve_logit_dtype(
+    x_dtype: DTypeLike, weight_dtype: DTypeLike, keep_fp32_logits: bool
+) -> DTypeLike:
+    return jnp.float32 if keep_fp32_logits else jnp.result_type(x_dtype, weight_dtype)
+
+
+def _dot_lm_head(
+    x: jax.Array,
+    weight: jax.Array,
+    dot_dims: lax.DotDimensionNumbers,
+) -> jax.Array:
+    """Computes ``x @ weight`` in fp32 without truncating fp32 operands."""
+    if x.dtype == jnp.float32 or weight.dtype == jnp.float32:
+        # Use Precision.HIGHEST when either operand is float32 so TPU MXU does
+        # not truncate float32 mantissas to bf16. Mosaic requires matching
+        # float32 operand dtypes under Precision.HIGHEST.
+        return lax.dot_general(
+            x.astype(jnp.float32),
+            weight.astype(jnp.float32),
+            dot_dims,
+            precision=lax.Precision.HIGHEST,
+            preferred_element_type=jnp.float32,
+        )
+    return lax.dot_general(
+        x,
+        weight,
+        dot_dims,
+        precision=lax.Precision.DEFAULT,
+        preferred_element_type=jnp.float32,
+    )
+
+
 def _apply_logit_postprocess(
     z: jax.Array,
     *,
@@ -119,16 +152,19 @@ def _apply_logit_postprocess(
     scale: float,
     soft_cap: float | None,
 ) -> jax.Array:
-    """Applies ``soft_cap`` then ``scale`` in fp32 before casting to ``out_dtype``."""
-    z_out = z.astype(out_dtype).astype(jnp.float32)
+    """Applies ``soft_cap`` then ``scale`` in fp32, rounding to ``out_dtype``."""
+    keep_fp32 = jnp.dtype(out_dtype) == jnp.float32
+    z_out = (
+        z.astype(jnp.float32) if keep_fp32 else z.astype(out_dtype).astype(jnp.float32)
+    )
     if soft_cap is not None:
-        z_out = (
-            (jnp.float32(soft_cap) * jnp.tanh(z_out * jnp.float32(1.0 / soft_cap)))
-            .astype(out_dtype)
-            .astype(jnp.float32)
-        )
+        z_out = jnp.float32(soft_cap) * jnp.tanh(z_out * jnp.float32(1.0 / soft_cap))
+        if not keep_fp32:
+            z_out = z_out.astype(out_dtype).astype(jnp.float32)
     if scale != 1.0:
-        z_out = (z_out * jnp.float32(scale)).astype(out_dtype).astype(jnp.float32)
+        z_out = z_out * jnp.float32(scale)
+        if not keep_fp32:
+            z_out = z_out.astype(out_dtype).astype(jnp.float32)
     return z_out
 
 
@@ -203,11 +239,18 @@ def flash_nucleus_shard_xla(
         )
         noisy = jnp.where(is_valid, z + _gumbel_from_uniform(u), jnp.float32(NEG_INF))
         gv_s = jnp.max(noisy, axis=-1)
-        gi_s = jnp.argmax(noisy, axis=-1).astype(jnp.int32) + vstart
+        g_local = jnp.argmax(noisy, axis=-1).astype(jnp.int32)
+        gi_s = jnp.where(has_valid, g_local + vstart, jnp.int32(INT32_MAX))
+        gz_s = jnp.where(
+            has_valid,
+            jnp.take_along_axis(z, g_local[:, None], axis=-1)[:, 0],
+            jnp.float32(NEG_INF),
+        )
     else:
         gv_s = jnp.full((batch_size,), NEG_INF, dtype=jnp.float32)
         gi_s = jnp.zeros((batch_size,), dtype=jnp.int32)
-    return m_s, l_s, th_s, gid_s, cv_s, ci_s, gv_s, gi_s
+        gz_s = jnp.full((batch_size,), NEG_INF, dtype=jnp.float32)
+    return m_s, l_s, th_s, gid_s, cv_s, ci_s, gv_s, gi_s, gz_s
 
 
 def flash_nucleus_sample_from_monoid(
@@ -224,9 +267,10 @@ def flash_nucleus_sample_from_monoid(
     u_cand: jax.Array,
     *,
     has_gumbel: bool = False,
+    gumbel_z: jax.Array | None = None,
     total_vocab: jax.Array | int | None = None,
-) -> tuple[jax.Array, jax.Array]:
-    """Samples exact tokens and per-row certification mask from merged monoid."""
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Samples exact tokens, certification mask, and sampled-token log-probs."""
     batch_size, k_width = cand_vals.shape
     neg_vals, s_ids = lax.sort_key_val(
         -cand_vals, cand_ids, dimension=-1, is_stable=True
@@ -296,9 +340,15 @@ def flash_nucleus_sample_from_monoid(
         final_logits + _gumbel_from_uniform(u_cand[:, :k_width]), axis=-1
     )
     sampled_tok = s_ids[rows, win_col]
+    sampled_z = s_vals[rows, win_col]
     if has_gumbel:
+        assert gumbel_z is not None, "gumbel_z must be provided when has_gumbel=True"
         sampled_tok = jnp.where(is_pure_temp, gumbel_id, sampled_tok)
-    return jnp.where(is_greedy, greedy_id, sampled_tok).astype(jnp.int32), certified
+        sampled_z = jnp.where(is_pure_temp, gumbel_z, sampled_z)
+    final_tok = jnp.where(is_greedy, greedy_id, sampled_tok).astype(jnp.int32)
+    final_z = jnp.where(is_greedy, m_star, sampled_z)
+    log_probs = final_z - m_star - jnp.log(safe_l)
+    return final_tok, certified, log_probs
 
 
 def _exact_fallback_chunk(
@@ -314,14 +364,15 @@ def _exact_fallback_chunk(
     num_padding: jax.Array,
     *,
     weight_transposed: bool,
+    keep_fp32_logits: bool,
     scale: float,
     soft_cap: float | None,
     tp_axis_name: str | None,
-) -> jax.Array:
+) -> tuple[jax.Array, jax.Array]:
     """Exact full-vocab 4-way bit-sliced fallback on one micro-batch chunk."""
     dims = (((1,), (0,)), ((), ())) if weight_transposed else (((1,), (1,)), ((), ()))
-    z_local = lax.dot_general(x_c, weight, dims, preferred_element_type=jnp.float32)
-    out_dtype = jnp.result_type(x_c.dtype, weight.dtype)
+    z_local = _dot_lm_head(x_c, weight, dims)
+    out_dtype = _resolve_logit_dtype(x_c.dtype, weight.dtype, keep_fp32_logits)
     z_local = _apply_logit_postprocess(
         z_local, out_dtype=out_dtype, scale=scale, soft_cap=soft_cap
     )
@@ -340,7 +391,8 @@ def _exact_fallback_chunk(
         v_ids = local_ids
 
     is_greedy = temps_c <= SAMPLING_EPS
-    greedy_tok = v_ids[jnp.argmax(z, axis=-1)].astype(jnp.int32)
+    greedy_idx = jnp.argmax(z, axis=-1)
+    greedy_tok = v_ids[greedy_idx].astype(jnp.int32)
     inv_t = jnp.where(is_greedy, jnp.float32(1.0), jnp.float32(1.0) / temps_c)
     scaled = z * inv_t[:, None]
 
@@ -429,10 +481,18 @@ def _exact_fallback_chunk(
         v_ids[None, :].astype(jnp.uint32),
         row_ids_c[:, None].astype(jnp.uint32),
     )
-    sampled = v_ids[jnp.argmax(masked + _gumbel_from_uniform(u), axis=-1)].astype(
-        jnp.int32
+    sampled_idx = jnp.argmax(masked + _gumbel_from_uniform(u), axis=-1)
+    sampled = v_ids[sampled_idx].astype(jnp.int32)
+    win_idx = jnp.where(is_greedy, greedy_idx, sampled_idx)
+    tok = jnp.where(is_greedy, greedy_tok, sampled)
+    m_c = jnp.max(scaled, axis=-1)
+    l_c = jnp.sum(
+        jnp.where(valid, jnp.exp(scaled - m_c[:, None]), jnp.float32(0.0)),
+        axis=-1,
     )
-    return jnp.where(is_greedy, greedy_tok, sampled)
+    z_win = scaled[jnp.arange(chunk_rows), win_idx]
+    log_prob = z_win - m_c - jnp.log(jnp.maximum(l_c, jnp.float32(1e-30)))
+    return tok, log_prob
 
 
 def _exact_microbatched_fallback(
@@ -446,13 +506,15 @@ def _exact_microbatched_fallback(
     vocab_start: jax.Array,
     num_padding: jax.Array,
     fast_tok: jax.Array,
+    fast_log_prob: jax.Array,
     cert: jax.Array,
     *,
     weight_transposed: bool,
+    keep_fp32_logits: bool,
     scale: float,
     soft_cap: float | None,
     tp_axis_name: str | None,
-) -> jax.Array:
+) -> tuple[jax.Array, jax.Array]:
     """Micro-batched selective exact fallback (``<= 8`` rows per chunk).
 
     Caps static fallback HBM scratch to ``[8, V]`` (~8 MiB at V=262K) and skips
@@ -472,10 +534,11 @@ def _exact_microbatched_fallback(
         s0_p = jnp.pad(seed0, ((0, pad),), constant_values=0)
         s1_p = jnp.pad(seed1, ((0, pad),), constant_values=0)
         ft_p = jnp.pad(fast_tok, ((0, pad),), constant_values=0)
+        flp_p = jnp.pad(fast_log_prob, ((0, pad),), constant_values=0.0)
         c_p = jnp.pad(cert, ((0, pad),), constant_values=True)
     else:
         x_p, t_p, k_p, p_p = x, temperatures, top_k, top_p
-        s0_p, s1_p, ft_p, c_p = seed0, seed1, fast_tok, cert
+        s0_p, s1_p, ft_p, flp_p, c_p = seed0, seed1, fast_tok, fast_log_prob, cert
 
     n_chunks = b_fb // m_fb
     xs = (
@@ -487,40 +550,43 @@ def _exact_microbatched_fallback(
         s1_p.reshape(n_chunks, m_fb),
         row_ids.reshape(n_chunks, m_fb),
         ft_p.reshape(n_chunks, m_fb),
+        flp_p.reshape(n_chunks, m_fb),
         c_p.reshape(n_chunks, m_fb),
     )
 
     def _scan_body(_carry, chunk):
-        x_c, t_c, k_c, p_c, s0_c, s1_c, rid_c, ft_c, c_c = chunk
-        tok_c = lax.cond(
+        x_c, t_c, k_c, p_c, s0_c, s1_c, rid_c, ft_c, flp_c, c_c = chunk
+
+        def _run_fb(_):
+            fb_tok, fb_lp = _exact_fallback_chunk(
+                x_c,
+                weight,
+                t_c,
+                k_c,
+                p_c,
+                s0_c,
+                s1_c,
+                rid_c,
+                vocab_start,
+                num_padding,
+                weight_transposed=weight_transposed,
+                keep_fp32_logits=keep_fp32_logits,
+                scale=scale,
+                soft_cap=soft_cap,
+                tp_axis_name=tp_axis_name,
+            )
+            return jnp.where(c_c, ft_c, fb_tok), jnp.where(c_c, flp_c, fb_lp)
+
+        tok_c, lp_c = lax.cond(
             jnp.all(c_c),
-            lambda _: ft_c,
-            lambda _: jnp.where(
-                c_c,
-                ft_c,
-                _exact_fallback_chunk(
-                    x_c,
-                    weight,
-                    t_c,
-                    k_c,
-                    p_c,
-                    s0_c,
-                    s1_c,
-                    rid_c,
-                    vocab_start,
-                    num_padding,
-                    weight_transposed=weight_transposed,
-                    scale=scale,
-                    soft_cap=soft_cap,
-                    tp_axis_name=tp_axis_name,
-                ),
-            ),
+            lambda _: (ft_c, flp_c),
+            _run_fb,
             None,
         )
-        return None, tok_c
+        return None, (tok_c, lp_c)
 
-    _, out_chunks = lax.scan(_scan_body, None, xs)
-    return out_chunks.reshape(b_fb)[:batch_size]
+    _, (out_tok, out_lp) = lax.scan(_scan_body, None, xs)
+    return out_tok.reshape(b_fb)[:batch_size], out_lp.reshape(b_fb)[:batch_size]
 
 
 def _compute_local_monoid(
@@ -531,6 +597,7 @@ def _compute_local_monoid(
     num_padding: jax.Array,
     *,
     weight_transposed: bool,
+    keep_fp32_logits: bool,
     use_pallas: bool,
     vmem_spill_threshold_bytes: int,
     k_lane: int,
@@ -580,6 +647,7 @@ def _compute_local_monoid(
             vocab_start,
             num_padding,
             weight_transposed=weight_transposed,
+            keep_fp32_logits=keep_fp32_logits,
             k_lane=k_lane,
             scale=scale,
             soft_cap=soft_cap,
@@ -588,8 +656,8 @@ def _compute_local_monoid(
             seed1=seed1 if with_gumbel else None,
         )
     dims = (((1,), (0,)), ((), ())) if weight_transposed else (((1,), (1,)), ((), ()))
-    z_local = lax.dot_general(x, weight, dims, preferred_element_type=jnp.float32)
-    out_dtype = jnp.result_type(x.dtype, weight.dtype)
+    z_local = _dot_lm_head(x, weight, dims)
+    out_dtype = _resolve_logit_dtype(x.dtype, weight.dtype, keep_fp32_logits)
     z_local = _apply_logit_postprocess(
         z_local, out_dtype=out_dtype, scale=scale, soft_cap=soft_cap
     )
@@ -611,9 +679,18 @@ def _tp_merge_shard_monoid(
     tp_axis_name: str,
     tp_size: int,
     k_send: int,
-) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+) -> tuple[
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+]:
     """Trims per-shard candidates, all-gathers across TP, and merges the monoid."""
-    m_s, l_s, th_s, gid_s, cv_s, ci_s, gv_s, gi_s = monoid
+    m_s, l_s, th_s, gid_s, cv_s, ci_s, gv_s, gi_s, gz_s = monoid
     rows = m_s.shape[0]
     if k_send < cv_s.shape[1]:
         neg_loc, si_loc = lax.sort_key_val(-cv_s, ci_s, dimension=-1, is_stable=True)
@@ -634,6 +711,7 @@ def _tp_merge_shard_monoid(
             gid_s[:, None],
             lax.bitcast_convert_type(gv_s[:, None], jnp.int32),
             gi_s[:, None],
+            lax.bitcast_convert_type(gz_s[:, None], jnp.int32),
             lax.bitcast_convert_type(send_v, jnp.int32),
             send_i,
         ],
@@ -646,11 +724,12 @@ def _tp_merge_shard_monoid(
     gid_all = gathered[:, :, 3]
     gv_all = lax.bitcast_convert_type(gathered[:, :, 4], jnp.float32)
     gi_all = gathered[:, :, 5]
+    gz_all = lax.bitcast_convert_type(gathered[:, :, 6], jnp.float32)
     cv_all = lax.bitcast_convert_type(
-        gathered[:, :, 6 : 6 + k_send].reshape(rows, tp_size * k_send),
+        gathered[:, :, 7 : 7 + k_send].reshape(rows, tp_size * k_send),
         jnp.float32,
     )
-    ci_all = gathered[:, :, 6 + k_send :].reshape(rows, tp_size * k_send)
+    ci_all = gathered[:, :, 7 + k_send :].reshape(rows, tp_size * k_send)
 
     m_star = jnp.max(m_all, axis=-1)
     l_star = jnp.sum(
@@ -667,8 +746,11 @@ def _tp_merge_shard_monoid(
         jnp.where(m_all == m_star[:, None], gid_all, jnp.int32(INT32_MAX)),
         axis=-1,
     )
-    gumbel_win = gi_all[jnp.arange(rows), jnp.argmax(gv_all, axis=-1)]
-    return m_star, l_star, theta_glob, greedy_id, cv_all, ci_all, gumbel_win
+    gumbel_rank = jnp.argmax(gv_all, axis=-1)
+    rows_iota = jnp.arange(rows)
+    gumbel_win = gi_all[rows_iota, gumbel_rank]
+    gumbel_z = gz_all[rows_iota, gumbel_rank]
+    return m_star, l_star, theta_glob, greedy_id, cv_all, ci_all, gumbel_win, gumbel_z
 
 
 def _flash_nucleus_exact_body(
@@ -684,6 +766,7 @@ def _flash_nucleus_exact_body(
     num_padding: jax.Array,
     *,
     weight_transposed: bool,
+    keep_fp32_logits: bool,
     use_pallas: bool,
     vmem_spill_threshold_bytes: int,
     k_lane: int,
@@ -693,7 +776,7 @@ def _flash_nucleus_exact_body(
     tp_axis_name: str | None,
     tp_size: int,
     k_send: int,
-) -> tuple[jax.Array, jax.Array]:
+) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Unified single-shard (``tp_axis_name=None``) and SPMD TP exact sampler."""
     is_greedy = temperatures <= SAMPLING_EPS
     inv_temp = jnp.where(is_greedy, jnp.float32(1.0), jnp.float32(1.0) / temperatures)
@@ -711,6 +794,7 @@ def _flash_nucleus_exact_body(
         vocab_start,
         num_padding,
         weight_transposed=weight_transposed,
+        keep_fp32_logits=keep_fp32_logits,
         use_pallas=use_pallas,
         vmem_spill_threshold_bytes=vmem_spill_threshold_bytes,
         k_lane=k_lane,
@@ -721,15 +805,17 @@ def _flash_nucleus_exact_body(
         seed1=seed1,
     )
     if tp_axis_name is not None:
-        m_star, l_star, th_glob, greedy_id, cv_all, ci_all, gumbel_win = (
+        m_star, l_star, th_glob, greedy_id, cv_all, ci_all, gumbel_win, gumbel_z = (
             _tp_merge_shard_monoid(
                 monoid, tp_axis_name=tp_axis_name, tp_size=tp_size, k_send=k_send
             )
         )
     else:
-        m_star, l_star, th_glob, greedy_id, cv_all, ci_all, _, gumbel_win = monoid
+        m_star, l_star, th_glob, greedy_id, cv_all, ci_all, _, gumbel_win, gumbel_z = (
+            monoid
+        )
 
-    fast_tok, cert = flash_nucleus_sample_from_monoid(
+    fast_tok, cert, fast_lp = flash_nucleus_sample_from_monoid(
         m_star,
         l_star,
         th_glob,
@@ -742,11 +828,12 @@ def _flash_nucleus_exact_body(
         top_p,
         u_cand,
         has_gumbel=with_gumbel,
+        gumbel_z=gumbel_z if with_gumbel else None,
         total_vocab=total_vocab,
     )
-    tokens = lax.cond(
+    tokens, log_probs = lax.cond(
         jnp.all(cert),
-        lambda _: fast_tok,
+        lambda _: (fast_tok, fast_lp),
         lambda _: _exact_microbatched_fallback(
             x,
             weight,
@@ -758,15 +845,17 @@ def _flash_nucleus_exact_body(
             vocab_start,
             num_padding,
             fast_tok,
+            fast_lp,
             cert,
             weight_transposed=weight_transposed,
+            keep_fp32_logits=keep_fp32_logits,
             scale=scale,
             soft_cap=soft_cap,
             tp_axis_name=tp_axis_name,
         ),
         None,
     )
-    return tokens, cert
+    return tokens, cert, log_probs
 
 
 def flash_nucleus_single_shard_exact(
@@ -781,13 +870,14 @@ def flash_nucleus_single_shard_exact(
     num_padding: jax.Array,
     *,
     weight_transposed: bool,
+    keep_fp32_logits: bool = False,
     use_pallas: bool = True,
     vmem_spill_threshold_bytes: int = 0,
     k_lane: int = DEFAULT_K_LANE,
     scale: float = 1.0,
     soft_cap: float | None = None,
     with_gumbel: bool = False,
-) -> tuple[jax.Array, jax.Array]:
+) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Single-shard (``TP=1``) FlashNucleus with micro-batched exact fallback."""
     return _flash_nucleus_exact_body(
         x,
@@ -801,6 +891,7 @@ def flash_nucleus_single_shard_exact(
         jnp.int32(0),
         num_padding,
         weight_transposed=weight_transposed,
+        keep_fp32_logits=keep_fp32_logits,
         use_pallas=use_pallas,
         vmem_spill_threshold_bytes=vmem_spill_threshold_bytes,
         k_lane=k_lane,
@@ -829,13 +920,14 @@ def flash_nucleus_tp_shard_exact(
     tp_size: int,
     k_send: int,
     weight_transposed: bool,
+    keep_fp32_logits: bool = False,
     use_pallas: bool = True,
     vmem_spill_threshold_bytes: int = 0,
     k_lane: int = DEFAULT_K_LANE,
     scale: float = 1.0,
     soft_cap: float | None = None,
     with_gumbel: bool = False,
-) -> tuple[jax.Array, jax.Array]:
+) -> tuple[jax.Array, jax.Array, jax.Array]:
     """SPMD ``TP > 1`` FlashNucleus body (run inside ``jax.shard_map``)."""
     assert 1 <= k_send <= k_lane * LANE_WIDTH, (
         f"k_send={k_send} must lie in [1, {k_lane * LANE_WIDTH}]"
@@ -852,6 +944,7 @@ def flash_nucleus_tp_shard_exact(
         vocab_start,
         num_padding,
         weight_transposed=weight_transposed,
+        keep_fp32_logits=keep_fp32_logits,
         use_pallas=use_pallas,
         vmem_spill_threshold_bytes=vmem_spill_threshold_bytes,
         k_lane=k_lane,

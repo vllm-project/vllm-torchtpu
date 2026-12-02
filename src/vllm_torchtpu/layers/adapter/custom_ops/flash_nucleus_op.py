@@ -56,6 +56,7 @@ def _fmt_float_tag(v: float | None) -> str:
 def _op_tag(
     *,
     wt: bool,
+    keep_fp32_logits: bool,
     k_lane: int,
     scale: float,
     soft_cap: float | None,
@@ -72,6 +73,8 @@ def _op_tag(
         f"pl{int(use_pallas)}",
         f"vsp{vmem_spill_threshold_bytes}",
     ]
+    if keep_fp32_logits:
+        parts.append("fp32")
     if tp_size > 1:
         parts.extend([f"tp{tp_size}", f"ks{k_send}"])
     if scale != 1.0:
@@ -86,6 +89,7 @@ def is_pallas_head_supported(
     shard_vocab: int,
     weight_dtype: torch.dtype,
     *,
+    x_dtype: torch.dtype | None = None,
     has_bias: bool = False,
 ) -> bool:
     """Whether this LM-head shard satisfies the Pallas kernel envelope."""
@@ -94,7 +98,12 @@ def is_pallas_head_supported(
     jax_dtype = _TORCH_TO_JAX_DTYPE.get(weight_dtype)
     if jax_dtype is None:
         return False
-    return is_pallas_supported(hidden_size, shard_vocab, jax_dtype)
+    jax_x_dtype: DTypeLike | None = None
+    if x_dtype is not None:
+        jax_x_dtype = _TORCH_TO_JAX_DTYPE.get(x_dtype)
+        if jax_x_dtype is None:
+            return False
+    return is_pallas_supported(hidden_size, shard_vocab, jax_dtype, x_dtype=jax_x_dtype)
 
 
 def try_build_tp_mesh(tp_size: int) -> Any | None:
@@ -123,6 +132,7 @@ def try_build_tp_mesh(tp_size: int) -> Any | None:
 def _make_single_shard_fn(
     *,
     weight_transposed: bool,
+    keep_fp32_logits: bool,
     use_pallas: bool,
     vmem_spill_threshold_bytes: int,
     k_lane: int,
@@ -140,7 +150,7 @@ def _make_single_shard_fn(
         seed0: jax.Array,
         seed1: jax.Array,
         num_padding: jax.Array,
-    ) -> tuple[jax.Array, jax.Array]:
+    ) -> tuple[jax.Array, jax.Array, jax.Array]:
         return flash_nucleus_single_shard_exact(
             x,
             weight,
@@ -152,6 +162,7 @@ def _make_single_shard_fn(
             seed1.astype(jnp.uint32),
             num_padding,
             weight_transposed=weight_transposed,
+            keep_fp32_logits=keep_fp32_logits,
             use_pallas=use_pallas,
             vmem_spill_threshold_bytes=vmem_spill_threshold_bytes,
             k_lane=k_lane,
@@ -167,10 +178,11 @@ def _make_tp_exact_fn(
     *,
     mesh: Any,
     in_specs: tuple[P, ...],
-    out_specs: tuple[P, P],
+    out_specs: tuple[P, P, P],
     tp_size: int,
     k_send: int,
     weight_transposed: bool,
+    keep_fp32_logits: bool,
     use_pallas: bool,
     vmem_spill_threshold_bytes: int,
     k_lane: int,
@@ -189,7 +201,7 @@ def _make_tp_exact_fn(
         seed1: jax.Array,
         vocab_start: jax.Array,
         num_padding: jax.Array,
-    ) -> tuple[jax.Array, jax.Array]:
+    ) -> tuple[jax.Array, jax.Array, jax.Array]:
         return flash_nucleus_tp_shard_exact(
             x,
             weight,
@@ -205,6 +217,7 @@ def _make_tp_exact_fn(
             tp_size=tp_size,
             k_send=k_send,
             weight_transposed=weight_transposed,
+            keep_fp32_logits=keep_fp32_logits,
             use_pallas=use_pallas,
             vmem_spill_threshold_bytes=vmem_spill_threshold_bytes,
             k_lane=k_lane,
@@ -232,7 +245,7 @@ def _make_tp_exact_fn(
         seed1: jax.Array,
         vocab_start: jax.Array,
         num_padding: jax.Array,
-    ) -> tuple[jax.Array, jax.Array]:
+    ) -> tuple[jax.Array, jax.Array, jax.Array]:
         return mapped(
             x,
             weight,
@@ -249,11 +262,12 @@ def _make_tp_exact_fn(
     return _tp_fn
 
 
-def _fake_outputs(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+def _fake_outputs(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     rows = x.shape[0]
     return (
         torch.empty((rows,), device=x.device, dtype=torch.int32),
         torch.empty((rows,), device=x.device, dtype=torch.bool),
+        torch.empty((rows,), device=x.device, dtype=torch.float32),
     )
 
 
@@ -262,6 +276,7 @@ def prebuild_flash_nucleus_ops(
     tp_size: int,
     k_send: int,
     weight_transposed: bool,
+    keep_fp32_logits: bool = False,
     k_lane: int = DEFAULT_K_LANE,
     scale: float = 1.0,
     soft_cap: float | None = None,
@@ -276,7 +291,8 @@ def prebuild_flash_nucleus_ops(
     if not can_use_direct_weight:
         return (
             False,
-            "lm_head must be unquantized, unbiased, and match hidden_dtype/head_dtype",
+            "lm_head must be unquantized, unbiased, and use supported "
+            "hidden/weight/head dtypes",
         )
     from torch_tpu._internal import pallas  # noqa: PLC0415
 
@@ -284,6 +300,7 @@ def prebuild_flash_nucleus_ops(
         for with_gumbel in (False, True):
             s_key = (
                 weight_transposed,
+                keep_fp32_logits,
                 use_pallas,
                 vmem_spill_threshold_bytes,
                 k_lane,
@@ -295,6 +312,7 @@ def prebuild_flash_nucleus_ops(
                 continue
             tag = _op_tag(
                 wt=weight_transposed,
+                keep_fp32_logits=keep_fp32_logits,
                 k_lane=k_lane,
                 scale=scale,
                 soft_cap=soft_cap,
@@ -308,6 +326,7 @@ def prebuild_flash_nucleus_ops(
                 f"pallas::flash_nucleus_single_{tag}",
                 _make_single_shard_fn(
                     weight_transposed=weight_transposed,
+                    keep_fp32_logits=keep_fp32_logits,
                     use_pallas=use_pallas,
                     vmem_spill_threshold_bytes=vmem_spill_threshold_bytes,
                     k_lane=k_lane,
@@ -342,12 +361,13 @@ def prebuild_flash_nucleus_ops(
         P(TP_AXIS_NAME),
         P(TP_AXIS_NAME),
     )
-    out_specs = (P(), P())
+    out_specs = (P(), P(), P())
     for with_gumbel in (False, True):
         t_key = (
             tp_size,
             k_send,
             weight_transposed,
+            keep_fp32_logits,
             use_pallas,
             vmem_spill_threshold_bytes,
             k_lane,
@@ -359,6 +379,7 @@ def prebuild_flash_nucleus_ops(
             continue
         tag = _op_tag(
             wt=weight_transposed,
+            keep_fp32_logits=keep_fp32_logits,
             k_lane=k_lane,
             scale=scale,
             soft_cap=soft_cap,
@@ -377,6 +398,7 @@ def prebuild_flash_nucleus_ops(
                 tp_size=tp_size,
                 k_send=k_send,
                 weight_transposed=weight_transposed,
+                keep_fp32_logits=keep_fp32_logits,
                 use_pallas=use_pallas,
                 vmem_spill_threshold_bytes=vmem_spill_threshold_bytes,
                 k_lane=k_lane,
@@ -407,16 +429,18 @@ def flash_nucleus_single_shard_op(
     num_padding: torch.Tensor,
     *,
     weight_transposed: bool,
+    keep_fp32_logits: bool = False,
     use_pallas: bool = True,
     vmem_spill_threshold_bytes: int = 0,
     k_lane: int = DEFAULT_K_LANE,
     scale: float = 1.0,
     soft_cap: float | None = None,
     with_gumbel: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Invokes the prebuilt TP=1 FlashNucleus custom op."""
     key = (
         weight_transposed,
+        keep_fp32_logits,
         use_pallas,
         vmem_spill_threshold_bytes,
         k_lane,
@@ -452,18 +476,20 @@ def flash_nucleus_tp_exact_op(
     tp_size: int,
     k_send: int,
     weight_transposed: bool,
+    keep_fp32_logits: bool = False,
     use_pallas: bool,
     vmem_spill_threshold_bytes: int,
     k_lane: int = DEFAULT_K_LANE,
     scale: float = 1.0,
     soft_cap: float | None = None,
     with_gumbel: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Invokes the prebuilt SPMD TP > 1 FlashNucleus custom op."""
     key = (
         tp_size,
         k_send,
         weight_transposed,
+        keep_fp32_logits,
         use_pallas,
         vmem_spill_threshold_bytes,
         k_lane,

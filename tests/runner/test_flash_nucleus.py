@@ -201,8 +201,44 @@ def test_inspect_head_spec_pallas_head_dtype_and_quantized_gating():
         ),
         hidden_dtype=torch.bfloat16,
     )
-    assert not spec_fp32_head.can_use_direct_weight
-    assert not spec_fp32_head.use_pallas
+    assert spec_fp32_head.can_use_direct_weight
+    assert spec_fp32_head.use_pallas
+    assert spec_fp32_head.keep_fp32_logits
+
+    spec_bf16_w_fp32_logits = flash_nucleus_ops.inspect_head_spec(
+        _Owner(
+            _HeadShard(2048, 256, tp_size=1, dtype=torch.bfloat16),
+            2048,
+            head_dtype=torch.float32,
+        ),
+        hidden_dtype=torch.bfloat16,
+    )
+    assert spec_bf16_w_fp32_logits.can_use_direct_weight
+    assert spec_bf16_w_fp32_logits.use_pallas
+    assert spec_bf16_w_fp32_logits.keep_fp32_logits
+    assert not spec_ok.keep_fp32_logits
+
+    spec_bad_fp16 = flash_nucleus_ops.inspect_head_spec(
+        _Owner(
+            _HeadShard(2048, 256, tp_size=1, dtype=torch.bfloat16),
+            2048,
+            head_dtype=torch.float16,
+        ),
+        hidden_dtype=torch.bfloat16,
+    )
+    assert not spec_bad_fp16.can_use_direct_weight
+    assert not spec_bad_fp16.use_pallas
+
+    spec_bad_downcast = flash_nucleus_ops.inspect_head_spec(
+        _Owner(
+            _HeadShard(2048, 256, tp_size=1, dtype=torch.float32),
+            2048,
+            head_dtype=torch.bfloat16,
+        ),
+        hidden_dtype=torch.bfloat16,
+    )
+    assert not spec_bad_downcast.can_use_direct_weight
+    assert not spec_bad_downcast.use_pallas
 
 
 def test_maybe_init_flash_nucleus_reports_prebuilt_reason(caplog):
@@ -344,29 +380,44 @@ def test_precompile_flash_nucleus_warms_fast_and_pure(monkeypatch):
 
 @pytest.mark.tpu_test
 @pytest.mark.parametrize("with_gumbel", [False, True])
-def test_sample_flash_nucleus_single_shard_compiled_on_tpu(with_gumbel):
+@pytest.mark.parametrize(
+    ("weight_dtype", "head_dtype"),
+    [
+        (torch.bfloat16, None),
+        (torch.bfloat16, torch.float32),
+        (torch.float32, torch.float32),
+    ],
+)
+def test_sample_flash_nucleus_single_shard_compiled_on_tpu(
+    with_gumbel, weight_dtype, head_dtype
+):
+    import torch.nn.functional as F  # noqa: PLC0415
     import torch_tpu  # noqa: F401, PLC0415
 
     dev = torch.device("tpu")
-    head = _HeadShard(1024, 256, tp_size=1, dtype=torch.bfloat16)
+    head = _HeadShard(1024, 256, tp_size=1, dtype=weight_dtype)
     gen = torch.Generator().manual_seed(7)
-    w = torch.randn((1024, 256), generator=gen, dtype=torch.bfloat16) * 0.5
+    w = (torch.randn((1024, 256), generator=gen) * 0.5).to(weight_dtype)
     w[42, :] = 4.0
     head.weight = torch.nn.Parameter(w, False)
-    owner = _Owner(head, 1024).to(dev)
+    owner = _Owner(head, 1024, head_dtype=head_dtype).to(dev)
 
     spec = flash_nucleus_ops.prebuild_for_owner(owner, hidden_dtype=torch.bfloat16)
     assert spec.ops_prebuilt
+    assert spec.keep_fp32_logits is (head_dtype == torch.float32)
 
     @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
     def _run(h, t, k, p, u_all):
         u_cand, s0, s1 = flash_nucleus_runner.unpack_rng(u_all)
-        return flash_nucleus_ops.sample_flash_nucleus(
+        return flash_nucleus_ops.sample_flash_nucleus_with_logprobs(
             owner, spec, h, t, k, p, u_cand, s0, s1, with_gumbel=with_gumbel
         )
 
-    h = torch.ones((8, 256), dtype=torch.bfloat16, device=dev)
-    t = torch.tensor([[0.0], [0.8]] * 4, dtype=torch.float32, device=dev)
+    h_cpu = torch.randn((8, 256), generator=gen, dtype=torch.bfloat16) * 0.4
+    h_cpu[0::2] = 1.0
+    t_cpu = torch.tensor([[0.0], [0.8]] * 4, dtype=torch.float32)
+    h = h_cpu.to(dev)
+    t = t_cpu.to(dev)
     k = torch.zeros((8, 1), dtype=torch.int32, device=dev)
     p = torch.full((8, 1), 0.95, dtype=torch.float32, device=dev)
     u_all = torch.rand(
@@ -374,8 +425,19 @@ def test_sample_flash_nucleus_single_shard_compiled_on_tpu(with_gumbel):
         dtype=torch.float32,
         device=dev,
     )
-    out = _run(h, t, k, p, u_all).cpu()
-    assert out.shape == (8, 1)
-    assert out.dtype == torch.int64
-    assert all(int(out[i, 0]) == 42 for i in range(0, 8, 2))
-    assert bool(((out >= 0) & (out < 1024)).all())
+    out_tok, out_lp = _run(h, t, k, p, u_all)
+    out_tok = out_tok.cpu()
+    out_lp = out_lp.cpu()
+    assert out_tok.shape == (8, 1)
+    assert out_tok.dtype == torch.int64
+    assert out_lp.shape == (8, 1)
+    assert out_lp.dtype == torch.float32
+    assert all(int(out_tok[i, 0]) == 42 for i in range(0, 8, 2))
+    assert bool(((out_tok >= 0) & (out_tok < 1024)).all())
+
+    raw_logits = h_cpu.float() @ w.float().T
+    if head_dtype != torch.float32:
+        raw_logits = raw_logits.to(torch.bfloat16).float()
+    inv_t = torch.where(t_cpu <= 1e-5, torch.ones_like(t_cpu), 1.0 / t_cpu)
+    ref_lp = F.log_softmax(raw_logits * inv_t, dim=-1).gather(-1, out_tok)
+    np.testing.assert_allclose(out_lp.numpy(), ref_lp.numpy(), atol=1e-4)
