@@ -1245,14 +1245,6 @@ class TPUWorker(WorkerBase):
             return
         self._weight_update_active = False
 
-    def shutdown(self) -> None:
-        self._weight_update_active = False
-        self._weight_update_failed = False
-        try:
-            self._shutdown_raiden_sync()
-        finally:
-            super().shutdown()
-
     def _require_raiden_sync(self, op: str) -> Any:
         sync = self._raiden_rl_weight_sync
         if sync is None:
@@ -1355,7 +1347,14 @@ class TPUWorker(WorkerBase):
         return {_get_kv_connector_handshake_metadata_key(metadata): metadata}
 
     def shutdown(self) -> None:
-        # None until init_device builds it.
-        if self.model_runner is not None:
-            self.model_runner.close_routed_experts()
-        super().shutdown()
+        self._weight_update_active = False
+        self._weight_update_failed = False
+        try:
+            self._shutdown_raiden_sync()
+        finally:
+            try:
+                # None until init_device builds it.
+                if self.model_runner is not None:
+                    self.model_runner.close_routed_experts()
+            finally:
+                super().shutdown()
