@@ -80,6 +80,15 @@ VARIANTS = {
     "pairdirect": {"K16": K16, "OPT": "pair", "DIRECT": 1},
     "pairrowsdirect": {"K16": K16, "OPT": "pair+rows", "DIRECT": 1},
     "pairdirectnop": {"K16": K16 + "+nop", "OPT": "pair", "DIRECT": 1},
+    # ROW_SPAN=w<N>: one N-row window copy when the group spans <= N rows.
+    "pairrowsw4": {"K16": K16, "OPT": "pair+rows", "SPAN": "w4"},
+    "pairrowsw8": {"K16": K16, "OPT": "pair+rows", "SPAN": "w8"},
+    "pairrowsw2": {"K16": K16, "OPT": "pair+rows", "SPAN": "w2"},
+    "w4": {"K16": K16, "OPT": "", "SPAN": "w4"},
+    "pairrowsw4nop": {"K16": K16 + "+nop", "OPT": "pair+rows", "SPAN": "w4"},
+    # probe (same bits): table-row copies on DMA queue 1
+    "pairrowsq1": {"K16": K16, "OPT": "pair+rows", "RQ": 1},
+    "pairrowsw4q1": {"K16": K16, "OPT": "pair+rows", "SPAN": "w4", "RQ": 1},
 }
 
 
@@ -182,7 +191,8 @@ def time_it(fn, ops, iters):
 def run_variant(name, ops, args):
     v = VARIANTS[name]
     os.environ[msa_attention_lse.K16_ENV] = v["K16"]
-    os.environ[msa_attention_lse.DECODE_ROW_SPAN_ENV] = "1" if v.get("SPAN") else "0"
+    os.environ[msa_attention_lse.DECODE_ROW_SPAN_ENV] = str(v.get("SPAN", 0))
+    os.environ["TPU_MINIMAX_M3_MSA_PROBE_ROWS_QUEUE"] = str(v.get("RQ", 0))
     os.environ[msa_attention_lse.DECODE_DIRECT_PAGES_ENV] = "1" if v.get("DIRECT") else "0"
     if v["OPT"]:
         os.environ[msa_attention_lse.DECODE_OPT_ENV] = v["OPT"]
@@ -236,7 +246,8 @@ def main():
                     ("_bitwise_vs_nospan", results.get(name.replace("span", "") or "base")
                      if "span" in name else None),
                     ("_bitwise_vs_pairrows", results.get("pairrows")
-                     if "direct" in name else None),
+                     if name.startswith("pairrows") and name != "pairrows"
+                     or "direct" in name else None),
                 ):
                     if other is not None:
                         line[name + tag] = all(
@@ -245,7 +256,8 @@ def main():
                         )
             if isinstance(line.get("base"), float):
                 for name in ("pair", "pairrows", "span", "pairrowsspan", "direct",
-                             "pairdirect", "pairrowsdirect"):
+                             "pairdirect", "pairrowsdirect", "pairrowsw4", "pairrowsw8",
+                             "pairrowsw2", "w4", "pairrowsq1", "pairrowsw4q1"):
                     if isinstance(line.get(name), float):
                         line[name + "_save_ms_x60"] = round(
                             (line["base"] - line[name]) * 60 / 1000, 3

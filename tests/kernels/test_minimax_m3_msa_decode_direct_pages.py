@@ -34,12 +34,13 @@ def _run(args, pps, monkeypatch, opt, span, direct=False):
         (msa_attention_lse.DECODE_DIRECT_PAGES_ENV, direct),
     ):
         if on:
-            monkeypatch.setenv(env, "1")
+            monkeypatch.setenv(env, on if isinstance(on, str) else "1")
         else:
             monkeypatch.delenv(env, raising=False)
     return pr._run(args, pps, monkeypatch, opt)
 
 
+@pytest.mark.parametrize("span", ["1", "w2", "w4"])
 @pytest.mark.parametrize("opt", ["", "pair+rows"])
 @pytest.mark.parametrize(
     "heads,hg,reqs,pages_per_seq,pool,pps",
@@ -51,12 +52,14 @@ def _run(args, pps, monkeypatch, opt, span, direct=False):
         (2, 4, 8, 2048, 16, 32),  # served table rows (2048 a request): long spans
     ],
 )
-def test_row_span_same_bits(served, opt, heads, hg, reqs, pages_per_seq, pool, pps):
+def test_row_span_same_bits(
+    served, span, opt, heads, hg, reqs, pages_per_seq, pool, pps
+):
     args = pr._inputs(
         np.random.default_rng(reqs * 100 + pool), heads, hg, reqs, pages_per_seq, pool
     )
     ref = _run(args, pps, served, opt, False)
-    got = _run(args, pps, served, opt, True)
+    got = _run(args, pps, served, opt, span)
     pr._same(ref, got)
 
 
@@ -101,6 +104,20 @@ def test_row_span_flag(monkeypatch):
     assert msa_attention_lse.decode_row_span()
     monkeypatch.setenv(msa_attention_lse.DECODE_ROW_SPAN_ENV, "0")
     assert not msa_attention_lse.decode_row_span()
+    monkeypatch.setenv(msa_attention_lse.DECODE_ROW_SPAN_ENV, "w4")
+    assert msa_attention_lse.decode_row_span() == 4
+    monkeypatch.setenv(msa_attention_lse.DECODE_ROW_SPAN_ENV, "w")
+    with pytest.raises(ValueError):
+        msa_attention_lse.decode_row_span()
+
+
+def test_row_span_short_window_copies(served):
+    """``w2``: two-row window copies (and the whole window for wider spans)."""
+    pps = 16
+    args = pr._inputs(np.random.default_rng(1), 2, 4, 8, 512, 12)
+    on = set(_row_copy_words(served, args, pps, "pair+rows", "w2"))
+    assert {2 * msa_attention_lse._TABLE_ROW, pps * msa_attention_lse._TABLE_ROW} <= on, on
+    jax.clear_caches()
 
 
 GEOMS = [

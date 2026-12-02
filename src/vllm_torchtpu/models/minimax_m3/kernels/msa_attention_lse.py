@@ -707,7 +707,7 @@ def _kernel(
     pair: bool = False,
     table_rows=None,
     carry_full_width: bool = False,
-    row_span: bool = False,
+    row_span: int = 0,
     direct_pages: bool = False,
 ):
     """`msa_attention._kernel_v2` that also writes ``lse = m + log(l)``
@@ -754,13 +754,14 @@ def _kernel(
     page's row when its last page's falls in it (the union is sorted by key;
     ``window_ref`` notes which, and where it starts), else one row a page.
 
-    With `row_span` (`DECODE_ROW_SPAN_ENV`), a window copies only the rows
-    from its first word's to its last page's (one copy per set bit of that
-    row count, smallest first) instead of all `pages_per_step` rows: a
-    decode group of ~5 pages spans 1-3 rows of the 32 (16 KB of SMEM a
-    group, ~1 MiB a T256 call); ``window_ref`` then holds the row count
-    (0: no window). The same rows land at the same SMEM words; the rest of
-    the window slot is never read.
+    With `row_span` (`DECODE_ROW_SPAN_ENV`), a window copies fewer than its
+    `pages_per_step` rows when its pages span fewer (a decode group of ~5
+    pages spans 1-3 rows of the 32: 16 KB of SMEM a group, ~1 MiB a T256
+    call): ``-1``: only the rows spanned, one copy per set bit of their
+    count (smallest first); ``N > 0``: `N` rows in one copy when the span
+    fits them, else the whole window. ``window_ref`` then holds the row
+    count (0: no window). The same rows land at the same SMEM words; the
+    rest of the window slot is never read.
 
     With `direct_pages` (`DECODE_DIRECT_PAGES_ENV`, streamed pages),
     `page_table_ref` holds the physical page of every union slot (``table[
@@ -896,7 +897,20 @@ def _kernel(
         window_ref[2 * slot + 1] = start
         if row_span:
             span, fits = fits, fits != 0
-            if windows:
+            if windows and row_span > 0:
+                small = min(row_span, pages_per_step)
+
+                def short():
+                    row_copy(slot, 0, small * _TABLE_ROW, start).start(
+                        priority=_rows_queue()
+                    )
+
+                def whole():
+                    row_copy(slot, 0, window, start).start(priority=_rows_queue())
+
+                pl.when(fits & (span <= small))(short)
+                pl.when(span > small)(whole)
+            elif windows:
                 for n in span_bits():
                     at = (span & (n - 1)) * _TABLE_ROW
 
@@ -905,7 +919,9 @@ def _kernel(
 
                     pl.when((span & n) != 0)(part)
         elif windows:
-            pl.when(fits)(lambda: row_copy(slot, 0, window, start).start())
+            pl.when(fits)(
+                lambda: row_copy(slot, 0, window, start).start(priority=_rows_queue())
+            )
 
         @pl.when(jnp.logical_not(fits))
         def _rows():
@@ -920,7 +936,14 @@ def _kernel(
 
     def wait_rows(group, slot, fits):
         """Waits for `copy_rows` of `group`."""
-        if row_span and windows:  # one wait per set bit of the window's rows
+        if row_span > 0 and windows:  # the short or the whole window
+            span = table_rows[2][2 * slot]
+            small = min(row_span, pages_per_step)
+            pl.when((span != 0) & (span <= small))(
+                row_copy(slot, 0, small * _TABLE_ROW).wait
+            )
+            pl.when(span > small)(row_copy(slot, 0, window).wait)
+        elif row_span and windows:  # one wait per set bit of the window's rows
             span = table_rows[2][2 * slot]
             for n in span_bits():
                 pl.when((span & n) != 0)(row_copy(slot, 0, n * _TABLE_ROW).wait)
@@ -2226,7 +2249,7 @@ def _attention_call(
     pair=False,
     carry_full_width=False,
     pair_rows=False,
-    row_span=False,
+    row_span=0,
     direct_pages=False,
 ):
     """One kernel call over the tiles ``tile_offset + [0, tiles)`` of the
@@ -2438,7 +2461,7 @@ def _attention_call(
             | (k1_levers() | k16_levers() | k19_levers() if fp4 else frozenset()),
             pair=pair,
             carry_full_width=carry_full_width,
-            row_span=bool(row_span and table_rows),
+            row_span=int(row_span) if table_rows else 0,
             direct_pages=direct_pages,
             **({"fp4_rows": scale_rows} if fp4 else {}),
         ),
@@ -3194,14 +3217,29 @@ def decode_pair_rows() -> bool:
 DECODE_ROW_SPAN_ENV = "TPU_MINIMAX_M3_MSA_DECODE_ROW_SPAN"
 
 
-def decode_row_span() -> bool:
+def decode_row_span() -> int:
     """`TPU_MINIMAX_M3_MSA_DECODE_ROW_SPAN` (default off, read when the program
-    is traced): decode calls (`_chunked_call`) whose page table streams
+    is traced) for decode calls (`_chunked_call`) whose page table streams
     through the SMEM row ring (`_kernel`'s `table_rows`: unpaired, or
-    ``pair+rows``) copy a group's window of table rows only up to its last
-    page's row instead of all `pages_per_step` rows (`_kernel`'s `row_span`).
-    Same pages, same output bits."""
-    return _env_flag(DECODE_ROW_SPAN_ENV)
+    ``pair+rows``): ``1`` copies a group's window of table rows only up to
+    its last page's row, one copy per set bit of the row count (-1);
+    ``w<N>`` copies `N` rows in one copy when the group's pages span at most
+    `N` rows, else the whole window (N). Same pages, same output bits.
+    0 = off."""
+    spec = os.environ.get(DECODE_ROW_SPAN_ENV, "0").strip().lower()
+    if spec in ("", "0", "false", "no", "off"):
+        return 0
+    if spec in ("1", "true", "yes", "on"):
+        return -1
+    if spec.startswith("w") and spec[1:].isdigit() and int(spec[1:]) > 0:
+        return int(spec[1:])
+    raise ValueError(f"{DECODE_ROW_SPAN_ENV}: {spec!r} is not 0, 1 or w<N>")
+
+
+def _rows_queue() -> int:
+    """Timing probe (bench only, same bits): TPU_MINIMAX_M3_MSA_PROBE_ROWS_QUEUE=1
+    issues table-row copies on DMA queue 1."""
+    return 1 if os.environ.get("TPU_MINIMAX_M3_MSA_PROBE_ROWS_QUEUE", "0") == "1" else 0
 
 
 DECODE_DIRECT_PAGES_ENV = "TPU_MINIMAX_M3_MSA_DECODE_DIRECT_PAGES"
@@ -3480,9 +3518,9 @@ def _chunked_call(
     if decode and decode_row_span():
         _proof(
             DECODE_ROW_SPAN_ENV,
-            "MSA decode table-row windows copy only the rows their pages span",
+            f"MSA decode table-row windows copy fewer rows ({decode_row_span()})",
         )
-        call = functools.partial(call, row_span=True)
+        call = functools.partial(call, row_span=decode_row_span())
     if decode and decode_direct_pages():
         _proof(
             DECODE_DIRECT_PAGES_ENV,
