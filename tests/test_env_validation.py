@@ -239,7 +239,7 @@ def _literal_environ_writes() -> set[str]:
 
 def test_every_name_the_package_writes_is_known():
     written = _literal_environ_writes()
-    assert "TORCH_TPU_TIER2_COMPILATION_CACHE" in written  # the scan works
+    assert "VLLM_CACHE_ROOT" in written  # the scan works
     known = TpuPlatform.known_env_var_names() | set(vllm_envs.environment_variables)
     missing = sorted(written - known)
     assert not missing, f"add to PACKAGE_WRITTEN_ENV_VARS or envs.py: {missing}"
