@@ -20,7 +20,9 @@ sys.path.insert(0, str(ROOT / "scripts/dsv41_bench/server_steps"))
 import coordinate_multihost as coordinator  # noqa: E402
 from audit_multihost import audit  # noqa: E402
 from bench_decode import summarize  # noqa: E402
+from sweep.cases import case_plan  # noqa: E402
 from test_dsv41_decode_accounting import multihost_records  # noqa: E402
+from test_dsv41_decode_accounting import records as case_records  # noqa: E402
 
 pytestmark = pytest.mark.cpu_test
 
@@ -79,6 +81,41 @@ def write_hosts(root):
     report = summarize(records, "decode_dp16")
     report["warmup"] = False
     (fixed / "round-1-summary.json").write_text(json.dumps(report))
+
+
+def test_sweep_audits_every_case_and_requires_matching_manifests(tmp_path):
+    write_hosts(tmp_path)
+    root = tmp_path / "benchmark"
+    peer = tmp_path / "worker/benchmark/manifest.json"
+    for path in [root / "manifest.json", peer]:
+        manifest = json.loads(path.read_text())
+        manifest.update(suite="ci", compile_sizes=[96, 192, 288, 2048])
+        path.write_text(json.dumps(manifest))
+    plan = case_plan("decode_dp16", "ci")
+    for label, case in plan[1:]:
+        records = case_records(count=12, case=case)
+        for rank in records:
+            rank["audit_wall_interval_ns"] = [100, 200]
+        directory = root / label
+        directory.mkdir()
+        (directory / "manifest.json").write_text(
+            json.dumps({"rounds": 1, "case": case})
+        )
+        (directory / "round-1-steps.json").write_text(json.dumps({"results": records}))
+        report = summarize(records, "decode_dp16", case)
+        report["warmup"] = False
+        (directory / "round-1-summary.json").write_text(json.dumps(report))
+    assert audit(tmp_path)["case_rounds"] == {label: 1 for label, _ in plan}
+    (root / plan[-1][0] / "manifest.json").write_text(
+        '{"rounds": 1, "case": "d96-n16"}'
+    )
+    with pytest.raises(ValueError, match="Unexpected decode case"):
+        audit(tmp_path)
+    manifest = json.loads(peer.read_text())
+    manifest["suite"] = "anchor"
+    peer.write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match="Hosts disagree on suite"):
+        audit(tmp_path)
 
 
 def test_both_host_audit_uses_local_clocks(tmp_path):

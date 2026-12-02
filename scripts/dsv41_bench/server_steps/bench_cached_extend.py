@@ -20,6 +20,7 @@ from bench_decode import expected_prefix_hit, wait_for_admission
 from prometheus_client.parser import text_string_to_metric_families
 from server_step_worker import SCENARIO, SCENARIOS, token_counts
 from sweep.cases import PREFILL, case_scenario, extend_prefill_rows
+from sweep.prefill_metrics import middle_chunk_estimate
 
 DATA_SHA256 = "15d61c22d92c96900b3c4948b6aeea218d3214b676a65df48e7b8555604c7fe2"
 INPUT_SHA256 = "9ca4086c68c610b9205e1e46e1a51d3d18bb10495ed88d341c63b725ccca4064"
@@ -248,6 +249,11 @@ def summarize_extend(ranks: list[dict], scenario=SCENARIO) -> dict:
             "token_kind": "new_input",
             "samples": samples,
         }
+    step, rate = middle_chunk_estimate([report])
+    report["middle_chunk"] = {
+        "host_step_ms": step,
+        "estimated_new_tok_s_chip": rate / scenario.physical_chips,
+    }
     return report
 
 
@@ -261,14 +267,32 @@ def rank_results(value: list) -> list[dict]:
     return result
 
 
-def summarize_prefill(ranks, scenario):
+def summarize_prefill(ranks: list[dict], scenario) -> dict:
     if scenario.prefix_tokens:
         return summarize_extend(ranks, scenario)
     if sorted(r["rank"] for r in ranks) != list(range(scenario.dp_size)):
         raise ValueError("Expected one short-prompt result per rank")
+    if len({r["hostname"] for r in ranks}) != 1:
+        raise ValueError("Monotonic timestamps require one host")
     packing = []
+    starts, ends = [], []
     for rank in ranks:
-        stages = [s for s in rank["stages"] if s["stage"] == "encoder"]
+        steps = [
+            step
+            for step in rank["steps"]
+            if any(stage["stage"] == "encoder" for stage in step["stages"])
+        ]
+        if not steps or any(
+            step["observation"] != "native_output_consumption"
+            or step["observed_ns"] <= step["start_ns"]
+            for step in steps
+        ):
+            raise ValueError("Invalid short-prompt observation interval")
+        starts.append(min(step["start_ns"] for step in steps))
+        ends.append(max(step["observed_ns"] for step in steps))
+        stages = [
+            s for step in steps for s in step["stages"] if s["stage"] == "encoder"
+        ]
         if (
             rank["scenario"] != scenario.to_dict()
             or sum(s["rows"] for s in stages)
@@ -289,7 +313,12 @@ def summarize_prefill(ranks, scenario):
                 ],
             }
         )
-    return {"scenario": scenario.to_dict(), "categories": {}, "packing": packing}
+    return {
+        "scenario": scenario.to_dict(),
+        "categories": {},
+        "packing": packing,
+        "host_batch_ms": (max(ends) - min(starts)) / 1e6,
+    }
 
 
 def summarize_main(argv: list[str]) -> None:
@@ -664,9 +693,10 @@ def client_main(argv: list[str]) -> None:
             json.dumps(
                 {
                     "round": label,
-                    "categories": {
-                        k: {a: b for a, b in v.items() if a != "samples"}
-                        for k, v in report["categories"].items()
+                    **{
+                        k: report[k]
+                        for k in ("middle_chunk", "host_batch_ms")
+                        if k in report
                     },
                 }
             ),

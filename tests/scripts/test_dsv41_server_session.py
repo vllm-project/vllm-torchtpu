@@ -296,7 +296,7 @@ def test_ci_launch_and_optional_profile_share_one_server(
         if scenario == "decode_dp16":
             assert command[command.index("--scenario") + 1] == "decode_dp16"
             (out.parent / "shutdown-permitted").touch()
-        for i in range(1, rounds + 1):
+        for i in range(1, int(command[command.index("--rounds") + 1]) + 1):
             (out / f"round-{i}-summary.json").write_text(
                 json.dumps({"audit_wall_interval_ns": [2 * i, 2 * i + 1]})
             )
@@ -347,6 +347,12 @@ def test_ci_launch_and_optional_profile_share_one_server(
         cmd[cmd.index("--case") + 1] for cmd in clients if "--case" in cmd
     ] == expected_cases
     assert len(audits) == 1 + len(expected_cases) and len(audits[0]) == rounds
+    for i, case in enumerate(expected_cases, 1):
+        cmd = clients[i]
+        assert ("--reuse-prefix" in cmd) == case.startswith("d96-")
+        assert ("--keep-prime-cache" in cmd) == case.startswith("mix-")
+        expected_rounds = min(rounds, 3) if scenario == "encoder_extend" else rounds
+        assert int(cmd[cmd.index("--rounds") + 1]) == len(audits[i]) == expected_rounds
     assert len(clients) == (1 if profile == "disabled" else 2) + len(expected_cases)
     assert ("--profiler-config" in command) == (profile != "disabled")
     if profile != "disabled":
@@ -437,9 +443,17 @@ def test_dp16_worker_waits_for_shutdown_and_never_runs_client(
     assert len(commands) == 1 and stopped == [server]
 
 
-@pytest.mark.parametrize("profile_only,waves", [(False, 6), (True, 1)])
+@pytest.mark.parametrize(
+    "profile_only,waves,case",
+    [
+        (False, 6, None),
+        (True, 1, None),
+        (False, 6, "p300k-6k"),
+        (False, 6, "p128-c128"),
+    ],
+)
 def test_prefill_keeps_formal_warmup_but_skips_duplicate_profile_warmup(
-    tmp_path, monkeypatch, profile_only, waves
+    tmp_path, monkeypatch, profile_only, waves, case
 ):
     import bench_cached_extend as client
 
@@ -455,9 +469,14 @@ def test_prefill_keeps_formal_warmup_but_skips_duplicate_profile_warmup(
             )
         ),
     )
-    monkeypatch.setattr(
-        client, "summarize_extend", lambda ranks, scenario: {"categories": {}}
-    )
+    if case:
+        prefix, extend = (16, 4088) if case == "p300k-6k" else (0, 16)
+        monkeypatch.setitem(client.PREFILL, case, (prefix, extend, 8))
+    else:
+        monkeypatch.setattr(
+            client, "summarize_extend", lambda ranks, scenario: {"categories": {}}
+        )
+    measured = client.case_scenario(scenario, case)
     inputs = tmp_path / "inputs.json"
     inputs.write_text(
         json.dumps(
@@ -487,6 +506,48 @@ def test_prefill_keeps_formal_warmup_but_skips_duplicate_profile_warmup(
                 }
             )
         controls.append(url)
+        if case and json.get("method") == "benchmark_end":
+            prefix = measured.prefix_tokens
+            # One complete middle chunk between the boundary and the tail.
+            sizes = [1, 2044, 2043] if prefix else [16]
+            end = prefix
+            steps = []
+            for i, size in enumerate(sizes):
+                start = end
+                end += size
+                row = {
+                    "stage": "encoder",
+                    "phase": "prefill",
+                    "requests": 1,
+                    "prompts": [prefix + measured.extend_tokens],
+                    "starts": [start],
+                    "ends": [end],
+                    "rows": size,
+                    "padded_rows": 2048,
+                    **client.token_counts([start], [end], prefix),
+                }
+                steps.append(
+                    {
+                        "stages": [row],
+                        "start_ns": 10 * i,
+                        "observed_ns": 10 * i + 5,
+                        "observation": "native_output_consumption",
+                        "output_path": "test",
+                    }
+                )
+            return response(
+                {
+                    "results": [
+                        {
+                            "rank": r,
+                            "hostname": "node",
+                            "scenario": measured.to_dict(),
+                            "steps": steps,
+                        }
+                        for r in range(8)
+                    ]
+                }
+            )
         return response(
             {
                 "results": [
@@ -496,7 +557,11 @@ def test_prefill_keeps_formal_warmup_but_skips_duplicate_profile_warmup(
         )
 
     def metrics(*args, **kwargs):
-        hits = sum(16 for r in requests if len(r["prompt"]) == 32)
+        hits = sum(
+            measured.prefix_tokens
+            for r in requests
+            if len(r["prompt"]) == measured.prefix_tokens + measured.extend_tokens
+        )
         return SimpleNamespace(
             raise_for_status=lambda: None,
             text=(
@@ -516,9 +581,10 @@ def test_prefill_keeps_formal_warmup_but_skips_duplicate_profile_warmup(
             "--out",
             str(out),
             *(["--profile-only"] if profile_only else []),
+            *(["--case", case] if case else []),
         ]
     )
-    assert len(requests) == 16 * waves
+    assert len(requests) == (16 if measured.prefix_tokens else 8) * waves
     assert sum(url.endswith("/reset_prefix_cache") for url in controls) == waves
     assert sum(url.endswith("/start_profile") for url in controls) == int(profile_only)
     assert sum(url.endswith("/stop_profile") for url in controls) == int(profile_only)
@@ -573,3 +639,99 @@ def test_ci_long_tail_uses_the_anchor_pool_on_each_rank():
     ]
     assert DECODE["d96-n30"] == DECODE["mix-47plus1-600k"][:30]
     assert DECODE["d96-n16"] == DECODE["d96-n30"][:16]
+
+
+def test_short_prefill_times_all_packed_steps_across_ranks():
+    import bench_cached_extend as client
+
+    scenario = client.case_scenario(client.SCENARIO, "p128-c128")
+    ranks = []
+    for rank in range(8):
+        steps = [
+            {
+                "start_ns": (start + rank) * 1_000_000,
+                "observed_ns": (end + rank) * 1_000_000,
+                "observation": "native_output_consumption",
+                "stages": [
+                    {
+                        "stage": "encoder",
+                        "rows": rows,
+                        "padded_rows": 2048,
+                        "requests": requests,
+                        "prompts": [128] * requests,
+                    }
+                ],
+            }
+            for start, end, rows, requests in [(0, 100, 1984, 16), (110, 200, 64, 1)]
+        ]
+        steps.append({"stages": [], "observed_ns": 999_000_000})
+        ranks.append(
+            {
+                "rank": rank,
+                "hostname": "node",
+                "scenario": scenario.to_dict(),
+                "steps": steps,
+            }
+        )
+    assert client.summarize_prefill(ranks, scenario)["host_batch_ms"] == 207
+    ranks[0]["steps"][1]["stages"][0]["rows"] -= 1
+    with pytest.raises(ValueError, match="packing"):
+        client.summarize_prefill(ranks, scenario)
+
+
+def test_decode_case_manifest_keeps_rank_local_sources(tmp_path, monkeypatch):
+    from array import array
+    from hashlib import sha256
+
+    import bench_decode as client
+
+    case = "mix-47plus1-600k"
+    monkeypatch.setitem(client.DECODE, case, [(1, 5), (0, 2)])
+    inputs = tmp_path / "input.json"
+    rows = [[i, i + 100] for i in range(32)]
+    inputs.write_text(
+        json.dumps(
+            {
+                "prompts": rows,
+                "prime_suffix": [[99, 100]] * 32,
+                "manifest": {},
+            }
+        )
+    )
+    log = tmp_path / "server.log"
+    log.touch()
+    out = tmp_path / "result"
+
+    def offline(*args, **kwargs):
+        raise ConnectionError("server offline")
+
+    monkeypatch.setattr(client.requests, "get", offline)
+    with pytest.raises(ConnectionError, match="server offline"):
+        client.client_main(
+            [
+                "--scenario",
+                "decode_dp16",
+                "--case",
+                case,
+                "--reuse-prefix",
+                "--input",
+                str(inputs),
+                "--out",
+                str(out),
+                "--server-log",
+                str(log),
+            ]
+        )
+    sources = json.loads((out / "manifest.json").read_text())["inputs"]
+    for rank in range(16):
+        long_row = rows[16 + rank]
+        assert sources[rank] == {
+            "rank": rank,
+            "slot": 0,
+            "source_row": 16 + rank,
+            "length": 5,
+            "sha256": sha256(
+                array("i", long_row * 2 + long_row[:1]).tobytes()
+            ).hexdigest(),
+        }
+        assert sources[16 + rank]["source_row"] == rank

@@ -34,7 +34,14 @@ For decode, the pod manifest supplies `HEAD_HOST`, `JOB_COMPLETION_INDEX`
 
 [cases.py](cases.py) defines the workload sizes, rank-local source slots and
 execution order. Both full suites begin and end with the frozen anchor. CI
-runs it once.
+runs it once. The prefill sweep admits up to 16 requests per rank. Its anchor
+defaults to five formal rounds and additional cases run at most three.
+For cached extend, CI takes the median of the per-round median host middle-chunk
+intervals. Estimated new tokens/s/chip equals effective new tokens per full
+chunk across all ranks divided by that interval in seconds and the chip count.
+For uncached C128, CI reports the median worker batch time from the earliest
+prefill dispatch to the last observed prefill output across all eight ranks,
+including every packed step. Raw artifacts also retain client end-to-end timing.
 
 | Family | Full coverage between anchors |
 | --- | --- |

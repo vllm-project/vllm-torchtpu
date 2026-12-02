@@ -138,8 +138,10 @@ for path in summaries:
         }
         for category, values in report["categories"].items()
     }
-    if "e2e" in report:
-        metrics["e2e"] = {k: v for k, v in report["e2e"].items() if not isinstance(v, list)}
+    if "host_batch_ms" in report:
+        metrics = {"host_batch_ms": report["host_batch_ms"]}
+    elif "middle_chunk" in report:
+        metrics = {"middle_chunk": report["middle_chunk"]}
     print(f"DSV41_BENCHMARK_SUMMARY {path.parent.name}/{path.name}")
     print(json.dumps(metrics, indent=2))
 PY_SUMMARY

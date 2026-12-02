@@ -68,7 +68,11 @@ def write_result(root, scenario, dp_size=8):
                 **metric,
             },
             categories={
-                "encoder_middle": metric,
+                "encoder_middle": {
+                    "effective_tokens": 1600,
+                    "steps": 2,
+                    "median_step_ms": 800_000 / rate,
+                },
                 "decode": dict(
                     global_tokens_s=200,
                     per_physical_chip_tokens_s=200 / spec["physical_chips"],
@@ -263,3 +267,46 @@ def test_decode_check_requires_audited_sweep_case(tmp_path):
     path.write_text(json.dumps(audit))
     with pytest.raises(ValueError, match="Missing audited rounds"):
         summary.render_summary(root, "abc")
+
+
+def test_prefill_sweep_reports_host_times(tmp_path):
+    write_result(tmp_path, "encoder_extend")
+    path = tmp_path / "manifest.json"
+    manifest = json.loads(path.read_text())
+    manifest["cases"] = {"01-long": "p300k-6k", "02-short": "p128-c128"}
+    path.write_text(json.dumps(manifest))
+    for directory, case in manifest["cases"].items():
+        out = tmp_path / directory
+        out.mkdir()
+        prefix = 307200 if case == "p300k-6k" else 0
+        (out / "manifest.json").write_text(
+            json.dumps(
+                {
+                    "rounds": 1,
+                    "case": case,
+                    "scenario": {"prefix_tokens": prefix},
+                }
+            )
+        )
+        (out / "client-timing.json").write_text('{"seconds": 30}')
+        report = (
+            {"host_batch_ms": 225.75}
+            if prefix == 0
+            else {
+                "categories": {
+                    "encoder_middle": {
+                        "median_step_ms": 50,
+                        "effective_tokens": 32704,
+                        "steps": 2,
+                        "per_physical_chip_tokens_s": 1,
+                    }
+                },
+            }
+        )
+        (out / "round-1-summary.json").write_text(json.dumps(report))
+    text = summary.render_summary(tmp_path, "abc")
+    assert (
+        "p300k-6k: 50.000 ms/middle chunk (host), 81,760 estimated new tok/s/chip"
+        in text
+    )
+    assert "p128-c128: 225.750 ms/batch (host, all prefill steps)" in text
