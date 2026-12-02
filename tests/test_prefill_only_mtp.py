@@ -25,7 +25,9 @@ the enable rule is evaluated on the real parallel config as if the config
 named an MTP draft (``_with_mtp_draft``).
 """
 
+import ast
 import copy
+import inspect
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -62,6 +64,7 @@ from vllm_torchtpu.core.pp_chunk_scheduler import (
 )
 from vllm_torchtpu.core.tpu_scheduler import TpuDpScheduler
 from vllm_torchtpu.platforms import tpu_platform
+from vllm_torchtpu.runner import tpu_runner
 
 BLOCK_SIZE = 16
 EOS_TOKEN_ID = 127
@@ -83,9 +86,19 @@ def tiny_model(tmp_path_factory: pytest.TempPathFactory) -> str:
     return str(model_dir)
 
 
+@pytest.fixture(scope="module")
+def registry_applied(tiny_model):
+    """The cut as production installs it, with no patching here: building a
+    VllmConfig runs the platform's config check, which applies the patch
+    registry's platform-activation patches once per process, this one
+    included. Patching or restoring Scheduler.__init__ in this module would
+    also add or strip the registry's other wrappers."""
+    _config(tiny_model)
+    assert Scheduler.__dict__.get("_tpu_prompt_end_cut_patch") is True
+
+
 @pytest.fixture(autouse=True)
-def mtp_draft(monkeypatch):
-    cut.patch_prompt_end_cut()
+def mtp_draft(monkeypatch, registry_applied):
     monkeypatch.setattr(cut, "prefill_only_mtp", _with_mtp_draft)
 
 
@@ -203,7 +216,8 @@ def _cache_prompt(scheduler: Scheduler, prompt: list[int]) -> list[int]:
 
 def _last_prompt_token_step(scheduler: Scheduler):
     shared = list(range(10, 58))
-    _cache_prompt(scheduler, shared)
+    # One step: the cut leaves a whole prefill chunk alone.
+    assert _cache_prompt(scheduler, shared) == [48]
     last = _request("last", [*shared, 99])
     scheduler.add_request(last)
     out = scheduler.schedule()
@@ -216,25 +230,73 @@ def _last_prompt_token_step(scheduler: Scheduler):
     "pp,pcp,method,expected",
     [
         (2, 1, "mtp", True),  # A pipeline producer.
+        (4, 1, "mtp", True),
         (1, 2, "mtp", True),  # A context-parallel producer.
         (2, 2, "mtp", True),
         (1, 1, "mtp", False),  # Verifies its drafts.
-        (2, 1, None, False),  # No draft.
+        (4, 1, None, False),  # No draft.
+        (1, 1, None, False),
         (1, 2, "eagle3", False),
     ],
 )
-def test_prefill_only_mtp_is_the_runners_rule(pp, pcp, method, expected):
-    from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
-
+def test_prefill_only_mtp(pp, pcp, method, expected):
     parallel = SimpleNamespace(
         pipeline_parallel_size=pp, prefill_context_parallel_size=pcp
     )
     spec = None if method is None else SimpleNamespace(method=method)
     config = SimpleNamespace(parallel_config=parallel, speculative_config=spec)
     assert _real_prefill_only_mtp(config) is expected
-    assert TPUModelRunner._prefill_only_mtp(parallel, pcp > 1, method == "mtp") is (
-        expected
-    )
+
+
+def _flag_writes(tree: ast.AST):
+    """Every write to ``_mtp_prefill_only`` in ``tree``: ``(node, value)``.
+
+    Covers ``=`` (including tuple targets), annotated and augmented
+    assignment, and ``setattr`` / ``__setattr__`` calls naming the flag.
+    """
+
+    def names(target):
+        if isinstance(target, (ast.Tuple, ast.List)):
+            for element in target.elts:
+                yield from names(element)
+        elif isinstance(target, ast.Attribute):
+            yield target.attr
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            targets, value = node.targets, node.value
+        elif isinstance(node, (ast.AnnAssign, ast.AugAssign)):
+            targets, value = [node.target], node.value
+        elif isinstance(node, ast.Call):
+            func = node.func
+            name = func.id if isinstance(func, ast.Name) else getattr(func, "attr", "")
+            if name in ("setattr", "__setattr__") and any(
+                isinstance(arg, ast.Constant) and arg.value == "_mtp_prefill_only"
+                for arg in node.args
+            ):
+                yield node, None
+            continue
+        else:
+            continue
+        if any(n == "_mtp_prefill_only" for t in targets for n in names(t)):
+            yield node, value
+
+
+def test_the_runner_reads_this_rule():
+    # One rule for the runner's refusal and the scheduler's cut: the runner
+    # keeps no copy of its own and sets its flag only from this function.
+    # (tpu_runner is imported with this module, before the fixture swaps the
+    # rule, so its binding is the real function.)
+    assert tpu_runner.prefill_only_mtp is _real_prefill_only_mtp
+    assert not hasattr(tpu_runner.TPUModelRunner, "_prefill_only_mtp")
+    writes = list(_flag_writes(ast.parse(inspect.getsource(tpu_runner))))
+    assert writes
+    for node, value in writes:
+        source = ast.unparse(node)
+        assert isinstance(node, ast.Assign), source
+        assert isinstance(value, ast.Call), source
+        assert isinstance(value.func, ast.Name), source
+        assert value.func.id == "prefill_only_mtp", source
 
 
 @pytest.mark.parametrize(
@@ -327,3 +389,55 @@ def test_the_cut_is_installed_before_any_engine_core_builds_a_scheduler():
         if p.target == "vllm_torchtpu.core.prefill_only_mtp:patch_prompt_end_cut"
     )
     assert {"platform_activation", "engine_core"} <= set(entry.stages)
+
+
+def _past_prompt_request(num_outputs: int, num_computed: int) -> Request:
+    request = _request("r", list(range(10, 59)))
+    for token in range(num_outputs):
+        request.append_output_token_ids(100 + token)
+    request.num_computed_tokens = num_computed
+    return request
+
+
+@pytest.mark.parametrize(
+    "num_outputs,num_computed",
+    [(1, 49), (0, 49)],
+    # A decode step, and an async step whose sampled token is still a
+    # placeholder (num_computed_tokens == num_tokens).
+    ids=["decode", "async-placeholder"],
+)
+def test_a_request_past_its_prompt_is_passed_through(
+    tiny_model, num_outputs, num_computed
+):
+    scheduler = _scheduler(Scheduler, _config(tiny_model, pp=2))
+    request = _past_prompt_request(num_outputs, num_computed)
+    # One token plus one draft row, as vLLM schedules a decode step.
+    assert scheduler._mamba_block_aligned_split(request, 2) == 2
+
+
+def test_a_resumed_request_is_in_its_prefill_until_its_last_token(tiny_model):
+    # A preempted request replays its output tokens as prompt: vLLM's prefill
+    # end is num_tokens - 1, past num_prompt_tokens.
+    scheduler = _scheduler(Scheduler, _config(tiny_model, pp=2))
+    request = _past_prompt_request(num_outputs=3, num_computed=50)
+    assert (request.num_prompt_tokens, request.num_tokens) == (49, 52)
+    assert scheduler._mamba_block_aligned_split(request, 5) == 2
+    request.num_computed_tokens = 51
+    assert scheduler._mamba_block_aligned_split(request, 2) == 2
+
+
+def test_the_cut_hands_the_schedulers_split_both_offsets(tiny_model):
+    scheduler = _scheduler(Scheduler, _config(tiny_model))
+    calls = []
+
+    def own_split(request, num_new_tokens, local=0, external=0):
+        calls.append((num_new_tokens, local, external))
+        return num_new_tokens
+
+    scheduler._mamba_block_aligned_split = own_split
+    scheduler.need_mamba_block_aligned_split = True
+    cut.install_prompt_end_cut(scheduler)
+    request = _request("r", list(range(10, 59)))
+    # 32 tokens hit locally and 16 load externally: one prompt token left.
+    assert scheduler._mamba_block_aligned_split(request, 9, 32, 16) == 1
+    assert calls == [(1, 32, 16)]

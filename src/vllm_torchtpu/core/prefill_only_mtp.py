@@ -15,26 +15,26 @@
 
 An engine with prefill context parallelism or more than one pipeline stage
 runs MTP over prompt chunks only and never verifies a draft
-(``TPUModelRunner._prefill_only_mtp``). Its runner refuses any step that
-schedules a request past its prompt.
+(``prefill_only_mtp``, the rule the runner reads too). Its runner refuses
+any step that schedules a request past its prompt.
 
-vLLM's waiting loop pads a request that has one prompt token left after a
-prefix hit to ``1 + num_spec_tokens`` rows of a verify step, with
-placeholder drafts (``Scheduler.schedule``, vllm v0.34.0
-``vllm/v1/core/sched/scheduler.py:1358-1380``). On a prefill-only MTP
-engine that padded row reaches the runner's refusal. vLLM drops the padding
-itself when ``_mamba_block_aligned_split`` returns any other chunk size
-(``:1400-1420``), and that split is the only point between the padding and
-the slot allocation that a scheduler can override. So on these engines
-every scheduler gets a split that first ends a prefill chunk at the prompt
-end, then runs the scheduler's own split if vLLM would have called it. The
-request is scheduled as its one prompt token with no draft rows. Nothing
-else changes: a prefill chunk never has more new tokens than prompt left,
-and a request past its prompt is passed through untouched.
+vLLM's waiting loop in ``Scheduler.schedule()`` (vLLM 0.34) pads a request
+that has one prompt token left after a prefix hit to
+``1 + num_spec_tokens`` rows of a verify step, with placeholder drafts. On
+a prefill-only MTP engine that padded row reaches the runner's refusal.
+The same loop drops the padding itself when ``_mamba_block_aligned_split``
+returns any other chunk size, and that split is the only point between the
+padding and the slot allocation that a scheduler can override. So on these
+engines every scheduler gets a split that first ends a prefill chunk at the
+prompt end, then runs the scheduler's own split if vLLM would have called
+it. The request is scheduled as its one prompt token with no draft rows.
+Nothing else changes: a prefill chunk never has more new tokens than prompt
+left, and a request past its prompt is passed through untouched.
 
 ``TpuPipelineChunkScheduler`` is left alone. It routes every request through
 the split itself and records the Mamba flag after ``Scheduler.__init__``
-returns, so it carries the same cut inside its own split.
+returns, so forcing the flag from inside ``Scheduler.__init__`` would change
+its split. It gets the same cut inside its own split from #3974.
 """
 
 from collections.abc import Callable
@@ -53,11 +53,14 @@ logger = init_logger(__name__)
 
 
 def prefill_only_mtp(vllm_config: "VllmConfig") -> bool:
-    """Whether the engine runs MTP over prompts only and never verifies.
+    """Whether MTP runs over prefill chunks only, never verifying.
 
-    The rule of ``TPUModelRunner._prefill_only_mtp``, read from the config
-    the scheduler is built with: an MTP draft with prefill context
-    parallelism or more than one pipeline stage.
+    A context-parallel or pipeline-parallel producer drafts to fill the
+    draft layer's KV for a decode peer, so the decode/verify programs are
+    never compiled or warmed (``TPUModelRunner._warmup_mtp_prefill``). The
+    runner refuses any step past a request's prompt on such an engine, and
+    ``patch_prompt_end_cut`` installs the cut on its scheduler; both read
+    this rule.
     """
     spec = vllm_config.speculative_config
     parallel = vllm_config.parallel_config
