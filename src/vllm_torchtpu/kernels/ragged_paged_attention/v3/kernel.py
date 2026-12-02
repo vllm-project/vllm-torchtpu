@@ -1645,6 +1645,38 @@ def _ragged_paged_attention_kernel_loop(
                                 skip_kv_mask=skip_kv_mask,
                                 mask_last_chunk=not skip_kv_mask,
                             )
+                elif (
+                    case == RpaCase.PREFILL
+                    and bq_all_ref is None
+                    and static_q_len is not None
+                    and 2 <= static_q_len <= 8
+                    and sliding_window is None
+                    and soft_cap is None
+                    and q_scale is None
+                    and 2 <= bkv_sz // bkv_csz <= 16
+                ):
+                    unmasked_loops = jnp.clip(
+                        (
+                            (processed_q_len if use_causal_mask else effective_kv_len)
+                            - processed_kv_len
+                        )
+                        // bkv_csz,
+                        0,
+                        num_loops,
+                    )
+                    for n_u in range(1, bkv_sz // bkv_csz + 1):
+
+                        @pl.when(unmasked_loops == n_u)
+                        def _prefill_unmasked_bkv(n_u=n_u):
+                            attention_loop(
+                                range(n_u),
+                                use_causal_mask=False,
+                                skip_kv_mask=True,
+                            )
+
+                    pl.loop(unmasked_loops, num_loops, unroll=False)(
+                        lambda idx: attention_loop((idx,))
+                    )
                 else:
                     unmasked_loops = jnp.clip(
                         (
