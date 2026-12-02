@@ -59,7 +59,16 @@ class ModelInputSnapshot:
 
 
 class ModelAdapter(abc.ABC):
-    """Model-owned runner extension; subclass it to opt in."""
+    """Model-owned runner extension; subclass it to opt in.
+
+    Attributes:
+        supports_pipeline_parallel: Set True on subclasses that support
+            pipeline parallelism (`pipeline_parallel_size > 1`), including
+            handling `through_handoff=True` in `dummy_run` and binding draft
+            layers only on the last pipeline stage.
+    """
+
+    supports_pipeline_parallel: bool = False
 
     @abc.abstractmethod
     def bind_model(self, model: torch.nn.Module) -> None:
@@ -81,8 +90,13 @@ class ModelAdapter(abc.ABC):
         profile_prefix: int | None = None,
         *,
         dp_lockstep: bool = False,
+        through_handoff: bool = False,
     ) -> float | None:
-        """The dummy/profile forward; returns the wall time in ms when profiling."""
+        """The dummy/profile forward; returns the wall time in ms when profiling.
+
+        The runner passes `through_handoff=True` only when
+        `supports_pipeline_parallel` is True, during pipeline hand-off warmup.
+        """
 
     @abc.abstractmethod
     def get_kv_cache_spec(self) -> dict[str, Any]:
