@@ -394,6 +394,17 @@ BOUND_COUNT = 6
 _PLE_GROUP = 8  # table rows one DMA fetches: whole (4-row) packed groups
 
 
+def head_embed_rows_supports(table_rows: int, head_dim: int, segment: int = 128):
+    """Whether ``head_embed_rows`` takes a UINT8 PLE table of this geometry: each
+    row's bytes span at most two segments, fetched in whole packed groups."""
+    alignment = math.gcd(head_dim, segment)
+    return (
+        head_dim + segment - alignment <= 2 * segment
+        and table_rows >= _PLE_GROUP
+        and table_rows % 4 == 0
+    )
+
+
 def head_embed_rows(
     table,
     embedding,
@@ -437,9 +448,8 @@ def head_embed_rows(
     segments_per_group = head_dim // alignment
     assert table.dtype == jnp.uint8 and embedding.dtype == jnp.bfloat16
     assert len(multipliers) == context_len + 1 and len(ends) == heads
-    assert head_dim + segment - alignment <= 2 * segment, (head_dim, segment)
-    assert table_rows >= _PLE_GROUP and table_rows % 4 == 0 and vocab % 2 == 0
-    assert token_count > 0
+    assert head_embed_rows_supports(table_rows, head_dim, segment), table.shape
+    assert vocab % 2 == 0 and token_count > 0, (vocab, token_count)
     hash_ids = functools.partial(
         _hash_ngram_ids,
         multipliers=multipliers,

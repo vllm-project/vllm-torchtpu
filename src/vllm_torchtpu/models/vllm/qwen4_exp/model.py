@@ -1072,6 +1072,7 @@ class Qwen4ExpBackbone(nn.Module):
         if (
             len(ples) == 1
             and storage.has_head_embed_rows
+            and emb.weight.shape[0] % 2 == 0  # whole packed BF16 row pairs
             and type(emb.quant_method) is UnquantizedEmbeddingMethod
             and all(isinstance(b, torch.Tensor) for b in bounds)
         ):

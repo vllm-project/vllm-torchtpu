@@ -163,7 +163,13 @@ class Qwen4ExpPooledPLE(Qwen4ExpPLELayer):
             )
             # VLLM_TPU_MK_PLE_FUSED_LAYER: the gate (VLLM_TPU_PLE_FUSED_GATE's
             # dot), conv norm, conv and residual add in the conv's call.
-            if envs.VLLM_TPU_MK_PLE_FUSED_LAYER and self.gate_dot is not None:
+            # One epsilon serves the query and conv norms in that call.
+            eps = {n.variance_epsilon for n in (self.norm_query, self.norm_conv)}
+            if (
+                envs.VLLM_TPU_MK_PLE_FUSED_LAYER
+                and self.gate_dot is not None
+                and len(eps) == 1
+            ):
                 self._uniform_layer = build_pooled_ple_uniform_op(
                     self.conv_dilation,
                     self.conv_state_len,

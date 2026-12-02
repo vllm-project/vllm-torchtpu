@@ -13,7 +13,7 @@ from vllm.models.qwen4_exp.common.ngram_embedding import Qwen4ExpPLEEmbeddingMet
 from vllm.models.qwen4_exp.common.ple import compute_ple_shard_overlap
 
 from vllm_torchtpu import envs
-from vllm_torchtpu.kernels.qwen4_exp.ple import head_window
+from vllm_torchtpu.kernels.qwen4_exp.ple import head_embed_rows_supports, head_window
 from vllm_torchtpu.layers.adapter.custom_ops.ple_op import (
     build_decode_op,
     build_head_embed_rows_op,
@@ -199,6 +199,7 @@ class ResidentPLETable(Qwen4ExpPLETable):
             )
             if envs.VLLM_TPU_MK_HEAD_EMBED_ROWS
             and self.storage_dtype == torch.float8_e4m3fn
+            and head_embed_rows_supports(self.table.shape[0], self.embedding_dim)
             and head_window(self._head_rows, self.shard_indices.num_org_elements)
             is not None
             else None
