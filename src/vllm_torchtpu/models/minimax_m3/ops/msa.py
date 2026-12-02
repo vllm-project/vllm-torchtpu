@@ -1011,6 +1011,10 @@ def _get_msa_dcp_write_op(
         dcp_rank: jax.Array,
         q: jax.Array,
     ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+        if not head_major and msa_fp4.k29_glue("kvhm"):
+            msa_fp4.k29_route(
+                "kvhm", False, k.shape, "token-major write (reuse layer or T % replicas)"
+            )
         kv_cache, index_cache, scale_cache = msa_dcp.msa_write_dcp(
             k,
             v,
@@ -1043,6 +1047,7 @@ def _get_msa_dcp_write_op(
         dcp_rank: jax.Array,
         q: jax.Array,
     ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+        msa_fp4.k29_route("kvhm", True, kvq.shape)
         k, v, _ = split_head_major_kv(kvq)
         return _write_fp4_jax(
             k,
