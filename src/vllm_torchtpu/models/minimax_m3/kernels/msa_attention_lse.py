@@ -2123,6 +2123,17 @@ def _pair_loop(
     def wait(group_id):
         slot = group_id % ring
         count = work_count_ref[group_id]
+        if _probe_nowait():  # probe: never wait (racy, wrong output)
+            return
+        if decode_wait_loop():  # one page-sized wait per page, in a loop
+
+            def one_page(g, carry):
+                for copy in copies(slot, slot, 0, 0, 1):
+                    copy.wait()
+                return carry
+
+            jax.lax.fori_loop(0, count, one_page, 0)
+            return
         n = 1
         while n <= pages_per_step:
             for copy in copies(slot, slot, 0, 0, n):
@@ -3267,6 +3278,23 @@ def decode_rows_ahead() -> int:
     this many groups before the group starts its page copies (`_pair_loop`;
     the row ring grows to ``ahead + 2`` slots). Same bits."""
     return max(2, int(os.environ.get(DECODE_ROWS_AHEAD_ENV, "2") or 2))
+
+
+DECODE_WAIT_LOOP_ENV = "TPU_MINIMAX_M3_MSA_DECODE_WAIT_LOOP"
+
+
+def decode_wait_loop() -> bool:
+    """`TPU_MINIMAX_M3_MSA_DECODE_WAIT_LOOP=1` (read when the kernel is traced,
+    default off): ``pair`` decode calls wait for a group's pages with one
+    page-sized wait per page in a loop instead of one predicated wait per
+    set bit of the page count (12 predicated waits a group). Same bits."""
+    return _env_flag(DECODE_WAIT_LOOP_ENV)
+
+
+def _probe_nowait() -> bool:
+    """Timing probe (bench only, racy, WRONG output): TPU_MINIMAX_M3_MSA_PROBE_NOWAIT=1
+    makes ``pair`` calls never wait for their page copies."""
+    return os.environ.get("TPU_MINIMAX_M3_MSA_PROBE_NOWAIT", "0") == "1"
 
 
 def _probe_norows() -> bool:
