@@ -446,7 +446,13 @@ def validate_config(cfg):
         raise ValueError(
             "Qwen4Exp QSA requires integral query/KV head sharding or replication"
         )
-    rotary_dim = int(t.head_dim * t.partial_rotary_factor)
+    rope_params = getattr(t, "rope_parameters", None)
+    partial_rotary_factor = (
+        rope_params["partial_rotary_factor"]
+        if isinstance(rope_params, dict) and "partial_rotary_factor" in rope_params
+        else t.partial_rotary_factor
+    )
+    rotary_dim = int(t.head_dim * partial_rotary_factor)
     theta = t.rope_parameters["rope_theta"]
     if (
         t.indexer_kv_heads != 1
