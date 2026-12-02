@@ -615,7 +615,13 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
             return moe_tp_dense.fused_moe(layer, kwargs, logical_ids)
 
         native = moe_redundant.native_experts(layer)
-        return fused_moe_gmm(**kwargs, native_experts=native)
+        from vllm_torchtpu.layers.adapter.dense_fp4_dual import dual_operands
+
+        # TPU_MOE_DUAL_LAYOUT_MAX_TOKENS: the TP-sliced copy, when armed.
+        tp_experts = dual_operands(layer)
+        if tp_experts is None:
+            return fused_moe_gmm(**kwargs, native_experts=native)
+        return fused_moe_gmm(**kwargs, native_experts=native, tp_experts=tp_experts)
 
     def _gmm_route(
         self, layer: TpuRoutedExperts, x: torch.Tensor, router_logits: torch.Tensor

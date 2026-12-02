@@ -145,6 +145,8 @@ if TYPE_CHECKING:
     TPU_TP_PALLAS_ALL_REDUCE_RH_PARTS: int = 2
     TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS: int = 0
     TPU_MOE_TC_COMBINE: bool = False
+    TPU_MOE_PAIR_COMBINE: bool = False
+    TPU_MOE_DUAL_LAYOUT_MAX_TOKENS: int = 0
     TPU_MOE_TC_COMBINE_PIECES: int = 1
     RAGGED_GATHER_REDUCE_VERSION: str = "v2"
     TPU_MOE_TC_COMBINE_MIN_TOKENS: int = 0
@@ -1395,6 +1397,20 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (kernels/megablox/tc_combine.py) instead of the SparseCore
     # gather-reduce, where its shape admits it.
     "TPU_MOE_TC_COMBINE": env_bool("TPU_MOE_TC_COMBINE"),
+    # Non-EP (TP-sliced experts) MoE combine of prefill-sized top-4 batches
+    # (>= 1024 tokens) by routed-row pairs on the TensorCore
+    # (kernels/megablox/pair_combine.py) instead of the SparseCore
+    # gather-reduce, where its shape admits it. TPU_MOE_TC_COMBINE_PIECES
+    # splits it in row pieces too.
+    "TPU_MOE_PAIR_COMBINE": env_bool("TPU_MOE_PAIR_COMBINE"),
+    # EP MoE layers with NVFP4 experts on the GMM path also keep a TP-sliced
+    # copy of every routed expert (layers/adapter/dense_fp4_dual.py), built
+    # after load by an all-to-all (the routed experts' HBM a second time);
+    # steps of up to this many tokens run the dense fp4 kernel on it
+    # (fused_moe_gmm.fused_moe_func). Fixed at import. 0 (default) disables it.
+    "TPU_MOE_DUAL_LAYOUT_MAX_TOKENS": env_nonnegative_int(
+        "TPU_MOE_DUAL_LAYOUT_MAX_TOKENS", 0
+    ),
     # TPU_MOE_TC_COMBINE on steps of at least 4096 tokens: combine the tokens
     # in this many consecutive row pieces (one kernel call each, without the
     # out-of-order gather fallback), so a consumer of the first piece (an SP

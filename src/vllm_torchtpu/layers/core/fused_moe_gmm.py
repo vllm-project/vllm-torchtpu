@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import functools
+from typing import NamedTuple
 
 import jax
 from jax import numpy as jnp
@@ -28,6 +29,7 @@ from vllm_torchtpu.kernels.experimental.moe_dense_expert_fp4 import (
     can_use_dense_expert_fp4,
     dense_expert_moe_fp4,
 )
+from vllm_torchtpu.kernels.megablox import pair_combine
 from vllm_torchtpu.kernels.megablox import tc_combine as tc_combine_mod
 from vllm_torchtpu.kernels.megablox.gmm_v2 import (
     get_packing_factor,
@@ -117,6 +119,9 @@ _ONEHOT_AUTO_CAP = 512
 # Fixed at import, like the other MoE algorithm selectors.
 _DENSE_EXPERT_THRESHOLD = envs.TPU_MOE_DENSE_EXPERT_THRESHOLD
 _DENSE_FP4_MAX_TOKENS = envs.TPU_MOE_DENSE_FP4_MAX_TOKENS
+# Fixed at import: steps of up to this many tokens run the dense fp4 kernel on
+# the dual layout's TP-sliced experts when the op passes them.
+_DUAL_LAYOUT_MAX_TOKENS = envs.TPU_MOE_DUAL_LAYOUT_MAX_TOKENS
 # Fixed at import (from r15-merge): steps above _DENSE_FP4_MAX_TOKENS and up
 # to this many tokens run the dense fp4 kernel on each expert's own routes
 # (sparse rows) instead of sort + permute + GMM + combine. 0 = off.
@@ -189,6 +194,76 @@ def unpack_fp4_to_e2m1(w_packed: jax.Array) -> jax.Array:
     fp4 = jax.lax.bitcast_convert_type(w_packed, jnp.float4_e2m1fn)
     fp4 = fp4.reshape(*w_packed.shape[:-1], -1)  # [..., N, K]
     return jnp.swapaxes(fp4, -1, -2)  # [..., K, N]
+
+
+class TpSlicedExperts(NamedTuple):
+    """Rank r's TP slice of every routed expert (TPU_MOE_DUAL_LAYOUT_MAX_TOKENS):
+    intermediate columns [r * i / R, (r + 1) * i / R) of each expert's gate,
+    up and down, in the K-major fp4 layout and per-128-row f32 block scales of
+    the EP weights (`fused_moe_func`'s dual layout)."""
+
+    w1: jax.Array  # [E, h, 2 * i / R] fp4: [gate | up]
+    w2: jax.Array  # [E, i / R, h] fp4
+    s1: jax.Array  # [E, h / 128, 1, 2 * i / R] f32
+    s2: jax.Array  # [E, i / 128 / R, 1, h] f32
+
+
+def _fp4_to_words(w: jax.Array) -> jax.Array:
+    """fp4 [..., n] -> int32 [..., n / 8]: collectives take no 4-bit type."""
+    pairs = w.reshape(*w.shape[:-1], -1, 2)
+    octets = jax.lax.bitcast_convert_type(pairs, jnp.uint8)
+    quads = octets.reshape(*w.shape[:-1], -1, 4)
+    return jax.lax.bitcast_convert_type(quads, jnp.int32)
+
+
+def _words_to_fp4(words: jax.Array) -> jax.Array:
+    """Inverse of `_fp4_to_words`."""
+    octets = jax.lax.bitcast_convert_type(words, jnp.uint8)
+    fp4 = jax.lax.bitcast_convert_type(
+        octets.reshape(*words.shape[:-1], -1), jnp.float4_e2m1fn
+    )
+    return fp4.reshape(*words.shape[:-1], -1)
+
+
+def tp_slice_sends(
+    w1: jax.Array, w2: jax.Array, s1: jax.Array, s2: jax.Array, num_ranks: int
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    """An EP rank's routed experts ([E_local, h, 2i] fp4 [gate | up], [E_local,
+    i, h] fp4 and their [.., K/128, 1, N] f32 scales) cut into `num_ranks`
+    TP slices of the intermediate dim, destination-major: rows [q * E_local,
+    (q + 1) * E_local) of each result are rank q's slice of this rank's
+    experts, ready for an all-to-all; fp4 travels as int32 words."""
+    e, h, two_i = w1.shape
+    i_r = two_i // 2 // num_ranks
+    blocks = i_r // 128
+
+    def by_rank(v, axis, width):
+        # [.., i, ..] -> [R, .., i / R, ..] with the rank axis leading.
+        v = v.reshape(*v.shape[:axis], num_ranks, width, *v.shape[axis + 1 :])
+        return jnp.moveaxis(v, axis, 0)
+
+    def gate_up(v):  # [E, .., 2i] -> [R, E, .., 2i / R], [gate | up] per rank
+        v = v.reshape(*v.shape[:-1], 2, num_ranks, i_r)
+        v = jnp.moveaxis(v, -2, 0)
+        return v.reshape(*v.shape[:-2], 2 * i_r)
+
+    def flat(v):
+        return v.reshape(num_ranks * e, *v.shape[2:])
+
+    return (
+        flat(_fp4_to_words(gate_up(w1))),
+        flat(_fp4_to_words(by_rank(w2, 1, i_r))),
+        flat(gate_up(s1)),
+        flat(by_rank(s2, 1, blocks)),
+    )
+
+
+def tp_slices_from_received(
+    w1: jax.Array, w2: jax.Array, s1: jax.Array, s2: jax.Array
+) -> TpSlicedExperts:
+    """The all-to-all of `tp_slice_sends`' results (source-major, i.e. global
+    expert order under linear EP placement) as this rank's TpSlicedExperts."""
+    return TpSlicedExperts(_words_to_fp4(w1), _words_to_fp4(w2), s1, s2)
 
 
 def requant_unpack_kmajor(
@@ -737,6 +812,50 @@ def moe_gmm(
             preferred_element_type=x.dtype,
             rhs_quant_dtype=rhs_quant_dtype,
         )
+    if (
+        envs.TPU_MOE_PAIR_COMBINE
+        and not use_ep
+        and shared is None
+        and topk == _PAIR_COMBINE_TOPK
+        and num_tokens >= _PAIR_COMBINE_MIN_TOKENS
+        and pair_combine.supported(
+            num_tokens,
+            gmm2_res.shape[0],
+            gmm2_res.shape[1],
+            topk,
+            gmm2_res.dtype,
+            topk_weights_flat.dtype,
+        )
+    ):
+        # TPU_MOE_PAIR_COMBINE. TP-sliced experts: every expert is local, so a
+        # token's rows lie in every expert's range; the pair kernel DMAs each
+        # route's own row pair. Invalid routes read pair 0, and a valid row's
+        # pair can hold the first row past the GMM's valid prefix: zero the
+        # rows the GMM did not write among those so a zero weight cannot carry
+        # stale NaN.
+        rows = gmm2_res.shape[0]
+        computed = group_sizes.sum(dtype=jnp.int32)
+        for edge in (computed, jnp.maximum(computed, 1)):
+            row = jnp.minimum(edge, rows - 1)
+            unwritten = (edge >= computed) & (edge < rows)
+            gmm2_res = gmm2_res.at[row].set(
+                jnp.where(unwritten, 0, gmm2_res[row]).astype(gmm2_res.dtype)
+            )
+        pieces = _pair_combine_pieces(num_tokens, gmm2_res, topk, topk_weights_flat)
+        per = num_tokens // pieces
+        out = []
+        for i in range(pieces):
+            routes = slice(i * per * topk, (i + 1) * per * topk)
+            routed = pair_combine.pair_combine(
+                gmm2_res,
+                argsort_revert_indices[routes],
+                topk_weights_flat[routes],
+                valid_mask_flat[routes],
+                topk=topk,
+            )
+            # Per piece, so a piece's consumer need not wait for the rest.
+            out.append(routed.astype(x.dtype))
+        return out[0] if pieces == 1 else jnp.concatenate(out)
     # The destination-major kernel packs source indices into 20 bits and
     # processes 16-lane SparseCore tiles.
     use_local_ragged_combine = (
@@ -958,6 +1077,26 @@ def _combine_pieces(num_tokens: int, tc_args: tuple) -> int:
     return pieces
 
 
+# The pair combine's measured envelope (TPU_MOE_PAIR_COMBINE): MiniMax-M3's
+# top-4 routing on prefill-sized steps.
+_PAIR_COMBINE_TOPK = 4
+_PAIR_COMBINE_MIN_TOKENS = 1024
+
+
+def _pair_combine_pieces(
+    num_tokens: int, x: jax.Array, topk: int, weights: jax.Array
+) -> int:
+    """`_combine_pieces` for the pair combine (TPU_MOE_TC_COMBINE_PIECES):
+    each token's sum is its own, so the pieces' outputs equal one call's."""
+    pieces = envs.TPU_MOE_TC_COMBINE_PIECES
+    if pieces <= 1 or num_tokens < _COMBINE_PIECES_MIN_TOKENS or num_tokens % pieces:
+        return 1
+    ok = pair_combine.supported(
+        num_tokens // pieces, x.shape[0], x.shape[1], topk, x.dtype, weights.dtype
+    )
+    return pieces if ok else 1
+
+
 def _tc_shared_applies(
     num_tokens: int,
     hidden: int,
@@ -1021,8 +1160,16 @@ def fused_moe_func(
     shared_scale: jax.Array | None = None,
     shared_routed_scale: float = 1.0,
     native_experts: int | None = None,
+    tp_experts: "TpSlicedExperts | None" = None,
 ) -> jax.Array:
     """Run MoE with precomputed expert ids and weights.
+
+    ``tp_experts`` is the dual layout of EP weights (TPU_MOE_DUAL_LAYOUT_MAX_TOKENS,
+    layers/adapter/dense_fp4_dual.py): this rank's TP slice of every routed
+    expert. Steps of up to TPU_MOE_DUAL_LAYOUT_MAX_TOKENS tokens run the
+    dense fp4 kernel on it with the global ids (every rank streams the same
+    share of the touched experts, where EP leaves the busiest rank to set the
+    step time); the result is a per-rank partial like the EP one.
 
     ``native_experts``: under redundant experts (``moe_redundant``), the
     local experts before this rank's replica slots. Batches above the
@@ -1090,6 +1237,28 @@ def fused_moe_func(
     # TPU_MOE_TOPK_WEIGHTS_FLOAT32 is enabled) so the EP mask, GMM reduce,
     # and `where` propagate appropriately.
     topk_weights = topk_weights.astype(_get_topk_weights_dtype(hidden_states.dtype))
+
+    if (
+        tp_experts is not None
+        and use_ep
+        and 0 < num_tokens <= _DUAL_LAYOUT_MAX_TOKENS
+        and rhs_quant_dtype is None
+        and w1_bias is None
+        and w2_bias is None
+        and can_use_dense_expert_fp4(hidden_states, *tp_experts, activation=activation)
+    ):
+        # The TP-sliced copy holds every expert: global ids are local.
+        logger.info_once("Selected dense fp4 decode MoE on TP-sliced experts")
+        return _with_shared(
+            dense_expert_moe_fp4(
+                hidden_states,
+                *tp_experts,
+                topk_weights,
+                topk_ids,
+                activation=activation,
+            ),
+            shared,
+        )
 
     onehot_permute = (
         use_ep and use_sparse_core and num_tokens * topk <= onehot_moe_permute_threshold

@@ -25,6 +25,7 @@ from torch_tpu._internal import pallas
 
 import vllm_torchtpu.envs as envs
 from vllm_torchtpu.layers.core.fused_moe_gmm import (
+    TpSlicedExperts,
     fused_moe_func,
     quantize_to_native_fp4_kmajor,
     requant_unpack_kmajor,
@@ -160,6 +161,7 @@ def _build_fused_moe_custom_op(
     skip_padded_tokens: bool,
     rhs_quant_dtype=None,
     native_experts: int | None = None,
+    with_dual: bool = False,
 ):
     kernel_instance_id = _allocate_kernel_instance_id()
     op_name = f"pallas::fused_moe_kernel_{kernel_instance_id}"
@@ -176,7 +178,9 @@ def _build_fused_moe_custom_op(
     # rank compiles an identical program.
     # See fa8faaf5 for background on rank-uniform sharding in compiled Pallas graphs.
     wrapped_fn = functools.partial(
-        _fused_moe_plain_func,
+        # TPU_MOE_DUAL_LAYOUT_MAX_TOKENS: the op also takes the TP-sliced
+        # experts (dense_fp4_dual), four tensors after the routed operands.
+        _fused_moe_dual_func if with_dual else _fused_moe_plain_func,
         topk=topk,
         activation=activation,
         use_ep=use_ep,
@@ -203,7 +207,7 @@ def _build_fused_moe_custom_op(
         rhs_quant_dtype,
         skip_padded_tokens,
         native_experts,
-    )
+    ) + ((True,) if with_dual else ())
     _fused_moe_kernel_cache[cache_key] = fused_moe_kernel_impl
     return fused_moe_kernel_impl
 
@@ -216,6 +220,7 @@ def _get_fused_moe_custom_op(
     rhs_quant_dtype=None,
     skip_padded_tokens: bool | None = None,
     native_experts: int | None = None,
+    with_dual: bool = False,
 ):
     if skip_padded_tokens is None:
         skip_padded_tokens = envs.TPU_MOE_SKIP_PADDED_TOKENS
@@ -226,7 +231,7 @@ def _get_fused_moe_custom_op(
         rhs_quant_dtype,
         skip_padded_tokens,
         native_experts,
-    )
+    ) + ((True,) if with_dual else ())
     kernel = _fused_moe_kernel_cache.get(cache_key)
     if kernel is not None:
         return kernel
@@ -237,6 +242,7 @@ def _get_fused_moe_custom_op(
         rhs_quant_dtype=rhs_quant_dtype,
         skip_padded_tokens=skip_padded_tokens,
         native_experts=native_experts,
+        with_dual=with_dual,
     )
 
 
@@ -248,6 +254,7 @@ def prebuild_fused_moe_kernel(
     rhs_quant_dtype=None,
     skip_padded_tokens: bool | None = None,
     native_experts: int | None = None,
+    with_dual: bool = False,
 ) -> None:
     """Prebuild and cache fused MoE custom op outside compile-time tracing."""
     _get_fused_moe_custom_op(
@@ -257,6 +264,7 @@ def prebuild_fused_moe_kernel(
         rhs_quant_dtype=rhs_quant_dtype,
         skip_padded_tokens=skip_padded_tokens,
         native_experts=native_experts,
+        with_dual=with_dual,
     )
 
 
@@ -276,8 +284,13 @@ def fused_moe_gmm(
     rhs_quant_dtype=None,
     skip_padded_tokens: bool | None = None,
     native_experts: int | None = None,
+    tp_experts: tuple[torch.Tensor, ...] | None = None,
 ) -> torch.Tensor:
     """Fused MoE forward pass with precomputed routing.
+
+    ``tp_experts`` holds the dual layout's TP-sliced experts in
+    TpSlicedExperts' order (TPU_MOE_DUAL_LAYOUT_MAX_TOKENS, fused_moe_func);
+    None (default) keeps the plain op.
 
     ``experts_start`` is the first global expert id owned by this shard under
     linear EP placement (or ``None`` for non-EP) -- see
@@ -297,6 +310,7 @@ def fused_moe_gmm(
         rhs_quant_dtype=rhs_quant_dtype,
         skip_padded_tokens=skip_padded_tokens,
         native_experts=native_experts,
+        with_dual=tp_experts is not None,
     )
     if experts_start is None:
         # The compiled program for use_ep=False never reads this operand
@@ -314,6 +328,7 @@ def fused_moe_gmm(
         topk_weights,
         topk_ids,
         experts_start,
+        *(tp_experts or ()),
     )
 
 
@@ -411,6 +426,55 @@ def _fused_moe_plain_func(
         rhs_quant_dtype=rhs_quant_dtype,
         skip_padded_tokens=skip_padded_tokens,
         native_experts=native_experts,
+    )
+
+
+def _fused_moe_dual_func(
+    hidden_states: jax.Array,
+    w1: jax.Array,
+    w2: jax.Array,
+    w1_scale: jax.Array | None,
+    w2_scale: jax.Array | None,
+    w1_bias: jax.Array | None,
+    w2_bias: jax.Array | None,
+    topk_weights: jax.Array,
+    topk_ids: jax.Array,
+    experts_start: jax.Array | None,
+    dual_w1: jax.Array,
+    dual_w2: jax.Array,
+    dual_s1: jax.Array,
+    dual_s2: jax.Array,
+    topk: int = 1,
+    activation: str = "silu",
+    use_ep: bool = False,
+    use_sparse_core: bool = True,
+    onehot_moe_permute_threshold: int = 0,
+    rhs_quant_dtype: jnp.dtype | None = None,
+    skip_padded_tokens: bool = False,
+    native_experts: int | None = None,
+) -> jax.Array:
+    """`_fused_moe_plain_func` plus the dual layout's TP-sliced experts
+    (TPU_MOE_DUAL_LAYOUT_MAX_TOKENS, layers/adapter/dense_fp4_dual.py)."""
+    return fused_moe_func(
+        hidden_states,
+        w1,
+        w2,
+        w1_scale,
+        w2_scale,
+        w1_bias,
+        w2_bias,
+        topk_weights,
+        topk_ids,
+        experts_start,
+        topk=topk,
+        activation=activation,
+        use_ep=use_ep,
+        use_sparse_core=use_sparse_core,
+        onehot_moe_permute_threshold=onehot_moe_permute_threshold,
+        rhs_quant_dtype=rhs_quant_dtype,
+        skip_padded_tokens=skip_padded_tokens,
+        native_experts=native_experts,
+        tp_experts=TpSlicedExperts(dual_w1, dual_w2, dual_s1, dual_s2),
     )
 
 
