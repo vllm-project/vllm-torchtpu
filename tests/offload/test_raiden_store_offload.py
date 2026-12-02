@@ -1042,11 +1042,11 @@ class TestTouchAndMisc(unittest.TestCase):
     def test_touch_refreshes_resident_keys_only(self):
         seed_host_entries(self.store, _key(0))
         # The directory decides: the lookup pins whatever it finds and the
-        # release hands it straight back, which is the touch. An absent key
-        # matches nothing, so nothing is pinned or released for it.
-        self.manager.touch([_key(0), _key(1)], _ctx())
+        # release hands it straight back, head last, which is the touch. An
+        # absent key matches nothing, so nothing is pinned or released for it.
+        self.manager.touch([_key(0), _key(1)])
         (release,) = self.store.calls_named("release")
-        self.assertEqual(release.args[0], sub_hashes(_key(0)))
+        self.assertEqual(release.args[0], sub_hashes(_key(0))[::-1])
         self.assertEqual(self.store.pinned_hashes(), {})
         self.store.calls.clear()
 
@@ -1057,9 +1057,9 @@ class TestTouchAndMisc(unittest.TestCase):
         self.manager.poll_finished_jobs()
         self.store.calls.clear()
 
-        self.manager.touch([_key(2), _key(1)], _ctx())
+        self.manager.touch([_key(2), _key(1)])
         (release,) = self.store.calls_named("release")
-        self.assertEqual(release.args[0], sub_hashes(_key(2)))
+        self.assertEqual(release.args[0], sub_hashes(_key(2))[::-1])
         self.assertEqual(self.store.pinned_hashes(), {})
 
     def test_probes_do_not_reorder_lru(self):
@@ -1079,7 +1079,7 @@ class TestTouchAndMisc(unittest.TestCase):
 
         # touch, by contrast, deliberately does take one and give it back.
         self.store.calls.clear()
-        self.manager.touch([_key(0)], _ctx())
+        self.manager.touch([_key(0)])
         (probe,) = self.store.calls_named("lookup")
         self.assertTrue(probe.args[2])
         self.assertEqual(len(self.store.calls_named("release")), 1)
@@ -1095,14 +1095,14 @@ class TestTouchAndMisc(unittest.TestCase):
         displace_entries(self.store, _key(0))
         self.store.calls.clear()
 
-        self.manager.touch([_key(0)], _ctx())
+        self.manager.touch([_key(0)])
         # The candidates were left untouched (not resurrected, not pinned).
         for h in sub_hashes(_key(0)):
             self.assertTrue(self.store.entries[h].is_candidate)
         self.assertEqual(self.store.pinned_hashes(), {})
         # Still true on a repeat touch: probe again, still see nothing.
         self.store.calls.clear()
-        self.manager.touch([_key(0)], _ctx())
+        self.manager.touch([_key(0)])
         self.assertEqual(len(self.store.calls_named("lookup")), 1)
         self.assertEqual(self.store.pinned_hashes(), {})
 
@@ -2495,7 +2495,7 @@ class TestStorageTierLookups(unittest.TestCase):
         batch = sub_hashes(key)
         self.store.entries[batch[1]] = _Entry(status=FakeBlockStatus.HOST, pin_count=1)
         seed_storage_entries(self.store, key)
-        self.manager.touch([key], _ctx())
+        self.manager.touch([key])
         self.assertEqual(self.store.calls_named("release"), [])
         self.assertEqual(self.store.pinned_hashes(), {batch[1]: 1})
 
@@ -2505,7 +2505,7 @@ class TestStorageTierLookups(unittest.TestCase):
         self.store.entries[batch[0]] = _Entry(status=FakeBlockStatus.HOST)
         self.store.entries[batch[2]] = _Entry(status=FakeBlockStatus.HOST, pin_count=1)
         seed_storage_entries(self.store, key)
-        self.manager.touch([key], _ctx())
+        self.manager.touch([key])
         (release,) = self.store.calls_named("release")
         self.assertEqual(release.args[0], batch[:1])
         self.assertEqual(self.store.pinned_hashes(), {batch[2]: 1})

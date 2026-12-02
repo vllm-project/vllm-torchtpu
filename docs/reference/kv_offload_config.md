@@ -28,3 +28,38 @@ What it costs and changes:
 - **Transfer size.** Stores and loads are split into parts of at most `N / 2` blocks, so a load can start while stores hold the other rows. Loads take free rows before stores. Every 60 seconds the scheduler logs a `Raiden staged offload` line with the parts moved, the store parts that were dropped because their blocks were reused while they still waited for rows (or cancelled after their pack), and the free rows. A steady count of dropped parts means `N` is too small for the store traffic.
 - **Offload namespace.** A staged host block is one row, not one slot per array, so staging changes the offload namespace. An engine with staging does not hit host, peer or storage blocks that an engine without staging wrote, and the reverse.
 - **Layouts it refuses.** The connector raises at startup when the layout registers one array per block already (a single-shape cache, see `VLLM_TPU_BLOCK_MAJOR_KV`). The runner raises when the layout reads the KV cache budget while it builds its KV cache specs (hybrid attention plus Mamba).
+
+## Host-store tuning keys
+
+The connector also reads optional host-store tuning keys. Each key is off by default: a config without them keeps the connector's default behavior. The connector parses them into `HostStoreTuning` (`vllm_torchtpu/offload/raiden_store.py`) when it starts, and a bad value or a key whose required key is missing raises at startup.
+
+Values can be JSON values or strings as an environment variable would carry them: an integer key takes an int or its decimal string (`3`, `"3"`), and a boolean key takes a bool or one of `true`/`false`, `1`/`0`, `yes`/`no`, `on`/`off`. A missing key, `null` or `""` reads as the default.
+
+```bash
+vllm serve ... --kv-transfer-config '{
+  "kv_connector": "TPURaidenOffloadingConnector",
+  "kv_connector_module_path": "vllm_torchtpu.offload.raiden_connector",
+  "kv_role": "kv_both",
+  "kv_connector_extra_config": {
+    "cpu_bytes_to_use": 200000000000,
+    "host_order_dma": true,
+    "contiguous_alloc_scan_factor": 3
+  }
+}'
+```
+
+### Keys
+
+| Key | Type | Default | Needs | Effect |
+| :--- | :--- | :--- | :--- | :--- |
+| `host_order_dma` | bool | `false` | | A load's fresh device blocks go to its keys in host-block order, loads run in host-block order and stores in device-block order, so runs that are consecutive on host and device move as one copy per KV array. The device blocks are reordered only when one KV cache group is offloaded; with more groups (attention plus Mamba, for example) they keep allocation order, and the connector logs this once. |
+| `contiguous_alloc_scan_factor` | int | `1` (off) | | Above 1, the scheduler's block pool hands out fresh blocks as the longest runs of consecutive block ids among the oldest `min(factor * n, max(n, window))` free blocks, where `n` is the request size and `window` is the write-back window (1024 blocks by default). It evicts no more prefix-cache entries than taking the oldest `n` blocks would. |
+| `max_inflight_load_mib` | int | `0` (no bound) | | MiB of one worker's KV that local offload loads can have in flight at once. A larger load lands over several scheduler steps. |
+| `max_inflight_store_mib` | int | `0` (no bound) | | MiB of one worker's KV that offload saves can have in flight at once. A store job runs as pieces; the next piece launches while the in-flight amount is below the bound, so the in-flight amount can exceed it by up to one piece. |
+| `max_inflight_load_runs` | int | `0` (no bound) | `max_inflight_load_mib` | Raiden copies (runs of host- and HBM-consecutive sub-blocks) that local loads can have in flight at once. |
+| `lru_refresh` | int: 0, 1 or 2 | `0` (off) | | `1`: refresh the host LRU position of the resident keys a store skips, chain head last. `2`: also refresh a finished request's resident leading chain when it finishes. |
+| `touch_on_finish` | bool | `false` | | Refresh a finished request's resident leading chain: at its finish with write-through stores, at its write-back flush with `store_policy` write-back. Has no extra effect with `lru_refresh: 2`, which already refreshes at the finish. |
+| `flush_real_reuse` | bool | `false` | | Flush (cancel a pending or drain a launched) offload store only for blocks the block pool really hands out fresh in this step, not for prefix-hit blocks that vLLM also counts as allocated. |
+| `staged_rescue` | bool | `false` | `staging_blocks` to take effect | On a flush of a staged store job, cancel only the parts that would lose data: a queued part with no reallocated block stays queued, a queued part with one packs before the forward if staging rows are free, and a packed part is kept. |
+| `staged_rescue_split` | bool | `false` | `staged_rescue` | Rescue a flushed queued part block by block: only its reallocated blocks pack before the forward, and without enough free rows only the blocks that do not fit are cancelled. |
+

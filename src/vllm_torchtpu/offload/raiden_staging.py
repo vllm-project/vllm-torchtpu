@@ -81,22 +81,38 @@ _BUCKET_GROWTH = 4
 _PART_ID_BASE = 1 << 48
 
 
+def parse_extra_config_int(value: Any, *, default: int, what: str) -> int:
+    """An integer `kv_connector_extra_config` value of the Raiden offload
+    connector: an int, or its decimal string as an env var would carry it.
+    None or a blank string reads as `default`; anything else (a bool, a
+    float, "1.5", "+3", "007") raises, naming the key as `what`. Range
+    checks stay with the caller. Shared by every integer key of the
+    connector (`staging_blocks` here, `raiden_store.HostStoreTuning`)."""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return default
+    text = str(value).strip()
+    if not isinstance(value, bool):
+        try:
+            number = int(text)
+        except ValueError:
+            pass
+        else:
+            if str(number) == text:
+                return number
+    raise ValueError(
+        f"TPURaidenOffloadingConnector: {what} must be an integer, got {value!r}"
+    )
+
+
 def parse_staging_blocks(extra_config: Mapping[str, Any]) -> int:
     """`kv_connector_extra_config["staging_blocks"]`: rows, 0 when off."""
-    value = extra_config.get(STAGING_BLOCKS_KEY)
-    if value is None or value == "":
-        return 0
-    if isinstance(value, bool):
-        raise ValueError(f"{STAGING_BLOCKS_KEY} must be an integer, got {value!r}")
-    try:
-        rows = int(value)
-    except (TypeError, ValueError):
+    what = f"kv_connector_extra_config.{STAGING_BLOCKS_KEY}"
+    rows = parse_extra_config_int(
+        extra_config.get(STAGING_BLOCKS_KEY), default=0, what=what
+    )
+    if rows < 0:
         raise ValueError(
-            f"{STAGING_BLOCKS_KEY} must be an integer, got {value!r}"
-        ) from None
-    if rows < 0 or str(rows) != str(value).strip():
-        raise ValueError(
-            f"{STAGING_BLOCKS_KEY} must be a non-negative integer, got {value!r}"
+            f"TPURaidenOffloadingConnector: {what} must be >= 0, got {rows}"
         )
     return rows
 
@@ -438,6 +454,7 @@ class StagedTransferScheduler:
         row_bytes: int = 0,
         log_interval_s: float = 60.0,
         clock: Callable[[], float] = time.monotonic,
+        rescue_split: bool = False,
     ):
         self._manager = manager
         # Bytes of one row on one rank (stats only; 0 leaves bytes out).
@@ -452,6 +469,10 @@ class StagedTransferScheduler:
         # Half the rows at most, so a load can always start while stores hold
         # the rest.
         self.max_part_rows = max(1, num_rows // 2)
+        # `staged_rescue_split`: a flush rescue packs only the reallocated
+        # blocks of a queued part (the rest stays queued), and with fewer free
+        # rows than that packs what fits and cancels only the rest.
+        self.rescue_split = rescue_split
         self._next_part_id = _PART_ID_BASE
         self._parts: dict[int, _Part] = {}
         self._jobs: dict[int, _BaseJob] = {}
@@ -556,7 +577,12 @@ class StagedTransferScheduler:
 
     # -- flush ---------------------------------------------------------------
 
-    def flush(self, job_ids: set[int], out: StagedStepOutput) -> None:
+    def flush(
+        self,
+        job_ids: set[int],
+        out: StagedStepOutput,
+        reallocated: set[int] | None = None,
+    ) -> None:
         """Source blocks of these store jobs are about to be reused.
 
         A part not yet packed is dropped (`store_dropped_queued_parts`: it
@@ -565,6 +591,17 @@ class StagedTransferScheduler:
         cancelled too; its rows come back once every rank reports the pack
         retired. A launched part keeps going: its save reads the staging
         rows, not the reused blocks, so nothing waits.
+
+        `reallocated` (`staged_rescue`: the block ids the pool hands
+        out fresh this step) narrows this to the parts that lose data:
+        - a queued part none of whose blocks is reallocated stays queued (a
+          flush names whole jobs, and one job holds every chunk a holder
+          stores this step, many parts deep; a prefix hit keeps contents);
+        - a queued part with a reallocated block takes free rows now and packs
+          before this step's forward (`out.urgent_packs`, as a late store);
+          only without free rows is it cancelled;
+        - a packed part is kept: its pack was enqueued in an earlier step,
+          before this step's forward, so its rows already hold the data.
         """
         for job_id in job_ids:
             job = self._jobs.get(job_id)
@@ -574,10 +611,15 @@ class StagedTransferScheduler:
                 part = self._parts[part_id]
                 if part.urgent:
                     continue
+                if reallocated is not None and self._rescue(part, reallocated, out):
+                    continue
                 if part.state == "queued":
                     self._store_queue.remove(part_id)
                     del self._parts[part_id]
                     self.stats["store_dropped_queued_parts"] += 1
+                    if reallocated is not None:
+                        self.stats["store_cancelled_queued_parts"] += 1
+                        self.stats["store_cancelled_queued_blocks"] += len(part.keys)
                 elif part.state == "fencing":
                     part.state = "cancelled"
                     self.stats["store_cancelled_parts"] += 1
@@ -586,6 +628,87 @@ class StagedTransferScheduler:
                 self._manager.on_store_job_cancelled(part.keys)
                 job.outstanding.discard(part_id)
             self._maybe_finish(job, out)
+
+    def _rescue(
+        self, part: _Part, reallocated: set[int], out: StagedStepOutput
+    ) -> bool:
+        """`staged_rescue`: True if `part` survives this flush."""
+        if part.state == "fencing":
+            self.stats["store_rescued_packed_parts"] += 1
+            return True
+        if part.state != "queued":
+            return False
+        if reallocated.isdisjoint(part.device_block_ids):
+            self.stats["store_kept_queued_parts"] += 1
+            return True
+        if self.rescue_split:
+            self._rescue_split(part, reallocated, out)
+            return True
+        rows = self.rows.take(len(part.keys))
+        if rows is None:
+            return False
+        self._store_queue.remove(part.part_id)
+        part.rows = rows
+        part.state = "fencing"
+        part.urgent = True
+        out.urgent_packs[part.part_id] = (list(part.device_block_ids), list(rows))
+        self.stats["store_rescued_urgent_parts"] += 1
+        self.stats["store_rescued_urgent_blocks"] += len(part.keys)
+        return True
+
+    def _rescue_split(
+        self, part: _Part, reallocated: set[int], out: StagedStepOutput
+    ) -> None:
+        """`staged_rescue_split`: rescue a queued part block by block.
+
+        Only the part's reallocated blocks lose data this step. They move to a
+        new urgent part that takes free rows now and packs before the forward;
+        the part's other blocks stay queued. A part of up to `max_part_rows`
+        blocks usually has only a few blocks at the free-queue head, so this
+        needs far fewer rows than packing the whole part. With fewer free rows
+        than reallocated blocks, the first ones that fit are packed and only
+        the rest are cancelled (not the whole part)."""
+        job = self._jobs[part.base_job_id]
+        hit = [i for i, b in enumerate(part.device_block_ids) if b in reallocated]
+        n = min(len(hit), self.rows.num_free)
+        take, lost = hit[:n], hit[n:]
+        if take:
+            rows = self.rows.take(n)
+            assert rows is not None
+            urgent = _Part(
+                part_id=self._next_part_id,
+                base_job_id=part.base_job_id,
+                is_store=True,
+                keys=[part.keys[i] for i in take],
+                device_block_ids=[part.device_block_ids[i] for i in take],
+                rows=rows,
+                state="fencing",
+                urgent=True,
+            )
+            self._next_part_id += 1
+            self._parts[urgent.part_id] = urgent
+            job.outstanding.add(urgent.part_id)
+            out.urgent_packs[urgent.part_id] = (
+                list(urgent.device_block_ids),
+                list(rows),
+            )
+            self.stats["store_rescued_urgent_parts"] += 1
+            self.stats["store_rescued_urgent_blocks"] += n
+        if lost:
+            self._manager.on_store_job_cancelled([part.keys[i] for i in lost])
+            self.stats["store_cancelled_queued_parts"] += 1
+            self.stats["store_cancelled_queued_blocks"] += len(lost)
+        moved = set(hit)
+        if len(moved) < len(part.keys):
+            self.stats["store_split_queued_parts"] += 1
+        part.keys = [k for i, k in enumerate(part.keys) if i not in moved]
+        part.device_block_ids = [
+            b for i, b in enumerate(part.device_block_ids) if i not in moved
+        ]
+        if not part.keys:
+            self._store_queue.remove(part.part_id)
+            del self._parts[part.part_id]
+            job.outstanding.discard(part.part_id)
 
     # -- per step ------------------------------------------------------------
 
@@ -642,13 +765,33 @@ class StagedTransferScheduler:
             self.rows.num_free,
             self.rows.num_rows,
         )
-        if c["store_urgent_parts"] or c["store_urgent_no_rows"]:
+        if any(
+            k.startswith(
+                (
+                    "store_urgent",
+                    "store_rescued",
+                    "store_kept",
+                    "store_cancelled_queued",
+                )
+            )
+            for k in c
+        ):
             logger.info(
-                "Raiden staged late stores (%.0f s): %d parts packed before the "
-                "forward, %d jobs without rows",
+                "Raiden staged store flushes (%.0f s): urgent %d parts, "
+                "urgent without rows %d jobs; rescue: %d queued parts kept "
+                "(no reallocated block), %d parts (%d blocks) packed before the "
+                "forward, %d packed parts kept, %d queued parts (%d blocks) "
+                "cancelled (no rows), %d queued parts split",
                 elapsed,
                 c["store_urgent_parts"],
                 c["store_urgent_no_rows"],
+                c["store_kept_queued_parts"],
+                c["store_rescued_urgent_parts"],
+                c["store_rescued_urgent_blocks"],
+                c["store_rescued_packed_parts"],
+                c["store_cancelled_queued_parts"],
+                c["store_cancelled_queued_blocks"],
+                c["store_split_queued_parts"],
             )
         c.clear()
         return True
