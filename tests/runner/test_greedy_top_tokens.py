@@ -448,3 +448,353 @@ def test_log_step_path_logs_each_path_once():
         "TPU_GREEDY_TOP_TOKENS: a speculative verify step took the top tokens",
         "TPU_GREEDY_TOP_TOKENS: a non-speculative step took the top tokens",
     ]
+
+
+def _vocab_parallel_masked(
+    weight,
+    hidden_states,
+    stop_ids_per_row,
+    tp_size,
+    monkeypatch,
+    *,
+    mode="shared",
+    bias=None,
+    soft_cap=None,
+    tensor_bounds=False,
+):
+    """Run K1 shard-local masked argmax across all ``tp_size`` ranks."""
+    shards = _shards(weight, tp_size)
+    if bias is not None:
+        per_rank = shards[0].weight.shape[0]
+        pad_b = torch.zeros(per_rank * tp_size - weight.shape[0], dtype=bias.dtype)
+        full_b = torch.cat([bias, pad_b])
+        for r, shard in enumerate(shards):
+            shard.bias = full_b[r * per_rank : (r + 1) * per_rank]
+            shard.quant_method = SimpleNamespace(
+                apply=lambda layer, x, bias=None: (
+                    x @ layer.weight.T if bias is None else x @ layer.weight.T + bias
+                )
+            )
+    if tensor_bounds:
+        for shard in shards:
+            shard.org_vocab_start_index = torch.tensor(
+                shard.shard_indices.org_vocab_start_index, dtype=torch.int32
+            )
+            shard.num_org_vocab_padding = torch.tensor(
+                shard.shard_indices.num_org_vocab_padding, dtype=torch.int32
+            )
+    owners = []
+    for shard in shards:
+        owner = _Owner(shard)
+        if soft_cap is not None:
+            owner.logits_processor.soft_cap = soft_cap
+        owners.append(owner)
+
+    def _run_one(owner):
+        if mode == "shared":
+            row_masked, stop_tuple = stop_ids_per_row
+            col_mask = torch.from_numpy(
+                greedy_top_tokens.build_shard_stop_mask(owner, stop_tuple)
+            )
+            return greedy_top_tokens.shared_masked_top_tokens(
+                owner, hidden_states, row_masked, col_mask
+            )
+        if mode == "per_row":
+            return greedy_top_tokens.masked_top_tokens(
+                owner, hidden_states, stop_ids_per_row
+            )
+        assert mode == "multipass"
+        sl = greedy_top_tokens.shard_logits_for_greedy(owner, hidden_states)
+        for s in range(0, stop_ids_per_row.shape[1], min_tokens.STOP_IDS_WIDTH):
+            sl = greedy_top_tokens.mask_shard_stop_tokens(
+                owner, sl, stop_ids_per_row[:, s : s + min_tokens.STOP_IDS_WIDTH]
+            )
+        return greedy_top_tokens.reduce_shard_top_tokens(owner, sl)
+
+    if tp_size == 1:
+        return _run_one(owners[0])
+    pairs = []
+
+    def record(pair, dim):
+        pairs.append(pair)
+        return pair.repeat(1, tp_size)
+
+    monkeypatch.setattr(greedy_top_tokens, "tensor_model_parallel_all_gather", record)
+    for owner in owners:
+        _run_one(owner)
+    monkeypatch.setattr(
+        greedy_top_tokens,
+        "tensor_model_parallel_all_gather",
+        lambda pair, dim: torch.cat(pairs, dim=-1),
+    )
+    return _run_one(owners[0])
+
+
+def _full_masked_argmax(weight, hidden_states, stop_lists, bias=None, soft_cap=None):
+    logits = hidden_states @ weight.T
+    if bias is not None:
+        logits = logits + bias
+    if soft_cap is not None:
+        logits = soft_cap * torch.tanh(logits / soft_cap)
+    for r, stops in enumerate(stop_lists):
+        for sid in stops:
+            if 0 <= sid < weight.shape[0]:
+                logits[r, sid] = float("-inf")
+    return torch.argmax(logits, dim=-1, keepdim=True)
+
+
+def test_supports_masked_top_tokens_guards():
+    from vllm_torchtpu.layers.adapter import dp_vocab_parallel
+
+    owner = _Owner(_shards(torch.zeros(16, 4), 2)[0])
+    assert greedy_top_tokens.supports_masked_top_tokens(owner)
+    assert not greedy_top_tokens.supports_masked_top_tokens(object())
+
+    # Positive soft_cap allowed; non-positive rejected.
+    owner.logits_processor.soft_cap = 30.0
+    assert greedy_top_tokens.supports_masked_top_tokens(owner)
+    owner.logits_processor.soft_cap = 0.0
+    assert not greedy_top_tokens.supports_masked_top_tokens(owner)
+    owner.logits_processor.soft_cap = None
+
+    # Non-positive scale rejected.
+    owner.logits_processor.scale = 0.0
+    assert not greedy_top_tokens.supports_masked_top_tokens(owner)
+    owner.logits_processor.scale = 1.0
+
+    # Added vocab rejected.
+    owner.lm_head.shard_indices.num_added_elements = 4
+    assert not greedy_top_tokens.supports_masked_top_tokens(owner)
+    owner.lm_head.shard_indices.num_added_elements = 0
+
+    # DP vocab parallel rejected.
+    setattr(owner.lm_head, dp_vocab_parallel.DP_VOCAB_ATTR, True)
+    assert not greedy_top_tokens.supports_masked_top_tokens(owner)
+    delattr(owner.lm_head, dp_vocab_parallel.DP_VOCAB_ATTR)
+
+    # LogitsProcessor subclass rejected.
+    class _SubLP(LogitsProcessor):
+        pass
+
+    with patch.object(
+        lp_module,
+        "get_current_vllm_config",
+        return_value=SimpleNamespace(model_config=None),
+    ):
+        owner.logits_processor = _SubLP(8)
+    assert not greedy_top_tokens.supports_masked_top_tokens(owner)
+
+    # Transposed FP8 weight reports num_embeddings_per_partition.
+    fp8_head = _shards(torch.zeros(16, 4), 2)[0]
+    fp8_head.weight = fp8_head.weight.T.contiguous()
+    fp8_head.num_embeddings_per_partition = 8
+    assert greedy_top_tokens.shard_vocab_size(_Owner(fp8_head)) == 8
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("tp_size", [1, 2, 4, 8])
+@pytest.mark.parametrize("tensor_bounds", [False, True])
+def test_shared_and_per_row_masked_top_tokens_match_full(
+    monkeypatch, dtype, tp_size, tensor_bounds
+):
+    gen = torch.Generator().manual_seed(100 + tp_size)
+    vocab, hidden = 130, 16
+    weight = (torch.randint(-6, 7, (vocab, hidden), generator=gen).float() / 4).to(
+        dtype
+    )
+    bias = (torch.randint(-4, 5, (vocab,), generator=gen).float() / 4).to(dtype)
+    hidden_states = (
+        torch.randint(-6, 7, (12, hidden), generator=gen).float() / 4
+    ).to(dtype)
+    per_rank = math.ceil(vocab / tp_size)
+    # Include token 0, rank-1 local col 0 (when tp_size>1), mid, last, and OOB.
+    stop_tuple = tuple(
+        sorted({0, min(per_rank, vocab - 1), vocab // 2, vocab - 1, vocab + 5})
+    )
+    row_masked = torch.tensor(
+        [[i % 2 == 0] for i in range(hidden_states.shape[0])], dtype=torch.bool
+    )
+    stop_lists = [
+        list(stop_tuple) if bool(row_masked[i, 0]) else []
+        for i in range(hidden_states.shape[0])
+    ]
+    ref = _full_masked_argmax(weight, hidden_states, stop_lists, bias=bias)
+
+    got_shared = _vocab_parallel_masked(
+        weight,
+        hidden_states,
+        (row_masked, stop_tuple),
+        tp_size,
+        monkeypatch,
+        mode="shared",
+        bias=bias,
+        tensor_bounds=tensor_bounds,
+    )
+    assert torch.equal(got_shared, ref)
+
+    stop_table = torch.full((hidden_states.shape[0], 8), -1, dtype=torch.int32)
+    padded = list(stop_tuple) + [stop_tuple[0]] * (8 - len(stop_tuple))
+    for i in range(hidden_states.shape[0]):
+        if bool(row_masked[i, 0]):
+            stop_table[i] = torch.tensor(padded, dtype=torch.int32)
+    got_per_row = _vocab_parallel_masked(
+        weight,
+        hidden_states,
+        stop_table,
+        tp_size,
+        monkeypatch,
+        mode="per_row",
+        bias=bias,
+        tensor_bounds=tensor_bounds,
+    )
+    assert torch.equal(got_per_row, ref)
+
+
+def test_duplicate_col0_hazard_cross_shard_ties_all_masked_and_trailing_pad(
+    monkeypatch,
+):
+    # EC2: col 0 on rank 0 AND local col 0 on rank 1 mixed with other-shard stops.
+    weight = torch.zeros(32, 4)
+    weight[0, 0] = 10.0  # rank 0 local col 0
+    weight[16, 1] = 10.0  # rank 1 local col 0
+    weight[7, 0] = 5.0
+    weight[23, 1] = 5.0
+    # EC4: exact cross-shard tie between col 3 (rank 0) and col 19 (rank 1).
+    weight[3, 2] = 6.0
+    weight[19, 2] = 6.0
+    weight[25, 2] = 4.0
+    hs = torch.tensor(
+        [
+            [1.0, 0.0, 0.0, 0.0],  # wants 0, mask [0, 29] -> must pick 7
+            [0.0, 1.0, 0.0, 0.0],  # wants 16, mask [16, 5] -> must pick 23
+            [0.0, 0.0, 1.0, 0.0],  # unmasked tie 3 vs 19 -> must pick 3
+            [0.0, 0.0, 1.0, 0.0],  # mask [3] -> must pick 19
+            [0.0, 0.0, 1.0, 0.0],  # mask [3, 19] -> must pick 25
+        ]
+    )
+    stop_lists = [[0, 29], [16, 5], [], [3], [3, 19]]
+    stop_t = torch.full((5, 8), -1, dtype=torch.int32)
+    for r, s in enumerate(stop_lists):
+        if s:
+            stop_t[r] = torch.tensor(s + [s[0]] * (8 - len(s)), dtype=torch.int32)
+    ref = _full_masked_argmax(weight, hs, stop_lists)
+    assert ref.view(-1).tolist() == [7, 23, 3, 19, 25]
+    got = _vocab_parallel_masked(weight, hs, stop_t, 2, monkeypatch, mode="per_row")
+    assert torch.equal(got, ref)
+
+    # EC3: >8 stop IDs (19 distinct) with 0 and 16 in chunk 0, other-shard in 1/2.
+    many_r0 = [0, 16, 7, 1, 2, 3, 4, 5, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30]
+    many_t = torch.full((2, 24), -1, dtype=torch.int32)
+    many_t[0] = torch.tensor(
+        many_r0 + [many_r0[0]] * (24 - len(many_r0)), dtype=torch.int32
+    )
+    hs2 = hs[:2]
+    ref_many = _full_masked_argmax(weight, hs2, [many_r0, []])
+    got_mp = _vocab_parallel_masked(
+        weight, hs2, many_t, 2, monkeypatch, mode="multipass"
+    )
+    assert torch.equal(got_mp, ref_many)
+    assert int(got_mp[0].item()) not in many_r0
+    # Shared 1-D path also handles 19 stop IDs in one pass.
+    got_sh19 = _vocab_parallel_masked(
+        weight,
+        hs2,
+        (torch.tensor([[True], [False]]), tuple(sorted(many_r0))),
+        2,
+        monkeypatch,
+        mode="shared",
+    )
+    assert torch.equal(got_sh19, ref_many)
+
+    # EC5: all-masked row & trailing all-padding shard (V=10, TP=4 -> valid_w=0).
+    w10 = torch.randn(10, 4)
+    h10 = torch.randn(2, 4)
+    all_ids = tuple(range(10))
+    got_all = _vocab_parallel_masked(
+        w10,
+        h10,
+        (torch.tensor([[True], [False]]), all_ids),
+        4,
+        monkeypatch,
+        mode="shared",
+    )
+    ref_all = _full_masked_argmax(w10, h10, [list(all_ids), []])
+    assert int(got_all[0].item()) == 0
+    assert torch.equal(got_all, ref_all)
+
+
+def test_runner_deferred_min_tokens_plain_verify_and_coexistence():
+    from contextlib import nullcontext
+
+    from vllm_torchtpu.runner.tpu_runner import _step_has_min_tokens_or_rep_pen
+
+    # 16 tokens; token 15 is EOS.
+    weight = torch.zeros(16, 4)
+    weight[15, 0] = 9.0  # EOS wins unless masked
+    weight[4, 0] = 6.0  # runner-up
+    weight[14, 1] = 8.0  # custom stop for heterogeneous test
+    weight[2, 1] = 5.0
+    runner = _runner(weight, SimpleNamespace(num_speculative_tokens=3))
+    runner._stage_timing = SimpleNamespace(stage=lambda _name: nullcontext())
+    p_min = SamplingParams(temperature=0, min_tokens=5, stop_token_ids=[15])
+    p_plain = SamplingParams(temperature=0)
+    runner.input_batch, runner.requests = _batch(p_min, p_plain)
+    runner._min_tokens.add("r0", p_min)
+
+    # K1 enables greedy top_tokens for supported owner; shared helper stays True
+    # so distributed_sampling continues falling back to full logits.
+    assert runner._greedy_top_tokens_this_step()
+    assert _step_has_min_tokens_or_rep_pen(runner)
+
+    # Repetition penalty still disables greedy top_tokens.
+    runner._repetition_penalty = SimpleNamespace(active=lambda _batch: True)
+    assert not runner._greedy_top_tokens_this_step()
+    runner._repetition_penalty = SimpleNamespace(active=lambda _batch: False)
+
+    # EC6: spec verify per-position ahead mask (r0: num_output=3, min_tokens=5, K=3).
+    # Rows 0,1 masked (3+0<5, 3+1<5 -> pick 4); rows 2,3 unmasked (3+2>=5 -> pick 15).
+    # r1: unmasked -> rows 4..7 pick 15.
+    min_state = {0: (5, 3, (15,), False)}
+    vrows = min_tokens.verify_logits_rows(min_state, 0, [3, 3])
+    hs = torch.tensor([[1.0, 0.0, 0.0, 0.0]] * 8)
+    with torch.compiler.set_stance("force_eager"):
+        toks = runner._resolve_deferred_top_tokens(hs, vrows, min_state)
+        assert toks.view(-1).tolist() == [4, 4, 15, 15, 15, 15, 15, 15]
+        # Cached shard mask reused on second call.
+        assert len(runner._greedy_stop_col_mask_cache) == 1
+
+        # Case A: empty rows (req reached min_tokens) -> unmasked path.
+        toks_a = runner._resolve_deferred_top_tokens(hs[:2], {}, {})
+        assert toks_a.view(-1).tolist() == [15, 15]
+
+        # Heterogeneous <= 8 stops in same chunk -> per-row path.
+        het_state = {0: (5, 0, (15,), False), 1: (5, 0, (14,), False)}
+        prows = min_tokens.plain_rows(het_state, 0, 2)
+        hs_het = torch.tensor([[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]])
+        toks_het = runner._resolve_deferred_top_tokens(hs_het, prows, het_state)
+        assert toks_het.view(-1).tolist() == [4, 2]
+
+        # Heterogeneous > 8 stops in same chunk -> multi-pass path.
+        big_stops = tuple(sorted({15, 4, 0, 1, 2, 3, 5, 6, 7}))
+        het_big = {0: (5, 0, big_stops, False), 1: (5, 0, (14,), False)}
+        toks_big = runner._resolve_deferred_top_tokens(hs_het, prows, het_big)
+        assert int(toks_big[0].item()) not in big_stops
+        assert int(toks_big[1].item()) == 2
+
+        # _sample_plain_chunk deferred path resolves hidden states cleanly.
+        sel, lp = runner._sample_plain_chunk(
+            hs_het,
+            cur_start_idx=0,
+            cur_end_idx=2,
+            top_tokens=True,
+            top_tokens_deferred=True,
+            all_greedy=True,
+            sampling_generator=None,
+            grammar_output=None,
+            scheduler_output=SimpleNamespace(),
+            is_spec_step=False,
+            min_toks=het_state,
+            rep_pen=False,
+        )
+        assert sel.view(-1).tolist() == [4, 2]
+        assert lp is sel

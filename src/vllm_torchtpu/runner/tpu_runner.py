@@ -277,8 +277,12 @@ class ExecuteModelState:
         default_factory=list
     )
     # logits_list holds the greedy tokens ([rows, 1]), not logits
-    # (TPU_GREEDY_TOP_TOKENS).
+    # (TPU_GREEDY_TOP_TOKENS). When top_tokens_deferred is also True,
+    # logits_list holds selected hidden states ([rows, hidden_size]) so
+    # sample_tokens can apply shard-local min_tokens stop masks after settling
+    # async draft placeholders.
     top_tokens: bool = False
+    top_tokens_deferred: bool = False
     # Per chunk, the distributed sampling mode when logits_list[i] holds
     # selected hidden states ([rows, hidden_size]), or None for full logits.
     distributed_sampling_modes: list[
@@ -4829,6 +4833,9 @@ class TPUModelRunner(GPUModelRunner):
         ] = []
         is_draft_model = self._is_async_drafter
         top_tokens = self._greedy_top_tokens_this_step()
+        top_tokens_deferred = top_tokens and self._min_tokens.any_in(
+            self.input_batch.req_id_to_index
+        )
         can_use_distributed = (
             not top_tokens and self._distributed_sampling_step_eligible()
         )
@@ -5114,7 +5121,11 @@ class TPUModelRunner(GPUModelRunner):
                     hidden_states = self._finalize_hidden_states(
                         hidden_states, layout_plan
                     )
-                    if top_tokens:
+                    if top_tokens_deferred:
+                        logits = self.select_sample_hidden_states(
+                            hidden_states, logits_indices
+                        )
+                    elif top_tokens:
                         logits = self.compute_selected_top_tokens(
                             hidden_states, logits_indices
                         )
@@ -5126,6 +5137,8 @@ class TPUModelRunner(GPUModelRunner):
                         logits = self._logits_at_dp_vocab_rows(
                             hidden_states, logits_indices
                         )
+                elif top_tokens_deferred:
+                    logits = sample_hidden_states
                 elif top_tokens:
                     logits = self.compute_top_tokens_from_hidden_states(
                         sample_hidden_states
@@ -5215,6 +5228,7 @@ class TPUModelRunner(GPUModelRunner):
             mamba_state_indices_list=mamba_state_indices_list,
             mamba_boundary_plans=mamba_boundary_plans,
             top_tokens=top_tokens,
+            top_tokens_deferred=top_tokens_deferred,
             distributed_sampling_modes=distributed_sampling_modes,
             kv_save_nan_check=nan_check,
             prompt_logprobs_chunks=[chunk for chunk, _ in prompt_logprobs_chunks],
@@ -5802,6 +5816,7 @@ class TPUModelRunner(GPUModelRunner):
         cur_start_idx: int,
         cur_end_idx: int,
         top_tokens: bool,
+        top_tokens_deferred: bool = False,
         distributed_mode: (
             distributed_sampling_ops.DistributedSamplingMode | None
         ) = None,
@@ -5868,9 +5883,14 @@ class TPUModelRunner(GPUModelRunner):
         min_tokens_rows = min_tokens_mask.plain_rows(
             min_toks, cur_start_idx, cur_end_idx
         )
-        if min_tokens_rows:
-            # _greedy_top_tokens_this_step keeps a step with a request below
-            # min_tokens on the full logits.
+        if top_tokens_deferred:
+            logits = self._resolve_deferred_top_tokens(
+                logits, min_tokens_rows, min_toks
+            )
+            logprob_logits = logits
+        elif min_tokens_rows:
+            # Non-deferred top_tokens only runs when no request is below
+            # min_tokens.
             assert not top_tokens
             logits = self._mask_min_tokens(logits, min_tokens_rows, min_toks)
         if rep_pen:
@@ -5918,6 +5938,7 @@ class TPUModelRunner(GPUModelRunner):
         top_tokens: bool = False,
         min_toks: min_tokens_mask.MinTokensState | None = None,
         processors: Sequence[chunk_processors.SpecChunkProcessor] = (),
+        top_tokens_deferred: bool = False,
     ) -> torch.Tensor:
         """Bonus-token sampling + draft rejection for one spec-verify chunk.
 
@@ -5937,6 +5958,16 @@ class TPUModelRunner(GPUModelRunner):
         target_argmax: torch.Tensor | None = None
         params: _ChunkSamplingParams | None = None
         if top_tokens:
+            if top_tokens_deferred:
+                verify_rows_map: min_tokens_mask.StateRows = {}
+                if min_toks and any(cur_start_idx <= i < cur_end_idx for i in min_toks):
+                    draft_lengths = md.draft_lengths_cpu[: cur_end_idx - cur_start_idx]
+                    verify_rows_map = min_tokens_mask.verify_logits_rows(
+                        min_toks, cur_start_idx, draft_lengths.tolist()
+                    )
+                logits = self._resolve_deferred_top_tokens(
+                    logits, verify_rows_map, min_toks or {}
+                )
             bonus_token_ids, target_argmax = self.spec_bonus_and_target_tokens(
                 logits, md.bonus_logits_indices, md.target_logits_indices
             )
@@ -6107,10 +6138,14 @@ class TPUModelRunner(GPUModelRunner):
             )
         needs_logprobs = max_num_logprobs is not None
         # step_eligible keeps grammar and logprobs steps on the full logits.
+        top_tokens_deferred = bool(getattr(state, "top_tokens_deferred", False))
+        assert not top_tokens_deferred or state.top_tokens, (
+            "top_tokens_deferred requires top_tokens"
+        )
         assert not state.top_tokens or (
             grammar_output is None
             and not needs_logprobs
-            and not min_toks
+            and (not min_toks or top_tokens_deferred)
             and not rep_pen
         ), (
             "top_tokens chosen with grammar, logprobs, a request below min_tokens, "
@@ -6214,6 +6249,9 @@ class TPUModelRunner(GPUModelRunner):
                         )
                         if tb_chunk is not None:
                             spec_processors.append(tb_chunk)
+                    verify_kwargs = (
+                        {"top_tokens_deferred": True} if top_tokens_deferred else {}
+                    )
                     with self._stage_timing.stage("sample"):
                         next_tokens = self._sample_spec_verify_chunk(
                             logits,
@@ -6227,6 +6265,7 @@ class TPUModelRunner(GPUModelRunner):
                             state.top_tokens,
                             min_toks,
                             spec_processors,
+                            **verify_kwargs,
                         )
                     combined_selected_tokens.append(next_tokens)
                     combined_selected_tokens_real_lens.append(num_reqs)
@@ -6265,6 +6304,7 @@ class TPUModelRunner(GPUModelRunner):
                         cur_start_idx=cur_start_idx,
                         cur_end_idx=cur_end_idx,
                         top_tokens=state.top_tokens,
+                        top_tokens_deferred=top_tokens_deferred,
                         all_greedy=all_greedy,
                         sampling_generator=sampling_generator,
                         grammar_output=grammar_output,
@@ -6322,6 +6362,7 @@ class TPUModelRunner(GPUModelRunner):
                     cur_start_idx=cur_start_idx,
                     cur_end_idx=cur_end_idx,
                     top_tokens=state.top_tokens,
+                    top_tokens_deferred=top_tokens_deferred,
                     distributed_mode=dist_mode,
                     all_greedy=all_greedy,
                     sampling_generator=sampling_generator,
@@ -7763,16 +7804,68 @@ class TPUModelRunner(GPUModelRunner):
                     synchronize_tensors(out)
                     if num_reqs >= min(num_tokens, self.max_num_reqs):
                         break
-        if not self.get_pcp_planner().uses_selected_logits_hidden_states:
+        can_mask = greedy_top_tokens.supports_masked_top_tokens(
+            self._greedy_head_owner
+        )
+        uses_selected = self.get_pcp_planner().uses_selected_logits_hidden_states
+        if not uses_selected and can_mask:
+            verify_paddings = self._verify_logits_paddings()
+            with self._precompile_timed("select_sample_hidden_states_for_top_tokens"):
+                for num_tokens in self.num_tokens_paddings:
+                    dummy_hidden = torch.zeros(
+                        (num_tokens, hsize),
+                        dtype=self._hidden_states_dtype,
+                    ).to(self.device)
+                    plain_cap = min(num_tokens, self.max_num_reqs)
+                    row_set = {r for r in self.num_reqs_paddings if r <= plain_cap}
+                    if plain_cap > 0 and not row_set:
+                        row_set.add(self.num_reqs_paddings[0])
+                    # Include first num_reqs >= plain_cap (matching L7587 break).
+                    for r in self.num_reqs_paddings:
+                        row_set.add(r)
+                        if r >= plain_cap:
+                            break
+                    for v in verify_paddings:
+                        if v <= num_tokens:
+                            row_set.add(v)
+                    for num_rows in sorted(row_set):
+                        indices = torch.zeros(num_rows, dtype=torch.int32).to(
+                            self.device
+                        )
+                        out = self.select_sample_hidden_states(dummy_hidden, indices)
+                        synchronize_tensors(out)
+        if not uses_selected and not can_mask:
             return
+        row_counts = set(self.num_reqs_paddings)
+        if can_mask:
+            row_counts.update(self._verify_logits_paddings())
+        sorted_rows = sorted(row_counts)
         with self._precompile_timed("compute_top_tokens_from_hidden_states"):
-            for num_reqs in self.num_reqs_paddings:
+            for num_reqs in sorted_rows:
                 dummy_hidden = torch.zeros(
                     (num_reqs, hsize),
                     dtype=self._hidden_states_dtype,
                 ).to(self.device)
                 out = self.compute_top_tokens_from_hidden_states(dummy_hidden)
                 synchronize_tensors(out)
+        if can_mask:
+            shard_vocab = greedy_top_tokens.shard_vocab_size(self._greedy_head_owner)
+            dummy_col_mask = torch.zeros((1, shard_vocab), dtype=torch.bool).to(
+                self.device
+            )
+            with self._precompile_timed("compute_shared_masked_top_tokens"):
+                for num_rows in sorted_rows:
+                    dummy_hidden = torch.zeros(
+                        (num_rows, hsize),
+                        dtype=self._hidden_states_dtype,
+                    ).to(self.device)
+                    dummy_row_mask = torch.zeros((num_rows, 1), dtype=torch.bool).to(
+                        self.device
+                    )
+                    out = self.compute_shared_masked_top_tokens(
+                        dummy_hidden, dummy_row_mask, dummy_col_mask
+                    )
+                    synchronize_tensors(out)
 
     def _precompile_distributed_sampling(self) -> None:
         if self._distributed_sampling_owner is None:
@@ -10215,13 +10308,20 @@ class TPUModelRunner(GPUModelRunner):
         return self.select_mixed_distributed_tokens(top_k, topk_tokens, pure_tokens)
 
     def _greedy_top_tokens_this_step(self) -> bool:
-        # A request below min_tokens or with repetition_penalty needs the full
-        # logits before picking a token.
-        return (
-            self._greedy_head_owner is not None
-            and greedy_top_tokens.step_eligible(self.input_batch, self.requests)
-            and not _step_has_min_tokens_or_rep_pen(self)
-        )
+        # Leave _step_has_min_tokens_or_rep_pen untouched for distributed
+        # sampling; repetition_penalty still needs full logits, while
+        # min_tokens can mask on local vocab shards when the head supports it.
+        if (
+            self._greedy_head_owner is None
+            or not greedy_top_tokens.step_eligible(self.input_batch, self.requests)
+            or self._repetition_penalty.active(self.input_batch)
+        ):
+            return False
+        if self._min_tokens.any_in(self.input_batch.req_id_to_index):
+            return greedy_top_tokens.supports_masked_top_tokens(
+                self._greedy_head_owner
+            )
+        return True
 
     @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
     def compute_selected_top_tokens(
@@ -10243,6 +10343,126 @@ class TPUModelRunner(GPUModelRunner):
         if self._greedy_head_owner is None:
             raise RuntimeError("greedy top-token path requires a greedy head owner")
         return greedy_top_tokens.top_tokens(self._greedy_head_owner, hidden_states)
+
+    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    def compute_shared_masked_top_tokens(
+        self,
+        hidden_states: torch.Tensor,
+        row_masked: torch.Tensor,
+        col_is_stop: torch.Tensor,
+    ) -> torch.Tensor:
+        if self._greedy_head_owner is None:
+            raise RuntimeError("greedy top-token path requires a greedy head owner")
+        return greedy_top_tokens.shared_masked_top_tokens(
+            self._greedy_head_owner, hidden_states, row_masked, col_is_stop
+        )
+
+    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    def compute_masked_top_tokens(
+        self, hidden_states: torch.Tensor, stop_ids: torch.Tensor
+    ) -> torch.Tensor:
+        if self._greedy_head_owner is None:
+            raise RuntimeError("greedy top-token path requires a greedy head owner")
+        return greedy_top_tokens.masked_top_tokens(
+            self._greedy_head_owner, hidden_states, stop_ids
+        )
+
+    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    def compute_greedy_shard_logits(
+        self, hidden_states: torch.Tensor
+    ) -> torch.Tensor:
+        if self._greedy_head_owner is None:
+            raise RuntimeError("greedy top-token path requires a greedy head owner")
+        return greedy_top_tokens.shard_logits_for_greedy(
+            self._greedy_head_owner, hidden_states
+        )
+
+    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    def mask_greedy_shard_stop_tokens(
+        self, shard_logits: torch.Tensor, stop_ids: torch.Tensor
+    ) -> torch.Tensor:
+        if self._greedy_head_owner is None:
+            raise RuntimeError("greedy top-token path requires a greedy head owner")
+        return greedy_top_tokens.mask_shard_stop_tokens(
+            self._greedy_head_owner, shard_logits, stop_ids
+        )
+
+    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    def reduce_greedy_shard_top_tokens(
+        self, shard_logits: torch.Tensor
+    ) -> torch.Tensor:
+        if self._greedy_head_owner is None:
+            raise RuntimeError("greedy top-token path requires a greedy head owner")
+        return greedy_top_tokens.reduce_shard_top_tokens(
+            self._greedy_head_owner, shard_logits
+        )
+
+    def _get_cached_shard_stop_mask(
+        self, stop_ids: tuple[int, ...], device: torch.device
+    ) -> torch.Tensor:
+        assert self._greedy_head_owner is not None
+        cache: dict[tuple[tuple[int, ...], str, int | None], torch.Tensor] | None = (
+            getattr(self, "_greedy_stop_col_mask_cache", None)
+        )
+        if cache is None:
+            cache = {}
+            self._greedy_stop_col_mask_cache = cache
+        key = (stop_ids, device.type, device.index)
+        cached = cache.get(key)
+        if cached is not None:
+            return cached
+        if len(cache) >= 64:
+            cache.pop(next(iter(cache)))
+        mask_np = greedy_top_tokens.build_shard_stop_mask(
+            self._greedy_head_owner, stop_ids
+        )
+        mask_t = torch.from_numpy(mask_np).to(device)
+        cache[key] = mask_t
+        return mask_t
+
+    def _resolve_deferred_top_tokens(
+        self,
+        selected_hidden: torch.Tensor,
+        rows: min_tokens_mask.StateRows,
+        min_toks: min_tokens_mask.MinTokensState,
+    ) -> torch.Tensor:
+        """Project selected hidden states to greedy ``[rows, 1]`` int64 tokens
+        after settling ``min_tokens`` placeholders."""
+        num_rows = selected_hidden.shape[0]
+        shared = (
+            greedy_top_tokens.build_shared_stop_mask(min_toks, rows, num_rows)
+            if rows
+            else None
+        )
+        if shared is None:
+            return self.compute_top_tokens_from_hidden_states(selected_hidden)
+        device = selected_hidden.device
+        if shared is not greedy_top_tokens.HETEROGENEOUS_STOPS:
+            row_masked_np, stop_ids_tuple = shared
+            col_mask_t = self._get_cached_shard_stop_mask(stop_ids_tuple, device)
+            row_mask_t = torch.from_numpy(row_masked_np).to(device)
+            return self.compute_shared_masked_top_tokens(
+                selected_hidden, row_mask_t, col_mask_t
+            )
+        table = min_tokens_mask.build_stop_table(min_toks, rows, num_rows)
+        if table is None:
+            return self.compute_top_tokens_from_hidden_states(selected_hidden)
+        stop_ids, restore = table
+        assert not restore.any(), (
+            "masked greedy top_tokens cannot run with structured_outputs"
+        )
+        if stop_ids.shape[1] == min_tokens_mask.STOP_IDS_WIDTH:
+            stop_t = torch.from_numpy(np.ascontiguousarray(stop_ids)).to(device)
+            return self.compute_masked_top_tokens(selected_hidden, stop_t)
+        shard_logits = self.compute_greedy_shard_logits(selected_hidden)
+        for start in range(0, stop_ids.shape[1], min_tokens_mask.STOP_IDS_WIDTH):
+            chunk = np.ascontiguousarray(
+                stop_ids[:, start : start + min_tokens_mask.STOP_IDS_WIDTH]
+            )
+            shard_logits = self.mask_greedy_shard_stop_tokens(
+                shard_logits, torch.from_numpy(chunk).to(device)
+            )
+        return self.reduce_greedy_shard_top_tokens(shard_logits)
 
     @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
     def spec_bonus_and_target_logits(
