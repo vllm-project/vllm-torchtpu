@@ -19,10 +19,13 @@ import copy
 import dataclasses
 import json
 from pathlib import Path
-from typing import Literal, TypedDict, Unpack
+from typing import TYPE_CHECKING, Literal, TypedDict, Unpack
 
 from vllm_torchtpu.megakernel import advisor
 from vllm_torchtpu.megakernel.advisor import constants, models, specs, verdict
+
+if TYPE_CHECKING:
+    import pytest
 
 DEFAULT_MAX_CORE_RANK = max(constants.CORE_LIMITS.verified_ranks)
 DEFAULT_DECODE_REPLICA_BATCH = 16
@@ -37,6 +40,8 @@ ROUND_HALF_UNIT_US = 0.5 * 10.0 ** (-verdict.ROUND_US_DECIMALS)
 ROUND_HALF_UNIT_WEIGHT_GB = 0.00005
 # 3-decimal rounding of `ScopeEstimate.act_hbm_mb`.
 ROUND_HALF_UNIT_ACT_MB = 0.0005
+# 2-decimal rounding of `DisaggHandoffSpec.kv_wire_mb`.
+ROUND_HALF_UNIT_HANDOFF_MB = 0.005
 
 
 def minimal_valid_core_layout(
@@ -44,7 +49,7 @@ def minimal_valid_core_layout(
     *,
     max_rank: int = DEFAULT_MAX_CORE_RANK,
 ) -> advisor.ParallelLayout:
-    """Return a valid core-sized layout preserving EP/DP coupling.
+    """Return a valid core-sized layout preserving EP/DP coupling and modes.
 
     Returns:
         `ParallelLayout` clamped to `max_rank` with valid DP when `tp % ep != 0`.
@@ -59,6 +64,7 @@ def minimal_valid_core_layout(
         pp=1,
         dcp=1,
         pcp=1,
+        execution=layout.execution,
     )
 
 
@@ -76,6 +82,7 @@ class PresetWorkloadOverrides(TypedDict, total=False):
     pp: int | None
     pcp: int | None
     layer_groups: tuple[int, ...] | None
+    execution: constants.ExecutionMode | None
 
 
 def build_preset_workload(
@@ -104,6 +111,7 @@ def build_preset_workload(
     pp_override = overrides.get("pp")
     pcp = overrides.get("pcp")
     layer_groups = overrides.get("layer_groups")
+    execution = overrides.get("execution")
     if batch is not None and per_replica_batch is not None:
         msg = "Pass at most one of batch and per_replica_batch"
         raise ValueError(msg)
@@ -151,6 +159,7 @@ def build_preset_workload(
         pp=base.pp if pp_override is None else pp_override,
         pcp=base.pcp if pcp is None else pcp,
         layer_groups=base.layer_groups if layer_groups is None else layer_groups,
+        execution=base.execution if execution is None else execution,
     )
 
 
@@ -226,11 +235,22 @@ class ProfileOverrides(TypedDict, total=False):
     num_kv_heads: int
     head_dim: int
     intermediate_size: int
+    num_linear_layers: int
+    linear_key_heads: int
+    linear_value_heads: int
     num_moe_layers: int
     num_attention_layers: int
     moe_intermediate_size: int
+    shared_expert_intermediate_size: int
     num_experts: int
     top_k: int
+    kv_lora_rank: int
+    q_lora_rank: int
+    qk_nope_head_dim: int
+    qk_rope_head_dim: int
+    o_lora_rank: int
+    o_groups: int
+    ced_boundary: int
     ar_slots_per_layer: int
     weight_dtype: str
     expert_dtype: str
@@ -241,6 +261,7 @@ class ProfileOverrides(TypedDict, total=False):
     residual_streams: int
     dcp_span: constants.DcpSpan
     expert_act_dtype: str
+    sparse_attn: specs.SparseAttnSpec | None
     hyper_connection: specs.HyperConnectionSpec | None
     layer_families: tuple[str, ...]
 
@@ -264,11 +285,24 @@ def make_profile(
         num_kv_heads=overrides.get("num_kv_heads", 8),
         head_dim=overrides.get("head_dim", 128),
         intermediate_size=overrides.get("intermediate_size", 0),
+        num_linear_layers=overrides.get("num_linear_layers", 0),
+        linear_key_heads=overrides.get("linear_key_heads", 0),
+        linear_value_heads=overrides.get("linear_value_heads", 0),
         num_moe_layers=overrides.get("num_moe_layers", -1),
         num_attention_layers=overrides.get("num_attention_layers", 0),
         moe_intermediate_size=overrides.get("moe_intermediate_size", 0),
+        shared_expert_intermediate_size=overrides.get(
+            "shared_expert_intermediate_size", 0
+        ),
         num_experts=overrides.get("num_experts", 0),
         top_k=overrides.get("top_k", 0),
+        kv_lora_rank=overrides.get("kv_lora_rank", 0),
+        q_lora_rank=overrides.get("q_lora_rank", 0),
+        qk_nope_head_dim=overrides.get("qk_nope_head_dim", 0),
+        qk_rope_head_dim=overrides.get("qk_rope_head_dim", 0),
+        o_lora_rank=overrides.get("o_lora_rank", 0),
+        o_groups=overrides.get("o_groups", 1),
+        ced_boundary=overrides.get("ced_boundary", 0),
         ar_slots_per_layer=overrides.get("ar_slots_per_layer", 2),
         weight_dtype=overrides.get("weight_dtype", "fp8"),
         expert_dtype=overrides.get("expert_dtype", ""),
@@ -279,6 +313,7 @@ def make_profile(
         residual_streams=overrides.get("residual_streams", 1),
         dcp_span=overrides.get("dcp_span", "kv_heads"),
         expert_act_dtype=overrides.get("expert_act_dtype", ""),
+        sparse_attn=overrides.get("sparse_attn"),
         hyper_connection=overrides.get("hyper_connection"),
         layer_families=overrides.get("layer_families", ()),
     )
@@ -300,8 +335,11 @@ class WorkloadOverrides(TypedDict, total=False):
     osl: int
     context: int
     chunk_size: int
+    microbatches: int
     spec_tokens: int
     kv_page_size: int
+    vmem_budget_mib: float | None
+    execution: constants.ExecutionMode | None
     dispatch_regime: specs.DispatchRegime
     moe_mode: specs.MoEMode
     op_overhead_us: float
@@ -330,10 +368,13 @@ def make_workload(
         osl=overrides.get("osl", 1024),
         context=overrides.get("context", 0),
         chunk_size=overrides.get("chunk_size", 0),
+        microbatches=overrides.get("microbatches", 0),
         spec_tokens=overrides.get("spec_tokens", 0),
         kv_page_size=overrides.get(
             "kv_page_size", constants.TURBOQUANT_DEFAULT_PAGE_SIZE
         ),
+        vmem_budget_mib=overrides.get("vmem_budget_mib"),
+        execution=overrides.get("execution"),
         dispatch_regime=overrides.get("dispatch_regime", "auto"),
         moe_mode=overrides.get("moe_mode", "masked_on_chip"),
         op_overhead_us=overrides.get("op_overhead_us", 0.0),
@@ -350,6 +391,8 @@ class ChipOverrides(TypedDict, total=False):
     vector_f32_ops_per_s: float
     ici_link_bw_bytes_per_s: float
     ici_egress_bw_bytes_per_s: float
+    collective_latency_s: float
+    collective_latency_us_bracket: tuple[float, float]
 
 
 def make_chip(
@@ -403,18 +446,28 @@ def make_chip(
         ici_egress_bw_bytes_per_s=overrides.get(
             "ici_egress_bw_bytes_per_s", chip_spec.ici_egress_bw_bytes_per_s
         ),
+        collective_latency_s=overrides.get(
+            "collective_latency_s", chip_spec.collective_latency_s
+        ),
+        collective_latency_us_bracket=overrides.get(
+            "collective_latency_us_bracket", chip_spec.collective_latency_us_bracket
+        ),
     )
 
 
 def make_hf_config(
-    kind: Literal["dense", "moe"] = "moe",
+    kind: Literal["dense", "moe", "csa"] = "moe",
     *,
     num_layers: int = 8,
     hidden_size: int = 2048,
     moe_intermediate_size: int = 2048,
     num_experts: int = 16,
+    ced_boundary: int | None = None,
+    sliding_window: int = 0,
+    text_overrides: dict[str, object] | None = None,
+    quant_overrides: dict[str, object] | None = None,
 ) -> dict[str, object]:
-    """Build a minimal valid dense or MoE HuggingFace config mapping."""
+    """Build a minimal valid dense, MoE, or CSA HuggingFace config mapping."""
     text_config: dict[str, object] = {
         "model_type": "qwen3_5_moe_text",
         "dtype": "bfloat16",
@@ -426,6 +479,28 @@ def make_hf_config(
     }
     if kind == "dense":
         text_config["intermediate_size"] = 4096
+    elif kind == "csa":
+        half_layers = num_layers // 2
+        text_config.update(
+            {
+                "model_type": "glm_moe_dsa",
+                "intermediate_size": 4096,
+                "num_attention_heads": 32,
+                "num_key_value_heads": 4,
+                "head_dim": 128,
+                "vocab_size": 129280,
+                "kv_source_layer_ids": [0, half_layers],
+                "index_source_layer_ids": [0, half_layers],
+                "compress_ratios": [2] * half_layers + [1] * (num_layers - half_layers),
+                "index_topk": 512,
+                "index_n_heads": 8,
+                "index_head_dim": 128,
+            }
+        )
+        if ced_boundary is not None:
+            text_config["ced_boundary"] = ced_boundary
+        if sliding_window > 0:
+            text_config["sliding_window"] = sliding_window
     else:
         text_config.update(
             {
@@ -435,7 +510,271 @@ def make_hf_config(
                 "num_experts_per_tok": 2,
             }
         )
-    return {"text_config": text_config}
+    if text_overrides is not None:
+        text_config.update(text_overrides)
+    payload: dict[str, object] = {"text_config": text_config}
+    if quant_overrides is not None:
+        payload["quantization_config"] = copy.deepcopy(quant_overrides)
+    elif kind == "csa":
+        payload["quantization_config"] = {
+            "quant_method": "fp8",
+            "activation_scheme": "dynamic",
+            "weight_block_size": [128, 128],
+        }
+    return payload
+
+
+class CacheOwnerOverrides(TypedDict, total=False):
+    """Optional `SparseCacheOwner` overrides accepted by `make_cache_owner`."""
+
+    record_tokens: float
+    record_elems: int
+    elem_bytes: float | None
+    record_overhead_bytes: float
+    replication: constants.SparseCacheReplication
+    users: tuple[int, ...]
+    max_scan_records: int | None
+
+
+def make_cache_owner(
+    layer: int = 0,
+    **overrides: Unpack[CacheOwnerOverrides],
+) -> specs.SparseCacheOwner:
+    """Build a `SparseCacheOwner` fixture with concise parameter defaults."""
+    unknown_keys = set(overrides) - set(CacheOwnerOverrides.__annotations__)
+    if unknown_keys:
+        msg = f"Unexpected cache-owner overrides: {sorted(unknown_keys)}"
+        raise TypeError(msg)
+    return specs.SparseCacheOwner(
+        layer=layer,
+        record_tokens=overrides.get("record_tokens", 1.0),
+        record_elems=overrides.get("record_elems", 0),
+        elem_bytes=overrides.get("elem_bytes"),
+        record_overhead_bytes=overrides.get("record_overhead_bytes", 0.0),
+        replication=overrides.get("replication", "per_rank"),
+        users=overrides.get("users", ()),
+        max_scan_records=overrides.get("max_scan_records"),
+    )
+
+
+class SparseSpecOverrides(TypedDict, total=False):
+    """Optional `SparseAttnSpec` overrides accepted by `make_sparse_spec`."""
+
+    window_tokens: int
+    window_bytes_per_token: float
+    window_layers: tuple[int, ...]
+    select_tokens: int
+    index_heads: int
+    index_kv_heads: int
+    index_dim: int
+    index_compress_ratio: int
+    kv_owners: tuple[specs.SparseCacheOwner, ...]
+    index_owners: tuple[specs.SparseCacheOwner, ...]
+    shared_kv_mqa: bool
+    kv_owner_ring_bytes_per_req: int
+
+
+def make_sparse_spec(
+    kind: constants.SparseAttnKind = "csa",
+    **overrides: Unpack[SparseSpecOverrides],
+) -> specs.SparseAttnSpec:
+    """Build a `SparseAttnSpec` fixture with optional window, indexer, and owners."""
+    unknown_keys = set(overrides) - set(SparseSpecOverrides.__annotations__)
+    if unknown_keys:
+        msg = f"Unexpected sparse-spec overrides: {sorted(unknown_keys)}"
+        raise TypeError(msg)
+    return specs.SparseAttnSpec(
+        kind=kind,
+        window_tokens=overrides.get("window_tokens", 0),
+        window_bytes_per_token=overrides.get("window_bytes_per_token", 0.0),
+        window_layers=overrides.get("window_layers", ()),
+        select_tokens=overrides.get("select_tokens", 0),
+        index_heads=overrides.get("index_heads", 0),
+        index_kv_heads=overrides.get("index_kv_heads", 1),
+        index_dim=overrides.get("index_dim", 0),
+        index_compress_ratio=overrides.get("index_compress_ratio", 1),
+        kv_owners=overrides.get("kv_owners", ()),
+        index_owners=overrides.get("index_owners", ()),
+        shared_kv_mqa=overrides.get("shared_kv_mqa", False),
+        kv_owner_ring_bytes_per_req=overrides.get("kv_owner_ring_bytes_per_req", 0),
+    )
+
+
+def register_synthetic_config(
+    monkeypatch: pytest.MonkeyPatch,
+    config_dir: Path,
+    model_name: str,
+    raw_config: dict[str, object],
+) -> Path:
+    """Write HF `config.json` and register its parsed profile for CLI lookup."""
+    config_dir.mkdir(parents=True, exist_ok=True)
+    config_path = config_dir / "config.json"
+    config_path.write_text(json.dumps(raw_config), encoding="utf-8")
+    monkeypatch.setitem(
+        models.MODEL_PRESETS,
+        model_name,
+        models.parse_hf_config_profile(raw_config, name=model_name),
+    )
+    monkeypatch.setitem(models.MODEL_PRESET_DTYPE_BASIS, model_name, "config")
+    return config_path
+
+
+def write_single_preset_json(
+    preset_dir: Path, entry_overrides: dict[str, object]
+) -> None:
+    """Write a minimal `models.json` fixture with one preset entry."""
+    preset_entry: dict[str, object] = {
+        "num_layers": 4,
+        "hidden_size": 128,
+        "intermediate_size": 256,
+        "num_attention_heads": 4,
+        "num_kv_heads": 2,
+        "head_dim": 32,
+        "dtype_basis": "config",
+    }
+    preset_entry.update(entry_overrides)
+    payload = {
+        "schema": 1,
+        "presets": {"demo-model": preset_entry},
+        "aliases": {},
+    }
+    (preset_dir / "models.json").write_text(json.dumps(payload), encoding="utf-8")
+
+
+def build_csa_shared_owner_profile() -> tuple[
+    models.ModelProfile, specs.SparseAttnSpec
+]:
+    """Build a synthetic 40-layer CSA profile sharing KV and index cache owners."""
+    candidate_source_layer = 20
+    num_layers = 40
+    kv_owners_rate2 = tuple(
+        make_cache_owner(
+            layer=layer_idx,
+            record_tokens=2.0,
+            record_elems=512,
+            elem_bytes=1.0,
+            record_overhead_bytes=4.0,
+            replication="per_rank",
+            users=tuple(range(layer_idx, layer_idx + 6)),
+        )
+        for layer_idx in (2, 8, 14)
+    )
+    kv_owners_rate1 = (
+        make_cache_owner(
+            layer=candidate_source_layer,
+            record_tokens=1.0,
+            record_elems=512,
+            elem_bytes=1.0,
+            record_overhead_bytes=4.0,
+            replication="per_rank",
+            users=tuple(range(candidate_source_layer, num_layers)),
+        ),
+    )
+    index_owners_rate2 = tuple(
+        make_cache_owner(
+            layer=layer_idx,
+            record_tokens=2.0,
+            record_elems=128,
+            elem_bytes=1.0,
+            record_overhead_bytes=4.0,
+            replication="per_rank",
+            users=tuple(range(layer_idx, layer_idx + 6)),
+        )
+        for layer_idx in (2, 8, 14)
+    )
+    index_owners_rate1 = tuple(
+        make_cache_owner(
+            layer=layer_idx,
+            record_tokens=1.0,
+            record_elems=128,
+            elem_bytes=1.0,
+            record_overhead_bytes=4.0,
+            replication="per_rank",
+            users=tuple(range(layer_idx, min(num_layers, layer_idx + 4))),
+            max_scan_records=16384 if layer_idx > candidate_source_layer else None,
+        )
+        for layer_idx in (20, 24, 28, 32, 36)
+    )
+    csa_spec = make_sparse_spec(
+        kind="csa",
+        window_tokens=128,
+        window_bytes_per_token=1024.0,
+        window_layers=tuple(range(num_layers)),
+        select_tokens=512,
+        index_heads=32,
+        index_kv_heads=1,
+        index_dim=128,
+        kv_owners=(*kv_owners_rate2, *kv_owners_rate1),
+        index_owners=(*index_owners_rate2, *index_owners_rate1),
+        shared_kv_mqa=True,
+        kv_owner_ring_bytes_per_req=12288,
+    )
+    csa_profile = models.finalize_model_profile(
+        models.ModelProfile(
+            name="synthetic-csa",
+            num_layers=num_layers,
+            hidden_size=5120,
+            num_attention_heads=64,
+            num_kv_heads=1,
+            head_dim=512,
+            q_lora_rank=1280,
+            o_lora_rank=1024,
+            o_groups=8,
+            index_topk=512,
+            index_n_heads=32,
+            index_head_dim=128,
+            sparse_attn=csa_spec,
+        )
+    )
+    return csa_profile, csa_spec
+
+
+def build_saturation_test_profiles() -> tuple[tuple[models.ModelProfile, int], ...]:
+    """Build (profile, saturation_context_cap) fixtures for SWA, QSA, and MSA."""
+    csa_profile, csa_spec = build_csa_shared_owner_profile()
+    swa_only_profile = models.finalize_model_profile(
+        dataclasses.replace(
+            csa_profile,
+            sparse_attn=dataclasses.replace(
+                csa_spec, select_tokens=0, kv_owners=(), index_owners=()
+            ),
+        )
+    )
+    qsa_profile = make_profile(
+        "synthetic-qsa",
+        num_layers=12,
+        hidden_size=2560,
+        num_attention_heads=24,
+        num_kv_heads=2,
+        head_dim=256,
+        sparse_attn=make_sparse_spec(
+            kind="qsa",
+            window_tokens=0,
+            select_tokens=2051,
+            index_heads=4,
+            index_kv_heads=1,
+            index_dim=128,
+            index_compress_ratio=4,
+        ),
+    )
+    msa_profile = make_profile(
+        "synthetic-msa",
+        num_layers=12,
+        hidden_size=4096,
+        num_attention_heads=32,
+        num_kv_heads=4,
+        head_dim=128,
+        dcp_span="tp_group",
+        sparse_attn=make_sparse_spec(
+            kind="msa",
+            window_tokens=128,
+            select_tokens=2048,
+            index_heads=4,
+            index_kv_heads=1,
+            index_dim=128,
+        ),
+    )
+    return (swa_only_profile, 128), (qsa_profile, 2051), (msa_profile, 2176)
 
 
 def measure_kv_context_delta_gb(

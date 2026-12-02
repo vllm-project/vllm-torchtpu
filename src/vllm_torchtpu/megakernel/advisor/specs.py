@@ -48,9 +48,12 @@ from .constants import (
     VALID_COLLECTIVE_PATHS,
     VALID_DMA_BUFFERS,
     DcpSpan,
+    ExecutionMode,
     FusionScope,
     GainBasis,
     HyperConnectionKind,
+    SparseAttnKind,
+    SparseCacheReplication,
 )
 
 if TYPE_CHECKING:
@@ -156,6 +159,7 @@ __all__ = [
     "DisaggHandoffSpec",
     "DispatchRegime",
     "EfficiencySpec",
+    "ExecutionMode",
     "FusionScope",
     "GainBasis",
     "HyperConnectionKind",
@@ -174,6 +178,10 @@ __all__ = [
     "RingPlan",
     "ScopeEstimate",
     "ScopeUiStatus",
+    "SparseAttnKind",
+    "SparseAttnSpec",
+    "SparseCacheOwner",
+    "SparseCacheReplication",
     "StepFloorKind",
     "SupportStatus",
     "WorkloadSpec",
@@ -215,6 +223,145 @@ def _reject_nonfinite_json_constant(constant: str) -> object:
 def load_strict_json(raw_text: str) -> object:
     """Parse JSON strictly, rejecting `NaN`, `Infinity`, and `-Infinity`."""
     return json.loads(raw_text, parse_constant=_reject_nonfinite_json_constant)
+
+
+@dataclass(frozen=True)
+class SparseCacheOwner:
+    """Shared or per-layer sparse KV or indexer cache owner geometry."""
+
+    layer: int
+    record_tokens: float = 1.0
+    record_elems: int = 0
+    elem_bytes: float | None = None
+    record_overhead_bytes: float = 0.0
+    replication: SparseCacheReplication = "per_rank"
+    users: tuple[int, ...] = ()
+    max_scan_records: int | None = None
+
+    def __post_init__(self) -> None:
+        """Validate owner geometry, element byte sizes, and replication mode."""
+        _checked_int(self.layer, "SparseCacheOwner.layer", lo=0)
+        _checked_float(
+            self.record_tokens,
+            "SparseCacheOwner.record_tokens",
+            lo=0.0,
+            strict_lo=True,
+        )
+        _checked_int(self.record_elems, "SparseCacheOwner.record_elems", lo=0)
+        if self.elem_bytes is not None:
+            _checked_float(
+                self.elem_bytes,
+                "SparseCacheOwner.elem_bytes",
+                lo=0.0,
+                strict_lo=True,
+            )
+        _checked_float(
+            self.record_overhead_bytes,
+            "SparseCacheOwner.record_overhead_bytes",
+            lo=0.0,
+        )
+        allowed_replications = get_args(SparseCacheReplication)
+        if (
+            type(self.replication) is not str
+            or self.replication not in allowed_replications
+        ):
+            msg = (
+                "SparseCacheOwner.replication must be one of "
+                f"{list(allowed_replications)}, got {self.replication!r}"
+            )
+            raise errors.MegakernelConfigError(msg)
+        _checked_nonneg_int_tuple(self.users, "SparseCacheOwner.users")
+        if self.max_scan_records is not None:
+            _checked_int(
+                self.max_scan_records, "SparseCacheOwner.max_scan_records", lo=1
+            )
+
+
+@dataclass(frozen=True)
+class SparseAttnSpec:
+    """Unified sparse-attention specification across QSA, CSA, and MSA.
+
+    Covers Query-Selected Sparse Attention (`qsa`), Compressed Sparse
+    Attention (`csa`), and Multi-Scale Sparse Attention (`msa`).
+    """
+
+    kind: SparseAttnKind
+    window_tokens: int = 0
+    window_bytes_per_token: float = 0.0
+    window_layers: tuple[int, ...] = ()
+    select_tokens: int = 0
+    index_heads: int = 0
+    index_kv_heads: int = 1
+    index_dim: int = 0
+    index_compress_ratio: int = 1
+    kv_owners: tuple[SparseCacheOwner, ...] = ()
+    index_owners: tuple[SparseCacheOwner, ...] = ()
+    # Multi-Query Attention (MQA): single shared KV projection/cache tensor.
+    shared_kv_mqa: bool = False
+    kv_owner_ring_bytes_per_req: int = 0
+
+    def __post_init__(self) -> None:
+        """Validate sparse attention kind, window, indexer geometry, and owners."""
+        allowed_kinds = get_args(SparseAttnKind)
+        if type(self.kind) is not str or self.kind not in allowed_kinds:
+            msg = (
+                f"SparseAttnSpec.kind must be one of {list(allowed_kinds)}, "
+                f"got {self.kind!r}"
+            )
+            raise errors.MegakernelConfigError(msg)
+        _checked_int(self.window_tokens, "SparseAttnSpec.window_tokens", lo=0)
+        _checked_float(
+            self.window_bytes_per_token, "SparseAttnSpec.window_bytes_per_token", lo=0.0
+        )
+        _checked_nonneg_int_tuple(self.window_layers, "SparseAttnSpec.window_layers")
+        _checked_int(self.select_tokens, "SparseAttnSpec.select_tokens", lo=0)
+        _checked_int(self.index_heads, "SparseAttnSpec.index_heads", lo=0)
+        _checked_int(self.index_kv_heads, "SparseAttnSpec.index_kv_heads", lo=1)
+        if self.index_heads > 0 and (
+            self.index_kv_heads > self.index_heads
+            or self.index_heads % self.index_kv_heads != 0
+        ):
+            msg = (
+                f"SparseAttnSpec.index_kv_heads ({self.index_kv_heads}) must be "
+                f"<= index_heads ({self.index_heads}) and divide it evenly"
+            )
+            raise errors.MegakernelConfigError(msg)
+        _checked_int(self.index_dim, "SparseAttnSpec.index_dim", lo=0)
+        _checked_int(
+            self.index_compress_ratio, "SparseAttnSpec.index_compress_ratio", lo=1
+        )
+        scalar_bool(self.shared_kv_mqa, "SparseAttnSpec.shared_kv_mqa")
+        _checked_int(
+            self.kv_owner_ring_bytes_per_req,
+            "SparseAttnSpec.kv_owner_ring_bytes_per_req",
+            lo=0,
+        )
+        if type(self.kv_owners) is not tuple or any(
+            type(owner) is not SparseCacheOwner for owner in self.kv_owners
+        ):
+            msg = "SparseAttnSpec.kv_owners must be a tuple of SparseCacheOwner"
+            raise errors.MegakernelConfigError(msg)
+        if type(self.index_owners) is not tuple or any(
+            type(owner) is not SparseCacheOwner for owner in self.index_owners
+        ):
+            msg = "SparseAttnSpec.index_owners must be a tuple of SparseCacheOwner"
+            raise errors.MegakernelConfigError(msg)
+        if (
+            self.kind == "csa"
+            and not self.kv_owners
+            and not self.has_separate_window
+            and not self.index_owners
+        ):
+            msg = (
+                "SparseAttnSpec(kind='csa') requires non-empty kv_owners or "
+                "a separate sliding window"
+            )
+            raise errors.MegakernelConfigError(msg)
+
+    @property
+    def has_separate_window(self) -> bool:
+        """Return whether the sliding window is stored and priced separately."""
+        return self.window_tokens > 0 and self.window_bytes_per_token > 0
 
 
 def as_mapping(val: object) -> Mapping[str, object] | None:
@@ -340,6 +487,16 @@ def _normalize_chip_name(chip_name: str, *, strip_megacore: bool = False) -> str
         base = raw.removesuffix("_megacore")
         return f"{CHIP_ALIASES.get(base, base)}_megacore"
     return CHIP_ALIASES.get(raw, raw)
+
+
+def _checked_nonneg_int_tuple(val: object, field_name: str) -> tuple[int, ...]:
+    """Validate that `val` is a strict tuple of non-negative integers."""
+    if type(val) is not tuple:
+        msg = f"{field_name} must be a tuple of non-negative ints, got {val!r}"
+        raise errors.MegakernelConfigError(msg)
+    for index, item in enumerate(val):
+        _checked_int(item, f"{field_name}[{index}]", lo=0)
+    return val
 
 
 def public_calibration_path(
@@ -1281,7 +1438,16 @@ class WorkloadSpec:
     # True when the caller explicitly fixed moe_mode rather than leaving it unpinned.
     moe_mode_explicit: bool = False
     latent_proj_tp: int = 0
+    # Optional explicit step execution override (`None` inherits `layout_execution`).
+    execution: ExecutionMode | None = None
+    # Layout-level execution default set by `with_layout`.
+    layout_execution: ExecutionMode = "full"
     kv_page_size: int = TURBOQUANT_DEFAULT_PAGE_SIZE
+
+    @property
+    def effective_execution(self) -> ExecutionMode:
+        """Return explicit user execution override if set, else layout default."""
+        return self.execution if self.execution is not None else self.layout_execution
 
     def _validate_literals_and_bools(self) -> None:
         """Enforce exact string literals and strict boolean flags."""
@@ -1290,12 +1456,23 @@ class WorkloadSpec:
             ("moe_mode", get_args(MoEMode)),
             ("objective", get_args(ObjectiveMode)),
             ("dispatch_regime", get_args(DispatchRegime)),
+            ("layout_execution", get_args(ExecutionMode)),
         )
         for name, allowed in literal_checks:
             val = getattr(self, name)
             if type(val) is not str or val not in allowed:
                 msg = f"WorkloadSpec.{name} must be one of {list(allowed)}, got {val!r}"
                 raise errors.MegakernelConfigError(msg)
+        allowed_execution_modes = get_args(ExecutionMode)
+        if self.execution is not None and (
+            type(self.execution) is not str
+            or self.execution not in allowed_execution_modes
+        ):
+            msg = (
+                "WorkloadSpec.execution must be one of "
+                f"{list(allowed_execution_modes)}, got {self.execution!r}"
+            )
+            raise errors.MegakernelConfigError(msg)
         for name in (
             "vmem_alias",
             "vmem_fit_headroom",
@@ -1374,7 +1551,7 @@ class WorkloadSpec:
         align_batch: bool = False,
         override_layer_groups: bool = False,
     ) -> WorkloadSpec:
-        """Return a copy carrying `layout` axes, groups, and reconciled `kv_split`."""
+        """Return a copy carrying `layout` axes, execution, groups, and `kv_split`."""
         eff_pcp = max(1, layout.pcp) if self.phase in ("prefill", "mixed") else 1
         eff_dcp = 1 if self.phase == "prefill" else max(1, layout.dcp)
         eff_tp = (
@@ -1415,6 +1592,7 @@ class WorkloadSpec:
             pcp=layout.pcp,
             kv_split=kv_split,
             layer_groups=layer_groups,
+            layout_execution=layout.execution,
         )
 
 
@@ -1631,6 +1809,7 @@ class ParallelismRecommendation:
     pcp: int = 1
     source: str = ""
     layer_groups: tuple[int, ...] = ()
+    execution: ExecutionMode = "full"
     spec_tokens: int = 0
 
     def label(self) -> str:
@@ -1909,6 +2088,24 @@ def workload_spec_from_mapping(payload: Mapping[str, object]) -> WorkloadSpec:
             f"WorkloadSpec.tiles must be None or Tiles, got {type(raw_tiles).__name__}"
         )
         raise errors.MegakernelConfigError(msg)
+    raw_execution_mode = payload.get("execution")
+    execution = (
+        cast(
+            "ExecutionMode",
+            opt_enum_field(payload, "execution", "full", get_args(ExecutionMode)),
+        )
+        if raw_execution_mode is not None
+        else defaults.execution
+    )
+    layout_execution = cast(
+        "ExecutionMode",
+        opt_enum_field(
+            payload,
+            "layout_execution",
+            defaults.layout_execution,
+            get_args(ExecutionMode),
+        ),
+    )
     return WorkloadSpec(
         phase=phase,
         batch=opt_int_field(payload, "batch", defaults.batch),
@@ -1989,5 +2186,7 @@ def workload_spec_from_mapping(payload: Mapping[str, object]) -> WorkloadSpec:
         latent_proj_tp=opt_int_field(
             payload, "latent_proj_tp", defaults.latent_proj_tp
         ),
+        execution=execution,
+        layout_execution=layout_execution,
         kv_page_size=opt_int_field(payload, "kv_page_size", defaults.kv_page_size),
     )

@@ -1487,7 +1487,7 @@ def _build_provenance_metrics(
         step_floor_src = (
             f"end-to-end PP={workload.pp} roofline floor "
             f"({inputs.profile.num_layers} layers + {workload.pp - 1} handoffs"
-            f"{extra}, scope={fastest.scope})"
+            f"{extra}, equal-count stage partition, scope={fastest.scope})"
         )
     else:
         e2e_delta_ops = delta_ops * lat_mult
@@ -1850,7 +1850,10 @@ def _collective_hop_counts(
     )
     a2a_factor_hops = a2a_hops if scope_context.eff_tp > 1 else 0
     dcp_ranks = effective_dcp(workload)
-    if scope_context.has_dsa:
+    if scope_context.has_dsa and (
+        scope_context.dcp_post_attn_hops > 0
+        or scope_context.dcp_query_all_gather_hops > 0
+    ):
         dcp_total_hops = (
             scope_context.dcp_post_attn_hops + scope_context.dcp_query_all_gather_hops
         )
@@ -2342,6 +2345,7 @@ def _apply_saturation_comparison(
         dcp=effective_dcp(workload),
         pcp=effective_pcp(workload),
         layer_groups=workload.layer_groups,
+        execution=workload.effective_execution,
     )
     if current_layout.label() == preset.saturation.label():
         return outcome

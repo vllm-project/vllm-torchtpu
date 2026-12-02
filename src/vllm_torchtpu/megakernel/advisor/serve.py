@@ -575,6 +575,8 @@ def _matches_startup_bucket_schedule(
         return False
     if not _matches_startup_moe_mode(workload, ref, sweep):
         return False
+    if workload.effective_execution != ref.effective_execution:
+        return False
     vmem = (
         workload.vmem_budget_mib
         if workload.vmem_budget_mib is not None
@@ -605,6 +607,8 @@ def _matches_startup_bucket_schedule(
         layer_groups=ref.layer_groups,
         moe_mode=ref.moe_mode,
         moe_mode_explicit=ref.moe_mode_explicit,
+        execution=ref.execution,
+        layout_execution=ref.layout_execution,
         vmem_budget_mib=ref.vmem_budget_mib
         if math.isclose(vmem, ref_vmem, rel_tol=0.0, abs_tol=1e-6)
         else workload.vmem_budget_mib,
