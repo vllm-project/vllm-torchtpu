@@ -6,6 +6,7 @@ Generated from `tests/roofline/fixtures/manifest.json` and `tests/roofline/golde
 
 | Fixture | Repo | Layers | Hidden | Heads (Q/KV) | Experts (Total/Top-K) | Vocab |
 | :--- | :--- | ---: | ---: | :--- | :--- | ---: |
+| `deepseek_v4_1_flash.json` | `deepseek-ai/DeepSeek-V4.1-Flash` | 40 | 5120 | 64/1 | 384/6 | 129280 |
 | `glm_5_2_fp8.json` | `zai-org/GLM-5.2-FP8` | 78 | 6144 | 64/64 | 256/8 | 154880 |
 | `glm_5_2_nvfp4.json` | `nvidia/GLM-5.2-NVFP4` | 78 | 6144 | 64/64 | 256/8 | 154880 |
 | `qwen3_5_397b_fp8.json` | `Qwen/Qwen3.5-397B-A17B-FP8` | 60 | 4096 | 32/2 | 512/10 | 248320 |
@@ -17,6 +18,9 @@ TPU serving cache policy: `--kv-dtype fp8` for all checkpoints and `--state-dtyp
 
 | Model | Chip Budget | Legal Candidates | Top Layout | TPOT Floor (ms) | Est. Output (tok/s/chip) | Output Ceiling (tok/s/chip) |
 | :--- | :--- | ---: | :--- | ---: | ---: | ---: |
+| `deepseek_v4_1_flash` | 4 (`2x2x1`) | 174 | `1x2x2x1 (TP2 x DP4 x EP8)` | 1.40 | 1,018.6 | 10,925.0 |
+| `deepseek_v4_1_flash` | 8 (`2x2x2`) | 689 | `1x2x2x1 (TP2 x DP4 x EP8)` | 1.40 | 1,018.6 | 10,925.0 |
+| `deepseek_v4_1_flash` | 16 (`2x2x4`) | 1964 | `1x2x2x1 (TP2 x DP4 x EP8)` | 1.40 | 1,018.6 | 10,925.0 |
 | `glm_5_2_fp8` | 4 (`2x2x1`) | 108 | `1x2x2x1 (TP8 x EP8 x DCP8)` | 1.76 | 371.3 | 2,729.5 |
 | `glm_5_2_fp8` | 8 (`2x2x2`) | 513 | `1x2x2x2 (TP2 x DP8 x EP16 x DCP2)` | 3.52 | 459.0 | 2,179.1 |
 | `glm_5_2_fp8` | 16 (`2x2x4`) | 1590 | `1x2x2x2 (TP2 x DP8 x EP16 x DCP2)` | 3.52 | 459.0 | 2,179.1 |

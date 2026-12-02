@@ -37,12 +37,18 @@ FIXTURES_DIR = ROOT_DIR / "fixtures"
 GOLDEN_DIR = ROOT_DIR / "golden"
 GOLDEN_SCENARIOS_PATH = GOLDEN_DIR / "scenarios.json"
 
-GOLDEN_CHECKPOINTS: tuple[tuple[str, str], ...] = (
-    ("qwen3_5_397b_fp8", "qwen3_5_397b_fp8.json"),
-    ("qwen3_5_397b_nvfp4", "qwen3_5_397b_nvfp4.json"),
-    ("glm_5_2_fp8", "glm_5_2_fp8.json"),
-    ("glm_5_2_nvfp4", "glm_5_2_nvfp4.json"),
-)
+
+def _load_golden_checkpoints() -> tuple[tuple[str, str], ...]:
+    """Load (checkpoint_id, fixture_filename) pairs from fixtures/manifest.json."""
+    manifest = json.loads((FIXTURES_DIR / "manifest.json").read_text(encoding="utf-8"))
+    return tuple(
+        (Path(fixture_name).stem, fixture_name)
+        for entry in manifest["checkpoints"]
+        for fixture_name in (str(entry["fixture"]),)
+    )
+
+
+GOLDEN_CHECKPOINTS: tuple[tuple[str, str], ...] = _load_golden_checkpoints()
 GOLDEN_SLICES: tuple[tuple[str, int], ...] = (
     ("2x2x1", 4),
     ("2x2x2", 8),

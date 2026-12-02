@@ -240,8 +240,11 @@ def is_unit_dtypes(dtypes: Dtypes) -> bool:
 
 def host_table_elem_bytes(spec: HostTableSpec, dtypes: Dtypes) -> float:
     """Return bytes per host-table element, yielding 1.0 under unit dtypes."""
-    extra = 0.0 if is_unit_dtypes(dtypes) else max(0.0, spec.scale_ratio)
-    return role_dtype_bytes(dtypes, spec.table_dtype_role) + extra
+    if is_unit_dtypes(dtypes):
+        return 1.0
+    if spec.fixed_elem_bytes > 0.0:
+        return spec.fixed_elem_bytes
+    return role_dtype_bytes(dtypes, spec.table_dtype_role) + max(0.0, spec.scale_ratio)
 
 
 def is_tp_dcp_span(geometry: ModelGeometry) -> bool:

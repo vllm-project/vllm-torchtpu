@@ -128,7 +128,7 @@ _CONTINUITY_REL_TOL: float = 1e-3
 _TINY_THINK_TIME_S: float = 1e-6
 _TINY_HIT_EPS: float = 1e-6
 _ONE_GB: float = 1.0
-_MAX_GOLDEN_JSON_BYTES: int = 512_000
+_MAX_GOLDEN_BYTES_PER_SCENARIO: int = 2500
 _GOLDEN_SAMPLE_CASES: tuple[tuple[str, str, str, int, str, str], ...] = (
     ("qwen3_5_397b_fp8", "qwen3_5_397b_fp8.json", "2x2x1", 4, "mixed", "chat-8k1k"),
     (
@@ -1352,7 +1352,16 @@ def test_bound_ordering_holds_over_generated_inputs() -> None:
         assert (
             max(hbm_s, mm_s, vec_s, coll_s) <= floor_result.resource_bound_s + _EPS_TOL
         )
-    _check_disagg_pp_part_invariants(models, chip_base)
+
+
+@pytest.mark.parametrize("fixture_name", LOCKED_FIXTURE_FILES)
+def test_disagg_pp_part_invariants(fixture_name: str) -> None:
+    """Verify disagg PP partition candidates match pp_part-aware bounds per fixture."""
+    bundle = load_locked_bundle(fixture_name)
+    _check_disagg_pp_part_invariants(
+        ((bundle.geometry, bundle.dtypes),),
+        CHIPS["tpu7x"],
+    )
 
 
 @pytest.mark.parametrize(
@@ -1665,16 +1674,18 @@ def test_spec_zero_weights_dspark_single_pass_vector() -> None:
 
 
 def test_golden_scenario_grid_metadata() -> None:
-    """Golden grid stays compact (<500 KB), complete (72/72), and non-empty."""
+    """Golden grid stays compact (<=2500 B/scenario), complete, and non-empty."""
     golden_path = Path(__file__).resolve().parent / "golden" / "scenarios.json"
     assert golden_path.exists()
-    assert golden_path.stat().st_size < _MAX_GOLDEN_JSON_BYTES
     data = json.loads(golden_path.read_text(encoding="utf-8"))
     expected_count = (
         len(regen_golden.GOLDEN_CHECKPOINTS)
         * len(regen_golden.GOLDEN_SLICES)
         * len(regen_golden.GOLDEN_MODES)
         * len(regen_golden.GOLDEN_PRESETS)
+    )
+    assert golden_path.stat().st_size <= (
+        expected_count * _MAX_GOLDEN_BYTES_PER_SCENARIO
     )
     assert data["scenario_count"] == expected_count
     assert len(data["scenarios"]) == expected_count

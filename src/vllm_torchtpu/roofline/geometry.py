@@ -22,7 +22,12 @@ from functools import lru_cache
 from typing import Literal
 
 from .constants import (
+    BF16_BYTES,
     BLOCK_PARALLEL_ENABLED,
+    CSA2_INDEX_RECORD_BYTES,
+    FP8_BYTES,
+    FP8_UE8M0_BYTES,
+    FP32_BYTES,
     GLU_MATMUL_COUNT,
     HF_REPO_TO_CANONICAL_ID,
     HYBRID_PATTERN_MAP,
@@ -300,6 +305,7 @@ class HostTableSpec:
     layer_ids: tuple[int, ...]
     elem_count: int
     scale_ratio: float = 0.0
+    fixed_elem_bytes: float = 0.0
     table_dtype_role: Literal["w_expert", "w_dense", "w_aux"] = "w_expert"
     dense_proj_dtype_role: Literal["w_dense", "w_aux"] = "w_dense"
     default_hbm_resident: bool = False
@@ -318,6 +324,7 @@ class HostTableSpec:
             "HostTableSpec",
             self.elem_count,
             self.scale_ratio,
+            self.fixed_elem_bytes,
             self.h2d_bytes_per_tok,
             self.state_bytes_per_req,
             self.dense_proj_params,
@@ -778,8 +785,294 @@ def _has_gdn_kda_heads(text_cfg: Mapping[str, object]) -> bool:
     )
 
 
-def _validate_modeled_attention_variants(text_config: Mapping[str, object]) -> None:
+def _allows_csa2(spec: ModelSpec | None) -> bool:
+    """Return True when a canonical model spec allows CSA2 sparse attention."""
+    return spec is not None and "csa2" in spec.allowed_layer_kinds
+
+
+def _is_csa2_config(text_config: Mapping[str, object]) -> bool:
+    """Return True when config declares CSA2 sparse KV or index source layers."""
+    return bool(
+        _as_sequence(text_config.get("kv_source_layer_ids"))
+        or _as_sequence(text_config.get("index_source_layer_ids"))
+    )
+
+
+def _require_int_field(
+    raw: object,
+    key_name: str,
+    *,
+    min_value: int = 0,
+) -> int:
+    """Validate that a present config scalar is an integer >= min_value."""
+    if type(raw) is not int:
+        msg = f"{key_name} must be an integer >= {min_value}, got {raw!r}"
+        raise ValueError(msg)
+    if raw < min_value:
+        msg = f"{key_name} must be >= {min_value}, got {raw!r}"
+        raise ValueError(msg)
+    return raw
+
+
+def _parse_layer_id_tuple(
+    raw: object,
+    key_name: str,
+    num_layers: int,
+) -> tuple[int, ...]:
+    """Parse and range-check a sequence of 0-based layer indices."""
+    if raw is None:
+        return ()
+    seq = _as_sequence(raw)
+    if seq is None:
+        msg = f"{key_name} must be a sequence of layer indices, got {raw!r}"
+        raise ValueError(msg)
+    ids: list[int] = []
+    for item in seq:
+        if type(item) is not int:
+            msg = f"{key_name} entry {item!r} must be an integer in [0, {num_layers})"
+            raise ValueError(msg)
+        if item < 0 or item >= num_layers:
+            msg = f"{key_name} entry {item!r} out of range [0, {num_layers})"
+            raise ValueError(msg)
+        ids.append(item)
+    return tuple(ids)
+
+
+def _resolve_csa2_sparse_spec(
+    text_config: Mapping[str, object],
+    num_layers: int,
+    head_dim: int,
+    sliding_window: int,
+) -> SparseAttnSpec | None:
+    """Build CSA2 SparseAttnSpec when sparse KV/index source layers are declared."""
+    raw_kv = text_config.get("kv_source_layer_ids")
+    raw_idx = text_config.get("index_source_layer_ids")
+    if raw_kv is None and raw_idx is None:
+        return None
+    kv_sources = _parse_layer_id_tuple(raw_kv, "kv_source_layer_ids", num_layers)
+    index_sources = _parse_layer_id_tuple(raw_idx, "index_source_layer_ids", num_layers)
+    if not kv_sources and not index_sources:
+        return None
+    raw_cand_blocks = text_config.get("candidate_topk_blocks")
+    raw_cand_block_size = text_config.get("candidate_block_size")
+    cand_blocks = (
+        _require_int_field(raw_cand_blocks, "candidate_topk_blocks", min_value=1)
+        if raw_cand_blocks is not None
+        else 0
+    )
+    cand_block_size = (
+        _require_int_field(raw_cand_block_size, "candidate_block_size", min_value=1)
+        if raw_cand_block_size is not None
+        else 0
+    )
+    candidate_scan_cap = (
+        cand_blocks * cand_block_size
+        if (cand_blocks > 0 and cand_block_size > 0)
+        else 0
+    )
+    raw_ced = text_config.get("candidate_source_layer_id")
+    ced_boundary = (
+        _require_int_field(raw_ced, "candidate_source_layer_id", min_value=0)
+        if raw_ced is not None
+        else 0
+    )
+    if ced_boundary >= num_layers:
+        msg = f"candidate_source_layer_id {raw_ced!r} out of range [0, {num_layers})"
+        raise ValueError(msg)
+    raw_o_lora = text_config.get("o_lora_rank")
+    o_lora_rank = (
+        _require_int_field(raw_o_lora, "o_lora_rank", min_value=0)
+        if raw_o_lora is not None
+        else 0
+    )
+    raw_o_groups = text_config.get("o_groups")
+    o_groups = (
+        _require_int_field(raw_o_groups, "o_groups", min_value=1)
+        if raw_o_groups is not None
+        else 1
+    )
+    raw_index_hd = text_config.get("index_head_dim")
+    index_head_dim = (
+        _require_int_field(raw_index_hd, "index_head_dim", min_value=1)
+        if raw_index_hd is not None
+        else 0
+    )
+    index_record_bytes = (
+        float(index_head_dim) * FP8_BYTES + FP32_BYTES
+        if index_head_dim > 0
+        else CSA2_INDEX_RECORD_BYTES
+    )
+    swa_bytes = float(head_dim) * BF16_BYTES if sliding_window > 0 else 0.0
+    return SparseAttnSpec(
+        kind="csa2",
+        kv_source_layer_ids=kv_sources,
+        index_source_layer_ids=index_sources,
+        candidate_scan_cap=candidate_scan_cap,
+        index_record_bytes=index_record_bytes,
+        ced_boundary=ced_boundary,
+        swa_bytes_per_tok=swa_bytes,
+        o_lora_rank=o_lora_rank,
+        o_groups=o_groups,
+    )
+
+
+def _resolve_engram_host_tables(
+    text_config: Mapping[str, object],
+    num_layers: int,
+    hidden: int,
+    hc_mult: int,
+) -> tuple[HostTableSpec, ...]:
+    """Parse Engram host-offloadable embedding tables and dense projections."""
+    layer_ids = _parse_layer_id_tuple(
+        text_config.get("engram_layer_ids"), "engram_layer_ids", num_layers
+    )
+    if not layer_ids:
+        return ()
+    raw_counts = _as_sequence(text_config.get("engram_num_embeddings"))
+    if raw_counts is None or len(raw_counts) != len(layer_ids):
+        msg = (
+            "engram_num_embeddings length must match engram_layer_ids "
+            f"({len(layer_ids)})"
+        )
+        raise ValueError(msg)
+    engram_head_dim = _require_int_field(
+        text_config.get("engram_head_dim"), "engram_head_dim", min_value=1
+    )
+    engram_n_heads = _require_int_field(
+        text_config.get("engram_n_heads"), "engram_n_heads", min_value=1
+    )
+    max_ngram_size = _require_int_field(
+        text_config.get("engram_max_ngram_size"),
+        "engram_max_ngram_size",
+        min_value=2,
+    )
+    ngram_orders = max_ngram_size - 1
+    proj_width = ngram_orders * engram_n_heads * engram_head_dim
+    h2d_per_layer = float(proj_width) * FP8_UE8M0_BYTES
+    dense_proj_per_layer = (hc_mult + 1) * hidden * proj_width
+    tables: list[HostTableSpec] = []
+    for layer_id, raw_rows in zip(layer_ids, raw_counts, strict=True):
+        num_rows = _require_int_field(raw_rows, "engram_num_embeddings", min_value=1)
+        tables.append(
+            HostTableSpec(
+                name=f"engram_l{layer_id}",
+                layer_ids=(layer_id,),
+                elem_count=num_rows * engram_head_dim,
+                scale_ratio=0.0,
+                fixed_elem_bytes=FP8_UE8M0_BYTES,
+                table_dtype_role="w_dense",
+                dense_proj_dtype_role="w_dense",
+                default_hbm_resident=False,
+                shard_axis="dp_local",
+                h2d_bytes_per_tok=h2d_per_layer,
+                dense_proj_params=dense_proj_per_layer,
+            )
+        )
+    return tuple(tables)
+
+
+def _parse_dspark_targets(
+    raw_targets: object,
+    num_layers: int,
+) -> tuple[int, ...]:
+    """Parse and validate unique 0-based DSpark target layer IDs."""
+    if raw_targets is None:
+        return ()
+    if _as_sequence(raw_targets) is None:
+        msg = (
+            "dspark_target_layer_ids must be a sequence of layer indices, "
+            f"got {raw_targets!r}"
+        )
+        raise ValueError(msg)
+    target_ids = _parse_layer_id_tuple(
+        raw_targets, "dspark_target_layer_ids", num_layers
+    )
+    if not target_ids:
+        msg = "dspark_target_layer_ids must be non-empty when specified"
+        raise ValueError(msg)
+    if len(set(target_ids)) != len(target_ids):
+        msg = f"Duplicate dspark_target_layer_ids entries: {target_ids!r}"
+        raise ValueError(msg)
+    return target_ids
+
+
+def _resolve_inline_dspark_spec(
+    text_config: Mapping[str, object],
+    layer_types: tuple[str, ...],
+    dims: tuple[int, int, int, int],
+) -> DraftSpec | None:
+    """Parse inline DSpark draft metadata declared inside main text_config."""
+    mtp_layers, moe_inter, shared_inter, sliding_window = dims
+    if mtp_layers <= 0:
+        return None
+    raw_experts = text_config.get("dspark_n_routed_experts")
+    raw_block = text_config.get("dspark_block_size")
+    raw_targets = text_config.get("dspark_target_layer_ids")
+    raw_markov = text_config.get("dspark_markov_rank")
+    if all(v is None for v in (raw_experts, raw_block, raw_targets, raw_markov)):
+        return None
+    target_ids = _parse_dspark_targets(raw_targets, len(layer_types))
+    block_size = (
+        _require_int_field(raw_block, "dspark_block_size", min_value=1)
+        if raw_block is not None
+        else 1
+    )
+    draft_experts = (
+        _require_int_field(raw_experts, "dspark_n_routed_experts", min_value=0)
+        if raw_experts is not None
+        else 0
+    )
+    raw_top_k = text_config.get("dspark_num_experts_per_tok")
+    draft_top_k = (
+        _require_int_field(raw_top_k, "dspark_num_experts_per_tok", min_value=0)
+        if raw_top_k is not None
+        else 0
+    )
+    if draft_experts > 0 and draft_top_k <= 0:
+        msg = (
+            "Inline DSpark MoE requires positive dspark_num_experts_per_tok "
+            f"when dspark_n_routed_experts={draft_experts}, got {draft_top_k}"
+        )
+        raise ValueError(msg)
+    markov_rank = (
+        _require_int_field(raw_markov, "dspark_markov_rank", min_value=0)
+        if raw_markov is not None
+        else 0
+    )
+    layer_kind = (
+        "csa2"
+        if _is_csa2_config(text_config)
+        else (layer_types[0] if layer_types else "full_attention")
+    )
+    return DraftSpec(
+        kind="dspark",
+        num_layers=mtp_layers,
+        layer_kind=layer_kind,
+        num_experts=draft_experts,
+        top_k=draft_top_k,
+        moe_inter=moe_inter if draft_experts > 0 else 0,
+        shared_inter=shared_inter if draft_experts > 0 else 0,
+        sliding_window=sliding_window,
+        block_size=block_size,
+        fc_in_mult=len(target_ids) if target_ids else 1,
+        markov_rank=markov_rank,
+    )
+
+
+def _validate_modeled_attention_variants(
+    text_config: Mapping[str, object],
+    *,
+    allow_csa2: bool = False,
+) -> None:
     """Fail closed on unmodeled LoRA output projections or SWA-only DSA configs."""
+    if _is_csa2_config(text_config):
+        if not allow_csa2:
+            msg = (
+                "CSA2 sparse attention keys (kv_source_layer_ids / "
+                "index_source_layer_ids) are only supported for CSA2 models"
+            )
+            raise UnsupportedArchitectureError(msg)
+        return
     if _as_int(text_config.get("o_lora_rank")) > 0:
         msg = "Non-zero o_lora_rank attention output projection is not modeled"
         raise UnsupportedArchitectureError(msg)
@@ -1074,7 +1367,11 @@ def resolve_model_identity(
     )
 
 
-def _validate_structural_support(config: Mapping[str, object]) -> None:
+def _validate_structural_support(
+    config: Mapping[str, object],
+    *,
+    allow_csa2: bool | None = None,
+) -> None:
     """Validate attention, recurrence, and layer-type structural support."""
     text_cfg = _validate_text_config(config)
     has_gdn = _has_gdn_kda_heads(text_cfg)
@@ -1083,7 +1380,13 @@ def _validate_structural_support(config: Mapping[str, object]) -> None:
     ):
         msg = "Unmodeled state-space config missing attention and GDN/KDA head keys"
         raise UnsupportedArchitectureError(msg)
-    _validate_modeled_attention_variants(text_cfg)
+    if allow_csa2 is None:
+        scopes = (text_cfg, config) if text_cfg is not config else (text_cfg,)
+        model_type = str(_first_non_none(scopes, "model_type") or "").strip().lower()
+        eff_allow_csa2 = _allows_csa2(_MODEL_TYPE_TO_SPEC.get(model_type))
+    else:
+        eff_allow_csa2 = allow_csa2
+    _validate_modeled_attention_variants(text_cfg, allow_csa2=eff_allow_csa2)
     _validate_layer_types(text_cfg, has_gdn=has_gdn)
 
 
@@ -1119,7 +1422,8 @@ def supports(
 ) -> None:
     """Validate canonical identity and modeled attention/recurrence/FFN families."""
     identity = resolve_model_identity(config, model_ref=model_ref)
-    _validate_structural_support(config)
+    allow_csa2 = _allows_csa2(SUPPORTED_MODELS[identity.canonical_id])
+    _validate_structural_support(config, allow_csa2=allow_csa2)
     text_cfg = _validate_text_config(config)
     raw_layers = text_cfg.get("num_hidden_layers")
     if raw_layers is not None:
@@ -1129,7 +1433,9 @@ def supports(
             index_topk = _as_int(text_cfg.get("index_topk"))
             sliding_window = _as_int(text_cfg.get("sliding_window"))
             specs = (kv_lora_rank, index_topk, sliding_window)
-            layer_types = _resolve_layer_types(text_cfg, config, num_layers, specs)
+            layer_types = _resolve_layer_types(
+                text_cfg, config, num_layers, specs, allow_csa2=allow_csa2
+            )
             _validate_family_layer_kinds(
                 identity, layer_types, kv_lora_rank, index_topk
             )
@@ -1190,6 +1496,8 @@ def _infer_pattern_layer_types(
     text_config: Mapping[str, object],
     num_layers: int,
     specs: tuple[int, int, int],
+    *,
+    allow_csa2: bool = False,
 ) -> tuple[str, ...]:
     """Infer layer types from interval, attention list, or override pattern."""
     kv_lora_rank, index_topk, sliding_window = specs
@@ -1240,7 +1548,9 @@ def _infer_pattern_layer_types(
     )
     use_sw = text_config.get("use_sliding_window")
     eff_sliding_window = 0 if use_sw is False else sliding_window
-    if eff_sliding_window > 0:
+    if allow_csa2 and _is_csa2_config(text_config):
+        default_layers = ("csa2",) * num_layers
+    elif eff_sliding_window > 0:
         if sw_pat < 1:
             msg = (
                 "Config specifies sliding_window without explicit layer_types "
@@ -1295,6 +1605,8 @@ def _resolve_layer_types(
     config: Mapping[str, object],
     num_layers: int,
     specs: tuple[int, int, int],
+    *,
+    allow_csa2: bool = False,
 ) -> tuple[str, ...]:
     """Resolve sequence of layer type strings for each transformer layer."""
     kv_lora_rank, _, _ = specs
@@ -1315,7 +1627,9 @@ def _resolve_layer_types(
                 raise ValueError(msg)
         _validate_full_attention_interval(raw_interval, layer_types)
     else:
-        layer_types = _infer_pattern_layer_types(text_config, num_layers, specs)
+        layer_types = _infer_pattern_layer_types(
+            text_config, num_layers, specs, allow_csa2=allow_csa2
+        )
     if dsa_set is not None and kv_lora_rank > 0:
         return tuple(
             ("dsa" if idx in dsa_set else "mla")
@@ -1523,6 +1837,9 @@ def _resolve_compress_ratios(
     text_config: Mapping[str, object],
     config: Mapping[str, object],
     num_layers: int,
+    mtp_layers: int = 0,
+    *,
+    allow_zero: bool = False,
 ) -> tuple[float, ...]:
     """Resolve per-layer KV compression or retention ratios."""
     raw_compress_ratios = _as_sequence(
@@ -1530,6 +1847,8 @@ def _resolve_compress_ratios(
     )
     if raw_compress_ratios is None or not raw_compress_ratios:
         return ()
+    if mtp_layers > 0 and len(raw_compress_ratios) == num_layers + mtp_layers:
+        raw_compress_ratios = raw_compress_ratios[:num_layers]
     if len(raw_compress_ratios) != num_layers:
         msg = (
             f"compress_ratios length {len(raw_compress_ratios)} != "
@@ -1537,7 +1856,11 @@ def _resolve_compress_ratios(
         )
         raise ValueError(msg)
     compress_ratios = tuple(_as_float(item) for item in raw_compress_ratios)
-    if any(ratio <= 0.0 for ratio in compress_ratios):
+    if allow_zero:
+        if any(ratio < 0.0 for ratio in compress_ratios):
+            msg = f"compress_ratios entries must be >= 0, got {compress_ratios}"
+            raise ValueError(msg)
+    elif any(ratio <= 0.0 for ratio in compress_ratios):
         msg = f"compress_ratios entries must be > 0, got {compress_ratios}"
         raise ValueError(msg)
     return compress_ratios
@@ -1626,6 +1949,8 @@ def _extract_extended_fields(
     text_config: Mapping[str, object],
     config: Mapping[str, object],
     num_layers: int,
+    *,
+    allow_csa2: bool = False,
 ) -> _ExtendedGeometryFields:
     """Parse MTP, PLE, IndexShare, HC, vocab, and block-quant dimensions."""
     scopes = (text_config, config) if text_config is not config else (text_config,)
@@ -1669,7 +1994,13 @@ def _extract_extended_fields(
         qsa_budget=_as_int(_first_non_none(scopes, "indexer_budget") or 0),
         hc_lowrank=_as_int(_first_non_none(scopes, "hc_lowrank") or 0),
         first_k=_as_int(_first_non_none(scopes, "first_k_dense_replace") or 0),
-        compress_ratios=_resolve_compress_ratios(text_config, config, num_layers),
+        compress_ratios=_resolve_compress_ratios(
+            text_config,
+            config,
+            num_layers,
+            mtp_layers,
+            allow_zero=allow_csa2 and _is_csa2_config(text_config),
+        ),
         block_parallel=_resolve_block_parallel(text_config, config),
         mtp_inter=_as_int(_first_non_none(scopes, "mtp_intermediate_size") or 0),
         hc_mult=max(1, _as_int(raw_hc, 1)),
@@ -1727,7 +2058,8 @@ def _extract_geometry_for_identity(
     hidden, num_layers, num_heads = _validate_present_geometry_fields(
         text_config, config
     )
-    _validate_modeled_attention_variants(text_config)
+    allow_csa2 = _allows_csa2(SUPPORTED_MODELS.get(identity.canonical_id))
+    _validate_modeled_attention_variants(text_config, allow_csa2=allow_csa2)
     raw_kv_heads = text_config.get("num_key_value_heads")
     num_kv_heads = num_heads if raw_kv_heads is None else _as_int(raw_kv_heads)
     raw_head_dim = _as_int(text_config.get("head_dim"))
@@ -1754,7 +2086,11 @@ def _extract_geometry_for_identity(
     global_head_dim = _as_int(text_config.get("global_head_dim"))
 
     layer_types = _resolve_layer_types(
-        text_config, config, num_layers, (kv_lora_rank, index_topk, sliding_window)
+        text_config,
+        config,
+        num_layers,
+        (kv_lora_rank, index_topk, sliding_window),
+        allow_csa2=allow_csa2,
     )
     dense_inter = _as_int(
         _first_present(text_config, "intermediate_size", "dense_intermediate_size")
@@ -1769,7 +2105,22 @@ def _extract_geometry_for_identity(
             text_config, layer_types, (num_heads, num_kv_heads, head_dim)
         )
     )
-    extended = _extract_extended_fields(text_config, config, num_layers)
+    extended = _extract_extended_fields(
+        text_config, config, num_layers, allow_csa2=allow_csa2
+    )
+    sparse_attn = _resolve_csa2_sparse_spec(
+        text_config, num_layers, head_dim, sliding_window
+    )
+    host_tables = _resolve_engram_host_tables(
+        text_config, num_layers, hidden, extended.hc_mult
+    )
+    draft = _resolve_draft_spec(draft_config)
+    if draft is None:
+        draft = _resolve_inline_dspark_spec(
+            text_config,
+            layer_types,
+            (extended.mtp_layers, moe_inter, shared_inter, sliding_window),
+        )
 
     return ModelGeometry(
         hidden=hidden,
@@ -1821,7 +2172,9 @@ def _extract_geometry_for_identity(
         hc_lowrank=extended.hc_lowrank,
         ple_layer_ids=extended.ple_layer_ids,
         max_position_embeddings=extended.max_position_embeddings,
-        draft=_resolve_draft_spec(draft_config),
+        sparse_attn=sparse_attn,
+        host_tables=host_tables,
+        draft=draft,
     )
 
 
@@ -1831,12 +2184,16 @@ def _from_hf_config_dry_run(
     draft_config: Mapping[str, object] | None = None,
 ) -> ModelGeometry:
     """Private dry-run extractor for audit_hf_config on blocked unlisted configs."""
-    _validate_structural_support(config)
     text_cfg = _validate_text_config(config)
     scopes = (text_cfg, config) if text_cfg is not config else (text_cfg,)
     model_type = str(_first_non_none(scopes, "model_type") or "").strip().lower()
+    spec = _MODEL_TYPE_TO_SPEC.get(model_type)
+    allow_csa2 = _allows_csa2(spec)
+    _validate_structural_support(config, allow_csa2=allow_csa2)
     identity = ModelIdentity(
-        canonical_id=model_type or "unlisted",
+        canonical_id=spec.canonical_id
+        if spec is not None
+        else (model_type or "unlisted"),
         model_type=model_type,
         architectures=_resolve_architectures(config, text_cfg),
         hf_repo=None,
@@ -1852,7 +2209,8 @@ def from_hf_config(
 ) -> ModelGeometry:
     """Build ModelGeometry from a supported HuggingFace config mapping."""
     identity = resolve_model_identity(config, model_ref=model_ref)
-    _validate_structural_support(config)
+    allow_csa2 = _allows_csa2(SUPPORTED_MODELS[identity.canonical_id])
+    _validate_structural_support(config, allow_csa2=allow_csa2)
     geometry = _extract_geometry_for_identity(
         config, identity, draft_config=draft_config
     )
