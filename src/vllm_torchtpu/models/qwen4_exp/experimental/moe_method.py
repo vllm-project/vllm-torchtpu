@@ -31,6 +31,7 @@ Layers of any other quantization keep their method.
 import torch
 from vllm.model_executor.layers.fused_moe import RoutedExperts
 
+from vllm_torchtpu.layers.adapter import token_padding
 from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8MoEMethodTPU
 
 from . import plan
@@ -90,6 +91,13 @@ class Qwen4ExpFp8MoEMethod(VllmFp8MoEMethodTPU):
                 # pyrefly: ignore[bad-argument-type]
                 layer.w2_weight_scale_inv,
             )
+            if plan.value("MOE_ADAPTIVE_SKIP_UNROUTED") and plan.value(
+                "TPU_MOE_SKIP_PADDED_TOKENS"
+            ):
+                # Padded rows' logits -> NaN: the kernel then routes them nowhere.
+                router_logits = token_padding.mask_router_logits_for_padding(
+                    router_logits
+                )
             return adaptive_moe.run_adaptive_fused_moe(
                 self,
                 x,
