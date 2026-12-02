@@ -1384,6 +1384,12 @@ class TPUModelRunner(GPUModelRunner):
         self._token_copy_handoff = (
             TokenCopyHandoff() if envs.VLLM_TPU_TOKEN_COPY_HANDOFF else None
         )
+        if self._token_copy_handoff is not None:
+            logger.info(
+                "TokenCopyHandoff: on (VLLM_TPU_TOKEN_COPY_HANDOFF=1; async "
+                "scheduling=%s)",
+                self.scheduler_config.async_scheduling,
+            )
 
     def _init_phased_profiling(self) -> None:
         """Resolves whether USE_PHASED_PROFILER is set and where its traces go.
