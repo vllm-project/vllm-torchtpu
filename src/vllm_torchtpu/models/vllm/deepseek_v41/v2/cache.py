@@ -1,6 +1,7 @@
 """V4.1 paged cache allocation, row addressing and mutation."""
 
 import math
+import os  # layer-split patch
 from dataclasses import dataclass, field
 from typing import Any, Protocol, cast
 
@@ -45,6 +46,11 @@ def uses_csa2_scale_companion(vllm_config) -> bool:
     ) and str(vllm_config.cache_config.cache_dtype).startswith("fp8")
 
 
+def layer_split_buffers() -> int:
+    """layer-split patch: number of block-outer KV buffers (TPU_DSV41_KV_LAYER_SPLIT, default 1)."""
+    return max(1, int(os.environ.get("TPU_DSV41_KV_LAYER_SPLIT", "1") or 1))
+
+
 def reserve_scale_companion(vllm_config, available: int, *, auto: bool = False) -> int:
     """Leave room for the CSA2 FP32 scale companion (one scale per 512-byte
     pool row) and cap at SparseCore's 2-bank pool limit."""
@@ -58,7 +64,8 @@ def reserve_scale_companion(vllm_config, available: int, *, auto: bool = False) 
         available = available // quantum * quantum
     main_budget = available * (ROW_BYTES // 4) // (ROW_BYTES // 4 + 1)
     if envs.TPU_USE_RAIDEN_KV_CACHE_MANAGER:
-        return min(main_budget, SPARSECORE_MAX_POOL_BYTES)
+        # layer-split patch: each of the N layer buffers is one SparseCore bank (one Raiden storage).
+        return min(main_budget, layer_split_buffers() * SPARSECORE_MAX_POOL_BYTES)
     if main_budget < SPARSECORE_MAX_POOL_BYTES + SPARSECORE_MIN_SECOND_BANK_BYTES:
         return min(main_budget, SPARSECORE_MAX_POOL_BYTES)
     return min(
@@ -99,6 +106,82 @@ def native_cache_view(raw, shape, dtype, block_stride_bytes, offset_bytes):
     return pages[:, page_offset : page_offset + page_bytes].view(dtype).reshape(shape)
 
 
+def _materialize_layer_split(
+    kv_cache_config, device, views, num_buffers, csa2_layers, swa_word_layers
+) -> "MaterializedNativeKVCache":
+    """layer-split patch: N block-outer word-row buffers, each holding all blocks of a subset
+    of every cache group's layers (see layer_split.py). Each layer keeps one owner tensor."""
+    import logging
+
+    from vllm_torchtpu.models.vllm.deepseek_v41.v2.layer_split import (
+        LayerPage,
+        check_plan,
+        plan_layer_split,
+    )
+
+    num_blocks = int(kv_cache_config.num_blocks)
+    info = {}
+    for name, view in views.items():
+        assert view.ndim == 4 and view.shape[1] == 1
+        assert view.stride(-1) == 1 and view.stride(-2) == view.shape[-1]
+        itemsize = view.element_size()
+        info[name] = (
+            view.stride(0) * itemsize,
+            view.storage_offset() * itemsize,
+            math.prod(view.shape[2:]) * itemsize,
+        )
+    strides = {stride for stride, _, _ in info.values()}
+    if len(strides) != 1:
+        raise ValueError(f"layer split needs one block stride, got {sorted(strides)}")
+    orig_stride = strides.pop()
+    groups = [
+        [LayerPage(n, info[n][1] % orig_stride, info[n][2]) for n in g.layer_names if n in info]
+        for g in kv_cache_config.kv_cache_groups
+    ]
+    placed = {page.name for pages in groups for page in pages}
+    if placed != set(info):
+        raise ValueError(f"layer split: views outside the cache groups: {sorted(set(info) - placed)[:4]}")
+    plan = plan_layer_split(groups, orig_stride, num_buffers)
+    check_plan(groups, plan)
+    stride = plan.block_stride_bytes
+    rows = num_blocks * stride // ROW_BYTES
+    if envs.TPU_USE_RAIDEN_KV_CACHE_MANAGER:
+        rows = ((rows + 1023) // 1024) * 1024
+    if rows * ROW_BYTES > SPARSECORE_MAX_POOL_BYTES:
+        raise ValueError(
+            f"layer-split buffer {rows * ROW_BYTES} B exceeds the SparseCore limit "
+            f"{SPARSECORE_MAX_POOL_BYTES} B ({num_blocks} blocks x {stride} B); lower the KV bytes "
+            f"or raise TPU_DSV41_KV_LAYER_SPLIT"
+        )
+    owners = [
+        torch.zeros((rows, ROW_WORDS), dtype=torch.int32, device=device) for _ in range(num_buffers)
+    ]
+    caches, native_raw_cache, native_cache_layouts = {}, {}, {}
+    for name, view in views.items():
+        k, offset_bytes = plan.placement[name]
+        owner = owners[k]
+        native_raw_cache[name] = owner
+        native_cache_layouts[name] = ((view.shape[0], *view.shape[2:]), view.dtype, stride, offset_bytes)
+        caches[name] = native_cache_view(
+            owner.view(torch.int8).flatten(), tuple(view.shape), view.dtype, stride, offset_bytes
+        )
+    fp8_layers = [n for n, v in views.items() if v.dtype == torch.uint8 and v.shape[-1] == ROW_BYTES]
+    scale_owners = [torch.zeros((o.shape[0],), dtype=torch.float32, device=device) for o in owners]
+    scale_pools = {n: scale_owners[plan.placement[n][0]] for n in fp8_layers}
+    logging.getLogger(__name__).info(
+        "DSv4.1 KV layer split: %d buffers x %d blocks x %d B stride (orig %d B/block, now %d B/block), "
+        "%d rows each", num_buffers, num_blocks, stride, orig_stride, plan.bytes_per_block, rows)
+    return MaterializedNativeKVCache(
+        kv_caches=caches,
+        raw_tensors=list(owners) + (list(scale_owners) if fp8_layers else []),
+        native_raw_cache=native_raw_cache,
+        native_cache_layouts=native_cache_layouts,
+        scale_pools=scale_pools if fp8_layers else {},
+        csa2_layers=frozenset(csa2_layers),
+        swa_word_layers=frozenset(swa_word_layers),
+    )
+
+
 def materialize_upstream_kv_cache(
     kv_cache_config,
     device,
@@ -134,6 +217,10 @@ def materialize_upstream_kv_cache(
     # entire pool on every read, even when only a few rows are requested.
     if word_rows:
         assert pool_bytes % ROW_BYTES == 0, pool_bytes
+    if word_rows and not layout.is_layer_compact and layer_split_buffers() > 1:  # layer-split patch
+        return _materialize_layer_split(
+            kv_cache_config, device, views, layer_split_buffers(), csa2_layers, swa_word_layers
+        )
     num_pools = backing_bytes // pool_bytes
     split_banks = word_rows and pool_bytes > SPARSECORE_MAX_POOL_BYTES
     if split_banks:
