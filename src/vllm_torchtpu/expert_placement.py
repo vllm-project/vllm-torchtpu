@@ -444,8 +444,13 @@ def install_expert_placement() -> None:
     def placed_all_weights(self, model_config, model):
         yield from _placed_stream(get_all_weights(self, model_config, model))
 
-    def placed_weights_iterator(self, model_or_path, revision):
-        yield from _placed_stream(streamed(self, model_or_path, revision))
+    def placed_weights_iterator(
+        self, model_or_path, revision, is_unused_weight=None
+    ):
+        # vLLM >= 0.33 passes is_unused_weight (RunaiModelStreamerLoader).
+        yield from _placed_stream(
+            streamed(self, model_or_path, revision, is_unused_weight)
+        )
 
     expert_map_manager.determine_expert_map = determine_expert_map
     RoutedExperts.update_expert_map_info = update_expert_map_info
