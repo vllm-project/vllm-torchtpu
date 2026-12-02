@@ -21,7 +21,9 @@ quadratic pricing (option quadratic_cost) off and on. PrefixAwareScheduler
 does not sort.
 """
 
+import importlib.util
 import logging
+import pathlib
 import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -415,3 +417,27 @@ def test_a_failing_estimate_is_logged_and_counts_as_zero():
         estimator.error = ValueError
         assert s._external_warmth(_req("r-other", 100_000, time.time()), 0) == 0
         assert warn.call_count == 2 and "ValueError" in warn.call_args.args
+
+
+def test_the_host_time_benchmark_runs_its_entries_configuration():
+    """scripts/benchmark_pp_chunk_scheduler_host_time.py builds the scheduler
+    over its own stand-in for vLLM's Scheduler.__init__. One step of its
+    entries configuration (prefix_aware, quadratic_cost, aging) runs the
+    waiting sort, the promotion and the pending estimate on that stand-in,
+    so the stand-in cannot fall behind the scheduler unnoticed."""
+    from vllm.utils.hashing import sha256
+    from vllm.v1.core.kv_cache_utils import init_none_hash
+
+    path = (
+        pathlib.Path(__file__).resolve().parents[1]
+        / "scripts"
+        / "benchmark_pp_chunk_scheduler_host_time.py"
+    )
+    spec = importlib.util.spec_from_file_location("pp_host_time_benchmark", path)
+    assert spec is not None and spec.loader is not None
+    benchmark = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(benchmark)
+    init_none_hash(sha256)
+    result = benchmark.run("entries", waiting=150, steps=1)
+    assert result["config"] == "entries" and result["steps"] == 1
+    assert len(result["sort"]) > 0 and len(result["promotion"]) > 0

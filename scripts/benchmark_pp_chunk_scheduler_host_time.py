@@ -183,6 +183,7 @@ def _scheduler(kvm: KVCacheManager, options: dict) -> TpuPipelineChunkScheduler:
         self.running = []
         self.waiting = FCFSRequestQueue()
         self.kv_holding_waiting = FCFSRequestQueue()
+        self._inflight_prefills = set()
         self.policy = SchedulingPolicy.FCFS
         self.block_size = BLOCK
         self.max_model_len = MAX_MODEL_LEN

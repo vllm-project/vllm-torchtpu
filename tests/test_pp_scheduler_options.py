@@ -1275,6 +1275,18 @@ def test_a_host_tier_hit_ranks_between_warm_and_cold_when_its_load_fits():
     # Its warmth is the estimate; the cold request's is 0.
     assert ranks["host"][1] == 6_000
     assert ranks["cold"][1] == 0
+    # Within the host-tier band, the cost is what stays uncached after the
+    # load (4,000 of 10,000 tokens), less the aging: a deeper hit ranks
+    # first, and so does an older request.
+    assert ranks["host"][0][1] == 4_000.0
+    deep = _waiting("deep", 1_000.0)
+    s = _host_tier_sched({"host": 6_000, "deep": 8_000})
+    deep_rank = s._rank_and_warmth(deep, now=1_000.0, ext_room=room)
+    assert deep_rank[0][0] == ranks["host"][0][0] and deep_rank[0] < ranks["host"][0]
+    assert deep_rank[0][1] == 2_000.0
+    s._paw_aging_tok_per_s = 1_000.0
+    older = s._rank_and_warmth(_waiting("host", 999.0), now=1_000.0, ext_room=room)
+    assert older[0][1] == 4_000.0 - 1_000.0
     # No room to admit it (3 blocks), or no room for the load (6,000 tokens
     # are 3 blocks of 2,176): vLLM would refuse it, so it ranks as cold.
     for no_room in ((2, 10), (10, 2)):
@@ -1289,6 +1301,13 @@ def test_the_promotion_counts_a_host_tier_hit_only_if_its_load_fits():
     s._free_blocks_for_ext = lambda: 10
     ranked = s._rank_window([head, host])
     assert ranked[1][0] < ranked[0][0] and ranked[1][1] == 6_000
+    # Two host-tier hits that fit: the deeper one ranks first.
+    s = _host_tier_sched({"host": 6_000, "deep": 8_000})
+    s._get_num_free_blocks = lambda: 10
+    s._free_blocks_for_ext = lambda: 10
+    ranked = s._rank_window([head, host, _waiting("deep", 1_000.0)])
+    assert ranked[2][0] < ranked[1][0] < ranked[0][0]
+    assert [r[0][1] for r in ranked[1:]] == [4_000.0, 2_000.0]
     # Two free blocks for the load: the promotion ranks it as cold.
     s._free_blocks_for_ext = lambda: 2
     ranked = s._rank_window([head, host])
