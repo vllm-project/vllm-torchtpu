@@ -4582,7 +4582,13 @@ class TPURaidenConnectorWorker:
                     dataclasses.replace(fa_registration, tag=tag)
                     for tag in self._stage3_fa_registration_tags()
                 ]
-            terminal = self._stage3_terminal_sends.get(req_id)
+            # One snapshot of both under the poll lock: the poll retires a
+            # registration (its tombstone, then the delete) under the lock, so
+            # a replay never sees neither entry for a finished request and
+            # registers it again.
+            with self._stage3_poll_lock:
+                terminal = self._stage3_terminal_sends.get(req_id)
+                existing = self._stage3_registered_sends.get(req_id)
             if terminal is not None:
                 if (
                     terminal.uuid != uuid
@@ -4594,7 +4600,6 @@ class TPURaidenConnectorWorker:
                         f"registration for req_id={req_id}"
                     )
                 continue
-            existing = self._stage3_registered_sends.get(req_id)
             if existing is not None:
                 if (
                     existing.uuid != uuid

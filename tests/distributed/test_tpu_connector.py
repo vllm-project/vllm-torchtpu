@@ -9345,6 +9345,47 @@ class TestStage3AsyncOptionsThroughGetFinished:
             assert "r1" in worker._stage3_terminal_sends
             assert "r1" not in worker._stage3_registered_sends
 
+    def test_a_replay_checks_one_snapshot_of_the_tombstones_and_registrations(
+        self,
+    ):
+        """A replayed send of a registered request is skipped. The side thread
+        reads the tombstones and the registrations under the poll lock
+        together, so the poll cannot retire the request (its tombstone, then
+        the delete, under the lock) between the two reads. Read one at a time,
+        the replay saw neither entry and registered a finished request again,
+        which then waited for the status probe or the TTL."""
+        worker, _, _, side = _stage3_option_producer({"async_register": True})
+        meta = _stage3_send_meta("r1", 77)
+        retirers: list[threading.Thread] = []
+        with _stage3_option_env():
+            worker._register_stage3_request_blocks(meta, side)
+            assert [c["req_id"] for c in side.register_request_blocks_calls] == ["r1"]
+            registration = worker._stage3_registered_sends["r1"]
+
+            def poll_retires_r1():
+                with worker._stage3_poll_lock:
+                    worker._stage3_terminal_sends["r1"] = registration
+                    del worker._stage3_registered_sends["r1"]
+
+            class RetiredAfterThisRead(dict):
+                def get(self, key, default=None):
+                    value = super().get(key, default)
+                    if key == "r1" and not retirers:
+                        thread = threading.Thread(target=poll_retires_r1)
+                        retirers.append(thread)
+                        thread.start()
+                        thread.join(0.3)
+                    return value
+
+            worker._stage3_terminal_sends = RetiredAfterThisRead(
+                worker._stage3_terminal_sends
+            )
+            worker._register_stage3_request_blocks(meta, side)
+            retirers[0].join(5.0)
+        assert [c["req_id"] for c in side.register_request_blocks_calls] == ["r1"]
+        assert "r1" in worker._stage3_terminal_sends
+        assert "r1" not in worker._stage3_registered_sends
+
     def test_a_kept_terminal_of_a_released_request_is_dropped(self):
         """A terminal kept while a release-only step was pending matches no
         registration once the step ends: it is dropped (as an unmatched
