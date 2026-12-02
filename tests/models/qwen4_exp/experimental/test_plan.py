@@ -48,7 +48,9 @@ def test_every_profile_pins_every_slot_with_known_variants():
             assert choices and set(choices) <= set(VARIANTS[slot]), (name, slot)
 
 
-def test_unbound_plan_names_a_variant_of_every_slot():
+def test_unbound_plan_names_a_variant_of_every_slot(monkeypatch):
+    monkeypatch.setattr(plan, "_bound", None)
+    monkeypatch.setattr(plan, "_bound_config_overrides", {})
     assert set(plan.UNBOUND_PLAN) == set(VARIANTS)
     assert plan.features()["QWEN4_EXP_PACK_MAIN_KV"] is False  # plain, unbound
     for slot, name in plan.UNBOUND_PLAN.items():
@@ -99,6 +101,7 @@ def test_profile_selection_and_eligibility():
     small = plan.resolve_plan(_config(max_num_seqs=16, gpu_util=0.95))
     assert small["decode_batch"] == "small"
     assert small["pool_budget"] == "auto"
+    assert plan.resolve_plan(_config(gpu_util=None))["pool_budget"] == "auto"
     assert plan.resolve_plan(_config("agentx-c48"))["c48_stack"] == "on"
     assert set(PROFILES) == {"agentx-mixed-256k", "agentx-c48"}
     with pytest.raises(ValueError):
