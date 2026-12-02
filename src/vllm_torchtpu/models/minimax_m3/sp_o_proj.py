@@ -95,13 +95,16 @@ def prepare(o_proj: nn.Module) -> None:
     common = _all_gather_cpu(scale.float()).amax(dim=0)
     shift = (scale.float().cpu() / common).to(device)
     w = (o_proj.weight.data.float() * shift).to(torch.float8_e4m3fn)
-    fold = _fold_group_weight(w)
-    if fold is not None:
-        o_proj.register_buffer(FOLD_WEIGHT_ATTR, fold.to(device), persistent=False)
     if mode() == "replicate":
         # gloo carries no 8-bit float: send the bytes as int32.
         w = _all_gather_cpu(w.cpu().view(torch.int32)).view(torch.float8_e4m3fn)
         w = torch.roll(w, -get_tp_group().rank_in_group, dims=0)
+    else:
+        # TPU_MINIMAX_M3_DCP_HEADS_FOLD_MAX_TOKENS: the DCP group's blocks, this
+        # rank's first (a replicated weight holds them already).
+        fold = _fold_group_weight(w)
+        if fold is not None:
+            w = torch.roll(fold, -(get_tp_group().rank_in_group % fold.shape[0]), dims=0)
     replace_parameter(o_proj, "weight", nn.Parameter(w.to(device), requires_grad=False))
     replace_parameter(
         o_proj,
@@ -111,10 +114,13 @@ def prepare(o_proj: nn.Module) -> None:
     setattr(o_proj, PREPARED_ATTR, True)
 
 
-# TPU_MINIMAX_M3_DCP_HEADS_FOLD_MAX_TOKENS: the rescaled e4m3 o_proj blocks of
-# this rank's DCP group ([dcp, K/TP, N], member d = TP rank group * dcp + d, the
-# order the DCP attention gathers the group's query heads in).
-FOLD_WEIGHT_ATTR = "_minimax_m3_heads_fold_weight"
+# TPU_MINIMAX_M3_DCP_HEADS_FOLD_MAX_TOKENS: o_proj's weight holds the rescaled
+# e4m3 blocks of this rank's DCP group ([dcp, K/TP, N], block j member (dcp
+# rank + j) % dcp; member d = TP rank group * dcp + d, the order the DCP
+# attention gathers the group's query heads in), unless replicated. Every
+# trace reads that one parameter: a separate buffer read by the folded trace
+# only moved the subgraph's inputs, and shape_variants refused the bucket
+# hand-over between the folded and the SP trace (served boot j-47046d58).
 
 
 def _fold_group_weight(w: torch.Tensor) -> torch.Tensor | None:
@@ -142,7 +148,9 @@ def _fold_group_weight(w: torch.Tensor) -> torch.Tensor | None:
     return fold
 
 
-def fold_o_proj(o_proj: nn.Module, attn: torch.Tensor, dcp: int) -> torch.Tensor:
+def fold_o_proj(
+    o_proj: nn.Module, attn: torch.Tensor, dcp: int, dcp_rank: torch.Tensor
+) -> torch.Tensor:
     """o_proj of a folded DCP decode step, summed over TP: ``attn`` bf16 [T,
     dcp * K/TP] is this rank's weighted partials of every head of its DCP group
     (the group's query heads in member order); contracts them with the group's
@@ -153,7 +161,11 @@ def fold_o_proj(o_proj: nn.Module, attn: torch.Tensor, dcp: int) -> torch.Tensor
 
     rows, width = attn.shape
     heads = attn.view(rows, dcp, width // dcp).transpose(0, 1).contiguous()
-    weight = getattr(o_proj, FOLD_WEIGHT_ATTR)
+    # Member d's block: (d - dcp rank) % blocks of the rotated weight (dcp
+    # blocks, or a replicated weight's TP blocks: the group's around block 0).
+    w = o_proj.weight
+    order = torch.arange(dcp, dtype=torch.int32, device=w.device) - dcp_rank.view(1)
+    weight = torch.index_select(w, 0, torch.remainder(order, w.shape[0]))
     if envs.TPU_MINIMAX_M3_DCP_HEADS_FOLD_BF16:
         out = _o_proj_bf16_op(heads, weight, o_proj.weight_scale)
     else:
@@ -188,6 +200,13 @@ def _rotate_blocks(x: torch.Tensor) -> torch.Tensor:
     return torch.index_select(x, 0, torch.remainder(order, tp))
 
 
+def _replicated(o_proj: nn.Module, tp: int) -> bool:
+    """Whether o_proj's weight holds every rank's block ("replicate"), not
+    only its own or its DCP group's (the heads fold)."""
+    w = o_proj.weight
+    return w.dim() == 3 and w.shape[0] == tp
+
+
 def local_weight(o_proj: nn.Module) -> torch.Tensor:
     """This rank's e4m3 [K/TP, N] block of a prepared o_proj's weight."""
     w = o_proj.weight
@@ -203,9 +222,9 @@ def local_rows(x: torch.Tensor) -> torch.Tensor:
 def _full_weight(o_proj: nn.Module, tp: int) -> torch.Tensor:
     """e4m3 [TP, K/TP, N]: every rank's rescaled block."""
     w = o_proj.weight
-    if w.dim() == 3:
+    if _replicated(o_proj, tp):
         return w
-    w = tensor_model_parallel_all_gather(w, 0)
+    w = tensor_model_parallel_all_gather(local_weight(o_proj), 0)
     return w.view(tp, -1, w.shape[-1])
 
 
@@ -293,7 +312,7 @@ def sp_o_proj(o_proj: nn.Module, attn: torch.Tensor, pieces: int = 1) -> torch.T
     rows, k = attn.shape
     w = _full_weight(o_proj, tp)
     # A replicated weight starts at this rank's block: rotate the heads alike.
-    order = _rotate_blocks if o_proj.weight.dim() == 3 else (lambda x: x)
+    order = _rotate_blocks if _replicated(o_proj, tp) else (lambda x: x)
     if envs.TPU_MINIMAX_M3_SP_A2A_E4M3:
         q, r = _quantize_op(attn)
         if pieces == 1:

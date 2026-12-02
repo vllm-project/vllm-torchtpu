@@ -635,7 +635,9 @@ class MiniMaxM3SparseAttention(nn.Module):
                 folded = attn_output.reshape(num_tokens, self.dcp_size * self.q_size)
                 if not project:
                     raise RuntimeError("a folded DCP step has no per-rank heads")
-                return sp_o_proj.fold_o_proj(self.o_proj, folded, self.dcp_size)
+                return sp_o_proj.fold_o_proj(
+                    self.o_proj, folded, self.dcp_size, self.dcp_rank
+                )
             attn_output = attn_output.reshape(num_tokens, self.q_size)
         if not project:
             return attn_output
