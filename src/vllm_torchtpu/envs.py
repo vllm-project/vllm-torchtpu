@@ -85,6 +85,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_FP8_SPLIT_MAX_ROWS: int = 0
     TPU_MINIMAX_M3_FP8_SPLIT_MIN_ROWS: int = 0
     TPU_MINIMAX_M3_FP8_SPLIT_BF16: bool = False
+    TPU_MINIMAX_M3_FP8_SPLIT_QKV_VMEM: bool = False
     TPU_MINIMAX_M3_INDEXER_COL_LOOKUP: bool = False
     TPU_MINIMAX_M3_SP_MODE: str = "off"
     TPU_MINIMAX_M3_SP_MIN_TOKENS: int = 4096
@@ -969,6 +970,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # matmul) are bitwise the same with half the vector work.
     "TPU_MINIMAX_M3_FP8_SPLIT_BF16": env_bool(
         "TPU_MINIMAX_M3_FP8_SPLIT_BF16", default=False
+    ),
+    # The split-e4m3 qkv projection's dot as a Pallas kernel that reads the
+    # weight from VMEM (models/minimax_m3/kernels/e4m3_dot.py) when operands
+    # and weight fit a 32 MiB VMEM limit (the TP8 weight is 9 MiB). XLA then
+    # stages the weight with an async copy issued under earlier ops, instead
+    # of a dot fusion that copies the whole weight into VMEM before its
+    # matmul. Its row scale is the default (f32) split's; on qkv_proj it takes
+    # precedence over TPU_MINIMAX_M3_FP8_SPLIT_BF16. Default off.
+    "TPU_MINIMAX_M3_FP8_SPLIT_QKV_VMEM": env_bool(
+        "TPU_MINIMAX_M3_FP8_SPLIT_QKV_VMEM", default=False
     ),
     # MSA indexer decode steps: compose the folded rows' score columns
     # (small_col[row_order]) by a one-hot lookup before the large/small

@@ -14,6 +14,8 @@
 """Split-e4m3 activations x e4m3 weights for MiniMax-M3 decode linears
 (TPU_MINIMAX_M3_FP8_SPLIT_MAX_ROWS)."""
 
+from collections.abc import Callable
+
 import jax
 import jax.numpy as jnp
 
@@ -31,6 +33,14 @@ def _pow2_scale(amax: jax.Array) -> jax.Array:
     mant, expo = jnp.frexp(amax / _E4M3_MAX)  # q = mant * 2^expo, mant in [0.5, 1)
     expo = jnp.where(mant == 0.5, expo - 1, expo)
     return jnp.ldexp(jnp.ones_like(amax), expo)
+
+
+def _row_scale(x2: jax.Array) -> jax.Array:
+    """Power-of-two row scales (f32 ``[R, 1]``) of f32 rows ``x2 [R, K]``:
+    dividing by them is exact."""
+    amax = jnp.max(jnp.abs(x2), axis=-1, keepdims=True)
+    amax = jnp.where(amax > 0, amax, 1.0)
+    return jnp.exp2(jnp.ceil(jnp.log2(amax / _E4M3_MAX)))
 
 
 def split_e4m3_terms(
@@ -56,10 +66,7 @@ def split_e4m3_terms(
         s = _pow2_scale(amax)
     else:
         x2 = x.reshape(-1, k).astype(jnp.float32)
-        amax = jnp.max(jnp.abs(x2), axis=-1, keepdims=True)
-        amax = jnp.where(amax > 0, amax, 1.0)
-        # Power-of-two scale: dividing by it is exact.
-        s = jnp.exp2(jnp.ceil(jnp.log2(amax / _E4M3_MAX)))
+        s = _row_scale(x2)
     xs = x2 / s.astype(x2.dtype)
     hi = xs.astype(jnp.float8_e4m3fn)
     lo = ((xs - hi.astype(x2.dtype)) * _SPLIT_LO).astype(jnp.float8_e4m3fn)
@@ -80,14 +87,33 @@ def split_e4m3_matmul(
     ``requantize_mxfp8_per_channel`` builds it) for that scaling to be exact.
     `bf16`: the split in bf16 with an exact power-of-two ``s``
     (`split_e4m3_terms`)."""
-    lead = x.shape[:-1]
     hi, lo, s = split_e4m3_terms(x, bf16=bf16)
-    rows = hi.shape[0]
     y = jnp.dot(
         jnp.concatenate([hi, lo], axis=0), w, preferred_element_type=jnp.float32
     )
+    return _combine(x, y, s, w_scale)
+
+
+def split_e4m3_dot_matmul(
+    x: jax.Array,
+    w: jax.Array,
+    w_scale: jax.Array,
+    split_dot: Callable[[jax.Array, jax.Array, jax.Array], jax.Array],
+) -> jax.Array:
+    """`split_e4m3_matmul` (default f32 split) with ``split_dot`` forming the
+    two terms from the rows ``[R, K]`` and their scales ``s [R, 1]`` and
+    contracting them to the f32 ``[2R, N]`` result
+    (TPU_MINIMAX_M3_FP8_SPLIT_QKV_VMEM: `kernels.e4m3_dot.split_dot`)."""
+    rows_x = x.reshape(-1, x.shape[-1])
+    s = _row_scale(rows_x.astype(jnp.float32))
+    return _combine(x, split_dot(rows_x, s, w), s, w_scale)
+
+
+def _combine(x: jax.Array, y: jax.Array, s: jax.Array, w_scale: jax.Array) -> jax.Array:
+    """``(y_hi + y_lo / 16) * s * w_scale`` in x's dtype and leading shape."""
+    rows = y.shape[0] // 2
     out = (y[:rows] + y[rows:] * (1.0 / _SPLIT_LO)) * s
     # w_scale is a power of two, so scaling after the rounding is exact; in
     # x's dtype it needs no per-step f32 convert of the scale.
     out = out.astype(x.dtype) * w_scale.astype(x.dtype)
-    return out.reshape(*lead, w.shape[-1])
+    return out.reshape(*x.shape[:-1], y.shape[-1])
