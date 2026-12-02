@@ -1211,6 +1211,39 @@ def hp_round_ladder(block_size: int, dcp: int, replicas: int, capacity: int) -> 
     return rungs
 
 
+HP_DECODE_BUCKETS_ENV = "TPU_MINIMAX_M3_DCP_HP_DECODE_BUCKETS"
+_decode_buckets_logged = False
+
+
+def hp_decode_buckets(rows: int) -> list[int]:
+    """Smaller row counts for a head-parallel step's decode-row DCP attention
+    (multiples of 8 below the static ``rows = max_num_seqs * decode_rows``),
+    from TPU_MINIMAX_M3_DCP_HP_DECODE_BUCKETS ("<rows>/<rows>/...", read at
+    trace time through `envs`). Empty -> none."""
+    global _decode_buckets_logged
+    from vllm_torchtpu import envs
+
+    spec = envs.TPU_MINIMAX_M3_DCP_HP_DECODE_BUCKETS.replace(",", "/")
+    buckets = sorted(
+        {
+            n
+            for n in (int(x) for x in spec.split("/") if x.strip())
+            if 0 < n < rows and n % 8 == 0
+        }
+    )
+    if buckets and not _decode_buckets_logged:
+        _decode_buckets_logged = True
+        init_logger(__name__).warning(
+            "%s=%s: head-parallel steps attend their decode rows in the smallest "
+            "of %s rows (of %d) that holds them.",
+            HP_DECODE_BUCKETS_ENV,
+            spec,
+            buckets,
+            rows,
+        )
+    return buckets
+
+
 HP_ROW_SPLIT_ENV = "TPU_MINIMAX_M3_DCP_HP_ROW_SPLIT"
 _row_split_logged = False
 
@@ -1717,19 +1750,39 @@ def attend_and_merge(
     )
     p = jnp.arange(rows, dtype=jnp.int32)
 
+    buckets = hp_decode_buckets(rows)
+
     def decode_rows_attend(q, candidates, q_dec=q_dec):
-        return _dcp_attend(
-            q[src_row] if q_dec is None else q_dec,
-            kv_cache,
-            scale_cache,
-            candidates[src_row],
-            seq_lens,
-            block_tables,
-            cu_d,
-            rs_out_precision=rs_out_precision,
-            q_gathered=q_dec is not None,
-            merge_a2a=hp_decode_merge_a2a(),
-            **common,
+        def attend(n):
+            # The compacted decode rows are the first cu_d[-1] of `rows`: the
+            # first `n` hold them all when cu_d[-1] <= n.
+            def fn(q, candidates, q_dec):
+                out = _dcp_attend(
+                    q[src_row[:n]] if q_dec is None else q_dec[:n],
+                    kv_cache,
+                    scale_cache,
+                    candidates[src_row[:n]],
+                    seq_lens,
+                    block_tables,
+                    cu_d,
+                    rs_out_precision=rs_out_precision,
+                    q_gathered=q_dec is not None,
+                    merge_a2a=hp_decode_merge_a2a(),
+                    **common,
+                )
+                if n == rows:
+                    return out
+                return jnp.pad(out, ((0, rows - n),) + ((0, 0),) * (out.ndim - 1))
+
+            return fn
+
+        if not buckets:
+            return attend(rows)(q, candidates, q_dec)
+        # TPU_MINIMAX_M3_DCP_HP_DECODE_BUCKETS: the smallest bucket that
+        # holds the step's decode rows (a lax.switch in the same program).
+        index = sum((cu_d[-1] > b).astype(jnp.int32) for b in buckets)
+        return jax.lax.switch(
+            index, [attend(n) for n in (*buckets, rows)], q, candidates, q_dec
         )
 
     tokens = msa.token_positions(num_tokens, seq_lens, cu_q_lens)
