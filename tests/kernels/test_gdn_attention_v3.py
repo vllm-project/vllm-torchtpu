@@ -1523,6 +1523,73 @@ class GDNChunkedComputeTest(parameterized.TestCase):
         tol = 2e-2 if strict_dtype == jnp.bfloat16 else 1e-5
         self.assertLess(float(jnp.max(jnp.abs(solved.astype(jnp.float32) - ref))), tol)
 
+    def test_vmem_estimate_aligns_chunk_sz_to_num_lanes(self):
+        """[chunk_sz, chunk_sz] intermediates align their trailing axis to num_lanes."""
+        n_kq, n_v, d_k, d_v, num_lanes = 16, 64, 128, 128, 128
+        conv_dim = 2 * n_kq * d_k + n_v * d_v
+        limit_w1 = config.GDNConfig.get_vmem_limit_bytes(
+            1, vmem_capacity_bytes=64 * 1024 * 1024
+        )
+        est_f32_c64 = tiling.get_vmem_estimate_bytes(
+            tile_b=1,
+            chunk_sz=64,
+            n_kq=n_kq,
+            n_v=n_v,
+            d_k=d_k,
+            d_v=d_v,
+            kernel_size=4,
+            act_out_bytes=4,
+            rec_state_bytes=4,
+            num_lanes=num_lanes,
+            conv_state_dim_size=conv_dim,
+        )
+        declared_f32_c64 = tiling.get_declared_vmem_bytes(
+            tiling.VmemTileSpec(
+                tile_b=1,
+                chunk_sz=64,
+                n_kq=n_kq,
+                n_v=n_v,
+                d_k=d_k,
+                d_v=d_v,
+                kernel_size=4,
+                act_out_bytes=4,
+                rec_state_bytes=4,
+                num_lanes=num_lanes,
+                conv_state_dim_size=conv_dim,
+            )
+        )
+        self.assertEqual(
+            est_f32_c64 - declared_f32_c64,
+            (n_v * (5 * 64 * num_lanes + 3 * 64 * (d_v + d_k)) + 8 * 8 * num_lanes) * 4,
+        )
+        self.assertGreater(est_f32_c64, limit_w1)
+        tile_f32 = tiling.calculate_mixed_tile_size(
+            seq_len=64,
+            n_kq=n_kq,
+            n_v=n_v,
+            d_k=d_k,
+            d_v=d_v,
+            conv_state_dim_size=conv_dim,
+            act_out_dtype=jnp.dtype(jnp.float32),
+            recurrent_state_dtype=jnp.dtype(jnp.float32),
+            num_lanes=num_lanes,
+            vmem_capacity_limit_bytes=limit_w1,
+        )
+        tile_bf16 = tiling.calculate_mixed_tile_size(
+            seq_len=64,
+            n_kq=n_kq,
+            n_v=n_v,
+            d_k=d_k,
+            d_v=d_v,
+            conv_state_dim_size=conv_dim,
+            act_out_dtype=jnp.dtype(jnp.bfloat16),
+            recurrent_state_dtype=jnp.dtype(jnp.bfloat16),
+            num_lanes=num_lanes,
+            vmem_capacity_limit_bytes=limit_w1,
+        )
+        self.assertEqual(tile_f32, 32)
+        self.assertEqual(tile_bf16, 64)
+
 
 @pytest.mark.tpu_test
 class GDNAttentionTest(parameterized.TestCase):

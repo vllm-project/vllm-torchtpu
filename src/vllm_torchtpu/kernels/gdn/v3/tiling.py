@@ -227,6 +227,8 @@ def get_vmem_estimate_bytes(
     # temporaries and the working f32 recurrent state during decode.
     aligned_d_k = align_to(d_k, num_lanes)
     aligned_d_v = align_to(d_v, num_lanes)
+    # [chunk_sz, chunk_sz] intermediates align their trailing axis to num_lanes.
+    aligned_chunk_sz = align_to(chunk_sz, num_lanes)
     is_kda = attention_mode == config.AttentionMode.KDA
     decode_working_recurrent_bytes = (
         tile_b * n_v * d_v * d_k * carry_scratch_bytes if is_decode else 0
@@ -237,7 +239,7 @@ def get_vmem_estimate_bytes(
         * (
             n_v
             * (
-                5 * chunk_sz * chunk_sz
+                5 * chunk_sz * aligned_chunk_sz
                 + 3 * chunk_sz * (aligned_d_v + aligned_d_k)
                 + kda_decay_elems
             )
