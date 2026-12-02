@@ -22,7 +22,9 @@ distribution. Rows it cannot certify, which need a wide or flat distribution,
 are recomputed from full logits a few rows at a time.
 
 The LM head must hold the whole vocabulary: a tensor-parallel head is not
-supported.
+supported. On TPU the pass is a Pallas kernel fused with the LM-head matmul
+when ``is_pallas_supported`` accepts the head; unsupported TPU heads and other
+backends fall back to the XLA monoid.
 """
 
 from __future__ import annotations
@@ -40,8 +42,15 @@ from vllm_torchtpu.kernels.flash_nucleus.common import (
     project_logits,
 )
 from vllm_torchtpu.kernels.flash_nucleus.fallback import exact_fallback
+from vllm_torchtpu.kernels.flash_nucleus.pallas_kernel import (
+    is_pallas_supported,
+    shard_monoid_pallas,
+)
 from vllm_torchtpu.kernels.flash_nucleus.sampler import sample_certified
 from vllm_torchtpu.kernels.flash_nucleus.xla_monoid import shard_monoid_xla
+from vllm_torchtpu.logger import init_logger
+
+logger = init_logger(__name__)
 
 
 def _shard_monoid(
@@ -51,6 +60,17 @@ def _shard_monoid(
     num_padding: jax.Array,
     config: FlashNucleusConfig,
 ) -> ShardMonoid:
+    """Reduces the logits with Pallas on TPU when supported, with XLA elsewhere."""
+    if jax.default_backend() == "tpu":
+        if is_pallas_supported(x.dtype, weight.dtype, x.shape[1]):
+            return shard_monoid_pallas(x, weight, inv_temp, num_padding, config=config)
+        logger.warning_once(
+            "FlashNucleus Pallas backend does not support x_dtype=%s, "
+            "weight_dtype=%s, hidden_size=%d; falling back to XLA monoid.",
+            x.dtype,
+            weight.dtype,
+            x.shape[1],
+        )
     return shard_monoid_xla(
         project_logits(x, weight, config),
         inv_temp,
