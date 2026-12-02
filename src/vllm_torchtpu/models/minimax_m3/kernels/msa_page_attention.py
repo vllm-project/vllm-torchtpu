@@ -47,11 +47,14 @@ from vllm_torchtpu.models.minimax_m3.kernels import msa_attention, msa_fp4
 # Tokens per item: an item's matmuls stream ITEM_TOKENS * H query rows.
 ITEM_TOKENS = 32
 # Items whose page copies are in flight ahead of the running ones.
-AHEAD = 8
+AHEAD = 16
 # Items a loop step runs side by side (their matmuls overlap each other's
-# accumulations; kernel bench, real c4 selections: 1 / 4 / 8 items 0.36 /
-# 0.29 / 0.27 us per item).
-UNROLL = 8
+# accumulations; kernel bench, captured served selections, 4-bit: 8 -> 16
+# items -3.7 % per 2,048-token call with AHEAD 16). AHEAD + UNROLL, the page
+# ring, is a power of two: a ring slot is then a mask (24 slots: +3.5 %).
+UNROLL = 16
+# Tokens whose accumulator rows an item loads before it stores them.
+_RMW_TOKENS = 8
 # Tokens a call attends: their accumulators (2 x (T + 1) * H * D f32) and
 # token-major queries stay in VMEM, their work list in SMEM.
 BLOCK_TOKENS = 2048
@@ -276,25 +279,32 @@ def _kernel(
                 ],
                 axis=0,
             )
-        p = jnp.exp2(s)
+        p = jnp.exp2(s).astype(jnp.bfloat16)
+        # The sums of the terms the values are weighted by (as rounded for
+        # the matmul), added before it so p's rows are not held across it.
+        accumulate(toks, p.astype(jnp.float32), sums=True)
         if fp4:
             v = v * sv.reshape(page_size, 1)
-        p = p.astype(jnp.bfloat16)
         o_rows = jax.lax.dot_general(
             p,
             v.astype(jnp.bfloat16),
             (((1,), (0,)), ((), ())),
             preferred_element_type=jnp.float32,
         )
-        # The sums of the terms the values were weighted by.
-        return toks, jnp.concatenate([o_rows, p.astype(jnp.float32)], axis=1)
+        accumulate(toks, o_rows, sums=False)
 
-    def accumulate(toks, o_rows):
-        # An item's tokens are distinct but the padding token: every load
-        # before any store, so they do not wait on each other's stores.
-        old = [acc_ref[t] for t in toks]
-        for r, t in enumerate(toks):
-            acc_ref[t] = old[r] + o_rows[r * num_heads : (r + 1) * num_heads]
+    def accumulate(toks, rows, sums):
+        """Adds ``rows [R * H, D]`` into the values (or the sums) of the
+        tokens' accumulators. An item's tokens are distinct but the padding
+        token: a group's loads all come before its stores, so they do not wait
+        on each other's stores, and a group holds few enough rows to stay in
+        registers."""
+        lanes = pl.ds(head_dim if sums else 0, head_dim)
+        for g in range(0, len(toks), _RMW_TOKENS):
+            group = list(enumerate(toks))[g : g + _RMW_TOKENS]
+            old = [acc_ref[t, :, lanes] for _, t in group]
+            for (r, t), x in zip(group, old):
+                acc_ref[t, :, lanes] = x + rows[r * num_heads : (r + 1) * num_heads]
 
     def ring_slot(i):  # i >= 0
         return i & (ring - 1) if ring & (ring - 1) == 0 else i % ring
@@ -316,7 +326,7 @@ def _kernel(
                 for cp in copies(ring_slot(n + u), o_u):
                     cp.wait()
             for u, o_u in enumerate(os):
-                accumulate(*attend(ring_slot(n + u), o_u, end, partial))
+                attend(ring_slot(n + u), o_u, end, partial)
             return n + UNROLL, advance(os[-1]), pf
 
         pf = start
