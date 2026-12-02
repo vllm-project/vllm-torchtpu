@@ -909,6 +909,55 @@ class PallasBatchedRPAAttentionBackend(PallasAttentionBackend):
         return [128, 256]
 
 
+def _compact_sink_local_metadata(
+    seq_lens: torch.Tensor,
+    block_tables: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    page_size: int,
+    total_pages: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compact per-sequence metadata to 1 sink page + (total_pages - 1) local.
+
+    Requires ``total_pages >= 3`` (at least 1 sink + 2 local pages) and gates
+    per sequence on ``(seq_lens > total_pages * page_size) & (q_lens >= 1) &
+    (q_lens <= page_size)``. Because ``rem = ((seq_lens - 1) % page_size) + 1``
+    lies in ``[1, page_size]``, every newly written token in
+    ``[seq_lens - q_lens, seq_lens)`` lands on the exact same physical page and
+    in-page offset as uncompacted metadata (columns ``total_pages - 2`` and
+    ``total_pages - 1``), never touching sink column 0 and never mutating the
+    caller's tensors in place.
+    """
+    if total_pages < 3:
+        raise ValueError(
+            f"total_pages must be >= 3 (1 sink + >=2 local), got {total_pages}."
+        )
+    orig_shape = block_tables.shape
+    num_reqs = seq_lens.shape[0]
+    if page_size <= 0 or num_reqs == 0:
+        return seq_lens, block_tables
+    bt = block_tables.reshape(num_reqs, -1)
+    pages_per_seq = bt.shape[1]
+    if pages_per_seq <= total_pages:
+        return seq_lens, block_tables
+    q_lens = query_start_loc[1 : num_reqs + 1] - query_start_loc[:num_reqs]
+    safe_kv = seq_lens.clamp(min=1)
+    rem = ((safe_kv - 1) % page_size) + 1
+    last_page = torch.div(safe_kv - 1, page_size, rounding_mode="floor")
+    n_local = total_pages - 1
+    compact = (
+        (seq_lens > total_pages * page_size) & (q_lens >= 1) & (q_lens <= page_size)
+    )
+    new_seq_lens = torch.where(compact, n_local * page_size + rem, seq_lens)
+    offsets = torch.arange(
+        -(n_local - 1), 1, device=bt.device, dtype=last_page.dtype
+    ).unsqueeze(0)
+    src_cols = (last_page.unsqueeze(1) + offsets).clamp(0, pages_per_seq - 1)
+    local_pages = torch.gather(bt, 1, src_cols.to(torch.int64))
+    new_local = torch.where(compact.unsqueeze(1), local_pages, bt[:, 1:total_pages])
+    new_bt = torch.cat([bt[:, :1], new_local, bt[:, total_pages:]], dim=1)
+    return new_seq_lens, new_bt.reshape(orig_shape)
+
+
 class PallasAttentionBackendImpl(AttentionImpl):
     layer_idx: int
     _kernel_instance_counter = 0
@@ -957,6 +1006,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
         self.scale = float(scale)
         self.num_kv_heads = num_kv_heads
         self.sliding_window = sliding_window
+        self.draft_sink_local_pages: int | None = None
         self.logits_soft_cap = logits_soft_cap
         self.kv_sharing_target_layer_name = kv_sharing_target_layer_name
         self.use_causal_mask = kwargs.get("use_causal_mask", True)
@@ -1706,6 +1756,11 @@ class PallasAttentionBackendImpl(AttentionImpl):
         parallel_config = None if vllm_config is None else vllm_config.parallel_config
 
         if self.dcp_world_size > 1:
+            if self.draft_sink_local_pages is not None:
+                raise NotImplementedError(
+                    "TPU_DRAFT_SINK_LOCAL_PAGES does not support decode "
+                    "context parallelism (DCP)."
+                )
             if sink is not None or ctx.kv_cache_bundle is not None:
                 raise NotImplementedError(
                     "DCP attention does not support attention sinks or "
@@ -1758,6 +1813,35 @@ class PallasAttentionBackendImpl(AttentionImpl):
         # passed by vLLM (a strided view) is bypassed in favor of direct, in-place
         # updates to the full bundle. During profile_run, `ctx.kv_cache_bundle` is None;
         # Dynamo guards on this check trigger retracing once the bundle is initialized.
+        seq_lens = attn_metadata.seq_lens
+        block_tables = cast(torch.Tensor, attn_metadata.block_tables)
+        if self.draft_sink_local_pages is not None:
+            if (
+                use_pcp_streaming
+                or self._subpage_split != 1
+                or self.runs_batched_rpa_schedule()
+                or not self.use_causal_mask
+                or self.sliding_window is not None
+            ):
+                raise NotImplementedError(
+                    "TPU_DRAFT_SINK_LOCAL_PAGES requires causal full-attention "
+                    "RPA without PCP streaming, sub-page packing, or batched "
+                    "RPA scheduling."
+                )
+            if self._pool_is_seq_along_lane:
+                page_size = int(kv_cache.shape[-1])
+            elif self._bm_kernel:
+                page_size = int(kv_cache.shape[2])
+            else:
+                page_size = int(kv_cache.shape[1])
+            seq_lens, block_tables = _compact_sink_local_metadata(
+                seq_lens,
+                block_tables,
+                attn_metadata.query_start_loc,
+                page_size,
+                self.draft_sink_local_pages,
+            )
+
         if ctx.kv_cache_bundle is not None:
             if use_pcp_streaming or skip_kv_update:
                 raise NotImplementedError(
@@ -1771,14 +1855,13 @@ class PallasAttentionBackendImpl(AttentionImpl):
                 query,
                 key,
                 value,
-                attn_metadata.seq_lens,
-                attn_metadata.block_tables,
+                seq_lens,
+                block_tables,
                 attn_metadata.query_start_loc,
                 attn_metadata.request_distribution,
                 sink,
             )
         else:
-            block_tables = cast(torch.Tensor, attn_metadata.block_tables)
             if self._bm_kernel:
                 assert self._bm_region is not None
                 pool_index, layout = self._bm_region
@@ -1791,7 +1874,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
                 query,
                 key,
                 value,
-                attn_metadata.seq_lens,
+                seq_lens,
                 block_tables,
                 attn_metadata.query_start_loc,
                 attn_metadata.request_distribution,

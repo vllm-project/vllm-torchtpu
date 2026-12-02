@@ -96,6 +96,7 @@ if TYPE_CHECKING:
     TPU_GREEDY_TOP_TOKENS: bool = False
     TPU_DRAFT_GREEDY_TOP_TOKENS: bool = False
     TPU_DRAFT_FP8_LM_HEAD: str = "off"
+    TPU_DRAFT_SINK_LOCAL_PAGES: int = 0
     TPU_TARGET_FP8_LM_HEAD: str = "off"
     TPU_DP_VOCAB_PARALLEL: bool = False
     DP_SCHED_ENABLED: bool = False
@@ -875,6 +876,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_DRAFT_FP8_LM_HEAD": lambda: (
         os.getenv("TPU_DRAFT_FP8_LM_HEAD", "off").strip().lower()
     ),
+    # Opt in to compacting draft attention block tables to 1 sink page (page 0)
+    # plus (P - 1) trailing local pages per sequence when kv_len > P * page_size
+    # and 1 <= q_len <= page_size. Target layers, outer KV cache spec
+    # (FullAttentionSpec), and physical KV write positions are unchanged.
+    # Values: 0 (default, disabled) or an integer >= 3.
+    "TPU_DRAFT_SINK_LOCAL_PAGES": env_int("TPU_DRAFT_SINK_LOCAL_PAGES", 0),
     # Opt in to replacing the target (and any shared sharded draft) lm_head
     # weight in canonical (H, V) layout during process_weights_after_loading:
     #   "off"     - (default) leave lm_head untouched.

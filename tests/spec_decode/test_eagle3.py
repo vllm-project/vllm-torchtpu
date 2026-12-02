@@ -3386,3 +3386,129 @@ def test_draft_fp8_lm_head_top_tokens_parity_and_tiebreak(monkeypatch, mode, tp_
     assert got[0].item() == 0
     assert torch.equal(got, expected)
     assert all((r == 0) is (mode == "w8a8") for r in seen_w8a16_rows)
+
+
+def test_maybe_apply_draft_sink_local_pages(monkeypatch):
+    def make_layer(impl):
+        return SimpleNamespace(sliding_window=None, impl=impl)
+
+    def make_layers():
+        shared_impl = SimpleNamespace(sliding_window=None, draft_sink_local_pages=None)
+        layers = {
+            "model.layers.0.self_attn.attn": make_layer(
+                SimpleNamespace(sliding_window=None, draft_sink_local_pages=None)
+            ),
+            "model.layers.1.self_attn.attn": make_layer(shared_impl),
+            "mtp.layers.0.self_attn.attn": make_layer(
+                SimpleNamespace(sliding_window=None, draft_sink_local_pages=None)
+            ),
+            "mtp.layers.1.self_attn.attn": make_layer(
+                SimpleNamespace(sliding_window=4096, draft_sink_local_pages=None)
+            ),
+            "mtp.layers.2.self_attn.attn": make_layer(shared_impl),
+            "mtp.layers.3.mla.attn": make_layer(SimpleNamespace()),
+        }
+        target = {"model.layers.0.self_attn.attn", "model.layers.1.self_attn.attn"}
+        draft = set(layers) - target
+        return layers, target, draft
+
+    proposer = _make_proposer(draft_tp=2, target_tp=2, method="mtp")
+
+    # Default (unset / 0) is a no-op.
+    monkeypatch.delenv("TPU_DRAFT_SINK_LOCAL_PAGES", raising=False)
+    layers, target, draft = make_layers()
+    proposer._maybe_apply_draft_sink_local_pages(layers, target, draft)
+    assert layers["mtp.layers.0.self_attn.attn"].impl.draft_sink_local_pages is None
+
+    # Negative, 1, 2, and non-integer values fail loudly.
+    for bad in ("-1", "1", "2", "abc"):
+        monkeypatch.setenv("TPU_DRAFT_SINK_LOCAL_PAGES", bad)
+        with pytest.raises(ValueError, match="TPU_DRAFT_SINK_LOCAL_PAGES"):
+            proposer._maybe_apply_draft_sink_local_pages(layers, target, draft)
+
+    # Positive >= 3 patches only unshared full-attention draft impls and leaves
+    # outer layer.sliding_window and all target impls untouched.
+    monkeypatch.setenv("TPU_DRAFT_SINK_LOCAL_PAGES", "5")
+    proposer._maybe_apply_draft_sink_local_pages(layers, target, draft)
+    assert layers["model.layers.0.self_attn.attn"].impl.draft_sink_local_pages is None
+    assert layers["model.layers.1.self_attn.attn"].impl.draft_sink_local_pages is None
+    assert layers["mtp.layers.0.self_attn.attn"].impl.draft_sink_local_pages == 5
+    assert layers["mtp.layers.0.self_attn.attn"].sliding_window is None
+    assert layers["mtp.layers.1.self_attn.attn"].impl.draft_sink_local_pages is None
+    assert layers["mtp.layers.2.self_attn.attn"].impl.draft_sink_local_pages is None
+    assert not hasattr(layers["mtp.layers.3.mla.attn"].impl, "draft_sink_local_pages")
+
+
+def test_compact_sink_local_metadata_boundaries():
+    from vllm_torchtpu.layers.adapter.attention import _compact_sink_local_metadata
+
+    page_size = 1664
+    total_pages = 5
+    pages_per_seq = 64
+    # Covers exact page multiple (60*1664=99840), mid-q=4 page boundary crossing
+    # (99841, 99842), general 100k, boundary P*S (8320, uncompacted), P*S+1
+    # (8321, compacted), short (1024), mixed prefill (q_len=2048 > S), and pad (0).
+    cases = [
+        (99840, 4, True),
+        (99841, 4, True),
+        (99842, 4, True),
+        (100000, 1, True),
+        (8320, 4, False),
+        (8321, 1, True),
+        (1024, 4, False),
+        (100000, 2048, False),
+        (0, 0, False),
+    ]
+    n = len(cases)
+    seq_lens = torch.tensor([c[0] for c in cases], dtype=torch.int32)
+    q_lens = [c[1] for c in cases]
+    cu_q = torch.tensor(
+        [0] + list(torch.tensor(q_lens).cumsum(0).tolist()), dtype=torch.int32
+    )
+    bt_2d = torch.arange(1, n * pages_per_seq + 1, dtype=torch.int32).reshape(
+        n, pages_per_seq
+    )
+    seq_orig = seq_lens.clone()
+    bt_orig = bt_2d.clone()
+
+    with pytest.raises(ValueError, match="total_pages must be >= 3"):
+        _compact_sink_local_metadata(seq_lens, bt_2d, cu_q, page_size, 2)
+
+    for flat in (True, False):
+        bt_in = bt_2d.reshape(-1) if flat else bt_2d
+        new_sl, new_bt = _compact_sink_local_metadata(
+            seq_lens, bt_in, cu_q, page_size, total_pages
+        )
+        assert new_sl.dtype == torch.int32
+        assert new_bt.dtype == torch.int32
+        assert new_bt.shape == bt_in.shape
+        # Inputs are never mutated in place.
+        assert torch.equal(seq_lens, seq_orig)
+        assert torch.equal(bt_2d, bt_orig)
+        nb = new_bt.reshape(n, pages_per_seq)
+        for i, (kl, ql, expect_compact) in enumerate(cases):
+            if not expect_compact:
+                assert new_sl[i].item() == kl
+                assert torch.equal(nb[i], bt_2d[i])
+            else:
+                rem = ((kl - 1) % page_size) + 1
+                lp = (kl - 1) // page_size
+                dkl = (total_pages - 1) * page_size + rem
+                assert new_sl[i].item() == dkl
+                expect_pages = [bt_2d[i, 0].item()] + [
+                    bt_2d[i, lp - (total_pages - 2) + j].item()
+                    for j in range(total_pages - 1)
+                ]
+                assert nb[i, :total_pages].tolist() == expect_pages
+                # Every newly written token [kl - ql, kl) maps to identical
+                # (physical_page, in_page_offset).
+                for d in range(ql):
+                    t_orig = kl - 1 - d
+                    t_new = dkl - 1 - d
+                    assert nb[i, t_new // page_size].item() == bt_2d[
+                        i, t_orig // page_size
+                    ].item()
+                    assert (t_new % page_size) == (t_orig % page_size)
+                    assert (t_new // page_size) >= 1  # never overwrites sink col 0
+
+

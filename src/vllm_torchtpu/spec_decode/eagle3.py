@@ -452,6 +452,9 @@ class Eagle3Proposer:
         )
         self._resolve_draft_greedy_head_owner()
         self._maybe_build_draft_fp8_lm_head()
+        self._maybe_apply_draft_sink_local_pages(
+            all_attn_layers, target_attn_layer_names, draft_attn_layer_names
+        )
         if self.speculative_config.method == "eagle3":
             # Lazy + guarded: only eagle3 needs this vLLM internal, so a wrong vLLM
             # checkout shouldn't break unrelated TPU runs at import time.
@@ -702,6 +705,59 @@ class Eagle3Proposer:
                 "TPU_DRAFT_GREEDY_TOP_TOKENS: enabled vocabulary-parallel "
                 "draft argmax on %s.",
                 type(self._draft_greedy_head_owner).__name__,
+            )
+
+    def _maybe_apply_draft_sink_local_pages(
+        self,
+        all_attn_layers: dict[str, AttentionLayerBase],
+        target_attn_layer_names: set[str],
+        draft_attn_layer_names: set[str],
+    ) -> None:
+        """Enable opt-in 1-sink + (P - 1)-local compaction strictly on draft impl(s).
+
+        Sets only ``layer.impl.draft_sink_local_pages`` on unshared full-attention
+        draft layers. Target layers, outer ``FullAttentionSpec`` KV cache pools,
+        and physical KV write addresses remain completely untouched.
+        """
+        pages = envs.TPU_DRAFT_SINK_LOCAL_PAGES
+        if pages == 0:
+            return
+        if pages < 3:
+            raise ValueError(
+                f"Invalid TPU_DRAFT_SINK_LOCAL_PAGES={pages}; expected 0 "
+                "(disabled) or >= 3 (1 sink page + >=2 local pages)."
+            )
+        target_impls = {
+            id(impl)
+            for name in target_attn_layer_names
+            if (impl := getattr(all_attn_layers.get(name), "impl", None)) is not None
+        }
+        applied: list[str] = []
+        for name in sorted(draft_attn_layer_names):
+            impl = getattr(all_attn_layers.get(name), "impl", None)
+            if impl is None or not hasattr(impl, "draft_sink_local_pages"):
+                continue
+            if id(impl) in target_impls:
+                continue
+            if getattr(impl, "sliding_window", None) is not None:
+                continue
+            impl.draft_sink_local_pages = pages
+            applied.append(name)
+        if applied:
+            logger.info(
+                "TPU_DRAFT_SINK_LOCAL_PAGES=%d: enabled draft-only 1-sink + "
+                "%d-local block-table compaction on %d layer(s) (%s); target "
+                "model, KV cache spec, and physical KV writes unchanged.",
+                pages,
+                pages - 1,
+                len(applied),
+                ", ".join(applied),
+            )
+        else:
+            logger.warning_once(
+                "TPU_DRAFT_SINK_LOCAL_PAGES=%d: no eligible full-attention "
+                "draft layers updated.",
+                pages,
             )
 
     def _maybe_build_draft_fp8_lm_head(self) -> None:
