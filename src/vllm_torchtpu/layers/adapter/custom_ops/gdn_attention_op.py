@@ -14,7 +14,7 @@
 
 import dataclasses
 import functools
-from typing import TYPE_CHECKING, Any, Protocol, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Protocol, cast
 
 import jax
 import jax.numpy as jnp
@@ -34,8 +34,7 @@ from vllm.v1.kv_cache_interface import KVCacheSpec, MambaSpec
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.block_major_pool import (
-    BlockMajorPoolLayout,
-    flat_manager_ids,
+    BlockMajorPoolBindable,
     kernel_view,
     unified_block_major_enabled,
 )
@@ -72,6 +71,7 @@ from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     get_vllm_model_wrapper_context,
 )
+from vllm_torchtpu.pcp_sharding_plan import PcpShardingPlanName
 from vllm_torchtpu.utils import fresh_buffer
 
 _GDN_PCP_AXIS_NAME = "pcp"
@@ -351,12 +351,12 @@ def _localize_gdn_mamba_spec_for_pcp(
 
 
 @QwenGatedDeltaNetAttention.register_oot
-class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
-    # Whether pooled ops consume the merged block-major unified pool, along
-    # with `(pool_index, layout)` once bound by `set_block_major_pool()`.
-    # Class-level defaults support test/mock instances constructed without `__init__`.
-    _bm_kernel: bool = False
-    _bm_region: tuple[int, BlockMajorPoolLayout] | None = None
+class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBindable):
+    supported_pcp_sharding_plans: ClassVar[frozenset[PcpShardingPlanName]] = frozenset(
+        {PcpShardingPlanName.INTERLEAVED}
+    )
+    # `_bm_kernel`, `_bm_region`, `set_block_major_pool` and `_bm_state_ids`
+    # come from BlockMajorPoolBindable.
     _checkpoint_alignment: int | None = None
 
     # Narrowed to the layer that _create_conv1d installs.
@@ -412,20 +412,6 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
             )
         if pcp_enabled or not kernel_layout:
             setattr(self.in_proj_qkvz, KEEP_VLLM_LAYOUT_ATTR, True)
-
-    def set_block_major_pool(
-        self, pool_index: int, layout: BlockMajorPoolLayout
-    ) -> None:
-        """Binds this layer to its region index within the merged block-major pool."""
-        assert self._bm_kernel, "pooled ops were built for per-region pools"
-        self._bm_region = (pool_index, layout)
-
-    def _bm_state_ids(self, ids: torch.Tensor) -> torch.Tensor:
-        if not self._bm_kernel:
-            return ids
-        assert self._bm_region is not None
-        pool_index, layout = self._bm_region
-        return flat_manager_ids(ids, pool_index, layout.num_pools)
 
     def _prefill_ckpt_operands(
         self, attn_metadata: "_GdnAttentionMetadata"
@@ -549,7 +535,7 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
         conv_state_dtype = torch.float32
         return conv_state_dtype, temporal_state_dtype
 
-    def process_weights_after_loading(self, act_dtype: torch.dtype) -> None:
+    def process_weights_after_loading(self) -> None:
         """Back the conv weight with a buffer of its own 3-D shape.
 
         The upstream layer rebinds `conv1d.weight` to an `unsqueeze(1)` view
@@ -560,7 +546,6 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
         standalone `tt_jit_as_strided` program before every forward. One
         `fresh_buffer` copy at load time removes that per-step program.
         """
-        del act_dtype
         w = self.conv1d.weight
         self.conv1d.weight.data = fresh_buffer(w)
 

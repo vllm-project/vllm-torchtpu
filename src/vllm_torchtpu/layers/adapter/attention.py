@@ -54,6 +54,9 @@ from vllm_torchtpu.block_major_pool import (
 )
 from vllm_torchtpu.distributed.dcp import get_dcp_group as _get_dcp_group
 from vllm_torchtpu.distributed.dcp import get_or_create_dcp_mesh
+from vllm_torchtpu.dtype_utils import (
+    TPU_STR_DTYPE_TO_TORCH_DTYPE as TPU_STR_DTYPE_TO_TORCH_DTYPE,
+)
 from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import (
     DCP_AXIS_NAME,
     indexer_kv_layout,
@@ -110,6 +113,7 @@ from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     get_vllm_model_wrapper_context,
 )
+from vllm_torchtpu.pcp_sharding_plan import PcpShardingPlanName
 from vllm_torchtpu.tpu_info import get_chip_version
 from vllm_torchtpu.utils import synchronize_tensors
 
@@ -140,20 +144,6 @@ _SPARSE_MLA_DCP_OUTPUT_PARTITION_SPECS = (
     # Matching log-sum-exps, `-inf` where this rank owns nothing.
     P(DCP_AXIS_NAME),  # partial lse
 )
-
-# Note: TPU can fp8 as storage dtype but doesn't support converting from uint8
-# from to fp32 directly. That's why it has a dtype mapping different from GPU
-TPU_STR_DTYPE_TO_TORCH_DTYPE = {
-    "half": torch.half,
-    "bfloat16": torch.bfloat16,
-    "float": torch.float,
-    "fp8": torch.float8_e4m3fn,
-    "fp8_e4m3": torch.float8_e4m3fn,
-    "fp8_e5m2": torch.float8_e5m2,
-    "fp8_ds_mla": torch.uint8,
-    "int8": torch.int8,
-    "uint8": torch.uint8,
-}
 
 
 def _is_fp8_kv_cache_dtype(cache_dtype_str: str) -> bool:
@@ -906,6 +896,9 @@ class PallasBatchedRPAAttentionBackend(PallasAttentionBackend):
 
 
 class PallasAttentionBackendImpl(AttentionImpl):
+    supported_pcp_sharding_plans: ClassVar[frozenset[PcpShardingPlanName]] = frozenset(
+        {PcpShardingPlanName.INTERLEAVED}
+    )
     layer_idx: int
     _kernel_instance_counter = 0
     # Registry of shared custom ops keyed to avoid registering duplicate Pallas
@@ -1311,6 +1304,10 @@ class PallasAttentionBackendImpl(AttentionImpl):
                 unsupported_features.append(
                     "VLLM_KV_CACHE_LAYOUT=HND without an FP8 KV cache"
                 )
+        if self.head_size == 64:
+            unsupported_features.append("head_size == 64")
+        if self.sliding_window is not None:
+            unsupported_features.append("sliding window")
         if self.sinks is not None:
             unsupported_features.append("attention sinks")
         if self.logits_soft_cap is not None:
@@ -2740,6 +2737,30 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
         )
         return kvg.merge_decode_rows(prefill_out, decode_out, md)
 
+    def _quantized_kv_latents(
+        self, layer: Any, kv_c_normed: torch.Tensor, k_pe: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """`(kv_c_normed, k_pe)` as `forward`'s cache writes take them: quantized
+        to the cache dtype when the cache is quantized (otherwise left in their
+        input dtype), flattened to `[num_tokens, kv_lora_rank]` and
+        `[num_tokens, qk_rope_head_dim]`.
+
+        A writer that must store the same bytes as `forward` should call this too.
+        """
+        if layer.kv_cache_quantized_dtype is not None:
+            _, k_scale, _ = self._get_kv_scales(layer)
+            assert k_scale is not None
+            kv_c_normed, _ = quantize_kv(
+                layer.kv_cache_quantized_dtype, kv_c_normed, value=None, k_scale=k_scale
+            )
+            k_pe, _ = quantize_kv(
+                layer.kv_cache_quantized_dtype, k_pe, value=None, k_scale=k_scale
+            )
+        return (
+            kv_c_normed.view(-1, layer.kv_lora_rank),
+            k_pe.view(-1, layer.qk_rope_head_dim),
+        )
+
     def forward(
         self,
         layer: Any,
@@ -2810,21 +2831,11 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
             ql_nope = ql_nope * w_uk_t_scale
         ql_nope = ql_nope.transpose(0, 1).to(input_dtype)
 
-        q_scale, k_scale, v_scale = self._get_kv_scales(layer)
-
-        if layer.kv_cache_quantized_dtype is not None:
-            assert k_scale is not None
-            kv_c_normed, _ = quantize_kv(
-                layer.kv_cache_quantized_dtype, kv_c_normed, value=None, k_scale=k_scale
-            )
-            k_pe, _ = quantize_kv(
-                layer.kv_cache_quantized_dtype, k_pe, value=None, k_scale=k_scale
-            )
-
         ql_nope_flat = ql_nope.view(-1, attn_heads, layer.kv_lora_rank)
         q_pe_flat = q_pe.view(-1, attn_heads, layer.qk_rope_head_dim)
-        kv_c_normed_flat = kv_c_normed.view(-1, layer.kv_lora_rank)
-        k_pe_flat = k_pe.view(-1, layer.qk_rope_head_dim)
+        kv_c_normed_flat, k_pe_flat = self._quantized_kv_latents(
+            layer, kv_c_normed, k_pe
+        )
 
         if topk_indices is not None:
             assert isinstance(kv_cache, (tuple, list)) and len(kv_cache) == 2, (
@@ -2922,6 +2933,7 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
                 )
         else:
             if not hasattr(layer, "mla_op") or layer.mla_op is None:
+                q_scale, k_scale, v_scale = self._get_kv_scales(layer)
                 layer.mla_op = self._build_mla_op(
                     layer, q_scale=q_scale, k_scale=k_scale, v_scale=v_scale
                 )

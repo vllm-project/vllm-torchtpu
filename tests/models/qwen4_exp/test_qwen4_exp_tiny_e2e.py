@@ -25,14 +25,20 @@ greedy tokens. Teacher-forced log-probabilities against float32 are a
 diagnostic, and a prefix-cache hit must reproduce the miss exactly.
 """
 
+from __future__ import annotations
+
 import weakref
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 
 import pytest
 import torch
 from transformers import Qwen4ExpForCausalLM, Qwen4ExpTextConfig
 from vllm import LLM, SamplingParams
 from vllm.inputs import TokensPrompt
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 pytestmark = [pytest.mark.tpu_test, pytest.mark.spawns_tpu_workers]
 
@@ -109,7 +115,9 @@ def _token_logprobs(model: Qwen4ExpForCausalLM, ids: list[int]) -> torch.Tensor:
     return logits.log_softmax(-1).gather(-1, torch.tensor(ids[1:])[:, None])[:, 0]
 
 
-def _greedy_with_margins(model, prompt: list[int]) -> tuple[list[int], list[float]]:
+def _greedy_with_margins(
+    model: Qwen4ExpForCausalLM, prompt: list[int]
+) -> tuple[list[int], list[float]]:
     """Greedy tokens and each step's top-1 minus top-2 log-probability."""
     with torch.no_grad():
         out = model.generate(
@@ -128,7 +136,7 @@ def _greedy_with_margins(model, prompt: list[int]) -> tuple[list[int], list[floa
 
 
 @pytest.fixture(scope="module")
-def reference(tmp_path_factory):
+def reference(tmp_path_factory: pytest.TempPathFactory) -> SimpleNamespace:
     """Saves the tiny model and runs HF on CPU in float32 and bfloat16.
 
     Each sequence is a random prompt plus its float32 greedy continuation;
@@ -163,7 +171,9 @@ def reference(tmp_path_factory):
     margins = [m for _, step_margins in fp32_greedy for m in step_margins]
     print(f"HF fp32 greedy margins: min={min(margins):.3f}")
     assert min(margins) > MIN_MARGIN, "the tiny model is not decisive enough"
-    sequences = [p + tokens for p, (tokens, _) in zip(prompts, fp32_greedy)]
+    sequences = [
+        p + tokens for p, (tokens, _) in zip(prompts, fp32_greedy, strict=True)
+    ]
     fp32 = [_token_logprobs(model, ids) for ids in sequences]
     model.to(torch.bfloat16)
     bf16_greedy = [_greedy_with_margins(model, p) for p in prompts]
@@ -179,7 +189,7 @@ def reference(tmp_path_factory):
 
 
 @pytest.fixture(scope="module")
-def llm(reference):
+def llm(reference: SimpleNamespace) -> Iterator[LLM]:
     path = reference.path
     llm = LLM(
         model=path,
@@ -196,18 +206,23 @@ def llm(reference):
     del llm
 
 
-def _prompt_logprobs(llm, sequences) -> list[torch.Tensor]:
+def _prompt_logprobs(llm: LLM, sequences: list[list[int]]) -> list[torch.Tensor]:
     params = SamplingParams(temperature=0.0, max_tokens=1, prompt_logprobs=0)
     outputs = llm.generate(
         [TokensPrompt(prompt_token_ids=ids) for ids in sequences], params
     )
     return [
-        torch.tensor([lp[t].logprob for t, lp in zip(ids[1:], o.prompt_logprobs[1:])])
-        for ids, o in zip(sequences, outputs)
+        torch.tensor(
+            [
+                lp[t].logprob
+                for t, lp in zip(ids[1:], o.prompt_logprobs[1:], strict=True)
+            ]
+        )
+        for ids, o in zip(sequences, outputs, strict=True)
     ]
 
 
-def test_greedy_tokens_match_hf_bf16(llm, reference) -> None:
+def test_greedy_tokens_match_hf_bf16(llm: LLM, reference: SimpleNamespace) -> None:
     sequences = reference.sequences
     prompts = [ids[:-DECODE_STEPS] for ids in sequences]
     params = SamplingParams(
@@ -216,7 +231,7 @@ def test_greedy_tokens_match_hf_bf16(llm, reference) -> None:
     outputs = llm.generate([TokensPrompt(prompt_token_ids=p) for p in prompts], params)
     failures = []
     for prompt, out, (fp32_tokens, fp32_margins), (bf16_tokens, bf16_margins) in zip(
-        prompts, outputs, reference.fp32_greedy, reference.bf16_greedy
+        prompts, outputs, reference.fp32_greedy, reference.bf16_greedy, strict=True
     ):
         tokens = list(out.outputs[0].token_ids)
         tpu_margins = []
@@ -235,7 +250,7 @@ def test_greedy_tokens_match_hf_bf16(llm, reference) -> None:
     assert not failures, f"TPU greedy differs from HF bf16 for prompts {failures}"
 
 
-def test_logprobs_track_the_reference(llm, reference) -> None:
+def test_logprobs_track_the_reference(llm: LLM, reference: SimpleNamespace) -> None:
     sequences, fp32, bf16 = reference.sequences, reference.fp32, reference.bf16
     tpu = _prompt_logprobs(llm, sequences)
     # Position i of a logprob vector scores token i + 1, queried at i.
@@ -243,14 +258,20 @@ def test_logprobs_track_the_reference(llm, reference) -> None:
         ("dense", slice(0, FIRST_SPARSE_POSITION)),
         ("sparse", slice(FIRST_SPARSE_POSITION, None)),
     ):
-        tpu_err = torch.cat([(t - r).abs()[positions] for t, r in zip(tpu, fp32)])
-        hf_err = torch.cat([(b - r).abs()[positions] for b, r in zip(bf16, fp32)])
+        tpu_err = torch.cat(
+            [(t - r).abs()[positions] for t, r in zip(tpu, fp32, strict=True)]
+        )
+        hf_err = torch.cat(
+            [(b - r).abs()[positions] for b, r in zip(bf16, fp32, strict=True)]
+        )
         print(
             f"{name}: positions={tpu_err.numel()} "
             f"tpu-fp32 mean={tpu_err.mean():.3e} max={tpu_err.max():.3e} | "
             f"hf_bf16-fp32 mean={hf_err.mean():.3e} max={hf_err.max():.3e}"
         )
-        bf16_err = torch.cat([(t - b).abs()[positions] for t, b in zip(tpu, bf16)])
+        bf16_err = torch.cat(
+            [(t - b).abs()[positions] for t, b in zip(tpu, bf16, strict=True)]
+        )
         print(
             f"{name}: tpu-hf_bf16 mean={bf16_err.mean():.3e} max={bf16_err.max():.3e}"
         )
@@ -260,17 +281,21 @@ def test_logprobs_track_the_reference(llm, reference) -> None:
         assert float(bf16_err.mean()) <= bound, f"{name}: tpu-bf16 {bf16_err.mean()}"
 
 
-def test_greedy_decode_matches_teacher_forcing(llm, reference) -> None:
+def test_greedy_decode_matches_teacher_forcing(
+    llm: LLM, reference: SimpleNamespace
+) -> None:
     """Decode steps (paged caches, PLE and GDN state carried between steps)
     give the same next tokens as one prefill over the same sequence."""
     sequences = reference.sequences
     prompts = [ids[:-DECODE_STEPS] for ids in sequences]
     params = SamplingParams(temperature=0.0, max_tokens=DECODE_STEPS, ignore_eos=True)
     decoded = llm.generate([TokensPrompt(prompt_token_ids=p) for p in prompts], params)
-    full = [p + list(o.outputs[0].token_ids) for p, o in zip(prompts, decoded)]
+    full = [
+        p + list(o.outputs[0].token_ids) for p, o in zip(prompts, decoded, strict=True)
+    ]
     params = SamplingParams(temperature=0.0, max_tokens=1, prompt_logprobs=1)
     forced = llm.generate([TokensPrompt(prompt_token_ids=ids) for ids in full], params)
-    for prompt, ids, out in zip(prompts, full, forced):
+    for prompt, ids, out in zip(prompts, full, forced, strict=True):
         for i in range(len(prompt), len(ids)):
             scores = {t: lp.logprob for t, lp in out.prompt_logprobs[i].items()}
             top = max(scores.values())
@@ -278,7 +303,7 @@ def test_greedy_decode_matches_teacher_forcing(llm, reference) -> None:
             assert scores[ids[i]] == top
 
 
-def _prefix_cache_hits(llm) -> float:
+def _prefix_cache_hits(llm: LLM) -> float:
     return sum(
         m.value
         for m in llm.get_metrics()
@@ -286,7 +311,7 @@ def _prefix_cache_hits(llm) -> float:
     )
 
 
-def test_prefix_cache_hit_reproduces_the_miss(llm, reference) -> None:
+def test_prefix_cache_hit_reproduces_the_miss(llm: LLM) -> None:
     """The second pass of a fresh long prompt hits the prefix cache (GDN and PLE
     state restored from cached blocks, QSA keys from the index cache) and
     matches the uncached first pass."""
@@ -311,12 +336,12 @@ def test_prefix_cache_hit_reproduces_the_miss(llm, reference) -> None:
         [TokensPrompt(prompt_token_ids=p) for p in long_prompt], params
     )
     assert _prefix_cache_hits(llm) > hits_after_miss
-    for a, b in zip(first, second):
+    for a, b in zip(first, second, strict=True):
         assert a.outputs[0].token_ids == b.outputs[0].token_ids
         assert [
             lp[t].logprob
-            for t, lp in zip(a.outputs[0].token_ids, a.outputs[0].logprobs)
+            for t, lp in zip(a.outputs[0].token_ids, a.outputs[0].logprobs, strict=True)
         ] == [
             lp[t].logprob
-            for t, lp in zip(b.outputs[0].token_ids, b.outputs[0].logprobs)
+            for t, lp in zip(b.outputs[0].token_ids, b.outputs[0].logprobs, strict=True)
         ]

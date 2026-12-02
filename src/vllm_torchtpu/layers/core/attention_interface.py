@@ -377,6 +377,34 @@ def uses_seq_along_lane_kv_page(
     return head_size != 64 and kv_layout == batched_rpa_configs.KVLayout.SEQ_ALONG_LANE
 
 
+def _live_rows(
+    num_tokens: int,
+    kv_lens: jax.Array,
+    page_indices: jax.Array,
+    cu_q_lens: jax.Array,
+    distribution: jax.Array,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    """The request rows of RPA v3's inputs a step of `num_tokens` tokens can hold.
+
+    Live requests come first and each holds at least one token, so the rows past
+    `num_tokens` hold none. RPA v3 scalar-prefetches its whole page table into
+    SMEM on every call; dropping those rows shrinks that copy. A distribution
+    that names them is clamped to the kept rows, which drops no work.
+    """
+    max_num_seqs = kv_lens.shape[0]
+    assert page_indices.shape[0] % max_num_seqs == 0 and cu_q_lens.shape == (
+        max_num_seqs + 1,
+    ), (page_indices.shape, cu_q_lens.shape, max_num_seqs)
+    num_rows = min(num_tokens, max_num_seqs)
+    pages_per_seq = page_indices.shape[0] // max_num_seqs
+    return (
+        kv_lens[:num_rows],
+        page_indices[: num_rows * pages_per_seq],
+        cu_q_lens[: num_rows + 1],
+        jnp.minimum(distribution, num_rows),
+    )
+
+
 def sharded_ragged_paged_attention(
     mesh: Mesh,
     q: jax.Array,
@@ -425,8 +453,6 @@ def sharded_ragged_paged_attention(
     )
     out_specs = (qkv_spec, kv_cache_spec)
 
-    args = (q, k, v, kv_cache, kv_lens, page_indices, cu_q_lens, distribution)
-
     if use_hd64:
         # Batched RPA has no hd64 variant; head_dim==64 always uses default.
         func = functools.partial(
@@ -435,12 +461,20 @@ def sharded_ragged_paged_attention(
     else:
         func = rpa_func
 
-    if attention_sink is not None:
-        if not use_hd64:
-            raise NotImplementedError(
-                "Attention sink support is only available when head_dim==64"
-            )
+    if attention_sink is not None and not use_hd64:
+        raise NotImplementedError(
+            "Attention sink support is only available when head_dim==64"
+        )
 
+    if use_hd64 or rpa_func is ragged_paged_attention:
+        # Both scalar-prefetch the whole page table; the batched kernel reads it
+        # from HBM in windows.
+        kv_lens, page_indices, cu_q_lens, distribution = _live_rows(
+            q.shape[0], kv_lens, page_indices, cu_q_lens, distribution
+        )
+
+    args = (q, k, v, kv_cache, kv_lens, page_indices, cu_q_lens, distribution)
+    if attention_sink is not None:
         in_specs += (P("model"),)
         args += (attention_sink,)
 
@@ -614,10 +648,13 @@ def attention_bundled(
         v,
         kv_cache_bundle,
         layer_idx,
-        md.seq_lens,
-        md.block_tables,
-        md.query_start_loc,
-        md.request_distribution,
+        *_live_rows(
+            q.shape[0],
+            cast(jax.Array, md.seq_lens),
+            cast(jax.Array, md.block_tables),
+            cast(jax.Array, md.query_start_loc),
+            cast(jax.Array, md.request_distribution),
+        ),
     )
 
     # Output partition specs mirror (new_bundle, output).
@@ -891,6 +928,71 @@ def mla_attention(
     return kv_cache, output_TNA
 
 
+def sparse_mla_cache_partition_spec(
+    dcp_size: int = 1, dcp_axis_name: str = streamindex_topk.DCP_AXIS_NAME
+) -> P:
+    """Partition spec of a sparse MLA layer's nope and rope caches.
+
+    Replicated without DCP; under DCP, each rank holds its position shard
+    along `dcp_axis_name`. Every `shard_map` that writes these caches with
+    `sparse_mla_write_kv_shard` uses it for both caches.
+    """
+    return P(dcp_axis_name) if dcp_size > 1 else P(None)
+
+
+def sparse_mla_write_kv_shard(
+    kv_cache_nope: jax.Array,
+    kv_cache_rope: jax.Array,
+    kv_c_normed: jax.Array,
+    k_pe: jax.Array,
+    seq_lens: jax.Array,
+    block_tables: jax.Array,
+    query_start_loc: jax.Array,
+    *,
+    nope_spec: SparseMLAKVCacheSpec,
+    rope_spec: SparseMLAKVCacheSpec,
+    dcp_size: int = 1,
+    interleave_size: int = 1,
+    dcp_axis_name: str = streamindex_topk.DCP_AXIS_NAME,
+) -> tuple[jax.Array, jax.Array]:
+    """Write one step's latents into this shard's nope and rope caches.
+
+    Runs inside a `shard_map` body whose caches are partitioned with
+    `sparse_mla_cache_partition_spec(dcp_size)` and whose latents and
+    metadata are replicated. Under DCP, the rank comes from `cp_rank_as_data`
+    and each rank keeps only the rows it owns.
+
+    Returns the updated `(kv_cache_nope, kv_cache_rope)`.
+    """
+    if dcp_size > 1:
+        dcp_rank = streamindex_topk.cp_rank_as_data(dcp_axis_name, dcp_size)
+        return update_sparse_mla_kv_cache_dcp(
+            kv_cache_nope,
+            kv_cache_rope,
+            kv_c_normed,
+            k_pe,
+            seq_lens,
+            block_tables,
+            query_start_loc,
+            dcp_rank,
+            nope_spec=nope_spec,
+            rope_spec=rope_spec,
+            dcp_size=dcp_size,
+            interleave_size=interleave_size,
+        )
+    return update_sparse_mla_kv_cache(
+        kv_cache_nope,
+        kv_cache_rope,
+        kv_c_normed,
+        k_pe,
+        seq_lens,
+        block_tables,
+        query_start_loc,
+        nope_spec=nope_spec,
+        rope_spec=rope_spec,
+    )
+
+
 def sparse_mla_attention(
     ql_nope: jax.Array,
     q_pe: jax.Array,
@@ -972,13 +1074,14 @@ def sparse_mla_attention(
         f"{rope_dim}"
     )
 
+    cache_spec = sparse_mla_cache_partition_spec()
     in_specs = (
         P(None, None, None),  # ql_nope
         P(None, None, None),  # q_pe
         P(None, None),  # kv_c_normed
         P(None, None),  # k_pe
-        P(None),  # kv_cache_nope
-        P(None),  # kv_cache_rope
+        cache_spec,  # kv_cache_nope
+        cache_spec,  # kv_cache_rope
         P(None),  # topk_indices
         P(None),  # seq_lens
         P(None),  # block_tables
@@ -987,8 +1090,8 @@ def sparse_mla_attention(
     )
     out_specs = (
         P(None, None, None),  # attn output (T, N, D)
-        P(None),  # updated nope cache
-        P(None),  # updated rope cache
+        cache_spec,  # updated nope cache
+        cache_spec,  # updated rope cache
     )
 
     dequant_scale = float(k_scale) if k_scale is not None else 1.0
@@ -1014,7 +1117,7 @@ def sparse_mla_attention(
         query_start_loc_,
         request_distribution_,
     ):
-        kv_cache_nope, kv_cache_rope = update_sparse_mla_kv_cache(
+        kv_cache_nope, kv_cache_rope = sparse_mla_write_kv_shard(
             kv_cache_nope,
             kv_cache_rope,
             kv_c_normed,
@@ -1175,13 +1278,14 @@ def sparse_mla_attention_dcp(
     )
 
     replicated_3d = P(None, None, None)
+    cache_spec = sparse_mla_cache_partition_spec(dcp_size, dcp_axis_name)
     in_specs = (
         replicated_3d,  # ql_nope
         replicated_3d,  # q_pe
         P(None, None),  # kv_c_normed
         P(None, None),  # k_pe
-        P(dcp_axis_name),  # kv_cache_nope
-        P(dcp_axis_name),  # kv_cache_rope
+        cache_spec,  # kv_cache_nope
+        cache_spec,  # kv_cache_rope
         P(dcp_axis_name, None),  # local_topk_indices
         P(None),  # seq_lens
         P(None),  # block_tables
@@ -1189,8 +1293,8 @@ def sparse_mla_attention_dcp(
         P(None),  # request_distribution
     )
     out_specs = (
-        P(dcp_axis_name),  # nope cache shard
-        P(dcp_axis_name),  # rope cache shard
+        cache_spec,  # nope cache shard
+        cache_spec,  # rope cache shard
         P(dcp_axis_name, None, None),  # partial output
         P(dcp_axis_name, None),  # partial lse
     )
@@ -1217,8 +1321,7 @@ def sparse_mla_attention_dcp(
         query_start_loc_,
         request_distribution_,
     ):
-        dcp_rank = streamindex_topk.cp_rank_as_data(dcp_axis_name, dcp_size)
-        kv_cache_nope, kv_cache_rope = update_sparse_mla_kv_cache_dcp(
+        kv_cache_nope, kv_cache_rope = sparse_mla_write_kv_shard(
             kv_cache_nope,
             kv_cache_rope,
             kv_c_normed,
@@ -1226,11 +1329,11 @@ def sparse_mla_attention_dcp(
             seq_lens_,
             block_tables_,
             query_start_loc_,
-            dcp_rank,
             nope_spec=nope_spec,
             rope_spec=rope_spec,
             dcp_size=dcp_size,
             interleave_size=interleave_size,
+            dcp_axis_name=dcp_axis_name,
         )
 
         # A rank owning none of a token's top-k still has to be handed one
@@ -1336,11 +1439,14 @@ def sparse_mla_pcp_write_split(
     """
     from vllm_torchtpu.layers.core import pcp_workspace as ws
 
+    # The same cache layout and DCP write step as `sparse_mla_attention_dcp`,
+    # which writes rows into these caches in the same step.
+    cache_spec = sparse_mla_cache_partition_spec(dcp_size, dcp_axis_name)
     sharded = P(dcp_axis_name)
     replicated = P()
     in_specs = (
-        sharded,  # kv_cache_nope
-        sharded,  # kv_cache_rope
+        cache_spec,  # kv_cache_nope
+        cache_spec,  # kv_cache_rope
         sharded,  # kv_c_normed
         sharded,  # k_pe
         replicated,  # restore_idx
@@ -1348,7 +1454,7 @@ def sparse_mla_pcp_write_split(
         replicated,  # split_block_tables
         replicated,  # split_query_start_loc
     )
-    out_specs = (sharded, sharded)
+    out_specs = (cache_spec, cache_spec)
 
     def _local(
         kv_cache_nope,
@@ -1363,7 +1469,7 @@ def sparse_mla_pcp_write_split(
         gather = functools.partial(
             ws.pcp_gather_rows, dcp_axis_name=dcp_axis_name, pcp_size=pcp_size
         )
-        return update_sparse_mla_kv_cache_dcp(
+        return sparse_mla_write_kv_shard(
             kv_cache_nope,
             kv_cache_rope,
             gather(kv_c_normed, restore_idx_),
@@ -1371,11 +1477,11 @@ def sparse_mla_pcp_write_split(
             split_seq_lens_,
             split_block_tables_,
             split_qsl_,
-            streamindex_topk.cp_rank_as_data(dcp_axis_name, dcp_size),
             nope_spec=nope_spec,
             rope_spec=rope_spec,
             dcp_size=dcp_size,
             interleave_size=interleave_size,
+            dcp_axis_name=dcp_axis_name,
         )
 
     return jax.jit(
