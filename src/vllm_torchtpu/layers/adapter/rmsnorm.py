@@ -463,14 +463,20 @@ _retain_buffers: Callable[..., torch.Tensor] | None = None
 
 
 def _get_norm_qkva_op(
-    eps: float, q_eps: float, kv_eps: float, q_rank: int, kv_rank: int, emit_q8: bool
+    eps: float,
+    q_eps: float,
+    kv_eps: float,
+    q_rank: int,
+    kv_rank: int,
+    emit_q8: bool,
+    emit_y: bool = True,
 ):
     """The TPU_FUSED_NORM_QKVA torch op (built at arming): returns
-    ``(y, new_residual, q_c, kv_c_normed, k_pe)`` and with ``emit_q8``
-    ``(q_c_fp8, q_c_scale)``."""
+    ``(y, new_residual, q_c, kv_c_normed, k_pe)`` (or without ``y`` when
+    ``emit_y=False``) and with ``emit_q8`` ``(q_c_fp8, q_c_scale)``."""
     from vllm_torchtpu.kernels import fused_norm_qkva
 
-    key = (float(eps), float(q_eps), float(kv_eps), q_rank, kv_rank, emit_q8)
+    key = (float(eps), float(q_eps), float(kv_eps), q_rank, kv_rank, emit_q8, emit_y)
     op = _norm_qkva_ops.get(key)
     if op is not None:
         return op
@@ -506,33 +512,27 @@ def _get_norm_qkva_op(
                 q_rank=q_rank,
                 kv_rank=kv_rank,
                 emit_q8=emit_q8,
+                emit_y=emit_y,
             )
 
         # jax_op takes a fixed-length tuple return, not tuple[jax.Array, ...].
-        fn.__annotations__["return"] = (
-            tuple[
-                jax.Array,
-                jax.Array,
-                jax.Array,
-                jax.Array,
-                jax.Array,
-                jax.Array,
-                jax.Array,
-            ]
-            if emit_q8
-            else tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]
-        )
+        n_ret = (5 if emit_y else 4) + (2 if emit_q8 else 0)
+        fn.__annotations__["return"] = tuple[(jax.Array,) * n_ret]
 
         def fake(x, residual, ln_w, w_q, w_s, qa_w, kva_w):
             rows = x.shape[0]
             rope = w_q.shape[1] - q_rank - kv_rank
-            outs = [
-                torch.empty_like(x),
-                torch.empty_like(residual),
-                x.new_empty((rows, q_rank)),
-                x.new_empty((rows, kv_rank)),
-                x.new_empty((rows, rope)),
-            ]
+            outs = []
+            if emit_y:
+                outs.append(torch.empty_like(x))
+            outs.extend(
+                [
+                    torch.empty_like(residual),
+                    x.new_empty((rows, q_rank)),
+                    x.new_empty((rows, kv_rank)),
+                    x.new_empty((rows, rope)),
+                ]
+            )
             if emit_q8:
                 outs.append(
                     torch.empty((rows, q_rank), dtype=w_q.dtype, device=x.device)
@@ -542,8 +542,10 @@ def _get_norm_qkva_op(
                 )
             return tuple(outs)
 
+        y_tag = "" if emit_y else "_noy"
         op = pallas.jax_op(
-            f"pallas::fused_norm_qkva_r{q_rank}_{kv_rank}_q{int(emit_q8)}_{tag}", fn
+            f"pallas::fused_norm_qkva_r{q_rank}_{kv_rank}_q{int(emit_q8)}{y_tag}_{tag}",
+            fn,
         )
         op.register_fake(fake)
         _norm_qkva_ops[key] = op
@@ -663,6 +665,13 @@ def arm_norm_qkva(model: torch.nn.Module) -> int:
             get_prequantized_matmul_op()
             qb_slot = PrequantSlot()
             setattr(w.q_b_proj, PREQUANT_ATTR, qb_slot)
+        # Skip writing y to HBM when nothing in the decoder layer reads it
+        # (non-indexed, ungated MLA layers).
+        emit_y = not (
+            bool(envs.TPU_FUSED_NORM_QKVA_SKIP_DEAD_Y)
+            and not w._reads_indexer_keys()
+            and w.g_proj is None
+        )
         ln_in.register_buffer("_nq_w", weight.detach(), persistent=False)
         # The kernel reads the vectors as [1, n] rows. A 1-D vector's layout is
         # tiled by 1024, so reshaping it per call is a real relayout: 0.6 us
@@ -685,9 +694,11 @@ def arm_norm_qkva(model: torch.nn.Module) -> int:
                 q_rank,
                 kv_rank,
                 emit,
+                emit_y=emit_y,
             )
             for emit in ((False, True) if qb_slot is not None else (False,))
         }
+        ln_in._nq_emit_y = emit_y
         ln_in._nq_max_rows = max_rows
         slot = PrequantSlot()
         ln_in._nq_slot = slot
@@ -738,6 +749,7 @@ class TpuRMSNorm(RMSNorm):
         # TPU_FUSED_NORM_QKVA: set by arm_norm_qkva.
         self._nq_slot = None
         self._nq_ops: dict[bool, Any] = {}
+        self._nq_emit_y = True
         self._nq_max_rows = 0
         if self._pallas_ok:
             self._op_res = _get_op(self.variance_epsilon, True)
@@ -811,10 +823,14 @@ class TpuRMSNorm(RMSNorm):
                     self._nq_qa,
                     self._nq_kva,
                 )
-                self._nq_slot.value = tuple(outs[2:])
-                # The unfused side reads the norm's own weight; lift it here too.
+                # The unfused side reads the norm's own weight; lift it on a
+                # live output tensor so XLA cannot DCE the buffer retention.
                 assert _retain_buffers is not None
-                return _retain_buffers(outs[0], self.weight), outs[1]
+                if self._nq_emit_y:
+                    self._nq_slot.value = tuple(outs[2:])
+                    return _retain_buffers(outs[0], self.weight), outs[1]
+                self._nq_slot.value = tuple(outs[1:])
+                return x, _retain_buffers(outs[0], self.weight)
             out = self._forward_unfused(x, residual)
             # The other side of the rows branch reads these; lift them here too.
             assert _retain_buffers is not None

@@ -332,6 +332,7 @@ if TYPE_CHECKING:
     TPU_FUSED_ADD_RMSNORM_QUANT_MOE: bool = False
     TPU_FUSED_ADD_RMSNORM_SLICES: int = 0
     TPU_FUSED_NORM_QKVA: bool = False
+    TPU_FUSED_NORM_QKVA_SKIP_DEAD_Y: bool = False
     TPU_PREFILL_SEQ_PARALLEL: bool = False
     TPU_PREFILL_SEQ_PARALLEL_MIN_TOKENS: int = 256
     TPU_MOE_PREFILL_GATHER_ONCE: bool = False
@@ -2557,6 +2558,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # last bf16 ulp (the kernel's bf16 x fp8 dot accumulates in f32; XLA's fp8 x
     # fp8 dot below it).
     "TPU_FUSED_NORM_QKVA": env_bool("TPU_FUSED_NORM_QKVA"),
+    # With TPU_FUSED_NORM_QKVA: omit the HBM write (and completion barrier) of
+    # the normalized activation y on non-indexed, ungated MLA layers whose
+    # downstream forward consumes only (new_residual, q_c, kv_c_normed, k_pe)
+    # from the prologue slot. Bit-identical outputs; at MAX_ROWS=64 and
+    # hidden=6144 this avoids ~0.79 MB/layer of dead bf16 HBM writes, scaling
+    # with the number of non-indexed ungated MLA layers (dense MLA layers and
+    # sparse layers with skip_topk).
+    "TPU_FUSED_NORM_QKVA_SKIP_DEAD_Y": env_bool("TPU_FUSED_NORM_QKVA_SKIP_DEAD_Y"),
 }
 
 
