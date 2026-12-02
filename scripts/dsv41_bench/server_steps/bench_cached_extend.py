@@ -162,7 +162,12 @@ def summarize_extend(ranks: list[dict], scenario=SCENARIO) -> dict:
                     raise ValueError(
                         "First chunk must cross the cached-prefix boundary"
                     )
-            elif end == prompt_tokens:
+            elif end == prompt_tokens or any(
+                s["stage"] == "decoder" for s in step["stages"]
+            ):
+                # The decoder runs on the prompt's last sliding window. Without
+                # the prefix replay (VLLM_TPU_PREFIX_KEEP_SWA_TAIL) the chunk grid
+                # shifts by that window, so it can begin one chunk before the end.
                 category = "encoder_tail"
             else:
                 category = "encoder_middle"
@@ -172,8 +177,6 @@ def summarize_extend(ranks: list[dict], scenario=SCENARIO) -> dict:
                     0,
                 ):
                     raise ValueError("Middle requires actual2044/pad2048 and no replay")
-                if any(s["stage"] == "decoder" for s in step["stages"]):
-                    raise ValueError("Decoder executed in a middle chunk")
             if steps and step_index != steps[-1]["step_index"] + 1:
                 raise ValueError("Idle or mixed step interrupted the extend window")
             previous_end = end
