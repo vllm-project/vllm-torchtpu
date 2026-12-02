@@ -39,7 +39,7 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.request import Request
 
-from vllm_torchtpu import _patch_vllm_qsa_dcp_fine_prefix_hits
+from vllm_torchtpu import _patch_vllm_qsa_dcp_fine_prefix_hits, model_features
 
 B = 16
 
@@ -55,9 +55,12 @@ def patched(monkeypatch):
 
 def _flags(monkeypatch, *, dcp: int, fine: bool, seq_tail: bool = False) -> None:
     monkeypatch.setenv("VLLM_TPU_QSA_MAIN_KV_DCP", str(dcp))
-    monkeypatch.setenv("VLLM_TPU_QSA_DCP_FINE_PREFIX", "1" if fine else "0")
-    monkeypatch.setenv(
-        "VLLM_TPU_QSA_DCP_FINE_PREFIX_SEQ_TAIL", "1" if seq_tail else "0"
+    monkeypatch.setattr(
+        model_features,
+        "_current",
+        model_features.SharedFeatures(
+            qsa_dcp_fine_prefix=fine, qsa_dcp_fine_prefix_seq_tail=seq_tail
+        ),
     )
 
 
@@ -249,10 +252,8 @@ def test_patch_is_idempotent(patched):
     assert cls.__init__ is init
 
 
-@pytest.mark.parametrize("opt_in", [False, True])
-def test_kv_connector_needs_opt_in(monkeypatch, opt_in):
-    # A KV connector (the Raiden host tier) turns the fine hits off unless
-    # VLLM_TPU_QSA_DCP_FINE_PREFIX_CONNECTOR=1.
+def test_kv_connector_turns_fine_hits_off(monkeypatch):
+    # A KV connector (the Raiden host tier) turns the fine hits off.
     import types
 
     import vllm.config
@@ -271,13 +272,5 @@ def test_kv_connector_needs_opt_in(monkeypatch, opt_in):
     monkeypatch.setattr(KVCacheManager, "free", inspect.unwrap(KVCacheManager.free))
     _patch_vllm_qsa_dcp_fine_prefix_hits()
     _flags(monkeypatch, dcp=2, fine=True)
-    monkeypatch.setenv("VLLM_TPU_QSA_DCP_FINE_PREFIX_CONNECTOR", "1" if opt_in else "0")
     manager = _manager(2)
-    assert manager.coordinator.enable_partial_hash_hits == opt_in
-    if opt_in:
-        boundary = 3 * B
-        _run(manager, _request("a", list(range(boundary + 8))))
-        hit, copies = _run(
-            manager, _request("b", _shared_then_diverge(boundary + 4, boundary + 40))
-        )
-        assert hit == boundary and len(copies) == 1
+    assert not manager.coordinator.enable_partial_hash_hits

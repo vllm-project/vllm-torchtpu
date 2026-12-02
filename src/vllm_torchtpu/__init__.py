@@ -781,8 +781,11 @@ def _patch_multiproc_worker_global_rank_env() -> None:
 
 
 def _run_engine_core_with_tpu_patches(*args, **kwargs):
-    from vllm_torchtpu import patch_registry
+    from vllm_torchtpu import model_features, patch_registry
 
+    # Before the engine-core patches: some install only for the features the
+    # served model directory turns on (model_features).
+    model_features.configure(kwargs.get("vllm_config"))
     patch_registry.apply("engine_core")
     from vllm_torchtpu.core.pp_chunk_scheduler import patch_engine_core_for_pp_chunks
     from vllm_torchtpu.distributed.pp_engine import patch_executor_for_pp_buffered
@@ -1586,7 +1589,8 @@ def _patch_vllm_qsa_dcp_fine_prefix_hits() -> None:
     a Mamba block equal to the hash block only for its own DCP) and every hit
     rounds down to the D*B scheduler block. That is upstream's DCP hybrid
     layout with the DCP factor inside the spec, so with
-    ``VLLM_TPU_QSA_DCP_FINE_PREFIX=1`` this enables partial hash hits under the
+    model_features ``qsa_dcp_fine_prefix`` (a model directory turns it on)
+    this enables partial hash hits under the
     same conditions upstream uses for ``dcp_world_size > 1``. Upstream then
     probes interior hash boundaries of the D*B blocks, registers the prompt-tail
     partial entry, and copy-on-writes a partially hit block; the runner applies
@@ -1600,6 +1604,8 @@ def _patch_vllm_qsa_dcp_fine_prefix_hits() -> None:
     from vllm.v1.core import kv_cache_coordinator
     from vllm.v1.kv_cache_interface import MambaSpec
 
+    from vllm_torchtpu import model_features
+
     cls = kv_cache_coordinator.HybridKVCacheCoordinator
     if getattr(cls, "_tpu_qsa_dcp_fine_prefix_patch", False):
         return
@@ -1609,7 +1615,10 @@ def _patch_vllm_qsa_dcp_fine_prefix_hits() -> None:
     @functools.wraps(original_init)
     def __init__(self, *args, **kwargs):
         original_init(self, *args, **kwargs)
-        if self.enable_partial_hash_hits or not envs.VLLM_TPU_QSA_DCP_FINE_PREFIX:
+        if (
+            self.enable_partial_hash_hits
+            or not model_features.current().qsa_dcp_fine_prefix
+        ):
             return
         bound = init_signature.bind(self, *args, **kwargs)
         bound.apply_defaults()
@@ -1623,19 +1632,8 @@ def _patch_vllm_qsa_dcp_fine_prefix_hits() -> None:
             or init_args["dcp_world_size"] != 1
             or init_args["pcp_world_size"] != 1
             or self.scheduler_block_size == hash_block_size
-            # Connectors consume block hashes at block granularity, unless
-            # VLLM_TPU_QSA_DCP_FINE_PREFIX_CONNECTOR opts in for a CPU
-            # offloading connector: it keys each chunk by its last hash, and
-            # _patch_vllm_offload_fine_prefix_alignment skips the host lookup
-            # after a hit that ends inside a chunk (no CoW/load race).
-            or (
-                vllm_config is not None
-                and vllm_config.kv_transfer_config is not None
-                and not (
-                    envs.VLLM_TPU_QSA_DCP_FINE_PREFIX_CONNECTOR
-                    and _is_offloading_connector(vllm_config.kv_transfer_config)
-                )
-            )
+            # Connectors consume block hashes at block granularity.
+            or (vllm_config is not None and vllm_config.kv_transfer_config is not None)
             or not any(
                 isinstance(g.kv_cache_spec, MambaSpec)
                 and g.kv_cache_spec.mamba_cache_mode == "align"
@@ -1644,9 +1642,8 @@ def _patch_vllm_qsa_dcp_fine_prefix_hits() -> None:
             )
         ):
             logger.warning(
-                "VLLM_TPU_QSA_DCP_FINE_PREFIX is set but not applied (needs "
+                "QSA DCP fine prefix hits are on but not applied (needs "
                 "blocks split inside the model, prefix caching, no KV connector "
-                "unless VLLM_TPU_QSA_DCP_FINE_PREFIX_CONNECTOR=1, "
                 "and a Mamba align group at the hash block); hits stay "
                 "%d-token aligned.",
                 self.scheduler_block_size,
@@ -1663,7 +1660,7 @@ def _patch_vllm_qsa_dcp_fine_prefix_hits() -> None:
         )
         if unsupported:
             logger.warning(
-                "VLLM_TPU_QSA_DCP_FINE_PREFIX not applied: these KV cache "
+                "QSA DCP fine prefix hits not applied: these KV cache "
                 "managers need block-aligned lookups: %s.",
                 ", ".join(unsupported),
             )
@@ -1696,7 +1693,7 @@ def _patch_vllm_qsa_dcp_fine_prefix_hits() -> None:
     def free(self, request):
         coordinator = self.coordinator
         if (
-            envs.VLLM_TPU_QSA_DCP_FINE_PREFIX_SEQ_TAIL
+            model_features.current().qsa_dcp_fine_prefix_seq_tail
             and getattr(coordinator, "enable_partial_hash_hits", False)
             and getattr(cls, "_tpu_qsa_dcp_fine_prefix_patch", False)
         ):

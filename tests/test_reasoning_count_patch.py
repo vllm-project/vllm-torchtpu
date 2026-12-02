@@ -16,7 +16,9 @@
 import sys
 import types
 
-from vllm_torchtpu import envs
+import pytest
+
+from vllm_torchtpu import model_features
 from vllm_torchtpu.core import reasoning_count_patch
 
 
@@ -71,7 +73,11 @@ def install(monkeypatch, enabled=True):
         if name not in sys.modules:
             monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
     monkeypatch.setitem(sys.modules, "vllm.parser.engine.adapters", module)
-    monkeypatch.setattr(envs, "VLLM_TPU_REASONING_COUNT_SKIP_TOOLS", enabled)
+    monkeypatch.setattr(
+        model_features,
+        "_current",
+        model_features.SharedFeatures(reasoning_count_skip_tools=enabled),
+    )
     reasoning_count_patch.patch_reasoning_count_skip_tools()
     return module.ParserEngineReasoningAdapter
 
@@ -95,3 +101,66 @@ def test_streaming_count_and_empty_keep_original(monkeypatch):
 def test_flag_off_leaves_vllm_unpatched(monkeypatch):
     cls = install(monkeypatch, enabled=False)
     assert not getattr(cls, "_tpu_count_skips_tools", False)
+
+
+GLM = "zai-org/GLM-5.2-FP8"
+_CALL = (
+    "<tool_call>write<arg_key>path</arg_key><arg_value>a.txt</arg_value>"
+    "<arg_key>content</arg_key><arg_value>" + "x y " * 40 + "</arg_value></tool_call>"
+)
+
+
+@pytest.mark.parametrize(
+    "prompt, output",
+    [
+        ("", "<think>Let me think about the file.</think>" + _CALL),
+        ("", "Let me think about the file.</think>" + _CALL),
+        ("", "<think>Let me think.</think>Hello there."),
+        ("", "Plain answer" + _CALL),
+        # The prompt closes reasoning: the whole output is content.
+        ("<|assistant|><think></think>", "Hello" + _CALL),
+    ],
+)
+def test_real_parser_counts_match_the_full_reparse(monkeypatch, prompt, output):
+    """The pinned vLLM GLM-4.7 parser counts the same reasoning tokens with
+    tool parsing skipped as with the original tool-parsing re-parse."""
+    transformers = pytest.importorskip("transformers")
+    pytest.importorskip("vllm.parser.engine.registered_adapters")
+    from vllm.parser.engine.adapters import ParserEngineReasoningAdapter
+    from vllm.parser.engine.registered_adapters import (
+        Glm47MoeParserReasoningAdapter as Adapter,
+    )
+
+    try:
+        tokenizer = transformers.AutoTokenizer.from_pretrained(GLM)
+    except Exception as e:  # no network / no cache
+        pytest.skip(f"{GLM} tokenizer unavailable: {e}")
+    original = ParserEngineReasoningAdapter.count_reasoning_tokens
+    # Restored after the test, with the marker the patch sets.
+    monkeypatch.setattr(
+        ParserEngineReasoningAdapter, "count_reasoning_tokens", original
+    )
+    monkeypatch.setattr(
+        ParserEngineReasoningAdapter, "_tpu_count_skips_tools", False, raising=False
+    )
+    monkeypatch.setattr(
+        model_features,
+        "_current",
+        model_features.SharedFeatures(reasoning_count_skip_tools=True),
+    )
+    reasoning_count_patch.patch_reasoning_count_skip_tools()
+    assert ParserEngineReasoningAdapter.count_reasoning_tokens is not original
+
+    ids = tokenizer.encode(output, add_special_tokens=False)
+    prompt_ids = tokenizer.encode(prompt, add_special_tokens=False)
+
+    def adapter():
+        a = Adapter(tokenizer)
+        if prompt_ids:
+            a.adjust_initial_state_from_prompt(prompt_ids)
+            a.set_prompt_token_ids(prompt_ids)
+        return a
+
+    patched = adapter()
+    assert patched.count_reasoning_tokens(ids) == original(adapter(), ids)
+    assert patched._counting_parser_engine.skip_tool_parsing is False

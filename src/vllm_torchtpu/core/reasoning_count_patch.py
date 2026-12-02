@@ -13,7 +13,8 @@
 # limitations under the License.
 """Count reasoning tokens without re-parsing tool calls.
 
-VLLM_TPU_REASONING_COUNT_SKIP_TOOLS, off by default.
+Off by default; a model directory turns it on (model_features
+``reasoning_count_skip_tools``).
 
 After a streamed chat completion, the server counts the response's reasoning
 tokens (``usage.completion_tokens_details``). When the streaming count is not
@@ -22,21 +23,24 @@ whole output in a fresh parser engine with tool parsing on: every chunk of a
 tool call recomputes the call's full argument JSON (regex conversion plus the
 safe-prefix scan), which is quadratic in the argument length. One long tool
 argument (a large file write) holds the API server's event loop, and with it
-every request, for minutes (j-2514e030: 333 s, py-spy in
+every request, for minutes (333 s in one served run, py-spy in
 ``_qwen3_arg_converter`` / ``_safe_arg_prefix`` under ``count_reasoning_tokens``).
 
 The reasoning count only depends on the reasoning section, so the re-parse
 runs with tool parsing skipped. Same count, linear time.
 """
 
-from vllm_torchtpu import envs
+from vllm_torchtpu import model_features
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
 
 
+# TODO(DRZDONG): remove once vLLM's
+# ParserEngineReasoningAdapter.count_reasoning_tokens re-parses with tool
+# parsing skipped (the same one-line change, to be sent upstream).
 def patch_reasoning_count_skip_tools() -> None:
-    if not envs.VLLM_TPU_REASONING_COUNT_SKIP_TOOLS:
+    if not model_features.current().reasoning_count_skip_tools:
         return
     try:
         from vllm.parser.engine.adapters import ParserEngineReasoningAdapter

@@ -35,27 +35,19 @@ from pathlib import Path
 
 from vllm.config import VllmConfig
 
-from vllm_torchtpu import envs
+from vllm_torchtpu import model_features
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
 
 _SUBDIR = "kv_budget_pin"
 
-# `--additional-config` key: the default tolerance when
-# VLLM_TPU_KV_BUDGET_PIN_TOLERANCE is not set (a model config hook may set
-# it). Off (0.0) when neither is set. It only picks between two nearly equal
-# budgets, so it is left out of the compile cache key.
-KEY = "tpu_kv_budget_pin_tolerance"
-_ENV = "VLLM_TPU_KV_BUDGET_PIN_TOLERANCE"
-
 
 def tolerance(vllm_config: VllmConfig) -> float:
-    """The env value when set, else ``additional_config[KEY]``, else 0."""
-    if _ENV in os.environ:
-        return float(envs.VLLM_TPU_KV_BUDGET_PIN_TOLERANCE)
-    additional_config = getattr(vllm_config, "additional_config", None) or {}
-    return float(additional_config.get(KEY, 0.0))
+    """The tolerance a model directory set (``SharedFeatures.
+    kv_budget_pin_tolerance``), else 0 (off). It only picks between two
+    nearly equal budgets, so it is left out of the compile cache key."""
+    return float(model_features.current().kv_budget_pin_tolerance)
 
 
 def _pin_dir() -> Path:

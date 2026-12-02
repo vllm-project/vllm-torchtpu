@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """Run TorchTPU's split graph and its compiled pieces without
-`nn.Module.__call__` when no hook could run (VLLM_TPU_SPLIT_DIRECT_CALL).
+`nn.Module.__call__` when no hook could run (model_features ``split_direct_call``).
 
 Every graph the "tpu" backend compiles runs as a `_SplitCompiledExecutable`:
 its split `GraphModule` calls one `_WrapperModule` per compiled piece, so each
@@ -33,7 +33,7 @@ import torch
 from torch.fx._symbolic_trace import is_fx_tracing
 from torch.nn.modules import module as nn_module
 
-from vllm_torchtpu import envs
+from vllm_torchtpu import model_features
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
@@ -104,12 +104,12 @@ def install(split_cls: type, wrapper_cls: type) -> None:
     for fn, got, want in checks:
         if got != want:
             raise RuntimeError(
-                f"VLLM_TPU_SPLIT_DIRECT_CALL: TorchTPU's {fn.__qualname__} is not "
+                f"split direct call: TorchTPU's {fn.__qualname__} is not "
                 f"the code this patch replays:\n{got}"
             )
     if "__call__" in vars(wrapper_cls):
         raise RuntimeError(
-            f"VLLM_TPU_SPLIT_DIRECT_CALL: TorchTPU's {wrapper_cls.__qualname__} has "
+            f"split direct call: TorchTPU's {wrapper_cls.__qualname__} has "
             "its own __call__, which the patch would replace"
         )
 
@@ -144,7 +144,7 @@ def install(split_cls: type, wrapper_cls: type) -> None:
 
 
 def patch_split_direct_call() -> None:
-    if not envs.VLLM_TPU_SPLIT_DIRECT_CALL:
+    if not model_features.current().split_direct_call:
         return
     from torch_tpu._internal.compile import split_compiler
 

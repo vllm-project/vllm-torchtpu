@@ -31,7 +31,7 @@ from torch_tpu._internal import compile as _register_tpu_backend  # noqa: F401
 from torch_tpu._internal.utils import hardware
 from vllm.platforms.interface import Platform, PlatformEnum
 
-from vllm_torchtpu import envs, patch_registry, rope_in_graph_flag
+from vllm_torchtpu import envs, model_features, patch_registry, rope_in_graph_flag
 from vllm_torchtpu.core.eagle_block_drop import apply_eagle_block_drop_override
 from vllm_torchtpu.distributed.kv_transfer.connector_names import (
     RAIDEN_PD_CONNECTOR_NAMES,
@@ -1076,6 +1076,9 @@ class TpuPlatform(Platform):
         rope_in_graph_flag.in_graph_enabled(vllm_config)
         # Likewise for a non-bool CPU pinning value.
         cpu_pinning.enabled(vllm_config)
+        # Before the activation patches: some install only for the features
+        # the served model directory turns on.
+        model_features.configure(vllm_config)
         patch_registry.apply(
             "platform_activation", model_config=vllm_config.model_config
         )

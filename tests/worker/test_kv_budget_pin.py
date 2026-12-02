@@ -15,6 +15,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from vllm_torchtpu import model_features
 from vllm_torchtpu.worker import kv_budget_pin as pin
 
 GIB = 1 << 30
@@ -37,10 +38,14 @@ def test_choose_budget(measured, recorded, tol, expected):
 
 
 def test_pin_roundtrip_stabilizes_budget(tmp_path, monkeypatch):
-    monkeypatch.delenv("VLLM_TPU_KV_BUDGET_PIN_TOLERANCE", raising=False)
+    monkeypatch.setattr(
+        model_features,
+        "_current",
+        model_features.SharedFeatures(kv_budget_pin_tolerance=0.01),
+    )
     monkeypatch.setattr(pin, "_pin_dir", lambda: tmp_path)
     monkeypatch.setattr(pin, "pin_key", lambda cfg: "k1")
-    cfg = SimpleNamespace(additional_config={pin.KEY: 0.01})
+    cfg = SimpleNamespace(additional_config={})
     first = pin.pin_kv_budget(cfg, 100 * GIB, write=True)
     assert first == 100 * GIB
     # Next start measures a bit more: the recorded budget is reused.
@@ -56,19 +61,19 @@ def test_pin_roundtrip_stabilizes_budget(tmp_path, monkeypatch):
 def test_pin_disabled(tmp_path, monkeypatch):
     monkeypatch.setattr(pin, "_pin_dir", lambda: tmp_path)
     monkeypatch.setattr(pin, "pin_key", lambda cfg: "k1")
-    monkeypatch.delenv("VLLM_TPU_KV_BUDGET_PIN_TOLERANCE", raising=False)
+    monkeypatch.setattr(model_features, "_current", model_features.SharedFeatures())
     cfg = SimpleNamespace(additional_config={})
     assert pin.pin_kv_budget(cfg, 5 * GIB, write=True) == 5 * GIB
     assert not list(tmp_path.iterdir())
 
 
-def test_tolerance_env_overrides_config(monkeypatch):
-    cfg = SimpleNamespace(additional_config={pin.KEY: 0.01})
-    monkeypatch.delenv("VLLM_TPU_KV_BUDGET_PIN_TOLERANCE", raising=False)
-    assert pin.tolerance(cfg) == 0.01
-    assert pin.tolerance(SimpleNamespace(additional_config={})) == 0.0
-    monkeypatch.setenv("VLLM_TPU_KV_BUDGET_PIN_TOLERANCE", "0")
-    monkeypatch.setattr(
-        pin.envs, "VLLM_TPU_KV_BUDGET_PIN_TOLERANCE", 0.0, raising=False
-    )
+def test_tolerance_is_the_model_feature(monkeypatch):
+    cfg = SimpleNamespace(additional_config={})
+    monkeypatch.setattr(model_features, "_current", model_features.SharedFeatures())
     assert pin.tolerance(cfg) == 0.0
+    monkeypatch.setattr(
+        model_features,
+        "_current",
+        model_features.SharedFeatures(kv_budget_pin_tolerance=0.01),
+    )
+    assert pin.tolerance(cfg) == 0.01

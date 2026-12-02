@@ -13,7 +13,8 @@
 # limitations under the License.
 """Exact segment-cached prompt tokenization for long multi-turn chat prompts.
 
-Opt-in with ``VLLM_TPU_SEGMENT_TOKENIZE=1``.
+Off by default; a model directory turns it on (model_features
+``segment_tokenize``).
 
 Why: the API server tokenizes the whole chat-templated prompt on every turn.
 HF fast tokenizers run ~1.5-2.5 us/token on one core, so a 500k-token agent
@@ -51,6 +52,12 @@ from typing import Any
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
+
+# Token budget of the segment cache (~12 B/token: id pointers plus piece text).
+CACHE_TOKENS = 33554432
+# Shadow-check every segment tokenization against the full path (logs
+# mismatches, serves the full result). Debugging only.
+VERIFY = False
 
 # Pieces shorter than this are re-encoded every time (cheap) rather than
 # cached, so the cache holds message bodies, not template glue.
@@ -93,7 +100,11 @@ class SegmentTokenizer:
         """Return why ``backend`` cannot use the piecewise path, or None."""
         if getattr(backend, "encode_special_tokens", False):
             return "encode_special_tokens is set"
-        for tok in backend.get_added_tokens_decoder().values():
+        added = backend.get_added_tokens_decoder()
+        if not added:
+            # Nothing to split at: the whole prompt would be one piece.
+            return "no added tokens"
+        for tok in added.values():
             if tok.normalized or tok.lstrip or tok.rstrip or tok.single_word:
                 return f"added token {tok.content!r} is not a hard split point"
         return None
@@ -182,14 +193,14 @@ def get_segment_tokenizer(tokenizer: Any, max_cached_tokens: int):
         if reason is None:
             seg = SegmentTokenizer(backend, max_cached_tokens)
             logger.info(
-                "VLLM_TPU_SEGMENT_TOKENIZE: piecewise prompt tokenization on "
+                "segment tokenize: piecewise prompt tokenization on "
                 "(%d added tokens, cache %d tokens, ~12 B/token).",
                 len(seg._added_id),
                 max_cached_tokens,
             )
         else:
             logger.warning(
-                "VLLM_TPU_SEGMENT_TOKENIZE: falling back to full tokenization: %s",
+                "segment tokenize: falling back to full tokenization: %s",
                 reason,
             )
         _INSTANCES[key] = seg
@@ -202,9 +213,9 @@ def patch_renderer_segment_tokenize() -> None:
     Must run before the renderer is constructed: ``BaseRenderer.__init__``
     binds ``self._tokenize_prompt`` into its async wrapper.
     """
-    from vllm_torchtpu import envs
+    from vllm_torchtpu import model_features
 
-    if not envs.VLLM_TPU_SEGMENT_TOKENIZE:
+    if not model_features.current().segment_tokenize:
         return
     from vllm.renderers import base as renderer_base
 
@@ -212,8 +223,8 @@ def patch_renderer_segment_tokenize() -> None:
     if getattr(cls, "_tpu_segment_tokenize", False):
         return
     orig = cls._tokenize_prompt
-    max_cached = envs.VLLM_TPU_SEGMENT_TOKENIZE_CACHE_TOKENS
-    verify = envs.VLLM_TPU_SEGMENT_TOKENIZE_VERIFY
+    max_cached = CACHE_TOKENS
+    verify = VERIFY
     stats = {"checked": 0, "mismatched": 0}
 
     def _tokenize_prompt(self, prompt, params):
@@ -233,7 +244,7 @@ def patch_renderer_segment_tokenize() -> None:
             # Over-long prompt: keep the tokenizer's own truncation semantics.
             return orig(self, prompt, params)
         if verify:
-            # Shadow check (VLLM_TPU_SEGMENT_TOKENIZE_VERIFY): also run the
+            # Shadow check (VERIFY): also run the
             # full tokenization and serve it, so a mismatch is logged but
             # never reaches the engine.
             full = orig(self, prompt, params)
@@ -246,7 +257,7 @@ def patch_renderer_segment_tokenize() -> None:
                     min(len(ids), len(ref)),
                 )
                 logger.warning(
-                    "VLLM_TPU_SEGMENT_TOKENIZE verify: mismatch (%d vs %d "
+                    "segment tokenize verify: mismatch (%d vs %d "
                     "tokens, first difference at %d)",
                     len(ids),
                     len(ref),
@@ -254,7 +265,7 @@ def patch_renderer_segment_tokenize() -> None:
                 )
             if stats["checked"] % 100 == 0:
                 logger.info(
-                    "VLLM_TPU_SEGMENT_TOKENIZE verify: %d checked, %d mismatched",
+                    "segment tokenize verify: %d checked, %d mismatched",
                     stats["checked"],
                     stats["mismatched"],
                 )
@@ -263,4 +274,4 @@ def patch_renderer_segment_tokenize() -> None:
 
     cls._tokenize_prompt = _tokenize_prompt
     cls._tpu_segment_tokenize = True
-    logger.info("VLLM_TPU_SEGMENT_TOKENIZE: patched BaseRenderer._tokenize_prompt")
+    logger.info("segment tokenize: patched BaseRenderer._tokenize_prompt")

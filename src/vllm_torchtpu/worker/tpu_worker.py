@@ -51,7 +51,7 @@ from vllm.v1 import utils as vllm_utils
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
 
-from vllm_torchtpu import envs, profiler_trace, utils
+from vllm_torchtpu import envs, model_features, profiler_trace, utils
 from vllm_torchtpu.distributed.pcp_rank_order import pcp_topology_order
 from vllm_torchtpu.layers.adapter.attention import TPU_STR_DTYPE_TO_TORCH_DTYPE
 from vllm_torchtpu.logger import init_logger
@@ -156,8 +156,11 @@ class TPUWorker(WorkerBase):
         devices=None,
         ip: str = "localhost",
     ):
-        from vllm_torchtpu import patch_registry
+        from vllm_torchtpu import model_features, patch_registry
 
+        # Before the worker patches: some install only for the features the
+        # served model directory turns on.
+        model_features.configure(vllm_config)
         patch_registry.apply("worker_init")
         # This process creates the worker's reply ring to the engine.
         from vllm_torchtpu.distributed.pp_engine import widen_message_rings
@@ -958,11 +961,13 @@ class TPUWorker(WorkerBase):
                 logger.info("CPU pin skipped: --numa-bind is set")
             else:
                 cpu_pinning.apply(self.rank, self.local_rank)
-        if envs.VLLM_TPU_ENVS_FREEZE:
+        if model_features.current().envs_freeze:
             # Last: the environment is final once warmup is over.
-            envs.freeze_reads()
+            from vllm_torchtpu.envs_freeze import freeze_reads
+
+            freeze_reads()
             if self.rank == 0:
-                logger.info("VLLM_TPU_ENVS_FREEZE: env reads are kept after warmup")
+                logger.info("envs freeze: env reads are kept after warmup")
         return CompilationTimes(language_model=compilation_time, encoder=0.0)
 
     def reload_kernels(self, modules: list[str] | None = None) -> dict:

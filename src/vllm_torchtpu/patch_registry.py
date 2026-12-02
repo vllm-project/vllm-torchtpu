@@ -96,7 +96,7 @@ PATCHES = (
     # disables the guard check after a fresh aot_compile.
     Patch("vllm_torchtpu.compilation.aot_guard_skip:patch_aot_guard_skip", _ACTIVE),
     # Split graphs and their pieces skip nn.Module.__call__ when no hook could
-    # run (VLLM_TPU_SPLIT_DIRECT_CALL, off by default).
+    # run (model_features split_direct_call, off by default).
     Patch(
         "vllm_torchtpu.compilation.split_direct_call:patch_split_direct_call",
         _ACTIVE,
@@ -106,13 +106,13 @@ PATCHES = (
     Patch("vllm_torchtpu:_patch_expert_map_host_lookup", _ACTIVE),
     Patch("vllm_torchtpu:_patch_moe_explicit_pcp_collectives", _ACTIVE),
     # API server: reasoning token count without the tool re-parse
-    # (VLLM_TPU_REASONING_COUNT_SKIP_TOOLS, off by default).
+    # (model_features reasoning_count_skip_tools, off by default).
     Patch(
         "vllm_torchtpu.core.reasoning_count_patch:patch_reasoning_count_skip_tools",
         _ACTIVE,
     ),
-    # API server: segment-cached prompt tokenization (VLLM_TPU_SEGMENT_TOKENIZE,
-    # off by default); before the renderer is built.
+    # API server: segment-cached prompt tokenization (model_features
+    # segment_tokenize, off by default); before the renderer is built.
     Patch("vllm_torchtpu.segment_tokenize:patch_renderer_segment_tokenize", _ACTIVE),
     # KV cache, scheduling, and offloading.
     Patch("vllm_torchtpu:_patch_vllm_compact_mamba_streaming_input", _ACTIVE),
@@ -127,8 +127,8 @@ PATCHES = (
         _ENGINE,
         refresh="vllm_torchtpu:_patch_vllm_dcp_fine_prefix_hits",
     ),
-    # Hash-unit prefix hits for model-internal DCP (VLLM_TPU_QSA_DCP_FINE_PREFIX,
-    # off by default).
+    # Hash-unit prefix hits for model-internal DCP (model_features
+    # qsa_dcp_fine_prefix, off by default).
     Patch("vllm_torchtpu:_patch_vllm_qsa_dcp_fine_prefix_hits", _ENGINE),
     Patch("vllm_torchtpu:_patch_vllm_mamba_split_scheduler_block_size", _ENGINE),
     Patch("vllm_torchtpu:_patch_vllm_offloading_config_build", _ENGINE),

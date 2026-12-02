@@ -21,13 +21,13 @@ each group's ``[null] * k + [state]`` hit list again. Both patches below give
 exactly the allocations, block tables, free-block accounting and cache hits
 of the unpatched coordinator.
 
-``VLLM_TPU_KV_COORD_TAIL_SCAN=1`` (``_install_tail_scan``): a Mamba hit list
+``kv_coord_tail_scan`` (``_install_tail_scan``): a Mamba hit list
 is nulls followed by at most one state block, so
 ``MambaManager._get_num_evictable_blocks`` counts from the tail and stops at
 the first null, after a C-speed ``list.count`` check that everything before
 that null is null too. Any other list falls back to the full sum.
 
-``VLLM_TPU_KV_COORD_GROUP_REPLAY=1`` (``_install_group_replay``): for each set
+``kv_coord_group_replay`` (``_install_group_replay``): for each set
 of two or more Mamba "align" groups that ``HybridKVCacheCoordinator`` already
 batches for lookup (same spec, manager class and block pool), the first group
 is the leader. In ``remove_skipped_blocks``, ``get_num_blocks_to_allocate``,
@@ -87,7 +87,7 @@ import textwrap
 from collections import defaultdict
 from operator import attrgetter, is_, itemgetter
 
-from vllm_torchtpu import envs
+from vllm_torchtpu import model_features
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
@@ -145,7 +145,7 @@ def _install_tail_scan() -> None:
     base = SingleTypeKVCacheManager._get_num_evictable_blocks.__func__
     if current.__func__ is not base or _source_hash(base) != _UPSTREAM_EVICTABLE:
         logger.warning(
-            "VLLM_TPU_KV_COORD_TAIL_SCAN: not applied, "
+            "KV coordinator tail scan: not applied, "
             "_get_num_evictable_blocks is not the known upstream one."
         )
         return
@@ -175,7 +175,7 @@ def _install_tail_scan() -> None:
     MambaManager._get_num_evictable_blocks = classmethod(_get_num_evictable_blocks)
     logger.info(
         "Applied TPU patch: Mamba prefix-hit evictable blocks counted from the "
-        "tail (VLLM_TPU_KV_COORD_TAIL_SCAN)."
+        "tail (kv_coord_tail_scan)."
     )
 
 
@@ -527,7 +527,7 @@ def _build_plan(coordinator):
         return None
     plan = _Plan(coordinator, groups)
     logger.info(
-        "VLLM_TPU_KV_COORD_GROUP_REPLAY: %d Mamba align group set(s) of "
+        "KV coordinator group replay: %d Mamba align group set(s) of "
         "sizes %s replay their leader.",
         len(groups),
         [1 + len(f) for _, f in groups],
@@ -561,7 +561,7 @@ def _install_group_replay() -> None:
         fn = getattr(cls, name)
         if _source_hash(fn) != digest:
             logger.warning(
-                "VLLM_TPU_KV_COORD_GROUP_REPLAY: not applied, "
+                "KV coordinator group replay: not applied, "
                 "%s.%s is not the known upstream one.",
                 cls.__name__,
                 name,
@@ -723,13 +723,14 @@ def _install_group_replay() -> None:
     cls.pop_blocks_for_free = pop_blocks_for_free
     logger.info(
         "Applied TPU patch: hybrid KV coordinator replays one Mamba align "
-        "group per same-spec set (VLLM_TPU_KV_COORD_GROUP_REPLAY)."
+        "group per same-spec set (kv_coord_group_replay)."
     )
 
 
 def patch_kv_coord() -> None:
-    """Engine core: install the flag-gated coordinator speedups."""
-    if envs.VLLM_TPU_KV_COORD_TAIL_SCAN:
+    """Engine core: install the coordinator speedups a model directory turned
+    on (model_features ``kv_coord_tail_scan`` / ``kv_coord_group_replay``)."""
+    if model_features.current().kv_coord_tail_scan:
         _install_tail_scan()
-    if envs.VLLM_TPU_KV_COORD_GROUP_REPLAY:
+    if model_features.current().kv_coord_group_replay:
         _install_group_replay()

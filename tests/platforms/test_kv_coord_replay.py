@@ -17,7 +17,7 @@ See `vllm_torchtpu.core.kv_coord_replay`. A randomized scheduler-like driver
 (admissions with full and partial prefix hits, chunked prefill, speculative
 decode steps with random acceptance, finishes, preemptions and allocation
 failures) runs twice on the same seed: once with upstream vLLM, once with
-``VLLM_TPU_KV_COORD_TAIL_SCAN`` and ``VLLM_TPU_KV_COORD_GROUP_REPLAY``. Every
+model_features ``kv_coord_tail_scan`` and ``kv_coord_group_replay``. Every
 allocation result, every prefix hit, and after every step every manager's
 per-request state, every block's refcount and hash, the free queue order and
 the pool's hash map must be identical.
@@ -57,6 +57,7 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.request import Request, RequestStatus
 
+from vllm_torchtpu import model_features
 from vllm_torchtpu.core import kv_coord_replay
 
 _TOUCHED = (
@@ -114,8 +115,13 @@ def _install_tpu_manager_patches(monkeypatch, retention: bool, nobound: bool):
 
 
 def _install_kv_coord(monkeypatch, tail: bool, replay: bool):
-    monkeypatch.setenv("VLLM_TPU_KV_COORD_TAIL_SCAN", "1" if tail else "0")
-    monkeypatch.setenv("VLLM_TPU_KV_COORD_GROUP_REPLAY", "1" if replay else "0")
+    monkeypatch.setattr(
+        model_features,
+        "_current",
+        model_features.SharedFeatures(
+            kv_coord_tail_scan=tail, kv_coord_group_replay=replay
+        ),
+    )
     kv_coord_replay.patch_kv_coord()
     if tail:
         assert getattr(
@@ -453,8 +459,13 @@ def test_upstream_drift_disables(restore, monkeypatch):
     monkeypatch.setattr(
         kv_coord_replay, "_UPSTREAM_SOURCES", {"cache_blocks": "0" * 16}
     )
-    monkeypatch.setenv("VLLM_TPU_KV_COORD_GROUP_REPLAY", "1")
-    monkeypatch.setenv("VLLM_TPU_KV_COORD_TAIL_SCAN", "0")
+    monkeypatch.setattr(
+        model_features,
+        "_current",
+        model_features.SharedFeatures(
+            kv_coord_tail_scan=False, kv_coord_group_replay=True
+        ),
+    )
     kv_coord_replay.patch_kv_coord()
     assert not getattr(
         HybridKVCacheCoordinator.remove_skipped_blocks,
@@ -591,11 +602,12 @@ def test_engine_core_stage_installs_with_flags():
         os.environ,
         TORCH_DEVICE_BACKEND_AUTOLOAD="0",
         JAX_PLATFORMS="cpu",
-        VLLM_TPU_KV_COORD_TAIL_SCAN="1",
-        VLLM_TPU_KV_COORD_GROUP_REPLAY="1",
     )
     code = """
-from vllm_torchtpu import patch_registry
+from vllm_torchtpu import model_features, patch_registry
+model_features._current = model_features.SharedFeatures(
+    kv_coord_tail_scan=True, kv_coord_group_replay=True
+)
 patch_registry.apply("engine_core")
 from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator as H
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager as M

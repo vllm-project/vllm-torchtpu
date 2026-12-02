@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""VLLM_TPU_SPLIT_DIRECT_CALL: a split executable and its pieces run their
+"""split_direct_call: a split executable and its pieces run their
 forward directly, and take nn.Module's call path whenever a hook could run."""
 
 import operator

@@ -50,9 +50,9 @@ _TIER_NORMAL = 2
 
 
 def _paw_skip_full() -> bool:
-    from vllm_torchtpu import envs
+    from vllm_torchtpu import model_features
 
-    return envs.VLLM_TPU_PAW_SKIP_FULL
+    return bool(model_features.current().paw_skip_full)
 
 
 class PrefixAwareScheduler(AsyncScheduler):

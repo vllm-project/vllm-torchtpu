@@ -11,13 +11,12 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Exactness of VLLM_TPU_SEGMENT_TOKENIZE (vllm_torchtpu/segment_tokenize.py).
+"""Exactness of segment tokenization (vllm_torchtpu/segment_tokenize.py).
 
 The piecewise path must return the same ids as the backend's own
 ``encode(text, add_special_tokens=False)`` for every input, cold or cached.
 """
 
-import os
 import random
 
 import pytest
@@ -176,7 +175,14 @@ def test_encode_special_tokens_ineligible():
     assert SegmentTokenizer.eligible(tok) is not None
 
 
-GLM = os.environ.get("SEGMENT_TOKENIZE_TEST_MODEL", "zai-org/GLM-5.2-FP8")
+def test_no_added_tokens_ineligible():
+    # Nothing to split at: the tokenizer keeps the full path.
+    tok = Tokenizer(models.BPE())
+    assert tok.get_added_tokens_decoder() == {}
+    assert SegmentTokenizer.eligible(tok) == "no added tokens"
+
+
+GLM = "zai-org/GLM-5.2-FP8"
 
 
 def _glm_tokenizer():
@@ -260,13 +266,15 @@ def test_renderer_patch_routes_and_falls_back(monkeypatch):
     pytest.importorskip("vllm")
     from vllm.renderers import base as renderer_base
 
-    from vllm_torchtpu import envs
+    from vllm_torchtpu import model_features
     from vllm_torchtpu import segment_tokenize as st
 
     hf = _glm_tokenizer()
     cls = renderer_base.BaseRenderer
     saved = cls.__dict__["_tokenize_prompt"]
-    monkeypatch.setenv("VLLM_TPU_SEGMENT_TOKENIZE", "1")
+    monkeypatch.setattr(
+        model_features, "_current", model_features.SharedFeatures(segment_tokenize=True)
+    )
     try:
         st.patch_renderer_segment_tokenize()
         assert cls._tpu_segment_tokenize
@@ -322,4 +330,19 @@ def test_renderer_patch_routes_and_falls_back(monkeypatch):
     finally:
         cls._tokenize_prompt = saved
         cls._tpu_segment_tokenize = False
-        assert envs.VLLM_TPU_SEGMENT_TOKENIZE is True
+        assert model_features.current().segment_tokenize is True
+
+
+def test_renderer_patch_off_by_default(monkeypatch):
+    pytest.importorskip("vllm")
+    from vllm.renderers import base as renderer_base
+
+    from vllm_torchtpu import model_features
+    from vllm_torchtpu import segment_tokenize as st
+
+    cls = renderer_base.BaseRenderer
+    saved = cls.__dict__["_tokenize_prompt"]
+    monkeypatch.setattr(model_features, "_current", model_features.SharedFeatures())
+    st.patch_renderer_segment_tokenize()
+    assert cls.__dict__["_tokenize_prompt"] is saved
+    assert not getattr(cls, "_tpu_segment_tokenize", False)
