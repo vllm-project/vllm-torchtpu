@@ -1007,7 +1007,19 @@ def _class_candidates(
         picks[0].shape[0] + cols[1],
         cols[0],
     )
-    packed = jnp.concatenate(picks, axis=0)[col.reshape(-1)]  # [G * T, 2 * topk]
+    if len(picks) == 2 and msa_fp4.k29_glue("nocat"):
+        # TPU_MINIMAX_M3_K29_GLUE "nocat": each class's picks gathered from
+        # its own array and selected (the concatenate copied every class's
+        # padded picks, f32 [93184, 32] at 8K tokens: 23 us a layer).
+        def flat(x):
+            return jnp.broadcast_to(x, col.shape).reshape(-1)
+
+        large = flat(msa_indexer.lookup(plan.is_large, seq_of_token)[None])
+        packed = jnp.where(
+            large[:, None], picks[1][flat(cols[1])], picks[0][flat(cols[0])]
+        )
+    else:
+        packed = jnp.concatenate(picks, axis=0)[col.reshape(-1)]  # [G * T, 2 * topk]
     return (
         packed.reshape(num_heads, num_tokens, -1)
         .transpose(1, 0, 2)
