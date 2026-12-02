@@ -166,19 +166,26 @@ def fp8_norm_applies(qkv_proj: torch.nn.Module, rows: int) -> bool:
 def fused_add_rms_norm_e4m3(
     x: torch.Tensor,
     residual: torch.Tensor,
-    gemma_weight: torch.Tensor,
+    weight_f32: torch.Tensor,
     eps: float,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """GemmaRMSNorm's fused add + norm (the `tpu` IR provider's rounding
     points: residual rounded to the activation dtype, FP32 norm, output
     rounded to it) with the output cast to e4m3 (clamped) in the same
     expression, so XLA writes the e4m3 activation once instead of a bf16
-    copy that a second pass re-reads (the IR op is a fusion boundary)."""
+    copy that a second pass re-reads (the IR op is a fusion boundary).
+
+    ``weight_f32`` is the norm's FP32 ``1 + w`` from
+    `norm_hoist.gemma_weight`: with TPU_MINIMAX_M3_NORM_WEIGHT_HOIST it is the
+    hoisted buffer the bf16 path reads too, so buckets on either side of
+    TPU_MINIMAX_M3_FP8_CAST_MIN_ROWS give the compiled region the same input
+    (reading the raw bf16 ``w`` here made the input list differ, and
+    TPU_SHAPE_VARIANTS_STRICT_KEY failed the warmup)."""
     orig_dtype = x.dtype
     residual = (x.to(torch.float32) + residual.to(torch.float32)).to(orig_dtype)
     r = residual.to(torch.float32)
     out = r * torch.rsqrt(r.pow(2).mean(dim=-1, keepdim=True) + eps)
-    out = (out * (gemma_weight.to(torch.float32) + 1.0)).to(orig_dtype)
+    out = (out * weight_f32).to(orig_dtype)
     return out.clamp(-_E4M3_MAX, _E4M3_MAX).to(torch.float8_e4m3fn), residual
 
 
