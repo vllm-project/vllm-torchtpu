@@ -133,7 +133,7 @@ class MiniMaxM3DecoderLayer(nn.Module):
             hidden_states, residual = quant.fused_add_rms_norm_e4m3(
                 hidden_states,
                 residual,
-                self.input_layernorm.weight,
+                norm_hoist.gemma_weight(self.input_layernorm),
                 self.input_layernorm.variance_epsilon,
             )
         else:
