@@ -47,6 +47,10 @@ import jax.numpy as jnp
 from jax import lax
 from jax.typing import DTypeLike
 
+from vllm_torchtpu.logger import init_logger
+
+logger = init_logger(__name__)
+
 LOG2E = 1.4426950408889634
 NEG_INF = -1e30
 INT32_MAX = int(jnp.iinfo(jnp.int32).max)
@@ -537,6 +541,7 @@ def _compute_local_monoid(
     seed1: jax.Array,
 ) -> ShardMonoid:
     """Dispatches local shard projection + monoid to Pallas or fused XLA."""
+    # Local import breaks the pallas_kernel -> kernel circular import.
     from vllm_torchtpu.kernels.flash_nucleus.pallas_kernel import (
         flash_nucleus_shard_pallas,
         is_pallas_supported,
@@ -545,10 +550,24 @@ def _compute_local_monoid(
     rows = x.shape[0]
     shard_vocab = weight.shape[1] if weight_transposed else weight.shape[0]
     logit_bytes = rows * shard_vocab * 4
+    on_tpu = jax.default_backend() == "tpu"
+    pallas_supported = is_pallas_supported(
+        x.shape[1], shard_vocab, weight.dtype, x_dtype=x.dtype
+    )
+    if use_pallas and on_tpu and not pallas_supported:
+        logger.warning_once(
+            "FlashNucleus Pallas kernel does not support hidden=%d shard_vocab=%d "
+            "x_dtype=%s weight_dtype=%s; falling back to XLA monoid (materializes "
+            "shard logits in HBM).",
+            x.shape[1],
+            shard_vocab,
+            x.dtype,
+            weight.dtype,
+        )
     use_pallas_now = (
         use_pallas
-        and jax.default_backend() == "tpu"
-        and is_pallas_supported(x.shape[1], shard_vocab, weight.dtype)
+        and on_tpu
+        and pallas_supported
         and (
             vmem_spill_threshold_bytes <= 0 or logit_bytes >= vmem_spill_threshold_bytes
         )

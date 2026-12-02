@@ -43,9 +43,13 @@ from vllm_torchtpu.kernels.flash_nucleus.kernel import (
 
 # Default double-buffered weight DMA tile fraction of per-core VMEM:
 # 1/16 of VMEM keeps Mosaic weight double-buffering active alongside the monoid
-# scratch buffers across TPU generations (e.g. 2 MiB on 32 MiB, 4 MiB on 64 MiB).
+# scratch buffers (e.g. 2 MiB on 32 MiB VMEM, 4 MiB on 64 MiB VMEM).
 _WEIGHT_TILE_VMEM_DIVISOR = 16
+# Cap estimated kernel tiles + monoid scratch at 70% of VMEM so Mosaic retains
+# 30% headroom for compiler temporaries and register spills.
 _VMEM_BUDGET_FRACTION = 0.70
+# Pass 7/8 of VMEM as Mosaic's hard vmem_limit_bytes ceiling (above the 70%
+# analytic budget, below physical capacity).
 _VMEM_LIMIT_FRACTION = 0.875
 _DEFAULT_VMEM_BYTES = 64 * 1024 * 1024
 
@@ -60,17 +64,17 @@ def is_pallas_supported(
     shard_vocab: int,
     weight_dtype: DTypeLike,
     *,
-    has_bias: bool = False,
+    x_dtype: DTypeLike | None = None,
 ) -> bool:
-    """Hard support envelope for the fused Pallas LM-head + monoid kernel."""
-    if has_bias:
+    """Hard support envelope for the fused Pallas LM-head + monoid kernel.
+
+    Admits bf16 weights (and bf16 activations when ``x_dtype`` is provided)
+    with lane-aligned hidden and shard-vocab dimensions.
+    """
+    bf16 = jnp.dtype(jnp.bfloat16)
+    if jnp.dtype(weight_dtype) != bf16:
         return False
-    dtype = jnp.dtype(weight_dtype)
-    if dtype not in (
-        jnp.dtype(jnp.bfloat16),
-        jnp.dtype(jnp.float16),
-        jnp.dtype(jnp.float32),
-    ):
+    if x_dtype is not None and jnp.dtype(x_dtype) != bf16:
         return False
     return (
         hidden_size >= LANE_WIDTH
@@ -78,6 +82,25 @@ def is_pallas_supported(
         and shard_vocab >= LANE_WIDTH
         and shard_vocab % LANE_WIDTH == 0
     )
+
+
+def _est_vmem_bytes(
+    b_m: int,
+    b_v: int,
+    b_k: int,
+    hidden_size: int,
+    weight_itemsize: int = 2,
+    k_lane: int = DEFAULT_K_LANE,
+) -> int:
+    """Analytic VMEM estimate for double-buffered tiles and monoid scratch."""
+    weight_2x = 2 * b_v * b_k * weight_itemsize
+    x_2x = 2 * b_m * b_k * weight_itemsize
+    acc_and_z = (2 if b_k < hidden_size else 1) * b_m * b_v * 4
+    # Double-buffered inv_2d and optional seed0/seed1 plus stripe temporaries.
+    inv_seed_and_tmp = b_m * LANE_WIDTH * 4 * (6 + 4)
+    monoid_scratch = b_m * LANE_WIDTH * 4 * (5 + 2 * k_lane)
+    out_2x = 2 * b_m * LANE_WIDTH * 4 * (5 + 2 * k_lane)
+    return weight_2x + x_2x + acc_and_z + inv_seed_and_tmp + monoid_scratch + out_2x
 
 
 def select_block_sizes(
@@ -92,7 +115,7 @@ def select_block_sizes(
 
     Keeps weight DMAs double-buffered (``<= vmem // 16``) and caps ``b_m`` so
     double-buffered tiles, accumulator, seeds, and monoid scratch fit inside
-    70% of per-core VMEM across TPU generations.
+    70% of the device's ``vmem_capacity_bytes`` (benchmarked on v6e).
     """
     vmem_bytes = (
         _DEFAULT_VMEM_BYTES if vmem_capacity_bytes is None else vmem_capacity_bytes
@@ -127,20 +150,13 @@ def select_block_sizes(
 
     vmem_budget = int(vmem_bytes * _VMEM_BUDGET_FRACTION)
 
-    def _est_vmem_bytes(bm: int) -> int:
-        weight_2x = 2 * b_v * b_k * weight_itemsize
-        x_2x = 2 * bm * b_k * weight_itemsize
-        acc_and_z = (2 if b_k < hidden_size else 1) * bm * b_v * 4
-        # Double-buffered inv_2d and optional seed0/seed1 plus stripe temporaries.
-        inv_seed_and_tmp = bm * LANE_WIDTH * 4 * (6 + 4)
-        monoid_scratch = bm * LANE_WIDTH * 4 * (5 + 2 * k_lane)
-        out_2x = 2 * bm * LANE_WIDTH * 4 * (5 + 2 * k_lane)
-        return weight_2x + x_2x + acc_and_z + inv_seed_and_tmp + monoid_scratch + out_2x
-
     max_needed = max(SUBLANE_WIDTH, ((batch_size + 7) // 8) * 8)
     max_fit_bm = SUBLANE_WIDTH
     for cand_bm in (512, 256, 128, 64, 32, 16, 8):
-        if _est_vmem_bytes(cand_bm) <= vmem_budget:
+        if (
+            _est_vmem_bytes(cand_bm, b_v, b_k, hidden_size, weight_itemsize, k_lane)
+            <= vmem_budget
+        ):
             max_fit_bm = cand_bm
             break
 
