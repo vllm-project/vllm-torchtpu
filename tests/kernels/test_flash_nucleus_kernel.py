@@ -182,31 +182,40 @@ def test_single_shard_exact_modes_ties_padding_and_fallback(
     num_pad = shard_v - valid_v
     x_np = rng.normal(0.0, 0.5, size=(batch, hidden)).astype(np.float32)
     w_np = rng.normal(0.0, 0.5, size=(shard_v, hidden)).astype(np.float32)
-    # Dedicate hidden columns 0, 1, 2 to exact deterministic test rows so
-    # random rows stay independent.
-    x_np[:, :3] = 0.0
-    w_np[:, :3] = -2.0
+    # Dedicate hidden columns 0..3 to exact deterministic test rows so random
+    # rows stay independent.
+    x_np[:, :4] = 0.0
+    w_np[:, :4] = -2.0
     # Row 0: exact argmax tie between IDs 11 and 300 -> lowest ID 11 wins.
     x_np[0] = 0.0
     x_np[0, 0] = 1.0
     w_np[11, 0] = 6.0
     w_np[300, 0] = 6.0
-    # Row 10: 6 strong tokens on lane 3 (> k_lane=4) -> lane overflow forces
-    # _exact_fallback_chunk on a narrow 6-token top_k=6 support.
-    lane3_ids = [3 + i * LANE_WIDTH for i in range(5)] + [3 + 5 * LANE_WIDTH]
+    # Row 3: pure-temperature row concentrated on 4 equal non-zero IDs so
+    # Gumbel sampling cannot pass by returning constant token 0.
+    row3_ids = [40, 170, 310, 520]
+    x_np[3] = 0.0
+    x_np[3, 3] = 1.0
+    w_np[:, 3] = -8.0
+    for tid in row3_ids:
+        w_np[tid, 3] = 10.0
+    # Row 10: 6 equal strong tokens on lane 3 (> k_lane=4) with high excluded
+    # tail (93.6% of unmasked mass) so skipping top_k masking fails quickly.
+    lane3_ids = [3 + i * LANE_WIDTH for i in range(6)]
     assert lane3_ids[-1] < valid_v
     x_np[10] = 0.0
     x_np[10, 1] = 1.0
-    for i, tid in enumerate(lane3_ids):
-        w_np[tid, 1] = 10.0 - 0.1 * i
-    # Row 11: 6 equal strong tokens on lane 5 (> k_lane=4) + moderate tail ->
-    # only 4 fit in candidates (~65% mass), forcing _exact_fallback_chunk on a
-    # narrow top_p=0.85 support (only the 6 lane-5 tokens).
+    w_np[:, 1] = 7.5
+    for tid in lane3_ids:
+        w_np[tid, 1] = 10.0
+    # Row 11: 6 equal strong tokens on lane 5 (> k_lane=4) push theta_cert to
+    # their logit (0 certified mass) and hold ~77.5% of total mass (~22.5%
+    # excluded tail), forcing _exact_fallback_chunk on top_p=0.65 (6 tokens).
     lane5_ids = [5 + i * LANE_WIDTH for i in range(6)]
     assert lane5_ids[-1] < valid_v
     x_np[11] = 0.0
     x_np[11, 2] = 1.0
-    w_np[:, 2] = -6.0
+    w_np[:, 2] = 3.0
     for tid in lane5_ids:
         w_np[tid, 2] = 10.0
     # Make trailing padded columns huge to confirm masking on fast & fallback paths.
@@ -215,12 +224,13 @@ def test_single_shard_exact_modes_ties_padding_and_fallback(
     x_np[9] = 0.0
 
     temps = np.array(
-        [0.0, 1.0, 0.8, 1.2, 0.9, 1.0, 0.7, 1.1, 1.0, 1.0, 1.0, 1.0], np.float32
+        [0.0, 1.0, 0.8, 1.0, 0.9, 1.0, 0.7, 1.1, 1.0, 1.0, 1.0, 1.0], np.float32
     )
-    # Row 8 passes top_k == valid_v (vLLM InputBatch convention for disabled top_k).
+    # Row 8 passes top_k == valid_v with top_p=1.0 (vLLM InputBatch convention
+    # for disabled top_k) so it certifies iff with_gumbel is True.
     top_k = np.array([0, 0, 16, 0, 64, 0, 8, 0, valid_v, 0, 6, 0], np.int32)
     top_p = np.array(
-        [1.0, 0.9, 0.95, 1.0, 0.85, 0.95, 1.0, 1.0, 0.5, 0.95, 1.0, 0.85], np.float32
+        [1.0, 0.9, 0.95, 1.0, 0.85, 0.95, 1.0, 1.0, 1.0, 0.95, 1.0, 0.65], np.float32
     )
 
     w_arg = w_np.T if weight_transposed else w_np
@@ -250,9 +260,11 @@ def test_single_shard_exact_modes_ties_padding_and_fallback(
     assert int(toks_np[0]) == 11
     assert bool(cert_np[0])
     assert bool(cert_np[3]) is with_gumbel  # pure_temp certifies iff with_gumbel
+    assert int(toks_np[3]) in set(row3_ids)
+    assert bool(cert_np[8]) is with_gumbel  # top_k == valid_v disables top_k
     assert not bool(cert_np[9])  # uniform row triggers exact fallback
     assert not bool(cert_np[10])  # lane-overflow top_k=6 triggers exact fallback
-    assert not bool(cert_np[11])  # lane-overflow top_p=0.85 triggers exact fallback
+    assert not bool(cert_np[11])  # lane-overflow top_p=0.65 triggers exact fallback
     assert np.all((toks_np >= 0) & (toks_np < valid_v))
 
     ref_logits = (30.0 * np.tanh((x_np @ w_np[:valid_v].T) / 30.0)) * 0.9
@@ -265,10 +277,9 @@ def test_single_shard_exact_modes_ties_padding_and_fallback(
             f"row {b} token {toks_np[b]} outside support"
         )
 
-    # Prove _exact_microbatched_fallback actually overrides fast_tok: on rows
-    # 10 and 11 only the first 4 lane tokens fit in candidates (k_lane=4), so
-    # fast_tok can never return the 5th/6th token. Sweeping seeds must hit them
-    # while staying inside the exact 6-token support.
+    # Prove _exact_microbatched_fallback overrides fast_tok AND enforces
+    # top_k/top_p masking: rows 10 and 11 have 93.6% and 22.5% excluded tail
+    # mass, and only 4 of the 6 lane tokens fit in candidates (k_lane=4).
     if not weight_transposed and not with_gumbel:
         fb_fn = jax.jit(
             lambda s0_i, s1_i: flash_nucleus_single_shard_exact(
@@ -298,6 +309,64 @@ def test_single_shard_exact_modes_ties_padding_and_fallback(
         assert seen11.issubset(set(lane5_ids))
         assert seen10 & set(lane3_ids[4:]), f"row 10 never drew evicted ids: {seen10}"
         assert seen11 & set(lane5_ids[4:]), f"row 11 never drew evicted ids: {seen11}"
+
+
+def test_unaligned_shard_vocab_tail_padding_and_mixed_dtype():
+    """Exercises the ``if tail:`` padding branch in ``flash_nucleus_shard_xla``
+    (``shard_vocab % LANE_WIDTH != 0``) with winning tokens inside the partial
+    final stripe, huge padding values beyond ``valid_v``, and mixed bf16/fp32
+    inputs confirming ``jnp.result_type(x.dtype, weight.dtype)`` promotion."""
+    rng = np.random.default_rng(29)
+    batch, hidden, valid_v, shard_v = 4, 32, 680, 700
+    assert shard_v % LANE_WIDTH != 0
+    num_pad = shard_v - valid_v
+    x_np = rng.normal(0.0, 0.3, size=(batch, hidden)).astype(np.float32)
+    w_np = rng.normal(0.0, 0.3, size=(shard_v, hidden)).astype(np.float32)
+    x_np[:, :2] = 0.0
+    w_np[:, :2] = -4.0
+    # Put winning tokens inside the partial final stripe [640, 680).
+    x_np[:3] = 0.0
+    x_np[:3, 0] = 1.0
+    w_np[655, 0] = 9.0
+    w_np[678, 0] = 8.0
+    # Row 3: two close tokens separated by 5e-3 (collapsed in bf16, distinct in fp32).
+    x_np[3] = 0.0
+    x_np[3, 1] = 1.0
+    w_np[660, 1] = 8.0
+    w_np[661, 1] = 8.005
+    # Trailing padded columns beyond valid_v must stay masked out.
+    w_np[valid_v:, :] = 50.0
+
+    temps = np.array([0.0, 0.8, 1.0, 0.0], dtype=np.float32)
+    top_k = np.array([0, 2, 0, 0], dtype=np.int32)
+    top_p = np.array([1.0, 1.0, 1.0, 1.0], dtype=np.float32)
+    u = rng.uniform(0.0, 1.0, size=(batch, DEFAULT_K_LANE * LANE_WIDTH)).astype(
+        np.float32
+    )
+    s0 = rng.integers(1, 1 << 30, size=(batch,), dtype=np.uint32)
+    s1 = rng.integers(1, 1 << 30, size=(batch,), dtype=np.uint32)
+
+    toks, cert = flash_nucleus_single_shard_exact(
+        jnp.asarray(x_np, dtype=jnp.bfloat16),
+        jnp.asarray(w_np, dtype=jnp.float32),
+        jnp.asarray(temps),
+        jnp.asarray(top_k),
+        jnp.asarray(top_p),
+        jnp.asarray(u),
+        jnp.asarray(s0),
+        jnp.asarray(s1),
+        jnp.int32(num_pad),
+        weight_transposed=False,
+        with_gumbel=True,
+    )
+    toks_np = np.asarray(toks)
+    cert_np = np.asarray(cert)
+    assert np.all(cert_np)
+    assert int(toks_np[0]) == 655
+    assert int(toks_np[1]) in {655, 678}
+    assert int(toks_np[2]) in {655, 678}
+    # Mixed bf16 x + fp32 weight promotes to fp32 logits, keeping 8.005 > 8.0.
+    assert int(toks_np[3]) == 661
 
 
 def test_tp_shard_exact_two_device_merge_skew_padding_and_fallback():
@@ -383,20 +452,29 @@ for b in range(batch):
 valid_v = tp_size * shard_v - 37
 x_b = rng.normal(0.0, 0.4, size=(batch, hidden)).astype(np.float32)
 w_b = rng.normal(0.0, 0.4, size=(tp_size * shard_v, hidden)).astype(np.float32)
-x_b[:, :2] = 0.0
-w_b[:, :2] = -2.0
+x_b[:, :3] = 0.0
+w_b[:, :3] = -2.0
 # Rows 0, 1, 2: winning tokens live exclusively on shard 1 (ids 260, 261, 262).
 x_b[:3] = 0.0
 x_b[:3, 0] = 1.0
 w_b[shard_v + 4, 0] = 10.0
 w_b[shard_v + 5, 0] = 9.0
 w_b[shard_v + 6, 0] = 8.0
-# Row 4: 160 equal strong tokens on shard 1 (> k_send=128) -> forces TP fallback
-# all-gather; the 32 evicted tokens [shard_v + 128, shard_v + 160) can only be
-# sampled if the exact TP fallback runs instead of fast_tok.
+# Row 3: pure-temperature row concentrated on 4 equal tokens on shard 1 so
+# Gumbel sampling must merge shard 1's IDs (+vstart) and vary across seeds.
+row3_shard1_ids = {{shard_v + 10, shard_v + 11, shard_v + 12, shard_v + 13}}
+x_b[3] = 0.0
+x_b[3, 2] = 1.0
+w_b[:, 2] = -8.0
+for tid in row3_shard1_ids:
+    w_b[tid, 2] = 10.0
+# Row 4: 160 equal strong tokens on shard 1 (> k_send=128) with high excluded
+# tail (7.5 vs 8.0 -> >54% unmasked mass outside support) -> forces TP fallback
+# all-gather; skipping top_k fails quickly, and the 32 evicted tokens
+# [shard_v + 128, shard_v + 160) can only be sampled if fallback overrides fast.
 x_b[4] = 0.0
 x_b[4, 1] = 1.0
-w_b[:, 1] = -8.0
+w_b[:, 1] = 7.5
 w_b[shard_v : shard_v + 160, 1] = 8.0
 w_b[valid_v:, :] = 50.0  # trailing padding on shard 1
 temps_b = np.array([0.0, 0.8, 1.0, 1.0, 1.0], dtype=np.float32)
@@ -408,6 +486,7 @@ toks_b, cert_b = _run_case(
 assert int(toks_b[0]) == shard_v + 4  # proves shard 1 argmax merged cleanly
 assert int(toks_b[1]) in {{shard_v + 4, shard_v + 5, shard_v + 6}}
 assert int(toks_b[2]) in {{shard_v + 4, shard_v + 5, shard_v + 6}}
+assert bool(cert_b[3]) and int(toks_b[3]) in row3_shard1_ids
 assert not bool(cert_b[4])  # proves TP fallback ran when shard 1 > k_send
 assert shard_v <= int(toks_b[4]) < shard_v + 160
 sup_b = exact_support_mask(x_b @ w_b[:valid_v].T, temps_b, topk_b, topp_b)
@@ -415,6 +494,7 @@ for b in range(batch):
     assert sup_b[b, int(toks_b[b])], (
         f"case B row {{b}} tok {{toks_b[b]}} outside support"
     )
+seen_row3 = {{int(toks_b[3])}}
 seen_row4 = {{int(toks_b[4])}}
 for draw in range(48):
     d_s0 = np.full((batch,), 700 + draw * 5, dtype=np.uint32)
@@ -422,9 +502,15 @@ for draw in range(48):
     t_draw, _ = _run_case(
         x_b, w_b, np.array([0, 37], np.int32), temps_b, topk_b, topp_b, s0=d_s0, s1=d_s1
     )
+    tok3 = int(t_draw[3])
+    assert tok3 in row3_shard1_ids, (
+        f"row 3 drew outside shard 1 Gumbel support: {{tok3}}"
+    )
+    seen_row3.add(tok3)
     tok4 = int(t_draw[4])
     assert shard_v <= tok4 < shard_v + 160
     seen_row4.add(tok4)
+assert len(seen_row3) >= 2, f"row 3 Gumbel collapsed to single id: {{seen_row3}}"
 assert seen_row4 & set(range(shard_v + k_send, shard_v + 160)), (
     f"row 4 never drew evicted ids beyond k_send: {{sorted(seen_row4)[-5:]}}"
 )
