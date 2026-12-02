@@ -107,6 +107,7 @@ _PEER_POLL_S = 0.5
 # are ignored; one written this run is minutes newer than the process start,
 # so clock skew between the host and a shared cache filesystem does not matter.
 _FAILED_SUFFIX = ".failed"
+_FP_SUFFIX = ".fp"
 _PROCESS_START = time.time()
 
 _peer_wait = threading.local()
@@ -130,8 +131,6 @@ def wait_for_peer_artifact(timeout_s: float, allowed_dirs: set[str] | None = Non
     finally:
         _peer_wait.timeout_s = prev_timeout
         _peer_wait.allowed_dirs = prev_allowed
-
-
 def replay_peer_group(
     graph: fx.GraphModule,
     rank_dir: str | None = None,
@@ -1306,9 +1305,23 @@ class TpuCompilerAdaptor(CompilerInterface):
                 was_wrapped=was_wrapped,
                 fingerprint=fingerprint,
             )
+            if fingerprint is not None:
+                fp_tmp = f"{path}{_FP_SUFFIX}.{os.getpid()}.tmp"
+                try:
+                    with open(fp_tmp, "w") as f:
+                        f.write(fingerprint)
+                    os.replace(fp_tmp, path + _FP_SUFFIX)
+                except OSError:
+                    with contextlib.suppress(OSError):
+                        os.remove(fp_tmp)
+            else:
+                with contextlib.suppress(OSError):
+                    os.remove(path + _FP_SUFFIX)
             # Write-then-rename: a crash or a full disk partway through
             # pickling a 400 MB entry would otherwise leave a truncated file
             # that the next run reads back as a corrupt artifact.
+            # Write the .fp sidecar before moving `path` into place so any
+            # peer discovering `path` already sees its sidecar.
             # The temp name is unique per attempt, like _link_artifact's: two
             # writers of the same path (e.g. pods sharing a cache root, which
             # can share a PID) must not interleave into one temp file.
@@ -1475,6 +1488,26 @@ class TpuCompilerAdaptor(CompilerInterface):
                         return path
         return None
 
+    @staticmethod
+    def _peer_fingerprint_matches(path: str, fingerprint: str) -> bool:
+        """Check `<path>.fp` before unpickling to skip mismatched graphs."""
+        fp_path = path + _FP_SUFFIX
+        try:
+            with open(fp_path) as f:
+                peer_fp = f.read().strip()
+        except OSError:
+            return False
+        if peer_fp == fingerprint:
+            return True
+        logger.warning(
+            "[TpuCompilerAdaptor] Ignoring artifact %s: "
+            "built from a different graph (%s vs %s)",
+            path,
+            peer_fp,
+            fingerprint,
+        )
+        return False
+
     def _replay_from_peer(
         self,
         key: str,
@@ -1492,6 +1525,7 @@ class TpuCompilerAdaptor(CompilerInterface):
         """
         deadline = time.monotonic() + getattr(_peer_wait, "timeout_s", 0.0)
         allowed = getattr(_peer_wait, "allowed_dirs", None)
+
         paths = self._peer_paths(key, allowed_dirs=allowed)
         while not paths and time.monotonic() < deadline:
             failed = self._peer_failed(key, fingerprint, allowed_dirs=allowed)
@@ -1504,10 +1538,24 @@ class TpuCompilerAdaptor(CompilerInterface):
                 return None
             time.sleep(_PEER_POLL_S)
             paths = self._peer_paths(key, allowed_dirs=allowed)
-        if not paths:
-            return None
-        compiled_fn = self._replay(paths[0], graph, was_wrapped, fingerprint)
-        return None if compiled_fn is None else (compiled_fn, paths[0])
+        # Try each peer's artifact, not just the first: with peers in other
+        # process groups, the first path can be one this rank must refuse.
+        seen_inodes: set[tuple[int, int]] = set()
+        for path in paths:
+            if not self._peer_fingerprint_matches(path, fingerprint):
+                continue
+            try:
+                st = os.stat(path)
+                inode = (st.st_dev, st.st_ino)
+            except OSError:
+                continue
+            if inode in seen_inodes:
+                continue
+            compiled_fn = self._replay(path, graph, was_wrapped, fingerprint)
+            if compiled_fn is not None:
+                return compiled_fn, path
+            seen_inodes.add(inode)
+        return None
 
     @staticmethod
     def _link_artifact(src: str, dst: str) -> bool:
@@ -1524,6 +1572,19 @@ class TpuCompilerAdaptor(CompilerInterface):
                 if os.path.samefile(src, dst):
                     return True
             os.makedirs(os.path.dirname(dst), exist_ok=True)
+            src_fp = src + _FP_SUFFIX
+            if os.path.exists(src_fp):
+                dst_fp = dst + _FP_SUFFIX
+                fp_tmp = f"{dst_fp}.{os.getpid()}.tmp"
+                try:
+                    try:
+                        os.link(src_fp, fp_tmp)
+                    except OSError:
+                        shutil.copyfile(src_fp, fp_tmp)
+                    os.replace(fp_tmp, dst_fp)
+                except OSError:
+                    with contextlib.suppress(OSError):
+                        os.remove(fp_tmp)
             try:
                 os.link(src, tmp)
             except OSError:

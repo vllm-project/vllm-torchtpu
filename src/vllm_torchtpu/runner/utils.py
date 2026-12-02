@@ -27,7 +27,7 @@ from torch_tpu._internal.profiler import TpuProfilerConfig
 from vllm.model_executor.layers.rotary_embedding.base import RotaryEmbeddingBase
 from vllm.v1.core.sched.output import SchedulerOutput as VllmSchedulerOutput
 
-from vllm_torchtpu import profiler_trace
+from vllm_torchtpu import envs, profiler_trace
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.worker import cpu_pinning, kv_budget_pin
 
@@ -51,6 +51,8 @@ PHASED_PROFILER_DECODE_ONLY_KV_LEN_THRESHOLD_KEY = (
 PHASED_PROFILER_PREFILL_ONLY_KV_LEN_THRESHOLD_KEY = (
     "phased_profiler_prefill_only_kv_len_threshold"
 )
+PEER_REPLAY_SCHEDULER_KEY = "peer_replay_scheduler"
+PEER_REPLAY_RUN_ID_KEY = "_peer_replay_run_id"
 RAIDEN_TELEMETRY_BACKENDS_CONFIG_KEY = "raiden_telemetry_backends"
 # Sampling-only setting: changes standalone sampling subgraphs outside the
 # backbone forward graph, so toggling it keeps the backbone compile cache.
@@ -59,14 +61,18 @@ VOCAB_PARALLEL_SAMPLING_KEY = "tpu_vocab_parallel_sampling"
 # TpuCompilerAdaptor._store_path), not what is compiled.
 TPU_ARTIFACT_STORE_KEY = "tpu_artifact_store"
 
-# Keys that steer profiling, telemetry, host CPU pinning, or standalone sampling
-# subgraphs and never change the compiled backbone graph, so
+# Keys that steer profiling, scheduling, telemetry, host CPU pinning, standalone
+# sampling subgraphs, or startup host-side loading and do not directly change
+# the compiled backbone graph (any downstream KV block-count shift is hashed
+# through cache_config.num_gpu_blocks), so
 # `_patch_vllm_config_hash_ignore_diagnostics` keeps them out of the TPU
 # compile cache key.
 HASH_IGNORED_ADDITIONAL_CONFIG_KEYS = frozenset(
     {
         PHASED_PROFILER_DECODE_ONLY_KV_LEN_THRESHOLD_KEY,
         PHASED_PROFILER_PREFILL_ONLY_KV_LEN_THRESHOLD_KEY,
+        PEER_REPLAY_SCHEDULER_KEY,
+        PEER_REPLAY_RUN_ID_KEY,
         RAIDEN_TELEMETRY_BACKENDS_CONFIG_KEY,
         VOCAB_PARALLEL_SAMPLING_KEY,
         TPU_ARTIFACT_STORE_KEY,
@@ -92,6 +98,7 @@ def peer_replay_scheduler(vllm_config: Any) -> str:
             and envs.TPU_PRECOMPILE_PEER_REPLAY
         ):
             return "claims"
+        return "static"
         return "static"
     if scheduler not in ("static", "claims"):
         raise ValueError(
