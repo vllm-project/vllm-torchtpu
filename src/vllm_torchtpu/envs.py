@@ -152,6 +152,7 @@ if TYPE_CHECKING:
     USE_PIPELINED_DMA_STAGING: bool = False
     VLLM_TPU_BLOCK_MAJOR_KV: bool = False
     TPU_EVICT_WEIGHTS_PAGE_CACHE: bool = False
+    RUNAI_STREAMER_MEMORY_LIMIT: int | None = None
     TPU_SPARSE_MLA_NOPE_LAYOUT: str = "sparsecore"
     TPU_SPARSE_MLA_ROPE_LAYOUT: str = "sparsecore"
     TPU_KV_TRANSFER_PORT: str = "9100"
@@ -479,7 +480,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # lane-padded tiles cost a broadcast init, a relayout copy and padded
     # copies through the LSE merge. Bit-identical outputs.
     "TPU_MLA_SPARSE_SPLIT_Q": env_bool("TPU_MLA_SPARSE_SPLIT_Q", default=False),
-    # Run PCP through `runner/pcp/manager.py` (PCP x DCP KV gather).
+    # Temporary rollout switch to run PCP through `runner/pcp/manager.py`.
+    # Removed once `PcpManager` replaces the legacy PCP path (#3733).
     "USE_TPU_PCP_MANAGER": env_bool("USE_TPU_PCP_MANAGER", default=False),
     # PCP manager: max context tokens one forward's prefills may gather.
     "TPU_PCP_KV_WORKSPACE_TOKENS": env_int("TPU_PCP_KV_WORKSPACE_TOKENS", 1048576),
@@ -1100,6 +1102,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_EVICT_WEIGHTS_PAGE_CACHE": env_bool(
         "TPU_EVICT_WEIGHTS_PAGE_CACHE", default=False
     ),
+    # Byte cap for Run:AI model streamer CPU buffers per rank (None when unset).
+    "RUNAI_STREAMER_MEMORY_LIMIT": env_optional_int("RUNAI_STREAMER_MEMORY_LIMIT"),
     # KV transfer / Raiden knobs. Each getter in distributed/utils.py
     # documents what its knob does; this is the parsing and the default.
     # Base port for the Raiden connector KV transfer control endpoints.

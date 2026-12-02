@@ -17,13 +17,12 @@ from __future__ import annotations
 
 from collections.abc import Hashable, Iterable
 from typing import cast
-from unittest.mock import patch
 
 import torch
 from torch import nn
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
-from vllm.distributed import get_tp_group, tensor_model_parallel_all_gather
+from vllm.distributed import get_tp_group
 from vllm.model_executor.layers.fused_moe import fused_moe_make_expert_params_mapping
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
@@ -39,7 +38,6 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
-from vllm.model_executor.models import vision as vision_utils
 from vllm.model_executor.models.interfaces import (
     HasInnerState,
     IsHybrid,
@@ -57,7 +55,6 @@ from vllm.model_executor.models.kimi_k25_vit import (
 from vllm.model_executor.models.utils import (
     AutoWeightsLoader,
     WeightsMapper,
-    _flatten_embeddings,
     init_vllm_registered_model,
     maybe_prefix,
 )
@@ -527,15 +524,6 @@ class KimiLinearForCausalLM(nn.Module, HasInnerState, IsHybrid):
         return loaded_experts | ordinary_loaded
 
 
-def _tpu_tp_all_gather(input_: torch.Tensor, dim: int = -1) -> torch.Tensor:
-    """Gather a materialized encoder output without leaving the TPU."""
-    materialized = fresh_buffer(input_)
-    synchronize_tensors(materialized)
-    gathered = tensor_model_parallel_all_gather(materialized, dim=dim)
-    synchronize_tensors(gathered)
-    return gathered
-
-
 @MULTIMODAL_REGISTRY.register_processor(
     KimiK3MultiModalProcessor,
     info=KimiK3ProcessingInfo,
@@ -671,27 +659,12 @@ class KimiK3ForConditionalGeneration(
         media_input = self._parse_and_validate_media_input(**kwargs)
         if media_input is None:
             return None
-        if self.use_data_parallel:
-            # Keep upstream's DP sharding/reassembly, but isolate its TPU
-            # collective from the rank-local lazy encoder graphs.
-            with patch.object(
-                vision_utils,
-                "tensor_model_parallel_all_gather",
-                _tpu_tp_all_gather,
-            ):
-                return vision_tower_forward(
-                    self.vision_tower,
-                    media_input["pixel_values"],
-                    media_input["grid_thws"],
-                    mm_projector=self.mm_projector,
-                    use_data_parallel=True,
-                )
         return vision_tower_forward(
             self.vision_tower,
             media_input["pixel_values"],
             media_input["grid_thws"],
             mm_projector=self.mm_projector,
-            use_data_parallel=False,
+            use_data_parallel=self.use_data_parallel,
         )
 
     # -- SupportsEncoderCudaGraph protocol methods --
@@ -915,52 +888,6 @@ class KimiK3ForConditionalGeneration(
         )
         outputs = mm_projector_forward(self.mm_projector, list(vt_outputs))
         return torch.cat(list(outputs), dim=0)
-
-    def embed_input_ids(
-        self,
-        input_ids: torch.Tensor,
-        multimodal_embeddings: NestedTensors | None = None,
-        *,
-        is_multimodal: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        inputs_embeds = self._embed_text_input_ids(
-            input_ids,
-            self.get_language_model().embed_input_ids,
-            is_multimodal=is_multimodal,
-        )
-        if multimodal_embeddings is None or len(multimodal_embeddings) == 0:
-            return inputs_embeds
-        if is_multimodal is None:
-            raise ValueError("is_multimodal is required when merging vision embeddings")
-
-        mm_embeds = _flatten_embeddings(multimodal_embeddings).to(
-            device=inputs_embeds.device, dtype=inputs_embeds.dtype
-        )
-        mask_cpu = is_multimodal.detach().reshape(-1).to(device="cpu", dtype=torch.bool)
-        expected = int(mask_cpu.sum().item())
-        actual = mm_embeds.shape[0]
-        if actual != expected:
-            raise ValueError(
-                f"Attempted to assign {actual} multimodal tokens to "
-                f"{expected} placeholders"
-            )
-        if actual == 0:
-            return inputs_embeds
-
-        media_indices_cpu = mask_cpu.to(torch.int64).cumsum(0).sub_(1)
-        media_indices_cpu.clamp_(min=0)
-        media_indices = media_indices_cpu.to(device=inputs_embeds.device)
-        aligned_media = mm_embeds.index_select(0, media_indices)
-        mask = is_multimodal.reshape(-1, 1).to(
-            device=inputs_embeds.device, dtype=torch.bool
-        )
-        merged = torch.where(mask, aligned_media, inputs_embeds)
-        if merged.device.type != "tpu":
-            return merged
-
-        materialized = fresh_buffer(merged)
-        synchronize_tensors(materialized)
-        return materialized
 
     def forward(
         self,

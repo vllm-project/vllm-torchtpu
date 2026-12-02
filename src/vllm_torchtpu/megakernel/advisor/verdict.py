@@ -75,6 +75,7 @@ from .specs import (
     ProvenanceTag,
     ScopeEstimate,
     WorkloadSpec,
+    format_measurements_source,
     load_measurements,
 )
 from .vmem import (
@@ -82,6 +83,7 @@ from .vmem import (
     effective_pcp,
     effective_tp,
     exceeds_default_buckets,
+    format_effective_layout_label,
     validate_advise_inputs,
 )
 
@@ -190,10 +192,9 @@ class _ResolvedPerOpBaseline:
 
 @dataclass(frozen=True, slots=True)
 class _SaturationOutcome:
-    """Updated verdict strings, flags, and rationale after saturation check."""
+    """Updated verdict string, flags, and rationale after saturation check."""
 
     verdict: str
-    fastest_verdict: str
     flags: tuple[str, ...]
     rationale: str
 
@@ -225,10 +226,9 @@ class _GainSummary:
 
 @dataclass(frozen=True, slots=True)
 class _VerdictBundle:
-    """Resolved verdict strings, confidence, flags, metrics, and assumptions."""
+    """Resolved verdict string, confidence, flags, metrics, and assumptions."""
 
     verdict: str
-    fastest_verdict: str
     confidence: str
     recommended_scope: FusionScope
     recommended: ScopeEstimate
@@ -1825,7 +1825,6 @@ def _apply_saturation_comparison(
 ) -> _SaturationOutcome:
     """Append throughput rationale and decode saturation layout comparison."""
     verdict_str = outcome.verdict
-    fastest_verdict = outcome.fastest_verdict
     flags = outcome.flags
     rationale = outcome.rationale
     workload = inputs.effective_workload
@@ -1857,7 +1856,6 @@ def _apply_saturation_comparison(
     comp_verdict = str(comparison["verdict"])
     if workload.objective == "both" and comp_verdict.startswith("tie(objective_split:"):
         flags = (*flags, "objective_split")
-        fastest_verdict = comp_verdict
         verdict_str = comp_verdict
         rationale += f"; {comp_verdict}"
     elif workload.objective == "both" and comp_verdict == "not comparable":
@@ -1880,7 +1878,6 @@ def _apply_saturation_comparison(
             rationale += f"; best_throughput_layout={best_layout}"
     return _SaturationOutcome(
         verdict=verdict_str,
-        fastest_verdict=fastest_verdict,
         flags=flags,
         rationale=rationale,
     )
@@ -1915,7 +1912,6 @@ def _apply_throughput_and_divisibility(
         invalid_verdict = f"invalid_config({','.join(divisibility_reasons)})"
         return _VerdictBundle(
             invalid_verdict,
-            invalid_verdict,
             confidence,
             "per_op",
             inputs.estimates[0],
@@ -1927,10 +1923,9 @@ def _apply_throughput_and_divisibility(
             divisibility_reasons,
         )
 
-    fastest_scope: FusionScope = (
+    recommended_scope: FusionScope = (
         selection.fastest.scope if selection.hbm_fits else "per_op"
     )
-    recommended_scope: FusionScope = fastest_scope
     recommended = selection.fastest if selection.hbm_fits else inputs.estimates[0]
     core_ready_scope: FusionScope = (
         selection.core_ready.scope if selection.hbm_fits else "per_op"
@@ -1942,14 +1937,13 @@ def _apply_throughput_and_divisibility(
         and selection.upper_winner.scope != selection.fastest.scope
         and bool(scope_assumptions)
     )
-    fastest_verdict = (
+    verdict_str = (
         f"tie(measure: {scope_assumptions[0]['name']})"
         if has_upper_flip
         else SCOPE_VERDICT_MAP[
-            fastest_scope if selection.fastest.feasible else "per_op"
+            recommended_scope if selection.fastest.feasible else "per_op"
         ]
     )
-    verdict_str = fastest_verdict
     if inputs.effective_workload.objective in ("throughput", "both"):
         tp_val = float(metrics["throughput_tok_s_per_chip"]["value"])
         rationale = f"{rationale}; throughput={tp_val:.1f} tok/s/chip"
@@ -1957,18 +1951,15 @@ def _apply_throughput_and_divisibility(
             inputs,
             _SaturationOutcome(
                 verdict=verdict_str,
-                fastest_verdict=fastest_verdict,
                 flags=flags,
                 rationale=rationale,
             ),
         )
         verdict_str = outcome.verdict
-        fastest_verdict = outcome.fastest_verdict
         flags = outcome.flags
         rationale = outcome.rationale
     return _VerdictBundle(
         verdict_str,
-        fastest_verdict,
         confidence,
         recommended_scope,
         recommended,
@@ -2111,11 +2102,6 @@ def _assemble_advisor_report(inputs: _EvalInputs) -> AdvisorReport:
 
     gains = _compute_gains_and_throughput(inputs, selection, per_op_baseline)
     bundle = _apply_throughput_and_divisibility(inputs, selection, gains, ridge_tokens)
-    fastest_scope: FusionScope = (
-        fastest.scope
-        if (selection.hbm_fits and not bundle.divisibility_reasons)
-        else "per_op"
-    )
     core_support = bundle.recommended.support
     core_blockers = bundle.recommended.blockers
     core_ready = core_support == "within_core_limits"
@@ -2146,6 +2132,7 @@ def _assemble_advisor_report(inputs: _EvalInputs) -> AdvisorReport:
         ),
         rationale=bundle.rationale,
         scopes=inputs.estimates,
+        layout=format_effective_layout_label(inputs.effective_workload),
         per_token_vmem_bytes=scope_context.per_token_fused_bytes,
         ridge_tokens=ridge_tokens,
         recommended_moe_mode=recommended_moe_mode,
@@ -2155,9 +2142,6 @@ def _assemble_advisor_report(inputs: _EvalInputs) -> AdvisorReport:
         flags=bundle.flags,
         metrics=bundle.metrics,
         unresolved_assumptions=bundle.unresolved_assumptions,
-        fastest_scope=fastest_scope,
-        fastest_verdict=bundle.fastest_verdict,
-        evidence=core_support,
         gain_basis=gains.gain_basis,
         coverage=DECODER_COVERAGE_STATEMENT,
         ranking_metric=bundle.recommended.ranking_metric or "step_bound_us",
@@ -2166,6 +2150,7 @@ def _assemble_advisor_report(inputs: _EvalInputs) -> AdvisorReport:
         core_blockers=core_blockers,
         core_ready=core_ready,
         core_ready_scope=bundle.core_ready_scope,
+        measurements_source=format_measurements_source(inputs.measurements_data),
     )
 
 
@@ -2204,7 +2189,6 @@ def _evaluate_layout_row(
             report.metrics["throughput_tok_s_per_chip"]["value"]
         ),
         "recommended_scope": report.recommended_scope,
-        "fastest_scope": report.fastest_scope,
         "hbm_fits": report.hbm_fits,
         "valid": valid,
     }
@@ -2491,4 +2475,5 @@ def search_layer_groups(
         else None,
         candidates=ordered,
         note=LAYER_GROUP_PRICING_NOTE,
+        measurements_source=format_measurements_source(measurements_data),
     )

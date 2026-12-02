@@ -11,8 +11,18 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Qwen4Exp attention sublayer package."""
+"""Test helper that records the aten ops a block of code dispatches."""
 
-from vllm_torchtpu.models.qwen4_exp.attention.attention import Qwen4ExpAttention
+from torch.utils._python_dispatch import TorchDispatchMode
 
-__all__ = ["Qwen4ExpAttention"]
+
+class RecordOps(TorchDispatchMode):
+    """Records the name of every aten op dispatched while active."""
+
+    def __init__(self):
+        super().__init__()
+        self.ops = []
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        self.ops.append(str(func.overloadpacket))
+        return func(*args, **(kwargs or {}))
