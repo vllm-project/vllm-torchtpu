@@ -38,7 +38,9 @@ if TYPE_CHECKING:  # eager imports for type checkers and IDEs
     )
     from .collectives import AllReduceRing
     from .dma import (
+        TwoRing,
         pool_alias,
+        stream,
         vmem,
     )
     from .dma.vmem import fit_default_tiles, fitted_plan
@@ -62,7 +64,9 @@ if TYPE_CHECKING:  # eager imports for type checkers and IDEs
         GDNParams,
         GQAModule,
         GQAParams,
+        MoE,
         MoEDebug,
+        MoEModule,
         MoEParams,
         Norm,
         NormModule,
@@ -166,6 +170,8 @@ _LAZY: dict[str, str] = {
     "GDNModule": ".modules",
     "GQA": ".modules",
     "GQAModule": ".modules",
+    "MoE": ".modules",
+    "MoEModule": ".modules",
     "Embedding": ".modules",
     "EmbeddingModule": ".modules",
     "GDNLinInLayout": ".modules",
@@ -224,6 +230,7 @@ _LAZY: dict[str, str] = {
     "SwitchSlot": ".spec",
     "VLLMAlias": ".spec",
     "WeightDecl": ".spec",
+    "TwoRing": ".dma.stream",
     "fit_default_tiles": ".dma.vmem",
     "fitted_plan": ".dma.vmem",
     "pool_alias": ".dma",
@@ -233,6 +240,7 @@ _LAZY: dict[str, str] = {
     "default_eplb_cores": ".weights",
     "encode_eplb_ecopy": ".weights",
     "pack_spec_logical_weights": ".weights",
+    "stream": ".dma",
     "vmem": ".dma",
 }
 
@@ -264,7 +272,9 @@ __all__ = [
     "LayerType",
     "MegakernelConfigError",
     "MegakernelLayoutError",
+    "MoE",
     "MoEDebug",
+    "MoEModule",
     "MoEParams",
     "ModelSpec",
     "Module",
@@ -287,6 +297,7 @@ __all__ = [
     "TileContext",
     "TileRule",
     "Tiles",
+    "TwoRing",
     "VLLMAlias",
     "WeightDecl",
     "WeightSource",
@@ -328,6 +339,7 @@ __all__ = [
     "round_up",
     "spec",
     "ssm_to_raw_pages",
+    "stream",
     "vmem",
     "weights",
     "with_cache",

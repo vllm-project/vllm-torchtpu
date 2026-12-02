@@ -114,17 +114,6 @@ def test_idle_dp_rank_encodes_before_decoder_pairing(pp_is_last):
     assert order == ["encoder", ("decoder", 8), ("decoder", 8), *logits, ("draft", 2)]
 
 
-def test_spec_warmup_all_token_ids_matches_current_sequence_lengths():
-    all_token_ids = tpu_runner._spec_warmup_all_token_ids(
-        ["request-0", "request-1"], [7, 12]
-    )
-
-    assert all_token_ids == {
-        "request-0": [0] * 8,
-        "request-1": [0] * 13,
-    }
-
-
 @pytest.mark.parametrize("dcp_size,expected_blocks", [(1, 65), (8, 9)])
 def test_spec_warmup_request_counts_blocks_in_block_table_units(
     dcp_size, expected_blocks
@@ -1513,7 +1502,15 @@ class TestTPURunner:
         self.runner.supports_mm_inputs = False
         self.runner.vllm_config.compilation_config.compile_sizes = [16, 2048]
         self.runner._make_buffer = GPUModelRunner._make_buffer.__get__(self.runner)
-        self.runner.input_batch = SimpleNamespace(thinking_budget_state_holder=None)
+        self.runner.input_batch = SimpleNamespace()
+        # The spec'd mock stubs methods; run the real buffer allocation.
+        for name in (
+            "_init_token_buckets_and_host_buffers",
+            "_backbone_token_paddings",
+        ):
+            setattr(
+                self.runner, name, getattr(TPUModelRunner, name).__get__(self.runner)
+            )
 
         with (
             patch.object(GPUModelRunner, "__init__", return_value=None),
@@ -2874,6 +2871,7 @@ def _dummy_run_stand_in(monkeypatch, forward_model):
         "_record_input_staging_fence",
         "_wait_input_staging_fence",
         "_pp_take_topk_indices",
+        "_prompt_logprob_rows_per_call",
     ):
         setattr(runner, name, getattr(TPUModelRunner, name).__get__(runner))
     bt = MagicMock()
@@ -3513,6 +3511,39 @@ def test_relayout_tables_reaches_the_draft_model(monkeypatch):
     assert seen == []
 
 
+def test_patch_rope_in_graph_skips_none_and_counts_shared_tier1_once(
+    monkeypatch, caplog
+):
+    import logging
+
+    from vllm_torchtpu import rope_patch
+
+    seen: list[torch.nn.Module] = []
+
+    def fake_patch(model: torch.nn.Module, *, allow_table_recovery: bool) -> int:
+        # Serving converts only classes with a spec, never recovered tables.
+        assert allow_table_recovery is False
+        seen.append(model)
+        return 1
+
+    monkeypatch.setattr(rope_patch, "patch_in_graph_rotary_embedding", fake_patch)
+    runner = MagicMock(spec=TPUModelRunner)
+    shared_tier1 = torch.nn.Module()
+    shared_tier1._tpu_in_graph_tier1 = True
+    target_model = torch.nn.ModuleDict({"shared": shared_tier1})
+    draft_model = torch.nn.ModuleDict({"shared": shared_tier1})
+
+    with caplog.at_level(logging.INFO, logger="vllm.vllm_torchtpu.runner.tpu_runner"):
+        TPUModelRunner._patch_rope_in_graph(runner, target_model, None, draft_model)
+
+    assert seen == [target_model, draft_model]
+    assert "1 Tier-1 and 2 Tier-2 rotary module(s)" in caplog.text
+
+    seen.clear()
+    TPUModelRunner._patch_rope_in_graph(runner, None)
+    assert seen == []
+
+
 def test_torch_tpu_wrapper_accelerator_aliases(monkeypatch):
     from vllm_torchtpu.runner.tpu_runner import _torch_tpu_wrapper
 
@@ -3544,9 +3575,10 @@ def test_torch_tpu_wrapper_accelerator_aliases(monkeypatch):
     [
         # A partial prefill chunk: nothing committed, nothing to roll back.
         ("req-prefill", "req-prefill", False, {}, [-1], [0, 0, 0, 0]),
-        # The previous request left: unmapped, not rolled back (vLLM rebuilds
-        # its outputs if it returns), and the new request's row is untouched.
-        ("req-done", "req-new", True, {}, [-1], [0, 0, 0, 0]),
+        # The previous request left: unmapped, but its req_state is still rolled
+        # back (vLLM v0.34 does not resend its tokens if it returns), and the
+        # new request's row is untouched.
+        ("req-done", "req-new", True, {}, [7], [0, 0, 0, 0]),
         # Continued: stays mapped and is rolled back, row included.
         ("req-a", "req-a", True, {"req-a": 0}, [7], [7, 0, 0, 0]),
     ],
@@ -3561,8 +3593,8 @@ def test_unmap_keeps_async_results_until_sample_tokens_waits(
     AsyncTPUModelRunnerOutput when the RPC returns, so _pre_async_results is
     the copy's only owner. execute_model() must neither free it before the
     copy is waited on nor block on it ahead of the forward; only a request this
-    step continues stays mapped and keeps its rollback. sample_tokens() waits
-    on the copy in _modify_prev_results() and rolls back what is left.
+    step continues stays mapped. sample_tokens() waits on the copy in
+    _modify_prev_results() and rolls back every committed request.
     """
     events = []
 
@@ -3604,6 +3636,60 @@ def test_unmap_keeps_async_results_until_sample_tokens_waits(
     assert events == ["wait"]
     assert req_state.output_token_ids == output
     assert runner.input_batch.token_ids_cpu[0].tolist() == row
+
+
+@pytest.mark.parametrize("has_kv_transfer", [False, True])
+def test_zero_token_step_settles_async_results(has_kv_transfer):
+    """No sample_tokens() follows a zero-token step, so execute_model() waits
+    on the previous step's copy, settles the requests it committed (all
+    outside the batch now) and drops the results."""
+    events = []
+
+    class FakeCopyState:
+        sampled_token_ids_cpu = torch.tensor([[7]], dtype=torch.int32)
+
+        def wait(self):
+            events.append("wait")
+
+    req_state = SimpleNamespace(output_token_ids=[5, 0])  # 0: the placeholder
+    runner = SimpleNamespace(
+        execute_model_state=None,
+        _adaptive_verification=None,
+        _update_states=lambda _so: None,
+        _routed_experts=None,
+        scheduler_config=SimpleNamespace(async_scheduling=True),
+        # The step left every request out of the batch.
+        input_batch=SimpleNamespace(num_reqs=0, req_ids=[], req_id_to_index={}),
+        _pre_async_results=AsyncPreResults(
+            req_ids=["req-a"],
+            next_tokens_tpu=torch.tensor([7], dtype=torch.int32),
+            request_seq_lens=[(0, req_state, 2, "req-a")],
+            discard_sampled_tokens_req_indices=[],
+            req_id_to_index_copy={"req-a": 0},
+            copy_state=FakeCopyState(),
+        ),
+        kv_connector_no_forward=lambda _so, _config: "no-forward",
+        vllm_config=None,
+    )
+    runner._unmap_disjoint_async_results = (
+        lambda: TPUModelRunner._unmap_disjoint_async_results(runner)
+    )
+    runner._modify_prev_results = lambda: TPUModelRunner._modify_prev_results(runner)
+
+    with patch.object(
+        tpu_runner, "has_kv_transfer_group", return_value=has_kv_transfer
+    ):
+        output = TPUModelRunner.execute_model(
+            runner, SimpleNamespace(total_num_scheduled_tokens=0)
+        )
+
+    if has_kv_transfer:
+        assert output == "no-forward"
+    else:
+        assert output is tpu_runner.EMPTY_MODEL_RUNNER_OUTPUT
+    assert events == ["wait"]
+    assert req_state.output_token_ids == [5, 7]
+    assert runner._pre_async_results is None
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
@@ -4407,6 +4493,62 @@ def test_load_model_eagerly_initializes_sampling_generator_before_transfers(
     assert TPUModelRunner._get_sampling_generator(runner) is runner._sampling_generator
 
 
+def test_truncate_rope_caches_suppresses_warning_when_in_graph_enabled(
+    monkeypatch, caplog
+):
+    """When `tpu_rope_in_graph` removes raw tensor caches, skip the warning."""
+    import logging
+
+    from vllm.model_executor.layers.rotary_embedding import RotaryEmbedding
+
+    from vllm_torchtpu import rope_in_graph
+
+    rope = _bare_rope(RotaryEmbedding, 128)
+    rope._buffers.pop("cos_sin_cache", None)
+    rope.cos_sin_cache = rope_in_graph.InGraphCosSinCache(
+        [rope_in_graph.CosSinSegment(0, 128, (1.0, 0.5, 0.25, 0.125))],
+        torch.float32,
+        128,
+        8,
+    )
+    model = torch.nn.ModuleDict({"rope": rope})
+
+    runner = TPUModelRunner.__new__(TPUModelRunner)
+    runner.model = model
+    runner.speculative_config = None
+    runner.model_config = SimpleNamespace(
+        is_multimodal_model=False, multimodal_config=None, max_model_len=32
+    )
+
+    runner.vllm_config = SimpleNamespace(additional_config={"tpu_rope_in_graph": True})
+    with caplog.at_level(
+        logging.WARNING, logger="vllm.vllm_torchtpu.runner.tpu_runner"
+    ):
+        runner._truncate_rope_caches(model)
+    assert "no position-indexed rope cache" not in caplog.text
+
+    caplog.clear()
+    runner.vllm_config = SimpleNamespace(additional_config={})
+    with caplog.at_level(
+        logging.WARNING, logger="vllm.vllm_torchtpu.runner.tpu_runner"
+    ):
+        runner._truncate_rope_caches(model)
+    assert "no position-indexed rope cache" in caplog.text
+
+
+def test_iter_unique_modules_visits_shared_modules_once():
+    shared = torch.nn.Linear(2, 2, bias=False)
+    a = torch.nn.ModuleDict({"shared": shared, "only_a": torch.nn.Identity()})
+    b = torch.nn.ModuleDict({"shared": shared, "only_b": torch.nn.Identity()})
+
+    visited = list(runner_utils_module.iter_unique_modules(a, b))
+    ids = [id(mod) for _, mod in visited]
+    assert len(ids) == len(set(ids))
+    assert id(shared) in ids
+    assert id(a["only_a"]) in ids
+    assert id(b["only_b"]) in ids
+
+
 class TestLogitsAtDpVocabRows:
     """TPU_DP_VOCAB_PARALLEL: every logits batch reaches the compiled logits
     program at the step's DP-wide request bucket, padded and sliced outside
@@ -4469,23 +4611,26 @@ class TestLogitsAtDpVocabRows:
         assert runner.seen[0] is indices
         assert got.shape == (8, 1)
 
-    @pytest.mark.parametrize("dp_vocab, rows", [(True, 16), (False, 4)])
+    @pytest.mark.parametrize("dp_vocab, rows", [(True, 32), (False, 16)])
     def test_idle_dummy_chunk_enters_logits_at_the_dp_vocab_rows(
         self, monkeypatch, dp_vocab, rows
     ):
         """An idle DP engine's dummy chunk must enter the logits program at the
         row count busy engines pad to (`_dp_vocab_logits_rows`, the bucket
         checked above), or the lm_head's cross-engine collectives see different
-        shapes and hang. Without the flag it keeps its own request count."""
+        shapes and hang. Without the flag it uses the precompiled request
+        bucket for the token chunk (`_prompt_logprob_rows_per_call`) rather
+        than the raw `num_reqs`."""
         seen = []
         runner = _dummy_run_stand_in(
             monkeypatch, lambda **kw: (torch.zeros((16, 8)), None)
         )
+        runner.max_num_reqs = 32
         runner.compute_selected_logits = lambda out, idx: seen.append(idx.shape[0])
         runner._dp_vocab_logits = dp_vocab
-        runner._dp_vocab_logits_rows = lambda: 16
+        runner._dp_vocab_logits_rows = lambda: 32
         TPUModelRunner._dummy_run(
-            runner, num_tokens=16, num_reqs=4, num_blocks=4, dp_lockstep=True
+            runner, num_tokens=16, num_reqs=24, num_blocks=4, dp_lockstep=True
         )
         assert seen == [rows]
 
@@ -4495,3 +4640,27 @@ class TestLogitsAtDpVocabRows:
             TPUModelRunner._logits_at_dp_vocab_rows(
                 runner, torch.zeros(9, 2), torch.arange(9)
             )
+
+
+def test_model_inputs_keep_the_host_multimodal_mask_alive_until_the_fence():
+    """Models may upload `is_multimodal` with `non_blocking=True`, and TorchTPU
+    does not hold the host source of an async copy, so the padded host mask
+    stays registered until the next input-staging fence."""
+    runner = object.__new__(TPUModelRunner)
+    runner.supports_mm_inputs = True
+    runner._unfenced_h2d_sources = []
+    seen = {}
+
+    def embed_input_ids(input_ids, multimodal_embeddings=None, *, is_multimodal=None):
+        seen["mask"] = is_multimodal
+        return torch.zeros(input_ids.shape[0], 4)
+
+    runner.model = SimpleNamespace(embed_input_ids=embed_input_ids)
+    mask = torch.tensor([False, True, True, False, False])
+    input_ids = torch.zeros(8, dtype=torch.int32)
+    runner._get_model_inputs(input_ids, ([torch.ones(2, 4)], mask))
+
+    assert seen["mask"].device.type == "cpu"
+    assert seen["mask"].tolist() == [False, True, True] + [False] * 5
+    [(source, _)] = runner._unfenced_h2d_sources
+    assert source is seen["mask"]

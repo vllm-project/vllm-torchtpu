@@ -17,6 +17,7 @@ import datetime
 import gc
 import json
 import os
+from collections.abc import Iterator
 from enum import Enum
 from typing import Any
 
@@ -28,6 +29,7 @@ from vllm.v1.core.sched.output import SchedulerOutput as VllmSchedulerOutput
 
 from vllm_torchtpu import profiler_trace
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.model_loader_patches import TPU_AUTO_RUNAI_MEMORY_LIMIT_KEY
 
 logger = init_logger(__name__)
 
@@ -49,14 +51,24 @@ PHASED_PROFILER_DECODE_ONLY_KV_LEN_THRESHOLD_KEY = (
 PHASED_PROFILER_PREFILL_ONLY_KV_LEN_THRESHOLD_KEY = (
     "phased_profiler_prefill_only_kv_len_threshold"
 )
+RAIDEN_TELEMETRY_BACKENDS_CONFIG_KEY = "raiden_telemetry_backends"
+# Sampling-only setting: changes standalone sampling subgraphs outside the
+# backbone forward graph, so toggling it keeps the backbone compile cache.
+VOCAB_PARALLEL_SAMPLING_KEY = "tpu_vocab_parallel_sampling"
 
-# Diagnostics-only knob: it steers profiling and never changes the compiled
-# graph, so `_patch_vllm_config_hash_ignore_diagnostics` keeps it out of the
-# TPU compile cache key.
+# Keys that steer profiling, telemetry, standalone sampling subgraphs, or
+# startup host-side loading and do not directly change the compiled backbone
+# graph (any downstream KV block-count shift is hashed through
+# cache_config.num_gpu_blocks), so
+# `_patch_vllm_config_hash_ignore_diagnostics` keeps them out of the TPU
+# compile cache key.
 HASH_IGNORED_ADDITIONAL_CONFIG_KEYS = frozenset(
     {
         PHASED_PROFILER_DECODE_ONLY_KV_LEN_THRESHOLD_KEY,
         PHASED_PROFILER_PREFILL_ONLY_KV_LEN_THRESHOLD_KEY,
+        RAIDEN_TELEMETRY_BACKENDS_CONFIG_KEY,
+        TPU_AUTO_RUNAI_MEMORY_LIMIT_KEY,
+        VOCAB_PARALLEL_SAMPLING_KEY,
     }
 )
 
@@ -546,3 +558,17 @@ def _install_entry_layout_pin() -> None:
 
     tt_compiler.StaticCompiler.__call__ = _call_with_pinned_layouts
     _entry_pin_installed = True
+
+
+def iter_unique_modules(
+    *models: torch.nn.Module,
+) -> Iterator[tuple[str, torch.nn.Module]]:
+    """Yields `named_modules()` across `models`, visiting shared modules once."""
+    seen: set[int] = set()
+    for model in models:
+        for name, module in model.named_modules():
+            mod_id = id(module)
+            if mod_id in seen:
+                continue
+            seen.add(mod_id)
+            yield name, module

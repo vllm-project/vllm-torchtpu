@@ -21,14 +21,11 @@ gated attention and sparse MoE layers that Qwen3.5 runs on TPU.
 
 from __future__ import annotations
 
-from collections.abc import Iterable
-from typing import cast
+from typing import TYPE_CHECKING, ClassVar, cast
 
 import torch
 from torch import nn
-from transformers import Qwen3NextConfig, Qwen4ExpTextConfig
 from vllm.compilation.decorators import support_torch_compile
-from vllm.config import VllmConfig
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
     QwenGatedDeltaNetAttention,
@@ -45,10 +42,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 )
 from vllm.model_executor.models.interfaces import HasInnerState, IsHybrid
 from vllm.model_executor.models.qwen3_5 import Qwen3_5Model
-from vllm.model_executor.models.qwen3_next import (
-    Qwen3NextAttention,
-    Qwen3NextSparseMoeBlock,
-)
+from vllm.model_executor.models.qwen3_next import Qwen3NextSparseMoeBlock
 from vllm.model_executor.models.utils import (
     AutoWeightsLoader,
     WeightsMapper,
@@ -60,11 +54,22 @@ from vllm.models.qwen4_exp.common.hyperconnection import (
     HyperConnectionConfig,
 )
 
-from vllm_torchtpu.models.qwen4_exp.ple import Qwen4ExpPLELayer
+from vllm_torchtpu.models.qwen4_exp.layers.attention import Qwen4ExpAttention
+from vllm_torchtpu.models.qwen4_exp.layers.ple import (
+    PLEStateCache,
+    Qwen4ExpPLELayer,
+    Qwen4ExpPLETable,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
+
+    from transformers import Qwen3NextConfig, Qwen4ExpTextConfig
+    from vllm.config import VllmConfig
 
 
 def _hc_config(vllm_config: VllmConfig) -> HyperConnectionConfig:
-    config = cast(Qwen4ExpTextConfig, vllm_config.model_config.hf_text_config)
+    config = cast("Qwen4ExpTextConfig", vllm_config.model_config.hf_text_config)
     # Qwen4Exp checkpoints store one hc_norm weight per element of the
     # hc_count * hidden_size stream, normalized per stream.
     return HyperConnectionConfig(
@@ -86,29 +91,15 @@ class Qwen4ExpDecoderLayer(nn.Module):
 
     def __init__(self, vllm_config: VllmConfig, prefix: str) -> None:
         super().__init__()
-        config = cast(Qwen4ExpTextConfig, vllm_config.model_config.hf_text_config)
+        config = cast("Qwen4ExpTextConfig", vllm_config.model_config.hf_text_config)
         layer_types = config.layer_types
         assert layer_types is not None
         layer_index = extract_layer_index(prefix)
         self.layer_type = layer_types[layer_index]
 
-        # ple_layer_ids is one-indexed; each PLE layer's hash layout follows
-        # its rank among them.
-        ple_layer_ids = config.ple_layer_ids or []
-        self.ple = (
-            Qwen4ExpPLELayer(
-                config,
-                sorted(set(ple_layer_ids)).index(layer_index + 1),
-                vllm_config.quant_config,
-                prefix=f"{prefix}.ple",
-            )
-            if layer_index + 1 in ple_layer_ids
-            else None
-        )
-
         # The Qwen3-Next layers read only fields the Qwen4Exp text config also
         # has; the transformers class just does not subclass Qwen3NextConfig.
-        layer_config = cast(Qwen3NextConfig, config)
+        layer_config = cast("Qwen3NextConfig", config)
         if self.layer_type == "linear_attention":
             self.linear_attn = QwenGatedDeltaNetAttention(
                 layer_config,
@@ -118,9 +109,8 @@ class Qwen4ExpDecoderLayer(nn.Module):
             )
         elif self.layer_type == "indexed_attention":
             # The checkpoint's full_attention (QSA) layers; see config.py.
-            # TODO(QSA): add the indexer and attend over the selected blocks.
-            self.self_attn = Qwen3NextAttention(
-                layer_config,
+            self.self_attn = Qwen4ExpAttention(
+                config,
                 model_config=vllm_config.model_config,
                 cache_config=vllm_config.cache_config,
                 quant_config=vllm_config.quant_config,
@@ -129,22 +119,52 @@ class Qwen4ExpDecoderLayer(nn.Module):
         else:
             raise ValueError(f"Unsupported Qwen4Exp layer type {self.layer_type!r}")
 
+        # ple_layer_ids is one-indexed; each PLE layer's hash layout follows
+        # its rank among them. Its state shares this layer's GDN state spec
+        # (config.py admits PLE only on GDN layers).
+        ple_layer_ids = config.ple_layer_ids or []
+        if layer_index + 1 in ple_layer_ids:
+            self.ple: Qwen4ExpPLELayer | None = Qwen4ExpPLELayer(
+                config,
+                sorted(set(ple_layer_ids)).index(layer_index + 1),
+                vllm_config.quant_config,
+                prefix=f"{prefix}.ple",
+            )
+            self.ple_cache: PLEStateCache | None = PLEStateCache(
+                prefix=f"{prefix}.ple",
+                vllm_config=vllm_config,
+                state_spec_layer=self.linear_attn,
+                window_shape=(
+                    self.ple.conv_state_len,
+                    config.hidden_size * config.hc_count,
+                ),
+                window_dtype=self.ple.conv1d.weight.dtype,
+                context_len=self.ple.ple_embedding.ngram_size - 1,
+                eos_token_id=self.ple.ple_embedding.eos_token_id,
+            )
+        else:
+            self.ple = None
+            self.ple_cache = None
+
         self.mlp = Qwen3NextSparseMoeBlock(vllm_config, prefix=f"{prefix}.mlp")
         hc_config = _hc_config(vllm_config)
         self.attn_hyper_connection = GatedResidual(hc_config)
         self.mlp_hyper_connection = GatedResidual(hc_config)
 
     def forward(
-        self, positions: torch.Tensor, hidden_states: torch.Tensor
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        input_ids: torch.Tensor | None,
     ) -> torch.Tensor:
         if self.ple is not None:
-            # TODO(PLE): read and write the conv windows in the unified pool,
-            # take the PLE inputs from the TPU runner, and add the PLE term to
-            # hidden_states here, before the attention mix.
-            raise NotImplementedError(
-                "Qwen4Exp n-gram PLE needs its inputs and conv state from the "
-                "TPU runner, which does not provide them yet."
-            )
+            assert self.ple_cache is not None
+            if input_ids is None:
+                raise ValueError("Qwen4Exp n-gram PLE needs the input token ids.")
+            ple_inputs, prev_windows = self.ple_cache.read(hidden_states, input_ids)
+            ple_out = self.ple(hidden_states, ple_inputs, prev_windows)
+            self.ple_cache.write(ple_inputs, prev_windows, ple_out)
+            hidden_states = hidden_states + ple_out.output
         block_input, residuals = self.attn_hyper_connection.mix(hidden_states)
         if self.layer_type == "linear_attention":
             block_output = self.linear_attn(hidden_states=block_input)
@@ -167,9 +187,11 @@ class Qwen4ExpDecoderLayer(nn.Module):
     }
 )
 class Qwen4ExpModel(nn.Module):
+    """Hyper-connected Qwen4Exp text backbone without the LM head."""
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
-        config = cast(Qwen4ExpTextConfig, vllm_config.model_config.hf_text_config)
+        config = cast("Qwen4ExpTextConfig", vllm_config.model_config.hf_text_config)
         self.hc_count = config.hc_count
         self.embed_tokens = VocabParallelEmbedding(
             config.vocab_size,
@@ -200,7 +222,7 @@ class Qwen4ExpModel(nn.Module):
             inputs_embeds = self.embed_input_ids(input_ids)
         hidden_states = inputs_embeds.repeat(1, self.hc_count)
         for layer in self.layers:
-            hidden_states = layer(positions, hidden_states)
+            hidden_states = layer(positions, hidden_states, input_ids)
         hidden_states, _ = self.hyper_connection_mixer.mix(hidden_states)
         return hidden_states
 
@@ -208,7 +230,7 @@ class Qwen4ExpModel(nn.Module):
 class Qwen4ExpForCausalLM(nn.Module, HasInnerState, IsHybrid):
     """Text-only Qwen4Exp on TPU, also used for the vision-language arch."""
 
-    packed_modules_mapping = {
+    packed_modules_mapping: ClassVar[dict[str, list[str]]] = {
         "qkv_proj": ["q_proj", "k_proj", "v_proj"],
         "gate_up_proj": ["gate_proj", "up_proj"],
         "in_proj_qkvz": ["in_proj_qkv", "in_proj_z"],
@@ -218,9 +240,6 @@ class Qwen4ExpForCausalLM(nn.Module, HasInnerState, IsHybrid):
     # projections that Qwen4Exp checkpoints use as well.
     hf_to_vllm_mapper = Qwen3_5Model.hf_to_vllm_mapper | WeightsMapper(
         orig_to_new_substr={
-            # TODO(QSA): load the indexer weights once the QSA indexer lands;
-            # dense attention does not use them.
-            ".self_attn.indexer.": None,
             # PLE hash statistics, which upstream skips as well.
             "hashstats_": None,
             "token_lookup": None,
@@ -234,7 +253,7 @@ class Qwen4ExpForCausalLM(nn.Module, HasInnerState, IsHybrid):
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
-        config = cast(Qwen4ExpTextConfig, vllm_config.model_config.hf_text_config)
+        config = cast("Qwen4ExpTextConfig", vllm_config.model_config.hf_text_config)
         self.model = Qwen4ExpModel(
             vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")
         )
@@ -276,7 +295,7 @@ class Qwen4ExpForCausalLM(nn.Module, HasInnerState, IsHybrid):
     def get_mamba_state_shape_from_config(
         cls, vllm_config: VllmConfig
     ) -> tuple[tuple[int, int], tuple[int, int, int]]:
-        config = cast(Qwen4ExpTextConfig, vllm_config.model_config.hf_text_config)
+        config = cast("Qwen4ExpTextConfig", vllm_config.model_config.hf_text_config)
         return MambaStateShapeCalculator.gated_delta_net_state_shape(
             vllm_config.parallel_config.tensor_parallel_size,
             config.linear_num_key_heads,
@@ -294,8 +313,22 @@ class Qwen4ExpForCausalLM(nn.Module, HasInnerState, IsHybrid):
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         mapper = self.hf_to_vllm_mapper
-        if not any(isinstance(module, Qwen4ExpPLELayer) for module in self.modules()):
+        modules = list(self.modules())
+        if not any(isinstance(module, Qwen4ExpPLELayer) for module in modules):
             # The checkpoint keeps its PLE weights when ple_layer_ids is
             # overridden to [].
             mapper = mapper | WeightsMapper(orig_to_new_substr={".ple.": None})
-        return AutoWeightsLoader(self).load_weights(weights, mapper=mapper)
+        if not any(
+            isinstance(module, Qwen4ExpAttention) and module.indexer is not None
+            for module in modules
+        ):
+            # Within dense_max_model_len QSA is dense attention (see
+            # Qwen4ExpAttention) and needs no indexer.
+            mapper = mapper | WeightsMapper(
+                orig_to_new_substr={".self_attn.indexer.": None}
+            )
+        loaded = AutoWeightsLoader(self).load_weights(weights, mapper=mapper)
+        for module in self.modules():
+            if isinstance(module, Qwen4ExpPLETable):
+                module.finalize_weights()
+        return loaded
