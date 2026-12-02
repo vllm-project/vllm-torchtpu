@@ -197,6 +197,7 @@ if TYPE_CHECKING:
     VLLM_TPU_MK_QSA_XREQ_STREAM_ROWS: int = 16
     VLLM_TPU_MK_QSA_SELECT_NVIS: int = 0
     VLLM_TPU_MK_AR_HIER_SMALL: bool = False
+    VLLM_TPU_MK_AR_FLAT_ROWS: int = 0
     VLLM_TPU_MK_EXPERT_COPIES: int = 0
     VLLM_TPU_MK_QSA_XMERGE: bool = False
     VLLM_TPU_MK_WHOLE_SKIP_IDLE: bool = False
@@ -1407,6 +1408,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (tests/megakernel/test_stream_comm.py). exos c16 env ctx 20K: b4 -29, b8 -43 us per
     # call, same output hash; b16 +44, b32 +241 (kept on hier=2).
     "VLLM_TPU_MK_AR_HIER_SMALL": env_bool("VLLM_TPU_MK_AR_HIER_SMALL"),
+    # Whole-step megakernel: buckets up to this many rows all-reduce in one round
+    # (hier=0: every rank sends its partial to the 7 others) instead of hier=1's pair
+    # round + chip round. Not bit-identical: the 8 BF16 partials add in f32 at once
+    # instead of as 4 BF16-rounded pair sums (tolerance-level change). The MTP draft
+    # kernels keep their hierarchy. tpu_bench_wholestep_call (served env, j-0be4cbc1):
+    # b4 -33 us, b8 +22 us; b16 exceeds scoped VMEM. 0: off.
+    "VLLM_TPU_MK_AR_FLAT_ROWS": env_int("VLLM_TPU_MK_AR_FLAT_ROWS", 0),
     # Whole-step megakernel MoE: each rank also holds copies of N experts of the other
     # ranks per layer (owner (r + 1 + k % 7) % 8, `default_eplb_cores`), and every layer
     # moves hit experts that have a copy from loaded to less loaded ranks (R - 1 rounds

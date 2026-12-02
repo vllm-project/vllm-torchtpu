@@ -245,7 +245,9 @@ class _WholeKind:
                 self.layout,
                 self.qsa,
                 L=self.L,
-                tiles=wholestep_tiles(B, self.kw["max_groups"]),
+                tiles=wholestep_tiles(
+                    B, self.kw["max_groups"], envs.VLLM_TPU_MK_AR_FLAT_ROWS
+                ),
                 tail=self.tail,
                 row_io=True,
                 **self.kw,
@@ -345,7 +347,9 @@ class Qwen38WholeStep(nn.Module):
             B=buckets[0],
             T=T_VERIFY,
             ctx=128,
-            tiles=wholestep_tiles(buckets[0], max_groups),
+            tiles=wholestep_tiles(
+                buckets[0], max_groups, envs.VLLM_TPU_MK_AR_FLAT_ROWS
+            ),
         )
         ops = pack_wholestep_operands(model, g, spec, ex, ids)
         if self.tail and not self.fused:  # L45 packs LAST_LAYER in the main kernel (no tail kernel)

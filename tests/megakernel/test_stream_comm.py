@@ -445,6 +445,25 @@ def test_hier1_rounded_sum_bit_identical_to_hier2(B: int):
     assert (w1[:, :, :b] != w2[:, :, :b]).any()  # hier=1's total is not pre-rounded
 
 
+def test_hier0_sum_within_bf16_of_hier1():
+    """VLLM_TPU_MK_AR_FLAT_ROWS: hier=0 adds the 8 BF16 partials in f32 at once, hier=1
+    adds 4 BF16-rounded pair sums, so `rnd(sum)` may differ by the pair rounding
+    (tolerance-level): by at most the pair and final roundings (BF16 half-ulps of the
+    partials' magnitude and of the result), and hier=0 is no farther from the exact
+    sum."""
+    B = 4
+    r0, _, b = _ring_outputs(0, B)
+    r1, _, _ = _ring_outputs(1, B)
+    shape = (8, 3) + r0.shape[2:]
+    x = 3.0 * jax.random.normal(jax.random.PRNGKey(7), shape, F32)
+    xb = np.asarray(x.astype(jnp.bfloat16), np.float64)[:, :, :b]
+    exact, mag = xb.sum(axis=0)[None], np.abs(xb).sum(axis=0)[None]
+    a, c = r0[:, :, :b].astype(np.float64), r1[:, :, :b].astype(np.float64)
+    assert (np.abs(a - c) <= 2.0**-8 * (mag + np.maximum(np.abs(a), np.abs(c)))).all()
+    assert np.abs(a - exact).mean() <= np.abs(c - exact).mean()
+    assert (a != c).any()  # the pair rounding is visible
+
+
 def test_ar_hier_small_toggle_picks_hier1_up_to_8_rows(monkeypatch):
     """VLLM_TPU_MK_AR_HIER_SMALL: whole-step buckets <= 8 rows get hier=1, larger keep hier=2;
     off leaves every bucket on hier=2."""
@@ -455,3 +474,18 @@ def test_ar_hier_small_toggle_picks_hier1_up_to_8_rows(monkeypatch):
     assert {B: wc.wholestep_tiles(B).hier for B in (4, 8, 16, 32)} == {4: 2, 8: 2, 16: 2, 32: 2}
     monkeypatch.setenv("VLLM_TPU_MK_AR_HIER_SMALL", "1")
     assert {B: wc.wholestep_tiles(B).hier for B in (4, 8, 16, 32)} == {4: 1, 8: 1, 16: 2, 32: 2}
+
+
+def test_flat_rows_picks_hier0_up_to_n_rows(monkeypatch):
+    """`wholestep_tiles(flat_rows=N)` (VLLM_TPU_MK_AR_FLAT_ROWS of the target call):
+    hier=0 up to N rows, the hierarchy above unchanged; the default (MTP draft) as
+    before."""
+    from vllm_torchtpu.megakernel_runtime import qwen38_wholestep_call as wc
+
+    monkeypatch.delenv("VLLM_TPU_MK_HIER", raising=False)
+    monkeypatch.setenv("VLLM_TPU_MK_AR_HIER_SMALL", "1")
+    buckets = (4, 8, 16, 32)
+    flat = {B: wc.wholestep_tiles(B, 0, 4).hier for B in buckets}
+    assert flat == {4: 0, 8: 1, 16: 2, 32: 2}
+    draft = {B: wc.wholestep_tiles(B).hier for B in buckets}
+    assert draft == {4: 1, 8: 1, 16: 2, 32: 2}

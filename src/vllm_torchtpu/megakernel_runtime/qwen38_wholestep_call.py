@@ -259,8 +259,10 @@ def head_segment_tiles(B: int) -> Tiles:
     return t
 
 
-def wholestep_tiles(B: int, max_groups: int = 0) -> Tiles:
-    """`_wholestep_tiles`; with main-KV DCP-2 up to 32 rows the expert ring drops one more 2 MiB
+def wholestep_tiles(B: int, max_groups: int = 0, flat_rows: int = 0) -> Tiles:
+    """`_wholestep_tiles`; `flat_rows`: one-round all-reduce (`hier=0`) up to that many
+    rows (the target call passes VLLM_TPU_MK_AR_FLAT_ROWS, the MTP draft kernels 0).
+    With main-KV DCP-2 up to 32 rows the expert ring drops one more 2 MiB
     slot: the pair exchange buffers and the doubled-head union attention put b32 (f32 state)
     over scoped VMEM (tpu_bench_wholestep_call j-677db355: CompileTimeScopedVmemOom), and the
     owned-only per-rank unions (`qu_id` / `qu_cd` / `qgu_*` x2) b16 too (served j-af65b422:
@@ -282,6 +284,8 @@ def wholestep_tiles(B: int, max_groups: int = 0) -> Tiles:
     # VLLM_TPU_MK_AR_HIER_SMALL: hier=1 up to 8 rows (exact; envs.py).
     if envs.VLLM_TPU_MK_AR_HIER_SMALL and B <= 8 and t.hier == 2:
         t = dataclasses.replace(t, hier=1)
+    if B <= flat_rows:  # hier=0 fits scoped VMEM up to 8 rows (envs.py)
+        t = dataclasses.replace(t, hier=0)
     # VLLM_TPU_MK_HIER=N (bench sweeps): override the all-reduce hierarchy.
     hier = os.environ.get("VLLM_TPU_MK_HIER", "")
     if hier:
@@ -428,7 +432,8 @@ def build_wholestep_call(
     scopes = int(os.environ.get("VLLM_TPU_MK_SCOPES", "0") or 0)
     # VLLM_TPU_MK_DEBUG_SKIP=experts,comm,...: phase ablation (benchmarks only; wrong outputs).
     skip = frozenset(x for x in os.environ.get("VLLM_TPU_MK_DEBUG_SKIP", "").split(",") if x)
-    tiles = wholestep_tiles(B, max_groups) if tiles is None else tiles
+    if tiles is None:
+        tiles = wholestep_tiles(B, max_groups, envs.VLLM_TPU_MK_AR_FLAT_ROWS)
     if row_io:
         tiles = dataclasses.replace(tiles, row_io=True)
     ex = ExecSpec(
