@@ -574,6 +574,7 @@ def _scenario(mode: str, num_chunks: int):
 
 # Eagle3Proposer's @torch.compile(backend="tpu") helpers that propose() calls.
 _COMPILED_DRAFT_HELPERS = (
+    "_async_draft_seed",
     "_draft_seed_input_ids",
     "_draft_combine_hidden_states",
     "_draft_gather_carries",
