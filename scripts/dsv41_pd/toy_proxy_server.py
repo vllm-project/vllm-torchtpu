@@ -765,6 +765,10 @@ _HIT_DIAG = (
 )
 
 _SESSION_AFFINITY_DP = int(os.environ.get("PROXY_SESSION_AFFINITY_DP", "0"))
+_PREFILL_INSTANCES = int(os.environ.get("PROXY_PREFILL_INSTANCES", "1"))
+_DECODE_INSTANCES = int(os.environ.get("PROXY_DECODE_INSTANCES", "1"))
+_DECODE_DP = int(os.environ.get("PROXY_DECODE_DP", str(_SESSION_AFFINITY_DP)))
+_SHORT_LOCAL_TOKENS = int(os.environ.get("PD_SHORT_PROMPT_LOCAL_TOKENS", "0"))
 
 
 def _dumps(obj: Any) -> bytes:
@@ -958,7 +962,7 @@ class _PrefixRouter:
 
 _PREFIX_ROUTER = (
     _PrefixRouter(
-        _SESSION_AFFINITY_DP,
+        _SESSION_AFFINITY_DP * _PREFILL_INSTANCES,
         int(os.environ.get("PROXY_PREFIX_RANK_TOKENS", "8874043")),
         float(os.environ.get("PROXY_PREFIX_MIGRATE_FACTOR", "0")),
     )
@@ -1034,7 +1038,7 @@ class _DecodeRouter:
 
 _DECODE_ROUTER = (
     _DecodeRouter(
-        _SESSION_AFFINITY_DP,
+        _DECODE_DP * _DECODE_INSTANCES,
         int(os.environ.get("PROXY_DECODE_RANK_TOKENS", "8874043")),
         int(os.environ.get("PROXY_DECODE_SLACK", "2")),
     )
@@ -1059,6 +1063,21 @@ async def _handle_completions(api: str, request: Request):
         t_request_recv_perf = time.perf_counter()
         req_data = await request.json()
         request_id = str(uuid.uuid4())
+        if _SHORT_LOCAL_TOKENS > 0:
+            _txt = _PrefixRouter._text(req_data)
+            _est = len(_txt) / _PrefixRouter.CHARS_PER_TOKEN if _txt is not None else None
+            if _est is not None and _est < _SHORT_LOCAL_TOKENS:
+                if align is not None:
+                    align.leave()
+                    align = None
+                _fw = {}
+                if (_r := request.headers.get("X-data-parallel-rank")) is not None:
+                    _fw["X-data-parallel-rank"] = _r
+                print(f"PERF PROXY short_local req_id={request_id} est_tokens={_est:.0f}", flush=True)
+                return StreamingResponse(
+                    stream_from_decode(get_next_client(request.app, "decode"), api, req_data, request_id, _fw),
+                    media_type="text/event-stream" if req_data.get("stream") else "application/json",
+                )
         # vLLM sends a request carrying X-data-parallel-rank to that DP rank of
         # the engine. Passed to both hops, so that a client can hold a request
         # to one prefill replica and one decode replica.
@@ -1077,7 +1096,7 @@ async def _handle_completions(api: str, request: Request):
         if "X-data-parallel-rank" not in forwarded and _PREFIX_ROUTER is not None:
             routed = _PREFIX_ROUTER.assign(req_data)
             if routed is not None:
-                forwarded["X-data-parallel-rank"] = str(routed[0])
+                forwarded["X-data-parallel-rank"] = str(routed[0] % _SESSION_AFFINITY_DP)
                 session_key = _session_key(req_data)
         elif "X-data-parallel-rank" not in forwarded and _SESSION_ROUTER is not None:
             if (session_key := _session_key(req_data)) is not None:
@@ -1096,7 +1115,10 @@ async def _handle_completions(api: str, request: Request):
         )
 
         # Get the next prefill client in round-robin fashion
-        prefill_client_info = get_next_client(request.app, "prefill")
+        if routed is not None and _PREFIX_ROUTER is not None and _PREFILL_INSTANCES > 1:
+            prefill_client_info = request.app.state.prefill_clients[routed[0] // _SESSION_AFFINITY_DP]
+        else:
+            prefill_client_info = get_next_client(request.app, "prefill")
         render_endpoint = _render_endpoint_for_api(api)
         if render_endpoint is not None and isinstance(req_data.get("prompt"), str):
             t_render = time.perf_counter()
@@ -1215,9 +1237,16 @@ async def _handle_completions(api: str, request: Request):
             )
             first = True
             d_forwarded, d_rank = forwarded, None
+            _d_client = decode_client_info
+            if d_hashes is None and not client_rank and _DECODE_DP != _SESSION_AFFINITY_DP:
+                # Prefill rank header (0.._SESSION_AFFINITY_DP-1) would pin wide D to its first
+                # ranks; drop it so D's DP load balancer picks.
+                d_forwarded = {k: v for k, v in forwarded.items() if k != "X-data-parallel-rank"}
             if d_hashes is not None:
                 d_rank, d_match, d_moved = _DECODE_ROUTER.assign(d_hashes)
-                d_forwarded = {**forwarded, "X-data-parallel-rank": str(d_rank)}
+                if _DECODE_INSTANCES > 1:
+                    _d_client = request.app.state.decode_clients[d_rank // _DECODE_DP]
+                d_forwarded = {**forwarded, "X-data-parallel-rank": str(d_rank % _DECODE_DP)}
                 print(
                     f"PERF PROXY decode_route req_id={request_id} rank={d_rank} "
                     f"p_rank={forwarded.get('X-data-parallel-rank')} "
@@ -1227,7 +1256,7 @@ async def _handle_completions(api: str, request: Request):
                 )
             try:
               async for chunk in stream_from_decode(
-                decode_client_info, api, req_data, request_id, d_forwarded
+                _d_client, api, req_data, request_id, d_forwarded
               ):
                   if first:
                       t_first = time.time()
