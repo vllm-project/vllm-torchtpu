@@ -681,6 +681,24 @@ def chip_catalog(chip: ChipSpec) -> dict[str, dict[str, object]]:
                 f"Whether hardware matrix units support native {dtype_label} matmul"
             ),
         )
+    for flops_key, dtype_label, flops_val in (
+        ("fp4_flops", "FP4", chip.fp4_flops),
+        ("int8_flops", "INT8", chip.int8_flops),
+        ("int4_flops", "INT4", chip.int4_flops),
+    ):
+        if flops_val > 0.0:
+            entries[flops_key] = ConstantSpec(
+                value=flops_val,
+                unit="FLOP/s",
+                scope="core",
+                kind="fact",
+                source=f"{src_prefix}: matrix-unit {dtype_label} peak compute",
+                display=format_constant_display(flops_val, "FLOP/s"),
+                description=(
+                    "Peak matrix multiply unit arithmetic throughput "
+                    f"per TensorCore in {dtype_label}"
+                ),
+            )
     return {
         entry_name: _spec_dict(constant_spec)
         for entry_name, constant_spec in entries.items()

@@ -669,6 +669,9 @@ def _candidate_matches_layout(
     return candidate.prefill_pool is None
 
 
+candidate_matches_layout = _candidate_matches_layout
+
+
 def _pool_axis_key(pool: PoolMeshPlan | None) -> _PoolAxisKey | None:
     """Return topology, instance count, and parallelism axes for peer grouping."""
     if pool is None:

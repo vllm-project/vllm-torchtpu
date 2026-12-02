@@ -30,6 +30,7 @@ from typing import Literal
 from .chips import CHIPS, ChipSpec
 from .constants import (
     BASE_DTYPE_BYTES,
+    BENIGN_HF_METADATA_KEYS,
     BF16_BYTES,
     DEFAULT_HTTP_PORT,
     DEFAULT_HTTPS_PORT,
@@ -43,17 +44,28 @@ from .constants import (
     HTTP_TIMEOUT_S,
     INT8_BYTES,
     LAYER_TYPE_MAP,
+    MULTIMODAL_KEYS,
     MXFP4_BYTES,
     NVFP4_BYTES,
     SIXTEEN_BITS,
+    SUPPORTED_MODEL_TYPES,
     WEIGHT_BLOCK_DIM_LEN,
     WEIGHT_ONLY_QUANT_METHODS,
 )
 from .geometry import (
+    KeyTracker,
+    LayerCounts,
+    ModelGeometry,
     ModelIdentity,
+    UnsupportedArchitectureError,
     _first_non_none,
+    _from_hf_config_dry_run,
+    _validate_structural_support,
+    count_layer_types,
+    from_hf_config,
     resolve_model_identity,
 )
+from .memory import ParamBreakdown, param_counts
 from .modules import Dtypes, HfConfigDiff
 
 _MIN_PRINTABLE_ASCII = 32
@@ -70,6 +82,94 @@ _STRUCTURAL_QUANT_KEYS = (
     "activation_scheme",
     "dense_dtype",
     "expert_dtype",
+)
+_KNOWN_QUANT_CFG_KEYS: frozenset[str] = frozenset(
+    {
+        "quant_method",
+        "format",
+        "fmt",
+        "quant_algo",
+        "algo",
+        "scheme",
+        "activation_scheme",
+        "dense_dtype",
+        "expert_dtype",
+        "bits",
+        "group_size",
+        "scale_bytes",
+        "scale_dtype",
+        "weight_block_size",
+        "config_groups",
+        "ignore",
+        "ignored_layers",
+        "modules_to_not_convert",
+        "kv_cache_scheme",
+        "kv_cache_dtype",
+        "kv_cache_quant_algo",
+        "quantization",
+        "weight_only",
+        "quantize_attn",
+        "quantize_aux",
+        "quantize_conv",
+        "quantize_lm_head",
+        "quantize_router",
+        "producer",
+        "act_per_tensor",
+        "weight_per_tensor",
+        "desc_act",
+        "sym",
+        "damp_percent",
+        "true_sequential",
+        "static_groups",
+        "checkpoint_format",
+        "version",
+        "quantization_version",
+    }
+)
+_KNOWN_MTP_KEYS: frozenset[str] = frozenset(
+    {
+        "num_hidden_layers",
+        "mtp_num_hidden_layers",
+        "num_nextn_predict_layers",
+        "intermediate_size",
+        "use_dedicated_embeddings",
+    }
+)
+_KNOWN_SPARSE_ATTN_KEYS: frozenset[str] = frozenset(
+    {
+        "index_n_heads",
+        "index_head_dim",
+        "index_topk",
+        "dsa_layers",
+        "indexer_layers",
+        "indexer_types",
+        "index_topk_freq",
+        "index_topk_pattern",
+        "index_skip_topk_offset",
+    }
+)
+_AUDIT_SUPPORTED_QUANT_METHODS: frozenset[str] = (
+    frozenset(
+        {
+            "fp8",
+            "fp8_block",
+            "mxfp4",
+            "nvfp4",
+            "fp4",
+            "compressed-tensors",
+            "modelopt",
+            "modelopt_fp8",
+            "modelopt_nvfp4",
+            "fbgemm_fp8",
+            "w4a8",
+            "w4a16",
+            "w8a8",
+            "w8a16",
+            "quark",
+            "torchao",
+        }
+    )
+    | WEIGHT_ONLY_QUANT_METHODS
 )
 
 
@@ -1252,12 +1352,16 @@ def _apply_tpu_serving_bound_policy(
 def dtypes_from_hf_config(
     config: Mapping[str, object],
     *,
+    tracker: KeyTracker | None = None,
     chip: ChipSpec | None = None,
     serving_bound: bool = True,
 ) -> Dtypes:
     """Derive Dtypes from HF quantization config and TPU theoretical serving bounds."""
-    text_config = _as_mapping(config.get("text_config")) or config
-    scopes = (text_config, config) if text_config is not config else (text_config,)
+    tracked_cfg: Mapping[str, object] = tracker if tracker is not None else config
+    text_config = _as_mapping(tracked_cfg.get("text_config")) or tracked_cfg
+    scopes = (
+        (text_config, tracked_cfg) if text_config is not tracked_cfg else (text_config,)
+    )
     qcfg = _as_mapping(_first_non_none(scopes, "quantization_config"))
     nested_q = _as_mapping(qcfg.get("quantization"))
     if nested_q and not qcfg.get("quant_method") and not qcfg.get("quant_algo"):
@@ -1268,14 +1372,14 @@ def dtypes_from_hf_config(
 
     num_layers = _to_int(_first_non_none(scopes, "num_hidden_layers", "num_layers"))
     base_b, _, base_name = _extract_base_and_ssm_dtypes(
-        text_config, config, has_qcfg=len(qcfg) > 0
+        text_config, tracked_cfg, has_qcfg=len(qcfg) > 0
     )
     raw_state = _extract_ssm_state_dtype(scopes)
     raw_roles = _extract_raw_role_dtypes(qcfg, base_b, base_name, num_layers=num_layers)
     if serving_bound:
         (kv_b, kv_dt, kv_src), (state_b, state_dt, state_src), diffs = (
             _apply_tpu_serving_bound_policy(
-                _classify_recurrent_family(text_config, config),
+                _classify_recurrent_family(text_config, tracked_cfg),
                 (raw_roles.kv_b, raw_roles.kv_dt, raw_roles.kv_explicit),
                 raw_state,
                 chip,
@@ -1311,4 +1415,338 @@ def dtypes_from_hf_config(
         w_mtp=raw_roles.w_mtp,
         w_mtp_dtype=raw_roles.w_mtp_dtype,
         w_mtp_scope=raw_roles.w_mtp_scope,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class ConfigAudit:
+    """Onboarding readiness and zero-drift key audit for an HF config mapping."""
+
+    onboarding_tier: Literal[
+        "tier0_ready", "tier1_config_needed", "tier2_primitive_needed"
+    ]
+    model_type: str
+    model_type_status: Literal["listed", "unlisted_blocked", "omitted"]
+    unmapped_structural_keys: tuple[str, ...]
+    ignored_non_text_keys: tuple[str, ...]
+    blocking_reasons: tuple[str, ...]
+    geometry: ModelGeometry | None
+    dtypes: Dtypes | None
+    layer_counts: LayerCounts | None
+    param_counts: ParamBreakdown | None
+
+
+def _collect_nested_unmapped_keys(scope: Mapping[str, object]) -> list[str]:
+    """Audit keys inside quantization_config, mtp, and sparse_attention dicts."""
+    qcfg = _as_mapping(scope.get("quantization_config"))
+    found = [
+        f"quantization_config.{key}" for key in qcfg if key not in _KNOWN_QUANT_CFG_KEYS
+    ]
+    nested_q = _as_mapping(qcfg.get("quantization"))
+    found.extend(
+        f"quantization_config.quantization.{key}"
+        for key in nested_q
+        if key not in _KNOWN_QUANT_CFG_KEYS
+    )
+    for section, known in (
+        ("mtp", _KNOWN_MTP_KEYS),
+        ("sparse_attention", _KNOWN_SPARSE_ATTN_KEYS),
+    ):
+        sub = _as_mapping(scope.get(section))
+        found.extend(f"{section}.{key}" for key in sub if key not in known)
+    return found
+
+
+def _collect_unmapped_structural_keys(
+    raw_cfg: Mapping[str, object],
+    consumed: frozenset[str],
+) -> tuple[str, ...]:
+    """Return sorted text-config keys omitted from both value reads and benign sets."""
+    raw_sub = _as_mapping(raw_cfg.get("text_config"))
+    unmapped: list[str] = []
+    if raw_sub:
+        unmapped.extend(
+            key
+            for key in raw_sub
+            if f"text_config.{key}" not in consumed
+            and key not in BENIGN_HF_METADATA_KEYS
+        )
+        overlap_ignored = BENIGN_HF_METADATA_KEYS | {"model_type", "architectures"}
+        for key in raw_cfg:
+            if key == "text_config" or key in MULTIMODAL_KEYS:
+                continue
+            if key in raw_sub:
+                if key not in overlap_ignored and raw_cfg[key] != raw_sub[key]:
+                    unmapped.append(key)
+                continue
+            if key not in consumed and key not in BENIGN_HF_METADATA_KEYS:
+                unmapped.append(key)
+        unmapped.extend(_collect_nested_unmapped_keys(raw_sub))
+        for nested_name in ("quantization_config", "mtp", "sparse_attention"):
+            if nested_name not in raw_sub:
+                sub_val = raw_cfg.get(nested_name)
+                if isinstance(sub_val, Mapping):
+                    unmapped.extend(
+                        _collect_nested_unmapped_keys({nested_name: sub_val})
+                    )
+    else:
+        unmapped.extend(
+            key
+            for key in raw_cfg
+            if key not in consumed
+            and key not in BENIGN_HF_METADATA_KEYS
+            and key not in MULTIMODAL_KEYS
+        )
+        unmapped.extend(_collect_nested_unmapped_keys(raw_cfg))
+    return tuple(sorted(set(unmapped)))
+
+
+def _resolve_model_type_status(
+    model_type: str,
+) -> Literal["listed", "unlisted_blocked", "omitted"]:
+    """Classify config model_type registry and allowlist status."""
+    if not model_type:
+        return "omitted"
+    if model_type in SUPPORTED_MODEL_TYPES:
+        return "listed"
+    return "unlisted_blocked"
+
+
+def _run_tracked_extraction(
+    raw_cfg: Mapping[str, object],
+    *,
+    dry_run: bool = False,
+    model_ref: str | None = None,
+    chip: ChipSpec | None = None,
+    serving_bound: bool = True,
+) -> tuple[
+    ModelGeometry,
+    Dtypes,
+    LayerCounts,
+    ParamBreakdown,
+    tuple[str, ...],
+]:
+    """Extract geometry, dtypes, counts, params, and unmapped keys under KeyTracker."""
+    tracker = KeyTracker(raw_cfg)
+    geometry = (
+        _from_hf_config_dry_run(tracker)
+        if dry_run
+        else from_hf_config(tracker, model_ref=model_ref)
+    )
+    dtypes = dtypes_from_hf_config(
+        raw_cfg,
+        tracker=tracker,
+        chip=chip,
+        serving_bound=serving_bound,
+    )
+    counts = count_layer_types(geometry)
+    params = param_counts(geometry)
+    unmapped = _collect_unmapped_structural_keys(raw_cfg, tracker.consumed_keys)
+    return geometry, dtypes, counts, params, unmapped
+
+
+def _blocked_audit(
+    tier: Literal["tier1_config_needed", "tier2_primitive_needed"],
+    model_type: str,
+    status: Literal["listed", "unlisted_blocked", "omitted"],
+    meta: tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]],
+) -> ConfigAudit:
+    """Build a failed ConfigAudit with null geometry, dtypes, and param counts."""
+    unmapped, ignored_non_text, reasons = meta
+    return ConfigAudit(
+        onboarding_tier=tier,
+        model_type=model_type,
+        model_type_status=status,
+        unmapped_structural_keys=unmapped,
+        ignored_non_text_keys=ignored_non_text,
+        blocking_reasons=reasons,
+        geometry=None,
+        dtypes=None,
+        layer_counts=None,
+        param_counts=None,
+    )
+
+
+def _extract_audit_scope(
+    config: Mapping[str, object],
+) -> tuple[Mapping[str, object], str, tuple[str, ...]]:
+    """Unwrap KeyTracker and return (raw_cfg, model_type, ignored_non_text)."""
+    raw_cfg: Mapping[str, object] = (
+        config.raw_data if isinstance(config, KeyTracker) else config
+    )
+    raw_sub = _as_mapping(raw_cfg.get("text_config"))
+    raw_text_cfg = raw_sub if raw_sub else raw_cfg
+    scopes = (raw_text_cfg, raw_cfg) if raw_text_cfg is not raw_cfg else (raw_text_cfg,)
+    model_type = str(_first_non_none(scopes, "model_type") or "").strip().lower()
+    ignored_non_text = tuple(sorted(k for k in raw_cfg if k in MULTIMODAL_KEYS))
+    return raw_cfg, model_type, ignored_non_text
+
+
+def _dry_run_blocked_audit(
+    audit_scope: tuple[Mapping[str, object], str, tuple[str, ...]],
+    gate_reason: str,
+    *,
+    chip: ChipSpec | None = None,
+    serving_bound: bool = True,
+) -> ConfigAudit:
+    """Run private dry-run key audit on a blocked config without unlocking tier0."""
+    raw_cfg, model_type, ignored_non_text = audit_scope
+    reasons = [gate_reason]
+    unmapped: tuple[str, ...] = ()
+    tier: Literal["tier1_config_needed", "tier2_primitive_needed"] = (
+        "tier1_config_needed"
+    )
+    try:
+        _, _, _, _, unmapped = _run_tracked_extraction(
+            raw_cfg, dry_run=True, chip=chip, serving_bound=serving_bound
+        )
+    except UnsupportedArchitectureError as dry_exc:
+        reasons.append(str(dry_exc))
+        tier = "tier2_primitive_needed"
+    except (ValueError, KeyError) as dry_exc:
+        reasons.append(str(dry_exc))
+    status = _resolve_model_type_status(model_type)
+    return _blocked_audit(
+        tier, model_type, status, (unmapped, ignored_non_text, tuple(reasons))
+    )
+
+
+def _finalize_tracked_audit(
+    audit_scope: tuple[Mapping[str, object], str, tuple[str, ...]],
+    model_ref: str | None,
+    *,
+    chip: ChipSpec | None = None,
+    serving_bound: bool = True,
+) -> ConfigAudit:
+    """Run tracked extraction and require zero unmapped keys for tier0_ready."""
+    raw_cfg, model_type, ignored_non_text = audit_scope
+    model_type_status = _resolve_model_type_status(model_type)
+    try:
+        geometry, dtypes, counts, params, unmapped = _run_tracked_extraction(
+            raw_cfg,
+            model_ref=model_ref,
+            chip=chip,
+            serving_bound=serving_bound,
+        )
+    except UnsupportedArchitectureError as exc:
+        return _blocked_audit(
+            "tier2_primitive_needed",
+            model_type,
+            model_type_status,
+            ((), ignored_non_text, (str(exc),)),
+        )
+    except (ValueError, KeyError) as exc:
+        reason = (
+            f"Missing required config field: {exc}"
+            if isinstance(exc, KeyError)
+            else str(exc)
+        )
+        return _blocked_audit(
+            "tier1_config_needed",
+            model_type,
+            model_type_status,
+            ((), ignored_non_text, (reason,)),
+        )
+    if unmapped:
+        return _blocked_audit(
+            "tier1_config_needed",
+            model_type,
+            model_type_status,
+            (
+                unmapped,
+                ignored_non_text,
+                (f"Unmapped structural keys require review: {list(unmapped)!r}",),
+            ),
+        )
+    return ConfigAudit(
+        onboarding_tier="tier0_ready",
+        model_type=model_type,
+        model_type_status=model_type_status,
+        unmapped_structural_keys=(),
+        ignored_non_text_keys=ignored_non_text,
+        blocking_reasons=(),
+        geometry=geometry,
+        dtypes=dtypes,
+        layer_counts=counts,
+        param_counts=params,
+    )
+
+
+def _audit_validate_quant_config(raw_cfg: Mapping[str, object]) -> str | None:
+    """Validate quantization_config mapping and quant_method strictly for audits."""
+    raw_sub = _as_mapping(raw_cfg.get("text_config"))
+    raw_qcfg: object = raw_sub.get("quantization_config") if raw_sub else None
+    if raw_qcfg is None:
+        raw_qcfg = raw_cfg.get("quantization_config")
+    if raw_qcfg is None:
+        return None
+    if not isinstance(raw_qcfg, Mapping):
+        return (
+            "Invalid quantization_config: expected a mapping object, "
+            f"got {type(raw_qcfg).__name__}"
+        )
+    q_method = raw_qcfg.get("quant_method")
+    if q_method is None:
+        nested_q = raw_qcfg.get("quantization")
+        if isinstance(nested_q, Mapping):
+            q_method = nested_q.get("quant_method")
+    if q_method is None:
+        return None
+    if not isinstance(q_method, str) or not q_method.strip():
+        return f"Invalid quantization_config quant_method {q_method!r}; fails closed"
+    norm_method = q_method.strip().lower()
+    if norm_method not in _AUDIT_SUPPORTED_QUANT_METHODS:
+        return (
+            f"Unsupported quantization_config quant_method {q_method!r}; fails closed"
+        )
+    return None
+
+
+def audit_hf_config(
+    config: Mapping[str, object],
+    *,
+    model_ref: str | None = None,
+    chip: ChipSpec | None = None,
+    serving_bound: bool = True,
+) -> ConfigAudit:
+    """Audit HF config onboarding readiness, key coverage, and parameter counts."""
+    audit_scope = _extract_audit_scope(config)
+    raw_cfg, model_type, ignored_non_text = audit_scope
+    try:
+        _validate_structural_support(raw_cfg)
+    except UnsupportedArchitectureError as exc:
+        reasons = [str(exc)]
+        if model_type and model_type not in SUPPORTED_MODEL_TYPES:
+            reasons.insert(
+                0,
+                f"Unrecognized or unsupported model_type {model_type!r}; fails closed",
+            )
+        return _blocked_audit(
+            "tier2_primitive_needed",
+            model_type,
+            _resolve_model_type_status(model_type),
+            ((), ignored_non_text, tuple(reasons)),
+        )
+    try:
+        resolve_model_identity(raw_cfg, model_ref=model_ref)
+    except UnsupportedArchitectureError as gate_exc:
+        return _dry_run_blocked_audit(
+            audit_scope,
+            str(gate_exc),
+            chip=chip,
+            serving_bound=serving_bound,
+        )
+    quant_reason = _audit_validate_quant_config(raw_cfg)
+    if quant_reason is not None:
+        return _blocked_audit(
+            "tier1_config_needed",
+            model_type,
+            _resolve_model_type_status(model_type),
+            ((), ignored_non_text, (quant_reason,)),
+        )
+    return _finalize_tracked_audit(
+        audit_scope,
+        model_ref,
+        chip=chip,
+        serving_bound=serving_bound,
     )
