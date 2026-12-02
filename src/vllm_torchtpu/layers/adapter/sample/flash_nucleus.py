@@ -121,7 +121,7 @@ def inspect_head_spec(
     shard_vocab = int(head.num_embeddings_per_partition)
     flipped = bool(getattr(head, WEIGHT_FLIPPED_ATTR, False))
     has_bias = getattr(head, "bias", None) is not None
-    head_dtype = getattr(processor, "head_dtype", None)
+    head_dtype = processor.head_dtype
     if head_dtype is None:
         dtype_compatible = (
             hidden_dtype is None
@@ -251,11 +251,13 @@ def sample_flash_nucleus_with_logprobs(
     """Runs single-pass FlashNucleus sampling and returns sampled log-probs.
 
     Returns ``(selected_tokens [B, 1] int64, sampled_logprobs [B, 1] float32)``,
-    where each log-prob equals ``log_softmax(logits / T, dim=-1)[tok]`` over
-    the full valid vocabulary (using ``T = 1.0`` for greedy rows).
+    where each log-prob equals unfiltered ``log_softmax(logits / T, dim=-1)[tok]``
+    over the full valid vocabulary (using ``T = 1.0`` for greedy rows). This
+    matches vLLM's unscaled ``raw_logprobs`` when ``T == 1.0`` or greedy.
     """
     assert spec.ops_prebuilt, (
-        "sample_flash_nucleus requires prebuilt FlashNucleus TPU custom ops"
+        "sample_flash_nucleus_with_logprobs requires prebuilt FlashNucleus "
+        "TPU custom ops"
     )
     head = cast("VocabParallelEmbedding", owner.lm_head)
     weight = cast(torch.Tensor, head.weight)

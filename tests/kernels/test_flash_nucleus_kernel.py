@@ -376,19 +376,20 @@ def test_pure_temp_tail_token_log_prob_and_fp32_logit_retention():
     ref_lp = exact_ref_log_probs(logits, np.array([1.0], np.float32), np.asarray(toks))
     np.testing.assert_allclose(np.asarray(lps), ref_lp, atol=1e-5)
 
-    # 2. keep_fp32_logits on bf16 weights skips intermediate bf16 logit truncation.
-    batch, hidden, shard_v = 4, 64, 512
+    # 2. keep_fp32_logits on bf16 weights skips intermediate bf16 logit truncation
+    # on both certified rows and a non-uniform exact fallback row (row 4).
+    batch, hidden, shard_v = 5, 64, 768
     x_bf = jnp.asarray(rng.normal(0.0, 0.5, size=(batch, hidden)), dtype=jnp.bfloat16)
     w_bf = jnp.asarray(rng.normal(0.0, 0.5, size=(shard_v, hidden)), dtype=jnp.bfloat16)
-    temps = jnp.array([0.0, 0.7, 1.0, 1.3], dtype=jnp.float32)
-    top_k = jnp.array([0, 16, 0, 0], dtype=jnp.int32)
-    top_p = jnp.array([1.0, 0.95, 1.0, 0.9], dtype=jnp.float32)
+    temps = jnp.array([0.0, 0.7, 1.0, 1.3, 0.9], dtype=jnp.float32)
+    top_k = jnp.array([0, 16, 0, 0, 600], dtype=jnp.int32)
+    top_p = jnp.array([1.0, 0.95, 1.0, 0.9, 0.95], dtype=jnp.float32)
     u = jnp.asarray(
         rng.uniform(0.0, 1.0, size=(batch, DEFAULT_K_LANE * LANE_WIDTH)), jnp.float32
     )
     seed0 = jnp.asarray(rng.integers(1, 1 << 30, size=(batch,), dtype=np.uint32))
     seed1 = jnp.asarray(rng.integers(1, 1 << 30, size=(batch,), dtype=np.uint32))
-    tok_f32, _, lp_f32 = flash_nucleus_single_shard_exact(
+    tok_f32, cert_f32, lp_f32 = flash_nucleus_single_shard_exact(
         x_bf,
         w_bf,
         temps,
@@ -404,7 +405,7 @@ def test_pure_temp_tail_token_log_prob_and_fp32_logit_retention():
         soft_cap=30.0,
         with_gumbel=True,
     )
-    tok_bf, _, lp_bf = flash_nucleus_single_shard_exact(
+    tok_bf, cert_bf, lp_bf = flash_nucleus_single_shard_exact(
         x_bf,
         w_bf,
         temps,
@@ -420,6 +421,7 @@ def test_pure_temp_tail_token_log_prob_and_fp32_logit_retention():
         soft_cap=30.0,
         with_gumbel=True,
     )
+    assert not bool(np.asarray(cert_f32)[4]) and not bool(np.asarray(cert_bf)[4])
     raw_f64 = np.asarray(x_bf, np.float64) @ np.asarray(w_bf, np.float64).T
     ref_f32_logits = (30.0 * np.tanh(raw_f64 / 30.0)) * 0.9
     np.testing.assert_allclose(
@@ -441,14 +443,18 @@ def test_pure_temp_tail_token_log_prob_and_fp32_logit_retention():
         atol=1e-5,
     )
     assert np.max(np.abs(np.asarray(lp_f32) - np.asarray(lp_bf))) > 1e-4
+    assert abs(float(np.asarray(lp_f32)[4]) - float(np.asarray(lp_bf)[4])) > 1e-4
 
-    # 3. Mixed bf16/fp32 operands preserve low fp32 mantissa bits.
+    # 3. Mixed bf16/fp32 operands match fp64 reference on CPU (TPU MXU
+    # Precision.HIGHEST mantissa preservation is tested in
+    # tests/kernels/test_flash_nucleus_pallas.py and
+    # tests/runner/test_flash_nucleus.py).
     w_f32 = jnp.asarray(
         rng.normal(0.0, 0.5, size=(shard_v, hidden))
         + rng.uniform(-1e-3, 1e-3, size=(shard_v, hidden)),
         dtype=jnp.float32,
     )
-    tok_mix, _, lp_mix = flash_nucleus_single_shard_exact(
+    tok_mix, cert_mix, lp_mix = flash_nucleus_single_shard_exact(
         x_bf,
         w_f32,
         temps,
@@ -462,6 +468,7 @@ def test_pure_temp_tail_token_log_prob_and_fp32_logit_retention():
         keep_fp32_logits=True,
         with_gumbel=True,
     )
+    assert not bool(np.asarray(cert_mix)[4])
     ref_mix = np.asarray(x_bf, np.float64) @ np.asarray(w_f32, np.float64).T
     np.testing.assert_allclose(
         np.asarray(lp_mix),

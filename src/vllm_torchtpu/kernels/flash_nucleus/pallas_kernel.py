@@ -588,7 +588,19 @@ def flash_nucleus_shard_pallas(
     dim_sem = (
         ("parallel", "arbitrary") if is_2d else ("parallel", "arbitrary", "arbitrary")
     )
-    dtype_tag = "_fp32" if jnp.dtype(out_dtype) == jnp.float32 else ""
+
+    def _dt_tag(dt: DTypeLike) -> str:
+        return "f32" if jnp.dtype(dt) == jnp.float32 else "bf16"
+
+    dtype_tag = (
+        f"_x{_dt_tag(x.dtype)}_w{_dt_tag(weight.dtype)}_o{_dt_tag(out_dtype)}"
+        if (
+            jnp.dtype(x.dtype) == jnp.float32
+            or jnp.dtype(weight.dtype) == jnp.float32
+            or jnp.dtype(out_dtype) == jnp.float32
+        )
+        else ""
+    )
     outs = pl.pallas_call(
         _kernel,
         out_shape=out_shapes,

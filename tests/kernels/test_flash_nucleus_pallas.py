@@ -331,16 +331,17 @@ def test_pallas_fp32_weights_mixed_dtypes_and_keep_fp32_logits_on_tpu(
         rng.normal(0.0, 0.4, size=(shard_v, hidden))
         + rng.uniform(-1e-3, 1e-3, size=(shard_v, hidden))
     ).astype(np.float32)
-    x_raw[9] = 0.0  # uniform logits force exact micro-batched fallback
     w_raw[valid_v:, :] = 50.0
 
     x = jnp.asarray(x_raw, dtype=x_dtype)
     w_vh = jnp.asarray(w_raw, dtype=w_dtype)
     w = w_vh.T if weight_transposed else w_vh
     temps = np.array(
-        [0.0, 0.8, 1.0, 0.9, 1.2, 0.7, 1.0, 0.85, 1.1, 1.0], dtype=np.float32
+        [0.0, 0.8, 1.0, 0.9, 1.2, 0.7, 1.0, 0.85, 1.1, 0.9], dtype=np.float32
     )
-    top_k = np.array([0, 16, 0, 0, 32, 8, 0, 0, 64, 0], dtype=np.int32)
+    # Row 9 uses top_k=600 (> 512 candidates, < valid_v) on non-uniform random
+    # logits with fp32 mantissa jitter so exact fallback precision is exercised.
+    top_k = np.array([0, 16, 0, 0, 32, 8, 0, 0, 64, 600], dtype=np.int32)
     top_p = np.array(
         [1.0, 0.95, 1.0, 0.9, 0.95, 1.0, 1.0, 0.85, 1.0, 0.95], dtype=np.float32
     )
@@ -440,8 +441,6 @@ def test_pallas_exact_sampler_dispatch_threshold_and_fallback_on_tpu(
     x_np[:2, 0] = 1.0
     w_np[12, 0] = 8.0
     w_np[260, 0] = 7.0
-    # Row 12: uniform logits force exact micro-batched fallback.
-    x_np[12] = 0.0
     w_np[valid_v:, :] = 50.0
 
     x = jnp.asarray(x_np, dtype=jnp.bfloat16)
@@ -452,6 +451,9 @@ def test_pallas_exact_sampler_dispatch_threshold_and_fallback_on_tpu(
     temps[2] = 1.0
     top_k = np.zeros((batch,), dtype=np.int32)
     top_k[3] = 16
+    # Row 12: top_k=600 (> 512 candidates, < valid_v) forces exact fallback on
+    # non-uniform logits.
+    top_k[12] = 600
     top_p = np.full((batch,), 0.95, dtype=np.float32)
     top_p[0] = 1.0
     top_p[2] = 1.0
@@ -487,18 +489,29 @@ def test_pallas_exact_sampler_dispatch_threshold_and_fallback_on_tpu(
     assert not bool(cert_np[12])
     assert np.all((toks_np >= 0) & (toks_np < valid_v))
 
-    ref_raw = np.asarray(x, dtype=np.float32) @ np.asarray(w_vh[:valid_v], np.float32).T
-    ref_logits = np.asarray(
+    ref_raw = np.asarray(x, dtype=np.float64) @ np.asarray(w_vh[:valid_v], np.float64).T
+    ref_logits_bf16 = np.asarray(
         _apply_logit_postprocess(
-            jnp.asarray(ref_raw), out_dtype=jnp.bfloat16, scale=0.9, soft_cap=30.0
+            jnp.asarray(ref_raw, jnp.float32),
+            out_dtype=jnp.bfloat16,
+            scale=0.9,
+            soft_cap=30.0,
         )
     )
-    np.testing.assert_allclose(
-        np.asarray(lps), exact_ref_log_probs(ref_logits, temps, toks_np), atol=1e-4
+    ref_logits_fp32 = (30.0 * np.tanh(ref_raw / 30.0)) * 0.9
+    # Mosaic/eager fast rows execute bf16 rounding literally; uncertified rows
+    # run inside compiled lax.cond where XLA BFloat16ConversionFolding keeps fp32.
+    expected_lps = np.where(
+        cert_np,
+        exact_ref_log_probs(ref_logits_bf16, temps, toks_np),
+        exact_ref_log_probs(ref_logits_fp32, temps, toks_np),
     )
-    support = exact_support_mask(ref_logits, temps, top_k, top_p)
+    np.testing.assert_allclose(np.asarray(lps), expected_lps, atol=1e-4)
+    support_bf16 = exact_support_mask(ref_logits_bf16, temps, top_k, top_p)
+    support_fp32 = exact_support_mask(ref_logits_fp32, temps, top_k, top_p)
     for b in range(batch):
-        assert support[b, int(toks_np[b])], f"row {b} tok {toks_np[b]} outside support"
+        sup = support_bf16 if cert_np[b] else support_fp32
+        assert sup[b, int(toks_np[b])], f"row {b} tok {toks_np[b]} outside support"
 
     # Threshold above logit_bytes -> stays on XLA without calling Pallas again.
     toks_xla, cert_xla, lps_xla = flash_nucleus_single_shard_exact(
@@ -520,12 +533,15 @@ def test_pallas_exact_sampler_dispatch_threshold_and_fallback_on_tpu(
     )
     assert calls[0] == 1
     assert int(np.asarray(toks_xla)[0]) == 12
-    assert bool(np.asarray(cert_xla)[0])
-    np.testing.assert_allclose(
-        np.asarray(lps_xla),
-        exact_ref_log_probs(ref_logits, temps, np.asarray(toks_xla)),
-        atol=1e-4,
+    cert_xla_np = np.asarray(cert_xla)
+    toks_xla_np = np.asarray(toks_xla)
+    assert bool(cert_xla_np[0])
+    expected_xla_lps = np.where(
+        cert_xla_np,
+        exact_ref_log_probs(ref_logits_bf16, temps, toks_xla_np),
+        exact_ref_log_probs(ref_logits_fp32, temps, toks_xla_np),
     )
+    np.testing.assert_allclose(np.asarray(lps_xla), expected_xla_lps, atol=1e-4)
 
     # Unaligned shard_vocab=300 with use_pallas=True falls back to XLA on TPU
     # without calling Pallas and emits a warning_once diagnostic.

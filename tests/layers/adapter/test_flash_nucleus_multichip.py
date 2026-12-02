@@ -15,8 +15,8 @@
 
 Exercises ``prebuild_for_owner`` (including ``try_build_tp_mesh`` and SPMD
 ``shard_map`` partition specs), ``flash_nucleus_tp_exact_op``, and
-``sample_flash_nucleus`` under ``torch.compile`` on a real TP=4 sharded
-``ParallelLMHead``.
+``sample_flash_nucleus_with_logprobs`` under ``torch.compile`` on a real TP=4
+sharded ``ParallelLMHead``.
 """
 
 from __future__ import annotations
@@ -39,38 +39,6 @@ ROWS = 8
 LAUNCH_TIMEOUT_SECONDS = 480
 
 
-def _exact_support_mask(
-    logits: np.ndarray,
-    temperatures: np.ndarray,
-    top_k: np.ndarray,
-    top_p: np.ndarray,
-) -> np.ndarray:
-    rows, vocab = logits.shape
-    mask = np.zeros((rows, vocab), dtype=bool)
-    for b in range(rows):
-        if temperatures[b] <= 1e-5:
-            mask[b, int(np.argmax(logits[b]))] = True
-            continue
-        z = logits[b].astype(np.float64) / float(temperatures[b])
-        keep = np.isfinite(z)
-        k = int(top_k[b])
-        if 0 < k < vocab:
-            kth = np.partition(z[keep], -k)[-k]
-            keep = keep & (z >= kth)
-        p = float(top_p[b])
-        if p < 1.0:
-            z_k = np.where(keep, z, -np.inf)
-            z_k = z_k - np.max(z_k)
-            probs = np.exp(z_k)
-            probs /= np.sum(probs)
-            order = np.argsort(-probs, kind="stable")
-            cs = np.cumsum(probs[order])
-            cut_idx = min(int(np.searchsorted(cs, p, side="left")), len(order) - 1)
-            keep = keep & (probs >= probs[order[cut_idx]] - 1e-5)
-        mask[b] = keep
-    return mask
-
-
 def _check(rank: int) -> dict:
     import torch
     from vllm.config import VllmConfig, set_current_vllm_config
@@ -78,6 +46,7 @@ def _check(rank: int) -> dict:
     from vllm.model_executor.layers.logits_processor import LogitsProcessor
     from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
 
+    from tests.kernels.test_flash_nucleus_kernel import exact_support_mask
     from vllm_torchtpu import _patch_vllm_vocab_parallel_embedding
     from vllm_torchtpu.layers.adapter.sample import flash_nucleus as flash_nucleus_ops
     from vllm_torchtpu.runner import flash_nucleus as flash_nucleus_runner
@@ -96,8 +65,6 @@ def _check(rank: int) -> dict:
     table[1030, 0] = 8.0
     table[1031, 0] = 7.0
     table[1032, 0] = 6.0
-    # Row 7: uniform logits -> triggers TP exact fallback all-gather.
-    hidden[7] = 0.0
 
     with set_current_vllm_config(VllmConfig()):
         initialize_model_parallel(tensor_model_parallel_size=WORLD_SIZE)
@@ -128,8 +95,10 @@ def _check(rank: int) -> dict:
             [[0.0], [0.8], [0.9], [0.8], [1.0], [0.7], [0.9], [1.0]],
             dtype=torch.float32,
         )
+        # Row 7 uses top_k=600 (> merged_candidates=512, < VOCAB) on non-uniform
+        # logits to exercise the TP exact fallback all-gather with real values.
         top_k = torch.tensor(
-            [[0], [3], [0], [16], [0], [8], [0], [0]], dtype=torch.int32
+            [[0], [3], [0], [16], [0], [8], [0], [600]], dtype=torch.int32
         )
         top_p = torch.tensor(
             [[1.0], [1.0], [0.95], [0.95], [1.0], [0.9], [0.85], [0.95]],
@@ -145,7 +114,7 @@ def _check(rank: int) -> dict:
         ref_logits = (
             (30.0 * torch.tanh(ref_raw / 30.0)).to(torch.bfloat16).float().numpy()
         )
-        support = _exact_support_mask(
+        support = exact_support_mask(
             ref_logits,
             temps.squeeze(-1).numpy(),
             top_k.squeeze(-1).numpy(),
@@ -253,7 +222,7 @@ def _check(rank: int) -> dict:
                 ref_logits_f32 * inv_t, dim=-1
             )
             ref_lps_f32 = [float(ref_lsm_f32[b, tok]) for b, tok in enumerate(toks_f32)]
-            sup_f32 = _exact_support_mask(
+            sup_f32 = exact_support_mask(
                 ref_logits_f32.numpy(),
                 temps.squeeze(-1).numpy(),
                 top_k.squeeze(-1).numpy(),
