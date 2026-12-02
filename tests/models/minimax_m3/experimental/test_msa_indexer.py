@@ -312,6 +312,68 @@ def test_smem_window_block_table_matches_reference_tpu(pages_per_seq):
     )
 
 
+def test_uses_defer_gates_wide_fp8_tiles():
+    """`defer` enables folded 4-bit and narrow (<= 8 row) fp8 tiles only."""
+    fp4_r, fp8_r = PAGE // 8 + 1, PAGE // 4
+    assert msa_indexer._uses_defer(True, 8, fp4_r, jnp.uint8, 128)
+    assert msa_indexer._uses_defer(True, 32, fp4_r, jnp.uint8, 128)
+    assert msa_indexer._uses_defer(True, 8, fp8_r, jnp.float8_e4m3fn, 128)
+    assert not msa_indexer._uses_defer(True, 16, fp8_r, jnp.float8_e4m3fn, 128)
+    assert not msa_indexer._uses_defer(True, 32, fp8_r, jnp.float8_e4m3fn, 128)
+    assert not msa_indexer._uses_defer(False, 8, fp4_r, jnp.uint8, 128)
+    assert not msa_indexer._uses_defer(True, 8, fp4_r, jnp.uint8, 32)
+    assert not msa_indexer._uses_defer(True, 8, PAGE // 2, jnp.bfloat16, 128)
+
+
+def _run_deferred_last_chunks(
+    cache_kind, tile_q, pages_per_step, *, interpret: bool, seed: int
+) -> None:
+    q_lens = [8, 8, 8]
+    ctx_lens = [p * PAGE - 8 for p in (200, 220, 300)]
+    index_q, cache, keys, seq_lens, tables, cu_q, num_seqs = _served_case(
+        q_lens, ctx_lens, cache_kind, seed
+    )
+    scores = block_scores(
+        index_q,
+        cache,
+        jnp.asarray(seq_lens),
+        jnp.asarray(tables.reshape(-1)),
+        jnp.asarray(cu_q),
+        jnp.int32(num_seqs),
+        folded_tile_q=tile_q,
+        small_pages_per_step=pages_per_step,
+        interpret=interpret,
+    )
+    _assert_served_matches(
+        index_q, scores, keys, seq_lens, tables, cu_q, num_seqs, cache_kind
+    )
+
+
+@pytest.mark.parametrize("cache_kind", [jnp.float8_e4m3fn, "fp4"])
+def test_deferred_last_chunks_match_reference(cache_kind):
+    """128-page decode groups defer each step's last chunk (256-page multi-chunk
+    tails run on TPU in `test_deferred_last_chunks_match_reference_tpu`)."""
+    _run_deferred_last_chunks(cache_kind, 8, 128, interpret=True, seed=11)
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize(
+    "cache_kind,tile_q,pages_per_step",
+    [
+        ("fp4", 8, 128),
+        ("fp4", 32, 256),
+        (jnp.float8_e4m3fn, 8, 256),
+        (jnp.float8_e4m3fn, 32, 128),
+    ],
+)
+def test_deferred_last_chunks_match_reference_tpu(cache_kind, tile_q, pages_per_step):
+    """Real TPU v7x execution of deferred last-chunk maxima (and gated fp8 t32)."""
+    _require_tpu_v7()
+    _run_deferred_last_chunks(
+        cache_kind, tile_q, pages_per_step, interpret=False, seed=31 + tile_q
+    )
+
+
 @pytest.mark.parametrize("kernel", ["v1", "v2", "v3"])
 @pytest.mark.parametrize("dtype", CACHE_DTYPES)
 def test_lowers_for_tpu(dtype, kernel):
