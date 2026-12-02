@@ -447,8 +447,9 @@ def reduce_scatter(
 ) -> jax.Array:
     """Reduce-scatter of bf16 x [rows, hidden] (`supported`) over the 8 ranks
     of the 1-D mesh this runs under (shard_map): mesh index i gets the sum of
-    rows block i, [rows / 8, hidden] (blocks padded to whole chunks inside). rank: this device's mesh index, int32;
-    table: `topology_table` of the mesh's devices; wire: see the module."""
+    rows block i, [rows / 8, hidden] (blocks padded to whole chunks inside).
+    rank: this device's mesh index, int32; table: `topology_table` of the
+    mesh's devices; wire: see the module."""
     rows, hidden = x.shape
     block = rows // N_DEVICES
     padded = padded_block(rows, chunk)
