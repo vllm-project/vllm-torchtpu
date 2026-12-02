@@ -91,6 +91,55 @@ def _with_ecopy(smalls, off, g, R, tp):
     return jax.device_put(jnp.asarray(host), tp)
 
 
+# VLLM_TPU_MK_DENSE_FP8 weight -> its per-column scale small (`wholestep_spec(dense_fp8=True)`)
+_DENSE_SCALES = {"lin_in": "in_s", "lin_out": "out_s", "sh13": "sh13_s", "sh2": "sh2_s",
+                 "qkvg": "qkvg_s", "idx_w": "idx_w_s", "o_proj": "o_proj_s"}
+
+
+def _dense_fp8_from_base(base, pb, pd, wsh, L, att_every, R):
+    """`--dense-from-base`: the dense-FP8 kernel's weights and smalls from the BF16
+    kernel's random operands `base` (name -> global array), so both arms compute the same
+    layer math up to FP8 rounding (same routing): each FP8 weight is the BF16 one
+    quantized per column; its scale multiplies the base scale small (ones-semantics
+    fields `in_s` / `out_s` / `sh13_s` / `sh2_s`) or fills the new `<weight>_s` field."""
+    att = [j for j in range(L) if j % att_every == 0]
+    rows = {"qkvg": att, "idx_w": att, "o_proj": att, "sh13": list(range(L)),
+            "sh2": list(range(L)), "lin_in": [j for j in range(L) if j % att_every],
+            "lin_out": [j for j in range(L) if j % att_every]}
+    out, scales = dict(base), {}
+    for n, sname in _DENSE_SCALES.items():
+        if n not in pd.weight_decls or pd.weight_decls[n].dtype != jnp.float8_e4m3fn:
+            continue
+        K = pb.weight_decls[n].K
+        w = base[n]
+        w = w.reshape(w.shape[0], -1, w.shape[-1])[:, :K].astype(jnp.float32)
+        amax = jnp.max(jnp.abs(w), axis=1)
+        sc = jnp.where(amax > 0, amax / 448.0, 1.0)
+        q = (w / sc[:, None, :]).astype(jnp.float8_e4m3fn)
+        shp = wsh[n][0]
+        q = jnp.pad(q, ((0, 0), (0, shp[1] * shp[2] - K), (0, 0)))
+        out[n] = q.reshape((w.shape[0],) + tuple(shp[1:]))
+        scales[sname] = (np.asarray(jax.device_get(sc)), rows[n])
+    sb = np.asarray(jax.device_get(base["smalls"]))
+    sd = np.zeros(sb.shape[:2] + (pd.smalls_width,), np.float32)
+    for f, (o, wdt) in pd.smalls_layout.items():
+        if f in pb.smalls_layout:
+            ob = pb.smalls_layout[f][0]
+            sd[:, :, o : o + wdt] = sb[:, :, ob : ob + wdt]
+        elif f not in scales:
+            raise KeyError(f"dense-FP8 small {f} has no base field and no scale")
+        if f in scales:
+            sc, js = scales[f]
+            n_l = len(js)
+            for r in range(R):
+                for i, j in enumerate(js):
+                    v = sc[r * n_l + i]
+                    cur = sd[r * L + j, 0, o : o + v.size]
+                    sd[r * L + j, 0, o : o + v.size] = (cur if f in pb.smalls_layout else 1.0) * v
+    out["smalls"] = jax.device_put(jnp.asarray(sd), base["smalls"].sharding)
+    return out
+
+
 def _true_copies(ws, at, g, R, L, mesh):
     """`ws` with the copy operands (`e13x`, `e2x`, `esx`) holding the experts the ecopy
     table places in them (`default_eplb_cores`: slot k of layer l = local expert
@@ -174,6 +223,9 @@ def main():
     ap.add_argument("--true-copies", action="store_true",
                     help="with VLLM_TPU_MK_EXPERT_COPIES and --same-ranks: the copy operands "
                     "hold the experts the ecopy table places in them (numerics arms)")
+    ap.add_argument("--dense-from-base", action="store_true",
+                    help="with VLLM_TPU_MK_DENSE_FP8: draw the BF16 kernel's random operands and "
+                    "quantize them (same layer math as the BF16 arm up to FP8 rounding)")
     ap.add_argument("--save-res", default="",
                     help="directory: save the first call's residual output per bucket (b<B>.npy)")
     ap.add_argument("--fill-keys", action="store_true",
@@ -297,35 +349,42 @@ def main():
                 norm_eps=1e-6, rotary_dim=64, tail=a.tail,
                 stack_rows=tuple(int(r) for r in order),
             )
-        spec = wholestep_spec(
-            g,
-            R,
-            L=L,
-            first="qsa",
-            pool_gdn=True,
-            qsa=dict(budget=a.budget),
-            step=True,
-            indexed=dict(
-                max_groups=a.max_groups,
-                pages_per_seq=pps,
-                carrier="fp8",
-                n_layers=n_att,
-                **indexed_options(B),
-            ),
-            hc_fp8=envs.VLLM_TPU_MK_HC_FP8,
-            dense_fp8=envs.VLLM_TPU_MK_DENSE_FP8,
-            expert_slots=wsc.expert_slots(g, R),
-        )
-        ex = ExecSpec(R=R, B=B, T=4, ctx=128, tiles=segment_tiles(B))
-        specs = [spec]
-        if a.tail:
-            specs.append(wholestep_spec(
-                g, R, L=1, first="qsa", pool_gdn=True, qsa=dict(budget=a.budget), step=True,
-                indexed=dict(max_groups=a.max_groups, pages_per_seq=pps, carrier="fp8",
-                             n_layers=1, **indexed_options(B)),
+        def make_specs(dense_fp8, B=B):
+            out = [wholestep_spec(
+                g,
+                R,
+                L=L,
+                first="qsa",
+                pool_gdn=True,
+                qsa=dict(budget=a.budget),
+                step=True,
+                indexed=dict(
+                    max_groups=a.max_groups,
+                    pages_per_seq=pps,
+                    carrier="fp8",
+                    n_layers=n_att,
+                    **indexed_options(B),
+                ),
                 hc_fp8=envs.VLLM_TPU_MK_HC_FP8,
-                dense_fp8=envs.VLLM_TPU_MK_DENSE_FP8,
-            ))
+                dense_fp8=dense_fp8,
+                expert_slots=wsc.expert_slots(g, R),
+            )]
+            if a.tail:
+                out.append(wholestep_spec(
+                    g, R, L=1, first="qsa", pool_gdn=True, qsa=dict(budget=a.budget), step=True,
+                    indexed=dict(max_groups=a.max_groups, pages_per_seq=pps, carrier="fp8",
+                                 n_layers=1, **indexed_options(B)),
+                    hc_fp8=envs.VLLM_TPU_MK_HC_FP8,
+                    dense_fp8=dense_fp8,
+                ))
+            return out
+
+        ex = ExecSpec(R=R, B=B, T=4, ctx=128, tiles=segment_tiles(B))
+        specs = make_specs(envs.VLLM_TPU_MK_DENSE_FP8)
+        # Traced / AOT runs keep the FP8 plan's avals (nothing to convert there).
+        from_base = (a.dense_from_base and envs.VLLM_TPU_MK_DENSE_FP8
+                     and not (a.trace_only or a.aot))
+        base_specs = make_specs(False) if from_base else specs
         key = jax.random.PRNGKey(0)
 
         def rnd(shape, dtype):
@@ -348,9 +407,14 @@ def main():
 
         ws = []
         first_idx: dict[str, int] = {}
-        for sp in specs:
+        for sp, sp_b in zip(specs, base_specs):
             _, info = kernel.make_step(mesh, sp, ex)
             p, wsh = info["plan"], info["wshape"]
+            if from_base:  # draw with the BF16 spec's plan, convert below
+                pd, wsh_d = p, wsh
+                _, info = kernel.make_step(mesh, sp_b, ex)
+                p, wsh = info["plan"], info["wshape"]
+                w0 = len(ws)
             for n in p.w_names:
                 first_idx.setdefault(n, len(ws))
                 s = wsh[n]
@@ -371,6 +435,14 @@ def main():
                 if n == "smalls" and "ecopy" in p.smalls_layout and real:
                     off = p.smalls_layout["ecopy"][0]
                     ws[-1] = _with_ecopy(ws[-1], off, g, R, tp)
+            if from_base:
+                names = [n for n in p.w_names if not kernel.is_tupled_weight(wsh[n])]
+                idx = {n: w0 + sum(len(wsh[m]) if kernel.is_tupled_weight(wsh[m]) else 1
+                                   for m in p.w_names[: p.w_names.index(n)]) for n in names}
+                conv = _dense_fp8_from_base({n: ws[i] for n, i in idx.items()}, p, pd,
+                                            wsh_d, sp.config.L, g.att_every, R)
+                for n, i in idx.items():
+                    ws[i] = conv[n]
         if a.true_copies and "e13x" in first_idx and not (a.trace_only or a.aot):
             ws = _true_copies(ws, first_idx, g, R, L, mesh)
         rng = np.random.default_rng(0)
