@@ -133,6 +133,8 @@ if TYPE_CHECKING:
     TPU_MOE_TP_DECODE_SPLIT_META: bool = True
     TPU_MOE_TP_DECODE_SHARED_META: bool = True
     TPU_MOE_TP_DECODE_AG_PAIRS: int = 0
+    TPU_MOE_TP_DECODE_AR_FAST_PAIRS: bool = False
+    TPU_MOE_TP_DECODE_AR_FAST_PAIRS_HALVES: bool = False
     TPU_MOE_TP_DECODE_EXCHANGE_PIECES: int = 0
     TPU_MOE_TP_DECODE_PAD_ROWS: bool = False
     RAGGED_GATHER_REDUCE_VERSION: str = "v2"
@@ -1454,6 +1456,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # same. Needs mesh indices 2i and 2i + 1 on one chip (checked at arming).
     # Kernel names gain -pairs_<rows>.
     "TPU_MOE_TP_DECODE_AG_PAIRS": env_nonnegative_int("TPU_MOE_TP_DECODE_AG_PAIRS", 0),
+    # moe_tp_decode: pipelined 2-stage chip-paired bf16 RS + AG from 32 rows
+    # (2 * tile_rows).
+    "TPU_MOE_TP_DECODE_AR_FAST_PAIRS": env_bool(
+        "TPU_MOE_TP_DECODE_AR_FAST_PAIRS", default=False
+    ),
+    # With AR_FAST_PAIRS: pipeline two lane-aligned chunk halves across RS and
+    # AG (0-ULP; falls back to one chunk when lane_groups is odd or < 2).
+    "TPU_MOE_TP_DECODE_AR_FAST_PAIRS_HALVES": env_bool(
+        "TPU_MOE_TP_DECODE_AR_FAST_PAIRS_HALVES", default=False
+    ),
     # moe_tp_decode: the in-kernel all-reduce's trim and full paths that
     # exchange at least this many rows (0: none) exchange each column chunk
     # in lane-group pieces (3 at hidden 6144 over 16 ranks):
