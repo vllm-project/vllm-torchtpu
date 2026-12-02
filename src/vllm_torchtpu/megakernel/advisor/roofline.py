@@ -2285,6 +2285,7 @@ def _build_scope_estimate(
         reason=vmem_budget.reason,
         ops_per_step=vmem_budget.ops_per_step,
         vmem_static_mib=round(vmem_budget.static_vmem_bytes / (1 << 20), 3),
+        vmem_dynamic_mib=round(vmem_budget.dynamic_vmem_bytes / (1 << 20), 3),
         max_vmem_tokens=vmem_budget.max_vmem_tokens,
         num_vmem_splits=vmem_budget.num_vmem_splits,
         step_weight_gb=round(raw.step_weight_bytes / 1e9, 4),
@@ -2446,6 +2447,7 @@ def _evaluate_whole_step_microbatched(
         replace(
             combined,
             vmem_static_mib=full_est.vmem_static_mib,
+            vmem_dynamic_mib=full_est.vmem_dynamic_mib,
             vmem_min_static_mib=full_est.vmem_min_static_mib,
         ),
         full_calls * full_step_us + rest_step_us + step_head_us,

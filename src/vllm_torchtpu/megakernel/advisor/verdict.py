@@ -2762,6 +2762,7 @@ def _assemble_advisor_report(inputs: _EvalInputs) -> AdvisorReport:
         core_ready=core_ready,
         core_ready_scope=bundle.core_ready_scope,
         step_floor_kind=step_floor_kind,
+        microbatches=inputs.effective_workload.microbatches,
         measurements_source=format_measurements_source(inputs.measurements_data),
     )
 
