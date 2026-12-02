@@ -16,8 +16,9 @@
 Import-free (the model directory contract): `register()` names the model,
 the DSpark draft and the runner subclass by their "module:Class" paths, and
 its config hook imports the experimental tier only when vLLM calls it. The
-registrations that need model code (quant config, DCP across KV heads) run
-from that hook and from the runner (`experimental.hooks.register_runtime`).
+registrations that need model code (quant config) run from that hook and from
+the runner (`experimental.hooks.register_runtime`); DCP across KV heads is
+also registered here, framework-free, so the EngineCore sees it.
 """
 
 ARCHITECTURES = (
@@ -45,6 +46,7 @@ def register() -> None:
         VerifyAndUpdateConfig,
     )
 
+    from vllm_torchtpu.distributed import dcp_architectures
     from vllm_torchtpu.kv_cache_dtypes import register_model_kv_cache_dtype
     from vllm_torchtpu.runner.model_runner_registry import register_model_runner
 
@@ -72,6 +74,10 @@ def register() -> None:
         MODELS_CONFIG_MAP[arch] = TPUMiniMaxM3ConfigHook
     ModelRegistry.register_model(_DSPARK_ARCHITECTURE, _DSPARK_MODEL)
     register_model_runner(_RUNNER, *ARCHITECTURES)
+    # DCP up to the TP size (a wide group stores several KV heads per rank).
+    # At plugin load, not only from the config hook: the EngineCore rebuilds
+    # VllmConfig, and so reruns vLLM's DCP check, without running the hook.
+    dcp_architectures.register(*ARCHITECTURES)
     # 4-bit MSA caches (experimental kernels/msa_fp4); the DSpark draft's plain
     # attention caches store fp8.
     register_model_kv_cache_dtype(
