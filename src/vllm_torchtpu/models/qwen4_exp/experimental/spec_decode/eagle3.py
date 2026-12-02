@@ -159,7 +159,7 @@ def _async_draft_seed_impl(
     INVALID_TOKEN_ID); `num_draft` the per-row draft counts (>= width rows);
     `query_start_loc` the chunk's query starts, whose ends may cover fewer
     than `width` rows (the rows past them take the last end); `num_reqs` a
-    0-d int64 tensor, so it enters as a value, not a shape. Returns
+    0-d integer tensor, so it enters as a value, not a shape. Returns
     `(last_token_indices int64, next_token_ids int32, num_rejected int32)`,
     all `[width]`; padding rows repeat the last real request's seed position
     and token and report no rejections.
@@ -169,22 +169,41 @@ def _async_draft_seed_impl(
     and -1 elsewhere. It replaces the sampled token before the padding rows
     copy the last real request, as the eager path does.
     """
+    last_token_indices, next_token_ids, num_rejected = _async_draft_seed_i32(
+        next_tokens, num_draft, query_start_loc, num_reqs, seed_override
+    )
+    return last_token_indices.to(torch.int64), next_token_ids, num_rejected
+
+
+def _async_draft_seed_i32(
+    next_tokens: torch.Tensor,
+    num_draft: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    num_reqs: torch.Tensor,
+    seed_override: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """`_async_draft_seed_impl` with every position and count in int32,
+    `last_token_indices` included (int64 compiles to paired 32-bit ops on the
+    TPU; positions and counts fit int32)."""
     width = next_tokens.shape[0]
-    num_valid = (next_tokens != INVALID_TOKEN_ID).sum(dim=1).clamp(min=1)
+    num_valid = (
+        (next_tokens != INVALID_TOKEN_ID).sum(dim=1, dtype=torch.int32).clamp(min=1)
+    )
     next_token_ids = (
         next_tokens.gather(1, (num_valid - 1).unsqueeze(1)).squeeze(1).to(torch.int32)
     )
-    num_draft = num_draft[:width].to(torch.int64)
+    num_draft = num_draft[:width].to(torch.int32)
     accepted_drafts = torch.minimum((num_valid - 1).clamp(min=0), num_draft)
-    num_rejected = (num_draft - accepted_drafts).to(torch.int32)
-    qsl_end = query_start_loc[1 : width + 1].to(torch.int64)
+    num_rejected = num_draft - accepted_drafts
+    qsl_end = query_start_loc[1 : width + 1].to(torch.int32)
     if qsl_end.shape[0] < width:
         qsl_end = torch.cat([qsl_end, qsl_end[-1:].expand(width - qsl_end.shape[0])])
-    last_token_indices = qsl_end - 1 - num_rejected.to(torch.int64)
+    last_token_indices = qsl_end - 1 - num_rejected
     if seed_override is not None:
         seed_override = seed_override[:width].to(torch.int32)
         next_token_ids = torch.where(seed_override >= 0, seed_override, next_token_ids)
-    valid = torch.arange(width, device=next_tokens.device) < num_reqs
+    num_reqs = num_reqs.to(torch.int32)
+    valid = torch.arange(width, dtype=torch.int32, device=next_tokens.device) < num_reqs
     last = (num_reqs - 1).view(1)
     last_token_indices = torch.where(
         valid, last_token_indices, last_token_indices.index_select(0, last)
@@ -215,7 +234,7 @@ def _async_seed_inputs_impl(
     `(draft_input_ids, gather_indices [p], num_rejected)`; with `num_rows`
     (the chunk's request capacity) also step 0's `draft_rows` and the
     loop's padded rejected counts, so neither is padded eagerly."""
-    last_token_indices, next_token_ids, num_rejected = _async_draft_seed_impl(
+    last_token_indices, next_token_ids, num_rejected = _async_draft_seed_i32(
         next_tokens, num_draft, query_start_loc, num_reqs, seed_override
     )
     shifted = input_ids
@@ -224,7 +243,7 @@ def _async_seed_inputs_impl(
     draft_input_ids = shifted.index_put(
         (last_token_indices,), next_token_ids.to(input_ids.dtype)
     )
-    gather_indices = _maybe_pad_dim0(last_token_indices[:p], p)
+    gather_indices = _maybe_pad_dim0(last_token_indices[:p].to(torch.int64), p)
     if not num_rows:
         return draft_input_ids, gather_indices, num_rejected
     # Eagle3Proposer._padded_draft_rows and the loop's rejected-count pad.
