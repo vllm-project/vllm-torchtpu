@@ -45,6 +45,8 @@ _PIECES_ENV = {
     "TPU_MINIMAX_M3_SP_DENSE_FFN_PER_PIECE": False,
     "TPU_MINIMAX_M3_SP_E4M3_SHARED": False,
     "TPU_MINIMAX_M3_SP_ATTN_PIECES": False,
+    "TPU_MINIMAX_M3_FFN_AG_PIECES": 1,
+    "TPU_MINIMAX_M3_FFN_AG_PIECES_MIN_TOKENS": 8192,
 }
 
 
@@ -572,3 +574,111 @@ def test_piece_traces_keep_the_signature(monkeypatch):
     assert on == off
     assert len({on[t] for t in _SMALL}) == 1
     assert len({on[t] for t in _SP_ONLY + _LARGE}) == 1
+
+
+# ------------------------------------------------------------ FFN AG pieces
+def _ag_pieces(n=2):
+    return dict(
+        TPU_MINIMAX_M3_FFN_AG_PIECES=n,
+        TPU_MINIMAX_M3_FFN_AG_PIECES_MIN_TOKENS=BIG_T,
+    )
+
+
+@pytest.mark.parametrize("name", list(_ATTN_CONFIGS))
+def test_ffn_ag_pieces_close(tp, monkeypatch, piece_attn, name):
+    """Both gathers in two pieces and every FFN (MoE included) once per
+    piece: the same result up to the per-piece router/combine roundings;
+    one more reduce-scatter per layer, no all-reduce."""
+    cfg = dict(_ATTN_CONFIGS[name])
+    want, calls1, _ = _run(tp, monkeypatch, **cfg)
+    outs, calls2, models = _run(tp, monkeypatch, **cfg, **_ag_pieces())
+    for got, ref in zip(outs, want):
+        torch.testing.assert_close(got[0], ref[0], rtol=2e-2, atol=2e-2)
+        for a, b in zip(got[1], ref[1]):
+            torch.testing.assert_close(a, b, rtol=2e-2, atol=2e-2)
+    base._flags_restored(models)
+    assert calls2.count("rs") == calls1.count("rs") + 4
+    assert "ar" not in calls2
+
+
+def test_ffn_ag_pieces_moe_per_piece(tp, monkeypatch, piece_attn):
+    """The MoE runs once per gathered piece, on that piece's e4m3 rows."""
+    seen = []
+    forward = base.MiniMaxM3MoE.forward
+
+    def spy(self, x):
+        seen.append(x)
+        return forward(self, x)
+
+    monkeypatch.setattr(base.MiniMaxM3MoE, "forward", spy)
+    _run(tp, monkeypatch, **base._TARGET)
+    one = len(seen)
+    seen.clear()
+    _run(tp, monkeypatch, **base._TARGET, **_ag_pieces())
+    assert one and len(seen) == 2 * one
+    assert all(isinstance(x, tuple) for x in seen)
+    assert all(x[0].shape[0] == BIG_T // 2 for x in seen)
+
+
+def test_ffn_ag_pieces_also_pieces_attention(tp, monkeypatch, piece_attn):
+    """The attention input is gathered in the same pieces (as
+    TPU_MINIMAX_M3_SP_ATTN_PIECES): the same calls as FFN pieces + ATTN pieces
+    + dense FFN per piece, with the MoE per piece on top."""
+    _, ref, _ = _run(
+        tp,
+        monkeypatch,
+        **base._TARGET,
+        **_pieces(TPU_MINIMAX_M3_SP_ATTN_PIECES=True, TPU_MINIMAX_M3_SP_DENSE_FFN_PER_PIECE=True),
+    )
+    _, calls, _ = _run(tp, monkeypatch, **base._TARGET, **_ag_pieces())
+    assert sorted(set(calls)) == sorted(set(ref))
+    assert calls.count("rs") == ref.count("rs")
+    assert [c for c in calls if c != "rs"] == [c for c in ref if c != "rs"]
+
+
+def test_ffn_ag_pieces_off_below_min_tokens(tp, monkeypatch, piece_attn):
+    _, calls1, _ = _run(tp, monkeypatch, **base._TARGET)
+    _, calls2, _ = _run(
+        tp,
+        monkeypatch,
+        **base._TARGET,
+        TPU_MINIMAX_M3_FFN_AG_PIECES=2,
+        TPU_MINIMAX_M3_FFN_AG_PIECES_MIN_TOKENS=BIG_T + 1,
+        TPU_MINIMAX_M3_SP_FFN_PIECES_MIN_TOKENS=BIG_T,
+    )
+    assert calls2 == calls1
+
+
+def test_ffn_ag_pieces_gate():
+    f = mm._ffn_pieces
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(envs, "TPU_MINIMAX_M3_SP_FFN_PIECES", 1, raising=False)
+        mp.setattr(envs, "TPU_MINIMAX_M3_FFN_AG_PIECES", 2, raising=False)
+        mp.setattr(envs, "TPU_MINIMAX_M3_SP_FFN_PIECES_MIN_TOKENS", 4096, raising=False)
+        mp.setattr(envs, "TPU_MINIMAX_M3_FFN_AG_PIECES_MIN_TOKENS", 8192, raising=False)
+        assert mm._ag_pieces_on() and f(1024, 8) == 2
+        assert f(512, 8) == 1  # 4096 tokens: below its own minimum
+        mp.setattr(envs, "TPU_MINIMAX_M3_FFN_AG_PIECES", 1, raising=False)
+        assert not mm._ag_pieces_on() and f(1024, 8) == 1
+
+
+_AG_JOB = dict(
+    base._TARGET,
+    TPU_MINIMAX_M3_SP_MIN_TOKENS=1024,
+    TPU_MINIMAX_M3_FFN_AG_PIECES=2,
+    TPU_MINIMAX_M3_FFN_AG_PIECES_MIN_TOKENS=8192,
+)
+
+
+def test_ffn_ag_piece_traces_keep_the_signature(monkeypatch):
+    """TPU_MINIMAX_M3_FFN_AG_PIECES=2 (c48 flags, pieces from 8192 tokens):
+    every trace keeps the inputs of the trace with the flag off, so
+    shape_variants can hand a bucket between traces; it engages at 8192 and
+    16384 only (more nodes there, identical traces below)."""
+    sizes = _SMALL + _SP_ONLY + [4096] + _LARGE
+    on = _signatures(monkeypatch, sizes, **_AG_JOB)
+    nodes_on = dict(NODES)
+    off = _signatures(monkeypatch, sizes, **dict(_AG_JOB, TPU_MINIMAX_M3_FFN_AG_PIECES=1))
+    assert all(nodes_on[t] == NODES[t] for t in _SMALL + _SP_ONLY + [4096])
+    assert all(nodes_on[t] > NODES[t] for t in _LARGE)
+    assert on == off

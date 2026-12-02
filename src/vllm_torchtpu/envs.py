@@ -111,6 +111,8 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_SP_FFN_GATHER_PIECES: bool = True
     TPU_MINIMAX_M3_SP_DENSE_FFN_PER_PIECE: bool = False
     TPU_MINIMAX_M3_SP_ATTN_PIECES: bool = False
+    TPU_MINIMAX_M3_FFN_AG_PIECES: int = 1
+    TPU_MINIMAX_M3_FFN_AG_PIECES_MIN_TOKENS: int = 8192
     TPU_MOE_DENSE_FP4_MAX_TOKENS: int = 16
     TPU_MOE_DENSE_FP4_SPARSE_MAX_TOKENS: int = 0
     FUSED_MOE_DECODE_KERNEL: bool = False
@@ -1056,6 +1058,22 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # projection run per piece. Row-local math only: same bits.
     "TPU_MINIMAX_M3_SP_ATTN_PIECES": env_bool(
         "TPU_MINIMAX_M3_SP_ATTN_PIECES", default=False
+    ),
+    # SP steps of at least TPU_MINIMAX_M3_FFN_AG_PIECES_MIN_TOKENS tokens (8192:
+    # smaller steps would reduce-scatter pieces below
+    # TPU_MINIMAX_M3_SP_QRS_MIN_TOKENS, i.e. through XLA's reduce-scatter): gather
+    # both the attention and the FFN input in this many row pieces and run
+    # every FFN, MoE included, once per gathered piece with its own
+    # reduce-scatter. A piece's routed experts then run while the next
+    # piece's all-gather (SparseCore) is in flight, and the next layer's
+    # attention gather of piece 0 runs under the last piece's experts.
+    # Router logits and the combine are computed per piece: near-exact, not
+    # the same bits as one pass. Overrides TPU_MINIMAX_M3_SP_FFN_PIECES. 1 = off.
+    "TPU_MINIMAX_M3_FFN_AG_PIECES": env_nonnegative_int(
+        "TPU_MINIMAX_M3_FFN_AG_PIECES", 1
+    ),
+    "TPU_MINIMAX_M3_FFN_AG_PIECES_MIN_TOKENS": env_nonnegative_int(
+        "TPU_MINIMAX_M3_FFN_AG_PIECES_MIN_TOKENS", 8192
     ),
     # "full" SP: instead of reduce-scattering o_proj's per-rank partial sums
     # (bf16 [T, hidden]), all-to-all the attention output (bf16 [T, heads/TP x
