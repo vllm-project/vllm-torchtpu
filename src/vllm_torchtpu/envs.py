@@ -208,6 +208,7 @@ if TYPE_CHECKING:
     TPU_PRECOMPILE_PEER_REPLAY: bool = False
     TPU_PRECOMPILE_PEER_WAIT_S: float = 600.0
     TPU_PRECOMPILE_TRACE_FIRST: bool = False
+    TPU_SHAPE_VARIANTS_STRICT_KEY: bool = False
     TPU_STREAMIDX_CHUNK_TOKENS: int | None = None
     TPU_SPEC_STATIC_VERIFY: bool = True
     TPU_SPEC_SYNTHETIC_ONE_ROW_VERIFY: bool = True
@@ -1706,6 +1707,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # before the next group is even traced, so the groups run one after
     # another and most ranks wait. Needs TPU_PARALLEL_PRECOMPILE.
     "TPU_PRECOMPILE_TRACE_FIRST": env_bool("TPU_PRECOMPILE_TRACE_FIRST", default=False),
+    # Shape-specialized warmup (compilation/shape_variants.py): hand a bucket
+    # from one trace to another only when their subgraph input lists match on
+    # dtype, shape, order, aliasing and parameter identity, not on dtype and
+    # shape alone. A trace whose list differs compiles the bucket itself when its
+    # guards accept it (one more executable for that bucket), and otherwise
+    # fails at warmup naming the first differing input. Off: today's check.
+    "TPU_SHAPE_VARIANTS_STRICT_KEY": env_bool(
+        "TPU_SHAPE_VARIANTS_STRICT_KEY", default=False
+    ),
     # Token-axis chunk size for the GLM-5.2 / DSv4 StreamIndex top-k kernel.
     # Cutting the flat token axis into `chunk_tokens`-sized pieces lets each
     # chunk's SparseCore top-k overlap the next chunk's TensorCore scoring.

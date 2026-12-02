@@ -692,3 +692,152 @@ def test_precompile_backbone_trace_first_env_guards(
         else:
             assert dummy_runs == [16, 32]
             assert compiled_batches == []
+
+
+# ---------------------------------------------------------------------------
+# TPU_SHAPE_VARIANTS_STRICT_KEY
+# ---------------------------------------------------------------------------
+
+# Which structure the next trace of OrderFlipModel takes. A Python value read
+# while tracing, as a functools-cached tensor or a kernel flag decided per
+# trace is: the guard on it is dropped, so nothing but the inputs show it.
+FLIP = {"first": True}
+
+
+@support_torch_compile(dynamic_arg_dims={"x": 0})
+class OrderFlipModel(nn.Module):
+    """The first trace waves by token count and reads `scale` before `keep`;
+    every later one is flat (serves every bucket) and reads them the other way.
+    So a later trace accepts the buckets the first built, with its subgraph's
+    inputs in another order."""
+
+    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+        super().__init__()
+        self.register_buffer("scale", torch.ones(HIDDEN))
+        self.register_buffer("keep", torch.ones(HIDDEN, dtype=torch.bool))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if FLIP["first"]:
+            x = x * self.scale
+            waves = (x.shape[0] + 2047) // 2048
+            x = torch.cat([WAVE(chunk) for chunk in torch.chunk(x, waves)])
+            return x.masked_fill(~self.keep, 0.0)
+        x = x.masked_fill(~self.keep, 0.0)
+        return WAVE(x * self.scale)
+
+
+def warm_flip(model, config, buckets=BUCKETS) -> int:
+    """warm(), with every trace after the first taking the flat structure."""
+    FLIP["first"] = True
+    retraces = 0
+    with set_current_vllm_config(config), shape_variants.warmup() as tracked:
+        for num_tokens in buckets:
+            if tracked.needs_retrace(num_tokens):
+                FLIP["first"] = False
+                shape_variants.retrace(model, config)
+                retraces += 1
+            run(model, config, num_tokens)
+    return retraces
+
+
+def _strict_off_still_raises(cache_root):
+    config, _ = prepare(cache_root)
+    with pytest.raises(Exception, match="compiled by another trace"):
+        warm_flip(build(OrderFlipModel, config), config)
+
+
+def test_strict_key_off_keeps_todays_error(tmp_path):
+    in_child(partial(_strict_off_still_raises, str(tmp_path)))
+
+
+def _strict_compiles_a_variant(cache_root):
+    os.environ["TPU_SHAPE_VARIANTS_STRICT_KEY"] = "1"
+    config, backend = prepare(cache_root)
+    starts = count_starts()
+    model = build(OrderFlipModel, config)
+    assert warm_flip(model, config) == 1
+    # The second trace compiles its own 16 and 2048 instead of failing on the
+    # first trace's: two more executables, one per differing bucket.
+    assert backend.compiled == [(16, 1), (2048, 1), (16, 1), (2048, 1), (4096, 1)]
+    CALLS.clear()
+    for num_tokens in BUCKETS:
+        assert run(model, config, num_tokens).shape[0] == num_tokens
+    assert CALLS == [(16, 1), (2048, 1), (4096, 1)]
+    variants = sorted(
+        name
+        for root, _, files in os.walk(cache_root)
+        for name in files
+        if ".sv" in name
+    )
+    assert variants == [
+        "artifact_compile_range_16_16_subgraph_0.sv1",
+        "artifact_compile_range_2048_2048_subgraph_0.sv1",
+    ], variants
+
+    # Warm start: each trace reads its own variant, nothing compiles.
+    torch._dynamo.reset()
+    backend.compiled.clear()
+    model = build(OrderFlipModel, config)
+    starts.traced = starts.loaded = 0
+    assert warm_flip(model, config) == 1
+    assert backend.compiled == []
+    assert (starts.traced, starts.loaded) == (0, 2)
+    CALLS.clear()
+    for num_tokens in BUCKETS:
+        assert run(model, config, num_tokens).shape[0] == num_tokens
+    assert CALLS == [(16, 1), (2048, 1), (4096, 1)]
+
+
+def test_strict_key_compiles_a_differing_trace_its_own_variant(tmp_path):
+    in_child(partial(_strict_compiles_a_variant, str(tmp_path)))
+
+
+def _strict_names_the_first_difference(cache_root):
+    os.environ["TPU_SHAPE_VARIANTS_STRICT_KEY"] = "1"
+    config, _ = prepare(cache_root, splitting_ops=["tpu_shape_variants_test::wave"])
+    model = build(WaveModel, config)
+    try:
+        warm(model, config)
+    except Exception as exc:
+        message = str(exc)
+        assert "cannot compile the bucket" in message, message
+        assert "earlier trace (" in message and "this trace (" in message, message
+        assert "built by trace 0, this is trace 1" in message, message
+    else:
+        raise AssertionError("a split graph handed a bucket over anyway")
+
+
+def test_strict_key_names_the_first_differing_input(tmp_path):
+    """A bucket the trace can neither take over nor compile still fails."""
+    in_child(partial(_strict_names_the_first_difference, str(tmp_path)))
+
+
+def test_strict_signature_sees_order_aliasing_and_parameters():
+    def graph_of(*values):
+        g = fx.Graph()
+        for i, value in enumerate(values):
+            node = g.placeholder(f"p{i}")
+            node.meta["example_value"] = value
+            if isinstance(value, nn.Parameter):
+                node.meta["grapharg"] = SimpleNamespace(example=value)
+        g.output(None)
+        return fx.GraphModule(nn.Module(), g)
+
+    a, b = torch.ones(4), torch.zeros(4, dtype=torch.bool)
+    base = torch.ones(8)
+    w1, w2 = nn.Parameter(torch.ones(4)), nn.Parameter(torch.ones(4))
+    sig = shape_variants.strict_signature
+
+    # Same coarse signature, strict signature differs.
+    for x, y in [
+        ((base[:4], base[4:]), (base[:4], torch.ones(4))),  # aliasing
+        ((w1, w2), (w2, w1)),  # two same-shaped weights swapped
+    ]:
+        assert shape_variants.graph_signature(graph_of(*x)) == (
+            shape_variants.graph_signature(graph_of(*y))
+        )
+        assert sig(graph_of(*x)) != sig(graph_of(*y))
+    assert sig(graph_of(a, b)) != sig(graph_of(b, a))
+    assert sig(graph_of(a, w1)) == sig(graph_of(torch.ones(4), w1))
+    message = shape_variants.first_difference(sig(graph_of(a, b)), sig(graph_of(b, a)))
+    assert message.startswith("input 0 of 2 vs 2:") and "torch.bool" in message

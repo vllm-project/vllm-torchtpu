@@ -913,6 +913,13 @@ class TpuCompilerAdaptor(CompilerInterface):
             elsewhere = shape_variants.runnable_for(self.cache_dir, key, graph, size)
             if elsewhere is not None:
                 return elsewhere, None
+        # TPU_SHAPE_VARIANTS_STRICT_KEY: a second variant of a bucket another
+        # trace built from different inputs; None otherwise.
+        variant = (
+            shape_variants.variant_tag(self.cache_dir, key, graph)
+            if key is not None and size is not None
+            else None
+        )
 
         logger.info(
             "[TpuCompilerAdaptor] Compiling FX graph for range %s",
@@ -940,9 +947,21 @@ class TpuCompilerAdaptor(CompilerInterface):
         peer = None
         fingerprint = (
             _graph_fingerprint(graph)
-            if caching and envs.TPU_PRECOMPILE_PEER_REPLAY
+            if caching and envs.TPU_PRECOMPILE_PEER_REPLAY and variant is None
             else None
         )
+        if variant is not None and caching:
+            # Its own artifact, saved next to the first variant's: a warm start
+            # that comes through compile rather than load replays it here.
+            assert key is not None and self.cache_dir is not None
+            variant_path = os.path.join(self.cache_dir, f"{key}.{variant}")
+            if os.path.exists(variant_path):
+                compiled_fn = self._replay(variant_path, graph, was_wrapped)
+                if compiled_fn is not None:
+                    if was_wrapped:
+                        compiled_fn = self._unwrap_compiled_fn(compiled_fn)
+                    shape_variants.remember(self.cache_dir, key, graph, compiled_fn)
+                    return compiled_fn, (key, variant_path, was_wrapped)
         if fingerprint is not None:
             assert key is not None
             peer = self._replay_from_peer(key, graph, was_wrapped, fingerprint)
@@ -988,7 +1007,9 @@ class TpuCompilerAdaptor(CompilerInterface):
         handle = None
         if caching and entry is not None:
             assert self.cache_dir is not None
-            save_path = os.path.join(self.cache_dir, key)
+            save_path = os.path.join(
+                self.cache_dir, key if variant is None else f"{key}.{variant}"
+            )
             if self._save_handle(
                 key, save_path, entry, graph, was_wrapped, fingerprint
             ):
@@ -1046,6 +1067,19 @@ class TpuCompilerAdaptor(CompilerInterface):
         elsewhere = shape_variants.runnable_for(self.cache_dir, key, graph, size)
         if elsewhere is not None:
             return elsewhere
+        if (
+            size is not None
+            and self.cache_dir is not None
+            and shape_variants.strict_enabled()
+            and shape_variants._session is not None
+        ):
+            # TPU_SHAPE_VARIANTS_STRICT_KEY: vLLM's index holds whichever
+            # trace's handle was written last, so read this variant's own file
+            # (vLLM's path for the first variant, the tagged one otherwise).
+            variant = shape_variants.variant_tag(self.cache_dir, key, graph)
+            path = os.path.join(
+                self.cache_dir, key if variant is None else f"{key}.{variant}"
+            )
 
         logger.info("[TpuCompilerAdaptor] Loading compiled artifact from %s", path)
 

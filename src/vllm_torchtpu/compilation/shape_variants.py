@@ -179,6 +179,111 @@ def graph_signature(graph: fx.GraphModule) -> tuple:
 
 
 # ---------------------------------------------------------------------------
+# The full input signature (TPU_SHAPE_VARIANTS_STRICT_KEY)
+# ---------------------------------------------------------------------------
+
+
+def strict_enabled() -> bool:
+    from vllm_torchtpu import envs
+
+    return bool(envs.TPU_SHAPE_VARIANTS_STRICT_KEY)
+
+
+def _identity(node: fx.Node) -> str:
+    """Which parameter a placeholder is, or "~" when that is not knowable.
+
+    Two traces that put two same-shaped weights at a position in different
+    order (two layers' norms, gate and up) agree on dtype and shape, so a
+    handed-over executable would run with the weights swapped. A parameter is
+    the same object in every trace of the model, and Dynamo keeps the real
+    tensor behind each graph input (``grapharg``), so it compares by object.
+    Not by name: the name is the attribute path the trace reached it by, and
+    the served path and a kernel path reach the same weight by different
+    paths. Other inputs (per-step tensors, buffers, a split subgraph's values
+    from the previous subgraph) compare by position, dtype, shape and alias.
+    """
+    arg = node.meta.get("grapharg")
+    try:
+        example = getattr(arg, "example", None)
+    except Exception:  # the real tensor was released after compiling
+        return "~"
+    if isinstance(example, torch.nn.Parameter):
+        return f"param:{id(example):x}"
+    return "~"
+
+
+def placeholder_entries(graph: fx.GraphModule) -> list[tuple]:
+    """One entry per placeholder, in order: what the strict key compares.
+
+    ``(position, identity, kind, dtype, dims, alias)``: ``identity`` per
+    :func:`_identity`; ``dims`` with symbolic dims as "?", as in
+    :func:`_signature`; ``alias`` the position of the first placeholder that
+    shares this one's storage (its own position if none does), so two
+    buffers that alias in one trace and not in another differ. Placeholders
+    with no example value are skipped, as :func:`_placeholder_values` does.
+    The identities are only meaningful inside one process.
+    """
+    from torch.multiprocessing.reductions import StorageWeakRef
+
+    entries: list[tuple] = []
+    first_owner: dict[Any, int] = {}
+    position = 0
+    for node in graph.graph.nodes:
+        if node.op != "placeholder":
+            break
+        value = _placeholder_value(node)
+        if value is None:
+            continue
+        if isinstance(value, torch.Tensor):
+            dims = tuple(
+                "?" if isinstance(d, torch.SymInt) else int(d) for d in value.shape
+            )
+            try:
+                storage = StorageWeakRef(value.untyped_storage())
+                alias = first_owner.setdefault(storage, position)
+            except Exception:  # no storage to compare (e.g. a sparse value)
+                alias = position
+            entry = (
+                position,
+                _identity(node),
+                "Tensor",
+                str(value.dtype),
+                dims,
+                alias,
+            )
+        else:
+            entry = (position, "~", type(value).__name__, None, None, position)
+        entries.append(entry)
+        position += 1
+    return entries
+
+
+def strict_signature(graph: fx.GraphModule) -> tuple:
+    """The full input signature: :func:`placeholder_entries` as a tuple."""
+    return tuple(placeholder_entries(graph))
+
+
+def first_difference(theirs: Sequence[tuple], mine: Sequence[tuple]) -> str:
+    """The first placeholder at which two strict signatures differ, in words."""
+    fields = ("position", "identity", "kind", "dtype", "shape", "alias")
+
+    def show(entry: tuple | None) -> str:
+        if entry is None:
+            return "<absent>"
+        return ", ".join(f"{f}={v}" for f, v in zip(fields, entry) if v is not None)
+
+    for index in range(max(len(theirs), len(mine))):
+        a = theirs[index] if index < len(theirs) else None
+        b = mine[index] if index < len(mine) else None
+        if a != b:
+            return (
+                f"input {index} of {len(theirs)} vs {len(mine)}: "
+                f"earlier trace ({show(a)}) vs this trace ({show(b)})"
+            )
+    return "no difference"
+
+
+# ---------------------------------------------------------------------------
 # Handing a bucket from the trace that cannot serve it to the one that can
 # ---------------------------------------------------------------------------
 
@@ -199,6 +304,11 @@ class BucketExecutables:
         ] = {}
         self.refused: set[int] = set()
         self.traces = 0
+        # TPU_SHAPE_VARIANTS_STRICT_KEY only: every variant of a bucket, as
+        # (strict signature, runnable, trace ordinal), the first one first.
+        self._variants: dict[
+            tuple[str | None, str], list[tuple[tuple, Callable[..., Any], int]]
+        ] = {}
 
     def get(
         self, cache_dir: str | None, key: str, graph: fx.GraphModule
@@ -225,6 +335,55 @@ class BucketExecutables:
         runnable: Callable[..., Any],
     ) -> None:
         self._runnables[(cache_dir, key)] = (runnable, _signature(graph))
+        if strict_enabled():
+            signature = strict_signature(graph)
+            variants = self._variants.setdefault((cache_dir, key), [])
+            if all(theirs != signature for theirs, _, _ in variants):
+                variants.append((signature, runnable, self.traces))
+
+    def get_strict(
+        self, cache_dir: str | None, key: str, graph: fx.GraphModule
+    ) -> tuple[Callable[..., Any] | None, str | None]:
+        """:meth:`get` under the full input signature.
+
+        Returns ``(runnable, None)`` for a variant compiled from these exact
+        inputs, ``(None, difference)`` when only other variants exist (the
+        first differing placeholder against the first variant, with the trace
+        that built it), ``(None, None)`` when nothing built this bucket yet.
+        """
+        variants = self._variants.get((cache_dir, key))
+        if not variants:
+            return None, None
+        mine = strict_signature(graph)
+        for theirs, runnable, _ in variants:
+            if theirs == mine:
+                return runnable, None
+        theirs, _, trace = variants[0]
+        return None, (
+            f"{first_difference(theirs, mine)}; built by trace {trace}, "
+            f"this is trace {self.traces}; cache dir {cache_dir}"
+        )
+
+    def variant_tag(
+        self, cache_dir: str | None, key: str, graph: fx.GraphModule
+    ) -> str | None:
+        """Artifact suffix of this graph's variant of a bucket, None if first.
+
+        The first variant keeps vLLM's own artifact path, so peer replay and a
+        flag-off run read it as before; the n-th other one is saved next to it
+        as ``<key>.sv<n>``, so no variant replays another's artifact. The
+        traces run in the same order on every start (see :func:`aot_cache_tag`),
+        so a variant gets the same ordinal on a warm start.
+        """
+        variants = self._variants.get((cache_dir, key))
+        if not variants:
+            return None
+        mine = strict_signature(graph)
+        index = next(
+            (i for i, (theirs, _, _) in enumerate(variants) if theirs == mine),
+            len(variants),
+        )
+        return None if index == 0 else f"sv{index}"
 
     def needs_retrace(self, size: int) -> bool:
         """Whether a graph refused this bucket and no trace has built it yet.
@@ -265,6 +424,8 @@ def runnable_for(
     Refusing here leaves the bucket to the trace that owns it, which is the
     only one that can rebuild a wrapper matching the executable.
     """
+    if _session is not None and strict_enabled():
+        return _strict_runnable_for(cache_dir, key, graph, size)
     ready = _session.get(cache_dir, key, graph) if _session else None
     if ready is not None:
         logger.info("[shape-variants] %s handed over by an earlier trace", key)
@@ -294,6 +455,71 @@ def runnable_for(
         )
 
     return refuse
+
+
+def _strict_runnable_for(
+    cache_dir: str | None, key: str, graph: fx.GraphModule, size: int | None
+) -> Callable[..., Any] | None:
+    """:func:`runnable_for` under TPU_SHAPE_VARIANTS_STRICT_KEY.
+
+    A bucket another trace built from different inputs is not an error by
+    itself: if this graph's guards accept the bucket it compiles its own
+    variant, which runs the same program on its own input list. Only a bucket
+    this graph can neither take over nor compile fails, here at warmup, with
+    the first differing input of both traces.
+    """
+    assert _session is not None
+    ready, difference = _session.get_strict(cache_dir, key, graph)
+    if ready is not None:
+        logger.info("[shape-variants] %s handed over by an earlier trace", key)
+        return ready
+
+    reason = None if size is None else unsupported_reason(trace_shape_env(graph), size)
+    if difference is not None:
+        if reason is None:
+            logger.warning(
+                "[shape-variants] %s compiled again for this trace (one more "
+                "executable for this bucket): its inputs differ from the "
+                "trace that built it, %s",
+                key,
+                difference,
+            )
+            return None
+        raise ShapeSpecializationError(
+            f"{key}: this trace cannot compile the bucket ({reason}) and "
+            "cannot take over the executable an earlier trace built, because "
+            f"their inputs differ at {difference}. The subgraph's input list "
+            "follows first use, so a buffer read in a different place, a "
+            "different number of inputs, or two buffers that alias on one "
+            "trace only moves it; make both traces read their inputs the same "
+            "way (tests/utils/placeholder_signature.py checks this on CPU)."
+        )
+    if reason is None:
+        return None
+
+    logger.info("[shape-variants] %s left to a later trace: %s", key, reason)
+    assert size is not None
+    _session.refused.add(size)
+
+    def refuse(*_args: Any, **_kwargs: Any) -> Any:
+        raise ShapeSpecializationError(
+            f"{key} was left to a later trace ({reason}) and never compiled; "
+            "the warmup ladder is out of step with the partition."
+        )
+
+    return refuse
+
+
+def variant_tag(cache_dir: str | None, key: str, graph: fx.GraphModule) -> str | None:
+    """Suffix for this graph's artifact of a bucket, or None for vLLM's path.
+
+    Always None unless TPU_SHAPE_VARIANTS_STRICT_KEY is set inside a warmup
+    (see :meth:`BucketExecutables.variant_tag`). Ask after
+    :func:`runnable_for` returned None and before :func:`remember`.
+    """
+    if _session is None or not strict_enabled():
+        return None
+    return _session.variant_tag(cache_dir, key, graph)
 
 
 def remember(
