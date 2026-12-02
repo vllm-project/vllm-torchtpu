@@ -299,6 +299,9 @@ def run(name: str, waiting: int, steps: int) -> dict:
     hit_rate_end = _window_hit_rate(kvm, scheduler.waiting)
     _check_window(hit_rate_end, waiting, "end")
     result = {key: _summary(value) for key, value in times.items()}
+    # Only the prefix-aware admission runs the sort and the promotion and sets
+    # up the sort's counters: the counts are None without it.
+    prefix_aware = scheduler._prefix_aware
     result.update(
         config=name,
         waiting=waiting,
@@ -309,9 +312,9 @@ def run(name: str, waiting: int, steps: int) -> dict:
         memo_hits=getattr(scheduler, "_memo_hits", 0),
         memo_computes=getattr(scheduler, "_memo_computes", 0),
         kv_producer=scheduler._is_kv_producer,
-        prefix_aware=scheduler._prefix_aware,
-        sort_steps=scheduler._paw_sort_steps,
-        promotions=scheduler._paw_n,
+        prefix_aware=prefix_aware,
+        sort_steps=scheduler._paw_sort_steps if prefix_aware else None,
+        promotions=scheduler._paw_n if prefix_aware else None,
     )
     return result
 

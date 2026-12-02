@@ -421,12 +421,13 @@ def test_a_failing_estimate_is_logged_and_counts_as_zero():
         assert warn.call_count == 2 and "ValueError" in warn.call_args.args
 
 
-def test_the_host_time_benchmark_runs_its_entries_configuration():
+def test_the_host_time_benchmark_runs_every_configuration():
     """scripts/benchmark_pp_chunk_scheduler_host_time.py builds the scheduler
-    over its own stand-in for vLLM's Scheduler.__init__. One step of its
-    entries configuration (prefix_aware, quadratic_cost, aging) must run the
-    waiting sort and the promotion on a KV producer with prefix_aware on, so
-    the stand-in cannot fall behind the scheduler unnoticed."""
+    over its own stand-in for vLLM's Scheduler.__init__. One step of each of
+    its configurations must run, as its default command line runs them all;
+    the entries configuration (prefix_aware, quadratic_cost, aging) must run
+    the waiting sort and the promotion on a KV producer with prefix_aware on,
+    so the stand-in cannot fall behind the scheduler unnoticed."""
     path = (
         pathlib.Path(__file__).resolve().parents[1]
         / "scripts"
@@ -437,9 +438,21 @@ def test_the_host_time_benchmark_runs_its_entries_configuration():
     benchmark = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(benchmark)
     init_none_hash(sha256)
-    result = benchmark.run("entries", waiting=150, steps=1)
-    assert result["config"] == "entries" and result["steps"] == 1
-    assert result["kv_producer"] and result["prefix_aware"]
+    results = {
+        name: benchmark.run(name, waiting=150, steps=1) for name in benchmark.CONFIGS
+    }
+    for name, result in results.items():
+        assert result["config"] == name and result["steps"] == 1
+        assert result["kv_producer"]
+        options = benchmark.CONFIGS[name]
+        assert result["prefix_aware"] == bool(options.get("prefix_aware"))
+        if not result["prefix_aware"]:
+            # Neither the sort nor the promotion runs: there are no counts.
+            assert result["sort_steps"] is None and result["promotions"] is None
+    # The default command line runs main, without prefix_aware, first.
+    assert not results["main"]["prefix_aware"]
+    entries = results["entries"]
+    assert entries["prefix_aware"]
     # The sort and the promotion ran on the step.
-    assert result["sort_steps"] == 1
-    assert result["promotions"] == 1
+    assert entries["sort_steps"] == 1
+    assert entries["promotions"] == 1
