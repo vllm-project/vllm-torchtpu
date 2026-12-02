@@ -4208,6 +4208,8 @@ class Qwen38Runner(TPUModelRunner):
         defer_prev_wait = (
             self.scheduler_config.async_scheduling and not has_kv_transfer_group()
         )
+        if envs.QWEN4_EXP_PD_DEFER_LOAD_SUBMIT:
+            self._submit_deferred_kv_loads()
         if self.scheduler_config.async_scheduling and not defer_prev_wait:
             self._modify_prev_results()
 

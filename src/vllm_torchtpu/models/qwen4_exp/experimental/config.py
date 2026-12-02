@@ -16,7 +16,10 @@
 #   Owned by models/qwen4_exp from this copy on.
 """Single admission boundary for the FP8, text-only TPU S1 implementation."""
 
+import dataclasses
 import math
+from collections import defaultdict
+from types import SimpleNamespace
 
 import torch
 from vllm.logger import init_logger
@@ -33,6 +36,247 @@ from . import envs, plan
 from .ple_host import host_available_memory
 
 logger = init_logger(__name__)
+
+PD_CONNECTOR = "Qwen4ExpRaidenConnector"
+PD_CONNECTOR_MODULE = "vllm_torchtpu.models.qwen4_exp.experimental.pd_connector"
+OFFLOAD_CONNECTOR = "TPURaidenOffloadingConnector"
+OFFLOAD_CONNECTOR_MODULE = "vllm_torchtpu.offload.raiden_connector"
+MULTI_CONNECTOR = "TPUMultiConnector"
+MULTI_CONNECTOR_MODULE = "vllm_torchtpu.distributed.kv_transfer.tpu_multi_connector"
+
+_NON_PREFIX_CACHEABLE: dict[type, type] = {}
+
+
+def _non_prefix_cacheable_type(cls: type) -> type:
+    name = f"NonPrefixCacheable{cls.__name__}"
+    sub = type(
+        name,
+        (cls,),
+        {
+            "prefix_cacheable": property(lambda self: False),
+            # Never share a bucket with the target's specs
+            # (kv_group_size.kv_cache_layer_buckets / ensure_kv_group_size_rule).
+            "kv_cache_bucket": "q38-f2-producer-draft",
+            # Compat alias while hhb/qwen4-exp-pd-base predates kv_cache_bucket rename.
+            "q38_kv_bucket": "q38-f2-producer-draft",
+            "__module__": __name__,
+            "__qualname__": name,
+        },
+    )
+    globals()[name] = sub
+    _NON_PREFIX_CACHEABLE[cls] = sub
+    return sub
+
+
+def _register_non_prefix_cacheable_types() -> None:
+    import inspect
+
+    from vllm.v1.kv_cache_interface import (
+        CircularBufferSpec,
+        FullAttentionSpec,
+        MLAAttentionSpec,
+    )
+
+    for cls in (FullAttentionSpec, MLAAttentionSpec, CircularBufferSpec):
+        if "prefix_cacheable" not in getattr(cls, "__dataclass_fields__", {}) and (
+            inspect.getattr_static(cls, "prefix_cacheable", None) is not None
+        ):
+            _non_prefix_cacheable_type(cls)
+
+
+def non_prefix_cacheable(spec: KVCacheSpec) -> KVCacheSpec:
+    """Return a non-prefix-cacheable copy of ``spec`` in a distinct bucket type.
+
+    Uses a distinct registered subclass even for specs that already report
+    ``prefix_cacheable == False`` (the raw ring) so draft specs never merge
+    into target same-type buckets under the GCD KV group-size rule.
+    """
+    if "prefix_cacheable" in getattr(spec, "__dataclass_fields__", {}):
+        out = dataclasses.replace(spec, prefix_cacheable=False)
+    else:
+        cls = _NON_PREFIX_CACHEABLE.get(type(spec)) or _non_prefix_cacheable_type(
+            type(spec)
+        )
+        out = cls(
+            **{
+                f.name: getattr(spec, f.name)
+                for f in dataclasses.fields(spec)
+                if f.init
+            }
+        )
+    if out.prefix_cacheable:
+        raise ValueError(
+            f"Qwen4Exp could not make {type(spec).__name__} non-prefix-cacheable"
+        )
+    return out
+
+
+def _child_transfer_config(child):
+    if isinstance(child, dict):
+        role = child.get("kv_role")
+        return SimpleNamespace(
+            kv_connector=child.get("kv_connector"),
+            kv_connector_module_path=child.get("kv_connector_module_path"),
+            kv_role=role,
+            kv_connector_extra_config=child.get("kv_connector_extra_config") or {},
+            is_kv_producer=role == "kv_producer",
+        )
+    return child
+
+
+def _multi_transfer_children(transfer):
+    if getattr(transfer, "kv_connector", None) != MULTI_CONNECTOR:
+        return None
+    extra = getattr(transfer, "kv_connector_extra_config", None) or {}
+    children = extra.get("connectors") if isinstance(extra, dict) else None
+    return children if isinstance(children, list) else None
+
+
+def _connector_from_transfer(cfg, connector_name: str):
+    transfer = getattr(cfg, "kv_transfer_config", None)
+    if transfer is None:
+        return None
+    if getattr(transfer, "kv_connector", None) == connector_name:
+        return transfer
+    children = _multi_transfer_children(transfer)
+    if children is not None:
+        for child in children:
+            name = (
+                child.get("kv_connector")
+                if isinstance(child, dict)
+                else getattr(child, "kv_connector", None)
+            )
+            if name == connector_name:
+                return _child_transfer_config(child)
+    return None
+
+
+def pd_transfer_config(cfg):
+    """Return the Qwen PD connector config (standalone or inside multi)."""
+    return _connector_from_transfer(cfg, PD_CONNECTOR)
+
+
+def pd_transfer_enabled(cfg) -> bool:
+    """Whether Qwen PD transfer is configured on ``cfg``."""
+    return pd_transfer_config(cfg) is not None
+
+
+def host_offload_transfer_config(cfg):
+    """Return the Raiden host-offload connector config (standalone or multi)."""
+    return _connector_from_transfer(cfg, OFFLOAD_CONNECTOR)
+
+
+def host_offload_enabled(cfg) -> bool:
+    """Whether Raiden host-DRAM prefix offload is configured on ``cfg``."""
+    return host_offload_transfer_config(cfg) is not None
+
+
+def _transfer_is_producer(transfer) -> bool:
+    if transfer is None:
+        return False
+    is_prod = getattr(transfer, "is_kv_producer", None)
+    if is_prod is not None:
+        return bool(is_prod)
+    return getattr(transfer, "kv_role", None) == "kv_producer"
+
+
+def pd_prefill_mtp_producer(cfg) -> bool:
+    """Whether ``cfg`` is the flagged PP x TP1 prefill-only MTP K=1 producer."""
+    from vllm_torchtpu import (  # experimental-env-read: deployment config
+        envs as shared_envs,  # experimental-env-read: shared Raiden pool tags
+    )
+
+    if not envs.QWEN4_EXP_PD_DRAFT_KV:
+        return False
+    if (
+        not shared_envs.TPU_RAIDEN_POOL_TAGS_PER_LAYER  # experimental-env-read: deployment config
+    ):  # experimental-env-read: shared Raiden pool tags
+        return False
+    spec = getattr(cfg, "speculative_config", None)
+    if (
+        spec is None
+        or getattr(spec, "method", None) != "mtp"
+        or int(getattr(spec, "num_speculative_tokens", 0) or 0) != 1
+    ):
+        return False
+    p = cfg.parallel_config
+    if int(getattr(p, "pipeline_parallel_size", 1) or 1) <= 1:
+        return False
+    if int(getattr(p, "tensor_parallel_size", 1) or 1) != 1:
+        return False
+    transfer = pd_transfer_config(cfg) or getattr(cfg, "kv_transfer_config", None)
+    return _transfer_is_producer(transfer)
+
+
+_DEFAULT_KV_GROUP_SIZE_RULE = "gcd"
+
+
+def _auto_kv_group_size_rule(cfg) -> str:
+    from .pool_layout import merge_compressed_k_enabled, pack_compressed_k_enabled
+
+    p = getattr(cfg, "parallel_config", None)
+    if p is not None and (
+        int(getattr(p, "pipeline_parallel_size", 1) or 1) > 1
+        or int(getattr(p, "prefill_context_parallel_size", 1) or 1) > 1
+    ):
+        return "gcd"
+    if not merge_compressed_k_enabled() and pack_compressed_k_enabled(cfg):
+        return "min"
+    return "gcd"
+
+
+def ensure_kv_group_size_rule(cfg=None) -> None:
+    """Install the TPU GCD group-size rule for uniform-page hybrid models."""
+    global _DEFAULT_KV_GROUP_SIZE_RULE
+    from vllm.v1.core import kv_cache_planning as kcp
+
+    _DEFAULT_KV_GROUP_SIZE_RULE = (
+        "gcd" if cfg is None else _auto_kv_group_size_rule(cfg)
+    )
+    if getattr(kcp, "_tpu_group_size_patch", False):
+        return
+    orig = kcp._get_kv_cache_groups_uniform_page_size
+
+    def _get_kv_cache_groups_uniform_page_size_gcd(kv_cache_spec):
+        rule = envs.TPU_KV_CACHE_GROUP_SIZE_RULE
+        if rule is None:
+            rule = _DEFAULT_KV_GROUP_SIZE_RULE
+        if rule != "gcd":
+            return orig(kv_cache_spec)
+        same_type_layers: dict[KVCacheSpec, list[str]] = defaultdict(list)
+        for layer_name, layer_spec in kv_cache_spec.items():
+            same_type_layers[layer_spec].append(layer_name)
+        layer_buckets: list[list[str]] = []
+        spec_buckets: list[list[KVCacheSpec]] = []
+        for layer_spec, layer_names in same_type_layers.items():
+            for names, specs in zip(layer_buckets, spec_buckets):
+                if getattr(specs[0], "kv_cache_bucket", None) != getattr(
+                    layer_spec, "kv_cache_bucket", None
+                ):
+                    continue
+                try:
+                    type(specs[0]).merge([*specs, layer_spec])
+                except (AssertionError, ValueError):
+                    continue
+                names.extend(layer_names)
+                specs.append(layer_spec)
+                break
+            else:
+                layer_buckets.append(list(layer_names))
+                spec_buckets.append([layer_spec])
+        multi = [len(layers) for layers in layer_buckets if len(layers) > 1]
+        group_size = math.gcd(*multi) if multi else 1
+        grouped_layers: list[list[str]] = []
+        for layers in layer_buckets:
+            num_groups = math.ceil(len(layers) / group_size)
+            for i in range(num_groups):
+                grouped_layers.append(layers[i::num_groups])
+        return kcp.create_kv_cache_group_specs(kv_cache_spec, grouped_layers)
+
+    kcp._get_kv_cache_groups_uniform_page_size = (
+        _get_kv_cache_groups_uniform_page_size_gcd
+    )
+    kcp._tpu_group_size_patch = True
 
 
 def use_unified_pool() -> bool:
@@ -77,8 +321,12 @@ def max_qsa_speculative_tokens(t) -> int:
     return qsa_ring_rows(t) - int(t.indexer_compress_ratio) + 1
 
 
-def gdn_cache_spec(cfg):
-    """Match the existing TPU GDN adapter's private-cache contract."""
+def gdn_cache_spec(cfg, tp: int | None = None):
+    """Match the existing TPU GDN adapter's private-cache contract.
+
+    ``tp`` describes another engine's ranks (a PD peer's geometry); default
+    this engine's.
+    """
     from vllm.model_executor.layers.mamba.mamba_utils import (
         MambaStateDtypeCalculator,
         MambaStateShapeCalculator,
@@ -93,7 +341,7 @@ def gdn_cache_spec(cfg):
         cfg.cache_config.mamba_ssm_cache_dtype,
     )
     conv_shape, ssm_shape = MambaStateShapeCalculator.gated_delta_net_state_shape(
-        cfg.parallel_config.tensor_parallel_size,
+        cfg.parallel_config.tensor_parallel_size if tp is None else tp,
         t.linear_num_key_heads,
         t.linear_num_value_heads,
         t.linear_key_head_dim,
@@ -113,30 +361,42 @@ def gdn_cache_spec(cfg):
     )
 
 
-def native_cache_specs(cfg) -> dict[str, KVCacheSpec]:
-    """Describe model-owned caches before allocating any model weights."""
+def native_cache_specs(
+    cfg, tp: int | None = None, *, draft_prefix_cacheable: bool | None = None
+) -> dict[str, KVCacheSpec]:
+    """Describe model-owned caches before allocating any model weights.
+
+    ``tp`` describes another engine's ranks (a PD peer's geometry).
+    ``draft_prefix_cacheable=False`` gives the MTP draft's owners
+    non-prefix-cacheable specs; by default only on a prefill-only MTP producer.
+    """
     from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
     from vllm.v1.kv_cache_interface import MambaSpec
 
     from .attention import get_qsa_cache_specs
     from .ple_geometry import ple_state_shape
 
+    resolved_tp = cfg.parallel_config.tensor_parallel_size if tp is None else tp
+    if draft_prefix_cacheable is None:
+        draft_prefix_cacheable = not pd_prefill_mtp_producer(cfg)
     t = cfg.model_config.hf_text_config
-    main, auxiliary = get_qsa_cache_specs(
-        t, cfg.parallel_config.tensor_parallel_size, cfg.cache_config.cache_dtype
-    )
+    main, auxiliary = get_qsa_cache_specs(t, resolved_tp, cfg.cache_config.cache_dtype)
     specs: dict[str, KVCacheSpec] = {}
 
-    def add_qsa(prefix):
-        specs[prefix + ".self_attn"] = main
+    def add_qsa(prefix, cacheable=True):
+        wrap = (lambda spec: spec) if cacheable else non_prefix_cacheable
+        specs[prefix + ".self_attn"] = wrap(main)
         specs.update(
-            {prefix + ".self_attn." + role: spec for role, spec in auxiliary.items()}
+            {
+                prefix + ".self_attn." + role: wrap(spec)
+                for role, spec in auxiliary.items()
+            }
         )
 
     for index, layer_type in enumerate(t.layer_types):
         prefix = f"model.layers.{index}"
         if layer_type == "linear_attention":
-            specs[prefix + ".linear_attn"] = gdn_cache_spec(cfg)
+            specs[prefix + ".linear_attn"] = gdn_cache_spec(cfg, resolved_tp)
         else:
             add_qsa(prefix)
         if index + 1 in t.ple_layer_ids:
@@ -150,10 +410,42 @@ def native_cache_specs(cfg) -> dict[str, KVCacheSpec]:
                 num_speculative_blocks=num_speculative_tokens(cfg),
             )
     # The MTP draft's full-attention QSA layers own ordinary request pages in
-    # the same native pool (main KV, compressed keys and raw ring).
+    # the same native pool (main KV, compressed keys and raw ring). On a
+    # prefill-only MTP producer, draft KV stays out of the prefix cache.
     for prefix in mtp_layer_prefixes(cfg):
-        add_qsa(prefix)
+        add_qsa(prefix, cacheable=draft_prefix_cacheable)
     return specs
+
+
+def check_producer_draft_grouping(cfg, model_specs, model_groups) -> None:
+    """Ensure the producer's MTP draft does not alter the target's KV grouping.
+
+    Draft owners must sit in groups of their own so target groups retain their
+    original size without collapsing pipeline-stage pool efficiency.
+    """
+    from vllm.v1.core.kv_cache_planning import get_kv_cache_groups
+
+    mixed = [
+        list(g.layer_names)
+        for g in model_groups
+        if any(n.startswith("mtp.") for n in g.layer_names)
+        and not all(n.startswith("mtp.") for n in g.layer_names)
+    ]
+    target_specs = {n: s for n, s in model_specs.items() if not n.startswith("mtp.")}
+    without = get_kv_cache_groups(cfg, dict(target_specs))
+    size_without = max(len(g.layer_names) for g in without)
+    size_with = max(
+        len(g.layer_names)
+        for g in model_groups
+        if not any(n.startswith("mtp.") for n in g.layer_names)
+    )
+    if mixed or size_with != size_without:
+        raise ValueError(
+            "Qwen4Exp prefill MTP producer draft changed KV-cache grouping "
+            f"(target group size {size_without} -> {size_with}; groups mixing draft "
+            f"and target owners: {mixed[:2]}); draft specs must stay in distinct "
+            "buckets (config.non_prefix_cacheable)"
+        )
 
 
 QSA_LAYER_TYPES = ("full_attention", "qwen_sparse_attention", "indexed_attention")
@@ -188,27 +480,102 @@ def get_qsa_kv_cache_bytes_per_block(groups, cfg) -> int:
     return fn(groups)
 
 
+def _stage_bytes_per_block(cfg, groups, specs) -> int:
+    """Bytes one block ID takes on the busiest pipeline stage."""
+    from vllm.v1.core.kv_cache_planning import _project_kv_cache_groups_to_worker
+
+    size = int(getattr(cfg.parallel_config, "pipeline_parallel_size", 1) or 1)
+    if size == 1:
+        return get_qsa_kv_cache_bytes_per_block(groups, cfg)
+    from vllm.distributed.utils import get_pp_indices
+
+    from .pp import owns_cache
+
+    num_layers = cfg.model_config.hf_text_config.num_hidden_layers
+    worst = 0
+    for rank in range(size):
+        layers = range(*get_pp_indices(num_layers, rank, size))
+        local = {
+            name: spec
+            for name, spec in specs.items()
+            if owns_cache(name, layers, rank == size - 1)
+        }
+        projected = _project_kv_cache_groups_to_worker(groups, local)
+        worst = max(worst, get_qsa_kv_cache_bytes_per_block(projected, cfg))
+    return worst
+
+
+def pp_logical_block_factor(cfg) -> int:
+    """Scheduler block IDs per physical pool page on each pipeline stage.
+
+    Greater than 1 only for a pipeline engine with the unified pool, static
+    pool sizing and prefix caching, where a stage writes only its own groups'
+    pages of the shared block-ID space (``stage_pages.py``).
+    """
+    factor = int(envs.QWEN4_EXP_PP_LOGICAL_BLOCKS_FACTOR)
+    if factor < 1:
+        raise ValueError("QWEN4_EXP_PP_LOGICAL_BLOCKS_FACTOR must be at least 1")
+    if (
+        factor == 1
+        or int(getattr(cfg.parallel_config, "pipeline_parallel_size", 1) or 1) <= 1
+        or not use_unified_pool()
+        or not cfg.cache_config.enable_prefix_caching
+        or hbm_pool_sizing(cfg)
+    ):
+        return 1
+    return factor
+
+
+def pool_graph_copies() -> int:
+    """Extra pool-sized buffers to reserve per compiled forward; none by default."""
+    return max(0, int(envs.QWEN4_EXP_POOL_GRAPH_COPIES))
+
+
+def pool_headroom_bytes() -> int:
+    override = envs.QWEN4_EXP_POOL_HEADROOM_BYTES
+    return max(0, POOL_HEADROOM_BYTES if override is None else int(override))
+
+
 def native_cache_capacity(cfg, specs=None):
     """Size scheduler block IDs with the same upstream planner used at runtime."""
     from vllm.v1.core.kv_cache_planning import get_kv_cache_groups
 
-    groups = get_kv_cache_groups(
-        cfg, native_cache_specs(cfg) if specs is None else specs
-    )
+    ensure_kv_group_size_rule(cfg)
+    specs = native_cache_specs(cfg) if specs is None else specs
+    groups = get_kv_cache_groups(cfg, specs)
     blocks_per_request = sum(
         group.kv_cache_spec.max_num_blocks_per_req(cfg, cfg.model_config.max_model_len)
         for group in groups
     )
     # One null block is reserved by the scheduler's pool.
     pages = 1 + cfg.scheduler_config.max_num_seqs * blocks_per_request
-    bytes_per_block = get_qsa_kv_cache_bytes_per_block(groups, cfg)
-    # QWEN4_EXP_MAX_POOL_BYTES (unset -> 48 GiB); 0 leaves it uncapped.
-    max_pool_bytes = plan.value("QWEN4_EXP_MAX_POOL_BYTES")
+    bytes_per_block = _stage_bytes_per_block(cfg, groups, specs)
+    # QWEN4_EXP_MAX_POOL_BYTES (env override or model plan; unset -> 48 GiB);
+    # 0 leaves it uncapped.
+    env_max = envs.QWEN4_EXP_MAX_POOL_BYTES
+    max_pool_bytes = (
+        env_max if env_max is not None else plan.value("QWEN4_EXP_MAX_POOL_BYTES")
+    )
     max_pool_bytes = 48 * 1024**3 if max_pool_bytes is None else int(max_pool_bytes)
     if bytes_per_block > 0 and max_pool_bytes > 0:
         max_pages = max_pool_bytes // bytes_per_block
+        from .pool_layout import merge_compressed_k_enabled, pooled_cache_specs
+
+        if merge_compressed_k_enabled():
+            layout = pooled_cache_specs(cfg)[0]
+            total = max_pages
+            max_pages = (
+                total
+                * layout.compressed_columns_per_page
+                // (layout.compressed_columns_per_page + 1)
+            )
+            while max_pages + layout.compressed_region_pages(max_pages) > total:
+                max_pages -= 1
         if max_pages > 1:
-            pages = min(pages, max_pages)
+            if int(envs.QWEN4_EXP_STATIC_POOL_FILL) > 0:
+                pages = max(pages, max_pages)
+            else:
+                pages = min(pages, max_pages)
     return pages
 
 
@@ -223,12 +590,15 @@ POOL_HEADROOM_BYTES = 6 * 1024**3
 def hbm_pool_sizing(cfg) -> bool:
     """Size the unified pool from profiled HBM instead of a static formula.
 
-    The default for the unified pool. An explicit
-    ``--num-gpu-blocks-override`` keeps ``native_cache_capacity``.
+    The default for the unified pool. ``QWEN4_EXP_POOL_SIZING=static``, PD
+    engines, and an explicit ``--num-gpu-blocks-override`` keep
+    ``native_cache_capacity``. Standalone host offload keeps HBM sizing.
     """
     return (
         use_unified_pool()
+        and not pd_transfer_enabled(cfg)
         and getattr(cfg.cache_config, "num_gpu_blocks_override", None) is None
+        and envs.QWEN4_EXP_POOL_SIZING.strip().lower() != "static"
     )
 
 
@@ -245,12 +615,21 @@ def pooled_pool_blocks(
     pool allocated; ``physical_available``: bytes free on the device. The
     pool plus the headroom must fit both: the pooled ops donate the pool and
     write it back with ``copy_``, so the compiled forward aliases its pool
-    input to its output and holds a single pool. The plan's
-    ``QWEN4_EXP_MAX_POOL_BYTES`` caps the pool when nonzero.
+    input to its output and holds a single pool. ``QWEN4_EXP_MAX_POOL_BYTES``
+    (env or model plan) caps the pool when nonzero.
     """
-    headroom = POOL_HEADROOM_BYTES
-    budget = min(cap_available, physical_available) - headroom
-    cap = int(plan.value("QWEN4_EXP_MAX_POOL_BYTES") or 0)
+    headroom = pool_headroom_bytes()
+    graph_copies = pool_graph_copies()
+    budget = min(
+        cap_available - headroom,
+        (physical_available - headroom) // (1 + graph_copies),
+    )
+    env_cap = envs.QWEN4_EXP_MAX_POOL_BYTES
+    cap = (
+        int(env_cap)
+        if env_cap is not None
+        else int(plan.value("QWEN4_EXP_MAX_POOL_BYTES") or 0)
+    )
     if cap > 0:
         budget = min(budget, cap)
     blocks = max(0, budget) // bytes_per_block
@@ -258,7 +637,7 @@ def pooled_pool_blocks(
         raise ValueError(
             f"Qwen4Exp unified pool fits {blocks} blocks in the measured HBM "
             f"(cap_available={cap_available}, physical={physical_available}, "
-            f"headroom={headroom}), fewer "
+            f"headroom={headroom}, graph copies={graph_copies}), fewer "
             f"than the {min_blocks} one max_model_len request needs; lower "
             "max_model_len or the headroom"
         )
@@ -330,7 +709,28 @@ class TPUQwen4ExpConfig(VerifyAndUpdateConfig):
     def verify_and_update_config(vllm_config):
         # Reuse upstream's text/config normalization, including removal of
         # mrope even though this class truthfully does not support vision.
-        Qwen4ExpForCausalLMConfig.verify_and_update_config(vllm_config)
+        # Upstream refuses pipeline parallelism because its non-first ranks
+        # never see the raw input_ids the n-gram PLE lookup needs. The TPU
+        # runner passes input_ids to every stage and Qwen4ExpAdapter builds
+        # the n-gram context for every stage, so run its other checks at PP1;
+        # validate_config admits the TPU pipeline shape.
+        parallel = vllm_config.parallel_config
+        has_pp = hasattr(parallel, "pipeline_parallel_size")
+        stages = getattr(parallel, "pipeline_parallel_size", 1)
+        if has_pp:
+            parallel.pipeline_parallel_size = 1
+        try:
+            Qwen4ExpForCausalLMConfig.verify_and_update_config(vllm_config)
+        finally:
+            if has_pp:
+                parallel.pipeline_parallel_size = stages
+        # vLLM >=0.34 deprecated --mamba-cache-mode and leaves it as "none"
+        # until HybridAttentionMambaModelConfig runs later in VllmConfig.
+        if (
+            vllm_config.cache_config.enable_prefix_caching
+            and vllm_config.cache_config.mamba_cache_mode == "none"
+        ):
+            vllm_config.cache_config.mamba_cache_mode = "align"
         plan.bind(vllm_config)
         validate_config(vllm_config)
         # Served on every agentx config: each worker pinned to its chip's node
@@ -376,7 +776,9 @@ class TPUQwen4ExpConfig(VerifyAndUpdateConfig):
                 # Workers report the pool budget after profiling
                 # (Qwen4ExpPooledCache.memory_budget); vLLM plans the blocks.
                 return
-            pages = native_cache_capacity(vllm_config, specs)
+            pages = native_cache_capacity(vllm_config, specs) * pp_logical_block_factor(
+                vllm_config
+            )
         else:
             pages = native_cache_capacity(vllm_config)
         if vllm_config.cache_config.num_gpu_blocks_override not in (None, pages):
@@ -384,24 +786,26 @@ class TPUQwen4ExpConfig(VerifyAndUpdateConfig):
         vllm_config.cache_config.num_gpu_blocks_override = pages
 
 
-def check_main_kv_dcp(tp: int, num_key_value_heads: int, unified: bool) -> None:
-    """The QSA main-KV split over TP rank pairs: ranks 2i and 2i+1 attend the
-    pair's gathered query heads against one KV head and combine the partials,
-    so both ranks of every pair must hold the same KV head, i.e. the ranks
-    sharing a head (tp / num_key_value_heads consecutive ranks) come in pairs."""
-    from .pool_layout import MAIN_KV_DCP_ENV
+def check_main_kv_dcp(
+    tp: int, num_key_value_heads: int, unified: bool, dcp: int | None = None
+) -> None:
+    """The QSA main-KV split over TP rank groups sharing a KV head: the group
+    size divides TP / num_kv_heads (2 or 4 at TP8 with 2 heads)."""
+    from .pool_layout import MAIN_KV_DCP_ENV, main_kv_dcp
 
-    if not unified or tp < 2 or tp % 2:
+    dcp = max(main_kv_dcp(), 2) if dcp is None else int(dcp)
+    head_ranks = tp // max(int(num_key_value_heads), 1)
+    if not unified or tp < dcp or tp % dcp:
         raise ValueError(
-            f"{MAIN_KV_DCP_ENV}=2 needs the unified pool and an even "
-            f"tensor_parallel_size >= 2, got tp={tp}"
+            f"{MAIN_KV_DCP_ENV}={dcp} needs the unified pool and "
+            f"tensor_parallel_size divisible by {dcp}, got tp={tp}"
         )
-    if tp % (2 * num_key_value_heads):
+    if head_ranks < dcp or head_ranks % dcp:
         raise ValueError(
-            f"{MAIN_KV_DCP_ENV}=2 needs both ranks of each pair to hold the same "
-            "KV head (tensor_parallel_size divisible by 2 * num_key_value_heads), "
-            f"got tensor_parallel_size={tp}, num_key_value_heads="
-            f"{num_key_value_heads}"
+            f"{MAIN_KV_DCP_ENV}={dcp} needs a group of {dcp} TP ranks sharing "
+            "one KV head (tensor_parallel_size divisible by "
+            f"{dcp} * num_key_value_heads), got tensor_parallel_size={tp}, "
+            f"num_key_value_heads={num_key_value_heads}"
         )
 
 
@@ -566,19 +970,60 @@ def validate_config(cfg):
     # use_sequence_parallel_moe is derived by upstream before this model
     # hook. TPU's existing platform_activation patch disables it afterward;
     # rejecting that intermediate property would block every mixed TP/DP.
+    pp = int(p.pipeline_parallel_size or 1)
+    pcp = int(getattr(p, "prefill_context_parallel_size", 1) or 1)
     if (
-        p.pipeline_parallel_size != 1
-        or p.prefill_context_parallel_size != 1
-        or p.decode_context_parallel_size != 1
+        p.decode_context_parallel_size != 1
         or p.enable_dbo
         or p.enable_eplb
         or p.expert_placement_strategy != "linear"
         or p.enable_elastic_ep
     ):
         raise ValueError(
-            "Qwen4Exp TPU requires PP/CP1, "
+            "Qwen4Exp TPU requires DCP1, "
             "linear expert placement and no DBO/EPLB/elastic EP"
         )
+    if pcp > 1:
+        from .pool_layout import (
+            main_kv_dcp,
+            pack_compressed_k_enabled,
+            pack_main_kv_enabled,
+        )
+
+        if (
+            tp != 1
+            or not p.enable_expert_parallel
+            or not pooled
+            or main_kv_dcp() > 1
+            or pack_compressed_k_enabled(cfg)
+            or pack_main_kv_enabled()
+            or cfg.speculative_config is not None
+        ):
+            raise ValueError(
+                "Qwen4Exp PCP requires TP1, --enable-expert-parallel, the unified "
+                "pool, no VLLM_TPU_QSA_MAIN_KV_DCP, unpacked compressed keys "
+                "(merged is allowed), unpacked main KV and speculative decoding off"
+            )
+    if pp != 1:
+        from .pool_layout import pack_compressed_k_enabled
+
+        if pp < 1 or p.data_parallel_size != 1:
+            raise ValueError(
+                "Qwen4Exp TPU requires PP/CP1 with DP>1 "
+                "(pipeline parallelism requires TP1 stages with DP1)"
+            )
+        if (
+            not pooled
+            or tp != 1
+            or pack_compressed_k_enabled(cfg)
+            or (cfg.speculative_config is not None and not pd_prefill_mtp_producer(cfg))
+        ):
+            raise ValueError(
+                "Qwen4Exp TPU pipeline parallelism requires TP1 stages, "
+                "the unified pool with QWEN4_EXP_PACK_COMPRESSED_K=0, and MTP "
+                "off (or prefill-only MTP K=1 on a PD producer with "
+                "QWEN4_EXP_PD_DRAFT_KV=1)"
+            )
     from .pool_layout import main_kv_dcp
 
     # The QSA main-KV split over TP rank pairs is this model's own path (vLLM's
@@ -624,18 +1069,19 @@ def validate_config(cfg):
         (c.enable_prefix_caching and not pooled)
         or s.disable_hybrid_kv_cache_manager
         or cfg.lora_config is not None
-        or c.kv_cache_memory_bytes is not None
+        or (
+            c.kv_cache_memory_bytes is not None and (not pooled or hbm_pool_sizing(cfg))
+        )
     ):
         raise ValueError(
-            "Qwen4Exp TPU requires profiled hybrid caches, APC only with unified pool, "
+            "Qwen4Exp TPU requires profiled hybrid caches (kv_cache_memory_bytes only "
+            "with a statically sized unified pool), APC only with unified pool, "
             "and no LoRA"
         )
     if cfg.speculative_config is not None:
         validate_mtp_config(cfg)
     if cfg.kv_transfer_config is not None:
-        raise ValueError(
-            "Qwen4Exp TPU takes no KV connector (no PD transfer, no KV offload)"
-        )
+        _validate_kv_transfer_config(cfg, pooled)
     if pooled and c.enable_prefix_caching and c.mamba_cache_mode != "align":
         raise ValueError("Qwen4Exp unified pool requires mamba_cache_mode='align'")
     offload = bool(plan.value("PLE_CPU_OFFLOAD"))
@@ -720,3 +1166,113 @@ def validate_mtp_config(cfg):
         raise ValueError("Qwen4Exp TPU MTP currently requires data_parallel_size=1")
     if getattr(cfg.cache_config, "mamba_cache_mode", "none") not in ("none", "align"):
         raise ValueError("Qwen4Exp MTP requires mamba_cache_mode 'none' or 'align'")
+
+
+def _validate_pd_transfer(cfg, transfer, pooled: bool) -> None:
+    p, c = cfg.parallel_config, cfg.cache_config
+    role = getattr(transfer, "kv_role", None)
+    module_path = getattr(transfer, "kv_connector_module_path", None)
+    if (
+        not pooled
+        or module_path not in (None, PD_CONNECTOR_MODULE)
+        or c.cache_dtype not in ("fp8", "fp8_e4m3")
+        or role not in ("kv_producer", "kv_consumer", "kv_both")
+    ):
+        raise ValueError(
+            "Qwen4Exp PD requires the unified pool, FP8 KV cache, and "
+            f"{PD_CONNECTOR} with a valid kv_role"
+        )
+    if cfg.speculative_config is not None:
+        is_prod = _transfer_is_producer(transfer)
+        decode_only_mtp = (
+            not is_prod
+            and int(p.pipeline_parallel_size or 1) == 1
+            and int(p.tensor_parallel_size or 1) > 1
+        )
+        if not (decode_only_mtp or pd_prefill_mtp_producer(cfg)):
+            raise ValueError(
+                "Qwen4Exp PD requires MTP off (MTP is admitted only on a "
+                "staged TP>1 decode or a flagged PP TP1 K=1 producer)"
+            )
+
+
+def _validate_offload_transfer(cfg, transfer, pooled: bool) -> None:
+    c = cfg.cache_config
+    if not pooled:
+        raise ValueError("Qwen4Exp host offload requires the unified pool")
+    role = getattr(transfer, "kv_role", None)
+    module_path = getattr(transfer, "kv_connector_module_path", None)
+    if role != "kv_both" or module_path not in (None, OFFLOAD_CONNECTOR_MODULE):
+        raise ValueError(
+            f"Qwen4Exp host offload requires kv_role='kv_both' and {OFFLOAD_CONNECTOR}"
+        )
+    if not c.enable_prefix_caching:
+        raise ValueError("Qwen4Exp host offload requires prefix caching")
+    if getattr(c, "mamba_cache_mode", "none") != "align":
+        raise ValueError("Qwen4Exp host offload requires mamba_cache_mode='align'")
+    extra = getattr(transfer, "kv_connector_extra_config", None)
+    extra = extra if isinstance(extra, dict) else {}
+    cpu_bytes = extra.get("cpu_bytes_to_use")
+    if (
+        isinstance(cpu_bytes, bool)
+        or not isinstance(cpu_bytes, (int, float))
+        or cpu_bytes <= 0
+    ):
+        raise ValueError("Qwen4Exp host offload requires positive cpu_bytes_to_use")
+    if extra.get("blocks_per_chunk") not in (None, 1) or (
+        extra.get("block_size") is not None
+    ):
+        raise ValueError(
+            "Qwen4Exp host offload moves one pool page per block "
+            "(leave blocks_per_chunk=1 and block_size unset)"
+        )
+    if int(envs.QWEN4_EXP_PP_LOGICAL_BLOCKS_FACTOR) != 1:
+        raise ValueError(
+            "Qwen4Exp host offload does not support "
+            "QWEN4_EXP_PP_LOGICAL_BLOCKS_FACTOR != 1"
+        )
+
+
+def _validate_kv_transfer_config(cfg, pooled: bool) -> None:
+    transfer = cfg.kv_transfer_config
+    connector = getattr(transfer, "kv_connector", None)
+    if connector == PD_CONNECTOR:
+        _validate_pd_transfer(cfg, transfer, pooled)
+        return
+    if connector == OFFLOAD_CONNECTOR:
+        _validate_offload_transfer(cfg, transfer, pooled)
+        return
+    if connector == MULTI_CONNECTOR:
+        module_path = getattr(transfer, "kv_connector_module_path", None)
+        role = getattr(transfer, "kv_role", None)
+        children = _multi_transfer_children(transfer)
+        if (
+            module_path not in (None, MULTI_CONNECTOR_MODULE)
+            or role != "kv_producer"
+            or children is None
+            or len(children) != 2
+        ):
+            raise ValueError(
+                "Qwen4Exp TPUMultiConnector admits a PD producer with "
+                f"{OFFLOAD_CONNECTOR} only"
+            )
+        wrapped = [_child_transfer_config(ch) for ch in children]
+        by_name = {getattr(ch, "kv_connector", None): ch for ch in wrapped}
+        if (
+            set(by_name) != {PD_CONNECTOR, OFFLOAD_CONNECTOR}
+            or getattr(by_name[PD_CONNECTOR], "kv_role", None) != "kv_producer"
+        ):
+            raise ValueError(
+                "Qwen4Exp TPUMultiConnector admits a PD producer with "
+                f"{OFFLOAD_CONNECTOR} only"
+            )
+        _validate_pd_transfer(cfg, by_name[PD_CONNECTOR], pooled)
+        _validate_offload_transfer(cfg, by_name[OFFLOAD_CONNECTOR], pooled)
+        return
+    raise ValueError(
+        f"Qwen4Exp PD requires {PD_CONNECTOR}, {OFFLOAD_CONNECTOR}, or "
+        f"{MULTI_CONNECTOR}, got {connector!r}"
+    )
+
+
+_register_non_prefix_cacheable_types()
