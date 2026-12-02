@@ -1185,12 +1185,13 @@ class TestModelForward:
         assert (kwargs["inputs_embeds"] is hidden) == identity_switch
         decoder_ctx = contexts[-1]
         meta = decoder_ctx.attn_metadata["layer_0"]
+        # Two real rows, two padding rows: the decoder derives that mask
+        # in-graph from query_start_loc[-1] (epic #3919), so the context
+        # carries none.
         torch.testing.assert_close(
             meta.query_start_loc, torch.tensor([0, 2], dtype=torch.int32)
         )
-        torch.testing.assert_close(
-            decoder_ctx.is_padding, torch.tensor([False, False, True, True])
-        )
+        assert decoder_ctx.is_padding is None
 
 
 # ==============================================================================

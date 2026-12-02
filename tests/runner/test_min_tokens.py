@@ -669,7 +669,7 @@ def test_plain_step_masks_below_min_tokens(num_output, expected):
         patch.object(AsyncTPUCopyState, "from_device_chunks", side_effect=host_copy),
         torch.compiler.set_stance("force_eager"),
     ):
-        output = TPUModelRunner.sample_tokens(runner, None)
+        output = TPUModelRunner._sample_tokens(runner, None)
     assert output.sampled_token_ids == [[expected]]
 
 
@@ -682,9 +682,9 @@ def test_plain_step_masks_random_sampling_below_min_tokens(num_output, expected)
     runner = _plain_step_runner(num_output, logits)
     runner.input_batch.all_greedy = False
     runner._build_padded_sampling_params = lambda *_args: PaddedSamplingParams(
-        torch.ones((1, 1)),
-        torch.zeros((1, 1), dtype=torch.int32),
-        torch.ones((1, 1)),
+        temperatures=torch.ones((1, 1)),
+        top_k=torch.zeros((1, 1), dtype=torch.int32),
+        top_p=torch.ones((1, 1)),
         use_top_k=False,
         use_top_p=False,
     )
@@ -722,7 +722,7 @@ def test_top_tokens_step_with_a_request_below_min_tokens_is_refused():
         GreedyTokenIds(torch.zeros(1, dtype=torch.int32))
     ]
     with pytest.raises(AssertionError, match="below min_tokens"):
-        TPUModelRunner.sample_tokens(runner, None)
+        TPUModelRunner._sample_tokens(runner, None)
 
 
 def test_plain_step_logprobs_come_from_the_unmasked_logits():
@@ -758,7 +758,7 @@ def test_plain_step_logprobs_come_from_the_unmasked_logits():
         patch.object(AsyncTPUCopyState, "from_device_chunks", side_effect=host_copy),
         torch.compiler.set_stance("force_eager"),
     ):
-        output = TPUModelRunner.sample_tokens(runner, None)
+        output = TPUModelRunner._sample_tokens(runner, None)
     assert output.sampled_token_ids == [[5]]  # sampled from the masked logits
     assert len(seen) == 1 and seen[0][0, 3] == 4.0  # logprobs from the raw ones
 
@@ -811,7 +811,7 @@ def test_draft_less_chunk_of_a_spec_step_masks_below_min_tokens(num_output, expe
         patch.object(AsyncTPUCopyState, "from_device_chunks", side_effect=host_copy),
         torch.compiler.set_stance("force_eager"),
     ):
-        output = TPUModelRunner.sample_tokens(runner, None)
+        output = TPUModelRunner._sample_tokens(runner, None)
     assert output.sampled_token_ids == [[7], [expected]]
 
 
@@ -871,7 +871,7 @@ def _run_sample_tokens(runner):
         patch.object(AsyncTPUCopyState, "from_device_chunks", side_effect=host_copy),
         torch.compiler.set_stance("force_eager"),
     ):
-        return TPUModelRunner.sample_tokens(runner, None)
+        return TPUModelRunner._sample_tokens(runner, None)
 
 
 def _one_request_verify_md():
@@ -958,13 +958,12 @@ def _verify(min_toks, grammar=False, start=0, grammar_only_stop=None, greedy=Tru
     )
     runner = _runner(SimpleNamespace(no_top_k=True, no_top_p=True))
     runner.speculative_config = spec_config
-    runner.drafter = None
     runner.rejection_sampler = RejectionSampler(spec_config, torch.device("cpu"))
     runner.sample_from_logits_func = runner.sample_from_logits
     runner._build_padded_sampling_params = lambda *_args: PaddedSamplingParams(
-        torch.full((2, 1), 0.01),
-        torch.zeros((2, 1), dtype=torch.int32),
-        torch.ones((2, 1)),
+        temperatures=torch.full((2, 1), 0.01),
+        top_k=torch.zeros((2, 1), dtype=torch.int32),
+        top_p=torch.ones((2, 1)),
         use_top_k=False,
         use_top_p=False,
     )

@@ -7450,12 +7450,33 @@ class TPUModelRunner(GPUModelRunner):
         room = self.max_model_len - P
         steps = max(0, room // (1 + K) - 1)
         n_decode = min(3 if short else max(5, K + 2), steps)
-        # The mixed steps below advance the decode requests too: at most two
-        # budget-filling steps and one per smaller token bucket.
-        n_mixed = (
-            min(2 + len(self.num_tokens_paddings), steps - n_decode) if mixed else 0
-        )
-        max_pos = min(self.max_model_len, P + (n_decode + n_mixed) * (1 + K))
+        # Mixed verify+prefill steps at the full step budget: R verify windows
+        # plus one prefill chunk filling the budget, then two prefill requests
+        # sharing the step while the first finishes. Saturated serving runs
+        # both shapes; the decode-only steps below never compile them. A
+        # prompt's last chunk shorter than the budget puts the step in a
+        # smaller token bucket, whose programs serving would otherwise compile
+        # on first use: one prefill filling each.
+        variants: list[list[int]] = []
+        P_mix = 0
+        if (
+            mixed
+            and self.max_num_reqs >= R + 1
+            and int(self.max_num_tokens) - R * (1 + K) >= P
+        ):
+            P_mix = int(self.max_num_tokens) - R * (1 + K)
+            P_mix = max(P, min(P_mix, self.max_model_len - (1 + K) - 1))
+            variants = [[P_mix]]
+            if self.max_num_reqs >= R + 2 and P_mix >= 2 * P:
+                variants.append([P_mix // 2, P_mix - P_mix // 2])
+            variants += [
+                [int(b) - R * (1 + K)]
+                for b in self.num_tokens_paddings
+                if P <= int(b) - R * (1 + K) < P_mix
+            ]
+        # Each mixed step also advances the decode requests by one window.
+        variants = variants[: max(0, steps - n_decode)]
+        max_pos = min(self.max_model_len, P + (n_decode + len(variants)) * (1 + K))
         # All request/group pairs share one physical block pool.
         group_nblks = [
             _spec_warmup_group_num_blocks(self, group, max_pos)
@@ -7534,34 +7555,11 @@ class TPUModelRunner(GPUModelRunner):
                 self.sample_tokens(None)
                 self.take_draft_token_ids()
                 nct = [x + 1 for x in nct]
-            if (
-                mixed
-                and self.max_num_reqs >= R + 1
-                and int(self.max_num_tokens) - R * (1 + K) >= P
-            ):
-                # Mixed verify+prefill steps at the full step budget: R verify
-                # windows plus one prefill chunk filling the budget, then two
-                # prefill requests sharing the step while the first finishes.
-                # Saturated serving runs both shapes; the decode-only steps
-                # above never compile them.
-                P_mix = int(self.max_num_tokens) - R * (1 + K)
-                P_mix = max(P, min(P_mix, self.max_model_len - (1 + K) - 1))
+            if variants:
                 mix_nblks = [
                     _spec_warmup_group_num_blocks(self, g, P_mix + 1 + K)
                     for g in self.kv_cache_config.kv_cache_groups
                 ]
-                variants = [[P_mix]]
-                if self.max_num_reqs >= R + 2 and P_mix >= 2 * P:
-                    variants.append([P_mix // 2, P_mix - P_mix // 2])
-                # A prompt's last chunk shorter than the budget puts the step
-                # in a smaller token bucket, whose programs serving would
-                # otherwise compile on first use: one prefill filling each.
-                variants += [
-                    [int(b) - R * (1 + K)]
-                    for b in self.num_tokens_paddings
-                    if P <= int(b) - R * (1 + K) < P_mix
-                ]
-                variants = variants[:n_mixed]
                 prev_ids: list[str] = []
                 for vi, plist in enumerate(variants):
                     # The prior variant is retired in this same step;
