@@ -124,6 +124,11 @@ def _unsupported_reason(layer: torch.nn.Module, model_config) -> str | None:
         return (
             f"rotary_dim {rot} is not an even width in (0, head_dim {layer.head_dim}]"
         )
+    if layer.head_dim % 128 != 0:
+        # The kernel slices each head's q, gate and k columns out of its
+        # blocks at multiples of head_dim; its tests cover head_dim 128 and
+        # 256 only, where every slice starts on a 128-lane boundary.
+        return f"head_dim {layer.head_dim} is not a multiple of 128"
     if mm_config is not None and not mm_config.language_model_only:
         return "multimodal positions need M-RoPE; serve with --language-model-only"
     return None

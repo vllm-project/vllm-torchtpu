@@ -78,8 +78,9 @@ vLLM's path unless the setting is `true`.
   fused projection equals the eager one bit for bit.
 - **When a layer keeps the eager path:** the attention has no output gate,
   the rope is not NeoX style, the rope cache is narrower than the rotary
-  dims, the rotary width is odd, or the positions are multimodal (serve with
-  `--language-model-only`). A warning names the reason.
+  dims, the rotary width is odd, the head dim is not a multiple of 128, or
+  the positions are multimodal (serve with `--language-model-only`). A
+  warning names the reason.
 - **Log lines:** `[Attention] Fused q/k norm + rope: <n> query and <m> kv
   heads per device run the fused q/k norm + rope + gate kernel.` when it
   runs; `Qwen3.5 fused q/k norm + rope off: ...` on a Qwen3.5 engine where

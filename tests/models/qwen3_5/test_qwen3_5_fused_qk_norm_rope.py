@@ -570,6 +570,35 @@ def test_prebuild_declines_an_odd_rotary_width(monkeypatch):
     assert f"rotary_dim {ROT - 1} is not an even width" in warnings[0]
 
 
+@pytest.mark.parametrize("head_dim", [64, 192])
+def test_prebuild_declines_a_head_dim_off_the_lane_width(monkeypatch, head_dim):
+    """The kernel slices each head's columns at multiples of head_dim, tested
+    only where those start on 128-lane boundaries; any other head_dim keeps
+    vLLM's eager path and says why."""
+    warnings = []
+    monkeypatch.setattr(
+        fused.logger, "warning_once", lambda msg, *args: warnings.append(msg % args)
+    )
+    layer = _layer(fused_qk_norm_rope=False)
+    layer.head_dim = head_dim
+    with set_current_vllm_config(_vllm_config(16, 0)):
+        assert not fused._prebuild(layer, SimpleNamespace(multimodal_config=None))
+    assert not fused._ops
+    assert warnings == [
+        f"[Attention] Fused q/k norm + rope: head_dim {head_dim} is not a "
+        "multiple of 128; running the eager q/k norm and rope."
+    ]
+
+
+def test_prebuild_arms_a_head_dim_of_128():
+    """head_dim 128, the kernel tests' full-rope geometry, arms like 256."""
+    layer = _layer(fused_qk_norm_rope=False)
+    layer.head_dim = 128
+    with set_current_vllm_config(_vllm_config(16, 0)):
+        assert fused._prebuild(layer, SimpleNamespace(multimodal_config=None))
+    assert len(fused._ops) == 1
+
+
 def test_prebuild_arms_both_backbone_and_eagle_head_graphs():
     """Because the row-count fork lives inside the lowered JAX op rather than
     in Python during Dynamo tracing, both 'backbone' and 'eagle_head' arm."""
