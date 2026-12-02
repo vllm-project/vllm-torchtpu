@@ -574,9 +574,10 @@ def test_pallas_bf16_exact_rank_parity_on_fallback_rows_on_tpu():
     x_np = rng.normal(0.0, 0.25, size=(batch, hidden)).astype(np.float32)
     w_np = rng.normal(0.0, 0.25, size=(shard_v, hidden)).astype(np.float32)
 
-    # Rows 0..1: 6 lane-0 tokens whose fp32 logits differ slightly (~0.004) so
-    # they tie after bf16 soft_cap/scale rounding (forcing m_star == theta_cert)
-    # but would split ranks if XLA folded away bf16 rounding inside lax.cond.
+    # Rows 0..1: 6 lane-0 tokens whose fp32 logits decrease strictly from tid=0
+    # (6.015 down to 6.000) so all 6 tie after bf16 soft_cap/scale rounding
+    # (forcing m_star == theta_cert, rank=6), whereas folding away bf16 rounding
+    # inside lax.cond leaves tid=0 strictly largest and drops its rank to 1.
     x_np[0] = 0.0
     x_np[0, 0] = 1.0
     x_np[0, 1] = 1.0
@@ -584,7 +585,7 @@ def test_pallas_bf16_exact_rank_parity_on_fallback_rows_on_tpu():
     for slot in range(6):
         tid = slot * LANE_WIDTH
         w_np[tid, 0] = 6.0
-        w_np[tid, 1] = float(slot) * 0.003
+        w_np[tid, 1] = float(5 - slot) * 0.003
 
     x = jnp.asarray(x_np, dtype=jnp.bfloat16)
     w = jnp.asarray(w_np, dtype=jnp.bfloat16)
@@ -654,6 +655,9 @@ def test_pallas_bf16_exact_rank_parity_on_fallback_rows_on_tpu():
         ],
         dtype=np.int32,
     )
+    ref_fp32 = np.array((30.0 * np.tanh(raw / 30.0)) * 0.9, copy=True)
+    ref_fp32[:, valid_v:] = -np.inf
+    assert int(np.sum(ref_fp32[0] >= ref_fp32[0, int(toks_np[0])])) == 1
     assert expected_ranks[0] >= 6
     assert np.array_equal(ranks_np, expected_ranks)
     # Confirm at least one pure-temp row drew a low-ranked tail token.
