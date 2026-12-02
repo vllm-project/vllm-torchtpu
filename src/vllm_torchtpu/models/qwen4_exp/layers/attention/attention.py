@@ -15,31 +15,33 @@
 
 from __future__ import annotations
 
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 import torch
 from torch import nn
-from transformers import Qwen4ExpTextConfig
-from vllm.config import CacheConfig, ModelConfig
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 from vllm.model_executor.layers.linear import QKVParallelLinear, RowParallelLinear
-from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 from vllm.model_executor.layers.rotary_embedding import get_rope
 
-from vllm_torchtpu.models.qwen4_exp.attention.plan import (
+from vllm_torchtpu.models.qwen4_exp.layers.attention.plan import (
     AttentionDesc,
     AttentionPlan,
     CoreAttn,
     OutProj,
     QKVProj,
 )
-from vllm_torchtpu.models.qwen4_exp.attention.qsa import (
+from vllm_torchtpu.models.qwen4_exp.layers.attention.qsa import (
     Qwen4ExpQSA,
     dense_max_model_len,
 )
+
+if TYPE_CHECKING:
+    from transformers import Qwen4ExpTextConfig
+    from vllm.config import CacheConfig, ModelConfig
+    from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 
 
 class Qwen4ExpAttention(nn.Module):
@@ -85,7 +87,7 @@ class Qwen4ExpAttention(nn.Module):
         self.rotary_emb = get_rope(
             head_size=self.head_dim,
             max_position=config.max_position_embeddings,
-            rope_parameters=cast(dict[str, object] | None, config.rope_parameters),
+            rope_parameters=cast("dict[str, object] | None", config.rope_parameters),
         )
         self.attn = Attention(
             self.num_heads,
@@ -195,8 +197,9 @@ class Qwen4ExpAttention(nn.Module):
                     metadata = attn_metadata[self.attn.layer_name]
                     kv_scales = torch.stack(
                         [
-                            cast(torch.Tensor, self.attn._k_scale),
-                            cast(torch.Tensor, self.attn._v_scale),
+                            # Upstream vLLM stores KV scales on private buffers.
+                            cast("torch.Tensor", self.attn._k_scale),  # noqa: SLF001
+                            cast("torch.Tensor", self.attn._v_scale),  # noqa: SLF001
                         ]
                     ).float()
                 else:
