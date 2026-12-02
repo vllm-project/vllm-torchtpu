@@ -403,6 +403,15 @@ def synchronize_tensors(
     sync.synchronize(tensors=tensors, wait=wait)
 
 
+def record_tpu_event() -> torch.Event:
+    """Create and record a TPU stream event for all work submitted so far."""
+    from torch.tpu import Event
+
+    event = Event()
+    event.record()
+    return event
+
+
 # Copied by `fresh_buffer` through bfloat16, which holds each of their non-NaN
 # values exactly. Not `float4_e2m1fn_x2`: it packs two values per element, and
 # a bfloat16 round trip corrupts it.

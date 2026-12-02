@@ -1541,7 +1541,7 @@ class TestWorkerSideConnector(unittest.TestCase):
                 side_effect=lambda pools: order.append("enqueue"),
             ) as enq,
             patch(
-                "vllm_torchtpu.offload.raiden_connector._record_fence_event",
+                "vllm_torchtpu.offload.raiden_connector.record_tpu_event",
                 side_effect=lambda: order.append("record") or event,
             ) as rec,
             patch(

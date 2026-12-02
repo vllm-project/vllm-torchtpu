@@ -130,7 +130,7 @@ def _build(monkeypatch, stages, columns=1, side=False, depth=2, transport=None):
     monkeypatch.setattr(torch.distributed, "isend", transport.isend)
     monkeypatch.setattr(torch.distributed, "irecv", transport.irecv)
     monkeypatch.setattr(pp_buffered, "_flush", lambda tensors: None)
-    monkeypatch.setattr(pp_buffered, "_fence", _Fence)
+    monkeypatch.setattr(pp_buffered, "record_tpu_event", _Fence)
     read = pp_buffered._first_and_last
 
     def first_and_last(x):
@@ -537,7 +537,7 @@ def _hold_fences(monkeypatch):
         fences.append(_HeldFence())
         return fences[-1]
 
-    monkeypatch.setattr(pp_buffered, "_fence", record_fence)
+    monkeypatch.setattr(pp_buffered, "record_tpu_event", record_fence)
     return fences
 
 
