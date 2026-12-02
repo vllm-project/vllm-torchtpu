@@ -191,7 +191,7 @@ def build_draft_call(
             k_scale=layer.k_scale, v_scale=layer.v_scale,
             layer_major_tables=LONG_CONTEXT["hbm_tables"],
         )
-        return tuple(d[n] for n in names) + (d["ring_raw"][1], d["rope_rows"])
+        return tuple(d[n] for n in names) + (d["ring_tags"], d["rope_rows"])
 
     # Kernel extras, then the ring tags and rope rows the cache writer reuses, as the
     # target's whole-step call does (its ring rows are the kernel's `qsa_ring`).
