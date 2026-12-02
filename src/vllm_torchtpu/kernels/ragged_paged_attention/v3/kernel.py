@@ -2975,10 +2975,20 @@ def ragged_paged_attention(
             "bkv_csz": block_sizes[3],
         }
 
-    # Skip empty case launches (e.g. empty RPAd / RPAm during static-verify decode)
-    # without altering numerical outputs.
+    # Skip empty case launches via jax.lax.cond on small decode/verify buckets
+    # (M < 4096) without altering numerical outputs. At M >= 4096, the
+    # conditional acts as an XLA layout barrier that forces synchronous 5-D Q
+    # copies instead of overlapped async SparseCore offload (~1.84 ms/16L at
+    # M=4096 and ~1.62-2.41 ms/16L at M=16384 on TPU v7x).
+    skip_empty_cond = max_num_tokens < 4096
+
+    def _maybe_run(pred, run_fn, operands):
+        if skip_empty_cond:
+            return jax.lax.cond(pred, run_fn, lambda args: args, operands)
+        return run_fn(operands)
+
     # Decode-only
-    q, kv_cache = jax.lax.cond(
+    q, kv_cache = _maybe_run(
         distribution[0] > 0,
         lambda args: run_rpa_kernel(
             args[0],
@@ -2987,12 +2997,11 @@ def ragged_paged_attention(
             static_q_len=1,
             case=RpaCase.DECODE,
         ),
-        lambda args: args,
         (q, kv_cache),
     )
     if chunk_prefill_size is not None:
         # Prefill-only
-        q, kv_cache = jax.lax.cond(
+        q, kv_cache = _maybe_run(
             distribution[1] > distribution[0],
             lambda args: run_rpa_kernel(
                 args[0],
@@ -3003,11 +3012,10 @@ def ragged_paged_attention(
                 static_q_len=chunk_prefill_size,
                 case=RpaCase.PREFILL,
             ),
-            lambda args: args,
             (q, kv_cache),
         )
     # Mixed
-    q, kv_cache = jax.lax.cond(
+    q, kv_cache = _maybe_run(
         distribution[2] > distribution[1],
         lambda args: run_rpa_kernel(
             args[0],
@@ -3016,7 +3024,6 @@ def ragged_paged_attention(
             static_q_len=None,
             case=RpaCase.MIXED,
         ),
-        lambda args: args,
         (q, kv_cache),
     )
 

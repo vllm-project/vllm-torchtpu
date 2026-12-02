@@ -484,3 +484,32 @@ def test_shared_prefix_static_verify_mnt128_parity(kv_dtype, page_size):
     np.testing.assert_array_equal(
         np.asarray(c_on, np.float32), np.asarray(c_off, np.float32)
     )
+
+
+def test_empty_case_cond_gated_below_4096_on_tpu():
+    import jax
+
+    if jax.default_backend() != "tpu":
+        pytest.skip("Requires TPU backend.")
+    page_size, num_pages = 1600, 16
+    cache = jnp.zeros((num_pages, page_size, 1, 4, 256), dtype=jnp.float8_e4m3fn)
+    block_tables = jnp.arange(128 * 8, dtype=jnp.int32) % num_pages
+    dist = jnp.asarray([0, 0, 1], dtype=jnp.int32)
+
+    for m_tok, expect_cond in [(512, True), (4096, False)]:
+        q = jnp.zeros((m_tok, 12, 256), dtype=jnp.bfloat16)
+        k = jnp.zeros((m_tok, 2, 256), dtype=jnp.float8_e4m3fn)
+        v = jnp.zeros((m_tok, 2, 256), dtype=jnp.float8_e4m3fn)
+        kvl = jnp.asarray([m_tok] + [0] * 127, dtype=jnp.int32)
+        qsl = jnp.asarray([0] + [m_tok] * 128, dtype=jnp.int32)
+        hlo = (
+            jax.jit(
+                lambda q, k, v, c, kvl, bt, qsl, d: rpa_v3.ragged_paged_attention(
+                    q, k, v, c, kvl, bt, qsl, d, sm_scale=256**-0.5
+                )
+            )
+            .lower(q, k, v, cache, kvl, block_tables, qsl, dist)
+            .compile()
+            .as_text()
+        )
+        assert ("conditional(" in hlo) is expect_cond
