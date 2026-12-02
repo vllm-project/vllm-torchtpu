@@ -2085,8 +2085,8 @@ def _pair_loop(
 
         def one(g, queue=0):
             key = work_page_ref[base + g]
-            if no_rows:  # probe: no table lookup, wrong pages
-                page = jnp.clip(key, 0, kv_hbm_ref.shape[0] - 1)
+            if no_rows:  # probe: no table lookup, wrong (but spread) pages
+                page = jax.lax.rem(jnp.maximum(key, 0), kv_hbm_ref.shape[0])
             elif direct_pages:  # `page_table_ref`: the union's physical pages
                 page = page_table_ref[base + g]
             elif rows is None:
