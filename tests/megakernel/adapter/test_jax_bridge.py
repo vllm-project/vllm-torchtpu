@@ -41,14 +41,14 @@ from vllm_torchtpu.megakernel.adapter.jax_bridge import (
 
 
 def _mesh(n: int = 1) -> jax.sharding.Mesh:
-    return jax.sharding.Mesh(np.asarray(jax.devices()[:n]), ("tp",))
+    return jax.sharding.Mesh(np.asarray(jax.devices("cpu")[:n]), ("tp",))
 
 
 @pytest.fixture
 def tp2() -> jax.sharding.Mesh:
     """A 2-device `("tp",)` mesh (the suite's CPU devices)."""
-    if len(jax.devices()) < 2:
-        pytest.skip(f"needs 2 JAX devices, found {len(jax.devices())}")
+    if len(jax.devices("cpu")) < 2:
+        pytest.skip(f"needs 2 JAX devices, found {len(jax.devices('cpu'))}")
     return _mesh(2)
 
 
@@ -76,6 +76,29 @@ def test_cpu_round_trip_copies_donated_outputs_back_in_place() -> None:
     assert state.tolist() == [2, 3, 4, 5]
 
 
+def test_donated_output_goes_back_into_an_input_at_another_index() -> None:
+    """`donate` maps an output index to an input index: output 0 updates
+    input 2 in place and is returned as that tensor; output 1 is new."""
+
+    def fn(x: jax.Array, w: jax.Array, state: jax.Array) -> tuple[Any, Any]:
+        return state + x.sum().astype(state.dtype), x * w
+
+    step = build_jax_step_op(
+        fn,
+        mesh=_mesh(),
+        in_specs=(P(), P(), P()),
+        out_specs=(P(), P()),
+        donate={0: 2},
+    )
+    x, w = torch.ones(3), torch.tensor(2.0)
+    state = torch.zeros(4, dtype=torch.int32)
+    ptr = state.data_ptr()
+    new_state, y = step(x, w, state)
+    assert new_state is state and state.data_ptr() == ptr
+    assert state.tolist() == [3, 3, 3, 3] and torch.equal(y, x * 2)
+    assert torch.equal(x, torch.ones(3))
+
+
 def test_single_output_spec_returns_a_tensor_and_traces_with_a_fake() -> None:
     step = build_jax_step_op(
         lambda a: a.sum(axis=0), mesh=_mesh(), in_specs=(P(),), out_specs=P()
@@ -92,6 +115,14 @@ def test_bad_donate_and_cpu_interpret_off() -> None:
     with pytest.raises(ValueError, match="output 0 to input 1: out of range"):
         build_jax_step_op(
             lambda a: a, mesh=_mesh(), in_specs=(P(),), out_specs=P(), donate={0: 1}
+        )
+    with pytest.raises(ValueError, match="donate maps two outputs to one input"):
+        build_jax_step_op(
+            lambda a, b: (a, a),
+            mesh=_mesh(),
+            in_specs=(P(), P()),
+            out_specs=(P(), P()),
+            donate={0: 1, 1: 1},
         )
     step = build_jax_step_op(
         lambda a: a,
@@ -139,9 +170,11 @@ def test_fake_kernel_follows_the_specs(
 
 
 def test_fake_kernel_with_multi_axis_and_trailing_dims() -> None:
-    if len(jax.devices()) < 4:
-        pytest.skip(f"needs 4 JAX devices, found {len(jax.devices())}")
-    mesh = jax.sharding.Mesh(np.asarray(jax.devices()[:4]).reshape(2, 2), ("a", "b"))
+    if len(jax.devices("cpu")) < 4:
+        pytest.skip(f"needs 4 JAX devices, found {len(jax.devices('cpu'))}")
+    mesh = jax.sharding.Mesh(
+        np.asarray(jax.devices("cpu")[:4]).reshape(2, 2), ("a", "b")
+    )
 
     def fn(x: jax.Array, w: jax.Array) -> tuple[Any, Any]:
         return x.sum(axis=1), jnp.concatenate([w, w])
