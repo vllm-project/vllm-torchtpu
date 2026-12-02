@@ -334,11 +334,11 @@ class SplitWeightsRef(RhsRef):
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True)
 class MetadataRef:
-    gm_id_to_group_id: jax.Array
-    gm_id_to_m_offset: jax.Array
+    gm_id_to_group_id: Any
+    gm_id_to_m_offset: Any
     # experts_per_visit > 1: global row bounds of each expert of a visit's
     # block, E + 1 per gm tile; unused (size 1) otherwise.
-    gm_id_to_sub_bounds: jax.Array
+    gm_id_to_sub_bounds: Any
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1026,8 +1026,10 @@ def _multi_expert_visit(
                 _, start = sub_expert_window(
                     lo, hi, sublane=sublane, bucket_base=bucket_base, tile_m=tile_m
                 )
-                start = pl.multiple_of(start, sublane)
+                start = pl.multiple_of(cast(jax.Array, start), sublane)
                 acc = matmul(True, True, bucket_m, rhs_ref=rhs_s, row_start=start)
+                if cfgs.rhs_cfgs.has_global_scale:
+                    acc = acc.astype(jnp.float32) * rhs_s.get_global_scale()
                 if cfgs.rhs_cfgs.has_bias:
                     acc += rhs_s.get_bias().astype(acc.dtype)
                 acc = apply_act_fn(acc, cfgs.fuse_act)
@@ -1475,8 +1477,8 @@ def fused_mlp_kernel_main(
     +0 to this visit's last partial sublane group (-0 becomes +0). gmm2's output
     does not depend on the sign of a zero in its lhs: each row's quantization
     uses |x|, and its accumulator starts at +0, so a zero product sum is +0
-    either way. The output is therefore bit-identical (interpret check with
-    signed-zero-rich cases: scratch/pmoe/q38_pmoe_interp_fmlp.py).
+    either way. The output is therefore bit-identical to the two-kernel path
+    including signed-zero cases.
     """
     if cfgs1.experts_per_visit > 1:
         num_gm = fill_metadata_blocks(lhs_group_sizes_ref, metadata_ref, cfgs=cfgs1)
@@ -1548,9 +1550,13 @@ def gmm_mlp_v2(
 ) -> jax.Array:
     """gmm_v2(gmm_v2(lhs, w1, fuse_act), w2) as one kernel (fused expert MLP),
     bitwise equal to the two calls with zero_initialize=False and the same
-    tilings, at experts_per_visit E in (1, 2, 4) (both stages visit the same E
-    consecutive experts per step; the two-kernel path is bitwise across E).
-    Non-EP only (group offset 0)."""
+    tilings, at experts_per_visit E in (1, 2) (both stages visit the same E
+    consecutive experts per step; larger E exceeds v7x's 64 MB VMEM when both
+    w1 and w2 are triple-buffered). Non-EP only (group offset 0)."""
+    if experts_per_visit not in (1, 2):
+        raise ValueError(
+            f"gmm_mlp_v2 supports experts_per_visit in (1, 2), got {experts_per_visit}"
+        )
     tile_info1 = calculate_tiling if tile_info1 is None else tile_info1
     tile_info2 = calculate_tiling if tile_info2 is None else tile_info2
     size_m = lhs.shape[0]
@@ -1595,13 +1601,15 @@ def gmm_mlp_v2(
         pack_out=pack_out,
         **common,
     )
+    if cfgs1.rhs_cfgs.has_compact_scale or cfgs2.rhs_cfgs.has_compact_scale:
+        raise ValueError("gmm_mlp_v2 does not support compact uint8 scales")
     t1, t2 = cfgs1.tiles, cfgs2.tiles
     if not (
         t1.tile_m == t2.tile_m
         and t1.bucket_base == t2.bucket_base
         and t1.tile_k >= cfgs1.dims.size_k
-        and t2.tile_k >= cfgs2.dims.size_k
-        and t1.tile_n >= cfgs1.out_size_n
+        and t2.tile_k == cfgs2.dims.size_k
+        and t1.tile_n == cfgs1.out_size_n
         and t2.tile_n >= cfgs2.out_size_n
         and cfgs1.dims.size_lhs_sublane == cfgs2.dims.size_lhs_sublane
     ):
@@ -1654,6 +1662,7 @@ def gmm_mlp_v2(
                 ),
             ],
             out_specs=hbm,
+            # pyrefly: ignore[bad-argument-type]
             scratch_shapes=scratch_shapes,
         ),
         compiler_params=pltpu.CompilerParams(
@@ -1831,7 +1840,7 @@ def calculate_tiling(
 
 
 def validate_inputs(
-    lhs: jax.Array,
+    lhs: jax.Array | jax.ShapeDtypeStruct,
     rhs: jax.Array,
     rhs_scale: jax.Array | None,
     rhs_bias: jax.Array | None,
@@ -1936,7 +1945,7 @@ def get_scope_name(cfgs: GmmConfigs) -> str:
 
 
 def make_gmm_configs(
-    lhs: jax.Array,
+    lhs: jax.Array | jax.ShapeDtypeStruct,
     rhs: jax.Array,
     rhs_scale: jax.Array | None,
     rhs_bias: jax.Array | None,
@@ -2336,7 +2345,7 @@ def gmm_v2(
             f"the MXU column size {pltpu.get_tpu_info().mxu_column_size}"
         )
     if rhs_global_scale is not None:
-        global_shape = (dims.size_group, 1, dims.size_n)
+        global_shape = (dims.size_group, 1, rhs.shape[-1])
         if (
             rhs_global_scale.dtype != jnp.float32
             or rhs_global_scale.shape != global_shape
@@ -2424,6 +2433,7 @@ def gmm_v2(
                 ),
             ],
             out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
+            # pyrefly: ignore[bad-argument-type]
             scratch_shapes=scratch_shapes,
         ),
         compiler_params=pltpu.CompilerParams(
@@ -2432,6 +2442,7 @@ def gmm_v2(
         ),
         name=get_scope_name(cfgs),
         cost_estimate=get_cost_estimate(cfgs),
+        # pyrefly: ignore[bad-argument-type]
         metadata=get_metadata(cfgs),
     )(group_sizes, group_offset, lhs, rhs_weights)[
         :size_m, : cfgs.out_size_n // 2 if cfgs.pack_out else cfgs.out_size_n

@@ -113,7 +113,9 @@ def main_kernel_v2(
     # SparseCore `.bitcast()` leverages hardware Row-Packing for
     # 16-bit -> 32-bit conversion.
     # The logical row count halves, while physical column dimensions remain unchanged.
+    # pyrefly: ignore[missing-attribute]
     in_hbm_i32 = in_hbm_ref.bitcast(jnp.int32)
+    # pyrefly: ignore[missing-attribute]
     out_hbm_i32 = out_hbm_ref.bitcast(jnp.int32)
 
     num_phys_cols = col_size
@@ -225,9 +227,10 @@ def ragged_gather_v2(
 ) -> jax.Array:
     """Perform gather on indices within dynamic array start and end using BlockSpec.
 
-    The kernel writes whole row blocks. ``trim_rows=False`` returns them as they
-    are (rows past ``indices.size`` hold row ``x[0]``), which spares the copy that
-    trimming a large output costs when the consumer never reads those rows."""
+    The kernel writes whole row blocks covering ``[start, end)``.
+    ``trim_rows=False`` returns them untrimmed (tail slots within the last
+    written block past ``indices.size`` read ``x[0]``), which spares the copy
+    that trimming a large output costs when the consumer never reads them."""
 
     assert x.ndim == 2, "Ragged gather only supports 2d inputs."
     assert indices.ndim == 1, "Ragged gather only supports 1d indices."

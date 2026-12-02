@@ -45,6 +45,11 @@ _ROUTE_INDEX_BITS = 20
 _ROUTE_INDEX_MASK = (1 << _ROUTE_INDEX_BITS) - 1
 
 
+_VALID_BENCH_MODES = frozenset(
+    {"", "skip_math", "half_cols", "dense_pairadd", "dense_forcegate"}
+)
+
+
 def _bench_mode(mode: str = "") -> str:
     """Bench-only attribution knob (TPU_SC_COMBINE_BENCH): "skip_math" keeps
     the row gathers and drops the scatter-adds, "half_cols" scatter-adds the
@@ -52,7 +57,13 @@ def _bench_mode(mode: str = "") -> str:
     "dense_pairadd" reassociates each run's sums and "dense_forcegate" sends
     partial blocks through the run table: must-fail controls of the hash
     comparison. Must stay unset in serving (the output is then wrong)."""
-    return mode.strip()
+    normalized = mode.strip()
+    if normalized not in _VALID_BENCH_MODES:
+        raise ValueError(
+            f"TPU_SC_COMBINE_BENCH={normalized!r}: expected one of "
+            f"{sorted(_VALID_BENCH_MODES)}"
+        )
+    return normalized
 
 
 def _dense_mode(mode: str = "") -> str:
@@ -200,7 +211,9 @@ def _main_kernel(
     gather_cols = col_size // 2 if x_packed else col_size
     half_hidden = out_hbm_ref.shape[-1] // 2
     metadata_block_size = topk * _TOKEN_BLOCK
+    # pyrefly: ignore[missing-attribute]
     x_32b_hbm_ref = x_hbm_ref.bitcast(jnp.int32)
+    # pyrefly: ignore[missing-attribute]
     out_32b_hbm_ref = out_hbm_ref.bitcast(jnp.uint32)
 
     def metadata_block_index(block_id):
@@ -304,6 +317,7 @@ def _main_kernel(
                             feature_indices, route_destinations[route_lane]
                         )
                         plsc.addupdate_scatter(
+                            # pyrefly: ignore[bad-argument-type]
                             accum_vmem_ref,
                             (destination_indices, feature_indices),
                             weighted_values[pair_start]
@@ -333,12 +347,14 @@ def _main_kernel(
                     route_valid = metadata_start + route_lane < valid_route_count
                     scatter_mask = jnp.broadcast_to(route_valid, (_TOKEN_SUBCHUNK,))
                     plsc.addupdate_scatter(
+                        # pyrefly: ignore[bad-argument-type]
                         accum_vmem_ref,
                         (destination_indices, feature_hi),
                         high,
                         mask=scatter_mask,
                     )
                     plsc.addupdate_scatter(
+                        # pyrefly: ignore[bad-argument-type]
                         accum_vmem_ref,
                         (destination_indices, feature_lo),
                         low,
@@ -378,6 +394,7 @@ def _main_kernel(
                         route_valid = metadata_start + route_lane < valid_route_count
                         scatter_mask = jnp.broadcast_to(route_valid, (_TOKEN_SUBCHUNK,))
                         plsc.addupdate_scatter(
+                            # pyrefly: ignore[bad-argument-type]
                             accum_vmem_ref,
                             (destination_indices, feature_indices),
                             weighted_values[route_batch_lane],
@@ -598,6 +615,8 @@ def ragged_gather_reduce(
 
     x_packed: x is gmm_v2's pack_out layout, uint32 [rows, hidden / 2]; the
     result is the same bf16 [tokens, hidden] as for the unpacked rows."""
+    bench_mode = _bench_mode(bench_mode)
+    dense_mode = _dense_mode(dense_mode)
     sc_info = get_sparse_core_info()
     if x_packed:
         assert x.dtype == jnp.uint32, x.dtype
@@ -732,8 +751,6 @@ def ragged_gather_reduce(
         core_axis_name="core",
         subcore_axis_name="subcore",
     )
-    bench_mode = _bench_mode(bench_mode)
-    dense_mode = _dense_mode(dense_mode)
     out = core_map_helper.kernel(
         functools.partial(
             _main_kernel,

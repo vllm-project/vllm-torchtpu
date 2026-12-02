@@ -11,9 +11,4 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Experimental-tier Qwen3.8-Flash-Next implementation.
-
-Model-owned kernels, ops and layers. It serves the Qwen4Exp architectures:
-`models/qwen4_exp.register()` names its model, MTP draft and runner by path,
-and the runner registers the rest (`hooks.register_runtime`).
-"""
+"""Experimental-tier Qwen3.8-Flash-Next model-owned kernels and ops."""
