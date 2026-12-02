@@ -189,8 +189,11 @@ def select_topk_indices(
                 scorer = inspect.unwrap(scorer)
             if not reuse_keys:
                 scorer = functools.partial(scorer, visible_only=True)
-            call = functools.partial(
-                scorer,
+            elif live_widths:
+                scorer = functools.partial(
+                    scorer, live_widths=live_widths, live_width=live_width
+                )
+            scores = scorer(
                 queries,
                 banks,
                 row_weights.astype(jnp.float32),
@@ -214,22 +217,12 @@ def select_topk_indices(
                 if selection_block is not None and not resident
                 else 0,
             )
-
-            def tagged(scores):
-                if group is None:
-                    return scores
-                tag = functools.partial(
-                    xla_metadata.set_xla_metadata, _scheduling_group_id=group
-                )
-                return jax.tree.map(tag, scores)
-
-            if not (reuse_keys and live_widths):
-                return tagged(call())
-            # One small scorer per live width, chosen at run time: a scorer
-            # holding every width's code ran 4% slower on v7x.
-            index = jnp.searchsorted(jnp.asarray(live_widths, jnp.int32), live_width)
-            branches = [lambda w=w: tagged(call(live_width=w)) for w in live_widths]
-            return tagged(jax.lax.switch(index, branches))
+            if group is None:
+                return scores
+            tag = functools.partial(
+                xla_metadata.set_xla_metadata, _scheduling_group_id=group
+            )
+            return jax.tree.map(tag, scores)
 
         def select(scores, row_lengths, group=None):
             if selection_block is not None:
