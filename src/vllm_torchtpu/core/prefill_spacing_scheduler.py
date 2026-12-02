@@ -55,6 +55,13 @@ warmest-first admission, each step this scheduler:
   step time stays within every decoding request's slack (no chunk is cut).
   Each such step costs every decoding request its extra time, so a bin fits
   only while that slack covers ``VLLM_TPU_PREFILL_TPOT_FIT_HORIZON`` times it.
+  With ``VLLM_TPU_PREFILL_TPOT_PROJECT_MEAN`` the tokens left are projected at
+  the mean step time over all steps, prefill steps included, so a request
+  with many steps left, which will also ride later chunks, is not protected
+  as if it would only decode;
+* with ``VLLM_TPU_PREFILL_SPACING_SLACK_HORIZON`` set, pays the decode-only
+  debt only while a request the TPOT target protects has less slack than that
+  many long-chunk step prices, and forgives it otherwise.
 
 Select with ``--scheduler-cls``
 ``vllm_torchtpu.core.prefill_spacing_scheduler.PrefillSpacingScheduler``.
@@ -84,6 +91,8 @@ _MAX_PENDING_STEPS = 64
 _LOG_EVERY = 10000
 # Weight of the newest step in the tokens-per-decode-step moving average.
 _TOKENS_PER_STEP_EMA = 0.05
+# Weight of the newest step in the any-kind step-time moving average.
+_MEAN_STEP_EMA = 0.01
 
 _LONG, _PREFILL, _DECODE = "long", "prefill", "decode"
 # Prefill tokens per step a deferred step may still carry (priced TPOT hold),
@@ -105,6 +114,8 @@ class PrefillSpacingScheduler(PrefixAwareScheduler):
         self.fit_horizon = envs.VLLM_TPU_PREFILL_TPOT_FIT_HORIZON
         self.hold_horizon = envs.VLLM_TPU_PREFILL_TPOT_HOLD_HORIZON
         self.max_wait_s = envs.VLLM_TPU_PREFILL_TPOT_MAX_WAIT_S
+        self.project_mean = envs.VLLM_TPU_PREFILL_TPOT_PROJECT_MEAN
+        self.spacing_slack_horizon = envs.VLLM_TPU_PREFILL_SPACING_SLACK_HORIZON
         # Decoding request id -> when it was first scheduled to decode, and
         # its output tokens at the previous step (TPOT projection).
         self._decode_t0: dict[str, float] = {}
@@ -124,6 +135,8 @@ class PrefillSpacingScheduler(PrefixAwareScheduler):
         # Decode-only seconds owed to the decoding requests.
         self._debt_s = 0.0
         self._step_s: dict[str, float] = {}
+        # Mean time of a step of any kind (TPOT projection of steps left).
+        self._mean_step_s: float | None = None
         self._pending_kinds: dict[int, str] = {}
         self._last_output_t: float | None = None
         # Running prefill request id -> budget tokens left to shorter waiting
@@ -190,10 +203,23 @@ class PrefillSpacingScheduler(PrefixAwareScheduler):
         decoding = bool(decoders)
         if not decoding:
             self._debt_s = 0.0
+        now = time.monotonic()
+        if self.tpot_target_s > 0:
+            self._track_decoders(decoders, now)
         spacing = self.spacing_frac > 0 and decoding and self._debt_s > 0
+        if (
+            spacing
+            and self.spacing_slack_horizon > 0
+            and not self._debt_protects(decoders, now)
+        ):
+            # No decoding request near its TPOT target: the debt buys nothing.
+            spacing = False
+        if not spacing:
+            # Debt not paid now is forgiven, not deferred into a longer run.
+            self._debt_s = 0.0
         self._fit_cap = None
         defer_debt = spacing or throttle_prefills
-        if self.tpot_target_s > 0 and self._hold_for_tpot(decoders, queue):
+        if self.tpot_target_s > 0 and self._hold_for_tpot(decoders, queue, now):
             fit = self._fit_tokens() if self.priced and not defer_debt else 0
             if fit:
                 self._fit_cap, self._fit_used = fit, 0
@@ -220,12 +246,10 @@ class PrefillSpacingScheduler(PrefixAwareScheduler):
         return output
 
     def _hold_for_tpot(
-        self, decoders: list[Request], queue: RequestQueue | None
+        self, decoders: list[Request], queue: RequestQueue | None, now: float
     ) -> bool:
         """Whether a long-chunk step now would push a decoding request that
         can still meet the TPOT target past it, while prefill is pending."""
-        now = time.monotonic()
-        self._track_decoders(decoders, now)
         pending = bool(queue) or any(r.is_prefill_chunk for r in self.running)
         hold = pending and self._short_of_slack(decoders, now)
         if hold and self.max_wait_s > 0 and self._waited_too_long(queue):
@@ -280,11 +304,28 @@ class PrefillSpacingScheduler(PrefixAwareScheduler):
                 self._decode_t0.pop(req_id, None)
 
     def _short_of_slack(self, decoders: list[Request], now: float) -> bool:
+        price_s = self._long_step_price()
+        if price_s is None:
+            self._slack_s = float("inf")
+            return False
+        self._slack_s = self._min_slack(decoders, now)
+        return self._slack_s < self.hold_horizon * price_s
+
+    def _long_step_price(self) -> float | None:
+        """How much longer a long-chunk step is than a decode-only step."""
         decode_s = self._step_s.get(_DECODE)
         long_s = self._step_s.get(_LONG)
-        self._slack_s = float("inf")
         if decode_s is None or long_s is None:
-            return False
+            return None
+        return long_s - decode_s
+
+    def _min_slack(self, decoders: list[Request], now: float) -> float:
+        """Smallest positive TPOT slack of a protected decoding request."""
+        decode_s = self._step_s[_DECODE]
+        step_s = decode_s
+        if self.project_mean and self._mean_step_s is not None:
+            step_s = max(self._mean_step_s, decode_s)
+        slack = float("inf")
         for r in decoders:
             t0 = self._decode_t0.get(r.request_id)
             if t0 is None or r.max_tokens <= 1:
@@ -292,13 +333,22 @@ class PrefillSpacingScheduler(PrefixAwareScheduler):
             steps_left = max(r.max_tokens - r.num_output_tokens, 0) / max(
                 self._tokens_per_step, 1.0
             )
-            projected_s = now - t0 + steps_left * decode_s
+            projected_s = now - t0 + steps_left * step_s
             slack_s = self.tpot_target_s * (r.max_tokens - 1) - projected_s
             # A request already past the target is not protected: holding
             # prefill for it cannot bring it back under.
             if slack_s > 0:
-                self._slack_s = min(self._slack_s, slack_s)
-        return self._slack_s < self.hold_horizon * (long_s - decode_s)
+                slack = min(slack, slack_s)
+        return slack
+
+    def _debt_protects(self, decoders: list[Request], now: float) -> bool:
+        """Whether a decoding request the TPOT target protects is within
+        ``spacing_slack_horizon`` long-chunk step prices of missing it."""
+        price_s = self._long_step_price()
+        if price_s is None or self.tpot_target_s <= 0:
+            return True
+        slack = self._min_slack(decoders, now)
+        return slack < self.spacing_slack_horizon * price_s
 
     def _fit_tokens(self) -> int:
         """Largest prefill-token bin whose measured step fits the slack."""
@@ -435,10 +485,22 @@ class PrefillSpacingScheduler(PrefixAwareScheduler):
         if kind is not None and self._last_output_t is not None:
             dt = now - self._last_output_t
             self._time_step(self._step_s, kind, dt)
+            self._time_mean_step(dt)
             if fit_bin is not None:
                 self._time_step(self._bin_s, fit_bin, dt)
         self._last_output_t = now if self._pending_kinds else None
         return super().update_from_output(scheduler_output, model_runner_output)
+
+    def _time_mean_step(self, dt: float) -> None:
+        # Every kind of step counts, long chunks included: they are what the
+        # remaining steps of a decoding request will also run into.
+        ref_s = self._step_s.get(_LONG, self._mean_step_s)
+        if ref_s is not None and dt > _MAX_STEP_RATIO * ref_s:
+            return
+        if self._mean_step_s is None:
+            self._mean_step_s = dt
+        else:
+            self._mean_step_s += _MEAN_STEP_EMA * (dt - self._mean_step_s)
 
     @staticmethod
     def _time_step(averages: dict, key, dt: float) -> None:

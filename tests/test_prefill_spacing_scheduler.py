@@ -315,3 +315,71 @@ def test_short_prefill_steps_are_timed_by_token_bin(model_config, monkeypatch):
     scheduler.update_from_output(first, None)  # t=10.0: not timed (no previous)
     scheduler.update_from_output(second, None)  # t=10.25
     assert scheduler._bin_s == {512: pytest.approx(0.25)}
+
+
+@pytest.mark.parametrize(
+    ("project_mean", "mean_step_s", "held"),
+    [
+        (False, 0.06, True),  # decode-only projection: 0.037 s of slack
+        # 256 steps left at 0.06 s: 15.36 s projected, past the target.
+        (True, 0.06, False),
+        (True, None, True),  # no step timed yet: decode-only projection
+        (True, 0.03, True),  # never below the decode-only step time
+    ],
+)
+def test_project_mean_prices_steps_left_at_the_mean_step(
+    model_config, monkeypatch, project_mean, mean_step_s, held
+):
+    scheduler, _, _ = _tpot_scheduler(model_config, monkeypatch, target_ms=40.3)
+    scheduler.project_mean = project_mean
+    scheduler._mean_step_s = mean_step_s
+    scheduled = set(scheduler.schedule().num_scheduled_tokens)
+    assert scheduled == ({"dec"} if held else {"dec", "long"})
+
+
+def test_mean_step_times_every_kind_but_idle_gaps(model_config, monkeypatch):
+    scheduler, _ = _scheduler(model_config)
+    scheduler._step_s = {"long": 0.1}
+    scheduler._time_mean_step(0.1)
+    scheduler._time_mean_step(0.02)
+    assert scheduler._mean_step_s == pytest.approx(0.1 + 0.01 * (0.02 - 0.1))
+    scheduler._time_mean_step(5.0)  # idle: more than 4 long steps
+    assert scheduler._mean_step_s == pytest.approx(0.0992)
+
+
+@pytest.mark.parametrize(
+    ("horizon", "target_ms", "spaced"),
+    [
+        (0.0, 50.0, True),  # off: the debt is paid whatever the slack
+        # 2.5 s of slack vs 10 x 0.06 s: no protected decoder near the target.
+        (10.0, 50.0, False),
+        (50.0, 50.0, True),  # 2.5 s < 50 x 0.06 s: paid
+        (10.0, 0.0, True),  # no TPOT target: nothing to gate on, paid
+    ],
+)
+def test_spacing_slack_horizon_forgives_debt_nobody_needs(
+    model_config, monkeypatch, horizon, target_ms, spaced
+):
+    clock = SimpleNamespace(t=100.0)
+    monkeypatch.setattr(pss.time, "monotonic", lambda: clock.t)
+    scheduler, hasher = _scheduler(model_config, max_num_batched_tokens=64)
+    scheduler.spacing_frac = 1.0
+    scheduler.long_prompt_tokens = 128
+    scheduler._step_s = {"long": 0.1, "decode": 0.04}
+    scheduler.spacing_slack_horizon = horizon
+    scheduler.tpot_target_s = target_ms / 1e3
+    scheduler.hold_horizon = 0.0  # the TPOT hold itself never defers here
+    _decoding_and_long(scheduler, hasher)
+    assert scheduler._debt_s == pytest.approx(0.1)
+    scheduled = set(scheduler.schedule().num_scheduled_tokens)
+    assert scheduled == ({"dec"} if spaced else {"dec", "long"})
+    if not spaced:
+        assert scheduler._debt_s == pytest.approx(0.1)  # the new chunk's debt
+
+
+def test_new_scheduler_knobs_stay_out_of_the_compile_key():
+    for name in (
+        "VLLM_TPU_PREFILL_TPOT_PROJECT_MEAN",
+        "VLLM_TPU_PREFILL_SPACING_SLACK_HORIZON",
+    ):
+        assert name in tpu_compiler._TPU_COMPILE_ENV_IGNORED

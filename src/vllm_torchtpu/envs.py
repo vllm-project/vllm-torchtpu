@@ -281,6 +281,8 @@ if TYPE_CHECKING:
     VLLM_TPU_PREFILL_TPOT_FIT_HORIZON: float = 1.0
     VLLM_TPU_PREFILL_TPOT_HOLD_HORIZON: float = 1.0
     VLLM_TPU_PREFILL_TPOT_MAX_WAIT_S: float = 0.0
+    VLLM_TPU_PREFILL_TPOT_PROJECT_MEAN: bool = False
+    VLLM_TPU_PREFILL_SPACING_SLACK_HORIZON: float = 0.0
     VLLM_TPU_OFFLOAD_TOUCH_ON_FINISH: bool = False
 
 
@@ -1793,6 +1795,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # ago, which bounds how long holds starve a prompt's TTFT. 0 turns it off.
     "VLLM_TPU_PREFILL_TPOT_MAX_WAIT_S": env_nonnegative_float(
         "VLLM_TPU_PREFILL_TPOT_MAX_WAIT_S", 0.0
+    ),
+    # PrefillSpacingScheduler: project a decoding request's steps left at the
+    # mean time of a step of any kind (prefill steps included), not at the
+    # decode-only step time.
+    "VLLM_TPU_PREFILL_TPOT_PROJECT_MEAN": env_bool(
+        "VLLM_TPU_PREFILL_TPOT_PROJECT_MEAN"
+    ),
+    # PrefillSpacingScheduler: decode-only time owed after a long chunk is paid
+    # only while a decoding request the TPOT target protects has less slack
+    # than this many long-chunk step prices, and forgiven otherwise. 0 always
+    # pays it.
+    "VLLM_TPU_PREFILL_SPACING_SLACK_HORIZON": env_nonnegative_float(
+        "VLLM_TPU_PREFILL_SPACING_SLACK_HORIZON", 0.0
     ),
     # Raiden KV offload: when a request finishes, move the host-resident prefix
     # of its KV chain to the most recently used end of the host pool's LRU
