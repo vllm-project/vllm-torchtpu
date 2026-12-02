@@ -1714,7 +1714,12 @@ class DFlashProposer:
             seq_lens=seq_lens_buffer,
             query_start_loc=query_start_loc,
             request_distribution=request_distribution,
-            position_ids_override=None,
+            # The served fold step reads the target step's `runner.position_ids`;
+            # precompile runs before any step has set it, so stand in zeros of
+            # the step's token count (every row is padding here).
+            position_ids_override=torch.zeros(num_tokens, dtype=torch.int32).to(
+                device
+            ),
             padded_num_reqs=actual_num_reqs,
         )
         token_padding.mark_padding(0, num_tokens)
