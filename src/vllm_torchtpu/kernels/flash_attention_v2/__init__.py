@@ -13,6 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+"""TPU v7x Q-block pipelined varlen Flash Attention v2 (from sglang-jax#1800)."""
+
 from .api import flash_attention
 from .config import AttentionOptions, TuningConfig, select_tuning
 
