@@ -14,6 +14,7 @@
 """Device decode slots: lifecycle against the real runner state updates,
 staged writes, the stock write-back and the per-step checks."""
 
+import contextlib
 from types import SimpleNamespace
 
 import numpy as np
@@ -35,6 +36,7 @@ from vllm_torchtpu.runner.device_decode.slots import (
     derive_request_seed,
     num_reqs_padding,
     scalar_write_key,
+    stock_temperature,
     write_back_key,
 )
 from vllm_torchtpu.runner.kernel_block_table import install_kernel_block_tables
@@ -57,10 +59,12 @@ def make_runner(
     kernel_block_sizes=None,
     compact_mamba=False,
     model_seed=0,
+    hidden_dtype=torch.bfloat16,
     logits_dtype=torch.bfloat16,
 ):
     """A TPUModelRunner stand-in over a real InputBatch whose `_update_states`
-    is the real TPU + vLLM one."""
+    is the real TPU + vLLM one. `logits_dtype` is the dtype its warmup
+    recorded (None: no warmup)."""
     monkeypatch.setattr(
         gpu_model_runner, "get_pp_group", lambda: SimpleNamespace(is_last_rank=True)
     )
@@ -72,7 +76,8 @@ def make_runner(
     )
     runner.vocab_size = VOCAB
     runner.model_config = SimpleNamespace(seed=model_seed)
-    runner._hidden_states_dtype = logits_dtype
+    runner._hidden_states_dtype = hidden_dtype
+    runner._logits_dtype = logits_dtype
     runner.input_batch = InputBatch(
         max_num_reqs=max_num_reqs,
         max_model_len=512,
@@ -395,7 +400,9 @@ def test_slot_temperature_is_the_stock_samplers_value(
     InputBatch value rounded to the logits dtype on the host, as
     `_build_padded_sampling_params` rounds it. The head's cast to the logits
     dtype then keeps every bit."""
-    runner = make_runner(monkeypatch, logits_dtype=logits_dtype)
+    runner = make_runner(
+        monkeypatch, hidden_dtype=logits_dtype, logits_dtype=logits_dtype
+    )
     sched = Scheduler(runner)
     slots = make_slots(runner)
     sync(slots, runner, sched.step(new={"a": SamplingParams(temperature=temperature)}))
@@ -406,6 +413,64 @@ def test_slot_temperature_is_the_stock_samplers_value(
     got = slots.temperature[slots.slot_of("a")]
     assert float_bits(got.item()) == float_bits(stock[0, 0].item()) == float_bits(want)
     assert float_bits(got.to(logits_dtype).item()) == float_bits(got.item())
+
+
+class Float32LogitsModel:
+    """bfloat16 hidden states in, float32 logits out: a compute_logits that
+    ends in `.float()`."""
+
+    hidden_size = 8
+
+    def __init__(self):
+        self.lm_head = torch.ones((self.hidden_size, VOCAB), dtype=torch.bfloat16)
+
+    def compute_logits(self, hidden_states):
+        assert hidden_states.dtype == torch.bfloat16
+        return (hidden_states @ self.lm_head).float()
+
+
+@pytest.mark.parametrize("temperature", [0.7, 1.3, 0.8])
+def test_slot_temperature_follows_the_logits_dtype_the_warmup_records(
+    monkeypatch, temperature
+):
+    """With float32 logits from bfloat16 hidden states the stock sampler
+    divides by InputBatch's float32 temperature, not by its bfloat16
+    rounding. The warmup records the dtype of a compute_selected_logits
+    output, and a new slot is rounded to that dtype, so it holds the stock
+    value."""
+    runner = make_runner(monkeypatch, hidden_dtype=torch.bfloat16, logits_dtype=None)
+    runner.model = Float32LogitsModel()
+    runner.model_config.get_hidden_size = lambda: Float32LogitsModel.hidden_size
+    runner.num_tokens_paddings = [16]
+    runner._precompile_timed = lambda *_args: contextlib.nullcontext()
+    hidden = torch.zeros((16, Float32LogitsModel.hidden_size), dtype=torch.bfloat16)
+    indices = torch.zeros(num_reqs_padding(runner, 1), dtype=torch.int32)
+    with torch.compiler.set_stance("force_eager"):
+        runner._precompile_compute_selected_logits()
+        logits = runner.compute_selected_logits(hidden, indices)
+    assert logits.dtype == runner._logits_dtype == torch.float32
+    sched = Scheduler(runner)
+    slots = make_slots(runner)
+    sync(slots, runner, sched.step(new={"a": SamplingParams(temperature=temperature)}))
+    row = runner.input_batch.req_id_to_index["a"]
+    stock, _, _ = runner._build_padded_sampling_params(row, row + 1, logits)
+    got = slots.temperature[slots.slot_of("a")].item()
+    want = float(np.float32(temperature))
+    assert float_bits(got) == float_bits(stock[0, 0].item()) == float_bits(want)
+    # The rounding to the hidden states' dtype would differ.
+    assert float_bits(stock_temperature(temperature, torch.bfloat16)) != float_bits(
+        want
+    )
+
+
+def test_a_new_slot_needs_the_recorded_logits_dtype(monkeypatch):
+    runner = make_runner(monkeypatch, logits_dtype=None)
+    sched = Scheduler(runner)
+    slots = make_slots(runner)
+    output = sched.step(new={"a": SamplingParams(temperature=0.7)})
+    with pytest.raises(RuntimeError, match="logits dtype"):
+        slots.sync_from_runner(runner, output)
+    assert slots.slot_of("a") == NO_SLOT
 
 
 def test_slots_are_freed_on_finish_preemption_and_resume(monkeypatch):
