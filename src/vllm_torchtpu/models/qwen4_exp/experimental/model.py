@@ -83,7 +83,6 @@ from .pooled_ple import Qwen4ExpPooledPLE
 VLLM_TPU_HC_PREFILL_TILE = None
 VLLM_TPU_MK_HOST_PLE = False
 VLLM_TPU_QSA_DECODE_INDEXER_REQ_SHARD_MIN_ROWS = 64
-VLLM_TPU_QSA_INDEXER_SHARD_SKIP_SP = False
 VLLM_TPU_QSA_PREFILL_REPLICATED_TOKEN_SHARD_MIN_TOKENS = 256
 VLLM_TPU_QWEN4_EXP_SP_EMBED_RS = False
 
@@ -707,7 +706,6 @@ class Qwen4ExpDecoderLayer(nn.Module):
                         metadata.compressed_block_table,
                     ),
                     reduce=False,
-                    replicated_indexer=VLLM_TPU_QSA_INDEXER_SHARD_SKIP_SP,
                     token_shard=plan.value("VLLM_TPU_QSA_INDEXER_TOKEN_SHARD"),
                     write_sink=False,
                 )

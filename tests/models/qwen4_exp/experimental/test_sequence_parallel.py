@@ -147,12 +147,34 @@ class PartialAttention(nn.Module):
         positions,
         metadata,
         reduce=True,
-        replicated_indexer=False,
         token_shard=False,
         decode_token_shard=False,
     ):
         assert reduce is False
         return self._partial(block), None
+
+
+def test_model_calls_qsa_forward_with_indices_with_its_keywords():
+    # Every keyword a model.py call passes is a parameter of the QSA entry point
+    # (the sequence-parallel halves path is not reached by the CPU harness).
+    import ast
+    import inspect
+
+    from vllm_torchtpu.models.qwen4_exp.experimental import model
+    from vllm_torchtpu.models.qwen4_exp.experimental.attention import Qwen4ExpQSA
+
+    params = set(inspect.signature(Qwen4ExpQSA.forward_with_indices).parameters)
+    calls = [
+        node
+        for node in ast.walk(ast.parse(inspect.getsource(model)))
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "forward_with_indices"
+    ]
+    assert calls
+    for call in calls:
+        keywords = {k.arg for k in call.keywords if k.arg is not None}
+        assert keywords <= params, ast.unparse(call)
 
 
 class RowwiseMoE(nn.Module):

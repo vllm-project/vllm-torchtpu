@@ -132,7 +132,6 @@ class _FakeSublayer(nn.Module):
         *args,
         rows=None,
         reduce=True,
-        replicated_indexer=False,
         token_shard=False,
         decode_token_shard=False,
     ):
