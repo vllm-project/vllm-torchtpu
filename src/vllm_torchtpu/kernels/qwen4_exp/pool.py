@@ -342,6 +342,7 @@ def _uniform_conv_steps(
     emit,
     between=None,
     after=None,
+    rows_ref=None,
 ):
     """The body of ``pooled_short_conv_uniform``'s kernel: reads each row's history,
     writes every checkpoint window and calls ``emit(t, taps, live, kept)`` for
@@ -349,7 +350,10 @@ def _uniform_conv_steps(
     the conv applies (``live``) and whether the PLE layer keeps its row. Tokens
     past the live rows get ``taps=None`` and both flags False. ``between()`` runs
     after the history reads start and before the token rows are encoded,
-    ``after()`` after the last ``emit``, while the checkpoint writes fly."""
+    ``after()`` after the last ``emit``, while the checkpoint writes fly.
+    With ``rows_ref`` ([T, step rows, lanes] BF16 scratch), the token rows are
+    kept there in the history's layout and the taps come in it too
+    ([step rows, lanes] values): no per-tap relayout to a [1, C] row."""
     starts_r, ids_r, initial_r, read_r, ckpt_r, windowed_r = scalars
     ntok, step_tok, step_rows = g.ntok, g.step_tok, g.step_rows
     reads = []
@@ -364,10 +368,10 @@ def _uniform_conv_steps(
     if between is not None:
         between()
     for t in range(g.token_count):
-        typed_ldst.store_typed(
-            encoded.at[pl.ds(t * step_tok, step_tok)],
-            x_ref[pl.ds(t, 1), :].reshape(step_rows, g.lanes),
-        )
+        row = x_ref[pl.ds(t, 1), :].reshape(step_rows, g.lanes)
+        if rows_ref is not None:
+            rows_ref[t] = row
+        typed_ldst.store_typed(encoded.at[pl.ds(t * step_tok, step_tok)], row)
     for read in reads:
         read.wait()
     end = starts_r[g.count]
@@ -387,16 +391,17 @@ def _uniform_conv_steps(
             live = (t < end) & active
             taps = []
             for distance in g.distances:
-                if j >= distance:
+                if j >= distance and rows_ref is not None:
+                    taps.append(rows_ref[t - distance])
+                elif j >= distance:
                     taps.append(x_ref[pl.ds(t - distance, 1), :])
                 else:
                     step = j - distance + g.state_len
-                    taps.append(
-                        typed_ldst.load_typed(
-                            history.at[q, pl.ds(step * step_tok, step_tok)],
-                            view_dtype=jnp.bfloat16,
-                        ).reshape(1, g.channels)
+                    tap = typed_ldst.load_typed(
+                        history.at[q, pl.ds(step * step_tok, step_tok)],
+                        view_dtype=jnp.bfloat16,
                     )
+                    taps.append(tap if rows_ref is not None else tap.reshape(1, -1))
             emit(t, taps, live, (t < end) & slot)
             target = ckpt_r[q, jnp.where(win, j, 0)]
             write = live & jnp.where(win, True, j == length - 1) & (target > 0)
@@ -614,7 +619,7 @@ def pooled_ple_uniform(
             6:15
         ]
         out_ref, pool_out = refs[15:17]
-        x_ref, gated_ref, taps_v, flags_r = refs[17:21]
+        x_ref, gated_ref, rows_v, conv_v, flags_r = refs[17:22]
 
         def gate():
             v = v_ref[...]
@@ -642,42 +647,35 @@ def pooled_ple_uniform(
                 x_ref[:, cols] = normed.astype(jnp.bfloat16)
 
         def emit(t, taps, live, kept):
-            flags_r[0, t] = jnp.asarray(live).astype(jnp.int32)
-            flags_r[1, t] = jnp.asarray(kept).astype(jnp.int32)
+            # windowed_conv's terms, in the history's layout.
+            flags_r[0, t] = jnp.asarray(kept).astype(jnp.int32)
             if taps is None:
-                taps_v[:, pl.ds(t, 1), :] = jnp.zeros(
-                    (len(g.distances), 1, channels), jnp.bfloat16
-                )
-            for tap, value in enumerate(taps or ()):
-                taps_v[tap, pl.ds(t, 1), :] = value
+                conv_v[pl.ds(t, 1), :] = jnp.zeros((1, channels), jnp.float32)
+                return
+            accum = None
+            for tap, value in enumerate([*taps, rows_v[t]]):
+                term = value.astype(jnp.float32) * cw_ref[tap]
+                accum = term if accum is None else accum + term
+            pre = accum.astype(jnp.bfloat16).astype(jnp.float32)
+            conv = (pre * _sigmoid_f32(pre)).astype(jnp.bfloat16)
+            conv = jnp.where(live, conv, jnp.zeros_like(conv))
+            # FP32 rows (BF16 values): a BF16 row store rewrites its packed pair.
+            conv_v[pl.ds(t, 1), :] = conv.reshape(1, channels).astype(jnp.float32)
 
-        def conv_and_residual():
-            # Every token's row at once (windowed_conv, then the residual add).
+        def residual():
             token = jax.lax.broadcasted_iota(jnp.int32, (token_count, 1), 0)
-            live = jnp.zeros((token_count, 1), jnp.bool_)
             kept = jnp.zeros((token_count, 1), jnp.bool_)
             for t in range(token_count):
-                live = live | ((token == t) & (flags_r[0, t] != 0))
-                kept = kept | ((token == t) & (flags_r[1, t] != 0))
-            taps = len(g.distances)
+                kept = kept | ((token == t) & (flags_r[0, t] != 0))
 
             # Lane blocks keep the live values in registers (elementwise math).
             @pl.loop(0, channels, step=_EPILOGUE_LANES)
             def _(lane):
                 cols = pl.ds(pl.multiple_of(lane, _EPILOGUE_LANES), _EPILOGUE_LANES)
-                values = [taps_v[tap, :, cols] for tap in range(taps)]
-                accum = None
-                for tap, value in enumerate([*values, x_ref[:, cols]]):
-                    term = value.astype(jnp.float32) * cw_ref[pl.ds(tap, 1), cols]
-                    accum = term if accum is None else accum + term
-                pre = accum.astype(jnp.bfloat16).astype(jnp.float32)
-                conv = (pre * _sigmoid_f32(pre)).astype(jnp.bfloat16)
-                conv = jnp.where(live, conv, jnp.zeros_like(conv)).astype(jnp.float32)
-                added = gated_ref[:, cols].astype(jnp.float32) + conv
-                residual = h_ref[:, cols].astype(jnp.float32)
-                out_ref[:, cols] = (residual + jnp.where(kept, added, 0.0)).astype(
-                    jnp.bfloat16
-                )
+                added = gated_ref[:, cols].astype(jnp.float32) + conv_v[:, cols]
+                out_ref[:, cols] = (
+                    h_ref[:, cols].astype(jnp.float32) + jnp.where(kept, added, 0.0)
+                ).astype(jnp.bfloat16)
 
         _uniform_conv_steps(
             g,
@@ -685,10 +683,11 @@ def pooled_ple_uniform(
             x_ref,
             pool_in,
             pool_out,
-            *refs[21:],
+            *refs[22:],
             emit,
             between=gate,
-            after=conv_and_residual,
+            after=residual,
+            rows_ref=rows_v,
         )
 
     any_space = pl.BlockSpec(memory_space=pltpu.HBM)
@@ -700,7 +699,7 @@ def pooled_ple_uniform(
         key_weight,
         query_weight,
         norm_weight,
-        conv_weight.T.astype(jnp.float32),
+        conv_weight.T.astype(jnp.float32).reshape(-1, g.step_rows, g.lanes),
     )
     out, pool = pl.pallas_call(
         kernel,
@@ -712,8 +711,9 @@ def pooled_ple_uniform(
             scratch_shapes=[
                 pltpu.VMEM(hidden.shape, jnp.bfloat16),
                 pltpu.VMEM(hidden.shape, jnp.bfloat16),
-                pltpu.VMEM((len(g.distances),) + hidden.shape, jnp.bfloat16),
-                pltpu.SMEM((2, token_count), jnp.int32),
+                pltpu.VMEM((token_count, g.step_rows, g.lanes), jnp.bfloat16),
+                pltpu.VMEM(hidden.shape, jnp.float32),
+                pltpu.SMEM((1, token_count), jnp.int32),
             ]
             + g.scratch(),
         ),
