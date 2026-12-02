@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING, Final, Literal, TypedDict, Unpack
 
 from .collectives import CollectiveConfig, make
 from .constants import ACTIVATION_BYTES_BF16, CAUSAL_MIDPOINT_HALF
-from .geometry import layer_ffn_kinds
+from .geometry import HostTableResidency, layer_ffn_kinds, slice_geometry_layers
 from .memory import (
     HbmBreakdown,
     SeqKvLayout,
@@ -31,12 +31,13 @@ from .memory import (
     hbm_breakdown_per_core_bytes,
     kv_bytes_per_core_parts,
 )
-from .modules import ModuleCost, pass_costs
+from .modules import ModuleCost, _ced_replay_shape, pass_costs
 from .step import (
     FloorOptions,
     StepFloor,
     StepShape,
     combine_modules,
+    prefill_draft_modules,
     step_floor,
 )
 
@@ -130,6 +131,8 @@ class PpStageOptions:
 
     max_stage_layers: int | None = None
     include_mtp_kv: bool = False
+    host_table_residency: HostTableResidency = "auto"
+    kv_offload_enabled: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -163,7 +166,10 @@ class _DpTables:
     prev: list[list[int]]
 
 
-type _LayerAttrKey = tuple[str, str, tuple[bool, float], tuple[bool, str], bool]
+type _LayerExtraKey = tuple[bool, bool, bool, tuple[tuple[bool, bool], ...], bool]
+type _LayerAttrKey = tuple[
+    str, str, tuple[bool, float], tuple[bool, str], bool, _LayerExtraKey
+]
 
 
 def stage_slice_geometry(
@@ -172,44 +178,7 @@ def stage_slice_geometry(
     end: int,
 ) -> ModelGeometry:
     """Build a contiguous stage sub-geometry covering layers ``[start, end)``."""
-    layer_count = max(0, end - start)
-    layer_types = geometry.layer_types[start:end] if geometry.layer_types else ()
-    cr_slice = (
-        geometry.compress_ratios[start:end]
-        if len(geometry.compress_ratios) >= end
-        else ()
-    )
-    ffn_all = layer_ffn_kinds(geometry)
-    ffn_slice = ffn_all[start:end] if len(ffn_all) >= end else ("dense",) * layer_count
-    n_moe = sum(1 for kind in ffn_slice if kind == "moe")
-    n_dense = sum(1 for kind in ffn_slice if kind == "dense")
-    idx_slice = (
-        geometry.indexer_types[start:end] if len(geometry.indexer_types) >= end else ()
-    )
-    if geometry.ple_layer_ids:
-        rebased_ple = tuple(
-            layer_id - start
-            for layer_id in geometry.ple_layer_ids
-            if start <= layer_id < end
-        )
-        stage_ple_dim = geometry.ple_dim if (rebased_ple or "ple" in layer_types) else 0
-    else:
-        rebased_ple = ()
-        stage_ple_dim = geometry.ple_dim
-    return replace(
-        geometry,
-        num_layers=layer_count,
-        layer_types=layer_types,
-        compress_ratios=cr_slice,
-        indexer_types=idx_slice,
-        ffn_kinds=ffn_slice,
-        n_moe_layers=n_moe,
-        n_dense_layers=n_dense,
-        first_k_dense_replace=0 if n_moe > 0 else n_dense,
-        mtp_layers=0,
-        ple_layer_ids=rebased_ple,
-        ple_dim=stage_ple_dim,
-    )
+    return slice_geometry_layers(geometry, start, end)
 
 
 def _layer_has_ple(
@@ -225,13 +194,36 @@ def _layer_has_ple(
     return layer_idx in ple_set
 
 
+def _layer_extra_key(
+    geometry: ModelGeometry,
+    layer_idx: int,
+) -> _LayerExtraKey:
+    """Return per-layer sparse, CED, host-table, and draft membership signature."""
+    sparse = geometry.sparse_attn
+    if sparse is not None:
+        is_kv_source = layer_idx in sparse.kv_source_layer_ids
+        is_index_source = layer_idx in sparse.index_source_layer_ids
+        is_ced_post = sparse.ced_post_only or (0 < sparse.ced_boundary <= layer_idx)
+    else:
+        is_kv_source, is_index_source, is_ced_post = False, False, False
+    host_table_mask = tuple(
+        (
+            (not spec.layer_ids) or (layer_idx in spec.layer_ids),
+            bool(spec.layer_ids) and layer_idx == spec.layer_ids[0],
+        )
+        for spec in geometry.host_tables
+    )
+    is_last_draft = geometry.draft is not None and layer_idx == geometry.num_layers - 1
+    return (is_kv_source, is_index_source, is_ced_post, host_table_mask, is_last_draft)
+
+
 def _layer_attr_key(
     geometry: ModelGeometry,
     ffn_all: tuple[str, ...],
     ple_set: frozenset[int],
     layer_idx: int,
 ) -> _LayerAttrKey:
-    """Extract orderable 5-field structural key for one model layer index."""
+    """Extract orderable 6-field structural key for one model layer index."""
     layer_type = (
         geometry.layer_types[layer_idx]
         if layer_idx < len(geometry.layer_types)
@@ -258,6 +250,7 @@ def _layer_attr_key(
         ),
         (indexer_type is not None, indexer_type if indexer_type is not None else ""),
         has_ple,
+        _layer_extra_key(geometry, layer_idx),
     )
 
 
@@ -276,7 +269,7 @@ def _pp_layer_prefixes(
     emb_single, lm_single = _compute_w_head(geometry, dtypes, tp)
     w_head_single = emb_single + lm_single
     last_stage_lm = emb_single if geometry.tie_word_embeddings else lm_single
-    if geometry.mtp_layers > 0:
+    if geometry.mtp_layers > 0 and geometry.draft is None:
         bd_with_mtp = hbm_breakdown_per_core_bytes(
             geometry, dtypes, par1, layout, chip=chip
         )
@@ -506,6 +499,8 @@ def pp_stage_breakdowns(
         seqs_per_dp=seqs_per_dp,
         context=context,
         include_mtp_kv=opts.include_mtp_kv,
+        host_table_residency=opts.host_table_residency,
+        kv_offload_enabled=opts.kv_offload_enabled,
     )
     if pp <= 1 or num_layers <= 0:
         breakdown = hbm_breakdown_per_core_bytes(
@@ -546,6 +541,8 @@ def pp_stage_per_stage_breakdowns(
         seqs_per_dp=seqs_per_dp,
         context=context,
         include_mtp_kv=opts.include_mtp_kv,
+        host_table_residency=opts.host_table_residency,
+        kv_offload_enabled=opts.kv_offload_enabled,
     )
     if pp <= 1 or pp_part is None or len(pp_part) <= 1:
         return (
@@ -576,6 +573,7 @@ class _PpStageKvKwargs(TypedDict, total=False):
 
     chip: ChipSpec | None
     include_mtp_kv: bool
+    kv_offload_enabled: bool
 
 
 def pp_stage_kv_parts(
@@ -588,6 +586,7 @@ def pp_stage_kv_parts(
     """Return max-KV-stage (linear_kv_per_token_bytes, fixed_window_kv_bytes)."""
     chip = kwargs.get("chip")
     include_mtp_kv = kwargs.get("include_mtp_kv", False)
+    kv_offload_enabled = kwargs.get("kv_offload_enabled", False)
     pp_part, ctx_tokens = stage_workload
     par1 = replace(parallel, pp=1)
     ctx_scale = float(max(1, ctx_tokens))
@@ -598,7 +597,12 @@ def pp_stage_kv_parts(
     for stage_idx, layer_count in enumerate(pp_part):
         end_idx = pos + layer_count
         stage_geom = stage_slice_geometry(geometry, pos, end_idx)
-        if include_mtp_kv and stage_idx == n_stages - 1 and geometry.mtp_layers > 0:
+        if (
+            include_mtp_kv
+            and stage_idx == n_stages - 1
+            and geometry.draft is None
+            and geometry.mtp_layers > 0
+        ):
             stage_geom = replace(stage_geom, mtp_layers=geometry.mtp_layers)
         lin_b, fix_b = kv_bytes_per_core_parts(
             stage_geom,
@@ -607,6 +611,7 @@ def pp_stage_kv_parts(
             ctx_tokens,
             include_mtp_kv=include_mtp_kv,
             chip=chip,
+            kv_offload_enabled=kv_offload_enabled,
         )
         stage_tot = lin_b * ctx_scale + fix_b
         if stage_tot > best_total:
@@ -623,7 +628,7 @@ def _stage_layer_signature(
     pos: int,
     end_idx: int,
 ) -> tuple[object, ...]:
-    """Build order-independent per-layer 5-tuple multiset key for stage caching."""
+    """Build order-independent per-layer 6-tuple multiset key for stage caching."""
     layer_count = end_idx - pos
     per_layer = [
         _layer_attr_key(geometry, ffn_all, ple_set, idx) for idx in range(pos, end_idx)
@@ -678,6 +683,7 @@ def _merge_stage_floors(
         serial_estimate_s=agg(
             floor_result.serial_estimate_s for floor_result in stage_floors
         ),
+        pcie_s=agg(floor_result.pcie_s for floor_result in stage_floors),
     )
 
 
@@ -686,7 +692,17 @@ def _stage_handoff_shape(
     shape: StepShape,
 ) -> StepShape:
     """Return the post-stage step shape used to size inter-stage P2P transfers."""
-    _ = stage_geom
+    sparse = stage_geom.sparse_attn
+    if (
+        shape.execution == "ced"
+        and sparse is not None
+        and shape.prefill_tokens > 0
+        and stage_geom.sliding_window > 0
+        and (
+            sparse.ced_post_only or sparse.ced_handoff_at_end or sparse.ced_boundary > 0
+        )
+    ):
+        return _ced_replay_shape(stage_geom, shape)
     return shape
 
 
@@ -780,7 +796,11 @@ def _scale_pp_stage_floor_cached(
                 if (module.name != "embed" or is_first)
                 and (module.name != "lm_head" or is_last)
             ]
-            if not is_last:
+            if is_last:
+                filtered.extend(
+                    prefill_draft_modules(geometry, chip, parallel, shape, options)
+                )
+            else:
                 handoff_shape = _stage_handoff_shape(stage_geom, shape)
                 filtered.extend(
                     _pp_handoff_mods(stage_geom, chip, parallel, handoff_shape)

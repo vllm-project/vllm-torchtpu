@@ -141,6 +141,48 @@ def _supplied_entry(
     return {"name": name, "flag": flag, "kind": kind, "value": value, "unit": unit}
 
 
+def _append_execution_and_draft_provenance(
+    plan: ServingPlan, supplied_values: list[dict[str, object]]
+) -> None:
+    """Append non-default execution, host-table, and draft CLI provenance entries."""
+    scenario = plan.scenario
+    entries: tuple[tuple[bool, str, str, object, str], ...] = (
+        (
+            scenario.execution != "full",
+            "execution",
+            "--execution",
+            scenario.execution,
+            "mode",
+        ),
+        (
+            scenario.host_table_residency != "auto",
+            "host_table_residency",
+            "--host-table-residency",
+            scenario.host_table_residency,
+            "mode",
+        ),
+        (
+            scenario.prefill_draft,
+            "prefill_draft",
+            "--prefill-draft",
+            True,
+            "flag",
+        ),
+        (
+            plan.draft_config_source is not None,
+            "draft_config",
+            "--draft-config",
+            plan.draft_config_source,
+            "path",
+        ),
+    )
+    for active, name, flag, value, unit in entries:
+        if active:
+            supplied_values.append(
+                _supplied_entry(name, flag, "constraint", value, unit)
+            )
+
+
 def _is_hbm_utilization_supplied(plan: ServingPlan) -> bool:
     """Return True when HBM limit came from an explicit --hbm-utilization cap."""
     if plan.hbm_limit_source is not None:
@@ -254,6 +296,7 @@ def _build_provenance_payload(
                         "dtype",
                     )
                 )
+    _append_execution_and_draft_provenance(plan, supplied_values)
     provenance: ProvenancePayload = {
         "calibrated": bool(active_calibrations),
         "supplied_values": supplied_values,
