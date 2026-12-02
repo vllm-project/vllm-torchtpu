@@ -35,6 +35,7 @@ from typing import Any
 KNOWN_SECTIONS: frozenset[str] = frozenset(
     {
         # keep-sorted start
+        "tpu_artifact_store",  # compilation/tpu_compiler.py
         "tpu_auto_runai_memory_limit",  # model_loader_patches.py (set by the platform)
         "tpu_dense_sequence_parallel",  # additional_config_flags.py
         "tpu_moe_silu_bf16",  # moe_reference_parity.py
