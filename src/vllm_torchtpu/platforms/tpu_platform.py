@@ -439,6 +439,27 @@ def _validate_peer_replay_config() -> None:
         )
 
 
+def _validate_artifact_store_config(vllm_config: "VllmConfig") -> None:
+    """Fail fast on `additional_config["tpu_artifact_store"]` with vLLM's
+    compile cache off, as for peer replay.
+
+    The store holds links to the artifacts vLLM's compile cache saves and
+    replays them through it, so with VLLM_DISABLE_COMPILE_CACHE=1 it would do
+    nothing. Also rejects a non-bool value.
+    """
+    from vllm_torchtpu.compilation.tpu_compiler import artifact_store_enabled
+
+    if not artifact_store_enabled(vllm_config):
+        return
+    if vllm_envs.VLLM_DISABLE_COMPILE_CACHE:
+        raise ValueError(
+            "additional_config.tpu_artifact_store needs vLLM's compile cache: "
+            "the store keeps and replays the artifacts it saves, so it does "
+            "nothing with VLLM_DISABLE_COMPILE_CACHE=1. Unset "
+            "VLLM_DISABLE_COMPILE_CACHE or set tpu_artifact_store to false."
+        )
+
+
 def _validate_executable_reload_config(vllm_config: "VllmConfig") -> None:
     """Warn at startup on settings degraded by VLLM_TPU_RELOAD_COMPILED_EXECUTABLE.
 
@@ -1061,6 +1082,7 @@ class TpuPlatform(Platform):
         )
         _validate_phased_profiling_config(vllm_config)
         _validate_peer_replay_config()
+        _validate_artifact_store_config(vllm_config)
         if "USE_MOE_EP_KERNEL" in os.environ:
             raise ValueError(
                 "USE_MOE_EP_KERNEL is no longer supported and enables "

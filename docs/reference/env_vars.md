@@ -29,6 +29,16 @@ At startup, `vllm-torchtpu` reports set environment variables that neither vLLM 
 | `TPU_DSV4_HONOR_CONTINUE_FINAL_MESSAGE` | `False` | Registers TPU tokenizer wrappers for `deepseek_v4` and `deepseek_v41` tokenizer modes so `continue_final_message=True` marks a trailing assistant turn with `wo_eos` to omit the trailing EOS token. Off by default to match stock vLLM; set to `1` for workloads/evals with prefilled assistant turns. |
 | `RUNAI_STREAMER_MEMORY_LIMIT` | `None` | Host buffer limit in bytes for each rank's Run:AI streamer (`--load-format runai_streamer` or `runai_streamer_sharded`). `--model-loader-extra-config '{"memory_limit": ...}'` takes precedence on `runai_streamer`. When neither is set and one `vllm serve` process loads more than one TPU rank on a host, those `local_ranks` ranks share 40 GiB: each defaults to `40 GiB / local_ranks`, floored at the largest checkpoint tensor. |
 
+### TPU artifact store (`additional_config`)
+
+`--additional-config '{"tpu_artifact_store": true}'` (a bool, off by default) also keeps every compiled bucket in `<VLLM_CACHE_ROOT>/tpu_artifact_store`, keyed by what decides the compiled program: the TPU compilation hash (kernel sources behind custom ops, compiler versions and flags, TPU env vars), vLLM's config hash (model, cache, parallel and compilation configs, including values custom ops bake in), the graph fingerprint, the concrete inputs and vLLM's per-bucket key. vLLM's own cache directory is keyed by a hash that also covers vLLM's compile-relevant env vars and the contents of the files Dynamo traced; when only those change, that directory misses but the store still holds the bucket, which is then replayed (about 1 s) instead of traced, lowered and compiled again. It is a config setting rather than an env var so that it reaches every engine process, including Ray DP engine actors, and it is left out of every cache hash.
+
+- Startup fails if it is on with `VLLM_DISABLE_COMPILE_CACHE=1`, as for `TPU_PRECOMPILE_PEER_REPLAY`: the store keeps and replays vLLM's compile-cache artifacts.
+- Entries are hard links to vLLM's artifacts, so they add no disk where hard links work. On a filesystem without hard links (e.g. Cloud Storage FUSE, see [Kubernetes](../deployment/kubernetes.md)) each entry is a full copy. Entries are not evicted.
+- A rank can replay a bucket that another rank compiled, through the store, also with `TPU_PRECOMPILE_PEER_REPLAY=0`.
+- Only a compile fills the store (including `load`'s recompile of a stale entry): a `torch_compile_cache` that was already warm when the store was turned on adds no entries.
+- Not caught: an edit to a traced file that changes a value baked into a custom op without changing the graph. Follow-ups: [#3924](https://github.com/vllm-project/vllm-torchtpu/issues/3924). See also [Compilation Cache](../user_guide/compilation_cache.md).
+
 ---
 
 ## 2. Parallelism, Mesh & Scheduling
