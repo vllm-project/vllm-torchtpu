@@ -110,9 +110,9 @@ _ECMA_WHITESPACE = (
 
 
 _HEX = frozenset("0123456789abcdefABCDEF")
-_TRANSLATED_ESCAPES = frozenset("sS")
+_TRANSLATED_ESCAPES = frozenset("sSB")
 # Escapes Python re and ECMA-262 read the same way under re.ASCII.
-_PASS_THROUGH_ESCAPES = frozenset("dDwWbBtnrfv0" + "\\^$.|?*+()[]{}/-")
+_PASS_THROUGH_ESCAPES = frozenset("dDwWbtnrfv0" + "\\^$.|?*+()[]{}/-")
 _GROUP_PREFIXES = ("(?:", "(?=", "(?!", "(?<=", "(?<!")
 _BRACE_QUANTIFIER = re.compile(r"\{[0-9]+(?:,[0-9]*)?\}")
 
@@ -120,7 +120,7 @@ _BRACE_QUANTIFIER = re.compile(r"\{[0-9]+(?:,[0-9]*)?\}")
 def _translate_ecma_pattern(pattern: str) -> str:
     """Translate a supported ECMA-262 regex subset for ``re.compile(..., re.ASCII)``.
 
-    Under ``re.ASCII``, ``\\d``, ``\\D``, ``\\w``, ``\\W``, ``\\b``, and ``\\B``
+    Under ``re.ASCII``, ``\\d``, ``\\D``, ``\\w``, ``\\W``, and ``\\b``
     have their ECMA-262 ASCII meanings, and Python ``re`` rejects character
     ranges with a class-escape endpoint such as ``[\\d-a]``. This translator
     rewrites the differing supported constructs and rejects constructs outside
@@ -130,6 +130,10 @@ def _translate_ecma_pattern(pattern: str) -> str:
       newline never satisfies end-of-string.
     - Unescaped ``.`` outside character classes excludes every ECMA-262 line
       terminator (``\\n``, ``\\r``, U+2028, U+2029), not only ``\\n``.
+    - Unescaped ``\\B`` outside character classes becomes
+      ``(?:(?<=\\w)(?=\\w)|(?<!\\w)(?!\\w))`` because Python 3.12's ``\\B``
+      does not match an empty string whereas ECMA-262's ``\\B`` does.
+      ``\\B`` inside ``[...]`` raises ``ValueError``.
     - Unescaped ``\\s`` (inside and outside character classes) and ``\\S``
       (outside character classes) become ECMA-262 WhiteSpace plus
       LineTerminator (Python's ``\\s`` under ``re.ASCII`` is ASCII-only, and
@@ -137,9 +141,9 @@ def _translate_ecma_pattern(pattern: str) -> str:
       U+FEFF). ``\\S`` inside ``[...]`` and a non-edge ``-`` next to ``\\s``
       inside ``[...]`` raise ``ValueError``.
     - Escapes follow a strict allowlist (``_PASS_THROUGH_ESCAPES``, ``\\s``,
-      ``\\S``, ``\\xHH``, and non-surrogate ``\\uHHHH``), rejecting unsupported
-      escapes including ``\\A``, ``\\Z``, ``\\a``, backreferences, octal
-      escapes, malformed hex/Unicode escapes, and surrogates.
+      ``\\S``, ``\\B``, ``\\xHH``, and non-surrogate ``\\uHHHH``), rejecting
+      unsupported escapes including ``\\A``, ``\\Z``, ``\\a``, backreferences,
+      octal escapes, malformed hex/Unicode escapes, and surrogates.
     - ``(?`` group prefixes are restricted to ``(?:``, ``(?=``, ``(?!``,
       ``(?<=``, and ``(?<!``, rejecting forms such as ``(?i)``, ``(?P<...>)``,
       ``(?>...)``, and ``(?#...)``.
@@ -186,6 +190,10 @@ def _translate_ecma_pattern(pattern: str) -> str:
                 if in_char_class:
                     raise ValueError("Unsupported escape \\S inside [...]")
                 out.append(f"[^{_ECMA_WHITESPACE}]")
+            elif nxt == "B":
+                if in_char_class:
+                    raise ValueError("Unsupported escape \\B inside [...]")
+                out.append(r"(?:(?<=\w)(?=\w)|(?<!\w)(?!\w))")
             else:
                 out.append(pattern[i : i + 2])
             i += 2

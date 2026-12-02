@@ -257,6 +257,11 @@ def test_validator_reports_the_first_violation(schema, value, error):
             id="negated_whitespace_inside_char_class",
         ),
         pytest.param(
+            {"pattern": r"^[\B]$"},
+            r"Unsupported escape \B inside [...]",
+            id="non_word_boundary_inside_char_class",
+        ),
+        pytest.param(
             {"pattern": r"^[\d--z]$"},
             "Invalid pattern",
             id="double_hyphen_after_digit_in_char_class",
@@ -568,6 +573,24 @@ def test_validator_enforces_ecma_end_anchor_without_trailing_newline(
             ("abcd", "abc0", "abc_"),
             ("abcé", "abc", "abc "),
             id="non_word_boundary_is_ascii",
+        ),
+        pytest.param(
+            r"^(?!\B)$",
+            (),
+            ("", "a", "!", "ab"),
+            id="negative_lookahead_non_word_boundary_rejects_empty",
+        ),
+        pytest.param(
+            r"^\B$",
+            ("",),
+            ("a", "!", "ab"),
+            id="non_word_boundary_matches_empty",
+        ),
+        pytest.param(
+            r"^\B!$",
+            ("!",),
+            ("", "a!", "!a"),
+            id="non_word_boundary_matches_leading_non_word",
         ),
         pytest.param(
             r"^[\w\d\s]{1,16}$",
