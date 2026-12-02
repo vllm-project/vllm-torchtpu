@@ -183,6 +183,40 @@ class SharedFeatures:
     # regression.
     pinned_token_copy: bool = False
 
+    # Runner: reuse a single-chunk steady-decode step's batch-shape host
+    # products and uploads while its key repeats
+    # (runner/steady_decode_metadata.py); every tensor is bitwise identical
+    # to the full rebuild.
+    # Off by default: it keeps a per-key host cache whose hit test must cover
+    # every input of the rebuild. TODO(DRZDONG): make it the default and
+    # remove this field once a same-rig TPU run of a model that does not ask
+    # for it shows no regression and matching outputs.
+    steady_decode_metadata: bool = False
+
+    # Runner: zero the seq_lens of padded request slots each step, so a
+    # batch-wide maximum does not read an earlier, longer step's lengths.
+    # Off by default: one more host write per step. TODO(DRZDONG): make it
+    # the default and remove this field once a TPU run of a model that does
+    # not ask for it shows no step-time regression.
+    zero_padded_seq_lens: bool = False
+
+    # Runner: reuse a metadata walk's previous packed block-table upload while
+    # its bytes repeat (_stage_block_tables).
+    # Off by default: it keeps one more device copy of the packed tables per
+    # walk (HBM). TODO(DRZDONG): make it the default and remove this field
+    # once a TPU run of a model that does not ask for it shows no HBM or
+    # step-time regression.
+    block_table_upload_reuse: bool = False
+
+    # Runner stage timing (runner/stage_timing.py): record only while a KV
+    # connector can report the samples; time stages on the host only, with
+    # no TpuEvent pair per stage.
+    # Off by default: they drop timings (without a KV connector) and device
+    # time from the stage records. TODO(DRZDONG): make both the default and
+    # remove these fields once no stage-timing reader needs either.
+    stage_timing_needs_sink: bool = False
+    stage_timing_host_only: bool = False
+
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):
             value = self.__dict__[field.name]
