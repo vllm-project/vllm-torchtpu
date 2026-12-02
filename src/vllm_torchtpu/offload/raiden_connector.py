@@ -111,6 +111,7 @@ from vllm_torchtpu.offload.raiden_store import (
     TPURaidenStoreOffloadingSpec,
     check_kv_leaves_registered,
 )
+from vllm_torchtpu.utils import record_tpu_event
 
 if TYPE_CHECKING:
     from vllm.distributed.kv_events import KVCacheEvent
@@ -130,18 +131,6 @@ def _enqueue_pool_writes(pool_tensors: list[torch.Tensor]) -> None:
     from torch_tpu._internal import sync
 
     sync.synchronize(pool_tensors, wait=False)
-
-
-def _record_fence_event() -> torch.Event:
-    """Records a TPU stream event to track completion of enqueued device operations.
-
-    The event orders after work already submitted to the stream, so callers
-    enqueue the writes they need fenced (via `_enqueue_pool_writes`) before
-    recording.
-    """
-    event = torch.tpu.Event()
-    event.record()
-    return event
 
 
 def _event_is_retired(event: torch.Event) -> bool:
@@ -611,9 +600,7 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
                 "KV pool tensors must be registered before the save fence"
             )
             _enqueue_pool_writes(self._pool_sync_tensors)
-            self._pending_fences.append(
-                (set(meta.fence_job_ids), _record_fence_event())
-            )
+            self._pending_fences.append((set(meta.fence_job_ids), record_tpu_event()))
 
         if self._pending_fences:
             # Non-blockingly drain retired events and acknowledge completed fences.
