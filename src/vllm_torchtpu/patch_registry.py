@@ -13,8 +13,8 @@
 # limitations under the License.
 """Applies ordered, process-local patches at TPU lifecycle boundaries.
 
-Targets are imported lazily so the import stage can run after environment
-setup without loading TorchTPU or resolving vLLM's platform prematurely.
+Targets are imported lazily so early lifecycle stages can run without loading
+TorchTPU or resolving vLLM's platform prematurely.
 Callbacks normally return None, including for permanent no-ops. Only callbacks
 that need another attempt at a later lifecycle boundary return False. Completed
 callbacks are remembered across stages. Spawned processes start with an empty
@@ -32,7 +32,6 @@ if TYPE_CHECKING:
     from vllm.config import ModelConfig, VllmConfig
 
 Stage = Literal[
-    "import",
     "pre_register",
     "platform_activation",
     "engine_core",
@@ -65,8 +64,6 @@ _ENGINE: tuple[Stage, ...] = (*_ACTIVE, "engine_core")
 
 # Tuple order is application order, including when several stages share a patch.
 PATCHES = (
-    # Environment setup and custom-op registration.
-    Patch("vllm_torchtpu.env_override:_patch_jax_pallas_fori_lowering", ("import",)),
     # TODO(https://github.com/vllm-project/vllm-torchtpu/pull/1182): Remove
     # this patch once the pinned TorchTPU supports tuple-axis PartitionSpecs
     # in both get_global_shape and get_local_shape.
@@ -129,6 +126,10 @@ PATCHES = (
     ),
     Patch(
         "vllm_torchtpu.model_loader_patches:patch_runai_sharded_expert_streaming",
+        _ACTIVE,
+    ),
+    Patch(
+        "vllm_torchtpu.model_loader_patches:patch_runai_file_streamer_memory_limit",
         _ACTIVE,
     ),
     Patch(

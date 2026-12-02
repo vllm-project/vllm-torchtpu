@@ -15,7 +15,9 @@
 
 from __future__ import annotations
 
+import copy
 import inspect
+from functools import partial
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
@@ -46,6 +48,7 @@ import vllm_torchtpu.models.vllm.kimi_k3 as kimi
 import vllm_torchtpu.models.vllm.kimi_k3.attention as kimi_attention
 import vllm_torchtpu.models.vllm.kimi_k3.model as kimi_model
 import vllm_torchtpu.models.vllm.kimi_k3.moe as kimi_moe
+from tests.distributed.tpu_test_utils import run_in_isolated_process
 from vllm_torchtpu.compilation.shape_variants import trace_shape_env, unsupported_reason
 from vllm_torchtpu.distributed import pallas_shapes
 from vllm_torchtpu.kernels.kimi_k3.collectives import ring_tables
@@ -2583,6 +2586,63 @@ def test_kimi_vision_qkv_materialization_is_skipped_while_compiling(
     assert kimi_vit._materialize_vision_qkv(None, (), (qkv, None)) is None
 
 
+@pytest.mark.parametrize(("height", "width"), [(4, 4), (6, 8)])
+def test_kimi_vision_pos_embeds_hook_matches_upstream_and_leaves_replay_alone(
+    monkeypatch, height: int, width: int
+) -> None:
+    """The tower's pre-hook passes the patch embedding its position table as
+    `pos_embeds`: eagerly the result is upstream's, with the grid passed by
+    position or by keyword, the table added is the one `_materialized`
+    returns, and encoder replay's own `pos_embeds` pass through untouched,
+    also under the fullgraph compile replay uses. 6x8 resizes the 4x4 table to
+    a rectangle."""
+    from vllm.model_executor.models.kimi_k25_vit import MoonVision3dPatchEmbed
+
+    from vllm_torchtpu.models.vllm.kimi_k3 import kimi_vit
+
+    # CPU CI has no TPU device registered with PyTorch, and this test has no
+    # model_config for the platform's normalization.
+    monkeypatch.setattr(current_platform, "device_name", "cpu")
+    monkeypatch.setattr(current_platform, "device_type", "cpu")
+    monkeypatch.setattr(current_platform, "check_and_update_config", lambda _: None)
+    with set_current_vllm_config(VllmConfig()):
+        patch_embed = MoonVision3dPatchEmbed(
+            out_dim=8, patch_size=2, pos_emb_height=4, pos_emb_width=4, pos_emb_time=1
+        )
+    gen = torch.Generator().manual_seed(0)
+    for param in patch_embed.parameters():
+        param.data.normal_(generator=gen)
+    pixels = torch.randn(height * width, 3, 2, 2, generator=gen)
+    grid = [[1, height, width]]
+    expected = patch_embed(pixels, grid)
+    table = patch_embed.pos_emb.get_pos_embeds(grid)
+    expected_shifted = patch_embed(pixels, None, pos_embeds=table + 1)
+    patch_embed.register_forward_pre_hook(
+        kimi_vit._materialize_pos_embeds, with_kwargs=True
+    )
+
+    torch.testing.assert_close(patch_embed(pixels, grid), expected, rtol=0, atol=0)
+    torch.testing.assert_close(
+        patch_embed(pixels, grid_thws=grid), expected, rtol=0, atol=0
+    )
+    monkeypatch.setattr(kimi_vit, "_materialized", lambda tensor: tensor + 1)
+    torch.testing.assert_close(
+        patch_embed(pixels, grid), expected_shifted, rtol=0, atol=0
+    )
+
+    def fail(*args, **kwargs):
+        raise AssertionError("encoder replay rebuilt the position table")
+
+    monkeypatch.setattr(kimi_vit, "_materialized", fail)
+    monkeypatch.setattr(patch_embed.pos_emb, "get_pos_embeds", fail)
+    replay = torch.compile(
+        lambda x, pos_embeds: patch_embed(x, None, pos_embeds=pos_embeds),
+        backend="eager",
+        fullgraph=True,
+    )
+    torch.testing.assert_close(replay(pixels, table), expected, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize(
     ("budget", "items", "grid"),
     [
@@ -2964,3 +3024,82 @@ def test_kimi_k3_collective_ops_preserve_fake_tensor_shapes(
             assert isinstance(out_tensor.shape[0], torch.SymInt)
             assert statically_known_true(out_tensor.shape[0] == expected_rows)
             assert out_tensor.shape[1] == width
+
+
+# The test below runs on the chip in a spawned child, and spawns_tpu_workers
+# runs it before tests that hold the chip in-process. A TPU compiler abort in
+# the child then fails the test instead of killing pytest.
+
+
+def _run_vision_tower_eagerly(height: int, width: int) -> None:
+    import portpicker
+    from vllm.distributed import (
+        ensure_model_parallel_initialized,
+        init_distributed_environment,
+    )
+    from vllm.transformers_utils.configs.kimi_k3 import KimiK3VisionConfig
+
+    from vllm_torchtpu import patch_registry
+    from vllm_torchtpu.models.vllm.kimi_k3.kimi_vit import (
+        KimiK3MoonViT3dPretrainedModel,
+    )
+
+    # A worker's setup: DEFER_AND_FUSE eager mode and the TPU vision attention.
+    patch_registry.apply("worker_init")
+    init_distributed_environment(
+        world_size=1,
+        rank=0,
+        local_rank=0,
+        distributed_init_method=f"tcp://127.0.0.1:{portpicker.pick_unused_port()}",
+        backend="gloo",
+    )
+    gen = torch.Generator().manual_seed(0)
+    with set_current_vllm_config(VllmConfig()):
+        ensure_model_parallel_initialized(1, 1)
+        # The checkpoint's vision config, with one encoder layer.
+        tower = KimiK3MoonViT3dPretrainedModel(
+            KimiK3VisionConfig(vt_num_hidden_layers=1)
+        )
+        for param in tower.parameters():
+            param.data.normal_(0.0, 0.02, generator=gen)
+        # Well above the projection's scale, so a wrong or missing position
+        # table fails the comparison with the CPU reference.
+        tower.patch_embed.pos_emb.weight.data.normal_(0.0, 1.0, generator=gen)
+        tower = tower.to(dtype=torch.bfloat16)
+        reference = copy.deepcopy(tower.patch_embed).float()
+        tower = tower.to(device="tpu")
+        patch_embeds = []
+        tower.patch_embed.register_forward_hook(
+            lambda module, args, output: patch_embeds.append(output)
+        )
+        pixels = torch.randn(height * width, 3, 14, 14, generator=gen).to(
+            torch.bfloat16
+        )
+        grid = torch.tensor([[1, height, width]])
+        with torch.inference_mode():
+            (merged,) = tower(pixels.to("tpu"), grid)
+            got = merged.float().cpu()
+            got_patch_embed = patch_embeds[0].float().cpu()
+            # forward() skips the module's hooks, so the reference is
+            # upstream's patch embedding without the hook under test.
+            expected_patch_embed = reference.forward(pixels.float(), grid.tolist())
+    assert got.shape == (height * width // 4, 4, 1024)
+    assert torch.isfinite(got).all()
+    torch.testing.assert_close(
+        got_patch_embed, expected_patch_embed, atol=5e-2, rtol=2e-2
+    )
+
+
+@pytest.mark.tpu_test
+@pytest.mark.spawns_tpu_workers
+@pytest.mark.parametrize(("height", "width"), [(162, 104), (306, 216)])
+def test_vision_tower_runs_eagerly_on_grids_that_aborted_the_compiler(
+    height: int, width: int
+) -> None:
+    """Eagerly (DEFER_AND_FUSE), the bilinear resize of the position table
+    fused with the patch projection made the TPU compiler abort ("split of a
+    padded window dim is not supported") on these grids; the tower now gives
+    the table a device program of its own."""
+    run_in_isolated_process(
+        partial(_run_vision_tower_eagerly, height, width), timeout=300
+    )

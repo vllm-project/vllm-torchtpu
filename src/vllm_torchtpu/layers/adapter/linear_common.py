@@ -53,7 +53,7 @@ KEEP_VLLM_LAYOUT_ATTR = "_tpu_keep_vllm_weight_layout"
 WEIGHT_FLIPPED_ATTR = "_tpu_weight_flipped"
 
 
-def _get_x_q_dtype(w_q_dtype: jnp.dtype) -> jnp.dtype:
+def _get_x_q_dtype(w_q_dtype: jnp.dtype) -> jax.typing.DTypeLike:
     """Return the activation quant dtype paired with a given weight dtype.
 
     Integer weights pair with int8 activations; floating-point (FP8) weights
