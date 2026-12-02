@@ -113,14 +113,20 @@ fi
 """
 
 # Stands in for a repo Python script, so a test can read the arguments the flow
-# gave it and the script never reaches a database or the network.
+# gave it and the script never reaches a database or the network. Guarded by
+# __main__ so importing a stubbed script from a sibling (such as
+# upload_results.py importing check_regression) never records the importer's
+# argv into the stub's log.
 _PYTHON_RECORD_ARGV = """import os
 import pathlib
 import sys
 
-log = pathlib.Path(os.environ["STUB_LOG_DIR"]) / (pathlib.Path(__file__).stem + ".args")
-with log.open("a") as f:
-    f.writelines(arg + "\\n" for arg in sys.argv[1:])
+if __name__ == "__main__":
+    log = pathlib.Path(os.environ["STUB_LOG_DIR"]) / (
+        pathlib.Path(__file__).stem + ".args"
+    )
+    with log.open("a") as f:
+        f.writelines(arg + "\\n" for arg in sys.argv[1:])
 """
 
 # evalscope must leave a report behind, or the flow fails the suite.
@@ -1667,6 +1673,7 @@ def _run_with_perf_check(
 ) -> subprocess.CompletedProcess[str]:
     """Runs the flow on an ``accelerator_type`` chip with its perf check on."""
     flow.stub_python_script("check_regression")
+    flow.stub_python_script("upload_results")
     return flow.run_unchecked(
         "--skip-db-upload",
         *args,
