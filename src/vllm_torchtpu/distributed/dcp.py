@@ -25,6 +25,9 @@ from __future__ import annotations
 import copy
 from typing import Any
 
+from vllm_torchtpu.distributed.dcp_architectures import (
+    KV_HEAD_SPANNING_DCP_ARCHITECTURES,
+)
 from vllm_torchtpu.distributed.mesh_utils import CpGroupLayout, get_cp_group_layout
 from vllm_torchtpu.logger import init_logger
 
@@ -169,7 +172,9 @@ def get_or_create_dcp_mesh(axis_name: str | None = None) -> Any:
 # Architectures whose attention runs DCP groups wider than a KV head's TP
 # replicas (each rank then stores several KV heads for its share of the
 # blocks). vLLM caps GQA DCP at tensor_parallel_size // num_kv_heads.
-_KV_HEAD_SPANNING_DCP_ARCHITECTURES: set[str] = set()
+# The set lives in the framework-free `dcp_architectures` so model directories
+# can fill it from their import-free `register()` in every process.
+_KV_HEAD_SPANNING_DCP_ARCHITECTURES: set[str] = KV_HEAD_SPANNING_DCP_ARCHITECTURES
 
 
 def register_kv_head_spanning_dcp_architectures(*architectures: str) -> None:
