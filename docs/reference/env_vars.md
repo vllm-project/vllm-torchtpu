@@ -126,6 +126,7 @@ Both are off by default; set both (`--additional-config '{"tpu_moe_topk_weights_
 | `TPU_SPARSE_MLA_CHUNK_TOKENS` | `None` | Query-token chunk size for Sparse MLA attention (each chunk gathers its tokens' top-k KV rows into one buffer and attends over it; unset keeps the kernel default of `64`). |
 | `USE_RPA_PIPELINED_DMA_STAGING` | `False` | Enables pipelined DMA staging in Ragged Paged Attention. |
 | `TPU_BATCHED_RPA_IMPL` | `"default"` | Opt-in implementation selector for `PallasBatchedRPAAttentionBackend` (`"default"` uses the built-in experimental batched RPA kernel; `"tokamax"` dispatches to the optional `tokamax` package's batched RPA kernel). |
+| `TPU_GDN_IMPL` | `"default"` | Opt-in implementation selector for fused Conv1D + Gated DeltaNet attention (`"default"` uses the built-in GDN v3 kernel; `"tokamax"` dispatches to the optional `tokamax` package's `causal_conv1d_gated_delta_rule` kernel). |
 
 ### In-graph RoPE
 

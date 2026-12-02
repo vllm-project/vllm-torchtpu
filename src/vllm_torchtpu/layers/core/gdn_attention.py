@@ -17,6 +17,8 @@ Bridge the torch gdn_attention_core op for gated deltanet attention TPU impl
 """
 
 import functools
+from collections.abc import Callable
+from typing import Any
 
 import jax
 import jax.numpy as jnp
@@ -25,6 +27,7 @@ from jax.experimental.pallas import tpu as pltpu
 from jax.sharding import PartitionSpec as P
 from vllm import envs
 
+from vllm_torchtpu import envs as tpu_envs
 from vllm_torchtpu.kernels.experimental.gdn_pcp_fused import (
     pcp_wrapper as gdn_pcp_fused_wrapper,
 )
@@ -33,9 +36,17 @@ from vllm_torchtpu.kernels.gdn.head_geometry import (
     derive_gdn_head_geometry,
 )
 from vllm_torchtpu.kernels.gdn.v3 import wrapper as gdn_v3_wrapper
+from vllm_torchtpu.kernels.tokamax_bridge import tokamax_fused_conv1d_gdn
 from vllm_torchtpu.utils import get_mesh_shape_product
 
 _GDN_TP_AXIS_NAME = "tp"
+
+
+def resolve_gdn_fn() -> Callable[..., Any]:
+    """Return the active fused Conv1D-GDN kernel for `TPU_GDN_IMPL`."""
+    if tpu_envs.TPU_GDN_IMPL == "tokamax":
+        return tokamax_fused_conv1d_gdn
+    return gdn_v3_wrapper.fused_conv1d_gdn
 
 
 def _gdn_tp_axis_name(mesh: jax.sharding.Mesh) -> str | None:
@@ -147,7 +158,7 @@ def run_jax_gdn_attention(
     tp_size = get_mesh_shape_product(mesh, "model")
 
     p_run_jax_gdn_attention_local = functools.partial(
-        gdn_v3_wrapper.fused_conv1d_gdn,
+        resolve_gdn_fn(),
         n_kq=n_kq // tp_size,
         n_v=n_v // tp_size,
         d_k=d_k,
@@ -717,26 +728,24 @@ def run_jax_gdn_attention_pcp_tp_prefill(
                 f"got {recurrent_state_.shape[1]}."
             )
 
-        (new_conv_shard, new_rec_shard), seq_output_shard = (
-            gdn_v3_wrapper.fused_conv1d_gdn(
-                qkv_shard,
-                b_shard,
-                a_shard,
-                (conv_state_, recurrent_state_),
-                weight_shard,
-                bias_shard,
-                A_shard,
-                dt_shard,
-                query_start_loc_,
-                state_indices_,
-                distribution_,
-                seq_lens_,
-                n_kq=local_n_kq,
-                n_v=local_n_v,
-                d_k=d_k,
-                d_v=d_v,
-                kernel_size=kernel_size,
-            )
+        (new_conv_shard, new_rec_shard), seq_output_shard = resolve_gdn_fn()(
+            qkv_shard,
+            b_shard,
+            a_shard,
+            (conv_state_, recurrent_state_),
+            weight_shard,
+            bias_shard,
+            A_shard,
+            dt_shard,
+            query_start_loc_,
+            state_indices_,
+            distribution_,
+            seq_lens_,
+            n_kq=local_n_kq,
+            n_v=local_n_v,
+            d_k=d_k,
+            d_v=d_v,
+            kernel_size=kernel_size,
         )
 
         seq_output_shard = seq_output_shard.reshape(
@@ -861,7 +870,7 @@ def run_jax_gdn_attention_pooled_local(
     pool_shape = recurrent_state.shape
     pool = _as_logical_block_pool(recurrent_state, pool_block_tokens)
 
-    pool, output = gdn_v3_wrapper.fused_conv1d_gdn(
+    pool, output = resolve_gdn_fn()(
         mixed_qkv,
         b,
         a,

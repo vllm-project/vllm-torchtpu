@@ -155,8 +155,10 @@ def _install_fake_tokamax_rpa(
 @pytest.fixture(autouse=True)
 def _reset_caches():
     tokamax_bridge._import_tokamax_rpa.cache_clear()
+    tokamax_bridge._import_tokamax_gdn.cache_clear()
     yield
     tokamax_bridge._import_tokamax_rpa.cache_clear()
+    tokamax_bridge._import_tokamax_gdn.cache_clear()
 
 
 def test_batched_rpa_impl_env_choices(monkeypatch):
@@ -244,6 +246,21 @@ def test_tokamax_rpa_forwards_prepared_inputs_and_applies_heuristics(monkeypatch
     assert call["prefill_block_sizes"].batch_size == 2
     assert call["prefill_block_sizes"].bkv_sz == 512
 
+    custom_bs = BlockSizes(bq_sz=64, bq_c_sz=32, bkv_sz=256, batch_size=1)
+    tokamax_bridge.tokamax_ragged_paged_attention(
+        q,
+        k,
+        v,
+        kv_cache,
+        "kv_lens",
+        "page_indices",
+        "cu_q_lens",
+        "distribution",
+        prefill_block_sizes=custom_bs,
+    )
+    assert recorded["rpa_call"]["prefill_block_sizes"].bq_sz == 64
+    assert recorded["rpa_call"]["prefill_block_sizes"].bkv_sz == 256
+
 
 def test_resolve_batched_rpa_helpers(monkeypatch):
     from vllm_torchtpu.layers.core import attention_interface
@@ -267,3 +284,149 @@ def test_resolve_batched_rpa_helpers(monkeypatch):
         attention_interface.resolve_batched_rpa_kv_cache_shape_fn()
         is tokamax_bridge.tokamax_get_kv_cache_shape
     )
+
+
+def _install_fake_tokamax_gdn(
+    monkeypatch: pytest.MonkeyPatch,
+    recorded: dict[str, Any],
+) -> None:
+    """Register fake `tokamax._src.ops.causal_conv1d_gated_delta_rule` modules."""
+
+    def fused_conv1d_gdn(
+        qkv: Any,
+        b: Any,
+        a: Any,
+        states: Any,
+        conv_weight: Any,
+        conv_bias: Any,
+        a_log: Any,
+        dt_bias: Any,
+        query_start_loc: Any,
+        state_indices: Any,
+        distribution: Any,
+        seq_lens: Any,
+        read_state_indices: Any = None,
+        read_offsets: Any = None,
+        ckpt_indices: Any = None,
+        *,
+        n_kq: int = 16,
+        n_v: int = 32,
+        recurrent_dtype: Any = None,
+    ) -> tuple[Any, Any]:
+        recorded["gdn_call"] = {
+            "read_state_indices": read_state_indices,
+            "read_offsets": read_offsets,
+            "ckpt_indices": ckpt_indices,
+            "n_kq": n_kq,
+            "n_v": n_v,
+            "recurrent_dtype": recurrent_dtype,
+        }
+        return states, "tokamax_gdn_out"
+
+    config_mod = types.ModuleType(
+        "tokamax._src.ops.causal_conv1d_gated_delta_rule.config"
+    )
+    wrapper_mod = types.ModuleType(
+        "tokamax._src.ops.causal_conv1d_gated_delta_rule.wrapper"
+    )
+    setattr(wrapper_mod, "fused_conv1d_gdn", fused_conv1d_gdn)
+
+    for name in (
+        "tokamax",
+        "tokamax._src",
+        "tokamax._src.ops",
+        "tokamax._src.ops.causal_conv1d_gated_delta_rule",
+    ):
+        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+    monkeypatch.setitem(
+        sys.modules,
+        "tokamax._src.ops.causal_conv1d_gated_delta_rule.config",
+        config_mod,
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "tokamax._src.ops.causal_conv1d_gated_delta_rule.wrapper",
+        wrapper_mod,
+    )
+    monkeypatch.setattr(tokamax_bridge, "_install_pltpu_compat", lambda: None)
+    tokamax_bridge._import_tokamax_gdn.cache_clear()
+
+
+def test_gdn_impl_env_choices(monkeypatch):
+    monkeypatch.delenv("TPU_GDN_IMPL", raising=False)
+    assert envs.TPU_GDN_IMPL == "default"
+    monkeypatch.setenv("TPU_GDN_IMPL", "tokamax")
+    assert envs.TPU_GDN_IMPL == "tokamax"
+    monkeypatch.setenv("TPU_GDN_IMPL", "invalid_backend")
+    with pytest.raises(ValueError, match="TPU_GDN_IMPL"):
+        _ = envs.TPU_GDN_IMPL
+
+
+def test_gdn_impl_propagated_on_platform():
+    from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
+
+    assert "TPU_GDN_IMPL" in TpuPlatform.additional_env_vars
+
+
+def test_tokamax_gdn_missing_package_raises_clear_error(monkeypatch):
+    monkeypatch.setattr(tokamax_bridge, "_install_pltpu_compat", lambda: None)
+
+    def _raise_missing(name: str) -> Any:
+        raise ModuleNotFoundError(f"No module named '{name}'")
+
+    monkeypatch.setattr(tokamax_bridge.importlib, "import_module", _raise_missing)
+    qkv = _FakeArray((32, 6144))
+    with pytest.raises(ImportError, match="TPU_GDN_IMPL=tokamax"):
+        tokamax_bridge.tokamax_fused_conv1d_gdn(
+            qkv, None, None, None, None, None, None, None, None, None, None, None
+        )
+
+
+def test_tokamax_gdn_forwards_read_offsets_and_ckpt_indices_by_keyword(monkeypatch):
+    recorded: dict[str, Any] = {}
+    _install_fake_tokamax_gdn(monkeypatch, recorded)
+    qkv = _FakeArray((64, 6144))
+    states = ("conv_state", "rec_state")
+
+    new_states, out = tokamax_bridge.tokamax_fused_conv1d_gdn(
+        qkv,
+        "b",
+        "a",
+        states,
+        "conv_w",
+        "conv_b",
+        "a_log",
+        "dt_bias",
+        "query_start_loc",
+        "state_indices",
+        "distribution",
+        "seq_lens",
+        "read_offsets_val",
+        "ckpt_indices_val",
+        n_kq=16,
+        n_v=32,
+        recurrent_dtype="float32",
+        unsupported_kwarg="dropped",
+    )
+
+    assert new_states is states
+    assert out == "tokamax_gdn_out"
+    call = recorded["gdn_call"]
+    assert call["read_state_indices"] is None
+    assert call["read_offsets"] == "read_offsets_val"
+    assert call["ckpt_indices"] == "ckpt_indices_val"
+    assert call["n_kq"] == 16
+    assert call["n_v"] == 32
+    assert call["recurrent_dtype"] == "float32"
+
+
+def test_resolve_gdn_fn(monkeypatch):
+    from vllm_torchtpu.layers.core import gdn_attention
+
+    monkeypatch.setenv("TPU_GDN_IMPL", "default")
+    assert (
+        gdn_attention.resolve_gdn_fn()
+        is gdn_attention.gdn_v3_wrapper.fused_conv1d_gdn
+    )
+    monkeypatch.setenv("TPU_GDN_IMPL", "tokamax")
+    assert gdn_attention.resolve_gdn_fn() is tokamax_bridge.tokamax_fused_conv1d_gdn

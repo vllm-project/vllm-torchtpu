@@ -167,3 +167,84 @@ def tokamax_ragged_paged_attention(
         *conv_args,
         **conv_kw,
     )
+
+
+@functools.lru_cache(maxsize=1)
+def _import_tokamax_gdn() -> tuple[Any, Any, frozenset[str]]:
+    """Lazily import Tokamax Conv1D-GDN modules and cache accepted kwargs."""
+    _install_pltpu_compat()
+    try:
+        config = importlib.import_module(
+            "tokamax._src.ops.causal_conv1d_gated_delta_rule.config"
+        )
+        wrapper = importlib.import_module(
+            "tokamax._src.ops.causal_conv1d_gated_delta_rule.wrapper"
+        )
+    except ModuleNotFoundError as exc:
+        raise ImportError(
+            "TPU_GDN_IMPL=tokamax requires the optional 'tokamax' package "
+            "to be installed."
+        ) from exc
+    valid_kw = frozenset(inspect.signature(wrapper.fused_conv1d_gdn).parameters)
+    return config, wrapper, valid_kw
+
+
+def tokamax_fused_conv1d_gdn(
+    qkv: Any,
+    b: Any,
+    a: Any,
+    states: Any,
+    conv_weight: Any,
+    conv_bias: Any,
+    a_log: Any,
+    dt_bias: Any,
+    query_start_loc: Any,
+    state_indices: Any,
+    distribution: Any,
+    seq_lens: Any,
+    read_offsets: Any = None,
+    ckpt_indices: Any = None,
+    **kwargs: Any,
+) -> Any:
+    """Dispatch `fused_conv1d_gdn` to Tokamax `causal_conv1d_gated_delta_rule`.
+
+    Accepts vllm-torchtpu's positional ``(read_offsets, ckpt_indices)`` after
+    ``seq_lens`` and forwards them by keyword so Tokamax's optional
+    ``read_state_indices`` parameter is never shifted.
+    """
+    tokamax_gdn_config, tokamax_gdn_wrapper, valid_kw = _import_tokamax_gdn()
+    call_kw: dict[str, Any] = {}
+    if read_offsets is not None and "read_offsets" in valid_kw:
+        call_kw["read_offsets"] = read_offsets
+    if ckpt_indices is not None and "ckpt_indices" in valid_kw:
+        call_kw["ckpt_indices"] = ckpt_indices
+    for k, v in kwargs.items():
+        if k in valid_kw:
+            call_kw[k] = _convert_arg(tokamax_gdn_config, v)
+
+    logger.info_once(
+        "tokamax_bridge: dispatching Conv1D-GDN to Tokamax "
+        "(qkv=%s/%s, n_kq=%s, n_v=%s, split_states=%s, recurrent_dtype=%s)",
+        tuple(qkv.shape),
+        str(qkv.dtype),
+        call_kw.get("n_kq"),
+        call_kw.get("n_v"),
+        isinstance(states, tuple),
+        str(call_kw.get("recurrent_dtype")),
+    )
+
+    return tokamax_gdn_wrapper.fused_conv1d_gdn(
+        qkv,
+        b,
+        a,
+        states,
+        conv_weight,
+        conv_bias,
+        a_log,
+        dt_bias,
+        query_start_loc,
+        state_indices,
+        distribution,
+        seq_lens,
+        **call_kw,
+    )

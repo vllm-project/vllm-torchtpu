@@ -210,6 +210,7 @@ if TYPE_CHECKING:
     VLLM_TPU_EXPERIMENTAL_USE_RUST: bool = False
     VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY: str = ""
     TPU_BATCHED_RPA_IMPL: str = "default"
+    TPU_GDN_IMPL: str = "default"
 
 
 def env_with_choices(
@@ -1341,6 +1342,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_BATCHED_RPA_IMPL": env_with_choices(
         "TPU_BATCHED_RPA_IMPL", "default", ["default", "tokamax"]
     ),
+    # Implementation for fused Conv1D + Gated DeltaNet attention.
+    # "default" uses the built-in GDN v3 kernel; "tokamax" dispatches to the
+    # optional tokamax package's causal_conv1d_gated_delta_rule kernel.
+    "TPU_GDN_IMPL": env_with_choices("TPU_GDN_IMPL", "default", ["default", "tokamax"]),
 }
 
 

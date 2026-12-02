@@ -725,6 +725,7 @@ class TpuPlatform(Platform):
         "TPU_PCP_KV_WORKSPACE_TOKENS",
         "TPU_PCP_KV_CHUNK_TOKENS",
         "TPU_BATCHED_RPA_IMPL",
+        "TPU_GDN_IMPL",
     ]
 
     @classmethod
