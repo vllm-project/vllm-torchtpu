@@ -70,9 +70,10 @@ _SEEN_SHIFT = 16
 _LOG2_E = math.log2(math.e)
 _INT_MAX = jnp.iinfo(jnp.int32).max
 _LANES = 128
-# Words past a block's pairs: a loop step reads up to `UNROLL` + 1 items past
-# its first one without bounds checks.
-_WORD_PAD = (UNROLL + 1) * ITEM_TOKENS
+# Entries past a block's pairs: the copies run `AHEAD` items ahead of a loop
+# step, which reads up to `UNROLL` + 1 items past its first one, all without
+# bounds checks (an item there starts every `ITEM_TOKENS` pairs).
+_PAIR_PAD = (AHEAD + 2 * UNROLL + 1) * ITEM_TOKENS
 # Above `msa_attention._VMEM_LIMIT_BYTES` (48 MiB): a 2,048-token block of 16
 # heads holds ~40 MiB of queries and f32 accumulators (`fits`); 1,024-token
 # blocks fit 48 MiB but cost 13-28 % more kernel time (kernel bench).
@@ -93,7 +94,7 @@ def fits(
     bt = block_tokens(num_tokens)
     vmem = (bt + 1) * num_heads * head_dim * (2 + 2 * 4)  # q, acc, sums
     return (
-        _bits(num_keys) + _TOKEN_BITS <= 31
+        _bits(num_keys) + _TOKEN_BITS + 1 <= 31
         and head_dim == page_size == _SUM_COLS
         and bt * num_heads % _LANES == 0
         and vmem <= _VMEM_LIMIT_BYTES - 8 * 1024 * 1024
@@ -101,27 +102,39 @@ def fits(
 
 
 def plan(keys, local_key, local_limit, page_size, num_keys):
-    """A block's (token, page) pairs sorted by (page key, token): ``(pairs
-    [N], words [N + _WORD_PAD], item_end [N], starts [2])``. A pair is ``key <<
-    _TOKEN_BITS | token``; its word holds the token and above `_SEEN_SHIFT`
-    the slots of the page the token sees (its `local_limit` on its local page,
-    else the whole page). A repeated pair (a key twice in a token's row adds
+    """A block's (token, page) pairs sorted by (whole page seen, page key,
+    token): ``(pairs, words, item_end [N + _PAIR_PAD], starts [3])``. A
+    pair is ``whole << (key bits + _TOKEN_BITS) | key << _TOKEN_BITS | token``,
+    so the pairs that see only part of their page (a token on its local page)
+    come first and no item mixes the two. A pair's word holds the token and,
+    for a partly seen page, above `_SEEN_SHIFT` the slots the token sees (its
+    `local_limit`). A repeated pair (a key twice in a token's row adds
     nothing) and the words past the valid pairs name the padding token
     (`num_tokens`). ``item_end[i]`` is the end of an item that starts at pair
-    ``i``: its key run's, at most `ITEM_TOKENS` on. The valid pairs are
-    ``starts[0] .. starts[1] - 1`` (the rest sort last)."""
+    ``i``: its run's, at most `ITEM_TOKENS` on. Past the pairs, pairs are 0
+    (page key 0) and items `ITEM_TOKENS` long. The partly seen pairs are
+    ``starts[0] .. starts[1] - 1``, the wholly seen ones ``starts[1] ..
+    starts[2] - 1`` (the invalid ones sort last)."""
     num_tokens, topk = keys.shape
-    if num_tokens > 1 << _TOKEN_BITS or _bits(num_keys) + _TOKEN_BITS > 31:
+    key_bits = _bits(num_keys)
+    if num_tokens > 1 << _TOKEN_BITS or key_bits + _TOKEN_BITS + 1 > 31:
         raise ValueError(f"{num_tokens} tokens over {num_keys} page keys do not pack")
     n = num_tokens * topk
     tok = jax.lax.broadcasted_iota(jnp.int32, keys.shape, 0)
     seen = jnp.where(keys == local_key[:, None], local_limit[:, None], page_size)
+    whole = seen >= page_size
     valid = keys >= 0
     # Unstable: equal pairs (a repeated key) carry equal `seen`, and a stable
     # sort adds an index operand (kernel bench: 17.6 -> 7.9 us per block).
     pairs, seen = jax.lax.sort(
         (
-            jnp.where(valid, (keys << _TOKEN_BITS) | tok, _INT_MAX).reshape(-1),
+            jnp.where(
+                valid,
+                (whole.astype(jnp.int32) << (key_bits + _TOKEN_BITS))
+                | (keys << _TOKEN_BITS)
+                | tok,
+                _INT_MAX,
+            ).reshape(-1),
             seen.reshape(-1),
         ),
         num_keys=1,
@@ -129,8 +142,8 @@ def plan(keys, local_key, local_limit, page_size, num_keys):
     )
     used = pairs != jnp.roll(pairs, 1).at[0].set(-1)
     token = jnp.where(used, pairs & ((1 << _TOKEN_BITS) - 1), num_tokens)
-    words = token | (seen << _SEEN_SHIFT)
-    words = jnp.pad(words, (0, _WORD_PAD), constant_values=num_tokens)
+    words = jnp.where(seen < page_size, token | (seen << _SEEN_SHIFT), token)
+    words = jnp.pad(words, (0, _PAIR_PAD), constant_values=num_tokens)
     run = pairs >> _TOKEN_BITS
     # A min over the next ITEM_TOKENS - 1 pairs' keys (XLA's reverse cummin
     # over the whole block, then capped, took ~3x the time: kernel bench).
@@ -138,17 +151,21 @@ def plan(keys, local_key, local_limit, page_size, num_keys):
     length = jnp.full((n,), ITEM_TOKENS, jnp.int32)
     for k in range(ITEM_TOKENS - 1, 0, -1):
         length = jnp.where(padded[k : k + n] != run, k, length)
-    item_end = jnp.arange(n, dtype=jnp.int32) + length
+    item_end = jnp.arange(n + _PAIR_PAD, dtype=jnp.int32) + jnp.pad(
+        length, (0, _PAIR_PAD), constant_values=ITEM_TOKENS
+    )
+    pairs = jnp.pad(pairs, (0, _PAIR_PAD))
     count = jnp.sum(valid.astype(jnp.int32))
-    return pairs, words, item_end, jnp.stack([jnp.int32(0), count]).astype(jnp.int32)
+    partial = jnp.sum((valid & ~whole).astype(jnp.int32))
+    return pairs, words, item_end, jnp.stack([jnp.int32(0), partial, count])
 
 
 def _kernel(
     block_ref,  # [1] the call's block of tokens
     pairs_ref,  # [N] the block's sorted pairs (`plan`)
-    words_ref,  # [N + _WORD_PAD]
-    item_end_ref,  # [N]
-    starts_ref,  # [2]
+    words_ref,  # [N + _PAIR_PAD]
+    item_end_ref,  # [N + _PAIR_PAD]
+    starts_ref,  # [3]
     page_table_ref,  # page key -> physical page
     q_hbm_ref,  # [T, H, D] token-major, scaled
     kv_hbm_ref,  # [pages, S / p, p, G * 2D]
@@ -172,23 +189,18 @@ def _kernel(
     page_size = rows_per_page * (msa_fp4.TOKENS_PER_WORD if fp4 else packing)
     width = 2 * head_dim
     ring = buf_ref.shape[0]
-    num_pairs = pairs_ref.shape[0]
     b = block_ref[0]
-    start, end = starts_ref[0], starts_ref[1]
     token_mask = (1 << _SEEN_SHIFT) - 1
     key_mask = (1 << key_bits) - 1
 
-    def at_pair(ref, i):
-        return ref[jnp.minimum(i, num_pairs - 1)]
-
     def advance(o):
-        """The first pair of the item after the one at pair `o` (past the
-        block's pairs: `ITEM_TOKENS` on, so in-flight copies stay distinct)."""
-        return jnp.where(o < end, at_pair(item_end_ref, o), o + ITEM_TOKENS)
+        """The first pair of the item after the one at pair `o` (in-flight
+        copies stay distinct past the pairs too)."""
+        return item_end_ref[o]
 
     def copies(slot, o):
-        key = (at_pair(pairs_ref, o) >> _TOKEN_BITS) & key_mask
-        page = page_table_ref[jnp.where(o < end, key, 0)]
+        key = (pairs_ref[o] >> _TOKEN_BITS) & key_mask
+        page = page_table_ref[key]
         cps = [
             pltpu.make_async_copy(
                 kv_hbm_ref.at[pl.ds(page, 1), :, :, pl.ds(head * width, width)],
@@ -225,19 +237,20 @@ def _kernel(
     else:  # the slot of each key a bitcast 8-bit page puts on each lane
         slot_lanes = msa_attention._bitcast_slots(rows_per_page, packing).T
 
-    def attend(slot, o):
-        """The item at pair `o` (its page in ring slot `slot`): its tokens and
-        their rows ``[R * H, D + S]``, the values then each slot's softmax
-        term."""
+    def attend(slot, o, end, partial):
+        """The item at pair `o` (its page in ring slot `slot`) of a segment
+        ending at `end`: its tokens and their rows ``[R * H, D + S]``, the
+        values then each slot's softmax term. Only a `partial` segment's
+        tokens see part of their page (and carry their slot counts)."""
         count = jnp.minimum(advance(o), end) - o
         words = [words_ref[o + r] for r in range(ITEM_TOKENS)]
         # Slots past the item's pairs (another page's pairs) take the padding
         # token, so the item's other tokens are distinct (`accumulate`).
         toks = [
-            jnp.where(r < count, w & token_mask, block_tokens)
+            jnp.where(r < count, (w & token_mask) if partial else w, block_tokens)
             for r, w in enumerate(words)
         ]
-        seen = [w >> _SEEN_SHIFT for w in words]
+        seen = [w >> _SEEN_SHIFT for w in words] if partial else None
         q = jnp.concatenate([q_ref[t] for t in toks], axis=0)  # [R * H, D]
         if fp4:
             k_row, v_row = fp4_rows
@@ -245,16 +258,16 @@ def _kernel(
                 buf_ref.at[slot], scale_buf_ref.at[slot], k_row, v_row
             )  # int4 rows as bf16 (exact); scales [1, S]
         else:
-            words = buf_ref.at[slot].bitcast(jnp.uint32)[0, :, 0, :]
-            page_rows = pltpu.bitcast(words, buf_ref.dtype)  # [S, 2D] as stored
+            page_words = buf_ref.at[slot].bitcast(jnp.uint32)[0, :, 0, :]
+            page_rows = pltpu.bitcast(page_words, buf_ref.dtype)  # [S, 2D] as stored
         k, v = page_rows[:, :head_dim], page_rows[:, head_dim:]
         s = jax.lax.dot_general(
             q, k, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32
         )  # [R * H, S]
         if fp4:
             s = s * sk
-        p = jnp.exp2(
-            jnp.concatenate(
+        if partial:
+            s = jnp.concatenate(
                 [
                     jnp.where(
                         slot_lanes < n, s[r * num_heads : (r + 1) * num_heads], -jnp.inf
@@ -263,7 +276,7 @@ def _kernel(
                 ],
                 axis=0,
             )
-        )
+        p = jnp.exp2(s)
         if fp4:
             v = v * sv.reshape(page_size, 1)
         p = p.astype(jnp.bfloat16)
@@ -283,35 +296,44 @@ def _kernel(
         for r, t in enumerate(toks):
             acc_ref[t] = old[r] + o_rows[r * num_heads : (r + 1) * num_heads]
 
-    def step(state):
-        """`UNROLL` items side by side, copies `AHEAD` items ahead."""
-        n, o, pf = state
-        os = [o]
-        for _ in range(UNROLL - 1):
-            os.append(advance(os[-1]))
-        for u in range(UNROLL):
-            for cp in copies((n + u + AHEAD) % ring, pf):
+    def ring_slot(i):  # i >= 0
+        return i & (ring - 1) if ring & (ring - 1) == 0 else i % ring
+
+    def segment(start, end, partial):
+        """The items of pairs ``start .. end - 1``, `UNROLL` side by side per
+        loop step, their pages copied `AHEAD` items ahead."""
+
+        def step(state):
+            n, o, pf = state
+            os = [o]
+            for _ in range(UNROLL - 1):
+                os.append(advance(os[-1]))
+            for u in range(UNROLL):
+                for cp in copies(ring_slot(n + u + AHEAD), pf):
+                    cp.start()
+                pf = advance(pf)
+            for u, o_u in enumerate(os):
+                for cp in copies(ring_slot(n + u), o_u):
+                    cp.wait()
+            for u, o_u in enumerate(os):
+                accumulate(*attend(ring_slot(n + u), o_u, end, partial))
+            return n + UNROLL, advance(os[-1]), pf
+
+        pf = start
+        for d in range(AHEAD):
+            for cp in copies(d, pf):
                 cp.start()
             pf = advance(pf)
-        for u, o_u in enumerate(os):
-            for cp in copies((n + u) % ring, o_u):
+        n, _, _ = jax.lax.while_loop(lambda s: s[1] < end, step, (0, start, pf))
+        # Items n .. n + AHEAD - 1 were started past the pairs: drain them.
+        for d in range(AHEAD):
+            for cp in copies(ring_slot(n + d), end):
                 cp.wait()
-        for u, o_u in enumerate(os):
-            accumulate(*attend((n + u) % ring, o_u))
-        return n + UNROLL, advance(os[-1]), pf
 
-    pf = start
-    for d in range(AHEAD):
-        for cp in copies(d % ring, pf):
-            cp.start()
-        pf = advance(pf)
     for cp in q_copies:
         cp.wait()
-    n, _, _ = jax.lax.while_loop(lambda s: s[1] < end, step, (0, start, pf))
-    # Items n .. n + AHEAD - 1 were started past the block's pairs: drain them.
-    for d in range(AHEAD):
-        for cp in copies((n + d) % ring, end):
-            cp.wait()
+    segment(starts_ref[0], starts_ref[1], partial=True)
+    segment(starts_ref[1], starts_ref[2], partial=False)
 
     # Token-major results (rows t * H + h), normalized into the query buffer
     # (no longer read) and copied out a chunk at a time as they are done; the
