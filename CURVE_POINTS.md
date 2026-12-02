@@ -6,6 +6,49 @@ point ran, which form key re-runs it here, and whether that form's code is byte-
 
 ## What the branch is
 
+- **Push 7 (on push 6): fix E for the posted b1 points, FIX-H, and the startup delta.** Every frozen form below is new; no
+  existing frozen form changes, so every posted point keeps re-running on the form its row names.
+  - Frozen forms `b1h0eh` / `b1feh` = `b1h0` / `b1f` + fix E's b1 half (the 12 `_forms/b1` files of P-E3 `42d5fd04c0`, with the
+    P-E3f fast-path gate; flag `QWEN4_EXP_PD_DRAFT_CACHE`, default off) + FIX-H (4 of those files). `b1h0eh` (git tree
+    `32c1ec8507`) is the b1fx DEV tree `85216f7797`'s `_forms/b1` byte for byte; `b1feh` (`93047580da`) carries b1f's own
+    `tpu_connector.py`, `pd_connector.py` and `pd_staging.py`, each three-way merged with the E hunks.
+  - Frozen forms `b3feh` / `q38fxeh` = `b3fe` / `q38fxe` + FIX-H (4 / 3 files): FIX-H's in-place edits of `b3fe` / `q38fxe`,
+    carried as new names (git trees `f6c4183827` / `c8f484e786`, the trees FIX-H's CPU proof ran on).
+  - FIX-H on the living `b1` / `b3` / `q38f` + its CPU test `tests/core/test_q38_fixh_load_failure.py`. `b1` / `q38f` equal
+    FIX-H's trees byte for byte; in `b3` (which carries pushes 4-5) `producer_draft_cache.py` and `raiden_connector.py` are
+    three-way merges whose two deltas commute.
+  - FIX-H is NOT behind a flag: on a multi-group model a failed host-tier load is reported per request (request-level
+    failed_recving) instead of raising vLLM's block-level invalid_block_ids error that ended the engine; with fix E on, a
+    draft window that loses its pins drops alone. `kv_load_failure_policy` stays 'fail'. Forms without FIX-H keep the old
+    behaviour.
+  - Disclosed: in `b1h0eh` / `b1feh` (as in the living `b1` since push 3) `divergent_hybrid_hits.py`, `eagle_block_drop.py`
+    and `mamba_checkpoint_retention.py` log through `vllm_torchtpu.logger` (logger name prefixed 'vllm.', so their lines go
+    through vLLM's handler) instead of `vllm.logger` as in `b1h0` / `b1f`; the message texts are unchanged and no reader of
+    ours keys on those logger names (checked 2026-12-02). CDEFER (push 4) has no pytest file: its 3 files are unchanged by
+    push 7 and the merged `b3` files carry exactly FIX-H's changed lines; its served behaviour is of record from pushes 4-5.
+    The patch-registry manifest test (`test_manifest_preserves_lifecycle_dependencies`) reads the top-level
+    `src/vllm_torchtpu/patch_registry.py` by path, so it cannot measure a form's own registry; J10 runs it as a descriptive
+    row only.
+  - Known test-scaffold defects (all four pre-date push 7, which changes none of these files):
+    (1) since push 6, the base's `tests/conftest.py` autouse fixture `_reset_ep_device_placement` clears
+    `ep_mesh._GATHERED_DEVICE_IDS`, which only the top-level `ep_mesh.py` defines; no form's `ep_mesh.py` has it, so under
+    `Q38_FORM` every test that takes the fixture errors on setup or teardown. (2) since `943ab349e0`, 14 import lines in 11
+    test modules read `tests.models.qwen4_exp_test_utils`, but the helper is `tests/models/vllm/qwen4_exp_test_utils.py`, so
+    they fail with ModuleNotFoundError. (3) `tests/distributed/test_tpu_connector.py` imports upstream #3686's telemetry names
+    (`DEFAULT_LABEL_VALUE` ...), which only the top-level `telemetry_utils.py` defines and no form copy has, so P-E3's G2 row
+    (the connector admits the producer and the staged decode only) fails under any `Q38_FORM`. (4) since `943ab349e0`, the
+    qwen4_exp test modules import `vllm_torchtpu.models.qwen4_exp`, the top-level native stack, which no form carries (the
+    forms carry `models/vllm/qwen4_exp`), so under any `Q38_FORM` they fail with ModuleNotFoundError. J10 v5 ran with (1)
+    guarded by one `hasattr` check, (2) bridged by a one-line re-export of `q4exp_text_config` and (4) avoided by using the
+    `981a94f222` versions of the 11 test modules of its import closure that read that path (they differ from the branch's
+    only in their import statements), all in its working copies only, each after a control run without it showed the error;
+    the 6 G2 checks were reported descriptively (the (4) overlay does not clear (3)), so G2 is not proven at this head. The
+    earlier runs failed on exactly these: J10 v2 `j-51d02dc2` on (1), J10 v3 `j-fe6a68be` on (2) and (3), J10 v4 `j-e974ba23`
+    on (4).
+  - STARTUP-4 delta v2 (Silky's revised helper compile cache #3425 and artifact store #3207) in the living `b1` / `b3` /
+    `hix` / `q38f` (4 files each) + 5 test files, cherry-picked as its two commits (C1 code, C2 tests), because its base `981a94f222` is not in this line; the three stack commits are re-parented here with trees equal to the PD commits' except this file.
+  - Proofs: J10 v5 `q38-cpu-cb22-j10v5-b1eh` j-1ed95493-3c81-48a7-9959 J10 SUMMARY PASS rows=112/112 flagoff=48/48 base=116/116 mutants=92/92 l3b=12/12 s4d=8/8 gate=ok regfail=0; FIX-H `q38-cpu-dkve7-fixh` j-94213374 (FIXH SUMMARY PASS rows=60/60 base=5/5 mutants=12/12);
+    startup `q38-cpu-s4d-dev0v2` j-a2a03f7d-b971-48fb-9bf0 (S4D DEV0 SUMMARY PASS, legs 8 pass 8, mutants 21/21).
 - **Re-base on Jiaxin's `caojx/qwen38-flash-1130` at `aa13fba072` (push 6; merge commits PD `e9bcf04da1`, 1P1D `91fbfe6133`):** a merge with his
   tip as first parent and our previous head as second parent (nothing rebased, so every proven commit stays an ancestor). Tree rule
   (`m1130_pipe_v3.py`): his tree everywhere, except that these stay exactly ours: `src/vllm_torchtpu/_forms` (all forms; every form tree id
