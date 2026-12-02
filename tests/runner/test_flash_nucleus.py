@@ -18,7 +18,7 @@ from __future__ import annotations
 import contextlib
 import logging
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pytest
@@ -359,9 +359,12 @@ def test_runner_sample_flash_nucleus_pads_inactive_rows_as_greedy(mode):
     owner = _Owner(_HeadShard(1024, 16, tp_size=1), 1024)
     spec = flash_nucleus_ops.inspect_head_spec(owner)
     ib = _make_batch(
-        SamplingParams(temperature=1.0, top_k=-1, top_p=0.95), vocab_size=1024
+        SamplingParams(temperature=1.0, top_k=-1, top_p=0.95),
+        SamplingParams(temperature=0.0),
+        SamplingParams(temperature=1.0, top_k=-1, top_p=0.9),
+        vocab_size=1024,
     )
-    ib.req_ids = ["__warmup_0__", None]
+    ib.req_ids = ["__warmup_0__", "__warmup_1__", "__warmup_2__", None]
 
     seen: dict[str, tuple[torch.Tensor, tuple[int, ...], torch.Tensor]] = {}
 
@@ -419,12 +422,24 @@ def test_runner_sample_flash_nucleus_pads_inactive_rows_as_greedy(mode):
     np.testing.assert_allclose(lists.logprobs, [[-0.5]])
     assert lists.sampled_token_ranks.tolist() == [2]
 
+    # Non-zero cur_start_idx must still mark local chunk rows [0 : end - start].
+    flash_nucleus_runner.sample_flash_nucleus_step(
+        runner,
+        torch.zeros((4, 16), dtype=torch.bfloat16),
+        mode,
+        2,
+        3,
+        None,
+        needs_logprobs=True,
+    )
+    temps_off, _, need_rank_off = seen[key]
+    np.testing.assert_allclose(temps_off.squeeze(-1).numpy(), [1.0, 0.0, 0.0, 0.0])
+    assert need_rank_off.tolist() == [True, False, False, False]
+
 
 def test_runner_sample_tokens_flash_nucleus_logprobs_zero_bypasses_gather():
     """Real TPUModelRunner.sample_tokens consumes FlashNucleus LogprobsTensors
     across multiple chunks without invoking gather_logprobs."""
-    from unittest.mock import MagicMock  # noqa: PLC0415
-
     owner = _Owner(_HeadShard(1024, 16, tp_size=1), 1024)
     spec = flash_nucleus_ops.inspect_head_spec(owner)
     ib = _make_batch(
@@ -442,8 +457,11 @@ def test_runner_sample_tokens_flash_nucleus_logprobs_zero_bypasses_gather():
     }
     sched_out = SimpleNamespace(num_scheduled_tokens={"r0": 1, "r1": 1})
 
+    recorded_need_ranks: list[list[bool]] = []
+
     def _fake_compiled(tok_val: int, lp_val: float, rk_val: int):
-        def _fn(h, _t, _k, _p, _u, _nr):
+        def _fn(h, _t, _k, _p, _u, nr):
+            recorded_need_ranks.append(nr.tolist())
             rows = h.shape[0]
             return (
                 torch.full((rows, 1), tok_val, dtype=torch.int64),
@@ -531,6 +549,7 @@ def test_runner_sample_tokens_flash_nucleus_logprobs_zero_bypasses_gather():
     assert out.logprobs.logprob_token_ids.tolist() == [[19], [23]]
     np.testing.assert_allclose(out.logprobs.logprobs, [[-0.25], [-1.5]])
     assert out.logprobs.sampled_token_ranks.tolist() == [1, 4]
+    assert recorded_need_ranks == [[True, False], [True, False]]
 
 
 def test_precompile_flash_nucleus_warms_fast_and_pure(monkeypatch):

@@ -15,7 +15,7 @@
 
 Exercises ``prebuild_for_owner`` (including ``try_build_tp_mesh`` and SPMD
 ``shard_map`` partition specs), ``flash_nucleus_tp_exact_op``, and
-``sample_flash_nucleus_with_logprobs`` under ``torch.compile`` on a real TP=4
+``sample_flash_nucleus_outputs`` under ``torch.compile`` on a real TP=4
 sharded ``ParallelLMHead``.
 """
 
@@ -128,14 +128,15 @@ def _check(rank: int) -> dict:
         p_tpu = top_p.to("tpu")
         u_tpu = u_all.to("tpu")
 
+        nr_tpu = torch.ones((ROWS,), dtype=torch.bool, device="tpu")
         for with_gumbel in (False, True):
             key = f"gumbel_{int(with_gumbel)}"
             try:
 
                 @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
-                def _compiled(h_in, t_in, k_in, p_in, u_in, _wg=with_gumbel):
+                def _compiled(h_in, t_in, k_in, p_in, u_in, nr_in, _wg=with_gumbel):
                     u_cand, s0, s1 = flash_nucleus_runner.unpack_rng(u_in)
-                    return flash_nucleus_ops.sample_flash_nucleus_with_logprobs(
+                    return flash_nucleus_ops.sample_flash_nucleus_outputs(
                         owner,
                         spec,
                         h_in,
@@ -146,16 +147,24 @@ def _check(rank: int) -> dict:
                         s0,
                         s1,
                         with_gumbel=_wg,
+                        need_rank=nr_in,
                     )
 
-                toks_t, lps_t = _compiled(h_tpu, t_tpu, k_tpu, p_tpu, u_tpu)
+                toks_t, _, lps_t, ranks_t = _compiled(
+                    h_tpu, t_tpu, k_tpu, p_tpu, u_tpu, nr_tpu
+                )
                 toks = toks_t.cpu().squeeze(-1).tolist()
                 lps = lps_t.cpu().squeeze(-1).tolist()
+                ranks = ranks_t.cpu().tolist()
                 inv_t = torch.where(temps <= 1e-5, torch.ones_like(temps), 1.0 / temps)
-                ref_log_sm = torch.nn.functional.log_softmax(
-                    torch.from_numpy(ref_logits) * inv_t, dim=-1
-                )
+                ref_scaled = torch.from_numpy(ref_logits) * inv_t
+                ref_log_sm = torch.nn.functional.log_softmax(ref_scaled, dim=-1)
                 ref_lps = [float(ref_log_sm[b, tok]) for b, tok in enumerate(toks)]
+                ref_ranks = [
+                    int((ref_scaled[b] >= ref_scaled[b, tok]).sum())
+                    for b, tok in enumerate(toks)
+                ]
+                assert ranks == ref_ranks, (ranks, ref_ranks)
                 max_lp_err = max(abs(a - b) for a, b in zip(lps, ref_lps))
                 in_support = [
                     0 <= tok < VOCAB and bool(support[b, tok])
@@ -213,7 +222,6 @@ def _check(rank: int) -> dict:
                     need_rank=nr_in,
                 )
 
-            nr_tpu = torch.ones((ROWS,), dtype=torch.bool, device="tpu")
             toks_f32_t, _, lps_f32_t, ranks_f32_t = _compiled_f32(
                 h_tpu, t_tpu, k_tpu, p_tpu, u_tpu, nr_tpu
             )

@@ -1248,6 +1248,7 @@ class TPUModelRunner(GPUModelRunner):
         # Set at load when additional_config["tpu_vocab_parallel_sampling"]
         # is "all" or "flash_nucleus".
         self._distributed_sampling_owner: torch.nn.Module | None = None
+        # Set at load only when FlashNucleus custom ops are prebuilt.
         self._flash_nucleus_spec: flash_nucleus_ops.FlashNucleusHeadSpec | None = None
 
         self._init_phased_profiling()
@@ -5894,7 +5895,9 @@ class TPUModelRunner(GPUModelRunner):
         dist_modes = state.distributed_sampling_modes or [None] * len(state.logits_list)
         has_distributed_sampling = any(mode is not None for mode in dist_modes)
         has_flash_nucleus_logprobs = (
-            self._flash_nucleus_spec is not None and max_num_logprobs == 0
+            has_distributed_sampling
+            and self._flash_nucleus_spec is not None
+            and max_num_logprobs == 0
         )
         assert not has_distributed_sampling or (
             grammar_output is None
@@ -9797,8 +9800,9 @@ class TPUModelRunner(GPUModelRunner):
         temp_dtype: torch.dtype | None = None,
         pad_temperature: float = 1.0,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        # Stage [padded_num_reqs] on CPU with neutral padding, then use one
-        # fixed-shape H2D copy per tensor to keep decode shape-stable.
+        # Stage [padded_num_reqs] on CPU with pad_temperature (1.0 by default,
+        # 0.0 greedy for FlashNucleus), then use one fixed-shape H2D copy per
+        # tensor to keep decode shape-stable.
         padded_num_reqs = logits.shape[0]
         num_active_reqs = cur_end_idx - cur_start_idx
         temps_cpu = torch.full(

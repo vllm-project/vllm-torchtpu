@@ -257,7 +257,7 @@ def sample_flash_nucleus_outputs(
     ``LogprobsTensors``.
     """
     assert spec.ops_prebuilt, (
-        "sample_flash_nucleus requires prebuilt FlashNucleus TPU custom ops"
+        "sample_flash_nucleus_outputs requires prebuilt FlashNucleus TPU custom ops"
     )
     head = cast("VocabParallelEmbedding", owner.lm_head)
     weight = cast(torch.Tensor, head.weight)
@@ -319,70 +319,3 @@ def sample_flash_nucleus_outputs(
         log_probs.unsqueeze(1),
         ranks,
     )
-
-
-def sample_flash_nucleus_with_logprobs(
-    owner: torch.nn.Module,
-    spec: FlashNucleusHeadSpec,
-    hidden_states: torch.Tensor,
-    temperatures: torch.Tensor,
-    top_k: torch.Tensor,
-    top_p: torch.Tensor,
-    u_cand: torch.Tensor,
-    seed0: torch.Tensor,
-    seed1: torch.Tensor,
-    *,
-    with_gumbel: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Runs single-pass FlashNucleus sampling and returns sampled log-probs.
-
-    Returns ``(selected_tokens [B, 1] int64, sampled_logprobs [B, 1] float32)``,
-    where each log-prob equals unfiltered ``log_softmax(logits / T, dim=-1)[tok]``
-    over the full valid vocabulary (using ``T = 1.0`` for greedy rows). This
-    matches vLLM's unscaled ``raw_logprobs`` when ``T == 1.0`` or greedy.
-    """
-    tokens_i64, _, log_probs, _ = sample_flash_nucleus_outputs(
-        owner,
-        spec,
-        hidden_states,
-        temperatures,
-        top_k,
-        top_p,
-        u_cand,
-        seed0,
-        seed1,
-        with_gumbel=with_gumbel,
-    )
-    return tokens_i64, log_probs
-
-
-def sample_flash_nucleus(
-    owner: torch.nn.Module,
-    spec: FlashNucleusHeadSpec,
-    hidden_states: torch.Tensor,
-    temperatures: torch.Tensor,
-    top_k: torch.Tensor,
-    top_p: torch.Tensor,
-    u_cand: torch.Tensor,
-    seed0: torch.Tensor,
-    seed1: torch.Tensor,
-    *,
-    with_gumbel: bool = False,
-) -> torch.Tensor:
-    """Runs single-pass FlashNucleus sampling on ``owner``'s LM-head shard(s).
-
-    Returns ``selected_tokens [B, 1] int64``.
-    """
-    tokens, _ = sample_flash_nucleus_with_logprobs(
-        owner,
-        spec,
-        hidden_states,
-        temperatures,
-        top_k,
-        top_p,
-        u_cand,
-        seed0,
-        seed1,
-        with_gumbel=with_gumbel,
-    )
-    return tokens

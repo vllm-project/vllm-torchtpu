@@ -48,10 +48,11 @@ def unpack_rng(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Splits ``u_all [B, K + 4]`` into ``(u_cand, seed0, seed1)``."""
     u_cand = u_all[:, :-FLASH_NUCLEUS_SEED_WORDS]
-    hi0 = (u_all[:, -4] * 65536.0).to(torch.int32) & 0xFFFF
-    lo0 = (u_all[:, -3] * 65536.0).to(torch.int32) & 0xFFFF
-    hi1 = (u_all[:, -2] * 65536.0).to(torch.int32) & 0xFFFF
-    lo1 = (u_all[:, -1] * 65536.0).to(torch.int32) & 0xFFFF
+    seed_cols = u_all[:, -FLASH_NUCLEUS_SEED_WORDS:]
+    hi0 = (seed_cols[:, 0] * 65536.0).to(torch.int32) & 0xFFFF
+    lo0 = (seed_cols[:, 1] * 65536.0).to(torch.int32) & 0xFFFF
+    hi1 = (seed_cols[:, 2] * 65536.0).to(torch.int32) & 0xFFFF
+    lo1 = (seed_cols[:, 3] * 65536.0).to(torch.int32) & 0xFFFF
     return u_cand, (hi0 << 16) | lo0, (hi1 << 16) | lo1
 
 
@@ -192,11 +193,17 @@ def sample_flash_nucleus_step(
         pad_temperature=0.0,
     )
     rows = sample_hidden_states.shape[0]
-    need_rank_cpu = torch.zeros((rows,), dtype=torch.bool)
     if needs_logprobs:
         distributed_sampling.log_step_path(mode, runner.input_batch.req_ids)
+        need_rank_cpu = torch.zeros((rows,), dtype=torch.bool)
         need_rank_cpu[: cur_end_idx - cur_start_idx] = True
-    need_rank = need_rank_cpu.to(device=sample_hidden_states.device)
+        need_rank = need_rank_cpu.to(
+            device=sample_hidden_states.device, non_blocking=True
+        )
+    else:
+        need_rank = torch.zeros(
+            (rows,), dtype=torch.bool, device=sample_hidden_states.device
+        )
     u_all = torch.rand(
         (rows, rng_width(runner._flash_nucleus_spec)),
         dtype=torch.float32,

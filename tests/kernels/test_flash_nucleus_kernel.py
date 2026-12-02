@@ -562,6 +562,28 @@ def test_flash_nucleus_exact_rank_parity_and_unbiased_tail():
         atol=1e-5,
     )
 
+    # Mixed per-row need_rank ([True, False]) must NOT trigger fallback for an
+    # inactive padded/uniform row (row 4 has s_vals == theta_cert, so fast_rank
+    # is 0 instead of valid_v=700 when fallback is skipped).
+    pair = np.array([0, 4], dtype=np.int32)
+    _, _, _, ranks_mixed = flash_nucleus_exact(
+        jnp.asarray(x_np[pair]),
+        jnp.asarray(w_np),
+        temps[pair],
+        top_k[pair],
+        top_p[pair],
+        u[pair],
+        s0[pair],
+        s1[pair],
+        jnp.int32(0),
+        jnp.int32(num_pad),
+        weight_transposed=False,
+        k_lane=1,
+        with_gumbel=True,
+        need_rank=jnp.array([True, False], dtype=jnp.bool_),
+    )
+    assert np.asarray(ranks_mixed).tolist() == [3, 0]
+
 
 def test_tp_shard_exact_two_device_merge_skew_padding_and_fallback():
     """Runs flash_nucleus_tp_shard_exact on 2 host XLA devices in a child process

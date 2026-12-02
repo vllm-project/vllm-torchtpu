@@ -224,7 +224,7 @@ def _resolve_sampling_owner(
     )
     if reason is not None:
         logger.warning_once(
-            "Ignoring %s=%s for non-greedy sampling: %s. Falling back to "
+            "Ignoring %s=%s for distributed sampling: %s. Falling back to "
             "full-logits sampling.",
             VOCAB_PARALLEL_SAMPLING_KEY,
             config.value,
@@ -346,8 +346,10 @@ def flash_nucleus_step_eligible(
     """Whether a step may use FlashNucleus, including sampled-token ``logprobs=0``.
 
     For ``max_num_logprobs == 0``, requires every active request to be greedy or
-    have ``temperature == 1.0`` (matching vLLM's raw unscaled log-probabilities)
-    and ``top_k <= max_topk`` so every chunk emits width-1 ``LogprobsTensors``.
+    have ``|temperature - 1.0| <= SAMPLING_EPS`` (within that tolerance the
+    kernel scales logits by ``1 / temperature``, matching vLLM's raw unscaled
+    log-probabilities) and ``top_k <= max_topk`` so every chunk emits width-1
+    ``LogprobsTensors``.
     """
     max_num_logprobs = input_batch.max_num_logprobs
     if max_num_logprobs is None:

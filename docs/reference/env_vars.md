@@ -205,7 +205,8 @@ vocabulary-parallel LM-head sampling (off by default, `"off"`):
   unbiased LM head; ineligible configs log one warning at load and fall back to
   full logits.
 
-Chunks with `top_p` without `top_k` or `top_k > 100` (under `"all"`), steps
+Chunks with `top_p` without `top_k` or `top_k > 100` (under `"all"`), chunks
+with `top_k > merged_candidates` (under `"flash_nucleus"`), steps
 with `logprobs > 0` (or `logprobs=0` under `"all"`, or `logprobs=0` with
 non-greedy `temperature != 1.0` under `"flash_nucleus"`), structured outputs,
 `min_tokens`, `repetition_penalty`, or `thinking_token_budget` fall back to

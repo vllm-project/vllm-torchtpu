@@ -433,7 +433,12 @@ def _exact_fallback_chunk(
     soft_cap: float | None,
     tp_axis_name: str | None,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """Exact full-vocab 4-way bit-sliced fallback on one micro-batch chunk."""
+    """Exact full-vocab 4-way bit-sliced fallback on one micro-batch chunk.
+
+    Returns ``(tokens, log_probs, ranks)`` where ``ranks`` are inclusive
+    1-based counts of valid logits ``>= z_selected``. Rows with ``cert_c=True``
+    keep ``fast_tok_c`` and ``fast_lp_c`` untouched to avoid selection bias.
+    """
     dims = (((1,), (0,)), ((), ())) if weight_transposed else (((1,), (1,)), ((), ()))
     z_local = _dot_lm_head(x_c, weight, dims)
     out_dtype = _resolve_logit_dtype(x_c.dtype, weight.dtype, keep_fp32_logits)
