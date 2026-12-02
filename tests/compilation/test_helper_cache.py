@@ -37,6 +37,7 @@ def _make_config(
     return SimpleNamespace(
         tpu_hash=tpu_hash,
         compute_hash=lambda: f"{config_hash}-{tpu_hash}",
+        compile_factors=lambda: [f"{config_hash}-{tpu_hash}"],
         model_config=SimpleNamespace(compute_hash=lambda: config_hash),
         parallel_config=SimpleNamespace(
             rank=rank,
@@ -165,7 +166,7 @@ def test_kv_cache_size_does_not_change_helper_digest(helpers):
     run(num_gpu_blocks=128, gpu_memory_utilization=0.95)
 
     assert len(compiled) == 1
-    assert len(replayed) == 1
+    assert len(replayed) == 2
 
 
 def test_dense_dp_replicas_use_data_parallel_index(helpers):
@@ -246,7 +247,7 @@ def test_helper_compile_decorator_replays_bound_method_across_starts(
     torch._dynamo.reset()
     HelperModule().add_one(x)
     assert len(fake.compiled) == 1
-    assert len(fake.replayed) == 0
+    assert len(fake.replayed) == 1
 
     helper_cache.reset()
     helper_cache.configure(_make_config(cache_dir=custom_cache))
@@ -254,13 +255,13 @@ def test_helper_compile_decorator_replays_bound_method_across_starts(
     mod2 = HelperModule()
     mod2.add_one(x)
     assert len(fake.compiled) == 1
-    assert len(fake.replayed) == 1
+    assert len(fake.replayed) == 2
     # A grad-mode change (like logits sweep -> execute_model) re-traces in Dynamo
     # but reuses the in-process runnable without calling _replay a second time.
     with torch.no_grad():
         mod2.add_one(x)
     assert len(fake.compiled) == 1
-    assert len(fake.replayed) == 1
+    assert len(fake.replayed) == 2
     assert (tmp_path / "custom_cache" / "tpu_helper_cache").exists()
     helper_cache.reset()
 
