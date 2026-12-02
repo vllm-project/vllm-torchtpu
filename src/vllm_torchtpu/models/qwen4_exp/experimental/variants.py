@@ -540,6 +540,8 @@ _C48_ONLY: dict[str, Any] = {
     "VLLM_TPU_QSA_INDEXER_MIXED_ONLY": True,
     "VLLM_TPU_QSA_INDEXER_TILE_ALIGNED_SCORES": True,
     "VLLM_TPU_QSA_MAIN_KV_DCP": 2,
+    # The agentx default; c48 does not set it.
+    "VLLM_TPU_QSA_MAIN_RUN_WRITE": False,
     "VLLM_TPU_QSA_MTP_KV_DCP": True,
     "VLLM_TPU_QSA_PREFILL_BITSET_OWNED": True,
     "VLLM_TPU_QSA_PREFILL_LIVE_MASK_PADDED": True,

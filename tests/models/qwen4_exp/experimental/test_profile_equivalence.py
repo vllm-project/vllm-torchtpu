@@ -58,7 +58,7 @@ def test_profile_serves_the_reference_values(point):
         )
     )
     env = SERVED_ENV[point]
-    want = {name: reference_value(name, env) for name in PARSERS}
+    want = {name: reference_value(name, env, point) for name in PARSERS}
     got = {name: plan.value(name) for name in PARSERS}
     diff = {n: (got[n], want[n]) for n in PARSERS if got[n] != want[n]}
     assert not diff, f"{point}: feature (plan, reference): {diff}"
@@ -74,4 +74,4 @@ def test_shared_features_are_valid_and_served(point):
     SharedFeatures(**asked)  # known names, right types
     env = SERVED_ENV[point]
     for shared, name in plan.SHARED_FEATURES.items():
-        assert asked[shared] == reference_value(name, env), (point, shared)
+        assert asked[shared] == reference_value(name, env, point), (point, shared)

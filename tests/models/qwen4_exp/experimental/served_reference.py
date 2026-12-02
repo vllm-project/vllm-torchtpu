@@ -1204,13 +1204,22 @@ PARSERS: dict[str, Any] = {
 }
 
 
+# Where the reference that served a point parsed a feature with another
+# default than `PARSERS` (the c1-c32 reference): c48 ran the agentx build.
+POINT_DEFAULTS: dict[str, dict[str, Any]] = {
+    "c48": {"VLLM_TPU_QSA_MAIN_RUN_WRITE": False},
+}
+
 _TRUE = ("true", "1", "yes", "on")
 _FALSE = ("false", "0", "no", "off")
 
 
-def reference_value(name: str, env: dict[str, str]) -> Any:
-    """What the served reference code computed for `name` under `env`."""
+def reference_value(name: str, env: dict[str, str], point: str | None = None) -> Any:
+    """What the served reference code computed for `name` under `env` (at
+    served `point`, whose reference may default it differently)."""
     kind, *args = PARSERS[name]
+    if name in POINT_DEFAULTS.get(point, {}):
+        args = [POINT_DEFAULTS[point][name], *args[1:]]
     raw = env.get(name)
     if kind == "libtpu":
         on = False
