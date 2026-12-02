@@ -79,6 +79,7 @@ from .specs import (
     WorkloadSpec,
     format_measurements_source,
     load_measurements,
+    measurements_for_workload,
 )
 from .vmem import (
     _mesh_divisibility_reasons,
@@ -2202,7 +2203,12 @@ def _resolve_flags(inputs: _EvalInputs, selection: _ScopeSelection) -> tuple[str
         ),
         (True, "core_limits_pinned"),
     )
-    return tuple(flag for condition, flag in candidates if condition)
+    active = [flag for condition, flag in candidates if condition]
+    if inputs.measurements_data is not None:
+        for scope_flag in inputs.measurements_data.workload_scope_flags:
+            if scope_flag not in active:
+                active.append(scope_flag)
+    return tuple(active)
 
 
 def _slower_baseline_clause(
@@ -2513,31 +2519,28 @@ def _advise_single(
     return _assemble_advisor_report(inputs)
 
 
-def advise(
-    profile: ModelProfile | str | Mapping[str, object],
+def _advise_loaded(
+    profile_obj: ModelProfile,
     workload: WorkloadSpec,
-    chip: ChipSpec | str = DEFAULT_CHIP,
+    chip_spec: ChipSpec,
+    *,
     plan_error: str = "",
-    measurements: MeasurementsData | str | Path | Mapping[str, object] | None = None,
+    measurements_data: MeasurementsData | None = None,
 ) -> AdvisorReport:
-    """Evaluate fusion scopes from first-principles hardware and model bounds.
-
-    Returns:
-        Completed `AdvisorReport` with scope bounds, provenance, and verdict.
-    """
-    profile_obj = resolve_model_profile(profile)
-    chip_spec = resolve_chip_spec(chip)
-    measurements_data = (
-        load_measurements(measurements, chip_name=chip_spec.name)
-        if measurements is not None
-        else None
+    """Evaluate fusion scopes for resolved specs and validated measurements."""
+    scoped_measurements = measurements_for_workload(
+        measurements_data,
+        workload,
+        require_source_dims=False,
+        profile=profile_obj,
+        chip_name=chip_spec.name,
     )
     first = _advise_single(
         profile_obj,
         workload,
         chip_spec,
         plan_error=plan_error,
-        measurements_data=measurements_data,
+        measurements_data=scoped_measurements,
     )
     has_routed_experts = profile_obj.num_moe_layers > 0 and profile_obj.num_experts > 0
     if (
@@ -2555,7 +2558,7 @@ def advise(
             replace(workload, moe_mode=other_mode),
             chip_spec,
             plan_error=plan_error,
-            measurements_data=measurements_data,
+            measurements_data=scoped_measurements,
         )
         first_key = _recommended_rank_key(first)
         second_key = _recommended_rank_key(second)
@@ -2602,6 +2605,39 @@ def _prefer_grouped_on_report_tie(
     )
     expert_dtype = profile_obj.expert_dtype or profile_obj.weight_dtype
     return tokens_per_ep_group >= chip_spec.matmul_row_tile(expert_dtype)
+
+
+def advise(
+    profile: ModelProfile | str | Mapping[str, object],
+    workload: WorkloadSpec,
+    chip: ChipSpec | str = DEFAULT_CHIP,
+    plan_error: str = "",
+    measurements: MeasurementsData | str | Path | Mapping[str, object] | None = None,
+) -> AdvisorReport:
+    """Evaluate fusion scopes from first-principles hardware and model bounds.
+
+    Returns:
+        Completed `AdvisorReport` with scope bounds, provenance, and verdict.
+    """
+    profile_obj = resolve_model_profile(profile)
+    chip_spec = resolve_chip_spec(chip)
+    measurements_data = (
+        load_measurements(
+            measurements,
+            chip_name=chip_spec.name,
+            model_name=profile_obj.name,
+            phase_name=workload.phase,
+        )
+        if measurements is not None
+        else None
+    )
+    return _advise_loaded(
+        profile_obj,
+        workload,
+        chip_spec,
+        plan_error=plan_error,
+        measurements_data=measurements_data,
+    )
 
 
 def _assemble_advisor_report(inputs: _EvalInputs) -> AdvisorReport:
@@ -2797,13 +2833,18 @@ def compare_parallelism_candidates(
         Dictionary summarizing per-layout rows and winning objective labels.
     """
     profile_obj, chip_spec = resolve_model_profile(profile), resolve_chip_spec(chip)
-    measurements_data = (
-        load_measurements(measurements, chip_name=chip_spec.name)
-        if measurements is not None
-        else None
-    )
     template = base_workload or WorkloadSpec(
         phase="decode", batch=16, context=4096, objective="both"
+    )
+    measurements_data = (
+        load_measurements(
+            measurements,
+            chip_name=chip_spec.name,
+            model_name=profile_obj.name,
+            phase_name=template.phase,
+        )
+        if measurements is not None
+        else None
     )
     objective = template.objective
     if not layouts:
@@ -3061,7 +3102,18 @@ def search_layer_groups(
     """
     model_profile, chip_spec = resolve_model_profile(profile), resolve_chip_spec(chip)
     measurements_data = (
-        load_measurements(measurements, chip_name=chip_spec.name)
+        measurements_for_workload(
+            load_measurements(
+                measurements,
+                chip_name=chip_spec.name,
+                model_name=model_profile.name,
+                phase_name=workload.phase,
+            ),
+            workload,
+            require_source_dims=False,
+            profile=model_profile,
+            chip_name=chip_spec.name,
+        )
         if measurements is not None
         else None
     )

@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import importlib
 import json
 import math
 from collections.abc import Mapping
@@ -61,8 +62,65 @@ DispatchRegime = Literal["auto", "zero_floor", "compiled_xla", "unfused_eager"]
 SupportStatus = Literal["baseline", "within_core_limits", "outside_core_limits"]
 StepUnit = Literal["", "per_stage", "e2e"]
 StepFloorKind = Literal["single", "pipeline", "microbatch"]
-VALID_SOURCE_SCOPES: frozenset[str] = frozenset({"", *get_args(FusionScope)})
+VALID_SOURCE_SCOPES: frozenset[str] = frozenset(
+    {"", "megakernel", *get_args(FusionScope)}
+)
 VALID_STEP_UNITS: frozenset[str] = frozenset(get_args(StepUnit))
+MEASUREMENTS_TOP_LEVEL_KEYS: frozenset[str] = frozenset(
+    {
+        "schema",
+        "source",
+        "launch_gap_us",
+        "collectives",
+        "step_coverage",
+        "step_time_us",
+        "per_op_step_us",
+        "host_head_us",
+        "dcn_bw_gbps",
+        "ring_plan",
+    }
+)
+MEASUREMENTS_SOURCE_KEYS: frozenset[str] = frozenset(
+    {
+        "kind",
+        "file",
+        "image",
+        "scope",
+        "chip",
+        "model",
+        "phase",
+        "batch",
+        "tp",
+        "ep",
+        "dp",
+        "pp",
+        "dcp",
+        "pcp",
+        "step_unit",
+        "desc",
+        "provenance",
+    }
+)
+MEASUREMENTS_QUANTILE_KEYS: frozenset[str] = frozenset(
+    {"p50", "p90", "n", "step_idle_gap_us", "num_layers_norm", "unit"}
+)
+MEASUREMENTS_HOST_HEAD_KEYS: frozenset[str] = frozenset({"p50", "p90", "n"})
+MEASUREMENTS_STEP_TIME_KEYS: frozenset[str] = frozenset({"p50", "p90", "n"})
+MEASUREMENTS_STEP_COVERAGE_KEYS: frozenset[str] = frozenset(
+    {"fused_eligible_fraction", "basis", "n"}
+)
+MEASUREMENTS_RING_PLAN_KEYS: frozenset[str] = frozenset(
+    {
+        "dense_slots",
+        "expert_slots",
+        "dense_slot_bytes",
+        "expert_slot_bytes",
+        "compiler_spill_reserve_bytes",
+    }
+)
+MEASUREMENTS_COLLECTIVE_KEYS: frozenset[str] = frozenset(
+    {"path", "op", "group_size", "latency_us", "mean_latency_us", "n", "bytes"}
+)
 
 __all__ = [
     "CORE_MODULE_FAMILIES",
@@ -71,6 +129,7 @@ __all__ = [
     "STRUCTURAL_LAYER_TAGS",
     "SUPPORTED_ONCHIP_FAMILIES",
     "VALID_SOURCE_SCOPES",
+    "VALID_STEP_UNITS",
     "AdvisorReport",
     "AdvisorSweepReport",
     "CollectiveCall",
@@ -103,11 +162,25 @@ __all__ = [
     "format_parallel_layout_label",
     "int_tuple",
     "load_measurements",
+    "load_strict_json",
+    "measurements_for_phase",
+    "measurements_for_workload",
     "public_calibration_path",
     "scalar_bool",
     "scalar_float",
     "scalar_int",
 ]
+
+
+def _reject_nonfinite_json_constant(constant: str) -> object:
+    """Reject non-standard JSON float constants such as `NaN` and `Infinity`."""
+    msg = f"Non-finite JSON constant is not allowed: {constant!r}"
+    raise ValueError(msg)
+
+
+def load_strict_json(raw_text: str) -> object:
+    """Parse JSON strictly, rejecting `NaN`, `Infinity`, and `-Infinity`."""
+    return json.loads(raw_text, parse_constant=_reject_nonfinite_json_constant)
 
 
 def as_mapping(val: object) -> Mapping[str, object] | None:
@@ -223,13 +296,25 @@ def _checked_int(val: object, field_name: str, *, lo: int = 0) -> int:
     return num
 
 
+def _normalize_chip_name(chip_name: str, *, strip_megacore: bool = False) -> str:
+    """Normalize chip name aliases and `tpu_` prefix, keeping megacore if asked."""
+    raw = chip_name.strip().lower().removeprefix("tpu_")
+    if strip_megacore:
+        raw = raw.removesuffix("_megacore")
+        return CHIP_ALIASES.get(raw, raw)
+    if raw.endswith("_megacore"):
+        base = raw.removesuffix("_megacore")
+        return f"{CHIP_ALIASES.get(base, base)}_megacore"
+    return CHIP_ALIASES.get(raw, raw)
+
+
 def public_calibration_path(
     chip_name: str = "tpu7x", *, calibration_dir: Path | None = None
 ) -> Path | None:
     """Return path to bundled architectural priors JSON for `chip_name` if present."""
     base_dir = CALIBRATION_DIR if calibration_dir is None else calibration_dir
-    raw = chip_name.strip().lower().removeprefix("tpu_").removesuffix("_megacore")
-    candidate = base_dir / f"{CHIP_ALIASES.get(raw, raw)}_public.json"
+    norm_chip = _normalize_chip_name(chip_name, strip_megacore=True)
+    candidate = base_dir / f"{norm_chip}_public.json"
     return candidate if candidate.is_file() else None
 
 
@@ -291,7 +376,16 @@ class MeasurementsData:
     source_kind: str = "trace"
     source_image: str = ""
     source_scope: str = ""
+    source_chip: str = ""
+    source_model: str = ""
+    source_phase: str = ""
+    source_batch: int | None = None
+    source_tp: int | None = None
+    source_ep: int | None = None
+    source_dp: int | None = None
     source_pp: int = 1
+    source_dcp: int | None = None
+    source_pcp: int | None = None
     step_unit: StepUnit = ""
     launch_gap_p50_us: float | None = None
     launch_gap_p90_us: float | None = None
@@ -305,6 +399,7 @@ class MeasurementsData:
     host_head_n: int = 0
     dcn_bw_gbps: float | None = None
     ring_plan: RingPlan | None = None
+    workload_scope_flags: tuple[str, ...] = ()
 
 
 def format_measurements_source(measurements: MeasurementsData | None) -> str:
@@ -316,11 +411,67 @@ def format_measurements_source(measurements: MeasurementsData | None) -> str:
     return measurements.source_desc
 
 
+@dataclass(frozen=True)
+class _ParsedSourceMeta:
+    """Validated provenance strings unpacked from measurements `source` metadata."""
+
+    desc: str
+    kind: str
+    image: str
+    scope: str
+    chip: str
+    model: str
+    phase: str
+    batch: int | None = None
+    tp: int | None = None
+    ep: int | None = None
+    dp: int | None = None
+    pp: int = 1
+    dcp: int | None = None
+    pcp: int | None = None
+    step_unit: StepUnit = ""
+
+
+def _reject_unknown_keys(
+    mapping: Mapping[str, object], allowed: frozenset[str], context: str
+) -> None:
+    """Raise `MegakernelConfigError` when `mapping` contains undocumented keys."""
+    if unknown := sorted(set(mapping) - allowed):
+        msg = f"Unknown {context} key(s): {', '.join(unknown)}"
+        raise errors.MegakernelConfigError(msg)
+
+
+def _parse_optional_pow2_source_int(
+    source_map: Mapping[str, object], key: str
+) -> int | None:
+    """Parse an optional positive power-of-two integer field under `source`."""
+    raw_val = source_map.get(key)
+    if raw_val is None:
+        return None
+    parsed = _checked_int(raw_val, f"source.{key}", lo=1)
+    if (parsed & (parsed - 1)) != 0:
+        msg = f"source.{key} must be a power of 2 >= 1, got {parsed!r}"
+        raise errors.MegakernelConfigError(msg)
+    return parsed
+
+
+def _parse_optional_pos_source_int(
+    source_map: Mapping[str, object], key: str
+) -> int | None:
+    """Parse an optional positive integer field under `source`."""
+    raw_val = source_map.get(key)
+    return None if raw_val is None else _checked_int(raw_val, f"source.{key}", lo=1)
+
+
 def _parse_measurements_source(
     payload: Mapping[str, object], file_label: str
-) -> tuple[str, str, str, str, int, StepUnit]:
+) -> _ParsedSourceMeta:
     """Parse and validate the `source` metadata block in measurements JSON."""
     source_map = optional_mapping(payload.get("source"), "source")
+    _reject_unknown_keys(source_map, MEASUREMENTS_SOURCE_KEYS, "source")
+    for text_key in ("desc", "provenance"):
+        if text_key in source_map:
+            scalar_str(source_map[text_key], f"source.{text_key}")
     kind = scalar_str(source_map.get("kind", "trace"), "source.kind")
     src_file = scalar_str(source_map.get("file", file_label), "source.file")
     image = scalar_str(source_map.get("image", ""), "source.image").strip()
@@ -330,8 +481,14 @@ def _parse_measurements_source(
             f"source.scope must be one of {sorted(VALID_SOURCE_SCOPES)}, got {scope!r}"
         )
         raise errors.MegakernelConfigError(msg)
+    source_batch = _parse_optional_pos_source_int(source_map, "batch")
+    source_tp = _parse_optional_pow2_source_int(source_map, "tp")
+    source_ep = _parse_optional_pos_source_int(source_map, "ep")
+    source_dp = _parse_optional_pos_source_int(source_map, "dp")
     raw_pp = source_map.get("pp")
     source_pp = 1 if raw_pp is None else _checked_int(raw_pp, "source.pp", lo=1)
+    source_dcp = _parse_optional_pow2_source_int(source_map, "dcp")
+    source_pcp = _parse_optional_pow2_source_int(source_map, "pcp")
     raw_step_unit = source_map.get("step_unit")
     step_unit_raw = (
         ""
@@ -350,12 +507,366 @@ def _parse_measurements_source(
             f"got {step_unit_raw!r}"
         )
         raise errors.MegakernelConfigError(msg)
-    return f"{kind}:{src_file}", kind, image, scope, source_pp, step_unit
+    chip = scalar_str(source_map.get("chip", ""), "source.chip").strip()
+    model = scalar_str(source_map.get("model", ""), "source.model").strip()
+    phase = scalar_str(source_map.get("phase", ""), "source.phase").strip()
+    return _ParsedSourceMeta(
+        desc=f"{kind}:{src_file}",
+        kind=kind,
+        image=image,
+        scope=scope,
+        chip=chip,
+        model=model,
+        phase=phase,
+        batch=source_batch,
+        tp=source_tp,
+        ep=source_ep,
+        dp=source_dp,
+        pp=source_pp,
+        dcp=source_dcp,
+        pcp=source_pcp,
+        step_unit=step_unit,
+    )
+
+
+def _canonicalize_model_name(raw_name: str) -> str:
+    """Return canonical lowercase model identifier via preset aliases or path stem."""
+    cleaned = raw_name.strip()
+    if not cleaned:
+        return ""
+    models_mod = importlib.import_module(".models", __package__)
+
+    try:
+        return models_mod.resolve_model_profile(cleaned).name.strip().lower()
+    except (
+        errors.MegakernelConfigError,
+        OSError,
+        UnicodeDecodeError,
+        ValueError,
+        RecursionError,
+    ):
+        path = Path(cleaned)
+        if path.name.lower() == "config.json" and path.parent.name:
+            return path.parent.name.lower()
+        if cleaned.lower().endswith(".json"):
+            return path.stem.lower()
+        if cleaned.startswith(("/", ".")) or "\\" in cleaned:
+            return (path.name or cleaned.strip("/").split("/")[-1]).lower()
+        return cleaned.lower()
+
+
+def _validate_source_chip(source_chip: str, chip_name: str) -> None:
+    """Reject non-empty `source.chip` values that differ from `chip_name`."""
+    cleaned_source = source_chip.strip()
+    if not cleaned_source:
+        return
+    resolved_source = _normalize_chip_name(cleaned_source)
+    resolved_target = _normalize_chip_name(chip_name)
+    if resolved_source != resolved_target:
+        msg = (
+            f"Measurements source.chip {source_chip!r} ({resolved_source}) "
+            f"does not match requested chip {chip_name!r} ({resolved_target})"
+        )
+        raise errors.MegakernelConfigError(msg)
+
+
+def _validate_source_model(source_model: str, model_name: str | None) -> None:
+    """Reject non-empty `source.model` values that differ from `model_name`."""
+    cleaned_source = source_model.strip()
+    if not cleaned_source or model_name is None:
+        return
+    resolved_source = _canonicalize_model_name(cleaned_source)
+    resolved_target = _canonicalize_model_name(model_name)
+    if resolved_source != resolved_target:
+        msg = (
+            f"Measurements source.model {source_model!r} ({resolved_source}) "
+            f"does not match requested model {model_name!r} ({resolved_target})"
+        )
+        raise errors.MegakernelConfigError(msg)
+
+
+def _validate_source_phase(source_phase: str, phase_name: str | None) -> None:
+    """Reject non-empty `source.phase` values that differ from `phase_name`."""
+    cleaned_source = source_phase.strip()
+    if not cleaned_source or phase_name is None:
+        return
+    resolved_source = cleaned_source.lower()
+    resolved_target = phase_name.strip().lower()
+    if resolved_source != resolved_target:
+        msg = (
+            f"Measurements source.phase {source_phase!r} "
+            f"does not match requested phase {phase_name!r}"
+        )
+        raise errors.MegakernelConfigError(msg)
+
+
+def _check_required_source_axis(
+    reasons: list[str],
+    axis: str,
+    source_val: int | None,
+    target_val: int,
+    *,
+    require_source_dims: bool,
+) -> None:
+    """Append `missing_source_<axis>` or `<axis>` when a required axis mismatches."""
+    if source_val is None:
+        if require_source_dims:
+            reasons.append(f"missing_source_{axis}")
+    elif source_val != target_val:
+        reasons.append(axis)
+
+
+def _optional_axis_mismatches(
+    source_val: int | None,
+    target_val: int,
+    default_val: int,
+    *,
+    require_source_dims: bool,
+) -> bool:
+    """Return True when an explicit axis or required default mismatches."""
+    if source_val is not None:
+        return source_val != target_val
+    return require_source_dims and target_val != default_val
+
+
+def _dcp_ep_mismatches(
+    measurements: MeasurementsData,
+    workload: WorkloadSpec,
+    eff_mesh: tuple[int, int, int],
+    *,
+    require_source_dims: bool,
+    profile: ModelProfile | None,
+) -> list[str]:
+    """Return `ep` and `dcp` mismatch tags with `tp=1` promotion and gcd EP."""
+    eff_tp, eff_dcp, eff_pcp = eff_mesh
+    mismatches: list[str] = []
+    if measurements.source_ep is not None:
+        if measurements.source_ep != workload.ep:
+            mismatches.append("ep")
+    elif require_source_dims and profile is not None and profile.num_experts > 0:
+        default_ep = int(
+            importlib.import_module(".vmem", __package__).default_ep_degree(
+                profile, eff_tp, workload.dp, eff_pcp
+            )
+        )
+        if workload.ep != default_ep:
+            mismatches.append("ep")
+    if measurements.source_dcp is not None:
+        if measurements.source_dcp != eff_dcp:
+            mismatches.append("dcp")
+    elif (
+        require_source_dims
+        and eff_dcp > 1
+        and not (workload.tp == 1 and eff_dcp == eff_tp)
+    ):
+        mismatches.append("dcp")
+    return mismatches
+
+
+def _workload_dim_mismatches(
+    measurements: MeasurementsData,
+    workload: WorkloadSpec,
+    *,
+    require_source_dims: bool,
+    profile: ModelProfile | None = None,
+) -> list[str]:
+    """Return ordered `(batch, tp, ep, dp, pp, step_unit, dcp, pcp)` mismatches."""
+    reasons: list[str] = []
+    vmem_mod = importlib.import_module(".vmem", __package__)
+    eff_tp = int(vmem_mod.effective_tp(workload))
+    eff_pcp = int(vmem_mod.effective_pcp(workload))
+    eff_dcp = int(vmem_mod.effective_dcp(workload))
+    _check_required_source_axis(
+        reasons,
+        "batch",
+        measurements.source_batch,
+        workload.batch,
+        require_source_dims=require_source_dims,
+    )
+    _check_required_source_axis(
+        reasons,
+        "tp",
+        measurements.source_tp,
+        eff_tp,
+        require_source_dims=require_source_dims,
+    )
+    if _optional_axis_mismatches(
+        measurements.source_dp,
+        workload.dp,
+        1,
+        require_source_dims=require_source_dims,
+    ):
+        reasons.append("dp")
+    if measurements.source_pp != workload.pp:
+        reasons.append("pp")
+    elif workload.pp > 1 and measurements.step_unit == "":
+        reasons.append("step_unit")
+    if _optional_axis_mismatches(
+        measurements.source_pcp,
+        eff_pcp,
+        1,
+        require_source_dims=require_source_dims,
+    ):
+        reasons.append("pcp")
+    reasons.extend(
+        _dcp_ep_mismatches(
+            measurements,
+            workload,
+            (eff_tp, eff_dcp, eff_pcp),
+            require_source_dims=require_source_dims,
+            profile=profile,
+        )
+    )
+    return reasons
+
+
+def _workload_mismatch_reasons(
+    measurements: MeasurementsData,
+    workload: WorkloadSpec,
+    *,
+    require_source_dims: bool = True,
+    profile: ModelProfile | None = None,
+    chip_name: str | None = None,
+) -> tuple[str, ...]:
+    """Return ordered provenance mismatches invalidating workload-scoped fields."""
+    reasons: list[str] = []
+    if (
+        chip_name is not None
+        and (src_chip := measurements.source_chip.strip())
+        and _normalize_chip_name(src_chip) != _normalize_chip_name(chip_name)
+    ):
+        reasons.append("chip")
+    if (
+        profile is not None
+        and (src_model := measurements.source_model.strip())
+        and _canonicalize_model_name(src_model)
+        != _canonicalize_model_name(profile.name)
+    ):
+        reasons.append("model")
+    if (
+        src_phase := measurements.source_phase.strip()
+    ) and src_phase.lower() != workload.phase.strip().lower():
+        reasons.append("phase")
+    reasons.extend(
+        _workload_dim_mismatches(
+            measurements,
+            workload,
+            require_source_dims=require_source_dims,
+            profile=profile,
+        )
+    )
+    return tuple(reasons)
+
+
+def measurements_for_phase(
+    measurements: MeasurementsData | None, phase: str
+) -> MeasurementsData | None:
+    """Drop phase- and workload-scoped timings when reusing on another phase."""
+    if (
+        measurements is None
+        or not measurements.source_phase
+        or measurements.source_phase.strip().lower() == phase.strip().lower()
+    ):
+        return measurements
+    return replace(
+        measurements,
+        source_phase="",
+        step_coverage=None,
+        step_time_us=None,
+        per_op_step_us=None,
+        host_head_p50_us=None,
+        host_head_p90_us=None,
+        host_head_n=0,
+    )
+
+
+def measurements_for_workload(
+    measurements: MeasurementsData | None,
+    workload: WorkloadSpec,
+    *,
+    require_source_dims: bool = True,
+    profile: ModelProfile | None = None,
+    chip_name: str | None = None,
+) -> MeasurementsData | None:
+    """Scope hardware, phase, and workload measurement fields to `workload`."""
+    if measurements is None:
+        return None
+    scoped = measurements
+    if (
+        chip_name is not None
+        and (src_chip := scoped.source_chip.strip())
+        and _normalize_chip_name(src_chip) != _normalize_chip_name(chip_name)
+    ):
+        scoped = replace(
+            scoped,
+            source_chip="",
+            launch_gap_p50_us=None,
+            launch_gap_p90_us=None,
+            launch_gap_n=0,
+            collective_calls=(),
+            dcn_bw_gbps=None,
+            ring_plan=None,
+        )
+    if (
+        profile is not None
+        and (src_model := scoped.source_model.strip())
+        and _canonicalize_model_name(src_model)
+        != _canonicalize_model_name(profile.name)
+    ):
+        scoped = replace(
+            scoped,
+            source_model="",
+            step_coverage=None,
+            step_time_us=None,
+            per_op_step_us=None,
+            host_head_p50_us=None,
+            host_head_p90_us=None,
+            host_head_n=0,
+        )
+    scoped = measurements_for_phase(scoped, workload.phase) or scoped
+    present_fields = tuple(
+        field_name
+        for field_name, val in (
+            ("step_time_us", measurements.step_time_us),
+            ("per_op_step_us", measurements.per_op_step_us),
+            ("step_coverage", measurements.step_coverage),
+            ("host_head_us", measurements.host_head_p50_us),
+        )
+        if val is not None
+    )
+    if not present_fields:
+        return scoped
+    reasons = _workload_mismatch_reasons(
+        measurements,
+        workload,
+        require_source_dims=require_source_dims,
+        profile=profile,
+        chip_name=chip_name,
+    )
+    if not reasons:
+        return scoped
+    flag = (
+        f"workload_measurements_dropped({','.join(present_fields)};"
+        f"mismatch={','.join(reasons)})"
+    )
+    existing_flags = scoped.workload_scope_flags
+    merged_flags = existing_flags if flag in existing_flags else (*existing_flags, flag)
+    return replace(
+        scoped,
+        step_coverage=None,
+        step_time_us=None,
+        per_op_step_us=None,
+        host_head_p50_us=None,
+        host_head_p90_us=None,
+        host_head_n=0,
+        workload_scope_flags=merged_flags,
+    )
 
 
 def _parse_one_collective_call(idx: int, entry: Mapping[str, object]) -> CollectiveCall:
     """Validate and normalize one collective call mapping from JSON."""
     prefix = f"collectives[{idx}]"
+    _reject_unknown_keys(entry, MEASUREMENTS_COLLECTIVE_KEYS, prefix)
     if "latency_us" not in entry:
         msg = f"{prefix} missing required 'latency_us'"
         raise errors.MegakernelConfigError(msg)
@@ -420,6 +931,7 @@ def _parse_ring_plan(ring_plan_raw: object) -> RingPlan | None:
     if ring_plan_raw is None:
         return None
     ring_map = optional_mapping(ring_plan_raw, "ring_plan")
+    _reject_unknown_keys(ring_map, MEASUREMENTS_RING_PLAN_KEYS, "ring_plan")
     defaults = (
         ("dense_slots", 2),
         ("expert_slots", 2),
@@ -458,8 +970,14 @@ def _load_measurements_payload(
             msg = f"Missing measurements file: {path}"
             raise errors.MegakernelConfigError(msg)
     try:
-        parsed: object = json.loads(path.read_text("utf-8"))
-    except json.JSONDecodeError as exc:
+        parsed: object = load_strict_json(path.read_text("utf-8"))
+    except (
+        OSError,
+        UnicodeDecodeError,
+        ValueError,
+        ArithmeticError,
+        RecursionError,
+    ) as exc:
         msg = f"Invalid JSON in measurements file {path}: {exc}"
         raise errors.MegakernelConfigError(msg) from exc
     if not isinstance(parsed, Mapping):
@@ -469,12 +987,16 @@ def _load_measurements_payload(
 
 
 def _parse_nonneg_quantiles(
-    payload: Mapping[str, object], field_name: str
+    payload: Mapping[str, object],
+    field_name: str,
+    *,
+    allowed_keys: frozenset[str] = MEASUREMENTS_QUANTILE_KEYS,
 ) -> tuple[float | None, float | None, int]:
     """Parse optional `{p50, p90, n}` quantile statistics in microseconds."""
     stats_map = optional_mapping(payload.get(field_name), field_name)
     if not stats_map:
         return None, None, 0
+    _reject_unknown_keys(stats_map, allowed_keys, field_name)
     if "p50" not in stats_map:
         msg = f"{field_name} requires 'p50' when non-empty"
         raise errors.MegakernelConfigError(msg)
@@ -483,6 +1005,12 @@ def _parse_nonneg_quantiles(
     if p90_us < p50_us:
         msg = f"{field_name}.p90 ({p90_us}) must be >= p50 ({p50_us})"
         raise errors.MegakernelConfigError(msg)
+    if (idle_raw := stats_map.get("step_idle_gap_us")) is not None:
+        _checked_float(idle_raw, f"{field_name}.step_idle_gap_us")
+    if (layers_raw := stats_map.get("num_layers_norm")) is not None:
+        _checked_int(layers_raw, f"{field_name}.num_layers_norm", lo=1)
+    if (unit_raw := stats_map.get("unit")) is not None:
+        scalar_str(unit_raw, f"{field_name}.unit")
     return p50_us, p90_us, _checked_int(stats_map.get("n", 0), f"{field_name}.n", lo=0)
 
 
@@ -498,33 +1026,37 @@ def _parse_step_time(
     if isinstance(step_time_raw, Mapping):
         if not step_time_raw:
             return None
+        _reject_unknown_keys(step_time_raw, MEASUREMENTS_STEP_TIME_KEYS, field_name)
         if "p50" not in step_time_raw:
             msg = f"{field_name} mapping requires 'p50'"
             raise errors.MegakernelConfigError(msg)
-        return _checked_float(
+        p50_us = _checked_float(
             step_time_raw["p50"], f"{field_name}.p50", strict_lo=strictly_positive
         )
+        if (raw_p90 := step_time_raw.get("p90")) is not None:
+            p90_us = _checked_float(
+                raw_p90, f"{field_name}.p90", strict_lo=strictly_positive
+            )
+            if p90_us < p50_us:
+                msg = f"{field_name}.p90 ({p90_us}) must be >= p50 ({p50_us})"
+                raise errors.MegakernelConfigError(msg)
+        if (raw_n := step_time_raw.get("n")) is not None:
+            _checked_int(raw_n, f"{field_name}.n", lo=0)
+        return p50_us
     return _checked_float(step_time_raw, field_name, strict_lo=strictly_positive)
 
 
-def load_measurements(target: object, *, chip_name: str = "tpu7x") -> MeasurementsData:
-    """Load and validate an `advisor.measurements.v1` JSON file or mapping."""
-    if type(target) is MeasurementsData:
-        return target
-    payload, file_label = _load_measurements_payload(target, chip_name)
-    if payload.get("schema") != MEASUREMENTS_SCHEMA:
-        msg = (
-            f"Unsupported measurements schema {payload.get('schema')!r}; "
-            f"expected {MEASUREMENTS_SCHEMA!r}"
-        )
-        raise errors.MegakernelConfigError(msg)
-    src_desc, src_kind, src_image, src_scope, src_pp, src_step_unit = (
-        _parse_measurements_source(payload, file_label)
-    )
-    lg_p50, lg_p90, lg_n = _parse_nonneg_quantiles(payload, "launch_gap_us")
-    head_p50, head_p90, head_n = _parse_nonneg_quantiles(payload, "host_head_us")
-    coverage_map = optional_mapping(payload.get("step_coverage"), "step_coverage")
-    step_cov = (
+def _parse_step_coverage(coverage_raw: object) -> float | None:
+    """Parse and validate optional `step_coverage` mapping."""
+    coverage_map = optional_mapping(coverage_raw, "step_coverage")
+    if not coverage_map:
+        return None
+    _reject_unknown_keys(coverage_map, MEASUREMENTS_STEP_COVERAGE_KEYS, "step_coverage")
+    if (cov_n := coverage_map.get("n")) is not None:
+        _checked_int(cov_n, "step_coverage.n", lo=0)
+    if (cov_basis := coverage_map.get("basis")) is not None:
+        scalar_str(cov_basis, "step_coverage.basis")
+    return (
         _checked_float(
             coverage_map["fused_eligible_fraction"],
             "step_coverage.fused_eligible_fraction",
@@ -534,18 +1066,58 @@ def load_measurements(target: object, *, chip_name: str = "tpu7x") -> Measuremen
         if "fused_eligible_fraction" in coverage_map
         else None
     )
+
+
+def load_measurements(
+    target: object,
+    *,
+    chip_name: str = "tpu7x",
+    model_name: str | None = None,
+    phase_name: str | None = None,
+) -> MeasurementsData:
+    """Load and validate an `advisor.measurements.v1` JSON file or mapping."""
+    if type(target) is MeasurementsData:
+        _validate_source_chip(target.source_chip, chip_name)
+        _validate_source_model(target.source_model, model_name)
+        _validate_source_phase(target.source_phase, phase_name)
+        return target
+    payload, file_label = _load_measurements_payload(target, chip_name)
+    _reject_unknown_keys(payload, MEASUREMENTS_TOP_LEVEL_KEYS, "measurements")
+    if payload.get("schema") != MEASUREMENTS_SCHEMA:
+        msg = (
+            f"Unsupported measurements schema {payload.get('schema')!r}; "
+            f"expected {MEASUREMENTS_SCHEMA!r}"
+        )
+        raise errors.MegakernelConfigError(msg)
+    src_meta = _parse_measurements_source(payload, file_label)
+    _validate_source_chip(src_meta.chip, chip_name)
+    _validate_source_model(src_meta.model, model_name)
+    _validate_source_phase(src_meta.phase, phase_name)
+    lg_p50, lg_p90, lg_n = _parse_nonneg_quantiles(payload, "launch_gap_us")
+    head_p50, head_p90, head_n = _parse_nonneg_quantiles(
+        payload, "host_head_us", allowed_keys=MEASUREMENTS_HOST_HEAD_KEYS
+    )
     return MeasurementsData(
-        source_desc=src_desc,
-        source_kind=src_kind,
-        source_image=src_image,
-        source_scope=src_scope,
-        source_pp=src_pp,
-        step_unit=src_step_unit,
+        source_desc=src_meta.desc,
+        source_kind=src_meta.kind,
+        source_image=src_meta.image,
+        source_scope=src_meta.scope,
+        source_chip=src_meta.chip,
+        source_model=src_meta.model,
+        source_phase=src_meta.phase,
+        source_batch=src_meta.batch,
+        source_tp=src_meta.tp,
+        source_ep=src_meta.ep,
+        source_dp=src_meta.dp,
+        source_pp=src_meta.pp,
+        source_dcp=src_meta.dcp,
+        source_pcp=src_meta.pcp,
+        step_unit=src_meta.step_unit,
         launch_gap_p50_us=lg_p50,
         launch_gap_p90_us=lg_p90,
         launch_gap_n=lg_n,
         collective_calls=_parse_collective_calls(payload.get("collectives")),
-        step_coverage=step_cov,
+        step_coverage=_parse_step_coverage(payload.get("step_coverage")),
         step_time_us=_parse_step_time(
             payload.get("step_time_us"), "step_time_us", strictly_positive=True
         ),
