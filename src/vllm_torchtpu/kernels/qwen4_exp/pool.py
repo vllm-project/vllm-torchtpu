@@ -543,6 +543,9 @@ def _gate_constants(hidden):
     )
 
 
+_EPILOGUE_LANES = 512
+
+
 def _sigmoid_f32(x):
     return 1.0 / (jnp.exp(-x) + 1.0)
 
@@ -656,17 +659,25 @@ def pooled_ple_uniform(
             for t in range(token_count):
                 live = live | ((token == t) & (flags_r[0, t] != 0))
                 kept = kept | ((token == t) & (flags_r[1, t] != 0))
-            values = [taps_v[tap] for tap in range(len(g.distances))] + [x_ref[...]]
-            accum = None
-            for tap, value in enumerate(values):
-                term = value.astype(jnp.float32) * cw_ref[pl.ds(tap, 1), :]
-                accum = term if accum is None else accum + term
-            pre = accum.astype(jnp.bfloat16).astype(jnp.float32)
-            conv = (pre * _sigmoid_f32(pre)).astype(jnp.bfloat16)
-            conv = jnp.where(live, conv, jnp.zeros_like(conv)).astype(jnp.float32)
-            added = gated_ref[...].astype(jnp.float32) + conv
-            residual = h_ref[...].astype(jnp.float32)
-            out_ref[...] = (residual + jnp.where(kept, added, 0.0)).astype(jnp.bfloat16)
+            taps = len(g.distances)
+
+            # Lane blocks keep the live values in registers (elementwise math).
+            @pl.loop(0, channels, step=_EPILOGUE_LANES)
+            def _(lane):
+                cols = pl.ds(pl.multiple_of(lane, _EPILOGUE_LANES), _EPILOGUE_LANES)
+                values = [taps_v[tap, :, cols] for tap in range(taps)]
+                accum = None
+                for tap, value in enumerate([*values, x_ref[:, cols]]):
+                    term = value.astype(jnp.float32) * cw_ref[pl.ds(tap, 1), cols]
+                    accum = term if accum is None else accum + term
+                pre = accum.astype(jnp.bfloat16).astype(jnp.float32)
+                conv = (pre * _sigmoid_f32(pre)).astype(jnp.bfloat16)
+                conv = jnp.where(live, conv, jnp.zeros_like(conv)).astype(jnp.float32)
+                added = gated_ref[:, cols].astype(jnp.float32) + conv
+                residual = h_ref[:, cols].astype(jnp.float32)
+                out_ref[:, cols] = (residual + jnp.where(kept, added, 0.0)).astype(
+                    jnp.bfloat16
+                )
 
         _uniform_conv_steps(
             g,
