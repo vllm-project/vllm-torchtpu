@@ -812,6 +812,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # or multimodal models, or TPU_GREEDY_TOP_TOKENS. See
     # layers/adapter/dp_vocab_parallel.py.
     "TPU_DP_VOCAB_PARALLEL": env_bool("TPU_DP_VOCAB_PARALLEL"),
+    # Opt in to client-side cache-aware DP routing in DPLBAsyncMPClient
+    # (core/dp_cache_aware_routing.py). Requires --api-server-count 1 or
+    # single-client AsyncLLM (raises ValueError when client_count > 1);
+    # inactive when enable_prefix_caching is False.
     "TPU_DP_CACHE_AWARE_ROUTING": env_bool("TPU_DP_CACHE_AWARE_ROUTING", default=False),
     # Enable TpuDpScheduler.
     "DP_SCHED_ENABLED": lambda: bool(int(os.getenv("DP_SCHED_ENABLED") or "0")),

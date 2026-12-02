@@ -18,6 +18,7 @@ from collections.abc import Callable, Sequence
 from functools import wraps
 from typing import TYPE_CHECKING, Any
 
+import numpy as np
 from vllm.utils.hashing import get_hash_fn_by_name
 from vllm.v1.core import kv_cache_utils
 from vllm.v1.core.kv_cache_utils import BlockHash, hash_block_tokens, init_none_hash
@@ -33,7 +34,15 @@ logger = init_logger(__name__)
 
 _PATCH_MARKER = "_tpu_dp_cache_aware_routing_patch"
 _ROUTER_ATTR = "_tpu_dp_cache_aware_router"
+
+# Bounds per-rank LRU memory to a few MB while tracking >16M tokens at
+# block_size=256 (higher than a single DP rank's HBM KV cache).
 _MAX_BLOCKS_PER_RANK = 65536
+# Matches upstream DPLBAsyncMPClient's KV-pressure penalty
+# (waiting * 6.0 * max(0.0, kv_cache_usage - 0.5)), scaled to token units so
+# KV-saturated queuing ranks spill over instead of evicting warm prefixes.
+_KV_PRESSURE_THRESHOLD = 0.5
+_KV_PRESSURE_PENALTY_FACTOR = 6.0
 
 
 def _get_block_hashes(
@@ -41,29 +50,25 @@ def _get_block_hashes(
     block_size: int,
     hash_fn: Callable[[Any], bytes],
 ) -> list[BlockHash]:
-    existing = getattr(request, "block_hashes", None)
-    if existing:
-        return list(existing)
+    if request.block_hashes:
+        return list(request.block_hashes)
 
-    tokens = getattr(request, "prompt_token_ids", None)
+    tokens = request.prompt_token_ids
     if tokens is None or block_size <= 0:
         return []
     num_blocks = len(tokens) // block_size
     if num_blocks == 0:
         return []
 
-    if getattr(kv_cache_utils, "NONE_HASH", None) is None:
-        init_none_hash(hash_fn)
-
-    if hasattr(tokens, "tolist"):
+    if isinstance(tokens, np.ndarray):
         tokens = tokens.tolist()
 
-    lora = getattr(request, "lora_request", None)
+    lora_id = (
+        request.lora_request.lora_int_id if request.lora_request is not None else None
+    )
     extra_keys: tuple[Any, ...] | None = None
-    cache_salt = getattr(request, "cache_salt", None)
-    lora_id = getattr(lora, "lora_int_id", None) if lora is not None else None
-    if cache_salt is not None or lora_id is not None:
-        extra_keys = (cache_salt, lora_id)
+    if request.cache_salt is not None or lora_id is not None:
+        extra_keys = (request.cache_salt, lora_id)
 
     parent: BlockHash | None = None
     hashes: list[BlockHash] = []
@@ -87,6 +92,8 @@ class CacheAwareDPRouter:
         hash_fn: Callable[[Any], bytes],
         max_blocks_per_rank: int = _MAX_BLOCKS_PER_RANK,
     ) -> None:
+        if "NONE_HASH" not in kv_cache_utils.__dict__:
+            init_none_hash(hash_fn)
         self.block_size = max(1, int(block_size))
         self.hash_fn = hash_fn
         self.max_blocks_per_rank = max(1, int(max_blocks_per_rank))
@@ -131,9 +138,12 @@ class CacheAwareDPRouter:
             eff_inflight = max(client.client_count * inflight, waiting + running)
             uncached = max(0, num_tokens - self.probe_cached_tokens(idx, block_hashes))
             load = self.pending_prefill_tokens[idx] + uncached
-            if waiting and kv_usage > 0.5:
+            if waiting and kv_usage > _KV_PRESSURE_THRESHOLD:
                 load += int(
-                    waiting * 6.0 * (kv_usage - 0.5) * max(num_tokens, self.block_size)
+                    waiting
+                    * _KV_PRESSURE_PENALTY_FACTOR
+                    * (kv_usage - _KV_PRESSURE_THRESHOLD)
+                    * max(num_tokens, self.block_size)
                 )
             key = (load, eff_inflight, i)
             if best is None or key < best[0]:
@@ -188,8 +198,12 @@ class CacheAwareDPRouter:
 def _get_router(client: "DPLBAsyncMPClient") -> CacheAwareDPRouter | None:
     if not envs.TPU_DP_CACHE_AWARE_ROUTING:
         return None
-    cache_cfg = getattr(getattr(client, "vllm_config", None), "cache_config", None)
-    if cache_cfg is not None and not getattr(cache_cfg, "enable_prefix_caching", True):
+    cache_cfg = client.vllm_config.cache_config
+    if not cache_cfg.enable_prefix_caching:
+        logger.warning_once(
+            "TPU_DP_CACHE_AWARE_ROUTING=1 has no effect because "
+            "enable_prefix_caching=False; falling back to upstream DP routing."
+        )
         return None
     if client.client_count > 1:
         raise ValueError(
@@ -199,11 +213,10 @@ def _get_router(client: "DPLBAsyncMPClient") -> CacheAwareDPRouter | None:
         )
     router: CacheAwareDPRouter | None = client.__dict__.get(_ROUTER_ATTR)
     if router is None:
-        hash_algo = getattr(cache_cfg, "prefix_caching_hash_algo", None) or "sha256"
         router = CacheAwareDPRouter(
             len(client.core_engines),
-            getattr(cache_cfg, "block_size", None) or 16,
-            get_hash_fn_by_name(hash_algo),
+            cache_cfg.block_size,
+            get_hash_fn_by_name(cache_cfg.prefix_caching_hash_algo),
         )
         client.__dict__[_ROUTER_ATTR] = router
     else:
@@ -212,6 +225,9 @@ def _get_router(client: "DPLBAsyncMPClient") -> CacheAwareDPRouter | None:
 
 
 def patch_dplb_cache_aware_routing() -> None:
+    if not envs.TPU_DP_CACHE_AWARE_ROUTING:
+        return
+
     from vllm.v1.engine import core_client
 
     cls = core_client.DPLBAsyncMPClient
@@ -223,9 +239,9 @@ def patch_dplb_cache_aware_routing() -> None:
     orig_process_outputs = cls.process_engine_outputs
     orig_abort = cls.abort_requests_async
     orig_reset = cls.reset_prefix_cache_async
-    orig_pause = getattr(cls, "pause_generation_async", None)
-    orig_sleep = getattr(cls, "sleep_async", None)
-    get_late = getattr(core_client, "get_late_interaction_engine_index", None)
+    orig_pause = cls.pause_generation_async
+    orig_sleep = cls.sleep_async
+    get_late = core_client.get_late_interaction_engine_index
 
     @wraps(orig_init)
     def __init__(self: "DPLBAsyncMPClient", *args: Any, **kwargs: Any) -> None:
@@ -237,7 +253,7 @@ def patch_dplb_cache_aware_routing() -> None:
         self: "DPLBAsyncMPClient", request: "EngineCoreRequest"
     ) -> Any:
         router = _get_router(self)
-        tokens = getattr(request, "prompt_token_ids", None)
+        tokens = request.prompt_token_ids
         if (
             router is None
             or tokens is None
@@ -245,7 +261,6 @@ def patch_dplb_cache_aware_routing() -> None:
             or request.request_id in self.reqs_in_flight
             or (
                 request.data_parallel_rank is None
-                and get_late is not None
                 and get_late(request.pooling_params, len(self.core_engines)) is not None
             )
         ):
@@ -309,48 +324,39 @@ def patch_dplb_cache_aware_routing() -> None:
             router.reset_prefix_cache(reset_running_requests=reset_running_requests)
         return ok
 
+    @wraps(orig_pause)
+    async def pause_generation_async(
+        self: "DPLBAsyncMPClient",
+        mode: Any = "abort",
+        clear_cache: bool = True,
+    ) -> None:
+        await orig_pause(self, mode=mode, clear_cache=clear_cache)
+        router: CacheAwareDPRouter | None = self.__dict__.get(_ROUTER_ATTR)
+        if router is None:
+            return
+        if clear_cache:
+            router.reset_prefix_cache(reset_running_requests=(mode == "abort"))
+        elif mode == "abort":
+            router.clear_pending_prefills()
+
+    @wraps(orig_sleep)
+    async def sleep_async(
+        self: "DPLBAsyncMPClient",
+        level: int = 1,
+        mode: Any = "abort",
+        reset_connector: bool = True,
+    ) -> None:
+        await orig_sleep(self, level=level, mode=mode, reset_connector=reset_connector)
+        router: CacheAwareDPRouter | None = self.__dict__.get(_ROUTER_ATTR)
+        if router is not None:
+            router.reset_prefix_cache(reset_running_requests=(mode == "abort"))
+
     cls.__init__ = __init__
     cls.get_core_engine_for_request = get_core_engine_for_request
     cls.process_engine_outputs = process_engine_outputs
     cls.abort_requests_async = abort_requests_async
     cls.reset_prefix_cache_async = reset_prefix_cache_async
-
-    if orig_pause is not None:
-
-        @wraps(orig_pause)
-        async def pause_generation_async(
-            self: "DPLBAsyncMPClient",
-            mode: Any = "abort",
-            clear_cache: bool = True,
-        ) -> None:
-            await orig_pause(self, mode=mode, clear_cache=clear_cache)
-            router: CacheAwareDPRouter | None = self.__dict__.get(_ROUTER_ATTR)
-            if router is None:
-                return
-            if clear_cache:
-                router.reset_prefix_cache(reset_running_requests=(mode == "abort"))
-            elif mode == "abort":
-                router.clear_pending_prefills()
-
-        cls.pause_generation_async = pause_generation_async
-
-    if orig_sleep is not None:
-
-        @wraps(orig_sleep)
-        async def sleep_async(
-            self: "DPLBAsyncMPClient",
-            level: int = 1,
-            mode: Any = "abort",
-            reset_connector: bool = True,
-        ) -> None:
-            await orig_sleep(
-                self, level=level, mode=mode, reset_connector=reset_connector
-            )
-            router: CacheAwareDPRouter | None = self.__dict__.get(_ROUTER_ATTR)
-            if router is not None:
-                router.reset_prefix_cache(reset_running_requests=(mode == "abort"))
-
-        cls.sleep_async = sleep_async
-
+    cls.pause_generation_async = pause_generation_async
+    cls.sleep_async = sleep_async
     setattr(cls, _PATCH_MARKER, True)
     logger.info("Applied TPU patch: cache-aware DP routing on DPLBAsyncMPClient.")
