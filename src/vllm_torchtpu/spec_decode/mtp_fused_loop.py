@@ -39,6 +39,7 @@ from vllm.config import VllmConfig
 from vllm.sequence import IntermediateTensors
 
 from vllm_torchtpu.runner import greedy_top_tokens
+from vllm_torchtpu.spec_decode.mtp_kv_fill import mtp_tip_step0_forward
 
 
 class MtpDraftModel(Protocol):
@@ -60,12 +61,14 @@ class _MtpFusedLoop(nn.Module):
         num_steps: int,
         greedy_head_owner: Any = None,
         fp8_lm_head: Any = None,
+        include_step0_tip: bool = False,
     ) -> None:
         super().__init__()
         # Own compile-cache folder, as in MtpLoopStepModel.
         self.prefix = prefix
         self.mtp = mtp
         self.num_steps = num_steps
+        self.include_step0_tip = include_step0_tip
         # Keep head references in a tuple so nn.Module.__setattr__ does not
         # re-register target_model / fp8_lm_head as child submodules.
         self._greedy_head_refs = (greedy_head_owner, fp8_lm_head)
@@ -79,23 +82,33 @@ class _MtpFusedLoop(nn.Module):
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, ...]:
-        """`positions` and `seq_lens` are step 1's. Returns the K-1 draft
-        tokens, one [p] int32 tensor per step."""
+        """Run `num_steps` fused MTP decode steps.
+
+        When `include_step0_tip` is False, `positions` and `seq_lens` start at
+        step 1 and this returns the K-1 draft tokens. When `include_step0_tip` is
+        True, `positions` and `seq_lens` start at step 0 (`base - num_rejected`),
+        `hidden_states` holds the precomputed `h_fc` tip carries, step 0 runs
+        tip-only (`skip_kv_update=True`), and this returns all K draft tokens.
+        """
         greedy_head_owner, fp8_lm_head = self._greedy_head_refs
         tokens = []
         for i in range(self.num_steps):
-            if i > 0:
-                positions = positions + 1
-                seq_lens.add_(1)
-            out = type(self.mtp).forward(
-                self.mtp,
-                input_ids,
-                positions,
-                hidden_states,
-                intermediate_tensors,
-                inputs_embeds,
-                spec_step_idx=i + 1,
-            )
+            if i == 0 and self.include_step0_tip:
+                out = mtp_tip_step0_forward(self.mtp, positions, hidden_states)
+            else:
+                if i > 0:
+                    positions = positions + 1
+                    seq_lens.add_(1)
+                step_idx = i if self.include_step0_tip else i + 1
+                out = type(self.mtp).forward(
+                    self.mtp,
+                    input_ids,
+                    positions,
+                    hidden_states,
+                    intermediate_tensors,
+                    inputs_embeds,
+                    spec_step_idx=step_idx,
+                )
             # Same normalisation as EagleProposer._unwrap_model_out.
             if isinstance(out, (list, tuple)) and len(out) == 1:
                 out = out[0]
@@ -134,6 +147,7 @@ def build_mtp_fused_loop(
     dynamic_arg_dims: dict,
     greedy_head_owner: Any = None,
     fp8_lm_head: Any = None,
+    include_step0_tip: bool = False,
 ) -> nn.Module:
     """Compile `_MtpFusedLoop` with the draft's own dynamic dims (Qwen3.5's
     MTP marks positions -1, DeepSeek's 0), so both programs specialise the
@@ -148,4 +162,5 @@ def build_mtp_fused_loop(
         num_steps=num_steps,
         greedy_head_owner=greedy_head_owner,
         fp8_lm_head=fp8_lm_head,
+        include_step0_tip=include_step0_tip,
     )

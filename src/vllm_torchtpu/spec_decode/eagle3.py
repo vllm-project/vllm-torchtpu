@@ -395,6 +395,13 @@ class Eagle3Proposer:
         # load_model; None means the per-step loop.
         self._mtp_fused_loop: torch.nn.Module | None = None
         self._mtp_fused_loop_warm = False
+        self._mtp_fused_loop_includes_step0 = False
+        # S2b: KV-only step-0 fill + tip-only step-0 (see mtp_kv_fill.py).
+        self._mtp_kv_fill_model: torch.nn.Module | None = None
+        self._mtp_kv_fill_warm = False
+        self._mtp_tip_step0_model: torch.nn.Module | None = None
+        self._mtp_tip_step0_warm = False
+        self._cached_dummy_ids: dict[int, torch.Tensor] = {}
         # Small constant device-tensor caches to avoid per-step H2D uploads on
         # steady-state async decode (overrides when no partial prefills,
         # scalar num_reqs for tail masking, and loop qsl/reqdist metadata).
@@ -477,6 +484,7 @@ class Eagle3Proposer:
         self._init_mtp_index_sharing()
         if self._share_mtp_indices:
             self._build_mtp_loop_model()
+        self._build_mtp_nontip_skip()
         self._build_mtp_fused_loop()
 
         # IndexShare assumes the draft owns its KV cache and advances
@@ -934,7 +942,9 @@ class Eagle3Proposer:
         if draft_dims is None:
             return
         K = self.speculative_config.num_speculative_tokens
-        if K < 2:
+        include_step0 = self._mtp_kv_fill_model is not None
+        fused_steps = K if include_step0 else K - 1
+        if fused_steps < 1 or (not include_step0 and K < 2):
             return
         try:
             from vllm_torchtpu.spec_decode.mtp_fused_loop import build_mtp_fused_loop
@@ -948,12 +958,13 @@ class Eagle3Proposer:
             ):
                 self._mtp_fused_loop = build_mtp_fused_loop(
                     vllm_config=self.draft_vllm_config,
-                    prefix=f"mtp_fused_loop_k{K}",
+                    prefix=f"mtp_fused_loop_k{K}{'_s0tip' if include_step0 else ''}",
                     mtp=draft_model,
-                    num_steps=K - 1,
+                    num_steps=fused_steps,
                     dynamic_arg_dims=draft_dims,
                     greedy_head_owner=self._draft_greedy_head_owner,
                     fp8_lm_head=self._draft_fp8_lm_head,
+                    include_step0_tip=include_step0,
                 )
         except Exception:
             logger.warning(
@@ -962,9 +973,16 @@ class Eagle3Proposer:
                 exc_info=True,
             )
             self._mtp_fused_loop = None
+            self._mtp_fused_loop_includes_step0 = False
             return
         self._mtp_fused_loop_warm = False
-        logger.info("MTP draft loop steps 1..%d run as one compiled program.", K - 1)
+        self._mtp_fused_loop_includes_step0 = include_step0
+        if include_step0:
+            logger.info("MTP draft tip step 0..%d run as one compiled program.", K - 1)
+        else:
+            logger.info(
+                "MTP draft loop steps 1..%d run as one compiled program.", K - 1
+            )
 
     def _run_mtp_fused_loop(
         self,
@@ -976,17 +994,19 @@ class Eagle3Proposer:
         num_rejected_dev: torch.Tensor | None,
         loop_query_start_loc: torch.Tensor,
         loop_request_distribution: torch.Tensor,
+        step_idx: int = 1,
+        seq_lens_delta: int = 1,
     ) -> tuple[torch.Tensor, ...] | None:
-        """Draft steps 1..K-1 of one chunk in one dispatch.
+        """Draft steps of one chunk in one dispatch.
 
-        `input_ids` is step 0's token and `positions` step 1's. Returns the
-        K-1 tokens, or None when this chunk's metadata doesn't fit the
-        program (the caller then runs the per-step loop).
+        By default `step_idx=1, seq_lens_delta=1` runs steps 1..K-1. When
+        `_mtp_fused_loop_includes_step0` is True, `step_idx=0, seq_lens_delta=0`
+        runs tip-only step 0 and steps 1..K-1 together.
         """
         attn_metadata = self._build_draft_attn_metadata(
             chunk=chunk,
-            step_idx=1,
-            seq_lens_delta=1,
+            step_idx=step_idx,
+            seq_lens_delta=seq_lens_delta,
             num_rejected_np=num_rejected_np,
             num_rejected_dev=num_rejected_dev,
             loop_query_start_loc=loop_query_start_loc,
@@ -1017,6 +1037,14 @@ class Eagle3Proposer:
             ),
         ):
             if not self._mtp_fused_loop_warm:
+                if self._mtp_fused_loop_includes_step0 and self.draft_model is not None:
+                    from vllm_torchtpu.layers.adapter.kv_cache_update import (
+                        init_s2b_layer_kernels,
+                    )
+
+                    init_s2b_layer_kernels(
+                        self.draft_model.model.layers[0].self_attn.attn
+                    )
                 # The first call traces and compiles; like the loop-step
                 # program's, its outputs can carry symbolic sizes, so run it
                 # again compiled. The repeat rewrites the same KV entries;
@@ -1026,6 +1054,323 @@ class Eagle3Proposer:
                 seq_lens.copy_(seq_lens_step1)
                 self._mtp_fused_loop_warm = True
             return self._mtp_fused_loop(input_ids, positions, hidden_states, seq_lens)
+
+    def _build_mtp_nontip_skip(self) -> None:
+        """Build opt-in KV-only step-0 fill + tip-only step-0 programs (S2b)."""
+        self._mtp_kv_fill_model = None
+        self._mtp_kv_fill_warm = False
+        self._mtp_tip_step0_model = None
+        self._mtp_tip_step0_warm = False
+        draft_model = self.draft_model
+        pconfig = self.runner.vllm_config.parallel_config
+        if (
+            not envs.TPU_MTP_NONTIP_SKIP
+            or draft_model is None
+            or self.speculative_config.method != "mtp"
+            or self._share_mtp_indices
+            or not self.advance_draft_positions
+            or self._draft_kv_shared
+            or getattr(draft_model, "draft_id_to_target_id", None) is not None
+            or pconfig.prefill_context_parallel_size != 1
+            or pconfig.decode_context_parallel_size != 1
+        ):
+            return
+        draft_dims = getattr(draft_model, "_dynamic_arg_dims", None)
+        if draft_dims is None:
+            return
+        try:
+            from vllm_torchtpu.spec_decode.mtp_kv_fill import (
+                build_mtp_kv_fill_model,
+                build_mtp_tip_step0_model,
+                is_qwen35_single_layer_mtp_eligible,
+            )
+
+            if not is_qwen35_single_layer_mtp_eligible(draft_model):
+                return
+            with (
+                set_model_tag("eagle_head"),
+                set_vllm_model_wrapper_context(
+                    mesh=self.runner.mesh, vllm_config=self.draft_vllm_config
+                ),
+                set_current_vllm_config(self.draft_vllm_config),
+            ):
+                self._mtp_kv_fill_model = build_mtp_kv_fill_model(
+                    vllm_config=self.draft_vllm_config,
+                    prefix="mtp_kv_fill_s2b",
+                    mtp=draft_model,
+                    dynamic_arg_dims=draft_dims,
+                )
+                self._mtp_tip_step0_model = build_mtp_tip_step0_model(
+                    vllm_config=self.draft_vllm_config,
+                    prefix="mtp_tip_step0_s2b",
+                    mtp=draft_model,
+                    dynamic_arg_dims=draft_dims,
+                )
+        except Exception:
+            logger.warning(
+                "Could not build S2b MTP non-tip skip programs; falling back.",
+                exc_info=True,
+            )
+            self._mtp_kv_fill_model = None
+            self._mtp_tip_step0_model = None
+            return
+        logger.info(
+            "TPU_MTP_NONTIP_SKIP=1: enabled S2b KV-only step-0 fill + tip-only step-0."
+        )
+
+    def _get_cached_dummy_ids(self, size: int, device: torch.device) -> torch.Tensor:
+        cached = self._cached_dummy_ids.get(size)
+        if cached is None or cached.device.type != device.type:
+            cached = torch.zeros((size,), dtype=torch.int32, device=device)
+            self._cached_dummy_ids[size] = cached
+        return cached
+
+    def _forward_mtp_kv_fill(
+        self,
+        chunk: DraftChunkInputs,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        target_hidden_states: torch.Tensor,
+    ) -> torch.Tensor:
+        assert self._mtp_kv_fill_model is not None
+        num_tokens = input_ids.shape[0]
+        attn_metadata = self._build_draft_attn_metadata(
+            chunk=chunk,
+            step_idx=0,
+            seq_lens_delta=0,
+            num_rejected_np=None,
+            num_tokens_padded=num_tokens,
+        )
+        with (
+            set_model_tag("eagle_head"),
+            set_forward_context(
+                attn_metadata,
+                self.draft_vllm_config,
+                num_tokens=num_tokens,
+                num_tokens_across_dp=self.runner._dp_num_tokens_across_dp(num_tokens),
+            ),
+            set_vllm_model_wrapper_context(
+                mesh=self.runner.mesh, vllm_config=self.draft_vllm_config
+            ),
+        ):
+            if not self._mtp_kv_fill_warm:
+                self._mtp_kv_fill_model(input_ids, positions, target_hidden_states)
+                self._mtp_kv_fill_warm = True
+            return self._mtp_kv_fill_model(input_ids, positions, target_hidden_states)
+
+    def _forward_mtp_tip_step0(
+        self,
+        chunk: DraftChunkInputs,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        num_rejected_np: np.ndarray | None,
+        num_tokens_padded: int,
+        num_rejected_dev: torch.Tensor | None,
+        loop_query_start_loc: torch.Tensor,
+        loop_request_distribution: torch.Tensor,
+    ) -> torch.Tensor:
+        assert self._mtp_tip_step0_model is not None
+        attn_metadata = self._build_draft_attn_metadata(
+            chunk=chunk,
+            step_idx=0,
+            seq_lens_delta=0,
+            num_rejected_np=num_rejected_np,
+            num_tokens_padded=num_tokens_padded,
+            num_rejected_dev=num_rejected_dev,
+            loop_query_start_loc=loop_query_start_loc,
+            loop_request_distribution=loop_request_distribution,
+        )
+        with (
+            set_model_tag("eagle_head"),
+            set_forward_context(
+                attn_metadata,
+                self.draft_vllm_config,
+                num_tokens=num_tokens_padded,
+                num_tokens_across_dp=self.runner._dp_num_tokens_across_dp(
+                    num_tokens_padded
+                ),
+            ),
+            set_vllm_model_wrapper_context(
+                mesh=self.runner.mesh, vllm_config=self.draft_vllm_config
+            ),
+        ):
+            if not self._mtp_tip_step0_warm:
+                if self.draft_model is not None:
+                    from vllm_torchtpu.layers.adapter.kv_cache_update import (
+                        init_s2b_layer_kernels,
+                    )
+
+                    init_s2b_layer_kernels(
+                        self.draft_model.model.layers[0].self_attn.attn
+                    )
+                self._mtp_tip_step0_model(positions, hidden_states)
+                self._mtp_tip_step0_warm = True
+            return self._mtp_tip_step0_model(positions, hidden_states)
+
+    def _propose_mtp_nontip_skip(
+        self,
+        *,
+        chunks: list[DraftChunkInputs],
+        sampled_token_ids: list[list[int]] | None,
+        discard_sampled_tokens_req_indices: list[int],
+        num_rejected_tokens_np: np.ndarray | None,
+        scheduler_output: Any,
+        return_device: bool,
+        next_tokens_per_chunk: list[torch.Tensor] | None,
+        device_seed: torch.Tensor | None,
+    ) -> list[list[int]] | torch.Tensor:
+        runner = self.runner
+        K = self.speculative_config.num_speculative_tokens
+        is_async = next_tokens_per_chunk is not None
+        discard_set = set(discard_sampled_tokens_req_indices)
+        is_prefill_only = bool(getattr(runner, "_mtp_prefill_only", False))
+        per_chunk_stacked: list[torch.Tensor] = []
+
+        for ci, chunk in enumerate(chunks):
+            assert chunk.hidden_states is not None
+            input_ids, positions, last_token_indices, num_rejected = (
+                self._prepare_draft_inputs(
+                    chunk,
+                    sampled_token_ids,
+                    discard_sampled_tokens_req_indices,
+                    num_rejected_tokens_np,
+                    scheduler_output,
+                    next_tokens_device=(
+                        None
+                        if next_tokens_per_chunk is None
+                        else next_tokens_per_chunk[ci]
+                    ),
+                    device_seed=device_seed,
+                )
+            )
+            rej_np = None if isinstance(num_rejected, torch.Tensor) else num_rejected
+            h_fc = self._forward_mtp_kv_fill(
+                chunk=chunk,
+                input_ids=input_ids,
+                positions=positions,
+                target_hidden_states=chunk.hidden_states,
+            )
+            p = self._loop_bucket(chunk.num_reqs)
+            all_discard = is_prefill_only or (
+                chunk.num_reqs > 0
+                and all(
+                    (chunk.start_index + i) in discard_set
+                    for i in range(chunk.num_reqs)
+                )
+            )
+            if all_discard:
+                synchronize_tensors([h_fc], wait=False)
+                per_chunk_stacked.append(
+                    torch.zeros((p, K), dtype=torch.int32, device=runner.device)
+                )
+                continue
+
+            tip_h_fc, tip_positions = self._draft_gather_fc_and_pos(
+                h_fc, positions, last_token_indices
+            )
+            tip_h_fc = _maybe_pad_dim0(tip_h_fc, p)
+            tip_positions = (
+                _maybe_pad_dim1(tip_positions, p)
+                if (runner.uses_mrope and tip_positions.ndim == 2)
+                else _maybe_pad_dim0(tip_positions, p)
+            )
+            knr = (
+                runner.num_reqs_max_model_len
+                if chunk.attn_ctx.use_max_model_len
+                else runner.num_reqs_most_model_len
+            )
+            assert knr is not None
+            if is_async:
+                rej_dev = (
+                    _maybe_pad_dim0(cast(torch.Tensor, num_rejected)[:knr], knr)
+                    if num_rejected is not None
+                    else None
+                )
+            elif rej_np is not None and np.any(rej_np):
+                padded_nr = np.zeros(knr, dtype=np.int32)
+                padded_nr[: chunk.num_reqs] = cast(np.ndarray, rej_np).astype(
+                    np.int32, copy=False
+                )
+                rej_dev = torch.from_numpy(padded_nr).to(runner.device)
+            else:
+                rej_dev = None
+
+            qsl_key = (knr, chunk.num_reqs)
+            loop_qsl = self._cached_loop_qsl.get(qsl_key)
+            if loop_qsl is None or loop_qsl.device.type != runner.device.type:
+                qsl_np = np.minimum(np.arange(knr + 1, dtype=np.int32), chunk.num_reqs)
+                loop_qsl = torch.from_numpy(qsl_np).to(runner.device)
+                self._cached_loop_qsl[qsl_key] = loop_qsl
+            loop_reqdist = self._cached_loop_reqdist.get(chunk.num_reqs)
+            if loop_reqdist is None or loop_reqdist.device.type != runner.device.type:
+                loop_reqdist = torch.tensor(
+                    [chunk.num_reqs] * 3, dtype=torch.int32, device=runner.device
+                )
+                self._cached_loop_reqdist[chunk.num_reqs] = loop_reqdist
+
+            if self._mtp_fused_loop is not None and self._mtp_fused_loop_includes_step0:
+                dummy_ids = self._get_cached_dummy_ids(p, runner.device)
+                fused = self._run_mtp_fused_loop(
+                    chunk=chunk,
+                    input_ids=dummy_ids,
+                    positions=tip_positions,
+                    hidden_states=tip_h_fc,
+                    num_rejected_np=rej_np,
+                    num_rejected_dev=rej_dev,
+                    loop_query_start_loc=loop_qsl,
+                    loop_request_distribution=loop_reqdist,
+                    step_idx=0,
+                    seq_lens_delta=0,
+                )
+                if fused is not None:
+                    per_chunk_stacked.append(torch.stack(fused, dim=1))
+                    continue
+
+            last_hidden = self._forward_mtp_tip_step0(
+                chunk=chunk,
+                positions=tip_positions,
+                hidden_states=tip_h_fc,
+                num_rejected_np=rej_np,
+                num_tokens_padded=p,
+                num_rejected_dev=rej_dev,
+                loop_query_start_loc=loop_qsl,
+                loop_request_distribution=loop_reqdist,
+            )
+            with set_model_tag("eagle_head"):
+                toks = [self._draft_propose_token(last_hidden)]
+            cur_hidden = last_hidden
+            cur_pos = tip_positions
+            for step in range(1, K):
+                if self.advance_draft_positions:
+                    cur_pos = cur_pos + 1
+                step_last, step_hidden = self._forward_draft(
+                    chunk=chunk,
+                    input_ids=toks[-1],
+                    positions=cur_pos,
+                    target_hidden_states=cur_hidden,
+                    step_idx=step,
+                    seq_lens_delta=(step if self.advance_draft_positions else 0),
+                    num_rejected_np=rej_np,
+                    num_tokens_padded=p,
+                    num_rejected_dev=rej_dev,
+                    loop_query_start_loc=loop_qsl,
+                    loop_request_distribution=loop_reqdist,
+                )
+                with set_model_tag("eagle_head"):
+                    toks.append(self._draft_propose_token(step_last))
+                cur_hidden = step_hidden
+            per_chunk_stacked.append(torch.stack(toks, dim=1))
+
+        if return_device:
+            if len(per_chunk_stacked) == 1:
+                return per_chunk_stacked[0][: chunks[0].num_reqs]
+            return torch.cat(
+                [s[: c.num_reqs] for s, c in zip(per_chunk_stacked, chunks)], dim=0
+            )
+        result = []
+        for s, c in zip(per_chunk_stacked, chunks):
+            result.extend(s.cpu().tolist()[: c.num_reqs])
+        return result
 
     def _draft_model_for_step(self, step_idx: int) -> torch.nn.Module:
         """The compiled program draft step `step_idx` runs.
@@ -1525,6 +1870,22 @@ class Eagle3Proposer:
 
     @_static_shape_args
     @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    def _draft_gather_fc_and_pos(
+        self,
+        h_fc: torch.Tensor,
+        positions: torch.Tensor,
+        indices: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        safe = indices.clamp_min(0)
+        pos_carry = (
+            torch.index_select(positions, 1, safe)
+            if positions.ndim == 2
+            else torch.index_select(positions, 0, safe)
+        )
+        return torch.index_select(h_fc, 0, safe), pos_carry
+
+    @_static_shape_args
+    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
     def _draft_combine_hidden_states(
         self, aux0: torch.Tensor, aux1: torch.Tensor, aux2: torch.Tensor
     ) -> torch.Tensor:
@@ -1633,6 +1994,17 @@ class Eagle3Proposer:
         # IndexShare: each chunk's step-0 top-k rows, saved right after its
         # compaction (see _mtp_compact_and_save).
         saved_topk_per_chunk: list[list[torch.Tensor]] = []
+        if self._mtp_kv_fill_model is not None and not runner._dp_lockstep_enabled():
+            return self._propose_mtp_nontip_skip(
+                chunks=chunks,
+                sampled_token_ids=sampled_token_ids,
+                discard_sampled_tokens_req_indices=discard_sampled_tokens_req_indices,
+                num_rejected_tokens_np=num_rejected_tokens_np,
+                scheduler_output=scheduler_output,
+                return_device=return_device,
+                next_tokens_per_chunk=next_tokens_per_chunk,
+                device_seed=device_seed,
+            )
         for ci, chunk in enumerate(chunks):
             if uses_aux_hidden_state:
                 with set_model_tag("eagle_head"):
@@ -2371,7 +2743,7 @@ class Eagle3Proposer:
 
         target_md = self._target_draft_attn_metadata(chunk)
         if target_md is not None:
-            if step_idx == 0:
+            if step_idx == 0 and loop_query_start_loc is None:
                 return target_md
             seq_lens, query_start_loc, request_distribution = (
                 self._loop_step_attn_inputs(
@@ -2420,7 +2792,7 @@ class Eagle3Proposer:
         )
         assert kernel_num_reqs is not None
 
-        if step_idx == 0:
+        if step_idx == 0 and loop_query_start_loc is None:
             seq_lens = chunk_ctx.seq_lens
             query_start_loc = chunk_ctx.query_start_loc
             request_distribution = chunk_ctx.request_distribution
@@ -2613,6 +2985,15 @@ class Eagle3Proposer:
         warmup, not here (a zeros-precompile of those emits programs that never
         match the runtime eager fusion).
         """
+        if self._mtp_kv_fill_model is not None and self.draft_model is not None:
+            from vllm_torchtpu.layers.adapter.kv_cache_update import (
+                init_s2b_layer_kernels,
+            )
+
+            with set_vllm_model_wrapper_context(
+                mesh=self.runner.mesh, vllm_config=self.draft_vllm_config
+            ):
+                init_s2b_layer_kernels(self.draft_model.model.layers[0].self_attn.attn)
         if self.runner.enforce_eager:
             return
         self._precompile_combine_hidden_states()

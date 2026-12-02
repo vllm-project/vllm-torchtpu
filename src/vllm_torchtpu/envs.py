@@ -194,6 +194,7 @@ if TYPE_CHECKING:
     TORCH_TPU_TIER2_COMPILATION_CACHE: str = ""
     TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT: str = ""
     SC_ALLREDUCE_ALLGATHER_OFFLOAD_MIN_BYTES: int | None = None
+    TPU_MTP_NONTIP_SKIP: bool = False
     SPEC_WARMUP: bool = True
     RAIDEN_DISABLE_SINGLETON_WORKER: bool = True
     RAIDEN_SHM_KEY: str = ""
@@ -1444,6 +1445,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Enable and configure the fused Pallas megakernel ("1"/"true" for defaults,
     # "ep"/"tp" for mode, or "mode=tp,buckets=8:16:32,verify_buckets=4:8:16,ab=1").
     "VLLM_TPU_MEGAKERNEL": env_str("VLLM_TPU_MEGAKERNEL", ""),
+    # Opt in to skipping non-tip compute in single-layer Qwen3.5 MTP step 0
+    # via in-place Pallas KV-only fill and tip-compacted decode steps.
+    "TPU_MTP_NONTIP_SKIP": env_bool("TPU_MTP_NONTIP_SKIP", False),
     # Opt in to serving models with the native Rust runtime (rvllm) behind `vllm serve`.
     # Encompasses both HTTP frontend and engine backend.
     # Experimental, off by default until rvllm reaches feature parity.
