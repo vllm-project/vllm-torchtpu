@@ -239,9 +239,9 @@ def _check(rank, world, group, cp_mla):
             report[f"diag/{name}/compiled"] = {"error": repr(exc)[:400]}
         finally:
             cp_mla._merge_received = real_merge
-    try:
-        from torch.tpu import Precision, precision
+    from torch.tpu import Precision, precision
 
+    try:
         with precision(Precision.HIGHEST):
             got = _compile(merge)(o_dev, l_dev).cpu()
         report["diag/a2a_highest/compiled"] = _error_stats(got, ref)

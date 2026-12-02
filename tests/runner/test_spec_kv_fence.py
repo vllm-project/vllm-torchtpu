@@ -43,8 +43,8 @@ class _FakeEvent:
 
 def test_fence_pending_device_work_rearms_ready_event(monkeypatch):
     _FakeEvent.created.clear()
-    # torch_tpu registers torch.tpu only on a host with TPU chips; stub the
-    # whole namespace so the test also runs on the CPU-only CI pod.
+    # torch_tpu registers torch.tpu when torch is imported (even on CPU-only
+    # hosts); stub Event so this CPU unit test does not touch the TPU runtime.
     monkeypatch.setattr(torch, "tpu", SimpleNamespace(Event=_FakeEvent), raising=False)
     first = _FakeEvent()
     first.record()
