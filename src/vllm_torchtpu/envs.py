@@ -1376,3 +1376,26 @@ def use_raiden_glm_admission() -> bool:
 def is_indexer_kv_cache_mode_explicit() -> bool:
     """True when VLLM_TPU_INDEXER_KV_CACHE_MODE was explicitly set."""
     return "VLLM_TPU_INDEXER_KV_CACHE_MODE" in os.environ
+
+
+# Raiden transfer variables the TPURaidenConnector's async_complete connector
+# option replaced, with what to do instead. Set, they would otherwise be
+# ignored, and a producer that asked for asynchronous completes would run
+# complete_request_blocks on the engine thread again without saying so.
+_REMOVED_RAIDEN_ENVS = {
+    "TPU_RAIDEN_ASYNC_COMPLETE": (
+        "set kv_connector_extra_config['async_complete'] on the "
+        "TPURaidenConnector instead."
+    ),
+    "TPU_RAIDEN_COMPLETE_SLOW_MS": (
+        "a complete_request_blocks call slower than 100 ms is always logged. Unset it."
+    ),
+}
+
+
+def check_removed_raiden_envs() -> None:
+    """Raise ValueError when a removed Raiden transfer variable is still set,
+    naming what to do instead (called when a Raiden connector worker starts)."""
+    for name, remedy in _REMOVED_RAIDEN_ENVS.items():
+        if name in os.environ:
+            raise ValueError(f"{name} has been removed; {remedy}")
