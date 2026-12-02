@@ -285,14 +285,19 @@ ACCEPTED = [1, 4, 2, 0, 3, 1, 0, 4]
 @pytest.mark.parametrize("pad", [0, 4])
 @pytest.mark.parametrize("unique", [False, True])
 @pytest.mark.parametrize("reuse_ring", [False, True])
+@pytest.mark.parametrize("one_call", [False, True])
 def test_wholestep_qsa_writes_match_stock_over_two_steps(
-    interpret, monkeypatch, fused, batched, stacked, pad, unique, reuse_ring
+    interpret, monkeypatch, fused, batched, stacked, pad, unique, reuse_ring, one_call
 ):
     """`pad` idle requests past the kernel's request count (the runner's max_num_seqs
     rows):
     the whole-step writer crops them (`num_requests`) and must still match stock.
     `stacked`: the layer-stacked writer (VLLM_TPU_MK_STACKED_QSA_WRITES); both paired
-    layers name one main group."""
+    layers name one main group. `one_call`: its writes in one call
+    (VLLM_TPU_MK_ONE_CALL_QSA_WRITE, taken with the kernel inputs' ring read)."""
+    if one_call and not (stacked and reuse_ring):
+        pytest.skip("the one-call writer runs under the stacked writes with a ring read")
+    monkeypatch.setattr(envs, "VLLM_TPU_MK_ONE_CALL_QSA_WRITE", one_call)
     monkeypatch.setattr(envs, "VLLM_TPU_QSA_FUSED_KV_WRITE", fused)
     if unique and not stacked:
         pytest.skip("the unique compressed writer runs under the stacked writes only")
@@ -367,8 +372,9 @@ def test_uniform_token_meta_is_the_stock_metadata(n, live):
 
 @pytest.mark.parametrize("short", [False, True])
 @pytest.mark.parametrize("reuse_ring", [False, True])
+@pytest.mark.parametrize("one_call", [False, True])
 def test_uniform_rows_writes_match_stock_over_two_steps(
-    interpret, monkeypatch, reuse_ring, short
+    interpret, monkeypatch, reuse_ring, short, one_call
 ):
     """The stacked writer with `uniform_rows` (the whole-step call's) on uniform
     verify steps, two idle rows last and two padding rows past the kernel's: the
@@ -376,9 +382,12 @@ def test_uniform_rows_writes_match_stock_over_two_steps(
     fewer than the step's token slots (8 requests of T)."""
     if short and reuse_ring:
         pytest.skip("the helper's ring read assumes the kernel's request rows")
+    if one_call and not reuse_ring:
+        pytest.skip("the one-call writer is taken with the kernel inputs' ring read")
     for flag, value in (("VLLM_TPU_QSA_FUSED_KV_WRITE", False),
                         ("VLLM_TPU_MK_STACKED_QSA_WRITES", True),
-                        ("VLLM_TPU_MK_COMPRESSED_UNIQUE_WRITE", True)):
+                        ("VLLM_TPU_MK_COMPRESSED_UNIQUE_WRITE", True),
+                        ("VLLM_TPU_MK_ONE_CALL_QSA_WRITE", one_call)):
         monkeypatch.setattr(envs, flag, value)
     monkeypatch.setattr(
         sys.modules[__name__],

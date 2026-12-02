@@ -55,6 +55,7 @@ from vllm_torchtpu.kernels.qwen4_exp.qsa_state import (
     read_ring_and_tags,
     write_ring_and_tags,
 )
+from vllm_torchtpu.kernels.qwen4_exp.step_cache_write import write_step_cache
 
 from .qwen38_wholestep_inputs import ring_page_ids, select_stack
 
@@ -307,12 +308,12 @@ def _merged_main_rows(pool, packed, layers, groups, page, offsets):
     return jnp.stack(merged)
 
 
-def _write_rows(pool, rows, page, offsets):
-    """`pool.at[page, offsets[None]].set(rows, mode="drop")` for `[groups, tokens]`
-    pages: distinct groups own distinct pages and a group's valid tokens distinct
-    rows."""
-    return write_main_rows(
-        pool, rows.reshape(-1, *rows.shape[2:]), page.reshape(-1),
+def _row_writes(rows, page, offsets):
+    """`write_main_rows` operands of `pool.at[page, offsets[None]].set(rows,
+    mode="drop")` for `[groups, tokens]` pages: distinct groups own distinct pages and a
+    group's valid tokens distinct rows."""
+    return (
+        rows.reshape(-1, *rows.shape[2:]), page.reshape(-1),
         jnp.broadcast_to(offsets[None], page.shape).reshape(-1),
     )
 
@@ -385,12 +386,18 @@ def _stacked_writes(pool, rows, norms, tables, layers, positions, trig, starts, 
         lead = [g[0] for g in groups.values()]
         main = jnp.stack([tables[i][1] for i in lead])
         page = jnp.where(main_valid[None], main[:, req, logical // span], len(pool))
-        merged = _main_rows(pool, packed, layers, groups, page, offsets)
-        pool = _write_rows(pool, merged, page, offsets)
+        main_rows = _row_writes(
+            _main_rows(pool, packed, layers, groups, page, offsets), page, offsets
+        )
     else:
         main = jnp.stack([t[1] for t in tables])
         page = jnp.where(main_valid[None], main[:, req, logical // span], len(pool))
-        pool = _write_rows(pool, packed, page, offsets)
+        main_rows = _row_writes(packed, page, offsets)
+    # One call for the main rows, the compressed pairs and the ring (`write_step_cache`)
+    # when the ring rows were read before (none of its operands then reads the pool).
+    one_call = envs.VLLM_TPU_MK_ONE_CALL_QSA_WRITE and ring_tags is not None
+    if not one_call:
+        pool = write_main_rows(pool, *main_rows)
 
     raw = jnp.stack([r[2] for r in rows])
     ring_rows = math.ceil(compress_ratio / 8) * 8
@@ -425,13 +432,12 @@ def _stacked_writes(pool, rows, norms, tables, layers, positions, trig, starts, 
         )
     shift = jnp.asarray([lay.compressed_slot * layer_pairs for lay in layers], pair.dtype)
     pair = pair + shift[:, None]
+    pairs = (pair.reshape(-1), write.reshape(-1), mask.reshape(-1, *mask.shape[2:]),
+             vals.reshape(-1, *vals.shape[2:]))
+    ids = jnp.where(jnp.tile(active, L), ids, 0)
+    rings = (ring.reshape(L * nreq, -1), tags.reshape(L * nreq, -1), ids)
+    if one_call:
+        return write_step_cache(pool, main_rows, pairs, rings)
     writer = (write_compressed_pairs_unique if envs.VLLM_TPU_MK_COMPRESSED_UNIQUE_WRITE
               else write_compressed_pairs)
-    pool = writer(
-        pool, pair.reshape(-1), write.reshape(-1), mask.reshape(-1, *mask.shape[2:]),
-        vals.reshape(-1, *vals.shape[2:]),
-    )
-    ids = jnp.where(jnp.tile(active, L), ids, 0)
-    return write_ring_and_tags(
-        pool, ring.reshape(L * nreq, -1), tags.reshape(L * nreq, -1), ids
-    )
+    return write_ring_and_tags(writer(pool, *pairs), *rings)

@@ -178,6 +178,7 @@ if TYPE_CHECKING:
     VLLM_TPU_QSA_COMPRESSED_PAIR_SHIFT: bool = False
     VLLM_TPU_MK_STACKED_QSA_WRITES: bool = False
     VLLM_TPU_MK_COMPRESSED_UNIQUE_WRITE: bool = False
+    VLLM_TPU_MK_ONE_CALL_QSA_WRITE: bool = False
     VLLM_TPU_MK_HC_FP8: bool = False
     VLLM_TPU_MK_DENSE_FP8: bool = False
     VLLM_TPU_MK_ALLOW_FALLBACK: bool = False
@@ -1310,6 +1311,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # kernel step with concurrent DMAs (`write_compressed_pairs_unique`) instead
     # of one ordered grid step per row. Same pool bytes.
     "VLLM_TPU_MK_COMPRESSED_UNIQUE_WRITE": env_bool("VLLM_TPU_MK_COMPRESSED_UNIQUE_WRITE"),
+    # Whole-step stacked QSA writer: the main K/V rows, the compressed-key pairs (the
+    # unique-pair writer's logic) and the ring rows + tags go out in one Pallas call
+    # (`step_cache_write.write_step_cache`), phase after phase. Same pool bytes.
+    "VLLM_TPU_MK_ONE_CALL_QSA_WRITE": env_bool("VLLM_TPU_MK_ONE_CALL_QSA_WRITE"),
     # Whole-step megakernel: the target model's HC mix weights (layers 3..46, HC of
     # the mixer and the MoE) stream as FP8 E4M3 with per-output-column scales. The
     # draft (MTP) and the layers outside the whole-step kernel keep BF16 HC.
