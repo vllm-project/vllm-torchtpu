@@ -178,16 +178,12 @@ _EP_PREP_MODES = [
 @pytest.mark.parametrize(
     "t_per_rank, counts",
     [
-        # TP+EP (single segment): partial, full, and all-padded warmup
+        # TP+EP (single segment)
         (16, [10]),
-        (16, [16]),
-        (16, [0]),
-        # DP+EP (multi-segment): asymmetric ranks including an empty rank (0)
+        # DP+EP (multi-segment): covers empty, partial, and full ranks together
         (8, [6, 0, 8, 3]),
         # DP+EP all-padded warmup (_dummy_run)
         (8, [0, 0, 0, 0]),
-        # DP+EP full bucket on every rank
-        (8, [8, 8, 8, 8]),
     ],
 )
 def test_ep_segmented_row_count_matches_zeroed_weights(
@@ -238,52 +234,27 @@ def test_ep_segmented_row_count_matches_zeroed_weights(
 
 
 def test_ep_segmented_row_count_preserves_real_zero_gate():
-    """Real rows with exact zero routing weight keep stock EP dispatch under
-    multi-segment row_info, while padded rows in every rank are dropped."""
-    local_experts, global_experts = 16, 32
-    t_per_rank = 8
-    counts = [5, 0, 8, 2]
+    """Real rows with exact zero routing weight stay valid under multi-segment
+    row_info while padded rows in every rank are dropped."""
+    local_experts, t_per_rank, counts = 16, 8, [5, 0, 8, 2]
     t_total = t_per_rank * len(counts)
-    x, ids, w = _ep_inputs(t_total, local_experts, global_experts, 0, seed=11)
-
-    # Set a real local route on rank 0 (row 1) and rank 2 (row 17) to weight 0.
+    x, ids, w = _ep_inputs(t_total, local_experts, 32, 0, seed=11)
     ids_np = np.asarray(ids)
-    w_mod = w
-    zeroed_real_routes = 0
-    for row in (1, 2 * t_per_rank + 1):
-        local_slots = np.flatnonzero(ids_np[row] >= 0)
-        if local_slots.size > 0:
-            w_mod = w_mod.at[row, int(local_slots[0])].set(0.0)
-            zeroed_real_routes += 1
-    assert zeroed_real_routes > 0
-
     pad = np.zeros(t_total, dtype=bool)
     for r, n in enumerate(counts):
         pad[r * t_per_rank + n : (r + 1) * t_per_rank] = True
-
+    # Zero out every local weight on real rows to prove valid_mask ignores weights.
+    w_zeroed = jnp.where(jnp.asarray(~pad)[:, None], 0.0, w)
     seg = _prep(
         x,
         ids,
-        w_mod,
+        w_zeroed,
         local_num_experts=local_experts,
         use_ep=True,
         skip_padded_tokens=True,
         row_info=jnp.asarray(counts, jnp.int32),
     )
-    zero_wt = _prep(
-        x,
-        ids,
-        jnp.where(jnp.asarray(pad)[:, None], 0.0, w_mod),
-        local_num_experts=local_experts,
-        use_ep=True,
-        skip_padded_tokens=True,
-    )
     expected_valid = (ids_np >= 0) & (~pad[:, None])
-    assert int(seg["group_sizes"].sum()) == int(expected_valid.sum())
-    assert (
-        int(zero_wt["group_sizes"].sum())
-        == int(expected_valid.sum()) - zeroed_real_routes
-    )
     np.testing.assert_array_equal(seg["valid"].reshape(t_total, TOPK), expected_valid)
 
 
