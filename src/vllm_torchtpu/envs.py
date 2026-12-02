@@ -56,6 +56,7 @@ if TYPE_CHECKING:
     TPU_PREFILL_SPLIT_M_AR_OVERLAP: bool = False
     TPU_PREFILL_SPLIT_M_MIN_ROWS: int = 14336
     TPU_PREFILL_SPLIT_M_FIRST_PCT: int = 50
+    TPU_FP32_PREPROMOTE_NORM_CONV_WEIGHTS: bool = False
     MOE_REQUANTIZE_WEIGHT_DTYPE: str = "float8_e4m3fn"
     MOE_REQUANTIZE_BLOCK_SIZE: int | None = None
     TPU_MOE_REQUANT_CHUNK_BYTES: int = 1 << 30
@@ -675,6 +676,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # 6144/10240 = 60.0 MiB for 48 MiB offload).
     "TPU_PREFILL_SPLIT_M_FIRST_PCT": env_nonnegative_int(
         "TPU_PREFILL_SPLIT_M_FIRST_PCT", 50
+    ),
+    # Opt in to bit-exact load-time FP32 pre-promotion of BF16 RMSNorm,
+    # GemmaRMSNorm (baking 1.0 + weight in FP32 and clearing unit-offset add),
+    # RMSNormGated, and GDN conv1d/dt_bias/A_log weights (~+3.2 MiB/rank on
+    # Qwen3.6-27B TP=2) to eliminate per-step BF16->FP32 weight casts.
+    "TPU_FP32_PREPROMOTE_NORM_CONV_WEIGHTS": env_bool(
+        "TPU_FP32_PREPROMOTE_NORM_CONV_WEIGHTS", default=False
     ),
     # Specify dtype for quantized MoE weights
     "MOE_REQUANTIZE_WEIGHT_DTYPE": lambda: os.getenv(

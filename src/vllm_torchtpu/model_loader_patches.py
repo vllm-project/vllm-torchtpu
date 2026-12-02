@@ -1342,6 +1342,134 @@ def patch_target_fp8_lm_head(
     return patched
 
 
+GEMMA_UNIT_OFFSET_BAKED_ATTR = "_tpu_gemma_unit_offset_baked"
+
+
+def patch_fp32_weight_prepromote(model: torch.nn.Module) -> int:
+    """Pre-promote BF16 norm and GDN conv1d/dt_bias weights to FP32 at load time.
+
+    Bit-exact (0 ULP): for GemmaRMSNorm, bakes 1.0 + weight.float() in FP32,
+    marks the module with GEMMA_UNIT_OFFSET_BAKED_ATTR so fused norm kernels do
+    not double-add 1.0, and binds forward/_forward_method/forward_native to the
+    unit-offset-free vllm.ir RMSNorm path.
+    """
+    if not envs.TPU_FP32_PREPROMOTE_NORM_CONV_WEIGHTS:
+        return 0
+
+    from vllm import ir
+    from vllm.model_executor.layers.layernorm import (
+        GemmaRMSNorm,
+        RMSNorm,
+        RMSNormGated,
+    )
+
+    from vllm_torchtpu.layers.adapter.custom_ops.gdn_attention_op import (
+        VllmGatedDeltaNetAttention,
+    )
+    from vllm_torchtpu.utils import fresh_buffer, synchronize_tensors
+
+    # Skip q_norm/k_norm if an attention module calls a fused kernel that reads
+    # raw .weight directly with an internal norm_beta=1.0 offset.
+    skip_gemma_ids: set[int] = set()
+    for module in model.modules():
+        if getattr(module, "use_fused_qk_norm_rope_gate", False):
+            for attr in ("q_norm", "k_norm"):
+                sub = getattr(module, attr, None)
+                if sub is not None:
+                    skip_gemma_ids.add(id(sub))
+
+    def _make_baked_gemma_forward(mod: typing.Any):
+        def _baked_forward(
+            x: torch.Tensor,
+            residual: torch.Tensor | None = None,
+        ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+            if residual is None:
+                return ir.ops.rms_norm(x, mod.weight, mod.variance_epsilon)
+            return ir.ops.fused_add_rms_norm(
+                x, residual, mod.weight, mod.variance_epsilon
+            )
+
+        return _baked_forward
+
+    gemma_cnt = 0
+    norm_cnt = 0
+    gdn_cnt = 0
+    extra_bytes = 0
+    tpu_tensors: list[torch.Tensor] = []
+
+    def _promote_param(
+        param: typing.Any, *, add_one: bool = False
+    ) -> torch.Tensor | None:
+        nonlocal extra_bytes
+        if (
+            not isinstance(param, torch.Tensor)
+            or param.is_meta
+            or param.dtype != torch.bfloat16
+        ):
+            return None
+        old_bytes = param.numel() * param.element_size()
+        src = param.detach().to(torch.float32)
+        if add_one:
+            src = src + 1.0
+        promoted = fresh_buffer(src)
+        param.data = promoted
+        extra_bytes += promoted.numel() * promoted.element_size() - old_bytes
+        if promoted.device.type == "tpu":
+            tpu_tensors.append(promoted)
+        return promoted
+
+    with torch.no_grad():
+        for module in model.modules():
+            if (
+                isinstance(module, GemmaRMSNorm)
+                and type(module).forward_native is GemmaRMSNorm.forward_native
+                and id(module) not in skip_gemma_ids
+                and not getattr(module, GEMMA_UNIT_OFFSET_BAKED_ATTR, False)
+            ):
+                if (
+                    _promote_param(getattr(module, "weight", None), add_one=True)
+                    is not None
+                ):
+                    mod_any = typing.cast(typing.Any, module)
+                    baked_fn = _make_baked_gemma_forward(mod_any)
+                    setattr(mod_any, GEMMA_UNIT_OFFSET_BAKED_ATTR, True)
+                    mod_any._forward_method = baked_fn
+                    mod_any.forward = baked_fn
+                    mod_any.forward_native = baked_fn
+                    gemma_cnt += 1
+            elif isinstance(module, (RMSNorm, RMSNormGated)):
+                if _promote_param(getattr(module, "weight", None)) is not None:
+                    norm_cnt += 1
+            elif isinstance(module, VllmGatedDeltaNetAttention):
+                conv1d = getattr(module, "conv1d", None)
+                if (
+                    conv1d is not None
+                    and _promote_param(getattr(conv1d, "weight", None)) is not None
+                ):
+                    gdn_cnt += 1
+                for attr in ("dt_bias", "A_log"):
+                    if _promote_param(getattr(module, attr, None)) is not None:
+                        gdn_cnt += 1
+
+    if tpu_tensors:
+        synchronize_tensors(tpu_tensors, wait=True)
+
+    total = gemma_cnt + norm_cnt + gdn_cnt
+    if total > 0:
+        logger.info(
+            "TPU_FP32_PREPROMOTE_NORM_CONV_WEIGHTS=1: promoted %d weight(s) to "
+            "float32 on %s (gemma_baked=%d, rms_norm=%d, gdn_conv_dt=%d, "
+            "delta=+%.2f MiB/rank).",
+            total,
+            type(model).__name__,
+            gemma_cnt,
+            norm_cnt,
+            gdn_cnt,
+            extra_bytes / (1024 * 1024),
+        )
+    return total
+
+
 def patch_attn_out_relayout_tags() -> None:
     """Tag FP8 attention `o_proj` layers after every model's weights load."""
     from vllm.model_executor.model_loader import base_loader
@@ -1366,6 +1494,7 @@ def patch_attn_out_relayout_tags() -> None:
             "the attention-output relayout in bf16.",
             tagged,
         )
+        patch_fp32_weight_prepromote(model)
         patch_fused_fp8_mlp(model)
         patch_target_fp8_lm_head(model, model_config)
         return result

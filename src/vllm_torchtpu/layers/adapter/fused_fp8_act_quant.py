@@ -1238,7 +1238,7 @@ def _is_eligible_fp8_linear(
 
 def _is_eligible_norm(norm: object) -> tuple[bool, bool]:
     if isinstance(norm, GemmaRMSNorm):
-        is_gemma = True
+        is_gemma = not bool(getattr(norm, "_tpu_gemma_unit_offset_baked", False))
     elif isinstance(norm, RMSNorm):
         is_gemma = False
     else:
