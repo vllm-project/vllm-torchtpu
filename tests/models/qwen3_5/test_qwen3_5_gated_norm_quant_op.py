@@ -245,6 +245,10 @@ def test_fused_output_projection_matches_norm_then_linear(make_gdn_attention, ho
     want = attention._apply_output_projection(core, z, core.shape[0])
     gated_norm_quant_op.install(torch.nn.ModuleList([attention]))
     got_3d = attention._apply_output_projection(core, z, core.shape[0])
+    # With 32 value heads (4096 columns) the default tiles at 16 rows or more
+    # never meet the 2D-gate kernel's block rule, so the 2D gate is reshaped
+    # and runs the 3D kernel; test_qwen3_5_gated_norm_quant.py tests the 2D
+    # kernel itself.
     got_2d = attention._apply_output_projection(
         core, z.reshape(core.shape[0], -1), core.shape[0]
     )

@@ -15,6 +15,8 @@
 Pallas interpreter on the host (bit for bit), and compiled on a TPU at the
 Qwen3.5-397B GDN widths and step sizes (within one rounding step)."""
 
+import functools
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -46,6 +48,23 @@ def _inputs(tokens=64, heads=4, dim=128, seed=0):
     return o, z, w
 
 
+def _kernels_traced(monkeypatch):
+    """The names of the kernel bodies the calls that follow trace: ``_kernel``
+    (3D gate) or ``_kernel_2dz`` (2D gate). A 2D gate whose blocks the 2D
+    kernel cannot take is reshaped and runs ``_kernel``, with the same
+    values, so only this tells the two paths apart."""
+    traced = []
+    for name in ("_kernel", "_kernel_2dz"):
+        body = getattr(kernel, name)
+
+        def spy(*args, _name=name, _body=body, **kwargs):
+            traced.append(_name)
+            return _body(*args, **kwargs)
+
+        monkeypatch.setattr(kernel, name, functools.wraps(body)(spy))
+    return traced
+
+
 def _assert_matches_reference(o, z, w, tile):
     q, s = gnq.gated_norm_quant(o, z, w, 1e-6, tile=tile, interpret=True)
     q_ref, s_ref = gnq.reference(o, z, w, 1e-6)
@@ -61,19 +80,43 @@ def test_kernel_matches_the_two_step_path():
 
 
 @pytest.mark.cpu_test
-def test_kernel_2d_z_matches_the_two_step_path():
+def test_kernel_2d_z_matches_the_two_step_path(monkeypatch):
+    traced = _kernels_traced(monkeypatch)
     o, z, w = _inputs(tokens=128, heads=4, dim=128)
     _assert_matches_reference(o, z.reshape(128, -1), w, tile=64)
+    assert set(traced) == {"_kernel_2dz"}
 
 
-# 12, 20, 36, 44 and 52 are not multiples of 8: they are padded to the next
-# multiple of 8 (row_tile) and the padding is dropped from the outputs.
+# 12, 20, 36, 44, 52 and 60 are not multiples of 8: they are padded to the
+# next multiple of 8 (row_tile) and the padding is dropped from the outputs.
+# The 2D gate runs the 2D kernel when its block is a multiple of 32 rows, or
+# the whole padded step and a multiple of 8 rows (12, 20 and 60 rows here: one
+# 16- or 24-row block, or two 32-row blocks over 64 padded rows); otherwise it
+# is reshaped and runs the 3D kernel.
 @pytest.mark.cpu_test
-@pytest.mark.parametrize("tokens", [4, 12, 20, 36, 40, 44, 48, 52, 80])
-def test_row_counts_the_tile_does_not_divide(tokens):
+@pytest.mark.parametrize(
+    "tokens, kernel_2d",
+    [
+        (4, "_kernel"),
+        (12, "_kernel_2dz"),
+        (20, "_kernel_2dz"),
+        (36, "_kernel"),
+        (40, "_kernel"),
+        (44, "_kernel"),
+        (48, "_kernel"),
+        (52, "_kernel"),
+        (60, "_kernel_2dz"),
+        (80, "_kernel"),
+    ],
+)
+def test_row_counts_the_tile_does_not_divide(monkeypatch, tokens, kernel_2d):
+    traced = _kernels_traced(monkeypatch)
     o, z, w = _inputs(tokens=tokens, heads=2)
     _assert_matches_reference(o, z, w, tile=32)
+    assert set(traced) == {"_kernel"}
+    traced.clear()
     _assert_matches_reference(o, z.reshape(tokens, -1), w, tile=32)
+    assert set(traced) == {kernel_2d}
 
 
 @pytest.mark.cpu_test
@@ -96,11 +139,19 @@ def test_default_tile_cap_stays_under_the_vmem_budget(tokens, cols, cap):
 
 
 @pytest.mark.cpu_test
-def test_full_width_2d_z_matches_the_two_step_path():
-    # 64 heads, the width of an unsharded GDN layer; the 2D-z kernel gathers
-    # one strided slice per head.
-    o, z, w = _inputs(tokens=32, heads=64, dim=128)
-    _assert_matches_reference(o, z.reshape(32, -1), w, tile=16)
+@pytest.mark.parametrize(
+    "tokens, kernel_2d", [(16, "_kernel_2dz"), (12, "_kernel_2dz"), (32, "_kernel")]
+)
+def test_full_width_2d_z_matches_the_two_step_path(monkeypatch, tokens, kernel_2d):
+    """64 heads, the width of an unsharded GDN layer, at a 16-row tile. At 16
+    rows (and 12, padded to 16) the block is the whole step and the 2D-gate
+    kernel runs, gathering one strided slice per head out of its scratch. At
+    32 rows the two 16-row blocks are neither a multiple of 32 rows nor the
+    whole step, so the gate is reshaped and the 3D kernel runs."""
+    traced = _kernels_traced(monkeypatch)
+    o, z, w = _inputs(tokens=tokens, heads=64, dim=128)
+    _assert_matches_reference(o, z.reshape(tokens, -1), w, tile=16)
+    assert set(traced) == {kernel_2d}
 
 
 @pytest.mark.cpu_test
@@ -122,6 +173,7 @@ def test_kernel_quantizes_as_the_fp8_linear(monkeypatch, reciprocal, z_2d):
     quantize_block divides by the scale (main's default) and when a model sets
     RECIPROCAL_SCALE."""
     monkeypatch.setattr(quantized_matmul_util, "RECIPROCAL_SCALE", reciprocal)
+    traced = _kernels_traced(monkeypatch)
     o, z, w = _inputs(tokens=64, heads=4, dim=128, seed=5)
     x = o.astype(jnp.float32)
     var = jnp.mean(x * x, axis=-1, keepdims=True)
@@ -131,6 +183,7 @@ def test_kernel_quantizes_as_the_fp8_linear(monkeypatch, reciprocal, z_2d):
     q_want, s_want = linear_common._quantize_rows_jax(y)
     z_in = z.reshape(64, -1) if z_2d else z
     q, s = gnq.gated_norm_quant(o, z_in, w, 1e-6, tile=32, interpret=True)
+    assert set(traced) == {"_kernel_2dz" if z_2d else "_kernel"}
     np.testing.assert_array_equal(np.asarray(s), np.asarray(s_want))
     np.testing.assert_array_equal(
         np.asarray(q, np.float32).reshape(64, -1), np.asarray(q_want, np.float32)
@@ -159,9 +212,11 @@ def test_kernel_and_reference_quantize_with_the_linears_functions(monkeypatch, z
     monkeypatch.setattr(
         kernel, "quantize_tensor", spy("tensor", kernel.quantize_tensor)
     )
+    traced = _kernels_traced(monkeypatch)
     o, z, w = _inputs(tokens=64, heads=4, dim=128, seed=6)
     z_in = z.reshape(64, -1) if z_2d else z
     gnq.gated_norm_quant(o, z_in, w, 1e-6, tile=32, interpret=True)
+    assert set(traced) == {"_kernel_2dz" if z_2d else "_kernel"}
     # The kernel body is traced once; each of its steps calls quantize_block.
     assert calls and set(calls) == {"block"}
     calls.clear()
