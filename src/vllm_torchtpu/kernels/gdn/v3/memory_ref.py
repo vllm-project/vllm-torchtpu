@@ -316,6 +316,50 @@ class In2DBufferedRef(BaseBufferedRef):
 
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True, kw_only=True)
+class Out2DBufferedRef(BaseBufferedRef):
+    """Buffered output ref writing row-aligned 2D [T, D] slices to HBM."""
+
+    row_align: int = dataclasses.field(default=32, metadata=dict(static=True))
+
+    def copy_out(self, dst_ref: jax.Ref, grid_indices: tuple[int | jax.Array]):
+        assert self.sem_sends is not None
+        assert self.window_ref is not None
+        assert self.cfg.seq_tile_size == 1
+        slot = self.current_copy_out_slot
+        sem = self.sem_sends.at[slot]
+        vmem_ref = cast(jax.Ref, self.window_ref.at[slot])
+        p_id = grid_indices[0]
+        r_base = self.metadata_ref.p_id_to_r_base[p_id, 0]
+        dma_size = self.metadata_ref.p_id_to_r_size[p_id, 0]
+        ar = self.row_align
+        r_aligned = (r_base // ar) * ar
+        d_aligned = ((dma_size + ar - 1) // ar) * ar
+        pltpu.make_async_copy(
+            vmem_ref.at[pl.ds(0, d_aligned)],
+            dst_ref.at[pl.ds(r_aligned, d_aligned)],
+            sem,
+        ).start()
+
+    def wait_out(self, dst_ref: jax.Ref, grid_indices: tuple[int | jax.Array]):
+        assert self.sem_sends is not None
+        assert self.window_ref is not None
+        assert self.cfg.seq_tile_size == 1
+        slot = self.current_wait_out_slot
+        sem = self.sem_sends.at[slot]
+        vmem_ref = cast(jax.Ref, self.window_ref.at[slot])
+        p_id = grid_indices[0]
+        dma_size = self.metadata_ref.p_id_to_r_size[p_id, 0]
+        ar = self.row_align
+        d_aligned = ((dma_size + ar - 1) // ar) * ar
+        pltpu.make_async_copy(
+            vmem_ref.at[pl.ds(0, d_aligned)],
+            vmem_ref.at[pl.ds(0, d_aligned)],
+            sem,
+        ).wait()
+
+
+@jax.tree_util.register_dataclass
+@dataclasses.dataclass(frozen=True, kw_only=True)
 class OutBufferedRef(BaseBufferedRef):
     def copy_out(self, dst_ref: jax.Ref, grid_indices: tuple[int | jax.Array]):
         assert self.sem_sends is not None

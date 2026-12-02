@@ -109,6 +109,7 @@ if TYPE_CHECKING:
     TPU_MLA_MASKED_DENSE_MAX_KV_LEN: int | None = None
     VLLM_TPU_MOST_MODEL_LEN: int | None = None
     TPU_GDN_SCHUR_TRI_INV: bool = False
+    TPU_GDN_FUSED_FP8_EPILOGUE: bool = False
     TPU_GDN_PREFILL_CHUNK_SIZE: int | None = None
     TPU_GDN_CONV_QK_PAIR_LAYOUT: bool = False
     TPU_GDN_QKVZ_KERNEL_LAYOUT: bool = False
@@ -503,6 +504,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # upper-triangle gate differences before exp). Default False keeps
     # bit-exact upstream forward substitution.
     "TPU_GDN_SCHUR_TRI_INV": env_bool("TPU_GDN_SCHUR_TRI_INV", default=False),
+    # Opt-in bit-exact fused z-gated RMSNorm + per-token dynamic FP8 activation
+    # quantization epilogue inside the GDN v3 4x64 2-D PER_SEQ super-tile.
+    # Requires TPU_GDN_SCHUR_TRI_INV=1 and raw mixed_qkvz output-proj fusion.
+    "TPU_GDN_FUSED_FP8_EPILOGUE": env_bool("TPU_GDN_FUSED_FP8_EPILOGUE", default=False),
     # Optional static prefill chunk size override for GDN v3 PER_SEQ when
     # TPU_ENABLE_GDN_DYNAMIC_TILING is False (clipped to a power of two <=
     # batch_size). Default None uses the wrapper default (64).

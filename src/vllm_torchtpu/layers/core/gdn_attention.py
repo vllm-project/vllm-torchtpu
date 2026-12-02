@@ -17,6 +17,7 @@ Bridge the torch gdn_attention_core op for gated deltanet attention TPU impl
 """
 
 import functools
+from typing import Any
 
 import jax
 import jax.numpy as jnp
@@ -1072,6 +1073,206 @@ def run_jax_gdn_attention_pooled(
     )
 
     return outputs
+
+
+def run_jax_gdn_attention_pooled_fp8_local(
+    mixed_qkvz: jnp.ndarray,
+    b: jnp.ndarray,
+    a: jnp.ndarray,
+    recurrent_state: jnp.ndarray,
+    conv_weight: jnp.ndarray,
+    conv_bias: jnp.ndarray | None,
+    A_log: jnp.ndarray,
+    dt_bias: jnp.ndarray,
+    query_start_loc: jnp.ndarray,
+    state_indices: jnp.ndarray,
+    distribution: jnp.ndarray,
+    seq_lens: jnp.ndarray,
+    norm_weight: jnp.ndarray,
+    read_offsets: jnp.ndarray | None = None,
+    ckpt_indices: jnp.ndarray | None = None,
+    prefill_ckpt_offsets: jnp.ndarray | None = None,
+    prefill_ckpt_indices: jnp.ndarray | None = None,
+    replay_meta: jnp.ndarray | None = None,
+    must_materialize: jnp.ndarray | None = None,
+    *,
+    n_kq: int,
+    n_v: int,
+    d_k: int,
+    d_v: int,
+    kernel_size: int,
+    pool_block_tokens: int,
+    out_norm_eps: float,
+    fallback_epilogue_fn: Any,
+    recurrent_state_dtype: jnp.dtype = jnp.float32,
+    num_spec_tokens: int = 0,
+) -> tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray]:
+    """Pooled GDN attention with fused z-gated RMSNorm + FP8 activation quant."""
+    pool_shape = recurrent_state.shape
+    pool = _as_logical_block_pool(recurrent_state, pool_block_tokens)
+
+    pool, fp8_out = gdn_v3_wrapper.fused_conv1d_gdn(
+        mixed_qkvz,
+        b,
+        a,
+        pool,
+        conv_weight,
+        conv_bias,
+        A_log,
+        dt_bias,
+        query_start_loc,
+        state_indices,
+        distribution,
+        seq_lens,
+        read_offsets,
+        ckpt_indices,
+        n_kq=n_kq,
+        n_v=n_v,
+        d_k=d_k,
+        d_v=d_v,
+        kernel_size=kernel_size,
+        recurrent_dtype=jnp.dtype(recurrent_state_dtype),
+        conv_dtype=jnp.dtype(jnp.float32),
+        num_spec_tokens=num_spec_tokens,
+        prefill_ckpt_offsets=prefill_ckpt_offsets,
+        prefill_ckpt_indices=prefill_ckpt_indices,
+        replay_meta=replay_meta,
+        must_materialize=must_materialize,
+        out_norm_weight=norm_weight,
+        out_norm_eps=out_norm_eps,
+        fallback_epilogue_fn=fallback_epilogue_fn,
+    )
+    xq, xs = fp8_out
+    return pool.reshape(pool_shape), xq, xs
+
+
+def run_jax_gdn_attention_pooled_fp8(
+    j_mixed_qkvz: jnp.ndarray,
+    j_b: jnp.ndarray,
+    j_a: jnp.ndarray,
+    recurrent_state: jnp.ndarray,
+    j_conv_weight: jnp.ndarray,
+    j_conv_bias: jnp.ndarray | None,
+    j_A_log: jnp.ndarray,
+    j_dt_bias: jnp.ndarray,
+    state_indices: jnp.ndarray,
+    query_start_loc: jnp.ndarray,
+    distribution: jnp.ndarray,
+    seq_lens: jnp.ndarray,
+    j_norm_weight: jnp.ndarray,
+    slot_read_offsets: jnp.ndarray | None = None,
+    ckpt_indices: jnp.ndarray | None = None,
+    *,
+    n_kq: int,
+    n_v: int,
+    d_k: int,
+    d_v: int,
+    kernel_size: int,
+    pool_block_tokens: int,
+    out_norm_eps: float,
+    fallback_epilogue_fn: Any,
+    mesh: jax.sharding.Mesh,
+    recurrent_state_dtype: jnp.dtype = jnp.float32,
+    num_spec_tokens: int = 0,
+    prefill_ckpt_offsets: jnp.ndarray | None = None,
+    prefill_ckpt_indices: jnp.ndarray | None = None,
+    slot_replay_meta: jnp.ndarray | None = None,
+    must_materialize: jnp.ndarray | None = None,
+) -> tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray]:
+    """Runs rank-local pooled GDN attention returning (pool, xq_fp8, xs_f32)."""
+    tp_size = get_mesh_shape_product(mesh, "model")
+    assert tp_size == 1, (
+        f"run_jax_gdn_attention_pooled_fp8 requires rank-local mesh (tp_size=1), "
+        f"got tp_size={tp_size}."
+    )
+    pool_spec = P(*([None] * recurrent_state.ndim))
+    in_specs = (
+        P(None, "model"),
+        P(None, "model"),
+        P(None, "model"),
+        pool_spec,
+        P("model", None, None),
+        P("model") if j_conv_bias is not None else None,
+        P("model"),
+        P("model"),
+        P(None),
+        P(None),
+        P(None),
+        P(None),
+        P(None),
+    )
+    extra_args: tuple = ()
+    if slot_read_offsets is not None:
+        extra_args = extra_args + (slot_read_offsets[state_indices],)
+        in_specs = in_specs + (P(None),)
+    if ckpt_indices is not None:
+        assert slot_read_offsets is not None, (
+            "ckpt_indices selects a checkpoint per sequence, which needs "
+            "slot_read_offsets to say which one"
+        )
+        extra_args = extra_args + (ckpt_indices,)
+        in_specs = in_specs + (P(None, None),)
+    if prefill_ckpt_offsets is not None:
+        assert prefill_ckpt_indices is not None
+        while len(extra_args) < 2:
+            extra_args = extra_args + (None,)
+            in_specs = in_specs + (None,)
+        extra_args = extra_args + (prefill_ckpt_offsets, prefill_ckpt_indices)
+        in_specs = in_specs + (P(None), P(None))
+    if slot_replay_meta is not None:
+        assert must_materialize is not None, (
+            "slot_replay_meta requires must_materialize"
+        )
+        while len(extra_args) < 4:
+            extra_args = extra_args + (None,)
+            in_specs = in_specs + (None,)
+        extra_args = extra_args + (
+            slot_replay_meta[state_indices],
+            must_materialize,
+        )
+        in_specs = in_specs + (P(None), P(None))
+
+    out_specs = (
+        pool_spec,
+        P(None, "model"),
+        P(None),
+    )
+    p_local = functools.partial(
+        run_jax_gdn_attention_pooled_fp8_local,
+        n_kq=n_kq,
+        n_v=n_v,
+        d_k=d_k,
+        d_v=d_v,
+        kernel_size=kernel_size,
+        pool_block_tokens=pool_block_tokens,
+        out_norm_eps=out_norm_eps,
+        fallback_epilogue_fn=fallback_epilogue_fn,
+        num_spec_tokens=num_spec_tokens,
+        recurrent_state_dtype=recurrent_state_dtype,
+    )
+    mapped_fn = jax.shard_map(
+        p_local,
+        mesh=mesh,
+        in_specs=in_specs,
+        out_specs=out_specs,
+        check_vma=False,
+    )
+    return mapped_fn(
+        j_mixed_qkvz,
+        j_b,
+        j_a,
+        recurrent_state,
+        j_conv_weight,
+        j_conv_bias,
+        j_A_log,
+        j_dt_bias,
+        query_start_loc,
+        state_indices,
+        distribution,
+        seq_lens,
+        j_norm_weight,
+        *extra_args,
+    )
 
 
 def run_jax_gdn_attention_pooled_pcp_prefill_projection(

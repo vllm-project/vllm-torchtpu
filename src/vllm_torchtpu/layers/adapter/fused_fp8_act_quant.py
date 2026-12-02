@@ -1661,12 +1661,49 @@ def _wrap_gdn_output_proj(attn: torch.nn.Module, min_rows: int) -> bool:
     fp8_dot_op = _get_fp8_dot_op()
     split_out_slot: list[Any] = [None]
     split_in_slot: list[Any] = [None]
+    fp8_epi_slot: list[Any] | None = None
+    if envs.TPU_GDN_FUSED_FP8_EPILOGUE and not envs.TPU_GDN_SCHUR_TRI_INV:
+        logger.warning_once(
+            "Ignoring TPU_GDN_FUSED_FP8_EPILOGUE=1 because "
+            "TPU_GDN_SCHUR_TRI_INV is not enabled."
+        )
+    elif (
+        envs.TPU_GDN_FUSED_FP8_EPILOGUE
+        and can_raw_qkvz
+        and rmsnorm_gated_3d_op is not None
+        and getattr(attn_m, "conv_kernel_size", None) == 4
+        and getattr(attn_m, "_gdn_pooled_fp8_op", None) is not None
+        and nw.dtype in (torch.bfloat16, torch.float32)
+    ):
+        fp8_epi_slot = [None]
 
     def _fused_apply_output_projection(
         core_attn_out: torch.Tensor,
         z: torch.Tensor,
         num_tokens: int,
     ) -> torch.Tensor:
+        pre_fp8 = fp8_epi_slot[0] if fp8_epi_slot is not None else None
+        if pre_fp8 is not None and core_attn_out is pre_fp8[0]:
+            xq, xs = pre_fp8
+            if (
+                split_out_slot[0] is not None
+                and reduce_results
+                and num_tokens % 1024 == 0
+            ):
+                half = num_tokens // 2
+                o0 = fp8_dot_op(
+                    xq[:half], xs[:half], out_proj_m.weight, out_proj_m.weight_scale
+                )
+                a0 = tensor_model_parallel_all_reduce(o0)
+                o1 = fp8_dot_op(
+                    xq[half:], xs[half:], out_proj_m.weight, out_proj_m.weight_scale
+                )
+                split_out_slot[0] = (a0, o1)
+                return a0
+            out = fp8_dot_op(xq, xs, out_proj_m.weight, out_proj_m.weight_scale)
+            if reduce_results:
+                out = tensor_model_parallel_all_reduce(out)
+            return out
         is_raw_qkvz = (
             can_raw_qkvz
             and isinstance(num_tokens, int)
@@ -1794,6 +1831,10 @@ def _wrap_gdn_output_proj(attn: torch.nn.Module, min_rows: int) -> bool:
     attn_m._tpu_fused_gdn_qkvz_3d_enabled = can_raw_qkvz
     attn_m._tpu_split_m_out_slot = split_out_slot
     attn_m._tpu_split_m_in_slot = split_in_slot
+    attn_m._tpu_gdn_fp8_epi_slot = fp8_epi_slot
+    attn_m._tpu_gdn_fp8_epi_qkvz_dim = (
+        expected_qkvz_dim if fp8_epi_slot is not None else 0
+    )
     attn_m._tpu_split_m_out_ready = bool(
         can_raw_qkvz and rmsnorm_gated_3d_op is not None and reduce_results
     )

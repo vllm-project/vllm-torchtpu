@@ -14,6 +14,7 @@
 
 import dataclasses
 import functools
+import itertools
 from typing import TYPE_CHECKING, Any, Protocol, cast
 
 import jax
@@ -62,6 +63,7 @@ from vllm_torchtpu.layers.core.gdn_attention import (
     run_jax_gdn_attention,
     run_jax_gdn_attention_pcp_tp_prefill,
     run_jax_gdn_attention_pooled,
+    run_jax_gdn_attention_pooled_fp8,
     run_jax_gdn_attention_pooled_pcp_prefill_projection,
 )
 from vllm_torchtpu.layers.core.sequence_layout import (
@@ -94,6 +96,92 @@ if TYPE_CHECKING:
 
 
 logger = init_logger(__name__)
+
+
+_shared_gdn_fp8_ops: dict[tuple[Any, ...], Any] = {}
+_shared_gdn_fp8_op_ids = itertools.count()
+
+
+def _gdn_fp8_fallback_epilogue(
+    out_2d: jax.Array,
+    qkvz: jax.Array,
+    norm_weight: jax.Array,
+    *,
+    eps: float,
+    z_offset: int,
+) -> tuple[jax.Array, jax.Array]:
+    from vllm_torchtpu.layers.adapter.fused_fp8_act_quant import (
+        _rmsnorm_gated_3d_raw_z_jax,
+    )
+
+    return _rmsnorm_gated_3d_raw_z_jax(out_2d, qkvz, norm_weight, eps, z_offset)
+
+
+def gdn_attention_pooled_fp8_core_tpu(
+    mixed_qkvz: jax.Array,
+    b: jax.Array,
+    a: jax.Array,
+    recurrent_state: jax.Array,
+    conv_weight: jax.Array,
+    conv_bias: jax.Array | None,
+    A_log: jax.Array,
+    dt_bias: jax.Array,
+    state_indices: jax.Array,
+    query_start_loc: jax.Array,
+    distribution: jax.Array,
+    seq_lens: jax.Array,
+    norm_weight: jax.Array,
+    slot_read_offsets: jax.Array | None = None,
+    ckpt_indices: jax.Array | None = None,
+    prefill_ckpt_offsets: jax.Array | None = None,
+    prefill_ckpt_indices: jax.Array | None = None,
+    slot_replay_meta: jax.Array | None = None,
+    must_materialize: jax.Array | None = None,
+    *,
+    mesh: jax.sharding.Mesh,
+    n_kq: int,
+    n_v: int,
+    d_k: int,
+    d_v: int,
+    kernel_size: int,
+    pool_block_tokens: int,
+    out_norm_eps: float,
+    fallback_epilogue_fn: Any,
+    recurrent_state_dtype: jnp.dtype,
+    num_spec_tokens: int = 0,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    return run_jax_gdn_attention_pooled_fp8(
+        mixed_qkvz,
+        b,
+        a,
+        recurrent_state,
+        conv_weight,
+        conv_bias,
+        A_log,
+        dt_bias,
+        state_indices,
+        query_start_loc,
+        distribution,
+        seq_lens,
+        norm_weight,
+        slot_read_offsets,
+        ckpt_indices,
+        prefill_ckpt_offsets=prefill_ckpt_offsets,
+        prefill_ckpt_indices=prefill_ckpt_indices,
+        slot_replay_meta=slot_replay_meta,
+        must_materialize=must_materialize,
+        n_kq=n_kq,
+        n_v=n_v,
+        d_k=d_k,
+        d_v=d_v,
+        kernel_size=kernel_size,
+        pool_block_tokens=pool_block_tokens,
+        out_norm_eps=out_norm_eps,
+        fallback_epilogue_fn=fallback_epilogue_fn,
+        recurrent_state_dtype=recurrent_state_dtype,
+        mesh=mesh,
+        num_spec_tokens=num_spec_tokens,
+    )
 
 
 def _to_jax_ssm_state_dtype(dtype: torch.dtype) -> jnp.dtype:
@@ -380,6 +468,20 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
         )
         self.gdn_op = self._build_gdn_op()
         self.gdn_pooled_op = self._build_pooled_gdn_op(block_major=self._bm_kernel)
+        self._gdn_pooled_fp8_op = None
+        if (
+            envs.TPU_GDN_FUSED_FP8_EPILOGUE
+            and envs.TPU_GDN_SCHUR_TRI_INV
+            and self.conv_kernel_size == 4
+            and hasattr(self, "norm")
+            and hasattr(self.norm, "eps")
+        ):
+            self._get_pooled_gdn_fp8_op(
+                eps=float(self.norm.eps),
+                z_offset=self.tp_head_geometry.local_conv_dim(
+                    self.head_k_dim, self.head_v_dim
+                ),
+            )
         pcp_enabled = self._pcp_streaming_enabled()
         self._pcp_streaming_configured = pcp_enabled
         self._keep_qkvz_layout(pcp_enabled)
@@ -827,6 +929,146 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
             donate_argnums=(3,),
         )
 
+    def _get_pooled_gdn_fp8_op(
+        self,
+        *,
+        eps: float,
+        z_offset: int,
+    ):
+        cached = getattr(self, "_gdn_pooled_fp8_op", None)
+        if cached is not None:
+            return cached
+        block_major = self._bm_kernel
+        vllm_context = get_vllm_model_wrapper_context()
+        local_num_v_heads = self.num_v_heads // self.tp_size
+        vllm_config = cast(VllmConfig, vllm_context.vllm_config)
+        mesh = vllm_context.mesh
+        n_kq = self.tp_head_geometry.local_num_kq_heads
+        d_k = self.head_k_dim
+        d_v = self.head_v_dim
+        v_dim = local_num_v_heads * d_v
+        kernel_size = self.conv_kernel_size
+        recurrent_state_dtype = _to_jax_ssm_state_dtype(self.get_state_dtype()[1])
+        num_spec_tokens = self.num_spec
+        fallback_fn = functools.partial(
+            _gdn_fp8_fallback_epilogue, eps=eps, z_offset=z_offset
+        )
+
+        # Keep norm_weight after all per-sequence metadata args so FX lifts
+        # metadata placeholders before norm.weight (matching unfused buckets),
+        # while keeping every None-able operand after donate_argnums=(3,).
+        def wrapped_fn(
+            mixed_qkvz: jax.Array,
+            b: jax.Array,
+            a: jax.Array,
+            recurrent_state: jax.Array,
+            conv_weight: jax.Array,
+            conv_bias: jax.Array | None,
+            A_log: jax.Array,
+            dt_bias: jax.Array,
+            state_indices: jax.Array,
+            query_start_loc: jax.Array,
+            distribution: jax.Array,
+            seq_lens: jax.Array,
+            slot_read_offsets: jax.Array | None,
+            ckpt_indices: jax.Array | None,
+            prefill_ckpt_offsets: jax.Array | None,
+            prefill_ckpt_indices: jax.Array | None,
+            slot_replay_meta: jax.Array | None,
+            must_materialize: jax.Array | None,
+            norm_weight: jax.Array,
+        ) -> tuple[jax.Array, jax.Array, jax.Array]:
+            pool = kernel_view(recurrent_state) if block_major else recurrent_state
+            new_pool, xq, xs = gdn_attention_pooled_fp8_core_tpu(
+                mixed_qkvz,
+                b,
+                a,
+                pool,
+                conv_weight,
+                conv_bias,
+                A_log,
+                dt_bias,
+                state_indices,
+                query_start_loc,
+                distribution,
+                seq_lens,
+                norm_weight,
+                slot_read_offsets,
+                ckpt_indices,
+                prefill_ckpt_offsets,
+                prefill_ckpt_indices,
+                None if block_major else slot_replay_meta,
+                None if block_major else must_materialize,
+                mesh=mesh,
+                n_kq=n_kq,
+                n_v=local_num_v_heads,
+                d_k=d_k,
+                d_v=d_v,
+                kernel_size=kernel_size,
+                pool_block_tokens=vllm_config.cache_config.block_size,
+                out_norm_eps=eps,
+                fallback_epilogue_fn=fallback_fn,
+                recurrent_state_dtype=recurrent_state_dtype,
+                num_spec_tokens=num_spec_tokens,
+            )
+            if block_major:
+                new_pool = new_pool.reshape(recurrent_state.shape)
+            return new_pool, xq, xs
+
+        op_prefix = (
+            "gdn_attention_pooled_fp8_bm" if block_major else "gdn_attention_pooled_fp8"
+        )
+        cache_key = (
+            op_prefix,
+            id(mesh),
+            id(vllm_config),
+            n_kq,
+            local_num_v_heads,
+            d_k,
+            d_v,
+            kernel_size,
+            recurrent_state_dtype,
+            num_spec_tokens,
+            eps,
+            z_offset,
+            envs.TPU_GDN_SPEC_DEFERRED_REPLAY,
+            envs.TPU_GDN_SCHUR_TRI_INV,
+        )
+        jax_op = _shared_gdn_fp8_ops.get(cache_key)
+        if jax_op is None:
+            op_name = f"pallas::{op_prefix}_{next(_shared_gdn_fp8_op_ids)}"
+            jax_op = pallas.jax_op(op_name, wrapped_fn, donate_argnums=(3,))
+
+            def _fake_gdn_fp8(
+                *args: Any, **_kwargs: Any
+            ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+                first_tensor = cast(torch.Tensor, args[0])
+                num_tokens = first_tensor.size(0)
+                return (
+                    torch.empty_like(cast(torch.Tensor, args[3])),
+                    torch.empty(
+                        (num_tokens, v_dim),
+                        dtype=torch.float8_e4m3fn,
+                        device=first_tensor.device,
+                    ),
+                    torch.empty(
+                        (num_tokens,),
+                        dtype=torch.float32,
+                        device=first_tensor.device,
+                    ),
+                )
+
+            jax_op.register_fake(_fake_gdn_fp8)
+            _shared_gdn_fp8_ops[cache_key] = jax_op
+
+        def _fp8_op_impl(*args: Any) -> tuple[torch.Tensor, torch.Tensor]:
+            new_pool, xq, xs = jax_op(*args)
+            cast(torch.Tensor, args[3]).copy_(new_pool)
+            return xq, xs
+
+        self._gdn_pooled_fp8_op = _fp8_op_impl
+        return _fp8_op_impl
+
     def _build_pooled_pcp_gdn_op(self, *, block_major: bool = False):
         vllm_context = get_vllm_model_wrapper_context()
         local_num_v_heads = self.num_v_heads // self.tp_size
@@ -1227,6 +1469,48 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
                     if slot_replay_meta is not None
                     else ()
                 )
+                fp8_slot = getattr(self, "_tpu_gdn_fp8_epi_slot", None)
+                fp8_op = getattr(self, "_gdn_pooled_fp8_op", None)
+                fp8_qkvz_dim = getattr(self, "_tpu_gdn_fp8_epi_qkvz_dim", 0)
+                if (
+                    fp8_slot is not None
+                    and fp8_op is not None
+                    and isinstance(num_tokens, int)
+                    and num_tokens >= 1024
+                    and num_tokens % 256 == 0
+                    and z is mixed_qkv
+                    and mixed_qkv.ndim == 2
+                    and mixed_qkv.shape[1] == fp8_qkvz_dim
+                    and mixed_qkv.dtype == torch.bfloat16
+                    and b.dtype == torch.bfloat16
+                    and a.dtype == torch.bfloat16
+                ):
+                    xq, xs = fp8_op(
+                        mixed_qkv,
+                        b,
+                        a,
+                        recurrent_state,
+                        self.conv1d.weight,
+                        self.conv1d.bias,
+                        self.A_log,
+                        self.dt_bias,
+                        state_indices,
+                        query_start_loc,
+                        request_distribution,
+                        seq_lens,
+                        slot_read_offsets,
+                        ckpt_indices,
+                        prefill_ckpt_offsets,
+                        prefill_ckpt_indices,
+                        slot_replay_meta,
+                        must_materialize if slot_replay_meta is not None else None,
+                        self.norm.weight,
+                    )
+                    fp8_slot[0] = (xq, xs)
+                    try:
+                        return self._apply_output_projection(xq, z, num_tokens)
+                    finally:
+                        fp8_slot[0] = None
                 core_attn_out = self.gdn_pooled_op(
                     mixed_qkv,
                     b,

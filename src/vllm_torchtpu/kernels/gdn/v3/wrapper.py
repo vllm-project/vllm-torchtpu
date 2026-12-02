@@ -391,6 +391,411 @@ def _run_2d_per_seq_super_tile(
     carry_conv_scratch_ref[...] = conv_state_out_slot_ref[:, 0].astype(jnp.float32)
 
 
+_FP8_E4M3_MAX = float(jnp.finfo(jnp.float8_e4m3fn).max)
+_INV_FP8_E4M3_MAX = 1.0 / _FP8_E4M3_MAX
+
+
+def _rmsnorm_gated_fp8_epilogue_sub(
+    out_h: jax.Array,
+    z_bf16: jax.Array,
+    norm_w_2d: jax.Array,
+    eps: float,
+    rsz_sub: jax.Array,
+    n_v: int,
+    d_v: int,
+) -> tuple[jax.Array, jax.Array]:
+    """Bit-exact z-gated RMSNorm + per-token dynamic FP8 quant for one sub-chunk."""
+    n_rows = z_bf16.shape[0]
+    inv_d = 1.0 / float(d_v)
+    zf = z_bf16.astype(jnp.float32)
+    sz = zf * jax.nn.sigmoid(zf)
+    y_list = []
+    amax = jnp.zeros((n_rows, 1), jnp.float32)
+    for h in range(n_v):
+        xf = out_h[h].astype(jnp.bfloat16).astype(jnp.float32)
+        msq = jnp.sum(xf * xf, axis=-1, keepdims=True) * inv_d
+        s = h * d_v
+        yh = (xf * jax.lax.rsqrt(msq + eps) * norm_w_2d * sz[:, s : s + d_v]).astype(
+            jnp.bfloat16
+        )
+        amax = jnp.maximum(
+            amax, jnp.max(jnp.abs(yh.astype(jnp.float32)), axis=-1, keepdims=True)
+        )
+        y_list.append(yh)
+    iota = jax.lax.broadcasted_iota(jnp.int32, (n_rows, 1), 0)
+    valid = iota < rsz_sub
+    sc = jnp.where(valid, amax * _INV_FP8_E4M3_MAX, 0.0)
+    sc = jnp.where(sc == 0.0, 1.0, sc)
+    y_2d = jnp.where(valid, jnp.concatenate(y_list, axis=-1).astype(jnp.float32), 0.0)
+    xq = jnp.clip(y_2d / sc, -_FP8_E4M3_MAX, _FP8_E4M3_MAX).astype(jnp.float8_e4m3fn)
+    return xq, sc
+
+
+def _run_2d_per_seq_super_tile_fp8_epi(
+    qkv_slot_ref: jax.Ref,
+    b_slot_ref: jax.Ref,
+    a_slot_ref: jax.Ref,
+    conv_state_in_slot_ref: jax.Ref,
+    recurrent_in_slot_ref: jax.Ref,
+    xq_slot_ref: jax.Ref,
+    sc_slot_ref: jax.Ref,
+    conv_state_out_slot_ref: jax.Ref,
+    recurrent_out_slot_ref: jax.Ref,
+    metadata_ref: memory_ref.MetadataRef,
+    weights_ref: memory_ref.WeightRefs,
+    norm_weight_ref: jax.Ref,
+    carry_conv_scratch_ref: jax.Ref,
+    carry_recurrent_scratch_ref: jax.Ref,
+    *,
+    cfg: config.GDNConfig,
+    neg_exp_a_log: jax.Array,
+    dt_bias_v: jax.Array,
+    out_norm_eps: float,
+    num_lanes: int,
+):
+    """Super-tiled 2D PER_SEQ body with fused bit-exact RMSNormGated + FP8 quant."""
+    p_id = pl.program_id(0)
+    tile_rows = cfg.chunk_size
+    c_sz = cfg.sub_chunk_size
+    sub_chunks = tile_rows // c_sz
+    prev_k = cfg.prev_kernel_size
+    dim = cfg.dim_size
+    v_dim = cfg.v_dim_size
+
+    real_sizes, prev_conv, prev_recurrent = vmem_ldst.load_and_select_states(
+        metadata_ref=metadata_ref,
+        p_id=p_id,
+        conv_state_in_slot_ref=conv_state_in_slot_ref,
+        recurrent_in_slot_ref=recurrent_in_slot_ref,
+        carry_conv_scratch_ref=carry_conv_scratch_ref,
+        carry_recurrent_scratch_ref=carry_recurrent_scratch_ref,
+        cfg=cfg,
+    )
+    real_size = real_sizes[0]
+    conv_weight_2d = weights_ref.conv.weight[:, 0, :].astype(jnp.float32)
+    conv_bias = (
+        weights_ref.conv.bias[...].astype(jnp.float32)
+        if weights_ref.conv.bias is not None
+        else None
+    )
+    norm_w_2d = norm_weight_ref[...].astype(jnp.float32).reshape(1, cfg.v_head_dim)
+
+    qkv_silu = _conv1d_roll_2d_k4(
+        qkv_slot_ref[:, :dim], prev_conv[0], conv_weight_2d, conv_bias
+    )
+    b_all = b_slot_ref[...].astype(jnp.float32)
+    a_all = a_slot_ref[...].astype(jnp.float32)
+
+    state_cur = prev_recurrent[0]
+    for sc_i in range(sub_chunks):
+        r0 = sc_i * c_sz
+        r1 = r0 + c_sz
+        rsz_i = jnp.clip(real_size - r0, 0, c_sz)
+        out_h, state_cur = _gdn_schur_sub_chunk_tpu(
+            qkv_silu[r0:r1],
+            b_all[r0:r1],
+            a_all[r0:r1],
+            rsz_i,
+            state_cur,
+            neg_exp_a_log,
+            dt_bias_v,
+            cfg,
+        )
+        xq, sc_col = _rmsnorm_gated_fp8_epilogue_sub(
+            out_h,
+            qkv_slot_ref[r0:r1, dim : dim + v_dim],
+            norm_w_2d,
+            out_norm_eps,
+            rsz_i,
+            cfg.num_v_heads,
+            cfg.v_head_dim,
+        )
+        xq_slot_ref[r0:r1] = xq
+        sc_slot_ref[r0:r1] = jnp.broadcast_to(sc_col, (c_sz, num_lanes))
+
+    carry_recurrent_scratch_ref[0] = state_cur
+    recurrent_out_slot_ref[0, 0] = pltpu.bitcast(
+        state_cur.astype(cfg.dtypes.recurrent_state), jnp.uint32
+    )
+
+    tail8 = qkv_slot_ref[tile_rows - 8 : tile_rows, :dim].astype(jnp.float32)
+    new_conv = jnp.stack(
+        [tail8[8 - prev_k + j : 9 - prev_k + j] for j in range(prev_k)], axis=0
+    )[None]
+    conv_state_out_slot_ref[...] = new_conv[:, None].astype(
+        conv_state_out_slot_ref.dtype
+    )
+
+    @pl.when(real_size < tile_rows)
+    def _update_tail_conv():
+        prev_conv_2d = jnp.concatenate(
+            [carry_conv_scratch_ref[0, k] for k in range(prev_k)], axis=0
+        )
+        buf = jnp.concatenate(
+            [prev_conv_2d, qkv_slot_ref[:, :dim].astype(jnp.float32)], axis=0
+        )
+        total_rows = prev_k + tile_rows
+        pad_rows = (8 - (total_rows % 8)) % 8
+        buf_p = jnp.pad(buf, ((0, pad_rows), (0, 0))) if pad_rows > 0 else buf
+        iota_t = jax.lax.broadcasted_iota(jnp.int32, (total_rows + pad_rows, dim), 0)
+        rows = [
+            jnp.sum(
+                jnp.where(iota_t == real_size + j, buf_p, 0.0),
+                axis=0,
+                keepdims=True,
+            )
+            for j in range(prev_k)
+        ]
+        tail_conv = jnp.stack(rows, axis=0)[None]
+        conv_state_out_slot_ref[...] = tail_conv[:, None].astype(
+            conv_state_out_slot_ref.dtype
+        )
+
+    carry_conv_scratch_ref[...] = conv_state_out_slot_ref[:, 0].astype(jnp.float32)
+
+
+def outer_kernel_fp8_epi(
+    metadata_ref: memory_ref.MetadataRef,
+    qkv_ref: jax.Array,
+    b_ref: jax.Array,
+    a_ref: jax.Array,
+    states_ref: jax.Array | tuple[jax.Array, jax.Array],
+    weights_ref: memory_ref.WeightRefs,
+    norm_weight_ref: jax.Array,
+    xq_ref: jax.Array,
+    sc_ref: jax.Array,
+    states_out_ref: jax.Array | tuple[jax.Array, jax.Array],
+    carry_conv_scratch_ref: jax.Array,
+    carry_recurrent_scratch_ref: jax.Array,
+    *,
+    cfg: config.GDNConfig,
+    out_norm_eps: float,
+    num_lanes: int,
+    zero_tail_rows: bool = True,
+):
+    """Pallas outer kernel for 2D PER_SEQ super-tile with fused FP8 epilogue."""
+    if cfg.is_shared:
+        assert not isinstance(states_ref, tuple)
+        assert not isinstance(states_out_ref, tuple)
+        conv_state_ref = recurrent_state_ref = states_ref
+        conv_state_out_ref = recurrent_state_out_ref = states_out_ref
+    else:
+        assert len(states_ref) == 2
+        assert len(states_out_ref) == 2
+        conv_state_ref, recurrent_state_ref = states_ref
+        conv_state_out_ref, recurrent_state_out_ref = states_out_ref
+
+    tile_rows = cfg.chunk_size
+    v_dim = cfg.v_dim_size
+    in_cols = cfg.dim_size + v_dim
+    row_align = 32
+    pipeline_mode = pl.Buffered(buffer_count=cfg.num_buffers, use_lookahead=False)
+    block_spec_partial = functools.partial(
+        pl.BlockSpec,
+        memory_space=pltpu.VMEM,
+        index_map=lambda i: (i,),
+        pipeline_mode=pipeline_mode,
+    )
+    in_partial = functools.partial(
+        memory_ref.In2DBufferedRef.input,
+        buffer_count=pipeline_mode.buffer_count,
+        use_lookahead=pipeline_mode.use_lookahead,
+        cfg=cfg,
+        metadata_ref=metadata_ref,
+        row_align=row_align,
+    )
+    qkv_alloc = in_partial(
+        spec=block_spec_partial(block_shape=(tile_rows, in_cols)),
+        dtype_or_type=qkv_ref,
+    )
+    b_alloc = in_partial(
+        spec=block_spec_partial(block_shape=(tile_rows, cfg.aligned_num_v_heads)),
+        dtype_or_type=b_ref,
+    )
+    a_alloc = in_partial(
+        spec=block_spec_partial(block_shape=(tile_rows, cfg.aligned_gate_dim)),
+        dtype_or_type=a_ref,
+    )
+    xq_alloc = memory_ref.Out2DBufferedRef.output(
+        spec=block_spec_partial(block_shape=(tile_rows, v_dim)),
+        dtype_or_type=jnp.float8_e4m3fn,
+        buffer_count=pipeline_mode.buffer_count,
+        use_lookahead=pipeline_mode.use_lookahead,
+        cfg=cfg,
+        metadata_ref=metadata_ref,
+        row_align=row_align,
+    )
+    sc_alloc = memory_ref.Out2DBufferedRef.output(
+        spec=block_spec_partial(block_shape=(tile_rows, num_lanes)),
+        dtype_or_type=jnp.float32,
+        buffer_count=pipeline_mode.buffer_count,
+        use_lookahead=pipeline_mode.use_lookahead,
+        cfg=cfg,
+        metadata_ref=metadata_ref,
+        row_align=row_align,
+    )
+
+    conv_shape = (cfg.prev_kernel_size, 1, cfg.dim_size)
+    packing = 4 // jnp.dtype(cfg.dtypes.recurrent_state).itemsize
+    recurrent_shape = (
+        cfg.num_v_heads,
+        cfg.kq_head_dim // packing,
+        cfg.v_head_dim,
+    )
+    state_in_partial = functools.partial(
+        memory_ref.StateInBufferedRef.input,
+        buffer_count=pipeline_mode.buffer_count,
+        use_lookahead=pipeline_mode.use_lookahead,
+        cfg=cfg,
+        metadata_ref=metadata_ref,
+    )
+    state_out_partial = functools.partial(
+        memory_ref.StateOutBufferedRef.output,
+        buffer_count=pipeline_mode.buffer_count,
+        use_lookahead=pipeline_mode.use_lookahead,
+        cfg=cfg,
+        metadata_ref=metadata_ref,
+    )
+    conv_in_alloc = state_in_partial(
+        spec=block_spec_partial(block_shape=(1, 1, *conv_shape)),
+        dtype_or_type=cfg.dtypes.conv_state,
+        offset=cfg.conv_hbm_offset,
+    )
+    recurrent_in_alloc = state_in_partial(
+        spec=block_spec_partial(block_shape=(1, 1, *recurrent_shape)),
+        dtype_or_type=jnp.uint32,
+        offset=cfg.recurrent_hbm_offset,
+    )
+    conv_out_alloc = state_out_partial(
+        spec=block_spec_partial(block_shape=(1, 1, *conv_shape)),
+        dtype_or_type=cfg.dtypes.conv_state,
+        offset=cfg.conv_hbm_offset,
+    )
+    recurrent_out_alloc = state_out_partial(
+        spec=block_spec_partial(block_shape=(1, 1, *recurrent_shape)),
+        dtype_or_type=jnp.uint32,
+        offset=cfg.recurrent_hbm_offset,
+    )
+
+    pad_v = cfg.aligned_num_v_heads - cfg.num_v_heads
+    a_log_p = jnp.pad(weights_ref.gdn.a_log[...], ((0, pad_v))).reshape(
+        1, 1, cfg.aligned_num_v_heads
+    )
+    neg_exp_a_log = -jnp.exp(a_log_p.astype(jnp.float32))
+    dt_bias_v = (
+        jnp.pad(weights_ref.gdn.dt_bias[...], ((0, pad_v)))
+        .reshape(1, 1, cfg.aligned_num_v_heads)
+        .astype(jnp.float32)
+    )
+    body = functools.partial(
+        _run_2d_per_seq_super_tile_fp8_epi,
+        cfg=cfg,
+        neg_exp_a_log=neg_exp_a_log,
+        dt_bias_v=dt_bias_v,
+        out_norm_eps=out_norm_eps,
+        num_lanes=num_lanes,
+    )
+    num_tiles = metadata_ref.num_tiles[...]
+    scratches = (
+        metadata_ref,
+        weights_ref,
+        norm_weight_ref,
+        carry_conv_scratch_ref,
+        carry_recurrent_scratch_ref,
+    )
+    pipeline_func = pltpu.emit_pipeline(
+        body=body,
+        grid=(num_tiles,),
+        in_specs=(
+            qkv_alloc.spec,
+            b_alloc.spec,
+            a_alloc.spec,
+            conv_in_alloc.spec,
+            recurrent_in_alloc.spec,
+        ),
+        out_specs=(
+            xq_alloc.spec,
+            sc_alloc.spec,
+            conv_out_alloc.spec,
+            recurrent_out_alloc.spec,
+        ),
+    )
+
+    @pl.with_scoped(
+        allocations=(
+            qkv_alloc,
+            b_alloc,
+            a_alloc,
+            conv_in_alloc,
+            recurrent_in_alloc,
+            xq_alloc,
+            sc_alloc,
+            conv_out_alloc,
+            recurrent_out_alloc,
+        ),
+    )
+    def _run(allocations):
+        pipeline_func(
+            qkv_ref,
+            b_ref,
+            a_ref,
+            conv_state_ref,
+            recurrent_state_ref,
+            xq_ref,
+            sc_ref,
+            conv_state_out_ref,
+            recurrent_state_out_ref,
+            scratches=scratches,
+            allocations=allocations,
+        )
+
+    _run()
+
+    if zero_tail_rows:
+        last_p = jnp.maximum(num_tiles - 1, 0)
+        end_r = (
+            metadata_ref.p_id_to_r_base[last_p, 0]
+            + metadata_ref.p_id_to_r_size[last_p, 0]
+        )
+        valid_rows = jnp.where(num_tiles > 0, end_r, jnp.int32(0))
+        valid_chunks = (valid_rows + row_align - 1) // row_align
+        total_chunks = cfg.batch_size // row_align
+
+        @pl.when(valid_chunks < total_chunks)
+        def _zero_tail():
+            chunk_r = row_align
+
+            @pl.with_scoped(
+                zq_buf=pltpu.VMEM((chunk_r, v_dim), jnp.float8_e4m3fn),
+                zs_buf=pltpu.VMEM((chunk_r, num_lanes), jnp.float32),
+                z_sem=pltpu.SemaphoreType.DMA,
+            )
+            def _fill_zero(zq_buf, zs_buf, z_sem):
+                zq_buf[...] = jnp.zeros(zq_buf.shape, dtype=jnp.float8_e4m3fn)
+                zs_buf[...] = jnp.ones(zs_buf.shape, dtype=jnp.float32)
+
+                def _cond(ci):
+                    return ci < total_chunks
+
+                def _body(ci):
+                    pos = ci * chunk_r
+                    cp_q = pltpu.make_async_copy(
+                        zq_buf, xq_ref.at[pl.ds(pos, chunk_r)], z_sem
+                    )
+                    cp_q.start()
+                    cp_q.wait()
+                    cp_s = pltpu.make_async_copy(
+                        zs_buf, sc_ref.at[pl.ds(pos, chunk_r)], z_sem
+                    )
+                    cp_s.start()
+                    cp_s.wait()
+                    return ci + 1
+
+                jax.lax.while_loop(_cond, _body, valid_chunks)
+
+            _fill_zero()
+
+
 def _unpack_2d_to_compact(
     arr_2d: jax.Array, seq_tile_size: int, chunk_size: int
 ) -> jax.Array:
@@ -952,6 +1357,8 @@ FUSED_CONV1D_GDN_STATIC_ARGNAMES: tuple[str, ...] = (
     "beta_scale",
     "kernel_act_dtype",
     "kernel_conv_weight_dtype",
+    "out_norm_eps",
+    "fallback_epilogue_fn",
 )
 
 
@@ -999,7 +1406,15 @@ def fused_conv1d_gdn(
     # TODO(kyuyeunk): Calculate tile size based on input dimensions.
     decode_tile_size: int = 4,
     mixed_tile_size: int = 64,
-) -> tuple[jax.Array | tuple[jax.Array, jax.Array], jax.Array]:
+    out_norm_weight: jax.Array | None = None,
+    out_norm_eps: float = 1e-6,
+    fallback_epilogue_fn: (
+        Callable[[jax.Array, jax.Array, jax.Array], tuple[jax.Array, jax.Array]] | None
+    ) = None,
+) -> tuple[
+    jax.Array | tuple[jax.Array, jax.Array],
+    jax.Array | tuple[jax.Array, jax.Array],
+]:
     """Perform conv1d and gdn in a single fused kernel.
 
     Args:
@@ -1531,6 +1946,80 @@ def fused_conv1d_gdn(
             weights,
         )
 
+    def call_kernel_fp8_epi(
+        in_states: jax.Array | tuple[jax.Array, jax.Array],
+        qkv_in: jax.Array,
+        b_in: jax.Array,
+        a_in: jax.Array,
+        norm_w: jax.Array,
+        *,
+        tile_size_override: int,
+        sub_chunk_size: int,
+        precomputed_metadata: memory_ref.MetadataRef,
+    ) -> tuple[tuple[jax.Array, jax.Array], jax.Array | tuple[jax.Array, jax.Array]]:
+        cfg = _make_cfg(
+            config.GDNMode.PER_SEQ,
+            use_2d_act=True,
+            tile_size_override=tile_size_override,
+            sub_chunk_size=sub_chunk_size,
+        )
+        metadata_spec = jax.tree.map(lambda _: smem_spec, precomputed_metadata)
+        state_spec = jax.tree.map(lambda _: hbm_spec, in_states)
+        scratch_all = cfg.get_scratch_shape_dict()
+        scratch_shapes = {
+            "carry_conv_scratch_ref": scratch_all["carry_conv_scratch_ref"],
+            "carry_recurrent_scratch_ref": scratch_all["carry_recurrent_scratch_ref"],
+        }
+        input_output_aliases = {}
+        state_pos = len(precomputed_metadata) + 3
+        num_states = len(jax.tree.leaves(in_states))
+        for i in range(num_states):
+            input_output_aliases[state_pos + i] = 2 + i
+
+        xq_struct = jax.ShapeDtypeStruct(
+            (padded_batch_size, n_v * d_v), jnp.float8_e4m3fn
+        )
+        sc_struct = jax.ShapeDtypeStruct((padded_batch_size, num_lanes), jnp.float32)
+        vmem_limit_bytes = config.GDNConfig.get_vmem_limit_bytes(1)
+
+        xq_out, sc_2d, states_out = pl.pallas_call(
+            functools.partial(
+                outer_kernel_fp8_epi,
+                cfg=cfg,
+                out_norm_eps=out_norm_eps,
+                num_lanes=num_lanes,
+                zero_tail_rows=zero_initialize_out,
+            ),
+            out_shape=(xq_struct, sc_struct, in_states),
+            in_specs=(
+                metadata_spec,
+                hbm_spec,
+                hbm_spec,
+                hbm_spec,
+                state_spec,
+                weights_spec,
+                vmem_spec,
+            ),
+            out_specs=(hbm_spec, hbm_spec, state_spec),
+            scratch_shapes=scratch_shapes,
+            input_output_aliases=input_output_aliases,
+            compiler_params=pltpu.CompilerParams(
+                disable_bounds_checks=True,
+                vmem_limit_bytes=vmem_limit_bytes,
+            ),
+            name=f"{cfg.get_kernel_name()}_fp8epi",
+            metadata=cfg.get_metadata(),
+        )(
+            precomputed_metadata,
+            qkv_in,
+            b_in,
+            a_in,
+            in_states,
+            weights,
+            norm_w,
+        )
+        return (xq_out, sc_2d[:, 0]), states_out
+
     # The first segment holds verify windows of up to `num_spec_tokens + 1`
     # tokens, or plain 1-token decodes without speculative decoding.
     if batched_only and prefill_only:
@@ -1571,6 +2060,34 @@ def fused_conv1d_gdn(
             <= int(0.60 * config.GDNConfig.get_vmem_limit_bytes(1))
         )
     )
+    use_fp8_epi = out_norm_weight is not None
+    if use_fp8_epi:
+        assert fallback_epilogue_fn is not None, (
+            "fallback_epilogue_fn is required when out_norm_weight is set."
+        )
+        assert qkv_cols == dim + n_v * d_v, (
+            f"Fused FP8 epilogue requires qkv width == {dim + n_v * d_v}, "
+            f"got {qkv_cols}."
+        )
+    epi_row_align = 32
+    can_2d_epi = (
+        use_fp8_epi
+        and can_2d_super
+        and raw_act_dtype == jnp.bfloat16
+        and jnp.dtype(recurrent_dtype) == jnp.float32
+        and (n_v * d_v) % num_lanes == 0
+        and out_norm_weight is not None
+        and out_norm_weight.shape == (d_v,)
+        and padded_batch_size % epi_row_align == 0
+        and (
+            2
+            * super_tile_size
+            * (qkv_cols * raw_act_dtype.itemsize + n_v * d_v + num_lanes * 4)
+            + 5 * n_v * d_k * d_v * 4
+            <= int(0.65 * config.GDNConfig.get_vmem_limit_bytes(1))
+        )
+    )
+    row_align_rt = epi_row_align if can_2d_epi else row_align_2d
     batched_tile_rows = decode_tile_size * window_size
     can_2d_batched = (
         base_2d_ok
@@ -1747,7 +2264,7 @@ def fused_conv1d_gdn(
                 jnp.all(
                     (
                         jnp.where(seq_ids < distribution[-1], query_start_loc, 0)
-                        % row_align_2d
+                        % row_align_rt
                     )
                     == 0
                 ),
@@ -1758,7 +2275,7 @@ def fused_conv1d_gdn(
                     jnp.all(
                         jnp.where(
                             prefill_ckpt_offsets >= 0,
-                            (prefill_ckpt_offsets % row_align_2d) == 0,
+                            (prefill_ckpt_offsets % row_align_rt) == 0,
                             True,
                         )
                     ),
@@ -1788,6 +2305,48 @@ def fused_conv1d_gdn(
                 if can_2d_super
                 else dr_per_seq_metadata
             )
+
+            if can_2d_epi:
+                assert out_norm_weight is not None and fallback_epilogue_fn is not None
+
+                def _run_pure_2d_per_seq_epi(st_in, q_, b_, a_):
+                    b_, a_ = _pad_ba_2d(b_, a_)
+                    s_k = (
+                        st_in
+                        if is_shared
+                        else (st_in[0].reshape(-1, kernel_size - 1, 1, dim), st_in[1])
+                    )
+                    fp8_pair, os2 = call_kernel_fp8_epi(
+                        s_k,
+                        q_,
+                        b_,
+                        a_,
+                        out_norm_weight,
+                        tile_size_override=super_tile_size,
+                        sub_chunk_size=mixed_tile_size,
+                        precomputed_metadata=dr_per_seq_2d_metadata,
+                    )
+                    if not is_shared and conv_state_shape is not None:
+                        os2 = (os2[0].reshape(conv_state_shape), os2[1])
+                    return fp8_pair, os2
+
+                def _run_deferred_with_per_seq_epi(st_in, q_, b_, a_):
+                    oa, os_raw = _run_deferred_with_per_seq(st_in, q_, b_, a_)
+                    fp8_pair = fallback_epilogue_fn(
+                        oa.reshape(padded_batch_size, -1), q_, out_norm_weight
+                    )
+                    return fp8_pair, os_raw
+
+                fp8_out, out_states = jax.lax.cond(
+                    use_2d_per_seq_rt,
+                    _run_pure_2d_per_seq_epi,
+                    _run_deferred_with_per_seq_epi,
+                    states_raw,
+                    qkv_raw,
+                    b_raw,
+                    a_raw,
+                )
+                return out_states, (fp8_out[0][:batch_size], fp8_out[1][:batch_size])
 
             def _run_pure_2d_per_seq(st_in, q_, b_, a_):
                 b_, a_ = _pad_ba_2d(b_, a_)
@@ -1825,7 +2384,11 @@ def fused_conv1d_gdn(
             out_act, out_states = _run_deferred_with_per_seq(
                 states_raw, qkv_raw, b_raw, a_raw
             )
-        return out_states, out_act.reshape(padded_batch_size, -1)[:batch_size]
+        out_2d = out_act.reshape(padded_batch_size, -1)[:batch_size]
+        if use_fp8_epi:
+            assert out_norm_weight is not None and fallback_epilogue_fn is not None
+            return out_states, fallback_epilogue_fn(out_2d, qkv_raw, out_norm_weight)
+        return out_states, out_2d
 
     if can_2d_per_seq or can_2d_batched:
         # Compute metadata outside jax.lax.cond/switch so XLA CSEs the
@@ -1850,7 +2413,7 @@ def fused_conv1d_gdn(
                 jnp.all(
                     (
                         jnp.where(seq_ids < distribution[-1], query_start_loc, 0)
-                        % row_align_2d
+                        % row_align_rt
                     )
                     == 0
                 ),
@@ -1861,7 +2424,7 @@ def fused_conv1d_gdn(
                     jnp.all(
                         jnp.where(
                             prefill_ckpt_offsets >= 0,
-                            (prefill_ckpt_offsets % row_align_2d) == 0,
+                            (prefill_ckpt_offsets % row_align_rt) == 0,
                             True,
                         )
                     ),
@@ -1996,7 +2559,64 @@ def fused_conv1d_gdn(
                     )
             return oa, os
 
-        if can_2d_per_seq and can_2d_batched:
+        if can_2d_epi:
+            assert out_norm_weight is not None and fallback_epilogue_fn is not None
+
+            def _run_2d_per_seq_epi(st_in, q_, b_, a_):
+                b_, a_ = _pad_ba_2d(b_, a_)
+                return call_kernel_fp8_epi(
+                    st_in,
+                    q_,
+                    b_,
+                    a_,
+                    out_norm_weight,
+                    tile_size_override=super_tile_size,
+                    sub_chunk_size=mixed_tile_size,
+                    precomputed_metadata=per_seq_2d_metadata,
+                )
+
+            def _run_3d_epi(st_in, q_, b_, a_):
+                oa, os = _run_3d(st_in, q_, b_, a_)
+                return (
+                    fallback_epilogue_fn(
+                        oa.reshape(padded_batch_size, -1), q_, out_norm_weight
+                    ),
+                    os,
+                )
+
+            if can_2d_batched:
+
+                def _run_2d_batched_epi(st_in, q_, b_, a_):
+                    oa, os = _run_2d_batched(st_in, q_, b_, a_)
+                    return (
+                        fallback_epilogue_fn(
+                            oa.reshape(padded_batch_size, -1), q_, out_norm_weight
+                        ),
+                        os,
+                    )
+
+                branch_idx = jnp.where(
+                    use_2d_per_seq_rt, 1, jnp.where(use_2d_batched_rt, 2, 0)
+                )
+                out_act, out_states = jax.lax.switch(
+                    branch_idx,
+                    (_run_3d_epi, _run_2d_per_seq_epi, _run_2d_batched_epi),
+                    states,
+                    qkv_raw,
+                    b_raw,
+                    a_raw,
+                )
+            else:
+                out_act, out_states = jax.lax.cond(
+                    use_2d_per_seq_rt,
+                    _run_2d_per_seq_epi,
+                    _run_3d_epi,
+                    states,
+                    qkv_raw,
+                    b_raw,
+                    a_raw,
+                )
+        elif can_2d_per_seq and can_2d_batched:
             branch_idx = jnp.where(
                 use_2d_per_seq_rt, 1, jnp.where(use_2d_batched_rt, 2, 0)
             )
@@ -2056,10 +2676,14 @@ def fused_conv1d_gdn(
                     out_states,
                 )
 
-    out_act = out_act.reshape(padded_batch_size, -1)[:batch_size]
-    # TODO(kyuyeunk): Ensure no reshape is needed and convert to assertion.
     if conv_state_shape is not None:
         out_states = (out_states[0].reshape(conv_state_shape), out_states[1])
     if recurrent_state_shape is not None:
         out_states = (out_states[0], out_states[1].reshape(recurrent_state_shape))
+    if can_2d_epi:
+        return out_states, (out_act[0][:batch_size], out_act[1][:batch_size])
+    out_act = out_act.reshape(padded_batch_size, -1)[:batch_size]
+    if use_fp8_epi:
+        assert out_norm_weight is not None and fallback_epilogue_fn is not None
+        return out_states, fallback_epilogue_fn(out_act, qkv_raw, out_norm_weight)
     return out_states, out_act
