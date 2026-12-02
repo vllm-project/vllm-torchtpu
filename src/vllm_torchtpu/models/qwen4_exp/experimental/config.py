@@ -345,6 +345,15 @@ class TPUQwen4ExpConfig(VerifyAndUpdateConfig):
         # Reuse upstream's text/config normalization, including removal of
         # mrope even though this class truthfully does not support vision.
         Qwen4ExpForCausalLMConfig.verify_and_update_config(vllm_config)
+        # vLLM >= 0.34 ignores --mamba-cache-mode and picks 'align' for prefix
+        # caching in its hybrid-model hook, which runs after this one; resolve
+        # it the same way here so validation and the tail-fold unit see it.
+        cache_config = vllm_config.cache_config
+        if (
+            cache_config.enable_prefix_caching
+            and cache_config.mamba_cache_mode == "none"
+        ):
+            cache_config.mamba_cache_mode = "align"
         plan.bind(vllm_config)
         validate_config(vllm_config)
         # Served on every agentx config: each worker pinned to its chip's node
