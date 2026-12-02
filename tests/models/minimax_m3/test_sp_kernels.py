@@ -23,7 +23,7 @@ import pytest
 pytest.importorskip("torch_tpu")
 
 from vllm_torchtpu.models.minimax_m3 import quant, sp_o_proj  # noqa: E402
-from vllm_torchtpu.models.minimax_m3.kernels import sp_norm  # noqa: E402
+from vllm_torchtpu.models.minimax_m3.kernels import sp_norm, sp_quant_rows  # noqa: E402
 
 EPS = 1e-6
 
@@ -80,6 +80,69 @@ def test_quantize_rows_pow2():
     assert np.abs(np.asarray(q, np.float32)).max() <= 448.0
     deq = np.asarray(q, np.float64) * s
     assert _rel(deq, np.asarray(x, np.float64)) < 0.04
+
+
+def _pow2_rows_exact(x):
+    """Exact f64 reference of _quantize_rows_pow2: k = ceil(log2(max(amax,
+    1e-30) / 448)) with exact arithmetic (Fraction-free: 448 * 2**k >= a)."""
+    xf = np.asarray(x, np.float32).astype(np.float64)
+    a = np.maximum(np.abs(xf).max(-1, keepdims=True), np.float64(np.float32(1e-30)))
+    k = np.ceil(np.log2(a / 448.0))
+    # Fix float64 log2 rounding at exact steps.
+    k = np.where(448.0 * np.exp2(k - 1) >= a, k - 1, k)
+    k = np.where(448.0 * np.exp2(k) < a, k + 1, k)
+    scale = np.exp2(k)
+    q = jnp.asarray((xf / scale).astype(np.float32)).astype(jnp.float8_e4m3fn)
+    return q, scale.astype(np.float32)
+
+
+@pytest.mark.parametrize("rows", [4, 24, 96, 1024])
+def test_quantize_rows_pallas_matches_exact(rows):
+    """TPU_MINIMAX_M3_SP_QUANT_PALLAS kernel (interpret) against the exact
+    chain, with row maxima on every bf16 step around 448 * 2**k."""
+    rng = np.random.default_rng(rows)
+    x = rng.standard_normal((rows, 256)) * 10.0 ** rng.integers(-3, 4, (rows, 1))
+    # Row maxima exactly at, one bf16 step under and over 448 * 2**k.
+    steps = 448.0 * np.exp2(rng.integers(-20, 20, rows)) * np.array([1.0, 1 - 2**-8, 1 + 2**-7])[
+        np.arange(rows) % 3
+    ]
+    x[:, 7] = np.where(np.arange(rows) % 4 == 3, x[:, 7], steps * np.sign(x[:, 7]))
+    x[:, 9] = np.where(np.abs(x[:, 7]) > np.abs(x).max(-1), 0.0, x[:, 9])
+    if rows >= 4:
+        x[1] = 0.0  # all-zero row: 1e-30 floor
+    x = jnp.asarray(x, jnp.bfloat16)
+    q, s = sp_quant_rows.quantize_rows_pow2(x, interpret=True)
+    q_ref, s_ref = _pow2_rows_exact(x)
+    assert q.dtype == jnp.float8_e4m3fn and s.shape == (rows, 1)
+    np.testing.assert_array_equal(np.asarray(s), s_ref)
+    np.testing.assert_array_equal(
+        np.asarray(q).view(np.uint8), np.asarray(q_ref).view(np.uint8)
+    )
+
+
+def test_quantize_rows_pallas_all_bf16_maxima():
+    """Every positive finite bf16 value as a row maximum."""
+    bits = np.arange(0x0001, 0x7F80, dtype=np.uint32)
+    vals = (bits << 16).view(np.float32)
+    rows = 32 * (len(vals) // 32)
+    x = np.zeros((rows, 128), np.float32)
+    x[:, 0] = vals[:rows]
+    x[:, 5] = -vals[:rows] * 0.5
+    x = jnp.asarray(x, jnp.bfloat16)
+    q, s = sp_quant_rows.quantize_rows_pow2(x, interpret=True)
+    q_ref, s_ref = _pow2_rows_exact(x)
+    np.testing.assert_array_equal(np.asarray(s), s_ref)
+    np.testing.assert_array_equal(
+        np.asarray(q).view(np.uint8), np.asarray(q_ref).view(np.uint8)
+    )
+
+
+def test_quantize_rows_block_rows():
+    assert sp_quant_rows.block_rows(40) == 40
+    assert sp_quant_rows.block_rows(8192) == 512
+    assert sp_quant_rows.block_rows(1536) == 512
+    assert sp_quant_rows.block_rows(2560) == 512
+    assert sp_quant_rows.block_rows(600) is None
 
 
 def test_o_proj_e4m3_matches_f64():
