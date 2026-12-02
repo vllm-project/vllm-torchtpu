@@ -124,7 +124,7 @@ def _forward_shapes(
     """The (bucket, padded batch) shapes forward runs for these waveforms."""
     sizes: dict[int, int] = {}
     for count in token_counts:
-        bucket = audio_bucket_tokens(count)
+        bucket = audio_bucket_tokens(count, max_batch_tokens)
         sizes[bucket] = sizes.get(bucket, 0) + 1
     shapes = set()
     for bucket, n in sizes.items():
@@ -151,11 +151,22 @@ def _requests(
 
 
 @pytest.mark.parametrize(
-    ("num_tokens", "bucket"),
-    [(1, 16), (16, 16), (17, 32), (33, 64), (512, 512), (513, 1024)],
+    ("num_tokens", "max_bucket", "bucket"),
+    [
+        (1, None, 16),
+        (16, None, 16),
+        (17, None, 32),
+        (33, None, 64),
+        (513, None, 1024),
+        (17, 40, 32),
+        (35, 40, 40),
+        (50, 40, 50),
+    ],
 )
-def test_audio_bucket_tokens_rounds_up_to_power_of_two(num_tokens, bucket):
-    assert audio_bucket_tokens(num_tokens) == bucket
+def test_audio_bucket_tokens_rounds_up_to_a_power_of_two_within_the_cap(
+    num_tokens, max_bucket, bucket
+):
+    assert audio_bucket_tokens(num_tokens, max_bucket) == bucket
 
 
 def test_reachable_audio_shapes_stay_within_the_budget():
@@ -170,13 +181,24 @@ def test_reachable_audio_shapes_stay_within_the_budget():
     ]
 
 
+def test_reachable_audio_shapes_cap_the_last_bucket_at_the_budget():
+    # A 4,097-token waveform pads to the 4,097-token budget, not to 8,192.
+    shapes = reachable_audio_shapes(4097, 8 * 999, 4097)
+    assert shapes[-1] == (4097, 1)
+    assert max(bucket * batch for bucket, batch in shapes) == 4097
+
+
+@pytest.mark.parametrize("max_tokens", [100, 200], ids=["short", "up_to_budget"])
 @pytest.mark.parametrize("max_items", [8, 8 * 999], ids=["limit_1", "default_limit"])
-def test_reachable_audio_shapes_cover_every_request_within_the_limits(max_items):
+def test_reachable_audio_shapes_cover_every_request_within_the_limits(
+    max_tokens, max_items
+):
     """vLLM's default per-prompt limit is 999, so without --limit-mm-per-prompt
-    the item count does not bound a batch; the token budget does."""
-    shapes = set(reachable_audio_shapes(100, max_items, 200))
+    the item count does not bound a batch; the token budget does, also for a
+    waveform that fills a budget that is not a power of two."""
+    shapes = set(reachable_audio_shapes(max_tokens, max_items, 200))
     assert max(bucket * batch for bucket, batch in shapes) <= 200
-    for counts in _requests(100, max_items, 200, seed=0):
+    for counts in _requests(max_tokens, max_items, 200, seed=0):
         assert _forward_shapes(counts, 200) <= shapes, counts
 
 
@@ -226,6 +248,26 @@ def test_bucketed_forward_splits_a_bucket_at_the_token_budget(encoder):
     assert shapes == [(4, 16 * PATCH_SIZE, 1)] * 2 + [(2, 16 * PATCH_SIZE, 1)]
     for got, want in zip(actual, expected, strict=True):
         torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-5)
+
+
+@torch.inference_mode()
+def test_bucketed_forward_pads_to_a_budget_below_the_next_power_of_two(encoder):
+    (wav,) = waveforms(35 * PATCH_SIZE)
+    shapes = []
+    encode = encoder._encode_prefill
+
+    def record(x):
+        shapes.append(tuple(x.shape))
+        return encode(x)
+
+    encoder._encode_prefill = record
+
+    (actual,) = encoder([wav], max_batch_tokens=40)
+
+    assert shapes == [(1, 40 * PATCH_SIZE, 1)]
+    torch.testing.assert_close(
+        actual, upstream_encode(encoder, wav), rtol=1e-5, atol=1e-5
+    )
 
 
 @torch.inference_mode()

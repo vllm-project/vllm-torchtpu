@@ -31,9 +31,14 @@ from vllm_torchtpu.utils import synchronize_tensors
 _MIN_BUCKET_TOKENS = 16
 
 
-def audio_bucket_tokens(num_tokens: int) -> int:
-    """Token length that a waveform of ``num_tokens`` tokens is padded to."""
-    return max(_MIN_BUCKET_TOKENS, next_power_of_2(max(num_tokens, 1)))
+def audio_bucket_tokens(num_tokens: int, max_bucket: int | None = None) -> int:
+    """Token length that a waveform of ``num_tokens`` tokens is padded to: a
+    power of two of at least 16, capped at ``max_bucket`` but never below the
+    waveform."""
+    bucket = max(_MIN_BUCKET_TOKENS, next_power_of_2(max(num_tokens, 1)))
+    if max_bucket is not None:
+        bucket = min(bucket, max(max_bucket, num_tokens))
+    return bucket
 
 
 def max_batch_rows(bucket: int, max_batch_tokens: int) -> int:
@@ -49,21 +54,24 @@ def reachable_audio_shapes(
     """The (bucket tokens, padded batch size) pairs ``forward`` can run with
     ``max_batch_tokens=max_step_tokens``.
 
-    ``max_tokens`` bounds one waveform, ``max_items`` the waveforms in one
-    call, and ``max_step_tokens`` their total. Every waveform in a bucket above
-    the smallest has more than half of its tokens, which bounds how many fit.
+    ``max_tokens`` (at most ``max_step_tokens``) bounds one waveform,
+    ``max_items`` the waveforms in one call, and ``max_step_tokens`` their
+    total. Every waveform in a bucket above the smallest has more tokens than
+    the bucket below, which bounds how many fit.
     """
+    last = audio_bucket_tokens(max_tokens, max_step_tokens)
+    buckets = [_MIN_BUCKET_TOKENS]
+    while buckets[-1] < last:
+        buckets.append(min(buckets[-1] * 2, last))
     shapes = []
-    bucket = _MIN_BUCKET_TOKENS
-    while bucket <= audio_bucket_tokens(max_tokens):
-        min_tokens = 1 if bucket == _MIN_BUCKET_TOKENS else bucket // 2 + 1
+    for i, bucket in enumerate(buckets):
+        min_tokens = buckets[i - 1] + 1 if i else 1
         items = max(1, min(max_items, max_step_tokens // min_tokens))
         batch = 1
         largest = min(next_power_of_2(items), max_batch_rows(bucket, max_step_tokens))
         while batch <= largest:
             shapes.append((bucket, batch))
             batch *= 2
-        bucket *= 2
     return shapes
 
 
@@ -79,8 +87,8 @@ class AutoEncoder(UpstreamAutoEncoder):
         """Encode raw waveforms into [num_tokens, latent_channels] embeddings.
 
         ``post`` runs on each padded bucket output, before it is split. With
-        ``max_batch_tokens``, a bucket runs in forwards of at most that many
-        padded tokens.
+        ``max_batch_tokens``, buckets are capped at it and run in forwards of
+        at most that many padded tokens.
         """
         param = next(self.parameters())
         samples = [
@@ -89,7 +97,9 @@ class AutoEncoder(UpstreamAutoEncoder):
         num_tokens = [-(-x.shape[0] // self.patch_size) for x in samples]
         buckets: dict[int, list[int]] = {}
         for index, count in enumerate(num_tokens):
-            buckets.setdefault(audio_bucket_tokens(count), []).append(index)
+            buckets.setdefault(audio_bucket_tokens(count, max_batch_tokens), []).append(
+                index
+            )
 
         batches = []
         for bucket, indices in buckets.items():
