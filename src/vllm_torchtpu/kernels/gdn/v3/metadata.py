@@ -15,8 +15,151 @@
 import jax
 import jax.numpy as jnp
 from jax.experimental import pallas as pl
+from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.gdn.v3 import config, memory_ref
+
+# Bounds for the TPU SMEM tile-map builder (5 * 16384 * 4B = 320 KiB SMEM).
+_SMEM_META_MIN_TOKENS = 64
+_SMEM_META_MAX_TOKENS = 16384
+_SMEM_META_MAX_SEQS = 2048
+
+
+def _build_per_seq_tile_maps_smem(
+    max_tokens: int,
+    max_seqs: int,
+    chunk_size: int,
+    tile_size: int,
+    query_start_loc: jax.Array,
+    s_idx_to_num_tiles: jax.Array,
+    num_seqs: jax.Array,
+    num_tiles: jax.Array,
+    all_tokens: jax.Array,
+    ckpt_split_row: jax.Array | None,
+    s_idx_to_num_pre_ckpt_tiles: jax.Array | None,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Build per-tile metadata maps in one SMEM kernel to avoid XLA gather_fusions."""
+    has_ckpt = ckpt_split_row is not None and s_idx_to_num_pre_ckpt_tiles is not None
+    smem = pl.BlockSpec(memory_space=pltpu.SMEM)
+    out_shapes = [jax.ShapeDtypeStruct((max_tokens,), jnp.int32)] * 5
+    num_seqs_1d = num_seqs.astype(jnp.int32).reshape((1,))
+
+    if has_ckpt:
+        assert ckpt_split_row is not None and s_idx_to_num_pre_ckpt_tiles is not None
+
+        def _kernel_ckpt(
+            qsl_ref,
+            ckpt_row_ref,
+            npre_ref,
+            ntiles_ref,
+            ns_ref,
+            out_sidx_ref,
+            out_rbase_ref,
+            out_rsize_ref,
+            out_first_ref,
+            out_last_ref,
+        ):
+            ns = jnp.minimum(jnp.maximum(ns_ref[0], 0), max_seqs)
+
+            def _seq_body(s, cur_p):
+                nt = ntiles_ref[s]
+                q0 = qsl_ref[s]
+                q1 = qsl_ref[s + 1]
+                npre = npre_ref[s]
+                cr = ckpt_row_ref[s]
+
+                def _tile_body(t, p):
+                    @pl.when(p < max_tokens)
+                    def _write():
+                        is_pre = t < npre
+                        seg_s = jnp.where(is_pre, q0, cr)
+                        seg_e = jnp.where(is_pre, cr, q1)
+                        seg_t = jnp.where(is_pre, t, t - npre)
+                        rb = seg_s + seg_t * chunk_size
+                        out_sidx_ref[p] = s
+                        out_rbase_ref[p] = rb
+                        out_rsize_ref[p] = jnp.minimum(seg_e - rb, tile_size)
+                        out_first_ref[p] = jnp.where(t == 0, 1, 0)
+                        out_last_ref[p] = jnp.where(t == nt - 1, 1, 0)
+
+                    return p + 1
+
+                return jax.lax.fori_loop(0, nt, _tile_body, cur_p)
+
+            jax.lax.fori_loop(0, ns, _seq_body, jnp.int32(0))
+
+        p_sidx, p_rbase, p_rsize, p_first, p_last = pl.pallas_call(
+            _kernel_ckpt,
+            out_shape=out_shapes,
+            in_specs=[smem] * 5,
+            out_specs=[smem] * 5,
+            grid=(),
+            name="build_per_seq_tile_maps_smem_ckpt",
+            compiler_params=pltpu.CompilerParams(dimension_semantics=()),
+        )(
+            query_start_loc.astype(jnp.int32),
+            ckpt_split_row.astype(jnp.int32),
+            s_idx_to_num_pre_ckpt_tiles.astype(jnp.int32),
+            s_idx_to_num_tiles.astype(jnp.int32),
+            num_seqs_1d,
+        )
+    else:
+
+        def _kernel_plain(
+            qsl_ref,
+            ntiles_ref,
+            ns_ref,
+            out_sidx_ref,
+            out_rbase_ref,
+            out_rsize_ref,
+            out_first_ref,
+            out_last_ref,
+        ):
+            ns = jnp.minimum(jnp.maximum(ns_ref[0], 0), max_seqs)
+
+            def _seq_body(s, cur_p):
+                nt = ntiles_ref[s]
+                q0 = qsl_ref[s]
+                q1 = qsl_ref[s + 1]
+
+                def _tile_body(t, p):
+                    @pl.when(p < max_tokens)
+                    def _write():
+                        rb = q0 + t * chunk_size
+                        out_sidx_ref[p] = s
+                        out_rbase_ref[p] = rb
+                        out_rsize_ref[p] = jnp.minimum(q1 - rb, tile_size)
+                        out_first_ref[p] = jnp.where(t == 0, 1, 0)
+                        out_last_ref[p] = jnp.where(t == nt - 1, 1, 0)
+
+                    return p + 1
+
+                return jax.lax.fori_loop(0, nt, _tile_body, cur_p)
+
+            jax.lax.fori_loop(0, ns, _seq_body, jnp.int32(0))
+
+        p_sidx, p_rbase, p_rsize, p_first, p_last = pl.pallas_call(
+            _kernel_plain,
+            out_shape=out_shapes,
+            in_specs=[smem] * 3,
+            out_specs=[smem] * 5,
+            grid=(),
+            name="build_per_seq_tile_maps_smem",
+            compiler_params=pltpu.CompilerParams(dimension_semantics=()),
+        )(
+            query_start_loc.astype(jnp.int32),
+            s_idx_to_num_tiles.astype(jnp.int32),
+            num_seqs_1d,
+        )
+
+    valid = all_tokens < num_tiles
+    return (
+        jnp.where(valid, p_sidx, 0),
+        jnp.where(valid, p_rbase, 0),
+        jnp.where(valid, p_rsize, 0),
+        jnp.logical_and(valid, p_first != 0),
+        jnp.logical_and(valid, p_last != 0),
+    )
 
 
 def prefill_ckpt_offset_is_valid(
@@ -171,64 +314,96 @@ def compute_per_seq_metadata(
         )
     else:
         s_idx_to_num_tiles = pl.cdiv(query_lens, cfg.chunk_size)
-    # Calculate starting p_id of each sequence.
-    s_idx_to_start_p_id = jnp.cumulative_sum(s_idx_to_num_tiles, include_initial=True)
-    # Map tile index to seq index.
-    # Consider following case:
-    # all_seqs = [0 1 2 3 4]
-    # s_idx_to_num_tiles = [1 2 3 0 1]
-    # jnp.repeat will return following results:
-    # p_id_to_s_idx = [0 1 1 2 2 2 4]
-    # This means p_id_to_s_idx[i] will point to its corresponding seq index.
-
-    # NOTE: To make jnp.repeat jit compilable, we add total_repeat_length. This
-    # introduces padding to p_id_to_s_idx[i] where i >= num_tiles. Since the
-    # kernel only checks value up-to p_id_to_s_idx[num_tiles-1], padded value
-    # will not impact kernel execution.
-    p_id_to_s_idx = jnp.repeat(
-        all_seqs, s_idx_to_num_tiles, total_repeat_length=max_tokens
-    )
-    # Map program id (p_id) to tile id of a sequence.
-    p_id_to_t_id = all_tokens - s_idx_to_start_p_id[p_id_to_s_idx]
-    if ckpt_split_row is not None and s_idx_to_num_pre_ckpt_tiles is not None:
-        num_pre_ckpt_tiles = s_idx_to_num_pre_ckpt_tiles[p_id_to_s_idx]
-        is_pre_ckpt = p_id_to_t_id < num_pre_ckpt_tiles
-        segment_start = jnp.where(
-            is_pre_ckpt,
-            query_start_loc[p_id_to_s_idx],
-            ckpt_split_row[p_id_to_s_idx],
-        )
-        segment_end = jnp.where(
-            is_pre_ckpt,
-            ckpt_split_row[p_id_to_s_idx],
-            query_start_loc[p_id_to_s_idx + 1],
-        )
-        segment_t_id = jnp.where(
-            is_pre_ckpt, p_id_to_t_id, p_id_to_t_id - num_pre_ckpt_tiles
-        )
-        p_id_to_r_base = segment_start + segment_t_id * cfg.chunk_size
-        p_id_to_r_size = jnp.minimum(segment_end - p_id_to_r_base, cfg.tile_size)
-    else:
-        # Map tile index to starting row of its activation.
-        p_id_to_r_base = query_start_loc[p_id_to_s_idx] + p_id_to_t_id * cfg.chunk_size
-        # Calculate number of rows to calculate / fetch for each tile.
-        p_id_to_r_size = jnp.minimum(
-            query_start_loc[p_id_to_s_idx + 1] - p_id_to_r_base,
-            cfg.tile_size,
-        )
-
-    # Calculate predicate used for state DMA. State is read if program id (p_id)
-    # is the first tile of a sequence and the sequence had been computed before
-    # (chunked prefill, decode, etc). State is written if the program id is the
-    # last tile of a sequence.
     has_initial_state = (seq_lens - query_lens) > 0
-    p_id_is_first_tile = p_id_to_t_id == 0
-    p_id_is_last_tile = p_id_to_t_id == (s_idx_to_num_tiles[p_id_to_s_idx] - 1)
-
     # NOTE: Since query_lens[i] = 0 where i >= num_seqs, s_idx_to_num_tiles[i]
     # where i >= num_seqs will also be 0. Therefore, s_idx_to_num_tiles.sum()
     # will contain number of tiles for valid sequence.
     num_tiles = s_idx_to_num_tiles.sum()
+
+    use_smem_kernel = (
+        jax.default_backend() == "tpu"
+        and _SMEM_META_MIN_TOKENS <= max_tokens <= _SMEM_META_MAX_TOKENS
+        and 1 <= max_seqs <= _SMEM_META_MAX_SEQS
+        and cfg.chunk_size > 0
+        and query_start_loc.dtype == jnp.int32
+    )
+    if use_smem_kernel:
+        (
+            p_id_to_s_idx,
+            p_id_to_r_base,
+            p_id_to_r_size,
+            p_id_is_first_tile,
+            p_id_is_last_tile,
+        ) = _build_per_seq_tile_maps_smem(
+            max_tokens=max_tokens,
+            max_seqs=max_seqs,
+            chunk_size=int(cfg.chunk_size),
+            tile_size=int(cfg.tile_size),
+            query_start_loc=query_start_loc,
+            s_idx_to_num_tiles=s_idx_to_num_tiles,
+            num_seqs=num_seqs,
+            num_tiles=num_tiles,
+            all_tokens=all_tokens,
+            ckpt_split_row=ckpt_split_row,
+            s_idx_to_num_pre_ckpt_tiles=s_idx_to_num_pre_ckpt_tiles,
+        )
+    else:
+        # Calculate starting p_id of each sequence.
+        s_idx_to_start_p_id = jnp.cumulative_sum(
+            s_idx_to_num_tiles, include_initial=True
+        )
+        # Map tile index to seq index.
+        # Consider following case:
+        # all_seqs = [0 1 2 3 4]
+        # s_idx_to_num_tiles = [1 2 3 0 1]
+        # jnp.repeat will return following results:
+        # p_id_to_s_idx = [0 1 1 2 2 2 4]
+        # This means p_id_to_s_idx[i] will point to its corresponding seq index.
+
+        # NOTE: To make jnp.repeat jit compilable, we add total_repeat_length. This
+        # introduces padding to p_id_to_s_idx[i] where i >= num_tiles. Since the
+        # kernel only checks value up-to p_id_to_s_idx[num_tiles-1], padded value
+        # will not impact kernel execution.
+        p_id_to_s_idx = jnp.repeat(
+            all_seqs, s_idx_to_num_tiles, total_repeat_length=max_tokens
+        )
+        # Map program id (p_id) to tile id of a sequence.
+        p_id_to_t_id = all_tokens - s_idx_to_start_p_id[p_id_to_s_idx]
+        if ckpt_split_row is not None and s_idx_to_num_pre_ckpt_tiles is not None:
+            num_pre_ckpt_tiles = s_idx_to_num_pre_ckpt_tiles[p_id_to_s_idx]
+            is_pre_ckpt = p_id_to_t_id < num_pre_ckpt_tiles
+            segment_start = jnp.where(
+                is_pre_ckpt,
+                query_start_loc[p_id_to_s_idx],
+                ckpt_split_row[p_id_to_s_idx],
+            )
+            segment_end = jnp.where(
+                is_pre_ckpt,
+                ckpt_split_row[p_id_to_s_idx],
+                query_start_loc[p_id_to_s_idx + 1],
+            )
+            segment_t_id = jnp.where(
+                is_pre_ckpt, p_id_to_t_id, p_id_to_t_id - num_pre_ckpt_tiles
+            )
+            p_id_to_r_base = segment_start + segment_t_id * cfg.chunk_size
+            p_id_to_r_size = jnp.minimum(segment_end - p_id_to_r_base, cfg.tile_size)
+        else:
+            # Map tile index to starting row of its activation.
+            p_id_to_r_base = (
+                query_start_loc[p_id_to_s_idx] + p_id_to_t_id * cfg.chunk_size
+            )
+            # Calculate number of rows to calculate / fetch for each tile.
+            p_id_to_r_size = jnp.minimum(
+                query_start_loc[p_id_to_s_idx + 1] - p_id_to_r_base,
+                cfg.tile_size,
+            )
+
+        # Calculate predicate used for state DMA. State is read if program id (p_id)
+        # is the first tile of a sequence and the sequence had been computed before
+        # (chunked prefill, decode, etc). State is written if the program id is the
+        # last tile of a sequence.
+        p_id_is_first_tile = p_id_to_t_id == 0
+        p_id_is_last_tile = p_id_to_t_id == (s_idx_to_num_tiles[p_id_to_s_idx] - 1)
 
     return memory_ref.MetadataRef.create(
         cfgs=cfg,
