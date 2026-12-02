@@ -101,6 +101,10 @@ PATCHES = (
     # KV cache, scheduling, and offloading.
     Patch("vllm_torchtpu:_patch_vllm_compact_mamba_streaming_input", _ACTIVE),
     Patch(
+        "vllm_torchtpu.platforms.tpu_platform:_register_tpu_kv_connectors",
+        _ENGINE,
+    ),
+    Patch(
         "vllm_torchtpu:_patch_vllm_hybrid_pcp_block_sizes",
         _ENGINE,
         refresh="vllm_torchtpu:_patch_vllm_hybrid_pcp_block_sizes",
@@ -122,6 +126,15 @@ PATCHES = (
     # TODO(vllm-project/vllm#69568): Remove this patch once vLLM declares
     # SchedulerOutput.scheduled_spec_decode_flags and adds a draft-planning hook.
     Patch("vllm_torchtpu.structured_decoding.gaad:patch_scheduler", _ENGINE),
+    Patch(
+        "vllm_torchtpu.core.mamba_checkpoint_retention:"
+        "patch_mamba_checkpoint_retention",
+        _ENGINE,
+    ),
+    Patch(
+        "vllm_torchtpu.core.divergent_hybrid_hits:patch_divergent_hybrid_hits",
+        _ENGINE,
+    ),
     Patch("vllm_torchtpu:_patch_vllm_kimi_kda_layer_counts", _ACTIVE),
     # Process setup and runner validation.
     Patch("vllm_torchtpu:_patch_multiproc_worker_global_rank_env", _ACTIVE),
