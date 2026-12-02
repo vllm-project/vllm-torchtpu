@@ -175,6 +175,36 @@ class ResidentPLETable(Qwen4ExpPLETable):
         assert self._finalized and self._raw_lookup is not None
         return self._raw_lookup(self.table, ids, self.vocab_start)
 
+    def bind_hashed_lookup(self, ngram: tuple) -> None:
+        """Register ``lookup_raw_hashed`` (``build_raw_lookup_op``'s ``ngram``)."""
+        assert self._finalized
+        self._hashed_lookup = build_raw_lookup_op(
+            self.shard_indices.num_org_elements,
+            self.embedding_dim,
+            envs.VLLM_TPU_PLE_LOOKUP_CHUNK_TOKENS,
+            envs.VLLM_TPU_PLE_OWNED_GATHER_PCT,
+            self._head_rows,
+            ngram,
+        )
+
+    @property
+    def has_hashed_lookup(self) -> bool:
+        return getattr(self, "_hashed_lookup", None) is not None
+
+    def lookup_raw_hashed(
+        self, input_ids: torch.Tensor, starts: torch.Tensor, context: torch.Tensor
+    ) -> torch.Tensor:
+        """``lookup_raw`` of the step's n-gram ids, hashed in the same op: tokens
+        from ``starts[-1]`` on get no row."""
+        assert self.has_hashed_lookup
+        return self._hashed_lookup(
+            self.table,
+            input_ids.to(torch.int32),
+            starts.to(torch.int32),
+            context.to(torch.int32),
+            self.vocab_start,
+        )
+
     def decode(self, raw: torch.Tensor) -> torch.Tensor:
         assert self._finalized and self._decode is not None
         if self.storage_dtype == torch.bfloat16:

@@ -107,6 +107,17 @@ class Qwen4ExpPooledPLE(Qwen4ExpPLELayer):
         # the cumulative offsets of upstream's layout are.
         ascending = all(e <= f for (_, e), (f, _) in zip(head_rows, head_rows[1:]))
         self.storage.finalize_weights(head_rows if ascending else None)
+        if envs.VLLM_TPU_MK_PLE_KERNELS and not self.cpu_offload:
+            multipliers, sizes, offsets = self.ple_embedding.hash_constants
+            self.storage.bind_hashed_lookup(
+                (
+                    ("eos_token_id", self.ple_embedding.eos_token_id),
+                    ("heads_per_ngram", self.ple_embedding.heads_per_ngram),
+                    ("multipliers", tuple(multipliers)),
+                    ("offsets", tuple(offsets)),
+                    ("vocab_sizes", tuple(sizes)),
+                )
+            )
         self._finalized = True
 
     def lookup_partial(
@@ -115,6 +126,17 @@ class Qwen4ExpPooledPLE(Qwen4ExpPLELayer):
         """This rank's raw n-gram rows before `parallel.combine` (resident table)."""
         assert not self.cpu_offload and not self.parallel.across_dp
         return self.storage.lookup_raw(self._lookup_ids(inputs, valid_tokens))
+
+    def lookup_partial_hashed(self, inputs: PLEInputs) -> torch.Tensor | None:
+        """``lookup_partial(inputs, inputs.query_start_loc[-1:])`` with the ids
+        hashed inside the lookup op (``ngram_ids_kernel``; the megakernel programs
+        under VLLM_TPU_MK_PLE_KERNELS); None without that op."""
+        assert not self.cpu_offload and not self.parallel.across_dp
+        if not self.storage.has_hashed_lookup:
+            return None
+        return self.storage.lookup_raw_hashed(
+            inputs.input_ids, inputs.query_start_loc, inputs.ngram_context
+        )
 
     def bind_history(self, history: torch.Tensor) -> None:
         if history.ndim != 3 or history.shape[1:] != self.state_shape:
@@ -237,7 +259,9 @@ class Qwen4ExpPooledPLE(Qwen4ExpPLELayer):
                 * self.ple_embedding.heads_per_ngram,
             ).clone()
         else:
-            raw = self.storage.lookup_raw(self._lookup_ids(inputs, valid_tokens))
+            raw = self.lookup_partial_hashed(inputs) if uniform_verify else None
+            if raw is None:
+                raw = self.storage.lookup_raw(self._lookup_ids(inputs, valid_tokens))
         if combined_raw is None:
             raw = self.parallel.combine(raw, num_tokens)
         gated = self.gated_values(

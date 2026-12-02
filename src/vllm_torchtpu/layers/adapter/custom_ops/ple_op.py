@@ -11,6 +11,7 @@ from torch_tpu._internal import pallas
 from vllm_torchtpu import envs
 from vllm_torchtpu.kernels.qwen4_exp.ple import (
     decode_embeddings,
+    ngram_ids_kernel,
     resident_lookup_raw,
     short_conv,
 )
@@ -30,15 +31,20 @@ def build_raw_lookup_op(
     chunk_tokens: int = 8,
     owned_pct: int = 0,
     head_rows: tuple[tuple[int, int], ...] | None = None,
+    ngram: tuple | None = None,
 ):
     """The shard's first row is the int32[1] operand ``vocab_start``, not part
     of the op: a rank-specific op name or constant would make every TP rank
     trace a different graph (TPU_PRECOMPILE_PEER_REPLAY could not share it).
     ``chunk_tokens``: tokens per gather (VLLM_TPU_PLE_LOOKUP_CHUNK_TOKENS).
     ``head_rows``: each id column's row range (see ``resident_lookup_raw``).
+    ``ngram``: ``ngram_ids_kernel``'s keyword arguments as a tuple of items; the
+    op then takes ``(table, input_ids, query_start_loc, ngram_context,
+    vocab_start)`` and hashes the ids itself (-1 from ``query_start_loc[-1]``
+    on, as ``_lookup_ids`` masks them).
     """
 
-    def fn(table: jax.Array, ids: jax.Array, vocab_start: jax.Array) -> jax.Array:
+    def lookup(table, ids, vocab_start):
         return resident_lookup_raw(
             table,
             ids,
@@ -50,17 +56,36 @@ def build_raw_lookup_op(
             head_rows=head_rows,
         )
 
+    def hashed(table, input_ids, starts, context, vocab_start):
+        ids = ngram_ids_kernel(input_ids, starts, context, **dict(ngram))
+        return lookup(table, ids, vocab_start)
+
     suffix = "" if chunk_tokens == 8 else f"_c{chunk_tokens}"
     if owned_pct:
         suffix += f"_own{owned_pct}"
     if head_rows is not None:
         suffix += f"_heads{zlib.crc32(repr(head_rows).encode()):08x}"
-    op = pallas.jax_op(f"qwen4_exp::ple_raw_lookup_{local_rows}_{head_dim}{suffix}", fn)
+    if ngram is not None:
+        suffix += f"_ngram{zlib.crc32(repr(ngram).encode()):08x}"
+    op = pallas.jax_op(
+        f"qwen4_exp::ple_raw_lookup_{local_rows}_{head_dim}{suffix}",
+        lookup if ngram is None else hashed,
+    )
 
-    @op.register_fake
-    def fake(table, ids, vocab_start):
-        dtype = torch.int16 if table.dtype == torch.int16 else torch.int8
-        return table.new_empty((ids.shape[0], ids.shape[1] * head_dim), dtype=dtype)
+    if ngram is None:
+
+        @op.register_fake
+        def fake(table, ids, vocab_start):
+            dtype = torch.int16 if table.dtype == torch.int16 else torch.int8
+            return table.new_empty((ids.shape[0], ids.shape[1] * head_dim), dtype=dtype)
+
+    else:
+        heads = len(dict(ngram)["vocab_sizes"])
+
+        @op.register_fake
+        def fake(table, input_ids, starts, context, vocab_start):
+            dtype = torch.int16 if table.dtype == torch.int16 else torch.int8
+            return table.new_empty((input_ids.shape[0], heads * head_dim), dtype=dtype)
 
     return op
 

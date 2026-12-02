@@ -1048,7 +1048,14 @@ class Qwen4ExpBackbone(nn.Module):
         part = emb.quant_method.embedding(emb, masked.long())
         part = part.masked_fill(mask.unsqueeze(-1), 0)
         inputs = PLEInputs(ids64, query_start_loc, ngram_context)
-        raws = [p.lookup_partial(inputs, query_start_loc[-1:]) for _, p in ples]
+        # The megakernel programs (this method's callers) hash the ids in the lookup
+        # op where VLLM_TPU_MK_PLE_KERNELS registered it, from the int32 ids.
+        hashed = PLEInputs(input_ids, query_start_loc, ngram_context)
+        raws = [p.lookup_partial_hashed(hashed) for _, p in ples]
+        raws = [
+            p.lookup_partial(inputs, query_start_loc[-1:]) if raw is None else raw
+            for (_, p), raw in zip(ples, raws, strict=True)
+        ]
         if reduce is not None:
             embedding, raw = reduce(part, raws[0])
             combined = [raw]

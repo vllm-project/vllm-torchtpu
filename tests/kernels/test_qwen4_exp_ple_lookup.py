@@ -188,3 +188,78 @@ def test_head_window_matches_masked_gather(owned_pct, chunk_tokens, token_count)
         got = lookup(table, jnp.asarray(ids), operand, head_rows=head_rows)
         np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
         np.testing.assert_array_equal(np.asarray(got), _expected(rows, ids, start))
+
+
+def _ngram_ids_reference(
+    tokens, starts, context, multipliers, sizes, offsets, eos, per
+):
+    """``models.vllm.qwen4_exp.ple.ngram_ids`` with ``token_requests`` and the
+    valid-token mask of ``_lookup_ids``, in Python integers."""
+    count, (requests, context_len) = len(tokens), context.shape
+    out = np.full((count, len(sizes)), -1, np.int64)
+    for t in range(min(count, int(starts[-1]))):
+        req = sum(int(t >= s) for s in starts[1:requests])
+        pos = t - int(starts[req])
+        mixed, crossed, per_ngram = int(tokens[t]) * multipliers[0], False, []
+        for shift in range(1, context_len + 1):
+            if pos >= shift:
+                token = int(tokens[t - shift])
+            else:
+                token = int(
+                    context[
+                        req, min(max(context_len - shift + pos, 0), context_len - 1)
+                    ]
+                )
+            token = eos if crossed else token
+            crossed = crossed or token == eos
+            mixed ^= token * multipliers[shift]
+            per_ngram.append(mixed)
+        for head, (size, offset) in enumerate(zip(sizes, offsets, strict=True)):
+            out[t, head] = per_ngram[head // per] % size + offset
+    return out
+
+
+@pytest.mark.parametrize(
+    "requests,token_count", [(1, 4), (16, 4), (16, 8), (3, 16), (16, 64)]
+)
+def test_ngram_ids_kernel_matches_int64_hash(requests, token_count):
+    from vllm_torchtpu.kernels.qwen4_exp.ple import ngram_ids_kernel
+
+    rng = np.random.default_rng(requests * 100 + token_count)
+    vocab, eos, per, context_len = 248320, 248044, 8, 2
+    half_bound = ((1 << 63) - 1) // vocab // 2
+    multipliers = [
+        2 * int(rng.integers(0, half_bound)) + 1 for _ in range(context_len + 1)
+    ]
+    multipliers[0] = 2 * (half_bound - 1) + 1  # the largest product
+    sizes = [20_000_003 + int(rng.integers(0, 5000)) for _ in range(context_len * per)]
+    offsets = [sum(sizes[:h]) for h in range(len(sizes))]
+    tokens = rng.integers(0, vocab, token_count)
+    tokens[rng.random(token_count) < 0.15] = eos
+    context = rng.integers(0, vocab, (requests, context_len))
+    context[rng.random(context.shape) < 0.2] = eos
+    cuts = np.sort(rng.integers(0, token_count + 1, requests - 1))
+    end = int(rng.integers(max(cuts[-1] if requests > 1 else 1, 1), token_count + 1))
+    starts = np.concatenate([[0], cuts, [end]])
+    if requests > 1 and token_count == 4 * requests:  # a uniform verify step
+        starts = 4 * np.arange(requests + 1)
+    expected = _ngram_ids_reference(
+        tokens, starts, context, multipliers, sizes, offsets, eos, per
+    )
+    actual = jax.jit(
+        lambda i, s, c: ngram_ids_kernel(
+            i,
+            s,
+            c,
+            multipliers=multipliers,
+            vocab_sizes=sizes,
+            offsets=offsets,
+            eos_token_id=eos,
+            heads_per_ngram=per,
+        )
+    )(
+        jnp.asarray(tokens, jnp.int32),
+        jnp.asarray(starts, jnp.int32),
+        jnp.asarray(context, jnp.int32),
+    )
+    np.testing.assert_array_equal(np.asarray(actual), expected)

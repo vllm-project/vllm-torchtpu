@@ -6,6 +6,8 @@ import math
 
 import jax
 import jax.numpy as jnp
+from jax.experimental import pallas as pl
+from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu import envs
 
@@ -167,6 +169,142 @@ def resident_lookup_raw(
 
     result = jax.lax.map(body, padded.reshape(-1, chunk, heads))
     return result.reshape(-1, embedding_dim)[:token_count]
+
+
+_LIMB = 16  # bits per limb of the 64-bit hash values (four int32 limbs)
+_NIBBLE = 4  # bits the remainder absorbs per step
+
+
+def _limbs(value: int) -> list[int]:
+    return [(value >> (_LIMB * k)) & ((1 << _LIMB) - 1) for k in range(4)]
+
+
+def _product(token, multiplier: int):
+    """``token * multiplier mod 2**64`` as four 16-bit limbs, for int32
+    ``token`` in [0, 2**31): every partial product is a wrapping int32 product
+    of a 16-bit token half and a 16-bit multiplier limb, split into halves."""
+    halves = (token & 0xFFFF, jax.lax.shift_right_logical(token, _LIMB))
+    sums = [jnp.zeros_like(token) for _ in range(4)]
+    for i, half in enumerate(halves):
+        for k, limb in enumerate(_limbs(multiplier)):
+            if not limb or i + k > 3:
+                continue
+            part = half * jnp.int32(limb)
+            sums[i + k] = sums[i + k] + (part & 0xFFFF)
+            if i + k < 3:
+                sums[i + k + 1] = sums[i + k + 1] + jax.lax.shift_right_logical(
+                    part, _LIMB
+                )
+    limbs, carry = [], jnp.zeros_like(token)
+    for total in sums:
+        total = total + carry
+        limbs.append(total & 0xFFFF)
+        carry = jax.lax.shift_right_logical(total, _LIMB)
+    return limbs
+
+
+def _remainder(limbs, divisors):
+    """``value % divisors`` for the 64-bit value in four 16-bit ``limbs``:
+    Horner over 4-bit groups from the top, each step a few conditional
+    subtractions of ``divisor * 2**k`` (``rest * 16 + 15 < 2**31`` for divisors
+    below 2**26). Exact integer arithmetic throughout."""
+    rest = jnp.zeros_like(limbs[0])
+    for limb in reversed(limbs):
+        for shift in range(_LIMB - _NIBBLE, -1, -_NIBBLE):
+            rest = rest * (1 << _NIBBLE) + (
+                jax.lax.shift_right_logical(limb, shift) & ((1 << _NIBBLE) - 1)
+            )
+            for k in range(_NIBBLE - 1, -1, -1):
+                scaled = divisors * (1 << k)
+                rest = jnp.where(rest >= scaled, rest - scaled, rest)
+    return rest
+
+
+def ngram_ids_kernel(
+    input_ids,
+    starts,
+    context,
+    *,
+    multipliers,
+    vocab_sizes,
+    offsets,
+    eos_token_id: int,
+    heads_per_ngram: int,
+):
+    """``ngram_ids`` of every token, -1 from token ``starts[-1]`` on, in one
+    Pallas call: int32 [tokens, heads].
+
+    ``input_ids`` int32 [T], ``starts`` int32 [R + 1] (the step's
+    ``query_start_loc``), ``context`` int32 [R, ngram_size - 1] as
+    ``ngram_ids`` takes them; the request and chunk position of each token are
+    ``token_requests``'s (the last request whose start is at most the token).
+    Each token's predecessors are picked in scalar code; the 64-bit hashes are
+    exact limb arithmetic and the head remainders exact conditional
+    subtractions on the vector unit. Tokens must lie in [0, 2**31) with
+    ``token * multiplier < 2**63`` (``layer_multipliers``), as for
+    ``ngram_ids``.
+    """
+    (token_count,) = input_ids.shape
+    requests, context_len = context.shape
+    heads = len(vocab_sizes)
+    assert (
+        len(multipliers) == context_len + 1 and heads == context_len * heads_per_ngram
+    )
+    assert max(vocab_sizes) < 1 << (31 - _NIBBLE - 1), vocab_sizes
+    if token_count == 0:
+        return jnp.zeros((0, heads), jnp.int32)
+
+    def kernel(ids_r, starts_r, context_r, out_ref, tokens_ref):
+        req = jnp.int32(0)
+        for t in range(token_count):
+            req = jax.lax.while_loop(
+                lambda r, t=t: (r < requests - 1) & (starts_r[r + 1] <= t),
+                lambda r: r + 1,
+                req,
+            )
+            pos = t - starts_r[req]
+            values = [ids_r[t]]
+            crossed = False
+            for shift in range(1, context_len + 1):
+                column = jnp.clip(context_len - shift + pos, 0, context_len - 1)
+                token = context_r[req, column]
+                if t >= shift:
+                    token = jnp.where(pos >= shift, ids_r[t - shift], token)
+                token = jnp.where(crossed, eos_token_id, token)
+                crossed = crossed | (token == eos_token_id)
+                values.append(token)
+            for shift, token in enumerate(values):
+                tokens_ref[shift, pl.ds(t, 1), :] = jnp.full((1, heads), token)
+        lane = jax.lax.broadcasted_iota(jnp.int32, (token_count, heads), 1)
+        row = jax.lax.broadcasted_iota(jnp.int32, (token_count, heads), 0)
+
+        def per_lane(values):
+            out = jnp.full((token_count, heads), values[0], jnp.int32)
+            for head, value in enumerate(values[1:], 1):
+                out = jnp.where(lane == head, value, out)
+            return out
+
+        mixed = _product(tokens_ref[0], multipliers[0])
+        hashed = mixed
+        for shift in range(1, context_len + 1):
+            term = _product(tokens_ref[shift], multipliers[shift])
+            mixed = [a ^ b for a, b in zip(mixed, term, strict=True)]
+            # Heads of n-gram block `shift - 1` hash its value.
+            block = lane >= (shift - 1) * heads_per_ngram
+            hashed = [
+                jnp.where(block, m, h) for m, h in zip(mixed, hashed, strict=True)
+            ]
+        ids = _remainder(hashed, per_lane(vocab_sizes)) + per_lane(offsets)
+        out_ref[...] = jnp.where(row < starts_r[requests], ids, -1)
+
+    smem = pl.BlockSpec(memory_space=pltpu.SMEM)
+    return pl.pallas_call(
+        kernel,
+        in_specs=[smem, smem, smem],
+        out_shape=jax.ShapeDtypeStruct((token_count, heads), jnp.int32),
+        scratch_shapes=[pltpu.VMEM((context_len + 1, token_count, heads), jnp.int32)],
+        name="ple_ngram_ids",
+    )(input_ids.astype(jnp.int32), starts.astype(jnp.int32), context.astype(jnp.int32))
 
 
 def decode_embeddings(raw_embeddings, scale):
