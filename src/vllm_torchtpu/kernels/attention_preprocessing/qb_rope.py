@@ -59,13 +59,7 @@ def _qb_rope_kernel(
     last_rows,
     real_rows,
     resident_head,
-    chip_pair=False,
 ):
-    # ``chip_pair``: refs start with the scalar-prefetched [mate, half] ids and end
-    # with the chip-pair exchange semaphores (``fused_qb_rope_pair``).
-    ids_ref = None
-    if chip_pair:
-        ids_ref, *refs = refs
     qr_ref, weight_hbm, scale_ref, rope_rows_ref, *refs = refs
     head_ref = None
     if resident_head:
@@ -85,12 +79,8 @@ def _qb_rope_kernel(
         weight_sems,
         *row_pads,
     ) = refs
-    if chip_pair:
-        *row_pads, row_sems, send_sem, row_recv, out_send, out_recv = row_pads
     window, tile = pl.program_id(0), pl.program_id(1)
     windows, tiles = pl.num_programs(0), pl.num_programs(1)
-    # This core's first head window: each core of a pair runs half of them.
-    window0 = 0 if ids_ref is None else ids_ref[1] * windows
     slots = obuf_ref.shape[0]
     step = window * tiles + tile
     last = windows * tiles * pairs - 1
@@ -102,7 +92,7 @@ def _qb_rope_kernel(
     def weight_copy(w, pair):
         """Head pair ``pair`` of window ``w`` into half ``w % 2`` of the buffer."""
         columns = pl.ds(
-            pl.multiple_of(((window0 + w) * pairs + pair) * 2 * head_dim, 2 * head_dim),
+            pl.multiple_of((w * pairs + pair) * 2 * head_dim, 2 * head_dim),
             2 * head_dim,
         )
         return pltpu.make_async_copy(
@@ -124,48 +114,10 @@ def _qb_rope_kernel(
 
         jax.lax.fori_loop(head_pairs, pairs, issue, None)
 
-    if chip_pair:
-        mate, half = ids_ref[0], ids_ref[1]
-        peer = dict(device_id=(mate,), device_id_type=pl.DeviceIdType.MESH)
-        # Both cores' rows fill the tile: half h's at rows h * real_rows.
-        mine = pl.multiple_of(half * real_rows, _BF16_ROW_TILE)
-        theirs = pl.multiple_of(real_rows - mine, _BF16_ROW_TILE)
-
-    def exchange_rows():
-        """This core's rows into both cores' row tiles, at this half's rows."""
-        sources = (qr_ref, rope_rows_ref)
-        local = [
-            pltpu.make_async_copy(src, pad.at[pl.ds(mine, real_rows)], row_sems.at[i])
-            for i, (src, pad) in enumerate(zip(sources, row_pads))
-        ]
-        remote = [
-            pltpu.make_async_remote_copy(
-                src, pad.at[pl.ds(mine, real_rows)], send_sem, row_recv.at[i], **peer
-            )
-            for i, (src, pad) in enumerate(zip(sources, row_pads))
-        ]
-        # The mate must be inside this call before anything lands in its
-        # scratch or output; signal first, wait once the local copies run.
-        barrier = pltpu.get_barrier_semaphore()
-        pl.semaphore_signal(barrier, 1, **peer)
-        for c in local:
-            c.start()
-        pl.semaphore_wait(barrier, 1)
-        for c in remote:
-            c.start()
-        for c in local:
-            c.wait()
-        for c in remote:
-            c.wait_recv()  # the mate's rows, same size, same semaphore
-            c.wait_send()
-
     @pl.when(window == 0)
     def prepare_rows():
         qr_rows, rope_rows = qr_ref, rope_rows_ref
-        if chip_pair:
-            qr_rows, rope_rows = row_pads
-            exchange_rows()
-        elif real_rows is not None:
+        if real_rows is not None:
             # The tile's rows past the real tokens are zero, as the wrapper's
             # pad would make them.
             qr_rows, rope_rows = row_pads
@@ -198,36 +150,8 @@ def _qb_rope_kernel(
             sems.at[g % slots],
         )
 
-    def pair_copies(g):
-        """Pair g's output rows: this core's to its output, the mate's to the
-        mate's output (``chip_pair``; one token tile)."""
-        slot = g % slots
-        column = (window0 + g // pairs) * pairs + g % pairs
-        dst = out_words.at[pl.ds(0, real_rows), column, :]
-        return (
-            pltpu.make_async_copy(
-                obuf_ref.at[slot, pl.ds(mine, real_rows)], dst, sems.at[slot]
-            ),
-            pltpu.make_async_remote_copy(
-                obuf_ref.at[slot, pl.ds(theirs, real_rows)],
-                dst,
-                out_send.at[slot],
-                out_recv,
-                **peer,
-            ),
-        )
-
     def dma(g, action):
         """Start or wait pair g's output DMA (a ragged last tile copies fewer rows)."""
-        if chip_pair:
-            local, remote = pair_copies(g)
-            if action == "start":
-                local.start()
-                remote.start()
-            else:
-                local.wait()
-                remote.wait_send()
-            return
         if last_rows == tb:
             getattr(copy(g), action)()
             return
@@ -296,7 +220,7 @@ def _qb_rope_kernel(
         g = jnp.maximum(g, 0)  # step 0's "previous pair": compute on safe rows
         t, q = g // pairs, g % pairs
         rows0 = pl.multiple_of((t % tiles) * tb, _ROW_ALIGN)
-        head0 = ((window0 + t // tiles) * pairs + q) * 2
+        head0 = ((t // tiles) * pairs + q) * 2
         slot = g % slots
         source = products[parity]
         for f in range(tb // post_fragment):
@@ -361,12 +285,6 @@ def _qb_rope_kernel(
         post(last, 1)
         for back in range(slots):
             dma(last - back, "wait")
-        if chip_pair:
-            # The mate's copies of every pair into this core's output.
-            def receive(g, _):
-                pair_copies(g)[1].wait_recv()
-
-            jax.lax.fori_loop(0, windows * pairs, receive, None)
 
 
 def vmem_bytes(
@@ -686,6 +604,194 @@ def is_pair_supported(qr: jax.Array, weight: jax.Array, head_dim: int = 512) -> 
     )
 
 
+def _qb_rope_pair_kernel(
+    ids_ref,  # SMEM [2] i32: the chip-mate's mesh index, this core's half
+    qr_ref,  # VMEM [T, rank] bf16: this core's rows
+    weight_hbm,  # HBM [rank, heads * head_dim] fp8
+    scale_ref,  # VMEM [heads * head_dim] f32
+    rope_ref,  # VMEM [T, rotary_dim] f32
+    head_ref,  # VMEM [rank, staged * 2 * head_dim] fp8: this half's first pairs
+    out_hbm,  # HBM [T, heads, head_dim] bf16: this core's rows
+    # VMEM scratch. Rows are both cores' (2T), half h's at rows h * T.
+    encoded_ref,  # [2T, rank] fp8
+    row_scale_ref,  # [2T, 1] f32
+    coeff_ref,  # [2, 2T, 128] f32: RoPE cos and sign-folded sin lanes
+    products_ref,  # [2, 2, 2T, head_dim] f32: [parity, head of the pair]
+    obuf_ref,  # [slots, 2T, head_dim] u32: packed head pairs
+    weight_ref,  # [pairs - staged, rank, 2 * head_dim] fp8: the streamed pairs
+    qr_pad,  # [2T, rank] bf16
+    rope_pad,  # [2T, rotary_dim] f32
+    weight_sems,  # DMA [pairs - staged]
+    out_sems,  # DMA [slots]: output copies to this core's output
+    row_sems,  # DMA [2]: local row copies
+    send_sem,  # DMA: every row copy to the mate
+    row_recv,  # DMA [2]: the mate's rows
+    out_send,  # DMA [slots]: output copies to the mate
+    out_recv,  # DMA: the mate's output copies
+    *,
+    head_dim,
+    quant_fragment,
+):
+    """``_qb_rope_kernel``'s arithmetic for one token tile of both cores' rows
+    and this core's half of the head pairs. Every pair's dots and the previous
+    pair's epilogue share one branch-free loop body; the loops split where
+    the weights' source and the output-slot reuse change."""
+    tokens = qr_ref.shape[0]
+    rows = 2 * tokens
+    pairs = weight_ref.shape[0] + head_ref.shape[1] // (2 * head_dim)
+    staged = pairs - weight_ref.shape[0]
+    slots = obuf_ref.shape[0]
+    tail_start = head_dim - _LANE
+    mate, half = ids_ref[0], ids_ref[1]
+    peer = dict(device_id=(mate,), device_id_type=pl.DeviceIdType.MESH)
+    mine = pl.multiple_of(half * tokens, _BF16_ROW_TILE)
+    theirs = pl.multiple_of(tokens - mine, _BF16_ROW_TILE)
+    first_pair = half * pairs  # this half's first head pair
+    out_words = out_hbm.bitcast(jnp.uint32)  # [T, heads / 2, head_dim]
+
+    def weight_copy(p):
+        columns = pl.ds(
+            pl.multiple_of((first_pair + p) * 2 * head_dim, 2 * head_dim), 2 * head_dim
+        )
+        return pltpu.make_async_copy(
+            weight_hbm.at[:, columns],
+            weight_ref.at[p - staged],
+            weight_sems.at[p - staged],
+        )
+
+    def pair_copies(p):
+        """Pair p's output rows: this core's to its output, the mate's to the
+        mate's output."""
+        dst = out_words.at[:, first_pair + p, :]
+        slot = p % slots
+        return (
+            pltpu.make_async_copy(
+                obuf_ref.at[slot, pl.ds(mine, tokens)], dst, out_sems.at[slot]
+            ),
+            pltpu.make_async_remote_copy(
+                obuf_ref.at[slot, pl.ds(theirs, tokens)],
+                dst,
+                out_send.at[slot],
+                out_recv,
+                **peer,
+            ),
+        )
+
+    # Weights stream on their own DMA priority, so row loads and output
+    # copies (priority 0) never queue behind them.
+    for p in range(staged, pairs):
+        weight_copy(p).start(priority=1)
+
+    # Both cores' rows into both cores' row tiles, at each half's rows. The
+    # mate must be inside this call before anything lands in its scratch or
+    # output; signal first, wait once the local copies run.
+    sources = (qr_ref, rope_ref)
+    local = [
+        pltpu.make_async_copy(src, pad.at[pl.ds(mine, tokens)], row_sems.at[i])
+        for i, (src, pad) in enumerate(zip(sources, (qr_pad, rope_pad)))
+    ]
+    remote = [
+        pltpu.make_async_remote_copy(
+            src, pad.at[pl.ds(mine, tokens)], send_sem, row_recv.at[i], **peer
+        )
+        for i, (src, pad) in enumerate(zip(sources, (qr_pad, rope_pad)))
+    ]
+    barrier = pltpu.get_barrier_semaphore()
+    pl.semaphore_signal(barrier, 1, **peer)
+    for c in local:
+        c.start()
+    pl.semaphore_wait(barrier, 1)
+    for c in remote:
+        c.start()
+    for c in local:
+        c.wait()
+    for c in remote:
+        c.wait_recv()  # the mate's rows, same size, same semaphore
+        c.wait_send()
+
+    for start in range(0, rows, quant_fragment):
+        fragment = pl.ds(start, quant_fragment)
+        encoded, scale = _quantize_rows(qr_pad[fragment, :])
+        encoded_ref[fragment, :] = encoded
+        row_scale_ref[fragment, :] = scale
+    cos_lanes, sin_lanes = rope_gather.coefficients(rope_pad[...])
+    coeff_ref[0] = cos_lanes
+    coeff_ref[1] = sin_lanes
+
+    def matmul(p, streamed):
+        if streamed:
+            weight_copy(p).wait()
+            weights = weight_ref.at[p - staged]
+        else:
+            columns = pl.multiple_of(p * 2 * head_dim, 2 * head_dim)
+            weights = head_ref.at[:, pl.ds(columns, 2 * head_dim)]
+        for h in range(2):
+            products_ref[p % 2, h] = jnp.dot(
+                encoded_ref[...],
+                weights[:, pl.ds(h * head_dim, head_dim)],
+                preferred_element_type=jnp.float32,
+            )
+
+    def post(p):
+        """Scale, round, rotate and pack pair p, then start its copies."""
+        head0 = (first_pair + p) * 2
+        halves = []
+        for h in range(2):
+            columns = pl.ds(pl.multiple_of((head0 + h) * head_dim, head_dim), head_dim)
+            projected = products_ref[p % 2, h] * row_scale_ref[...]
+            projected = (projected * scale_ref[columns][None, :]).astype(jnp.bfloat16)
+            tail = projected[:, -_LANE:].astype(jnp.float32)
+            partner = _lane_gather(tail, jnp.arange(_LANE) ^ 1)
+            rotated = (tail * coeff_ref[0] + partner * coeff_ref[1]).astype(
+                jnp.bfloat16
+            )
+            halves.append(
+                (projected[:, :-_LANE].astype(jnp.float32), rotated.astype(jnp.float32))
+            )
+        (low_plain, low_tail), (high_plain, high_tail) = halves
+        # Values are already BF16-rounded, so the FP32->BF16 pack is exact.
+        slot = p % slots
+        obuf_ref[slot, :, pl.ds(0, tail_start)] = pltpu.pack_elementwise(
+            [low_plain, high_plain], packed_dtype=jnp.bfloat16
+        )
+        obuf_ref[slot, :, pl.ds(tail_start, _LANE)] = pltpu.pack_elementwise(
+            [low_tail, high_tail], packed_dtype=jnp.bfloat16
+        )
+        for c in pair_copies(p):
+            c.start()
+
+    def reclaim(p):
+        """Wait for the copies that last used pair p's output slot."""
+        local_copy, remote_copy = pair_copies(p - slots)
+        local_copy.wait()
+        remote_copy.wait_send()
+
+    def steps(first, last, streamed, reuse):
+        """Pairs [first, last): each one's dots beside the previous pair's
+        epilogue; ``reuse``: the previous pair's slot was used before."""
+
+        def step(p, _):
+            if reuse:
+                reclaim(p - 1)
+            matmul(p, streamed)
+            post(p - 1)
+
+        jax.lax.fori_loop(first, last, step, None)
+
+    matmul(0, staged == 0)
+    steps(1, staged, False, False)
+    steps(max(staged, 1), slots + 1, True, False)
+    steps(slots + 1, pairs, True, True)
+    reclaim(pairs - 1)
+    post(pairs - 1)
+    for p in range(max(pairs - slots, 0), pairs):
+        local_copy, remote_copy = pair_copies(p)
+        local_copy.wait()
+        remote_copy.wait_send()
+    for p in range(pairs):
+        pair_copies(p)[1].wait_recv()  # the mate's copies into this output
+
+
 def fused_qb_rope_pair(
     qr: jax.Array,
     weight: jax.Array,
@@ -693,17 +799,17 @@ def fused_qb_rope_pair(
     rope_rows: jax.Array,
     ids: jax.Array,
     *,
+    head: jax.Array,
     head_dim: int = 512,
-    head: jax.Array | None = None,
 ) -> jax.Array:
     """``fused_qb_rope(qr, ..., exact_rows=True)``, bit for bit, with the
     work split between this core and its chip-mate, which runs the same call
     on its own rows: each projects half of the heads for both cores' rows
     and sends the mate its rows of them. ``ids`` is [the mate's mesh index,
     this core's half]. Call inside ``shard_map`` over the mesh axis ``ids``
-    indexes; the two cores of a pair hold the same weights. ``head``, as in
-    ``fused_qb_rope``, holds the first head pairs of this core's first head
-    window (``pair_head_columns``)."""
+    indexes; the two cores of a pair hold the same weights. ``head``, read
+    from VMEM, holds the first head pairs of this core's half
+    (``pair_head_columns``)."""
     _check_projection_shapes(qr, weight, weight_scale)
     if not is_pair_supported(qr, weight, head_dim):
         raise ValueError("Paired Q-B projection requires qualified inputs")
@@ -714,88 +820,75 @@ def fused_qb_rope_pair(
     # The single-core call's configuration at the same tile, so every dot and
     # epilogue runs on the same shapes.
     config = default_config(rows, rank, heads)
-    hb = config.head_block
-    windows = heads // 2 // hb
-    check_config(config, rows, heads // 2)
+    pairs = heads // 4
+    staged = head.shape[1] // (2 * head_dim)
+    if (
+        head.shape[0] != rank
+        or head.dtype != weight.dtype
+        or head.shape[1] % (2 * head_dim)
+        or not 0 < staged < pairs
+    ):
+        raise ValueError("head must be the first pairs of a core's half")
+    # The kernel's loops: head pairs, then streamed pairs before and after the
+    # output slots wrap.
+    assert staged <= config.output_slots < pairs
     rotary_dim = rope_rows.shape[1]
-    weight_scale = weight_scale.reshape(-1)
-
-    def fixed(h, t, *_):
-        return (0, 0)
-
-    once = pl.Buffered(buffer_count=1)
+    slots = config.output_slots
+    vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
     dma = pltpu.SemaphoreType.DMA
-    grid_spec = pltpu.PrefetchScalarGridSpec(
-        num_scalar_prefetch=1,
-        grid=(windows, 1),
-        in_specs=[
-            pl.BlockSpec((tokens, rank), fixed, once),
-            pl.BlockSpec(memory_space=pltpu.HBM),  # streamed per head pair
-            pl.BlockSpec(weight_scale.shape, lambda h, t, *_: (0,), once),
-            pl.BlockSpec((tokens, rotary_dim), fixed, once),
-        ]
-        + ([] if head is None else [pl.BlockSpec(head.shape, fixed, once)]),
-        out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
-        scratch_shapes=(
-            pltpu.VMEM((rows, rank), jnp.float8_e4m3fn),
-            pltpu.VMEM((rows, 1), jnp.float32),
-            pltpu.VMEM((2, rows, _LANE), jnp.float32),
-            pltpu.VMEM((2, rows, head_dim), jnp.float32),
-            pltpu.VMEM((2, rows, head_dim), jnp.float32),
-            pltpu.VMEM((config.output_slots, rows, head_dim), jnp.uint32),
-            dma((config.output_slots,)),
-            pltpu.VMEM((2, hb // 2, rank, 2 * head_dim), weight.dtype),
-            dma((2, hb // 2)),
-            pltpu.VMEM((rows, rank), qr.dtype),
-            pltpu.VMEM((rows, rotary_dim), rope_rows.dtype),
-            dma((2,)),  # local row copies
-            dma,  # every row copy to the mate
-            dma((2,)),  # the mate's rows
-            dma((config.output_slots,)),  # output copies to the mate
-            dma,  # the mate's output copies
-        ),
+    # The scratch below (lane/sublane padding included) plus a margin: what
+    # VMEM the call leaves is where XLA keeps its staged inputs and the
+    # layer's small live values across the call.
+    scratch = (
+        (pairs - staged) * rank * 2 * head_dim  # FP8 streamed pairs
+        + rows * (rank + 4 * _LANE + 2 * 4 * _LANE)  # FP8 rows, row scale, coeff
+        + (4 + slots) * rows * head_dim * 4  # products, output slots
+        + rows * (rank * 2 + _LANE * 4)  # row pads
     )
-    kernel = functools.partial(
-        _qb_rope_kernel,
-        head_dim=head_dim,
-        tb=rows,
-        pairs=hb // 2,
-        quant_fragment=config.quant_fragment,
-        post_fragment=config.post_fragment,
-        token_offset=0,
-        aliased=False,
-        last_rows=rows,
-        real_rows=tokens,
-        resident_head=head is not None,
-        chip_pair=True,
-    )
-    vmem_limit = config.vmem_limit_bytes
-    operands = (qr, weight, weight_scale, rope_rows)
-    if head is not None:
-        if (
-            head.shape[0] != rank
-            or head.dtype != weight.dtype
-            or head.shape[1] > (hb * head_dim)
-        ):
-            raise ValueError("head must be the first pairs of a core's head window")
-        operands += (head,)
-        # As fused_qb_rope: XLA stages the head into VMEM only if it fits
-        # beside the call's scoped VMEM.
-        vmem_limit = min(
-            vmem_limit - head.size * head.dtype.itemsize,
-            vmem_bytes(config, rows, rank, heads, head_dim, True) + _VMEM_MARGIN,
-        )
+    vmem_limit = scratch + _VMEM_MARGIN
     return pl.pallas_call(
-        kernel,
-        grid_spec=grid_spec,
+        functools.partial(
+            _qb_rope_pair_kernel,
+            head_dim=head_dim,
+            quant_fragment=config.quant_fragment,
+        ),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1,
+            grid=(),
+            in_specs=[vmem, pl.BlockSpec(memory_space=pltpu.HBM), vmem, vmem, vmem],
+            out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
+            scratch_shapes=(
+                pltpu.VMEM((rows, rank), jnp.float8_e4m3fn),
+                pltpu.VMEM((rows, 1), jnp.float32),
+                pltpu.VMEM((2, rows, _LANE), jnp.float32),
+                pltpu.VMEM((2, 2, rows, head_dim), jnp.float32),
+                pltpu.VMEM((slots, rows, head_dim), jnp.uint32),
+                pltpu.VMEM((pairs - staged, rank, 2 * head_dim), weight.dtype),
+                pltpu.VMEM((rows, rank), qr.dtype),
+                pltpu.VMEM((rows, rotary_dim), rope_rows.dtype),
+                dma((pairs - staged,)),
+                dma((slots,)),
+                dma((2,)),
+                dma,
+                dma((2,)),
+                dma((slots,)),
+                dma,
+            ),
+        ),
         out_shape=pltpu.HBM((tokens, heads, head_dim), jnp.bfloat16),
         compiler_params=pltpu.CompilerParams(
-            dimension_semantics=("arbitrary", "arbitrary"),
             vmem_limit_bytes=vmem_limit,
             collective_id=PAIR_COLLECTIVE_ID,
         ),
-        name=f"qb_rope_pair_t{rows}_h{hb}_s{config.output_slots}",
-    )(ids.astype(jnp.int32).reshape(2), *operands)
+        name=f"qb_rope_pair_t{rows}_p{pairs}_s{slots}",
+    )(
+        ids.astype(jnp.int32).reshape(2),
+        qr,
+        weight,
+        weight_scale.reshape(-1),
+        rope_rows,
+        head,
+    )
 
 
 def pair_head_columns(
