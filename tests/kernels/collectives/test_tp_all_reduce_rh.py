@@ -258,7 +258,7 @@ def _q_tree_ref(parts, order, mode):
     return out
 
 
-@pytest.mark.parametrize("mode", rh.Q_MODES)
+@pytest.mark.parametrize("mode", ("i8", "i8rs"))
 @pytest.mark.parametrize("order", ORDERS)
 @pytest.mark.parametrize("rows,nparts", [(64, 1), (128, 2)])
 def test_rh_int8_bits_follow_the_tree(interpret, mode, order, rows, nparts):
@@ -496,3 +496,88 @@ def test_flag_default_off(monkeypatch):
     assert par._rh_table(None, 8) is None
     monkeypatch.delenv("TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS", raising=False)
     assert par.envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS == 0
+
+
+def _f4_add(keep, sent):
+    """keep + the receiver's decoded copy of `sent` (mode e2m1). Eager, not
+    one XLA program: XLA's excess precision would keep the bf16 scale in f32
+    across the fused encode / decode, which the kernel's bf16 buffer rounds."""
+    return keep + rh.dequantize_f4(*rh.quantize_f4(sent))
+
+
+def _f4_tree_ref(parts, order):
+    """Mode e2m1 on the host: `_q_tree_ref`'s tree with the e2m1 codec."""
+    tab = rh.layout_table(_devices(order))
+    w = parts.shape[2] // N
+    out = np.zeros(parts.shape[1:], np.float32)
+    for i in range(N):
+        k = int(tab[rh.OWN, i])
+        sl = slice(k * w, (k + 1) * w)
+
+        def s1(j):
+            return parts[j][:, sl] + parts[int(tab[rh.SIB, j])][:, sl]
+
+        def s2(j):
+            return np.asarray(_f4_add(s1(j), s1(int(tab[rh.P2, j]))))
+
+        total = np.asarray(_f4_add(s2(i), s2(int(tab[rh.P3, i]))))
+        q, sc = rh.quantize_f4(jnp.asarray(total, jnp.float32))
+        out[:, sl] = _bf16(np.asarray(rh.dequantize_f4(q, sc)))
+    return out
+
+
+def test_f4_codec_round_trip():
+    """The e2m1 grid is exact; values round to the nearest grid point of
+    their group's scale; signs and zero groups survive."""
+    g = rh.F4_GROUP_ROWS
+    grid = np.array([0, .5, 1, 1.5, 2, 3, 4, 6], np.float32)
+    v = np.zeros((128, 128), np.float32)
+    v[:16, :8] = np.tile(np.concatenate([grid, -grid])[:, None], (1, 8))
+    v[16:32, 8:16] = 6.0 * 0.3  # one value a group: exact (it is the max)
+    q, s = rh.quantize_f4(jnp.asarray(v))
+    assert q.dtype == jnp.int8 and q.shape == (64, 128)
+    assert s.dtype == jnp.bfloat16 and s.shape == (128 // g, 128)
+    back = np.asarray(rh.dequantize_f4(q, s))
+    np.testing.assert_allclose(back, v, rtol=2e-2, atol=0)
+    assert not back[32:].any()
+    x = np.random.default_rng(0).standard_normal((256, 256)).astype(np.float32)
+    back = np.asarray(rh.dequantize_f4(*rh.quantize_f4(jnp.asarray(x))))
+    rel = np.linalg.norm(back - x) / np.linalg.norm(x)
+    assert 0.05 < rel < 0.15, rel
+
+
+@pytest.mark.parametrize("order", ORDERS)
+@pytest.mark.parametrize("rows,nparts", [(128, 1), (256, 2)])
+def test_rh_e2m1_bits_follow_the_tree(interpret, order, rows, nparts):
+    """Every core returns the host model's bits (so all 8 agree)."""
+    parts = np.array(_random_parts(rows, H, seed=rows + 9))
+    parts[:, : rows // 2, :128] *= 32.0
+    got = _run_rh(parts, order, "e2m1", nparts)
+    want = _f4_tree_ref(parts, order)
+    for i in range(N):
+        np.testing.assert_array_equal(got[i], want)
+
+
+def test_rh_e2m1_precision_and_fallback(interpret):
+    """~10% rel L2 a call (i8 ~0.8%); rows e2m1 cannot tile run mode i8."""
+    parts = _random_parts(256, H, seed=33)
+    exact = parts.astype(np.float64).sum(0)
+    got = _run_rh(parts, ORDERS[1], "e2m1", 2)
+    assert np.isfinite(got).all()
+    rel = np.linalg.norm(got[0] - exact) / np.linalg.norm(exact)
+    i8 = _run_rh(parts, ORDERS[1], "i8", 2)
+    rel8 = np.linalg.norm(i8[0] - exact) / np.linalg.norm(exact)
+    assert rel8 < rel < 0.2, (rel, rel8)
+    assert not rh.f4_supported(64) and rh.f4_supported(128)
+    small = _random_parts(64, H, seed=34)
+    np.testing.assert_array_equal(_run_rh(small, ORDERS[0], "e2m1", 2),
+                                  _run_rh(small, ORDERS[0], "i8", 2))
+
+
+def test_rh_e2m1_ici_bytes():
+    """The e2m1 legs move 0.75 bytes an element, <= 0.72x mode i8's at 512 rows."""
+    w = H // N
+    m = 512
+    f4 = m * w // 2 + (m // rh.F4_GROUP_ROWS) * w * 2
+    i8 = m * w + rh.QSCALE_ROWS * w * 4
+    assert f4 / (m * w) == 0.75 and f4 / i8 <= 0.72

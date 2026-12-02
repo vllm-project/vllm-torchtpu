@@ -98,6 +98,7 @@ _DRAFT_SCOPE = False
 _QAR_TRACED: set[int] = set()
 _QRS_TRACED: set[int] = set()
 _RH_EXT_TRACED: set[int] = set()
+_RH_F4_TRACED: set[int] = set()
 
 
 def _qdq(x: jax.Array) -> jax.Array:
@@ -116,6 +117,12 @@ def _body(n: int, max_bytes: int, axis: str, direct_rows: int = 0,
           hier_min_rows: int = 0, rh_tab: np.ndarray | None = None,
           rh_min_rows: int = 0, rh_mode: str = "f32", rh_parts: int = 2,
           rh_max_rows: int = 0):
+    # "i8f4" (the target op with TPU_TP_PALLAS_ALL_REDUCE_RH_F4_MIN_ROWS):
+    # mode i8, and mode e2m1 on the buckets of at least that many rows.
+    f4_min_rows = 0
+    if rh_mode == "i8f4":
+        rh_mode, f4_min_rows = "i8", max(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_F4_MIN_ROWS, 0)
+
     def body(x, rank):
         rows, hidden = x.shape
         rh_min = rh_min_rows if rh_tab is not None else 0
@@ -143,7 +150,14 @@ def _body(n: int, max_bytes: int, axis: str, direct_rows: int = 0,
                                rh_mode, rows, hidden)
             # Its own range (up to the kernel's VMEM cap), independent of the
             # flat kernel's byte cap.
-            out = rh_ar.all_reduce(x, rank, rh_tab, rh_mode, rh_parts)
+            mode = rh_mode
+            if 0 < f4_min_rows <= rows and rh_ar.f4_supported(rows):
+                mode = "e2m1"
+                if rows not in _RH_F4_TRACED:
+                    _RH_F4_TRACED.add(rows)
+                    logger.warning("tp_all_reduce: tp_all_reduce_rh e2m1 lowered for [%d, %d]"
+                                   " (TPU_TP_PALLAS_ALL_REDUCE_RH_F4_MIN_ROWS)", rows, hidden)
+            out = rh_ar.all_reduce(x, rank, rh_tab, mode, rh_parts)
         elif 0 < kernel.view_bytes(rows, hidden, n) <= max_bytes:
             if (hier_tab is not None and rows >= hier_min_rows
                     and hier_applies_ar(rows, hidden, n, hier_rows, direct_rows)):
@@ -860,6 +874,22 @@ def arm(hidden: int, device: torch.device) -> bool:
                 raise RuntimeError("tp_all_gather_small: self-test failed")
             logger.info("tp_all_gather_small: armed (TPU_TP_PALLAS_SMALL_ALL_GATHER);"
                         " self-test passed")
+    f4_rows = max(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_F4_MIN_ROWS, 0)
+    if f4_rows and rh_tab is not None and envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE == "i8":
+        # The serving target op; the self-tests above ran without e2m1 (its
+        # ~10% rel L2 is far off their bounds). The draft op never takes it.
+        op = _make_op(*op_args, rh_mode="i8f4", tag="_f4")
+        test_rows = max(-(-f4_rows // 128) * 128, 128)
+        seen = _gather(_qar_selftest(op, rank, n, hidden, device, test_rows))
+        if len({r["digest"] for r in seen}) != 1 or max(r["rel"] for r in seen) >= 0.2:
+            raise RuntimeError(f"tp_all_reduce_rh e2m1: self-test failed: {seen}")
+        logger.warning(
+            "tp_all_reduce_rh: mode e2m1 on target all-reduces of >= %d rows (multiples of"
+            " 128, TPU_TP_PALLAS_ALL_REDUCE_RH_F4_MIN_ROWS), i8 below; self-test at %d rows"
+            " passed: rel %s", f4_rows, test_rows, [round(r["rel"], 4) for r in seen])
+    elif f4_rows:
+        logger.warning("TPU_TP_PALLAS_ALL_REDUCE_RH_F4_MIN_ROWS=%d unused: needs the RH kernel"
+                       " armed in mode i8", f4_rows)
     draft_op = _make_draft_op(op, op_args, rank, mesh_index, n, hidden, device)
     _ARMED = _Armed(
         ranks=tuple(int(r) for r in tp.ranks),
@@ -894,8 +924,9 @@ def arm(hidden: int, device: torch.device) -> bool:
 
 
 def draft_rh_mode(rh_mode: str) -> str:
-    """The RH kernel mode of the draft op: bf16 in place of the int8 modes."""
-    return "bf16" if rh_mode in rh_ar.Q_MODES else rh_mode
+    """The RH kernel mode of the draft op: bf16 in place of the int8 / e2m1
+    modes (and of the target's "i8f4")."""
+    return "bf16" if rh_mode in rh_ar.Q_MODES or rh_mode == "i8f4" else rh_mode
 
 
 def draft_op_args(op_args: tuple) -> tuple:
