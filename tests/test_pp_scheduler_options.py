@@ -750,6 +750,39 @@ def test_without_prefix_aware_the_local_hit_is_the_base_schedulers():
         assert not hasattr(request, "_tpu_local_hit_tokens")
 
 
+def test_prefix_aware_keeps_a_hit_that_is_not_divergent():
+    """A hit every group agrees on (hit_diverged False) stays vLLM's:
+    neither the reconciled lookup nor the resolver runs, and the scheduler
+    records the hit."""
+
+    def base(self, request, max_cache_hit_length=None):
+        return "blocks", 8192, 0, False
+
+    kvm = SimpleNamespace(
+        get_computed_blocks=lambda *a: pytest.fail("reconciled lookup"),
+        enable_kv_cache_events=False,
+    )
+    connector = SimpleNamespace(
+        supports_divergent_local_hybrid_hits=True,
+        resolve_divergent_local_hit_tokens=lambda *a: pytest.fail("resolver asked"),
+    )
+    request = _req(0, 16384)
+    with patch.object(Scheduler, "_get_local_prefix_cache_hit", base):
+        s = _sched(
+            connector=connector,
+            _hit_resolver=connector,
+            _prefix_aware=True,
+            kv_cache_manager=kvm,
+        )
+        assert s._get_local_prefix_cache_hit(request, 12288) == (
+            "blocks",
+            8192,
+            0,
+            False,
+        )
+    assert request._tpu_local_hit_tokens == 8192
+
+
 @pytest.mark.parametrize(
     ("answer", "expected", "local_hit"),
     [
@@ -909,6 +942,31 @@ def test_a_decode_leg_keeps_a_divergent_hit_for_its_transfer_connector(
     else:
         assert asked_with == []
         assert got == ("blocks", 8192, 0, True)
+
+
+def test_prefix_aware_answers_the_admission_lookup_from_the_memo():
+    memo = []
+
+    def memo_hit(scheduler, request, max_cache_hit_length):
+        memo.append(max_cache_hit_length)
+        return None if max_cache_hit_length == 2048 else ("memo", 8192, 0, False)
+
+    request = _req(0, 16384)
+    with (
+        patch.object(
+            Scheduler,
+            "_get_local_prefix_cache_hit",
+            lambda self, r, cap=None: ("base", 4096, 0, True),
+        ),
+        patch.object(pp_chunk_scheduler, "memo_local_prefix_cache_hit", memo_hit),
+    ):
+        s = _sched(_prefix_aware=True)
+        assert s._get_local_prefix_cache_hit(request, 12288) == ("memo", 8192, 0, False)
+        assert request._tpu_local_hit_tokens == 8192
+        # No still-exact memo: the base scheduler's lookup.
+        assert s._get_local_prefix_cache_hit(request, 2048) == ("base", 4096, 0, True)
+        assert request._tpu_local_hit_tokens == 4096
+    assert memo == [12288, 2048]
 
 
 def test_without_prefix_aware_the_resend_is_not_trimmed():

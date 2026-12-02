@@ -193,7 +193,7 @@ Capacity-preemption abort follows `kv_load_failure_policy` by default (`"fail"` 
 
 ## 7. Raiden Connector Options
 
-These opt-in options go in a connector's own `kv_connector_extra_config` in `--kv-transfer-config` (for a `TPUMultiConnector`, in the child's entry of `connectors`). Unset, each connector behaves as it does without the option. `vllm_torchtpu/distributed/kv_transfer/connector_options.py` reads them: a value must be a JSON boolean or a non-negative JSON integer as listed, and an option set on another connector than the one below is refused at start-up. Other keys of `kv_connector_extra_config` (such as `cpu_bytes_to_use`) belong to their own readers.
+These opt-in options go in a connector's own `kv_connector_extra_config` in `--kv-transfer-config`: for a connector inside a `TPUMultiConnector`, in its entry of `connectors`, and for `producer_divergent_hits`, in the `TPUMultiConnector`'s own. Unset, each connector behaves as it does without the option. `vllm_torchtpu/distributed/kv_transfer/connector_options.py` reads them: a value must be a JSON boolean or a non-negative JSON integer as listed, and an option set on another connector than the one below is refused at start-up. Other keys of `kv_connector_extra_config` (such as `cpu_bytes_to_use`) belong to their own readers.
 
 | Option | Connector | Default | Role | Effect | Limits |
 | :--- | :--- | :--- | :--- | :--- | :--- |
