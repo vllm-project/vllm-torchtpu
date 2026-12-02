@@ -98,7 +98,7 @@ def select_topk_indices(
         published = jnp.where(valid[:, None], published, -1)
         return token_ids, published
 
-    def select_width(width, prefill_chunk_rows=None):
+    def select_width(width, prefill_chunk_rows=None, live_widths=(), live_width=0):
         inputs = (q, weights, lengths)
         # A prefill chunk keeps one K tile resident across its query groups
         # when one tile (up to PACKED_FP8_RESIDENT_KEYS) covers the width.
@@ -189,6 +189,10 @@ def select_topk_indices(
                 scorer = inspect.unwrap(scorer)
             if not reuse_keys:
                 scorer = functools.partial(scorer, visible_only=True)
+            elif live_widths:
+                scorer = functools.partial(
+                    scorer, live_widths=live_widths, live_width=live_width
+                )
             scores = scorer(
                 queries,
                 banks,
@@ -356,23 +360,31 @@ def select_topk_indices(
     ):
         return select_width(score_width)
 
-    # Score only the batch's live keys: 16,384-key steps while one resident K
-    # tile covers them, then powers of two up to the full score width.
-    # Scoring all 524,288 columns for a 147K-token context (73,728 keys) took
-    # 8.9 ms per 2,048-row chunk, against 1.8 ms for 57,344 keys in one tile.
-    # Every width keeps the same score-buffer row boundaries (one chunk).
-    widths = list(
-        range(width, PACKED_FP8_RESIDENT_KEYS + 1, PACKED_FP8_WIDTH_STEP)
-    ) or [width]
-    while widths[-1] < score_width:
-        widths.append(min(2 * widths[-1], score_width))
-    # A negative padding ID keeps the original full-width prefill tile.
-    has_padding = (requests[0] >= 0) & (requests[-1] < 0)
+    # Score only the batch's live keys while one resident K tile covers them,
+    # in 16,384-key steps; longer batches score the full width. Scoring all
+    # 524,288 columns for a 147K-token context (73,728 keys) took 8.9 ms per
+    # 2,048-row chunk, against 1.8 ms for 57,344 keys in one tile.
+    # The step is a run-time scalar of one resident program: a program per
+    # width multiplied the indexer's compile time (prefill startup 2,920 s
+    # against 771 s with two programs on v7x-8).
+    steps = range(width, PACKED_FP8_RESIDENT_KEYS + 1, PACKED_FP8_WIDTH_STEP)
+    widths = tuple(w for w in steps if w < score_width)
+    if not widths:
+        return jax.lax.cond(
+            ~has_padding(requests) & (lengths.max() <= width),
+            lambda: select_width(width, chunk),
+            lambda: select_width(score_width, chunk),
+        )
     fitting = jnp.searchsorted(jnp.asarray(widths, jnp.int32), lengths.max())
-    branch = jnp.where(
-        has_padding, len(widths) - 1, jnp.minimum(fitting, len(widths) - 1)
+    live_width = jnp.asarray(widths, jnp.int32)[jnp.minimum(fitting, len(widths) - 1)]
+    # A negative padding ID keeps the original full-width prefill tile.
+    return jax.lax.cond(
+        ~has_padding(requests) & (fitting < len(widths)),
+        lambda: select_width(widths[-1], chunk, widths, live_width),
+        lambda: select_width(score_width, chunk),
     )
-    return jax.lax.switch(
-        branch,
-        [functools.partial(select_width, w, chunk) for w in widths],
-    )
+
+
+def has_padding(requests):
+    """Padding IDs trail a nonempty prefix of real requests."""
+    return (requests[0] >= 0) & (requests[-1] < 0)

@@ -47,7 +47,9 @@ def _pick(future, ends, values):
 class _DenseKernel(common.DenseKernel):
     """Refs and static tiling of one call."""
 
-    def __init__(self, smem, inputs, refs, config, info, layout, reuse_keys, block):
+    def __init__(
+        self, smem, inputs, refs, config, info, layout, reuse_keys, block, live_widths
+    ):
         super().__init__(smem, inputs, refs, config, info, layout, block)
         self.reuse_keys = reuse_keys
         self.tile_pages = self.key_tile // layout.page_size
@@ -60,6 +62,18 @@ class _DenseKernel(common.DenseKernel):
         self.half_pages = half_pages if self.half < self.fragments else self.tile_pages
         self.rest_pages = self.tile_pages - self.half_pages
         self.rest_chunk = next(c for c in (8, 6, 4, 2, 1) if self.rest_pages % c == 0)
+        # A resident tile scored at a runtime live width: each (width, count)
+        # pair emits what a tile of that width did, so outputs are unchanged.
+        self.emits = []
+        for width in live_widths:
+            count = width // self.mxu_size
+            half = pl.cdiv(pl.cdiv(count, 2), 4) * 4
+            self.emits += [(count, half, half)] if half < count else []
+            self.emits.append((count, count, half))
+        # Columns past the live width lie past every row's length, which every
+        # reader masks, so they are neither filled nor written.
+        self.live_widths = live_widths
+        self.live_width = smem[3][()] if live_widths else None
         self.selector = self.head_selector(self.head_rows[:, 0][None, :])
 
     def copy_queries(self, query, slot, wait=False, zero=False):
@@ -69,15 +83,30 @@ class _DenseKernel(common.DenseKernel):
         sem = self.q_sem.at[slot]
         _dma_rows(self.q, dst, sem, query.count, wait, src_start=query.start)
 
+    def published(self, copy):
+        """Run `copy(columns)` at the call's live width, or the full tile."""
+        if not self.live_widths:
+            copy(None)
+            return
+        index = sum(
+            (self.live_width > w).astype(jnp.int32) for w in self.live_widths[:-1]
+        )
+        lax.switch(index, [partial(copy, w) for w in self.live_widths])
+
     def release_outputs(self, pair):
         # counts: rows pending per score slot [0, 4), [4, 6) unused and
         # -inf padding row copies [6, 8) per query slot.
         for slot in (2 * pair, 2 * pair + 1)[: self.tiles]:
-            src = self.scores.at[slot]
-            _dma_rows(src, src, self.write_sem.at[slot], self.counts[slot], wait=True)
-            if self.block:
-                src, sem = self.maxima.at[slot], self.maxima_sem.at[slot]
-                _dma_rows(src, src, sem, self.counts[slot], wait=True)
+
+            def wait(columns, slot=slot):
+                src, count = self.scores.at[slot], self.counts[slot]
+                _dma_rows(src, src, self.write_sem.at[slot], count, True, size=columns)
+                if self.block:
+                    src, sem = self.maxima.at[slot], self.maxima_sem.at[slot]
+                    size = columns and columns // self.block
+                    _dma_rows(src, src, sem, count, True, size=size)
+
+            self.published(wait)
         if not self.block:
             src = self.padding.at[pl.ds(0, 1)]
             dst = self.out.at[pl.ds(0, 1), pl.ds(0, self.key_tile)]
@@ -176,14 +205,20 @@ class _QueryBlock(common.DenseQueryBlock):
 
     def publish(self, tile, wait=False):
         k, slot = self.k, self.output_slot(tile)
-        src, sem = k.scores.at[slot], k.write_sem.at[slot]
-        dst = k.out.at[:, pl.ds(tile * k.key_tile, k.key_tile)]
-        _dma_rows(src, dst, sem, self.query.count, wait, dst_start=self.first_row)
-        if k.block:
-            src, sem = k.maxima.at[slot], k.maxima_sem.at[slot]
-            columns = src.shape[-1]
-            dst = k.maxima_out.at[:, pl.ds(tile * columns, columns)]
-            _dma_rows(src, dst, sem, self.query.count, wait, dst_start=self.first_row)
+
+        def copy(size):
+            src, sem = k.scores.at[slot], k.write_sem.at[slot]
+            dst = k.out.at[:, pl.ds(tile * k.key_tile, k.key_tile)]
+            count, first = self.query.count, self.first_row
+            _dma_rows(src, dst, sem, count, wait, dst_start=first, size=size)
+            if k.block:
+                src, sem = k.maxima.at[slot], k.maxima_sem.at[slot]
+                columns = src.shape[-1]
+                dst = k.maxima_out.at[:, pl.ds(tile * columns, columns)]
+                size = size and size // k.block
+                _dma_rows(src, dst, sem, count, wait, dst_start=first, size=size)
+
+        k.published(copy)
 
     def owner(self, future):
         """Request row and local tile of a future tile."""
@@ -243,8 +278,8 @@ class _QueryBlock(common.DenseQueryBlock):
                 maxima = _block_maxima(scaled, k.block)
                 k.maxima[self.output_slot(tile), :, window] = maxima
 
-    def emit_tile(self, tile, prefetch, count):
-        """Score the first `count` fragments of `tile`; the rest are -inf."""
+    def emit_tile(self, tile, prefetch, count, end=None):
+        """Score the first `count` fragments of `tile`; the rest to `end` are -inf."""
         k = self.k
         metadata, following = self.page_slot(tile + 2), self.key_slot(tile + 2)
         if prefetch:
@@ -279,8 +314,9 @@ class _QueryBlock(common.DenseQueryBlock):
                 self.store(tile, fragment, values, remaining)
             if prefetch:
                 k.load_pages(middle, last, metadata, following)
-        if split:
-            start, width = count * k.mxu_size, k.key_tile - count * k.mxu_size
+        start = count * k.mxu_size
+        width = (k.key_tile if end is None else end) - start
+        if split and width:
             fill = jnp.full((k.q_tile, width), -jnp.inf, jnp.float32)
             k.scores[self.output_slot(tile), :, pl.ds(start, width)] = fill
             if k.block:
@@ -294,7 +330,25 @@ class _QueryBlock(common.DenseQueryBlock):
         # Every tile takes the masked path: the extra selects are free next
         # to the MXU/VPOP bound, and one emit family halves code.
         k = self.k
-        if k.half >= k.fragments:
+        if k.emits:
+            # The live width picks a tile width; a query group ending in its
+            # first half scores that half, as that width's own tile did.
+            live = self.maximum_length - tile * k.key_tile
+            index = jnp.int32(0)
+            for i, (count, emitted, half) in enumerate(k.emits):
+                picked = k.live_width == count * k.mxu_size
+                if half < count:
+                    short = live <= half * k.mxu_size
+                    picked &= short if emitted == half else ~short
+                index = jnp.where(picked, i, index)
+            lax.switch(
+                index,
+                [
+                    partial(self.emit_tile, tile, prefetch, c, n * k.mxu_size)
+                    for n, c, _ in k.emits
+                ],
+            )
+        elif k.half >= k.fragments:
             self.emit_tile(tile, prefetch, k.fragments)
         else:
             short = self.maximum_length - tile * k.key_tile <= k.half * k.mxu_size
@@ -379,7 +433,7 @@ class _QueryBlock(common.DenseQueryBlock):
         return self.following, self.lookahead, self.farthest, tiles, step, base, ready
 
 
-@jax.jit(static_argnames=common.DENSE_STATIC_ARGS)
+@jax.jit(static_argnames=common.DENSE_STATIC_ARGS + ("live_widths",))
 def fp8_paged_mqa_logits(
     q: jax.Array,
     kv_cache: jax.Array | tuple[jax.Array, jax.Array],
@@ -396,6 +450,8 @@ def fp8_paged_mqa_logits(
     query_count: int | None = None,
     reuse_keys: bool = False,
     block_maxima: int = 0,
+    live_widths: tuple[int, ...] = (),
+    live_width: jax.Array | int = 0,
 ) -> jax.Array | tuple[jax.Array, ...]:
     """Return FP32 scores for the query window; invalid scored positions are -inf.
 
@@ -418,6 +474,10 @@ def fp8_paged_mqa_logits(
             maxima of each row's `b`-key blocks of the scores, for a
             power-of-two `b` dividing 128. With maxima enabled, unscored
             tiles are unwritten and readers must mask at each row's length.
+        live_widths: Ascending widths a resident tile may score, ending at
+            `max_model_len`; `live_width` (one of them, at run time) picks one.
+            Columns past it are -inf. One program serves every width.
+        live_width: Int32 scalar; used only with `live_widths`.
     """
     tokens, heads, dim = q.shape
     tokens = tokens if query_count is None else query_count
@@ -425,6 +485,8 @@ def fp8_paged_mqa_logits(
     tile, config = paged_mqa_query_tile(query_size, heads), PACKED_FP8_MQA_CONFIG
     key_tile = dense_key_tile(max_model_len, layout.page_size, reuse_keys)
     resident = reuse_keys and key_tile >= max_model_len
+    if live_widths and not (resident and live_widths[-1] == max_model_len):
+        raise ValueError("live_widths need one resident tile of the last width")
     depth = envs.TPU_DEEPSEEK_V41_INDEXER_ISSUE_DEPTH
     config = replace(
         config,
@@ -446,9 +508,13 @@ def fp8_paged_mqa_logits(
         block_table, layout, banks[0].shape[0], max_model_len, key_tile, info.num_lanes
     )
     reuse_keys = reuse_keys and table.shape[1] == 1
+    if live_widths and not reuse_keys:
+        raise ValueError("live_widths need one resident tile of the last width")
     start = jnp.asarray(query_start, jnp.int32)
     smem = (query_start_loc, context_lens, start)
-    static = config, info, layout, reuse_keys, block
+    if live_widths:
+        smem += (jnp.asarray(live_width, jnp.int32),)
+    static = config, info, layout, reuse_keys, block, live_widths
     inputs = q, weights * q_scale, banks, table
     return common._call_dense(
         _DenseKernel,
