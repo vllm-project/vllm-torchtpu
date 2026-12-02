@@ -202,6 +202,12 @@ class AttentionMetadataBuilderContext:
     # the single `_staged_walk_products_compiled` program; None -> per-group
     # fallback.
     staged_mamba_products: dict | None = None
+    # SharedFeatures.steady_decode_metadata, for model metadata builders that
+    # reuse walk products while the step repeats: the device seq_lens bounds
+    # (`steady_decode_metadata.walk_seq_bounds`) of a steady-decode candidate
+    # (None otherwise) and whether this chunk hit the steady cache.
+    steady_walk_bounds: tuple | None = None
+    steady_hit: bool = False
 
 
 def _gather_prefill_ckpt_ids(
