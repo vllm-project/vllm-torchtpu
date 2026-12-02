@@ -165,6 +165,8 @@ PATCHES = (
         "vllm_torchtpu.platforms.tpu_platform:_patch_api_server_kernel_reload_endpoint",
         _ACTIVE,
     ),
+    # API-server reasoning-token count (VLLM_TPU_REASONING_COUNT_FAST).
+    Patch("vllm_torchtpu.reasoning_count:patch_reasoning_count_fast", _ACTIVE),
     # Model-specific patches.
     # Append patches for new models here with
     # stages=("platform_activation", "model_load") and model_config=True.

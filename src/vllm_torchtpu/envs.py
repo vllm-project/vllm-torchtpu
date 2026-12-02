@@ -189,6 +189,7 @@ if TYPE_CHECKING:
     VLLM_TPU_OFFLOAD_WAIT_TIMEOUT_S: float = 30.0
     VLLM_TPU_OFFLOAD_SAVE_RETRIES: int = 1
     VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP: bool = False
+    VLLM_TPU_REASONING_COUNT_FAST: bool = False
     TPU_SHARDED_LOAD_SYNC_EVERY: int = 512
     VLLM_TPU_MXFP4_DEVICE_DEQUANT: bool = True
     VLLM_TPU_DEBUG_PCP_LAYOUT: bool = False
@@ -1231,6 +1232,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (sets SpeculativeConfig.disable_eagle_block_drop). Host-only.
     "VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP": env_bool(
         "VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP", default=False
+    ),
+    # Count a finished stream's reasoning tokens in the API server with the
+    # parser engine's feed alone, without rebuilding its deltas and tool calls
+    # (reasoning_count.py). Same count. Host-only.
+    "VLLM_TPU_REASONING_COUNT_FAST": env_bool(
+        "VLLM_TPU_REASONING_COUNT_FAST", default=False
     ),
     # Sync the device every N tensors during sharded EP weight loading so
     # queued host copies are released; 0 disables the periodic sync.
