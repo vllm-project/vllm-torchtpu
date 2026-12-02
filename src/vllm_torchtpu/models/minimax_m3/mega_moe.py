@@ -107,7 +107,7 @@ def _refusal(layer: Any, tp_size: int) -> str | None:
     return None
 
 
-def _jax_body(n, statics):
+def _jax_body(n, statics, hier=None):
     from vllm_torchtpu.kernels.experimental.mega_moe import mega_moe
 
     plus_one, gate_ek, topk, routed_scale, eps, bd2 = statics
@@ -122,13 +122,13 @@ def _jax_body(n, statics):
         # (kernel.mega_moe auto_bd2), both bodies giving the same bits.
         return mega_moe(x_attn, residual, nw, gate_w, bias, gu_w, gu_s, dn_w, dn_s, tpd_w, tpd_s, rank,
                         valid, n=n, topk=topk, routed_scale=routed_scale,
-                        eps=eps, bd2=bd2, gate_ek=gate_ek)
+                        eps=eps, bd2=bd2, gate_ek=gate_ek, hier=hier)
 
     return body
 
 
-def _build_op(mesh, n: int, statics: tuple):
-    key = (id(mesh), n, statics)
+def _build_op(mesh, n: int, statics: tuple, hier=None):
+    key = (id(mesh), n, statics, None if hier is None else (hier[0].tobytes(), *hier[1:]))
     op = _OPS.get(key)
     if op is not None:
         return op
@@ -139,7 +139,7 @@ def _build_op(mesh, n: int, statics: tuple):
     # Every operand is this rank's tensor (sharded on axis 0) except the EP
     # start, a 0-d per-rank value the kernel never reads.
     specs = tuple(P() if i == _START else spec for i in range(_N_IN + 1))
-    body = _jax_body(n, statics)
+    body = _jax_body(n, statics, hier)
     sharded = jax.shard_map(body, mesh=mesh, in_specs=specs, out_specs=(spec, spec), check_vma=False)
 
     # torch_tpu reads the operand types from these annotations.
@@ -176,6 +176,14 @@ def arm(model: torch.nn.Module) -> int:
         logger.warning("[mega-moe] TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS ignored: the Pallas TP all-reduce is not "
                        "armed on a rank-ordered mesh (TPU_TP_PALLAS_ALL_REDUCE_MAX_BYTES)")
         return 0
+    # The served all-reduce's two-level range (TPU_TP_PALLAS_ALL_REDUCE_HIER_*): Kernel A runs the same protocol
+    # in-kernel there, so its all-reduces keep the served bits.
+    hier = None
+    if envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_ROWS > 0:
+        tab = pallas_all_reduce._hier_table(armed.mesh, tp.world_size, 0)
+        if tab is not None:
+            hier = (tab, envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_MODE, max(envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_MIN_ROWS, 1),
+                    envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_ROWS)
     count, reasons = 0, {}
     for layer in model.modules():
         if not isinstance(layer, MiniMaxM3DecoderLayer):
@@ -191,10 +199,11 @@ def arm(model: torch.nn.Module) -> int:
         statics = (getattr(norm, norm_hoist._WEIGHT, None) is None, int(g.shape[1]) == h,
                    int(routed.top_k if hasattr(routed, "top_k") else runner.moe_config.experts_per_token),
                    float(routed.routed_scaling_factor), float(norm.variance_epsilon), bool(moe_tp_dense.BD2))
-        layer.__dict__[OP_ATTR] = _build_op(armed.mesh, tp.world_size, statics)
+        layer.__dict__[OP_ATTR] = _build_op(armed.mesh, tp.world_size, statics, hier)
         count += 1
-    logger.warning("[mega-moe] TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS=%d: Kernel A armed on %d layers%s", MAX_TOKENS,
-                   count, f" (not armed: {reasons})" if reasons else "")
+    logger.warning("[mega-moe] TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS=%d: Kernel A armed on %d layers%s%s", MAX_TOKENS,
+                   count, f" (not armed: {reasons})" if reasons else "",
+                   f" (two-level all-reduce {hier[1]} on {hier[2]}..{hier[3]} rows)" if hier else "")
     return count
 
 

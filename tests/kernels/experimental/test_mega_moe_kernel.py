@@ -220,19 +220,49 @@ def test_matches_s5_rh_all_reduce():
     assert _report(got_f, want_f)["residual"]["ndiff"] == 0
 
 
-def test_matches_c16_hier_all_reduce():
-    """Against the c16 served composition at T=40, whose all-reduce takes the two-level kernel on 32..64 rows
-    (TPU_TP_PALLAS_ALL_REDUCE_HIER_MIN_ROWS=32, HIER_MODE=full, DIRECT_ROWS=16): pair sums are rounded twice
-    there, so the residual agrees with Kernel A's flat sum to about a bf16 ulp, not bitwise."""
+def _hier_spec(mode="full"):
     devs = [_Dev(i, ((i // 2) % 2, (i // 2) // 2, 0), i % 2) for i in range(N)]
-    got, want = _run(40, _weights(seed=7), hier_spec=(hier.layout_table(devs), "full", 32, 64))
+    return (hier.layout_table(devs), mode, 32, 64)
+
+
+def test_flat_kernel_vs_c16_hier_all_reduce():
+    """Kernel A without hier against the c16 served composition at T=40, whose all-reduce takes the two-level
+    kernel on 32..64 rows (HIER_MIN_ROWS=32, HIER_MODE=full, DIRECT_ROWS=16): pair sums are rounded twice there,
+    so the flat protocol's residual agrees to about a bf16 ulp, not bitwise."""
+    got, want = _run(40, _weights(seed=7), hier_spec=_hier_spec())
     rec = _report(got, want)
-    # The ulp-level residual difference moves the normed rows, so near-tie top-k swaps may appear.
     flips = _near_tie_flips(got[3][0], want[3][0], tol=2e-2)
-    print("near-tie flips", flips.tolist())
     assert len(flips) <= 40 // 8, flips
     assert 0 < rec["residual"]["ndiff"] and rec["residual"]["rel_l2"] < 5e-3
     assert rec["out"]["rel_l2"] < 2e-2
+
+
+@pytest.mark.parametrize("t,mode", [(40, "full"), (48, "full"), (32, "full"), (40, "ag"), (24, "full"), (8, "full")])
+def test_hier_all_reduce_matches_served(t, mode):
+    """With hier, both in-kernel all-reduces run the two-level protocol on 32..64 rows and the flat one below:
+    the residual is bitwise with the served composition using the same spec (the served kernel works on the
+    [16, w] view at these rows, Kernel A on [rows, h]; the per-element sum is the same), and every rank holds
+    the same output."""
+    spec = _hier_spec(mode)
+    got, want = _run(t, _weights(seed=7), hier_spec=spec, mk_kw=dict(hier=spec))
+    rec = _report(got, want)
+    assert rec["residual"]["ndiff"] == 0
+    assert all(np.array_equal(got[0][r], got[0][0]) for r in range(N))
+    flips = _near_tie_flips(got[3][0], want[3][0])
+    assert len(flips) <= max(1, t // 16), flips
+    assert rec["out"]["rel_l2"] < 2e-2
+    if rec["normed"]["ndiff"] == 0 and rec["routing"]["ndiff"] == 0:
+        assert rec["routed"]["ndiff"] == 0
+
+
+@pytest.mark.parametrize("mine,served", [("ag", "full"), ("full", "ag")])
+def test_hier_mode_mismatch_is_caught(mine, served):
+    """Fault control for the bitwise check above: Kernel A's two-level protocol in the other mode (ag sums the 8
+    partials in rank order, full rounds the pair sums first) must not pass as the served one. (A permuted chip
+    order is not a fault this check can see: the f32 sum of 4 bf16 pair sums is exact at these magnitudes.)"""
+    got, want = _run(40, _weights(seed=7), hier_spec=_hier_spec(served), mk_kw=dict(hier=_hier_spec(mine)))
+    rec = _report(got, want)
+    assert rec["residual"]["ndiff"] > 0
 
 
 @pytest.mark.parametrize("t", [8, 40, 48])
