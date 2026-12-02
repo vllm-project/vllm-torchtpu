@@ -202,9 +202,14 @@ vocabulary-parallel LM-head sampling (off by default, `"off"`):
     per shard plus cross-shard logsumexp sampling.
   - Mixed chunks combining `top_k` (`1 <= top_k <= 100`), pure-temperature, and
     greedy rows run both paths and select per row.
+  - Every other chunk (`top_p < 1.0` without `top_k`, `top_k > 100`, or a
+    mixture) finds the global `top_k` / `top_p` cutoffs by quaternary search
+    over the sharded logits and draws via two-level Gumbel-max. Temperature
+    scaling and probabilities are `float32` on this path, so on a `bfloat16`
+    head the kept set can differ from full-logits sampling, which scales and
+    normalizes in `bfloat16`.
 
-Chunks with `top_p` without `top_k` or `top_k > 100`, and steps with logprobs,
-structured outputs, `min_tokens`, `repetition_penalty`, or
+Steps with logprobs, structured outputs, `min_tokens`, `repetition_penalty`, or
 `thinking_token_budget` fall back to full logits. Ineligible model/parallelism
 configs (`TP == 1`, speculative decoding, LoRA LM heads,
 `TPU_DP_VOCAB_PARALLEL`, EP lockstep, added vocab, or custom `compute_logits`)
