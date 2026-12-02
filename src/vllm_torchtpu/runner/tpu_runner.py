@@ -1016,6 +1016,10 @@ class TPUModelRunner(GPUModelRunner):
         else:
             self.kv_cache_dtype = TPU_STR_DTYPE_TO_TORCH_DTYPE[cache_config.cache_dtype]
         self._hidden_states_dtype = cast(torch.dtype, self.dtype)
+        # The dtype of compute_selected_logits' output, the logits the
+        # samplers see: a model may compute float32 logits from bfloat16
+        # hidden states. Recorded at warmup (_precompile_compute_selected_logits).
+        self._logits_dtype: torch.dtype | None = None
 
         # Compile bucket + padding (TPU AOT compile rounds inputs up).
         self.sliding_window = self.model_config.get_sliding_window()
@@ -7534,6 +7538,7 @@ class TPUModelRunner(GPUModelRunner):
                     indices = torch.zeros(num_reqs, dtype=torch.int32).to(self.device)
                     out = self.compute_selected_logits(dummy_hidden, indices)
                     synchronize_tensors(out)
+                    self._logits_dtype = out.dtype
                     logger.info(
                         "  -- num_tokens: %d, num_seqs: %d", num_tokens, num_reqs
                     )
