@@ -99,10 +99,15 @@ def test_rope_rows_gathered_once_per_stage(monkeypatch):
         attn._rope_rows(positions.long())
 
 
-@pytest.mark.parametrize("sparse_core", [False, True])
-def test_paired_rope_rows_route(monkeypatch, sparse_core):
+@pytest.mark.parametrize(
+    "sparse_core, rows, route",
+    [(False, 2, "tc"), (True, 2, "tc"), (True, 4, "sc"), (False, 4, "tc")],
+)
+def test_paired_rope_rows_route(monkeypatch, sparse_core, rows, route):
     """Target layers gather paired rows on the TensorCore; layers that set
-    ``rope_rows_on_sparse_core`` (DSpark draft) fetch them on SparseCore."""
+    ``rope_rows_on_sparse_core`` (DSpark draft) fetch batches of at least
+    ``ROPE_ROWS_SPARSE_CORE_MIN`` rows on SparseCore."""
+    monkeypatch.setattr(v2_attn, "ROPE_ROWS_SPARSE_CORE_MIN", 4)
     attn, _ = _attn(monkeypatch)
     used = []
 
@@ -121,8 +126,8 @@ def test_paired_rope_rows_route(monkeypatch, sparse_core):
     attn._tpu_rope_pairs = torch.arange(32.0).reshape(8, 4)
     if sparse_core:
         attn.rope_rows_on_sparse_core = True
-    attn._rope_rows(torch.tensor([3, 5], dtype=torch.int32))
-    assert used == ["sc" if sparse_core else "tc"]
+    attn._rope_rows(torch.arange(rows, dtype=torch.int32))
+    assert used == [route]
 
 
 def test_dspark_context_kv_uses_kv_only_mode(monkeypatch):

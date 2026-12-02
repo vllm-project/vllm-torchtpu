@@ -55,6 +55,12 @@ from .sparse_mqa_indexer import SparseMQAIndexer
 
 logger = init_logger(__name__)
 
+# Smallest batch whose SparseCore RoPE-row fetch hides behind the DSpark draft
+# step: a 512-row fetch outlasts main_proj and stalls the TensorCore, while a
+# 1024-row one beside the context-KV projection does not, and gathers much
+# slower on the TensorCore.
+ROPE_ROWS_SPARSE_CORE_MIN = 1024
+
 _active_stage_attn_cache: dict[Any, Any] | None = None
 
 
@@ -605,9 +611,11 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
     # once the KV cache is bound (`bind_compressor_layout`).
     _compressor_layout_fields: tuple[int, ...] | None = None
     _swa_query_group_size = 1
-    # Fetch the RoPE rows on SparseCore (`_rope_rows`). That pays only beside
-    # independent TensorCore work; at a stage program's entry the first layer
-    # consumes the rows at once, so the target layers gather on the TensorCore.
+    # Fetch the RoPE rows of batches of at least ROPE_ROWS_SPARSE_CORE_MIN
+    # tokens on SparseCore (`_rope_rows`). That pays only beside independent
+    # TensorCore work longer than the fetch; at a stage program's entry the
+    # first layer consumes the rows at once, so the target layers gather on
+    # the TensorCore.
     rope_rows_on_sparse_core = False
 
     @classmethod
@@ -850,7 +858,11 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
             return cached[2]
         # Set at load (runner.utils.relayout_rope_tables) for 64-wide tables.
         pairs = getattr(self, "_tpu_rope_pairs", None)
-        if pairs is not None and self.rope_rows_on_sparse_core:
+        if (
+            pairs is not None
+            and self.rope_rows_on_sparse_core
+            and positions.shape[0] >= ROPE_ROWS_SPARSE_CORE_MIN
+        ):
             rows = preprocess_ops.rope_paired_rows_sc()(pairs, positions)
         elif pairs is not None:
             rows = preprocess_ops.rope_paired_rows()(pairs, positions)
