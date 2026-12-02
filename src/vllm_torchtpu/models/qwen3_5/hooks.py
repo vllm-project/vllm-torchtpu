@@ -147,16 +147,21 @@ def is_fused_kernel_leg(vllm_config: VllmConfig) -> bool:
 
 
 def _fused_kernel_on(
-    vllm_config: VllmConfig, chosen: bool | None, setting: str, kernel: str
+    vllm_config: VllmConfig,
+    chosen: bool | None,
+    setting: str,
+    kernel: str,
+    log: bool = True,
 ) -> bool:
     """A fused kernel's setting (``chosen``, named ``setting``) when the user
     set it, else whether the engine is one of the validation entries' legs
-    (:func:`is_fused_kernel_leg`)."""
+    (:func:`is_fused_kernel_leg`). ``log=False`` skips the log line that says
+    the default leaves the kernel off."""
     if chosen is not None:
         return chosen
     if is_fused_kernel_leg(vllm_config):
         return True
-    if settings.is_qwen3_5(vllm_config.model_config):
+    if log and settings.is_qwen3_5(vllm_config.model_config):
         logger.info_once(
             "Qwen3.5 %s off: by default it runs only on the validation "
             "entries' legs (Qwen3.5-397B-A17B on TPU7x: prefill legs at TP1 "
@@ -169,7 +174,7 @@ def _fused_kernel_on(
     return False
 
 
-def fused_qk_norm_rope(vllm_config: VllmConfig) -> bool:
+def fused_qk_norm_rope(vllm_config: VllmConfig, log: bool = True) -> bool:
     """Whether the engine runs the fused q/k norm + rope (setting
     ``fused_qk_norm_rope``; unset: :func:`is_fused_kernel_leg`)."""
     return _fused_kernel_on(
@@ -177,7 +182,18 @@ def fused_qk_norm_rope(vllm_config: VllmConfig) -> bool:
         settings.get(vllm_config).fused_qk_norm_rope,
         "fused_qk_norm_rope",
         "fused q/k norm + rope",
+        log,
     )
+
+
+def fused_kernel_cache_factors(vllm_config: VllmConfig) -> dict[str, bool]:
+    """The fused kernels' on/off decisions for this engine, for the TPU
+    compile-cache key. Each layer takes its decision when it is built, outside
+    tracing, so the traced program depends on it while neither the config
+    hash nor the traced files show it. Empty for other models."""
+    if not settings.is_qwen3_5(vllm_config.model_config):
+        return {}
+    return {"fused_qk_norm_rope": fused_qk_norm_rope(vllm_config, log=False)}
 
 
 def maybe_install_fused_qk_norm_rope(model_config) -> bool | None:
