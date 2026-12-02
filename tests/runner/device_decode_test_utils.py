@@ -208,7 +208,10 @@ def make_runner(
     r._fast_token_substitution = False
     r._sampling_generator = None
     r.execute_model_state = None
+    # FakeModel's hidden states and logits; the logits dtype is the one the
+    # warmup records (_precompile_compute_selected_logits).
     r._hidden_states_dtype = torch.float32
+    r._logits_dtype = torch.float32
     r._update_num_xla_graphs = lambda *_args, **_kwargs: None
     r._greedy_head_owner = None
     r._distributed_sampling_owner = None
