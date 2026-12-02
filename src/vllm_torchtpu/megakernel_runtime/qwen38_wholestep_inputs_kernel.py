@@ -94,7 +94,8 @@ def fused_step_inputs(
         def table_copies(o):
             return [
                 pltpu.make_async_copy(src[o].at[pl.ds(0, rows_avail * w)],
-                                      dst.at[o, pl.ds(0, rows_avail * w)], sems.at[_TABLES])
+                                      dst.at[pl.ds(o * nreq * w, rows_avail * w)],
+                                      sems.at[_TABLES])
                 for src, dst, w in ((main_t, main_v, main_w), (comp_t, comp_v, comp_w))
             ]
 
@@ -119,9 +120,13 @@ def fused_step_inputs(
             return pltpu.make_async_copy(trig_ref.at[pl.ds(first, TRIG_TILE)], trig_v.at[r],
                                          sems.at[_TRIG])
 
-        def ring_copy(k, page=None):
+        def ring_copy(k, page=None):  # slot `count`: the null page, read once for idle rows
             src = pool_ref.at[0 if page is None else page, pl.ds(0, ring_tokens + 1)]
             return pltpu.make_async_copy(src, stage.at[k], sems.at[_RING])
+
+        def when_live(q, fn):  # DMAs of idle requests' rows would all read page 0
+            if q < n_req:
+                pl.when(live(q))(fn)
 
         for o in range(L):
             ring_tab_copy(o).start()
@@ -140,33 +145,40 @@ def fused_step_inputs(
 
         for o in range(L):
             ring_tab_copy(o).wait()
+        ring_copy(count).start()
         for o in range(L):
-            for q in range(nreq):
-                page = ids_s[(o * nreq + q) * ring_cols] if q < rows_avail else jnp.int32(0)
-                page = jnp.maximum(jnp.where(live(q), page, 0), 0)
-                ring_copy(o * nreq + q, page).start()
+            for q in range(rows_avail):
+                page = jnp.maximum(ids_s[(o * nreq + q) * ring_cols], 0)
+                when_live(q, lambda k=o * nreq + q, page=page: ring_copy(k, page).start())
 
         for o in range(L):
             for c in table_copies(o):
                 c.wait()
-        row = jax.lax.broadcasted_iota(jnp.int32, (nreq, LANES), 0)
-        lane = jax.lax.broadcasted_iota(jnp.int32, (nreq, LANES), 1)
+        # Every layer's rows at once, row = layer * nreq + request: fewer, fuller vregs.
+        row = jax.lax.broadcasted_iota(jnp.int32, (count, LANES), 0)
+        lane = jax.lax.broadcasted_iota(jnp.int32, (count, LANES), 1)
 
-        def block(src, w, b):  # column block b of the [nreq, w * 128] table
+        def block(src, w, b):  # column block b of every layer's [nreq, w * 128] table
             if b >= w:
-                return jnp.zeros((nreq, LANES), jnp.int32)
-            x = src[pl.ds(b, nreq, stride=w), :]
-            return x if rows_avail == nreq else jnp.where(row < rows_avail, x, 0)
+                return jnp.zeros((count, LANES), jnp.int32)
+            x = src[pl.ds(b, count, stride=w), :]
+            return x if rows_avail == nreq else jnp.where(row % nreq < rows_avail, x, 0)
 
-        for o in range(L):
-            for b in range(pages_per_seq // LANES):
-                mt_v[o, :, pl.ds(b * LANES, LANES)] = block(main_v.at[o], main_w, b)
-            first = cslots[o] * lp + lane % lp
-            for b in range(n_ck // LANES):  # output lane i: column (128 b + i) // lp
-                x = block(comp_v.at[o], comp_w, b // lp)
-                idx = (b % lp) * (LANES // lp) + lane // lp
-                x = jnp.take_along_axis(x, idx, axis=1, mode="promise_in_bounds")
-                ck_v[o, :, pl.ds(b * LANES, LANES)] = x * physical + first
+        def store(dst, b, x):
+            for o in range(L):
+                dst[o, :, pl.ds(b * LANES, LANES)] = x[o * nreq : (o + 1) * nreq]
+
+        for b in range(pages_per_seq // LANES):
+            store(mt_v, b, block(main_v, main_w, b))
+        first = lane % lp
+        for o, cslot in enumerate(cslots):
+            if cslot:
+                first = jnp.where(row // nreq == o, cslot * lp + lane % lp, first)
+        for b in range(n_ck // LANES):  # output lane i: column (128 b + i) // lp
+            idx = (b % lp) * (LANES // lp) + lane // lp
+            x = jnp.take_along_axis(block(comp_v, comp_w, b // lp), idx, axis=1,
+                                    mode="promise_in_bounds")
+            store(ck_v, b, x * physical + first)
         outs = [pltpu.make_async_copy(ck_v, ck_out, sems.at[_OUT]),
                 pltpu.make_async_copy(mt_v, mt_out, sems.at[_OUT])]
         for c in outs:
@@ -181,13 +193,17 @@ def fused_step_inputs(
             if r < M:
                 rows_out[pl.ds(r, 1), :] = x
 
+        ring_copy(count).wait()
         for k in range(count):
-            ring_copy(k).wait()
+            if k % nreq < rows_avail:
+                when_live(k % nreq, lambda k=k: ring_copy(k).wait())
         for k in range(count):
-            x = typed_ldst.load_typed(stage.at[k, pl.ds(0, ring_tokens)],
+            q = k % nreq
+            slot = jnp.where(live(q), k, count) if q < rows_avail else count
+            x = typed_ldst.load_typed(stage.at[slot, pl.ds(0, ring_tokens)],
                                       view_dtype=jnp.bfloat16).reshape(-1, LANES)
-            ring_v[k] = jnp.where(ctx(k % nreq) > 0, x, jnp.zeros_like(x))
-            tags = typed_ldst.load_typed(stage.at[k, pl.ds(ring_tokens, 1)],
+            ring_v[k] = jnp.where(ctx(q) > 0, x, jnp.zeros_like(x))
+            tags = typed_ldst.load_typed(stage.at[slot, pl.ds(ring_tokens, 1)],
                                          view_dtype=jnp.int32)
             tags_out[pl.ds(k, 1), :] = tags[:, :tag_elements]
         outs.append(pltpu.make_async_copy(ring_v, ring_out, sems.at[_OUT]))
@@ -222,9 +238,9 @@ def fused_step_inputs(
             out_specs=[hbm] * 3 + [vmem] * 3 + [smem] * 3,
             scratch_shapes=[
                 pltpu.SMEM((L * nreq * ring_cols,), i32),
-                pltpu.VMEM((L, nreq * main_w, LANES), i32),
-                pltpu.VMEM((L, nreq * comp_w, LANES), i32),
-                pltpu.VMEM((count, ring_tokens + 1, *pool.shape[2:]), pool.dtype),
+                pltpu.VMEM((count * main_w, LANES), i32),
+                pltpu.VMEM((count * comp_w, LANES), i32),
+                pltpu.VMEM((count + 1, ring_tokens + 1, *pool.shape[2:]), pool.dtype),
                 pltpu.VMEM((n_rope, TRIG_TILE, trig.shape[1]), trig.dtype),
                 pltpu.VMEM((L, nreq, n_ck), i32),
                 pltpu.VMEM((L, nreq, pages_per_seq), i32),
