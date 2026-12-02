@@ -27,9 +27,10 @@ import pytest
 from vllm_torchtpu.kernels.collectives import pair_reduce_scatter
 
 HIDDEN = 512
-# (rows per rank's block, chunk): one chunk, a few, and enough that every
-# pipeline stage runs in the same step (STAGE_LAGS).
-CASES = ((32, 32), (96, 32), (192, 32))
+# (rows per rank's block, chunk): one chunk, a few, enough that every
+# pipeline stage runs in the same step (STAGE_LAGS), and a block the kernel
+# pads to whole chunks.
+CASES = ((32, 32), (96, 32), (192, 32), (52, 32))
 WIRES = pair_reduce_scatter.WIRES
 
 # A rank-ordered mesh (DCP on): mesh index -> device id.
@@ -61,7 +62,10 @@ def test_chunk_rows(wire):
     rows = pair_reduce_scatter.chunk_rows
     assert rows(8 * 512, 6144, 8, wire) == 32
     assert rows(8 * 480, 6144, 8, wire) == 32
-    assert rows(8 * 48, 6144, 8, wire) is None
+    # Blocks of part chunks run padded.
+    assert rows(8 * 52, 6144, 8, wire) == 32
+    assert pair_reduce_scatter.padded_block(8 * 52, 32) == 64
+    assert pair_reduce_scatter.padded_block(8 * 64, 32) == 64
     assert rows(8 * 512, 6144, 4, wire) is None
     # Columns must split into halves of whole lane tiles.
     assert rows(8 * 512, 6016, 8, wire) is None

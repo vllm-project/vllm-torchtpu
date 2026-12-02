@@ -62,6 +62,9 @@ SELFTEST_TIMEOUT_S = 300
 _SELFTEST_ROWS = (8, 24)
 # Row counts the pair kernel's self-test may take (4, 2 and 1 row blocks).
 _PAIR_SELFTEST_ROWS = (64, 96, 80, 112, 128, 192, 256)
+# Rows past whole chunks in each block of the reduce-scatter's second
+# self-test shape (the kernel pads such blocks).
+_RS_SELFTEST_PART_ROWS = 20
 
 
 @dataclasses.dataclass(frozen=True)
@@ -376,15 +379,21 @@ def arm(hidden: int, device: torch.device) -> bool:
         rs_table = pair_reduce_scatter.topology_table(d.id for d in mesh.devices.flat)
         wire = envs.TPU_TP_PAIR_REDUCE_SCATTER_WIRE
         rs_op = _make_rs_op(mesh, rs_min_bytes, rs_table, wire)
-        # The smallest kernel shape at the byte floor (whole chunks).
+        # The smallest kernel shape at the byte floor (whole chunks), and one
+        # whose blocks the kernel pads to whole chunks.
         unit = n * pair_reduce_scatter.CHUNK_ROWS
         rows = unit * max(1, -(-rs_min_bytes // (unit * hidden * 2)))
         # int8: each hop's sums (|s| <= 20) are off by up to 20 / 254, and the
         # bf16 partial and output sums (|s| <= 40) by up to 1/8.
         tol = 0.0 if wire == "bf16" else 0.75
-        ok = _rs_selftest(rs_op, rank, mesh_index, n, rows, hidden, device, tol)
-        if not all(_gather(ok)):
-            raise RuntimeError(f"tp_reduce_scatter: self-test failed at {rows} rows")
+        for test_rows in (rows, rows + n * _RS_SELFTEST_PART_ROWS):
+            ok = _rs_selftest(
+                rs_op, rank, mesh_index, n, test_rows, hidden, device, tol
+            )
+            if not all(_gather(ok)):
+                raise RuntimeError(
+                    f"tp_reduce_scatter: self-test failed at {test_rows} rows"
+                )
     _ARMED = _Armed(
         ranks=tuple(int(r) for r in tp.ranks),
         op=op,

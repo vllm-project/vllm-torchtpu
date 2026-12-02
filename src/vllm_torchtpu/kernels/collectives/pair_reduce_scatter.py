@@ -39,7 +39,8 @@ chips: "bf16", or "int8" with one f32 scale per row and 128 columns
 (amax / 127), which halves the cross-chip bytes. Either way the bits differ
 from an f32 sum of the 8 partials. A rank's whole block is held in VMEM, so
 blocks past the budget (about 640 rows of 6144 on the bf16 wire, 920 on
-int8) are not taken.
+int8) are not taken. A block that is not whole chunks is padded with zero
+rows to whole chunks first (`padded_block`).
 """
 
 import functools
@@ -148,21 +149,25 @@ def _vmem_bytes(block: int, hidden: int, chunk: int, wire: str) -> int:
     )
 
 
+def padded_block(rows: int, chunk: int) -> int:
+    """Rows of a rank's block as the kernel runs it: whole chunks."""
+    return -(-(rows // N_DEVICES) // chunk) * chunk
+
+
 def supported(rows: int, hidden: int, n: int, chunk: int, wire: str) -> bool:
     """Whether bf16 [rows, hidden] over n ranks fits the kernel: 8 ranks,
-    every rank's block whole chunks of whole 32-row tiles, column halves of
-    whole lane tiles (at most 64 per half: hop 1's near and far int8
-    scales share one lane tile), and its VMEM within the budget."""
-    block = rows // N_DEVICES
+    chunks of whole 32-row tiles, column halves of whole lane tiles (at most
+    64 per half: hop 1's near and far int8 scales share one lane tile), and
+    the VMEM of a block padded to whole chunks within the budget."""
     return (
         n == N_DEVICES
         and rows % N_DEVICES == 0
+        and rows > 0
         and chunk % _TILE_ROWS == 0
-        and block >= chunk
-        and block % chunk == 0
         and hidden % (2 * _LANES) == 0
         and hidden // 2 // _LANES <= _LANES // 2
-        and _vmem_bytes(block, hidden, chunk, wire) <= _VMEM_BUDGET
+        and _vmem_bytes(padded_block(rows, chunk), hidden, chunk, wire)
+        <= _VMEM_BUDGET
     )
 
 
@@ -442,10 +447,16 @@ def reduce_scatter(
 ) -> jax.Array:
     """Reduce-scatter of bf16 x [rows, hidden] (`supported`) over the 8 ranks
     of the 1-D mesh this runs under (shard_map): mesh index i gets the sum of
-    rows block i, [rows / 8, hidden]. rank: this device's mesh index, int32;
+    rows block i, [rows / 8, hidden] (blocks padded to whole chunks inside). rank: this device's mesh index, int32;
     table: `topology_table` of the mesh's devices; wire: see the module."""
     rows, hidden = x.shape
-    out = _call(rows, hidden, chunk, wire, interpret)(
+    block = rows // N_DEVICES
+    padded = padded_block(rows, chunk)
+    if padded != block:
+        x = jnp.pad(
+            x.reshape(N_DEVICES, block, hidden), ((0, 0), (0, padded - block), (0, 0))
+        ).reshape(N_DEVICES * padded, hidden)
+    out = _call(N_DEVICES * padded, hidden, chunk, wire, interpret)(
         jnp.reshape(rank, (1,)).astype(jnp.int32), jnp.asarray(table, jnp.int32), x
     )
-    return out[0]
+    return out[0][:block]
