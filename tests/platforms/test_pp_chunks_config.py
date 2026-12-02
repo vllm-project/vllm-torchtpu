@@ -34,9 +34,17 @@ def _config(dp=1, cls=None, chunked=True):
     )
 
 
-def _env(monkeypatch, lone_prompt=True, equal_cost=True, dp_sched=False, slack=0.1):
+def _env(
+    monkeypatch,
+    lone_prompt=True,
+    equal_cost=True,
+    warm_first=False,
+    dp_sched=False,
+    slack=0.1,
+):
     monkeypatch.setattr(tpu_platform.envs, "TPU_PP_LONE_PROMPT_CHUNKS", lone_prompt)
     monkeypatch.setattr(tpu_platform.envs, "TPU_PP_EQUAL_COST_CHUNKS", equal_cost)
+    monkeypatch.setattr(tpu_platform.envs, "TPU_PP_WARM_FIRST", warm_first)
     monkeypatch.setattr(tpu_platform.envs, "DP_SCHED_ENABLED", dp_sched)
     monkeypatch.setattr(tpu_platform.envs, "TPU_PP_CHUNK_SLACK", slack)
 
@@ -50,12 +58,23 @@ def _configure(config):
 
 
 @pytest.mark.parametrize(
-    "lone_prompt,equal_cost", [(True, True), (True, False), (False, True)]
+    "lone_prompt,equal_cost,warm_first",
+    [
+        (True, True, False),
+        (True, False, False),
+        (False, True, False),
+        (False, False, True),
+    ],
 )
 def test_pipeline_gets_the_chunk_scheduler_and_the_engine_hook(
-    monkeypatch, lone_prompt, equal_cost
+    monkeypatch, lone_prompt, equal_cost, warm_first
 ):
-    _env(monkeypatch, lone_prompt=lone_prompt, equal_cost=equal_cost)
+    _env(
+        monkeypatch,
+        lone_prompt=lone_prompt,
+        equal_cost=equal_cost,
+        warm_first=warm_first,
+    )
     config = _config()
     hook = _configure(config)
     assert config.scheduler_config.scheduler_cls == SCHEDULER_CLS
@@ -118,6 +137,8 @@ def test_pipeline_knobs_do_not_change_the_compile_cache_key():
     assert "TPU_PP_EQUAL_COST_CHUNKS" in tpu_compiler._TPU_COMPILE_ENV_IGNORED
     assert "TPU_PP_CHUNK_SLACK" in tpu_compiler._TPU_COMPILE_ENV_IGNORED
     assert "TPU_PP_HANDOFF_DEPTH" in tpu_compiler._TPU_COMPILE_ENV_IGNORED
+    assert "TPU_PP_WARMUP_BARRIER" in tpu_compiler._TPU_COMPILE_ENV_IGNORED
+    assert "TPU_PP_MTP_WARMUP_BARRIER" in tpu_compiler._TPU_COMPILE_ENV_IGNORED
     assert "TPU_PP_SPREAD_MAX_PREFIX" in tpu_compiler._TPU_COMPILE_ENV_IGNORED
     assert "TPU_PP_WARM_FIRST" in tpu_compiler._TPU_COMPILE_ENV_IGNORED
     assert "TPU_PP_WARM_FIRST_AGING" in tpu_compiler._TPU_COMPILE_ENV_IGNORED

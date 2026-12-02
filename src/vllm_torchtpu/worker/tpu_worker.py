@@ -196,20 +196,11 @@ class TPUWorker(WorkerBase):
     ):
         from vllm_torchtpu import patch_registry
 
-        patch_registry.apply("worker_init")
+        patch_registry.apply("worker_init", vllm_config=vllm_config)
         # This process creates the worker's reply ring to the engine.
         from vllm_torchtpu.distributed.pp_engine import widen_message_rings
 
         widen_message_rings(vllm_config)
-        if (
-            envs.VLLM_TPU_PP_LAST_ASYNC_OUTPUT
-            and vllm_config.parallel_config.pipeline_parallel_size > 1
-        ):
-            from vllm_torchtpu.runner.pp_last_async_output import (
-                install_worker_output_thread,
-            )
-
-            install_worker_output_thread()
 
         super().__init__(
             vllm_config=vllm_config,

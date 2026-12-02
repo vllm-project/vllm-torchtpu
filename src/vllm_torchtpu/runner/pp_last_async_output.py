@@ -64,14 +64,24 @@ def decide(
         return False, "speculative decoding"
     if is_pooling_model:
         return False, "pooling model"
-    stage_ranks = int(pc.tensor_parallel_size) * int(
-        getattr(pc, "prefill_context_parallel_size", 1) or 1
-    )
+    stage_ranks = int(pc.tensor_parallel_size) * int(pc.prefill_context_parallel_size)
     if stage_ranks > 1 and vllm_config.kv_transfer_config is None:
         # The executor drops the reply of every last-stage rank but its output
         # rank, which would drop an unwaited copy still in flight.
         return False, "last stage has ranks whose replies are dropped"
     return True, "on"
+
+
+def maybe_install_worker_output_thread(vllm_config: Any = None) -> None:
+    """Install the worker output-thread patch when the flag and PP are on."""
+    if not envs.VLLM_TPU_PP_LAST_ASYNC_OUTPUT:
+        return
+    if (
+        vllm_config is not None
+        and int(vllm_config.parallel_config.pipeline_parallel_size) <= 1
+    ):
+        return
+    install_worker_output_thread()
 
 
 def install_worker_output_thread() -> None:
@@ -115,14 +125,15 @@ def install_worker_output_thread() -> None:
 def apply_scheduled_token_ids(requests: dict, input_batch: Any, req_data: Any) -> int:
     """Appends the sampled tokens the scheduler sends back to the cached requests.
 
-    Same rule as vLLM's runner on pipeline ranks other than the last
-    (gpu_model_runner._update_states): of a request's scheduled tokens,
-    the ones past ``req_state.num_tokens`` are tokens sampled since it last
-    ran. They go to ``output_token_ids`` and, for a request in the persistent
-    batch, to ``token_ids_cpu`` and ``num_tokens_no_spec``: the same writes
-    the synchronous ``sample_tokens`` makes once the tokens reach the host.
-    A request outside the batch (resumed) is rebuilt from its
-    ``output_token_ids``. Returns the number of tokens applied.
+    Matches the non-last-rank branch in vendored
+    ``vllm_torchtpu.runner.vllm_v1.worker.gpu_model_runner.GPUModelRunner._update_states``:
+    of a request's scheduled tokens, the ones past ``req_state.num_tokens`` are
+    tokens sampled since it last ran. They go to ``output_token_ids`` and, for
+    a request in the persistent batch, to ``token_ids_cpu`` and
+    ``num_tokens_no_spec``: the same writes the synchronous ``sample_tokens``
+    makes once the tokens reach the host. A request outside the persistent
+    batch (not scheduled last step) is rebuilt from its ``output_token_ids``.
+    Returns the number of tokens applied.
     """
     if not req_data.new_token_ids:
         return 0

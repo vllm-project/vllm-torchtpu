@@ -254,6 +254,7 @@ def step_runner(chunks, bucket, forward_model, **overrides):
     attributes = dict(
         _routed_experts=None,
         _pp_handoff=None,
+        _pp_last_async_output=False,
         _dp_step_other_decode=False,
         _pp_is_first=True,
         _pp_is_last=True,

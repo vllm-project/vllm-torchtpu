@@ -110,6 +110,7 @@ class TpuPipelineChunkScheduler(Scheduler):
         super().__init__(*args, **kwargs)
         self._lone_prompt = envs.TPU_PP_LONE_PROMPT_CHUNKS
         self._equal_cost = envs.TPU_PP_EQUAL_COST_CHUNKS
+        self._spread_max_prefix = int(envs.TPU_PP_SPREAD_MAX_PREFIX)
         self._init_warm_first(
             envs.TPU_PP_WARM_FIRST,
             float(envs.TPU_PP_WARM_FIRST_AGING),
@@ -170,17 +171,20 @@ class TpuPipelineChunkScheduler(Scheduler):
         enabled: bool,
         aging: float,
         tier: bool = False,
-        window: int = 0,
+        window: int = _WARM_FIRST_WINDOW,
     ) -> None:
-        if aging < 0:
-            raise ValueError(f"TPU_PP_WARM_FIRST_AGING must be >= 0, got {aging}")
-        if window < -1:
-            raise ValueError(f"TPU_PP_WARM_FIRST_WINDOW must be >= -1, got {window}")
+        if not math.isfinite(aging) or aging < 0:
+            raise ValueError(
+                f"TPU_PP_WARM_FIRST_AGING must be finite and >= 0, got {aging}"
+            )
+        if window == 0 or window < -1:
+            raise ValueError(
+                "TPU_PP_WARM_FIRST_WINDOW must be > 0 or -1 for unbounded, "
+                f"got {window}"
+            )
         self._warm_first = enabled
         self._warm_first_aging = aging
-        self._warm_first_window: int | None = (
-            None if window == -1 else (_WARM_FIRST_WINDOW if window == 0 else window)
-        )
+        self._warm_first_window: int | None = None if window == -1 else window
         # The connector whose host pool counts as cached (TPU_PP_WARM_FIRST_TIER).
         self._tier = _host_tier(self.connector) if enabled and tier else None
         if enabled and tier and self._tier is None:
@@ -190,7 +194,7 @@ class TpuPipelineChunkScheduler(Scheduler):
                 "cache counts as cached."
             )
         self._wf_tier_hits = 0
-        # Request id -> (uncached prompt tokens, wall time of the lookup).
+        # Request id -> (uncached prompt tokens, monotonic time of the lookup).
         self._uncached: dict[str, tuple[int, float]] = {}
         self._paw_scoring_broken = False
         self._wf_sorts = 0
@@ -244,7 +248,7 @@ class TpuPipelineChunkScheduler(Scheduler):
         self._wf_lookups += 1
         return uncached
 
-    def _order_waiting(self, now: float) -> None:
+    def _order_waiting(self, now: float, now_mono: float | None = None) -> None:
         """Orders the first TPU_PP_WARM_FIRST_WINDOW waiting requests warm first
         (default 128; -1 scans the full waiting queue).
 
@@ -260,13 +264,15 @@ class TpuPipelineChunkScheduler(Scheduler):
         queue = self.waiting
         if self.policy != SchedulingPolicy.FCFS or len(queue) < 2:
             return
+        ttl_now = now if now_mono is None else now_mono
         window = list(islice(queue, self._warm_first_window))
         started = [r for r in window if _started(r)]
         fresh = [r for r in window if not _started(r)]
         rate = self._warm_first_aging
         keys = {
             r.request_id: (
-                self._uncached_tokens(r, now) - rate * max(now - r.arrival_time, 0.0),
+                self._uncached_tokens(r, ttl_now)
+                - rate * max(now - r.arrival_time, 0.0),
                 r.arrival_time,
             )
             for r in fresh
@@ -282,7 +288,7 @@ class TpuPipelineChunkScheduler(Scheduler):
                 queue.pop_request()
             # FCFSRequestQueue.prepend_requests reverses its argument.
             queue.prepend_requests(reversed(order))
-        now_m = time.monotonic()
+        now_m = time.monotonic() if now_mono is None else now_mono
         if now_m - self._wf_log_t >= _WARM_FIRST_LOG_INTERVAL_S:
             self._wf_log_t = now_m
             head = order[0]
@@ -299,7 +305,7 @@ class TpuPipelineChunkScheduler(Scheduler):
 
     def schedule(self, throttle_prefills: bool = False):
         if self._warm_first:
-            self._order_waiting(time.time())
+            self._order_waiting(time.time(), time.monotonic())
         self._step_tokens = 0
         self._step_pairs = 0.0
         self._step_squares = 0.0
@@ -348,13 +354,13 @@ class TpuPipelineChunkScheduler(Scheduler):
         granularity = self._granularity
         if not self._lone_prompt or granularity is None:
             return None
-        # TPU_PP_SPREAD_MAX_PREFIX (q38): requests this deep into their
-        # prompt stay out of the spread and are cut by the time budget alone.
-        # The cost model is fit at short prefixes and prices each spread with
-        # no prefix at all, so it splits a long-context chunk into halves
-        # that cost nearly as much as the whole (sparse attention at 100K of
-        # context costs about the same for 3,200 and 6,400 tokens).
-        max_prefix = int(envs.TPU_PP_SPREAD_MAX_PREFIX)
+        # TPU_PP_SPREAD_MAX_PREFIX: requests this deep into their prompt stay
+        # out of the spread and (when no shorter request is pending) are cut by
+        # the time budget alone. The cost model is fit at short prefixes and
+        # prices each spread with no prefix at all, so under sparse attention
+        # at long context (~100K tokens) it splits a chunk into halves that
+        # cost nearly as much as the whole.
+        max_prefix = self._spread_max_prefix
         pending = 0
         for request in self.running:
             if max_prefix > 0 and request.num_computed_tokens >= max_prefix:

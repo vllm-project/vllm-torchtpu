@@ -169,7 +169,9 @@ def test_offloading_rejects_a_stage_of_linear_attention_layers_only(monkeypatch)
         )
 
 
-@pytest.mark.parametrize("name", ["TPURaidenConnector", "TPUConnector"])
+@pytest.mark.parametrize(
+    "name", ["TPURaidenConnector", "TPUConnector", "Qwen4ExpRaidenConnector"]
+)
 def test_raiden_rejects_a_stage_of_linear_attention_layers_only(monkeypatch, name):
     monkeypatch.delenv("VLLM_PP_LAYER_PARTITION", raising=False)
     kv_transfer = SimpleNamespace(kv_connector=name, is_kv_producer=True)

@@ -135,7 +135,7 @@ if TYPE_CHECKING:
     TPU_PP_WARM_FIRST: bool = False
     TPU_PP_WARM_FIRST_AGING: float = 10000.0
     TPU_PP_WARM_FIRST_TIER: bool = False
-    TPU_PP_WARM_FIRST_WINDOW: int = 0
+    TPU_PP_WARM_FIRST_WINDOW: int = 128
     TPU_ROPE_CACHE_TRUNCATE: bool = False
     TPU_ROPE_CACHE_ROW_MAJOR: bool = False
     TPU_MOE_HASH_TABLE_ROW_MAJOR: bool = False
@@ -1002,10 +1002,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_PP_MTP_WARMUP_BARRIER": env_bool("TPU_PP_MTP_WARMUP_BARRIER", default=False),
     # Pipeline chunk scheduler: pending prefill of requests that have at least
     # this many tokens computed is left out of the spread over the stages, so
-    # their chunks are cut by the step's time budget alone (full steps at long
-    # context instead of halves). 0: every request spreads (core/pp_chunk_
-    # scheduler.py _pending_step_limit).
-    "TPU_PP_SPREAD_MAX_PREFIX": env_int("TPU_PP_SPREAD_MAX_PREFIX", 0),
+    # when no shorter request is pending their chunks are cut by the step's
+    # time budget alone (full steps at long context instead of halves).
+    # 0: every request spreads (core/pp_chunk_scheduler.py _pending_step_limit).
+    "TPU_PP_SPREAD_MAX_PREFIX": env_nonnegative_int("TPU_PP_SPREAD_MAX_PREFIX", 0),
     # Pipeline chunk scheduler: the head of the waiting queue is ordered by
     # uncached prompt tokens, fewest first, less TPU_PP_WARM_FIRST_AGING tokens
     # for every second a request has waited, then by arrival (core/
@@ -1015,17 +1015,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Aging rate of TPU_PP_WARM_FIRST in prompt tokens per second waited. A
     # request with U uncached tokens is passed only by requests that arrive
     # less than U / rate seconds after it. 0: no aging. Host-only.
-    "TPU_PP_WARM_FIRST_AGING": env_float("TPU_PP_WARM_FIRST_AGING", 10000.0),
+    "TPU_PP_WARM_FIRST_AGING": env_nonnegative_float(
+        "TPU_PP_WARM_FIRST_AGING", 10000.0
+    ),
     # With TPU_PP_WARM_FIRST: a prompt's tokens that the raiden offload
     # connector's host pool holds count as cached too, as a tier load computes
     # nothing (offload/raiden_connector.py host_tier_hit_tokens). Off: only the
     # local prefix cache counts. Host-only.
     "TPU_PP_WARM_FIRST_TIER": env_bool("TPU_PP_WARM_FIRST_TIER", default=False),
     # Maximum number of waiting requests ordered by TPU_PP_WARM_FIRST each
-    # step. 0 keeps the default window of 128; positive values scan up to that
-    # many waiting requests; -1 scans the full waiting queue (unbounded).
-    # Host-only.
-    "TPU_PP_WARM_FIRST_WINDOW": env_int("TPU_PP_WARM_FIRST_WINDOW", 0),
+    # step. Positive values scan up to that many waiting requests (default 128);
+    # -1 scans the full waiting queue (unbounded). Host-only.
+    "TPU_PP_WARM_FIRST_WINDOW": env_int("TPU_PP_WARM_FIRST_WINDOW", 128),
     # Enable pre-compile rotation to speed up the startup time.
     "TPU_PARALLEL_PRECOMPILE": env_bool("TPU_PARALLEL_PRECOMPILE", default=False),
     # Under TPU_PARALLEL_PRECOMPILE, take a subgraph's ranges biggest first,

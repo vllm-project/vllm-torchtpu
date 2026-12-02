@@ -33,6 +33,7 @@ from typing import TYPE_CHECKING, Any, cast
 import jax
 import numpy as np
 import torch
+import torch.distributed as dist
 import torch_tpu  # noqa: F401
 import vllm.envs as vllm_envs
 
@@ -55,6 +56,7 @@ from vllm.distributed.kv_transfer import (
 from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
     MultiKVConnectorStats,
 )
+from vllm.distributed.parallel_state import get_world_group
 from vllm.forward_context import set_forward_context
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.mamba.abstract import MambaBase
@@ -8329,7 +8331,7 @@ class TPUModelRunner(GPUModelRunner):
         ):
             for P in prompt_lens:
                 if pipeline:
-                    if getattr(envs, "TPU_PP_MTP_WARMUP_BARRIER", False):
+                    if envs.TPU_PP_MTP_WARMUP_BARRIER:
                         self._pp_warmup_barrier(f"MTP prefill warmup P={P}")
                     if not self._warmup_one_mtp_prefill(P):
                         raise RuntimeError(
@@ -8573,7 +8575,7 @@ class TPUModelRunner(GPUModelRunner):
         own.
         """
         assert self._pp_handoff is not None
-        if getattr(envs, "TPU_PP_WARMUP_BARRIER", False):
+        if envs.TPU_PP_WARMUP_BARRIER:
             self._pp_warmup_barrier()
         started = time.perf_counter()
         for num_tokens in self.num_tokens_paddings:
@@ -8613,9 +8615,6 @@ class TPUModelRunner(GPUModelRunner):
         device work has drained, absorbs that skew under the process group's
         own timeout so the warmup starts with every stage compiled.
         """
-        import torch.distributed as dist
-        from vllm.distributed.parallel_state import get_world_group
-
         started = time.perf_counter()
         synchronize_device()
         dist.barrier(group=get_world_group().cpu_group)
