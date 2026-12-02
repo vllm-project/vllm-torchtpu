@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""TPU_MINIMAX_M3_MSA_DECODE_ROW_SPAN under Dynamo: the 4-bit DCP4 decode op
+"""TPU_MINIMAX_M3_MSA_DECODE_DIRECT_PAGES / _ROW_SPAN under Dynamo: the 4-bit DCP4 decode op
 over two KV heads (c48 / c64) traces with ``torch.compile(fullgraph=True)``
 over meta tensors at decode token counts with the flag off and on, and the
 flag leaves the piecewise subgraphs' placeholder lists unchanged (it is read
@@ -26,7 +26,7 @@ from tests.utils.placeholder_signature import assert_flag_keeps_placeholders
 
 pytest.importorskip("torch_tpu")
 
-FLAG = "TPU_MINIMAX_M3_MSA_DECODE_ROW_SPAN"
+FLAGS = ("TPU_MINIMAX_M3_MSA_DECODE_DIRECT_PAGES", "TPU_MINIMAX_M3_MSA_DECODE_ROW_SPAN")
 SHAPE = dict(ft.SERVED["c64"], dcp=4, g=2)
 ENVS = {
     "TPU_MINIMAX_M3_MSA_DECODE_OPT": "pair+rows",
@@ -91,14 +91,15 @@ def _fn(built):
     return fn
 
 
+@pytest.mark.parametrize("flag", FLAGS)
 @pytest.mark.parametrize("value", ["0", "1"])
-def test_row_span_decode_op_dynamo_fullgraph(op, monkeypatch, value):
+def test_decode_flag_dynamo_fullgraph(op, monkeypatch, value, flag):
     from vllm_torchtpu.distributed import dcp as dcp_mod
 
     monkeypatch.setattr(dcp_mod, "get_dcp_group", dcp_mod.get_dcp_group)
     for k, v in ENVS.items():
         monkeypatch.setenv(k, v)
-    monkeypatch.setenv(FLAG, value)
+    monkeypatch.setenv(flag, value)
     for num in (256, 512):
         args = _make(num)
         torch._dynamo.reset()
@@ -106,7 +107,8 @@ def test_row_span_decode_op_dynamo_fullgraph(op, monkeypatch, value):
         assert out.shape == (num, SHAPE["heads"], ft.HEAD_DIM)
 
 
-def test_row_span_keeps_placeholders(op, monkeypatch):
+@pytest.mark.parametrize("flag", FLAGS)
+def test_decode_flag_keeps_placeholders(op, monkeypatch, flag):
     from vllm_torchtpu.distributed import dcp as dcp_mod
 
     monkeypatch.setattr(dcp_mod, "get_dcp_group", dcp_mod.get_dcp_group)
@@ -115,5 +117,5 @@ def test_row_span_keeps_placeholders(op, monkeypatch):
     fn = _fn(op)
 
     assert_flag_keeps_placeholders(
-        fn, _make, flag=FLAG, monkeypatch=monkeypatch, num_tokens=(256, 384, 512)
+        fn, _make, flag=flag, monkeypatch=monkeypatch, num_tokens=(256, 384, 512)
     )

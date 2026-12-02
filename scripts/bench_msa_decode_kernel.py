@@ -74,6 +74,12 @@ VARIANTS = {
     "pairrowsspan": {"K16": K16, "OPT": "pair+rows", "SPAN": 1},
     "pairrowsnop": {"K16": K16 + "+nop", "OPT": "pair+rows"},
     "pairrowsspannop": {"K16": K16 + "+nop", "OPT": "pair+rows", "SPAN": 1},
+    # TPU_MINIMAX_M3_MSA_DECODE_DIRECT_PAGES=1: page ids resolved before the
+    # kernel, no table / row ring in it.
+    "direct": {"K16": K16, "OPT": "", "DIRECT": 1},
+    "pairdirect": {"K16": K16, "OPT": "pair", "DIRECT": 1},
+    "pairrowsdirect": {"K16": K16, "OPT": "pair+rows", "DIRECT": 1},
+    "pairdirectnop": {"K16": K16 + "+nop", "OPT": "pair", "DIRECT": 1},
 }
 
 
@@ -177,6 +183,7 @@ def run_variant(name, ops, args):
     v = VARIANTS[name]
     os.environ[msa_attention_lse.K16_ENV] = v["K16"]
     os.environ[msa_attention_lse.DECODE_ROW_SPAN_ENV] = "1" if v.get("SPAN") else "0"
+    os.environ[msa_attention_lse.DECODE_DIRECT_PAGES_ENV] = "1" if v.get("DIRECT") else "0"
     if v["OPT"]:
         os.environ[msa_attention_lse.DECODE_OPT_ENV] = v["OPT"]
     else:
@@ -228,6 +235,8 @@ def main():
                     ("_bitwise", ref if name != "base" else None),
                     ("_bitwise_vs_nospan", results.get(name.replace("span", "") or "base")
                      if "span" in name else None),
+                    ("_bitwise_vs_pairrows", results.get("pairrows")
+                     if "direct" in name else None),
                 ):
                     if other is not None:
                         line[name + tag] = all(
@@ -235,7 +244,8 @@ def main():
                             for x, y in zip(jax.tree.leaves(other), jax.tree.leaves(res))
                         )
             if isinstance(line.get("base"), float):
-                for name in ("pair", "pairrows", "span", "pairrowsspan"):
+                for name in ("pair", "pairrows", "span", "pairrowsspan", "direct",
+                             "pairdirect", "pairrowsdirect"):
                     if isinstance(line.get(name), float):
                         line[name + "_save_ms_x60"] = round(
                             (line["base"] - line[name]) * 60 / 1000, 3

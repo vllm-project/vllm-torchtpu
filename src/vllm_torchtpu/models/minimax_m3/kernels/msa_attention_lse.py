@@ -708,6 +708,7 @@ def _kernel(
     table_rows=None,
     carry_full_width: bool = False,
     row_span: bool = False,
+    direct_pages: bool = False,
 ):
     """`msa_attention._kernel_v2` that also writes ``lse = m + log(l)``
     (``-inf`` for a row that sees no slot; its output is 0). Scores, the
@@ -759,7 +760,12 @@ def _kernel(
     decode group of ~5 pages spans 1-3 rows of the 32 (16 KB of SMEM a
     group, ~1 MiB a T256 call); ``window_ref`` then holds the row count
     (0: no window). The same rows land at the same SMEM words; the rest of
-    the window slot is never read."""
+    the window slot is never read.
+
+    With `direct_pages` (`DECODE_DIRECT_PAGES_ENV`, streamed pages),
+    `page_table_ref` holds the physical page of every union slot (``table[
+    work_page_ref[i]]``, resolved before the call): a page copy reads its
+    page id beside its key, with no table and no row ring in the kernel."""
     fp4 = fp4_rows is not None
     # `bf16_cache`: the last scratch is the cache's pages unpacked to bf16,
     # [cache_size, S, 2D]; filled after the cache, read when it is in use.
@@ -1059,11 +1065,12 @@ def _kernel(
 
                 def start(g, queue=0):
                     key = work_page_ref[base + g]
-                    page = (
-                        page_table_lib.load(page_table_ref, key)
-                        if table_rows is None
-                        else row_page(row_slot, g, key, fits, row_start)
-                    )
+                    if direct_pages:
+                        page = page_table_ref[base + g]
+                    elif table_rows is None:
+                        page = page_table_lib.load(page_table_ref, key)
+                    else:
+                        page = row_page(row_slot, g, key, fits, row_start)
                     for copy in page_copies(
                         (half, pl.ds(g, 1), 0), (half, 0), page, kv_head
                     ):
@@ -1980,7 +1987,7 @@ def _kernel(
         group, b, block_start_ref, num_groups, tiles_per_step, work_page_ref,
         work_meta_ref, work_count_ref, page_table_ref, kv_hbm_ref, buf_ref, sem_ref,
         scale_hbm_ref, scale_buf_ref, scale_sem_ref, pages_per_step, step_widths,
-        group_head, o_ref,
+        group_head, o_ref, direct_pages=direct_pages,
         rows=(
             None
             if table_rows is None
@@ -1993,7 +2000,7 @@ def _pair_loop(
     group, b, block_start_ref, num_groups, tiles_per_step, work_page_ref,
     work_meta_ref, work_count_ref, page_table_ref, kv_hbm_ref, buf_ref, sem_ref,
     scale_hbm_ref, scale_buf_ref, scale_sem_ref, pages_per_step, step_widths,
-    group_head, o_ref, rows=None,
+    group_head, o_ref, rows=None, direct_pages=False,
 ):
     """`_kernel`'s group loop with `pair` (decode, streamed pages): a grid
     step whose tiles hold one group each runs them two at a time, both
@@ -2051,7 +2058,9 @@ def _pair_loop(
 
         def one(g, queue=0):
             key = work_page_ref[base + g]
-            if rows is None:
+            if direct_pages:  # `page_table_ref`: the union's physical pages
+                page = page_table_ref[base + g]
+            elif rows is None:
                 page = page_table_lib.load(page_table_ref, key)
             else:
                 page = row_page(row_slot, g, key, fits, row_start)
@@ -2218,6 +2227,7 @@ def _attention_call(
     carry_full_width=False,
     pair_rows=False,
     row_span=False,
+    direct_pages=False,
 ):
     """One kernel call over the tiles ``tile_offset + [0, tiles)`` of the
     head-major ``q [G * Hg, T, D]``, ``selected [G, T, K]``, ``local_page``
@@ -2312,10 +2322,20 @@ def _attention_call(
     # stays out of SMEM, its rows copied a group ahead (two ahead measured the
     # same). A table copies in whole rows: a plain one is padded to them, a
     # packed one (its halves split at its length) must hold them.
+    # `direct_pages` (streamed pages only): the table becomes the union's
+    # physical pages, resolved here, scalar-prefetched in the table's place.
+    direct_pages = bool(direct_pages) and not cache_size
+    if direct_pages:
+        union = jax.lax.dynamic_slice_in_dim(packed, offsets[0], union_len)
+        union = jnp.clip(union, 0, page_table_lib.num_keys(page_table) - 1)
+        page_table = page_table_lib.load(page_table, union).astype(jnp.int32)
     rows_short = page_table.shape[0] % _TABLE_ROW
     packed_short = rows_short and page_table_lib.is_packed(page_table)
     table_rows = (
-        not cache_size and (not pair or bool(pair_rows)) and not packed_short
+        not cache_size
+        and (not pair or bool(pair_rows))
+        and not packed_short
+        and not direct_pages
     )
     row_slots = ring
     if table_rows and rows_short:
@@ -2419,6 +2439,7 @@ def _attention_call(
             pair=pair,
             carry_full_width=carry_full_width,
             row_span=bool(row_span and table_rows),
+            direct_pages=direct_pages,
             **({"fp4_rows": scale_rows} if fp4 else {}),
         ),
         grid_spec=grid_spec,
@@ -3183,6 +3204,21 @@ def decode_row_span() -> bool:
     return _env_flag(DECODE_ROW_SPAN_ENV)
 
 
+DECODE_DIRECT_PAGES_ENV = "TPU_MINIMAX_M3_MSA_DECODE_DIRECT_PAGES"
+
+
+def decode_direct_pages() -> bool:
+    """`TPU_MINIMAX_M3_MSA_DECODE_DIRECT_PAGES` (default off, read when the
+    program is traced): decode calls (`_chunked_call`, streamed pages) look
+    up the physical page of every work-list union slot with one XLA gather
+    before the kernel and scalar-prefetch those ids in the table's place
+    (`_kernel`'s `direct_pages`): no whole table in SMEM (``pair``) and no
+    per-group table-row copies HBM -> SMEM (unpaired, ``pair+rows``: a
+    16 KB window a group at 32 pages a group). Same pages, same output
+    bits."""
+    return _env_flag(DECODE_DIRECT_PAGES_ENV)
+
+
 # 4-bit prefill calls with a page cache pick their tiles per call from the
 # width of their selections (`adaptive_prefill`).
 ADAPTIVE_ENV = "TPU_MINIMAX_M3_MSA_PREFILL_ADAPTIVE"
@@ -3447,6 +3483,12 @@ def _chunked_call(
             "MSA decode table-row windows copy only the rows their pages span",
         )
         call = functools.partial(call, row_span=True)
+    if decode and decode_direct_pages():
+        _proof(
+            DECODE_DIRECT_PAGES_ENV,
+            "MSA decode page ids resolved before the kernel (no table in SMEM)",
+        )
+        call = functools.partial(call, direct_pages=True)
     if decode and num_heads > 1 and _env_flag(ONE_CALL_ENV):
         _proof(ONE_CALL_ENV, f"{num_heads} KV heads in one MSA decode call")
         return _one_call_heads(
