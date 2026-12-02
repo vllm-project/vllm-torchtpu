@@ -108,3 +108,43 @@ def test_variants_must_share_a_signature(inputs) -> None:
         case_compose.compose_by_request_count(
             {1: other, 16: _variant(16, inputs)}, req_dist_arg=0
         )
+
+
+def _lowered(fn, *args) -> str:
+    return jax.jit(fn, keep_unused=True).lower(*args).as_text()
+
+
+@pytest.mark.parametrize("scalar", [True, False])
+def test_selector_picks_the_variant_it_names(scalar) -> None:
+    x, k = jnp.zeros((4, 8), jnp.float32), jnp.zeros((4,), jnp.int32)
+
+    def select(x, k):
+        i = (k.min() > 0).astype(jnp.int32)
+        return i if scalar else i.reshape(1)
+
+    merged = case_compose.compose_by_selector(
+        [_lowered(lambda x, k: x * 2.0, x, k), _lowered(lambda x, k: x + 1.0, x, k)],
+        _lowered(select, x, k),
+    )
+    backend = jax.extend.backend.get_backend("cpu")
+    exe = backend.compile_and_load(
+        merged, xc.DeviceList(tuple(jax.devices("cpu")[:1])), xc.CompileOptions()
+    )
+    assert exe.hlo_modules()[0].to_string().count(" conditional(") == 1
+    dev = jax.devices("cpu")[0]
+    xs = jnp.arange(32, dtype=jnp.float32).reshape(4, 8)
+    for kv, expected in [(0, xs * 2.0), (3, xs + 1.0)]:
+        ks = jnp.full((4,), kv, jnp.int32)
+        out = exe.execute_sharded(
+            [jax.device_put(xs, dev), jax.device_put(ks, dev)]
+        ).disassemble_into_single_device_arrays()
+        np.testing.assert_array_equal(np.asarray(out[0][0]), np.asarray(expected))
+
+
+def test_selector_must_take_the_variants_arguments() -> None:
+    x, k = jnp.zeros((4, 8), jnp.float32), jnp.zeros((4,), jnp.int32)
+    variant = _lowered(lambda x, k: x * 2.0, x, k)
+    with pytest.raises(ValueError, match="argument"):
+        case_compose.compose_by_selector(
+            [variant, variant], _lowered(lambda x: x.sum().astype(jnp.int32), x)
+        )
