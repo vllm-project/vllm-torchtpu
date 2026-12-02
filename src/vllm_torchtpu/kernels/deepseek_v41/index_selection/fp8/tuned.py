@@ -68,6 +68,13 @@ PACKED_FP8_RESIDENT_KEYS = 98304
 # then double up to the full score width.
 PACKED_FP8_WIDTH_STEP = 16384
 
+# A resident tile's live keys sit in its top width step; the tile stops at the
+# first rung covering them. Each rung is another unrolled copy of the scorer:
+# at width 81,920 and 73.7K live keys, 8,192-key rungs score a 256-row tile in
+# 374 us against 392 for the whole tile on v7x (bitwise), while 4,096-key
+# rungs (1.75x the code) ran slower next to the SparseCore top-k.
+PACKED_FP8_LIVE_RUNG = 8192
+
 
 def dense_key_tile(width: int, page_size: int, resident: bool) -> int:
     """K tile for dense scoring; one tile covers the width when it can stay."""
