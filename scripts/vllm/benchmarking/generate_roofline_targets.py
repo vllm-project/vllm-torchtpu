@@ -247,7 +247,7 @@ def parse_benchmark_config(path: Path) -> BenchmarkConfig:
         enable_ep=env.get("ENABLE_EP", "false").lower() == "true",
         isl_osl_configs=tuple(isl_osl_pairs),
         concurrency_options=concurrencies,
-        kv_cache_dtype=env.get("KV_CACHE_DTYPE", "bfloat16").lower(),
+        kv_cache_dtype=(env.get("KV_CACHE_DTYPE") or "fp8").lower(),
         random_range_ratio=float(ratio_raw) if ratio_raw else 0.0,
         range_ratio_style=env.get("RANGE_RATIO_STYLE", "").lower(),
         block_size=_parse_block_size(env.get("EXTRA_SERVE_ARGS", "")),
@@ -303,11 +303,11 @@ def _pallas_kv_page_size_bytes(
     """Return one Pallas KV-cache page size in bytes including layout padding.
 
     Delegates directly to `PallasAttentionBackend.get_kv_cache_page_size_bytes`,
-    `PallasMLAttentionBackend.get_kv_cache_page_size_bytes`, or
+    `PallasMLAttentionBackend.get_kv_cache_page_size_bytes`,
+    `PallasMLAttentionBackend.get_sparse_kv_cache_page_size_bytes`, or
     `VllmTPUDeepseekV32IndexerBackend.get_kv_cache_page_size_bytes` when the
     runtime modules (`torch`, `torch_tpu`, and `vllm`) are importable, and
-    otherwise invokes the exact kernel `get_kv_cache_shape()` helpers those
-    backends wrap.
+    otherwise invokes the exact kernel layout sizing those backends wrap.
     """
     backend_dtype = _normalize_backend_kv_dtype(cache_dtype_str)
     try:
@@ -340,6 +340,12 @@ def _pallas_kv_page_size_bytes(
                 block_size, num_kv_heads, head_size, backend_dtype
             )
         )
+    if kind == "sparse_mla":
+        return int(
+            PallasMLAttentionBackend.get_sparse_kv_cache_page_size_bytes(
+                block_size, head_size, backend_dtype
+            )
+        )
     if kind == "indexer":
         return int(
             VllmTPUDeepseekV32IndexerBackend.get_kv_cache_page_size_bytes(
@@ -347,6 +353,73 @@ def _pallas_kv_page_size_bytes(
             )
         )
     raise ValueError(f"Unknown KV cache kind: {kind!r}")
+
+
+def _align_to(value: int, alignment: int) -> int:
+    return (value + alignment - 1) // alignment * alignment
+
+
+def _xla_unpadded_word_rows(rows: int) -> bool:
+    return rows > 0 and (rows % 8 == 0 or (rows < 8 and (rows & (rows - 1)) == 0))
+
+
+def _sparse_mla_kv_page_size_bytes_cpu(
+    block_size: int,
+    head_size: int,
+    jax_dtype: Any,
+) -> int:
+    """CPU-safe equivalent of `get_sparse_kv_cache_page_size_bytes`."""
+    import jax
+
+    from vllm_torchtpu import envs
+
+    word_bytes = 4
+    tile_lane_bytes = 128
+    sc_rope_align_bytes = 16 * word_bytes
+    rope_dim = 64
+    kv_packing = 32 // jax.dtypes.itemsize_bits(jax_dtype)
+    packed_page_size = _align_to(block_size, kv_packing) // kv_packing
+    page_size = packed_page_size * kv_packing
+
+    specs = (
+        ("nope", envs.TPU_SPARSE_MLA_NOPE_LAYOUT, head_size - rope_dim),
+        ("rope", envs.TPU_SPARSE_MLA_ROPE_LAYOUT, rope_dim),
+    )
+    total_bytes = 0
+    for cache_type, layout, unpadded_head_dim in specs:
+        aligned_head_dim = _align_to(unpadded_head_dim, tile_lane_bytes)
+        if cache_type == "rope" and layout == "sparsecore":
+            row_bytes = word_bytes * tile_lane_bytes
+            sc_head_dim = _align_to(unpadded_head_dim, sc_rope_align_bytes)
+            if (
+                0 < sc_head_dim <= tile_lane_bytes
+                and row_bytes % sc_head_dim == 0
+                and page_size % (row_bytes // sc_head_dim) == 0
+                and _xla_unpadded_word_rows(page_size // (row_bytes // sc_head_dim))
+            ):
+                aligned_head_dim = sc_head_dim
+        if cache_type == "nope":
+            if layout == "tensorcore":
+                shape = (
+                    1,
+                    page_size,
+                    aligned_head_dim // tile_lane_bytes,
+                    tile_lane_bytes,
+                )
+                elem_bytes = 1
+            else:
+                shape = (1, page_size, aligned_head_dim // word_bytes)
+                elem_bytes = 4
+        else:
+            if layout == "tensorcore":
+                shape = (1, page_size // kv_packing, kv_packing, aligned_head_dim)
+                elem_bytes = 1
+            else:
+                tokens_per_row = (word_bytes * tile_lane_bytes) // aligned_head_dim
+                shape = (1, page_size // tokens_per_row, tile_lane_bytes)
+                elem_bytes = 4
+        total_bytes += math.prod(shape) * elem_bytes
+    return total_bytes
 
 
 def _kernel_kv_page_size_bytes(
@@ -393,6 +466,8 @@ def _kernel_kv_page_size_bytes(
 
         shape = mla_v2_kernel.get_kv_cache_shape(1, block_size, head_size, jax_dtype)
         return math.prod(shape) * itemsize
+    if kind == "sparse_mla":
+        return _sparse_mla_kv_page_size_bytes_cpu(block_size, head_size, jax_dtype)
     raise ValueError(f"Unknown KV cache kind: {kind!r}")
 
 
@@ -513,14 +588,30 @@ def _kv_cache_bytes_at_full_length(
         total_kv_bytes += counts.gqa * seqs_per_rank * pages_per_seq * page_bytes
     if counts.mla > 0:
         mla_head_dim = geometry.kv_lora_rank + geometry.qk_rope_head_dim
-        page_bytes = _pallas_kv_page_size_bytes(
-            "mla",
-            block_size=block_size,
-            num_kv_heads=1,
-            head_size=mla_head_dim,
-            cache_dtype_str=kv_cache_dtype,
-        )
-        total_kv_bytes += counts.mla * seqs_per_rank * pages_per_seq * page_bytes
+        sparse_mla_layers = min(counts.mla, counts.dsa)
+        dense_mla_layers = counts.mla - sparse_mla_layers
+        if sparse_mla_layers > 0:
+            sparse_page_bytes = _pallas_kv_page_size_bytes(
+                "sparse_mla",
+                block_size=block_size,
+                num_kv_heads=1,
+                head_size=mla_head_dim,
+                cache_dtype_str=kv_cache_dtype,
+            )
+            total_kv_bytes += (
+                sparse_mla_layers * seqs_per_rank * pages_per_seq * sparse_page_bytes
+            )
+        if dense_mla_layers > 0:
+            dense_page_bytes = _pallas_kv_page_size_bytes(
+                "mla",
+                block_size=block_size,
+                num_kv_heads=1,
+                head_size=mla_head_dim,
+                cache_dtype_str=kv_cache_dtype,
+            )
+            total_kv_bytes += (
+                dense_mla_layers * seqs_per_rank * pages_per_seq * dense_page_bytes
+            )
     if counts.dsa > 0 and geometry.index_head_dim > 0:
         full_indexer_layers = (
             geometry.indexer_types.count("full")
@@ -538,6 +629,80 @@ def _kv_cache_bytes_at_full_length(
             full_indexer_layers * seqs_per_rank * pages_per_seq * page_bytes
         )
     return total_kv_bytes
+
+
+def _exact_prefix_hit_rate(prior_cached: int, chunk_tokens: int) -> float:
+    """Return `prefix_hit_rate` recovering exact chunk and cached-prefix counts."""
+    if prior_cached <= 0:
+        return 0.0
+    total = prior_cached + chunk_tokens
+    hit_rate = prior_cached / total
+    # Guard against IEEE-754 rounding where total * (1.0 - hit_rate) > chunk_tokens
+    # makes pass_costs()'s math.ceil() round eff_prefill up by one token.
+    while total * (1.0 - hit_rate) > chunk_tokens:
+        hit_rate = math.nextafter(hit_rate, 1.0)
+    return hit_rate
+
+
+def _mixed_pass_step_floor(
+    geometry: ModelGeometry,
+    chip: ChipSpec,
+    parallel: Parallel,
+    dtypes: Dtypes,
+    topology: SliceTopology,
+    *,
+    isl: int,
+    osl: int,
+    seqs_per_rank: int,
+    prefill_tokens: int,
+) -> tuple[float, str]:
+    """Average mixed-pass `step_floor()` across chunked-prefill positions over `isl`."""
+    context = isl + osl // 2
+    options = FloorOptions(dtypes=dtypes, topology=topology)
+    if prefill_tokens <= 0 or prefill_tokens >= isl:
+        mixed_floor = step_floor(
+            geometry,
+            chip,
+            parallel,
+            StepShape(
+                batch=seqs_per_rank,
+                rows_per_seq=1,
+                context=context,
+                prefill_tokens=prefill_tokens,
+            ),
+            options,
+        )
+        return mixed_floor.hard_floor_s, mixed_floor.binding
+
+    weighted_floor_s = 0.0
+    binding_weights: dict[str, float] = {}
+    pos = 0
+    while pos < isl:
+        chunk_weight_tokens = min(prefill_tokens, isl - pos)
+        prior_cached = min(pos, isl - prefill_tokens)
+        hit_rate = _exact_prefix_hit_rate(prior_cached, prefill_tokens)
+        chunk_floor = step_floor(
+            geometry,
+            chip,
+            parallel,
+            StepShape(
+                batch=seqs_per_rank,
+                rows_per_seq=1,
+                context=context,
+                prefill_tokens=prior_cached + prefill_tokens,
+                prefix_hit_rate=hit_rate,
+            ),
+            options,
+        )
+        weight = chunk_weight_tokens / isl
+        weighted_floor_s += weight * chunk_floor.hard_floor_s
+        binding_weights[chunk_floor.binding] = (
+            binding_weights.get(chunk_floor.binding, 0.0)
+            + weight * chunk_floor.hard_floor_s
+        )
+        pos += chunk_weight_tokens
+    binding = max(binding_weights.items(), key=lambda item: item[1])[0]
+    return weighted_floor_s, binding
 
 
 def _build_assumptions(cfg: BenchmarkConfig) -> list[dict[str, Any]]:
@@ -672,19 +837,18 @@ def _build_config_target(
                         "must be an exact integer"
                     )
                 prefill_tokens = (seqs_per_rank * isl) // osl
-                mixed_floor = step_floor(
+                mixed_floor_s, mixed_binding = _mixed_pass_step_floor(
                     geometry,
                     chip,
                     parallel,
-                    StepShape(
-                        batch=seqs_per_rank,
-                        rows_per_seq=1,
-                        context=isl + osl // 2,
-                        prefill_tokens=prefill_tokens,
-                    ),
-                    FloorOptions(dtypes=dtypes, topology=topology),
+                    dtypes,
+                    topology,
+                    isl=isl,
+                    osl=osl,
+                    seqs_per_rank=seqs_per_rank,
+                    prefill_tokens=prefill_tokens,
                 )
-                mixed_output_tput = concurrency / mixed_floor.hard_floor_s / num_chips
+                mixed_output_tput = concurrency / mixed_floor_s / num_chips
                 prefill_time_s = seqs_per_rank * prefill_floor.hard_floor_s
                 decode_step_s = decode_row.tpot_floor_ms / UNIT_MILLIS_PER_SECOND
                 serialized_cycle_s = prefill_time_s + osl * decode_step_s
@@ -694,7 +858,7 @@ def _build_config_target(
                 if mixed_output_tput >= serialized_output_tput:
                     schedule = "mixed_pass"
                     output_tput = mixed_output_tput
-                    binding = mixed_floor.binding
+                    binding = mixed_binding
                 else:
                     schedule = "serialized"
                     output_tput = serialized_output_tput
@@ -784,24 +948,27 @@ def build_roofline_targets(
                 "the per-cell true hard_floor ceiling max(mixed_pass, "
                 "serialized): `mixed_pass` co-schedules steady-state chunked "
                 "prefill (seqs_per_rank * ISL / OSL prefill tokens per step) "
-                "with seqs_per_rank decode tokens at context ISL + OSL // 2 in "
-                "one step_floor() pass, while `serialized` uses C * OSL / "
-                "(seqs_per_rank * prefill_floor_s + OSL * TPOT) / num_chips. "
-                "`schedule` records which bound wins, `binding` records its "
-                "bottleneck resource, `total_token_throughput_per_chip` scales "
-                "by (ISL + OSL) / OSL, and "
-                "`steady_state_decode_throughput_per_chip` is directly "
+                "with seqs_per_rank decode tokens at context ISL + OSL // 2, "
+                "averaging step_floor() across chunk positions over ISL with "
+                "each chunk's prior cached prefix, while `serialized` uses "
+                "C * OSL / (seqs_per_rank * prefill_floor_s + OSL * TPOT) / "
+                "num_chips. `schedule` records which bound wins, `binding` "
+                "records its bottleneck resource, "
+                "`total_token_throughput_per_chip` scales by (ISL + OSL) / OSL, "
+                "and `steady_state_decode_throughput_per_chip` is directly "
                 "vllm_torchtpu.roofline.plan().output_tput_ceil_per_chip."
             ),
             (
                 "Per-rank KV cache memory (`kv_cache_gib`) is sized at modeled "
                 "peak simultaneous ISL + OSL tokens using Pallas KV cache page "
-                "sizes (get_kv_cache_page_size_bytes(), including head/lane "
-                "packing padding). Cells whose weights + KV cache + recurrent "
-                "state exceed the 95.93 GiB (103 GB) TPU7x TensorCore HBM "
-                'capacity are marked `status: "oom"`; continuous batching with '
-                "RANDOM_RANGE_RATIO can still complete such cells without "
-                "holding all sequences at simultaneous peak length."
+                "sizes (get_kv_cache_page_size_bytes() for GQA, dense MLA, and "
+                "indexer layers, and get_sparse_kv_cache_page_size_bytes() for "
+                "sparse MLA layers, including head/lane packing padding). Cells "
+                "whose weights + KV cache + recurrent state exceed the "
+                "95.93 GiB (103 GB) TPU7x TensorCore HBM capacity are marked "
+                '`status: "oom"`; continuous batching with RANDOM_RANGE_RATIO '
+                "can still complete such cells without holding all sequences at "
+                "simultaneous peak length."
             ),
         ],
         "targets": targets,

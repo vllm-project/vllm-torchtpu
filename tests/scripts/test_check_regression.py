@@ -1502,6 +1502,12 @@ def test_shipped_roofline_targets_are_well_formed():
         assert tp8_cells[key]["kv_cache_gib"] == pytest.approx(67.5)
         assert tp8_cells[key]["status"] == "oom"
 
+    # GLM-5.2 uses sparse MLA (576 B/token under default SparseCore layouts)
+    # and chunked-prefill cached-prefix averaging across ISL=8192.
+    glm_cell = raw["targets"]["glm-5.2-fp8-dp16-ep"]["cells"]["isl8192_osl1024_c1024"]
+    assert glm_cell["kv_cache_gib"] == pytest.approx(26.2024)
+    assert glm_cell["output_token_throughput_per_chip"] == pytest.approx(5154.05)
+
 
 def test_shipped_roofline_targets_match_generator(tmp_path, capsys):
     ret = generate_roofline_targets.main(
@@ -1541,6 +1547,16 @@ def test_shipped_roofline_targets_match_generator(tmp_path, capsys):
     )
     assert (
         generate_roofline_targets._pallas_kv_page_size_bytes(
+            "sparse_mla",
+            block_size=1024,
+            num_kv_heads=1,
+            head_size=576,
+            cache_dtype_str="fp8",
+        )
+        == 589824
+    )
+    assert (
+        generate_roofline_targets._pallas_kv_page_size_bytes(
             "indexer",
             block_size=1024,
             num_kv_heads=1,
@@ -1549,6 +1565,53 @@ def test_shipped_roofline_targets_match_generator(tmp_path, capsys):
         )
         == 135168
     )
+
+
+def test_parse_benchmark_config_defaults_kv_cache_dtype_to_fp8(tmp_path):
+    omitted = tmp_path / "omitted.sh"
+    omitted.write_text(
+        'MODEL="Qwen/Qwen3.5-397B-A17B-FP8"\n'
+        'ISL_OSL_CONFIGS="1024:8192"\n'
+        'CONCURRENCY_OPTIONS="64"\n',
+        encoding="utf-8",
+    )
+    assert generate_roofline_targets.parse_benchmark_config(omitted).kv_cache_dtype == (
+        "fp8"
+    )
+
+    empty_val = tmp_path / "empty.sh"
+    empty_val.write_text(
+        'MODEL="Qwen/Qwen3.5-397B-A17B-FP8"\n'
+        'KV_CACHE_DTYPE=""\n'
+        'ISL_OSL_CONFIGS="1024:8192"\n'
+        'CONCURRENCY_OPTIONS="64"\n',
+        encoding="utf-8",
+    )
+    assert (
+        generate_roofline_targets.parse_benchmark_config(empty_val).kv_cache_dtype
+        == "fp8"
+    )
+
+    explicit = tmp_path / "explicit.sh"
+    explicit.write_text(
+        'MODEL="Qwen/Qwen3.5-397B-A17B-FP8"\n'
+        'KV_CACHE_DTYPE="bfloat16"\n'
+        'ISL_OSL_CONFIGS="1024:8192"\n'
+        'CONCURRENCY_OPTIONS="64"\n',
+        encoding="utf-8",
+    )
+    assert (
+        generate_roofline_targets.parse_benchmark_config(explicit).kv_cache_dtype
+        == "bfloat16"
+    )
+
+
+def test_exact_prefix_hit_rate_avoids_ceil_rounding_bump():
+    for prior, chunk in ((0, 512), (512, 512), (3072, 512), (5632, 512), (6, 1)):
+        total = prior + chunk
+        hit_rate = generate_roofline_targets._exact_prefix_hit_rate(prior, chunk)
+        assert max(1, math.ceil(total * max(0.0, 1.0 - hit_rate))) == chunk
+        assert round(total * hit_rate) == prior
 
 
 def test_pallas_kv_page_size_bytes_falls_back_when_torch_missing(monkeypatch):
@@ -1590,6 +1653,16 @@ def test_pallas_kv_page_size_bytes_falls_back_when_torch_missing(monkeypatch):
     )
     assert (
         generate_roofline_targets._pallas_kv_page_size_bytes(
+            "sparse_mla",
+            block_size=1024,
+            num_kv_heads=1,
+            head_size=576,
+            cache_dtype_str="fp8",
+        )
+        == 589824
+    )
+    assert (
+        generate_roofline_targets._pallas_kv_page_size_bytes(
             "indexer",
             block_size=1024,
             num_kv_heads=1,
@@ -1597,6 +1670,19 @@ def test_pallas_kv_page_size_bytes_falls_back_when_torch_missing(monkeypatch):
             cache_dtype_str="auto",
         )
         == 135168
+    )
+
+    monkeypatch.setenv("TPU_SPARSE_MLA_NOPE_LAYOUT", "tensorcore")
+    monkeypatch.setenv("TPU_SPARSE_MLA_ROPE_LAYOUT", "tensorcore")
+    assert (
+        generate_roofline_targets._pallas_kv_page_size_bytes(
+            "sparse_mla",
+            block_size=1024,
+            num_kv_heads=1,
+            head_size=576,
+            cache_dtype_str="fp8",
+        )
+        == 655360
     )
 
     monkeypatch.setattr(builtins, "__import__", _missing_pkg("unexpected_dep"))
