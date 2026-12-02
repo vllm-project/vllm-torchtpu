@@ -183,6 +183,10 @@ class DFlashProposer:
         # Keyed by the chunk's padded request count; the all-zero
         # `draft_lengths` a chunk without spec metadata routes on.
         self._zero_draft_lengths_cache: dict[int, torch.Tensor] = {}
+        # TPU_DSPARK_DRAFT_GLUE_FOLD: per draft request bucket, the device
+        # buffer the draft attention metadata reads seq_lens from; the folded
+        # draft program writes it before the draft layers read it.
+        self._fold_seq_lens: dict[int, torch.Tensor] = {}
 
     @property
     def block_size(self) -> int:
@@ -769,6 +773,17 @@ class DFlashProposer:
                 next_tokens_per_chunk[i] if next_tokens_per_chunk else None
             )
             chunk_seed = device_seed[i] if device_seed is not None else None
+            if self._fold_applies(chunk) and (
+                next_tokens_device is not None or chunk_seed is not None
+            ):
+                draft_tokens_chunk, draft_aux = self._folded_draft_step(
+                    chunk,
+                    *self._fold_inputs(chunk, next_tokens_device, chunk_seed),
+                    block_size,
+                )
+                draft_logits_per_chunk.append(draft_tokens_chunk)
+                self._observe_draft_aux(draft_aux, i, chunk)
+                continue
             input_ids, positions, seq_lens = self._prepare_dflash_inputs(
                 chunk, next_tokens_device=next_tokens_device, device_seed=chunk_seed
             )
@@ -836,6 +851,15 @@ class DFlashProposer:
         # the first such step compiles XLA mid-serving.
         max_draft_tokens = self._get_padded_len(self._max_chunk_reqs() * block_size)
         target_buckets = set(runner.num_tokens_paddings)
+        fold_pairs = None
+        if envs.TPU_DSPARK_DRAFT_GLUE_FOLD and not self._dp_lockstep_sharded():
+            fold_pairs = self._fold_pairs()
+            logger.info(
+                "TPU_DSPARK_DRAFT_GLUE_FOLD=1: warming the folded draft program "
+                "at %d (draft bucket, request rows) pairs instead of the draft "
+                "forward",
+                len(fold_pairs),
+            )
 
         with runner._precompile_timed("drafter first pass"):
             for num_tokens in self._draft_token_paddings():
@@ -862,6 +886,16 @@ class DFlashProposer:
                 # Context-KV updates allow short chunks;
                 # draft forward needs a full block.
                 if not block_size <= num_tokens <= max_draft_tokens:
+                    continue
+                if fold_pairs is not None:
+                    # TPU_DSPARK_DRAFT_GLUE_FOLD: the folded program in place
+                    # of the draft forward, at this bucket's request rows.
+                    for rows in (r for p, r in fold_pairs if p == num_tokens):
+                        self._dummy_folded_draft_forward(num_tokens, rows, True, True)
+                        if runner.most_model_len is not None:
+                            self._dummy_folded_draft_forward(
+                                num_tokens, rows, False, True
+                            )
                     continue
 
                 self._dummy_draft_forward(
@@ -1245,9 +1279,10 @@ class DFlashProposer:
     def _request_window_bounds(
         self,
         query_start_loc: torch.Tensor,
-        position_ids: torch.Tensor,
+        position_ids: torch.Tensor | None,
         num_reqs: torch.Tensor,
         padded_num_reqs: int,
+        target_seq_lens: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Per padded request row: the clamped request index, a
         `[padded_num_reqs, 1]` int32 live-row mask, and the positions of the
@@ -1256,13 +1291,28 @@ class DFlashProposer:
         inline by both compiled input builders.
 
         `num_reqs` is a device scalar: the clamp and the mask are computed on
-        device so the traced program does not depend on the live count."""
+        device so the traced program does not depend on the live count.
+
+        With ``target_seq_lens`` (the target step's per-request lengths,
+        TPU_DSPARK_DRAFT_GLUE_FOLD) the positions come from them instead of
+        ``position_ids``: a request's tokens sit at consecutive positions
+        ending at its length - 1, so the first is the length minus its query
+        length. Same values; the program no longer reads the target's
+        token-bucket-shaped positions."""
         req_indices = torch.arange(
             padded_num_reqs, dtype=torch.int32, device=query_start_loc.device
         )
         last_live = torch.clamp(num_reqs - 1, min=0)
         safe_req_indices = torch.minimum(req_indices, last_live)
         valid_mask = (req_indices < num_reqs).unsqueeze(1).to(torch.int32)
+        if target_seq_lens is not None:
+            lengths = target_seq_lens[safe_req_indices].to(torch.int32)
+            starts = query_start_loc[safe_req_indices]
+            ends = query_start_loc[safe_req_indices + 1]
+            start_positions = (lengths - (ends - starts)).unsqueeze(1)
+            last_positions = (lengths - 1).unsqueeze(1)
+            return safe_req_indices, valid_mask, start_positions, last_positions
+        assert position_ids is not None
         start_positions = position_ids[query_start_loc[safe_req_indices]].unsqueeze(1)
         end_indices = torch.clamp(query_start_loc[safe_req_indices + 1] - 1, min=0)
         last_positions = position_ids[end_indices].unsqueeze(1)
@@ -1354,6 +1404,33 @@ class DFlashProposer:
             seq_lens: 1D Tensor of shape [padded_num_reqs] containing the
                 new sequence lengths.
         """
+        return self._build_inputs_next_tokens(
+            next_tokens_device,
+            query_start_loc,
+            position_ids,
+            draft_lengths,
+            num_reqs,
+            block_size,
+            padded_len,
+            mask_token_id,
+            invalid_token_id,
+        )
+
+    def _build_inputs_next_tokens(
+        self,
+        next_tokens_device: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        position_ids: torch.Tensor | None,
+        draft_lengths: torch.Tensor,
+        num_reqs: torch.Tensor,
+        block_size: int,
+        padded_len: int,
+        mask_token_id: int,
+        invalid_token_id: int,
+        target_seq_lens: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """`_tpu_build_dflash_inputs_next_tokens`, traced inline (positions
+        from ``target_seq_lens`` when given, see `_request_window_bounds`)."""
         padded_num_reqs = padded_len // block_size
 
         # Both are static buckets; the live count enters only via `num_reqs`.
@@ -1363,7 +1440,11 @@ class DFlashProposer:
 
         (safe_req_indices, valid_mask, start_positions, last_positions) = (
             self._request_window_bounds(
-                query_start_loc, position_ids, num_reqs, padded_num_reqs
+                query_start_loc,
+                position_ids,
+                num_reqs,
+                padded_num_reqs,
+                target_seq_lens,
             )
         )
         start_positions_padded = (start_positions * valid_mask).to(torch.int32)
@@ -1445,3 +1526,220 @@ class DFlashProposer:
         return self._layout_draft_block(
             base_tokens, base_pos, block_size, padded_len, mask_token_id
         )
+
+    # --- TPU_DSPARK_DRAFT_GLUE_FOLD ----------------------------------------
+
+    def _fold_applies(self, chunk: DraftChunkInputs) -> bool:
+        """Whether this chunk's draft inputs are built inside the draft
+        program (TPU_DSPARK_DRAFT_GLUE_FOLD): positions follow the target's
+        per-request lengths (no layout override), and no EP-DP lockstep
+        replays the unfolded programs."""
+        return (
+            envs.TPU_DSPARK_DRAFT_GLUE_FOLD
+            and chunk.attn_ctx.position_ids_override is None
+            and chunk.attn_ctx.seq_lens is not None
+            and not self._dp_lockstep_sharded()
+        )
+
+    def _fold_inputs(
+        self,
+        chunk: DraftChunkInputs,
+        next_tokens_device: torch.Tensor | None,
+        device_seed: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """(next tokens, draft lengths) of a chunk for the folded program. A
+        seeded chunk becomes next tokens ``[seed, invalid x K]`` with zero
+        draft lengths: the next-token builder then anchors on the seed one
+        past the chunk's last position, as the seed builder does (padding
+        rows hold the mask token instead of 0; their drafts are dropped)."""
+        if next_tokens_device is not None:
+            draft_lengths = chunk.draft_lengths
+            if draft_lengths is None:
+                draft_lengths = self._zero_draft_lengths(chunk.num_reqs)
+            return next_tokens_device, draft_lengths
+        assert device_seed is not None
+        k = self.speculative_config.num_speculative_tokens
+        next_tokens = torch.nn.functional.pad(
+            device_seed.to(torch.int32).view(-1, 1), (0, k), value=INVALID_TOKEN_ID
+        )
+        return next_tokens, self._zero_draft_lengths(chunk.num_reqs)
+
+    def _fold_seq_lens_buffer(self, padded_num_reqs: int) -> torch.Tensor:
+        buf = self._fold_seq_lens.get(padded_num_reqs)
+        if buf is None:
+            buf = torch.zeros(
+                padded_num_reqs, dtype=torch.int32, device=self.runner.device
+            )
+            self._fold_seq_lens[padded_num_reqs] = buf
+        return buf
+
+    def _draft_step_body(self):
+        """The uncompiled body of this proposer's `_dflash_forward_and_sample`
+        (DSpark overrides it), traced inline by the folded program."""
+        step = type(self)._dflash_forward_and_sample
+        return getattr(step, "_torchdynamo_orig_callable", step)
+
+    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    def _dflash_folded_forward_and_sample(
+        self,
+        next_tokens_device: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        target_seq_lens: torch.Tensor,
+        draft_lengths: torch.Tensor,
+        request_distribution: torch.Tensor,
+        seq_lens_buffer: torch.Tensor,
+        block_size: int,
+        padded_len: int,
+        mask_token_id: int,
+        invalid_token_id: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """`_tpu_build_dflash_inputs_next_tokens` + `_dflash_forward_and_
+        sample` as one program (TPU_DSPARK_DRAFT_GLUE_FOLD). The live count is
+        read from the target's request distribution in-graph (no eager
+        select), the positions from the target's lengths (so the program is
+        keyed on request buckets only), and the draft seq_lens go to
+        ``seq_lens_buffer``, which the draft attention metadata (built before
+        the call) reads. It replaces the unfolded draft program: warm-up
+        compiles this one in its place."""
+        input_ids, positions, seq_lens = self._build_inputs_next_tokens(
+            next_tokens_device,
+            query_start_loc,
+            None,
+            draft_lengths,
+            request_distribution[2],
+            block_size,
+            padded_len,
+            mask_token_id,
+            invalid_token_id,
+            target_seq_lens=target_seq_lens,
+        )
+        seq_lens_buffer.copy_(seq_lens)
+        return self._fold_step_body(self, input_ids, positions, block_size)
+
+    def _folded_draft_step(
+        self,
+        chunk: DraftChunkInputs,
+        next_tokens_device: torch.Tensor,
+        draft_lengths: torch.Tensor,
+        block_size: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """One chunk's draft through `_dflash_folded_forward_and_sample`,
+        under the same contexts as the unfolded path in `propose`."""
+        self._fold_step_body = self._draft_step_body()
+        runner = self.runner
+        padded_len = self._get_padded_len(chunk.num_reqs * block_size)
+        seq_lens_buffer = self._fold_seq_lens_buffer(padded_len // block_size)
+        draft_attn_metadata = self._build_draft_attn_metadata(
+            chunk, padded_len, seq_lens_buffer
+        )
+        token_padding.mark_padding(chunk.num_reqs * block_size, padded_len)
+        ctx = chunk.attn_ctx
+        with (
+            set_forward_context(
+                draft_attn_metadata,
+                self.vllm_config,
+                num_tokens=padded_len,
+                num_tokens_across_dp=runner._dp_num_tokens_across_dp(padded_len),
+            ),
+            set_vllm_model_wrapper_context(
+                mesh=self.runner.mesh, vllm_config=self.vllm_config
+            ),
+            _without_layerwise_kv_connector(),
+        ):
+            return self._dflash_folded_forward_and_sample(
+                next_tokens_device,
+                ctx.query_start_loc,
+                ctx.seq_lens,
+                draft_lengths,
+                ctx.request_distribution,
+                seq_lens_buffer,
+                block_size,
+                padded_len,
+                self.mask_token_id,
+                INVALID_TOKEN_ID,
+            )
+
+    def _fold_pairs(self) -> list[tuple[int, int]]:
+        """(draft bucket, request bucket) of every chunk size: the shapes the
+        folded program is keyed on (`precompile`)."""
+        from vllm_torchtpu.runner.tpu_runner import (
+            _get_padded_num_reqs_with_upper_limit,
+        )
+
+        pairs = []
+        for num_reqs in range(1, self._max_chunk_reqs() + 1):
+            pair = (
+                self._get_padded_len(num_reqs * self.block_size),
+                _get_padded_num_reqs_with_upper_limit(
+                    num_reqs, self.runner.max_num_reqs
+                ),
+            )
+            if pair not in pairs:
+                pairs.append(pair)
+        return pairs
+
+    def _dummy_folded_draft_forward(
+        self, num_tokens: int, rows: int, use_max_model_len: bool, sync: bool
+    ) -> None:
+        """`_dummy_draft_forward` through the folded program: a draft bucket
+        ``num_tokens`` and ``rows`` request rows of the target step."""
+        self._fold_step_body = self._draft_step_body()
+        runner = self.runner
+        block_size = self.block_size
+        if use_max_model_len:
+            target_rows = runner.num_reqs_max_model_len
+        else:
+            target_rows = runner.num_reqs_most_model_len
+        device = runner.device
+        next_tokens = torch.full(
+            (rows, self.speculative_config.num_speculative_tokens + 1),
+            INVALID_TOKEN_ID,
+            dtype=torch.int32,
+        ).to(device)
+        qsl = torch.zeros(target_rows + 1, dtype=torch.int32).to(device)
+        target_seq_lens = torch.zeros(target_rows, dtype=runner.seq_lens_cpu.dtype).to(
+            device
+        )
+        draft_lengths = torch.zeros(rows, dtype=torch.int32).to(device)
+        actual_num_reqs = num_tokens // block_size
+        distribution = torch.tensor([0, 0, 0], dtype=torch.int32).to(device)
+        seq_lens_buffer = self._fold_seq_lens_buffer(actual_num_reqs)
+        query_start_loc, request_distribution = self._get_static_attn_tensors(
+            actual_num_reqs
+        )
+        per_layer_attn_metadata = self._build_attn_metadata_for_draft(
+            num_reqs=actual_num_reqs,
+            start_index=0,
+            use_max_model_len=use_max_model_len,
+            seq_lens=seq_lens_buffer,
+            query_start_loc=query_start_loc,
+            request_distribution=request_distribution,
+            position_ids_override=None,
+            padded_num_reqs=actual_num_reqs,
+        )
+        token_padding.mark_padding(0, num_tokens)
+        with (
+            set_forward_context(
+                per_layer_attn_metadata,
+                self.vllm_config,
+                num_tokens=num_tokens,
+                num_tokens_across_dp=runner._dp_num_tokens_across_dp(num_tokens),
+            ),
+            set_vllm_model_wrapper_context(
+                mesh=self.runner.mesh, vllm_config=self.vllm_config
+            ),
+            _without_layerwise_kv_connector(),
+        ):
+            draft_tokens_chunk, _ = self._dflash_folded_forward_and_sample(
+                next_tokens,
+                qsl,
+                target_seq_lens,
+                draft_lengths,
+                distribution,
+                seq_lens_buffer,
+                block_size,
+                num_tokens,
+                self.mask_token_id,
+                INVALID_TOKEN_ID,
+            )
+            synchronize_tensors(draft_tokens_chunk, wait=sync)

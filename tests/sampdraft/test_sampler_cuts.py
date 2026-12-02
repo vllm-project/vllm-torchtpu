@@ -411,3 +411,35 @@ def test_shard_kernel_unkeyed_uniforms_match_counter_draw():
         assert torch.equal(u_shards[g, :, :n], u_dense[:, g * width : g * width + n])
     got = _shard_tokens(shards, drafts, temps, top_p, u_shards, width, vocab)
     assert torch.equal(got, want)
+
+
+@pytest.mark.parametrize("buckets", [(96, 160, 192), (8, 24, 40)])
+def test_keyed_real_verify_keeps_placeholders(buckets):
+    """The keyed real-verify program's inputs across decode token buckets
+    (only the verify-row dim follows the bucket)."""
+    from tests.utils.placeholder_signature import assert_same_placeholders
+
+    num_reqs, vocab = 4, 256
+
+    def make_args(t):
+        g = torch.Generator().manual_seed(t)
+        return (
+            torch.randint(0, vocab, (t,), generator=g),
+            torch.randn(t, vocab, generator=g),
+            torch.randn(num_reqs, vocab, generator=g),
+            torch.full((num_reqs,), 1, dtype=torch.int32),
+            torch.randint(0, num_reqs, (t,), generator=g),
+            torch.zeros(t, dtype=torch.int32),
+            torch.rand(num_reqs, 1, generator=g) + 0.5,
+            torch.zeros(num_reqs, 1, dtype=torch.int32),
+            torch.full((num_reqs, 1), 0.9),
+            torch.tensor(3, dtype=torch.int32),
+        )
+
+    def fn(draft, tl, bl, nd, seg, grp, temps, top_k, top_p, counter):
+        return rs._random_rejection_sample_keyed_impl(
+            draft, tl, bl, nd, seg, grp, 7, temps, top_k, top_p, counter, None,
+            False, 0, True, False,
+        )
+
+    assert_same_placeholders({"keyed": fn}, make_args, buckets)
