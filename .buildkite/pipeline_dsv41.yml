@@ -190,7 +190,9 @@ steps:
 
       # The opt-in serving features: SRPT prefill ordering, API-server segment
       # tokenization and the data-parallel request routers. The scheduler
-      # tests read facebook/opt-125m's config from the Hugging Face Hub.
+      # tests read facebook/opt-125m's config from the Hugging Face Hub. The
+      # platform test checks that the DP scheduler keeps a custom scheduler
+      # class such as SRPT.
       - label: "DeepSeek-V4.1 serving scheduler and front end: CPU tests"
         key: "dsv41_serving_cpu"
         <<: *cpu_step
@@ -205,6 +207,7 @@ steps:
             tests/test_srpt_prefill_scheduler.py
             tests/entrypoints/test_segment_tokenize.py
             tests/core/test_dp_prompt_backlog.py
+            tests/platforms/test_tpu_platform.py::TestTpuPlatform::test_dp_sched_respects_custom_scheduler_cls
             -q --junitxml=perf_eval_results/dsv41-serving-cpu.xml
 
   - group: "DeepSeek-V4.1-Flash on TPU"
