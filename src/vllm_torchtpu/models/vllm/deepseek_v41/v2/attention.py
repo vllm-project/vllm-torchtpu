@@ -1672,12 +1672,18 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
             planned = csa2_write_records.shape[0] <= paged_swa.SWA_PLAN_MAX_TOKENS
             if not swa_published and planned:
                 assert swa_plan_records is not None
-                csa2_adapter.publish_swa_planned(
+                # The SparseCore runs its programs in issue order. Releasing
+                # the index weights only once the publish is done keeps XLA
+                # from issuing the publish after the index top-k, where it
+                # waits behind the top-k and delays the main KV gather that
+                # reads the published pool.
+                index_weights = csa2_adapter.publish_swa_planned(
                     swa_cache,
                     csa2_write_records,
                     kv.reshape(-1, 512),
                     _cached_swa_publish_plan(stage_cache, swa_plan_records),
                     swa_shift,
+                    release=index_weights,
                 )
             elif not swa_published:
                 csa2_adapter.publish_swa(

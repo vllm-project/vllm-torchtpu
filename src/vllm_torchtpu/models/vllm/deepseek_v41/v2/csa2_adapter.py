@@ -152,6 +152,41 @@ def _publish_swa_planned_banked(
     )
 
 
+def _publish_swa_planned_release(
+    raw: jax.Array,
+    records: jax.Array,
+    values: jax.Array,
+    rows: jax.Array,
+    masks: jax.Array,
+    release: jax.Array,
+    group: int,
+    shift: int,
+    page_size: int,
+) -> tuple[jax.Array, jax.Array]:
+    pool = _publish_swa_planned(
+        raw, records, values, rows, masks, group, shift, page_size
+    )
+    return jax.lax.optimization_barrier((pool, release))
+
+
+def _publish_swa_planned_banked_release(
+    raw: jax.Array,
+    high: jax.Array,
+    records: jax.Array,
+    values: jax.Array,
+    rows: jax.Array,
+    masks: jax.Array,
+    release: jax.Array,
+    group: int,
+    shift: int,
+    page_size: int,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    banks = _publish_swa_planned_banked(
+        raw, high, records, values, rows, masks, group, shift, page_size
+    )
+    return jax.lax.optimization_barrier((*banks, release))
+
+
 def _inverse_rope(rope_rows: jax.Array) -> jax.Array:
     """CSA2's small inverse-rotation table from the RoPE rows [T, 64] of the
     query positions (Q/K already carry RoPE)."""
@@ -804,6 +839,25 @@ def initialize_csa2_ops() -> None:
             lambda r, h, *_: (torch.empty_like(r), torch.empty_like(h)),
         ),
         (
+            "publish_swa_planned_release",
+            _publish_swa_planned_release,
+            (P(),) * 6 + (None,) * 3,
+            lambda r, rec, val, rows, masks, rel, *_: (
+                torch.empty_like(r),
+                torch.empty_like(rel),
+            ),
+        ),
+        (
+            "publish_swa_planned_banked_release",
+            _publish_swa_planned_banked_release,
+            (P(),) * 7 + (None,) * 3,
+            lambda r, h, rec, val, rows, masks, rel, *_: (
+                torch.empty_like(r),
+                torch.empty_like(h),
+                torch.empty_like(rel),
+            ),
+        ),
+        (
             "attend",
             _attend,
             (P(),) * 12 + (None,) * 5,
@@ -850,6 +904,8 @@ def initialize_csa2_ops() -> None:
         "publish_swa_banked": 2,
         "swa_publish_plan": len(SwaPublishPlan._fields),
         "publish_swa_planned_banked": 2,
+        "publish_swa_planned_release": 2,
+        "publish_swa_planned_banked_release": 3,
         "gather_attend": 4,
         "source_attention": 5,
     }
@@ -862,6 +918,8 @@ def initialize_csa2_ops() -> None:
         "publish_swa_banked": (0, 1),
         "publish_swa_planned": (0,),
         "publish_swa_planned_banked": (0, 1),
+        "publish_swa_planned_release": (0,),
+        "publish_swa_planned_banked_release": (0, 1),
     }
     for name, function, specs, fake in definitions:
         count = output_counts.get(name, 1)
@@ -933,17 +991,39 @@ def publish_swa_planned(
     values: torch.Tensor,
     plan: tuple[tuple[torch.Tensor, ...], int],
     shift: int,
-) -> None:
+    release: torch.Tensor | None = None,
+) -> torch.Tensor | None:
     """`publish_swa` of ``records``: those of a plan's group moved by
-    ``shift`` rows. ``plan`` is (`swa_publish_plan_for` outputs, group)."""
+    ``shift`` rows. ``plan`` is (`swa_publish_plan_for` outputs, group).
+
+    Returns ``release`` as it is once the publish is done, so that its
+    consumers run after the publish.
+    """
     arrays, group = plan
-    args = (records.int(), values, *arrays, group, shift, cache.shape[1])
+    args = (records.int(), values, *arrays)
+    static = (group, shift, cache.shape[1])
+    if release is None:
+        if cache.raw_hi is None:
+            cache.raw.copy_(_ops["publish_swa_planned"](cache.raw, *args, *static))
+        else:
+            low, high = _ops["publish_swa_planned_banked"](
+                cache.raw, cache.raw_hi, *args, *static
+            )
+            cache.raw.copy_(low)
+            cache.raw_hi.copy_(high)
+        return None
     if cache.raw_hi is None:
-        cache.raw.copy_(_ops["publish_swa_planned"](cache.raw, *args))
+        raw, release = _ops["publish_swa_planned_release"](
+            cache.raw, *args, release, *static
+        )
+        cache.raw.copy_(raw)
     else:
-        low, high = _ops["publish_swa_planned_banked"](cache.raw, cache.raw_hi, *args)
+        low, high, release = _ops["publish_swa_planned_banked_release"](
+            cache.raw, cache.raw_hi, *args, release, *static
+        )
         cache.raw.copy_(low)
         cache.raw_hi.copy_(high)
+    return release
 
 
 def attention(
