@@ -253,3 +253,25 @@ def test_skip_full_skips_scoring_only_when_no_seat_is_free():
     s.running = [object()]
     s._promote_warmest(s.waiting)
     assert [r.request_id for r in s.waiting] == ["warm", "cold"]
+
+
+def test_prefix_aware_srpt_scheduler_chains_both_layers():
+    from vllm_torchtpu.core.experimental.srpt_prefill_scheduler import (
+        PrefixAwareSrptScheduler,
+        SrptPrefillScheduler,
+    )
+
+    mro = PrefixAwareSrptScheduler.__mro__
+    assert mro.index(PrefixAwareScheduler) < mro.index(SrptPrefillScheduler)
+    assert mro.index(SrptPrefillScheduler) < mro.index(AsyncScheduler)
+    calls = []
+
+    def srpt_schedule(self, throttle_prefills=False):
+        calls.append(("srpt", throttle_prefills))
+
+    s = _make_scheduler([], {})
+    s.__class__ = PrefixAwareSrptScheduler
+    with patch.object(SrptPrefillScheduler, "schedule", srpt_schedule):
+        s.schedule()
+    # PAW reorders the waiting queue, then forwards to the SRPT layer.
+    assert calls == [("srpt", False)]

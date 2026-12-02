@@ -721,6 +721,7 @@ def _patch_multiproc_worker_global_rank_env() -> None:
     from vllm.v1.executor.multiproc_executor import WorkerProc
 
     from vllm_torchtpu.executors.worker_spawn import exclusive_spawn
+    from vllm_torchtpu.models.parallel_requirements import requires_dp_collectives
     from vllm_torchtpu.worker.tpu_rank_binding import get_tpu_worker_binding
 
     if getattr(WorkerProc, "_tpu_global_rank_env_patch", False):
@@ -734,7 +735,13 @@ def _patch_multiproc_worker_global_rank_env() -> None:
         # thread MultiprocExecutor starts it from. Large pipes let the start
         # return before the child has imported.
         with exclusive_spawn(pc.local_world_size):
-            binding = get_tpu_worker_binding(pc, rank, local_rank, env=_os.environ)
+            binding = get_tpu_worker_binding(
+                pc,
+                rank,
+                local_rank,
+                env=_os.environ,
+                dp_collectives=requires_dp_collectives(vllm_config),
+            )
             env = binding.as_env()
             # VLLM_TPU_DEVICE_ORDER lists a physical device per local rank,
             # so consecutive ranks (a two-device pipeline stage) can sit on
@@ -2058,6 +2065,43 @@ def _patch_vllm_raiden_pd_completion() -> None:
     from vllm_torchtpu.core.raiden_pd import patch_scheduler_init
 
     patch_scheduler_init()
+
+
+def _patch_vllm_kv_cache_group_size() -> None:
+    """Size uniform-page KV cache groups by TPU_KV_CACHE_GROUP_SIZE_RULE.
+
+    Replaces kv_cache_planning._get_kv_cache_groups_uniform_page_size with the
+    same bucketing and strided split, sizing groups by kv_cache_group_size.
+    Inert when TPU_KV_CACHE_GROUP_SIZE_RULE is "min" (upstream default).
+    """
+    import vllm.v1.core.kv_cache_planning as kcp
+
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.kv_group_size import kv_cache_group_size, kv_cache_layer_buckets
+
+    if getattr(kcp, "_tpu_group_size_patch", False):
+        return
+    rule = envs.TPU_KV_CACHE_GROUP_SIZE_RULE
+    if rule == "min":
+        return
+
+    def _get_kv_cache_groups_uniform_page_size(kv_cache_spec):
+        # Same bucketing as upstream, plus the q38_kv_bucket boundary
+        # (kv_cache_layer_buckets).
+        layer_buckets = kv_cache_layer_buckets(kv_cache_spec)
+        group_size = kv_cache_group_size([len(b) for b in layer_buckets], rule)
+        grouped_layers = []
+        for layers in layer_buckets:
+            # Strided split (layers[i::num_groups]) as upstream, so a pipeline
+            # stage's layers spread over the groups instead of padding them.
+            num_groups = kcp.cdiv(len(layers), group_size)
+            for i in range(num_groups):
+                grouped_layers.append(layers[i::num_groups])
+        return kcp.create_kv_cache_group_specs(kv_cache_spec, grouped_layers)
+
+    kcp._get_kv_cache_groups_uniform_page_size = _get_kv_cache_groups_uniform_page_size
+    kcp._tpu_group_size_patch = True
+    logger.info("Applied TPU patch: KV cache group size rule %s", rule)
 
 
 def _patch_vllm_same_step_prefix_hits() -> None:

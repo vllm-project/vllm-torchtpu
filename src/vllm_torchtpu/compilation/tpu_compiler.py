@@ -208,6 +208,24 @@ _TPU_COMPILE_ENV_IGNORED = {
     # compiled forwards, which take the same inputs at any depth.
     "TPU_PP_HANDOFF_DEPTH",
     "TPU_RAIDEN_HANDOFF_ALIGN_TOKENS",
+    # Startup worker spawn pipe sizing (executors/tpu_multiproc_executor.py).
+    "VLLM_TPU_PARALLEL_WORKER_SPAWN",
+    # Draft safetensors index shard filter: weight-load time only.
+    "VLLM_TPU_DRAFT_LOAD_INDEXED_SHARDS",
+    # Scheduler prefix-cache block lifetime, arrival refresh, waiting pins,
+    # decode bookkeeping shortcut, load pacing, prompt array, and API-server
+    # reasoning-token count (all host-only).
+    "VLLM_TPU_MAMBA_CHECKPOINT_RETENTION",
+    "VLLM_TPU_MAMBA_DECODE_CHECKPOINT",
+    "VLLM_TPU_MAMBA_PIN_HIT_CHECKPOINT",
+    "VLLM_TPU_ARRIVAL_TOUCH",
+    "VLLM_TPU_KV_DECODE_FAST_PATH",
+    "VLLM_TPU_KV_LOAD_STARTS_PER_STEP",
+    "VLLM_TPU_PIN_WAITING_PREFIX",
+    "VLLM_TPU_PIN_WAITING_MAX_FRAC",
+    "VLLM_TPU_PIN_WAITING_RESERVE_FRAC",
+    "VLLM_TPU_PROMPT_TOKEN_ARRAY",
+    "VLLM_TPU_REASONING_COUNT_FAST",
     # Startup and host-side knobs: ports, two raiden startup checks, the
     # raiden offload storage tier, offload retry and drain limits, a
     # weight-load sync cadence, a debug log switch, and the local-rank
