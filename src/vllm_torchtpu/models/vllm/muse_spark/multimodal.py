@@ -229,9 +229,8 @@ class MuseSparkForConditionalGeneration(
         self._patch_temporal = vision_config.patch_temporal
         self._downsample_factor = vision_config.merge_size
 
-        self._use_vision_dp = is_vit_use_data_parallel(
-            vision_config.num_attention_heads
-        )
+        self._vision_num_heads = vision_config.num_attention_heads
+        self._use_vision_dp = is_vit_use_data_parallel(self._vision_num_heads)
         self._vision_forward_patches = envs.MM_ENCODER_FRAME_CHUNK_PATCH_SIZE
 
     def _process_image_input(

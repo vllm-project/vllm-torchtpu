@@ -441,6 +441,14 @@ def test_navit_matches_upstream_forward(build_omni):
     )
 
 
+def test_replay_names_the_flag_and_head_count_under_data_parallel_vision(build_omni):
+    model = build_omni(_omni_vllm_config(cudagraph_mm_encoder=True))
+    model._use_vision_dp = True
+    message = r"--mm-encoder-tp-mode weights.*4 attention heads"
+    with pytest.raises(ValueError, match=message):
+        model.get_encoder_cudagraph_config()
+
+
 @torch.inference_mode()
 def test_multi_frame_image_items_are_rejected_on_both_paths(build_omni):
     model = _image_model(build_omni)

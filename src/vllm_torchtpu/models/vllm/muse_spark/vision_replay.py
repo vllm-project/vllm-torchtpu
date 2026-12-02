@@ -54,6 +54,7 @@ class MuseVisionReplayMixin(SupportsEncoderCudaGraph):
     model: "_MuseModelComponents"
     config: "MuseSparkTextConfig"
     _use_vision_dp: bool
+    _vision_num_heads: int
     _max_image_tokens: int
 
     if TYPE_CHECKING:
@@ -70,7 +71,13 @@ class MuseVisionReplayMixin(SupportsEncoderCudaGraph):
 
     def get_encoder_cudagraph_config(self):
         if self._use_vision_dp:
-            raise ValueError("Muse image replay currently supports tensor parallelism")
+            # vLLM also picks data-parallel encoding when the heads do not split.
+            raise ValueError(
+                "Muse Spark image encoder replay (cudagraph_mm_encoder) needs the "
+                "vision encoder in tensor-parallel mode: set --mm-encoder-tp-mode "
+                "weights, with a tensor-parallel size that divides the vision "
+                f"encoder's {self._vision_num_heads} attention heads"
+            )
         return EncoderCudaGraphConfig(
             modalities=["image"],
             buffer_keys=list(VISION_BUFFER_KEYS),
