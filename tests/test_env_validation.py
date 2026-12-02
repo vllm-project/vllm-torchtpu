@@ -252,9 +252,8 @@ def test_written_list_has_no_stale_names():
     )
 
 
-# Names a normal start sets: the compilation cache (env_override.py writes the
-# TIER2 name when TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT is set), plus
-# GKE/libtpu/Ray names that sit just under the typo cutoff against the registry.
+# Names a normal start sets: the compilation cache, plus GKE/libtpu/Ray names
+# that sit just under the typo cutoff against the registry.
 REAL_START_NAMES = [
     *EXTERNAL_TPU_NAMES,
     "TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT",
@@ -276,3 +275,16 @@ def test_real_registries_accept_a_normal_start(monkeypatch, _clean_environ, _war
         monkeypatch.setenv(name, "1")
     TpuPlatform.validate_environ(hard_fail=True)
     _warning.assert_not_called()
+
+
+def test_renamed_env_vars_are_reported_with_new_name():
+    from vllm_torchtpu.env_validation import RENAMED_ENV_VARS
+
+    unread = find_unread_env_vars(
+        set_names=RENAMED_ENV_VARS.keys(),
+        torchtpu_names=TpuPlatform.known_env_var_names(),
+        vllm_names=vllm_envs.environment_variables,
+    )
+    assert unread == [
+        UnreadEnvVar(old, new) for old, new in sorted(RENAMED_ENV_VARS.items())
+    ]
