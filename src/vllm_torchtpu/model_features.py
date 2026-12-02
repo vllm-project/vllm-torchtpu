@@ -177,6 +177,21 @@ class SharedFeatures:
     stage_timing_needs_sink: bool = False
     stage_timing_host_only: bool = False
 
+    # Runner precompile passes run at serving's torch thread count (Dynamo
+    # guards on it); passes run before compile_or_warm_up_model drops the
+    # threads otherwise compile again on the first served step.
+    warm_serving_threads: bool = False
+
+    # Runner (spec decode): also warm compute_selected_logits at every verify
+    # logits length (token buckets up to max_num_reqs * (1 + K)).
+    warm_spec_logits_lengths: bool = False
+
+    # Static-shape glue regions compiled with compilation/direct_dispatch.py
+    # (the runner's, and a model's compiled after configure) call their
+    # graphs directly once their inputs repeat; a model that turns it on
+    # resets them from its dynamo-reset hook.
+    direct_dispatch: bool = False
+
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):
             value = self.__dict__[field.name]
