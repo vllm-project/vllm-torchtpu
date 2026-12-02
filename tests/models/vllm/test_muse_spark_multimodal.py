@@ -99,7 +99,9 @@ def _omni_vllm_config(
     )
     config.compilation_config.cudagraph_mm_encoder = cudagraph_mm_encoder
     config.compilation_config.compile_mm_encoder = compile_mm_encoder
-    config.scheduler_config = SimpleNamespace(max_num_seqs=4)
+    config.scheduler_config = SimpleNamespace(
+        max_num_seqs=4, max_num_encoder_input_tokens=64
+    )
     config.use_v2_model_runner = False
     config.kernel_config = SimpleNamespace(linear_backend="auto")
     return config

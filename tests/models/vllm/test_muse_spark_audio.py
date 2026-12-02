@@ -21,9 +21,11 @@ import torch.nn.functional as F
 from torch import nn
 from vllm.models.muse_spark.common import audio as upstream_audio
 
+from vllm_torchtpu.math_utils import next_power_of_2
 from vllm_torchtpu.models.vllm.muse_spark.audio import (
     AutoEncoder,
     audio_bucket_tokens,
+    max_batch_rows,
     reachable_audio_shapes,
 )
 from vllm_torchtpu.models.vllm.muse_spark.layers import MuseRMSNorm
@@ -100,7 +102,7 @@ def waveforms_of_tokens(counts: list[int], seed: int) -> list[torch.Tensor]:
 
 
 def omni_with_audio(
-    encoder: AutoEncoder, *, max_model_len=64, max_audio_items=4
+    encoder: AutoEncoder, *, max_model_len=64, max_audio_items=4, max_batch_tokens=None
 ) -> MuseSparkForConditionalGeneration:
     model = MuseSparkForConditionalGeneration.__new__(MuseSparkForConditionalGeneration)
     nn.Module.__init__(model)
@@ -112,22 +114,33 @@ def omni_with_audio(
     model.model.audio_tower = encoder
     model._max_model_len = max_model_len
     model._max_audio_items = max_audio_items
+    model._audio_batch_tokens = max_batch_tokens
     return model
 
 
-def _forward_shapes(token_counts: list[int]) -> set[tuple[int, int]]:
+def _forward_shapes(
+    token_counts: list[int], max_batch_tokens: int
+) -> set[tuple[int, int]]:
     """The (bucket, padded batch) shapes forward runs for these waveforms."""
     sizes: dict[int, int] = {}
     for count in token_counts:
         bucket = audio_bucket_tokens(count)
         sizes[bucket] = sizes.get(bucket, 0) + 1
-    return {(bucket, 1 << (n - 1).bit_length()) for bucket, n in sizes.items()}
+    shapes = set()
+    for bucket, n in sizes.items():
+        rows = max_batch_rows(bucket, max_batch_tokens)
+        shapes |= {(bucket, rows)} if n >= rows else set()
+        if n % rows:
+            shapes.add((bucket, next_power_of_2(n % rows)))
+    return shapes
 
 
-def _requests(max_tokens: int, max_items: int, max_step_tokens: int, seed: int):
+def _requests(
+    max_tokens: int, max_items: int, max_step_tokens: int, seed: int, count: int = 300
+):
     """Random waveform token counts within the three limits."""
     rng = random.Random(seed)
-    for _ in range(300):
+    for _ in range(count):
         counts: list[int] = []
         for _ in range(rng.randint(1, max_items)):
             room = min(max_tokens, max_step_tokens - sum(counts))
@@ -145,18 +158,26 @@ def test_audio_bucket_tokens_rounds_up_to_power_of_two(num_tokens, bucket):
     assert audio_bucket_tokens(num_tokens) == bucket
 
 
-def test_reachable_audio_shapes_cover_every_request_within_the_limits():
+def test_reachable_audio_shapes_stay_within_the_budget():
     shapes = reachable_audio_shapes(max_tokens=100, max_items=8, max_step_tokens=200)
-    # 200 tokens hold at most 11 waveforms of more than 16 tokens, 6 of more
-    # than 32, and 3 of more than 64.
+    # Eight waveforms fit the 16-token bucket; 200 padded tokens per forward
+    # hold 4 rows of 32, 2 of 64 and 1 of 128.
     assert shapes == [
         *((16, b) for b in (1, 2, 4, 8)),
-        *((32, b) for b in (1, 2, 4, 8)),
-        *((64, b) for b in (1, 2, 4, 8)),
-        *((128, b) for b in (1, 2, 4)),
+        *((32, b) for b in (1, 2, 4)),
+        *((64, b) for b in (1, 2)),
+        (128, 1),
     ]
-    for counts in _requests(100, 8, 200, seed=0):
-        assert _forward_shapes(counts) <= set(shapes), counts
+
+
+@pytest.mark.parametrize("max_items", [8, 8 * 999], ids=["limit_1", "default_limit"])
+def test_reachable_audio_shapes_cover_every_request_within_the_limits(max_items):
+    """vLLM's default per-prompt limit is 999, so without --limit-mm-per-prompt
+    the item count does not bound a batch; the token budget does."""
+    shapes = set(reachable_audio_shapes(100, max_items, 200))
+    assert max(bucket * batch for bucket, batch in shapes) <= 200
+    for counts in _requests(100, max_items, 200, seed=0):
+        assert _forward_shapes(counts, 200) <= shapes, counts
 
 
 @torch.inference_mode()
@@ -184,6 +205,27 @@ def test_bucketed_forward_matches_upstream_per_waveform(encoder):
         (1, 32 * PATCH_SIZE, 1),
         (1, 64 * PATCH_SIZE, 1),
     ]
+
+
+@torch.inference_mode()
+def test_bucketed_forward_splits_a_bucket_at_the_token_budget(encoder):
+    wavs = waveforms(*range(5, 96, 10))
+    expected = [upstream_encode(encoder, wav) for wav in wavs]
+    shapes = []
+    encode = encoder._encode_prefill
+
+    def record(x):
+        shapes.append(tuple(x.shape))
+        return encode(x)
+
+    encoder._encode_prefill = record
+
+    actual = encoder(wavs, max_batch_tokens=64)
+
+    # Ten 16-token-bucket waveforms in forwards of at most 64 padded tokens.
+    assert shapes == [(4, 16 * PATCH_SIZE, 1)] * 2 + [(2, 16 * PATCH_SIZE, 1)]
+    for got, want in zip(actual, expected, strict=True):
+        torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-5)
 
 
 @torch.inference_mode()
@@ -257,7 +299,8 @@ def test_model_has_the_runner_audio_warmup_capability():
 
 
 @torch.inference_mode()
-def test_audio_warmup_compiles_every_serving_shape(encoder, monkeypatch):
+@pytest.mark.parametrize("max_items", [4, 4 * 999], ids=["limit_1", "default_limit"])
+def test_audio_warmup_compiles_every_serving_shape(encoder, max_items):
     """After the warmup, requests of any raw length and count within the limits
     reuse its graphs: the compile records one graph per shape, then none."""
     graphs = []
@@ -266,20 +309,21 @@ def test_audio_warmup_compiles_every_serving_shape(encoder, monkeypatch):
         graphs.append(graph)
         return graph.forward
 
-    # Above the shape count; serving widens Dynamo's limit the same way.
-    monkeypatch.setattr(torch._dynamo.config, "cache_size_limit", 64)
     torch._dynamo.reset()
     encoder._encode_prefill = torch.compile(
         encoder._encode_prefill, backend=counting_backend, fullgraph=True, dynamic=False
     )
-    model = omni_with_audio(encoder, max_model_len=64, max_audio_items=4)
+    model = omni_with_audio(encoder, max_model_len=64, max_audio_items=max_items)
+    requests = list(_requests(64, max_items, 128, seed=1, count=100))
 
-    model.precompile_audio_encoder(max_step_tokens=128)
+    # Above the shape count; serving widens Dynamo's limit the same way.
+    with torch._dynamo.config.patch(recompile_limit=64):
+        model.precompile_audio_encoder(max_step_tokens=128)
+        warmed = len(graphs)
+        for seed, counts in enumerate(requests):
+            model._encode_audio(waveforms_of_tokens(counts, seed))
 
-    warmed = len(graphs)
-    assert warmed == len(reachable_audio_shapes(64, 4, 128))
-    for seed, counts in enumerate(_requests(64, 4, 128, seed=1)):
-        model._encode_audio(waveforms_of_tokens(counts, seed))
+    assert warmed == len(reachable_audio_shapes(64, max_items, 128))
     assert len(graphs) == warmed
 
 
@@ -331,7 +375,7 @@ def test_tpu_bf16_encoder_matches_cpu_reference(encoder, compiled):
 @pytest.mark.tpu_test
 @pytest.mark.parametrize("compiled", [False, True], ids=["eager", "compiled"])
 @torch.inference_mode()
-def test_tpu_audio_warmup_covers_the_bucket_encoder(encoder, monkeypatch, compiled):
+def test_tpu_audio_warmup_covers_the_bucket_encoder(encoder, compiled):
     """Requests of new raw lengths and counts after the warmup add no TPU
     programs to what `_encode_audio` runs: the host padding, the bucket encoder
     and the norm. Consuming the per-waveform slices it returns (the runner's
@@ -339,15 +383,15 @@ def test_tpu_audio_warmup_covers_the_bucket_encoder(encoder, monkeypatch, compil
     count, which this does not cover."""
     model = omni_with_audio(_tpu_encoder(encoder), max_model_len=64).to("tpu")
     if compiled:
-        monkeypatch.setattr(torch._dynamo.config, "cache_size_limit", 64)
         tower = model.model.audio_tower
         tower._encode_prefill = torch.compile(
             tower._encode_prefill, backend="tpu", fullgraph=True, dynamic=False
         )
-    model.precompile_audio_encoder(max_step_tokens=128)
-    entries = len(torch.tpu._get_cache_stats().per_entry_stats)
-
-    for seed, counts in enumerate(list(_requests(64, 4, 128, seed=2))[:20]):
-        model._encode_audio([w.to("tpu") for w in waveforms_of_tokens(counts, seed)])
+    with torch._dynamo.config.patch(recompile_limit=64):
+        model.precompile_audio_encoder(max_step_tokens=128)
+        entries = len(torch.tpu._get_cache_stats().per_entry_stats)
+        for seed, counts in enumerate(_requests(64, 4, 128, seed=2, count=20)):
+            wavs = [w.to("tpu") for w in waveforms_of_tokens(counts, seed)]
+            model._encode_audio(wavs)
 
     assert len(torch.tpu._get_cache_stats().per_entry_stats) == entries

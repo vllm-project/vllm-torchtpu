@@ -36,10 +36,18 @@ def audio_bucket_tokens(num_tokens: int) -> int:
     return max(_MIN_BUCKET_TOKENS, next_power_of_2(max(num_tokens, 1)))
 
 
+def max_batch_rows(bucket: int, max_batch_tokens: int) -> int:
+    """Largest power-of-two batch of ``bucket``-token rows that keeps a forward
+    within ``max_batch_tokens`` padded tokens (at least one row)."""
+    rows = max(1, max_batch_tokens // bucket)
+    return 1 << (rows.bit_length() - 1)
+
+
 def reachable_audio_shapes(
     max_tokens: int, max_items: int, max_step_tokens: int
 ) -> list[tuple[int, int]]:
-    """The (bucket tokens, padded batch size) pairs ``forward`` can run.
+    """The (bucket tokens, padded batch size) pairs ``forward`` can run with
+    ``max_batch_tokens=max_step_tokens``.
 
     ``max_tokens`` bounds one waveform, ``max_items`` the waveforms in one
     call, and ``max_step_tokens`` their total. Every waveform in a bucket above
@@ -51,7 +59,8 @@ def reachable_audio_shapes(
         min_tokens = 1 if bucket == _MIN_BUCKET_TOKENS else bucket // 2 + 1
         items = max(1, min(max_items, max_step_tokens // min_tokens))
         batch = 1
-        while batch <= next_power_of_2(items):
+        largest = min(next_power_of_2(items), max_batch_rows(bucket, max_step_tokens))
+        while batch <= largest:
             shapes.append((bucket, batch))
             batch *= 2
         bucket *= 2
@@ -65,10 +74,13 @@ class AutoEncoder(UpstreamAutoEncoder):
         self,
         wavs: list[torch.Tensor],
         post: Callable[[torch.Tensor], torch.Tensor] | None = None,
+        max_batch_tokens: int | None = None,
     ) -> list[torch.Tensor]:
         """Encode raw waveforms into [num_tokens, latent_channels] embeddings.
 
-        ``post`` runs on each padded bucket output, before it is split.
+        ``post`` runs on each padded bucket output, before it is split. With
+        ``max_batch_tokens``, a bucket runs in forwards of at most that many
+        padded tokens.
         """
         param = next(self.parameters())
         samples = [
@@ -79,8 +91,17 @@ class AutoEncoder(UpstreamAutoEncoder):
         for index, count in enumerate(num_tokens):
             buckets.setdefault(audio_bucket_tokens(count), []).append(index)
 
-        embeds: dict[int, torch.Tensor] = {}
+        batches = []
         for bucket, indices in buckets.items():
+            rows = len(indices)
+            if max_batch_tokens is not None:
+                rows = max_batch_rows(bucket, max_batch_tokens)
+            batches += [
+                (bucket, indices[i : i + rows]) for i in range(0, len(indices), rows)
+            ]
+
+        embeds: dict[int, torch.Tensor] = {}
+        for bucket, indices in batches:
             length = bucket * self.patch_size
             rows = [
                 F.pad(samples[i], (0, 0, 0, length - samples[i].shape[0]))

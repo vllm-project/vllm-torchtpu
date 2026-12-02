@@ -171,7 +171,10 @@ class MuseSparkForConditionalGeneration(
         dense = VllmUnquantizedConfig()
         audio_limit = mm_config.get_limit_per_prompt("audio")
         self._max_model_len = model_config.max_model_len
-        self._max_audio_items = vllm_config.scheduler_config.max_num_seqs * audio_limit
+        scheduler_config = vllm_config.scheduler_config
+        self._max_audio_items = scheduler_config.max_num_seqs * audio_limit
+        # The runner's encoder budget replaces it in precompile_audio_encoder.
+        self._audio_batch_tokens = scheduler_config.max_num_encoder_input_tokens
 
         with set_current_vllm_config(vllm_config, prefix=prefix):
             # The mixin's type-checking stub of this context manager has no
@@ -343,18 +346,22 @@ class MuseSparkForConditionalGeneration(
                 input_features = [input_features]
         # Audio uses tok_embeddings_norm; perception norm applies only to vision.
         norm = self.model.language_model.tok_embeddings_norm
-        return self.model.audio_tower(input_features, post=norm)
+        return self.model.audio_tower(
+            input_features, post=norm, max_batch_tokens=self._audio_batch_tokens
+        )
 
     def precompile_audio_encoder(self, max_step_tokens: int) -> None:
         """Run every audio bucket and batch shape before serving.
 
         Called by the runner's warmup. A waveform's encoder tokens fit both the
         encoder budget (``max_step_tokens``) and the context; one call holds up
-        to ``max_num_seqs`` times the per-prompt audio limit.
+        to ``max_num_seqs`` times the per-prompt audio limit, in forwards of at
+        most ``max_step_tokens`` padded tokens.
         """
         tower = self.model.audio_tower
         if not isinstance(tower, AutoEncoder):
             return
+        self._audio_batch_tokens = max_step_tokens
         max_tokens = min(max_step_tokens, self._max_model_len)
         for bucket, batch in reachable_audio_shapes(
             max_tokens, self._max_audio_items, max_step_tokens
