@@ -67,6 +67,7 @@ if TYPE_CHECKING:
     VLLM_TPU_MK_PLE_TRIM: bool = False
     VLLM_TPU_MK_PLE_KERNELS: bool = True
     VLLM_TPU_MK_HEAD_EMBED_ROWS: bool = True
+    VLLM_TPU_MK_PLE_FUSED_LAYER: bool = True
     QWEN4_EXP_PREFILL_SP_SHARED_LOCAL: bool = False
     QWEN4_EXP_PREFILL_SP_EXIT_ALL_TO_ALL: bool = False
     QWEN4_EXP_PREFILL_SP_GATHER_FP8: bool = False
@@ -1862,6 +1863,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # embedding (VLLM_TPU_MK_PLE_TRIM) fetches the token-embedding rows and the PLE
     # layer's hashed n-gram rows of an FP8 table in one Pallas call (head_embed_rows).
     "VLLM_TPU_MK_HEAD_EMBED_ROWS": env_bool("VLLM_TPU_MK_HEAD_EMBED_ROWS", True),
+    # With VLLM_TPU_MK_PLE_KERNELS and VLLM_TPU_PLE_FUSED_GATE, same bits: the PLE
+    # layer of uniform verify steps after its projections (gate, conv norm, short
+    # conv, residual add) in the short conv's Pallas call (pooled_ple_uniform).
+    "VLLM_TPU_MK_PLE_FUSED_LAYER": env_bool("VLLM_TPU_MK_PLE_FUSED_LAYER", True),
     # With QWEN4_EXP_PREFILL_SP_MOE=1: the shared expert of sequence-parallel steps runs on
     # this rank's own rows with a replicated copy of its weights (loaded next to the TP slices,
     # which decode keeps), so it needs no all-gather or reduce-scatter. Costs one full shared

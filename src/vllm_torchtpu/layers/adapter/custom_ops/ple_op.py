@@ -19,6 +19,7 @@ from vllm_torchtpu.kernels.qwen4_exp.ple import (
 )
 from vllm_torchtpu.kernels.qwen4_exp.ple_gate import normalized_gate_dot
 from vllm_torchtpu.kernels.qwen4_exp.pool import (
+    pooled_ple_uniform,
     pooled_short_conv,
     pooled_short_conv_speculative,
     pooled_short_conv_uniform,
@@ -295,6 +296,32 @@ def build_pooled_uniform_short_conv_op(dilation, state_len):
 
 
 @functools.cache
+def build_pooled_ple_uniform_op(dilation: int, state_len: int, eps: float):
+    """The PLE layer of a uniform verify step after its projections, one op
+    (``pooled_ple_uniform``): returns ``hidden`` plus the layer's output."""
+    fn = functools.partial(
+        pooled_ple_uniform, eps=eps, dilation=dilation, state_len=state_len
+    )
+    op = pallas.jax_op(
+        f"qwen4_exp::pooled_ple_uniform_{dilation}_{state_len}"
+        f"_eps{zlib.crc32(repr(eps).encode()):08x}",
+        fn,
+        donate_argnums=(8,),
+    )
+
+    @op.register_fake
+    def fake(hidden, key, key_inv, value, kw, qw, nw, cw, pool, *metadata):
+        return torch.empty_like(pool), torch.empty_like(hidden)
+
+    def run(hidden, key, key_inv, value, kw, qw, nw, cw, pool, *metadata):
+        updated, out = op(hidden, key, key_inv, value, kw, qw, nw, cw, pool, *metadata)
+        pool.copy_(updated)
+        return out
+
+    return run
+
+
+@functools.cache
 def build_pooled_prefill_checkpoint_op(state_len):
     """Pooled PLE history at internal prefill checkpoints (tail fold)."""
     fn = functools.partial(write_prefill_checkpoint, state_len=state_len)
@@ -341,6 +368,12 @@ def build_normalized_gate_dot_op(streams: int):
     return op
 
 
+def inverse_rms(raw, norm, streams: int, hidden: int):
+    """FP32 [T, streams] inverse RMS of each stream of ``raw`` (``norm``'s eps)."""
+    grouped = raw.float().unflatten(-1, (streams, hidden))
+    return torch.rsqrt(grouped.square().mean(dim=-1) + norm.variance_epsilon)
+
+
 def build_normalized_gate_dot_dispatch(streams: int, hidden: int):
     """PLE gate dot ``[T, S, 1]``, chosen when the layer is constructed.
 
@@ -362,16 +395,12 @@ def build_normalized_gate_dot_dispatch(streams: int, hidden: int):
 
     native = build_normalized_gate_dot_op(streams)
 
-    def inverse_rms(raw, norm):
-        grouped = raw.float().unflatten(-1, (streams, hidden))
-        return torch.rsqrt(grouped.square().mean(dim=-1) + norm.variance_epsilon)
-
     def dispatch(key, query, norm_key, norm_query):
         return native(
             key,
             query,
-            inverse_rms(key, norm_key),
-            inverse_rms(query, norm_query),
+            inverse_rms(key, norm_key, streams, hidden),
+            inverse_rms(query, norm_query, streams, hidden),
             norm_key.weight,
             norm_query.weight,
         ).unsqueeze(-1)

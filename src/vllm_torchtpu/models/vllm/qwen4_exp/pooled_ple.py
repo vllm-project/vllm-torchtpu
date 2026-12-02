@@ -16,11 +16,13 @@ except ImportError:
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.layers.adapter.custom_ops.ple_op import (
+    build_pooled_ple_uniform_op,
     build_pooled_prefill_checkpoint_op,
     build_pooled_short_conv_op,
     build_pooled_speculative_short_conv_op,
     build_pooled_uniform_short_conv_op,
     build_short_conv_op,
+    inverse_rms,
 )
 
 from .parallel import PLEParallel
@@ -72,6 +74,7 @@ class Qwen4ExpPooledPLE(Qwen4ExpPLELayer):
         self._conv: Callable[..., torch.Tensor] | None = None
         self._speculative_conv: Callable[..., torch.Tensor] | None = None
         self._uniform_conv: Callable[..., torch.Tensor] | None = None
+        self._uniform_layer: Callable[..., torch.Tensor] | None = None
         self._prefill_checkpoint: Callable[..., None] | None = None
 
     @property
@@ -158,6 +161,14 @@ class Qwen4ExpPooledPLE(Qwen4ExpPLELayer):
             self._uniform_conv = build_pooled_uniform_short_conv_op(
                 self.conv_dilation, self.conv_state_len
             )
+            # VLLM_TPU_MK_PLE_FUSED_LAYER: the gate (VLLM_TPU_PLE_FUSED_GATE's
+            # dot), conv norm, conv and residual add in the conv's call.
+            if envs.VLLM_TPU_MK_PLE_FUSED_LAYER and self.gate_dot is not None:
+                self._uniform_layer = build_pooled_ple_uniform_op(
+                    self.conv_dilation,
+                    self.conv_state_len,
+                    float(self.norm_conv.variance_epsilon),
+                )
         if envs.VLLM_TPU_MAMBA_TAIL_FOLD:
             self._prefill_checkpoint = build_pooled_prefill_checkpoint_op(
                 self.conv_state_len
@@ -211,6 +222,53 @@ class Qwen4ExpPooledPLE(Qwen4ExpPLELayer):
             self.parallel.dp_group.world_size if self.parallel.across_dp else 1,
             self.storage.storage_dtype == torch.float8_e4m3fn,
             self.prefix,
+        )
+
+    @property
+    def has_uniform_layer(self) -> bool:
+        return self._uniform_layer is not None and not self.cpu_offload
+
+    def forward_uniform(
+        self,
+        hidden_states: torch.Tensor,
+        inputs: PLEInputs,
+        state_indices: torch.Tensor,
+        has_initial_states: torch.Tensor,
+        speculative: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+        combined_raw: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """``hidden_states`` plus ``forward_with_history(..., uniform_verify=True)``
+        (same bits; the layer after its projections is one call, see
+        ``pooled_ple_uniform``)."""
+        assert self._finalized and self.has_uniform_layer
+        num_tokens = hidden_states.shape[0]
+        raw = combined_raw
+        if raw is None:
+            raw = self.lookup_partial_hashed(inputs)
+            if raw is None:
+                raw = self.storage.lookup_raw(
+                    self._lookup_ids(inputs, inputs.query_start_loc[-1:])
+                )
+            raw = self.parallel.combine(raw, num_tokens)
+        embeddings = self.storage.decode(raw)
+        key, _ = self.key_proj(embeddings)
+        value, _ = self.value_proj(embeddings)
+        key_inv = inverse_rms(key, self.norm_key, self.hc_count, self.hidden_size)
+        assert self._uniform_layer is not None
+        return self._uniform_layer(
+            hidden_states,
+            key,
+            key_inv,
+            value,
+            self.norm_key.weight,
+            self.norm_query.weight,
+            self.norm_conv.weight,
+            self.conv1d.weight[:, 0],
+            self.cache_owners[0],
+            inputs.query_start_loc,
+            state_indices,
+            has_initial_states,
+            *speculative,
         )
 
     def forward_with_history(

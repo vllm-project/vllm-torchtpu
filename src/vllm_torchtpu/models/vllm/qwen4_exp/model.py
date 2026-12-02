@@ -594,6 +594,24 @@ class Qwen4ExpDecoderLayer(nn.Module):
                 prefill_ckpt = prefill_checkpoint_targets(
                     ckpt, ple_metadata.block_tables, ple_slots.shape[0]
                 )
+        if (
+            uniform_verify
+            and speculative is not None
+            and not sequence_parallel
+            and not sp_pad
+            and ple_raw_embeddings is None
+            and ple_slots.shape[0] > 0
+            and self.ple.has_uniform_layer
+        ):
+            # VLLM_TPU_MK_PLE_FUSED_LAYER: the layer and the residual add in one op.
+            return self.ple.forward_uniform(
+                hidden,
+                PLEInputs(input_ids, query_start_loc, ngram_context),
+                ple_slots,
+                context_lens > 0,
+                speculative,
+                ple_combined_raw,
+            )
         source = hidden
         if sp_pad:
             source = sp.unpad(hidden, input_ids.shape[0] // sp.tp_world_size())
