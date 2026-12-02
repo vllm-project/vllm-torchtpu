@@ -85,6 +85,10 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_FP8_SPLIT_MAX_ROWS: int = 0
     TPU_MINIMAX_M3_FP8_SPLIT_MIN_ROWS: int = 0
     TPU_MINIMAX_M3_FP8_SPLIT_BF16: bool = False
+    TPU_MINIMAX_M3_FUSED_RESIDUAL_AR: int = 0
+    TPU_MINIMAX_M3_FUSED_RESIDUAL_AR_E4M3: bool = False
+    TPU_MINIMAX_M3_FUSED_RESIDUAL_AR_QKV: bool = False
+    TPU_MINIMAX_M3_FUSED_RESIDUAL_AR_FOLD: bool = False
     TPU_MINIMAX_M3_FP8_SPLIT_QKV_VMEM: bool = False
     TPU_MINIMAX_M3_INDEXER_COL_LOOKUP: bool = False
     TPU_MINIMAX_M3_SP_MODE: str = "off"
@@ -972,6 +976,36 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # matmul) are bitwise the same with half the vector work.
     "TPU_MINIMAX_M3_FP8_SPLIT_BF16": env_bool(
         "TPU_MINIMAX_M3_FP8_SPLIT_BF16", default=False
+    ),
+    # Decode-sized steps (up to this many rows; 0 off) run each decoder
+    # layer's two TP all-reduces fused with their neighbours, one Pallas call
+    # each (models/minimax_m3/residual_ar.py): o_proj + all-reduce + residual
+    # add + norm, and FFN all-reduce + the next layer's add + norm.
+    # Needs the Pallas all-reduce armed (TPU_TP_PALLAS_ALL_REDUCE_MAX_BYTES);
+    # refused when a decode MoE kernel that reduces its own output is armed
+    # (USE_MOE_TP_DECODE_KERNEL, FUSED_MOE_DECODE_KERNEL on fp8 experts) or
+    # TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS is armed.
+    # Sequence-parallel steps keep their own path.
+    "TPU_MINIMAX_M3_FUSED_RESIDUAL_AR": env_int("TPU_MINIMAX_M3_FUSED_RESIDUAL_AR", 0),
+    # With it, qkv_proj (and o_proj above the fused calls' rows) contract e4m3
+    # rows (per-row amax / 448 scales) against the e4m3 weights (e4m3 x e4m3)
+    # instead of converting the weight to bf16 inside the dot's fusion.
+    "TPU_MINIMAX_M3_FUSED_RESIDUAL_AR_E4M3": env_bool(
+        "TPU_MINIMAX_M3_FUSED_RESIDUAL_AR_E4M3", default=False
+    ),
+    # With it, the FFN-exit call also runs the next layer's qkv_proj, its
+    # e4m3 weight streamed into VMEM during the all-reduce
+    # (kernels/collectives/residual_ar.py `ar_add_norm_matmul`).
+    "TPU_MINIMAX_M3_FUSED_RESIDUAL_AR_QKV": env_bool(
+        "TPU_MINIMAX_M3_FUSED_RESIDUAL_AR_QKV", default=False
+    ),
+    # With it (and bf16 rows), that qkv_proj contracts each all-gathered
+    # column block as it lands, the norm's row scale applied to its result:
+    # the contraction runs under the all-gather; qkv rounds differently (the
+    # rows are rounded before the row scale, not after); the residual is the
+    # same bits.
+    "TPU_MINIMAX_M3_FUSED_RESIDUAL_AR_FOLD": env_bool(
+        "TPU_MINIMAX_M3_FUSED_RESIDUAL_AR_FOLD", default=False
     ),
     # The split-e4m3 qkv projection's dot as a Pallas kernel that reads the
     # weight from VMEM (models/minimax_m3/kernels/e4m3_dot.py) when operands
