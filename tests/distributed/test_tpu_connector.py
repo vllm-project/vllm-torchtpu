@@ -8901,6 +8901,30 @@ class TestStage3ConnectorOptions:
         )
         assert getattr(worker, f"_{option}")
 
+    @pytest.mark.parametrize(
+        ("name", "remedy"),
+        [
+            (
+                "TPU_RAIDEN_ASYNC_COMPLETE",
+                r"set kv_connector_extra_config\['async_complete'\] on the "
+                r"TPURaidenConnector instead\.",
+            ),
+            (
+                "TPU_RAIDEN_COMPLETE_SLOW_MS",
+                "a complete_request_blocks call slower than 100 ms is always "
+                r"logged\. Unset it\.",
+            ),
+        ],
+    )
+    def test_a_removed_environment_variable_is_refused(self, name, remedy, monkeypatch):
+        """The async_complete option replaced these variables. Still set,
+        they would be ignored, and a producer would complete its sends on the
+        engine thread again; the worker refuses them, naming what to do."""
+        _make_raiden_worker(is_producer=True)
+        monkeypatch.setenv(name, "1")
+        with pytest.raises(ValueError, match=rf"{name} has been removed; {remedy}"):
+            _make_raiden_worker(is_producer=True)
+
     @pytest.mark.parametrize("value", ["1", 1, "true", None])
     def test_option_must_be_a_json_boolean(self, value):
         with pytest.raises(ValueError, match="async_register"):

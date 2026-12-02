@@ -33,6 +33,7 @@ import concurrent.futures
 import dataclasses
 import importlib
 import json
+import os
 import queue
 import threading
 import time
@@ -163,6 +164,20 @@ _STAGE3_COMPLETE_SLOW_MS = 100.0
 # The async_register side thread starts once the step's forward is dispatched,
 # or after this long, whichever comes first.
 _STAGE3_ASYNC_REGISTER_DELAY_S = 0.010
+# Environment variables the async_complete option replaced, with what to do
+# instead. Set, they would otherwise be ignored, and a producer that asked for
+# asynchronous completes would run complete_request_blocks on the engine
+# thread again without saying so.
+_REMOVED_RAIDEN_ENVS = {
+    "TPU_RAIDEN_ASYNC_COMPLETE": (
+        "set kv_connector_extra_config['async_complete'] on the "
+        "TPURaidenConnector instead."
+    ),
+    "TPU_RAIDEN_COMPLETE_SLOW_MS": (
+        "a complete_request_blocks call slower than "
+        f"{_STAGE3_COMPLETE_SLOW_MS:g} ms is always logged. Unset it."
+    ),
+}
 
 
 def _log_slow_stage3_complete(
@@ -2700,6 +2715,9 @@ class TPURaidenConnectorWorker:
         self._stage3_registered_sends: dict[str, _Stage3RegisteredSend] = {}
         self._stage3_terminal_sends: dict[str, _Stage3RegisteredSend] = {}
         self._stage3_terminal_cleanup: dict[str, bool] = {}
+        for name, remedy in _REMOVED_RAIDEN_ENVS.items():
+            if name in os.environ:
+                raise ValueError(f"{name} has been removed; {remedy}")
         # Opt-in connector options; off keeps the synchronous behaviour.
         options = read_options(RaidenTransferOptions, _get_extra_config(vllm_config))
         self._async_complete = options.async_complete
