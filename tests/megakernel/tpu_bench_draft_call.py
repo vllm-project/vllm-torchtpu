@@ -138,7 +138,7 @@ def main():
             )
             ex = ExecSpec(R=R, B=B, T=T, ctx=128, tiles=wholestep_tiles(B, a.max_groups))
             spec = draft_spec(g, R, budget=a.budget, max_groups=a.max_groups,
-                              vocab_shard=a.vocab_shard)
+                              vocab_shard=a.vocab_shard, B=B)
             _, info = kernel.make_step(mesh, spec, ex)
             p, wsh = info["plan"], info["wshape"]
             key = jax.random.PRNGKey(0)

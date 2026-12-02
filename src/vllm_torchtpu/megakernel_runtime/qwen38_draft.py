@@ -78,17 +78,28 @@ def draft_kv_dcp() -> int:
     return main_kv_dcp() if envs.VLLM_TPU_QSA_MTP_KV_DCP else 1
 
 
-def draft_spec(g: Any, R: int, *, budget: int, max_groups: int, vocab_shard: int) -> Any:
+def draft_spec(
+    g: Any, R: int, *, budget: int, max_groups: int, vocab_shard: int,
+    B: int | None = None,
+) -> Any:
     """The one-layer draft-step kernel spec (HC mix weights per
     VLLM_TPU_MK_DRAFT_HC_FP8, the lm_head per VLLM_TPU_DRAFT_LM_HEAD_FP8). With the
     served request loop, idle request slots are skipped (`skip_idle`: at one row per
-    request a 16-row tile holds 16 request slots)."""
-    opts = indexed_options()
+    request a 16-row tile holds 16 request slots). `B`: the kernel's rows, which size
+    the indexer's key ring as the whole-step call's (None: the operand-packing spec)."""
+    opts = indexed_options(B)
     dcp = draft_kv_dcp()
-    opts.update(dcp=dcp, compressed_dcp=bool(opts.get("compressed_dcp")) and dcp > 1)
-    # The draft builds its own per-page key table (`qsa_step_inputs` without manager pages)
-    # and keeps the 2-slot key ring of full carrier rows.
-    opts.update(manager_pages=0, key_slots=2, ck_lanes=0)
+    compressed = bool(opts.get("compressed_dcp")) and dcp > 1
+    opts.update(dcp=dcp, compressed_dcp=compressed)
+    # The draft builds its own per-page key table (`qsa_step_inputs` without manager
+    # pages). Its key stream takes the whole-step call's ring slots and key lanes
+    # (`wholekeyslots` / `wholekeylanes`: same keys, same scores): up to 4 half-width
+    # slots, never more VMEM than the 2 full-row slots it had.
+    opts.update(manager_pages=0)
+    if compressed or opts.get("ck_lanes") != 128:
+        opts.update(key_slots=2)  # compressed DCP: 2 slots only; full-width: old VMEM
+    else:
+        opts.update(key_slots=min(opts["key_slots"], 4))
     return wholestep_spec(
         g,
         R,
@@ -141,7 +152,9 @@ def build_draft_call(
         # VLLM_TPU_MK_SCOPES=N: per-phase named scopes in the kernel (profiling only).
         debug=DebugOptions(scopes=int(os.environ.get("VLLM_TPU_MK_SCOPES", "0") or 0)),
     )
-    spec = draft_spec(g, R, budget=budget, max_groups=max_groups, vocab_shard=vocab_shard)
+    spec = draft_spec(
+        g, R, budget=budget, max_groups=max_groups, vocab_shard=vocab_shard, B=B
+    )
     fn, k_specs, _, n_w = make_flat_segment_step(
         mesh, spec, ex, extra_outs=(KV_NEW, KR_NEW, IR_NEW, TOP)
     )
