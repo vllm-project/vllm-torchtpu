@@ -1,0 +1,242 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""`qsa_step_inputs`' tables, lengths, RoPE rows and ring read as one Pallas call.
+
+`fused_step_inputs` returns what the batched XLA path (`_layer_batched_tables` + the
+length and RoPE prep) does, from the runner's flat tables: integer index math and
+copies only (the RoPE rows' BF16 -> F32 widening is exact), so the values are
+identical. The ring page ids come from the ring tables in SMEM, so the ring DMAs follow
+the table DMAs in one kernel instead of a chain of small XLA ops and two calls.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+import jax
+import jax.numpy as jnp
+from jax.experimental import pallas as pl
+from jax.experimental.pallas import tpu as pltpu
+
+from vllm_torchtpu.kernels import typed_ldst
+from vllm_torchtpu.kernels.qwen4_exp.cache_regions import region_rows
+
+LANES = 128
+TRIG_TILE = 8  # rows of a 16-bit HBM tile
+_RING_TABS, _TABLES, _TRIG, _RING, _OUT = range(5)  # DMA semaphores
+
+
+def fused_step_inputs(
+    pool: Any,
+    tables: list[tuple[Any, Any, Any]],
+    cslots: list[int],
+    trig: Any,
+    positions: Any,
+    starts: Any,
+    context: Any,
+    *,
+    T: int,
+    nreq: int,
+    pages_per_seq: int,
+    n_ck: int,
+    lp: int,
+    physical: int,
+    group: int,
+    ring_elements: int,
+    tag_elements: int,
+) -> dict[str, Any]:
+    """`{name: array}`: `mtab [layers, nreq, pages_per_seq]`, `cktab [layers, nreq,
+    n_ck]` (column c's kernel pages `comp * physical + cslot * lp + j`), `ring
+    [layers * nreq, ring_elements // 128, 128]` (zeros where the context is empty),
+    `ring_tags [layers * nreq, tag_elements]`, `nvis` / `tail` `[nreq * T]`, `ctx [nreq]`,
+    `rope_rows` (`trig` at the positions, then at each request's group start) as BF16
+    and `rope` as F32. Tables: `tables[o]` = layer o's flat `(ring, main, compressed)`.
+    """
+    L, M, n_req, Bq = len(tables), nreq * T, len(context), len(positions)
+    rows_avail = min(n_req, nreq)
+    ring_cols = tables[0][0].size // n_req
+    widths = [t.size // n_req for t in tables[0][1:]]
+    assert all(w % LANES == 0 for w in widths), widths
+    assert pages_per_seq % LANES == 0 and n_ck % LANES == 0 and LANES % lp == 0
+    main_w, comp_w = (w // LANES for w in widths)
+    ring_tokens, ring_rows = region_rows(pool, ring_elements, jnp.bfloat16)
+    tag_tokens, _ = region_rows(pool, tag_elements, jnp.int32)
+    assert ring_rows * pool.shape[-1] == ring_elements and tag_tokens == 1, (
+        ring_rows, tag_tokens)
+    lane_rows = pool.shape[-1] // LANES  # ring rows as [.., 128] lanes
+    n_rope = M + nreq
+    assert trig.shape[0] % TRIG_TILE == 0, trig.shape
+    count = L * nreq
+
+    def kernel(pos_ref, starts_ref, ctx_ref, pool_ref, trig_ref, *refs):
+        ring_t, main_t, comp_t = refs[:L], refs[L : 2 * L], refs[2 * L : 3 * L]
+        (ck_out, mt_out, ring_out, rope_out, rows_out, tags_out, nvis_out, tail_out,
+         ctx_out, ids_s, main_v, comp_v, stage, trig_v, ck_v, mt_v, ring_v,
+         sems) = refs[3 * L :]
+
+        def ring_tab_copy(o):
+            n = rows_avail * ring_cols
+            return pltpu.make_async_copy(
+                ring_t[o].at[pl.ds(0, n)], ids_s.at[pl.ds(o * nreq * ring_cols, n)],
+                sems.at[_RING_TABS])
+
+        def table_copies(o):
+            return [
+                pltpu.make_async_copy(src[o].at[pl.ds(0, rows_avail * w)],
+                                      dst.at[o, pl.ds(0, rows_avail * w)], sems.at[_TABLES])
+                for src, dst, w in ((main_t, main_v, main_w), (comp_t, comp_v, comp_w))
+            ]
+
+        def ctx(q):
+            return ctx_ref[q] if q < n_req else jnp.int32(0)
+
+        def live(q):
+            return starts_ref[q + 1] - starts_ref[q] > 0 if q < n_req else False
+
+        def trig_row(i):  # jnp indexing: negative indices wrap, then the gather clamps
+            i = jnp.where(i < 0, i + trig.shape[0], i)
+            return jnp.clip(i, 0, trig.shape[0] - 1)
+
+        def rope_row(r):
+            if r < M:
+                return trig_row(pos_ref[r] if r < Bq else jnp.int32(0))
+            c = ctx(r - M)
+            return trig_row(jnp.maximum(c + (group - 1 - c % group) % group - (group - 1), 0))
+
+        def trig_copy(r):  # the tile-aligned rows around row r's: DMAs slice whole tiles
+            first = pl.multiple_of(rope_row(r) // TRIG_TILE * TRIG_TILE, TRIG_TILE)
+            return pltpu.make_async_copy(trig_ref.at[pl.ds(first, TRIG_TILE)], trig_v.at[r],
+                                         sems.at[_TRIG])
+
+        def ring_copy(k, page=None):
+            src = pool_ref.at[0 if page is None else page, pl.ds(0, ring_tokens + 1)]
+            return pltpu.make_async_copy(src, stage.at[k], sems.at[_RING])
+
+        for o in range(L):
+            ring_tab_copy(o).start()
+        for o in range(L):
+            for c in table_copies(o):
+                c.start()
+        for r in range(n_rope):
+            trig_copy(r).start()
+
+        for q in range(nreq):
+            ctx_out[q] = ctx(q)
+            for t in range(T):
+                n = jnp.where(live(q), ctx(q) + t + 1, 0)
+                nvis_out[q * T + t] = n // group
+                tail_out[q * T + t] = n % group
+
+        for o in range(L):
+            ring_tab_copy(o).wait()
+        for o in range(L):
+            for q in range(nreq):
+                page = ids_s[(o * nreq + q) * ring_cols] if q < rows_avail else jnp.int32(0)
+                page = jnp.maximum(jnp.where(live(q), page, 0), 0)
+                ring_copy(o * nreq + q, page).start()
+
+        for o in range(L):
+            for c in table_copies(o):
+                c.wait()
+        row = jax.lax.broadcasted_iota(jnp.int32, (nreq, LANES), 0)
+        lane = jax.lax.broadcasted_iota(jnp.int32, (nreq, LANES), 1)
+
+        def block(src, w, b):  # column block b of the [nreq, w * 128] table
+            if b >= w:
+                return jnp.zeros((nreq, LANES), jnp.int32)
+            x = src[pl.ds(b, nreq, stride=w), :]
+            return x if rows_avail == nreq else jnp.where(row < rows_avail, x, 0)
+
+        for o in range(L):
+            for b in range(pages_per_seq // LANES):
+                mt_v[o, :, pl.ds(b * LANES, LANES)] = block(main_v.at[o], main_w, b)
+            first = cslots[o] * lp + lane % lp
+            for b in range(n_ck // LANES):  # output lane i: column (128 b + i) // lp
+                x = block(comp_v.at[o], comp_w, b // lp)
+                idx = (b % lp) * (LANES // lp) + lane // lp
+                x = jnp.take_along_axis(x, idx, axis=1, mode="promise_in_bounds")
+                ck_v[o, :, pl.ds(b * LANES, LANES)] = x * physical + first
+        outs = [pltpu.make_async_copy(ck_v, ck_out, sems.at[_OUT]),
+                pltpu.make_async_copy(mt_v, mt_out, sems.at[_OUT])]
+        for c in outs:
+            c.start()
+
+        for r in range(n_rope):
+            trig_copy(r).wait()
+        for r in range(n_rope):  # a sublane rotation, so the BF16 bits move unchanged
+            shift = (TRIG_TILE - rope_row(r) % TRIG_TILE) % TRIG_TILE
+            x = pltpu.roll(trig_v[r], shift, 0)[:1]
+            rope_out[pl.ds(r, 1), :] = x.astype(jnp.float32)
+            if r < M:
+                rows_out[pl.ds(r, 1), :] = x
+
+        for k in range(count):
+            ring_copy(k).wait()
+        for k in range(count):
+            x = typed_ldst.load_typed(stage.at[k, pl.ds(0, ring_tokens)],
+                                      view_dtype=jnp.bfloat16).reshape(-1, LANES)
+            ring_v[k] = jnp.where(ctx(k % nreq) > 0, x, jnp.zeros_like(x))
+            tags = typed_ldst.load_typed(stage.at[k, pl.ds(ring_tokens, 1)],
+                                         view_dtype=jnp.int32)
+            tags_out[pl.ds(k, 1), :] = tags[:, :tag_elements]
+        outs.append(pltpu.make_async_copy(ring_v, ring_out, sems.at[_OUT]))
+        outs[-1].start()
+        for c in outs:
+            c.wait()
+
+    # Operands the kernel reads or writes by DMA are pinned to HBM: XLA otherwise may hand
+    # it small ones in VMEM, which an HBM-addressed DMA cannot read.
+    hbm, vmem, smem = (pl.BlockSpec(memory_space=s) for s in (pltpu.HBM, pltpu.VMEM, pltpu.SMEM))
+    i32 = jnp.int32
+    ring_shape = (count, ring_rows * lane_rows, LANES)
+    out_shape = (
+        pltpu.HBM((L, nreq, n_ck), i32),
+        pltpu.HBM((L, nreq, pages_per_seq), i32),
+        pltpu.HBM(ring_shape, jnp.bfloat16),
+        jax.ShapeDtypeStruct((n_rope, trig.shape[1]), jnp.float32),
+        jax.ShapeDtypeStruct((M, trig.shape[1]), trig.dtype),
+        jax.ShapeDtypeStruct((count, tag_elements), i32),
+        jax.ShapeDtypeStruct((M,), i32),
+        jax.ShapeDtypeStruct((M,), i32),
+        jax.ShapeDtypeStruct((nreq,), i32),
+    )
+    flat = [pool, trig] + [t[0].astype(i32) for t in tables]
+    flat += [t[i].astype(i32).reshape(-1, LANES) for i in (1, 2) for t in tables]
+    cktab, mtab, ring, rope, rope_rows, tags, nvis, tail, ctx = pl.pallas_call(
+        kernel,
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=3,
+            grid=(),
+            in_specs=[hbm] * len(flat),
+            out_specs=[hbm] * 3 + [vmem] * 3 + [smem] * 3,
+            scratch_shapes=[
+                pltpu.SMEM((L * nreq * ring_cols,), i32),
+                pltpu.VMEM((L, nreq * main_w, LANES), i32),
+                pltpu.VMEM((L, nreq * comp_w, LANES), i32),
+                pltpu.VMEM((count, ring_tokens + 1, *pool.shape[2:]), pool.dtype),
+                pltpu.VMEM((n_rope, TRIG_TILE, trig.shape[1]), trig.dtype),
+                pltpu.VMEM((L, nreq, n_ck), i32),
+                pltpu.VMEM((L, nreq, pages_per_seq), i32),
+                pltpu.VMEM(ring_shape, jnp.bfloat16),
+                pltpu.SemaphoreType.DMA((5,)),
+            ],
+        ),
+        out_shape=out_shape,
+        name="qwen38_wholestep_qsa_inputs",
+    )(positions.astype(i32), starts.astype(i32), context.astype(i32),
+      *(pltpu.with_memory_space_constraint(x, pltpu.HBM) for x in flat))
+    return {
+        "cktab": cktab, "mtab": mtab, "rope": rope, "rope_rows": rope_rows, "ring": ring,
+        "ring_tags": tags, "nvis": nvis, "tail": tail, "ctx": ctx,
+    }

@@ -64,6 +64,7 @@ if TYPE_CHECKING:
     QWEN4_EXP_PREFILL_SP_MOE: bool = False
     VLLM_TPU_MK_HOST_PLE: bool = False
     VLLM_TPU_MK_WHOLE_BATCHED_INPUTS: bool = False
+    VLLM_TPU_MK_WHOLE_INPUTS_KERNEL: bool = False
     VLLM_TPU_MK_PLE_TRIM: bool = False
     VLLM_TPU_MK_PLE_KERNELS: bool = True
     VLLM_TPU_MK_HEAD_EMBED_ROWS: bool = True
@@ -1849,6 +1850,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Qwen3.8 whole-step megakernel: build the QSA layers' page tables and read their rings
     # for all layers at once (one ring-read call) instead of per layer; same values.
     "VLLM_TPU_MK_WHOLE_BATCHED_INPUTS": env_bool("VLLM_TPU_MK_WHOLE_BATCHED_INPUTS"),
+    # Qwen3.8 whole-step megakernel: those batched tables, lengths, RoPE rows and ring
+    # reads as one Pallas call (`fused_step_inputs`) instead of ~140 small XLA ops and the
+    # ring-read call; same values.
+    "VLLM_TPU_MK_WHOLE_INPUTS_KERNEL": env_bool("VLLM_TPU_MK_WHOLE_INPUTS_KERNEL"),
     # Qwen4Exp PLE decode trim, same bytes: on steps of <= 8 tokens the head
     # groups' n-gram rows ride the token-embedding all-reduce as integer-valued
     # BF16 lanes (one collective instead of two).

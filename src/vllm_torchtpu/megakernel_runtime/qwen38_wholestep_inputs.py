@@ -44,6 +44,8 @@ from vllm_torchtpu.kernels.qwen4_exp.fused_kv_write import read_ring_and_tags_co
 from vllm_torchtpu.kernels.qwen4_exp.pooled_qsa import compressed_kernel_pages
 from vllm_torchtpu.kernels.qwen4_exp.qsa_state import read_ring_and_tags
 
+from .qwen38_wholestep_inputs_kernel import fused_step_inputs
+
 RING_ROWS = 8  # newest positions kept per request (lane = position % 8), >= ratio
 IDX_DIM = 128
 GROUP = 4  # compress ratio
@@ -194,7 +196,18 @@ def qsa_step_inputs(
     # 4). Addressed by `pooled_qsa.compressed_kernel_pages`, the stock selection's own
     # mapping.
     lp = pool.shape[1] // 128
-    if envs.VLLM_TPU_MK_WHOLE_BATCHED_INPUTS:
+    if envs.VLLM_TPU_MK_WHOLE_INPUTS_KERNEL:
+        fused = fused_step_inputs(
+            pool, tables, [cslot for _, cslot in slots], trig, positions, starts, context,
+            T=T, nreq=nreq, pages_per_seq=pages_per_seq, n_ck=n_ck, lp=lp,
+            physical=carrier_pages_per_block(pool), group=GROUP,
+            ring_elements=RING_ROWS * IDX_DIM, tag_elements=RING_ROWS * 2,
+        )
+        mtab, cktab, ring, ring_tags = (fused[k] for k in ("mtab", "cktab", "ring", "ring_tags"))
+        if not layer_major_tables:
+            mtab = mtab.reshape(-1, mtab.shape[-1])
+            cktab = cktab.reshape(-1, cktab.shape[-1])
+    elif envs.VLLM_TPU_MK_WHOLE_BATCHED_INPUTS:
         mtab, cktab, ring, ring_tags = _layer_batched_tables(
             pool, tables, slots, live, ctx, n_req, nreq, pages_per_seq, n_ck, lp, ring_ids
         )
@@ -234,21 +247,26 @@ def qsa_step_inputs(
 
     if manager_pages:
         cktab = manager_page_table(cktab, manager_pages, lp, carrier_pages_per_block(pool))
-    pos = _fit(positions.astype(jnp.int32), M)
-    # First position of the group a verify window of T = 4 completes (stock: the group's
-    # first member's position, from the step or from the ring tags).
-    j0 = ctx + (GROUP - 1 - ctx % GROUP) % GROUP - (GROUP - 1)
-    # Both rope row sets in one gather, then widen: converting the whole
-    # [max_model_len, 128] table every step cost 64 us (xprof j-1e002dca, convert
-    # f32[262144,128]); same values.
-    rope_rows = trig[jnp.concatenate([pos, jnp.maximum(j0, 0)])]
-    rope = rope_rows.astype(jnp.float32)
+    if envs.VLLM_TPU_MK_WHOLE_INPUTS_KERNEL:
+        nvis, tail, ctx, rope, rope_rows = (
+            fused[k] for k in ("nvis", "tail", "ctx", "rope", "rope_rows"))
+    else:
+        nvis, tail = lens // GROUP, lens % GROUP
+        pos = _fit(positions.astype(jnp.int32), M)
+        # First position of the group a verify window of T = 4 completes (stock: the
+        # group's first member's position, from the step or from the ring tags).
+        j0 = ctx + (GROUP - 1 - ctx % GROUP) % GROUP - (GROUP - 1)
+        # Both rope row sets in one gather, then widen: converting the whole
+        # [max_model_len, 128] table every step cost 64 us (xprof j-1e002dca, convert
+        # f32[262144,128]); same values.
+        rope_rows = trig[jnp.concatenate([pos, jnp.maximum(j0, 0)])]
+        rope = rope_rows.astype(jnp.float32)
     return {
         "qsa_pool": pool,
         "qsa_ck": pool.reshape(-1, 128 // GROUP // 2, pool.shape[-2], pool.shape[-1]),
         "qsa_cktab": cktab,
-        "qsa_nvis": lens // GROUP,
-        "qsa_tail": lens % GROUP,
+        "qsa_nvis": nvis,
+        "qsa_tail": tail,
         "qsa_mtab": mtab,
         "qsa_off": jnp.asarray([max(m, 0) for m, _ in slots], jnp.int32),
         "qsa_scales": jnp.asarray([k_scale, v_scale], jnp.float32),
