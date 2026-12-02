@@ -2500,8 +2500,8 @@ def msa_sparse_attention_lse_heads(
 # lists in a kernel (`_head_work_lists`) instead of XLA (two sorts and their
 # glue, `_chunk_work`). The kernel keeps every tile's [128, 128] f32 key
 # differences live at once: ~6 MiB of VMEM for 2 heads at 384 rows, growing
-# with both.
-HEAD_PLAN_MAX_TOKENS = 384
+# with both (~8 MiB at 512, the largest SP decode bucket).
+HEAD_PLAN_MAX_TOKENS = 512
 
 
 def _tile_key_rows(keys, block_q):
