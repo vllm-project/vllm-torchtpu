@@ -32,6 +32,8 @@ def test_defaults_are_mains_behaviour():
     # The decode levers are opt-in.
     assert opts.kv_prefetch is False
     assert opts.decode_inflight_throttle is False
+    # So are the aggregated-engine levers.
+    assert opts.prefix_aware_levers is False
     assert scheduler_options.get(SimpleNamespace(additional_config=None)) == opts
 
 
@@ -49,6 +51,7 @@ def test_parse_reads_the_options():
                 "promote_warmest": False,
                 "kv_prefetch": True,
                 "decode_inflight_throttle": True,
+                "prefix_aware_levers": True,
             }
         }
     )
@@ -56,6 +59,7 @@ def test_parse_reads_the_options():
     assert opts.promote_warmest is False
     assert opts.kv_prefetch is True
     assert opts.decode_inflight_throttle is True
+    assert opts.prefix_aware_levers is True
 
 
 @pytest.mark.parametrize(
@@ -66,6 +70,7 @@ def test_parse_reads_the_options():
         ({"promote_warmest": "false"}, "must be a bool"),
         ({"kv_prefetch": 1}, "must be a bool"),
         ({"decode_inflight_throttle": "true"}, "must be a bool"),
+        ({"prefix_aware_levers": 1}, "must be a bool"),
         ([], "must be a JSON object"),
     ],
 )

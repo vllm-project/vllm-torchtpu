@@ -31,7 +31,8 @@ warmest request of both waiting queues (``kv_holding_waiting`` and
 ``waiting``), memoises ``find_longest_cache_hit`` across steps, ships long
 prompts to the workers as packed int32, trims re-sent token ids and logs
 per-minute admission telemetry. Every other engine (no KV transfer, a KV
-producer, or ``kv_both``) keeps the warmest-first admission alone. With the
+producer, or ``kv_both``) keeps the warmest-first admission alone, unless
+``tpu_scheduler.prefix_aware_levers`` turns the same levers on for it. With the
 ``tpu_scheduler`` options (core/scheduler_options.py) a KV consumer also
 prefetches remote KV for waiting requests past a full running set
 (``kv_prefetch``, which lifts ``max_num_active_reqs`` for vLLM's waiting loop
@@ -458,18 +459,24 @@ class PrefixAwareAdmission(Scheduler):
 class PrefixAwareScheduler(PrefixAwareAdmission, AsyncScheduler):
     """Admit ready requests prioritizing fewest uncached prompt tokens."""
 
+    # Set by __init__ from tpu_scheduler.prefix_aware_levers, on an engine
+    # that is not a KV consumer only.
+    _levers_switch = False
+
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self._paw_n = 0
         self._paw_cold_tokens = 0
         self._paw_prompt_tokens = 0
         self._paw_scoring_broken = False
-        # The decode-leg levers were measured on the decode legs of
+        # The decode-leg levers run by default on the decode legs of
         # prefill/decode disaggregation only. kv_both (an offloading connector
-        # on an aggregated engine) is not a consumer and keeps the admission.
+        # on an aggregated engine) is not a consumer and keeps the admission
+        # unless tpu_scheduler.prefix_aware_levers turns the levers on.
         self._is_kv_consumer = kv_roles(self.vllm_config.kv_transfer_config).consumer
         options = scheduler_options.get(self.vllm_config)
         self._promote_warmest_switch = options.promote_warmest
+        self._init_levers_switch(options.prefix_aware_levers)
         if options.kv_prefetch and not (
             self._is_kv_consumer and self.connector is not None
         ):
@@ -488,7 +495,7 @@ class PrefixAwareScheduler(PrefixAwareAdmission, AsyncScheduler):
         self._kv_prefetch_switch = options.kv_prefetch
         self._decode_throttle_switch = options.decode_inflight_throttle
         self._memo_xstep = False
-        if self._is_kv_consumer:
+        if self._levers_on():
             self._enable_memo_xstep()
         self._init_kv_prefetch()
 
@@ -496,9 +503,28 @@ class PrefixAwareScheduler(PrefixAwareAdmission, AsyncScheduler):
             "PrefixAwareScheduler ACTIVE (window=%d, decode-leg levers=%s, "
             "memo_xstep=%s)",
             self.WINDOW,
-            self._is_kv_consumer,
+            self._levers_on(),
             self._memo_xstep,
         )
+
+    def _levers_on(self) -> bool:
+        """Whether this engine runs the decode-leg levers: a KV consumer, or
+        any engine with ``tpu_scheduler.prefix_aware_levers``."""
+        return self._is_kv_consumer or self._levers_switch
+
+    def _init_levers_switch(self, prefix_aware_levers: bool) -> None:
+        """Reads ``tpu_scheduler.prefix_aware_levers``: on an engine that is
+        not a KV consumer it turns the levers on."""
+        if not prefix_aware_levers:
+            return
+        if self._is_kv_consumer:
+            logger.info(
+                "PrefixAwareScheduler: %s.prefix_aware_levers adds nothing on a "
+                "KV consumer, which runs the levers anyway.",
+                scheduler_options.SECTION,
+            )
+            return
+        self._levers_switch = True
 
     # ------------------------------------------------------------------
     # Decode KV prefetch past a full running set (option
@@ -699,7 +725,7 @@ class PrefixAwareScheduler(PrefixAwareAdmission, AsyncScheduler):
         """Records why the waiting loop stopped at ``request`` (first stop of
         the step wins; running requests are ignored)."""
         if (
-            self._is_kv_consumer
+            self._levers_on()
             and getattr(self, "_step_wait_event", None) is None
             and is_waiting_status(request)
         ):
@@ -707,7 +733,7 @@ class PrefixAwareScheduler(PrefixAwareAdmission, AsyncScheduler):
 
     def _make_cached_request_data(self, *args, **kwargs):
         cached = super()._make_cached_request_data(*args, **kwargs)
-        if not self._is_kv_consumer:
+        if not self._levers_on():
             return cached
         if getattr(self, "_trim_resend", None) is None:
             self._trim_resend = True
@@ -737,8 +763,8 @@ class PrefixAwareScheduler(PrefixAwareAdmission, AsyncScheduler):
         return cached
 
     def schedule(self, *args, **kwargs):
-        if not self._is_kv_consumer:
-            # Off a decode leg: the warmest-first admission alone, unless
+        if not self._levers_on():
+            # Without the levers: the warmest-first admission alone, unless
             # tpu_scheduler.promote_warmest=false asks for FCFS admission.
             if self._promote_warmest_on():
                 self._promote_warmest(self.kv_holding_waiting or self.waiting)
