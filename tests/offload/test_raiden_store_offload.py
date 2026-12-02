@@ -1978,11 +1978,41 @@ class TestSchedulerUpstreamContract(unittest.TestCase):
         sched, manager = self._poll_sched(waiting=True)
         landed = FinishedJob(job_id=5, op=AdmissionOp.LOAD, success=True, req_id="r1")
         manager.poll_finished_jobs.side_effect = [[], [], [landed]]
-        with patch.object(raiden_connector, "_LOAD_WAIT_MS", 1000.0):
+        # An idle poll waits the idle timeout: a busy timeout of 0 would not
+        # wait at all.
+        with (
+            patch.object(raiden_connector, "_IDLE_LOAD_WAIT_MS", 1000.0),
+            patch.object(raiden_connector, "_LOAD_WAIT_MS", 0.0),
+        ):
             output = sched.poll_and_complete_transfers(idle=True)
         self.assertEqual(output.finished_recving, {"r1"})
         self.assertEqual(output.kv_connector_worker_meta.completed_jobs, {5: 2})
         self.assertEqual(manager.poll_finished_jobs.call_count, 3)
+
+    def test_poll_through_the_connector_facade(self):
+        """The pipeline chunk scheduler and the multi-connector hold the
+        TPURaidenOffloadingConnector facade: it is a TransferPoller, hands
+        the poll to its scheduler side with idle, returns that side's
+        output, and answers None on a worker (no scheduler side)."""
+        from vllm_torchtpu.distributed.kv_transfer.connector_hooks import (
+            TransferPoller,
+        )
+        from vllm_torchtpu.offload.raiden_connector import (
+            TPURaidenOffloadingConnector,
+        )
+
+        connector = object.__new__(TPURaidenOffloadingConnector)
+        self.assertIsInstance(connector, TransferPoller)
+        output = object()
+        connector.connector_scheduler = MagicMock()
+        connector.connector_scheduler.poll_and_complete_transfers.return_value = output
+        for idle in (True, False):
+            self.assertIs(connector.poll_and_complete_transfers(idle), output)
+            connector.connector_scheduler.poll_and_complete_transfers.assert_called_with(
+                idle
+            )
+        connector.connector_scheduler = None
+        self.assertIsNone(connector.poll_and_complete_transfers(True))
 
 
 class TestHostTierRecency(unittest.TestCase):
