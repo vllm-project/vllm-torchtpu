@@ -8680,6 +8680,25 @@ class TPUModelRunner(GPUModelRunner):
                     self._warmup_spec_batch(
                         int(R), P_small, greedy=False, short=True, mixed=True
                     )
+                if envs.TPU_SPEC_WARMUP_FULL_GRID:
+                    # Prefill-only steps of several requests at the full step
+                    # budget seed the draft (`_tpu_build_dflash_inputs_seed`)
+                    # at (request pad, budget, draft bucket); the grid's
+                    # batches prefill at P_small and never reach the budget.
+                    full = self._spec_warmup_full_budget_prefill_counts()
+                    logger.info(
+                        "spec-decode warmup: full-budget prefill of %d request "
+                        "counts %s",
+                        len(full),
+                        full,
+                    )
+                    for N in full:
+                        self._warmup_spec_batch(
+                            int(N),
+                            int(self.max_num_tokens) // int(N),
+                            greedy=True,
+                            short=True,
+                        )
             elif self.scheduler_config.max_num_seqs > 1:
                 max_reqs = int(self.scheduler_config.max_num_seqs)
                 prompt_buckets = [
@@ -8754,6 +8773,39 @@ class TPUModelRunner(GPUModelRunner):
                 seen.update(new)
                 grid.append(R)
         return grid
+
+    def _spec_warmup_full_budget_prefill_counts(self) -> list[int]:
+        """TPU_SPEC_WARMUP_FULL_GRID: request counts N >= 2, one per (request
+        pad, draft bucket) pair, whose prefill-only step fills the token
+        budget's bucket (N prompts of budget // N tokens). Serving packs
+        several prompt chunks into one budget-sized step; its seeded draft
+        builder is keyed on those buckets and was compiled mid-serving."""
+        drafter = self.drafter
+        block = int(getattr(drafter, "block_size", 1))
+        max_seqs = int(self.scheduler_config.max_num_seqs)
+        max_reqs = int(self.max_num_reqs)
+        budget = int(self.max_num_tokens)
+        pads = list(self.num_tokens_paddings)
+        top = pads[-1]
+
+        def tok_bucket(n: int) -> int:
+            return _get_padded_token_len(pads, n) if n <= top else top
+
+        draft_bucket = _spec_warmup_draft_bucket_fn(drafter, block, tok_bucket)
+        seen: set[tuple] = set()
+        counts: list[int] = []
+        for N in range(2, max_seqs + 1):
+            P = budget // N
+            if not 1 <= P < self.max_model_len:
+                continue
+            if tok_bucket(N * P) != tok_bucket(budget):
+                continue
+            pad = _get_padded_num_reqs_with_upper_limit(N, max_reqs)
+            key = (pad, draft_bucket(N))
+            if key not in seen:
+                seen.add(key)
+                counts.append(N)
+        return counts
 
     def _warmup_spec_batch(
         self,

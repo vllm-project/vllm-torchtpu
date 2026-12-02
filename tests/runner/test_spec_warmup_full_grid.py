@@ -13,8 +13,10 @@ compiled at the first mixed step that reached them.
 """
 
 import bisect
+import contextlib
 import types
 from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -54,6 +56,7 @@ def _runner(K=7, block=7, max_seqs=48, budget=8192, pads=C48_PADS, lockstep=Fals
         num_tokens_paddings=list(pads),
         num_reqs_max_model_len=max_seqs,
         num_reqs_most_model_len=None,
+        max_model_len=1048576,
     )
     runner.drafter = _drafter(runner, block, lockstep)
     return runner
@@ -163,3 +166,79 @@ def test_drafter_without_draft_buckets_keeps_the_default_grid(full_grid):
     assert TPUModelRunner._spec_warmup_bucket_grid(runner, mixed=True) == (
         C48_LOGGED_GRID
     )
+
+
+# The verification run (j-f48fb6b9, flag on) still recompiled the seeded
+# builder mid-serving: TORCH_LOGS=recompiles named
+# `tensor 'position_ids' size mismatch ... actual 8192` with padded_len / device_seed
+# guards failing too, i.e. a prefill-only step of several requests filling the
+# budget. The grid's batches prefill at 16 tokens per request, and the nr=1
+# sweep reaches 8192 with one request only.
+
+
+def test_full_budget_prefill_counts_cover_every_pad_and_draft_bucket(full_grid):
+    full_grid(True)
+    runner = _runner()
+    counts = TPUModelRunner._spec_warmup_full_budget_prefill_counts(runner)
+    d = runner.drafter
+    pads = runner.num_tokens_paddings
+
+    def key(n):
+        return (
+            tpu_runner._get_padded_num_reqs_with_upper_limit(n, runner.max_num_reqs),
+            d._get_padded_len(n * d.block_size),
+        )
+
+    assert counts == sorted(set(counts)) and all(n >= 2 for n in counts)
+    # One count per pair, and every pair a 2..max_num_seqs prefill-only step
+    # can take is in.
+    assert len({key(n) for n in counts}) == len(counts)
+    assert {key(n) for n in counts} == {key(n) for n in range(2, 49)}
+    # Each fills the budget's bucket.
+    for n in counts:
+        T = n * (runner.max_num_tokens // n)
+        assert pads[bisect.bisect_left(pads, T)] == pads[-1]
+
+
+def _spec_decode_runner(grid, full):
+    batch = MagicMock()
+    runner = SimpleNamespace(
+        enforce_eager=False,
+        _is_async_drafter=True,
+        input_batch=SimpleNamespace(num_reqs=0),
+        num_tokens_paddings=[16, 32, 8192],
+        max_model_len=1048576,
+        max_num_tokens=8192,
+        scheduler_config=SimpleNamespace(max_num_seqs=48, async_scheduling=True),
+        drafter=SimpleNamespace(bucketed_drafts=True),
+        num_xla_graphs=0,
+        _precompile_timed=lambda _label: contextlib.nullcontext(),
+        _warmup_one_spec_request=MagicMock(return_value=True),
+        _warmup_spec_batch=batch,
+        _spec_warmup_bucket_grid=lambda mixed: grid,
+        _spec_warmup_full_budget_prefill_counts=lambda: full,
+    )
+    return runner, batch
+
+
+@pytest.mark.parametrize("on", [False, True])
+def test_spec_decode_warmup_runs_full_budget_prefills_only_with_the_flag(on):
+    runner, batch = _spec_decode_runner([1, 2], [2, 9])
+    with (
+        patch.object(envs, "SPEC_WARMUP", True),
+        patch.object(envs, "TPU_SPEC_WARMUP_FULL_GRID", on, create=True),
+        patch.object(
+            tpu_runner,
+            "_suspend_kv_transfer_group",
+            return_value=contextlib.nullcontext(),
+        ),
+    ):
+        TPUModelRunner._warmup_spec_decode(runner)
+    full = [c for c in batch.call_args_list if not c.kwargs.get("mixed")]
+    if on:
+        assert [(c.args, c.kwargs) for c in full] == [
+            ((2, 4096), {"greedy": True, "short": True}),
+            ((9, 910), {"greedy": True, "short": True}),
+        ]
+    else:
+        assert full == []
