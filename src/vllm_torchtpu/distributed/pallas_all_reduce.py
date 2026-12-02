@@ -98,13 +98,23 @@ def reduce_body(n: int, max_bytes: int, axis: str, pair_max_bytes=0, pair_table=
         rows, hidden = x.shape
         if 0 < kernel.view_bytes(rows, hidden, n) <= max_bytes:
             return kernel.all_reduce(x, rank, n)
-        if x.size * x.dtype.itemsize <= pair_max_bytes and pair_all_reduce.supported(
-            rows, hidden, n
-        ):
+        if takes_pair(rows, hidden, n, max_bytes, pair_max_bytes):
             return pair_all_reduce.all_reduce(x, rank, pair_table)
         return lax.psum(x, axis)
 
     return body
+
+
+def takes_pair(
+    rows: int, hidden: int, n: int, max_bytes: int, pair_max_bytes: int
+) -> bool:
+    """Whether `reduce_body` all-reduces bf16 [rows, hidden] with the pair
+    kernel (past the direct kernel's view cap, up to pair_max_bytes)."""
+    return (
+        not 0 < kernel.view_bytes(rows, hidden, n) <= max_bytes
+        and rows * hidden * 2 <= pair_max_bytes
+        and pair_all_reduce.supported(rows, hidden, n)
+    )
 
 
 def _make_op(mesh, max_bytes: int, pair_max_bytes=0, pair_table=None):

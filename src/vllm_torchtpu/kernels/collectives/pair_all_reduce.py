@@ -34,6 +34,11 @@ against 25.9 (j-6348ed08); at 384 rows XLA's SparseCore all-reduce is faster.
 
 The chip partials are rounded to bf16 before the cross-chip sum, so the bits
 differ from an f32 sum of the 8 partials; every rank gets the same bits.
+
+`all_reduce_add_norm` also runs a decoder layer's residual add and Gemma RMS
+norm on each row block as its last die-to-die half lands (and with `quant`
+rounds the normed rows to e4m3 with per-row scales), so the sum never makes
+an HBM round trip to XLA's add + norm fusions.
 """
 
 import functools
@@ -41,10 +46,12 @@ import functools
 import jax
 import jax.numpy as jnp
 import numpy as np
+from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-BF16, F32 = jnp.bfloat16, jnp.float32
+BF16, F32, FP8 = jnp.bfloat16, jnp.float32, jnp.float8_e4m3fn
+FP8_MAX = 448.0
 COLLECTIVE_ID = 0
 N_DEVICES = 8
 _MESH = pl.DeviceIdType.MESH
@@ -105,12 +112,46 @@ def supported(rows: int, hidden: int, n: int) -> bool:
     )
 
 
+# `_call`'s epilogues: none (the sum out), add + norm (normed rows and the new
+# residual out), and add + norm with e4m3 normed rows and their scales.
+EPILOGUES = (None, "add_norm", "add_norm_e4m3")
+
+
+def _add_norm_block(sum_v, res_v, nw_v, eps, outs, quant):
+    """fused_add_rms_norm (residual_ar `_add_norm`) of one row block of the
+    reduced sum: the new residual and the normed rows (or with `quant` their
+    e4m3 rows and amax / 448 scales, residual_ar `_quantize`) into outs."""
+    r = (sum_v[...].astype(F32) + res_v[...].astype(F32)).astype(BF16)
+    outs[-1][...] = r
+    rf = r.astype(F32)
+    var = jnp.mean(rf * rf, axis=1, keepdims=True)
+    normed = (rf * lax.rsqrt(var + eps) * nw_v[...]).astype(BF16)
+    if not quant:
+        outs[0][...] = normed
+        return
+    nf = normed.astype(F32)
+    scale = jnp.maximum(jnp.max(jnp.abs(nf), axis=-1, keepdims=True), 1e-12) / FP8_MAX
+    outs[0][...] = (nf * (1.0 / scale)).astype(FP8)
+    outs[1][...] = scale
+
+
 @functools.cache
-def _call(rows: int, hidden: int, interpret: bool):
+def _call(rows: int, hidden: int, interpret: bool, epilogue=None, eps: float = 0.0):
+    if epilogue not in EPILOGUES:
+        raise ValueError(f"epilogue {epilogue!r} not in {EPILOGUES}")
     blocks = _blocks(rows)
     br, h2, h8 = rows // blocks, hidden // 2, hidden // 8
+    quant = epilogue == "add_norm_e4m3"
+    n_outs = 0 if epilogue is None else (3 if quant else 2)
 
-    def kernel(rank_ref, tbl, x_ref, out_ref, r1, b1, rq, *sems):
+    def kernel(rank_ref, tbl, x_ref, *refs):
+        if epilogue is None:
+            res_ref = nw_ref = None
+            outs = ()
+            out_ref, r1, b1, rq, *sems = refs
+        else:
+            res_ref, nw_ref, *refs = refs
+            outs, (out_ref, r1, b1, rq, *sems) = refs[:n_outs], refs[n_outs:]
         d2d_s, d2d_r, rs_s, rs_r, ag_s, ag_r, back_s, back_r = sems
         me = rank_ref[0]
         partner = tbl[me, PARTNER]
@@ -184,21 +225,41 @@ def _call(rows: int, hidden: int, interpret: bool):
                 pltpu.make_async_copy(theirs, theirs, ag_r.at[cp, b]).wait_recv()
             half = cols(out_ref, b, core * h2, h2)
             back.append(remote(half, half, back_s.at[b], back_r.at[b], partner))
-        for copy in back:
+        for b, copy in enumerate(back):
             copy.wait_recv()
+            if epilogue is not None:
+                block = pl.ds(b * br, br)
+                _add_norm_block(
+                    out_ref.at[block],
+                    res_ref.at[block],
+                    nw_ref,
+                    eps,
+                    [o.at[block] for o in outs],
+                    quant,
+                )
         for copy in d2d + sends + back:
             copy.wait_send()
 
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
     view = rows * hidden * jnp.dtype(BF16).itemsize
+    sum_shape = jax.ShapeDtypeStruct((rows, hidden), BF16)
+    if epilogue is None:
+        out_shape, in_specs, scratch = sum_shape, [vmem], []
+    else:
+        out_shape = [jax.ShapeDtypeStruct((rows, hidden), FP8 if quant else BF16)]
+        if quant:
+            out_shape.append(jax.ShapeDtypeStruct((rows, 1), F32))
+        out_shape = tuple(out_shape + [sum_shape])  # ..., the new residual
+        in_specs, scratch = [vmem] * 3, [pltpu.VMEM((rows, hidden), BF16)]  # the sum
     return pl.pallas_call(
         kernel,
-        out_shape=jax.ShapeDtypeStruct((rows, hidden), BF16),
+        out_shape=out_shape,
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=2,
-            in_specs=[vmem],
-            out_specs=vmem,
-            scratch_shapes=[
+            in_specs=in_specs,
+            out_specs=vmem if epilogue is None else tuple(vmem for _ in out_shape),
+            scratch_shapes=scratch
+            + [
                 pltpu.VMEM((blocks, br, h2), BF16),  # the partner's half
                 pltpu.VMEM((blocks, br, h2), BF16),  # the chip's sum of my half
                 pltpu.VMEM((4, blocks, br, h8), BF16),  # chips' quarters, by chip
@@ -213,9 +274,13 @@ def _call(rows: int, hidden: int, interpret: bool):
             ],
         ),
         compiler_params=pltpu.CompilerParams(
-            collective_id=COLLECTIVE_ID, vmem_limit_bytes=4 * view + (2 << 20)
+            collective_id=COLLECTIVE_ID,
+            # The epilogue adds the residual, the sum scratch, two outputs and
+            # its f32 temporaries of one block.
+            vmem_limit_bytes=(4 if epilogue is None else 9) * view + (2 << 20),
         ),
-        name=f"pair_all_reduce-m_{rows}-h_{hidden}",
+        name=f"pair_all_reduce{'' if epilogue is None else '_' + epilogue}"
+        f"-m_{rows}-h_{hidden}",
         interpret=interpret,
     )
 
@@ -228,3 +293,31 @@ def all_reduce(x: jax.Array, rank: jax.Array, table, interpret=False) -> jax.Arr
     return _call(rows, hidden, interpret)(
         jnp.reshape(rank, (1,)).astype(jnp.int32), jnp.asarray(table, jnp.int32), x
     )
+
+
+def all_reduce_add_norm(
+    x: jax.Array,
+    residual: jax.Array,
+    norm_w: jax.Array,
+    rank: jax.Array,
+    table,
+    eps: float,
+    quant: bool = False,
+    interpret=False,
+):
+    """`all_reduce` of x, then fused_add_rms_norm with ``residual`` (bf16
+    [rows, hidden]) and the GemmaRMSNorm stored weight ``norm_w`` (it scales by
+    1 + w): (normed bf16, new residual bf16), or with ``quant`` ((e4m3 rows,
+    f32 [rows, 1] scales amax / 448), new residual)."""
+    rows, hidden = x.shape
+    nw = norm_w.reshape(1, hidden).astype(F32) + 1.0
+    out = _call(
+        rows, hidden, interpret, "add_norm_e4m3" if quant else "add_norm", float(eps)
+    )(
+        jnp.reshape(rank, (1,)).astype(jnp.int32),
+        jnp.asarray(table, jnp.int32),
+        x,
+        residual,
+        nw,
+    )
+    return ((out[0], out[1]), out[2]) if quant else (out[0], out[1])

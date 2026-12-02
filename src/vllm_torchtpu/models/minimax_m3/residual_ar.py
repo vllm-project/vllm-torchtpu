@@ -45,6 +45,7 @@ from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.distributed import pallas_all_reduce
+from vllm_torchtpu.kernels.collectives import pair_all_reduce
 from vllm_torchtpu.kernels.collectives import residual_ar as kernel
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.minimax_m3 import sp_o_proj
@@ -63,26 +64,48 @@ A = jax.Array
 
 
 def _op_bodies(
-    n: int, max_rows: int, reduce, eps: float, e4m3: bool, qkv: bool, fold=False
+    n: int,
+    max_rows: int,
+    reduce,
+    eps: float,
+    e4m3: bool,
+    qkv: bool,
+    fold=False,
+    pair=None,
 ):
     """op_a / op_b's per-device bodies: the kernels up to max_rows, else the
     unfused math around `reduce` (the armed all-reduce op's). With `e4m3`,
     qkv_proj (and o_proj above the kernels' rows) contract e4m3 rows with
     per-row scales against the e4m3 weight (e4m3 x e4m3). With `qkv`, op_a's
-    kernel also runs qkv_proj, folded into its all-gather with `fold`."""
+    kernel also runs qkv_proj, folded into its all-gather with `fold`.
+    ``pair`` (takes_pair(m, h), its topology table): above max_rows, the
+    shapes `reduce` sends through the pair kernel run the residual add + norm
+    in that kernel's epilogue (pair_all_reduce.all_reduce_add_norm)."""
 
     def proj(v, w, s):
         if e4m3:
             return kernel.e4m3_rows_matmul(*kernel.quantize_rows(v), w, s)
         return kernel.reference_matmul(v, w, s)
 
+    def add_norm(x, rank, residual, norm_w, quant):
+        """The all-reduce of x, the residual add + norm: normed rows (e4m3
+        rows and scales with `quant`) and the new residual."""
+        m, h = x.shape
+        if pair is not None and pair[0](m, h):
+            return pair_all_reduce.all_reduce_add_norm(
+                x, residual, norm_w, rank, pair[1], eps, quant=quant
+            )
+        normed, r = kernel.reference_add_norm(reduce(x, rank), residual, norm_w, eps)
+        return (kernel.quantize_rows(normed) if quant else normed), r
+
     def body_a(x, residual, norm_w, w, s, rank):
         m, h = x.shape
         if not kernel.supported(m, h, n, max_rows):
-            normed, r = kernel.reference_add_norm(
-                reduce(x, rank), residual, norm_w, eps
-            )
-            return proj(normed, w, s), r
+            if e4m3:
+                (q, scale), r = add_norm(x, rank, residual, norm_w, True)
+                return kernel.e4m3_rows_matmul(q, scale, w, s), r
+            normed, r = add_norm(x, rank, residual, norm_w, False)
+            return kernel.reference_matmul(normed, w, s), r
         if (
             qkv
             and fold
@@ -108,9 +131,7 @@ def _op_bodies(
         m, h = residual.shape
         if kernel.oproj_supported(m, h, n, max_rows, w.shape):
             return kernel.matmul_ar_norm(a, w, s, residual, norm_w, rank, n, eps)
-        return kernel.reference_add_norm(
-            reduce(proj(a, w, s), rank), residual, norm_w, eps
-        )
+        return add_norm(proj(a, w, s), rank, residual, norm_w, False)
 
     return body_a, body_b
 
@@ -123,6 +144,14 @@ def _make_ops(armed, max_rows: int, eps: float):
     reduce = pallas_all_reduce.reduce_body(
         n, armed.max_bytes, axis, armed.pair_max_bytes, armed.pair_table
     )
+    pair = None
+    if armed.pair_max_bytes > 0:
+        pair = (
+            lambda m, h: pallas_all_reduce.takes_pair(
+                m, h, n, armed.max_bytes, armed.pair_max_bytes
+            ),
+            armed.pair_table,
+        )
     body_a, body_b = _op_bodies(
         n,
         max_rows,
@@ -131,6 +160,7 @@ def _make_ops(armed, max_rows: int, eps: float):
         envs.TPU_MINIMAX_M3_FUSED_RESIDUAL_AR_E4M3,
         envs.TPU_MINIMAX_M3_FUSED_RESIDUAL_AR_QKV,
         envs.TPU_MINIMAX_M3_FUSED_RESIDUAL_AR_FOLD,
+        pair,
     )
     specs = (P(axis),) * 6
     out_specs = (P(axis), P(axis))
@@ -252,6 +282,19 @@ def _pallas_sums(rows: int, hidden: int) -> bool:
     return 0 < tp_all_reduce.view_bytes(rows, hidden, n) <= armed.max_bytes
 
 
+def _pair_rows(hidden: int, max_rows: int) -> set[int]:
+    """The smallest row count above max_rows that the armed all-reduce sends
+    through the pair kernel (op_a / op_b's add + norm epilogue), if any."""
+    armed = pallas_all_reduce.armed_for(get_tp_group().ranks)
+    n = get_tp_group().world_size
+    for rows in range(max_rows + 16, 513, 16):
+        if pallas_all_reduce.takes_pair(
+            rows, hidden, n, armed.max_bytes, armed.pair_max_bytes
+        ):
+            return {rows}
+    return set()
+
+
 def residual_ar_operands(layer) -> tuple[torch.Tensor, ...]:
     """(qkv w, qkv s, input norm w, o_proj w, o_proj s, post-attention norm w)
     of an armed layer, as op_a / op_b take them: the layer's own parameters,
@@ -302,9 +345,12 @@ def _selftest(layer, ops, rank, max_rows) -> bool:
     results = []
     faulthandler.dump_traceback_later(SELFTEST_TIMEOUT_S, exit=True)
     try:
-        # The kernels' rows, the cap, and two counts above it (one not a
-        # multiple of the 16-row tile).
-        for rows in sorted({8, 24, max_rows, max_rows + 8, max_rows + 16}):
+        # The kernels' rows, the cap, two counts above it (one not a
+        # multiple of the 16-row tile) and the first the pair kernel's add +
+        # norm epilogue takes.
+        for rows in sorted(
+            {8, 24, max_rows, max_rows + 8, max_rows + 16} | _pair_rows(h, max_rows)
+        ):
             x, res = rnd(mine, rows, h), rnd(shared, rows, h)
             got_y, got_r = op_a(x, res, nw_a, w_a, s_a, rank)
             normed, want_r = add_norm(tensor_model_parallel_all_reduce(x), res, nw_a)
