@@ -93,6 +93,7 @@ def _sample_tokens_runner(logits_list, num_reqs_list, **overrides):
         _registered_h2d_sources=set(),
         _pre_async_results=None,
         _pp_handoff=None,
+        _pp_last_async_output=False,
         _dp_step_other_decode=False,
         speculative_config=None,
         scheduler_config=SimpleNamespace(async_scheduling=False),
