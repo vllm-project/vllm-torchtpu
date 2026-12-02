@@ -22,7 +22,8 @@ certify, which need a wide or flat distribution, are recomputed from full
 logits a few rows at a time.
 
 The LM head must hold the whole vocabulary: a tensor-parallel head is not
-supported.
+supported. On TPU the pass is a Pallas kernel fused with the LM-head matmul,
+which needs a head ``is_pallas_supported`` accepts.
 """
 
 from __future__ import annotations
@@ -40,6 +41,7 @@ from vllm_torchtpu.kernels.flash_nucleus.common import (
     project_logits,
 )
 from vllm_torchtpu.kernels.flash_nucleus.fallback import exact_fallback
+from vllm_torchtpu.kernels.flash_nucleus.pallas_kernel import shard_monoid_pallas
 from vllm_torchtpu.kernels.flash_nucleus.sampler import sample_certified
 from vllm_torchtpu.kernels.flash_nucleus.xla_monoid import shard_monoid_xla
 
@@ -52,6 +54,11 @@ def _shard_monoid(
     num_padding: jax.Array,
     config: FlashNucleusConfig,
 ) -> ShardMonoid:
+    """Reduces the logits with the Pallas kernel on TPU, with XLA elsewhere."""
+    if jax.default_backend() == "tpu":
+        return shard_monoid_pallas(
+            x, weight, inv_temp, vocab_start, num_padding, config=config
+        )
     return shard_monoid_xla(
         project_logits(x, weight, config),
         inv_temp,
