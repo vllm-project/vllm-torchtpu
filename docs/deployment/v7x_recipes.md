@@ -15,6 +15,7 @@ The recipes below are extracted directly from the repository's active PR and nig
 | `Qwen/Qwen3-Coder-30B-A3B-Instruct-FP8` | `v7x-8` (1 host, 8 devices) | `TP=8, DP=1` + EP | `fp8` weights, `fp8` KV | [`qwen3-coder-30b-fp8-tp8-ep.sh`](https://github.com/vllm-project/vllm-torchtpu/blob/main/scripts/vllm/benchmarking/configs/qwen3-coder-30b-fp8-tp8-ep.sh) |
 | `Qwen/Qwen3.5-35B-A3B-FP8` | `v7x-8` (1 host, 8 devices) | `TP=8, DP=1` + EP | `fp8` weights, `fp8` KV | [`qwen3.5-35b-fp8-tp8-ep.sh`](https://github.com/vllm-project/vllm-torchtpu/blob/main/scripts/vllm/benchmarking/configs/qwen3.5-35b-fp8-tp8-ep.sh) |
 | `RedHatAI/gemma-4-31B-it-FP8-Dynamic` | `v7x-8` (1 host, 8 devices) | `TP=2, DP=4` | `compressed-tensors` FP8 | [`gemma-4-31b-fp8-dp4-tp2-multimodal.sh`](https://github.com/vllm-project/vllm-torchtpu/blob/main/scripts/vllm/benchmarking/configs/gemma-4-31b-fp8-dp4-tp2-multimodal.sh) |
+| `meta-models/Muse-Spark-1.2-816B-A42B-NVFP4-open` | `v7x-8` (1 host, 8 devices) | `TP=8, DP=1` | NVFP4 MoE experts, BF16 dense layers | None (validated end to end, see below) |
 | `deepseek-ai/DeepSeek-V4-Flash` | `v7x-8` (1 host, 8 devices) | `TP=1, DP=8` + EP | `deepseek_v4_fp8` (W4A8 MoE), `fp8_e4m3` KV | [`deepseek-v4-flash-dp8-ep.sh`](https://github.com/vllm-project/vllm-torchtpu/blob/main/scripts/vllm/benchmarking/configs/deepseek-v4-flash-dp8-ep.sh) |
 | `zai-org/GLM-5.2-FP8` | `v7x-16` (2 hosts, 16 devices) | `TP=1, DP=16` + EP | `fp8` weights, `fp8` KV | [`glm-5.2-fp8-dp16-ep.sh`](https://github.com/vllm-project/vllm-torchtpu/blob/main/scripts/vllm/benchmarking/configs/glm-5.2-fp8-dp16-ep.sh) |
 | `deepseek-ai/DeepSeek-V4-Pro-0813` | `v7x-16` (2 hosts, 16 devices) | `TP=1, DP=16` + EP | `deepseek_v4_fp8` (W4A8 MoE), `fp8_e4m3` KV | [`deepseek-v4-pro-dp16-ep.sh`](https://github.com/vllm-project/vllm-torchtpu/blob/main/scripts/vllm/benchmarking/configs/deepseek-v4-pro-dp16-ep.sh) |
@@ -95,6 +96,31 @@ vllm serve Qwen/Qwen3-Coder-30B-A3B-Instruct-FP8 \
   --no-enable-prefix-caching \
   --port 8000
 ```
+
+### `meta-models/Muse-Spark-1.2-816B-A42B-NVFP4-open` (`TP=8`)
+
+Image and audio inputs, validated end to end with OCRBench, MMAU test-mini and GSM8K; not a CI benchmark config. Install with the `multimodal` extra for audio and the `benchmarking` extra for `--load-format runai_streamer`:
+
+```bash
+VLLM_TARGET_DEVICE=empty uv pip install -e '.[multimodal,benchmarking]' --group vllm
+```
+
+```bash
+vllm serve meta-models/Muse-Spark-1.2-816B-A42B-NVFP4-open \
+  --revision e519b25bfb72ecc2ef3dc23defe86c0a0ca75879 \
+  --tokenizer-mode hf --reasoning-parser musespark --dtype bfloat16 \
+  --load-format runai_streamer \
+  --model-loader-extra-config '{"concurrency":32,"memory_limit":17179869184}' \
+  --tensor-parallel-size 8 --distributed-executor-backend mp \
+  --max-model-len 32768 --max-num-batched-tokens 512 --max-num-seqs 8 \
+  --gpu-memory-utilization 0.90 --seed 0 \
+  --enable-prefix-caching --attention-backend CUSTOM --async-scheduling \
+  --limit-mm-per-prompt '{"image":1,"video":0,"audio":1}' \
+  --mm-encoder-tp-mode weights \
+  --compilation-config '{"compile_sizes":[1,2,4,8,512],"cudagraph_mm_encoder":true,"compile_mm_encoder":false,"encoder_cudagraph_token_budgets":[64,256,1024,2048,4096],"encoder_cudagraph_max_vision_items_per_batch":8}'
+```
+
+The vision and audio towers take about 8% of the KV cache at this layout. For text-only serving, replace `--limit-mm-per-prompt`, `--mm-encoder-tp-mode` and the encoder entries of `--compilation-config` with `--language-model-only`: the towers are then not built or loaded.
 
 ### `deepseek-ai/DeepSeek-V4-Flash` (`TP=1, DP=8 + EP`)
 
