@@ -382,6 +382,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_DCP_MERGE_A2A_MAX_TOKENS: int = 0
     TPU_MINIMAX_M3_DCP_QCAND_GATHER_MAX_TOKENS: int = 0
     TPU_MINIMAX_M3_DCP_FUSED_DECODE_MAX_TOKENS: int = 0
+    TPU_MINIMAX_M3_S1_ATTN_FUSE: int = 0
     TPU_MINIMAX_M3_DCP_FUSED_DECODE_REUSE: bool = False
     TPU_MINIMAX_M3_MSA_WRITE_RUNS_IN_KERNEL_MAX_TOKENS: int = 0
     TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MAX_TOKENS: int = 0
@@ -2681,6 +2682,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # 0 (default) keeps the unfused program.
     "TPU_MINIMAX_M3_DCP_FUSED_DECODE_MAX_TOKENS": env_nonnegative_int(
         "TPU_MINIMAX_M3_DCP_FUSED_DECODE_MAX_TOKENS", 0
+    ),
+    # MiniMax M3 4-bit DCP-2 decode steps of at most this many tokens that
+    # take the fused DCP attention call (needs
+    # TPU_MINIMAX_M3_DCP_FUSED_DECODE_MAX_TOKENS) run the score op (write,
+    # index scores, candidates, query rotation) and the fused attention op
+    # as one program (`kernels.msa_dcp_s1`): bitwise the same caches and
+    # output, one torch op boundary fewer per Full layer. 0 (default) = off.
+    "TPU_MINIMAX_M3_S1_ATTN_FUSE": env_nonnegative_int(
+        "TPU_MINIMAX_M3_S1_ATTN_FUSE", 0
     ),
     # With MSA index reuse (TPU_MINIMAX_M3_MSA_INDEX_REUSE_DECODE) on 4-bit
     # caches, Full and Shared layers' decode steps of at most

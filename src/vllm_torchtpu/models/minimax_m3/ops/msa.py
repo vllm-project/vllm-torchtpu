@@ -31,6 +31,7 @@ from vllm_torchtpu.models.minimax_m3.kernels import (
     msa_dcp,
     msa_dcp_fused,
     msa_dcp_heads,
+    msa_dcp_s1,
     msa_fp4,
     msa_indexer,
 )
@@ -1352,6 +1353,16 @@ def _get_msa_dcp_fp4_op(
         suffix,
         **({"scale_row0": scale_row0} if scale_row0 else {}),
     )
+    s1_max, s1_op = _s1_attn_op(
+        sm_scale,
+        topk,
+        init_blocks,
+        local_blocks,
+        dcp,
+        fused_max if fused_op is not None else 0,
+        suffix,
+        scale_row0=scale_row0,
+    )
     attend_op = None
     if kv_heads == 1 and _packed_collectives_enabled():
         attend_op = pallas.jax_op(
@@ -1733,6 +1744,38 @@ def _get_msa_dcp_fp4_op(
                         k, v, index_q, group, dcp, kv_head_replicas, dcp_rank
                     )
                 score, score_in = score_op, (k, v, index_q)
+            if (
+                s1_op is not None
+                and kvq is None
+                and kv_heads == 1
+                and index_reuse is None
+                and attend_rot_op is None
+                and not _packed_step(q.shape[0])
+                and msa_dcp_s1.eligible(k.shape[0], s1_max, fused_max)
+            ):
+                # TPU_MINIMAX_M3_S1_ATTN_FUSE: the score op and the fused
+                # attention op as one program; the same operands, caches
+                # and output bits.
+                new_kv_cache, new_index_cache, new_scale_cache, out = s1_op(
+                    k,
+                    v,
+                    index_q,
+                    index_k,
+                    kv_cache,
+                    index_cache,
+                    scale_cache,
+                    metadata.seq_lens,
+                    metadata.block_tables,
+                    metadata.query_start_loc,
+                    metadata.request_distribution,
+                    dcp_rank,
+                    q.contiguous(),
+                    hadamard,
+                )
+                kv_cache.copy_(new_kv_cache)
+                index_cache.copy_(new_index_cache)
+                scale_cache.copy_(new_scale_cache)
+                return out
             new_kv_cache, new_index_cache, new_scale_cache, candidates, q = score(
                 *score_in,
                 index_k,
@@ -2005,6 +2048,124 @@ def _fused_decode_op(
     return fused_max, _get_msa_dcp_attend_merge_op(
         sm_scale, topk, dcp, fp4, suffix, fused=True, scale_row0=scale_row0
     )
+
+
+def _s1_attn_op(
+    sm_scale: float,
+    topk: int,
+    init_blocks: int,
+    local_blocks: int,
+    dcp: int,
+    fused_max: int,
+    suffix: str,
+    scale_row0: int = 0,
+) -> tuple[int, Callable[..., Any] | None]:
+    """TPU_MINIMAX_M3_S1_ATTN_FUSE: ``(max tokens, op)`` of the one-program
+    write + score + fused attention op (`msa_dcp_s1.write_attend_merge`) that
+    small 4-bit DCP-2 decode steps take in place of the score op and the
+    fused attention op; ``(0, None)`` when off or not applicable (it needs
+    the fused attention call, TPU_MINIMAX_M3_DCP_FUSED_DECODE_MAX_TOKENS)."""
+    s1_max = envs.TPU_MINIMAX_M3_S1_ATTN_FUSE
+    if not s1_max or not fused_max or dcp != 2:
+        return 0, None
+    logger.info_once(
+        "MiniMax M3 DCP decode: steps of <= %d tokens write, score and attend "
+        "in one program (%s=%d)",
+        min(s1_max, fused_max, msa_dcp_fused.MAX_TOKENS),
+        msa_dcp_s1.FUSE_ENV,
+        s1_max,
+    )
+    from jax.sharding import NamedSharding, PartitionSpec
+
+    from vllm_torchtpu.distributed.dcp import DCP_AXIS_NAME, get_or_create_dcp_mesh
+
+    mesh = get_or_create_dcp_mesh()
+    sharded, replicated = PartitionSpec(DCP_AXIS_NAME), PartitionSpec()
+    # k, v, index_q, index_k, kv_cache, index_cache, scale_cache | seq_lens,
+    # block_tables, query_start_loc, request_distribution | rank, q | hadamard
+    specs = (sharded,) * 7 + (replicated,) * 4 + (sharded,) * 2 + (replicated,)
+    body = jax.shard_map(
+        functools.partial(
+            msa_dcp_s1.write_attend_merge,
+            axis=DCP_AXIS_NAME,
+            dcp=dcp,
+            sm_scale=sm_scale,
+            topk=topk,
+            init_blocks=init_blocks,
+            local_blocks=local_blocks,
+            scale_row0=scale_row0,
+        ),
+        mesh=mesh,
+        in_specs=specs,
+        out_specs=(sharded,) * 4,
+        check_vma=False,
+    )
+
+    # torch_tpu reads the operand types and the op's outputs from these
+    # annotations.
+    def _s1_jax(
+        k: jax.Array,
+        v: jax.Array,
+        index_q: jax.Array,
+        index_k: jax.Array,
+        kv_cache: jax.Array,
+        index_cache: jax.Array,
+        scale_cache: jax.Array,
+        seq_lens: jax.Array,
+        block_tables: jax.Array,
+        query_start_loc: jax.Array,
+        request_distribution: jax.Array,
+        dcp_rank: jax.Array,
+        q: jax.Array,
+        hadamard: jax.Array,
+    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+        args = (
+            k,
+            v,
+            index_q,
+            index_k,
+            kv_cache,
+            index_cache,
+            scale_cache,
+            seq_lens,
+            block_tables,
+            query_start_loc,
+            request_distribution,
+            dcp_rank,
+            q,
+            hadamard,
+        )
+        return body(
+            *(jax.device_put(a, NamedSharding(mesh, s)) for a, s in zip(args, specs))
+        )
+
+    # pyrefly: ignore[no-matching-overload]
+    op = pallas.jax_op(
+        f"pallas::minimax_m3_msa_dcp_s1_attn_{suffix}",
+        _s1_jax,
+        # kv_cache, index_cache, scale_cache (as the score op donates them).
+        donate_argnums=(
+            _SHARD_KV_CACHE_ARG,
+            _SHARD_INDEX_CACHE_ARG,
+            _DCP_SCALE_CACHE_ARG,
+        ),
+        mesh=mesh,
+        input_partition_specs=specs,
+        output_partition_specs=(sharded,) * 4,
+    )
+
+    def _fake(k, v, index_q, index_k, kv_cache, index_cache, scale_cache, *args):
+        q = args[-2]
+        num_heads, num_tokens, head_dim = q.shape
+        return (
+            torch.empty_like(kv_cache),
+            torch.empty_like(index_cache),
+            torch.empty_like(scale_cache),
+            q.new_empty((num_tokens, num_heads * head_dim)),
+        )
+
+    op.register_fake(_fake)
+    return s1_max, op
 
 
 def _get_msa_dcp_attend_merge_op(
