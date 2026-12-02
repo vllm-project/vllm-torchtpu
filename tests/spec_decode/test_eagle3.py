@@ -736,12 +736,18 @@ def test_propose_delegates_carry_aggregation_after_gather():
     assert events == ["gather", "aggregate", "propose_token"]
 
 
-@pytest.mark.parametrize("num_aux", [0, 1, 3])
-def test_propose_starts_an_mtp_draft_from_the_aux_state_its_target_returns(num_aux):
+@pytest.mark.parametrize(
+    ("method", "num_aux"),
+    [("mtp", 0), ("mtp", 1), ("mtp", 3), ("draft_model", 1)],
+)
+def test_propose_starts_an_mtp_draft_from_the_aux_state_its_target_returns(
+    method, num_aux
+):
     """An MTP target returns no aux hidden state, or the one tensor its draft
-    starts from in place of the final hidden state."""
+    starts from in place of the final hidden state. Under another method the
+    draft keeps the final hidden state."""
     device = torch.device("cpu")
-    proposer = _make_proposer(draft_tp=1, method="mtp")
+    proposer = _make_proposer(draft_tp=1, method=method)
     proposer.speculative_config.num_speculative_tokens = 1
     proposer.runner = SimpleNamespace(
         input_batch=SimpleNamespace(num_reqs=2, req_ids=["r0", "r1"]),
@@ -804,7 +810,8 @@ def test_propose_starts_an_mtp_draft_from_the_aux_state_its_target_returns(num_a
         return
     propose()
     assert len(draft_inputs) == 1
-    assert draft_inputs[0] is (aux[0] if num_aux else final_hidden)
+    starts_from_aux = method == "mtp" and num_aux == 1
+    assert draft_inputs[0] is (aux[0] if starts_from_aux else final_hidden)
 
 
 @pytest.mark.tpu_test
