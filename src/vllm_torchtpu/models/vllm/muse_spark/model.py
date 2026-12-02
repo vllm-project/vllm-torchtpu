@@ -561,6 +561,7 @@ class MuseModel(nn.Module):
 
 class _MuseModelComponents(nn.Module):
     language_model: MuseModel
+    # A tower whose modalities are all disabled is vLLM's StageMissingLayer.
     vision_tower: "NaViT"
     vision_projection: RowParallelLinear
     audio_tower: "AutoEncoder"

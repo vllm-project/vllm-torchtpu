@@ -116,7 +116,8 @@ class MuseVisionReplayMixin(SupportsEncoderCudaGraph):
         axis_keys: tuple[Hashable, ...] | None = None,
     ):
         vision = self.model.vision_tower
-        dtype = vision.positional_embedding_vlm.dtype
+        # The tower's dtype: the RoPE table stays FP32 whatever ``dtype`` is.
+        tower_dtype = vision.positional_embedding_vlm.dtype
         ds = vision.downsample_factor
         count = token_budget * ds**2
         # At most gh*gw/(min(window_h,window_w)*ds) + 1 windows per image.
@@ -126,8 +127,8 @@ class MuseVisionReplayMixin(SupportsEncoderCudaGraph):
         )
         patch_dim = vision.conv1_linear.input_size
         values = {
-            "patches": torch.zeros(count, patch_dim, device=device, dtype=dtype),
-            "positions": torch.zeros(count, 2, device=device, dtype=dtype),
+            "patches": torch.zeros(count, patch_dim, device=device, dtype=tower_dtype),
+            "positions": torch.zeros(count, 2, device=device, dtype=tower_dtype),
             "frequencies": torch.zeros(
                 count, vision.rope_dim // 2, 2, device=device, dtype=vision.rope_dtype
             ),

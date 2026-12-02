@@ -54,6 +54,7 @@ LAUNCH_TIMEOUT_SECONDS = 480
 def _check(rank: int) -> dict[str, object]:
     from torch import nn
     from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.distributed import parallel_state
     from vllm.distributed.parallel_state import initialize_model_parallel
     from vllm.model_executor.models.vision import get_load_balance_assignment
     from vllm.models.muse_spark.common import vision as upstream_vision
@@ -96,6 +97,15 @@ def _check(rank: int) -> dict[str, object]:
     _, rank_images, rank_tokens = get_load_balance_assignment(counts, WORLD_SIZE)
     images = [image.to("tpu") for image in images]
 
+    group = parallel_state.get_tp_group()
+    gathers = []
+    all_gather = group.all_gather
+
+    def record(x, dim=-1):
+        gathers.append(list(x.shape))
+        return all_gather(x, dim=dim)
+
+    group.all_gather = record
     with torch.inference_mode():
         expected = [tower([image]).cpu() for image in images]
         actual = model._run_dp_sharded_navit(images).cpu()
@@ -105,6 +115,7 @@ def _check(rank: int) -> dict[str, object]:
         "rank_images": rank_images,
         "rank_tokens": rank_tokens,
         "shape": list(actual.shape),
+        "gathers": gathers,
         "max_abs_diff": [
             float((got.float() - want.float()).abs().max())
             for got, want in zip(actual.split(counts), expected, strict=True)
@@ -135,6 +146,8 @@ def test_dp_sharded_navit_gathers_every_rank_in_input_order(tmp_path: Path) -> N
         assert check["rank_images"] == [1, 1, 1, 0, 0, 0, 0, 0], result
         assert check["rank_tokens"] == [12, 8, 4, 0, 0, 0, 0, 0], result
         assert check["shape"][0] == 24, result
+        # One all-gather of every rank's output padded to the largest (12).
+        assert [rows for rows, _ in check["gathers"]] == [12], result
         assert check["max_abs_diff"] == [0.0, 0.0, 0.0], result
 
 

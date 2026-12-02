@@ -13,6 +13,7 @@
 # limitations under the License.
 """Numerical contracts that can silently corrupt Muse text generation."""
 
+import importlib
 import math
 from types import SimpleNamespace
 
@@ -90,8 +91,6 @@ def decode_expert_weight(parts: dict[str, torch.Tensor], name: str) -> torch.Ten
 )
 def test_architectures_register_the_tpu_models(arch, module):
     """Both architectures load the TPU classes instead of upstream's."""
-    import importlib
-
     from vllm.model_executor.models import ModelRegistry
 
     from vllm_torchtpu.models.vllm import register_models
