@@ -48,6 +48,7 @@ from vllm_torchtpu.megakernel.models.qwen38 import Qwen38Geometry
 from vllm_torchtpu.megakernel.ops import FP8
 from vllm_torchtpu.megakernel.spec import ModelSpec
 
+from .qwen38_draft_vocab import draft_vocab_rows
 from .qwen38_weights import _hc_mix_operands, _lin_in, _shared, kn
 from .weight_collector import get_routed_experts, pack_expert_views_layer
 
@@ -200,27 +201,16 @@ def draft_vocab_row(vocab_ids: np.ndarray, R: int) -> torch.Tensor:
     return torch.from_numpy(mine.astype(np.float32))
 
 
-def _draft_vocab_columns(lm: Any, H: int, vocab_ids: np.ndarray, R: int,
-                         piece: int = 4096) -> torch.Tensor:
-    """`[H, n]` BF16 lm_head columns of this rank's draft-vocabulary slice (`n =
-    len(vocab_ids) // R`), gathered from the vocab-parallel shards `piece` rows at a
-    time, not the whole head at once. Every rank runs the same device ops at the same
-    shapes (only index values differ): the ranks' eager programs must not diverge."""
+def _draft_vocab_columns(
+    lm: Any, H: int, vocab_ids: np.ndarray, R: int
+) -> torch.Tensor:
+    """`[H, n]` BF16 lm_head columns of this rank's draft-vocabulary slice."""
     from vllm.distributed.parallel_state import get_tp_group
 
     shard = int(lm.weight.shape[0])  # vocab rows per rank (contiguous, rank order)
     rows = kn(lm, H, shard).t()  # [shard, H]
-    mine = vocab_ids.reshape(R, -1)[get_tp_group().rank_in_group].astype(np.int64)
-    owner, local = mine // shard, mine % shard
-    out = rows.new_zeros((len(mine), H))
-    for p0 in range(0, shard, piece):
-        p1 = min(shard, p0 + piece)
-        got = _gather_ranks(rows[p0:p1])  # rank r's rows p0..p1 at r * (p1 - p0)
-        inside = (local >= p0) & (local < p1)
-        src = np.where(inside, owner * (p1 - p0) + local - p0, 0)
-        pick = got[torch.from_numpy(src).to(out.device)]
-        out = torch.where(torch.from_numpy(inside).to(out.device)[:, None], pick, out)
-    return out.t()
+    me = get_tp_group().rank_in_group
+    return draft_vocab_rows(rows, vocab_ids, R, me, _gather_ranks).t()
 
 
 def _gather_ranks(t: torch.Tensor) -> torch.Tensor:
