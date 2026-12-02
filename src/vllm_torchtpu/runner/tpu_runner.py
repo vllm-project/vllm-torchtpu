@@ -188,6 +188,7 @@ from vllm_torchtpu.runner import (
     greedy_top_tokens,
     prompt_logprobs,
     routed_experts,
+    sampling_copies,
     spec_boundary_state,
     spec_seed_rows,
     thinking_budget_tracker,
@@ -8627,6 +8628,7 @@ class TPUModelRunner(GPUModelRunner):
             self._precompile_pooler_subgraphs()
             self._precompile_mamba_rollback_helpers()
             self._precompile_spec_boundary_copies()
+            self._precompile_sampling_copies()
 
             # Precompile multimodal vision encoder graphs
             self.encoder_cudagraph_manager = maybe_create_mm_encoder_manager(
@@ -9105,6 +9107,20 @@ class TPUModelRunner(GPUModelRunner):
                     packed = torch.zeros(shape, dtype=torch.long).to(offsets.device)
                     _spec_seed_rows_compiled(offsets, packed, split, out_len)
                     out_len *= 4
+
+    def _precompile_sampling_copies(self) -> None:
+        """With `SharedFeatures.sampling_copies_whole`, run InputBatch's
+        whole-buffer sampling refresh once per buffer, so its single shape
+        compiles here and not on the first served batch change. It copies the
+        CPU buffers' current values, exactly what the next refresh copies."""
+        if not model_features.current().sampling_copies_whole:
+            return
+        pairs = sampling_copies.warm_pairs(self.input_batch)
+        with self._precompile_timed("whole sampling-buffer copies"):
+            for dev, cpu in pairs:
+                synchronize_tensors(
+                    sampling_copies.copy_slice_whole(cpu, dev, dev.shape[0])
+                )
 
     def _precompile_spec_boundary_copies(self) -> None:
         """Run the boundary copies at every entries shape
@@ -10236,6 +10252,52 @@ class TPUModelRunner(GPUModelRunner):
 
         Padding rows get temperature 1, top_k 0 (no cutoff) and top_p 1.
         """
+        if model_features.current().sampling_params_memo:
+            # The result is a function of these arguments and the requests'
+            # host sampling values only: while those bytes repeat (steady
+            # decode), hand back the previous step's device tensors without
+            # the ~10 CPU tensor ops and three uploads below.
+            ib = self.input_batch
+            s, e = cur_start_idx, cur_end_idx
+            slot = (s, e, padded_num_reqs, dtype, str(device))
+            values = (
+                ib.temperature_cpu[s:e].tobytes(),
+                ib.top_k_cpu[s:e].tobytes(),
+                ib.top_p_cpu[s:e].tobytes(),
+            )
+            memo = self.__dict__.setdefault("_sampling_params_memo", {})
+            hit = memo.get(slot)
+            if hit is not None and hit[0] == values:
+                return hit[1]
+            # The memo keeps these tensors for later steps, so the uploads
+            # must not read the CPU temporaries after they are freed.
+            out = self._padded_sampling_params_uncached(
+                cur_start_idx,
+                cur_end_idx,
+                padded_num_reqs,
+                dtype,
+                device,
+                non_blocking=False,
+            )
+            if len(memo) > 16:
+                memo.clear()
+            memo[slot] = (values, out)
+            return out
+        return self._padded_sampling_params_uncached(
+            cur_start_idx, cur_end_idx, padded_num_reqs, dtype, device
+        )
+
+    def _padded_sampling_params_uncached(
+        self,
+        cur_start_idx: int,
+        cur_end_idx: int,
+        padded_num_reqs: int,
+        dtype: torch.dtype,
+        device: torch.device,
+        non_blocking: bool = True,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """`_padded_sampling_params` without the memo. `non_blocking=False`
+        uploads with blocking copies (the reuse uploads always block)."""
         # Stage [padded_num_reqs] on CPU with neutral padding, then use one
         # fixed-shape H2D copy per tensor to keep decode shape-stable.
         num_active_reqs = cur_end_idx - cur_start_idx
@@ -10288,9 +10350,9 @@ class TPUModelRunner(GPUModelRunner):
                 ),
             )
         return (
-            temps_cpu.unsqueeze(1).to(device, non_blocking=True),
-            top_k_cpu.unsqueeze(1).to(device, non_blocking=True),
-            top_p_cpu.unsqueeze(1).to(device, non_blocking=True),
+            temps_cpu.unsqueeze(1).to(device, non_blocking=non_blocking),
+            top_k_cpu.unsqueeze(1).to(device, non_blocking=non_blocking),
+            top_p_cpu.unsqueeze(1).to(device, non_blocking=non_blocking),
         )
 
     def _topk_candidate_blocks(self) -> int:
@@ -10310,7 +10372,31 @@ class TPUModelRunner(GPUModelRunner):
         cur_end_idx: int,
         grammar_output: object | None,
     ) -> int:
-        """`select_topk_candidates` for this chunk's requests."""
+        """`select_topk_candidates` for this chunk's requests; with
+        `SharedFeatures.sampling_params_memo`, its result memoized on the
+        bytes of the requests' top-k."""
+        if model_features.current().sampling_params_memo and grammar_output is None:
+            num_blocks = self._topk_candidate_blocks()
+            if num_blocks == 0:
+                return 0
+            raw = self.input_batch.top_k_cpu[cur_start_idx:cur_end_idx]
+            key = (num_blocks, raw.tobytes())
+            hit = self.__dict__.get("_topk_candidates_memo")
+            if hit is not None and hit[0] == key:
+                return hit[1]
+            result = select_topk_candidates(
+                self.input_batch.top_k_cpu_tensor[cur_start_idx:cur_end_idx],
+                num_blocks,
+                False,
+            )
+            self._topk_candidates_memo = (key, result)
+            if result:
+                logger.info_once(
+                    "Sampler top-k filters vocab to %d candidate blocks of %d logits.",
+                    num_blocks,
+                    CANDIDATE_BLOCK,
+                )
+            return result
         num_blocks = select_topk_candidates(
             self.input_batch.top_k_cpu_tensor[cur_start_idx:cur_end_idx],
             self._topk_candidate_blocks(),
