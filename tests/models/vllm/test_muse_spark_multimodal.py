@@ -238,12 +238,20 @@ def _replay_manager(model, monkeypatch, dtype):
 def test_init_builds_towers_in_model_dtype_without_global_precision(
     build_omni, cudagraph_mm_encoder
 ):
+    """The towers build in the model dtype, the audio encoder sharded across TP
+    ranks like NaViT, and the global matmul precision stays unchanged."""
+    from vllm.model_executor.layers.linear import LinearBase
+
     precision = torch.get_float32_matmul_precision()
     omni = build_omni(_omni_vllm_config(cudagraph_mm_encoder=cudagraph_mm_encoder))
 
     assert torch.get_float32_matmul_precision() == precision
     assert {p.dtype for p in omni.model.vision_tower.parameters()} == {torch.bfloat16}
     assert omni.model.vision_projection.weight.dtype == torch.bfloat16
+    audio_linears = [
+        m for m in omni.model.audio_tower.modules() if isinstance(m, LinearBase)
+    ]
+    assert audio_linears and not any(m.disable_tp for m in audio_linears)
 
 
 @pytest.mark.parametrize(("audio", "compiles"), [(1, 1), (0, 0)])

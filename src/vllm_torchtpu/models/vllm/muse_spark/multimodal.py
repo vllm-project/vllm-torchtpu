@@ -217,6 +217,8 @@ class MuseSparkForConditionalGeneration(
                         mlp_ratio=audio_config.mlp_ratio,
                         norm_eps=audio_config.rms_norm_eps,
                         prefix=maybe_prefix(prefix, "model.audio_tower"),
+                        # Upstream replicates the encoder on every TP rank.
+                        disable_tp=False,
                     )
                 if audio_limit and vllm_config.compilation_config.compile_mm_encoder:
                     # Waveforms arrive padded to static buckets (audio.py).
