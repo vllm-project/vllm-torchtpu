@@ -372,6 +372,8 @@ if TYPE_CHECKING:
     VLLM_TPU_PREFILL_CADENCE_MAX_WAIT_S: float = 10.0
     VLLM_TPU_PREFILL_COALESCE_TOKENS: int = 0
     VLLM_TPU_PREFILL_COALESCE_MAX_WAIT_S: float = 0.5
+    VLLM_TPU_STEP_MIX_LOG: int = 0
+    VLLM_TPU_STEP_MIX_TAIL_TOKENS: int = 1024
     VLLM_TPU_SIBLING_HOLD: bool = False
     VLLM_TPU_SIBLING_HOLD_MAX_S: float = 4.0
     TPU_MINIMAX_M3_DCP_MERGE_A2A_MAX_TOKENS: int = 0
@@ -2593,6 +2595,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # pending prompt arrived this many seconds ago.
     "VLLM_TPU_PREFILL_COALESCE_MAX_WAIT_S": env_nonnegative_float(
         "VLLM_TPU_PREFILL_COALESCE_MAX_WAIT_S", 0.5
+    ),
+    # PrefillSpacingScheduler: host log of each step's prefill mix (engine core,
+    # nothing traced). Steps scheduling at least this many tokens with a
+    # prefill chunk log one STEP_MIX line: prefill requests, their summed
+    # context after the step (what a head-parallel MSA step exchanges), the
+    # part of it an earlier logged step of the same request already covered
+    # (repeat), the prefix-cache hits of first chunks, and the tails (chunks
+    # under VLLM_TPU_STEP_MIX_TAIL_TOKENS rows); a STEP_MIX_SUMMARY every 200
+    # logged steps. 0 (default) turns it off.
+    "VLLM_TPU_STEP_MIX_LOG": env_nonnegative_int("VLLM_TPU_STEP_MIX_LOG", 0),
+    # With VLLM_TPU_STEP_MIX_LOG: a prefill chunk of fewer rows is a tail.
+    "VLLM_TPU_STEP_MIX_TAIL_TOKENS": env_nonnegative_int(
+        "VLLM_TPU_STEP_MIX_TAIL_TOKENS", 1024
     ),
     # PrefixAwareScheduler (and PrefillSpacingScheduler): in-batch shared-prefix
     # dedupe. A fresh waiting request whose next uncached KV block is a prompt
