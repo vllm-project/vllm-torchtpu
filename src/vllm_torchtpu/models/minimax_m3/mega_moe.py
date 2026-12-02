@@ -115,8 +115,10 @@ def _jax_body(n, statics):
              rx_table, w13, w2, w13s, w2s, start, tpd_w, tpd_s):
         del rx_table, w13, w2, w13s, w2s, start  # the served path's EP operands (graph input order)
         nw = norm_w.astype(jnp.float32) + (1.0 if plus_one else 0.0)
+        # is_padding is the step's whole mask buffer (`_padding`): its rows here.
+        valid = jnp.logical_not(is_padding.reshape(-1)[:x_attn.shape[0]])
         return mega_moe(x_attn, residual, nw, gate_w, bias, gu_w, gu_s, dn_w, dn_s, tpd_w, tpd_s, rank,
-                        jnp.logical_not(is_padding.reshape(-1)), n=n, topk=topk, routed_scale=routed_scale,
+                        valid, n=n, topk=topk, routed_scale=routed_scale,
                         eps=eps, bd2=bd2, gate_ek=gate_ek)
 
     return body
@@ -211,11 +213,19 @@ def _o_proj_partial(layer: Any):
 
 
 def _padding(num_tokens: int, device) -> torch.Tensor:
+    """The step's padding mask, at least `num_tokens` rows (the body takes
+    the first `num_tokens`).
+
+    The whole buffer goes to the op unsliced: a slice would be a graph node
+    ahead of the op, moving the buffer's first use (and so its place in the
+    split subgraph's input list) ahead of the norm weight, where the served
+    path first reads it after the correction bias. The traces of a compile
+    range then differ and shape_variants refuses the bucket hand-over."""
     from vllm_torchtpu.layers.adapter import token_padding
 
     state = token_padding._padding_state
     if state is not None and envs.TPU_MOE_NVFP4_SKIP_PADDED and envs.TPU_MOE_SKIP_PADDED_TOKENS:
-        return state.get_local_padding_mask(num_tokens)
+        return state.local_padding_mask
     return torch.zeros((num_tokens,), dtype=torch.bool, device=device)
 
 
