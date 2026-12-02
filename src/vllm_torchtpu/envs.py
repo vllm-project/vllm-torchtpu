@@ -179,6 +179,7 @@ if TYPE_CHECKING:
     VLLM_TPU_MK_STACKED_QSA_WRITES: bool = False
     VLLM_TPU_MK_COMPRESSED_UNIQUE_WRITE: bool = False
     VLLM_TPU_MK_ONE_CALL_QSA_WRITE: bool = False
+    VLLM_TPU_MK_WHOLE_RING_READ_CONCURRENT: bool = False
     VLLM_TPU_MK_HC_FP8: bool = False
     VLLM_TPU_MK_DENSE_FP8: bool = False
     VLLM_TPU_MK_ALLOW_FALLBACK: bool = False
@@ -1315,6 +1316,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # unique-pair writer's logic) and the ring rows + tags go out in one Pallas call
     # (`step_cache_write.write_step_cache`), phase after phase. Same pool bytes.
     "VLLM_TPU_MK_ONE_CALL_QSA_WRITE": env_bool("VLLM_TPU_MK_ONE_CALL_QSA_WRITE"),
+    # Whole-step batched QSA inputs: every layer's ring + tag rows are read with all
+    # DMAs in flight in one kernel step (`read_ring_and_tags_concurrent`) instead of
+    # VLLM_TPU_QSA_RING_DMA_BATCH-sized grid steps. Same bytes.
+    "VLLM_TPU_MK_WHOLE_RING_READ_CONCURRENT": env_bool(
+        "VLLM_TPU_MK_WHOLE_RING_READ_CONCURRENT"
+    ),
     # Whole-step megakernel: the target model's HC mix weights (layers 3..46, HC of
     # the mixer and the MoE) stream as FP8 E4M3 with per-output-column scales. The
     # draft (MTP) and the layers outside the whole-step kernel keep BF16 HC.

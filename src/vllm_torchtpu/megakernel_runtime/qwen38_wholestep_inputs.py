@@ -40,6 +40,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from vllm_torchtpu import envs
+from vllm_torchtpu.kernels.qwen4_exp.fused_kv_write import read_ring_and_tags_concurrent
 from vllm_torchtpu.kernels.qwen4_exp.pooled_qsa import compressed_kernel_pages
 from vllm_torchtpu.kernels.qwen4_exp.qsa_state import read_ring_and_tags
 
@@ -127,7 +128,9 @@ def _layer_batched_tables(pool, tables, slots, live, ctx, n_req, nreq, pages_per
     ids = ring_ids
     ids = jnp.pad(ids, ((0, 0), (0, nreq - ids.shape[1])))
     ids = jnp.where(live[None], ids, 0).reshape(-1)
-    raw = read_ring_and_tags(pool, ids, RING_ROWS * IDX_DIM, RING_ROWS * 2)
+    read = (read_ring_and_tags_concurrent if envs.VLLM_TPU_MK_WHOLE_RING_READ_CONCURRENT
+            else read_ring_and_tags)
+    raw = read(pool, ids, RING_ROWS * IDX_DIM, RING_ROWS * 2)
     ring = raw[0].reshape(len(tables), nreq, RING_ROWS, IDX_DIM)
     ring = jnp.where((ctx > 0)[None, :, None, None], ring, 0).astype(jnp.bfloat16)
     return mtab, cktab, ring.reshape(-1, RING_ROWS, IDX_DIM), raw

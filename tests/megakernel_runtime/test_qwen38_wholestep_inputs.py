@@ -239,6 +239,50 @@ def test_layer_batched_inputs_match_the_per_layer_loop(layer_major, monkeypatch)
             np.testing.assert_array_equal(a.view(np.uint8), b.view(np.uint8), err_msg=k)
 
 
+@pytest.mark.parametrize("n_req,nreq", [(3, 4), (16, 16)])
+def test_concurrent_ring_read_is_the_batched_read(n_req, nreq, monkeypatch):
+    """VLLM_TPU_MK_WHOLE_RING_READ_CONCURRENT: the batched inputs read the same ring and
+    tag rows with every DMA in flight (CPU, Pallas interpret): idle and fresh requests,
+    a partly filled bucket, 12 layers."""
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+
+    from vllm_torchtpu import envs
+
+    info = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
+    monkeypatch.setattr(pltpu, "get_tpu_info", lambda: info)
+    original = pl.pallas_call
+    monkeypatch.setattr(
+        pl, "pallas_call", lambda *a, **k: original(*a, **{**k, "interpret": True})
+    )
+    monkeypatch.setattr(envs, "VLLM_TPU_MK_WHOLE_BATCHED_INPUTS", True, raising=False)
+    rng = np.random.default_rng(n_req)
+    pool = jnp.asarray(rng.normal(0, 1, (256, 512, 1, 4, 256)), jnp.float8_e4m3fn)
+    T, L = 4, 12
+    tables = [
+        tuple(jnp.asarray(rng.integers(1, 250, size=(n_req, c)), jnp.int32)
+              for c in (1, 40, 6))
+        for _ in range(L)
+    ]
+    q_len = np.where(rng.random(n_req) < 0.25, 0, T)
+    starts = jnp.asarray(np.concatenate([[0], np.cumsum(q_len)]), jnp.int32)
+    context = jnp.asarray(np.where(rng.random(n_req) < 0.25, 0, rng.integers(1, 5000, n_req)),
+                          jnp.int32)
+    args = (pool, tables, [(o % 2, o % 6) for o in range(L)],
+            jnp.asarray(rng.standard_normal((8192, 128)), jnp.bfloat16),
+            jnp.arange(nreq * T, dtype=jnp.int32), starts, context)
+    kw = dict(M=nreq * T, T=T, pages_per_seq=64, max_groups=1024)
+    outs = {}
+    for flag in (False, True):
+        monkeypatch.setattr(envs, "VLLM_TPU_MK_WHOLE_RING_READ_CONCURRENT", flag)
+        d = qsa_step_inputs(*args, **kw)
+        outs[flag] = (d["qsa_ring"], *d["ring_raw"])
+    assert np.asarray(outs[False][1]).any(), "nothing read"
+    for a, b in zip(outs[False], outs[True], strict=True):
+        np.testing.assert_array_equal(np.asarray(a).view(np.uint8),
+                                      np.asarray(b).view(np.uint8))
+
+
 @pytest.mark.parametrize("n_blocks", [None, 50])
 def test_layer_batched_gdn_blocks_match_the_per_layer_loop(n_blocks, monkeypatch):
     """VLLM_TPU_MK_WHOLE_BATCHED_INPUTS: gdn_blocks' vmapped pass equals the per-layer
