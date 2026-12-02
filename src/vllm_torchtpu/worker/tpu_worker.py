@@ -991,6 +991,11 @@ class TPUWorker(WorkerBase):
             envs.freeze_reads()
             if self.rank == 0:
                 logger.info("VLLM_TPU_ENVS_FREEZE: env reads are kept after warmup")
+        if envs.VLLM_TPU_PY_SAMPLER_S > 0:
+            from vllm_torchtpu.runner import py_sampler
+
+            # Called on the step thread, which the sampler then watches.
+            py_sampler.start(self.rank)
         return CompilationTimes(language_model=compilation_time, encoder=0.0)
 
     def reload_kernels(self, modules: list[str] | None = None) -> dict:

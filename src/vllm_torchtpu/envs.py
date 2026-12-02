@@ -103,6 +103,7 @@ if TYPE_CHECKING:
     VLLM_TPU_MOST_MODEL_LEN: int | None = None
     TPU_GDN_CONV_QK_PAIR_LAYOUT: bool = False
     TPU_GDN_QKVZ_KERNEL_LAYOUT: bool = False
+    VLLM_TPU_GDN_WINDOW_LOG: bool = False
     TPU_ENABLE_GDN_DYNAMIC_TILING: bool = False
     TPU_GDN_PREFILL_CHECKPOINT: bool = True
     TPU_MOE_SKIP_PADDED_TOKENS: bool = False
@@ -268,6 +269,44 @@ if TYPE_CHECKING:
     VLLM_TPU_KV_COORD_GROUP_REPLAY: bool = False
     VLLM_TPU_PAW_SKIP_FULL: bool = False
     VLLM_TPU_SPLIT_DIRECT_CALL: bool = False
+    TPU_QWEN4_HC_UP_ROW_MAJOR: bool = False
+    VLLM_TPU_GC_AT_WAITS: bool = False
+    VLLM_TPU_GC_FREEZE: bool = False
+    VLLM_TPU_GC_UNTRACK_TOKEN_LISTS: bool = False
+    VLLM_TPU_GC_GEN2_THRESHOLD: int = 0
+    VLLM_TPU_GC_GEN2_PERIOD_S: float = 0.0
+    VLLM_TPU_GC_CENSUS: str = ""
+    VLLM_TPU_DRAFT_TOP_TOKENS: bool = False
+    VLLM_TPU_WARM_SPEC_LOGITS_LENGTHS: bool = True
+    VLLM_TPU_SERIALIZE_COPY_WAIT: bool = False
+    VLLM_TPU_PINNED_TOKEN_COPY: bool = False
+    VLLM_TPU_SAMPLING_PARAMS_REUSE: bool = False
+    VLLM_TPU_PY_SAMPLER_S: float = 0.0
+    VLLM_TPU_PY_SAMPLER_INTERVAL_MS: float = 1.0
+    VLLM_TPU_PY_SAMPLER_DELAY_S: float = 600.0
+    VLLM_TPU_STAGE_ENTRIES_CACHE: bool = False
+    VLLM_TPU_VERIFY_FUSED: bool = False
+    VLLM_TPU_VERIFY_FUSED_CHECK: int = 0
+    VLLM_TPU_VERIFY_FUSED_CHECK_FAULT: int = 0
+    VLLM_TPU_VERIFY_SHARD_TOPK: int = 0
+    VLLM_TPU_VERIFY_SHARD_CHECK: int = 0
+    VLLM_TPU_DRAFT_SEED_FUSED: bool = False
+    VLLM_TPU_DRAFT_SEED_DEVICE_INDICES: bool = False
+    VLLM_TPU_DEFER_PREV_RESULTS_WAIT: bool = False
+    VLLM_TPU_FUSED_ASYNC_DRAFT_SEED: bool = True
+    VLLM_TPU_FUSED_READ_OFFSET_UPDATE: bool = True
+    VLLM_TPU_BLOCK_TABLE_UPLOAD_REUSE: bool = False
+    VLLM_TPU_BLOCK_TABLE_STAGE_CHECK: int = 0
+    VLLM_TPU_STAGE_TIMING_ONLY_WITH_SINK: bool = False
+    VLLM_TPU_STAGED_WALK_CLASS_GATHER: bool = False
+    VLLM_TPU_WARMED_SUBSTITUTE_SOURCE: bool = False
+    VLLM_TPU_PROPOSE_DEVICE_CONSTANTS: bool = False
+    VLLM_TPU_MTP_DRAFT_ROWS: bool = False
+    VLLM_TPU_MTP_DRAFT_DECODE_ROWS: bool = False
+    VLLM_TPU_MTP_DRAFT_SKIP_INDEXER_WRITES: bool = False
+    VLLM_TPU_MTP_DRAFT_CHECK: int = 0
+    VLLM_TPU_MTP_DRAFT_PADDING_MASK: bool = False
+    VLLM_TPU_PRECOMPILE_ROTATE_SPEC_VERIFY: bool = False
 
 
 def env_with_choices(
@@ -576,6 +615,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # block boundary. Set it to the same value on every rank and PP stage: the
     # scheduler requires identical MambaSpecs.
     "TPU_GDN_PREFILL_CHECKPOINT": env_bool("TPU_GDN_PREFILL_CHECKPOINT", default=True),
+    # Pooled GDN verify window log: keep the state after verify window position
+    # 0 in checkpoint block 0 and the operands of draft positions 1..K in that
+    # block's spare rows, instead of one full state per window position.
+    "VLLM_TPU_GDN_WINDOW_LOG": env_bool("VLLM_TPU_GDN_WINDOW_LOG", default=False),
     # Register the DeepSeek-V4 / V4.1 tokenizers that honor continue_final_message.
     # Off by default so tokenizer behavior matches stock vLLM; set it to 1 for
     # evals that use prefilled assistant turns (e.g. the DSv4 benchmark configs).
@@ -1710,6 +1753,156 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # pieces' forward directly when no nn.Module hook could run
     # (compilation/split_direct_call.py).
     "VLLM_TPU_SPLIT_DIRECT_CALL": env_bool("VLLM_TPU_SPLIT_DIRECT_CALL"),
+    # Materialize each hyper-connection's input_mix_weight_up with a row-major
+    # ({1,0}) device layout at load (runner/utils.py).
+    "TPU_QWEN4_HC_UP_ROW_MAJOR": env_bool("TPU_QWEN4_HC_UP_ROW_MAJOR", default=False),
+    # Engine core and workers: run due garbage collections while the main
+    # thread waits on a message queue or a token copy (runner/gc_at_waits.py).
+    # Host-only.
+    "VLLM_TPU_GC_AT_WAITS": env_bool("VLLM_TPU_GC_AT_WAITS", default=False),
+    # Engine core: gc.freeze() once the engine core is built, before the busy
+    # loop (runner/gc_at_waits.py). Host-only.
+    "VLLM_TPU_GC_FREEZE": env_bool("VLLM_TPU_GC_FREEZE", default=False),
+    # Engine core: untrack a request's prompt and all-token lists when the
+    # Request is built. Host-only.
+    "VLLM_TPU_GC_UNTRACK_TOKEN_LISTS": env_bool(
+        "VLLM_TPU_GC_UNTRACK_TOKEN_LISTS", default=False
+    ),
+    # Engine core: generation-2 threshold set with the freeze; 0 keeps
+    # CPython's. Host-only.
+    "VLLM_TPU_GC_GEN2_THRESHOLD": env_nonnegative_int("VLLM_TPU_GC_GEN2_THRESHOLD", 0),
+    # Engine core: seconds between generation-2 collections run at a
+    # message-queue wait; 0 leaves generation 2 to CPython. Host-only.
+    "VLLM_TPU_GC_GEN2_PERIOD_S": env_float("VLLM_TPU_GC_GEN2_PERIOD_S", 0.0),
+    # Engine core: held-request counts separated by colons or commas
+    # ("0:60:90:120"); the first wait at or above each logs a census of the
+    # tracked heap and the length of one generation-2 pass. "" is off.
+    # Host-only.
+    "VLLM_TPU_GC_CENSUS": env_str("VLLM_TPU_GC_CENSUS", ""),
+    # Greedy draft tokens come from the vocabulary-parallel argmax
+    # (runner/greedy_top_tokens.py) without gathering full draft logits.
+    "VLLM_TPU_DRAFT_TOP_TOKENS": env_bool("VLLM_TPU_DRAFT_TOP_TOKENS", default=False),
+    # Precompile compute_selected_logits under no_grad and at spec-verify
+    # logits lengths (num_tokens_paddings up to max_num_reqs * (K + 1)).
+    "VLLM_TPU_WARM_SPEC_LOGITS_LENGTHS": env_bool(
+        "VLLM_TPU_WARM_SPEC_LOGITS_LENGTHS", default=True
+    ),
+    # Let only one thread synchronize a sampled-token copy at a time.
+    "VLLM_TPU_SERIALIZE_COPY_WAIT": env_bool(
+        "VLLM_TPU_SERIALIZE_COPY_WAIT", default=False
+    ),
+    # Copy sampled tokens into reused pinned host buffers instead of a fresh
+    # pageable tensor every step (runner/tpu_runner_async_output.py).
+    "VLLM_TPU_PINNED_TOKEN_COPY": env_bool("VLLM_TPU_PINNED_TOKEN_COPY", default=False),
+    # Reuse padded per-request temperature / top-k / top-p uploads while their
+    # values repeat (tpu_runner._build_padded_sampling_params).
+    "VLLM_TPU_SAMPLING_PARAMS_REUSE": env_bool(
+        "VLLM_TPU_SAMPLING_PARAMS_REUSE", default=False
+    ),
+    # Sample the step thread's Python stack for N seconds (runner/py_sampler.py).
+    "VLLM_TPU_PY_SAMPLER_S": env_float("VLLM_TPU_PY_SAMPLER_S", 0.0),
+    # Sampling interval in milliseconds for runner/py_sampler.py.
+    "VLLM_TPU_PY_SAMPLER_INTERVAL_MS": env_float(
+        "VLLM_TPU_PY_SAMPLER_INTERVAL_MS", 1.0
+    ),
+    # Delay in seconds after warmup before runner/py_sampler.py begins sampling.
+    "VLLM_TPU_PY_SAMPLER_DELAY_S": env_float("VLLM_TPU_PY_SAMPLER_DELAY_S", 600.0),
+    # Cache the per-group (block table, width) list built by the staged
+    # metadata walk instead of re-walking every KV cache group each step.
+    "VLLM_TPU_STAGE_ENTRIES_CACHE": env_bool(
+        "VLLM_TPU_STAGE_ENTRIES_CACHE", default=False
+    ),
+    # Non-greedy spec verify as one program (tpu_runner._verify_fused_impl).
+    "VLLM_TPU_VERIFY_FUSED": env_bool("VLLM_TPU_VERIFY_FUSED", default=False),
+    # Compare fused verify and draft seed with the separate programs for the
+    # first N chunks.
+    "VLLM_TPU_VERIFY_FUSED_CHECK": env_nonnegative_int(
+        "VLLM_TPU_VERIFY_FUSED_CHECK", 0
+    ),
+    # Number of initial fused-verify checks to perturb as a positive control.
+    "VLLM_TPU_VERIFY_FUSED_CHECK_FAULT": env_nonnegative_int(
+        "VLLM_TPU_VERIFY_FUSED_CHECK_FAULT", 0
+    ),
+    # Spec verify on vocabulary-shard candidates (runner/vocab_shard_verify.py).
+    # 0 = off.
+    "VLLM_TPU_VERIFY_SHARD_TOPK": env_nonnegative_int("VLLM_TPU_VERIFY_SHARD_TOPK", 0),
+    # With VLLM_TPU_VERIFY_SHARD_TOPK: also gather full logits and compare for
+    # the first N candidate chunks.
+    "VLLM_TPU_VERIFY_SHARD_CHECK": env_nonnegative_int(
+        "VLLM_TPU_VERIFY_SHARD_CHECK", 0
+    ),
+    # Async draft seed + input shift/scatter + gather pad as one program
+    # (eagle3._async_seed_inputs_impl).
+    "VLLM_TPU_DRAFT_SEED_FUSED": env_bool("VLLM_TPU_DRAFT_SEED_FUSED", default=False),
+    # Build int64 seed/gather index vectors on-device from int32 H2D uploads.
+    "VLLM_TPU_DRAFT_SEED_DEVICE_INDICES": env_bool(
+        "VLLM_TPU_DRAFT_SEED_DEVICE_INDICES", default=False
+    ),
+    # Async scheduling: wait for the previous step's sampled-token copy after
+    # launching this step's draft rather than before it (sample_tokens).
+    "VLLM_TPU_DEFER_PREV_RESULTS_WAIT": env_bool(
+        "VLLM_TPU_DEFER_PREV_RESULTS_WAIT", default=False
+    ),
+    # Async spec decode: derive the draft seed from the rejection-sampler
+    # output in one compiled program per request-padding bucket.
+    "VLLM_TPU_FUSED_ASYNC_DRAFT_SEED": env_bool(
+        "VLLM_TPU_FUSED_ASYNC_DRAFT_SEED", default=True
+    ),
+    # Spec decode on hybrid models: scatter post-verify mamba read offsets of
+    # all groups in one compiled program.
+    "VLLM_TPU_FUSED_READ_OFFSET_UPDATE": env_bool(
+        "VLLM_TPU_FUSED_READ_OFFSET_UPDATE", default=True
+    ),
+    # Metadata walk: reuse the previous step's staged block-table upload when
+    # its geometry and contents are unchanged.
+    "VLLM_TPU_BLOCK_TABLE_UPLOAD_REUSE": env_bool(
+        "VLLM_TPU_BLOCK_TABLE_UPLOAD_REUSE", default=False
+    ),
+    # Debug: read back the previous staged block-table upload and compare with
+    # its host source; logs every N checks (0: off). Host-only.
+    "VLLM_TPU_BLOCK_TABLE_STAGE_CHECK": env_nonnegative_int(
+        "VLLM_TPU_BLOCK_TABLE_STAGE_CHECK", 0
+    ),
+    # Record stage-timing device events only when a KV connector consumes them.
+    "VLLM_TPU_STAGE_TIMING_ONLY_WITH_SINK": env_bool(
+        "VLLM_TPU_STAGE_TIMING_ONLY_WITH_SINK", default=False
+    ),
+    # Staged walk: one gather per mamba geometry class instead of per group.
+    "VLLM_TPU_STAGED_WALK_CLASS_GATHER": env_bool(
+        "VLLM_TPU_STAGED_WALK_CLASS_GATHER", default=False
+    ),
+    # Async substitution: pad next_tokens to a precompiled source length.
+    "VLLM_TPU_WARMED_SUBSTITUTE_SOURCE": env_bool(
+        "VLLM_TPU_WARMED_SUBSTITUTE_SOURCE", default=False
+    ),
+    # MTP propose: upload per-request-count constants once and reuse them.
+    "VLLM_TPU_PROPOSE_DEVICE_CONSTANTS": env_bool(
+        "VLLM_TPU_PROPOSE_DEVICE_CONSTANTS", default=False
+    ),
+    # MTP draft step 0 on a draft declaring `supports_draft_rows`: evaluate
+    # only at each request's last token.
+    "VLLM_TPU_MTP_DRAFT_ROWS": env_bool("VLLM_TPU_MTP_DRAFT_ROWS", default=False),
+    # With VLLM_TPU_MTP_DRAFT_ROWS: run a decode-row step-0 program when
+    # request count fits within decode_rows_count(T, K + 1).
+    "VLLM_TPU_MTP_DRAFT_DECODE_ROWS": env_bool(
+        "VLLM_TPU_MTP_DRAFT_DECODE_ROWS", default=False
+    ),
+    # MTP draft attending shared selection: skip indexer cache writes in draft.
+    "VLLM_TPU_MTP_DRAFT_SKIP_INDEXER_WRITES": env_bool(
+        "VLLM_TPU_MTP_DRAFT_SKIP_INDEXER_WRITES", default=False
+    ),
+    # Check mode for draft-rows / skip-indexer-writes for the first N proposes.
+    "VLLM_TPU_MTP_DRAFT_CHECK": env_nonnegative_int("VLLM_TPU_MTP_DRAFT_CHECK", 0),
+    # With TPU_MOE_SKIP_PADDED_TOKENS: write the MoE padding mask for draft
+    # row-evaluated forwards before launching them.
+    "VLLM_TPU_MTP_DRAFT_PADDING_MASK": env_bool(
+        "VLLM_TPU_MTP_DRAFT_PADDING_MASK", default=False
+    ),
+    # Rotate the rejection-sampler precompile sweep by local rank to reduce
+    # duplicate compiles across ranks on the same host.
+    "VLLM_TPU_PRECOMPILE_ROTATE_SPEC_VERIFY": env_bool(
+        "VLLM_TPU_PRECOMPILE_ROTATE_SPEC_VERIFY", default=False
+    ),
 }
 
 

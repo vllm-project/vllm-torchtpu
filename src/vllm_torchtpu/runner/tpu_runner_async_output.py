@@ -11,7 +11,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-from dataclasses import dataclass
+import threading
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -23,6 +24,9 @@ from vllm.v1.outputs import (
     LogprobsTensors,
     ModelRunnerOutput,
 )
+
+from vllm_torchtpu import envs
+from vllm_torchtpu.runner import gc_at_waits
 
 if TYPE_CHECKING:
     from vllm_torchtpu.runner.routed_experts import PendingRoutedExperts
@@ -89,6 +93,37 @@ def logprobs_lists(
     return LogprobsTensors.cat(parts).tolists(cu_num_generated_tokens)
 
 
+# VLLM_TPU_PINNED_TOKEN_COPY: per (shape, dtype) a ring of preallocated pinned
+# host buffers the sampled tokens are copied into, instead of a fresh pageable
+# tensor whose pages the driver would have to pin and map on every step. A
+# buffer is reused after _PINNED_RING steps; `sampled_token_ids_cpu` copies out
+# of it at wait time, well within that window.
+_PINNED_RING = 8
+
+
+@dataclass
+class _PinnedRing:
+    buffers: list[torch.Tensor] = field(default_factory=list)
+    turn: int = 0
+
+
+_pinned: dict[tuple[tuple[int, ...], torch.dtype], _PinnedRing] = {}
+
+
+def _pinned_buffer(like: torch.Tensor) -> torch.Tensor:
+    key = (tuple(like.shape), like.dtype)
+    entry = _pinned.get(key)
+    if entry is None:
+        entry = _pinned[key] = _PinnedRing()
+    if len(entry.buffers) < _PINNED_RING:
+        entry.buffers.append(torch.empty(like.shape, dtype=like.dtype, pin_memory=True))
+        out = entry.buffers[-1]
+    else:
+        out = entry.buffers[entry.turn % _PINNED_RING]
+    entry.turn += 1
+    return out
+
+
 @dataclass
 class AsyncTPUCopyState:
     """Async D2H copy state for sampled tokens.
@@ -111,6 +146,14 @@ class AsyncTPUCopyState:
     logprobs: list[LogprobsChunk] | None = None
     # Device sources of `logprobs`, kept alive until the copy lands.
     _logprobs_tpu: list[LogprobsTensors] | None = None
+    # The chunks live in reused pinned buffers (VLLM_TPU_PINNED_TOKEN_COPY).
+    pinned: bool = False
+    # VLLM_TPU_SERIALIZE_COPY_WAIT: the worker's async-output thread
+    # (get_output) and its main thread (the deferred previous-results wait)
+    # can wait on the same state at once; the lock lets only one synchronize.
+    _wait_lock: threading.Lock = field(
+        default_factory=threading.Lock, repr=False, compare=False
+    )
 
     @classmethod
     def from_device_chunks(
@@ -120,7 +163,13 @@ class AsyncTPUCopyState:
         logprobs: list[LogprobsChunk] | None = None,
     ) -> "AsyncTPUCopyState":
         assert len(chunks_tpu) == len(chunk_real_lens) and len(chunks_tpu) > 0
-        chunks_cpu = [t.to("cpu", non_blocking=True) for t in chunks_tpu]
+        pinned = envs.VLLM_TPU_PINNED_TOKEN_COPY
+        if pinned:
+            chunks_cpu = [
+                _pinned_buffer(t).copy_(t, non_blocking=True) for t in chunks_tpu
+            ]
+        else:
+            chunks_cpu = [t.to("cpu", non_blocking=True) for t in chunks_tpu]
         logprobs_tpu = None
         if logprobs:
             # get_output takes request i's logprobs rows from the chunk that
@@ -140,6 +189,7 @@ class AsyncTPUCopyState:
             chunk_real_lens=chunk_real_lens,
             copy_ready_event=copy_ready_event,
             chunks_tpu=chunks_tpu,
+            pinned=pinned,
             logprobs=logprobs or None,
             _logprobs_tpu=logprobs_tpu,
         )
@@ -156,6 +206,16 @@ class AsyncTPUCopyState:
     def wait(self) -> None:
         if self.completed:
             return
+        if not envs.VLLM_TPU_SERIALIZE_COPY_WAIT:
+            self._wait()
+            return
+        with self._wait_lock:
+            if not self.completed:
+                self._wait()
+
+    def _wait(self) -> None:
+        if gc_at_waits.ENABLED and gc_at_waits.event_pending(self.copy_ready_event):
+            gc_at_waits.collect_due()
         self.copy_ready_event.synchronize()
         self.chunks_tpu = None
         self._logprobs_tpu = None
@@ -171,7 +231,10 @@ class AsyncTPUCopyState:
         if self._sampled_token_ids_cpu is None:
             trimmed = [t[:n] for t, n in zip(self.chunks_cpu, self.chunk_real_lens)]
             if len(trimmed) == 1:
-                self._sampled_token_ids_cpu = trimmed[0]
+                # Pinned buffers are reused: copy the tokens out of the ring.
+                self._sampled_token_ids_cpu = (
+                    trimmed[0].clone() if self.pinned else trimmed[0]
+                )
             else:
                 self._sampled_token_ids_cpu = torch.cat(trimmed, dim=0)
         return self._sampled_token_ids_cpu
@@ -194,6 +257,10 @@ class AsyncPreResults:
     # it does not count proposals for the next step. Bootstrap/non-spec: 0 or
     # absent entry (None for an entirely non-spec result).
     num_draft_per_req: dict[int, int] | None = None
+    # Input chunks of this step. `req_id_to_index_copy` positions count the
+    # padded rows of earlier chunks; `num_draft_per_req` keys and the sampled
+    # copy's rows agree with them only for a single chunk.
+    num_chunks: int = 1
 
     def wait_for_copy(self) -> torch.Tensor | None:
         if self.copy_state is None:

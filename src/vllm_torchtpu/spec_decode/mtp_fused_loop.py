@@ -30,13 +30,16 @@ This lives outside eagle3.py because that module uses postponed annotations,
 which ``support_torch_compile`` cannot read.
 """
 
-from typing import Any, Protocol
+import inspect
+from typing import Any, Protocol, cast
 
 import torch
 from torch import nn
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
 from vllm.sequence import IntermediateTensors
+
+from vllm_torchtpu.runner import greedy_top_tokens
 
 
 class MtpDraftModel(Protocol):
@@ -56,12 +59,16 @@ class _MtpFusedLoop(nn.Module):
         prefix: str = "",
         mtp: MtpDraftModel,
         num_steps: int,
+        top_tokens: bool = False,
     ) -> None:
         super().__init__()
         # Own compile-cache folder, as in MtpLoopStepModel.
         self.prefix = prefix
         self.mtp = mtp
         self.num_steps = num_steps
+        # VLLM_TPU_DRAFT_TOP_TOKENS: each step's token is the vocabulary-parallel
+        # argmax of the MTP module's own LM head.
+        self.top_tokens = top_tokens
 
     def forward(
         self,
@@ -95,11 +102,39 @@ class _MtpFusedLoop(nn.Module):
                 last_hidden, hidden_states = out
             else:
                 last_hidden = hidden_states = out
-            input_ids = (
-                self.mtp.compute_logits(last_hidden).argmax(dim=-1).to(torch.int32)
-            )
+            if self.top_tokens:
+                input_ids = greedy_top_tokens.top_token_ids(
+                    cast(nn.Module, self.mtp), last_hidden
+                )
+            else:
+                input_ids = (
+                    self.mtp.compute_logits(last_hidden).argmax(dim=-1).to(torch.int32)
+                )
             tokens.append(input_ids)
         return tuple(tokens)
+
+
+class _MtpCheckFusedLoop(_MtpFusedLoop):
+    """The VLLM_TPU_MTP_DRAFT_CHECK reference copy. Its own ``forward``
+    gives it its own AOT artifact key (the forward's qualified name)."""
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        seq_lens: torch.Tensor,
+        intermediate_tensors: IntermediateTensors | None = None,
+        inputs_embeds: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, ...]:
+        return super().forward(
+            input_ids,
+            positions,
+            hidden_states,
+            seq_lens,
+            intermediate_tensors,
+            inputs_embeds,
+        )
 
 
 def build_mtp_fused_loop(
@@ -109,11 +144,25 @@ def build_mtp_fused_loop(
     mtp: MtpDraftModel,
     num_steps: int,
     dynamic_arg_dims: dict,
+    top_tokens: bool = False,
+    reference: bool = False,
 ) -> nn.Module:
     """Compile `_MtpFusedLoop` with the draft's own dynamic dims (Qwen3.5's
     MTP marks positions -1, DeepSeek's 0), so both programs specialise the
     token dimension the same way."""
-    cls = support_torch_compile(dynamic_arg_dims=dict(dynamic_arg_dims))(
-        type("MtpFusedLoop", (_MtpFusedLoop,), {})
+    # Keep only the draft dims the loop's forward takes: a draft-only
+    # argument (e.g. Qwen4ExpMTP's `draft_rows`) makes support_torch_compile
+    # reject the loop, which then silently falls back to per-step dispatch.
+    loop_args = inspect.signature(_MtpFusedLoop.forward).parameters
+    dims = {k: v for k, v in dict(dynamic_arg_dims).items() if k in loop_args}
+    base = _MtpCheckFusedLoop if reference else _MtpFusedLoop
+    cls = support_torch_compile(dynamic_arg_dims=dims)(
+        type("MtpFusedLoop", (base,), {})
     )
-    return cls(vllm_config=vllm_config, prefix=prefix, mtp=mtp, num_steps=num_steps)
+    return cls(
+        vllm_config=vllm_config,
+        prefix=prefix,
+        mtp=mtp,
+        num_steps=num_steps,
+        top_tokens=top_tokens,
+    )

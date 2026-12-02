@@ -251,6 +251,8 @@ def test_manifest_preserves_lifecycle_dependencies():
         "patch_kv_decode_fast_path",
         "patch_kv_load_pacing",
         "patch_prompt_token_array",
+        "patch_gc_at_waits",
+        "patch_engine_core_gc",
         "_patch_vllm_merge_multimodal_embeddings",
         "patch_zero_schedule_diag",
         "patch_kv_coord",

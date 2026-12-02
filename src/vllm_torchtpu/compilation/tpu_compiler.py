@@ -315,6 +315,27 @@ _TPU_COMPILE_ENV_IGNORED = {
     # with the venv prefix or mount path. get_libtpu_cache_key() already
     # identifies the loaded build without its path.
     "TPU_LIBRARY_PATH",
+    # Host-only GC, profiling, staging, copy-wait, and weight-load knobs:
+    # never affect compiled model graphs.
+    "VLLM_TPU_GC_AT_WAITS",
+    "VLLM_TPU_GC_FREEZE",
+    "VLLM_TPU_GC_UNTRACK_TOKEN_LISTS",
+    "VLLM_TPU_GC_GEN2_THRESHOLD",
+    "VLLM_TPU_GC_GEN2_PERIOD_S",
+    "VLLM_TPU_GC_CENSUS",
+    "VLLM_TPU_PY_SAMPLER_S",
+    "VLLM_TPU_PY_SAMPLER_INTERVAL_MS",
+    "VLLM_TPU_PY_SAMPLER_DELAY_S",
+    "VLLM_TPU_STAGE_TIMING_ONLY_WITH_SINK",
+    "VLLM_TPU_PINNED_TOKEN_COPY",
+    "VLLM_TPU_SERIALIZE_COPY_WAIT",
+    "VLLM_TPU_SAMPLING_PARAMS_REUSE",
+    "VLLM_TPU_DEFER_PREV_RESULTS_WAIT",
+    "VLLM_TPU_STAGE_ENTRIES_CACHE",
+    "VLLM_TPU_BLOCK_TABLE_UPLOAD_REUSE",
+    "VLLM_TPU_BLOCK_TABLE_STAGE_CHECK",
+    "VLLM_TPU_PROPOSE_DEVICE_CONSTANTS",
+    "VLLM_TPU_PRECOMPILE_ROTATE_SPEC_VERIFY",
 }
 
 _NATIVE_TPU_COMPILE_ENV_VARS = (
