@@ -537,13 +537,15 @@ def test_dp_sharded_navit_gathers_every_rank_in_input_order(build_omni, monkeypa
     model = _image_model(build_omni)
     images = [torch.randn(3, h, w) for h, w in ((8, 8), (12, 20), (4, 4), (8, 12))]
     expected = model.model.vision_tower(images)
-    monkeypatch.setattr(multimodal, "synchronize_tensors", lambda *args: None)
+    # isolated_all_gather's eager path, with a stand-in for the TP group.
+    monkeypatch.setattr("vllm_torchtpu.utils.synchronize_tensors", lambda *a, **k: None)
     monkeypatch.setattr(multimodal, "get_tensor_model_parallel_world_size", lambda: 2)
     local = {}
 
     def run(rank, gather):
+        group = SimpleNamespace(all_gather=gather)
         monkeypatch.setattr(multimodal, "get_tensor_model_parallel_rank", lambda: rank)
-        monkeypatch.setattr(multimodal, "tensor_model_parallel_all_gather", gather)
+        monkeypatch.setattr("vllm.distributed.get_tp_group", lambda: group)
         return model._run_dp_sharded_navit(images)
 
     for rank in (0, 1):
