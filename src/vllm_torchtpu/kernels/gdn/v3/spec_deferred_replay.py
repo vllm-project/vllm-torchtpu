@@ -1949,6 +1949,7 @@ def run_spec_deferred_replay_batched(
     unified_low_batch: bool | None = None,
     wy_state_split: bool = True,
     rec_head_chunk: int | None = None,
+    precomputed_3d_act: tuple[jax.Array, jax.Array, jax.Array] | None = None,
 ) -> tuple[jax.Array | tuple[jax.Array, jax.Array], jax.Array]:
     """Run 1-phase deferred-replay GDN speculative verification across Buckets A/B/C."""
     del compute_precision, state_indices
@@ -2052,15 +2053,24 @@ def run_spec_deferred_replay_batched(
         conv_state_shape = states[0].shape
         states = (states[0].reshape(-1, kernel_size - 1, 1, dim), states[1])
 
-    qkv_in = qkv[:, :dim] if qkv_cols > dim else qkv
-    q3 = qkv_in.astype(jnp.float32).reshape(batch_size, 1, dim)
-    nv_pad = cfg.aligned_num_v_heads - n_v
-    b3 = jnp.pad(b.astype(jnp.float32), ((0, 0), (0, nv_pad))).reshape(
-        batch_size, 1, cfg.aligned_num_v_heads
-    )
-    a3 = jnp.pad(a.astype(jnp.float32), ((0, 0), (0, nv_pad))).reshape(
-        batch_size, 1, cfg.aligned_num_v_heads
-    )
+    if precomputed_3d_act is not None:
+        q3, b3, a3 = precomputed_3d_act
+    else:
+        # Under the BATCHED caller invariant (metadata.py: query_start_loc[0]==0
+        # and query_lens[s] <= window_size for s < end_seq), active decode rows
+        # lie within [0, num_seqs * window_size). Slice before upcasting to f32
+        # so oversized buckets do not cast unused prefill rows (out stays
+        # batch_size).
+        decode_cap = min(batch_size, num_seqs * window_size)
+        qkv_in = qkv[:decode_cap, :dim] if qkv_cols > dim else qkv[:decode_cap]
+        q3 = qkv_in.astype(jnp.float32).reshape(decode_cap, 1, dim)
+        nv_pad = cfg.aligned_num_v_heads - n_v
+        b3 = jnp.pad(b[:decode_cap].astype(jnp.float32), ((0, 0), (0, nv_pad))).reshape(
+            decode_cap, 1, cfg.aligned_num_v_heads
+        )
+        a3 = jnp.pad(a[:decode_cap].astype(jnp.float32), ((0, 0), (0, nv_pad))).reshape(
+            decode_cap, 1, cfg.aligned_num_v_heads
+        )
 
     conv_w = conv_weight.swapaxes(0, 2).astype(jnp.float32)
     conv_b = conv_bias.astype(jnp.float32) if conv_bias is not None else None

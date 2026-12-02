@@ -1280,6 +1280,7 @@ def fused_conv1d_gdn(
         base_2d_ok
         and not prefill_only
         and padded_batch_size >= 128
+        and padded_batch_size <= num_seqs * window_size
         and batched_tile_rows >= row_align_2d
         and batched_tile_rows % row_align_2d == 0
         and padded_batch_size % batched_tile_rows == 0
@@ -1349,7 +1350,28 @@ def fused_conv1d_gdn(
 
         assert replay_meta is not None and must_materialize is not None
 
-        def _run_deferred_batched(st_in, q_, b_, a_):
+        # Hoist PER_SEQ metadata outside jax.lax.cond for all non-batched_only
+        # paths so XLA CSEs the s32[batch] gathers once across all 48 layers
+        # (preserving N11b [F23-opt2]).
+        dr_per_seq_metadata = None
+        if not batched_only:
+            dr_per_seq_metadata = metadata.compute_per_seq_metadata(
+                cfg=_make_cfg(config.GDNMode.PER_SEQ),
+                seq_lens=seq_lens,
+                query_start_loc=query_start_loc,
+                state_indices=state_indices,
+                read_offsets=read_offsets,
+                start_seq=distribution[0],
+                end_seq=distribution[-1],
+                ckpt_indices=ckpt_indices,
+                prefill_ckpt_offsets=prefill_ckpt_offsets,
+                prefill_ckpt_indices=prefill_ckpt_indices,
+            )
+
+        def _run_deferred_batched(st_in, q_, b_, a_, *, precomputed_3d_act=None):
+            # Keep zero_initialize_out intact (parity with _run_3d): 3-D
+            # PER_SEQ runs with in_act=oa (zero_tail_rows=False), and enabling
+            # outer_kernel tail-zeroing on num_tiles==0 would wipe decode rows.
             st_out, out_ = spec_deferred_replay.run_spec_deferred_replay_batched(
                 q_,
                 b_,
@@ -1377,27 +1399,46 @@ def fused_conv1d_gdn(
                 compute_precision=compute_precision,
                 is_shared=is_shared,
                 zero_initialize_out=zero_initialize_out,
+                precomputed_3d_act=precomputed_3d_act,
             )
             return out_, st_out
 
         def _run_deferred_with_per_seq(st_in, q_, b_, a_):
-            oa, os_raw = _run_deferred_batched(st_in, q_, b_, a_)
             if batched_only:
-                return oa, os_raw
+                return _run_deferred_batched(st_in, q_, b_, a_)
+            # Cast/pad (q_, b_, a_) to 3-D float32 once and share across both
+            # deferred batched replay and PER_SEQ (avoids duplicating the full
+            # bf16->f32 cast while leaving _run_pure_2d_per_seq untouched).
+            q3_in = q_[:, :dim] if q_.shape[1] > dim else q_
+            q3, b3, a3 = _prepare_3d_act(q3_in, b_, a_)
+            oa, os_raw = _run_deferred_batched(
+                st_in, q_, b_, a_, precomputed_3d_act=(q3, b3, a3)
+            )
 
             def _exec_per_seq(a_in_, s_in_):
-                q3_in = q_[:, :dim] if q_.shape[1] > dim else q_
-                q3, b3, a3 = _prepare_3d_act(q3_in, b_, a_)
                 s_k = (
                     s_in_
                     if is_shared
                     else (s_in_[0].reshape(-1, kernel_size - 1, 1, dim), s_in_[1])
                 )
-                oa2, os2 = call_kernel(s_k, a_in_, config.GDNMode.PER_SEQ, q3, b3, a3)
+                oa2, os2 = call_kernel(
+                    s_k,
+                    a_in_,
+                    config.GDNMode.PER_SEQ,
+                    q3,
+                    b3,
+                    a3,
+                    precomputed_metadata=dr_per_seq_metadata,
+                )
                 if not is_shared and conv_state_shape is not None:
                     os2 = (os2[0].reshape(conv_state_shape), os2[1])
                 return oa2, os2
 
+            # At padded_batch_size > num_seqs * window_size, skip the nested
+            # identity-passthrough lax.cond (matches N12b-gdn f9607b9f5f to
+            # avoid XLA CopyInsertion full-pool copies on prefill buckets).
+            if padded_batch_size > num_seqs * window_size:
+                return _exec_per_seq(oa, os_raw)
             return jax.lax.cond(
                 distribution[0] == distribution[-1],
                 lambda a_in_, s_in_: (a_in_, s_in_),
@@ -1407,20 +1448,6 @@ def fused_conv1d_gdn(
             )
 
         if can_2d_per_seq and not batched_only:
-            # Hoist metadata outside jax.lax.cond so XLA CSEs it once across
-            # all layers (preserving N11b [F23-opt2]).
-            dr_per_seq_metadata = metadata.compute_per_seq_metadata(
-                cfg=_make_cfg(config.GDNMode.PER_SEQ),
-                seq_lens=seq_lens,
-                query_start_loc=query_start_loc,
-                state_indices=state_indices,
-                read_offsets=read_offsets,
-                start_seq=distribution[0],
-                end_seq=distribution[-1],
-                ckpt_indices=ckpt_indices,
-                prefill_ckpt_offsets=prefill_ckpt_offsets,
-                prefill_ckpt_indices=prefill_ckpt_indices,
-            )
             seq_ids = jnp.arange(num_seqs + 1)
             starts_ok = jnp.logical_and(
                 query_start_loc[0] == 0,
@@ -1596,7 +1623,11 @@ def fused_conv1d_gdn(
                     precomputed_metadata=batched_metadata,
                 )
             if not batched_only:
-                if prefill_only or padded_batch_size < 128:
+                if (
+                    prefill_only
+                    or padded_batch_size < 128
+                    or padded_batch_size > num_seqs * window_size
+                ):
                     oa, os = call_kernel(
                         os,
                         oa,
@@ -1665,7 +1696,11 @@ def fused_conv1d_gdn(
                 out_states, None, config.GDNMode.BATCHED, q3, b3, a3
             )
         if not batched_only:
-            if prefill_only or padded_batch_size < 128:
+            if (
+                prefill_only
+                or padded_batch_size < 128
+                or padded_batch_size > num_seqs * window_size
+            ):
                 out_act, out_states = call_kernel(
                     out_states, out_act, config.GDNMode.PER_SEQ, q3, b3, a3
                 )
