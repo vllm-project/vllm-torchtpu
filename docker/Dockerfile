@@ -235,10 +235,12 @@ RUN if [ -e /usr/local/bin/vllm-rs ]; then \
 # The native Rust serving runtime (rvllm), with WITH_EXPERIMENTAL_RVLLM=true: on PATH.
 COPY --from=rvllm /out/ /usr/local/bin/
 
-# Verify that core third-party runtime modules import cleanly in the minimal
-# base image (before ci/dev/omni install additional system packages), so every
-# build catches missing runtime libraries before prod is published.
-RUN PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -c \
+# Verify that LD_PRELOAD resolves and core third-party runtime modules import
+# cleanly in the minimal base image (before ci/dev/omni install additional
+# system packages), so every build catches missing runtime libraries before
+# prod is published.
+RUN test -e "$LD_PRELOAD" && \
+    PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -c \
     "import av, cv2, jax, numba, PIL, ray, scipy, soundfile, torch, torchaudio, torchvision, tpu_sync, transformers, vllm"
 
 
@@ -254,7 +256,7 @@ COPY --from=buildkite/test-engine-client /usr/local/bin/bktec /usr/local/bin/bkt
 COPY --from=buildkite/agent:3 /usr/local/bin/buildkite-agent /usr/local/bin/buildkite-agent
 
 ARG BUILD_TOOLCHAIN_PKGS
-# Install tools needed for CI and dev (build toolchain, gcloud, gcsfuse, lsof, fuser)
+# Install tools needed for CI and dev (build toolchain, gcloud, gcsfuse, lsof, procps, psmisc)
 RUN apt-get update && \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
       ${BUILD_TOOLCHAIN_PKGS} \
@@ -263,6 +265,7 @@ RUN apt-get update && \
       gnupg \
       lsof \
       lsb-release \
+      procps \
       psmisc && \
     curl -fsSL https://packages.cloud.google.com/apt/doc/apt-key.gpg | gpg --dearmor -o /usr/share/keyrings/cloud.google.gpg && \
     echo "deb [signed-by=/usr/share/keyrings/cloud.google.gpg] https://packages.cloud.google.com/apt cloud-sdk main" | tee -a /etc/apt/sources.list.d/google-cloud-sdk.list && \
