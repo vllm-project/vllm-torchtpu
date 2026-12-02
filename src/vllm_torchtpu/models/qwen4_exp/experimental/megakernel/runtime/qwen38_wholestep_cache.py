@@ -31,7 +31,6 @@ from typing import Any
 import jax
 import jax.numpy as jnp
 
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import envs
 from vllm_torchtpu.models.qwen4_exp.experimental.kernels.pooled_qsa import (
     compressed_pairs,
     main_slot_rows,
@@ -52,6 +51,7 @@ from vllm_torchtpu.models.qwen4_exp.experimental.kernels.qsa_state import (
     read_ring_and_tags,
     write_ring_and_tags,
 )
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import envs
 
 from .qwen38_wholestep_inputs import ring_page_ids
 

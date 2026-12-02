@@ -1,9 +1,21 @@
-# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """The MK draft sizes its DCP split from the draft layer pool, not the target."""
 
 import pytest
-
 from tests.models.qwen4_exp.experimental.qwen38_test_utils import pin_plan
+
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import envs
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime import qwen38_draft
 
@@ -24,11 +36,15 @@ def test_draft_kv_dcp_follows_the_draft_layer(monkeypatch, main_dcp, mtp_dcp, ex
 def test_draft_head_follows_draft_lm_head_fp8(monkeypatch, fp8):
     # The MK draft's lm_head is FP8 exactly when the stock draft head and the MTP
     # greedy tail are (VLLM_TPU_DRAFT_LM_HEAD_FP8); its smalls stay 128-lane rows.
-    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import planner
-    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.exec_spec import ExecSpec
+    from vllm_torchtpu.megakernel.core import planner
+    from vllm_torchtpu.megakernel.core.exec_spec import ExecSpec
     from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models import qwen38
-    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.tail import LM_SCALE
-    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.qwen38_wholestep_call import wholestep_tiles
+    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.qwen38_wholestep_call import (
+        wholestep_tiles,
+    )
+    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.tail import (
+        LM_SCALE,
+    )
 
     monkeypatch.setattr(envs, "VLLM_TPU_DRAFT_LM_HEAD_FP8", fp8)
     R, V = 8, 31040

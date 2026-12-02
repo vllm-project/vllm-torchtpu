@@ -41,14 +41,19 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import planner
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.blocks.gdn import GDNBlock
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.exec_spec import ExecSpec
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models.qwen38 import Qwen38Geometry
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.spec import ModelSpec
+from vllm_torchtpu.megakernel.adapter.expert_views import (
+    get_routed_experts,
+    pack_expert_views_layer,
+)
+from vllm_torchtpu.megakernel.core import planner
+from vllm_torchtpu.megakernel.core.exec_spec import ExecSpec
+from vllm_torchtpu.megakernel.core.modules.gdn import GDNModule as GDNBlock
+from vllm_torchtpu.megakernel.core.spec import ModelSpec
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models.qwen38 import (
+    Qwen38Geometry,
+)
 
 from .qwen38_weights import _hc_mix_operands, _lin_in, _shared, kn
-from .weight_collector import get_routed_experts, pack_expert_views_layer
 
 
 def own_operand(t: torch.Tensor) -> torch.Tensor:
@@ -125,7 +130,10 @@ def pack_tail_operands(
     bank-sized column blocks (`tail.vocab_chunks`, the last padded), both BF16 as
     loaded; `fp8`: `lm_head` as FP8 with per-column scales. Returns `(weights,
     tail_hcn row, tail_lm_s row or None)`."""
-    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.tail import vocab_chunk_width, vocab_chunks
+    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.tail import (
+        vocab_chunk_width,
+        vocab_chunks,
+    )
 
     hdn, ups = _hc_mix_operands(hc, g)
     w = {"tail_hdn": hdn[None]}
@@ -167,7 +175,7 @@ def expert_copy_operands(
 
     from vllm.distributed.parallel_state import get_tp_group
 
-    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models.qwen35 import encode_eplb_ecopy
+    from vllm_torchtpu.megakernel.core.weights.eplb import encode_eplb_ecopy
 
     R, ER = ex.R, gi.E // ex.R
     me = get_tp_group().rank_in_group
@@ -304,7 +312,9 @@ def pack_wholestep_operands(
         row("sh2_s", j, torch.ones(g.H, device=dev))
 
     if tail is not None:  # final HC mixer (last layer's slot) + lm_head [H, V shard]
-        from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.tail import LM_SCALE
+        from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.tail import (
+            LM_SCALE,
+        )
 
         fp8_head = LM_SCALE in p.smalls_layout  # GreedyHead(fp8=True)
         tw, hcn, lm_s = pack_tail_operands(*tail, g, ex, fp8=fp8_head)

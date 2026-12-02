@@ -11,14 +11,15 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Experimental, opt-in megakernel features (not needed by the default path).
+"""Isolate process-global model-plan state across tests."""
 
-Importing this package registers the fused pool I/O helpers with the block
-hook (`fused_io_hook`).
-"""
+import pytest
 
-from __future__ import annotations
+from vllm_torchtpu.models.qwen4_exp.experimental import plan
 
-from . import fused_pool_io
 
-__all__ = ["fused_pool_io"]
+@pytest.fixture(autouse=True)
+def _reset_experimental_model_plan():
+    plan.unbind()
+    yield
+    plan.unbind()

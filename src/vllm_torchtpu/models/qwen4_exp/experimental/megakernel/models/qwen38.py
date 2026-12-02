@@ -34,15 +34,21 @@ import functools
 from dataclasses import dataclass
 from typing import Any
 
-from ..blocks.gdn import GDNBlock
-from ..blocks.hc import HCSublayer
-from ..blocks.moe import MoEBlock
-from ..blocks.moe.params import MoEParams
-from ..blocks.qsa_out import QSAOutBlock
-from ..exec_spec import ExecSpec
-from ..ops import BF16, rup
-from ..spec import LayerType, ModelSpec, SwitchSlot, WeightDecl
-from .qwen35 import Qwen35Geometry
+from vllm_torchtpu.megakernel.core.exec_spec import ExecSpec
+from vllm_torchtpu.megakernel.core.geometry import ModelGeometry
+from vllm_torchtpu.megakernel.core.modules.gdn import GDNModule as GDNBlock
+from vllm_torchtpu.megakernel.core.modules.hc import HCSublayer
+from vllm_torchtpu.megakernel.core.modules.moe import MoEModule as MoEBlock
+from vllm_torchtpu.megakernel.core.modules.moe.params import MoEParams
+from vllm_torchtpu.megakernel.core.modules.qsa_out import QSAOutBlock
+from vllm_torchtpu.megakernel.core.ops import BF16
+from vllm_torchtpu.megakernel.core.ops import round_up as rup
+from vllm_torchtpu.megakernel.core.spec import (
+    LayerType,
+    ModelSpec,
+    SwitchSlot,
+    WeightDecl,
+)
 
 QWEN38_SEGMENT = "qwen38_segment"
 SEGMENT_LAYERS = 4
@@ -54,8 +60,8 @@ def _col_chunk(H: int, cap: int = 1024) -> int:
 
 
 @dataclass(frozen=True)
-class Qwen38InnerGeometry(Qwen35Geometry):
-    """Sublayer geometry: Qwen3.5's field set with Qwen3.8's validity rules.
+class Qwen38InnerGeometry(ModelGeometry):
+    """Sublayer geometry: `ModelGeometry` with Qwen3.8's validity rules.
 
     `H` need not be a multiple of 1024 (Qwen3.8: 2560); the shared expert is
     padded so each rank's slice is a 128 multiple.
@@ -129,7 +135,7 @@ class Qwen38Geometry:
 
     def inner(
         self, R: int, L: int = SEGMENT_LAYERS, head: bool = False
-    ) -> Qwen35Geometry:
+    ) -> ModelGeometry:
         """Sublayer geometry seen by the GDN / MoE / o_proj blocks.
 
         A one-layer (tail) segment has no GDN layer (`att_every=1`); a head
@@ -166,6 +172,33 @@ class Qwen38ResidualGeometry:
     H: int
     eps: float = 1e-6
     zero_centered_norm: bool = True
+
+    def check(self, ex: ExecSpec) -> None:
+        assert self.L >= 1 and self.H > 0 and self.H % 128 == 0, (self.L, self.H)
+        assert ex.R >= 1 and (ex.R & (ex.R - 1)) == 0, ex.R
+        assert 1 <= ex.B <= ex.M <= 128 and ex.T >= 1 and ex.B % ex.T == 0, ex
+
+
+def inner_spec(gi: ModelGeometry) -> ModelSpec:
+    """Plain GDN/MoE `ModelSpec` on an inner geometry, for synthetic inputs."""
+    gdn = GDNBlock(geometry=gi)
+    moe = MoEBlock(geometry=gi, moe_tp=gi.moe_tp)
+    if gi.NGDN == 0:
+        slots: tuple[Any, ...] = (moe,)
+    elif gi.NATT == 0:
+        slots = (gdn, moe)
+    else:
+        mixer = SwitchSlot(
+            "mixer",
+            branches=(QSAOutBlock(), gdn),
+            branch_counts=(1, gi.att_every - 1),
+        )
+        slots = (mixer, moe)
+    return ModelSpec(
+        name=QWEN38_SEGMENT,
+        config=gi,
+        layer_type=LayerType(name=QWEN38_SEGMENT, slots=slots),
+    )
 
 
 def _bf16(decls: list[WeightDecl], names: tuple[str, ...]) -> list[WeightDecl]:
@@ -230,7 +263,9 @@ def segment_spec(
     gi = g.inner(R, L, head)
     hc = dict(inner_geometry=gi, nhc=g.NHC, lowrank=g.LOWRANK)
     if qsa_attn is not None:
-        from ..blocks.qsa_attn.block import QSASparseAttnBlock
+        from vllm_torchtpu.megakernel.core.modules.qsa_attn.block import (
+            QSASparseAttnBlock,
+        )
 
         out_block: Any = QSASparseAttnBlock(**qsa_attn)
     else:

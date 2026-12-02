@@ -30,10 +30,12 @@ import jax
 import jax.numpy as jnp
 from jax.sharding import PartitionSpec as P
 
+from vllm_torchtpu.megakernel.core.exec_spec import ExecSpec, Tiles
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import envs
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.exec_spec import ExecSpec, Tiles
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models import qwen38
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models.qwen38_step import make_flat_segment_step
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models.qwen38_step import (
+    make_flat_segment_step,
+)
 
 from .qwen38_gdn_state import gather_gdn_states, scatter_gdn_ckpts
 from .qwen38_scatter import scatter_gdn_ckpts_fast
@@ -78,7 +80,7 @@ def segment_tiles(
     """
     nbe, nbd = rings or DEFAULT_RINGS or ring_depths(B)
     h = DEFAULT_HIER if hier is None else hier
-    return Tiles(ebank=2 << 20, nbe=nbe, nbd=nbd, vmem_mib=62, hier=h).with_blocks(
+    return Tiles(ebank=2 << 20, nbe=nbe, nbd=nbd, vmem_mib=62, hier=h).with_modules(
         {"moe": {"pipe_ep": PIPE_EP, "moe_unroll": True}}
     )
 
@@ -138,7 +140,7 @@ def gdn_blocks(
         # The slot-offset table is the runner's one `mamba_slot_read_offsets` (indexed by
         # physical slot, the same tensor in every mamba group's metadata), so all layers'
         # offsets come from one vector gather: per-layer `off[st]` lowered to scalar
-        # dynamic slices, two vector->scalar stalls of ~34 us per step (xprof j-30c70bee
+        # dynamic slices, two vector->scalar stalls of ~34 us per step (bench
         # fusion.1614/1615); stacking the table per layer would copy 33 x 113728 int32.
         st, ck, qsl, seq = (jnp.stack([lay[k] for lay in metas]) for k in (0, 2, 3, 4))
         idx = metas[0][1][jax.vmap(lambda s: _fit(s, NS))(st)]
@@ -191,12 +193,20 @@ def build_segment_call(
     )
     pool_gdn = pool_gdn and has_gdn
     spec = qwen38.segment_spec(
-        g, R, L=L, head=head, pool_gdn=pool_gdn,
-        gdn_prefetch=envs.VLLM_TPU_MK_GDN_STATE_PREFETCH, tail=tail,
+        g,
+        R,
+        L=L,
+        head=head,
+        pool_gdn=pool_gdn,
+        gdn_prefetch=envs.VLLM_TPU_MK_GDN_STATE_PREFETCH,
+        tail=tail,
     )
     greedy = None
     if tail is not None:
-        from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.tail import TOP, mesh_greedy_tokens
+        from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.tail import (
+            TOP,
+            mesh_greedy_tokens,
+        )
 
         assert not has_gdn, "the greedy tail is the MTP draft's L=1 segment"
         greedy = mesh_greedy_tokens(mesh)

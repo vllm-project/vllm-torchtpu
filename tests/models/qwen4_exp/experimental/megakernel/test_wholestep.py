@@ -29,15 +29,23 @@ import numpy as np
 import pytest
 from jax.sharding import Mesh
 
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import kernel
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.blocks.hc import RESIDUAL_OUT
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.exec_spec import ExecSpec, Tiles
+from vllm_torchtpu.megakernel.core import kernel
+from vllm_torchtpu.megakernel.core.exec_spec import ExecSpec, Tiles
+from vllm_torchtpu.megakernel.core.modules.hc import RESIDUAL_OUT
+from vllm_torchtpu.megakernel.core.ops import BF16, F32, FP8
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models import qwen38
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models.qwen38_pack import shard_step_inputs
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.ops import BF16, F32, FP8
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep import inputs as wi
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.qsa_full import KV_NEW
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.spec import wholestep_spec
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models.qwen38_pack import (
+    shard_step_inputs,
+)
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep import (
+    inputs as wi,
+)
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.qsa_full import (
+    KV_NEW,
+)
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.spec import (
+    wholestep_spec,
+)
 
 _TILES = Tiles(bank=1 << 20, nbd=10, nbe=8, ebank=512 << 10, vmem_mib=64)
 G = qwen38.TINY
@@ -73,7 +81,9 @@ def _run(
             for k in ("down", "inj", "up"):
                 w = d["hc"][name][k]
                 q, sc = wi._fp8_columns(w)
-                d["hc"][name][k] = (q.astype(jnp.float32) * sc[..., None, :]).astype(w.dtype)
+                d["hc"][name][k] = (q.astype(jnp.float32) * sc[..., None, :]).astype(
+                    w.dtype
+                )
     ref, kv_ref = wi.wholestep_reference(G, ex, d, L)
     spec = wholestep_spec(G, R, L=L, qsa=dict(budget=BUDGET), hc_fp8=hc_fp8)
     w_mk, states = wi.pack_wholestep(spec, G, ex, d, L, hc_fp8=hc_fp8)
@@ -168,7 +178,9 @@ def test_two_groups_random_experts_statistical():
 def test_two_groups_budget_catches_a_dropped_qsa_layer(monkeypatch):
     """Positive control: the strict budget rejects a kernel whose QSA layers add
     nothing."""
-    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.qsa_full import QSAFullBlock
+    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.qsa_full import (
+        QSAFullBlock,
+    )
 
     orig = QSAFullBlock.emit
     monkeypatch.setattr(
@@ -190,7 +202,10 @@ CTX = [
 
 
 def _run_b(key: int = 13, T: int = 4, identical_experts: bool = True):
-    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.qsa_full_b import DBG_IDS, DBG_IQ
+    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.qsa_full_b import (
+        DBG_IDS,
+        DBG_IQ,
+    )
 
     R = 2
     ex = ExecSpec(R=R, B=2 * T, T=T, ctx=128, interpret=True, tiles=_TILES)
@@ -236,7 +251,10 @@ def test_in_kernel_selection_exact_on_its_own_queries():
     all visible groups when n_vis <= K) applied to the kernel's own index queries, every
     row
     and QSA layer. Separates selection logic (must be exact) from upstream rounding."""
-    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.indexer import score_rows, topk_reference
+    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.indexer import (
+        score_rows,
+        topk_reference,
+    )
 
     _, _, _, iq, ids, d, ex = _run_b()
     T = ex.T
@@ -272,7 +290,9 @@ def test_two_groups_in_kernel_indexer_match_reference():
 def test_selection_check_catches_an_off_by_one_id(monkeypatch):
     """Positive control for the strict selection check: ids shifted by one group fail
     it."""
-    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep import indexer as ix
+    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep import (
+        indexer as ix,
+    )
 
     orig = ix.compact_row
     monkeypatch.setattr(ix, "compact_row", lambda *a, **k: orig(*a, **k) + 1)
@@ -287,15 +307,41 @@ CTX_C = [
 ]  # request 0: g_a holds one old token; request 1: g_a starts at the step
 
 
-def _run_c(key: int = 17, T: int = 4, long: bool = False, shard: bool = False, rank_ids: bool = False,
-           union: bool = False, stats: bool = False, loop: bool = False, ctx: list | None = None,
-           max_groups: int | None = None, phys: bool = False, dcp: int = 1, dcp_pool: bool = True,
-           shared_kv: bool = False, cdcp: bool = False, cdcp_keys: bool = True, ck_fn=None,
-           async_dma: bool = False, B: int | None = None, xreq: int = 0,
-           skip_idle: bool = False, xmerge: bool = False, key_mp: int = 0, key_slots: int = 2,
-           union_split: int = 0, R: int = 2, geom=None, early_loads: bool = False,
-           pair_score: bool = False):
-    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.qsa_full_b import DBG_IDS, DBG_IQ
+def _run_c(
+    key: int = 17,
+    T: int = 4,
+    long: bool = False,
+    shard: bool = False,
+    rank_ids: bool = False,
+    union: bool = False,
+    stats: bool = False,
+    loop: bool = False,
+    ctx: list | None = None,
+    max_groups: int | None = None,
+    phys: bool = False,
+    dcp: int = 1,
+    dcp_pool: bool = True,
+    shared_kv: bool = False,
+    cdcp: bool = False,
+    cdcp_keys: bool = True,
+    ck_fn=None,
+    async_dma: bool = False,
+    B: int | None = None,
+    xreq: int = 0,
+    skip_idle: bool = False,
+    xmerge: bool = False,
+    key_mp: int = 0,
+    key_slots: int = 2,
+    union_split: int = 0,
+    R: int = 2,
+    geom=None,
+    early_loads: bool = False,
+    pair_score: bool = False,
+):
+    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.qsa_full_b import (
+        DBG_IDS,
+        DBG_IQ,
+    )
     from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.qsa_full_c import (
         CK_NEW,
         IR_NEW,
@@ -306,7 +352,9 @@ def _run_c(key: int = 17, T: int = 4, long: bool = False, shard: bool = False, r
     g_ = G if geom is None else geom  # geometry (`geom`: e.g. more heads for R = 4)
     CTX = CTX_C if ctx is None else ctx
     MG = MAX_GROUPS if max_groups is None else max_groups
-    ex = ExecSpec(R=R, B=2 * T if B is None else B, T=T, ctx=128, interpret=True, tiles=_TILES)
+    ex = ExecSpec(
+        R=R, B=2 * T if B is None else B, T=T, ctx=128, interpret=True, tiles=_TILES
+    )
     d = wi.random_wholestep_inputs(
         key, g_, ex, L, budget=BUDGET, n_pages=PAGES, identical_experts=True
     )
@@ -319,10 +367,20 @@ def _run_c(key: int = 17, T: int = 4, long: bool = False, shard: bool = False, r
     ):  # served long-context mode: HBM page tables, one request's scores at a time
         d = wi.add_carrier(key, d, mp=key_mp)
         d["hbm_tables"] = True
-    if shared_kv:  # the ranks share one KV head (a DCP pair): same K/V columns, same pool
-        kv = 2 * g_.HD  # `[q0|g0|..|k|v]`: K and V are the last two 256-wide column blocks
-        d["qkvg"] = d["qkvg"].at[1:, ..., -kv:].set(
-            jnp.broadcast_to(d["qkvg"][:1, ..., -kv:], d["qkvg"][1:, ..., -kv:].shape)
+    if (
+        shared_kv
+    ):  # the ranks share one KV head (a DCP pair): same K/V columns, same pool
+        kv = (
+            2 * g_.HD
+        )  # `[q0|g0|..|k|v]`: K and V are the last two 256-wide column blocks
+        d["qkvg"] = (
+            d["qkvg"]
+            .at[1:, ..., -kv:]
+            .set(
+                jnp.broadcast_to(
+                    d["qkvg"][:1, ..., -kv:], d["qkvg"][1:, ..., -kv:].shape
+                )
+            )
         )
         d["pool"] = jnp.broadcast_to(d["pool"][:1], d["pool"].shape)
     ref, _ = wi.wholestep_reference(g_, ex, d, L)
@@ -332,15 +390,28 @@ def _run_c(key: int = 17, T: int = 4, long: bool = False, shard: bool = False, r
         _dcp_split(d)
     if cdcp and cdcp_keys:
         _ck_split(d)
-    long_kw = dict(carrier="bf16", chunk_pages=8, hbm_tables=True, per_request_scores=True,
-                   bounded_chunks=True, shard_index=shard, union_attn=union,
-                   union_stats=stats, union_phys=phys, loop_requests=loop, dcp=dcp,
-                   compressed_dcp=cdcp, xreq_prefetch=xreq, skip_idle=skip_idle,
-                   manager_pages=key_mp, key_slots=key_slots,
-                   **(dict(xmerge=True) if xmerge else {}),
-                   **(dict(union_split=union_split) if union_split else {}),
-                   **(dict(early_loads=True) if early_loads else {}),
-                   **(dict(pair_score=True) if pair_score else {}))
+    long_kw = dict(
+        carrier="bf16",
+        chunk_pages=8,
+        hbm_tables=True,
+        per_request_scores=True,
+        bounded_chunks=True,
+        shard_index=shard,
+        union_attn=union,
+        union_stats=stats,
+        union_phys=phys,
+        loop_requests=loop,
+        dcp=dcp,
+        compressed_dcp=cdcp,
+        xreq_prefetch=xreq,
+        skip_idle=skip_idle,
+        manager_pages=key_mp,
+        key_slots=key_slots,
+        **(dict(xmerge=True) if xmerge else {}),
+        **(dict(union_split=union_split) if union_split else {}),
+        **(dict(early_loads=True) if early_loads else {}),
+        **(dict(pair_score=True) if pair_score else {}),
+    )
     spec = wholestep_spec(
         g_,
         R,
@@ -348,8 +419,11 @@ def _run_c(key: int = 17, T: int = 4, long: bool = False, shard: bool = False, r
         qsa=dict(budget=BUDGET),
         step=True,
         indexed=dict(
-            max_groups=MG, pages_per_seq=pps, debug=True, async_dma=async_dma,
-            **(long_kw if long else {})
+            max_groups=MG,
+            pages_per_seq=pps,
+            debug=True,
+            async_dma=async_dma,
+            **(long_kw if long else {}),
         ),
     )
     w_mk, states = wi.pack_wholestep(spec, g_, ex, d, L)
@@ -401,7 +475,7 @@ def _dcp_split(d: dict) -> None:
     nan = np.full(pool.shape[2:], np.nan, np.float32).astype(pool.dtype)
     for r in range(pool.shape[0]):
         src = pool[r].copy()
-        for e, o in zip(even[..., :n].ravel(), odd.ravel()):
+        for e, o in zip(even[..., :n].ravel(), odd.ravel(), strict=False):
             if r == 1:
                 pool[r, e] = src[o]
         for o in set(odd.ravel().tolist()) - set(even.ravel().tolist()):
@@ -439,7 +513,9 @@ def _cdcp_runs(monkeypatch, **kw):
     from vllm_torchtpu.models.qwen4_exp.experimental import pool_layout
 
     monkeypatch.setenv(pool_layout.MAIN_KV_DCP_ENV, "2")
-    base_kw = dict(long=True, rank_ids=True, union=True, shard=True, shared_kv=True, dcp=2)
+    base_kw = dict(
+        long=True, rank_ids=True, union=True, shard=True, shared_kv=True, dcp=2
+    )
     base_kw.update(kw)
     return _run_c(**base_kw), _run_c(**base_kw, cdcp=True)
 
@@ -464,15 +540,27 @@ def test_compressed_dcp2_selection_matches_replicated_keys(monkeypatch, loop):
     base, run = _cdcp_runs(monkeypatch, loop=loop)
     _assert_same_selection(run, base)
     with pytest.raises(AssertionError):
-        _assert_same_selection(_run_c(long=True, rank_ids=True, union=True, shard=True,
-                                      shared_kv=True, dcp=2, loop=loop, cdcp=True,
-                                      cdcp_keys=False), base)
+        _assert_same_selection(
+            _run_c(
+                long=True,
+                rank_ids=True,
+                union=True,
+                shard=True,
+                shared_kv=True,
+                dcp=2,
+                loop=loop,
+                cdcp=True,
+                cdcp_keys=False,
+            ),
+            base,
+        )
 
 
 def test_compressed_dcp2_ties_break_to_the_lower_group(monkeypatch):
     """Tie-heavy: every key repeats with period 3 groups, so most scores tie and the top-K
     boundary lands inside a run of equal scores that spans both ranks' groups. The pair
     selection keeps the lower group ids exactly as the replicated selection does."""
+
     def ties(ck):
         G_ = ck.shape[1]
         return ck[:, np.arange(G_) % 3]
@@ -498,10 +586,21 @@ def test_dcp2_union_attention_matches_replicated(monkeypatch):
         np.testing.assert_array_equal(run[7], base[7])  # selection untouched
 
     monkeypatch.setenv(pool_layout.MAIN_KV_DCP_ENV, "2")
-    close(_run_c(long=True, rank_ids=True, union=True, shard=True, shared_kv=True, dcp=2))
+    close(
+        _run_c(long=True, rank_ids=True, union=True, shard=True, shared_kv=True, dcp=2)
+    )
     with pytest.raises(AssertionError):
-        close(_run_c(long=True, rank_ids=True, union=True, shard=True, shared_kv=True, dcp=2,
-                     dcp_pool=False))
+        close(
+            _run_c(
+                long=True,
+                rank_ids=True,
+                union=True,
+                shard=True,
+                shared_kv=True,
+                dcp=2,
+                dcp_pool=False,
+            )
+        )
 
 
 @pytest.mark.parametrize("long", [False, True])
@@ -512,7 +611,10 @@ def test_step_selection_exact_on_its_own_queries(long):
     row/layer.
     `long`: HBM page tables with per-layer SMEM windows and per-request score buffers.
     """
-    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.indexer import score_rows, topk_reference
+    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.indexer import (
+        score_rows,
+        topk_reference,
+    )
 
     _, _, _, ck, _, _, iq, ids, d = _run_c(long=long)
     T = 4
@@ -557,8 +659,10 @@ def test_union_stacked_rows_bit_identical(monkeypatch, dcp):
     """`union_attn.STACK_ROWS`: a request's rows scored and accumulated as one stacked
     `[T * nh, 256]` matmul / softmax per tile give bit-identical outputs to the per-row loop,
     with and without main-KV DCP."""
-    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep import union_attn as ua
     from vllm_torchtpu.models.qwen4_exp.experimental import pool_layout
+    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep import (
+        union_attn as ua,
+    )
 
     kw = dict(long=True, rank_ids=True, union=True, shard=True, shared_kv=True)
     if dcp > 1:
@@ -582,7 +686,9 @@ def test_union_attention_matches_per_row(monkeypatch):
     outputs agree to BF16 rounding (on these inputs, exactly), alone and with
     `shard_index`. A
     corrupted row code (row 0 attending the whole union) is caught."""
-    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep import union_attn as ua
+    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep import (
+        union_attn as ua,
+    )
 
     base = _run_c(long=True, rank_ids=True)
     scale = float(np.abs(base[1]).mean())
@@ -616,7 +722,9 @@ def test_physical_ids_match_the_copy_address_math():
     `tab[v >> shift] * per_page + (v & (per_page - 1))` for every id of every table
     column,
     including id 0 (the zero-padded slots); a wrong shift is caught."""
-    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep import union_attn as ua
+    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep import (
+        union_attn as ua,
+    )
 
     rng = np.random.default_rng(0)
     for per_page, pps in ((128, 256), (128, 512), (4, 9)):
@@ -654,7 +762,9 @@ def test_physical_ids_scan_only_the_visible_table_chunks():
     from jax.experimental import pallas as pl
     from jax.experimental.pallas import tpu as pltpu
 
-    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep import union_attn as ua
+    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep import (
+        union_attn as ua,
+    )
 
     rng = np.random.default_rng(1)
     for per_page, pps, dcp in ((128, 512, 1), (128, 512, 2), (4, 256, 1)):
@@ -663,7 +773,9 @@ def test_physical_ids_scan_only_the_visible_table_chunks():
         for n_vis in (1, 5 << cs, (128 << cs) + 3, (pps << cs) - 1):
             ids = rng.integers(0, n_vis, (1, 128)).astype(np.int32)
             ids[0, :4] = (0, n_vis - 1, 0, n_vis - 1)
-            want = np.asarray(ua.physical_ids(jnp.asarray(ids), jnp.asarray(tab), per_page, dcp))
+            want = np.asarray(
+                ua.physical_ids(jnp.asarray(ids), jnp.asarray(tab), per_page, dcp)
+            )
 
             def run(n_tab, ids=ids, tab=tab, per_page=per_page, dcp=dcp):
                 def kern(ids_ref, tab_ref, out_ref):
@@ -671,14 +783,20 @@ def test_physical_ids_scan_only_the_visible_table_chunks():
                         ids_ref[...], tab_ref, per_page, dcp, n_tab, table_bytes=3
                     )
 
-                return np.asarray(pl.pallas_call(
-                    kern, out_shape=jax.ShapeDtypeStruct((1, 128), jnp.int32),
-                    in_specs=[pl.BlockSpec(memory_space=pltpu.VMEM)] * 2,
-                    out_specs=pl.BlockSpec(memory_space=pltpu.VMEM), interpret=True,
-                )(jnp.asarray(ids), jnp.asarray(tab)))
+                return np.asarray(
+                    pl.pallas_call(
+                        kern,
+                        out_shape=jax.ShapeDtypeStruct((1, 128), jnp.int32),
+                        in_specs=[pl.BlockSpec(memory_space=pltpu.VMEM)] * 2,
+                        out_specs=pl.BlockSpec(memory_space=pltpu.VMEM),
+                        interpret=True,
+                    )(jnp.asarray(ids), jnp.asarray(tab))
+                )
 
             n_tab = int(ua.table_chunks(jnp.int32(n_vis), per_page, dcp, pps))
-            np.testing.assert_array_equal(run(n_tab), want, err_msg=f"{per_page} {dcp} {n_vis}")
+            np.testing.assert_array_equal(
+                run(n_tab), want, err_msg=f"{per_page} {dcp} {n_vis}"
+            )
             if n_tab > 1:
                 assert not np.array_equal(run(n_tab - 1), want)
 
@@ -738,8 +856,9 @@ def test_request_loop_matches_unrolled():
             np.testing.assert_array_equal(loop[i], base[i], err_msg=f"{name} {kw}")
 
 
-@pytest.mark.parametrize("kw", [dict(union=True, loop=True),
-                                dict(shard=True, union=True, loop=True)])
+@pytest.mark.parametrize(
+    "kw", [dict(union=True, loop=True), dict(shard=True, union=True, loop=True)]
+)
 def test_key_stream_ring_and_manager_pages_bit_identical(monkeypatch, kw):
     """VLLM_TPU_MEGAKERNEL wholekeyslots / wholekeymp: a 3- or 4-slot key ring and manager
     pages of 2 or 4 kernel pages per DMA give bit-identical residuals, completed keys, rings
@@ -748,21 +867,30 @@ def test_key_stream_ring_and_manager_pages_bit_identical(monkeypatch, kw):
     one rank's stream (traced first/last flags), sharded each rank streams one. Positive
     control: scoring a stale ring (`SCORE_ARM = "compute"`, what a slot read before its copy
     lands sees) is caught."""
-    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep import qsa_full_b
+    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep import (
+        qsa_full_b,
+    )
 
-    run = functools.partial(_run_c, long=True, rank_ids=True, ctx=[6000, 100], max_groups=2048,
-                            **kw)
+    run = functools.partial(
+        _run_c, long=True, rank_ids=True, ctx=[6000, 100], max_groups=2048, **kw
+    )
     base = run()
     for mp, ks in ((0, 3), (4, 3), (2, 4)):
         got = run(key_mp=mp, key_slots=ks)
         for i, name in ((0, "residual"), (3, "ck_new"), (4, "ring_new"), (7, "ids")):
-            np.testing.assert_array_equal(got[i], base[i], err_msg=f"{name} mp={mp} slots={ks}")
+            np.testing.assert_array_equal(
+                got[i], base[i], err_msg=f"{name} mp={mp} slots={ks}"
+            )
     monkeypatch.setattr(qsa_full_b, "SCORE_ARM", "compute")
     bad = run(key_slots=3)
-    assert not np.array_equal(bad[7], base[7]), "stale-ring scores must change the selection"
+    assert not np.array_equal(bad[7], base[7]), (
+        "stale-ring scores must change the selection"
+    )
 
 
-@pytest.mark.parametrize("key_slots,async_dma,xreq", [(3, True, 2), (4, False, 2), (3, True, 3)])
+@pytest.mark.parametrize(
+    "key_slots,async_dma,xreq", [(3, True, 2), (4, False, 2), (3, True, 3)]
+)
 def test_early_loads_bit_identical(key_slots, async_dma, xreq):
     """VLLM_TPU_MK_QSA_EARLY_LOADS: table rows copied before the HC mix, request 0's loop
     loads, the union's table rows and the owned request's first key chunks issued before the
@@ -772,9 +900,20 @@ def test_early_loads_bit_identical(key_slots, async_dma, xreq):
     0 streams 6 chunks (more than the slots), request 1 one chunk (fewer than the early
     chunks)."""
     run = functools.partial(
-        _run_c, long=True, rank_ids=True, ctx=[6000, 100], max_groups=2048, shard=True,
-        union=True, loop=True, xreq=xreq, skip_idle=True, xmerge=True, key_slots=key_slots,
-        phys=True, async_dma=async_dma,
+        _run_c,
+        long=True,
+        rank_ids=True,
+        ctx=[6000, 100],
+        max_groups=2048,
+        shard=True,
+        union=True,
+        loop=True,
+        xreq=xreq,
+        skip_idle=True,
+        xmerge=True,
+        key_slots=key_slots,
+        phys=True,
+        async_dma=async_dma,
     )
     late = run()
     early = run(early_loads=True)
@@ -790,16 +929,34 @@ def test_pair_score_bit_identical(monkeypatch):
     core), request 1 one chunk (the odd core scores none), requests 2-3 idle. Keys grow with
     the group id so the top-K reaches the odd core's half; positive control: an odd core that
     scores one chunk too early (its last column never sent) changes the selection."""
-    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep import qsa_full_c
+    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep import (
+        qsa_full_c,
+    )
 
     def rising(ck):
-        return ck * (1.0 + np.arange(ck.shape[1], dtype=np.float32) / 256.0)[None, :, None]
+        return (
+            ck * (1.0 + np.arange(ck.shape[1], dtype=np.float32) / 256.0)[None, :, None]
+        )
 
     geom = dataclasses.replace(G, NH=8, KH=8, VH=24)
     run = functools.partial(
-        _run_c, long=True, rank_ids=True, ctx=[6000, 100], max_groups=2048, shard=True,
-        union=True, loop=True, xreq=2, skip_idle=True, xmerge=True, key_slots=3, R=8, B=8,
-        geom=geom, ck_fn=rising, early_loads=True,
+        _run_c,
+        long=True,
+        rank_ids=True,
+        ctx=[6000, 100],
+        max_groups=2048,
+        shard=True,
+        union=True,
+        loop=True,
+        xreq=2,
+        skip_idle=True,
+        xmerge=True,
+        key_slots=3,
+        R=8,
+        B=8,
+        geom=geom,
+        ck_fn=rising,
+        early_loads=True,
     )
     one = run()
     pair = run(pair_score=True)
@@ -813,7 +970,9 @@ def test_pair_score_bit_identical(monkeypatch):
 
     monkeypatch.setattr(qsa_full_c.QSAFullStepBlock, "_half", early)
     bad = run(pair_score=True)
-    assert not np.array_equal(bad[7], one[7]), "a missing score column must change the ids"
+    assert not np.array_equal(bad[7], one[7]), (
+        "a missing score column must change the ids"
+    )
 
 
 def test_step_tokens_match_stock_semantics():
@@ -873,7 +1032,9 @@ def test_step_with_served_key_layout_matches_contiguous():
     here, the
     FP8 carrier on TPU) gives the same residual as the contiguous-key kernel, bit for
     bit."""
-    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.qsa_full_c import CK_NEW
+    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.qsa_full_c import (
+        CK_NEW,
+    )
 
     T, R = 4, 2
     ex = ExecSpec(R=R, B=2 * T, T=T, ctx=128, interpret=True, tiles=_TILES)
@@ -981,7 +1142,9 @@ def test_tail_greedy_tokens_match_reference(V, fp8):
     k = jax.random.split(jax.random.PRNGKey(5), 3)
     hc = _hc_params(k[0], G, 1)
     # Wider vocab, closer top-2 logits: spread them so the pick is decided.
-    lm = (jax.random.normal(k[1], (R, G.H, V), F32) * (0.05 if V < 1024 else 0.5)).astype(BF16)
+    lm = (
+        jax.random.normal(k[1], (R, G.H, V), F32) * (0.05 if V < 1024 else 0.5)
+    ).astype(BF16)
     x = jax.random.normal(k[2], (ex.B, G.NHC * G.H), F32).astype(BF16)
     if fp8:  # per-column FP8, as `qwen38_wholestep_weights._fp8_columns`
         amax = jnp.abs(lm.astype(F32)).max(axis=-2, keepdims=True)
@@ -994,9 +1157,13 @@ def test_tail_greedy_tokens_match_reference(V, fp8):
         x, {n: v[0] for n, v in hc.items()}, ref_lm, nhc=G.NHC, eps=G.eps
     )
     spec = tail_spec(G, R, vocab_shard=V, fp8=fp8)
-    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models.qwen38_pack import pack_weights
-
-    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.tail import vocab_chunk_width, vocab_chunks
+    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models.qwen38_pack import (
+        pack_weights,
+    )
+    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.tail import (
+        vocab_chunk_width,
+        vocab_chunks,
+    )
 
     w = {**hc_weight_arrays("tail", hc, G, R, mix=True)}
     for name, c0, width in vocab_chunks(V, vocab_chunk_width(ex)):
@@ -1094,8 +1261,15 @@ def test_draft_step_kernel_attention_moe_and_greedy_tail(T):
     R, V, Lt = 2, 384, 1
     ex = ExecSpec(R=R, B=2 * T, T=T, ctx=128, interpret=True, tiles=_TILES)
     d = wi.random_wholestep_inputs(
-        31, G, ex, Lt, budget=BUDGET, n_pages=PAGES, identical_experts=True,
-        first="qsa", vocab_shard=V,
+        31,
+        G,
+        ex,
+        Lt,
+        budget=BUDGET,
+        n_pages=PAGES,
+        identical_experts=True,
+        first="qsa",
+        vocab_shard=V,
     )
     d = wi.add_indexer_inputs(31, G, ex, d, Lt, max_groups=MAX_GROUPS, ctx=CTX_C)
     d = wi.add_step_inputs(31, G, ex, d, Lt, ctx=CTX_C)
@@ -1105,15 +1279,27 @@ def test_draft_step_kernel_attention_moe_and_greedy_tail(T):
     ref, _ = wi.wholestep_reference(G, ex, d, Lt)
     d.pop("_step_out")
     want, logits = tail_reference(
-        ref, {n: v[0] for n, v in d["hc"]["tail"].items()}, d["lm_head"],
-        nhc=G.NHC, eps=G.eps,
+        ref,
+        {n: v[0] for n, v in d["hc"]["tail"].items()},
+        d["lm_head"],
+        nhc=G.NHC,
+        eps=G.eps,
     )
     idx = dict(
-        max_groups=MAX_GROUPS, pages_per_seq=d["mtab"].shape[-1], carrier="bf16",
-        chunk_pages=32, n_layers=1,
+        max_groups=MAX_GROUPS,
+        pages_per_seq=d["mtab"].shape[-1],
+        carrier="bf16",
+        chunk_pages=32,
+        n_layers=1,
     )
     spec = wholestep_spec(
-        G, R, L=Lt, qsa=dict(budget=BUDGET), step=True, indexed=idx, first="qsa",
+        G,
+        R,
+        L=Lt,
+        qsa=dict(budget=BUDGET),
+        step=True,
+        indexed=idx,
+        first="qsa",
         tail=dict(vocab_shard=V),
     )
     w_mk, states = wi.pack_wholestep(spec, G, ex, d, Lt)
@@ -1136,13 +1322,23 @@ def test_draft_step_skip_idle_requests_bit_identical(T):
     served request loop / sharded selection / union attention: live rows' residual and
     greedy tokens are byte-identical to the full loop over every request slot (a T = 1
     tile holds 16 request slots, 2 live here)."""
-    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.tail import TOP, greedy_tokens
+    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.tail import (
+        TOP,
+        greedy_tokens,
+    )
 
     R, V, Lt = 2, 384, 1
     ex = ExecSpec(R=R, B=2 * T, T=T, ctx=128, interpret=True, tiles=_TILES)
     d = wi.random_wholestep_inputs(
-        37, G, ex, Lt, budget=BUDGET, n_pages=PAGES, identical_experts=True,
-        first="qsa", vocab_shard=V,
+        37,
+        G,
+        ex,
+        Lt,
+        budget=BUDGET,
+        n_pages=PAGES,
+        identical_experts=True,
+        first="qsa",
+        vocab_shard=V,
     )
     # Live requests first (contexts > 0), the rest of the tile's request slots idle.
     nreq, live = ex.M // T, ex.B // T
@@ -1158,13 +1354,27 @@ def test_draft_step_skip_idle_requests_bit_identical(T):
     got = []
     for skip in (False, True):
         idx = dict(
-            max_groups=MAX_GROUPS, pages_per_seq=d["mtab"].shape[-1], carrier="bf16",
-            chunk_pages=8, n_layers=1, hbm_tables=True, per_request_scores=True,
-            bounded_chunks=True, shard_index=True, union_attn=True, loop_requests=True,
+            max_groups=MAX_GROUPS,
+            pages_per_seq=d["mtab"].shape[-1],
+            carrier="bf16",
+            chunk_pages=8,
+            n_layers=1,
+            hbm_tables=True,
+            per_request_scores=True,
+            bounded_chunks=True,
+            shard_index=True,
+            union_attn=True,
+            loop_requests=True,
             skip_idle=skip,
         )
         spec = wholestep_spec(
-            G, R, L=Lt, qsa=dict(budget=BUDGET), step=True, indexed=idx, first="qsa",
+            G,
+            R,
+            L=Lt,
+            qsa=dict(budget=BUDGET),
+            step=True,
+            indexed=idx,
+            first="qsa",
             tail=dict(vocab_shard=V),
         )
         w_mk, states = wi.pack_wholestep(spec, G, ex, d, Lt)
@@ -1231,8 +1441,12 @@ def test_compaction_exclusive_prefix_matches_reference(S):
     ascending union with its codes, at the 131K / 262K score widths (S = 256 / 512); a
     prefix
     shifted by one chunk is caught."""
-    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep import indexer as ix
-    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep import union_attn as ua
+    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep import (
+        indexer as ix,
+    )
+    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep import (
+        union_attn as ua,
+    )
 
     G, K = S * 128, 64
     rng = np.random.default_rng(S)
@@ -1376,25 +1590,34 @@ def test_partial_last_cycle_ends_on_qsa_matches_reference():
 def test_partial_last_cycle_rel_fetch_bit_identical():
     """`rel_fetch` (trace-time-decoded dense refills, VLLM_TPU_MK_BUCKET_TUNE b4..b32) with a
     partial last cycle: its tiles must be refilled too. A `b < L // period` bound dropped
-    them, and the L45 kernel hung on TPU at every rel_fetch bucket (exos j-ffbb37a8,
-    j-a50b71fd). Scheduling only, so the outputs are byte-identical."""
+    them, and the L45 kernel hung on TPU at every rel_fetch bucket (bench,
+    bench). Scheduling only, so the outputs are byte-identical."""
     base, _ = _partial_last_cycle_run(_TILES)
     rel, _ = _partial_last_cycle_run(dataclasses.replace(_TILES, rel_fetch=True))
     np.testing.assert_array_equal(base, rel)
 
 
-@pytest.mark.parametrize("kw", [
-    dict(long=True, union=True, shard=True, loop=True),
-    dict(long=True, union=True, shard=True),
-    dict(long=True),
-])
+@pytest.mark.parametrize(
+    "kw",
+    [
+        dict(long=True, union=True, shard=True, loop=True),
+        dict(long=True, union=True, shard=True),
+        dict(long=True),
+    ],
+)
 def test_async_selection_dmas_bit_identical(kw):
     """VLLM_TPU_MK_QSEL_ASYNC: the selection's SMEM id copies and the new group's loads /
     stores issued together (waited once) leave every output byte-identical."""
     base = _run_c(rank_ids=True, **kw)
     run = _run_c(rank_ids=True, async_dma=True, **kw)
-    for a, b in ((base[0], run[0]), (base[3], run[3]), (base[4], run[4]), (base[7], run[7]),
-                 (base[8]["_kr_new"], run[8]["_kr_new"]), (base[8]["_ir_new"], run[8]["_ir_new"])):
+    for a, b in (
+        (base[0], run[0]),
+        (base[3], run[3]),
+        (base[4], run[4]),
+        (base[7], run[7]),
+        (base[8]["_kr_new"], run[8]["_kr_new"]),
+        (base[8]["_ir_new"], run[8]["_ir_new"]),
+    ):
         np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
 
 
@@ -1403,12 +1626,28 @@ def test_async_selection_dmas_bit_identical(kw):
 CTX_XREQ = [3001, 100, 3, 2000, 50, 3001, 1, 777]
 
 
-def _xreq_pair(monkeypatch, B: int, dcp: int = 1, skip_idle: bool = False, phys: bool = False,
-               xreq: int = 3):
+def _xreq_pair(
+    monkeypatch,
+    B: int,
+    dcp: int = 1,
+    skip_idle: bool = False,
+    phys: bool = False,
+    xreq: int = 3,
+):
     from vllm_torchtpu.models.qwen4_exp.experimental import pool_layout
 
-    kw = dict(long=True, rank_ids=True, union=True, shard=True, loop=True, B=B, phys=phys,
-              ctx=CTX_XREQ, skip_idle=skip_idle, async_dma=True)
+    kw = dict(
+        long=True,
+        rank_ids=True,
+        union=True,
+        shard=True,
+        loop=True,
+        B=B,
+        phys=phys,
+        ctx=CTX_XREQ,
+        skip_idle=skip_idle,
+        async_dma=True,
+    )
     if dcp > 1:
         monkeypatch.setenv(pool_layout.MAIN_KV_DCP_ENV, str(dcp))
         kw.update(dcp=dcp, shared_kv=True)
@@ -1422,9 +1661,18 @@ def _assert_xreq_identical(base: tuple, run: tuple) -> None:
         np.testing.assert_array_equal(run[8][k], base[8][k], err_msg=k)
 
 
-@pytest.mark.parametrize("B,dcp,xreq", [
-    (8, 1, 3), (8, 2, 3), (32, 1, 3), (32, 2, 3), (64, 2, 3), (8, 1, 2), (8, 2, 2),
-])
+@pytest.mark.parametrize(
+    "B,dcp,xreq",
+    [
+        (8, 1, 3),
+        (8, 2, 3),
+        (32, 1, 3),
+        (32, 2, 3),
+        (64, 2, 3),
+        (8, 1, 2),
+        (8, 2, 2),
+    ],
+)
 def test_xreq_prefetch_bit_identical(monkeypatch, B, dcp, xreq):
     """VLLM_TPU_MK_QSA_XREQ_PREFETCH: the union tile stream continues across the request loop
     (request q+1's ids staged in the second `qu_row` bank, its first tiles issued into the
@@ -1455,7 +1703,9 @@ def test_xreq_prefetch_skip_idle_and_phys_bit_identical(monkeypatch):
 def test_xreq_prefetch_wrong_request_is_caught(monkeypatch):
     """Mutation: the prefetched tiles read the current request's ids instead of the next
     one's; the comparison must fail."""
-    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep import union_attn as ua
+    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep import (
+        union_attn as ua,
+    )
 
     base, _ = _xreq_pair(monkeypatch, 32)
     orig = ua.attend_request
@@ -1467,8 +1717,17 @@ def test_xreq_prefetch_wrong_request_is_caught(monkeypatch):
         return orig(**kw)
 
     monkeypatch.setattr(ua, "attend_request", wrong)
-    run = _run_c(long=True, rank_ids=True, union=True, shard=True, loop=True, B=32,
-                 ctx=CTX_XREQ, async_dma=True, xreq=1)
+    run = _run_c(
+        long=True,
+        rank_ids=True,
+        union=True,
+        shard=True,
+        loop=True,
+        B=32,
+        ctx=CTX_XREQ,
+        async_dma=True,
+        xreq=1,
+    )
     with pytest.raises(AssertionError):
         _assert_xreq_identical(base, run)
 
@@ -1484,8 +1743,17 @@ def _main_run(monkeypatch, B: int, dcp: int = 1, **kw):
     from vllm_torchtpu.models.qwen4_exp.experimental import pool_layout
 
     nlive = B // 4
-    run_kw = dict(long=True, rank_ids=True, union=True, shard=True, loop=True, B=B,
-                  ctx=CTX_MAIN[:nlive] + [0] * (4 - nlive), async_dma=True, xreq=3)
+    run_kw = dict(
+        long=True,
+        rank_ids=True,
+        union=True,
+        shard=True,
+        loop=True,
+        B=B,
+        ctx=CTX_MAIN[:nlive] + [0] * (4 - nlive),
+        async_dma=True,
+        xreq=3,
+    )
     if dcp > 1:
         monkeypatch.setenv(pool_layout.MAIN_KV_DCP_ENV, str(dcp))
         run_kw.update(dcp=dcp, shared_kv=True)
@@ -1499,7 +1767,9 @@ def _assert_live_identical(base: tuple, run: tuple, nlive: int) -> None:
     for i, name in ((0, "residual"), (7, "ids")):
         np.testing.assert_array_equal(run[i], base[i], err_msg=name)
     for i, name in ((3, "ck_new"), (4, "ring_new")):
-        np.testing.assert_array_equal(run[i][:, :nlive], base[i][:, :nlive], err_msg=name)
+        np.testing.assert_array_equal(
+            run[i][:, :nlive], base[i][:, :nlive], err_msg=name
+        )
     for k in ("_kr_new", "_ir_new"):
         np.testing.assert_array_equal(run[8][k], base[8][k], err_msg=k)
 
@@ -1545,15 +1815,40 @@ def _assert_split_close(base: tuple, run: tuple) -> None:
     np.testing.assert_array_equal(run[7], base[7])
 
 
-@pytest.mark.parametrize("ways,kw", [
-    (2, dict()),
-    # The served main-call form: request loop, both prefetches, physical ids, merged exchange,
-    # idle request slots skipped; ragged unions (empty, one tile, full).
-    (2, dict(loop=True, B=32, ctx=[3001, 100, 3, 2000, 0, 0, 0, 0], async_dma=True, xreq=3,
-             phys=True, xmerge=True, skip_idle=True)),
-    (4, dict(loop=True, B=32, ctx=[3001, 100, 3, 2000, 0, 0, 0, 0], async_dma=True, xreq=3,
-             phys=True, xmerge=True, skip_idle=True)),
-])
+@pytest.mark.parametrize(
+    "ways,kw",
+    [
+        (2, dict()),
+        # The served main-call form: request loop, both prefetches, physical ids, merged exchange,
+        # idle request slots skipped; ragged unions (empty, one tile, full).
+        (
+            2,
+            dict(
+                loop=True,
+                B=32,
+                ctx=[3001, 100, 3, 2000, 0, 0, 0, 0],
+                async_dma=True,
+                xreq=3,
+                phys=True,
+                xmerge=True,
+                skip_idle=True,
+            ),
+        ),
+        (
+            4,
+            dict(
+                loop=True,
+                B=32,
+                ctx=[3001, 100, 3, 2000, 0, 0, 0, 0],
+                async_dma=True,
+                xreq=3,
+                phys=True,
+                xmerge=True,
+                skip_idle=True,
+            ),
+        ),
+    ],
+)
 def test_union_split_attention_matches_unsplit(ways, kw):
     """VLLM_TPU_MK_QSA_UNION_SPLIT (R = `ways` ranks sharing one KV head, unsplit pool): each
     rank attends every rank's heads over its run of every request's union tiles and the
@@ -1562,8 +1857,16 @@ def test_union_split_attention_matches_unsplit(ways, kw):
     caught."""
     # One KV head shared by all `ways` ranks, as served (R = 4 needs heads divisible by 4)
     geom = dataclasses.replace(G, NH=8 if ways == 4 else G.NH, NKV=1)
-    base_kw = dict(long=True, rank_ids=True, union=True, shard=True, shared_kv=True, R=ways,
-                   geom=geom, **kw)
+    base_kw = dict(
+        long=True,
+        rank_ids=True,
+        union=True,
+        shard=True,
+        shared_kv=True,
+        R=ways,
+        geom=geom,
+        **kw,
+    )
     base = _run_c(**base_kw)
     _assert_split_close(base, _run_c(**base_kw, union_split=ways))
     base_kw["shared_kv"] = False
@@ -1576,7 +1879,9 @@ def test_qsa_xmerge_lost_union_is_caught(monkeypatch):
     exchange); the comparison must fail."""
     from jax.experimental import pallas as pl
 
-    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep import qsa_full_c as qc
+    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep import (
+        qsa_full_c as qc,
+    )
 
     base = _main_run(monkeypatch, 16)
     orig = qc.QSAFullStepBlock._gather_runs

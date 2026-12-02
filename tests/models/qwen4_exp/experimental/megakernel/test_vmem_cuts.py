@@ -52,13 +52,19 @@ def _plain(B: int, tiles):
     import jax
     import numpy as np
     from jax.sharding import Mesh
-
     from tests.models.qwen4_exp.experimental.megakernel import test_wholestep as tw
-    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import kernel
-    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.exec_spec import ExecSpec
-    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models.qwen38_pack import shard_step_inputs
-    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep import inputs as wi
-    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.spec import wholestep_spec
+
+    from vllm_torchtpu.megakernel.core import kernel
+    from vllm_torchtpu.megakernel.core.exec_spec import ExecSpec
+    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models.qwen38_pack import (
+        shard_step_inputs,
+    )
+    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep import (
+        inputs as wi,
+    )
+    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.spec import (
+        wholestep_spec,
+    )
 
     R, T = 2, 4
     ex = ExecSpec(R=R, B=B, T=T, ctx=128, interpret=True, tiles=tiles)
@@ -91,7 +97,6 @@ def _served(tiles, full: bool):
 
 def _child(case: str) -> None:
     import numpy as np
-
     from tests.models.qwen4_exp.experimental.megakernel import test_wholestep as tw
 
     base = tw._TILES
@@ -103,7 +108,7 @@ def _child(case: str) -> None:
         full = case == "served_b8"
         a, b = _served(base, full), _served(cut, full)
     assert len(a) == len(b) and a, (len(a), len(b))
-    for i, (x, y) in enumerate(zip(a, b)):
+    for i, (x, y) in enumerate(zip(a, b, strict=False)):
         assert x.shape == y.shape, (i, x.shape, y.shape)
         assert np.isfinite(x.astype(np.float32)).all() or x.dtype.kind in "iu", i
         np.testing.assert_array_equal(x, y, err_msg=f"{case} output {i}")
@@ -123,6 +128,7 @@ def test_vmem_cuts_bitwise(case):
     env["PYTHONPATH"] = os.pathsep.join([root, env.get("PYTHONPATH", "")])
     r = subprocess.run(
         [sys.executable, os.path.abspath(__file__), case],
+        check=False,
         env=env,
         capture_output=True,
         text=True,

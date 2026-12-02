@@ -40,10 +40,10 @@ os.environ["XLA_FLAGS"] = _xla_flags
 import pytest  # noqa: E402
 from jax.experimental.pallas import tpu as pltpu  # noqa: E402
 
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.exec_spec import ExecSpec, Tiles  # noqa: E402
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.ops import BF16, F32, FP8, rmsnorm  # noqa: E402
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.spec import (  # noqa: E402
-    Block,
+from vllm_torchtpu.megakernel.core.exec_spec import ExecSpec, Tiles
+from vllm_torchtpu.megakernel.core.module import Module as Block
+from vllm_torchtpu.megakernel.core.ops import BF16, F32, FP8, rmsnorm
+from vllm_torchtpu.megakernel.core.spec import (
     LayerType,
     ModelSpec,
     ScratchReq,
@@ -380,7 +380,7 @@ def with_tile_fields(t: Any, fields: Mapping[str, Any]) -> Any:
         if "." in k:
             block, field = k.split(".", 1)
             blocks.setdefault(block, {})[field] = v
-    return dataclasses.replace(t, **core).with_blocks(blocks)
+    return dataclasses.replace(t, **core).with_modules(blocks)
 
 
 def tile_field(t: Any, key: str) -> Any:

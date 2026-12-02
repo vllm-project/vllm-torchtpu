@@ -87,13 +87,13 @@ from vllm_torchtpu.layers.core.sequence_layout import (
     SequenceLayoutKind,
 )
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.megakernel.core.errors import MegakernelConfigError
 from vllm_torchtpu.models.qwen4_exp.experimental import envs
 from vllm_torchtpu.models.qwen4_exp.experimental.compilation.direct_dispatch import (
     tpu_compile as _tpu_compile,
 )
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import envs as mk_envs
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.errors import (
-    MegakernelConfigError,
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.driver import (
     MegakernelSetupError,
 )
 from vllm_torchtpu.models.qwen4_exp.experimental.runner import (

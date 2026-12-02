@@ -24,19 +24,23 @@ import numpy as np
 import pytest
 from jax.sharding import Mesh
 
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import kernel
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.blocks.hc import (
+from vllm_torchtpu.megakernel.core import kernel
+from vllm_torchtpu.megakernel.core.exec_spec import ExecSpec, Tiles
+from vllm_torchtpu.megakernel.core.modules.hc import (
     RESIDUAL_OUT,
     HCSublayer,
     hc_combine,
     hc_mix,
 )
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.blocks.moe import MoEBlock
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.exec_spec import ExecSpec, Tiles
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models import qwen35
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models.qwen38_pack import pack_weights, shard_step_inputs
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.ops import BF16, F32
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.spec import LayerType, ModelSpec
+from vllm_torchtpu.megakernel.core.modules.moe import MoEModule as MoEBlock
+from vllm_torchtpu.megakernel.core.ops import BF16, F32
+from vllm_torchtpu.megakernel.core.spec import LayerType, ModelSpec
+from vllm_torchtpu.megakernel.core.weights.spec_inputs import random_spec_inputs
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models import qwen38
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models.qwen38_pack import (
+    pack_weights,
+    shard_step_inputs,
+)
 
 NHC, H_SUB, LOWRANK = 4, 256, 64
 
@@ -51,6 +55,10 @@ class _ResidualGeometry:
     H: int = NHC * H_SUB
     eps: float = 1e-6
     zero_centered_norm: bool = True
+
+    def check(self, ex: ExecSpec) -> None:
+        assert self.L >= 1 and self.H > 0 and self.H % 128 == 0
+        assert ex.R >= 1 and 1 <= ex.B <= ex.M <= 128
 
 
 def _hc_params(key: jax.Array, L: int) -> dict[str, jax.Array]:
@@ -67,7 +75,7 @@ def _hc_params(key: jax.Array, L: int) -> dict[str, jax.Array]:
 def _hc_weight_arrays(name: str, hc: dict[str, jax.Array], R: int) -> dict[str, Any]:
     blk = HCSublayer(
         MoEBlock(),
-        inner_geometry=dataclasses.replace(qwen35.TINY, H=H_SUB),
+        inner_geometry=dataclasses.replace(qwen38.TINY.inner(R, 1), H=H_SUB),
         nhc=NHC,
         lowrank=LOWRANK,
     )
@@ -166,16 +174,19 @@ def _run_hc_moe(
     B = 2 * T
     ex = ExecSpec(R=R, B=B, T=T, ctx=128, interpret=True, tiles=tiles)
     gi = dataclasses.replace(
-        qwen35.TINY,
+        qwen38.TINY.inner(R, 1),
         L=1,
         att_every=1,
         H=H_SUB,
+        NH=max(8, R),
         IS=max(256, 128 * R),  # a 128-lane shared-expert slice per rank
         moe_tp=False,
         e_slots=e_slots,
     )
     g = _ResidualGeometry()
-    pos, _, w_l, _ = qwen35.random_logical_inputs(jax.random.PRNGKey(30), gi, ex)
+    pos, _, w_l, _ = random_spec_inputs(
+        jax.random.PRNGKey(31), qwen38.inner_spec(gi), ex
+    )
     # Library test scales give a ~5e-5 MoE delta; scale the output projections so
     # the sublayer is visible next to the residual.
     w_l = {**w_l, "e2_s": w_l["e2_s"] * 2000.0, "sh2_s": w_l["sh2_s"] * 2000.0}
@@ -259,9 +270,9 @@ def test_hc_allreduce_folded_payload_bit_identical(R: int, hier: int):
     from jax.experimental.pallas import tpu as pltpu
     from jax.sharding import PartitionSpec as P
 
-    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.blocks.hc import comm as hc_comm
-    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.comm import AllReduceRing
-    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.ops import I32
+    from vllm_torchtpu.megakernel.core.collectives import AllReduceRing
+    from vllm_torchtpu.megakernel.core.modules.hc import comm as hc_comm
+    from vllm_torchtpu.megakernel.core.ops import I32
 
     devs = jax.devices("cpu")
     assert len(devs) >= R, f"Expected >= {R} CPU devices, found {len(devs)}"
@@ -283,7 +294,7 @@ def test_hc_allreduce_folded_payload_bit_identical(R: int, hier: int):
         names = list(reqs)
 
         def body(x_ref, out_ref, *scr_refs):
-            scr = {n[3:]: r for n, r in zip(names, scr_refs)}
+            scr = {n[3:]: r for n, r in zip(names, scr_refs, strict=False)}
             me = lax.axis_index("tp").astype(I32)
             if R > 1:
                 bar = pltpu.get_barrier_semaphore()
@@ -345,7 +356,7 @@ def test_hc_moe_copy_rounds_matches_reference(T: int, R: int, e_slots: int):
     """`copy_rounds` places the redundant copies in vector code: the residual matches
     the reference, and the placement does stream copies (zeroed copy scales change
     it)."""
-    tiles = _TILES.with_blocks({"moe": {"copy_rounds": True}})
+    tiles = _TILES.with_modules({"moe": {"copy_rounds": True}})
     kw = dict(e_slots=e_slots, tiles=tiles, R=R)
     out, ref = _run_hc_moe(T, split=True, **kw)
     for r in range(out.shape[0]):

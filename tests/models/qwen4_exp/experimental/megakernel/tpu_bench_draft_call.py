@@ -32,13 +32,22 @@ import numpy as np
 from jax.sharding import NamedSharding
 from jax.sharding import PartitionSpec as P
 
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import kernel
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.exec_spec import ExecSpec
+from vllm_torchtpu.megakernel.core import kernel
+from vllm_torchtpu.megakernel.core.exec_spec import ExecSpec
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models import qwen38
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.qwen38_draft import build_draft_call, draft_spec
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.qwen38_gdn_state import Qwen38GdnPoolLayout
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.qwen38_wholestep_cache import QSALayerCache
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.qwen38_wholestep_call import wholestep_tiles
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.qwen38_draft import (
+    build_draft_call,
+    draft_spec,
+)
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.qwen38_gdn_state import (
+    Qwen38GdnPoolLayout,
+)
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.qwen38_wholestep_cache import (
+    QSALayerCache,
+)
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.qwen38_wholestep_call import (
+    wholestep_tiles,
+)
 
 
 def device_report(trace_dir: str, tag: str) -> None:
@@ -63,10 +72,15 @@ def device_report(trace_dir: str, tag: str) -> None:
                 ops = [(e.start_ns, e.duration_ns, e.name) for e in line.events]
         big = [m for m in mods if m[1] >= 50_000]
         if not big:
-            print(f"{tag} profile: no module >= 50 us ({len(mods)} modules)", flush=True)
+            print(
+                f"{tag} profile: no module >= 50 us ({len(mods)} modules)", flush=True
+            )
             return
-        print(f"{tag} device per call median {np.median([m[1] for m in big]) / 1e3:.1f} us "
-              f"({len(big)} calls; module {big[0][2][:60]})", flush=True)
+        print(
+            f"{tag} device per call median {np.median([m[1] for m in big]) / 1e3:.1f} us "
+            f"({len(big)} calls; module {big[0][2][:60]})",
+            flush=True,
+        )
         tot = collections.Counter()
         for st, du, _ in big:
             for o in ops:
@@ -78,8 +92,11 @@ def device_report(trace_dir: str, tag: str) -> None:
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--reqs", default="1,2,4", help="requests per call (rows = reqs * T, "
-                    "rounded up to 4)")
+    ap.add_argument(
+        "--reqs",
+        default="1,2,4",
+        help="requests per call (rows = reqs * T, rounded up to 4)",
+    )
     ap.add_argument("--T", type=int, nargs="+", default=[1, 4])
     ap.add_argument("--ctx", type=int, default=3000)
     ap.add_argument("--budget", type=int, default=128)
@@ -87,15 +104,24 @@ def main():
     ap.add_argument("--vocab-shard", type=int, default=31040)
     ap.add_argument("--iters", type=int, default=20)
     ap.add_argument("--wstd", type=float, default=0.02)
-    ap.add_argument("--served-flags", action="store_true",
-                    help="shard / union / loop indexer modes (the served whole-step's)")
-    ap.add_argument("--profile", default="", help="trace dir: device time per call + top ops")
-    ap.add_argument("--skip-idle", type=int, default=1, help="skip idle request slots (served loop)")
+    ap.add_argument(
+        "--served-flags",
+        action="store_true",
+        help="shard / union / loop indexer modes (the served whole-step's)",
+    )
+    ap.add_argument(
+        "--profile", default="", help="trace dir: device time per call + top ops"
+    )
+    ap.add_argument(
+        "--skip-idle", type=int, default=1, help="skip idle request slots (served loop)"
+    )
     ap.add_argument("--trace-only", action="store_true")
     ap.add_argument("--interpret", action="store_true")
     a = ap.parse_args()
     if a.served_flags:  # VLLM_TPU_MEGAKERNEL=...,wholeshard=1,wholeunion=1,wholeloop=1
-        from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime import qwen38_wholestep_call as wsc
+        from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime import (
+            qwen38_wholestep_call as wsc,
+        )
 
         wsc.SHARD_INDEX = wsc.UNION_ATTN = wsc.LOOP_REQUESTS = True
     import vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.qwen38_draft as qd
@@ -112,9 +138,11 @@ def main():
         pltpu.get_tpu_info = lambda: chip
     devs = jax.devices()
     by_id = {d.id: d for d in devs}
-    order = [i for i in (0, 1, 4, 5, 6, 7, 2, 3) if i in by_id] if len(devs) >= 8 else [
-        d.id for d in devs[:8]
-    ]
+    order = (
+        [i for i in (0, 1, 4, 5, 6, 7, 2, 3) if i in by_id]
+        if len(devs) >= 8
+        else [d.id for d in devs[:8]]
+    )
     mesh = jax.sharding.Mesh(np.array([by_id[i] for i in order]), ("tp",))
     R = mesh.size
     g = qwen38.FULL
@@ -131,14 +159,26 @@ def main():
             layout = Qwen38GdnPoolLayout(
                 pool_shape=(NB * 4, 128, 1, 4, 256), pool_dtype="float8_e4m3fn"
             )
-            kw = dict(budget=a.budget, max_groups=a.max_groups, norm_eps=1e-6,
-                      rotary_dim=64, vocab_shard=a.vocab_shard)
+            kw = dict(
+                budget=a.budget,
+                max_groups=a.max_groups,
+                norm_eps=1e-6,
+                rotary_dim=64,
+                vocab_shard=a.vocab_shard,
+            )
             call, in_specs, out_specs, donate = build_draft_call(
                 mesh, g, B, T, layout, layer, interpret=a.interpret, **kw
             )
-            ex = ExecSpec(R=R, B=B, T=T, ctx=128, tiles=wholestep_tiles(B, a.max_groups))
-            spec = draft_spec(g, R, budget=a.budget, max_groups=a.max_groups,
-                              vocab_shard=a.vocab_shard)
+            ex = ExecSpec(
+                R=R, B=B, T=T, ctx=128, tiles=wholestep_tiles(B, a.max_groups)
+            )
+            spec = draft_spec(
+                g,
+                R,
+                budget=a.budget,
+                max_groups=a.max_groups,
+                vocab_shard=a.vocab_shard,
+            )
             _, info = kernel.make_step(mesh, spec, ex)
             p, wsh = info["plan"], info["wshape"]
             key = jax.random.PRNGKey(0)
@@ -150,7 +190,10 @@ def main():
                 key, k = jax.random.split(key)
                 if jnp.issubdtype(dtype, jnp.floating):
                     return jax.device_put(
-                        (jax.random.normal(k, shape, jnp.float32) * a.wstd).astype(dtype), tp
+                        (jax.random.normal(k, shape, jnp.float32) * a.wstd).astype(
+                            dtype
+                        ),
+                        tp,
                     )
                 return jax.device_put(jnp.zeros(shape, dtype), tp)
 
@@ -158,12 +201,16 @@ def main():
             for n in p.w_names:
                 s = wsh[n]
                 if kernel.is_tupled_weight(s):
-                    ws += [rnd((R * x.shape[0],) + tuple(x.shape[1:]), x.dtype) for x in s]
+                    ws += [
+                        rnd((R * x.shape[0],) + tuple(x.shape[1:]), x.dtype) for x in s
+                    ]
                 else:
                     ws.append(rnd((R * s[0][0],) + tuple(s[0][1:]), s[1]))
             rng = np.random.default_rng(0)
             free = iter(rng.permutation(np.arange(4, 4 * NB)))
-            ctx = np.array([a.ctx + q for q in range(nreq)] + [0] * (NR - nreq), np.int32)
+            ctx = np.array(
+                [a.ctx + q for q in range(nreq)] + [0] * (NR - nreq), np.int32
+            )
             qsl = np.array([min(q, nreq) * T for q in range(NR + 1)], np.int32)
             main = np.zeros((NR, pps), np.int32)
             comp = np.zeros((NR, pps), np.int32)
@@ -183,26 +230,48 @@ def main():
                 jnp.bfloat16,
             )
             hidden = rnd((R * B, g.NHC * g.H), jnp.bfloat16)
-            pool = jax.jit(
-                lambda nb=NB: jnp.zeros((R * nb * 4, 128, 1, 4, 256), jnp.float8_e4m3fn),
-                out_shardings=tp,
-            )() if not a.trace_only else rnd((R * NB * 4, 128, 1, 4, 256),
-                                             jnp.float8_e4m3fn)
+            pool = (
+                jax.jit(
+                    lambda nb=NB: jnp.zeros(
+                        (R * nb * 4, 128, 1, 4, 256), jnp.float8_e4m3fn
+                    ),
+                    out_shardings=tp,
+                )()
+                if not a.trace_only
+                else rnd((R * NB * 4, 128, 1, 4, 256), jnp.float8_e4m3fn)
+            )
             put = lambda x: jax.device_put(jnp.asarray(x), rep)  # noqa: E731
-            args = [hidden, *ws, pool, put(ring.reshape(-1)), put(main.reshape(-1)),
-                    put(comp.reshape(-1)), put(positions), put(qsl), put(ctx), put(trig),
-                    put(jnp.zeros((256,), jnp.bfloat16)), put(jnp.zeros((128,), jnp.bfloat16))]
+            args = [
+                hidden,
+                *ws,
+                pool,
+                put(ring.reshape(-1)),
+                put(main.reshape(-1)),
+                put(comp.reshape(-1)),
+                put(positions),
+                put(qsl),
+                put(ctx),
+                put(trig),
+                put(jnp.zeros((256,), jnp.bfloat16)),
+                put(jnp.zeros((128,), jnp.bfloat16)),
+            ]
             f = jax.jit(call, donate_argnums=donate)
             if a.trace_only:
                 out = jax.eval_shape(f, *args)
-                print(f"T={T} reqs={nreq} B={B} traced: {[o.shape for o in out]}", flush=True)
+                print(
+                    f"T={T} reqs={nreq} B={B} traced: {[o.shape for o in out]}",
+                    flush=True,
+                )
                 continue
             t0 = time.time()
             res, tok, pool = f(*args)
             jax.block_until_ready(res)
-            print(f"T={T} reqs={nreq} B={B} first call {time.time() - t0:.1f} s finite "
-                  f"{float(jnp.isfinite(res.astype(jnp.float32)).mean()):.4f} tokens "
-                  f"{np.asarray(tok)[:nreq * T].tolist()[:8]}", flush=True)
+            print(
+                f"T={T} reqs={nreq} B={B} first call {time.time() - t0:.1f} s finite "
+                f"{float(jnp.isfinite(res.astype(jnp.float32)).mean()):.4f} tokens "
+                f"{np.asarray(tok)[: nreq * T].tolist()[:8]}",
+                flush=True,
+            )
             pi = 1 + len(ws)
             ts = []
             for _ in range(a.iters):
@@ -220,8 +289,11 @@ def main():
                     jax.block_until_ready((res, tok, pool))
                 device_report(d, f"T={T} reqs={nreq} B={B}")
             ts = np.sort(np.asarray(ts) * 1e3)
-            print(f"T={T} reqs={nreq} B={B} draft-step call median {np.median(ts):.3f} ms "
-                  f"p10 {ts[len(ts) // 10]:.3f}", flush=True)
+            print(
+                f"T={T} reqs={nreq} B={B} draft-step call median {np.median(ts):.3f} ms "
+                f"p10 {ts[len(ts) // 10]:.3f}",
+                flush=True,
+            )
 
 
 if __name__ == "__main__":

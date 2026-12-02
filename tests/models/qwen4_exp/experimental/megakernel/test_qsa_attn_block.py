@@ -30,7 +30,7 @@ import pytest
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.blocks.qsa_attn.block import (
+from vllm_torchtpu.megakernel.core.modules.qsa_attn.block import (
     MICRO,
     TILE,
     _unpack_kv,
@@ -334,7 +334,7 @@ def test_unpack_kv_bit_identical_over_all_byte_pairs(off):
     raw = _slot_with_all_pairs(off)
     got = _unpacked(raw, off, lambda ref, o: _unpack_kv(ref, o, True))
     old = _unpacked(raw, off, _unpack_kv_bytewise)
-    for c, g, o in zip((2 * off, 2 * off + 1), got, old):
+    for c, g, o in zip((2 * off, 2 * off + 1), got, old, strict=False):
         np.testing.assert_array_equal(g.view(np.uint32), o.view(np.uint32))
         want = raw[:, 0, c].view(ml_dtypes.float8_e4m3fn).astype(np.float32)
         np.testing.assert_array_equal(g, want)  # NaN == NaN here
@@ -348,5 +348,5 @@ def test_unpack_kv_tpu_path_matches_interpret(off, rows):
     raw = _slot_with_all_pairs(off, rows)
     got = _unpacked(raw, off, lambda ref, o: _unpack_kv(ref, o, False), False)
     want = _unpacked(raw, off, lambda ref, o: _unpack_kv(ref, o, True))
-    for g, w in zip(got, want):
+    for g, w in zip(got, want, strict=False):
         np.testing.assert_array_equal(g.view(np.uint32), w.view(np.uint32))

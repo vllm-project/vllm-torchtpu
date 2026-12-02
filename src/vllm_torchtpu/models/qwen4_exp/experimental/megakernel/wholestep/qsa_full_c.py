@@ -41,7 +41,6 @@ outputs for a post-kernel scatter:
 from __future__ import annotations
 
 import functools
-
 from typing import Any
 
 import jax
@@ -49,14 +48,25 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-from ..blocks.qsa_attn.block import MICRO, _unpack_kv, attend_row
-from ..exec_spec import ExecSpec
-from ..ops import BF16, F32, I32, rmsnorm, rnd
-from ..spec import ExtraInput, ScratchReq, SmallField, StateDecl
+from vllm_torchtpu.megakernel.core.exec_spec import ExecSpec
+from vllm_torchtpu.megakernel.core.modules.qsa_attn.block import (
+    MICRO,
+    _unpack_kv,
+    attend_row,
+)
+from vllm_torchtpu.megakernel.core.ops import BF16, F32, I32, rmsnorm
+from vllm_torchtpu.megakernel.core.ops import round_bf16 as rnd
+from vllm_torchtpu.megakernel.core.spec import (
+    ExtraInput,
+    ScratchReq,
+    SmallField,
+    StateDecl,
+)
+
 from . import indexer as ix
 from . import union_attn as ua
-from .qsa_full import OFFSET, POOL, ROPE, SCALES
-from .qsa_full_b import CK, GPK, IDX_N, IDX_W, MTAB, NVIS, TAIL, QSAFullIndexedBlock
+from .qsa_full import POOL, SCALES
+from .qsa_full_b import GPK, IDX_N, IDX_W, MTAB, NVIS, TAIL, QSAFullIndexedBlock
 
 CTXQ = "qsa_ctx"  # [requests] tokens before this step
 RING = "qsa_ring"  # [requests, 8, 128] raw index-key ring (lane = position % 8)
@@ -129,7 +139,9 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
     each, and the even core selects. Both are scheduling only.
     """
 
-    def __init__(self, *, early_loads: bool = False, pair_score: bool = False, **kw: Any):
+    def __init__(
+        self, *, early_loads: bool = False, pair_score: bool = False, **kw: Any
+    ):
         super().__init__(**kw)
         self.early_loads, self.pair_score = bool(early_loads), bool(pair_score)
 
@@ -176,43 +188,69 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
 
     def scratch(self, g: Any, ex: ExecSpec, plan: Any) -> list[ScratchReq]:
         nreq, f8 = ex.MB // ex.T, jnp.float8_e4m3fn
-        return super().scratch(g, ex, plan) + [
-            ScratchReq("qc_ring", pltpu.VMEM((8, ix.IDX_DIM), BF16)),
-            ScratchReq("qc_rope", pltpu.VMEM((1, 128), F32)),
-            ScratchReq("qc_ck", pltpu.VMEM((1, ix.IDX_DIM), BF16)),
-            ScratchReq("qc_rnew", pltpu.VMEM((8, ix.IDX_DIM), BF16)),
-            ScratchReq("qc_old", pltpu.VMEM((MICRO, 1, 4, 256), f8)),
-            ScratchReq("qc_rk", pltpu.VMEM((nreq, 8, 256), F32)),
-            ScratchReq("qc_rv", pltpu.VMEM((nreq, 8, 256), F32)),
-            ScratchReq("qc_sga", pltpu.SMEM((ex.MB,), I32)),
-            ScratchReq("qc_sem", pltpu.SemaphoreType.DMA((4,))),
-            ScratchReq("qf_kr", pltpu.VMEM((ex.MB, g.HD), BF16)),
-            ScratchReq("qc_ir", pltpu.VMEM((ex.MB, ix.IDX_DIM), BF16)),
-            ScratchReq("qc_osem", pltpu.SemaphoreType.DMA((2,))),
-        ] + ([
-            # Request-major copies for the traced request index of `loop_requests`: a dynamic
-            # `[q * T, (q + 1) * T)` sublane window of a row-major tile is not provably aligned
-            # (Mosaic E2003, j-bfd3a7f8); a leading-dim index is.
-            ScratchReq("qc_irq", pltpu.VMEM((nreq, ex.T, ix.IDX_DIM), F32)),
-            ScratchReq("qc_kvq", pltpu.VMEM((nreq, ex.T, 2 * g.HD), F32)),
-        ] if self.loop_requests else []) + ([
-            # `xreq_loads`: the request loop's loads, one bank per request, all issued
-            # before the loop.
-            ScratchReq("qx_ring", pltpu.VMEM((nreq, 8, ix.IDX_DIM), BF16)),
-            ScratchReq("qx_rope", pltpu.VMEM((nreq, 1, 128), F32)),
-            ScratchReq("qx_old", pltpu.VMEM((nreq, MICRO, 1, 4, 256), f8)),
-            ScratchReq("qx_sem", pltpu.SemaphoreType.DMA((3 * nreq,))),
-        ] if self.xreq_loads else []) + ([
-            # `early_loads` with the request loop's async DMAs: each request's completed key
-            # and ring rows keep their own slot until the loop's end (`_store_waits`).
-            ScratchReq("qc_ckq", pltpu.VMEM((nreq, 1, ix.IDX_DIM), BF16)),
-            ScratchReq("qc_rnewq", pltpu.VMEM((nreq, 8, ix.IDX_DIM), BF16)),
-        ] if self.early_loads and self.loop_requests and self.async_dma else []) + ([
-            # `_paired`: the odd core's score-column copies to the even core (send, recv).
-            ScratchReq("qp_sem", pltpu.SemaphoreType.DMA((2,))),
-        ] if self._paired(ex) else []) + (self._shard_scratch(ex) if self.shard_index else []) + (
-            self._union_scratch(ex) if self.union_attn else []
-        ) + (self._dcp_scratch(g, ex) if self.split > 1 else [])
+        return (
+            super().scratch(g, ex, plan)
+            + [
+                ScratchReq("qc_ring", pltpu.VMEM((8, ix.IDX_DIM), BF16)),
+                ScratchReq("qc_rope", pltpu.VMEM((1, 128), F32)),
+                ScratchReq("qc_ck", pltpu.VMEM((1, ix.IDX_DIM), BF16)),
+                ScratchReq("qc_rnew", pltpu.VMEM((8, ix.IDX_DIM), BF16)),
+                ScratchReq("qc_old", pltpu.VMEM((MICRO, 1, 4, 256), f8), packed=True),
+                ScratchReq("qc_rk", pltpu.VMEM((nreq, 8, 256), F32)),
+                ScratchReq("qc_rv", pltpu.VMEM((nreq, 8, 256), F32)),
+                ScratchReq("qc_sga", pltpu.SMEM((ex.MB,), I32)),
+                ScratchReq("qc_sem", pltpu.SemaphoreType.DMA((4,))),
+                ScratchReq("qf_kr", pltpu.VMEM((ex.MB, g.HD), BF16)),
+                ScratchReq("qc_ir", pltpu.VMEM((ex.MB, ix.IDX_DIM), BF16)),
+                ScratchReq("qc_osem", pltpu.SemaphoreType.DMA((2,))),
+            ]
+            + (
+                [
+                    # Request-major copies for the traced request index of `loop_requests`: a dynamic
+                    # `[q * T, (q + 1) * T)` sublane window of a row-major tile is not provably aligned
+                    # (Mosaic E2003, bench); a leading-dim index is.
+                    ScratchReq("qc_irq", pltpu.VMEM((nreq, ex.T, ix.IDX_DIM), F32)),
+                    ScratchReq("qc_kvq", pltpu.VMEM((nreq, ex.T, 2 * g.HD), F32)),
+                ]
+                if self.loop_requests
+                else []
+            )
+            + (
+                [
+                    # `xreq_loads`: the request loop's loads, one bank per request, all issued
+                    # before the loop.
+                    ScratchReq("qx_ring", pltpu.VMEM((nreq, 8, ix.IDX_DIM), BF16)),
+                    ScratchReq("qx_rope", pltpu.VMEM((nreq, 1, 128), F32)),
+                    ScratchReq(
+                        "qx_old", pltpu.VMEM((nreq, MICRO, 1, 4, 256), f8), packed=True
+                    ),
+                    ScratchReq("qx_sem", pltpu.SemaphoreType.DMA((3 * nreq,))),
+                ]
+                if self.xreq_loads
+                else []
+            )
+            + (
+                [
+                    # `early_loads` with the request loop's async DMAs: each request's completed key
+                    # and ring rows keep their own slot until the loop's end (`_store_waits`).
+                    ScratchReq("qc_ckq", pltpu.VMEM((nreq, 1, ix.IDX_DIM), BF16)),
+                    ScratchReq("qc_rnewq", pltpu.VMEM((nreq, 8, ix.IDX_DIM), BF16)),
+                ]
+                if self.early_loads and self.loop_requests and self.async_dma
+                else []
+            )
+            + (
+                [
+                    # `_paired`: the odd core's score-column copies to the even core (send, recv).
+                    ScratchReq("qp_sem", pltpu.SemaphoreType.DMA((2,))),
+                ]
+                if self._paired(ex)
+                else []
+            )
+            + (self._shard_scratch(ex) if self.shard_index else [])
+            + (self._union_scratch(ex) if self.union_attn else [])
+            + (self._dcp_scratch(g, ex) if self.split > 1 else [])
+        )
 
     def _dcp_scratch(self, g: Any, ex: ExecSpec) -> list[ScratchReq]:
         """Main-KV DCP / union split over a group of `S = self.split` ranks (`me ^ j`, j < S):
@@ -224,20 +262,30 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
         whole `[MB, HD]` heads (`qf_gh`: the gates, head-major)."""
         # The union split's group must share one KV head: rank r holds head r // (R / NKV).
         assert not self.union_split or (ex.R // g.NKV) % self.union_split == 0, (
-            ex.R, g.NKV, self.union_split)
+            ex.R,
+            g.NKV,
+            self.union_split,
+        )
         nh, P = self.nh(g, ex), self.split - 1
         assert nh <= 128, nh
         o, lse = pltpu.VMEM((nh, ex.MB, g.HD), F32), pltpu.VMEM((ex.MB, 128), F32)
-        po, plse = pltpu.VMEM((P, nh, ex.MB, g.HD), F32), pltpu.VMEM((P, ex.MB, 128), F32)
+        po, plse = (
+            pltpu.VMEM((P, nh, ex.MB, g.HD), F32),
+            pltpu.VMEM((P, ex.MB, 128), F32),
+        )
         return [
             ScratchReq("qd_q", pltpu.VMEM((P, ex.MB, nh, g.HD), F32)),
             ScratchReq("qf_gh", o),
-            ScratchReq("qd_o", o), ScratchReq("qd_l", lse),
-            ScratchReq("qd_os", po), ScratchReq("qd_ls", plse),
-            ScratchReq("qd_or", po), ScratchReq("qd_lr", plse),
+            ScratchReq("qd_o", o),
+            ScratchReq("qd_l", lse),
+            ScratchReq("qd_os", po),
+            ScratchReq("qd_ls", plse),
+            ScratchReq("qd_or", po),
+            ScratchReq("qd_lr", plse),
         ] + [
             ScratchReq(f"qd_{k}sem{i}", pltpu.SemaphoreType.DMA((P,)))
-            for i in range(3) for k in "sr"
+            for i in range(3)
+            for k in "sr"
         ]
 
     def _dcp_owned(self, ctx: Any, pos: Any) -> Any:
@@ -261,7 +309,8 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
             ScratchReq("qu_n", pltpu.SMEM((nreq, D), I32)),
             # `xreq_prefetch`: request q's ids, request q+1's, request q+2's being staged.
             ScratchReq(
-                "qu_row", pltpu.SMEM((XREQ_BANKS if self.xreq_prefetch else 1, KU + 128), I32)
+                "qu_row",
+                pltpu.SMEM((XREQ_BANKS if self.xreq_prefetch else 1, KU + 128), I32),
             ),
             ScratchReq("qu_sem", pltpu.SemaphoreType.DMA((3,))),
             ScratchReq("qu_st", pltpu.VMEM((1, 128), I32)),
@@ -281,7 +330,10 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
             npr, n = self._shard_rows(ex)[0], max(ex.R - 1, 1)
             out += [
                 ScratchReq("qgu_send", pltpu.VMEM((npr, 1, 2 * D * KU + 128), I32)),
-                ScratchReq("qgu_recv", pltpu.VMEM((self._runs(ex), npr, 1, 2 * D * KU + 128), I32)),
+                ScratchReq(
+                    "qgu_recv",
+                    pltpu.VMEM((self._runs(ex), npr, 1, 2 * D * KU + 128), I32),
+                ),
                 ScratchReq("qgu_ssem", pltpu.SemaphoreType.DMA((n,))),
                 ScratchReq("qgu_rsem", pltpu.SemaphoreType.DMA((n,))),
             ]
@@ -326,10 +378,17 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
         """`pair_score` applies: the merged exchange of the sharded request loop over the deep
         key ring, no DCP, and at most one request per core pair (`R / 2` request slots)."""
         return bool(
-            self.pair_score and self.shard_index and self.loop_requests and self.xmerge
-            and self.carrier and self.bounded_chunks and self.key_slots > 2
-            and not self.compressed_dcp and self.dcp == 1
-            and ex.R % 2 == 0 and ex.MB // ex.T <= ex.R // 2
+            self.pair_score
+            and self.shard_index
+            and self.loop_requests
+            and self.xmerge
+            and self.carrier
+            and self.bounded_chunks
+            and self.key_slots > 2
+            and not self.compressed_dcp
+            and self.dcp == 1
+            and ex.R % 2 == 0
+            and ex.MB // ex.T <= ex.R // 2
         )
 
     def _half(self, ctx: Any, q: Any) -> tuple[Any, Any, Any]:
@@ -346,13 +405,22 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
         """Remote copy of score column `col` (rows `[0, T)`) to the even core of the pair."""
         ref = ctx.scr["qi_s"].at[pl.ds(0, ctx.ex.T), col]
         return pltpu.make_async_remote_copy(
-            src_ref=ref, dst_ref=ref, send_sem=ctx.scr["qp_sem"].at[0],
-            recv_sem=ctx.scr["qp_sem"].at[1], device_id=(ctx.me ^ 1,),
+            src_ref=ref,
+            dst_ref=ref,
+            send_sem=ctx.scr["qp_sem"].at[0],
+            recv_sem=ctx.scr["qp_sem"].at[1],
+            device_id=(ctx.me ^ 1,),
             device_id_type=pl.DeviceIdType.MESH,
         )
 
     def _gather_runs(
-        self, ctx: Any, send: Any, recv: Any, ssem: Any, rsem: Any, own_rank: bool = False
+        self,
+        ctx: Any,
+        send: Any,
+        recv: Any,
+        ssem: Any,
+        rsem: Any,
+        own_rank: bool = False,
     ) -> None:
         """All-gather every run's `send` into `recv [runs, ...]` (slot = run). Under
         `compressed_dcp` both ranks of a pair hold their run's results; only pair rank 0 sends
@@ -365,7 +433,9 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
             # to every other rank, its pair's odd core included; every rank receives the runs
             # of the even cores other than itself. (The odd core must not write its own slot:
             # the even core's copy may already have landed there.)
-            descs = ctx.comm.group_copies(lambda off: send, recv.at[me // 2], ssem, rsem, ex.R)
+            descs = ctx.comm.group_copies(
+                lambda off: send, recv.at[me // 2], ssem, rsem, ex.R
+            )
             lead = jax.lax.rem(me, 2) == 0
 
             @pl.when(lead)
@@ -387,13 +457,18 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
         if ex.R == 1:
             return
         if not self.compressed_dcp:
-            ctx.comm.exchange(ctx.comm.group_copies(lambda off: send, recv.at[me], ssem, rsem, ex.R))
+            ctx.comm.exchange(
+                ctx.comm.group_copies(lambda off: send, recv.at[me], ssem, rsem, ex.R)
+            )
             return
         D = self.dcp
         descs = {
             off: pltpu.make_async_remote_copy(
-                src_ref=send, dst_ref=recv.at[me // D], send_sem=ssem.at[off - 1],
-                recv_sem=rsem.at[off - 1], device_id=(me ^ off,),
+                src_ref=send,
+                dst_ref=recv.at[me // D],
+                send_sem=ssem.at[off - 1],
+                recv_sem=rsem.at[off - 1],
+                device_id=(me ^ off,),
                 device_id_type=pl.DeviceIdType.MESH,
             )
             for off in range(D, ex.R)  # me ^ off with off < D is the pair itself
@@ -425,7 +500,9 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
     def _cdcp_credit(self, ctx: Any) -> None:
         """Tell the pair rank its next score half may land here (`_cdcp_swap`)."""
         pl.semaphore_signal(
-            ctx.scr["qx_credit"].at[0], 1, device_id=(ctx.me ^ 1,),
+            ctx.scr["qx_credit"].at[0],
+            1,
+            device_id=(ctx.me ^ 1,),
             device_id_type=pl.DeviceIdType.MESH,
         )
 
@@ -446,8 +523,11 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
         def desc(c: Any) -> Any:
             ref = scr["qi_s"].at[pl.ds(0, T), off + c]
             return pltpu.make_async_remote_copy(
-                src_ref=ref, dst_ref=ref, send_sem=scr["qx_ssem"].at[0],
-                recv_sem=scr["qx_rsem"].at[0], device_id=(ctx.me ^ 1,),
+                src_ref=ref,
+                dst_ref=ref,
+                send_sem=scr["qx_ssem"].at[0],
+                recv_sem=scr["qx_rsem"].at[0],
+                device_id=(ctx.me ^ 1,),
                 device_id_type=pl.DeviceIdType.MESH,
             )
 
@@ -485,8 +565,11 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
         groups): one static scan per tier, chosen by nested conds."""
         if len(tiers) == 1:
             return fn(tiers[0])
-        return jax.lax.cond(nv <= tiers[0] * 128, lambda: fn(tiers[0]),
-                            lambda: self._by_tier(nv, tiers[1:], fn))
+        return jax.lax.cond(
+            nv <= tiers[0] * 128,
+            lambda: fn(tiers[0]),
+            lambda: self._by_tier(nv, tiers[1:], fn),
+        )
 
     def _nvis_plan(self, ctx: Any, nv: Any, CH: int) -> tuple:
         """(count, base row of chunk i) of the `CH`-row score chunks holding groups < `nv`
@@ -515,7 +598,9 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
         )
         return self._cdcp_gid(ctx, p) if self.compressed_dcp else p
 
-    def _nvis_thresholds(self, ctx: Any, r0: Any, n: int, nv: Any, nv_max: Any) -> tuple:
+    def _nvis_thresholds(
+        self, ctx: Any, r0: Any, n: int, nv: Any, nv_max: Any
+    ) -> tuple:
         """`ix.thresholds` of the `n` rows at `qi_s[r0 …]` (per-row `nv [n, 1, 1]`) over the
         chunks holding groups < `nv_max` (scalar); none when no row has more than `budget`
         visible groups (thresholds 0 / max_groups whatever the counts). Masks those chunks'
@@ -542,11 +627,19 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
             return pltpu.bitcast(qs[ix_].reshape(shape), I32)
 
         return ix.thresholds_chunks(
-            bits, lambda c: self._nvis_ids(ctx, shape, base_of(c)), m, nv, K, G, shape,
+            bits,
+            lambda c: self._nvis_ids(ctx, shape, base_of(c)),
+            m,
+            nv,
+            K,
+            G,
+            shape,
             digit=self.nvis_digit,
         )
 
-    def _nvis_row(self, ctx: Any, r: Any, lo: Any, s0: Any, ga: Any, consts: tuple) -> tuple:
+    def _nvis_row(
+        self, ctx: Any, r: Any, lo: Any, s0: Any, ga: Any, consts: tuple
+    ) -> tuple:
         """`row`'s selection and compaction of row `r` over the score rows holding its
         visible groups, two `CM`-row halves per compaction chunk (under `compressed_dcp` the
         two halves may sit in the two ranks' score halves). Returns (ids `[1, K]` int32
@@ -575,7 +668,9 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
                 sga = sga + (sel & (lid == ga)).astype(I32)
                 s2 = sel & (lid < ga)
                 kept = kept + s2.astype(I32)
-                if self.union_attn:  # row bit r - lo of every pool-path group it selects
+                if (
+                    self.union_attn
+                ):  # row bit r - lo of every pool-path group it selects
                     rows = pl.ds(pl.multiple_of(base, 8), CM)
                     scr["qu_code"][rows] = scr["qu_code"][rows] | jnp.where(
                         s2, jnp.left_shift(1, r - lo), 0
@@ -586,18 +681,23 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
             def row_of(rj: Any) -> Any:
                 return jnp.where(rj < CM, bases[0] + rj, bases[1] + rj - CM)
 
-            part, tot = ix.compact_chunk(jnp.concatenate(sels, axis=0), tot, row_of, consts)
+            part, tot = ix.compact_chunk(
+                jnp.concatenate(sels, axis=0), tot, row_of, consts
+            )
             return acc + part, tot, sga, kept
 
         z = jnp.zeros((CM, 128), I32)
         acc, _, sga, kept = jax.lax.fori_loop(
-            0, (m + 1) // 2, it,
+            0,
+            (m + 1) // 2,
+            it,
             (jnp.zeros((1, K), F32), jnp.zeros((1, 1), F32), z, z),
         )
         return acc.astype(I32), jnp.sum(sga), jnp.sum(kept)
 
-    def _nvis_union(self, ctx: Any, lo: Any, r: Any, KU: int, D: int, gpp: int,
-                    nv_max: Any) -> None:
+    def _nvis_union(
+        self, ctx: Any, lo: Any, r: Any, KU: int, D: int, gpp: int, nv_max: Any
+    ) -> None:
         """The `qsa_ucompact` union of request `lo // T` for pair rank `r` (its owned groups
         under main-KV DCP) over the score rows holding groups < `nv_max` (no row's union code
         is set past them), two `CM`-row halves per chunk; slot windows past the union are
@@ -702,7 +802,14 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
         )
 
     def _new_group_body(
-        self, ctx: Any, l: Any, q: Any, raw_q: jax.Array, c0: Any, ring: jax.Array, rope: Any
+        self,
+        ctx: Any,
+        l: Any,
+        q: Any,
+        raw_q: jax.Array,
+        c0: Any,
+        ring: jax.Array,
+        rope: Any,
     ) -> jax.Array:
         ex, scr, g, T = ctx.ex, ctx.scr, ctx.g, ctx.ex.T
         p3 = c0 + jax.lax.rem(3 - jax.lax.rem(c0, 4) + 4, 4)  # first position = 3 mod 4
@@ -735,7 +842,7 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
         for t in range(T):
             cur_rows = jnp.where(p_l == c0 + t, raw_q[t : t + 1], cur_rows)
         rnew = jnp.where(p_l >= c0, cur_rows, ring).astype(BF16)
-        o = ctx.stream.sp.block_ord(l, self.name)
+        o = ctx.stream.sp.module_ord(l, self.name)
         if self._late_stores:  # waited after the request loop (`_store_waits`)
             scr["qc_ckq"][q] = ck.astype(BF16)
             scr["qc_rnewq"][q] = rnew
@@ -748,7 +855,9 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
             pltpu.make_async_copy(src, ctx.O[dst].at[o, q], scr["qc_sem"].at[2 + i])
             if self.async_dma
             else pltpu.make_async_copy(src, ctx.O[dst].at[o, q], scr["qc_sem"].at[2])
-            for i, (src, dst) in enumerate(((scr["qc_ck"], CK_NEW), (scr["qc_rnew"], RING_NEW)))
+            for i, (src, dst) in enumerate(
+                ((scr["qc_ck"], CK_NEW), (scr["qc_rnew"], RING_NEW))
+            )
         ]
         for cp in stores:
             cp.start()
@@ -763,13 +872,15 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
         """`_late_stores`: request `q`'s completed key and ring rows, from its own slots."""
         scr = ctx.scr
         return [
-            pltpu.make_async_copy(scr[src].at[q], ctx.O[dst].at[o, q], scr["qc_sem"].at[2 + i])
+            pltpu.make_async_copy(
+                scr[src].at[q], ctx.O[dst].at[o, q], scr["qc_sem"].at[2 + i]
+            )
             for i, (src, dst) in enumerate((("qc_ckq", CK_NEW), ("qc_rnewq", RING_NEW)))
         ]
 
     def _store_waits(self, ctx: Any, l: Any, n: Any) -> None:  # noqa: E741
         """Wait for the `n` requests' `_late_stores` copies (one size per semaphore)."""
-        o = ctx.stream.sp.block_ord(l, self.name)
+        o = ctx.stream.sp.module_ord(l, self.name)
 
         def body(i: Any, carry: Any) -> Any:
             for cp in self._new_group_stores(ctx, o, 0):
@@ -806,13 +917,19 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
         micro = self._recent_micro(ctx, l, q)
         return [
             pltpu.make_async_copy(src, dst.at[bank], scr["qx_sem"].at[3 * bank + i])
-            for i, (src, dst) in enumerate((
-                (ctx.extra[RING].at[self.row_base(ctx, l) + q], scr["qx_ring"]),
-                (ctx.extra[ROPE_CK].at[q], scr["qx_rope"]),
-                (ctx.extra[POOL].at[
-                    micro >> shift, pl.ds((micro & (per_page - 1)) * MICRO, MICRO)
-                ], scr["qx_old"]),
-            ))
+            for i, (src, dst) in enumerate(
+                (
+                    (ctx.extra[RING].at[self.row_base(ctx, l) + q], scr["qx_ring"]),
+                    (ctx.extra[ROPE_CK].at[q], scr["qx_rope"]),
+                    (
+                        ctx.extra[POOL].at[
+                            micro >> shift,
+                            pl.ds((micro & (per_page - 1)) * MICRO, MICRO),
+                        ],
+                        scr["qx_old"],
+                    ),
+                )
+            )
         ]
 
     def _recent_tile(self, ctx: Any, l: Any, q: int, bank: Any = None) -> None:
@@ -824,7 +941,9 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
         ga = c0 // 4
         per_page = ctx.extra[POOL].shape[1] // MICRO
         shift = per_page.bit_length() - 1
-        cshift = shift + self.dcp.bit_length() - 1  # DCP: a column covers `dcp * B` tokens
+        cshift = (
+            shift + self.dcp.bit_length() - 1
+        )  # DCP: a column covers `dcp * B` tokens
         qb = self.tab_base(ctx, l) + q
         micro = self.tables(ctx)[1][qb, ga >> cshift] * per_page + (ga & (per_page - 1))
         cp = pltpu.make_async_copy(
@@ -877,7 +996,7 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
         )
         raw = yi[:, 4 * ix.IDX_DIM : 5 * ix.IDX_DIM]
         scr["qc_ir"][...] = raw.astype(BF16)
-        o = ctx.stream.sp.block_ord(l, self.name)
+        o = ctx.stream.sp.module_ord(l, self.name)
         outs = [
             pltpu.make_async_copy(
                 scr[src], ctx.O[dst].at[o, pl.ds(0, MB)], scr["qc_osem"].at[i]
@@ -910,14 +1029,15 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
             nv = jnp.zeros((n, 1, 1), I32)
             for i in range(n):  # `lo` may be traced (`loop_requests`)
                 nv = jnp.where(rid == lo + i, ctx.extra[NVIS][lo + i], nv)
-            ids = (
-                jax.lax.broadcasted_iota(I32, (n, S, 128), 1) * 128
-                + jax.lax.broadcasted_iota(I32, (n, S, 128), 2)
-            )
+            ids = jax.lax.broadcasted_iota(
+                I32, (n, S, 128), 1
+            ) * 128 + jax.lax.broadcasted_iota(I32, (n, S, 128), 2)
             if cdcp:
                 ids = self._cdcp_gid(ctx, ids)
 
-            def nv_max(r0: Any, k: int) -> Any:  # scalar max `n_vis` of rows [r0, r0 + k)
+            def nv_max(
+                r0: Any, k: int
+            ) -> Any:  # scalar max `n_vis` of rows [r0, r0 + k)
                 v = ctx.extra[NVIS][r0]
                 for i in range(1, k):
                     v = jnp.maximum(v, ctx.extra[NVIS][r0 + i])
@@ -934,13 +1054,18 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
                 """`ix.thresholds` of rows [lo, lo + n) over all S score rows, or (tiers) over
                 the smallest tier holding `nvm` (scalar max n_vis) groups: the rows past it
                 are invisible (-1) and count nothing."""
+
                 def scan(Sx: int) -> Any:
                     sc = pltpu.bitcast(
-                        scr["qi_s"][pl.ds(s0, n), pl.ds(0, Sx // RS)].reshape(n, Sx, 128), I32
+                        scr["qi_s"][pl.ds(s0, n), pl.ds(0, Sx // RS)].reshape(
+                            n, Sx, 128
+                        ),
+                        I32,
                     )
                     idx = ids[:, :Sx]
-                    return ix.thresholds(jnp.where(idx < nv, sc, -1), idx, nv, K, G,
-                                         **self.thr_kw)
+                    return ix.thresholds(
+                        jnp.where(idx < nv, sc, -1), idx, nv, K, G, **self.thr_kw
+                    )
 
                 return self._by_tier(nvm, tiers, scan) if tiers else scan(S)
 
@@ -962,28 +1087,46 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
                         sc = pltpu.bitcast(
                             scr["qi_s"][pl.ds(s0 + o, h)].reshape(h, S, 128), I32
                         )
-                        return ix.thresholds(jnp.where(ids_h < nv_h, sc, -1), ids_h, nv_h, K, G,
-                                             **self.thr_kw)
+                        return ix.thresholds(
+                            jnp.where(ids_h < nv_h, sc, -1),
+                            ids_h,
+                            nv_h,
+                            K,
+                            G,
+                            **self.thr_kw,
+                        )
 
                     with ctx.stream.sc("qsa_thr", 2):
                         thr, tmax = self._nvis_route(
-                            nvm, self.nvis_cut,
-                            lambda: self._nvis_thresholds(ctx, s0 + o, h, nv_h, nvm), full_h,
+                            nvm,
+                            self.nvis_cut,
+                            lambda: self._nvis_thresholds(ctx, s0 + o, h, nv_h, nvm),
+                            full_h,
                         )
                 else:
-                    sc = pltpu.bitcast(scr["qi_s"][pl.ds(s0 + o, h)].reshape(h, S, 128), I32)
+                    sc = pltpu.bitcast(
+                        scr["qi_s"][pl.ds(s0 + o, h)].reshape(h, S, 128), I32
+                    )
                     with ctx.stream.sc("qsa_thr", 2):
                         thr, tmax = ix.thresholds(
-                            jnp.where(ids_h < nv_h, sc, -1), ids_h, nv_h, K, G, **self.thr_kw
+                            jnp.where(ids_h < nv_h, sc, -1),
+                            ids_h,
+                            nv_h,
+                            K,
+                            G,
+                            **self.thr_kw,
                         )
                 scr["qi_th"][pl.ds(lo + o, h)] = jnp.broadcast_to(thr, (h, 1, 128))
                 scr["qi_tm"][pl.ds(lo + o, h)] = jnp.broadcast_to(tmax, (h, 1, 128))
                 with ctx.stream.sc("qsa_cdcp_thx", 2):
                     xs = [
                         pltpu.make_async_remote_copy(
-                            src_ref=scr[k].at[pl.ds(lo + o, h)], dst_ref=scr[k].at[pl.ds(lo + o, h)],
-                            send_sem=scr["qx_ssem"].at[1], recv_sem=scr["qx_rsem"].at[1],
-                            device_id=(ctx.me ^ 1,), device_id_type=pl.DeviceIdType.MESH,
+                            src_ref=scr[k].at[pl.ds(lo + o, h)],
+                            dst_ref=scr[k].at[pl.ds(lo + o, h)],
+                            send_sem=scr["qx_ssem"].at[1],
+                            recv_sem=scr["qx_rsem"].at[1],
+                            device_id=(ctx.me ^ 1,),
+                            device_id_type=pl.DeviceIdType.MESH,
                         )
                         for k in ("qi_th", "qi_tm")
                     ]
@@ -996,8 +1139,10 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
 
                 with ctx.stream.sc("qsa_thr", 2):
                     thr, tmax = self._nvis_route(
-                        nvm, self.nvis_cut,
-                        lambda: self._nvis_thresholds(ctx, s0, n, nv, nvm), full_n,
+                        nvm,
+                        self.nvis_cut,
+                        lambda: self._nvis_thresholds(ctx, s0, n, nv, nvm),
+                        full_n,
                     )
                 scr["qi_th"][pl.ds(lo, n)] = jnp.broadcast_to(thr, (n, 1, 128))
                 scr["qi_tm"][pl.ds(lo, n)] = jnp.broadcast_to(tmax, (n, 1, 128))
@@ -1048,8 +1193,11 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
                 row tier holding all its visible groups)."""
                 nvr = scr["qi_nv"][r][:, :1]
                 ga = ctx.extra[CTXQ][r // T] // 4
-                sc = scr["qi_s"][r - lo + s0] if Sx == S else scr["qi_s"][
-                    r - lo + s0, pl.ds(0, Sx // RS)]
+                sc = (
+                    scr["qi_s"][r - lo + s0]
+                    if Sx == S
+                    else scr["qi_s"][r - lo + s0, pl.ds(0, Sx // RS)]
+                )
                 b = jnp.where(lid < nvr, pltpu.bitcast(sc.reshape(Sx, 128), I32), -1)
                 th, tm = scr["qi_th"][r][:, :1], scr["qi_tm"][r][:, :1]
                 ov = nvr > K
@@ -1088,27 +1236,37 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
                     jax.lax.fori_loop(lo, lo + n, row, 0)
                 if self.async_dma and self._row_ids:
                     self._wait_ids_copies(ctx, n)
-            if self.union_attn:  # per-request call: rows [lo, lo + T) are request lo // T
+            if (
+                self.union_attn
+            ):  # per-request call: rows [lo, lo + T) are request lo // T
                 KU, D = self._union_width(ex), max(self.dcp, 1)
                 with ctx.stream.sc("qsa_ucompact", 2):
                     # Main-KV DCP: one union per pair rank over the groups it owns (group g
                     # lives on rank (g // groups-per-page) % D), each compacted ascending.
                     code_all = scr["qu_code"][...]
                     gpp = ctx.extra[POOL].shape[1] // ua.MICRO
-                    gidx = (
-                        jax.lax.broadcasted_iota(I32, (S, 128), 0) * 128
-                        + jax.lax.broadcasted_iota(I32, (S, 128), 1)
-                    )
-                    if cdcp:  # each rank's groups are one ascending half: ids map in order
+                    gidx = jax.lax.broadcasted_iota(
+                        I32, (S, 128), 0
+                    ) * 128 + jax.lax.broadcasted_iota(I32, (S, 128), 1)
+                    if (
+                        cdcp
+                    ):  # each rank's groups are one ascending half: ids map in order
                         gidx = self._cdcp_gid(ctx, gidx)
+
                     # Under `compressed_dcp` both pair ranks hold the request: each builds only
                     # its own union (the one it attends), and `_exchange_unions` sends it to the
                     # ranks of the same pair rank.
                     def full_union(r: Any) -> None:
-                        code = code_all if D == 1 else jnp.where(
-                            jax.lax.rem(gidx // gpp, D) == r, code_all, 0
+                        code = (
+                            code_all
+                            if D == 1
+                            else jnp.where(
+                                jax.lax.rem(gidx // gpp, D) == r, code_all, 0
+                            )
                         )
-                        ids, codes, nu = ua.compact_union(code, KU, ua.union_consts(S, KU))
+                        ids, codes, nu = ua.compact_union(
+                            code, KU, ua.union_consts(S, KU)
+                        )
                         if cdcp:
                             ids = self._cdcp_gid(ctx, ids)
                         at = pl.multiple_of(r * KU, 128) if cdcp else r * KU
@@ -1120,12 +1278,16 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
                         if self.select_nvis_union:
                             nvm = nv_max(lo, T)
                             self._nvis_route(
-                                nvm, self.nvis_ucut,
-                                lambda r=r, nvm=nvm: self._nvis_union(ctx, lo, r, KU, D, gpp, nvm),
+                                nvm,
+                                self.nvis_ucut,
+                                lambda r=r, nvm=nvm: self._nvis_union(
+                                    ctx, lo, r, KU, D, gpp, nvm
+                                ),
                                 lambda r=r: full_union(r),
                             )
                             continue
                         full_union(r)
+
         if not self._early_now:  # else waited at the start of `emit` (`_early_loads`)
             self.load_tables(ctx, l)
         npr = self._shard_rows(ex)[0] if self.shard_index else nreq
@@ -1138,7 +1300,13 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
                 self._cdcp_credit(ctx)
 
         def score_merge(
-            q: Any, qr: Any, ck: Any, gc: Any, first: Any, last: Any, issued: Any = False
+            q: Any,
+            qr: Any,
+            ck: Any,
+            gc: Any,
+            first: Any,
+            last: Any,
+            issued: Any = False,
         ) -> None:
             """Request `q`'s scores (this rank's groups, then the pair's under `compressed_dcp`)
             with the completed group's fresh key in its stale cached column; then selected.
@@ -1154,25 +1322,48 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
                 # Every request starts its own stream (`first`, `last`): a half has no
                 # cross-request prefetch.
                 self._score_request(
-                    ctx, q, qr, self.tab_base(ctx, l), row0=0, first=True, last=True,
-                    issued=issued, rng=(c_lo, n), after=send,
+                    ctx,
+                    q,
+                    qr,
+                    self.tab_base(ctx, l),
+                    row0=0,
+                    first=True,
+                    last=True,
+                    issued=issued,
+                    rng=(c_lo, n),
+                    after=send,
                 )
 
-                def each(fn: Any, k: Any) -> None:  # one column copy's wait per sent column
+                def each(
+                    fn: Any, k: Any
+                ) -> None:  # one column copy's wait per sent column
                     jax.lax.fori_loop(0, k, lambda i, c: (fn(), c)[1], 0)
 
-                pl.when(odd)(lambda: each(lambda: self._pair_col(ctx, 0).wait_send(), n))
-                pl.when(~odd)(lambda: each(lambda: self._pair_col(ctx, 0).wait_recv(), n_odd))
+                pl.when(odd)(
+                    lambda: each(lambda: self._pair_col(ctx, 0).wait_send(), n)
+                )
+                pl.when(~odd)(
+                    lambda: each(lambda: self._pair_col(ctx, 0).wait_recv(), n_odd)
+                )
             else:
                 self._score_request(
-                    ctx, q, qr, self.tab_base(ctx, l), row0=0, first=first, last=last,
-                    c_off=c_off, issued=issued,
+                    ctx,
+                    q,
+                    qr,
+                    self.tab_base(ctx, l),
+                    row0=0,
+                    first=first,
+                    last=last,
+                    c_off=c_off,
+                    issued=issued,
                 )
             if cdcp:
                 self._cdcp_swap(ctx, q)
 
             def merge_select() -> None:
-                s_new = ix.score_rows(qr, jnp.broadcast_to(ck.astype(BF16), (8, ix.IDX_DIM)))
+                s_new = ix.score_rows(
+                    qr, jnp.broadcast_to(ck.astype(BF16), (8, ix.IDX_DIM))
+                )
                 scr["qi_s"][0:T] = jnp.where(
                     gid == gc, s_new[:, :1].reshape(T, 1, 1, 1), scr["qi_s"][0:T]
                 )
@@ -1203,7 +1394,11 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
 
                 def own() -> None:
                     score_merge(
-                        q, scr["qi_q"][q].astype(BF16), ck, gc, jax.lax.rem(q, npr) == 0,
+                        q,
+                        scr["qi_q"][q].astype(BF16),
+                        ck,
+                        gc,
+                        jax.lax.rem(q, npr) == 0,
                         # The last request of a run stops the key prefetch (`n_loop`: the
                         # last live one under `skip_idle`).
                         (jax.lax.rem(q, npr) == npr - 1) | (q == n_loop - 1),
@@ -1237,7 +1432,11 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
                 @pl.when(q // npr == self._run(ctx))
                 def _(q=q, ck=ck, gc=gc):
                     score_merge(
-                        q, scr["qi_q"][q].astype(BF16), ck, gc, q % npr == 0,
+                        q,
+                        scr["qi_q"][q].astype(BF16),
+                        ck,
+                        gc,
+                        q % npr == 0,
                         q % npr == npr - 1 or q == nreq - 1,
                     )
 
@@ -1279,7 +1478,7 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
 
             for h in range(ix.IDX_HEADS):
                 scr["qi_dbg"][:, h * ix.IDX_DIM : (h + 1) * ix.IDX_DIM] = iq[h]
-            o = ctx.stream.sp.block_ord(l, self.name)
+            o = ctx.stream.sp.module_ord(l, self.name)
             for src, dst in ((scr["qi_dbg"], DBG_IQ), (scr["qi_id"], DBG_IDS)):
                 c = pltpu.make_async_copy(
                     src, ctx.O[dst].at[o, pl.ds(0, MB)], scr["qi_sem"].at[0]
@@ -1355,7 +1554,9 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
             return carry
 
         jax.lax.fori_loop(0, rows, pack, 0)
-        self._gather_runs(ctx, scr["qg_send"], scr["qg_recv"], scr["qg_ssem"], scr["qg_rsem"])
+        self._gather_runs(
+            ctx, scr["qg_send"], scr["qg_recv"], scr["qg_ssem"], scr["qg_rsem"]
+        )
 
         def unpack(r: Any, carry: Any) -> Any:
             o = r // T // npr
@@ -1394,7 +1595,9 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
 
         def pack(i: Any, carry: Any) -> Any:
             for t in range(T):
-                r = jnp.minimum(run * rows + i * T + t, MB - 1)  # past the last request: never read
+                r = jnp.minimum(
+                    run * rows + i * T + t, MB - 1
+                )  # past the last request: never read
                 at = t * WS
                 if self._row_ids:
                     send[i, :, pl.ds(at, K)] = scr["qi_id"][r]
@@ -1404,7 +1607,9 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
                     send[i, :, pl.ds(at, WS)],
                     jnp.where(lane == K0 + 1, scr["qc_sga"][r], head),
                 )
-            q = jnp.minimum(run * npr + i, nreq - 1)  # past the last request: never read
+            q = jnp.minimum(
+                run * npr + i, nreq - 1
+            )  # past the last request: never read
             send[i, :, pl.ds(u0, W)] = scr["qu_id"][q]
             send[i, :, pl.ds(u0 + W, W)] = scr["qu_cd"][q]
             nl = jnp.zeros((1, 128), I32)
@@ -1450,7 +1655,9 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
         lane = jax.lax.broadcasted_iota(I32, (1, 2 * W + 128), 1)
 
         def pack(i: Any, carry: Any) -> Any:
-            q = jnp.minimum(self._run(ctx) * npr + i, nreq - 1)  # past the last request: never read
+            q = jnp.minimum(
+                self._run(ctx) * npr + i, nreq - 1
+            )  # past the last request: never read
             scr["qgu_send"][i, :, pl.ds(0, W)] = scr["qu_id"][q]
             scr["qgu_send"][i, :, pl.ds(W, W)] = scr["qu_cd"][q]
             nl = jnp.zeros((1, 128), I32)
@@ -1461,7 +1668,12 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
 
         jax.lax.fori_loop(0, npr, pack, 0)
         self._gather_runs(
-            ctx, scr["qgu_send"], scr["qgu_recv"], scr["qgu_ssem"], scr["qgu_rsem"], own_rank=True
+            ctx,
+            scr["qgu_send"],
+            scr["qgu_recv"],
+            scr["qgu_ssem"],
+            scr["qgu_rsem"],
+            own_rank=True,
         )
 
         def unpack(q: Any, carry: Any) -> Any:
@@ -1498,7 +1710,9 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
         part = (grp == n_r) & (tail > 0)
         full = (grp == ga) & (ga < n_r) & (scr["qc_sga"][r] > 0)
         ok = (r < ex.B) & (pos <= p_r) & (part | full)
-        if self.union_split:  # the last group rank attends the recent tile (it has the fewest tiles)
+        if (
+            self.union_split
+        ):  # the last group rank attends the recent tile (it has the fewest tiles)
             return ok & (jax.lax.rem(ctx.me, self.split) == self.split - 1)
         return ok & self._dcp_owned(ctx, pos) if self.dcp > 1 else ok
 
@@ -1531,9 +1745,13 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
             n_u = scr["qu_n"][q, rk]
             c_lo, c_hi = 0, (n_u + 127) // 128
             if self.union_split:  # only the 128-id chunks of this rank's tiles
-                t0, nt = ua.split_tiles(n_u, jax.lax.rem(ctx.me, self.split), self.split)
-                c_lo, c_hi = t0 * ua.GROUPS_PER_TILE // 128, jnp.minimum(
-                    ((t0 + nt) * ua.GROUPS_PER_TILE + 127) // 128, c_hi)
+                t0, nt = ua.split_tiles(
+                    n_u, jax.lax.rem(ctx.me, self.split), self.split
+                )
+                c_lo, c_hi = (
+                    t0 * ua.GROUPS_PER_TILE // 128,
+                    jnp.minimum(((t0 + nt) * ua.GROUPS_PER_TILE + 127) // 128, c_hi),
+                )
             return c_lo, c_hi
 
         def stage_copies(q: Any, bank: Any) -> tuple[Any, list]:
@@ -1542,14 +1760,20 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
             read no other id), each a 128-id copy on `qu_sem[0]`: equal sizes, so one wait
             per chunk retires them."""
             tail = pltpu.make_async_copy(
-                scr["qi_z"], scr["qu_row"].at[pl.ds(bank, 1), pl.ds(KU, 128)],
+                scr["qi_z"],
+                scr["qu_row"].at[pl.ds(bank, 1), pl.ds(KU, 128)],
                 scr["qu_sem"].at[1],
             )
             if not self.union_phys:
                 src = scr["qu_id"].at[q, :, pl.ds(uoff, KU)]
-                return None, [pltpu.make_async_copy(
-                    src, scr["qu_row"].at[pl.ds(bank, 1), pl.ds(0, KU)], scr["qu_sem"].at[0],
-                ), tail]
+                return None, [
+                    pltpu.make_async_copy(
+                        src,
+                        scr["qu_row"].at[pl.ds(bank, 1), pl.ds(0, KU)],
+                        scr["qu_sem"].at[0],
+                    ),
+                    tail,
+                ]
 
             def to_smem(c: Any) -> Any:
                 lo = pl.multiple_of(c * 128, 128)
@@ -1591,14 +1815,20 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
                     def chunk(c: Any, carry: Any) -> Any:
                         lo = pl.multiple_of(c * 128, 128)
                         scr["qu_pv"][:, pl.ds(lo, 128)] = ua.physical_ids(
-                            src[:, pl.ds(lo, 128)], tab, per_page, self.dcp, n_tab,
+                            src[:, pl.ds(lo, 128)],
+                            tab,
+                            per_page,
+                            self.dcp,
+                            n_tab,
                             table_bytes=table_bytes,
                         )
                         return carry
 
                     c_lo, c_hi = chunk_range(q)
                     jax.lax.fori_loop(c_lo, c_hi, chunk, 0)
-                    jax.lax.fori_loop(c_lo, c_hi, lambda c, k: (per_chunk(c).start(), k)[1], 0)
+                    jax.lax.fori_loop(
+                        c_lo, c_hi, lambda c, k: (per_chunk(c).start(), k)[1], 0
+                    )
                 for c in whole:
                     c.start()
 
@@ -1608,7 +1838,9 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
                 per_chunk, whole = stage_copies(q, bank)
                 if self.union_phys:
                     c_lo, c_hi = chunk_range(q)
-                    jax.lax.fori_loop(c_lo, c_hi, lambda c, k: (per_chunk(0).wait(), k)[1], 0)
+                    jax.lax.fori_loop(
+                        c_lo, c_hi, lambda c, k: (per_chunk(0).wait(), k)[1], 0
+                    )
                 for c in whole:
                     c.wait()
 
@@ -1628,11 +1860,15 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
                 # issues its tiles; the one after next starts staging (only one staging is
                 # in flight, so the copies share `qu_sem`).
                 pl.when(nlive)(lambda: stage_wait(qn, nbank))
-                pl.when(q + 2 < n_loop)(lambda: stage_start(
-                    jnp.minimum(q + 2, nreq - 1), jax.lax.rem(q + 2, XREQ_BANKS)))
+                pl.when(q + 2 < n_loop)(
+                    lambda: stage_start(
+                        jnp.minimum(q + 2, nreq - 1), jax.lax.rem(q + 2, XREQ_BANKS)
+                    )
+                )
 
                 stream = (
-                    sbase, q == 0,
+                    sbase,
+                    q == 0,
                     (nlive, nbank, self.tab_base(ctx, l) + qn, scr["qu_n"][qn, rk]),
                 )
                 n_u = scr["qu_n"][q, rk]
@@ -1647,7 +1883,8 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
             if self.split > 1:  # every group rank's heads, this rank's first
                 qs = [
                     jnp.concatenate(
-                        [scr["qf_q"][r]] + [scr["qd_q"][j, r] for j in range(self.split - 1)],
+                        [scr["qf_q"][r]]
+                        + [scr["qd_q"][j, r] for j in range(self.split - 1)],
                         axis=0,
                     )
                     for r in rs
@@ -1656,19 +1893,30 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
                 qs = [scr["qf_q"][r] for r in rs]
             with sc("qsa_u_attend", 2):
                 res = ua.attend_request(
-                    T=T, nh=nh * self.split, pool=ctx.extra[POOL], ring=scr["qf_ring"],
+                    T=T,
+                    nh=nh * self.split,
+                    pool=ctx.extra[POOL],
+                    ring=scr["qf_ring"],
                     sems=scr["qf_ring_sem"],
-                    ids=scr["qu_row"], codes=scr["qu_cd"].at[q, :, pl.ds(uoff, KU)],
-                        n_union=n_u,
-                    table=self.tables(ctx)[1], table_row=self.tab_base(ctx, l) + q,
+                    ids=scr["qu_row"],
+                    codes=scr["qu_cd"].at[q, :, pl.ds(uoff, KU)],
+                    n_union=n_u,
+                    table=self.tables(ctx)[1],
+                    table_row=self.tab_base(ctx, l) + q,
                     qs=qs,
                     gates=[scr["qf_g"][r] for r in rs],
                     has=[scr["qi_kvl"][r] > 0 for r in rs],
-                    off=self.offset(ctx, l), scale_k=ctx.extra[SCALES][0],
-                    scale_v=ctx.extra[SCALES][1], sm_scale=g.HD**-0.5, interpret=ex.interpret,
-                    recent=(scr["qc_rk"][q], scr["qc_rv"][q], ok, ok_any), phys=self.union_phys,
-                    dcp=self.dcp, sc=ctx.stream.sc,
-                    split=(jax.lax.rem(ctx.me, self.split), self.split) if self.union_split
+                    off=self.offset(ctx, l),
+                    scale_k=ctx.extra[SCALES][0],
+                    scale_v=ctx.extra[SCALES][1],
+                    sm_scale=g.HD**-0.5,
+                    interpret=ex.interpret,
+                    recent=(scr["qc_rk"][q], scr["qc_rv"][q], ok, ok_any),
+                    phys=self.union_phys,
+                    dcp=self.dcp,
+                    sc=ctx.stream.sc,
+                    split=(jax.lax.rem(ctx.me, self.split), self.split)
+                    if self.union_split
                     else None,
                     **(dict(ids_row=bank, stream=stream) if xreq else {}),
                 )
@@ -1681,14 +1929,18 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
                     for j in range(self.split):
                         lrow = jnp.zeros((1, 128), F32)
                         for h in range(nh):
-                            lrow = jnp.where(lane == h, lse[j * nh + h : j * nh + h + 1], lrow)
+                            lrow = jnp.where(
+                                lane == h, lse[j * nh + h : j * nh + h + 1], lrow
+                            )
                         if j == 0:
                             for h in range(nh):
                                 scr["qd_o"][h, rr] = att[h : h + 1]
                             scr["qd_l"][rr] = lrow
                             continue
                         for h in range(nh):
-                            scr["qd_os"][j - 1, h, rr] = att[j * nh + h : j * nh + h + 1]
+                            scr["qd_os"][j - 1, h, rr] = att[
+                                j * nh + h : j * nh + h + 1
+                            ]
                         scr["qd_ls"][j - 1, rr] = lrow
                 return (outs, nxt_base(sbase, n_u)) if xreq else outs
             if self.union_stats:
@@ -1705,7 +1957,7 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
                 scr["qu_st"][...] = st
                 cp = pltpu.make_async_copy(
                     scr["qu_st"],
-                    ctx.O[UNION_STATS].at[ctx.stream.sp.block_ord(l, self.name), q],
+                    ctx.O[UNION_STATS].at[ctx.stream.sp.module_ord(l, self.name), q],
                     scr["qu_sem"].at[2],
                 )
                 cp.start()
@@ -1718,8 +1970,12 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
 
         def nxt_base(sbase: Any, n_u: Any) -> Any:
             if self.union_split:
-                return sbase + ua.split_tiles(
-                    n_u, jax.lax.rem(ctx.me, self.split), self.split)[1]
+                return (
+                    sbase
+                    + ua.split_tiles(n_u, jax.lax.rem(ctx.me, self.split), self.split)[
+                        1
+                    ]
+                )
             return sbase + ua.union_tiles(n_u)
 
         n_loop = self._n_live(ctx) if self.skip_idle else nreq
@@ -1730,6 +1986,7 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
                 pl.when(q < n_loop)(lambda q=q: tab_copy(q).start())
         if not xreq:
             return list(jax.lax.fori_loop(0, n_loop, req, zeros))
+
         @pl.when(n_loop > 0)
         def _():
             stage_ids(0, 0)
@@ -1741,9 +1998,10 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
 
     def _tab_copy(self, ctx: Any, l: Any, q: Any) -> Any:  # noqa: E741
         """`union_phys`: request `q`'s main-table row of this layer into `qu_tab[q]`."""
-        o = ctx.stream.sp.block_ord(l, self.name) if self.n_layers else 0
+        o = ctx.stream.sp.module_ord(l, self.name) if self.n_layers else 0
         return pltpu.make_async_copy(
-            ctx.extra[MTAB].at[o, pl.ds(q, 1)], ctx.scr["qu_tab"].at[q],
+            ctx.extra[MTAB].at[o, pl.ds(q, 1)],
+            ctx.scr["qu_tab"].at[q],
             ctx.scr["qu_tab_sem"].at[q],
         )
 
@@ -1753,9 +2011,12 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
         scr, me = ctx.scr, ctx.me
         return [
             pltpu.make_async_remote_copy(
-                src_ref=src(j), dst_ref=dst.at[j - 1],
-                send_sem=scr[f"qd_ssem{i}"].at[j - 1], recv_sem=scr[f"qd_rsem{i}"].at[j - 1],
-                device_id=(me ^ j,), device_id_type=pl.DeviceIdType.MESH,
+                src_ref=src(j),
+                dst_ref=dst.at[j - 1],
+                send_sem=scr[f"qd_ssem{i}"].at[j - 1],
+                recv_sem=scr[f"qd_rsem{i}"].at[j - 1],
+                device_id=(me ^ j,),
+                device_id_type=pl.DeviceIdType.MESH,
             )
             for j in range(1, self.split)
         ]
@@ -1774,7 +2035,9 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
         with sc("qsa_dcp_px", 2):
             ctx.comm.exchange(
                 self._dcp_group(ctx, lambda j: scr["qd_os"].at[j - 1], scr["qd_or"], 1)
-                + self._dcp_group(ctx, lambda j: scr["qd_ls"].at[j - 1], scr["qd_lr"], 2)
+                + self._dcp_group(
+                    ctx, lambda j: scr["qd_ls"].at[j - 1], scr["qd_lr"], 2
+                )
             )
 
     def _dcp_combine(self, ctx: Any) -> list[jax.Array]:
@@ -1785,7 +2048,9 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
         nh, P = self.nh(g, ex), self.split - 1
         # Union split under `skip_idle`: idle requests' partials are never written; their rows
         # stay 0 as in the unsplit union attention.
-        n_rows = self._n_live(ctx) * ex.T if self.union_split and self.skip_idle else ex.MB
+        n_rows = (
+            self._n_live(ctx) * ex.T if self.union_split and self.skip_idle else ex.MB
+        )
         live = jax.lax.broadcasted_iota(I32, (ex.MB, 1), 0) < n_rows
         lses = [scr["qd_l"][...]] + [scr["qd_lr"][j] for j in range(P)]
         outs = []
@@ -1800,9 +2065,15 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
             num = functools.reduce(jnp.add, [w * x for w, x in zip(ws, os_)])
             o = num / jnp.where(tot > 0, tot, 1.0)
             gated = (
-                o.astype(BF16).astype(F32)
-                * jax.nn.sigmoid(scr["qf_gh"][h].astype(F32)).astype(BF16).astype(F32)
-            ).astype(BF16).astype(F32)
+                (
+                    o.astype(BF16).astype(F32)
+                    * jax.nn.sigmoid(scr["qf_gh"][h].astype(F32))
+                    .astype(BF16)
+                    .astype(F32)
+                )
+                .astype(BF16)
+                .astype(F32)
+            )
             outs.append(jnp.where(live & fin, gated, 0.0))
         return outs
 
@@ -1817,9 +2088,15 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
         """`early_loads` applies: HBM tables, the sharded request loop with its loads issued
         ahead (`xreq_loads`) and the deep key ring, no compressed-key DCP."""
         return bool(
-            self.early_loads and self.hbm_tables and self.loop_requests and self.xreq_loads
-            and self.shard_index and self.carrier and self.bounded_chunks
-            and self.key_slots > 2 and not self.compressed_dcp
+            self.early_loads
+            and self.hbm_tables
+            and self.loop_requests
+            and self.xreq_loads
+            and self.shard_index
+            and self.carrier
+            and self.bounded_chunks
+            and self.key_slots > 2
+            and not self.compressed_dcp
         )
 
     def prefetch(self, ctx: Any, l: Any, slot: Any) -> None:  # noqa: E741

@@ -33,7 +33,6 @@ from __future__ import annotations
 
 import contextlib
 import os
-
 from typing import Any
 
 import jax
@@ -41,9 +40,10 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-from ..blocks.qsa_attn.block import MICRO, TILE, _unpack_kv
-from ..ops import BF16, F32, I32
-from .indexer import sum_rows, exclusive_prefix
+from vllm_torchtpu.megakernel.core.modules.qsa_attn.block import MICRO, TILE, _unpack_kv
+from vllm_torchtpu.megakernel.core.ops import BF16, F32, I32
+
+from .indexer import exclusive_prefix, sum_rows
 
 GROUPS_PER_TILE = TILE // MICRO  # one group = one micro-page of 4 tokens
 
@@ -52,7 +52,9 @@ UNION_CHUNK = 256  # output slots compacted per pass (bounds the [slots, S] temp
 
 
 # VLLM_TPU_MK_UNION_STACK (default on): stack a request's rows in union attention.
-STACK_ROWS = os.environ.get("VLLM_TPU_MK_UNION_STACK", "1") != "0"  # experimental-env-read: MK knob
+STACK_ROWS = (
+    os.environ.get("VLLM_TPU_MK_UNION_STACK", "1") != "0"  # experimental-env-read: deployment config
+)  # experimental-env-read: MK knob
 
 
 def union_consts(S: int, KU: int) -> tuple:
@@ -96,8 +98,8 @@ def compact_union(
     `code [S, 128]` int32 (lane = group id, value = row bits < 2^T). The compaction of
     `indexer.compact_row` (lane-major over the slots) with every coded lane selected,
     `UNION_CHUNK` output slots per pass (the `[S, slots]` one-hot temporaries overflow VMEM:
-    all 2048 slots at once 62.8 of 62.1 MiB at 16 rows, j-c89e9978; 512 per pass still 62.4,
-    j-bfd3a7f8); each slot's code is gathered from its group's sublane row by the same
+    all 2048 slots at once 62.8 of 62.1 MiB at 16 rows, bench; 512 per pass still 62.4,
+    bench); each slot's code is gathered from its group's sublane row by the same
     one-hot matmul as its in-row ranks (codes <= 15 are exact in BF16).
     """
     Ut, Us, eye, jcol0, scol, lcol = consts
@@ -106,7 +108,9 @@ def compact_union(
     PT = jax.lax.dot_general(  # PT[l, r]: coded lanes <= l of row r
         Ut, (code > 0).astype(F32).astype(BF16), dn, preferred_element_type=F32
     )
-    CT = jax.lax.dot_general(eye, code.astype(F32).astype(BF16), dn, preferred_element_type=F32)
+    CT = jax.lax.dot_general(
+        eye, code.astype(F32).astype(BF16), dn, preferred_element_type=F32
+    )
     c_row = PT[127:128, :]
     O_row = exclusive_prefix(c_row, Us)
     E_col = jnp.transpose(jnp.broadcast_to(O_row + c_row, (128, S)))  # [S, 128]: E[r]
@@ -120,7 +124,7 @@ def compact_union(
     for j0 in range(0, KU, W):
         jcol = jcol0 + j0
         jf = jcol.astype(F32)
-        r_j = sum_rows((E <= jf).astype(I32))
+        r_j = sum_rows((jf >= E).astype(I32))
         oh = (scol == r_j).astype(F32).astype(BF16)  # [S, W]
         g = jnp.dot(lhs, oh, preferred_element_type=F32)  # [272, W]
         O_rj = 256.0 * g[256:257] + g[257:258]
@@ -133,8 +137,9 @@ def compact_union(
     return cat(ids_out), cat(codes_out), n.astype(I32)
 
 
-def compact_union_chunk(code: jax.Array, tot: jax.Array, row_of, KU: int, consts: tuple,
-                        store) -> tuple:
+def compact_union_chunk(
+    code: jax.Array, tot: jax.Array, row_of, KU: int, consts: tuple, store
+) -> tuple:
     """One row chunk of `compact_union` (`VLLM_TPU_MK_QSA_SELECT_NVIS`): the coded lanes of
     `code [CR, 128]` take union slots `[tot, tot + count)` (`tot`: scalar int32 count of the
     chunks before it, which hold lower ids). For each `UNION_CHUNK` slot window that meets
@@ -178,7 +183,11 @@ def compact_union_chunk(code: jax.Array, tot: jax.Array, row_of, KU: int, consts
 
 
 def physical_ids(
-    ids: jax.Array, tab: Any, per_page: int, dcp: int = 1, n_tab: Any = None,
+    ids: jax.Array,
+    tab: Any,
+    per_page: int,
+    dcp: int = 1,
+    n_tab: Any = None,
     table_bytes: int | None = None,
 ) -> jax.Array:
     """Physical micro-page ids `[1, 128]` of 128 request-local group ids `ids [1, 128]`: what
@@ -197,7 +206,9 @@ def physical_ids(
     if n_tab is not None:
         assert table_bytes is not None and 1 <= table_bytes <= 4, table_bytes
         cols = ids >> cshift
-        byte = jax.lax.broadcasted_iota(I32, (8, 128), 0)  # LHS row k: byte k of each entry
+        byte = jax.lax.broadcasted_iota(
+            I32, (8, 128), 0
+        )  # LHS row k: byte k of each entry
 
         def chunk(c: Any, acc: Any) -> Any:
             lo = pl.multiple_of(c * 128, 128)
@@ -205,7 +216,9 @@ def physical_ids(
             hot = (cols == row).astype(F32).astype(BF16)  # [column, id]
             t = jnp.broadcast_to(tab[:, pl.ds(lo, 128)], (8, 128))
             b = jnp.where(byte < table_bytes, (t >> (8 * byte)) & 255, 0)
-            return acc + jnp.dot(b.astype(F32).astype(BF16), hot, preferred_element_type=F32)
+            return acc + jnp.dot(
+                b.astype(F32).astype(BF16), hot, preferred_element_type=F32
+            )
 
         acc = jax.lax.fori_loop(0, n_tab, chunk, jnp.zeros((8, 128), F32)).astype(I32)
         page = sum(acc[k : k + 1] << (8 * k) for k in range(table_bytes))
@@ -304,7 +317,9 @@ def attend_request(
     shift = per_page.bit_length() - 1
     cshift = shift + dcp.bit_length() - 1
     length = n_union * MICRO
-    t0, ntiles = split_tiles(n_union, *split) if split is not None else (0, union_tiles(n_union))
+    t0, ntiles = (
+        split_tiles(n_union, *split) if split is not None else (0, union_tiles(n_union))
+    )
     # `phys` on TPU: the pool as rows of micro-pages, so a copy's source address is one id
     # times the row stride (CPU interpret cannot index a reshaped ref: per-page indexing there).
     micro_pages = (
@@ -370,7 +385,9 @@ def attend_request(
     else:
         sbase, first, (nlive, nrow, ntrow, n_next) = stream
         t0_next, nt_next = (
-            split_tiles(n_next, *split) if split is not None else (0, union_tiles(n_next))
+            split_tiles(n_next, *split)
+            if split is not None
+            else (0, union_tiles(n_next))
         )
         nt_next = jnp.where(nlive, nt_next, 0)
         slot = lambda p: jax.lax.rem(sbase + p, nslots)  # noqa: E731
@@ -415,64 +432,72 @@ def attend_request(
         return _tile_body(t0 + t, s, carry)
 
     def _tile_body(t: Any, s: Any, carry: Any) -> Any:
-      with sc("u_unpack", 3):
-        win = codes[:, pl.ds(pl.multiple_of((t // 2) * 128, 128), 128)].astype(F32).astype(BF16)
-        tok_code = jnp.where(
-            jax.lax.rem(t, 2) == 0,
-            jnp.dot(win, expand[0], preferred_element_type=F32),
-            jnp.dot(win, expand[1], preferred_element_type=F32),
-        ).astype(I32)
-        tok = t * TILE + jax.lax.broadcasted_iota(I32, (1, TILE), 1)
-        k8, v8 = _unpack_kv(ring.at[s], off, interpret)
-        key = k8.astype(F32) * scale_k
-        tok_col = t * TILE + jax.lax.broadcasted_iota(I32, (TILE, 1), 0)
-        value = v8.astype(F32)
-        if dcp > 1:  # unowned slots hold the pair rank's rows (FP8: may be NaN)
-            value = jnp.where(value == value, value, 0.0)
-        value = jnp.where(tok_col < length, value * scale_v, 0.0)
-      with sc("u_rows", 3):
-        if stack:
-            m, l, acc = carry
-            valid = (tok < length) & ((jnp.right_shift(tok_code, rowbit) & 1) != 0)
-            score = jax.lax.dot_general(
-                qcat, key, (((1,), (1,)), ((), ())), preferred_element_type=F32
+        with sc("u_unpack", 3):
+            win = (
+                codes[:, pl.ds(pl.multiple_of((t // 2) * 128, 128), 128)]
+                .astype(F32)
+                .astype(BF16)
             )
-            score = jnp.where(valid, score * sm_scale, -jnp.inf)
-            m_new = jnp.maximum(m, jnp.max(score, axis=-1, keepdims=True))
-            safe = jnp.where(m_new == -jnp.inf, 0.0, m_new)
-            p = jnp.where(valid, jnp.exp(score - safe), 0.0)
-            alpha = jnp.where(
-                m == -jnp.inf, jnp.where(m_new == -jnp.inf, 1.0, 0.0), jnp.exp(m - safe)
-            )
-            return (
-                m_new,
-                l * alpha + jnp.sum(p, axis=-1, keepdims=True),
-                acc * alpha + jnp.dot(p, value, preferred_element_type=F32),
-            )
-        out = []
-        for r in range(T):
-            m, l_sum, acc = carry[r]
-            valid = (tok < length) & ((tok_code & (1 << r)) != 0)
-            score = jax.lax.dot_general(
-                qf[r], key, (((1,), (1,)), ((), ())), preferred_element_type=F32
-            )
-            score = jnp.where(valid, score * sm_scale, -jnp.inf)
-            m_new = jnp.maximum(m, jnp.max(score, axis=-1, keepdims=True))
-            safe = jnp.where(
-                m_new == -jnp.inf, 0.0, m_new
-            )  # no token of this row so far
-            p = jnp.where(valid, jnp.exp(score - safe), 0.0)
-            alpha = jnp.where(
-                m == -jnp.inf, jnp.where(m_new == -jnp.inf, 1.0, 0.0), jnp.exp(m - safe)
-            )
-            out.append(
-                (
+            tok_code = jnp.where(
+                jax.lax.rem(t, 2) == 0,
+                jnp.dot(win, expand[0], preferred_element_type=F32),
+                jnp.dot(win, expand[1], preferred_element_type=F32),
+            ).astype(I32)
+            tok = t * TILE + jax.lax.broadcasted_iota(I32, (1, TILE), 1)
+            k8, v8 = _unpack_kv(ring.at[s], off, interpret)
+            key = k8.astype(F32) * scale_k
+            tok_col = t * TILE + jax.lax.broadcasted_iota(I32, (TILE, 1), 0)
+            value = v8.astype(F32)
+            if dcp > 1:  # unowned slots hold the pair rank's rows (FP8: may be NaN)
+                value = jnp.where(value == value, value, 0.0)
+            value = jnp.where(tok_col < length, value * scale_v, 0.0)
+        with sc("u_rows", 3):
+            if stack:
+                m, l, acc = carry
+                valid = (tok < length) & ((jnp.right_shift(tok_code, rowbit) & 1) != 0)
+                score = jax.lax.dot_general(
+                    qcat, key, (((1,), (1,)), ((), ())), preferred_element_type=F32
+                )
+                score = jnp.where(valid, score * sm_scale, -jnp.inf)
+                m_new = jnp.maximum(m, jnp.max(score, axis=-1, keepdims=True))
+                safe = jnp.where(m_new == -jnp.inf, 0.0, m_new)
+                p = jnp.where(valid, jnp.exp(score - safe), 0.0)
+                alpha = jnp.where(
+                    m == -jnp.inf,
+                    jnp.where(m_new == -jnp.inf, 1.0, 0.0),
+                    jnp.exp(m - safe),
+                )
+                return (
                     m_new,
-                    l_sum * alpha + jnp.sum(p, axis=-1, keepdims=True),
+                    l * alpha + jnp.sum(p, axis=-1, keepdims=True),
                     acc * alpha + jnp.dot(p, value, preferred_element_type=F32),
                 )
-            )
-        return tuple(out)
+            out = []
+            for r in range(T):
+                m, l_sum, acc = carry[r]
+                valid = (tok < length) & ((tok_code & (1 << r)) != 0)
+                score = jax.lax.dot_general(
+                    qf[r], key, (((1,), (1,)), ((), ())), preferred_element_type=F32
+                )
+                score = jnp.where(valid, score * sm_scale, -jnp.inf)
+                m_new = jnp.maximum(m, jnp.max(score, axis=-1, keepdims=True))
+                safe = jnp.where(
+                    m_new == -jnp.inf, 0.0, m_new
+                )  # no token of this row so far
+                p = jnp.where(valid, jnp.exp(score - safe), 0.0)
+                alpha = jnp.where(
+                    m == -jnp.inf,
+                    jnp.where(m_new == -jnp.inf, 1.0, 0.0),
+                    jnp.exp(m - safe),
+                )
+                out.append(
+                    (
+                        m_new,
+                        l_sum * alpha + jnp.sum(p, axis=-1, keepdims=True),
+                        acc * alpha + jnp.dot(p, value, preferred_element_type=F32),
+                    )
+                )
+            return tuple(out)
 
     dim = qs[0].shape[-1]
     init = tuple(
@@ -491,9 +516,7 @@ def attend_request(
         )
     state = jax.lax.fori_loop(0, ntiles, tile, init)
     if stack:
-        state = tuple(
-            tuple(x[r * nh : (r + 1) * nh] for x in state) for r in range(T)
-        )
+        state = tuple(tuple(x[r * nh : (r + 1) * nh] for x in state) for r in range(T))
     rk, rv, ok_rows, ok_any = recent
     rkey = rk * scale_k
     rval = jnp.where(ok_any, rv * scale_v, 0.0)
@@ -516,7 +539,9 @@ def attend_request(
         acc = acc * alpha + jnp.dot(p, rval, preferred_element_type=F32)
         attn = acc / jnp.where(l_sum > 0, l_sum, 1.0)
         if partials:
-            lse = jnp.where(l_sum > 0, m_new + jnp.log(jnp.where(l_sum > 0, l_sum, 1.0)), -jnp.inf)
+            lse = jnp.where(
+                l_sum > 0, m_new + jnp.log(jnp.where(l_sum > 0, l_sum, 1.0)), -jnp.inf
+            )
             partial.append((jnp.where(l_sum > 0, attn, 0.0), lse))
             continue
         gated = (

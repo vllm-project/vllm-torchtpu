@@ -21,21 +21,25 @@ import numpy as np
 from jax.sharding import Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
 
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import kernel
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.blocks.hc import RESIDUAL_OUT
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.exec_spec import ExecSpec, Tiles
+from vllm_torchtpu.megakernel.core import kernel
+from vllm_torchtpu.megakernel.core.exec_spec import ExecSpec, Tiles
+from vllm_torchtpu.megakernel.core.modules.hc import RESIDUAL_OUT
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models import qwen38
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models.qwen38_inputs import (
     pack_segment,
     random_segment_inputs,
 )
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models.qwen38_pack import shard_step_inputs
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models.qwen38_reference import segment_reference
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models.qwen38_pack import (
+    shard_step_inputs,
+)
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models.qwen38_reference import (
+    segment_reference,
+)
 
 g = qwen38.FULL
 R, L, T, B = 8, 1, 4, 8
 # Interpret mode allocates one typed ring per weight kind, hence the budget.
-tiles = Tiles(ebank=2 << 20, nbe=12, nbd=10, vmem_mib=8192).with_blocks(
+tiles = Tiles(ebank=2 << 20, nbe=12, nbd=10, vmem_mib=8192).with_modules(
     {"moe": {"pipe_ep": True, "moe_unroll": True}}
 )
 ex = ExecSpec(R=R, B=B, T=T, ctx=128, interpret=True, tiles=tiles)

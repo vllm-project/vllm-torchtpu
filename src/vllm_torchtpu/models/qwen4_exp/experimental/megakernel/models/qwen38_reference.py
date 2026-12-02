@@ -27,11 +27,16 @@ from typing import Any
 
 import jax
 
-from ..blocks.gdn.reference import gdn_reference
-from ..blocks.hc.reference import hc_combine, hc_mix, hc_normalize
-from ..blocks.moe.reference import moe_reference
-from ..blocks.qsa_out import QSAOutBlock
-from ..exec_spec import ExecSpec
+from vllm_torchtpu.megakernel.core.exec_spec import ExecSpec
+from vllm_torchtpu.megakernel.core.modules.gdn.reference import gdn_reference
+from vllm_torchtpu.megakernel.core.modules.hc.reference import (
+    hc_combine,
+    hc_mix,
+    hc_normalize,
+)
+from vllm_torchtpu.megakernel.core.modules.moe.reference import moe_reference
+from vllm_torchtpu.megakernel.core.modules.qsa_out import QSAOutBlock
+
 from .qwen38 import Qwen38Geometry
 
 

@@ -41,21 +41,32 @@ import torch
 from jax.sharding import PartitionSpec as P
 from torch import nn
 
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import envs
 from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import kernel
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.exec_spec import DebugOptions, ExecSpec, Tiles
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models.qwen38_step import make_flat_segment_step
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.qsa_full import KV_NEW
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.qsa_full_c import IR_NEW, KR_NEW
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.spec import wholestep_spec
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.tail import TOP, mesh_greedy_tokens
+from vllm_torchtpu.megakernel.core import kernel
+from vllm_torchtpu.megakernel.core.exec_spec import DebugOptions, ExecSpec, Tiles
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import envs
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models.qwen38_step import (
+    make_flat_segment_step,
+)
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.qsa_full import (
+    KV_NEW,
+)
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.qsa_full_c import (
+    IR_NEW,
+    KR_NEW,
+)
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.spec import (
+    wholestep_spec,
+)
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.tail import (
+    TOP,
+    mesh_greedy_tokens,
+)
 from vllm_torchtpu.models.qwen4_exp.experimental.pool_layout import main_kv_dcp
 
 from .qwen38_wholestep_cache import QSALayerCache, wholestep_qsa_writes
 from .qwen38_wholestep_call import (
     LONG_CONTEXT,
-    QSA_TABLES,
     compressed_dcp,
     indexed_options,
     wholestep_tiles,
@@ -77,7 +88,9 @@ def draft_kv_dcp() -> int:
     return main_kv_dcp() if envs.VLLM_TPU_QSA_MTP_KV_DCP else 1
 
 
-def draft_spec(g: Any, R: int, *, budget: int, max_groups: int, vocab_shard: int) -> Any:
+def draft_spec(
+    g: Any, R: int, *, budget: int, max_groups: int, vocab_shard: int
+) -> Any:
     """The one-layer draft-step kernel spec (BF16 HC: the draft keeps its precision;
     the lm_head per VLLM_TPU_DRAFT_LM_HEAD_FP8). With the served request loop, idle
     request slots are skipped (`skip_idle`: at one row per request a 16-row tile holds
@@ -133,13 +146,20 @@ def build_draft_call(
     R = mesh.size
     assert B % T == 0, (B, T)
     ex = ExecSpec(
-        R=R, B=B, T=T, ctx=128,
+        R=R,
+        B=B,
+        T=T,
+        ctx=128,
         tiles=wholestep_tiles(B, max_groups) if tiles is None else tiles,
         interpret=interpret,
         # VLLM_TPU_MK_SCOPES=N: per-phase named scopes in the kernel (profiling only).
-        debug=DebugOptions(scopes=int(os.environ.get("VLLM_TPU_MK_SCOPES", "0") or 0)),  # experimental-env-read: MK knob
+        debug=DebugOptions(
+            scopes=int(os.environ.get("VLLM_TPU_MK_SCOPES", "0") or 0)  # experimental-env-read: deployment config
+        ),  # experimental-env-read: MK knob
     )
-    spec = draft_spec(g, R, budget=budget, max_groups=max_groups, vocab_shard=vocab_shard)
+    spec = draft_spec(
+        g, R, budget=budget, max_groups=max_groups, vocab_shard=vocab_shard
+    )
     fn, k_specs, _, n_w = make_flat_segment_step(
         mesh, spec, ex, extra_outs=(KV_NEW, KR_NEW, IR_NEW, TOP)
     )
@@ -157,12 +177,25 @@ def build_draft_call(
     hbm = {x for x, s in zip(fn.extra_names, x_specs) if s == tp}
     pps = max_groups * 4 // 128
     names = (
-        "qsa_pool", "qsa_ck", "qsa_cktab", "qsa_nvis", "qsa_tail", "qsa_mtab", "qsa_off",
-        "qsa_scales", "qsa_rope", "qsa_ctx", "qsa_ring", "qsa_rope_ck",
+        "qsa_pool",
+        "qsa_ck",
+        "qsa_cktab",
+        "qsa_nvis",
+        "qsa_tail",
+        "qsa_mtab",
+        "qsa_off",
+        "qsa_scales",
+        "qsa_rope",
+        "qsa_ctx",
+        "qsa_ring",
+        "qsa_rope_ck",
     )
     pad = jax.shard_map(
-        lambda h: jnp.pad(h, ((0, M - B), (0, 0))), mesh=mesh, in_specs=tp,
-        out_specs=tp, check_vma=False,
+        lambda h: jnp.pad(h, ((0, M - B), (0, 0))),
+        mesh=mesh,
+        in_specs=tp,
+        out_specs=tp,
+        check_vma=False,
     )
     unpad = jax.shard_map(
         lambda r: r[:B], mesh=mesh, in_specs=tp, out_specs=tp, check_vma=False
@@ -171,37 +204,78 @@ def build_draft_call(
 
     def per_rank_inputs(pool, ring, main, comp, positions, starts, context, trig):
         d = qsa_step_inputs(
-            pool, [(ring, main, comp)], [(layer.main_slot, layer.compressed_slot)], trig,
-            positions, starts, context, M=M, T=T, pages_per_seq=pps, max_groups=max_groups,
-            k_scale=layer.k_scale, v_scale=layer.v_scale,
+            pool,
+            [(ring, main, comp)],
+            [(layer.main_slot, layer.compressed_slot)],
+            trig,
+            positions,
+            starts,
+            context,
+            M=M,
+            T=T,
+            pages_per_seq=pps,
+            max_groups=max_groups,
+            k_scale=layer.k_scale,
+            v_scale=layer.v_scale,
             layer_major_tables=LONG_CONTEXT["hbm_tables"],
         )
         return tuple(d[n] for n in names)
 
     inputs = jax.shard_map(
-        per_rank_inputs, mesh=mesh, in_specs=(tp,) + (rep,) * 7,
-        out_specs=tuple(tp if n in hbm else rep for n in names), check_vma=False,
+        per_rank_inputs,
+        mesh=mesh,
+        in_specs=(tp,) + (rep,) * 7,
+        out_specs=tuple(tp if n in hbm else rep for n in names),
+        check_vma=False,
     )
     dcp_size = draft_kv_dcp()
 
-    def per_rank_writes(pool, kv, kr, ir, ring, main, comp, positions, starts, context, trig,
-                        k_norm, ik_norm, *rank):
+    def per_rank_writes(
+        pool,
+        kv,
+        kr,
+        ir,
+        ring,
+        main,
+        comp,
+        positions,
+        starts,
+        context,
+        trig,
+        k_norm,
+        ik_norm,
+        *rank,
+    ):
         if not write:
             return pool
         Bq = len(positions)
         rows = [(kr[0, :Bq], kv[0, :Bq, kv.shape[-1] // 2 :], ir[0, :Bq])]
         dcp = (rank[0].reshape(1), dcp_size) if dcp_size > 1 else None
         return wholestep_qsa_writes(
-            pool, rows, [(k_norm, ik_norm)], [(ring, main, comp)], [layer], positions, trig,
-            starts, context, compress_ratio=4, norm_eps=norm_eps, rotary_dim=rotary_dim,
-            max_query_len=T, num_requests=M // T, dcp=dcp,
+            pool,
+            rows,
+            [(k_norm, ik_norm)],
+            [(ring, main, comp)],
+            [layer],
+            positions,
+            trig,
+            starts,
+            context,
+            compress_ratio=4,
+            norm_eps=norm_eps,
+            rotary_dim=rotary_dim,
+            max_query_len=T,
+            num_requests=M // T,
+            dcp=dcp,
             compressed_dcp=dcp if dcp is not None and compressed_dcp() else None,
         )
 
     writes = jax.shard_map(
-        per_rank_writes, mesh=mesh,
+        per_rank_writes,
+        mesh=mesh,
         in_specs=(tp, tp, tp, tp) + (rep,) * 9 + ((tp,) if dcp_size > 1 else ()),
-        out_specs=tp, check_vma=False,
+        out_specs=tp,
+        check_vma=False,
     )
 
     greedy = mesh_greedy_tokens(mesh)
@@ -218,11 +292,27 @@ def build_draft_call(
             i + 1 : i + 10
         ]
         rank = args[i + 10 :]
-        xs = dict(zip(names, inputs(pool, ring, main, comp, positions, starts, context, trig)))
+        xs = dict(
+            zip(names, inputs(pool, ring, main, comp, positions, starts, context, trig))
+        )
         outs = fn(pos0, pad(hidden), *(xs[k] for k in fn.extra_names), *w)
         res, kv, kr, ir, top = outs[:5]
-        pool = writes(pool, kv, kr, ir, ring, main, comp, positions, starts, context, trig,
-                      k_norm, ik_norm, *rank)
+        pool = writes(
+            pool,
+            kv,
+            kr,
+            ir,
+            ring,
+            main,
+            comp,
+            positions,
+            starts,
+            context,
+            trig,
+            k_norm,
+            ik_norm,
+            *rank,
+        )
         tokens = greedy(top)[:B]
         return unpad(res), tokens, pool
 
@@ -235,10 +325,16 @@ def build_draft_call(
 class DraftKind:
     """The draft-step torch op for one `T`; resolves the rows count on the input."""
 
-    def __init__(self, mesh: Any, g: Any, layout: Any, layer: QSALayerCache, T: int,
-                 **kw: Any) -> None:
+    def __init__(
+        self, mesh: Any, g: Any, layout: Any, layer: QSALayerCache, T: int, **kw: Any
+    ) -> None:
         self.mesh, self.g, self.layout, self.layer, self.T, self.kw = (
-            mesh, g, layout, layer, T, kw,
+            mesh,
+            g,
+            layout,
+            layer,
+            T,
+            kw,
         )
         self._calls: dict[int, Any] = {}
         self.pool_index = -1
@@ -261,18 +357,29 @@ class DraftKind:
 
     def callable_for(self, B: int) -> Any:
         if B not in self._calls:
-            from .exported_bridge import make_typed_step_wrapper, sharded_jax_callable
+            from vllm_torchtpu.megakernel.adapter.jax_bridge import sharded_jax_callable
+
+            from . import make_typed_step_wrapper
 
             full, in_specs, outs, donate = build_draft_call(
-                self.mesh, self.g, B, self.T, self.layout, self.layer,
-                tiles=wholestep_tiles(B, self.kw["max_groups"]), **self.kw,
+                self.mesh,
+                self.g,
+                B,
+                self.T,
+                self.layout,
+                self.layer,
+                tiles=wholestep_tiles(B, self.kw["max_groups"]),
+                **self.kw,
             )
             typed = make_typed_step_wrapper(
                 f"qwen38_mk_{self.tag}_b{B}", full, len(in_specs), len(outs)
             )
             self._calls[B] = sharded_jax_callable(
-                f"qwen4_exp::q38mk_{self.tag}_b{B}", typed, mesh=self.mesh,
-                input_partition_specs=in_specs, output_partition_specs=outs,
+                f"qwen4_exp::q38mk_{self.tag}_b{B}",
+                typed,
+                mesh=self.mesh,
+                input_partition_specs=in_specs,
+                output_partition_specs=outs,
                 donate_argnums=donate,
             )
             logger.info("Qwen3.8 MK draft op %s built at %d rows", self.tag, B)
@@ -287,8 +394,19 @@ class MkDraft(nn.Module):
     by `compute_logits(...).argmax(-1)`.
     """
 
-    def __init__(self, draft: Any, g: Any, mesh: Any, layout: Any, pool: torch.Tensor,
-                 *, budget: int, max_groups: int, norm_eps: float, rotary_dim: int) -> None:
+    def __init__(
+        self,
+        draft: Any,
+        g: Any,
+        mesh: Any,
+        layout: Any,
+        pool: torch.Tensor,
+        *,
+        budget: int,
+        max_groups: int,
+        norm_eps: float,
+        rotary_dim: int,
+    ) -> None:
         super().__init__()
         from .qwen38_wholestep import qsa_layer_cache
         from .qwen38_wholestep_weights import pack_wholestep_operands
@@ -300,21 +418,36 @@ class MkDraft(nn.Module):
         R = mesh.size
         V = int(lm.weight.shape[0])
         vocab = int(getattr(lm, "org_vocab_size", V * R) or V * R)
-        if V * R != vocab:
+        if vocab != V * R:
             raise ValueError(f"draft lm_head shards {V} x {R} != vocab {vocab}")
         self.attn_prefix = attn.prefix
         self.raw_ring_name = attn.prefix + ".raw_ring"
-        self.main_name, self.comp_name = attn.main_cache_name, attn.compressed_cache_name
+        self.main_name, self.comp_name = (
+            attn.main_cache_name,
+            attn.compressed_cache_name,
+        )
         cache = qsa_layer_cache(attn)
-        kw = dict(budget=budget, max_groups=max_groups, norm_eps=norm_eps,
-                  rotary_dim=rotary_dim, vocab_shard=V)
-        object.__setattr__(self, "kinds", {
-            t: DraftKind(mesh, g, layout, cache, t, **kw) for t in (STEP0_T, LOOP_T)
-        })
+        kw = dict(
+            budget=budget,
+            max_groups=max_groups,
+            norm_eps=norm_eps,
+            rotary_dim=rotary_dim,
+            vocab_shard=V,
+        )
+        object.__setattr__(
+            self,
+            "kinds",
+            {t: DraftKind(mesh, g, layout, cache, t, **kw) for t in (STEP0_T, LOOP_T)},
+        )
         spec = draft_spec(g, R, budget=budget, max_groups=max_groups, vocab_shard=V)
         ex = ExecSpec(R=R, B=4, T=LOOP_T, ctx=128, tiles=wholestep_tiles(4, max_groups))
         ops = pack_wholestep_operands(
-            draft, g, spec, ex, [0], tail=(mtp_model.hyper_connection_mixer, lm, V),
+            draft,
+            g,
+            spec,
+            ex,
+            [0],
+            tail=(mtp_model.hyper_connection_mixer, lm, V),
             flat_smalls=bool(envs.VLLM_TPU_MK_OWN_OPERANDS),
         )
         self.n_w = len(ops)
@@ -331,9 +464,15 @@ class MkDraft(nn.Module):
         for kind in self.kinds.values():
             kind.pool_index = self.n_w
 
-    def step(self, hidden: torch.Tensor, positions: torch.Tensor, T: int,
-             metadata: dict, starts: torch.Tensor | None = None,
-             seq_lens: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+    def step(
+        self,
+        hidden: torch.Tensor,
+        positions: torch.Tensor,
+        T: int,
+        metadata: dict,
+        starts: torch.Tensor | None = None,
+        seq_lens: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         """`(residual, tokens)` of one draft step on the fused input `hidden`
         `[rows, hc*H]` (`Qwen4ExpMTP.fuse_inputs`), `T` rows per request.
         `starts` / `seq_lens` replace the metadata's query_start_loc / seq_lens
