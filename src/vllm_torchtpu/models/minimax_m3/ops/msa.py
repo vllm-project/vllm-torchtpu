@@ -2293,14 +2293,17 @@ def _get_msa_dcp_heads_op(
         # A sequence, one spec per output (a bare spec reads as its axes).
         output_partition_specs=(sharded,),
     )
-    if q_gathered:
-        op.register_fake(
-            lambda dcp_rank, q, *args: q.new_empty(
-                (q.shape[0], q.shape[1] // dcp, q.shape[2])
-            )
-        )
-    else:
-        op.register_fake(lambda dcp_rank, q, *args: torch.empty_like(q))
+    def _fake(dcp_rank, q, kv_cache, scale_cache, candidates, seq_lens, *args):
+        # TPU_MINIMAX_M3_DCP_HEADS_FOLD_MAX_TOKENS: a folded decode step returns
+        # every group head's partial, [T, dcp * Hl, D].
+        heads = q.shape[1] if q_gathered else q.shape[1] * dcp
+        if not msa_dcp_heads.heads_fold_applies(
+            q.shape[0], seq_lens.shape[0], decode_rows
+        ):
+            heads //= dcp
+        return q.new_empty((q.shape[0], heads, q.shape[2]))
+
+    op.register_fake(_fake)
     return op
 
 

@@ -194,6 +194,30 @@ def decode_row_plan(
     return dcp_req, hp_req, cu_d, src_row
 
 
+def heads_fold_max_tokens() -> int:
+    """TPU_MINIMAX_M3_DCP_HEADS_FOLD_MAX_TOKENS (read when a program is traced)."""
+    from vllm_torchtpu import envs
+
+    return envs.TPU_MINIMAX_M3_DCP_HEADS_FOLD_MAX_TOKENS
+
+
+def heads_fold_applies(
+    num_tokens: int,
+    max_num_seqs: int,
+    decode_rows: int,
+    head_parallel_min_tokens: int | None = None,
+) -> bool:
+    """Whether `attend_and_merge` returns the group's unmerged partials
+    ``[T, dcp * Hl, D]`` (TPU_MINIMAX_M3_DCP_HEADS_FOLD_MAX_TOKENS) for a step
+    of these shapes: a DCP-attention (decode) step of at most that many rows."""
+    limit = heads_fold_max_tokens()
+    if head_parallel_min_tokens is None:
+        head_parallel_min_tokens = HEAD_PARALLEL_MIN_TOKENS
+    return 0 < num_tokens <= limit and uses_dcp_attention(
+        num_tokens, max_num_seqs, decode_rows, head_parallel_min_tokens
+    )
+
+
 def merge_partials(
     out: jax.Array,
     lse: jax.Array,
@@ -202,12 +226,15 @@ def merge_partials(
     rs_out_precision: bool,
     a2a: bool = False,
     interpret: bool = False,
+    fold: bool = False,
 ) -> jax.Array:
     """`ops.msa.merge_head_partials` inside the SPMD program: head-major
     partials ``out [H, T, D]``, ``lse [H, T]`` -> this rank's heads,
     unrotated, ``[T, H / dcp, D]``. `a2a`: merge by `_merge_partials_a2a`
-    whatever the row count."""
-    if a2a or out.shape[1] <= _merge_a2a_max_tokens():
+    whatever the row count. `fold` (TPU_MINIMAX_M3_DCP_HEADS_FOLD_MAX_TOKENS):
+    no merge collective: every head's weighted partial of this rank,
+    unrotated, ``[T, H, D]`` (summed over the ranks after o_proj)."""
+    if not fold and (a2a or out.shape[1] <= _merge_a2a_max_tokens()):
         return _merge_partials_a2a(out, lse, axis, interpret=interpret)
     lse = lse.astype(jnp.float32).T  # token-major across the gather
     lses = jax.lax.all_gather(lse, axis, axis=0)
@@ -225,6 +252,8 @@ def merge_partials(
         weighted = jnp.where(weight > 0, out.astype(jnp.float32) * weight, 0.0)
         if rs_out_precision:
             weighted = weighted.astype(out.dtype)
+    if fold:
+        return msa_fp4.unrotate_output(weighted.astype(out.dtype)).transpose(1, 0, 2)
     merged = jax.lax.psum_scatter(weighted, axis, scatter_dimension=0, tiled=True)
     return msa_fp4.unrotate_output(merged.astype(out.dtype)).transpose(1, 0, 2)
 
@@ -375,6 +404,7 @@ def _dcp_attend(
     interpret,
     q_gathered=False,
     merge_a2a=False,
+    fold=False,
 ):
     """The DCP attention of rows ``q [R, Hl, D]`` (this rank's rotated query
     heads) with this rank's packed ``candidates [R, G * 2 * topk]``.
@@ -406,6 +436,7 @@ def _dcp_attend(
         rs_out_precision=rs_out_precision,
         a2a=merge_a2a,
         interpret=interpret,
+        fold=fold,
     )
 
 
@@ -1762,8 +1793,12 @@ def attend_and_merge(
         )
     if indexer is not None and small:
         candidates, indexer = indexer[0](*indexer[1]), None
+    fold = small and heads_fold_applies(
+        num_tokens, max_num_seqs, decode_rows, head_parallel_min_tokens
+    )
     if (
         small
+        and not fold
         and dcp == msa_dcp_fused4.DCP
         and msa_dcp_fused4.eligible(num_tokens, _fused4_max_tokens(), dcp=dcp)
     ):
@@ -1797,6 +1832,7 @@ def attend_and_merge(
             cu_q_lens,
             rs_out_precision=rs_out_precision,
             q_gathered=q_gathered,
+            fold=fold,
             **common,
         )
     # The decode requests' rows, compacted: their own cu_q_lens.

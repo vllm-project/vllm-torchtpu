@@ -36,7 +36,10 @@ from vllm.model_executor.utils import replace_parameter
 from vllm_torchtpu import envs
 from vllm_torchtpu.distributed import pallas_all_reduce
 from vllm_torchtpu.layers.adapter.linear_common import WEIGHT_FLIPPED_ATTR
+from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.minimax_m3.kernels import msa_fp4, sp_quant_rows
+
+logger = init_logger(__name__)
 
 # Set on the o_proj modules whose quant method prepares the SP operands, and
 # once prepared.
@@ -92,6 +95,9 @@ def prepare(o_proj: nn.Module) -> None:
     common = _all_gather_cpu(scale.float()).amax(dim=0)
     shift = (scale.float().cpu() / common).to(device)
     w = (o_proj.weight.data.float() * shift).to(torch.float8_e4m3fn)
+    fold = _fold_group_weight(w)
+    if fold is not None:
+        o_proj.register_buffer(FOLD_WEIGHT_ATTR, fold.to(device), persistent=False)
     if mode() == "replicate":
         # gloo carries no 8-bit float: send the bytes as int32.
         w = _all_gather_cpu(w.cpu().view(torch.int32)).view(torch.float8_e4m3fn)
@@ -103,6 +109,52 @@ def prepare(o_proj: nn.Module) -> None:
         nn.Parameter(common.to(scale.dtype).to(device), requires_grad=False),
     )
     setattr(o_proj, PREPARED_ATTR, True)
+
+
+# TPU_MINIMAX_M3_DCP_HEADS_FOLD_MAX_TOKENS: the rescaled e4m3 o_proj blocks of
+# this rank's DCP group ([dcp, K/TP, N], member d = TP rank group * dcp + d, the
+# order the DCP attention gathers the group's query heads in).
+FOLD_WEIGHT_ATTR = "_minimax_m3_heads_fold_weight"
+
+
+def _fold_group_weight(w: torch.Tensor) -> torch.Tensor | None:
+    """The DCP group's blocks of the rescaled shards (collective over TP; at
+    load), or None when the fold is off or there is no DCP group."""
+    if not envs.TPU_MINIMAX_M3_DCP_HEADS_FOLD_MAX_TOKENS:
+        return None
+    from vllm_torchtpu.distributed.dcp import get_dcp_world_size
+
+    dcp = get_dcp_world_size()
+    if dcp <= 1:
+        return None
+    blocks = _all_gather_cpu(w.cpu().view(torch.int32)).view(torch.float8_e4m3fn)
+    group = get_tp_group().rank_in_group // dcp
+    fold = blocks[group * dcp : (group + 1) * dcp].contiguous()
+    logger.info(
+        "TPU_MINIMAX_M3_DCP_HEADS_FOLD_MAX_TOKENS=%d on: o_proj group weight %s "
+        "(DCP group %d of TP ranks %d..%d)",
+        envs.TPU_MINIMAX_M3_DCP_HEADS_FOLD_MAX_TOKENS,
+        tuple(fold.shape),
+        group,
+        group * dcp,
+        group * dcp + dcp - 1,
+    )
+    return fold
+
+
+def fold_o_proj(o_proj: nn.Module, attn: torch.Tensor, dcp: int) -> torch.Tensor:
+    """o_proj of a folded DCP decode step, summed over TP: ``attn`` bf16 [T,
+    dcp * K/TP] is this rank's weighted partials of every head of its DCP group
+    (the group's query heads in member order); contracts them with the group's
+    o_proj blocks as e4m3 rows (power-of-two row scales, the SP e4m3 path), then
+    the TP all-reduce sums the DCP ranks' partials and the TP ranks' heads."""
+    from vllm.distributed import tensor_model_parallel_all_reduce
+
+    rows, width = attn.shape
+    heads = attn.view(rows, dcp, width // dcp).transpose(0, 1).contiguous()
+    q, r = _quantize_op(heads)
+    out = _o_proj_e4m3_op(q, r, getattr(o_proj, FOLD_WEIGHT_ATTR), o_proj.weight_scale)
+    return tensor_model_parallel_all_reduce(out)
 
 
 def _rank() -> torch.Tensor:

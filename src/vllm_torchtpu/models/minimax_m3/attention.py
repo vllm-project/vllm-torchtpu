@@ -625,7 +625,18 @@ class MiniMaxM3SparseAttention(nn.Module):
                 self.index_cache.kv_cache,
                 layer_metadata,
                 **extra,
-            ).reshape(num_tokens, self.q_size)
+            )
+            if attn_output.numel() == num_tokens * self.q_size * self.dcp_size != (
+                num_tokens * self.q_size
+            ):
+                # TPU_MINIMAX_M3_DCP_HEADS_FOLD_MAX_TOKENS: a folded decode step's
+                # partials of every head of the DCP group; o_proj and the TP
+                # all-reduce sum them over the DCP ranks too.
+                folded = attn_output.reshape(num_tokens, self.dcp_size * self.q_size)
+                if not project:
+                    raise RuntimeError("a folded DCP step has no per-rank heads")
+                return sp_o_proj.fold_o_proj(self.o_proj, folded, self.dcp_size)
+            attn_output = attn_output.reshape(num_tokens, self.q_size)
         if not project:
             return attn_output
         output, _ = self.o_proj(attn_output)

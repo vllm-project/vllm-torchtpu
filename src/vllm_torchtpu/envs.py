@@ -399,6 +399,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_DCP_KV_GATHER_HEAD_MAJOR: bool = False
     TPU_MINIMAX_M3_DCP_HP_ROUND_LADDER: str = ""
     TPU_MINIMAX_M3_DCP_HEADS_MERGE_A2A_MAX_TOKENS: int = 0
+    TPU_MINIMAX_M3_DCP_HEADS_FOLD_MAX_TOKENS: int = 0
     TPU_MINIMAX_M3_DCP4_FUSED_DECODE_MAX_TOKENS: int = 0
     TPU_MINIMAX_M3_DCP_HP_DECODE_MERGE_A2A: bool = False
     TPU_MINIMAX_M3_PT16: bool = False
@@ -2826,6 +2827,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # of the head blocks and their LSEs plus the f32 merge kernel
     # (`msa_dcp.merge_partials`) instead of an LSE all-gather and a bf16
     # reduce-scatter of the weighted partials. 0 = off.
+    # MiniMax M3 DCP attention over several KV heads (`msa_dcp_heads`), decode-only
+    # steps (`uses_dcp_attention`) of at most this many rows: no heads-merge
+    # collective. Each rank returns the weighted, unrotated partials of all its
+    # group's query heads, and o_proj contracts them with the group's o_proj
+    # blocks (`sp_o_proj.fold_o_proj`; needs TPU_MINIMAX_M3_SP_A2A_OPROJ on), so
+    # the TP all-reduce after o_proj also sums over the DCP ranks. Not bitwise
+    # (the DCP sum moves after o_proj). 0 = off.
+    "TPU_MINIMAX_M3_DCP_HEADS_FOLD_MAX_TOKENS": env_nonnegative_int(
+        "TPU_MINIMAX_M3_DCP_HEADS_FOLD_MAX_TOKENS", 0
+    ),
     "TPU_MINIMAX_M3_DCP_HEADS_MERGE_A2A_MAX_TOKENS": env_nonnegative_int(
         "TPU_MINIMAX_M3_DCP_HEADS_MERGE_A2A_MAX_TOKENS", 0
     ),
