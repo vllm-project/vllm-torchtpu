@@ -105,6 +105,22 @@ class SharedFeatures:
     # three host-to-device copies per sampled chunk.
     sampling_params_reuse: bool = False
 
+    # Runner: memoize the padded sampling parameters and the top-k candidate
+    # choice on the requests' host sampling values, so steady decode skips
+    # their CPU staging (_padded_sampling_params, _sampler_topk_candidates).
+    sampling_params_memo: bool = False
+
+    # Runner: InputBatch refreshes its device sampling buffers whole, one
+    # shape per buffer, instead of one slice-write program per request count
+    # (runner/sampling_copies.py); the whole copies are warmed in
+    # capture_model.
+    sampling_copies_whole: bool = False
+
+    # Runner: InputBatch stops rebuilding its device sampling metadata on
+    # every batch change. The TPU samplers read the CPU sampling tensors and
+    # min_tokens has its own tracker, so nothing reads it.
+    skip_device_sampling_metadata: bool = False
+
     # Runner (async spec decode, hybrid models): compute the post-verify mamba
     # read offsets of every group in one compiled program
     # (_update_read_offsets_compiled) instead of ~10 eager ops; the values
