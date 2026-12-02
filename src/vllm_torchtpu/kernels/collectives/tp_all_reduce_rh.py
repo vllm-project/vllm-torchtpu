@@ -58,6 +58,8 @@ Modes (numerics):
         m / 2): 0.75 bytes an element against i8's ~1.06 at 512 rows, at
         ~10% rel L2 a call (i8: ~0.8%). Decode buckets only
         (TPU_TP_PALLAS_ALL_REDUCE_RH_F4_MIN_ROWS); never the draft.
+  i4    as e2m1 with int4 codes [-7, 7] (scale absmax / 7): the same bytes
+        and about the same error, with a cheaper encode / decode.
 
 Each chunk can be split in `parts` column parts so a part moves to the next
 stage while later parts are still in flight; chunks are sent in the order the
@@ -86,8 +88,9 @@ _MESH = pl.DeviceIdType.MESH
 _N = 8
 _CHIPS = 4
 _LANES = 128
-MODES = ("f32", "bf16", "i8", "i8rs", "e2m1")
-Q_MODES = ("i8", "i8rs", "e2m1")
+MODES = ("f32", "bf16", "i8", "i8rs", "e2m1", "i4")
+Q_MODES = ("i8", "i8rs", "e2m1", "i4")
+F4_MODES = ("e2m1", "i4")
 QSCALE_ROWS = 8  # int8 modes: scale rows per [rows, lanes] chunk part
 F4_GROUP_ROWS = 8  # e2m1: rows a bf16 scale covers (per lane)
 # Rows of the layout table (columns = mesh index).
@@ -395,6 +398,35 @@ def quantize_f4(v: jax.Array) -> tuple[jax.Array, jax.Array]:
     return b.astype(jnp.int8), scale
 
 
+def quantize_i4(v: jax.Array) -> tuple[jax.Array, jax.Array]:
+    """`quantize_f4`'s layout with int4 codes: q = clip(floor(v / s + 1/2),
+    -7, 7), s = absmax / 7 per (F4_GROUP_ROWS rows, lane) rounded up to bf16;
+    a code is q's low nibble (two's complement)."""
+    m, n = v.shape
+    g = F4_GROUP_ROWS
+    v3 = v.reshape(m // g, g, n)
+    amax = jnp.max(jnp.abs(v3), axis=1)
+    scale = (amax * F32((1.0 / 7.0) * (1.0 + 2.0**-7))).astype(BF16)
+    sf = scale.astype(F32)
+    inv = jnp.where(sf > 0, 1.0 / jnp.where(sf > 0, sf, 1.0), 0.0)
+    q = jnp.clip(jnp.floor(v3 * inv[:, None, :] + 0.5), -7.0, 7.0).astype(jnp.int32)
+    code = (q & 15).reshape(m, n)
+    b = code[: m // 2] | (code[m // 2 :] << 4)  # 0..255
+    b = jnp.where(b >= 128, b - 256, b)
+    return b.astype(jnp.int8), scale
+
+
+def dequantize_i4(q: jax.Array, s: jax.Array) -> jax.Array:
+    """packed int8 [m / 2, n], bf16 [m / F4_GROUP_ROWS, n] -> f32 [m, n]."""
+    half, n = q.shape
+    m = 2 * half
+    b = q.astype(jnp.int32) & 255
+    code = jnp.concatenate([b & 15, b >> 4], axis=0)
+    val = code.astype(F32) - jnp.where(code >= 8, 16.0, 0.0)
+    g = F4_GROUP_ROWS
+    return (val.reshape(m // g, g, n) * s.astype(F32)[:, None, :]).reshape(m, n)
+
+
 def dequantize_f4(q: jax.Array, s: jax.Array) -> jax.Array:
     """packed int8 [m / 2, n], bf16 [m / F4_GROUP_ROWS, n] -> f32 [m, n]."""
     half, n = q.shape
@@ -430,7 +462,7 @@ def q_vmem_bytes(m: int, h: int, q_ag: bool) -> int:
 
 
 @functools.cache
-def _call_q(m: int, h: int, parts: int, q_ag: bool, f4: bool = False):
+def _call_q(m: int, h: int, parts: int, q_ag: bool, f4: str = ""):
     """Modes i8 (q_ag) and i8rs: the same tree and DMA pattern as `_call`,
     with the two chip-to-chip reduce-scatter stages (and with q_ag the
     chip-to-chip all-gather) carrying int8 + per-(m/8 rows, lane) f32 scales
@@ -445,7 +477,8 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool, f4: bool = False):
     wp = w // parts
     S = m // F4_GROUP_ROWS if f4 else QSCALE_ROWS
     QR = m // 2 if f4 else m  # payload rows
-    enc, dec = (quantize_f4, dequantize_f4) if f4 else (quantize, dequantize)
+    enc, dec = {"": (quantize, dequantize), "e2m1": (quantize_f4, dequantize_f4),
+                "i4": (quantize_i4, dequantize_i4)}[f4]
     if f4 and not q_ag:
         raise ValueError("e2m1 runs with the quantized all-gather")
 
@@ -633,7 +666,7 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool, f4: bool = False):
             vmem_limit_bytes=(f4_vmem_bytes(m, h) if f4 else q_vmem_bytes(m, h, q_ag))
             + (4 << 20),
         ),
-        name=f"tp_all_reduce_rh_{'e2m1' if f4 else 'i8' if q_ag else 'i8rs'}-m_{m}-h_{h}-p_{parts}",
+        name=f"tp_all_reduce_rh_{f4 or ('i8' if q_ag else 'i8rs')}-m_{m}-h_{h}-p_{parts}",
     )
 
 
@@ -650,9 +683,9 @@ def all_reduce(x: jax.Array, rank: jax.Array, tab: np.ndarray, mode: str = "f32"
     if not supported(rows, hidden):
         raise ValueError(f"tp_all_reduce_rh: unsupported shape {x.shape}")
     args = (rank.reshape(1).astype(jnp.int32), jnp.asarray(tab), x)
-    if mode == "e2m1":
+    if mode in F4_MODES:
         if f4_supported(rows):
-            return _call_q(rows, hidden, parts, True, True)(*args)
+            return _call_q(rows, hidden, parts, True, mode)(*args)
         mode = "i8"
     if mode in Q_MODES:
         if q_supported(rows):

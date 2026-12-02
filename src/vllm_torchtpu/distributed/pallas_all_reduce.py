@@ -119,7 +119,10 @@ def _body(n: int, max_bytes: int, axis: str, direct_rows: int = 0,
           rh_max_rows: int = 0):
     # "i8f4" (the target op with TPU_TP_PALLAS_ALL_REDUCE_RH_F4_MIN_ROWS):
     # mode i8, and mode e2m1 on the buckets of at least that many rows.
-    f4_min_rows = 0
+    f4_min_rows, f4_codec = 0, envs.TPU_TP_PALLAS_ALL_REDUCE_RH_F4_CODEC or "e2m1"
+    if f4_codec not in rh_ar.F4_MODES:
+        raise ValueError(f"TPU_TP_PALLAS_ALL_REDUCE_RH_F4_CODEC {f4_codec!r} not in"
+                         f" {rh_ar.F4_MODES}")
     if rh_mode == "i8f4":
         rh_mode, f4_min_rows = "i8", max(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_F4_MIN_ROWS, 0)
 
@@ -152,11 +155,11 @@ def _body(n: int, max_bytes: int, axis: str, direct_rows: int = 0,
             # flat kernel's byte cap.
             mode = rh_mode
             if 0 < f4_min_rows <= rows and rh_ar.f4_supported(rows):
-                mode = "e2m1"
+                mode = f4_codec
                 if rows not in _RH_F4_TRACED:
                     _RH_F4_TRACED.add(rows)
-                    logger.warning("tp_all_reduce: tp_all_reduce_rh e2m1 lowered for [%d, %d]"
-                                   " (TPU_TP_PALLAS_ALL_REDUCE_RH_F4_MIN_ROWS)", rows, hidden)
+                    logger.warning("tp_all_reduce: tp_all_reduce_rh %s lowered for [%d, %d]"
+                                   " (TPU_TP_PALLAS_ALL_REDUCE_RH_F4_MIN_ROWS)", mode, rows, hidden)
             out = rh_ar.all_reduce(x, rank, rh_tab, mode, rh_parts)
         elif 0 < kernel.view_bytes(rows, hidden, n) <= max_bytes:
             if (hier_tab is not None and rows >= hier_min_rows
@@ -884,9 +887,10 @@ def arm(hidden: int, device: torch.device) -> bool:
         if len({r["digest"] for r in seen}) != 1 or max(r["rel"] for r in seen) >= 0.2:
             raise RuntimeError(f"tp_all_reduce_rh e2m1: self-test failed: {seen}")
         logger.warning(
-            "tp_all_reduce_rh: mode e2m1 on target all-reduces of >= %d rows (multiples of"
+            "tp_all_reduce_rh: mode %s on target all-reduces of >= %d rows (multiples of"
             " 128, TPU_TP_PALLAS_ALL_REDUCE_RH_F4_MIN_ROWS), i8 below; self-test at %d rows"
-            " passed: rel %s", f4_rows, test_rows, [round(r["rel"], 4) for r in seen])
+            " passed: rel %s", envs.TPU_TP_PALLAS_ALL_REDUCE_RH_F4_CODEC or "e2m1", f4_rows,
+            test_rows, [round(r["rel"], 4) for r in seen])
     elif f4_rows:
         logger.warning("TPU_TP_PALLAS_ALL_REDUCE_RH_F4_MIN_ROWS=%d unused: needs the RH kernel"
                        " armed in mode i8", f4_rows)
