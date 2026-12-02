@@ -10562,7 +10562,9 @@ class TPUModelRunner(GPUModelRunner):
                     self.take_draft_token_ids()
                     nct = [x + 1 for x in nct]
                     prev_ids = [e.req_id for e in extras]
-        except Exception:
+        except Exception as exc:
+            if model_hooks(self).warmup_failure_is_fatal(self, exc):
+                raise
             logger.exception("spec-decode warmup R=%d failed; continuing", R)
         finally:
             self._warmup_spec_decode_cleanup(rids + mix_ids)
@@ -10666,7 +10668,9 @@ class TPUModelRunner(GPUModelRunner):
                 d = self.take_draft_token_ids()
                 if d and d.draft_token_ids:
                     cur = d.draft_token_ids[0]
-        except Exception:
+        except Exception as exc:
+            if model_hooks(self).warmup_failure_is_fatal(self, exc):
+                raise
             if quiet:
                 # First attempt: a SymInt from the draft forward's cold compile
                 # can leak into the dynamic=False gather wrapper. The caller
