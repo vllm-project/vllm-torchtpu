@@ -1283,10 +1283,22 @@ class TpuPlatform(Platform):
                 )
 
         # Disable inductor-specific fusion passes (only available on CUDA).
-        compilation_config.pass_config.fuse_norm_quant = False
-        compilation_config.pass_config.fuse_act_quant = False
-        compilation_config.pass_config.fuse_attn_quant = False
-        compilation_config.pass_config.eliminate_noops = False
+        for _pass_attr in (
+            "fuse_norm_quant",
+            "fuse_act_quant",
+            "fuse_attn_quant",
+            "eliminate_noops",
+            "fuse_allreduce_rms",
+            "fuse_act_padding",
+            "fuse_rope_kvcache",
+            "fuse_rope_kvcache_cat_mla",
+            "fuse_qk_norm_rope_kvcache",
+            "enable_qk_norm_rope_fusion",
+            "fuse_mla_dual_rms_norm",
+            "enable_sp",
+        ):
+            if hasattr(compilation_config.pass_config, _pass_attr):
+                setattr(compilation_config.pass_config, _pass_attr, False)
 
         # Set compile_sizes to match the token padding buckets used by
         # TPUModelRunner. These are the exact shapes PiecewiseBackend
