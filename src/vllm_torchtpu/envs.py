@@ -147,6 +147,7 @@ if TYPE_CHECKING:
     TPU_TP_PALLAS_ALL_REDUCE_RH_PARTS: int = 2
     TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS: int = 0
     TPU_TP_PALLAS_ALL_REDUCE_RH_F4_MIN_ROWS: int = 0
+    TPU_TP_PALLAS_ALL_REDUCE_RH_F4_CODEC: str = ""
     TPU_MOE_TC_COMBINE: bool = False
     TPU_MOE_PAIR_COMBINE: bool = False
     TPU_MOE_DUAL_LAYOUT_MAX_TOKENS: int = 0
@@ -1435,6 +1436,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_TP_PALLAS_ALL_REDUCE_RH_F4_MIN_ROWS": env_int(
         "TPU_TP_PALLAS_ALL_REDUCE_RH_F4_MIN_ROWS", 0
     ),
+    # The 4-bit code of TPU_TP_PALLAS_ALL_REDUCE_RH_F4_MIN_ROWS: "e2m1"
+    # (default) or "i4" (int4 [-7, 7]: the same bytes and error, cheaper
+    # encode / decode).
+    "TPU_TP_PALLAS_ALL_REDUCE_RH_F4_CODEC": lambda: os.getenv(
+        "TPU_TP_PALLAS_ALL_REDUCE_RH_F4_CODEC", ""
+    ).strip(),
     "TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS": env_int(
         "TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS", 0
     ),
