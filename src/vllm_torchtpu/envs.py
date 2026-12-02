@@ -409,6 +409,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_DCP_EXCHANGE_ASYNC: bool = False
     TPU_MINIMAX_M3_HP_EXCHANGE_OVERLAP_INDEXER: bool = False
     TPU_MINIMAX_M3_DCP_EXCHANGE_SCALES: bool = False
+    TPU_MINIMAX_M3_DCP_EXCHANGE_SC: int = 0
     TPU_MINIMAX_M3_MSA_PAGE_CACHE_SORT: str = ""
     TPU_MINIMAX_M3_MSA_PAGE_CACHE_WIDTHS: str = ""
     TPU_MINIMAX_M3_MSA_PREFILL_PRECISION: str = ""
@@ -2903,6 +2904,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # the XLA gather + all-to-all + all-gather + pad of the whole page
     # buffer's scales. Same values (bit-exact); with ASYNC=1 the rows ride
     # the asynchronous copies.
+    # Asynchronous head-parallel MSA page exchange (DCP_EXCHANGE_ASYNC or
+    # HP_EXCHANGE_OVERLAP_INDEXER, with DCP_EXCHANGE_SCALES, not _DIRECT, two
+    # replicas per KV head): this many SparseCore scalar subcores (1 or 2)
+    # issue the page copies (kernels/msa_exchange_sc.py) instead of the
+    # TensorCore start / wait pair, so the TensorCore runs the work in between
+    # while the pages move. Same bytes in the same slots. 0 (default) =
+    # unchanged program.
+    "TPU_MINIMAX_M3_DCP_EXCHANGE_SC": env_nonnegative_int(
+        "TPU_MINIMAX_M3_DCP_EXCHANGE_SC", 0
+    ),
     "TPU_MINIMAX_M3_DCP_EXCHANGE_SCALES": env_bool(
         "TPU_MINIMAX_M3_DCP_EXCHANGE_SCALES", default=False
     ),

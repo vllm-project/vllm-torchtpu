@@ -48,6 +48,7 @@ from vllm_torchtpu.models.minimax_m3.kernels import (
     msa_attention_lse,
     msa_dcp,
     msa_dcp_fused4,
+    msa_exchange_sc,
     msa_fp4,
     msa_prefill_pairs,
 )
@@ -709,6 +710,35 @@ def exchange_direct(replicas: int) -> bool:
     return bool(envs.TPU_MINIMAX_M3_DCP_EXCHANGE_DIRECT) and replicas > 1
 
 
+EXCHANGE_SC_ENV = "TPU_MINIMAX_M3_DCP_EXCHANGE_SC"
+_exchange_sc_logged = False
+
+
+def exchange_sc(replicas: int, direct: bool) -> int:
+    """TPU_MINIMAX_M3_DCP_EXCHANGE_SC, read at trace time via `envs`: the
+    number of SparseCore scalar subcores that issue the asynchronous
+    head-parallel page exchange (`msa_exchange_sc`) when it forwards (not
+    direct, two or more replicas) with the scale rows riding; 0 otherwise
+    (the TensorCore start / wait pair)."""
+    global _exchange_sc_logged
+    from vllm_torchtpu import envs
+
+    cores = min(int(envs.TPU_MINIMAX_M3_DCP_EXCHANGE_SC), 2)
+    if not cores or direct or replicas < 2 or not exchange_scales():
+        return 0
+    if not _exchange_sc_logged:
+        _exchange_sc_logged = True
+        init_logger(__name__).warning(
+            "%s=%d: the asynchronous head-parallel MSA page exchange is issued "
+            "by %d SparseCore scalar subcore(s); the TensorCore runs the work "
+            "in between.",
+            EXCHANGE_SC_ENV,
+            cores,
+            cores,
+        )
+    return cores
+
+
 def exchange_head_pages_start(
     kv_cache: jax.Array,
     pages: jax.Array,
@@ -1034,6 +1064,12 @@ def _exchange_pages(
             in_flight,
             direct,
         )
+    if future is not None and len(future) == 2:
+        # TPU_MINIMAX_M3_DCP_EXCHANGE_SC: the SparseCore call's received
+        # buffers, used after `deps`.
+        (recv, recv_sc), _ = jax.lax.optimization_barrier((future, deps))
+        recv = recv.reshape(num_pages * dcp, rows, packing, head_width)
+        return recv, recv_sc.reshape(num_pages * dcp, *recv_sc.shape[3:])
     if future is not None:
         future, _ = jax.lax.optimization_barrier((future, deps))
         recv = exchange_head_pages_wait(
@@ -1558,11 +1594,33 @@ def _head_parallel_attend(
     # specs below are not honoured for it): such caches exchange
     # synchronously. Served caches are hundreds of MB per layer. Interpret
     # mode does not model DMA semaphores that outlive a kernel: synchronous.
-    if (
+    asynchronous = (
         ((between is not None and exchange_async()) or indexer is not None)
         and not interpret
         and kv_cache.size * kv_cache.dtype.itemsize >= _ASYNC_MIN_CACHE_BYTES
-    ):
+    )
+    sc_cores = exchange_sc(replicas, exchange_direct(replicas)) if asynchronous else 0
+    if sc_cores:
+        # The SparseCore issues the copies, as an asynchronous SparseCore
+        # call that XLA retires at the first use of its buffers.
+        sc_pages, row0 = msa_fp4.split_scales(scale_cache)
+        future = msa_exchange_sc.exchange_head_pages_sc(
+            pltpu.with_memory_space_constraint(kv_cache, pltpu.HBM),
+            pltpu.with_memory_space_constraint(sc_pages, pltpu.HBM),
+            round_pages(plan),
+            plan[3].reshape(1),
+            axis=axis,
+            dcp=dcp,
+            replicas=replicas,
+            head_width=head_width,
+            scale_row0=row0,
+            num_cores=sc_cores,
+        )
+        if indexer is not None:
+            candidates = indexer[0](*indexer[1])
+        if between is not None:
+            extra = between(q, candidates)
+    elif asynchronous:
         sc_kw, keep = {}, (kv_cache,)
         if exchange_scales():
             # The scale rows ride the page copies (pinned and kept alive
