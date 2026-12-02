@@ -34,7 +34,9 @@ if TYPE_CHECKING:
     TPU_DCP_MERGE_RS_BF16: int = 0
     TPU_DCP_MLA_SMALL_CHUNK_TOKENS: int = 16
     TPU_DCP_MLA_SMALL_CHUNK_GATHER_ATOMS: str = ""
+    TPU_DCP_MLA_MIXED_GATHER_ATOMS: str = ""
     TPU_MLA_GATHER_EARLY_DMA: bool = False
+    TPU_MLA_GATHER_EARLY_DMA_MAX_TOKENS: int = 32
     TPU_DCP_MLA_MASK_IN_KERNEL: bool = False
     TPU_DCP_MLA_FUSED_PREP: bool = False
     TPU_DCP_MLA_MIXED_LIVE: bool = False
@@ -976,12 +978,37 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_DCP_MLA_SMALL_CHUNK_GATHER_ATOMS": lambda: os.getenv(
         "TPU_DCP_MLA_SMALL_CHUNK_GATHER_ATOMS", ""
     ),
-    # DCP sparse MLA, decode buckets (<= 32 tokens): the native SparseCore
-    # gather starts its live-vector DMA, its first index block and every KV
-    # write round's destination row DMA at kernel entry, so they run under the
-    # TPU_MLA_KV_WRITE_IN_GATHER write phase and its fence instead of after
-    # it, one round trip each. Same rows, same writes, same fence.
+    # DCP sparse MLA, mixed / prefill buckets (> FUSED_PREP_MAX_TOKENS = 32):
+    # atoms per batch of the native SparseCore gather
+    # (`sparse_ragged_paged_attention(sparsecore_atoms_per_batch=...)`),
+    # controlling the 32-subcore owner-round granularity (32 * atoms * 64
+    # tokens/round; default 16 = 32,768 tokens). Smaller divisors of 16 (e.g.
+    # 4 = 8,192 tokens/round, 8 = 16,384 tokens/round) smooth the 32K
+    # owner-round step jump on mixed live-gather decode buckets (T = 48..128)
+    # while keeping the inner gather loop pipelined and shrinking SC VMEM.
+    # Accepts a single divisor of 16 (e.g. "4"), per-bucket "T=<atoms>,..."
+    # entries (e.g. "48=4" or "64=4,80=4,96=4,112=4,128=4"), or a bare default
+    # with per-bucket overrides. Same rows gathered (0-ULP). "" = off (kernel
+    # default 16); decode buckets (<= 32 tokens) are unaffected.
+    "TPU_DCP_MLA_MIXED_GATHER_ATOMS": env_str("TPU_DCP_MLA_MIXED_GATHER_ATOMS", ""),
+    # DCP sparse MLA, buckets up to TPU_MLA_GATHER_EARLY_DMA_MAX_TOKENS
+    # (default 32 = sparse_mla_kernel.FUSED_PREP_MAX_TOKENS): the native
+    # SparseCore gather starts its live-vector DMA, its first index block and
+    # every KV write round's destination row DMA at kernel entry, so they run
+    # under the TPU_MLA_KV_WRITE_IN_GATHER write phase and its fence instead of
+    # after it, and serves owner batches with a double-buffered loop instead of
+    # an outer emit_pipeline. Same rows, same writes, same fence.
     "TPU_MLA_GATHER_EARLY_DMA": env_bool("TPU_MLA_GATHER_EARLY_DMA", default=False),
+    # Largest padded DCP `compile_sizes` bucket (tokens) that takes
+    # TPU_MLA_GATHER_EARLY_DMA. Default 32 matches
+    # `sparse_mla_kernel.FUSED_PREP_MAX_TOKENS` (fused-prep decode buckets).
+    # On TPU v7x mixed decode buckets, setting 48 overlaps kv_write cleanly
+    # (-0.256 ms/step at T=48 with atoms=4), whereas widening past 64
+    # (`MAX_WRITE_TOKENS`) regressed T=80 (+0.196 ms) where kv_write is absent.
+    # 0 disables early DMA.
+    "TPU_MLA_GATHER_EARLY_DMA_MAX_TOKENS": env_nonnegative_int(
+        "TPU_MLA_GATHER_EARLY_DMA_MAX_TOKENS", 32
+    ),
     # DCP sparse MLA, decode buckets (<= 32 tokens): drop the per-layer
     # owns mask / dummy key / lse select glue. The kernel takes each token's
     # true kv_len (0 = this rank owns none of its top-k), attends nothing for
