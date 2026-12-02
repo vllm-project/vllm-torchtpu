@@ -463,15 +463,20 @@ def test_the_connector_hooks_are_read_through_named_interfaces():
     s, _ = _built({"tpu_pp_scheduler": {"prefix_aware": True}}, connector=object())
     assert s._transfer_poller is None
     assert s._hit_resolver is None
+    assert s._hit_estimator is None
 
 
 def test_a_connector_without_the_hooks_is_named_in_a_warning(caplog):
     """The prefix-aware admission runs without the poll and the divergent-hit
     decision when the connector has neither, and says so instead of skipping
-    them silently."""
+    them silently; a connector with all of them is not named."""
     with caplog.at_level("WARNING"):
-        s, _ = _built({"tpu_pp_scheduler": {"prefix_aware": True}}, connector=object())
-    assert s._transfer_poller is None and s._hit_resolver is None
+        _built(
+            {"tpu_pp_scheduler": {"prefix_aware": True}}, connector=_HookedConnector()
+        )
+    assert "has no" not in caplog.text
+    with caplog.at_level("WARNING"):
+        _built({"tpu_pp_scheduler": {"prefix_aware": True}}, connector=object())
     assert (
         "has no estimate_external_hit_tokens or poll_and_complete_transfers or "
         "resolve_divergent_local_hit_tokens" in caplog.text

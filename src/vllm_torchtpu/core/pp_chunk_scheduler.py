@@ -73,6 +73,7 @@ from vllm_torchtpu.core.prefix_aware_scheduler import (
 from vllm_torchtpu.core.scheduler_utils import kv_roles, run_decoders_first
 from vllm_torchtpu.distributed.kv_transfer.connector_hooks import (
     DivergentHitResolver,
+    ExternalHitEstimator,
     TransferPoller,
 )
 from vllm_torchtpu.logger import init_logger
@@ -98,17 +99,6 @@ def _wait_seconds(request: Any, now: float) -> float:
     time in ``running``, and does not reset on preemption.
     """
     return max(now - request.arrival_time, 0.0)
-
-
-@runtime_checkable
-class ExternalHitEstimator(Protocol):
-    """A KV connector that estimates how many prompt tokens past a request's
-    local hit a lookup would load from its external tier (the Raiden
-    offloading connector and the TPU multi-connector)."""
-
-    def estimate_external_hit_tokens(
-        self, request: Any, num_local_tokens: int
-    ) -> int: ...
 
 
 def uses_dynamic_chunks(vllm_config: Any) -> bool:

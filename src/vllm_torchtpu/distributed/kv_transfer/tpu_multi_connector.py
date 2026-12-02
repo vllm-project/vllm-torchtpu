@@ -25,6 +25,7 @@ from vllm.v1.outputs import KVConnectorOutput
 
 from vllm_torchtpu.distributed.kv_transfer.connector_hooks import (
     DivergentHitResolver,
+    ExternalHitEstimator,
     TransferPoller,
 )
 from vllm_torchtpu.distributed.kv_transfer.connector_options import (
@@ -210,9 +211,8 @@ class TPUMultiConnector(MultiConnector):
         """
         best = 0
         for c in self._connectors:
-            fn = getattr(c, "estimate_external_hit_tokens", None)
-            if fn is not None:
-                res = fn(request, num_local_tokens)
+            if isinstance(c, ExternalHitEstimator):
+                res = c.estimate_external_hit_tokens(request, num_local_tokens)
                 if res and res > best:
                     best = res
         return best

@@ -33,12 +33,12 @@ from vllm.v1.request import RequestStatus
 
 from vllm_torchtpu.core import pp_chunk_scheduler
 from vllm_torchtpu.core.pp_chunk_scheduler import (
-    ExternalHitEstimator,
     TpuPipelineChunkScheduler,
     _wait_seconds,
 )
 from vllm_torchtpu.core.pp_chunks import StepCostModel
 from vllm_torchtpu.core.prefix_aware_scheduler import PrefixAwareScheduler
+from vllm_torchtpu.distributed.kv_transfer.connector_hooks import ExternalHitEstimator
 
 BUCKETS = [4096, 8192, 12288, 16384]
 
