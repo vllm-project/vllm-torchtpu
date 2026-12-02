@@ -6,6 +6,11 @@ point ran, which form key re-runs it here, and whether that form's code is byte-
 
 ## What the branch is
 
+- **Push 8a (docs only, on push 7): hix c28s4 posted, hix c32s4-r2 listed.** hix c28s4 (`j-4f7cc33d`, 57.69 @ 450.80, TTFT p90
+  8.068 s, D2 0.0736) was posted to this sheet on 2026-12-02 18:44Z and untagged the FP4 B6 point `j-2cac7223` (56.71 @ 425.82),
+  which it strictly dominates; both re-run from this branch (`Q38_FORM=hixs` / `Q38_FORM=q38fx`). hix c32s4-r2 (`j-85a59853`,
+  59.48 @ 449.59, TTFT p90 9.503 s, D2 0.0802) is listed under 'Points in flight' and posts after `curve_postcheck.py` passes on
+  this pushed head. Exact-form cold 2-sigma gate pair `q38_jxv3gx28hx` (GSM8K + LongBench-v2, real AL, thinking ON, on GSC since Exos refuses EVAL): PASS on both legs (gsm 2026-12-01, lb r2 2026-12-02; LEAD 2026-12-02T18:30:46Z); c32s4-r2's server env is byte-identical to c28s4's (only client concurrency and salt differ), so the pair covers both. No code changes.
 - **Push 7 (on push 6): fix E for the posted b1 points, FIX-H, and the startup delta.** Every frozen form below is new; no
   existing frozen form changes, so every posted point keeps re-running on the form its row names.
   - Frozen forms `b1h0eh` / `b1feh` = `b1h0` / `b1f` + fix E's b1 half (the 12 `_forms/b1` files of P-E3 `42d5fd04c0`, with the
@@ -132,7 +137,7 @@ point ran, which form key re-runs it here, and whether that form's code is byte-
 `Q38_OXPD_FORM=1` runs `_forms/oxpd` (Jiaxin's). Frozen forms never change; living forms (`b1`, `b3`, `d1121`, `hix`, `q38f`) take new
 levers env-keyed and default off.
 
-## Posted points (6 jobs, membership as of 2026-11-30 19:15Z)
+## Posted points (6 jobs, membership as of 2026-12-02 18:44Z: hix c28s4 `j-4f7cc33d` posted and FP4 B6 `j-2cac7223` untagged; before that 2026-11-30 19:15Z)
 
 | Job | Point (Mtok/$ @ x, TTFT p90 s) | Topology, c, seats | Ran (tree, selector) | Re-run here with | Code equality | Recipe / params of record |
 |---|---|---|---|---|---|---|
@@ -141,7 +146,7 @@ levers env-keyed and default off.
 | `j-23d6b74d-e32c-4529-b83d` | 278.46 @ 123.97 (TTFT 5.05) | 1P1D c176, d64 k3 / p14 (C2 form) | 99b8276fa8 (I: same tarball bytes as c184-f), Q38_FORM=b1 | `Q38_FORM=b1f` | exact (as c184-f) | stored render |
 | `j-fb22a973-bd48-48b4-932a` | 258.02 @ 126.38 (TTFT 4.30) | 1P1D c160, d64 k3 / p14 (C2 form) | 99b8276fa8, Q38_FORM=b1 | `Q38_FORM=b1f` | exact (as c184-f) | stored render |
 | `j-b157161f-b75d-4283-ac5e` | 180.10 @ 169.53 (TTFT 7.43) | 1P1D c108, d32 k3 / p14, FP4-A | b7261403bd, Q38_FORM=b3 | `Q38_FORM=b3fa` | exact: _forms/b3fa == b7261403bd's _forms/b3 (tree fb68add9e6) | stored render |
-| `j-2cac7223-f494-44fe-9944` | 56.71 @ 425.82 (TTFT 8.97) | Exos 1P1D c28, d4 k3 / p8, FP4 decode | Exos tree `tree_475cf570b2_fp4mkasfix12`, Q38_FORM=q38f (that q38f = `3b578d14ad` + the 7 Exos `q38fpp1` pre-patched files) | `Q38_FORM=q38fx` | exact: _forms/q38fx (tree 8db034be2e) == that tree's _forms/q38f, file by file (blob ids measured on the VM) | stored render (Exos) |
+| `j-4f7cc33d-d6c7-4658-b620` | 57.69 @ 450.80 (TTFT 8.07) | Exos 1P1D c28, d4 k3 / p8, hix form, FP8 decode (`VLLM_TPU_MK_L47_FOLD=1`, `VLLM_TPU_HXS_LEAN_DRAFT=1`) | Exos pre-patched tree `tree_494381f2c_pp` (`494381f2cf` + the Exos pre-patch of HIX-BUNDLE-5 `j-19bbebf6`; served SRC `6516b80aad`, TREE `511247c0b21e90ca`), `Q38_FORM=hix` | `Q38_FORM=hixs` | exact: `hixs` (form tree `aab7812c37`) == the served `_forms/hix`, file by file, file by file (J6 `j-2c187f4c-a276-4617-841d`) | stored render (Exos) |
 
 Correction (2026-11-30): an earlier draft of this file gave `j-2cac7223` the form `q38f` = `3b578d14ad` + PAIRKV. That missed the
 7-file Exos pre-patch its tree carried, so no dir on the branch equalled what it ran until `q38fx` was added (commit M5). This
@@ -149,6 +154,12 @@ point was posted before the branch-first rule.
 
 Labels: "exact" means the form dir (or package dir) on this branch has the same git tree id as the code the point ran. "(I)" marks a
 tree inferred from identical tarball bytes and the same form key as a sibling whose tree is measured (CURVE-AUDIT-1 1.5).
+
+## Formerly posted (untagged as dominated: FP4 B6 on 2026-12-02 18:44Z; it still re-runs from this branch)
+
+| Job | Point (Mtok/$ @ x, TTFT p90 s) | Topology, c, seats | Ran (tree, selector) | Re-run here with | Code equality | Recipe / params of record |
+|---|---|---|---|---|---|---|
+| `j-2cac7223-f494-44fe-9944` | 56.71 @ 425.82 (TTFT 8.97); D2 0.0748; untagged 2026-12-02 18:44Z, dominated by hix c28s4 `j-4f7cc33d` | Exos 1P1D c28, d4 k3 / p8, FP4 decode | Exos tree `tree_475cf570b2_fp4mkasfix12`, Q38_FORM=q38f (that q38f = `3b578d14ad` + the 7 Exos `q38fpp1` pre-patched files) | `Q38_FORM=q38fx` | exact: _forms/q38fx (tree 8db034be2e) == that tree's _forms/q38f, file by file (blob ids measured on the VM) | stored render (Exos) |
 
 ## Points in flight, and points read but not posted (each posts only after `curve_postcheck.py` passes on the pushed head)
 
@@ -160,7 +171,7 @@ tree inferred from identical tarball bytes and the same form key as a sibling wh
 | s24 `q38-fp4a-b3fp4d-c80s24` (FP4-A form at 24 decode seats, c80, 8 chips; filed 2026-12-01 03:10Z, job id added when created) | `Q38_FORM=b3` at M5 `937074d386` (dir `fb68add9e6`), decode `VLLM_TPU_FP4_DECODE_EXPERTS=1`; proxy tree `cc23d50903`; car file of record sha256 `73b3dc17` | `Q38_FORM=b3fa`, proxy `Q38_PROXY_FORM=opener` | exact: `b3fa` == `fb68add9e6` |
 | Q8 `q38-jxexos2-sheet-x-c20s3-h224-fp4` (Exos 1P1D c20, 3 decode seats, FP4 decode; filed 2026-12-01 03:57Z, job id added when created) | Exos tree `tree_475cf570b2_fp4mkasfix12` (tree E), `Q38_FORM=q38f`: the FP4 B6 r2 car of record (`j-2cac7223`) with only decode seats 4 -> 3, client concurrency 28 -> 20, salt and name changed; car file of record sha256 `95faeb49` | `Q38_FORM=q38fx` | exact: `q38fx` == that tree's `q38f` file by file (measured on the VM) |
 | Q8 `q38-jxexos2-sheet-x-c12s2-h224-fp4` (Exos 1P1D c12, 2 decode seats, FP4 decode; filed 2026-12-01 03:57Z, job id added when created) | as c20s3, with decode seats 4 -> 2 and client concurrency 28 -> 12; car file of record sha256 `d7643c35` | `Q38_FORM=q38fx` | exact (as c20s3) |
-| hix c28s4 `q38-jxexos2-sheet-hix-c28s4-h224` (`j-4f7cc33d-d6c7-4658-b620`, Exos 1P1D c28, 4 decode seats): **read, VALID, not yet posted**: 57.69 Mtok/$ @ x 450.80 (TTFT p90 8.068 s); D2 0.0736 (< 0.10). It posts only after its exact-form gate pair `q38_jxv3gx28hx` passes and `curve_postcheck.py` passes on the pushed head. | Exos pre-patched tree `tree_494381f2c_pp` (`494381f2cf` + the Exos pre-patch of HIX-BUNDLE-5 `j-19bbebf6`; served SRC `6516b80aad`), `Q38_FORM=hix`; default proxy, both legs | `Q38_FORM=hixs` on both legs | exact: `hixs` (form tree `aab7812c37`) == the served `_forms/hix`, file by file (measured on the VM by J6's stage; J6 `j-2c187f4c-a276-4617-841d`) |
+| hix c32s4-r2 `q38-jxexos2-sheet-hix-c32s4-h224-r2` (`j-85a59853-3589-4602-99ba`, car `ea0a3f58`, Exos 1P1D c32, 4 decode seats): **read, VALID, not yet posted**: 59.48 Mtok/$ @ x 449.59 (TTFT p90 9.503 s); D2 0.0802 (< 0.10). Same params as c28s4 except client concurrency 28 -> 32, salt and name. Its gate pair `q38_jxv3gx28hx` passed on both legs (2026-12-02); it posts after `curve_postcheck.py` passes on the pushed head and its post package's membership guard holds. | Exos pre-patched tree `tree_494381f2c_pp` (`494381f2cf` + the Exos pre-patch of HIX-BUNDLE-5 `j-19bbebf6`; served SRC `6516b80aad`, TREE `511247c0b21e90ca`), `Q38_FORM=hix`; default proxy, both legs | `Q38_FORM=hixs` on both legs | exact: `hixs` (form tree `aab7812c37`) == the served `_forms/hix`, file by file (measured on the VM by J6 `j-2c187f4c-a276-4617-841d`; c32s4-r2 ran the same map-dir tree, render-time TREE pin equal) |
 
 The s24 car's exact-form gate pair GFA-24 (`q38-fp4a24gate-gsm` / `q38-fp4a24gate-lb`, prereg `2033bf8b`) is filed. Gates are not
 points. The s24 car posts only after GFA-24 passes and `curve_postcheck.py` passes on the pushed head.
@@ -195,7 +206,7 @@ and are replaced as re-runs with the zeroing fix land.
 |---|---|---|
 | `j-c275c999` (h0) | **0.5948** (over the bar, disclosed) | FILLRD-3 audit 2026-12-01 (M; in-pod reader `j-4e2d1860`) |
 | `j-b157161f` (FP4-A) | **0.1447** (over the bar, disclosed) | FILLRD-3 audit 2026-12-01 (M; in-pod reader `j-4e2d1860`) |
-| `j-2cac7223` (FP4 B6, Exos) | 0.0748 | FILLRD-3 audit 2026-12-01 |
+| `j-4f7cc33d` (hix c28s4, Exos) | 0.0736 | `q38-cpu-d2rd-b6q8hix1` `j-14c7fca6` PASS of record (B6HIX-CLIMB-6, 2026-12-01 09:17Z; 122 D2 lines) |
 | `j-0e5adfa9` (C2-f c184) | **0.3028** (over the bar, disclosed) | B1-CLIMB 2026-12-01 (M; in-pod reader `j-4e2d1860`) |
 | `j-23d6b74d` (C2-f c176) | **0.2872** (over the bar, disclosed) | B1-CLIMB 2026-12-01 (M; in-pod reader `j-4e2d1860`) |
 | `j-fb22a973` (C2-f c160) | **0.2616** (over the bar, disclosed) | B1-CLIMB 2026-12-01 (M; in-pod reader `j-4e2d1860`) |
@@ -207,6 +218,16 @@ streamed read.
 Every posted row of this sheet now has a D2 value. F16 r2 and F12 above read 0.509 / 0.353 and are not posted.
 
 ## Gate disclosures for posted points
+
+### `j-4f7cc33d` (hix c28s4, Exos 1P1D c28, 57.69 @ 450.80): fold and PACK disclosures of its gate pair `q38_jxv3gx28hx`
+
+Copied byte for byte from its post package `post_b6hixc28_v2.sh` (sha256 `d377009a`), disclosures (D2) and (D11). The gate pair passed
+on both legs (gsm 2026-12-01, lb r2 2026-12-02).
+
+```text
+MK_L47_FOLD (VLLM_TPU_MK_L47_FOLD=1) is a fold, not a removal: model layer 47 (the 12th QSA layer) runs inside the whole-step decode kernel (layers 3..47) instead of after it; its KV / index-key writes and the MTP draft's shared-selection sink input are produced from the kernel's export with the stock writers; no layer, op or write is dropped (C, qwen38_l47fold.py docstring at 494381f2cf; a line-by-line no-removal audit is I). Equal precision; exactness vs fold-off is not claimed bitwise. It is covered by the exact-form cold 2-sigma gate pair q38_jxv3gx28hx of the shipped combination (GSM8K 1319 items x 2 arms, LongBench-v2 100 items x 2 arms, real AL, thinking ON; AG-1 vs the reused R2128 bases and TWOSIGMA vs the X FP8 twin), run on cloud-tpu-shared-capacity-gsc (Exos refuses EVAL) with the car's server legs byte-equal to its default twin apart from the cold salt and real AL, the GSC delta being load path only; the fold's call-time path log 'q38 L1-L47F whole step: layers 3..47 in one kernel' was required on the decode leg of every gated arm (HIXPATHROWS, Cloud Logging COVER=FULL). The MTP draft program is unchanged by L47_FOLD. VLLM_TPU_HXS_LEAN_DRAFT=1 is ON as shipped and has its own bitwise proof (LEANPROOF v3, j-04ec08c8). Both keys ship as recipe params on the pinned map-dir tree 494381f2cf (POST 6516b80aad), not a baked image.
+(D11) PACK disclosure (post-data, 2026-12-01): the gate pair q38_jxv3gx28hx compares the hix stack, whose decode runs QWEN4_EXP_PACK_MAIN_KV=0 (unset in params x_c28h 8d942a06; hix envs default '0'), against the reused R2128 record base arms gsm j-c6fd1a16 / j-a86cd68f and lb j-32625492 / j-278293f2 (params 85834b4b), whose decode ran QWEN4_EXP_PACK_MAIN_KV=1 (paired main-KV page layout; B5-CLIMB-11, 2026-12-01T17:14:56Z). This base-vs-stack delta was not declared in prereg ca8c7347 or addendum H-GSC-1. The key changes only the KV page layout and is believed lossless, which is not proven bitwise (U). It affects only the AG-1 comparison against the base; the TWOSIGMA reference (X FP8 G1 stack arms) is PACK=0 like the stack (I). Under main's ruling (A) of 17:15Z, decode PACK=1 is accepted as the disclosed R2128 base form, and the gate verdict is unchanged.
+```
 
 ### `j-2cac7223` (FP4 B6, Exos 1P1D c28, 56.71 @ 425.82): erratum X16F-P1, decode `QWEN4_EXP_PACK_MAIN_KV` of the gate's base arms
 
