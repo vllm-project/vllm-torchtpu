@@ -198,7 +198,7 @@ def _pool_attention_geometry(
     if compresses_rows(spec):
         # Describe the page by a one-row-per-token full-attention group if
         # there is one (for example an unsplit draft group), else by the
-        # spec's stored rows.
+        # spec's stored rows (preferring main KV over compressed MLA keys).
         unsplit = next(
             (
                 g
@@ -216,6 +216,18 @@ def _pool_attention_geometry(
                 unsplit.kv_cache_group_id, spec.block_size
             )
         else:
+            geometry_group = next(
+                (
+                    g
+                    for g in candidates
+                    if not isinstance(g.kv_cache_spec, MLAAttentionSpec)
+                ),
+                geometry_group,
+            )
+            spec = cast(AttentionSpec, geometry_group.kv_cache_spec)
+            kernel_block_size = kernel_block_size_by_gid.get(
+                geometry_group.kv_cache_group_id, spec.block_size
+            )
             # The runner's kernel block size counts tokens; the page stores
             # one row per `tokens_per_state` tokens of a block.
             tokens_per_state = cast(int, spec.tokens_per_state)
