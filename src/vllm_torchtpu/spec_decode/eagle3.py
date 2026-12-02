@@ -1698,7 +1698,8 @@ class Eagle3Proposer:
         # One compiled region for the whole async seed chain and its seed
         # scatter. Run raw, torch-tpu's deferred fusion has emitted the chain
         # either as one program or as ~15 single-op programs (measured), so
-        # the region fixes it at one program per (input_ids, width) bucket.
+        # the region fixes it at one program per input signature: input_ids
+        # length, width, query_start_loc length and sampler-token dtype.
         return _async_draft_seed_body(
             input_ids, next_tokens, num_draft, query_start_loc, overrides, num_reqs
         )
@@ -2154,7 +2155,9 @@ class Eagle3Proposer:
                 just-sampled tokens; the chunk's rows are gathered from it at
                 the loop bucket p, padded rows repeating the last request.
             chunk_index: keys the async path's TPU_H2D_REUSE_STEADY uploads,
-                as in _chunk_loop_inputs.
+                as in _chunk_loop_inputs. Only the
+                VLLM_TPU_ASYNC_DRAFT_SEED_REGION path uploads through it; the
+                eager async path ignores it.
 
         Returns:
             input_ids: [padded_chunk_tokens] shifted + bonus-patched
@@ -2243,11 +2246,7 @@ class Eagle3Proposer:
                 discard_set,
             )
             num_reqs_np = np.array([num_reqs], dtype=np.int64)
-            if (
-                chunk_index is not None
-                and envs.TPU_H2D_REUSE_STEADY
-                and getattr(runner, "_h2d_reuse_on", True)
-            ):
+            if chunk_index is not None and envs.TPU_H2D_REUSE_STEADY:
                 # Both repeat while the batch does (overrides are all
                 # INVALID_TOKEN_ID outside partial prefill).
                 overrides = runner._upload_unless_unchanged(
@@ -2985,7 +2984,7 @@ class Eagle3Proposer:
         """
         runner = self.runner
         caps = {int(runner.num_reqs_max_model_len)}
-        most = getattr(runner, "num_reqs_most_model_len", None)
+        most = runner.num_reqs_most_model_len
         if most is not None:
             caps.add(int(most))
         dtypes = [torch.int32]
