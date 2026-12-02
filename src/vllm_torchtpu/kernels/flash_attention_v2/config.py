@@ -64,6 +64,8 @@ WORD_BYTES: Final = 4
 # Two half-width FP32 states plus the full-width FP32 accumulator, in BF16 bytes.
 FP32_STATE_FACTOR: Final = 4
 MIB: Final = 1024 * 1024
+# TPU v7x has 64 MiB VMEM per core; keep a margin for compiler spill/scratch.
+# Entry validation in api.py restricts execution to TPU v7x.
 EXPLICIT_VMEM_BYTES: Final = 62 * MIB
 VMEM_LIMIT_BYTES: Final = 63 * MIB
 NATIVE_CHANNELS: Final = 128
@@ -156,6 +158,11 @@ class TuningConfig:
             or self.q_buffers not in SUPPORTED_IO_BUFFERS
         ):
             raise ValueError("q_buffers must be 1 or 2")
+        if (
+            type(self.kv_lookahead) is not int
+            or self.kv_lookahead not in SUPPORTED_KV_LOOKAHEAD
+        ):
+            raise ValueError("kv_lookahead must be 2, 4, or 6")
         if self.kv_ring_buffers is not None and (
             type(self.kv_ring_buffers) is not int
             or (
@@ -171,11 +178,6 @@ class TuningConfig:
             MAX_Q_ROWS,
         ):
             raise ValueError("q_residency must be 512 or 1024")
-        if (
-            type(self.kv_lookahead) is not int
-            or self.kv_lookahead not in SUPPORTED_KV_LOOKAHEAD
-        ):
-            raise ValueError("kv_lookahead must be 2, 4, or 6")
         if self.kv_cache_tiles is not None and (
             type(self.kv_cache_tiles) is not int or self.kv_cache_tiles < 0
         ):
