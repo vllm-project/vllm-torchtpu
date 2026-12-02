@@ -1033,6 +1033,7 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
             z_offset,
             envs.TPU_GDN_SPEC_DEFERRED_REPLAY,
             envs.TPU_GDN_SCHUR_TRI_INV,
+            envs.TPU_GDN_FAST_PREFILL_MATH,
         )
         jax_op = _shared_gdn_fp8_ops.get(cache_key)
         if jax_op is None:

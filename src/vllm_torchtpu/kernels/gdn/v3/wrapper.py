@@ -217,8 +217,18 @@ def _gdn_schur_sub_chunk_tpu(
     )
     iota = jax.lax.broadcasted_iota(jnp.int32, (1, c_sz, 1), 1)
     mask = iota < real_size_sub
-    q_l = compute_gdn.l2_norm(jnp.where(mask, q_l, 0.0)) * (d_k**-0.5)
-    k_l = compute_gdn.l2_norm(jnp.where(mask, k_l, 0.0))
+    q_m = jnp.where(mask, q_l, 0.0)
+    k_m = jnp.where(mask, k_l, 0.0)
+    if cfg.fast_prefill_math:
+        q_l = (
+            q_m
+            * jax.lax.rsqrt(jnp.sum(q_m * q_m, axis=-1, keepdims=True) + 1e-6)
+            * (d_k**-0.5)
+        )
+        k_l = k_m * jax.lax.rsqrt(jnp.sum(k_m * k_m, axis=-1, keepdims=True) + 1e-6)
+    else:
+        q_l = compute_gdn.l2_norm(q_m) * (d_k**-0.5)
+        k_l = compute_gdn.l2_norm(k_m)
     v_l = jnp.where(mask, v_l, 0.0)
 
     beta = jnp.where(mask, jax.nn.sigmoid(b_sub[None]), 0.0)
@@ -226,10 +236,17 @@ def _gdn_schur_sub_chunk_tpu(
         mask, neg_exp_a_log * jax.nn.softplus(a_sub[None] + dt_bias_v), 0.0
     )
 
-    g_list = [gating_log[:, :1]]
-    for row in range(1, c_sz):
-        g_list.append(g_list[-1] + gating_log[:, row : row + 1])
-    g_cs = jnp.concat(g_list, axis=1)
+    if cfg.fast_prefill_math:
+        g_cs = gating_log
+        step = 1
+        while step < c_sz:
+            g_cs = g_cs + jnp.pad(g_cs[:, :-step, :], ((0, 0), (step, 0), (0, 0)))
+            step *= 2
+    else:
+        g_list = [gating_log[:, :1]]
+        for row in range(1, c_sz):
+            g_list.append(g_list[-1] + gating_log[:, row : row + 1])
+        g_cs = jnp.concat(g_list, axis=1)
 
     g_cs_h = compute_gdn.fused_transpose_broadcast(
         g_cs, src_dim=2, dst_dim=0, dst_size=n_v
@@ -254,7 +271,11 @@ def _gdn_schur_sub_chunk_tpu(
     q_rep = jnp.repeat(q_l, v_per_kq, axis=0)
     k_rep = jnp.repeat(k_l, v_per_kq, axis=0)
     k_beta = k_rep * beta_h
-    beta_kkt = _dot(k_beta, k_rep, dn_kk)
+    if cfg.fast_prefill_math:
+        kkt_u = _dot(k_l, k_l, dn_kk)
+        beta_kkt = beta_h * jnp.repeat(kkt_u, v_per_kq, axis=0)
+    else:
+        beta_kkt = _dot(k_beta, k_rep, dn_kk)
     t = jnp.where(ident_m, 1.0, g_map_m * beta_kkt)
 
     eye = jnp.where(ident_m, 1.0, 0.0).astype(jnp.float32)
@@ -1814,6 +1835,12 @@ def fused_conv1d_gdn(
             kernel_size=kernel_size,
             tile_size=tile_size,
             sub_chunk_size=sub_chunk_size,
+            fast_prefill_math=(
+                use_schur_tri_inv
+                and envs.TPU_GDN_FAST_PREFILL_MATH
+                and mode == config.GDNMode.PER_SEQ
+                and sub_chunk_size > 0
+            ),
             window_size=window_size,
             dim_size=dim,
             num_kq_heads=n_kq,
