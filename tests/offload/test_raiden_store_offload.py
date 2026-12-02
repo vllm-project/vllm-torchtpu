@@ -56,6 +56,7 @@ physical TPU hardware or native C++ wheels:
      ends where it holds the recurrent state, and is 0 without it.
 """
 
+import contextlib
 import enum
 import os
 import sys
@@ -1494,6 +1495,555 @@ class TestFinishedRequestStoreBuild(unittest.TestCase):
         (job,) = jobs.values()
         self.assertEqual(job.dst_spec.keys, keys)
         self.assertEqual(job.src_spec.block_ids.tolist(), [1, 2])
+
+
+class TestSchedulerUpstreamContract(unittest.TestCase):
+    """The scheduler overrides against the upstream OffloadingConnectorScheduler
+    they extend: signatures the upstream callers use, the load cap they pass
+    through, and recency refresh."""
+
+    def test_overrides_keep_the_upstream_signatures(self):
+        import inspect
+
+        from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (  # noqa: E501
+            OffloadingConnectorScheduler,
+        )
+
+        from vllm_torchtpu import _patch_vllm_offload_fine_prefix_alignment
+        from vllm_torchtpu.offload.raiden_connector import TPURaidenOffloadingScheduler
+
+        # Compare against the class as the engine runs it. The TPU patch stages
+        # wrap upstream's _lookup, and an earlier test in this process may have
+        # applied them already; both attributes are restored on exit.
+        with (
+            patch.object(
+                OffloadingConnectorScheduler,
+                "_lookup",
+                OffloadingConnectorScheduler._lookup,
+            ),
+            patch.object(
+                OffloadingConnectorScheduler,
+                "_tpu_fine_prefix_alignment",
+                False,
+                create=True,
+            ),
+        ):
+            _patch_vllm_offload_fine_prefix_alignment()
+            # The overrides only: _lookup is inherited, so comparing it would
+            # compare the function with itself.
+            for name in (
+                "get_num_new_matched_tokens",
+                "update_state_after_alloc",
+                "_build_store_jobs",
+            ):
+                ours = inspect.signature(getattr(TPURaidenOffloadingScheduler, name))
+                upstream = inspect.signature(
+                    getattr(OffloadingConnectorScheduler, name)
+                )
+                self.assertEqual(list(ours.parameters), list(upstream.parameters), name)
+        # _lookup and _touch build partial-tail keys with the request context.
+        params = inspect.signature(OffloadingConnectorScheduler._make_boundary_key)
+        self.assertIn("req_context", params.parameters)
+
+    def _sched(self, recency=True):
+        from vllm_torchtpu.offload.raiden_connector import TPURaidenOffloadingScheduler
+
+        sched = object.__new__(TPURaidenOffloadingScheduler)
+        sched.config = SimpleNamespace(
+            kv_group_configs=(SimpleNamespace(tokens_per_chunk=4),),
+            supports_partial_tail=False,
+        )
+        sched._jobs = {}
+        sched._req_status = {}
+        sched._max_async_loads = 0
+        if recency:
+            sched._host_tier_recency = True
+        sched._touch = MagicMock()
+        return sched
+
+    def test_matched_tokens_without_recency_is_upstreams_answer(self):
+        from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (  # noqa: E501
+            OffloadingConnectorScheduler,
+        )
+
+        # host_tier_recency unset: upstream answers every lookup, including
+        # one from a GPU hit that ends inside a chunk (6 of 4-token chunks),
+        # and nothing is touched.
+        sched = self._sched(recency=False)
+        req = SimpleNamespace(request_id="r1")
+        sched._req_status["r1"] = SimpleNamespace(transfer_jobs=set())
+        for computed in (4, 6):
+            with patch.object(
+                OffloadingConnectorScheduler,
+                "get_num_new_matched_tokens",
+                return_value=(8, True),
+            ) as base:
+                result = sched.get_num_new_matched_tokens(
+                    req, computed, max_num_new_tokens=8
+                )
+            self.assertEqual(result, (8, True))
+            base.assert_called_once_with(req, computed, 8)
+        sched._touch.assert_not_called()
+
+    def test_store_jobs_without_recency_touch_nothing(self):
+        from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (  # noqa: E501
+            OffloadingConnectorScheduler,
+        )
+
+        sched = self._sched(recency=False)
+        sched._req_status = {"r1": object()}
+        jobs = {1: SimpleNamespace(req_id="r1")}
+        with patch.object(
+            OffloadingConnectorScheduler, "_build_store_jobs", return_value=jobs
+        ):
+            self.assertIs(sched._build_store_jobs(MagicMock()), jobs)
+        sched._touch.assert_not_called()
+
+    def test_matched_tokens_forwards_max_num_new_tokens_and_refreshes_recency(self):
+        from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (  # noqa: E501
+            OffloadingConnectorScheduler,
+        )
+
+        sched = self._sched()
+        req = SimpleNamespace(request_id="r1")
+        req_status = SimpleNamespace(transfer_jobs=set())
+        sched._req_status["r1"] = req_status
+        with patch.object(
+            OffloadingConnectorScheduler,
+            "get_num_new_matched_tokens",
+            return_value=(8, True),
+        ) as base:
+            result = sched.get_num_new_matched_tokens(req, 4, max_num_new_tokens=8)
+        self.assertEqual(result, (8, True))
+        base.assert_called_once_with(req, 4, 8)
+        sched._touch.assert_called_once_with(req_status)
+
+    def _local_hit_tail_sched(self, transfer_jobs):
+        """A request the scheduler asks about at 4 tokens, whose partial tail
+        at 6 tokens the touch could refresh."""
+        sched = self._sched()
+        sched.config = SimpleNamespace(
+            kv_group_configs=(SimpleNamespace(tokens_per_chunk=4, group_idx=0),),
+            supports_partial_tail=True,
+            tokens_per_hash=2,
+        )
+        sched._partial_tail_block_size = 4
+        sched._eagle_proof_margins = {}
+        sched.manager = MagicMock()
+        sched._make_boundary_key = MagicMock(return_value="tail6")
+        req = SimpleNamespace(request_id="r1", block_hashes=["h0", "h1", "h2"])
+        req_status = SimpleNamespace(
+            transfer_jobs=set(transfer_jobs),
+            num_locally_computed_tokens=4,
+            req_context="ctx",
+        )
+        sched._req_status["r1"] = req_status
+        return sched, req, req_status
+
+    def test_matched_tokens_deferred_for_transfers_touches_nothing(self):
+        from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (  # noqa: E501
+            OffloadingConnectorScheduler,
+        )
+
+        sched, req, req_status = self._local_hit_tail_sched(transfer_jobs={7})
+        with patch.object(
+            OffloadingConnectorScheduler,
+            "get_num_new_matched_tokens",
+            return_value=(None, False),
+        ):
+            self.assertEqual(sched.get_num_new_matched_tokens(req, 4), (None, False))
+        sched._touch.assert_not_called()
+        # Not even the local hit's partial tail: no lookup ran.
+        sched.manager.touch.assert_not_called()
+        self.assertEqual(req_status.num_locally_computed_tokens, 4)
+
+    def test_store_jobs_refresh_each_offloading_request_once(self):
+        from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (  # noqa: E501
+            OffloadingConnectorScheduler,
+        )
+
+        sched = self._sched()
+        sched._req_status = {"r1": object(), "r2": object()}
+        jobs = {
+            1: SimpleNamespace(req_id="r1"),
+            2: SimpleNamespace(req_id="r2"),
+            3: SimpleNamespace(req_id="r1"),
+        }
+        with patch.object(
+            OffloadingConnectorScheduler, "_build_store_jobs", return_value=jobs
+        ):
+            self.assertIs(sched._build_store_jobs(MagicMock()), jobs)
+        self.assertEqual(
+            [c.args[0] for c in sched._touch.call_args_list],
+            [sched._req_status["r1"], sched._req_status["r2"]],
+        )
+
+
+class TestHostTierRecency(unittest.TestCase):
+    """The touch order, the FullAttention re-offer and the store order that
+    keep an active conversation's host-tier keys ahead of inactive ones,
+    under the host_tier_recency option; unset, the upstream paths run."""
+
+    @staticmethod
+    def _sched(recency=True):
+        from vllm_torchtpu.offload.raiden_connector import TPURaidenOffloadingScheduler
+
+        sched = object.__new__(TPURaidenOffloadingScheduler)
+        if recency:
+            sched._host_tier_recency = True
+        sched.config = SimpleNamespace(
+            kv_group_configs=(
+                SimpleNamespace(
+                    group_idx=0, sliding_window_size_in_chunks=None, tokens_per_chunk=4
+                ),
+                SimpleNamespace(
+                    group_idx=1, sliding_window_size_in_chunks=1, tokens_per_chunk=4
+                ),
+            ),
+            supports_partial_tail=True,
+            tokens_per_hash=2,
+        )
+        sched._partial_tail_block_size = 4
+        sched._eagle_proof_margins = {}
+        sched.manager = MagicMock()
+        sched._make_boundary_key = lambda req, group_idx, boundary, ctx: (
+            "tail",
+            group_idx,
+            boundary,
+        )
+        return sched
+
+    def test_touch_order_full_attention_tail_first_then_state_then_tails(self):
+        sched = self._sched()
+        req_status = SimpleNamespace(
+            num_locally_computed_tokens=6,
+            req=SimpleNamespace(block_hashes=[0] * 8, shared_prefix_boundary=0),
+            req_context="ctx",
+            partial_tail_boundary=None,
+            group_states=(
+                SimpleNamespace(offload_keys=["fa0", "fa1", "fa2"], num_hit_chunks=0),
+                SimpleNamespace(offload_keys=["s0", "s1", "s2"], num_hit_chunks=3),
+            ),
+        )
+        sched._touch(req_status)
+        touched = [list(c.args[0]) for c in sched.manager.touch.call_args_list]
+        self.assertEqual(
+            touched,
+            [
+                ["fa2", "fa1", "fa0"],
+                ["s2"],
+                [("tail", 0, 6), ("tail", 1, 6)],
+            ],
+        )
+
+    def test_touch_refreshes_the_fork_chunks_state_outside_the_window(self):
+        """A request that shares a prefix with another conversation forks at
+        ``shared_prefix_boundary``. The recurrent state at the fork's chunk is
+        what that other conversation resumes from, so the touch refreshes it
+        with the window's states even when it lies before the window; inside
+        the window it is touched once, and below one chunk there is no fork."""
+        sched = self._sched()
+
+        def touched(shared_boundary, num_hit_chunks=4):
+            req_status = SimpleNamespace(
+                num_locally_computed_tokens=16,
+                req=SimpleNamespace(
+                    block_hashes=[0] * 8, shared_prefix_boundary=shared_boundary
+                ),
+                req_context="ctx",
+                partial_tail_boundary=None,
+                group_states=(
+                    SimpleNamespace(offload_keys=["fa0", "fa1"], num_hit_chunks=0),
+                    SimpleNamespace(
+                        offload_keys=["s0", "s1", "s2", "s3"],
+                        num_hit_chunks=num_hit_chunks,
+                    ),
+                ),
+            )
+            sched.manager.touch.reset_mock()
+            sched._touch(req_status)
+            calls = sched.manager.touch.call_args_list
+            return [list(c.args[0]) for c in calls]
+
+        # The window is the last chunk (s3); the fork at 8 tokens is chunk 1.
+        self.assertEqual(touched(8), [["fa1", "fa0"], ["s3", "s1"]])
+        # The fork at the first chunk's end (4 tokens) is chunk 0.
+        self.assertEqual(touched(4), [["fa1", "fa0"], ["s3", "s0"]])
+        # A fork inside the window is not touched a second time.
+        self.assertEqual(touched(16), [["fa1", "fa0"], ["s3"]])
+        # Less than one chunk shared: no fork chunk.
+        self.assertEqual(touched(3), [["fa1", "fa0"], ["s3"]])
+        # A fork past the request's offloaded chunks is not touched.
+        self.assertEqual(touched(24, num_hit_chunks=8), [["fa1", "fa0"]])
+
+    def test_touch_keys_an_eagle_groups_partial_tail_at_its_proof_position(self):
+        """The partial-tail keys a touch refreshes are the keys upstream
+        stores and looks up: an EAGLE group's sits ``margin`` tokens past
+        the boundary (_partial_tail_key_tokens)."""
+        sched = self._sched()
+        sched._eagle_proof_margins = {1: 2}
+        req_status = SimpleNamespace(
+            num_locally_computed_tokens=0,
+            req=SimpleNamespace(block_hashes=[0] * 8, shared_prefix_boundary=0),
+            req_context="ctx",
+            partial_tail_boundary=6,
+            group_states=(
+                SimpleNamespace(offload_keys=[], num_hit_chunks=0),
+                SimpleNamespace(offload_keys=[], num_hit_chunks=0),
+            ),
+        )
+        sched._touch(req_status)
+        touched = [list(c.args[0]) for c in sched.manager.touch.call_args_list]
+        self.assertEqual(touched, [[("tail", 0, 6), ("tail", 1, 8)]])
+        # A key position past the request's last block hash is not touched.
+        req_status.req.block_hashes = [0] * 3
+        sched.manager.touch.reset_mock()
+        sched._touch(req_status)
+        sched.manager.touch.assert_not_called()
+
+    def test_full_attention_groups_are_offered_from_chunk_zero_again(self):
+        from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (  # noqa: E501
+            OffloadingConnectorScheduler,
+        )
+
+        for recency, expected in ((True, (0, 5)), (False, (5, 5))):
+            sched = self._sched(recency)
+            fa = SimpleNamespace(next_stored_chunk_idx=5)
+            state = SimpleNamespace(next_stored_chunk_idx=5)
+            sched._req_status = {"r1": SimpleNamespace(group_states=(fa, state))}
+            with patch.object(
+                OffloadingConnectorScheduler, "update_state_after_alloc"
+            ) as base:
+                sched.update_state_after_alloc(
+                    SimpleNamespace(request_id="r1"), None, 0
+                )
+            base.assert_called_once()
+            self.assertEqual(
+                (fa.next_stored_chunk_idx, state.next_stored_chunk_idx),
+                expected,
+                f"host_tier_recency={recency}",
+            )
+
+    def test_lookup_is_upstreams_with_or_without_recency(self):
+        from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (  # noqa: E501
+            OffloadingConnectorScheduler,
+        )
+
+        req_status = SimpleNamespace(partial_tail_boundary=None)
+        for recency in (False, True):
+            sched = self._sched(recency)
+            # The class attribute as the engine runs it may be the TPU
+            # fine-prefix wrapper; either way the scheduler runs it.
+            with patch.object(
+                OffloadingConnectorScheduler, "_lookup", return_value=3
+            ) as base:
+                self.assertEqual(sched._lookup(req_status, 8), 3)
+            base.assert_called_once_with(req_status, 8)
+
+    def test_fence_acknowledged_stores_launch_largest_first(self):
+        # With the option; unset, they launch in acknowledgement order.
+        self.assertEqual(self._launch_order(recency=True), [2, 3, 1])
+        self.assertEqual(self._launch_order(recency=False), [1, 2, 3])
+
+    @staticmethod
+    def _launch_order(recency):
+        from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (  # noqa: E501
+            OffloadingConnectorScheduler,
+        )
+
+        from vllm_torchtpu.offload.raiden_connector import (
+            RaidenOffloadingWorkerMetadata,
+            TPURaidenOffloadingScheduler,
+            _ParkedStore,
+        )
+
+        sched = object.__new__(TPURaidenOffloadingScheduler)
+        if recency:
+            sched._host_tier_recency = True
+        sched.config = SimpleNamespace(num_workers=1)
+        sched._raiden_manager = MagicMock()
+        sched._fence_pending = {
+            1: _ParkedStore(keys=["a"], device_block_ids=[1]),
+            2: _ParkedStore(keys=["b", "c", "d"], device_block_ids=[2, 3, 4]),
+            3: _ParkedStore(keys=["e", "f"], device_block_ids=[5, 6]),
+        }
+        output = SimpleNamespace(
+            kv_connector_worker_meta=RaidenOffloadingWorkerMetadata(
+                fenced_jobs={1: 1, 2: 1, 3: 1}
+            )
+        )
+        with patch.object(OffloadingConnectorScheduler, "update_connector_output"):
+            sched.update_connector_output(output)
+        return [
+            c.args[0] for c in sched._raiden_manager.submit_store_job.call_args_list
+        ]
+
+
+class _RecordingLock:
+    """A manager lock that records whether it is held and how often it was
+    entered."""
+
+    def __init__(self):
+        self.held = False
+        self.entries = 0
+
+    def __enter__(self):
+        self.held = True
+        self.entries += 1
+
+    def __exit__(self, *exc):
+        self.held = False
+        return False
+
+
+class TestOffloadConnectorOptions(unittest.TestCase):
+    """max_async_loads and host_tier_recency are opt-in
+    kv_connector_extra_config options: unset, the connector behaves as before."""
+
+    def _capped(self, cap, manager_lock=None, probe=None):
+        from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (  # noqa: E501
+            OffloadingConnectorScheduler,
+        )
+
+        from vllm_torchtpu.offload.raiden_connector import TPURaidenOffloadingScheduler
+
+        sched = object.__new__(TPURaidenOffloadingScheduler)
+        # vLLM's default manager lock, which RaidenOffloadingManager keeps.
+        sched.manager = SimpleNamespace(lock=manager_lock or contextlib.nullcontext())
+        sched.config = SimpleNamespace(
+            kv_group_configs=(SimpleNamespace(tokens_per_chunk=4),),
+            supports_partial_tail=False,
+        )
+        # One host-tier load is already in flight.
+        sched._jobs = {9: SimpleNamespace(is_store=False)}
+        req_status = MagicMock(transfer_jobs=set(), partial_tail_boundary=None)
+        sched._req_status = {"r1": req_status}
+        sched._max_async_loads = cap
+        sched._touch = MagicMock()
+        sched._quiet_lookup = probe or MagicMock(return_value=8)
+        req = SimpleNamespace(request_id="r1")
+        with patch.object(
+            OffloadingConnectorScheduler,
+            "get_num_new_matched_tokens",
+            return_value=(8, True),
+        ) as base:
+            result = sched.get_num_new_matched_tokens(req, 4)
+        return result, base.called
+
+    def test_scheduler_reads_its_option_with_the_uncapped_default(self):
+        from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (  # noqa: E501
+            OffloadingConnectorScheduler,
+        )
+
+        from vllm_torchtpu.offload.raiden_connector import TPURaidenOffloadingScheduler
+        from vllm_torchtpu.offload.raiden_store import RaidenOffloadingManager
+
+        def fake_init(self, spec, vllm_config, kv_cache_config):
+            self.manager = object.__new__(RaidenOffloadingManager)
+            self.config = SimpleNamespace(sync_load_budget_bytes=0)
+
+        with patch.object(OffloadingConnectorScheduler, "__init__", fake_init):
+            unset = TPURaidenOffloadingScheduler(
+                SimpleNamespace(extra_config={}), None, None
+            )
+            capped = TPURaidenOffloadingScheduler(
+                SimpleNamespace(extra_config={"max_async_loads": 16}), None, None
+            )
+            recency = TPURaidenOffloadingScheduler(
+                SimpleNamespace(extra_config={"host_tier_recency": True}), None, None
+            )
+        self.assertEqual(unset._max_async_loads, 0)
+        self.assertEqual(capped._max_async_loads, 16)
+        self.assertIs(unset._host_tier_recency, False)
+        self.assertIs(recency._host_tier_recency, True)
+
+    def test_no_cap_by_default(self):
+        self.assertEqual(self._capped(0), ((8, True), True))
+
+    def test_cap_defers_a_hit_while_loads_are_in_flight(self):
+        self.assertEqual(self._capped(1), ((None, False), False))
+        self.assertEqual(self._capped(2), ((8, True), True))
+
+    def test_at_the_cap_a_request_without_a_host_tier_hit_is_not_deferred(self):
+        # The probe finds nothing to load: upstream's lookup runs as usual.
+        self.assertEqual(
+            self._capped(1, probe=MagicMock(return_value=0)), ((8, True), True)
+        )
+
+    def test_the_cap_probe_runs_in_the_step_region(self):
+        """On a step's first request the cap's probe is the hook's first
+        manager call: the hook opens schedule()'s step region for it, as
+        upstream's hook does before its own lookup, and leaves it open for
+        the rest of the step."""
+        lock = _RecordingLock()
+        held: list[bool] = []
+
+        def probe(req_status, base_tokens):
+            held.append(lock.held)
+            return 8
+
+        self.assertEqual(self._capped(1, lock, probe), ((None, False), False))
+        self.assertEqual(held, [True])
+        self.assertTrue(lock.held)
+
+    def test_the_early_returns_free_the_manager_when_the_step_ends(self):
+        """The mid-chunk touch and the cap probe return without upstream's
+        hook. The step region they open is upstream's, which
+        build_connector_meta closes; vLLM's schedule() calls it at the end of
+        every step. So a step whose only manager calls are theirs still ends
+        with the manager free."""
+        from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
+            OffloadingConnectorMetadata,
+        )
+        from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (  # noqa: E501
+            OffloadingConnectorScheduler,
+        )
+
+        from vllm_torchtpu.offload.raiden_connector import TPURaidenOffloadingScheduler
+
+        lock = _RecordingLock()
+        sched = object.__new__(TPURaidenOffloadingScheduler)
+        sched.manager = SimpleNamespace(lock=lock)
+        sched._host_tier_recency = True
+        sched.config = SimpleNamespace(
+            kv_group_configs=(SimpleNamespace(tokens_per_chunk=4),),
+            supports_partial_tail=False,
+        )
+        # One host-tier load is in flight, at a cap of one.
+        sched._jobs = {9: SimpleNamespace(is_store=False)}
+        sched._max_async_loads = 1
+        sched._req_status = {
+            req_id: MagicMock(transfer_jobs=set(), partial_tail_boundary=None)
+            for req_id in ("mid", "capped")
+        }
+        sched._touch = MagicMock()
+        sched._quiet_lookup = MagicMock(return_value=8)
+        sched._raiden_manager = MagicMock()
+        sched._raiden_manager.poll_finished_jobs.return_value = []
+        sched._fence_pending = {}
+        with patch.object(
+            OffloadingConnectorScheduler, "get_num_new_matched_tokens"
+        ) as upstream_hook:
+            # A local hit of 6 ends inside a 4-token chunk (the mid-chunk
+            # touch); one of 4 ends on a chunk and meets the cap.
+            mid = SimpleNamespace(request_id="mid")
+            capped = SimpleNamespace(request_id="capped")
+            self.assertEqual(sched.get_num_new_matched_tokens(mid, 6), (0, False))
+            self.assertEqual(sched.get_num_new_matched_tokens(capped, 4), (None, False))
+        upstream_hook.assert_not_called()
+        self.assertTrue(lock.held)
+        stock_meta = OffloadingConnectorMetadata(
+            load_jobs={}, store_jobs={}, jobs_to_flush=set()
+        )
+        with patch.object(
+            OffloadingConnectorScheduler,
+            "_build_connector_meta",
+            return_value=stock_meta,
+        ):
+            sched.build_connector_meta(MagicMock())
+        self.assertFalse(lock.held)
+        self.assertEqual(lock.entries, 1)
+        self.assertIsNone(sched._step_region)
 
 
 class TestWorkerSideConnector(unittest.TestCase):
@@ -4370,6 +4920,222 @@ class TestDenseDpIndex(unittest.TestCase):
         job_name, _, _, data_replica_idx = kwargs["raiden_id"]
         self.assertEqual(data_replica_idx, 2)
         self.assertEqual(job_name, "vllm-offload-engine-dp2")
+
+
+class TestQuietLookup(unittest.TestCase):
+    """_quiet_lookup runs the lookup from a given base without lookup events,
+    and puts back what it moved, also when the lookup raises."""
+
+    def _sched(self, lookup):
+        from vllm_torchtpu.offload.raiden_connector import TPURaidenOffloadingScheduler
+
+        sched = object.__new__(TPURaidenOffloadingScheduler)
+        recorded: list = []
+        sched._events_tracker = SimpleNamespace(
+            record_lookup=lambda *a, **kw: recorded.append(("lookup", a)),
+            record_partial_lookup=lambda *a, **kw: recorded.append(("partial", a)),
+        )
+        sched._lookup = lookup
+        return sched, recorded
+
+    def test_the_probe_is_quiet_and_restores_the_lookup_state(self):
+        seen: list[int] = []
+
+        def lookup(req_status):
+            seen.append(req_status.num_locally_computed_tokens)
+            sched._events_tracker.record_lookup("k")
+            sched._events_tracker.record_partial_lookup("k")
+            req_status.partial_tail_boundary = 10
+            return 2
+
+        sched, recorded = self._sched(lookup)
+        status = SimpleNamespace(
+            num_locally_computed_tokens=12, partial_tail_boundary=None
+        )
+        self.assertEqual(sched._quiet_lookup(status, 8), 2)
+        self.assertEqual(seen, [8])
+        self.assertEqual(recorded, [])
+        self.assertEqual(status.num_locally_computed_tokens, 12)
+        self.assertIsNone(status.partial_tail_boundary)
+        # The recorders are back: a later lookup records again.
+        sched._events_tracker.record_lookup("k2")
+        self.assertEqual(recorded, [("lookup", ("k2",))])
+
+    def test_a_failing_probe_restores_the_lookup_state(self):
+        def lookup(req_status):
+            req_status.num_locally_computed_tokens = 99
+            req_status.partial_tail_boundary = 10
+            raise RuntimeError("store down")
+
+        sched, recorded = self._sched(lookup)
+        status = SimpleNamespace(
+            num_locally_computed_tokens=12, partial_tail_boundary=4
+        )
+        with self.assertRaises(RuntimeError):
+            sched._quiet_lookup(status, 8)
+        self.assertEqual(status.num_locally_computed_tokens, 12)
+        self.assertEqual(status.partial_tail_boundary, 4)
+        sched._events_tracker.record_partial_lookup("k")
+        self.assertEqual(recorded, [("partial", ("k",))])
+
+
+class TestPartialTailLookup(unittest.TestCase):
+    """_lookup under host_tier_recency is upstream's: partial-tail boundaries
+    are probed from the top down, and a pending boundary makes a lookup with
+    no complete hit wait."""
+
+    def _sched(self, results, complete_hit=0, local_hit=0, margins=None):
+        """``results`` maps a boundary to the store's answer per group, or,
+        with EAGLE proof ``margins`` per group, a (group, key position) key to
+        the store's answer."""
+        from vllm_torchtpu.offload.raiden_connector import TPURaidenOffloadingScheduler
+
+        sched = object.__new__(TPURaidenOffloadingScheduler)
+        sched._host_tier_recency = True
+        sched.config = SimpleNamespace(
+            supports_partial_tail=True,
+            tokens_per_hash=2,
+            kv_group_configs=tuple(
+                SimpleNamespace(
+                    group_idx=i,
+                    tokens_per_chunk=8,
+                    hashes_per_chunk=1,
+                    requires_cow_source=False,
+                )
+                for i in range(2)
+            ),
+        )
+        sched._partial_tail_block_size = 8
+        sched._eagle_proof_margins = dict(margins or {})
+        sched._max_eagle_proof_margin = max(
+            sched._eagle_proof_margins.values(), default=0
+        )
+        sched._chunks_being_loaded = set()
+        sched._events_tracker = MagicMock()
+        sched._lookup_complete_chunks = MagicMock(return_value=complete_hit)
+        sched._make_boundary_key = lambda req, group_idx, boundary, ctx: (
+            group_idx,
+            boundary,
+        )
+        probed: list = []
+
+        def lookup(key, ctx):
+            probed.append(key)
+            if margins is not None:
+                return results.get(key, LookupResult.MISS)
+            group_idx, boundary = key
+            return results.get(boundary, (LookupResult.MISS,) * 2)[group_idx]
+
+        sched.manager = SimpleNamespace(lookup=lookup)
+        req_status = SimpleNamespace(
+            num_locally_computed_tokens=0,
+            partial_tail_boundary=123,
+            max_load_tokens=None,
+            req=SimpleNamespace(
+                num_prompt_tokens=20,
+                block_hashes=[0] * 10,
+                _tpu_local_hit_tokens=local_hit,
+            ),
+            req_context=None,
+            group_states=tuple(
+                SimpleNamespace(
+                    offload_keys=[("chunk", i, 0)], lookup_hit_end_chunk_idx=0
+                )
+                for i in range(2)
+            ),
+        )
+        return sched, req_status, probed
+
+    def test_an_eagle_group_is_looked_up_at_its_proof_position(self):
+        """vLLM keys an EAGLE group's partial tail ``margin`` tokens past the
+        boundary (_partial_tail_key_tokens) when it stores, loads and looks it
+        up; a lookup at the boundary itself misses it."""
+        sched, status, probed = self._sched(
+            {(0, 4): LookupResult.HIT, (1, 6): LookupResult.HIT}, margins={1: 2}
+        )
+        self.assertEqual(sched._lookup(status), 4)
+        self.assertEqual(status.partial_tail_boundary, 4)
+        self.assertIn((1, 6), probed)
+        self.assertNotIn((1, 4), probed)
+
+    def test_the_highest_hit_boundary_is_taken(self):
+        hit = (LookupResult.HIT, LookupResult.HIT)
+        sched, status, probed = self._sched({4: hit, 2: hit})
+        self.assertEqual(sched._lookup(status), 4)
+        self.assertEqual(status.partial_tail_boundary, 4)
+        # Boundaries 6 (group 0 probed and missed) then 4.
+        self.assertEqual(probed, [(0, 6), (0, 4), (1, 4)])
+        self.assertEqual(sched._events_tracker.record_partial_lookup.call_count, 2)
+
+    def test_a_group_that_misses_skips_the_boundary(self):
+        sched, status, probed = self._sched(
+            {6: (LookupResult.HIT, LookupResult.MISS), 4: (LookupResult.HIT,) * 2}
+        )
+        self.assertEqual(sched._lookup(status), 4)
+        self.assertEqual(probed, [(0, 6), (1, 6), (0, 4), (1, 4)])
+
+    def test_a_pending_boundary_without_a_complete_hit_waits(self):
+        for pending in (LookupResult.HIT_PENDING, LookupResult.RETRY):
+            with self.subTest(pending.name):
+                sched, status, probed = self._sched({6: (LookupResult.HIT, pending)})
+                self.assertIsNone(sched._lookup(status))
+                self.assertIsNone(status.partial_tail_boundary)
+                self.assertEqual([b for _, b in probed], [6, 6, 4, 2])
+
+    def test_a_pending_boundary_above_a_complete_hit_keeps_the_complete_hit(self):
+        sched, status, probed = self._sched(
+            {14: (LookupResult.RETRY, LookupResult.HIT)}, complete_hit=8
+        )
+        self.assertEqual(sched._lookup(status), 8)
+        self.assertEqual(sorted({b for _, b in probed}), [10, 12, 14])
+
+    def test_a_mid_chunk_hit_with_transfers_in_flight_waits(self):
+        """As upstream's hook does, a request whose transfers are still in
+        flight is deferred, also with a local hit inside a chunk, after its
+        block ids are cleared and every chunk is offered again."""
+        from vllm_torchtpu.offload.raiden_connector import TPURaidenOffloadingScheduler
+
+        sched = object.__new__(TPURaidenOffloadingScheduler)
+        sched._host_tier_recency = True
+        sched.config = SimpleNamespace(
+            kv_group_configs=(SimpleNamespace(tokens_per_chunk=4),)
+        )
+        group_state = SimpleNamespace(block_ids=[7, 8], next_stored_chunk_idx=3)
+        req_status = MagicMock(transfer_jobs={5}, group_states=(group_state,))
+        sched._req_status = {"r1": req_status}
+        sched.manager = SimpleNamespace(lock=_RecordingLock())
+        sched._touch = MagicMock()
+        req = SimpleNamespace(request_id="r1")
+        self.assertEqual(sched.get_num_new_matched_tokens(req, 6), (None, False))
+        sched._touch.assert_not_called()
+        req_status.update_offload_keys.assert_not_called()
+        self.assertEqual(group_state.block_ids, [])
+        self.assertEqual(group_state.next_stored_chunk_idx, 0)
+
+    def test_a_mid_chunk_local_hit_touches_and_loads_nothing(self):
+        from vllm_torchtpu.offload.raiden_connector import TPURaidenOffloadingScheduler
+
+        sched = object.__new__(TPURaidenOffloadingScheduler)
+        sched._host_tier_recency = True
+        sched.config = SimpleNamespace(
+            kv_group_configs=(SimpleNamespace(tokens_per_chunk=4),)
+        )
+        req_status = MagicMock(transfer_jobs=set())
+        sched._req_status = {"r1": req_status}
+        # The touch is the step's first manager call: it runs in the step
+        # region the hook opens.
+        lock = _RecordingLock()
+        sched.manager = SimpleNamespace(lock=lock)
+        held: list[bool] = []
+        sched._touch = MagicMock(side_effect=lambda status: held.append(lock.held))
+        req = SimpleNamespace(request_id="r1")
+        # A local hit of 6 ends inside the second 4-token chunk.
+        self.assertEqual(sched.get_num_new_matched_tokens(req, 6), (0, False))
+        self.assertEqual(req_status.num_locally_computed_tokens, 6)
+        req_status.update_offload_keys.assert_called_once_with()
+        req_status.update_num_hit_chunks.assert_called_once_with(6)
+        sched._touch.assert_called_once_with(req_status)
+        self.assertEqual(held, [True])
 
 
 if __name__ == "__main__":
