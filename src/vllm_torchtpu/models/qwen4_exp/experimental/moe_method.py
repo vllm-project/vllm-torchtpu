@@ -33,7 +33,7 @@ from vllm.model_executor.layers.fused_moe import RoutedExperts
 
 from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8MoEMethodTPU
 
-from . import envs
+from . import plan
 from .kernels.adaptive_fused_moe import vllm_adapter as adaptive_moe
 
 SEQUENCE_PARALLEL_OP_ATTR = adaptive_moe.FUSED_MOE_EP_SP_OP_ATTR
@@ -120,7 +120,9 @@ def own_moe_layer(
     method.__class__ = Qwen4ExpFp8MoEMethod
     # The served reference's MOE_ADAPTIVE_AG_LEAD_AXIS (default off).
     setattr(
-        routed_experts, adaptive_moe.AG_LEAD_AXIS_ATTR, envs.MOE_ADAPTIVE_AG_LEAD_AXIS
+        routed_experts,
+        adaptive_moe.AG_LEAD_AXIS_ATTR,
+        plan.value("MOE_ADAPTIVE_AG_LEAD_AXIS"),
     )
     setattr(
         routed_experts,

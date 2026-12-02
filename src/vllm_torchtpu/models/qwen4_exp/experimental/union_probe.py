@@ -39,7 +39,10 @@ import numpy as np
 import torch
 
 from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.models.qwen4_exp.experimental import envs
+
+# Not set by any served agentx config: the reference default.
+VLLM_TPU_QSA_PREFILL_UNION_PROBE = 0
+VLLM_TPU_QSA_PREFILL_UNION_PROBE_LAYERS = ""
 
 logger = init_logger(__name__)
 
@@ -56,7 +59,7 @@ def set_page_size(page_size: int) -> None:
 
 def probe_layer_indices(layer_types) -> set[int]:
     """Decoder layer indices to probe: the env list, else the first and the middle QSA layer."""
-    raw = envs.VLLM_TPU_QSA_PREFILL_UNION_PROBE_LAYERS.strip()
+    raw = VLLM_TPU_QSA_PREFILL_UNION_PROBE_LAYERS.strip()
     if raw:
         return {int(x) for x in raw.split(",") if x.strip()}
     from vllm_torchtpu.models.qwen4_exp.experimental.config import QSA_LAYER_TYPES
@@ -67,7 +70,7 @@ def probe_layer_indices(layer_types) -> set[int]:
 
 def maybe_attach(layer, *, max_tokens: int, width: int, device, layer_types) -> bool:
     """Register the probe buffers on a DCP QSA layer (``bind_pool``, before any compile)."""
-    if not envs.VLLM_TPU_QSA_PREFILL_UNION_PROBE:
+    if not VLLM_TPU_QSA_PREFILL_UNION_PROBE:
         return False
     match = re.search(r"layers\.(\d+)\.", getattr(layer, "prefix", ""))
     if (
@@ -116,7 +119,7 @@ def _is_rank0() -> bool:
 
 def poll(scheduled_tokens: int) -> None:
     """Host, start of ``execute_model``: log the previous step if it was a sampled long prefill."""
-    every = envs.VLLM_TPU_QSA_PREFILL_UNION_PROBE
+    every = VLLM_TPU_QSA_PREFILL_UNION_PROBE
     if not every or not _PROBES:
         return
     if _STATE["pending"]:

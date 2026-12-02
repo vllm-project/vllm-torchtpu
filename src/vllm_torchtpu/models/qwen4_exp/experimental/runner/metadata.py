@@ -47,11 +47,12 @@ from vllm_torchtpu.layers.core.attention_metadata import (
     zeros_h2d_source,
 )
 from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.models.qwen4_exp.experimental import envs
 from vllm_torchtpu.models.qwen4_exp.experimental.runner.steady_decode_metadata import (
     SteadyWalkProducts,
     mamba_offsets_stable,
 )
+
+from .. import plan
 
 logger = init_logger(__name__)
 
@@ -442,7 +443,7 @@ def stage_block_table_uploads(
     # groups every step.
     cached_entries = (
         runner.__dict__.get("_stage_entries_cache")
-        if envs.VLLM_TPU_STAGE_ENTRIES_CACHE
+        if plan.value("VLLM_TPU_STAGE_ENTRIES_CACHE")
         else None
     )
     if cached_entries is not None and cached_entries[0] == entries_key:
@@ -476,7 +477,7 @@ def stage_block_table_uploads(
     geom_key = (num_reqs_padded, _BLOCK_TABLE_VERSION[0], ctx.start_index, ctx.num_reqs)
     memo = (
         runner.__dict__.get("_stage_geom_memo")
-        if envs.VLLM_TPU_STEADY_METADATA_REUSE
+        if plan.value("VLLM_TPU_STEADY_METADATA_REUSE")
         else None
     )
     if memo is not None and memo[0] is entries and memo[1] == geom_key:
@@ -494,12 +495,12 @@ def stage_block_table_uploads(
             ctx.num_reqs,
             tuple(table_geom),
         )
-        if envs.VLLM_TPU_STEADY_METADATA_REUSE:
+        if plan.value("VLLM_TPU_STEADY_METADATA_REUSE"):
             runner._stage_geom_memo = (entries, geom_key, table_geom, stage_key)
     prev = runner.__dict__.get("_block_table_stage_prev")
     reused_key = None
     if (
-        envs.VLLM_TPU_BLOCK_TABLE_UPLOAD_REUSE
+        plan.value("VLLM_TPU_BLOCK_TABLE_UPLOAD_REUSE")
         and ctx.position_ids_override is None
         and prev is not None
         and prev[3] == stage_key
@@ -528,8 +529,8 @@ def _pack_and_upload(runner, ctx, entries, num_reqs_padded, table_geom, stage_ke
     # VLLM_TPU_BLOCK_TABLE_PACK_DELTA (with UPLOAD_REUSE): re-pack only the
     # changed tables.
     if (
-        envs.VLLM_TPU_BLOCK_TABLE_PACK_DELTA
-        and envs.VLLM_TPU_BLOCK_TABLE_UPLOAD_REUSE
+        plan.value("VLLM_TPU_BLOCK_TABLE_PACK_DELTA")
+        and plan.value("VLLM_TPU_BLOCK_TABLE_UPLOAD_REUSE")
         and ctx.position_ids_override is None
         and all(isinstance(getattr(bt, "_tpu_version", 0), int) for _, bt, _ in entries)
     ):
@@ -566,7 +567,7 @@ def _pack_and_upload(runner, ctx, entries, num_reqs_padded, table_geom, stage_ke
     # outputs).
     prev = runner.__dict__.get("_block_table_stage_prev")
     if (
-        envs.VLLM_TPU_BLOCK_TABLE_UPLOAD_REUSE
+        plan.value("VLLM_TPU_BLOCK_TABLE_UPLOAD_REUSE")
         and ctx.position_ids_override is None
         and prev is not None
         and prev[0] == table_geom
@@ -584,7 +585,7 @@ def _pack_and_upload(runner, ctx, entries, num_reqs_padded, table_geom, stage_ke
     else:
         reused = False
         staged_dev = stage_h2d_upload(runner, flat)
-    if envs.VLLM_TPU_BLOCK_TABLE_UPLOAD_REUSE:
+    if plan.value("VLLM_TPU_BLOCK_TABLE_UPLOAD_REUSE"):
         # Dummy runs (zero-filled) never key a reuse.
         key = stage_key if ctx.position_ids_override is None else None
         # On a reuse hit `flat` equals `prev[1]`: keep that copy.
@@ -652,7 +653,10 @@ def _record_ro_group_shapes(runner, ctx, groups) -> None:
     """VLLM_TPU_CANDIDATE_VERIFY_RO: remember the read-offset slot-group
     shapes each walk width produces, so the verify warmup compiles the fused
     candidate verify + scatter program at the shapes serving passes."""
-    if not envs.VLLM_TPU_CANDIDATE_VERIFY_RO or ctx.unified_mamba_state_indices is None:
+    if (
+        not plan.value("VLLM_TPU_CANDIDATE_VERIFY_RO")
+        or ctx.unified_mamba_state_indices is None
+    ):
         return
     shapes = tuple(tuple(g.shape) for g in groups)
     if shapes:
@@ -683,7 +687,7 @@ def _issue_walk_products(
     # table geometry (`stage_block_table_uploads`) are the same objects.
     memo = (
         runner.__dict__.get("_walk_geom_memo")
-        if envs.VLLM_TPU_STEADY_METADATA_REUSE
+        if plan.value("VLLM_TPU_STEADY_METADATA_REUSE")
         else None
     )
     if (
@@ -709,7 +713,7 @@ def _issue_walk_products(
                     )
                     mamba_entry_indices.append(i)
         table_geom_t, mamba_geom_t = tuple(table_geom), tuple(mamba_geom)
-        if envs.VLLM_TPU_STEADY_METADATA_REUSE:
+        if plan.value("VLLM_TPU_STEADY_METADATA_REUSE"):
             runner._walk_geom_memo = (
                 entry_builders,
                 table_geom,
@@ -734,7 +738,7 @@ def _issue_walk_products(
         if staged_dev.device.type == "tpu"
         else _staged_walk_products
     )
-    class_gather = bool(envs.VLLM_TPU_STAGED_WALK_CLASS_GATHER)
+    class_gather = bool(plan.value("VLLM_TPU_STAGED_WALK_CLASS_GATHER"))
     args = (
         staged_dev,
         ctx.seq_lens,
@@ -804,7 +808,7 @@ def _issue_walk_products(
         ctx.staged_block_tables = {
             gid: products[i] for i, (gid, _, _) in enumerate(entries)
         }
-        if envs.VLLM_TPU_BLOCK_TABLE_UPLOAD_REUSE:
+        if plan.value("VLLM_TPU_BLOCK_TABLE_UPLOAD_REUSE"):
             prev = runner.__dict__.get("_block_table_stage_prev")
             if ctx.position_ids_override is None and prev is not None:
                 runner._block_table_stage_tables = (prev[3], ctx.staged_block_tables)
@@ -855,7 +859,7 @@ def _issue_walk_products(
                     ckpts[j],
                     prefill_ckpt,
                 )
-            if envs.VLLM_TPU_STEADY_METADATA_REUSE:
+            if plan.value("VLLM_TPU_STEADY_METADATA_REUSE"):
                 runner._steady_mamba_products = (products, ctx.staged_mamba_products)
         _record_ro_group_shapes(runner, ctx, states)
 
@@ -877,7 +881,10 @@ def build_attention_metadata(
 
     if (
         # A steady-decode step builds the same objects inline as well.
-        (envs.VLLM_TPU_FAST_METADATA_BUILD or getattr(ctx, "steady_hit", False))
+        (
+            plan.value("VLLM_TPU_FAST_METADATA_BUILD")
+            or getattr(ctx, "steady_hit", False)
+        )
         and ctx.staged_block_tables is not None
         and ctx.position_ids_override is None
     ):
@@ -913,8 +920,8 @@ def _build_attention_metadata_staged(self, ctx: AttentionMetadataBuilderContext)
     Returns None when a group needs `build()`'s per-group fallback (custom
     builder, missing staged table, or missing unified mamba products), so
     the caller runs the ordinary walk."""
-    plan = self.__dict__.get("_fast_metadata_plan")
-    if plan is None or plan[0] is not self.attn_groups:
+    fast_plan = self.__dict__.get("_fast_metadata_plan")
+    if fast_plan is None or fast_plan[0] is not self.attn_groups:
         groups: list[tuple[int, bool, tuple[str, ...], bool]] = []
         supported = True
         for group_list in self.attn_groups:
@@ -933,11 +940,11 @@ def _build_attention_metadata_staged(self, ctx: AttentionMetadataBuilderContext)
                 )
             if not supported:
                 break
-        plan = self._fast_metadata_plan = (
+        fast_plan = self._fast_metadata_plan = (
             self.attn_groups,
             groups if supported else None,
         )
-    if plan[1] is None:
+    if fast_plan[1] is None:
         return None
     staged = ctx.staged_block_tables
     if staged is None:
@@ -950,14 +957,14 @@ def _build_attention_metadata_staged(self, ctx: AttentionMetadataBuilderContext)
         # Prefill checkpoints need the unified pool's walk products.
         return None
     reuse_key = None
-    if envs.VLLM_TPU_STEADY_METADATA_REUSE and getattr(
+    if plan.value("VLLM_TPU_STEADY_METADATA_REUSE") and getattr(
         ctx, "steady_walk_reused", False
     ):
-        reuse_key = _steady_metadata_key(ctx, plan)
+        reuse_key = _steady_metadata_key(ctx, fast_plan)
         reused = _steady_metadata_reuse(self, ctx, reuse_key)
         if reused is not None:
             return reused
-    for gid, is_mamba, _, _ in plan[1]:
+    for gid, is_mamba, _, _ in fast_plan[1]:
         if gid not in staged or (
             is_mamba and unified and (products is None or gid not in products)
         ):
@@ -973,7 +980,7 @@ def _build_attention_metadata_staged(self, ctx: AttentionMetadataBuilderContext)
         sequence_layout_version=descriptor.version,
     )
     per_layer: dict[str, AttentionMetadata] = {}
-    for gid, is_mamba, layer_names, has_prefill_ckpt in plan[1]:
+    for gid, is_mamba, layer_names, has_prefill_ckpt in fast_plan[1]:
         if is_mamba:
             ckpt = None
             prefill_ckpt = None

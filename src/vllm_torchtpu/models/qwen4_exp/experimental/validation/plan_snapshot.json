@@ -1,18 +1,23 @@
 {
- "config": {
-  "gpu_memory_utilization": 0.92,
-  "max_num_seqs": 32
- },
  "plans": {
-  "agentx-c48": {
-   "c48_stack": "on",
-   "decode_batch": "large",
-   "pool_budget": "fixed_61g"
+  "agentx-c1": {
+   "agentx_point": "c1"
   },
-  "agentx-mixed-256k": {
-   "c48_stack": "off",
-   "decode_batch": "large",
-   "pool_budget": "fixed_61g"
+  "agentx-c4": {
+   "agentx_point": "c4"
+  },
+  "agentx-c8": {
+   "agentx_point": "c8"
+  },
+  "agentx-c16": {
+   "agentx_point": "c16"
+  },
+  "agentx-c32": {
+   "agentx_point": "c32"
+  },
+  "agentx-c48": {
+   "agentx_point": "c48"
   }
- }
+ },
+ "default": "agentx-c32"
 }

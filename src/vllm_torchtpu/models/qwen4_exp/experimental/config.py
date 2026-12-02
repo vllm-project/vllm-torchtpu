@@ -27,10 +27,14 @@ from vllm.model_executor.models.config import (
 from vllm.v1.kv_cache_interface import KVCacheSpec
 
 from vllm_torchtpu.gdn_pool_layout import unified_kv_layout_enabled_for_architecture
-from vllm_torchtpu.worker import cpu_pinning, kv_budget_pin
+from vllm_torchtpu.worker import cpu_pinning
 
-from . import envs, plan
+from . import plan
 from .ple_host import host_available_memory
+
+# Not set by any served agentx config: the reference default.
+QWEN4_EXP_MAX_STEP_TOKENS = 8192
+VLLM_TPU_MAMBA_TAIL_FOLD_UNIT_CP = False
 
 logger = init_logger(__name__)
 
@@ -292,13 +296,13 @@ def _apply_tail_fold_unit(
     )
 
     if (
-        not envs.VLLM_TPU_MAMBA_TAIL_FOLD
-        or envs.VLLM_TPU_MAMBA_TAIL_FOLD_UNIT <= 0
+        not plan.value("VLLM_TPU_MAMBA_TAIL_FOLD")
+        or plan.value("VLLM_TPU_MAMBA_TAIL_FOLD_UNIT") <= 0
         or not cache_config.enable_prefix_caching
         or cache_config.mamba_cache_mode != "align"
     ):
         return
-    if vllm_config is not None and not envs.VLLM_TPU_MAMBA_TAIL_FOLD_UNIT_CP:
+    if vllm_config is not None and not VLLM_TPU_MAMBA_TAIL_FOLD_UNIT_CP:
         from .pool_layout import main_kv_dcp
 
         reason = fold_blocked_by_context_parallel(vllm_config, main_kv_dcp())
@@ -306,7 +310,7 @@ def _apply_tail_fold_unit(
             logger.info(
                 "VLLM_TPU_MAMBA_TAIL_FOLD_UNIT=%d not applied: the fold is off "
                 "(%s), prefix hits stay at the Mamba block (%d).",
-                envs.VLLM_TPU_MAMBA_TAIL_FOLD_UNIT,
+                plan.value("VLLM_TPU_MAMBA_TAIL_FOLD_UNIT"),
                 reason,
                 mamba_block_size,
             )
@@ -336,10 +340,6 @@ class TPUQwen4ExpConfig(VerifyAndUpdateConfig):
         # Served on every agentx config: each worker pinned to its chip's node
         # after warmup. A default only: the user can still set it to false.
         vllm_config.additional_config.setdefault(cpu_pinning.KEY, True)
-        # The served reference default: reuse a recorded KV budget within 1%
-        # so restarts keep the compile hash. VLLM_TPU_KV_BUDGET_PIN_TOLERANCE
-        # still overrides it.
-        vllm_config.additional_config.setdefault(kv_budget_pin.KEY, 0.01)
         if plan.value("PLE_CPU_OFFLOAD"):
             # Host PLE lookup stays eager; its device producer and decoder
             # consumers use the existing piecewise compilation backend.
@@ -602,12 +602,12 @@ def validate_config(cfg):
     if (
         m.dtype != torch.bfloat16
         or c.block_size != 128
-        or not 1 <= s.max_num_batched_tokens <= envs.QWEN4_EXP_MAX_STEP_TOKENS
+        or not 1 <= s.max_num_batched_tokens <= QWEN4_EXP_MAX_STEP_TOKENS
         or s.max_num_seqs < 1
     ):
         raise ValueError(
             "Qwen4Exp TPU S1 requires BF16/P128, step<="
-            f"{envs.QWEN4_EXP_MAX_STEP_TOKENS} (QWEN4_EXP_MAX_STEP_TOKENS) and "
+            f"{QWEN4_EXP_MAX_STEP_TOKENS} (QWEN4_EXP_MAX_STEP_TOKENS) and "
             "positive max_num_seqs"
         )
     if m.max_model_len < 128:

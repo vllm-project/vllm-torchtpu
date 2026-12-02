@@ -58,7 +58,7 @@ from vllm.model_executor.models.utils import AutoWeightsLoader
 
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
 
-from . import envs, plan
+from . import plan
 from .attention import QSAMetadata
 from .config import mtp_layer_prefixes
 from .hyperconnection import GatedResidual, legacy_prefill_policy
@@ -73,6 +73,9 @@ from .model import (
     moe_weights_mapper,
     verify_moe_checkpoint,
 )
+
+# Not set by any served agentx config: the reference default.
+VLLM_TPU_MTP_DRAFT_DECODE_ROWS = False
 
 _CHECKPOINT_LAYER = re.compile(r"^mtp\.layers\.(\d+)\.")
 
@@ -258,7 +261,7 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
                 block, pos, qsa_md, rows=rows
             )[0]
             return hidden[rows.clamp_min(0)], attention
-        main_kv_only = loop_step and envs.VLLM_TPU_MTP_LOOP_MAIN_KV_ONLY
+        main_kv_only = loop_step and plan.value("VLLM_TPU_MTP_LOOP_MAIN_KV_ONLY")
         return hidden, layer.self_attn.attend(
             block, pos, qsa_md, main_kv_only=main_kv_only
         )
@@ -438,7 +441,7 @@ class Qwen4ExpMTP(nn.Module):
         # VLLM_TPU_MTP_DRAFT_DECODE_ROWS: one row past the budget. The draft
         # slices the carried rows by its token count, and a bound at the largest
         # bucket can pin that bucket's trace (compilation/shape_variants.py).
-        if envs.VLLM_TPU_MTP_DRAFT_DECODE_ROWS:
+        if VLLM_TPU_MTP_DRAFT_DECODE_ROWS:
             max_tokens += 1
         sink = torch.full(
             (max_tokens, width), -1, dtype=torch.int32, device=target.rope_cache.device

@@ -30,7 +30,6 @@ from vllm_torchtpu.layers.core.attention_metadata import (
     stage_h2d_upload,
 )
 from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.models.qwen4_exp.experimental import envs
 from vllm_torchtpu.models.qwen4_exp.experimental.compilation.direct_dispatch import (
     tpu_compile,
 )
@@ -52,6 +51,9 @@ from .runner.metadata import build_attention_metadata
 
 if TYPE_CHECKING:
     from .pooled_cache import Qwen4ExpPooledCache
+
+# Not set by any served agentx config: the reference default.
+VLLM_TPU_QWEN4_FUSED_PREP_CHECK = ""
 
 logger = init_logger(__name__)
 # VLLM_TPU_QWEN4_FUSED_PREP_CHECK logs its running counts every this many checks.
@@ -316,7 +318,7 @@ class Qwen4ExpAdapter(ModelAdapter):
         arm_model(
             model,
             "target model",
-            padding_mask=envs.FUSED_MOE_DECODE_KERNEL_PADDING_MASK,
+            padding_mask=plan.value("FUSED_MOE_DECODE_KERNEL_PADDING_MASK"),
         )
 
     def bind_draft(self, drafter):
@@ -471,10 +473,10 @@ class Qwen4ExpAdapter(ModelAdapter):
         `verified_draft_token_ids`, for the runner to take out of the model
         kwargs."""
         return bool(
-            envs.VLLM_TPU_SUBST_IN_STEP_INPUTS
+            plan.value("VLLM_TPU_SUBST_IN_STEP_INPUTS")
             and plan.value("VLLM_TPU_QWEN4_FUSED_PREP")
             and plan.value("VLLM_TPU_QWEN4_NGRAM_WINDOW") != "check"
-            and not envs.VLLM_TPU_QWEN4_FUSED_PREP_CHECK
+            and not VLLM_TPU_QWEN4_FUSED_PREP_CHECK
         )
 
     def _prepare_inputs_eager(self, snapshot, current_override=None):
@@ -610,7 +612,7 @@ class Qwen4ExpAdapter(ModelAdapter):
         else:
             store = snapshot.token_store
         state_indices = starts if self.pooled else ctx.mamba_state_indices
-        check = envs.VLLM_TPU_QWEN4_FUSED_PREP_CHECK
+        check = VLLM_TPU_QWEN4_FUSED_PREP_CHECK
         reference = None
         if check and snapshot.num_requests:
             # Reference first, on copies of this step's record: the eager path

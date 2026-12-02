@@ -29,13 +29,13 @@ from typing import Any
 
 import jax
 import jax.numpy as jnp
-
-from vllm_torchtpu.models.qwen4_exp.experimental.kernels import sorted_search
 from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental import xla_metadata
 from jax.experimental.pallas import tpu as pltpu
 from jax.sharding import PartitionSpec as P
+
+from vllm_torchtpu.models.qwen4_exp.experimental.kernels import sorted_search
 
 from ...kernels.sparsecore_topk import (
     BITS_NEG_INF,
@@ -1150,14 +1150,9 @@ def indexer_kv_layout(
     allocation and op execution always agree on the layout. Explicitly
     requesting `sal` while Raiden GLM admission is enabled raises `ValueError`.
     """
-    try:
-        from vllm_torchtpu import envs  # experimental-env-read: PD admission
-
-        raiden_glm_admission = (
-            envs.use_raiden_glm_admission()  # experimental-env-read: PD admission
-        )
-    except ImportError:
-        raiden_glm_admission = False
+    # Raiden GLM Stage-3 admission (TPU_USE_RAIDEN_KV_CACHE_MANAGER and
+    # TPU_RAIDEN_GLM_ADMISSION) is not set by any served agentx config.
+    raiden_glm_admission = False
 
     if mode is None:
         raw_mode = DEFAULT_INDEXER_KV_CACHE_MODE

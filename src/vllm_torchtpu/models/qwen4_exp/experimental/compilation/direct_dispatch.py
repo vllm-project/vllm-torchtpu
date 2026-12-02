@@ -57,7 +57,8 @@ from typing import Any
 import torch
 
 from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.models.qwen4_exp.experimental import envs
+
+from .. import plan
 
 logger = init_logger(__name__)
 
@@ -369,6 +370,6 @@ def tpu_compile(fn: Callable | None = None):
     direct graph calls under VLLM_TPU_DIRECT_DISPATCH; also a decorator."""
     if fn is None:
         return tpu_compile
-    if envs.VLLM_TPU_DIRECT_DISPATCH:
+    if plan.value("VLLM_TPU_DIRECT_DISPATCH"):
         return DirectDispatch(fn)
     return torch.compile(fn, backend="tpu", fullgraph=True, dynamic=False)

@@ -54,7 +54,7 @@ from vllm_torchtpu.compilation import bucket_filter
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
 from vllm_torchtpu.logger import init_logger
 
-from . import envs, moe_method, plan
+from . import moe_method, plan
 from . import sequence_parallel as sp
 from .attention import QSAMetadata, Qwen4ExpQSA
 from .config import (
@@ -79,6 +79,14 @@ from .ple_geometry import ple_state_shape
 from .pool_layout import POOLED_GDN_CONV_STATE_DTYPE
 from .pooled_ple import Qwen4ExpPooledPLE
 
+# Not set by any served agentx config: the reference default.
+VLLM_TPU_HC_PREFILL_TILE = None
+VLLM_TPU_MK_HOST_PLE = False
+VLLM_TPU_QSA_DECODE_INDEXER_REQ_SHARD_MIN_ROWS = 64
+VLLM_TPU_QSA_INDEXER_SHARD_SKIP_SP = False
+VLLM_TPU_QSA_PREFILL_REPLICATED_TOKEN_SHARD_MIN_TOKENS = 256
+VLLM_TPU_QWEN4_EXP_SP_EMBED_RS = False
+
 logger = init_logger(__name__)
 
 
@@ -100,7 +108,7 @@ def _hc_prefill_mode_arg(
 ) -> HcPrefillMode | None:
     if key not in qwen_cfg or qwen_cfg[key] is None:
         return default
-    if default is None and envs.VLLM_TPU_HC_PREFILL_TILE is not None:
+    if default is None and VLLM_TPU_HC_PREFILL_TILE is not None:
         # The env policy overrides the backbone's additional-config tile.
         return None
     val = qwen_cfg[key]
@@ -661,7 +669,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
         return hidden + sp.pad_shard(addend, sp_pad)
 
     def _attention_in_halves(
-        self, block, positions, metadata, plan, gdn_step_metadata_cache
+        self, block, positions, metadata, sp_plan, gdn_step_metadata_cache
     ):
         """The attention side of a sequence-parallel layer, token half by token
         half (VLLM_TPU_SP_MICROBATCH_OVERLAP): this rank's rows of the summed
@@ -676,21 +684,21 @@ class Qwen4ExpDecoderLayer(nn.Module):
         B's queries attend the keys A wrote (``sp.MicroBatchPlan``).
         """
         gathered = [
-            sp.all_gather_rows(part) for part in sp.group_rows(block, plan.groups)
+            sp.all_gather_rows(part) for part in sp.group_rows(block, sp_plan.groups)
         ]
         outputs, selections = [], []
         for g, rows in enumerate(gathered):
             if self.layer_type == "linear_attention":
                 partial_out = self.linear_attn(
-                    rows, gdn_step_metadata_cache, sp_half=(plan, g)
+                    rows, gdn_step_metadata_cache, sp_half=(sp_plan, g)
                 )
             else:
-                starts, context = plan.qsa(
+                starts, context = sp_plan.qsa(
                     metadata.query_start_loc, metadata.context_lens, g
                 )
                 partial_out, selected = self.self_attn.forward_with_indices(
                     rows,
-                    plan.positions(positions, g),
+                    sp_plan.positions(positions, g),
                     QSAMetadata(
                         starts,
                         context,
@@ -699,8 +707,8 @@ class Qwen4ExpDecoderLayer(nn.Module):
                         metadata.compressed_block_table,
                     ),
                     reduce=False,
-                    replicated_indexer=envs.VLLM_TPU_QSA_INDEXER_SHARD_SKIP_SP,
-                    token_shard=envs.VLLM_TPU_QSA_INDEXER_TOKEN_SHARD,
+                    replicated_indexer=VLLM_TPU_QSA_INDEXER_SHARD_SKIP_SP,
+                    token_shard=plan.value("VLLM_TPU_QSA_INDEXER_TOKEN_SHARD"),
                     write_sink=False,
                 )
                 selections.append(selected)
@@ -737,7 +745,9 @@ class Qwen4ExpDecoderLayer(nn.Module):
         from .kernels.adaptive_fused_moe import vllm_adapter as adaptive_moe
 
         router_logits, _ = mlp.gate(block)
-        if envs.MOE_ADAPTIVE_SKIP_UNROUTED and envs.TPU_MOE_SKIP_PADDED_TOKENS:
+        if plan.value("MOE_ADAPTIVE_SKIP_UNROUTED") and plan.value(
+            "TPU_MOE_SKIP_PADDED_TOKENS"
+        ):
             # Zeroed padding rows tie on every logit and would all route to the
             # same experts of one rank; NaN logits route them nowhere (the gate
             # and mask of VllmFp8MoEMethodTPU.apply_monolithic, on this rank's rows).
@@ -964,7 +974,7 @@ class Qwen4ExpBackbone(nn.Module):
         gdn_step_metadata_cache = (
             GdnStepMetadataCache()
             if plan.value("VLLM_TPU_GDN_HOIST_METADATA")
-            or envs.VLLM_TPU_GDN_STEP_KERNEL_METADATA
+            or plan.value("VLLM_TPU_GDN_STEP_KERNEL_METADATA")
             else None
         )
         for index, layer in enumerate(self.layers):
@@ -1005,7 +1015,7 @@ class Qwen4ExpBackbone(nn.Module):
         and all-reduce (the layout ``_sp_embed_shard`` reproduces)."""
         emb = self.embed_tokens
         return bool(
-            envs.VLLM_TPU_QWEN4_EXP_SP_EMBED_RS
+            VLLM_TPU_QWEN4_EXP_SP_EMBED_RS
             and getattr(emb, "tp_size", 1) > 1
             # The pinned vLLM's VocabParallelEmbedding has no `reduce_results`
             # field; its forward always all-reduces.
@@ -1045,9 +1055,8 @@ class Qwen4ExpBackbone(nn.Module):
         group that starts at the PLE layer, so the host rows go in there."""
         if self.host_ple_index is None:
             return None
-        from .megakernel import envs as mk_envs
 
-        if not mk_envs.VLLM_TPU_MK_HOST_PLE:
+        if not VLLM_TPU_MK_HOST_PLE:
             raise AssertionError(
                 "segments need the PLE table on HBM (or VLLM_TPU_MK_HOST_PLE=1)"
             )
@@ -1065,11 +1074,10 @@ class Qwen4ExpBackbone(nn.Module):
         (``merged_embed_all_reduce``); ``(embedding, {layer: combined raw})``, or
         None where the layout does not allow it (the separate collectives then run).
         """
-        from .megakernel import envs as mk_envs
 
         emb = self.embed_tokens
         if (
-            not mk_envs.VLLM_TPU_MK_PLE_TRIM
+            not plan.value("VLLM_TPU_MK_PLE_TRIM")
             or emb.tp_size == 1
             # The pinned vLLM's VocabParallelEmbedding has no `reduce_results` field
             # (newer releases do): its forward always all-reduces, so a missing field
@@ -1784,7 +1792,7 @@ class Qwen4ExpForCausalLM(nn.Module, HasInnerState, IsHybrid):
                     "(VLLM_TPU_QSA_DECODE_INDEXER_REQ_SHARD): decode buckets of >= %d "
                     "rows outside the SP graph, divisible by TP %d x %d rows per "
                     "request, take the token-sharded replicated graph",
-                    envs.VLLM_TPU_QSA_DECODE_INDEXER_REQ_SHARD_MIN_ROWS,
+                    VLLM_TPU_QSA_DECODE_INDEXER_REQ_SHARD_MIN_ROWS,
                     tp_size,
                     rows_per_request,
                 )
@@ -1792,7 +1800,7 @@ class Qwen4ExpForCausalLM(nn.Module, HasInnerState, IsHybrid):
                 "QSA token-sharded replicated prefill graph on "
                 "(VLLM_TPU_QSA_PREFILL_REPLICATED_TOKEN_SHARD): buckets of >= %d "
                 "rows outside the SP graph, divisible by TP %d, > %d rows per rank",
-                envs.VLLM_TPU_QSA_PREFILL_REPLICATED_TOKEN_SHARD_MIN_TOKENS,
+                VLLM_TPU_QSA_PREFILL_REPLICATED_TOKEN_SHARD_MIN_TOKENS,
                 tp_size,
                 max_num_seqs,
             )
@@ -1822,7 +1830,7 @@ class Qwen4ExpForCausalLM(nn.Module, HasInnerState, IsHybrid):
         number of sublane tiles. Blocks the split when the leading
         decode/verify rows of the smallest sequence-parallel bucket may not
         fit in its first half (GDN runs that segment in half A only)."""
-        if not envs.VLLM_TPU_SP_MICROBATCH_OVERLAP:
+        if not plan.value("VLLM_TPU_SP_MICROBATCH_OVERLAP"):
             return rows
         scheduler_cfg = getattr(vllm_config, "scheduler_config", None)
         max_num_seqs = int(getattr(scheduler_cfg, "max_num_seqs", 0) or 0)
@@ -1872,9 +1880,7 @@ class Qwen4ExpForCausalLM(nn.Module, HasInnerState, IsHybrid):
                 "bucket (backbone_rp)",
                 int(size),
             )
-            if int(size) < int(
-                envs.VLLM_TPU_QSA_PREFILL_REPLICATED_TOKEN_SHARD_MIN_TOKENS
-            ):
+            if int(size) < int(VLLM_TPU_QSA_PREFILL_REPLICATED_TOKEN_SHARD_MIN_TOKENS):
                 logger.info_once(
                     "QSA request-sharded decode indexer serving a %d-row "
                     "bucket (backbone_rp)",

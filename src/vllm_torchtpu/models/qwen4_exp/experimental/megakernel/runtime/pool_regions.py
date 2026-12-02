@@ -41,21 +41,19 @@ interpret mode (CPU unit tests); the typed views keep Mosaic's
 
 import math
 
-import math
-
 import jax
 import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
-from vllm import envs  # experimental-env-read: vLLM KV cache layout (HND check)
 
 from vllm_torchtpu.kernels import typed_ldst
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import options as mk_options
 
 
 def is_seq_along_lane_pool() -> bool:
     """True if pool uses the SEQ_ON_LANE
     (nb, heads2, packed_d, pack, page_size) layout."""
-    return envs.VLLM_KV_CACHE_LAYOUT == "HND"  # experimental-env-read: vLLM KV cache layout
+    return mk_options.VLLM_KV_CACHE_LAYOUT == "HND"
 
 
 def _pool_geometry(pool):

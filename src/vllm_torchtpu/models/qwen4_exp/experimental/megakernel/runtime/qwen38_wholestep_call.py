@@ -35,22 +35,55 @@ import jax
 import jax.numpy as jnp
 from jax.sharding import PartitionSpec as P
 
-import os
-
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import envs
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.exec_spec import DebugOptions, ExecSpec, Tiles
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import options as mk_options
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.exec_spec import (
+    DebugOptions,
+    ExecSpec,
+    Tiles,
+)
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models.qwen38_step import (
+    make_flat_segment_step,
+)
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.ops import F32, REC
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models.qwen38_step import make_flat_segment_step
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.qsa_full import KV_NEW
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.qsa_full_c import IR_NEW, KR_NEW, UNION_STATS
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.spec import wholestep_spec
-
-from .qwen38_scatter import scatter_gdn_ckpts_fast
-from .qwen38_segment_call import GDN_META, T_VERIFY, gdn_blocks, ring_depths, segment_tiles
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.qsa_full import (
+    KV_NEW,
+)
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.qsa_full_c import (
+    IR_NEW,
+    KR_NEW,
+    UNION_STATS,
+)
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.spec import (
+    wholestep_spec,
+)
 from vllm_torchtpu.models.qwen4_exp.experimental.pool_layout import main_kv_dcp
 
+from .qwen38_scatter import scatter_gdn_ckpts_fast
+from .qwen38_segment_call import (
+    GDN_META,
+    T_VERIFY,
+    gdn_blocks,
+    ring_depths,
+    segment_tiles,
+)
 from .qwen38_wholestep_cache import QSALayerCache, wholestep_qsa_writes
 from .qwen38_wholestep_inputs import qsa_step_inputs
+
+# Not set by any served agentx config: the reference default.
+VLLM_TPU_MK_DEBUG_SKIP = ""
+VLLM_TPU_MK_GDN_HM = True
+VLLM_TPU_MK_HIER = ""
+VLLM_TPU_MK_RINGS = ""
+VLLM_TPU_MK_SCOPES = 0
+VLLM_TPU_MK_TILES = ""
+VLLM_TPU_MK_VMEM_CUTS = ""
+VLLM_TPU_MK_VMEM_CUT_ROWS = 33
+VLLM_TPU_MK_GDN_STATE_PREFETCH = True
+VLLM_TPU_MK_QSA_EARLY_LOADS = True
+VLLM_TPU_MK_QSA_PAIR_SCORE = True
+VLLM_TPU_MK_QSA_SELECT_NVIS = 0
+VLLM_TPU_MK_QSA_XREQ_STREAM_ROWS = 16
+VLLM_TPU_MK_ROW_BUCKET = False
 
 QSA_TABLES = 3  # per QSA layer: ring ids, main table, compressed table
 # Served indexer options: page tables in HBM with per-layer SMEM windows, one request's
@@ -120,7 +153,7 @@ def union_stats_on() -> bool:
 
 def compressed_dcp() -> bool:
     """VLLM_TPU_QSA_COMPRESSED_DCP under main-KV DCP: compressed keys split like the main KV."""
-    return main_kv_dcp() > 1 and bool(envs.VLLM_TPU_QSA_COMPRESSED_DCP)
+    return main_kv_dcp() > 1 and bool(mk_options.VLLM_TPU_QSA_COMPRESSED_DCP)
 
 
 def indexed_options(B: int | None = None) -> dict:
@@ -130,9 +163,9 @@ def indexed_options(B: int | None = None) -> dict:
         LONG_CONTEXT, shard_index=SHARD_INDEX, union_attn=UNION_ATTN, union_stats=union_stats_on(),
         loop_requests=LOOP_REQUESTS, union_phys=UNION_ATTN and UNION_PHYS, dcp=main_kv_dcp(),
         compressed_dcp=compressed_dcp(),
-        async_dma=envs.VLLM_TPU_MK_QSEL_ASYNC,
-        xreq_prefetch=envs.VLLM_TPU_MK_QSA_XREQ_PREFETCH,
-        select_nvis=envs.VLLM_TPU_MK_QSA_SELECT_NVIS,
+        async_dma=mk_options.VLLM_TPU_MK_QSEL_ASYNC,
+        xreq_prefetch=mk_options.VLLM_TPU_MK_QSA_XREQ_PREFETCH,
+        select_nvis=VLLM_TPU_MK_QSA_SELECT_NVIS,
         manager_pages=KEY_MP,
         key_slots=key_slots_for(B),
         ck_lanes=KEY_LANES,
@@ -146,15 +179,15 @@ def main_call_options() -> dict:
     sharing a KV head), VLLM_TPU_MK_QSA_EARLY_LOADS and VLLM_TPU_MK_QSA_PAIR_SCORE
     (`QSAFullStepBlock`). Empty when all are off, so the spec is unchanged."""
     out: dict = {}
-    if envs.VLLM_TPU_MK_QSA_XMERGE:
+    if mk_options.VLLM_TPU_MK_QSA_XMERGE:
         out["xmerge"] = True
-    if envs.VLLM_TPU_MK_WHOLE_SKIP_IDLE and LOOP_REQUESTS:
+    if mk_options.VLLM_TPU_MK_WHOLE_SKIP_IDLE and LOOP_REQUESTS:
         out["skip_idle"] = True
-    if envs.VLLM_TPU_MK_QSA_UNION_SPLIT > 1 and UNION_ATTN and main_kv_dcp() == 1:
-        out["union_split"] = envs.VLLM_TPU_MK_QSA_UNION_SPLIT
-    if envs.VLLM_TPU_MK_QSA_EARLY_LOADS:
+    if mk_options.VLLM_TPU_MK_QSA_UNION_SPLIT > 1 and UNION_ATTN and main_kv_dcp() == 1:
+        out["union_split"] = mk_options.VLLM_TPU_MK_QSA_UNION_SPLIT
+    if VLLM_TPU_MK_QSA_EARLY_LOADS:
         out["early_loads"] = True
-    if envs.VLLM_TPU_MK_QSA_PAIR_SCORE:
+    if VLLM_TPU_MK_QSA_PAIR_SCORE:
         out["pair_score"] = True
     return out
 
@@ -168,7 +201,7 @@ XREQ_STREAM_DCP_MAX_ROWS = 48
 def expert_slots(g: Any, R: int) -> int:
     """Routed-expert slots per rank: the rank's own `E / R` plus
     VLLM_TPU_MK_EXPERT_COPIES copies of other ranks' experts (0: no copies)."""
-    copies = envs.VLLM_TPU_MK_EXPERT_COPIES
+    copies = mk_options.VLLM_TPU_MK_EXPERT_COPIES
     # default_eplb_cores: copy slot k holds its owner's expert (layer + k) % (E / R),
     # distinct only below E / R copies.
     er = g.E // R
@@ -181,8 +214,8 @@ def xreq_prefetch_for(B: int) -> int:
     (bit 1) on, the union tile stream across requests (bit 0) from
     VLLM_TPU_MK_QSA_XREQ_STREAM_ROWS rows on, up to `XREQ_STREAM_DCP_MAX_ROWS` under main-KV
     DCP (both bits exact)."""
-    x = envs.VLLM_TPU_MK_QSA_XREQ_PREFETCH
-    rows = envs.VLLM_TPU_MK_QSA_XREQ_STREAM_ROWS
+    x = mk_options.VLLM_TPU_MK_QSA_XREQ_PREFETCH
+    rows = VLLM_TPU_MK_QSA_XREQ_STREAM_ROWS
     if not (x & 2 and rows and B >= rows):
         return x
     if main_kv_dcp() > 1 and B > XREQ_STREAM_DCP_MAX_ROWS:
@@ -211,9 +244,16 @@ BUCKET_TUNE: dict[int, dict[str, Any]] = {
 # VLLM_TPU_MK_BUCKET_TUNE_WIDE=1 (default off): rel_fetch at b48/b64 too (the L45 partial-cycle
 # hang is fixed; exos c32 served env: b48 -266/-245, b64 -104/-105 us per call at ctx 20K/50K,
 # output hash identical, ~/q38f/mkc32/mk_c32_budget.md section 8).
-if os.environ.get("VLLM_TPU_MK_BUCKET_TUNE_WIDE", "0") == "1":  # experimental-env-read: MK knob
-    for _b in (48, 64):
-        BUCKET_TUNE.setdefault(_b, {})["rel_fetch"] = True
+_BUCKET_TUNE_WIDE = (48, 64)
+
+
+def bucket_tune(B: int) -> dict[str, Any]:
+    """`BUCKET_TUNE` of row bucket `B`, with VLLM_TPU_MK_BUCKET_TUNE_WIDE's
+    rel_fetch at b48 / b64."""
+    tune = dict(BUCKET_TUNE.get(B, {}))
+    if mk_options.VLLM_TPU_MK_BUCKET_TUNE_WIDE and B in _BUCKET_TUNE_WIDE:
+        tune["rel_fetch"] = True
+    return tune
 
 
 def _tile_value(v: Any) -> Any:
@@ -251,36 +291,36 @@ def wholestep_tiles(B: int, max_groups: int = 0) -> Tiles:
     # in vregs (same-pod A/B j-ed2d3a52: b32 8.42 -> 8.24 ms, b64 14.28 -> 13.99 ms; gdn_rec was
     # 1.7x its VPU floor). Reassociates the f32 sums (`GDNTunables` "approx").
     # VLLM_TPU_MK_GDN_HM=0 restores the whole-state update.
-    if os.environ.get("VLLM_TPU_MK_GDN_HM", "1") not in ("", "0"):  # experimental-env-read: MK knob
+    if VLLM_TPU_MK_GDN_HM:
         t = t.with_blocks({"gdn": {"gdn_head_major": True}})
     # VLLM_TPU_MK_AR_HIER_SMALL: hier=1 up to 8 rows (exact; envs.py).
-    if envs.VLLM_TPU_MK_AR_HIER_SMALL and B <= 8 and t.hier == 2:
+    if mk_options.VLLM_TPU_MK_AR_HIER_SMALL and B <= 8 and t.hier == 2:
         t = dataclasses.replace(t, hier=1)
     # VLLM_TPU_MK_HIER=N (bench sweeps): override the all-reduce hierarchy.
-    hier = os.environ.get("VLLM_TPU_MK_HIER", "")  # experimental-env-read: MK knob
+    hier = VLLM_TPU_MK_HIER
     if hier:
         t = dataclasses.replace(t, hier=int(hier))
     # VLLM_TPU_MK_EXPERT_COPIES: the copies are placed in vector code
     # (`MoETunables.copy_rounds`), not by scalar passes over the hit experts.
-    if envs.VLLM_TPU_MK_EXPERT_COPIES:
+    if mk_options.VLLM_TPU_MK_EXPERT_COPIES:
         t = t.with_blocks({"moe": {"copy_rounds": True}})
     # VLLM_TPU_MK_ROW_BUCKET: each expert's e13 / e2 on its gathered routed rows (PIPE_EP;
     # bitwise vs the dense loop, tests/models/qwen4_exp/experimental/megakernel/test_moe_rowbucket.py). No-op up to 16 rows.
-    if envs.VLLM_TPU_MK_ROW_BUCKET:
+    if VLLM_TPU_MK_ROW_BUCKET:
         t = t.with_blocks({"moe": {"row_bucket": True}})
     # VLLM_TPU_MK_BUCKET_TUNE: per-bucket core / block knobs (BUCKET_TUNE, by row bucket).
-    if envs.VLLM_TPU_MK_BUCKET_TUNE:
-        t = _apply_tile_overrides(t, BUCKET_TUNE.get(B, {}))
+    if mk_options.VLLM_TPU_MK_BUCKET_TUNE:
+        t = _apply_tile_overrides(t, bucket_tune(B))
     t = _vmem_cuts(t, B)
     # VLLM_TPU_MK_TILES="nbd=14,rel_fetch=1,gdn.gdn_bufs=3" (bench sweeps): any core field or
     # `<block>.<field>` tunable.
-    over = os.environ.get("VLLM_TPU_MK_TILES", "")  # experimental-env-read: MK knob
+    over = VLLM_TPU_MK_TILES
     if over:
         t = _apply_tile_overrides(
             t, dict(kv.split("=", 1) for kv in over.split(",") if kv)
         )
     # VLLM_TPU_MK_RINGS=nbe:nbd (bench sweeps): override the ring depths.
-    rings = os.environ.get("VLLM_TPU_MK_RINGS", "")  # experimental-env-read: MK knob
+    rings = VLLM_TPU_MK_RINGS
     if rings:
         nbe, nbd = (int(x) for x in rings.split(":"))
         t = dataclasses.replace(t, nbe=nbe, nbd=nbd)
@@ -297,8 +337,8 @@ def _vmem_cuts(t: Tiles, B: int) -> Tiles:
     [MB, 10240] f32); `lean`: no unused GDN `pg_raw*` staging under the chunk gather
     (`Tiles.lean_scratch`, -0.75 MiB); `vmem64`: Mosaic scoped limit 62 -> 64 MiB (the
     compile still checks the 63.94M device capacity); `ring`: `VMEM_CUT_RINGS`."""
-    cuts = {x for x in os.environ.get("VLLM_TPU_MK_VMEM_CUTS", "").split(",") if x}  # experimental-env-read: MK knob
-    if not cuts or B < int(os.environ.get("VLLM_TPU_MK_VMEM_CUT_ROWS", "33")):  # experimental-env-read: MK knob
+    cuts = {x for x in VLLM_TPU_MK_VMEM_CUTS.split(",") if x}
+    if not cuts or B < VLLM_TPU_MK_VMEM_CUT_ROWS:
         return t
     upd: dict[str, Any] = {}
     if "io" in cuts:
@@ -387,9 +427,9 @@ def build_wholestep_call(
     R = mesh.size
     T = T_VERIFY
     # VLLM_TPU_MK_SCOPES=N: per-phase named scopes in the kernel (profiling only).
-    scopes = int(os.environ.get("VLLM_TPU_MK_SCOPES", "0") or 0)  # experimental-env-read: MK knob
+    scopes = VLLM_TPU_MK_SCOPES
     # VLLM_TPU_MK_DEBUG_SKIP=experts,comm,...: phase ablation (benchmarks only; wrong outputs).
-    skip = frozenset(x for x in os.environ.get("VLLM_TPU_MK_DEBUG_SKIP", "").split(",") if x)  # experimental-env-read: MK knob
+    skip = frozenset(x for x in VLLM_TPU_MK_DEBUG_SKIP.split(",") if x)
     ex = ExecSpec(
         R=R, B=B, T=T, ctx=128, tiles=wholestep_tiles(B, max_groups) if tiles is None else tiles,
         interpret=interpret, debug=DebugOptions(scopes=scopes, skip=skip),
@@ -419,8 +459,8 @@ def build_wholestep_call(
                 **{**indexed_options(B), "xreq_prefetch": xreq_prefetch_for(B)},
                 **main_call_options(),
             ),
-            hc_fp8=envs.VLLM_TPU_MK_HC_FP8,
-            gdn_prefetch=envs.VLLM_TPU_MK_GDN_STATE_PREFETCH,
+            hc_fp8=mk_options.VLLM_TPU_MK_HC_FP8,
+            gdn_prefetch=VLLM_TPU_MK_GDN_STATE_PREFETCH,
             # the main kernel only (a one-layer tail kernel keeps E / R slots)
             expert_slots=expert_slots(g, R) if layers > 1 else 0,
         )

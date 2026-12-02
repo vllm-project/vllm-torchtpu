@@ -13,25 +13,16 @@
 # limitations under the License.
 """Named experimental Qwen3.8-Flash recipes: profile -> {slot: variants by preference}.
 
-Every profile pins every slot of `variants.VARIANTS`. `DEFAULT_PROFILE` is
-the proven-best served recipe (agentx mixed 256K: TP8, EP, MTP K=3, the
-aggregated infx-qwen38-flash-agentx curve); `vllm serve` uses it with no
-extra flags. Pick another with
+Every profile pins every slot of `variants.VARIANTS`. ``agentx-c<N>`` is the
+served agentx mixed 256K point at client concurrency N, with exactly the
+feature values that point serves. `DEFAULT_PROFILE` (c32) applies when the
+config names none. Pick another with
 ``--additional-config '{"model_plan": {"profile": "<name>"}}'``.
 """
 
-DEFAULT_PROFILE = "agentx-mixed-256k"
-
-_MIXED = {
-    "decode_batch": ("large", "small"),
-    "c48_stack": ("off",),
-    "pool_budget": ("fixed_61g", "auto"),
-}
+DEFAULT_PROFILE = "agentx-c32"
 
 PROFILES: dict[str, dict[str, tuple[str, ...]]] = {
-    "agentx-mixed-256k": dict(_MIXED),
-    # The c48 point of the same curve: stack B (DCP sub-features, PLE host
-    # overlap) on top of the large-batch stack; nothing in the config tells
-    # c48 from c32 (both max_num_seqs 32), so it is a profile.
-    "agentx-c48": {**_MIXED, "c48_stack": ("on",)},
+    f"agentx-{point}": {"agentx_point": (point,)}
+    for point in ("c1", "c4", "c8", "c16", "c32", "c48")
 }

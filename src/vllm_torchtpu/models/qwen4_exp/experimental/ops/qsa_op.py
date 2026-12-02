@@ -23,7 +23,6 @@ from collections.abc import Callable
 import torch
 from torch_tpu._internal import pallas
 
-from .. import envs
 from ..kernels.pooled_qsa import (
     pooled_qsa_rows_step,
     pooled_qsa_select_step,
@@ -52,6 +51,7 @@ _OPTIONS = {
     "QSA_DCP_QGATE_PAIR_MAJOR": False,
     # Split the token-sharded compressed-DCP merge over the ranks.
     "QSA_DCP_SHARD_MERGE": False,
+    "VLLM_TPU_QSA_DCP_PACK_LISTS": False,
 }
 
 
@@ -1443,7 +1443,7 @@ def _gathered_lists(vals, pos, group, size, tokens):
         return g.reshape(size, -1, k)[:, :tokens]
 
     if (
-        envs.VLLM_TPU_QSA_DCP_PACK_LISTS
+        _OPTIONS["VLLM_TPU_QSA_DCP_PACK_LISTS"]
         and vals.dtype == torch.float32
         and pos.dtype == torch.int32
     ):

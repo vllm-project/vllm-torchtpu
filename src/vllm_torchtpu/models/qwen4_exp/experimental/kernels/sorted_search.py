@@ -32,10 +32,23 @@ it; above ``MAX_MASK_ELEMENTS`` the search is kept.
 
 import jax.numpy as jnp
 
-from vllm_torchtpu.models.qwen4_exp.experimental import envs
-
 # Largest [queries, boundaries] mask (8192 rows x 512 boundaries).
 MAX_MASK_ELEMENTS = 1 << 22
+
+
+# Per-setup options: the model plan's values (plan.KERNEL_OPTIONS),
+# pushed through `configure`; the reference defaults until then.
+_OPTIONS = {
+    "VLLM_TPU_SORTED_SEARCH_MASK": False,
+}
+
+
+def configure(**options) -> None:
+    """Set this module's per-setup options (keys of ``_OPTIONS``)."""
+    unknown = set(options) - set(_OPTIONS)
+    if unknown:
+        raise ValueError(f"unknown options: {sorted(unknown)}")
+    _OPTIONS.update(options)
 
 
 def searchsorted(boundaries, x, side="left"):
@@ -43,7 +56,7 @@ def searchsorted(boundaries, x, side="left"):
     if side not in ("left", "right"):
         raise ValueError(f"side must be 'left' or 'right', got {side!r}")
     if (
-        not envs.VLLM_TPU_SORTED_SEARCH_MASK
+        not _OPTIONS["VLLM_TPU_SORTED_SEARCH_MASK"]
         or boundaries.ndim != 1
         or not jnp.issubdtype(boundaries.dtype, jnp.integer)
         or not jnp.issubdtype(jnp.asarray(x).dtype, jnp.integer)

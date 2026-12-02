@@ -85,7 +85,6 @@ from jax.experimental.pallas import tpu as pltpu
 from jax.sharding import PartitionSpec
 from torch_tpu._internal.pallas import jax_op
 
-import vllm_torchtpu.envs as shared_envs  # experimental-env-read: shared switches
 from vllm_torchtpu.distributed.ep_mesh import EP_AXIS_NAME, build_ep_mesh, ep_mesh_index
 from vllm_torchtpu.layers.adapter import moe_routing, token_padding
 from vllm_torchtpu.layers.adapter.linear_common import _quantized_matmul_jax
@@ -95,7 +94,7 @@ from vllm_torchtpu.layers.core.fused_moe_gmm import (
 )
 from vllm_torchtpu.logger import init_logger
 
-from . import envs
+from . import plan
 from .kernels.fused_moe_decode import fused_moe_decode as _kernel_body
 from .kernels.fused_moe_decode import plan_weight_ring, vmem_bytes
 from .kernels.fused_moe_decode.kernel import (
@@ -103,6 +102,10 @@ from .kernels.fused_moe_decode.kernel import (
     ar2d_applies,
     routed_tile_rows,
 )
+
+# Not set by any served agentx config: the reference default.
+FUSED_MOE_DECODE_KERNEL_AR2D_MIN_TOKENS = 0
+FUSED_MOE_DECODE_KERNEL_ROUTED_MIN_TOKENS = 0
 
 logger = init_logger(__name__)
 
@@ -368,10 +371,10 @@ def _build_op(
     routed_scale: float = 1.0,
     padding_mask: bool = False,
 ):
-    fold = envs.FUSED_MOE_DECODE_KERNEL_FOLD
-    routed_min = envs.FUSED_MOE_DECODE_KERNEL_ROUTED_MIN_TOKENS
-    ar2d_min = envs.FUSED_MOE_DECODE_KERNEL_AR2D_MIN_TOKENS
-    exact_width = envs.FUSED_MOE_DECODE_EXACT_WIDTH
+    fold = plan.value("FUSED_MOE_DECODE_KERNEL_FOLD")
+    routed_min = FUSED_MOE_DECODE_KERNEL_ROUTED_MIN_TOKENS
+    ar2d_min = FUSED_MOE_DECODE_KERNEL_AR2D_MIN_TOKENS
+    exact_width = plan.value("FUSED_MOE_DECODE_EXACT_WIDTH")
     key = (
         id(mesh),
         n_ranks,
@@ -719,10 +722,10 @@ def _check_vmem(max_tokens: int, layer, i_s: int, n_ranks: int) -> None:
     e, h, two_i = layer.w13_weight.shape
     weight_dtype = jnp.dtype(str(layer.w13_weight.dtype).removeprefix("torch."))
     m = max_tokens + (-max_tokens) % 16
-    routed_min = envs.FUSED_MOE_DECODE_KERNEL_ROUTED_MIN_TOKENS
+    routed_min = FUSED_MOE_DECODE_KERNEL_ROUTED_MIN_TOKENS
     routed = (
         (ROUTED_BLOCK, routed_tile_rows(m))
-        if envs.FUSED_MOE_DECODE_KERNEL_FOLD != "off" and 0 < routed_min <= m
+        if plan.value("FUSED_MOE_DECODE_KERNEL_FOLD") != "off" and 0 < routed_min <= m
         else None
     )
     need = vmem_bytes(
@@ -734,7 +737,7 @@ def _check_vmem(max_tokens: int, layer, i_s: int, n_ranks: int) -> None:
         n_ranks,
         weight_dtype,
         routed=routed,
-        ar2d_min_tokens=envs.FUSED_MOE_DECODE_KERNEL_AR2D_MIN_TOKENS,
+        ar2d_min_tokens=FUSED_MOE_DECODE_KERNEL_AR2D_MIN_TOKENS,
     )
     have = pltpu.get_tpu_info().vmem_capacity_bytes
     if need > have:
@@ -768,10 +771,10 @@ def _check_same_arming_on_every_rank(signature: tuple, what: str) -> None:
 
 def _padding_mask_declined() -> str | None:
     """Why FUSED_MOE_DECODE_KERNEL_PADDING_MASK cannot apply, or None."""
-    if envs.FUSED_MOE_DECODE_KERNEL_FOLD == "off":
+    if plan.value("FUSED_MOE_DECODE_KERNEL_FOLD") == "off":
         return "needs FUSED_MOE_DECODE_KERNEL_FOLD"
     if (
-        not shared_envs.TPU_MOE_SKIP_PADDED_TOKENS  # experimental-env-read: shared
+        not plan.value("TPU_MOE_SKIP_PADDED_TOKENS")
         or token_padding._padding_state is None
     ):
         return "needs TPU_MOE_SKIP_PADDED_TOKENS=1 (the real-row count is its mask's)"
@@ -795,7 +798,7 @@ def arm_model(
 
     Call once per loaded model, after its weights have their final layout.
     Collective over the EP group when EP is on: every rank must call it."""
-    if not shared_envs.FUSED_MOE_DECODE_KERNEL:  # experimental-env-read: shared switch
+    if not plan.value("FUSED_MOE_DECODE_KERNEL"):
         # The served reference's switch: unset, no layer is armed.
         return 0
     from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
@@ -811,13 +814,13 @@ def arm_model(
     n_ranks = mesh.shape[EP_AXIS_NAME] if mesh is not None else 0
     global _RANK_BUFFER, _RANK_BUFFER_START, _RANK_BUFFER_INDEX
     max_tokens = MAX_TOKENS
-    plan = []
+    arms = []
     rejected: dict[str, int] = {}
     for runner in runners if mesh is not None else ():
         why: list = []
         admitted = _admit(runner, n_ranks, why)
         if admitted is not None:
-            plan.append((runner, *admitted))
+            arms.append((runner, *admitted))
         else:
             reason = "; ".join(why)
             rejected[reason] = rejected.get(reason, 0) + 1
@@ -837,11 +840,11 @@ def arm_model(
         n_ranks,
         tuple(
             (getattr(r, "layer_name", "?"), ep, shared[4] is not None, scale)
-            for r, shared, ep, scale in plan
+            for r, shared, ep, scale in arms
         ),
     )
     _check_same_arming_on_every_rank(signature, what)
-    if padding_mask and plan:
+    if padding_mask and arms:
         declined = _padding_mask_declined()
         if declined is not None:
             logger.info(
@@ -851,7 +854,7 @@ def arm_model(
             )
             padding_mask = False
     armed = 0
-    for runner, shared, expert_parallel, routed_scale in plan:
+    for runner, shared, expert_parallel, routed_scale in arms:
         layer = runner.routed_experts
         w13_weight = cast(torch.Tensor, layer.w13_weight)
         _check_vmem(max_tokens, layer, shared[2].shape[0], n_ranks)

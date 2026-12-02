@@ -19,33 +19,45 @@
 
 import functools
 import math
-import os
 
 import jax
 import jax.numpy as jnp
-
-from vllm_torchtpu.models.qwen4_exp.experimental.kernels import sorted_search
 from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-from vllm_torchtpu.models.qwen4_exp.experimental import envs
+from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.models.qwen4_exp.experimental.kernels import sorted_search
 from vllm_torchtpu.models.qwen4_exp.experimental.kernels.batched_rpa import utils
-from vllm_torchtpu.models.qwen4_exp.experimental.kernels.prefill_tiles import PAIRED_PAGE_VMEM_MIB
+from vllm_torchtpu.models.qwen4_exp.experimental.kernels.prefill_tiles import (
+    PAIRED_PAGE_VMEM_MIB,
+)
 from vllm_torchtpu.models.qwen4_exp.experimental.kernels.rounding import bf16
 from vllm_torchtpu.models.qwen4_exp.experimental.kernels.row_segments import (
     align_row_blocks,
     copy_row_segments,
 )
-from vllm_torchtpu.logger import init_logger
+
+# Not set by any served agentx config: the reference default.
+VLLM_TPU_QSA_PREFILL_BF16_MXU = False
+VLLM_TPU_QSA_PREFILL_BITSET_KERNEL = True
 
 
 # Served-setup options, set by the model plan through `configure` (defaults:
 # the reference env defaults).
 _OPTIONS = {
-    "VLLM_TPU_QSA_PREFILL_BITSET_OWNED": envs.environment_variables["VLLM_TPU_QSA_PREFILL_BITSET_OWNED"](),
-    "VLLM_TPU_QSA_PREFILL_LEAN": envs.environment_variables["VLLM_TPU_QSA_PREFILL_LEAN"](),
-    "VLLM_TPU_QSA_PREFILL_LIVE_MASK_PADDED": envs.environment_variables["VLLM_TPU_QSA_PREFILL_LIVE_MASK_PADDED"](),
+    "VLLM_TPU_QSA_PREFILL_BITSET_OWNED": False,
+    "VLLM_TPU_QSA_PREFILL_LEAN": False,
+    "VLLM_TPU_QSA_PREFILL_LIVE_MASK_PADDED": False,
+    "VLLM_TPU_QSA_PREFILL_ALIGN_DMA": False,
+    "VLLM_TPU_QSA_PREFILL_ALIGN_GATHER": False,
+    "VLLM_TPU_QSA_PREFILL_BITSET_RANGED": False,
+    "VLLM_TPU_QSA_PREFILL_LANE_SUM": '',
+    "VLLM_TPU_QSA_PREFILL_LAZY_SOFTMAX": '',
+    "VLLM_TPU_QSA_PREFILL_LEAN_WRAPPER": False,
+    "VLLM_TPU_QSA_PREFILL_PAGE_COPIES": False,
+    "VLLM_TPU_QSA_PREFILL_PREFIX_PAGES": False,
+    "VLLM_TPU_QSA_PREFILL_VPU": '',
 }
 
 
@@ -83,7 +95,7 @@ VPU_ROW_GROUP = 16
 
 def vpu_features():
     """Features of the reduced-VPU inner loop requested by the environment."""
-    raw = envs.VLLM_TPU_QSA_PREFILL_VPU
+    raw = _OPTIONS["VLLM_TPU_QSA_PREFILL_VPU"]
     if raw in ("", "0"):
         return ()
     if raw in VPU_PRESETS:
@@ -103,7 +115,7 @@ LAZY_SOFTMAX_TOKENS = ("nobranch", "noguard", "nostabmax")
 
 def lazy_softmax_features():
     """VLLM_TPU_QSA_PREFILL_LAZY_SOFTMAX as a feature tuple; () when off."""
-    raw = envs.VLLM_TPU_QSA_PREFILL_LAZY_SOFTMAX
+    raw = _OPTIONS["VLLM_TPU_QSA_PREFILL_LAZY_SOFTMAX"]
     if raw in ("", "0"):
         return ()
     names = {name.strip() for name in raw.split(",") if name.strip()} - {"1"}
@@ -230,7 +242,7 @@ def bound_stabilizer(query, *, k_scale, bound):
 
 def lane_sum_features():
     """VLLM_TPU_QSA_PREFILL_LANE_SUM as a feature tuple; () when off."""
-    raw = envs.VLLM_TPU_QSA_PREFILL_LANE_SUM
+    raw = _OPTIONS["VLLM_TPU_QSA_PREFILL_LANE_SUM"]
     if raw in ("", "0"):
         return ()
     names = {name.strip() for name in raw.split(",") if name.strip()} - {"1"}
@@ -259,7 +271,7 @@ def bound_kernel_eligible(*, ratio, query_block, query_tile, kv_tile, dcp, cache
         return False
     query_tile = query_tile or default_query_tile(query_block)
     bf16_mxu = (
-        envs.VLLM_TPU_QSA_PREFILL_BF16_MXU
+        VLLM_TPU_QSA_PREFILL_BF16_MXU
         and query_tile % 16 == 0
         and cache_dtype in (jnp.float8_e4m3fn, jnp.bfloat16)
     )
@@ -522,7 +534,7 @@ def _selection_bitset(
     first = lowest // 8
     end = jnp.where(highest >= 0, highest // 8 + 1, 0)
     if ranged is None:
-        ranged = envs.VLLM_TPU_QSA_PREFILL_BITSET_RANGED
+        ranged = _OPTIONS["VLLM_TPU_QSA_PREFILL_BITSET_RANGED"]
     groups_per_block = words // 8
     if ranged and words % 8 == 0 and (
         2 * nblocks * groups_per_block * 4 <= RANGED_BITSET_SMEM_BYTES
@@ -1609,7 +1621,7 @@ def block_sparse_gqa_prefill(
     # A precomputed bitset (the union walk's shared fallback) is laid out over
     # the whole table: no prefix dispatch.
     if (
-        not envs.VLLM_TPU_QSA_PREFILL_PREFIX_PAGES
+        not _OPTIONS["VLLM_TPU_QSA_PREFILL_PREFIX_PAGES"]
         or dcp_rank is not None
         or block_bits is not None
     ):
@@ -1768,10 +1780,10 @@ def _block_sparse_gqa_prefill(
     # which visits only the chunks holding each word group
     # (bit-identical; the metadata outside the KV loop drops from about 1.5
     # to 0.6 ms per 8K-row call at 76K context).
-    lean_wrapper = dcp and envs.VLLM_TPU_QSA_PREFILL_LEAN_WRAPPER
+    lean_wrapper = dcp and _OPTIONS["VLLM_TPU_QSA_PREFILL_LEAN_WRAPPER"]
     owned_kernel = dcp and (_OPTIONS["VLLM_TPU_QSA_PREFILL_BITSET_OWNED"] or lean_wrapper)
     if block_bits is not None:
-        if dcp or parts != 1 or not envs.VLLM_TPU_QSA_PREFILL_BITSET_KERNEL:
+        if dcp or parts != 1 or not VLLM_TPU_QSA_PREFILL_BITSET_KERNEL:
             raise ValueError(
                 "a precomputed bitset needs one 256-row part, no DCP and the bitset kernel"
             )
@@ -1779,9 +1791,9 @@ def _block_sparse_gqa_prefill(
             raise ValueError(
                 f"block_bits {block_bits.shape} != {(nblocks, words, part_width)}"
             )
-    if envs.VLLM_TPU_QSA_PREFILL_BITSET_KERNEL and block_bits is not None:
+    if VLLM_TPU_QSA_PREFILL_BITSET_KERNEL and block_bits is not None:
         block_bits_native = block_bits
-    elif envs.VLLM_TPU_QSA_PREFILL_BITSET_KERNEL:
+    elif VLLM_TPU_QSA_PREFILL_BITSET_KERNEL:
         block_bits_native = _selection_bitset(
             blocks,
             lengths,
@@ -1865,7 +1877,7 @@ def _block_sparse_gqa_prefill(
         active_tiles = _compact_active(active)
         active_counts = jnp.sum(active, axis=1, dtype=jnp.int32)
         table = page_table.reshape(nblocks, query_block, -1)[:, 0]
-    if parts > 1 and not envs.VLLM_TPU_QSA_PREFILL_BITSET_KERNEL:
+    if parts > 1 and not VLLM_TPU_QSA_PREFILL_BITSET_KERNEL:
         block_bits_native = (
             block_bits_native.reshape(nblocks, words, parts, part_width)
             .transpose(0, 2, 1, 3)
@@ -1900,7 +1912,7 @@ def _block_sparse_gqa_prefill(
             "(VLLM_TPU_QSA_PREFILL_VPU=%s)",
             ",".join(vpu),
             query_tile,
-            envs.VLLM_TPU_QSA_PREFILL_VPU,
+            _OPTIONS["VLLM_TPU_QSA_PREFILL_VPU"],
         )
         live_lengths = jnp.where(lengths > 0, lengths, jnp.iinfo(jnp.int32).max)
         min_lengths = jnp.min(
@@ -1908,7 +1920,7 @@ def _block_sparse_gqa_prefill(
         ).astype(jnp.int32)
     # VLLM_TPU_QSA_PREFILL_PAGE_COPIES needs KV tiles and pages that nest.
     page_copies = (
-        envs.VLLM_TPU_QSA_PREFILL_PAGE_COPIES
+        _OPTIONS["VLLM_TPU_QSA_PREFILL_PAGE_COPIES"]
         and physical_page_size % (ratio * 32) == 0
         and (kv_tile % physical_page_size == 0 or physical_page_size % kv_tile == 0)
     )
@@ -1921,7 +1933,7 @@ def _block_sparse_gqa_prefill(
         )
     bf16_mxu = (
         not vpu
-        and envs.VLLM_TPU_QSA_PREFILL_BF16_MXU
+        and VLLM_TPU_QSA_PREFILL_BF16_MXU
         and bf16_io
         and query_tile % 16 == 0
         and cache.dtype in (jnp.float8_e4m3fn, jnp.bfloat16)
@@ -1950,7 +1962,7 @@ def _block_sparse_gqa_prefill(
             "QSA sparse DCP prefill lane-partial masses on: %s "
             "(VLLM_TPU_QSA_PREFILL_LANE_SUM=%s)",
             ",".join(lane_sum),
-            envs.VLLM_TPU_QSA_PREFILL_LANE_SUM,
+            _OPTIONS["VLLM_TPU_QSA_PREFILL_LANE_SUM"],
         )
     use_bound = bool(bound_stab and (lane_sum or vpu) and key_norm_bound is not None)
     if use_bound:
@@ -1967,7 +1979,7 @@ def _block_sparse_gqa_prefill(
             "QSA sparse DCP prefill lazy softmax on: %s "
             "(VLLM_TPU_QSA_PREFILL_LAZY_SOFTMAX=%s)",
             ",".join(lazy),
-            envs.VLLM_TPU_QSA_PREFILL_LAZY_SOFTMAX,
+            _OPTIONS["VLLM_TPU_QSA_PREFILL_LAZY_SOFTMAX"],
         )
     # VPU path with qkfirst: overlap each KV tile's first QK with the previous
     # tile's last unit (see _kernel's carry).
@@ -2294,8 +2306,8 @@ def block_sparse_gqa_attention(
         valid = jnp.arange(len(query)) < starts[-1]
         slots = jnp.where(valid, offsets[req] + positions, max_tokens)
 
-        dma = envs.VLLM_TPU_QSA_PREFILL_ALIGN_DMA
-        if dma or envs.VLLM_TPU_QSA_PREFILL_ALIGN_GATHER:
+        dma = _OPTIONS["VLLM_TPU_QSA_PREFILL_ALIGN_DMA"]
+        if dma or _OPTIONS["VLLM_TPU_QSA_PREFILL_ALIGN_GATHER"]:
             first, count = _aligned_block_sources(
                 starts, offsets, real, len(query), query_block, max_tokens
             )
@@ -2316,7 +2328,7 @@ def block_sparse_gqa_attention(
                 return align_row_blocks(
                     array, first, count, block=query_block, fill=fill
                 )
-            if envs.VLLM_TPU_QSA_PREFILL_ALIGN_GATHER:
+            if _OPTIONS["VLLM_TPU_QSA_PREFILL_ALIGN_GATHER"]:
                 return _gather_aligned_blocks(array, first, count, query_block, fill)
             return jnp.full(shape, fill, array.dtype).at[slots].set(array, mode="drop")
 

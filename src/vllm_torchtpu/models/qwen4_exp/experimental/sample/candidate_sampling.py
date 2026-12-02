@@ -48,8 +48,8 @@ from jax.sharding import PartitionSpec
 from torch_tpu._internal import pallas
 
 from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.models.qwen4_exp.experimental import envs
 
+from .. import plan
 from ..kernels.candidate_sampling import candidate_verify
 
 logger = init_logger(__name__)
@@ -106,7 +106,7 @@ def candidate_verify_op(vocab_size: int, synthetic: bool):
     ([1, ...]); returns its six outputs with that axis kept. Callable inside a
     compiled region."""
     mesh = get_tp_mesh()
-    oneshot = envs.VLLM_TPU_CANDIDATE_ONESHOT_GATHER
+    oneshot = plan.value("VLLM_TPU_CANDIDATE_ONESHOT_GATHER")
     run = functools.partial(
         candidate_verify,
         mesh=mesh,

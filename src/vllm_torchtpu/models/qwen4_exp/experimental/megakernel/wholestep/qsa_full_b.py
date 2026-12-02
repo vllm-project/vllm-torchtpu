@@ -33,7 +33,6 @@ see DESIGN.md). Groups completed during this step are stage C.
 from __future__ import annotations
 
 import functools
-import os
 from typing import Any
 
 import jax
@@ -41,6 +40,7 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from .. import options as mk_options
 from ..blocks.qsa_attn.block import MICRO, attend_row
 from ..exec_spec import ExecSpec
 from ..ops import BF16, F32, I32, rnd
@@ -60,7 +60,11 @@ DBG_IQ = (
 )
 DBG_IDS = "qsa_dbg_ids"
 UNION_SLOTS = 3  # attention ring slots with `union_attn`
-NVIS_DIGIT = int(os.environ.get("VLLM_TPU_MK_QSA_NVIS_DIGIT", "3"))  # experimental-env-read: MK knob; bits per bisection pass
+# Not set by any served agentx config: the reference defaults.
+NVIS_DIGIT = 3  # VLLM_TPU_MK_QSA_NVIS_DIGIT: bits per bisection pass
+VLLM_TPU_MK_QSA_NVIS_PARTS = "tcu"
+VLLM_TPU_MK_QSA_NVIS_CUT = 16384
+VLLM_TPU_MK_QSA_THR_EXIT = "19,2"
 # Timing-only attribution arm of the key stream (tests/models/qwen4_exp/experimental/megakernel/tpu_bench_wholestep_call.py
 # `--score-arm`; wrong scores): "dma" keeps the copies and waits and stores zero scores,
 # "compute" skips the copies and waits and scores the stale ring. Read at trace time.
@@ -269,7 +273,7 @@ class QSAFullIndexedBlock(QSAFullBlock):
         self.select_nvis_union = self.select_nvis and int(select_nvis) >= 2 and union_attn
         # Parts (VLLM_TPU_MK_QSA_NVIS_PARTS, measurement only): t = thresholds, c = row
         # compaction, u = union compaction.
-        parts = os.environ.get("VLLM_TPU_MK_QSA_NVIS_PARTS", "tcu")  # experimental-env-read: MK knob
+        parts = VLLM_TPU_MK_QSA_NVIS_PARTS
         self.nvis_thr = self.select_nvis and "t" in parts
         self.nvis_cmp = self.select_nvis and "c" in parts
         self.select_nvis_union = self.select_nvis_union and "u" in parts
@@ -277,8 +281,8 @@ class QSAFullIndexedBlock(QSAFullBlock):
         # thresholds / compaction only up to VLLM_TPU_MK_QSA_NVIS_CUT groups (past it the
         # chunk loops cost more than the static full scan: exos ctx 100K), the ranged union
         # up to VLLM_TPU_MK_QSA_NVIS_UCUT; larger requests take the original path.
-        self.nvis_cut = int(os.environ.get("VLLM_TPU_MK_QSA_NVIS_CUT", "16384"))  # experimental-env-read: MK knob
-        self.nvis_ucut = int(os.environ.get("VLLM_TPU_MK_QSA_NVIS_UCUT", str(max_groups)))  # experimental-env-read: MK knob
+        self.nvis_cut = VLLM_TPU_MK_QSA_NVIS_CUT
+        self.nvis_ucut = max_groups  # VLLM_TPU_MK_QSA_NVIS_UCUT (unset: max_groups)
         # 3: also the bisection `NVIS_DIGIT` bits per pass (fewer dependent count passes).
         self.nvis_digit = NVIS_DIGIT if self.select_nvis and int(select_nvis) >= 3 else 1
         self.nvis_rows = tuple(int(x) for x in nvis_rows)
@@ -289,10 +293,10 @@ class QSAFullIndexedBlock(QSAFullBlock):
         # thresholds and the row compaction (r). "1" = "ter2" (exos c16 mix best; three
         # tiers' static copies slowed every rank's select at b16); letters pick parts.
         # VLLM_TPU_MK_QSA_THR_EXIT = "bit,every": first while-loop bit, passes per trip.
-        fast = os.environ.get("VLLM_TPU_MK_QSA_THR_FAST", "0")  # experimental-env-read: MK knob
+        fast = mk_options.VLLM_TPU_MK_QSA_THR_FAST
         fast = "ter2" if fast == "1" else "" if fast == "0" else fast
         ex_bit, ex_every = (int(x) for x in
-                            os.environ.get("VLLM_TPU_MK_QSA_THR_EXIT", "19,2").split(","))  # experimental-env-read: MK knob
+                            VLLM_TPU_MK_QSA_THR_EXIT.split(","))
         self.thr_kw = dict(tie_skip="t" in fast,
                            early_exit=(ex_bit, ex_every) if "e" in fast else ())
         # Tiers for the thresholds (h) / the compaction (c) / both (r); "2": tiers S/2, S only

@@ -39,7 +39,6 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.models.qwen4_exp.experimental import envs
 from vllm_torchtpu.models.qwen4_exp.experimental.kernels.gdn_v3 import (
     compute_conv1d,
     compute_gdn,
@@ -55,10 +54,19 @@ from vllm_torchtpu.models.qwen4_exp.experimental.kernels.gdn_v3.input_layout imp
     Conv1DInput,
 )
 
+# Not set by any served agentx config: the reference default.
+VLLM_TPU_GDN_MIXED_TILE_POW2 = False
+VLLM_TPU_GDN_V3_WINDOW_VERIFY = False
+
 # Served-setup options, set by the model plan through `configure` (defaults:
 # the reference env defaults).
 _OPTIONS = {
-    "TPU_GDN_CHUNK_PAIR": envs.environment_variables["TPU_GDN_CHUNK_PAIR"](),
+    "TPU_GDN_CHUNK_PAIR": False,
+    "TPU_ENABLE_GDN_DYNAMIC_TILING": False,
+    "TPU_GDN_KERNEL_ZERO_OUT": False,
+    "TPU_GDN_RAW_BA": False,
+    "TPU_GDN_RAW_QKV": False,
+    "VLLM_TPU_GDN_V3_SINGLE_LAUNCH": False,
 }
 
 
@@ -916,9 +924,9 @@ def fused_conv1d_gdn(
         align = raw_row_align(x)
         return x.ndim == 2 and align > 0 and x.shape[0] % align == 0
 
-    use_raw_qkv = envs.TPU_GDN_RAW_QKV and not prepared_qkv and raw_eligible(qkv)
+    use_raw_qkv = _OPTIONS["TPU_GDN_RAW_QKV"] and not prepared_qkv and raw_eligible(qkv)
     use_raw_ba = (
-        envs.TPU_GDN_RAW_BA
+        _OPTIONS["TPU_GDN_RAW_BA"]
         and not is_kda
         and raw_eligible(b)
         and raw_eligible(a)
@@ -926,7 +934,7 @@ def fused_conv1d_gdn(
         and raw_row_align(b) == raw_row_align(a)
     )
     use_kernel_zero_out = (
-        envs.TPU_GDN_KERNEL_ZERO_OUT and zero_initialize_out and not prefill_only
+        _OPTIONS["TPU_GDN_KERNEL_ZERO_OUT"] and zero_initialize_out and not prefill_only
     )
     if use_raw_qkv or use_raw_ba or use_kernel_zero_out:
         _key = (use_raw_qkv, use_raw_ba, use_kernel_zero_out, qkv.shape[0])
@@ -998,7 +1006,7 @@ def fused_conv1d_gdn(
     padded_batch_size = pl.cdiv(batch_size, packing) * packing
     decode_tile_size = min(decode_tile_size, batch_size)
     mixed_tile_size = min(mixed_tile_size, batch_size)
-    if envs.VLLM_TPU_GDN_MIXED_TILE_POW2 and mixed_tile_size > 1:
+    if VLLM_TPU_GDN_MIXED_TILE_POW2 and mixed_tile_size > 1:
         # Round the static clip down to a power of two so a non-power-of-two
         # token bucket (24, 40 rows) stays divisible by the triangular
         # solver's block size (port of PR #2821 ece3d83b5 / PR #2438).
@@ -1009,7 +1017,7 @@ def fused_conv1d_gdn(
     decode_vmem_limit_bytes = config.GDNConfig.get_vmem_limit_bytes(window_size)
 
     # KDA stays on static tiles until the VMEM estimate models its gate.
-    if envs.TPU_ENABLE_GDN_DYNAMIC_TILING and not is_kda:
+    if _OPTIONS["TPU_ENABLE_GDN_DYNAMIC_TILING"] and not is_kda:
         decode_tile_size, mixed_tile_size = tiling.get_tile_sizes(
             batch_size=batch_size,
             num_seqs=num_seqs,
@@ -1178,7 +1186,7 @@ def fused_conv1d_gdn(
             zero_out_from=zero_out_from,
         )
         if (
-            envs.VLLM_TPU_GDN_V3_WINDOW_VERIFY
+            VLLM_TPU_GDN_V3_WINDOW_VERIFY
             and pooled
             and mode == config.GDNMode.BATCHED
             and window_size > 1
@@ -1338,7 +1346,7 @@ def fused_conv1d_gdn(
 
     if (
         pooled
-        and envs.VLLM_TPU_GDN_V3_SINGLE_LAUNCH
+        and _OPTIONS["VLLM_TPU_GDN_V3_SINGLE_LAUNCH"]
         and not (prefill_only or batched_only)
         and batch_size <= _SINGLE_LAUNCH_MAX_ROWS
     ):

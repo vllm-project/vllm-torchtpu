@@ -62,13 +62,13 @@ from vllm.models.qwen4_exp.common.ngram_embedding import (
 )
 from vllm.models.qwen4_exp.common.ple import PLEVocabParallelEmbedding
 
-from vllm_torchtpu.models.qwen4_exp.experimental import envs
 from vllm_torchtpu.models.qwen4_exp.experimental.kernels.ple import SELECT_MAX_REQUESTS
 
 try:
     from transformers import Qwen4ExpTextConfig
 except ImportError:
     from vllm.transformers_utils.configs.qwen4_exp import Qwen4ExpTextConfig
+from . import plan
 
 _MASK64 = (1 << 64) - 1
 _MAX_INT64 = (1 << 63) - 1
@@ -671,7 +671,7 @@ class Qwen4ExpPLELayer(nn.Module):
         )
         # VLLM_TPU_PLE_FUSED_GATE: the gate dot as one Pallas kernel (TPU only).
         self.gate_dot = None
-        if envs.VLLM_TPU_PLE_FUSED_GATE:
+        if plan.value("VLLM_TPU_PLE_FUSED_GATE"):
             from vllm_torchtpu.models.qwen4_exp.experimental.ops.ple_op import (
                 build_normalized_gate_dot_dispatch,
             )

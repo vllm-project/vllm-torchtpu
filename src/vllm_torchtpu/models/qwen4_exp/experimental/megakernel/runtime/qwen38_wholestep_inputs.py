@@ -38,9 +38,13 @@ from typing import Any
 
 import jax.numpy as jnp
 
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import envs
-from vllm_torchtpu.models.qwen4_exp.experimental.kernels.pooled_qsa import compressed_kernel_pages
-from vllm_torchtpu.models.qwen4_exp.experimental.kernels.qsa_state import read_ring_and_tags
+from vllm_torchtpu.models.qwen4_exp.experimental.kernels.pooled_qsa import (
+    compressed_kernel_pages,
+)
+from vllm_torchtpu.models.qwen4_exp.experimental.kernels.qsa_state import (
+    read_ring_and_tags,
+)
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import options as mk_options
 
 RING_ROWS = 8  # newest positions kept per request (lane = position % 8), >= ratio
 IDX_DIM = 128
@@ -166,7 +170,7 @@ def qsa_step_inputs(
     # 4). Addressed by `pooled_qsa.compressed_kernel_pages`, the stock selection's own
     # mapping.
     lp = pool.shape[1] // 128
-    if envs.VLLM_TPU_MK_WHOLE_BATCHED_INPUTS:
+    if mk_options.VLLM_TPU_MK_WHOLE_BATCHED_INPUTS:
         mtab, cktab, ring, ring_raw = _layer_batched_tables(
             pool, tables, slots, live, ctx, n_req, nreq, pages_per_seq, n_ck, lp
         )

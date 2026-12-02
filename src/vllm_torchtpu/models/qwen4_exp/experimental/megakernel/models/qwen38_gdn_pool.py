@@ -39,15 +39,14 @@ holding every request's state (NS * 384 KiB f32: 12 MiB at 128 rows). Same value
 from __future__ import annotations
 
 import dataclasses
-import os
 from typing import Any
 
 import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-from ..exec_spec import ExecSpec
 from ..blocks.gdn.params import GDNParams
+from ..exec_spec import ExecSpec
 from ..ops import BF16, F32, I32, REC, rup
 from ..pool.config import cache_exec
 from ..spec import ExtraInput, ScratchReq, StateDecl
@@ -64,7 +63,7 @@ CONV_ROWS = 16  # pool rows holding the conv history (rounded to a power of two)
 
 # "auto": chunk gather on chunked verify buckets above 32 rows; "1": every chunked
 # verify bucket; "0": off (states staged in `pg_rec`).
-CHUNK_GATHER = os.environ.get("VLLM_TPU_MK_GDN_CHUNK_GATHER", "auto")  # experimental-env-read: MK knob
+CHUNK_GATHER = "auto"  # VLLM_TPU_MK_GDN_CHUNK_GATHER: not set by any served config
 CHUNK_GATHER_AUTO_ROWS = 32
 # Staging buffers with `Qwen38PoolGDN.state_prefetch`: up to this many requests' copies go
 # out before the HC mix (whole-state gather), and up to `CONV_PREFETCH_BUFS` requests' conv

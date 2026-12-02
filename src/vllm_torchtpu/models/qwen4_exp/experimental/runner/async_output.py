@@ -28,7 +28,6 @@ from dataclasses import dataclass
 import torch
 from vllm.v1.outputs import ModelRunnerOutput
 
-from vllm_torchtpu.models.qwen4_exp.experimental import envs
 from vllm_torchtpu.runner.tpu_runner_async_output import (
     INVALID_TOKEN_ID,
     AsyncTPUCopyState,
@@ -36,6 +35,8 @@ from vllm_torchtpu.runner.tpu_runner_async_output import (
     LogprobsChunk,
     logprobs_lists,
 )
+
+from .. import plan
 
 
 def valid_token_lists(tokens_cpu: torch.Tensor) -> list[list[int]]:
@@ -92,7 +93,7 @@ class QwenAsyncTPUCopyState(AsyncTPUCopyState):
         """`AsyncTPUCopyState.from_device_chunks`, copying into the pinned
         ring with VLLM_TPU_PINNED_TOKEN_COPY."""
         assert len(chunks_tpu) == len(chunk_real_lens) and len(chunks_tpu) > 0
-        pinned = bool(envs.VLLM_TPU_PINNED_TOKEN_COPY)
+        pinned = bool(plan.value("VLLM_TPU_PINNED_TOKEN_COPY"))
         if pinned:
             chunks_cpu = [
                 _pinned_buffer(t).copy_(t, non_blocking=True) for t in chunks_tpu
@@ -139,7 +140,7 @@ class QwenAsyncTPUCopyState(AsyncTPUCopyState):
 
 class QwenAsyncTPUModelRunnerOutput(AsyncTPUModelRunnerOutput):
     def _get_sampled_output(self) -> ModelRunnerOutput:
-        if self.copy_state is None or not envs.VLLM_TPU_HOST_TOKEN_LISTS:
+        if self.copy_state is None or not plan.value("VLLM_TPU_HOST_TOKEN_LISTS"):
             return super()._get_sampled_output()
 
         self.copy_state.wait()

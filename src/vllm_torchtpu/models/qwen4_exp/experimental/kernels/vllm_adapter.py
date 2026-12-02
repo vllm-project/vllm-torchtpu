@@ -25,7 +25,6 @@ import torch
 from jax.experimental.pallas import tpu as pltpu
 from torch_tpu._internal import pallas
 
-from vllm_torchtpu.models.qwen4_exp.experimental import envs
 from vllm_torchtpu.models.qwen4_exp.experimental.kernels.hc_decode import hc_decode_mix
 from vllm_torchtpu.models.qwen4_exp.experimental.kernels.hc_norm import _normalize
 from vllm_torchtpu.models.qwen4_exp.experimental.kernels.hc_resources import HcHardware
@@ -33,6 +32,20 @@ from vllm_torchtpu.models.qwen4_exp.experimental.kernels.hc_up import _up_epilog
 
 from ..kernels.gated_residual import gated_residual_fn
 from ..kernels.hc_full import _combine_full_mix, _full_mix
+
+# Per-setup options: the model plan's values (plan.KERNEL_OPTIONS),
+# pushed through `configure`; the reference defaults until then.
+_OPTIONS = {
+    "TPU_QWEN4_HC_PREFILL_NORM": "vpu",
+}
+
+
+def configure(**options) -> None:
+    """Set this module's per-setup options (keys of ``_OPTIONS``)."""
+    unknown = set(options) - set(_OPTIONS)
+    if unknown:
+        raise ValueError(f"unknown options: {sorted(unknown)}")
+    _OPTIONS.update(options)
 
 
 def current_hc_hardware() -> HcHardware | None:
@@ -71,7 +84,7 @@ def build_gated_residual_op(
 
 def _hc_prefill_norm() -> str:
     """TPU_QWEN4_HC_PREFILL_NORM, lower-cased (the full-mix norm variant)."""
-    return (envs.TPU_QWEN4_HC_PREFILL_NORM or "vpu").lower()
+    return (_OPTIONS["TPU_QWEN4_HC_PREFILL_NORM"] or "vpu").lower()
 
 
 def _up_operand(up_t: bool):

@@ -70,7 +70,19 @@ from vllm_torchtpu.kernels.fused_moe.v2.kernel import (
     combine_step_tokens,
 )
 
-from ... import envs
+# Per-setup options: the model plan's values (plan.KERNEL_OPTIONS),
+# pushed through `configure`; the reference defaults until then.
+_OPTIONS = {
+    "MOE_ADAPTIVE_SKIP_UNROUTED": False,
+}
+
+
+def configure(**options) -> None:
+    """Set this module's per-setup options (keys of ``_OPTIONS``)."""
+    unknown = set(options) - set(_OPTIONS)
+    if unknown:
+        raise ValueError(f"unknown options: {sorted(unknown)}")
+    _OPTIONS.update(options)
 
 
 def _combine_arrivals(
@@ -502,7 +514,7 @@ def adaptive_fused_moe(
             denom = topk_weights.sum(axis=-1, keepdims=True)
             topk_weights = topk_weights / jnp.where(row_routes, denom, 1.0)
         topk_weights = jnp.where(row_routes, topk_weights, 0.0)
-        skip_unrouted = envs.MOE_ADAPTIVE_SKIP_UNROUTED
+        skip_unrouted = _OPTIONS["MOE_ADAPTIVE_SKIP_UNROUTED"]
         if skip_unrouted:
             # MOE_ADAPTIVE_SKIP_UNROUTED: a row that routes nowhere (token
             # padding, NaN-masked by the adapter; split fill, -inf) takes the

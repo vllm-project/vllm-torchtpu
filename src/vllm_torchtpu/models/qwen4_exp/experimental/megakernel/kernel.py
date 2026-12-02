@@ -16,7 +16,6 @@
 from __future__ import annotations
 
 import contextlib
-import os
 import warnings
 from dataclasses import dataclass
 from typing import Any
@@ -115,11 +114,10 @@ def build(
     assert set(skip) <= set(ABLATIONS), skip
     tiles = ex.resolve_tiles(g)
     scopes = ex.scopes
-    if scopes and not ex.interpret and "xla_enable_custom_call_region_trace" not in os.environ.get(  # experimental-env-read: MK knob
-        "LIBTPU_INIT_ARGS", ""
-    ):
+    if scopes and not ex.interpret:
         # The kernel emits tpu.trace_start/stop per scope, but libtpu drops them (no
         # profile events, same compiled kernel) unless it starts with these flags.
+        # (Scopes are a profiling option no served config sets.)
         warnings.warn(
             "megakernel scopes need LIBTPU_INIT_ARGS='--xla_enable_custom_call_region_trace=true "
             "--xla_xprof_register_llo_debug_info=true' to appear in TPU profiles",

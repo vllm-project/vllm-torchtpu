@@ -23,7 +23,6 @@ boundary; the NVIDIA model owns CUDA kernels and is not imported here.
 
 import dataclasses
 import math
-import os
 from collections.abc import Callable
 
 import torch
@@ -31,7 +30,6 @@ import torch.nn.functional as F
 from vllm.models.qwen4_exp.common import hyperconnection as common_hc
 
 from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.models.qwen4_exp.experimental import envs
 from vllm_torchtpu.models.qwen4_exp.experimental.kernels.hc_prefill_policy import (
     AUTO_COMBINE_TILE,
     AUTO_MIN_TOKENS,
@@ -41,7 +39,13 @@ from vllm_torchtpu.models.qwen4_exp.experimental.kernels.hc_prefill_policy impor
     validate_hc_prefill_mode,
 )
 
+from . import plan
 from .kernels.hc_decode import decode_token_tile
+
+# Not set by any served agentx config: the reference default.
+TPU_QWEN4_HC_DECODE_FUSED = False
+VLLM_TPU_HC_PREFILL_TILE = None
+VLLM_TPU_HC_UP_PRETRANSPOSE = False
 
 logger = init_logger(__name__)
 
@@ -51,17 +55,9 @@ HyperConnectionConfig = common_hc.HyperConnectionConfig
 
 
 def sparse_core_all_gather_offload() -> bool:
-    """Whether LIBTPU_INIT_ARGS turns on the SparseCore all-gather offload
-    (the last setting of the flag wins, as in libtpu)."""
-    enabled = False
-    libtpu_args = os.environ.get(  # experimental-env-read: libtpu deploy flags
-        "LIBTPU_INIT_ARGS", ""
-    )
-    for arg in libtpu_args.split():
-        name, _, value = arg.partition("=")
-        if name == "--xla_tpu_enable_sparse_core_collective_offload_all_gather":
-            enabled = value.lower() in ("true", "1")
-    return enabled
+    """Whether the served LIBTPU_INIT_ARGS turn on the SparseCore all-gather
+    offload (plan feature LIBTPU_SC_ALL_GATHER_OFFLOAD)."""
+    return plan.value("LIBTPU_SC_ALL_GATHER_OFFLOAD")
 
 
 def prefill_full_variant() -> tuple[bool, bool]:
@@ -75,8 +71,8 @@ def prefill_full_variant() -> tuple[bool, bool]:
     0.9712 / 0.9719 (UP_T) and 0.9712 (UP_T + INJECT), and the kernels are
     bitwise equal to the default variant on TPU in isolation.
     """
-    up_t = envs.VLLM_TPU_HC_PREFILL_UP_T
-    inject = envs.VLLM_TPU_HC_PREFILL_INJECT
+    up_t = plan.value("VLLM_TPU_HC_PREFILL_UP_T")
+    inject = plan.value("VLLM_TPU_HC_PREFILL_INJECT")
     if (up_t or inject) and sparse_core_all_gather_offload():
         logger.warning_once(
             "VLLM_TPU_HC_PREFILL_UP_T / VLLM_TPU_HC_PREFILL_INJECT are ignored "
@@ -96,7 +92,7 @@ def legacy_prefill_policy() -> bool:
     twice the full-mix tile and the MTP draft keeps its prefill ops: the
     served routing of the za10q base.
     """
-    return envs.VLLM_TPU_HC_PREFILL_TILE is None
+    return VLLM_TPU_HC_PREFILL_TILE is None
 
 
 def _full_tile(hc, rows: int, ops) -> int | None:
@@ -143,7 +139,7 @@ class GatedResidual(common_hc.GatedResidual):
             raise ValueError("HC prefill norm tile must be a multiple of 64")
         legacy = legacy_prefill_policy()
         if prefill_full_tile is None:
-            tile = envs.VLLM_TPU_HC_PREFILL_TILE
+            tile = VLLM_TPU_HC_PREFILL_TILE
             prefill_full_tile = 0 if tile is None else tile
         prefill_full_tile = validate_hc_prefill_mode(prefill_full_tile, full_mix=True)
         if prefill_combine_tile is None:
@@ -166,7 +162,7 @@ class GatedResidual(common_hc.GatedResidual):
         self.prefill_combine_tile = prefill_combine_tile
         # Legacy tile pairs (see legacy_prefill_policy); never with "auto".
         self._legacy_pairs = legacy and isinstance(prefill_full_tile, int)
-        wide = envs.VLLM_TPU_HC_PREFILL_WIDE_TILE
+        wide = plan.value("VLLM_TPU_HC_PREFILL_WIDE_TILE")
         if wide and isinstance(prefill_full_tile, int) and prefill_full_tile:
             if wide % prefill_full_tile or wide <= prefill_full_tile:
                 raise ValueError(
@@ -201,7 +197,7 @@ class GatedResidual(common_hc.GatedResidual):
 
         if (
             self.use_mix
-            and envs.TPU_QWEN4_HC_DECODE_FUSED
+            and TPU_QWEN4_HC_DECODE_FUSED
             and self.config.hc_per_branch_norm
             and self.hidden_size % 128 == 0
             and hasattr(self, "input_mix_weight_down")
@@ -437,7 +433,7 @@ class GatedResidual(common_hc.GatedResidual):
             )
         }
         if (
-            envs.VLLM_TPU_HC_PREFILL_COMBINE_MIX
+            plan.value("VLLM_TPU_HC_PREFILL_COMBINE_MIX")
             and self._prefill_full_ops
             and self.use_combine
             and hasattr(self, "block_inject_weight")
@@ -496,7 +492,7 @@ class GatedResidual(common_hc.GatedResidual):
         module parameter order across shape-variant buckets.
         """
         if (
-            not envs.VLLM_TPU_HC_UP_PRETRANSPOSE
+            not VLLM_TPU_HC_UP_PRETRANSPOSE
             or not self.use_mix
             or not hasattr(self, "input_mix_weight_up")
             or self._up_transposed

@@ -28,9 +28,10 @@ import functools
 import jax
 import jax.numpy as jnp
 
-from vllm_torchtpu.models.qwen4_exp.experimental import envs
 from vllm_torchtpu.models.qwen4_exp.experimental.kernels import shape_tuned
-from vllm_torchtpu.models.qwen4_exp.experimental.kernels.decode_indexer import select_decode_blocks
+from vllm_torchtpu.models.qwen4_exp.experimental.kernels.decode_indexer import (
+    select_decode_blocks,
+)
 from vllm_torchtpu.models.qwen4_exp.experimental.kernels.qsa import (
     _token_metadata,
     _update_indexer,
@@ -42,21 +43,49 @@ from vllm_torchtpu.models.qwen4_exp.experimental.kernels.request_types import (
     short_request_prefix_tokens,
 )
 
+# Not set by any served agentx config: the reference default.
+VLLM_TPU_QSA_DCP_META_PARTITION = False
+VLLM_TPU_QSA_DCP_PREFILL_QUERY_TILE = 256
+VLLM_TPU_QSA_FUSED_SPARSE_DECODE = False
+VLLM_TPU_QSA_PREFILL_UNION_ALPHA = 0.0
+VLLM_TPU_QSA_PREFILL_UNION_COMPACT_COPY = 'vmem'
+VLLM_TPU_QSA_PREFILL_UNION_COMPACT_REQS = 0
+VLLM_TPU_QSA_PREFILL_UNION_DCP_ALPHA = 0.6
+VLLM_TPU_QSA_PREFILL_UNION_DCP_COST = '0.15,2.31e-5,0.17,7.2e-3'
+VLLM_TPU_QSA_PREFILL_UNION_DCP_PRECHECK = 8
+VLLM_TPU_QSA_PREFILL_UNION_GATHERED = ''
+VLLM_TPU_QSA_PREFILL_UNION_GATHER_CHUNKS = 4
+VLLM_TPU_QSA_PREFILL_UNION_GATHER_GROWTH = 1.0
+VLLM_TPU_QSA_PREFILL_UNION_LAZY_SHARE = False
+VLLM_TPU_QSA_PREFILL_UNION_LISTED = ''
+VLLM_TPU_QSA_PREFILL_UNION_QK16 = False
+VLLM_TPU_QSA_PREFILL_UNION_RUN_TABLES = False
+VLLM_TPU_QSA_PREFILL_UNION_SC_BITSET = False
+VLLM_TPU_QSA_PREFILL_UNION_SHARE_BITS = False
+
 
 # Served-setup options, set by the model plan through `configure` (defaults:
 # the reference env defaults).
 _OPTIONS = {
-    "VLLM_TPU_QSA_DECODE_COMPACT_SCHEDULE": envs.environment_variables["VLLM_TPU_QSA_DECODE_COMPACT_SCHEDULE"](),
-    "VLLM_TPU_QSA_DECODE_RPA_BKV": envs.environment_variables["VLLM_TPU_QSA_DECODE_RPA_BKV"](),
-    "VLLM_TPU_QSA_DECODE_RPA_LANES": envs.environment_variables["VLLM_TPU_QSA_DECODE_RPA_LANES"](),
-    "VLLM_TPU_QSA_DECODE_RPA_MAX_QUERIES": envs.environment_variables["VLLM_TPU_QSA_DECODE_RPA_MAX_QUERIES"](),
-    "VLLM_TPU_QSA_DCP_PREFILL_QUERY_BLOCK": envs.environment_variables["VLLM_TPU_QSA_DCP_PREFILL_QUERY_BLOCK"](),
-    "VLLM_TPU_QSA_DCP_SPLIT_LSE": envs.environment_variables["VLLM_TPU_QSA_DCP_SPLIT_LSE"](),
-    "VLLM_TPU_QSA_PREFIX_SLICE": envs.environment_variables["VLLM_TPU_QSA_PREFIX_SLICE"](),
-    "VLLM_TPU_QSA_DECODE_SHARED_SCHEDULE": envs.environment_variables["VLLM_TPU_QSA_DECODE_SHARED_SCHEDULE"](),
-    "VLLM_TPU_QSA_DECODE_LEAN_FETCH": envs.environment_variables["VLLM_TPU_QSA_DECODE_LEAN_FETCH"](),
-    "VLLM_TPU_QSA_DECODE_SLOT_READ": envs.environment_variables["VLLM_TPU_QSA_DECODE_SLOT_READ"](),
-    "VLLM_TPU_QSA_DECODE_FAST_FETCH": envs.environment_variables["VLLM_TPU_QSA_DECODE_FAST_FETCH"](),
+    "VLLM_TPU_QSA_DECODE_COMPACT_SCHEDULE": False,
+    "VLLM_TPU_QSA_DECODE_RPA_BKV": 256,
+    "VLLM_TPU_QSA_DECODE_RPA_LANES": 8,
+    "VLLM_TPU_QSA_DECODE_RPA_MAX_QUERIES": 0,
+    "VLLM_TPU_QSA_DCP_PREFILL_QUERY_BLOCK": 1024,
+    "VLLM_TPU_QSA_DCP_SPLIT_LSE": False,
+    "VLLM_TPU_QSA_PREFIX_SLICE": False,
+    "VLLM_TPU_QSA_DECODE_SHARED_SCHEDULE": False,
+    "VLLM_TPU_QSA_DECODE_LEAN_FETCH": False,
+    "VLLM_TPU_QSA_DECODE_SLOT_READ": False,
+    "VLLM_TPU_QSA_DECODE_FAST_FETCH": False,
+    "VLLM_TPU_QSA_DECODE_RPA_SKIP_EMPTY": 0,
+    "VLLM_TPU_QSA_PREFILL_LEAN": False,
+    "VLLM_TPU_QSA_PREFILL_UNION_CAP": 12288,
+    "VLLM_TPU_QSA_PREFILL_UNION_DCP": False,
+    "VLLM_TPU_QSA_PREFILL_UNION_KV_TILE": 1024,
+    "VLLM_TPU_QSA_PREFILL_UNION_MIN_CONTEXT": 32768,
+    "VLLM_TPU_QSA_PREFILL_UNION_WALK": 0,
+    "VLLM_TPU_RPA_SCHEDULE_HBM": False,
 }
 
 
@@ -161,7 +190,7 @@ def _log_rpa_flags_once(skip_empty, rows, bkv_size):
         init_logger(__name__).warning(
             "QSA decode RPA flags active: SKIP_EMPTY=%d SCHEDULE_HBM=%d "
             "(first traced call: %d rows, %d-key tiles)",
-            skip_empty, int(envs.VLLM_TPU_RPA_SCHEDULE_HBM), rows, bkv_size,
+            skip_empty, int(_OPTIONS["VLLM_TPU_RPA_SCHEDULE_HBM"]), rows, bkv_size,
         )
 
 
@@ -205,7 +234,7 @@ def _dcp_page_metadata(
     columns = jnp.arange(budget)[None, :]
     owned = (columns < count[:, None]) & ((blocks // page_groups) % world == rank)
     # Owned groups ascending at the front, the rest after them.
-    if ascending and envs.VLLM_TPU_QSA_DCP_META_PARTITION:
+    if ascending and VLLM_TPU_QSA_DCP_META_PARTITION:
         # VLLM_TPU_QSA_DCP_META_PARTITION: the selection is already ascending,
         # so a stable partition gives the sort's result without the
         # [rows, budget] sort (~30 us per layer call at 32-128 rows).
@@ -270,7 +299,10 @@ def _rpa_attention_batch(
     """With ``return_lse`` returns ``(out, lse, cache)``: ``out`` f32 normalized
     over the attended keys and not gated, ``lse`` [rows, heads] (natural log);
     rows with no key get 0 and -inf. ``dcp``: see ``virtual_page_metadata``."""
-    from vllm_torchtpu.models.qwen4_exp.experimental.kernels.batched_rpa import configs, wrapper
+    from vllm_torchtpu.models.qwen4_exp.experimental.kernels.batched_rpa import (
+        configs,
+        wrapper,
+    )
 
     kv_slot = None
     if slot_read and slot_readable(cache, kv_heads, kv_head_offset):
@@ -310,7 +342,7 @@ def _rpa_attention_batch(
         bq_sz=1, bq_c_sz=1, bkv_sz=bkv_size, batch_size=batch_size
     )
     prefill = configs.BlockSizes(bq_sz=1, bq_c_sz=1, bkv_sz=bkv_size, batch_size=1)
-    if (compact and skip_empty) or envs.VLLM_TPU_RPA_SCHEDULE_HBM:
+    if (compact and skip_empty) or _OPTIONS["VLLM_TPU_RPA_SCHEDULE_HBM"]:
         _log_rpa_flags_once(skip_empty if compact else 0, len(q), bkv_size)
     result = wrapper.ragged_paged_attention(
         query,
@@ -339,7 +371,7 @@ def _rpa_attention_batch(
         # VLLM_TPU_QSA_DECODE_RPA_SKIP_EMPTY / VLLM_TPU_RPA_SCHEDULE_HBM: same
         # results; passed only when set so the default call is unchanged.
         **({"kv_skip_group": skip_empty} if compact and skip_empty else {}),
-        **({"schedule_in_hbm": True} if envs.VLLM_TPU_RPA_SCHEDULE_HBM else {}),
+        **({"schedule_in_hbm": True} if _OPTIONS["VLLM_TPU_RPA_SCHEDULE_HBM"] else {}),
         **({"return_lse": True} if return_lse else {}),
     )
     out, next_cache = result[0], result[1]
@@ -436,8 +468,8 @@ def rpa_attention(
                 bkv_size=bkv_size,
                 batch_size=lanes,
                 **(
-                    {"skip_empty": envs.VLLM_TPU_QSA_DECODE_RPA_SKIP_EMPTY}
-                    if envs.VLLM_TPU_QSA_DECODE_RPA_SKIP_EMPTY
+                    {"skip_empty": _OPTIONS["VLLM_TPU_QSA_DECODE_RPA_SKIP_EMPTY"]}
+                    if _OPTIONS["VLLM_TPU_QSA_DECODE_RPA_SKIP_EMPTY"]
                     else {}
                 ),
             )
@@ -586,7 +618,7 @@ def decode_attention(
     trailing = 0
     if shared and cache.ndim == 5:
         trailing = cache.shape[2] * cache.shape[3] // 2 - kv_head_offset - kv_heads
-    use_fused = envs.VLLM_TPU_QSA_FUSED_SPARSE_DECODE if fused is None else fused
+    use_fused = VLLM_TPU_QSA_FUSED_SPARSE_DECODE if fused is None else fused
     if return_lse or dcp is not None:
         use_fused = fused = False
     if _OPTIONS["VLLM_TPU_QSA_DECODE_SLOT_READ"] and not use_fused and slot_readable(
@@ -643,7 +675,7 @@ def _decode_attention(
     if kv_head_offset:
         options["kv_head_offset"] = kv_head_offset
     if not return_lse and dcp is None and (
-        envs.VLLM_TPU_QSA_FUSED_SPARSE_DECODE if fused is None else fused
+        VLLM_TPU_QSA_FUSED_SPARSE_DECODE if fused is None else fused
     ):
         result = fused_sparse_decode(q, gate, blocks, lengths, table, cache, **options)
         if result is not None:
@@ -689,7 +721,7 @@ def _prefill_attention(
     """With ``return_lse`` returns ``(out, lse, cache)`` (see
     ``block_sparse_gqa_attention``). ``ascending``: rows' valid selections
     are ascending (a speed hint for the block-sparse DCP path)."""
-    union_group = envs.VLLM_TPU_QSA_PREFILL_UNION_WALK
+    union_group = _OPTIONS["VLLM_TPU_QSA_PREFILL_UNION_WALK"]
     if union_group and (128 % union_group or union_group < 8):
         raise ValueError(
             "VLLM_TPU_QSA_PREFILL_UNION_WALK must be a divisor of 128, at least 8"
@@ -700,14 +732,14 @@ def _prefill_attention(
         union_group
         and dcp is not None
         and return_lse
-        and envs.VLLM_TPU_QSA_PREFILL_UNION_DCP
+        and _OPTIONS["VLLM_TPU_QSA_PREFILL_UNION_DCP"]
         and kv_heads == 1
         and kv_head_offset in (0, 1)
-        and not envs.VLLM_TPU_QSA_PREFILL_UNION_LISTED
-        and not envs.VLLM_TPU_QSA_PREFILL_UNION_RUN_TABLES
-        and not envs.VLLM_TPU_QSA_PREFILL_UNION_GATHERED
-        and not envs.VLLM_TPU_QSA_PREFILL_UNION_COMPACT_REQS
-        and not envs.VLLM_TPU_QSA_PREFILL_UNION_SHARE_BITS
+        and not VLLM_TPU_QSA_PREFILL_UNION_LISTED
+        and not VLLM_TPU_QSA_PREFILL_UNION_RUN_TABLES
+        and not VLLM_TPU_QSA_PREFILL_UNION_GATHERED
+        and not VLLM_TPU_QSA_PREFILL_UNION_COMPACT_REQS
+        and not VLLM_TPU_QSA_PREFILL_UNION_SHARE_BITS
     )
     if (
         union_group
@@ -722,7 +754,9 @@ def _prefill_attention(
         and query.shape[0] % union_group == 0
         and query.shape[0] >= 1024
     ):
-        from vllm_torchtpu.models.qwen4_exp.experimental.kernels.qsa_union_dense import union_walk_prefill
+        from vllm_torchtpu.models.qwen4_exp.experimental.kernels.qsa_union_dense import (
+            union_walk_prefill,
+        )
 
         return union_walk_prefill(
             query,
@@ -737,32 +771,32 @@ def _prefill_attention(
             k_scale=k_scale,
             v_scale=v_scale,
             group=union_group,
-            kv_tile=envs.VLLM_TPU_QSA_PREFILL_UNION_KV_TILE,
-            union_cap=envs.VLLM_TPU_QSA_PREFILL_UNION_CAP,
-            min_context=envs.VLLM_TPU_QSA_PREFILL_UNION_MIN_CONTEXT,
-            lean=envs.VLLM_TPU_QSA_PREFILL_LEAN,
-            listed=envs.VLLM_TPU_QSA_PREFILL_UNION_LISTED or None,
-            share_bits=envs.VLLM_TPU_QSA_PREFILL_UNION_SHARE_BITS,
+            kv_tile=_OPTIONS["VLLM_TPU_QSA_PREFILL_UNION_KV_TILE"],
+            union_cap=_OPTIONS["VLLM_TPU_QSA_PREFILL_UNION_CAP"],
+            min_context=_OPTIONS["VLLM_TPU_QSA_PREFILL_UNION_MIN_CONTEXT"],
+            lean=_OPTIONS["VLLM_TPU_QSA_PREFILL_LEAN"],
+            listed=VLLM_TPU_QSA_PREFILL_UNION_LISTED or None,
+            share_bits=VLLM_TPU_QSA_PREFILL_UNION_SHARE_BITS,
             union_alpha=(
-                envs.VLLM_TPU_QSA_PREFILL_UNION_DCP_ALPHA
+                VLLM_TPU_QSA_PREFILL_UNION_DCP_ALPHA
                 if union_dcp
-                else envs.VLLM_TPU_QSA_PREFILL_UNION_ALPHA
+                else VLLM_TPU_QSA_PREFILL_UNION_ALPHA
             ),
-            qk16=envs.VLLM_TPU_QSA_PREFILL_UNION_QK16,
-            run_tables=envs.VLLM_TPU_QSA_PREFILL_UNION_RUN_TABLES,
-            lazy_share=envs.VLLM_TPU_QSA_PREFILL_UNION_LAZY_SHARE,
-            gathered=envs.VLLM_TPU_QSA_PREFILL_UNION_GATHERED or None,
-            gather_chunks=envs.VLLM_TPU_QSA_PREFILL_UNION_GATHER_CHUNKS,
-            gather_growth=envs.VLLM_TPU_QSA_PREFILL_UNION_GATHER_GROWTH,
-            compact_reqs=envs.VLLM_TPU_QSA_PREFILL_UNION_COMPACT_REQS,
-            compact_copy_method=envs.VLLM_TPU_QSA_PREFILL_UNION_COMPACT_COPY,
-            sc_bitset=envs.VLLM_TPU_QSA_PREFILL_UNION_SC_BITSET,
+            qk16=VLLM_TPU_QSA_PREFILL_UNION_QK16,
+            run_tables=VLLM_TPU_QSA_PREFILL_UNION_RUN_TABLES,
+            lazy_share=VLLM_TPU_QSA_PREFILL_UNION_LAZY_SHARE,
+            gathered=VLLM_TPU_QSA_PREFILL_UNION_GATHERED or None,
+            gather_chunks=VLLM_TPU_QSA_PREFILL_UNION_GATHER_CHUNKS,
+            gather_growth=VLLM_TPU_QSA_PREFILL_UNION_GATHER_GROWTH,
+            compact_reqs=VLLM_TPU_QSA_PREFILL_UNION_COMPACT_REQS,
+            compact_copy_method=VLLM_TPU_QSA_PREFILL_UNION_COMPACT_COPY,
+            sc_bitset=VLLM_TPU_QSA_PREFILL_UNION_SC_BITSET,
             **(
                 {
                     "dcp": dcp,
                     "return_lse": True,
                     "kv_head_offset": kv_head_offset,
-                    "precheck_stride": envs.VLLM_TPU_QSA_PREFILL_UNION_DCP_PRECHECK,
+                    "precheck_stride": VLLM_TPU_QSA_PREFILL_UNION_DCP_PRECHECK,
                     "precheck_cost": _union_dcp_cost(),
                 }
                 if union_dcp
@@ -789,7 +823,7 @@ def _prefill_attention(
 
 
 def _union_dcp_cost():
-    raw = envs.VLLM_TPU_QSA_PREFILL_UNION_DCP_COST.strip()
+    raw = VLLM_TPU_QSA_PREFILL_UNION_DCP_COST.strip()
     if not raw or raw.lower() in ("0", "off", "none"):
         return None
     cost = tuple(float(x) for x in raw.split(","))
@@ -836,7 +870,7 @@ def block_sparse_prefill(
         kv_tile = cache.shape[1]
         if _OPTIONS["VLLM_TPU_QSA_DCP_PREFILL_QUERY_BLOCK"]:
             query_block = _OPTIONS["VLLM_TPU_QSA_DCP_PREFILL_QUERY_BLOCK"]
-            query_tile = envs.VLLM_TPU_QSA_DCP_PREFILL_QUERY_TILE or None
+            query_tile = VLLM_TPU_QSA_DCP_PREFILL_QUERY_TILE or None
         tuned = shape_tuned.dcp_prefill_tiles(len(query))
         if tuned is not None:
             # VLLM_TPU_SHAPE_TUNED: measured tiles for this chunk-size bucket.

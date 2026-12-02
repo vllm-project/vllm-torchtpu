@@ -25,7 +25,6 @@ from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
     SAMPLING_EPS,
     apply_top_k_top_p,
 )
-from vllm_torchtpu.models.qwen4_exp.experimental import envs
 from vllm_torchtpu.models.qwen4_exp.experimental.compilation.direct_dispatch import (
     tpu_compile as _tpu_compile,
 )
@@ -34,6 +33,8 @@ from vllm_torchtpu.models.qwen4_exp.experimental.sample.rejection_sampler import
 )
 from vllm_torchtpu.runner.tpu_runner_async_output import INVALID_TOKEN_ID
 from vllm_torchtpu.spec_decode.eagle3 import _static_shape_args
+
+from .. import plan
 
 
 def _flat_mamba_groups(groups: list[torch.Tensor]) -> list[torch.Tensor]:
@@ -224,4 +225,4 @@ _verify_fused_one_draw_compiled = _static_shape_args(
 
 def sampler_candidates_only(topk_candidates: int) -> bool:
     """VLLM_TPU_SAMPLER_CANDIDATES_ONLY, for a chunk on top-k candidates."""
-    return topk_candidates > 0 and envs.VLLM_TPU_SAMPLER_CANDIDATES_ONLY
+    return topk_candidates > 0 and plan.value("VLLM_TPU_SAMPLER_CANDIDATES_ONLY")

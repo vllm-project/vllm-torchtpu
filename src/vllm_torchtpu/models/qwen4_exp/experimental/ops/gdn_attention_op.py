@@ -71,7 +71,6 @@ from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
 )
 from vllm_torchtpu.utils import fresh_buffer
 
-from .. import envs
 from ..gdn_attention import (
     gdn_step_metadata,
     run_jax_gdn_attention,
@@ -89,6 +88,9 @@ from ..metadata_access import (
     mamba_state_of,
 )
 
+# Not set by any served agentx config: the reference default.
+VLLM_TPU_SP_MICROBATCH_FOLD_ALIGN = False
+
 # Set by the model plan through `configure` before the layers are built (the
 # defaults are the small-batch / non-c48 choices).
 _OPTIONS = {
@@ -96,6 +98,8 @@ _OPTIONS = {
     "GDN_HOIST_METADATA": False,
     # The pooled kernel reads a load-time float32 [kernel, 1, dim] conv weight.
     "GDN_CONV_WEIGHT_KMAJOR": False,
+    "VLLM_TPU_GDN_STEP_KERNEL_METADATA": False,
+    "VLLM_TPU_MAMBA_TAIL_FOLD": False,
 }
 
 
@@ -564,7 +568,7 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
         # internal prefill checkpoints (mamba_tail_fold.py).
         self.gdn_pooled_ckpt_op = (
             self._build_pooled_gdn_op(block_major=self._bm_kernel, prefill_ckpt=True)
-            if envs.VLLM_TPU_MAMBA_TAIL_FOLD
+            if _OPTIONS["VLLM_TPU_MAMBA_TAIL_FOLD"]
             else None
         )
         # VLLM_TPU_SP_MICROBATCH_FOLD_ALIGN: the token halves of a
@@ -575,7 +579,8 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
                 prefill_ckpt=True,
                 prefill_state_rows=True,
             )
-            if envs.VLLM_TPU_MAMBA_TAIL_FOLD and envs.VLLM_TPU_SP_MICROBATCH_FOLD_ALIGN
+            if _OPTIONS["VLLM_TPU_MAMBA_TAIL_FOLD"]
+            and VLLM_TPU_SP_MICROBATCH_FOLD_ALIGN
             else None
         )
         # Block-major state ids are per layer (pool_index), so only the
@@ -588,7 +593,9 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
         # VLLM_TPU_GDN_STEP_KERNEL_METADATA: the step op building the packed
         # kernel metadata and the layer op consuming it. Plain unified pool
         # only, as for the hoisted op.
-        step_kmeta = envs.VLLM_TPU_GDN_STEP_KERNEL_METADATA and not self._bm_kernel
+        step_kmeta = (
+            _OPTIONS["VLLM_TPU_GDN_STEP_KERNEL_METADATA"] and not self._bm_kernel
+        )
         self.gdn_kernel_metadata_op = (
             self._build_pooled_gdn_op(kernel_metadata="step") if step_kmeta else None
         )

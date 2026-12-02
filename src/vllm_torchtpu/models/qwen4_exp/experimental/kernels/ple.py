@@ -22,7 +22,19 @@ import math
 import jax
 import jax.numpy as jnp
 
-from .. import envs
+# Per-setup options: the model plan's values (plan.KERNEL_OPTIONS),
+# pushed through `configure`; the reference defaults until then.
+_OPTIONS = {
+    "VLLM_TPU_PLE_CONV_HISTORY_FAST": False,
+}
+
+
+def configure(**options) -> None:
+    """Set this module's per-setup options (keys of ``_OPTIONS``)."""
+    unknown = set(options) - set(_OPTIONS)
+    if unknown:
+        raise ValueError(f"unknown options: {sorted(unknown)}")
+    _OPTIONS.update(options)
 
 
 def compact_rows(table, ids, *, head_dim: int):
@@ -239,7 +251,7 @@ def short_conv(
     state_len = history.shape[1]
     # VLLM_TPU_PLE_CONV_HISTORY_FAST: request-owned history starts at packed
     # position zero, so taps read history only for each request's first rows.
-    fast_history = request_owned_history and envs.VLLM_TPU_PLE_CONV_HISTORY_FAST
+    fast_history = request_owned_history and _OPTIONS["VLLM_TPU_PLE_CONV_HISTORY_FAST"]
     accum = jnp.zeros((token_count, channels), jnp.float32)
     for tap in range(weight.shape[-1]):
         distance = state_len - tap * dilation

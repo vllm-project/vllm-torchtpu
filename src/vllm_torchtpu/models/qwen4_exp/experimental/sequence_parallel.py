@@ -57,7 +57,6 @@ tile boundary of its own grid before T/2, from the state half A leaves there.
 """
 
 import math
-import os
 from collections.abc import Iterable
 
 import torch
@@ -73,9 +72,15 @@ from vllm.model_executor.models.utils import sequence_parallel_chunk
 
 from vllm_torchtpu.layers.core.quantization import quantize_tensor
 from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.models.qwen4_exp.experimental import envs
 
 from . import plan
+
+# Not set by any served agentx config: the reference default.
+QWEN4_EXP_PREFILL_SP_PAD_HC = False
+VLLM_TPU_QSA_DECODE_INDEXER_REQ_SHARD_MIN_ROWS = 64
+VLLM_TPU_QSA_PREFILL_REPLICATED_TOKEN_SHARD_MIN_TOKENS = 256
+VLLM_TPU_SP_MICROBATCH_FOLD_ALIGN = False
+VLLM_TPU_SP_MICROBATCH_OVERLAP_FORCE_OFF = False
 
 logger = init_logger(__name__)
 
@@ -115,9 +120,9 @@ def pad_hc_enabled() -> bool:
     instead of 1024 keeps it (s04, AL 3.109). Suspect a token-count choice
     the replicated MoE makes at trace time without a guard.
     """
-    if not envs.QWEN4_EXP_PREFILL_SP_PAD_HC:
+    if not QWEN4_EXP_PREFILL_SP_PAD_HC:
         return False
-    if not envs.QWEN4_EXP_PREFILL_SP_MOE:
+    if not plan.value("QWEN4_EXP_PREFILL_SP_MOE"):
         logger.warning(
             "QWEN4_EXP_PREFILL_SP_PAD_HC needs QWEN4_EXP_PREFILL_SP_MOE=1; ignoring it."
         )
@@ -175,7 +180,7 @@ def replicated_token_shard_enabled() -> bool:
     all_gather_into_tensor") in the first served replicated prefill bucket of
     the spec-decode warmup, and the run dies.
     """
-    if not envs.VLLM_TPU_QSA_PREFILL_REPLICATED_TOKEN_SHARD:
+    if not plan.value("VLLM_TPU_QSA_PREFILL_REPLICATED_TOKEN_SHARD"):
         return False
     return _token_sharded_replicated_graph_allowed(
         "VLLM_TPU_QSA_PREFILL_REPLICATED_TOKEN_SHARD"
@@ -184,7 +189,7 @@ def replicated_token_shard_enabled() -> bool:
 
 def _token_sharded_replicated_graph_allowed(flag: str) -> bool:
     """The guards shared by every route into ``Qwen4ExpBackboneRP``."""
-    if envs.VLLM_TPU_QSA_COMPRESSED_DCP:
+    if plan.value("VLLM_TPU_QSA_COMPRESSED_DCP"):
         return False
     from vllm_torchtpu.models.qwen4_exp.experimental.hyperconnection import (
         sparse_core_all_gather_offload,
@@ -203,7 +208,7 @@ def _token_sharded_replicated_graph_allowed(flag: str) -> bool:
 def decode_req_shard_enabled() -> bool:
     """VLLM_TPU_QSA_DECODE_INDEXER_REQ_SHARD, unless it cannot run here (the
     same guards as ``replicated_token_shard_enabled``)."""
-    if not envs.VLLM_TPU_QSA_DECODE_INDEXER_REQ_SHARD:
+    if not plan.value("VLLM_TPU_QSA_DECODE_INDEXER_REQ_SHARD"):
         return False
     return _token_sharded_replicated_graph_allowed(
         "VLLM_TPU_QSA_DECODE_INDEXER_REQ_SHARD"
@@ -226,7 +231,7 @@ def decode_req_shard_eligible(
         return False
     per_rank, rest = divmod(num_tokens, tp_size)
     return (
-        num_tokens >= int(envs.VLLM_TPU_QSA_DECODE_INDEXER_REQ_SHARD_MIN_ROWS)
+        num_tokens >= int(VLLM_TPU_QSA_DECODE_INDEXER_REQ_SHARD_MIN_ROWS)
         and rest == 0
         and per_rank % max(rows_per_request, 1) == 0
     )
@@ -246,7 +251,7 @@ def replicated_token_shard_eligible(
     if not (tp_size > 1 and replicated_token_shard_enabled()):
         return False
     return (
-        num_tokens >= int(envs.VLLM_TPU_QSA_PREFILL_REPLICATED_TOKEN_SHARD_MIN_TOKENS)
+        num_tokens >= int(VLLM_TPU_QSA_PREFILL_REPLICATED_TOKEN_SHARD_MIN_TOKENS)
         and num_tokens % tp_size == 0
         and num_tokens // tp_size > max_num_seqs
     )
@@ -274,8 +279,6 @@ def check_divisible(num_tokens, groups: int = 1) -> None:
 # Token groups of the micro-batched sequence-parallel graph.
 MICROBATCH_GROUPS = 2
 
-_SC_AG_FLAG = "--xla_tpu_enable_sparse_core_collective_offload_all_gather"
-_SC_RS_FLAG = "--xla_tpu_enable_sparse_core_collective_offload_reduce_scatter"
 
 # Set by Qwen4ExpForCausalLM when the deployment cannot take the split.
 _microbatch_blocked: str | None = None
@@ -284,17 +287,12 @@ _microbatch_decision: bool | None = None
 
 
 def sparse_core_collective_offload() -> tuple[bool, bool]:
-    """``(all_gather, reduce_scatter)``: whether LIBTPU_INIT_ARGS turns on the
-    SparseCore offload of each (the last setting of a flag wins, as in libtpu)."""
-    settings = {_SC_AG_FLAG: False, _SC_RS_FLAG: False}
-    libtpu_args = os.environ.get(  # experimental-env-read: libtpu deploy flags
-        "LIBTPU_INIT_ARGS", ""
+    """``(all_gather, reduce_scatter)``: whether the served LIBTPU_INIT_ARGS turn
+    on the SparseCore offload of each (plan features LIBTPU_SC_*_OFFLOAD)."""
+    return (
+        plan.value("LIBTPU_SC_ALL_GATHER_OFFLOAD"),
+        plan.value("LIBTPU_SC_REDUCE_SCATTER_OFFLOAD"),
     )
-    for arg in libtpu_args.split():
-        name, _, value = arg.partition("=")
-        if name in settings:
-            settings[name] = value.lower() in ("true", "1")
-    return settings[_SC_AG_FLAG], settings[_SC_RS_FLAG]
 
 
 def block_microbatch(reason: str) -> None:
@@ -333,9 +331,9 @@ def microbatch_enabled() -> bool:
 
 
 def _decide_microbatch() -> bool:
-    if not envs.VLLM_TPU_SP_MICROBATCH_OVERLAP:
+    if not plan.value("VLLM_TPU_SP_MICROBATCH_OVERLAP"):
         return False
-    if envs.VLLM_TPU_SP_MICROBATCH_OVERLAP_FORCE_OFF:
+    if VLLM_TPU_SP_MICROBATCH_OVERLAP_FORCE_OFF:
         logger.warning_once(
             "VLLM_TPU_SP_MICROBATCH_OVERLAP is off: "
             "VLLM_TPU_SP_MICROBATCH_OVERLAP_FORCE_OFF is set."
@@ -348,7 +346,7 @@ def _decide_microbatch() -> bool:
             "TensorCore to overlap)."
         )
         return False
-    if envs.VLLM_TPU_MAMBA_TAIL_FOLD and not envs.VLLM_TPU_SP_MICROBATCH_FOLD_ALIGN:
+    if plan.value("VLLM_TPU_MAMBA_TAIL_FOLD") and not VLLM_TPU_SP_MICROBATCH_FOLD_ALIGN:
         logger.warning_once(
             "VLLM_TPU_SP_MICROBATCH_OVERLAP is ignored under "
             "VLLM_TPU_MAMBA_TAIL_FOLD (prefill checkpoints would not land on "
@@ -379,7 +377,9 @@ def fold_align_grid() -> int:
     which every tile the kernel picks divides, as do the fold's checkpoint
     offsets.
     """
-    if not (envs.VLLM_TPU_MAMBA_TAIL_FOLD and envs.VLLM_TPU_SP_MICROBATCH_FOLD_ALIGN):
+    if not (
+        plan.value("VLLM_TPU_MAMBA_TAIL_FOLD") and VLLM_TPU_SP_MICROBATCH_FOLD_ALIGN
+    ):
         return 0
     from .mamba_tail_fold import gdn_max_prefill_tile
 
@@ -418,7 +418,7 @@ def exit_all_to_all_enabled(tp_size: int) -> bool:
     """QWEN4_EXP_PREFILL_SP_EXIT_ALL_TO_ALL: attention blocks of the
     sequence-parallel graph end with ``heads_to_token_owners`` and a replicated
     output projection instead of the TP-sliced one and ``reduce``."""
-    return enabled(tp_size) and bool(envs.QWEN4_EXP_PREFILL_SP_EXIT_ALL_TO_ALL)
+    return enabled(tp_size) and bool(plan.value("QWEN4_EXP_PREFILL_SP_EXIT_ALL_TO_ALL"))
 
 
 def _all_to_all(x: torch.Tensor) -> torch.Tensor:
@@ -497,7 +497,7 @@ def gather_attention_input(x: torch.Tensor, num_tokens) -> torch.Tensor:
     QWEN4_EXP_PREFILL_SP_GATHER_FP8 the rows travel as ``fp8_wire_rows``
     (FP8 values and a per-row scale in one all-gather) and arrive restored to
     ``x``'s dtype. Not exact."""
-    if not envs.QWEN4_EXP_PREFILL_SP_GATHER_FP8:
+    if not plan.value("QWEN4_EXP_PREFILL_SP_GATHER_FP8"):
         return gather(x, num_tokens)
     return fp8_wire_restore(gather(fp8_wire_rows(x), num_tokens), x.dtype)
 

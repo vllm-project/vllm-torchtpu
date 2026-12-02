@@ -44,7 +44,7 @@ from vllm.distributed import (
     tensor_model_parallel_all_gather,
 )
 
-from vllm_torchtpu.models.qwen4_exp.experimental import envs
+from .. import plan
 
 
 def local_candidates(
@@ -98,7 +98,7 @@ def attach_fp8_head(model: Any) -> bool:
     the shard-argmax path must be usable, since the copy feeds the local
     candidates only, and the head must hold plain float weights (a quantized
     head's codes are not its values) and no bias."""
-    if not (envs.VLLM_TPU_DRAFT_SHARD_ARGMAX and _usable(model)):
+    if not (plan.value("VLLM_TPU_DRAFT_SHARD_ARGMAX") and _usable(model)):
         return False
     weight = model.lm_head.weight
     if weight.dtype not in (torch.bfloat16, torch.float16, torch.float32):
@@ -132,7 +132,7 @@ def greedy_draft_token(model: Any, hidden: torch.Tensor) -> torch.Tensor:
     floats per row and rank instead of the vocab-wide logits when
     VLLM_TPU_DRAFT_SHARD_ARGMAX is on. Bit-identical unless ``attach_fp8_head``
     attached an FP8 head, whose logits may pick another token at near-ties."""
-    if not (envs.VLLM_TPU_DRAFT_SHARD_ARGMAX and _usable(model)):
+    if not (plan.value("VLLM_TPU_DRAFT_SHARD_ARGMAX") and _usable(model)):
         return model.compute_logits(hidden).argmax(dim=-1).to(torch.int32)
     lp, head = model.logits_processor, model.lm_head
     local = _local_logits(model, hidden)

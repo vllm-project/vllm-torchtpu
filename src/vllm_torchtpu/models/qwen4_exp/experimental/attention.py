@@ -18,7 +18,6 @@
 """Model-local QSA, BF16 checkpoint loading and explicit typed cache binding."""
 
 import math
-import os
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, replace
 from functools import partial
@@ -48,11 +47,15 @@ from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackend
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
 from vllm_torchtpu.logger import init_logger
 
-from . import envs, plan
+from . import plan
 from .ops.qsa_op import build_qsa_op
 from .ops.rows_update_op import (
     update_rows_,
 )
+
+# Not set by any served agentx config: the reference default.
+VLLM_TPU_QSA_DRAFT_SELECTION_SLICE = False
+VLLM_TPU_QSA_PREFILL_UNION_PROBE = 0
 
 logger = init_logger(__name__)
 
@@ -67,7 +70,7 @@ def shared_step0_rows(
     VLLM_TPU_QSA_DRAFT_SELECTION_SLICE the gather reads only those rows, so its
     SparseCore offload formats a [num_tokens, width] operand rather than the
     whole [max_num_batched_tokens, width] sink (~50 us per step 0 at 8192)."""
-    if envs.VLLM_TPU_QSA_DRAFT_SELECTION_SLICE:
+    if VLLM_TPU_QSA_DRAFT_SELECTION_SLICE:
         source = source[:num_tokens]
     return source[rows.clamp_min(0)]
 
@@ -512,14 +515,14 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
             and "mtp" not in prefix
             and (replicated_token_shard_enabled() or decode_req_shard_enabled())
         )
-        if envs.VLLM_TPU_QSA_PREFILL_REPLICATED_TOKEN_SHARD:
+        if plan.value("VLLM_TPU_QSA_PREFILL_REPLICATED_TOKEN_SHARD"):
             logger.info_once(
                 "QSA token-sharded indexer for replicated prefill buckets: %s "
                 "(VLLM_TPU_QSA_PREFILL_REPLICATED_TOKEN_SHARD, pooled=%s, "
                 "compressed DCP=%s)",
                 "on" if active else "OFF",
                 pooled,
-                bool(envs.VLLM_TPU_QSA_COMPRESSED_DCP),
+                bool(plan.value("VLLM_TPU_QSA_COMPRESSED_DCP")),
             )
         return active
 
@@ -596,7 +599,7 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
                 partial(build_pooled_qsa_shared_op(False), **keywords),
                 partial(build_pooled_qsa_shared_op(True), **keywords),
             )
-            if envs.VLLM_TPU_MTP_LOOP_MAIN_KV_ONLY:
+            if plan.value("VLLM_TPU_MTP_LOOP_MAIN_KV_ONLY"):
                 self._shared_main_kv_op = partial(
                     build_pooled_qsa_shared_op(False, main_kv_only=True), **keywords
                 )
@@ -607,8 +610,7 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
         # library is not imported when it is off.
         self._select_keywords = keywords
         self._select_op = None
-        raw_mk = os.environ.get("VLLM_TPU_MEGAKERNEL", "")  # experimental-env-read: MK
-        raw_mk = raw_mk.strip().lower()
+        raw_mk = plan.value("VLLM_TPU_MEGAKERNEL").strip().lower()
         if raw_mk and raw_mk not in ("0", "false", "off"):
             from .ops.qsa_op import build_pooled_qsa_select_op
 
@@ -719,7 +721,7 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
                     kv_heads=self.num_kv_heads,
                     **keywords,
                 )
-            if envs.VLLM_TPU_QSA_PREFILL_UNION_PROBE:
+            if VLLM_TPU_QSA_PREFILL_UNION_PROBE:
                 self._attach_union_probe(pool)
 
     def get_kv_cache_spec(self, vllm_config):
@@ -860,7 +862,7 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
 
         options = get_current_vllm_config().additional_config.get("qwen4_exp", {})
         if not bsp.bound_stab_enabled(
-            envs.VLLM_TPU_QSA_PREFILL_BOUND_STAB,
+            plan.value("VLLM_TPU_QSA_PREFILL_BOUND_STAB"),
             options.get("qsa_prefill_bound_stab", False),
         ):
             return

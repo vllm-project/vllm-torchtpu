@@ -16,131 +16,42 @@
 The only switch is the optional
 ``--additional-config '{"model_plan": {"profile": "<name>"}}'`` (default
 `profiles.DEFAULT_PROFILE`). Each slot takes the first variant of the
-profile's list whose ``eligible(vllm_config)`` holds.
+profile's list whose ``eligible(vllm_config)`` holds; the features are
+`variants.DEFAULTS` with the picked variants' values on top.
 
-The config hook and the model bind the plan of their config (`bind`); code
-that has no config at hand (kernels, ops) reads a feature with `value`.
-Unbound (unit tests), `UNBOUND_PLAN` applies.
+The config hook and the runner bind the plan of their config (`bind`). Model
+code reads a feature with `value`; kernel, op and megakernel modules never
+import the plan: `bind` pushes their features into each module's
+``configure`` (`KERNEL_OPTIONS`). Unbound (unit tests), `variants.DEFAULTS`
+applies. Nothing here reads the environment.
 """
 
+import contextlib
 import importlib
-import os
+import importlib.util
+import sys
+from collections.abc import Iterator
 from typing import Any
 
 from .profiles import DEFAULT_PROFILE, PROFILES
-from .variants import PLAIN, SERVED, VARIANTS
+from .variants import DEFAULTS, VARIANTS
 
 PLAN_KEY = "model_plan"
 _PLAN_FIELDS = frozenset({"profile"})
-_bound: dict[str, str] | None = None
-_bound_config_overrides: dict[str, Any] = {}
-
-# Served reference semantics (served behavior identical to the served
-# reference config at every concurrency): each feature below takes its
-# environment variable (same name, same parse as the reference envs.py) when
-# it is set, else the reference default, whatever the profile picks. The
-# served recipe sets them per concurrency (c1-c8 / c16 / c32 / c48), which no
-# config value tells apart.
-_BOOL = "bool"
-_UINT = "nonnegative_int"
-_OPT_INT = "optional_int"
-REFERENCE_ENV: dict[str, tuple[str, Any]] = {
-    # decode_batch slot.
-    "QWEN4_EXP_PREFILL_SP_SHARED_LOCAL": (_BOOL, False),
-    "TPU_GDN_CHUNK_PAIR": (_BOOL, False),
-    "VLLM_TPU_GDN_CONV_WEIGHT_KMAJOR": (_BOOL, False),
-    "VLLM_TPU_HC_PREFILL_COMBINE_MIX": (_BOOL, False),
-    "VLLM_TPU_HC_PREFILL_WIDE_TILE": (_UINT, 0),
-    "VLLM_TPU_QSA_COMPRESSED_PAIR_SHIFT": (_BOOL, False),
-    "VLLM_TPU_QSA_COMPRESSED_RUN_WRITE": (_BOOL, True),
-    "VLLM_TPU_QSA_DCP_HEAD_EXCHANGE": (_BOOL, False),
-    "VLLM_TPU_QSA_DCP_PREFILL_QUERY_BLOCK": (_UINT, 1024),
-    "VLLM_TPU_QSA_DCP_Q_GATHER": (_BOOL, False),
-    "VLLM_TPU_QSA_DECODE_COMPACT_SCHEDULE": (_BOOL, False),
-    "VLLM_TPU_QSA_DECODE_RPA_BKV": (_UINT, 256),
-    "VLLM_TPU_QSA_DECODE_RPA_LANES": (_UINT, 8),
-    "VLLM_TPU_QSA_DECODE_RPA_MAX_QUERIES": (_UINT, 0),
-    "VLLM_TPU_QSA_INDEXER_MIXED_ONLY": (_BOOL, False),
-    "VLLM_TPU_QSA_MAIN_KV_DCP": (_UINT, 0),
-    "VLLM_TPU_QWEN4_FUSED_PREP_FUNCTIONAL": (_BOOL, False),
-    # c48_stack slot: served at c48 only, by env, like the slot above.
-    "VLLM_TPU_GDN_HOIST_METADATA": (_BOOL, False),
-    "VLLM_TPU_HC_PREFILL_INJECT": (_BOOL, False),
-    "VLLM_TPU_HC_PREFILL_UP_T": (_BOOL, False),
-    "VLLM_TPU_PLE_HOST_FAST_LOOKUP": (_BOOL, False),
-    "VLLM_TPU_PLE_HOST_OVERLAP": (_BOOL, False),
-    "VLLM_TPU_QSA_COMPRESSED_DCP": (_BOOL, False),
-    "VLLM_TPU_QSA_DCP_GATE_IN_COMBINE": (_BOOL, False),
-    "VLLM_TPU_QSA_DCP_QGATE_PAIR_MAJOR": (_BOOL, False),
-    "VLLM_TPU_QSA_DCP_SHARD_MERGE": (_BOOL, False),
-    "VLLM_TPU_QSA_DCP_SPLIT_LSE": (_BOOL, False),
-    "VLLM_TPU_QSA_DECODE_TOKEN_SHARD": (_BOOL, False),
-    "VLLM_TPU_QSA_FUSED_DCP_BLOCKS": (_BOOL, False),
-    "VLLM_TPU_QSA_INDEXER_HOIST_META": (_BOOL, False),
-    "VLLM_TPU_QSA_INDEXER_TILE_ALIGNED_SCORES": (_BOOL, False),
-    "VLLM_TPU_QSA_MTP_KV_DCP": (_BOOL, False),
-    "VLLM_TPU_QSA_PREFILL_BITSET_OWNED": (_BOOL, False),
-    "VLLM_TPU_QSA_PREFILL_LIVE_MASK_PADDED": (_BOOL, False),
-    # pool_budget slot: None (unset) is the reference's own default.
-    "QWEN4_EXP_MAX_POOL_BYTES": (_OPT_INT, None),
-    # Always on in the layer-1 code, served only at some concurrencies:
-    # the QSA decode fetch set (c16+).
-    "VLLM_TPU_QSA_DECODE_FAST_FETCH": (_BOOL, False),
-    "VLLM_TPU_QSA_DECODE_LEAN_FETCH": (_BOOL, False),
-    "VLLM_TPU_QSA_DECODE_SHARED_SCHEDULE": (_BOOL, False),
-    "VLLM_TPU_QSA_DECODE_SINGLE_KV_BLOCK": (_UINT, 256),
-    "VLLM_TPU_QSA_DECODE_SLOT_READ": (_BOOL, False),
-    "VLLM_TPU_QSA_RING_SELECT": (_BOOL, False),
-    "VLLM_TPU_QSA_RING_DMA_BATCH": (_UINT, 0),
-}
-_TRUE_STRINGS = ("true", "1", "yes", "on")
-_FALSE_STRINGS = ("false", "0", "no", "off")
-
-
-def _parse_reference_env(name: str, kind: str, default: Any) -> Any:
-    """The reference envs.env_bool / env_nonnegative_int / env_optional_int."""
-    raw = os.environ.get(name)  # experimental-env-read: served reference flags
-    if kind == _OPT_INT:
-        return default if raw is None or raw == "" else int(raw)
-    if raw is None or raw.strip() == "":
-        return default
-    if kind == _BOOL:
-        lowered = raw.strip().lower()
-        if lowered in _TRUE_STRINGS:
-            return True
-        if lowered in _FALSE_STRINGS:
-            return False
-        raise ValueError(
-            f"Invalid boolean value '{raw}' for {name}. "
-            f"Valid options: {_TRUE_STRINGS + _FALSE_STRINGS} (any case)."
-        )
-    try:
-        value = int(raw)
-    except ValueError:
-        raise ValueError(f"Invalid integer value '{raw}' for {name}") from None
-    if value < 0:
-        raise ValueError(f"Invalid value '{value}' for {name}: must be >= 0.")
-    return value
-
-
-def reference_overrides() -> dict[str, Any]:
-    """The `REFERENCE_ENV` features from the environment, plus the bound
-    config's reference keys (`config_overrides`)."""
-    out = {
-        name: _parse_reference_env(name, kind, default)
-        for name, (kind, default) in REFERENCE_ENV.items()
-    }
-    out.update(_bound_config_overrides)
-    return out
 
 
 def config_overrides(vllm_config: Any) -> dict[str, Any]:
-    """The reference's ``--additional-config`` reads of plan features:
+    """Plan features the served config sets through ``--additional-config``:
     ``qwen4_exp.engram_config.cpu_offload`` -> PLE_CPU_OFFLOAD (default off)."""
     additional = vllm_config.additional_config
     qwen = additional.get("qwen4_exp", {}) if isinstance(additional, dict) else {}
     engram = qwen.get("engram_config", {}) if isinstance(qwen, dict) else {}
     return {"PLE_CPU_OFFLOAD": bool(engram.get("cpu_offload", False))}
+
+
+_UNBOUND_FEATURES: dict[str, Any] = {**DEFAULTS, "PLE_CPU_OFFLOAD": False}
+_bound: dict[str, str] | None = None
+_features: dict[str, Any] = dict(_UNBOUND_FEATURES)
 
 
 def profile_name(vllm_config: Any) -> str:
@@ -179,13 +90,82 @@ def resolve_plan(vllm_config: Any) -> dict[str, str]:
     return plan
 
 
-# Kernel and op modules never import the plan: `bind` pushes their slot
-# features into each module's ``configure`` ({option key: feature}).
-def _same(*features: str) -> dict[str, str]:
-    return {feature: feature for feature in features}
+def features(
+    plan: dict[str, str] | None = None, vllm_config: Any = None
+) -> dict[str, Any]:
+    """Feature name -> value: `variants.DEFAULTS` with the plan's variants on
+    top (default: the bound features), then the config's own reads
+    (`config_overrides`) when a config is given."""
+    if plan is None and vllm_config is None:
+        return dict(_features)
+    out = dict(_UNBOUND_FEATURES)
+    for slot, name in (plan or {}).items():
+        out.update(VARIANTS[slot][name].features)
+    if vllm_config is not None:
+        out.update(config_overrides(vllm_config))
+    return out
+
+
+# Kernel and op modules never import the plan: `bind` pushes their features
+# into each module's ``configure`` ({option key: feature}).
+def _same(*names: str) -> dict[str, str]:
+    return {name: name for name in names}
 
 
 KERNEL_OPTIONS: dict[str, dict[str, str]] = {
+    ".kernels.adaptive_fused_moe.layer": _same(
+        "MOE_ADAPTIVE_SKIP_UNROUTED",
+    ),
+    ".kernels.adaptive_fused_moe.vllm_adapter": _same(
+        "MOE_ADAPTIVE_2D_CHANNEL_SCALES",
+    ),
+    ".kernels.block_sparse_gqa_prefill": _same(
+        "VLLM_TPU_QSA_PREFILL_BITSET_OWNED",
+        "VLLM_TPU_QSA_PREFILL_LEAN",
+        "VLLM_TPU_QSA_PREFILL_LIVE_MASK_PADDED",
+        "VLLM_TPU_QSA_PREFILL_ALIGN_DMA",
+        "VLLM_TPU_QSA_PREFILL_ALIGN_GATHER",
+        "VLLM_TPU_QSA_PREFILL_BITSET_RANGED",
+        "VLLM_TPU_QSA_PREFILL_LANE_SUM",
+        "VLLM_TPU_QSA_PREFILL_LAZY_SOFTMAX",
+        "VLLM_TPU_QSA_PREFILL_LEAN_WRAPPER",
+        "VLLM_TPU_QSA_PREFILL_PAGE_COPIES",
+        "VLLM_TPU_QSA_PREFILL_PREFIX_PAGES",
+        "VLLM_TPU_QSA_PREFILL_VPU",
+    ),
+    ".kernels.gdn_v3.wrapper": _same(
+        "TPU_GDN_CHUNK_PAIR",
+        "TPU_ENABLE_GDN_DYNAMIC_TILING",
+        "TPU_GDN_KERNEL_ZERO_OUT",
+        "TPU_GDN_RAW_BA",
+        "TPU_GDN_RAW_QKV",
+        "VLLM_TPU_GDN_V3_SINGLE_LAUNCH",
+    ),
+    ".kernels.ple": _same(
+        "VLLM_TPU_PLE_CONV_HISTORY_FAST",
+    ),
+    ".kernels.pooled_qsa": _same(
+        "VLLM_TPU_QSA_COMPRESSED_PAIR_SHIFT",
+        "VLLM_TPU_QSA_COMPRESSED_RUN_WRITE",
+        "VLLM_TPU_QSA_INDEXER_MIXED_ONLY",
+        "VLLM_TPU_QSA_FUSED_DCP_BLOCKS",
+        "VLLM_TPU_QSA_INDEXER_HOIST_META",
+        "VLLM_TPU_QSA_INDEXER_TILE_ALIGNED_SCORES",
+        "VLLM_TPU_QSA_DECODE_POOL_PAGE_DMA",
+        "VLLM_TPU_QSA_DECODE_POOL_PAGE_TABLE",
+        "VLLM_TPU_QSA_INDEXER_SC_BOUNDED_COPY",
+        "VLLM_TPU_QSA_PREFILL_SC_BOUNDED_COPY",
+        "VLLM_TPU_QSA_DECODE_SINGLE_KV_BLOCK",
+        "VLLM_TPU_QSA_RING_SELECT",
+        "VLLM_TPU_QSA_DECODE_KV_BLOCK",
+        "VLLM_TPU_QSA_DECODE_QUERY_BLOCK",
+        "VLLM_TPU_QSA_MAIN_RUN_WRITE",
+        "VLLM_TPU_QSA_MAIN_RUN_WRITE_TILE",
+        "VLLM_TPU_QSA_PREFILL_INDEXER_BKV",
+        "VLLM_TPU_QSA_PREFILL_INDEXER_SMALL_CHUNK",
+        "VLLM_TPU_QSA_RING_DMA_BATCH",
+        "VLLM_TPU_QSA_VISIBLE_BYPASS",
+    ),
     ".kernels.qsa": _same(
         "VLLM_TPU_QSA_INDEXER_UPDATE_SHIFT",
     ),
@@ -201,31 +181,62 @@ KERNEL_OPTIONS: dict[str, dict[str, str]] = {
         "VLLM_TPU_QSA_DECODE_LEAN_FETCH",
         "VLLM_TPU_QSA_DECODE_SLOT_READ",
         "VLLM_TPU_QSA_DECODE_FAST_FETCH",
+        "VLLM_TPU_QSA_DECODE_RPA_SKIP_EMPTY",
+        "VLLM_TPU_QSA_PREFILL_LEAN",
+        "VLLM_TPU_QSA_PREFILL_UNION_CAP",
+        "VLLM_TPU_QSA_PREFILL_UNION_DCP",
+        "VLLM_TPU_QSA_PREFILL_UNION_KV_TILE",
+        "VLLM_TPU_QSA_PREFILL_UNION_MIN_CONTEXT",
+        "VLLM_TPU_QSA_PREFILL_UNION_WALK",
+        "VLLM_TPU_RPA_SCHEDULE_HBM",
     ),
-    ".kernels.pooled_qsa": _same(
-        "VLLM_TPU_QSA_COMPRESSED_PAIR_SHIFT",
-        "VLLM_TPU_QSA_COMPRESSED_RUN_WRITE",
-        "VLLM_TPU_QSA_INDEXER_MIXED_ONLY",
-        "VLLM_TPU_QSA_FUSED_DCP_BLOCKS",
-        "VLLM_TPU_QSA_INDEXER_HOIST_META",
-        "VLLM_TPU_QSA_INDEXER_TILE_ALIGNED_SCORES",
-        "VLLM_TPU_QSA_DECODE_POOL_PAGE_DMA",
-        "VLLM_TPU_QSA_DECODE_POOL_PAGE_TABLE",
-        "VLLM_TPU_QSA_INDEXER_SC_BOUNDED_COPY",
-        "VLLM_TPU_QSA_PREFILL_SC_BOUNDED_COPY",
-        "VLLM_TPU_QSA_DECODE_SINGLE_KV_BLOCK",
-        "VLLM_TPU_QSA_RING_SELECT",
+    ".kernels.sorted_search": _same(
+        "VLLM_TPU_SORTED_SEARCH_MASK",
     ),
     ".kernels.tuned_block_sizes": _same(
         "VLLM_TPU_QSA_RING_DMA_BATCH",
     ),
-    ".kernels.block_sparse_gqa_prefill": _same(
-        "VLLM_TPU_QSA_PREFILL_BITSET_OWNED",
-        "VLLM_TPU_QSA_PREFILL_LEAN",
-        "VLLM_TPU_QSA_PREFILL_LIVE_MASK_PADDED",
+    ".kernels.vllm_adapter": _same(
+        "TPU_QWEN4_HC_PREFILL_NORM",
     ),
-    ".kernels.gdn_v3.wrapper": _same(
-        "TPU_GDN_CHUNK_PAIR",
+    ".megakernel.options": _same(
+        "VLLM_KV_CACHE_LAYOUT",
+        "VLLM_TPU_DRAFT_LM_HEAD_FP8",
+        "VLLM_TPU_FUSED_DRAFT_LOOP",
+        "VLLM_TPU_MEGAKERNEL",
+        "VLLM_TPU_MK_AR_HIER_SMALL",
+        "VLLM_TPU_MK_BUCKET_TUNE",
+        "VLLM_TPU_MK_COMPRESSED_UNIQUE_WRITE",
+        "VLLM_TPU_MK_DRAFT",
+        "VLLM_TPU_MK_DRAFT_LOOP",
+        "VLLM_TPU_MK_EXPERT_COPIES",
+        "VLLM_TPU_MK_HC_FP8",
+        "VLLM_TPU_MK_QSA_UNION_SPLIT",
+        "VLLM_TPU_MK_QSA_XMERGE",
+        "VLLM_TPU_MK_QSA_XREQ_PREFETCH",
+        "VLLM_TPU_MK_QSEL_ASYNC",
+        "VLLM_TPU_MK_SCATTER_DEEP",
+        "VLLM_TPU_MK_STACKED_QSA_WRITES",
+        "VLLM_TPU_MK_TRYFWD_LEAN",
+        "VLLM_TPU_MK_WHOLE_BATCHED_INPUTS",
+        "VLLM_TPU_MK_WHOLE_L45",
+        "VLLM_TPU_MK_WHOLE_L47",
+        "VLLM_TPU_MK_WHOLE_SKIP_IDLE",
+        "VLLM_TPU_MTP_DRAFT_ROWS",
+        "VLLM_TPU_MTP_LOOP_MAIN_KV_ONLY",
+        "VLLM_TPU_PREFLAT_FWD_ARGS",
+        "VLLM_TPU_QSA_COMPRESSED_DCP",
+        "VLLM_TPU_QSA_COMPRESSED_RUN_WRITE",
+        "VLLM_TPU_QSA_MTP_KV_DCP",
+    ),
+    ".ops.gdn_attention_op": {
+        "GDN_HOIST_METADATA": "VLLM_TPU_GDN_HOIST_METADATA",
+        "GDN_CONV_WEIGHT_KMAJOR": "VLLM_TPU_GDN_CONV_WEIGHT_KMAJOR",
+        "VLLM_TPU_GDN_STEP_KERNEL_METADATA": "VLLM_TPU_GDN_STEP_KERNEL_METADATA",
+        "VLLM_TPU_MAMBA_TAIL_FOLD": "VLLM_TPU_MAMBA_TAIL_FOLD",
+    },
+    ".ops.ple_op": _same(
+        "VLLM_TPU_PLE_FUSED_GATE",
     ),
     ".ops.qsa_op": {
         "QSA_DCP_HEAD_EXCHANGE": "VLLM_TPU_QSA_DCP_HEAD_EXCHANGE",
@@ -233,87 +244,77 @@ KERNEL_OPTIONS: dict[str, dict[str, str]] = {
         "QSA_DCP_Q_GATHER": "VLLM_TPU_QSA_DCP_Q_GATHER",
         "QSA_DCP_QGATE_PAIR_MAJOR": "VLLM_TPU_QSA_DCP_QGATE_PAIR_MAJOR",
         "QSA_DCP_SHARD_MERGE": "VLLM_TPU_QSA_DCP_SHARD_MERGE",
-    },
-    ".ops.gdn_attention_op": {
-        "GDN_HOIST_METADATA": "VLLM_TPU_GDN_HOIST_METADATA",
-        "GDN_CONV_WEIGHT_KMAJOR": "VLLM_TPU_GDN_CONV_WEIGHT_KMAJOR",
+        "VLLM_TPU_QSA_DCP_PACK_LISTS": "VLLM_TPU_QSA_DCP_PACK_LISTS",
     },
 }
 
 
-def configure_kernels(plan: dict[str, str] | None = None) -> None:
-    """Hand each kernel / op module its slot features."""
-    feats = features(plan)
+def configure_kernels(*, import_all: bool = True) -> None:
+    """Hand each kernel / op module its features; with ``import_all`` off,
+    only the modules already imported (the rest start from the defaults)."""
     for module, keys in KERNEL_OPTIONS.items():
-        importlib.import_module(module, __package__).configure(
-            **{key: feats[feature] for key, feature in keys.items()}
+        name = importlib.util.resolve_name(module, __package__)
+        if not import_all and name not in sys.modules:
+            continue
+        importlib.import_module(name).configure(
+            **{key: _features[feature] for key, feature in keys.items()}
         )
 
 
 def bind(vllm_config: Any) -> dict[str, str]:
     """Resolve and keep this process's plan, configure the kernels; returns it."""
-    global _bound, _bound_config_overrides
+    global _bound, _features
     _bound = resolve_plan(vllm_config)
-    _bound_config_overrides = config_overrides(vllm_config)
-    configure_kernels(_bound)
+    _features = features(_bound, vllm_config)
+    configure_kernels()
     return dict(_bound)
 
 
 def unbind() -> None:
-    global _bound, _bound_config_overrides
+    """Back to `variants.DEFAULTS` (tests)."""
+    global _bound, _features
     _bound = None
-    _bound_config_overrides = {}
+    _features = dict(_UNBOUND_FEATURES)
+    configure_kernels(import_all=False)
 
 
-# Without a bound config (unit tests, tools) every slot takes its plain
-# variant: the behavior the code has with no setup-specific feature on.
-UNBOUND_PLAN: dict[str, str] = {
-    "decode_batch": "small",
-    "c48_stack": "off",
-    "pool_budget": "auto",
-}
+@contextlib.contextmanager
+def override(**values: Any) -> Iterator[None]:
+    """Serve these feature values on top of the current ones inside the block
+    (tests, tools); unknown names raise."""
+    global _features
+    unknown = set(values) - set(_features)
+    if unknown:
+        raise KeyError(f"no Qwen3.8-Flash plan features {sorted(unknown)}")
+    saved = _features
+    _features = {**saved, **values}
+    configure_kernels()
+    try:
+        yield
+    finally:
+        _features = saved
+        configure_kernels(import_all=False)
 
 
-def bound_plan() -> dict[str, str]:
-    """The bound plan, else `UNBOUND_PLAN`."""
-    if _bound is not None:
-        return dict(_bound)
-    return dict(UNBOUND_PLAN)
-
-
-def features(
-    plan: dict[str, str] | None = None, *, plain: bool | None = None
-) -> dict[str, Any]:
-    """Feature name -> value for a plan (default: the bound plan).
-
-    The always-served features (`variants.SERVED`) apply to a bound or given
-    plan; unbound (``plain``) code sees `variants.PLAIN` instead. The
-    `REFERENCE_ENV` features follow the reference's environment semantics.
-    """
-    if plain is None:
-        plain = plan is None and _bound is None
-    out: dict[str, Any] = dict(PLAIN if plain else SERVED)
-    for slot, name in (plan or bound_plan()).items():
-        out.update(VARIANTS[slot][name].features)
-    out.update(reference_overrides())
-    return out
+def bound_plan() -> dict[str, str] | None:
+    """The bound plan ({slot: variant}), else None."""
+    return dict(_bound) if _bound is not None else None
 
 
 def value(name: str) -> Any:
     """One feature of the bound plan (see `variants`)."""
-    feats = features()
-    if name not in feats:
-        raise KeyError(f"no Qwen3.8-Flash plan feature {name!r}")
-    return feats[name]
+    try:
+        return _features[name]
+    except KeyError:
+        raise KeyError(f"no Qwen3.8-Flash plan feature {name!r}") from None
 
 
 def compile_key_factors(vllm_config: Any = None) -> dict[str, Any]:
     """The bound plan and its feature values, for the compile-cache key.
 
-    Both change graphs: the features tell the always-served set from the
-    plain one, and catch an edit of a variant's values in `variants`, which
-    is not one of the hashed source paths. `vllm_config` is the argument
-    `register_compile_cache_key` passes its `env_factors`; the plan is
-    already bound to it.
+    The features change graphs, and an edit of a variant's values in
+    `variants` is not one of the hashed source paths. `vllm_config` is the
+    argument `register_compile_cache_key` passes its `env_factors`; the plan
+    is already bound to it.
     """
-    return {"model_plan": bound_plan(), "model_plan_features": features()}
+    return {"model_plan": bound_plan(), "model_plan_features": dict(_features)}

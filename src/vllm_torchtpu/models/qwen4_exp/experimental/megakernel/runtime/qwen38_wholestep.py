@@ -35,13 +35,15 @@ from typing import Any
 import torch
 from torch import nn
 
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import envs
+from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import options as mk_options
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.mamba_slots import (
     mamba_ckpt_of,
     mamba_state_of,
 )
-from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.qsa_full_c import UNION_STATS_REQS
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.qsa_full_c import (
+    UNION_STATS_REQS,
+)
 
 from .qwen38_segment_call import T_VERIFY
 from .qwen38_wholestep_cache import QSALayerCache
@@ -52,6 +54,10 @@ from .qwen38_wholestep_call import (
     wholestep_tiles,
 )
 
+# Not set by any served agentx config: the reference default.
+VLLM_TPU_MK_STACKED_MAMBA_OPERANDS = False
+VLLM_TPU_STAGED_WALK_STACKED = False
+
 logger = init_logger(__name__)
 
 FIRST_LAYER, LAST_LAYER = 3, 47  # kernel covers model layers [FIRST_LAYER, LAST_LAYER)
@@ -60,7 +66,7 @@ L_WHOLE = LAST_LAYER - FIRST_LAYER
 
 def stacked_mamba_operands() -> bool:
     """VLLM_TPU_MK_STACKED_MAMBA_OPERANDS (needs the staged walk's stacks)."""
-    return bool(envs.VLLM_TPU_MK_STACKED_MAMBA_OPERANDS and envs.VLLM_TPU_STAGED_WALK_STACKED)
+    return bool(VLLM_TPU_MK_STACKED_MAMBA_OPERANDS and VLLM_TPU_STAGED_WALK_STACKED)
 
 
 def qsa_layer_cache(attn: Any) -> QSALayerCache:
@@ -178,8 +184,12 @@ class Qwen38WholeStep(nn.Module):
         tail: bool | None = None,
     ) -> None:
         super().__init__()
-        from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.exec_spec import ExecSpec
-        from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.spec import wholestep_spec
+        from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.exec_spec import (
+            ExecSpec,
+        )
+        from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.spec import (
+            wholestep_spec,
+        )
 
         from .qwen38_wholestep_weights import pack_wholestep_operands
 
@@ -188,11 +198,11 @@ class Qwen38WholeStep(nn.Module):
         ids = list(range(FIRST_LAYER, LAST_LAYER))
         # `tail` (VLLM_TPU_MK_WHOLE_L47): model layer LAST_LAYER (the last QSA layer) as a
         # one-layer kernel in the same call; its operands follow the main kernel's.
-        self.tail = envs.VLLM_TPU_MK_WHOLE_L47 if tail is None else tail
+        self.tail = mk_options.VLLM_TPU_MK_WHOLE_L47 if tail is None else tail
         # VLLM_TPU_MK_WHOLE_L45: layer LAST_LAYER in the main kernel itself (L = 45, a
         # partial last cycle of its QSA layer) instead of a second one-layer kernel.
         # `tail` keeps meaning "L47 ran in the call" (the model skips its stock path).
-        self.fused = bool(envs.VLLM_TPU_MK_WHOLE_L45)
+        self.fused = bool(mk_options.VLLM_TPU_MK_WHOLE_L45)
         self.tail = self.tail or self.fused
         if self.tail:
             assert self.layers[LAST_LAYER].layer_type == "full_attention", LAST_LAYER
@@ -226,7 +236,7 @@ class Qwen38WholeStep(nn.Module):
                     n_layers=n_layers,
                     **indexed_options(),
                 ),
-                hc_fp8=envs.VLLM_TPU_MK_HC_FP8,
+                hc_fp8=mk_options.VLLM_TPU_MK_HC_FP8,
                 # the main kernel only (a one-layer tail kernel keeps E / R slots)
                 expert_slots=expert_slots(g, R) if layers > 1 else 0,
             )
@@ -243,7 +253,7 @@ class Qwen38WholeStep(nn.Module):
         ops = pack_wholestep_operands(model, g, spec, ex, ids)
         if self.tail and not self.fused:  # L45 packs LAST_LAYER in the main kernel (no tail kernel)
             ops += pack_wholestep_operands(model, g, spec_for(1, 1), ex, tail_ids)
-        if envs.VLLM_TPU_MK_HC_FP8:
+        if mk_options.VLLM_TPU_MK_HC_FP8:
             logger.info(
                 "Qwen3.8 whole-step: VLLM_TPU_MK_HC_FP8 converts the HC mix weights of "
                 "target layers %d..%d (attn/linear-attn HC + MLP HC) to FP8 E4M3 with "

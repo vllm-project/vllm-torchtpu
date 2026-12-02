@@ -35,7 +35,6 @@ from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.model_loader import get_model_loader
 from vllm.v1.kv_cache_interface import FullAttentionSpec
 
-from vllm_torchtpu import envs as shared_envs  # experimental-env-read: shared MoE flag
 from vllm_torchtpu.layers.adapter import token_padding
 from vllm_torchtpu.layers.adapter.pipelined_fused_moe import (
     fixed_moe_collection_chunks,
@@ -63,11 +62,15 @@ from vllm_torchtpu.spec_decode.utils import (
 )
 from vllm_torchtpu.utils import synchronize_tensors
 
-from .. import envs
+from .. import plan
 from ..compilation.direct_dispatch import tpu_compile
-from ..megakernel import envs as mk_envs
 from ..megakernel.errors import MegakernelConfigError, MegakernelSetupError
 from .shard_argmax import attach_fp8_head, greedy_draft_token
+
+# Not set by any served agentx config: the reference default.
+VLLM_TPU_DRAFT_CARRY_SHARD_ARGMAX = False
+VLLM_TPU_FUSED_ASYNC_DRAFT_SEED = True
+VLLM_TPU_MK_ALLOW_FALLBACK = False
 
 # Sentinel for rejected / padding slots in the rejection-sampler output (and the
 # async substitution tensors). Matches RejectionSampler.PLACEHOLDER_TOKEN_ID and
@@ -273,7 +276,9 @@ def _use_fused_async_draft_seed(
     tensors are always on TPU; the device check only routes the CPU unit tests,
     which the tpu backend cannot trace, to the eager path."""
     return (
-        bool(envs.VLLM_TPU_FUSED_ASYNC_DRAFT_SEED and envs.VLLM_TPU_DRAFT_SEED_FUSED)
+        bool(
+            VLLM_TPU_FUSED_ASYNC_DRAFT_SEED and plan.value("VLLM_TPU_DRAFT_SEED_FUSED")
+        )
         and not overrides
         and next_tokens.device.type == "tpu"
     )
@@ -291,7 +296,7 @@ def _mk_program(fn, what: str):
     spec-decode warmup and served as dead (exos j-5ac1be1f: partitionId compile
     error in qwen38_mk_draft_t1, warmup "continuing", every request failed).
     VLLM_TPU_MK_ALLOW_FALLBACK=1 keeps the original exception."""
-    if mk_envs.VLLM_TPU_MK_ALLOW_FALLBACK:
+    if VLLM_TPU_MK_ALLOW_FALLBACK:
         return fn
 
     def call(*args, **kwargs):
@@ -531,14 +536,14 @@ class Eagle3Proposer(_SharedEagle3Proposer):
             materialize_if_mismatched=False,
         )
         # MOE_FUSED_EP_SORTED_GATHER: the shared EP MoE's device order.
-        sg = shared_envs.MOE_FUSED_EP_SORTED_GATHER  # experimental-env-read: MoE
-        if mk_envs.VLLM_TPU_MK_DRAFT_FUSED_LOOP and not sg:
+        sg = plan.value("MOE_FUSED_EP_SORTED_GATHER")
+        if plan.value("VLLM_TPU_MK_DRAFT_FUSED_LOOP") and not sg:
             # One program cannot hold the MK draft kernel (rank-ordered mesh) and
             # the draft MoE kernel on an EP mesh in device-id order.
             raise ValueError(
                 "VLLM_TPU_MK_DRAFT_FUSED_LOOP needs MOE_FUSED_EP_SORTED_GATHER=1"
             )
-        if envs.VLLM_TPU_DRAFT_LM_HEAD_FP8:
+        if plan.value("VLLM_TPU_DRAFT_LM_HEAD_FP8"):
             if not attach_fp8_head(self.draft_model):
                 raise ValueError(
                     "VLLM_TPU_DRAFT_LM_HEAD_FP8 needs VLLM_TPU_DRAFT_SHARD_ARGMAX "
@@ -609,7 +614,7 @@ class Eagle3Proposer(_SharedEagle3Proposer):
         `_precompile_async_seed_inputs` warms the same values."""
         if (
             self._draft_rows
-            and envs.VLLM_TPU_DRAFT_SEED_EXTRAS
+            and plan.value("VLLM_TPU_DRAFT_SEED_EXTRAS")
             and chunk.sequence_layout_plan.descriptor
             == DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR
         ):
@@ -994,7 +999,7 @@ class Eagle3Proposer(_SharedEagle3Proposer):
         (built on first use, after the driver attached the MK draft); else None."""
         inner = getattr(self.draft_model, "model", None)
         if (
-            not mk_envs.VLLM_TPU_MK_DRAFT_LOOP
+            not plan.value("VLLM_TPU_MK_DRAFT_LOOP")
             or getattr(inner, "mk_draft", None) is None
         ):
             return None
@@ -1034,7 +1039,7 @@ class Eagle3Proposer(_SharedEagle3Proposer):
 
     def _mk_draft_count(self, key: str) -> None:
         """VLLM_TPU_MK_DRAFT: per-path step-0 count, logged with the MK step mix."""
-        if not mk_envs.VLLM_TPU_MK_DRAFT:
+        if not plan.value("VLLM_TPU_MK_DRAFT"):
             return
         count = getattr(
             getattr(getattr(self.draft_model, "model", None), "mk_draft", None),
@@ -1050,7 +1055,11 @@ class Eagle3Proposer(_SharedEagle3Proposer):
         """VLLM_TPU_MK_DRAFT step 0: the MK draft is attached and this step's target
         forward ran the whole-step megakernel (a uniform verify step: 4 rows per
         request), one chunk, draft rows, default sequence layout."""
-        if not mk_envs.VLLM_TPU_MK_DRAFT or num_chunks != 1 or not self._draft_rows:
+        if (
+            not plan.value("VLLM_TPU_MK_DRAFT")
+            or num_chunks != 1
+            or not self._draft_rows
+        ):
             return False
         inner = getattr(self.draft_model, "model", None)
         if getattr(inner, "mk_draft", None) is None:
@@ -1163,7 +1172,7 @@ class Eagle3Proposer(_SharedEagle3Proposer):
         stock) the step would pick at p."""
         if width < rows or self._loop_bucket(width) != width:
             return False
-        if not mk_envs.VLLM_TPU_MK_DRAFT_LOOP:
+        if not plan.value("VLLM_TPU_MK_DRAFT_LOOP"):
             return True
         return (self._mk_fused_loop_for(rows) is None) == (
             self._mk_fused_loop_for(width) is None
@@ -1232,10 +1241,10 @@ class Eagle3Proposer(_SharedEagle3Proposer):
         """VLLM_TPU_MK_DRAFT_FUSED_LOOP on a step that would run MK step 0 then the
         stock fused loop (not the MK loop, not EP-DP lockstep)."""
         return (
-            mk_envs.VLLM_TPU_MK_DRAFT_FUSED_LOOP
+            plan.value("VLLM_TPU_MK_DRAFT_FUSED_LOOP")
             and num_steps > 1
             and self._mtp_fused_loop is not None
-            and not mk_envs.VLLM_TPU_MK_DRAFT_LOOP
+            and not plan.value("VLLM_TPU_MK_DRAFT_LOOP")
             and not self.runner._dp_lockstep_enabled()
         )
 
@@ -1800,7 +1809,7 @@ class Eagle3Proposer(_SharedEagle3Proposer):
         real, so padded draft rows get zero route weight. The next target
         forward writes its own (_token_padding_update)."""
         state = token_padding._padding_state
-        if not envs.VLLM_TPU_MTP_DRAFT_PADDING_MASK or state is None:
+        if not plan.value("VLLM_TPU_MTP_DRAFT_PADDING_MASK") or state is None:
             return
         update_from_device = getattr(state, "update_from_device", None)
         if update_from_device is None:
@@ -1879,7 +1888,7 @@ class Eagle3Proposer(_SharedEagle3Proposer):
         indices = indices.clamp_min(0)
         positions_carry = torch.index_select(positions, positions.ndim - 1, indices)
         d2t = getattr(self.draft_model, "draft_id_to_target_id", None)
-        if d2t is None and envs.VLLM_TPU_DRAFT_CARRY_SHARD_ARGMAX:
+        if d2t is None and VLLM_TPU_DRAFT_CARRY_SHARD_ARGMAX:
             token = greedy_draft_token(self.draft_model, last_hidden)
         elif d2t is None:
             token = (
@@ -2178,7 +2187,7 @@ class Eagle3Proposer(_SharedEagle3Proposer):
             fused_token0 = None
             if (
                 self._draft_rows
-                and envs.VLLM_TPU_DRAFT_CARRY_FUSED
+                and plan.value("VLLM_TPU_DRAFT_CARRY_FUSED")
                 and not has_non_default_layout
             ):
                 # Position carry + first draft token in one program.
@@ -2486,9 +2495,8 @@ class Eagle3Proposer(_SharedEagle3Proposer):
             # keeps it. Always passed while the flag is on (all -1 without a
             # partial prefill): one program variant per warmed key.
             seed_override = None
-            if (
-                envs.VLLM_TPU_FUSED_ASYNC_DRAFT_SEED
-                and envs.VLLM_TPU_FUSED_DRAFT_SEED_PARTIAL
+            if VLLM_TPU_FUSED_ASYNC_DRAFT_SEED and plan.value(
+                "VLLM_TPU_FUSED_DRAFT_SEED_PARTIAL"
             ):
                 seed_override = self._seed_override(overrides, width)
             if _use_fused_async_draft_seed(
@@ -2612,7 +2620,7 @@ class Eagle3Proposer(_SharedEagle3Proposer):
             # width (bucket-shaped, see above). Bootstrap: pad to the loop
             # bucket p so the scatter hits a precompiled (T, p) key.
             if (
-                envs.VLLM_TPU_DRAFT_SEED_BOOTSTRAP_PAD
+                plan.value("VLLM_TPU_DRAFT_SEED_BOOTSTRAP_PAD")
                 and next_tokens_device is None
                 and 0 < num_reqs < p <= chunk.input_ids.shape[0]
             ):
@@ -2689,8 +2697,8 @@ class Eagle3Proposer(_SharedEagle3Proposer):
         on its output and hands the result over with `stash_verify_seed`."""
         if (
             chunk.draft_lengths is None
-            or not envs.VLLM_TPU_FUSED_ASYNC_DRAFT_SEED
-            or not envs.VLLM_TPU_DRAFT_SEED_FUSED
+            or not VLLM_TPU_FUSED_ASYNC_DRAFT_SEED
+            or not plan.value("VLLM_TPU_DRAFT_SEED_FUSED")
         ):
             return None
         runner = self.runner
@@ -2707,7 +2715,7 @@ class Eagle3Proposer(_SharedEagle3Proposer):
                 )
                 overrides[i] = req_state.get_token_id(seq_len)
         seed_override = None
-        if envs.VLLM_TPU_FUSED_DRAFT_SEED_PARTIAL:
+        if plan.value("VLLM_TPU_FUSED_DRAFT_SEED_PARTIAL"):
             seed_override = self._seed_override(overrides, width)
         elif overrides:
             return None
@@ -2736,7 +2744,9 @@ class Eagle3Proposer(_SharedEagle3Proposer):
         out = []
         for p, q in self._async_seed_warm_keys(num_tokens, width):
             rows = (
-                (q - 1,) if self._draft_rows and envs.VLLM_TPU_DRAFT_SEED_EXTRAS else ()
+                (q - 1,)
+                if self._draft_rows and plan.value("VLLM_TPU_DRAFT_SEED_EXTRAS")
+                else ()
             )
             # A chunk with a non-default sequence layout takes no extras.
             rows += (0,) if (pcp or not rows) else ()
@@ -2750,7 +2760,7 @@ class Eagle3Proposer(_SharedEagle3Proposer):
                         p,
                         num_rows,
                         torch.full((width,), -1, dtype=torch.int32).to(runner.device)
-                        if envs.VLLM_TPU_FUSED_DRAFT_SEED_PARTIAL
+                        if plan.value("VLLM_TPU_FUSED_DRAFT_SEED_PARTIAL")
                         else None,
                     )
                 )
@@ -3306,10 +3316,10 @@ class Eagle3Proposer(_SharedEagle3Proposer):
             return
         self._precompile_combine_hidden_states()
         self._precompile_draft_seed()
-        if envs.VLLM_TPU_DRAFT_SEED_FUSED and envs.VLLM_TPU_FUSED_ASYNC_DRAFT_SEED:
+        if plan.value("VLLM_TPU_DRAFT_SEED_FUSED") and VLLM_TPU_FUSED_ASYNC_DRAFT_SEED:
             self._precompile_async_seed_inputs()
         self._precompile_compute_logits()
-        if envs.VLLM_TPU_DRAFT_CARRY_FUSED and self._draft_rows:
+        if plan.value("VLLM_TPU_DRAFT_CARRY_FUSED") and self._draft_rows:
             self._precompile_draft_rows_carry_and_token()
 
     def _draft_hidden_size(self) -> int:

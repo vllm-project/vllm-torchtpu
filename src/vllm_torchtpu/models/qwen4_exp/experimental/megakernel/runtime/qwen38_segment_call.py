@@ -30,13 +30,21 @@ import jax
 import jax.numpy as jnp
 from jax.sharding import PartitionSpec as P
 
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import envs
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.exec_spec import ExecSpec, Tiles
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import options as mk_options
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.exec_spec import (
+    ExecSpec,
+    Tiles,
+)
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models import qwen38
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models.qwen38_step import make_flat_segment_step
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models.qwen38_step import (
+    make_flat_segment_step,
+)
 
 from .qwen38_gdn_state import gather_gdn_states, scatter_gdn_ckpts
 from .qwen38_scatter import scatter_gdn_ckpts_fast
+
+# Not set by any served agentx config: the reference default.
+VLLM_TPU_MK_GDN_STATE_PREFETCH = True
 
 T_VERIFY = 4
 
@@ -126,7 +134,7 @@ def gdn_blocks(
 
     metas = [meta[i : i + GDN_META] for i in range(0, len(meta), GDN_META)]
     if (
-        envs.VLLM_TPU_MK_WHOLE_BATCHED_INPUTS
+        mk_options.VLLM_TPU_MK_WHOLE_BATCHED_INPUTS
         and len(metas) > 1
         and all(
             (x.shape, x.dtype) == (y.shape, y.dtype)
@@ -192,11 +200,14 @@ def build_segment_call(
     pool_gdn = pool_gdn and has_gdn
     spec = qwen38.segment_spec(
         g, R, L=L, head=head, pool_gdn=pool_gdn,
-        gdn_prefetch=envs.VLLM_TPU_MK_GDN_STATE_PREFETCH, tail=tail,
+        gdn_prefetch=VLLM_TPU_MK_GDN_STATE_PREFETCH, tail=tail,
     )
     greedy = None
     if tail is not None:
-        from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.tail import TOP, mesh_greedy_tokens
+        from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.tail import (
+            TOP,
+            mesh_greedy_tokens,
+        )
 
         assert not has_gdn, "the greedy tail is the MTP draft's L=1 segment"
         greedy = mesh_greedy_tokens(mesh)

@@ -34,15 +34,17 @@ from typing import Any
 import torch
 from torch import nn
 
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import envs
+from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import options as mk_options
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.errors import (
+    MegakernelSetupError,
+)
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.exec_spec import ExecSpec
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models import qwen38
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.mamba_slots import (
     mamba_ckpt_of,
     mamba_state_of,
 )
-from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.errors import MegakernelSetupError
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.exec_spec import ExecSpec
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models import qwen38
 
 from .driver import (
     MegakernelDriver,
@@ -56,6 +58,14 @@ from .qwen38_mtp_tail import MtpTailKind
 from .qwen38_segment_call import GDN_META, T_VERIFY, build_segment_call, segment_tiles
 from .qwen38_weights import head_groups, pack_segment_operands, segment_layers
 
+# Not set by any served agentx config: the reference default.
+CDK_OUTPUT_DIR = '/tmp/cdk_output'
+VLLM_TPU_MK_ALLOW_FALLBACK = False
+VLLM_TPU_MK_HOST_PLE = False
+VLLM_TPU_MK_OPERAND_DUMP = False
+VLLM_TPU_MK_OWN_OPERANDS = True
+VLLM_TPU_MK_STEP_MIX_INTERVAL_S = 10.0
+
 logger = init_logger(__name__)
 
 
@@ -63,7 +73,7 @@ def _mk_fail(msg: str, exc: BaseException | None = None) -> None:
     """A requested megakernel part failed. Fatal unless VLLM_TPU_MK_ALLOW_FALLBACK=1:
     a silent stock fallback after a partial attach served garbage (za8d GSM8K 0.004),
     so by default the server dies with this error instead."""
-    if not envs.VLLM_TPU_MK_ALLOW_FALLBACK:
+    if not VLLM_TPU_MK_ALLOW_FALLBACK:
         raise MegakernelSetupError(
             f"{msg} (set VLLM_TPU_MK_ALLOW_FALLBACK=1 to fall back to the stock path)"
         ) from exc
@@ -233,7 +243,7 @@ MK_DRAFT_LOOP_MAX_ROWS = 16  # T=1 draft kernel rows measured on TPU (j-d06a37a7
 # server must have made a whole-step call.
 WHOLE_SELF_CHECK_STEPS = 200
 STEP_MIX_EVERY = 5000  # steps between periodic step-mix log lines
-STEP_MIX_INTERVAL_S = envs.VLLM_TPU_MK_STEP_MIX_INTERVAL_S
+STEP_MIX_INTERVAL_S = VLLM_TPU_MK_STEP_MIX_INTERVAL_S
 
 _UNSET = object()
 
@@ -275,22 +285,24 @@ def _vllm_env_override(**values: Any) -> Any:
     precedence over the module's (cached) `__getattr__`.
     """
     import contextlib
+    import importlib
 
-    import vllm.envs as venvs  # experimental-env-read: vLLM env override for the MK compile
+    # Attribute writes on vLLM's envs module (no environment read).
+    venvs = importlib.import_module("vllm.envs")
 
     @contextlib.contextmanager
     def ctx():
-        saved = {k: venvs.__dict__.get(k, _UNSET) for k in values}  # experimental-env-read: vLLM env override for the MK compile
+        saved = {k: venvs.__dict__.get(k, _UNSET) for k in values}
         for k, v in values.items():
-            setattr(venvs, k, v)  # experimental-env-read: vLLM env override for the MK compile
+            setattr(venvs, k, v)
         try:
             yield
         finally:
             for k, old in saved.items():
                 if old is _UNSET:
-                    delattr(venvs, k)  # experimental-env-read: vLLM env override for the MK compile
+                    delattr(venvs, k)
                 else:
-                    setattr(venvs, k, old)  # experimental-env-read: vLLM env override for the MK compile
+                    setattr(venvs, k, old)
 
     return ctx()
 
@@ -438,7 +450,7 @@ class _SegmentKind:
                 self.layout,
                 self.write,
                 head=self.head,
-                flat_smalls=bool(envs.VLLM_TPU_MK_OWN_OPERANDS),
+                flat_smalls=bool(VLLM_TPU_MK_OWN_OPERANDS),
             )
             # JaxCallable needs explicit, jax.Array-annotated positional parameters.
             typed = make_typed_step_wrapper(
@@ -505,7 +517,7 @@ class Qwen38Segments(nn.Module):
                 s,
                 qwen38.segment_spec(g, R, L=L),
                 ex,
-                boundary=bool(envs.VLLM_TPU_MK_OWN_OPERANDS),
+                boundary=bool(VLLM_TPU_MK_OWN_OPERANDS),
             )
             ops = self._own(ops, f"segment {s}")
             self.n_w.append(len(ops))
@@ -526,7 +538,7 @@ class Qwen38Segments(nn.Module):
                 ex,
                 layer_ids=group,
                 head=True,
-                boundary=bool(envs.VLLM_TPU_MK_OWN_OPERANDS),
+                boundary=bool(VLLM_TPU_MK_OWN_OPERANDS),
             )
             ops = self._own(ops, f"head group {h}")
             self.n_hw.append(len(ops))
@@ -543,7 +555,7 @@ class Qwen38Segments(nn.Module):
     @staticmethod
     def _own(ops: list[torch.Tensor], what: str) -> list[torch.Tensor]:
         """Debug: with VLLM_TPU_MK_OPERAND_DUMP, log every operand's layout."""
-        if envs.VLLM_TPU_MK_OPERAND_DUMP:
+        if VLLM_TPU_MK_OPERAND_DUMP:
             for i, t in enumerate(ops):
                 logger.info(
                     "qwen38 megakernel operand %s[%d]: %s %s stride=%s offset=%d "
@@ -577,7 +589,7 @@ class Qwen38Segments(nn.Module):
                 raise RuntimeError(
                     "Qwen3.8 megakernel does not support block-major pools yet"
                 )
-            if envs.VLLM_TPU_MK_OWN_OPERANDS and base._base is not None:
+            if VLLM_TPU_MK_OWN_OPERANDS and base._base is not None:
                 # The unified pool is a view of the runner's raw KV buffer. A
                 # detached alias keeps the same storage (in-place writes still
                 # land in the cache) without view metadata.
@@ -682,7 +694,7 @@ class MtpTail(nn.Module):
         ex = ExecSpec(
             R=R, B=buckets[0], T=T_VERIFY, ctx=128, tiles=segment_tiles(buckets[0])
         )
-        boundary = bool(envs.VLLM_TPU_MK_OWN_OPERANDS)  # MtpTailKind passes flat_smalls
+        boundary = bool(VLLM_TPU_MK_OWN_OPERANDS)  # MtpTailKind passes flat_smalls
         ops = pack_segment_operands(
             draft, g, -1, qwen38.segment_spec(g, R, L=1), ex, layer_ids=[0],
             boundary=boundary,
@@ -794,7 +806,7 @@ class Qwen38SegmentDriver:
 
     @classmethod
     def maybe_create(cls, runner: Any) -> Qwen38SegmentDriver | None:
-        raw = str(envs.VLLM_TPU_MEGAKERNEL or "").strip()
+        raw = str(mk_options.VLLM_TPU_MEGAKERNEL or "").strip()
         if not raw or raw.lower() in ("0", "false", "off"):
             return None
         reasons = []
@@ -813,7 +825,7 @@ class Qwen38SegmentDriver:
                 reasons.append(f"{field}={getattr(t, field, None)} != {want}")
         if (
             getattr(getattr(runner.model, "model", None), "host_ple_index", None) is not None
-            and not envs.VLLM_TPU_MK_HOST_PLE
+            and not VLLM_TPU_MK_HOST_PLE
         ):
             # PLE CPU offload (PLE_CPU_OFFLOAD, auto-on at max concurrency >= 32): the MK programs need
             # the PLE table on HBM, so no driver at all - building one would still pack the segment
@@ -1087,7 +1099,7 @@ class Qwen38SegmentDriver:
         are resolved once, as `_serve_contexts` does for the segment program,
         instead of per-step imports, attribute lookups and an ExitStack. Same
         contexts, entered and exited in the same order around every call."""
-        if not envs.VLLM_TPU_PREFLAT_FWD_ARGS or getattr(self, "noaot", False):
+        if not mk_options.VLLM_TPU_PREFLAT_FWD_ARGS or getattr(self, "noaot", False):
             return self._contexts(runner, "model_mk_whole")
         cfg = (
             getattr(self, "whole_cfg", None)
@@ -1109,9 +1121,11 @@ class Qwen38SegmentDriver:
         return _StackedContexts(fast[1])
 
     def bind_and_warmup(self, runner: Any) -> None:
-        from vllm_torchtpu.models.qwen4_exp.experimental.model import Qwen4ExpSegmentModel
+        from vllm_torchtpu.models.qwen4_exp.experimental.model import (
+            Qwen4ExpSegmentModel,
+        )
 
-        if getattr(runner.model.model, "host_ple_index", None) is not None and not envs.VLLM_TPU_MK_HOST_PLE:
+        if getattr(runner.model.model, "host_ple_index", None) is not None and not VLLM_TPU_MK_HOST_PLE:
             # forward_segments needs the PLE table on HBM; with PLE CPU offload
             # (PLE_CPU_OFFLOAD, auto-on at max concurrency >= 32) the first MK
             # call would fail to trace and fail closed. Say so once, up front.
@@ -1149,11 +1163,11 @@ class Qwen38SegmentDriver:
             )
         if self.whole:
             self._attach_whole(runner)
-        if envs.VLLM_TPU_MK_DRAFT:
+        if mk_options.VLLM_TPU_MK_DRAFT:
             self._attach_mk_draft(runner)
         # MK draft step 0 never reaches the tail; the stock loop steps of
         # VLLM_TPU_MK_DRAFT_FUSED_LOOP (and stock step 0) do.
-        if self.mtp and not (envs.VLLM_TPU_MK_DRAFT and envs.VLLM_TPU_MK_DRAFT_LOOP):
+        if self.mtp and not (mk_options.VLLM_TPU_MK_DRAFT and mk_options.VLLM_TPU_MK_DRAFT_LOOP):
             self._attach_mtp_tail(runner)
         if self.check_left > 0:
             shadow_seg = Qwen38Segments(
@@ -1165,7 +1179,9 @@ class Qwen38SegmentDriver:
                 head=bool(self.segments.head_groups),
             )
             shadow_seg.bind_pool()
-            from vllm_torchtpu.models.qwen4_exp.experimental.model import Qwen4ExpSegmentShadowModel
+            from vllm_torchtpu.models.qwen4_exp.experimental.model import (
+                Qwen4ExpSegmentShadowModel,
+            )
 
             # Own compiled class: a second Qwen4ExpSegmentModel instance would share the served
             # segment program's compiled graph (see `_attach_whole_shadow`).
@@ -1249,7 +1265,9 @@ class Qwen38SegmentDriver:
             )
             ok("mk_nogdn", mk_nogdn)
             # Stock layer 0, staged like Qwen4ExpDecoderLayer.forward.
-            from vllm_torchtpu.models.qwen4_exp.experimental import sequence_parallel as sp
+            from vllm_torchtpu.models.qwen4_exp.experimental import (
+                sequence_parallel as sp,
+            )
 
             block, residual = layer.attn_hyper_connection.mix(h_in)
             la = layer.linear_attn
@@ -1343,7 +1361,7 @@ class Qwen38SegmentDriver:
                         for k, v in cap.items()
                     },
                 }
-                out = os.path.join(envs.CDK_OUTPUT_DIR, "h0dump")
+                out = os.path.join(CDK_OUTPUT_DIR, "h0dump")
                 os.makedirs(out, exist_ok=True)
                 path = os.path.join(out, f"rank{get_tensor_model_parallel_rank()}.pt")
                 torch.save(d, path)
@@ -1412,7 +1430,7 @@ class Qwen38SegmentDriver:
                 ex,
                 layer_ids=ids,
                 head=head,
-                boundary=bool(envs.VLLM_TPU_MK_OWN_OPERANDS),
+                boundary=bool(VLLM_TPU_MK_OWN_OPERANDS),
             )
             for n, a, b in zip(names, w, ref):
                 a = a.detach().cpu()
@@ -1695,7 +1713,7 @@ class Qwen38SegmentDriver:
                                 ex,
                                 layer_ids=[j],
                                 head=head,
-                                boundary=bool(envs.VLLM_TPU_MK_OWN_OPERANDS),
+                                boundary=bool(VLLM_TPU_MK_OWN_OPERANDS),
                             )
                             out_j = self._mk_run(
                                 1,
@@ -1728,7 +1746,9 @@ class Qwen38SegmentDriver:
 
     def _attach_whole(self, runner: Any) -> None:
         """The whole-step program (its own compiled class); on failure it stays off."""
-        from vllm_torchtpu.models.qwen4_exp.experimental.model import Qwen4ExpWholeStepModel
+        from vllm_torchtpu.models.qwen4_exp.experimental.model import (
+            Qwen4ExpWholeStepModel,
+        )
 
         from .qwen38_wholestep import Qwen38WholeStep
 
@@ -2104,7 +2124,7 @@ class Qwen38SegmentDriver:
         if whole is None or self.whole_program is None:
             _mk_fail("Qwen3.8 MK draft: needs the whole-step program")
             return
-        if not envs.VLLM_TPU_FUSED_DRAFT_LOOP:
+        if not mk_options.VLLM_TPU_FUSED_DRAFT_LOOP:
             _mk_fail("Qwen3.8 MK draft: needs the fused draft loop")
             return
         draft = getattr(getattr(runner, "drafter", None), "draft_model", None)
@@ -2132,7 +2152,7 @@ class Qwen38SegmentDriver:
             "step (draft weights at checkpoint precision: FP8 routed experts with their "
             "scales, BF16 attention / HC / shared expert / router; %s lm_head; %d "
             "operands)",
-            "FP8" if envs.VLLM_TPU_DRAFT_LM_HEAD_FP8 else "BF16",
+            "FP8" if mk_options.VLLM_TPU_DRAFT_LM_HEAD_FP8 else "BF16",
             mk.n_w,
         )
 
@@ -2144,7 +2164,7 @@ class Qwen38SegmentDriver:
         """
         from vllm_torchtpu.models.qwen4_exp.experimental.mtp import Qwen4ExpMTP
 
-        if not (envs.VLLM_TPU_MTP_DRAFT_ROWS and envs.VLLM_TPU_FUSED_DRAFT_LOOP):
+        if not (mk_options.VLLM_TPU_MTP_DRAFT_ROWS and mk_options.VLLM_TPU_FUSED_DRAFT_LOOP):
             # Without draft rows, step 0's all-token draft call could carry a
             # prefill-sized chunk, which the tail kernel does not take.
             logger.warning(
@@ -2165,7 +2185,7 @@ class Qwen38SegmentDriver:
                 tuple(o_proj.shape),
             )
             return
-        if envs.VLLM_TPU_MTP_LOOP_MAIN_KV_ONLY and (
+        if mk_options.VLLM_TPU_MTP_LOOP_MAIN_KV_ONLY and (
             getattr(draft_attn, "_selection_source", None) is None
             or getattr(draft_attn, "main_kv_dcp", 1) > 1
         ):
@@ -2199,7 +2219,7 @@ class Qwen38SegmentDriver:
                 greedy_kind = MtpTailKind(
                     self.mesh, self.g, self.segments.layout, self.segments.write_ckpts,
                     chunk,
-                    tail=dict(vocab_shard=V, fp8=envs.VLLM_TPU_DRAFT_LM_HEAD_FP8),
+                    tail=dict(vocab_shard=V, fp8=mk_options.VLLM_TPU_DRAFT_LM_HEAD_FP8),
                 )
             tail = MtpTail(draft, self.g, self.mesh, kind, self.buckets, greedy_kind)
         except Exception as exc:
@@ -2330,7 +2350,7 @@ class Qwen38SegmentDriver:
 
     def _note(self, key: str) -> None:
         self.stats[key] = self.stats.get(key, 0) + 1
-        if envs.VLLM_TPU_MK_TRYFWD_LEAN:
+        if mk_options.VLLM_TPU_MK_TRYFWD_LEAN:
             # Running total: `stats` is only written here, so this equals
             # sum(stats.values()). Re-seeded from the dict whenever it is unset.
             n = self.__dict__.get("_note_n")
@@ -2404,7 +2424,7 @@ class Qwen38SegmentDriver:
         if rows not in self.buckets or n_req * T_VERIFY > rows:
             self._note(f"stock_rows{rows}_n{n_req}")
             return False, None
-        lean = envs.VLLM_TPU_MK_TRYFWD_LEAN
+        lean = mk_options.VLLM_TPU_MK_TRYFWD_LEAN
         # VLLM_TPU_MK_TRYFWD_LEAN: the eligibility of this step, computed at most once
         # (None = not computed yet). Nothing between here and the call changes its
         # inputs (rows, n_req, the runner's host token counts).

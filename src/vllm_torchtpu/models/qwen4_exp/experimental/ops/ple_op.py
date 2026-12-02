@@ -23,7 +23,6 @@ import jax
 import torch
 from torch_tpu._internal import pallas
 
-from vllm_torchtpu.models.qwen4_exp.experimental import envs
 from vllm_torchtpu.models.qwen4_exp.experimental.kernels.ple import (
     decode_embeddings,
     resident_lookup_raw,
@@ -36,6 +35,20 @@ from vllm_torchtpu.models.qwen4_exp.experimental.kernels.pool import (
 )
 
 from ..kernels.ple_gate import normalized_gate_dot
+
+# Per-setup options: the model plan's values (plan.KERNEL_OPTIONS),
+# pushed through `configure`; the reference defaults until then.
+_OPTIONS = {
+    "VLLM_TPU_PLE_FUSED_GATE": False,
+}
+
+
+def configure(**options) -> None:
+    """Set this module's per-setup options (keys of ``_OPTIONS``)."""
+    unknown = set(options) - set(_OPTIONS)
+    if unknown:
+        raise ValueError(f"unknown options: {sorted(unknown)}")
+    _OPTIONS.update(options)
 
 
 @functools.cache
@@ -215,7 +228,7 @@ def build_normalized_gate_dot_dispatch(streams: int, hidden: int):
     multiplies and reduces per stream without materializing the normalized
     key and query; only the per-stream inverse RMS is computed outside.
     """
-    if not envs.VLLM_TPU_PLE_FUSED_GATE:
+    if not _OPTIONS["VLLM_TPU_PLE_FUSED_GATE"]:
 
         def dot(key, query, norm_key, norm_query):
             key = norm_key(key).unflatten(-1, (streams, hidden))

@@ -27,22 +27,18 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-from vllm_torchtpu.models.qwen4_exp.experimental import envs
-from vllm_torchtpu.models.qwen4_exp.experimental.kernels.sparsecore_topk import BITS_NEG_INF
-from vllm_torchtpu.models.qwen4_exp.experimental.kernels.streamindex_topk import (
-    cp_local_to_global,
-    streamindex_topk,
+from vllm_torchtpu.models.qwen4_exp.experimental.kernels import shape_tuned
+from vllm_torchtpu.models.qwen4_exp.experimental.kernels.decode_indexer import (
+    decode_query_chunk_size,
 )
-from vllm_torchtpu.models.qwen4_exp.experimental.kernels.streamindex_topk.topk_backend import (
-    SparseCoreTopK,
-)
-from vllm_torchtpu.models.qwen4_exp.experimental.kernels.decode_indexer import decode_query_chunk_size
 from vllm_torchtpu.models.qwen4_exp.experimental.kernels.fused_kv_write import (
     fused_layer_write,
     fused_write_supported,
     read_ring_and_tags_concurrent,
 )
-from vllm_torchtpu.models.qwen4_exp.experimental.kernels.indexer_components import qsa_indexing
+from vllm_torchtpu.models.qwen4_exp.experimental.kernels.indexer_components import (
+    qsa_indexing,
+)
 from vllm_torchtpu.models.qwen4_exp.experimental.kernels.qsa import (
     _indexer_updates,
     _shift_clip,
@@ -55,32 +51,61 @@ from vllm_torchtpu.models.qwen4_exp.experimental.kernels.qsa_rpa import (
     selected_tokens,
     virtual_page_metadata,
 )
-from vllm_torchtpu.models.qwen4_exp.experimental.kernels import shape_tuned
 from vllm_torchtpu.models.qwen4_exp.experimental.kernels.qsa_state import (
     read_ring_and_tags,
     write_ring_and_tags,
 )
-from vllm_torchtpu.models.qwen4_exp.experimental.kernels.request_types import decode_prefix
+from vllm_torchtpu.models.qwen4_exp.experimental.kernels.request_types import (
+    decode_prefix,
+)
+from vllm_torchtpu.models.qwen4_exp.experimental.kernels.sparsecore_topk import (
+    BITS_NEG_INF,
+)
+from vllm_torchtpu.models.qwen4_exp.experimental.kernels.streamindex_topk import (
+    cp_local_to_global,
+    streamindex_topk,
+)
+from vllm_torchtpu.models.qwen4_exp.experimental.kernels.streamindex_topk.topk_backend import (
+    SparseCoreTopK,
+)
 from vllm_torchtpu.models.qwen4_exp.experimental.kernels.tuned_block_sizes import (
     get_main_kv_dma_batch,
 )
+
+# Not set by any served agentx config: the reference default.
+VLLM_TPU_QSA_COMPRESSED_RUN_WRITE_MIN_TOKENS = 512
+VLLM_TPU_QSA_FUSED_KV_WRITE = False
+VLLM_TPU_QSA_INDEXER_DENSE_STEP = False
+VLLM_TPU_QSA_INDEXER_TAIL_SKIP = 0
+VLLM_TPU_QSA_MAIN_RUN_WRITE_MIN_TOKENS = 512
+VLLM_TPU_QSA_PREFILL_INDEXER_BQ = 128
+VLLM_TPU_QSA_PREFILL_INDEXER_CHUNK = 0
+VLLM_TPU_QSA_TOPK_STATS = 0
 
 
 # Served-setup options, set by the model plan through `configure` (defaults:
 # the reference env defaults).
 _OPTIONS = {
-    "VLLM_TPU_QSA_COMPRESSED_PAIR_SHIFT": envs.environment_variables["VLLM_TPU_QSA_COMPRESSED_PAIR_SHIFT"](),
-    "VLLM_TPU_QSA_COMPRESSED_RUN_WRITE": envs.environment_variables["VLLM_TPU_QSA_COMPRESSED_RUN_WRITE"](),
-    "VLLM_TPU_QSA_INDEXER_MIXED_ONLY": envs.environment_variables["VLLM_TPU_QSA_INDEXER_MIXED_ONLY"](),
-    "VLLM_TPU_QSA_FUSED_DCP_BLOCKS": envs.environment_variables["VLLM_TPU_QSA_FUSED_DCP_BLOCKS"](),
-    "VLLM_TPU_QSA_INDEXER_HOIST_META": envs.environment_variables["VLLM_TPU_QSA_INDEXER_HOIST_META"](),
-    "VLLM_TPU_QSA_INDEXER_TILE_ALIGNED_SCORES": envs.environment_variables["VLLM_TPU_QSA_INDEXER_TILE_ALIGNED_SCORES"](),
-    "VLLM_TPU_QSA_DECODE_POOL_PAGE_DMA": envs.environment_variables["VLLM_TPU_QSA_DECODE_POOL_PAGE_DMA"](),
-    "VLLM_TPU_QSA_DECODE_POOL_PAGE_TABLE": envs.environment_variables["VLLM_TPU_QSA_DECODE_POOL_PAGE_TABLE"](),
-    "VLLM_TPU_QSA_INDEXER_SC_BOUNDED_COPY": envs.environment_variables["VLLM_TPU_QSA_INDEXER_SC_BOUNDED_COPY"](),
-    "VLLM_TPU_QSA_PREFILL_SC_BOUNDED_COPY": envs.environment_variables["VLLM_TPU_QSA_PREFILL_SC_BOUNDED_COPY"](),
-    "VLLM_TPU_QSA_DECODE_SINGLE_KV_BLOCK": envs.environment_variables["VLLM_TPU_QSA_DECODE_SINGLE_KV_BLOCK"](),
-    "VLLM_TPU_QSA_RING_SELECT": envs.environment_variables["VLLM_TPU_QSA_RING_SELECT"](),
+    "VLLM_TPU_QSA_COMPRESSED_PAIR_SHIFT": False,
+    "VLLM_TPU_QSA_COMPRESSED_RUN_WRITE": True,
+    "VLLM_TPU_QSA_INDEXER_MIXED_ONLY": False,
+    "VLLM_TPU_QSA_FUSED_DCP_BLOCKS": False,
+    "VLLM_TPU_QSA_INDEXER_HOIST_META": False,
+    "VLLM_TPU_QSA_INDEXER_TILE_ALIGNED_SCORES": False,
+    "VLLM_TPU_QSA_DECODE_POOL_PAGE_DMA": False,
+    "VLLM_TPU_QSA_DECODE_POOL_PAGE_TABLE": False,
+    "VLLM_TPU_QSA_INDEXER_SC_BOUNDED_COPY": False,
+    "VLLM_TPU_QSA_PREFILL_SC_BOUNDED_COPY": False,
+    "VLLM_TPU_QSA_DECODE_SINGLE_KV_BLOCK": 256,
+    "VLLM_TPU_QSA_RING_SELECT": False,
+    "VLLM_TPU_QSA_DECODE_KV_BLOCK": 1024,
+    "VLLM_TPU_QSA_DECODE_QUERY_BLOCK": 0,
+    "VLLM_TPU_QSA_MAIN_RUN_WRITE": True,
+    "VLLM_TPU_QSA_MAIN_RUN_WRITE_TILE": 512,
+    "VLLM_TPU_QSA_PREFILL_INDEXER_BKV": 256,
+    "VLLM_TPU_QSA_PREFILL_INDEXER_SMALL_CHUNK": 0,
+    "VLLM_TPU_QSA_RING_DMA_BATCH": 0,
+    "VLLM_TPU_QSA_VISIBLE_BYPASS": False,
 }
 
 
@@ -400,11 +425,13 @@ def write_main_cache(
     each row and keeps the other's; ``None`` writes whole rows.
     """
     if (
-        envs.VLLM_TPU_QSA_MAIN_RUN_WRITE
-        and len(rows) >= envs.VLLM_TPU_QSA_MAIN_RUN_WRITE_MIN_TOKENS
+        _OPTIONS["VLLM_TPU_QSA_MAIN_RUN_WRITE"]
+        and len(rows) >= VLLM_TPU_QSA_MAIN_RUN_WRITE_MIN_TOKENS
         and (slot is None or pool.dtype == jnp.float8_e4m3fn)
     ):
-        from vllm_torchtpu.models.qwen4_exp.experimental.kernels.main_write import write_main_runs
+        from vllm_torchtpu.models.qwen4_exp.experimental.kernels.main_write import (
+            write_main_runs,
+        )
 
         keep = None
         if slot is not None:
@@ -422,7 +449,7 @@ def write_main_cache(
             logical % pool.shape[1],
             valid,
             keep=keep,
-            tile=envs.VLLM_TPU_QSA_MAIN_RUN_WRITE_TILE,
+            tile=_OPTIONS["VLLM_TPU_QSA_MAIN_RUN_WRITE_TILE"],
         )
     if slot is not None:
         return _write_main_cache_paired(pool, rows, page, logical, valid, slot)
@@ -851,9 +878,11 @@ def write_compressed(
     )
     if (
         _OPTIONS["VLLM_TPU_QSA_COMPRESSED_RUN_WRITE"]
-        and len(keys) >= envs.VLLM_TPU_QSA_COMPRESSED_RUN_WRITE_MIN_TOKENS
+        and len(keys) >= VLLM_TPU_QSA_COMPRESSED_RUN_WRITE_MIN_TOKENS
     ):
-        from vllm_torchtpu.models.qwen4_exp.experimental.kernels.compressed_write import write_runs
+        from vllm_torchtpu.models.qwen4_exp.experimental.kernels.compressed_write import (
+            write_runs,
+        )
 
         return write_runs(view, pair, write, mask, values, len(context), ratio).reshape(
             pool.shape
@@ -1308,10 +1337,10 @@ def prefill_indexer_chunk(tokens: int) -> int | None:
     at most ``SMALL_INDEXER_STEP_TOKENS`` rows, whose top-k the default leaves
     exposed (one call, or two 512-row chunks).
     """
-    override = envs.VLLM_TPU_QSA_PREFILL_INDEXER_CHUNK
+    override = VLLM_TPU_QSA_PREFILL_INDEXER_CHUNK
     if override and override % 8 == 0 and tokens % override == 0:
         return override
-    small = envs.VLLM_TPU_QSA_PREFILL_INDEXER_SMALL_CHUNK
+    small = _OPTIONS["VLLM_TPU_QSA_PREFILL_INDEXER_SMALL_CHUNK"]
     if (
         small
         and small % 8 == 0
@@ -1479,8 +1508,8 @@ def _select_blocks(
         num_decodes = decode_prefix(starts)
         seq_lens = context + query_lens
         chunk_tokens = prefill_indexer_chunk(len(query))
-        prefill_bkv = envs.VLLM_TPU_QSA_PREFILL_INDEXER_BKV
-        prefill_bq = envs.VLLM_TPU_QSA_PREFILL_INDEXER_BQ
+        prefill_bkv = _OPTIONS["VLLM_TPU_QSA_PREFILL_INDEXER_BKV"]
+        prefill_bq = VLLM_TPU_QSA_PREFILL_INDEXER_BQ
         tuned = shape_tuned.indexer_prefill_tiles(len(query))
         if tuned is not None:
             # VLLM_TPU_SHAPE_TUNED: measured (BKV, BQ, chunk) by per-rank rows;
@@ -1534,10 +1563,10 @@ def _select_blocks(
     if shard is not None:
         pages_per_query = -(-pages_per_query // shard[1])
     chunk_size = min(len(query), decode_query_chunk_size(pages_per_query))
-    query_block = envs.VLLM_TPU_QSA_DECODE_QUERY_BLOCK
+    query_block = _OPTIONS["VLLM_TPU_QSA_DECODE_QUERY_BLOCK"]
     tuned = shape_tuned.indexer_decode_tiles(len(query)) if query_block else None
     if query_block:
-        kv_block = envs.VLLM_TPU_QSA_DECODE_KV_BLOCK
+        kv_block = _OPTIONS["VLLM_TPU_QSA_DECODE_KV_BLOCK"]
         if tuned is not None:
             # VLLM_TPU_SHAPE_TUNED: measured (KV block, query block) by rows.
             kv_block, query_block = tuned
@@ -1614,8 +1643,8 @@ def _select_blocks(
                     # page when the KV block holds whole pool pages (e.g.
                     # VLLM_TPU_QSA_DECODE_KV_BLOCK=3328 = 8 x 13 x 32 keys).
                     coalesce_entries=_OPTIONS["VLLM_TPU_QSA_DECODE_POOL_PAGE_DMA"],
-                    dense_step=envs.VLLM_TPU_QSA_INDEXER_DENSE_STEP,
-                    tail_skip=envs.VLLM_TPU_QSA_INDEXER_TAIL_SKIP,
+                    dense_step=VLLM_TPU_QSA_INDEXER_DENSE_STEP,
+                    tail_skip=VLLM_TPU_QSA_INDEXER_TAIL_SKIP,
                 ),
                 decode_passes=not mixed_only,
                 hoist_step_metadata=_OPTIONS["VLLM_TPU_QSA_INDEXER_HOIST_META"],
@@ -1726,7 +1755,7 @@ def qsa_cache_writes(
         return pool, req, logical, valid
     # Decode/verify-sized steps only; prefill keeps the bulk tile writers.
     fused = (
-        envs.VLLM_TPU_QSA_FUSED_KV_WRITE
+        VLLM_TPU_QSA_FUSED_KV_WRITE
         and len(k) <= len(context) * max_query_len
         and fused_write_supported(
             pool, len(k), len(ring_ids), main_slot if main_slot >= 0 else None
@@ -1739,7 +1768,7 @@ def qsa_cache_writes(
     # A RING_DMA_BATCH override keeps the ring reads on the batched reader.
     read_state = (
         read_ring_and_tags_concurrent
-        if fused and not envs.VLLM_TPU_QSA_RING_DMA_BATCH
+        if fused and not _OPTIONS["VLLM_TPU_QSA_RING_DMA_BATCH"]
         else read_ring_and_tags
     )
     ring, tags = read_state(pool, ring_ids, ring_elements, ring_rows * 2)
@@ -2059,7 +2088,7 @@ def _pooled_qsa(
                 max_query_len=max_query_len,
             )
 
-        if envs.VLLM_TPU_QSA_VISIBLE_BYPASS:
+        if _OPTIONS["VLLM_TPU_QSA_VISIBLE_BYPASS"]:
             # Steps whose rows' completed groups all fit the budget select
             # every visible group: skip the StreamIndex launch and metadata.
             block_topk = token_topk // compress_ratio
@@ -2071,10 +2100,10 @@ def _pooled_qsa(
             )
         else:
             blocks = score_blocks()
-    if envs.VLLM_TPU_QSA_TOPK_STATS:
+    if VLLM_TPU_QSA_TOPK_STATS:
         from vllm_torchtpu.models.qwen4_exp.experimental.kernels import topk_stats
 
-        topk_stats.record(blocks, lengths, starts, envs.VLLM_TPU_QSA_TOPK_STATS)
+        topk_stats.record(blocks, lengths, starts, VLLM_TPU_QSA_TOPK_STATS)
     if select_only:
         assert rows is None, "select_only covers the all-token decode/verify path"
         pages, kv_lens, _, _ = virtual_page_metadata(
@@ -2805,7 +2834,9 @@ def compressed_dcp_blocks(vals_pair, pos_pair, block_topk, *, topk=None):
     from vllm_torchtpu.models.qwen4_exp.experimental.kernels import dcp_select
 
     if topk is None and _OPTIONS["VLLM_TPU_QSA_FUSED_DCP_BLOCKS"]:
-        from vllm_torchtpu.models.qwen4_exp.experimental.kernels.fused_dcp_blocks import fused_dcp_blocks
+        from vllm_torchtpu.models.qwen4_exp.experimental.kernels.fused_dcp_blocks import (
+            fused_dcp_blocks,
+        )
 
         return fused_dcp_blocks(vals_pair, pos_pair, block_topk)
     thr_val, thr_pos = dcp_select.merge_threshold(vals_pair, pos_pair, block_topk, topk=topk)

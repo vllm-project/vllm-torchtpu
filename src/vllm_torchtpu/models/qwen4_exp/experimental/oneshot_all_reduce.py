@@ -27,7 +27,7 @@ from collections.abc import Sequence
 import torch
 from torch.fx.experimental.symbolic_shapes import statically_known_true
 
-from . import envs
+from . import plan
 
 
 class OneShotTPAllReduce:
@@ -60,5 +60,5 @@ class OneShotTPAllReduce:
 
 def model_all_reduce() -> OneShotTPAllReduce | None:
     """The model's all-reduce under VLLM_TPU_TP_ONESHOT_AR_MAX_ROWS, else None."""
-    max_rows = envs.VLLM_TPU_TP_ONESHOT_AR_MAX_ROWS
+    max_rows = plan.value("VLLM_TPU_TP_ONESHOT_AR_MAX_ROWS")
     return OneShotTPAllReduce(max_rows) if max_rows else None

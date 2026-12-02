@@ -31,8 +31,10 @@
 import jax
 import jax.numpy as jnp
 
-from vllm_torchtpu.models.qwen4_exp.experimental import envs
 from vllm_torchtpu.models.qwen4_exp.experimental.kernels.gdn_v3 import config
+
+# Not set by any served agentx config: the reference default.
+VLLM_TPU_GDN_MIXED_TILE_POW2 = False
 
 
 def l2_norm(x: jax.Array, eps: float = 1e-6) -> jax.Array:
@@ -58,7 +60,7 @@ def invert_triangular_matrix(t: jax.Array, block_size=16) -> jax.Array:
     out_dtype = t.dtype
     chunk = t.shape[-1]
     block_size = min(block_size, chunk)
-    if envs.VLLM_TPU_GDN_MIXED_TILE_POW2:
+    if VLLM_TPU_GDN_MIXED_TILE_POW2:
         # The blocked solve covers exactly num_blocks * block_size rows; a
         # remainder would be dropped and surface later as a shape error.
         assert chunk % block_size == 0, (

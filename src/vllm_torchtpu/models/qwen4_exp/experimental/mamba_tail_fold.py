@@ -50,7 +50,8 @@ from dataclasses import replace
 import torch
 
 from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.models.qwen4_exp.experimental import envs
+
+from . import plan
 
 logger = init_logger(__name__)
 
@@ -61,7 +62,7 @@ def gdn_max_prefill_tile() -> int:
     Dynamic tiling picks at most 128 rows (``tiling.MIXED_TILE_SIZES``), the
     static default is 64, and ``TPU_GDN_CHUNK_PAIR`` doubles the tile.
     """
-    return 256 if envs.TPU_GDN_CHUNK_PAIR else 128
+    return 256 if plan.value("TPU_GDN_CHUNK_PAIR") else 128
 
 
 def fold_unit(block_size: int) -> int:
@@ -72,7 +73,7 @@ def fold_unit(block_size: int) -> int:
     state block, and be a multiple of the largest GDN prefill tile, so the
     checkpoint offset always ends a tile and the kernel needs no change.
     """
-    unit = envs.VLLM_TPU_MAMBA_TAIL_FOLD_UNIT
+    unit = plan.value("VLLM_TPU_MAMBA_TAIL_FOLD_UNIT")
     if unit <= 0 or unit == block_size:
         return block_size
     tile = gdn_max_prefill_tile()
@@ -103,7 +104,7 @@ def fold_blocked_by_context_parallel(cfg, main_kv_dcp: int) -> str | None:
     """
     p = getattr(cfg, "parallel_config", None)
     reason = None
-    if main_kv_dcp > 1 and not envs.VLLM_TPU_MAMBA_TAIL_FOLD_DCP:
+    if main_kv_dcp > 1 and not plan.value("VLLM_TPU_MAMBA_TAIL_FOLD_DCP"):
         reason = f"VLLM_TPU_QSA_MAIN_KV_DCP={main_kv_dcp}"
     elif int(getattr(p, "decode_context_parallel_size", 1) or 1) > 1:
         reason = f"decode_context_parallel_size={p.decode_context_parallel_size}"

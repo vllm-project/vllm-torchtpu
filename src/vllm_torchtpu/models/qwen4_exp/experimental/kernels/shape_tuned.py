@@ -32,11 +32,12 @@ their env-var tiles unchanged. Rows are (upper bound inclusive, value); the
 first row whose bound covers the shape wins; past the last row -> ``None``.
 """
 
-from vllm_torchtpu.models.qwen4_exp.experimental import envs
+# Not set by any served agentx config: the reference default.
+VLLM_TPU_SHAPE_TUNED = False
 
 
 def _lookup(table, size):
-    if not envs.VLLM_TPU_SHAPE_TUNED:
+    if not VLLM_TPU_SHAPE_TUNED:
         return None
     for bound, value in table:
         if size <= bound:

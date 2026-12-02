@@ -32,7 +32,6 @@ MTP greedy tail do: FP8 blocks with per-column scales (BF16 activations) when se
 
 from __future__ import annotations
 
-import os
 from typing import Any
 
 import jax
@@ -41,15 +40,31 @@ import torch
 from jax.sharding import PartitionSpec as P
 from torch import nn
 
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import envs
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import kernel
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.exec_spec import DebugOptions, ExecSpec, Tiles
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models.qwen38_step import make_flat_segment_step
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.qsa_full import KV_NEW
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.qsa_full_c import IR_NEW, KR_NEW
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.spec import wholestep_spec
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.tail import TOP, mesh_greedy_tokens
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import options as mk_options
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.exec_spec import (
+    DebugOptions,
+    ExecSpec,
+    Tiles,
+)
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models.qwen38_step import (
+    make_flat_segment_step,
+)
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.qsa_full import (
+    KV_NEW,
+)
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.qsa_full_c import (
+    IR_NEW,
+    KR_NEW,
+)
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.spec import (
+    wholestep_spec,
+)
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.tail import (
+    TOP,
+    mesh_greedy_tokens,
+)
 from vllm_torchtpu.models.qwen4_exp.experimental.pool_layout import main_kv_dcp
 
 from .qwen38_wholestep_cache import QSALayerCache, wholestep_qsa_writes
@@ -61,6 +76,10 @@ from .qwen38_wholestep_call import (
     wholestep_tiles,
 )
 from .qwen38_wholestep_inputs import qsa_step_inputs
+
+# Not set by any served agentx config: the reference default.
+VLLM_TPU_MK_SCOPES = 0
+VLLM_TPU_MK_OWN_OPERANDS = True
 
 logger = init_logger(__name__)
 
@@ -74,7 +93,7 @@ def draft_kv_dcp() -> int:
     main KV only with VLLM_TPU_QSA_MTP_KV_DCP; otherwise it keeps whole pages even
     under VLLM_TPU_QSA_MAIN_KV_DCP=2). The draft kernel and its KV writes must use
     this, not the target's ``main_kv_dcp()``."""
-    return main_kv_dcp() if envs.VLLM_TPU_QSA_MTP_KV_DCP else 1
+    return main_kv_dcp() if mk_options.VLLM_TPU_QSA_MTP_KV_DCP else 1
 
 
 def draft_spec(g: Any, R: int, *, budget: int, max_groups: int, vocab_shard: int) -> Any:
@@ -104,7 +123,7 @@ def draft_spec(g: Any, R: int, *, budget: int, max_groups: int, vocab_shard: int
             skip_idle=SKIP_IDLE and bool(opts.get("loop_requests")),
             **opts,
         ),
-        tail=dict(vocab_shard=vocab_shard, fp8=envs.VLLM_TPU_DRAFT_LM_HEAD_FP8),
+        tail=dict(vocab_shard=vocab_shard, fp8=mk_options.VLLM_TPU_DRAFT_LM_HEAD_FP8),
         hc_fp8=False,
     )
 
@@ -137,7 +156,7 @@ def build_draft_call(
         tiles=wholestep_tiles(B, max_groups) if tiles is None else tiles,
         interpret=interpret,
         # VLLM_TPU_MK_SCOPES=N: per-phase named scopes in the kernel (profiling only).
-        debug=DebugOptions(scopes=int(os.environ.get("VLLM_TPU_MK_SCOPES", "0") or 0)),  # experimental-env-read: MK knob
+        debug=DebugOptions(scopes=VLLM_TPU_MK_SCOPES),
     )
     spec = draft_spec(g, R, budget=budget, max_groups=max_groups, vocab_shard=vocab_shard)
     fn, k_specs, _, n_w = make_flat_segment_step(
@@ -315,7 +334,7 @@ class MkDraft(nn.Module):
         ex = ExecSpec(R=R, B=4, T=LOOP_T, ctx=128, tiles=wholestep_tiles(4, max_groups))
         ops = pack_wholestep_operands(
             draft, g, spec, ex, [0], tail=(mtp_model.hyper_connection_mixer, lm, V),
-            flat_smalls=bool(envs.VLLM_TPU_MK_OWN_OPERANDS),
+            flat_smalls=bool(VLLM_TPU_MK_OWN_OPERANDS),
         )
         self.n_w = len(ops)
         # Largest traced row count per T the kernel is built for (set by the driver from

@@ -30,7 +30,6 @@ try:
 except ImportError:
     from vllm.transformers_utils.configs.qwen4_exp import Qwen4ExpTextConfig
 
-from vllm_torchtpu.models.qwen4_exp.experimental import envs
 from vllm_torchtpu.models.qwen4_exp.experimental.ops.ple_op import (
     build_pooled_prefill_checkpoint_op,
     build_pooled_short_conv_op,
@@ -38,6 +37,7 @@ from vllm_torchtpu.models.qwen4_exp.experimental.ops.ple_op import (
     build_short_conv_op,
 )
 
+from . import plan
 from .parallel import PLEParallel
 from .ple import PLEInputs, Qwen4ExpPLELayer, request_rows, token_requests
 from .ple_offload import host_lookup, host_lookup_finish, host_lookup_start
@@ -138,7 +138,7 @@ class Qwen4ExpPooledPLE(Qwen4ExpPLELayer):
         self._speculative_conv = build_pooled_speculative_short_conv_op(
             self.conv_dilation, self.conv_state_len
         )
-        if envs.VLLM_TPU_MAMBA_TAIL_FOLD:
+        if plan.value("VLLM_TPU_MAMBA_TAIL_FOLD"):
             self._prefill_checkpoint = build_pooled_prefill_checkpoint_op(
                 self.conv_state_len
             )

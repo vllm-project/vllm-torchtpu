@@ -20,8 +20,6 @@ import jax.numpy as jnp
 from jax import lax
 from jax.experimental import pallas as pl
 
-import os
-
 from ...ops import BF16, F32, rnd
 from .context import MoEEmit
 from .ring import egive, egive_group, es_wait, etake
@@ -181,7 +179,7 @@ def experts_piped(m: MoEEmit, l_idx, n_hit):
 # Timing-only removal arms for the PIPE_EP expert loop (WRONG results; bench attribution only):
 # VLLM_TPU_MK_MOE_ABLATE=acc (skip the part accumulate), mid (skip silu*up), mm (skip the
 # expert matmuls; weight DMAs and ring waits stay).
-_ABLATE = frozenset(x for x in os.environ.get("VLLM_TPU_MK_MOE_ABLATE", "").split(",") if x)  # experimental-env-read: MK knob
+_ABLATE: frozenset[str] = frozenset()  # VLLM_TPU_MK_MOE_ABLATE: not set by any served config
 
 
 def _mm(stream, x, w):

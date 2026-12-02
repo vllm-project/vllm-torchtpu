@@ -50,34 +50,44 @@ except ImportError:
         raise RuntimeError("vllm.forward_context is unavailable")
 
 
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import envs
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.mamba_slots import (
-    mamba_ckpt_of,
-    mamba_state_of,
-)
 from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.blocks.gqa import GQABlock, GQATunables
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import options as mk_options
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.blocks.gqa import (
+    GQABlock,
+    GQATunables,
+)
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.cache import (
     should_fuse_pool_io,
     should_use_pool_gather,
 )
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.errors import MegakernelLayoutError
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.errors import (
+    MegakernelLayoutError,
+)
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.exec_spec import ExecSpec
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models import qwen35
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.ops import rup
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.pool.config import CacheExec, with_cache
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.pool.config import (
+    CacheExec,
+    with_cache,
+)
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.profile import (
     Profile,
     get_profile,
     model_default_profile,
 )
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.profiles.default import chip_budget
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.profiles.default import (
+    chip_budget,
+)
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.exported_bridge import (
     MegakernelConfigError,
     build_pooled_step_op,
     execute_pooled_step_inplace,
     verify_pooled_step_hlo,
     verify_torchtpu_compiled_step_ir,
+)
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.mamba_slots import (
+    mamba_ckpt_of,
+    mamba_state_of,
 )
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.weight_collector import (
     find_backbone,
@@ -339,7 +349,7 @@ def parse_megakernel_config(raw: Any = None, runner: Any = None) -> dict[str, An
         if "compile_hlo_check" in d and d["compile_hlo_check"] is not None:
             cfg["compile_hlo_check"] = _parse_bool(d["compile_hlo_check"])
 
-    sources: list[Any] = [envs.VLLM_TPU_MEGAKERNEL if raw is None else raw]
+    sources: list[Any] = [mk_options.VLLM_TPU_MEGAKERNEL if raw is None else raw]
     if runner is not None:
         vllm_cfg = getattr(runner, "vllm_config", None)
         add_cfg = getattr(vllm_cfg, "additional_config", None)

@@ -31,7 +31,7 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import envs
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import options as mk_options
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models.qwen38_gdn_pool import (
     CONV_ROWS,
     SSM_BLOCKS,
@@ -94,7 +94,7 @@ def scatter_gdn_ckpts_fast(
     """
     NL, NS, T = write_blocks.shape
     n = NL * NS * T
-    if ring is None and prefetch is None and envs.VLLM_TPU_MK_SCATTER_DEEP and n >= DEEP_MIN_CKPTS:
+    if ring is None and prefetch is None and mk_options.VLLM_TPU_MK_SCATTER_DEEP and n >= DEEP_MIN_CKPTS:
         ring, prefetch = DEEP_RING, DEEP_PREFETCH
     if ring is None and prefetch is None:
         ring, prefetch = (

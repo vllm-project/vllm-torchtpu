@@ -31,7 +31,6 @@ from typing import Any
 import jax
 import jax.numpy as jnp
 
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import envs
 from vllm_torchtpu.models.qwen4_exp.experimental.kernels.pooled_qsa import (
     compressed_pairs,
     main_slot_rows,
@@ -52,8 +51,13 @@ from vllm_torchtpu.models.qwen4_exp.experimental.kernels.qsa_state import (
     read_ring_and_tags,
     write_ring_and_tags,
 )
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import options as mk_options
 
 from .qwen38_wholestep_inputs import ring_page_ids
+
+# Not set by any served agentx config: the reference default.
+VLLM_TPU_QSA_COMPRESSED_RUN_WRITE_MIN_TOKENS = 512
+VLLM_TPU_QSA_FUSED_KV_WRITE = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -130,7 +134,7 @@ def wholestep_qsa_writes(
         (ring_ids[o], m.reshape(n, -1)[:nreq], c.reshape(n, -1)[:nreq])
         for o, (_, m, c) in enumerate(tables)
     ]
-    if batched and not envs.VLLM_TPU_QSA_FUSED_KV_WRITE:
+    if batched and not VLLM_TPU_QSA_FUSED_KV_WRITE:
         if _stacked_ok(pool, layers, len(positions)):
             return _stacked_writes(
                 pool, rows, norms, tables, layers, positions, trig, starts, context,
@@ -256,10 +260,10 @@ def _write_rows(pool, rows, page, offsets):
 
 def _stacked_ok(pool, layers, count: int) -> bool:
     """`_stacked_writes` gives the stock bytes for this step (else `_batched_writes`)."""
-    if not envs.VLLM_TPU_MK_STACKED_QSA_WRITES or count % 128 == 0:
+    if not mk_options.VLLM_TPU_MK_STACKED_QSA_WRITES or count % 128 == 0:
         return False  # 128-token tiles: the stock writers take their tiled kernels
-    if (envs.VLLM_TPU_QSA_COMPRESSED_RUN_WRITE
-            and count >= envs.VLLM_TPU_QSA_COMPRESSED_RUN_WRITE_MIN_TOKENS):
+    if (mk_options.VLLM_TPU_QSA_COMPRESSED_RUN_WRITE
+            and count >= VLLM_TPU_QSA_COMPRESSED_RUN_WRITE_MIN_TOKENS):
         return False
     paired = [lay.main_slot >= 0 for lay in layers]
     if any(paired):
@@ -372,7 +376,7 @@ def _stacked_writes(pool, rows, norms, tables, layers, positions, trig, starts, 
         )
     shift = jnp.asarray([lay.compressed_slot * layer_pairs for lay in layers], pair.dtype)
     pair = pair + shift[:, None]
-    writer = (write_compressed_pairs_unique if envs.VLLM_TPU_MK_COMPRESSED_UNIQUE_WRITE
+    writer = (write_compressed_pairs_unique if mk_options.VLLM_TPU_MK_COMPRESSED_UNIQUE_WRITE
               else write_compressed_pairs)
     pool = writer(
         pool, pair.reshape(-1), write.reshape(-1), mask.reshape(-1, *mask.shape[2:]),

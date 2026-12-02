@@ -32,8 +32,6 @@ for bit.
 from __future__ import annotations
 
 import contextlib
-import os
-
 from typing import Any
 
 import jax
@@ -43,7 +41,7 @@ from jax.experimental.pallas import tpu as pltpu
 
 from ..blocks.qsa_attn.block import MICRO, TILE, _unpack_kv
 from ..ops import BF16, F32, I32
-from .indexer import sum_rows, exclusive_prefix
+from .indexer import exclusive_prefix, sum_rows
 
 GROUPS_PER_TILE = TILE // MICRO  # one group = one micro-page of 4 tokens
 
@@ -52,7 +50,7 @@ UNION_CHUNK = 256  # output slots compacted per pass (bounds the [slots, S] temp
 
 
 # VLLM_TPU_MK_UNION_STACK (default on): stack a request's rows in union attention.
-STACK_ROWS = os.environ.get("VLLM_TPU_MK_UNION_STACK", "1") != "0"  # experimental-env-read: MK knob
+STACK_ROWS = True  # VLLM_TPU_MK_UNION_STACK: not set by any served config (default on)
 
 
 def union_consts(S: int, KU: int) -> tuple:

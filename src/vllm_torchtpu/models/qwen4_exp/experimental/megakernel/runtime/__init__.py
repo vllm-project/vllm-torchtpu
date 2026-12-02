@@ -17,6 +17,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import options as mk_options
+
 _DRIVER_EXPORTS = frozenset(
     {
         "MKABCalibrator",
@@ -69,9 +71,7 @@ _COLLECTOR_EXPORTS = frozenset(
 
 
 def _is_megakernel_requested(runner: Any = None) -> bool:
-    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import envs
-
-    raw_env = str(envs.VLLM_TPU_MEGAKERNEL or "").strip().lower()
+    raw_env = str(mk_options.VLLM_TPU_MEGAKERNEL or "").strip().lower()
     if raw_env and raw_env not in ("0", "false", "no", "off", "none"):
         return True
     if runner is not None:

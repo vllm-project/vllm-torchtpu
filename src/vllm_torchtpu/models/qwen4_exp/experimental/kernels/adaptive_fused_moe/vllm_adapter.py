@@ -54,7 +54,6 @@ from vllm_torchtpu.layers.adapter import moe_routing
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.utils import fresh_buffer
 
-from ... import envs
 from .layer import adaptive_fused_moe
 
 if TYPE_CHECKING:
@@ -80,6 +79,21 @@ FUSED_MOE_EP_SP_OP_ATTR = "_qwen38_adaptive_moe_op_sp"
 SEQUENCE_PARALLEL_VARIANT_ATTR = "adaptive_moe_sequence_parallel_variant"
 _OPS: dict[tuple, torch.library.CustomOpDef] = {}
 _RANK_BUFFER: Any = None
+
+
+# Per-setup options: the model plan's values (plan.KERNEL_OPTIONS),
+# pushed through `configure`; the reference defaults until then.
+_OPTIONS = {
+    "MOE_ADAPTIVE_2D_CHANNEL_SCALES": False,
+}
+
+
+def configure(**options) -> None:
+    """Set this module's per-setup options (keys of ``_OPTIONS``)."""
+    unknown = set(options) - set(_OPTIONS)
+    if unknown:
+        raise ValueError(f"unknown options: {sorted(unknown)}")
+    _OPTIONS.update(options)
 
 
 def _device_info():
@@ -327,7 +341,7 @@ def cache_channel_scales_2d(
     copies are registered as non-persistent buffers so the compiled graph takes
     them as inputs. The 4-D scales stay for every other consumer.
     """
-    if not envs.MOE_ADAPTIVE_2D_CHANNEL_SCALES:
+    if not _OPTIONS["MOE_ADAPTIVE_2D_CHANNEL_SCALES"]:
         return False
     scales = [_squeeze_channel_scale_checked(s) for s in (w1_scale, w2_scale)]
     if any(s.ndim != 2 for s in scales):

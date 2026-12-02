@@ -42,7 +42,6 @@ every override still names a `TPUModelRunner` method.
 """
 
 import contextlib
-import os
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
@@ -62,7 +61,6 @@ from vllm.utils.torch_utils import PIN_MEMORY
 from vllm.v1.kv_cache_interface import MambaSpec
 from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT, ModelRunnerOutput
 
-from vllm_torchtpu import stall_watchdog
 from vllm_torchtpu.distributed import utils as dist_utils
 from vllm_torchtpu.distributed.kv_transfer.kv_save_nan_check import (
     begin_kv_save_nan_check,
@@ -87,11 +85,9 @@ from vllm_torchtpu.layers.core.sequence_layout import (
     SequenceLayoutKind,
 )
 from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.models.qwen4_exp.experimental import envs
 from vllm_torchtpu.models.qwen4_exp.experimental.compilation.direct_dispatch import (
     tpu_compile as _tpu_compile,
 )
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import envs as mk_envs
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.errors import (
     MegakernelConfigError,
     MegakernelSetupError,
@@ -178,6 +174,11 @@ if TYPE_CHECKING:
     from vllm_torchtpu.runner.speculative_decoding_manager import (
         SpecDecodeMetadata,
     )
+from .. import plan
+
+# Not set by any served agentx config: the reference default.
+VLLM_TPU_FUSED_READ_OFFSET_UPDATE = True
+VLLM_TPU_MK_ALLOW_FALLBACK = False
 
 logger = init_logger(__name__)
 
@@ -310,11 +311,11 @@ class SkipUnchangedTokenPaddingState(TokenPaddingState):
             super().update(local_valid_tokens, local_padded_tokens)
             return
         key = (local_valid_tokens, local_padded_tokens)
-        if envs.VLLM_TPU_PREFLAT_FWD_ARGS and self._preflat_swap(key):
+        if plan.value("VLLM_TPU_PREFLAT_FWD_ARGS") and self._preflat_swap(key):
             return
         if "_preflat_base" in self.__dict__:
             self._preflat_restore()
-        if envs.VLLM_TPU_TOKEN_PADDING_REUSE:
+        if plan.value("VLLM_TPU_TOKEN_PADDING_REUSE"):
             # The mask only ever changes here, so the same rows as the last
             # write leave it exact: skip the synchronous H2D.
             if self._last_key == key:
@@ -341,11 +342,11 @@ class SkipUnchangedTokenPaddingState(TokenPaddingState):
             self.update(local_valid_tokens, local_padded_tokens)
             return
         key = (local_valid_tokens, local_padded_tokens)
-        if envs.VLLM_TPU_PREFLAT_FWD_ARGS and self._preflat_swap(key):
+        if plan.value("VLLM_TPU_PREFLAT_FWD_ARGS") and self._preflat_swap(key):
             return
         if "_preflat_base" in self.__dict__:
             self._preflat_restore()
-        if envs.VLLM_TPU_TOKEN_PADDING_REUSE:
+        if plan.value("VLLM_TPU_TOKEN_PADDING_REUSE"):
             if self._last_key == key:
                 return
             self._last_key = key
@@ -458,15 +459,7 @@ class SinkStageTiming(RunnerStageTiming):
 def _serving_num_threads() -> int:
     """Torch intra-op thread count serving runs at: what vLLM's
     `set_torch_threads_for_runtime` (called from compile_or_warm_up_model)
-    leaves, i.e. 1 unless OMP_NUM_THREADS was set outside vLLM."""
-    try:
-        from vllm.utils.torch_utils import OMP_NUM_THREADS_SET_BY_VLLM
-    except ImportError:
-        OMP_NUM_THREADS_SET_BY_VLLM = "VLLM_OMP_NUM_THREADS_SET_BY_VLLM"
-    omp = os.environ.get("OMP_NUM_THREADS")  # experimental-env-read: vLLM threads
-    by_vllm = os.environ.get(OMP_NUM_THREADS_SET_BY_VLLM)  # experimental-env-read: same
-    if omp is not None and by_vllm != "1":
-        return torch.get_num_threads()
+    leaves, i.e. 1 (no served config sets OMP_NUM_THREADS outside vLLM)."""
     return 1
 
 
@@ -477,7 +470,7 @@ def _serving_torch_threads():
     the passes run from initialize_kv_cache (substitute_placeholder_token,
     mamba seed copies) come before compile_or_warm_up_model drops the threads
     to 1: every shape they warm compiled again on its first served step."""
-    if not envs.VLLM_TPU_WARM_SERVING_THREADS:
+    if not plan.value("VLLM_TPU_WARM_SERVING_THREADS"):
         yield
         return
     saved = torch.get_num_threads()
@@ -573,6 +566,11 @@ class Qwen38Runner(TPUModelRunner):
         # are selected inside TPUModelRunner.__init__.
         from vllm_torchtpu.models.qwen4_exp.experimental import hooks
 
+        # The worker's plan: every feature this runner, its drafter and the
+        # model read (the config hook bound it in the engine process only).
+        vllm_config = kwargs.get("vllm_config", args[0] if args else None)
+        if vllm_config is not None:
+            plan.bind(vllm_config)
         hooks.register_runtime()
         super().__init__(*args, **kwargs)
         # #2723: stage timings are recorded only with a KV connector sink.
@@ -580,7 +578,7 @@ class Qwen38Runner(TPUModelRunner):
         # VLLM_TPU_STEADY_DECODE_METADATA: the previous chunk's reusable
         # batch-shape products (runner/steady_decode_metadata.py).
         self._steady_decode_cache = steady_md.SteadyDecodeMetadataCache()
-        if envs.VLLM_TPU_SAMPLING_COPIES_WHOLE:
+        if plan.value("VLLM_TPU_SAMPLING_COPIES_WHOLE"):
             if _install_sampling_copies_whole():
                 logger.info(
                     "VLLM_TPU_SAMPLING_COPIES_WHOLE: InputBatch refreshes its "
@@ -618,7 +616,7 @@ class Qwen38Runner(TPUModelRunner):
     def load_model(self) -> None:
         super().load_model()
         if (
-            envs.VLLM_TPU_CANDIDATE_SAMPLING
+            plan.value("VLLM_TPU_CANDIDATE_SAMPLING")
             and self._pp_is_last
             and not self.is_pooling_model
         ):
@@ -636,9 +634,9 @@ class Qwen38Runner(TPUModelRunner):
         # VLLM_TPU_TOKEN_PADDING_REUSE in the served reference.
         state = self._token_padding_state
         if state is not None and (
-            envs.VLLM_TPU_TOKEN_PADDING_REUSE
-            or envs.VLLM_TPU_PREFLAT_FWD_ARGS
-            or envs.VLLM_TPU_MTP_DRAFT_PADDING_MASK
+            plan.value("VLLM_TPU_TOKEN_PADDING_REUSE")
+            or plan.value("VLLM_TPU_PREFLAT_FWD_ARGS")
+            or plan.value("VLLM_TPU_MTP_DRAFT_PADDING_MASK")
         ):
             self._token_padding_state = SkipUnchangedTokenPaddingState(
                 local_padding_mask=state.local_padding_mask,
@@ -698,7 +696,7 @@ class Qwen38Runner(TPUModelRunner):
         # (all requests failed after the warmup swallowed it).
         return isinstance(
             exc, (MegakernelSetupError, MegakernelConfigError)
-        ) and not bool(mk_envs.VLLM_TPU_MK_ALLOW_FALLBACK)
+        ) and not bool(VLLM_TPU_MK_ALLOW_FALLBACK)
 
     def _init_prefill_checkpoint_units(self, kv_cache_config: "KVCacheConfig") -> None:
         """VLLM_TPU_MAMBA_TAIL_FOLD: the pooled Mamba specs request the internal
@@ -708,7 +706,9 @@ class Qwen38Runner(TPUModelRunner):
         reserves the checkpoint blocks, so place the checkpoints with its units
         (the shared method's body past that gate)."""
         super()._init_prefill_checkpoint_units(kv_cache_config)
-        if self._prefill_ckpt_units is not None or not envs.VLLM_TPU_MAMBA_TAIL_FOLD:
+        if self._prefill_ckpt_units is not None or not plan.value(
+            "VLLM_TPU_MAMBA_TAIL_FOLD"
+        ):
             return
         specs = [
             group.kv_cache_spec
@@ -775,7 +775,7 @@ class Qwen38Runner(TPUModelRunner):
         # copies, then the one-chunk spec tail (#2650,
         # VLLM_TPU_SPEC_TAIL_COMPILED), right after the boundary copies.
         self._precompile_sampling_copies()
-        if envs.VLLM_TPU_SPEC_TAIL_COMPILED:
+        if plan.value("VLLM_TPU_SPEC_TAIL_COMPILED"):
             self._precompile_spec_tail()
 
     @contextlib.contextmanager
@@ -788,7 +788,7 @@ class Qwen38Runner(TPUModelRunner):
         sampling refresh once per buffer, so its single shape compiles here and
         not on the first served batch change. It copies the CPU buffers'
         current values, exactly what the next refresh copies anyway."""
-        if not envs.VLLM_TPU_SAMPLING_COPIES_WHOLE:
+        if not plan.value("VLLM_TPU_SAMPLING_COPIES_WHOLE"):
             return
         input_batch = getattr(self, "input_batch", None)
         pairs = [
@@ -954,7 +954,7 @@ class Qwen38Runner(TPUModelRunner):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         # Candidate verify passes pad_top_k: padding rows keep that top_k so
         # every row has a top-k cutoff.
-        if envs.VLLM_TPU_SAMPLING_PARAMS_MEMO:
+        if plan.value("VLLM_TPU_SAMPLING_PARAMS_MEMO"):
             # The result is a function of these arguments and the requests'
             # host sampling values only: while those bytes repeat (steady
             # decode), hand back the previous step's device tensors without
@@ -1013,7 +1013,7 @@ class Qwen38Runner(TPUModelRunner):
             self.input_batch.top_p_cpu_tensor[cur_start_idx:cur_end_idx]
         )
 
-        if device == self.device and envs.VLLM_TPU_SAMPLING_PARAMS_REUSE:
+        if device == self.device and plan.value("VLLM_TPU_SAMPLING_PARAMS_REUSE"):
             # Requests' sampling parameters rarely change between steps: reuse
             # the previous uploads while the values match (keyed in float32,
             # as numpy has no bfloat16).
@@ -1047,7 +1047,7 @@ class Qwen38Runner(TPUModelRunner):
         the requests' top-k, memoized on its bytes."""
         num_blocks = self._topk_candidate_blocks()
         if (
-            not envs.VLLM_TPU_SAMPLING_PARAMS_MEMO
+            not plan.value("VLLM_TPU_SAMPLING_PARAMS_MEMO")
             or num_blocks == 0
             or grammar_output is not None
         ):
@@ -1078,7 +1078,7 @@ class Qwen38Runner(TPUModelRunner):
         # first served step.
         grad = (
             torch.no_grad()
-            if envs.VLLM_TPU_WARM_SPEC_LOGITS_LENGTHS
+            if plan.value("VLLM_TPU_WARM_SPEC_LOGITS_LENGTHS")
             else contextlib.nullcontext()
         )
         with self._precompile_timed("compute_selected_logits"), grad:
@@ -1104,9 +1104,8 @@ class Qwen38Runner(TPUModelRunner):
             # max_num_reqs * (K + 1), not with num_reqs_paddings; with
             # max_num_reqs below that bound those lengths were never warmed
             # and compiled on first use while serving (~1 s each).
-            if (
-                self.speculative_config is not None
-                and envs.VLLM_TPU_WARM_SPEC_LOGITS_LENGTHS
+            if self.speculative_config is not None and plan.value(
+                "VLLM_TPU_WARM_SPEC_LOGITS_LENGTHS"
             ):
                 k = self.speculative_config.num_speculative_tokens
                 max_logits_len = _get_padded_token_len(
@@ -1398,7 +1397,7 @@ class Qwen38Runner(TPUModelRunner):
         spec_decode_num_rejected_tokens, num_draft_per_req)``.
         Without VLLM_TPU_SPEC_TAIL_COMPILED the shared assembler runs.
         """
-        if not envs.VLLM_TPU_SPEC_TAIL_COMPILED:
+        if not plan.value("VLLM_TPU_SPEC_TAIL_COMPILED"):
             return super()._assemble_async_spec_substitution(
                 drafts, next_tokens_per_chunk, state
             )
@@ -1571,7 +1570,7 @@ class Qwen38Runner(TPUModelRunner):
                 sampling_generator,
             )
         if (
-            envs.VLLM_TPU_VERIFY_FUSED
+            plan.value("VLLM_TPU_VERIFY_FUSED")
             and not top_tokens
             and not all_greedy
             and grammar_output is None
@@ -1627,7 +1626,7 @@ class Qwen38Runner(TPUModelRunner):
             cur_start_idx, cur_end_idx, None
         )
         flat_u = None
-        if envs.VLLM_TPU_VERIFY_ONE_DRAW:
+        if plan.value("VLLM_TPU_VERIFY_ONE_DRAW"):
             # One flat draw in the separate draws' order, split inside the
             # program (`_verify_fused_one_draw_impl`).
             accept_shape = tuple(md.draft_token_ids.shape)
@@ -1699,10 +1698,10 @@ class Qwen38Runner(TPUModelRunner):
         )
         ro_groups, ro_num_reqs = self._fused_read_offsets
         fold_ro = (
-            envs.VLLM_TPU_VERIFY_FUSED_READ_OFFSETS
+            plan.value("VLLM_TPU_VERIFY_FUSED_READ_OFFSETS")
             and self.mamba_slot_read_offsets is not None
             and bool(ro_groups)
-            and envs.VLLM_TPU_FUSED_READ_OFFSET_UPDATE
+            and VLLM_TPU_FUSED_READ_OFFSET_UPDATE
             and self.mamba_slot_read_offsets.device.type == "tpu"
         )
         if not fold_ro:
@@ -1735,7 +1734,7 @@ class Qwen38Runner(TPUModelRunner):
         padded_num_reqs) bucket the shared sweep warms."""
         super()._precompile_rejection_sampler()
         if not self._is_async_drafter or not (
-            envs.VLLM_TPU_VERIFY_FUSED or self._candidate_bounds is not None
+            plan.value("VLLM_TPU_VERIFY_FUSED") or self._candidate_bounds is not None
         ):
             return
         assert self.speculative_config is not None
@@ -1771,7 +1770,7 @@ class Qwen38Runner(TPUModelRunner):
                 for num_reqs in self.num_reqs_paddings:
                     if not self._spec_verify_bucket_reachable(num_tokens, num_reqs):
                         continue
-                    if envs.VLLM_TPU_VERIFY_FUSED:
+                    if plan.value("VLLM_TPU_VERIFY_FUSED"):
                         self._precompile_verify_fused(
                             dummy_logits,
                             torch.zeros(num_reqs, dtype=torch.int32).to(self.device),
@@ -1823,10 +1822,10 @@ class Qwen38Runner(TPUModelRunner):
             candidates.append(blocks)
         # With the read-offset fold on, only the num_reqs variant runs.
         fold_ro = bool(
-            envs.VLLM_TPU_VERIFY_FUSED_READ_OFFSETS
+            plan.value("VLLM_TPU_VERIFY_FUSED_READ_OFFSETS")
             and self.mamba_slot_read_offsets is not None
         )
-        if envs.VLLM_TPU_VERIFY_ONE_DRAW:
+        if plan.value("VLLM_TPU_VERIFY_ONE_DRAW"):
             fn = verify._verify_fused_one_draw_compiled
             uniforms: tuple[torch.Tensor, ...] = (
                 torch.zeros(
@@ -2084,7 +2083,7 @@ class Qwen38Runner(TPUModelRunner):
         with the in-program LM head projection, so the verify warmup's keys
         cover it."""
         chunk = self.__dict__.get("_verify_seed_chunk")
-        if not envs.VLLM_TPU_CANDIDATE_VERIFY_SEED or chunk is None:
+        if not plan.value("VLLM_TPU_CANDIDATE_VERIFY_SEED") or chunk is None:
             return None
         if not self._is_async_drafter:
             return None
@@ -2130,7 +2129,7 @@ class Qwen38Runner(TPUModelRunner):
         warmup compiles; a mixed step's prefill-sized hidden states keep the
         separate projection."""
         return bool(
-            envs.VLLM_TPU_CANDIDATE_VERIFY_LOGITS
+            plan.value("VLLM_TPU_CANDIDATE_VERIFY_LOGITS")
             and hidden_states.shape[0] == logits_indices.shape[0]
             and hidden_states.device.type == "tpu"
         )
@@ -2164,8 +2163,8 @@ class Qwen38Runner(TPUModelRunner):
         after it (`_update_mamba_slot_read_offsets`)."""
         groups, rows = self._fused_read_offsets
         if (
-            not envs.VLLM_TPU_CANDIDATE_VERIFY_RO
-            or not envs.VLLM_TPU_FUSED_READ_OFFSET_UPDATE
+            not plan.value("VLLM_TPU_CANDIDATE_VERIFY_RO")
+            or not VLLM_TPU_FUSED_READ_OFFSET_UPDATE
             or self.mamba_slot_read_offsets is None
             or self.mamba_slot_read_offsets.device.type != "tpu"
             or not groups
@@ -2260,7 +2259,7 @@ class Qwen38Runner(TPUModelRunner):
         # can hand it (into a scratch copy, so warmup leaves the live
         # offsets untouched).
         projections: list = [None]
-        if envs.VLLM_TPU_CANDIDATE_VERIFY_LOGITS:
+        if plan.value("VLLM_TPU_CANDIDATE_VERIFY_LOGITS"):
             projections.append(
                 (
                     torch.zeros(
@@ -2275,8 +2274,8 @@ class Qwen38Runner(TPUModelRunner):
         # program stays warmed as without the folds.
         read_offsets: list = [None]
         if (
-            envs.VLLM_TPU_CANDIDATE_VERIFY_RO
-            and envs.VLLM_TPU_FUSED_READ_OFFSET_UPDATE
+            plan.value("VLLM_TPU_CANDIDATE_VERIFY_RO")
+            and VLLM_TPU_FUSED_READ_OFFSET_UPDATE
             and self.mamba_slot_read_offsets is not None
             and self.mamba_slot_read_offsets.device.type == "tpu"
         ):
@@ -2303,8 +2302,8 @@ class Qwen38Runner(TPUModelRunner):
         # seed keys a verify chunk of this bucket reaches.
         seeds: list = [None]
         if (
-            envs.VLLM_TPU_CANDIDATE_VERIFY_SEED
-            and envs.VLLM_TPU_CANDIDATE_VERIFY_LOGITS
+            plan.value("VLLM_TPU_CANDIDATE_VERIFY_SEED")
+            and plan.value("VLLM_TPU_CANDIDATE_VERIFY_LOGITS")
             and self._is_async_drafter
             and hasattr(self._async_drafter, "async_seed_warm_args")
         ):
@@ -2457,7 +2456,7 @@ class Qwen38Runner(TPUModelRunner):
         # VLLM_TPU_STEADY_DECODE_METADATA: None on every step it does not
         # recognize as a repeat of the previous one (full rebuild).
         steady = steady_key = steady_num_draft = None
-        if envs.VLLM_TPU_STEADY_DECODE_METADATA:
+        if plan.value("VLLM_TPU_STEADY_DECODE_METADATA"):
             steady, steady_key, steady_num_draft = self._steady_decode_lookup(
                 scheduler_output,
                 start_index,
@@ -2565,7 +2564,7 @@ class Qwen38Runner(TPUModelRunner):
                 start_index : start_index + num_reqs
             ],
             num_scheduled_tokens_per_req,
-            zero_padded=envs.VLLM_TPU_ZERO_PADDED_SEQ_LENS,
+            zero_padded=plan.value("VLLM_TPU_ZERO_PADDED_SEQ_LENS"),
         )
         if self._prefill_ckpt_units is not None:
             assert self._prefill_ckpt_offsets_cpu is not None
@@ -3034,7 +3033,7 @@ class Qwen38Runner(TPUModelRunner):
             )
         )
 
-        if not envs.VLLM_TPU_SEED_COPIES_LATE:
+        if not plan.value("VLLM_TPU_SEED_COPIES_LATE"):
             self._collect_mamba_state_seed_copies(
                 scheduler_output, start_index, num_reqs
             )
@@ -3069,12 +3068,6 @@ class Qwen38Runner(TPUModelRunner):
             scheduler_output = self._adaptive_verification.trim(scheduler_output)
         # Update cached state
         self._update_states(scheduler_output)
-        # Zero-token steps do not count as progress: an engine that keeps
-        # sending empty schedules while requests are live is stalled too.
-        if scheduler_output.total_num_scheduled_tokens > 0:
-            stall_watchdog.note_step(self.input_batch.num_reqs)
-        else:
-            stall_watchdog.note_live(self.input_batch.num_reqs)
         if self._routed_experts is not None:
             # Before the zero-token return below: a step that schedules no
             # tokens can still be the only one that reports some requests as
@@ -3283,7 +3276,7 @@ class Qwen38Runner(TPUModelRunner):
                 scheduler_output, start_index, num_decode_reqs, num_windowed_reqs
             )
 
-            seed_late = envs.VLLM_TPU_SEED_COPIES_LATE
+            seed_late = plan.value("VLLM_TPU_SEED_COPIES_LATE")
             if not seed_late:
                 # Seed newly-advanced mamba state blocks before the forward
                 # reads them (chunk boundaries, decode crossings, prefix-cache
@@ -3295,7 +3288,7 @@ class Qwen38Runner(TPUModelRunner):
                 self._reset_read_offsets_for_new_requests(start_index, num_reqs)
 
             fuse_extract = bool(
-                envs.VLLM_TPU_SUBST_EXTRACT_FUSED
+                plan.value("VLLM_TPU_SUBST_EXTRACT_FUSED")
                 and self.scheduler_config.async_scheduling
                 and spec_decode_metadata is not None
                 and len(cur_input_indices) > 0
@@ -3336,7 +3329,7 @@ class Qwen38Runner(TPUModelRunner):
                         spec_decode_metadata.final_logits_indices,
                         spec_decode_metadata.target_logits_indices,
                     )
-                    if envs.VLLM_TPU_EXTRACT_AFTER_FORWARD:
+                    if plan.value("VLLM_TPU_EXTRACT_AFTER_FORWARD"):
                         # Only the rejection sampler reads the drafts:
                         # enqueue the gather once the forward is launched.
                         pending_extract = extract_args
@@ -3510,15 +3503,15 @@ class Qwen38Runner(TPUModelRunner):
                     "KV store NaN checking requires forward hidden states or "
                     "intermediate tensors"
                 )
-                plan = self._last_sequence_layout_plan
-                assert plan is not None, (
+                nan_plan = self._last_sequence_layout_plan
+                assert nan_plan is not None, (
                     "A real forward chunk must have a sequence layout plan"
                 )
                 nan_check.record(
                     hidden_states,
                     tuple(self.input_batch.req_ids[start_index:end_index]),
                     self.query_start_loc_np[: num_reqs + 1],
-                    plan,
+                    nan_plan,
                 )
 
             if not self._pp_is_last:
@@ -3708,7 +3701,7 @@ class Qwen38Runner(TPUModelRunner):
         n = len(input_ids)
         pre = self._pre_async_results
         if (
-            envs.VLLM_TPU_SUBST_FRESH_IDS
+            plan.value("VLLM_TPU_SUBST_FRESH_IDS")
             and getattr(self, "_fast_token_substitution", False)
             and pre is not None
             and pre.next_tokens_tpu is not None
@@ -3778,8 +3771,8 @@ class Qwen38Runner(TPUModelRunner):
         (int32, see `_park_async_spec_source`)."""
         if not (
             self._substitution_in_step_inputs()
-            and envs.VLLM_TPU_SUBST_FRESH_IDS
-            and envs.VLLM_TPU_SUBST_EXTRACT_FUSED
+            and plan.value("VLLM_TPU_SUBST_FRESH_IDS")
+            and plan.value("VLLM_TPU_SUBST_EXTRACT_FUSED")
             and self._is_async_drafter
         ):
             return []
@@ -3791,7 +3784,7 @@ class Qwen38Runner(TPUModelRunner):
         super()._precompile_substitute_placeholder_token()
         if not (
             self.scheduler_config.async_scheduling
-            and envs.VLLM_TPU_SUBST_FRESH_IDS
+            and plan.value("VLLM_TPU_SUBST_FRESH_IDS")
             and getattr(self, "_fast_token_substitution", False)
             and self._is_async_drafter
         ):
@@ -3812,7 +3805,7 @@ class Qwen38Runner(TPUModelRunner):
                     synchronize_tensors(
                         subst._subst_prefix_compiled(src, num_tokens, torch.int32)
                     )
-                    if envs.VLLM_TPU_SUBST_EXTRACT_FUSED:
+                    if plan.value("VLLM_TPU_SUBST_EXTRACT_FUSED"):
                         # Steady verify: both index vectors are the padded
                         # logits length, = num_tokens here.
                         synchronize_tensors(
@@ -3848,7 +3841,7 @@ class Qwen38Runner(TPUModelRunner):
 
         if max_gen_len == 1:
             valid_sampled_token_ids = pre_next_tokens_cpu.tolist()
-        elif envs.VLLM_TPU_HOST_TOKEN_LISTS:
+        elif plan.value("VLLM_TPU_HOST_TOKEN_LISTS"):
             valid_sampled_token_ids = async_output_types.valid_token_lists(
                 pre_next_tokens_cpu
             )
