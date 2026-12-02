@@ -181,6 +181,16 @@ def test_reachable_audio_shapes_stay_within_the_budget():
     ]
 
 
+def test_reachable_audio_shapes_batch_at_most_4096_padded_tokens_with_video_on():
+    """Without --limit-mm-per-prompt video is on and the encoder budget is
+    76,800 tokens. A batched forward still holds at most 4,096 padded tokens;
+    only a single waveform above that runs larger."""
+    shapes = reachable_audio_shapes(32768, 8 * 999, 76800)
+    assert max(bucket * batch for bucket, batch in shapes if batch > 1) == 4096
+    assert (16, 256) in shapes and (16, 512) not in shapes
+    assert [bucket for bucket, batch in shapes if bucket > 4096] == [8192, 16384, 32768]
+
+
 def test_reachable_audio_shapes_cap_the_last_bucket_at_the_budget():
     # A 4,097-token waveform pads to the 4,097-token budget, not to 8,192.
     shapes = reachable_audio_shapes(4097, 8 * 999, 4097)
@@ -188,18 +198,23 @@ def test_reachable_audio_shapes_cap_the_last_bucket_at_the_budget():
     assert max(bucket * batch for bucket, batch in shapes) == 4097
 
 
-@pytest.mark.parametrize("max_tokens", [100, 200], ids=["short", "up_to_budget"])
+@pytest.mark.parametrize(
+    ("max_tokens", "budget"),
+    [(100, 200), (200, 200), (600, 76800)],
+    ids=["short", "up_to_budget", "video_budget"],
+)
 @pytest.mark.parametrize("max_items", [8, 8 * 999], ids=["limit_1", "default_limit"])
 def test_reachable_audio_shapes_cover_every_request_within_the_limits(
-    max_tokens, max_items
+    max_tokens, budget, max_items
 ):
     """vLLM's default per-prompt limit is 999, so without --limit-mm-per-prompt
-    the item count does not bound a batch; the token budget does, also for a
-    waveform that fills a budget that is not a power of two."""
-    shapes = set(reachable_audio_shapes(max_tokens, max_items, 200))
-    assert max(bucket * batch for bucket, batch in shapes) <= 200
-    for counts in _requests(max_tokens, max_items, 200, seed=0):
-        assert _forward_shapes(counts, 200) <= shapes, counts
+    the item count does not bound a batch; the token budget and the 4,096-token
+    forward cap do, also for a waveform that fills a budget that is not a power
+    of two."""
+    shapes = set(reachable_audio_shapes(max_tokens, max_items, budget))
+    assert max(bucket * batch for bucket, batch in shapes) <= min(budget, 4096)
+    for counts in _requests(max_tokens, max_items, budget, seed=0, count=100):
+        assert _forward_shapes(counts, budget) <= shapes, counts
 
 
 @torch.inference_mode()
