@@ -79,6 +79,19 @@ class SharedFeatures:
     # second hybrid model with MTP (besides Qwen4Exp) shows no regression.
     fused_read_offset_update: bool = False
 
+    # Runner (async spec decode): build a one-chunk step's substitution
+    # source and rejected count in one compiled program (_spec_tail), warmed
+    # for every live request count.
+    spec_tail_compiled: bool = False
+
+    # Runner (async spec decode, fast token substitution): a 1:1 steady-decode
+    # substitution is one compiled slice of the parked source
+    # (_substitute_fresh_ids) instead of an eager view; with
+    # subst_extract_fused the verified drafts are gathered in the same
+    # program.
+    subst_fresh_ids: bool = False
+    subst_extract_fused: bool = False
+
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):
             value = self.__dict__[field.name]
