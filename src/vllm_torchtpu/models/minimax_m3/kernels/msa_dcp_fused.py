@@ -70,9 +70,13 @@ FUSED_ENV = "TPU_MINIMAX_M3_DCP_FUSED_DECODE_MAX_TOKENS"
 #     `table_rows`, as the streamed unfused calls do).
 #   pair: one-group tiles run two at a time (`msa_attention_lse._pair_loop`,
 #     a ring of 4 group slots); with "rows" its table rows stream too.
+#   mt: the candidate merge runs transposed (`msa_dcp._merge_kernel_t`: slots on
+#     sublanes, tokens on lanes; each pick reduces on the VPU instead of
+#     across lanes on the XLU): the same picks in the same order (c16 int4
+#     bench: -2.5..-4 us a call at T8..256, rows and pair+rows).
 # The same pages into the same slots and the same per-tile softmax: bitwise.
 FUSED_OPT_ENV = "TPU_MINIMAX_M3_DCP_FUSED_DECODE_OPT"
-_FUSED_OPT_ITEMS = ("rows", "pair")
+_FUSED_OPT_ITEMS = ("rows", "pair", "mt")
 
 
 def fused_opt(spec: str | None = None) -> frozenset:
@@ -234,6 +238,7 @@ def _body(
     sel_out_ref=None,  # [T, topk] i32, selection "return"
     table_rows=None,
     pair: bool = False,
+    merge_t: bool = False,
 ):
     """``selection`` (MSA index reuse, `msa_dcp.SELECTIONS`): "candidates"
     as served; "return" also writes the merged selection to `sel_out_ref`
@@ -293,7 +298,8 @@ def _body(
     if given:
         sel_ref[...] = cand_ref[...]
     else:
-        msa_dcp._merge_kernel(cand_all, sel_ref, topk=topk)
+        merge = msa_dcp._merge_kernel_t if merge_t else msa_dcp._merge_kernel
+        merge(cand_all, sel_ref, topk=topk)
     sel = sel_ref[...]
     if sel_out_ref is not None:
         sel_out_ref[...] = sel
@@ -566,6 +572,7 @@ def fused_attend_and_merge(
             selection=selection,
             rows=stream_rows,
             pair=pair,
+            merge_t="mt" in opt,
             axis=axis,
             sm_scale=sm_scale,
             topk=topk,

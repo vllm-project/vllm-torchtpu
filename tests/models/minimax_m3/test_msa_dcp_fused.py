@@ -140,10 +140,15 @@ def test_eligible_wide_groups_need_default_options(monkeypatch):
         ("pair+rows", "6000,2600,4100,900"),
         ("pair+rows", "5000"),  # T 8: one tile (singles path)
         ("pair+rows", ",".join(str(1500 + 250 * i) for i in range(17))),  # 32-page groups
+        ("mt", "5000,3000,700"),  # transposed candidate merge, T 32 + padding tile
+        ("rows+mt", "5000,3000,700"),
+        ("pair+rows+mt", "6000,2600,4100,900"),
+        ("pair+rows+mt", "5000"),  # T 8
+        ("pair+rows+mt", ",".join(str(1500 + 250 * i) for i in range(17))),
     ],
 )
 def test_fused_opt_matches_unfused_bitwise(opt, ctx):
-    """TPU_MINIMAX_M3_DCP_FUSED_DECODE_OPT (rows / pair / pair+rows) on the
+    """TPU_MINIMAX_M3_DCP_FUSED_DECODE_OPT (rows / pair / pair+rows / mt) on the
     c4 / c16 / c32 combination (4-bit, shared scale page, max-free + MXU
     mask): bit for bit the unfused call's (so the default fused call's)."""
     _run("fp4", ctx, "8" if "700" in ctx else "0", "0", "shared,maxfree,opt=" + opt)
@@ -158,6 +163,7 @@ def test_fused_opt_rows_mutation_detected():
 def test_fused_opt_parse():
     assert msa_dcp_fused.fused_opt("") == frozenset()
     assert msa_dcp_fused.fused_opt("pair+rows") == {"pair", "rows"}
+    assert msa_dcp_fused.fused_opt("pair+rows+mt") == {"pair", "rows", "mt"}
     with pytest.raises(ValueError):
         msa_dcp_fused.fused_opt("bogus")
 
