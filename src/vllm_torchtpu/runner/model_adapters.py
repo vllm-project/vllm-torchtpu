@@ -19,7 +19,8 @@ selection returns None and the ordinary runner and cache paths are unchanged.
 
 `ModelHooks` holds the runner's generic hook points, each a no-op by default
 and named for where it runs, never for a model: `on_load`, `before_capture`,
-`after_warmup`, `try_forward`, `on_kv_cache_config`, `sample_verify_chunk`,
+`after_warmup`, `try_forward`, `on_kv_cache_config`, `on_dynamo_reset`,
+`sample_verify_chunk`,
 `verify_logits`, `precompile` and `accepts_substitution`. A factory may return
 a bare `ModelHooks` (the runner keeps its own inputs and cache; only the hooks
 apply) or a `ModelAdapter`, which subclasses it. `runner.model_hooks` is
@@ -157,6 +158,11 @@ class ModelHooks:
         `compute_logits`). Not called for top-tokens or distributed-sampling
         chunks."""
         return None
+
+    def on_dynamo_reset(self, runner: Any) -> None:
+        """Right after `profile_run`'s `torch._dynamo.reset()`: drop whatever
+        holds on to the graphs that reset dropped (e.g. direct-dispatch
+        calls, `compilation/direct_dispatch.reset`)."""
 
     def precompile(self, runner: Any) -> None:
         """`capture_model`, after the stock spec-decode precompiles: warm the

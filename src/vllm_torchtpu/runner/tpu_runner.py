@@ -10843,6 +10843,7 @@ class TPUModelRunner(GPUModelRunner):
             if model_features.current().direct_dispatch:
                 # The direct calls of the graphs the reset dropped.
                 direct_dispatch.reset()
+            model_hooks(self).on_dynamo_reset(self)
             synchronize_device()
 
             # Sampling subgraphs (Phase A) — uses the restored cache_dir.
