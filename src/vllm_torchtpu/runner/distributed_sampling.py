@@ -15,15 +15,17 @@
 vocabulary-parallel sampling.
 
 Controlled via ``--additional-config '{"tpu_vocab_parallel_sampling": ...}'``
-with values ``"off"`` (default), ``"greedy"``, or ``"all"``. Device-side
-sampling lives in ``layers/adapter/sample/distributed_sampling.py``.
+with values ``"off"`` (default), ``"greedy"``, ``"all"``, or
+``"flash_nucleus"``. Device-side sampling lives in
+``layers/adapter/sample/distributed_sampling.py`` and
+``layers/adapter/sample/flash_nucleus.py``.
 """
 
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from enum import StrEnum
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 import torch
 from vllm.lora.layers import LogitsProcessorWithLoRA
@@ -34,6 +36,7 @@ from vllm_torchtpu.layers.adapter.sample.distributed_sampling import (
     MAX_DISTRIBUTED_TOPK,
     DistributedSamplingMode,
 )
+from vllm_torchtpu.layers.adapter.sample.flash_nucleus import FlashNucleusMode
 from vllm_torchtpu.layers.adapter.sample.top_k_top_p import SAMPLING_EPS
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.runner import token_id_logprobs
@@ -53,11 +56,14 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
+ChunkMode = DistributedSamplingMode | FlashNucleusMode
+
 
 class VocabParallelSamplingConfig(StrEnum):
     OFF = "off"
     GREEDY = "greedy"
     ALL = "all"
+    FLASH_NUCLEUS = "flash_nucleus"
 
 
 def get_vocab_parallel_sampling_config(
@@ -91,6 +97,7 @@ def _ineligible_reason(
     dp_lockstep: bool,
     *,
     speculative: bool,
+    config: VocabParallelSamplingConfig,
 ) -> tuple[torch.nn.Module | None, str | None]:
     if speculative:
         return None, "speculative decoding uses the full-logits rejection sampler"
@@ -107,9 +114,12 @@ def _ineligible_reason(
             None,
             "lm_head is sharded over a custom or EP group (TPU_DP_VOCAB_PARALLEL)",
         )
-    if dp_lockstep:
+    # FlashNucleus samples a single-shard head and runs no collective, so it
+    # is safe when DP engines step in lockstep.
+    single_shard_ok = config is VocabParallelSamplingConfig.FLASH_NUCLEUS
+    if dp_lockstep and not (single_shard_ok and head.tp_size == 1):
         return None, "expert-parallel data parallelism is enabled"
-    if head.tp_size <= 1:
+    if head.tp_size <= 1 and not single_shard_ok:
         return None, "lm_head is not tensor-parallel (tp_size <= 1)"
     if head.shard_indices.num_added_elements > 0:
         return None, "lm_head has added vocabulary elements"
@@ -133,16 +143,23 @@ def resolve_head_owner(
     dp_lockstep: bool,
     *,
     speculative: bool = False,
+    config: VocabParallelSamplingConfig = VocabParallelSamplingConfig.ALL,
 ) -> torch.nn.Module | None:
     """Returns the module holding ``lm_head`` and ``logits_processor``, or
-    ``None`` (with one ``warning_once``) when the config is ineligible."""
-    owner, reason = _ineligible_reason(model, dp_lockstep, speculative=speculative)
+    ``None`` (with one ``warning_once``) when the config is ineligible.
+
+    ``config`` is ``ALL`` or ``FLASH_NUCLEUS``; the latter also admits a
+    single-shard LM head, including under expert-parallel data parallelism.
+    """
+    owner, reason = _ineligible_reason(
+        model, dp_lockstep, speculative=speculative, config=config
+    )
     if reason is not None:
         logger.warning_once(
             "Ignoring %s=%s for non-greedy sampling: %s. Falling back to "
             "full-logits sampling.",
             VOCAB_PARALLEL_SAMPLING_KEY,
-            VocabParallelSamplingConfig.ALL.value,
+            config.value,
             reason,
         )
         return None
@@ -155,8 +172,8 @@ def resolve_greedy_head_owner(
     config: VocabParallelSamplingConfig,
 ) -> torch.nn.Module | None:
     """Resolves the greedy vocab-parallel owner for ``additional_config``
-    (``"greedy"`` or ``"all"``), returning ``None`` with one ``warning_once``
-    when ineligible."""
+    (``"greedy"``, ``"all"`` or ``"flash_nucleus"``), returning ``None`` with
+    one ``warning_once`` when ineligible."""
     owner, reason = find_passthrough_head_owner(model)
     if owner is not None:
         head = cast("VocabParallelEmbedding", owner.lm_head)
@@ -216,6 +233,29 @@ def step_eligible(
     return True
 
 
+class _NonGreedyRows(NamedTuple):
+    """Per non-greedy request of a slice, which filters it samples under."""
+
+    top_k: torch.Tensor  # int32
+    has_top_k: torch.Tensor  # bool
+    is_pure_temp: torch.Tensor  # bool; neither top-k nor top-p
+
+
+def _non_greedy_rows(
+    input_batch: InputBatch, start: int, end: int, vocab_size: int
+) -> _NonGreedyRows:
+    non_greedy = input_batch.temperature_cpu_tensor[start:end] > SAMPLING_EPS
+    top_k = input_batch.top_k_cpu_tensor[start:end][non_greedy]
+    top_p = input_batch.top_p_cpu_tensor[start:end][non_greedy]
+    # InputBatch stores an unset top_k as the vocabulary size.
+    has_top_k = (top_k >= 1) & (top_k < vocab_size)
+    return _NonGreedyRows(top_k, has_top_k, ~has_top_k & (top_p >= 1.0))
+
+
+def _top_k_exceeds(rows: _NonGreedyRows, max_top_k: int) -> bool:
+    return bool((rows.has_top_k & (rows.top_k > max_top_k)).any())
+
+
 def select_chunk_mode(
     input_batch: InputBatch, start: int, end: int, vocab_size: int
 ) -> DistributedSamplingMode | None:
@@ -228,19 +268,13 @@ def select_chunk_mode(
     """
     if end <= start:
         return None
-    non_greedy = input_batch.temperature_cpu_tensor[start:end] > SAMPLING_EPS
-    if not bool(non_greedy.any()):
-        return DistributedSamplingMode.TOPK_TOPP
-    top_k = input_batch.top_k_cpu_tensor[start:end][non_greedy]
-    top_p = input_batch.top_p_cpu_tensor[start:end][non_greedy]
-    has_top_k = (top_k >= 1) & (top_k < vocab_size)
-    is_topk_topp = has_top_k & (top_k <= MAX_DISTRIBUTED_TOPK)
-    is_pure_temp = ~has_top_k & (top_p >= 1.0)
+    rows = _non_greedy_rows(input_batch, start, end, vocab_size)
+    is_topk_topp = rows.has_top_k & (rows.top_k <= MAX_DISTRIBUTED_TOPK)
     if bool(is_topk_topp.all()):
         return DistributedSamplingMode.TOPK_TOPP
-    if bool(is_pure_temp.all()):
+    if bool(rows.is_pure_temp.all()):
         return DistributedSamplingMode.PURE_TEMP
-    if bool((is_topk_topp | is_pure_temp).all()):
+    if bool((is_topk_topp | rows.is_pure_temp).all()):
         return DistributedSamplingMode.MIXED
     logger.info_once(
         "%s: slices with top_k > %d or top_p without top_k gather full logits",
@@ -250,7 +284,27 @@ def select_chunk_mode(
     return None
 
 
-def log_step_path(mode: DistributedSamplingMode, req_ids: Sequence[str | None]) -> None:
+def select_flash_nucleus_chunk_mode(
+    input_batch: InputBatch, start: int, end: int, vocab_size: int, max_top_k: int
+) -> FlashNucleusMode | None:
+    """Whether FlashNucleus samples requests ``[start, end)``.
+
+    ``None`` means full-logits sampling: a request samples at pure temperature
+    (no top-k, no top-p) or its ``top_k`` exceeds ``max_top_k``. The kernel
+    would serve such rows through its slow exact fallback.
+    """
+    rows = _non_greedy_rows(input_batch, start, end, vocab_size)
+    if _top_k_exceeds(rows, max_top_k) or bool(rows.is_pure_temp.any()):
+        logger.info_once(
+            "%s: slices with top_k > %d or neither top_k nor top_p gather full logits",
+            VOCAB_PARALLEL_SAMPLING_KEY,
+            max_top_k,
+        )
+        return None
+    return FlashNucleusMode.CANDIDATES
+
+
+def log_step_path(mode: ChunkMode, req_ids: Sequence[str | None]) -> None:
     """Logs once per mode when served traffic (not warmup) takes this path."""
     if all(req_id is None or req_id.startswith("__") for req_id in req_ids):
         return
