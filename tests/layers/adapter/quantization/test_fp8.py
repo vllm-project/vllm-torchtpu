@@ -1303,6 +1303,685 @@ class TestInt8MoERequantization:
         assert err_lsb.max().item() <= 0.5 + 1e-4
 
 
+def _cpu_jax_op(_name, fn, **_kwargs):
+    """`pallas.jax_op` on CPU: the JAX function on numpy views of the tensors."""
+    import jax
+    import numpy as np
+
+    def to_jax(t):
+        if t.dtype == torch.bfloat16:
+            u16 = t.view(torch.uint16).numpy()
+            return jax.lax.bitcast_convert_type(jnp.asarray(u16), jnp.bfloat16)
+        if hasattr(torch, "float4_e2m1fn_x2") and t.dtype == torch.float4_e2m1fn_x2:
+            u8 = t.view(torch.uint8).numpy()
+            return jax.lax.bitcast_convert_type(
+                jnp.asarray(u8), jnp.float4_e2m1fn
+            ).reshape(*t.shape[:-1], -1)
+        return jnp.asarray(t.numpy())
+
+    def to_torch(a):
+        if a.dtype == jnp.float4_e2m1fn:
+            pairs = a.reshape(*a.shape[:-1], a.shape[-1] // 2, 2)
+            u8 = np.array(jax.lax.bitcast_convert_type(pairs, jnp.uint8))
+            return torch.from_numpy(u8).view(torch.float4_e2m1fn_x2)
+        return torch.from_numpy(np.array(a))
+
+    class _Op:
+        def __call__(self, *args):
+            out = fn(*(to_jax(a) for a in args))
+            if isinstance(out, tuple):
+                return tuple(to_torch(o) for o in out)
+            return to_torch(out)
+
+    return _Op()
+
+
+class TestFp4MoERequantization:
+    """`MOE_REQUANTIZE_WEIGHT_DTYPE=fp4` through the real loader functions.
+
+    A block-FP8 checkpoint's routed experts become K-major FP4 with one scale
+    per 512 rows of K: packed two to a byte for the GMM path, unpacked
+    `float4_e2m1fn_x2` for the fused EP W4A8 kernel. MTP layers stay FP8
+    unless VLLM_TPU_MOE_REQUANT_MTP is set. CPU-only: the torch_tpu op
+    boundary is replaced by a JAX call on CPU.
+    """
+
+    E, INTER, H, BLOCK = 2, 512, 512, 128
+
+    @pytest.fixture(autouse=True)
+    def _cpu_ops(self, monkeypatch):
+        if not hasattr(torch, "float4_e2m1fn_x2"):
+            pytest.skip("torch.float4_e2m1fn_x2 unavailable")
+        from vllm_torchtpu.layers.adapter import fused_moe
+        from vllm_torchtpu.layers.adapter.quantization import fp8 as fp8_mod
+
+        monkeypatch.setattr(fused_moe.pallas, "jax_op", _cpu_jax_op)
+        monkeypatch.setattr(fused_moe, "_quantize_native_fp4_kmajor_ops", {})
+        monkeypatch.setattr(fp8_mod, "_concat_fp4_ops", {})
+        monkeypatch.setattr(fp8_mod, "fresh_buffer", lambda t: t)
+        monkeypatch.setenv("MOE_REQUANTIZE_WEIGHT_DTYPE", "fp4")
+        monkeypatch.delenv("MOE_REQUANTIZE_BLOCK_SIZE", raising=False)
+
+    def _layer(self):
+        gen = torch.Generator().manual_seed(0)
+        E, inter, H, B = self.E, self.INTER, self.H, self.BLOCK
+        layer = FakeFusedMoELayer(
+            (torch.randn(E, 2 * inter, H, generator=gen) * 40).to(torch.float8_e4m3fn),
+            (torch.randn(E, H, inter, generator=gen) * 40).to(torch.float8_e4m3fn),
+            torch.rand(E, 2 * inter // B, H // B, generator=gen) + 0.5,
+            torch.rand(E, H // B, inter // B, generator=gen) + 0.5,
+        )
+        layer.moe_config = FakeInt8MoEConfig(inter)
+        return layer
+
+    @staticmethod
+    def _unpack_kmajor(w, scale, packed):
+        """[E, K, N] float32 from the loader's FP4 weight and [E, K/b, 1, N] scale."""
+        import jax
+        import numpy as np
+
+        if packed:  # uint8 [E, K/2, N], the pair of each byte along K
+            fp4 = jax.lax.bitcast_convert_type(
+                jnp.asarray(w.numpy()), jnp.float4_e2m1fn
+            )
+            fp4 = jnp.swapaxes(fp4, -1, -2)  # [E, K/2, 2, N]
+            vals = np.asarray(fp4.astype(jnp.float32)).reshape(
+                w.shape[0], -1, w.shape[2]
+            )
+        else:  # float4_e2m1fn_x2 [E, K, N/2], the pair of each byte along N
+            u8 = jnp.asarray(w.view(torch.uint8).numpy())
+            fp4 = jax.lax.bitcast_convert_type(u8, jnp.float4_e2m1fn)
+            vals = np.asarray(fp4.astype(jnp.float32)).reshape(*w.shape[:2], -1)
+        block = vals.shape[1] // scale.shape[1]
+        return vals * np.repeat(scale[:, :, 0, :].float().numpy(), block, axis=1)
+
+    @pytest.mark.parametrize("fused_ep_w4a8", [False, True])
+    def test_fp8_checkpoint_to_kmajor_fp4(self, monkeypatch, fused_ep_w4a8):
+        import numpy as np
+
+        from vllm_torchtpu.layers.adapter.quantization.fp8 import (
+            _process_fp8_moe_weights,
+        )
+        from vllm_torchtpu.layers.core.quantization import dequantize_tensor
+
+        if fused_ep_w4a8:
+            monkeypatch.setenv("USE_MOE_FUSED_EP_KERNEL", "1")
+            monkeypatch.setenv("MOE_FUSED_EP_ENABLE_W4A8", "1")
+        layer = self._layer()
+
+        w13, w13_scale, w2, w2_scale, dtype_name, block_size = _process_fp8_moe_weights(
+            layer, weight_block_size=(self.BLOCK, self.BLOCK), activation="silu"
+        )
+
+        E, inter, H = self.E, self.INTER, self.H
+        assert dtype_name == "fp4" and block_size == 512
+        if fused_ep_w4a8:
+            assert w13.dtype == torch.float4_e2m1fn_x2
+            assert w13.shape == (E, H, inter) and w2.shape == (E, inter, H // 2)
+        else:
+            assert w13.dtype == torch.uint8
+            assert w13.shape == (E, H // 2, 2 * inter) and w2.shape == (
+                E,
+                inter // 2,
+                H,
+            )
+        assert w13_scale.shape == (E, H // 512, 1, 2 * inter)
+        assert w2_scale.shape == (E, inter // 512, 1, H)
+
+        for got_w, got_s, param, scale in (
+            (w13, w13_scale, layer.w13_weight, layer.w13_weight_scale_inv),
+            (w2, w2_scale, layer.w2_weight, layer.w2_weight_scale_inv),
+        ):
+            want = dequantize_tensor(
+                param.data, scale.data, axis=(1, 2), out_dtype=torch.float32
+            )
+            want = want.transpose(1, 2).numpy()  # K-major [E, K, N]
+            got = self._unpack_kmajor(got_w, got_s, packed=not fused_ep_w4a8)
+            rel_err = np.linalg.norm(got - want) / np.linalg.norm(want)
+            assert rel_err < 0.22
+
+    def test_mtp_layers_stay_fp8(self, monkeypatch):
+        from vllm_torchtpu.layers.adapter.quantization.fp8 import (
+            _get_moe_quant_config,
+            _mtp_moe_keeps_fp8,
+            _process_fp8_moe_weights,
+        )
+
+        mtp = "mtp.layers.48.mlp.experts"
+        assert _mtp_moe_keeps_fp8(mtp)
+        assert _mtp_moe_keeps_fp8("model.mtp.layers.0.mlp.experts")
+        assert not _mtp_moe_keeps_fp8("model.layers.47.mlp.experts")
+        monkeypatch.setenv("VLLM_TPU_MOE_REQUANT_MTP", "1")
+        assert not _mtp_moe_keeps_fp8(mtp)
+        monkeypatch.delenv("VLLM_TPU_MOE_REQUANT_MTP")
+        # Without FP4 requantization an MTP layer is loaded like the others.
+        monkeypatch.setenv("MOE_REQUANTIZE_WEIGHT_DTYPE", "float8_e4m3fn")
+        assert not _mtp_moe_keeps_fp8(mtp)
+        monkeypatch.setenv("MOE_REQUANTIZE_WEIGHT_DTYPE", "fp4")
+
+        assert _get_moe_quant_config("test", force_fp8=False)[1] == (
+            torch.float4_e2m1fn_x2
+        )
+        assert _get_moe_quant_config("test", force_fp8=True) == (
+            "float8_e4m3fn",
+            torch.float8_e4m3fn,
+            None,
+        )
+
+        w13, w13_scale, w2, _, dtype_name, block_size = _process_fp8_moe_weights(
+            self._layer(),
+            weight_block_size=(self.BLOCK, self.BLOCK),
+            activation="silu",
+            force_fp8=True,
+        )
+        assert dtype_name == "float8_e4m3fn" and block_size is None
+        assert w13.dtype == torch.float8_e4m3fn and w2.dtype == torch.float8_e4m3fn
+        assert w13_scale.shape == (self.E, 1, 1, 2 * self.INTER)
+
+    def test_fused_scale_buffers_read_scale_inv(self):
+        from vllm_torchtpu.layers.adapter.fused_moe_ep import (
+            register_fused_scale_buffers,
+        )
+
+        layer = torch.nn.Module()
+        layer.w13_weight_scale_inv = torch.nn.Parameter(
+            torch.ones((4, 20, 1, 1280)), requires_grad=False
+        )
+        layer.w2_weight_scale_inv = torch.nn.Parameter(
+            torch.full((4, 5, 1, 2560), 2.0), requires_grad=False
+        )
+        register_fused_scale_buffers(
+            layer, scale_names=("w13_weight_scale_inv", "w2_weight_scale_inv")
+        )
+        assert layer._tpu_fused_w13_scale.shape == (4, 20, 1280)
+        assert layer._tpu_fused_w2_scale.shape == (4, 5, 2560)
+        assert torch.equal(
+            layer._tpu_fused_w2_scale, layer.w2_weight_scale_inv.squeeze(2)
+        )
+
+    def test_dense_linear_rejects_fp4_requant_dtype(self, monkeypatch):
+        from vllm_torchtpu.layers.adapter.quantization.fp8 import (
+            _get_linear_quant_config,
+        )
+
+        for bad in ("fp4", "float4_e2m1fn"):
+            monkeypatch.setenv("REQUANTIZE_WEIGHT_DTYPE", bad)
+            with pytest.raises(ValueError, match="Unsupported REQUANTIZE_WEIGHT_DTYPE"):
+                _get_linear_quant_config(None)
+
+    def test_adaptive_fused_moe_rejects_fp4_requant(self, monkeypatch):
+        from vllm_torchtpu.layers.adapter.quantization.fp8 import (
+            _get_moe_quant_config,
+        )
+
+        monkeypatch.setenv("MOE_REQUANTIZE_WEIGHT_DTYPE", "fp4")
+        monkeypatch.setenv("MOE_FUSED_EP_KERNEL_IMPL", "adaptive")
+        with pytest.raises(ValueError, match="adaptive"):
+            _get_moe_quant_config("[test]")
+
+    def test_multichunk_unpacked_fp4_uses_concat_op_bit_identical(self, monkeypatch):
+        from vllm_torchtpu.layers.adapter.quantization import fp8 as fp8_mod
+
+        monkeypatch.setenv("MOE_REQUANTIZE_WEIGHT_DTYPE", "fp4")
+        monkeypatch.setenv("USE_MOE_FUSED_EP_KERNEL", "1")
+        monkeypatch.setenv("MOE_FUSED_EP_ENABLE_W4A8", "1")
+        monkeypatch.delenv("MOE_REQUANTIZE_BLOCK_SIZE", raising=False)
+
+        concat_calls = []
+        real_concat = fp8_mod._concat_fp4_experts
+
+        def spy_concat_fp4(chunks):
+            concat_calls.append(len(chunks))
+            return real_concat(chunks)
+
+        monkeypatch.setattr(fp8_mod, "_concat_fp4_experts", spy_concat_fp4)
+        layer_single = self._layer()
+        layer_multi = self._layer()
+        layer_multi.w13_weight.data.copy_(layer_single.w13_weight.data)
+        layer_multi.w13_weight_scale_inv.data.copy_(
+            layer_single.w13_weight_scale_inv.data
+        )
+        layer_multi.w2_weight.data.copy_(layer_single.w2_weight.data)
+        layer_multi.w2_weight_scale_inv.data.copy_(
+            layer_single.w2_weight_scale_inv.data
+        )
+
+        monkeypatch.setattr(fp8_mod, "_UNPACKED_FP4_REQUANT_CHUNK_BYTES", 1 << 30)
+        s_w13, s_s13, s_w2, s_s2, _, _ = fp8_mod._process_fp8_moe_weights(
+            layer_single,
+            weight_block_size=(self.BLOCK, self.BLOCK),
+            activation="silu",
+            pack_for_gmm=False,
+        )
+        assert not concat_calls
+
+        # Shrink budget so E=2 splits into 2 chunks of 1 expert each.
+        monkeypatch.setattr(fp8_mod, "_UNPACKED_FP4_REQUANT_CHUNK_BYTES", 1)
+        m_w13, m_s13, m_w2, m_s2, _, _ = fp8_mod._process_fp8_moe_weights(
+            layer_multi,
+            weight_block_size=(self.BLOCK, self.BLOCK),
+            activation="silu",
+            pack_for_gmm=False,
+        )
+        assert concat_calls == [self.E, self.E]
+        assert m_w13.dtype == torch.float4_e2m1fn_x2
+        assert torch.equal(m_w13.view(torch.uint8), s_w13.view(torch.uint8))
+        assert torch.equal(m_w2.view(torch.uint8), s_w2.view(torch.uint8))
+        assert torch.equal(m_s13, s_s13) and torch.equal(m_s2, s_s2)
+
+    @pytest.mark.parametrize(
+        "fused_ep_w4a8,want_block,want_dtype",
+        [
+            (False, 128, torch.uint8),
+            (True, 64, torch.float4_e2m1fn_x2),
+        ],
+    )
+    def test_bf16_online_fp4_moe_block_defaults(
+        self, monkeypatch, fused_ep_w4a8, want_block, want_dtype
+    ):
+        from vllm_torchtpu.layers.adapter.quantization import fp8 as fp8_mod
+
+        monkeypatch.setenv("MOE_REQUANTIZE_WEIGHT_DTYPE", "fp4")
+        monkeypatch.delenv("MOE_REQUANTIZE_BLOCK_SIZE", raising=False)
+        monkeypatch.setenv("USE_MOE_FUSED_EP_KERNEL", "1" if fused_ep_w4a8 else "0")
+        monkeypatch.setenv("MOE_FUSED_EP_ENABLE_W4A8", "1" if fused_ep_w4a8 else "0")
+
+        g = torch.Generator().manual_seed(11)
+        layer = torch.nn.Module()
+        layer.w13_weight = torch.nn.Parameter(
+            torch.randn((self.E, 2 * self.INTER, self.H), generator=g).to(
+                torch.bfloat16
+            ),
+            requires_grad=False,
+        )
+        layer.w2_weight = torch.nn.Parameter(
+            torch.randn((self.E, self.H, self.INTER), generator=g).to(torch.bfloat16),
+            requires_grad=False,
+        )
+        layer.moe_config = FakeInt8MoEConfig(self.INTER)
+        w13, s13, w2, s2, dtype_name, block_size = fp8_mod._quantize_bf16_moe_weights(
+            layer, activation="silu", pack_for_gmm=not fused_ep_w4a8
+        )
+        assert dtype_name == "fp4" and block_size == want_block
+        assert w13.dtype == want_dtype and w2.dtype == want_dtype
+        assert s13.shape == (self.E, self.H // want_block, 1, 2 * self.INTER)
+        assert s2.shape == (self.E, self.INTER // want_block, 1, self.H)
+
+    def _routed_layer_and_method(
+        self,
+        monkeypatch,
+        *,
+        prefix: str = "model.layers.3.mlp.experts",
+        use_ep: bool = True,
+        num_hidden_layers: int | None = 78,
+    ):
+        from types import SimpleNamespace
+
+        from vllm.model_executor.layers.fused_moe import RoutedExperts
+
+        from vllm_torchtpu.layers.adapter.quantization import fp8 as fp8_mod
+
+        base = self._layer()
+        layer = object.__new__(RoutedExperts)
+        torch.nn.Module.__init__(layer)
+        layer.w13_weight = base.w13_weight
+        layer.w13_weight_scale_inv = base.w13_weight_scale_inv
+        layer.w2_weight = base.w2_weight
+        layer.w2_weight_scale_inv = base.w2_weight_scale_inv
+        layer.activation = "silu"
+        layer.renormalize = True
+        layer.top_k = 2
+        layer.scoring_func = "softmax"
+        layer.e_score_correction_bias = None
+        layer.use_grouped_topk = False
+        layer.topk_group = None
+        layer.num_expert_group = None
+        layer.routed_scaling_factor = None
+        layer.moe_config = SimpleNamespace(
+            experts_per_token=2,
+            num_local_experts=self.E,
+            moe_parallel_config=SimpleNamespace(use_ep=use_ep),
+            intermediate_size_per_partition=self.INTER,
+            intermediate_size_per_partition_unpadded=self.INTER,
+            tp_size=1,
+            tp_rank=0,
+        )
+        qcfg = SimpleNamespace(
+            weight_block_size=[self.BLOCK, self.BLOCK],
+            is_checkpoint_fp8_serialized=True,
+        )
+        mcfg = SimpleNamespace(has_bias=False)
+        monkeypatch.setattr(
+            fp8_mod, "_current_num_hidden_layers", lambda: num_hidden_layers
+        )
+        method = fp8_mod.VllmFp8MoEMethodTPU(qcfg, mcfg, prefix=prefix)
+        return layer, method
+
+    @pytest.mark.parametrize("use_ep", [False, True])
+    def test_process_and_apply_packed_fp4_gmm_and_tp_only_packing(
+        self, monkeypatch, use_ep
+    ):
+        from vllm_torchtpu.layers.adapter import fused_moe_ep
+        from vllm_torchtpu.layers.adapter.quantization import fp8 as fp8_mod
+
+        monkeypatch.setenv("MOE_REQUANTIZE_WEIGHT_DTYPE", "fp4")
+        monkeypatch.delenv("MOE_REQUANTIZE_BLOCK_SIZE", raising=False)
+        # Even if fused EP W4A8 flags are set, a TP-only layer (use_ep=False)
+        # must pack to uint8 for GMM instead of producing unpacked FP4.
+        monkeypatch.setenv("USE_MOE_FUSED_EP_KERNEL", "0" if use_ep else "1")
+        monkeypatch.setenv("MOE_FUSED_EP_ENABLE_W4A8", "0" if use_ep else "1")
+
+        layer, method = self._routed_layer_and_method(monkeypatch, use_ep=use_ep)
+        prebuild_calls, gmm_calls = [], []
+        monkeypatch.setattr(
+            fp8_mod.moe_routing, "validate_linear_ep_placement", lambda _layer: None
+        )
+        monkeypatch.setattr(
+            fp8_mod.moe_routing,
+            "register_experts_start_buffer",
+            lambda mod, device: mod.register_buffer(
+                "_experts_start", torch.tensor(0, dtype=torch.int32)
+            ),
+        )
+        monkeypatch.setattr(
+            fp8_mod, "prebuild_fused_moe_kernel", lambda **kw: prebuild_calls.append(kw)
+        )
+        monkeypatch.setattr(
+            fused_moe_ep, "prebuild_fused_moe_ep", lambda *a, **kw: None
+        )
+        monkeypatch.setattr(
+            fp8_mod,
+            "fused_moe_gmm",
+            lambda **kw: (
+                gmm_calls.append(kw) or torch.zeros_like(kw["hidden_states"])
+            ),
+        )
+        monkeypatch.setattr(
+            fp8_mod.moe_routing,
+            "route",
+            lambda _layer, _x, logits: (
+                torch.ones((logits.shape[0], 2)),
+                torch.zeros((logits.shape[0], 2), dtype=torch.int32),
+            ),
+        )
+
+        method.process_weights_after_loading(layer)
+        assert layer.w13_weight.dtype == torch.uint8
+        assert prebuild_calls[-1]["rhs_quant_dtype"] == jnp.float4_e2m1fn
+
+        x = torch.zeros((4, self.H), dtype=torch.bfloat16)
+        logits = torch.zeros((4, self.E), dtype=torch.float32)
+        method.apply_monolithic(layer, x, logits)
+        assert gmm_calls[-1]["rhs_quant_dtype"] == jnp.float4_e2m1fn
+
+    def test_process_and_apply_unpacked_fp4_fused_ep_and_refusal(self, monkeypatch):
+        from vllm_torchtpu.layers.adapter import fused_moe_ep
+        from vllm_torchtpu.layers.adapter.quantization import fp8 as fp8_mod
+
+        monkeypatch.setenv("MOE_REQUANTIZE_WEIGHT_DTYPE", "fp4")
+        monkeypatch.delenv("MOE_REQUANTIZE_BLOCK_SIZE", raising=False)
+        monkeypatch.setenv("USE_MOE_FUSED_EP_KERNEL", "1")
+        monkeypatch.setenv("MOE_FUSED_EP_ENABLE_W4A8", "1")
+        monkeypatch.setattr(
+            fp8_mod.moe_routing, "validate_linear_ep_placement", lambda _layer: None
+        )
+        monkeypatch.setattr(
+            fp8_mod.moe_routing,
+            "register_experts_start_buffer",
+            lambda mod, device: mod.register_buffer(
+                "_experts_start", torch.tensor(0, dtype=torch.int32)
+            ),
+        )
+        monkeypatch.setattr(fp8_mod, "prebuild_fused_moe_kernel", lambda **_kw: None)
+
+        # 1) Admitted by fused EP: passes weight_format="fp4", rhs_qb=512, explicit
+        #    scale_inv weights, stages _tpu_fused_w*_scale, and passes them in apply.
+        layer, method = self._routed_layer_and_method(monkeypatch, use_ep=True)
+        prebuild_kw = {}
+        ep_apply_args = []
+        sentinel_op = object()
+
+        def fake_prebuild(*args, **kw):
+            prebuild_kw.update(kw)
+            return sentinel_op
+
+        monkeypatch.setattr(fused_moe_ep, "prebuild_fused_moe_ep", fake_prebuild)
+        monkeypatch.setattr(
+            fused_moe_ep, "register_score_bias_buffer", lambda _layer: None
+        )
+        monkeypatch.setattr(
+            fused_moe_ep,
+            "fused_moe_ep",
+            lambda *args: (ep_apply_args.extend(args) or torch.zeros_like(args[1])),
+        )
+        monkeypatch.setattr(fused_moe_ep, "score_bias_operand", lambda _layer: None)
+
+        method.process_weights_after_loading(layer)
+        assert layer.w13_weight.dtype == torch.float4_e2m1fn_x2
+        assert prebuild_kw["weight_format"] == "fp4"
+        assert prebuild_kw["rhs_qb"] == 512
+        assert prebuild_kw["weights"][2] is layer.w13_weight_scale_inv
+        assert prebuild_kw["weights"][3] is layer.w2_weight_scale_inv
+        assert hasattr(layer, "_tpu_fused_w13_scale")
+        assert hasattr(layer, "_tpu_fused_w2_scale")
+
+        x = torch.zeros((4, self.H), dtype=torch.bfloat16)
+        logits = torch.zeros((4, self.E), dtype=torch.float32)
+        method.apply_monolithic(layer, x, logits)
+        assert ep_apply_args[4] is layer._tpu_fused_w13_scale
+        assert ep_apply_args[5] is layer._tpu_fused_w2_scale
+
+        # 2) Refused by fused EP after unpacked FP4 requant -> raises clearly.
+        layer_refused, method_refused = self._routed_layer_and_method(
+            monkeypatch, use_ep=True
+        )
+        monkeypatch.setattr(
+            fused_moe_ep, "prebuild_fused_moe_ep", lambda *a, **kw: None
+        )
+        with pytest.raises(ValueError, match="prebuild_fused_moe_ep refused"):
+            method_refused.process_weights_after_loading(layer_refused)
+
+    def test_force_fp8_mtp_layer_skips_fused_ep_prebuild(self, monkeypatch):
+        from vllm_torchtpu.layers.adapter import fused_moe_ep
+        from vllm_torchtpu.layers.adapter.quantization import fp8 as fp8_mod
+
+        monkeypatch.setenv("MOE_REQUANTIZE_WEIGHT_DTYPE", "fp4")
+        monkeypatch.delenv("VLLM_TPU_MOE_REQUANT_MTP", raising=False)
+        monkeypatch.setenv("USE_MOE_FUSED_EP_KERNEL", "1")
+        monkeypatch.setenv("MOE_FUSED_EP_ENABLE_W4A8", "1")
+
+        layer, method = self._routed_layer_and_method(
+            monkeypatch,
+            prefix="model.layers.78.mlp.experts",
+            use_ep=True,
+            num_hidden_layers=78,
+        )
+        monkeypatch.setattr(
+            fp8_mod.moe_routing, "validate_linear_ep_placement", lambda _layer: None
+        )
+        monkeypatch.setattr(
+            fp8_mod.moe_routing,
+            "register_experts_start_buffer",
+            lambda mod, device: mod.register_buffer(
+                "_experts_start", torch.tensor(0, dtype=torch.int32)
+            ),
+        )
+        monkeypatch.setattr(fp8_mod, "prebuild_fused_moe_kernel", lambda **_kw: None)
+        ep_called = []
+        monkeypatch.setattr(
+            fused_moe_ep,
+            "prebuild_fused_moe_ep",
+            lambda *a, **kw: ep_called.append(1),
+        )
+
+        method.process_weights_after_loading(layer)
+        assert layer.w13_weight.dtype == torch.float8_e4m3fn
+        assert ep_called == []
+        assert getattr(method, fused_moe_ep.FUSED_MOE_EP_OP_ATTR) is None
+
+    def test_sibling_quant_configs_forward_prefix_to_fp8_moe_method(self, monkeypatch):
+        from types import SimpleNamespace
+
+        from vllm.model_executor.layers.fused_moe import RoutedExperts
+
+        from vllm_torchtpu.layers.adapter.quantization.compressed_tensors import (
+            compressed_tensors as ct_mod,
+        )
+        from vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe import (  # noqa: E501
+            VllmCompressedTensorsMoEMethod,
+        )
+        from vllm_torchtpu.layers.adapter.quantization.deepseek_v4_fp8 import (
+            VllmDeepseekV4Fp8Config,
+        )
+
+        prefix = "model.layers.78.mlp.experts"
+        layer = object.__new__(RoutedExperts)
+        layer.moe_config = SimpleNamespace()
+
+        ds_cfg = VllmDeepseekV4Fp8Config(is_checkpoint_fp8_serialized=True)
+        monkeypatch.setattr(VllmDeepseekV4Fp8Config, "expert_dtype", "fp8")
+        monkeypatch.setattr(ds_cfg, "get_moe_config", lambda _layer: layer.moe_config)
+        ds_method = ds_cfg.get_quant_method(layer, prefix=prefix)
+        assert ds_method.prefix == prefix
+
+        monkeypatch.setattr(ct_mod, "_is_int4_w4aN", lambda _w: False)
+        monkeypatch.setattr(ct_mod, "_is_weight_fp8", lambda _w: True)
+        fake_fp8_cfg = SimpleNamespace(
+            weight_block_size=[128, 128], get_moe_config=lambda _layer: layer.moe_config
+        )
+        monkeypatch.setattr(ct_mod, "_build_fp8_config", lambda _w, _a: fake_fp8_cfg)
+        scheme = {"weights": object(), "input_activations": None}
+        fake_ct_cfg = SimpleNamespace(
+            _add_fused_moe_to_target_scheme_map=lambda: None,
+            get_scheme_dict=lambda _layer, _name: scheme,
+            _is_mxfp4=lambda _w: False,
+        )
+        ct_method = VllmCompressedTensorsMoEMethod.get_moe_method(
+            fake_ct_cfg, layer, prefix
+        )
+        assert ct_method.prefix == prefix
+
+
+class TestMtpMoELayerDetection:
+    """Which MoE layers belong to an MTP draft model.
+
+    vLLM's DeepSeek-style MTP drafters (GLM-5 included) name their layers
+    `model.layers.<i>` with `i` counted from the target's num_hidden_layers
+    up, so GLM-5's drafter MoE is `model.layers.78.mlp.experts` next to the
+    target's last MoE layer `model.layers.77.mlp.experts`.
+    """
+
+    NUM_HIDDEN_LAYERS = 78
+    MTP = "model.layers.78.mlp.experts"
+    MAIN = "model.layers.77.mlp.experts"
+
+    @staticmethod
+    def _current_config(monkeypatch, num_hidden_layers):
+        from types import SimpleNamespace
+
+        from vllm_torchtpu.layers.adapter.quantization import fp8 as fp8_mod
+
+        config = SimpleNamespace(
+            model_config=SimpleNamespace(
+                hf_text_config=SimpleNamespace(num_hidden_layers=num_hidden_layers)
+            )
+        )
+        monkeypatch.setattr(fp8_mod, "get_current_vllm_config_or_none", lambda: config)
+
+    def test_layer_index_at_or_past_num_hidden_layers_is_mtp(self):
+        from vllm_torchtpu.layers.adapter.quantization.fp8 import _is_mtp_moe_layer
+
+        n = self.NUM_HIDDEN_LAYERS
+        assert _is_mtp_moe_layer(self.MTP, n)
+        assert _is_mtp_moe_layer("model.layers.79.mlp.experts", n)
+        assert not _is_mtp_moe_layer(self.MAIN, n)
+        assert not _is_mtp_moe_layer("model.layers.3.mlp.experts", n)
+        assert not _is_mtp_moe_layer("model.layers.780x.mlp.experts", n)
+
+    def test_mtp_prefix_forms_match_without_num_hidden_layers(self):
+        from vllm_torchtpu.layers.adapter.quantization.fp8 import _is_mtp_moe_layer
+
+        for prefix in ("mtp.layers.0.mlp.experts", "model.mtp.layers.0.mlp.experts"):
+            assert _is_mtp_moe_layer(prefix)
+            assert _is_mtp_moe_layer(prefix, self.NUM_HIDDEN_LAYERS)
+        # No vLLM config is current here: an index alone cannot tell.
+        assert not _is_mtp_moe_layer(self.MTP)
+
+    def test_num_hidden_layers_defaults_to_the_current_config(self, monkeypatch):
+        from vllm_torchtpu.layers.adapter.quantization.fp8 import _is_mtp_moe_layer
+
+        self._current_config(monkeypatch, self.NUM_HIDDEN_LAYERS)
+        assert _is_mtp_moe_layer(self.MTP)
+        assert not _is_mtp_moe_layer(self.MAIN)
+
+    def test_drafter_moe_keeps_fp8_under_fp4_requant(self, monkeypatch):
+        from vllm_torchtpu.layers.adapter.quantization.fp8 import _mtp_moe_keeps_fp8
+
+        if not hasattr(torch, "float4_e2m1fn_x2"):
+            pytest.skip("torch.float4_e2m1fn_x2 unavailable")
+        n = self.NUM_HIDDEN_LAYERS
+        monkeypatch.setenv("MOE_REQUANTIZE_WEIGHT_DTYPE", "fp4")
+        monkeypatch.delenv("VLLM_TPU_MOE_REQUANT_MTP", raising=False)
+        assert _mtp_moe_keeps_fp8(self.MTP, n)
+        assert _mtp_moe_keeps_fp8("mtp.layers.0.mlp.experts", n)
+        assert not _mtp_moe_keeps_fp8(self.MAIN, n)
+        monkeypatch.setenv("VLLM_TPU_MOE_REQUANT_MTP", "1")
+        assert not _mtp_moe_keeps_fp8(self.MTP, n)
+        monkeypatch.delenv("VLLM_TPU_MOE_REQUANT_MTP")
+        monkeypatch.setenv("MOE_REQUANTIZE_WEIGHT_DTYPE", "float8_e4m3fn")
+        assert not _mtp_moe_keeps_fp8(self.MTP, n)
+
+    def test_method_reads_num_hidden_layers_when_built(self, monkeypatch):
+        from types import SimpleNamespace
+
+        from vllm_torchtpu.layers.adapter.quantization.fp8 import (
+            VllmFp8MoEMethodTPU,
+        )
+
+        self._current_config(monkeypatch, self.NUM_HIDDEN_LAYERS)
+        method = VllmFp8MoEMethodTPU(
+            SimpleNamespace(weight_block_size=[128, 128]),
+            SimpleNamespace(),
+            prefix=self.MTP,
+        )
+        assert method._num_hidden_layers == self.NUM_HIDDEN_LAYERS
+
+
+def test_concat_fp4_experts_op_has_annotated_signature():
+    """`pallas.jax_op` needs a `jax.Array` annotation on every argument of
+    the JAX function: the op that joins unpacked FP4 expert chunks cannot be
+    a `*xs` lambda."""
+    import inspect
+    import uuid
+
+    import jax
+    from torch_tpu._internal import pallas
+
+    from vllm_torchtpu.layers.adapter.quantization.fp8 import _build_concat_fp4_fn
+
+    fn = _build_concat_fp4_fn(3)
+    sig = inspect.signature(fn)
+    assert list(sig.parameters) == ["x0", "x1", "x2"]
+    for param in sig.parameters.values():
+        assert param.kind is inspect.Parameter.POSITIONAL_OR_KEYWORD
+        assert param.annotation is jax.Array
+    assert sig.return_annotation is jax.Array
+    out = fn(
+        jnp.ones((2, 4), jnp.int8),
+        jnp.zeros((3, 4), jnp.int8),
+        jnp.ones((1, 4), jnp.int8),
+    )
+    assert out.shape == (6, 4)
+
+    suffix = uuid.uuid4().hex[:8]
+    with pytest.raises(ValueError, match="Missing argument type annotation"):
+        pallas.jax_op(
+            f"pallas::test_fp4_concat_lambda_{suffix}",
+            lambda *xs: jnp.concatenate(xs, axis=0),
+        )
+    pallas.jax_op(f"pallas::test_fp4_concat_typed_{suffix}", fn)
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
 
