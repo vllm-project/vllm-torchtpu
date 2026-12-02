@@ -200,3 +200,20 @@ def test_direct_pages_flag(monkeypatch):
     assert not msa_attention_lse.decode_direct_pages()
     monkeypatch.setenv(msa_attention_lse.DECODE_DIRECT_PAGES_ENV, "1")
     assert msa_attention_lse.decode_direct_pages()
+
+
+@pytest.mark.parametrize("ahead", ["4", "6"])
+@pytest.mark.parametrize("heads,hg,reqs,pages_per_seq,pool,pps", GEOMS)
+def test_rows_ahead_same_bits(served, ahead, heads, hg, reqs, pages_per_seq, pool, pps):
+    """TPU_MINIMAX_M3_MSA_DECODE_ROWS_AHEAD: pair+rows row copies further
+    ahead (a bigger row ring) give the same bits."""
+    args = pr._inputs(
+        np.random.default_rng(reqs * 100 + pool + 2), heads, hg, reqs, pages_per_seq,
+        pool,
+    )  # fmt: skip
+    served.delenv(msa_attention_lse.DECODE_ROWS_AHEAD_ENV, raising=False)
+    ref = _run(args, pps, served, "pair+rows", False)
+    served.setenv(msa_attention_lse.DECODE_ROWS_AHEAD_ENV, ahead)
+    got = _run(args, pps, served, "pair+rows", False)
+    served.delenv(msa_attention_lse.DECODE_ROWS_AHEAD_ENV, raising=False)
+    pr._same(ref, got)
