@@ -232,20 +232,18 @@ def _derive_att_every_and_branch_indices(
         )
     if num_att == num_layers:
         return 1, tuple(branch_indices)
+    divs = [p for p in range(2, num_layers + 1) if num_layers % p == 0]
+    scores = {
+        p: sum(n == ("gqa" if (i + 1) % p == 0 else "gdn") for i, n in enumerate(names))
+        for p in divs
+    }
+    for p, hits in scores.items():
+        if hits == num_layers:
+            return p, tuple(branch_indices)
     if declared_period and declared_period >= 2 and num_layers % declared_period == 0:
         period = declared_period
     else:
-        divs = [p for p in range(2, num_layers + 1) if num_layers % p == 0]
-        period = max(
-            divs,
-            key=lambda p: (
-                sum(
-                    n == ("gqa" if (i + 1) % p == 0 else "gdn")
-                    for i, n in enumerate(names)
-                ),
-                -abs(num_layers // p - num_att),
-            ),
-        )
+        period = max(divs, key=lambda p: (scores[p], -abs(num_layers // p - num_att)))
     for lyr, n in enumerate(names):
         exp = "gqa" if (lyr + 1) % period == 0 else "gdn"
         if n != exp:
@@ -286,6 +284,7 @@ class ResolvedSchedule:
         return out
 
 
+SlotSpec = ModuleOrBinding | FromHFLayerTypes | Every | Sequence[ModuleOrBinding]
 NormSeq = Sequence[ModuleOrBinding | None]
 NormSlotSpec = ModuleOrBinding | FromHFLayerTypes | Every | NormSeq | None
 
@@ -294,8 +293,8 @@ NormSlotSpec = ModuleOrBinding | FromHFLayerTypes | Every | NormSeq | None
 class Schedule:
     """Declarative layer schedule (`mixer`, `ffn`, norms, and per-layer `overrides`)."""
 
-    mixer: Any
-    ffn: Any
+    mixer: SlotSpec
+    ffn: SlotSpec
     pre_norm: NormSlotSpec = None
     post_norm: NormSlotSpec = None
     overrides: Mapping[int, Mapping[str, Any]] = dataclasses.field(default_factory=dict)
