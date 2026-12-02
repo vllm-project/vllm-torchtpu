@@ -253,6 +253,14 @@ class Eagle3Proposer:
         # VLLM_TPU_ASYNC_DRAFT_SEED_SHADOW_EVERY: host-side every-N bitwise check
         # of that region against its eager body (0 = off).
         self._async_seed_shadow_every = int(envs.VLLM_TPU_ASYNC_DRAFT_SEED_SHADOW_EVERY)
+        if self._async_seed_shadow_every and not self._async_draft_seed_region:
+            # The check only runs on the region's path: say so rather than let
+            # a debug run look clean when it compared nothing.
+            logger.warning(
+                "VLLM_TPU_ASYNC_DRAFT_SEED_SHADOW_EVERY=%d has no effect without "
+                "VLLM_TPU_ASYNC_DRAFT_SEED_REGION=1: nothing will be checked.",
+                self._async_seed_shadow_every,
+            )
         self._async_seed_shadow_calls = 0
         self._async_seed_shadow_checks = 0
         self._async_seed_shadow_mismatches = 0
@@ -1695,6 +1703,7 @@ class Eagle3Proposer:
         self,
         region_out: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
         seed_args: tuple[torch.Tensor, ...],
+        width: int,
         num_reqs: int,
     ) -> None:
         """VLLM_TPU_ASYNC_DRAFT_SEED_SHADOW_EVERY: on every N-th call, rerun
@@ -1715,27 +1724,31 @@ class Eagle3Proposer:
             for name, got, want in zip(names, region_out, ref)
             if got.dtype != want.dtype
             or got.shape != want.shape
-            or not bool(torch.equal(got, want))
+            or not torch.equal(got, want)
         ]
         self._async_seed_shadow_checks += 1
-        width = int(seed_args[1].shape[0])
         by_width = self._async_seed_shadow_by_width
         by_width[width] = by_width.get(width, 0) + 1
         if bad:
             self._async_seed_shadow_mismatches += 1
-            got, want = region_out[names.index(bad[0])], ref[names.index(bad[0])]
+            first = names.index(bad[0])
+            got, want = region_out[first], ref[first]
             rows = []
             if got.shape == want.shape:
                 rows = (got != want).nonzero().flatten()[:8].tolist()
             logger.warning(
                 "async draft seed shadow MISMATCH: width %d, num_reqs %d, outputs %s, "
-                "first differing rows of %s: %s (checks %d, mismatches %d, "
-                "checks by width %s)",
+                "first differing rows of %s: %s (region %s %s, eager %s %s; "
+                "checks %d, mismatches %d, checks by width %s)",
                 width,
                 num_reqs,
                 bad,
                 bad[0],
                 rows,
+                tuple(got.shape),
+                got.dtype,
+                tuple(want.shape),
+                want.dtype,
                 self._async_seed_shadow_checks,
                 self._async_seed_shadow_mismatches,
                 dict(sorted(by_width.items())),
@@ -2339,6 +2352,7 @@ class Eagle3Proposer:
                 self._async_seed_shadow(
                     (draft_input_ids, last_token_indices, num_rejected_out),
                     seed_args,
+                    width,
                     num_reqs,
                 )
             # Pad just the gather index; the region already ran the seed
