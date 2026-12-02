@@ -1305,6 +1305,10 @@ def _issue_walk_products(
             )
         )
     n_mamba = len(mamba_geom)
+    # A reused walk returns the same products tuple: keep the dict built from
+    # it, so the steady metadata reuse (keyed on its identity) still hits.
+    reused = runner.__dict__.get("_steady_mamba_products")
+    keep = ctx.steady_walk_reused and reused is not None and reused[0] is products
     if stacked:
         layout = _stack_layout(entries, mamba_geom)
         n_cls = len(mamba_walk_classes(mamba_geom))
@@ -1315,10 +1319,13 @@ def _issue_walk_products(
             if has_ckpt
             else (None,) * n_cls
         )
-        ctx.staged_mamba_products = {
-            gid: MambaStackRef(state_stacks[c], ckpt_stacks[c], k)
-            for gid, (c, k) in layout.items()
-        }
+        if keep:
+            ctx.staged_mamba_products = reused[1]
+        else:
+            ctx.staged_mamba_products = {
+                gid: MambaStackRef(state_stacks[c], ckpt_stacks[c], k)
+                for gid, (c, k) in layout.items()
+            }
         _record_ro_group_shapes(runner, ctx, state_stacks)
         if not runner.__dict__.get("_staged_walk_stacked_logged"):
             runner._staged_walk_stacked_logged = True
@@ -1332,9 +1339,7 @@ def _issue_walk_products(
             )
     elif n_mamba:
         states = products[n_tables : n_tables + n_mamba]
-        reused = runner.__dict__.get("_steady_mamba_products")
-        if ctx.steady_walk_reused and reused is not None and reused[0] is products:
-            # Same products tuple as the walk that built this dict.
+        if keep:
             ctx.staged_mamba_products = reused[1]
         else:
             has_ckpt = ctx.mamba_ckpt_window > 1
@@ -1343,6 +1348,6 @@ def _issue_walk_products(
                 entries[ei][0]: (states[j], ckpts[j] if has_ckpt else None)
                 for j, ei in enumerate(mamba_entry_indices)
             }
-            if envs.VLLM_TPU_STEADY_METADATA_REUSE:
-                runner._steady_mamba_products = (products, ctx.staged_mamba_products)
         _record_ro_group_shapes(runner, ctx, states)
+    if n_mamba and not keep and envs.VLLM_TPU_STEADY_METADATA_REUSE:
+        runner._steady_mamba_products = (products, ctx.staged_mamba_products)

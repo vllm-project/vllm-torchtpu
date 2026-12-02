@@ -11,7 +11,6 @@ import torch
 
 from tests.runner.steady_decode_fakes import Workload, env, make_runner, run_prepare
 from vllm_torchtpu import envs
-from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
 from vllm_torchtpu.runner import steady_decode_metadata as steady_md
 
 
@@ -33,7 +32,7 @@ def _assert_metadata_equal(full, inc, step):
     for layer, md_full in full["metadata"].items():
         md_inc = inc["metadata"][layer]
         assert type(md_full) is type(md_inc), (step, layer)
-        for name in AttentionMetadata.__dataclass_fields__:
+        for name in type(md_full).__dataclass_fields__:
             if name in ("query_start_loc_cpu", "seq_lens_cpu"):
                 continue
             _assert_same(
@@ -107,12 +106,21 @@ def _run_equivalence(seed, num_reqs, extra, fast_token_substitution):
     assert full._steady_decode_cache.hits == full._steady_decode_cache.misses == 0
 
 
+# VLLM_TPU_STAGED_WALK_STACKED: the walk emits one [G, ...] stack per class.
+STACKED_WALK_FLAGS = {
+    "VLLM_TPU_STAGED_WALK_CLASS_GATHER": "1",
+    "VLLM_TPU_STAGED_WALK_STACKED": "1",
+}
+
+
+@pytest.mark.parametrize("stacked", [False, True])
 @pytest.mark.parametrize("num_reqs", [1, 4])
-def test_metadata_reuse_matches_full_rebuild(num_reqs):
+def test_metadata_reuse_matches_full_rebuild(num_reqs, stacked):
     """VLLM_TPU_STEADY_METADATA_REUSE: a step that hands back the previous
     step's metadata objects (positions and seq_lens set in place) and the
     memoized walk geometry equals the flag-off rebuild field for field,
-    unified mamba indices included, and the reuse ran."""
+    unified mamba indices included, and the reuse ran (with the stacked
+    walk too)."""
     # Blocks as long as the served ones' runs between crossings (a crossing
     # bumps the block-table version and rebuilds), plus some churn.
     blocks = {"attn_block": 256, "mamba_block": 256}
@@ -122,7 +130,8 @@ def test_metadata_reuse_matches_full_rebuild(num_reqs):
     # The cached combined distribution upload (and its views) is what keeps
     # the request distributions the same objects step to step.
     full._fast_token_substitution = inc._fast_token_substitution = True
-    reuse_flags = {**HOST_FLAGS, "VLLM_TPU_STEADY_METADATA_REUSE": "1"}
+    host_flags = {**HOST_FLAGS, **(STACKED_WALK_FLAGS if stacked else {})}
+    reuse_flags = {**host_flags, "VLLM_TPU_STEADY_METADATA_REUSE": "1"}
     reuse = inc._steady_metadata_reuse
     hits = []
 
@@ -139,7 +148,7 @@ def test_metadata_reuse_matches_full_rebuild(num_reqs):
         wl.apply(full)
         wl.apply(inc)
         so = wl.scheduler_output()
-        with env(steady=False, extra=HOST_FLAGS):
+        with env(steady=False, extra=host_flags):
             out_full = run_prepare(full, so, num_decode, num_windowed)
         with env(steady=True, extra=reuse_flags):
             out_inc = run_prepare(inc, so, num_decode, num_windowed)
