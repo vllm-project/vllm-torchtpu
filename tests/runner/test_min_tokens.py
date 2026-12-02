@@ -958,6 +958,7 @@ def _verify(min_toks, grammar=False, start=0, grammar_only_stop=None, greedy=Tru
     )
     runner = _runner(SimpleNamespace(no_top_k=True, no_top_p=True))
     runner.speculative_config = spec_config
+    runner.drafter = None
     runner.rejection_sampler = RejectionSampler(spec_config, torch.device("cpu"))
     runner.sample_from_logits_func = runner.sample_from_logits
     runner._build_padded_sampling_params = lambda *_args: PaddedSamplingParams(

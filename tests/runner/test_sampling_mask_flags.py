@@ -414,7 +414,6 @@ def _capture_warmup_requests(monkeypatch):
         kv_cache_config=SimpleNamespace(num_blocks=64, kv_cache_groups=[None]),
         vllm_config=SimpleNamespace(num_lookahead_tokens=0),
         max_model_len=64,
-        vllm_config=SimpleNamespace(num_lookahead_tokens=0),
         max_num_tokens=64,
         max_num_reqs=4,
         execute_model=execute_model,
@@ -537,7 +536,6 @@ def _sample_tokens_runner(spec_decode_metadata_list, params_by_start, calls):
         _update_mamba_slot_read_offsets=lambda *args: None,
         _update_num_xla_graphs=lambda *args: None,
         _stage_timing=MagicMock(),
-        _min_tokens_batch_state=lambda: {},
         drafter=None,
     )
     runner._stage_timing.take_samples.return_value = ([], [])
