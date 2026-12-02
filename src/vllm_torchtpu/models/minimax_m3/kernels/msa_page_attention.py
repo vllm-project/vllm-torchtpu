@@ -86,8 +86,8 @@ _LANES = 128
 _PAIR_PAD = (AHEAD + 2 * UNROLL + 1) * ITEM_TOKENS
 # Above `msa_attention._VMEM_LIMIT_BYTES` (48 MiB): a 2,048-token block of 16
 # heads holds ~50 MiB of queries (both layouts) and f32 accumulators
-# (`fits`); 1,024-token
-# blocks fit 48 MiB but cost 13-28 % more kernel time (kernel bench).
+# (`fits`); 1,024-token blocks fit 48 MiB but cost 13-28 % more kernel time
+# (kernel bench).
 _VMEM_LIMIT_BYTES = 56 * 1024 * 1024
 
 
@@ -95,22 +95,38 @@ def _bits(n: int) -> int:
     return max(int(n - 1).bit_length(), 1)
 
 
+def page_bytes(kv_cache, head_dim: int, scale_cache=None) -> int:
+    """Bytes of one KV head's page (and its scale page) in the page ring."""
+    _, rows_per_page, packing, _ = kv_cache.shape
+    size = rows_per_page * packing * 2 * head_dim * kv_cache.dtype.itemsize
+    if scale_cache is not None:
+        size += math.prod(scale_cache.shape[1:]) * scale_cache.dtype.itemsize
+    return size
+
+
 def fits(
-    num_tokens: int, num_keys: int, num_heads: int, head_dim: int, page_size: int
+    num_tokens: int,
+    num_keys: int,
+    num_heads: int,
+    head_dim: int,
+    page_size: int,
+    ring_page_bytes: int,
 ) -> bool:
     """Whether a call fits the kernel: its pairs pack into one int32 sort key
     (`plan`), its rows and its sums per page slot are one lane tile wide, an
     output group's rows (`_OUT_GROUP_TOKENS` tokens) whole 128-row blocks, and
-    its queries and accumulators within the VMEM limit."""
+    its queries, accumulators and page ring (`page_bytes` a page) within the
+    VMEM limit."""
     bt = block_tokens(num_tokens)
     # q token- and head-major, acc, sums
     vmem = (bt + 1) * num_heads * head_dim * (2 + 2 + 2 * 4)
+    vmem += (AHEAD + UNROLL) * ring_page_bytes
     return (
         _bits(num_keys) + _TOKEN_BITS + 1 <= 31
         and _bits(num_keys) + _LENGTH_BITS <= 31
         and head_dim == page_size == _SUM_COLS
         and _OUT_GROUP_TOKENS * num_heads % _LANES == 0
-        and vmem <= _VMEM_LIMIT_BYTES - 4 * 1024 * 1024
+        and vmem <= _VMEM_LIMIT_BYTES - 2 * 1024 * 1024
     )
 
 
@@ -125,8 +141,8 @@ def plan(keys, local_key, local_limit, page_size, num_keys):
     nothing) and the words past the valid pairs name the padding token
     (`num_tokens`). ``items[i]`` is the page key of pair ``i`` above
     (`_LENGTH_BITS`) the length of an item that starts there: to its run's
-    end, at most `ITEM_TOKENS`. Past the pairs, items are `ITEM_TOKENS` long
-    on page key 0. The partly seen pairs are
+    end, at most `ITEM_TOKENS`. Invalid pairs and the entries past the pairs
+    name page key 0 (past them, items are `ITEM_TOKENS` long). The partly seen pairs are
     ``starts[0] .. starts[1] - 1``, the wholly seen ones ``starts[1] ..
     starts[2] - 1`` (the invalid ones sort last)."""
     num_tokens, topk = keys.shape
@@ -135,12 +151,12 @@ def plan(keys, local_key, local_limit, page_size, num_keys):
         raise ValueError(f"{num_tokens} tokens over {num_keys} page keys do not pack")
     n = num_tokens * topk
     tok = jax.lax.broadcasted_iota(jnp.int32, keys.shape, 0)
-    # Flattened column by column: the order is free (the sort sets it) and
-    # the selections come laid out that way (row by row cost two relayout
-    # copies, kernel bench).
-    def flat(x):
-        return x.T.reshape(-1)
 
+    def flat(x):
+        """Column by column: the order is free (the sort sets it) and the
+        selections come laid out that way (row by row cost two relayout
+        copies, kernel bench)."""
+        return x.T.reshape(-1)
 
     seen = jnp.where(keys == local_key[:, None], local_limit[:, None], page_size)
     whole = seen >= page_size
@@ -149,13 +165,15 @@ def plan(keys, local_key, local_limit, page_size, num_keys):
     # sort adds an index operand (kernel bench: 17.6 -> 7.9 us per block).
     pairs, seen = jax.lax.sort(
         (
-            jnp.where(
-                valid,
-                (whole.astype(jnp.int32) << (key_bits + _TOKEN_BITS))
-                | (keys << _TOKEN_BITS)
-                | tok,
-                _INT_MAX,
-            ).T.reshape(-1),
+            flat(
+                jnp.where(
+                    valid,
+                    (whole.astype(jnp.int32) << (key_bits + _TOKEN_BITS))
+                    | (keys << _TOKEN_BITS)
+                    | tok,
+                    _INT_MAX,
+                )
+            ),
             flat(seen),
         ),
         num_keys=1,
@@ -172,7 +190,11 @@ def plan(keys, local_key, local_limit, page_size, num_keys):
     length = jnp.full((n,), ITEM_TOKENS, jnp.int32)
     for k in range(ITEM_TOKENS - 1, 0, -1):
         length = jnp.where(padded[k : k + n] != run, k, length)
-    key = (pairs >> _TOKEN_BITS) & ((1 << key_bits) - 1)
+    # Invalid pairs (sorted last) name page key 0: the copies run past the
+    # valid pairs, and their page-table lookup must stay inside the table.
+    key = jnp.where(
+        pairs != _INT_MAX, (pairs >> _TOKEN_BITS) & ((1 << key_bits) - 1), 0
+    )
     items = jnp.pad(
         (key << _LENGTH_BITS) | length, (0, _PAIR_PAD), constant_values=ITEM_TOKENS
     )
@@ -529,7 +551,8 @@ def msa_page_attention_lse(
     q_dtype = qs[0].dtype
     num_keys = page_table.shape[0]
     page_size = msa_attention.page_tokens(kv_cache)
-    if not fits(num_tokens, num_keys, num_heads, head_dim, page_size):
+    ring_page_bytes = page_bytes(kv_cache, head_dim, scale_cache)
+    if not fits(num_tokens, num_keys, num_heads, head_dim, page_size, ring_page_bytes):
         raise ValueError(
             f"{num_heads} x {num_tokens} queries over {num_keys} page keys do not fit"
         )

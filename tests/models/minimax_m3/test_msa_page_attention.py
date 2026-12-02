@@ -195,9 +195,39 @@ def test_fits_only_shapes_the_kernel_takes(
     num_tokens, num_heads, head_dim, page_size, want
 ):
     assert (
-        msa_page_attention.fits(num_tokens, 49152, num_heads, head_dim, page_size)
+        msa_page_attention.fits(
+            num_tokens, 49152, num_heads, head_dim, page_size, 32 * 1024
+        )
         == want
     )
+
+
+def test_fits_counts_the_page_ring():
+    # 2,048 tokens of 16 heads fill the limit with 1 MiB pages in the ring.
+    assert not msa_page_attention.fits(2048, 49152, 16, 128, 128, 1 << 20)
+
+
+def test_plan_page_keys_stay_in_the_table():
+    """Every item's page key, the invalid pairs' and the padding's included,
+    indexes the page table: the kernel's copies run past the valid pairs
+    without bounds checks (interpret mode clamps, so only the plan shows it)."""
+    rng = np.random.default_rng(0)
+    num_tokens, topk, num_keys = 64, 16, 49152
+    keys = rng.integers(0, num_keys, (num_tokens, topk), dtype=np.int32)
+    keys[:, topk // 2 :] = -1  # fewer pages than topk
+    keys[::5] = -1  # padding tokens
+    local_key = keys[:, 0]
+    local_limit = np.full(num_tokens, 7, np.int32)
+    _, items, starts = msa_page_attention.plan(
+        jnp.asarray(keys),
+        jnp.asarray(local_key),
+        jnp.asarray(local_limit),
+        128,
+        num_keys,
+    )
+    page_keys = np.asarray(items) >> msa_page_attention._LENGTH_BITS
+    assert int(starts[2]) == int((keys >= 0).sum())
+    assert page_keys.min() >= 0 and page_keys.max() < num_keys
 
 
 @pytest.mark.parametrize("page_major", [True, False])
