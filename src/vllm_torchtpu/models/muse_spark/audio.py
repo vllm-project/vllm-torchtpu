@@ -29,6 +29,7 @@ from vllm_torchtpu.math_utils import next_power_of_2
 from vllm_torchtpu.utils import synchronize_tensors
 
 _MIN_BUCKET_TOKENS = 16
+_MAX_FORWARD_TOKENS = 4096
 
 
 def audio_bucket_tokens(num_tokens: int, max_bucket: int | None = None) -> int:
@@ -43,8 +44,9 @@ def audio_bucket_tokens(num_tokens: int, max_bucket: int | None = None) -> int:
 
 def max_batch_rows(bucket: int, max_batch_tokens: int) -> int:
     """Largest power-of-two batch of ``bucket``-token rows that keeps a forward
-    within ``max_batch_tokens`` padded tokens (at least one row)."""
-    rows = max(1, max_batch_tokens // bucket)
+    within ``max_batch_tokens`` and ``_MAX_FORWARD_TOKENS`` padded tokens (at
+    least one row)."""
+    rows = max(1, min(max_batch_tokens, _MAX_FORWARD_TOKENS) // bucket)
     return 1 << (rows.bit_length() - 1)
 
 
@@ -86,9 +88,9 @@ class AutoEncoder(UpstreamAutoEncoder):
     ) -> list[torch.Tensor]:
         """Encode raw waveforms into [num_tokens, latent_channels] embeddings.
 
-        ``post`` runs on each padded bucket output, before it is split. With
-        ``max_batch_tokens``, buckets are capped at it and run in forwards of
-        at most that many padded tokens.
+        ``post`` runs on each padded bucket output, before it is split. Batches
+        stay within ``max_batch_tokens`` and ``_MAX_FORWARD_TOKENS`` padded
+        tokens; longer waveforms run alone.
         """
         param = next(self.parameters())
         samples = [
@@ -103,9 +105,7 @@ class AutoEncoder(UpstreamAutoEncoder):
 
         batches = []
         for bucket, indices in buckets.items():
-            rows = len(indices)
-            if max_batch_tokens is not None:
-                rows = max_batch_rows(bucket, max_batch_tokens)
+            rows = max_batch_rows(bucket, max_batch_tokens or _MAX_FORWARD_TOKENS)
             batches += [
                 (bucket, indices[i : i + rows]) for i in range(0, len(indices), rows)
             ]
