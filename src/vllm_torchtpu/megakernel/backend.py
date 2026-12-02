@@ -39,7 +39,14 @@ ARCHITECTURES = (
 )
 # --model-loader-extra-config keys, by role.
 _LOADER_KEYS = {
-    "prefill": {"presharded", "draft", "synthetic_indexer", "indexer_seed", "prefill_moe_v2", "prefill_moe_v2_preexpand_scales"},
+    "prefill": {
+        "presharded",
+        "draft",
+        "synthetic_indexer",
+        "indexer_seed",
+        "prefill_moe_v2",
+        "prefill_moe_v2_preexpand_scales",
+    },
     "decode": {
         "presharded",
         "attention_dp",
@@ -212,7 +219,11 @@ def prefill_moe_v2_preexpand_scales(vllm_config: Any) -> bool:
     exponents, expanded in the kernel; on: 4x the scale bytes, about +8 GiB a stage, and faster layers)."""
     if role(vllm_config) != "prefill":
         return False
-    return bool(_loader_config(vllm_config, "prefill").get("prefill_moe_v2_preexpand_scales", False))
+    return bool(
+        _loader_config(vllm_config, "prefill").get(
+            "prefill_moe_v2_preexpand_scales", False
+        )
+    )
 
 
 def prefill_moe_v2(vllm_config: Any) -> bool:
@@ -239,15 +250,26 @@ def routed_expert_replica_shapes(vllm_config: Any) -> tuple[tuple[int, int], ...
     return shapes
 
 
+# Narrow passes run by default at these attention DP2 verify shapes.
+DEFAULT_NARROW_SHAPES = ((32, 4), (24, 4), (16, 4))
+
+
 def routed_expert_narrow_shapes(vllm_config: Any) -> tuple[tuple[int, int], ...]:
     """The attention DP2 verify shapes (requests, rows per sequence) at which the
     routed expert stream runs a visit of one or two rows as one narrow pass
     (``routed_expert_narrow_shapes`` in the decode role's loader config, e.g.
-    ``[[32, 4], [16, 4]]``; default none; ``kimi_k3.kernels.routed_expert_stream``).
-    Its f32 block sums are reassociated."""
+    ``[[32, 4], [16, 4]]``; ``kimi_k3.kernels.routed_expert_stream``). Without
+    the key, an attention DP2 decoder on the routed stream takes
+    DEFAULT_NARROW_SHAPES; ``[]`` turns narrow passes off. Its f32 block sums are
+    reassociated."""
     if role(vllm_config) != "decode":
         return ()
-    value = _loader_config(vllm_config, "decode").get("routed_expert_narrow_shapes", ())
+    value = _loader_config(vllm_config, "decode").get("routed_expert_narrow_shapes")
+    if value is None:
+        on = attention_dp(vllm_config) == 2 and routed_expert_fp8_activations(
+            vllm_config
+        )
+        return DEFAULT_NARROW_SHAPES if on else ()
     shapes = tuple((int(requests), int(rows)) for requests, rows in value)
     if shapes and attention_dp(vllm_config) != 2:
         raise ValueError("routed_expert_narrow_shapes needs attention_dp 2")

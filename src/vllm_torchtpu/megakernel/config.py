@@ -78,7 +78,8 @@ class MegakernelEngineConfig:
     # decoder runs data-free hot-expert replicas (backend.routed_expert_replica_shapes).
     routed_expert_replica_shapes: tuple[tuple[int, int], ...] = ()
     # Attention DP2 verify shapes (requests, rows per sequence) at which the routed
-    # expert stream runs narrow passes (backend.routed_expert_narrow_shapes).
+    # expert stream runs narrow passes (backend.routed_expert_narrow_shapes; default
+    # backend.DEFAULT_NARROW_SHAPES for attention DP2 decoders).
     routed_expert_narrow_shapes: tuple[tuple[int, int], ...] = ()
     # A pipeline stage's program: stages, and the stage's context-parallel ranks.
     pipeline_parallel_size: int = 1
@@ -145,7 +146,9 @@ class MegakernelEngineConfig:
                 vllm_config
             ),
             prefill_moe_v2=backend.prefill_moe_v2(vllm_config),
-            prefill_moe_v2_preexpand_scales=backend.prefill_moe_v2_preexpand_scales(vllm_config),
+            prefill_moe_v2_preexpand_scales=backend.prefill_moe_v2_preexpand_scales(
+                vllm_config
+            ),
             routed_expert_replica_shapes=backend.routed_expert_replica_shapes(
                 vllm_config
             ),

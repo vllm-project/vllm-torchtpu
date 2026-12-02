@@ -78,6 +78,25 @@ def test_role_rejects_kv_both_and_unknown_aggregate_keys():
     assert backend.draft(config) is None
 
 
+def test_narrow_passes_default_on_attention_dp2_decoders():
+    dp2 = {"presharded": "/p", "attention_dp": 2}
+    shapes = backend.routed_expert_narrow_shapes
+    assert shapes(_vllm_config("kv_consumer", dp2)) == backend.DEFAULT_NARROW_SHAPES
+    # an empty list turns them off, a list picks the shapes
+    assert (
+        shapes(_vllm_config("kv_consumer", {**dp2, "routed_expert_narrow_shapes": []}))
+        == ()
+    )
+    picked = {**dp2, "routed_expert_narrow_shapes": [[32, 4]]}
+    assert shapes(_vllm_config("kv_consumer", picked)) == ((32, 4),)
+    # no default without attention DP2 or the routed stream, nor for the other roles
+    assert shapes(_vllm_config("kv_consumer")) == ()
+    loop = {**dp2, "routed_expert_fp8_activations": False}
+    assert shapes(_vllm_config("kv_consumer", loop)) == ()
+    assert shapes(_vllm_config("kv_producer")) == ()
+    assert shapes(_vllm_config(None)) == ()
+
+
 def test_routed_expert_fp8_activations_loader_key():
     off = {"presharded": "/p", "routed_expert_fp8_activations": False}
     assert backend.routed_expert_fp8_activations(_vllm_config("kv_consumer"))
