@@ -63,9 +63,9 @@ def test_kvhm_indexed_path_dynamo(op, monkeypatch):
     calls = []
     real_hm = msa_ops.gather_group_kv_head_major
 
-    def spy(*args):
+    def spy(*args, **kwargs):
         calls.append(tuple(args[0].shape))
-        return real_hm(*args)
+        return real_hm(*args, **kwargs)
 
     def no_old(*args):
         raise AssertionError("token-major gather on the kvhm path")
