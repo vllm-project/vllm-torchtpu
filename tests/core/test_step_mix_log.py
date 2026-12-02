@@ -74,3 +74,30 @@ def test_min_tokens_filters(model_config, monkeypatch, clock, caplog):
     s.schedule()  # 36 tokens < 50: not logged
     lines = _lines(caplog, "STEP_MIX ")
     assert len(lines) == 1 and "pf_tok=64" in lines[0]
+
+
+def test_file_sink(model_config, monkeypatch, clock, tmp_path):
+    import json
+
+    path = tmp_path / "step_mix.jsonl"
+    monkeypatch.setenv("VLLM_TPU_STEP_MIX_LOG", "1")
+    monkeypatch.setenv("VLLM_TPU_STEP_MIX_FILE", str(path))
+    s, h = _build(model_config, monkeypatch, srpt=False, max_num_batched_tokens=64)
+    s.add_request(_req("long", 100, h, 1))
+    s.schedule()
+    s.schedule()
+    assert not path.exists()  # batched
+    s.shutdown()
+    recs = [json.loads(x) for x in path.read_text().splitlines()]
+    assert [(r["pf_tok"], r["ctx"], r["repeat"]) for r in recs] == [(64, 64, 0), (36, 100, 64)]
+    assert recs[1]["reqs"] == [[100, 36, 64]]
+
+
+def test_file_sink_bad_path_does_not_raise(model_config, monkeypatch, clock, tmp_path):
+    monkeypatch.setenv("VLLM_TPU_STEP_MIX_LOG", "1")
+    monkeypatch.setenv("VLLM_TPU_STEP_MIX_FILE", str(tmp_path / "no" / "dir" / "x.jsonl"))
+    s, h = _build(model_config, monkeypatch, srpt=False, max_num_batched_tokens=64)
+    s.add_request(_req("long", 100, h, 1))
+    s.schedule()
+    s.shutdown()
+    assert s._mix_sink.failed

@@ -85,6 +85,7 @@ Select with ``--scheduler-cls``
 ``vllm_torchtpu.core.prefill_spacing_scheduler.PrefillSpacingScheduler``.
 """
 
+import json
 import time
 from itertools import chain, islice
 
@@ -129,6 +130,7 @@ class StepMix:
         self.reqs = self.tokens = self.ctx = self.repeat = self.cached = 0
         self.tails = self.tail_ctx = 0
         self.items: list[str] = []
+        self.rows: list[tuple[int, int, int]] = []  # (ctx, new, repeat)
 
     def __str__(self) -> str:
         more = len(self.items) - _MIX_LIST
@@ -139,6 +141,53 @@ class StepMix:
             f"tail_ctx={self.tail_ctx} dec={self.num_decode} "
             f"reqs=[{items}] (ctx:new:repeat)"
         )
+
+
+class StepMixSink:
+    """VLLM_TPU_STEP_MIX_FILE: `StepMix` lines appended to a file as JSON, in
+    batches (one open / append / close per batch, so a GCS-mounted output dir
+    rewrites the object per batch, not per step)."""
+
+    BATCH = 64
+    PERIOD_S = 30.0
+
+    def __init__(self, path: str) -> None:
+        self.path = path
+        self.lines: list[str] = []
+        self.last = time.monotonic()
+        self.failed = False
+
+    def add(self, tokens: int, mix: StepMix) -> None:
+        rec = dict(
+            t=round(time.time(), 3),
+            tok=tokens,
+            pf_reqs=mix.reqs,
+            pf_tok=mix.tokens,
+            ctx=mix.ctx,
+            repeat=mix.repeat,
+            cached_first=mix.cached,
+            tails=mix.tails,
+            tail_ctx=mix.tail_ctx,
+            dec=mix.num_decode,
+            reqs=mix.rows,
+        )
+        self.lines.append(json.dumps(rec, separators=(",", ":")))
+        now = time.monotonic()
+        if len(self.lines) >= self.BATCH or now - self.last >= self.PERIOD_S:
+            self.flush()
+
+    def flush(self) -> None:
+        self.last = time.monotonic()
+        if not self.lines or self.failed:
+            self.lines.clear()
+            return
+        try:
+            with open(self.path, "a") as f:
+                f.write("\n".join(self.lines) + "\n")
+        except OSError as e:  # logging must never stop the engine
+            self.failed = True
+            logger.warning("VLLM_TPU_STEP_MIX_FILE %s: %s (file sink off)", self.path, e)
+        self.lines.clear()
 
 
 class StepMixTotals:
@@ -196,6 +245,7 @@ def step_mix(
             mix.tails += 1
             mix.tail_ctx += ctx
         mix.items.append(f"{ctx}:{new}:{repeat}")
+        mix.rows.append((ctx, new, repeat))
     return mix
 # Prefill tokens per step a deferred step may still carry (priced TPOT hold),
 # each timed by its own moving average.
@@ -226,6 +276,11 @@ class PrefillSpacingScheduler(PrefixAwareScheduler):
         # Request -> its context after its last logged prefill step.
         self._mix_seen: dict[str, int] = {}
         self._mix_totals = StepMixTotals()
+        self._mix_sink = (
+            StepMixSink(envs.VLLM_TPU_STEP_MIX_FILE)
+            if self.step_mix_min_tokens and envs.VLLM_TPU_STEP_MIX_FILE
+            else None
+        )
         # Decode-only steps owed before the next prefill step (cadence), and
         # steps deferred by the cadence / coalescing / let through by the
         # TTFT bound.
@@ -694,6 +749,11 @@ class PrefillSpacingScheduler(PrefixAwareScheduler):
         self._last_output_t = now if self._pending_kinds else None
         return super().update_from_output(scheduler_output, model_runner_output)
 
+    def shutdown(self) -> None:
+        if self._mix_sink is not None:
+            self._mix_sink.flush()
+        super().shutdown()
+
     @staticmethod
     def _time_step(averages: dict, key, dt: float) -> None:
         avg = averages.get(key)
@@ -727,6 +787,8 @@ class PrefillSpacingScheduler(PrefixAwareScheduler):
         if len(self._mix_seen) > _MAX_MIX_SEEN:  # aborted mid-prefill
             self._mix_seen.clear()
         logger.info("STEP_MIX tok=%d %s", output.total_num_scheduled_tokens, mix)
+        if self._mix_sink is not None:
+            self._mix_sink.add(output.total_num_scheduled_tokens, mix)
         if self._mix_totals.add(mix) % _MIX_SUMMARY_EVERY == 0:
             logger.info("STEP_MIX_SUMMARY %s", self._mix_totals)
 
