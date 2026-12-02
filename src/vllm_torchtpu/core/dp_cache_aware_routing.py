@@ -191,6 +191,12 @@ def _get_router(client: "DPLBAsyncMPClient") -> CacheAwareDPRouter | None:
     cache_cfg = getattr(getattr(client, "vllm_config", None), "cache_config", None)
     if cache_cfg is not None and not getattr(cache_cfg, "enable_prefix_caching", True):
         return None
+    if client.client_count > 1:
+        raise ValueError(
+            "TPU_DP_CACHE_AWARE_ROUTING requires a single client / API server "
+            f"process (got client_count={client.client_count}); pass "
+            "--api-server-count 1 or disable TPU_DP_CACHE_AWARE_ROUTING."
+        )
     router: CacheAwareDPRouter | None = client.__dict__.get(_ROUTER_ATTR)
     if router is None:
         hash_algo = getattr(cache_cfg, "prefix_caching_hash_algo", None) or "sha256"
@@ -212,6 +218,7 @@ def patch_dplb_cache_aware_routing() -> None:
     if cls.__dict__.get(_PATCH_MARKER, False):
         return
 
+    orig_init = cls.__init__
     orig_get_engine = cls.get_core_engine_for_request
     orig_process_outputs = cls.process_engine_outputs
     orig_abort = cls.abort_requests_async
@@ -219,6 +226,11 @@ def patch_dplb_cache_aware_routing() -> None:
     orig_pause = getattr(cls, "pause_generation_async", None)
     orig_sleep = getattr(cls, "sleep_async", None)
     get_late = getattr(core_client, "get_late_interaction_engine_index", None)
+
+    @wraps(orig_init)
+    def __init__(self: "DPLBAsyncMPClient", *args: Any, **kwargs: Any) -> None:
+        orig_init(self, *args, **kwargs)
+        _get_router(self)
 
     @wraps(orig_get_engine)
     def get_core_engine_for_request(
@@ -297,6 +309,7 @@ def patch_dplb_cache_aware_routing() -> None:
             router.reset_prefix_cache(reset_running_requests=reset_running_requests)
         return ok
 
+    cls.__init__ = __init__
     cls.get_core_engine_for_request = get_core_engine_for_request
     cls.process_engine_outputs = process_engine_outputs
     cls.abort_requests_async = abort_requests_async

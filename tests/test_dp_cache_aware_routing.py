@@ -334,3 +334,16 @@ def test_disabled_via_env_or_prefix_caching_off(monkeypatch):
     c_env = _make_fake_client(dp_size=2, block_size=16, enable_prefix_caching=True)
     assert c_env.get_core_engine_for_request(_make_request("r1", prefix)) == b"engine-0"
     assert _ROUTER_ATTR not in c_env.__dict__
+
+
+def test_raises_when_multiple_api_servers(monkeypatch):
+    client = _make_fake_client(dp_size=4, block_size=16, client_count=4)
+    prefix = list(range(64))
+    with pytest.raises(ValueError, match="client_count=4"):
+        client.get_core_engine_for_request(_make_request("r1", prefix))
+
+    # Disabled -> multi-API-server works normally via upstream fallback.
+    monkeypatch.setenv("TPU_DP_CACHE_AWARE_ROUTING", "0")
+    assert (
+        client.get_core_engine_for_request(_make_request("r1", prefix)) == b"engine-0"
+    )
