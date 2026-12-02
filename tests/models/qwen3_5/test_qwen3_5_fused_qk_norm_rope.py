@@ -582,3 +582,94 @@ def test_prebuild_arms_both_backbone_and_eagle_head_graphs():
         with backends.set_model_tag("eagle_head"):
             assert fused._prebuild(layer, model_config=None)
     assert len(fused._ops) == 1
+
+
+def test_prebuild_arms_a_multimodal_checkpoint_served_text_only():
+    """Qwen3.5-397B-A17B is a multimodal checkpoint served with
+    --language-model-only: its model config has a multimodal config with
+    language_model_only set, and its layers arm the kernel."""
+    model_config = SimpleNamespace(
+        multimodal_config=SimpleNamespace(language_model_only=True)
+    )
+    layer = _layer(fused_qk_norm_rope=False)
+    with set_current_vllm_config(_vllm_config(16, 0)):
+        assert fused._prebuild(layer, model_config)
+    assert len(fused._ops) == 1
+
+
+def test_prebuild_declines_an_attention_without_an_output_gate(monkeypatch):
+    """The kernel splits [q | gate]; an attention without the output gate
+    keeps vLLM's eager path and says why."""
+    warnings = []
+    monkeypatch.setattr(
+        fused.logger, "warning_once", lambda msg, *args: warnings.append(msg % args)
+    )
+    layer = _layer(fused_qk_norm_rope=False)
+    layer.attn_output_gate = False
+    with set_current_vllm_config(_vllm_config(16, 0)):
+        assert not fused._prebuild(layer, SimpleNamespace(multimodal_config=None))
+    assert not fused._ops
+    assert "the attention has no output gate" in warnings[0]
+
+
+def _compiled_with_fake_execution(fn):
+    """``fn`` under torch.compile(fullgraph=True), with a backend that keeps
+    each captured graph and runs it under FakeTensorMode (the real op's fake
+    gives the shapes), returning zeros of those shapes. A graph break raises."""
+    graphs = []
+
+    def backend(graph_module, example_inputs):
+        graphs.append(graph_module)
+
+        def run(*args):
+            with FakeTensorMode(allow_non_fake_inputs=True):
+                outputs = graph_module(*args)
+            return tuple(torch.zeros(o.shape, dtype=o.dtype) for o in outputs)
+
+        return run
+
+    return torch.compile(fn, backend=backend, fullgraph=True), graphs
+
+
+def _graph_op_targets(graph_module):
+    return [
+        str(node.target)
+        for node in graph_module.graph.nodes
+        if node.op == "call_function"
+    ]
+
+
+@pytest.mark.parametrize(
+    "wrapped, mrope, first_op",
+    [(False, False, 951), (True, False, 952), (True, True, 953)],
+    ids=["project_qkv_gate", "wrapped", "wrapped-mrope-positions"],
+)
+def test_the_fused_projection_traces_as_one_graph(
+    patched, monkeypatch, wrapped, mrope, first_op
+):
+    """The fused projection, called directly or through the wrapped
+    Qwen3NextAttention._project_qkv_gate, and with text-only M-RoPE (2D)
+    positions, traces under torch.compile(fullgraph=True) as one graph that
+    calls the real op bridge's custom op; a graph break fails this test."""
+    monkeypatch.setattr(fused, "pallas", pallas)
+    # Op names are qk_norm_rope_gate_{len(_ops)} and torch's op registry lasts
+    # the session: placeholders give each case a name no other test reaches.
+    monkeypatch.setattr(fused, "_ops", {("unused", i): None for i in range(first_op)})
+    layer = _layer()
+    qkv, positions = _inputs(16)
+    if mrope:
+        positions = positions.expand(3, -1).contiguous()
+    project = (
+        Qwen3NextAttention._project_qkv_gate if wrapped else fused.project_qkv_gate
+    )
+    compiled, graphs = _compiled_with_fake_execution(project)
+
+    q, k, v, gate = compiled(layer, qkv, positions)
+
+    assert len(graphs) == 1
+    assert any(
+        f"qk_norm_rope_gate_{first_op}" in target
+        for target in _graph_op_targets(graphs[0])
+    )
+    assert q.shape == gate.shape == (16, HEADS * HEAD_DIM)
+    assert k.shape == v.shape == (16, KV_HEADS * HEAD_DIM)
