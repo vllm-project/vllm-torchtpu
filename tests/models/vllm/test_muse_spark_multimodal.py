@@ -510,6 +510,24 @@ def test_bucket_replay_matches_eager_per_image(
 
 
 @torch.inference_mode()
+def test_elongated_image_fills_the_largest_replay_bucket(build_omni, monkeypatch):
+    """A 1x64-token image fills the 64-token bucket with the most attention
+    windows per patch: 32 of the 36 the bucket reserves (patches / (window x
+    merge) + images)."""
+    model = _image_model(build_omni)
+    manager, _ = _replay_manager(model, monkeypatch, torch.float32)
+    image = torch.randn(3, 4, 256)
+    windows = model.model.vision_tower.prepare_buffers([image])["sparse_cu_seqlens"]
+    expected = model.encoder_eager_forward({"images": [image]})
+
+    (actual,) = manager.execute({"images": [image]})
+
+    assert windows.numel() - 1 == 32
+    assert manager.graph_hits == 1 and manager.graph_misses == 0
+    torch.testing.assert_close(actual, expected, rtol=2e-5, atol=2e-6)
+
+
+@torch.inference_mode()
 def test_precompiled_buckets_replay_new_geometry_without_recompilation(
     build_omni, monkeypatch
 ):
