@@ -596,7 +596,6 @@ def gather_group_kv_head_major(
     dcp: int,
     kv_head_replicas: int,
     dcp_rank: torch.Tensor,
-    token_cat: bool = False,
 ) -> torch.Tensor | None:
     """`gather_group_kv` as one head-major tensor ``[dcp // kv_head_replicas,
     T, 3 * D]`` (``[k | v | index_q]`` per row), or None when the tokens do
@@ -608,26 +607,16 @@ def gather_group_kv_head_major(
     gather). Same values bit for bit."""
     num_tokens, _, head_dim = k.shape
     reps = kv_head_replicas
-    if token_cat:
-        # The rows joined as `gather_group_kv` joins them ([T, 3, D], the
-        # same bytes as [T, 3 * D]) before the split check: the traced graph
-        # takes its inputs in the token-major path's order
-        # (TPU_MINIMAX_M3_K29_GLUE "kvhm"; placeholder lists). The
-        # all-gather stays lane-dense.
-        rows = torch.cat((k, v, index_q), dim=1)  # [T, 3, D]
-        if num_tokens % reps:
-            return None
-        part = num_tokens // reps
-        mine = torch.index_select(
-            rows.view(reps, part, 3 * head_dim), 0, dcp_rank % reps
-        )
-        parts = group.all_gather(mine.contiguous(), dim=0)  # [dcp, part, 3D]
-        return parts.view(dcp // reps, num_tokens, 3 * head_dim)
     if num_tokens % reps:
         return None
+    # The cat before `part`: the traced graph then takes ``k`` before the
+    # token-count SymInt, as `_gather_group_rows` does, so the compiled
+    # region's inputs keep the flag-off order (TPU_MINIMAX_M3_K29_GLUE
+    # "kvhm"; tests/utils/placeholder_signature.py). The split check is a
+    # guard only and adds no input.
+    rows = torch.cat((k, v, index_q), dim=-1)  # [T, 1, 3D], lane-dense
     part = num_tokens // reps
-    rows = torch.cat((k, v, index_q), dim=-1).view(reps, part, 3 * head_dim)
-    mine = torch.index_select(rows, 0, dcp_rank % reps)
+    mine = torch.index_select(rows.view(reps, part, 3 * head_dim), 0, dcp_rank % reps)
     parts = group.all_gather(mine.contiguous(), dim=0)  # [dcp, part, 3D]
     return parts.view(dcp // reps, num_tokens, 3 * head_dim)
 
@@ -1669,9 +1658,8 @@ def _get_msa_dcp_fp4_op(
             kvq = None
             if write_hm_op is not None:
                 kvq = gather_group_kv_head_major(
-                    k, v, index_q, group, dcp, kv_head_replicas, dcp_rank,
-                    token_cat=True,
-                )  # fmt: skip
+                    k, v, index_q, group, dcp, kv_head_replicas, dcp_rank
+                )
             if kvq is not None:
                 new_kv_cache, new_index_cache, new_scale_cache, q = write_hm_op(
                     kvq,
