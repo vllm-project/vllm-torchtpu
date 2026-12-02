@@ -362,6 +362,10 @@ def test_narrow_prefill_and_decode_match_reference(tokens, score_width, max_len)
     lowered_text = select_fn.lower().as_text()
     if tokens == 192:
         assert "fp8_paged_mqa_logits_dense_v2" in lowered_text
+        # 49416 is already block_topk-resident (1 cond: short bypass only);
+        # 524288 is non-resident and adds the 16K narrow decode branch (2 conds).
+        expected_cases = 1 if score_width == 49416 else 2
+        assert lowered_text.count("stablehlo.case") == expected_cases
     selected = np.asarray(select_fn())
 
     ref_width = max_len

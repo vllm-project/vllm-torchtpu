@@ -362,11 +362,20 @@ def select_topk_indices(
                 )
             return select_wide_prefill()
 
-        # Decode-shaped batches: narrow to a single 16K K tile when the batch
-        # fits (covers compressed L <= 32K), keeping block_topk resident in
-        # SparseCore VMEM even at 1M max_model_len.
+        # Decode-shaped batches: narrow to a single 16K K tile only when the
+        # full-width capacity exceeds SparseCore resident block_topk VMEM
+        # (e.g. 1M max_model_len). Already-resident widths (e.g. 98K) skip the
+        # extra compile branch and cond dispatch overhead.
         short_width = PACKED_FP8_DENSE_SHORT_KEY_TILE
-        if short_width < score_width and topk < short_width:
+        decode_chunk = indexer_query_rows(tokens, PACKED_FP8_MQA_CONFIG.query_tile)
+        full_resident = block_topk.is_supported(
+            decode_chunk,
+            capacity,
+            topk,
+            _BLOCK_TOPK_BLOCK,
+            resident_only=True,
+        )
+        if short_width < score_width and topk < short_width and not full_resident:
             return jax.lax.cond(
                 longest <= short_width,
                 lambda: select_width(short_width),
