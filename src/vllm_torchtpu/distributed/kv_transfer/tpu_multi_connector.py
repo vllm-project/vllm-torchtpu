@@ -24,6 +24,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
 from vllm.v1.outputs import KVConnectorOutput
 
 from vllm_torchtpu.distributed.kv_transfer.connector_hooks import (
+    DivergentHitResolver,
     TransferPoller,
 )
 from vllm_torchtpu.distributed.kv_transfer.connector_options import (
@@ -189,9 +190,10 @@ class TPUMultiConnector(MultiConnector):
         """Returns the first child's answer; None when no child can serve it
         (asked by the pipeline chunk scheduler's local-hit lookup)."""
         for c in self._connectors:
-            fn = getattr(c, "resolve_divergent_local_hit_tokens", None)
-            if fn is not None:
-                res = fn(request, num_local, num_reconciled, block_size)
+            if isinstance(c, DivergentHitResolver):
+                res = c.resolve_divergent_local_hit_tokens(
+                    request, num_local, num_reconciled, block_size
+                )
                 if res is not None:
                     return res
         return None

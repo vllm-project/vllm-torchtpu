@@ -72,6 +72,7 @@ from vllm_torchtpu.core.prefix_aware_scheduler import (
 )
 from vllm_torchtpu.core.scheduler_utils import kv_roles, run_decoders_first
 from vllm_torchtpu.distributed.kv_transfer.connector_hooks import (
+    DivergentHitResolver,
     TransferPoller,
 )
 from vllm_torchtpu.logger import init_logger
@@ -97,18 +98,6 @@ def _wait_seconds(request: Any, now: float) -> float:
     time in ``running``, and does not reset on preemption.
     """
     return max(now - request.arrival_time, 0.0)
-
-
-@runtime_checkable
-class DivergentHitResolver(Protocol):
-    """A KV connector that decides how much of a diverged local hybrid hit to
-    keep: None keeps the reconciled hit, otherwise the number of local tokens
-    to keep (the TPU multi-connector and the Raiden offloading
-    connector)."""
-
-    def resolve_divergent_local_hit_tokens(
-        self, request: Any, num_local: int, num_reconciled: int, block_size: int
-    ) -> int | None: ...
 
 
 def uses_dynamic_chunks(vllm_config: Any) -> bool:
