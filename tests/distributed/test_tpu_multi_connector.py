@@ -275,6 +275,26 @@ class TestTPUMultiConnectorSchedulerHooks:
             is None
         )
 
+    def test_external_hit_estimate_is_the_largest_child_estimate(self):
+        children = [
+            SimpleNamespace(),
+            SimpleNamespace(estimate_external_hit_tokens=lambda req, n: 0),
+            SimpleNamespace(estimate_external_hit_tokens=lambda req, n: n + 128),
+            SimpleNamespace(estimate_external_hit_tokens=lambda req, n: 64),
+        ]
+
+        assert self._multi(*children).estimate_external_hit_tokens("req", 256) == 384
+        assert (
+            self._multi(SimpleNamespace()).estimate_external_hit_tokens("req", 256) == 0
+        )
+
+    def test_external_hit_estimate_takes_the_largest_wherever_it_is(self):
+        small = SimpleNamespace(estimate_external_hit_tokens=lambda req, n: 64)
+        large = SimpleNamespace(estimate_external_hit_tokens=lambda req, n: 512)
+
+        assert self._multi(small, large).estimate_external_hit_tokens("req", 0) == 512
+        assert self._multi(large, small).estimate_external_hit_tokens("req", 0) == 512
+
     def test_transfer_polls_merge_into_one_output_shaped_like_the_echo(self):
         first_meta, third_meta = object(), object()
         first = SimpleNamespace(

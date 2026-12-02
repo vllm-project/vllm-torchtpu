@@ -44,3 +44,14 @@ class DivergentHitResolver(Protocol):
     def resolve_divergent_local_hit_tokens(
         self, request: Any, num_local: int, num_reconciled: int, block_size: int
     ) -> int | None: ...
+
+
+@runtime_checkable
+class ExternalHitEstimator(Protocol):
+    """A KV connector that estimates how many prompt tokens past a request's
+    local hit a lookup would load from its external tier (the Raiden
+    offloading connector and the TPU multi-connector)."""
+
+    def estimate_external_hit_tokens(
+        self, request: Any, num_local_tokens: int
+    ) -> int: ...

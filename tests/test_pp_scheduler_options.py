@@ -107,6 +107,7 @@ def _sched(cost=None, running=(), waiting=(), **attrs) -> TpuPipelineChunkSchedu
     s._clips = 0
     s._waits = 0
     s._retention = None
+    s._hit_estimator = None
     s._paw_aging_tok_per_s = 0.0
     s._step_wall_time = None
     s._transfer_poller = None
@@ -440,6 +441,9 @@ class _HookedConnector:
     """A connector with the hooks the prefix-aware admission calls, as the
     multi-connector and the Raiden offloading connector define them."""
 
+    def estimate_external_hit_tokens(self, request, num_local_tokens):
+        return 0
+
     def poll_and_complete_transfers(self, idle):
         return None
 
@@ -454,10 +458,34 @@ def test_the_connector_hooks_are_read_through_named_interfaces():
     s, _ = _built({"tpu_pp_scheduler": {"prefix_aware": True}}, connector=connector)
     assert s._transfer_poller is connector
     assert s._hit_resolver is connector
+    assert s._hit_estimator is connector
     # A connector without the hooks gets none of them.
     s, _ = _built({"tpu_pp_scheduler": {"prefix_aware": True}}, connector=object())
     assert s._transfer_poller is None
     assert s._hit_resolver is None
+    assert s._hit_estimator is None
+
+
+def test_a_connector_without_the_hooks_is_named_in_a_warning(caplog):
+    """The prefix-aware admission runs without the poll and the divergent-hit
+    decision when the connector has neither, and says so instead of skipping
+    them silently; a connector with all of them is not named."""
+    with caplog.at_level("WARNING"):
+        _built(
+            {"tpu_pp_scheduler": {"prefix_aware": True}}, connector=_HookedConnector()
+        )
+    assert "has no" not in caplog.text
+    with caplog.at_level("WARNING"):
+        _built({"tpu_pp_scheduler": {"prefix_aware": True}}, connector=object())
+    assert (
+        "has no estimate_external_hit_tokens or poll_and_complete_transfers or "
+        "resolve_divergent_local_hit_tokens" in caplog.text
+    )
+    caplog.clear()
+    # Without the prefix-aware admission nothing calls them, so nothing is said.
+    with caplog.at_level("WARNING"):
+        _built(connector=object())
+    assert "has no" not in caplog.text
 
 
 _RETAIN = {"tpu_pp_scheduler": {"hybrid_state_retention": True}}
@@ -604,6 +632,7 @@ def test_without_options_the_step_limit_is_mains():
             _quadratic_cost=True,
         )
         q._prefix_warmth = lambda request: 0
+        q._external_warmth = lambda request, local: 0
         q._pp_size = pp
         differs += q._pending_step_limit() != want
         # With lone-prompt chunking off no step limit is set, option or not.
@@ -944,6 +973,57 @@ def test_a_decode_leg_keeps_a_divergent_hit_for_its_transfer_connector(
         assert got == ("blocks", 8192, 0, True)
 
 
+def test_a_decode_leg_is_not_warned_about_hooks_it_never_calls(caplog):
+    """A decode leg asks for neither the host-tier estimate nor the
+    divergent-hit decision, so a connector without them is not named for
+    them, and the leg takes no estimator; the poll it does use is named. A
+    prefill leg is told about all three."""
+    with caplog.at_level("WARNING"):
+        _built(
+            {"tpu_pp_scheduler": {"prefix_aware": True}},
+            kv_role="kv_consumer",
+            connector=object(),
+        )
+    assert "has no poll_and_complete_transfers;" in caplog.text
+    assert "estimate_external_hit_tokens" not in caplog.text
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        _built(
+            {"tpu_pp_scheduler": {"prefix_aware": True}},
+            kv_role="kv_producer",
+            connector=object(),
+        )
+    assert (
+        "has no estimate_external_hit_tokens or poll_and_complete_transfers or "
+        "resolve_divergent_local_hit_tokens;" in caplog.text
+    )
+    consumer, _ = _built(
+        {"tpu_pp_scheduler": {"prefix_aware": True}},
+        kv_role="kv_consumer",
+        connector=_HookedConnector(),
+    )
+    assert consumer._hit_estimator is None
+
+
+def test_the_ext_room_reads_the_reservation_and_changes_nothing():
+    """_free_blocks_for_ext runs on every sort and promotion. It takes vLLM's
+    reservation for the in-flight async loads (_inflight_prefill_reserved_blocks,
+    the blocks each still needs) from the free blocks. Two calls give the same
+    room and write nothing: PrefixAwareScheduler's override, which counts a
+    call at the prefetch cap as a refused load, is not used here."""
+    s = _sched(
+        kv_cache_manager=SimpleNamespace(
+            block_pool=SimpleNamespace(get_num_free_blocks=lambda: 100)
+        ),
+        _inflight_prefills={"a", "b"},
+    )
+    s._request_remaining_blocks = {"a": 30, "b": 12}.get
+    before = dict(vars(s))
+    assert s._free_blocks_for_ext() == 58
+    assert s._free_blocks_for_ext() == 58
+    assert vars(s) == before
+
+
 def test_prefix_aware_answers_the_admission_lookup_from_the_memo():
     memo = []
 
@@ -1003,6 +1083,7 @@ def test_a_waiting_prefix_hit_counts_as_done_only_under_quadratic_cost():
     bare = _sched(kv_cache_manager=kvm, _granularity=2048, _quadratic_cost=True)
     for s in (plain, quad, bare):
         s._prefix_warmth = lambda request: 4096
+        s._external_warmth = lambda request, local: 0
     waiting = _req(0, 8192)
     assert plain._waiting_warmth(waiting) == 0
     assert quad._waiting_warmth(waiting) == 4096
@@ -1186,6 +1267,89 @@ def _waiting(request_id: str, arrival_time: float) -> SimpleNamespace:
     )
 
 
+def _host_tier_sched(estimates):
+    """A scheduler with an estimating connector: ``estimates`` maps a request
+    id to its host-tier hit; HBM warmth comes from the request id."""
+    s = _sched()
+    s._prefix_warmth = lambda r: 4_000 if r.request_id == "warm" else 0
+    s._get_block_size = lambda: 2_176
+    s._blocks_to_admit = lambda r: 3
+    s._hit_estimator = SimpleNamespace(
+        estimate_external_hit_tokens=lambda r, n: estimates.get(r.request_id, 0)
+    )
+    return s
+
+
+def test_a_host_tier_hit_ranks_between_warm_and_cold_when_its_load_fits():
+    s = _host_tier_sched({"host": 6_000})
+    reqs = {rid: _waiting(rid, 1_000.0) for rid in ("warm", "host", "cold")}
+    room = (10, 10)
+    ranks = {
+        rid: s._rank_and_warmth(r, now=1_000.0, ext_room=room)
+        for rid, r in reqs.items()
+    }
+    assert ranks["warm"][0] < ranks["host"][0] < ranks["cold"][0]
+    # Its warmth is the estimate; the cold request's is 0.
+    assert ranks["host"][1] == 6_000
+    assert ranks["cold"][1] == 0
+    # Within the host-tier band, the cost is what stays uncached after the
+    # load (4,000 of 10,000 tokens), less the aging: a deeper hit ranks
+    # first, and so does an older request.
+    assert ranks["host"][0][1] == 4_000.0
+    deep = _waiting("deep", 1_000.0)
+    s = _host_tier_sched({"host": 6_000, "deep": 8_000})
+    deep_rank = s._rank_and_warmth(deep, now=1_000.0, ext_room=room)
+    assert deep_rank[0][0] == ranks["host"][0][0] and deep_rank[0] < ranks["host"][0]
+    assert deep_rank[0][1] == 2_000.0
+    s._paw_aging_tok_per_s = 1_000.0
+    older = s._rank_and_warmth(_waiting("host", 999.0), now=1_000.0, ext_room=room)
+    assert older[0][1] == 4_000.0 - 1_000.0
+    # No room to admit it (3 blocks), or no room for the load (6,000 tokens
+    # are 3 blocks of 2,176): vLLM would refuse it, so it ranks as cold.
+    for no_room in ((2, 10), (10, 2)):
+        demoted = s._rank_and_warmth(reqs["host"], now=1_000.0, ext_room=no_room)
+        assert demoted == ranks["cold"]
+
+
+def test_the_promotion_counts_a_host_tier_hit_only_if_its_load_fits():
+    s = _host_tier_sched({"host": 6_000})
+    head, host = _waiting("cold", 1_000.0), _waiting("host", 1_000.0)
+    s._get_num_free_blocks = lambda: 10
+    s._free_blocks_for_ext = lambda: 10
+    ranked = s._rank_window([head, host])
+    assert ranked[1][0] < ranked[0][0] and ranked[1][1] == 6_000
+    # Two host-tier hits that fit: the deeper one ranks first.
+    s = _host_tier_sched({"host": 6_000, "deep": 8_000})
+    s._get_num_free_blocks = lambda: 10
+    s._free_blocks_for_ext = lambda: 10
+    ranked = s._rank_window([head, host, _waiting("deep", 1_000.0)])
+    assert ranked[2][0] < ranked[1][0] < ranked[0][0]
+    assert [r[0][1] for r in ranked[1:]] == [4_000.0, 2_000.0]
+    # Two free blocks for the load: the promotion ranks it as cold.
+    s._free_blocks_for_ext = lambda: 2
+    ranked = s._rank_window([head, host])
+    assert ranked[1] == ranked[0]
+
+
+def test_a_waiting_host_tier_hit_counts_as_done_under_quadratic_cost():
+    kvm = SimpleNamespace(enable_caching=True)
+    quad = _sched(cost=_model(), kv_cache_manager=kvm, _quadratic_cost=True)
+    quad._prefix_warmth = lambda request: 2_048
+    quad._get_block_size = lambda: 2_176
+    quad._hit_estimator = SimpleNamespace(
+        estimate_external_hit_tokens=lambda r, n: 4_096
+    )
+    assert quad._waiting_warmth(_req(0, 16_384)) == 2_048 + 4_096
+    # Capped at the prefill end (the prompt here).
+    quad._hit_estimator = SimpleNamespace(
+        estimate_external_hit_tokens=lambda r, n: 100_000
+    )
+    assert quad._waiting_warmth(_req(0, 8_192)) == 8_192
+    # Without quadratic_cost the pending work is computed tokens only.
+    quad._quadratic_cost = False
+    assert quad._waiting_warmth(_req(0, 16_384)) == 0
+
+
 def test_a_failing_poll_is_not_swallowed():
     """A connector handles the poll failures it can recover from itself (the
     Raiden offloading connector falls back to the worker echo); schedule()
@@ -1273,3 +1437,16 @@ def test_free_blocks_count_the_blocks_retention_pins():
     assert s._get_num_free_blocks() == 10
     s._retention = SimpleNamespace(num_pinned_blocks=lambda: 5)
     assert s._get_num_free_blocks() == 15
+
+
+def test_the_connector_estimate_is_read_through_the_named_interface():
+    class Estimator:
+        def estimate_external_hit_tokens(self, request, num_local_tokens):
+            return 0
+
+    connector = Estimator()
+    s, _ = _built(connector=connector)
+    assert s._hit_estimator is connector
+    # A connector without the method (main's connectors) gives no estimate.
+    s, _ = _built(connector=SimpleNamespace())
+    assert s._hit_estimator is None

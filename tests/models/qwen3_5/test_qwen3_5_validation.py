@@ -23,6 +23,7 @@ import pytest
 import yaml
 
 from vllm_torchtpu import additional_config_sections, envs
+from vllm_torchtpu.distributed.kv_transfer import connector_options
 from vllm_torchtpu.models import qwen3_5
 from vllm_torchtpu.models.qwen3_5 import settings
 
@@ -138,6 +139,38 @@ def _connector_configs(config: dict):
     yield config
     for child in config.get("kv_connector_extra_config", {}).get("connectors", ()):
         yield from _connector_configs(child)
+
+
+# The entries' kv_connector_extra_config keys that are no connector option;
+# their own readers take them.
+_CONNECTOR_SETTINGS = {
+    # vLLM's MultiConnector.
+    "TPUMultiConnector": {"connectors"},
+    # vLLM's offloading config and TPURaidenStoreOffloadingSpec.
+    "TPURaidenOffloadingConnector": {"cpu_bytes_to_use", "raiden_controller_port"},
+    # _raiden_dst_dcp_size: the decode DCP size of the TP8 + DCP4 points.
+    "TPURaidenConnector": {"destination_decode_context_parallel_size"},
+}
+
+
+@pytest.mark.parametrize("path", POINTS, ids=lambda p: p.stem)
+def test_point_connector_options_are_known(path):
+    """Every kv_connector_extra_config key of a leg is an option of its
+    connector or one of the settings above, and the options parse."""
+    for leg_name, leg in _load(path)["legs"].items():
+        raw = _serve_arg(leg, "--kv-transfer-config")
+        assert raw is not None, leg_name
+        for config in _connector_configs(json.loads(raw)):
+            name = config["kv_connector"]
+            options_cls = connector_options.CONNECTOR_OPTIONS[name]
+            extra = config.get("kv_connector_extra_config", {})
+            unknown = (
+                set(extra)
+                - connector_options.option_names(options_cls)
+                - _CONNECTOR_SETTINGS[name]
+            )
+            assert not unknown, f"{leg_name} {name}: {sorted(unknown)}"
+            connector_options.read_options(options_cls, extra)
 
 
 @pytest.mark.parametrize("path", POINTS, ids=lambda p: p.stem)

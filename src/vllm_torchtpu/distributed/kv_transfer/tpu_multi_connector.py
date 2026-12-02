@@ -25,6 +25,7 @@ from vllm.v1.outputs import KVConnectorOutput
 
 from vllm_torchtpu.distributed.kv_transfer.connector_hooks import (
     DivergentHitResolver,
+    ExternalHitEstimator,
     TransferPoller,
 )
 from vllm_torchtpu.distributed.kv_transfer.connector_options import (
@@ -197,3 +198,21 @@ class TPUMultiConnector(MultiConnector):
                 if res is not None:
                     return res
         return None
+
+    def estimate_external_hit_tokens(
+        self,
+        request,
+        num_local_tokens: int,
+    ) -> int:
+        """Returns the largest external hit any child expects to load.
+
+        A prefill leg's prefix-aware scheduler reaches the offloading child's
+        host-tier estimate through here; children without one count as 0.
+        """
+        best = 0
+        for c in self._connectors:
+            if isinstance(c, ExternalHitEstimator):
+                res = c.estimate_external_hit_tokens(request, num_local_tokens)
+                if res and res > best:
+                    best = res
+        return best
