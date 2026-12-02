@@ -1874,6 +1874,12 @@ def _patch_vllm_raiden_pd_completion() -> None:
     patch_scheduler_init()
 
 
+def _patch_vllm_kv_cache_group_size() -> None:
+    from vllm_torchtpu.kv_group_size import patch_kv_cache_group_size
+
+    patch_kv_cache_group_size()
+
+
 def _patch_vllm_same_step_prefix_hits() -> None:
     """Keep prefix-cache hits off blocks the current step has not written.
 
