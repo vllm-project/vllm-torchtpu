@@ -13,8 +13,12 @@
 # limitations under the License.
 
 # Copied from vLLM v0.33.0 vllm/v1/worker/gpu_input_batch.py, unchanged apart
-# from imports and the dropped thinking-budget state holder: TPU enforces
-# thinking_token_budget with runner/thinking_budget_tracker.py. See
+# from imports, the dropped thinking-budget state holder (TPU enforces
+# thinking_token_budget with runner/thinking_budget_tracker.py) and the
+# default-off whole-buffer sampling copies in _make_sampling_metadata
+# (SharedFeatures.sampling_copies_whole) and the default-off skip of the
+# metadata rebuild in refresh_metadata
+# (SharedFeatures.skip_device_sampling_metadata). See
 # vllm_torchtpu/runner/vllm_v1/__init__.py.
 
 # Datastructures defining a GPU input batch
@@ -33,6 +37,8 @@ from vllm.utils.torch_utils import PIN_MEMORY
 from vllm.v1.outputs import LogprobsTensors
 from vllm.v1.pool.metadata import PoolingMetadata, PoolingStates
 
+from vllm_torchtpu import model_features
+from vllm_torchtpu.runner.sampling_copies import copy_slice_whole
 from vllm_torchtpu.runner.vllm_v1.sample.logits_processor import (
     BatchUpdateBuilder,
     LogitsProcessors,
@@ -848,33 +854,44 @@ class InputBatch:
         batch_update = self.batch_update_builder.get_and_reset(self.num_reqs)
         for logit_proc in self.logitsprocs.all:
             logit_proc.update_state(batch_update)
-        if batch_update:
+        # SharedFeatures.skip_device_sampling_metadata: keep the previous
+        # metadata. The TPU samplers read the CPU sampling tensors and
+        # min_tokens has its own tracker, so nothing reads the device copies
+        # a rebuild uploads.
+        if batch_update and not model_features.current().skip_device_sampling_metadata:
             self.sampling_metadata = self._make_sampling_metadata()
 
     def _make_sampling_metadata(self) -> SamplingMetadata:
         num_reqs = self.num_reqs
+        # SharedFeatures.sampling_copies_whole: refresh each 1-D device
+        # buffer whole (one program per buffer, runner/sampling_copies.py).
+        copy_slice_fn = (
+            copy_slice_whole
+            if model_features.current().sampling_copies_whole
+            else copy_slice
+        )
         if not self.all_greedy:
-            temperature = copy_slice(
+            temperature = copy_slice_fn(
                 self.temperature_cpu_tensor, self.temperature, num_reqs
             )
         else:
             temperature = None
         if not self.no_top_p:
-            copy_slice(self.top_p_cpu_tensor, self.top_p, num_reqs)
+            copy_slice_fn(self.top_p_cpu_tensor, self.top_p, num_reqs)
         if not self.no_top_k:
-            copy_slice(self.top_k_cpu_tensor, self.top_k, num_reqs)
+            copy_slice_fn(self.top_k_cpu_tensor, self.top_k, num_reqs)
 
         if not self.no_penalties:
             # Since syncing these tensors is expensive only copy them
             # if necessary i.e. if there are requests which require
             # penalties to be applied during sampling.
-            copy_slice(
+            copy_slice_fn(
                 self.frequency_penalties_cpu_tensor, self.frequency_penalties, num_reqs
             )
-            copy_slice(
+            copy_slice_fn(
                 self.presence_penalties_cpu_tensor, self.presence_penalties, num_reqs
             )
-            copy_slice(
+            copy_slice_fn(
                 self.repetition_penalties_cpu_tensor,
                 self.repetition_penalties,
                 num_reqs,
@@ -913,7 +930,7 @@ class InputBatch:
         allowed_token_ids_mask: torch.Tensor | None = None
         if not self.no_allowed_token_ids:
             assert self.allowed_token_ids_mask is not None
-            copy_slice(
+            copy_slice_fn(
                 self.allowed_token_ids_mask_cpu_tensor,
                 self.allowed_token_ids_mask,
                 num_reqs,
