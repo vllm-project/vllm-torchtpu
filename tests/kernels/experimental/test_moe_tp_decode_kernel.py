@@ -56,11 +56,14 @@ GLM52_EP4TP4 = dict(h=6144, e=256, i=512, fs=128, topk=8, ep=4)
 EP_CASES = ((16, 16), (32, 12), (64, 33), (16, 0))
 # (rows, n_valid) called directly: zero and full for 16 rows; fold, trim and
 # full for 32; fold (8, the most rows that fold), trim (16) and full with
-# padding (33, the fewest tokens only this bucket serves) for 64. Zero and
-# unpadded full run the same code at every row count, so 64 rows skip them
-# (the worker runs under a timeout); arming's all-reduce self-test runs both
-# at 64 rows on the device. The 16-row fold path runs through the adapter's
-# op body (BODY_CASE), which derives n_valid from a padding mask.
+# padding (33, the fewest tokens only this bucket serves) for 64; full with
+# padding for 80 and 96 (65 and 81, likewise). Zero and unpadded full run the
+# same code at every row count, so 64, 80 and 96 rows skip them (the worker
+# runs under a timeout), and fold and trim exchange the same 16 rows at every
+# bucket that has them, so 80 and 96 rows skip those too; arming's all-reduce
+# self-test runs zero, fold, trim and unpadded full at every bucket that has
+# them on the device. The 16-row fold path runs through the adapter's op body
+# (BODY_CASE), which derives n_valid from a padding mask.
 CASES = (
     (16, 0),
     (16, 16),
@@ -70,6 +73,8 @@ CASES = (
     (64, 8),
     (64, 16),
     (64, 33),
+    (80, 65),
+    (96, 81),
 )
 BODY_CASE = (16, 7)
 # fast=True (TPU_MOE_TP_DECODE_FAST) on the plain-TP path (one ring item per
@@ -154,7 +159,16 @@ def test_expert_range_kernel_name(monkeypatch):
 
 @pytest.mark.parametrize(
     "rows, admitted",
-    [(16, True), (32, True), (64, True), (8, False), (48, False), (128, False)],
+    [
+        (16, True),
+        (32, True),
+        (64, True),
+        (80, True),
+        (96, True),
+        (8, False),
+        (48, False),
+        (128, False),
+    ],
 )
 def test_admits_the_decode_buckets_at_glm52_shapes(monkeypatch, rows, admitted):
     monkeypatch.setattr(pltpu, "get_tpu_info", _tpu7x)
@@ -203,6 +217,9 @@ def test_row_paths_at_glm52_shapes(monkeypatch):
         16,
         0,
     ]
+    for rows in (80, 96):
+        spec = all_reduce.make_spec(16, rows, h)
+        assert all_reduce.selftest_row_counts(spec) == [rows, 5, 16, 0]
 
 
 def test_chip_pair_spec_and_pairing_check(monkeypatch):
@@ -298,10 +315,10 @@ def _run_worker(part):
     return json.loads(lines[-1][len("RESULT ") :])
 
 
-# Two worker processes, so that each stays well inside the timeouts: "a" runs
-# the race-detector control, the 16- and 32-row cases and the op body's kernel
-# case; "b" the 64-row cases, the outlier case, the op body's psum path and
-# the all-reduce self-test.
+# Separate worker processes so each stays well inside the per-test timeout:
+# "a" runs the race-detector control, the 16- and 32-row cases and the op
+# body's kernel case; "b" the 64-row cases, the outlier case, the op body's
+# psum path and the all-reduce self-test; "d" the 80- and 96-row cases.
 @pytest.fixture(scope="module")
 def on_16_devices():
     return _run_worker("a")
@@ -312,13 +329,23 @@ def on_16_devices_b():
     return _run_worker("b")
 
 
+@pytest.fixture(scope="module")
+def on_16_devices_d():
+    return _run_worker("d")
+
+
 def test_race_detector_is_live(on_16_devices):
     assert on_16_devices["race_control"] == {"racy": True, "clean": False}
 
 
 @pytest.mark.parametrize("rows, n_valid", CASES)
 def test_kernel_on_16_devices(request, rows, n_valid):
-    worker = "on_16_devices_b" if rows == 64 else "on_16_devices"
+    if rows > 64:
+        worker = "on_16_devices_d"
+    elif rows == 64:
+        worker = "on_16_devices_b"
+    else:
+        worker = "on_16_devices"
     case = request.getfixturevalue(worker)["cases"][f"{rows}:{n_valid}"]
     assert case["ranks_identical"], case
     assert case["padding_rows_positive_zero"], case
@@ -929,7 +956,8 @@ def _worker(part):
     if part == "a":
         result["race_control"] = _race_control()
     for rows, n_valid in CASES:
-        if (rows == 64) != (part == "b"):
+        target_part = "d" if rows > 64 else ("b" if rows == 64 else "a")
+        if target_part != part:
             continue
         x, scores = inputs(rows)
         operands = (
@@ -951,6 +979,10 @@ def _worker(part):
                 bitwise=bool(np.array_equal(fast.view(np.uint32), out.view(np.uint32))),
                 races_found=fast_races,
             )
+
+    if part == "d":
+        print("RESULT " + json.dumps(result))
+        return
 
     if part == "a":
         rows, n_valid = BODY_CASE

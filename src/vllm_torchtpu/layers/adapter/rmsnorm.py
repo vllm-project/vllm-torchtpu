@@ -774,8 +774,8 @@ class TpuRMSNorm(RMSNorm):
     def _norm_qkva_applies(
         self, x: torch.Tensor, residual: torch.Tensor | None
     ) -> bool:
-        """TPU_FUSED_NORM_QKVA's rows branch: decode buckets (`T <= cap`, a
-        power of 2), below every Pallas norm bucket."""
+        """TPU_FUSED_NORM_QKVA's rows branch: decode buckets (`T <= cap`, up
+        to `fused_norm_qkva.MAX_ROWS`), below every Pallas norm bucket."""
         return (
             self._nq_slot is not None
             and not _norm_qkva_off
