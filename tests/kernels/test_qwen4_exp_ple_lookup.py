@@ -263,3 +263,61 @@ def test_ngram_ids_kernel_matches_int64_hash(requests, token_count):
         jnp.asarray(context, jnp.int32),
     )
     np.testing.assert_array_equal(np.asarray(actual), expected)
+
+
+@pytest.mark.parametrize("token_count", [4, 16])
+def test_ngram_ids_kernel_head_window_lookup(token_count):
+    """The kernel's head-window first column is resident_lookup_raw's, on every
+    shard (incl. past the last head), and its ids gathered with it give the
+    masked gather's bytes."""
+    from vllm_torchtpu.kernels.qwen4_exp.ple import head_window, ngram_ids_kernel
+
+    rng = np.random.default_rng(token_count)
+    per, eos, vocab = 4, 7, 1000
+    sizes = [int(s) for s in rng.integers(13, 19, 2 * per)]
+    offsets = [sum(sizes[:h]) for h in range(len(sizes))]
+    head_rows = _head_rows(sizes)
+    window = head_window(head_rows, LOCAL_ROWS)
+    assert window is not None and window[1] < len(sizes)
+    kw = dict(
+        multipliers=[int(m) | 1 for m in rng.integers(1, 2**40, 3)],
+        vocab_sizes=sizes,
+        offsets=offsets,
+        eos_token_id=eos,
+        heads_per_ngram=per,
+    )
+    tokens = jnp.asarray(rng.integers(0, vocab, token_count), jnp.int32)
+    starts = jnp.asarray(4 * np.minimum(np.arange(5), token_count // 4), jnp.int32)
+    context = jnp.asarray(rng.integers(0, vocab, (4, 2)), jnp.int32)
+    lookup = jax.jit(
+        lambda table, ids, start, first=None: resident_lookup_raw(
+            table,
+            ids,
+            start,
+            local_rows=LOCAL_ROWS,
+            head_dim=HEAD_DIM,
+            chunk_tokens=8,
+            head_rows=head_rows,
+            first_head=first,
+        )
+    )
+    ids = ngram_ids_kernel(tokens, starts, context, **kw)
+    for start in [r * LOCAL_ROWS for r in range(5)] + [7, 61]:
+        rows, table = _shard(rng)
+        operand = jnp.asarray([start], jnp.int32)
+        windowed, first = jax.jit(
+            lambda t, s, c, v: ngram_ids_kernel(
+                t, s, c, **kw, vocab_start=v, window=window
+            )
+        )(tokens, starts, context, operand)
+        np.testing.assert_array_equal(np.asarray(windowed), np.asarray(ids))
+        ends = np.asarray(window[0])
+        want_first = min(int((ends <= start).sum()), len(sizes) - window[1])
+        assert int(first[0]) == want_first
+        got = lookup(table, ids, operand, first[0])
+        np.testing.assert_array_equal(
+            np.asarray(got), np.asarray(lookup(table, ids, operand))
+        )
+        np.testing.assert_array_equal(
+            np.asarray(got), _expected(rows, np.asarray(ids), start)
+        )

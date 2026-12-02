@@ -65,6 +65,17 @@ def owned_head_span(head_rows, local_rows: int) -> int:
     return span
 
 
+def head_window(head_rows, local_rows: int):
+    """``(column ends, span)`` of ``resident_lookup_raw``'s head window, or None
+    when every shard may own ids of every column."""
+    if head_rows is None:
+        return None
+    span = owned_head_span(head_rows, local_rows)
+    if span >= len(head_rows):
+        return None
+    return tuple(end for _, end in head_rows), span
+
+
 def resident_lookup_raw(
     table,
     ids,
@@ -75,6 +86,7 @@ def resident_lookup_raw(
     chunk_tokens: int = 8,
     owned_pct: int = 0,
     head_rows=None,
+    first_head=None,
 ):
     """Owner-masked integer bits [T,heads*head_dim]: INT8/FP8 or INT16/BF16.
 
@@ -102,7 +114,8 @@ def resident_lookup_raw(
     gathered (masked), and the rest of the row stays zero. A chunk then takes
     as many more tokens as keep one gather's index count within an unwindowed
     chunk's. It takes precedence over ``owned_pct`` when that span is narrower
-    than the row. Bit-identical to the masked gather.
+    than the row. Bit-identical to the masked gather. ``first_head``: that first
+    column (int32 scalar) where the caller already has it (``ngram_ids_kernel``).
     """
     token_count, heads = ids.shape
     embedding_dim = heads * head_dim
@@ -110,7 +123,8 @@ def resident_lookup_raw(
     if token_count == 0:
         return jnp.zeros((0, embedding_dim), carrier)
     assert chunk_tokens % 8 == 0, chunk_tokens
-    span = heads if head_rows is None else owned_head_span(head_rows, local_rows)
+    window = head_window(head_rows, local_rows)
+    span = heads if window is None else window[1]
     if span < heads:
         chunk_tokens = max(chunk_tokens, chunk_tokens * heads // span // 8 * 8)
     chunk = min(chunk_tokens, -(-token_count // 8) * 8)
@@ -159,8 +173,10 @@ def resident_lookup_raw(
     body = gather_owned if owned_pct else gather
     if span < heads:
         assert len(head_rows) == heads, (len(head_rows), heads)
-        ends = jnp.asarray([end for _, end in head_rows], jnp.int32)
-        first = jnp.minimum(jnp.sum(ends <= start, dtype=jnp.int32), heads - span)
+        first = first_head
+        if first is None:
+            ends = jnp.asarray(window[0], jnp.int32)
+            first = jnp.minimum(jnp.sum(ends <= start, dtype=jnp.int32), heads - span)
 
         def body(chunk):
             window = jax.lax.dynamic_slice_in_dim(chunk, first, span, axis=1)
@@ -230,9 +246,13 @@ def ngram_ids_kernel(
     offsets,
     eos_token_id: int,
     heads_per_ngram: int,
+    vocab_start=None,
+    window=None,
 ):
     """``ngram_ids`` of every token, -1 from token ``starts[-1]`` on, in one
-    Pallas call: int32 [tokens, heads].
+    Pallas call: int32 [tokens, heads]. With ``window`` (``head_window``) and the
+    shard's ``vocab_start`` (int32 [1]), also the head window's first column
+    (int32 [1]) as ``resident_lookup_raw`` derives it.
 
     ``input_ids`` int32 [T], ``starts`` int32 [R + 1] (the step's
     ``query_start_loc``), ``context`` int32 [R, ngram_size - 1] as
@@ -251,10 +271,19 @@ def ngram_ids_kernel(
         len(multipliers) == context_len + 1 and heads == context_len * heads_per_ngram
     )
     assert max(vocab_sizes) < 1 << (31 - _NIBBLE - 1), vocab_sizes
+    assert (window is None) == (vocab_start is None)
     if token_count == 0:
+        assert window is None
         return jnp.zeros((0, heads), jnp.int32)
 
-    def kernel(ids_r, starts_r, context_r, out_ref, tokens_ref):
+    def kernel(ids_r, starts_r, context_r, *refs):
+        if window is None:
+            out_ref, tokens_ref = refs
+        else:
+            start_r, out_ref, first_ref, tokens_ref = refs
+            ends, span = window
+            owned_from = sum((start_r[0] >= end).astype(jnp.int32) for end in ends)
+            first_ref[0] = jnp.minimum(owned_from, heads - span)
         req = jnp.int32(0)
         for t in range(token_count):
             req = jax.lax.while_loop(
@@ -298,13 +327,21 @@ def ngram_ids_kernel(
         out_ref[...] = jnp.where(row < starts_r[requests], ids, -1)
 
     smem = pl.BlockSpec(memory_space=pltpu.SMEM)
+    vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+    operands = [input_ids, starts, context]
+    out_specs, out_shape = vmem, jax.ShapeDtypeStruct((token_count, heads), jnp.int32)
+    if window is not None:
+        operands.append(jnp.asarray(vocab_start).reshape(1))
+        out_specs = (vmem, smem)
+        out_shape = (out_shape, jax.ShapeDtypeStruct((1,), jnp.int32))
     return pl.pallas_call(
         kernel,
-        in_specs=[smem, smem, smem],
-        out_shape=jax.ShapeDtypeStruct((token_count, heads), jnp.int32),
+        in_specs=[smem] * len(operands),
+        out_specs=out_specs,
+        out_shape=out_shape,
         scratch_shapes=[pltpu.VMEM((context_len + 1, token_count, heads), jnp.int32)],
         name="ple_ngram_ids",
-    )(input_ids.astype(jnp.int32), starts.astype(jnp.int32), context.astype(jnp.int32))
+    )(*[x.astype(jnp.int32) for x in operands])
 
 
 def decode_embeddings(raw_embeddings, scale):
