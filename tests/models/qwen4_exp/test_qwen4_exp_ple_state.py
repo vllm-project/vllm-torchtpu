@@ -659,6 +659,12 @@ def test_ple_spec_ops_clamp_offsets_and_mask_empty_rows(
     req = harness.new_request((5,), seed=7)
     harness.step([req.chunk(4)], num_windowed=0, prefill_checkpoints={0: (4, 19)})
     assert 19 not in harness.written
+    # So is an unset offset (0), even with a real block ID.
+    harness.step([req.chunk(4)], num_windowed=0, prefill_checkpoints={0: (0, 19)})
+    assert harness.written == {5}
+    # So is a relocated block (-1), even with an in-range offset.
+    harness.step([req.chunk(4)], num_windowed=0, prefill_checkpoints={0: (2, -1)})
+    assert harness.written == {5}
 
 
 def test_state_cache_reads_and_writes_staged_walk_products(
