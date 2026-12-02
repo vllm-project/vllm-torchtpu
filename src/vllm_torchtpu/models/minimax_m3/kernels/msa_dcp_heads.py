@@ -1772,20 +1772,27 @@ def attend_and_merge(
 
 
 def merge_decode_rows_flat(out, dcp_out, src_row, num_decode):
-    """`attend_and_merge`'s decode-row merge on rows ``out [T, W]`` without
-    a ``lax.cond``: one scatter of the ``R`` compacted rows ``dcp_out [R,
-    W]``. When the decode rows are the step's first rows (``src_row == p``
-    for the live ones) row ``p`` takes ``dcp_out[p]`` if live else keeps
-    ``out[p]`` (the in-place update of the cond's first branch); otherwise
-    the live rows go to ``src_row`` and the others are dropped. Same bits
-    as either branch."""
+    """`attend_and_merge`'s decode-row merge on token-major rows ``out [T,
+    W]`` (TPU_MINIMAX_M3_K29_GLUE "unrot2d"): when the decode rows are the
+    step's first rows, one in-place update of the ``R`` rows ``dcp_out [R,
+    W]`` (live rows take ``dcp_out``); otherwise a scatter of the live rows
+    to ``src_row``. Same bits as the head-major form; on rows written by
+    the unrotation kernel the cond keeps their layout (no copy in or out of
+    the branches), and the common branch avoids a scatter (30 us at 8K)."""
     num_tokens, rows = out.shape[0], dcp_out.shape[0]
     p = jnp.arange(rows, dtype=jnp.int32)
     live = p < num_decode
+
+    def decode_prefix(out):
+        head = jnp.where(live[:, None], dcp_out, out[:rows])
+        return jax.lax.dynamic_update_slice_in_dim(out, head, 0, 0)
+
+    def scatter(out):
+        dest = jnp.where(live, src_row, num_tokens)
+        return out.at[dest].set(dcp_out, mode="drop")
+
     prefix = jnp.all(~live | (src_row == p))
-    head = jnp.where(live[:, None], dcp_out, out[:rows])
-    dest = jnp.where(prefix, p, jnp.where(live, src_row, num_tokens))
-    return out.at[dest].set(jnp.where(prefix, head, dcp_out), mode="drop")
+    return jax.lax.cond(prefix, decode_prefix, scatter, out)
 
 
 def attend_and_merge_indexed(
