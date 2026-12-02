@@ -206,9 +206,11 @@ TPU, add `pytestmark = pytest.mark.tpu_test` after its imports (or
 `pytestmark = pytest.mark.multichip` for tests requiring a multi-chip slice).
 Use `@pytest.mark.tpu_test` for individual TPU tests in mixed files. Module
 imports must work on CPU because pytest collects tests before applying marker
-filters. Mocks that use `torch.tpu` must supply that object on CPU hosts. Tests
-that take the `device` fixture also need `tpu_test`: `--use-tpu` defaults to on,
-so the fixture asks for `torch.device("tpu")` and fails on a CPU host.
+filters. `torch_tpu` registers `torch.tpu` when `torch` is imported even on CPU
+hosts, so CPU tests only need to stub `torch.tpu` calls that touch the TPU
+runtime. Tests that take the `device` fixture also need `tpu_test`: `--use-tpu`
+defaults to on, so the fixture asks for `torch.device("tpu")` and fails on a
+CPU host.
 
 `nightly` only decides whether a test runs on PRs; it says nothing about
 hardware. A nightly test that needs a TPU still carries `tpu_test` or
