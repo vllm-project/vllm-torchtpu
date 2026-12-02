@@ -27,7 +27,7 @@ supplied).
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any
 
 import torch
@@ -405,7 +405,92 @@ def _resolve_parallel(
     return tp, dp, ep
 
 
-def _make_to_hf_key(model: torch.nn.Module) -> Callable[[str], str]:
+_QKV_SHARD_ORDER = {"q": 0, "k": 1, "v": 2}
+
+
+def _validate_orig_to_new_stacked(
+    stacked: Any,
+    packed: Mapping[str, tuple[str, ...]],
+) -> None:
+    """Allow ``orig_to_new_stacked`` only when it mirrors ``packed_modules_mapping``.
+
+    Standard vLLM models (e.g. ``Qwen2Model``, ``LlamaModel``, ``Gemma2Model``,
+    ``Qwen3_5Model``) declare ``orig_to_new_stacked`` for the same fused
+    projections already expanded via ``packed_modules_mapping`` /
+    ``_DEFAULT_PACKED`` during module reflection. Fail closed on custom
+    targets, list fan-out shard IDs, multi-segment rewrites, or mismatched
+    shard ordering.
+    """
+    if not isinstance(stacked, Mapping):
+        raise NotImplementedError(
+            "hf_to_vllm_mapper.orig_to_new_stacked must be a mapping."
+        )
+    grouped: dict[str, list[tuple[str, tuple[int, ...], str]]] = {}
+    for orig_sub, target in stacked.items():
+        if (
+            not isinstance(orig_sub, str)
+            or not isinstance(target, tuple)
+            or len(target) != 2
+            or not isinstance(target[0], str)
+        ):
+            raise NotImplementedError(
+                "hf_to_vllm_mapper.orig_to_new_stacked entry "
+                f"{orig_sub!r}: {target!r} is not supported."
+            )
+        new_sub, shard_id = target
+        orig_leaf = orig_sub.removeprefix(".")
+        new_leaf = new_sub.removeprefix(".")
+        if not orig_leaf or not new_leaf or "." in orig_leaf or "." in new_leaf:
+            raise NotImplementedError(
+                "hf_to_vllm_mapper.orig_to_new_stacked multi-segment entry "
+                f"{orig_sub!r} -> {new_sub!r} is not supported."
+            )
+        if isinstance(shard_id, str) and shard_id in _QKV_SHARD_ORDER:
+            kind, slots = "qkv", (_QKV_SHARD_ORDER[shard_id],)
+        elif isinstance(shard_id, int) and not isinstance(shard_id, bool):
+            kind, slots = "int", (shard_id,)
+        elif (
+            isinstance(shard_id, tuple)
+            and shard_id
+            and all(isinstance(s, int) and not isinstance(s, bool) for s in shard_id)
+            and shard_id == tuple(range(shard_id[0], shard_id[-1] + 1))
+        ):
+            kind, slots = "int", shard_id
+        else:
+            raise NotImplementedError(
+                "hf_to_vllm_mapper.orig_to_new_stacked shard_id "
+                f"{shard_id!r} for {orig_sub!r} is not supported."
+            )
+        grouped.setdefault(new_leaf, []).append((kind, slots, orig_leaf))
+
+    for new_leaf, entries in grouped.items():
+        expected = packed.get(new_leaf) or _DEFAULT_PACKED.get(new_leaf)
+        if expected is None:
+            raise NotImplementedError(
+                f"hf_to_vllm_mapper.orig_to_new_stacked target {new_leaf!r} "
+                "is not covered by packed_modules_mapping."
+            )
+        kinds = {kind for kind, _, _ in entries}
+        all_slots = [idx for _, slots, _ in entries for idx in slots]
+        ordered = tuple(
+            orig for _, _, orig in sorted(entries, key=lambda item: item[1][0])
+        )
+        if (
+            len(kinds) != 1
+            or len(set(all_slots)) != len(all_slots)
+            or set(all_slots) != set(range(len(all_slots)))
+            or ordered != expected
+        ):
+            raise NotImplementedError(
+                f"hf_to_vllm_mapper.orig_to_new_stacked for {new_leaf!r} "
+                f"does not match packed_modules_mapping {expected!r}."
+            )
+
+
+def _make_to_hf_key(
+    model: torch.nn.Module,
+    packed: Mapping[str, tuple[str, ...]] | None = None,
+) -> Callable[[str], str]:
     """Invert vLLM's ``hf_to_vllm_mapper`` prefixes (with VLM fallback)."""
     mapper = getattr(model, "hf_to_vllm_mapper", None)
     for attr in (
@@ -413,13 +498,18 @@ def _make_to_hf_key(model: torch.nn.Module) -> Callable[[str], str]:
         "orig_to_new_suffix",
         "orig_to_new_regex",
         "orig_to_new_renaming",
-        "orig_to_new_stacked",
     ):
         if getattr(mapper, attr, None):
             raise NotImplementedError(
                 f"hf_to_vllm_mapper.{attr} is not supported; "
                 "only orig_to_new_prefix can be inverted safely."
             )
+    stacked = getattr(mapper, "orig_to_new_stacked", None)
+    if stacked:
+        _validate_orig_to_new_stacked(
+            stacked,
+            packed if packed is not None else _collect_packed_mapping(model),
+        )
     prefixes = getattr(mapper, "orig_to_new_prefix", None)
     inv_prefixes: list[tuple[str, str]] = (
         [(new, orig) for orig, new in prefixes.items() if new and new != orig]
@@ -924,8 +1014,8 @@ def generate_manifest_dict(
         model_config = getattr(vllm_config, "model_config", None)
     _check_supported(model, parallel_config, model_config, vllm_config=vllm_config)
     tp, _, ep = _resolve_parallel(model, parallel_config, tp_size, dp_size, ep_size)
-    to_hf = _make_to_hf_key(model)
     packed = _collect_packed_mapping(model)
+    to_hf = _make_to_hf_key(model, packed)
     modules_by_name = dict(model.named_modules())
 
     rules: list[dict[str, Any]] = []

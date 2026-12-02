@@ -678,6 +678,50 @@ def test_fail_closed_model_and_runtime_guards(monkeypatch: pytest.MonkeyPatch) -
         with pytest.raises(NotImplementedError, match=mapper_attr):
             generate_manifest(m_map)
 
+    # Standard orig_to_new_stacked mirroring packed_modules_mapping succeeds
+    # (matches real upstream Qwen2Model / LlamaModel / Qwen3_5Model).
+    m_q2_stacked = Qwen2ForCausalLM(tp_size=2)
+    m_q2_stacked.hf_to_vllm_mapper = SimpleNamespace(
+        orig_to_new_stacked={
+            ".q_proj": (".qkv_proj", "q"),
+            ".k_proj": (".qkv_proj", "k"),
+            ".v_proj": (".qkv_proj", "v"),
+            ".gate_proj": (".gate_up_proj", 0),
+            ".up_proj": (".gate_up_proj", 1),
+        }
+    )
+    _assert_round_trip(
+        generate_manifest(m_q2_stacked, tp_size=2), build_qwen2_hf_weights()
+    )
+
+    m_q35_stacked = Qwen3_5MoeForCausalLM()
+    m_q35_stacked.hf_to_vllm_mapper = SimpleNamespace(
+        orig_to_new_stacked={
+            ".in_proj_qkv": (".in_proj_qkvz", (0, 1, 2)),
+            ".in_proj_z": (".in_proj_qkvz", 3),
+            ".in_proj_b": (".in_proj_ba", 0),
+            ".in_proj_a": (".in_proj_ba", 1),
+        }
+    )
+    assert generate_manifest_dict(m_q35_stacked)["schema_version"] == "weight_mapping"
+
+    # Uncovered, reordered, partial, fan-out, non-contiguous, or multi-segment
+    # orig_to_new_stacked entries still fail closed.
+    for bad_stacked in (
+        {".foo_proj": (".unknown_fused", 0)},
+        {".gate_proj": (".gate_up_proj", 1), ".up_proj": (".gate_up_proj", 0)},
+        {".gate_proj": (".gate_up_proj", 0)},
+        {".gate_proj": (".gate_up_proj", [0, 1])},
+        {".in_proj_qkv": (".in_proj_qkvz", (0, 2)), ".in_proj_z": (".in_proj_qkvz", 1)},
+        {"layers.0.self_attn.q_proj.": ("layers.0.self_attn.qkv_proj.", "q")},
+    ):
+        m_bad_stacked = Qwen3_5MoeForCausalLM()
+        m_bad_stacked.hf_to_vllm_mapper = SimpleNamespace(
+            orig_to_new_stacked=bad_stacked
+        )
+        with pytest.raises(NotImplementedError, match="orig_to_new_stacked"):
+            generate_manifest(m_bad_stacked)
+
     # QKVParallelLinear v_head_size != head_size and output-width mismatch fail fast
     m_vhs = Qwen2ForCausalLM()
     m_vhs.model.layers[0].self_attn.qkv_proj.v_head_size = (
