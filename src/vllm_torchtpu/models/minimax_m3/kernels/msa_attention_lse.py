@@ -2073,19 +2073,19 @@ _WIDE_TILE_MAX_RATIO = {"fp4": 4.0, "8bit": 3.0}
 _UNION_BITS = 1024
 
 
-# Prefill-size calls of one KV head attend page by page (`msa_page_attention`)
-# when a 32-token tile's page union is this many times its tokens' mean pages
-# (`_union_ratio`): a tile then mostly computes masked keys, while a page-major
-# call costs about its pairs / 32 + its pages. Kernel bench (16 heads,
-# 2,048-token calls, dispatch included): page-major 3-14 % faster on every
-# captured served layer of both KV-cache kinds, ratios ~3.1-15 (L3 ... L59 of
-# the c4 capture); on synthetic 4-bit selections even at ~3.9 and tile-major
-# 1.4-1.6x faster at ~1-2 (tokens sharing almost all their pages).
-# "auto" (as above), "on" (every such call) or "off"
-# (`TPU_MINIMAX_M3_MSA_PAGE_MAJOR`).
-PAGE_MAJOR = "auto"
+# Prefill-size calls of one KV head attend page by page (`msa_page_attention`).
+# "on" (every such call), "off", or "auto": page by page when a 32-token
+# tile's page union is `_PAGE_MAJOR_MIN_RATIO` times its tokens' mean pages
+# (`_union_ratio`), else tile by tile. Kernel bench (16 heads, 2,048-token
+# calls): page-major 20-34 % faster on every captured served layer of both
+# KV-cache kinds (ratios ~3.1-15, L3 ... L59 of the c4 capture); on synthetic
+# 4-bit selections tile-major is 1.2x faster at ratio ~1 (tokens sharing
+# almost all their pages), 1.08x at ~1.9, slower from ~2.8; the XLA
+# conditional of "auto" costs 6-18 us per call.
+# (`TPU_MINIMAX_M3_MSA_PAGE_MAJOR`)
+PAGE_MAJOR = "on"
 PAGE_MAJOR_MIN_TOKENS = msa_attention.SMALL_BATCH_TOKENS
-_PAGE_MAJOR_MIN_RATIO = 3.0
+_PAGE_MAJOR_MIN_RATIO = 2.0
 _PAGE_MAJOR_TILE = msa_attention.PREFILL_BLOCK_Q
 # The ratio from every this-many-th tile: the cond waits on it, and every 4th
 # tile made the dispatch cost ~17 us per 2,048-token call, every 8th ~7 us
