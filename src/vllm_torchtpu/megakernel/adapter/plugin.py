@@ -65,6 +65,8 @@ class RunnerProtocol(Protocol):
     _pp_is_first: bool
     _pp_is_last: bool
     _pcp_enabled: bool
+    # False on a runner whose `forward_model` doesn't call `try_forward`.
+    megakernel_forward: bool
 
     def _dp_lockstep_enabled(self) -> bool: ...
 

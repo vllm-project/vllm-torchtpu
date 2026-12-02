@@ -157,6 +157,11 @@ def test_kv_connector_names_share_one_helper() -> None:
         ({"enable_eplb": True}, "eplb_dynamic_unsupported", "eplb_dynamic"),
         ({"supports_mm_inputs": True}, "multimodal_inputs", "multimodal"),
         ({"lora_config": object()}, "lora_enabled", "lora"),
+        (
+            {"return_routed_experts": True},
+            "routed_experts_unsupported",
+            "routed_experts",
+        ),
     ],
 )
 def test_undeclared_feature_is_a_named_decline(
@@ -166,6 +171,17 @@ def test_undeclared_feature_is_a_named_decline(
     res = _check(runner)
     assert res is not None and res.code == code and res.message
     assert _check(runner, features={cap}) is None
+
+
+def test_a_runner_that_never_calls_try_forward_declines_at_startup() -> None:
+    """A runner whose `forward_model` doesn't hand steps to the megakernel
+    (`megakernel_forward=False`, e.g. the Omni AR runner) declines whatever
+    the spec declares, before `create` builds anything."""
+    runner = testing.fake_runner(megakernel_forward=False)
+    res = _check(runner, features=_QWEN_CAPS)
+    assert res is not None and res.code == "runner_forward_unsupported"
+    assert "never reaches the megakernel" in res.message
+    assert _check(testing.fake_runner(), features=_QWEN_CAPS) is None
 
 
 @pytest.mark.parametrize(
