@@ -1731,6 +1731,13 @@ def attend_and_merge(
         hp_out = _head_parallel_attend(
             *hp_args, kv_head_replicas=kv_head_replicas, **common
         )
+    hp_rows = msa_fp4.unrotate_head_major_rows(hp_out)
+    if hp_rows is not None:
+        # TPU_MINIMAX_M3_K29_GLUE "unrot2d": the decode rows go into
+        # token-major rows [T, Hl * D] (o_proj's input layout); the same
+        # bits as below.
+        out = merge_decode_rows_flat(hp_rows, dcp_out.reshape(rows, -1), src_row, cu_d[-1])
+        return out.reshape(hp_out.shape[1], hp_out.shape[0], hp_out.shape[2])
     hp_out = msa_fp4.unrotate_head_major(hp_out)
     num_decode = cu_d[-1]
 
@@ -1748,6 +1755,23 @@ def attend_and_merge(
 
     prefix = jnp.all((p >= num_decode) | (src_row == p))
     return jax.lax.cond(prefix, decode_prefix, scatter, hp_out)
+
+
+def merge_decode_rows_flat(out, dcp_out, src_row, num_decode):
+    """`attend_and_merge`'s decode-row merge on rows ``out [T, W]`` without
+    a ``lax.cond``: one scatter of the ``R`` compacted rows ``dcp_out [R,
+    W]``. When the decode rows are the step's first rows (``src_row == p``
+    for the live ones) row ``p`` takes ``dcp_out[p]`` if live else keeps
+    ``out[p]`` (the in-place update of the cond's first branch); otherwise
+    the live rows go to ``src_row`` and the others are dropped. Same bits
+    as either branch."""
+    num_tokens, rows = out.shape[0], dcp_out.shape[0]
+    p = jnp.arange(rows, dtype=jnp.int32)
+    live = p < num_decode
+    prefix = jnp.all(~live | (src_row == p))
+    head = jnp.where(live[:, None], dcp_out, out[:rows])
+    dest = jnp.where(prefix, p, jnp.where(live, src_row, num_tokens))
+    return out.at[dest].set(jnp.where(prefix, head, dcp_out), mode="drop")
 
 
 def attend_and_merge_indexed(
