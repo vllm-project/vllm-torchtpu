@@ -89,6 +89,37 @@ def test_target_routing_unchanged(monkeypatch, rows):
     assert _route(monkeypatch, target, rows) == _route(monkeypatch, via_env, rows)
 
 
+@pytest.mark.parametrize("rows", ROWS)
+def test_f4_target_only(monkeypatch, rows):
+    """TPU_TP_PALLAS_ALL_REDUCE_RH_F4_MIN_ROWS=256: the target op ("i8f4")
+    takes mode e2m1 on the RH buckets of >= 256 rows that e2m1 tiles, i8 on
+    the other RH buckets, the same non-RH routing; the draft op (built from
+    the env's i8) never takes e2m1 or i8."""
+    monkeypatch.setattr(par.envs, "TPU_TP_PALLAS_ALL_REDUCE_RH_F4_MIN_ROWS", 256,
+                        raising=False)
+    f4_target, draft = _bodies("i8f4")
+    i8_target, _ = _bodies("i8")
+    got = _route(monkeypatch, f4_target, rows)
+    want = _route(monkeypatch, i8_target, rows)
+    if rows >= 256 and par.rh_ar.f4_supported(rows) and ("rh", "i8") in want:
+        assert got == [("rh", "e2m1") if c == ("rh", "i8") else c for c in want], got
+    else:
+        assert got == want, (got, want)
+    d = _route(monkeypatch, draft, rows)
+    assert all(c[1] == "bf16" for c in d if c[0] == "rh"), d
+
+
+def test_f4_takes_the_decode_buckets(monkeypatch):
+    """Positive control: e2m1 at 256 / 384 / 512 rows (the c48 / c64 decode
+    buckets), i8 at 320 / 448 (not multiples of 128)."""
+    monkeypatch.setattr(par.envs, "TPU_TP_PALLAS_ALL_REDUCE_RH_F4_MIN_ROWS", 256,
+                        raising=False)
+    target, _ = _bodies("i8f4")
+    for rows, mode in ((256, "e2m1"), (384, "e2m1"), (512, "e2m1"), (320, "i8"),
+                       (448, "i8"), (192, "i8")):
+        assert ("rh", mode) in _route(monkeypatch, target, rows), rows
+
+
 def test_quantized_detection():
     tab = object()
     assert par.target_ar_quantized((None, 0, 0, 0, 320, None, tab), "bf16")
@@ -98,6 +129,7 @@ def test_quantized_detection():
     assert not par.target_ar_quantized((None, 0, 0, 0, 0, None, tab), "bf16")
     assert par.draft_rh_mode("i8") == "bf16" and par.draft_rh_mode("i8rs") == "bf16"
     assert par.draft_rh_mode("f32") == "f32" and par.draft_rh_mode("bf16") == "bf16"
+    assert par.draft_rh_mode("e2m1") == "bf16" and par.draft_rh_mode("i8f4") == "bf16"
 
 
 @pytest.fixture

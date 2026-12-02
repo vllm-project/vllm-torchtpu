@@ -146,6 +146,7 @@ if TYPE_CHECKING:
     TPU_TP_PALLAS_ALL_REDUCE_RH_MODE: str = "f32"
     TPU_TP_PALLAS_ALL_REDUCE_RH_PARTS: int = 2
     TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS: int = 0
+    TPU_TP_PALLAS_ALL_REDUCE_RH_F4_MIN_ROWS: int = 0
     TPU_MOE_TC_COMBINE: bool = False
     TPU_MOE_PAIR_COMBINE: bool = False
     TPU_MOE_DUAL_LAYOUT_MAX_TOKENS: int = 0
@@ -1433,6 +1434,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # i8, 384 for bf16), ahead of qar_all_reduce
     # (TPU_TP_QAR_MIN_TOKENS keeps every other bucket from its minimum).
     # 0 (default) = the byte cap only.
+    # With TPU_TP_PALLAS_ALL_REDUCE_RH_MODE=i8: the target's RH all-reduces of
+    # at least this many rows (a multiple of 128) send fp4 e2m1 codes with
+    # bf16 scales per (8 rows, lane) (`tp_all_reduce_rh` mode e2m1, ~0.71x
+    # the int8 ICI bytes, ~10% rel L2 a call). The draft never takes it.
+    # 0 = off.
+    "TPU_TP_PALLAS_ALL_REDUCE_RH_F4_MIN_ROWS": env_int(
+        "TPU_TP_PALLAS_ALL_REDUCE_RH_F4_MIN_ROWS", 0
+    ),
     "TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS": env_int(
         "TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS", 0
     ),
