@@ -784,8 +784,10 @@ class TpuPlatform(Platform):
     _NOT_FORWARDED_ENV_VARS = frozenset(
         {
             # The host's own topology, identity, hardware and install (device
-            # plugins, GKE, the launcher).
+            # plugins, GKE, LeaderWorkerSet, the launcher).
             "DEBUG_TPU_LOCAL_RANK_OFFSET",
+            "LWS_LEADER_ADDRESS",
+            "LWS_WORKER_INDEX",
             "TPU_ACCELERATOR_TYPE",
             "TPU_CHIPS_PER_HOST_BOUNDS",
             "TPU_HOST_BOUNDS",
@@ -793,6 +795,7 @@ class TpuPlatform(Platform):
             "TPU_LOCAL_RANK_OFFSET",
             "TPU_NAME",
             "TPU_RAIDEN_ADVERTISE_HOST",
+            "TPU_VISIBLE_DEVICE_PATHS",
             "TPU_WORKER_ID",
             # Computed by this package in each process: ranks, rendezvous,
             # topology, chip binding.

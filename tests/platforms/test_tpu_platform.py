@@ -1597,8 +1597,8 @@ class TestForwardKnobsToRayDpActors:
             "VLLM_TPU_DEVICE_ORDER",
         }
         pattern = re.compile(
-            r"RANK|PORT|ADDR|HOST|NODE|WORKER_ID|VISIBLE|BOUNDS|TOPOLOGY|"
-            r"_NAME$|ACCELERATOR|DEVICE_ORDER|ENGINE_ID|SLICEBUILDER|NUM_HOSTS"
+            r"RANK|PORT|ADDR|HOST|NODE|WORKER_(ID|INDEX)|VISIBLE|BOUNDS|TOPOLOGY|"
+            r"_NAME$|ACCELERATOR|DEVICE_ORDER|ENGINE_ID|SLICEBUILDER|NUM_HOSTS|^LWS_"
         )
         unreviewed = sorted(
             name
