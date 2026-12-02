@@ -118,6 +118,8 @@ def _jax_body(n, statics):
         nw = norm_w.astype(jnp.float32) + (1.0 if plus_one else 0.0)
         # is_padding is the step's whole mask buffer (`_padding`): its rows here.
         valid = jnp.logical_not(is_padding.reshape(-1)[:x_attn.shape[0]])
+        # bd2 (TPU_MOE_TP_DENSE_FP4_BD2) is not binding here: Kernel A picks its expert body by shape
+        # (kernel.mega_moe auto_bd2), both bodies giving the same bits.
         return mega_moe(x_attn, residual, nw, gate_w, bias, gu_w, gu_s, dn_w, dn_s, tpd_w, tpd_s, rank,
                         valid, n=n, topk=topk, routed_scale=routed_scale,
                         eps=eps, bd2=bd2, gate_ek=gate_ek)

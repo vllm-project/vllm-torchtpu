@@ -99,7 +99,7 @@ def _rh_spec(min_rows=8, mode="bf16"):
     return (rh.layout_table(devs), mode, 2, min_rows)
 
 
-def _run(t, wts, *, bd2=False, mask=None, mutate=None, seed=1, rh_spec=None, hier_spec=None):
+def _run(t, wts, *, bd2=False, mask=None, mutate=None, seed=1, rh_spec=None, hier_spec=None, mk_kw=None):
     mesh = Mesh(np.array(jax.devices()[:N]), ("x",))
     rng = np.random.default_rng(seed)
     xa = jnp.asarray(rng.standard_normal((N, t, H)) * 0.3, BF16)
@@ -121,7 +121,7 @@ def _run(t, wts, *, bd2=False, mask=None, mutate=None, seed=1, rh_spec=None, hie
         f = jax.shard_map(body, mesh=mesh, in_specs=tuple(specs), out_specs=(P("x"),) * 6, check_vma=False)
         return [np.asarray(a.astype(F32)) for a in jax.jit(f)(xa, res, ranks, m, *[wts[nm] for nm in names])]
 
-    got = per_rank(mk.mega_moe, mutate=mutate)
+    got = per_rank(mk.mega_moe, mutate=mutate, **(mk_kw or {}))
     want = per_rank(ref.moe_block, rh=rh_spec, hier=hier_spec)
     return got, want
 
@@ -178,9 +178,9 @@ def test_matches_unfused(t):
         assert rec["routed"]["ndiff"] == 0
 
 
-@pytest.mark.parametrize("t", [16, 48])
+@pytest.mark.parametrize("t", [16, 40, 48])
 def test_bd2_matches_unfused_bd2(t):
-    got, want = _run(t, _weights(seed=2), bd2=True)
+    got, want = _run(t, _weights(seed=2), bd2=True, mk_kw=dict(auto_bd2=False))
     rec = _report(got, want)
     assert rec["residual"]["ndiff"] == 0 and rec["ids_equal"]
     assert rec["out"]["rel_l2"] < 2e-2
@@ -235,7 +235,7 @@ def test_matches_c16_hier_all_reduce():
     assert rec["out"]["rel_l2"] < 2e-2
 
 
-@pytest.mark.parametrize("t", [8, 48])
+@pytest.mark.parametrize("t", [8, 40, 48])
 @pytest.mark.parametrize("mutate", ["tie_high", "no_scale", "no_mask", "shared_off", "gcol_stale"])
 def test_mutation_is_caught(mutate, t):
     tie = mutate == "tie_high"
@@ -249,6 +249,21 @@ def test_mutation_is_caught(mutate, t):
     assert caught, rec
 
 
+def test_body_choice_is_bitwise():
+    """auto_bd2 takes the bd2 body at 40 rows: the same bits as the forced single-block body (and as the forced
+    bd2 body). Interpret mode only shows this where the CPU dot sums the zero half in the same order; at 48 rows
+    the forced bd2 body differs from the single-block one on CPU (routed stage), so 48 rows (auto = single-block)
+    rest on the TPU check in the microbench (new_vs_old)."""
+    t = 40
+    assert mk.padded_rows(t) >= mk.AUTO_BD2_MIN_ROWS and mk.padded_rows(t) % mk.ROW_PACK != 0
+    wts = _weights(seed=8)
+    base, _ = _run(t, wts, mk_kw=dict(auto_bd2=False))
+    for bd2, kw in ((False, dict()), (True, dict(auto_bd2=False))):
+        got, _ = _run(t, wts, bd2=bd2, mk_kw=kw)
+        for a, b, name in zip(got, base, STAGES):
+            assert np.array_equal(a, b), (kw, name)
+
+
 def test_c16_rows_supported_and_fit_vmem():
     """The c16 decode buckets up to 48 rows are in range at the served MiniMax-M3.1-Flash TP8 shapes
     (H=6144, E=128, Fs=Is=384) and fit VMEM with the kernel's 12 MiB headroom under its 60 MiB cap."""
@@ -258,5 +273,9 @@ def test_c16_rows_supported_and_fit_vmem():
     for t in (4, 8, 24, 40, 48):
         assert mk.supported(t, h, n)
         for bd2 in (False, True):
-            assert mk.vmem_bytes(mk.padded_rows(t), h, e, n, is2, rows, srows, f2, 3, bd2) + (12 << 20) <= 60 << 20
+            used = mk.vmem_bytes(mk.padded_rows(t), h, e, n, is2, rows, srows, f2, 3, bd2)
+            scoped = mk.vmem_bytes(mk.padded_rows(t), h, e, n, is2, rows, srows, f2, 3, bd2, weights=False)
+            assert used + (12 << 20) <= 60 << 20
+            # The 9.75 MiB of router / shared-expert weight operands sit outside the scoped limit.
+            assert used - scoped == 128 * h * 4 + h * is2 + is2 // 2 * h
     assert not mk.supported(49, h, n)
