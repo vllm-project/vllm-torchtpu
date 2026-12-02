@@ -88,6 +88,35 @@ into `vllm_config`, as `_TPUQwen2Config` does, and the model code reads it from
 `ModelRegistry.register_model`, has no effect in the process that loads the
 model.
 
+## Shared features
+
+Some optional behaviour lives in shared code that runs before, or without, the
+model directory's own code: the API server's renderer, the engine core's
+scheduler, the worker's warmup. Such a feature is a field of
+`vllm_torchtpu.model_features.SharedFeatures`, off by default, and a model
+directory turns it on for its configs through `shared_features(vllm_config)`, an
+optional function next to `register()` in the package `__init__.py`. It keys off
+the architectures the directory registers itself:
+
+```python
+_ARCHITECTURES = frozenset({"MyModelForCausalLM"})
+
+
+def shared_features(vllm_config) -> dict:
+    if _ARCHITECTURES.isdisjoint(vllm_config.model_config.architectures):
+        return {}
+    return {"some_feature": True}
+```
+
+`vllm_torchtpu.model_features.configure(vllm_config)` calls it once per process,
+with that process's own `VllmConfig`, before the process's lifecycle patches run
+(platform activation, engine core start, worker init), and builds
+`SharedFeatures` from the answers: an unknown feature name or a value of the
+wrong type raises. Shared code reads `model_features.current().<feature>`.
+`shared_features` has the same import rules as `register()`, and returns `{}`
+for a config that is not its model. Tuning values are feature values, not new
+environment variables or `additional_config` keys.
+
 ## Order and overrides
 
 Model directories run after `register_models()`, in `MODEL_DIRECTORIES` order. A
