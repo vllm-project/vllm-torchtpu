@@ -327,14 +327,17 @@ def test_disabled_towers_are_placeholders_whose_weights_are_skipped(
         omni.precompile_audio_encoder(max_step_tokens=64)
 
 
+@pytest.mark.parametrize("vision_dp", [False, True], ids=["tp_vision", "dp_vision"])
 @pytest.mark.parametrize("audio", [0, 1], ids=["text_only", "audio_only"])
-def test_replay_is_not_built_when_vision_is_disabled(build_omni, audio):
+def test_replay_is_not_built_when_vision_is_disabled(build_omni, audio, vision_dp):
     """Encoder replay serves images only; with images and video disabled its
-    manager would warm a placeholder tower."""
+    manager would warm a placeholder tower, and data-parallel vision encoding
+    (--mm-encoder-tp-mode data) is no reason to refuse startup."""
     from vllm_torchtpu.runner.mm_encoder_manager import maybe_create_mm_encoder_manager
 
     config = _omni_vllm_config(image=0, video=0, audio=audio, cudagraph_mm_encoder=True)
     omni = build_omni(config)
+    omni._use_vision_dp = vision_dp
 
     assert maybe_create_mm_encoder_manager(config, torch.device("cpu"), omni) is None
 

@@ -236,6 +236,8 @@ class MuseSparkForConditionalGeneration(
 
         self._vision_num_heads = vision_config.num_attention_heads
         self._use_vision_dp = is_vit_use_data_parallel(self._vision_num_heads)
+        # Encoder replay serves images only.
+        self._replays_images = mm_config.get_limit_per_prompt("image") > 0
         self._vision_forward_patches = envs.MM_ENCODER_FRAME_CHUNK_PATCH_SIZE
 
     def _process_image_input(

@@ -54,6 +54,7 @@ class MuseVisionReplayMixin(SupportsEncoderCudaGraph):
     model: "_MuseModelComponents"
     config: "MuseSparkTextConfig"
     _use_vision_dp: bool
+    _replays_images: bool
     _vision_num_heads: int
     _max_image_tokens: int
 
@@ -70,7 +71,9 @@ class MuseVisionReplayMixin(SupportsEncoderCudaGraph):
         def _project_vision(self, h_vision: torch.Tensor) -> torch.Tensor: ...
 
     def get_encoder_cudagraph_config(self):
-        if self._use_vision_dp:
+        # With images disabled the runner builds no replay manager, so the
+        # vision encoder's parallel mode does not matter.
+        if self._use_vision_dp and self._replays_images:
             # vLLM also picks data-parallel encoding when the heads do not split.
             raise ValueError(
                 "Muse Spark image encoder replay (cudagraph_mm_encoder) needs the "
