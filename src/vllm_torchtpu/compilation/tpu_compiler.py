@@ -353,7 +353,7 @@ _RUNTIME_CACHE_KEY_EXCLUDED_PATHS = (
 # model directory with `register_compile_cache_key` (below), which also adds
 # the model's own settings.
 _MODEL_KERNELS_ROOT = "vllm_torchtpu/models"
-_MODEL_CACHE_KEY_DIRNAMES = ("kernels", "ops")
+_MODEL_CACHE_KEY_DIRNAMES = ("kernels", "ops", "sample")
 
 
 def _model_cache_key_relpaths(repo_root: Path) -> list[str]:

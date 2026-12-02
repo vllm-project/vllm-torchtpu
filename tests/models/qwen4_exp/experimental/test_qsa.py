@@ -299,6 +299,11 @@ def test_model_cache_binding_reaches_real_custom_op_schema(dtype, monkeypatch):
         lambda self: None,
         raising=False,
     )
+    monkeypatch.setattr(
+        "vllm_torchtpu.layers.adapter.rotary_embedding.TpuRotaryEmbedding._on_table_cache_init",
+        lambda self: None,
+        raising=False,
+    )
     with torch.device("cpu"), FakeTensorMode():
         model = Qwen4ExpQSA(
             config=attention_config(),

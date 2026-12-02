@@ -103,7 +103,7 @@ def patch_zero_schedule_diag() -> None:
             )
         return out
 
-    schedule._tpu_zero_diag = True
+    schedule._tpu_zero_diag = True  # pyrefly: ignore[missing-attribute]
     Scheduler.schedule = schedule
     Scheduler.update_from_output = update_from_output
     logger.info("Zero-schedule streak diagnostic on")

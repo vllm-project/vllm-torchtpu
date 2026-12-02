@@ -86,6 +86,7 @@ import inspect
 import textwrap
 from collections import defaultdict
 from operator import attrgetter, is_, itemgetter
+from typing import Any
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.logger import init_logger
@@ -274,7 +275,7 @@ def _canon_value(value):
 def _canon(manager, request_id, names):
     """The request's state in one manager, block ids left out."""
     blocks = manager.req_to_blocks.get(request_id)
-    out = [
+    out: list[Any] = [
         type(manager),
         None if blocks is None else list(map(_IS_NULL, blocks)),
     ]
@@ -302,7 +303,7 @@ class _Plan:
         managers = coordinator.single_type_managers
         self.n = len(managers)
         self.groups = groups  # [(leader_idx, [follower_idx, ...])]
-        role = [None] * self.n
+        role: list[tuple[int, bool] | None] = [None] * self.n
         for g, (leader, followers) in enumerate(groups):
             role[leader] = (g, True)
             for f in followers:
@@ -311,7 +312,7 @@ class _Plan:
         # kind 0 = plain manager, 1 = leader, 2 = lone follower. A leader
         # whose followers come right after it carries them as a block
         # (a tuple of (idx, manager) plus their index range).
-        units = []
+        units: list[tuple[int, int, int, Any, tuple[tuple[int, Any], ...] | None]] = []
         i = 0
         while i < self.n:
             r = role[i]
@@ -418,7 +419,7 @@ class _Plan:
         initial value), _FILL_SAME (the leader's result) or _FILL_EMPTY (a
         new empty list).
         """
-        res = [None] * self.n
+        res: list[Any] = [None] * self.n
         skip = None
         for kind, g, i, manager, block in self.units:
             if kind == 0:

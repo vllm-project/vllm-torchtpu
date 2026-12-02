@@ -33,7 +33,7 @@ from vllm_torchtpu.runner.utils import (
     RAIDEN_TELEMETRY_BACKENDS_CONFIG_KEY,
     VOCAB_PARALLEL_SAMPLING_KEY,
 )
-from vllm_torchtpu.worker import cpu_pinning
+from vllm_torchtpu.worker import cpu_pinning, kv_budget_pin
 
 KEY = PHASED_PROFILER_DECODE_ONLY_KV_LEN_THRESHOLD_KEY
 PREFILL_KEY = PHASED_PROFILER_PREFILL_ONLY_KV_LEN_THRESHOLD_KEY
@@ -190,13 +190,14 @@ def test_ignored_keys_match_the_keys_the_runner_reads():
         RAIDEN_TELEMETRY_KEY,
         SAMPLING_KEY,
         cpu_pinning.KEY,
+        kv_budget_pin.KEY,
     } == HASH_IGNORED_ADDITIONAL_CONFIG_KEYS
 
 
-def test_cpu_pinning_setting_reuses_compile_cache(patched_compute_hash):
-    baseline = patched_compute_hash(_StubVllmConfig())
+def test_cpu_pinning_setting_reuses_compile_cache(patched_compile_factors):
+    baseline = patched_compile_factors(_StubVllmConfig())
     pinned = _StubVllmConfig({cpu_pinning.KEY: True})
-    assert patched_compute_hash(pinned) == baseline
+    assert patched_compile_factors(pinned) == baseline
 
 
 def test_vocab_parallel_sampling_setting_reuses_compile_cache(patched_compile_factors):
