@@ -1317,9 +1317,13 @@ def test_async_draft_seed_precompile_is_off_without_the_region():
     proposer._precompile_async_draft_seed()
 
 
-def _shadow_proposer(every):
+def _shadow_proposer(monkeypatch, every):
+    """A region-on proposer whose shadow interval comes from the env var, read
+    in __init__ as in serving."""
+    monkeypatch.setenv("VLLM_TPU_ASYNC_DRAFT_SEED_REGION", "1")
+    monkeypatch.setenv("VLLM_TPU_ASYNC_DRAFT_SEED_SHADOW_EVERY", str(every))
     proposer = _async_seed_proposer([f"r{i}" for i in range(24)], torch.device("cpu"))
-    proposer._async_seed_shadow_every = every
+    assert proposer._async_seed_shadow_every == every
     return proposer
 
 
@@ -1367,21 +1371,26 @@ def _logged(mock_method):
     return [c.args[0] % c.args[1:] for c in mock_method.call_args_list]
 
 
-@pytest.mark.parametrize("every", [1, 3])
-def test_async_seed_shadow_checks_every_n_with_zero_mismatches(every):
+@pytest.mark.parametrize("every, widths", [(1, (8, 16, 24)), (3, (8,))])
+def test_async_seed_shadow_checks_every_n_with_zero_mismatches(
+    monkeypatch, every, widths
+):
     """With the shadow on, every N-th region call is checked against the eager
-    body, across all three width buckets, and a correct region reports zero
-    mismatches."""
-    proposer = _shadow_proposer(every)
+    body (calls N, 2N, ...), and a correct region reports zero mismatches. At
+    N = 3 the 32 calls of width 8 are not a multiple of 3, so a check on calls
+    1, 4, 7, ... (11 checks) would not pass for calls 3, 6, ... (10)."""
+    proposer = _shadow_proposer(monkeypatch, every)
     proposer._async_draft_seed = lambda *args: _async_draft_seed_body(*args)
     with (
         mock.patch.object(eagle3_mod.logger, "info") as info,
         mock.patch.object(eagle3_mod.logger, "warning") as warning,
     ):
-        calls = _run_seed_cases(proposer)
+        calls = _run_seed_cases(proposer, widths=widths)
+    assert calls % every == (0 if every == 1 else 2)
+    assert proposer._async_seed_shadow_calls == calls
     assert proposer._async_seed_shadow_checks == calls // every
     assert proposer._async_seed_shadow_mismatches == 0
-    assert set(proposer._async_seed_shadow_by_width) == {8, 16, 24}
+    assert set(proposer._async_seed_shadow_by_width) == set(widths)
     assert sum(proposer._async_seed_shadow_by_width.values()) == calls // every
     assert any(
         m.startswith("async draft seed shadow: checks 1, mismatches 0")
@@ -1390,16 +1399,20 @@ def test_async_seed_shadow_checks_every_n_with_zero_mismatches(every):
     assert not [m for m in _logged(warning) if "MISMATCH" in m]
 
 
-def test_async_seed_shadow_detects_a_perturbed_region():
-    """Positive control: a region whose draft input ids differ in one row is
-    reported as a mismatch on every check, with the differing row."""
-    proposer = _shadow_proposer(1)
+@pytest.mark.parametrize(
+    "output", ["draft_input_ids", "last_token_indices", "num_rejected"]
+)
+def test_async_seed_shadow_detects_a_perturbed_region(monkeypatch, output):
+    """Positive control: a region whose output differs in one row (each of the
+    three outputs in turn) is reported as a mismatch on every check, with the
+    differing row."""
+    proposer = _shadow_proposer(monkeypatch, 1)
+    index = ("draft_input_ids", "last_token_indices", "num_rejected").index(output)
 
     def bad_region(*args):
-        ids, lti, rej = _async_draft_seed_body(*args)
-        ids = ids.clone()
-        ids[5] += 1
-        return ids, lti, rej
+        outs = [t.clone() for t in _async_draft_seed_body(*args)]
+        outs[index][5] += 1
+        return tuple(outs)
 
     proposer._async_draft_seed = bad_region
     with mock.patch.object(eagle3_mod.logger, "warning") as warning:
@@ -1408,11 +1421,29 @@ def test_async_seed_shadow_detects_a_perturbed_region():
     assert proposer._async_seed_shadow_mismatches == calls
     msgs = [m for m in _logged(warning) if "async draft seed shadow MISMATCH" in m]
     assert len(msgs) == calls
-    assert "first differing rows of draft_input_ids: [5]" in msgs[0], msgs[0]
+    assert f"first differing rows of {output}: [5]" in msgs[0], msgs[0]
 
 
-@pytest.mark.parametrize("every", [0, 1])
-def test_async_seed_call_site_compiles_fullgraph_static_with_shadow(every):
+def test_async_seed_shadow_warns_without_the_region(monkeypatch):
+    """Setting the shadow interval without the region flag checks nothing, so
+    the proposer says so at startup instead of letting the run look clean."""
+    monkeypatch.delenv("VLLM_TPU_ASYNC_DRAFT_SEED_REGION", raising=False)
+    monkeypatch.setenv("VLLM_TPU_ASYNC_DRAFT_SEED_SHADOW_EVERY", "10")
+    with mock.patch.object(eagle3_mod.logger, "warning") as warning:
+        _make_proposer(draft_tp=1, method="mtp")
+    msgs = _logged(warning)
+    assert any(
+        "VLLM_TPU_ASYNC_DRAFT_SEED_SHADOW_EVERY=10 has no effect" in m
+        and "VLLM_TPU_ASYNC_DRAFT_SEED_REGION=1" in m
+        for m in msgs
+    ), msgs
+    monkeypatch.setenv("VLLM_TPU_ASYNC_DRAFT_SEED_REGION", "1")
+    with mock.patch.object(eagle3_mod.logger, "warning") as warning:
+        _make_proposer(draft_tp=1, method="mtp")
+    assert not [m for m in _logged(warning) if "has no effect" in m]
+
+
+def test_async_seed_call_site_compiles_fullgraph_static_with_shadow(monkeypatch):
     """With the shadow on, the call site still compiles fullgraph with static
     shapes, and the shadow adds no compiled graph.
 
@@ -1420,7 +1451,7 @@ def test_async_seed_call_site_compiles_fullgraph_static_with_shadow(every):
     served: torch.compile(fullgraph=True, dynamic=False) behind
     _static_shape_args, on a CPU recording backend. chunk.input_ids and
     next_tokens are marked dynamic on dim 0. It runs once with the shadow off
-    (0) and once on, checking every call (1).
+    and once on, checking every call.
 
     Checks:
     - every compiled graph has only concrete int input shapes;
@@ -1430,7 +1461,7 @@ def test_async_seed_call_site_compiles_fullgraph_static_with_shadow(every):
     """
     orig = Eagle3Proposer._async_draft_seed.__wrapped__._torchdynamo_orig_callable
     graphs = {}
-    for mode in (0, every):
+    for mode in (0, 1):
         torch._dynamo.reset()
         seen = []
         compiled = _static_shape_args(
@@ -1438,7 +1469,7 @@ def test_async_seed_call_site_compiles_fullgraph_static_with_shadow(every):
                 orig, backend=_recording_backend(seen), fullgraph=True, dynamic=False
             )
         )
-        proposer = _shadow_proposer(mode)
+        proposer = _shadow_proposer(monkeypatch, mode)
         proposer._async_draft_seed = functools.partial(compiled, proposer)
         req_ids = [f"r{i}" for i in range(24)]
         n = 0
@@ -1456,7 +1487,7 @@ def test_async_seed_call_site_compiles_fullgraph_static_with_shadow(every):
         if mode:
             assert proposer._async_seed_shadow_checks == n
             assert proposer._async_seed_shadow_mismatches == 0
-    assert graphs[every] == graphs[0], graphs
+    assert graphs[1] == graphs[0], graphs
     torch._dynamo.reset()
 
 
