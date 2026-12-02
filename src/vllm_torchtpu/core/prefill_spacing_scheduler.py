@@ -58,7 +58,7 @@ warmest-first admission, each step this scheduler:
   With ``VLLM_TPU_PREFILL_TPOT_PROJECT_MEAN`` the tokens left are projected at
   the mean step time over all steps, prefill steps included, so a request
   with many steps left, which will also ride later chunks, is not protected
-  as if it would only decode;
+  as if it would only decode (the slack it gives also sizes the priced bins);
 * with ``VLLM_TPU_PREFILL_SPACING_SLACK_HORIZON`` set, pays the decode-only
   debt only while a request the TPOT target protects has less slack than that
   many long-chunk step prices, and forgives it otherwise.
