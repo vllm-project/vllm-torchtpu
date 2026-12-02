@@ -33,7 +33,7 @@ With TPU_TP_PAIR_REDUCE_SCATTER_MIN_BYTES, the TP group's dim-0 reduce-scatters
 of 2-D bf16 tensors take a second op the same way: tensors of at least that
 many bytes whose shape the chip-pairs-first reduce-scatter takes
 (kernels/collectives/pair_reduce_scatter.py) run it, the rest a psum_scatter
-over the mesh.
+over the mesh (`psum_scatter_rows`).
 """
 
 import dataclasses
@@ -147,9 +147,24 @@ def reduce_scatter_body(n: int, min_bytes: int, axis: str, table, wire: str):
         chunk = pair_reduce_scatter.chunk_rows(rows, hidden, n, wire)
         if chunk is not None and x.size * x.dtype.itemsize >= min_bytes:
             return pair_reduce_scatter.reduce_scatter(x, rank, table, chunk, wire)
-        return lax.psum_scatter(x, axis, scatter_dimension=0, tiled=True)
+        return psum_scatter_rows(x, axis, n)
 
     return body
+
+
+def psum_scatter_rows(x: jax.Array, axis: str, n: int) -> jax.Array:
+    """psum_scatter of x's n row blocks. A block that does not start on a
+    sublane tile (bf16: 16 rows) is scattered as the major dim of the
+    [n, block, hidden] view: on the flat rows XLA lowers such a scatter as an
+    all-reduce of all of x and a slice, twice the bytes on the links."""
+    rows, hidden = x.shape
+    block = rows // n
+    if block % (32 // x.dtype.itemsize) == 0:
+        return lax.psum_scatter(x, axis, scatter_dimension=0, tiled=True)
+    view = x.reshape(n, block, hidden)
+    return lax.psum_scatter(view, axis, scatter_dimension=0, tiled=True).reshape(
+        block, hidden
+    )
 
 
 def _make_rs_op(mesh, min_bytes: int, table, wire: str):
