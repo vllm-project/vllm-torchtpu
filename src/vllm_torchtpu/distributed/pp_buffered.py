@@ -95,6 +95,7 @@ from vllm.sequence import IntermediateTensors
 from vllm_torchtpu.distributed.pp_engine import buffered_extra_steps
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.tracing.annotation import TraceAnnotation
+from vllm_torchtpu.utils import record_tpu_event
 
 logger = init_logger(__name__)
 
@@ -133,15 +134,6 @@ def _flush(tensors: tuple[torch.Tensor, ...]) -> None:
     from torch_tpu._internal.sync import sync
 
     sync.synchronize(list(tensors), wait=False)
-
-
-def _fence() -> torch.Event:
-    """Records a device event for all work submitted so far."""
-    from torch.tpu import Event
-
-    event = Event()
-    event.record()
-    return event
 
 
 def buffered_receives_posted(stages: int, depth: int, carried: int = 1) -> int:
@@ -563,7 +555,7 @@ class PPBuffered:
         if self.rank == self.last:
             # The send thread only waits for the forward to complete, which
             # frees the receives it read.
-            self._queue_send(self._current, (), _fence())
+            self._queue_send(self._current, (), record_tpu_event())
             return
         assert tensors is not None
         missing = [key for key in self.carried if key not in tensors]
@@ -589,7 +581,7 @@ class PPBuffered:
                 f"rows hands on {wrong}"
             )
         _flush(outgoing)
-        self._queue_send(self._current, outgoing, _fence())
+        self._queue_send(self._current, outgoing, record_tpu_event())
 
     def _queue_send(
         self, transfer: int, outgoing: tuple[torch.Tensor, ...], fence: torch.Event

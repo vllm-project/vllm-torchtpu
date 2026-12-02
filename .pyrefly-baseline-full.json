@@ -931,11 +931,6 @@
       "concise_description": "Object of class `FunctionType` has no attribute `_tpu_qwen3_vl_vision_transformer_patch`"
     },
     {
-      "path": "src/vllm_torchtpu/offload/raiden_connector.py",
-      "name": "missing-attribute",
-      "concise_description": "No attribute `tpu` in module `torch`"
-    },
-    {
       "path": "src/vllm_torchtpu/offload/raiden_store.py",
       "name": "missing-attribute",
       "concise_description": "Class `AttentionBackend` has no class attribute `get_kv_cache_shape`"
