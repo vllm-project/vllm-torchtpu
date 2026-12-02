@@ -570,6 +570,8 @@ def fused_moe_ep(
     router_logits: torch.Tensor,
     score_bias: torch.Tensor | None = None,
     hash_ids: torch.Tensor | None = None,
+    *,
+    is_sequence_parallel: bool = False,
 ) -> torch.Tensor:
     """Run one MoE layer through the fused EP kernel.
 
@@ -602,7 +604,9 @@ def fused_moe_ep(
         router_logits, score_bias, hash_ids
     )
     if envs.TPU_MOE_SKIP_PADDED_TOKENS:
-        router_logits = token_padding.mask_router_logits_for_padding(router_logits)
+        router_logits = token_padding.mask_router_logits_for_padding(
+            router_logits, is_sequence_parallel
+        )
     extra = tuple(t for t in (score_bias, hash_ids) if t is not None)
     return op(hidden_states, w1, w2, *scales, router_logits, _RANK_BUFFER, *extra)
 

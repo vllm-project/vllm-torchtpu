@@ -6612,10 +6612,20 @@ class TPUModelRunner(GPUModelRunner):
                 max_padded_tokens = max(
                     max_padded_tokens, self.max_num_reqs * self.drafter.block_size
                 )
+            sequence_parallel = {}
+            if self.vllm_config.parallel_config.use_sequence_parallel_moe:
+                from vllm.distributed.parallel_state import get_tp_group
+
+                tp_group = get_tp_group()
+                sequence_parallel = dict(
+                    sequence_parallel_rank=int(tp_group.rank_in_group),
+                    sequence_parallel_size=int(tp_group.world_size),
+                )
             self._token_padding_state = token_padding.TokenPaddingState.create(
                 max_padded_tokens,
                 self.device,
                 track_valid_tokens=self._bf16_moe_skip_policy.enabled,
+                **sequence_parallel,
             )
             token_padding.set_padding_state(self._token_padding_state)
 
