@@ -350,6 +350,14 @@ class Qwen4ExpRaidenConnector(TPURaidenConnector):
             hit = int(getattr(request, "num_cached_tokens", 0) or 0)
         draft_hits = getattr(self, "_producer_draft_hits", None)
         draft = draft_hits.pop(request.request_id, 0) if draft_hits is not None else 0
+        if draft > 0:
+            # q38 FIX-H: a dropped draft window lowers the request's own Dp after
+            # update_state_after_alloc recorded it (producer_draft_cache.drop_draft_window).
+            from vllm_torchtpu.core.producer_draft_cache import REQUEST_ATTR
+
+            measured = getattr(request, REQUEST_ATTR, None)
+            if measured is not None:
+                draft = min(draft, int(measured))
         num_tokens = params.get("num_tokens") if isinstance(params, dict) else None
         if type(num_tokens) is int and hit > 0:
             from .pd_staging import PRODUCER_DRAFT_HIT_PARAM, PRODUCER_HIT_PARAM

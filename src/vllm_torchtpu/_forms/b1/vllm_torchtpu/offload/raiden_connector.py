@@ -106,6 +106,17 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
+# q38 FIX-H (DKVE-FIXH-1, 2026-12-01): vLLM v0.31.0 rejects block-level load
+# failures (KVConnectorOutput.invalid_block_ids) for a model with more than one
+# KV cache group: Scheduler._handle_invalid_blocks raises and the engine dies
+# (T38l eon prefill, vllm scheduler.py:3291). Where vLLM has the request-level
+# field, a failed host-tier load of such a model goes back per request
+# (failed_recving: vLLM ends the request under kv_load_failure_policy "fail",
+# recomputes it under "recompute") and its block ids are not reported.
+_REQUEST_LEVEL_LOAD_FAILURES = "failed_recving" in getattr(
+    KVConnectorOutput, "__dataclass_fields__", {}
+)
+
 
 def _enqueue_pool_writes(pool_tensors: list[torch.Tensor]) -> None:
     """Asynchronously dispatches graph execution for KV pool buffers without blocking.
@@ -161,6 +172,9 @@ class RaidenOffloadingConnectorMetadata(OffloadingConnectorMetadata):
     finished_load_jobs: dict[int, str] = field(default_factory=dict)
     # Destination device blocks of failed loads, reported for scheduler recompute.
     failed_load_device_block_ids: list[int] = field(default_factory=list)
+    # q38 FIX-H: the requests of those failed loads, reported request-level
+    # (failed_recving) on a multi-group model.
+    failed_load_req_ids: list[str] = field(default_factory=list)
     # Tier check mode (offload/tier_check.py): (class, key, block) of entries
     # saved and of keys restored, for every worker to hash before the forward.
     tier_check_stores: list[tuple[str, bytes, int]] = field(default_factory=list)
@@ -1011,6 +1025,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         finished_store_ids: list[int] = []
         finished_loads: dict[int, str] = {}
         failed_load_block_ids: list[int] = []
+        failed_load_req_ids: list[str] = []
         drained: list = []
 
         def submit_loads() -> None:
@@ -1091,7 +1106,10 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             else:
                 assert finished_job.req_id is not None
                 finished_loads[finished_job.job_id] = finished_job.req_id
-                failed_load_block_ids.extend(finished_job.failed_device_block_ids)
+                failed_blocks = self._q38_failed_load_blocks(finished_job)
+                failed_load_block_ids.extend(failed_blocks)
+                if failed_blocks:
+                    failed_load_req_ids.append(finished_job.req_id)
                 self.telemetry["loads_done"] += 1
                 self.telemetry["failed_load_blocks"] += len(
                     finished_job.failed_device_block_ids
@@ -1115,6 +1133,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             finished_store_job_ids=finished_store_ids,
             finished_load_jobs=finished_loads,
             failed_load_device_block_ids=failed_load_block_ids,
+            failed_load_req_ids=failed_load_req_ids,
             tier_check_stores=check_stores,
             tier_check_loads=check_loads,
         )
@@ -1136,6 +1155,44 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 block = -1
             out.append((name, key, block))
         return out
+
+    # q38 FIX-H: a failed host-tier load is logged (the first 20, then every
+    # 100th) with cumulative counts; the telemetry line keeps its keys.
+    _Q38_FAIL_LOG_FIRST = 20
+    _Q38_FAIL_LOG_EVERY = 100
+
+    def _q38_failed_load_blocks(self, finished_job) -> list[int]:
+        """q38 FIX-H: the destination blocks of a finished load job that
+        failed (empty for a success), counted and logged here. The worker
+        reports them with the request: per request (failed_recving) on a
+        multi-group model, as block ids otherwise."""
+        failed = list(finished_job.failed_device_block_ids)
+        # q38 FIX-H2: fix E's hook (core.producer_draft_cache, stage 2) sees every
+        # finished load; it diverts a failure confined to the draft window.
+        hook = self.__dict__.get("_q38_draft_failure_hook")
+        diverted = bool(hook(self, finished_job)) if hook is not None else False
+        take = getattr(self.__dict__.get("_raiden_manager"), "take_failed_load_groups", None)
+        if take is not None:
+            take(finished_job.job_id)  # drained once whoever reads it
+        if not failed:
+            return failed
+        tel = self.__dict__.setdefault("_q38_fixh_tel", {"failed_load_jobs": 0})
+        if diverted:
+            tel["draft_only_failures"] = tel.get("draft_only_failures", 0) + 1
+            return []
+        tel["failed_load_jobs"] += 1
+        n = tel["failed_load_jobs"]
+        if n <= self._Q38_FAIL_LOG_FIRST or n % self._Q38_FAIL_LOG_EVERY == 0:
+            logger.warning(
+                "q38 FIX-H: offload-tier load job %d (req %s) failed: %d device "
+                "blocks, reported with the request (per request on a multi-group "
+                "model) | cumulative %s",
+                finished_job.job_id,
+                finished_job.req_id,
+                len(failed),
+                tel,
+            )
+        return failed
 
     def update_connector_output(self, connector_output: KVConnectorOutput):
         meta = connector_output.kv_connector_worker_meta
@@ -1451,13 +1508,47 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
             self._completed_jobs[job_id] = 1
             finished_recving.add(req_id)
         self._load_error_block_ids.update(meta.failed_load_device_block_ids)
+        if meta.failed_load_req_ids:
+            # q38 FIX-H: drained by get_transfer_results (failed_recving).
+            self.__dict__.setdefault("_load_error_req_ids", set()).update(
+                meta.failed_load_req_ids
+            )
 
         return set(), finished_recving
 
     def get_block_ids_with_load_errors(self) -> set[int]:
         block_ids = self._load_error_block_ids
         self._load_error_block_ids = set()
+        if self._q38_request_level_failures():
+            # q38 FIX-H: a multi-group model's block ids are unique only within
+            # a group and vLLM raises on them; get_transfer_results reports the
+            # same failures per request.
+            return set()
         return block_ids
+
+    def _q38_request_level_failures(self) -> bool:
+        """q38 FIX-H: whether load failures go back per request: vLLM has
+        the field and this model has more than one KV cache group (vLLM's own
+        condition for rejecting block ids). Without a KV cache config (a
+        connector built without __init__) the block ids stay."""
+        config = self.__dict__.get("_kv_cache_config")
+        return (
+            _REQUEST_LEVEL_LOAD_FAILURES
+            and config is not None
+            and len(config.kv_cache_groups) > 1
+        )
+
+    if _REQUEST_LEVEL_LOAD_FAILURES:
+
+        def get_transfer_results(self, finished_req_ids: set[str]):
+            """q38 FIX-H: vLLM's snapshot (its default wraps get_finished)
+            plus the failed loads of the same echo as failed_recving; each of
+            those requests is in finished_recving too, as vLLM requires."""
+            results = super().get_transfer_results(finished_req_ids)
+            failed = self.__dict__.pop("_load_error_req_ids", None)
+            if failed and self._q38_request_level_failures():
+                results.failed_recving.update(failed)
+            return results
 
     def get_block_ids_with_load_errors_group_index(self) -> int | None:
         """Returns None: offload load errors are not scoped to one KV group.
