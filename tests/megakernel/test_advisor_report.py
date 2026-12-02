@@ -1837,7 +1837,7 @@ def test_bucket_schedule_stdout_with_regime_sweep_allows_json_file_output(
 
 
 def test_no_deployment_preset_rejection_names_bucket_schedule() -> None:
-    """Verify `--no-deployment-preset` error names both sweep mode flags."""
+    """Verify `--no-deployment-preset` error names every sweep-mode flag."""
     with pytest.raises(
         errors.MegakernelConfigError,
         match=r"--no-deployment-preset requires a sweep mode",
@@ -1853,9 +1853,10 @@ def test_no_deployment_preset_rejection_names_bucket_schedule() -> None:
                 "--no-deployment-preset",
             ]
         )
-    message = str(error_info.value)
-    assert "--regime-sweep" in message
-    assert "--bucket-schedule" in message
+    error_text = str(error_info.value)
+    assert "--regime-sweep" in error_text
+    assert "--bucket-schedule" in error_text
+    assert "--workbench-html" in error_text
 
 
 def test_bucket_schedule_stdout_rejects_padded_json_stdout() -> None:

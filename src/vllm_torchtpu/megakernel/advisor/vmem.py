@@ -97,6 +97,7 @@ class _ScopeVmemBudget:
     reason: str
     selected_dense_slots: int
     selected_expert_slots: int
+    dynamic_vmem_bytes: int = 0
 
 
 @dataclass(frozen=True)
@@ -996,6 +997,12 @@ def _scope_vmem_and_ops(
         static_vmem_bytes = max(1 << 20, scope_context.single_layer_dense_staging_bytes)
         alpha = FP32_BYTES * profile.hidden_size
         per_op_ok = static_vmem_bytes + alpha <= scope_context.vmem_budget
+        max_vmem_tokens = (
+            (scope_context.vmem_budget - static_vmem_bytes) // alpha if per_op_ok else 0
+        )
+        pass_tokens = (
+            min(scope_context.active_tokens, max_vmem_tokens) if per_op_ok else 0
+        )
         return _ScopeVmemBudget(
             static_vmem_bytes=static_vmem_bytes,
             min_static_vmem_bytes=static_vmem_bytes,
@@ -1006,16 +1013,13 @@ def _scope_vmem_and_ops(
                 * scope_context.token_residual_bytes
             ),
             ops_per_step=SUBLAYER_BOUNDARIES_PER_LAYER * scope_context.layers_local,
-            max_vmem_tokens=(
-                (scope_context.vmem_budget - static_vmem_bytes) // alpha
-                if per_op_ok
-                else 0
-            ),
+            max_vmem_tokens=max_vmem_tokens,
             num_vmem_splits=1,
             feasible=per_op_ok,
             reason="ok" if per_op_ok else "per_op_vmem_overflow",
             selected_dense_slots=0,
             selected_expert_slots=0,
+            dynamic_vmem_bytes=alpha * pass_tokens,
         )
 
     feasible, reason = True, "ok"
@@ -1111,6 +1115,8 @@ def _scope_vmem_and_ops(
     )
     if max_vmem_tokens <= 0:
         feasible, reason = False, "Weight buffers exceed VMEM"
+    tile_tokens = ceil(scope_context.active_tokens / max(1, num_vmem_splits))
+    pass_tokens = 0 if max_vmem_tokens <= 0 else min(tile_tokens, max_vmem_tokens)
     act_bytes = (
         2.0
         * (scope_context.layers_local if is_single_layer else group_count)
@@ -1128,4 +1134,5 @@ def _scope_vmem_and_ops(
         reason=reason,
         selected_dense_slots=dense_slots,
         selected_expert_slots=expert_slots,
+        dynamic_vmem_bytes=per_token_bytes * pass_tokens,
     )
