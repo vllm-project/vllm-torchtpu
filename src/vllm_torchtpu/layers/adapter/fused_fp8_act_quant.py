@@ -1925,14 +1925,14 @@ def _patch_split_m_ar_overlap(model: torch.nn.Module, min_rows: int) -> tuple[in
     Splits the token axis M into two equal halves (M/2) across each layer's
     attention out_proj -> post_norm+MLP -> next-layer input_norm+QKV(Z) chain
     so each half-size AllReduce overlaps the opposite half's FP8 compute.
-    Active only for 2-D bf16 batches with M >= split_min_rows and M % 1024 == 0,
-    and skipped entirely when auxiliary hidden states are requested (e.g. MTP).
+    Active only for 2-D bf16 batches with M >= split_min_rows and M % 1024 == 0.
+    Rejoins to full-M only at layers requested by container.aux_hidden_state_layers
+    (checked dynamically so late setters such as Eagle3/DFlash work) and the
+    final layer, then re-enters split-M on the following layer.
     """
     split_min_rows = max(min_rows, int(envs.TPU_PREFILL_SPLIT_M_MIN_ROWS))
-    if any(getattr(m, "aux_hidden_state_layers", None) for m in model.modules()):
-        return 0, split_min_rows
 
-    candidates: list[torch.nn.ModuleList] = []
+    candidates: list[tuple[torch.nn.Module, torch.nn.ModuleList]] = []
     seen_ids: set[int] = set()
     for module in model.modules():
         layers_attr = getattr(module, "layers", None)
@@ -1945,11 +1945,17 @@ def _patch_split_m_ar_overlap(model: torch.nn.Module, min_rows: int) -> tuple[in
             )
         ):
             seen_ids.add(id(layers_attr))
-            candidates.append(layers_attr)
+            candidates.append((module, layers_attr))
     if len(candidates) != 1:
         return 0, split_min_rows
 
-    layers = candidates[0]
+    container, layers = candidates[0]
+    if getattr(container, "use_sequence_parallel", False):
+        return 0, split_min_rows
+    if getattr(container, "start_layer", 0) != 0 or getattr(
+        container, "end_layer", len(layers)
+    ) != len(layers):
+        return 0, split_min_rows
     layer_specs: list[dict[str, Any]] = []
     for lyr in layers:
         if getattr(lyr, "_tpu_split_m_ar_wrapped", False):
@@ -2140,6 +2146,32 @@ def _patch_split_m_ar_overlap(model: torch.nn.Module, min_rows: int) -> tuple[in
                 d1 = fp8_dot_op(mq1, ms1, dn_w, dn_ws)
                 return m0, d1, res_h0, res_h1
 
+            def _can_enter_split(hidden_states: torch.Tensor) -> bool:
+                return (
+                    hidden_states.ndim == 2
+                    and hidden_states.dtype == torch.bfloat16
+                    and isinstance(hidden_states.size(0), int)
+                    and hidden_states.size(0) >= split_min_rows
+                    and hidden_states.size(0) % 1024 == 0
+                    and not _has_pcp()
+                )
+
+            def _finish_or_carry(
+                m0: torch.Tensor,
+                d1: torch.Tensor,
+                res_h0: torch.Tensor,
+                res_h1: torch.Tensor,
+            ) -> tuple[torch.Tensor, torch.Tensor]:
+                # Qwen3NextModel.forward records aux_hidden_states at idx + 1
+                # right after layer idx; read dynamically for late setters.
+                aux_layers = getattr(container, "aux_hidden_state_layers", None) or ()
+                if _is_last or (_idx + 1) in aux_layers:
+                    m0, d1 = barrier_pair_op(m0, d1)
+                    m1 = tensor_model_parallel_all_reduce(d1)
+                    return concat_rows_op(m0, m1), concat_rows_op(res_h0, res_h1)
+                carry[0] = (m0, d1, res_h0, res_h1)
+                return res_h0, res_h1
+
             def _split_layer_forward(
                 hidden_states: torch.Tensor,
                 residual: torch.Tensor | None,
@@ -2163,15 +2195,7 @@ def _patch_split_m_ar_overlap(model: torch.nn.Module, min_rows: int) -> tuple[in
                                 "hidden_states and positions token counts must match"
                             ),
                         )
-                    if (
-                        residual is None
-                        and hidden_states.ndim == 2
-                        and hidden_states.dtype == torch.bfloat16
-                        and isinstance(hidden_states.size(0), int)
-                        and hidden_states.size(0) >= split_min_rows
-                        and hidden_states.size(0) % 1024 == 0
-                        and not _has_pcp()
-                    ):
+                    if residual is None and _can_enter_split(hidden_states):
                         res_full = hidden_states
                         h_norm = _in_norm_m(hidden_states)
                         half = res_full.size(0) // 2
@@ -2191,12 +2215,86 @@ def _patch_split_m_ar_overlap(model: torch.nn.Module, min_rows: int) -> tuple[in
                         m0, d1, res_h0, res_h1 = _mlp_two_wave(
                             out_pair[0], out_pair[1], res_full[:half], res_full[half:]
                         )
-                        carry[0] = (m0, d1, res_h0, res_h1)
-                        return res_h0, res_h1
+                        return _finish_or_carry(m0, d1, res_h0, res_h1)
                     return _orig_fwd(hidden_states, residual, positions, **kwargs)
 
                 st = carry[0]
-                if st is None or hidden_states is not st[2]:
+                if st is None:
+                    aux_layers = (
+                        getattr(container, "aux_hidden_state_layers", None) or ()
+                    )
+                    if (
+                        _idx in aux_layers
+                        and residual is not None
+                        and _can_enter_split(hidden_states)
+                    ):
+                        # Re-enter split-M after an aux_hidden_state_layers rejoin,
+                        # preserving canonical FX placeholder lift order.
+                        in_w = _in_norm_m.weight.view(-1)
+                        w_in = (
+                            _in_proj_m.weight.transpose(0, 1)
+                            if _in_keep_layout
+                            else _in_proj_m.weight.view(_in_proj_m.weight.shape)
+                        )
+                        ws_in = _in_proj_m.weight_scale.view(-1)
+                        if _layer_type == "linear_attention":
+                            if _ok_ba and add_rmsnorm_ba_op is not None:
+                                w_ba = (
+                                    _in_proj_ba_m.weight
+                                    if _ba_flipped
+                                    else _in_proj_ba_m.weight.transpose(0, 1)
+                                )
+                                res_full, iq, is_, ba_full = add_rmsnorm_ba_op(
+                                    hidden_states,
+                                    residual,
+                                    in_w,
+                                    w_ba,
+                                    _in_eps,
+                                    _in_is_gemma,
+                                )
+                                p_full = fp8_dot_op(iq, is_, w_in, ws_in)
+                            else:
+                                res_full, h_bf, iq, is_ = add_rmsnorm_bf16_op(
+                                    hidden_states,
+                                    residual,
+                                    in_w,
+                                    _in_eps,
+                                    _in_is_gemma,
+                                )
+                                p_full = fp8_dot_op(iq, is_, w_in, ws_in)
+                                ba_full, _ = _in_proj_ba_m(h_bf)
+                            _in_slot[0] = (res_full, p_full, ba_full)
+                        else:
+                            res_full, iq, is_ = add_rmsnorm_op(
+                                hidden_states,
+                                residual,
+                                in_w,
+                                _in_eps,
+                                _in_is_gemma,
+                            )
+                            p_full = fp8_dot_op(iq, is_, w_in, ws_in)
+                            _in_slot[0] = (res_full, p_full)
+                        half = res_full.size(0) // 2
+                        _out_slot[0] = True
+                        try:
+                            if _layer_type == "linear_attention":
+                                attn_out = _attn_m(hidden_states=res_full)
+                            else:
+                                attn_out = _attn_m(
+                                    hidden_states=res_full, positions=positions
+                                )
+                            out_pair = _out_slot[0]
+                        finally:
+                            _in_slot[0] = None
+                            _out_slot[0] = None
+                        if not isinstance(out_pair, tuple):
+                            return _mlp_full_fallback(attn_out, res_full)
+                        m0, d1, res_h0, res_h1 = _mlp_two_wave(
+                            out_pair[0], out_pair[1], res_full[:half], res_full[half:]
+                        )
+                        return _finish_or_carry(m0, d1, res_h0, res_h1)
+                    return _orig_fwd(hidden_states, residual, positions, **kwargs)
+                if hidden_states is not st[2]:
                     return _orig_fwd(hidden_states, residual, positions, **kwargs)
                 carry[0] = None
                 m0, d1, res_h0, res_h1 = st
@@ -2284,12 +2382,7 @@ def _patch_split_m_ar_overlap(model: torch.nn.Module, min_rows: int) -> tuple[in
                 m0, d1, res_h0, res_h1 = _mlp_two_wave(
                     out_pair[0], out_pair[1], res_h0, res_h1
                 )
-                if _is_last:
-                    m0, d1 = barrier_pair_op(m0, d1)
-                    m1 = tensor_model_parallel_all_reduce(d1)
-                    return concat_rows_op(m0, m1), concat_rows_op(res_h0, res_h1)
-                carry[0] = (m0, d1, res_h0, res_h1)
-                return res_h0, res_h1
+                return _finish_or_carry(m0, d1, res_h0, res_h1)
 
             return _split_layer_forward
 
