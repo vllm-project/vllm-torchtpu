@@ -37,6 +37,14 @@ PHASED_PROFILER_PREFILL_ONLY_KV_LEN_THRESHOLD_KEY = (
     "phased_profiler_prefill_only_kv_len_threshold"
 )
 
+# q38 STARTUP-4 (Silky Arora's #3425 / #3207 revisions): the switches of the
+# runner helpers' compile cache and of the TPU artifact store. Both say where
+# compiled artifacts are looked up, not what is compiled, so both are in
+# HASH_IGNORED_ADDITIONAL_CONFIG_KEYS below. Env aliases (default off):
+# TPU_HELPER_COMPILE_CACHE and TPU_ARTIFACT_STORE.
+HELPER_COMPILE_CACHE_KEY = "helper_compile_cache"
+TPU_ARTIFACT_STORE_KEY = "tpu_artifact_store"
+
 # Diagnostics-only knob: it steers profiling and never changes the compiled
 # graph, so `_patch_vllm_config_hash_ignore_diagnostics` keeps it out of the
 # TPU compile cache key.
@@ -44,6 +52,8 @@ HASH_IGNORED_ADDITIONAL_CONFIG_KEYS = frozenset(
     {
         PHASED_PROFILER_DECODE_ONLY_KV_LEN_THRESHOLD_KEY,
         PHASED_PROFILER_PREFILL_ONLY_KV_LEN_THRESHOLD_KEY,
+        HELPER_COMPILE_CACHE_KEY,
+        TPU_ARTIFACT_STORE_KEY,
     }
 )
 

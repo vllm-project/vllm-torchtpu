@@ -12,7 +12,6 @@ from urllib.parse import urlparse
 import torch
 import torch.profiler
 import torch_tpu  # noqa: F401
-import vllm.envs as vllm_envs
 from torch_tpu._internal.profiler import TpuProfilerConfig
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.distributed.kv_transfer import (
@@ -479,10 +478,6 @@ class TPUWorker(WorkerBase):
             profiler_rank=self.profile_rank,
             profiler_world_size=self.profile_world_size,
         )
-        # Persist the runner's helper graphs with the compile cache (see
-        # compilation/helper_cache.py).
-        if envs.TPU_HELPER_COMPILE_CACHE and not vllm_envs.VLLM_DISABLE_COMPILE_CACHE:
-            helper_cache.configure(self.vllm_config)
         logger.info(
             "Init worker | "
             "rank=%s | "
@@ -936,6 +931,12 @@ class TPUWorker(WorkerBase):
         self.model_runner.prewarm_kv_offload_shape(p)
 
     def initialize_from_config(self, kv_cache_config: KVCacheConfig) -> None:
+        # Configure helper cache after profile_run so unpinned-KV startup
+        # keeps profile_run's helper sweep on the plain backend; pinned-KV runs
+        # skip profile_run and cache all helper compiles in capture_model.
+        # q38 STARTUP-4 (#3425 9ca649bee4): additional_config helper_compile_cache
+        # or its env alias TPU_HELPER_COMPILE_CACHE, default off.
+        helper_cache.configure_if_enabled(self.vllm_config)
         self.cache_config.num_gpu_blocks = kv_cache_config.num_blocks
         ensure_kv_transfer_initialized(self.vllm_config, kv_cache_config)
         self.model_runner.initialize_kv_cache(kv_cache_config)
