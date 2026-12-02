@@ -2101,6 +2101,7 @@ def _page_major_fits(
     head_major: bool,
     q_head_major: bool,
     scale_cache=None,
+    topk: int = 16,
 ) -> bool:
     """Whether a call may attend page by page: head-major results (as the
     page-major kernel writes them), prefill size, `MAX_FREE` sums, shapes the
@@ -2120,6 +2121,7 @@ def _page_major_fits(
             leaves[0].shape[2],
             msa_attention.page_tokens(kv_cache),
             msa_page_attention.page_bytes(kv_cache, leaves[0].shape[2], scale_cache),
+            topk,
         )
     )
 
@@ -2335,6 +2337,7 @@ def msa_sparse_attention_lse(
         head_major,
         q_head_major,
         scale_cache,
+        selected.shape[1],
     ):
         out, lse = tile_major(operands)
     else:

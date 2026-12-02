@@ -104,6 +104,17 @@ def page_bytes(kv_cache, head_dim: int, scale_cache=None) -> int:
     return size
 
 
+def _pair_rows(num_pairs: int) -> int:
+    """Rows of 128 sorted pairs the kernel copies, whole (8, 128) tiles."""
+    return -(-num_pairs // (8 * _LANES)) * 8
+
+
+def _list_len(num_pairs: int) -> int:
+    """Work-list entries: the pairs' rows and `_PAIR_PAD` past them, in whole
+    128-entry rows (`_work_list` builds them in VMEM)."""
+    return -(-(_pair_rows(num_pairs) * _LANES + _PAIR_PAD) // _LANES) * _LANES
+
+
 def fits(
     num_tokens: int,
     num_keys: int,
@@ -111,9 +122,10 @@ def fits(
     head_dim: int,
     page_size: int,
     ring_page_bytes: int,
+    topk: int = 16,
 ) -> bool:
     """Whether a call fits the kernel: its pairs pack into one int32 sort key
-    (`plan`), its rows and its sums per page slot are one lane tile wide, an
+    (`sort_pairs`), its rows and its sums per page slot are one lane tile wide, an
     output group's rows (`_OUT_GROUP_TOKENS` tokens) whole 128-row blocks, and
     its queries, accumulators and page ring (`page_bytes` a page) within the
     VMEM limit."""
@@ -121,6 +133,12 @@ def fits(
     # q token- and head-major, acc, sums
     vmem = (bt + 1) * num_heads * head_dim * (2 + 2 + 2 * 4)
     vmem += (AHEAD + UNROLL) * ring_page_bytes
+    # sorted pairs, their slot counts and the work list (VMEM)
+    vmem += (
+        4
+        * (2 * _pair_rows(bt * topk) + 2 * _list_len(bt * topk) // _LANES + 8)
+        * _LANES
+    )
     return (
         _bits(num_keys) + _TOKEN_BITS + 1 <= 31
         and _bits(num_keys) + _LENGTH_BITS <= 31
@@ -329,7 +347,7 @@ def _kernel(
         for src, dst in ((pairs_hbm_ref, pairs_v), (seen_hbm_ref, seen_v))
     ]
     table_copy = pltpu.make_async_copy(
-        page_table_hbm_ref, page_table_ref, sem_ref.at[ring + 1]
+        page_table_hbm_ref, page_table_ref, sem_ref.at[ring + 2]
     )
     for cp in q_copies + pair_copies + [table_copy]:
         cp.start()
@@ -599,7 +617,15 @@ def msa_page_attention_lse(
     num_keys = page_table.shape[0]
     page_size = msa_attention.page_tokens(kv_cache)
     ring_page_bytes = page_bytes(kv_cache, head_dim, scale_cache)
-    if not fits(num_tokens, num_keys, num_heads, head_dim, page_size, ring_page_bytes):
+    if not fits(
+        num_tokens,
+        num_keys,
+        num_heads,
+        head_dim,
+        page_size,
+        ring_page_bytes,
+        keys.shape[1],
+    ):
         raise ValueError(
             f"{num_heads} x {num_tokens} queries over {num_keys} page keys do not fit"
         )
@@ -615,20 +641,19 @@ def msa_page_attention_lse(
     _, rows_per_page, packing, _ = kv_cache.shape
     ring = AHEAD + UNROLL
     block_rows = bt * num_heads
-    num_pairs = bt * keys.shape[1]
-    # Whole 128-entry rows (`_work_list` builds them in VMEM).
-    list_len = -(-(num_pairs + _PAIR_PAD) // _LANES) * _LANES
+    pair_rows = _pair_rows(bt * keys.shape[1])
+    list_len = _list_len(bt * keys.shape[1])
     scratch = [
         pltpu.VMEM((bt + 1, num_heads, head_dim), jnp.bfloat16),
         pltpu.VMEM((bt + 1, num_heads, head_dim + _SUM_COLS), jnp.float32),
         pltpu.VMEM((ring, 1, rows_per_page, packing, 2 * head_dim), kv_cache.dtype),
-        pltpu.SemaphoreType.DMA((ring + 2,)),
+        pltpu.SemaphoreType.DMA((ring + 3,)),
         pltpu.SMEM((list_len // _LANES + 8, _LANES), jnp.int32),  # + the starts
         pltpu.SMEM((list_len // _LANES, _LANES), jnp.int32),
         pltpu.SMEM((num_keys,), jnp.int32),
         pltpu.VMEM((num_heads, bt, head_dim), q_dtype),
-        pltpu.VMEM((num_pairs // _LANES, _LANES), jnp.int32),
-        pltpu.VMEM((num_pairs // _LANES, _LANES), jnp.int32),
+        pltpu.VMEM((pair_rows, _LANES), jnp.int32),
+        pltpu.VMEM((pair_rows, _LANES), jnp.int32),
         pltpu.VMEM((list_len // _LANES + 8, _LANES), jnp.int32),
         pltpu.VMEM((list_len // _LANES, _LANES), jnp.int32),
     ]
@@ -647,7 +672,11 @@ def msa_page_attention_lse(
             keys[rows], local_key[rows], local_limit[rows], page_size, num_keys
         )
         operands = (jnp.full((1,), b, jnp.int32),)
-        call_args = [x.reshape(-1, _LANES) for x in (pairs, seen)] + [page_table]
+        pad = pair_rows * _LANES - pairs.shape[0]  # invalid pairs, sorted last
+        pairs = jnp.pad(pairs, (0, pad), constant_values=_INT_MAX)
+        seen = jnp.pad(seen, (0, pad), constant_values=page_size)
+        call_args = [x.reshape(pair_rows, _LANES) for x in (pairs, seen)]
+        call_args += [page_table]
         call_args += args + ([] if out is None else [out])
         grid_spec = pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=len(operands),
