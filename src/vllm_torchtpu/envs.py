@@ -57,6 +57,7 @@ if TYPE_CHECKING:
     TPU_PREFILL_SPLIT_M_MIN_ROWS: int = 14336
     TPU_PREFILL_SPLIT_M_FIRST_PCT: int = 50
     TPU_FP32_PREPROMOTE_NORM_CONV_WEIGHTS: bool = False
+    TPU_GQA_FUSED_PRE_ATTN: bool = False
     MOE_REQUANTIZE_WEIGHT_DTYPE: str = "float8_e4m3fn"
     MOE_REQUANTIZE_BLOCK_SIZE: int | None = None
     TPU_MOE_REQUANT_CHUNK_BYTES: int = 1 << 30
@@ -684,6 +685,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_FP32_PREPROMOTE_NORM_CONV_WEIGHTS": env_bool(
         "TPU_FP32_PREPROMOTE_NORM_CONV_WEIGHTS", default=False
     ),
+    # Opt in to load-time GQA qkv_proj column de-interleaving from
+    # [Q_0,G_0,...,K,V] to contiguous [Q,G,K,V], a 1-pass 128-lane Pallas
+    # Q/K RMSNorm + partial NeoX RoPE -> 5-D RPAv3 Q kernel, and contiguous
+    # gate reads in fused_sigmoid_gate_fp8_quant_5d (zero dead Q bytes read).
+    # Requires TPU_FUSED_FP8_MLP=outproj or full.
+    "TPU_GQA_FUSED_PRE_ATTN": env_bool("TPU_GQA_FUSED_PRE_ATTN", default=False),
     # Specify dtype for quantized MoE weights
     "MOE_REQUANTIZE_WEIGHT_DTYPE": lambda: os.getenv(
         "MOE_REQUANTIZE_WEIGHT_DTYPE", "float8_e4m3fn"

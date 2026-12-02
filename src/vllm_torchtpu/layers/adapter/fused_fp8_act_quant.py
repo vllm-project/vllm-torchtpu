@@ -44,7 +44,9 @@ from typing import Any, cast
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 import torch
+import torch.nn.functional as F
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 from torch import _check as torch_check
@@ -62,8 +64,9 @@ from vllm.model_executor.layers.linear import (
     QKVParallelLinear,
     RowParallelLinear,
 )
+from vllm.model_executor.layers.rotary_embedding.mrope import apply_interleaved_rope
 
-from vllm_torchtpu import envs
+from vllm_torchtpu import envs, rope_in_graph
 from vllm_torchtpu.layers.adapter.custom_ops.optimization_barrier_op import (
     optimization_barrier_pair_op,
 )
@@ -74,6 +77,7 @@ from vllm_torchtpu.layers.adapter.quantization.fp8 import (
     VllmFp8LinearMethodTPU,
 )
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.utils import fresh_buffer, synchronize_tensors
 
 logger = init_logger(__name__)
 
@@ -630,28 +634,32 @@ def _sigmoid_gate_fp8_quant_5d_jax(
     head_dim: int,
     row_offset: int = 0,
     out_rows: int = 0,
+    gate_contiguous: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
     """Fuse RPAv3 5-D [kv, M, g, 2, hd] output + raw qkv gate slice + FP8 quant.
 
     Reshaping ``attn_out`` back to ``[num_kv_heads, M, q_per_kv // 2, 2, hd]``
     lets XLA cancel the inverse against RPAv3's ``prepare_outputs`` reshape,
     eliminating both the 5-D T(2,128)->2-D T(8,128) layout copy and the gate
-    slice transpose copy with zero changes to RPAv3.
+    slice transpose copy with zero changes to RPAv3. When ``gate_contiguous``
+    is True, ``qkv`` has load-time de-interleaved layout ``[Q, G, K, V]`` and
+    only the contiguous gate columns ``[out_w : 2 * out_w]`` are read.
     """
     num_rows, out_w = attn_out.shape
     eff_rows = num_rows if out_rows <= 0 else out_rows
     pack = 2
     g_cnt = q_per_kv // pack
     q_and_gate_w = 2 * out_w
-    # Double-buffered: rpa_5d(2B) + q_and_gate(4B) + xq(1B) = 7B * 2 = 14B.
+    bytes_per_elem = 10 if gate_contiguous else 14
+    # Double-buffered: rpa_5d(2B) + gate(2B contig / 4B interleaved) + xq(1B).
     if (
         eff_rows <= 512
         and eff_rows % _COL_ALIGN == 0
-        and 128 * out_w * 14 <= _VMEM_BUDGET_BYTES
+        and 128 * out_w * bytes_per_elem <= _VMEM_BUDGET_BYTES
     ):
         bm = 128
     else:
-        bm = _pick_bm(eff_rows, out_w, 14)
+        bm = _pick_bm(eff_rows, out_w, bytes_per_elem)
     if (
         bm == 0
         or not _use_1d_scale(bm)
@@ -663,6 +671,21 @@ def _sigmoid_gate_fp8_quant_5d_jax(
             f"Unsupported shape {attn_out.shape}, row_offset={row_offset}, "
             f"out_rows={eff_rows} for fused_sigmoid_gate_fp8_quant_5d."
         )
+    if gate_contiguous:
+        g_blk_w = math.gcd(out_w, int(qkv.shape[1]))
+        n_g_blks = out_w // g_blk_w
+        if g_blk_w < _COL_ALIGN or g_blk_w % head_dim != 0 or n_g_blks > 8:
+            raise ValueError(
+                f"Unaligned contiguous gate layout qkv={qkv.shape}, out_w={out_w}, "
+                f"head_dim={head_dim} (gcd={g_blk_w}, n_blks={n_g_blks})."
+            )
+        g_start = n_g_blks
+        heads_per_blk = g_blk_w // head_dim
+    else:
+        g_blk_w = q_and_gate_w
+        n_g_blks = 1
+        g_start = 0
+        heads_per_blk = 0
     row_tile_start = row_offset // bm
     rpa_5d = attn_out.reshape(num_rows, num_kv_heads, g_cnt, pack, head_dim).swapaxes(
         0, 1
@@ -671,8 +694,9 @@ def _sigmoid_gate_fp8_quant_5d_jax(
 
     def _kernel(*refs):
         akvs = [r[...] for r in refs[:num_kv_heads]]
-        qg = refs[num_kv_heads][...]
-        xq_ref, sc_ref = refs[num_kv_heads + 1], refs[num_kv_heads + 2]
+        g_refs = [r[...] for r in refs[num_kv_heads : num_kv_heads + n_g_blks]]
+        xq_ref = refs[num_kv_heads + n_g_blks]
+        sc_ref = refs[num_kv_heads + n_g_blks + 1]
         cols = []
         amax = jnp.zeros((bm, 1), jnp.float32)
         for kv_idx, akv in enumerate(akvs):
@@ -680,9 +704,14 @@ def _sigmoid_gate_fp8_quant_5d_jax(
                 for p in range(pack):
                     h = kv_idx * q_per_kv + g * pack + p
                     af = akv[:, g, p, :].astype(jnp.float32)
-                    gf = qg[:, h * stride + head_dim : (h + 1) * stride].astype(
-                        jnp.float32
-                    )
+                    if gate_contiguous:
+                        gb = g_refs[h // heads_per_blk]
+                        ho = (h % heads_per_blk) * head_dim
+                        gf = gb[:, ho : ho + head_dim].astype(jnp.float32)
+                    else:
+                        gf = g_refs[0][
+                            :, h * stride + head_dim : (h + 1) * stride
+                        ].astype(jnp.float32)
                     sig_bf = jax.nn.sigmoid(gf).astype(jnp.bfloat16).astype(jnp.float32)
                     yh = (af * sig_bf).astype(jnp.bfloat16).astype(jnp.float32)
                     amax = jnp.maximum(
@@ -702,13 +731,24 @@ def _sigmoid_gate_fp8_quant_5d_jax(
         )
         sc_ref[...] = sc[:, 0]
 
-    in_specs = [
+    rpa_specs = [
         pl.BlockSpec(
             (None, bm, g_cnt, pack, head_dim),
             lambda i, k=k: (k, row_tile_start + i, 0, 0, 0),
         )
         for k in range(num_kv_heads)
-    ] + [pl.BlockSpec((bm, q_and_gate_w), lambda i: (row_tile_start + i, 0))]
+    ]
+    if gate_contiguous:
+        gate_specs = [
+            pl.BlockSpec(
+                (bm, g_blk_w), lambda i, b=b: (row_tile_start + i, g_start + b)
+            )
+            for b in range(n_g_blks)
+        ]
+    else:
+        gate_specs = [
+            pl.BlockSpec((bm, q_and_gate_w), lambda i: (row_tile_start + i, 0))
+        ]
     return pl.pallas_call(
         _kernel,
         out_shape=(
@@ -716,13 +756,185 @@ def _sigmoid_gate_fp8_quant_5d_jax(
             jax.ShapeDtypeStruct((eff_rows,), jnp.float32),
         ),
         grid=(eff_rows // bm,),
-        in_specs=in_specs,
+        in_specs=rpa_specs + gate_specs,
         out_specs=[
             pl.BlockSpec((bm, out_w), lambda i: (i, 0)),
             pl.BlockSpec((bm,), lambda i: (i,)),
         ],
         compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
-    )(*([rpa_5d] * num_kv_heads), qkv)
+    )(*([rpa_5d] * num_kv_heads), *([qkv] * n_g_blks))
+
+
+def _make_neox_swap_128(rotary_dim: int) -> np.ndarray:
+    """Exact {0, 1} (128, 128) matrix swapping [0:half] <-> [half:rotary_dim]."""
+    half = rotary_dim // 2
+    p = np.zeros((_COL_ALIGN, _COL_ALIGN), dtype=np.float32)
+    for j in range(half):
+        p[half + j, j] = 1.0
+        p[j, half + j] = 1.0
+    return p
+
+
+def _gqa_qk_norm_rope_5d_jax(
+    qkv: jax.Array,
+    cos_128: jax.Array,
+    sin_128: jax.Array,
+    q_weight: jax.Array,
+    k_weight: jax.Array,
+    eps: float,
+    num_kv_heads: int,
+    q_per_kv: int,
+    head_dim: int,
+    rotary_dim: int,
+    is_gemma: bool,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """1-pass 128-lane Pallas GQA Q/K RMSNorm + partial NeoX RoPE -> 5-D Q.
+
+    Reads de-interleaved ``qkv`` of layout ``[Q, G, K, V]`` directly in ``{1,0}``
+    without triggering a ``sparse-core-data-format-call`` transpose. Uses an
+    exact ``{0, 1}`` BF16 MXU permutation dot to swap the two NeoX halves within
+    128-lane VREGs (zero sub-128 lane slicing, 0-ULP RoPE), and writes Q in
+    RPAv3 5-D layout ``[num_kv_heads, M, q_per_kv // 2, 2, head_dim]`` returned
+    via ``swapaxes(0, 1).reshape(M, q_size)`` so XLA cancels the inverse against
+    RPAv3 ``prepare_inputs``.
+    """
+    num_rows, total_cols = qkv.shape
+    num_heads = num_kv_heads * q_per_kv
+    q_size = num_heads * head_dim
+    kv_size = num_kv_heads * head_dim
+    kv_total = 2 * kv_size
+    pack = 2
+    g_cnt = q_per_kv // pack
+    if (
+        total_cols != 2 * q_size + kv_total
+        or head_dim < _COL_ALIGN
+        or head_dim % _COL_ALIGN != 0
+        or q_per_kv % pack != 0
+        or rotary_dim <= 0
+        or rotary_dim > _COL_ALIGN
+        or rotary_dim % 2 != 0
+        or kv_total % _COL_ALIGN != 0
+        or (2 * q_size) % kv_total != 0
+    ):
+        raise ValueError(
+            f"Unsupported shape qkv={qkv.shape}, nkv={num_kv_heads}, "
+            f"q_per_kv={q_per_kv}, hd={head_dim}, rotary_dim={rotary_dim} "
+            "for fused_gqa_qk_norm_rope_5d."
+        )
+    g_q = math.gcd(q_size, total_cols)
+    n_q = q_size // g_q
+    if g_q < _COL_ALIGN or g_q % head_dim != 0 or n_q > 8:
+        raise ValueError(
+            f"Unaligned Q blocks qkv={qkv.shape}, q_size={q_size}, "
+            f"head_dim={head_dim} (gcd={g_q}, n_q={n_q})."
+        )
+    heads_per_blk = g_q // head_dim
+    kv_blk_idx = (2 * q_size) // kv_total
+    # Double-buffered tile footprint: (q_in + q_out + kv_in + k_out + v_out)*2B
+    # + (cos_128 + sin_128)*4B, capped at bm=256 (empirically optimal on v7x).
+    bm = 0
+    for cand in (256, 128, 64, 32, 16, 8):
+        tile_bytes = cand * ((2 * q_size + 2 * kv_total) * 2 + 2 * _COL_ALIGN * 4) * 2
+        if num_rows % cand == 0 and tile_bytes <= _VMEM_BUDGET_BYTES:
+            bm = cand
+            break
+    if bm == 0:
+        raise ValueError(
+            f"Unsupported num_rows={num_rows} for fused_gqa_qk_norm_rope_5d."
+        )
+
+    inv_d = 1.0 / float(head_dim)
+    p_swap = jnp.asarray(_make_neox_swap_128(rotary_dim), dtype=jnp.bfloat16)
+
+    def _norm_rope_head(xb, wf, c128, s128, ps, rot_mask):
+        xf = xb.astype(jnp.float32)
+        msq = jnp.sum(xf * xf, axis=-1, keepdims=True) * inv_d
+        yn = (xf * jax.lax.rsqrt(msq + eps) * wf).astype(jnp.bfloat16)
+        lo_bf = yn[:, :_COL_ALIGN]
+        swap_f = jax.lax.dot(lo_bf, ps, preferred_element_type=jnp.float32)
+        rot_bf = (lo_bf.astype(jnp.float32) * c128 + swap_f * s128).astype(jnp.bfloat16)
+        if rotary_dim < _COL_ALIGN:
+            rot_bf = jnp.where(rot_mask, rot_bf, lo_bf)
+        if head_dim > _COL_ALIGN:
+            return jnp.concatenate([rot_bf, yn[:, _COL_ALIGN:]], axis=-1)
+        return rot_bf
+
+    def _kernel(*refs):
+        q_blks = [r[...] for r in refs[:n_q]]
+        kv_v = refs[n_q][...]
+        c128 = refs[n_q + 1][...].astype(jnp.float32)
+        s128 = refs[n_q + 2][...].astype(jnp.float32)
+        qwf = refs[n_q + 3][...].astype(jnp.float32)[None, :]
+        kwf = refs[n_q + 4][...].astype(jnp.float32)[None, :]
+        ps = refs[n_q + 5][...]
+        q_out, k_out, v_out = refs[n_q + 6], refs[n_q + 7], refs[n_q + 8]
+        if is_gemma:
+            qwf = qwf + 1.0
+            kwf = kwf + 1.0
+        rot_mask = (
+            jax.lax.broadcasted_iota(jnp.int32, (bm, _COL_ALIGN), 1) < rotary_dim
+            if rotary_dim < _COL_ALIGN
+            else None
+        )
+        for bi in range(n_q):
+            b = q_blks[bi]
+            for hi in range(heads_per_blk):
+                h = bi * heads_per_blk + hi
+                kv_i = h // q_per_kv
+                rem = h % q_per_kv
+                q_out[kv_i, :, rem // pack, rem % pack, :] = _norm_rope_head(
+                    b[:, hi * head_dim : (hi + 1) * head_dim],
+                    qwf,
+                    c128,
+                    s128,
+                    ps,
+                    rot_mask,
+                )
+        k_heads = [
+            _norm_rope_head(
+                kv_v[:, ki * head_dim : (ki + 1) * head_dim],
+                kwf,
+                c128,
+                s128,
+                ps,
+                rot_mask,
+            )
+            for ki in range(num_kv_heads)
+        ]
+        k_out[...] = (
+            jnp.concatenate(k_heads, axis=-1) if num_kv_heads > 1 else k_heads[0]
+        )
+        v_out[...] = kv_v[:, kv_size:kv_total]
+
+    in_specs = [pl.BlockSpec((bm, g_q), lambda i, b=b: (i, b)) for b in range(n_q)] + [
+        pl.BlockSpec((bm, kv_total), lambda i: (i, kv_blk_idx)),
+        pl.BlockSpec((bm, _COL_ALIGN), lambda i: (i, 0)),
+        pl.BlockSpec((bm, _COL_ALIGN), lambda i: (i, 0)),
+        pl.BlockSpec((head_dim,), lambda i: (0,)),
+        pl.BlockSpec((head_dim,), lambda i: (0,)),
+        pl.BlockSpec((_COL_ALIGN, _COL_ALIGN), lambda i: (0, 0)),
+    ]
+    q_5d, k_out, v_out = pl.pallas_call(
+        _kernel,
+        out_shape=(
+            jax.ShapeDtypeStruct(
+                (num_kv_heads, num_rows, g_cnt, pack, head_dim), jnp.bfloat16
+            ),
+            jax.ShapeDtypeStruct((num_rows, kv_size), jnp.bfloat16),
+            jax.ShapeDtypeStruct((num_rows, kv_size), jnp.bfloat16),
+        ),
+        grid=(num_rows // bm,),
+        in_specs=in_specs,
+        out_specs=[
+            pl.BlockSpec(
+                (num_kv_heads, bm, g_cnt, pack, head_dim), lambda i: (0, i, 0, 0, 0)
+            ),
+            pl.BlockSpec((bm, kv_size), lambda i: (i, 0)),
+            pl.BlockSpec((bm, kv_size), lambda i: (i, 0)),
+        ],
+        compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
+    )(*([qkv] * n_q), qkv, cos_128, sin_128, q_weight, k_weight, p_swap)
+    return q_5d.swapaxes(0, 1).reshape(num_rows, q_size), k_out, v_out
 
 
 def _fp8_dot_prequant_jax(
@@ -774,6 +986,9 @@ _rmsnorm_gated_3d_slice_op: Callable[..., Any] | None = None
 _sigmoid_gate_op: Callable[..., Any] | None = None
 _sigmoid_gate_5d_op: Callable[..., Any] | None = None
 _sigmoid_gate_5d_slice_op: Callable[..., Any] | None = None
+_sigmoid_gate_5d_contig_op: Callable[..., Any] | None = None
+_sigmoid_gate_5d_contig_slice_op: Callable[..., Any] | None = None
+_gqa_qk_norm_rope_5d_op: Callable[..., Any] | None = None
 _fp8_dot_op: Callable[..., Any] | None = None
 _concat_rows_inplace_op: Callable[..., Any] | None = None
 
@@ -1131,6 +1346,146 @@ def _get_sigmoid_gate_5d_slice_op() -> Callable[..., Any]:
 
         op.register_fake(_fake)
         _sigmoid_gate_5d_slice_op = op
+        return op
+
+
+def _get_sigmoid_gate_5d_contig_op() -> Callable[..., Any]:
+    global _sigmoid_gate_5d_contig_op
+    if _sigmoid_gate_5d_contig_op is not None:
+        return _sigmoid_gate_5d_contig_op
+    with _op_lock:
+        if _sigmoid_gate_5d_contig_op is not None:
+            return _sigmoid_gate_5d_contig_op
+
+        def _impl(
+            attn_out: jax.Array,
+            qkv: jax.Array,
+            num_kv_heads: int,
+            q_per_kv: int,
+            head_dim: int,
+        ) -> tuple[jax.Array, jax.Array]:
+            return _sigmoid_gate_fp8_quant_5d_jax(
+                attn_out,
+                qkv,
+                num_kv_heads,
+                q_per_kv,
+                head_dim,
+                gate_contiguous=True,
+            )
+
+        op = pallas.jax_op("pallas::fused_sigmoid_gate_fp8_quant_5d_contig", _impl)
+
+        def _fake(
+            attn_out: torch.Tensor,
+            qkv: torch.Tensor,
+            num_kv_heads: int,
+            q_per_kv: int,
+            head_dim: int,
+        ):
+            del qkv, num_kv_heads, q_per_kv, head_dim
+            m, k = attn_out.shape
+            return (
+                torch.empty((m, k), dtype=torch.float8_e4m3fn, device=attn_out.device),
+                torch.empty((m,), dtype=torch.float32, device=attn_out.device),
+            )
+
+        op.register_fake(_fake)
+        _sigmoid_gate_5d_contig_op = op
+        return op
+
+
+def _get_sigmoid_gate_5d_contig_slice_op() -> Callable[..., Any]:
+    global _sigmoid_gate_5d_contig_slice_op
+    if _sigmoid_gate_5d_contig_slice_op is not None:
+        return _sigmoid_gate_5d_contig_slice_op
+    with _op_lock:
+        if _sigmoid_gate_5d_contig_slice_op is not None:
+            return _sigmoid_gate_5d_contig_slice_op
+
+        def _impl(
+            attn_out: jax.Array,
+            qkv: jax.Array,
+            num_kv_heads: int,
+            q_per_kv: int,
+            head_dim: int,
+            row_offset: int,
+            out_rows: int,
+        ) -> tuple[jax.Array, jax.Array]:
+            return _sigmoid_gate_fp8_quant_5d_jax(
+                attn_out,
+                qkv,
+                num_kv_heads,
+                q_per_kv,
+                head_dim,
+                row_offset,
+                out_rows,
+                gate_contiguous=True,
+            )
+
+        op = pallas.jax_op(
+            "pallas::fused_sigmoid_gate_fp8_quant_5d_contig_slice", _impl
+        )
+
+        def _fake(
+            attn_out: torch.Tensor,
+            qkv: torch.Tensor,
+            num_kv_heads: int,
+            q_per_kv: int,
+            head_dim: int,
+            row_offset: int,
+            out_rows: int,
+        ):
+            del qkv, num_kv_heads, q_per_kv, head_dim, row_offset
+            k = attn_out.shape[1]
+            return (
+                torch.empty(
+                    (out_rows, k), dtype=torch.float8_e4m3fn, device=attn_out.device
+                ),
+                torch.empty((out_rows,), dtype=torch.float32, device=attn_out.device),
+            )
+
+        op.register_fake(_fake)
+        _sigmoid_gate_5d_contig_slice_op = op
+        return op
+
+
+def _get_gqa_qk_norm_rope_5d_op() -> Callable[..., Any]:
+    global _gqa_qk_norm_rope_5d_op
+    if _gqa_qk_norm_rope_5d_op is not None:
+        return _gqa_qk_norm_rope_5d_op
+    with _op_lock:
+        if _gqa_qk_norm_rope_5d_op is not None:
+            return _gqa_qk_norm_rope_5d_op
+
+        op = pallas.jax_op(
+            "pallas::fused_gqa_qk_norm_rope_5d", _gqa_qk_norm_rope_5d_jax
+        )
+
+        def _fake(
+            qkv: torch.Tensor,
+            cos_128: torch.Tensor,
+            sin_128: torch.Tensor,
+            q_weight: torch.Tensor,
+            k_weight: torch.Tensor,
+            eps: float,
+            num_kv_heads: int,
+            q_per_kv: int,
+            head_dim: int,
+            rotary_dim: int,
+            is_gemma: bool,
+        ):
+            del cos_128, sin_128, q_weight, k_weight, eps, rotary_dim, is_gemma
+            m = qkv.shape[0]
+            q_size = num_kv_heads * q_per_kv * head_dim
+            kv_size = num_kv_heads * head_dim
+            return (
+                torch.empty((m, q_size), dtype=torch.bfloat16, device=qkv.device),
+                torch.empty((m, kv_size), dtype=torch.bfloat16, device=qkv.device),
+                torch.empty((m, kv_size), dtype=torch.bfloat16, device=qkv.device),
+            )
+
+        op.register_fake(_fake)
+        _gqa_qk_norm_rope_5d_op = op
         return op
 
 
@@ -1864,6 +2219,192 @@ def _wrap_gdn_output_proj(attn: torch.nn.Module, min_rows: int) -> bool:
     return True
 
 
+def _permute_tensor_axis(
+    t: torch.Tensor, axis: int, perm: torch.Tensor
+) -> torch.Tensor:
+    """Permute ``t`` along ``axis`` into a fresh device buffer (FP8-safe on TPU)."""
+    if t.dtype == torch.float8_e4m3fn and t.device.type == "tpu":
+        return fresh_buffer(
+            t.detach().to(torch.bfloat16).index_select(axis, perm).to(t.dtype)
+        )
+    return fresh_buffer(t.detach().index_select(axis, perm))
+
+
+def _deinterleave_qkv_proj_weights(
+    attn: Any,
+    num_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+) -> bool:
+    """De-interleave GQA ``qkv_proj`` columns to contiguous ``[Q, G, K, V]``.
+
+    Replaces ``attn._project_qkv_gate`` with the matching contiguous split path
+    so decode, fallback, and unaligned batches stay bit-exact (0 ULP).
+    """
+    if getattr(attn, "_tpu_qkv_deinterleaved", False):
+        return True
+    qkv_proj = getattr(attn, "qkv_proj", None)
+    if not isinstance(
+        qkv_proj,
+        (ColumnParallelLinear, MergedColumnParallelLinear, QKVParallelLinear),
+    ):
+        return False
+    q_size = num_heads * head_dim
+    kv_size = num_kv_heads * head_dim
+    total_out = 2 * q_size + 2 * kv_size
+    w: Any = getattr(qkv_proj, "weight", None)
+    if not isinstance(w, torch.Tensor) or w.ndim != 2 or w.is_meta:
+        return False
+    qm = getattr(qkv_proj, "quant_method", None)
+    keep_layout = bool(getattr(qkv_proj, KEEP_VLLM_LAYOUT_ATTR, False))
+    if isinstance(qm, VllmFp8LinearMethodTPU):
+        out_axis = 0 if keep_layout else 1
+    else:
+        flipped = (
+            bool(getattr(qkv_proj, WEIGHT_FLIPPED_ATTR, False)) and not keep_layout
+        )
+        out_axis = 1 if flipped else 0
+    if int(w.shape[out_axis]) != total_out:
+        return False
+    ws: Any = getattr(qkv_proj, "weight_scale", None)
+    if ws is not None:
+        if (
+            not isinstance(ws, torch.Tensor)
+            or ws.is_meta
+            or ws.ndim != 1
+            or int(ws.shape[0]) != total_out
+        ):
+            return False
+    elif getattr(qkv_proj, "weight_scale_inv", None) is not None:
+        return False
+    bias: Any = getattr(qkv_proj, "bias", None)
+    if bias is not None and (
+        not isinstance(bias, torch.Tensor)
+        or bias.is_meta
+        or bias.ndim != 1
+        or int(bias.shape[0]) != total_out
+    ):
+        return False
+
+    perm_list: list[int] = []
+    for h in range(num_heads):
+        perm_list.extend(range(2 * h * head_dim, (2 * h + 1) * head_dim))
+    for h in range(num_heads):
+        perm_list.extend(range((2 * h + 1) * head_dim, (2 * h + 2) * head_dim))
+    perm_list.extend(range(2 * q_size, total_out))
+
+    tpu_bufs: list[torch.Tensor] = []
+    with torch.no_grad():
+        perm = torch.tensor(perm_list, dtype=torch.long, device=w.device)
+        w_new = _permute_tensor_axis(w, out_axis, perm)
+        w.data = w_new
+        if w_new.device.type == "tpu":
+            tpu_bufs.append(w_new)
+        if ws is not None:
+            ws_perm = perm if ws.device == w.device else perm.to(ws.device)
+            ws_new = _permute_tensor_axis(ws, 0, ws_perm)
+            ws.data = ws_new
+            if ws_new.device.type == "tpu":
+                tpu_bufs.append(ws_new)
+        if bias is not None:
+            b_perm = perm if bias.device == w.device else perm.to(bias.device)
+            b_new = _permute_tensor_axis(bias, 0, b_perm)
+            bias.data = b_new
+            if b_new.device.type == "tpu":
+                tpu_bufs.append(b_new)
+    if tpu_bufs:
+        synchronize_tensors(tpu_bufs, wait=True)
+
+    def _project_qkv_gate_contig(
+        qkv: torch.Tensor,
+        positions: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        q, gate, k, v = qkv.split([q_size, q_size, kv_size, kv_size], dim=-1)
+        q = attn.q_norm(q.view(-1, num_heads, head_dim)).view(-1, q_size)
+        k = attn.k_norm(k.view(-1, num_kv_heads, head_dim)).view(-1, kv_size)
+        q, k = attn.rotary_emb(positions, q, k)
+        return q, k, v, gate
+
+    attn._project_qkv_gate = _project_qkv_gate_contig
+    attn._tpu_qkv_deinterleaved = True
+    return True
+
+
+def _eval_gqa_rope_cos_sin_128(
+    rotary_emb: Any,
+    positions: torch.Tensor,
+    query: torch.Tensor,
+    num_tokens: int,
+    rotary_dim: int,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Compute 128-lane padded ``(cos_128, sin_128)`` matching ``rotary_emb``."""
+    spec = getattr(rotary_emb, "_in_graph_spec", None)
+    if spec is not None:
+        pos_for_freq, pos_tokens = rope_in_graph._prepare_in_graph_positions(
+            positions, spec.dim_modalities, is_mrope=spec.is_mrope
+        )
+        if pos_tokens != num_tokens:
+            return None
+        target_dtype = query.dtype if spec.match_query_dtype else spec.cache_dtype
+        cos_sin = rope_in_graph.eval_spec_cos_sin(spec, pos_for_freq, target_dtype)
+        if cos_sin.shape[-1] != rotary_dim:
+            return None
+        cos, sin = cos_sin.chunk(2, dim=-1)
+    else:
+        match_fn = getattr(rotary_emb, "_match_cos_sin_cache_dtype", None)
+        cache = (
+            match_fn(query)
+            if callable(match_fn)
+            else getattr(rotary_emb, "cos_sin_cache", None)
+        )
+        if (
+            not isinstance(cache, torch.Tensor)
+            or cache.ndim != 2
+            or cache.shape[0] == 0
+            or cache.shape[1] != rotary_dim
+        ):
+            return None
+        if positions.ndim == 1:
+            if positions.shape[0] != num_tokens:
+                return None
+            cos_sin = cache[positions]
+            cos, sin = cos_sin.chunk(2, dim=-1)
+        elif positions.ndim == 2:
+            mrope_section = getattr(rotary_emb, "mrope_section", None)
+            if (
+                not mrope_section
+                or positions.shape[0] != 3
+                or positions.shape[1] != num_tokens
+            ):
+                return None
+            cos_sin = cache[positions]
+            cos, sin = cos_sin.chunk(2, dim=-1)
+            if getattr(rotary_emb, "mrope_interleaved", False):
+                cos = apply_interleaved_rope(cos, mrope_section)
+                sin = apply_interleaved_rope(sin, mrope_section)
+            else:
+                cos = torch.cat(
+                    [m[i] for i, m in enumerate(cos.split(mrope_section, dim=-1))],
+                    dim=-1,
+                )
+                sin = torch.cat(
+                    [m[i] for i, m in enumerate(sin.split(mrope_section, dim=-1))],
+                    dim=-1,
+                )
+        else:
+            return None
+    cos_pair = torch.cat((cos, cos), dim=-1)
+    sin_pair = torch.cat((-sin, sin), dim=-1)
+    pad = _COL_ALIGN - rotary_dim
+    if pad > 0:
+        cos_128 = F.pad(cos_pair, (0, pad), value=1.0)
+        sin_128 = F.pad(sin_pair, (0, pad), value=0.0)
+    else:
+        cos_128 = cos_pair
+        sin_128 = sin_pair
+    return cos_128, sin_128
+
+
 def _wrap_gqa_output_proj(attn: torch.nn.Module, min_rows: int) -> bool:
     if getattr(attn, "_tpu_fused_fp8_out_wrapped", False):
         return False
@@ -1891,6 +2432,8 @@ def _wrap_gqa_output_proj(attn: torch.nn.Module, min_rows: int) -> bool:
     num_kv_heads = int(getattr(attn_m, "num_kv_heads", 0) or 0)
     head_dim = int(getattr(attn_m, "head_dim", 0) or 0)
     q_size = int(getattr(attn_m, "q_size", 0) or 0)
+    kv_size = int(getattr(attn_m, "kv_size", 0) or (num_kv_heads * head_dim))
+    total_out = 2 * q_size + 2 * kv_size
     q_per_kv = (num_heads // num_kv_heads) if num_kv_heads > 0 else 0
     can_5d_gate = (
         num_kv_heads >= 1
@@ -1905,9 +2448,72 @@ def _wrap_gqa_output_proj(attn: torch.nn.Module, min_rows: int) -> bool:
         and 128 * o_in_dim * 14 <= _VMEM_BUDGET_BYTES
         and not bool(getattr(attn_m, "use_fused_qk_norm_rope_gate", False))
     )
+    g_blk_w = math.gcd(q_size, total_out) if (q_size > 0 and total_out > 0) else 0
+    deinterleaved = False
+    if (
+        envs.TPU_GQA_FUSED_PRE_ATTN
+        and can_5d_gate
+        and kv_size == num_kv_heads * head_dim
+        and g_blk_w >= _COL_ALIGN
+        and g_blk_w % head_dim == 0
+        and q_size // g_blk_w <= 8
+    ):
+        deinterleaved = _deinterleave_qkv_proj_weights(
+            attn_m, num_heads, num_kv_heads, head_dim
+        )
+
+    gqa_pre_attn_op: Callable[..., Any] | None = None
+    qk_eps = 0.0
+    qk_is_gemma = False
+    rotary_dim = 0
+    if deinterleaved:
+        q_norm = getattr(attn_m, "q_norm", None)
+        k_norm = getattr(attn_m, "k_norm", None)
+        rotary_emb = getattr(attn_m, "rotary_emb", None)
+        ok_qn, q_is_gemma = _is_eligible_norm(q_norm)
+        ok_kn, k_is_gemma = _is_eligible_norm(k_norm)
+        q_eps = float(getattr(q_norm, "variance_epsilon", -1.0)) if ok_qn else -1.0
+        k_eps = float(getattr(k_norm, "variance_epsilon", -2.0)) if ok_kn else -2.0
+        spec = getattr(rotary_emb, "_in_graph_spec", None)
+        r_dim = int(
+            getattr(spec, "rotary_dim", getattr(rotary_emb, "rotary_dim", 0)) or 0
+        )
+        r_neox = bool(
+            getattr(spec, "is_neox_style", getattr(rotary_emb, "is_neox_style", False))
+        )
+        r_hsz = int(getattr(rotary_emb, "head_size", 0) or 0)
+        kv_total = 2 * kv_size
+        if (
+            ok_qn
+            and ok_kn
+            and q_is_gemma == k_is_gemma
+            and q_eps == k_eps
+            and q_eps >= 0.0
+            and int(cast(torch.Tensor, cast(Any, q_norm).weight).shape[0]) == head_dim
+            and int(cast(torch.Tensor, cast(Any, k_norm).weight).shape[0]) == head_dim
+            and r_neox
+            and r_hsz == head_dim
+            and 0 < r_dim <= _COL_ALIGN
+            and r_dim % 2 == 0
+            and kv_total >= _COL_ALIGN
+            and kv_total % _COL_ALIGN == 0
+            and (2 * q_size) % kv_total == 0
+        ):
+            qk_eps = q_eps
+            qk_is_gemma = q_is_gemma
+            rotary_dim = r_dim
+            gqa_pre_attn_op = _get_gqa_qk_norm_rope_5d_op()
+
     sigmoid_gate_op = _get_sigmoid_gate_op()
-    sigmoid_gate_5d_op = _get_sigmoid_gate_5d_op() if can_5d_gate else None
-    sigmoid_gate_5d_slice_op = _get_sigmoid_gate_5d_slice_op() if can_5d_gate else None
+    if can_5d_gate and deinterleaved:
+        sigmoid_gate_5d_op = _get_sigmoid_gate_5d_contig_op()
+        sigmoid_gate_5d_slice_op = _get_sigmoid_gate_5d_contig_slice_op()
+    elif can_5d_gate:
+        sigmoid_gate_5d_op = _get_sigmoid_gate_5d_op()
+        sigmoid_gate_5d_slice_op = _get_sigmoid_gate_5d_slice_op()
+    else:
+        sigmoid_gate_5d_op = None
+        sigmoid_gate_5d_slice_op = None
     fp8_dot_op = _get_fp8_dot_op()
 
     split_out_slot: list[Any] = [None]
@@ -1922,7 +2528,38 @@ def _wrap_gqa_output_proj(attn: torch.nn.Module, min_rows: int) -> bool:
             qkv = pre[1]
         else:
             qkv, _ = attn_m.qkv_proj(hidden_states)
-        q, k, v, gate = attn_m._project_qkv_gate(qkv, positions)
+        used_fused_pre = False
+        if (
+            gqa_pre_attn_op is not None
+            and _can_run_fused_rows(qkv, min_rows)
+            and qkv.shape[1] == total_out
+        ):
+            # Emit FX placeholder uses for q_norm/k_norm before evaluating
+            # cos_sin_cache so placeholder lift order matches _project_qkv_gate
+            # across shape_variants retraces.
+            qw = attn_m.q_norm.weight.view(-1)
+            kw = attn_m.k_norm.weight.view(-1)
+            cs_pair = _eval_gqa_rope_cos_sin_128(
+                attn_m.rotary_emb, positions, qkv, qkv.shape[0], rotary_dim
+            )
+            if cs_pair is not None:
+                q, k, v = gqa_pre_attn_op(
+                    qkv,
+                    cs_pair[0],
+                    cs_pair[1],
+                    qw,
+                    kw,
+                    qk_eps,
+                    num_kv_heads,
+                    q_per_kv,
+                    head_dim,
+                    rotary_dim,
+                    qk_is_gemma,
+                )
+                gate = qkv[:, q_size : 2 * q_size]
+                used_fused_pre = True
+        if not used_fused_pre:
+            q, k, v, gate = attn_m._project_qkv_gate(qkv, positions)
         attn_output = attn_m.attn(q, k, v)
         if (
             gate is not None
@@ -1987,6 +2624,7 @@ def _wrap_gqa_output_proj(attn: torch.nn.Module, min_rows: int) -> bool:
     attn_m._tpu_split_m_out_ready = bool(
         sigmoid_gate_5d_op is not None and reduce_results
     )
+    attn_m._tpu_gqa_fused_pre_attn_enabled = bool(gqa_pre_attn_op is not None)
     return True
 
 
@@ -2510,6 +3148,7 @@ def patch_fused_fp8_mlp(model: torch.nn.Module) -> int:
     gdn_out_patched = 0
     gdn_qkvz_3d_patched = 0
     gqa_out_patched = 0
+    gqa_pre_patched = 0
     if mode in ("outproj", "full"):
         for module in model.modules():
             if _wrap_gdn_output_proj(module, min_rows=min_rows):
@@ -2518,6 +3157,8 @@ def patch_fused_fp8_mlp(model: torch.nn.Module) -> int:
                     gdn_qkvz_3d_patched += 1
             elif _wrap_gqa_output_proj(module, min_rows=min_rows):
                 gqa_out_patched += 1
+                if getattr(module, "_tpu_gqa_fused_pre_attn_enabled", False):
+                    gqa_pre_patched += 1
 
     split_m_patched = 0
     split_m_min_rows = 0
@@ -2531,7 +3172,7 @@ def patch_fused_fp8_mlp(model: torch.nn.Module) -> int:
         logger.info(
             "TPU_FUSED_FP8_MLP=%s: patched %d decoder layer(s) "
             "(gqa_in=%d, gdn_in=%d, gdn_ba=%d), %d standalone MLP(s), and "
-            "output proj (gdn_out=%d, gdn_qkvz_3d=%d, gqa_out=%d) "
+            "output proj (gdn_out=%d, gdn_qkvz_3d=%d, gqa_out=%d, gqa_pre=%d) "
             "(active for 2-D bf16 batches M >= %d, M %% %d == 0; "
             "split_m_ar_overlap=%d, split_min_rows=%d, split_first_pct=%d).",
             mode,
@@ -2543,6 +3184,7 @@ def patch_fused_fp8_mlp(model: torch.nn.Module) -> int:
             gdn_out_patched,
             gdn_qkvz_3d_patched,
             gqa_out_patched,
+            gqa_pre_patched,
             min_rows,
             _ROW_ALIGN,
             split_m_patched,
