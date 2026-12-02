@@ -41,7 +41,7 @@ from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
 from vllm_torchtpu.layers.adapter import linear_common
 from vllm_torchtpu.layers.adapter.linear_common import WEIGHT_FLIPPED_ATTR
 from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.models.qwen3_5 import hooks
+from vllm_torchtpu.models.qwen3_5 import hooks, settings
 from vllm_torchtpu.models.qwen3_5.kernels import gated_norm_quant as gnq
 
 logger = init_logger(__name__)
@@ -159,13 +159,15 @@ def install(model: torch.nn.Module) -> int:
     return len(layers)
 
 
-def install_if_supported(model: torch.nn.Module) -> int:
+def install_if_supported(model: torch.nn.Module, strict: bool = False) -> int:
     """:func:`install` when every gated-delta-net layer can take the fused
-    path, else nothing; the number of layers routed.
+    path; the number of layers routed.
 
-    A model without GDN layers (a pipeline stage or a draft without them) or
-    with a layer the kernel cannot serve (for example a BF16 or block-scaled
-    out_proj) keeps the ``RMSNormGated`` + linear path.
+    A model without GDN layers (a pipeline stage or a draft without them)
+    keeps the ``RMSNormGated`` + linear path. So does a model with a layer the
+    kernel cannot serve (for example a BF16 or block-scaled out_proj), with
+    one log line; with ``strict`` (the setting asked for the kernel), such a
+    layer raises instead.
     """
     layers = [
         module
@@ -176,6 +178,13 @@ def install_if_supported(model: torch.nn.Module) -> int:
         return 0
     for layer in layers:
         reason = unsupported_reason(layer)
+        if reason is not None and strict:
+            raise NotImplementedError(
+                f"additional_config[{settings.SECTION!r}]"
+                f"['fused_gdn_norm_quant'] is true, but the fused GDN gated norm "
+                f"+ FP8 quantization cannot serve {layer.prefix}: {reason}. Unset "
+                "the setting to keep RMSNormGated and the FP8 linear."
+            )
         if reason is not None:
             logger.info(
                 "[GDN] Fused gated norm + FP8 quantization not used: %s: %s.",
@@ -190,10 +199,15 @@ def route_loaded_model(model: torch.nn.Module) -> int:
     """Route the GDN output projections of a model vLLM's loader finished
     through the fused kernel when the engine config it is loaded under turns
     the kernel on (``hooks.fused_gdn_norm_quant``) and every GDN layer
-    allows it. Returns the number of layers routed."""
-    if not hooks.fused_gdn_norm_quant(get_current_vllm_config()):
+    allows it. When the setting is explicitly true, a GDN layer the kernel
+    cannot serve raises; a model without GDN layers is left alone either way.
+    Returns the number of layers routed."""
+    vllm_config = get_current_vllm_config()
+    if not hooks.fused_gdn_norm_quant(vllm_config):
         return 0
-    return install_if_supported(model)
+    # An explicit true must not quietly keep the unfused path.
+    explicit = settings.get(vllm_config).fused_gdn_norm_quant is True
+    return install_if_supported(model, strict=explicit)
 
 
 def install_after_loading() -> None:

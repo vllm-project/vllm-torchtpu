@@ -380,8 +380,9 @@ def _model_config(architectures, shape):
 @pytest.mark.parametrize("on", [True, False])
 def test_a_loaded_model_routes_when_the_engines_rule_holds(monkeypatch, on):
     """The loader's routing reads the rule from the engine config the model is
-    loaded under and routes only when it holds."""
-    engine = object()
+    loaded under and routes only when it holds (here with the setting unset,
+    so a layer the kernel cannot serve would not raise)."""
+    engine = _entry_decode_leg(lora=False)
     monkeypatch.setattr(gated_norm_quant_op, "get_current_vllm_config", lambda: engine)
     rule = Mock(return_value=on)
     monkeypatch.setattr(hooks, "fused_gdn_norm_quant", rule)
@@ -391,7 +392,7 @@ def test_a_loaded_model_routes_when_the_engines_rule_holds(monkeypatch, on):
     got = gated_norm_quant_op.route_loaded_model(model)
     rule.assert_called_once_with(engine)
     if on:
-        install.assert_called_once_with(model)
+        install.assert_called_once_with(model, strict=False)
         assert got == 3
     else:
         install.assert_not_called()
@@ -423,9 +424,10 @@ def test_the_patch_installs_the_routing_for_qwen3_5_engines_only(
     assert after_loading.called is installs
 
 
-def _entry_decode_leg(lora):
+def _entry_decode_leg(lora, setting=None):
     """A validation entry's decode leg (397B on TPU7x, TP8 + DCP4), with or
-    without LoRA, as the rule reads it."""
+    without LoRA and with ``fused_gdn_norm_quant`` unset or set, as the rule
+    reads it."""
     return SimpleNamespace(
         model_config=_model_config(QWEN35, SHAPE_397B),
         parallel_config=SimpleNamespace(
@@ -435,7 +437,9 @@ def _entry_decode_leg(lora):
         ),
         kv_transfer_config=SimpleNamespace(kv_role="kv_consumer"),
         lora_config=SimpleNamespace(max_loras=1) if lora else None,
-        additional_config={},
+        additional_config=(
+            {} if setting is None else {"qwen3_5": {"fused_gdn_norm_quant": setting}}
+        ),
     )
 
 
@@ -485,3 +489,68 @@ def test_vllms_loader_calls_the_post_processing_by_its_module_name():
     tracing decorator)."""
     load_model = inspect.unwrap(base_loader.BaseModelLoader.load_model)
     assert "process_weights_after_loading" in load_model.__code__.co_names
+
+
+def test_an_explicit_setting_refuses_a_gdn_layer_the_kernel_cannot_serve(
+    make_gdn_attention, host_ops, monkeypatch
+):
+    """With fused_gdn_norm_quant set to true, a GDN layer the kernel cannot
+    serve (here a BF16 out_proj) raises at load, naming the layer and the
+    reason; with the setting unset (the default turns the kernel on at an
+    entry's leg) the same layer keeps RMSNormGated + out_proj."""
+    monkeypatch.setattr(hooks, "_chip_family", lambda: "7x")
+    attention = _loaded_gdn(make_gdn_attention, host_ops, quantization="bf16")
+    model = torch.nn.ModuleList([attention])
+    explicit = _entry_decode_leg(lora=False, setting=True)
+    monkeypatch.setattr(
+        gated_norm_quant_op, "get_current_vllm_config", lambda: explicit
+    )
+    with pytest.raises(
+        NotImplementedError, match="fused_gdn_norm_quant'] is true"
+    ) as e:
+        gated_norm_quant_op.route_loaded_model(model)
+    assert attention.prefix in str(e.value) and "not float8_e4m3fn" in str(e.value)
+    assert attention.fused_output_projection is None
+
+    default = _entry_decode_leg(lora=False)
+    monkeypatch.setattr(gated_norm_quant_op, "get_current_vllm_config", lambda: default)
+    assert gated_norm_quant_op.route_loaded_model(model) == 0
+    assert attention.fused_output_projection is None
+
+
+def test_an_explicit_setting_leaves_a_model_without_gdn_layers_alone(monkeypatch):
+    """A pipeline stage or a draft without GDN layers is not an error under
+    fused_gdn_norm_quant: true: nothing is routed."""
+    explicit = _entry_decode_leg(lora=False, setting=True)
+    monkeypatch.setattr(
+        gated_norm_quant_op, "get_current_vllm_config", lambda: explicit
+    )
+    assert gated_norm_quant_op.route_loaded_model(torch.nn.Linear(2, 2)) == 0
+
+
+@pytest.mark.parametrize(
+    "lora, setting, refused",
+    [(True, True, True), (True, None, False), (False, True, False)],
+)
+def test_the_config_hook_refuses_the_gdn_setting_with_lora_at_engine_start(
+    monkeypatch, lora, setting, refused
+):
+    """fused_gdn_norm_quant: true with LoRA is refused by the Qwen3.5 config
+    hook, before any worker starts; unset with LoRA, or true without it,
+    passes."""
+    from vllm.model_executor.models.config import (
+        Qwen3_5ForConditionalGenerationConfig,
+    )
+
+    monkeypatch.setattr(
+        Qwen3_5ForConditionalGenerationConfig,
+        "verify_and_update_config",
+        staticmethod(lambda vllm_config: None),
+    )
+    monkeypatch.setattr(hooks, "apply_serving_defaults", lambda vllm_config: None)
+    engine = _entry_decode_leg(lora=lora, setting=setting)
+    if refused:
+        with pytest.raises(ValueError, match="LoRA"):
+            hooks.TPUQwen35MoeConfig.verify_and_update_config(engine)
+    else:
+        hooks.TPUQwen35MoeConfig.verify_and_update_config(engine)
