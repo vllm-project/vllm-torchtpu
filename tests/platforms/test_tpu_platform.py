@@ -47,6 +47,7 @@ from vllm_torchtpu.platforms.tpu_platform import (
     TPU_3D_TORUS_MULTIHOST_TOPOLOGY_MAP,
     TPU_8I_MULTIHOST_TOPOLOGY_MAP,
     TpuPlatform,
+    _validate_artifact_store_config,
     _validate_executable_reload_config,
     _validate_lora_config,
     _validate_peer_replay_config,
@@ -2162,6 +2163,31 @@ def test_peer_replay_requires_the_compile_cache(
             _validate_peer_replay_config()
     else:
         _validate_peer_replay_config()
+
+
+@pytest.mark.parametrize(
+    "additional_config, disable_cache, raises",
+    [
+        ({"tpu_artifact_store": True}, "1", "VLLM_DISABLE_COMPILE_CACHE"),
+        ({"tpu_artifact_store": True}, "0", None),
+        ({"tpu_artifact_store": False}, "1", None),
+        ({}, "1", None),
+        ({"tpu_artifact_store": "yes"}, "0", "must be a bool"),
+    ],
+)
+def test_artifact_store_requires_the_compile_cache(
+    monkeypatch, additional_config, disable_cache, raises
+):
+    """The store keeps and replays vLLM's compile-cache artifacts, so turning
+    it on with VLLM_DISABLE_COMPILE_CACHE=1 fails at startup, as for peer
+    replay; a non-bool value fails too. Off by default."""
+    monkeypatch.setenv("VLLM_DISABLE_COMPILE_CACHE", disable_cache)
+    config = SimpleNamespace(additional_config=additional_config)
+    if raises:
+        with pytest.raises(ValueError, match=raises):
+            _validate_artifact_store_config(config)
+    else:
+        _validate_artifact_store_config(config)
 
 
 @pytest.mark.parametrize("wait", ["-1", "nan", "soon"])
