@@ -31,7 +31,7 @@ import torch.nn.functional as F
 from vllm.models.qwen4_exp.common import hyperconnection as common_hc
 
 from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.models.qwen4_exp.experimental import envs
+from vllm_torchtpu.models.qwen4_exp.experimental import envs, plan
 from vllm_torchtpu.models.qwen4_exp.experimental.kernels.hc_prefill_policy import (
     AUTO_COMBINE_TILE,
     AUTO_MIN_TOKENS,
@@ -75,8 +75,8 @@ def prefill_full_variant() -> tuple[bool, bool]:
     0.9712 / 0.9719 (UP_T) and 0.9712 (UP_T + INJECT), and the kernels are
     bitwise equal to the default variant on TPU in isolation.
     """
-    up_t = envs.VLLM_TPU_HC_PREFILL_UP_T
-    inject = envs.VLLM_TPU_HC_PREFILL_INJECT
+    up_t = bool(plan.value("VLLM_TPU_HC_PREFILL_UP_T"))
+    inject = bool(plan.value("VLLM_TPU_HC_PREFILL_INJECT"))
     if (up_t or inject) and sparse_core_all_gather_offload():
         logger.warning_once(
             "VLLM_TPU_HC_PREFILL_UP_T / VLLM_TPU_HC_PREFILL_INJECT are ignored "
@@ -588,7 +588,7 @@ class GatedResidual(common_hc.GatedResidual):
         path. Piecewise compilation orders a subgraph's inputs by first use, so
         a fused decode bucket and an unfused/prefill bucket of the same model
         then take the same inputs in the same order; the shape-variant hand-over
-        refuses a bucket whose inputs moved (h21 j-b1210ac2).
+        refuses a bucket whose inputs moved.
         """
         if not self.use_combine or not hasattr(self, "block_inject_weight"):
             return hyper_input, norm

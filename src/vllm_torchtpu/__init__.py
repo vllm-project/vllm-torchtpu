@@ -1730,7 +1730,7 @@ def _patch_vllm_qsa_dcp_fine_prefix_hits() -> None:
             _register_sequence_tail_entries(coordinator, request, FullAttentionManager)
         return original_free(self, request)
 
-    free._tpu_qsa_seq_tail_patch = True
+    free._tpu_qsa_seq_tail_patch = True  # pyrefly: ignore[missing-attribute]
     KVCacheManager.free = free
     logger.info("Applied TPU patch: QSA DCP hash-unit prefix hits.")
 

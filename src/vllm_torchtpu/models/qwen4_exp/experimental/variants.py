@@ -54,7 +54,8 @@ def _large_batch(vllm_config: Any) -> bool:
 
 
 def _below_full_hbm(vllm_config: Any) -> bool:
-    return float(vllm_config.cache_config.gpu_memory_utilization) < 0.95
+    util = getattr(vllm_config.cache_config, "gpu_memory_utilization", None)
+    return util is not None and float(util) < 0.95
 
 
 _LARGE_BATCH = {

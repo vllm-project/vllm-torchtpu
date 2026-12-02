@@ -397,6 +397,7 @@ class TestBufferedStepPosting:
 
         runner = SimpleNamespace(
             execute_model_state=None,
+            input_batch=SimpleNamespace(num_reqs=1 if tokens else 0),
             _update_states=lambda _so: None,
             scheduler_config=SimpleNamespace(async_scheduling=False),
             _mtp_prefill_only=False,

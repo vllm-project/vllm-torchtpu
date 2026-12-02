@@ -110,12 +110,21 @@ def _text_config(**overrides: object) -> Qwen4ExpTextConfig:
     ],
 )
 def test_qwen4_exp_is_registered(arch: str) -> None:
+    from vllm.model_executor.models.config import VerifyAndUpdateConfig
+
+    from vllm_torchtpu.models.qwen4_exp.experimental.model import (
+        Qwen4ExpForCausalLM as ExperimentalQwen4ExpForCausalLM,
+    )
+
     previous_model = ModelRegistry.models.get(arch)
     previous_config = MODELS_CONFIG_MAP.get(arch)
     try:
         register_layers()
-        assert ModelRegistry.models[arch].load_model_cls() is Qwen4ExpForCausalLM
-        assert MODELS_CONFIG_MAP[arch] is TPUQwen4ExpConfig
+        assert (
+            ModelRegistry.models[arch].load_model_cls()
+            is ExperimentalQwen4ExpForCausalLM
+        )
+        assert issubclass(MODELS_CONFIG_MAP[arch], VerifyAndUpdateConfig)
         assert arch in QWEN_GDN_ARCHITECTURES
     finally:
         if previous_model is None:

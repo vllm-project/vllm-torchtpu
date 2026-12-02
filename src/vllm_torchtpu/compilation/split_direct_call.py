@@ -51,7 +51,9 @@ _HANDSHAKE_FIRST = "if self.recompile_fn is None:\n    return"
 
 def _body(fn) -> list:
     """`fn`'s statements, docstring left out."""
-    body = ast.parse(textwrap.dedent(inspect.getsource(fn))).body[0].body
+    stmt = ast.parse(textwrap.dedent(inspect.getsource(fn))).body[0]
+    assert isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef))
+    body = stmt.body
     if (
         body
         and isinstance(body[0], ast.Expr)
@@ -138,7 +140,7 @@ def install(split_cls: type, wrapper_cls: type) -> None:
         # looked up per call: FX symbolic tracing patches nn.Module.__call__
         return torch.nn.Module.__call__(self, *args, **kwargs)
 
-    call._tpu_direct = True
+    call._tpu_direct = True  # pyrefly: ignore[missing-attribute]
     split_cls.__call__ = call
     wrapper_cls.__call__ = wrapper_call
 

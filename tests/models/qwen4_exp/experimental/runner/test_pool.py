@@ -87,7 +87,7 @@ def test_pool_initialize_builds_mamba_plan_from_materialized_layers(monkeypatch,
         NS(kv_cache_spec=spec, layer_names=["gdn", "gdn.alias"]),
         NS(kv_cache_spec=spec, layer_names=["ple"]),
     ]
-    config = NS(kv_cache_groups=groups)
+    config = NS(num_blocks=4, kv_cache_tensors=[], kv_cache_groups=groups)
     runner = NS(
         device=torch.device("cpu"),
         vllm_config=NS(),

@@ -22,7 +22,7 @@ whole output in a fresh parser engine with tool parsing on: every chunk of a
 tool call recomputes the call's full argument JSON (regex conversion plus the
 safe-prefix scan), which is quadratic in the argument length. One long tool
 argument (a large file write) holds the API server's event loop, and with it
-every request, for minutes (j-2514e030: 333 s, py-spy in
+every request, for minutes (observed 333 s, py-spy in
 ``_qwen3_arg_converter`` / ``_safe_arg_prefix`` under ``count_reasoning_tokens``).
 
 The reasoning count only depends on the reasoning section, so the re-parse

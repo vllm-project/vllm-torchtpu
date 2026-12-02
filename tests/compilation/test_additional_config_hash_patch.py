@@ -39,7 +39,7 @@ from vllm_torchtpu.runner.utils import (
     TPU_AUTO_RUNAI_MEMORY_LIMIT_KEY,
     VOCAB_PARALLEL_SAMPLING_KEY,
 )
-from vllm_torchtpu.worker import cpu_pinning
+from vllm_torchtpu.worker import cpu_pinning, kv_budget_pin
 
 KEY = PHASED_PROFILER_DECODE_ONLY_KV_LEN_THRESHOLD_KEY
 PREFILL_KEY = PHASED_PROFILER_PREFILL_ONLY_KV_LEN_THRESHOLD_KEY
@@ -216,6 +216,7 @@ def test_ignored_keys_match_the_keys_the_runner_reads(patched_compile_factors):
         SAMPLING_KEY,
         STORE_KEY,
         cpu_pinning.KEY,
+        kv_budget_pin.KEY,
     } == HASH_IGNORED_ADDITIONAL_CONFIG_KEYS
     assert patched_compile_factors(_StubVllmConfig({})) == patched_compile_factors(
         _StubVllmConfig({RUNAI_MEM_KEY: 5 << 30})

@@ -248,8 +248,13 @@ class GDNConfig:
                 if head_groups * b * b <= 256:
                     return b
             return 2
-        # GDN: between-block updates scale as 1 / B.
-        return max(2, min(16, 16 // head_groups))
+        # GDN: between-block updates scale as 1 / B. Pick the largest power of
+        # two satisfying head_groups * B <= 16 so B divides every power-of-two
+        # chunk size.
+        for b in (16, 8, 4):
+            if head_groups * b <= 16:
+                return b
+        return 2
 
     @property
     def use_recurrent(self) -> bool:

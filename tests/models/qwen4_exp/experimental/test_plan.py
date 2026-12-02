@@ -48,7 +48,9 @@ def test_every_profile_pins_every_slot_with_known_variants():
             assert choices and set(choices) <= set(VARIANTS[slot]), (name, slot)
 
 
-def test_unbound_plan_names_a_variant_of_every_slot():
+def test_unbound_plan_names_a_variant_of_every_slot(monkeypatch):
+    monkeypatch.setattr(plan, "_bound", None)
+    monkeypatch.setattr(plan, "_bound_config_overrides", {})
     assert set(plan.UNBOUND_PLAN) == set(VARIANTS)
     assert plan.features()["QWEN4_EXP_PACK_MAIN_KV"] is False  # plain, unbound
     for slot, name in plan.UNBOUND_PLAN.items():
