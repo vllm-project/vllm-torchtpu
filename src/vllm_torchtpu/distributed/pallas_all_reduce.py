@@ -82,6 +82,8 @@ class _Armed:
     # (`armed_for`).
     mesh: Any = None
     max_bytes: int = 0
+    # The op's `_make_op` arguments (`reduce_body`).
+    op_args: tuple = ()
 
 
 _ARMED: _Armed | None = None
@@ -284,23 +286,34 @@ def _hier_table(mesh, n: int, hidden: int) -> np.ndarray | None:
         return None
 
 
+def _op_body(mesh, max_bytes: int, direct_rows: int = 0,
+             qdq_min_rows: int = 0, qar_min_rows: int = 0,
+             hier_tab: np.ndarray | None = None,
+             rh_tab: np.ndarray | None = None):
+    """The op's per-device body over (x, rank) (`_make_op`'s arguments)."""
+    axis = mesh.axis_names[0]
+    qar_tab = qar.layout_table(_qar_devices(mesh)) if qar_min_rows else None
+    hier_rows = max(envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_ROWS, 0) if hier_tab is not None else 0
+    return _body(int(mesh.size), max_bytes, axis, direct_rows, qdq_min_rows,
+                 qar_min_rows, qar_tab, hier_rows, hier_tab,
+                 envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_MODE,
+                 envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_MIN_ROWS, rh_tab,
+                 max(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS, 0),
+                 envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE,
+                 max(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_PARTS, 1),
+                 max(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS, 0))
+
+
 def _make_op(mesh, max_bytes: int, direct_rows: int = 0,
              qdq_min_rows: int = 0, qar_min_rows: int = 0,
              hier_tab: np.ndarray | None = None,
              rh_tab: np.ndarray | None = None):
     axis = mesh.axis_names[0]
-    qar_tab = qar.layout_table(_qar_devices(mesh)) if qar_min_rows else None
     hier_rows = max(envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_ROWS, 0) if hier_tab is not None else 0
     specs = (P(axis), P(axis))
     sharded = jax.shard_map(
-        _body(int(mesh.size), max_bytes, axis, direct_rows, qdq_min_rows,
-              qar_min_rows, qar_tab, hier_rows, hier_tab,
-              envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_MODE,
-              envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_MIN_ROWS, rh_tab,
-              max(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS, 0),
-              envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE,
-              max(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_PARTS, 1),
-              max(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS, 0)),
+        _op_body(mesh, max_bytes, direct_rows, qdq_min_rows, qar_min_rows,
+                 hier_tab, rh_tab),
         mesh=mesh,
         in_specs=specs,
         out_specs=P(axis),
@@ -654,7 +667,8 @@ def arm(hidden: int, device: torch.device) -> bool:
     direct_rows = max(envs.TPU_TP_PALLAS_ALL_REDUCE_DIRECT_ROWS, 0)
     hier_tab = _hier_table(mesh, n, hidden)
     rh_tab = _rh_table(mesh, n)
-    op = _make_op(mesh, max_bytes, direct_rows, hier_tab=hier_tab, rh_tab=rh_tab)
+    op_args = (mesh, max_bytes, direct_rows, 0, 0, hier_tab, rh_tab)
+    op = _make_op(*op_args)
     rank = torch.tensor([[mesh_index]], dtype=torch.int32, device=device)
     failures = _gather(_selftest(op, rank, mesh_index, n, hidden, device))
     if any(failures):
@@ -729,8 +743,9 @@ def arm(hidden: int, device: torch.device) -> bool:
                     ext, [round(r["rel"], 5) for r in seen])
     qar_min_rows = envs.TPU_TP_QAR_MIN_TOKENS
     if qar_min_rows > 0:
-        op = _make_op(mesh, max_bytes, direct_rows, _qdq_min_rows(), qar_min_rows,
-                      hier_tab, rh_tab)
+        op_args = (mesh, max_bytes, direct_rows, _qdq_min_rows(), qar_min_rows,
+                   hier_tab, rh_tab)
+        op = _make_op(*op_args)
         seen = _gather(_qar_selftest(op, rank, n, hidden, device, qar_min_rows))
         if len({r["digest"] for r in seen}) != 1 or max(r["rel"] for r in seen) >= 0.03:
             raise RuntimeError(f"qar_all_reduce: self-test failed: {seen}")
@@ -743,8 +758,8 @@ def arm(hidden: int, device: torch.device) -> bool:
     if qdq_min_rows and qar_min_rows <= 0:
         # The self-test checks exact sums; the emulation rounds, so it runs on
         # the plain op above and serving gets the rounding one.
-        op = _make_op(mesh, max_bytes, direct_rows, qdq_min_rows, hier_tab=hier_tab,
-                      rh_tab=rh_tab)
+        op_args = (mesh, max_bytes, direct_rows, qdq_min_rows, 0, hier_tab, rh_tab)
+        op = _make_op(*op_args)
         logger.info(
             "tp_all_reduce: int8 payload emulation ON (TPU_TP_AR_QDQ_ROWS=%d) on"
             " all-reduces of >= %d rows",
@@ -841,6 +856,7 @@ def arm(hidden: int, device: torch.device) -> bool:
         gather_op=gather_op,
         mesh=mesh,
         max_bytes=max_bytes,
+        op_args=op_args,
     )
     logger.info(
         "tp_all_reduce: armed over %d ranks (mesh index %d), Pallas up to %d B views"
@@ -947,6 +963,13 @@ def tp_all_gather(x: torch.Tensor, dim: int = 0) -> torch.Tensor:
     blocks = gathered.view(x.dtype).view(-1, *x.shape)  # [n, *x.shape]
     dim = dim % x.dim()
     return torch.cat(blocks.unbind(0), dim=dim) if dim else blocks.flatten(0, 1)
+def reduce_body(armed: _Armed):
+    """The armed op's per-device all-reduce of (x, rank), for use under
+    shard_map over `armed.mesh`: for kernels that fold this all-reduce in
+    (TPU_MINIMAX_M3_FUSED_RESIDUAL_AR)."""
+    return _op_body(*armed.op_args)
+
+
 def armed_for(ranks) -> _Armed | None:
     """The armed op's record (mesh, mesh index, byte cap) when it serves the
     group of `ranks`, else None: for kernels that run over its mesh."""
