@@ -44,7 +44,7 @@ from vllm_torchtpu.kernels.qwen4_exp.fused_kv_write import read_ring_and_tags_co
 from vllm_torchtpu.kernels.qwen4_exp.pooled_qsa import compressed_kernel_pages
 from vllm_torchtpu.kernels.qwen4_exp.qsa_state import read_ring_and_tags
 
-from .qwen38_wholestep_inputs_kernel import fused_step_inputs
+from .qwen38_wholestep_inputs_kernel import fused_inputs_supported, fused_step_inputs
 
 RING_ROWS = 8  # newest positions kept per request (lane = position % 8), >= ratio
 IDX_DIM = 128
@@ -197,16 +197,34 @@ def qsa_step_inputs(
     # 4). Addressed by `pooled_qsa.compressed_kernel_pages`, the stock selection's own
     # mapping.
     lp = pool.shape[1] // 128
-    if envs.VLLM_TPU_MK_WHOLE_INPUTS_KERNEL:
-        cslots = [cslot for _, cslot in slots]
+    ring_kw = dict(ring_elements=RING_ROWS * IDX_DIM, tag_elements=RING_ROWS * 2)
+    # Shapes the kernel does not take (tables or caps off whole 128-lane rows, e.g. a
+    # 32K cap) keep the XLA paths.
+    kernel = envs.VLLM_TPU_MK_WHOLE_INPUTS_KERNEL and fused_inputs_supported(
+        pool, tables, trig, n_req, pages_per_seq=pages_per_seq, n_ck=n_ck, lp=lp,
+        **ring_kw,
+    )
+    if kernel:
         fused = fused_step_inputs(
-            pool, tables, cslots, trig, positions, starts, context, T=T, nreq=nreq,
-            pages_per_seq=pages_per_seq, n_ck=n_ck, lp=lp,
-            physical=carrier_pages_per_block(pool), group=GROUP,
-            ring_elements=RING_ROWS * IDX_DIM, tag_elements=RING_ROWS * 2,
+            pool,
+            tables,
+            [cslot for _, cslot in slots],
+            trig,
+            positions,
+            starts,
+            context,
+            T=T,
+            nreq=nreq,
+            pages_per_seq=pages_per_seq,
+            n_ck=n_ck,
+            lp=lp,
+            physical=carrier_pages_per_block(pool),
+            group=GROUP,
+            **ring_kw,
         )
         mtab, cktab, ring, ring_tags = (
-            fused[k] for k in ("mtab", "cktab", "ring", "ring_tags"))
+            fused[k] for k in ("mtab", "cktab", "ring", "ring_tags")
+        )
         if not layer_major_tables:
             mtab = mtab.reshape(-1, mtab.shape[-1])
             cktab = cktab.reshape(-1, cktab.shape[-1])
@@ -250,9 +268,10 @@ def qsa_step_inputs(
 
     if manager_pages:
         cktab = manager_page_table(cktab, manager_pages, lp, carrier_pages_per_block(pool))
-    if envs.VLLM_TPU_MK_WHOLE_INPUTS_KERNEL:
+    if kernel:
         nvis, tail, ctx, rope, rope_rows = (
-            fused[k] for k in ("nvis", "tail", "ctx", "rope", "rope_rows"))
+            fused[k] for k in ("nvis", "tail", "ctx", "rope", "rope_rows")
+        )
     else:
         nvis, tail = lens // GROUP, lens % GROUP
         pos = _fit(positions.astype(jnp.int32), M)

@@ -21,36 +21,24 @@ import pytest
 
 from vllm_torchtpu.megakernel_runtime.qwen38_wholestep_inputs import qsa_step_inputs
 
+P = pytest.param
+
 
 @pytest.mark.parametrize(
-    "n_req,nreq,Bq,main_w,pps,layer_major,L",
+    "n_req,nreq,Bq,main_w,comp_w,pps,max_groups,layer_major,L,fused",
     [
-        (16, 4, 4, 512, 512, True, 12),  # served: one live request
-        (16, 4, 16, 512, 512, True, 12),  # four
-        (
-            16,
-            4,
-            8,
-            256,
-            512,
-            False,
-            12,
-        ),  # a narrower main table than the cap: zero columns
-        (
-            3,
-            4,
-            12,
-            512,
-            256,
-            True,
-            12,
-        ),  # fewer runner requests than kernel rows; cropped
-        (16, 4, 20, 512, 512, True, 12),  # more positions than kernel rows
-        (16, 4, 8, 512, 2048, True, 1),  # one layer (the L47 tail, the MTP draft)
+        P(16, 4, 4, 512, 128, 512, 16384, True, 12, True, id="served-1req"),
+        P(16, 4, 16, 512, 128, 512, 16384, True, 12, True, id="served-4req"),
+        P(16, 4, 8, 256, 128, 512, 16384, False, 12, True, id="narrow-main-zero-cols"),
+        P(3, 4, 12, 512, 128, 256, 16384, True, 12, True, id="few-runner-reqs-cropped"),
+        P(16, 4, 20, 512, 128, 512, 16384, True, 12, True, id="positions-past-rows"),
+        P(16, 4, 8, 512, 128, 2048, 16384, True, 1, True, id="one-layer-tail-draft"),
+        P(16, 12, 40, 512, 128, 512, 16384, True, 12, True, id="wholerows48"),
+        P(16, 4, 8, 64, 260, 64, 8192, True, 12, False, id="32k-cap-keeps-xla"),
     ],
 )
 def test_fused_inputs_are_the_batched_inputs(
-    n_req, nreq, Bq, main_w, pps, layer_major, L, monkeypatch
+    n_req, nreq, Bq, main_w, comp_w, pps, max_groups, layer_major, L, fused, monkeypatch
 ):
     from jax.experimental import pallas as pl
     from jax.experimental.pallas import tpu as pltpu
@@ -69,12 +57,11 @@ def test_fused_inputs_are_the_batched_inputs(
     )
     rng = np.random.default_rng(n_req * 100 + Bq)
     pool = jnp.asarray(rng.normal(0, 1, (64, 512, 1, 4, 256)), jnp.float8_e4m3fn)
-    T, max_groups = 4, 16384
-    n_ck = max_groups // 32
+    T = 4
     tables = [
         tuple(
             jnp.asarray(rng.integers(-1, 64, size=n_req * c), jnp.int32)
-            for c in (32, main_w, n_ck // 4)
+            for c in (32, main_w, comp_w)
         )
         for _ in range(L)
     ]
@@ -110,6 +97,10 @@ def test_fused_inputs_are_the_batched_inputs(
         )
         fn = jax.jit(lambda p, tb, *a: qsa_step_inputs(p, tb, slots, *a, **kw))
         outs[flag] = fn(*args)
+        if flag:  # unsupported shapes take the XLA path
+            assert (
+                "qwen38_wholestep_qsa_inputs" in str(jax.make_jaxpr(fn)(*args))
+            ) == fused
     want, got = outs[False], outs[True]
     assert np.asarray(want["qsa_ring"]).any() and np.asarray(want["ring_tags"]).any()
     assert want.keys() == got.keys()

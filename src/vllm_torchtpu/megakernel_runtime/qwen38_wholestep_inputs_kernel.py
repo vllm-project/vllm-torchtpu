@@ -37,6 +37,36 @@ TRIG_TILE = 8  # rows of a 16-bit HBM tile
 _RING_TABS, _TABLES, _TRIG, _RING, _OUT = range(5)  # DMA semaphores
 
 
+def fused_inputs_supported(
+    pool: Any,
+    tables: list[tuple[Any, Any, Any]],
+    trig: Any,
+    n_req: int,
+    *,
+    pages_per_seq: int,
+    n_ck: int,
+    lp: int,
+    ring_elements: int,
+    tag_elements: int,
+) -> bool:
+    """Whether `fused_step_inputs` takes these shapes: one table shape for every layer,
+    page tables, caps and key pages in whole 128-lane rows, whole RoPE tiles, the ring
+    in whole pool rows and the tags in one token."""
+    sizes = [tuple(t.size for t in tab) for tab in tables]
+    widths = [size // n_req for size in sizes[0][1:]]
+    ring_tokens, ring_rows = region_rows(pool, ring_elements, jnp.bfloat16)
+    tag_tokens, _ = region_rows(pool, tag_elements, jnp.int32)
+    return (
+        all(size == sizes[0] for size in sizes)
+        and all(w % LANES == 0 for w in widths + [pages_per_seq, n_ck])
+        and LANES % lp == 0
+        and trig.shape[0] % TRIG_TILE == 0
+        and pool.shape[-1] % LANES == 0
+        and ring_rows * pool.shape[-1] == ring_elements
+        and tag_tokens == 1
+    )
+
+
 def fused_step_inputs(
     pool: Any,
     tables: list[tuple[Any, Any, Any]],
@@ -64,25 +94,24 @@ def fused_step_inputs(
     `rope_rows` (`trig` at the positions, then at each request's group start) as BF16
     and `rope` as F32. Tables: `tables[o]` = layer o's flat `(ring, main, compressed)`.
     """
+    assert fused_inputs_supported(
+        pool,
+        tables,
+        trig,
+        len(context),
+        pages_per_seq=pages_per_seq,
+        n_ck=n_ck,
+        lp=lp,
+        ring_elements=ring_elements,
+        tag_elements=tag_elements,
+    )
     L, M, n_req, Bq = len(tables), nreq * T, len(context), len(positions)
     rows_avail = min(n_req, nreq)
-    assert all(
-        tuple(t.size for t in tab) == tuple(t.size for t in tables[0]) for tab in tables
-    ), "one table shape for every layer"
     ring_cols = tables[0][0].size // n_req
-    widths = [t.size // n_req for t in tables[0][1:]]
-    assert all(w % LANES == 0 for w in widths), widths
-    assert pages_per_seq % LANES == 0 and n_ck % LANES == 0 and LANES % lp == 0
-    main_w, comp_w = (w // LANES for w in widths)
+    main_w, comp_w = (t.size // n_req // LANES for t in tables[0][1:])
     ring_tokens, ring_rows = region_rows(pool, ring_elements, jnp.bfloat16)
-    tag_tokens, _ = region_rows(pool, tag_elements, jnp.int32)
-    assert ring_rows * pool.shape[-1] == ring_elements and tag_tokens == 1, (
-        ring_rows,
-        tag_tokens,
-    )
     lane_rows = pool.shape[-1] // LANES  # ring rows as [.., 128] lanes
     n_rope = M + nreq
-    assert trig.shape[0] % TRIG_TILE == 0, trig.shape
     count = L * nreq
 
     def kernel(pos_ref, starts_ref, ctx_ref, pool_ref, trig_ref, *refs):
@@ -126,13 +155,12 @@ def fused_step_inputs(
                 for src, dst, w in ((main_t, main_v, main_w), (comp_t, comp_v, comp_w))
             ]
 
-        def ctx(q):
-            return ctx_ref[q] if q < n_req else jnp.int32(0)
-
-        def live(q):  # query rows past `starts` are padding
-            return (
-                starts_ref[q + 1] - starts_ref[q] > 0 if q < len(starts) - 1 else False
-            )
+        # Each request's context and liveness, read once (rows past `starts`: padding).
+        ctx = [ctx_ref[q] if q < n_req else jnp.int32(0) for q in range(nreq)]
+        live = [
+            starts_ref[q + 1] - starts_ref[q] > 0 if q < len(starts) - 1 else False
+            for q in range(nreq)
+        ]
 
         def trig_row(i):  # jnp indexing: negative indices wrap, then the gather clamps
             i = jnp.where(i < 0, i + trig.shape[0], i)
@@ -141,7 +169,7 @@ def fused_step_inputs(
         def rope_row(r):
             if r < M:
                 return trig_row(pos_ref[r] if r < Bq else jnp.int32(0))
-            c = ctx(r - M)
+            c = ctx[r - M]
             return trig_row(
                 jnp.maximum(c + (group - 1 - c % group) % group - (group - 1), 0)
             )
@@ -162,7 +190,7 @@ def fused_step_inputs(
 
         def when_live(q, fn):  # DMAs of idle requests' rows would all read page 0
             if q < len(starts) - 1:
-                pl.when(live(q))(fn)
+                pl.when(live[q])(fn)
 
         for o in range(L):
             ring_tab_copy(o).start()
@@ -173,9 +201,9 @@ def fused_step_inputs(
             trig_copy(r).start()
 
         for q in range(nreq):
-            ctx_out[q] = ctx(q)
+            ctx_out[q] = ctx[q]
             for t in range(T):
-                n = jnp.where(live(q), ctx(q) + t + 1, 0)
+                n = jnp.where(live[q], ctx[q] + t + 1, 0)
                 nvis_out[q * T + t] = n // group
                 tail_out[q * T + t] = n % group
 
@@ -240,11 +268,11 @@ def fused_step_inputs(
                 when_live(k % nreq, lambda k=k: ring_copy(k).wait())
         for k in range(count):
             q = k % nreq
-            slot = jnp.where(live(q), k, count) if q < rows_avail else count
+            slot = jnp.where(live[q], k, count) if q < rows_avail else count
             x = typed_ldst.load_typed(
                 stage.at[slot, pl.ds(0, ring_tokens)], view_dtype=jnp.bfloat16
             ).reshape(-1, LANES)
-            ring_v[k] = jnp.where(ctx(q) > 0, x, jnp.zeros_like(x))
+            ring_v[k] = jnp.where(ctx[q] > 0, x, jnp.zeros_like(x))
             tags = typed_ldst.load_typed(
                 stage.at[slot, pl.ds(ring_tokens, 1)], view_dtype=jnp.int32
             )
