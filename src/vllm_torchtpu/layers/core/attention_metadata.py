@@ -183,6 +183,10 @@ class AttentionMetadataBuilderContext:
     # Device int32 (target_num_reqs,); populated on main-model steps and dummy
     # runs when GDN layers declare prefill checkpoint blocks.
     mamba_prefill_ckpt_offsets: torch.Tensor | None = None
+    # True when every entry in mamba_prefill_ckpt_offsets is 0 (pure decode):
+    # lets stage_block_table_uploads skip _gather_prefill_ckpt_ids and supply
+    # a cached all-(-1) tensor while keeping the main-model signature static.
+    skip_prefill_ckpt_gather: bool = False
     # Opt-in N14a GDN speculative deferred replay (None when disabled).
     mamba_slot_replay_meta: torch.Tensor | None = None
     mamba_must_materialize: torch.Tensor | None = None
@@ -273,20 +277,44 @@ def _staged_walk_products(
     prefill_ckpts = []
     if mamba_geom:
         active = seq_lens > 0
+        zeros_state = torch.zeros(
+            (seq_lens.shape[0],), dtype=staged_dev.dtype, device=staged_dev.device
+        )
+        row_plans: dict[
+            tuple[int, int],
+            tuple[
+                torch.Tensor,
+                torch.Tensor,
+                torch.Tensor | None,
+                torch.Tensor | None,
+            ],
+        ] = {}
         for ti, t, bs, prefill_ckpt_spec_blocks in mamba_geom:
             off, n, _ = table_geom[ti]
             tbl = staged_dev[off : off + n * t].view(n, t)
-            state_offsets = torch.clamp((seq_lens - 1) // bs, min=0, max=t - 1).to(
-                torch.int64
-            )
-            gathered = torch.gather(tbl, 1, state_offsets.unsqueeze(1)).squeeze(1)
-            states.append(torch.where(active, gathered, torch.zeros_like(gathered)))
+            plan = row_plans.get((t, bs))
+            if plan is None:
+                state_offsets = torch.clamp((seq_lens - 1) // bs, min=0, max=t - 1).to(
+                    torch.int64
+                )
+                state_index = state_offsets.unsqueeze(1)
+                in_row = None
+                safe = None
+                if ckpt_window > 1:
+                    ckpt_offsets = state_index + torch.arange(
+                        ckpt_window, device=seq_lens.device, dtype=torch.int64
+                    ).unsqueeze(0)
+                    in_row = (ckpt_offsets < t) & active.unsqueeze(1)
+                    safe = torch.where(
+                        in_row, ckpt_offsets, torch.zeros_like(ckpt_offsets)
+                    )
+                plan = (state_offsets, state_index, in_row, safe)
+                row_plans[(t, bs)] = plan
+            state_offsets, state_index, in_row, safe = plan
+            gathered = torch.gather(tbl, 1, state_index).squeeze(1)
+            states.append(torch.where(active, gathered, zeros_state))
             if ckpt_window > 1:
-                ckpt_offsets = state_offsets.unsqueeze(1) + torch.arange(
-                    ckpt_window, device=seq_lens.device, dtype=torch.int64
-                ).unsqueeze(0)
-                in_row = (ckpt_offsets < t) & active.unsqueeze(1)
-                safe = torch.where(in_row, ckpt_offsets, torch.zeros_like(ckpt_offsets))
+                assert in_row is not None and safe is not None
                 ckpts.append(torch.gather(tbl, 1, safe) * in_row)
             if (
                 prefill_ckpt_offsets is not None
@@ -808,6 +836,9 @@ def stage_block_table_uploads(
         ctx.staged_block_tables = {gid: staged_dev[:length]}
         return
 
+    walk_prefill_ckpt_offsets = (
+        None if ctx.skip_prefill_ckpt_gather else ctx.mamba_prefill_ckpt_offsets
+    )
     walk = (
         _staged_walk_products_compiled
         if staged_dev.device.type == "tpu"
@@ -819,7 +850,7 @@ def stage_block_table_uploads(
         tuple(table_geom),
         tuple(mamba_geom),
         ctx.mamba_ckpt_window,
-        ctx.mamba_prefill_ckpt_offsets,
+        walk_prefill_ckpt_offsets,
     )
 
     n_tables = len(entries)
@@ -836,15 +867,42 @@ def stage_block_table_uploads(
         else:
             ckpts = (None,) * n_mamba
         # Prefill checkpoint ids follow, one per group that declares them.
+        # When skip_prefill_ckpt_gather is set (all offsets zero on pure
+        # decode), supply a cached all-(-1) tensor matching _gather_prefill_ckpt_ids
+        # so the main-model signature stays static.
+        empty_prefill_ckpt: torch.Tensor | None = None
+        if (
+            ctx.mamba_prefill_ckpt_offsets is not None
+            and walk_prefill_ckpt_offsets is None
+        ):
+            cache = getattr(runner, "_cached_empty_prefill_ckpt_ids", None)
+            if cache is None:
+                cache = {}
+                runner._cached_empty_prefill_ckpt_ids = cache
+            ckey = (num_reqs_padded, staged_dev.dtype, str(staged_dev.device))
+            empty_prefill_ckpt = cache.get(ckey)
+            if empty_prefill_ckpt is None:
+                empty_prefill_ckpt = torch.full(
+                    (num_reqs_padded,),
+                    -1,
+                    dtype=staged_dev.dtype,
+                    device=staged_dev.device,
+                )
+                cache[ckey] = empty_prefill_ckpt
         prefill_ckpts = iter(rest)
         ctx.staged_mamba_products = {}
         for j, ei in enumerate(mamba_entry_indices):
-            prefill_ckpt = (
-                next(prefill_ckpts)
-                if ctx.mamba_prefill_ckpt_offsets is not None
+            if (
+                ctx.mamba_prefill_ckpt_offsets is not None
                 and mamba_geom[j][3] is not None
-                else None
-            )
+            ):
+                prefill_ckpt = (
+                    empty_prefill_ckpt
+                    if walk_prefill_ckpt_offsets is None
+                    else next(prefill_ckpts)
+                )
+            else:
+                prefill_ckpt = None
             ctx.staged_mamba_products[entries[ei][0]] = (
                 states[j],
                 ckpts[j],

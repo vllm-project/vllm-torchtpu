@@ -279,6 +279,79 @@ def update_slot_replay_meta(
     )
 
 
+def update_slot_replay_meta_multi_impl(
+    slot_replay_meta: torch.Tensor,
+    slot_read_offsets: torch.Tensor,
+    state_indices_tuple: tuple[torch.Tensor, ...],
+    ckpt_indices_tuple: tuple[torch.Tensor, ...],
+    must_materialize: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    seq_lens: torch.Tensor,
+    mamba_distribution: torch.Tensor,
+) -> None:
+    """Fused in-place ``slot_replay_meta`` update across multiple mamba groups.
+
+    Groups allocate distinct physical blocks (and padded null block 0 always
+    receives 0), so concatenating across groups and issuing a single scatter is
+    value-identical to calling ``update_slot_replay_meta_impl`` per group.
+    """
+    end_seq = mamba_distribution[0]
+    all_states = torch.cat(state_indices_tuple, dim=0)
+    all_base = all_states.long()
+    old_meta = slot_replay_meta[all_base]
+    old_acc = slot_read_offsets[all_base]
+    can_defer_list = [
+        compute_can_defer_torch(
+            ckpt_indices=ck,
+            must_materialize=must_materialize,
+            query_start_loc=query_start_loc,
+            seq_lens=seq_lens,
+            end_seq=end_seq,
+        )
+        for ck in ckpt_indices_tuple
+    ]
+    all_can_defer = torch.cat(can_defer_list, dim=0)
+    new_meta = torch.where(
+        all_states > 0,
+        compute_next_replay_meta_torch(old_meta, old_acc, all_can_defer),
+        torch.zeros_like(old_meta),
+    )
+    slot_replay_meta.index_put_((all_base,), new_meta)
+
+
+_update_slot_replay_meta_multi_compiled = torch.compile(
+    backend="tpu", fullgraph=True, dynamic=False
+)(update_slot_replay_meta_multi_impl)
+
+
+def update_slot_replay_meta_multi(
+    slot_replay_meta: torch.Tensor,
+    slot_read_offsets: torch.Tensor,
+    state_indices_list: list[torch.Tensor],
+    ckpt_indices_list: list[torch.Tensor],
+    must_materialize: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    seq_lens: torch.Tensor,
+    mamba_distribution: torch.Tensor,
+) -> None:
+    """Dispatch fused multi-group ``slot_replay_meta`` update (TPU or CPU)."""
+    fn = (
+        _update_slot_replay_meta_multi_compiled
+        if slot_replay_meta.device.type == "tpu"
+        else update_slot_replay_meta_multi_impl
+    )
+    fn(
+        slot_replay_meta,
+        slot_read_offsets,
+        tuple(state_indices_list),
+        tuple(ckpt_indices_list),
+        must_materialize,
+        query_start_loc,
+        seq_lens,
+        mamba_distribution,
+    )
+
+
 def classify_sequence_step_py(
     old_meta: int,
     acc: int,

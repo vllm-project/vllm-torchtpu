@@ -38,6 +38,8 @@ from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
 from vllm.sequence import IntermediateTensors
 
+from vllm_torchtpu.runner import greedy_top_tokens
+
 
 class MtpDraftModel(Protocol):
     """What the loop calls on the MTP draft. The draft is an nn.Module, but
@@ -56,12 +58,17 @@ class _MtpFusedLoop(nn.Module):
         prefix: str = "",
         mtp: MtpDraftModel,
         num_steps: int,
+        greedy_head_owner: Any = None,
+        fp8_lm_head: Any = None,
     ) -> None:
         super().__init__()
         # Own compile-cache folder, as in MtpLoopStepModel.
         self.prefix = prefix
         self.mtp = mtp
         self.num_steps = num_steps
+        # Keep head references in a tuple so nn.Module.__setattr__ does not
+        # re-register target_model / fp8_lm_head as child submodules.
+        self._greedy_head_refs = (greedy_head_owner, fp8_lm_head)
 
     def forward(
         self,
@@ -74,6 +81,7 @@ class _MtpFusedLoop(nn.Module):
     ) -> tuple[torch.Tensor, ...]:
         """`positions` and `seq_lens` are step 1's. Returns the K-1 draft
         tokens, one [p] int32 tensor per step."""
+        greedy_head_owner, fp8_lm_head = self._greedy_head_refs
         tokens = []
         for i in range(self.num_steps):
             if i > 0:
@@ -95,9 +103,24 @@ class _MtpFusedLoop(nn.Module):
                 last_hidden, hidden_states = out
             else:
                 last_hidden = hidden_states = out
-            input_ids = (
-                self.mtp.compute_logits(last_hidden).argmax(dim=-1).to(torch.int32)
-            )
+            if fp8_lm_head is not None:
+                input_ids = (
+                    greedy_head_owner.logits_processor.get_top_tokens(
+                        fp8_lm_head, last_hidden
+                    )
+                    .view(-1)
+                    .to(torch.int32)
+                )
+            elif greedy_head_owner is not None:
+                input_ids = (
+                    greedy_top_tokens.top_tokens(greedy_head_owner, last_hidden)
+                    .view(-1)
+                    .to(torch.int32)
+                )
+            else:
+                input_ids = (
+                    self.mtp.compute_logits(last_hidden).argmax(dim=-1).to(torch.int32)
+                )
             tokens.append(input_ids)
         return tuple(tokens)
 
@@ -109,6 +132,8 @@ def build_mtp_fused_loop(
     mtp: MtpDraftModel,
     num_steps: int,
     dynamic_arg_dims: dict,
+    greedy_head_owner: Any = None,
+    fp8_lm_head: Any = None,
 ) -> nn.Module:
     """Compile `_MtpFusedLoop` with the draft's own dynamic dims (Qwen3.5's
     MTP marks positions -1, DeepSeek's 0), so both programs specialise the
@@ -116,4 +141,11 @@ def build_mtp_fused_loop(
     cls = support_torch_compile(dynamic_arg_dims=dict(dynamic_arg_dims))(
         type("MtpFusedLoop", (_MtpFusedLoop,), {})
     )
-    return cls(vllm_config=vllm_config, prefix=prefix, mtp=mtp, num_steps=num_steps)
+    return cls(
+        vllm_config=vllm_config,
+        prefix=prefix,
+        mtp=mtp,
+        num_steps=num_steps,
+        greedy_head_owner=greedy_head_owner,
+        fp8_lm_head=fp8_lm_head,
+    )

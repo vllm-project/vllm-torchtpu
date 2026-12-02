@@ -294,6 +294,37 @@ def assemble_spec_next_tokens(
     return src.reshape(-1)  # [num_reqs * (1 + K)]
 
 
+def _subtract_num_rejected_tokens_impl(
+    seq_lens: torch.Tensor,
+    positions: torch.Tensor,
+    num_rejected: torch.Tensor,
+    seq_lens_subtract_indices: torch.Tensor,
+    positions_subtract_indices: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    zero = num_rejected.new_zeros(())
+    seq_subtract = torch.where(
+        seq_lens_subtract_indices >= 0,
+        num_rejected[seq_lens_subtract_indices.clamp(min=0)],
+        zero,
+    )
+    seq_lens = seq_lens - seq_subtract
+
+    pos_subtract = torch.where(
+        positions_subtract_indices >= 0,
+        num_rejected[positions_subtract_indices.clamp(min=0)],
+        zero,
+    )
+    if positions.ndim == 2:  # mrope (out of text-MVP scope; kept for parity)
+        pos_subtract = pos_subtract.unsqueeze(0)
+    positions = positions - pos_subtract
+    return seq_lens, positions
+
+
+_subtract_num_rejected_tokens_compiled = torch.compile(
+    backend="tpu", fullgraph=True, dynamic=False
+)(_subtract_num_rejected_tokens_impl)
+
+
 def subtract_num_rejected_tokens(
     seq_lens: torch.Tensor,
     positions: torch.Tensor,
@@ -318,23 +349,61 @@ def subtract_num_rejected_tokens(
         positions_subtract_indices: ``[total_tokens]`` index into ``num_rejected``
             for each position slot, ``-1`` to leave it unchanged.
     """
-    zero = num_rejected.new_zeros(())
-    seq_subtract = torch.where(
-        seq_lens_subtract_indices >= 0,
-        num_rejected[seq_lens_subtract_indices.clamp(min=0)],
-        zero,
+    fn = (
+        _subtract_num_rejected_tokens_compiled
+        if seq_lens.device.type == "tpu"
+        else _subtract_num_rejected_tokens_impl
     )
-    seq_lens = seq_lens - seq_subtract
+    return fn(
+        seq_lens,
+        positions,
+        num_rejected,
+        seq_lens_subtract_indices,
+        positions_subtract_indices,
+    )
 
-    pos_subtract = torch.where(
-        positions_subtract_indices >= 0,
-        num_rejected[positions_subtract_indices.clamp(min=0)],
-        zero,
+
+def _assemble_and_reject_spec_impl(
+    next_tokens: torch.Tensor,
+    drafts: torch.Tensor,
+    num_draft: torch.Tensor,
+    bound: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    nr = drafts.shape[0]
+    nt_r = next_tokens[:nr]
+    num_valid = (nt_r != INVALID_TOKEN_ID).sum(dim=1)
+    last_valid_col = num_valid.clamp(min=1) - 1
+    bonus = nt_r.gather(1, last_valid_col.unsqueeze(1))
+    src = torch.cat((bonus.to(drafts.dtype), drafts), dim=1).reshape(-1)
+    if bound > 0 and src.shape[0] < bound:
+        src = torch.nn.functional.pad(src, (0, bound - src.shape[0]))
+    num_rejected = (num_draft - num_valid + 1).clamp(min=0).to(torch.int32)
+    return src, num_rejected
+
+
+_assemble_and_reject_spec_compiled = torch.compile(
+    backend="tpu", fullgraph=True, dynamic=False
+)(_assemble_and_reject_spec_impl)
+
+
+def assemble_and_reject_spec(
+    next_tokens: torch.Tensor,
+    drafts: torch.Tensor,
+    num_draft: torch.Tensor,
+    bound: int = 0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused ``assemble_spec_next_tokens`` + ``compute_num_rejected`` + tail pad.
+
+    Computes ``(next_tokens[:nr] != INVALID_TOKEN_ID).sum(dim=1)`` once and
+    keeps the pack, rejection count, and append-pad to ``bound`` in a single
+    compiled program on TPU.
+    """
+    fn = (
+        _assemble_and_reject_spec_compiled
+        if next_tokens.device.type == "tpu"
+        else _assemble_and_reject_spec_impl
     )
-    if positions.ndim == 2:  # mrope (out of text-MVP scope; kept for parity)
-        pos_subtract = pos_subtract.unsqueeze(0)
-    positions = positions - pos_subtract
-    return seq_lens, positions
+    return fn(next_tokens, drafts, num_draft, bound)
 
 
 def extract_draft_token_ids(
