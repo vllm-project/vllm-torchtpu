@@ -243,9 +243,10 @@ vocabulary-parallel LM-head sampling (off by default, `"off"`):
     expert-parallel data parallelism.
   - Chunks with a pure-temperature request or a `top_k` above 80 fall back to
     full logits, which is faster for them.
-  - Needs an unquantized LM head without bias, whose weights and hidden states
-    are `bfloat16`, a hidden size that is a multiple of 128, and no
-    `head_dtype` override.
+  - Needs an unquantized LM head without bias and a hidden size that is a
+    multiple of 128. Its weights and hidden states are both `bfloat16` or both
+    `float32`, or `head_dtype` is `float32` over `bfloat16` hidden states; the
+    logits then have the precision of the full-logits path.
 
 Under `"all"` and `"flash_nucleus"`, steps with logprobs, structured outputs,
 `min_tokens`, `repetition_penalty`, or `thinking_token_budget` fall back to

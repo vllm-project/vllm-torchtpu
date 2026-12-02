@@ -41,7 +41,10 @@ from vllm_torchtpu.layers.adapter.linear_common import WEIGHT_FLIPPED_ATTR
 if TYPE_CHECKING:
     from vllm.model_executor.layers.logits_processor import LogitsProcessor
 
-_LOGIT_DTYPES: dict[torch.dtype, DTypeLike] = {torch.bfloat16: jnp.bfloat16}
+_LOGIT_DTYPES: dict[torch.dtype, DTypeLike] = {
+    torch.bfloat16: jnp.bfloat16,
+    torch.float32: jnp.float32,
+}
 # Two uniforms carry the high and low 16 bits of each of the two seed words.
 _SEED_COLUMNS = 4
 # Candidates the sampler needs per unit of top_k for its single pass to pay
@@ -130,11 +133,23 @@ def resolve_head(
     if processor.soft_cap is not None and processor.soft_cap <= 0.0:
         return f"non-positive soft_cap {processor.soft_cap}"
     head_dtype = processor.head_dtype
-    if head_dtype is not None and head_dtype != hidden_dtype:
-        return f"head_dtype {head_dtype} differs from the {hidden_dtype} hidden states"
-    if hidden_dtype != weight.dtype:
-        return f"{hidden_dtype} hidden states with a {weight.dtype} lm_head weight"
     logit_dtype = hidden_dtype
+    if head_dtype is not None and head_dtype != hidden_dtype:
+        # LogitsProcessor then casts the hidden states and the weight to
+        # head_dtype, which it can only do to a [vocab, hidden] weight. A
+        # cast up to float32 is exact, and the kernel accumulates in float32
+        # anyway, so it takes the operands as they are.
+        if head_dtype != torch.float32:
+            return f"head_dtype {head_dtype} with {hidden_dtype} hidden states"
+        if transposed:
+            return f"head_dtype {head_dtype} with a [hidden, vocab] lm_head weight"
+        if weight.dtype not in _LOGIT_DTYPES:
+            return f"unsupported lm_head weight dtype {weight.dtype}"
+        if hidden_dtype not in _LOGIT_DTYPES:
+            return f"unsupported hidden-state dtype {hidden_dtype}"
+        logit_dtype = head_dtype
+    elif hidden_dtype != weight.dtype:
+        return f"{hidden_dtype} hidden states with a {weight.dtype} lm_head weight"
     if logit_dtype not in _LOGIT_DTYPES:
         return f"unsupported logits dtype {logit_dtype}"
     hidden_size = weight.shape[1 - vocab_dim]

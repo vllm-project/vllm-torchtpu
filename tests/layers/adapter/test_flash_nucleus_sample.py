@@ -124,6 +124,11 @@ def _tensor_parallel(owner):
         ({}, _mislabeled_layout, "does not hold 2048 tokens along dim 1"),
         ({"scale": 0.0}, None, "non-positive logit scale 0.0"),
         ({"soft_cap": 0.0}, None, "non-positive soft_cap 0.0"),
+        (
+            {"head_dtype": FP32, "transposed": True},
+            None,
+            "head_dtype torch.float32 with a [hidden, vocab] lm_head weight",
+        ),
     ],
 )
 def test_resolve_head_refuses_with_a_reason(kwargs, mutate, reason):
@@ -150,10 +155,19 @@ def test_resolve_head_refuses_a_hidden_size_the_kernel_does_not_support():
     [
         (BF16, BF16, None, jnp.bfloat16),
         (BF16, BF16, BF16, jnp.bfloat16),
-        (BF16, BF16, FP32, "head_dtype torch.float32 differs"),
+        (FP32, FP32, None, jnp.float32),
+        (FP32, FP32, FP32, jnp.float32),
+        # head_dtype casts the hidden states and the weight up to float32.
+        (BF16, BF16, FP32, jnp.float32),
+        (BF16, FP32, FP32, jnp.float32),
+        (BF16, torch.float16, FP32, "unsupported lm_head weight dtype torch.float16"),
+        (torch.float16, BF16, FP32, "unsupported hidden-state dtype torch.float16"),
+        (FP32, FP32, BF16, "head_dtype torch.bfloat16 with torch.float32 hidden"),
+        # Without a cast, vLLM multiplies the operands as they are.
         (FP32, BF16, None, "torch.float32 hidden states with a torch.bfloat16"),
+        (FP32, BF16, FP32, "torch.float32 hidden states with a torch.bfloat16"),
         (BF16, FP32, None, "torch.bfloat16 hidden states with a torch.float32"),
-        (FP32, FP32, None, "unsupported logits dtype torch.float32"),
+        (torch.float16, torch.float16, None, "unsupported logits dtype torch.float16"),
     ],
 )
 def test_resolve_head_dtypes(hidden_dtype, weight_dtype, head_dtype, logits):
@@ -169,6 +183,17 @@ def test_resolve_head_dtypes(hidden_dtype, weight_dtype, head_dtype, logits):
         assert isinstance(resolved, FlashNucleusHead), resolved
         assert resolved.config.logit_dtype is logits
         assert resolved.hidden_dtype == hidden_dtype
+
+
+_ADMITTED_DTYPES = pytest.mark.parametrize(
+    ("hidden_dtype", "weight_dtype", "head_dtype"),
+    [
+        (BF16, BF16, None),
+        (FP32, FP32, None),
+        (BF16, BF16, FP32),
+        (BF16, FP32, FP32),
+    ],
+)
 
 
 @pytest.mark.parametrize(
@@ -203,21 +228,50 @@ def test_kernel_logits_equal_logits_processor(kwargs):
     np.testing.assert_array_equal(np.asarray(got)[:, :VOCAB], want.float().numpy())
 
 
+@_ADMITTED_DTYPES
+def test_kernel_logits_equal_logits_processor_in_each_dtype(
+    hidden_dtype, weight_dtype, head_dtype
+):
+    """Without a soft cap: float32 ``tanh`` differs in the last bit between
+    torch and XLA on the host. The TPU test below covers it."""
+    table, hidden_states = exact_inputs(VOCAB, ROWS, FP32, seed=1)
+    hidden_states = hidden_states.to(hidden_dtype)
+    owner = make_owner(table.to(weight_dtype), head_dtype=head_dtype, scale=1.75)
+    head = flash_nucleus.resolve_head(owner, hidden_dtype)
+    assert isinstance(head, FlashNucleusHead)
+
+    want = owner.logits_processor(owner.lm_head, hidden_states)
+    got = project_logits(
+        to_jax(hidden_states), to_jax(owner.lm_head.weight.data), head.config
+    )
+
+    assert want.dtype == (head_dtype or hidden_dtype)
+    np.testing.assert_array_equal(np.asarray(got)[:, :VOCAB], want.float().numpy())
+
+
 @pytest.mark.tpu_test
-def test_kernel_logits_equal_compiled_logits_processor_on_tpu():
+@_ADMITTED_DTYPES
+def test_kernel_logits_equal_compiled_logits_processor_on_tpu(
+    hidden_dtype, weight_dtype, head_dtype
+):
     """Bit-equal to the ``LogitsProcessor`` graph torch_tpu compiles, for a
     ``soft_cap`` and a ``scale`` that bfloat16 does not hold exactly."""
     from torch_tpu._internal import pallas
 
-    table, hidden_states = exact_inputs(VOCAB, ROWS, BF16, seed=1)
-    owner = make_owner(table, soft_cap=30.0, scale=0.9).to("tpu")
-    head = flash_nucleus.resolve_head(owner, BF16)
+    table, hidden_states = exact_inputs(VOCAB, ROWS, FP32, seed=1)
+    hidden_states = hidden_states.to(hidden_dtype)
+    owner = make_owner(
+        table.to(weight_dtype), head_dtype=head_dtype, soft_cap=30.0, scale=0.9
+    ).to("tpu")
+    head = flash_nucleus.resolve_head(owner, hidden_dtype)
     assert isinstance(head, FlashNucleusHead)
 
     def kernel_logits(x: jax.Array, weight: jax.Array) -> jax.Array:
         return project_logits(x, weight, head.config)
 
-    op = pallas.jax_op("pallas::test_flash_nucleus_project_logits", kernel_logits)
+    dtypes = (hidden_dtype, weight_dtype, head_dtype)
+    name = "_".join(str(dtype).rpartition(".")[2] for dtype in dtypes)
+    op = pallas.jax_op(f"pallas::test_flash_nucleus_logits_{name}", kernel_logits)
     op.register_fake(
         lambda x, weight: torch.empty(
             (x.shape[0], weight.shape[0]), dtype=torch.float32, device=x.device
@@ -231,7 +285,7 @@ def test_kernel_logits_equal_compiled_logits_processor_on_tpu():
 
     want, got = both(hidden_states.to("tpu"))
 
-    assert want.dtype == BF16
+    assert want.dtype == (head_dtype or hidden_dtype)
     np.testing.assert_array_equal(
         got.cpu().numpy()[:, :VOCAB], want.cpu().float().numpy()
     )
@@ -251,17 +305,28 @@ def test_seed_word_packs_two_uniforms_into_32_bits():
     ]
 
 
-@pytest.mark.parametrize("kwargs", [{}, {"transposed": True, "soft_cap": 4.0}])
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {},
+        {"transposed": True, "soft_cap": 4.0},
+        {"head_dtype": FP32},
+        {"dtype": FP32, "hidden_dtype": FP32, "scale": 1.75},
+    ],
+)
 def test_sample_is_exact_against_logits_processor(monkeypatch, kwargs):
     """``sample`` on a real head draws from the distribution vLLM's
     ``LogitsProcessor`` defines: greedy ties, top-k, top-p, pure temperature,
     and a top_k wider than the candidates."""
-    table, hidden_states = exact_inputs(VOCAB, ROWS, BF16, seed=2)
+    kwargs = dict(kwargs)
+    hidden_dtype = kwargs.pop("hidden_dtype", BF16)
+    table, hidden_states = exact_inputs(VOCAB, ROWS, FP32, seed=2)
     # Row 0 is greedy with its two best tokens tied; the lower id must win.
     hidden_states[0] = 1.0
     table[1500] = table[700] = 1.0
-    owner = make_owner(table, **kwargs)
-    head = flash_nucleus.resolve_head(owner, BF16)
+    hidden_states = hidden_states.to(hidden_dtype)
+    owner = make_owner(table.to(kwargs.pop("dtype", BF16)), **kwargs)
+    head = flash_nucleus.resolve_head(owner, hidden_dtype)
     assert isinstance(head, FlashNucleusHead)
     install_host_op(monkeypatch, head)
     temperatures = torch.tensor([0.0, 1.0, 0.5, 0.25, 1.0, 2.0, 0.5, 1.0])
