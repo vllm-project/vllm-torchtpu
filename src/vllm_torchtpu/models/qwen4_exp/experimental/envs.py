@@ -251,6 +251,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "MOE_ADAPTIVE_AG_LEAD_AXIS": env_bool("MOE_ADAPTIVE_AG_LEAD_AXIS"),
     "MOE_ADAPTIVE_SKIP_UNROUTED": env_bool("MOE_ADAPTIVE_SKIP_UNROUTED"),
     "QWEN4_EXP_MAX_STEP_TOKENS": env_int("QWEN4_EXP_MAX_STEP_TOKENS", 8192),
+    "QWEN4_EXP_PP_LOGICAL_BLOCKS_FACTOR": env_int(
+        "QWEN4_EXP_PP_LOGICAL_BLOCKS_FACTOR", 1
+    ),
     "QWEN4_EXP_PREFILL_SP_EXIT_ALL_TO_ALL": env_bool(
         "QWEN4_EXP_PREFILL_SP_EXIT_ALL_TO_ALL"
     ),
@@ -293,6 +296,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_DRAFT_SHARD_ARGMAX": env_bool(
         "VLLM_TPU_DRAFT_SHARD_ARGMAX", default=False
     ),
+    "VLLM_TPU_DRAFT_TOP_TOKENS": env_bool("VLLM_TPU_DRAFT_TOP_TOKENS", default=False),
     "VLLM_TPU_EXTRACT_AFTER_FORWARD": env_bool("VLLM_TPU_EXTRACT_AFTER_FORWARD"),
     "VLLM_TPU_FAST_METADATA_BUILD": env_bool("VLLM_TPU_FAST_METADATA_BUILD"),
     "VLLM_TPU_FUSED_ASYNC_DRAFT_SEED": env_bool(
@@ -340,6 +344,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_TPU_MTP_DRAFT_DECODE_ROWS": env_bool("VLLM_TPU_MTP_DRAFT_DECODE_ROWS"),
     "VLLM_TPU_MTP_DRAFT_PADDING_MASK": env_bool("VLLM_TPU_MTP_DRAFT_PADDING_MASK"),
+    "VLLM_TPU_MTP_DRAFT_SKIP_INDEXER_WRITES": env_bool(
+        "VLLM_TPU_MTP_DRAFT_SKIP_INDEXER_WRITES"
+    ),
     "VLLM_TPU_MTP_LOOP_MAIN_KV_ONLY": env_bool("VLLM_TPU_MTP_LOOP_MAIN_KV_ONLY"),
     "VLLM_TPU_PINNED_TOKEN_COPY": env_bool("VLLM_TPU_PINNED_TOKEN_COPY"),
     "VLLM_TPU_PLE_CONV_HISTORY_FAST": env_bool("VLLM_TPU_PLE_CONV_HISTORY_FAST"),
