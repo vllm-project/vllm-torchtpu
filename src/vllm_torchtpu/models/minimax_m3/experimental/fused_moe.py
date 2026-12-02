@@ -477,6 +477,8 @@ def _fused_moe_plain_func(
     onehot_moe_permute_threshold: int = 0,
     rhs_quant_dtype: jnp.dtype | None = None,
     skip_padded_tokens: bool = False,
+    topk_weights_float32: bool = False,
+    return_rows: bool = False,
     native_experts: int | None = None,
 ) -> jax.Array:
     """`fused_moe_func` without its shared-expert operands: the op's schema
@@ -500,6 +502,8 @@ def _fused_moe_plain_func(
         onehot_moe_permute_threshold=onehot_moe_permute_threshold,
         rhs_quant_dtype=rhs_quant_dtype,
         skip_padded_tokens=skip_padded_tokens,
+        topk_weights_float32=topk_weights_float32,
+        return_rows=return_rows,
         native_experts=native_experts,
     )
 
