@@ -197,8 +197,13 @@ from vllm_torchtpu.runner.mm_encoder_manager import (
 )
 from vllm_torchtpu.runner.mm_video_chunking import chunked_video_encoding
 from vllm_torchtpu.runner.model_adapters import (
+    ForwardInputs,
     ModelAdapter,
+    ModelHooks,
     ModelInputSnapshot,
+    VerifyChunk,
+    model_hooks,
+    run_model_setup,
     select_model_adapter,
 )
 from vllm_torchtpu.runner.owned_args import static_shape_args_owned
@@ -1001,6 +1006,9 @@ class TPUModelRunner(GPUModelRunner):
         profiler_rank: int,
         profiler_world_size: int,
     ):
+        # A model's registered setup (runner/model_adapters.py): what it needs
+        # registered before the runner builds.
+        run_model_setup(vllm_config)
         # Slice-global rank/world used to label phased-profiler traces; the
         # worker resolves them from the TPU rank binding. Required rather than
         # defaulted, because the obvious default -- parallel_config -- is the
@@ -1106,6 +1114,12 @@ class TPUModelRunner(GPUModelRunner):
         # Optional model-owned inputs and cache (runner/model_adapters.py),
         # selected in load_model; None keeps the ordinary path.
         self.model_adapter: ModelAdapter | None = None
+        # The model's runner hook points (no-ops unless a model registers
+        # hooks; runner/model_adapters.py), set again in load_model.
+        self.model_hooks: ModelHooks = ModelHooks()
+        # Steady-decode substitution left to the adapter's input program
+        # (ModelInputSnapshot.substitution), set by _substitute_fresh_ids.
+        self._pending_substitution: tuple | None = None
         # req_id -> physical mamba slot id, plus the free-slot pool. Slots are
         # allocated when a request first appears and retained until its KV
         # ownership ends. Keying on req_id (rather than persistent-batch
@@ -2306,6 +2320,7 @@ class TPUModelRunner(GPUModelRunner):
 
     def initialize_kv_cache(self, kv_cache_config: KVCacheConfig) -> None:
         self._init_prefill_checkpoint_units(kv_cache_config)
+        model_hooks(self).on_kv_cache_config(self, kv_cache_config)
         with set_current_vllm_config(self.vllm_config):
             self.kv_cache_manager.initialize_kv_cache(kv_cache_config)
         if self.pcp_manager is not None:
@@ -3160,6 +3175,18 @@ class TPUModelRunner(GPUModelRunner):
             )
         req = self.__dict__.pop("_subst_extract_req", None)
         if req is not None and req[0].shape[0] == n and req[1].shape[0] == n:
+            if (
+                getattr(self, "model_adapter", None) is not None
+                and self._substitution_in_step_inputs()
+            ):
+                # The adapter's input program substitutes and gathers the
+                # drafts; `input_ids` only sizes the step until then.
+                self._pending_substitution = (next_src, *req)
+                logger.info_once(
+                    "Steady-decode input ids and verified drafts come from "
+                    "the model adapter's input program"
+                )
+                return input_ids
             ids, drafts = _subst_prefix_extract_compiled(
                 next_src, n, input_ids.dtype, *req
             )
@@ -3173,6 +3200,34 @@ class TPUModelRunner(GPUModelRunner):
                 )
             return ids
         return _subst_prefix_compiled(next_src, n, input_ids.dtype)
+
+    def _substitution_in_step_inputs(self) -> bool:
+        """The steady-decode substitution runs inside the model adapter's
+        input program (`ModelHooks.accepts_substitution`; text-only first
+        stage)."""
+        adapter = getattr(self, "model_adapter", None)
+        return bool(
+            adapter is not None
+            and adapter.accepts_substitution()
+            and not self.supports_mm_inputs
+            and self._pp_is_first
+        )
+
+    def _step_substitution_sources(self) -> list[tuple[int, torch.dtype]]:
+        """(length, dtype) of the steady-decode substitution sources an
+        adapter that `accepts_substitution` warms its input program for: the
+        bounded source the async drafter parks (int32)."""
+        features = model_features.current()
+        if not (
+            self._substitution_in_step_inputs()
+            and features.subst_fresh_ids
+            and features.subst_extract_fused
+            and self._is_async_drafter
+        ):
+            return []
+        assert self.speculative_config is not None
+        k = self.speculative_config.num_speculative_tokens
+        return [(self.max_num_reqs * (1 + k), torch.int32)]
 
     def _apply_async_token_substitution(
         self,
@@ -5258,6 +5313,7 @@ class TPUModelRunner(GPUModelRunner):
                 and len(cur_input_indices) > 0
             )
             self._subst_extract_out = None
+            self._pending_substitution = None
             if fuse_extract:
                 assert spec_decode_metadata is not None
                 self._subst_extract_req = (
@@ -5282,6 +5338,9 @@ class TPUModelRunner(GPUModelRunner):
                     # program itself.
                     spec_decode_metadata.draft_token_ids = self._subst_extract_out
                     self._subst_extract_out = None
+                elif self._pending_substitution is not None:
+                    # Set from the adapter's input program below.
+                    pass
                 else:
                     extract_args = (
                         input_ids,
@@ -5338,7 +5397,7 @@ class TPUModelRunner(GPUModelRunner):
                 # Later stages start from the previous stage's hidden
                 # states; the token ids only size the forward.
                 inputs_embeds = None
-            if seed_late:
+            if seed_late and self.model_adapter is None:
                 self._stage_seed_copies_late(scheduler_output, start_index, num_reqs)
             # Run the decoder
             # set_forward_context: vLLM's native context for attention metadata
@@ -5394,8 +5453,23 @@ class TPUModelRunner(GPUModelRunner):
                         num_tokens_padded=num_tokens_padded,
                         attention_metadata=attn_metadata,
                         input_ids=input_ids,
+                        substitution=self._pending_substitution,
                     )
                 )
+                if self._pending_substitution is not None:
+                    assert spec_decode_metadata is not None
+                    input_ids = model_kwargs.pop("substituted_input_ids")
+                    spec_decode_metadata.draft_token_ids = model_kwargs.pop(
+                        "verified_draft_token_ids"
+                    )
+                    draft_input_ids_src = input_ids
+                    self._pending_substitution = None
+                if seed_late:
+                    # After the adapter's input program, which the device can
+                    # run during the collector's wait.
+                    self._stage_seed_copies_late(
+                        scheduler_output, start_index, num_reqs
+                    )
 
             trace_name = f"ModelForward: {num_reqs} reqs, {num_tokens_padded} toks"
             if "min_kv_len" in trace_kwargs:
@@ -5520,9 +5594,17 @@ class TPUModelRunner(GPUModelRunner):
                             hidden_states, logits_indices
                         )
                     else:
-                        logits = self._logits_at_dp_vocab_rows(
-                            hidden_states, logits_indices
-                        )
+                        logits = None
+                        if spec_decode_metadata is not None:
+                            # A model may compute its verify logits itself
+                            # (e.g. vocab-shard local for its own sampler).
+                            logits = model_hooks(self).verify_logits(
+                                self, scheduler_output, hidden_states, logits_indices
+                            )
+                        if logits is None:
+                            logits = self._logits_at_dp_vocab_rows(
+                                hidden_states, logits_indices
+                            )
                 elif top_tokens:
                     logits = self.compute_top_tokens_from_hidden_states(
                         sample_hidden_states
@@ -6316,8 +6398,27 @@ class TPUModelRunner(GPUModelRunner):
         each row's greedy token instead (no request is below min_tokens then).
         ``processors`` prepare the target and bonus rows and the drafts before
         the rejection sampler runs, then ``finish`` on its output
-        (``chunk_processors.SpecChunkProcessor``).
+        (``chunk_processors.SpecChunkProcessor``). A model's
+        `ModelHooks.sample_verify_chunk` may sample the chunk itself.
         """
+        owned = model_hooks(self).sample_verify_chunk(
+            self,
+            VerifyChunk(
+                logits=logits,
+                md=md,
+                grammar_output=grammar_output,
+                scheduler_output=scheduler_output,
+                cur_start_idx=cur_start_idx,
+                cur_end_idx=cur_end_idx,
+                all_greedy=all_greedy,
+                sampling_generator=sampling_generator,
+                top_tokens=top_tokens,
+                min_toks=min_toks,
+                processors=processors,
+            ),
+        )
+        if owned is not None:
+            return owned
         assert md.draft_token_ids is not None, "deferred draft_token_ids never filled"
         assert self.rejection_sampler is not None
         assert self.speculative_config is not None
@@ -7118,7 +7219,11 @@ class TPUModelRunner(GPUModelRunner):
             )
 
     def load_model(self) -> None:
-        self.model_adapter = select_model_adapter(self)
+        # The registered hooks (no-ops without a registration) and, when they
+        # own the inputs and cache, the adapter.
+        hooks = select_model_adapter(self)
+        self.model_hooks = hooks if hooks is not None else ModelHooks()
+        self.model_adapter = hooks if isinstance(hooks, ModelAdapter) else None
         if self.model_adapter is not None:
             self._check_model_adapter_support()
         self.kv_cache_manager.model_adapter = self.model_adapter
@@ -7323,6 +7428,7 @@ class TPUModelRunner(GPUModelRunner):
         # to run. Report them here, so that the next report holds only what a
         # precompile case read.
         self._update_num_xla_graphs("load_model")
+        model_hooks(self).on_load(self)
 
     def _install_model_all_reduce(self) -> None:
         """Off unless the model supplies its own all-reduce
@@ -9069,8 +9175,11 @@ class TPUModelRunner(GPUModelRunner):
         )
 
     def capture_model(self) -> None:
-        """Precompile every torch.compile subgraph across all input buckets."""
+        """Precompile every torch.compile subgraph across all input buckets,
+        between the model's `before_capture` and `after_warmup` hooks."""
         self._add_pipeline_chunk_buckets()
+        # Once the token buckets are final.
+        model_hooks(self).before_capture(self)
         if self.parallel_config.pipeline_parallel_size > 1 and self._pp_handoff is None:
             self._pp_intermediate_tensors(1, zeros=True)
             assert self._pp_intermediate_template is not None
@@ -9091,12 +9200,14 @@ class TPUModelRunner(GPUModelRunner):
             )
             self._pp_handoff.warmup()
         if self.enforce_eager:
+            model_hooks(self).after_warmup(self)
             return
         if self.lora_config is not None:
             lora_manager = self.lora_manager
             assert isinstance(lora_manager, TPUWorkerLoRAManager)
             with self._precompile_timed("LoRA adapter activation"):
                 lora_manager.precompile_activation()
+        model_precompiled = False
         with self.maybe_setup_dummy_loras(self.lora_config):
             with self._precompile_timed("model backbone"):
                 self._precompile_backbone()
@@ -9151,6 +9262,8 @@ class TPUModelRunner(GPUModelRunner):
                 self._precompile_rejection_sampler()
                 self._precompile_spec_logprobs()
                 self._precompile_async_spec_glue()
+                model_hooks(self).precompile(self)
+                model_precompiled = True
                 # The isolated precompiles above emit standalone fused
                 # programs; the real per-step propose+verify+sampling
                 # dispatch fuses them differently, so the first real
@@ -9159,6 +9272,9 @@ class TPUModelRunner(GPUModelRunner):
                 self._warmup_spec_decode()
                 if self._adaptive_verification is not None:
                     self._init_adaptive_verification()
+            if not model_precompiled:
+                model_hooks(self).precompile(self)
+        model_hooks(self).after_warmup(self)
 
     def _check_draft_buckets(self) -> None:
         """Refuses to start a producer whose draft lacks a target bucket.
@@ -10686,6 +10802,18 @@ class TPUModelRunner(GPUModelRunner):
         intermediate_tensors=None,
         model_kwargs=None,
     ):
+        owned = model_hooks(self).try_forward(
+            self,
+            ForwardInputs(
+                input_ids=input_ids,
+                positions=positions,
+                inputs_embeds=inputs_embeds,
+                intermediate_tensors=intermediate_tensors,
+                model_kwargs=model_kwargs,
+            ),
+        )
+        if owned is not None:
+            return owned
         # @support_torch_compile annotations will be put on the vLLM model if it
         # supports torch.compile
         kwargs = {} if model_kwargs is None else dict(model_kwargs)
