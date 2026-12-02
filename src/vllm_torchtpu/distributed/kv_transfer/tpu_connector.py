@@ -6802,9 +6802,9 @@ class TPURaidenConnectorWorker:
             self._poll_finished(engine)
             with self._stage3_poll_lock:
                 return self._get_finished_locked(finished_req_ids, cleanup_req_ids)
-        # The consumer's poll and the rest of its pass run under the lock
-        # together, as one pass. Nothing else takes the lock on a consumer
-        # here, so it is uncontended.
+        # The late poll reads the receive state on the async output thread, so
+        # the consumer's poll and the rest of its pass run under the lock
+        # together.
         with self._stage3_poll_lock:
             self._poll_finished(engine)
             return self._get_finished_locked(finished_req_ids, cleanup_req_ids)
