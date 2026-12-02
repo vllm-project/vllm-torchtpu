@@ -424,6 +424,22 @@ class DFlashProposer:
             if self.block_size <= b <= max_draft_tokens
         ]
 
+    def draft_row_buckets(self, num_reqs: int) -> list[int]:
+        """Row counts of the `[rows, K]` drafts `propose(return_device=True)`
+        can return for a chunk of `num_reqs` live requests: its own draft
+        bucket, or under EP-DP lockstep the bucket of any DP-wide count of at
+        least `num_reqs` (`_dp_draft_bucket`). Empty past a full chunk."""
+        block_size = self.block_size
+        if num_reqs > self._max_chunk_reqs():
+            return []
+        if not self._dp_lockstep_sharded():
+            return [self._get_padded_len(num_reqs * block_size) // block_size]
+        return [
+            b // block_size
+            for b in self.draft_forward_buckets()
+            if b >= num_reqs * block_size
+        ]
+
     def _get_padded_len(self, target_len: int) -> int:
         paddings = self._draft_token_paddings()
         for p in paddings:
