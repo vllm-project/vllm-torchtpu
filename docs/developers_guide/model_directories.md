@@ -169,6 +169,29 @@ are part of the TPU compile cache key (`compute_tpu_compilation_hash`), so a
 feature that changes a graph does not reuse a program compiled without it. With
 every feature at its default the key is unchanged.
 
+### Runner input and metadata features
+
+These `SharedFeatures` fields change how `TPUModelRunner` builds a step's
+inputs and attention metadata on the host. Only `zero_padded_seq_lens` changes
+device values, and only in the padded slots of the `seq_lens` upload; every
+other field leaves every device tensor the same as with the field off.
+
+| Field | What it does | Limits |
+|---|---|---|
+| `steady_decode_metadata` | Reuses a steady-decode step's batch-shape host arrays and the `query_start_loc` and rejected-token subtract-index uploads while the step's key repeats (`runner/steady_decode_metadata.py`). | Only single-chunk, prefill-free steps with no request admitted, resumed, preempted or finished. Never with PCP, mrope or LoRA. The first step after any change rebuilds everything. |
+| `zero_padded_seq_lens` | Sets the `seq_lens` of padded request slots to 0 each step, so that a batch-wide maximum does not read an earlier, longer step. | Only the slots the `seq_lens` upload covers (`num_reqs` up to the request cap). |
+| `block_table_upload_reuse` | Reuses a metadata walk's previous packed block-table upload while its bytes, dtype and shape repeat (`_stage_block_tables`, one `_upload_unless_unchanged` slot per walk). | Keeps one device copy of the packed tables per walk. |
+| `stage_timing_needs_sink` | Records stage timings only while a KV connector exists to report them. | Without a KV connector, no stage timings are recorded. |
+| `stage_timing_host_only` | Times stages on the host only, with no `TpuEvent` pair per stage. | The timings do not include device time. |
+
+CPU unit tests run the on and off paths of each field
+(`tests/runner/test_metadata_shared_features.py`), turned on through
+`model_features.configure` by a test directory listed in `MODEL_DIRECTORIES`
+(`tests/model_features_test_utils.py`). No TPU CI job turns a field
+on until a directory in `MODEL_DIRECTORIES` asks for it. The pull request that
+adds that directory's `shared_features` also runs the directory's TPU tests
+with its fields on.
+
 ## Order and overrides
 
 Model directories run after `register_models()`, in `MODEL_DIRECTORIES` order. A
