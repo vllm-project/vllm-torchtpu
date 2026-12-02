@@ -24,7 +24,7 @@ from typing import Any
 import pytest
 import torch
 
-from vllm_torchtpu.rl import (
+from vllm_torchtpu.weight_sync import (
     SCHEMA_VERSION,
     execute_manifest,
     from_hf,
@@ -448,9 +448,13 @@ def test_runtime_mismatches_raise_errors() -> None:
         execute_manifest(_op_m({"pad": {"axis": 5, "sizes": [0, 1]}}), {"a": t})
 
 
-def test_rl_package_has_zero_jax_imports() -> None:
-    rl_dir = Path(__file__).resolve().parents[2] / "src" / "vllm_torchtpu" / "rl"
-    for py_file in rl_dir.glob("*.py"):
+def test_weight_sync_package_has_zero_jax_imports() -> None:
+    pkg_dir = (
+        Path(__file__).resolve().parents[2] / "src" / "vllm_torchtpu" / "weight_sync"
+    )
+    py_files = list(pkg_dir.glob("*.py"))
+    assert py_files
+    for py_file in py_files:
         tree = ast.parse(py_file.read_text(encoding="utf-8"))
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
@@ -461,7 +465,7 @@ def test_rl_package_has_zero_jax_imports() -> None:
 
 def test_stage_and_from_hf_reject_mismatched_stripes() -> None:
     """Foreign manifest stripes (e.g. TP=2 vs TP=4) fail fast despite equal shapes."""
-    from vllm_torchtpu.rl.weight_installer import (
+    from vllm_torchtpu.weight_sync.weight_installer import (
         ShardingCoords,
         stage_converted_weights,
     )
@@ -523,7 +527,7 @@ def test_resolve_sharding_coords_requires_ep_group_under_ep(
     import sys
     from types import SimpleNamespace
 
-    from vllm_torchtpu.rl.weight_installer import resolve_sharding_coords
+    from vllm_torchtpu.weight_sync.weight_installer import resolve_sharding_coords
 
     fake_utils = SimpleNamespace(
         get_dp_size=lambda pc: int(pc.data_parallel_size),
