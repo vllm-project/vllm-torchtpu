@@ -25,18 +25,15 @@ import torch
 import torch.nn.functional as F
 from vllm.models.muse_spark.common.audio import AutoEncoder as UpstreamAutoEncoder
 
+from vllm_torchtpu.math_utils import next_power_of_2
 from vllm_torchtpu.utils import synchronize_tensors
 
 _MIN_BUCKET_TOKENS = 16
 
 
-def _next_power_of_two(n: int) -> int:
-    return 1 << max(n - 1, 0).bit_length()
-
-
 def audio_bucket_tokens(num_tokens: int) -> int:
     """Token length that a waveform of ``num_tokens`` tokens is padded to."""
-    return max(_MIN_BUCKET_TOKENS, _next_power_of_two(num_tokens))
+    return max(_MIN_BUCKET_TOKENS, next_power_of_2(max(num_tokens, 1)))
 
 
 def reachable_audio_shapes(
@@ -54,7 +51,7 @@ def reachable_audio_shapes(
         min_tokens = 1 if bucket == _MIN_BUCKET_TOKENS else bucket // 2 + 1
         items = max(1, min(max_items, max_step_tokens // min_tokens))
         batch = 1
-        while batch <= _next_power_of_two(items):
+        while batch <= next_power_of_2(items):
             shapes.append((bucket, batch))
             batch *= 2
         bucket *= 2
@@ -90,7 +87,7 @@ class AutoEncoder(UpstreamAutoEncoder):
                 for i in indices
             ]
             rows += [torch.zeros_like(rows[0])] * (
-                _next_power_of_two(len(rows)) - len(rows)
+                next_power_of_2(len(rows)) - len(rows)
             )
             batch = torch.stack(rows).to(device=param.device, dtype=param.dtype)
             out = self._encode_prefill(batch)
