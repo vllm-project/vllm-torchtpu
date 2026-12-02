@@ -227,3 +227,55 @@ def test_fold_plan_token_gate(monkeypatch):
     assert plan(384) == (1536, 3, 256) and plan(256) == (1536, 3, 1024)
     monkeypatch.setenv("TPU_MOE_DECODE_STREAM_FOLD_MAX_TOKENS", "384")
     assert plan(384) == (1536, 3, 256) and plan(512) is None
+
+
+def test_fold_overlap_env(monkeypatch):
+    """TPU_MOE_DECODE_STREAM_FOLD_OVERLAP items, applied from
+    TPU_MOE_DECODE_STREAM_FOLD_OVERLAP_MIN_TOKENS (384) up: T=256 unchanged."""
+    from vllm_torchtpu.layers.core import fused_moe_gmm as M
+
+    monkeypatch.delenv("TPU_MOE_DECODE_STREAM_FOLD_OVERLAP_MIN_TOKENS", raising=False)
+    monkeypatch.setenv("TPU_MOE_DECODE_STREAM_FOLD_OVERLAP", "")
+    assert M._fold_overlap(512) == ""
+    monkeypatch.setenv("TPU_MOE_DECODE_STREAM_FOLD_OVERLAP", "1")
+    assert M._fold_overlap(256) == ""
+    assert M._fold_overlap(384) == "comb+hid+mask"
+    assert M._fold_overlap(512) == "comb+hid+mask"
+    monkeypatch.setenv("TPU_MOE_DECODE_STREAM_FOLD_OVERLAP", "comb+mask")
+    monkeypatch.setenv("TPU_MOE_DECODE_STREAM_FOLD_OVERLAP_MIN_TOKENS", "128")
+    assert M._fold_overlap(128) == "comb+mask"
+    monkeypatch.setenv("TPU_MOE_DECODE_STREAM_FOLD_OVERLAP", "comb+bogus")
+    with pytest.raises(ValueError):
+        M._fold_overlap(512)
+
+
+def test_fold_overlap_keeps_placeholders(monkeypatch):
+    """The flag is read inside the fused MoE op's JAX body, so the Dynamo
+    fullgraph trace of the op call keeps its placeholder lists."""
+    pytest.importorskip("torch_tpu")
+    import torch
+
+    from tests.utils.placeholder_signature import assert_flag_keeps_placeholders
+    from vllm_torchtpu.layers.adapter import fused_moe as A
+
+    meta = dict(dtype=torch.bfloat16, device="meta")
+    g, k, f = 16, 256, 128
+    w1 = torch.empty((g, k, 2 * f), **meta)
+    w2 = torch.empty((g, f, k), **meta)
+    s1 = torch.empty((g, k // 128, 1, 2 * f), dtype=torch.float32, device="meta")
+    s2 = torch.empty((g, f // 128, 1, k), dtype=torch.float32, device="meta")
+    start = torch.zeros((), dtype=torch.int32, device="meta")
+    # Built outside the trace, as prebuild_fused_moe_kernel does when serving.
+    op = A._get_fused_moe_custom_op(topk=4, activation="swigluoai", use_ep=True)
+    assert_flag_keeps_placeholders(
+        lambda x, w, ids: op(x, w1, w2, s1, s2, None, None, w, ids, start),
+        lambda t: (
+            torch.empty((t, k), **meta),
+            torch.empty((t, 4), **meta),
+            torch.empty((t, 4), dtype=torch.int32, device="meta"),
+        ),
+        flag="TPU_MOE_DECODE_STREAM_FOLD_OVERLAP",
+        monkeypatch=monkeypatch,
+        num_tokens=(384, 512),
+        values=("", "1"),
+    )
