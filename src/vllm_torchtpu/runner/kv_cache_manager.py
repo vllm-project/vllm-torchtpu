@@ -1568,9 +1568,17 @@ class KVCacheManager:
         runner = self.runner
         unsupported = None
         if runner.speculative_config is not None:
-            # Pooled GDN speculative verification indexes `slot_read_offsets`
-            # directly by region-local state ID rather than remapped row IDs.
-            unsupported = "speculative decoding"
+            from vllm_torchtpu.distributed.kv_transfer.raiden_pd_validation import (
+                is_kimi_architecture,
+            )
+
+            if not envs.VLLM_TPU_BLOCK_MAJOR_KV_SPEC or is_kimi_architecture(
+                getattr(runner, "vllm_config", None)
+            ):
+                # Pooled GDN speculative verification requires opting into
+                # manager-block ID recovery for slot_read_offsets / replay meta
+                # (Kimi KDA does not implement that remap).
+                unsupported = "speculative decoding"
         elif runner.parallel_config.decode_context_parallel_size > 1:
             unsupported = "decode context parallelism"
         elif runner.parallel_config.pipeline_parallel_size > 1:

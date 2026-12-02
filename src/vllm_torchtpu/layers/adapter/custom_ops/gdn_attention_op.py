@@ -37,6 +37,7 @@ from vllm_torchtpu import envs
 from vllm_torchtpu.block_major_pool import (
     BlockMajorPoolBindable,
     kernel_view,
+    manager_ids_from_flat,
     unified_block_major_enabled,
 )
 from vllm_torchtpu.distributed.pcp import (
@@ -149,6 +150,7 @@ def gdn_attention_pooled_fp8_core_tpu(
     fallback_epilogue_fn: Any,
     recurrent_state_dtype: jnp.dtype,
     num_spec_tokens: int = 0,
+    meta_state_indices: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     return run_jax_gdn_attention_pooled_fp8(
         mixed_qkvz,
@@ -170,6 +172,7 @@ def gdn_attention_pooled_fp8_core_tpu(
         prefill_ckpt_indices=prefill_ckpt_indices,
         slot_replay_meta=slot_replay_meta,
         must_materialize=must_materialize,
+        meta_state_indices=meta_state_indices,
         n_kq=n_kq,
         n_v=n_v,
         d_k=d_k,
@@ -295,6 +298,7 @@ def gdn_attention_pooled_core_tpu(
     pool_block_tokens: int,
     recurrent_state_dtype: jnp.dtype,
     num_spec_tokens: int = 0,
+    meta_state_indices: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     return run_jax_gdn_attention_pooled(
         mixed_qkv,
@@ -315,6 +319,7 @@ def gdn_attention_pooled_core_tpu(
         prefill_ckpt_indices=prefill_ckpt_indices,
         slot_replay_meta=slot_replay_meta,
         must_materialize=must_materialize,
+        meta_state_indices=meta_state_indices,
         n_kq=n_kq,
         n_v=n_v,
         d_k=d_k,
@@ -864,7 +869,16 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
             # Fold the `(num_blocks, rows_per_block, *page)` block-major pool so
             # pool adapters index flat kernel blocks along dim 0; both reshapes
             # compile to zero-copy bitcasts on the donated buffer.
+            pool_block_tokens = vllm_config.cache_config.block_size
             pool = kernel_view(recurrent_state) if block_major else recurrent_state
+            allow_bm_spec = block_major and envs.VLLM_TPU_BLOCK_MAJOR_KV_SPEC
+            meta_state_indices = None
+            if block_major and (
+                slot_read_offsets is not None or slot_replay_meta is not None
+            ):
+                split = max(1, int(pool_block_tokens) // int(recurrent_state.shape[2]))
+                num_pools = max(1, int(recurrent_state.shape[1]) // split)
+                meta_state_indices = manager_ids_from_flat(state_indices, num_pools)
             result = gdn_attention_pooled_core_tpu(
                 mixed_qkv,
                 b,
@@ -882,8 +896,8 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
                 ckpt_indices,
                 prefill_ckpt_offsets,
                 prefill_ckpt_indices,
-                None if block_major else slot_replay_meta,
-                None if block_major else must_materialize,
+                slot_replay_meta if (not block_major or allow_bm_spec) else None,
+                must_materialize if (not block_major or allow_bm_spec) else None,
                 mesh=mesh,
                 n_kq=n_kq,
                 n_v=local_num_v_heads,
@@ -896,9 +910,10 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
                 # cache_config.block_size only AFTER load_model, and hybrid
                 # models construct GDN layers before the first
                 # full-attention layer would ever see the adjusted value.
-                pool_block_tokens=vllm_config.cache_config.block_size,
+                pool_block_tokens=pool_block_tokens,
                 recurrent_state_dtype=recurrent_state_dtype,
                 num_spec_tokens=num_spec_tokens,
+                meta_state_indices=meta_state_indices,
             )
             if not block_major:
                 return result
@@ -978,7 +993,16 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
             must_materialize: jax.Array | None,
             norm_weight: jax.Array,
         ) -> tuple[jax.Array, jax.Array, jax.Array]:
+            pool_block_tokens = vllm_config.cache_config.block_size
             pool = kernel_view(recurrent_state) if block_major else recurrent_state
+            allow_bm_spec = block_major and envs.VLLM_TPU_BLOCK_MAJOR_KV_SPEC
+            meta_state_indices = None
+            if block_major and (
+                slot_read_offsets is not None or slot_replay_meta is not None
+            ):
+                split = max(1, int(pool_block_tokens) // int(recurrent_state.shape[2]))
+                num_pools = max(1, int(recurrent_state.shape[1]) // split)
+                meta_state_indices = manager_ids_from_flat(state_indices, num_pools)
             new_pool, xq, xs = gdn_attention_pooled_fp8_core_tpu(
                 mixed_qkvz,
                 b,
@@ -997,19 +1021,20 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
                 ckpt_indices,
                 prefill_ckpt_offsets,
                 prefill_ckpt_indices,
-                None if block_major else slot_replay_meta,
-                None if block_major else must_materialize,
+                slot_replay_meta if (not block_major or allow_bm_spec) else None,
+                must_materialize if (not block_major or allow_bm_spec) else None,
                 mesh=mesh,
                 n_kq=n_kq,
                 n_v=local_num_v_heads,
                 d_k=d_k,
                 d_v=d_v,
                 kernel_size=kernel_size,
-                pool_block_tokens=vllm_config.cache_config.block_size,
+                pool_block_tokens=pool_block_tokens,
                 out_norm_eps=eps,
                 fallback_epilogue_fn=fallback_fn,
                 recurrent_state_dtype=recurrent_state_dtype,
                 num_spec_tokens=num_spec_tokens,
+                meta_state_indices=meta_state_indices,
             )
             if block_major:
                 new_pool = new_pool.reshape(recurrent_state.shape)
@@ -1456,6 +1481,13 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
                         "mamba_slot_read_offsets in the attention metadata."
                     )
                 ckpt_indices = getattr(attn_metadata, "mamba_ckpt_indices", None)
+                if self._bm_kernel and ckpt_indices is not None:
+                    ckpt_i32 = ckpt_indices.to(torch.int32)
+                    ckpt_indices = torch.where(
+                        ckpt_i32 >= 0,
+                        self._bm_state_ids(ckpt_i32),
+                        ckpt_i32,
+                    )
                 prefill_ckpt_offsets, prefill_ckpt_indices = (
                     self._prefill_ckpt_operands(attn_metadata)
                 )

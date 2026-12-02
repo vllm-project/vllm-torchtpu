@@ -3583,13 +3583,31 @@ class TPURaidenConnectorWorker:
                     dst_dcp_size=_raiden_dst_dcp_size(self.vllm_config),
                 )
             else:
-                if dst_shards != 1 or self.tp_size != 1:
+                from vllm_torchtpu.distributed.kv_transfer.raiden.byte_spans import (  # noqa: E501
+                    _TPU_PHYSICAL_TOKEN_BYTES,
+                )
+
+                dst_dcp_size = _raiden_dst_dcp_size(self.vllm_config)
+                identity_tp_nhd = (
+                    self.tp_size > 1
+                    and dst_shards == self.tp_size
+                    and lowering_parallelism == 1
+                    and dst_dcp_size == 1
+                )
+                if (dst_shards != 1 or self.tp_size != 1) and not identity_tp_nhd:
                     raise ValueError(
                         "TPU_RAIDEN_DST_SHARDS > 1 requires the seq-along-lane "
                         "FA layout (head shards are not placement-exact on "
-                        "the token-major layout)"
+                        "the token-major layout), or identity TP head sharding "
+                        "(pcp=1, dcp=1, dst_shards == tp_size)"
                     )
                 token_bytes = self._stage3_fa_token_bytes(page_tokens)
+                if identity_tp_nhd and token_bytes % _TPU_PHYSICAL_TOKEN_BYTES:
+                    raise ValueError(
+                        "identity TP NHD FA transfer requires token_bytes "
+                        f"divisible by {_TPU_PHYSICAL_TOKEN_BYTES}; "
+                        f"got {token_bytes}"
+                    )
                 fa_registration = lower_fa_spans(
                     num_tokens=num_tokens,
                     transfer_rank=lowering_rank,
@@ -3599,6 +3617,16 @@ class TPURaidenConnectorWorker:
                     token_bytes=token_bytes,
                     block_ids=list(local_ids),
                 )
+                if identity_tp_nhd:
+                    fa_registration = dataclasses.replace(
+                        fa_registration,
+                        spans=tuple(
+                            dataclasses.replace(
+                                span, dst_unit_ordinal=int(self.tp_rank)
+                            )
+                            for span in fa_registration.spans
+                        ),
+                    )
             if fa_registration.spans:
                 # One identical declaration per FA tag this rank holds
                 # (one per FA layer under per-layer tags).

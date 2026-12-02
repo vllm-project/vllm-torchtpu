@@ -137,6 +137,13 @@ def flat_manager_ids(
     return ids * num_pools + pool_index
 
 
+def manager_ids_from_flat(ids, num_pools: int):
+    """Recovers manager block IDs from flat row indices in the merged pool."""
+    if num_pools == 1:
+        return ids
+    return ids // num_pools
+
+
 def flat_kernel_ids(
     ids: torch.Tensor, pool_index: int, num_pools: int, split: int
 ) -> torch.Tensor:

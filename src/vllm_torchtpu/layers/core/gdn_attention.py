@@ -924,6 +924,7 @@ def run_jax_gdn_attention_pooled(
     prefill_ckpt_indices: jnp.ndarray | None = None,
     slot_replay_meta: jnp.ndarray | None = None,
     must_materialize: jnp.ndarray | None = None,
+    meta_state_indices: jnp.ndarray | None = None,
 ) -> tuple[jnp.ndarray, jnp.ndarray]:
     """Runs GDN attention over the unified block pool, sharded on the mesh.
 
@@ -984,17 +985,19 @@ def run_jax_gdn_attention_pooled(
     # Optional per-sequence operands follow seq_lens positionally, replicated
     # like the other per-sequence inputs.
     extra_args: tuple = ()
+    meta_idx = state_indices if meta_state_indices is None else meta_state_indices
     if slot_read_offsets is not None:
         # `slot_read_offsets` is the per-slot offset buffer indexed by manager
         # block id: `slot_read_offsets[block]` holds `num_accepted - 1` for
         # the request whose state block is `block`. Index it by
-        # `state_indices` (each sequence's state block) to get the
+        # `meta_idx` (manager block ids, equal to `state_indices` on
+        # layer-major pools) to get the
         # per-sequence read offsets the kernel expects (shape (num_seqs,));
         # it then reads each request's initial state from checkpoint
         # `read_offsets[s]` of block `state_indices[s]`. Both operands are
         # replicated, so gather here, outside the shard_map (mirrors
         # run_jax_gdn_attention).
-        extra_args = extra_args + (slot_read_offsets[state_indices],)
+        extra_args = extra_args + (slot_read_offsets[meta_idx],)
         in_specs = in_specs + (P(None),)
     if ckpt_indices is not None:
         # `(num_seqs, num_spec_tokens + 1)` block id per checkpoint. Already
@@ -1023,9 +1026,9 @@ def run_jax_gdn_attention_pooled(
             extra_args = extra_args + (None,)
             in_specs = in_specs + (None,)
         # Gather per-sequence 3-state replay meta outside shard_map, mirroring
-        # slot_read_offsets[state_indices] above.
+        # slot_read_offsets[meta_idx] above.
         extra_args = extra_args + (
-            slot_replay_meta[state_indices],
+            slot_replay_meta[meta_idx],
             must_materialize,
         )
         in_specs = in_specs + (P(None), P(None))
@@ -1178,6 +1181,7 @@ def run_jax_gdn_attention_pooled_fp8(
     prefill_ckpt_indices: jnp.ndarray | None = None,
     slot_replay_meta: jnp.ndarray | None = None,
     must_materialize: jnp.ndarray | None = None,
+    meta_state_indices: jnp.ndarray | None = None,
 ) -> tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray]:
     """Runs rank-local pooled GDN attention returning (pool, xq_fp8, xs_f32)."""
     tp_size = get_mesh_shape_product(mesh, "model")
@@ -1202,8 +1206,9 @@ def run_jax_gdn_attention_pooled_fp8(
         P(None),
     )
     extra_args: tuple = ()
+    meta_idx = state_indices if meta_state_indices is None else meta_state_indices
     if slot_read_offsets is not None:
-        extra_args = extra_args + (slot_read_offsets[state_indices],)
+        extra_args = extra_args + (slot_read_offsets[meta_idx],)
         in_specs = in_specs + (P(None),)
     if ckpt_indices is not None:
         assert slot_read_offsets is not None, (
@@ -1227,7 +1232,7 @@ def run_jax_gdn_attention_pooled_fp8(
             extra_args = extra_args + (None,)
             in_specs = in_specs + (None,)
         extra_args = extra_args + (
-            slot_replay_meta[state_indices],
+            slot_replay_meta[meta_idx],
             must_materialize,
         )
         in_specs = in_specs + (P(None), P(None))

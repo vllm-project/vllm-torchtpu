@@ -119,14 +119,23 @@ def raiden_qwen35_admission_topology(
     use_seq_on_lane = (
         _raiden_seq_on_lane_layout() if seq_on_lane is None else seq_on_lane
     )
+    dcp_size = int(parallel_config.decode_context_parallel_size or 1)
     if use_seq_on_lane and dp_size == pp_size == 1:
-        dcp_size = int(parallel_config.decode_context_parallel_size or 1)
         if dcp_size <= 0 or tp_size % dcp_size:
             raise ValueError("DCP size must divide TP size")
         if is_producer and tp_size > 1 and dcp_size == 1:
             return f"pcp{pcp_size}tp{tp_size}_prefill"
         if not is_producer and pcp_size == 1 and tp_size > 1:
             return f"tp{tp_size}dcp{dcp_size}_decode"
+    if (
+        not use_seq_on_lane
+        and dp_size == pp_size == pcp_size == dcp_size == 1
+        and tp_size in (2, 4)
+    ):
+        # Identity head-sharded NHD transfer: producer and consumer share the
+        # same TP degree, so each rank transfers its own local head shard 1:1
+        # (dst_unit_ordinal = tp_rank) without splitting heads inside a token.
+        return f"tp{tp_size}_prefill" if is_producer else f"tp{tp_size}_decode"
     if is_producer and pp_size > 1 and pcp_size > 1:
         # PP x PCP prefill: every stage-local PCP rank is a source unit
         # (TPU_RAIDEN_TRANSFER_PARALLELISM = PP * PCP) lowering its own

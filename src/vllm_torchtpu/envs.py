@@ -182,6 +182,7 @@ if TYPE_CHECKING:
     TPU_RAIDEN_POOL_STAGING_BUDGET_MB: int = 0
     TPU_RAIDEN_POOL_STAGING_WINDOW_BLOCKS: int = 0
     TPU_RAIDEN_INLINE_LOAD: bool = False
+    VLLM_TPU_BLOCK_MAJOR_KV_SPEC: bool = False
     QUANTIZE_ON_LOAD_PREFIXES: list[str] = []
     KDA_MANUAL_STATE_DMA: bool | None = None
     KDA_MANUAL_H0_DMA: bool | None = None
@@ -1280,6 +1281,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Load remote KV before the first forward, not in a no-forward step.
     "TPU_RAIDEN_INLINE_LOAD": env_bool("TPU_RAIDEN_INLINE_LOAD", default=False),
+    # Opt in to speculative decoding (e.g. Qwen3.5/3.6 MTP) on the unified
+    # block-major KV pool by indexing per-block GDN read offsets and replay
+    # metadata with manager block IDs recovered from flat row indices.
+    "VLLM_TPU_BLOCK_MAJOR_KV_SPEC": env_bool(
+        "VLLM_TPU_BLOCK_MAJOR_KV_SPEC", default=False
+    ),
     # Comma-separated dot-bounded module prefix names to quantize to FP8 on load.
     # Examples: QUANTIZE_ON_LOAD_PREFIXES="self_attn,shared_experts,layers.0.mlp"
     "QUANTIZE_ON_LOAD_PREFIXES": lambda: [
