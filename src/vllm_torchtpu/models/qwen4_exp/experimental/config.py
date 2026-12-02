@@ -163,6 +163,16 @@ def native_cache_specs(cfg) -> dict[str, KVCacheSpec]:
 QSA_LAYER_TYPES = ("full_attention", "qwen_sparse_attention", "indexed_attention")
 
 
+def partial_rotary_factor(t) -> float:
+    """The text config's partial rotary factor. transformers >= 5.22 keeps it in
+    ``rope_parameters`` (no ``partial_rotary_factor`` attribute); older versions
+    set the attribute."""
+    value = getattr(t, "partial_rotary_factor", None)
+    if value is None:
+        value = (getattr(t, "rope_parameters", None) or {})["partial_rotary_factor"]
+    return float(value)
+
+
 def first_qsa_layer_index(layer_types) -> int:
     """Return the 0-based index of the first QSA attention layer."""
     return next(i for i, kind in enumerate(layer_types) if kind in QSA_LAYER_TYPES)
@@ -518,7 +528,7 @@ def validate_config(cfg):
         raise ValueError(
             "Qwen4Exp QSA requires integral query/KV head sharding or replication"
         )
-    rotary_dim = int(t.head_dim * t.partial_rotary_factor)
+    rotary_dim = int(t.head_dim * partial_rotary_factor(t))
     theta = t.rope_parameters["rope_theta"]
     if (
         t.indexer_kv_heads != 1

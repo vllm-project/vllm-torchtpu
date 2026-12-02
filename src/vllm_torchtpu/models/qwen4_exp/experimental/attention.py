@@ -48,6 +48,7 @@ from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
 from vllm_torchtpu.logger import init_logger
 
 from . import plan
+from .config import partial_rotary_factor
 from .ops.qsa_op import build_qsa_op
 from .ops.rows_update_op import (
     update_rows_,
@@ -409,7 +410,7 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
             "rope_cache",
             make_rope_cache(
                 max_model_len,
-                rotary_dim=int(self.head_dim * config.partial_rotary_factor),
+                rotary_dim=int(self.head_dim * partial_rotary_factor(config)),
                 theta=float(config.rope_parameters["rope_theta"]),
             ).to(device=device),
             persistent=False,
@@ -468,7 +469,7 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
             compress_ratio=self.compress_ratio,
             token_topk=self.token_topk,
             norm_eps=float(self.q_norm.variance_epsilon),
-            rotary_dim=int(self.head_dim * config.partial_rotary_factor),
+            rotary_dim=int(self.head_dim * partial_rotary_factor(config)),
         )
 
     @staticmethod
