@@ -22,11 +22,14 @@ the choice per compiled bucket instead: torch_tpu exports one program per
 concrete shape, so the row count is static inside it.
 
 Exact on both paths: every embedding element and every raw byte has one
-non-zero owner, so any summation order returns the owner's bits.
+non-zero owner, so any summation order returns the owner's bits. That also makes
+VLLM_TPU_TP_ONESHOT_AR_PALLAS's one-shot gather and local sum exact here.
 """
 
 from __future__ import annotations
 
+import functools
+from collections.abc import Callable
 from typing import Any
 
 import jax
@@ -34,6 +37,8 @@ import jax.numpy as jnp
 import torch
 from jax import lax
 from jax.sharding import PartitionSpec as P
+
+from vllm_torchtpu.kernels.collectives.oneshot_all_gather import oneshot_all_gather
 
 # Measured (v7x, 8 ranks, merged_embed_all_reduce): one merged all-reduce wins at
 # 4 rows (19 -> 11 us) and loses from 16 rows on (36 -> 45 us).
@@ -51,8 +56,22 @@ def _from_bytes(b: Any, like: Any) -> Any:
     return lax.bitcast_convert_type(b, like.dtype)
 
 
-def reduce_shard(part: Any, raw: Any, axis: str) -> tuple[Any, Any]:
-    """This rank's `(embedding, raw)` after the TP sum (inside `shard_map`)."""
+def reduce_shard(
+    part: Any, raw: Any, axis: str, gather: Callable[[Any], Any] | None = None
+) -> tuple[Any, Any]:
+    """This rank's `(embedding, raw)` after the TP sum (inside `shard_map`).
+
+    `gather`: `x -> [ranks, *x.shape]`; the merged sum (at most `MERGE_MAX_ROWS`
+    rows) is then taken locally over the gathered blocks (exact, see the module
+    docstring) instead of by `psum`. Measured (twin, 8 ranks): 10.1 -> 7.8 us at 4
+    rows, 14.3 -> 10.8 at 8; two gathers and their sums cost as much as the two
+    psums at 16 rows, so the unmerged path keeps `psum`."""
+
+    def tp_sum(x: Any) -> Any:
+        if gather is None:
+            return lax.psum(x, axis)
+        return gather(x).sum(0, dtype=x.dtype)
+
     n, width = part.shape
     raw_b = _bytes(raw)
     nbytes = raw_b.shape[0]
@@ -60,7 +79,7 @@ def reduce_shard(part: Any, raw: Any, axis: str) -> tuple[Any, Any]:
         # Unmerged: the raw rows summed in their own dtype, as `PLEParallel.combine` does.
         return lax.psum(part, axis), lax.psum(raw, axis)
     lanes = jnp.pad(raw_b.astype(part.dtype), (0, -nbytes % width)).reshape(-1, width)
-    out = lax.psum(jnp.concatenate([part, lanes]), axis)
+    out = tp_sum(jnp.concatenate([part, lanes]))
     tail = out[n:].reshape(-1)[:nbytes].astype(jnp.uint8)
     return out[:n], _from_bytes(tail, raw)
 
@@ -70,8 +89,14 @@ class HeadEmbedReduce:
     `part` [T, H] (BF16) and its raw PLE rows `raw` (one byte per element), each
     summed over the TP mesh, merged at <= `MERGE_MAX_ROWS` rows."""
 
-    def __init__(self, mesh: Any, name: str = "qwen38_mk::head_embed_reduce") -> None:
+    def __init__(
+        self, mesh: Any, name: str = "qwen38_mk::head_embed_reduce", oneshot: int = 0
+    ) -> None:
+        """`oneshot`: the merged sum over a one-shot remote-DMA all-gather
+        (`oneshot_all_gather`, see `reduce_shard`) for steps of at most `oneshot`
+        rows (VLLM_TPU_TP_ONESHOT_AR_MAX_ROWS); 0: psum."""
         self.mesh = mesh
+        self.oneshot = oneshot
         self._calls: dict[tuple, Any] = {}
 
         @torch.library.custom_op(name, mutates_args=())
@@ -92,8 +117,13 @@ class HeadEmbedReduce:
 
             axis = self.mesh.axis_names[0]
             tp = P(axis)
+            gather = (
+                functools.partial(oneshot_all_gather, axis=axis, size=self.mesh.size)
+                if part_shape[0] <= self.oneshot
+                else None
+            )
             sharded = jax.shard_map(
-                lambda part, raw: reduce_shard(part, raw, axis),
+                lambda part, raw: reduce_shard(part, raw, axis, gather),
                 mesh=self.mesh,
                 in_specs=(tp, tp),
                 out_specs=(tp, tp),

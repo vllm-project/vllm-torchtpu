@@ -19,7 +19,8 @@ R, H = 8, 256
 
 @pytest.mark.parametrize("n", [4, MERGE_MAX_ROWS, 16])
 @pytest.mark.parametrize("dtype", [jnp.int8, jnp.int16])
-def test_reduce_shard_returns_the_owners_bits(n, dtype):
+@pytest.mark.parametrize("gathered", [False, True])
+def test_reduce_shard_returns_the_owners_bits(n, dtype, gathered):
     rng = np.random.default_rng(n)
     emb = rng.standard_normal((n, H)).astype(np.float32)
     emb[0, :4] = -0.0
@@ -34,7 +35,10 @@ def test_reduce_shard_returns_the_owners_bits(n, dtype):
 
     mesh = Mesh(np.array(jax.devices()[:R]), ("tp",))
     tp = P("tp")
-    f = jax.jit(jax.shard_map(lambda a, b: reduce_shard(a, b, "tp"), mesh=mesh,
+    # `gathered`: the one-shot path's local sum, with XLA's all-gather standing in for
+    # the remote-DMA kernel (same blocks in rank order).
+    gather = (lambda x: jax.lax.all_gather(x, "tp")) if gathered else None
+    f = jax.jit(jax.shard_map(lambda a, b: reduce_shard(a, b, "tp", gather), mesh=mesh,
                               in_specs=(tp, tp), out_specs=(tp, tp), check_vma=False))
     got_e, got_r = f(jnp.asarray(parts.reshape(R * n, H)), jnp.asarray(raws.reshape(R * 16 * n, 40)))
     got_e = np.asarray(got_e).reshape(R, n, H)

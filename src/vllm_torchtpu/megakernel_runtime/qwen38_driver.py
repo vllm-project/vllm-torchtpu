@@ -542,7 +542,12 @@ class Qwen38Segments(nn.Module):
         if envs.VLLM_TPU_MK_PLE_TRIM and self.head_groups:
             from .qwen38_head_embed import HeadEmbedReduce
 
-            self.head_embed_reduce = HeadEmbedReduce(mesh)
+            self.head_embed_reduce = HeadEmbedReduce(
+                mesh,
+                oneshot=envs.VLLM_TPU_TP_ONESHOT_AR_MAX_ROWS
+                if envs.VLLM_TPU_TP_ONESHOT_AR_PALLAS
+                else 0,
+            )
         R = mesh.size
         self.n_w: list[int] = []
         for s in range(self.n_seg):
