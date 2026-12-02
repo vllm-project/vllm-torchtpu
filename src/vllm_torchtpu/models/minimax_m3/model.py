@@ -240,11 +240,8 @@ class MiniMaxM3DecoderLayer(nn.Module):
                 attn = self.self_attn(positions, normed)
                 shard = _reduce_scatter_rows(attn + hidden_states / self.tp_size)
         else:
-            gather = (
-                self._norm_gather_pieces
-                if envs.TPU_MINIMAX_M3_SP_ATTN_PIECES
-                else self._norm_gather
-            )
+            attn_pieces = envs.TPU_MINIMAX_M3_SP_ATTN_PIECES or _ag_pieces_on()
+            gather = self._norm_gather_pieces if attn_pieces else self._norm_gather
             shard, normed = gather(
                 self.input_layernorm,
                 shard,
@@ -257,7 +254,7 @@ class MiniMaxM3DecoderLayer(nn.Module):
                 attn = self.self_attn(positions, normed, project=False)
                 pieces = (
                     _ffn_pieces(shard.shape[0], self.tp_size)
-                    if envs.TPU_MINIMAX_M3_SP_ATTN_PIECES
+                    if attn_pieces
                     else 1
                 )
                 update = sp_o_proj.sp_o_proj(o_proj, attn, pieces)
@@ -280,7 +277,7 @@ class MiniMaxM3DecoderLayer(nn.Module):
         tp = self.tp_size
         n = (
             _ffn_pieces(shard.shape[0], tp)
-            if envs.TPU_MINIMAX_M3_SP_FFN_GATHER_PIECES
+            if envs.TPU_MINIMAX_M3_SP_FFN_GATHER_PIECES or _ag_pieces_on()
             else 1
         )
         gather = self._norm_gather_pieces if n > 1 else self._norm_gather
@@ -296,7 +293,11 @@ class MiniMaxM3DecoderLayer(nn.Module):
         # The MoE's padding mask is indexed by row: give it piece-major rows.
         tokens = shard.shape[0] * tp
         rows = functools.partial(_piece_major_rows, tokens, tp, n)
-        if envs.TPU_MINIMAX_M3_SP_DENSE_FFN_PER_PIECE and not self.is_moe_layer:
+        # TPU_MINIMAX_M3_FFN_AG_PIECES: the MoE too, so its experts on a piece
+        # hide the next piece's all-gather.
+        if _ag_pieces_on() or (
+            envs.TPU_MINIMAX_M3_SP_DENSE_FFN_PER_PIECE and not self.is_moe_layer
+        ):
             per = tokens // n
             out_updates = []
             for i, piece in enumerate(gathered):
@@ -357,14 +358,25 @@ def _ffn_pieces(shard_rows: int, tp_size: int) -> int:
     steps of at least TPU_MINIMAX_M3_SP_FFN_PIECES_MIN_TOKENS tokens); 1
     unless every piece keeps whole 32-row e4m3 tiles (a piece that does not
     fill whole sp_norm blocks takes the unfused norm, as such a shard does)."""
-    pieces = envs.TPU_MINIMAX_M3_SP_FFN_PIECES
+    if _ag_pieces_on():
+        pieces = envs.TPU_MINIMAX_M3_FFN_AG_PIECES
+        min_tokens = envs.TPU_MINIMAX_M3_FFN_AG_PIECES_MIN_TOKENS
+    else:
+        pieces = envs.TPU_MINIMAX_M3_SP_FFN_PIECES
+        min_tokens = envs.TPU_MINIMAX_M3_SP_FFN_PIECES_MIN_TOKENS
     if (
         pieces <= 1
-        or shard_rows * tp_size < envs.TPU_MINIMAX_M3_SP_FFN_PIECES_MIN_TOKENS
+        or shard_rows * tp_size < min_tokens
         or shard_rows % (pieces * _PIECE_ROW_TILE)
     ):
         return 1
     return pieces
+
+
+def _ag_pieces_on() -> bool:
+    """TPU_MINIMAX_M3_FFN_AG_PIECES: per-piece gathers at both SP sites and
+    every FFN, MoE included, run per gathered piece."""
+    return envs.TPU_MINIMAX_M3_FFN_AG_PIECES > 1
 
 
 _PIECE_ROW_TILE = 32
@@ -480,7 +492,14 @@ class MiniMaxM3Model(nn.Module):
                 envs.TPU_MINIMAX_M3_SP_A2A_OPROJ,
                 envs.TPU_MINIMAX_M3_SP_A2A_E4M3,
             )
-            if envs.TPU_MINIMAX_M3_SP_FFN_PIECES > 1:
+            if envs.TPU_MINIMAX_M3_FFN_AG_PIECES > 1:
+                logger.info(
+                    "MiniMax-M3 SP FFN AG pieces: %d on steps of >= %d tokens "
+                    "(attention + FFN gathers per piece, MoE per piece)",
+                    envs.TPU_MINIMAX_M3_FFN_AG_PIECES,
+                    envs.TPU_MINIMAX_M3_FFN_AG_PIECES_MIN_TOKENS,
+                )
+            elif envs.TPU_MINIMAX_M3_SP_FFN_PIECES > 1:
                 logger.info(
                     "MiniMax-M3 SP row pieces: %d on steps of >= %d tokens "
                     "(FFN gather pieces %s, dense FFN per piece %s, attention "
