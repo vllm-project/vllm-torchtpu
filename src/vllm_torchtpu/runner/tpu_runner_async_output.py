@@ -24,10 +24,58 @@ from vllm.v1.outputs import (
     ModelRunnerOutput,
 )
 
+from vllm_torchtpu import model_features
+
 if TYPE_CHECKING:
     from vllm_torchtpu.runner.routed_experts import PendingRoutedExperts
 
 INVALID_TOKEN_ID = -1
+
+
+def valid_token_lists(tokens_cpu: torch.Tensor) -> list[list[int]]:
+    """Per row of a 2-D CPU token tensor, its entries other than
+    INVALID_TOKEN_ID, in order, as Python ints.
+
+    The same lists as ``[seq.tolist() for seq in
+    tokens_cpu[tokens_cpu != INVALID_TOKEN_ID].split(gen_lens)]``, built in
+    plain Python: for the few rows of a decode step this is ~2.5 us where
+    the four torch CPU ops take ~33 us (`SharedFeatures.host_token_lists`).
+    """
+    return [
+        [token for token in row if token != INVALID_TOKEN_ID]
+        for row in tokens_cpu.tolist()
+    ]
+
+
+# SharedFeatures.pinned_token_copy: per (shape, dtype) a ring of preallocated
+# pinned host buffers the sampled tokens are copied into, instead of a fresh
+# pageable tensor whose pages the driver would have to pin and map on every
+# step. A buffer is reused after _PINNED_RING steps; `sampled_token_ids_cpu`
+# copies out of it at wait time, well within that window.
+_PINNED_RING = 8
+
+
+@dataclass
+class _PinnedRing:
+    buffers: list[torch.Tensor]
+    turn: int = 0
+
+
+_pinned: dict[tuple, _PinnedRing] = {}
+
+
+def _pinned_buffer(like: torch.Tensor) -> torch.Tensor:
+    key = (tuple(like.shape), like.dtype)
+    ring = _pinned.get(key)
+    if ring is None:
+        ring = _pinned[key] = _PinnedRing([])
+    if len(ring.buffers) < _PINNED_RING:
+        ring.buffers.append(torch.empty(like.shape, dtype=like.dtype, pin_memory=True))
+        out = ring.buffers[-1]
+    else:
+        out = ring.buffers[ring.turn % _PINNED_RING]
+    ring.turn += 1
+    return out
 
 
 @dataclass
@@ -111,6 +159,8 @@ class AsyncTPUCopyState:
     logprobs: list[LogprobsChunk] | None = None
     # Device sources of `logprobs`, kept alive until the copy lands.
     _logprobs_tpu: list[LogprobsTensors] | None = None
+    # The chunks live in reused pinned buffers (pinned_token_copy).
+    pinned: bool = False
 
     @classmethod
     def from_device_chunks(
@@ -120,7 +170,13 @@ class AsyncTPUCopyState:
         logprobs: list[LogprobsChunk] | None = None,
     ) -> "AsyncTPUCopyState":
         assert len(chunks_tpu) == len(chunk_real_lens) and len(chunks_tpu) > 0
-        chunks_cpu = [t.to("cpu", non_blocking=True) for t in chunks_tpu]
+        pinned = model_features.current().pinned_token_copy
+        if pinned:
+            chunks_cpu = [
+                _pinned_buffer(t).copy_(t, non_blocking=True) for t in chunks_tpu
+            ]
+        else:
+            chunks_cpu = [t.to("cpu", non_blocking=True) for t in chunks_tpu]
         logprobs_tpu = None
         if logprobs:
             # get_output takes request i's logprobs rows from the chunk that
@@ -142,6 +198,7 @@ class AsyncTPUCopyState:
             chunks_tpu=chunks_tpu,
             logprobs=logprobs or None,
             _logprobs_tpu=logprobs_tpu,
+            pinned=pinned,
         )
 
     def fence_pending_device_work(self) -> None:
@@ -171,7 +228,10 @@ class AsyncTPUCopyState:
         if self._sampled_token_ids_cpu is None:
             trimmed = [t[:n] for t, n in zip(self.chunks_cpu, self.chunk_real_lens)]
             if len(trimmed) == 1:
-                self._sampled_token_ids_cpu = trimmed[0]
+                # Pinned buffers are reused: copy the tokens out of the ring.
+                self._sampled_token_ids_cpu = (
+                    trimmed[0].clone() if self.pinned else trimmed[0]
+                )
             else:
                 self._sampled_token_ids_cpu = torch.cat(trimmed, dim=0)
         return self._sampled_token_ids_cpu
@@ -242,6 +302,9 @@ class AsyncTPUModelRunnerOutput(AsyncModelRunnerOutput):
         gen_lens = None
         if max_gen_len == 1:
             valid_sampled_token_ids = selected_token_ids.tolist()
+        elif model_features.current().host_token_lists:
+            valid_sampled_token_ids = valid_token_lists(selected_token_ids)
+            gen_lens = [len(seq) for seq in valid_sampled_token_ids]
         else:
             valid_mask = selected_token_ids != INVALID_TOKEN_ID
             gen_lens = valid_mask.sum(dim=1).tolist()

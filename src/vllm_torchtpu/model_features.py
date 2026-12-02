@@ -127,6 +127,36 @@ class SharedFeatures:
     # written are unchanged.
     fused_read_offset_update: bool = False
 
+    # Runner (async spec decode): build a one-chunk step's substitution
+    # source and rejected count in one compiled program (_spec_tail), warmed
+    # for every live request count.
+    spec_tail_compiled: bool = False
+
+    # Runner (async spec decode, fast token substitution): a 1:1 steady-decode
+    # substitution is one compiled slice of the parked source
+    # (_substitute_fresh_ids) instead of an eager view; with
+    # subst_extract_fused the verified drafts are gathered in the same
+    # program.
+    subst_fresh_ids: bool = False
+    subst_extract_fused: bool = False
+
+    # Runner (hybrid models): stage the chunk's mamba seed copies, read-offset
+    # resets and input-staging fence right before the forward
+    # (_stage_seed_copies_late), after the substitution and draft gather.
+    seed_copies_late: bool = False
+
+    # Runner (async spec decode): enqueue the verified-draft gather after the
+    # target forward is launched; only the rejection sampler reads it.
+    extract_after_forward: bool = False
+
+    # Runner: per-request sampled-token lists built in plain Python
+    # (valid_token_lists) instead of four torch CPU ops.
+    host_token_lists: bool = False
+
+    # Runner: copy sampled tokens into a ring of preallocated pinned host
+    # buffers instead of a fresh pageable tensor each step.
+    pinned_token_copy: bool = False
+
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):
             value = self.__dict__[field.name]
