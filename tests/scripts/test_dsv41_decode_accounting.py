@@ -16,6 +16,7 @@ pytestmark = pytest.mark.cpu_test
 from bench_cached_extend import assert_no_compilation  # noqa: E402
 from bench_decode import summarize  # noqa: E402
 from server_step_worker import SCENARIOS, classify_rows, token_counts  # noqa: E402
+from sweep.cases import DECODE, case_scenario  # noqa: E402
 
 
 @pytest.mark.parametrize("color", ["", "\x1b[90m"])
@@ -37,22 +38,26 @@ def test_compilation_audit_with_server_log_colors(color):
         assert_no_compilation(line("missing timestamp"), intervals)
 
 
-def records(count: int = 20) -> list:
-    scenario = SCENARIOS["decode"]
+def records(count: int = 20, case=None) -> list:
+    scenario = case_scenario(SCENARIOS["decode_dp16" if case else "decode"], case)
+    lengths = [n for _, n in DECODE[case]] if case else [98304] * 48
+    width = len(lengths)
+    padded = {16: 96, 30: 192, 48: 288}[width] if case else 384
     ranks = []
-    for rank in range(8):
+    for rank in range(scenario.dp_size):
         steps = []
         for i in range(count):
             stage = {
                 "forward_id": i + 1,
                 "stage": "encoder",
                 "phase": "prefill" if i == 0 else "decode",
-                "requests": 48,
-                "rows": 288,
-                "padded_rows": 384,
-                "starts": [98304 + i * 3] * 48,
-                "ends": [98310 + i * 3] * 48,
-                "prompts": [98304] * 48,
+                "requests": width,
+                "rows": width * 6,
+                "padded_rows": padded,
+                "starts": [n + i * 3 for n in lengths],
+                "ends": [n + 6 + i * 3 for n in lengths],
+                "prompts": lengths,
+                "request_ids": [f"r{rank}-{j}" for j in range(width)],
             }
             steps.append(
                 {
@@ -64,22 +69,24 @@ def records(count: int = 20) -> list:
                         {**stage, "stage": "decoder"},
                         {
                             "stage": "draft_inputs",
-                            "requests": 48,
-                            "rows": 240,
-                            "padded_rows": 384,
+                            "requests": width,
+                            "rows": width * 5,
+                            "padded_rows": padded,
                         },
                     ],
-                    "scheduled_draft_lengths": {f"r{rank}-{j}": 5 for j in range(48)},
-                    "accepted_output_tokens": 48 * (1 + i % 3),
-                    "output_requests": 48,
-                    "output_request_ids": [f"r{rank}-{j}" for j in range(48)],
-                    "accepted_output_counts": [1 + i % 3] * 48,
+                    "scheduled_draft_lengths": {
+                        f"r{rank}-{j}": 5 for j in range(width)
+                    },
+                    "accepted_output_tokens": width * (1 + i % 3),
+                    "output_requests": width,
+                    "output_request_ids": [f"r{rank}-{j}" for j in range(width)],
+                    "accepted_output_counts": [1 + i % 3] * width,
                 }
             )
         ranks.append(
             {
                 "rank": rank,
-                "hostname": "node",
+                "hostname": f"host-{rank // 8}" if case else "node",
                 "scenario": scenario.to_dict(),
                 "steps": steps,
             }
@@ -306,3 +313,25 @@ def test_dp16_partial_rank_does_not_qualify():
         step["stages"][0]["requests"] = 47
     with pytest.raises(ValueError, match="full-DP"):
         summarize(data, "decode_dp16")
+
+
+@pytest.mark.parametrize("case", ["d96-n30", "mix-47plus1-600k"])
+def test_sweep_rejects_wrong_verify_bucket_or_long_slot(case):
+    data = records(case=case)
+    assert summarize(data, "decode_dp16", case)["categories"]["decode"]["steps"] > 0
+    for step in data[0]["steps"]:
+        stage = step["stages"][0]
+        if case == "d96-n30":
+            stage["padded_rows"] = 288
+        else:
+            stage["prompts"] = list(reversed(stage["prompts"]))
+    with pytest.raises(ValueError, match="consecutive full-DP"):
+        summarize(data, "decode_dp16", case)
+
+
+def test_per_request_prefix_accounting():
+    assert token_counts([8, 18], [14, 24], [10, 19]) == {
+        "computed_tokens": 12,
+        "new_tokens": 9,
+        "replay_tokens": 3,
+    }

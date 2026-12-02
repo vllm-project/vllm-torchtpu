@@ -68,7 +68,11 @@ def write_result(root, scenario, dp_size=8):
                 **metric,
             },
             categories={
-                "encoder_middle": metric,
+                "encoder_middle": {
+                    "effective_tokens": 1600,
+                    "steps": 2,
+                    "median_step_ms": 800_000 / rate,
+                },
                 "decode": dict(
                     global_tokens_s=200,
                     per_physical_chip_tokens_s=200 / spec["physical_chips"],
@@ -221,3 +225,88 @@ def test_dp16_check_reports_eight_physical_chips(tmp_path):
     rendered = summary.render_summary(tmp_path, "abc")
     assert "| 800.00 | 100.00 |" in rendered
     assert "DP16, C768, 8 physical chips" in rendered
+
+
+def test_decode_check_requires_audited_sweep_case(tmp_path):
+    write_result(tmp_path, "decode", 16)
+    root = tmp_path
+    case = "mix-47plus1-600k"
+    manifest = json.loads((root / "manifest.json").read_text())
+    manifest["cases"] = {"fixed": None, case: case}
+    (root / "manifest.json").write_text(json.dumps(manifest))
+    output = root / case
+    output.mkdir()
+    (output / "manifest.json").write_text(json.dumps({"case": case, "rounds": 1}))
+    (output / "round-1-summary.json").write_text(
+        json.dumps(
+            {
+                "decode_throughput": {
+                    "basis": "fixed_accepted_tokens_median_step_estimate",
+                    "accepted_tokens_per_request_step": 3.47,
+                    "per_physical_chip_tokens_s": 12337.78,
+                },
+                "categories": {
+                    "decode": {
+                        "median_step_ms": 27,
+                        "per_physical_chip_tokens_s": 14000,
+                    }
+                },
+            }
+        )
+    )
+    (output / "client-timing.json").write_text(json.dumps({"seconds": 240}))
+    path = root / "multihost-audit.json"
+    audit = json.loads(path.read_text())
+    audit["case_rounds"] = {case: 1}
+    path.write_text(json.dumps(audit))
+    assert (
+        f"{case}: 27.000 ms/step, 12,338 tok/s/chip (fixed 3.47)"
+        in summary.render_summary(root, "abc")
+    )
+    audit["case_rounds"][case] = 0
+    path.write_text(json.dumps(audit))
+    with pytest.raises(ValueError, match="Missing audited rounds"):
+        summary.render_summary(root, "abc")
+
+
+def test_prefill_sweep_reports_host_times(tmp_path):
+    write_result(tmp_path, "encoder_extend")
+    path = tmp_path / "manifest.json"
+    manifest = json.loads(path.read_text())
+    manifest["cases"] = {"01-long": "p300k-6k", "02-short": "p128-c128"}
+    path.write_text(json.dumps(manifest))
+    for directory, case in manifest["cases"].items():
+        out = tmp_path / directory
+        out.mkdir()
+        prefix = 307200 if case == "p300k-6k" else 0
+        (out / "manifest.json").write_text(
+            json.dumps(
+                {
+                    "rounds": 1,
+                    "case": case,
+                    "scenario": {"prefix_tokens": prefix},
+                }
+            )
+        )
+        (out / "client-timing.json").write_text('{"seconds": 30}')
+        report = (
+            {"host_batch_ms": 225.75}
+            if prefix == 0
+            else {
+                "categories": {
+                    "encoder_middle": {
+                        "median_step_ms": 50,
+                        "effective_tokens": 32704,
+                        "steps": 2,
+                        "per_physical_chip_tokens_s": 1,
+                    }
+                },
+            }
+        )
+        (out / "round-1-summary.json").write_text(json.dumps(report))
+    text = summary.render_summary(tmp_path, "abc")
+    assert (
+        "p300k-6k: 50.000 ms/middle chunk (host), 81,760 estimated new tok/s/chip"
+        in text
+    )
+    assert "p128-c128: 225.750 ms/batch (host, all prefill steps)" in text
