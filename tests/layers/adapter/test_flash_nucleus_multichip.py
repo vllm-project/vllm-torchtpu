@@ -197,9 +197,9 @@ def _check(rank: int) -> dict:
             assert spec_f32.ops_prebuilt and spec_f32.keep_fp32_logits
 
             @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
-            def _compiled_f32(h_in, t_in, k_in, p_in, u_in):
+            def _compiled_f32(h_in, t_in, k_in, p_in, u_in, nr_in):
                 u_cand, s0, s1 = flash_nucleus_runner.unpack_rng(u_in)
-                return flash_nucleus_ops.sample_flash_nucleus_with_logprobs(
+                return flash_nucleus_ops.sample_flash_nucleus_outputs(
                     owner_f32,
                     spec_f32,
                     h_in,
@@ -210,18 +210,27 @@ def _check(rank: int) -> dict:
                     s0,
                     s1,
                     with_gumbel=True,
+                    need_rank=nr_in,
                 )
 
-            toks_f32_t, lps_f32_t = _compiled_f32(h_tpu, t_tpu, k_tpu, p_tpu, u_tpu)
+            nr_tpu = torch.ones((ROWS,), dtype=torch.bool, device="tpu")
+            toks_f32_t, _, lps_f32_t, ranks_f32_t = _compiled_f32(
+                h_tpu, t_tpu, k_tpu, p_tpu, u_tpu, nr_tpu
+            )
             toks_f32 = toks_f32_t.cpu().squeeze(-1).tolist()
             lps_f32 = lps_f32_t.cpu().squeeze(-1).tolist()
+            ranks_f32 = ranks_f32_t.cpu().tolist()
             ref_raw_f32 = hidden.float() @ table_f32.T
             ref_logits_f32 = 30.0 * torch.tanh(ref_raw_f32 / 30.0)
             inv_t = torch.where(temps <= 1e-5, torch.ones_like(temps), 1.0 / temps)
-            ref_lsm_f32 = torch.nn.functional.log_softmax(
-                ref_logits_f32 * inv_t, dim=-1
-            )
+            ref_scaled_f32 = ref_logits_f32 * inv_t
+            ref_lsm_f32 = torch.nn.functional.log_softmax(ref_scaled_f32, dim=-1)
             ref_lps_f32 = [float(ref_lsm_f32[b, tok]) for b, tok in enumerate(toks_f32)]
+            ref_ranks_f32 = [
+                int((ref_scaled_f32[b] >= ref_scaled_f32[b, tok]).sum())
+                for b, tok in enumerate(toks_f32)
+            ]
+            assert ranks_f32 == ref_ranks_f32, (ranks_f32, ref_ranks_f32)
             sup_f32 = exact_support_mask(
                 ref_logits_f32.numpy(),
                 temps.squeeze(-1).numpy(),

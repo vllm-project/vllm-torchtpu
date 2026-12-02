@@ -29,6 +29,7 @@ from vllm_torchtpu.kernels.flash_nucleus import (
     CERT_PROB_MARGIN,
     DEFAULT_K_LANE,
     LANE_WIDTH,
+    flash_nucleus_exact,
     flash_nucleus_sample_from_monoid,
     flash_nucleus_shard_xla,
     flash_nucleus_single_shard_exact,
@@ -473,6 +474,91 @@ def test_pure_temp_tail_token_log_prob_and_fp32_logit_retention():
     np.testing.assert_allclose(
         np.asarray(lp_mix),
         exact_ref_log_probs(ref_mix, np.asarray(temps), np.asarray(tok_mix)),
+        atol=1e-5,
+    )
+
+
+def test_flash_nucleus_exact_rank_parity_and_unbiased_tail():
+    """Verifies exact 1-based inclusive selected_token_ranks across greedy ties,
+    certified top-k/top-p, uniform fallback, and pure-temp evicted tail tokens
+    without changing already-certified sampled tokens (no selection bias)."""
+    rng = np.random.default_rng(202)
+    batch, hidden, valid_v, shard_v = 5, 32, 700, 768
+    num_pad = shard_v - valid_v
+    x_np = rng.normal(0.0, 0.4, size=(batch, hidden)).astype(np.float32)
+    w_np = rng.normal(0.0, 0.4, size=(shard_v, hidden)).astype(np.float32)
+    x_np[:, :2] = 0.0
+    w_np[:, :2] = -2.0
+    # Row 0: 3-way greedy tie -> inclusive rank must be 3.
+    x_np[0] = 0.0
+    x_np[0, 0] = 1.0
+    w_np[[11, 200, 500], 0] = 6.0
+    # Row 2: flat-ish distribution so pure-temp Gumbel lands outside k_lane=1.
+    x_np[2] = 0.0
+    x_np[2, 1] = 1.0
+    w_np[:, 1] = -10.0
+    w_np[:LANE_WIDTH, 1] = -9.9
+    # Row 4: all-zero uniform greedy row (m_star == theta_cert) -> rank == valid_v.
+    x_np[4] = 0.0
+    w_np[valid_v:, :] = 50.0
+
+    temps = jnp.array([0.0, 1.0, 1.0, 1.0, 0.0], dtype=jnp.float32)
+    top_k = jnp.array([0, 16, 0, 0, 0], dtype=jnp.int32)
+    top_p = jnp.array([1.0, 0.95, 1.0, 0.95, 1.0], dtype=jnp.float32)
+    u = jnp.asarray(rng.uniform(0.0, 1.0, size=(batch, LANE_WIDTH)), jnp.float32)
+    s0 = jnp.array([1, 2, 12345, 4, 5], dtype=jnp.uint32)
+    s1 = jnp.array([6, 7, 67890, 9, 10], dtype=jnp.uint32)
+
+    tok_no, cert_no, lp_no, _ = flash_nucleus_exact(
+        jnp.asarray(x_np),
+        jnp.asarray(w_np),
+        temps,
+        top_k,
+        top_p,
+        u,
+        s0,
+        s1,
+        jnp.int32(0),
+        jnp.int32(num_pad),
+        weight_transposed=False,
+        k_lane=1,
+        with_gumbel=True,
+        need_rank=jnp.zeros((batch,), dtype=jnp.bool_),
+    )
+    tok_rk, cert_rk, lp_rk, ranks = flash_nucleus_exact(
+        jnp.asarray(x_np),
+        jnp.asarray(w_np),
+        temps,
+        top_k,
+        top_p,
+        u,
+        s0,
+        s1,
+        jnp.int32(0),
+        jnp.int32(num_pad),
+        weight_transposed=False,
+        k_lane=1,
+        with_gumbel=True,
+        need_rank=jnp.ones((batch,), dtype=jnp.bool_),
+    )
+    assert bool(cert_no[2]) and bool(cert_rk[2])
+    assert int(tok_no[2]) >= LANE_WIDTH  # confirms pure-temp draw landed in tail
+    np.testing.assert_array_equal(np.asarray(tok_rk), np.asarray(tok_no))
+    np.testing.assert_array_equal(np.asarray(lp_rk), np.asarray(lp_no))
+
+    ref_logits = x_np @ w_np[:valid_v].T
+    tok_np = np.asarray(tok_rk)
+    ranks_np = np.asarray(ranks)
+    expected_ranks = np.array(
+        [int(np.sum(ref_logits[b] >= ref_logits[b, tok_np[b]])) for b in range(batch)],
+        dtype=np.int32,
+    )
+    assert int(expected_ranks[0]) == 3
+    assert int(expected_ranks[4]) == valid_v
+    np.testing.assert_array_equal(ranks_np, expected_ranks)
+    np.testing.assert_allclose(
+        np.asarray(lp_rk),
+        exact_ref_log_probs(ref_logits, np.asarray(temps), tok_np),
         atol=1e-5,
     )
 

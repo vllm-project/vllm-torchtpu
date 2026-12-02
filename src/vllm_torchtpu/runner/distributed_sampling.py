@@ -336,6 +336,54 @@ def step_eligible(
     return True
 
 
+def flash_nucleus_step_eligible(
+    input_batch: InputBatch,
+    requests: Mapping[str, CachedRequestState],
+    *,
+    vocab_size: int,
+    max_topk: int,
+) -> bool:
+    """Whether a step may use FlashNucleus, including sampled-token ``logprobs=0``.
+
+    For ``max_num_logprobs == 0``, requires every active request to be greedy or
+    have ``temperature == 1.0`` (matching vLLM's raw unscaled log-probabilities)
+    and ``top_k <= max_topk`` so every chunk emits width-1 ``LogprobsTensors``.
+    """
+    max_num_logprobs = input_batch.max_num_logprobs
+    if max_num_logprobs is None:
+        return step_eligible(input_batch, requests)
+    if max_num_logprobs != 0 or input_batch.num_reqs <= 0:
+        return False
+    if _has_structured_output(input_batch, requests):
+        logger.info_once(
+            "%s: steps with a structured-output request gather the full logits",
+            VOCAB_PARALLEL_SAMPLING_KEY,
+        )
+        return False
+    n = input_batch.num_reqs
+    temps = input_batch.temperature_cpu_tensor[:n]
+    is_greedy = temps <= SAMPLING_EPS
+    is_unit_temp = (temps - 1.0).abs() <= SAMPLING_EPS
+    if not bool((is_greedy | is_unit_temp).all()):
+        logger.info_once(
+            "%s: logprobs=0 steps with temperature != 1.0 gather the full logits",
+            VOCAB_PARALLEL_SAMPLING_KEY,
+        )
+        return False
+    non_greedy = ~is_greedy
+    if bool(non_greedy.any()):
+        top_k = input_batch.top_k_cpu_tensor[:n][non_greedy]
+        has_top_k = (top_k >= 1) & (top_k < vocab_size)
+        if bool((has_top_k & (top_k > max_topk)).any()):
+            logger.info_once(
+                "%s: logprobs=0 steps with top_k > %d gather the full logits",
+                VOCAB_PARALLEL_SAMPLING_KEY,
+                max_topk,
+            )
+            return False
+    return True
+
+
 def select_chunk_mode(
     input_batch: InputBatch, start: int, end: int, vocab_size: int
 ) -> DistributedSamplingMode | None:

@@ -196,12 +196,20 @@ vocabulary-parallel LM-head sampling (off by default, `"off"`):
   logits reach 4× per-core VMEM and `shard_vocab % 512 == 0`, the fused Pallas
   kernel avoids materializing `[batch, shard_vocab]` logits in HBM; smaller
   shapes use the fused XLA monoid. Uncertified rows run an exact on-device
-  micro-batched `lax.cond` fallback. Requires an unquantized, unbiased LM head;
-  ineligible configs log one warning at load and fall back to full logits.
+  micro-batched `lax.cond` fallback. Supports `bf16` and `fp32` `lm_head`
+  weights (including mixed `bf16` hidden states with `fp32` weights and
+  `head_dtype="float32"` without copying `bf16` weights to `fp32` in HBM), and
+  serves sampled-token `logprobs=0` directly when every active request is
+  greedy or has `temperature == 1.0` (matching vLLM's raw unscaled
+  log-probabilities) and `top_k <= merged_candidates`. Requires an unquantized,
+  unbiased LM head; ineligible configs log one warning at load and fall back to
+  full logits.
 
-Chunks with `top_p` without `top_k` or `top_k > 100` (under `"all"`), and steps with logprobs,
-structured outputs, `min_tokens`, `repetition_penalty`, or
-`thinking_token_budget` fall back to full logits. Ineligible model/parallelism
+Chunks with `top_p` without `top_k` or `top_k > 100` (under `"all"`), steps
+with `logprobs > 0` (or `logprobs=0` under `"all"`, or `logprobs=0` with
+non-greedy `temperature != 1.0` under `"flash_nucleus"`), structured outputs,
+`min_tokens`, `repetition_penalty`, or `thinking_token_budget` fall back to
+full logits. Ineligible model/parallelism
 configs (`TP == 1` or EP lockstep under `"all"`, EP lockstep with `TP > 1`
 under `"flash_nucleus"`, speculative decoding, LoRA LM heads,
 `TPU_DP_VOCAB_PARALLEL`, added vocab, or custom `compute_logits`)

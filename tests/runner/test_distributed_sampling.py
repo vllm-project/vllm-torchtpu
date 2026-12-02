@@ -834,6 +834,7 @@ def test_runner_distributed_sampling_step_gating():
     """Step gating checks owner plus active logits-level features."""
     runner = object.__new__(TPUModelRunner)
     runner._distributed_sampling_owner = object()
+    runner._flash_nucleus_spec = None
     runner.vocab_size = 100000
     runner._min_tokens = SimpleNamespace(any_in=lambda _idx: False)
     runner._repetition_penalty = SimpleNamespace(active=lambda _ib: False)

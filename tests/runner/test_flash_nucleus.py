@@ -34,7 +34,12 @@ from vllm_torchtpu.layers.adapter.linear_common import WEIGHT_FLIPPED_ATTR
 from vllm_torchtpu.layers.adapter.sample import flash_nucleus as flash_nucleus_ops
 from vllm_torchtpu.runner import distributed_sampling
 from vllm_torchtpu.runner import flash_nucleus as flash_nucleus_runner
-from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+from vllm_torchtpu.runner.tpu_runner import ExecuteModelState, TPUModelRunner
+from vllm_torchtpu.runner.tpu_runner_async_output import (
+    AsyncTPUCopyState,
+    LogprobsChunk,
+    logprobs_lists,
+)
 from vllm_torchtpu.runner.utils import VOCAB_PARALLEL_SAMPLING_KEY
 
 Config = distributed_sampling.VocabParallelSamplingConfig
@@ -101,7 +106,11 @@ class _Owner(torch.nn.Module):
             self.logits_processor = LogitsProcessor(vocab_size, scale=scale)
 
 
-def _make_batch(*params: SamplingParams, vocab_size: int = 100000):
+def _make_batch(
+    *params: SamplingParams,
+    vocab_size: int = 100000,
+    max_num_logprobs: int | None = None,
+):
     n = len(params)
     temps = torch.tensor([p.temperature for p in params], dtype=torch.float32)
     top_k = torch.tensor(
@@ -112,7 +121,7 @@ def _make_batch(*params: SamplingParams, vocab_size: int = 100000):
         num_reqs=n,
         req_ids=[f"r{i}" for i in range(n)],
         all_greedy=all(p.temperature <= 1e-5 for p in params),
-        max_num_logprobs=None,
+        max_num_logprobs=max_num_logprobs,
         temperature_cpu_tensor=temps,
         top_k_cpu_tensor=top_k,
         top_p_cpu_tensor=top_p,
@@ -296,21 +305,76 @@ def test_unpack_flash_nucleus_rng_full_32bit_seeds():
     assert int(s1[0]) == ((0xC000 << 16) | 0x2000) - (1 << 32)
 
 
+def test_flash_nucleus_step_eligible_logprobs_zero():
+    def _reqs(n: int, *, structured: bool = False):
+        return {
+            f"r{i}": SimpleNamespace(
+                sampling_params=SimpleNamespace(
+                    structured_outputs=object() if (structured and i == 0) else None
+                )
+            )
+            for i in range(n)
+        }
+
+    # Unit temperature and greedy with logprobs=0 are eligible.
+    ib_unit = _make_batch(
+        SamplingParams(temperature=1.0, top_k=64, top_p=0.95),
+        SamplingParams(temperature=0.0),
+        max_num_logprobs=0,
+    )
+    assert distributed_sampling.flash_nucleus_step_eligible(
+        ib_unit, _reqs(2), vocab_size=100000, max_topk=512
+    )
+    # All-greedy with logprobs=0 is also eligible (greedy_top_tokens skips logprobs).
+    ib_greedy = _make_batch(SamplingParams(temperature=0.0), max_num_logprobs=0)
+    assert distributed_sampling.flash_nucleus_step_eligible(
+        ib_greedy, _reqs(1), vocab_size=100000, max_topk=512
+    )
+    # Non-unit temperature with logprobs=0 falls back to preserve raw_logprobs parity.
+    ib_scaled = _make_batch(
+        SamplingParams(temperature=0.8, top_p=0.95), max_num_logprobs=0
+    )
+    assert not distributed_sampling.flash_nucleus_step_eligible(
+        ib_scaled, _reqs(1), vocab_size=100000, max_topk=512
+    )
+    # top_k > max_topk with logprobs=0 rejects the step so chunk widths never mix.
+    ib_wide = _make_batch(
+        SamplingParams(temperature=1.0, top_k=600), max_num_logprobs=0
+    )
+    assert not distributed_sampling.flash_nucleus_step_eligible(
+        ib_wide, _reqs(1), vocab_size=100000, max_topk=512
+    )
+    # logprobs > 0 and structured outputs stay on full logits.
+    ib_topk_lp = _make_batch(SamplingParams(temperature=1.0), max_num_logprobs=1)
+    assert not distributed_sampling.flash_nucleus_step_eligible(
+        ib_topk_lp, _reqs(1), vocab_size=100000, max_topk=512
+    )
+    assert not distributed_sampling.flash_nucleus_step_eligible(
+        ib_unit, _reqs(2, structured=True), vocab_size=100000, max_topk=512
+    )
+
+
 @pytest.mark.parametrize("mode", list(Mode))
 def test_runner_sample_flash_nucleus_pads_inactive_rows_as_greedy(mode):
     owner = _Owner(_HeadShard(1024, 16, tp_size=1), 1024)
     spec = flash_nucleus_ops.inspect_head_spec(owner)
     ib = _make_batch(
-        SamplingParams(temperature=0.8, top_k=-1, top_p=0.95), vocab_size=1024
+        SamplingParams(temperature=1.0, top_k=-1, top_p=0.95), vocab_size=1024
     )
     ib.req_ids = ["__warmup_0__", None]
 
-    seen: dict[str, tuple[torch.Tensor, tuple[int, ...]]] = {}
+    seen: dict[str, tuple[torch.Tensor, tuple[int, ...], torch.Tensor]] = {}
 
     def _rec(name: str):
-        def _fn(h, temps, _k, _p, u_all):
-            seen[name] = (temps, tuple(u_all.shape))
-            return torch.full((h.shape[0], 1), 7, dtype=torch.int64)
+        def _fn(h, temps, _k, _p, u_all, need_rank):
+            rows = h.shape[0]
+            seen[name] = (temps, tuple(u_all.shape), need_rank)
+            return (
+                torch.full((rows, 1), 7, dtype=torch.int64),
+                torch.full((rows, 1), 7, dtype=torch.int32),
+                torch.full((rows, 1), -0.5, dtype=torch.float32),
+                torch.full((rows,), 2, dtype=torch.int32),
+            )
 
         return _fn
 
@@ -326,11 +390,147 @@ def test_runner_sample_flash_nucleus_pads_inactive_rows_as_greedy(mode):
         torch.zeros((4, 16), dtype=torch.bfloat16), mode, 0, 1, None
     )
     key = "pure" if mode is Mode.PURE_TEMP else "fast"
-    temps, u_shape = seen[key]
+    temps, u_shape, need_rank = seen[key]
     assert out.shape == (4, 1)
     assert u_shape == (4, flash_nucleus_runner.rng_width(spec))
-    # Active row keeps 0.8; padded rows [1..3] are 0.0 (greedy) so they always certify.
-    np.testing.assert_allclose(temps.squeeze(-1).numpy(), [0.8, 0.0, 0.0, 0.0])
+    # Active row keeps 1.0; padded rows [1..3] are 0.0 (greedy) and need_rank=False.
+    np.testing.assert_allclose(temps.squeeze(-1).numpy(), [1.0, 0.0, 0.0, 0.0])
+    assert need_rank.tolist() == [False, False, False, False]
+
+    tok_lp, lp_tensors = flash_nucleus_runner.sample_flash_nucleus_step(
+        runner,
+        torch.zeros((4, 16), dtype=torch.bfloat16),
+        mode,
+        0,
+        1,
+        None,
+        needs_logprobs=True,
+    )
+    _, _, need_rank_lp = seen[key]
+    assert need_rank_lp.tolist() == [True, False, False, False]
+    assert tok_lp.shape == (4, 1)
+    assert lp_tensors is not None
+    assert lp_tensors.logprob_token_ids.shape == (4, 1)
+    assert lp_tensors.logprob_token_ids.dtype == torch.int32
+    assert lp_tensors.logprobs.shape == (4, 1)
+    assert lp_tensors.selected_token_ranks.shape == (4,)
+    lists = logprobs_lists([LogprobsChunk(lp_tensors, np.arange(1))], None)
+    assert lists.logprob_token_ids.tolist() == [[7]]
+    np.testing.assert_allclose(lists.logprobs, [[-0.5]])
+    assert lists.sampled_token_ranks.tolist() == [2]
+
+
+def test_runner_sample_tokens_flash_nucleus_logprobs_zero_bypasses_gather():
+    """Real TPUModelRunner.sample_tokens consumes FlashNucleus LogprobsTensors
+    across multiple chunks without invoking gather_logprobs."""
+    from unittest.mock import MagicMock  # noqa: PLC0415
+
+    owner = _Owner(_HeadShard(1024, 16, tp_size=1), 1024)
+    spec = flash_nucleus_ops.inspect_head_spec(owner)
+    ib = _make_batch(
+        SamplingParams(temperature=1.0, top_p=0.95, logprobs=0),
+        SamplingParams(temperature=0.0, logprobs=0),
+        vocab_size=1024,
+        max_num_logprobs=0,
+    )
+    ib.req_id_to_index = {"r0": 0, "r1": 1}
+    ib.num_tokens_no_spec = np.zeros(2, dtype=np.int32)
+    ib.token_ids_cpu = np.zeros((2, 4), dtype=np.int32)
+    requests = {
+        "r0": SimpleNamespace(num_computed_tokens=1, num_tokens=2, output_token_ids=[]),
+        "r1": SimpleNamespace(num_computed_tokens=1, num_tokens=2, output_token_ids=[]),
+    }
+    sched_out = SimpleNamespace(num_scheduled_tokens={"r0": 1, "r1": 1})
+
+    def _fake_compiled(tok_val: int, lp_val: float, rk_val: int):
+        def _fn(h, _t, _k, _p, _u, _nr):
+            rows = h.shape[0]
+            return (
+                torch.full((rows, 1), tok_val, dtype=torch.int64),
+                torch.full((rows, 1), tok_val, dtype=torch.int32),
+                torch.full((rows, 1), lp_val, dtype=torch.float32),
+                torch.full((rows,), rk_val, dtype=torch.int32),
+            )
+
+        return _fn
+
+    runner = SimpleNamespace(
+        _distributed_sampling_owner=owner,
+        _flash_nucleus_spec=spec,
+        input_batch=ib,
+        requests=requests,
+        num_prompt_logprobs={},
+        vocab_size=1024,
+        is_pooling_model=False,
+        _is_async_drafter=False,
+        _is_dspark_pd_producer=False,
+        _adaptive_verification=None,
+        _fence_spec_kv_under_token_copy=False,
+        _routed_experts=None,
+        _dp_step_other_decode=False,
+        _pp_is_last=True,
+        _thinking_budget=None,
+        _pre_async_results=None,
+        _min_tokens=SimpleNamespace(
+            begin_step=lambda *_a, **_kw: None, any_in=lambda _idx: False
+        ),
+        _min_tokens_batch_state=lambda: {},
+        _repetition_penalty=SimpleNamespace(
+            begin_step=lambda *_a, **_kw: False, active=lambda _ib: False
+        ),
+        scheduler_config=SimpleNamespace(async_scheduling=False),
+        speculative_config=None,
+        _stage_timing=MagicMock(),
+        _get_sampling_generator=lambda: None,
+        _update_mamba_slot_read_offsets=lambda *_a: None,
+        _update_num_xla_graphs=lambda *_a: None,
+        maybe_wait_for_kv_save=lambda *_a: None,
+        get_finished_kv_transfers=lambda *_a: (None, None),
+        _build_kv_connector_output=lambda *_a: None,
+        gather_logprobs=lambda *_a, **_kw: (_ for _ in ()).throw(
+            AssertionError("gather_logprobs must not run for FlashNucleus logprobs=0")
+        ),
+        sample_flash_nucleus_fast=_fake_compiled(19, -0.25, 1),
+        sample_flash_nucleus_pure=_fake_compiled(23, -1.5, 4),
+        execute_model_state=ExecuteModelState(
+            scheduler_output=sched_out,
+            logits_list=[
+                torch.zeros((2, 16), dtype=torch.bfloat16),
+                torch.zeros((2, 16), dtype=torch.bfloat16),
+            ],
+            pooler_output_list=[],
+            num_reqs_list=[1, 1],
+            spec_decode_metadata_list=[None, None],
+            top_tokens=False,
+            distributed_sampling_modes=[Mode.FAST, Mode.PURE_TEMP],
+        ),
+    )
+    runner._stage_timing.stage.return_value = contextlib.nullcontext()
+    runner._stage_timing.take_samples.return_value = ([], [])
+    runner._build_padded_sampling_params = (
+        TPUModelRunner._build_padded_sampling_params.__get__(runner)
+    )
+    runner.sample_tokens = TPUModelRunner.sample_tokens.__get__(runner)
+    runner._sample_tokens_pp_intermediate_stage = (
+        TPUModelRunner._sample_tokens_pp_intermediate_stage.__get__(runner)
+    )
+
+    def _host_copy(chunks_tpu, chunk_real_lens, logprobs=None):
+        return AsyncTPUCopyState(
+            chunks_cpu=[t.cpu() for t in chunks_tpu],
+            chunk_real_lens=list(chunk_real_lens),
+            copy_ready_event=SimpleNamespace(synchronize=lambda: None),
+            logprobs=logprobs or None,
+        )
+
+    with patch.object(AsyncTPUCopyState, "from_device_chunks", side_effect=_host_copy):
+        out = runner.sample_tokens(None)
+
+    assert out.sampled_token_ids == [[19], [23]]
+    assert out.logprobs is not None
+    assert out.logprobs.logprob_token_ids.tolist() == [[19], [23]]
+    np.testing.assert_allclose(out.logprobs.logprobs, [[-0.25], [-1.5]])
+    assert out.logprobs.sampled_token_ranks.tolist() == [1, 4]
 
 
 def test_precompile_flash_nucleus_warms_fast_and_pure(monkeypatch):
@@ -339,7 +539,15 @@ def test_precompile_flash_nucleus_warms_fast_and_pure(monkeypatch):
     )
     owner = _Owner(_HeadShard(1024, 16, tp_size=2), 2048)
     spec = flash_nucleus_ops.inspect_head_spec(owner)
-    calls: list[tuple[str, int, int]] = []
+    calls: list[tuple[str, int, int, int]] = []
+
+    def _dummy_out(rows: int):
+        return (
+            torch.zeros((rows, 1), dtype=torch.int64),
+            torch.zeros((rows, 1), dtype=torch.int32),
+            torch.zeros((rows, 1), dtype=torch.float32),
+            torch.ones((rows,), dtype=torch.int32),
+        )
 
     @contextlib.contextmanager
     def _timed(_name: str):
@@ -359,22 +567,22 @@ def test_precompile_flash_nucleus_warms_fast_and_pure(monkeypatch):
         num_reqs_paddings=[4, 8],
         max_num_reqs=8,
         _precompile_timed=_timed,
-        sample_flash_nucleus_fast=lambda h, _t, _k, _p, u: (
-            calls.append(("fast", h.shape[0], u.shape[1]))
-            or torch.zeros((h.shape[0], 1), dtype=torch.int64)
+        sample_flash_nucleus_fast=lambda h, _t, _k, _p, u, nr: (
+            calls.append(("fast", h.shape[0], u.shape[1], nr.shape[0]))
+            or _dummy_out(h.shape[0])
         ),
-        sample_flash_nucleus_pure=lambda h, _t, _k, _p, u: (
-            calls.append(("pure", h.shape[0], u.shape[1]))
-            or torch.zeros((h.shape[0], 1), dtype=torch.int64)
+        sample_flash_nucleus_pure=lambda h, _t, _k, _p, u, nr: (
+            calls.append(("pure", h.shape[0], u.shape[1], nr.shape[0]))
+            or _dummy_out(h.shape[0])
         ),
     )
     TPUModelRunner._precompile_distributed_sampling(runner)
     expected_w = flash_nucleus_runner.rng_width(spec)
     assert calls == [
-        ("fast", 4, expected_w),
-        ("pure", 4, expected_w),
-        ("fast", 8, expected_w),
-        ("pure", 8, expected_w),
+        ("fast", 4, expected_w, 4),
+        ("pure", 4, expected_w, 4),
+        ("fast", 8, expected_w, 8),
+        ("pure", 8, expected_w, 8),
     ]
 
 
@@ -407,15 +615,25 @@ def test_sample_flash_nucleus_single_shard_compiled_on_tpu(
     assert spec.keep_fp32_logits is (head_dtype == torch.float32)
 
     @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
-    def _run(h, t, k, p, u_all):
+    def _run(h, t, k, p, u_all, nr):
         u_cand, s0, s1 = flash_nucleus_runner.unpack_rng(u_all)
-        return flash_nucleus_ops.sample_flash_nucleus_with_logprobs(
-            owner, spec, h, t, k, p, u_cand, s0, s1, with_gumbel=with_gumbel
+        return flash_nucleus_ops.sample_flash_nucleus_outputs(
+            owner,
+            spec,
+            h,
+            t,
+            k,
+            p,
+            u_cand,
+            s0,
+            s1,
+            with_gumbel=with_gumbel,
+            need_rank=nr,
         )
 
     h_cpu = torch.randn((8, 256), generator=gen, dtype=torch.bfloat16) * 0.4
     h_cpu[0::2] = 1.0
-    t_cpu = torch.tensor([[0.0], [0.8]] * 4, dtype=torch.float32)
+    t_cpu = torch.tensor([[0.0], [1.0]] * 4, dtype=torch.float32)
     h = h_cpu.to(dev)
     t = t_cpu.to(dev)
     k = torch.zeros((8, 1), dtype=torch.int32, device=dev)
@@ -425,19 +643,29 @@ def test_sample_flash_nucleus_single_shard_compiled_on_tpu(
         dtype=torch.float32,
         device=dev,
     )
-    out_tok, out_lp = _run(h, t, k, p, u_all)
+    nr = torch.ones((8,), dtype=torch.bool, device=dev)
+    out_tok, out_tok_i32, out_lp, out_ranks = _run(h, t, k, p, u_all, nr)
     out_tok = out_tok.cpu()
+    out_tok_i32 = out_tok_i32.cpu()
     out_lp = out_lp.cpu()
+    out_ranks = out_ranks.cpu()
     assert out_tok.shape == (8, 1)
     assert out_tok.dtype == torch.int64
+    assert out_tok_i32.dtype == torch.int32
+    assert torch.equal(out_tok_i32.long(), out_tok)
     assert out_lp.shape == (8, 1)
     assert out_lp.dtype == torch.float32
+    assert out_ranks.shape == (8,)
+    assert out_ranks.dtype == torch.int32
     assert all(int(out_tok[i, 0]) == 42 for i in range(0, 8, 2))
     assert bool(((out_tok >= 0) & (out_tok < 1024)).all())
 
     raw_logits = h_cpu.float() @ w.float().T
     if head_dtype != torch.float32:
         raw_logits = raw_logits.to(torch.bfloat16).float()
-    inv_t = torch.where(t_cpu <= 1e-5, torch.ones_like(t_cpu), 1.0 / t_cpu)
-    ref_lp = F.log_softmax(raw_logits * inv_t, dim=-1).gather(-1, out_tok)
+    ref_lp = F.log_softmax(raw_logits, dim=-1).gather(-1, out_tok)
+    ref_ranks = (raw_logits >= raw_logits.gather(-1, out_tok)).sum(
+        dim=-1, dtype=torch.int32
+    )
     np.testing.assert_allclose(out_lp.numpy(), ref_lp.numpy(), atol=1e-4)
+    assert torch.equal(out_ranks, ref_ranks)

@@ -30,8 +30,7 @@ from jax.typing import DTypeLike
 
 from vllm_torchtpu.kernels.flash_nucleus import (
     DEFAULT_K_LANE,
-    flash_nucleus_single_shard_exact,
-    flash_nucleus_tp_shard_exact,
+    flash_nucleus_exact,
     is_pallas_supported,
 )
 
@@ -150,8 +149,9 @@ def _make_single_shard_fn(
         seed0: jax.Array,
         seed1: jax.Array,
         num_padding: jax.Array,
-    ) -> tuple[jax.Array, jax.Array, jax.Array]:
-        return flash_nucleus_single_shard_exact(
+        need_rank: jax.Array,
+    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+        return flash_nucleus_exact(
             x,
             weight,
             temperatures,
@@ -160,6 +160,7 @@ def _make_single_shard_fn(
             u_cand,
             seed0.astype(jnp.uint32),
             seed1.astype(jnp.uint32),
+            jnp.int32(0),
             num_padding,
             weight_transposed=weight_transposed,
             keep_fp32_logits=keep_fp32_logits,
@@ -169,6 +170,7 @@ def _make_single_shard_fn(
             scale=scale,
             soft_cap=soft_cap,
             with_gumbel=with_gumbel,
+            need_rank=need_rank,
         )
 
     return _single_fn
@@ -178,7 +180,7 @@ def _make_tp_exact_fn(
     *,
     mesh: Any,
     in_specs: tuple[P, ...],
-    out_specs: tuple[P, P, P],
+    out_specs: tuple[P, P, P, P],
     tp_size: int,
     k_send: int,
     weight_transposed: bool,
@@ -201,8 +203,9 @@ def _make_tp_exact_fn(
         seed1: jax.Array,
         vocab_start: jax.Array,
         num_padding: jax.Array,
-    ) -> tuple[jax.Array, jax.Array, jax.Array]:
-        return flash_nucleus_tp_shard_exact(
+        need_rank: jax.Array,
+    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+        return flash_nucleus_exact(
             x,
             weight,
             temperatures,
@@ -224,6 +227,7 @@ def _make_tp_exact_fn(
             scale=scale,
             soft_cap=soft_cap,
             with_gumbel=with_gumbel,
+            need_rank=need_rank,
         )
 
     mapped = jax.shard_map(
@@ -245,7 +249,8 @@ def _make_tp_exact_fn(
         seed1: jax.Array,
         vocab_start: jax.Array,
         num_padding: jax.Array,
-    ) -> tuple[jax.Array, jax.Array, jax.Array]:
+        need_rank: jax.Array,
+    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
         return mapped(
             x,
             weight,
@@ -257,17 +262,21 @@ def _make_tp_exact_fn(
             seed1,
             vocab_start,
             num_padding,
+            need_rank,
         )
 
     return _tp_fn
 
 
-def _fake_outputs(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+def _fake_outputs(
+    x: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     rows = x.shape[0]
     return (
         torch.empty((rows,), device=x.device, dtype=torch.int32),
         torch.empty((rows,), device=x.device, dtype=torch.bool),
         torch.empty((rows,), device=x.device, dtype=torch.float32),
+        torch.empty((rows,), device=x.device, dtype=torch.int32),
     )
 
 
@@ -336,7 +345,7 @@ def prebuild_flash_nucleus_ops(
                 ),
             )
             op.register_fake(
-                lambda x, _w, _t, _k, _p, _u, _s0, _s1, _np: _fake_outputs(x)
+                lambda x, _w, _t, _k, _p, _u, _s0, _s1, _np, _nr: _fake_outputs(x)
             )
             _single_shard_ops[s_key] = op
         return True, None
@@ -360,8 +369,9 @@ def prebuild_flash_nucleus_ops(
         P(),
         P(TP_AXIS_NAME),
         P(TP_AXIS_NAME),
+        P(),
     )
-    out_specs = (P(), P(), P())
+    out_specs = (P(), P(), P(), P())
     for with_gumbel in (False, True):
         t_key = (
             tp_size,
@@ -411,7 +421,7 @@ def prebuild_flash_nucleus_ops(
             output_partition_specs=cast(Any, out_specs),
         )
         op.register_fake(
-            lambda x, _w, _t, _k, _p, _u, _s0, _s1, _vs, _np: _fake_outputs(x)
+            lambda x, _w, _t, _k, _p, _u, _s0, _s1, _vs, _np, _nr: _fake_outputs(x)
         )
         _tp_exact_ops[t_key] = op
     return True, None
@@ -436,7 +446,8 @@ def flash_nucleus_single_shard_op(
     scale: float = 1.0,
     soft_cap: float | None = None,
     with_gumbel: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    need_rank: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Invokes the prebuilt TP=1 FlashNucleus custom op."""
     key = (
         weight_transposed,
@@ -448,6 +459,11 @@ def flash_nucleus_single_shard_op(
         soft_cap,
         with_gumbel,
     )
+    nr = (
+        torch.zeros((x.shape[0],), device=x.device, dtype=torch.bool)
+        if need_rank is None
+        else need_rank.to(torch.bool)
+    )
     return _single_shard_ops[key](
         x,
         weight,
@@ -458,6 +474,7 @@ def flash_nucleus_single_shard_op(
         seed0,
         seed1,
         num_padding.reshape(1).to(torch.int32),
+        nr,
     )
 
 
@@ -483,7 +500,8 @@ def flash_nucleus_tp_exact_op(
     scale: float = 1.0,
     soft_cap: float | None = None,
     with_gumbel: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    need_rank: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Invokes the prebuilt SPMD TP > 1 FlashNucleus custom op."""
     key = (
         tp_size,
@@ -497,6 +515,11 @@ def flash_nucleus_tp_exact_op(
         soft_cap,
         with_gumbel,
     )
+    nr = (
+        torch.zeros((x.shape[0],), device=x.device, dtype=torch.bool)
+        if need_rank is None
+        else need_rank.to(torch.bool)
+    )
     return _tp_exact_ops[key](
         x,
         weight,
@@ -508,4 +531,5 @@ def flash_nucleus_tp_exact_op(
         seed1,
         vocab_start.reshape(1).to(torch.int32),
         num_padding.reshape(1).to(torch.int32),
+        nr,
     )

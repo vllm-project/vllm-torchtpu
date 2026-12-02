@@ -235,6 +235,92 @@ def rng_cand_width(spec: FlashNucleusHeadSpec) -> int:
     return spec.merged_candidates
 
 
+def sample_flash_nucleus_outputs(
+    owner: torch.nn.Module,
+    spec: FlashNucleusHeadSpec,
+    hidden_states: torch.Tensor,
+    temperatures: torch.Tensor,
+    top_k: torch.Tensor,
+    top_p: torch.Tensor,
+    u_cand: torch.Tensor,
+    seed0: torch.Tensor,
+    seed1: torch.Tensor,
+    *,
+    with_gumbel: bool = False,
+    need_rank: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Runs single-pass FlashNucleus sampling with log-probs and ranks.
+
+    Returns ``(tokens_i64 [B, 1], tokens_i32 [B, 1], log_probs [B, 1] float32,
+    ranks [B] int32)``. Returning both token dtypes from the compiled region
+    avoids an eager cast outside ``torch.compile`` when building
+    ``LogprobsTensors``.
+    """
+    assert spec.ops_prebuilt, (
+        "sample_flash_nucleus requires prebuilt FlashNucleus TPU custom ops"
+    )
+    head = cast("VocabParallelEmbedding", owner.lm_head)
+    weight = cast(torch.Tensor, head.weight)
+    vocab_start = cast(torch.Tensor, head.org_vocab_start_index)
+    num_padding = cast(torch.Tensor, head.num_org_vocab_padding)
+
+    t_1d = temperatures.squeeze(-1).to(torch.float32)
+    k_1d = top_k.squeeze(-1).to(torch.int32)
+    p_1d = top_p.squeeze(-1).to(torch.float32)
+
+    if spec.tp_size == 1:
+        tok_i32, _, log_probs, ranks = flash_nucleus_op.flash_nucleus_single_shard_op(
+            hidden_states,
+            weight,
+            t_1d,
+            k_1d,
+            p_1d,
+            u_cand[:, : spec.local_candidates],
+            seed0,
+            seed1,
+            num_padding,
+            weight_transposed=spec.weight_transposed,
+            keep_fp32_logits=spec.keep_fp32_logits,
+            use_pallas=spec.use_pallas,
+            vmem_spill_threshold_bytes=spec.vmem_spill_threshold_bytes,
+            k_lane=spec.k_lane,
+            scale=spec.scale,
+            soft_cap=spec.soft_cap,
+            with_gumbel=with_gumbel,
+            need_rank=need_rank,
+        )
+    else:
+        tok_i32, _, log_probs, ranks = flash_nucleus_op.flash_nucleus_tp_exact_op(
+            hidden_states,
+            weight,
+            t_1d,
+            k_1d,
+            p_1d,
+            u_cand[:, : spec.merged_candidates],
+            seed0,
+            seed1,
+            vocab_start,
+            num_padding,
+            tp_size=spec.tp_size,
+            k_send=spec.send_candidates,
+            weight_transposed=spec.weight_transposed,
+            keep_fp32_logits=spec.keep_fp32_logits,
+            use_pallas=spec.use_pallas,
+            vmem_spill_threshold_bytes=spec.vmem_spill_threshold_bytes,
+            k_lane=spec.k_lane,
+            scale=spec.scale,
+            soft_cap=spec.soft_cap,
+            with_gumbel=with_gumbel,
+            need_rank=need_rank,
+        )
+    return (
+        tok_i32.to(torch.int64).unsqueeze(1),
+        tok_i32.unsqueeze(1),
+        log_probs.unsqueeze(1),
+        ranks,
+    )
+
+
 def sample_flash_nucleus_with_logprobs(
     owner: torch.nn.Module,
     spec: FlashNucleusHeadSpec,
@@ -255,64 +341,19 @@ def sample_flash_nucleus_with_logprobs(
     over the full valid vocabulary (using ``T = 1.0`` for greedy rows). This
     matches vLLM's unscaled ``raw_logprobs`` when ``T == 1.0`` or greedy.
     """
-    assert spec.ops_prebuilt, (
-        "sample_flash_nucleus_with_logprobs requires prebuilt FlashNucleus "
-        "TPU custom ops"
-    )
-    head = cast("VocabParallelEmbedding", owner.lm_head)
-    weight = cast(torch.Tensor, head.weight)
-    vocab_start = cast(torch.Tensor, head.org_vocab_start_index)
-    num_padding = cast(torch.Tensor, head.num_org_vocab_padding)
-
-    t_1d = temperatures.squeeze(-1).to(torch.float32)
-    k_1d = top_k.squeeze(-1).to(torch.int32)
-    p_1d = top_p.squeeze(-1).to(torch.float32)
-
-    if spec.tp_size == 1:
-        tok_i32, _, log_probs = flash_nucleus_op.flash_nucleus_single_shard_op(
-            hidden_states,
-            weight,
-            t_1d,
-            k_1d,
-            p_1d,
-            u_cand[:, : spec.local_candidates],
-            seed0,
-            seed1,
-            num_padding,
-            weight_transposed=spec.weight_transposed,
-            keep_fp32_logits=spec.keep_fp32_logits,
-            use_pallas=spec.use_pallas,
-            vmem_spill_threshold_bytes=spec.vmem_spill_threshold_bytes,
-            k_lane=spec.k_lane,
-            scale=spec.scale,
-            soft_cap=spec.soft_cap,
-            with_gumbel=with_gumbel,
-        )
-        return tok_i32.to(torch.int64).unsqueeze(1), log_probs.unsqueeze(1)
-
-    tok_i32, _, log_probs = flash_nucleus_op.flash_nucleus_tp_exact_op(
+    tokens_i64, _, log_probs, _ = sample_flash_nucleus_outputs(
+        owner,
+        spec,
         hidden_states,
-        weight,
-        t_1d,
-        k_1d,
-        p_1d,
-        u_cand[:, : spec.merged_candidates],
+        temperatures,
+        top_k,
+        top_p,
+        u_cand,
         seed0,
         seed1,
-        vocab_start,
-        num_padding,
-        tp_size=spec.tp_size,
-        k_send=spec.send_candidates,
-        weight_transposed=spec.weight_transposed,
-        keep_fp32_logits=spec.keep_fp32_logits,
-        use_pallas=spec.use_pallas,
-        vmem_spill_threshold_bytes=spec.vmem_spill_threshold_bytes,
-        k_lane=spec.k_lane,
-        scale=spec.scale,
-        soft_cap=spec.soft_cap,
         with_gumbel=with_gumbel,
     )
-    return tok_i32.to(torch.int64).unsqueeze(1), log_probs.unsqueeze(1)
+    return tokens_i64, log_probs
 
 
 def sample_flash_nucleus(

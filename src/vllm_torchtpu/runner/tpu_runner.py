@@ -5893,14 +5893,17 @@ class TPUModelRunner(GPUModelRunner):
         )
         dist_modes = state.distributed_sampling_modes or [None] * len(state.logits_list)
         has_distributed_sampling = any(mode is not None for mode in dist_modes)
+        has_flash_nucleus_logprobs = (
+            self._flash_nucleus_spec is not None and max_num_logprobs == 0
+        )
         assert not has_distributed_sampling or (
             grammar_output is None
-            and not needs_logprobs
+            and (not needs_logprobs or has_flash_nucleus_logprobs)
             and not min_toks
             and not rep_pen
         ), (
-            "distributed_sampling chosen with grammar, logprobs, a request below "
-            "min_tokens, or repetition_penalty"
+            "distributed_sampling chosen with grammar, unsupported logprobs, "
+            "a request below min_tokens, or repetition_penalty"
         )
 
         # Per-chunk bucketed (padded) tensors plus their real (unpadded)
@@ -6092,34 +6095,58 @@ class TPUModelRunner(GPUModelRunner):
                         self.input_batch.req_ids, cur_start_idx, cur_end_idx
                     )
                 )
-                selected_token_ids, logprob_logits = self._sample_plain_chunk(
-                    logits,
-                    cur_start_idx=cur_start_idx,
-                    cur_end_idx=cur_end_idx,
-                    top_tokens=state.top_tokens,
-                    distributed_mode=dist_mode,
-                    all_greedy=all_greedy,
-                    sampling_generator=sampling_generator,
-                    grammar_output=grammar_output,
-                    scheduler_output=scheduler_output,
-                    is_spec_step=False,
-                    min_toks=min_toks,
-                    rep_pen=rep_pen,
-                    processors=(tb_chunk,) if tb_chunk is not None else (),
-                )
-                # NOTE (NickLucche) Use the original logits (before any penalties or
-                # temperature scaling) for the top-k logprobs. We can't enforce it
-                # due to recompilations outside torch.compiled code, so just make
-                # sure `sample_from_logits` does not modify the logits in-place.
-                if needs_logprobs:
+                if dist_mode is not None and needs_logprobs:
+                    assert isinstance(dist_mode, flash_nucleus_ops.FlashNucleusMode)
+                    assert tb_chunk is None
+                    with self._stage_timing.stage("sample"):
+                        selected_token_ids, dist_logprobs = (
+                            flash_nucleus_runner.sample_flash_nucleus_step(
+                                self,
+                                logits,
+                                dist_mode,
+                                cur_start_idx,
+                                cur_end_idx,
+                                sampling_generator,
+                                needs_logprobs=True,
+                            )
+                        )
+                    assert dist_logprobs is not None
                     logprobs_chunks.append(
                         LogprobsChunk(
-                            tensors=self.gather_logprobs(
-                                logprob_logits, selected_token_ids
-                            ),
+                            tensors=dist_logprobs,
                             row_starts=np.arange(num_reqs),
                         )
                     )
+                else:
+                    selected_token_ids, logprob_logits = self._sample_plain_chunk(
+                        logits,
+                        cur_start_idx=cur_start_idx,
+                        cur_end_idx=cur_end_idx,
+                        top_tokens=state.top_tokens,
+                        distributed_mode=dist_mode,
+                        all_greedy=all_greedy,
+                        sampling_generator=sampling_generator,
+                        grammar_output=grammar_output,
+                        scheduler_output=scheduler_output,
+                        is_spec_step=False,
+                        min_toks=min_toks,
+                        rep_pen=rep_pen,
+                        processors=(tb_chunk,) if tb_chunk is not None else (),
+                    )
+                    # NOTE (NickLucche) Use the original logits (before any
+                    # penalties or temperature scaling) for the top-k logprobs.
+                    # We can't enforce it due to recompilations outside
+                    # torch.compiled code, so just make sure
+                    # `sample_from_logits` does not modify the logits in-place.
+                    if needs_logprobs:
+                        logprobs_chunks.append(
+                            LogprobsChunk(
+                                tensors=self.gather_logprobs(
+                                    logprob_logits, selected_token_ids
+                                ),
+                                row_starts=np.arange(num_reqs),
+                            )
+                        )
 
                 # Keep the bucketed (padded) tensor; trim happens on the host
                 # inside AsyncTPUCopyState to avoid per-`num_reqs` recompiles.
@@ -9882,9 +9909,20 @@ class TPUModelRunner(GPUModelRunner):
         return self.model.compute_logits(hidden_states)
 
     def _distributed_sampling_step_eligible(self) -> bool:
+        if self._distributed_sampling_owner is None:
+            return False
+        eligible = (
+            distributed_sampling.flash_nucleus_step_eligible(
+                self.input_batch,
+                self.requests,
+                vocab_size=self.vocab_size,
+                max_topk=self._flash_nucleus_spec.merged_candidates,
+            )
+            if self._flash_nucleus_spec is not None
+            else distributed_sampling.step_eligible(self.input_batch, self.requests)
+        )
         return (
-            self._distributed_sampling_owner is not None
-            and distributed_sampling.step_eligible(self.input_batch, self.requests)
+            eligible
             and not _step_has_min_tokens_or_rep_pen(self)
             and not (
                 self._thinking_budget
@@ -9955,9 +9993,17 @@ class TPUModelRunner(GPUModelRunner):
         top_k: torch.Tensor,
         top_p: torch.Tensor,
         u_all: torch.Tensor,
-    ) -> torch.Tensor:
+        need_rank: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         return flash_nucleus_runner.run_compiled_sample(
-            self, hidden_states, temperatures, top_k, top_p, u_all, with_gumbel=False
+            self,
+            hidden_states,
+            temperatures,
+            top_k,
+            top_p,
+            u_all,
+            need_rank,
+            with_gumbel=False,
         )
 
     @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
@@ -9968,9 +10014,17 @@ class TPUModelRunner(GPUModelRunner):
         top_k: torch.Tensor,
         top_p: torch.Tensor,
         u_all: torch.Tensor,
-    ) -> torch.Tensor:
+        need_rank: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         return flash_nucleus_runner.run_compiled_sample(
-            self, hidden_states, temperatures, top_k, top_p, u_all, with_gumbel=True
+            self,
+            hidden_states,
+            temperatures,
+            top_k,
+            top_p,
+            u_all,
+            need_rank,
+            with_gumbel=True,
         )
 
     def _sample_distributed(
@@ -9984,7 +10038,7 @@ class TPUModelRunner(GPUModelRunner):
         assert self._distributed_sampling_owner is not None
         distributed_sampling.log_step_path(mode, self.input_batch.req_ids)
         if isinstance(mode, flash_nucleus_ops.FlashNucleusMode):
-            return flash_nucleus_runner.sample_flash_nucleus_step(
+            selected, _ = flash_nucleus_runner.sample_flash_nucleus_step(
                 self,
                 sample_hidden_states,
                 mode,
@@ -9992,6 +10046,7 @@ class TPUModelRunner(GPUModelRunner):
                 cur_end_idx,
                 sampling_generator,
             )
+            return selected
         temperatures, top_k, top_p = self._build_padded_sampling_params(
             cur_start_idx,
             cur_end_idx,
