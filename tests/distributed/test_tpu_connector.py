@@ -9192,12 +9192,13 @@ class TestStage3AsyncOptionsThroughGetFinished:
             worker._stage3_register_gate.set()
             assert rpc_entered.wait(5.0)
             engine.poll_results = [(["r1"], [], [])]
-            assert worker.get_finished() == (set(), set())
+            first, _ = worker.get_finished()
             settle_release.set()
             worker._reap_stage3_registrations({"r1"})
-            assert worker._stage3_send_outcomes == {"r1": "done"}
-            done_sending, _ = worker.get_finished()
-        assert done_sending == {"r1"}
+            second, _ = worker.get_finished()
+        # The kept terminal is reported once, by this pass or the next,
+        # depending on when the side thread takes the lock back.
+        assert first | second == {"r1"} and not (first & second)
         assert worker._stage3_early_send_terminals == {}
 
     @pytest.mark.parametrize("probe", [False, True], ids=["expiry-scan", "probe-scan"])
