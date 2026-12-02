@@ -374,9 +374,9 @@ def test_pallas_exact_sampler_dispatch_threshold_and_fallback_on_tpu(
 
     # Unaligned shard_vocab=300 with use_pallas=True falls back to XLA on TPU
     # without calling Pallas and emits a warning_once diagnostic.
-    warnings: list[tuple] = []
+    warn_calls: list[tuple] = []
     monkeypatch.setattr(
-        kernel_mod.logger, "warning_once", lambda *args, **kw: warnings.append(args)
+        kernel_mod.logger, "warning_once", lambda *args, **kw: warn_calls.append(args)
     )
     w_unaligned = jnp.asarray(
         rng.normal(0.0, 0.4, size=(300, hidden)), dtype=jnp.bfloat16
@@ -397,6 +397,30 @@ def test_pallas_exact_sampler_dispatch_threshold_and_fallback_on_tpu(
         with_gumbel=True,
     )
     assert calls[0] == 1
-    assert len(warnings) == 1
+    assert len(warn_calls) == 1
     assert bool(np.asarray(cert_u)[0])
     assert np.all((np.asarray(toks_u) >= 0) & (np.asarray(toks_u) < 300))
+
+    # Aligned bf16 weights with float32 activations must also fall back to XLA
+    # on TPU (exercising x_dtype=x.dtype in _compute_local_monoid) and warn.
+    toks_f32, cert_f32 = flash_nucleus_single_shard_exact(
+        x[:4].astype(jnp.float32),
+        w,
+        jnp.asarray(temps[:4]),
+        jnp.asarray(top_k[:4]),
+        jnp.asarray(top_p[:4]),
+        jnp.asarray(u[:4]),
+        jnp.asarray(s0[:4]),
+        jnp.asarray(s1[:4]),
+        jnp.int32(num_pad),
+        weight_transposed=weight_transposed,
+        use_pallas=True,
+        vmem_spill_threshold_bytes=0,
+        scale=0.9,
+        soft_cap=30.0,
+        with_gumbel=True,
+    )
+    assert calls[0] == 1
+    assert len(warn_calls) == 2
+    assert int(np.asarray(toks_f32)[0]) == 12
+    assert bool(np.asarray(cert_f32)[0])
