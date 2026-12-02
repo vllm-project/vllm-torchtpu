@@ -386,11 +386,17 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
             self.q_norm = GemmaRMSNorm(self.head_dim, eps=config.rms_norm_eps)
             self.k_norm = GemmaRMSNorm(self.head_dim, eps=config.rms_norm_eps)
             self.indexer = _Indexer(config, prefix + ".indexer")
+        rope_params = getattr(config, "rope_parameters", None)
+        partial_rotary_factor = (
+            rope_params["partial_rotary_factor"]
+            if isinstance(rope_params, dict) and "partial_rotary_factor" in rope_params
+            else config.partial_rotary_factor
+        )
         self.register_buffer(
             "rope_cache",
             make_rope_cache(
                 max_model_len,
-                rotary_dim=int(self.head_dim * config.partial_rotary_factor),
+                rotary_dim=int(self.head_dim * partial_rotary_factor),
                 theta=float(config.rope_parameters["rope_theta"]),
             ).to(device=device),
             persistent=False,
@@ -444,7 +450,7 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
             compress_ratio=self.compress_ratio,
             token_topk=self.token_topk,
             norm_eps=float(self.q_norm.variance_epsilon),
-            rotary_dim=int(self.head_dim * config.partial_rotary_factor),
+            rotary_dim=int(self.head_dim * partial_rotary_factor),
         )
 
     @staticmethod
@@ -547,7 +553,7 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
         self._dcp_op = None
         self._token_shard_dcp_op = None
         self._decode_token_shard_dcp_op = None
-        if self.main_kv_dcp > 1:
+        if getattr(self, "main_kv_dcp", 0) > 1:
             from vllm.distributed import get_tp_group
 
             from .ops.qsa_op import (
