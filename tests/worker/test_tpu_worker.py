@@ -1278,7 +1278,7 @@ def _run_spawn_probes():
             kwargs = {}
             if stage == "engine_core":
                 kwargs["vllm_config"] = SimpleNamespace(
-                    parallel_config=ParallelConfig(numa_bind=False)
+                    model_config=None, parallel_config=ParallelConfig(numa_bind=False)
                 )
             process = context.Process(target=target, args=(child,), kwargs=kwargs)
             process.start()
