@@ -18,7 +18,7 @@
 # ==============================================================================
 # Verifies compilation cache behavior, storage duplication reduction, warm-start
 # cache hit speedup, inference output fidelity, and binary consistency across
-# 6 distinct test phases:
+# 7 distinct test phases in 4+ runs (Cold and Warm, store seed/replay, and helper cache):
 #
 #   [Test 1] Cold Compilation Run:
 #            Verifies that running on a clean cache directory performs runtime
@@ -40,15 +40,20 @@
 #            Verifies that Tier-3 binary artifacts exist and that the Warm run
 #            leaves each of them unchanged. The Warm run may add one file for
 #            each program that its model load compiled.
-#   [Test 6] Helper Compile Cache (Cold vs Warm):
+#   [Test 6] TPU Artifact Store Replay (additional_config.tpu_artifact_store):
+#            With vLLM's compile cache on, seeds the store, changes a vLLM env
+#            var so vLLM's cache directory hash differs, and verifies that the
+#            second run replays every serving bucket from the store (only the
+#            profile run's bucket compiles) with the same output.
+#   [Test 7] Helper Compile Cache (Cold vs Warm):
 #            Verifies with pinned KV cache that capture_model populates tpu_helper_cache
 #            on cold start and warm start loads every saved artifact with matching output.
 #
 # Model load is treated apart: there the runtime, not the compilation cache,
 # decides which programs it builds, and its choice differs from run to run.
 #
-# Tests 3 to 5 all run once both runs have finished, so one run reports every
-# failed check. When ARTIFACTS_DIR is set, the verdicts and the Tier-3 file
+# Tests 3 to 6 report every failed check before the script exits, so one run
+# reports every failed check. When ARTIFACTS_DIR is set, the verdicts and the Tier-3 file
 # manifests are also written to ${ARTIFACTS_DIR}/compilation_cache_e2e.
 #
 # Usage: ./scripts/vllm/integration/run_compilation_cache_e2e.sh [model_name]
@@ -347,6 +352,72 @@ elif [ "${TIER3_ADDED}" -gt "${LOAD_COMPILED}" ]; then
   fail "[Test 5 FAILED] Warm run added ${TIER3_ADDED} Tier-3 cache file(s), but its model load compiled ${LOAD_COMPILED} program(s)!"
 else
   pass "[Test 5 PASSED] Warm run left the Tier-3 cache files of the Cold run unchanged and added ${TIER3_ADDED} for the program(s) that its model load compiled."
+fi
+
+# ==============================================================================
+# [Test 6] TPU Artifact Store Replay
+# Description: The store needs vLLM's compile cache, so this phase turns it on
+#              (VLLM_DISABLE_COMPILE_CACHE=0) in its own cache root. A seed run
+#              fills the store; a second run with a changed vLLM env var gets a
+#              new vLLM cache directory, and must replay its serving buckets
+#              from the store: it saves no new artifact under
+#              torch_compile_cache (the profile run still compiles under
+#              profile_cache, which does not use the store), and its output
+#              matches the seed's.
+# ==============================================================================
+echo "================================================================="
+echo "=== 🗄️ [Test 6] TPU Artifact Store Replay"
+echo "================================================================="
+STORE_ROOT="${CACHE_DIR}/store_vllm_cache"
+STORE_ARGS=(--model "${MODEL}" --max-model-len 256 --max-num-batched-tokens 256
+  --max-tokens 8 --prompt "${TEST_PROMPT}"
+  --additional-config '{"tpu_artifact_store": true}')
+
+clean_tpu_processes
+VLLM_CACHE_ROOT="${STORE_ROOT}" VLLM_DISABLE_COMPILE_CACHE=0 \
+  python3 examples/offline_inference.py "${STORE_ARGS[@]}" 2>&1 \
+  | tee "${CACHE_DIR}/store_seed.log" || {
+  status=$?
+  fail "[Test 6 FAILED] Store seed run exited with status ${status}!"
+  exit "${status}"
+}
+sync && sleep 10
+
+clean_tpu_processes
+# VLLM_LOG_BATCHSIZE_INTERVAL is in vLLM's compile-cache hash but changes no
+# program: vLLM's directory misses, the store's key does not.
+VLLM_CACHE_ROOT="${STORE_ROOT}" VLLM_DISABLE_COMPILE_CACHE=0 \
+  VLLM_LOG_BATCHSIZE_INTERVAL=60 \
+  python3 examples/offline_inference.py "${STORE_ARGS[@]}" 2>&1 \
+  | tee "${CACHE_DIR}/store_replay.log" || {
+  status=$?
+  fail "[Test 6 FAILED] Store replay run exited with status ${status}!"
+  exit "${status}"
+}
+sync && sleep 10
+
+HASH_DIRS=$(find "${STORE_ROOT}/torch_compile_cache" -mindepth 1 -maxdepth 1 \
+  -type d ! -name torch_aot_compile | wc -l)
+STORE_REPLAYS=$(grep -cE "Replayed range .* from .*/tpu_artifact_store/" \
+  "${CACHE_DIR}/store_replay.log" || true)
+NEW_SAVES=$(grep -cE "Saved compiled artifact to ${STORE_ROOT}/torch_compile_cache/" \
+  "${CACHE_DIR}/store_replay.log" || true)
+grep -E "^(Prompt:|Generated text:)" "${CACHE_DIR}/store_seed.log" > "${CACHE_DIR}/store_seed_output.txt" || true
+grep -E "^(Prompt:|Generated text:)" "${CACHE_DIR}/store_replay.log" > "${CACHE_DIR}/store_replay_output.txt" || true
+echo "📊 vLLM cache dirs: ${HASH_DIRS}; store replays: ${STORE_REPLAYS}; buckets compiled under torch_compile_cache: ${NEW_SAVES}"
+
+if [ -z "$(ls -A "${STORE_ROOT}/tpu_artifact_store" 2>/dev/null)" ]; then
+  fail "[Test 6 FAILED] The seed run left no entries in the artifact store!"
+elif [ "${HASH_DIRS}" -lt 2 ]; then
+  fail "[Test 6 FAILED] The changed env var did not give a new vLLM cache directory (${HASH_DIRS})."
+elif [ "${STORE_REPLAYS}" -eq 0 ] || [ "${NEW_SAVES}" -ne 0 ]; then
+  fail "[Test 6 FAILED] Expected every serving bucket to replay from the store (${STORE_REPLAYS} replayed, ${NEW_SAVES} compiled)."
+elif [ ! -s "${CACHE_DIR}/store_seed_output.txt" ]; then
+  fail "[Test 6 FAILED] Store seed run did not generate any prompt output!"
+elif diff -u "${CACHE_DIR}/store_seed_output.txt" "${CACHE_DIR}/store_replay_output.txt" | tee -a "${SUMMARY}"; then
+  pass "[Test 6 PASSED] ${STORE_REPLAYS} buckets replayed from the artifact store, none compiled under torch_compile_cache, same output."
+else
+  fail "[Test 6 FAILED] Store replay output differs from the seed run!"
 fi
 
 if [ "${FAILED_CHECKS}" -ne 0 ]; then

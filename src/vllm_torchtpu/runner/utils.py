@@ -56,6 +56,9 @@ RAIDEN_TELEMETRY_BACKENDS_CONFIG_KEY = "raiden_telemetry_backends"
 # Sampling-only setting: changes standalone sampling subgraphs outside the
 # backbone forward graph, so toggling it keeps the backbone compile cache.
 VOCAB_PARALLEL_SAMPLING_KEY = "tpu_vocab_parallel_sampling"
+# Where compiled buckets are looked up (the TPU artifact store, see
+# TpuCompilerAdaptor._store_path), not what is compiled.
+TPU_ARTIFACT_STORE_KEY = "tpu_artifact_store"
 
 # Keys that steer profiling, caching, telemetry, standalone sampling subgraphs,
 # or startup host-side loading and do not directly change the compiled backbone
@@ -71,6 +74,7 @@ HASH_IGNORED_ADDITIONAL_CONFIG_KEYS = frozenset(
         RAIDEN_TELEMETRY_BACKENDS_CONFIG_KEY,
         TPU_AUTO_RUNAI_MEMORY_LIMIT_KEY,
         VOCAB_PARALLEL_SAMPLING_KEY,
+        TPU_ARTIFACT_STORE_KEY,
     }
 )
 
