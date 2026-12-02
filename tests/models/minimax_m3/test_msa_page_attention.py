@@ -186,7 +186,8 @@ def test_dispatch_matches_dense_reference(mode, monkeypatch):
         (8192, 16, 128, 128, True),  # four 2,048-token blocks
         (2048, 16, 64, 128, False),  # rows are one 128-lane tile
         (2048, 16, 128, 64, False),  # sums per page slot are one 128-lane tile
-        (4192, 8, 128, 128, False),  # 1,400-token blocks: rows not whole 128-row blocks
+        (4192, 8, 128, 128, True),  # 1,408-token blocks of 16-token output groups
+        (2048, 4, 128, 128, False),  # output groups' rows not whole 128-row blocks
         (2048, 32, 128, 128, False),  # queries and accumulators past the VMEM limit
     ],
 )
