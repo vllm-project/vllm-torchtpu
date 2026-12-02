@@ -619,32 +619,6 @@ def _validate_routed_experts_config(vllm_config: "VllmConfig") -> None:
         )
 
 
-def _use_weights_tp_mode_for_gemma4_encoder(vllm_config: "VllmConfig") -> None:
-    """Runs Gemma 4's vision encoder with `--mm-encoder-tp-mode weights`.
-
-    On TPU, Gemma 4 encodes eagerly, since `MMEncoderManager` does not handle
-    its encoder capture axes, and its eager data-parallel gather
-    (`_dp_execute_and_gather`) fails there. vLLM v0.33.0 ran Gemma 4 with the
-    weights mode, before it supported the data mode.
-    """
-    # TODO: Remove once MMEncoderManager handles Gemma 4's encoder capture axes.
-    model_config = vllm_config.model_config
-    if (
-        model_config is None
-        or "Gemma4ForConditionalGeneration" not in model_config.architectures
-    ):
-        return
-    multimodal_config = model_config.multimodal_config
-    assert multimodal_config is not None
-    if multimodal_config.mm_encoder_tp_mode != "data":
-        return
-    logger.warning_once(
-        "Gemma 4's data-parallel vision encoder does not run on TPU yet. "
-        "Falling back to `--mm-encoder-tp-mode weights`."
-    )
-    multimodal_config.mm_encoder_tp_mode = "weights"
-
-
 def _register_tpu_kv_connectors() -> None:
     """Register TPU-specific KV connectors in vLLM's factory name registry.
 
@@ -1358,7 +1332,6 @@ class TpuPlatform(Platform):
         # dtype the model runs in.
         _validate_lora_config(vllm_config)
         _validate_routed_experts_config(vllm_config)
-        _use_weights_tp_mode_for_gemma4_encoder(vllm_config)
 
         scheduler_config = vllm_config.scheduler_config
         cache_config = vllm_config.cache_config

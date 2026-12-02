@@ -47,7 +47,6 @@ from vllm_torchtpu.platforms.tpu_platform import (
     TPU_3D_TORUS_MULTIHOST_TOPOLOGY_MAP,
     TPU_8I_MULTIHOST_TOPOLOGY_MAP,
     TpuPlatform,
-    _use_weights_tp_mode_for_gemma4_encoder,
     _validate_executable_reload_config,
     _validate_lora_config,
     _validate_peer_replay_config,
@@ -1630,27 +1629,6 @@ class TestRoutedExpertsConfigValidation:
         monkeypatch.setenv("MOE_FUSED_EP_KERNEL_IMPL", "v2")
 
         _validate_routed_experts_config(self._config())
-
-
-@pytest.mark.parametrize(
-    "architecture,requested,expected",
-    [
-        ("Gemma4ForConditionalGeneration", "data", "weights"),
-        ("Gemma4ForConditionalGeneration", "weights", "weights"),
-        ("Qwen3_5ForConditionalGeneration", "data", "data"),
-    ],
-)
-def test_gemma4_encoder_runs_with_weights_tp_mode(architecture, requested, expected):
-    multimodal_config = SimpleNamespace(mm_encoder_tp_mode=requested)
-    vllm_config = SimpleNamespace(
-        model_config=SimpleNamespace(
-            architectures=[architecture], multimodal_config=multimodal_config
-        )
-    )
-
-    _use_weights_tp_mode_for_gemma4_encoder(vllm_config)
-
-    assert multimodal_config.mm_encoder_tp_mode == expected
 
 
 def test_config_hook_registers_tpu_kv_connectors_by_name():
