@@ -339,7 +339,10 @@ def sparse_gqa_index_layer_weight_elems(
         if strict
         else geometry.index_n_heads
     )
-    return float(geometry.hidden * (heads + 1) * geometry.index_head_dim)
+    idx_kv_heads = (
+        geometry.sparse_attn.indexer_kv_heads if geometry.sparse_attn is not None else 1
+    )
+    return float(geometry.hidden * (heads + idx_kv_heads) * geometry.index_head_dim)
 
 
 def activation_wire_bytes(act: str) -> float:

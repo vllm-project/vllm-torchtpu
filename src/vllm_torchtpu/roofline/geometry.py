@@ -25,6 +25,7 @@ from .constants import (
     BF16_BYTES,
     BLOCK_PARALLEL_ENABLED,
     CSA2_INDEX_RECORD_BYTES,
+    DRAFT_PROJECTION_HIDDEN_VECTORS,
     FP8_BYTES,
     FP8_UE8M0_BYTES,
     FP32_BYTES,
@@ -36,6 +37,7 @@ from .constants import (
     LINEAR_ATTENTION_LAYER_TOKENS,
     MULTIMODAL_KEYS,
     NON_GATED_MATMUL_COUNT,
+    QSA_RAW_RING_TILE_ROWS,
     SUPPORTED_MODELS,
     VALID_LAYER_TOKENS,
     WEIGHT_BLOCK_DIM_LEN,
@@ -277,11 +279,18 @@ class SparseAttnSpec:
     ced_post_only: bool = False
     ced_handoff_at_end: bool = False
     swa_only_csa2: bool = False
+    indexer_kv_heads: int = 1
 
     def __post_init__(self) -> None:
         """Validate non-negative sparse attention dimensions and group count."""
         if self.o_groups < 1:
             msg = f"SparseAttnSpec.o_groups must be >= 1, got {self.o_groups}"
+            raise ValueError(msg)
+        if self.indexer_kv_heads < 1:
+            msg = (
+                "SparseAttnSpec.indexer_kv_heads must be >= 1, "
+                f"got {self.indexer_kv_heads}"
+            )
             raise ValueError(msg)
         _require_non_negative(
             "SparseAttnSpec",
@@ -1192,6 +1201,24 @@ def _resolve_architectures(
     return tuple(dict.fromkeys(found))
 
 
+def _resolve_ple_dim(scopes: tuple[Mapping[str, object], ...]) -> int:
+    """Resolve PLE embedding dim across scopes while rejecting alias conflicts."""
+    ple_aliases = ("per_layer_input_dim", "ple_dim", "ple_embed_dim")
+    resolved: int | None = None
+    for scope in scopes:
+        raw_val = _first_present(scope, *ple_aliases)
+        val = _as_int(raw_val)
+        if val > 0:
+            if resolved is not None and val != resolved:
+                msg = (
+                    f"Conflicting PLE embedding dim across config scopes: "
+                    f"{resolved} vs {val}"
+                )
+                raise ValueError(msg)
+            resolved = val
+    return resolved or 0
+
+
 def _resolve_ple_layer_ids(
     text_config: Mapping[str, object],
     config: Mapping[str, object],
@@ -1209,7 +1236,11 @@ def _resolve_ple_layer_ids(
         if one_based < 1 or one_based > num_layers:
             msg = f"ple_layer_ids entry {item!r} out of 1-based range [1, {num_layers}]"
             raise ValueError(msg)
-        zero_based.append(one_based - 1)
+        idx = one_based - 1
+        if idx in zero_based:
+            msg = f"Duplicate ple_layer_ids entry {item!r}"
+            raise ValueError(msg)
+        zero_based.append(idx)
     return tuple(zero_based)
 
 
@@ -1238,6 +1269,240 @@ def _resolve_draft_kv_flags(
         bool(raw_single_row) if raw_single_row is not None else is_minimax_draft
     )
     return draft_kv_dtype, skip_offload, single_row
+
+
+def _is_prime(value: int) -> bool:
+    """Return True when integer ``value`` is prime."""
+    min_prime = 2
+    if value < min_prime:
+        return False
+    if value % min_prime == 0:
+        return value == min_prime
+    return all(value % d != 0 for d in range(3, math.isqrt(value) + 1, 2))
+
+
+def _ngram_head_vocab_sizes(
+    vocab_base: int,
+    ngram_heads: int,
+    layer_count: int,
+) -> list[int]:
+    """Return prime-sized n-gram head vocabularies starting at ``vocab_base``."""
+    sizes: list[int] = []
+    candidate = max(1, vocab_base - 1)
+    for _ in range(layer_count * ngram_heads):
+        candidate += 1
+        while not _is_prime(candidate):
+            candidate += 1
+        sizes.append(candidate)
+    return sizes
+
+
+_VALID_MTP_LAYER_TYPES: frozenset[str] = frozenset(
+    {
+        "full_attention",
+        "indexed_attention",
+        "gqa",
+        "sliding_attention",
+        "swa",
+        "mla",
+        "dsa",
+        "csa2",
+    }
+)
+
+
+def _resolve_qsa_sparse_spec(
+    scopes: tuple[Mapping[str, object], ...],
+    layer_types: tuple[str, ...],
+    dims: tuple[int, int, int, int, int],
+) -> SparseAttnSpec | None:
+    """Build SparseAttnSpec(kind='qsa') when config declares QSA indexer keys."""
+    kv_lora_rank, head_dim, index_head_dim, num_kv_heads, qsa_budget = dims
+    raw_ratio = _first_non_none(scopes, "indexer_compress_ratio")
+    raw_idx_kv_heads = _first_non_none(scopes, "indexer_kv_heads")
+    compress_ratio = (
+        _require_int_field(raw_ratio, "indexer_compress_ratio", min_value=1)
+        if raw_ratio is not None
+        else 0
+    )
+    indexer_kv_heads = (
+        _require_int_field(raw_idx_kv_heads, "indexer_kv_heads", min_value=1)
+        if raw_idx_kv_heads is not None
+        else 1
+    )
+    if kv_lora_rank > 0 or (qsa_budget <= 0 and compress_ratio <= 0):
+        return None
+    eff_ratio = compress_ratio if compress_ratio > 0 else 1
+    qsa_layer_ids = tuple(
+        idx
+        for idx, tok in enumerate(layer_types)
+        if tok in ("full_attention", "indexed_attention", "gqa")
+    )
+    if not qsa_layer_ids:
+        return None
+    raw_ring_rows = (
+        (eff_ratio + QSA_RAW_RING_TILE_ROWS - 1) // QSA_RAW_RING_TILE_ROWS
+    ) * QSA_RAW_RING_TILE_ROWS
+    eff_index_hd = index_head_dim if index_head_dim > 0 else head_dim
+    comp_key_bytes = (
+        float(indexer_kv_heads * eff_index_hd) * BF16_BYTES / float(eff_ratio)
+    )
+    fixed_ring_bytes = (
+        float(raw_ring_rows * 2 * max(1, num_kv_heads) * head_dim) * FP8_BYTES
+    )
+    return SparseAttnSpec(
+        kind="qsa",
+        kv_source_layer_ids=qsa_layer_ids,
+        index_source_layer_ids=qsa_layer_ids,
+        compressed_key_bytes_per_tok=comp_key_bytes,
+        sparse_block_size=eff_ratio,
+        sparse_topk_blocks=qsa_budget // eff_ratio if qsa_budget > 0 else 0,
+        dcp_span="kv_head_group",
+        fixed_state_page_bytes=fixed_ring_bytes,
+        indexer_kv_heads=indexer_kv_heads,
+    )
+
+
+def _resolve_ple_host_tables(
+    scopes: tuple[Mapping[str, object], ...],
+    ple_layer_ids: tuple[int, ...],
+    dims: tuple[int, int, int],
+) -> tuple[HostTableSpec, ...]:
+    """Build HostTableSpec entries when config declares n-gram PLE tables."""
+    hidden, hc_mult, ple_dim = dims
+    raw_ngram_size = _first_non_none(scopes, "ngram_size")
+    raw_heads_per_ngram = _first_non_none(scopes, "heads_per_ngram")
+    raw_vocab_base = _first_non_none(scopes, "ngram_vocab_size_base")
+    raw_row_divisor = _first_non_none(scopes, "make_ngram_vocab_size_divisible_by")
+    raw_conv_kernel = _first_non_none(scopes, "ple_conv_kernel_size")
+    raw_split_parts = _first_non_none(scopes, "split_ngram_parts")
+    if raw_split_parts is not None:
+        _require_int_field(raw_split_parts, "split_ngram_parts", min_value=1)
+    row_divisor = (
+        _require_int_field(
+            raw_row_divisor, "make_ngram_vocab_size_divisible_by", min_value=1
+        )
+        if raw_row_divisor is not None
+        else 1
+    )
+    ple_conv_kernel = (
+        _require_int_field(raw_conv_kernel, "ple_conv_kernel_size", min_value=0)
+        if raw_conv_kernel is not None
+        else 0
+    )
+    if not ple_layer_ids:
+        return ()
+    if (
+        raw_ngram_size is None
+        and raw_heads_per_ngram is None
+        and raw_vocab_base is None
+    ):
+        return ()
+    ngram_size = _require_int_field(raw_ngram_size, "ngram_size", min_value=2)
+    heads_per_ngram = _require_int_field(
+        raw_heads_per_ngram, "heads_per_ngram", min_value=1
+    )
+    vocab_base = _require_int_field(
+        raw_vocab_base, "ngram_vocab_size_base", min_value=1
+    )
+    eff_ple_dim = ple_dim if ple_dim > 0 else hidden
+    ngram_heads = (ngram_size - 1) * heads_per_ngram
+    if eff_ple_dim % ngram_heads != 0:
+        msg = (
+            f"ple_embed_dim ({eff_ple_dim}) must be divisible by "
+            f"{ngram_heads} n-gram heads"
+        )
+        raise ValueError(msg)
+    shard_dim = eff_ple_dim // ngram_heads
+    n_ple_layers = len(ple_layer_ids)
+    all_primes = _ngram_head_vocab_sizes(vocab_base, ngram_heads, n_ple_layers)
+    total_rows = 0
+    for layer_rank in range(n_ple_layers):
+        layer_sum = sum(
+            all_primes[layer_rank * ngram_heads : (layer_rank + 1) * ngram_heads]
+        )
+        total_rows += math.ceil(layer_sum / row_divisor) * row_divisor
+    hc_hidden = hidden * max(1, hc_mult)
+    conv_params = hc_hidden * ple_conv_kernel
+    dense_proj_per_layer = eff_ple_dim * (hc_hidden + hidden) + conv_params
+    state_per_layer = (
+        float(max(0, ple_conv_kernel - 1) * ngram_size * hc_hidden) * BF16_BYTES
+    )
+    return (
+        HostTableSpec(
+            name="ple",
+            layer_ids=ple_layer_ids,
+            elem_count=total_rows * shard_dim,
+            table_dtype_role="w_expert",
+            dense_proj_dtype_role="w_dense",
+            default_hbm_resident=False,
+            shard_axis="tp",
+            h2d_bytes_per_tok=float(n_ple_layers * eff_ple_dim) * FP8_BYTES,
+            state_bytes_per_req=float(n_ple_layers) * state_per_layer,
+            dense_proj_params=n_ple_layers * dense_proj_per_layer,
+        ),
+    )
+
+
+def _resolve_mtp_draft_spec(
+    scopes: tuple[Mapping[str, object], ...],
+    mtp_layers: int,
+    sparse_attn: SparseAttnSpec | None,
+    ffn_dims: tuple[int, int, int, int, int],
+) -> DraftSpec | None:
+    """Build DraftSpec(kind='mtp') when config declares a nested ``mtp`` block."""
+    raw_mtp = _as_mapping(_first_non_none(scopes, "mtp"))
+    if not raw_mtp or mtp_layers <= 0:
+        return None
+    num_experts, top_k, moe_inter, shared_inter, dense_inter = ffn_dims
+    raw_lt_val = raw_mtp.get("layer_types")
+    if raw_lt_val is None:
+        resolved_kinds = ["full_attention"]
+    else:
+        raw_layer_types = _as_sequence(raw_lt_val)
+        if not raw_layer_types:
+            msg = f"mtp.layer_types must be a non-empty sequence, got {raw_lt_val!r}"
+            raise ValueError(msg)
+        resolved_kinds = []
+        for entry in raw_layer_types:
+            if not isinstance(entry, str) or entry not in _VALID_MTP_LAYER_TYPES:
+                msg = f"mtp.layer_types contains unsupported entry {entry!r}"
+                raise ValueError(msg)
+            if (
+                sparse_attn is not None
+                and sparse_attn.kind == "qsa"
+                and entry in ("full_attention", "indexed_attention")
+            ):
+                resolved_kinds.append("indexed_attention")
+            else:
+                resolved_kinds.append(entry)
+        if len(set(resolved_kinds)) > 1:
+            msg = (
+                "mtp.layer_types must resolve to one uniform attention kind, "
+                f"got {tuple(resolved_kinds)!r}"
+            )
+            raise ValueError(msg)
+    layer_kind = resolved_kinds[0]
+    if (
+        raw_lt_val is None
+        and sparse_attn is not None
+        and sparse_attn.kind == "qsa"
+        and layer_kind in ("full_attention", "indexed_attention")
+    ):
+        layer_kind = "indexed_attention"
+    use_moe = num_experts > 0
+    return DraftSpec(
+        kind="mtp",
+        num_layers=mtp_layers,
+        layer_kind=layer_kind,
+        num_experts=num_experts if use_moe else 0,
+        top_k=top_k if use_moe else 0,
+        moe_inter=moe_inter if use_moe else 0,
+        shared_inter=shared_inter if use_moe else 0,
+        dense_inter=0 if use_moe else dense_inter,
+        fc_in_mult=int(DRAFT_PROJECTION_HIDDEN_VECTORS),
+        fc_replicated=False,
+    )
 
 
 def _resolve_draft_kind(
@@ -2186,7 +2451,7 @@ def _extract_extended_fields(
     return _ExtendedGeometryFields(
         mtp_layers=mtp_layers,
         ple_layer_ids=ple_layer_ids,
-        ple_dim=_as_int(_first_present(text_config, "per_layer_input_dim", "ple_dim")),
+        ple_dim=_resolve_ple_dim(scopes),
         indexer_types=_resolve_indexer_types(text_config, config, num_layers),
         index_share_for_mtp_iteration=bool(
             _first_non_none(scopes, "index_share_for_mtp_iteration") or False
@@ -2279,8 +2544,12 @@ def _extract_geometry_for_identity(
     qk_nope_head_dim = _as_int(text_config.get("qk_nope_head_dim"))
     qk_rope_head_dim = _as_int(text_config.get("qk_rope_head_dim"))
     v_head_dim = _as_int(text_config.get("v_head_dim"))
-    index_n_heads = _as_int(text_config.get("index_n_heads"))
-    index_head_dim = _as_int(text_config.get("index_head_dim"))
+    index_n_heads = _as_int(
+        _first_present(text_config, "index_n_heads", "indexer_n_heads")
+    )
+    index_head_dim = _as_int(
+        _first_present(text_config, "index_head_dim", "indexer_head_dim")
+    )
     index_topk = _as_int(text_config.get("index_topk"))
     sliding_window = _as_int(text_config.get("sliding_window"))
     global_head_dim = _as_int(text_config.get("global_head_dim"))
@@ -2312,12 +2581,28 @@ def _extract_geometry_for_identity(
     extended = _extract_extended_fields(
         text_config, config, num_layers, allow_csa2=allow_csa2
     )
+    scopes = (text_config, config) if text_config is not config else (text_config,)
     sparse_attn = (
         _resolve_csa2_sparse_spec(text_config, num_layers, head_dim, sliding_window)
         or msa_sparse
+        or _resolve_qsa_sparse_spec(
+            scopes,
+            layer_types,
+            (
+                kv_lora_rank,
+                head_dim,
+                index_head_dim,
+                num_kv_heads,
+                extended.qsa_budget,
+            ),
+        )
     )
+    if sparse_attn is not None and sparse_attn.kind == "qsa" and index_head_dim <= 0:
+        index_head_dim = head_dim
     host_tables = _resolve_engram_host_tables(
         text_config, num_layers, hidden, extended.hc_mult
+    ) + _resolve_ple_host_tables(
+        scopes, extended.ple_layer_ids, (hidden, extended.hc_mult, extended.ple_dim)
     )
     draft = _resolve_draft_spec(draft_config)
     if draft is None:
@@ -2325,6 +2610,13 @@ def _extract_geometry_for_identity(
             text_config,
             layer_types,
             (extended.mtp_layers, moe_inter, shared_inter, sliding_window),
+        )
+    if draft is None:
+        draft = _resolve_mtp_draft_spec(
+            scopes,
+            extended.mtp_layers,
+            sparse_attn,
+            (num_experts, top_k, moe_inter, shared_inter, dense_inter),
         )
 
     return ModelGeometry(
