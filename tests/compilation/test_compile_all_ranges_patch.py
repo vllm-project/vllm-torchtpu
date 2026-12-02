@@ -20,8 +20,10 @@ when it starts: local rank 0 must start on it, not reach it after the smallest.
 """
 
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
+import torch._inductor.config as inductor_config
 import vllm.config
 from vllm.compilation import piecewise_backend
 from vllm.config.utils import Range
@@ -53,7 +55,6 @@ def compile_all_ranges(monkeypatch):
     monkeypatch.delenv("TPU_PARALLEL_PRECOMPILE", raising=False)
     monkeypatch.setenv("VLLM_DISABLE_COMPILE_CACHE", "0")
     monkeypatch.setenv("VLLM_USE_MEGA_AOT_ARTIFACT", "0")
-    monkeypatch.setattr("torch._inductor.config.force_disable_caches", False)
     # host_slot() takes TPU_LOCAL_RANK_OFFSET off LOCAL_RANK; keep a value from
     # the environment from changing which rank owns which range.
     monkeypatch.delenv("TPU_LOCAL_RANK_OFFSET", raising=False)
@@ -74,7 +75,8 @@ def compile_all_ranges(monkeypatch):
         shape_variants, "_deferred_compiler", shape_variants._deferred_compiler
     )
     _patch_vllm_compile_all_ranges()
-    return piecewise_backend.PiecewiseBackend.compile_all_ranges
+    with inductor_config.patch(force_disable_caches=False):
+        yield piecewise_backend.PiecewiseBackend.compile_all_ranges
 
 
 def _host(monkeypatch, ranks_per_host):
@@ -232,8 +234,8 @@ def test_incompatible_mode_compiles_locally(
 
 
 def test_disabled_inductor_cache_compiles_locally(compile_all_ranges, monkeypatch):
-    monkeypatch.setattr("torch._inductor.config.force_disable_caches", True)
-    _assert_opted_out(compile_all_ranges, monkeypatch, range(8))
+    with inductor_config.patch(force_disable_caches=True):
+        _assert_opted_out(compile_all_ranges, monkeypatch, range(8))
 
 
 def _host_owners(compile_all_ranges, monkeypatch, local_ranks, **kwargs):
@@ -323,7 +325,14 @@ def _compile_deferred(
         return lambda *a: a
 
     backends = []
-    for trace_idx, group in enumerate(groups):
+    for _ in groups:
+        manager = Mock(
+            compile=compile,
+            disable_cache=disable_cache,
+            cache_file_path="vllm_compile_cache.py",
+            cache={},
+            is_cache_updated=False,
+        )
         for subgraph_idx in range(num_subgraphs):
             entries = {}
             for s in SIZES:
@@ -334,9 +343,7 @@ def _compile_deferred(
                     graph=object(),
                     range_entries=entries,
                     vllm_backend=SimpleNamespace(
-                        compiler_manager=SimpleNamespace(
-                            compile=compile, disable_cache=disable_cache
-                        ),
+                        compiler_manager=manager,
                         inductor_config={},
                         is_encoder=False,
                     ),

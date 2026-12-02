@@ -3,9 +3,10 @@
 
 import functools
 import os
-from collections import deque
+from collections import defaultdict, deque
 
 from vllm.compilation import piecewise_backend
+from vllm.compilation.backends import CompilerManager
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.compilation import shape_variants
@@ -95,7 +96,28 @@ def compile_ranges(pairs, *, deferred=False) -> None:
             compile_entry(backend, range_entry)
 
 
-def compile_deferred(backends) -> None:
+def _save_deferred_cache(snapshots: dict[CompilerManager, dict]) -> None:
+    """Save one index with the handles produced by all traces that use it."""
+    updates = {}
+    writer = None
+    for manager, before in snapshots.items():
+        if not manager.is_cache_updated:
+            continue
+        for key, handle in manager.cache.items():
+            if key not in before or handle != before[key]:
+                updates[key] = handle
+                writer = manager
+
+    if writer is not None:
+        # Each trace loaded its own copy of the index. Apply new handles last
+        # so a stale copy in another trace cannot undo a replacement.
+        for before in snapshots.values():
+            writer.cache.update(before)
+        writer.cache.update(updates)
+        writer.save_to_file()
+
+
+def compile_deferred(backends: list[shape_variants.DeferredTrace]) -> None:
     """Compile every bucket of every deferred trace in one pass.
 
     The same deal as compile_all_ranges, over the buckets of all traces at
@@ -103,8 +125,14 @@ def compile_deferred(backends) -> None:
     host, the others replay. Buckets a trace refused are handed over from
     the trace that built them last, once every trace has compiled.
     """
+    cache_snapshots: dict[str, dict[CompilerManager, dict]] = defaultdict(dict)
     to_compile, to_hand_over = [], []
     for trace in backends:
+        manager = trace.backend.vllm_backend.compiler_manager
+        if not manager.disable_cache:
+            snapshots = cache_snapshots[manager.cache_file_path]
+            if manager not in snapshots:
+                snapshots[manager] = manager.cache.copy()
         for range_entry, mode in trace.entries:
             if mode == "cached":
                 to_compile.append((trace.backend, range_entry))
@@ -137,6 +165,9 @@ def compile_deferred(backends) -> None:
                 str(range_entry.compile_range)
             )
             range_entry.compiled = True
+
+    for snapshots in cache_snapshots.values():
+        _save_deferred_cache(snapshots)
 
 
 def install() -> None:
