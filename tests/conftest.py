@@ -111,7 +111,7 @@ def _reset_ep_device_placement():
 
     def reset():
         ep_mesh = sys.modules.get("vllm_torchtpu.distributed.ep_mesh")
-        if ep_mesh is not None:
+        if ep_mesh is not None and hasattr(ep_mesh, "_GATHERED_DEVICE_IDS"):
             ep_mesh._GATHERED_DEVICE_IDS.clear()
             ep_mesh._PLACEMENT_KEY_READ = False
 
