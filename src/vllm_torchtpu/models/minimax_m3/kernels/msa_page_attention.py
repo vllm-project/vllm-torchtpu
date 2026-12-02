@@ -341,9 +341,6 @@ def _kernel(
                 axis=0,
             )
         p = jnp.exp2(s).astype(jnp.bfloat16)
-        # The sums of the terms the values are weighted by (as rounded for
-        # the matmul), added before it so p's rows are not held across it.
-        accumulate(toks, p.astype(jnp.float32), sums=True)
         if fp4:
             v = v * sv.reshape(page_size, 1)
         o_rows = jax.lax.dot_general(
@@ -352,20 +349,20 @@ def _kernel(
             (((1,), (0,)), ((), ())),
             preferred_element_type=jnp.float32,
         )
-        accumulate(toks, o_rows, sums=False)
+        # The values, then the sums of the terms they were weighted by (as
+        # rounded for the matmul).
+        accumulate(toks, jnp.concatenate([o_rows, p.astype(jnp.float32)], axis=1))
 
-    def accumulate(toks, rows, sums):
-        """Adds ``rows [R * H, D]`` into the values (or the sums) of the
-        tokens' accumulators. An item's tokens are distinct but the padding
-        token: a group's loads all come before its stores, so they do not wait
-        on each other's stores, and a group holds few enough rows to stay in
-        registers."""
-        lanes = pl.ds(head_dim if sums else 0, head_dim)
+    def accumulate(toks, rows):
+        """Adds ``rows [R * H, D + S]`` into the tokens' accumulators. An
+        item's tokens are distinct but the padding token: a group's loads all
+        come before its stores, so they do not wait on each other's stores,
+        and a group holds few enough rows to stay in registers."""
         for g in range(0, len(toks), _RMW_TOKENS):
             group = list(enumerate(toks))[g : g + _RMW_TOKENS]
-            old = [acc_ref[t, :, lanes] for _, t in group]
+            old = [acc_ref[t] for _, t in group]
             for (r, t), x in zip(group, old):
-                acc_ref[t, :, lanes] = x + rows[r * num_heads : (r + 1) * num_heads]
+                acc_ref[t] = x + rows[r * num_heads : (r + 1) * num_heads]
 
     def ring_slot(i):  # i >= 0
         return i & (ring - 1) if ring & (ring - 1) == 0 else i % ring
