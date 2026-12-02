@@ -47,12 +47,13 @@ from vllm_torchtpu.models.minimax_m3.kernels import msa_attention, msa_fp4
 # Tokens per item: an item's matmuls stream ITEM_TOKENS * H query rows.
 ITEM_TOKENS = 32
 # Items whose page copies are in flight ahead of the running ones.
-AHEAD = 16
+AHEAD = 32
 # Items a loop step runs side by side (their matmuls overlap each other's
-# accumulations; kernel bench, captured served selections, 4-bit: 8 -> 16
-# items -3.7 % per 2,048-token call with AHEAD 16). AHEAD + UNROLL, the page
-# ring, is a power of two: a ring slot is then a mask (24 slots: +3.5 %).
-UNROLL = 16
+# accumulations; kernel bench, captured served selections, 4-bit, per
+# 2,048-token call: 8 / 16 / 32 items with as many copies ahead -, -3.7 %,
+# -7 %; 32 items 16 ahead +7..+11 %). AHEAD + UNROLL, the page ring, is a
+# power of two: a ring slot is then a mask (24 slots: +3.5 %).
+UNROLL = 32
 # Tokens whose accumulator rows an item loads before it stores them.
 _RMW_TOKENS = 8
 # Tokens a call attends: their accumulators (2 x (T + 1) * H * D f32) and
@@ -62,7 +63,6 @@ BLOCK_TOKENS = 2048
 # rows and are summed over the lanes once at the end (the PV matmul's ones
 # columns cost as much MXU time as the values: kernel bench, -10 % without).
 _SUM_COLS = 128
-_SUM_ROWS = 2048  # rows a lane-sum matmul streams (at most)
 # The output leaves in up to this many copies per head (of whole groups),
 # each started once its rows are done.
 _OUT_CHUNKS = 8
@@ -427,9 +427,6 @@ def _kernel(
         c for c in (_OUT_CHUNKS, 4, 2, 1) if block_tokens % (c * _OUT_GROUP_TOKENS) == 0
     )
     chunk_rows = block_rows // chunks
-    sum_rows = next(
-        r for r in (_SUM_ROWS, 1024, 512, 256, _LANES) if chunk_rows % r == 0
-    )
     chunk_tokens = chunk_rows // num_heads
 
     def out_copies(c):
@@ -446,7 +443,7 @@ def _kernel(
 
     def finish(i, carry):
         at = pl.ds(pl.multiple_of(i * group_rows, group_rows), group_rows)
-        denom = acc_rows[at, head_dim:]  # the sums, equal along the lanes
+        denom = lane_sums(acc_rows[at, head_dim:])  # equal along the lanes
         x = acc_rows[at, :head_dim] * (1.0 / jnp.maximum(denom, floor))
         y = jnp.dot(
             head_major, x.astype(out_rows.dtype), preferred_element_type=jnp.float32
@@ -467,23 +464,17 @@ def _kernel(
 
     ones = jnp.ones((_SUM_COLS, _LANES), jnp.bfloat16)
 
-    def sum_lanes(i, carry):
-        """Rows ``[i * sum_rows, (i + 1) * sum_rows)``: each row's sum over
-        its lanes, on every lane, on the MXU from two bf16 parts of the f32
-        partials (to ~2^-17 relative; a lane reduction lowers through
-        transposes, ~4x the cost)."""
-        at = pl.ds(pl.multiple_of(i * sum_rows, sum_rows), sum_rows)
-        x = acc_rows[at, head_dim:]
+    def lane_sums(x):
+        """Each row's sum over its lanes, on every lane, on the MXU from two
+        bf16 parts of the f32 partials (to ~2^-17 relative; a lane reduction
+        lowers through transposes, ~4x the cost)."""
         hi = x.astype(jnp.bfloat16)
         lo = (x - hi.astype(jnp.float32)).astype(jnp.bfloat16)
-        acc_rows[at, head_dim:] = jnp.dot(
-            hi, ones, preferred_element_type=jnp.float32
-        ) + jnp.dot(lo, ones, preferred_element_type=jnp.float32)
-        return carry
+        return jnp.dot(hi, ones, preferred_element_type=jnp.float32) + jnp.dot(
+            lo, ones, preferred_element_type=jnp.float32
+        )
 
     def finish_chunk(c, carry):
-        steps = chunk_rows // sum_rows
-        jax.lax.fori_loop(c * steps, (c + 1) * steps, sum_lanes, 0)
         unroll = math.gcd(_FINISH_UNROLL, chunk_rows // group_rows)
         steps = chunk_rows // group_rows // unroll
 
