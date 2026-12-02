@@ -308,7 +308,7 @@ def pooled_short_conv_uniform(
     *,
     dilation: int,
     state_len: int,
-) -> tuple[jax.Array, jax.Array]:
+) -> tuple[jax.Array, jax.Array, jax.Array]:
     """``pooled_short_conv_speculative`` of a uniform verify step: the live
     request rows ``0 .. n - 1`` hold ``W`` tokens each (``starts[q] = W * min(q,
     n)``, ``W`` the checkpoint window), as the megakernel programs serve them
@@ -316,6 +316,9 @@ def pooled_short_conv_uniform(
     statically, and one Pallas call reads each row's history once, assembles
     every token's conv taps and writes its checkpoint windows with all the
     step metadata in scalar memory. The conv itself is ``windowed_conv``'s.
+    Also returns int32 [T]: nonzero where the PLE layer keeps the token's row
+    (before ``starts[-1]``, with a slot ``ids[req] >= 0``), the mask
+    ``Qwen4ExpPooledPLE.forward_with_history`` applies to its output.
 
     Same outputs and pool bytes as the speculative op on such steps: the taps
     and windows are the same rows (history rows masked by ``initial``), and a
@@ -346,6 +349,7 @@ def pooled_short_conv_uniform(
         pool_in,
         taps_ref,
         valid_ref,
+        kept_ref,
         pool_out,
         history,
         encoded,
@@ -377,11 +381,13 @@ def pooled_short_conv_uniform(
 
             length = starts_r[q + 1] - starts_r[q]
             active = (ids_r[q] > 0) & (length > 0)
+            slot = ids_r[q] >= 0
             win = windowed_r[q] != 0
             for j in range(window):
                 t = q * window + j
                 live = (t < end) & active
                 valid_ref[t] = live.astype(jnp.int32)
+                kept_ref[t] = ((t < end) & slot).astype(jnp.int32)
                 for tap, distance in enumerate(distances):
                     if j >= distance:
                         value = x_ref[pl.ds(t - distance, 1), :]
@@ -421,6 +427,7 @@ def pooled_short_conv_uniform(
                 writes.append((write, copies))
         for t in range(rows * window, token_count):
             valid_ref[t] = 0
+            kept_ref[t] = 0
             taps_ref[:, pl.ds(t, 1), :] = jnp.zeros(
                 (len(distances), 1, channels), x.dtype
             )
@@ -435,7 +442,7 @@ def pooled_short_conv_uniform(
         return pl.BlockSpec(shape, lambda i, *_: (0,) * len(shape))
 
     any_space = pl.BlockSpec(memory_space=pltpu.HBM)
-    taps, valid, pool = pl.pallas_call(
+    taps, valid, kept, pool = pl.pallas_call(
         kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=6,
@@ -443,6 +450,7 @@ def pooled_short_conv_uniform(
             in_specs=[whole(x.shape), any_space],
             out_specs=[
                 whole((len(distances),) + x.shape),
+                pl.BlockSpec(memory_space=pltpu.SMEM),
                 pl.BlockSpec(memory_space=pltpu.SMEM),
                 any_space,
             ],
@@ -455,9 +463,10 @@ def pooled_short_conv_uniform(
         out_shape=(
             jax.ShapeDtypeStruct((len(distances),) + x.shape, x.dtype),
             jax.ShapeDtypeStruct((token_count,), jnp.int32),
+            jax.ShapeDtypeStruct((token_count,), jnp.int32),
             jax.ShapeDtypeStruct(pool.shape, pool.dtype),
         ),
-        input_output_aliases={7: 2},
+        input_output_aliases={7: 3},
         name="pooled_short_conv_uniform",
     )(
         starts.astype(jnp.int32),
@@ -469,7 +478,7 @@ def pooled_short_conv_uniform(
         x,
         pool,
     )
-    return pool, windowed_conv(taps, x, weight, valid != 0)
+    return pool, windowed_conv(taps, x, weight, valid != 0), kept
 
 
 def request_checkpoints(x, history, final, starts, initial, active, ckpt_ids, windowed):

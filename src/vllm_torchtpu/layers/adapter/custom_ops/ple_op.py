@@ -166,19 +166,13 @@ def build_pooled_short_conv_op(dilation, state_len):
 
 
 @functools.cache
-def build_pooled_speculative_short_conv_op(dilation, state_len, uniform=False):
-    """Pooled PLE history with per-verify-position checkpoint blocks.
-
-    ``uniform``: the op of uniform verify steps (``pooled_short_conv_uniform``).
-    """
+def build_pooled_speculative_short_conv_op(dilation, state_len):
+    """Pooled PLE history with per-verify-position checkpoint blocks."""
     fn = functools.partial(
-        pooled_short_conv_uniform if uniform else pooled_short_conv_speculative,
-        dilation=dilation,
-        state_len=state_len,
+        pooled_short_conv_speculative, dilation=dilation, state_len=state_len
     )
-    kind = "uniform" if uniform else "spec"
     op = pallas.jax_op(
-        f"qwen4_exp::pooled_{kind}_short_conv_{dilation}_{state_len}",
+        f"qwen4_exp::pooled_spec_short_conv_{dilation}_{state_len}",
         fn,
         donate_argnums=(2,),
     )
@@ -193,6 +187,34 @@ def build_pooled_speculative_short_conv_op(dilation, state_len, uniform=False):
         )
         pool.copy_(updated)
         return output
+
+    return run
+
+
+@functools.cache
+def build_pooled_uniform_short_conv_op(dilation, state_len):
+    """The speculative op of uniform verify steps (``pooled_short_conv_uniform``):
+    returns the conv output and the int32 row-keep mask."""
+    fn = functools.partial(
+        pooled_short_conv_uniform, dilation=dilation, state_len=state_len
+    )
+    op = pallas.jax_op(
+        f"qwen4_exp::pooled_uniform_short_conv_{dilation}_{state_len}",
+        fn,
+        donate_argnums=(2,),
+    )
+
+    @op.register_fake
+    def fake(x, weight, pool, starts, ids, initial, read_ids, ckpt_ids, windowed):
+        kept = x.new_empty((x.shape[0],), dtype=torch.int32)
+        return torch.empty_like(pool), torch.empty_like(x), kept
+
+    def run(x, weight, pool, starts, ids, initial, read_ids, ckpt_ids, windowed):
+        updated, output, kept = op(
+            x, weight, pool, starts, ids, initial, read_ids, ckpt_ids, windowed
+        )
+        pool.copy_(updated)
+        return output, kept
 
     return run
 

@@ -19,6 +19,7 @@ from vllm_torchtpu.layers.adapter.custom_ops.ple_op import (
     build_pooled_prefill_checkpoint_op,
     build_pooled_short_conv_op,
     build_pooled_speculative_short_conv_op,
+    build_pooled_uniform_short_conv_op,
     build_short_conv_op,
 )
 
@@ -154,8 +155,8 @@ class Qwen4ExpPooledPLE(Qwen4ExpPLELayer):
             self.conv_dilation, self.conv_state_len
         )
         if envs.VLLM_TPU_MK_PLE_KERNELS:
-            self._uniform_conv = build_pooled_speculative_short_conv_op(
-                self.conv_dilation, self.conv_state_len, uniform=True
+            self._uniform_conv = build_pooled_uniform_short_conv_op(
+                self.conv_dilation, self.conv_state_len
             )
         if envs.VLLM_TPU_MAMBA_TAIL_FOLD:
             self._prefill_checkpoint = build_pooled_prefill_checkpoint_op(
@@ -270,6 +271,7 @@ class Qwen4ExpPooledPLE(Qwen4ExpPLELayer):
             num_tokens if sequence_parallel else None,
         )
         normed = self.norm_conv(gated)
+        kept = None
         if speculative is None:
             conv = self._conv(
                 normed,
@@ -282,10 +284,7 @@ class Qwen4ExpPooledPLE(Qwen4ExpPLELayer):
         else:
             assert self._speculative_conv is not None, "bind the pool first"
             read_ids, ckpt_ids, windowed = speculative
-            spec_conv = self._speculative_conv
-            if uniform_verify and self._uniform_conv is not None:
-                spec_conv = self._uniform_conv
-            conv = spec_conv(
+            args = (
                 normed,
                 self.conv1d.weight[:, 0],
                 self.cache_owners[0],
@@ -296,6 +295,10 @@ class Qwen4ExpPooledPLE(Qwen4ExpPLELayer):
                 ckpt_ids,
                 windowed,
             )
+            if uniform_verify and self._uniform_conv is not None:
+                conv, kept = self._uniform_conv(*args)
+            else:
+                conv = self._speculative_conv(*args)
         if prefill_ckpt is not None:
             assert self._prefill_checkpoint is not None, "bind the pool first"
             self._prefill_checkpoint(
@@ -303,11 +306,17 @@ class Qwen4ExpPooledPLE(Qwen4ExpPLELayer):
             )
         if state_indices.shape[0] == 0:
             return torch.zeros_like(hidden_states)
-        request, _ = token_requests(inputs.query_start_loc, num_tokens)
-        positions = torch.arange(
-            num_tokens, dtype=torch.int32, device=hidden_states.device
-        )
-        valid = (positions < valid_tokens) & (request_rows(state_indices, request) >= 0)
+        if kept is not None:
+            # The same mask from the uniform op (valid_tokens is query_start_loc[-1]).
+            valid = kept != 0
+        else:
+            request, _ = token_requests(inputs.query_start_loc, num_tokens)
+            positions = torch.arange(
+                num_tokens, dtype=torch.int32, device=hidden_states.device
+            )
+            valid = (positions < valid_tokens) & (
+                request_rows(state_indices, request) >= 0
+            )
         output = torch.where(valid[:, None], gated + conv, 0)
         if sequence_parallel:
             from . import sequence_parallel as sp
