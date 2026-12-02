@@ -392,6 +392,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_DCP_EXCHANGE_DIRECT: bool = False
     TPU_MINIMAX_M3_DCP_EXCHANGE_ASYNC: bool = False
     TPU_MINIMAX_M3_HP_EXCHANGE_OVERLAP_INDEXER: bool = False
+    TPU_MINIMAX_M3_DCP_EXCHANGE_FWD_PIPE: int = 0
     TPU_MINIMAX_M3_DCP_EXCHANGE_SCALES: bool = False
     TPU_MINIMAX_M3_MSA_PAGE_CACHE_SORT: str = ""
     TPU_MINIMAX_M3_MSA_PAGE_CACHE_WIDTHS: str = ""
@@ -2767,6 +2768,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # candidates and output bits.
     "TPU_MINIMAX_M3_HP_EXCHANGE_OVERLAP_INDEXER": env_bool(
         "TPU_MINIMAX_M3_HP_EXCHANGE_OVERLAP_INDEXER", default=False
+    ),
+    # Asynchronous head-parallel MSA page exchange (DCP_EXCHANGE_ASYNC or
+    # HP_EXCHANGE_OVERLAP_INDEXER, with DCP_EXCHANGE_SCALES, not _DIRECT, two
+    # replicas per KV head): the start forwards each source's received chunks
+    # of this many slots to the head's other replica while its own copies are
+    # still going out, instead of the wait forwarding the whole part after the
+    # work in between; the wait then only retires the forwarded pages. Same
+    # bytes in the same slots. 0 (default) = unchanged program.
+    "TPU_MINIMAX_M3_DCP_EXCHANGE_FWD_PIPE": env_nonnegative_int(
+        "TPU_MINIMAX_M3_DCP_EXCHANGE_FWD_PIPE", 0
     ),
     # SCALES=1: the (synchronous) page exchange also copies each live page's
     # K/V scale rows of the destination's KV head by remote DMA, in place of

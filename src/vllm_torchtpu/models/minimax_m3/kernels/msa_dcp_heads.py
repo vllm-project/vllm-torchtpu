@@ -709,6 +709,215 @@ def exchange_direct(replicas: int) -> bool:
     return bool(envs.TPU_MINIMAX_M3_DCP_EXCHANGE_DIRECT) and replicas > 1
 
 
+FWD_PIPE_ENV = "TPU_MINIMAX_M3_DCP_EXCHANGE_FWD_PIPE"
+_fwd_pipe_logged = False
+
+
+def exchange_fwd_pipe(replicas: int, direct: bool) -> int:
+    """TPU_MINIMAX_M3_DCP_EXCHANGE_FWD_PIPE, read at trace time via `envs`:
+    slots per forwarded chunk when the asynchronous start forwards the
+    received part itself (scale rows riding, forwarding exchange, two or
+    more replicas); 0 otherwise."""
+    global _fwd_pipe_logged
+    from vllm_torchtpu import envs
+
+    pipe = int(envs.TPU_MINIMAX_M3_DCP_EXCHANGE_FWD_PIPE)
+    if not pipe or direct or replicas < 2 or not exchange_scales():
+        return 0
+    if not _fwd_pipe_logged:
+        _fwd_pipe_logged = True
+        init_logger(__name__).warning(
+            "%s=%d: the asynchronous head-parallel MSA page exchange forwards "
+            "each received chunk of %d slots from its start; the wait only "
+            "retires the forwarded pages.",
+            FWD_PIPE_ENV,
+            pipe,
+            pipe,
+        )
+    return pipe
+
+
+def _exchange_start_forwarding(
+    kv_cache, pages, live, rank, scale_cache, *, axis, dcp, replicas, head_width,
+    scale_row0, pipe, interpret, sync=False,
+):  # fmt: skip
+    """`exchange_head_pages_start` (scale rows riding, not direct) that also
+    forwards: a source's copies of slot ``i`` signal this destination's
+    receive semaphore ``[source, i // pipe]``, so the start knows when each
+    chunk of a source has landed and copies it on to the head's other
+    replicas (one copy per full chunk, per-slot copies for a partial last
+    chunk) while its own copies still go out. Its sends and forwards retire
+    in the kernel, two and three chunks behind; the future's ``fwd_sem`` /
+    ``sc_fwd_sem`` count the pages the other replicas forward to this rank,
+    which `exchange_head_pages_wait` (``forwarded``) retires. The future
+    has the same layout as `exchange_head_pages_start`'s; its ``recv_sem`` /
+    ``sc_recv_sem`` slots carry the forwards' send semaphores.
+
+    `sync`: the kernel also retires the forwarded pages and returns only
+    ``(pages, scales)`` (no semaphore outlives it: the interpret-mode tests
+    run the forwarding this way)."""
+    _, rows, packing, _ = kv_cache.shape
+    num_pages = pages.shape[0]
+    part = num_pages // replicas
+    n_chunks = pl.cdiv(part, pipe)
+
+    def remote(src, dst, send_sem, recv_sem, device):
+        return pltpu.make_async_remote_copy(
+            src,
+            dst,
+            send_sem,
+            recv_sem,
+            device_id={axis: device},
+            device_id_type=pl.DeviceIdType.MESH,
+        )
+
+    def kernel(pages_ref, live_ref, rank_ref, kv_ref, sc_ref, out_ref, sc_out_ref, *sems):
+        send_sem, fsend_sem, fwd_sem, sc_send_sem, sc_fsend_sem, sc_fwd_sem = sems[:6]
+        recv_sems, sc_recv_sems = sems[6:]
+        me = rank_ref[0]
+        replica = me % replicas
+        counts = [live_part(live_ref[0], j, replicas, part) for j in range(replicas)]
+        barrier = pltpu.get_barrier_semaphore()
+        for d in range(dcp):
+            pl.semaphore_signal(
+                barrier,
+                inc=1,
+                device_id={axis: jnp.int32(d)},
+                device_id_type=pl.DeviceIdType.MESH,
+            )
+        # Every rank has entered its start: its buffers and semaphores are live.
+        pl.semaphore_wait(barrier, dcp)
+
+        def sends(i, op):
+            # Part jd's slot i to rank d = head * replicas + jd.
+            for d in range(dcp):
+                head, jd = divmod(d, replicas)
+
+                def send(d=d, head=head, jd=jd):
+                    page = pages_ref[jd * part + i]
+                    rsem = recv_sems.at[me, i // pipe]
+                    rsc = sc_recv_sems.at[me, i // pipe]
+                    columns = pl.ds(head * head_width, head_width)
+                    op(remote(kv_ref.at[page, :, :, columns], out_ref.at[jd, me, i],
+                              send_sem, rsem, d))  # fmt: skip
+                    op(remote(sc_ref.at[page, pl.ds(scale_row0 + 2 * head, 2)],
+                              sc_out_ref.at[jd, me, i, pl.ds(0, 2)], sc_send_sem, rsc, d))  # fmt: skip
+
+                pl.when(i < counts[jd])(send)
+
+        def forward(src, i0, n, op):
+            for k in range(1, replicas):
+                peer = me - replica + (replica + k) % replicas
+                pg = out_ref.at[replica, src, pl.ds(i0, n)]
+                op(remote(pg, pg, fsend_sem, fwd_sem, peer))
+                rw = sc_out_ref.at[replica, src, pl.ds(i0, n), pl.ds(0, 2)]
+                op(remote(rw, rw, sc_fsend_sem, sc_fwd_sem, peer))
+
+        mine = jnp.where(replica == 0, counts[0], counts[-1])
+        for j in range(1, replicas - 1):
+            mine = jnp.where(replica == j, counts[j], mine)
+        nc0 = pl.cdiv(counts[0], pipe)
+
+        def issue(c, op):
+            def body(i, carry):
+                sends(i, op)
+                return carry
+
+            jax.lax.fori_loop(c * pipe, jnp.minimum((c + 1) * pipe, counts[0]), body, 0)
+
+        def chunk_fwd(c, src, op):
+            n = jnp.clip(mine - c * pipe, 0, pipe)
+            pl.when(n == pipe)(lambda: forward(src, c * pipe, pipe, op))
+
+            def one(i, carry):
+                forward(src, c * pipe + i, 1, op)
+                return carry
+
+            @pl.when(n < pipe)
+            def _():
+                jax.lax.fori_loop(0, n, one, 0)
+
+        def land_fwd(c):
+            n = jnp.clip(mine - c * pipe, 0, pipe)
+            for src in range(dcp):
+
+                def wait(i, carry, src=src):
+                    page = out_ref.at[0, 0, 0]
+                    pltpu.make_async_copy(page, page, recv_sems.at[src, c]).wait()
+                    rw = sc_out_ref.at[0, 0, 0, pl.ds(0, 2)]
+                    pltpu.make_async_copy(rw, rw, sc_recv_sems.at[src, c]).wait()
+                    return carry
+
+                jax.lax.fori_loop(0, n, wait, 0)
+                chunk_fwd(c, src, lambda cp: cp.start())
+
+        def retire_fwd(c):
+            for src in range(dcp):
+                chunk_fwd(c, src, lambda cp: cp.wait_send())
+
+        # Chunk c of our sends is issued, then chunk c - 1 of every source
+        # (which has had a chunk's time to land) is waited for and forwarded;
+        # sends and forwards retire two and three chunks behind. The received
+        # part never has more chunks than our sends (mine <= counts[0]).
+        def step(c, carry):
+            pl.when(c < nc0)(lambda: issue(c, lambda cp: cp.start()))
+            pl.when((c >= 2) & (c - 2 < nc0))(lambda: issue(c - 2, lambda cp: cp.wait_send()))
+            pl.when(c >= 1)(lambda: land_fwd(c - 1))
+            pl.when(c >= 3)(lambda: retire_fwd(c - 3))
+            return carry
+
+        jax.lax.fori_loop(0, nc0 + 1, step, 0)
+
+        def tail_sends(c, carry):
+            issue(c, lambda cp: cp.wait_send())
+            return carry
+
+        jax.lax.fori_loop(jnp.maximum(nc0 - 1, 0), nc0, tail_sends, 0)
+
+        def tail_fwd(c, carry):
+            retire_fwd(c)
+            return carry
+
+        jax.lax.fori_loop(jnp.maximum(nc0 - 2, 0), nc0, tail_fwd, 0)
+        if sync:
+
+            def fwd_wait(i, carry):
+                page = out_ref.at[0, 0, 0]
+                pltpu.make_async_copy(page, page, fwd_sem).wait()
+                rw = sc_out_ref.at[0, 0, 0, pl.ds(0, 2)]
+                pltpu.make_async_copy(rw, rw, sc_fwd_sem).wait()
+                return carry
+
+            jax.lax.fori_loop(0, (sum(counts) - mine) * dcp, fwd_wait, 0)
+
+    hbm = pl.BlockSpec(memory_space=pltpu.HBM)
+    sem = pl.BlockSpec(memory_space=pltpu.SEMAPHORE)
+    dma = pltpu.SemaphoreType.DMA
+    out_shape = jax.ShapeDtypeStruct(
+        (replicas, dcp, part, rows, packing, head_width), kv_cache.dtype
+    )
+    sc_shape = jax.ShapeDtypeStruct(
+        (replicas, dcp, part, *scale_cache.shape[1:]), jnp.float32
+    )
+    # The six semaphores: outputs (the future), or scratch when `sync`; the
+    # kernel sees them in the same position either way.
+    sems = [dma(())] * 6
+    return pl.pallas_call(
+        kernel,
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=3,
+            grid=(1,),
+            in_specs=[hbm, hbm],
+            out_specs=(hbm, hbm) + (() if sync else (sem,) * 6),
+            scratch_shapes=(sems if sync else []) + [dma((dcp, n_chunks))] * 2,
+        ),
+        out_shape=(out_shape, sc_shape) + (() if sync else tuple(sems)),
+        compiler_params=pltpu.CompilerParams(collective_id=_EXCHANGE_COLLECTIVE_ID),
+        interpret=pltpu.InterpretParams() if interpret else False,
+        name="minimax_m3_msa_dcp_exchange_start_fwd",
+    )(pages, live, rank, kv_cache, scale_cache)
+
+
 def exchange_head_pages_start(
     kv_cache: jax.Array,
     pages: jax.Array,
@@ -723,6 +932,7 @@ def exchange_head_pages_start(
     interpret: bool = False,
     scale_cache: jax.Array | None = None,
     scale_row0: int = 0,
+    fwd_pipe: int = 0,
 ):
     """`exchange_head_pages` as a start / `exchange_head_pages_wait` pair:
     starts every page copy of this rank (`direct`: every part to every
@@ -735,13 +945,29 @@ def exchange_head_pages_start(
     `scale_cache` / `scale_row0`: as `exchange_head_pages`, each page's two
     scale rows ride along on their own semaphores; the future is then
     ``(out, sc_out, send_sem, recv_sem, fwd_sem, sc_send_sem, sc_recv_sem,
-    sc_fwd_sem)``."""
+    sc_fwd_sem)``.
+
+    `fwd_pipe` (with `scale_cache`, not `direct`, ``replicas > 1``): the
+    start also forwards the received part in chunks of that many slots
+    (`_exchange_start_forwarding`); retire with ``forwarded=True``."""
     _, rows, packing, _ = kv_cache.shape
     num_pages = pages.shape[0]
     part = num_pages // replicas
     with_scales = scale_cache is not None
     if kv_cache.dtype != jnp.uint8:
         raise ValueError(f"4-bit (uint8) caches only, got {kv_cache.dtype}")
+    if fwd_pipe:
+        if not with_scales or direct or replicas < 2:
+            raise ValueError("fwd_pipe needs scale rows, a forwarding exchange and replicas")
+        if scale_cache.dtype != jnp.float32 or scale_cache.shape[1] < scale_row0 + 2 * (
+            dcp // replicas
+        ):
+            raise ValueError(f"scale pages {scale_cache.shape} miss K/V rows")
+        return _exchange_start_forwarding(
+            kv_cache, pages, live, rank, scale_cache, axis=axis, dcp=dcp,
+            replicas=replicas, head_width=head_width, scale_row0=scale_row0,
+            pipe=fwd_pipe, interpret=interpret,
+        )  # fmt: skip
 
     def kernel(pages_ref, live_ref, rank_ref, kv_ref, *refs):
         # The forwarding semaphores belong to the wait, live from here on.
@@ -849,6 +1075,7 @@ def exchange_head_pages_wait(
     direct: bool = True,
     in_flight: int = _EXCHANGE_PAGES_IN_FLIGHT,
     interpret: bool = False,
+    forwarded: bool = False,
 ):
     """Retires `exchange_head_pages_start`'s copies (and, unless `direct`,
     forwards the received part to the head's other replicas): the same
@@ -865,6 +1092,8 @@ def exchange_head_pages_wait(
     # and the copies then read a buffer XLA had already handed to the work
     # in between (wrong pages, deterministically, at DCP4).
     with_scales = len(future) == 10
+    if forwarded and (not with_scales or direct):
+        raise ValueError("forwarded: the start forwarded scale-riding pages")
     if with_scales:
         out, sc_out, send_sem, recv_sem, fwd_sem = future[:5]
         sc_send_sem, sc_recv_sem, sc_fwd_sem, src_cache, src_sc = future[5:]
@@ -893,6 +1122,19 @@ def exchange_head_pages_wait(
         mine = jnp.where(replica == 0, counts[0], counts[-1])
         for j in range(1, replicas - 1):
             mine = jnp.where(replica == j, counts[j], mine)
+
+        if forwarded:
+            # The start retired its sends and forwards: only the pages the
+            # other replicas forward here are left.
+            def fwd_wait(i, carry):
+                page = out_ref.at[0, 0, 0]
+                pltpu.make_async_copy(page, page, fwd_sem).wait()
+                rows = sc_out_ref.at[0, 0, 0, pl.ds(0, 2)]
+                pltpu.make_async_copy(rows, rows, sc_fwd_sem).wait()
+                return carry
+
+            jax.lax.fori_loop(0, (sum(counts) - mine) * dcp, fwd_wait, 0)
+            return
 
         def page_wait(sem, sc_sem=None):
             def wait(i, carry):
@@ -975,7 +1217,9 @@ def exchange_head_pages_wait(
         input_output_aliases={2 + i: i for i in range(nb)},
         interpret=pltpu.InterpretParams() if interpret else False,
         name=(
-            "minimax_m3_msa_dcp_exchange_wait_scales"
+            "minimax_m3_msa_dcp_exchange_wait_fwd"
+            if forwarded
+            else "minimax_m3_msa_dcp_exchange_wait_scales"
             if with_scales
             else "minimax_m3_msa_dcp_exchange_wait"
         ),
@@ -997,6 +1241,7 @@ def _exchange_pages(
     interpret,
     future=None,
     deps=(),
+    forwarded=False,
 ):
     """Every rank's ``pages [L]`` of the KV head each rank owns:
     ``(kv [L * dcp, S / 8, 4, 2 * D], scales [L * dcp, SCALE_ROWS, 128])``,
@@ -1046,6 +1291,7 @@ def _exchange_pages(
             direct=direct,
             in_flight=in_flight,
             interpret=interpret,
+            forwarded=forwarded,
         )
         if isinstance(recv, tuple):  # the scale rows rode the page copies
             recv, recv_sc = recv
@@ -1397,7 +1643,9 @@ def _head_parallel_attend(
         j = jnp.clip(logical - base[q_of], 0, width - 1)
         return jnp.where(logical < total, block_tables_2d[q_of, j], 0)
 
-    def attend_round(plan, acc, merge, selected, future=None, deps=(), part=part):
+    def attend_round(
+        plan, acc, merge, selected, future=None, deps=(), part=part, forwarded=False
+    ):
         csum, in_round, base, total, _ = plan
         num_pages = part * replicas
         pages = round_pages(plan, part)
@@ -1428,6 +1676,7 @@ def _head_parallel_attend(
             interpret=interpret,
             future=future,
             deps=(keys, local, *deps),
+            forwarded=forwarded,
         )
         lo = cu[jnp.min(jnp.where(in_round, seq_idx, max_num_seqs - 1))]
         hi = cu[jnp.max(jnp.where(in_round, seq_idx + 1, 0))]
@@ -1552,7 +1801,7 @@ def _head_parallel_attend(
         return acc if between is None else (acc, extra)
 
     plan = plan_round(first)
-    future, extra = None, None
+    future, extra, fwd_pipe = None, None, 0
     # A cache small enough for XLA to prefetch into alternate memory for the
     # start alone is freed under the start's in-flight copies (the HBM
     # specs below are not honoured for it): such caches exchange
@@ -1571,6 +1820,12 @@ def _head_parallel_attend(
             sc_pages = pltpu.with_memory_space_constraint(sc_pages, pltpu.HBM)
             sc_kw = dict(scale_cache=sc_pages, scale_row0=row0)
             keep = (kv_cache, sc_pages)
+        direct = exchange_direct(replicas)
+        if sc_kw:
+            # TPU_MINIMAX_M3_DCP_EXCHANGE_FWD_PIPE: the start forwards too.
+            fwd_pipe = exchange_fwd_pipe(replicas, direct)
+            if fwd_pipe:
+                sc_kw["fwd_pipe"] = fwd_pipe
         future = exchange_head_pages_start(
             pltpu.with_memory_space_constraint(kv_cache, pltpu.HBM),
             round_pages(plan),
@@ -1580,7 +1835,7 @@ def _head_parallel_attend(
             dcp=dcp,
             replicas=replicas,
             head_width=head_width,
-            direct=exchange_direct(replicas),
+            direct=direct,
             interpret=interpret,
             **sc_kw,
         ) + keep
@@ -1614,6 +1869,7 @@ def _head_parallel_attend(
         selected=selected,
         future=future,
         deps=() if future is None or extra is None else (extra,),
+        forwarded=fwd_pipe > 0,
     )
     acc = more_rounds_from(plan[4], acc, selected)
     return acc if between is None else (acc, extra)
