@@ -2193,12 +2193,19 @@ class VllmTPUMLAAttention(MLAAttention):
                     "dcp_q_replicate is set but no DCP group is initialized, "
                     "so W_UK_T cannot be gathered across the group."
                 )
-            self.W_UK_T_dcp_qrep = fresh_buffer(
-                dcp_group.all_gather(self.W_UK_T.contiguous(), dim=0)
+            # vLLM 0.34's MLAAttention.process_weights_after_loading (run
+            # above) registers W_UK_T_dcp_qrep as a Parameter under qrep, so
+            # it only accepts a Parameter (or None) from here on.
+            self.W_UK_T_dcp_qrep = Parameter(
+                fresh_buffer(dcp_group.all_gather(self.W_UK_T.contiguous(), dim=0)),
+                requires_grad=False,
             )
             if hasattr(self, "W_UK_T_scale"):
-                self.W_UK_T_dcp_qrep_scale = fresh_buffer(
-                    dcp_group.all_gather(self.W_UK_T_scale.contiguous(), dim=0)
+                self.W_UK_T_dcp_qrep_scale = Parameter(
+                    fresh_buffer(
+                        dcp_group.all_gather(self.W_UK_T_scale.contiguous(), dim=0)
+                    ),
+                    requires_grad=False,
                 )
             # The group's o_proj rows, so a large step can skip the
             # reduce-scatter (TPU_DCP_MLA_OPROJ_ALL_REDUCE), as the FP8 loader
