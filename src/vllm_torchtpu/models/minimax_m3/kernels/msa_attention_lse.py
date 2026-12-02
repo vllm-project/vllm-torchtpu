@@ -2136,7 +2136,13 @@ def _merged_store_rows(block_q: int, num_heads: int, dtype) -> int:
     rows = 8 * 4 // jnp.dtype(dtype).itemsize
     # Tiles of fewer than 8 rows (K19 head-parallel block_q 4 / 2) store at
     # run-time offsets that are not sublane aligned: merged too.
-    return rows if block_q % rows and (num_heads % rows or block_q < 8) else 1
+    # TPU_MINIMAX_M3_DCP_HEADS_FOLD_MAX_TOKENS: with the DCP heads merge
+    # folded into o_proj, the 16-head 8-row decode stores stopped lowering
+    # (E2003, offset not provably a multiple of 16; T 48 / 96, served boot
+    # j-c0f4b6f9): merged as well. Same values; off, the same kernel.
+    fold = os.environ.get("TPU_MINIMAX_M3_DCP_HEADS_FOLD_MAX_TOKENS", "0").strip()
+    merge_all = fold not in ("", "0")
+    return rows if block_q % rows and (num_heads % rows or block_q < 8 or merge_all) else 1
 
 
 def _store_unaligned_rows(o_ref, start, rows, packed, out):
