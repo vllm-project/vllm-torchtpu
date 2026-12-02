@@ -36,7 +36,7 @@ from vllm.model_executor.utils import replace_parameter
 from vllm_torchtpu import envs
 from vllm_torchtpu.distributed import pallas_all_reduce
 from vllm_torchtpu.layers.adapter.linear_common import WEIGHT_FLIPPED_ATTR
-from vllm_torchtpu.models.minimax_m3.kernels import sp_quant_rows
+from vllm_torchtpu.models.minimax_m3.kernels import msa_fp4, sp_quant_rows
 
 # Set on the o_proj modules whose quant method prepares the SP operands, and
 # once prepared.
@@ -166,8 +166,11 @@ def _quantize_rows_pow2(x: jax.Array) -> tuple[jax.Array, jax.Array]:
     """e4m3 rows of bf16 ``x`` and their power-of-two f32 scales.
     TPU_MINIMAX_M3_SP_QUANT_PALLAS runs it as one Pallas pass (same bits)."""
     mode = envs.TPU_MINIMAX_M3_SP_QUANT_PALLAS
-    if mode != "off" and x.ndim == 2 and sp_quant_rows.block_rows(x.shape[0]) is not None:
-        return sp_quant_rows.quantize_rows_pow2(x, mode=mode)
+    if mode != "off":
+        if x.ndim == 2 and sp_quant_rows.block_rows(x.shape[0]) is not None:
+            msa_fp4.k29_route(f"sp_quant_{mode}", True, x.shape)
+            return sp_quant_rows.quantize_rows_pow2(x, mode=mode)
+        msa_fp4.k29_route(f"sp_quant_{mode}", False, x.shape, "rows not tileable")
     return _quantize_rows_pow2_xla(x)
 
 

@@ -1279,13 +1279,15 @@ def _attend_row_split(attend, q, kv, keys, local, limit, page_table, *, rank,
     The same tiles, each over its own pages; which replica runs a tile
     changes."""
     num_tokens, num_q_heads, head_dim = q.shape
-    if (
-        block_q < 8
-        and 8 % block_q == 0
-        and num_tokens % (replicas * 8) == 0
-        and msa_fp4.k29_glue("rs8")
-    ):
-        block_q = 8
+    if msa_fp4.k29_glue("rs8"):
+        if block_q < 8 and 8 % block_q == 0 and num_tokens % (replicas * 8) == 0:
+            block_q = 8
+            msa_fp4.k29_route("rs8", True, q.shape)
+        else:
+            msa_fp4.k29_route(
+                "rs8", False, q.shape,
+                f"block_q {block_q} / rows not a multiple of {replicas} x 8",
+            )  # fmt: skip
     tiles = num_tokens // (replicas * block_q)
     groups = [list(range(h * replicas, (h + 1) * replicas))
               for h in range(dcp // replicas)]
@@ -1694,6 +1696,9 @@ def attend_and_merge(
             interpret=interpret,
         )
     if small:
+        for lever in ("unrot2d", "rs8"):
+            if msa_fp4.k29_glue(lever):
+                msa_fp4.k29_route(lever, False, q.shape, "DCP-attention step (not head-parallel)")
         return _dcp_attend(
             q,
             kv_cache,
