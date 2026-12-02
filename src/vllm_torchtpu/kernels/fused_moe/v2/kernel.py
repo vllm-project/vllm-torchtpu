@@ -58,8 +58,12 @@ AXIS = "d"
 # Columns of the intermediate the requantization does at a time. Chunking
 # it keeps the live bf16 intermediate down; the width is a tuned choice.
 QCHUNK = 512
-# Output columns the four-bit FFN contracts at a time.
-FP4_OUTPUT_CHUNK = 256
+# Output columns the four-bit FFN contracts at a time. 256 is the tpu7x tuning;
+# v6e, which widens fp4 in the vector unit, measured ~40% less per weight at 1024
+# (VLLM_TPU_FP4_OUTPUT_CHUNK; it has to divide MIN_STREAM_CHUNK).
+FP4_OUTPUT_CHUNK = int(os.environ.get("VLLM_TPU_FP4_OUTPUT_CHUNK", "256"))
+if FP4_OUTPUT_CHUNK not in (256, 512, 1024):
+    raise ValueError(f"VLLM_TPU_FP4_OUTPUT_CHUNK must be 256, 512 or 1024, got {FP4_OUTPUT_CHUNK}")
 
 
 def _native_fp4() -> bool:
