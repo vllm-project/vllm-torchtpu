@@ -59,7 +59,9 @@ c28s4 point served, package tree db25de637b), ``b1h0eh`` / ``b1feh`` (``_forms/b
 ``_forms/b1feh`` = ``_forms/b1f``, each + fix E's b1 half (the 12 b1 files of P-E3 with the P-E3f fast-path gate:
 producer draft-KV cache and the decode-side port, flag ``QWEN4_EXP_PD_DRAFT_CACHE``, default off) + FIX-H (4 files: a
 failed host-tier load never kills a multi-group engine; fix E's draft window drops alone): the E-on b1 points re-run
-on these names); and the LIVING forms ``b1``, ``hix`` and ``b3``, where new q38 levers land env-keyed
+on these names), ``b3feh`` / ``q38fxeh`` (``_forms/b3feh`` = ``_forms/b3fe`` + FIX-H in 4 files and
+``_forms/q38fxeh`` = ``_forms/q38fxe`` + FIX-H in 3 files: the fix E forms with FIX-H, as new names so ``b3fe`` /
+``q38fxe`` stay frozen); and the LIVING forms ``b1``, ``hix`` and ``b3``, where new q38 levers land env-keyed
 and default-off (``_forms/<form>/__init__.py`` names the lineage). ``q38f`` (Phase 3, 2026-11-25) is the oxpd
 package of shagarw/q38f-1124-opt 022524d309 (the q38f-1124-final c4-c64 points), byte for byte
 (``_forms/q38f/__init__.py``). Any other name is refused, and so is ``Q38_FORM`` together with
@@ -75,9 +77,9 @@ if _q38_form not in ("", "0", "1"):
     )
 _q38_named = _q38_os.environ.get("Q38_FORM", "").strip()
 if _q38_named:
-    if _q38_named not in ("k_cut1", "k_pkg", "k_sup", "oxk", "d1121", "k_sb11", "b1", "hix", "b3", "q38f", "w3", "b1f", "b3f", "q38fpk", "q38fx", "b1h0", "b3fa", "q38fh1", "hixf", "q38fxp", "q38fxe", "b3fe", "hixs", "b1h0eh", "b1feh"):
+    if _q38_named not in ("k_cut1", "k_pkg", "k_sup", "oxk", "d1121", "k_sb11", "b1", "hix", "b3", "q38f", "w3", "b1f", "b3f", "q38fpk", "q38fx", "b1h0", "b3fa", "q38fh1", "hixf", "q38fxp", "q38fxe", "b3fe", "hixs", "b1h0eh", "b1feh", "b3feh", "q38fxeh"):
         raise RuntimeError(
-            f"Q38_FORM must be unset or one of k_cut1, k_pkg, k_sup, oxk, d1121, k_sb11, b1, hix, b3, q38f, w3, b1f, b3f, q38fpk, q38fx, b1h0, b3fa, q38fh1, hixf, q38fxp, q38fxe, b3fe, hixs, b1h0eh, b1feh (got {_q38_named!r});"
+            f"Q38_FORM must be unset or one of k_cut1, k_pkg, k_sup, oxk, d1121, k_sb11, b1, hix, b3, q38f, w3, b1f, b3f, q38fpk, q38fx, b1h0, b3fa, q38fh1, hixf, q38fxp, q38fxe, b3fe, hixs, b1h0eh, b1feh, b3feh, q38fxeh (got {_q38_named!r});"
             " refusing to guess a form"
         )
     if _q38_form == "1":
