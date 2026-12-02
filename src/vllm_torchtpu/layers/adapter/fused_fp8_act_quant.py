@@ -110,7 +110,7 @@ def _split_m_first_rows(num_tokens: int) -> int:
     if pct <= 0 or pct >= 100:
         raise ValueError(f"TPU_PREFILL_SPLIT_M_FIRST_PCT must be in 1..99, got {pct}.")
     if pct == 50:
-        return num_tokens // 2
+        return _split_half_rows(num_tokens)[0]
     # Align wave 0 to 1024 when num_tokens % 1024 == 0 (avoiding the odd-512
     # FP8 MXU tiling penalty on gate_up_proj / in_proj_qkvz while preserving
     # bm <= 512 Pallas row_offset alignment for both waves), else 512.
@@ -130,6 +130,22 @@ def _pick_bm(num_rows: int, width: int, bytes_per_elem: int) -> int:
 
 def _use_1d_scale(bm: int) -> bool:
     return bm > 0 and bm % _COL_ALIGN == 0
+
+
+def _split_half_rows(num_rows: int) -> tuple[int, int]:
+    """Split a 256-aligned row count into near-equal 256-aligned halves.
+
+    For num_rows % 512 == 0 (e.g. 16384), returns equal halves (M/2, M/2).
+    For num_rows % 512 == 256 (e.g. 16640, 19200), naive M/2 is an odd multiple
+    of 128 that forces _pick_bm down to 128; shifting by 128 puts the
+    512-aligned half first so both halves keep bm >= 256 and h0 % bm(h1) == 0.
+    """
+    half = num_rows // 2
+    if num_rows >= 512 and half % 256 == 128:
+        lo, hi = half - 128, half + 128
+        h0 = lo if lo % 512 == 0 else hi
+        return h0, num_rows - h0
+    return half, num_rows - half
 
 
 def _scale_shape(num_rows: int, bm: int) -> tuple[int, ...]:
@@ -2060,7 +2076,7 @@ def _wrap_gdn_output_proj(attn: torch.nn.Module, min_rows: int) -> bool:
             if (
                 split_out_slot[0] is not None
                 and reduce_results
-                and num_tokens % 1024 == 0
+                and num_tokens % 256 == 0
             ):
                 half = _split_m_first_rows(num_tokens)
                 o0 = fp8_dot_op(
@@ -2103,25 +2119,20 @@ def _wrap_gdn_output_proj(attn: torch.nn.Module, min_rows: int) -> bool:
                         split_out_slot[0] is not None
                         and rmsnorm_gated_3d_slice_op is not None
                         and reduce_results
-                        and num_tokens % 1024 == 0
+                        and num_tokens % 256 == 0
                     ):
-                        half = _split_m_first_rows(num_tokens)
+                        h0 = _split_m_first_rows(num_tokens)
+                        h1 = num_tokens - h0
                         core_2d = core_attn_out.reshape(num_tokens, out_in_dim)
                         xq0, xs0 = rmsnorm_gated_3d_slice_op(
-                            core_2d, z, norm_m.weight, eps, qkv_size, 0, half
+                            core_2d, z, norm_m.weight, eps, qkv_size, 0, h0
                         )
                         o0 = fp8_dot_op(
                             xq0, xs0, out_proj_m.weight, out_proj_m.weight_scale
                         )
                         a0 = tensor_model_parallel_all_reduce(o0)
                         xq1, xs1 = rmsnorm_gated_3d_slice_op(
-                            core_2d,
-                            z,
-                            norm_m.weight,
-                            eps,
-                            qkv_size,
-                            half,
-                            num_tokens - half,
+                            core_2d, z, norm_m.weight, eps, qkv_size, h0, h1
                         )
                         o1 = fp8_dot_op(
                             xq1, xs1, out_proj_m.weight, out_proj_m.weight_scale
@@ -2582,23 +2593,18 @@ def _wrap_gqa_output_proj(attn: torch.nn.Module, min_rows: int) -> bool:
                     split_out_slot[0] is not None
                     and sigmoid_gate_5d_slice_op is not None
                     and reduce_results
-                    and attn_output.shape[0] % 1024 == 0
+                    and attn_output.shape[0] % 256 == 0
                 ):
                     num_rows = attn_output.shape[0]
-                    half = _split_m_first_rows(num_rows)
+                    h0 = _split_m_first_rows(num_rows)
+                    h1 = num_rows - h0
                     xq0, xs0 = sigmoid_gate_5d_slice_op(
-                        attn_output, qkv, num_kv_heads, q_per_kv, head_dim, 0, half
+                        attn_output, qkv, num_kv_heads, q_per_kv, head_dim, 0, h0
                     )
                     o0 = fp8_dot_op(xq0, xs0, o_proj_m.weight, o_proj_m.weight_scale)
                     a0 = tensor_model_parallel_all_reduce(o0)
                     xq1, xs1 = sigmoid_gate_5d_slice_op(
-                        attn_output,
-                        qkv,
-                        num_kv_heads,
-                        q_per_kv,
-                        head_dim,
-                        half,
-                        num_rows - half,
+                        attn_output, qkv, num_kv_heads, q_per_kv, head_dim, h0, h1
                     )
                     o1 = fp8_dot_op(xq1, xs1, o_proj_m.weight, o_proj_m.weight_scale)
                     split_out_slot[0] = (a0, o1)
@@ -2634,7 +2640,7 @@ def _patch_split_m_ar_overlap(model: torch.nn.Module, min_rows: int) -> tuple[in
     Splits the token axis M into two equal halves (M/2) across each layer's
     attention out_proj -> post_norm+MLP -> next-layer input_norm+QKV(Z) chain
     so each half-size AllReduce overlaps the opposite half's FP8 compute.
-    Active only for 2-D bf16 batches with M >= split_min_rows and M % 1024 == 0.
+    Active only for 2-D bf16 batches with M >= split_min_rows and M % 256 == 0.
     Rejoins to full-M only at layers requested by container.aux_hidden_state_layers
     (checked dynamically so late setters such as Eagle3/DFlash work) and the
     final layer, then re-enters split-M on the following layer.
@@ -2861,7 +2867,7 @@ def _patch_split_m_ar_overlap(model: torch.nn.Module, min_rows: int) -> tuple[in
                     and hidden_states.dtype == torch.bfloat16
                     and isinstance(hidden_states.size(0), int)
                     and hidden_states.size(0) >= split_min_rows
-                    and hidden_states.size(0) % 1024 == 0
+                    and hidden_states.size(0) % 256 == 0
                     and not _has_pcp()
                 )
 
@@ -2907,7 +2913,7 @@ def _patch_split_m_ar_overlap(model: torch.nn.Module, min_rows: int) -> tuple[in
                     if residual is None and _can_enter_split(hidden_states):
                         res_full = hidden_states
                         h_norm = _in_norm_m(hidden_states)
-                        half = _split_m_first_rows(res_full.size(0))
+                        h0 = _split_m_first_rows(res_full.size(0))
                         _out_slot[0] = True
                         try:
                             if _layer_type == "linear_attention":
@@ -2922,7 +2928,7 @@ def _patch_split_m_ar_overlap(model: torch.nn.Module, min_rows: int) -> tuple[in
                         if not isinstance(out_pair, tuple):
                             return _mlp_full_fallback(attn_out, res_full)
                         m0, d1, res_h0, res_h1 = _mlp_two_wave(
-                            out_pair[0], out_pair[1], res_full[:half], res_full[half:]
+                            out_pair[0], out_pair[1], res_full[:h0], res_full[h0:]
                         )
                         return _finish_or_carry(m0, d1, res_h0, res_h1)
                     return _orig_fwd(hidden_states, residual, positions, **kwargs)
@@ -2983,7 +2989,7 @@ def _patch_split_m_ar_overlap(model: torch.nn.Module, min_rows: int) -> tuple[in
                             )
                             p_full = fp8_dot_op(iq, is_, w_in, ws_in)
                             _in_slot[0] = (res_full, p_full)
-                        half = _split_m_first_rows(res_full.size(0))
+                        h0 = _split_m_first_rows(res_full.size(0))
                         _out_slot[0] = True
                         try:
                             if _layer_type == "linear_attention":
@@ -2999,7 +3005,7 @@ def _patch_split_m_ar_overlap(model: torch.nn.Module, min_rows: int) -> tuple[in
                         if not isinstance(out_pair, tuple):
                             return _mlp_full_fallback(attn_out, res_full)
                         m0, d1, res_h0, res_h1 = _mlp_two_wave(
-                            out_pair[0], out_pair[1], res_full[:half], res_full[half:]
+                            out_pair[0], out_pair[1], res_full[:h0], res_full[h0:]
                         )
                         return _finish_or_carry(m0, d1, res_h0, res_h1)
                     return _orig_fwd(hidden_states, residual, positions, **kwargs)

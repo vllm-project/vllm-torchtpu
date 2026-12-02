@@ -566,3 +566,25 @@ def test_wrap_gdn_raw_qkvz_and_3d_routing(monkeypatch):
     assert mod._wrap_gdn_output_proj(gp, min_rows=128)
     gp.forward(torch.zeros((256, 256), dtype=torch.bfloat16))
     assert gp.eager_calls == [256]
+
+
+def test_split_half_rows_preserves_256_alignment_and_row_offset():
+    assert mod._split_half_rows(256) == (128, 128)
+    assert mod._split_half_rows(512) == (256, 256)
+    assert mod._split_half_rows(768) == (512, 256)
+    assert mod._split_half_rows(3328) == (1536, 1792)
+    assert mod._split_half_rows(16384) == (8192, 8192)
+    assert mod._split_half_rows(16640) == (8192, 8448)
+    assert mod._split_half_rows(19200) == (9728, 9472)
+    for m in range(256, 20481, 256):
+        h0, h1 = mod._split_half_rows(m)
+        assert h0 + h1 == m
+        assert h0 > 0 and h1 > 0
+        assert abs(h0 - h1) <= 256
+        for width, bpe in ((5120, 18), (8704, 10), (3072, 10), (3072, 14)):
+            bm0 = mod._pick_bm(h0, width, bpe)
+            bm1 = mod._pick_bm(h1, width, bpe)
+            assert mod._use_1d_scale(bm0) and mod._use_1d_scale(bm1)
+            assert h0 % bm1 == 0
+            if m >= 512:
+                assert bm0 >= 256 and bm1 >= 256

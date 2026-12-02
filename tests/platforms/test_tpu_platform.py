@@ -1030,13 +1030,29 @@ class TestTpuPlatform:
 
         assert paddings == list(range(5120, 11265, 1024))
 
-    @pytest.mark.parametrize("budget", [256, 2048, 8192, 16384, 65536])
+    @pytest.mark.parametrize("budget", [256, 2048, 8192, 16384, 16640, 19200, 65536])
     def test_linear_token_buckets_are_capped(self, budget):
         for longest_pass in range(16, 4 * budget, max(1, budget // 61)):
             paddings = tpu_platform._get_linear_token_paddings(budget, longest_pass)
 
             assert len(paddings) <= tpu_platform._MAX_LINEAR_BUCKETS
             assert all(budget // 4 < p <= budget for p in paddings)
+            if budget >= 4096:
+                assert all(p % 256 == 0 for p in paddings)
+
+    @pytest.mark.parametrize(
+        ("budget", "expected"),
+        [
+            (16640, [4608, 6912, 9216, 11520, 13824, 16128]),
+            (19200, [6912, 9216, 11520, 13824, 16128, 18432]),
+        ],
+    )
+    def test_linear_token_buckets_256_aligned_for_mamba_block_budgets(
+        self, budget, expected
+    ):
+        paddings = tpu_platform._get_linear_token_paddings(budget, 262144 + 128)
+        assert paddings == expected
+        assert all(p % 256 == 0 for p in paddings)
 
     @pytest.mark.parametrize(
         ("is_hybrid", "pool_env", "expect_error"),

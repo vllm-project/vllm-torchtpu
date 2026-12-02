@@ -1675,7 +1675,15 @@ def _get_linear_token_paddings(max_token_size: int, longest_pass: int) -> list[i
     row, so padding it to the next power of two wastes up to half of it.
     At most _MAX_LINEAR_BUCKETS of them: the step is the smallest multiple
     of budget/32 that keeps within the cap."""
-    base = max(16, -(-max_token_size // _LINEAR_BUCKET_STEPS_PER_BUDGET // 16) * 16)
+    # Align large-budget linear steps to 256 rows so every emitted bucket stays
+    # divisible by 256 (each half divisible by 128 for 1-D FP8 quant scales and
+    # K2-v2 split-M async AllReduce), e.g. mnbt=16640 or 19200. Power-of-two
+    # budgets >= 8192 already have budget/32 divisible by 256, so they keep
+    # identical buckets.
+    align = 256 if max_token_size >= 4096 else 16
+    base = max(
+        align, -(-max_token_size // _LINEAR_BUCKET_STEPS_PER_BUDGET // align) * align
+    )
     floor = max_token_size // _LINEAR_BUCKETS_FROM_BUDGET_FRACTION
     step = base
     while True:
