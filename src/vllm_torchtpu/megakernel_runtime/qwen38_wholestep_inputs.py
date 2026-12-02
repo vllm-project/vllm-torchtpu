@@ -128,12 +128,15 @@ def _layer_batched_tables(pool, tables, slots, live, ctx, n_req, nreq, pages_per
     ids = ring_ids
     ids = jnp.pad(ids, ((0, 0), (0, nreq - ids.shape[1])))
     ids = jnp.where(live[None], ids, 0).reshape(-1)
-    read = (read_ring_and_tags_concurrent if envs.VLLM_TPU_MK_WHOLE_RING_READ_CONCURRENT
-            else read_ring_and_tags)
-    raw = read(pool, ids, RING_ROWS * IDX_DIM, RING_ROWS * 2)
-    ring = raw[0].reshape(len(tables), nreq, RING_ROWS, IDX_DIM)
-    ring = jnp.where((ctx > 0)[None, :, None, None], ring, 0).astype(jnp.bfloat16)
-    return mtab, cktab, ring.reshape(-1, RING_ROWS, IDX_DIM), raw
+    if envs.VLLM_TPU_MK_WHOLE_RING_READ_CONCURRENT:  # zeroed in the reader
+        ring, tags = read_ring_and_tags_concurrent(
+            pool, ids, RING_ROWS * IDX_DIM, RING_ROWS * 2, context=ctx
+        )
+    else:
+        ring, tags = read_ring_and_tags(pool, ids, RING_ROWS * IDX_DIM, RING_ROWS * 2)
+        ring = ring.reshape(len(tables), nreq, RING_ROWS, IDX_DIM)
+        ring = jnp.where((ctx > 0)[None, :, None, None], ring, 0).astype(jnp.bfloat16)
+    return mtab, cktab, ring.reshape(-1, RING_ROWS, IDX_DIM), tags
 
 
 def qsa_step_inputs(
@@ -170,7 +173,7 @@ def qsa_step_inputs(
     caller shares one stack among several calls (batched inputs only).
     `rope_rows` (not a kernel input): `trig[positions]` padded to M rows, `qsa_rope`
     before its widening, for the cache writer's key rope.
-    `ring_raw` (not a kernel input): the `(ring, tags)` rows read for `qsa_ring`, as
+    `ring_tags` (not a kernel input): the tags read with `qsa_ring`'s rows, as
     `read_ring_and_tags` returns them, `[layers * nreq, ...]`; idle requests read the
     null page.
     """
@@ -192,7 +195,7 @@ def qsa_step_inputs(
     # mapping.
     lp = pool.shape[1] // 128
     if envs.VLLM_TPU_MK_WHOLE_BATCHED_INPUTS:
-        mtab, cktab, ring, ring_raw = _layer_batched_tables(
+        mtab, cktab, ring, ring_tags = _layer_batched_tables(
             pool, tables, slots, live, ctx, n_req, nreq, pages_per_seq, n_ck, lp, ring_ids
         )
         if not layer_major_tables:
@@ -227,7 +230,7 @@ def qsa_step_inputs(
             rings.append(jnp.where((ctx > 0)[:, None, None], ring, 0).astype(jnp.bfloat16))
         stack = jnp.stack if layer_major_tables else jnp.concatenate
         mtab, cktab, ring = stack(mtab), stack(cktab), jnp.concatenate(rings)
-        ring_raw = tuple(jnp.concatenate(x) for x in zip(*raws, strict=True))
+        ring_tags = jnp.concatenate([tags for _, tags in raws])
 
     if manager_pages:
         cktab = manager_page_table(cktab, manager_pages, lp, carrier_pages_per_block(pool))
@@ -252,6 +255,6 @@ def qsa_step_inputs(
         "qsa_rope": rope,  # the M rows' then the requests' groups' (`rope_rows`)
         "qsa_ctx": ctx,
         "qsa_ring": ring,
-        "ring_raw": ring_raw,
+        "ring_tags": ring_tags,
         "rope_rows": rope_rows[:M],
     }

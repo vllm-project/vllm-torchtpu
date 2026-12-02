@@ -367,17 +367,33 @@ def fused_layer_write(
 
 
 def read_ring_and_tags_concurrent(
-    pool: jax.Array, ids: jax.Array, ring_elements: int, tag_elements: int
+    pool: jax.Array,
+    ids: jax.Array,
+    ring_elements: int,
+    tag_elements: int,
+    context: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array]:
-    """``qsa_state.read_ring_and_tags`` with every request's DMA in flight."""
+    """``qsa_state.read_ring_and_tags`` with every request's DMA in flight.
+
+    ``context`` (int32 ``[n]``, ``n`` dividing ``len(ids)``): read id ``i``'s ring
+    rows as zeros unless ``context[i % n] > 0`` (a request with no history yet; the
+    tags are read as they are).
+    """
     count = len(ids)
     ring_tokens, ring_rows = region_rows(pool, ring_elements, jnp.bfloat16)
     tag_tokens, tag_rows = region_rows(pool, tag_elements, jnp.int32)
     tokens = ring_tokens + tag_tokens
     payload = tuple(pool.shape[2:])
     lanes = pool.shape[-1]
+    scalars = (ids.astype(jnp.int32),)
+    if context is not None:
+        assert count % len(context) == 0, (count, len(context))
+        scalars += (context.astype(jnp.int32),)
 
-    def kernel(indices, source, ring_out, tags_out, staged, semaphore):
+    def kernel(indices, *refs):
+        ctx = refs[0] if context is not None else None
+        source, ring_out, tags_out, staged, semaphore = refs[len(scalars) - 1 :]
+
         def copy(lane):
             return pltpu.make_async_copy(
                 source.at[jnp.maximum(indices[lane], 0), pl.ds(0, tokens)],
@@ -396,11 +412,16 @@ def read_ring_and_tags_concurrent(
             tags_out[lane] = typed_ldst.load_typed(
                 staged.at[lane, pl.ds(ring_tokens, tag_tokens)], view_dtype=jnp.int32
             )
+            if ctx is not None:
+
+                @pl.when(ctx[lane % len(context)] <= 0)
+                def _(lane=lane):
+                    ring_out[lane] = jnp.zeros((ring_rows, lanes), jnp.bfloat16)
 
     ring, tags = pl.pallas_call(
         kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=1,
+            num_scalar_prefetch=len(scalars),
             grid=(1,),
             in_specs=[pl.BlockSpec(memory_space=pltpu.HBM)],
             out_specs=[
@@ -417,7 +438,7 @@ def read_ring_and_tags_concurrent(
             jax.ShapeDtypeStruct((count, tag_rows, lanes), jnp.int32),
         ],
         name="qwen4_exp_ring_tags_concurrent_read",
-    )(ids.astype(jnp.int32), pool)
+    )(*scalars, pool)
     return (
         ring.reshape(count, -1)[:, :ring_elements],
         tags.reshape(count, -1)[:, :tag_elements],

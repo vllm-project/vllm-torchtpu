@@ -571,7 +571,7 @@ def build_wholestep_call(
             manager_pages=KEY_MP,
             ring_ids=all_ring_ids(tables_flat, context)[lo:hi],
         )
-        return tuple(d[n] for n in names) + (d["ring_raw"][1], d["rope_rows"])
+        return tuple(d[n] for n in names) + (d["ring_tags"], d["rope_rows"])
 
     # Kernel extras, then the ring tags and rope rows the cache writer reuses. Its ring
     # rows are the kernel's own `qsa_ring` operand (an HBM input the kernel only reads):

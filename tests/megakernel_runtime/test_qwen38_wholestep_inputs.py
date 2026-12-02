@@ -242,8 +242,9 @@ def test_layer_batched_inputs_match_the_per_layer_loop(layer_major, monkeypatch)
 @pytest.mark.parametrize("n_req,nreq", [(3, 4), (16, 16)])
 def test_concurrent_ring_read_is_the_batched_read(n_req, nreq, monkeypatch):
     """VLLM_TPU_MK_WHOLE_RING_READ_CONCURRENT: the batched inputs read the same ring and
-    tag rows with every DMA in flight (CPU, Pallas interpret): idle and fresh requests,
-    a partly filled bucket, 12 layers."""
+    tag rows with every DMA in flight, the rows of requests without context zeroed in
+    the reader (CPU, Pallas interpret): idle and fresh requests, a partly filled bucket,
+    12 layers."""
     from jax.experimental import pallas as pl
     from jax.experimental.pallas import tpu as pltpu
 
@@ -276,8 +277,12 @@ def test_concurrent_ring_read_is_the_batched_read(n_req, nreq, monkeypatch):
     for flag in (False, True):
         monkeypatch.setattr(envs, "VLLM_TPU_MK_WHOLE_RING_READ_CONCURRENT", flag)
         d = qsa_step_inputs(*args, **kw)
-        outs[flag] = (d["qsa_ring"], *d["ring_raw"])
+        outs[flag] = (d["qsa_ring"], d["ring_tags"])
     assert np.asarray(outs[False][1]).any(), "nothing read"
+    fresh = np.tile(np.pad(np.asarray(context), (0, max(0, nreq - n_req)))[:nreq] == 0, L)
+    assert fresh.any() and (~fresh).any()
+    ring = np.asarray(outs[True][0]).reshape(L * nreq, -1)
+    assert not ring[fresh].any() and ring[~fresh].any()
     for a, b in zip(outs[False], outs[True], strict=True):
         np.testing.assert_array_equal(np.asarray(a).view(np.uint8),
                                       np.asarray(b).view(np.uint8))
