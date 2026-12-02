@@ -144,7 +144,7 @@ def _describe_leg(vllm_config: VllmConfig) -> tuple[str, int, str]:
 
 def _apply_prefix_match_unit(vllm_config: VllmConfig, calibrated: bool) -> None:
     # Only a prefill (kv_producer) leg: its prefix hits can then land on any
-    # 128-token boundary inside its large blocks (2176 tokens on the
+    # 128-token boundary inside its large blocks (2304 tokens on the
     # validation entries' prefill legs). A decode leg and a mixed engine keep
     # vLLM's default.
     kv_cfg = vllm_config.kv_transfer_config

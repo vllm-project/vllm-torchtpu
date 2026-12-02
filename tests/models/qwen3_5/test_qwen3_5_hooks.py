@@ -27,6 +27,7 @@ from vllm.model_executor.models.config import (
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 from tests.models.qwen3_5 import validation_entries as entries
+from tests.models.qwen3_5.gdn_block_size import platform_block_size
 from vllm_torchtpu import tpu_info
 from vllm_torchtpu.models.qwen3_5 import hooks, settings
 from vllm_torchtpu.models.qwen3_5.hooks import TPUQwen35MoeConfig
@@ -331,7 +332,7 @@ def _measured_prefill_leg(**overrides) -> SimpleNamespace:
         pp=8,
         max_num_seqs=32,
         attention_backend="CUSTOM",
-        block_size=2176,
+        block_size=2304,
     )
     leg.update(overrides)
     return _vllm_config(**leg)
@@ -433,79 +434,6 @@ def test_another_backend_prefill_leg_keeps_mains_prefix_match_unit():
     assert _run_hook(cfg).cache_config.prefix_match_unit is None
 
 
-# Qwen3.5-397B-A17B's attention and GDN geometry (its config.json).
-GEOMETRY = dict(
-    num_key_value_heads=2,
-    head_dim=256,
-    linear_num_key_heads=16,
-    linear_num_value_heads=64,
-    linear_key_head_dim=128,
-    linear_value_head_dim=128,
-    linear_conv_kernel_dim=4,
-)
-
-
-def _platform_block_size(tp, attention_backend, block_size, ssm_dtype) -> int:
-    """The KV cache block size the TPU platform derives for a Qwen3.5-397B-A17B
-    prefill leg (tpu_block_size_utils), with the real attention backends and
-    vLLM's Qwen3.5 state shapes: fp8 KV cache, one MTP token, no PCP or DCP."""
-    from unittest.mock import MagicMock, patch
-
-    import torch
-    from vllm.config import CacheConfig, ModelConfig, VllmConfig
-    from vllm.model_executor.models import ModelRegistry
-    from vllm.v1.kv_cache_layout import KVCacheLayout
-
-    from vllm_torchtpu.layers.adapter import attention
-    from vllm_torchtpu.platforms.tpu_block_size_utils import (
-        _derive_tpu_block_slot_config,
-    )
-
-    cfg = MagicMock(spec=VllmConfig)
-    model = cfg.model_config = MagicMock(spec=ModelConfig)
-    model.dtype = torch.bfloat16
-    model.is_hybrid = True
-    model.architecture = QWEN35
-    model.max_model_len = 262144
-    model.hf_text_config = SimpleNamespace(**GEOMETRY)
-    model.get_num_kv_heads.side_effect = lambda parallel: max(
-        1, GEOMETRY["num_key_value_heads"] // parallel.tensor_parallel_size
-    )
-    model.get_head_size.return_value = GEOMETRY["head_dim"]
-    cache = cfg.cache_config = MagicMock(spec=CacheConfig)
-    cache.block_size = 16 if block_size is None else block_size
-    cache.user_specified_block_size = block_size is not None
-    cache.cache_dtype = "fp8"
-    cache.mamba_cache_dtype = "auto"
-    cache.mamba_ssm_cache_dtype = ssm_dtype
-    cache.mamba_cache_mode = "align"
-    cache.get_resolved_kv_cache_layout.return_value = KVCacheLayout.LBNHC
-    parallel = cfg.parallel_config = MagicMock()
-    parallel.tensor_parallel_size = tp
-    parallel.prefill_context_parallel_size = 1
-    parallel.decode_context_parallel_size = 1
-    parallel.pipeline_parallel_size = max(1, 8 // tp)
-    cfg.scheduler_config = SimpleNamespace(max_num_seqs=32)
-    cfg.speculative_config = SimpleNamespace(num_speculative_tokens=1)
-    backend = (
-        attention.PallasBatchedRPAAttentionBackend
-        if attention_backend == "CUSTOM"
-        else attention.PallasAttentionBackend
-    )
-    model_cls, _ = ModelRegistry.resolve_model_cls([QWEN35], model_config=model)
-    with (
-        patch(
-            "vllm.model_executor.models.ModelRegistry.resolve_model_cls",
-            return_value=(model_cls, QWEN35),
-        ),
-        patch.object(attention, "get_current_vllm_config", return_value=cfg),
-    ):
-        derivation = _derive_tpu_block_slot_config(
-            cfg, backend, input_block_size=cache.block_size
-        )
-    return int(derivation["final_block_size"])
-
-
 # The default backend's unrounded TP4 and TP8 blocks, as the hook's docstring
 # gives them (float32 SSM state is the checkpoint's own, via vLLM's Qwen3.5
 # hook).
@@ -526,7 +454,12 @@ def test_the_unit_is_set_only_where_the_platform_block_is_a_multiple_of_128(
                 leg = _measured_prefill_leg(
                     tp=tp, pp=8 // tp, attention_backend=backend, block_size=block_size
                 )
-                block = _platform_block_size(tp, backend, block_size, ssm_dtype)
+                block = platform_block_size(
+                    tp=tp,
+                    attention_backend=backend,
+                    block_size=block_size,
+                    ssm_dtype=ssm_dtype,
+                )
                 if _run_hook(leg).cache_config.prefix_match_unit == 128:
                     assert block % 128 == 0, (backend, tp, block_size, block)
                     set_on.add((backend, tp))

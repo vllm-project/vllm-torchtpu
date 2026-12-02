@@ -15,12 +15,14 @@
 
 from __future__ import annotations
 
+import json
 import pathlib
 import re
 
 import pytest
 
 from tests.models.qwen3_5 import validation_entries as entries
+from tests.models.qwen3_5.gdn_block_size import platform_block_size
 from vllm_torchtpu import envs
 from vllm_torchtpu.models.qwen3_5 import settings
 
@@ -251,3 +253,56 @@ def test_gate_entry_is_well_formed(path):
     assert entry["suite"]["mtp_acceptance_length"] == "real"
     override = entry["legs"]["decode"]["serve_args_override"]["--speculative-config"]
     assert "synthetic" not in override
+
+
+# The GDN state on this tree (README.md, "Record tree and main: the GDN
+# state"): one block holds a request's whole state, the conv state is float32,
+# and the SSM state is the declared dtype, the checkpoint's float32 unless
+# --mamba-ssm-cache-dtype asks for the bf16 state the record tree stored.
+
+
+def _arg(args: list[str], flag: str) -> str:
+    assert args.count(flag) == 1, flag
+    return args[args.index(flag) + 1]
+
+
+@pytest.mark.parametrize("path", POINTS, ids=lambda p: p.stem)
+def test_every_point_leg_stores_the_record_trees_bf16_ssm_state(path):
+    for leg in entries.point(path)["legs"].values():
+        assert _arg(leg["serve_args"], "--mamba-ssm-cache-dtype") == "bfloat16"
+
+
+@pytest.mark.parametrize("path", POINTS, ids=lambda p: p.stem)
+def test_prefill_leg_passes_the_block_size_this_tree_runs(path):
+    """Each prefill leg passes 2304 tokens with the bf16 SSM state: the GDN
+    state's own size, which the platform keeps. The record's 2176 would be
+    raised to it at startup, and to 4352 with the float32 SSM state."""
+    args = entries.point(path)["legs"]["prefill"]["serve_args"]
+    assert _arg(args, "--mamba-ssm-cache-dtype") == "bfloat16"
+    assert _arg(args, "--block-size") == "2304"
+    leg = dict(
+        tp=int(_arg(args, "--tensor-parallel-size")),
+        attention_backend=_arg(args, "--attention-backend"),
+        kv_cache_dtype=_arg(args, "--kv-cache-dtype"),
+        num_speculative_tokens=json.loads(_arg(args, "--speculative-config"))[
+            "num_speculative_tokens"
+        ],
+    )
+    assert platform_block_size(**leg, block_size=2304, ssm_dtype="bfloat16") == 2304
+    assert platform_block_size(**leg, block_size=2176, ssm_dtype="bfloat16") == 2304
+    assert platform_block_size(**leg, block_size=2176, ssm_dtype="float32") == 4352
+
+
+@pytest.mark.parametrize("path", GATES, ids=lambda p: p.stem)
+def test_gates_run_the_bf16_ssm_state_as_a_trade_off(path):
+    """tradeoffs_on runs the points' bf16 SSM state; tradeoffs_off sets main's
+    default back, over a flag every base leg passes once."""
+    entry = _load(path)
+    overrides = entry["arm_serve_args_override"]
+    assert set(overrides) == set(entry["arms"])
+    assert overrides["tradeoffs_on"] == {"--mamba-ssm-cache-dtype": "bfloat16"}
+    assert overrides["tradeoffs_off"] == {"--mamba-ssm-cache-dtype": "auto"}
+    base = entries.point(entries.point_path(entry["base_point"]))
+    for arm in overrides.values():
+        for leg in base["legs"].values():
+            entries.override_serve_args(leg["serve_args"], arm)

@@ -79,7 +79,9 @@ legs:
       - "{\"backend\":\"vllm_torchtpu.compilation.tpu_compiler.TpuCompilerAdaptor\",\"compile_sizes\":[2176, 4352, 6528, 8192],\"inductor_compile_config\":{\"enable_auto_functionalized_v2\":false,\"size_asserts\":false,\"alignment_asserts\":false,\"scalar_asserts\":false}}"
       - "--enable-prefix-caching"
       - "--block-size"
-      - "2176"
+      - "2304"
+      - "--mamba-ssm-cache-dtype"
+      - "bfloat16"
       - "--disable-sliding-window"
       - "--tensor-parallel-size"
       - "1"
@@ -180,6 +182,8 @@ legs:
       - "vllm_torchtpu.core.prefix_aware_scheduler.PrefixAwareScheduler"
       - "--block-size"
       - "640"
+      - "--mamba-ssm-cache-dtype"
+      - "bfloat16"
       # The KV cache size the record tree's config hook set on this leg; the
       # record run passed no flag (README.md).
       - "--kv-cache-memory-bytes"
