@@ -89,6 +89,13 @@ VARIANTS = {
     # probe (same bits): table-row copies on DMA queue 1
     "pairrowsq1": {"K16": K16, "OPT": "pair+rows", "RQ": 1},
     "pairrowsw4q1": {"K16": K16, "OPT": "pair+rows", "SPAN": "w4", "RQ": 1},
+    # rows copied N groups ahead (default 2)
+    "pairrowsa4": {"K16": K16, "OPT": "pair+rows", "AHEAD": 4},
+    "pairrowsa6": {"K16": K16, "OPT": "pair+rows", "AHEAD": 6},
+    "pairrowsa10": {"K16": K16, "OPT": "pair+rows", "AHEAD": 10},
+    # probes (wrong output): no table rows at all; and also no compute
+    "pairnorows": {"K16": K16, "OPT": "pair+rows", "NOROWS": 1},
+    "pairnorowsnop": {"K16": K16 + "+nop", "OPT": "pair+rows", "NOROWS": 1},
 }
 
 
@@ -193,6 +200,8 @@ def run_variant(name, ops, args):
     os.environ[msa_attention_lse.K16_ENV] = v["K16"]
     os.environ[msa_attention_lse.DECODE_ROW_SPAN_ENV] = str(v.get("SPAN", 0))
     os.environ["TPU_MINIMAX_M3_MSA_PROBE_ROWS_QUEUE"] = str(v.get("RQ", 0))
+    os.environ["TPU_MINIMAX_M3_MSA_DECODE_ROWS_AHEAD"] = str(v.get("AHEAD", 2))
+    os.environ["TPU_MINIMAX_M3_MSA_PROBE_NOROWS"] = str(v.get("NOROWS", 0))
     os.environ[msa_attention_lse.DECODE_DIRECT_PAGES_ENV] = "1" if v.get("DIRECT") else "0"
     if v["OPT"]:
         os.environ[msa_attention_lse.DECODE_OPT_ENV] = v["OPT"]
@@ -237,7 +246,7 @@ def main():
                 line[name + "_compile_s"] = round(cs, 1)
                 if name == "base":
                     ref = res
-                if "nop" in name:
+                if "nop" in name or "norows" in name:
                     continue
                 results[name] = res
                 # vs base; a "span" variant also vs its variant without it
@@ -257,7 +266,8 @@ def main():
             if isinstance(line.get("base"), float):
                 for name in ("pair", "pairrows", "span", "pairrowsspan", "direct",
                              "pairdirect", "pairrowsdirect", "pairrowsw4", "pairrowsw8",
-                             "pairrowsw2", "w4", "pairrowsq1", "pairrowsw4q1"):
+                             "pairrowsw2", "w4", "pairrowsq1", "pairrowsw4q1",
+                             "pairrowsa4", "pairrowsa6", "pairrowsa10"):
                     if isinstance(line.get(name), float):
                         line[name + "_save_ms_x60"] = round(
                             (line["base"] - line[name]) * 60 / 1000, 3

@@ -2068,13 +2068,16 @@ def _pair_loop(
 
     if rows is not None:
         copy_rows, wait_rows, row_page, window_ref, row_slots = rows
-        assert row_slots >= 4, row_slots  # slot g + 2 is free once g starts
+        ahead = decode_rows_ahead()  # groups whose rows are in flight
+        # slot g + ahead is free once g starts (it held g + ahead - row_slots)
+        assert row_slots >= max(4, ahead), (row_slots, ahead)
+    no_rows = rows is not None and _probe_norows()
 
     def start(group_id):
         slot = group_id % ring
         base = msa_attention._slot(work_meta_ref[group_id], pages_per_step, 0)
         kv_head = group_head(group_id)
-        if rows is not None:
+        if rows is not None and not no_rows:
             row_slot = group_id % row_slots
             fits = window_ref[2 * row_slot] != 0
             row_start = window_ref[2 * row_slot + 1]
@@ -2082,7 +2085,9 @@ def _pair_loop(
 
         def one(g, queue=0):
             key = work_page_ref[base + g]
-            if direct_pages:  # `page_table_ref`: the union's physical pages
+            if no_rows:  # probe: no table lookup, wrong pages
+                page = jnp.clip(key, 0, kv_hbm_ref.shape[0] - 1)
+            elif direct_pages:  # `page_table_ref`: the union's physical pages
                 page = page_table_ref[base + g]
             elif rows is None:
                 page = page_table_lib.load(page_table_ref, key)
@@ -2105,10 +2110,11 @@ def _pair_loop(
             return carry
 
         jax.lax.fori_loop(count - count % _START_UNROLL, count, start1, 0)
-        if rows is not None:
-            # Slot (g + 2) % row_slots last held group g - 2's rows (started).
-            pl.when(group_id + 2 < num_groups)(
-                functools.partial(copy_rows, group_id + 2)
+        if rows is not None and not no_rows:
+            # Slot (g + ahead) % row_slots last held group g + ahead -
+            # row_slots's rows (started).
+            pl.when(group_id + ahead < num_groups)(
+                functools.partial(copy_rows, group_id + ahead)
             )
 
     def start_if(group_id):
@@ -2127,8 +2133,8 @@ def _pair_loop(
 
     @pl.when(lo == 0)
     def _first():
-        if rows is not None:
-            for d in range(2):
+        if rows is not None and not no_rows:
+            for d in range(ahead):
                 pl.when(d < num_groups)(functools.partial(copy_rows, d))
         start_if(0)
         start_if(1)
@@ -2367,7 +2373,7 @@ def _attention_call(
         and not packed_short
         and not direct_pages
     )
-    row_slots = ring
+    row_slots = max(ring, decode_rows_ahead() + 2) if pair else ring
     if table_rows and rows_short:
         page_table = jnp.pad(page_table, (0, _TABLE_ROW - rows_short))
     # Page buffers: a ring of groups, or (page cache) one flat array of
@@ -3250,6 +3256,24 @@ def _trace_scope(name: str):
     if os.environ.get("TPU_MINIMAX_M3_MSA_PROBE_TRACE", "0") == "1":
         return jax.named_scope(name)
     return contextlib.nullcontext()
+
+
+DECODE_ROWS_AHEAD_ENV = "TPU_MINIMAX_M3_MSA_DECODE_ROWS_AHEAD"
+
+
+def decode_rows_ahead() -> int:
+    """`TPU_MINIMAX_M3_MSA_DECODE_ROWS_AHEAD` (read when the kernel is traced;
+    default 2 = unchanged): ``pair+rows`` calls copy a group's table rows
+    this many groups before the group starts its page copies (`_pair_loop`;
+    the row ring grows to ``ahead + 2`` slots). Same bits."""
+    return max(2, int(os.environ.get(DECODE_ROWS_AHEAD_ENV, "2") or 2))
+
+
+def _probe_norows() -> bool:
+    """Timing probe (bench only, WRONG output): TPU_MINIMAX_M3_MSA_PROBE_NOROWS=1
+    makes ``pair+rows`` calls copy page ``key`` with no table rows (no row
+    copies, no row waits)."""
+    return os.environ.get("TPU_MINIMAX_M3_MSA_PROBE_NOROWS", "0") == "1"
 
 
 def _rows_queue() -> int:
