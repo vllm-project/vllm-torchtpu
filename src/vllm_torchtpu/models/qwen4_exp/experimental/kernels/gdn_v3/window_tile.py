@@ -139,6 +139,7 @@ def supported(
         cfg.mode != config.GDNMode.BATCHED
         or cfg.window_size <= 1
         or cfg.is_kda
+        or cfg.is_window_log
         or plan is None
         or cfg.kq_head_dim != lanes
         or cfg.v_head_dim != lanes

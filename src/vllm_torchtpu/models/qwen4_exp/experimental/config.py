@@ -632,6 +632,9 @@ def validate_config(cfg):
         )
     if cfg.speculative_config is not None:
         validate_mtp_config(cfg)
+    validate_gdn_window_factored()
+    if envs.VLLM_TPU_GDN_WINDOW_LOG:
+        validate_gdn_window_log(cfg)
     if cfg.kv_transfer_config is not None:
         raise ValueError(
             "Qwen4Exp TPU takes no KV connector (no PD transfer, no KV offload)"
@@ -720,3 +723,56 @@ def validate_mtp_config(cfg):
         raise ValueError("Qwen4Exp TPU MTP currently requires data_parallel_size=1")
     if getattr(cfg.cache_config, "mamba_cache_mode", "none") not in ("none", "align"):
         raise ValueError("Qwen4Exp MTP requires mamba_cache_mode 'none' or 'align'")
+
+
+def validate_gdn_window_factored() -> None:
+    """VLLM_TPU_GDN_WINDOW_FACTORED runs on the GDN window log only."""
+    if envs.VLLM_TPU_GDN_WINDOW_FACTORED and not envs.VLLM_TPU_GDN_WINDOW_LOG:
+        raise ValueError(
+            "VLLM_TPU_GDN_WINDOW_FACTORED refused: it runs on the GDN window log "
+            "(VLLM_TPU_GDN_WINDOW_LOG=1)"
+        )
+
+
+def validate_gdn_window_log(cfg) -> None:
+    """Validate VLLM_TPU_GDN_WINDOW_LOG constraints (MTP decode without megakernel)."""
+    from vllm_torchtpu import (  # experimental-env-read: deployment config
+        envs as shared_envs,  # experimental-env-read: shared Raiden pool tags
+    )
+
+    transfer = getattr(cfg, "kv_transfer_config", None)
+    reasons = []
+    if num_speculative_tokens(cfg) < 1:
+        reasons.append("it logs MTP draft positions and needs a speculative config")
+    if (
+        transfer is not None
+        and getattr(transfer, "kv_connector", None) == "Qwen4ExpRaidenConnector"
+        and (
+            getattr(transfer, "kv_role", None) != "kv_consumer"
+            or not shared_envs.TPU_RAIDEN_POOL_TAGS_PER_LAYER  # experimental-env-read: shared Raiden pool tags  # noqa: E501
+            or cfg.parallel_config.tensor_parallel_size <= 1
+        )
+    ):
+        reasons.append(
+            "of a PD pair it runs only on the staged decode (a TP>1 kv_consumer "
+            "with TPU_RAIDEN_POOL_TAGS_PER_LAYER=1)"
+        )
+    if shared_envs.VLLM_TPU_MEGAKERNEL:
+        reasons.append(
+            "the megakernel reads read offsets as checkpoint indices and writes "
+            "full checkpoints"
+        )
+    p = cfg.parallel_config
+    if p.data_parallel_size > 1:
+        reasons.append(f"data parallel size {p.data_parallel_size} > 1")
+    if int(getattr(p, "prefill_context_parallel_size", 1) or 1) > 1:
+        reasons.append(
+            f"prefill context parallel size {p.prefill_context_parallel_size} > 1"
+        )
+    if (
+        transfer is not None
+        and getattr(transfer, "kv_connector", None) == "TPURaidenOffloadingConnector"
+    ):
+        reasons.append("host offload moves GDN checkpoint pages")
+    if reasons:
+        raise ValueError("VLLM_TPU_GDN_WINDOW_LOG refused: " + "; ".join(reasons))
