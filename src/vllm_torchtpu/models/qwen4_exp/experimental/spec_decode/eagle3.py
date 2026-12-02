@@ -2565,11 +2565,32 @@ class Eagle3Proposer(_SharedEagle3Proposer):
                     gather_indices,
                     num_rejected_out,
                 )
-            last_token_indices, next_token_ids, num_rejected_out = (
-                _async_draft_seed_eager(
-                    nt, num_draft, query_start_loc, num_reqs, overrides
+            if (
+                (not overrides or seed_override is not None)
+                and VLLM_TPU_FUSED_ASYNC_DRAFT_SEED
+                and nt.device.type == "tpu"
+            ):
+                # The seed alone as one compiled program (the served flags
+                # without VLLM_TPU_DRAFT_SEED_FUSED, e.g. c48). The tpu
+                # backend cannot trace CPU tensors: unit tests stay eager.
+                last_token_indices, next_token_ids, num_rejected_out = (
+                    _async_draft_seed_compiled(
+                        nt,
+                        num_draft,
+                        query_start_loc,
+                        self._device_constant(
+                            ("num_reqs", num_reqs),
+                            lambda: torch.tensor(num_reqs, dtype=torch.int64),
+                        ),
+                        seed_override,
+                    )
                 )
-            )
+            else:
+                last_token_indices, next_token_ids, num_rejected_out = (
+                    _async_draft_seed_eager(
+                        nt, num_draft, query_start_loc, num_reqs, overrides
+                    )
+                )
         elif device_seed is not None:
             # On-device prefill bootstrap: seed from the device sampled tokens
             # (no D2H). num_rejected stays 0 (num_rejected_tokens_np is None ->
