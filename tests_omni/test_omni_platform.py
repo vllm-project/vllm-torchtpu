@@ -1009,6 +1009,28 @@ def test_ltx2_split_rope_tables_reused_for_coords_views(ltx2, table_syncs, infer
         assert not torch.equal(fresh[0], stale[0])
 
 
+def _check_hardware_queries_do_not_initialize_tpu_runtime() -> None:
+    import torch
+    from torch.tpu import is_initialized
+
+    from vllm_torchtpu.omni.platform import OmniTpuPlatform
+
+    total_memory = OmniTpuPlatform.get_device_total_memory()
+    device_name = OmniTpuPlatform.get_device_name()
+    device_count = torch.accelerator.device_count()
+    assert total_memory > 0
+    assert isinstance(device_name, str) and device_name
+    assert device_count > 0
+    assert is_initialized() is False
+
+
+@pytest.mark.tpu_test
+def test_hardware_queries_do_not_initialize_tpu_runtime():
+    from tests.distributed.tpu_test_utils import run_in_isolated_process
+
+    run_in_isolated_process(_check_hardware_queries_do_not_initialize_tpu_runtime)
+
+
 def test_supports_talker_mtp_graph_capture_disabled():
     assert OmniTpuPlatform.supports_talker_mtp_graph_capture() is False
     assert OmniTpuPlatform().supports_talker_mtp_graph_capture() is False
