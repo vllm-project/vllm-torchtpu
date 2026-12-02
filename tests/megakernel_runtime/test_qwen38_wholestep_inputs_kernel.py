@@ -23,16 +23,17 @@ from vllm_torchtpu.megakernel_runtime.qwen38_wholestep_inputs import qsa_step_in
 
 
 @pytest.mark.parametrize(
-    "n_req,nreq,Bq,main_w,pps,layer_major",
+    "n_req,nreq,Bq,main_w,pps,layer_major,L",
     [
-        (16, 4, 4, 512, 512, True),  # served: one live request
-        (16, 4, 16, 512, 512, True),  # four
-        (16, 4, 8, 256, 512, False),  # a narrower main table than the cap: zero columns
-        (3, 4, 12, 512, 256, True),  # fewer runner requests than kernel rows; cropped
-        (16, 4, 20, 512, 512, True),  # more positions than kernel rows
+        (16, 4, 4, 512, 512, True, 12),  # served: one live request
+        (16, 4, 16, 512, 512, True, 12),  # four
+        (16, 4, 8, 256, 512, False, 12),  # a narrower main table than the cap: zero columns
+        (3, 4, 12, 512, 256, True, 12),  # fewer runner requests than kernel rows; cropped
+        (16, 4, 20, 512, 512, True, 12),  # more positions than kernel rows
+        (16, 4, 8, 512, 2048, True, 1),  # one layer (the L47 tail, the MTP draft)
     ],
 )
-def test_fused_inputs_are_the_batched_inputs(n_req, nreq, Bq, main_w, pps, layer_major,
+def test_fused_inputs_are_the_batched_inputs(n_req, nreq, Bq, main_w, pps, layer_major, L,
                                              monkeypatch):
     from jax.experimental import pallas as pl
     from jax.experimental.pallas import tpu as pltpu
@@ -49,7 +50,7 @@ def test_fused_inputs_are_the_batched_inputs(n_req, nreq, Bq, main_w, pps, layer
     monkeypatch.setattr(envs, "VLLM_TPU_MK_WHOLE_RING_READ_CONCURRENT", True, raising=False)
     rng = np.random.default_rng(n_req * 100 + Bq)
     pool = jnp.asarray(rng.normal(0, 1, (64, 512, 1, 4, 256)), jnp.float8_e4m3fn)
-    T, L, max_groups = 4, 12, 16384
+    T, max_groups = 4, 16384
     n_ck = max_groups // 32
     tables = [
         tuple(jnp.asarray(rng.integers(-1, 64, size=n_req * c), jnp.int32)
