@@ -227,7 +227,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         self._raiden_manager: RaidenOffloadingManager = self.manager
         self._fence_pending: dict[int, _ParkedStore] = {}
         options = read_options(RaidenOffloadingOptions, spec.extra_config)
-        self._max_async_load_reqs = options.max_async_loads
+        self._max_async_loads = options.max_async_loads
         self._host_tier_recency = options.host_tier_recency
 
     def build_connector_meta(
@@ -339,16 +339,24 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 self.on_new_request(request)
                 req_status = self._req_status.get(request.request_id)
             if req_status is not None:
-                req_status.num_locally_computed_tokens = num_computed_tokens
-                req_status.update_offload_keys()
-                req_status.update_num_hit_chunks(num_computed_tokens)
                 # This hook can be the step's first to touch the manager, so
                 # it opens schedule()'s step region, as upstream's hook does
                 # before its lookup.
                 self._acquire_step()
+                # Upstream's hook first: a request restarting at token 0
+                # offers every chunk again, and a request with transfers in
+                # flight waits for them.
+                for group_state in req_status.group_states:
+                    group_state.block_ids.clear()
+                    group_state.next_stored_chunk_idx = 0
+                if req_status.transfer_jobs:
+                    return None, False
+                req_status.num_locally_computed_tokens = num_computed_tokens
+                req_status.update_offload_keys()
+                req_status.update_num_hit_chunks(num_computed_tokens)
                 self._touch(req_status)
             return 0, False
-        max_loads = self._max_async_load_reqs
+        max_loads = self._max_async_loads
         if max_loads > 0:
             active_loads = sum(1 for js in self._jobs.values() if not js.is_store)
             if active_loads >= max_loads:
@@ -358,14 +366,8 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                     req_status = self._req_status.get(request.request_id)
                 if req_status is not None and not req_status.transfer_jobs:
                     req_status.update_offload_keys()
-                    orig_local = req_status.num_locally_computed_tokens
-                    orig_partial = req_status.partial_tail_boundary
                     self._acquire_step()
-                    try:
-                        probe_hit = self._quiet_lookup(req_status, num_computed_tokens)
-                    finally:
-                        req_status.num_locally_computed_tokens = orig_local
-                        req_status.partial_tail_boundary = orig_partial
+                    probe_hit = self._quiet_lookup(req_status, num_computed_tokens)
                     if probe_hit is None or probe_hit > 0:
                         return None, False
         num_hit_tokens, load_async = super().get_num_new_matched_tokens(
@@ -523,7 +525,11 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
 
     def _quiet_lookup(self, req_status: Any, base_tokens: int) -> int | None:
         """Probe ``self._lookup(req_status)`` starting from ``base_tokens``
-        without emitting duplicate lookup events."""
+        without emitting duplicate lookup events. The lookup state the probe
+        moves (the locally computed tokens and the partial-tail boundary) and
+        the tracker's recorders are restored afterwards, also on an error."""
+        orig_local = req_status.num_locally_computed_tokens
+        orig_boundary = req_status.partial_tail_boundary
         req_status.num_locally_computed_tokens = base_tokens
         # vLLM's OffloadingConnectorScheduler.__init__ builds the tracker.
         tracker = self._events_tracker
@@ -536,6 +542,8 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         finally:
             tracker.record_lookup = orig_record
             tracker.record_partial_lookup = orig_partial
+            req_status.num_locally_computed_tokens = orig_local
+            req_status.partial_tail_boundary = orig_boundary
 
 
 class TPURaidenOffloadingConnector(OffloadingConnector):

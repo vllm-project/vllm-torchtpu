@@ -1555,7 +1555,7 @@ class TestSchedulerUpstreamContract(unittest.TestCase):
         )
         sched._jobs = {}
         sched._req_status = {}
-        sched._max_async_load_reqs = 0
+        sched._max_async_loads = 0
         if recency:
             sched._host_tier_recency = True
         sched._touch = MagicMock()
@@ -1918,7 +1918,7 @@ class TestOffloadConnectorOptions(unittest.TestCase):
         sched._jobs = {9: SimpleNamespace(is_store=False)}
         req_status = MagicMock(transfer_jobs=set(), partial_tail_boundary=None)
         sched._req_status = {"r1": req_status}
-        sched._max_async_load_reqs = cap
+        sched._max_async_loads = cap
         sched._touch = MagicMock()
         sched._quiet_lookup = probe or MagicMock(return_value=8)
         req = SimpleNamespace(request_id="r1")
@@ -1952,8 +1952,8 @@ class TestOffloadConnectorOptions(unittest.TestCase):
             recency = TPURaidenOffloadingScheduler(
                 SimpleNamespace(extra_config={"host_tier_recency": True}), None, None
             )
-        self.assertEqual(unset._max_async_load_reqs, 0)
-        self.assertEqual(capped._max_async_load_reqs, 16)
+        self.assertEqual(unset._max_async_loads, 0)
+        self.assertEqual(capped._max_async_loads, 16)
         self.assertIs(unset._host_tier_recency, False)
         self.assertIs(recency._host_tier_recency, True)
 
@@ -2011,7 +2011,7 @@ class TestOffloadConnectorOptions(unittest.TestCase):
         )
         # One host-tier load is in flight, at a cap of one.
         sched._jobs = {9: SimpleNamespace(is_store=False)}
-        sched._max_async_load_reqs = 1
+        sched._max_async_loads = 1
         sched._req_status = {
             req_id: MagicMock(transfer_jobs=set(), partial_tail_boundary=None)
             for req_id in ("mid", "capped")
@@ -4922,7 +4922,64 @@ class TestDenseDpIndex(unittest.TestCase):
         self.assertEqual(job_name, "vllm-offload-engine-dp2")
 
 
-class TestPartialTailLookupWithRecency(unittest.TestCase):
+class TestQuietLookup(unittest.TestCase):
+    """_quiet_lookup runs the lookup from a given base without lookup events,
+    and puts back what it moved, also when the lookup raises."""
+
+    def _sched(self, lookup):
+        from vllm_torchtpu.offload.raiden_connector import TPURaidenOffloadingScheduler
+
+        sched = object.__new__(TPURaidenOffloadingScheduler)
+        recorded: list = []
+        sched._events_tracker = SimpleNamespace(
+            record_lookup=lambda *a, **kw: recorded.append(("lookup", a)),
+            record_partial_lookup=lambda *a, **kw: recorded.append(("partial", a)),
+        )
+        sched._lookup = lookup
+        return sched, recorded
+
+    def test_the_probe_is_quiet_and_restores_the_lookup_state(self):
+        seen: list[int] = []
+
+        def lookup(req_status):
+            seen.append(req_status.num_locally_computed_tokens)
+            sched._events_tracker.record_lookup("k")
+            sched._events_tracker.record_partial_lookup("k")
+            req_status.partial_tail_boundary = 10
+            return 2
+
+        sched, recorded = self._sched(lookup)
+        status = SimpleNamespace(
+            num_locally_computed_tokens=12, partial_tail_boundary=None
+        )
+        self.assertEqual(sched._quiet_lookup(status, 8), 2)
+        self.assertEqual(seen, [8])
+        self.assertEqual(recorded, [])
+        self.assertEqual(status.num_locally_computed_tokens, 12)
+        self.assertIsNone(status.partial_tail_boundary)
+        # The recorders are back: a later lookup records again.
+        sched._events_tracker.record_lookup("k2")
+        self.assertEqual(recorded, [("lookup", ("k2",))])
+
+    def test_a_failing_probe_restores_the_lookup_state(self):
+        def lookup(req_status):
+            req_status.num_locally_computed_tokens = 99
+            req_status.partial_tail_boundary = 10
+            raise RuntimeError("store down")
+
+        sched, recorded = self._sched(lookup)
+        status = SimpleNamespace(
+            num_locally_computed_tokens=12, partial_tail_boundary=4
+        )
+        with self.assertRaises(RuntimeError):
+            sched._quiet_lookup(status, 8)
+        self.assertEqual(status.num_locally_computed_tokens, 12)
+        self.assertEqual(status.partial_tail_boundary, 4)
+        sched._events_tracker.record_partial_lookup("k")
+        self.assertEqual(recorded, [("partial", ("k",))])
+
+
+class TestPartialTailLookup(unittest.TestCase):
     """_lookup under host_tier_recency is upstream's: partial-tail boundaries
     are probed from the top down, and a pending boundary makes a lookup with
     no complete hit wait."""
@@ -5031,6 +5088,29 @@ class TestPartialTailLookupWithRecency(unittest.TestCase):
         )
         self.assertEqual(sched._lookup(status), 8)
         self.assertEqual(sorted({b for _, b in probed}), [10, 12, 14])
+
+    def test_a_mid_chunk_hit_with_transfers_in_flight_waits(self):
+        """As upstream's hook does, a request whose transfers are still in
+        flight is deferred, also with a local hit inside a chunk, after its
+        block ids are cleared and every chunk is offered again."""
+        from vllm_torchtpu.offload.raiden_connector import TPURaidenOffloadingScheduler
+
+        sched = object.__new__(TPURaidenOffloadingScheduler)
+        sched._host_tier_recency = True
+        sched.config = SimpleNamespace(
+            kv_group_configs=(SimpleNamespace(tokens_per_chunk=4),)
+        )
+        group_state = SimpleNamespace(block_ids=[7, 8], next_stored_chunk_idx=3)
+        req_status = MagicMock(transfer_jobs={5}, group_states=(group_state,))
+        sched._req_status = {"r1": req_status}
+        sched.manager = SimpleNamespace(lock=_RecordingLock())
+        sched._touch = MagicMock()
+        req = SimpleNamespace(request_id="r1")
+        self.assertEqual(sched.get_num_new_matched_tokens(req, 6), (None, False))
+        sched._touch.assert_not_called()
+        req_status.update_offload_keys.assert_not_called()
+        self.assertEqual(group_state.block_ids, [])
+        self.assertEqual(group_state.next_stored_chunk_idx, 0)
 
     def test_a_mid_chunk_local_hit_touches_and_loads_nothing(self):
         from vllm_torchtpu.offload.raiden_connector import TPURaidenOffloadingScheduler

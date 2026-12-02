@@ -53,9 +53,10 @@ class RaidenOffloadingOptions:
 
     Attributes:
         host_tier_recency: The scheduler refreshes a request's host-tier keys
-            on every lookup and store, probes partial tails only above the
-            local hit, offers FullAttention chunks for storing from chunk 0
-            again, and launches fence-acknowledged stores largest first.
+            on every lookup and store, offers FullAttention chunks for
+            storing from chunk 0 again, and launches fence-acknowledged
+            stores largest first. A request whose local hit ends inside a
+            chunk loads nothing from the host tier.
         max_async_loads: Host-tier loads in flight before a request with a
             host-tier hit is deferred to a later step; 0 is no cap.
     """
