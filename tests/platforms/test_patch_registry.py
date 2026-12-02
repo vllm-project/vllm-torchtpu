@@ -257,7 +257,6 @@ def test_manifest_preserves_lifecycle_dependencies():
         stage: [p.target.split(":")[-1] for p in reg.PATCHES if stage in p.stages]
         for stage in get_args(reg.Stage)
     }
-    assert stages["import"] == ["_patch_jax_pallas_fori_lowering"]
     assert stages["pre_register"] == ["_patch_vllm_tpu_runner_validation"]
     assert stages["engine_core"] == [
         "_patch_vllm_hybrid_pcp_block_sizes",
@@ -301,25 +300,15 @@ def test_plugin_import_sets_environment_before_jax():
     env = dict(os.environ, PYTHONPATH=str(source), JAX_PLATFORMS="tpu")
     env.pop("TORCH_TPU_INTERNAL_MATERIALIZE_COLLECTIVE_TENSORS", None)
     code = """
-import builtins
 import os
 import sys
-original_import = builtins.__import__
-seen = []
-def checked_import(name, *args, **kwargs):
-    if name == "jax._src.pallas.mosaic":
-        assert os.environ["TORCH_TPU_INTERNAL_MATERIALIZE_COLLECTIVE_TENSORS"] == "false"
-        assert os.environ["VLLM_USE_BREAKABLE_CUDAGRAPH"] == "0"
-        assert "torch_tpu" not in sys.modules
-        seen.append(name)
-        raise ImportError("JAX unavailable")
-    return original_import(name, *args, **kwargs)
-builtins.__import__ = checked_import
 import vllm_torchtpu
-assert seen == ["jax._src.pallas.mosaic"]
+assert os.environ["TORCH_TPU_INTERNAL_MATERIALIZE_COLLECTIVE_TENSORS"] == "false"
+assert os.environ["VLLM_USE_BREAKABLE_CUDAGRAPH"] == "0"
+assert "jax" not in sys.modules
 assert "vllm" not in sys.modules
 assert "torch_tpu" not in sys.modules
-"""  # noqa: E501
+"""
     result = subprocess.run(
         [sys.executable, "-c", code],
         env=env,

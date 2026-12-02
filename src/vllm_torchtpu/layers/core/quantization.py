@@ -36,6 +36,7 @@ Usage in MXFP4 MoE pipeline:
 
 from collections.abc import Sequence
 
+import jax
 import jax.numpy as jnp
 import torch
 
@@ -56,7 +57,7 @@ E8M0_MIN_EXP = -127
 E8M0_MAX_EXP = 127
 
 
-def dtype_max(dtype: jnp.dtype) -> float:
+def dtype_max(dtype: jax.typing.DTypeLike) -> float:
     info = jnp.iinfo(dtype) if jnp.issubdtype(dtype, jnp.integer) else jnp.finfo(dtype)
     return float(info.max)
 

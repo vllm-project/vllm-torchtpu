@@ -20,6 +20,7 @@ int4 format.
 import ctypes
 from typing import TYPE_CHECKING, cast
 
+import jax
 import jax.numpy as jnp
 import torch
 from compressed_tensors.quantization import QuantizationArgs
@@ -271,7 +272,7 @@ class VllmCompressedTensorsW4A16MoEMethod(
         scale_param: torch.nn.Parameter,
         requant_block: int | None,
         in_group_size: int | None,
-        target_dtype: jnp.dtype,
+        target_dtype: jax.typing.DTypeLike,
     ) -> None:
         target_device = packed_param.device
         w_raw = self._loaded_data(packed_param).to(target_device)
