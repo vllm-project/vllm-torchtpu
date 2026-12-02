@@ -16,6 +16,8 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
+from sweep.cases import case_scenario
+
 
 @dataclass(frozen=True)
 class Scenario:
@@ -94,15 +96,16 @@ def classify_rows(starts: list[int], ends: list[int], prompts: list[int]) -> str
     return "mixed"
 
 
-def token_counts(starts: list[int], ends: list[int], prefix: int) -> dict:
+def token_counts(starts: list[int], ends: list[int], prefix: int | list[int]) -> dict:
+    prefixes = [prefix] * len(starts) if isinstance(prefix, int) else prefix
+    computed = sum(b - a for a, b in zip(starts, ends, strict=True))
+    replay = sum(
+        max(0, min(b, p) - a) for a, b, p in zip(starts, ends, prefixes, strict=True)
+    )
     return {
-        "computed_tokens": sum(b - a for a, b in zip(starts, ends, strict=True)),
-        "new_tokens": sum(
-            max(0, b - max(a, prefix)) for a, b in zip(starts, ends, strict=True)
-        ),
-        "replay_tokens": sum(
-            max(0, min(b, prefix) - a) for a, b in zip(starts, ends, strict=True)
-        ),
+        "computed_tokens": computed,
+        "new_tokens": computed - replay,
+        "replay_tokens": replay,
     }
 
 
@@ -157,6 +160,11 @@ def _stage_wrapper(original: Any, stage: str) -> Any:
         ends = [ends[i] for i in active]
         prompts = [prompts[i] for i in active]
         count = len(active)
+        prefix = (
+            prompts
+            if recorder.scenario.name == "decode"
+            else recorder.scenario.prefix_tokens
+        )
         row = {
             "stage": stage,
             "phase": classify_rows(starts, ends, prompts),
@@ -166,8 +174,12 @@ def _stage_wrapper(original: Any, stage: str) -> Any:
             "requests": count,
             "rows": bounds[-1],
             "padded_rows": args[1].shape[0],
-            **token_counts(starts, ends, recorder.scenario.prefix_tokens),
+            **token_counts(starts, ends, prefix),
         }
+        if recorder.scenario.name == "decode":
+            row["request_ids"] = [
+                recorder.runner.input_batch.req_ids[i] for i in active
+            ]
         row["forward_id"] = recorder.forward_id
         # Shape metadata only: host dispatch time is not device execution time.
         row["dispatch_ns"] = time.perf_counter_ns()
@@ -417,7 +429,7 @@ class ServerStepWorker:
         assert state["completed"] and state["captured_steps"] == 6, state
         return _gather_dp(state)
 
-    def benchmark_begin(self, scenario: str) -> list[dict]:
+    def benchmark_begin(self, scenario: str, case: str | None = None) -> list[dict]:
         global _ACTIVE, _INSTALLED
         from vllm_torchtpu.models.vllm.deepseek_v41.v2.model import (
             DeepseekV41DecoderStage,
@@ -427,7 +439,7 @@ class ServerStepWorker:
 
         if scenario not in SCENARIOS:
             raise ValueError(f"Unknown scenario: {scenario}")
-        selected = SCENARIOS[scenario]
+        selected = case_scenario(SCENARIOS[scenario], case)
         if scenario == "decode_dp16":
             require_dp16_recipe()
         config = self.vllm_config.parallel_config
@@ -444,10 +456,8 @@ class ServerStepWorker:
         hf = self.vllm_config.model_config.hf_config
         if hf.num_hidden_layers != 40 or hf.sliding_window != 128:
             raise ValueError("Expected the 40-layer DSv4.1 model with SWA=128")
-        if self.vllm_config.scheduler_config.max_num_seqs != selected.local_concurrency:
-            raise ValueError(
-                "max_num_seqs must equal the scenario's per-DP concurrency"
-            )
+        if self.vllm_config.scheduler_config.max_num_seqs < selected.local_concurrency:
+            raise ValueError("Scenario exceeds the server per-DP concurrency")
         if (
             self.vllm_config.scheduler_config.max_num_batched_tokens
             != selected.chunk_tokens

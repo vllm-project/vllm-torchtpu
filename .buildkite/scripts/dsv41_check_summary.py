@@ -8,6 +8,39 @@ import subprocess
 import sys
 from pathlib import Path
 
+sys.path.insert(
+    0, str(Path(__file__).resolve().parents[2] / "scripts/dsv41_bench/server_steps")
+)
+from sweep.prefill_metrics import middle_chunk_estimate  # noqa: E402
+
+
+def fixed_decode_metric(report: dict) -> dict:
+    metric = report["decode_throughput"]
+    if (
+        metric["basis"] != "fixed_accepted_tokens_median_step_estimate"
+        or metric["accepted_tokens_per_request_step"] != 3.47
+    ):
+        raise ValueError("Decode primary metric must use fixed 3.47 accepted tokens")
+    return metric
+
+
+def short_batch_ms(sample: dict, output: Path, index: int, case: str) -> float:
+    if "host_batch_ms" in sample:
+        return sample["host_batch_ms"]
+    # Older short-prompt reports only saved packing and raw worker timestamps.
+    from bench_cached_extend import (
+        SCENARIO,
+        case_scenario,
+        rank_results,
+        summarize_prefill,
+    )
+
+    raw = json.loads((output / f"round-{index}-steps.json").read_text())
+    replay = summarize_prefill(
+        rank_results(raw["results"]), case_scenario(SCENARIO, case)
+    )
+    return replay["host_batch_ms"]
+
 
 def render_summary(root: Path, commit: str) -> str:
     """Render complete formal results from this commit; reject partial artifacts."""
@@ -39,19 +72,10 @@ def render_summary(root: Path, commit: str) -> str:
     if any(r["warmup"] or r["scenario"] != scenario for r in reports):
         raise ValueError("Expected formal rounds from one benchmark scenario")
     if scenario["name"] == "decode":
-        if any(
-            r["decode_throughput"]["basis"]
-            != "fixed_accepted_tokens_median_step_estimate"
-            or r["decode_throughput"]["accepted_tokens_per_request_step"] != 3.47
-            for r in reports
-        ):
-            raise ValueError(
-                "Decode primary metric must use fixed 3.47 accepted tokens"
-            )
         metrics = [
             (
                 "**Decode (median step, fixed 3.47)**",
-                [r["decode_throughput"] for r in reports],
+                [fixed_decode_metric(r) for r in reports],
             ),
             ("Decode (observed window)", [r["categories"]["decode"] for r in reports]),
         ]
@@ -65,13 +89,23 @@ def render_summary(root: Path, commit: str) -> str:
             "The fixed estimate is not measured output throughput."
         )
     elif scenario["name"] == "encoder_extend":
+        step, global_rate = middle_chunk_estimate(reports)
         metrics = [
             (
                 "**Prefill (middle chunks)**",
-                [r["categories"]["encoder_middle"] for r in reports],
+                [
+                    {
+                        "global_tokens_s": global_rate,
+                        "per_physical_chip_tokens_s": global_rate
+                        / scenario["physical_chips"],
+                    }
+                ],
             )
         ]
-        detail = "New-input host cadence for cached extend; not isolated device timing."
+        detail = (
+            f"Middle chunk: {step:.3f} ms/chunk (host cadence). "
+            "Rates are estimates for new input tokens."
+        )
     else:
         raise ValueError(f"Unsupported scenario: {scenario['name']}")
     lines = [
@@ -100,6 +134,45 @@ def render_summary(root: Path, commit: str) -> str:
         f"{scenario['physical_chips']} physical chips. "
         f"Profile: {timing['profile_status']}.",
     ]
+    for directory, case in manifest.get("cases", {}).items():
+        if case is None:
+            continue
+        output = root / directory
+        client = json.loads((output / "manifest.json").read_text())
+        if client["case"] != case or client["rounds"] < 1:
+            raise ValueError(f"Invalid benchmark case: {directory}")
+        if (
+            scenario["dp_size"] == 16
+            and audit["case_rounds"][directory] != client["rounds"]
+        ):
+            raise ValueError(f"Missing audited rounds for {directory}")
+        samples = [
+            json.loads((output / f"round-{i}-summary.json").read_text())
+            for i in range(1, client["rounds"] + 1)
+        ]
+        if scenario["name"] == "decode":
+            step = statistics.median(
+                s["categories"]["decode"]["median_step_ms"] for s in samples
+            )
+            rate = statistics.median(
+                fixed_decode_metric(s)["per_physical_chip_tokens_s"] for s in samples
+            )
+            result = f"{step:.3f} ms/step, {rate:,.0f} tok/s/chip (fixed 3.47)"
+        elif client["scenario"]["prefix_tokens"]:
+            step, global_rate = middle_chunk_estimate(samples)
+            rate = global_rate / scenario["physical_chips"]
+            result = (
+                f"{step:.3f} ms/middle chunk (host), "
+                f"{rate:,.0f} estimated new tok/s/chip"
+            )
+        else:
+            step = statistics.median(
+                short_batch_ms(sample, output, i, case)
+                for i, sample in enumerate(samples, 1)
+            )
+            result = f"{step:.3f} ms/batch (host, all prefill steps)"
+        seconds = json.loads((output / "client-timing.json").read_text())["seconds"]
+        lines.append(f"- {case}: {result} ({seconds:.0f} s client wall time)")
     return "\n".join(lines)
 
 

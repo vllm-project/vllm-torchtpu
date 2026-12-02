@@ -5,6 +5,7 @@ import argparse
 import concurrent.futures
 import hashlib
 import json
+import math
 import os
 import re
 import statistics
@@ -12,12 +13,14 @@ import sys
 import threading
 import time
 import uuid
+from array import array
 from collections import Counter, defaultdict
 from pathlib import Path
 
 import requests
 from prometheus_client.parser import text_string_to_metric_families
 from server_step_worker import SCENARIOS
+from sweep.cases import DECODE, DECODE_BUCKETS, case_scenario
 
 # Hold accepted tokens constant so the primary metric compares step cadence.
 _FIXED_ACCEPTED_TOKENS_PER_REQUEST_STEP = 3.47
@@ -86,6 +89,8 @@ def client_main(argv: list[str]) -> None:
     parser.add_argument("--rounds", type=int, default=1)
     parser.add_argument("--admission-settle-seconds", type=float, default=5.0)
     parser.add_argument("--single-window", action="store_true")
+    parser.add_argument("--case", choices=DECODE)
+    parser.add_argument("--keep-prime-cache", action="store_true")
     parser.add_argument("--reuse-prefix", action="store_true")
     parser.add_argument("--profile-only", action="store_true")
     args = parser.parse_args(argv)
@@ -98,28 +103,50 @@ def client_main(argv: list[str]) -> None:
     if args.rounds < 0:
         parser.error("rounds must be nonnegative; zero runs warmup only")
     args.out.mkdir(parents=True, exist_ok=False)
-    scenario = SCENARIOS[args.scenario]
+    scenario = case_scenario(SCENARIOS[args.scenario], args.case)
     data = json.loads(args.input.read_text())
-    rows = data["prompts"][: scenario.concurrency]
-    suffixes = data["prime_suffix"][: scenario.concurrency]
-    length = scenario.prefix_tokens + scenario.extend_tokens
-    if len(rows) != scenario.concurrency or len(suffixes) != len(rows):
-        raise ValueError("Input does not have enough independent requests")
-    if any(
-        len(r) < length or any(type(t) is not int or t < 0 for t in r) for r in rows
-    ):
-        raise ValueError("Invalid or short token-ID row")
-    if len({tuple(r[: scenario.prefix_tokens]) for r in rows}) != len(rows):
-        raise ValueError("Expected distinct cached prefixes")
-    if any(
-        len(s) != 2 or s[0] == r[scenario.prefix_tokens]
-        for r, s in zip(rows, suffixes, strict=True)
-    ):
-        raise ValueError("Prime must branch away from the measured extension")
-    primes = [
-        r[: scenario.prefix_tokens] + s for r, s in zip(rows, suffixes, strict=True)
-    ]
-    prompts = [r[:length] for r in rows]
+    sources = []
+    if args.case:
+        prompts, primes = [], []
+        for slot, (source, length) in enumerate(DECODE[args.case]):
+            for rank in range(scenario.dp_size):
+                index = source * scenario.dp_size + rank
+                row = data["prompts"][index][: SCENARIOS[args.scenario].prefix_tokens]
+                prompt = (row * math.ceil(length / len(row)))[:length]
+                prompts.append(prompt)
+                primes.append(prompt + data["prime_suffix"][index])
+                sources.append(
+                    {
+                        "rank": rank,
+                        "slot": slot,
+                        "source_row": index,
+                        "length": length,
+                        "sha256": hashlib.sha256(
+                            array("i", prompt).tobytes()
+                        ).hexdigest(),
+                    }
+                )
+    else:
+        rows = data["prompts"][: scenario.concurrency]
+        suffixes = data["prime_suffix"][: scenario.concurrency]
+        length = scenario.prefix_tokens + scenario.extend_tokens
+        if len(rows) != scenario.concurrency or len(suffixes) != len(rows):
+            raise ValueError("Input does not have enough independent requests")
+        if any(
+            len(r) < length or any(type(t) is not int or t < 0 for t in r) for r in rows
+        ):
+            raise ValueError("Invalid or short token-ID row")
+        if len({tuple(r[: scenario.prefix_tokens]) for r in rows}) != len(rows):
+            raise ValueError("Expected distinct cached prefixes")
+        if any(
+            len(s) != 2 or s[0] == r[scenario.prefix_tokens]
+            for r, s in zip(rows, suffixes, strict=True)
+        ):
+            raise ValueError("Prime must branch away from the measured extension")
+        primes = [
+            r[: scenario.prefix_tokens] + s for r, s in zip(rows, suffixes, strict=True)
+        ]
+        prompts = [r[:length] for r in rows]
     manifest = {
         "scenario": scenario.to_dict(),
         "input_sha256": hashlib.sha256(args.input.read_bytes()).hexdigest(),
@@ -127,7 +154,9 @@ def client_main(argv: list[str]) -> None:
         "rounds": args.rounds,
         "admission_settle_seconds": args.admission_settle_seconds,
         "admission_barrier": "vllm_added_request_log",
-        "rank_affinity": [i % scenario.dp_size for i in range(len(rows))],
+        "case": args.case,
+        "inputs": sources,
+        "rank_affinity": [i % scenario.dp_size for i in range(len(prompts))],
     }
     (args.out / "manifest.json").write_text(json.dumps(manifest, indent=2))
 
@@ -166,7 +195,8 @@ def client_main(argv: list[str]) -> None:
         raise ValueError("Timed out waiting for complete per-request server metrics")
 
     def wave(inputs: list, outputs: int) -> list:
-        barrier = threading.Barrier(len(inputs) + 1)
+        ordered = args.case is not None and args.case.startswith("mix-")
+        barrier = None if ordered else threading.Barrier(len(inputs) + 1)
         wave_id = uuid.uuid4().hex
         request_ids = [f"dsv41-{wave_id}-{i}" for i in range(len(inputs))]
 
@@ -180,7 +210,8 @@ def client_main(argv: list[str]) -> None:
                 "stream": False,
                 "request_id": request_ids[index],
             }
-            barrier.wait(timeout=120)
+            if barrier:
+                barrier.wait(timeout=120)
             response = requests.post(
                 args.base_url + "/v1/completions",
                 json=payload,
@@ -202,9 +233,24 @@ def client_main(argv: list[str]) -> None:
         post("/pause?mode=keep&clear_cache=false", {})
         admission_offset = args.server_log.stat().st_size
         with concurrent.futures.ThreadPoolExecutor(max_workers=len(inputs)) as pool:
-            futures = [pool.submit(request, i) for i in range(len(inputs))]
+            futures = []
             try:
-                barrier.wait(timeout=120)
+                if barrier:
+                    futures = [pool.submit(request, i) for i in range(len(inputs))]
+                    barrier.wait(timeout=120)
+                else:
+                    # Confirm each slot on all ranks before admitting the next.
+                    for low in range(0, len(inputs), scenario.dp_size):
+                        start = args.server_log.stat().st_size
+                        indices = range(low, low + scenario.dp_size)
+                        group = [pool.submit(request, i) for i in indices]
+                        futures.extend(group)
+                        wait_for_admission(
+                            args.server_log,
+                            start,
+                            {f"cmpl-{request_ids[i]}-0" for i in indices},
+                            group,
+                        )
                 time.sleep(args.admission_settle_seconds)
                 wait_for_admission(
                     args.server_log,
@@ -241,13 +287,24 @@ def client_main(argv: list[str]) -> None:
         if args.reuse_prefix or round_id > 0:
             before = metrics()
         else:
-            post("/reset_prefix_cache", {})
+            if not args.keep_prime_cache:
+                post("/reset_prefix_cache", {})
             prime_before = metrics()
             wave(primes, 1)
             before = wait_metrics(prime_before)
+            prime_metrics = {
+                k: before[k] - prime_before.get(k, 0)
+                for k in before
+                if k.endswith("_total")
+            }
+            (args.out / "prime-metrics.json").write_text(
+                json.dumps(prime_metrics, indent=2)
+            )
+            if prime_metrics.get("vllm:num_preemptions_total") != 0:
+                raise ValueError("Expected zero preemptions during prime")
         # Drain asynchronous/idle work before entering cross-DP utility RPC.
         post("/pause?mode=keep&clear_cache=false", {})
-        setup = rpc("benchmark_begin", scenario=args.scenario)
+        setup = rpc("benchmark_begin", scenario=args.scenario, case=args.case)
         if sorted(r["rank"] for r in rank_results(setup["results"])) != list(
             range(scenario.dp_size)
         ):
@@ -279,13 +336,20 @@ def client_main(argv: list[str]) -> None:
         }
         if len(alignments) != 1:
             raise ValueError(f"DP ranks disagree on prefix-hit alignment: {alignments}")
-        expected_hit = expected_prefix_hit(
-            scenario.prefix_tokens, scenario.extend_tokens, alignments.pop()
+        if args.case and delta.get("vllm:prefix_cache_queries_total") != sum(
+            map(len, prompts)
+        ):
+            raise ValueError("Incomplete prefix accounting for the measured batch")
+        alignment = alignments.pop()
+        expected_hits = sum(
+            expected_prefix_hit(
+                len(row) - scenario.extend_tokens, scenario.extend_tokens, alignment
+            )
+            for row in prompts
         )
-        if hits != scenario.concurrency * expected_hit:
+        if hits != expected_hits:
             raise ValueError(
-                f"Prefix-hit invariant failed: {hits}; "
-                f"expected {scenario.concurrency * expected_hit}"
+                f"Prefix-hit invariant failed: {hits}; expected {expected_hits}"
             )
         with args.server_log.open() as stream:
             stream.seek(log_offset)
@@ -306,7 +370,7 @@ def client_main(argv: list[str]) -> None:
             raise ValueError(
                 f"Compilation contaminated formal round: {compile_lines[:3]}"
             )
-        report = summarize(records["results"], args.scenario)
+        report = summarize(records["results"], args.scenario, args.case)
         report["audit_wall_interval_ns"] = [audit_start, audit_end]
         report["compilation_log_matches"] = compile_lines
         report["warmup"] = round_id == 0 and not args.single_window
@@ -337,10 +401,19 @@ def rank_results(value: list) -> list[dict]:
     return result
 
 
-def summarize(results: list, scenario_name: str) -> dict:
+def summarize(results: list, scenario_name: str, case: str | None = None) -> dict:
     if scenario_name not in ("decode", "decode_dp16"):
         raise NotImplementedError("Only the decode scenario is supported")
-    scenario = SCENARIOS[scenario_name]
+    scenario = case_scenario(SCENARIOS[scenario_name], case)
+    lengths = (
+        [length for _, length in DECODE[case]]
+        if case
+        else [scenario.prefix_tokens] * scenario.local_concurrency
+    )
+    target_rows = scenario.local_concurrency * (scenario.dspark_tokens + 1)
+    target_bucket = (
+        next(size for size in DECODE_BUCKETS if size >= target_rows) if case else None
+    )
     ranks = sorted(rank_results(results), key=lambda r: r["rank"])
     if [r["rank"] for r in ranks] != list(range(scenario.dp_size)):
         raise ValueError("Expected one result for every DP rank; no duplicate ranks")
@@ -383,7 +456,19 @@ def summarize(results: list, scenario_name: str) -> dict:
                 or any(type(n) is not int or n < 0 for n in counts)
             ):
                 raise ValueError("Missing or inconsistent per-request token counts")
-            contexts = [scenario.prefix_tokens + generated[req] for req in ids]
+            prompt_by_id = {
+                req: length
+                for stage in step["stages"]
+                if case and stage["stage"] == "encoder"
+                for req, length in zip(
+                    stage["request_ids"], stage["prompts"], strict=True
+                )
+            }
+            prefixes = [prompt_by_id.get(req, scenario.prefix_tokens) for req in ids]
+            contexts = [
+                prefix + generated[req]
+                for req, prefix in zip(ids, prefixes, strict=True)
+            ]
             # Native runner output precedes scheduler length truncation. Reject
             # the entire possible K+1 boundary even when a shorter sample fits.
             untruncated = all(
@@ -401,6 +486,8 @@ def summarize(results: list, scenario_name: str) -> dict:
             if rank["rank"] in groups[index]:
                 raise ValueError("Duplicate rank/forward sample")
             valid = untruncated and len(ids) == scenario.local_concurrency
+            if case:
+                valid &= set(prompt_by_id) == set(ids)
             drafts = [s for s in step["stages"] if s["stage"] == "draft_inputs"]
             valid &= (
                 len(drafts) == 1
@@ -418,17 +505,15 @@ def summarize(results: list, scenario_name: str) -> dict:
                     stage["phase"] == "decode"
                     and stage["requests"] == scenario.local_concurrency
                     and len(stage["starts"]) == scenario.local_concurrency
-                    and stage["prompts"]
-                    == [scenario.prefix_tokens] * scenario.local_concurrency
+                    and stage["prompts"] == lengths
                     and stage["rows"]
                     == scenario.local_concurrency * (scenario.dspark_tokens + 1)
                     and stage["padded_rows"] >= stage["rows"]
+                    and (case is None or stage["padded_rows"] == target_bucket)
                 )
             valid &= all(
-                scenario.prefix_tokens
-                < c
-                < scenario.prefix_tokens + scenario.output_tokens
-                for c in contexts
+                prefix < c < prefix + scenario.output_tokens
+                for prefix, c in zip(prefixes, contexts, strict=True)
             )
             groups[index][rank["rank"]] = {
                 "ordinal": ordinal,
@@ -590,6 +675,10 @@ def summarize(results: list, scenario_name: str) -> dict:
                 "steps": len(samples),
                 "total_seconds": seconds,
                 "median_step_ms": 1000 * median_step_seconds,
+                "p95_step_ms": 1000
+                * sorted(s["seconds"] for s in samples)[
+                    math.ceil(0.95 * len(samples)) - 1
+                ],
                 "effective_tokens": tokens,
                 "global_tokens_s": rate,
                 "per_device_tokens_s": rate / scenario.dp_size,
@@ -607,10 +696,13 @@ def summarize(results: list, scenario_name: str) -> dict:
 def summarize_main(argv: list[str]) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("input", type=Path)
+    parser.add_argument("--case", choices=DECODE)
     parser.add_argument("--scenario", choices=["decode", "decode_dp16"], required=True)
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args(argv)
-    result = summarize(json.loads(args.input.read_text())["results"], args.scenario)
+    result = summarize(
+        json.loads(args.input.read_text())["results"], args.scenario, args.case
+    )
     args.out.write_text(json.dumps(result, indent=2))
 
 

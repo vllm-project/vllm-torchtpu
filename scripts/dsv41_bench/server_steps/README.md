@@ -1,5 +1,9 @@
 # DSV4.1 cached-extend, decode and startup benchmarks
 
+Buildkite runs one server per topology for the DP8 prefill and DP16 decode
+suites. See the [sweep guide](sweep/README.md) for the CI and full case lists,
+launch commands and [measured serving results](sweep/results-2026-12-01.md).
+
 The greedy target head defaults to `TPU_GREEDY_HEAD_BACKEND=auto` for both
 benchmark and profile runs. On TPU v7, DSV4.1 TP1/PP1 DSpark decode with
 BF16 `[288,5120]` hidden states and `[129280,5120]` weights uses the fused
@@ -135,8 +139,9 @@ prefill wave; the server must have been started with a profiler configuration.
 The four-chip prefill and eight-chip DP16 decode CI recipes use trace-first
 peer replay with fresh scratch on each host.
 The cases in `.buildkite/pipeline_dsv41.yml` each start one serving session with
-persistent compilation caches disabled and no profile: prefill runs one warmup
-plus five formal rounds; decode runs one warmup plus one formal round.
+persistent compilation caches disabled and no profile. Each case runs one warmup.
+The prefill anchor runs five formal rounds, additional prefill cases run up to
+three, and decode runs one formal round per case.
 They already avoid a second server start,
 so skipping the diagnostic prefill warmup does not speed up these CI cases.
 The quality lane evaluates the complete GSM8K test split with 384 client requests
@@ -292,7 +297,8 @@ hosts of one slice, each with four physical chips/eight logical devices
 keeps 48 requests per DP rank and raises global concurrency from 384 to 768.
 Each request uses a 98304-token cached prefix and 512 output tokens, with
 DSpark K5. Local target/draft shapes remain 288/240 rows and the target
-compile buckets remain `[288,2048]`. KV sizing is automatic at memory
+compile buckets are `[288,2048]` for the anchor-only recipe and
+`[96,192,288,2048]` for the sweep suites. KV sizing is automatic at memory
 utilization 0.85, with FP8 KV/indexer, block size 256 (SWA pages stay 64
 tokens) and the production max model length 1048576 (`run.py` pins it for
 every scenario).
@@ -320,7 +326,7 @@ Each pod runs `.buildkite/scripts/run_dsv41_dp16_pod.sh`, which starts
 `coordinate_multihost.py`. The head pod (index 0) serves a small HTTP control
 endpoint on port 18000; the worker polls it. Neither host starts serving until
 both have finished image/model/input preparation, so preparation does not
-consume the MP rendezvous timeout. After one warmup and one formal round, the
+consume the MP rendezvous timeout. After the last case of the selected suite, the
 head asks the worker to stop; the worker stops its launcher before the DP
 master and posts its `worker/` logs to the head as a tar, and only then does the
 head shut down. The head then audits both hosts, publishes the GitHub check and

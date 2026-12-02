@@ -24,6 +24,7 @@ from bench_cached_extend import (
     summarize_startup,
 )
 from server_step_worker import SCENARIOS
+from sweep.cases import DECODE_BUCKETS, DP16_INPUT_SHA256, case_plan
 
 # DeepSeek-V4.1 production serving limit (1M tokens).
 PRODUCTION_MAX_MODEL_LEN = 1048576
@@ -118,11 +119,13 @@ def main() -> None:
     parser.add_argument("--scenario", choices=list(SCENARIOS), default="encoder_extend")
     parser.add_argument("--host-rank", type=int, choices=[0, 1], default=0)
     parser.add_argument("--head-address")
+    parser.add_argument("--suite", choices=("anchor", "ci", "full"), default="anchor")
     parser.add_argument("--rounds", type=int)
     parser.add_argument("--profile", action="store_true")
     args = parser.parse_args()
     multihost = args.scenario == "decode_dp16"
     worker = multihost and args.host_rank == 1
+    plan = case_plan(args.scenario, args.suite)
     if multihost != bool(args.head_address) or (args.host_rank and not multihost):
         parser.error("decode_dp16 requires --head-address and two host ranks")
     if multihost and args.profile:
@@ -135,6 +138,8 @@ def main() -> None:
         parser.error("The integrated launcher requires at least one formal window")
     if args.scenario == "encoder_extend":
         load_frozen_input(args.input)
+    elif multihost and not worker and args.suite != "anchor":
+        load_frozen_input(args.input, DP16_INPUT_SHA256)
 
     shutdown_requested = False
 
@@ -185,11 +190,15 @@ def main() -> None:
     # Target and context-KV buckets; draft queries derive their own ladder
     # from request buckets and the draft block size.
     buckets = [verify_rows, scenario.chunk_tokens] if decode else [128, 2048]
+    if args.suite != "anchor" and decode:
+        buckets = list(DECODE_BUCKETS)
     env.update(
         TP="1",
         DP=str(scenario.dp_size),
         CHUNK=str(scenario.chunk_tokens),
-        MAX_SEQS=str(scenario.local_concurrency),
+        MAX_SEQS=str(
+            16 if not decode and args.suite != "anchor" else scenario.local_concurrency
+        ),
     )
     # Production serves the full 1M context. Pin it for every scenario so the
     # page-table width, indexer working set and KV budget match production
@@ -205,7 +214,7 @@ def main() -> None:
         "--compilation-config",
         json.dumps({"compile_sizes": buckets}),
     ]
-    if decode and not worker:
+    if (decode or args.suite != "anchor") and not worker:
         server_command += ["--enable-log-requests", "--max-log-len", "0"]
     if multihost:
         # Native MP owns bootstrap; do not inherit a single-host SliceBuilder.
@@ -264,6 +273,8 @@ def main() -> None:
             ),
         ]
     manifest = {
+        "suite": args.suite,
+        "cases": dict(plan),
         "scenario": args.scenario,
         "compile_sizes": buckets,
         "cache_mode": "fresh per host",
@@ -397,52 +408,61 @@ def main() -> None:
                 base += [
                     "--scenario",
                     args.scenario,
-                    "--server-log",
-                    str(args.out / "server.log"),
                 ]
+            if decode or args.suite != "anchor":
+                base += ["--server-log", str(args.out / "server.log")]
             timing["formal_status"] = "failed"
-            with (args.out / "client-fixed.log").open("w") as client_log:
-                subprocess.run(
-                    [
-                        *base,
-                        "--out",
-                        str(args.out / "fixed"),
-                        "--rounds",
-                        str(args.rounds),
-                    ],
-                    env=env,
-                    stdout=client_log,
-                    stderr=subprocess.STDOUT,
-                    check=True,
-                )
-            intervals = [
-                json.loads(
-                    (args.out / "fixed" / f"round-{index}-summary.json").read_text()
-                )["audit_wall_interval_ns"]
-                for index in range(1, args.rounds + 1)
-            ]
-            assert_no_compilation((args.out / "server.log").read_text(), intervals)
-            timing["formal_status"] = "passed"
-            if args.profile:
-                timing["profile_status"] = "failed"
-                with (args.out / "client-profile.log").open("w") as profile_log:
+            for label, case in plan:
+                client = list(base)
+                rounds = args.rounds
+                if case:
+                    client += ["--case", case]
+                    if decode:
+                        if case.startswith("d96-"):
+                            client.append("--reuse-prefix")
+                        elif case.startswith("mix-"):
+                            client.append("--keep-prime-cache")
+                    else:
+                        rounds = min(rounds, 3)
+                case_start = time.monotonic()
+                output = args.out / label
+                with (args.out / f"client-{label}.log").open("w") as client_log:
                     subprocess.run(
-                        [
-                            *base,
-                            "--out",
-                            str(args.out / "fixed-profile"),
-                            *(
-                                ["--profile-only", "--reuse-prefix"]
-                                if decode
-                                else ["--profile-only"]
-                            ),
-                        ],
+                        [*client, "--out", str(output), "--rounds", str(rounds)],
                         env=env,
-                        stdout=profile_log,
+                        stdout=client_log,
                         stderr=subprocess.STDOUT,
                         check=True,
                     )
-                timing["profile_status"] = "passed"
+                (output / "client-timing.json").write_text(
+                    json.dumps({"seconds": time.monotonic() - case_start})
+                )
+                intervals = [
+                    json.loads((output / f"round-{index}-summary.json").read_text())[
+                        "audit_wall_interval_ns"
+                    ]
+                    for index in range(1, rounds + 1)
+                ]
+                assert_no_compilation((args.out / "server.log").read_text(), intervals)
+                if label == plan[-1][0]:
+                    timing["formal_status"] = "passed"
+                if args.profile:
+                    timing["profile_status"] = "failed"
+                    with (args.out / f"client-{label}-profile.log").open("w") as log:
+                        subprocess.run(
+                            [
+                                *client,
+                                "--out",
+                                str(args.out / f"{label}-profile"),
+                                "--profile-only",
+                                *(["--reuse-prefix"] if decode else []),
+                            ],
+                            env=env,
+                            stdout=log,
+                            stderr=subprocess.STDOUT,
+                            check=True,
+                        )
+                    timing["profile_status"] = "passed"
             if multihost:
                 # Keep the head alive until the host coordinator has stopped
                 # the worker. Killing the DP master first looks like a peer crash.
