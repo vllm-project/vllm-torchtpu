@@ -1046,6 +1046,11 @@ def _build_fused_ep_moe_kernel(
     push_from_vmem = (
         False if coalesce_peer_push else ragged_rows_alloc <= ep * g_local * tile_m
     )
+    # VLLM_TPU_MOE_PUSH_FROM_VMEM=0 keeps the receive slab in HBM at every size.
+    # Measured on v6e (8 chips, 12 local fp4 experts): 1.06 vs 1.68 ms a layer at
+    # 48 tokens/rank and 1.29 vs 1.90 ms at 192.
+    if os.environ.get("VLLM_TPU_MOE_PUSH_FROM_VMEM", "") == "0":
+        push_from_vmem = False
     ls_window_rows = host.act_scale_window_rows(tile_m)
     gather_tiles = host.TOKEN_GATHER_TILES_PER_WINDOW
     gather_payload_rows = gather_tiles * tile_m

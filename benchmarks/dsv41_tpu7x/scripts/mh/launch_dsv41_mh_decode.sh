@@ -70,6 +70,10 @@ export VLLM_SPLIT_TOKENIZE_MIN_CHARS=65536
 # of tile memory each (512 KB on tpu7x). Set DSV41_TPU_GEN=v6e in /tmp/mh_env.sh.
 if [[ "${DSV41_TPU_GEN:-tpu7x}" == "v6e" ]]; then
   export VLLM_TPU_SC_LANES=8 VLLM_TPU_SC_TILE_WORDS=65536
+  # One tile height in the fused MoE kernel: on v6e a tile costs its pass over the
+  # expert's weights, not its rows, so the short-tile ladder only adds overhead
+  # (1.10 vs 1.68 ms a layer at 48 tokens/rank, 1.30 vs 1.90 ms at 192).
+  export MOE_FUSED_EP_V2_HEIGHT_RUNGS_OVERRIDE="${MOE_FUSED_EP_V2_HEIGHT_RUNGS_OVERRIDE:-1}"
 fi
 export VLLM_SPEC_DECODE_TOKENS="${DSPARK_TOKENS}"
 export LIBTPU_INIT_ARGS="--xla_tpu_enable_diagnostic_coordinator=false --xla_tpu_no_crash_on_oom=false --xla_tpu_scheduler_percent_shared_memory_limit=100 --xla_tpu_enable_scheduler_memory_pressure_tracking=true --xla_tpu_scheduling_annotation_deannotate_unsupported_groups=true --xla_tpu_offload_gather_to_sparsecore=true --xla_tpu_enable_sparse_core_collective_offload_all_gather=true --xla_tpu_enable_sparse_core_collective_offload_2d_all_gather=true --xla_tpu_enable_sparse_core_collective_offload_all_reduce=false --xla_tpu_enable_async_collective_fusion=true --xla_tpu_enable_sparse_core_collective_offload_reduce_scatter=true --xla_tpu_sparse_core_reduce_scatter_offload_min_size_in_bytes=524288 --xla_tpu_enable_sparse_core_collective_offload_nd_reduce_scatter=true --xla_tpu_use_single_sparse_core_for_reduce_scatter_offload=true"
